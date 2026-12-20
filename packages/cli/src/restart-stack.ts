@@ -885,12 +885,23 @@ function gatewayVerified(receipt: RestartReceipt): boolean {
 
 function verifiedBrokerSyncWarning(receipt: RestartReceipt): boolean {
 	const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
-	return (
-		brokerStep?.result === "ok" &&
-		brokerStep.agentSync?.error !== undefined &&
-		gatewayVerified(receipt) &&
-		receipt.steps.every((step) => step.result === "ok" || step.result === "skipped")
-	);
+	return brokerStep?.result === "ok" && brokerStep.agentSync?.error !== undefined && gatewayVerified(receipt);
+}
+
+function finalizeVerifiedBrokerSyncWarning(receipt: RestartReceipt, now: () => number): void {
+	const outstanding = receipt.steps.filter((step) => step.result !== "ok" && step.result !== "skipped");
+	const hasFailure = outstanding.some((step) => step.result !== "stale");
+	receipt.state = !hasFailure && outstanding.some((step) => step.result === "stale") ? "stale" : "failed";
+	receipt.finishedAt = new Date(now()).toISOString();
+	const diagnostics = outstanding
+		.map((step) => `${step.label} ${step.result}${step.detail === undefined ? "" : `: ${step.detail}`}`)
+		.join("; ");
+	receipt.detail = `${receipt.detail ?? "broker agent synchronization failed"}${diagnostics.length > 0 ? `; ${diagnostics}` : ""}; ${outstanding.length === 0 ? "full stack verified" : "replacement gateway verified"} and restart drain cancellation confirmed`;
+	for (const step of receipt.steps) {
+		if (step.label !== "dev.gajaeway.broker") continue;
+		delete step.brokerRecoveryState;
+		delete step.brokerRecoveryReason;
+	}
 }
 
 function brokerRecoveryRequired(receipt: RestartReceipt): boolean {
@@ -908,15 +919,16 @@ function brokerRecoveryRequired(receipt: RestartReceipt): boolean {
 
 function assertBrokerRecoveryNotPending(receipt: RestartReceipt | undefined): void {
 	if (receipt === undefined) return;
-	const inProgressRecovery =
-		(receipt.state === "running" || receipt.state === "indeterminate") && brokerRecoveryRequired(receipt);
-	// Legacy/base finalized receipts can still document a required full-stack
-	// recovery; preserve their marker until the explicit recovery path clears it.
-	const legacyFinalizedRecovery =
-		(receipt.state === "failed" || receipt.state === "stale") &&
-		brokerRecoveryMarker(receipt) &&
-		!gatewayVerified(receipt);
-	if (inProgressRecovery || legacyFinalizedRecovery)
+	// A finalized base receipt can commit the broker before the gateway step ran
+	// and carry no explicit marker; the prepared-broker classification preserves
+	// that obligation on every admission path.
+	if (
+		(receipt.state === "running" ||
+			receipt.state === "indeterminate" ||
+			receipt.state === "failed" ||
+			receipt.state === "stale") &&
+		brokerRecoveryRequired(receipt)
+	)
 		throw new Error(`restart-stack ${receipt.id}: full-stack broker recovery is required before another restart`);
 	if (receipt.drainReleasePending === true)
 		throw new Error(`restart-stack ${receipt.id}: restart drain remains held; recover it before another restart`);
@@ -932,8 +944,7 @@ export async function recoverRestartStack(options: RecoverRestartStackOptions): 
 		const finalizedRecovery =
 			receipt !== undefined &&
 			(receipt.state === "failed" || receipt.state === "stale") &&
-			brokerRecoveryMarker(receipt) &&
-			!gatewayVerified(receipt);
+			brokerRecoveryRequired(receipt);
 		const pendingRelease = receipt?.drainReleasePending === true;
 		if (
 			receipt === undefined ||
@@ -983,6 +994,7 @@ export async function recoverRestartStack(options: RecoverRestartStackOptions): 
 		}
 		receipt.state = "failed";
 		delete receipt.drainReleasePending;
+		receipt.drainPrepared = false;
 		receipt.finishedAt = new Date().toISOString();
 		receipt.detail = "operator recovered after confirming the service manager has no operation in flight";
 		for (const step of receipt.steps) {
@@ -1865,11 +1877,9 @@ async function releaseRestartDrain(
 	// A verified replacement gateway supersedes a broker-sync warning that made the
 	// receipt indeterminate; it must still reattach and release its inherited drain,
 	// even when a later step failed after gateway verification.
-	const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
-	const verifiedGatewayWarning =
-		gatewayRestarted && brokerStep?.result === "ok" && brokerStep.agentSync?.error !== undefined;
+	const verifiedWarning = verifiedBrokerSyncWarning(receipt);
 	const shouldReattachDrain = gatewayRestarted && receipt.drainPrepared === true;
-	if (receipt.state === "indeterminate" && !(shouldReattachDrain && verifiedGatewayWarning)) {
+	if (receipt.state === "indeterminate" && !verifiedWarning) {
 		await closeRestartDrain(restartDrain, restartId);
 		return;
 	}
@@ -1912,17 +1922,15 @@ async function releaseRestartDrain(
 			}
 			const outcome = await reattached.cancel();
 			drainCancelled = outcome !== "transferred";
-			if (outcome === "cancelled" && receipt.state === "indeterminate" && verifiedBrokerSyncWarning(receipt)) {
-				// Preserve the provisioning warning without leaving an inheritable
-				// drain after the fully verified replacement confirmed cancellation.
-				receipt.state = "failed";
-				receipt.finishedAt = new Date(now()).toISOString();
-				receipt.detail = `${receipt.detail ?? "broker agent synchronization failed"}; full stack verified and restart drain cancellation confirmed`;
-				for (const step of receipt.steps) {
-					if (step.label !== "dev.gajaeway.broker") continue;
-					delete step.brokerRecoveryState;
-					delete step.brokerRecoveryReason;
-				}
+			if (
+				outcome === "cancelled" &&
+				receipt.state === "indeterminate" &&
+				verifiedBrokerSyncWarning(receipt) &&
+				!managerUnsettled
+			) {
+				// Preserve the provisioning warning and any later step diagnostics
+				// without leaving an inheritable drain after confirmed cancellation.
+				finalizeVerifiedBrokerSyncWarning(receipt, now);
 				await writeReceipt(options.home, receipt);
 			}
 		} catch (error) {

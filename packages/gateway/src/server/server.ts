@@ -678,6 +678,22 @@ function receiptHasVerifiedGateway(receipt: ReceiptRecord): boolean {
 	});
 }
 
+function receiptCommittedBrokerReplacement(
+	receipt: ReceiptRecord,
+	brokerStep: ReceiptRecord,
+	brokerRecoveryMarker: boolean,
+): boolean {
+	const preparedBroker = receipt.drainPrepared === true && brokerStep.result !== "skipped";
+	// Only an explicitly finalized failed/stale replacement with a terminal
+	// failed/stale broker step proves no broker mutation was committed. Missing,
+	// corrupt, running, or indeterminate evidence stays conservatively committed.
+	const finalizedUncommittedFailure =
+		(receipt.state === "failed" || receipt.state === "stale") &&
+		(brokerStep.result === "failed" || brokerStep.result === "stale") &&
+		!brokerRecoveryMarker;
+	return brokerRecoveryMarker || (preparedBroker && !finalizedUncommittedFailure);
+}
+
 /** Base receipts could record a stopped broker as a terminal failed step with recovery not attempted. */
 function legacyStoppedBrokerFailure(receipt: ReceiptRecord, brokerStep: ReceiptRecord | undefined): boolean {
 	if (receipt.state !== "failed" || brokerStep === undefined) return false;
@@ -713,7 +729,8 @@ function receiptHasBrokerRecoveryMarker(receipt: ReceiptRecord, brokerStep: Rece
 function receiptRequiresBrokerRecoveryFence(receipt: ReceiptRecord): boolean {
 	const brokerStep = brokerReceiptStep(receipt);
 	if (brokerStep === undefined || receiptHasVerifiedGateway(receipt)) return false;
-	return receiptHasBrokerRecoveryMarker(receipt, brokerStep);
+	const brokerRecoveryMarker = receiptHasBrokerRecoveryMarker(receipt, brokerStep);
+	return receiptCommittedBrokerReplacement(receipt, brokerStep, brokerRecoveryMarker);
 }
 
 /** Matches the CLI's conservative committed-broker classification (gateway verified exempts). */
@@ -743,17 +760,12 @@ function classifyBrokerReplacementEvidence(receipt: unknown, restartId: string):
 		}
 	}
 	const brokerRecoveryMarker = receiptHasBrokerRecoveryMarker(record, brokerStep);
-	const preparedBroker = record.drainPrepared === true && brokerStep !== undefined && brokerStep.result !== "skipped";
-	// Only an explicitly finalized failed/stale replacement with a terminal
-	// failed/stale broker step proves no broker mutation was committed. Missing,
-	// corrupt, running, or indeterminate evidence stays conservatively committed.
-	const finalizedUncommittedFailure =
-		(record.state === "failed" || record.state === "stale") &&
-		(brokerStep?.result === "failed" || brokerStep?.result === "stale") &&
-		!brokerRecoveryMarker;
 	return {
 		state: "matching",
-		committed: !gatewayVerified && (brokerRecoveryMarker || (preparedBroker && !finalizedUncommittedFailure)),
+		committed:
+			brokerStep !== undefined &&
+			!gatewayVerified &&
+			receiptCommittedBrokerReplacement(record, brokerStep, brokerRecoveryMarker),
 		brokerVerified,
 		gatewayVerified,
 	};

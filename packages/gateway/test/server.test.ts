@@ -9717,6 +9717,88 @@ test("gateway startup inherits the exact base recovered-broker failed receipt", 
 	}
 });
 
+test("gateway startup inherits a base broker-ok gateway-skipped failed receipt", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-base-broker-ok-gateway-skipped-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+	};
+	const baseReceipt = {
+		id: "base-broker-ok-gateway-skipped",
+		trigger: "update",
+		state: "failed",
+		drainPrepared: true,
+		platform: "darwin",
+		requestedAt: "2026-12-17T00:00:00.000Z",
+		steps: [
+			{ label: "dev.gajaeway.broker", result: "ok", exitStatus: 0 },
+			{
+				label: "dev.gajaeway.adapter-discord",
+				result: "failed",
+				detail: "launchctl kickstart exited with status 3",
+			},
+			{ label: "dev.gajaeway.gateway", result: "skipped" },
+		],
+	};
+	const stackPath = join(directory, "restart-stack.json");
+	await writeFile(stackPath, JSON.stringify(baseReceipt), { mode: 0o600 });
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => "reply",
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	let client: Awaited<ReturnType<typeof connect>> | undefined;
+	try {
+		server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+		client = await connect(config.socketPath);
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		client.send({ v: "0.1", type: "request", id: "held", verb: "gateway.status" });
+		await client.waitForFrame("held");
+		const held = client.frames.find((frame) => frame.id === "held")?.result.readiness;
+		expect(held.ready).toBe(false);
+		expect(held.failure).toMatchObject({ code: "restart_drain_held" });
+		expect(held.failure.detail).toContain("id=base-broker-ok-gateway-skipped");
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "reattach",
+			verb: "gateway.restart.prepare",
+			params: { restartId: "base-broker-ok-gateway-skipped", waitMs: 0 },
+		});
+		await client.waitForFrame("reattach");
+		expect(client.frames.find((frame) => frame.id === "reattach")?.result).toEqual({ ready: true, drained: true });
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "cancel",
+			verb: "gateway.restart.cancel",
+			params: { restartId: "base-broker-ok-gateway-skipped" },
+		});
+		await client.waitForFrame("cancel");
+		expect(client.frames.find((frame) => frame.id === "cancel")?.result).toEqual({ cancelled: false });
+		client.send({ v: "0.1", type: "request", id: "still-held", verb: "gateway.status" });
+		await client.waitForFrame("still-held");
+		const stillHeld = client.frames.find((frame) => frame.id === "still-held")?.result.readiness;
+		expect(stillHeld.ready).toBe(false);
+		expect(stillHeld.failure).toMatchObject({ code: "restart_drain_held" });
+		const persisted = JSON.parse(await readFile(stackPath, "utf8")) as { id?: string; drainPrepared?: boolean };
+		expect(persisted.id).toBe("base-broker-ok-gateway-skipped");
+		expect(persisted.drainPrepared).toBe(true);
+	} finally {
+		client?.close();
+		await server?.stop();
+		server = undefined;
+	}
+});
+
 test.each([
 	false,
 	true,
@@ -9854,6 +9936,82 @@ test.each([
 			});
 			return;
 		}
+		expect(client.frames.find((frame) => frame.id === "ready")?.result.readiness).toMatchObject({
+			ready: true,
+			state: "ready",
+			reason: null,
+			failure: null,
+		});
+	} finally {
+		client?.close();
+		await server?.stop();
+		server = undefined;
+	}
+});
+
+test("gateway startup does not fence a released sync-warning receipt with a failed adapter step", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-released-sync-warning-adapter-failure-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+	};
+	const releasedReceipt = {
+		id: "released-sync-warning-adapter-failure",
+		trigger: "update",
+		state: "failed",
+		drainPrepared: true,
+		platform: "linux",
+		requestedAt: "2026-12-17T00:00:00.000Z",
+		detail:
+			"broker-agent provision exited with status 1; old gateway drain retained; full-stack operator recovery is required because the broker may have stopped before the replacement gateway verified; dev.gajaeway.adapter-discord failed: no running process after restart; replacement gateway verified and restart drain cancellation confirmed",
+		steps: [
+			{
+				label: "dev.gajaeway.broker",
+				result: "ok",
+				detail: "broker-agent provision exited with status 1",
+				agentSync: {
+					command: [
+						"/opt/gajaeway/bin/gajaeway-gateway",
+						"broker-agent",
+						"provision",
+						"--mode",
+						"update",
+						"--lease-wait-ms",
+						"35000",
+					],
+					exitStatus: 1,
+					error: "broker-agent provision exited with status 1",
+				},
+			},
+			{ label: "dev.gajaeway.gateway", result: "ok" },
+			{
+				label: "dev.gajaeway.adapter-discord",
+				result: "failed",
+				detail: "no running process after restart",
+			},
+		],
+	};
+	await writeFile(join(directory, "restart-stack.json"), JSON.stringify(releasedReceipt), { mode: 0o600 });
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => "reply",
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	let client: Awaited<ReturnType<typeof connect>> | undefined;
+	try {
+		server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+		client = await connect(config.socketPath);
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		client.send({ v: "0.1", type: "request", id: "ready", verb: "gateway.status" });
+		await client.waitForFrame("ready");
 		expect(client.frames.find((frame) => frame.id === "ready")?.result.readiness).toMatchObject({
 			ready: true,
 			state: "ready",
