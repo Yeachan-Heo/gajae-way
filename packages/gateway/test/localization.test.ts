@@ -39,6 +39,20 @@ test("detectLanguage handles empty string", () => {
 	assert.equal(detectLanguage("   "), undefined);
 });
 
+test("detectLanguage keeps quoted-only Korean human input", () => {
+	assert.equal(detectLanguage('"안녕하세요. 한국어로 답해 주세요."'), "ko");
+	assert.equal(detectLanguage("> 한국어로 부탁해요"), "ko");
+	assert.equal(detectLanguage("「한국어로 부탁해요」"), "ko");
+	assert.equal(detectLanguage("“한국어로 부탁해요”"), "ko");
+});
+
+test("LocalizationResolver does not fall back to English for quoted-only Korean", () => {
+	const resolver = new LocalizationResolver("en");
+	const quoted = '"안녕하세요. 한국어로 답해 주세요."';
+	assert.equal(resolver.resolveLocale(quoted), "ko");
+	assert(resolver.render("reply.withheld.language", undefined, quoted).includes("한국어"));
+});
+
 test("LocalizationResolver renders English by default", () => {
 	const resolver = new LocalizationResolver("en");
 	const message = resolver.render("turn.held.unresolved");
@@ -121,6 +135,7 @@ test("EN_CATALOG has all expected message IDs", () => {
 		"wake.failure",
 		"handoff.pointer",
 		"handoff.failure",
+		"post.withheld.language",
 	];
 	for (const id of expectedIds) {
 		assert(EN_CATALOG[id], `EN_CATALOG missing ${id}`);
@@ -142,6 +157,7 @@ test("KO_CATALOG has all expected message IDs", () => {
 		"wake.failure",
 		"handoff.pointer",
 		"handoff.failure",
+		"post.withheld.language",
 	];
 	for (const id of expectedIds) {
 		assert(KO_CATALOG[id], `KO_CATALOG missing ${id}`);

@@ -4,7 +4,7 @@
  * appropriate locale, falling back to the configured default.
  */
 
-import { stripNonProse } from "./language-guard";
+import { stripNonProseForLocale } from "./language-guard";
 
 /** Supported locale codes. */
 export type SupportedLocale = "en" | "ko";
@@ -12,7 +12,7 @@ export type SupportedLocale = "en" | "ko";
 /** Detect language from human-readable prose using Hangul ratio heuristic. */
 export function detectLanguage(text: string): SupportedLocale | undefined {
 	if (!text || text.trim().length === 0) return undefined;
-	const readable = stripNonProse(text);
+	const readable = stripNonProseForLocale(text);
 	if (readable.trim().length === 0) return undefined;
 
 	// Count Hangul characters (Korean script) and ASCII/Latin characters (English)
@@ -93,6 +93,8 @@ export const EN_CATALOG: MessageCatalog = {
 		"Handoff to {target} failed: {reason}. Nothing was sent there; the work stays in this conversation.",
 	"reply.withheld.language":
 		"[Language guard] A reply was withheld because it was not written in the conversation language (Korean). Please ask again if you still need it.",
+	"post.withheld.language":
+		"[Language guard] A post to another conversation was withheld because it was not written in the destination conversation's language (Korean). Please ask again if you still need it.",
 };
 
 /** Korean message catalog. */
@@ -125,6 +127,8 @@ export const KO_CATALOG: MessageCatalog = {
 		"{target}로의 핸드오프 실패: {reason}. 아무것도 그곳으로 전송되지 않았고 작업은 이 대화에서 유지됩니다.",
 	"reply.withheld.language":
 		"[언어 가드] 응답이 대화 언어(한국어)로 작성되지 않아 전송을 보류했습니다. 필요하면 다시 요청해 주세요.",
+	"post.withheld.language":
+		"[언어 가드] 다른 대화로 보내려던 게시물이 대상 대화의 언어(한국어)로 작성되지 않아 전송을 보류했습니다. 필요하면 다시 요청해 주세요.",
 };
 
 /**

@@ -4956,7 +4956,7 @@ async function createInboundTurnLifecycle(
 	};
 	/** One localized source notice per turn for language-blocked posts; the deterministic id survives replay. */
 	const deliverBlockedPostNotice = (final: boolean): void => {
-		const notice = runtime.personaSessions.renderConversationNotice("reply.withheld.language", undefined, key);
+		const notice = runtime.personaSessions.renderConversationNotice("post.withheld.language", undefined, key);
 		if (deliveredParts.includes(notice)) return;
 		const noticeId = `gw-lw-${createHash("sha256")
 			.update(JSON.stringify([key, input.turn.triggerMessageId, "post-language-withheld"]))
@@ -5188,7 +5188,7 @@ async function createInboundTurnLifecycle(
 			}
 		}
 		if (source === "terminal" && blockedPostSteps.size > 0 && !localLanguageWithheld) {
-			const notice = runtime.personaSessions.renderConversationNotice("reply.withheld.language", undefined, key);
+			const notice = runtime.personaSessions.renderConversationNotice("post.withheld.language", undefined, key);
 			if (!deliveredParts.includes(notice))
 				planned.push({ body: notice, ...(inboundThreadRoot ? { replyTo: inboundThreadRoot } : {}) });
 		}
@@ -6301,29 +6301,35 @@ function routedDestinationLanguageInstruction(
 	localeFor: (originKey: string) => SupportedLocale,
 ): string {
 	const sourceLocale = localeFor(key);
+	const groupVisible = origin.kind !== "dm" && origin.kind !== "loopback" && origin.threadVisibility !== "private";
 	const destinations = new Map<string, { readonly labels: Set<string>; readonly locale: SupportedLocale }>();
-	const add = (target: OriginRef, label?: string) => {
+	const add = (target: OriginRef, label: string | undefined, explicit: boolean) => {
 		if (!isChatPlatform(target.platform)) return;
 		const targetKey = originKey(target);
 		if (targetKey === key) return;
+		const privateInGroup = groupVisible && (target.kind === "dm" || target.threadVisibility === "private");
+		// A private owner target is implicit config, not an authorized handoff target:
+		// never expose it to a group-visible prompt. An explicitly aliased private
+		// target stays addressable by alias without revealing its canonical key.
+		if (privateInGroup && !explicit) return;
 		const existing = destinations.get(targetKey) ?? { labels: new Set<string>(), locale: localeFor(targetKey) };
 		if (label && label !== targetKey) existing.labels.add(label);
-		existing.labels.add(targetKey);
+		if (!privateInGroup || !label) existing.labels.add(targetKey);
 		destinations.set(targetKey, existing);
 	};
-	for (const [alias, target] of Object.entries(config.handoffTargets ?? {})) add(target, alias);
+	for (const [alias, target] of Object.entries(config.handoffTargets ?? {})) add(target, alias, true);
 	for (const channelKey of Object.keys(config.channels ?? {})) {
 		const namespaced = channelKey.match(/^([a-z]+):(.+)$/);
 		const platform = namespaced?.[1] ?? "discord";
 		const conversationId = namespaced?.[2] ?? channelKey;
 		if ((platform !== "discord" && platform !== "slack" && platform !== "telegram") || !conversationId) continue;
 		try {
-			add(parseOriginKey(`${platform}/channel/${conversationId}`));
+			add(parseOriginKey(`${platform}/channel/${conversationId}`), undefined, true);
 		} catch {
 			// Ignore a config spelling that is not a canonical channel origin.
 		}
 	}
-	if (config.ownerTarget) add(config.ownerTarget.origin);
+	if (config.ownerTarget) add(config.ownerTarget.origin, undefined, false);
 	const crossLanguage = [...destinations.entries()]
 		.filter(([, entry]) => entry.locale !== sourceLocale)
 		.sort(([left], [right]) => left.localeCompare(right))

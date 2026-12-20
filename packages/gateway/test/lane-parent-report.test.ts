@@ -13,6 +13,7 @@ import {
 import { maybeCreateThreadOnMention, settleDiscordDelivery, UnnamedThreads } from "../../adapter-discord/src/main";
 import { discordMessageOrigin } from "../../adapter-discord/src/origin";
 import type { GatewayConfig } from "../src/config";
+import { EN_CATALOG } from "../src/server/localization";
 import { type GatewayServer, startUnixServer, sweepIdleSessions } from "../src/server/server";
 import { Store } from "../src/store";
 import { resolveLaneReportOrigin, workAttemptDeliveryId } from "../src/store/groups/work";
@@ -340,6 +341,39 @@ test("Korean conversation internal lane report carries Korean and rewrites a Jap
 	expect(chatMessages(f).some((frame) => /[\u3040-\u30ff]/.test(frame.payload.text))).toBe(false);
 });
 
+test("standalone one-kana interim is withheld before a terminal rewrite in a Korean conversation", async () => {
+	const origin: OriginRef = {
+		platform: "discord",
+		kind: "thread",
+		conversationId: "thread-ko-kana-interim",
+		parentId: "channel-ko-kana-interim",
+	};
+	const f = await fixture({
+		ownerTarget: origin,
+		channels: { "channel-ko-kana-interim": { engagement: "open" as const, audience: "all" as const } },
+	});
+	const persona = await startPersonaTurn(f, origin, "ko-kana-interim-human", "한국어로 답해 주세요.");
+	f.port.emitAssistant(persona.sessionId, "あ", "standalone-kana-interim", persona.opRef);
+	await Bun.sleep(30);
+	expect(chatMessages(f).some((message) => message.payload.text.includes("あ"))).toBe(false);
+	f.port.complete(persona.opRef, "修正内容と判定結果の独立確認も始めました。");
+	const rewrite = (
+		await eventually(
+			() => f.port.sends,
+			(sends) => sends.some((send) => send.text.includes("Rewrite that reply now in Korean only")),
+			"terminal Korean rewrite request",
+		)
+	).find((send) => send.text.includes("Rewrite that reply now in Korean only"))!;
+	expect(chatMessages(f).some((message) => message.payload.text.includes("あ"))).toBe(false);
+	f.port.complete(rewrite.opRef, "수정 내용과 판정 결과를 확인했습니다.");
+	await eventually(
+		() => chatMessages(f),
+		(messages) => messages.some((message) => message.payload.text.includes("수정 내용과 판정 결과")),
+		"rewritten Korean reply",
+	);
+	expect(chatMessages(f).some((message) => /[\u3040-\u30ff]/.test(message.payload.text))).toBe(false);
+});
+
 test("Korean reply hands off a Japanese note to another room without a source-language rewrite", async () => {
 	const origin: OriginRef = { platform: "discord", kind: "channel", conversationId: "ko-handoff-source" };
 	const f = await fixture({
@@ -445,6 +479,82 @@ test("English reply gets Korean destination context for a cross-locale post", as
 					message.payload.text.includes("요약을 한국어로"),
 			),
 		"Korean destination post",
+	);
+});
+
+test("group prompt omits the private owner DM key from cross-language destinations", async () => {
+	const source: OriginRef = { platform: "discord", kind: "channel", conversationId: "group-prompt-source" };
+	const ownerDm: OriginRef = {
+		platform: "discord",
+		kind: "dm",
+		conversationId: "private-owner-dm",
+		peerId: "private-owner-dm",
+	};
+	const koreanTarget: OriginRef = { platform: "discord", kind: "channel", conversationId: "group-prompt-ko-target" };
+	const f = await fixture({
+		ownerTarget: ownerDm,
+		channels: {
+			"group-prompt-source": { engagement: "open" as const, audience: "all" as const },
+			"group-prompt-ko-target": { engagement: "open" as const, audience: "all" as const },
+		},
+		handoffTargets: { "ko-room": koreanTarget },
+	});
+	for (const [messageId, target] of [
+		["owner-dm-human", ownerDm],
+		["ko-target-human", koreanTarget],
+	] as const) {
+		f.database.transaction((tx) =>
+			f.database.inbox.enqueue(tx, {
+				messageId,
+				originKey: originKey(target),
+				originRefJson: JSON.stringify(target),
+				body: "한국어로 부탁해요.",
+			}),
+		);
+	}
+	const persona = await startPersonaTurn(f, source, "group-prompt-human", "Please hand this off.");
+	expect(persona.text).toContain("Cross-room routing language");
+	expect(persona.text).toContain("ko-room / discord/channel/group-prompt-ko-target");
+	expect(persona.text).not.toContain(originKey(ownerDm));
+	expect(persona.text).not.toContain("private-owner-dm");
+	f.port.complete(persona.opRef, "[SILENT]");
+	await eventually(
+		() => f.database.inbox.turnRow(persona.opRef)?.turn_state,
+		(state) => state === "done",
+		"group turn settled",
+	);
+});
+
+test("explicit private DM handoff alias is listed without its canonical key in a group prompt", async () => {
+	const source: OriginRef = { platform: "discord", kind: "channel", conversationId: "group-owner-alias-source" };
+	const ownerDm: OriginRef = {
+		platform: "discord",
+		kind: "dm",
+		conversationId: "owner-alias-secret",
+		peerId: "owner-alias-secret",
+	};
+	const f = await fixture({
+		ownerTarget: ownerDm,
+		channels: { "group-owner-alias-source": { engagement: "open" as const, audience: "all" as const } },
+		handoffTargets: { "owner-dm": ownerDm },
+	});
+	f.database.transaction((tx) =>
+		f.database.inbox.enqueue(tx, {
+			messageId: "owner-dm-alias-human",
+			originKey: originKey(ownerDm),
+			originRefJson: JSON.stringify(ownerDm),
+			body: "한국어로 부탁해요.",
+		}),
+	);
+	const persona = await startPersonaTurn(f, source, "group-owner-alias-human", "Please hand this off.");
+	expect(persona.text).toContain("owner-dm -> Korean (ko)");
+	expect(persona.text).not.toContain(originKey(ownerDm));
+	expect(persona.text).not.toContain("owner-alias-secret");
+	f.port.complete(persona.opRef, "[SILENT]");
+	await eventually(
+		() => f.database.inbox.turnRow(persona.opRef)?.turn_state,
+		(state) => state === "done",
+		"group alias turn settled",
 	);
 });
 
@@ -622,6 +732,54 @@ test("Korean reply with a Japanese post to a Korean destination is withheld by d
 		chatMessages(f).some(
 			(message) =>
 				message.payload.origin.conversationId === "ko-post-ko-target" && message.payload.text.includes("修正内容"),
+		),
+	).toBe(false);
+});
+
+test("a language-blocked routed post notice names the destination language in the source locale", async () => {
+	const origin: OriginRef = { platform: "discord", kind: "channel", conversationId: "en-post-notice-source" };
+	const target: OriginRef = { platform: "discord", kind: "channel", conversationId: "en-post-notice-ko-target" };
+	const f = await fixture({
+		ownerTarget: origin,
+		channels: {
+			"en-post-notice-source": { engagement: "open" as const, audience: "all" as const },
+			"en-post-notice-ko-target": { engagement: "open" as const, audience: "all" as const },
+		},
+	});
+	f.database.transaction((tx) =>
+		f.database.inbox.enqueue(tx, {
+			messageId: "en-post-notice-target-human",
+			originKey: originKey(target),
+			originRefJson: JSON.stringify(target),
+			body: "한국어로 부탁해요.",
+		}),
+	);
+	const persona = await startPersonaTurn(f, origin, "en-post-notice-human", "Post the summary to the Korean room.");
+	f.port.complete(
+		persona.opRef,
+		"[POST:discord/channel/en-post-notice-ko-target] 修正内容と判定結果の独立確認も始めました。 [POSTDONE]",
+	);
+	await eventually(
+		() => chatMessages(f),
+		(messages) =>
+			messages.some(
+				(message) =>
+					message.payload.origin.conversationId === "en-post-notice-source" &&
+					message.payload.text === EN_CATALOG["post.withheld.language"],
+			),
+		"English source notice naming destination language",
+	);
+	const notices = chatMessages(f)
+		.filter((message) => message.payload.origin.conversationId === "en-post-notice-source")
+		.map((message) => message.payload.text);
+	expect(notices).toContain(EN_CATALOG["post.withheld.language"]);
+	expect(notices.join("\n")).toContain("destination conversation's language (Korean)");
+	expect(notices.join("\n")).not.toContain("the conversation language (Korean)");
+	expect(
+		chatMessages(f).some(
+			(message) =>
+				message.payload.origin.conversationId === "en-post-notice-ko-target" &&
+				message.payload.text.includes("修正内容"),
 		),
 	).toBe(false);
 });

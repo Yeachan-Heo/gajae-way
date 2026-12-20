@@ -60,6 +60,14 @@ test("kana guard ignores an isolated kana character but checks the ratio thresho
 	expect(checkKanaGuard("이것은 カメ 입니다.", "ko")).toBeDefined();
 });
 
+test("kana guard rejects a standalone one-kana utterance but allows isolated kana in Korean prose", () => {
+	expect(checkKanaGuard("あ", "ko")).toBeDefined();
+	expect(checkKanaGuard("ア", "ko")).toBeDefined();
+	expect(checkKanaGuard("あ。", "ko")).toBeDefined();
+	expect(checkKanaGuard("「あ」", "ko")).toBeDefined();
+	expect(checkKanaGuard("이것은 カ 입니다.", "ko")).toBeUndefined();
+});
+
 test("language instructions carry Korean and English conversation language explicitly", () => {
 	expect(conversationLanguageInstruction("ko")).toContain("Korean (ko)");
 	expect(conversationLanguageInstruction("ko")).toContain("Do not answer in Japanese");
@@ -84,6 +92,14 @@ test("locale resolution ignores code and log blocks so ASCII-heavy Korean stays 
 	const resolver = new LocalizationResolver("en");
 	expect(resolver.resolveLocale(text)).toBe("ko");
 	expect(checkKanaGuard("修正内容と判定結果の独立確認も始めました。", resolver.resolveLocale(text))).toBeDefined();
+});
+
+test("quoted-only Korean input resolves Korean and activates the kana guard", () => {
+	const resolver = new LocalizationResolver("en");
+	for (const input of ['"안녕하세요. 한국어로 답해 주세요."', "> 한국어로 부탁해요", "「한국어로 부탁해요」"]) {
+		expect(resolver.resolveLocale(input)).toBe("ko");
+		expect(checkKanaGuard("修正内容と判定結果の独立確認も始めました。", resolver.resolveLocale(input))).toBeDefined();
+	}
 });
 
 test("kana guard ignores Discord multiline quotes through the end of the message", () => {

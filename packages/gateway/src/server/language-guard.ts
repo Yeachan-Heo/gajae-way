@@ -60,13 +60,17 @@ function isHan(codePoint: number): boolean {
  * not exempt: effectiveProse falls back to its underlying text so a fully
  * quoted or fenced language switch cannot bypass the guard.
  */
-export function stripNonProse(text: string): string {
+function stripCodeAndTechnical(text: string): string {
 	return stripTechnicalTokens(text)
 		.replace(/```[\s\S]*?```/g, " ")
 		.replace(/~~~[\s\S]*?~~~/g, " ")
 		.replace(/`[^`\n]*`/g, " ")
 		.replace(/https?:\/\/\S+/gi, " ")
-		.replace(/<[#@!&][^>\n]+>/g, " ")
+		.replace(/<[#@!&][^>\n]+>/g, " ");
+}
+
+export function stripNonProse(text: string): string {
+	return stripCodeAndTechnical(text)
 		.replace(/^[ \t]*>>>[\s\S]*$/m, " ")
 		.replace(/^[ \t]*>.*$/gm, " ")
 		.replace(/"[^"\n]*"/g, " ")
@@ -77,6 +81,15 @@ export function stripNonProse(text: string): string {
 		.replace(/«[^»\n]*»/g, " ")
 		.replace(/„[^“\n]*“/g, " ")
 		.replace(/(^|[^\p{L}\p{N}])'[^'\n]*'(?=$|[^\p{L}\p{N}])/gu, "$1 ");
+}
+
+/**
+ * Text inspected for an incoming human message's language. Code and technical
+ * tokens are stripped as in replies, but quoted text is kept because a message
+ * that is only a quote still carries the speaker's language.
+ */
+export function stripNonProseForLocale(text: string): string {
+	return stripCodeAndTechnical(text).replace(/^[ \t]*>{1,3}[ \t]?/gm, " ");
 }
 
 function stripProtocolTokens(text: string): string {
@@ -187,7 +200,8 @@ export function checkKanaGuard(
 	if (conversationLanguage !== "ko") return undefined;
 	const { text: prose, exemptOnly } = effectiveProse(text);
 	const stats = scriptStats(prose);
-	if (stats.kanaCount >= MIN_KANA_COUNT && stats.kanaRatio > KANA_RATIO_THRESHOLD) {
+	const standaloneKana = stats.kanaCount >= 1 && stats.hangulCount === 0 && stats.kanaCount === stats.letterCount;
+	if ((stats.kanaCount >= MIN_KANA_COUNT && stats.kanaRatio > KANA_RATIO_THRESHOLD) || standaloneKana) {
 		return {
 			blocked: true,
 			code: "kana_in_korean_conversation",
