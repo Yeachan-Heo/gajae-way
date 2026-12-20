@@ -84,7 +84,14 @@ test("Slack reactions describe routing, unknown emoji, engagement, and removal",
 		targetMessageId: "C1:1.2",
 		emoji: "custom:custom",
 		action: "add",
-		engagement: { mentioned: false, group: true, authorId: "U1", authorName: "Alice", channelLabel: "general" },
+		engagement: {
+			mentioned: false,
+			group: true,
+			authorId: "U1",
+			authorIsBot: false,
+			authorName: "Alice",
+			channelLabel: "general",
+		},
 	});
 	const direct = describeSlackReaction(
 		{ ...event, type: "reaction_removed", reaction: "+1", item: { ...event.item, channel: "D1" } },
@@ -101,6 +108,20 @@ test("Slack reactions describe routing, unknown emoji, engagement, and removal",
 		{ ...event.item, ts: "" },
 	])
 		expect(describeSlackReaction({ ...event, item }, "BOT")).toBeUndefined();
+	// Another bot's reaction is carried with authorIsBot when the user directory knows it;
+	// cache misses are classified/resolved by the adapter before this descriptor is called.
+	const bot = describeSlackReaction(event, "BOT", {
+		userName: () => "other-bot",
+		channelName: () => "general",
+		isBot: (id) => id === "U1",
+	});
+	expect(bot?.engagement.authorIsBot).toBe(true);
+	expect(
+		describeSlackReaction(event, "BOT", { userName: () => "a", channelName: () => "c" })?.engagement.authorIsBot,
+	).toBe(false);
+	// Our own bot user id is ignored in both add and remove.
+	expect(describeSlackReaction(event, "U1")).toBeUndefined();
+	expect(describeSlackReaction({ ...event, type: "reaction_removed" }, "U1")).toBeUndefined();
 });
 
 test("settleSlackReaction with action 'add' calls api.addReaction", async () => {

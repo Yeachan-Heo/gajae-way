@@ -155,6 +155,12 @@ export class StoreCore {
 		return this.#database.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()?.journal_mode ?? "unknown";
 	}
 
+	schemaMigrationAppliedAt(version: number): string | undefined {
+		return this.#database
+			.query<{ applied_at: string }, [number]>("SELECT applied_at FROM schema_migrations WHERE version = ?")
+			.get(version)?.applied_at;
+	}
+
 	get instanceId(): string {
 		const row = this.#database
 			.query<{ value: string }, [string]>("SELECT value FROM meta WHERE key = ?")

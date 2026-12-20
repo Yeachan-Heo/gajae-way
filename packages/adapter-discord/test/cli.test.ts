@@ -17,7 +17,7 @@ function handleGatewayPeer(socket: Socket): void {
 	});
 	let negotiated = false;
 	socket.on("data", () => {
-		if (negotiated) return;
+		if (negotiated || !socket.writable) return;
 		negotiated = true;
 		socket.write(
 			encodeFrame({

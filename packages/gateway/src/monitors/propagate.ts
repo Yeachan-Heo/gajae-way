@@ -83,7 +83,7 @@ import {
 	unavailableCompactionPort,
 } from "./compaction";
 import { readMonitorProcedure } from "./procedure";
-import type { MonitorRegistry } from "./registry";
+import { MONITOR_PENDING_SESSION_RESET_PREFIX, type MonitorRegistry, monitorPendingSessionResetKey } from "./registry";
 import { cronMatches, nextCronFire } from "./triggers/cron";
 
 function cronPeriodMs(monitor: MonitorRecord, firedAt: string): number | undefined {
@@ -445,6 +445,8 @@ export class MonitorPropagator {
 	/** Re-entrancy guard: only one reconcile sweep may run at a time in this process. */
 	#reconciling = false;
 	#retiredSweep: Promise<void> | undefined;
+	#retiredSweepPending = false;
+	#retiredSweepDrain = false;
 	/** Shared by inline and background retirement attempts in this process. */
 	#retiringKeys = new Set<string>();
 	/** In-flight dispatch promises per event, for awaitable submission. */
@@ -572,6 +574,95 @@ export class MonitorPropagator {
 	/** Future monitor turns inherit the latest gateway default unless explicitly overridden. */
 	setDefaultModel(model: GjcModelSelection): void {
 		this.#model = model;
+	}
+
+	/**
+	 * Recreates every bound monitor session origin for this monitor. Used when a
+	 * monitor's explicit model override is cleared while no gateway default remains:
+	 * `session.setModel` can apply a new model but cannot unset one, so an existing
+	 * bound session would otherwise keep running the old model. Rotation is
+	 * serialized per origin with dispatch and retires the old host through the
+	 * existing idle-fenced cleanup path.
+	 */
+	async recreateMonitorSessions(
+		monitorId: string,
+		reason: string,
+		options: { readonly requirePending?: boolean } = {},
+	): Promise<void> {
+		const monitor = this.#registry.get(monitorId);
+		if (!monitor) {
+			this.#database.core.metaDelete(monitorPendingSessionResetKey(monitorId));
+			return;
+		}
+		const origins = new Map<string, OriginRef>();
+		const eventTypes = new Set<string>(monitor.eventTypes);
+		eventTypes.add(CATCH_ALL_EVENT_ORIGIN.conversationId);
+		for (const eventType of eventTypes) {
+			const origin = monitorOriginForEvent(monitor, eventType);
+			origins.set(originKey(origin), origin);
+		}
+		// Also sweep persisted origins for event types removed from the monitor:
+		// re-adding a type must not resurrect a session that still holds the old model.
+		for (const origin of this.#database.bindings.monitorSessionOrigins(monitor.monitorId)) {
+			origins.set(originKey(origin), origin);
+		}
+		for (const [key, origin] of origins) {
+			await this.#sessionPort.runExclusive(key, async () => {
+				if (
+					options.requirePending &&
+					this.#database.core.metaGet(monitorPendingSessionResetKey(monitor.monitorId)) === undefined
+				)
+					return;
+				this.#rotateMonitorSessionLocked(origin, monitor.monitorId, reason);
+			});
+		}
+		// Retain the durable intent until every bound origin has been rotated; a
+		// crash mid-loop replays the whole idempotent sweep next boot.
+		this.#database.core.metaDelete(monitorPendingSessionResetKey(monitorId));
+		this.#startRetiredSessionSweep(true);
+	}
+
+	/** Recover durable model-clear session resets before any monitor dispatch. */
+	async recoverPendingModelResets(): Promise<void> {
+		const keys = this.#database.core.metaKeysInRange(
+			MONITOR_PENDING_SESSION_RESET_PREFIX,
+			`${MONITOR_PENDING_SESSION_RESET_PREFIX}\uffff`,
+		);
+		for (const key of keys) {
+			const monitorId = key.slice(MONITOR_PENDING_SESSION_RESET_PREFIX.length);
+			await this.recreateMonitorSessions(monitorId, "model_default_changed", { requirePending: true });
+		}
+	}
+
+	#rotateMonitorSessionLocked(origin: OriginRef, monitorId: string, reason: string): void {
+		const key = originKey(origin);
+		const current = this.#database.bindings.getSessionRecord(key);
+		if (!current?.sessionId) return;
+		const retired = {
+			sessionId: current.sessionId,
+			epoch: current.epoch,
+			retiredAt: this.#now(),
+		};
+		this.#database.transaction((tx) => {
+			this.#database.core.metaSet(`monitor_retired_session:${key}:${current.sessionId}`, JSON.stringify(retired));
+			this.#database.core.metaDelete(monitorContextBudgetArmKey(key));
+			this.#database.core.metaDelete(monitorRollHandoffKey(key));
+			this.#database.bindings.rotateEpoch(tx, key, JSON.stringify(origin));
+		});
+		this.#appliedModels.delete(current.sessionId);
+		this.#appliedServiceTiers.delete(current.sessionId);
+		const state = this.#safetyState(key);
+		state.pendingRoll = undefined;
+		state.lastContextTokens = undefined;
+		state.stalledSessionId = undefined;
+		state.contextFailures = 0;
+		state.executorFailures = 0;
+		state.orphanedExecutorFailures = 0;
+		state.protocolFailures = 0;
+		state.busyFailures = 0;
+		state.priorRunBusyFailures = 0;
+		state.turns = 0;
+		console.info(`monitor session recreated for ${key} (monitor ${monitorId}): reason=${reason}`);
 	}
 
 	/**
@@ -868,6 +959,7 @@ export class MonitorPropagator {
 		this.reconcileCoverage();
 		this.reapStale();
 		this.#startRetiredSessionSweep();
+		await this.recoverPendingModelResets();
 		if (this.#reconciling) {
 			// Yield once so a caller racing the first sweep observes its claimed work
 			// rather than an artificial pre-bind microtask gap in the shared port.
@@ -1521,6 +1613,10 @@ export class MonitorPropagator {
 			);
 			return;
 		}
+		// A durable model-clear reset runs before any dispatch for this monitor,
+		// even if startup reconciliation has not reached it yet.
+		if (this.#database.core.metaGet(monitorPendingSessionResetKey(monitor.monitorId)) !== undefined)
+			await this.recreateMonitorSessions(monitor.monitorId, "model_default_changed", { requirePending: true });
 		// A second interruption between per-event fences must not split a
 		// recovered catch-up batch. The lease ID still identifies this attempt.
 		const priorBatch = rows[0]?.batch_id;
@@ -1688,6 +1784,10 @@ export class MonitorPropagator {
 			// One generic port owns all same-origin authoring serialization; monitor
 			// leases remain active while a prior call is awaiting a terminal receipt.
 			await this.#sessionPort.runExclusive(sessionOriginKey, async () => {
+				// Close the race where a reset was committed while this dispatch was
+				// waiting behind the origin lock.
+				if (this.#database.core.metaGet(monitorPendingSessionResetKey(monitor.monitorId)) !== undefined)
+					this.#rotateMonitorSessionLocked(sessionOrigin, monitor.monitorId, "model_default_changed");
 				// The pre-claim stage records prior dispatch. Reconcile spends retry
 				// budget even for admitted rows that have never reached a session.
 				const replayedBatch = claimed.some((row) => row.stage !== "admitted");
@@ -3542,20 +3642,46 @@ export class MonitorPropagator {
 	retiredSessionSweepSettled(): Promise<void> {
 		return this.#retiredSweep ?? Promise.resolve();
 	}
-	#startRetiredSessionSweep(): void {
-		if (this.#closing || this.#retiredSweep) return;
+	#startRetiredSessionSweep(drain = false): void {
+		if (this.#closing) return;
+		if (drain) {
+			this.#retiredSweepDrain = true;
+			this.#retiredSweepPending = true;
+		} else if (this.#retiredSweep) {
+			return;
+		} else {
+			this.#retiredSweepPending = true;
+		}
+		if (this.#retiredSweep) return;
 		this.#retiredSweep = this.#sweepRetiredSessions()
 			.catch(() => console.error("monitor retired session sweep failed"))
 			.finally(() => {
 				this.#retiredSweep = undefined;
+				if (this.#retiredSweepPending) this.#startRetiredSessionSweep();
 			});
 	}
 	/** Removed monitors have no future dispatch, but their retired hosts still need cleanup. */
 	async #sweepRetiredSessions(): Promise<void> {
-		await this.#retireRolledSessions();
+		let followingPass = false;
+		while (!this.#closing) {
+			const drain = this.#retiredSweepDrain;
+			this.#retiredSweepPending = false;
+			const more = await this.#retireRolledSessions(undefined, drain && followingPass);
+			if (this.#closing) return;
+			if (this.#retiredSweepPending || (drain && more)) {
+				followingPass = true;
+				continue;
+			}
+			this.#retiredSweepDrain = false;
+			return;
+		}
 	}
-	/** Bound both sweep paths to two attempts, with shared fair ordering and counter repair. */
-	async #retireRolledSessions(sessionOriginKey?: string): Promise<void> {
+	/**
+	 * Bound each sweep path to two attempts, with shared fair ordering and counter repair.
+	 * Returns whether another pass should try still-unattempted retired records; follow-up
+	 * passes only take unattempted records so held hosts do not spin inside one sweep.
+	 */
+	async #retireRolledSessions(sessionOriginKey?: string, unattemptedOnly = false): Promise<boolean> {
 		try {
 			const prefix = sessionOriginKey ? `monitor_retired_session:${sessionOriginKey}:` : "monitor_retired_session:";
 			const records = this.#database.core.metaKeysInRange(prefix, `${prefix}\uffff`).flatMap((key) => {
@@ -3602,14 +3728,20 @@ export class MonitorPropagator {
 				});
 				lastAttemptAt = records.length;
 			}
-			for (const pending of records.filter(({ key }) => !this.#retiringKeys.has(key)).slice(0, 2)) {
+			const eligible = records.filter(
+				({ key, record }) => !this.#retiringKeys.has(key) && (!unattemptedOnly || record.lastAttemptAt === undefined),
+			);
+			for (const pending of eligible.slice(0, 2)) {
 				if (this.#closing) break;
 				lastAttemptAt = Math.min(Number.MAX_SAFE_INTEGER, Math.max(this.#now(), lastAttemptAt + 1));
 				await this.#attemptRetiredSession(pending, lastAttemptAt);
 			}
+			if (this.#closing) return false;
+			return eligible.slice(2).some(({ record }) => record.lastAttemptAt === undefined);
 		} catch {
 			// Retirement availability must never prevent authoring or monitor recovery.
 			console.error(`monitor retired session sweep for ${sessionOriginKey ?? "all origins"}: outcome=error`);
+			return false;
 		}
 	}
 	/** Final synchronous authorization protects close without taking a dispatch lock. */

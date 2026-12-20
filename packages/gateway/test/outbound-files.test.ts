@@ -243,7 +243,11 @@ test("a file under the gateway home outside the workspace is refused with a visi
 });
 
 test("a readable file outside the workspace is refused with a visible note, never uploaded", async () => {
-	const { client } = await gateway(() => "호스트 파일입니다\nMEDIA:/etc/hosts");
+	const { client } = await gateway(async () => {
+		// Exercise a turn that outlasts the former 300 ms settle window.
+		await Bun.sleep(450);
+		return "호스트 파일입니다\nMEDIA:/etc/hosts";
+	});
 	sendMessage(client, SLACK_ORIGIN, SLACK_TRIGGER);
 	await waitForReply(client);
 	const delivered = messages(client.frames);

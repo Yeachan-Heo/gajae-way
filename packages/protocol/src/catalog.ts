@@ -1402,7 +1402,9 @@ export interface ChatReactResult {
  * Inbound reaction (engagement.reaction): someone reacted to a message, or took
  * their reaction back. This is engagement metadata and NEVER a turn: it is
  * recorded as conversation context for the next engaged turn to read, and it does
- * not wake the persona. `engaged` is therefore always false.
+ * not wake the persona. `engaged` is therefore always false. Reactions from bots
+ * (including this gateway's own progress markers), marked `engagement.authorIsBot`,
+ * are not recorded: `recorded` is false so progress noise never reaches unread context.
  */
 export interface EngagementReactionParams {
 	readonly origin: OriginRef;

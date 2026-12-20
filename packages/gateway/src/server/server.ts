@@ -141,6 +141,7 @@ import {
 } from "../orchestrator/session-principal";
 import { SweepLimiter } from "../orchestrator/sweep-limiter";
 import {
+	deterministicHeldLocalDeliveryId,
 	deterministicHeldPostDeliveryId,
 	deterministicInterimDeliveryId,
 	deterministicPostDeliveryId,
@@ -200,6 +201,11 @@ import {
 	modelChangeRefusedText,
 	ProviderModelCatalog,
 } from "./model-command";
+import {
+	applyMonitorModelCommand,
+	monitorModelCommandReceiptKey,
+	parseMonitorModelCommandReceipt,
+} from "./monitor-model-command";
 import { checkOutboundFile, deterministicFileDeliveryId } from "./outbound-files";
 import { type PanelResponseKind, PermissionPanels } from "./permission-panels";
 import { RestartNotices, restartNoticeText } from "./restart-notice";
@@ -3127,7 +3133,7 @@ async function handleRequest(
 						targetMessageId?: unknown;
 						emoji?: unknown;
 						action?: unknown;
-						engagement?: { authorId?: unknown; authorName?: unknown };
+						engagement?: { authorId?: unknown; authorName?: unknown; authorIsBot?: unknown };
 				  }
 				| undefined;
 			let origin: ReturnType<typeof validateOriginRef>;
@@ -3158,6 +3164,24 @@ async function handleRequest(
 			const targetMessageId = params.targetMessageId.trim();
 			const authorId = params.engagement.authorId;
 			const actor = typeof params.engagement.authorName === "string" ? params.engagement.authorName : undefined;
+			// Adapters must state whether the reactor is a bot. A legacy adapter that
+			// omits classification is rejected rather than treating an unclassified bot
+			// as a person after the schema migration has already run.
+			if (typeof params.engagement?.authorIsBot !== "boolean")
+				throw new ProtocolError("invalid_params", "engagement.reaction requires engagement.authorIsBot classification");
+			// Bot reactions (our own progress markers and other bots' automation) are not
+			// conversation input: recording them buries human messages under reaction
+			// add/remove noise in the next turn's unread block.
+			const reactorIsBot = params.engagement.authorIsBot;
+			if (reactorIsBot) {
+				connection.write({
+					v: PROFILE_VERSION,
+					type: "response",
+					id: request.id,
+					result: { recorded: false, engaged: false },
+				});
+				return;
+			}
 			// A REMOVAL means the reactor took the signal back. It is recorded as its own
 			// entry instead of erasing the add, because the persona may already have read
 			// the add: the honest record is "reacted, then un-reacted", not "never reacted".
@@ -3458,6 +3482,17 @@ function chatEngagement(
 	return { muteKey, mutedThread, muteAddressed, threadFollowUpForEngagement, engagementDecision };
 }
 
+const BOT_ADDRESSED_CONTROL_COMMAND = /^\/(new|reset|restart|model|monitor)@[A-Za-z0-9_]+(?=$|[ \t])/;
+
+/**
+ * Telegram group commands are addressed as `/command@bot_username`. Strip that
+ * suffix from recognised control commands so they dispatch like `/command`,
+ * while leaving ordinary messages and unknown commands untouched.
+ */
+function normalizeBotAddressedControlCommand(text: string): string {
+	const match = text.match(BOT_ADDRESSED_CONTROL_COMMAND);
+	return match ? `/${match[1]}${text.slice(match[0].length)}` : text;
+}
 async function sendChat(
 	connection: Connection,
 	request: RequestFrame,
@@ -3492,16 +3527,19 @@ async function sendChat(
 		throw new ProtocolError("invalid_params", "chat.send requires non-empty text");
 	if (typeof params.messageId === "string" && isInternalReportMessageId(params.messageId))
 		throw new ProtocolError("invalid_params", "internal report identifiers cannot be sent to chat");
-	const userText: string =
+	const rawUserText: string =
 		params.text ||
 		`The user sent ${promptImages.length} image${promptImages.length === 1 ? "" : "s"} without accompanying text.`;
+	const userText = normalizeBotAddressedControlCommand(rawUserText);
 	if (
 		promptImages.length > 0 &&
 		(userText === "/new" ||
 			userText === "/reset" ||
 			userText === "/restart" ||
 			userText === "/model" ||
-			userText.startsWith("/model "))
+			userText.startsWith("/model ") ||
+			userText === "/monitor" ||
+			userText.startsWith("/monitor "))
 	)
 		throw new ProtocolError("invalid_params", "chat.send cannot combine prompt images with control commands");
 	let origin: ReturnType<typeof validateOriginRef>;
@@ -3511,6 +3549,18 @@ async function sendChat(
 		throw new ProtocolError("invalid_params", "chat.send requires a valid origin");
 	}
 	const key = originKey(origin);
+	const sweptDuplicate = (id: string): boolean => {
+		const sweptOrigin = options.database.inbox.discordSweptOrigin(id);
+		if (sweptOrigin === undefined) return false;
+		if (sweptOrigin === key) return true;
+		if (
+			origin.kind === "channel" &&
+			(options.database.inbox.discordSweptStarterParent(id) === origin.conversationId ||
+				options.database.inbox.discordLegacyStarterParent(id) === origin.conversationId)
+		)
+			return true;
+		throw new ProtocolError("invalid_params", "messageId was already accepted in another origin");
+	};
 	const threadFollowUp = origin.kind === "thread" && threadFollowUpEngaged(origin, key, options.database.inbox);
 	const replyToMessageId =
 		typeof params.engagement?.replyTo?.messageId === "string" && params.engagement.replyTo.messageId
@@ -3576,7 +3626,140 @@ async function sendChat(
 		}
 		return;
 	}
-	if (params.text === "/restart") {
+	if (userText === "/monitor" || userText.startsWith("/monitor ")) {
+		// `/monitor model` changes a scheduled monitor's model, the same authority
+		// as `/model`: engagement authorization first, then the owner gate.
+		if (
+			!commandAuthorised(origin, runtime.config, params.engagement, threadFollowUp, connection) ||
+			(origin.platform !== "loopback" && !ownerAuthoredOn(origin, runtime.config, params.engagement, connection))
+		) {
+			connection.write({
+				v: PROFILE_VERSION,
+				type: "response",
+				id: request.id,
+				result: { turnId: null, engaged: false },
+			});
+			return;
+		}
+		const inboundMessageId = typeof params.messageId === "string" && params.messageId ? params.messageId : undefined;
+		const receiptKey =
+			origin.platform !== "loopback" && inboundMessageId
+				? monitorModelCommandReceiptKey(key, inboundMessageId)
+				: undefined;
+		const receipt = receiptKey ? parseMonitorModelCommandReceipt(options.database.core.metaGet(receiptKey)) : undefined;
+		if (receipt) {
+			connection.write({
+				v: PROFILE_VERSION,
+				type: "response",
+				id: request.id,
+				result: { turnId: receipt.turnId, engaged: true },
+			});
+			const delivery = runtime.delivery.prepare(
+				receipt.turnId,
+				origin,
+				receipt.text,
+				receipt.replyToMessageId,
+				receipt.deliveryId,
+			);
+			if (delivery) broadcastDelivery(runtime, delivery);
+			return;
+		}
+		// Before `/monitor` was extracted as a command, an addressed message was
+		// persisted as ordinary chat under its mention-thread origin. A recovered
+		// Slack message from that version must be acknowledged as already accepted,
+		// not reinterpreted as a fresh monitor mutation, even after inbox retention
+		// pruned its row and left only the sweep's durable identity marker.
+		if (
+			receiptKey &&
+			inboundMessageId &&
+			(options.database.inbox.messageExists(inboundMessageId) ||
+				options.database.inbox.slackSweptOrigin(inboundMessageId) !== undefined ||
+				(origin.platform === "discord" && sweptDuplicate(inboundMessageId)))
+		) {
+			connection.write({
+				v: PROFILE_VERSION,
+				type: "response",
+				id: request.id,
+				result: { turnId: null, engaged: true },
+			});
+			return;
+		}
+		// A pre-/monitor Slack binary handled such a message as ordinary chat and its
+		// older sweep deleted the inbox row without a durable marker. Messages older
+		// than the upgrade cutover are legacy history, not a fresh command.
+		if (receiptKey && inboundMessageId && origin.platform === "slack") {
+			const legacyCutoffMs = options.database.inbox.slackMonitorCommandLegacyCutoffMs();
+			const messageTimestampMs = slackMessageTimestampMs(inboundMessageId);
+			if (legacyCutoffMs !== undefined && messageTimestampMs !== undefined && messageTimestampMs < legacyCutoffMs) {
+				connection.write({
+					v: PROFILE_VERSION,
+					type: "response",
+					id: request.id,
+					result: { turnId: null, engaged: true },
+				});
+				return;
+			}
+		}
+		const sharedOrigin = origin.platform !== "loopback" && origin.kind !== "dm";
+		const providerModels = sharedOrigin ? [] : await (runtime.providerModels?.list() ?? []);
+		const turnId = crypto.randomUUID();
+		const deliveryId = origin.platform === "loopback" ? undefined : crypto.randomUUID();
+		const outcome = await applyMonitorModelCommand(userText, {
+			registry: runtime.registry,
+			agentDir: options.broker?.agentDir ?? runtime.config.gjc.agentDir,
+			configModel: runtime.config.model,
+			providerModels,
+			sharedOrigin,
+			...(receiptKey && deliveryId
+				? {
+						persistReceipt: (outcome) => {
+							const stored = {
+								text: outcome.text,
+								turnId,
+								deliveryId,
+								...(replyToMessageId ? { replyToMessageId } : {}),
+								...(outcome.changed
+									? {
+											effect: {
+												monitorId: outcome.changed.monitorId,
+												model: outcome.changed.model ?? null,
+												effectiveModelChanged: outcome.effectiveModelChanged === true,
+												recreatedSessions: Boolean(outcome.recreateSessions),
+											},
+										}
+									: {}),
+							};
+							options.database.core.metaSet(receiptKey, JSON.stringify(stored));
+						},
+					}
+				: {}),
+		});
+		if (outcome.recreateSessions)
+			await runtime.monitors.recreateMonitorSessions(outcome.recreateSessions.monitorId, "model_default_changed");
+		if (outcome.changed && outcome.effectiveModelChanged) void runtime.monitorRuntime.refresh();
+		const payload = {
+			turnId,
+			origin,
+			role: "assistant" as const,
+			text: outcome.text,
+			final: true,
+			...(replyToMessageId ? { replyToMessageId } : {}),
+		};
+		connection.write({
+			v: PROFILE_VERSION,
+			type: "response",
+			id: request.id,
+			result: { turnId: payload.turnId, engaged: true },
+		});
+		if (origin.platform === "loopback")
+			connection.write({ v: PROFILE_VERSION, type: "event", event: "chat.message", id: request.id, payload });
+		else if (deliveryId) {
+			const delivery = runtime.delivery.prepare(payload.turnId, origin, payload.text, replyToMessageId, deliveryId);
+			if (delivery) broadcastDelivery(runtime, delivery);
+		}
+		return;
+	}
+	if (userText === "/restart") {
 		// Owner-only: restarts the gateway process. The supervisor (launchd
 		// KeepAlive / systemd Restart=always) brings it back; sessions are durable
 		// and resume through recovery, so the persona keeps its transcript.
@@ -3692,7 +3875,7 @@ async function sendChat(
 			});
 		return;
 	}
-	if (params.text === "/new" || params.text === "/reset") {
+	if (userText === "/new" || userText === "/reset") {
 		// Session resets are privileged control paths: an unauthorized DM must not
 		// erase the caller's session merely because commands bypass normal dispatch.
 		if (!commandAuthorised(origin, runtime.config, params.engagement, threadFollowUp, connection)) {
@@ -3782,18 +3965,6 @@ async function sendChat(
 	const receivedAt = parseReceivedAt(params.receivedAt);
 	const imagesJson = promptImages.length > 0 ? JSON.stringify(promptImages) : undefined;
 	const expectedImagesJson = imagesJson ?? null;
-	const sweptDuplicate = (id: string): boolean => {
-		const sweptOrigin = options.database.inbox.discordSweptOrigin(id);
-		if (sweptOrigin === undefined) return false;
-		if (sweptOrigin === key) return true;
-		if (
-			origin.kind === "channel" &&
-			(options.database.inbox.discordSweptStarterParent(id) === origin.conversationId ||
-				options.database.inbox.discordLegacyStarterParent(id) === origin.conversationId)
-		)
-			return true;
-		throw new ProtocolError("invalid_params", "messageId was already accepted in another origin");
-	};
 	// Discord history returns the original ID even when only an edit triggered a turn.
 	// Both adapter paths render the same text, so match that revision, not every future edit.
 	// Older Discord adapters omit `recovery` during cursor replay; derive the
@@ -3992,7 +4163,12 @@ async function sendChat(
 							`${origin.platform} ${origin.kind} ${origin.conversationId}`,
 						sender: watchSender ?? "unknown sender",
 					}),
-					engagementJson: JSON.stringify({ mentioned: false, group: watcherOrigin.kind !== "dm", handoff: provenance }),
+					engagementJson: JSON.stringify({
+						mentioned: false,
+						group: watcherOrigin.kind !== "dm",
+						handoff: provenance,
+						internalWatchWake: true,
+					}),
 					receivedAt: matchedAt,
 				});
 				if (!wakeAccepted) throw new Error(`watch wake ${wakeId} already exists before watch ${watch.watch_id} fired`);
@@ -4485,9 +4661,9 @@ async function createInboundTurnLifecycle(
 	let assistantDeliveryStarted = false;
 	let reactionTokensSeen = false;
 	const maxTurnParts = 10;
-	// Mid-work speech gate (issue #71/#351): holds back pure procedural narration and
-	// near-repeats; count/pacing limits apply only when configured.
-	const interimSpeech = new InterimSpeechGate(options.interimSpeech);
+	// Mid-work speech gate (issue #71/#914): delivers mid-work assistant text only
+	// when it responds to a human steer echoed in frame.steerEcho.
+	const interimSpeech = new InterimSpeechGate();
 	/**
 	 * Raw messages whose reaction tokens have already been claimed this turn. The
 	 * terminal path re-runs over text the tail already shipped as interim (to
@@ -4769,14 +4945,89 @@ async function createInboundTurnLifecycle(
 			deliveredParts.length,
 		);
 	};
-	/** [POST:] parts seen in mid-work speech, keyed `<target key>\n<body>`, posted at the turn's end. */
-	const heldPosts = new Map<string, { body: string; post: NonNullable<PlannedPart["post"]> }>();
 	/** [POST:] parts the final answer itself carried; a held copy of one is not posted twice. */
 	const terminalPosts = new Set<string>();
 	/** A refused [POST:] part is logged once, not on every pass over the same text. */
 	const postRefusalsLogged = new Set<string>();
 	/** Requested paths this turn already handled, so the terminal pass and the cap see each file once. */
 	const filesHandled = new Set<string>();
+	/** Held attachment requests are validated and delivered through the normal terminal file path. */
+	const heldFilesMetaKey = `held-files:${input.turn.opRef}`;
+	const heldMediaMetaKey = `held-media:${input.turn.opRef}`;
+	const heldPostsMetaKey = `held-posts:${input.turn.opRef}`;
+	const heldLocalMetaKey = `held-local:${input.turn.opRef}`;
+	const readMetaList = (metaKey: string): string[] => {
+		const raw = options.database.core.metaGet(metaKey);
+		if (!raw) return [];
+		try {
+			const parsed = JSON.parse(raw) as unknown;
+			return Array.isArray(parsed) ? parsed.filter((entry): entry is string => typeof entry === "string") : [];
+		} catch {
+			return [];
+		}
+	};
+	const writeMetaList = (metaKey: string, values: Iterable<string>) => {
+		const list = [...values];
+		if (list.length === 0) options.database.core.metaDelete(metaKey);
+		else options.database.core.metaSet(metaKey, JSON.stringify(list));
+	};
+	const heldFiles = new Set<string>(readMetaList(heldFilesMetaKey));
+	const heldNativeMedia = new Set<string>(readMetaList(heldMediaMetaKey));
+	const readHeldPosts = (): Map<string, HeldPostRecord> => {
+		const records = new Map<string, HeldPostRecord>();
+		const raw = options.database.core.metaGet(heldPostsMetaKey);
+		if (!raw) return records;
+		try {
+			const parsed = JSON.parse(raw) as unknown;
+			if (!Array.isArray(parsed)) return records;
+			for (const entry of parsed) {
+				if (!entry || typeof entry !== "object") continue;
+				const { body, post } = entry as { body?: unknown; post?: unknown };
+				if (typeof body !== "string" || !body || !post || typeof post !== "object") continue;
+				const { origin, key: targetKey } = post as { origin?: unknown; key?: unknown };
+				if (!origin || typeof origin !== "object" || typeof targetKey !== "string" || !targetKey) continue;
+				records.set(`${targetKey}\n${body}`, {
+					body,
+					post: { origin: origin as NonNullable<PlannedPart["post"]>["origin"], key: targetKey },
+				});
+			}
+		} catch {
+			return records;
+		}
+		return records;
+	};
+	const heldPosts = readHeldPosts();
+	const writeHeldPosts = () => {
+		if (heldPosts.size === 0) options.database.core.metaDelete(heldPostsMetaKey);
+		else options.database.core.metaSet(heldPostsMetaKey, JSON.stringify([...heldPosts.values()]));
+	};
+	const readHeldLocal = (): Map<string, HeldLocalRecord> => {
+		const records = new Map<string, HeldLocalRecord>();
+		const raw = options.database.core.metaGet(heldLocalMetaKey);
+		if (!raw) return records;
+		try {
+			const parsed = JSON.parse(raw) as unknown;
+			if (!Array.isArray(parsed)) return records;
+			for (const entry of parsed) {
+				if (!entry || typeof entry !== "object") continue;
+				const { body, replyTo } = entry as { body?: unknown; replyTo?: unknown };
+				if (typeof body !== "string" || !body) continue;
+				const record: HeldLocalRecord = {
+					body,
+					...(typeof replyTo === "string" && replyTo ? { replyTo } : {}),
+				};
+				records.set(`${record.replyTo ?? ""}\n${body}`, record);
+			}
+		} catch {
+			return records;
+		}
+		return records;
+	};
+	const heldLocal = readHeldLocal();
+	const writeHeldLocal = () => {
+		if (heldLocal.size === 0) options.database.core.metaDelete(heldLocalMetaKey);
+		else options.database.core.metaSet(heldLocalMetaKey, JSON.stringify([...heldLocal.values()]));
+	};
 	/**
 	 * Uploads the reply's MEDIA:<path> attachments into the same place its text
 	 * went. Each file is its own ledger delivery under a deterministic id; a file
@@ -4820,15 +5071,42 @@ async function createInboundTurnLifecycle(
 			broadcastDelivery(runtime, payload);
 		}
 	};
-	const deliverTurnText = async (rawMessage: string, source: "interim" | "terminal"): Promise<boolean> => {
+	/**
+	 * `held` is mid-work text the speech gate suppressed: its reactions still
+	 * apply and its [POST:] parts and files are held for the turn's end, but none
+	 * of its text or files reach this conversation before then.
+	 */
+	const deliverTurnText = async (
+		rawMessage: string,
+		source: "interim" | "terminal" | "held",
+	): Promise<boolean | "held"> => {
 		if (!nonLoopback) return true;
+		const inboundThreadRoot = inboundReplyThreadRoot(row, origin);
+		// A terminal reply with no visible text (reaction-only, directive-only) must
+		// still flush files held during the turn.
+		const flushHeldFilesAtTurnEnd = async () => {
+			if (source !== "terminal") return;
+			await deliverFiles([...heldFiles], inboundThreadRoot);
+			heldFiles.clear();
+			writeMetaList(heldFilesMetaKey, []);
+		};
 		// Routing blocks may sit anywhere and repeat. Handoff blocks never post
 		// here and leave only with the final answer, after this conversation's own
 		// parts; post blocks come back as ordinary [POST:] parts.
 		const routed = extractRoutingBlocks(rawMessage);
 		const handoffsAfterDelivery = source === "terminal" ? routed.handoffs : [];
 		let message = routed.text;
+		if (source === "terminal" && !platformSupportsFiles(origin.platform) && heldNativeMedia.size > 0) {
+			const parsed = parseFileReply(message);
+			const already = new Set(parsed?.paths ?? []);
+			const missing = [...heldNativeMedia].filter((path) => !already.has(path));
+			const body = parsed?.body ?? message;
+			const allPaths = [...new Set([...already, ...missing])];
+			if (isSilentOutput(body) || isShutupToken(body)) message = allPaths.map((path) => `MEDIA:${path}`).join("\n");
+			else if (missing.length > 0) message = `${message}\n${missing.map((path) => `MEDIA:${path}`).join("\n")}`.trim();
+		}
 		if (!message) {
+			await flushHeldFilesAtTurnEnd();
 			await handOffAll(handoffsAfterDelivery);
 			return true;
 		}
@@ -4836,6 +5114,7 @@ async function createInboundTurnLifecycle(
 		if (reactionReply && reactionsClaimedFor.has(rawMessage)) {
 			message = reactionReply.body;
 			if (!message) {
+				await flushHeldFilesAtTurnEnd();
 				await handOffAll(handoffsAfterDelivery);
 				return true;
 			}
@@ -4911,6 +5190,7 @@ async function createInboundTurnLifecycle(
 			}
 			message = reactionReply.body;
 			if (!message) {
+				await flushHeldFilesAtTurnEnd();
 				await handOffAll(handoffsAfterDelivery);
 				return true;
 			}
@@ -4920,6 +5200,14 @@ async function createInboundTurnLifecycle(
 		// the text for an adapter that attaches them natively.
 		const fileReply = platformSupportsFiles(origin.platform) ? parseFileReply(message) : undefined;
 		if (fileReply) message = fileReply.body;
+		if (source === "held") {
+			for (const path of fileReply?.paths ?? []) heldFiles.add(path);
+			if (heldFiles.size > 0) writeMetaList(heldFilesMetaKey, heldFiles);
+			if (!platformSupportsFiles(origin.platform)) {
+				for (const path of parseFileReply(message)?.paths ?? []) heldNativeMedia.add(path);
+				if (heldNativeMedia.size > 0) writeMetaList(heldMediaMetaKey, heldNativeMedia);
+			}
+		}
 		// Control tokens are internal protocol, never user-visible. Models routinely
 		// wrap them in a "reasoning" preamble ("...nothing to add.\n\n[SILENT]"), so a
 		// part is judged by whether it CLOSES with the token, not whether it equals
@@ -4941,8 +5229,7 @@ async function createInboundTurnLifecycle(
 						(part): part is string => part !== undefined,
 					)
 				: spokenParts;
-		// Explicit [REPLY:…] always wins over the trigger's default thread.
-		const inboundThreadRoot = inboundReplyThreadRoot(row, origin);
+
 		const planned: PlannedPart[] = [];
 		for (const rawPart of parts) {
 			if (planned.length >= maxTurnParts) break;
@@ -4952,6 +5239,7 @@ async function createInboundTurnLifecycle(
 			// (token stripped) so its content is never lost.
 			let part = rawPart;
 			let post: PlannedPart["post"];
+			let refusedPost = false;
 			const refused = (target: string, reason: string) => {
 				if (reason === "current_conversation" || postRefusalsLogged.has(rawPart)) return;
 				postRefusalsLogged.add(rawPart);
@@ -4964,7 +5252,10 @@ async function createInboundTurnLifecycle(
 				part = rawPart.slice(postMatch[0].length);
 				const resolved = resolvePostTarget(postMatch[1] ?? "", origin, runtime.config);
 				if (resolved.ok) post = { origin: resolved.target, key: resolved.key };
-				else refused(postMatch[1] ?? "", resolved.reason);
+				else {
+					refusedPost = true;
+					refused(postMatch[1] ?? "", resolved.reason);
+				}
 			}
 			// Reply-threading: a part may open with [REPLY:<platform message id>] to
 			// answer a specific message; mentions are plain <@author id> in the text.
@@ -4997,7 +5288,7 @@ async function createInboundTurnLifecycle(
 				replyTarget = undefined;
 			}
 			const replyTo = replyTarget || inboundThreadRoot;
-			planned.push({ body, ...(replyTo ? { replyTo } : {}) });
+			planned.push({ body, ...(replyTo ? { replyTo } : {}), ...(refusedPost ? { refusedPost: true } : {}) });
 		}
 		const local = planned.filter((step) => step.post === undefined);
 		const spoken = spokenReply(
@@ -5024,8 +5315,9 @@ async function createInboundTurnLifecycle(
 				// A post leaves this conversation, so it is sent once, from the
 				// finished answer: mid-work speech only holds it for the turn's end.
 				const postKey = `${step.post.key}\n${step.body}`;
-				if (source === "interim") {
+				if (source !== "terminal") {
 					heldPosts.set(postKey, { body: step.body, post: step.post });
+					writeHeldPosts();
 					continue;
 				}
 				terminalPosts.add(postKey);
@@ -5043,6 +5335,17 @@ async function createInboundTurnLifecycle(
 					continue;
 				}
 				postElsewhere(step.body, step.post, postId);
+				continue;
+			}
+			if (source === "held") {
+				if (step.refusedPost) {
+					const localKey = `${step.replyTo ?? ""}\n${step.body}`;
+					heldLocal.set(localKey, {
+						body: step.body,
+						...(step.replyTo ? { replyTo: step.replyTo } : {}),
+					});
+					writeHeldLocal();
+				}
 				continue;
 			}
 			// Interim parts are keyed on (trigger, text, part): distinct findings get
@@ -5097,8 +5400,15 @@ async function createInboundTurnLifecycle(
 			const isLast = step === local.at(-1);
 			broadcastDelivery(runtime, isLast && spoken !== "" ? { ...payload, voiceText: spoken } : payload);
 		}
-		if (fileReply) await deliverFiles(fileReply.paths, planned.at(-1)?.replyTo ?? inboundThreadRoot);
+		if (fileReply && source !== "held")
+			await deliverFiles(fileReply.paths, planned.at(-1)?.replyTo ?? inboundThreadRoot);
+		if (source === "terminal") {
+			await deliverFiles([...heldFiles], planned.at(-1)?.replyTo ?? inboundThreadRoot);
+			heldFiles.clear();
+			writeMetaList(heldFilesMetaKey, []);
+		}
 		await handOffAll(handoffsAfterDelivery);
+		if (source === "held") return local.length > 0 || (fileReply?.paths.length ?? 0) > 0 ? "held" : false;
 		return source !== "terminal" || !terminalDeliveryPlanned || terminalDeliverySatisfied;
 	};
 	/**
@@ -5134,7 +5444,10 @@ async function createInboundTurnLifecycle(
 	 * terminal pass posts its own and then any held one the final answer did not
 	 * repeat (text-keyed id, so a second terminal pass cannot post it again).
 	 */
-	const deliverAssistantText = async (rawMessage: string, source: "interim" | "terminal"): Promise<boolean> => {
+	const deliverAssistantText = async (
+		rawMessage: string,
+		source: "interim" | "terminal" | "held",
+	): Promise<boolean | "held"> => {
 		// Cross-session directives never reach this conversation; only final replies
 		// register watches or enqueue wakes.
 		const wakeOutput = extractWakeLines(rawMessage);
@@ -5150,6 +5463,34 @@ async function createInboundTurnLifecycle(
 				held.post,
 				deterministicHeldPostDeliveryId(key, held.post.key, input.turn.triggerMessageId, held.body),
 			);
+		}
+		if (heldPosts.size > 0) {
+			heldPosts.clear();
+			writeHeldPosts();
+		}
+		for (const held of heldLocal.values()) {
+			if (deliveredParts.includes(held.body)) continue;
+			const payload = runtime.delivery.prepare(
+				turnId,
+				origin,
+				held.body,
+				held.replyTo,
+				deterministicHeldLocalDeliveryId(key, input.turn.triggerMessageId, held.body),
+				false,
+			);
+			if (!payload) continue;
+			deliveredParts.push(held.body);
+			deliveredIds.push(payload.deliveryId as string);
+			assistantDeliveryStarted = true;
+			broadcastDelivery(runtime, payload);
+		}
+		if (heldLocal.size > 0) {
+			heldLocal.clear();
+			writeHeldLocal();
+		}
+		if (!platformSupportsFiles(origin.platform) && heldNativeMedia.size > 0) {
+			heldNativeMedia.clear();
+			writeMetaList(heldMediaMetaKey, []);
 		}
 		return delivered;
 	};
@@ -5218,22 +5559,50 @@ async function createInboundTurnLifecycle(
 		emitProgress(lastKnown, true);
 	};
 
+	// Classify only the local text of a streamed frame: routing blocks ([POST:],
+	// [SEND:], [HANDOFF:], wake/watch directives) are processed separately and
+	// must not turn work narration into a steer reply or consume its credit.
+	const localReplyText = (raw: string): string => {
+		const withoutWake = extractWakeLines(raw).text;
+		const withoutWatch = extractWatchLines(withoutWake).text;
+		return extractRoutingBlocks(withoutWatch)
+			.text.split(/\n\s*\[BREAK\]\s*\n?/)
+			.map((part) => part.trim())
+			.filter((part) => part.length > 0 && !/^\[POST:[^\]]*\]\s*/.test(part))
+			.join("\n");
+	};
 	// biome-ignore lint/correctness/noUnusedFunctionParameters: sessionId provided by caller
 	const onFrame = async ({ frame, sessionId }: PersonaTailFrameInput) => {
 		if (ended) return false;
-		// Every assistant message the owned relay delivers before the final answer
-		// is mid-work speech. The persona's own instructions decide what it says
-		// mid-turn; the gateway delivers it. The stream delivers each message
-		// once, so there is nothing to de-duplicate here.
+		let disposition: "held" | undefined;
+		// Mid-work speech gate (issue #71/#914): deliver assistant text only when it
+		// answers a human steer injected mid-turn. Steers are signaled by frame.steerEcho:
+		// true, and procedural work steps leave the reply available.
+		if (frame.steerEcho) {
+			interimSpeech.notifySteered();
+		}
 		if (frame.assistantText?.trim() && !frame.steerEcho) {
 			lastKnown = {
 				toolCalls: lastKnown.toolCalls,
 				outputTokens: lastKnown.outputTokens + Math.ceil(frame.assistantText.length / 4),
 			};
 			try {
-				const decision = interimSpeech.admit(frame.assistantText, Date.now());
-				if (decision.deliver) await deliverAssistantText(frame.assistantText, "interim");
-				else console.error(`gateway mid-work speech suppressed (${turnId}, ${decision.reason}).`);
+				const localText = localReplyText(frame.assistantText);
+				const decision = interimSpeech.admit(localText, frame.payload.content);
+				if (decision.deliver) {
+					const before = deliveredParts.length;
+					try {
+						await deliverAssistantText(frame.assistantText, "interim");
+					} finally {
+						// Reactions, held posts and duplicate frames aren't replies.
+						// A closing SILENT marker after prose also declines the steer.
+						if (deliveredParts.length === before && !isSilentOutput(localText)) interimSpeech.restoreAdmission();
+					}
+				} else {
+					console.error(`gateway mid-work speech suppressed (${turnId}, ${decision.reason}).`);
+					const heldDisposition = await deliverAssistantText(frame.assistantText, "held");
+					if (heldDisposition === "held") disposition = heldDisposition;
+				}
 			} catch (error) {
 				console.error(`gateway intermediate delivery failed (${turnId}): ${diagnostic(error)}`);
 			}
@@ -5261,7 +5630,7 @@ async function createInboundTurnLifecycle(
 					: lastKnown.outputTokens,
 		};
 		emitProgress(lastKnown, false, activityChanged);
-		return assistantDeliveryStarted;
+		return disposition ?? assistantDeliveryStarted;
 	};
 
 	const renderSteer = (steered: InboundMessageRow): string => {
@@ -5355,7 +5724,15 @@ async function createInboundTurnLifecycle(
 			const replyText = deliveredParts.length > 0 ? deliveredParts.join("\n") : text;
 			commitFinishedTurn(replyText);
 			applyShutup(text);
-			if (deliveredParts.length === 0 && isSilentOutput(text)) return true;
+			if (
+				deliveredParts.length === 0 &&
+				heldPosts.size === 0 &&
+				heldFiles.size === 0 &&
+				heldLocal.size === 0 &&
+				heldNativeMedia.size === 0 &&
+				isSilentOutput(text)
+			)
+				return true;
 			// Recovered from the transcript after it already reached the room under
 			// another turn: recorded above, never posted a second time.
 			if (alreadyPosted) return true;
@@ -5393,7 +5770,7 @@ async function createInboundTurnLifecycle(
 						userText: capturedUser,
 						replyText: text,
 					});
-				return delivered;
+				return delivered === true;
 			}
 			runtime.memory.enqueue({
 				kind: "daily_capture",
@@ -5401,7 +5778,7 @@ async function createInboundTurnLifecycle(
 				userText: capturedUser,
 				replyText,
 			});
-			return delivered;
+			return delivered === true;
 		} catch (error) {
 			threw = true;
 			throw error;
@@ -5463,8 +5840,7 @@ async function createInboundTurnLifecycle(
 			// the ordinary terminal slot. It then counts as a visible reply, and the
 			// failure stays in the operator log instead of replacing the answer.
 			if (recoveredText) applyShutup(recoveredText);
-			if (nonLoopback && recoveredText && !assistantDeliveryStarted)
-				await deliverAssistantText(recoveredText, "terminal");
+			if (nonLoopback && recoveredText) await deliverAssistantText(recoveredText, "terminal");
 			if (nonLoopback && assistantDeliveryStarted)
 				options.database.transaction((tx) =>
 					options.database.inbox.contextCommitWindow(tx, key, contextMessageIds, contextOmissionRevision),
@@ -5963,6 +6339,17 @@ interface PlannedPart {
 	readonly body: string;
 	readonly replyTo?: string;
 	readonly post?: { readonly origin: OriginRef; readonly key: string };
+	readonly refusedPost?: boolean;
+}
+
+interface HeldPostRecord {
+	readonly body: string;
+	readonly post: NonNullable<PlannedPart["post"]>;
+}
+
+interface HeldLocalRecord {
+	readonly body: string;
+	readonly replyTo?: string;
 }
 
 /** A part that opens with `[POST:<origin key>]` is meant for that conversation. */
@@ -6157,6 +6544,7 @@ export function currentConversationNotice(origin: OriginRef, adapterMediaDirecto
 					'When delegating an explicit human request that requires a final answer, use `gajaeway work start <name> --request <msg:id from this conversation> ...`. Do not use --request for routine background work. The gateway retains that answer obligation independently of worker completion and inbox steers. Inspect `gajaeway work answers list --json`. Recover the existing result or a concise blocker; never paste raw worker output. Send the final response with `gajaeway work answers resolve --text "<concise answer or blocker>" <request-id>...`: it atomically links the delivery and can explicitly answer multiple requests in this conversation. Then do not repeat the same answer in your terminal reply. For an answer already sent, use `resolve --delivery <verified delivery-id> <request-id>...` instead. Delivery confirmation, not a steering acknowledgement or unrelated reply, closes the obligation. Ambiguous delivery must be reconciled, not resent.',
 				]
 			: []),
+		"Only answers to user messages injected as steers into the running turn are delivered mid-turn. Other mid-work assistant text is not shown; put the result in your final answer instead of relying on progress narration reaching the user.",
 		'Answer in words first. Never block a conversation turn on a foreground wait: no `gh run watch`, `gh pr checks --watch`, `sleep N; <poll>` loops, or repeated `gajaeway work jobs` / `work status` polling. Run a long wait as a background job (bash with async), or delegate to a lane with `gajaeway work start <name> --cwd "$PWD" "<task>"` from the target checkout, or use `--repo <path-or-url>` to create an isolated repository worktree. Its result returns here as an internal report, not a chat post. Say what you started and end the turn.',
 		`When a new message arrives while you are working, it interrupts you: any foreground command is moved to the background so you can answer. Always answer it in words, right away; a reaction alone is never the whole answer to a message from the owner.${isChatPlatform(origin.platform) ? " The gateway already marks the message 👀 when it lands, so do not spend your reply on another reaction." : ""}`,
 	].join("\n");
@@ -6172,6 +6560,14 @@ function isDiscordSnowflake(value: string): boolean {
 /** A Slack platform message id is `channel:ts`; synthetic trigger ids (`slash-…`, `edit:…`) never thread. */
 function isSlackMessageId(value: string): boolean {
 	return /^[A-Z][A-Z0-9]+:\d+\.\d+$/.test(value);
+}
+
+/** Slack message ids carry the message's Unix-seconds timestamp after the channel id. */
+function slackMessageTimestampMs(messageId: string): number | undefined {
+	const match = /^[^:]+:(\d+\.\d+)$/.exec(messageId);
+	if (!match?.[1]) return undefined;
+	const seconds = Number(match[1]);
+	return Number.isFinite(seconds) ? seconds * 1000 : undefined;
 }
 
 /**

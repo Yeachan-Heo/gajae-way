@@ -22,7 +22,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 63;
+export const LATEST_SCHEMA_VERSION = 64;
 
 type RetainedLaneReport = NonNullable<LaneJobRecord["retainedReports"]>[number];
 
@@ -1742,6 +1742,33 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(63, new Date().toISOString());
+		});
+	}
+	if (current < 64) {
+		// Pre-fix reaction rows persisted only author id/name, never whether the reactor
+		// was a bot. They are unclassifiable, so retire pending legacy reaction rows
+		// before unread selection; only post-migration human reactions enter context.
+		// The base reaction producer used the synthetic `reaction/...` message-id
+		// namespace; never match ordinary message text that merely starts `[reaction]`.
+		// The `/monitor` command also lands at schema 64. Its cutover timestamp is this
+		// migration's applied_at; older Slack messages may have been swept by a
+		// pre-/monitor binary without a durable identity marker and must not replay as
+		// fresh monitor mutations.
+		host.withTransaction(() => {
+			const hasContext = Boolean(
+				host.database
+					.statement("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'conversation_context'")
+					.get(),
+			);
+			if (hasContext)
+				host.database
+					.statement(
+						"UPDATE conversation_context SET consumed_at = ? WHERE consumed_at IS NULL AND message_id LIKE 'reaction/%'",
+					)
+					.run(new Date().toISOString());
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(64, new Date().toISOString());
 		});
 	}
 }

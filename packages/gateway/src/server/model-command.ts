@@ -118,28 +118,47 @@ export class ProviderModelCatalog {
  * whatever could be read: a missing or unreadable models file must not break
  * the command, because a typed choice is still accepted.
  */
-export async function listModelChoices(
+export interface ModelChoice {
+	readonly value: string;
+	readonly kind: "preset" | "selector";
+}
+
+export async function listModelChoiceOptions(
 	agentDir: string | undefined,
 	configModel: GjcModelSelection | undefined,
 	providerModels: readonly string[] = [],
-): Promise<string[]> {
-	const choices = new Set<string>();
-	if (configModel) choices.add(typeof configModel === "string" ? configModel : configModel.preset);
+): Promise<ModelChoice[]> {
+	const namedKinds = new Map<string, ModelChoice["kind"]>();
+	if (configModel) {
+		if (typeof configModel === "string") namedKinds.set(configModel, "selector");
+		else namedKinds.set(configModel.preset, "preset");
+	}
 	if (agentDir) {
 		try {
 			const parsed = Bun.YAML.parse(await Bun.file(join(agentDir, "models.yml")).text()) as unknown;
 			const profiles = (parsed as { profiles?: unknown } | null)?.profiles;
 			if (profiles && typeof profiles === "object" && !Array.isArray(profiles))
-				for (const name of Object.keys(profiles)) choices.add(name);
+				for (const name of Object.keys(profiles)) if (!namedKinds.has(name)) namedKinds.set(name, "preset");
 		} catch {
 			// Fail soft: no catalog means no suggestions, never a broken command.
 		}
 	}
 	// A name with whitespace could never round-trip through `/model set <choice>`.
 	const usable = (choice: string): boolean => choice !== "" && !/\s/.test(choice);
-	const named = [...choices].filter(usable).sort();
-	const provided = [...new Set(providerModels)].filter((choice) => usable(choice) && !choices.has(choice)).sort();
-	return [...named, ...provided];
+	const named = [...namedKinds.keys()].filter(usable).sort();
+	const provided = [...new Set(providerModels)].filter((choice) => usable(choice) && !namedKinds.has(choice)).sort();
+	return [
+		...named.map((value) => ({ value, kind: namedKinds.get(value) ?? "preset" })),
+		...provided.map((value) => ({ value, kind: "selector" as const })),
+	];
+}
+
+export async function listModelChoices(
+	agentDir: string | undefined,
+	configModel: GjcModelSelection | undefined,
+	providerModels: readonly string[] = [],
+): Promise<string[]> {
+	return (await listModelChoiceOptions(agentDir, configModel, providerModels)).map((choice) => choice.value);
 }
 
 /** Renders a selection the way the owner typed it. */

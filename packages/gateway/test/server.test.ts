@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { appendFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { preparePromptImages } from "@gajae-gateway/images";
@@ -27,7 +27,7 @@ import { SecretGuard } from "../src/guard/secret-guard";
 import { initializeMemory, memoryGit, memoryRoot } from "../src/memory/doctrine";
 import { MonitorRegistry } from "../src/monitors/registry";
 import { laneJobIdentity } from "../src/orchestrator/lane-governor";
-import { PersonaSessionManager } from "../src/orchestrator/persona-session";
+import { PersonaSessionManager, STALLED_TURN_TERMINAL_TIMEOUT_MS } from "../src/orchestrator/persona-session";
 import { ModelNotSelectedError } from "../src/orchestrator/session-port";
 import { sessionPrincipalToken } from "../src/orchestrator/session-principal";
 import { deterministicTerminalDeliveryId } from "../src/orchestrator/tail-runner";
@@ -38,6 +38,7 @@ import {
 	ScriptedSessionPort,
 	sessionPortFromResponder,
 	sessionPortFromScript,
+	steerRefused,
 } from "./session-port.fake";
 
 let directory = "";
@@ -1896,6 +1897,228 @@ test("a mention-less /new at the channel root remains refused", async () => {
 	client.close();
 });
 
+for (const refuseSecond of [false, true]) {
+	test(`identical loopback steer occurrences retain their own echo credit (refused second: ${refuseSecond})`, async () => {
+		directory = await mkdtemp(join(tmpdir(), "gajaeway-repeat-steer-"));
+		const database = await Store.open(join(directory, "gateway.db"));
+		const port = new ScriptedSessionPort();
+		// Delay host echoes until both identical occurrences have been submitted.
+		port.steer = async (input) => {
+			port.steers.push(input);
+			if (refuseSecond && port.steers.length === 2) throw steerRefused();
+		};
+		attachTestBrokerOwnership(database, port, join(directory, "agent"));
+		const echoes: boolean[] = [];
+		const manager = new PersonaSessionManager({
+			database,
+			port,
+			instanceId: "repeat-steer",
+			repo: join(directory, "workspace"),
+			onTurnStart: ({ trigger }) => ({
+				text: trigger.body,
+				onFrame: ({ frame }) => {
+					if (frame.payload.role === "user") echoes.push(frame.steerEcho);
+				},
+			}),
+		});
+		const origin = { platform: "loopback", kind: "loopback", conversationId: "repeat" } as const;
+		const key = originKey(origin);
+		const enqueue = async (messageId: string, body: string) => {
+			database.transaction((tx) =>
+				database.inbox.enqueue(tx, {
+					messageId,
+					originKey: key,
+					originRefJson: JSON.stringify(origin),
+					body,
+				}),
+			);
+			await manager.notifyInbound(key);
+		};
+		try {
+			await enqueue("trigger", "start");
+			await enqueue("first", "same correction");
+			await enqueue("second", "same correction");
+			expect(port.steers).toHaveLength(2);
+			expect(port.steers[0]!.text).toBe(port.steers[1]!.text);
+			const send = port.sends[0]!;
+			// A replay of the first host message must not spend the second occurrence.
+			for (const id of ["echo-1", "echo-1", "echo-2", "extra"])
+				port.emitSteerEcho(send.sessionId, port.steers[0]!.text, id);
+			for (let attempt = 0; attempt < 200 && echoes.length < 4; attempt++) await Bun.sleep(5);
+			expect(echoes).toEqual([true, false, !refuseSecond, false]);
+		} finally {
+			await manager.stop();
+			database.close();
+		}
+	});
+}
+
+test("a watch wake steered into a running turn never arms a human reply", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-running-watch-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open",
+	};
+	const database = await Store.open(config.dbPath);
+	const sessionPort = new ScriptedSessionPort({ onBind: (input) => bindWorkFixture(input.originKey, input.epoch) });
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	const client = await connect(config.socketPath);
+	const watcher = { platform: "discord", kind: "dm", conversationId: "watcher", peerId: "p1" } as const;
+	const watched = { ...watcher, conversationId: "watched" };
+	try {
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "watcher-start",
+			verb: "chat.send",
+			params: {
+				origin: watcher,
+				text: "Keep working",
+				messageId: "watcher-start",
+				engagement: { mentioned: false, group: false, authorId: "p1" },
+			},
+		});
+		await waitFrame(client.frames, "watcher-start");
+		for (let attempt = 0; attempt < 200 && sessionPort.sends.length === 0; attempt++) await Bun.sleep(5);
+		expect(sessionPort.sends).toHaveLength(1);
+		const send = sessionPort.sends[0]!;
+		database.transaction((tx) =>
+			database.inbox.registerWatch(tx, {
+				watchId: "running-watch",
+				watcherOriginKey: originKey(watcher),
+				watcherOriginRefJson: JSON.stringify(watcher),
+				watchedOriginKey: originKey(watched),
+				watchedOriginRefJson: JSON.stringify(watched),
+				handoffChainJson: JSON.stringify([originKey(watcher)]),
+				reason: "Wait for new input",
+				registeredAt: new Date().toISOString(),
+				expiresAt: new Date(Date.now() + 60_000).toISOString(),
+			}),
+		);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "watched-input",
+			verb: "chat.send",
+			params: {
+				origin: watched,
+				text: "New information",
+				messageId: "watched-input",
+				engagement: { mentioned: false, group: false, authorId: "p1" },
+			},
+		});
+		await waitFrame(client.frames, "watched-input");
+		for (let attempt = 0; attempt < 200 && sessionPort.steers.length === 0; attempt++) await Bun.sleep(5);
+		expect(sessionPort.steers).toHaveLength(1);
+		expect(sessionPort.steers[0]!.sessionId).toBe(send.sessionId);
+		const answer = "The watched conversation has new input, but my work is not finished.";
+		const messages = () => client.frames.filter((frame) => frame.event === "chat.message" && !frame.payload.reaction);
+		sessionPort.emitAssistant(send.sessionId, answer, "watch-answer", send.opRef);
+		await Bun.sleep(100);
+		expect(messages()).toEqual([]);
+		sessionPort.complete(send.opRef, answer);
+		await waitForCompletedSend(database, sessionPort, 0);
+		for (let attempt = 0; attempt < 200 && messages().length === 0; attempt++) await Bun.sleep(5);
+		expect(messages().map((frame) => frame.payload.text)).toEqual([answer]);
+	} finally {
+		for (const send of sessionPort.sends)
+			if (database.inbox.turnRow(send.opRef)?.turn_state !== "done") sessionPort.complete(send.opRef, "[SILENT]");
+		for (let index = 0; index < sessionPort.sends.length; index++)
+			await waitForCompletedSend(database, sessionPort, index);
+		client.close();
+	}
+});
+
+for (const terminal of [
+	"different answer",
+	"repeated directive",
+	"[SILENT]",
+	"[REACT:eyes]",
+	"failure after stop",
+] as const) {
+	test(`held MEDIA survives ${terminal} without early or duplicate uploads`, async () => {
+		directory = await mkdtemp(join(tmpdir(), "gajaeway-held-media-"));
+		const config: GatewayConfig = {
+			schemaVersion: 1,
+			home: directory,
+			gjc: { agentDir: join(directory, "agent") },
+			configPath: join(directory, "config.json"),
+			socketPath: join(directory, "gateway.sock"),
+			dbPath: join(directory, "gateway.db"),
+			logVerbosity: "info",
+			dmPolicy: "open",
+		};
+		await mkdir(join(directory, "workspace"), { recursive: true });
+		const attachment = join(directory, "workspace", "report.txt");
+		await writeFile(attachment, "report contents");
+		const database = await Store.open(config.dbPath);
+		const sessionPort = new ScriptedSessionPort({ onBind: (input) => bindWorkFixture(input.originKey, input.epoch) });
+		attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+		server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+		const client = await connect(config.socketPath);
+		const origin = { platform: "telegram", kind: "dm", conversationId: "held-media", peerId: "p1" } as const;
+		try {
+			client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+			await waitFor(client.frames, 1);
+			client.send({
+				v: "0.1",
+				type: "request",
+				id: "media-start",
+				verb: "chat.send",
+				params: {
+					origin,
+					text: "Prepare a report",
+					messageId: "media-start",
+					engagement: { mentioned: false, group: false, authorId: "p1" },
+				},
+			});
+			await waitFrame(client.frames, "media-start");
+			for (let attempt = 0; attempt < 200 && sessionPort.sends.length === 0; attempt++) await Bun.sleep(5);
+			expect(sessionPort.sends).toHaveLength(1);
+			const send = sessionPort.sends[0]!;
+			const directive = `MEDIA:${attachment}`;
+			const messages = () => client.frames.filter((frame) => frame.event === "chat.message");
+			const held = `${directive}\n${directive}`;
+			if (terminal === "failure after stop") sessionPort.appendAssistant(send.sessionId, held, Date.now(), "stop");
+			sessionPort.emitAssistant(send.sessionId, held, "media-intermediate", send.opRef);
+			await Bun.sleep(100);
+			expect(messages()).toEqual([]);
+			expect(JSON.parse(database.core.metaGet(`held-files:${send.opRef}`) ?? "[]")).toEqual([attachment]);
+			const final = terminal === "repeated directive" ? `Finished.\n${directive}` : terminal;
+			if (terminal === "failure after stop") sessionPort.fail(send.opRef, "runtime failed after writing the answer");
+			else sessionPort.complete(send.opRef, final);
+			await waitForCompletedSend(database, sessionPort, 0);
+			for (let attempt = 0; attempt < 200 && !messages().some((frame) => frame.payload.file); attempt++)
+				await Bun.sleep(5);
+			const uploads = messages().filter((frame) => frame.payload.file);
+			expect(uploads).toHaveLength(1);
+			expect(database.core.metaGet(`held-files:${send.opRef}`)).toBeUndefined();
+			expect(uploads[0].payload.file).toMatchObject({ path: await realpath(attachment), name: "report.txt" });
+			expect(uploads[0].payload.deliveryId).toStartWith("gw-f-");
+			expect(
+				messages()
+					.filter((frame) => !frame.payload.file && !frame.payload.reaction)
+					.map((frame) => frame.payload.text),
+			).toEqual(
+				terminal === "[SILENT]" || terminal === "[REACT:eyes]" || terminal === "failure after stop"
+					? []
+					: [terminal === "repeated directive" ? "Finished." : terminal],
+			);
+		} finally {
+			client.close();
+		}
+	});
+}
+
 test("a failed platform turn still delivers a visible ledgered failure notice", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-"));
 	const config: GatewayConfig = {
@@ -1939,6 +2162,111 @@ test("a failed platform turn still delivers a visible ledgered failure notice", 
 	expect(client.frames.find((frame) => frame.type === "error" && frame.id === "dm")).toBeUndefined();
 	client.close();
 });
+
+for (const scenario of [
+	"failed after withheld answer",
+	"concluded stall after reaction",
+	"failed after narration",
+] as const) {
+	test(`an unsteered turn ${scenario} delivers its terminal outcome exactly once`, async () => {
+		directory = await mkdtemp(join(tmpdir(), "gajaeway-server-held-answer-"));
+		const config: GatewayConfig = {
+			schemaVersion: 1,
+			home: directory,
+			gjc: { agentDir: join(directory, "agent") },
+			configPath: join(directory, "config.json"),
+			socketPath: join(directory, "gateway.sock"),
+			dbPath: join(directory, "gateway.db"),
+			logVerbosity: "info",
+			dmPolicy: "open",
+		};
+		const database = await Store.open(config.dbPath);
+		const sessionPort = new ScriptedSessionPort({
+			onBind: (input) => bindWorkFixture(input.originKey, input.epoch),
+		});
+		const clock = { now: Date.now() };
+		attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+		server = await startUnixServer({
+			config,
+			database,
+			sessionPort,
+			personaNow: () => clock.now,
+			onStop: () => database.close(),
+		});
+		const client = await connect(config.socketPath);
+		const origin = { platform: "discord", kind: "dm", conversationId: "held-answer", peerId: "p1" } as const;
+		const messageId = "held-answer-trigger";
+		const narration = scenario === "failed after narration";
+		const answer = narration
+			? "Let me check the deployment."
+			: "The deployment completed successfully; all three replicas are healthy.";
+		const messages = () => client.frames.filter((frame) => frame.event === "chat.message" && !frame.payload.reaction);
+		try {
+			client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+			await waitFor(client.frames, 1);
+			client.send({
+				v: "0.1",
+				type: "request",
+				id: "held-answer",
+				verb: "chat.send",
+				params: {
+					origin,
+					text: "Report the deployment result.",
+					messageId,
+					engagement: { mentioned: false, group: false, authorId: "p1" },
+				},
+			});
+			await waitFrame(client.frames, "held-answer");
+			for (let attempt = 0; attempt < 400 && sessionPort.sends.length === 0; attempt++) await Bun.sleep(5);
+			expect(sessionPort.sends).toHaveLength(1);
+			const send = sessionPort.sends[0]!;
+			if (scenario === "concluded stall after reaction")
+				sessionPort.emitAssistant(send.sessionId, "[REACT:eyes]", "reaction-frame", send.opRef);
+			sessionPort.appendAssistant(send.sessionId, answer, clock.now, narration ? "toolUse" : "stop");
+			sessionPort.emitAssistant(send.sessionId, answer, "answer-frame", send.opRef);
+			await Bun.sleep(50);
+			expect(messages()).toEqual([]);
+			expect(sessionPort.steers).toHaveLength(0);
+
+			if (scenario !== "concluded stall after reaction") {
+				sessionPort.fail(send.opRef, "runtime failed after writing the answer");
+			} else {
+				sessionPort.setActivity(send.sessionId, "tool", clock.now);
+				const statusReads = sessionPort.statusReads.length;
+				sessionPort.emitStall(send.sessionId);
+				for (let attempt = 0; attempt < 400 && sessionPort.statusReads.length === statusReads; attempt++)
+					await Bun.sleep(5);
+				expect(sessionPort.statusReads.length).toBeGreaterThan(statusReads);
+				expect(database.inbox.turnRow(send.opRef)?.turn_state).toBe("accepted");
+				clock.now += STALLED_TURN_TERMINAL_TIMEOUT_MS;
+			}
+			await waitForCompletedSend(database, sessionPort, 0);
+			for (let attempt = 0; attempt < 400 && messages().length === 0; attempt++) await Bun.sleep(5);
+			expect(messages()).toHaveLength(1);
+			if (narration) {
+				expect(messages()[0].payload.text).not.toContain(answer);
+				expect(messages()[0].payload.text).toMatch(/fail|error|runtime/i);
+				return;
+			}
+			expect(messages()[0].payload).toMatchObject({
+				text: answer,
+				deliveryId: deterministicTerminalDeliveryId(originKey(origin), messageId, 0),
+			});
+			expect(database.inbox.turnRow(send.opRef)?.terminal_delivery_id).toBe(
+				JSON.stringify({ "0": deterministicTerminalDeliveryId(originKey(origin), messageId, 0) }),
+			);
+			expect(sessionPort.sends).toHaveLength(1);
+			if (scenario === "concluded stall after reaction") {
+				const reactions = client.frames.filter((frame) => frame.event === "chat.message" && frame.payload.reaction);
+				expect(reactions).toHaveLength(1);
+				expect(reactions[0].payload.reaction).toMatchObject({ targetMessageId: messageId, emojiName: "eyes" });
+				expect(sessionPort.closes.map((close) => close.sessionId)).toEqual([send.sessionId]);
+			}
+		} finally {
+			client.close();
+		}
+	});
+}
 
 test("model refusals notify once without consuming the pending message's eventual answer", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-model-refusal-"));
@@ -6984,4 +7312,64 @@ test("restart drain timeout diagnostics bound large blocker lists", () => {
 	expect(detail).toContain("gajaeway ops holds for the full list");
 	expect(detail).toContain("origin=loopback/loopback/origin-0-");
 	expect(detail).not.toContain("origin-9999");
+});
+
+test("a silent Discord terminal delivers held native MEDIA once without the SILENT marker", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-held-media-discord-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open",
+	};
+	await mkdir(join(directory, "workspace"), { recursive: true });
+	const attachment = join(directory, "workspace", "discord-report.txt");
+	await writeFile(attachment, "discord report contents");
+	const database = await Store.open(config.dbPath);
+	const sessionPort = new ScriptedSessionPort({ onBind: (input) => bindWorkFixture(input.originKey, input.epoch) });
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	const client = await connect(config.socketPath);
+	const origin = { platform: "discord", kind: "dm", conversationId: "held-media-discord", peerId: "p1" } as const;
+	try {
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "discord-media-start",
+			verb: "chat.send",
+			params: {
+				origin,
+				text: "Prepare a report",
+				messageId: "discord-media-start",
+				engagement: { mentioned: false, group: false, authorId: "p1" },
+			},
+		});
+		await waitFrame(client.frames, "discord-media-start");
+		for (let attempt = 0; attempt < 200 && sessionPort.sends.length === 0; attempt++) await Bun.sleep(5);
+		expect(sessionPort.sends).toHaveLength(1);
+		const send = sessionPort.sends[0]!;
+		const messages = () =>
+			client.frames.filter(
+				(frame) => frame.event === "chat.message" && frame.payload.origin.conversationId === origin.conversationId,
+			);
+		sessionPort.emitAssistant(send.sessionId, `MEDIA:${attachment}`, "discord-media-intermediate", send.opRef);
+		await Bun.sleep(100);
+		expect(messages()).toEqual([]);
+		expect(JSON.parse(database.core.metaGet(`held-media:${send.opRef}`) ?? "[]")).toEqual([attachment]);
+		sessionPort.complete(send.opRef, "[SILENT]");
+		await waitForCompletedSend(database, sessionPort, 0);
+		for (let attempt = 0; attempt < 200 && messages().length === 0; attempt++) await Bun.sleep(5);
+		expect(messages()).toHaveLength(1);
+		expect(messages()[0]!.payload.text).toBe(`MEDIA:${attachment}`);
+		expect(messages()[0]!.payload.text).not.toContain("[SILENT]");
+		expect(database.core.metaGet(`held-media:${send.opRef}`)).toBeUndefined();
+	} finally {
+		client.close();
+	}
 });
