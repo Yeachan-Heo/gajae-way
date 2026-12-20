@@ -292,6 +292,8 @@ export class AgyClient implements RuntimeBrokerClient {
 	}> = [];
 	#maxPoolSize: number;
 	#inflight = 0;
+	#probeInFlight = false;
+	readonly #probeWaiters: Array<() => void> = [];
 	#generation = 0;
 	#lastPid: number | undefined;
 	#available = false;
@@ -418,11 +420,13 @@ export class AgyClient implements RuntimeBrokerClient {
 		if (this.serverMode === "embedded") {
 			return { active: true, pid: process.pid, raw: "Status: embedded" };
 		}
-		const result = await this.runCommand(["server", "status"], {
-			timeoutMs: this.#timeout,
-			priority: "background",
-		});
-		return parseAgyServerStatus(result.exitCode, result.stdout, result.stderr);
+		await this.#acquireProbeLane("server status");
+		try {
+			const result = await this.#execute(["server", "status"], this.#timeout);
+			return parseAgyServerStatus(result.exitCode, result.stdout, result.stderr);
+		} finally {
+			this.#releaseProbeLane();
+		}
 	}
 
 	async judgeLiveness(): Promise<BrokerLivenessVerdict> {
@@ -478,6 +482,7 @@ export class AgyClient implements RuntimeBrokerClient {
 		for (const waiter of this.#queue.splice(0)) {
 			waiter.reject(new GjcCliUnavailableError("agy client stopped"));
 		}
+		for (const wake of this.#probeWaiters.splice(0)) wake();
 		await Promise.allSettled([...this.#children].map((child) => terminateChild(child)));
 	}
 
@@ -497,38 +502,68 @@ export class AgyClient implements RuntimeBrokerClient {
 		const priority = options.priority ?? "interactive";
 		await this.#acquireSlot(priority, options.queueTimeoutMs ?? timeoutMs, args[0] ?? "agy");
 		try {
-			if (this.#stopped) {
-				throw new GjcCliUnavailableError("agy client stopped", args[0] ?? "agy");
-			}
-			const child = this.#spawn([this.executable, ...args], {
-				cwd: options.cwd ?? this.#cwd,
-				env: this.#env,
-				stdin: "ignore",
-				stdout: "pipe",
-				stderr: "pipe",
-			});
-			this.#track(child);
-			let timedOut = false;
-			const timer = setTimeout(() => {
-				timedOut = true;
-				void terminateChild(child);
-			}, timeoutMs);
-			try {
-				const [exitCode, stdout, stderr] = await Promise.all([
-					child.exited,
-					child.stdout instanceof ReadableStream ? new Response(child.stdout).text() : Promise.resolve(""),
-					child.stderr instanceof ReadableStream ? new Response(child.stderr).text() : Promise.resolve(""),
-				]);
-				if (timedOut) {
-					return { exitCode: 124, stdout, stderr: `${stderr}\nagy command timed out after ${timeoutMs}ms`.trim() };
-				}
-				return { exitCode, stdout, stderr };
-			} finally {
-				clearTimeout(timer);
-			}
+			return await this.#execute(args, timeoutMs, options.cwd);
 		} finally {
 			this.#releaseSlot();
 		}
+	}
+
+	async #execute(args: readonly string[], timeoutMs: number, cwd?: string): Promise<AgyCommandResult> {
+		const subcommand = args[0] ?? "agy";
+		if (this.#stopped) {
+			throw new GjcCliUnavailableError("agy client stopped", subcommand);
+		}
+		const child = this.#spawn([this.executable, ...args], {
+			cwd: cwd ?? this.#cwd,
+			env: this.#env,
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		this.#track(child);
+		let timedOut = false;
+		const timer = setTimeout(() => {
+			timedOut = true;
+			void terminateChild(child);
+		}, timeoutMs);
+		try {
+			const [exitCode, stdout, stderr] = await Promise.all([
+				child.exited,
+				child.stdout instanceof ReadableStream ? new Response(child.stdout).text() : Promise.resolve(""),
+				child.stderr instanceof ReadableStream ? new Response(child.stderr).text() : Promise.resolve(""),
+			]);
+			if (timedOut) {
+				return { exitCode: 124, stdout, stderr: `${stderr}\nagy command timed out after ${timeoutMs}ms`.trim() };
+			}
+			return { exitCode, stdout, stderr };
+		} finally {
+			clearTimeout(timer);
+		}
+	}
+
+	/**
+	 * Health probes run in a dedicated single-slot lane instead of the shared
+	 * pool. Persistent transport workers hold their pool slot for the resident
+	 * worker's lifetime, so a saturated pool would queue every probe until it
+	 * timed out and `#observe()` would report a healthy server as an outage. The
+	 * lane admits at most one extra short-lived `agy server status` process.
+	 */
+	async #acquireProbeLane(subcommand: string): Promise<void> {
+		while (this.#probeInFlight) {
+			await new Promise<void>((resolveWait) => this.#probeWaiters.push(resolveWait));
+			if (this.#stopped) {
+				throw new GjcCliUnavailableError("agy client stopped", subcommand);
+			}
+		}
+		if (this.#stopped) {
+			throw new GjcCliUnavailableError("agy client stopped", subcommand);
+		}
+		this.#probeInFlight = true;
+	}
+
+	#releaseProbeLane(): void {
+		this.#probeInFlight = false;
+		this.#probeWaiters.shift()?.();
 	}
 
 	/**

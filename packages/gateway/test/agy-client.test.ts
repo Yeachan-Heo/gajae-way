@@ -123,6 +123,76 @@ describe("AgyClient", () => {
 		await client.stop();
 	});
 
+	test("health probes bypass persistent worker slots in a saturated pool", async () => {
+		const pending: Array<(code: number) => void> = [];
+		const readable = (text: string): ReadableStream<Uint8Array> =>
+			new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.enqueue(new TextEncoder().encode(text));
+					controller.close();
+				},
+			});
+		const spawn = ((cmd: readonly string[]) => {
+			if (cmd[1] === "server" && cmd[2] === "status") {
+				return {
+					pid: 8100,
+					stdout: readable("Status: running\nPID: 9001\n"),
+					stderr: readable(""),
+					stdin: undefined,
+					exited: Promise.resolve(0),
+					kill() {},
+				};
+			}
+			let resolveExit!: (code: number) => void;
+			const exited = new Promise<number>((res) => {
+				resolveExit = res;
+			});
+			pending.push(resolveExit);
+			return {
+				pid: 8200 + pending.length,
+				stdout: undefined,
+				stderr: undefined,
+				stdin: undefined,
+				exited,
+				kill() {
+					resolveExit(143);
+				},
+			};
+		}) as unknown as SpawnFn;
+		const outages: string[] = [];
+		const unavailableAt: number[] = [];
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: "/tmp/agy-state-probe-lane",
+			serverMode: "attached",
+			maxPoolSize: 8,
+			healthIntervalMs: 5,
+			healthProbeTimeoutMs: 40,
+			reconnectBackoff: { initialMs: 5, maxMs: 5 },
+			liveOutageLimitMs: 20,
+			onLiveOutageExceeded: (detail) => outages.push(detail),
+			onUnavailable: (at) => unavailableAt.push(at),
+			spawn,
+		});
+		try {
+			await client.start();
+			const workers = await Promise.all(
+				Array.from({ length: 8 }, (_, index) => client.spawnTurn(["turn", String(index)])),
+			);
+			expect(workers).toHaveLength(8);
+			expect(pending).toHaveLength(8);
+
+			const probes = await Promise.all([client.probeServerStatus(), client.probeServerStatus()]);
+			expect(probes.map((status) => status.active)).toEqual([true, true]);
+			await Bun.sleep(120);
+			expect(client.isAvailable).toBe(true);
+			expect(unavailableAt).toEqual([]);
+			expect(outages).toEqual([]);
+		} finally {
+			await client.stop();
+		}
+	}, 5_000);
+
 	test("parseAgyServerStatus distinguishes active and inactive server states", () => {
 		expect(parseAgyServerStatus(0, "Status: inactive\n", "")).toEqual({ active: false, raw: "Status: inactive" });
 		expect(parseAgyServerStatus(0, "Status: running\nPID: 12345\n", "")).toEqual({
