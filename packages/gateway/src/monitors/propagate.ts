@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { readdir, readFile, stat } from "node:fs/promises";
+import { readdir, readFile, realpath, stat } from "node:fs/promises";
 import { join } from "node:path";
 import {
 	CATCH_ALL_EVENT_ORIGIN,
@@ -4749,7 +4749,9 @@ function isMissingPath(error: unknown): boolean {
  * Finds evidence under the workspace event axis that an authoring turn already
  * committed its outcome for any of these events. Matches the full event id or
  * its 8-character prefix in the filename, or the full id in file content so a
- * file written under a generic name is still attributable. Bounded so an
+ * file written under a generic name is still attributable. Directory symlinks
+ * beneath the axis are followed the way memory traversal follows them, with
+ * resolved-path bookkeeping so a link cycle cannot loop. Bounded so an
  * unreadable or huge memory corpus cannot stall failure settlement; a bounded
  * scan that could not finish reports `complete: false` instead of an empty map
  * that would read as proof of no committed side effect.
@@ -4768,6 +4770,9 @@ export async function findCommittedMonitorEventFiles(
 	let bytes = 0;
 	let incomplete = false;
 	const pending = ["memory/events"];
+	// Keyed by resolved path, not the logical one: a directory symlink is walked
+	// like a real directory (memory traversal follows them too), and a link cycle
+	// stops at the directory already scanned instead of recursing forever.
 	const visited = new Set<string>();
 	scan: while (pending.length > 0) {
 		if (unmatched().length === 0) break;
@@ -4778,8 +4783,16 @@ export async function findCommittedMonitorEventFiles(
 		const relativeDir = pending.pop();
 		if (!relativeDir) break;
 		const absoluteDir = join(repo, ...relativeDir.split("/"));
-		if (visited.has(absoluteDir)) continue;
-		visited.add(absoluteDir);
+		let canonicalDir: string;
+		try {
+			canonicalDir = await realpath(absoluteDir);
+		} catch (resolveError) {
+			// A vanished path holds no committed event file, so absence stays proven.
+			if (!isMissingPath(resolveError)) incomplete = true;
+			continue;
+		}
+		if (visited.has(canonicalDir)) continue;
+		visited.add(canonicalDir);
 		const entries = await readdir(absoluteDir, { withFileTypes: true }).catch((error: unknown) => {
 			if (!isMissingPath(error)) incomplete = true;
 			return undefined;
@@ -4793,11 +4806,27 @@ export async function findCommittedMonitorEventFiles(
 			files++;
 			const relative = `${relativeDir}/${entry.name}`;
 			const absolute = join(absoluteDir, entry.name);
-			if (entry.isDirectory()) {
+			// `Dirent` reports a symlink as neither file nor directory, so resolve
+			// its target instead of silently skipping whatever the link holds.
+			let directoryEntry = entry.isDirectory();
+			let fileEntry = entry.isFile();
+			if (!directoryEntry && !fileEntry && entry.isSymbolicLink()) {
+				try {
+					const target = await stat(absolute);
+					directoryEntry = target.isDirectory();
+					fileEntry = target.isFile();
+				} catch (linkError) {
+					// A broken link holds nothing to walk into or scan. Any other failure
+					// means the link's contents stay unproven.
+					if (!isMissingPath(linkError)) incomplete = true;
+					continue;
+				}
+			}
+			if (directoryEntry) {
 				pending.push(relative);
 				continue;
 			}
-			if (!entry.isFile()) continue;
+			if (!fileEntry) continue;
 			const lowerName = entry.name.toLowerCase();
 			for (const target of unmatched()) {
 				if (

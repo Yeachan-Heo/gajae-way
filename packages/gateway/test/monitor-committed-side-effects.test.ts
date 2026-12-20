@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DeliveryService } from "../src/delivery/delivery";
@@ -58,6 +58,40 @@ test("a complete committed-file scan proves absence and still finds a child-dire
 		const present = await findCommittedMonitorEventFiles(directory, [eventId]);
 		expect(present.matches.get(eventId)).toBe(eventFile);
 		expect(present.complete).toBe(true);
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("a directory symlink beneath the event axis is traversed instead of silently skipped", async () => {
+	const directory = await workspaceWithEventAxis();
+	const eventsDir = join(directory, "memory", "events");
+	const evidenceDir = join(directory, "mounted-evidence");
+	const eventId = crypto.randomUUID();
+	try {
+		await mkdir(evidenceDir, { recursive: true });
+		// Generic filename: only the content scan can attribute it, so a skipped link
+		// would report a provably clean scan while the side effect exists.
+		await writeFile(join(evidenceDir, "notes.json"), JSON.stringify({ eventId, outcome: "committed" }));
+		await symlink(evidenceDir, join(eventsDir, "2026", "12", "mounted"));
+		const scan = await findCommittedMonitorEventFiles(directory, [eventId]);
+		expect(scan.matches.get(eventId)).toBe("memory/events/2026/12/mounted/notes.json");
+		expect(scan.complete).toBe(true);
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("a directory symlink cycle terminates instead of looping the scan", async () => {
+	const directory = await workspaceWithEventAxis();
+	const eventsDir = join(directory, "memory", "events");
+	const eventId = crypto.randomUUID();
+	try {
+		await symlink(eventsDir, join(eventsDir, "2026", "12", "loop"));
+		const scan = await findCommittedMonitorEventFiles(directory, [eventId]);
+		// The cycle adds no content the scan had not already walked, so absence stays proven.
+		expect(scan.matches.size).toBe(0);
+		expect(scan.complete).toBe(true);
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}
