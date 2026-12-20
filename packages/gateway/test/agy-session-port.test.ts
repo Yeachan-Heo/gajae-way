@@ -326,6 +326,15 @@ interface FakeProducerState {
 	live: boolean;
 }
 
+function rewritePersistedReply(store: Store, sessionId: string, opRef: string, replyText: string): void {
+	const key = `agy_op:${sessionId}:${opRef}`;
+	const raw = store.core.metaGet(key);
+	if (raw === undefined) throw new Error(`missing persisted operation ${key}`);
+	const record = JSON.parse(raw) as Record<string, unknown>;
+	record.replyText = replyText;
+	store.core.metaSet(key, JSON.stringify(record));
+}
+
 function makeProcessControl(
 	producers: Map<number, FakeProducerState>,
 	unkillablePids: ReadonlySet<number> = new Set(),
@@ -2300,6 +2309,153 @@ describe("AgySessionPort", () => {
 		} finally {
 			if (!store1Closed) store1.close();
 			store2?.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	for (const transport of ["per-turn", "persistent"] as const) {
+		test(`bounds terminal agy operation caches and falls back to persisted records (${transport})`, async () => {
+			const home = await mkdtemp(join(tmpdir(), `gajaeway-agy-cache-${transport}-`));
+			const workspace = join(home, "workspace");
+			const invocations: FakeTurnInvocation[] = [];
+			const client = new AgyClient({
+				executable: "/usr/local/bin/agy",
+				stateDir: join(home, "broker", "agy"),
+				gatewayHome: home,
+				cwd: workspace,
+				spawn: makeFakeAgySpawn(invocations, (prompt) =>
+					prompt.includes("fail") ? { reply: "", error: "failed" } : { reply: `reply:${prompt}` },
+				),
+			});
+			const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+			const store = await Store.open(join(home, "gateway.db"), { authority });
+			try {
+				const port = new AgySessionPort({
+					gatewayHome: home,
+					workspace,
+					database: store,
+					client,
+					config: { serverMode: "attached", sandbox: true, transport },
+					authority,
+					maxCachedTerminalOperations: 1,
+				});
+				const binding = await port.bind({ originKey: "slack/dm/CACHE", epoch: 1, repo: workspace });
+				const first = await port.request({
+					sessionId: binding.sessionId,
+					repo: workspace,
+					text: "hello cache",
+					opRef: "gw-cache-1",
+					pollMs: 1,
+					maxWaitMs: 5_000,
+				});
+				expect(first.assistant.text).toBe("reply:hello cache");
+
+				await expect(
+					port.request({
+						sessionId: binding.sessionId,
+						repo: workspace,
+						text: "please fail",
+						opRef: "gw-cache-2",
+						pollMs: 1,
+						maxWaitMs: 5_000,
+					}),
+				).rejects.toBeInstanceOf(SessionTerminalError);
+
+				rewritePersistedReply(store, binding.sessionId, "gw-cache-1", "persisted old reply");
+				const tail = await port.attachTail({
+					sessionId: binding.sessionId,
+					brokerGeneration: 1,
+					repo: workspace,
+				});
+				const oldStatus = await port.status({
+					sessionId: binding.sessionId,
+					repo: workspace,
+					opRef: "gw-cache-1",
+				});
+				expect(oldStatus.status.status).toBe("terminal_ok");
+				const oldOutput = await port.fetchWorkerOutput({
+					sessionId: binding.sessionId,
+					repo: workspace,
+					opRef: "gw-cache-1",
+					notBeforeMs: 0,
+				});
+				expect(oldOutput).toMatchObject({ status: "proven", text: "persisted old reply" });
+				expect((await port.fetchLastAssistant({ sessionId: binding.sessionId, repo: workspace })).text).toBe(
+					"persisted old reply",
+				);
+				expect(
+					(
+						await port.fetchAssistantSince({
+							sessionId: binding.sessionId,
+							repo: workspace,
+							notBeforeMs: 0,
+						})
+					)?.text,
+				).toBe("persisted old reply");
+				expect(
+					(
+						await port.contextUsage({
+							sessionId: binding.sessionId,
+							repo: workspace,
+							relay: tail,
+						})
+					)?.tokens,
+				).toBe(110);
+				await port.close({ sessionId: binding.sessionId, repo: workspace });
+			} finally {
+				store.close();
+				await rm(home, { recursive: true, force: true });
+			}
+		});
+	}
+
+	test("closing an agy session evicts terminal operation records", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-close-cache-"));
+		const workspace = join(home, "workspace");
+		const invocations: FakeTurnInvocation[] = [];
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+			spawn: makeFakeAgySpawn(invocations, (prompt) => ({ reply: `reply:${prompt}` })),
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store = await Store.open(join(home, "gateway.db"), { authority });
+		try {
+			const port = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+			});
+			const binding = await port.bind({ originKey: "slack/dm/CLOSE-CACHE", epoch: 1, repo: workspace });
+			const result = await port.request({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "close me",
+				opRef: "gw-close-1",
+				pollMs: 1,
+				maxWaitMs: 5_000,
+			});
+			expect(result.assistant.text).toBe("reply:close me");
+			await port.close({ sessionId: binding.sessionId, repo: workspace });
+
+			rewritePersistedReply(store, binding.sessionId, "gw-close-1", "persisted closed reply");
+			const output = await port.fetchWorkerOutput({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				opRef: "gw-close-1",
+				notBeforeMs: 0,
+			});
+			expect(output).toMatchObject({ status: "proven", text: "persisted closed reply" });
+			expect((await port.fetchLastAssistant({ sessionId: binding.sessionId, repo: workspace })).text).toBe(
+				"persisted closed reply",
+			);
+		} finally {
+			store.close();
 			await rm(home, { recursive: true, force: true });
 		}
 	});

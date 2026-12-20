@@ -86,6 +86,7 @@ export interface AgySessionPortOptions {
 	readonly config: AgyEngineConfig;
 	readonly authority: BrokerAuthority;
 	readonly stallTimeoutMs?: number;
+	readonly maxCachedTerminalOperations?: number;
 	readonly now?: () => number;
 	readonly sleep?: (ms: number) => Promise<void>;
 	readonly onSessionPrincipalDelivered?: () => void;
@@ -128,6 +129,7 @@ interface PersistedAgyOperation {
 	readonly stopReason?: string;
 	readonly errorCode?: string;
 	readonly errorMessage?: string;
+	readonly contextUsage?: SessionContextUsage;
 }
 
 interface AgyTurnEnvironment {
@@ -177,6 +179,7 @@ interface ProducerFence {
 }
 
 const DEFAULT_STALL_TIMEOUT_MS = 120_000;
+const DEFAULT_MAX_CACHED_TERMINAL_OPERATIONS = 128;
 const DEFAULT_REQUEST_WAIT_MS = 30 * 60_000;
 const DEFAULT_REQUEST_POLL_MS = 100;
 const DEFAULT_BUSY_WAIT_MS = 10 * 60_000;
@@ -528,6 +531,8 @@ export class AgySessionPort implements SessionPort {
 	readonly #chains = new Map<string, Promise<void>>();
 	readonly #operations = new Map<string, AgyOperationRecord>();
 	readonly #sessionOperations = new Map<string, AgyOperationRecord[]>();
+	readonly #terminalOperations = new Set<string>();
+	readonly #maxCachedTerminalOperations: number;
 	readonly #producerFences = new Map<string, ProducerFence>();
 	readonly #activeTurns = new Map<string, ActiveTurnState>();
 	readonly #tails = new Map<string, Set<AgyTailHandle>>();
@@ -545,6 +550,11 @@ export class AgySessionPort implements SessionPort {
 		this.#config = options.config;
 		this.#authority = { ...options.authority };
 		this.#stallTimeoutMs = options.stallTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS;
+		const cacheLimit = options.maxCachedTerminalOperations;
+		this.#maxCachedTerminalOperations =
+			cacheLimit !== undefined && Number.isFinite(cacheLimit) && cacheLimit >= 1
+				? Math.trunc(cacheLimit)
+				: DEFAULT_MAX_CACHED_TERMINAL_OPERATIONS;
 		this.#now = options.now ?? (() => Date.now());
 		this.#sleep = options.sleep ?? ((ms) => new Promise((done) => setTimeout(done, ms)));
 		this.#onSessionPrincipalDelivered = options.onSessionPrincipalDelivered;
@@ -682,9 +692,14 @@ export class AgySessionPort implements SessionPort {
 	}): Promise<SessionContextUsage | undefined> {
 		await this.#awaitRecovery();
 		const history = this.#sessionOperations.get(input.sessionId);
-		if (!history || history.length === 0) return undefined;
-		for (let i = history.length - 1; i >= 0; i--) {
-			if (history[i]?.contextUsage) return history[i]?.contextUsage;
+		if (history) {
+			for (let i = history.length - 1; i >= 0; i--) {
+				if (history[i]?.contextUsage) return history[i]?.contextUsage;
+			}
+		}
+		const persisted = this.#persistedOperationsForSession(input.sessionId);
+		for (let i = persisted.length - 1; i >= 0; i--) {
+			if (persisted[i]?.contextUsage) return persisted[i]?.contextUsage;
 		}
 		return undefined;
 	}
@@ -1013,6 +1028,18 @@ export class AgySessionPort implements SessionPort {
 				};
 			}
 		}
+		const persisted = this.#persistedOperationsForSession(input.sessionId);
+		for (let i = persisted.length - 1; i >= 0; i--) {
+			const op = persisted[i];
+			if (op && op.status === "terminal_ok" && op.replyText !== undefined) {
+				return {
+					text: op.replyText,
+					pages: 1,
+					complete: true,
+					...(op.stopReason ? { stopReason: op.stopReason } : {}),
+				};
+			}
+		}
 		return { text: "", pages: 1, complete: true };
 	}
 
@@ -1029,6 +1056,21 @@ export class AgySessionPort implements SessionPort {
 		let fallbackSilent: LastAssistantResult | undefined;
 		for (let i = history.length - 1; i >= 0; i--) {
 			const op = history[i];
+			if (op?.status !== "terminal_ok" || op.replyText === undefined) continue;
+			const stampedAt = op.terminalAt ?? op.startedAt;
+			if (stampedAt < input.notBeforeMs) continue;
+			const result: LastAssistantResult = {
+				text: op.replyText,
+				pages: 1,
+				complete: true,
+				...(op.stopReason ? { stopReason: op.stopReason } : {}),
+			};
+			if (!input.preferSpoken || !isSilentReply(op.replyText)) return result;
+			if (!fallbackSilent) fallbackSilent = result;
+		}
+		const persisted = this.#persistedOperationsForSession(input.sessionId);
+		for (let i = persisted.length - 1; i >= 0; i--) {
+			const op = persisted[i];
 			if (op?.status !== "terminal_ok" || op.replyText === undefined) continue;
 			const stampedAt = op.terminalAt ?? op.startedAt;
 			if (stampedAt < input.notBeforeMs) continue;
@@ -1205,6 +1247,7 @@ export class AgySessionPort implements SessionPort {
 		if (handles) {
 			for (const handle of [...handles]) await handle.close();
 		}
+		this.#evictTerminalOperationsForSession(input.sessionId);
 	}
 
 	async terminateHost(input: {
@@ -1301,17 +1344,86 @@ export class AgySessionPort implements SessionPort {
 			...(record.stopReason === undefined ? {} : { stopReason: record.stopReason }),
 			...(record.errorCode === undefined ? {} : { errorCode: record.errorCode }),
 			...(record.errorMessage === undefined ? {} : { errorMessage: record.errorMessage }),
+			...(record.contextUsage === undefined ? {} : { contextUsage: record.contextUsage }),
 		};
 		try {
 			this.#database.core.metaSet(agyOperationMetaKey(record.sessionId, record.opRef), JSON.stringify(payload));
 		} catch {
 			/* store may already be closed during shutdown */
 		}
+		if (record.status === "terminal_ok" || record.status === "failed") this.#trackTerminalOperation(record);
 	}
 
 	#readPersistedOp(sessionId: string, opRef: string): PersistedAgyOperation | undefined {
 		const raw = this.#database.core.metaGet(agyOperationMetaKey(sessionId, opRef));
 		return raw === undefined ? undefined : parsePersistedAgyOperation(raw);
+	}
+
+	#persistedOperationsForSession(sessionId: string): PersistedAgyOperation[] {
+		const prefix = `agy_op:${sessionId}:`;
+		const operations: Array<{ readonly opRef: string; readonly operation: PersistedAgyOperation }> = [];
+		for (const key of this.#database.core.metaKeysInRange(prefix, `${prefix}\uffff`)) {
+			const identity = persistedOperationIdentity(key);
+			if (!identity || identity.sessionId !== sessionId) continue;
+			const raw = this.#database.core.metaGet(key);
+			if (raw === undefined) continue;
+			const operation = parsePersistedAgyOperation(raw);
+			if (operation) operations.push({ opRef: identity.opRef, operation });
+		}
+		operations.sort((left, right) => {
+			if (left.operation.startedAt !== right.operation.startedAt)
+				return left.operation.startedAt - right.operation.startedAt;
+			const leftTerminal = left.operation.terminalAt ?? left.operation.startedAt;
+			const rightTerminal = right.operation.terminalAt ?? right.operation.startedAt;
+			if (leftTerminal !== rightTerminal) return leftTerminal - rightTerminal;
+			return left.opRef.localeCompare(right.opRef);
+		});
+		return operations.map(({ operation }) => operation);
+	}
+
+	#trackTerminalOperation(record: AgyOperationRecord): void {
+		const opKey = `${record.sessionId}:${record.opRef}`;
+		if (!this.#operations.has(opKey) || this.#terminalOperations.has(opKey)) return;
+		this.#terminalOperations.add(opKey);
+		this.#trimTerminalOperations();
+	}
+
+	#trimTerminalOperations(): void {
+		while (this.#terminalOperations.size > this.#maxCachedTerminalOperations) {
+			const oldest = this.#terminalOperations.values().next().value;
+			if (oldest === undefined) break;
+			this.#terminalOperations.delete(oldest);
+			this.#evictOperation(oldest);
+		}
+	}
+
+	#evictOperation(opKey: string): void {
+		const record = this.#operations.get(opKey);
+		if (!record) return;
+		if (record.status !== "terminal_ok" && record.status !== "failed") return;
+		this.#operations.delete(opKey);
+		const history = this.#sessionOperations.get(record.sessionId);
+		if (!history) return;
+		const remaining = history.filter((operation) => operation !== record);
+		if (remaining.length === 0) this.#sessionOperations.delete(record.sessionId);
+		else this.#sessionOperations.set(record.sessionId, remaining);
+	}
+
+	#evictTerminalOperationsForSession(sessionId: string): void {
+		const history = this.#sessionOperations.get(sessionId);
+		if (!history) return;
+		const remaining: AgyOperationRecord[] = [];
+		for (const record of history) {
+			if (record.status === "terminal_ok" || record.status === "failed") {
+				const opKey = `${record.sessionId}:${record.opRef}`;
+				this.#terminalOperations.delete(opKey);
+				this.#operations.delete(opKey);
+			} else {
+				remaining.push(record);
+			}
+		}
+		if (remaining.length === 0) this.#sessionOperations.delete(sessionId);
+		else this.#sessionOperations.set(sessionId, remaining);
 	}
 
 	#writeInterrupted(key: string, record: PersistedAgyOperation): void {
