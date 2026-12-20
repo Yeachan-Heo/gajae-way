@@ -1838,8 +1838,13 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 		});
 	}
 	if (current < 65) {
-		// Schema-64 databases already ran the retry-budget migration, so follow-up
-		// schema changes must land in this migration to affect existing installations.
+		// Schema-64 databases can come from two paths: dev schema 64 already ran the
+		// retry-budget migration, but released v0.5.6 recorded schema 64 with the
+		// reaction cleanup and `/monitor` cutover instead and never ran v61. Re-apply
+		// the idempotent retry-budget schema here so v0.5.6 databases gain the monitor
+		// retry-budget columns and legacy failure attribution while dev schema-64
+		// databases replay it as a no-op. Follow-up schema changes also belong in this
+		// migration so they affect all existing installations.
 		// Pre-fix reaction rows persisted only author id/name, never whether the reactor
 		// was a bot. They are unclassifiable, so retire pending legacy reaction rows
 		// before unread selection; only post-migration human reactions enter context.
@@ -1849,6 +1854,7 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 		// Slack messages may have been swept by a pre-/monitor binary without a durable
 		// identity marker and must not replay as fresh monitor mutations.
 		host.withTransaction(() => {
+			ensureMonitorRetryBudgetSchema(host);
 			const hasContext = Boolean(
 				host.database
 					.statement("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'conversation_context'")
