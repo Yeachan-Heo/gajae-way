@@ -222,6 +222,8 @@ test.each([
 	const fetchWorkerOutput = port.fetchWorkerOutput.bind(port);
 	port.fetchWorkerOutput = async (input) =>
 		outputPending ? { status: "absent", code: "output_pending" } : fetchWorkerOutput(input);
+	const fetchAssistantSince = port.fetchAssistantSince.bind(port);
+	port.fetchAssistantSince = async (input) => (outputPending ? undefined : await fetchAssistantSince(input));
 	const messageId = "bot-pending-trigger";
 	const opRef = "gw-p-bot-pending";
 	const answer = "late bot answer";
