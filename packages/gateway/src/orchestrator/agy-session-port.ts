@@ -254,7 +254,7 @@ async function readProcessEnvValue(pid: number, name: string): Promise<AgyProduc
 		const [output, exitCode] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
 		if (exitCode !== 0) return { outcome: "unreadable", reason: `ps_exit_${exitCode}` };
 		const pattern = new RegExp(`(?:^|\\s)${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}=([^\\s]*)`);
-		const match = pattern.exec(output);
+		const match = output.match(pattern);
 		return match ? { outcome: "found", value: match[1] ?? "" } : { outcome: "absent" };
 	} catch (error) {
 		return {
@@ -1916,11 +1916,12 @@ export class AgySessionPort implements SessionPort {
 						}
 					}
 				}
+			} catch {
+				/* stream errors fall through to worker cleanup */
 			} finally {
-				worker.closed = true;
-				if (this.#persistentWorkers.get(worker.sessionId) === worker) {
-					this.#persistentWorkers.delete(worker.sessionId);
-				}
+				// stdout EOF/error does not guarantee the subprocess exited; retire the worker
+				// and confirm its exit before releasing the active turn's busy fence.
+				await this.#terminatePersistentWorker(worker);
 				const turn = worker.activeTurn;
 				if (turn && !turn.sawResult) {
 					turn.op.status = "failed";
@@ -1991,7 +1992,10 @@ export class AgySessionPort implements SessionPort {
 	async #closePersistentWorker(sessionId: string): Promise<void> {
 		const worker = this.#persistentWorkers.get(sessionId);
 		if (!worker) return;
-		this.#persistentWorkers.delete(sessionId);
+		await this.#terminatePersistentWorker(worker);
+	}
+
+	async #terminatePersistentWorker(worker: PersistentWorker): Promise<void> {
 		worker.closed = true;
 		try {
 			if (worker.child.stdin && typeof worker.child.stdin !== "number") {
@@ -2000,10 +2004,9 @@ export class AgySessionPort implements SessionPort {
 		} catch {
 			/* ignore */
 		}
-		try {
-			worker.child.kill("SIGTERM");
-		} catch {
-			/* ignore */
+		await this.#terminatePerTurnChild(worker.child);
+		if (this.#persistentWorkers.get(worker.sessionId) === worker) {
+			this.#persistentWorkers.delete(worker.sessionId);
 		}
 	}
 
