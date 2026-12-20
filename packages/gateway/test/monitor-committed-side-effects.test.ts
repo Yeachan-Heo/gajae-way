@@ -97,6 +97,59 @@ test("a directory symlink cycle terminates instead of looping the scan", async (
 	}
 });
 
+test("a re-rooted events axis is scanned instead of the default root", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-scan-reroot-"));
+	const eventId = crypto.randomUUID();
+	const eventFile = `memory/journal/2026/${eventId.slice(0, 8)}-event.json`;
+	try {
+		await mkdir(join(directory, "memory", "journal", "2026"), { recursive: true });
+		await writeFile(
+			join(directory, "memory", "axes.json"),
+			JSON.stringify({ axes: [{ id: "events", root: "journal" }] }),
+		);
+		await writeFile(join(directory, ...eventFile.split("/")), JSON.stringify({ eventId, outcome: "committed" }));
+		const scan = await findCommittedMonitorEventFiles(directory, [eventId]);
+		expect(scan.matches.get(eventId)).toBe(eventFile);
+		expect(scan.complete).toBe(true);
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("a malformed memory registry makes the committed-file scan incomplete", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-scan-axes-"));
+	const eventId = crypto.randomUUID();
+	try {
+		await mkdir(join(directory, "memory"), { recursive: true });
+		await writeFile(join(directory, "memory", "axes.json"), "not a registry");
+		const scan = await findCommittedMonitorEventFiles(directory, [eventId]);
+		expect(scan.matches.size).toBe(0);
+		expect(scan.complete).toBe(false);
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("a shared eight-character prefix never settles a different event as committed", async () => {
+	const directory = await workspaceWithEventAxis();
+	const eventDir = join(directory, "memory", "events", "2026", "12");
+	const current = "abcdef12-1111-4111-8111-111111111111";
+	const older = "abcdef12-2222-4222-8222-222222222222";
+	try {
+		// The older event's file shares the current event's eight-character prefix,
+		// but neither its name nor its content proves the current event committed.
+		await writeFile(
+			join(eventDir, `sns-research-${older.slice(0, 8)}-${older}-event.json`),
+			JSON.stringify({ eventId: older, outcome: "older" }),
+		);
+		const scan = await findCommittedMonitorEventFiles(directory, [current]);
+		expect(scan.matches.size).toBe(0);
+		expect(scan.complete).toBe(false);
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 test("a missing event axis still yields a complete scan", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-scan-missing-"));
 	const eventId = crypto.randomUUID();
@@ -265,6 +318,220 @@ test("an unparseable authoring response with an incomplete committed-file scan h
 		await pipeline.reconcile();
 		expect(responds).toBe(1);
 		expect(sideEffectWrites).toBe(1);
+	} finally {
+		await pipeline.drain();
+		database.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+async function interruptedProtocolFailureFixture(stage: "dispatched" | "failed", committed = true) {
+	const directory = await mkdtemp(join(tmpdir(), `gajaeway-monitor-interrupted-${stage}-`));
+	const repo = join(directory, "workspace");
+	const eventDir = join(repo, "memory", "events", "2026", "12");
+	await mkdir(eventDir, { recursive: true });
+	const database = await Store.open(join(directory, "gateway.db"));
+	const registry = new MonitorRegistry(database);
+	const monitor = registry.add({
+		name: `sns-research-${stage}`,
+		trigger: { kind: "cron", schedule: "30 3 * * *", timezone: "UTC" },
+		eventTypes: ["sns.research"],
+		burstPolicy: "serialize",
+	});
+	const eventId = crypto.randomUUID();
+	database.transaction((tx) => {
+		database.monitors.eventCreate(tx, {
+			eventId,
+			monitorId: monitor.monitorId,
+			eventType: "sns.research",
+			payloadJson: "{}",
+			firedAt: new Date().toISOString(),
+		});
+		database.monitors.eventUpdate(tx, eventId, stage);
+		if (stage === "failed")
+			database.monitors.failureRecord(tx, eventId, "authoring_response_invalid", "base-version protocol failure", {
+				protocolFailure: {
+					reason: "protocol_unparseable_json",
+					responseByteLength: 20,
+					responseEntryCount: null,
+				},
+			});
+	});
+	const eventFile = `memory/events/2026/12/sns-research-${eventId.slice(0, 8)}-20261220T0330-event.json`;
+	if (committed)
+		await writeFile(join(repo, ...eventFile.split("/")), JSON.stringify({ eventId, outcome: "committed" }));
+	let prompts = 0;
+	const sessionPort = sessionPortFromScript({
+		bind: async () => ({ sessionId: "event-session" }),
+		respond: async (_sessionId, text) => {
+			prompts++;
+			const events = JSON.parse(text.match(/\[.*\]$/s)![0]) as Array<{ eventId: string }>;
+			return JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "re-authored" })));
+		},
+	});
+	const pipeline = new MonitorPropagator({
+		database,
+		registry,
+		sessionPort,
+		repo,
+		memory: { enqueueExistingId() {} } as never,
+		delivery: new DeliveryService(database),
+		emit: () => {},
+	});
+	return {
+		directory,
+		database,
+		pipeline,
+		eventId,
+		eventFile,
+		prompts: () => prompts,
+		cleanup: async () => {
+			await pipeline.drain();
+			database.close();
+			await rm(directory, { recursive: true, force: true });
+		},
+	};
+}
+
+test("a dispatched row left after pointer retirement is classified before a fresh request", async () => {
+	const fixture = await interruptedProtocolFailureFixture("dispatched");
+	try {
+		await fixture.pipeline.reconcile();
+		expect(fixture.database.monitors.eventGet(fixture.eventId)?.stage).toBe("failed_no_retry");
+		expect(fixture.database.monitors.eventSettlement(fixture.eventId)).toEqual({
+			outcome: "committed_envelope_unreadable",
+			committed: true,
+			idempotencyKey: `monitor-event:${fixture.eventId}`,
+			eventFile: fixture.eventFile,
+			protocolReason: "protocol_off_contract",
+			detectedAt: expect.any(String),
+		});
+		expect(fixture.database.monitors.failure(fixture.eventId)?.code).toBe("authoring_response_invalid_committed");
+		expect(fixture.prompts()).toBe(0);
+		expect(fixture.pipeline.retry(fixture.eventId)).toEqual({
+			eventId: fixture.eventId,
+			done: false,
+			reason: "side_effects_committed",
+		});
+	} finally {
+		await fixture.cleanup();
+	}
+});
+
+test("a base-version failed protocol row is classified before a fresh request", async () => {
+	const fixture = await interruptedProtocolFailureFixture("failed");
+	try {
+		await fixture.pipeline.reconcile();
+		expect(fixture.database.monitors.eventGet(fixture.eventId)?.stage).toBe("failed_no_retry");
+		expect(fixture.database.monitors.eventSettlement(fixture.eventId)).toEqual({
+			outcome: "committed_envelope_unreadable",
+			committed: true,
+			idempotencyKey: `monitor-event:${fixture.eventId}`,
+			eventFile: fixture.eventFile,
+			protocolReason: "protocol_unparseable_json",
+			detectedAt: expect.any(String),
+		});
+		expect(fixture.database.monitors.failure(fixture.eventId)?.code).toBe("authoring_response_invalid_committed");
+		expect(fixture.prompts()).toBe(0);
+	} finally {
+		await fixture.cleanup();
+	}
+});
+
+test("a legacy protocol-invalid row with a complete clean scan is re-authored", async () => {
+	const fixture = await interruptedProtocolFailureFixture("failed", false);
+	try {
+		await fixture.pipeline.reconcile();
+		expect(fixture.prompts()).toBe(1);
+		expect(fixture.database.monitors.eventGet(fixture.eventId)?.stage).toBe("authored_no_delivery");
+		expect(fixture.database.monitors.authoredOutput(fixture.eventId)).toBe("re-authored");
+		expect(fixture.database.monitors.eventSettlement(fixture.eventId)).toBeUndefined();
+	} finally {
+		await fixture.cleanup();
+	}
+});
+
+test("a crash after the dispatched fence keeps the saved operation and never re-authors", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-crash-window-"));
+	const repo = join(directory, "workspace");
+	const eventDir = join(repo, "memory", "events", "2026", "12");
+	await mkdir(eventDir, { recursive: true });
+	const database = await Store.open(join(directory, "gateway.db"));
+	const registry = new MonitorRegistry(database);
+	const monitor = registry.add({
+		name: "sns-research-crash",
+		trigger: { kind: "cron", schedule: "30 3 * * *", timezone: "UTC" },
+		eventTypes: ["sns.research"],
+		burstPolicy: "serialize",
+	});
+	let responds = 0;
+	let sideEffectWrites = 0;
+	const sessionPort = sessionPortFromScript({
+		bind: async () => ({ sessionId: "event-session" }),
+		respond: async (_sessionId, text) => {
+			responds++;
+			const events = JSON.parse(text.match(/\[.*\]$/s)![0]) as Array<{ eventId: string }>;
+			for (const { eventId } of events) {
+				sideEffectWrites++;
+				await writeFile(
+					join(eventDir, `sns-research-${eventId.slice(0, 8)}-20261220T0330-event.json`),
+					JSON.stringify({ eventId, outcome: "stale_already_covered_noop" }),
+				);
+			}
+			return "I wrote and committed the event file, but this final envelope is not parseable JSON";
+		},
+	});
+	const pipeline = new MonitorPropagator({
+		database,
+		registry,
+		sessionPort,
+		repo,
+		memory: { enqueueExistingId() {} } as never,
+		delivery: new DeliveryService(database),
+		emit: () => {},
+	});
+	const originalSettlementSet = database.monitors.eventSettlementSet;
+	let crash = true;
+	let onCrash: (() => void) | undefined;
+	const crashed = new Promise<void>((resolve) => {
+		onCrash = resolve;
+	});
+	database.monitors.eventSettlementSet = (eventId, settlement) => {
+		if (crash) {
+			crash = false;
+			onCrash?.();
+			throw new Error("simulated crash after dispatched fence");
+		}
+		originalSettlementSet.call(database.monitors, eventId, settlement);
+	};
+	let eventId: string;
+	try {
+		eventId = pipeline.submit(monitor.monitorId, "sns.research", {});
+		await crashed;
+		// Let the background dispatch chain unwind its finally block.
+		await Bun.sleep(10);
+	} finally {
+		database.monitors.eventSettlementSet = originalSettlementSet;
+	}
+	try {
+		// The crash happened after the dispatched fence and before settlement: the
+		// pointer is still the only recovery identity, so recovery must reuse it.
+		expect(database.monitors.eventGet(eventId)?.stage).toBe("dispatched");
+		expect(database.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBeDefined();
+		expect(database.monitors.eventSettlement(eventId)).toBeUndefined();
+		await pipeline.reconcile();
+		expect(database.monitors.eventGet(eventId)?.stage).toBe("failed_no_retry");
+		expect(database.monitors.eventSettlement(eventId)).toEqual({
+			outcome: "committed_envelope_unreadable",
+			committed: true,
+			idempotencyKey: `monitor-event:${eventId}`,
+			eventFile: `memory/events/2026/12/sns-research-${eventId.slice(0, 8)}-20261220T0330-event.json`,
+			protocolReason: "protocol_unparseable_json",
+			detectedAt: expect.any(String),
+		});
+		expect(responds).toBe(1);
+		expect(sideEffectWrites).toBe(1);
+		expect(database.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBeUndefined();
 	} finally {
 		await pipeline.drain();
 		database.close();

@@ -30,6 +30,7 @@ import type { DeliveryService } from "../delivery/delivery";
 import { FUNCTIONAL_READINESS_FAILURE_THRESHOLD, FUNCTIONAL_READINESS_WINDOW_MS } from "../functional-readiness";
 import type { MemoryClosureQueue } from "../memory/closure";
 import { oversizedMemoryFiles } from "../memory/debloat";
+import { loadRegistry } from "../memory/registry";
 import { isBrokerUnavailable, isCliQueueTimeout } from "../orchestrator/broker";
 import { sanitizeDiagnostic, sanitizeDiagnosticDetail } from "../orchestrator/rebind";
 import {
@@ -1074,6 +1075,10 @@ export class MonitorPropagator {
 					// process must not re-author concurrently. Only unclaimed events
 					// are reclaimed here (the dispatcher acquires its own lease).
 					if (this.#database.monitors.eventLiveLeaseOwner(row.event_id, this.#now())) continue;
+					// A row left by a crash or by base-version dispatch after its authoring
+					// pointer was retired has no settlement. Never re-author it until the
+					// committed event axis proves the turn wrote nothing.
+					if (await this.#classifyLegacyCommittedSideEffect(row)) continue;
 					const legacyCompensated =
 						row.stage === "failed" &&
 						// Legacy (pre-#998) gateway_shutdown rows consumed dispatch attempts without
@@ -1544,6 +1549,65 @@ export class MonitorPropagator {
 	}
 
 	/**
+	 * Recover a protocol-invalid event whose authoring pointer was already retired
+	 * before committed evidence was classified (a crash on the previous head, or a
+	 * base-version row after upgrade). The event file is the only proof that the
+	 * turn already did its work, so a match settles terminally and an incomplete
+	 * scan holds; only a complete, clean scan permits re-authoring. Returns true
+	 * when the row was settled here.
+	 */
+	async #classifyLegacyCommittedSideEffect(row: MonitorEventDbRow): Promise<boolean> {
+		if (this.#database.monitors.eventSettlement(row.event_id) !== undefined) return false;
+		if (this.#database.core.metaGet(authoringTurnKey(row.event_id)) !== undefined) return false;
+		const protocolInvalid =
+			row.stage === "dispatched" ||
+			(row.stage === "failed" && this.#database.monitors.failure(row.event_id)?.code === "authoring_response_invalid");
+		if (!protocolInvalid) return false;
+		const scan = await findCommittedMonitorEventFiles(this.#repo, [row.event_id]);
+		const eventFile = scan.matches.get(row.event_id);
+		if (!eventFile && scan.complete) return false;
+		const failure = this.#database.monitors.failure(row.event_id);
+		const settlement: MonitorEventSettlement = {
+			outcome: eventFile ? "committed_envelope_unreadable" : "side_effect_scan_incomplete",
+			committed: eventFile !== undefined,
+			idempotencyKey: `monitor-event:${row.event_id}`,
+			...(eventFile ? { eventFile } : {}),
+			protocolReason: failure?.protocol_reason ?? "protocol_off_contract",
+			detectedAt: new Date(this.#now()).toISOString(),
+		};
+		const code = eventFile ? "authoring_response_invalid_committed" : "authoring_response_invalid_scan_incomplete";
+		const settled = this.#database.transaction((tx) => {
+			const current = this.#database.monitors.eventGet(row.event_id);
+			if (
+				!current ||
+				(current.stage !== "dispatched" && current.stage !== "failed") ||
+				this.#database.monitors.eventSettlement(row.event_id) !== undefined ||
+				this.#database.core.metaGet(authoringTurnKey(row.event_id)) !== undefined ||
+				this.#database.monitors.authoredOutput(row.event_id) !== undefined ||
+				this.#database.monitors.eventLiveLeaseOwner(row.event_id, this.#now())
+			)
+				return undefined;
+			if (
+				!this.#database.monitors.eventTerminalFail(
+					tx,
+					row.event_id,
+					code,
+					eventFile
+						? `dispatch failed (${code}): committed_side_effects eventFile=${eventFile} idempotencyKey=${settlement.idempotencyKey}`
+						: `dispatch failed (${code}): side_effect_scan_incomplete idempotencyKey=${settlement.idempotencyKey}`,
+				)
+			)
+				return undefined;
+			this.#database.monitors.eventSettlementSet(row.event_id, settlement);
+			return current;
+		});
+		if (!settled) return false;
+		this.#emitStage(settled, "failed_no_retry");
+		this.deliveryExpired([row.event_id]);
+		return true;
+	}
+
+	/**
 	 * `batched` is a live stage: a dispatch that is still awaiting its authoring turn sits there
 	 * for minutes. It is also where an event is stranded forever if the process dies mid-dispatch,
 	 * and reconcile used to skip it, so a restart during canonicalization silently killed that run
@@ -1858,6 +1922,9 @@ export class MonitorPropagator {
 					}
 				};
 				let opRef: string | undefined;
+				// Raw pointer written for this attempt. The failure path needs it to
+				// retire the pointer only after a protocol-failure settlement is durable.
+				let authoringTurn: string | undefined;
 				const flushReadinessFailure = () => {
 					if (!readinessFailure) return;
 					this.#recordReadinessFailure({
@@ -2420,6 +2487,7 @@ export class MonitorPropagator {
 							: {}),
 					};
 					const pendingTurn = JSON.stringify(turn);
+					authoringTurn = pendingTurn;
 					this.#database.transaction((tx) => {
 						for (const row of claimed) {
 							const priorRaw = this.#database.core.metaGet(authoringTurnKey(row.event_id));
@@ -2542,31 +2610,35 @@ export class MonitorPropagator {
 					// Every stage write carries its live-lease check in the same UPDATE, so
 					// a stolen lease cannot be exploited (TOCTOU-free). `fenced` = rows
 					// whose write landed.
-					// The whole batch fences and retires its authoring pointers in ONE
-					// transaction. Per-row transactions let a crash mid-batch commit the
-					// fence and pointer retirement for some events but not others; recovery
+					// The whole batch fences in ONE transaction. Per-row transactions let a
+					// crash mid-batch commit the fence for some events but not others; recovery
 					// then sees a pointer that no longer covers the batch, rejects it, and
 					// re-authors work that already ran (duplicate monitor side effects).
-					// A stale attempt that loses the fenced transition is not included, so
-					// it can never erase a successor's reused pointer (#743).
-					// On empty response, the pointers are retired here, before the throw
-					// below, so the same answer is not re-harvested on the next attempt.
-					const fenced = this.#database.transaction((tx) => {
-						const rows = claimed.filter((row) =>
+					// The authoring pointer stays durable until the response has been
+					// classified: if the process dies after this fence but before a protocol
+					// failure is settled, recovery reuses the completed turn instead of
+					// issuing a fresh request after committed side effects. A stale attempt
+					// that loses the fenced transition is not included, so it can never erase
+					// a successor's reused pointer (#743).
+					const fenced = this.#database.transaction((tx) =>
+						claimed.filter((row) =>
 							this.#database.monitors.eventFencedUpdate(tx, row.event_id, leaseId, "dispatched", batchId),
-						);
-						if (rows.length)
+						),
+					);
+					if (!fenced.length) return;
+					// An empty answer carries no authoring result, so retire the pointer for
+					// rows this attempt still owns before throwing; otherwise recovery would
+					// re-harvest the same empty answer on every attempt (#743).
+					if (!response.trim()) {
+						this.#database.transaction((tx) =>
 							this.#forgetAuthoringTurn(
 								tx,
-								rows.map((row) => row.event_id),
-								pendingTurn,
-							);
-						return rows;
-					});
-					if (!fenced.length) return;
-					// Check for empty response after retiring pointer for rows we still own.
-					// If we don't own the lease, we never reach this code (#743).
-					if (!response.trim()) throw new Error("authoring response is empty");
+								fenced.map((row) => row.event_id),
+								authoringTurn,
+							),
+						);
+						throw new Error("authoring response is empty");
+					}
 					protocolValidationActive = true;
 					for (const row of fenced) this.#emitStage(row, "dispatched");
 					const authored = parseAuthoredArray(response) as Array<{
@@ -2677,6 +2749,17 @@ export class MonitorPropagator {
 								stage: "authored",
 							});
 						}
+					// The response is validated and every fenced row has persisted output (or
+					// was recovered from stored output), so the saved operation is no longer
+					// needed for recovery. Retiring it here, after the authoring writes rather
+					// than before validation, keeps a crash from re-authoring completed work.
+					this.#database.transaction((tx) =>
+						this.#forgetAuthoringTurn(
+							tx,
+							fenced.map((row) => row.event_id),
+							authoringTurn,
+						),
+					);
 					dispatchPhase = "delivery";
 					// Resolve the external publication target based on the monitor's publication mode.
 					// publication: "none" -> no external delivery (but internal reportTo still fires)
@@ -2963,7 +3046,12 @@ export class MonitorPropagator {
 								},
 							);
 							if (failed) {
-								if (settlement) this.#database.monitors.eventSettlementSet(row.event_id, settlement);
+								// The settlement write and pointer retirement share this transaction:
+								// recovery never sees one without the other.
+								if (settlement) {
+									this.#database.monitors.eventSettlementSet(row.event_id, settlement);
+									this.#forgetAuthoringTurn(tx, [row.event_id], authoringTurn);
+								}
 								if (committed) committedAny = true;
 								if (scanIncomplete) scanIncompleteAny = true;
 								transitionedFailure = true;
@@ -4747,11 +4835,13 @@ function isMissingPath(error: unknown): boolean {
 
 /**
  * Finds evidence under the workspace event axis that an authoring turn already
- * committed its outcome for any of these events. Matches the full event id or
- * its 8-character prefix in the filename, or the full id in file content so a
- * file written under a generic name is still attributable. Directory symlinks
- * beneath the axis are followed the way memory traversal follows them, with
- * resolved-path bookkeeping so a link cycle cannot loop. Bounded so an
+ * committed its outcome for any of these events. The axis root comes from the
+ * memory registry, so a deployment that re-roots the built-in `events` axis is
+ * scanned where it actually writes. A filename match requires the full event
+ * id; an 8-character prefix is only a candidate (two UUIDs can share one) and
+ * is held as ambiguous unless file content corroborates the full id. Directory
+ * symlinks beneath the axis are followed the way memory traversal follows them,
+ * with resolved-path bookkeeping so a link cycle cannot loop. Bounded so an
  * unreadable or huge memory corpus cannot stall failure settlement; a bounded
  * scan that could not finish reports `complete: false` instead of an empty map
  * that would read as proof of no committed side effect.
@@ -4769,7 +4859,23 @@ export async function findCommittedMonitorEventFiles(
 	let files = 0;
 	let bytes = 0;
 	let incomplete = false;
-	const pending = ["memory/events"];
+	// The built-in `events` axis can be re-rooted by `memory/axes.json`; scanning
+	// the default path would then prove nothing. A registry that cannot be read
+	// or resolved leaves absence unproven.
+	let eventsAxisRoot: string;
+	try {
+		const registry = await loadRegistry(join(repo, "memory"));
+		const eventsAxis = registry.byId("events");
+		if (!eventsAxis) return { matches, complete: false };
+		eventsAxisRoot = eventsAxis.root;
+	} catch {
+		return { matches, complete: false };
+	}
+	const pending = [`memory/${eventsAxisRoot}`];
+	// Prefix-only filenames are candidates, never proof: two distinct UUIDs can
+	// share the first eight characters, so an older event's file must not settle
+	// the current one as committed. Content scanning is the corroboration.
+	const prefixCandidates = new Set<string>();
 	// Keyed by resolved path, not the logical one: a directory symlink is walked
 	// like a real directory (memory traversal follows them too), and a link cycle
 	// stops at the directory already scanned instead of recursing forever.
@@ -4829,11 +4935,9 @@ export async function findCommittedMonitorEventFiles(
 			if (!fileEntry) continue;
 			const lowerName = entry.name.toLowerCase();
 			for (const target of unmatched()) {
-				if (
-					lowerName.includes(target.id) ||
-					(target.prefix.length === 8 && lowerName.includes(target.prefix) && lowerName.includes("event"))
-				)
-					matches.set(target.eventId, relative);
+				if (lowerName.includes(target.id)) matches.set(target.eventId, relative);
+				else if (target.prefix.length === 8 && lowerName.includes(target.prefix) && lowerName.includes("event"))
+					prefixCandidates.add(target.eventId);
 			}
 			if (unmatched().length === 0) break scan;
 			let size = 0;
@@ -4868,6 +4972,10 @@ export async function findCommittedMonitorEventFiles(
 			}
 		}
 	}
+	// A prefix candidate that no content corroborated is ambiguous. Treat it as
+	// an incomplete scan so the event is held instead of terminally settled or
+	// re-authored on the strength of another event's filename.
+	for (const eventId of prefixCandidates) if (!matches.has(eventId)) incomplete = true;
 	return { matches, complete: unmatched().length === 0 || !incomplete };
 }
 
