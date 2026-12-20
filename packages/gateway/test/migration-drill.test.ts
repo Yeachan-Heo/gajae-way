@@ -884,8 +884,8 @@ test("migration 63 promotes schema-62 legacy reports with validated owners and f
 
 		const migrated = await Store.open(path);
 		try {
-			expect(migrated.schemaVersion).toBe(63);
-			expect(LATEST_SCHEMA_VERSION).toBe(63);
+			expect(migrated.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+			expect(LATEST_SCHEMA_VERSION).toBe(64);
 			const persistedJson = migrated.work.laneJobJson(jobId);
 			if (persistedJson === undefined) throw new Error("migrated job missing");
 			const persisted = parseLaneJobRecord(persistedJson);
@@ -909,7 +909,7 @@ test("migration 63 promotes schema-62 legacy reports with validated owners and f
 		}
 		const reopened = await Store.open(path);
 		try {
-			expect(reopened.schemaVersion).toBe(63);
+			expect(reopened.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
 			const reopenedJson = reopened.work.laneJobJson(jobId);
 			if (reopenedJson === undefined) throw new Error("reopened job missing");
 			expect(parseLaneJobRecord(reopenedJson).retainedReports).toHaveLength(3);
@@ -918,7 +918,9 @@ test("migration 63 promotes schema-62 legacy reports with validated owners and f
 		}
 		const persisted = new Database(path, { readonly: true });
 		try {
-			expect(persisted.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 63 });
+			expect(persisted.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
+				version: LATEST_SCHEMA_VERSION,
+			});
 		} finally {
 			persisted.close();
 		}
@@ -1093,7 +1095,7 @@ test("a dev-56 database upgrades to schema 63 with lane report owner_json and no
 		}
 		const upgraded = await Store.open(path);
 		expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
-		expect(LATEST_SCHEMA_VERSION).toBe(63);
+		expect(LATEST_SCHEMA_VERSION).toBe(64);
 		upgraded.close();
 		const after = new Database(path, { readonly: true });
 		try {
@@ -1102,7 +1104,7 @@ test("a dev-56 database upgrades to schema 63 with lane report owner_json and no
 			).toBeTruthy();
 			expect(
 				after.query("SELECT version FROM schema_migrations WHERE version >= 56 ORDER BY version").values(),
-			).toEqual([[56], [57], [59], [60], [62], [63]]);
+			).toEqual([[56], [57], [59], [60], [62], [63], [64]]);
 		} finally {
 			after.close();
 		}

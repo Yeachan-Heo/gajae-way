@@ -293,7 +293,9 @@ export interface DiscordInboundReaction {
 /** Duck-typed `User` / `PartialUser` of whoever reacted. */
 export interface DiscordReactingUser {
 	readonly id: string;
-	readonly bot?: boolean;
+	readonly bot?: boolean | null;
+	readonly partial?: boolean;
+	fetch?(): Promise<DiscordReactingUser>;
 	/** Nullable because an uncached partial user carries no resolved handle. */
 	readonly username?: string | null;
 	readonly globalName?: string | null;
@@ -335,6 +337,7 @@ export function describeInboundReaction(
 ): InboundReactionDescription | undefined {
 	const botId = typeof botUser === "object" && botUser !== null && "id" in botUser ? String(botUser.id) : "";
 	if (botId !== "" && user?.id === botId) return undefined;
+	if (user?.partial === true || user?.bot === null) return undefined;
 	const targetMessageId = reaction.message?.id;
 	const channel = reaction.message?.channel;
 	if (!targetMessageId || !channel || !user?.id) return undefined;
@@ -358,6 +361,7 @@ export function describeInboundReaction(
 			mentioned: false,
 			group: origin.kind !== "dm",
 			authorId: user.id,
+			authorIsBot: user.bot === true,
 			...(displayName ? { authorName: displayName } : {}),
 			...(user.username ? { authorHandle: user.username } : {}),
 			...(serverTag ? { authorServerTag: serverTag } : {}),

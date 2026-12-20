@@ -217,7 +217,6 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 						startedAt,
 						onStop: close,
 						overrides: options.overrides,
-						interimSpeech: config.interimSpeech,
 						workspace: personaWorkspace,
 					})
 				: await startUnixServer({
@@ -231,7 +230,6 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 						startedAt,
 						onStop: close,
 						overrides: options.overrides,
-						interimSpeech: config.interimSpeech,
 						workspace: personaWorkspace,
 					});
 			if (!options.stdio) await slo.start();

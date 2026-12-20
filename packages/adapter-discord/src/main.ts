@@ -1524,14 +1524,14 @@ export async function startDiscordAdapter(config: LoadedDiscordAdapterConfig): P
 	});
 	// A reaction is engagement metadata, never a turn: it goes out on its own verb.
 	discord.on("messageReactionAdd", (reaction, user) => {
-		gateway.sendReaction(reaction, user, "add", discord.user);
+		void gateway.sendReaction(reaction, user, "add", discord.user);
 	});
 	// A REMOVAL means the reactor retracted the signal. It is recorded as its own
 	// metadata event rather than erasing the add, because the persona may already
 	// have read the add — rewriting history behind it would make its memory of the
 	// conversation disagree with what it was told.
 	discord.on("messageReactionRemove", (reaction, user) => {
-		gateway.sendReaction(reaction, user, "remove", discord.user);
+		void gateway.sendReaction(reaction, user, "remove", discord.user);
 	});
 	// Where dev has it: registered with the other listeners, before login, so an
 	// interaction arriving during login/owner-resolution/connect is answered with
@@ -1746,7 +1746,7 @@ export async function handleSlashCommand(
 	// Discord fails an interaction not acknowledged within 3s ("application did
 	// not respond") even when the command still applies, so the reply is
 	// deferred before the gateway round trip and edited with the outcome.
-	let deferred = false;
+	let deferredContent: string | undefined;
 	try {
 		let text = `/${command}`;
 		if (command === "model") {
@@ -1763,7 +1763,15 @@ export async function handleSlashCommand(
 			} else if (subcommand === "clear") text = "/model clear";
 		}
 		await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-		deferred = true;
+		if (command === "model") {
+			deferredContent =
+				text === "/model"
+					? "The gateway did not confirm the model lookup. Try `/model show` again shortly."
+					: "The gateway did not confirm this command. Check `/model show` before retrying.";
+		} else {
+			deferredContent =
+				"The gateway did not confirm the reset. It may already have applied; retrying could reset the session again.";
+		}
 		const origin = discordMessageOrigin({ author: { id: interaction.user.id }, channel: interaction.channel });
 		const interactionServerTag = resolveServerTag(interaction.user);
 		const result = await gateway.requestInbound(`slash-${interaction.id}`, origin, text, {
@@ -1782,8 +1790,10 @@ export async function handleSlashCommand(
 		// the resulting selection itself. When no owner is resolvable anywhere
 		// (no `ownerTarget` and the application lookup found nothing, #862) the
 		// refusal names the fix instead of a dead end.
-		await interaction.editReply({
-			content: result?.engaged
+		if (result === null) {
+			deferredContent = "gateway not ready; command not sent, try again shortly";
+		} else if (result?.engaged !== undefined) {
+			deferredContent = result.engaged
 				? command === "model"
 					? "🦞 model command accepted"
 					: "🦞 session reset"
@@ -1791,12 +1801,13 @@ export async function handleSlashCommand(
 					? ownerResolved
 						? "not authorized: /model is owner-only"
 						: "not authorized: /model is owner-only (no owner resolved; set ownerTarget)"
-					: "not authorized for session commands here",
-		});
+					: "not authorized for session commands here";
+		}
+		await interaction.editReply({ content: deferredContent });
 	} catch (error) {
 		log.error(`Discord slash command failed: ${error instanceof Error ? error.message : String(error)}`);
-		// A deferred interaction otherwise stays on "thinking…" forever.
-		if (deferred) await interaction.editReply({ content: `/${command} failed; try again` }).catch(() => undefined);
+		// Retry only the edit, preserving any known verdict even if Discord failed.
+		if (deferredContent) await interaction.editReply({ content: deferredContent }).catch(() => undefined);
 	}
 }
 
@@ -1804,7 +1815,13 @@ export async function handleSlashCommand(
 export type RecoveredSendResult =
 	| { readonly verdict: "acked"; readonly engaged?: boolean; readonly turnId?: string | null }
 	| { readonly verdict: "duplicate" }
-	| { readonly verdict: "unavailable"; readonly failure: RecoveryFailureClass; readonly summary: string };
+	| {
+			readonly verdict: "unavailable";
+			readonly failure: RecoveryFailureClass;
+			readonly summary: string;
+			/** True when the gateway link was down before this send was attempted. */
+			readonly notSent?: boolean;
+	  };
 
 export class ReconnectingGateway {
 	#client: GajaewayClient | undefined;
@@ -2540,19 +2557,52 @@ export class ReconnectingGateway {
 	 * reaction on a message would be swallowed as a duplicate) and it starts the
 	 * typing indicator, which promises a reply that metadata never produces.
 	 */
-	sendReaction(
+	async sendReaction(
 		reaction: DiscordInboundReaction,
 		user: DiscordReactingUser,
 		action: ReactionAction,
 		botUser: unknown,
-	): void {
+	): Promise<void> {
 		// Our own presence markers are never engagement, even when the identity
 		// check that filters our reactions is not yet available on a cold start.
 		if (isPresenceReaction(String(reaction.emoji?.name ?? ""))) {
 			const botId = typeof botUser === "object" && botUser !== null && "id" in botUser ? String(botUser.id) : "";
 			if (!botId || String(user.id) === botId) return;
 		}
-		const described = describeInboundReaction(reaction, user, botUser, action);
+		let reactor = user;
+		if (reactor.partial === true || reactor.bot === null) {
+			if (typeof reactor.fetch !== "function") {
+				console.error(`Discord reaction from unresolved partial user ${reactor.id} ignored: no fetch available`);
+				return;
+			}
+			let hydrated: DiscordReactingUser | undefined;
+			for (let attempt = 0; attempt < 5; attempt++) {
+				try {
+					hydrated = await reactor.fetch();
+				} catch (error) {
+					const detail = error instanceof Error ? error.message : String(error);
+					if (attempt === 4) {
+						console.error(`Discord reaction from partial user ${reactor.id} ignored: user fetch failed: ${detail}`);
+						return;
+					}
+					console.error(`Discord reaction from partial user ${reactor.id} deferred: user fetch failed: ${detail}`);
+					await this.sleep(100 * 2 ** attempt);
+					continue;
+				}
+				if (hydrated.partial === true || typeof hydrated.bot !== "boolean") {
+					if (attempt === 4) {
+						console.error(`Discord reaction from unresolved partial user ${reactor.id} ignored`);
+						return;
+					}
+					await this.sleep(100 * 2 ** attempt);
+					continue;
+				}
+				break;
+			}
+			if (!hydrated || hydrated.partial === true || typeof hydrated.bot !== "boolean") return;
+			reactor = hydrated;
+		}
+		const described = describeInboundReaction(reaction, reactor, botUser, action);
 		if (!described) return;
 		const client = this.#client;
 		if (!client) return;
@@ -2658,7 +2708,7 @@ export class ReconnectingGateway {
 		}
 	}
 
-	/** Like sendInbound but reports the gateway's engagement decision to the caller. */
+	/** Gateway decision, null if never sent, undefined if the outcome is unknown. */
 	async requestInbound(
 		messageId: string,
 		origin: OriginRef,
@@ -2674,7 +2724,7 @@ export class ReconnectingGateway {
 		 */
 		messageChannelId?: string,
 		images?: readonly PromptImage[],
-	): Promise<{ engaged?: boolean; turnId?: string | null } | undefined> {
+	): Promise<{ engaged?: boolean; turnId?: string | null } | null | undefined> {
 		const sent = await this.requestInboundResult(
 			messageId,
 			origin,
@@ -2685,6 +2735,7 @@ export class ReconnectingGateway {
 			messageChannelId,
 			images,
 		);
+		if (sent.verdict === "unavailable" && sent.notSent) return null;
 		if (sent.verdict !== "acked") return undefined;
 		return {
 			...(sent.engaged !== undefined ? { engaged: sent.engaged } : {}),
@@ -2715,12 +2766,15 @@ export class ReconnectingGateway {
 		}
 		let result: { engaged?: boolean; turnId?: string | null } | undefined;
 		let own = false;
+		let notSent = false;
 		let failure: RecoveryFailureClass = "write-path-unknown";
 		let summary = "unclassified chat.send failure";
 		const verdict = await this.#inbound.join(messageId, async () => {
 			own = true;
 			const client = this.#client;
 			if (!client) {
+				// The link can drop after gatewayAvailable(), while Discord defers.
+				notSent = true;
 				this.scheduleReconnect();
 				failure = "retryable";
 				summary = "gateway link not connected";
@@ -2770,7 +2824,7 @@ export class ReconnectingGateway {
 				...(result?.turnId !== undefined ? { turnId: result.turnId } : {}),
 			};
 		}
-		return { verdict, failure, summary };
+		return { verdict, failure, summary, ...(notSent ? { notSent: true } : {}) };
 	}
 
 	/**
