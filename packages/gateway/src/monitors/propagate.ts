@@ -1801,6 +1801,7 @@ export class MonitorPropagator {
 			let boundSessionId: string | undefined;
 			let boundSessionEpoch: number | undefined;
 			let dispatchLanguage: SupportedLocale | undefined;
+			let dispatchLanguageOrigin: string | undefined;
 			let dispatchPhase = "bind";
 			let dispatchOperation: string | undefined;
 			let dispatchOperationArgs: Record<string, unknown> | undefined;
@@ -2195,6 +2196,7 @@ export class MonitorPropagator {
 						: undefined;
 					const sampledLanguage = languageTarget ? this.#localization.resolveLocale(languageSample) : undefined;
 					dispatchLanguage = sampledLanguage;
+					dispatchLanguageOrigin = languageTarget ? originKey(languageTarget) : undefined;
 					const languageInstruction = sampledLanguage ? conversationLanguageInstruction(sampledLanguage) : undefined;
 					const prompt = buildMonitorAuthoringPrompt({
 						guidance,
@@ -2221,7 +2223,10 @@ export class MonitorPropagator {
 								parseMonitorLanguageContract(this.#database.core.metaGet(languageContractKey(row.event_id))),
 							)
 							.find((contract) => contract !== undefined);
-						if (storedLanguage) dispatchLanguage = storedLanguage.locale;
+						if (storedLanguage) {
+							dispatchLanguage = storedLanguage.locale;
+							dispatchLanguageOrigin = storedLanguage.originKey;
+						}
 					}
 					opRef = reusedOpRef ?? `gw-m-${batchId.replaceAll("-", "")}`;
 					// #742: Check if we should hold the pointer instead of overwriting it with a fresh opRef
@@ -2419,7 +2424,10 @@ export class MonitorPropagator {
 							)
 								this.#database.core.metaSet(
 									languageContractKey(row.event_id),
-									JSON.stringify({ locale: dispatchLanguage }),
+									JSON.stringify({
+										locale: dispatchLanguage,
+										...(dispatchLanguageOrigin ? { originKey: dispatchLanguageOrigin } : {}),
+									}),
 								);
 						}
 					});
@@ -2778,7 +2786,9 @@ export class MonitorPropagator {
 						const suppressed = new Set<string>();
 						const preparedAt = this.#now();
 						const targetLanguage =
-							dispatchLanguage ?? this.#localization.resolveLocale(this.#database.inbox.latestHumanBody(audience));
+							dispatchLanguage !== undefined && dispatchLanguageOrigin === audience
+								? dispatchLanguage
+								: this.#localization.resolveLocale(this.#database.inbox.latestHumanBody(audience));
 						const payload = this.#database.transaction((tx) => {
 							for (const { event_id: eventId } of fenced) {
 								this.#database.core.assertNotQuarantined("monitor", eventId);
@@ -4265,16 +4275,20 @@ export class MonitorPropagator {
 					const audience = originKey(target.origin);
 					const languageContract = parseMonitorLanguageContract(
 						this.#database.core.metaGet(languageContractKey(eventId)),
-					) ?? {
-						locale: this.#localization.resolveLocale(this.#database.inbox.latestHumanBody(audience)),
-					};
-					const violation = checkKanaGuard(storedOutput, languageContract.locale);
+					);
+					// A persisted locale belongs to the publication origin it was authored for.
+					// After retargeting, validate the stored output against the current target locale.
+					const targetLanguage =
+						languageContract?.originKey === audience
+							? languageContract.locale
+							: this.#localization.resolveLocale(this.#database.inbox.latestHumanBody(audience));
+					const violation = checkKanaGuard(storedOutput, targetLanguage);
 					let deliveredOutput = storedOutput;
 					if (violation) {
 						console.error(
 							`monitor language guard withheld note monitor=${monitor.monitorId} target=${audience} kana=${violation.kanaCount}/${violation.letterCount} ratio=${violation.kanaRatio.toFixed(3)}`,
 						);
-						deliveredOutput = this.#localization.renderForLocale("reply.withheld.language", languageContract.locale);
+						deliveredOutput = this.#localization.renderForLocale("reply.withheld.language", targetLanguage);
 					} else if (
 						storedFact &&
 						!this.#database.outbox.reserveMonitorFact(
@@ -4739,14 +4753,18 @@ function languageContractKey(eventId: string): string {
 	return `monitor_language_contract:${eventId}`;
 }
 
-function parseMonitorLanguageContract(raw: string | undefined): { readonly locale: SupportedLocale } | undefined {
+function parseMonitorLanguageContract(
+	raw: string | undefined,
+): { readonly locale: SupportedLocale; readonly originKey?: string } | undefined {
 	if (raw === undefined) return undefined;
 	try {
 		const parsed: unknown = JSON.parse(raw);
 		if (typeof parsed !== "object" || parsed === null) return undefined;
-		const locale = (parsed as { locale?: unknown }).locale;
+		const record = parsed as { locale?: unknown; originKey?: unknown };
+		const locale = record.locale;
 		if (locale !== "en" && locale !== "ko") return undefined;
-		return { locale };
+		if (record.originKey !== undefined && typeof record.originKey !== "string") return undefined;
+		return { locale, ...(record.originKey === undefined ? {} : { originKey: record.originKey }) };
 	} catch {
 		return undefined;
 	}

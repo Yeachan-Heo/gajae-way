@@ -115,6 +115,7 @@ export interface ConversationContextRow {
 	readonly author_name: string | null;
 	readonly body: string;
 	readonly received_at: string;
+	readonly author_is_bot?: number | null;
 }
 
 export interface ConversationContextDiagnostics {
@@ -984,6 +985,15 @@ export class InboxGroup {
 			conversationId: thread.parentId,
 		});
 		for (const candidate of rootMessageIds) {
+			// A Discord forum starter or Telegram forum-topic root lands directly on
+			// the thread/topic origin instead of the parent channel.
+			const threadContext = this.contextRowByMessage(threadOriginKey, candidate);
+			if (threadContext) return this.#humanParentContextBody(threadContext);
+			const threadAliased = this.lookupMessageIdAlias(candidate, threadOriginKey);
+			if (threadAliased) {
+				const threadAliasedContext = this.contextRowByMessage(threadOriginKey, threadAliased);
+				if (threadAliasedContext) return this.#humanParentContextBody(threadAliasedContext);
+			}
 			const parentRow = this.#db
 				.prepare(
 					`SELECT body, source, engagement_json FROM inbound_messages
@@ -1016,12 +1026,12 @@ export class InboxGroup {
 	}
 
 	/**
-	 * A parent-root context row counts as human only when it carries a real human
-	 * author. Gateway deliveries are persisted with authorName "you" and no author
-	 * id (sometimes behind a platform message-ID alias), and must not set the
-	 * conversation language.
+	 * A root context row counts as human only when it carries affirmative human
+	 * provenance. Gateway deliveries and external bots are not human evidence, and
+	 * legacy rows without provenance must not set the conversation language.
 	 */
 	#humanParentContextBody(row: ConversationContextRow): string | undefined {
+		if (row.author_is_bot !== 0) return undefined;
 		const authorId = row.author_id?.trim();
 		if (!authorId || authorId === "you") return undefined;
 		const authorName = row.author_name?.trim();
@@ -1346,6 +1356,7 @@ export class InboxGroup {
 			readonly originKey: string;
 			readonly authorId?: string;
 			readonly authorName?: string;
+			readonly authorIsBot?: boolean;
 			readonly body: string;
 			readonly receivedAt?: string;
 		},
@@ -1353,8 +1364,8 @@ export class InboxGroup {
 		this.#db
 			.prepare(
 				// Adapter redelivery records context before inbox deduplication.
-				`INSERT INTO conversation_context (message_id, origin_key, author_id, author_name, body, received_at)
-				SELECT ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (
+				`INSERT INTO conversation_context (message_id, origin_key, author_id, author_name, author_is_bot, body, received_at)
+				SELECT ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (
 					SELECT 1 FROM inbound_messages WHERE message_id = ? AND state = 'done'
 					AND CASE WHEN json_valid(terminal_delivery_id) THEN json_extract(terminal_delivery_id, '$.none') END = 'operator_cancelled'
 				) ON CONFLICT(message_id) DO NOTHING`,
@@ -1365,6 +1376,7 @@ export class InboxGroup {
 				row.originKey,
 				row.authorId ?? null,
 				row.authorName ?? null,
+				row.authorIsBot === undefined ? null : row.authorIsBot ? 1 : 0,
 				row.body,
 				row.receivedAt ?? new Date().toISOString(),
 				row.messageId,
@@ -1382,13 +1394,14 @@ export class InboxGroup {
 			readonly originKey: string;
 			readonly authorId?: string;
 			readonly authorName?: string;
+			readonly authorIsBot?: boolean;
 			readonly body: string;
 			readonly receivedAt?: string;
 		},
 	): void {
 		this.#db
 			.prepare(
-				"INSERT INTO conversation_context (message_id, origin_key, author_id, author_name, body, received_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(message_id) DO UPDATE SET body = excluded.body",
+				"INSERT INTO conversation_context (message_id, origin_key, author_id, author_name, author_is_bot, body, received_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(message_id) DO UPDATE SET body = excluded.body",
 			)
 			.run(
 				tx,
@@ -1396,6 +1409,7 @@ export class InboxGroup {
 				row.originKey,
 				row.authorId ?? null,
 				row.authorName ?? null,
+				row.authorIsBot === undefined ? null : row.authorIsBot ? 1 : 0,
 				row.body,
 				row.receivedAt ?? new Date().toISOString(),
 			);
@@ -1868,7 +1882,7 @@ export class InboxGroup {
 	contextRowByMessage(originKey: string, messageId: string): ConversationContextRow | undefined {
 		const row = this.#db
 			.prepare(
-				"SELECT message_id, author_id, author_name, body, received_at FROM conversation_context WHERE origin_key = ? AND message_id = ?",
+				"SELECT message_id, author_id, author_name, author_is_bot, body, received_at FROM conversation_context WHERE origin_key = ? AND message_id = ?",
 			)
 			.get(originKey, messageId) as ConversationContextRow | null;
 		return row ?? undefined;

@@ -6,14 +6,21 @@ export const KANA_RATIO_THRESHOLD = 0.1;
 export const MIN_KANA_COUNT = 2;
 /** Non-Korean prose below this Hangul share of replies in a Korean conversation is a language violation. */
 export const HANGUL_RATIO_THRESHOLD = 0.2;
+/** Non-English prose at or below this Latin share of replies in an English conversation is a language violation. */
+export const LATIN_RATIO_THRESHOLD = 0.5;
 /** Isolated Latin/Han tokens and identifiers are not a reply language switch. */
 export const MIN_NON_KOREAN_COUNT = 2;
+/** Isolated non-Latin tokens (names, technical words) are not an English reply language switch. */
+export const MIN_NON_ENGLISH_COUNT = 2;
 /** One in-turn rewrite request before withholding the violating reply with a visible notice. */
 export const MAX_LANGUAGE_REWRITE_ATTEMPTS = 1;
 
 export interface LanguageGuardViolation {
 	readonly blocked: true;
-	readonly code: "kana_in_korean_conversation" | "non_korean_in_korean_conversation";
+	readonly code:
+		| "kana_in_korean_conversation"
+		| "non_korean_in_korean_conversation"
+		| "non_english_in_english_conversation";
 	readonly reason: string;
 	readonly kanaCount: number;
 	readonly letterCount: number;
@@ -49,6 +56,24 @@ function isHan(codePoint: number): boolean {
 		(codePoint >= 0x20000 && codePoint <= 0x2ebef) ||
 		(codePoint >= 0x2f800 && codePoint <= 0x2fa1f) ||
 		(codePoint >= 0x30000 && codePoint <= 0x3134f)
+	);
+}
+
+function isLatin(codePoint: number): boolean {
+	return (
+		(codePoint >= 0x0041 && codePoint <= 0x005a) ||
+		(codePoint >= 0x0061 && codePoint <= 0x007a) ||
+		(codePoint >= 0x00c0 && codePoint <= 0x00d6) ||
+		(codePoint >= 0x00d8 && codePoint <= 0x00f6) ||
+		(codePoint >= 0x00f8 && codePoint <= 0x02af) ||
+		(codePoint >= 0x1d00 && codePoint <= 0x1dbf) ||
+		(codePoint >= 0x1e00 && codePoint <= 0x1eff) ||
+		(codePoint >= 0x2c60 && codePoint <= 0x2c7f) ||
+		(codePoint >= 0xa720 && codePoint <= 0xa7ff) ||
+		(codePoint >= 0xab30 && codePoint <= 0xab6f) ||
+		(codePoint >= 0xfb00 && codePoint <= 0xfb06) ||
+		(codePoint >= 0xff21 && codePoint <= 0xff3a) ||
+		(codePoint >= 0xff41 && codePoint <= 0xff5a)
 	);
 }
 
@@ -192,12 +217,14 @@ function scriptStats(text: string): {
 	readonly kanaCount: number;
 	readonly hangulCount: number;
 	readonly hanCount: number;
+	readonly latinCount: number;
 	readonly letterCount: number;
 	readonly kanaRatio: number;
 } {
 	let kanaCount = 0;
 	let hangulCount = 0;
 	let hanCount = 0;
+	let latinCount = 0;
 	let letterCount = 0;
 	for (const char of text) {
 		const codePoint = char.codePointAt(0);
@@ -207,11 +234,13 @@ function scriptStats(text: string): {
 		if (isKana(codePoint)) kanaCount++;
 		else if (isHangul(codePoint)) hangulCount++;
 		else if (isHan(codePoint)) hanCount++;
+		if (isLatin(codePoint)) latinCount++;
 	}
 	return {
 		kanaCount,
 		hangulCount,
 		hanCount,
+		latinCount,
 		letterCount,
 		kanaRatio: letterCount > 0 ? kanaCount / letterCount : 0,
 	};
@@ -236,19 +265,34 @@ export function getKanaRatio(text: string): number {
 	return kanaStats(text).kanaRatio;
 }
 
-/** Returns the violation when a Korean conversation reply is not written in Korean. */
+/** Returns the violation when a conversation reply is not written in the conversation language. */
 export function checkKanaGuard(
 	text: string,
 	conversationLanguage: SupportedLocale | undefined,
 ): LanguageGuardViolation | undefined {
-	if (conversationLanguage !== "ko") return undefined;
+	if (conversationLanguage !== "ko" && conversationLanguage !== "en") return undefined;
 	const { text: prose, exemptOnly } = effectiveProse(text);
 	const stats = scriptStats(prose);
 	// A code-only answer with code syntax (including kana identifiers or strings) is
-	// executable content, not prose. Apply this before the kana check so admitted
+	// executable content, not prose. Apply this before the script checks so admitted
 	// syntax is not rejected for kana; prose-like fenced replies still fail
 	// looksLikeCodeOnly and remain guarded.
 	if (exemptOnly && looksLikeCodeOnly(text) && stats.hanCount === 0) return undefined;
+	if (conversationLanguage === "en") {
+		const nonEnglishCount = stats.letterCount - stats.latinCount;
+		const latinRatio = stats.letterCount > 0 ? stats.latinCount / stats.letterCount : 1;
+		if (nonEnglishCount >= MIN_NON_ENGLISH_COUNT && latinRatio <= LATIN_RATIO_THRESHOLD) {
+			return {
+				blocked: true,
+				code: "non_english_in_english_conversation",
+				reason: `reply is not English (${stats.latinCount}/${stats.letterCount} letters are Latin) in an English conversation`,
+				kanaCount: stats.kanaCount,
+				letterCount: stats.letterCount,
+				kanaRatio: stats.kanaRatio,
+			};
+		}
+		return undefined;
+	}
 	const standaloneKana = stats.kanaCount >= 1 && stats.hangulCount === 0 && stats.kanaCount === stats.letterCount;
 	if ((stats.kanaCount >= MIN_KANA_COUNT && stats.kanaRatio > KANA_RATIO_THRESHOLD) || standaloneKana) {
 		return {

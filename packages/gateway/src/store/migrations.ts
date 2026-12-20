@@ -22,7 +22,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 65;
+export const LATEST_SCHEMA_VERSION = 66;
 
 type RetainedLaneReport = NonNullable<LaneJobRecord["retainedReports"]>[number];
 
@@ -1863,6 +1863,26 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(65, new Date().toISOString());
+		});
+	}
+	if (current < 66) {
+		// Context rows carry explicit human/bot provenance so a context-only thread
+		// root authored by another bot cannot set the conversation locale. Legacy rows
+		// remain NULL and are not treated as affirmative human evidence.
+		host.withTransaction(() => {
+			const hasContext = Boolean(
+				host.database
+					.statement("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'conversation_context'")
+					.get(),
+			);
+			if (hasContext) {
+				const columns = host.database.statement<{ name: string }>("PRAGMA table_info(conversation_context)").all();
+				if (!columns.some(({ name }) => name === "author_is_bot"))
+					host.database.execute("ALTER TABLE conversation_context ADD COLUMN author_is_bot INTEGER");
+			}
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(66, new Date().toISOString());
 		});
 	}
 }

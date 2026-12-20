@@ -12,6 +12,7 @@ import {
 	MonitorPropagator,
 } from "../src/monitors/propagate";
 import { MONITOR_INSTRUCTION_MAX_LENGTH, MonitorRegistry } from "../src/monitors/registry";
+import { EN_CATALOG, KO_CATALOG } from "../src/server/localization";
 import { Store } from "../src/store";
 
 import { ScriptedSessionPort } from "./session-port.fake";
@@ -308,7 +309,10 @@ test("stored-output recovery keeps the authoring language when the target locale
 				firedAt: new Date().toISOString(),
 			});
 			expect(database.monitors.authorFenced(tx, eventId, "", note, false)).toBe(true);
-			database.core.metaSet(`monitor_language_contract:${eventId}`, JSON.stringify({ locale: "en" }));
+			database.core.metaSet(
+				`monitor_language_contract:${eventId}`,
+				JSON.stringify({ locale: "en", originKey: originKey(target) }),
+			);
 		});
 		const delivered: ChatMessagePayload[] = [];
 		const sessionPort = new ScriptedSessionPort();
@@ -325,6 +329,127 @@ test("stored-output recovery keeps the authoring language when the target locale
 		expect(sessionPort.sends).toHaveLength(0);
 		expect(delivered).toHaveLength(1);
 		expect(delivered[0]?.text).toBe(note);
+		await pipeline.drain();
+		database.close();
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("monitor publication withholds Korean prose bound for an English destination", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-en-guard-"));
+	try {
+		const database = await Store.open(join(directory, "gateway.db"));
+		const registry = new MonitorRegistry(database);
+		const target = { platform: "discord", kind: "channel", conversationId: "monitor-en-room" } as const;
+		database.transaction((tx) =>
+			database.inbox.enqueue(tx, {
+				messageId: "en-human",
+				originKey: originKey(target),
+				originRefJson: JSON.stringify(target),
+				body: "Please report the result here in English.",
+			}),
+		);
+		const monitor = registry.add({
+			name: "en-guard-watch",
+			trigger: { kind: "cron", schedule: "*/5 * * * *" },
+			eventTypes: ["deploy.blocked"],
+			reportTo: target,
+			publication: { kind: "target", target: { origin: target } },
+			burstPolicy: "serialize",
+		});
+		const sessionPort = new ScriptedSessionPort({
+			onSend: (input, scripted) => {
+				const events = JSON.parse(input.text.match(/\[.*\]$/s)![0]) as Array<{ eventId: string }>;
+				scripted.complete(
+					input.opRef,
+					JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "요약을 한국어로 전달했습니다." }))),
+				);
+			},
+		});
+		const delivered: ChatMessagePayload[] = [];
+		const pipeline = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort,
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+			deliver: (payload) => delivered.push(payload),
+		});
+		await pipeline.submitAwaitable(monitor.monitorId, "deploy.blocked", {});
+		expect(delivered).toHaveLength(1);
+		expect(delivered[0]?.text).toBe(EN_CATALOG["reply.withheld.language"]);
+		expect(delivered[0]?.text).not.toContain("요약을");
+		await pipeline.drain();
+		database.close();
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("stored-output recovery revalidates against the current publication target after retargeting", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-language-retarget-"));
+	try {
+		const database = await Store.open(join(directory, "gateway.db"));
+		const registry = new MonitorRegistry(database);
+		const firstTarget = { platform: "discord", kind: "channel", conversationId: "retarget-en-room" } as const;
+		const retargeted = { platform: "discord", kind: "channel", conversationId: "retarget-ko-room" } as const;
+		database.transaction((tx) => {
+			database.inbox.enqueue(tx, {
+				messageId: "en-human",
+				originKey: originKey(firstTarget),
+				originRefJson: JSON.stringify(firstTarget),
+				body: "Please report the result here in English.",
+			});
+			database.inbox.enqueue(tx, {
+				messageId: "ko-human",
+				originKey: originKey(retargeted),
+				originRefJson: JSON.stringify(retargeted),
+				body: "한국어로 결과를 보고해 주세요.",
+			});
+		});
+		const monitor = registry.add({
+			name: "language-retarget-watch",
+			trigger: { kind: "cron", schedule: "*/5 * * * *" },
+			eventTypes: ["deploy.blocked"],
+			reportTo: firstTarget,
+			publication: { kind: "target", target: { origin: firstTarget } },
+		});
+		const eventId = crypto.randomUUID();
+		const note = "The deploy is blocked on release r-1.";
+		database.transaction((tx) => {
+			database.monitors.eventCreate(tx, {
+				eventId,
+				monitorId: monitor.monitorId,
+				eventType: "deploy.blocked",
+				payloadJson: "{}",
+				firedAt: new Date().toISOString(),
+			});
+			expect(database.monitors.authorFenced(tx, eventId, "", note, false)).toBe(true);
+			database.core.metaSet(
+				`monitor_language_contract:${eventId}`,
+				JSON.stringify({ locale: "en", originKey: originKey(firstTarget) }),
+			);
+		});
+		registry.update({
+			monitorId: monitor.monitorId,
+			publication: { kind: "target", target: { origin: retargeted } },
+		});
+		const delivered: ChatMessagePayload[] = [];
+		const pipeline = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort: new ScriptedSessionPort(),
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+			deliver: (payload) => delivered.push(payload),
+		});
+		await pipeline.reconcile();
+		expect(delivered).toHaveLength(1);
+		expect(delivered[0]?.text).toBe(KO_CATALOG["reply.withheld.language"]);
+		expect(delivered[0]?.text).not.toContain(note);
 		await pipeline.drain();
 		database.close();
 	} finally {

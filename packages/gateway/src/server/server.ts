@@ -3292,6 +3292,7 @@ async function handleRequest(
 					originKey: originKey(origin),
 					authorId,
 					...(actor ? { authorName: actor } : {}),
+					authorIsBot: reactorIsBot,
 					body:
 						params.action === "add"
 							? `[reaction] reacted ${emoji} to message ${targetMessageId}`
@@ -4097,6 +4098,7 @@ async function sendChat(
 					originKey: key,
 					authorId: typeof engagement?.authorId === "string" ? engagement.authorId : undefined,
 					authorName: typeof engagement?.authorName === "string" ? engagement.authorName : undefined,
+					authorIsBot: authorIsBot,
 					body: userText,
 					...(receivedAt ? { receivedAt } : {}),
 				}),
@@ -4691,7 +4693,18 @@ async function createInboundTurnLifecycle(
 		turnText += `\n\n[Current message: ${promptImages.length} native image(s) attached, resized/JPEG-compressed for model input; fine detail may be lost. Images mentioned only in earlier messages are not attached.]`;
 	}
 	if (nonLoopback && isChatPlatform(origin.platform)) {
-		turnText += `\n\n${routedDestinationLanguageInstruction(origin, key, runtime.config, (targetKey) => runtime.personaSessions.conversationLocale(targetKey))}`;
+		const ownerDm =
+			origin.kind === "dm" &&
+			((runtime.config.ownerTarget !== undefined && originKey(runtime.config.ownerTarget.origin) === key) ||
+				(typeof engagement?.authorId === "string" &&
+					ownerIdMatches(engagement.authorId, runtime.config, connection, origin.platform)));
+		turnText += `\n\n${routedDestinationLanguageInstruction(
+			origin,
+			key,
+			runtime.config,
+			(targetKey) => runtime.personaSessions.conversationLocale(targetKey),
+			ownerDm,
+		)}`;
 	}
 	const languageRewriteDirective = options.database.core.metaGet(languageRewriteDirectiveMetaKey(key, row.message_id));
 	if (languageRewriteDirective) turnText = `${languageRewriteDirective}\n\n${turnText}`;
@@ -4903,10 +4916,13 @@ async function createInboundTurnLifecycle(
 			const resolved = resolveHandoffTarget(handoff.target, runtime.config);
 			const id = resolved.ok ? resolved.originKey : `unresolved:${handoff.target}`;
 			const prior = merged.get(id);
-			merged.set(
-				id,
-				prior ? { target: prior.target, note: [prior.note, handoff.note].filter(Boolean).join("\n\n") } : handoff,
-			);
+			if (!prior) {
+				merged.set(id, handoff);
+				continue;
+			}
+			const notes = [prior.note, handoff.note].filter(Boolean);
+			const unique = notes.filter((note, at) => notes.indexOf(note) === at);
+			merged.set(id, { target: prior.target, note: unique.join("\n\n") });
 		}
 		for (const handoff of merged.values()) await handOff(handoff);
 	};
@@ -5071,6 +5087,7 @@ async function createInboundTurnLifecycle(
 	const heldMediaMetaKey = `held-media:${input.turn.opRef}`;
 	const heldPostsMetaKey = `held-posts:${input.turn.opRef}`;
 	const heldLocalMetaKey = `held-local:${input.turn.opRef}`;
+	const heldHandoffsMetaKey = `held-handoffs:${input.turn.opRef}`;
 	const readMetaList = (metaKey: string): string[] => {
 		const raw = options.database.core.metaGet(metaKey);
 		if (!raw) return [];
@@ -5142,6 +5159,51 @@ async function createInboundTurnLifecycle(
 	const writeHeldLocal = () => {
 		if (heldLocal.size === 0) options.database.core.metaDelete(heldLocalMetaKey);
 		else options.database.core.metaSet(heldLocalMetaKey, JSON.stringify([...heldLocal.values()]));
+	};
+	const readHeldHandoffs = (metaKey = heldHandoffsMetaKey): HandoffReply[] => {
+		const raw = options.database.core.metaGet(metaKey);
+		if (!raw) return [];
+		try {
+			const parsed = JSON.parse(raw) as unknown;
+			if (!Array.isArray(parsed)) return [];
+			const records: HandoffReply[] = [];
+			for (const entry of parsed) {
+				if (!entry || typeof entry !== "object") continue;
+				const { target, note } = entry as { target?: unknown; note?: unknown };
+				if (typeof target !== "string" || !target || typeof note !== "string") continue;
+				records.push({ target, note });
+			}
+			return records;
+		} catch {
+			return [];
+		}
+	};
+	const heldHandoffs = readHeldHandoffs();
+	const writeHeldHandoffs = () => {
+		if (heldHandoffs.length === 0) options.database.core.metaDelete(heldHandoffsMetaKey);
+		else options.database.core.metaSet(heldHandoffsMetaKey, JSON.stringify(heldHandoffs));
+	};
+	const mergeHandoffRecord = (records: HandoffReply[], incoming: HandoffReply) => {
+		const index = records.findIndex((record) => record.target === incoming.target);
+		if (index < 0) {
+			records.push(incoming);
+			return;
+		}
+		const existing = records[index];
+		if (!existing) {
+			records.push(incoming);
+			return;
+		}
+		const notes = [existing.note, incoming.note].filter(Boolean);
+		const unique = notes.filter((note, at) => notes.indexOf(note) === at);
+		records[index] = { target: existing.target, note: unique.join("\n\n") };
+	};
+	const takeHeldHandoffs = (): HandoffReply[] => {
+		if (heldHandoffs.length === 0) return [];
+		const carried = heldHandoffs.map((record) => ({ ...record }));
+		heldHandoffs.length = 0;
+		writeHeldHandoffs();
+		return carried;
 	};
 	/**
 	 * Uploads the reply's MEDIA:<path> attachments into the same place its text
@@ -5231,7 +5293,7 @@ async function createInboundTurnLifecycle(
 		// here and leave only with the final answer, after this conversation's own
 		// parts; post blocks come back as ordinary [POST:] parts.
 		const routed = extractRoutingBlocks(rawMessage);
-		const handoffsAfterDelivery = source === "terminal" ? [...routed.handoffs] : [];
+		const handoffsAfterDelivery = source === "terminal" ? [...routed.handoffs, ...takeHeldHandoffs()] : [];
 		let message = routed.text;
 		if (source === "terminal" && !platformSupportsFiles(origin.platform) && heldNativeMedia.size > 0) {
 			const parsed = parseFileReply(message);
@@ -5932,6 +5994,7 @@ async function createInboundTurnLifecycle(
 				heldFiles.size === 0 &&
 				heldLocal.size === 0 &&
 				heldNativeMedia.size === 0 &&
+				heldHandoffs.length === 0 &&
 				isSilentOutput(finalText)
 			) {
 				commitFinishedTurn(replyText);
@@ -6150,7 +6213,19 @@ async function createInboundTurnLifecycle(
 		// under a new lifecycle. Without the final tick the 10s heartbeat kept
 		// the adapter's "working…" status alive for hours (live: 286m, 2026-09-05).
 		onRetired: endProgress,
-		onRewriteRequeue: ({ nextOpRef }) => {
+		onRewriteRequeue: ({ nextOpRef, rejectedReply }) => {
+			const rejected = rejectedReply === undefined ? undefined : extractRoutingSegments(rejectedReply);
+			for (const postText of rejected?.posts ?? []) {
+				const match = postText.match(POST_TOKEN);
+				if (!match) continue;
+				const body = postText.slice(match[0].length).trim();
+				if (!body) continue;
+				const resolved = resolvePostTarget(match[1] ?? "", origin, runtime.config);
+				if (!resolved.ok) continue;
+				const entryKey = `${resolved.key}\n${body}`;
+				if (!heldPosts.has(entryKey))
+					heldPosts.set(entryKey, { body, post: { origin: resolved.target, key: resolved.key } });
+			}
 			const targetPostsMetaKey = `held-posts:${nextOpRef}`;
 			const targetPosts = readHeldPosts(targetPostsMetaKey);
 			const sourcePosts = readHeldPosts(heldPostsMetaKey);
@@ -6195,6 +6270,16 @@ async function createInboundTurnLifecycle(
 			}
 			options.database.core.metaDelete(heldLocalMetaKey);
 			heldLocal.clear();
+
+			const targetHandoffsMetaKey = `held-handoffs:${nextOpRef}`;
+			const targetHandoffs = readHeldHandoffs(targetHandoffsMetaKey);
+			for (const handoff of heldHandoffs) mergeHandoffRecord(targetHandoffs, handoff);
+			for (const handoff of rejected?.handoffs ?? []) mergeHandoffRecord(targetHandoffs, handoff);
+			if (targetHandoffs.length > 0)
+				options.database.core.metaSet(targetHandoffsMetaKey, JSON.stringify(targetHandoffs));
+			else options.database.core.metaDelete(targetHandoffsMetaKey);
+			options.database.core.metaDelete(heldHandoffsMetaKey);
+			heldHandoffs.length = 0;
 		},
 		onReleased: endProgress,
 		onStall: ({ elapsedMs }) =>
@@ -6731,9 +6816,13 @@ function routedDestinationLanguageInstruction(
 	key: string,
 	config: GatewayConfig,
 	localeFor: (originKey: string) => SupportedLocale,
+	ownerDm: boolean,
 ): string {
 	const sourceLocale = localeFor(key);
 	const groupVisible = origin.kind !== "dm" && origin.kind !== "loopback" && origin.threadVisibility !== "private";
+	// Non-owner DMs and private threads are not owner-classified: omit canonical
+	// configured channel IDs and live destination locale classifications.
+	if (!groupVisible && !ownerDm) return routedLanguageInstruction([]);
 	const destinations = new Map<string, { readonly labels: Set<string>; readonly locale: SupportedLocale }>();
 	const add = (target: OriginRef, label: string | undefined, explicit: boolean) => {
 		if (!isChatPlatform(target.platform)) return;

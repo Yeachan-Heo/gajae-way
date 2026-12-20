@@ -68,7 +68,7 @@ async function openChannelGateway(reply: string): Promise<{ frames: any[]; datab
 		verb: "chat.send",
 		params: {
 			origin: { platform: "discord", kind: "channel", conversationId: "chan-1" },
-			text: "people chatting about lunch",
+			text: "점심은 뭐 먹을까요?",
 			messageId: "m1",
 			engagement: { mentioned: true, group: true, authorId: "human-1" },
 		},

@@ -47,8 +47,10 @@ test("kana guard still blocks Japanese prose around quoted Japanese", () => {
 	expect(checkKanaGuard(text, "ko")).toBeDefined();
 });
 
-test("kana guard does not block non-Korean conversations", () => {
-	expect(checkKanaGuard("修正内容と判定結果の独立確認も始めました。", "en")).toBeUndefined();
+test("kana guard validates both supported destinations and ignores unknown locales", () => {
+	expect(checkKanaGuard("The deploy is blocked on release r-1.", "en")).toBeUndefined();
+	expect(checkKanaGuard("요약을 한국어로 전달했습니다.", "en")).toBeDefined();
+	expect(checkKanaGuard("修正内容と判定結果の独立確認も始めました。", "en")).toBeDefined();
 	expect(checkKanaGuard("修正内容と判定結果の独立確認も始めました。", undefined)).toBeUndefined();
 });
 
@@ -141,6 +143,18 @@ test("language guard blocks English and Chinese prose in a Korean conversation",
 	const chinese = checkKanaGuard("这是部署结果的总结。", "ko");
 	expect(chinese?.blocked).toBe(true);
 	expect(chinese?.code).toBe("non_korean_in_korean_conversation");
+});
+
+test("language guard keeps quotes and code exempt with English prose", () => {
+	const text = [
+		'The summary says "한국어 요약입니다." in a quoted example.',
+		"Use the identifier `값` in this code snippet.",
+		"```ts",
+		'const message = "한국어 문장";',
+		"```",
+	].join("\n");
+	expect(checkKanaGuard(text, "en")).toBeUndefined();
+	expect(checkKanaGuard('```ts\nconst value = "한국어";\n```', "en")).toBeUndefined();
 });
 
 test("language guard keeps quotes, quotes of translations and code exempt with Korean prose", () => {

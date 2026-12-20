@@ -62,6 +62,7 @@ test("latestHumanBody resolves parent-stored Discord and Telegram thread roots",
 				messageId: entry.rootMessageId,
 				authorId: "human-1",
 				authorName: "Alice",
+				authorIsBot: false,
 				body: entry.body,
 			}),
 		);
@@ -104,6 +105,7 @@ test("latestHumanBody requires human provenance for parent-stored thread context
 			messageId: "C1:1700.300",
 			authorId: "U-human",
 			authorName: "Alice",
+			authorIsBot: false,
 			body: "한국어로 답해 주세요.",
 		});
 	});
@@ -112,6 +114,68 @@ test("latestHumanBody requires human provenance for parent-stored thread context
 			originKey({ platform: "slack", kind: "thread", conversationId: "C1:1700.300", parentId: "C1" }),
 		),
 	).toBe("한국어로 답해 주세요.");
+});
+
+test("latestHumanBody resolves context-only forum and topic roots stored on the thread origin", async () => {
+	database = await open();
+	const cases = [
+		{
+			origin: {
+				platform: "discord" as const,
+				kind: "thread" as const,
+				conversationId: "forum-root-1",
+				parentId: "forum-parent",
+			},
+			messageId: "forum-root-1",
+			body: "포럼 공지입니다.",
+		},
+		{
+			origin: {
+				platform: "telegram" as const,
+				kind: "topic" as const,
+				conversationId: "-100999.7",
+				parentId: "-100999",
+			},
+			messageId: "-100999:7",
+			body: "토픽 공지입니다.",
+		},
+	];
+	for (const [index, entry] of cases.entries()) {
+		const key = originKey(entry.origin);
+		database.transaction((tx) =>
+			database?.inbox.contextRecord(tx, {
+				originKey: key,
+				messageId: entry.messageId,
+				authorId: `human-${index}`,
+				authorName: "Alice",
+				authorIsBot: false,
+				body: entry.body,
+			}),
+		);
+		expect(database.inbox.latestHumanBody(key)).toBe(entry.body);
+	}
+});
+
+test("latestHumanBody rejects context-only roots authored by an external bot", async () => {
+	database = await open();
+	const topic = {
+		platform: "telegram" as const,
+		kind: "topic" as const,
+		conversationId: "-100777.9",
+		parentId: "-100777",
+	};
+	const topicKey = originKey(topic);
+	database.transaction((tx) =>
+		database?.inbox.contextRecord(tx, {
+			originKey: topicKey,
+			messageId: "-100777:9",
+			authorId: "external-bot-1",
+			authorName: "Other Bot",
+			authorIsBot: true,
+			body: "한국어 봇 루트입니다.",
+		}),
+	);
+	expect(database.inbox.latestHumanBody(topicKey)).toBeUndefined();
 });
 
 test("hasThreadTurns returns false when no trigger/steer turns with send_attempted_at exist on origin", async () => {

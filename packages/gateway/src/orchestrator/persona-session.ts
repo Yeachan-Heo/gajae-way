@@ -1401,11 +1401,11 @@ export interface PersonaTurnLifecycle {
 	onRetired?(input: PersonaTurnIdentity): void | Promise<void>;
 	/**
 	 * A language-guard rewrite requeued this trigger under a fresh opRef. Turn-end
-	 * obligations held for the aborted attempt (held cross-room POSTs, files, native
-	 * media and refused local output) belong to the retrying lifecycle and must be
-	 * carried to `nextOpRef`.
+	 * obligations held for the aborted attempt (held cross-room POSTs, handoffs,
+	 * files, native media and refused local output) belong to the retrying lifecycle
+	 * and must be carried to `nextOpRef`.
 	 */
-	onRewriteRequeue?(input: PersonaTurnIdentity & { readonly nextOpRef: string }): void;
+	onRewriteRequeue?(input: PersonaTurnIdentity & { readonly nextOpRef: string; readonly rejectedReply?: string }): void;
 	/**
 	 * The turn was dropped WITHOUT a terminal: its send provably never landed
 	 * (or its session is provably dead) and the trigger went back to plain
@@ -7702,7 +7702,7 @@ class OriginActor {
 						bound.turn.triggerMessageId,
 						attempt,
 					);
-					bound.lifecycle.onRewriteRequeue?.({ ...bound, nextOpRef });
+					bound.lifecycle.onRewriteRequeue?.({ ...bound, nextOpRef, rejectedReply: text });
 				});
 				requeued = true;
 			} catch (error) {
@@ -7891,6 +7891,7 @@ class OriginActor {
 				const notBeforeMs =
 					typeof startedAt === "number" && Number.isFinite(startedAt) ? startedAt : bound.dispatchedAtMs;
 				const port = this.#manager.port;
+				let localizedSystemNotice = false;
 				let text = bound.tailTerminalObserved ? bound.lastAssistantText : undefined;
 				if (text === undefined && notBeforeMs !== undefined) {
 					const epoch = this.#epoch();
@@ -8032,9 +8033,10 @@ class OriginActor {
 							triggerRow ?? undefined,
 							this.originKey,
 						);
+						localizedSystemNotice = true;
 					}
 				}
-				if (text !== undefined) {
+				if (text !== undefined && !localizedSystemNotice) {
 					const guarded = await this.#guardTerminalLanguage(bound, text);
 					if (guarded.requeued) return;
 					text = guarded.text;
