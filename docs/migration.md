@@ -14,6 +14,13 @@ The `gajaeway migrate` command automates the migration of:
 
 Unmappable entries are reported (never dropped silently), and the process is idempotent—re-running produces the same outcome.
 
+## Removed Gateway Configuration
+
+Remove the top-level `interimSpeech` field from `config.json`. Any presence of this
+field is rejected with `interimSpeech was removed; delete it from the configuration`,
+including `{ "interimSpeech": { "maxPerTurn": 0 } }`, an empty object, or `null`.
+Delete the entire field rather than setting it to zero or disabling it.
+
 ## Quick Start
 
 ### Detect Source Layout

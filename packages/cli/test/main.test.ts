@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readFile, readlink, rm, writeFile } from "node:fs/promi
 
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { acquireLease, readLeaseOwner } from "@gajae-gateway/home";
 import type { OpsCycleResult, OpsSloResult, SessionListResult, WorkProgressResult } from "@gajae-gateway/protocol";
 import { ProtocolError } from "@gajae-gateway/protocol";
 import { GajaewayClient } from "@gajae-gateway/sdk";
@@ -23,6 +24,7 @@ import {
 	USAGE_EXIT_CODE,
 	usageFor,
 } from "../src/main";
+import { restartReceiptPath } from "../src/restart-stack";
 import { installServices, resolvePath, serviceSpecs } from "../src/services";
 
 async function runOpsCli(
@@ -297,6 +299,26 @@ describe("cli arguments", () => {
 	test("resolves home and socket override", () => {
 		expect(socketPath("/tmp/gajae")).toBe("/tmp/gajae/gateway.sock");
 		expect(parseArgs(["--socket", "/tmp/x", "status"])).toEqual({ command: "status", rest: [], socket: "/tmp/x" });
+	});
+
+	test("update defaults to the service home socket when GAJAEWAY_HOME is empty", () => {
+		const saved = {
+			HOME: process.env.HOME,
+			GAJAEWAY_HOME: process.env.GAJAEWAY_HOME,
+			GAJAEWAY_SOCKET_PATH: process.env.GAJAEWAY_SOCKET_PATH,
+		};
+		try {
+			process.env.HOME = "/tmp/operator";
+			process.env.GAJAEWAY_HOME = "";
+			delete process.env.GAJAEWAY_SOCKET_PATH;
+			expect(parseArgs(["update"]).socket).toBe("/tmp/operator/.gajaeway/gateway.sock");
+			process.env.GAJAEWAY_SOCKET_PATH = "/tmp/custom.sock";
+			expect(parseArgs(["update"]).socket).toBe("/tmp/custom.sock");
+		} finally {
+			for (const [key, value] of Object.entries(saved))
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+		}
 	});
 
 	test("--version prints the package version without requiring a gateway", async () => {
@@ -846,6 +868,99 @@ describe("service installation", () => {
 				},
 			});
 			expect(process.exitCode).toBe(1);
+			expect(writes).toHaveLength(0);
+		} finally {
+			console.log = originalLog;
+			console.error = originalError;
+			process.exitCode = previousExitCode;
+			for (const [key, value] of Object.entries(saved))
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("services repair installs the --bin-dir manifest's pin and refuses while an update holds the lease", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-services-target-pin-"));
+		const saved = { HOME: process.env.HOME, GAJAEWAY_HOME: process.env.GAJAEWAY_HOME };
+		const originalLog = console.log;
+		const originalError = console.error;
+		const previousExitCode = process.exitCode;
+		try {
+			process.env.HOME = home;
+			process.env.GAJAEWAY_HOME = home;
+			console.log = () => {};
+			console.error = () => {};
+			await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1 }));
+			const binDir = join(home, "release-bin");
+			await mkdir(binDir);
+			for (const spec of serviceSpecs()) await writeFile(join(binDir, spec.binary), "stub");
+			const args = [
+				"services",
+				"repair",
+				"--bin-dir",
+				binDir,
+				"--platform",
+				"darwin",
+				"--launch-agents-dir",
+				join(home, "LaunchAgents"),
+			];
+			const writes: string[] = [];
+			const installs: string[] = [];
+			const services = {
+				loginPathRunner: async () => "/usr/bin",
+				writeFile: async (path: string): Promise<void> => {
+					writes.push(path);
+				},
+				gjcInstallRunner: async (command: readonly string[], cwd: string) => {
+					if (command[0] === "bun") {
+						const version = (
+							JSON.parse(await readFile(join(cwd, "package.json"), "utf8")) as {
+								dependencies: { "gajae-code": string };
+							}
+						).dependencies["gajae-code"];
+						installs.push(version);
+						await mkdir(join(cwd, "node_modules", ".bin"), { recursive: true });
+						await writeFile(join(cwd, "node_modules", ".bin", "gjc"), version);
+						return { exitCode: 0, stdout: "", stderr: "" };
+					}
+					return { exitCode: 0, stdout: `gjc/${await readFile(command[0] as string, "utf8")}`, stderr: "" };
+				},
+			};
+
+			// A broken target must not borrow the checkout pin or strand the update lease.
+			process.exitCode = 0;
+			await main(args, { services });
+			expect(process.exitCode).toBe(1);
+			expect(installs).toHaveLength(0);
+			expect(writes).toHaveLength(0);
+
+			process.exitCode = 0;
+			await writeFile(join(binDir, "package.json"), JSON.stringify({ gjc: { version: "0.0.42" } }));
+			await main(args, { services });
+			expect(process.exitCode).toBe(0);
+			expect(installs).toEqual(["0.0.42"]);
+			expect(await readlink(join(home, "gjc", "current"))).toBe("0.0.42");
+			expect(writes).toHaveLength(serviceSpecs().length);
+
+			installs.length = 0;
+			writes.length = 0;
+			for (const name of ["update", "services"] as const) {
+				process.exitCode = 0;
+				await using _lease = await acquireLease(home, name);
+				await main(args, { services });
+				expect(process.exitCode).toBe(1);
+				expect(installs).toHaveLength(0);
+				expect(writes).toHaveLength(0);
+			}
+			// Launcher has returned but the detached worker has not yet acquired update.
+			process.exitCode = 0;
+			const priorOwner = await readLeaseOwner(home, "update");
+			await writeFile(restartReceiptPath(home), JSON.stringify({ id: "r1", trigger: "update", state: "queued" }));
+			await main(args, { services });
+			expect(process.exitCode).toBe(1);
+			expect(await readLeaseOwner(home, "update")).toEqual(priorOwner);
+			expect(installs).toHaveLength(0);
 			expect(writes).toHaveLength(0);
 		} finally {
 			console.log = originalLog;
