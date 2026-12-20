@@ -118,6 +118,7 @@ async function eventually(predicate: () => boolean, message: string, attempts = 
 }
 
 async function startTurn(port: ScriptedSessionPort, client: Awaited<ReturnType<typeof startGateway>>, id: string) {
+	// Korean trigger makes this a Korean conversation: scripted terminal answers must be Korean or the language guard holds them.
 	sendChannelMessage(client, id, "끝나면 업무보고에 올려");
 	await eventually(() => port.sends.length >= 1, "turn was not sent");
 	return port.sends.at(-1)!;
@@ -386,12 +387,12 @@ test("suppressed mid-work narration still applies its reaction and holds its POS
 	await Bun.sleep(100);
 	// The reaction is not narration; no narration text and no post leave before the end.
 	expect(database!.outbox.rows().map((row) => Boolean(JSON.parse(row.payload_json).reaction))).toEqual([true]);
-	port.complete(send.opRef, "Finished editing.");
+	port.complete(send.opRef, "편집을 마쳤습니다.");
 	await eventually(() => database!.inbox.nonterminalTurns(HERE).length === 0, "turn never settled");
 	expect(rows(REPORT).map((row) => JSON.parse(row.payload_json).text)).toEqual(["look at this"]);
 	const localPayloads = rows(HERE).map((row) => JSON.parse(row.payload_json));
 	expect(localPayloads.filter((payload) => !payload.reaction).map((payload) => payload.text)).toEqual([
-		"Finished editing.",
+		"편집을 마쳤습니다.",
 	]);
 	expect(localPayloads.filter((payload) => payload.reaction)).toHaveLength(1);
 	expect(localPayloads.find((payload) => payload.reaction)?.reaction).toMatchObject({
@@ -456,12 +457,12 @@ test("a refused mid-work POST body is delivered at the terminal", async () => {
 	await Bun.sleep(100);
 	expect(messages(client)).toHaveLength(0);
 	expect(rows(HERE)).toHaveLength(0);
-	port.complete(send.opRef, "A different terminal answer.");
+	port.complete(send.opRef, "다른 최종 답변입니다.");
 	await eventually(() => database!.inbox.nonterminalTurns(HERE).length === 0, "turn never settled");
 	const localTexts = messages(client)
 		.filter((frame) => frame.payload.origin.conversationId === "chan-1" && !frame.payload.reaction)
 		.map((frame) => frame.payload.text);
-	expect(localTexts).toEqual(["A different terminal answer.", "거부된 중간 보고"]);
+	expect(localTexts).toEqual(["다른 최종 답변입니다.", "거부된 중간 보고"]);
 	expect(rows(HERE).some((row) => JSON.parse(row.payload_json).text === "거부된 중간 보고")).toBe(true);
 });
 
