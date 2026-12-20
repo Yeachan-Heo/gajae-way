@@ -249,7 +249,15 @@ export class MemoryClosureQueue {
 			let retried = 0;
 			for (const intent of this.#database.memory.quarantinedRows()) {
 				if (!this.#redriveEligible(intent, now)) continue;
-				const startState = (await this.#hasIntentContent(root, intent.id)) ? "written" : "queued";
+				// Existing commit evidence means the mutation already landed. Never
+				// rematerialize a capture that was rotated or deleted afterwards:
+				// `#process` would skip the commit and leave the restored content
+				// uncommitted.
+				const startState: "queued" | "written" | "committed" = (await this.#commitFor(root, intent.id))
+					? "committed"
+					: (await this.#hasIntentContent(root, intent.id))
+						? "written"
+						: "queued";
 				this.#database.transaction((tx) => this.#database.memory.requeue(tx, intent.id, startState));
 				const current = this.#database.memory.get(intent.id);
 				if (!current) continue;

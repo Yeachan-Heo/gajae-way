@@ -254,3 +254,44 @@ test("issue #1013: periodic redrive retries quarantined intents from their snaps
 	const commits = await memoryGit(root, ["log", "--format=%H", "--grep", `Gajaeway-Mutation-Id: ${id}`]);
 	expect(commits.split("\n").filter(Boolean)).toHaveLength(1);
 });
+
+test("issue #1013: redrive with commit evidence does not rematerialize a rotated capture", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-memory-redrive-committed-"));
+	const root = await initializeMemory(home);
+	const db = await Store.open(join(home, "gateway.db"));
+	database = db;
+	const id = "redrive-committed";
+	const payload = {
+		originRefJson: "{}",
+		userText: "already committed capture",
+		replyText: "reply",
+	};
+	db.transaction((tx) => {
+		db.memory.createIntent(tx, {
+			id,
+			kind: "daily_capture",
+			payloadJson: JSON.stringify(payload),
+		});
+		db.memory.quarantine(tx, id, "Error: transient commit failure");
+	});
+	const daily = join(root, "daily", `${new Date().toISOString().slice(0, 10)}.md`);
+	await appendDaily(root, payload.originRefJson, payload.userText, payload.replyText, id);
+	await memoryGit(root, ["add", "--all", "."]);
+	await new CorpusWriter(root).commit("Memory mutation", `Gajaeway-Mutation-Id: ${id}`);
+
+	// The capture is rotated out after the mutation commit landed.
+	await writeFile(daily, "# rotated\n");
+	await memoryGit(root, ["add", "--all", "."]);
+	await new CorpusWriter(root).commit("rotate daily capture");
+	expect((await memoryGit(root, ["status", "--porcelain"])).trim()).toBe("");
+
+	const queue = new MemoryClosureQueue(db, home);
+	await queue.initialize();
+	expect(await queue.redriveQuarantined()).toBe(1);
+	expect(db.memory.get(id)).toMatchObject({ state: "receipted" });
+	// The rotated capture must not be re-appended, and the corpus stays clean.
+	expect(await readFile(daily, "utf8")).toBe("# rotated\n");
+	expect((await memoryGit(root, ["status", "--porcelain"])).trim()).toBe("");
+	const commits = await memoryGit(root, ["log", "--format=%H", "--grep", `Gajaeway-Mutation-Id: ${id}`]);
+	expect(commits.split("\n").filter(Boolean)).toHaveLength(1);
+});

@@ -67,7 +67,7 @@ export class MemoryGroup {
 	}
 
 	/** Reset a quarantined intent for one more closure attempt, clearing the prior reason. */
-	requeue(tx: WriteTx, id: string, state: "queued" | "written"): void {
+	requeue(tx: WriteTx, id: string, state: "queued" | "written" | "committed"): void {
 		this.#db
 			.prepare(
 				"UPDATE memory_intents SET state = ?, quarantine_reason = NULL, updated_at = ? WHERE id = ? AND state = 'quarantined'",
