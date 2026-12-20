@@ -215,6 +215,11 @@ export class GajaewayClient {
 				);
 			} catch (error) {
 				if (clientOptions.signal?.aborted) throw error;
+				if (
+					error instanceof ProtocolError &&
+					(error.code === "missing_required_capability" || error.code === "incompatible_profile_version")
+				)
+					throw error;
 				const remainingMs = deadlineMs === undefined ? Number.POSITIVE_INFINITY : deadlineMs - (Date.now() - startedAt);
 				if (remainingMs <= 0) throw error;
 				const waitMs = Math.min(delayMs, remainingMs);

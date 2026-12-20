@@ -605,7 +605,7 @@ interface Runtime {
 	readonly requesterAnswerDestinations: Map<string, Connection>;
 	/** Terminal reply deliveries remain a restart barrier after their actor settles. */
 	readonly restartTerminalDeliveryIds: Set<string>;
-	/** Read-only runtime-cycle projection (ops.cycle); owns no writes. */
+	/** Runtime-cycle projection (ops.cycle); persists only bounded gate episode timestamps. */
 	readonly cycle: RuntimeCycleProjector;
 	/** Admission cap and retirement for `work.run` lanes. */
 	readonly lanes: LaneGovernor;
@@ -1623,6 +1623,13 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		() => console.info("reconcile_sweep_skipped subsystem=lane reason=in_flight"),
 	);
 	const reconcileTimer = setInterval(() => {
+		try {
+			const persistenceError = runtime.cycle.observeGateEpisodes();
+			if (persistenceError !== undefined)
+				console.error(`cycle gate observation persistence failed: ${persistenceError}`);
+		} catch (error) {
+			console.error(`cycle gate observation failed: ${diagnostic(error)}`);
+		}
 		alertSilentOrigins(runtime, originSilent);
 		void monitors.reconcile();
 		void personaReconcile().catch((error: unknown) =>
@@ -1791,6 +1798,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 			gjcVersion: () => options.broker?.gjcVersion,
 			brokerRespawnChurn: () =>
 				typeof options.broker?.respawnChurn === "function" ? options.broker.respawnChurn() : false,
+			maxObservationGapMs: Math.max(2 * (options.reconcileIntervalMs ?? 60_000), 1_000),
 		}),
 		lanes,
 		work,
@@ -2607,6 +2615,11 @@ async function handleRequest(
 						: request.verb === "work.status"
 							? await runtime.work.status(request.params)
 							: await runtime.work.steer(request.params);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
+		case "work.reports": {
+			const result = await runtime.work.reports(request.params, connection.sessionPrincipal);
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
 		}

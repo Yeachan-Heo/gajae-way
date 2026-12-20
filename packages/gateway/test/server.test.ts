@@ -34,8 +34,10 @@ import { ACK_TIMEOUT_MS, DeliveryService } from "../src/delivery/delivery";
 import { SecretGuard } from "../src/guard/secret-guard";
 import { initializeMemory, memoryGit, memoryRoot } from "../src/memory/doctrine";
 import { MonitorRegistry } from "../src/monitors/registry";
+import { laneJobIdentity } from "../src/orchestrator/lane-governor";
 import { PersonaSessionManager } from "../src/orchestrator/persona-session";
 import { ModelNotSelectedError } from "../src/orchestrator/session-port";
+import { sessionPrincipalToken } from "../src/orchestrator/session-principal";
 import { deterministicTerminalDeliveryId } from "../src/orchestrator/tail-runner";
 import { formatRestartDrainBlockerDetail, type GatewayServer, startUnixServer } from "../src/server/server";
 import { LATEST_SCHEMA_VERSION, Store } from "../src/store";
@@ -8012,6 +8014,129 @@ test("socket work.queue supports limit reads, retained removals, and duplicate r
 	expect(await request("work.queue.list")).toMatchObject({
 		result: { entries: [{ name: "waiting", state: "removed" }] },
 	});
+	f.client.close();
+});
+
+test("socket work.reports authenticates hosted session principal from the connection", async () => {
+	const f = await workSocketFixture();
+	const ownerOrigin = { platform: "discord", kind: "dm", conversationId: "report-owner", peerId: "owner" } as const;
+	const otherOrigin = { platform: "discord", kind: "dm", conversationId: "report-other", peerId: "owner" } as const;
+	const ownerKey = originKey(ownerOrigin);
+	const otherKey = originKey(otherOrigin);
+	const ownerBinding = await f.port.bind({ originKey: ownerKey, epoch: 0, repo: directory });
+	const otherBinding = await f.port.bind({ originKey: otherKey, epoch: 0, repo: directory });
+	const name = "reports";
+	const jobId = laneJobIdentity(name).jobId;
+	const retainedReports = [
+		{
+			id: `lane-report-${"a".repeat(64)}`,
+			opRef: `hold-${"0".repeat(64)}`,
+			at: new Date().toISOString(),
+			body: "owner report",
+			owner: { kind: "persona" as const, originKey: ownerKey },
+			reason: "missing_parent" as const,
+			state: "retained" as const,
+			originRefJson: JSON.stringify(ownerOrigin),
+		},
+		{
+			id: `lane-report-${"b".repeat(64)}`,
+			opRef: `hold-${"1".repeat(64)}`,
+			at: new Date().toISOString(),
+			body: "other report",
+			owner: { kind: "persona" as const, originKey: otherKey },
+			reason: "missing_parent" as const,
+			state: "retained" as const,
+			originRefJson: JSON.stringify(otherOrigin),
+		},
+	];
+	const record = createLaneJobRecord({ jobId, branch: "work/reports", worktreePath: directory });
+	const job = { ...record, state: "awaiting_operator" as const, retainedReports };
+	f.database.transaction((tx) =>
+		f.database.work.putLaneJob(tx, {
+			...job,
+			laneKey: laneJobIdentity(name).laneKey,
+			json: JSON.stringify(job),
+		}),
+	);
+	let sequence = 0;
+	const request = async (client: Awaited<ReturnType<typeof connect>>, verb: string, params: unknown) => {
+		const id = `reports-${sequence++}`;
+		client.send({ v: "0.1", type: "request", id, verb, params });
+		await waitFrame(client.frames, id);
+		return client.frames.find((frame) => frame.id === id);
+	};
+	await expect(request(f.client, "work.reports", { name })).resolves.toMatchObject({
+		error: { code: "unauthorized" },
+	});
+	const operatorToken = "cd".repeat(32);
+	const previousVerifier = process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+	process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = createHash("sha256").update(operatorToken).digest("hex");
+	try {
+		await expect(request(f.client, "work.reports", { name, operatorToken: "00".repeat(32) })).resolves.toMatchObject({
+			error: { code: "unauthorized" },
+		});
+		const operator = await request(f.client, "work.reports", { name, operatorToken });
+		expect(operator.error).toBeUndefined();
+		expect(operator.result.reports).toHaveLength(2);
+		const operatorResolved = await request(f.client, "work.reports", {
+			name,
+			action: "resolve",
+			id: retainedReports[1]!.id,
+			key: "operator-disposition",
+			reason: "operator disposition",
+			evidence: "receipt",
+			operatorToken,
+		});
+		expect(operatorResolved.error).toBeUndefined();
+	} finally {
+		if (previousVerifier === undefined) delete process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+		else process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = previousVerifier;
+	}
+	const authenticated = await connect(f.config.socketPath);
+	authenticated.send({
+		v: "0.1",
+		type: "hello",
+		payload: { supportedVersions: ["0.1"], sessionToken: sessionPrincipalToken(f.database, ownerKey, 0) },
+	});
+	await waitFor(authenticated.frames, 1);
+	expect(await request(authenticated, "work.reports", { name })).toMatchObject({ error: { code: "unauthorized" } });
+	expect(await request(authenticated, "work.reports", { name, callerSessionId: otherBinding.sessionId })).toMatchObject(
+		{ error: { code: "unauthorized" } },
+	);
+	const listed = await request(authenticated, "work.reports", { name, callerSessionId: ownerBinding.sessionId });
+	expect(listed.error).toBeUndefined();
+	expect(listed.result.reports.map((report: { id: string }) => report.id)).toEqual([retainedReports[0]!.id]);
+	expect(
+		await request(authenticated, "work.reports", {
+			name,
+			action: "resolve",
+			id: retainedReports[1]!.id,
+			key: "other",
+			reason: "other owner",
+			evidence: "receipt",
+			callerSessionId: ownerBinding.sessionId,
+		}),
+	).toMatchObject({ error: { code: "unauthorized" } });
+	const resolved = await request(authenticated, "work.reports", {
+		name,
+		action: "resolve",
+		id: retainedReports[0]!.id,
+		key: "verified",
+		reason: "handled",
+		evidence: "receipt",
+		callerSessionId: ownerBinding.sessionId,
+	});
+	expect(resolved.error).toBeUndefined();
+	expect(
+		parseLaneJobRecord(f.database.work.laneJobJson(jobId)!).retainedReports?.find(
+			(report) => report.id === retainedReports[0]!.id,
+		)?.disposition?.actor,
+	).toBe(ownerKey);
+	f.database.transaction((tx) => f.database.bindings.rotateEpoch(tx, ownerKey));
+	expect(await request(authenticated, "work.reports", { name, callerSessionId: ownerBinding.sessionId })).toMatchObject(
+		{ error: { code: "unauthorized" } },
+	);
+	authenticated.close();
 	f.client.close();
 });
 
