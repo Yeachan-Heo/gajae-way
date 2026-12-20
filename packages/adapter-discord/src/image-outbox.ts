@@ -276,6 +276,10 @@ export class ImageOutbox {
 			if (!entries.some((entry) => entry.completed)) return;
 			const kept: PendingImage[] = entries.flatMap((entry) => {
 				if (!entry.completed) return [entry];
+				// A declined send never created a gateway turn, so its tombstone is the only
+				// dedupe fence left after a database restore. Keep it instead of resurrecting
+				// the message as replayable work when policy later allows the sender.
+				if (entry.declined) return [entry];
 				if (!entry.dm && !retainGuild(entry)) return [];
 				const { messageId, channelId } = entry;
 				return [

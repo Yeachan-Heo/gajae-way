@@ -653,6 +653,30 @@ describe("ImageOutbox", () => {
 			},
 		]);
 	});
+
+	test("restoring completion tombstones preserves declined rows as fences", async () => {
+		const outbox = new ImageOutbox(path);
+		const dm = {
+			messageId: "123456789012345685",
+			channelId: "dm-1",
+			completed: true,
+			completedAt: 1,
+			declined: true,
+			dm: true,
+			sourceText: "describe this",
+		};
+		const guild = {
+			messageId: "123456789012345686",
+			channelId: "channel-1",
+			completed: true,
+			completedAt: 1,
+			declined: true,
+		};
+		await outbox.put(dm);
+		await outbox.put(guild);
+		await outbox.invalidateCompleted(() => false);
+		expect(await new ImageOutbox(path).load()).toEqual([dm, guild]);
+	});
 });
 
 test("a directory fsync EIO fails admission while an unsupported sync degrades", async () => {

@@ -4061,7 +4061,7 @@ export class ReconnectingGateway {
 			try {
 				const observed = new Map<string, number>();
 				for (const entry of await this.#imageOutbox.load()) {
-					if (!entry.completed) continue;
+					if (!entry.completed || entry.declined) continue;
 					if (!entry.dm) {
 						if (retainGuild(entry)) replayChannels.add(entry.channelId);
 						continue;

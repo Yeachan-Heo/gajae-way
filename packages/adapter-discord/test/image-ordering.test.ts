@@ -2827,6 +2827,84 @@ test("a restore rediscovers an in-window completed DM evicted from knownDms", as
 	}
 });
 
+test("a restore keeps declined DM tombstones as fences when policy later allows the sender", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-order-restore-declined-dm-"));
+	const cleanupTimers = trackTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "declined-dm";
+	const forgotten = "forgotten-declined-dm";
+	const id = snowflakeFromTimestamp(Date.now() - 120_000);
+	const forgottenId = snowflakeFromTimestamp(Date.now() - 240_000);
+	const watermark = snowflakeFromTimestamp(Date.now() - 60_000);
+	const message = dmMessage(id, channelId, true);
+	const requests: Array<{ verb: string; params: any }> = [];
+	const fetched: string[] = [];
+	try {
+		await saveRecoveryCursors(cursorPath, {
+			...emptyCursors(),
+			recoveredThrough: { [channelId]: watermark },
+			knownDms: { [channelId]: { lastSeenAt: new Date().toISOString(), seq: 1 } },
+			sequence: 1,
+			gatewayDbIdentity: "old-db",
+		});
+		const tombstones = [
+			{
+				messageId: id,
+				channelId,
+				dm: true,
+				completed: true,
+				completedAt: Date.now(),
+				declined: true,
+				sourceIdentity: imageSourceIdentity(message),
+				sourceText: "describe this",
+			},
+			{
+				messageId: forgottenId,
+				channelId: forgotten,
+				dm: true,
+				completed: true,
+				completedAt: Date.now(),
+				declined: true,
+			},
+		];
+		await writeFile(outboxPath, JSON.stringify(tombstones));
+		const adapter = gateway(
+			cursorPath,
+			async (requested: string) => {
+				fetched.push(requested);
+				return {
+					messages: {
+						fetch: async (query: unknown) => {
+							const single = singleFetchId(query);
+							if (single !== undefined) return single === id ? message : undefined;
+							const after = historyAfter(query);
+							return requested === channelId && after && BigInt(after) < BigInt(id) ? [message] : [];
+						},
+					},
+				};
+			},
+			requests,
+			{},
+			// The restored database now allows this sender, so only the tombstone fence can stop the replay.
+			async (verb) =>
+				verb === "gateway.status" ? { database: { identity: "new-db" } } : { engaged: true, turnId: "turn-1" },
+		);
+		await bounded(adapter.recoverMissedMessages());
+		await adapter.cursorsFlushed;
+		expect(fetched).toContain(channelId);
+		expect(fetched).not.toContain(forgotten);
+		expect(requests.filter((entry) => entry.verb === "chat.send")).toEqual([]);
+		expect(JSON.parse(await readFile(outboxPath, "utf8"))).toEqual(tombstones);
+		const cursors = await loadRecoveryCursors(cursorPath);
+		expect(cursors.gatewayDbIdentity).toBe("new-db");
+		expect(cursors.knownDms[forgotten]).toBeUndefined();
+	} finally {
+		cleanupTimers();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
 test("expired completed rows outside every recovery target are reclaimed", async () => {
 	const home = await mkdtemp(join(tmpdir(), "discord-image-order-reclaim-"));
 	const cleanupTimers = trackTimers();
