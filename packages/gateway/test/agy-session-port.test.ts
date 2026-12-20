@@ -816,6 +816,120 @@ describe("AgySessionPort", () => {
 		}
 	});
 
+	test("fences a per-turn child until confirmed exit after a stream error", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-stream-fence-"));
+		const stateDir = join(home, "broker", "agy");
+		const workspace = join(home, "workspace");
+		const normalInvocations: FakeTurnInvocation[] = [];
+		const normalSpawn = makeFakeAgySpawn(normalInvocations, (prompt) => ({ reply: `recovered: ${prompt}` }));
+		let firstTurnSpawned = false;
+		const killSignals: string[] = [];
+		let resolveFirstExit!: (code: number) => void;
+		const firstExit = new Promise<number>((resolve) => {
+			resolveFirstExit = resolve;
+		});
+		const spawn = ((cmd: readonly string[], opts?: { cwd?: string; env?: Record<string, string> }) => {
+			if (cmd.includes("--input-format") && !firstTurnSpawned) {
+				firstTurnSpawned = true;
+				let stdoutController!: ReadableStreamDefaultController<Uint8Array>;
+				const stdout = new ReadableStream<Uint8Array>({
+					start(controller) {
+						stdoutController = controller;
+					},
+				});
+				const stderr = new ReadableStream<Uint8Array>({
+					start(controller) {
+						controller.close();
+					},
+				});
+				return {
+					pid: 7777,
+					stdout,
+					stderr,
+					stdin: {
+						write() {},
+						async flush() {},
+						async end() {
+							stdoutController.error(new Error("stdout read failed"));
+						},
+					},
+					exited: firstExit,
+					kill(signal?: string) {
+						killSignals.push(signal ?? "default");
+					},
+				};
+			}
+			return (normalSpawn as unknown as (cmd: readonly string[], opts?: unknown) => unknown)(cmd, opts);
+		}) as unknown as SpawnFn;
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir,
+			gatewayHome: home,
+			cwd: workspace,
+			spawn,
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store = await Store.open(join(home, "gateway.db"), { authority });
+		try {
+			const port = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+			});
+			const binding = await port.bind({ originKey: "slack/dm/STREAM-ERR", epoch: 1, repo: workspace });
+			await port.send({ sessionId: binding.sessionId, repo: workspace, text: "first turn", opRef: "gw-stream-1" });
+			const deadline = Date.now() + 1_000;
+			let report = await port.status({ sessionId: binding.sessionId, repo: workspace, opRef: "gw-stream-1" });
+			while (report.status.status !== "failed" && Date.now() < deadline) {
+				await Bun.sleep(1);
+				report = await port.status({ sessionId: binding.sessionId, repo: workspace, opRef: "gw-stream-1" });
+			}
+			expect(report.status.status).toBe("failed");
+			expect(report.status.error?.code).toBe("agy_stream_error");
+			expect(killSignals).toContain("SIGTERM");
+
+			const refused = await port
+				.send({
+					sessionId: binding.sessionId,
+					repo: workspace,
+					text: "replacement too early",
+					opRef: "gw-stream-2",
+					busyWaitMs: 1,
+				})
+				.catch((error: unknown) => error);
+			expect(refused).toBeInstanceOf(GjcCliError);
+			expect((refused as GjcCliError).details).toEqual({ code: "busy", refused: true });
+			expect(normalInvocations).toHaveLength(0);
+
+			resolveFirstExit(143);
+			const settledDeadline = Date.now() + 1_000;
+			while (
+				(await port.turnRunning({ sessionId: binding.sessionId, repo: workspace })) &&
+				Date.now() < settledDeadline
+			) {
+				await Bun.sleep(1);
+			}
+			expect(await port.turnRunning({ sessionId: binding.sessionId, repo: workspace })).toBe(false);
+			const recovered = await port.request({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "replacement",
+				opRef: "gw-stream-2",
+				maxWaitMs: 1_000,
+			});
+			expect(recovered.status.status.status).toBe("terminal_ok");
+			expect(recovered.assistant.text).toBe("recovered: replacement");
+			expect(normalInvocations).toHaveLength(1);
+			await client.stop();
+		} finally {
+			store.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
 	test("persistent worker drains stderr concurrently so diagnostics cannot stall turns", async () => {
 		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-persist-stderr-"));
 		const stateDir = join(home, "broker", "agy");

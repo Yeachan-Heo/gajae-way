@@ -1716,6 +1716,8 @@ export class AgySessionPort implements SessionPort {
 					this.#emitToTails(record.sessionId, relay, frame);
 				}
 			}
+			// Keep the active-turn fence armed until the child's exit is confirmed.
+			await this.#terminatePerTurnChild(child);
 		} finally {
 			if (this.#activeTurns.get(record.sessionId) === active) {
 				this.#activeTurns.delete(record.sessionId);
@@ -1725,6 +1727,29 @@ export class AgySessionPort implements SessionPort {
 			await this.#drainTails(record.sessionId, relay);
 			if (stagedDir) await rm(stagedDir, { recursive: true, force: true }).catch(() => {});
 			record.resolveCompletion();
+		}
+	}
+
+	async #terminatePerTurnChild(child: AgySpawnedProcess): Promise<void> {
+		try {
+			child.kill("SIGTERM");
+		} catch {
+			/* already exited */
+		}
+		const killTimer = setTimeout(() => {
+			try {
+				child.kill("SIGKILL");
+			} catch {
+				/* already exited */
+			}
+		}, PRODUCER_TERM_GRACE_MS);
+		killTimer.unref?.();
+		try {
+			await child.exited;
+		} catch {
+			/* a rejected exit promise still settles the child handle */
+		} finally {
+			clearTimeout(killTimer);
 		}
 	}
 
