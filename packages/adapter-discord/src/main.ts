@@ -2939,7 +2939,7 @@ export class ReconnectingGateway {
 		if (isImageIntentExpired(entry)) return this.terminateImage(entry, "image intent unresolved for 24 hours");
 		await this.ensureCursors();
 		if (this.#cursors?.acknowledged[entry.messageId] !== undefined) return this.completeAcknowledgedImage(entry);
-		if (isImageControlCommandBody(request.text))
+		if (typeof request.text === "string" && isImageControlCommandBody(request.text))
 			return this.terminateImage(entry, "image input cannot be combined with a control command");
 		const generation = this.#imageGeneration;
 		// Preparation can span a restore. An actual send belongs to the
