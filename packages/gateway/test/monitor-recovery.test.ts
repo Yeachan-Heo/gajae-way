@@ -1448,6 +1448,54 @@ describe("monitor crash-boundary state machine", () => {
 		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(1);
 	});
 
+	test("bind physical attempt identity does not mask a later refunded shutdown as duplicate evidence (#748)", async () => {
+		let turns = 0;
+		const {
+			propagator,
+			monitor,
+			database: db,
+		} = await harness(async (_id, text) => {
+			turns++;
+			return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "recovered" })));
+		});
+		const eventId = seedEvent(db, monitor.monitorId, "failed");
+		db.transaction((tx) => {
+			db.monitors.eventIncrementAttempts(tx, eventId);
+			db.monitors.failureRecord(
+				tx,
+				eventId,
+				"session_bind_failed",
+				`dispatch phase failed (session_bind_failed): bind failed ${JSON.stringify({
+					phase: "bind",
+					sessionId: null,
+					origin: `monitor/eventtype/memory.canonicalize/parent=${monitor.monitorId}`,
+					attempt: 3,
+					dispatch_attempt: 2,
+				})}`,
+			);
+			db.monitors.eventIncrementAttempts(tx, eventId);
+			db.monitors.failureRecord(
+				tx,
+				eventId,
+				"gateway_shutdown",
+				`dispatch interrupted by gateway shutdown (gateway_shutdown): in flight ${JSON.stringify({
+					phase: "request",
+					sessionId: "s1",
+					origin: `monitor/eventtype/memory.canonicalize/parent=${monitor.monitorId}`,
+					attempt: 3,
+					dispatch_attempt: 3,
+					stoppedAt: new Date().toISOString(),
+				})}`,
+			);
+			db.monitors.eventRefundShutdownAttempt(tx, eventId);
+		});
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(1);
+		expect(db.monitors.failureBackoffCode(eventId)).toBe("gateway_shutdown");
+		await propagator.reconcile();
+		expect(turns).toBe(1);
+		expect(stage(db, eventId)).toBe("authored_no_delivery");
+	});
+
 	test("base-shaped legacy shutdown duplicate preserves the normal failure attempt and backoff (#999)", async () => {
 		let turns = 0;
 		const {
