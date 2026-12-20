@@ -527,6 +527,8 @@ export class AgySessionPort implements SessionPort {
 	readonly #activeTurns = new Map<string, ActiveTurnState>();
 	readonly #tails = new Map<string, Set<AgyTailHandle>>();
 	readonly #persistentWorkers = new Map<string, PersistentWorker>();
+	/** Live steer outcomes keyed by session and clientRef so replay never writes a second frame. */
+	readonly #steerOutcomes = new Map<string, "accepted" | "uncertain">();
 	readonly #sessionActivity = new Map<string, { state: string; at: number }>();
 	#stallTimeoutMs: number;
 
@@ -855,6 +857,12 @@ export class AgySessionPort implements SessionPort {
 		await this.#awaitRecovery();
 		const repo = resolve(input.repo || this.#workspace);
 		this.#database.bindings.assertOwnedSession(input.sessionId, repo, this.#authority);
+		const outcomeKey = `${input.sessionId}\u0000${input.clientRef}`;
+		const outcome = this.#steerOutcomes.get(outcomeKey);
+		if (outcome === "accepted") return;
+		if (outcome === "uncertain") {
+			throw new Error(`agy live steering outcome is uncertain for client reference ${input.clientRef}`);
+		}
 		const worker = this.#persistentWorkers.get(input.sessionId);
 		if (
 			worker &&
@@ -864,8 +872,11 @@ export class AgySessionPort implements SessionPort {
 			typeof worker.child.stdin !== "number"
 		) {
 			input.beforeWrite?.();
-			worker.child.stdin.write(encodeAgyUserInputFrame(input.text));
+			const frame = encodeAgyUserInputFrame(input.text);
+			this.#steerOutcomes.set(outcomeKey, "uncertain");
+			worker.child.stdin.write(frame);
 			await worker.child.stdin.flush();
+			this.#steerOutcomes.set(outcomeKey, "accepted");
 			return;
 		}
 		throw new GjcCliError("agy live steering is unavailable for this turn", 0, "", {
