@@ -2152,6 +2152,134 @@ describe("AgySessionPort", () => {
 		}
 	});
 
+	for (const transport of ["per-turn", "persistent"] as const) {
+		test(`work lane agy turns install the lane guard and strip GitHub tokens (${transport})`, async () => {
+			const home = await mkdtemp(join(tmpdir(), `gajaeway-agy-lane-${transport}-`));
+			const workspace = join(home, "workspace");
+			const fake = makeSilentAgySpawn();
+			const tokenNames = ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"] as const;
+			const previous = new Map<string, string | undefined>();
+			for (const name of tokenNames) {
+				previous.set(name, process.env[name]);
+				process.env[name] = `gateway-${name.toLowerCase()}`;
+			}
+			let store: Store | undefined;
+			let client: AgyClient | undefined;
+			try {
+				client = new AgyClient({
+					executable: "/usr/local/bin/agy",
+					stateDir: join(home, "broker", "agy"),
+					gatewayHome: home,
+					cwd: workspace,
+					serverMode: "attached",
+					spawn: fake.spawn,
+				});
+				const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+				store = await Store.open(join(home, "gateway.db"), { authority });
+				const port = new AgySessionPort({
+					gatewayHome: home,
+					workspace,
+					database: store,
+					client,
+					config: { serverMode: "attached", sandbox: true, transport },
+					authority,
+				});
+				const binding = await port.bind({ originKey: "work/task/lane-env", epoch: 1, repo: workspace });
+				const pending = port.request({
+					sessionId: binding.sessionId,
+					repo: workspace,
+					text: "lane turn",
+					opRef: "gw-lane-env-1",
+					pollMs: 5,
+					maxWaitMs: 5_000,
+				});
+				while ((fake.invocations[0]?.stdinLines.length ?? 0) < 1) await Bun.sleep(1);
+				const env = fake.invocations[0]?.env;
+				if (!env) throw new Error("missing turn env");
+				for (const name of tokenNames) expect(env[name]).toBeUndefined();
+				expect(env.GH_CONFIG_DIR?.startsWith(`${join(home, "lane-gh")}/`)).toBe(true);
+				expect(env.PATH?.startsWith(`${env.GH_CONFIG_DIR}/bin:`)).toBe(true);
+				expect(typeof env.GAJAEWAY_SESSION_TOKEN).toBe("string");
+				expect(typeof env.GAJAEWAY_AGY_PRODUCER_TOKEN).toBe("string");
+				const denied = Bun.spawnSync(["/bin/sh", "-c", "gh pr merge --help"], { env });
+				expect(denied.exitCode).not.toBe(0);
+				expect(denied.stderr.toString()).toMatch(/merge/i);
+				fake.releases[0]?.("lane done");
+				expect((await pending).status.status.status).toBe("terminal_ok");
+				await port.close({ sessionId: binding.sessionId, repo: workspace });
+				await client.stop();
+			} finally {
+				store?.close();
+				for (const name of tokenNames) {
+					const value = previous.get(name);
+					if (value === undefined) delete process.env[name];
+					else process.env[name] = value;
+				}
+				await rm(home, { recursive: true, force: true });
+			}
+		});
+	}
+
+	test("non-work agy turns keep inherited GitHub tokens without a lane guard", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-persona-env-"));
+		const workspace = join(home, "workspace");
+		const fake = makeSilentAgySpawn();
+		const tokenNames = ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"] as const;
+		const previous = new Map<string, string | undefined>();
+		for (const name of tokenNames) {
+			previous.set(name, process.env[name]);
+			process.env[name] = `gateway-${name.toLowerCase()}`;
+		}
+		let store: Store | undefined;
+		try {
+			const client = new AgyClient({
+				executable: "/usr/local/bin/agy",
+				stateDir: join(home, "broker", "agy"),
+				gatewayHome: home,
+				cwd: workspace,
+				serverMode: "attached",
+				spawn: fake.spawn,
+			});
+			const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+			store = await Store.open(join(home, "gateway.db"), { authority });
+			const port = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+			});
+			const binding = await port.bind({ originKey: "discord/channel/C1", epoch: 1, repo: workspace });
+			const pending = port.request({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "persona turn",
+				opRef: "gw-persona-env-1",
+				pollMs: 5,
+				maxWaitMs: 5_000,
+			});
+			while ((fake.invocations[0]?.stdinLines.length ?? 0) < 1) await Bun.sleep(1);
+			const env = fake.invocations[0]?.env;
+			if (!env) throw new Error("missing turn env");
+			for (const name of tokenNames) expect(env[name]).toBe(`gateway-${name.toLowerCase()}`);
+			expect(env.GH_CONFIG_DIR).toBeUndefined();
+			expect(typeof env.GAJAEWAY_SESSION_TOKEN).toBe("string");
+			fake.releases[0]?.("persona done");
+			expect((await pending).status.status.status).toBe("terminal_ok");
+			await port.close({ sessionId: binding.sessionId, repo: workspace });
+			await client.stop();
+		} finally {
+			store?.close();
+			for (const name of tokenNames) {
+				const value = previous.get(name);
+				if (value === undefined) delete process.env[name];
+				else process.env[name] = value;
+			}
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
 	test("does not signal a reused PID whose producer identity does not match", async () => {
 		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-reused-"));
 		const workspace = join(home, "workspace");

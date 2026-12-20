@@ -438,11 +438,17 @@ export class AgyClient implements RuntimeBrokerClient {
 	 */
 	spawnTurn(
 		args: readonly string[],
-		options: { readonly cwd?: string; readonly env?: Record<string, string> } = {},
+		options: {
+			readonly cwd?: string;
+			readonly env?: Record<string, string>;
+			readonly unsetEnv?: readonly string[];
+		} = {},
 	): AgySpawnedProcess {
+		const env = { ...this.#env, ...options.env };
+		for (const name of options.unsetEnv ?? []) delete env[name];
 		const child = this.#spawn([this.executable, ...args], {
 			cwd: options.cwd ?? this.#cwd,
-			env: options.env ? { ...this.#env, ...options.env } : this.#env,
+			env,
 			stdin: "pipe",
 			stdout: "pipe",
 			stderr: "pipe",

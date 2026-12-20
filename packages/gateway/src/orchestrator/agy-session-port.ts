@@ -14,6 +14,7 @@ import {
 	type StatusReport,
 } from "@gajae-gateway/subsession";
 import type { AgyEngineConfig, GjcModelSelection, GjcServiceTier } from "../config";
+import { installLaneGuard } from "../guard/gh-guard";
 import type { Store } from "../store";
 import type { BrokerAuthority } from "../store/groups/bindings";
 import type { AgyClient, AgySpawnedProcess } from "./agy-client";
@@ -127,6 +128,11 @@ interface PersistedAgyOperation {
 	readonly stopReason?: string;
 	readonly errorCode?: string;
 	readonly errorMessage?: string;
+}
+
+interface AgyTurnEnvironment {
+	readonly env: Record<string, string>;
+	readonly unsetEnv: readonly string[];
 }
 
 interface ActiveTurnState {
@@ -750,6 +756,8 @@ export class AgySessionPort implements SessionPort {
 		}
 		rejectExpired();
 
+		const turnEnv = this.#buildTurnEnv(owned.originKey, owned.epoch);
+
 		if (input.model !== undefined) this.#setSessionModel(input.sessionId, input.model);
 
 		// Stage inbound images (if any) before invoking beforeWrite so any fs error fails cleanly pre-submission.
@@ -811,15 +819,24 @@ export class AgySessionPort implements SessionPort {
 		this.#persistOp(record);
 
 		const agyConversationId = this.#getAgyConversationId(input.sessionId);
-		const env = this.#buildTurnEnv(owned.originKey, owned.epoch);
 
 		// Yield one microtask so callers finish recording `turnAccept` and `tail.correlate`
 		// before fast or cached streams emit `agent_start` / `agent_end`.
 		queueMicrotask(() => {
 			if (transport === "persistent" && staged.dir === undefined) {
-				void this.#runPersistentTurn(record, promptText, repo, agyConversationId, model, effort, env, input.relay);
+				void this.#runPersistentTurn(record, promptText, repo, agyConversationId, model, effort, turnEnv, input.relay);
 			} else {
-				void this.#runPerTurn(record, promptText, repo, agyConversationId, model, effort, staged.dir, env, input.relay);
+				void this.#runPerTurn(
+					record,
+					promptText,
+					repo,
+					agyConversationId,
+					model,
+					effort,
+					staged.dir,
+					turnEnv,
+					input.relay,
+				);
 			}
 		});
 
@@ -1458,11 +1475,23 @@ export class AgySessionPort implements SessionPort {
 		this.#sessionActivity.set(sessionId, { state, at: this.#now() });
 	}
 
-	#buildTurnEnv(originKey: string, epoch: number): Record<string, string> | undefined {
+	#buildTurnEnv(originKey: string, epoch: number): AgyTurnEnvironment | undefined {
+		const prefix = "work/task/";
+		let lane: ReturnType<typeof installLaneGuard> | undefined;
+		if (originKey.startsWith(prefix)) {
+			if (!this.#gatewayHome) throw new Error("work session requires gateway home for lane tools");
+			lane = installLaneGuard(this.#gatewayHome, originKey.slice(prefix.length));
+		}
 		if (!this.#gatewayHome) return undefined;
 		const token = sessionPrincipalToken(this.#database, originKey, epoch);
 		this.#onSessionPrincipalDelivered?.();
-		return { [SESSION_PRINCIPAL_ENV]: token };
+		return {
+			env: {
+				...(lane?.env ?? {}),
+				[SESSION_PRINCIPAL_ENV]: token,
+			},
+			unsetEnv: lane?.unsetEnv ?? [],
+		};
 	}
 
 	#buildAgyArgs(input: {
@@ -1555,7 +1584,7 @@ export class AgySessionPort implements SessionPort {
 		model: string | undefined,
 		effort: string | undefined,
 		stagedDir: string | undefined,
-		env: Record<string, string> | undefined,
+		turnEnv: AgyTurnEnvironment | undefined,
 		relay: TailHandle | undefined,
 	): Promise<void> {
 		const args = this.#buildAgyArgs({
@@ -1575,7 +1604,8 @@ export class AgySessionPort implements SessionPort {
 			record.producerToken = producerToken;
 			child = this.#client.spawnTurn(args, {
 				cwd: repo,
-				env: { ...(env ?? {}), [AGY_PRODUCER_TOKEN_ENV]: producerToken },
+				env: { ...(turnEnv?.env ?? {}), [AGY_PRODUCER_TOKEN_ENV]: producerToken },
+				unsetEnv: turnEnv?.unsetEnv,
 			});
 		} catch (error) {
 			record.status = "failed";
@@ -1769,7 +1799,7 @@ export class AgySessionPort implements SessionPort {
 		conversationId: string | undefined,
 		model: string | undefined,
 		effort: string | undefined,
-		env: Record<string, string> | undefined,
+		turnEnv: AgyTurnEnvironment | undefined,
 		relay: TailHandle | undefined,
 	): Promise<void> {
 		const modelKey = `${model ?? ""}:${effort ?? ""}`;
@@ -1791,7 +1821,8 @@ export class AgySessionPort implements SessionPort {
 			try {
 				child = this.#client.spawnTurn(args, {
 					cwd: repo,
-					env: { ...(env ?? {}), [AGY_PRODUCER_TOKEN_ENV]: producerToken },
+					env: { ...(turnEnv?.env ?? {}), [AGY_PRODUCER_TOKEN_ENV]: producerToken },
+					unsetEnv: turnEnv?.unsetEnv,
 				});
 			} catch (error) {
 				record.status = "failed";
