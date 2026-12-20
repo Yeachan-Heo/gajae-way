@@ -3,6 +3,7 @@ import { StoreCore, type StoreOpenOptions } from "./core";
 import { AnswersGroup } from "./groups/answers";
 import { BindingsGroup, type BrokerAuthority } from "./groups/bindings";
 import {
+	HISTORY_RETENTION_MS,
 	InboxGroup,
 	type InboxReconciliationReceipt,
 	inboxReconciliationNoticeId,
@@ -17,7 +18,7 @@ import { WorkQueueGroup } from "./groups/work-queue";
 import { type OwnedTable, TABLE_OWNER } from "./ownership";
 import type { WriteTx } from "./tx";
 
-export const HISTORY_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+export { HISTORY_RETENTION_MS };
 export const CONFIRMED_DELIVERY_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 // Non-latest attempt_updated rows are never read by replay (only latest snapshot per key is used).
 // Superseded rows can be deleted aggressively without affecting recovery.
