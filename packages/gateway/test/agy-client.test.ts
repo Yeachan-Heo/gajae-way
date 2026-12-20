@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	AgyClient,
+	AgyTurnCancelledError,
 	compareSemver,
 	parseAgyServerStatus,
 	parseAgyVersion,
@@ -120,6 +121,56 @@ describe("AgyClient", () => {
 		await queued;
 		expect(spawned).toHaveLength(5);
 		for (const child of spawned) child.resolveExit(0);
+		await client.stop();
+	});
+
+	test("spawnTurn drops a queued launch when its signal aborts", async () => {
+		const spawned: Array<{ resolveExit: (code: number) => void }> = [];
+		const spawn = (() => {
+			let resolveExit!: (code: number) => void;
+			const exited = new Promise<number>((res) => {
+				resolveExit = res;
+			});
+			spawned.push({ resolveExit });
+			return {
+				pid: 7100 + spawned.length,
+				stdout: undefined,
+				stderr: undefined,
+				stdin: undefined,
+				exited,
+				kill() {
+					resolveExit(143);
+				},
+			};
+		}) as unknown as SpawnFn;
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: "/tmp/agy-state-cancel-turn",
+			serverMode: "embedded",
+			maxPoolSize: 4,
+			spawn,
+		});
+		const holders = await Promise.all(
+			Array.from({ length: 4 }, (_, index) => client.spawnTurn(["turn", String(index)])),
+		);
+		expect(spawned).toHaveLength(4);
+
+		const controller = new AbortController();
+		const queued = client.spawnTurn(["turn", "cancelled"], { signal: controller.signal }).then(
+			() => "spawned" as const,
+			(error: unknown) => error,
+		);
+		await Bun.sleep(10);
+		expect(spawned).toHaveLength(4);
+		controller.abort();
+		expect(await queued).toBeInstanceOf(AgyTurnCancelledError);
+
+		// A freed slot must not start the cancelled launch.
+		spawned[0]?.resolveExit(0);
+		await Bun.sleep(10);
+		expect(spawned).toHaveLength(4);
+
+		for (const child of holders) child.kill("SIGTERM");
 		await client.stop();
 	});
 

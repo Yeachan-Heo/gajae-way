@@ -2946,4 +2946,142 @@ describe("AgySessionPort", () => {
 			await rm(home, { recursive: true, force: true });
 		}
 	});
+
+	test("terminateHost cancels a launch queued for a pool slot before reporting the host gone", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-cancel-pending-"));
+		const workspace = join(home, "workspace");
+		const fake = makeSilentAgySpawn();
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+			maxPoolSize: 4,
+			spawn: fake.spawn,
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store = await Store.open(join(home, "gateway.db"), { authority });
+		try {
+			const port = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+			});
+			const holders: string[] = [];
+			for (let index = 0; index < 4; index++) {
+				const binding = await port.bind({ originKey: `slack/dm/HOLD-${index}`, epoch: 1, repo: workspace });
+				holders.push(binding.sessionId);
+				await port.send({
+					sessionId: binding.sessionId,
+					repo: workspace,
+					text: `hold ${index}`,
+					opRef: `gw-hold-${index}`,
+				});
+			}
+			while (fake.invocations.length < 4) await Bun.sleep(1);
+
+			const target = await port.bind({ originKey: "slack/dm/CANCEL-TARGET", epoch: 1, repo: workspace });
+			await port.send({
+				sessionId: target.sessionId,
+				repo: workspace,
+				text: "must never run",
+				opRef: "gw-cancel-1",
+			});
+			expect(await port.turnRunning({ sessionId: target.sessionId, repo: workspace })).toBe(true);
+
+			const outcome = await port.terminateHost({ sessionId: target.sessionId, repo: workspace });
+			expect(outcome.outcome).toBe("already_gone");
+
+			// Releasing a slot must not let the cancelled launch write its prompt.
+			fake.releases[0]?.("holder done");
+			await Bun.sleep(100);
+			expect(
+				fake.invocations.some((invocation) => invocation.stdinLines.some((line) => line.includes("must never run"))),
+			).toBe(false);
+			const deadline = Date.now() + 1_000;
+			let report = await port.status({ sessionId: target.sessionId, repo: workspace, opRef: "gw-cancel-1" });
+			while (report.status.status === "in_flight" && Date.now() < deadline) {
+				await Bun.sleep(5);
+				report = await port.status({ sessionId: target.sessionId, repo: workspace, opRef: "gw-cancel-1" });
+			}
+			expect(report.status.status).toBe("failed");
+			expect(report.status.error?.code).toBe("agy_launch_cancelled");
+
+			for (const sessionId of holders) await port.close({ sessionId, repo: workspace });
+			await client.stop();
+		} finally {
+			store.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("persistent image turns retire the idle resident worker before the per-turn fallback", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-image-fallback-"));
+		const workspace = join(home, "workspace");
+		const invocations: FakeTurnInvocation[] = [];
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+			maxPoolSize: 4,
+			spawn: makeFakeAgySpawn(invocations, () => ({ reply: "ok" })),
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store = await Store.open(join(home, "gateway.db"), { authority });
+		try {
+			const port = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store,
+				client,
+				config: { serverMode: "attached", sandbox: true, transport: "persistent" },
+				authority,
+			});
+			const sessions: string[] = [];
+			for (let index = 0; index < 4; index++) {
+				const binding = await port.bind({ originKey: `slack/dm/IMAGE-${index}`, epoch: 1, repo: workspace });
+				sessions.push(binding.sessionId);
+				const warm = await port.request({
+					sessionId: binding.sessionId,
+					repo: workspace,
+					text: `warm ${index}`,
+					opRef: `gw-image-warm-${index}`,
+					waitTimeoutMs: 10,
+					maxWaitMs: 2_000,
+					pollMs: 5,
+				});
+				expect(warm.status.status.status).toBe("terminal_ok");
+			}
+			// Four resident workers hold every pool slot.
+			expect(invocations).toHaveLength(4);
+
+			const target = sessions[0] as string;
+			const imageTurn = await port.request({
+				sessionId: target,
+				repo: workspace,
+				text: "image turn",
+				opRef: "gw-image-1",
+				images: [{ mimeType: "image/jpeg", data: Buffer.from("fake-jpg").toString("base64") }],
+				waitTimeoutMs: 10,
+				maxWaitMs: 2_000,
+				pollMs: 5,
+			});
+			expect(imageTurn.status.status.status).toBe("terminal_ok");
+			const imageInvocation = invocations.find((invocation) =>
+				invocation.cmd.some((arg) => arg.includes("gw-image-1")),
+			);
+			expect(imageInvocation).toBeDefined();
+			expect(imageInvocation?.stdinLines.some((line) => line.includes("image turn"))).toBe(true);
+
+			for (const sessionId of sessions) await port.close({ sessionId, repo: workspace });
+			await client.stop();
+		} finally {
+			store.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
 });

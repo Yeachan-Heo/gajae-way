@@ -542,6 +542,8 @@ export class AgySessionPort implements SessionPort {
 	readonly #maxPersistedTerminalOperations: number;
 	readonly #persistedTerminalOperationTtlMs: number;
 	readonly #pendingStarts = new Set<string>();
+	/** Cancels accepted launches that are still waiting for a CLI pool slot. */
+	readonly #pendingLaunches = new Map<string, AbortController>();
 	readonly #producerFences = new Map<string, ProducerFence>();
 	readonly #activeTurns = new Map<string, ActiveTurnState>();
 	readonly #tails = new Map<string, Set<AgyTailHandle>>();
@@ -817,6 +819,7 @@ export class AgySessionPort implements SessionPort {
 		rejectExpired();
 
 		const turnEnv = this.#buildTurnEnv(owned.originKey, owned.epoch);
+		const transport = this.#config.transport ?? "per-turn";
 		const inputModel = input.model === undefined ? undefined : await this.#validatedSelection(input.model);
 		const rawSelection = inputModel ?? this.#getSessionModel(input.sessionId);
 		const selection = rawSelection === undefined ? undefined : await this.#validatedSelection(rawSelection);
@@ -827,6 +830,13 @@ export class AgySessionPort implements SessionPort {
 		// Stage inbound images (if any) before invoking beforeWrite so any fs error fails cleanly pre-submission.
 		const staged = await this.#stageImages(input.opRef, input.images);
 		const promptText = composeAgyPrompt(input, staged.paths);
+		if (transport === "persistent" && staged.dir !== undefined) {
+			// Image turns need `--add-dir`, which the resident stream-json worker cannot
+			// take. Retire the idle worker before the per-turn fallback: a resident
+			// worker holds its CLI pool slot for its whole lifetime, so leaving it
+			// resident would queue the fallback behind this session's own worker.
+			await this.#closePersistentWorker(input.sessionId);
+		}
 
 		try {
 			// Recheck after asynchronous staging, immediately before the acceptance/write fence.
@@ -842,7 +852,6 @@ export class AgySessionPort implements SessionPort {
 		const commandId = `agy-cmd-${randomUUID()}`;
 		const turnId = `agy-turn-${randomUUID()}`;
 		const { model, effort } = resolveAgyModelAndEffort(selection, this.#config.effort);
-		const transport = this.#config.transport ?? "per-turn";
 		let producerToken: string = randomUUID();
 		let producerPid: number | undefined;
 		if (transport === "persistent" && staged.dir === undefined) {
@@ -883,12 +892,24 @@ export class AgySessionPort implements SessionPort {
 
 		const agyConversationId = this.#getAgyConversationId(input.sessionId);
 		this.#pendingStarts.add(input.sessionId);
+		const launch = new AbortController();
+		this.#pendingLaunches.set(input.sessionId, launch);
 
 		// Yield one microtask so callers finish recording `turnAccept` and `tail.correlate`
 		// before fast or cached streams emit `agent_start` / `agent_end`.
 		queueMicrotask(() => {
 			if (transport === "persistent" && staged.dir === undefined) {
-				void this.#runPersistentTurn(record, promptText, repo, agyConversationId, model, effort, turnEnv, input.relay);
+				void this.#runPersistentTurn(
+					record,
+					promptText,
+					repo,
+					agyConversationId,
+					model,
+					effort,
+					turnEnv,
+					input.relay,
+					launch,
+				);
 			} else {
 				void this.#runPerTurn(
 					record,
@@ -900,6 +921,7 @@ export class AgySessionPort implements SessionPort {
 					staged.dir,
 					turnEnv,
 					input.relay,
+					launch,
 				);
 			}
 		});
@@ -1273,7 +1295,8 @@ export class AgySessionPort implements SessionPort {
 		await this.#awaitRecovery();
 		await this.#settleProducerFences(input.sessionId);
 		const active = this.#activeTurns.get(input.sessionId);
-		if (active && input.ifIdle) {
+		const starting = this.#pendingStarts.has(input.sessionId);
+		if ((active !== undefined || starting) && input.ifIdle) {
 			throw new GjcCliError("agy session is busy", 1, "", { code: "busy", refused: true });
 		}
 		if (active) {
@@ -1283,6 +1306,7 @@ export class AgySessionPort implements SessionPort {
 				/* already exited */
 			}
 		}
+		this.#pendingLaunches.get(input.sessionId)?.abort();
 		await this.#closePersistentWorker(input.sessionId);
 		const handles = this.#tails.get(input.sessionId);
 		if (handles) {
@@ -1304,6 +1328,10 @@ export class AgySessionPort implements SessionPort {
 		const worker = this.#persistentWorkers.get(input.sessionId);
 		const target = active?.child ?? worker?.child;
 		if (!target) {
+			// A queued launch has no child yet, but it must never submit its prompt after
+			// this reports the host gone. Aborting rejects the pool wait or fences the
+			// post-spawn check in the launch path.
+			this.#pendingLaunches.get(input.sessionId)?.abort();
 			const fence = this.#sessionProducerFence(input.sessionId);
 			if (fence) {
 				const outcome = await this.#settleProducerFence(fence.key, fence);
@@ -1904,6 +1932,65 @@ export class AgySessionPort implements SessionPort {
 		await Promise.all([...bucket].map((handle) => handle.drain()));
 	}
 
+	/** Clears the launch controller only while it still belongs to this launch. */
+	#clearPendingLaunch(sessionId: string, launch: AbortController): void {
+		if (this.#pendingLaunches.get(sessionId) === launch) this.#pendingLaunches.delete(sessionId);
+	}
+
+	/** Finalizes a launch that ended before its prompt was submitted. */
+	#failPendingLaunch(
+		record: AgyOperationRecord,
+		translator: AgyTurnFrameTranslator,
+		conversationId: string | undefined,
+		relay: TailHandle | undefined,
+		code: string,
+		message: string,
+	): void {
+		record.status = "failed";
+		record.terminalAt = this.#now();
+		record.errorCode = code;
+		record.errorMessage = message;
+		for (const frame of translator.push({
+			event: "result",
+			conversationId: conversationId ?? "",
+			status: "ERROR",
+			response: "",
+			error: message,
+			finishedReason: code,
+		})) {
+			this.#emitToTails(record.sessionId, relay, frame);
+		}
+	}
+
+	/**
+	 * Finalizes a pending launch cancelled by host termination or session close:
+	 * resolves the operation without ever writing the prompt, and removes any
+	 * staged image directory.
+	 */
+	async #finishCancelledLaunch(
+		record: AgyOperationRecord,
+		translator: AgyTurnFrameTranslator,
+		conversationId: string | undefined,
+		relay: TailHandle | undefined,
+		launch: AbortController,
+		stagedDir?: string,
+	): Promise<void> {
+		this.#clearPendingLaunch(record.sessionId, launch);
+		this.#pendingStarts.delete(record.sessionId);
+		this.#failPendingLaunch(
+			record,
+			translator,
+			conversationId,
+			relay,
+			"agy_launch_cancelled",
+			"agy host termination cancelled the pending launch",
+		);
+		this.#persistOp(record);
+		if (stagedDir) await rm(stagedDir, { recursive: true, force: true }).catch(() => {});
+		await this.#drainTails(record.sessionId, relay);
+		record.resolveCompletion();
+	}
+
 	async #runPerTurn(
 		record: AgyOperationRecord,
 		promptText: string,
@@ -1914,6 +2001,7 @@ export class AgySessionPort implements SessionPort {
 		stagedDir: string | undefined,
 		turnEnv: AgyTurnEnvironment | undefined,
 		relay: TailHandle | undefined,
+		launch: AbortController,
 	): Promise<void> {
 		const args = this.#buildAgyArgs({
 			conversationId,
@@ -1926,6 +2014,10 @@ export class AgySessionPort implements SessionPort {
 			commandId: record.commandId,
 			turnId: record.turnId,
 		});
+		if (launch.signal.aborted) {
+			await this.#finishCancelledLaunch(record, translator, conversationId, relay, launch, stagedDir);
+			return;
+		}
 		let child: AgySpawnedProcess;
 		try {
 			const producerToken = record.producerToken ?? randomUUID();
@@ -1934,8 +2026,14 @@ export class AgySessionPort implements SessionPort {
 				cwd: repo,
 				env: { ...(turnEnv?.env ?? {}), [AGY_PRODUCER_TOKEN_ENV]: producerToken },
 				unsetEnv: turnEnv?.unsetEnv,
+				signal: launch.signal,
 			});
 		} catch (error) {
+			if (launch.signal.aborted) {
+				await this.#finishCancelledLaunch(record, translator, conversationId, relay, launch, stagedDir);
+				return;
+			}
+			this.#clearPendingLaunch(record.sessionId, launch);
 			this.#pendingStarts.delete(record.sessionId);
 			record.status = "failed";
 			record.terminalAt = this.#now();
@@ -1958,7 +2056,14 @@ export class AgySessionPort implements SessionPort {
 			return;
 		}
 
+		if (launch.signal.aborted) {
+			await this.#terminatePerTurnChild(child);
+			await this.#finishCancelledLaunch(record, translator, conversationId, relay, launch, stagedDir);
+			return;
+		}
+
 		this.#pendingStarts.delete(record.sessionId);
+		this.#clearPendingLaunch(record.sessionId, launch);
 		record.pid = child.pid;
 		this.#persistOp(record);
 		const active: ActiveTurnState = {
@@ -2089,6 +2194,7 @@ export class AgySessionPort implements SessionPort {
 			await this.#terminatePerTurnChild(child);
 		} finally {
 			this.#pendingStarts.delete(record.sessionId);
+			this.#clearPendingLaunch(record.sessionId, launch);
 			if (this.#activeTurns.get(record.sessionId) === active) {
 				this.#activeTurns.delete(record.sessionId);
 			}
@@ -2132,6 +2238,7 @@ export class AgySessionPort implements SessionPort {
 		effort: string | undefined,
 		turnEnv: AgyTurnEnvironment | undefined,
 		relay: TailHandle | undefined,
+		launch: AbortController,
 	): Promise<void> {
 		const modelKey = `${model ?? ""}:${effort ?? ""}`;
 		const translator = new AgyTurnFrameTranslator({
@@ -2139,10 +2246,18 @@ export class AgySessionPort implements SessionPort {
 			commandId: record.commandId,
 			turnId: record.turnId,
 		});
+		if (launch.signal.aborted) {
+			await this.#finishCancelledLaunch(record, translator, conversationId, relay, launch);
+			return;
+		}
 		let worker = this.#persistentWorkers.get(record.sessionId);
 		if (worker && (worker.closed || worker.modelKey !== modelKey)) {
 			await this.#closePersistentWorker(record.sessionId);
 			worker = undefined;
+		}
+		if (!worker && launch.signal.aborted) {
+			await this.#finishCancelledLaunch(record, translator, conversationId, relay, launch);
+			return;
 		}
 		if (!worker) {
 			const args = this.#buildAgyArgs({ conversationId, model, effort });
@@ -2154,8 +2269,14 @@ export class AgySessionPort implements SessionPort {
 					cwd: repo,
 					env: { ...(turnEnv?.env ?? {}), [AGY_PRODUCER_TOKEN_ENV]: producerToken },
 					unsetEnv: turnEnv?.unsetEnv,
+					signal: launch.signal,
 				});
 			} catch (error) {
+				if (launch.signal.aborted) {
+					await this.#finishCancelledLaunch(record, translator, conversationId, relay, launch);
+					return;
+				}
+				this.#clearPendingLaunch(record.sessionId, launch);
 				this.#pendingStarts.delete(record.sessionId);
 				record.status = "failed";
 				record.terminalAt = this.#now();
@@ -2175,6 +2296,11 @@ export class AgySessionPort implements SessionPort {
 				this.#persistOp(record);
 				await this.#drainTails(record.sessionId, relay);
 				record.resolveCompletion();
+				return;
+			}
+			if (launch.signal.aborted) {
+				await this.#terminatePerTurnChild(child);
+				await this.#finishCancelledLaunch(record, translator, conversationId, relay, launch);
 				return;
 			}
 			worker = {
@@ -2201,6 +2327,7 @@ export class AgySessionPort implements SessionPort {
 		};
 		record.lastActivityAt = active.lastActivityAt;
 		this.#pendingStarts.delete(record.sessionId);
+		this.#clearPendingLaunch(record.sessionId, launch);
 		this.#activeTurns.set(record.sessionId, active);
 		this.#touchActivity(record.sessionId, "running");
 
@@ -2252,6 +2379,7 @@ export class AgySessionPort implements SessionPort {
 			await this.#terminatePersistentWorker(worker);
 		} finally {
 			this.#pendingStarts.delete(record.sessionId);
+			this.#clearPendingLaunch(record.sessionId, launch);
 			if (worker.recycleAfterTurn && !worker.closed) {
 				if (worker.activeTurn?.op === record) worker.activeTurn = undefined;
 				await this.#closePersistentWorker(record.sessionId);

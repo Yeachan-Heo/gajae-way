@@ -35,6 +35,14 @@ export interface AgyServerStatus {
 	readonly raw: string;
 }
 
+/** Raised when a caller cancels a queued turn launch before it spawns. */
+export class AgyTurnCancelledError extends Error {
+	constructor() {
+		super("agy turn launch cancelled");
+		this.name = "AgyTurnCancelledError";
+	}
+}
+
 export interface AgyClientOptions {
 	readonly executable: string;
 	/** Canonical state directory anchoring SQLite broker authority (`<home>/broker/agy`). */
@@ -579,14 +587,20 @@ export class AgyClient implements RuntimeBrokerClient {
 			readonly unsetEnv?: readonly string[];
 			readonly priority?: "interactive" | "background";
 			readonly queueTimeoutMs?: number;
+			/** Cancels the launch while it waits for a pool slot; never aborts a running turn. */
+			readonly signal?: AbortSignal;
 		} = {},
 	): Promise<AgySpawnedProcess> {
 		const priority = options.priority ?? "interactive";
 		const queueTimeoutMs = options.queueTimeoutMs ?? DEFAULT_TURN_QUEUE_TIMEOUT_MS;
-		await this.#acquireSlot(priority, queueTimeoutMs, "turn");
+		await this.#acquireSlot(priority, queueTimeoutMs, "turn", options.signal);
 		if (this.#stopped) {
 			this.#releaseSlot();
 			throw new GjcCliUnavailableError("agy client stopped", "turn");
+		}
+		if (options.signal?.aborted) {
+			this.#releaseSlot();
+			throw new AgyTurnCancelledError();
 		}
 		let child: AgySpawnedProcess;
 		try {
@@ -620,10 +634,12 @@ export class AgyClient implements RuntimeBrokerClient {
 		priority: "interactive" | "background",
 		queueTimeoutMs: number,
 		subcommand: string,
+		signal?: AbortSignal,
 	): Promise<void> {
 		if (this.#stopped) {
 			throw new GjcCliUnavailableError("agy client stopped", subcommand);
 		}
+		if (signal?.aborted) throw new AgyTurnCancelledError();
 		if (this.#inflight < this.#maxPoolSize) {
 			this.#inflight += 1;
 			return;
@@ -631,25 +647,37 @@ export class AgyClient implements RuntimeBrokerClient {
 		const startedAt = Date.now();
 		await new Promise<void>((resolveWait, rejectWait) => {
 			let settled = false;
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			const cleanup = (): void => {
+				if (timer !== undefined) clearTimeout(timer);
+				signal?.removeEventListener("abort", onAbort);
+			};
+			const settle = (): boolean => {
+				if (settled) return false;
+				settled = true;
+				cleanup();
+				return true;
+			};
+			const onAbort = (): void => {
+				if (!settle()) return;
+				const idx = this.#queue.indexOf(entry);
+				if (idx >= 0) this.#queue.splice(idx, 1);
+				rejectWait(new AgyTurnCancelledError());
+			};
 			const entry = {
 				priority,
 				resolve: () => {
-					if (settled) return;
-					settled = true;
-					clearTimeout(timer);
+					if (!settle()) return;
 					this.#inflight += 1;
 					resolveWait();
 				},
 				reject: (error: Error) => {
-					if (settled) return;
-					settled = true;
-					clearTimeout(timer);
+					if (!settle()) return;
 					rejectWait(error);
 				},
 			};
-			const timer = setTimeout(() => {
-				if (settled) return;
-				settled = true;
+			timer = setTimeout(() => {
+				if (!settle()) return;
 				const idx = this.#queue.indexOf(entry);
 				if (idx >= 0) this.#queue.splice(idx, 1);
 				rejectWait(
@@ -664,6 +692,7 @@ export class AgyClient implements RuntimeBrokerClient {
 					),
 				);
 			}, queueTimeoutMs);
+			signal?.addEventListener("abort", onAbort, { once: true });
 			if (priority === "interactive") {
 				const firstBg = this.#queue.findIndex((item) => item.priority === "background");
 				if (firstBg >= 0) this.#queue.splice(firstBg, 0, entry);
