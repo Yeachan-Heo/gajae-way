@@ -3138,6 +3138,54 @@ test("restart finalization completes a clean submodule reclaim after Git removed
 	}
 });
 
+test("deletion-phase recovery completes when partial quarantine cleanup removed a submodule .git pointer", async () => {
+	const f = await fixture();
+	try {
+		const name = "post-unregister-submodule-partial-delete";
+		const paths = await managedWorktree(f, name);
+		const subPath = await addInitializedSubmodule(f, paths, name);
+		persistJob(f.database, name, paths, "done", NOW - 2 * DAY);
+		await crashReclaimAfterWorktreeRemove(f, paths, name);
+		const quarantinePath = quarantinePathFor(paths.worktreePath);
+		expect(subPath).toBe(join(paths.worktreePath, "mods", "sub"));
+		expect(existsSync(join(quarantinePath, "mods", "sub", ".git"))).toBe(true);
+		expect(existsSync(reclaimAdminProofPathFor(paths.worktreePath))).toBe(true);
+		await rm(join(quarantinePath, "mods", "sub", ".git"));
+		rewriteSavedJobJson(f.database, name, (raw) => {
+			raw.reclaimDeletingAt = new Date(NOW).toISOString();
+		});
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(1);
+		expect(existsSync(quarantinePath)).toBe(false);
+		expect(savedJob(f.database, name).reclaimedAt).toBe(new Date(NOW).toISOString());
+		expect(existsSync(reclaimAdminProofPathFor(paths.worktreePath))).toBe(false);
+	} finally {
+		await f.close();
+	}
+});
+
+test("deletion-phase recovery rejects a missing submodule .git pointer without proof metadata", async () => {
+	const f = await fixture();
+	try {
+		const name = "post-unregister-submodule-partial-delete-no-proof";
+		const paths = await managedWorktree(f, name);
+		await addInitializedSubmodule(f, paths, name);
+		persistJob(f.database, name, paths, "done", NOW - 2 * DAY);
+		await crashReclaimAfterWorktreeRemove(f, paths, name);
+		const quarantinePath = quarantinePathFor(paths.worktreePath);
+		await rm(join(quarantinePath, "mods", "sub", ".git"));
+		await rm(reclaimAdminProofPathFor(paths.worktreePath), { recursive: true, force: true });
+		rewriteSavedJobJson(f.database, name, (raw) => {
+			raw.reclaimDeletingAt = new Date(NOW).toISOString();
+		});
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		expect(existsSync(quarantinePath)).toBe(true);
+		expect(savedJob(f.database, name).reclaimedAt).toBeUndefined();
+		expect(f.logs).toContain(`lane_reclaim_skipped name=${name} reason=dirty`);
+	} finally {
+		await f.close();
+	}
+});
+
 test("post-unregister submodule recovery still rejects tampered quarantined bytes", async () => {
 	const f = await fixture();
 	try {

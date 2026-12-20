@@ -913,7 +913,12 @@ export class LaneGovernor {
 										{
 											currentRoot: quarantinePath,
 											originalRoot: worktreePath,
-											...(proof.proof === undefined ? {} : { adminRemap: proof.proof.adminRemap }),
+											...(proof.proof === undefined
+												? {}
+												: {
+														adminRemap: proof.proof.adminRemap,
+														proofSubmodules: proof.proof.proofSubmodules,
+													}),
 										},
 									);
 									if (bytes.status === "error") {
@@ -986,7 +991,7 @@ export class LaneGovernor {
 										this.#log(`lane_reclaim_skipped name=${name} reason=git_config_unreadable`, "warn");
 										return skipped;
 									}
-									const proof = await prepareReclaimAdminProof(repositoryPath, worktreePath);
+									const proof = await prepareReclaimAdminProof(repositoryPath, worktreePath, quarantinePath);
 									if (!proof.ok) {
 										this.#log(
 											`lane_reclaim_failed name=${name} reason=reclaim_admin_proof_failed detail=${sanitizeDiagnostic(proof.reason)}`,
@@ -1368,7 +1373,7 @@ export class LaneGovernor {
 							}
 							await removeFenceJournal(fenceJournalPath);
 							fenceCleared = true;
-							const proof = await prepareReclaimAdminProof(repositoryPath, worktreePath);
+							const proof = await prepareReclaimAdminProof(repositoryPath, worktreePath, quarantinePath);
 							if (!proof.ok) {
 								this.#log(
 									`lane_reclaim_failed name=${name} reason=reclaim_admin_proof_failed detail=${sanitizeDiagnostic(proof.reason)}`,
@@ -2921,7 +2926,7 @@ function reclaimQuarantinePath(worktreePath: string): string {
 }
 
 const RECLAIM_ADMIN_PROOF_MANIFEST = "reclaim-admin.json";
-const RECLAIM_ADMIN_PROOF_VERSION = 1;
+const RECLAIM_ADMIN_PROOF_VERSION = 2;
 
 function reclaimAdminProofPath(worktreePath: string): string {
 	return join(dirname(worktreePath), `.${basename(worktreePath)}.reclaim-admin`);
@@ -2960,12 +2965,15 @@ async function copyReclaimProofTree(source: string, destination: string): Promis
  * Copies the linked worktree's submodule Git directories outside the worktree
  * registration before `git worktree remove` deletes them, so crash recovery can
  * still verify quarantined submodule bytes against the persisted superproject
- * HEAD. Returns ok without a proof when the worktree has no initialized
- * submodules.
+ * HEAD. The manifest records each initialized submodule's checkout-relative
+ * path and snapshot location so recovery can also verify a submodule whose
+ * `.git` pointer was partially deleted. Returns ok without a proof when the
+ * worktree has no initialized submodules.
  */
 async function prepareReclaimAdminProof(
 	repositoryPath: string,
 	worktreePath: string,
+	checkoutPath: string,
 ): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
 	const admin = await registeredWorktreeAdmin(repositoryPath, worktreePath);
 	if (!admin.ok) return { ok: false, reason: admin.reason };
@@ -2992,6 +3000,29 @@ async function prepareReclaimAdminProof(
 		return { ok: false, reason: `cannot read submodule metadata: ${sanitizeDiagnostic(diagnostic(error))}` };
 	}
 	if (entries.length === 0) return { ok: true };
+	const adminDir = canonicalPathIncludingMissing(admin.dir);
+	const checkoutRoot: CheckoutRoot = {
+		label: "",
+		workTree: checkoutPath,
+		originalWorkTree: worktreePath,
+		gitDir: admin.dir,
+		ownedRoots: [checkoutPath, repositoryPath],
+	};
+	const tree = await collectCheckoutTree(checkoutRoot);
+	if (!tree.ok) return { ok: false, reason: `cannot map submodule metadata: ${tree.reason}` };
+	const submodules: Record<string, string> = {};
+	for (const node of tree.nodes.slice(1)) {
+		const relPath = node.root.relativePath;
+		const gitDir = node.root.gitDir;
+		if (relPath === undefined || gitDir === undefined) continue;
+		const canonicalGitDir = canonicalPathIncludingMissing(gitDir);
+		if (canonicalGitDir === adminDir || !pathWithin(canonicalGitDir, adminDir)) continue;
+		const rel = relative(adminDir, canonicalGitDir);
+		const segments = rel.split(sep);
+		if (segments.length === 0 || segments.some((segment) => !segment || segment === "." || segment === ".."))
+			return { ok: false, reason: `submodule ${relPath} metadata path is invalid` };
+		submodules[relPath] = segments.join("/");
+	}
 	const proofPath = reclaimAdminProofPath(worktreePath);
 	const tempPath = reclaimAdminProofTempPath(worktreePath);
 	try {
@@ -3004,7 +3035,8 @@ async function prepareReclaimAdminProof(
 			join(tempPath, RECLAIM_ADMIN_PROOF_MANIFEST),
 			JSON.stringify({
 				version: RECLAIM_ADMIN_PROOF_VERSION,
-				adminDir: canonicalPathIncludingMissing(admin.dir),
+				adminDir,
+				submodules,
 			}),
 			{ mode: 0o600 },
 		);
@@ -3018,6 +3050,7 @@ async function prepareReclaimAdminProof(
 
 type ReclaimAdminProof = {
 	readonly adminRemap: { readonly from: string; readonly to: string };
+	readonly proofSubmodules: ReadonlyMap<string, string>;
 };
 
 async function readReclaimAdminProof(
@@ -3070,7 +3103,46 @@ async function readReclaimAdminProof(
 	} catch (error) {
 		return { ok: false, reason: `cannot resolve reclaim proof: ${sanitizeDiagnostic(diagnostic(error))}` };
 	}
-	return { ok: true, proof: { adminRemap: { from: adminDir, to: canonicalProof } } };
+	const proofSubmodules = new Map<string, string>();
+	const manifestSubmodules = manifest.submodules;
+	if (typeof manifestSubmodules !== "object" || manifestSubmodules === null || Array.isArray(manifestSubmodules))
+		return { ok: false, reason: "reclaim proof manifest is invalid" };
+	for (const [relPath, snapshotPath] of Object.entries(manifestSubmodules as Record<string, unknown>)) {
+		const keySegments = proofRelativeSegments(relPath);
+		if (keySegments === undefined || typeof snapshotPath !== "string")
+			return { ok: false, reason: "reclaim proof manifest is invalid" };
+		const segments = proofRelativeSegments(snapshotPath);
+		if (segments === undefined || segments[0] !== "modules" || segments.length < 2)
+			return { ok: false, reason: "reclaim proof manifest is invalid" };
+		const target = resolve(canonicalProof, ...segments);
+		if (target === canonicalProof || !pathWithin(target, canonicalProof))
+			return { ok: false, reason: "reclaim proof manifest is invalid" };
+		let resolvedTarget: string;
+		try {
+			const targetStat = await lstat(target);
+			if (!targetStat.isDirectory() || targetStat.isSymbolicLink())
+				return { ok: false, reason: "reclaim proof manifest is invalid" };
+			resolvedTarget = realpathSync(target);
+			const resolvedStat = lstatSync(resolvedTarget);
+			if (!resolvedStat.isDirectory() || resolvedStat.isSymbolicLink())
+				return { ok: false, reason: "reclaim proof manifest is invalid" };
+		} catch {
+			return { ok: false, reason: "reclaim proof manifest is invalid" };
+		}
+		if (!pathWithin(resolvedTarget, canonicalProof)) return { ok: false, reason: "reclaim proof manifest is invalid" };
+		proofSubmodules.set(keySegments.join("/"), resolvedTarget);
+	}
+	return {
+		ok: true,
+		proof: { adminRemap: { from: adminDir, to: canonicalProof }, proofSubmodules },
+	};
+}
+
+function proofRelativeSegments(value: string): string[] | undefined {
+	if (!value || value.startsWith("/") || value.includes("\\")) return undefined;
+	const segments = value.split("/");
+	if (segments.some((segment) => !segment || segment === "." || segment === "..")) return undefined;
+	return segments;
 }
 
 const RECLAIM_FENCE_DIRECTORY = "reclaim-fences";
@@ -3688,6 +3760,7 @@ type CheckoutRelocation = {
 	readonly currentRoot: string;
 	readonly originalRoot: string;
 	readonly adminRemap?: { readonly from: string; readonly to: string };
+	readonly proofSubmodules?: ReadonlyMap<string, string>;
 };
 
 function relocatedOriginalPath(path: string, relocation: CheckoutRelocation | undefined): string | undefined {
@@ -3698,10 +3771,37 @@ function relocatedOriginalPath(path: string, relocation: CheckoutRelocation | un
 	return join(resolve(relocation.originalRoot), rel);
 }
 
-function fallbackCheckoutGitDir(root: string, relocation: CheckoutRelocation | undefined): string | undefined {
+function proofCheckoutGitDir(root: string, relocation: CheckoutRelocation | undefined): string | undefined {
+	if (relocation === undefined) return undefined;
+	const proofSubmodules = relocation.proofSubmodules;
+	const proofRoot = relocation.adminRemap?.to;
+	if (proofSubmodules === undefined || proofRoot === undefined) return undefined;
+	const rel = relative(resolve(relocation.currentRoot), resolve(root));
+	if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return undefined;
+	const target = proofSubmodules.get(rel.split(sep).join("/"));
+	if (target === undefined) return undefined;
 	try {
-		const dotGit = join(root, ".git");
-		const stat = lstatSync(dotGit);
+		const resolved = realpathSync(target);
+		const stat = lstatSync(resolved);
+		if (!stat.isDirectory() || stat.isSymbolicLink()) return undefined;
+		if (!pathWithin(resolved, canonicalPathIncludingMissing(proofRoot))) return undefined;
+		return resolved;
+	} catch {
+		return undefined;
+	}
+}
+
+function fallbackCheckoutGitDir(root: string, relocation: CheckoutRelocation | undefined): string | undefined {
+	const dotGit = join(root, ".git");
+	let stat: ReturnType<typeof lstatSync>;
+	try {
+		stat = lstatSync(dotGit);
+	} catch (error) {
+		// Recursive quarantine deletion may remove a submodule's `.git` pointer
+		// before the gateway exits; only then rely on the persisted proof map.
+		return isMissingPath(error) ? proofCheckoutGitDir(root, relocation) : undefined;
+	}
+	try {
 		if (stat.isDirectory() && !stat.isSymbolicLink()) return realpathSync(dotGit);
 		if (!stat.isFile() || stat.isSymbolicLink()) return undefined;
 		const raw = readFileSync(dotGit, "utf8");
