@@ -1,5 +1,5 @@
 import { constants, type Stats } from "node:fs";
-import { access, lstat, readFile, realpath } from "node:fs/promises";
+import { access, lstat, mkdir, readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { acquireLease, homeLayout, type Lease, LeaseHeldError } from "@gajae-gateway/home";
@@ -13,6 +13,13 @@ import {
 import { assertAgentDirectory, BrokerAgentError, recoverProvision } from "./broker-agent/provision";
 import { watchBrokerLiveness } from "./broker-watchdog";
 import type { GatewayConfig } from "./config";
+import {
+	compareSemver,
+	MIN_AGY_VERSION,
+	parseAgyServerStatus,
+	parseAgyVersion,
+	resolveAgyExecutable,
+} from "./orchestrator/agy-client";
 import { GJC_ATTACH_ONLY_ENV, readPinnedGjcVersion } from "./orchestrator/broker";
 
 const BROKER_ENV_FILE = "broker.env";
@@ -31,6 +38,9 @@ export async function runBrokerHost(config: GatewayConfig): Promise<number> {
 		return 1;
 	}
 	try {
+		if (config.engine === "agy") {
+			return await runAgyBrokerHost(config);
+		}
 		const layout = homeLayout(config.home);
 		const agentDir = resolve(config.gjc.agentDir);
 		await assertAgentDirectory(agentDir);
@@ -158,6 +168,86 @@ async function readBrokerEnvironment(path: string): Promise<Record<string, strin
 	return result;
 }
 
+async function runAgyBrokerHost(config: GatewayConfig): Promise<number> {
+	const agyConfig = config.agy ?? { stateDir: homeLayout(config.home).agyStateDir };
+	const stateDir = resolve(agyConfig.stateDir);
+	await mkdir(stateDir, { recursive: true, mode: 0o700 });
+	const exe = resolveAgyExecutable(agyConfig.executable);
+	await access(exe, constants.X_OK);
+	const env: NodeJS.ProcessEnv = {
+		...process.env,
+		HOME: process.env.HOME ?? homedir(),
+		PATH: process.env.PATH ?? "",
+		LANG: process.env.LANG ?? "C",
+		GAJAEWAY_HOME: resolve(config.home),
+	};
+	const version = await versionOf(exe, env, config.home);
+	if (!version || compareSemver(version, MIN_AGY_VERSION) < 0) {
+		throw new Error(`broker_host_agy_version_mismatch running=${version ?? "unknown"} required>=${MIN_AGY_VERSION}`);
+	}
+	const addDirArgs: string[] = [];
+	const memoryDir = join(resolve(config.home), "memory");
+	await mkdir(memoryDir, { recursive: true, mode: 0o700 });
+	addDirArgs.push("--add-dir", memoryDir);
+	for (const dir of agyConfig.addDirs ?? []) {
+		addDirArgs.push("--add-dir", dir);
+	}
+	const agyArgs = [exe, ...addDirArgs, "server", "run"];
+	return await runForegroundBroker(
+		exe,
+		stateDir,
+		env,
+		config.home,
+		{
+			watchdog: (childPid, signal) => watchAgyServerLiveness(exe, env, config.home, childPid, signal),
+		},
+		agyArgs,
+	);
+}
+
+async function watchAgyServerLiveness(
+	exe: string,
+	env: NodeJS.ProcessEnv,
+	cwd: string,
+	childPid: number,
+	signal: AbortSignal,
+): Promise<string | undefined> {
+	const startupGraceMs = 30_000;
+	const intervalMs = 10_000;
+	const maxConsecutiveFailures = 3;
+	const startedAt = Date.now();
+	let failures = 0;
+
+	while (!signal.aborted) {
+		await Bun.sleep(intervalMs);
+		if (signal.aborted) return undefined;
+		if (Date.now() - startedAt < startupGraceMs) continue;
+		try {
+			const child = Bun.spawn([exe, "server", "status"], { cwd, env, stdout: "pipe", stderr: "pipe" });
+			const [exitCode, stdout, stderr] = await Promise.all([
+				child.exited,
+				new Response(child.stdout).text(),
+				new Response(child.stderr).text(),
+			]);
+			const status = parseAgyServerStatus(exitCode, stdout, stderr);
+			if (status.active) {
+				failures = 0;
+				continue;
+			}
+			failures += 1;
+			if (failures >= maxConsecutiveFailures) {
+				return `agy_server_inactive pid=${childPid} consecutive=${failures}`;
+			}
+		} catch (error) {
+			failures += 1;
+			if (failures >= maxConsecutiveFailures) {
+				return `agy_server_probe_error pid=${childPid} detail=${error instanceof Error ? error.message : String(error)}`;
+			}
+		}
+	}
+	return undefined;
+}
+
 async function versionOf(exe: string, env: NodeJS.ProcessEnv, cwd: string): Promise<string | undefined> {
 	const child = Bun.spawn([exe, "--version"], { cwd, env, stdout: "pipe", stderr: "pipe" });
 	const [exitCode, stdout, stderr] = await Promise.all([
@@ -166,7 +256,7 @@ async function versionOf(exe: string, env: NodeJS.ProcessEnv, cwd: string): Prom
 		new Response(child.stderr).text(),
 	]);
 	if (exitCode !== 0) return undefined;
-	return (stdout || stderr).match(/\b(\d+\.\d+\.\d+)\b/)?.[1];
+	return parseAgyVersion(stdout || stderr);
 }
 
 /** How long the broker process group gets to stop on SIGTERM before the host escalates to SIGKILL. Under TimeoutStopSec=30s. */

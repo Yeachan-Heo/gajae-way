@@ -78,6 +78,7 @@ import {
 	type InstallServicesOptions,
 	installPinnedGjcForServices,
 	installServices,
+	readServiceEngineConfig,
 	type ServicePlatform,
 	servicePinManifest,
 	serviceUsage,
@@ -1930,12 +1931,18 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 			}
 			case "services": {
 				const service = parseServicesArgs(parsed.rest);
-				const gjcVersion = await installPinnedGjcForServices({
-					home: gatewayHome(),
-					manifestPath: servicePinManifest(service.binDir),
-					...(options.services?.gjcInstallRunner === undefined ? {} : { runner: options.services.gjcInstallRunner }),
-				});
-				console.log(`installed pinned gjc ${gjcVersion}`);
+				const home = gatewayHome();
+				const engineConfig = await readServiceEngineConfig(home);
+				if (engineConfig.engine === "agy") {
+					console.log("configured engine is agy; skipping pinned gjc install");
+				} else {
+					const gjcVersion = await installPinnedGjcForServices({
+						home,
+						manifestPath: servicePinManifest(service.binDir),
+						...(options.services?.gjcInstallRunner === undefined ? {} : { runner: options.services.gjcInstallRunner }),
+					});
+					console.log(`installed pinned gjc ${gjcVersion}`);
+				}
 				const written = await installServices({
 					binDir: service.binDir,
 					...(service.launchAgentsDir === undefined ? {} : { launchAgentsDir: service.launchAgentsDir }),

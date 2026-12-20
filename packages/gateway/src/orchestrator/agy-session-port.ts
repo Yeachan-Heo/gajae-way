@@ -1,0 +1,1495 @@
+import { randomUUID } from "node:crypto";
+import { mkdir, rm, writeFile } from "node:fs/promises";
+import { isAbsolute, join, resolve } from "node:path";
+import { homeLayout } from "@gajae-gateway/home";
+import type { PromptImage } from "@gajae-gateway/protocol";
+import {
+	assertValidOpRef,
+	type BrokerSession,
+	GjcCliError,
+	isTerminalStatus,
+	type LastAssistantResult,
+	type PromptStatusBody,
+	type SendReceipt,
+	type StatusReport,
+} from "@gajae-gateway/subsession";
+import type { AgyEngineConfig, GjcModelSelection, GjcServiceTier } from "../config";
+import type { Store } from "../store";
+import type { BrokerAuthority } from "../store/groups/bindings";
+import type { AgyClient, AgySpawnedProcess } from "./agy-client";
+import {
+	AgyTurnFrameTranslator,
+	encodeAgyUserInputFrame,
+	parseAgyStreamLine,
+	resolveAgyModelAndEffort,
+} from "./agy-stream";
+import { sanitizeDiagnostic } from "./rebind";
+import {
+	isSilentReply,
+	type RunningHostJob,
+	type SessionBindInput,
+	type SessionBinding,
+	type SessionCompactionInput,
+	type SessionCompactionResult,
+	type SessionContextUsage,
+	type SessionLiveness,
+	type SessionPort,
+	type SessionRequestInput,
+	type SessionRequestResult,
+	SessionRequestTimeoutError,
+	type SessionSendInput,
+	type SessionSteerInput,
+	SessionTerminalError,
+	type TerminateHostOutcome,
+	type WorkerOutputInput,
+	type WorkerOutputResult,
+} from "./session-port";
+import { SESSION_PRINCIPAL_ENV, sessionPrincipalToken } from "./session-principal";
+import type {
+	RelayRequestOptions,
+	RelayResponse,
+	TailAttachInput,
+	TailFrame,
+	TailHandle,
+	TurnCorrelation,
+} from "./tail-runner";
+
+export interface AgySessionPortOptions {
+	readonly gatewayHome?: string;
+	readonly workspace: string;
+	readonly database: Store;
+	readonly client: AgyClient;
+	readonly config: AgyEngineConfig;
+	readonly authority: BrokerAuthority;
+	readonly stallTimeoutMs?: number;
+	readonly now?: () => number;
+	readonly sleep?: (ms: number) => Promise<void>;
+	readonly onSessionPrincipalDelivered?: () => void;
+}
+
+interface AgyOperationRecord {
+	readonly sessionId: string;
+	readonly repo: string;
+	readonly opRef: string;
+	readonly commandId: string;
+	readonly turnId: string;
+	readonly acceptedAt: number;
+	readonly startedAt: number;
+	status: "accepted" | "in_flight" | "terminal_ok" | "failed";
+	terminalAt?: number;
+	replyText?: string;
+	stopReason?: string;
+	errorCode?: string;
+	errorMessage?: string;
+	contextUsage?: SessionContextUsage;
+	readonly completion: Promise<void>;
+	resolveCompletion: () => void;
+}
+
+interface PersistedAgyOperation {
+	readonly status: "terminal_ok" | "failed";
+	readonly commandId: string;
+	readonly turnId: string;
+	readonly acceptedAt: number;
+	readonly startedAt: number;
+	readonly terminalAt: number;
+	readonly replyText?: string;
+	readonly stopReason?: string;
+	readonly errorCode?: string;
+	readonly errorMessage?: string;
+}
+
+interface ActiveTurnState {
+	readonly opRef: string;
+	readonly child: AgySpawnedProcess;
+	readonly startedAt: number;
+	lastActivityAt: number;
+}
+
+interface PersistentWorker {
+	readonly sessionId: string;
+	readonly repo: string;
+	readonly child: AgySpawnedProcess;
+	readonly modelKey: string;
+	activeTurn?: {
+		readonly op: AgyOperationRecord;
+		readonly translator: AgyTurnFrameTranslator;
+		readonly resolveTurn: () => void;
+		lastActivityAt: number;
+		sawResult: boolean;
+		lastText: string;
+	};
+	closed: boolean;
+}
+
+const DEFAULT_STALL_TIMEOUT_MS = 120_000;
+const DEFAULT_REQUEST_WAIT_MS = 30 * 60_000;
+const DEFAULT_BUSY_WAIT_MS = 10 * 60_000;
+const BUSY_POLL_MS = 250;
+
+function agyConversationMetaKey(sessionId: string): string {
+	return `agy_conv:${sessionId}`;
+}
+
+function agyModelMetaKey(sessionId: string): string {
+	return `agy_model:${sessionId}`;
+}
+
+function agyOperationMetaKey(sessionId: string, opRef: string): string {
+	return `agy_op:${sessionId}:${opRef}`;
+}
+
+function imageExtension(mediaType: string): string {
+	const normalized = mediaType.toLowerCase();
+	if (normalized.includes("png")) return "png";
+	if (normalized.includes("webp")) return "webp";
+	if (normalized.includes("gif")) return "gif";
+	return "jpg";
+}
+
+function composeAgyPrompt(input: SessionSendInput, stagedImagePaths: readonly string[]): string {
+	const parts: string[] = [];
+	const preamble = input.systemPreamble?.trim();
+	if (preamble) {
+		parts.push(preamble);
+		parts.push("---");
+	}
+	parts.push(input.text);
+	if (stagedImagePaths.length > 0) {
+		parts.push(
+			[
+				"[Attached inbound images saved locally for this turn; inspect with your file/image reading tool if relevant:]",
+				...stagedImagePaths.map((p) => `- ${p}`),
+			].join("\n"),
+		);
+	}
+	return parts.join("\n\n");
+}
+
+function normalizeStatusReport(record: AgyOperationRecord | PersistedAgyOperation, opRef: string): StatusReport {
+	const terminal = record.status === "terminal_ok" || record.status === "failed";
+	const body: PromptStatusBody = {
+		status: record.status,
+		commandId: record.commandId,
+		turnId: record.turnId,
+		clientRef: opRef,
+		acceptedAt: record.acceptedAt,
+		startedAt: record.startedAt,
+		...(record.terminalAt === undefined ? {} : { terminalAt: record.terminalAt }),
+		receiptState:
+			record.status === "terminal_ok"
+				? record.replyText !== undefined
+					? "present"
+					: "missing"
+				: record.status === "failed"
+					? "absent"
+					: "absent",
+		...(record.status === "terminal_ok"
+			? { outcome: { reason: record.stopReason ?? "end_turn" } }
+			: record.status === "failed"
+				? {
+						error: {
+							code: record.errorCode ?? "agy_turn_failed",
+							message: record.errorMessage ?? "agy turn failed",
+						},
+						outcome: {
+							kind: "error",
+							reason: record.errorCode ?? "agy_turn_failed",
+							code: record.errorCode ?? "agy_turn_failed",
+							message: record.errorMessage ?? "agy turn failed",
+						},
+					}
+				: {}),
+	};
+	return {
+		operationRef: opRef,
+		status: body,
+		summaryCompleted: terminal,
+	};
+}
+
+class AgyTailHandle implements TailHandle {
+	readonly sessionId: string;
+	readonly brokerGeneration: number;
+	readonly ready: Promise<void> = Promise.resolve();
+	readonly #input: TailAttachInput;
+	readonly #onClose: (handle: AgyTailHandle) => void;
+	readonly #now: () => number;
+	#closed = false;
+	#observing = false;
+	#turnRunning = false;
+	#activeOpRef: string | undefined;
+	#lastActivityAt: number;
+	#stalledReported = false;
+	#deliveryChain: Promise<void> = Promise.resolve();
+
+	constructor(input: TailAttachInput, now: () => number, onClose: (handle: AgyTailHandle) => void) {
+		this.sessionId = input.sessionId;
+		this.brokerGeneration = input.brokerGeneration;
+		this.#input = input;
+		this.#now = now;
+		this.#onClose = onClose;
+		this.#lastActivityAt = now();
+	}
+
+	get connectionEpoch(): number | undefined {
+		return this.#closed ? undefined : 1;
+	}
+
+	get isClosed(): boolean {
+		return this.#closed;
+	}
+
+	get isTurnRunning(): boolean {
+		return this.#turnRunning;
+	}
+
+	get activeOpRef(): string | undefined {
+		return this.#activeOpRef;
+	}
+
+	beginTurn(opRef: string, _correlation?: TurnCorrelation): void {
+		this.#activeOpRef = opRef;
+		this.#turnRunning = true;
+		this.#lastActivityAt = this.#now();
+		this.#stalledReported = false;
+	}
+
+	setObserving(observing: boolean): void {
+		this.#observing = observing;
+		void this.#observing;
+	}
+
+	correlate(opRef: string, _correlation: TurnCorrelation): void {
+		if (!this.#activeOpRef) this.#activeOpRef = opRef;
+	}
+
+	setTurnRunning(running: boolean): void {
+		this.#turnRunning = running;
+		if (running) {
+			this.#lastActivityAt = this.#now();
+			this.#stalledReported = false;
+		}
+	}
+
+	emitFrame(frame: TailFrame): void {
+		if (this.#closed) return;
+		this.#lastActivityAt = this.#now();
+		this.#stalledReported = false;
+		if (!frame.idle) {
+			try {
+				this.#input.onTurnActivity?.();
+			} catch {
+				/* observer errors must not break turn delivery */
+			}
+		} else {
+			this.#turnRunning = false;
+		}
+		if (
+			(frame.kind === "agent_start" || frame.kind === "agent_end" || frame.kind === "agent_failed") &&
+			this.#input.onObserverLifecycle
+		) {
+			const kind = frame.kind;
+			const correlated = frame.receiptOpRef !== undefined && frame.receiptOpRef === this.#activeOpRef;
+			this.#deliveryChain = this.#deliveryChain
+				.then(() => this.#input.onObserverLifecycle?.(kind, correlated))
+				.catch(() => {});
+		}
+		if (this.#input.onFrame) {
+			this.#deliveryChain = this.#deliveryChain.then(() => this.#input.onFrame?.(frame)).catch(() => {});
+		}
+	}
+
+	checkStall(now: number, stallTimeoutMs: number): void {
+		if (this.#closed || !this.#turnRunning || this.#stalledReported) return;
+		const elapsedMs = now - this.#lastActivityAt;
+		if (elapsedMs < stallTimeoutMs) return;
+		this.#stalledReported = true;
+		if (this.#input.onStall) {
+			void Promise.resolve(
+				this.#input.onStall({
+					sessionId: this.sessionId,
+					brokerGeneration: this.brokerGeneration,
+					elapsedMs,
+				}),
+			).catch(() => {});
+		}
+	}
+
+	async control(
+		_operation: string,
+		_input: Record<string, unknown>,
+		_options?: RelayRequestOptions,
+	): Promise<RelayResponse> {
+		return { ok: false, error: { code: "unsupported_operation", message: "direct relay control is not used by agy" } };
+	}
+
+	async query(_name: string, _input: Record<string, unknown>, _options?: RelayRequestOptions): Promise<RelayResponse> {
+		return { ok: false, error: { code: "unsupported_query", message: "direct relay query is not used by agy" } };
+	}
+
+	async sendReverseResponse(): Promise<void> {
+		/* no-op for agy stream transport */
+	}
+
+	async drain(): Promise<void> {
+		await this.#deliveryChain;
+	}
+
+	async close(): Promise<void> {
+		if (this.#closed) return;
+		this.#closed = true;
+		this.#turnRunning = false;
+		this.#onClose(this);
+		try {
+			this.#input.onClosed?.();
+		} catch {
+			/* ignore */
+		}
+	}
+}
+
+/**
+ * Production SessionPort implementation backed by Antigravity CLI (`agy`) detached
+ * shared server (`--server`) or embedded mode (`--no-server`) using structured
+ * NDJSON (`--input-format stream-json --output-format stream-json`).
+ *
+ * Maps each gajae-way `(originKey, epoch)` to a durable gateway `sessionId`, and
+ * lazily binds `agy`'s native `conversation_id` on the first turn so subsequent
+ * turns resume full conversation context via `--conversation <id>`.
+ */
+export class AgySessionPort implements SessionPort {
+	readonly #gatewayHome?: string;
+	readonly #workspace: string;
+	readonly #database: Store;
+	readonly #client: AgyClient;
+	readonly #config: AgyEngineConfig;
+	readonly #authority: BrokerAuthority;
+	readonly #now: () => number;
+	readonly #sleep: (ms: number) => Promise<void>;
+	readonly #onSessionPrincipalDelivered?: () => void;
+	readonly #chains = new Map<string, Promise<void>>();
+	readonly #operations = new Map<string, AgyOperationRecord>();
+	readonly #sessionOperations = new Map<string, AgyOperationRecord[]>();
+	readonly #activeTurns = new Map<string, ActiveTurnState>();
+	readonly #tails = new Map<string, Set<AgyTailHandle>>();
+	readonly #queuedSteers = new Map<string, string[]>();
+	readonly #persistentWorkers = new Map<string, PersistentWorker>();
+	readonly #sessionActivity = new Map<string, { state: string; at: number }>();
+	#stallTimeoutMs: number;
+
+	constructor(options: AgySessionPortOptions) {
+		this.#gatewayHome = options.gatewayHome;
+		this.#workspace = resolve(options.workspace);
+		this.#database = options.database;
+		this.#client = options.client;
+		this.#config = options.config;
+		this.#authority = { ...options.authority };
+		this.#stallTimeoutMs = options.stallTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS;
+		this.#now = options.now ?? (() => Date.now());
+		this.#sleep = options.sleep ?? ((ms) => new Promise((done) => setTimeout(done, ms)));
+		this.#onSessionPrincipalDelivered = options.onSessionPrincipalDelivered;
+		this.#database.bindings.assertAuthority(this.#authority);
+	}
+
+	async bind(input: SessionBindInput): Promise<SessionBinding> {
+		this.#database.bindings.assertAuthority(this.#authority);
+		const repo = resolve(input.repo || this.#workspace);
+		const existing = this.#database.bindings.getSessionRecord(input.originKey);
+		if (existing && existing.epoch === input.epoch && existing.sessionId) {
+			try {
+				const owned = this.#database.bindings.assertOwnedSession(existing.sessionId, repo, this.#authority);
+				if (input.model !== undefined) this.#setSessionModel(owned.sessionId, input.model);
+				this.#touchActivity(owned.sessionId, "idle");
+				return {
+					sessionId: owned.sessionId,
+					originKey: owned.originKey,
+					epoch: owned.epoch,
+					repo: owned.repo,
+					...(input.model !== undefined ? { startupModelApplied: true } : {}),
+				};
+			} catch {
+				/* existing row belongs to another authority or repo; create a fresh binding below */
+			}
+		}
+
+		const sessionId = randomUUID();
+		this.#database.transaction((tx) => {
+			this.#database.bindings.recordOwnedBinding(tx, {
+				sessionId,
+				originKey: input.originKey,
+				epoch: input.epoch,
+				repo,
+				authority: this.#authority,
+			});
+		});
+		if (input.model !== undefined) this.#setSessionModel(sessionId, input.model);
+		this.#touchActivity(sessionId, "idle");
+		return {
+			sessionId,
+			originKey: input.originKey,
+			epoch: input.epoch,
+			repo,
+			...(input.model !== undefined ? { startupModelApplied: true } : {}),
+		};
+	}
+
+	async resume(input: { sessionId: string; repo: string; originKey: string; epoch: number }): Promise<SessionBinding> {
+		const repo = resolve(input.repo || this.#workspace);
+		const owned = this.#database.bindings.assertOwnedSession(input.sessionId, repo, this.#authority);
+		this.#touchActivity(owned.sessionId, "idle");
+		return {
+			sessionId: owned.sessionId,
+			originKey: owned.originKey,
+			epoch: owned.epoch,
+			repo: owned.repo,
+		};
+	}
+
+	async inspect(input: { sessionId: string; repo: string }): Promise<BrokerSession | undefined> {
+		try {
+			const owned = this.#database.bindings.assertOwnedSession(
+				input.sessionId,
+				resolve(input.repo || this.#workspace),
+				this.#authority,
+			);
+			const active = this.#activeTurns.get(input.sessionId);
+			const activity = this.#sessionActivity.get(input.sessionId);
+			return {
+				sessionId: owned.sessionId,
+				repo: owned.repo,
+				...(active ? { pid: active.child.pid } : {}),
+				live: this.#client.isAvailable || active !== undefined,
+				deleted: false,
+				activityState: active ? "running" : (activity?.state ?? "idle"),
+				lastHeartbeatAt: active?.lastActivityAt ?? activity?.at ?? this.#now(),
+			};
+		} catch {
+			return undefined;
+		}
+	}
+
+	async liveness(input: { sessionId: string; repo: string; queueTimeoutMs?: number }): Promise<SessionLiveness> {
+		const inspected = await this.inspect({ sessionId: input.sessionId, repo: input.repo });
+		if (!inspected) {
+			return { live: false, disowned: true, deleted: false };
+		}
+		const active = this.#activeTurns.get(input.sessionId);
+		const activity = this.#sessionActivity.get(input.sessionId);
+		return {
+			live: inspected.live,
+			disowned: false,
+			deleted: false,
+			workspace: inspected.repo,
+			activity: {
+				state: active ? "running" : (activity?.state ?? "idle"),
+				at: active?.lastActivityAt ?? activity?.at ?? this.#now(),
+			},
+		};
+	}
+
+	async queueEmpty(input: { sessionId: string; repo: string; relay?: TailHandle }): Promise<boolean> {
+		return !this.#activeTurns.has(input.sessionId) && (this.#queuedSteers.get(input.sessionId)?.length ?? 0) === 0;
+	}
+
+	async turnRunning(input: { sessionId: string; repo: string; relay?: TailHandle }): Promise<boolean | undefined> {
+		return this.#activeTurns.has(input.sessionId);
+	}
+
+	async runningJobs(_input: { sessionId: string; repo: string }): Promise<readonly RunningHostJob[]> {
+		return [];
+	}
+
+	async contextUsage(input: {
+		sessionId: string;
+		repo: string;
+		relay: TailHandle;
+	}): Promise<SessionContextUsage | undefined> {
+		const history = this.#sessionOperations.get(input.sessionId);
+		if (!history || history.length === 0) return undefined;
+		for (let i = history.length - 1; i >= 0; i--) {
+			if (history[i]?.contextUsage) return history[i]?.contextUsage;
+		}
+		return undefined;
+	}
+
+	async attachTail(input: TailAttachInput): Promise<TailHandle> {
+		const handle = new AgyTailHandle(input, this.#now, (closed) => {
+			const bucket = this.#tails.get(closed.sessionId);
+			bucket?.delete(closed);
+			if (bucket && bucket.size === 0) this.#tails.delete(closed.sessionId);
+		});
+		let bucket = this.#tails.get(input.sessionId);
+		if (!bucket) {
+			bucket = new Set();
+			this.#tails.set(input.sessionId, bucket);
+		}
+		bucket.add(handle);
+		return handle;
+	}
+
+	async send(input: SessionSendInput): Promise<SendReceipt> {
+		assertValidOpRef(input.opRef);
+		const repo = resolve(input.repo || this.#workspace);
+		const owned = this.#database.bindings.assertOwnedSession(input.sessionId, repo, this.#authority);
+		const opKey = `${input.sessionId}:${input.opRef}`;
+
+		const existing = this.#operations.get(opKey);
+		if (existing) {
+			return {
+				sessionId: existing.sessionId,
+				operationRef: existing.opRef,
+				commandId: existing.commandId,
+				turnId: existing.turnId,
+				acceptedAt: new Date(existing.acceptedAt).toISOString(),
+				taskKey: existing.opRef,
+			};
+		}
+
+		// Wait boundedly if another turn is currently running on the same session.
+		const busyDeadline = Math.min(
+			this.#now() + (input.busyWaitMs ?? DEFAULT_BUSY_WAIT_MS),
+			input.sendDeadlineAtMs ?? Number.POSITIVE_INFINITY,
+		);
+		while (this.#activeTurns.has(input.sessionId)) {
+			if (this.#now() >= busyDeadline) {
+				throw new GjcCliError("agy session is busy with an active turn", 1, "", {
+					code: "busy",
+					refused: true,
+				});
+			}
+			await this.#sleep(Math.min(BUSY_POLL_MS, Math.max(10, busyDeadline - this.#now())));
+		}
+
+		if (input.model !== undefined) this.#setSessionModel(input.sessionId, input.model);
+
+		// Stage inbound images (if any) before invoking beforeWrite so any fs error fails cleanly pre-submission.
+		const staged = await this.#stageImages(input.opRef, input.images);
+		const queuedSteers = this.#queuedSteers.get(input.sessionId);
+		const pendingSteerText =
+			queuedSteers && queuedSteers.length > 0 ? queuedSteers.splice(0, queuedSteers.length).join("\n\n") : undefined;
+		const effectiveInput: SessionSendInput = pendingSteerText
+			? { ...input, text: `${pendingSteerText}\n\n${input.text}` }
+			: input;
+		const promptText = composeAgyPrompt(effectiveInput, staged.paths);
+
+		// Durable pre-write fence required by PersonaSessionManager & MonitorPropagator.
+		input.beforeWrite?.();
+
+		const acceptedAt = this.#now();
+		const commandId = `agy-cmd-${randomUUID()}`;
+		const turnId = `agy-turn-${randomUUID()}`;
+		let resolveCompletion!: () => void;
+		const completion = new Promise<void>((res) => {
+			resolveCompletion = res;
+		});
+		const record: AgyOperationRecord = {
+			sessionId: input.sessionId,
+			repo,
+			opRef: input.opRef,
+			commandId,
+			turnId,
+			acceptedAt,
+			startedAt: acceptedAt,
+			status: "in_flight",
+			completion,
+			resolveCompletion,
+		};
+		this.#operations.set(opKey, record);
+		let sessionOps = this.#sessionOperations.get(input.sessionId);
+		if (!sessionOps) {
+			sessionOps = [];
+			this.#sessionOperations.set(input.sessionId, sessionOps);
+		}
+		sessionOps.push(record);
+
+		const selection = input.model ?? this.#getSessionModel(input.sessionId);
+		const { model, effort } = resolveAgyModelAndEffort(selection, this.#config.effort);
+		const agyConversationId = this.#getAgyConversationId(input.sessionId);
+		const env = this.#buildTurnEnv(owned.originKey, owned.epoch);
+
+		const transport = this.#config.transport ?? "per-turn";
+		// Yield one microtask so callers finish recording `turnAccept` and `tail.correlate`
+		// before fast or cached streams emit `agent_start` / `agent_end`.
+		queueMicrotask(() => {
+			if (transport === "persistent" && staged.dir === undefined) {
+				void this.#runPersistentTurn(record, promptText, repo, agyConversationId, model, effort, env, input.relay);
+			} else {
+				void this.#runPerTurn(record, promptText, repo, agyConversationId, model, effort, staged.dir, env, input.relay);
+			}
+		});
+
+		return {
+			sessionId: input.sessionId,
+			operationRef: input.opRef,
+			commandId,
+			turnId,
+			acceptedAt: new Date(acceptedAt).toISOString(),
+			taskKey: input.opRef,
+		};
+	}
+
+	async steer(input: SessionSteerInput): Promise<void> {
+		this.#database.bindings.assertAuthority(this.#authority);
+		const repo = resolve(input.repo || this.#workspace);
+		this.#database.bindings.assertOwnedSession(input.sessionId, repo, this.#authority);
+		input.beforeWrite?.();
+
+		const worker = this.#persistentWorkers.get(input.sessionId);
+		if (worker && !worker.closed && worker.child.stdin && typeof worker.child.stdin !== "number") {
+			worker.child.stdin.write(encodeAgyUserInputFrame(input.text));
+			await worker.child.stdin.flush();
+			return;
+		}
+		let queue = this.#queuedSteers.get(input.sessionId);
+		if (!queue) {
+			queue = [];
+			this.#queuedSteers.set(input.sessionId, queue);
+		}
+		queue.push(input.text);
+	}
+
+	async setModel(input: {
+		sessionId: string;
+		repo: string;
+		selection: GjcModelSelection;
+		relay?: TailHandle;
+	}): Promise<{ readonly changed: boolean }> {
+		const repo = resolve(input.repo || this.#workspace);
+		this.#database.bindings.assertOwnedSession(input.sessionId, repo, this.#authority);
+		const previous = this.#getSessionModel(input.sessionId);
+		const changed = !Bun.deepEquals(previous, input.selection);
+		this.#setSessionModel(input.sessionId, input.selection);
+		if (changed) {
+			// Persistent workers bind `--model` at launch; recycle idle worker on model switch.
+			await this.#closePersistentWorker(input.sessionId);
+		}
+		return { changed };
+	}
+
+	async setServiceTier(input: {
+		sessionId: string;
+		repo: string;
+		tier: GjcServiceTier;
+		relay?: TailHandle;
+	}): Promise<{ readonly changed: boolean }> {
+		const repo = resolve(input.repo || this.#workspace);
+		this.#database.bindings.assertOwnedSession(input.sessionId, repo, this.#authority);
+		return { changed: false };
+	}
+
+	async status(input: {
+		sessionId: string;
+		repo: string;
+		opRef: string;
+		relay?: TailHandle;
+		priority?: "interactive" | "background";
+	}): Promise<StatusReport> {
+		this.#database.bindings.assertAuthority(this.#authority);
+		const opKey = `${input.sessionId}:${input.opRef}`;
+		const live = this.#operations.get(opKey);
+		if (live) return normalizeStatusReport(live, input.opRef);
+		const persisted = this.#readPersistedOp(input.sessionId, input.opRef);
+		if (persisted) return normalizeStatusReport(persisted, input.opRef);
+		return {
+			operationRef: input.opRef,
+			status: { status: "unknown", clientRef: input.opRef },
+			summaryCompleted: false,
+		};
+	}
+
+	async fetchWorkerOutput(input: WorkerOutputInput): Promise<WorkerOutputResult> {
+		this.#database.bindings.assertAuthority(this.#authority);
+		if (input.isCurrent && !input.isCurrent()) {
+			return { status: "unavailable", code: "cancelled" };
+		}
+		const opKey = `${input.sessionId}:${input.opRef}`;
+		const live = this.#operations.get(opKey);
+		const persisted = live ? undefined : this.#readPersistedOp(input.sessionId, input.opRef);
+		const source = live ?? persisted;
+		if (!source) return { status: "absent", code: "output_pending" };
+		if (source.status === "accepted" || source.status === "in_flight") {
+			return { status: "absent", code: "output_pending" };
+		}
+		if (source.status === "failed" || source.replyText === undefined) {
+			return { status: "unavailable", code: "output_unavailable", definitiveLoss: true };
+		}
+		const report = normalizeStatusReport(source, input.opRef);
+		const byteLength = Buffer.byteLength(source.replyText, "utf8");
+		return {
+			status: "proven",
+			text: source.replyText,
+			observedAtMs: this.#now(),
+			terminal: report.status,
+			provenance: {
+				source: "turn.result",
+				fullness: "original",
+				sessionId: input.sessionId,
+				repo: resolve(input.repo || this.#workspace),
+				opRef: input.opRef,
+				clientRef: input.opRef,
+				commandId: source.commandId,
+				turnId: source.turnId,
+				terminalAt: source.terminalAt ?? this.#now(),
+				contentVersion: 1,
+				byteLength,
+			},
+		};
+	}
+
+	async fetchLastAssistant(input: {
+		sessionId: string;
+		repo: string;
+		relay?: TailHandle;
+	}): Promise<LastAssistantResult> {
+		this.#database.bindings.assertAuthority(this.#authority);
+		const history = this.#sessionOperations.get(input.sessionId) ?? [];
+		for (let i = history.length - 1; i >= 0; i--) {
+			const op = history[i];
+			if (op && op.status === "terminal_ok" && op.replyText !== undefined) {
+				return {
+					text: op.replyText,
+					pages: 1,
+					complete: true,
+					...(op.stopReason ? { stopReason: op.stopReason } : {}),
+				};
+			}
+		}
+		return { text: "", pages: 1, complete: true };
+	}
+
+	async fetchAssistantSince(input: {
+		sessionId: string;
+		repo: string;
+		notBeforeMs: number;
+		relay?: TailHandle;
+		preferSpoken?: boolean;
+	}): Promise<LastAssistantResult | undefined> {
+		this.#database.bindings.assertAuthority(this.#authority);
+		const history = this.#sessionOperations.get(input.sessionId) ?? [];
+		let fallbackSilent: LastAssistantResult | undefined;
+		for (let i = history.length - 1; i >= 0; i--) {
+			const op = history[i];
+			if (op?.status !== "terminal_ok" || op.replyText === undefined) continue;
+			const stampedAt = op.terminalAt ?? op.startedAt;
+			if (stampedAt < input.notBeforeMs) continue;
+			const result: LastAssistantResult = {
+				text: op.replyText,
+				pages: 1,
+				complete: true,
+				...(op.stopReason ? { stopReason: op.stopReason } : {}),
+			};
+			if (!input.preferSpoken || !isSilentReply(op.replyText)) return result;
+			if (!fallbackSilent) fallbackSilent = result;
+		}
+		return fallbackSilent;
+	}
+
+	async runCompaction(input: SessionCompactionInput): Promise<SessionCompactionResult> {
+		this.#database.bindings.assertAuthority(this.#authority);
+		const agyConvId = this.#getAgyConversationId(input.sessionId);
+		if (!agyConvId) return { status: "skipped" };
+		try {
+			const result = await this.#client.runCommand(["conversations", "compact", agyConvId], {
+				timeoutMs: 120_000,
+				priority: "background",
+			});
+			if (result.exitCode === 0) return { status: "succeeded", answered: true };
+			return { status: "failed", code: `exit_${result.exitCode}`, answered: true };
+		} catch (error) {
+			return {
+				status: "failed",
+				code: sanitizeDiagnostic(error instanceof Error ? error.message : String(error)) || "compaction_error",
+				outcomeUnknown: true,
+			};
+		}
+	}
+
+	checkStalls(now = this.#now()): void {
+		for (const handles of this.#tails.values()) {
+			for (const handle of handles) {
+				handle.checkStall(now, this.#stallTimeoutMs);
+			}
+		}
+	}
+
+	setStallTimeoutMs(timeoutMs: number): void {
+		if (Number.isFinite(timeoutMs) && timeoutMs > 0) this.#stallTimeoutMs = Math.trunc(timeoutMs);
+	}
+
+	async runExclusive<T>(key: string, work: () => Promise<T>): Promise<T> {
+		const previous = this.#chains.get(key) ?? Promise.resolve();
+		let release!: () => void;
+		const current = new Promise<void>((res) => {
+			release = res;
+		});
+		const tail = previous.then(() => current);
+		this.#chains.set(key, tail);
+		await previous;
+		try {
+			return await work();
+		} finally {
+			release();
+			if (this.#chains.get(key) === tail) this.#chains.delete(key);
+		}
+	}
+
+	async request(input: SessionRequestInput): Promise<SessionRequestResult> {
+		const receipt = await this.send(input);
+		const opKey = `${input.sessionId}:${input.opRef}`;
+		const record = this.#operations.get(opKey);
+		if (!record) {
+			throw new Error(`agy operation ${input.opRef} disappeared after send`);
+		}
+
+		const maxWaitMs = input.maxWaitMs ?? input.waitTimeoutMs ?? DEFAULT_REQUEST_WAIT_MS;
+		const finished = await Promise.race([record.completion.then(() => true), this.#sleep(maxWaitMs).then(() => false)]);
+		const report = await this.status({ sessionId: input.sessionId, repo: input.repo, opRef: input.opRef });
+		if (!finished || !isTerminalStatus(report.status.status)) {
+			throw new SessionRequestTimeoutError(input.sessionId, input.opRef, report);
+		}
+		if (report.status.status === "failed") {
+			throw new SessionTerminalError(report);
+		}
+
+		const assistant: LastAssistantResult = {
+			text: record.replyText ?? "",
+			pages: 1,
+			complete: true,
+			...(record.stopReason ? { stopReason: record.stopReason } : {}),
+		};
+		const workerOutput = input.fetchWorkerOutput
+			? await this.fetchWorkerOutput({
+					sessionId: input.sessionId,
+					repo: input.repo,
+					opRef: input.opRef,
+					notBeforeMs: record.startedAt,
+					terminalIdentity: { commandId: record.commandId, turnId: record.turnId },
+				})
+			: undefined;
+
+		return {
+			receipt,
+			status: report,
+			assistant,
+			...(workerOutput ? { workerOutput } : {}),
+			...(input.sampleContext && record.contextUsage ? { contextUsage: record.contextUsage } : {}),
+		};
+	}
+
+	async close(input: { sessionId: string; repo: string; ifIdle?: boolean }): Promise<void> {
+		this.#database.bindings.assertAuthority(this.#authority);
+		const active = this.#activeTurns.get(input.sessionId);
+		if (active && input.ifIdle) {
+			throw new GjcCliError("agy session is busy", 1, "", { code: "busy", refused: true });
+		}
+		if (active) {
+			try {
+				active.child.kill("SIGTERM");
+			} catch {
+				/* already exited */
+			}
+		}
+		await this.#closePersistentWorker(input.sessionId);
+		const handles = this.#tails.get(input.sessionId);
+		if (handles) {
+			for (const handle of [...handles]) await handle.close();
+		}
+	}
+
+	async terminateHost(input: {
+		sessionId: string;
+		repo: string;
+		shouldTerminate?: () => boolean | Promise<boolean>;
+	}): Promise<TerminateHostOutcome> {
+		if (input.shouldTerminate && !(await input.shouldTerminate())) {
+			return { outcome: "refused", reason: "guard_declined" };
+		}
+		const active = this.#activeTurns.get(input.sessionId);
+		const worker = this.#persistentWorkers.get(input.sessionId);
+		const target = active?.child ?? worker?.child;
+		if (!target) return { outcome: "already_gone" };
+		const pid = target.pid;
+		try {
+			target.kill("SIGTERM");
+		} catch {
+			return { outcome: "already_gone" };
+		}
+		const exited = await Promise.race([
+			target.exited.then(
+				() => true,
+				() => true,
+			),
+			this.#sleep(2_000).then(() => false),
+		]);
+		if (exited) return { outcome: "terminated", pid };
+		try {
+			target.kill("SIGKILL");
+		} catch {
+			/* ignore */
+		}
+		const killed = await Promise.race([
+			target.exited.then(
+				() => true,
+				() => true,
+			),
+			this.#sleep(1_000).then(() => false),
+		]);
+		return killed ? { outcome: "terminated", pid } : { outcome: "terminating", pid };
+	}
+
+	/** Exposes the mapped native Agy conversation ID for diagnostics and tests. */
+	getAgyConversationId(sessionId: string): string | undefined {
+		return this.#getAgyConversationId(sessionId);
+	}
+
+	#getAgyConversationId(sessionId: string): string | undefined {
+		const value = this.#database.core.metaGet(agyConversationMetaKey(sessionId));
+		return value && value.length > 0 ? value : undefined;
+	}
+
+	#setAgyConversationId(sessionId: string, conversationId: string): void {
+		if (!conversationId) return;
+		this.#database.core.metaSet(agyConversationMetaKey(sessionId), conversationId);
+	}
+
+	#getSessionModel(sessionId: string): GjcModelSelection | undefined {
+		const raw = this.#database.core.metaGet(agyModelMetaKey(sessionId));
+		if (!raw) return undefined;
+		try {
+			return JSON.parse(raw) as GjcModelSelection;
+		} catch {
+			return raw;
+		}
+	}
+
+	#setSessionModel(sessionId: string, selection: GjcModelSelection): void {
+		this.#database.core.metaSet(agyModelMetaKey(sessionId), JSON.stringify(selection));
+	}
+
+	#persistOp(record: AgyOperationRecord): void {
+		if (record.status !== "terminal_ok" && record.status !== "failed") return;
+		const payload: PersistedAgyOperation = {
+			status: record.status,
+			commandId: record.commandId,
+			turnId: record.turnId,
+			acceptedAt: record.acceptedAt,
+			startedAt: record.startedAt,
+			terminalAt: record.terminalAt ?? this.#now(),
+			...(record.replyText === undefined ? {} : { replyText: record.replyText }),
+			...(record.stopReason === undefined ? {} : { stopReason: record.stopReason }),
+			...(record.errorCode === undefined ? {} : { errorCode: record.errorCode }),
+			...(record.errorMessage === undefined ? {} : { errorMessage: record.errorMessage }),
+		};
+		try {
+			this.#database.core.metaSet(agyOperationMetaKey(record.sessionId, record.opRef), JSON.stringify(payload));
+		} catch {
+			/* store may already be closed during shutdown */
+		}
+	}
+
+	#readPersistedOp(sessionId: string, opRef: string): PersistedAgyOperation | undefined {
+		const raw = this.#database.core.metaGet(agyOperationMetaKey(sessionId, opRef));
+		if (!raw) return undefined;
+		try {
+			return JSON.parse(raw) as PersistedAgyOperation;
+		} catch {
+			return undefined;
+		}
+	}
+
+	#touchActivity(sessionId: string, state: string): void {
+		this.#sessionActivity.set(sessionId, { state, at: this.#now() });
+	}
+
+	#buildTurnEnv(originKey: string, epoch: number): Record<string, string> | undefined {
+		if (!this.#gatewayHome) return undefined;
+		const token = sessionPrincipalToken(this.#database, originKey, epoch);
+		this.#onSessionPrincipalDelivered?.();
+		return { [SESSION_PRINCIPAL_ENV]: token };
+	}
+
+	#buildAgyArgs(input: {
+		readonly conversationId?: string;
+		readonly model?: string;
+		readonly effort?: string;
+		readonly extraAddDirs?: readonly string[];
+	}): string[] {
+		const args: string[] = [];
+		// Note: agy v1.6.1 rejects `--server` in non-interactive stream-json mode
+		// ("--server is only supported for interactive local sessions"). Only pass
+		// `--no-server` when embedded mode is explicitly requested; otherwise omit
+		// the flag so headless stream-json runs cleanly and persists conversations
+		// by `--conversation <id>`.
+		if (this.#client.serverMode === "embedded") args.push("--no-server");
+		args.push("--input-format", "stream-json", "--output-format", "stream-json");
+		if (input.conversationId) args.push("--conversation", input.conversationId);
+		if (input.model) args.push("--model", input.model);
+		if (input.effort) args.push("--effort", input.effort);
+		if (this.#config.mode) args.push("--mode", this.#config.mode);
+		if (this.#config.sandbox !== false) args.push("--sandbox");
+		if (this.#config.dangerouslySkipPermissions === true) args.push("--dangerously-skip-permissions");
+		if (this.#config.disableSlashCommands === true) args.push("--disable-slash-commands");
+		if (this.#config.settingsFile) args.push("--settings", this.#config.settingsFile);
+
+		const addDirs = new Set<string>();
+		if (this.#gatewayHome) {
+			addDirs.add(join(resolve(this.#gatewayHome), "memory"));
+		}
+		for (const dir of this.#config.addDirs ?? []) {
+			if (isAbsolute(dir)) addDirs.add(dir);
+		}
+		for (const dir of input.extraAddDirs ?? []) {
+			if (isAbsolute(dir)) addDirs.add(dir);
+		}
+		for (const dir of addDirs) {
+			args.push("--add-dir", dir);
+		}
+		return args;
+	}
+
+	async #stageImages(
+		opRef: string,
+		images?: readonly PromptImage[],
+	): Promise<{ readonly dir?: string; readonly paths: readonly string[] }> {
+		if (!images || images.length === 0) return { paths: [] };
+		const baseDir = this.#gatewayHome
+			? homeLayout(resolve(this.#gatewayHome)).agyTempDir
+			: join(this.#workspace, ".agy-tmp");
+		const turnDir = join(baseDir, opRef);
+		await mkdir(turnDir, { recursive: true, mode: 0o700 });
+		const paths: string[] = [];
+		for (let i = 0; i < images.length; i++) {
+			const img = images[i];
+			if (!img) continue;
+			const filePath = join(turnDir, `image-${i + 1}.${imageExtension(img.mimeType)}`);
+			await writeFile(filePath, Buffer.from(img.data, "base64"), { mode: 0o600 });
+			paths.push(filePath);
+		}
+		return { dir: turnDir, paths };
+	}
+
+	#emitToTails(sessionId: string, relay: TailHandle | undefined, frame: TailFrame): void {
+		if (relay instanceof AgyTailHandle && !relay.isClosed) {
+			relay.emitFrame(frame);
+			return;
+		}
+		const bucket = this.#tails.get(sessionId);
+		if (!bucket) return;
+		for (const handle of bucket) {
+			if (!handle.isClosed) handle.emitFrame(frame);
+		}
+	}
+
+	async #drainTails(sessionId: string, relay: TailHandle | undefined): Promise<void> {
+		if (relay instanceof AgyTailHandle) {
+			await relay.drain();
+			return;
+		}
+		const bucket = this.#tails.get(sessionId);
+		if (!bucket) return;
+		await Promise.all([...bucket].map((handle) => handle.drain()));
+	}
+
+	async #runPerTurn(
+		record: AgyOperationRecord,
+		promptText: string,
+		repo: string,
+		conversationId: string | undefined,
+		model: string | undefined,
+		effort: string | undefined,
+		stagedDir: string | undefined,
+		env: Record<string, string> | undefined,
+		relay: TailHandle | undefined,
+	): Promise<void> {
+		const args = this.#buildAgyArgs({
+			conversationId,
+			model,
+			effort,
+			extraAddDirs: stagedDir ? [stagedDir] : undefined,
+		});
+		const translator = new AgyTurnFrameTranslator({
+			opRef: record.opRef,
+			commandId: record.commandId,
+			turnId: record.turnId,
+		});
+		let child: AgySpawnedProcess;
+		try {
+			child = this.#client.spawnTurn(args, { cwd: repo, env });
+		} catch (error) {
+			record.status = "failed";
+			record.terminalAt = this.#now();
+			record.errorCode = "spawn_failed";
+			record.errorMessage =
+				sanitizeDiagnostic(error instanceof Error ? error.message : String(error)) || "spawn failed";
+			this.#persistOp(record);
+			for (const frame of translator.push({
+				event: "result",
+				conversationId: conversationId ?? "",
+				status: "ERROR",
+				response: "",
+				error: record.errorMessage,
+				finishedReason: "spawn_failed",
+			})) {
+				this.#emitToTails(record.sessionId, relay, frame);
+			}
+			record.resolveCompletion();
+			if (stagedDir) await rm(stagedDir, { recursive: true, force: true }).catch(() => {});
+			return;
+		}
+
+		const active: ActiveTurnState = {
+			opRef: record.opRef,
+			child,
+			startedAt: record.startedAt,
+			lastActivityAt: this.#now(),
+		};
+		this.#activeTurns.set(record.sessionId, active);
+		this.#touchActivity(record.sessionId, "running");
+
+		let sawResult = false;
+		let accumulatedResponse = "";
+		let stderrText = "";
+
+		try {
+			if (child.stdin && typeof child.stdin !== "number") {
+				child.stdin.write(encodeAgyUserInputFrame(promptText));
+				await child.stdin.flush();
+				await child.stdin.end();
+			}
+
+			const stderrPromise =
+				child.stderr instanceof ReadableStream ? new Response(child.stderr).text() : Promise.resolve("");
+
+			if (child.stdout instanceof ReadableStream) {
+				const reader = child.stdout.getReader();
+				const decoder = new TextDecoder();
+				let buffer = "";
+				while (true) {
+					const { done, value } = await reader.read();
+					if (done) break;
+					buffer += decoder.decode(value, { stream: true });
+					let nl = buffer.indexOf("\n");
+					while (nl >= 0) {
+						const line = buffer.slice(0, nl);
+						buffer = buffer.slice(nl + 1);
+						this.#handleStreamLine(
+							line,
+							record,
+							active,
+							translator,
+							relay,
+							() => accumulatedResponse,
+							(text) => {
+								accumulatedResponse = text;
+							},
+							() => {
+								sawResult = true;
+							},
+						);
+						nl = buffer.indexOf("\n");
+					}
+				}
+				buffer += decoder.decode();
+				if (buffer.trim().length > 0) {
+					this.#handleStreamLine(
+						buffer,
+						record,
+						active,
+						translator,
+						relay,
+						() => accumulatedResponse,
+						(text) => {
+							accumulatedResponse = text;
+						},
+						() => {
+							sawResult = true;
+						},
+					);
+				}
+			}
+
+			const [exitCode, stderr] = await Promise.all([child.exited, stderrPromise]);
+			stderrText = stderr.trim();
+
+			if (!sawResult) {
+				if (exitCode === 0 && accumulatedResponse.length > 0) {
+					record.status = "terminal_ok";
+					record.replyText = accumulatedResponse;
+					record.stopReason = "end_turn";
+					record.terminalAt = this.#now();
+					for (const frame of translator.push({
+						event: "result",
+						conversationId: this.#getAgyConversationId(record.sessionId) ?? "",
+						status: "SUCCESS",
+						response: accumulatedResponse,
+					})) {
+						this.#emitToTails(record.sessionId, relay, frame);
+					}
+				} else {
+					record.status = "failed";
+					record.terminalAt = this.#now();
+					record.errorCode = `agy_exit_${exitCode}`;
+					record.errorMessage = sanitizeDiagnostic(stderrText) || `agy exited with code ${exitCode}`;
+					for (const frame of translator.push({
+						event: "result",
+						conversationId: this.#getAgyConversationId(record.sessionId) ?? "",
+						status: "ERROR",
+						response: "",
+						error: record.errorMessage,
+						finishedReason: record.errorCode,
+					})) {
+						this.#emitToTails(record.sessionId, relay, frame);
+					}
+				}
+			}
+		} catch (error) {
+			if (!sawResult) {
+				record.status = "failed";
+				record.terminalAt = this.#now();
+				record.errorCode = "agy_stream_error";
+				record.errorMessage =
+					sanitizeDiagnostic(error instanceof Error ? error.message : String(error)) || "agy stream error";
+				for (const frame of translator.push({
+					event: "result",
+					conversationId: this.#getAgyConversationId(record.sessionId) ?? "",
+					status: "ERROR",
+					response: "",
+					error: record.errorMessage,
+					finishedReason: record.errorCode,
+				})) {
+					this.#emitToTails(record.sessionId, relay, frame);
+				}
+			}
+		} finally {
+			if (this.#activeTurns.get(record.sessionId) === active) {
+				this.#activeTurns.delete(record.sessionId);
+			}
+			this.#touchActivity(record.sessionId, "idle");
+			this.#persistOp(record);
+			await this.#drainTails(record.sessionId, relay);
+			if (stagedDir) await rm(stagedDir, { recursive: true, force: true }).catch(() => {});
+			record.resolveCompletion();
+		}
+	}
+
+	async #runPersistentTurn(
+		record: AgyOperationRecord,
+		promptText: string,
+		repo: string,
+		conversationId: string | undefined,
+		model: string | undefined,
+		effort: string | undefined,
+		env: Record<string, string> | undefined,
+		relay: TailHandle | undefined,
+	): Promise<void> {
+		const modelKey = `${model ?? ""}:${effort ?? ""}`;
+		let worker = this.#persistentWorkers.get(record.sessionId);
+		if (worker && (worker.closed || worker.modelKey !== modelKey)) {
+			await this.#closePersistentWorker(record.sessionId);
+			worker = undefined;
+		}
+		if (!worker) {
+			const args = this.#buildAgyArgs({ conversationId, model, effort });
+			const child = this.#client.spawnTurn(args, { cwd: repo, env });
+			worker = { sessionId: record.sessionId, repo, child, modelKey, closed: false };
+			this.#persistentWorkers.set(record.sessionId, worker);
+			this.#pumpPersistentWorker(worker, relay);
+		}
+
+		const active: ActiveTurnState = {
+			opRef: record.opRef,
+			child: worker.child,
+			startedAt: record.startedAt,
+			lastActivityAt: this.#now(),
+		};
+		this.#activeTurns.set(record.sessionId, active);
+		this.#touchActivity(record.sessionId, "running");
+
+		const translator = new AgyTurnFrameTranslator({
+			opRef: record.opRef,
+			commandId: record.commandId,
+			turnId: record.turnId,
+		});
+		let resolveTurn!: () => void;
+		const turnDone = new Promise<void>((res) => {
+			resolveTurn = res;
+		});
+		worker.activeTurn = {
+			op: record,
+			translator,
+			resolveTurn,
+			lastActivityAt: this.#now(),
+			sawResult: false,
+			lastText: "",
+		};
+
+		try {
+			if (worker.child.stdin && typeof worker.child.stdin !== "number") {
+				worker.child.stdin.write(encodeAgyUserInputFrame(promptText));
+				await worker.child.stdin.flush();
+			} else {
+				throw new Error("persistent agy worker stdin is unavailable");
+			}
+			await turnDone;
+		} catch (error) {
+			if (record.status === "in_flight") {
+				record.status = "failed";
+				record.terminalAt = this.#now();
+				record.errorCode = "agy_persistent_write_failed";
+				record.errorMessage =
+					sanitizeDiagnostic(error instanceof Error ? error.message : String(error)) || "persistent worker failed";
+			}
+		} finally {
+			if (this.#activeTurns.get(record.sessionId) === active) {
+				this.#activeTurns.delete(record.sessionId);
+			}
+			this.#touchActivity(record.sessionId, "idle");
+			this.#persistOp(record);
+			await this.#drainTails(record.sessionId, relay);
+			record.resolveCompletion();
+		}
+	}
+
+	#pumpPersistentWorker(worker: PersistentWorker, defaultRelay: TailHandle | undefined): void {
+		void (async () => {
+			try {
+				if (worker.child.stdout instanceof ReadableStream) {
+					const reader = worker.child.stdout.getReader();
+					const decoder = new TextDecoder();
+					let buffer = "";
+					while (true) {
+						const { done, value } = await reader.read();
+						if (done) break;
+						buffer += decoder.decode(value, { stream: true });
+						let nl = buffer.indexOf("\n");
+						while (nl >= 0) {
+							const line = buffer.slice(0, nl);
+							buffer = buffer.slice(nl + 1);
+							this.#handlePersistentLine(worker, line, defaultRelay);
+							nl = buffer.indexOf("\n");
+						}
+					}
+				}
+			} finally {
+				worker.closed = true;
+				if (this.#persistentWorkers.get(worker.sessionId) === worker) {
+					this.#persistentWorkers.delete(worker.sessionId);
+				}
+				const turn = worker.activeTurn;
+				if (turn && !turn.sawResult) {
+					turn.op.status = "failed";
+					turn.op.terminalAt = this.#now();
+					turn.op.errorCode = "agy_worker_exited";
+					turn.op.errorMessage = "persistent agy worker exited before turn result";
+					for (const frame of turn.translator.push({
+						event: "result",
+						conversationId: this.#getAgyConversationId(worker.sessionId) ?? "",
+						status: "ERROR",
+						response: "",
+						error: turn.op.errorMessage,
+						finishedReason: turn.op.errorCode,
+					})) {
+						this.#emitToTails(worker.sessionId, defaultRelay, frame);
+					}
+					worker.activeTurn = undefined;
+					turn.resolveTurn();
+				}
+			}
+		})();
+	}
+
+	#handlePersistentLine(worker: PersistentWorker, line: string, relay: TailHandle | undefined): void {
+		const event = parseAgyStreamLine(line);
+		if (!event) return;
+		if (event.conversationId) this.#setAgyConversationId(worker.sessionId, event.conversationId);
+		const turn = worker.activeTurn;
+		if (!turn) return;
+		const active = this.#activeTurns.get(worker.sessionId);
+		if (active) active.lastActivityAt = this.#now();
+		turn.lastActivityAt = this.#now();
+
+		const frames = turn.translator.push(event);
+		for (const frame of frames) {
+			if (frame.kind === "message_end" && frame.assistantText !== undefined) {
+				turn.lastText = frame.assistantText;
+			}
+			this.#emitToTails(worker.sessionId, relay, frame);
+		}
+		if (event.event === "result") {
+			turn.sawResult = true;
+			this.#finalizeFromResult(turn.op, event, turn.lastText);
+			worker.activeTurn = undefined;
+			turn.resolveTurn();
+		}
+	}
+
+	async #closePersistentWorker(sessionId: string): Promise<void> {
+		const worker = this.#persistentWorkers.get(sessionId);
+		if (!worker) return;
+		this.#persistentWorkers.delete(sessionId);
+		worker.closed = true;
+		try {
+			if (worker.child.stdin && typeof worker.child.stdin !== "number") {
+				await worker.child.stdin.end();
+			}
+		} catch {
+			/* ignore */
+		}
+		try {
+			worker.child.kill("SIGTERM");
+		} catch {
+			/* ignore */
+		}
+	}
+
+	#handleStreamLine(
+		line: string,
+		record: AgyOperationRecord,
+		active: ActiveTurnState,
+		translator: AgyTurnFrameTranslator,
+		relay: TailHandle | undefined,
+		getAssistantText: () => string,
+		onAssistantText: (text: string) => void,
+		onResult: () => void,
+	): void {
+		const event = parseAgyStreamLine(line);
+		if (!event) return;
+		active.lastActivityAt = this.#now();
+		this.#touchActivity(record.sessionId, "running");
+		if (event.conversationId) {
+			this.#setAgyConversationId(record.sessionId, event.conversationId);
+		}
+		const frames = translator.push(event);
+		for (const frame of frames) {
+			if (frame.kind === "message_end" && frame.assistantText !== undefined) {
+				onAssistantText(frame.assistantText);
+			}
+			this.#emitToTails(record.sessionId, relay, frame);
+		}
+		if (event.event === "result") {
+			onResult();
+			this.#finalizeFromResult(record, event, getAssistantText());
+		}
+	}
+
+	#finalizeFromResult(
+		record: AgyOperationRecord,
+		event: Extract<ReturnType<typeof parseAgyStreamLine>, { readonly event: "result" }>,
+		fallbackText: string,
+	): void {
+		record.terminalAt = this.#now();
+		if (event.usage?.totalTokens !== undefined) {
+			record.contextUsage = { percent: 0, tokens: event.usage.totalTokens };
+		}
+		if (event.status === "SUCCESS") {
+			record.status = "terminal_ok";
+			record.replyText = event.response.trim() || fallbackText;
+			record.stopReason = event.finishedReason ?? "end_turn";
+		} else {
+			record.status = "failed";
+			record.errorCode = event.finishedReason ?? "agy_turn_failed";
+			record.errorMessage = event.error ?? `agy turn ended with status ${event.status}`;
+		}
+	}
+}

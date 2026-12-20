@@ -517,14 +517,10 @@ export class BindingsGroup {
 		this.setAuthority(tx, authority);
 	}
 
-	assertInitialAuthority(tx: WriteTx, canonicalAgentDir: string, populated: () => boolean): void {
-		if (
-			!isAbsolute(canonicalAgentDir) ||
-			normalize(canonicalAgentDir) !== canonicalAgentDir ||
-			canonicalAgentDir.includes("\0")
-		)
-			throw new BrokerAuthorityError("invalid_authority");
-		const expected: BrokerAuthority = { canonicalAgentDir, identity: `gjc:${canonicalAgentDir}` };
+	assertInitialAuthority(tx: WriteTx, target: string | BrokerAuthority, populated: () => boolean): void {
+		const expected: BrokerAuthority =
+			typeof target === "string" ? { canonicalAgentDir: target, identity: `gjc:${target}` } : target;
+		brokerAuthorityKey(expected);
 		const current = this.brokerAuthority();
 		if (current !== null) {
 			if (brokerAuthorityKey(current) !== brokerAuthorityKey(expected))

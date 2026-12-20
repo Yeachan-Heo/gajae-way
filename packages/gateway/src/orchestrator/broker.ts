@@ -16,6 +16,7 @@ import {
 import { isEmbeddedModuleDir } from "./embedded-module";
 import { isVerifiedGjcVersion, MIN_GJC_VERSION, VERIFIED_GJC_THROUGH } from "./gjc-contract";
 import { extractRuntimeError, sanitizeDiagnostic } from "./rebind";
+import type { RuntimeBrokerClient } from "./runtime-client";
 
 export {
 	BROKER_HEARTBEAT_TTL_MS,
@@ -511,7 +512,8 @@ export class GjcCliOutputLimitError extends Error {
 	}
 }
 
-export class GlobalGjcClient {
+export class GlobalGjcClient implements RuntimeBrokerClient {
+	readonly engine = "gjc" as const;
 	readonly executable: string;
 	readonly agentDir: string;
 	readonly discoveryPath: string;
@@ -604,6 +606,9 @@ export class GlobalGjcClient {
 		return this.#available && !this.#stopped;
 	}
 	get gjcVersion(): string | undefined {
+		return this.#gjcVersion;
+	}
+	get runtimeVersion(): string | undefined {
 		return this.#gjcVersion;
 	}
 	/** The current broker outage as a log fragment, or undefined while requests can be served. */

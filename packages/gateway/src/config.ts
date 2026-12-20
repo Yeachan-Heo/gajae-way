@@ -26,6 +26,48 @@ export interface CredentialFileReference {
 }
 
 export type GjcModelSelection = string | { readonly preset: string };
+export type GatewayEngine = "gjc" | "agy";
+export type AgyServerMode = "attached" | "embedded";
+export type AgyExecutionMode = "accept-edits" | "auto" | "plan";
+export type AgyEffortLevel = "none" | "low" | "medium" | "high" | "xhigh" | "max";
+export type AgyTransportMode = "per-turn" | "persistent";
+
+export const GATEWAY_ENGINES: readonly GatewayEngine[] = ["gjc", "agy"];
+export const AGY_SERVER_MODES: readonly AgyServerMode[] = ["attached", "embedded"];
+export const AGY_EXECUTION_MODES: readonly AgyExecutionMode[] = ["accept-edits", "auto", "plan"];
+export const AGY_EFFORT_LEVELS: readonly AgyEffortLevel[] = ["none", "low", "medium", "high", "xhigh", "max"];
+export const AGY_TRANSPORT_MODES: readonly AgyTransportMode[] = ["per-turn", "persistent"];
+
+export interface AgyEngineConfig {
+	/** Absolute path to the agy binary; auto-resolved from AGY_EXECUTABLE or PATH when omitted. */
+	readonly executable?: string;
+	/** "attached" uses `agy --server` against the detached shared server; "embedded" uses `--no-server`. Default: "attached". */
+	readonly serverMode?: AgyServerMode;
+	/** Turn transport: per-turn stream-json (default) or persistent bidirectional stream-json worker. */
+	readonly transport?: AgyTransportMode;
+	/** Run agy inside its OS terminal sandbox (`--sandbox`). Default: true. */
+	readonly sandbox?: boolean;
+	/** Agent execution mode passed via `--mode`. Default: "auto". */
+	readonly mode?: AgyExecutionMode;
+	/** Auto-approve tool permissions in headless mode (`--dangerously-skip-permissions`). Default: false. */
+	readonly dangerouslySkipPermissions?: boolean;
+	/** Default reasoning effort passed via `--effort`. */
+	readonly effort?: AgyEffortLevel;
+	/** Extra absolute workspace directories exposed via repeatable `--add-dir`. */
+	readonly addDirs?: readonly string[];
+	/** Optional session-only JSON settings file path passed via `--settings`. */
+	readonly settingsFile?: string;
+	/** Canonical state directory anchoring SQLite broker authority; defaults to `<home>/broker/agy`. */
+	readonly stateDir?: string;
+	/** Disable slash command and skill expansion in print mode (`--disable-slash-commands`). Default: false. */
+	readonly disableSlashCommands?: boolean;
+	/** Attach to an externally managed `agy server` rather than requiring `gajaeway-gateway broker`. Default: false. */
+	readonly attachExternalServer?: boolean;
+}
+
+export interface ResolvedAgyEngineConfig extends AgyEngineConfig {
+	readonly stateDir: string;
+}
 
 /** Upper bound on concurrently bound `work.run` lanes; more are refused with `lane_capacity`. */
 export const DEFAULT_WORK_MAX_LANES = 4;
@@ -194,8 +236,12 @@ export interface GatewayConfigFile {
 	readonly handoffTargets?: Readonly<Record<string, OriginRef>>;
 	/** Memory-maintenance settings. */
 	readonly memory?: MemoryConfig;
+	/** Runtime engine backing persona, monitor, and work sessions; defaults to `"gjc"`. */
+	readonly engine?: GatewayEngine;
 	/** Optional absolute path override for the broker agent directory. */
 	readonly gjc?: { readonly agentDir?: string } | undefined;
+	/** Configuration for the Antigravity CLI (`agy`) engine when `engine` is `"agy"`. */
+	readonly agy?: AgyEngineConfig | undefined;
 	/** SQLite journal mode; defaults to WAL. */
 	readonly sqlite?: { readonly journalMode?: SqliteJournalMode };
 	/** Chat notices around a stack restart; on unless `enabled` is false. */
@@ -286,7 +332,9 @@ export interface BotAudienceConfig {
 }
 
 export interface GatewayConfig extends GatewayConfigFile {
+	readonly engine?: GatewayEngine;
 	readonly gjc: { readonly agentDir: string };
+	readonly agy?: ResolvedAgyEngineConfig;
 	readonly home: string;
 	readonly configPath: string;
 	readonly socketPath: string;
@@ -951,6 +999,13 @@ function parseSlackConfig(value: unknown): SlackGatewayPolicy {
 	};
 }
 
+function parseEngine(value: unknown): GatewayEngine | undefined {
+	if (value === undefined) return undefined;
+	if (typeof value !== "string" || !GATEWAY_ENGINES.includes(value as GatewayEngine))
+		throw new ConfigError("config_invalid", `engine must be one of ${GATEWAY_ENGINES.join(", ")}`);
+	return value as GatewayEngine;
+}
+
 function parseGjcConfig(value: unknown): { readonly agentDir?: string } | undefined {
 	if (value === undefined) return undefined;
 	const input = requireObject(value, "gjc");
@@ -963,6 +1018,74 @@ function parseGjcConfig(value: unknown): { readonly agentDir?: string } | undefi
 		return agentDir ? { agentDir } : undefined;
 	}
 	return undefined;
+}
+
+function parseAgyConfig(value: unknown): AgyEngineConfig | undefined {
+	if (value === undefined) return undefined;
+	const section = "agy";
+	const input = requireObject(value, section);
+	const allowed = [
+		"executable",
+		"serverMode",
+		"transport",
+		"sandbox",
+		"mode",
+		"dangerouslySkipPermissions",
+		"effort",
+		"addDirs",
+		"settingsFile",
+		"stateDir",
+		"disableSlashCommands",
+		"attachExternalServer",
+	] as const;
+	if (Object.keys(input).some((key) => !allowed.includes(key as (typeof allowed)[number])))
+		throw new ConfigError("config_invalid", `${section} contains an unknown field`);
+	const executable = optionalString(input.executable, `${section} executable`);
+	if (executable !== undefined && !isAbsolute(executable))
+		throw new ConfigError("config_invalid", `${section} executable must be an absolute path`);
+	const serverMode = optionalString(input.serverMode, `${section} serverMode`);
+	if (serverMode !== undefined && !AGY_SERVER_MODES.includes(serverMode as AgyServerMode))
+		throw new ConfigError("config_invalid", `${section} serverMode must be one of ${AGY_SERVER_MODES.join(", ")}`);
+	const transport = optionalString(input.transport, `${section} transport`);
+	if (transport !== undefined && !AGY_TRANSPORT_MODES.includes(transport as AgyTransportMode))
+		throw new ConfigError("config_invalid", `${section} transport must be one of ${AGY_TRANSPORT_MODES.join(", ")}`);
+	if (input.sandbox !== undefined && typeof input.sandbox !== "boolean")
+		throw new ConfigError("config_invalid", `${section} sandbox must be a boolean`);
+	const mode = optionalString(input.mode, `${section} mode`);
+	if (mode !== undefined && !AGY_EXECUTION_MODES.includes(mode as AgyExecutionMode))
+		throw new ConfigError("config_invalid", `${section} mode must be one of ${AGY_EXECUTION_MODES.join(", ")}`);
+	if (input.dangerouslySkipPermissions !== undefined && typeof input.dangerouslySkipPermissions !== "boolean")
+		throw new ConfigError("config_invalid", `${section} dangerouslySkipPermissions must be a boolean`);
+	const effort = optionalString(input.effort, `${section} effort`);
+	if (effort !== undefined && !AGY_EFFORT_LEVELS.includes(effort as AgyEffortLevel))
+		throw new ConfigError("config_invalid", `${section} effort must be one of ${AGY_EFFORT_LEVELS.join(", ")}`);
+	const addDirs = input.addDirs === undefined ? undefined : parseAbsolutePaths(input.addDirs, `${section} addDirs`);
+	const settingsFile = optionalString(input.settingsFile, `${section} settingsFile`);
+	if (settingsFile !== undefined && !isAbsolute(settingsFile))
+		throw new ConfigError("config_invalid", `${section} settingsFile must be an absolute path`);
+	const stateDir = optionalString(input.stateDir, `${section} stateDir`);
+	if (stateDir !== undefined && !isAbsolute(stateDir))
+		throw new ConfigError("config_invalid", `${section} stateDir must be an absolute path`);
+	if (input.disableSlashCommands !== undefined && typeof input.disableSlashCommands !== "boolean")
+		throw new ConfigError("config_invalid", `${section} disableSlashCommands must be a boolean`);
+	if (input.attachExternalServer !== undefined && typeof input.attachExternalServer !== "boolean")
+		throw new ConfigError("config_invalid", `${section} attachExternalServer must be a boolean`);
+	return {
+		...(executable === undefined ? {} : { executable }),
+		...(serverMode === undefined ? {} : { serverMode: serverMode as AgyServerMode }),
+		...(transport === undefined ? {} : { transport: transport as AgyTransportMode }),
+		...(input.sandbox === undefined ? {} : { sandbox: input.sandbox }),
+		...(mode === undefined ? {} : { mode: mode as AgyExecutionMode }),
+		...(input.dangerouslySkipPermissions === undefined
+			? {}
+			: { dangerouslySkipPermissions: input.dangerouslySkipPermissions }),
+		...(effort === undefined ? {} : { effort: effort as AgyEffortLevel }),
+		...(addDirs === undefined ? {} : { addDirs }),
+		...(settingsFile === undefined ? {} : { settingsFile }),
+		...(stateDir === undefined ? {} : { stateDir }),
+		...(input.disableSlashCommands === undefined ? {} : { disableSlashCommands: input.disableSlashCommands }),
+		...(input.attachExternalServer === undefined ? {} : { attachExternalServer: input.attachExternalServer }),
+	};
 }
 
 function parseSqliteConfig(value: unknown): { readonly journalMode?: SqliteJournalMode } | undefined {
@@ -1002,6 +1125,8 @@ export function parseConfigFile(value: unknown): GatewayConfigFile {
 			"turnTimeoutMs was removed with persistent SDK sessions; use stallTimeoutMs for tail-silence detection (the terminal cutoff uses a separate fixed deadline)",
 		);
 	}
+	const engine = parseEngine(input.engine);
+	const agy = parseAgyConfig(input.agy);
 	const model = parseModel(input.model);
 	const serviceTier = parseServiceTier(input.serviceTier);
 	const runtime = parseRuntimeConfig(input.runtime);
@@ -1046,7 +1171,9 @@ export function parseConfigFile(value: unknown): GatewayConfigFile {
 		...(input.monitorCatchUp === undefined ? {} : { monitorCatchUp: parseMonitorCatchUp(input.monitorCatchUp) }),
 		...(parseInterimSpeech(input.interimSpeech) ? { interimSpeech: parseInterimSpeech(input.interimSpeech) } : {}),
 		...(input.memory === undefined ? {} : { memory: parseMemory(input.memory) }),
+		...(engine === undefined ? {} : { engine }),
 		...(parseGjcConfig(input.gjc) ? { gjc: parseGjcConfig(input.gjc) } : {}),
+		...(agy === undefined ? {} : { agy }),
 		...(input.locale === undefined ? {} : { locale: parseLocale(input.locale) }),
 		...(input.slack === undefined ? {} : { slack: parseSlackConfig(input.slack) }),
 	};
@@ -1104,9 +1231,12 @@ export async function loadConfig(
 		}
 	}
 	const overrides = options.overrides ?? {};
+	const layout = homeLayout(home);
 	return {
 		...fileConfig,
-		gjc: { ...fileConfig.gjc, agentDir: fileConfig.gjc?.agentDir ?? homeLayout(home).brokerAgentDir },
+		engine: fileConfig.engine ?? "gjc",
+		gjc: { ...fileConfig.gjc, agentDir: fileConfig.gjc?.agentDir ?? layout.brokerAgentDir },
+		agy: { ...fileConfig.agy, stateDir: fileConfig.agy?.stateDir ?? layout.agyStateDir },
 		home,
 		configPath,
 		socketPath: overrides.socketPath ?? fileConfig.socketPath ?? join(home, "gateway.sock"),
@@ -1193,7 +1323,9 @@ export const RESTART_REQUIRED_FIELDS = [
 	"memory",
 	"work",
 	"interimSpeech",
+	"engine",
 	"gjc",
+	"agy",
 	"sqlite",
 ] as const;
 

@@ -105,7 +105,6 @@ import { backupDatabase, integrityDatabase } from "../ops/backup";
 import { cycleResponse, RuntimeCycleProjector } from "../ops/cycle";
 import { OriginSilentAlerter } from "../ops/origin-silent";
 import { DEFAULT_SLO_DAYS, evaluateSlo, type SloRecorder } from "../ops/slo";
-import type { GlobalGjcClient } from "../orchestrator/broker";
 import { commandCompletionCheck } from "../orchestrator/completion-check";
 import { ghCheckStatusClient } from "../orchestrator/gh-checks";
 import { LaneGovernor } from "../orchestrator/lane-governor";
@@ -133,6 +132,7 @@ import {
 	sanitizeDiagnostic,
 	sanitizeDiagnosticDetail,
 } from "../orchestrator/rebind";
+import type { RuntimeBrokerClient } from "../orchestrator/runtime-client";
 import type { SessionPort } from "../orchestrator/session-port";
 import {
 	activeSessionPrincipalTokens,
@@ -360,7 +360,7 @@ export interface GatewayServerOptions {
 	/** Durable SLO recorder started only after the Unix socket is listening. */
 	readonly slo?: SloRecorder;
 	/** Only gateway-owned SDK commands and relays are closed after runtime work drains. */
-	readonly broker?: GlobalGjcClient;
+	readonly broker?: RuntimeBrokerClient;
 	/** Test seam: `/model set` provider models; production asks gjc through the broker (`gjc --list-models`). */
 	readonly listProviderModels?: () => Promise<readonly string[]>;
 	/** Per-process CLI overrides, reapplied on every live reload so they survive it. */
@@ -1525,9 +1525,9 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		clearTimeout(retentionBootTimer);
 	};
 	const brokerWithGeneration = options.broker as
-		| (GlobalGjcClient & {
-				onGeneration?: GlobalGjcClient["onGeneration"];
-				setOnStartupWedgeAlert?: GlobalGjcClient["setOnStartupWedgeAlert"];
+		| (RuntimeBrokerClient & {
+				onGeneration?: RuntimeBrokerClient["onGeneration"];
+				setOnStartupWedgeAlert?: RuntimeBrokerClient["setOnStartupWedgeAlert"];
 		  })
 		| undefined;
 	const stopBrokerGenerationListener =
@@ -1597,8 +1597,13 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		reactions: new ReactionBudget(),
 		botAudienceTurns,
 		cycle: new RuntimeCycleProjector(options.database, memory, {
+			engine: options.config.engine ?? "gjc",
 			maxLanes: lanes.maxLanes,
-			agentDir: options.config.gjc.agentDir,
+			agentDir:
+				options.broker?.agentDir ??
+				(options.config.engine === "agy"
+					? (options.config.agy?.stateDir ?? options.config.gjc.agentDir)
+					: options.config.gjc.agentDir),
 			home: options.config.home,
 			memoryRoot: memoryRoot(options.config.home),
 			gjcVersion: () => options.broker?.gjcVersion,

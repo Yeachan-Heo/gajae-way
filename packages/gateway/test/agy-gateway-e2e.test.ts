@@ -1,0 +1,263 @@
+import { describe, expect, test } from "bun:test";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { readServiceEngineConfig } from "../../cli/src/services";
+import { parseSetupArgs } from "../../cli/src/setup";
+import { GajaewayClient } from "../../sdk/src/index";
+import { bootGateway } from "../src/boot";
+import { parseConfigFile, RESTART_REQUIRED_FIELDS } from "../src/config";
+import { checkConfigFile, renderConfigCheck } from "../src/config-check";
+
+async function writeFakeAgyBinary(dir: string, logFile: string): Promise<string> {
+	const binPath = join(dir, "fake-agy");
+	const script = `#!/usr/bin/env bun
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+const args = process.argv.slice(2);
+if (args[0] === "--version") {
+  console.log("1.6.1");
+  process.exit(0);
+}
+if (args[0] === "server" && args[1] === "status") {
+  console.log("Status: running\\nPID: " + process.pid);
+  process.exit(0);
+}
+if (args[0] === "models") {
+  console.log("gemini-4-neon-high            Gemini Neon (High)");
+  console.log("claude-opus-5-5-high          Claude Opus 5.5 (High)");
+  process.exit(0);
+}
+
+const convIdx = args.indexOf("--conversation");
+const convFile = join(${JSON.stringify(dir)}, "conv-seq.txt");
+let convId = convIdx >= 0 ? args[convIdx + 1] : undefined;
+if (!convId) {
+  const next = existsSync(convFile) ? Number(readFileSync(convFile, "utf8")) + 1 : 1;
+  writeFileSync(convFile, String(next));
+  convId = "agy-e2e-conv-" + next;
+}
+
+const stdinText = await new Response(Bun.stdin.stream()).text();
+const lines = stdinText.split("\\n").filter((l) => l.trim().length > 0);
+const last = lines.length > 0 ? JSON.parse(lines[lines.length - 1]) : { message: { content: "" } };
+const content = String(last.message?.content ?? "");
+appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ args, convId, content }) + "\\n");
+
+console.log(JSON.stringify({ event: "init", conversation_id: convId, init: { model: "gemini-4-neon-high", cwd: process.cwd() } }));
+console.log(JSON.stringify({ event: "step_update", step_update: { conversation_id: convId, step_index: 0, state: "DONE", step_type: "user_input" } }));
+const reply = "AGY_REPLY[" + convId + "] " + content.slice(-40).replace(/\\s+/g, " ").trim();
+console.log(JSON.stringify({ event: "step_update", step_update: { conversation_id: convId, step_index: 1, state: "DONE", step_type: "agent_response", text_delta: reply } }));
+console.log(JSON.stringify({ event: "result", result: { conversation_id: convId, status: "SUCCESS", response: reply, duration_seconds: 0.05, num_turns: 1, usage: { input_tokens: 50, output_tokens: 15, total_tokens: 65 } } }));
+`;
+	await writeFile(binPath, script, { mode: 0o755 });
+	await chmod(binPath, 0o755);
+	return binPath;
+}
+
+describe("agy engine end-to-end", () => {
+	test("config schema, config-check, CLI setup, and service engine config validate engine=agy", async () => {
+		const dir = await mkdtemp(join(tmpdir(), "gajaeway-agy-cfg-"));
+		try {
+			const configPath = join(dir, "config.json");
+			const raw = {
+				schemaVersion: 1,
+				engine: "agy",
+				agy: {
+					executable: "/usr/local/bin/agy",
+					serverMode: "attached",
+					transport: "per-turn",
+					sandbox: true,
+					mode: "auto",
+					dangerouslySkipPermissions: true,
+					effort: "high",
+					addDirs: ["/tmp"],
+					attachExternalServer: true,
+				},
+			};
+			const parsed = parseConfigFile(raw);
+			expect(parsed.engine).toBe("agy");
+			expect(parsed.agy?.serverMode).toBe("attached");
+			expect(RESTART_REQUIRED_FIELDS).toContain("engine");
+			expect(RESTART_REQUIRED_FIELDS).toContain("agy");
+
+			await writeFile(configPath, JSON.stringify(raw));
+			const check = await checkConfigFile(configPath);
+			expect(check.ok).toBe(true);
+			if (check.ok) {
+				expect(check.engine).toBe("agy");
+				expect(renderConfigCheck(check).join("\n")).toContain("engine: agy");
+			}
+
+			const svc = await readServiceEngineConfig(dir);
+			expect(svc).toEqual({ engine: "agy", skipBrokerUnit: true });
+
+			const setupArgs = parseSetupArgs(["--from-env", "--engine", "agy", "--adapters", "slack,discord"]);
+			expect(setupArgs.engine).toBe("agy");
+			expect(setupArgs.adapters).toEqual(["slack", "discord"]);
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("boots full gateway with engine=agy and serves isolated Slack + Discord rooms with --conversation resume and /new", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-e2e-"));
+		const binDir = join(home, "bin");
+		await mkdir(binDir, { recursive: true });
+		const logFile = join(home, "agy-calls.jsonl");
+		const fakeAgy = await writeFakeAgyBinary(binDir, logFile);
+
+		const socketPath = join(home, "gateway.sock");
+		await writeFile(
+			join(home, "config.json"),
+			JSON.stringify(
+				{
+					schemaVersion: 1,
+					engine: "agy",
+					socketPath,
+					dmPolicy: "open",
+					memory: { seedDefaultMonitors: false },
+					channels: {
+						"slack:C-SLACK-1": { engagement: "open" },
+						"discord:D-DISCORD-1": { engagement: "open" },
+					},
+					agy: {
+						executable: fakeAgy,
+						serverMode: "attached",
+						sandbox: true,
+						mode: "auto",
+						dangerouslySkipPermissions: true,
+					},
+				},
+				null,
+				2,
+			),
+		);
+
+		const gateway = await bootGateway({ home });
+		const deliveries: Array<{ readonly originKey: string; readonly text: string; readonly deliveryId: string }> = [];
+		let client: GajaewayClient | undefined;
+		try {
+			expect(gateway.broker.engine).toBe("agy");
+			expect(gateway.broker.runtimeVersion).toBe("1.6.1");
+
+			client = await GajaewayClient.connectSocket(socketPath, {
+				clientName: "agy-e2e-test",
+			});
+			client.onChatMessage((message) => {
+				const key = `${message.origin.platform}/${message.origin.kind}/${message.origin.conversationId}`;
+				deliveries.push({
+					originKey: key,
+					text: message.text,
+					deliveryId: message.deliveryId ?? "",
+				});
+				if (message.deliveryId) {
+					void client?.request("delivery.ack", { deliveryId: message.deliveryId }).catch(() => {});
+				}
+			});
+
+			// 1. Slack room turn 1
+			await client.request("chat.send", {
+				messageId: "sl-1",
+				origin: { platform: "slack", kind: "channel", conversationId: "C-SLACK-1" },
+				text: "hello from slack turn 1",
+				engagement: { mentioned: true, explicitMention: true, group: true, authorId: "U-SL", authorName: "Alice" },
+			});
+			await waitUntil(() =>
+				deliveries.some((d) => d.originKey === "slack/channel/C-SLACK-1" && d.text.includes("AGY_REPLY")),
+			);
+			const slackReply1 = deliveries.find(
+				(d) => d.originKey === "slack/channel/C-SLACK-1" && d.text.includes("AGY_REPLY"),
+			);
+			const slackConv1 = slackReply1?.text.match(/AGY_REPLY\[(agy-e2e-conv-\d+)\]/)?.[1];
+			expect(slackConv1).toBeDefined();
+
+			// 2. Discord room turn 1 (isolated conversation ID)
+			await client.request("chat.send", {
+				messageId: "dc-1",
+				origin: { platform: "discord", kind: "channel", conversationId: "D-DISCORD-1" },
+				text: "hello from discord turn 1",
+				engagement: { mentioned: true, explicitMention: true, group: true, authorId: "U-DC", authorName: "Bob" },
+			});
+			await waitUntil(() =>
+				deliveries.some((d) => d.originKey === "discord/channel/D-DISCORD-1" && d.text.includes("AGY_REPLY")),
+			);
+			const discordReply1 = deliveries.find(
+				(d) => d.originKey === "discord/channel/D-DISCORD-1" && d.text.includes("AGY_REPLY"),
+			);
+			const discordConv1 = discordReply1?.text.match(/AGY_REPLY\[(agy-e2e-conv-\d+)\]/)?.[1];
+			expect(discordConv1).toBeDefined();
+			expect(discordConv1).not.toBe(slackConv1);
+
+			// 3. Slack room turn 2 MUST resume slackConv1 via --conversation
+			const beforeSlack2 = deliveries.length;
+			await client.request("chat.send", {
+				messageId: "sl-2",
+				origin: { platform: "slack", kind: "channel", conversationId: "C-SLACK-1" },
+				text: "follow up on slack turn 2",
+				engagement: { mentioned: true, explicitMention: true, group: true, authorId: "U-SL", authorName: "Alice" },
+			});
+			await waitUntil(() =>
+				deliveries
+					.slice(beforeSlack2)
+					.some((d) => d.originKey === "slack/channel/C-SLACK-1" && d.text.includes(`AGY_REPLY[${slackConv1}]`)),
+			);
+
+			// 4. `/new` in Slack rotates only Slack's epoch -> fresh agy conversation
+			await client.request("chat.send", {
+				messageId: "sl-new",
+				origin: { platform: "slack", kind: "channel", conversationId: "C-SLACK-1" },
+				text: "/new",
+				engagement: { mentioned: true, explicitMention: true, group: true, authorId: "U-SL", authorName: "Alice" },
+			});
+			const beforeSlack3 = deliveries.length;
+			await client.request("chat.send", {
+				messageId: "sl-3",
+				origin: { platform: "slack", kind: "channel", conversationId: "C-SLACK-1" },
+				text: "after new epoch slack turn 3",
+				engagement: { mentioned: true, explicitMention: true, group: true, authorId: "U-SL", authorName: "Alice" },
+			});
+			await waitUntil(() =>
+				deliveries
+					.slice(beforeSlack3)
+					.some(
+						(d) =>
+							d.originKey === "slack/channel/C-SLACK-1" &&
+							d.text.includes("AGY_REPLY") &&
+							!d.text.includes(`[${slackConv1}]`),
+					),
+			);
+
+			// 4. Verify `/model` catalog pulls from `agy models` and `ops.cycle` has no gjc-only gates
+			const models = await gateway.broker.listAvailableModels();
+			expect(models).toEqual(["gemini-4-neon-high", "claude-opus-5-5-high"]);
+			const cycle = await client.opsCycle();
+			expect(cycle.gates).toEqual([]);
+			expect(cycle.phase).not.toBe("degraded");
+			expect(cycle.brokerAgent).toBeNull();
+
+			// Verify fake-agy actually received `--conversation <slackConv1>` on turn 2
+			const rawCalls = (await readFile(logFile, "utf8"))
+				.trim()
+				.split("\n")
+				.map((l) => JSON.parse(l) as { args: string[]; convId: string; content: string });
+			const slackTurn2Call = rawCalls.find((c) => c.content.includes("follow up on slack turn 2"));
+			expect(slackTurn2Call?.args).toContain("--conversation");
+			expect(slackTurn2Call?.convId).toBe(slackConv1);
+		} finally {
+			await client?.close().catch(() => {});
+			await gateway.stop("test complete");
+			await rm(home, { recursive: true, force: true });
+		}
+	}, 20_000);
+});
+
+async function waitUntil(predicate: () => boolean, timeoutMs = 10_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (predicate()) return;
+		await Bun.sleep(25);
+	}
+	throw new Error(`waitUntil timed out after ${timeoutMs}ms`);
+}

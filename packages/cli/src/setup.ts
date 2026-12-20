@@ -19,6 +19,8 @@ import { printDiscordBotReady, printDiscordSetupGuide } from "./discord-setup";
 
 export const SETUP_PLATFORMS = ["discord", "slack", "telegram"] as const;
 export type SetupPlatform = (typeof SETUP_PLATFORMS)[number];
+export const SETUP_ENGINES = ["gjc", "agy"] as const;
+export type SetupEngine = (typeof SETUP_ENGINES)[number];
 
 /** Environment variables `--from-env` reads. Tokens have no flag spelling on purpose. */
 export const SETUP_ENV = {
@@ -31,7 +33,7 @@ export const SETUP_ENV = {
 } as const;
 
 export const SETUP_USAGE =
-	"usage: gajaeway setup [--from-env] [--adapters discord,slack,telegram] [--owner ID[,ID...]] [--discord-app-id ID] | setup --status | setup --broker-agent [--from DIR]";
+	"usage: gajaeway setup [--from-env] [--engine gjc|agy] [--adapters discord,slack,telegram] [--owner ID[,ID...]] [--discord-app-id ID] | setup --status | setup --broker-agent [--from DIR]";
 
 /** Secret file names under `$GAJAEWAY_HOME/secrets`, matching docs/deployment.md. */
 export const SECRET_FILES = {
@@ -62,6 +64,7 @@ export function redact(text: string, secrets: Iterable<string>): string {
 export interface ParsedSetupArgs {
 	readonly mode: "setup" | "status" | "broker-agent";
 	readonly fromEnv: boolean;
+	readonly engine?: SetupEngine;
 	readonly adapters?: readonly SetupPlatform[];
 	readonly owners: readonly string[];
 	readonly discordAppId?: string;
@@ -73,6 +76,7 @@ export function parseSetupArgs(args: readonly string[]): ParsedSetupArgs {
 	let status = false;
 	let brokerAgent = false;
 	let from: string | undefined;
+	let engine: SetupEngine | undefined;
 	let adapters: SetupPlatform[] | undefined;
 	const owners: string[] = [];
 	let discordAppId: string | undefined;
@@ -86,6 +90,11 @@ export function parseSetupArgs(args: readonly string[]): ParsedSetupArgs {
 			if (value === undefined || value.trim() === "" || value.startsWith("--"))
 				throw new SetupError(`${flag} expects a value\n${SETUP_USAGE}`);
 			from = value;
+		} else if (flag === "--engine") {
+			const value = args[++i]?.trim();
+			if (!value || !(SETUP_ENGINES as readonly string[]).includes(value))
+				throw new SetupError(`--engine expects one of ${SETUP_ENGINES.join(", ")}\n${SETUP_USAGE}`);
+			engine = value as SetupEngine;
 		} else if (flag === "--adapters" || flag === "--owner" || flag === "--discord-app-id") {
 			const value = args[++i];
 			if (value === undefined || value.trim() === "" || value.startsWith("--"))
@@ -99,9 +108,12 @@ export function parseSetupArgs(args: readonly string[]): ParsedSetupArgs {
 			);
 		} else throw new SetupError(`unknown option: ${flag.split("=")[0]}\n${SETUP_USAGE}`);
 	}
-	if (status && (fromEnv || brokerAgent || from !== undefined || adapters || owners.length > 0 || discordAppId))
+	if (
+		status &&
+		(fromEnv || brokerAgent || from !== undefined || engine || adapters || owners.length > 0 || discordAppId)
+	)
 		throw new SetupError(`--status takes no other options\n${SETUP_USAGE}`);
-	if (brokerAgent && (fromEnv || adapters || owners.length > 0 || discordAppId))
+	if (brokerAgent && (fromEnv || engine || adapters || owners.length > 0 || discordAppId))
 		throw new SetupError(
 			`--broker-agent is standalone and cannot be combined with adapter setup options\n${SETUP_USAGE}`,
 		);
@@ -109,6 +121,7 @@ export function parseSetupArgs(args: readonly string[]): ParsedSetupArgs {
 	return {
 		mode: status ? "status" : brokerAgent ? "broker-agent" : "setup",
 		fromEnv,
+		...(engine ? { engine } : {}),
 		...(adapters ? { adapters } : {}),
 		owners,
 		...(discordAppId ? { discordAppId } : {}),
@@ -398,6 +411,7 @@ export interface ApplySetupOptions {
 	readonly home: string;
 	readonly tokens: SetupTokens;
 	readonly owners: readonly string[];
+	readonly engine?: SetupEngine;
 	/**
 	 * Retained so a call site can hand setup the ids it resolved (#862), but
 	 * deliberately unused for authorization: membership- or lookup-derived ids
@@ -490,6 +504,7 @@ export async function applySetup(options: ApplySetupOptions): Promise<AppliedSet
 	const ownerTarget = existingOwnerTarget ?? undefined;
 	const config = {
 		...base,
+		...(options.engine ? { engine: options.engine } : {}),
 		credentials: { ...previousCredentials, ...credentials },
 		...(owners.length > 0 ? { mentionAllowlist: owners } : {}),
 		...(ownerTarget ? { ownerTarget } : {}),
@@ -722,6 +737,7 @@ export async function runSetup(args: readonly string[], options: RunSetupOptions
 			home: options.home,
 			tokens,
 			owners,
+			...(parsed.engine ? { engine: parsed.engine } : {}),
 			...(discordIdentity?.ownerIds ? { appOwnerIds: discordIdentity.ownerIds } : {}),
 		});
 		for (const path of applied.written) log(`wrote ${path}`);

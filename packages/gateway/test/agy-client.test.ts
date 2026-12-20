@@ -1,0 +1,114 @@
+import { describe, expect, test } from "bun:test";
+import { AgyClient, compareSemver, parseAgyServerStatus, parseAgyVersion } from "../src/orchestrator/agy-client";
+import { isBrokerUnavailable, type SpawnFn } from "../src/orchestrator/broker";
+
+function makeFakeSpawn(
+	handler: (cmd: readonly string[]) => { exitCode: number; stdout?: string; stderr?: string },
+): SpawnFn {
+	return ((cmd: readonly string[]) => {
+		const res = handler(cmd);
+		const stdout = new ReadableStream<Uint8Array>({
+			start(controller) {
+				if (res.stdout) controller.enqueue(new TextEncoder().encode(res.stdout));
+				controller.close();
+			},
+		});
+		const stderr = new ReadableStream<Uint8Array>({
+			start(controller) {
+				if (res.stderr) controller.enqueue(new TextEncoder().encode(res.stderr));
+				controller.close();
+			},
+		});
+		return {
+			pid: 4242,
+			stdout,
+			stderr,
+			stdin: undefined,
+			exited: Promise.resolve(res.exitCode),
+			kill() {},
+		};
+	}) as unknown as SpawnFn;
+}
+
+describe("AgyClient", () => {
+	test("parseAgyVersion and compareSemver", () => {
+		expect(parseAgyVersion("1.6.1\n")).toBe("1.6.1");
+		expect(parseAgyVersion("agy version 1.6.0-beta")).toBe("1.6.0");
+		expect(compareSemver("1.6.1", "1.6.0")).toBeGreaterThan(0);
+		expect(compareSemver("1.5.9", "1.6.0")).toBeLessThan(0);
+		expect(compareSemver("1.6.0", "1.6.0")).toBe(0);
+	});
+
+	test("parseAgyServerStatus distinguishes active and inactive server states", () => {
+		expect(parseAgyServerStatus(0, "Status: inactive\n", "")).toEqual({ active: false, raw: "Status: inactive" });
+		expect(parseAgyServerStatus(0, "Status: running\nPID: 12345\n", "")).toEqual({
+			active: true,
+			pid: 12345,
+			raw: "Status: running\nPID: 12345",
+		});
+		expect(parseAgyServerStatus(1, "", "connection refused").active).toBe(false);
+	});
+
+	test("preflight enforces >= 1.6.0 and classifies inactive server as broker_unavailable", async () => {
+		let serverActive = false;
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: "/tmp/agy-state-test",
+			serverMode: "attached",
+			spawn: makeFakeSpawn((cmd) => {
+				if (cmd[1] === "--version") return { exitCode: 0, stdout: "1.6.1\n" };
+				if (cmd[1] === "server" && cmd[2] === "status") {
+					return serverActive
+						? { exitCode: 0, stdout: "Status: running\nPID: 9001\n" }
+						: { exitCode: 0, stdout: "Status: inactive\n" };
+				}
+				if (cmd[1] === "models") {
+					return { exitCode: 0, stdout: "gemini-4-neon-high  Gemini Neon (High)\nclaude-opus-5-5-high  Claude\n" };
+				}
+				return { exitCode: 1, stderr: "unexpected" };
+			}),
+		});
+
+		try {
+			await client.preflight();
+			throw new Error("expected preflight to reject while server inactive");
+		} catch (error) {
+			expect(isBrokerUnavailable(error)).toBe(true);
+		}
+
+		serverActive = true;
+		await client.preflight();
+		expect(client.runtimeVersion).toBe("1.6.1");
+		expect(client.gjcVersion).toBe("1.6.1");
+
+		const generations: number[] = [];
+		client.onGeneration((gen) => generations.push(gen));
+		await client.start();
+		expect(client.isAvailable).toBe(true);
+		expect(generations).toEqual([1]);
+
+		const models = await client.listAvailableModels();
+		expect(models).toEqual(["gemini-4-neon-high", "claude-opus-5-5-high"]);
+
+		const verdict = await client.judgeLiveness();
+		expect(verdict.state).toBe("live");
+		await client.stop();
+		expect(client.isAvailable).toBe(false);
+	});
+
+	test("preflight rejects agy < 1.6.0 as permanent error (not broker_unavailable)", async () => {
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: "/tmp/agy-state-old",
+			serverMode: "embedded",
+			spawn: makeFakeSpawn(() => ({ exitCode: 0, stdout: "1.5.2\n" })),
+		});
+		try {
+			await client.preflight();
+			throw new Error("expected version rejection");
+		} catch (error) {
+			expect(isBrokerUnavailable(error)).toBe(false);
+			expect((error as Error).message).toContain("requires agy >= 1.6.0");
+		}
+	});
+});

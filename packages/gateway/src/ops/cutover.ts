@@ -43,12 +43,16 @@ export async function runCutover(input: {
 		return await withGatewayLease(config.home, async () => {
 			await assertNoRestoreJournal(config.home);
 			const targetPath = await realpath(agentDir);
-			if (!config.gjc?.agentDir || targetPath !== config.gjc.agentDir) {
-				throw new Error("cutover_config_mismatch: --agent-dir must resolve to config.gjc.agentDir");
+			const engine = config.engine ?? "gjc";
+			const expectedDir =
+				engine === "agy" ? (config.agy?.stateDir ?? homeLayout(config.home).agyStateDir) : config.gjc?.agentDir;
+			const expectedLabel = engine === "agy" ? "config.agy.stateDir" : "config.gjc.agentDir";
+			if (!expectedDir || targetPath !== expectedDir) {
+				throw new Error(`cutover_config_mismatch: --agent-dir must resolve to ${expectedLabel}`);
 			}
 			const targetAuthority: BrokerAuthority = {
 				canonicalAgentDir: targetPath,
-				identity: `gjc:${targetPath}`,
+				identity: `${engine}:${targetPath}`,
 			};
 			const database = await Store.openAdministrative(homeLayout(config.home).db);
 			try {

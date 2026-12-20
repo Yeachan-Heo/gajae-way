@@ -417,6 +417,43 @@ export function currentPlatform(): ServicePlatform {
 	throw new Error(`unsupported service platform: ${process.platform}`);
 }
 
+export interface ServiceEngineConfig {
+	readonly engine: "gjc" | "agy";
+	readonly skipBrokerUnit: boolean;
+}
+
+/**
+ * Reads `engine` and broker-unit preference from `<home>/config.json`.
+ * Defaults to `{ engine: "gjc", skipBrokerUnit: false }` when absent.
+ */
+export async function readServiceEngineConfig(home: string): Promise<ServiceEngineConfig> {
+	const configPath = join(home, "config.json");
+	let raw: string;
+	try {
+		raw = await readFile(configPath, "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { engine: "gjc", skipBrokerUnit: false };
+		throw error;
+	}
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(raw);
+	} catch {
+		return { engine: "gjc", skipBrokerUnit: false };
+	}
+	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+		return { engine: "gjc", skipBrokerUnit: false };
+	}
+	const record = parsed as Record<string, unknown>;
+	const engine = record.engine === "agy" ? "agy" : "gjc";
+	const agy =
+		record.agy && typeof record.agy === "object" && !Array.isArray(record.agy)
+			? (record.agy as Record<string, unknown>)
+			: undefined;
+	const skipBrokerUnit = engine === "agy" && (agy?.attachExternalServer === true || agy?.serverMode === "embedded");
+	return { engine, skipBrokerUnit };
+}
+
 async function readRuntime(home: string): Promise<RuntimeConfig | undefined> {
 	const configPath = join(home, "config.json");
 	let raw: string;
@@ -499,6 +536,7 @@ export async function installServices(options: InstallServicesOptions): Promise<
 			? expandHome(options.launchAgentsDir ?? join(userHome, "Library", "LaunchAgents"), userHome)
 			: expandHome(options.unitDir ?? systemdUnitDir(env, userHome), userHome);
 	const runtime = await readRuntime(home);
+	const engineConfig = await readServiceEngineConfig(home);
 	const path = await resolvePath({
 		binDir,
 		home: userHome,
@@ -509,6 +547,7 @@ export async function installServices(options: InstallServicesOptions): Promise<
 	await mkdir(targetDir, { recursive: true, mode: 0o700 });
 	const specs: ServiceSpec[] = [];
 	for (const spec of SERVICE_SPECS) {
+		if (spec.id === "broker" && engineConfig.skipBrokerUnit) continue;
 		if (!(await Bun.file(join(binDir, spec.binary)).exists())) continue;
 		const adapterConfig = adapterConfigPath(home, spec.id);
 		if (options.configuredAdaptersOnly && adapterConfig !== undefined && !(await Bun.file(adapterConfig).exists()))
