@@ -768,14 +768,26 @@ export function captureEntryFields(
 	};
 }
 
+/**
+ * The timestamp a capture is filed under. Admission records it on the intent row,
+ * and recovery reuses that value so a capture written or restored after midnight
+ * still lands in the daily file and heading of the event it captured.
+ */
+function captureTimestamp(capturedAt?: string | Date): string {
+	const parsed = capturedAt === undefined ? new Date() : capturedAt instanceof Date ? capturedAt : new Date(capturedAt);
+	return Number.isFinite(parsed.getTime()) ? parsed.toISOString() : new Date().toISOString();
+}
+
 export async function appendDaily(
 	root: string,
 	originRefJson: string,
 	userText: string,
 	replyText: string,
 	intentId?: string,
+	capturedAt?: string | Date,
 ): Promise<string> {
-	const date = new Date().toISOString().slice(0, 10);
+	const timestamp = captureTimestamp(capturedAt);
+	const date = timestamp.slice(0, 10);
 	// Resolved, never hardcoded: a deployment that re-roots the capture axis in
 	// axes.json would otherwise append into a directory nothing creates, and every
 	// turn would lose its capture to ENOENT.
@@ -783,7 +795,7 @@ export async function appendDaily(
 	const path = join(root, await captureRoot(root, registry), `${date}.md`);
 	const fields = captureEntryFields(originRefJson, userText, replyText, intentId);
 	const intentMarker = fields.intentId ? `- intent-id: ${fields.intentId}\n` : "";
-	const entry = `\n## ${new Date().toISOString()}\n\n- origin: ${fields.origin}\n${intentMarker}- user: ${fields.user}\n- reply: ${fields.reply}\n`;
+	const entry = `\n## ${timestamp}\n\n- origin: ${fields.origin}\n${intentMarker}- user: ${fields.user}\n- reply: ${fields.reply}\n`;
 	await appendFile(path, entry, { encoding: "utf8" });
 	await regenerateMap(root, registry);
 	return relative(root, path).replaceAll("\\", "/");

@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -333,6 +334,118 @@ test("issue #1013: ignored untracked capture is quarantined instead of an empty 
 	expect(await memoryGit(root, ["rev-parse", "HEAD"])).toBe(before);
 	const commits = await memoryGit(root, ["log", "--format=%H", "--grep", `Gajaeway-Mutation-Id: ${id}`]);
 	expect(commits.trim()).toBe("");
+});
+
+test("issue #1013: redrive cannot receipt an ignored capture through an unrelated commit", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-memory-ignored-redrive-"));
+	const root = await initializeMemory(home);
+	const db = await Store.open(join(home, "gateway.db"));
+	database = db;
+	const id = "ignored-capture-redrive";
+	const payload = { originRefJson: "{}", userText: "ignored redrive content", replyText: "ignored redrive reply" };
+	const capture = await appendDaily(root, payload.originRefJson, payload.userText, payload.replyText, id);
+	await writeFile(join(root, ".gitignore"), `${capture.split("/")[0]}/\n`);
+	await mkdir(join(root, "ops"), { recursive: true });
+	await writeFile(join(root, "ops", "notes.md"), "# baseline\n");
+	await memoryGit(root, ["add", "--all", "."]);
+	await new CorpusWriter(root).commit("other writer commits baseline corpus");
+	expect(await memoryGit(root, ["ls-files"])).not.toContain(capture);
+	const before = (await memoryGit(root, ["rev-parse", "HEAD"])).trim();
+	// The quarantine came from a transient failure, so redrive retries it. An
+	// unrelated tracked corpus edit is unstaged when redrive stages everything.
+	await writeFile(join(root, "ops", "notes.md"), "# unrelated tracked edit\n");
+	db.transaction((tx) => {
+		db.memory.createIntent(tx, { id, kind: "daily_capture", payloadJson: JSON.stringify(payload) });
+		db.memory.update(tx, id, "written");
+		db.memory.quarantine(tx, id, "Error: transient commit failure");
+	});
+	const warning = spyOn(console, "warn").mockImplementation(() => {});
+	try {
+		const queue = new MemoryClosureQueue(db, home);
+		await queue.initialize();
+		expect(db.memory.get(id)).toMatchObject({ state: "quarantined" });
+		expect(await queue.redriveQuarantined()).toBe(0);
+	} finally {
+		warning.mockRestore();
+	}
+	// The ignored capture exists only in the worktree, so no commit may carry the
+	// trailer recovery would later trust as durable evidence.
+	expect(db.memory.get(id)).toMatchObject({ state: "quarantined" });
+	expect(db.memory.get(id)?.quarantine_reason).toContain("content not found");
+	expect((await memoryGit(root, ["rev-parse", "HEAD"])).trim()).toBe(before);
+	const commits = await memoryGit(root, ["log", "--format=%H", "--grep", `Gajaeway-Mutation-Id: ${id}`]);
+	expect(commits.trim()).toBe("");
+	expect(await memoryGit(root, ["ls-files"])).not.toContain(capture);
+	expect(await readFile(join(root, capture), "utf8")).toContain(`- intent-id: ${id}`);
+	// The unrelated edit was staged by the attempt, but never committed under a
+	// trailer for a capture the commit does not contain.
+	const staged = await memoryGit(root, ["diff", "--cached", "--name-only"]);
+	expect(staged).toContain("ops/notes.md");
+	expect(staged).not.toContain(capture);
+});
+
+test("issue #1013: initial append and restore keep the admission timestamp", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-memory-original-time-"));
+	const root = await initializeMemory(home);
+	const db = await Store.open(join(home, "gateway.db"));
+	database = db;
+	const queued = "original-time-queued";
+	const restored = "original-time-restored";
+	const queuedAt = "2026-12-18T23:40:00.000Z";
+	const restoredAt = "2026-12-19T23:50:00.000Z";
+	const queuedPayload = { originRefJson: "{}", userText: "queued capture", replyText: "queued reply" };
+	const restoredPayload = { originRefJson: "{}", userText: "restored capture", replyText: "restored reply" };
+	db.transaction((tx) => {
+		db.memory.createIntent(tx, { id: queued, kind: "daily_capture", payloadJson: JSON.stringify(queuedPayload) });
+		db.memory.createIntent(tx, { id: restored, kind: "daily_capture", payloadJson: JSON.stringify(restoredPayload) });
+		db.memory.update(tx, restored, "written");
+	});
+	// Admission persists created_at; a later append or restore must file the entry
+	// under that event time, not under the clock of the day recovery happens to run.
+	const raw = new Database(join(home, "gateway.db"));
+	try {
+		raw.run("UPDATE memory_intents SET created_at = ?, updated_at = ? WHERE id = ?", [queuedAt, queuedAt, queued]);
+		raw.run("UPDATE memory_intents SET created_at = ?, updated_at = ? WHERE id = ?", [
+			restoredAt,
+			restoredAt,
+			restored,
+		]);
+	} finally {
+		raw.close();
+	}
+	expect(db.memory.get(queued)?.created_at).toBe(queuedAt);
+	expect(db.memory.get(restored)?.created_at).toBe(restoredAt);
+
+	const queue = new MemoryClosureQueue(db, home);
+	await queue.initialize();
+	expect(db.memory.get(queued)).toMatchObject({ state: "receipted", quarantine_reason: null });
+	expect(db.memory.get(restored)).toMatchObject({ state: "receipted", quarantine_reason: null });
+
+	const queuedDaily = join(root, "daily", "2026-12-18.md");
+	const restoredDaily = join(root, "daily", "2026-12-19.md");
+	const queuedBody = await readFile(queuedDaily, "utf8");
+	const restoredBody = await readFile(restoredDaily, "utf8");
+	expect(queuedBody).toContain(`## ${queuedAt}`);
+	expect(queuedBody).toContain("- user: queued capture");
+	expect(restoredBody).toContain(`## ${restoredAt}`);
+	expect(restoredBody).toContain("- user: restored capture");
+	for (const [id, expectedPath] of [
+		[queued, "daily/2026-12-18.md"],
+		[restored, "daily/2026-12-19.md"],
+	] as const) {
+		const commit = (
+			await memoryGit(root, ["log", "--format=%H", "-1", "--grep", `Gajaeway-Mutation-Id: ${id}`])
+		).trim();
+		expect(commit).not.toBe("");
+		const changed = await memoryGit(root, ["diff-tree", "--root", "--no-commit-id", "--name-only", "-r", commit]);
+		expect(changed).toContain(expectedPath);
+	}
+	const today = join(root, "daily", `${new Date().toISOString().slice(0, 10)}.md`);
+	if (today !== queuedDaily && today !== restoredDaily) {
+		const todayBody = await readFile(today, "utf8").catch(() => "");
+		expect(todayBody).not.toContain("queued capture");
+		expect(todayBody).not.toContain("restored capture");
+	}
 });
 
 test("issue #1013: inline marker text cannot certify a missing intent entry", async () => {

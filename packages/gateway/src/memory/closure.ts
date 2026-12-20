@@ -247,7 +247,14 @@ export class MemoryClosureQueue {
 		// appendDaily regenerates the map; the enclosing FIFO task keeps its file
 		// write and later commit together with all other memory writes.
 		if (state === "queued") {
-			capturePath = await appendDaily(root, mutation.originRefJson, mutation.userText, mutation.replyText, intent.id);
+			capturePath = await appendDaily(
+				root,
+				mutation.originRefJson,
+				mutation.userText,
+				mutation.replyText,
+				intent.id,
+				intent.created_at,
+			);
 			this.#database.transaction((tx) => this.#database.memory.update(tx, intent.id, "written"));
 			state = "written";
 			this.#kill("after-write");
@@ -266,19 +273,32 @@ export class MemoryClosureQueue {
 				(capturePath !== undefined && (await this.#fileHasIntent(join(root, capturePath), intent.id, mutation))) ||
 				(await this.#hasIntentContent(root, intent.id, mutation));
 			if (!hasContent)
-				capturePath = await appendDaily(root, mutation.originRefJson, mutation.userText, mutation.replyText, intent.id);
+				capturePath = await appendDaily(
+					root,
+					mutation.originRefJson,
+					mutation.userText,
+					mutation.replyText,
+					intent.id,
+					intent.created_at,
+				);
 
 			const writer = this.getWriter(root);
 			const trailer = `Gajaeway-Mutation-Id: ${intent.id}`;
 			await memoryGit(root, ["add", "--all", "."]);
+			// The exact capture must be in the index, which is the tree this commit
+			// records, not only in the worktree. An ignored capture is invisible to
+			// `git add --all`, so an unrelated staged edit would otherwise produce a
+			// non-empty commit carrying this intent's trailer while the capture stayed
+			// untracked forever (and a staged removal could drop a HEAD capture).
+			if (!(await this.#hasIndexedIntentContent(root, intent.id, mutation))) {
+				const reference = await this.#contentReference(root, intent);
+				throw new MemoryContentNotFoundError(intent.id, reference, this.#intentAgeMs(intent));
+			}
 			let intentCommit = await writer.commit("Memory mutation", trailer);
 
-			// Nothing staged means another writer committed our entry without this
-			// intent's mutation trailer. Verify the entry is in HEAD, not only in
-			// the working tree (an untracked ignored capture is not in Git history),
-			// then record the trailer in an empty commit so crash recovery has durable evidence.
-			if (!intentCommit && (await this.#hasCommittedIntentContent(root, intent.id, mutation)))
-				intentCommit = await writer.commit("Memory mutation", trailer, { allowEmpty: true });
+			// Nothing staged means the capture already reached HEAD through another
+			// writer; record the trailer in an empty commit for durable recovery evidence.
+			if (!intentCommit) intentCommit = await writer.commit("Memory mutation", trailer, { allowEmpty: true });
 			if (!intentCommit) {
 				const reference = await this.#contentReference(root, intent);
 				throw new MemoryContentNotFoundError(intent.id, reference, this.#intentAgeMs(intent));
@@ -411,26 +431,27 @@ export class MemoryClosureQueue {
 		return false;
 	}
 
-	async #hasCommittedIntentContent(root: string, id: string, mutation: DailyCaptureMutation): Promise<boolean> {
+	/**
+	 * Exact capture content in the staged index, which is the tree the next commit
+	 * records. Worktree-only content (an ignored capture) or a staged removal must
+	 * not satisfy receipt.
+	 */
+	async #hasIndexedIntentContent(root: string, id: string, mutation: DailyCaptureMutation): Promise<boolean> {
 		const marker = `- intent-id: ${id}`;
 		try {
-			// NUL-delimited: with its default path quoting Git emits a non-ASCII name as
-			// `HEAD:"daily/\353\263\264...md"`, and `git show` cannot open a quoted name, so a
-			// rotated capture read as absent and its intent stayed quarantined forever.
-			const matches = await memoryGit(root, ["grep", "-l", "-z", "-F", "-e", marker, "HEAD", "--", "*.md"]);
-			for (const match of matches.split("\0")) {
-				if (!match) continue;
-				const path = match.startsWith("HEAD:") ? match.slice("HEAD:".length) : match;
-				const content = await memoryGitVerbatim(root, ["show", `HEAD:${path}`]);
+			// NUL-delimited: with its default path quoting Git emits a non-ASCII name
+			// C-quoted, and `git show` cannot open a quoted name, so a rotated capture
+			// read as absent and its intent stayed quarantined forever.
+			const matches = await memoryGit(root, ["grep", "-l", "-z", "-F", "-e", marker, "--cached", "--", "*.md"]);
+			for (const path of matches.split("\0")) {
+				if (!path) continue;
+				const content = await memoryGitVerbatim(root, ["show", `:${path}`]);
 				if (captureEntryMatches(content, id, mutation)) return true;
 			}
 			return false;
 		} catch (error) {
 			if (!(error instanceof Error)) throw error;
-			// An empty repository has no HEAD; git grep also exits 1 with no output
-			// when HEAD exists but carries no such entry.
-			if (error.message.includes("does not have any commits")) return false;
-			if (error.message.includes("unable to resolve revision: HEAD")) return false;
+			// An empty index or one without the entry makes git grep exit 1 with no output.
 			if (error.message.includes("memory git grep failed (exit 1,") && error.message.endsWith(": (no output)"))
 				return false;
 			throw error;
