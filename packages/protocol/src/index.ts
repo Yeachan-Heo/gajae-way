@@ -58,6 +58,7 @@ export {
 	type MonitorEventOperatorResult,
 	type MonitorEventRecord,
 	type MonitorEventRecovery,
+	type MonitorEventSettlement,
 	type MonitorFailureDiagnostic,
 	type MonitorInvalidRecord,
 	type MonitorOverlapPolicy,

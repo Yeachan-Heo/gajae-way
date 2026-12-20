@@ -3029,6 +3029,7 @@ async function handleRequest(
 			if (!monitor) throw new ProtocolError("invalid_params", "unknown monitorId");
 			const recentEvents = options.database.monitors.eventRows(monitorId, "newest", true, 100).map((row) => {
 				const recovery = options.database.monitors.eventRecovery(row.event_id);
+				const settlement = options.database.monitors.eventSettlement(row.event_id);
 				return {
 					eventId: row.event_id,
 					monitorId: row.monitor_id,
@@ -3036,6 +3037,7 @@ async function handleRequest(
 					firedAt: row.fired_at,
 					stage: row.stage,
 					...(recovery ? { recovery } : {}),
+					...(settlement ? { settlement } : {}),
 					...(row.procedure_json ? { procedure: JSON.parse(row.procedure_json) } : {}),
 					...(row.skipped_by ? { skippedBy: row.skipped_by } : {}),
 					...(options.database.bindings.isQuarantined("monitor", row.event_id)

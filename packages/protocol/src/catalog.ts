@@ -864,6 +864,20 @@ export interface MonitorEventRecovery {
 	readonly dispatchAttempts: number;
 }
 
+/**
+ * Durable settlement state for a protocol-invalid authoring response. A turn
+ * that already committed its authored event file is terminal and must never be
+ * re-authored blindly; `idempotencyKey` is the stable key for its side effects.
+ */
+export interface MonitorEventSettlement {
+	readonly outcome: "committed_envelope_unreadable" | "no_committed_side_effect";
+	readonly committed: boolean;
+	readonly idempotencyKey: string;
+	readonly eventFile?: string;
+	readonly protocolReason: ProtocolFailureReason;
+	readonly detectedAt: string;
+}
+
 export interface MonitorTestParams {
 	readonly monitorId: string;
 	readonly eventType?: string;
@@ -894,6 +908,8 @@ export interface MonitorEventRecord {
 	/** Procedure file versions the authoring turn was given; present once authored with declared procedure files. */
 	readonly procedure?: readonly MonitorProcedureVersion[];
 	readonly recovery?: MonitorEventRecovery;
+	/** Explicit disposition when a protocol-invalid response followed committed side effects. */
+	readonly settlement?: MonitorEventSettlement;
 }
 
 /** Result of an operator action on one monitor event. */

@@ -1,4 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { readdir, readFile, stat } from "node:fs/promises";
+import { join } from "node:path";
 import {
 	CATCH_ALL_EVENT_ORIGIN,
 	type ChatMessagePayload,
@@ -7,6 +9,7 @@ import {
 	type MonitorChannelTarget,
 	type MonitorEventOperatorResult,
 	type MonitorEventRecord,
+	type MonitorEventSettlement,
 	type MonitorRecord,
 	monitorSessionOrigin,
 	type OriginRef,
@@ -193,6 +196,9 @@ type DispatchFailureCode =
 	// because only this class is evidence that compaction did not happen.
 	| "authoring_context_exhausted"
 	| "authoring_response_invalid"
+	// The protocol response was unreadable, but the turn already committed its
+	// authored side-effect evidence (event file). Terminal and never re-authored.
+	| "authoring_response_invalid_committed"
 	// Executor-class: the aside collection worker hit its 300s cap. Its own code
 	// so it can never be read as, or aggregated with, context exhaustion.
 	| "aside_timeout"
@@ -1543,6 +1549,7 @@ export class MonitorPropagator {
 	 */
 	#recoverable(row: { stage: string; event_id: string }): boolean {
 		if ((TERMINAL_STAGES as readonly string[]).includes(row.stage)) return false;
+		if (this.#database.monitors.eventSettlement(row.event_id)?.committed === true) return false;
 		if (!RECONCILABLE_STAGES.includes(row.stage as never) && row.stage !== "authored_no_delivery") return false;
 		if (row.stage === "authored_no_delivery") return false;
 		if (row.stage === "batched" || row.stage === "admitted") return !this.#inFlight.has(row.event_id);
@@ -2868,34 +2875,66 @@ export class MonitorPropagator {
 							: undefined;
 					const code: DispatchFailureCode = failureCode(error, failureClass, dispatchPhase);
 					const cliDiagnostic = cliFailureDiagnostic(error);
+					const settlements = new Map<string, MonitorEventSettlement>();
+					if (protocolFailure) {
+						const committedFiles = await findCommittedMonitorEventFiles(
+							this.#repo,
+							leased.filter((row) => !recovered.has(row.event_id)).map((row) => row.event_id),
+						);
+						for (const row of leased) {
+							if (recovered.has(row.event_id)) continue;
+							const eventFile = committedFiles.get(row.event_id);
+							settlements.set(row.event_id, {
+								outcome: eventFile ? "committed_envelope_unreadable" : "no_committed_side_effect",
+								committed: eventFile !== undefined,
+								idempotencyKey: `monitor-event:${row.event_id}`,
+								...(eventFile ? { eventFile } : {}),
+								protocolReason: protocolFailure.protocolFailure.reason,
+								detectedAt: new Date().toISOString(),
+							});
+						}
+					}
 					let transitionedFailure = false;
+					let committedAny = false;
 					this.#database.transaction((tx) => {
 						for (const row of leased) {
 							if (recovered.has(row.event_id)) continue;
 							const bindAttempt = dispatchPhase === "bind" ? bindAttemptCounts?.get(row.event_id) : undefined;
 							const dispatchAttempt = row.dispatch_attempts + 1;
 							const attempt = bindAttempt ?? dispatchAttempt;
+							const settlement = settlements.get(row.event_id);
+							const committed = settlement?.committed === true;
+							const rowCode: DispatchFailureCode = committed ? "authoring_response_invalid_committed" : code;
 							const failed = this.#database.monitors.eventFencedFail(
 								tx,
 								row.event_id,
 								leaseId,
 								batchId,
-								code,
-								`dispatch phase failed (${code}): ${failureDetail(error)} ${JSON.stringify({
-									phase: dispatchPhase,
-									...cliDiagnostic,
-									operation: cliDiagnostic.operation ?? dispatchOperation,
-									...(cliDiagnostic.operation && cliDiagnostic.operation !== dispatchOperation
-										? { dispatch_operation: dispatchOperation }
-										: {}),
-									...(Object.keys(cliDiagnostic).length === 0 ? { operation_args: dispatchOperationArgs } : {}),
-									sessionId: boundSessionId ?? null,
-									origin: sessionOriginKey,
-									attempt,
-									...(dispatchPhase === "bind" ? { dispatch_attempt: dispatchAttempt } : {}),
-								})}`,
+								rowCode,
+								`dispatch phase failed (${rowCode}): ${failureDetail(error)}${committed && settlement ? ` committed_side_effects eventFile=${settlement.eventFile} idempotencyKey=${settlement.idempotencyKey}` : ""} ${JSON.stringify(
+									{
+										phase: dispatchPhase,
+										...cliDiagnostic,
+										operation: cliDiagnostic.operation ?? dispatchOperation,
+										...(cliDiagnostic.operation && cliDiagnostic.operation !== dispatchOperation
+											? { dispatch_operation: dispatchOperation }
+											: {}),
+										...(Object.keys(cliDiagnostic).length === 0 ? { operation_args: dispatchOperationArgs } : {}),
+										sessionId: boundSessionId ?? null,
+										origin: sessionOriginKey,
+										attempt,
+										...(dispatchPhase === "bind" ? { dispatch_attempt: dispatchAttempt } : {}),
+										...(committed && settlement
+											? {
+													committed_side_effects: true,
+													event_file: settlement.eventFile,
+													idempotency_key: settlement.idempotencyKey,
+												}
+											: {}),
+									},
+								)}`,
 								now(),
-								false,
+								committed,
 								{
 									...(protocolFailure ?? {}),
 									sessionId: boundSessionId,
@@ -2903,23 +2942,28 @@ export class MonitorPropagator {
 								},
 							);
 							if (failed) {
+								if (settlement) this.#database.monitors.eventSettlementSet(row.event_id, settlement);
+								if (committed) committedAny = true;
 								transitionedFailure = true;
-								this.#emitStage(row, "failed");
+								this.#emitStage(row, committed ? "failed_no_retry" : "failed");
 							}
 						}
 					});
+					const reportedCode: DispatchFailureCode = committedAny ? "authoring_response_invalid_committed" : code;
 					// Track consecutive first-attempt bind failures per monitor origin (#748)
 					if (
 						transitionedFailure &&
-						code === "session_bind_failed" &&
+						reportedCode === "session_bind_failed" &&
 						claimed.some((row) => bindAttemptCounts?.get(row.event_id) === 1) &&
 						!firstAttemptBindFailureRecorded
 					)
 						recordFirstAttemptBindFailure();
 					if (transitionedFailure && !readinessFailure)
-						readinessFailure = { code, detail: `monitor dispatch failed during ${dispatchPhase}` };
+						readinessFailure = { code: reportedCode, detail: `monitor dispatch failed during ${dispatchPhase}` };
 					flushReadinessFailure();
-					console.error(`monitor dispatch failed (${code}): events ${claimed.map((row) => row.event_id).join(",")}`);
+					console.error(
+						`monitor dispatch failed (${reportedCode}): events ${claimed.map((row) => row.event_id).join(",")}`,
+					);
 					await this.#recordAuthoringFailure({
 						sessionOriginKey,
 						failureClass,
@@ -4655,6 +4699,85 @@ function isSessionHostUnavailable(error: unknown): boolean {
  * while the posts were up). Accept the whole reply as JSON, a fenced block, or
  * the last top-level [...] array in the text; anything else is still invalid.
  */
+const COMMITTED_EVENT_FILE_SCAN_MAX_FILES = 4_000;
+const COMMITTED_EVENT_FILE_SCAN_MAX_BYTES = 4 * 1024 * 1024;
+const COMMITTED_EVENT_FILE_MAX_BYTES = 512 * 1024;
+
+/**
+ * Finds evidence under the workspace event axis that an authoring turn already
+ * committed its outcome for any of these events. Matches the full event id or
+ * its 8-character prefix in the filename, or the full id in file content so a
+ * file written under a generic name is still attributable. Bounded so an
+ * unreadable or huge memory corpus cannot stall failure settlement.
+ */
+export async function findCommittedMonitorEventFiles(
+	repo: string,
+	eventIds: readonly string[],
+): Promise<Map<string, string>> {
+	const matches = new Map<string, string>();
+	const targets = eventIds
+		.filter((eventId) => eventId.length > 0)
+		.map((eventId) => ({ eventId, id: eventId.toLowerCase(), prefix: eventId.slice(0, 8).toLowerCase() }));
+	if (!targets.length) return matches;
+	const unmatched = () => targets.filter((target) => !matches.has(target.eventId));
+	let files = 0;
+	let bytes = 0;
+	const pending = ["memory/events"];
+	const visited = new Set<string>();
+	while (
+		pending.length > 0 &&
+		files < COMMITTED_EVENT_FILE_SCAN_MAX_FILES &&
+		bytes < COMMITTED_EVENT_FILE_SCAN_MAX_BYTES &&
+		unmatched().length > 0
+	) {
+		const relativeDir = pending.pop();
+		if (!relativeDir) break;
+		const absoluteDir = join(repo, ...relativeDir.split("/"));
+		if (visited.has(absoluteDir)) continue;
+		visited.add(absoluteDir);
+		const entries = await readdir(absoluteDir, { withFileTypes: true }).catch(() => undefined);
+		if (!entries) continue;
+		for (const entry of entries) {
+			if (++files > COMMITTED_EVENT_FILE_SCAN_MAX_FILES) return matches;
+			const relative = `${relativeDir}/${entry.name}`;
+			const absolute = join(absoluteDir, entry.name);
+			if (entry.isDirectory()) {
+				pending.push(relative);
+				continue;
+			}
+			if (!entry.isFile()) continue;
+			const lowerName = entry.name.toLowerCase();
+			for (const target of unmatched()) {
+				if (
+					lowerName.includes(target.id) ||
+					(target.prefix.length === 8 && lowerName.includes(target.prefix) && lowerName.includes("event"))
+				)
+					matches.set(target.eventId, relative);
+			}
+			if (unmatched().length === 0) break;
+			let size = 0;
+			try {
+				size = (await stat(absolute)).size;
+			} catch {
+				continue;
+			}
+			if (size <= COMMITTED_EVENT_FILE_MAX_BYTES && bytes + size <= COMMITTED_EVENT_FILE_SCAN_MAX_BYTES) {
+				try {
+					const text = await readFile(absolute, "utf8");
+					bytes += size;
+					const lowerText = text.toLowerCase();
+					for (const target of unmatched()) {
+						if (lowerText.includes(target.id)) matches.set(target.eventId, relative);
+					}
+				} catch {
+					// Unreadable files are not evidence of committed output.
+				}
+			}
+		}
+	}
+	return matches;
+}
+
 export function parseAuthoredArray(response: string): unknown {
 	const text = response.trim();
 	const attempts: string[] = [text];

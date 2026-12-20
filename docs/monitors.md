@@ -139,6 +139,8 @@ Terminal failure escalation uses the origin and epoch captured at admission. On 
 
 Keep the entire JSON report for a batch under 16 KiB of UTF-8, including event IDs and JSON syntax. Summarize long results and link to details. The gateway reads the authoring operation's result, not the session's latest message. If the broker truncates the result, the gateway retains the operation for recovery rather than repeating completed work. A permanently truncated result cannot be delivered through that query.
 
+When an authoring response is protocol-invalid but the turn already committed side effects, the event is not left in the ordinary retryable `failed` stage. The gateway checks the workspace event axis (`memory/events`) for an event file carrying the event ID (or its 8-character prefix) and records a durable `settlement` (`outcome: committed_envelope_unreadable`, `committed: true`, `idempotencyKey: monitor-event:<eventId>`, and the matching `eventFile`). Such an event settles terminally as `failed_no_retry` with code `authoring_response_invalid_committed`; `monitor.inspect` exposes its settlement, and `monitors retry` refuses it with `side_effects_committed` instead of blindly re-authoring. Protocol-invalid responses with no matching committed event file record `outcome: no_committed_side_effect` and keep the ordinary retry path.
+
 ## Session context: native compaction and the safety net
 
 Monitor authoring shares one persistent broker-hosted `gjc` session per event-type origin, so a monitor session accumulates context fast: a 10-minute monitor authors about 144 turns a day.

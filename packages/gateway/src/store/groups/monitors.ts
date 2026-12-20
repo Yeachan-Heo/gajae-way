@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import {
 	isSilentOutput,
 	type MonitorEventRecovery,
+	type MonitorEventSettlement,
 	type MonitorProtocolFailureRecord,
 	PROTOCOL_FAILURE_REASONS,
 	type ProtocolFailureReason,
@@ -33,6 +34,10 @@ export class WebhookIdempotencyConflict extends Error {
 
 function receiptKey(scope: "webhook" | "callback" | "native", monitorId: string, key: string): string {
 	return `monitor_${scope}_receipt:${JSON.stringify([monitorId, key])}`;
+}
+
+function monitorEventSettlementKey(eventId: string): string {
+	return `monitor_event_settlement:${eventId}`;
 }
 
 // Canonicalize parsed JSON, including nested objects, without changing array order.
@@ -1358,6 +1363,7 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		if (row.stage !== "failed" && row.stage !== "failed_no_retry")
 			return { retried: false, reason: `stage_${row.stage}` };
 		if (this.authoredOutput(eventId) !== undefined) return { retried: false, reason: "already_authored" };
+		if (this.eventSettlement(eventId)?.committed === true) return { retried: false, reason: "side_effects_committed" };
 		const nowIso = new Date(now).toISOString();
 		const changed = this.#db
 			.prepare(
@@ -1853,6 +1859,39 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		);
 	}
 
+	eventSettlement(eventId: string): MonitorEventSettlement | undefined {
+		const raw = this.#core.metaGet(monitorEventSettlementKey(eventId));
+		if (raw === undefined) return undefined;
+		try {
+			const value = JSON.parse(raw) as Partial<MonitorEventSettlement> & Record<string, unknown>;
+			if (!value || typeof value !== "object" || typeof value.committed !== "boolean") return undefined;
+			const outcome = value.committed ? "committed_envelope_unreadable" : "no_committed_side_effect";
+			if (value.outcome !== outcome) return undefined;
+			if (typeof value.idempotencyKey !== "string" || !value.idempotencyKey) return undefined;
+			if (value.committed && (typeof value.eventFile !== "string" || !value.eventFile)) return undefined;
+			if (
+				typeof value.protocolReason !== "string" ||
+				!(PROTOCOL_FAILURE_REASONS as readonly string[]).includes(value.protocolReason)
+			)
+				return undefined;
+			if (typeof value.detectedAt !== "string" || !Number.isFinite(Date.parse(value.detectedAt))) return undefined;
+			return {
+				outcome,
+				committed: value.committed,
+				idempotencyKey: value.idempotencyKey,
+				...(typeof value.eventFile === "string" ? { eventFile: value.eventFile } : {}),
+				protocolReason: value.protocolReason as ProtocolFailureReason,
+				detectedAt: value.detectedAt,
+			};
+		} catch {
+			return undefined;
+		}
+	}
+
+	eventSettlementSet(eventId: string, settlement: MonitorEventSettlement): void {
+		this.#core.metaSet(monitorEventSettlementKey(eventId), JSON.stringify(settlement));
+	}
+
 	firstAttemptBindSummary(windowStart: string, windowEnd: string): MonitorFirstAttemptBindSummary {
 		const coverageRow = this.#db
 			.prepare("SELECT applied_at FROM schema_migrations WHERE version = 66 ORDER BY applied_at DESC LIMIT 1")
@@ -2257,6 +2296,7 @@ ORDER BY monitor_failures.rowid DESC LIMIT ?`,
 			this.#core.metaDelete(`monitor_legacy_shutdown_refund:${event_id}`);
 			this.#core.metaDelete(`monitor_operator_retry:${event_id}`);
 			this.#core.metaDelete(`monitor_bind_attempts:${event_id}`);
+			this.#core.metaDelete(monitorEventSettlementKey(event_id));
 		}
 		const slots = this.#db
 			.prepare(
