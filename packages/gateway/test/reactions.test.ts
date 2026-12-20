@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import type { OriginRef } from "@gajae-gateway/protocol";
 import type { GatewayConfig } from "../src/config";
 import { type GatewayServer, startUnixServer } from "../src/server/server";
-import { Store } from "../src/store";
+import { LATEST_SCHEMA_VERSION, Store } from "../src/store";
 import {
 	attachTestBrokerOwnership,
 	initializeTestBrokerAuthority,
@@ -1014,7 +1014,7 @@ test("upgrade retires pending legacy bot reaction rows before the next unread pr
 			raw.close();
 		}
 	});
-	expect(h.database.schemaVersion).toBe(66);
+	expect(h.database.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
 	expect(h.database.inbox.contextUnread(ORIGIN_KEY).map((row) => row.body)).not.toContain(legacyBody);
 	expect(h.database.inbox.contextUnread(ORIGIN_KEY).map((row) => row.body)).toContain("[reaction] literal human text");
 	sendMessage(h.client, "c1");

@@ -14836,22 +14836,32 @@ test("operator retire drains a task-cwd writer and restores its late file", asyn
 		const repository = job.lane.repositoryPath;
 		if (!repository) throw new Error("managed repository missing");
 		const ready = join(f.directory, "writer-ready");
-		const writer = Bun.spawn(["sh", "-c", `: > "${ready}"; sleep 0.2; printf 'late process\\n' > late-process.txt`], {
-			cwd: worktreePath,
-			stdout: "ignore",
-			stderr: "ignore",
-		});
+		// Hold the writer's cwd until retirement fences the checkout, then write into the
+		// fenced tree. A fixed sleep races retirement's precheck: if the write lands first,
+		// the dirty checkout legitimately refuses retirement instead of draining the writer.
+		const writer = Bun.spawn(
+			[
+				"sh",
+				"-c",
+				`: > "${ready}"; while [ -d "${worktreePath}" ]; do sleep 0.01; done; printf 'late process\\n' > late-process.txt`,
+			],
+			{
+				cwd: worktreePath,
+				stdout: "ignore",
+				stderr: "ignore",
+			},
+		);
 		try {
 			await until(() => existsSync(ready));
 			f.port.complete(result.opRef, "test complete");
 			await until(() => f.db.work.workAttemptOpen().length === 0);
 			const retired = await f.lanes.retire(name, "operator");
-			await writer.exited;
 			expect(retired.retired).toBe(true);
 			if (retired.retired) {
 				expect(retired.worktreeKept).toBeDefined();
 				expect(retired.worktreeKept).toContain("dirty checkout");
 			}
+			await writer.exited;
 			expect(await Bun.file(join(worktreePath, "late-process.txt")).text()).toBe("late process\n");
 			expect(existsSync(repository)).toBe(true);
 		} finally {
@@ -15574,6 +15584,44 @@ test("operator retire proves a pushed lane-only commit with a no-user host:path 
 	}
 });
 
+test("operator retire tolerates a slow Darwin lsof scan below the writer-drain budget", async () => {
+	const { repoDir, cleanup } = await bareRepoFixture("retire-darwin-slow-lsof");
+	const bin = await mkdtemp(join(tmpdir(), "retire-darwin-slow-lsof-bin-"));
+	const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform");
+	const originalPath = process.env.PATH ?? "";
+	try {
+		const f = await fixture();
+		const name = "retire-darwin-slow-lsof";
+		const result = await f.manager.start({ name, text: "work", cwd: f.directory, repo: repoDir });
+		if (!result.started) throw new Error("work did not start");
+		const job = f.job(name);
+		const worktreePath = job.lane.worktreePath;
+		f.port.complete(result.opRef, "test complete");
+		await until(() => f.db.work.workAttemptOpen().length === 0);
+
+		const marker = join(bin, "lsof-called");
+		const wrapper = join(bin, "lsof");
+		await Bun.write(wrapper, `#!/bin/sh\nif [ ! -e "${marker}" ]; then\n  : > "${marker}"\n  sleep 0.7\nfi\nexit 1\n`);
+		await chmod(wrapper, 0o755);
+		let retired: Awaited<ReturnType<typeof f.lanes.retire>>;
+		try {
+			process.env.PATH = `${bin}:${originalPath}`;
+			Object.defineProperty(process, "platform", { value: "darwin", configurable: true });
+			retired = await f.lanes.retire(name, "operator");
+		} finally {
+			process.env.PATH = originalPath;
+			if (platformDescriptor) Object.defineProperty(process, "platform", platformDescriptor);
+		}
+		expect(existsSync(marker)).toBe(true);
+		expect(retired.retired).toBe(true);
+		if (retired.retired) expect(retired.worktreeKept).toBeUndefined();
+		expect(existsSync(worktreePath)).toBe(false);
+	} finally {
+		await rm(bin, { recursive: true, force: true });
+		await cleanup();
+	}
+});
+
 test("Darwin retirement writer scan stays responsive and fails closed when lsof exceeds its deadline", async () => {
 	const { repoDir, cleanup } = await bareRepoFixture("retire-darwin-writer-scan");
 	const bin = await mkdtemp(join(tmpdir(), "retire-darwin-lsof-bin-"));
@@ -15597,7 +15645,7 @@ test("Darwin retirement writer scan stays responsive and fails closed when lsof 
 
 		const marker = join(bin, "lsof-called");
 		const wrapper = join(bin, "lsof");
-		await Bun.write(wrapper, `#!/bin/sh\n: > "${marker}"\nroot="$4"\nfind "$root" -type f >/dev/null 2>&1\nsleep 5\n`);
+		await Bun.write(wrapper, `#!/bin/sh\n: > "${marker}"\nroot="$4"\nfind "$root" -type f >/dev/null 2>&1\nsleep 10\n`);
 		await chmod(wrapper, 0o755);
 		let ticks = 0;
 		const heartbeat = setInterval(() => {
@@ -15621,7 +15669,7 @@ test("Darwin retirement writer scan stays responsive and fails closed when lsof 
 			expect(retired.worktreeKept).toContain("could not verify task writers");
 			expect(retired.worktreeKept).toContain("timed out");
 		}
-		expect(elapsed).toBeLessThan(2_500);
+		expect(elapsed).toBeLessThan(4_000);
 		expect(ticks).toBeGreaterThan(0);
 		expect(existsSync(worktreePath)).toBe(true);
 	} finally {

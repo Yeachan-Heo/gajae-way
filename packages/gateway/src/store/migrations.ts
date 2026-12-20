@@ -22,7 +22,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 66;
+export const LATEST_SCHEMA_VERSION = 67;
 
 type RetainedLaneReport = NonNullable<LaneJobRecord["retainedReports"]>[number];
 
@@ -1928,8 +1928,12 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 		host.withTransaction(() => ensureMonitorRetryBudgetSchema(host));
 	}
 	if (current < 65) {
-		// Schema-64 databases already ran the retry-budget migration, so follow-up
-		// schema changes must land in this migration to affect existing installations.
+		// Schema-64 databases can come from two paths: dev schema 64 already ran the
+		// retry-budget migration, but released v0.5.6 recorded schema 64 with the
+		// reaction cleanup and `/monitor` cutover instead and never ran v61. Re-apply
+		// the idempotent retry-budget schema here so v0.5.6 databases gain the monitor
+		// retry-budget columns and legacy failure attribution while dev schema-64
+		// databases replay it as a no-op.
 		// Pre-fix reaction rows persisted only author id/name, never whether the reactor
 		// was a bot. They are unclassifiable, so retire pending legacy reaction rows
 		// before unread selection; only post-migration human reactions enter context.
@@ -1939,6 +1943,7 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 		// Slack messages may have been swept by a pre-/monitor binary without a durable
 		// identity marker and must not replay as fresh monitor mutations.
 		host.withTransaction(() => {
+			ensureMonitorRetryBudgetSchema(host);
 			const hasContext = Boolean(
 				host.database
 					.statement("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'conversation_context'")
@@ -1964,6 +1969,18 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(66, new Date().toISOString());
+		});
+	}
+	if (current < 67) {
+		// A released v0.5.6 schema-64 database opened once by the base build can
+		// commit schema 65 without the retry-budget columns: the base migration 65
+		// did not call the repair. Re-apply the idempotent retry-budget schema for
+		// every database already stamped 65 or 66 before monitor consumers run.
+		host.withTransaction(() => {
+			ensureMonitorRetryBudgetSchema(host);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(67, new Date().toISOString());
 		});
 	}
 }
