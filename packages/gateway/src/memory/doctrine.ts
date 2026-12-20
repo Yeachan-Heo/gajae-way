@@ -96,6 +96,17 @@ export function memoryGit(
 	return memoryGitUnserialized(root, args, timeoutMs);
 }
 
+/**
+ * `memoryGit` without its final trim, for output whose edge whitespace is data.
+ *
+ * A capture whose reply is empty ends in `- reply: `, and one whose reply ends in a
+ * space carries it as content; trimming either reads a valid committed entry as a
+ * different one, so blob content must be compared exactly as git holds it.
+ */
+export function memoryGitVerbatim(root: string, args: readonly string[]): Promise<string> {
+	return memoryGitUnserialized(root, args, MEMORY_GIT_TIMEOUT_MS, false);
+}
+
 export class MemoryGitLockedError extends Error {
 	readonly path: string;
 	readonly ageMs: number | undefined;
@@ -159,7 +170,12 @@ process.on("exit", () => {
 	for (const group of liveMemoryGitGroups) killGroup(group);
 });
 
-async function memoryGitUnserialized(root: string, args: readonly string[], timeoutMs: number): Promise<string> {
+async function memoryGitUnserialized(
+	root: string,
+	args: readonly string[],
+	timeoutMs: number,
+	trimOutput: boolean = true,
+): Promise<string> {
 	const deadline = performance.now() + timeoutMs;
 	const scratch = await mkdtemp(join(tmpdir(), "gajaeway-memory-git-"));
 	let group: number | undefined;
@@ -227,7 +243,7 @@ async function memoryGitUnserialized(root: string, args: readonly string[], time
 			readIfPresent(stdoutPath).then((text) => text ?? ""),
 			readIfPresent(stderrPath).then((text) => text ?? ""),
 		]);
-		if (code === 0) return stdout.trim();
+		if (code === 0) return trimOutput ? stdout.trim() : stdout;
 		const lockPath = join(root, ".git", "index.lock");
 		if (stderr.includes("Unable to create") && stderr.includes(".git/index.lock") && stderr.includes("File exists")) {
 			let ageMs: number | undefined;

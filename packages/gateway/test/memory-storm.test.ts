@@ -1,5 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MemoryClosureQueue } from "../src/memory/closure";
@@ -444,6 +444,70 @@ test("issue #1013: committed capture at a non-ASCII path verifies despite Git pa
 	expect(db.memory.get(id)).toMatchObject({ state: "receipted", quarantine_reason: null });
 	const commits = await memoryGit(root, ["log", "--format=%H", "--grep", `Gajaeway-Mutation-Id: ${id}`]);
 	expect(commits.trim()).not.toBe("");
+	expect((await memoryGit(root, ["status", "--porcelain"])).trim()).toBe("");
+});
+
+// Git's stdout is trimmed on the way out of memoryGit, which is wrong for blob
+// content: an empty reply leaves a trailing `- reply: ` space and a reply ending in
+// a space carries it as data, so a trimmed read can never match the entry it came from.
+for (const [label, replyText] of [
+	["an empty reply", ""],
+	["a reply ending in spaces", "trailing spaces  "],
+] as const) {
+	test(`issue #1013: committed capture with ${label} verifies without trimming the blob`, async () => {
+		home = await mkdtemp(join(tmpdir(), "gajaeway-memory-committed-whitespace-"));
+		const root = await initializeMemory(home);
+		const db = await Store.open(join(home, "gateway.db"));
+		database = db;
+		const id = `monitor-event-intent:committed-whitespace-${replyText === "" ? "empty" : "trailing"}`;
+		const payload = { originRefJson: "{}", userText: "intended capture", replyText };
+		// The entry is committed by another writer, with no mutation trailer, and it is
+		// the last entry of the file, so only the exact tail can match it.
+		await mkdir(join(root, "daily"), { recursive: true });
+		await writeFile(
+			join(root, "daily", "2026-12-20.md"),
+			`## 2026-12-20T00:00:00.000Z\n\n- origin: {}\n- intent-id: ${id}\n- user: intended capture\n- reply: ${replyText}\n`,
+		);
+		await memoryGit(root, ["add", "--all", "."]);
+		await new CorpusWriter(root).commit("other writer commits corpus and map");
+		db.transaction((tx) => {
+			db.memory.createIntent(tx, { id, kind: "monitor-event", payloadJson: JSON.stringify(payload) });
+			db.memory.update(tx, id, "written");
+		});
+		const queue = new MemoryClosureQueue(db, home);
+		await queue.initialize();
+		expect(db.memory.get(id)).toMatchObject({ state: "receipted", quarantine_reason: null });
+		const commits = await memoryGit(root, ["log", "--format=%H", "--grep", `Gajaeway-Mutation-Id: ${id}`]);
+		expect(commits.trim()).not.toBe("");
+	});
+}
+
+test("issue #1013: a capture rotated away before commit is not appended twice", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-memory-rotation-"));
+	const root = await initializeMemory(home);
+	const db = await Store.open(join(home, "gateway.db"));
+	database = db;
+	const payload = { originRefJson: "{}", userText: "rotated capture", replyText: "rotated reply" };
+	let appended = "";
+	let rotated = "";
+	const queue = new MemoryClosureQueue(db, home, {
+		afterWrite: async () => {
+			// Rotation between the append and the commit, as a curator would do it.
+			const dir = join(root, "daily");
+			const [name] = (await readdir(dir)).filter((entry) => entry.endsWith(".md"));
+			appended = join(dir, name);
+			rotated = join(dir, "보관.md");
+			await rename(appended, rotated);
+		},
+	});
+	await queue.initialize();
+	const id = queue.enqueue({ kind: "daily_capture", ...payload });
+	await queue.drain();
+	expect(db.memory.get(id)).toMatchObject({ state: "receipted", quarantine_reason: null });
+	const marker = `- intent-id: ${id}`;
+	expect((await readFile(rotated, "utf8")).split(marker)).toHaveLength(2);
+	// The stale appendDaily path must not be recreated with a second copy of the entry.
+	expect(await readFile(appended, "utf8").catch(() => "")).not.toContain(marker);
 	expect((await memoryGit(root, ["status", "--porcelain"])).trim()).toBe("");
 });
 

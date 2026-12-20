@@ -12,6 +12,7 @@ import {
 	MemoryGitLockedError,
 	MemoryGitTimeoutError,
 	memoryGit,
+	memoryGitVerbatim,
 } from "./doctrine";
 
 export interface DailyCaptureMutation {
@@ -259,9 +260,11 @@ export class MemoryClosureQueue {
 			// The intent payload snapshots the capture content at enqueue time. If the
 			// source file was rotated, rewritten or deleted before this commit, restore
 			// the entry from that snapshot instead of quarantining a recoverable intent.
-			const hasContent = capturePath
-				? await this.#fileHasIntent(join(root, capturePath), intent.id, mutation)
-				: await this.#hasIntentContent(root, intent.id, mutation);
+			// A rotation that moved the entry to another file leaves `capturePath`
+			// stale, so the corpus is searched before anything is appended again.
+			const hasContent =
+				(capturePath !== undefined && (await this.#fileHasIntent(join(root, capturePath), intent.id, mutation))) ||
+				(await this.#hasIntentContent(root, intent.id, mutation));
 			if (!hasContent)
 				capturePath = await appendDaily(root, mutation.originRefJson, mutation.userText, mutation.replyText, intent.id);
 
@@ -418,7 +421,7 @@ export class MemoryClosureQueue {
 			for (const match of matches.split("\0")) {
 				if (!match) continue;
 				const path = match.startsWith("HEAD:") ? match.slice("HEAD:".length) : match;
-				const content = await memoryGit(root, ["show", `HEAD:${path}`]);
+				const content = await memoryGitVerbatim(root, ["show", `HEAD:${path}`]);
 				if (captureEntryMatches(content, id, mutation)) return true;
 			}
 			return false;
