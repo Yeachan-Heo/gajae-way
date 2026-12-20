@@ -3097,6 +3097,43 @@ test("work.start rechecks reclamation after recovery while waiting for the mutat
 	expect(f.db.work.workAttemptOpen()).toHaveLength(0);
 });
 
+test("work.start refuses a lane parked in reclamation deletion before binding or rewriting it", async () => {
+	const f = await fixture();
+	const name = "a";
+	const opRef = `op-${crypto.randomUUID()}`;
+	const closed = closeAttempt({
+		record: appendAttempt(
+			createLaneJobRecord({ jobId: laneJobIdentity(name).jobId, branch: "work/a", worktreePath: f.directory }),
+			{ opRef, sessionId: crypto.randomUUID(), startedAt: new Date().toISOString() },
+		),
+		opRef,
+		endState: "attempt_ended",
+		endedAt: new Date().toISOString(),
+	});
+	// What reclamation persists immediately before recursive deletion: dropping only
+	// the intent on resume would leave a record that cannot parse.
+	const record = {
+		...closed,
+		reclaimIntentAt: new Date().toISOString(),
+		reclaimIntentState: closed.state,
+		reclaimIntentUpdatedAt: closed.updatedAt,
+		reclaimHeadSha: "a".repeat(40),
+		reclaimDeletingAt: new Date().toISOString(),
+	};
+	f.db.transaction((tx) =>
+		f.db.work.putLaneJob(tx, { ...record, laneKey: laneJobIdentity(name).laneKey, json: JSON.stringify(record) }),
+	);
+	await expect(f.manager.start({ name, text: "must not resume", cwd: f.directory })).rejects.toMatchObject({
+		code: "invalid_params",
+		detail: { reasonCode: "lane_reclaim_incomplete", name, reclaimDeletingAt: record.reclaimDeletingAt },
+	});
+	expect(f.job()).toEqual(record);
+	expect(f.port.binds).toHaveLength(0);
+	expect(f.port.sendAttempts).toHaveLength(0);
+	expect(f.db.bindings.getSessionRecord(workSessionKey(name))).toBeUndefined();
+	expect(f.db.work.workAttemptOpen()).toHaveLength(0);
+});
+
 test("observer polling reads in sweep scope; a work.status read stays ordinary work", async () => {
 	const f = await fixture();
 	const scopes: Array<{ readonly sweep: boolean; readonly source: string }> = [];

@@ -1060,6 +1060,14 @@ export function appendAttempt(record: LaneJobRecord, attempt: JobAttempt): LaneJ
 			`attempt ${open.opRef} is still open on ${record.jobId}; close it before appending ${attempt.opRef}`,
 		);
 	}
+	// The deletion marker is bound to its intent, so it cannot be reset piecemeal:
+	// clearing the intent alone would persist a record that no longer parses. A
+	// lane caught mid-deletion must be reclaimed or explicitly repaired as a whole.
+	if (record.reclaimDeletingAt !== undefined) {
+		throw new LaneJobError(
+			`lane ${record.jobId} entered worktree deletion at ${record.reclaimDeletingAt}; reclamation must settle before an attempt can open`,
+		);
+	}
 	const {
 		reclaimIntentAt: _reclaimIntentAt,
 		reclaimIntentState: _reclaimIntentState,

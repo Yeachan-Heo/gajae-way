@@ -531,6 +531,36 @@ describe("attempts: duplicate prevention and one deterministic continuation path
 		expect(current.state).toBe("running");
 	});
 
+	test("appendAttempt refuses a lane whose worktree deletion is still in flight", () => {
+		// Intent plus deletion marker is what reclamation persists before recursive
+		// removal; clearing only the intent would leave a record that cannot parse.
+		const closed = closeAttempt({
+			record: appendAttempt(record(), attempt()),
+			opRef: attempt().opRef,
+			endState: "attempt_ended",
+			endedAt: NOW.toISOString(),
+		});
+		const intent = {
+			...closed,
+			reclaimIntentAt: NOW.toISOString(),
+			reclaimIntentState: closed.state,
+			reclaimIntentUpdatedAt: closed.updatedAt,
+			reclaimHeadSha: "a".repeat(40),
+		};
+		// Before the destructive phase the intent is a recoverable snapshot: a resume
+		// that restored the checkout drops it and still yields a parseable record.
+		const intentOnly = parseLaneJobRecord(JSON.stringify(intent));
+		const resumed = appendAttempt(intentOnly, attempt({ opRef: "gw-lanejob-01hq00000001" }));
+		expect(resumed.reclaimIntentAt).toBeUndefined();
+		expect(resumed.reclaimHeadSha).toBeUndefined();
+		expect(parseLaneJobRecord(JSON.stringify(resumed))).toEqual(resumed);
+		// Mid-deletion the checkout is not trustworthy and the marker is inseparable
+		// from its intent, so opening an attempt fails closed instead of rewriting it.
+		const deleting = parseLaneJobRecord(JSON.stringify({ ...intent, reclaimDeletingAt: NOW.toISOString() }));
+		expect(() => appendAttempt(deleting, attempt({ opRef: "gw-lanejob-01hq00000001" }))).toThrow(/deletion/);
+		expect(parseLaneJobRecord(JSON.stringify(deleting))).toEqual(deleting);
+	});
+
 	test("closeAttempt records the deadline kill as an attempt end, not job failure", () => {
 		let current = appendAttempt(record(), attempt());
 		current = closeAttempt({

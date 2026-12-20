@@ -645,6 +645,22 @@ export function assertOutsideServiceDirectory(serviceDirectory: string, path: st
 		});
 }
 
+/**
+ * Fail closed while a lane's worktree deletion is still durably in flight: the
+ * quarantined checkout may be partially deleted, and the deletion marker only
+ * parses with the reclaim intent that authorized it. Until reclamation settles
+ * (or an operator repairs the whole reclamation state), the lane must not bind
+ * a new session or open an attempt.
+ */
+function assertLaneReclaimSettled(name: string, record: LaneJobRecord | undefined): void {
+	if (record?.reclaimDeletingAt === undefined) return;
+	throw new ProtocolError(
+		"invalid_params",
+		"work lane worktree deletion is in progress; reclamation must settle before the lane can resume",
+		{ reasonCode: "lane_reclaim_incomplete", name, reclaimDeletingAt: record.reclaimDeletingAt },
+	);
+}
+
 /** Attempt ownership is independent of sockets, response deadlines and broker generations. */
 export class WorkLaneManager {
 	readonly #options: WorkLaneManagerOptions;
@@ -1672,6 +1688,7 @@ export class WorkLaneManager {
 				name: input.name,
 				reclaimedAt: existing.reclaimedAt,
 			});
+		assertLaneReclaimSettled(input.name, existing);
 		if (existing) return await this.#startAdmitted(input, mode, context);
 		const admitting = this.#admissions.get(input.name);
 		// Do not queue another admission behind an in-flight start of this name.
@@ -1788,6 +1805,7 @@ export class WorkLaneManager {
 				name: input.name,
 				reclaimedAt: currentRecord.reclaimedAt,
 			});
+		assertLaneReclaimSettled(input.name, currentRecord);
 		if (input.successorOf) {
 			const expected = input.successorOf;
 			this.#job(expected.name, true);
