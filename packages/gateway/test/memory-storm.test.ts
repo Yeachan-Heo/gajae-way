@@ -4,7 +4,14 @@ import { chmod, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MemoryClosureQueue } from "../src/memory/closure";
-import { appendDaily, CorpusWriter, initializeMemory, memoryGit, memoryRoot } from "../src/memory/doctrine";
+import {
+	appendDaily,
+	CorpusWriter,
+	initializeMemory,
+	memoryGit,
+	memoryGitVerbatim,
+	memoryRoot,
+} from "../src/memory/doctrine";
 import { validateMemory } from "../src/memory/validator";
 import { Store } from "../src/store";
 
@@ -672,4 +679,130 @@ test("issue #1013: unreadable corpus file leaves redrive row quarantined and lat
 	});
 	expect(errors.some((line) => line.includes(`${blocked} redrive preflight failed`))).toBe(true);
 	expect(db.memory.get(later)).toMatchObject({ state: "receipted" });
+});
+
+test("issue #1013: a pre-commit hook removing the checked capture cannot receipt a trailer commit", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-memory-hook-removes-capture-"));
+	const root = await initializeMemory(home);
+	const db = await Store.open(join(home, "gateway.db"));
+	database = db;
+	const id = "hook-removes-capture";
+	const payload = { originRefJson: "{}", userText: "hook capture", replyText: "hook reply" };
+	const capture = await appendDaily(root, payload.originRefJson, payload.userText, payload.replyText, id);
+	const hooks = join(root, ".git", "hooks");
+	await mkdir(hooks, { recursive: true });
+	const hook = join(hooks, "pre-commit");
+	// The hook mutates the index after the staged-content guard ran, so the commit
+	// git records can carry the intent trailer while omitting the capture.
+	await writeFile(hook, `#!/bin/sh\ngit rm -q --cached -- "${capture}"\nrm -f -- "${capture}"\nexit 0\n`);
+	await chmod(hook, 0o755);
+	db.transaction((tx) => {
+		db.memory.createIntent(tx, {
+			id,
+			kind: "daily_capture",
+			payloadJson: JSON.stringify(payload),
+		});
+		db.memory.update(tx, id, "written");
+	});
+	const warning = spyOn(console, "warn").mockImplementation(() => {});
+	try {
+		const queue = new MemoryClosureQueue(db, home);
+		await queue.initialize();
+		expect(db.memory.get(id)).toMatchObject({ state: "quarantined" });
+		expect(db.memory.get(id)?.quarantine_reason).toContain("content not found");
+		// Neither a restart nor redrive may trust a trailer whose commit tree lacks
+		// the exact capture.
+		const boot = new MemoryClosureQueue(db, home);
+		await boot.initialize();
+		expect(db.memory.get(id)?.state).toBe("quarantined");
+		expect(await boot.redriveQuarantined()).toBe(0);
+		expect(db.memory.get(id)?.state).toBe("quarantined");
+	} finally {
+		warning.mockRestore();
+	}
+});
+
+test("issue #1013: redrive refuses a base-era trailer commit whose tree omits the capture", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-memory-base-false-trailer-"));
+	const root = await initializeMemory(home);
+	const db = await Store.open(join(home, "gateway.db"));
+	database = db;
+	const id = "base-era-false-trailer";
+	const payload = { originRefJson: "{}", userText: "ignored base capture", replyText: "base reply" };
+	const capture = await appendDaily(root, payload.originRefJson, payload.userText, payload.replyText, id);
+	await writeFile(join(root, ".gitignore"), `${capture.split("/")[0]}/\n`);
+	await mkdir(join(root, "ops"), { recursive: true });
+	await writeFile(join(root, "ops", "notes.md"), "# baseline\n");
+	await memoryGit(root, ["add", "--all", "."]);
+	await new CorpusWriter(root).commit("other writer commits baseline corpus");
+	expect(await memoryGit(root, ["ls-files"])).not.toContain(capture);
+	// A base-era closure committed unrelated tracked edits under the trailer while
+	// the ignored capture stayed untracked in the worktree.
+	await writeFile(join(root, "ops", "notes.md"), "# base-era unrelated edit\n");
+	await memoryGit(root, ["add", "--all", "."]);
+	await new CorpusWriter(root).commit("Memory mutation", `Gajaeway-Mutation-Id: ${id}`);
+	const before = (await memoryGit(root, ["rev-parse", "HEAD"])).trim();
+	db.transaction((tx) => {
+		db.memory.createIntent(tx, {
+			id,
+			kind: "daily_capture",
+			payloadJson: JSON.stringify(payload),
+		});
+		db.memory.update(tx, id, "written");
+		db.memory.quarantine(tx, id, "Error: base-era failure");
+	});
+	const errors: string[] = [];
+	const originalError = console.error;
+	console.error = (...parts: unknown[]) => {
+		errors.push(parts.map(String).join(" "));
+	};
+	try {
+		const queue = new MemoryClosureQueue(db, home);
+		await queue.initialize();
+		expect(await queue.redriveQuarantined()).toBe(0);
+	} finally {
+		console.error = originalError;
+	}
+	expect(db.memory.get(id)).toMatchObject({
+		state: "quarantined",
+		quarantine_reason: "Error: base-era failure",
+	});
+	expect(errors.some((line) => line.includes(`${id} redrive preflight failed`))).toBe(true);
+	expect((await memoryGit(root, ["rev-parse", "HEAD"])).trim()).toBe(before);
+	const commits = await memoryGit(root, ["log", "--format=%H", "--grep", `Gajaeway-Mutation-Id: ${id}`]);
+	expect(commits.split("\n").filter(Boolean)).toHaveLength(1);
+	expect(await memoryGit(root, ["ls-files"])).not.toContain(capture);
+	expect(await readFile(join(root, capture), "utf8")).toContain(`- intent-id: ${id}`);
+});
+
+test("issue #1013: staged capture at a root path starting with a space is found by index lookup", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-memory-leading-space-path-"));
+	const root = await initializeMemory(home);
+	const db = await Store.open(join(home, "gateway.db"));
+	database = db;
+	const id = "monitor-event-intent:leading-space";
+	const payload = { originRefJson: "{}", userText: "intended capture", replyText: "intended reply" };
+	const path = " capture.md";
+	await writeFile(
+		join(root, path),
+		`## 2026-12-20T00:00:00.000Z\n\n- origin: {}\n- intent-id: ${id}\n- user: intended capture\n- reply: intended reply\n`,
+	);
+	await memoryGit(root, ["add", "--all", "."]);
+	expect(await memoryGit(root, ["ls-files", "--", path])).not.toBe("");
+	db.transaction((tx) => {
+		db.memory.createIntent(tx, {
+			id,
+			kind: "monitor-event",
+			payloadJson: JSON.stringify(payload),
+		});
+		db.memory.update(tx, id, "written");
+	});
+	const queue = new MemoryClosureQueue(db, home);
+	await queue.initialize();
+	expect(db.memory.get(id)).toMatchObject({ state: "receipted", quarantine_reason: null });
+	const commit = (await memoryGit(root, ["log", "--format=%H", "-1", "--grep", `Gajaeway-Mutation-Id: ${id}`])).trim();
+	expect(commit).not.toBe("");
+	const tree = await memoryGitVerbatim(root, ["ls-tree", "-r", "-z", "--name-only", commit]);
+	expect(tree.split("\0")).toContain(path);
+	expect((await memoryGit(root, ["status", "--porcelain"])).trim()).toBe("");
 });

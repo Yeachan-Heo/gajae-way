@@ -262,6 +262,13 @@ export class MemoryClosureQueue {
 		}
 
 		const existing = await this.#commitFor(root, intent.id);
+		if (existing && !(await this.#hasCommittedIntentContent(root, existing, intent.id, mutation))) {
+			// A trailer is not durable evidence by itself: it may come from an older
+			// base that committed unrelated changes under the trailer while omitting an
+			// ignored capture, or from a hook that mutated the index before commit.
+			const reference = await this.#contentReference(root, intent);
+			throw new MemoryContentNotFoundError(intent.id, reference, this.#intentAgeMs(intent));
+		}
 		if (!existing) {
 			if (state !== "written") throw new Error(`memory intent ${intent.id} lacks recoverable written evidence`);
 			// The intent payload snapshots the capture content at enqueue time. If the
@@ -297,9 +304,25 @@ export class MemoryClosureQueue {
 			let intentCommit = await writer.commit("Memory mutation", trailer);
 
 			// Nothing staged means the capture already reached HEAD through another
-			// writer; record the trailer in an empty commit for durable recovery evidence.
-			if (!intentCommit) intentCommit = await writer.commit("Memory mutation", trailer, { allowEmpty: true });
+			// writer; record the trailer in an empty commit for durable recovery
+			// evidence only while HEAD's tree actually carries the exact capture.
 			if (!intentCommit) {
+				const head = await this.#headCommit(root);
+				if (!head || !(await this.#hasCommittedIntentContent(root, head, intent.id, mutation))) {
+					const reference = await this.#contentReference(root, intent);
+					throw new MemoryContentNotFoundError(intent.id, reference, this.#intentAgeMs(intent));
+				}
+				intentCommit = await writer.commit("Memory mutation", trailer, { allowEmpty: true });
+			}
+			if (!intentCommit) {
+				const reference = await this.#contentReference(root, intent);
+				throw new MemoryContentNotFoundError(intent.id, reference, this.#intentAgeMs(intent));
+			}
+			// A pre-commit hook can mutate the index after the staged-content check
+			// and before git records the tree; an empty fallback commits whatever the
+			// index became. Verify the exact capture in the commit that was actually
+			// created before recording durable receipt evidence for its trailer.
+			if (!(await this.#hasCommittedIntentContent(root, intentCommit, intent.id, mutation))) {
 				const reference = await this.#contentReference(root, intent);
 				throw new MemoryContentNotFoundError(intent.id, reference, this.#intentAgeMs(intent));
 			}
@@ -330,8 +353,15 @@ export class MemoryClosureQueue {
 					// Existing commit evidence means the mutation already landed. Never
 					// rematerialize a capture that was rotated or deleted afterwards:
 					// `#process` would skip the commit and leave the restored content
-					// uncommitted.
-					const startState: "queued" | "written" | "committed" = (await this.#commitFor(root, intent.id))
+					// uncommitted. A trailer whose commit tree omits the exact capture
+					// (a base-era false trailer) is not evidence: fail closed and leave
+					// the row quarantined instead of promoting it.
+					const existing = await this.#commitFor(root, intent.id);
+					if (existing && !(await this.#hasCommittedIntentContent(root, existing, intent.id, mutation))) {
+						const reference = await this.#contentReference(root, intent);
+						throw new MemoryContentNotFoundError(intent.id, reference, this.#intentAgeMs(intent));
+					}
+					const startState: "queued" | "written" | "committed" = existing
 						? "committed"
 						: (await this.#hasIntentContent(root, intent.id, mutation))
 							? "written"
@@ -436,16 +466,48 @@ export class MemoryClosureQueue {
 	 * records. Worktree-only content (an ignored capture) or a staged removal must
 	 * not satisfy receipt.
 	 */
-	async #hasIndexedIntentContent(root: string, id: string, mutation: DailyCaptureMutation): Promise<boolean> {
+	async #hasIndexedIntentContent(
+		root: string,
+		id: string,
+		mutation: DailyCaptureMutation | undefined,
+	): Promise<boolean> {
+		return this.#hasScopedIntentContent(root, id, mutation);
+	}
+
+	/** Exact capture content in a commit's tree, for durable trailer evidence. */
+	async #hasCommittedIntentContent(
+		root: string,
+		commit: string,
+		id: string,
+		mutation: DailyCaptureMutation | undefined,
+	): Promise<boolean> {
+		return this.#hasScopedIntentContent(root, id, mutation, commit);
+	}
+
+	async #hasScopedIntentContent(
+		root: string,
+		id: string,
+		mutation: DailyCaptureMutation | undefined,
+		commit?: string,
+	): Promise<boolean> {
 		const marker = `- intent-id: ${id}`;
+		const grepArgs = commit
+			? ["grep", "-l", "-z", "-F", "-e", marker, commit, "--", "*.md"]
+			: ["grep", "-l", "-z", "-F", "-e", marker, "--cached", "--", "*.md"];
+		// For a tree-ish, git grep prefixes each NUL-delimited entry with `<rev>:`.
+		const outputPrefix = commit ? `${commit}:` : "";
+		const objectPrefix = commit ? `${commit}:` : ":";
 		try {
-			// NUL-delimited: with its default path quoting Git emits a non-ASCII name
-			// C-quoted, and `git show` cannot open a quoted name, so a rotated capture
-			// read as absent and its intent stayed quarantined forever.
-			const matches = await memoryGit(root, ["grep", "-l", "-z", "-F", "-e", marker, "--cached", "--", "*.md"]);
-			for (const path of matches.split("\0")) {
+			// Verbatim: `memoryGit` trims successful stdout, which would drop the
+			// leading space from a valid root-level path like ` capture.md` and make
+			// the lookup fail. NUL-delimited output also avoids Git's C-quoting of a
+			// non-ASCII name, which `git show` cannot open.
+			const matches = await memoryGitVerbatim(root, grepArgs);
+			for (const entry of matches.split("\0")) {
+				if (!entry?.startsWith(outputPrefix)) continue;
+				const path = entry.slice(outputPrefix.length);
 				if (!path) continue;
-				const content = await memoryGitVerbatim(root, ["show", `:${path}`]);
+				const content = await memoryGitVerbatim(root, ["show", `${objectPrefix}${path}`]);
 				if (captureEntryMatches(content, id, mutation)) return true;
 			}
 			return false;
@@ -478,6 +540,15 @@ export class MemoryClosureQueue {
 			return output.split("\n").find(Boolean);
 		} catch (error) {
 			if (error instanceof Error && error.message.includes("does not have any commits")) return undefined;
+			throw error;
+		}
+	}
+
+	async #headCommit(root: string): Promise<string | undefined> {
+		try {
+			return (await memoryGit(root, ["rev-parse", "--verify", "HEAD"])).trim();
+		} catch (error) {
+			if (error instanceof Error && error.message.includes("Needed a single revision")) return undefined;
 			throw error;
 		}
 	}
