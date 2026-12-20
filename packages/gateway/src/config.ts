@@ -373,6 +373,25 @@ function optionalString(value: unknown, field: string): string | undefined {
 	return value;
 }
 
+/**
+ * The gateway's restore contract treats the database file's `dev:ino` as its
+ * generation: a supported restore swaps the file, `gateway.status` reports the
+ * new identity, and adapters rewind recovery and invalidate image completion
+ * evidence. An in-memory database has no file and therefore no identity, so
+ * every gateway restart would silently discard the inbound dedupe ledger while
+ * adapters could not tell the generation changed; a retried image could post a
+ * duplicate turn. Refuse the mode where configuration is admitted.
+ */
+function parseDbPath(value: unknown, field: string): string | undefined {
+	const path = optionalString(value, field);
+	if (path === ":memory:")
+		throw new ConfigError(
+			"config_invalid",
+			`${field} must be a durable database file; an in-memory database has no identity, so a restart would lose replay protection and adapters could not reconcile recovery`,
+		);
+	return path;
+}
+
 function parseModel(value: unknown): GjcModelSelection | undefined {
 	if (value === undefined) return undefined;
 	if (typeof value === "string") return optionalString(value, "model");
@@ -990,7 +1009,7 @@ export function parseConfigFile(value: unknown): GatewayConfigFile {
 		schemaVersion: CONFIG_SCHEMA_VERSION,
 		...(logVerbosity ? { logVerbosity: logVerbosity as GatewayConfigFile["logVerbosity"] } : {}),
 		...(socketPath ? { socketPath } : {}),
-		...(optionalString(input.dbPath, "dbPath") ? { dbPath: optionalString(input.dbPath, "dbPath") } : {}),
+		...(parseDbPath(input.dbPath, "dbPath") ? { dbPath: parseDbPath(input.dbPath, "dbPath") } : {}),
 		...(parseCredentials(input.credentials) ? { credentials: parseCredentials(input.credentials) } : {}),
 		...(parseChannels(input.channels) ? { channels: parseChannels(input.channels) } : {}),
 		...(input.webhook === undefined ? {} : { webhook: parseWebhook(input.webhook) }),
@@ -1081,6 +1100,7 @@ export async function loadConfig(
 		}
 	}
 	const overrides = options.overrides ?? {};
+	const overrideDbPath = parseDbPath(overrides.dbPath, "dbPath");
 	const overrideSocketPath = overrides.socketPath === undefined ? undefined : migrateSocketPath(overrides.socketPath);
 	const socketPath = overrideSocketPath ?? fileConfig.socketPath ?? join(home, "gateway.sock");
 	if (!isAbsolute(socketPath)) throw new ConfigError("config_invalid", "socketPath must be an absolute path");
@@ -1090,7 +1110,7 @@ export async function loadConfig(
 		home,
 		configPath,
 		socketPath,
-		dbPath: overrides.dbPath ?? fileConfig.dbPath ?? join(home, "gateway.db"),
+		dbPath: overrideDbPath ?? fileConfig.dbPath ?? join(home, "gateway.db"),
 		logVerbosity: overrides.logVerbosity ?? fileConfig.logVerbosity ?? "info",
 		stallTimeoutMs: fileConfig.stallTimeoutMs ?? 120_000,
 	};
