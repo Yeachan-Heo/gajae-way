@@ -23,6 +23,7 @@ import {
 	currentPlatform,
 	launchAgentBootstrapCommand,
 	launchAgentPlistPath,
+	readServiceEngineConfig,
 	removeStaleServices,
 	restartOrder,
 	restartStackCommands,
@@ -998,8 +999,10 @@ async function runRestartStackWithLease(
 	// After an update whose drain failed, binaries and release manifest are new but gjc/current is old.
 	// Any later restart-stack, including manual, must apply the pending pin if it differs from current.
 	// This must happen before broker-host verification so it accepts the new version.
-	let pinnedGjcVersion = options.gjcVersionToPinAfterBrokerRestart;
-	if (pinnedGjcVersion === undefined && binDir !== undefined) {
+	// The agy engine does not install or launch gjc, so there is no pin to validate or flip.
+	const engineConfig = await readServiceEngineConfig(options.home);
+	let pinnedGjcVersion = engineConfig.engine === "agy" ? undefined : options.gjcVersionToPinAfterBrokerRestart;
+	if (engineConfig.engine !== "agy" && pinnedGjcVersion === undefined && binDir !== undefined) {
 		try {
 			pinnedGjcVersion = await readPinnedGjcVersion(join(binDir, "package.json"));
 		} catch {

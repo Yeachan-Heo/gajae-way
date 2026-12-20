@@ -2355,6 +2355,40 @@ test("manual restart fails if pinned version is not installed", async () => {
 	}
 });
 
+test("manual restart on the agy engine bypasses gjc pin validation and flipping", async () => {
+	const { home, cleanup } = await tempHome();
+	const binDir = join(home, "bin");
+	await mkdir(binDir);
+	await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }), "utf8");
+
+	const gjcPrefix = join(home, "gjc");
+	await mkdir(gjcPrefix);
+	const oldVersion = "0.19.0";
+	const missingVersion = "0.21.0";
+	await mkdir(join(gjcPrefix, oldVersion, "bin"), { recursive: true });
+	await writeFile(join(gjcPrefix, oldVersion, "bin", "gjc"), `gjc ${oldVersion}`);
+	const currentLink = join(gjcPrefix, "current");
+	await symlink(oldVersion, currentLink, "dir");
+	await writeFile(join(binDir, "package.json"), JSON.stringify({ gjc: { version: missingVersion } }));
+
+	const host = await fakeHost({ home });
+	try {
+		const receipt = await runRestartStack({
+			...host.options,
+			id: "manual-restart-agy",
+			binDir,
+			gjcVersionToPinAfterBrokerRestart: missingVersion,
+		});
+
+		expect(receipt.state).toBe("ok");
+		expect(receipt.steps.every((step) => step.result === "ok")).toBe(true);
+		expect(await readlink(currentLink)).toBe(oldVersion);
+	} finally {
+		await host.close();
+		await cleanup();
+	}
+});
+
 test("manual restart does not roll back the pin when broker verification fails after a successful start", async () => {
 	const { home, cleanup } = await tempHome();
 	const binDir = join(home, "bin");
