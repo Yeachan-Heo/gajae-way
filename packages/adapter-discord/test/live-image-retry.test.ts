@@ -281,7 +281,15 @@ test("live image acknowledgements restore presence without declining, duplicatin
 	let gate: Promise<void> | undefined;
 	let releaseHeld: (() => void) | undefined;
 	let sendStarted: (() => void) | undefined;
-	const channel = { messages: { fetch: async () => [] } };
+	const sources = new Map<string, unknown>();
+	const channel = {
+		messages: {
+			fetch: async (query: unknown) => {
+				const single = singleFetchId(query);
+				return single === undefined ? [] : sources.get(single);
+			},
+		},
+	};
 	const gateway = new ReconnectingGateway(
 		"unused-socket",
 		{ channels: { fetch: async () => channel } } as never,
@@ -313,6 +321,7 @@ test("live image acknowledgements restore presence without declining, duplicatin
 	);
 	try {
 		const live = dmImageMessage(snowflakeFromTimestamp(Date.now() - 90_000));
+		sources.set(live.id, live);
 		expect(await gateway.processImage(live as never, engagementForMessage(live as never, bot))).toBe("acked");
 		expect(ports.typing).toEqual(["new-dm"]);
 		expect(ports.armed).toEqual([{ conversationId: "new-dm", messageId: live.id, channelId: "new-dm" }]);
@@ -320,6 +329,7 @@ test("live image acknowledgements restore presence without declining, duplicatin
 		// An explicit decline is an acknowledged no-op, not a live turn to decorate.
 		engaged = false;
 		const declined = dmImageMessage(snowflakeFromTimestamp(Date.now() - 80_000));
+		sources.set(declined.id, declined);
 		expect(await gateway.processImage(declined as never, engagementForMessage(declined as never, bot))).toBe("acked");
 		expect(ports.typing).toEqual(["new-dm"]);
 		expect(ports.armed).toHaveLength(1);
@@ -333,6 +343,7 @@ test("live image acknowledgements restore presence without declining, duplicatin
 			sendStarted = resolve;
 		});
 		const duplicate = dmImageMessage(snowflakeFromTimestamp(Date.now() - 70_000));
+		sources.set(duplicate.id, duplicate);
 		const first = gateway.processImage(duplicate as never, engagementForMessage(duplicate as never, bot));
 		await openedSend;
 		const second = gateway.processImage(duplicate as never, engagementForMessage(duplicate as never, bot));
@@ -346,6 +357,7 @@ test("live image acknowledgements restore presence without declining, duplicatin
 
 		// A recovered history delivery is not a fresh live owner, even when engaged.
 		const recovered = dmImageMessage(snowflakeFromTimestamp(Date.now() - 60_000));
+		sources.set(recovered.id, recovered);
 		expect(
 			await gateway.processImage(
 				recovered as never,
@@ -368,6 +380,7 @@ test("live image acknowledgements restore presence without declining, duplicatin
 			attachments: [{ name: "photo.png", contentType: "image/png", url: "https://cdn.discordapp.com/photo.png" }],
 			startThread: async () => ({ id: "thread-live" }),
 		};
+		sources.set(mentioned.id, mentioned);
 		expect(await gateway.processImage(mentioned as never, engagementForMessage(mentioned as never, bot))).toBe("acked");
 		expect(ports.typing.at(-1)).toBe("thread-live");
 		expect(ports.armed.at(-1)).toEqual({
@@ -579,7 +592,15 @@ test("a duplicate gateway engagement without a turn does not arm live presence",
 	});
 	const ports = presencePorts();
 	const requests: Array<{ verb: string; params: any }> = [];
-	const channel = { messages: { fetch: async () => [] } };
+	const sources = new Map<string, unknown>();
+	const channel = {
+		messages: {
+			fetch: async (query: unknown) => {
+				const single = singleFetchId(query);
+				return single === undefined ? [] : sources.get(single);
+			},
+		},
+	};
 	const gateway = new ReconnectingGateway(
 		"unused-socket",
 		{ channels: { fetch: async () => channel } } as never,
@@ -603,6 +624,7 @@ test("a duplicate gateway engagement without a turn does not arm live presence",
 	);
 	try {
 		const live = dmImageMessage(snowflakeFromTimestamp(Date.now() - 90_000));
+		sources.set(live.id, live);
 		expect(await gateway.processImage(live as never, engagementForMessage(live as never, bot))).toBe("acked");
 		expect(requests.filter((entry) => entry.verb === "chat.send")).toHaveLength(1);
 		expect(ports.typing).toEqual([]);

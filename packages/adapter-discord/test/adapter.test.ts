@@ -62,7 +62,12 @@ test("recovery does not send a text fallback when the shared image budget reject
 	};
 	const channel = {
 		messages: {
-			fetch: async ({ after }: { after?: string }) => (!after || BigInt(after) < BigInt(id) ? [message] : []),
+			fetch: async (query: unknown) => {
+				const single = typeof query === "string" ? query : (query as { message?: string } | undefined)?.message;
+				if (single !== undefined) return single === id ? message : undefined;
+				const after = (query as { after?: string } | undefined)?.after;
+				return !after || BigInt(after) < BigInt(id) ? [message] : [];
+			},
 		},
 	};
 	const requests: Array<{ verb: string; params: unknown }> = [];

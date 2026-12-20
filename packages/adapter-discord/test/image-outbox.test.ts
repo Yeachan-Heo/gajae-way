@@ -378,29 +378,93 @@ describe("ImageOutbox", () => {
 		expect((await outbox.load()).filter((entry) => entry.completed)).toHaveLength(10_000);
 	});
 
-	test("declined tombstones never consume the completed admission quota", async () => {
+	test("declined fences share a bounded admission budget without eviction", async () => {
 		const at = Date.now() - 60_000;
-		await writeFile(
-			path,
-			JSON.stringify(
-				Array.from({ length: 10_000 }, (_, index) => ({
-					messageId: recentSnowflake(index, at),
-					channelId: "channel",
-					completed: true,
-					completedAt: Date.now(),
-					declined: true,
-				})),
-			),
+		const declined = Array.from({ length: 1_999 }, (_, index) => ({
+			messageId: recentSnowflake(index, at),
+			channelId: "channel",
+			completed: true,
+			completedAt: Date.now(),
+			declined: true,
+		}));
+		const pending: PendingImage = {
+			messageId: recentSnowflake(19_000, at),
+			channelId: "channel",
+			request: { image: "prepared" },
+		};
+		await writeFile(path, JSON.stringify([...declined, pending]));
+		const outbox = new ImageOutbox(path);
+		// The boundary is declined fences plus unresolved intents that could still
+		// become declined: 1,999 + 1 already fills the 2,000-row budget.
+		await expect(outbox.put({ messageId: recentSnowflake(20_000, at), channelId: "channel" })).rejects.toBeInstanceOf(
+			ImageOutboxCapacityError,
 		);
+		// An already admitted intent still progresses at the boundary, and settling it
+		// as declined does not evict any existing restore fence.
+		await expect(outbox.put({ ...pending, failureAt: Date.now() })).resolves.toBeUndefined();
+		await expect(
+			outbox.put({
+				messageId: pending.messageId,
+				channelId: pending.channelId,
+				completed: true,
+				completedAt: Date.now(),
+				declined: true,
+			}),
+		).resolves.toBeUndefined();
+		const loaded = await outbox.load();
+		expect(loaded.filter((entry) => entry.declined === true)).toHaveLength(2_000);
+		// The full fence set stays intact and keeps refusing new admission.
+		await expect(outbox.put({ messageId: recentSnowflake(20_001, at), channelId: "channel" })).rejects.toBeInstanceOf(
+			ImageOutboxCapacityError,
+		);
+		expect((await outbox.load()).filter((entry) => entry.declined === true)).toHaveLength(2_000);
+	});
+
+	test("byte-expensive declined fences hit the byte budget without eviction", async () => {
+		const at = Date.now() - 60_000;
+		const rows = Array.from({ length: 700 }, (_, index) => ({
+			messageId: recentSnowflake(index, at),
+			channelId: "dm",
+			completed: true,
+			completedAt: Date.now(),
+			declined: true,
+			dm: true,
+			sourceIdentity: "attachment",
+			sourceText: "x".repeat(2_000),
+		}));
+		await writeFile(path, JSON.stringify(rows));
+		const outbox = new ImageOutbox(path);
+		// 700 rows stay well below the row cap but exceed the 1 MiB byte budget.
+		expect((await outbox.load()).filter((entry) => entry.declined === true)).toHaveLength(700);
+		await expect(outbox.put({ messageId: recentSnowflake(20_000, at), channelId: "dm" })).rejects.toBeInstanceOf(
+			ImageOutboxCapacityError,
+		);
+		expect((await outbox.load()).filter((entry) => entry.declined === true)).toHaveLength(700);
+	});
+
+	test("declined fences do not consume the completed evidence cap", async () => {
+		const at = Date.now() - 60_000;
+		const base = 1571558400000000000n;
+		const completed = Array.from({ length: 9_999 }, (_, index) => ({
+			messageId: String(base + BigInt(index)),
+			channelId: "channel",
+			completed: true,
+			completedAt: Date.now(),
+		}));
+		const declined = {
+			messageId: recentSnowflake(9_999, at),
+			channelId: "channel",
+			completed: true,
+			completedAt: Date.now(),
+			declined: true,
+		};
+		await writeFile(path, JSON.stringify([...completed, declined]));
 		const outbox = new ImageOutbox(path);
 		const admitted: PendingImage = { messageId: recentSnowflake(20_000, at), channelId: "channel" };
-		// Ten thousand declines from bot-visible channels must not keep an authorized
-		// image out; only real completions hold delivery quota.
+		// The completed cap still has one slot: the declined fence is outside it.
 		await expect(outbox.put(admitted)).resolves.toBeUndefined();
-		const loaded = await outbox.load();
-		expect(loaded).toContainEqual(admitted);
-		// A fixed-count bound would have dropped 8,000 still-replayable fences here.
-		expect(loaded.filter((entry) => entry.declined === true)).toHaveLength(10_000);
+		expect(await outbox.get(admitted.messageId)).toEqual(admitted);
+		expect((await outbox.load()).filter((entry) => entry.completed && entry.declined !== true)).toHaveLength(9_999);
 	});
 
 	test("declined fences are compacted by the replay horizon, never by count", async () => {
@@ -421,8 +485,15 @@ describe("ImageOutbox", () => {
 			declined: true,
 		};
 		await writeFile(path, JSON.stringify([expired, ...recent]));
-		const loaded = await new ImageOutbox(path).load();
+		const outbox = new ImageOutbox(path);
+		const loaded = await outbox.load();
 		expect(loaded.filter((entry) => entry.declined === true)).toEqual(recent);
+		// An overfull legacy journal preserves every still-replayable fence and stops
+		// growing through admission backpressure instead of evicting one.
+		await expect(outbox.put({ messageId: recentSnowflake(20_000, at), channelId: "channel" })).rejects.toBeInstanceOf(
+			ImageOutboxCapacityError,
+		);
+		expect((await outbox.load()).filter((entry) => entry.declined === true)).toHaveLength(2_500);
 	});
 
 	test("refuses a new unresolved intent past the admission bound", async () => {

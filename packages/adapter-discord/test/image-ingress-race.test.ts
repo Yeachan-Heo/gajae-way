@@ -53,8 +53,8 @@ async function fixture(options: { dm?: boolean; watermarkPast?: boolean } = {}) 
 	};
 	const channel = {
 		messages: {
-			fetch: async (query: string | { after?: string }) => {
-				if (typeof query === "string") return message;
+			fetch: async (query: string | { message?: string; after?: string }) => {
+				if (typeof query === "string" || query?.message !== undefined) return message;
 				historyFetches++;
 				return !query.after || BigInt(query.after) < BigInt(id) ? [message] : [];
 			},

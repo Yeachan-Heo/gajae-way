@@ -119,7 +119,7 @@ test("a first-time DM image intent survives restart before preparation", async (
 			return { images: [image], notice: "" };
 		});
 		await restarted.recoverMissedMessages();
-		expect(fetched).toEqual(["new-dm"]);
+		expect(fetched).toEqual(["new-dm", "new-dm"]);
 		expect(preparations).toBe(1);
 		expect(sends).toHaveLength(1);
 		expect(sends[0]).toMatchObject({

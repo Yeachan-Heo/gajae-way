@@ -1575,6 +1575,10 @@ export async function startDiscordAdapter(config: LoadedDiscordAdapterConfig): P
 				}
 				return;
 			}
+			// Discord's bounded cache can hand the update a partial `before` with no
+			// attachments, so an image removal leaves both snapshots image-free even
+			// though a durable intent still carries the admitted image source.
+			if (await gateway.reconcileImageSourceUpdate(message)) return;
 			const edit = describeMessageEdit(message, discord.user, config.channels, before);
 			if (!edit) return;
 			ingress.run(edit.origin.conversationId, async () => {
@@ -2925,7 +2929,43 @@ export class ReconnectingGateway {
 		}
 	}
 
-	/** Drop every per-id structure after the intent can never need another attempt. */
+	/**
+	 * Reconcile a messageUpdate against a pending image intent. The update's
+	 * cached `before` can be a partial without attachments, so the caller's
+	 * before/after image predicate cannot recognize an image removal; compare the
+	 * fetched current source against the admitted source identity instead. Returns
+	 * true when a pending image intent was invalidated or fenced.
+	 */
+	async reconcileImageSourceUpdate(message: DiscordInboundMessage): Promise<boolean> {
+		const summary = "image source changed after the message was edited";
+		const active = this.#imageOwners.has(message.id);
+		if (active && selectNativeImageAttachments(message).length === 0) this.#imageSourceFences.set(message.id, summary);
+		let entry: PendingImage | undefined;
+		try {
+			entry = await this.#imageOutbox.get(message.id);
+		} catch {
+			return active || this.#imageSourceFences.has(message.id);
+		}
+		if (!entry) {
+			if (!active && !this.#imageSourceFences.has(message.id)) return false;
+			await this.invalidateImageSource(message.id, summary);
+			return true;
+		}
+		if (entry.completed || entry.terminal) {
+			this.#imageSourceFences.delete(message.id);
+			return false;
+		}
+		const currentIdentity = imageSourceIdentity(message);
+		const currentText = typeof message.content === "string" ? message.content : "";
+		const changed =
+			(entry.sourceIdentity !== undefined && entry.sourceIdentity !== currentIdentity) ||
+			(entry.sourceText !== undefined && entry.sourceText !== currentText) ||
+			selectNativeImageAttachments(message).length === 0;
+		if (!changed) return false;
+		await this.invalidateImageSource(message.id, summary);
+		return true;
+	}
+
 	/** A deleted or edited Discord source invalidates a pending exact-request replay. */
 	async invalidateImageSource(messageId: string, summary: string): Promise<void> {
 		// Fence an ACTIVE owner synchronously, before any journal await. The owner may
@@ -2944,6 +2984,7 @@ export class ReconnectingGateway {
 		}
 	}
 
+	/** Drop every per-id structure after the intent can never need another attempt. */
 	private cleanupImageState(id: string): void {
 		this.#imageAdmissionFailures.delete(id);
 		this.#liveImageIds.delete(id);
@@ -3072,6 +3113,36 @@ export class ReconnectingGateway {
 				console.error(
 					`Discord image chat.send deferred message=${entry.messageId} channel=${entry.channelId}: gateway link unavailable.`,
 				);
+				return "unavailable";
+			}
+			// The prepared bytes are not authority: the live source can be edited or
+			// cleared while preparation, the ingress wait, or a cache-missed update is
+			// in flight. Fail closed against the current Discord message immediately
+			// before chat.send, and re-read the durable row/fence so an invalidation
+			// that landed during that forced fetch cannot slip through.
+			const revalidated = await this.revalidateImageReplay(latest ?? entry);
+			if (!revalidated.ok) {
+				if (revalidated.terminal) {
+					await this.terminateImage(latest ?? entry, revalidated.summary);
+				} else {
+					entry = await this.noteImageFailure(latest ?? entry);
+					if (isImageIntentExpired(entry)) await this.terminateImage(entry, "image intent unresolved for 24 hours");
+				}
+				return "unavailable";
+			}
+			let confirmed: PendingImage | undefined;
+			try {
+				confirmed = await this.#imageOutbox.get(entry.messageId);
+			} catch {
+				return "unavailable";
+			}
+			if (!confirmed || confirmed.completed || confirmed.terminal) {
+				if (confirmed?.completed || confirmed?.terminal) this.#imageSourceFences.delete(entry.messageId);
+				return "unavailable";
+			}
+			const lateFence = this.#imageSourceFences.get(entry.messageId);
+			if (lateFence) {
+				await this.terminateImage(confirmed, lateFence);
 				return "unavailable";
 			}
 			try {
@@ -3320,6 +3391,8 @@ export class ReconnectingGateway {
 			return { ok: false, terminal: true, summary: "image source changed after the message was edited" };
 		if (current.sourceText !== undefined && (inbound.content ?? "") !== current.sourceText)
 			return { ok: false, terminal: true, summary: "image source changed after the message was edited" };
+		if (selectNativeImageAttachments(inbound).length === 0)
+			return { ok: false, terminal: true, summary: "image attachment no longer present" };
 		return { ok: true };
 	}
 

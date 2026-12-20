@@ -358,7 +358,7 @@ async function startRestartedAdapter(options: {
 		await restore();
 		throw error;
 	}
-	return { chatSends, discord: () => discord, restore };
+	return { chatSends, discord: () => discord, home, restore };
 }
 
 test("recovery delivers an older durable image below the watermark before newer history text", async () => {
@@ -1095,7 +1095,7 @@ test("a duplicate live image event is coalesced while its first send is settling
 		await saveRecoveryCursors(cursorPath, emptyCursors());
 		const adapter = gateway(
 			cursorPath,
-			async () => ({ messages: { fetch: async () => [] } }),
+			async () => ({ messages: { fetch: async (query: unknown) => (singleFetchId(query) === id ? message : []) } }),
 			requests,
 			{},
 			async (verb) => {
@@ -1701,6 +1701,119 @@ test("a delete during image preparation cannot resurrect the request", async () 
 	}
 }, 12_000);
 
+test("a cache-missed removal before chat.send cannot send already-prepared image bytes", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-order-send-recheck-"));
+	const cleanupTimers = trackTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "send-recheck-dm";
+	const id = snowflakeFromTimestamp(Date.now() - 60_000);
+	const message = dmMessage(id, channelId, true);
+	const edited = { ...message, attachments: [], editedTimestamp: Date.now() };
+	const requests: Array<{ verb: string; params: any }> = [];
+	const preparation = deferred();
+	let preparing!: () => void;
+	const preparationStarted = new Promise<void>((resolve) => {
+		preparing = resolve;
+	});
+	let current: unknown = message;
+	try {
+		await saveRecoveryCursors(cursorPath, emptyCursors());
+		const adapter = gateway(
+			cursorPath,
+			async () => ({
+				messages: {
+					fetch: async (query: unknown) => {
+						const single = singleFetchId(query);
+						return single === id ? current : [];
+					},
+				},
+			}),
+			requests,
+			{},
+			undefined,
+			async () => {
+				preparing();
+				await preparation.promise;
+				return { images: [image], notice: "" };
+			},
+		);
+		const engagement = decideInbound(message as never, bot, {});
+		expect(engagement).toBeDefined();
+		const first = adapter.processImage(message as never, engagement!);
+		await bounded(preparationStarted);
+		// No messageUpdate is delivered; the Discord API now reports the image gone.
+		current = edited;
+		preparation.release();
+		expect(await bounded(first)).toBe("skip");
+		expect(requests.filter((entry) => entry.verb === "chat.send")).toEqual([]);
+		expect(adapter.deadLetters[0]?.summary).toContain("source changed after the message was edited");
+		expect(JSON.parse(await readFile(outboxPath, "utf8"))[0]).toMatchObject({ messageId: id, terminal: true });
+	} finally {
+		preparation.release();
+		cleanupTimers();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 12_000);
+
+test("a cache-missed message update that removes an image invalidates the pending intent", async () => {
+	const channelId = "cache-miss-removal-dm";
+	const now = Date.now();
+	const imageId = snowflakeFromTimestamp(now - 60_000);
+	const original = dmMessage(imageId, channelId, true);
+	const edited = { ...original, attachments: [], editedTimestamp: now };
+	const adapter = await startRestartedAdapter({
+		imageId,
+		cursor: {
+			...emptyCursors(),
+			recoveredThrough: { [channelId]: snowflakeFromTimestamp(now - 120_000) },
+			knownDms: { [channelId]: { lastSeenAt: new Date(now).toISOString(), seq: 1 } },
+			sequence: 1,
+		},
+		outbox: [
+			{
+				messageId: imageId,
+				channelId,
+				dm: true,
+				request: imageRequest(imageId, channelId),
+				sourceIdentity: imageSourceIdentity(original),
+				sourceText: original.content,
+			},
+		],
+		history: () => [],
+		chatSend: async () => ({ engaged: true, turnId: "turn-1" }),
+	});
+	try {
+		// Both snapshots are cache-miss partials with no attachments, so the
+		// before/after image predicate alone cannot recognize the removal.
+		const before = { id: imageId, channelId, partial: true, attachments: [] };
+		const after = {
+			id: imageId,
+			channelId,
+			partial: true,
+			attachments: [],
+			editedTimestamp: now,
+			fetch: async () => edited,
+		};
+		adapter.discord()!.emit("messageUpdate", before as never, after as never);
+		const outboxPath = join(adapter.home, "adapters", "discord", "image-outbox.json");
+		let terminal = false;
+		for (let attempt = 0; attempt < 200 && !terminal; attempt++) {
+			try {
+				const rows = JSON.parse(await readFile(outboxPath, "utf8")) as Array<Record<string, unknown>>;
+				terminal = rows.some((row) => row.messageId === imageId && row.terminal === true);
+			} catch {}
+			if (!terminal) await delay(10);
+		}
+		expect(terminal).toBe(true);
+		expect(adapter.chatSends).toEqual([]);
+		const rows = JSON.parse(await readFile(outboxPath, "utf8")) as Array<Record<string, unknown>>;
+		expect(rows.find((row) => row.messageId === imageId)).toMatchObject({ terminal: true, audited: true });
+	} finally {
+		await adapter.restore();
+	}
+}, 15_000);
+
 test("completed image evidence compacts only below the recovery watermark", async () => {
 	const home = await mkdtemp(join(tmpdir(), "discord-image-order-completed-"));
 	const cleanupTimers = trackTimers();
@@ -2056,7 +2169,11 @@ test("live completion compacts eligible evidence without a recovery pass", async
 				{ messageId: old, channelId, completed: true, completedAt: Date.now() - 31 * 24 * 60 * 60 * 1000 },
 			]),
 		);
-		const adapter = gateway(cursorPath, async () => ({ messages: { fetch: async () => [] } }), []);
+		const adapter = gateway(
+			cursorPath,
+			async () => ({ messages: { fetch: async (query: unknown) => (singleFetchId(query) === id ? message : []) } }),
+			[],
+		);
 		const engagement = decideInbound(message as never, bot, {});
 		expect(engagement).toBeDefined();
 		expect(await bounded(adapter.processImage(message as never, engagement!))).toBe("acked");
@@ -2088,7 +2205,12 @@ test("a declined image is marked reclaimable evidence instead of completion quot
 		attachments: [{ name: "photo.png", contentType: "image/png", url: "https://cdn.discordapp.com/photo.png" }],
 	};
 	try {
-		const adapter = gateway(cursorPath, async () => ({ messages: { fetch: async () => [] } }), [], {});
+		const adapter = gateway(
+			cursorPath,
+			async () => ({ messages: { fetch: async (query: unknown) => (singleFetchId(query) === id ? message : []) } }),
+			[],
+			{},
+		);
 		const engagement = decideInbound(message as never, bot, {});
 		expect(engagement).toBeDefined();
 		expect(await bounded(adapter.processImage(message as never, engagement!))).toBe("acked");
@@ -2134,7 +2256,11 @@ test("a declined acknowledgement survives a pre-rename completion failure on sam
 		return originalPut.call(this, entry);
 	});
 	try {
-		const adapter = gateway(cursorPath, async () => ({ messages: { fetch: async () => [] } }), requests);
+		const adapter = gateway(
+			cursorPath,
+			async () => ({ messages: { fetch: async (query: unknown) => (singleFetchId(query) === id ? message : []) } }),
+			requests,
+		);
 		const engagement = decideInbound(message as never, bot, {});
 		expect(engagement).toBeDefined();
 		expect(await bounded(adapter.processImage(message as never, engagement!))).toBe("unavailable");
@@ -2638,9 +2764,22 @@ test("a retried image adopts its persisted thread destination", async () => {
 			outboxPath,
 			JSON.stringify([{ messageId: id, channelId, origin: threadOrigin, createdAt: Date.now(), live: true }]),
 		);
-		const adapter = gateway(cursorPath, async () => ({ messages: { fetch: async () => [inbound] } }), requests, {
-			[channelId]: { engagement: "open" },
-		});
+		const adapter = gateway(
+			cursorPath,
+			async () => ({
+				messages: {
+					fetch: async (query: unknown) => {
+						const single = singleFetchId(query);
+						if (single !== undefined) return single === id ? inbound : undefined;
+						return [inbound];
+					},
+				},
+			}),
+			requests,
+			{
+				[channelId]: { engagement: "open" },
+			},
+		);
 		await bounded(adapter.recoverMissedMessages());
 		const send = requests.find((entry) => entry.verb === "chat.send");
 		expect(send?.params.origin).toMatchObject({ kind: "thread", conversationId: "thread-1" });
@@ -2811,7 +2950,15 @@ test("a restore rediscovers an in-window completed DM evicted from knownDms", as
 			cursorPath,
 			async (requested: string) => {
 				fetched.push(requested);
-				return { messages: { fetch: async () => (requested === channelId ? [message] : []) } };
+				return {
+					messages: {
+						fetch: async (query: unknown) => {
+							const single = singleFetchId(query);
+							if (single !== undefined) return single === id ? message : undefined;
+							return requested === channelId ? [message] : [];
+						},
+					},
+				};
 			},
 			requests,
 			{},
@@ -4939,7 +5086,14 @@ test("a pre-authorization control-caption image keeps the channel's terminal quo
 		);
 		const adapter = gateway(
 			cursorPath,
-			async () => ({ messages: { fetch: async () => [] } }),
+			async () => ({
+				messages: {
+					fetch: async (query: unknown) => {
+						const single = singleFetchId(query);
+						return single === controlId ? controlMessage : single === authorizedId ? authorizedMessage : [];
+					},
+				},
+			}),
 			requests,
 			{},
 			async (verb) =>

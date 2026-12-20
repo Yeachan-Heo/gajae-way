@@ -76,21 +76,27 @@ function message(id: string, overrides: Partial<DiscordInboundMessage> = {}): Di
 /** Fake Discord channel: paginates forward from `after`, ascending by id, like the REST API. */
 function fakeChannel(
 	all: DiscordInboundMessage[],
-): RecoverableChannel & { fetches: Array<{ after?: string; limit: number }> } {
-	const fetches: Array<{ after?: string; limit: number }> = [];
+): RecoverableChannel & { fetches: Array<{ after?: string; limit?: number; message?: string; force?: boolean }> } {
+	const fetches: Array<{ after?: string; limit?: number; message?: string; force?: boolean }> = [];
 	return {
 		fetches,
 		messages: {
-			async fetch(options) {
+			async fetch(options: { after?: string; limit?: number; message?: string; force?: boolean }) {
 				fetches.push(options);
+				if (options.message !== undefined) {
+					const found = all.find((candidate) => candidate.id === options.message);
+					if (!found) throw Object.assign(new Error("Unknown Message"), { code: 10008 });
+					return found as never;
+				}
 				const after = options.after ?? "0";
+				const limit = options.limit ?? all.length;
 				return all
 					.filter((m) => BigInt(m.id) > BigInt(after))
 					.sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : 1))
-					.slice(0, options.limit);
+					.slice(0, limit);
 			},
 		},
-	};
+	} as never;
 }
 
 /** Fake gateway with the same durable contract as chat.send: dedupe by message id. */
@@ -2477,12 +2483,18 @@ test("a live image retry adopts the thread destination the first attempt never p
 	const started: string[] = [];
 	const sent: Array<{ verb: string; params: Record<string, any> }> = [];
 	let preparations = 0;
-	const inbound = Object.assign(message(id, { content: `<@${bot.id}> describe this` }), {
-		startThread: async () => {
-			started.push(id);
-			return { id: "thread-1" };
+	const inbound = Object.assign(
+		message(id, {
+			content: `<@${bot.id}> describe this`,
+			attachments: [{ name: "photo.png", contentType: "image/png", url: "https://cdn.discordapp.com/photo.png" }],
+		}),
+		{
+			startThread: async () => {
+				started.push(id);
+				return { id: "thread-1" };
+			},
 		},
-	});
+	);
 	const channel = {
 		messages: {
 			fetch: async (query: unknown) => (singleFetchId(query) !== undefined ? inbound : []),
@@ -2683,13 +2695,19 @@ test("a live image retry adopts the thread a crashed attempt already created", a
 	await saveRecoveryCursors(cursorPath, { ...cursorState({}), gatewayDbIdentity: "test-db" });
 	const cleanupTimers = trackTimers();
 	const id = snowflakeFromTimestamp(Date.now() - RECOVERY_BOOTSTRAP_LOOKBACK_MS - 60_000);
-	const inbound = Object.assign(message(id, { content: `<@${bot.id}> describe this` }), {
-		startThread: async () => {
-			// The previous attempt created the thread and crashed before persisting the
-			// request; Discord reports the duplicate instead of returning the thread.
-			throw Object.assign(new Error("A thread has already been created for this message"), { code: 16_0004 });
+	const inbound = Object.assign(
+		message(id, {
+			content: `<@${bot.id}> describe this`,
+			attachments: [{ name: "photo.png", contentType: "image/png", url: "https://cdn.discordapp.com/photo.png" }],
+		}),
+		{
+			startThread: async () => {
+				// The previous attempt created the thread and crashed before persisting the
+				// request; Discord reports the duplicate instead of returning the thread.
+				throw Object.assign(new Error("A thread has already been created for this message"), { code: 16_0004 });
+			},
 		},
-	});
+	);
 	const parent = { messages: { fetch: async (query: unknown) => (singleFetchId(query) !== undefined ? inbound : []) } };
 	const adopted = { id, parentId: "channel-1", messages: { fetch: async () => [] } };
 	const sent: Array<{ verb: string; params: Record<string, any> }> = [];

@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer";
 import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { OriginRef } from "@gajae-gateway/protocol";
@@ -57,16 +58,22 @@ const MAX_COMPLETED_IMAGES = 10_000;
 const MAX_DEFERRED_IMAGES_PER_CHANNEL = 50;
 const MAX_DEFERRED_IMAGES = 250;
 /**
- * Declined sends keep dedupe evidence, not delivery evidence: they never gate
- * admission and never keep an authorized image out. A declined send creates no
- * gateway inbound ledger row, so the fence is the only thing that stops a
- * restore or legacy rewind from replaying the message as new work once policy
- * changes. It must therefore outlive the 30-day replay horizon: compact it by
- * message age, never by count. A fixed count can evict a fence that is still
- * reachable, while an aged-out message can never be rediscovered by a rewind.
- * The journal is thus bounded by one horizon of declines rather than by an
- * arbitrary count that trades correctness for capacity.
+ * Declined sends keep dedupe evidence, not delivery evidence: they never charge
+ * the completed quota and never keep another image's delivery evidence out. A
+ * declined send creates no gateway inbound ledger row, so its tombstone is the
+ * only thing that stops a restore or legacy rewind from replaying the message
+ * as new work once policy changes. It must therefore outlive the 30-day replay
+ * horizon and is never evicted by count; compacting it by message age is the
+ * only safe removal because an aged-out message can never be rediscovered.
+ *
+ * Because fences are not silently evicted, growth is bounded on the admission
+ * path instead: already-declined tombstones plus unresolved intents that could
+ * still become declined share a separate row and byte budget, and new intents
+ * are refused past it. This keeps the journal's storage and rewrite cost
+ * bounded while preserving every live dedupe fence.
  */
+const MAX_DECLINED_IMAGES = 2_000;
+const MAX_DECLINED_BYTES = 1024 * 1024;
 export const IMAGE_REPLAY_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
 export class ImageOutboxCapacityError extends Error {
@@ -145,6 +152,41 @@ async function readEntries(path: string): Promise<{ entries: PendingImage[]; dro
 		}
 	}
 	return { entries, dropped };
+}
+
+/**
+ * Count and bytes reserved by the declined-fence budget. Unresolved rows are
+ * projected as the smallest declined tombstone they could become, so admitting
+ * a new intent cannot overshoot the budget when existing intents later settle
+ * as declines. Terminal and regular completed rows are excluded; only declined
+ * tombstones and unresolved rows that could still become declined count.
+ */
+function declinedFenceUsage(
+	entries: readonly PendingImage[],
+	now = Date.now(),
+): { readonly count: number; readonly bytes: number } {
+	let count = 0;
+	let bytes = 0;
+	for (const entry of entries) {
+		if (entry.completed) {
+			if (!entry.declined) continue;
+			count++;
+			bytes += Buffer.byteLength(JSON.stringify(entry), "utf8");
+			continue;
+		}
+		if (entry.terminal) continue;
+		count++;
+		const projected: PendingImage = {
+			messageId: entry.messageId,
+			channelId: entry.channelId,
+			completed: true,
+			completedAt: now,
+			declined: true,
+			...(entry.dm ? { ...imageReplayEvidence({ ...entry, origin: undefined }), dm: true } : {}),
+		};
+		bytes += Buffer.byteLength(JSON.stringify(projected), "utf8");
+	}
+	return { count, bytes };
 }
 
 /**
@@ -360,14 +402,20 @@ export class ImageOutbox {
 				// evicted; otherwise a bounded parked backlog would decay into terminal rows.
 				if (index === -1) {
 					const terminal = pruned.filter((pending) => pending.terminal);
-					// Declined tombstones are reclaimable evidence, never delivery quota:
-					// one declined image must not be able to block a later authorized one.
+					// Declined tombstones keep their own bounded fence budget instead of
+					// consuming delivery evidence: one declined image must not block a later
+					// authorized one, and the fences must not be evicted while a restore can
+					// still rediscover them. New admission reserves against both the row and
+					// byte budget so the journal cannot grow without bound.
 					const completed = pruned.filter((pending) => pending.completed && pending.declined !== true);
+					const declined = declinedFenceUsage(pruned);
 					if (
 						terminal.filter((pending) => pending.channelId === entry.channelId).length >=
 							MAX_TERMINAL_IMAGES_PER_CHANNEL ||
 						terminal.length >= MAX_TERMINAL_IMAGES ||
-						completed.length >= MAX_COMPLETED_IMAGES
+						completed.length >= MAX_COMPLETED_IMAGES ||
+						declined.count > MAX_DECLINED_IMAGES ||
+						declined.bytes > MAX_DECLINED_BYTES
 					)
 						throw new ImageOutboxCapacityError();
 				}
