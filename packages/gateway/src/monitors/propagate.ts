@@ -1935,6 +1935,14 @@ export class MonitorPropagator {
 									);
 
 									if (safety.bindTimeoutFailures >= MONITOR_BIND_TIMEOUT_REBIND_THRESHOLD) {
+										// A successful inline rebind is still a retry, not a first-attempt success.
+										const recordFirstAttemptObservation =
+											rebindAttempts === 0 &&
+											failureCode(bindError, classifyAuthoringFailure(bindError), "bind") === "session_bind_failed";
+										const bindDiagnostic = recordFirstAttemptObservation ? cliFailureDiagnostic(bindError) : undefined;
+										const bindOperation = bindDiagnostic?.operation ?? dispatchOperation ?? "unknown";
+										const bindSubcommand = bindDiagnostic?.cliSubcommand ?? "unknown";
+										let firstAttemptObservationRecorded = false;
 										const rotation = this.#database.transaction((tx) => {
 											const pendingCreateScopeCount = this.#database.bindings.pendingSessionCreateCount(
 												sessionOriginKey,
@@ -1955,11 +1963,26 @@ export class MonitorPropagator {
 													}),
 												);
 											}
-											return {
-												rotated: true as const,
-												pendingCreateScopeCount,
-												epoch: this.#database.bindings.rotateEpoch(tx, sessionOriginKey),
-											};
+											const epoch = this.#database.bindings.rotateEpoch(tx, sessionOriginKey);
+											// Commit the first-attempt observation in the same transaction as
+											// the epoch rotation so a crash cannot lose bind provenance before
+											// reconciliation advances dispatch_attempts.
+											if (recordFirstAttemptObservation) {
+												for (const row of claimed) {
+													if (row.dispatch_attempts !== 0) continue;
+													if (this.#database.monitors.eventLiveLeaseOwner(row.event_id, now()) !== leaseId) continue;
+													firstAttemptObservationRecorded = true;
+													this.#database.monitors.eventFencedFirstAttemptBindObservation(
+														tx,
+														row.event_id,
+														leaseId,
+														bindOperation,
+														bindSubcommand,
+														now(),
+													);
+												}
+											}
+											return { rotated: true as const, pendingCreateScopeCount, epoch };
 										});
 										if (!rotation.rotated) {
 											console.error(
@@ -1982,33 +2005,7 @@ export class MonitorPropagator {
 										// cross-epoch escalation duplicates. Each new epoch starts with a fresh streak.
 										safety.escalatedForCurrentStreak = false;
 										this.#safety.set(sessionOriginKey, safety);
-										// A successful inline rebind is still a retry, not a first-attempt success.
-										const firstAttemptRows = claimed.filter(
-											(row) =>
-												row.dispatch_attempts === 0 &&
-												this.#database.monitors.eventLiveLeaseOwner(row.event_id, now()) === leaseId,
-										);
-										if (
-											rebindAttempts === 0 &&
-											failureCode(bindError, classifyAuthoringFailure(bindError), "bind") === "session_bind_failed" &&
-											firstAttemptRows.length > 0
-										) {
-											recordFirstAttemptBindFailure();
-											const bindDiagnostic = cliFailureDiagnostic(bindError);
-											const bindOperation = bindDiagnostic.operation ?? dispatchOperation ?? "unknown";
-											const bindSubcommand = bindDiagnostic.cliSubcommand ?? "unknown";
-											this.#database.transaction((tx) => {
-												for (const row of firstAttemptRows)
-													this.#database.monitors.eventFencedFirstAttemptBindObservation(
-														tx,
-														row.event_id,
-														leaseId,
-														bindOperation,
-														bindSubcommand,
-														now(),
-													);
-											});
-										}
+										if (firstAttemptObservationRecorded) recordFirstAttemptBindFailure();
 										continue;
 									}
 								}

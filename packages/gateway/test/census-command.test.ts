@@ -9,6 +9,7 @@ import { runCensus } from "../src/ops/census";
 import { LATEST_SCHEMA_VERSION, Store } from "../src/store";
 
 const homes: string[] = [];
+const MONITOR_OBSERVATION_COVERAGE_EPOCH = "2000-01-01T00:00:00.000Z";
 
 afterEach(async () => {
 	await Promise.all(homes.splice(0).map((home) => rm(home, { recursive: true, force: true })));
@@ -45,6 +46,7 @@ async function fixture() {
 	raw
 		.query("INSERT INTO broker_quarantine(kind, subject_id, cutover_id) VALUES ('work', ?, ?)")
 		.run("lanejob-invalid-census", "cutover-census");
+	raw.query("UPDATE schema_migrations SET applied_at = ? WHERE version = 65").run(MONITOR_OBSERVATION_COVERAGE_EPOCH);
 	raw.close();
 	return { home, path, config: await loadConfig({ home }) };
 }
@@ -279,6 +281,8 @@ test("census reports the 24-hour first-attempt monitor bind failure rate and slo
 	expect(report.monitorFirstAttemptBind24h).toEqual({
 		windowStart: new Date(MONITOR_WINDOW_NOW - DAY_MS).toISOString(),
 		windowEnd: new Date(MONITOR_WINDOW_NOW).toISOString(),
+		coverageStart: MONITOR_OBSERVATION_COVERAGE_EPOCH,
+		complete: true,
 		totalEvents: 5,
 		firstAttemptFailures: 2,
 		failureRate: 2 / 5,
@@ -342,6 +346,8 @@ test("census aggregates recovered first-attempt bind observations with the same 
 	expect(report.monitorFirstAttemptBind24h).toEqual({
 		windowStart: new Date(MONITOR_WINDOW_NOW - DAY_MS).toISOString(),
 		windowEnd: new Date(MONITOR_WINDOW_NOW).toISOString(),
+		coverageStart: MONITOR_OBSERVATION_COVERAGE_EPOCH,
+		complete: true,
 		totalEvents: 1,
 		firstAttemptFailures: 1,
 		failureRate: 1,
@@ -437,6 +443,54 @@ test("census counts qualifying first-attempt bind failures beyond 5000 candidate
 	});
 });
 
+test("census excludes pre-coverage events from the first-attempt bind cohort and marks partial coverage incomplete", async () => {
+	const f = await fixture();
+	const coverageStart = new Date(MONITOR_WINDOW_NOW - 60 * 60_000).toISOString();
+	const preCoverage = new Date(MONITOR_WINDOW_NOW - 2 * 60 * 60_000).toISOString();
+	const postCoverage = new Date(MONITOR_WINDOW_NOW - 30 * 60_000).toISOString();
+	const raw = new Database(f.path);
+	raw.query("UPDATE schema_migrations SET applied_at = ? WHERE version = 65").run(coverageStart);
+	raw.close();
+	insertMonitorRows(f.path, {
+		events: [
+			{ eventId: "evt-pre-ok", firedAt: preCoverage },
+			{ eventId: "evt-pre-failure", firedAt: preCoverage },
+			{ eventId: "evt-post-ok", firedAt: postCoverage },
+			{ eventId: "evt-post-observation", firedAt: postCoverage },
+			{ eventId: "evt-post-skipped", firedAt: postCoverage, stage: "skipped" },
+		],
+		failures: [
+			{
+				eventId: "evt-pre-failure",
+				failedAt: preCoverage,
+				detail: monitorFailureDetail({ operation: "session.create", cliSubcommand: "sdk request" }),
+			},
+		],
+		observations: [
+			{
+				eventId: "evt-post-observation",
+				observedAt: postCoverage,
+				operation: "session.resume",
+				cliSubcommand: "sdk session",
+			},
+		],
+	});
+
+	const report = await runCensus(f.config, MONITOR_WINDOW_NOW);
+
+	expect(report.monitorFirstAttemptBind24h).toEqual({
+		windowStart: coverageStart,
+		windowEnd: new Date(MONITOR_WINDOW_NOW).toISOString(),
+		coverageStart,
+		complete: false,
+		totalEvents: 2,
+		firstAttemptFailures: 1,
+		failureRate: 0.5,
+		byOperation: { "session.resume": 1 },
+		byCliSubcommand: { "sdk session": 1 },
+	});
+});
+
 test("census bounds first-attempt monitor bind failures to the half-open 24-hour window", async () => {
 	const f = await fixture();
 	const start = MONITOR_WINDOW_NOW - DAY_MS;
@@ -478,5 +532,57 @@ test("census bounds first-attempt monitor bind failures to the half-open 24-hour
 		firstAttemptFailures: 1,
 		failureRate: 1,
 		byOperation: { "session.create": 1 },
+	});
+});
+
+test("census counts exact first-attempt bind totals across paginated failure and observation batches", async () => {
+	const f = await fixture();
+	const inside = new Date(MONITOR_WINDOW_NOW - 60_000).toISOString();
+	const failureCount = 600;
+	const observationCount = 520;
+	const raw = new Database(f.path);
+	try {
+		const insertEvent = raw.prepare(
+			"INSERT INTO monitor_events (event_id, monitor_id, event_type, payload_json, fired_at, stage, updated_at) VALUES (?, 'monitor-census', 'test.event', '{}', ?, 'delivered', ?)",
+		);
+		const insertFailure = raw.prepare(
+			"INSERT INTO monitor_failures (event_id, code, detail, failed_at) VALUES (?, 'session_bind_failed', ?, ?)",
+		);
+		const insertObservation = raw.prepare(
+			"INSERT INTO monitor_first_attempt_bind_observations (event_id, observed_at, operation, cli_subcommand) VALUES (?, ?, ?, ?)",
+		);
+		const failureDetail = monitorFailureDetail({ operation: "session.create", cliSubcommand: "sdk request" });
+		raw.transaction(() => {
+			for (let i = 0; i < failureCount; i++) {
+				const eventId = `evt-paged-failure-${String(i).padStart(4, "0")}`;
+				insertEvent.run(eventId, inside, inside);
+				insertFailure.run(eventId, failureDetail, inside);
+			}
+			for (let i = 0; i < observationCount; i++) {
+				const eventId = `evt-paged-observation-${String(i).padStart(4, "0")}`;
+				insertEvent.run(eventId, inside, inside);
+				insertObservation.run(eventId, inside, "session.resume", "sdk session");
+			}
+			// Observations must not double-count an event already in the failure cohort.
+			for (let i = 0; i < 50; i++)
+				insertObservation.run(
+					`evt-paged-failure-${String(i).padStart(4, "0")}`,
+					inside,
+					"session.resume",
+					"sdk session",
+				);
+		})();
+	} finally {
+		raw.close();
+	}
+
+	const report = await runCensus(f.config, MONITOR_WINDOW_NOW);
+
+	expect(report.monitorFirstAttemptBind24h).toMatchObject({
+		totalEvents: failureCount + observationCount,
+		firstAttemptFailures: failureCount + observationCount,
+		failureRate: 1,
+		byOperation: { "session.create": failureCount, "session.resume": observationCount },
+		byCliSubcommand: { "sdk request": failureCount, "sdk session": observationCount },
 	});
 });

@@ -106,6 +106,7 @@ export interface MonitorFirstAttemptBindSummary {
 	readonly firstAttemptFailures: number;
 	readonly byOperation: Readonly<Record<string, number>>;
 	readonly byCliSubcommand: Readonly<Record<string, number>>;
+	readonly coverageStart: string | null;
 }
 
 function monitorFailureMetadata(detail: string): Record<string, unknown> | undefined {
@@ -131,6 +132,8 @@ function monitorFailureMetadata(detail: string): Record<string, unknown> | undef
 function sortedCounts(counts: Record<string, number>): Record<string, number> {
 	return Object.fromEntries(Object.entries(counts).sort(([left], [right]) => left.localeCompare(right)));
 }
+
+const FIRST_ATTEMPT_BIND_SUMMARY_BATCH_SIZE = 500;
 
 export interface MonitorFailureOptions {
 	readonly protocolFailure?: Pick<MonitorProtocolFailureRecord, "reason" | "responseByteLength" | "responseEntryCount">;
@@ -1522,41 +1525,46 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 	}
 
 	firstAttemptBindSummary(windowStart: string, windowEnd: string): MonitorFirstAttemptBindSummary {
+		const coverageRow = this.#db
+			.prepare("SELECT applied_at FROM schema_migrations WHERE version = 65 ORDER BY applied_at DESC LIMIT 1")
+			.get() as { applied_at: string } | null;
+		const coverageStart =
+			coverageRow && Number.isFinite(Date.parse(coverageRow.applied_at)) ? coverageRow.applied_at : null;
+		if (coverageStart === null)
+			return {
+				totalEvents: 0,
+				firstAttemptFailures: 0,
+				byOperation: {},
+				byCliSubcommand: {},
+				coverageStart: null,
+			};
+		// Events fired before durable observation coverage started have no reliable
+		// recovered-first-attempt record, so exclude them from both numerator and
+		// denominator instead of understating the failure rate.
+		const effectiveWindowStart = coverageStart > windowStart ? coverageStart : windowStart;
 		const totalEvents =
 			(
 				this.#db
 					.prepare(
 						"SELECT COUNT(*) AS count FROM monitor_events WHERE fired_at >= ? AND fired_at < ? AND stage <> 'skipped'",
 					)
-					.get(windowStart, windowEnd) as { count: number } | null
+					.get(effectiveWindowStart, windowEnd) as { count: number } | null
 			)?.count ?? 0;
-		const failureRows = this.#db
-			.prepare(
-				`SELECT f.event_id AS event_id, f.detail AS detail
+		const failureRows = this.#db.prepare(
+			`SELECT f.event_id AS event_id, f.detail AS detail, f.failed_at AS failed_at, f.rowid AS row_id
 FROM monitor_failures f
 JOIN monitor_events e ON e.event_id = f.event_id
 WHERE e.fired_at >= ? AND e.fired_at < ? AND e.stage <> 'skipped' AND f.code = 'session_bind_failed'
-ORDER BY f.failed_at DESC, f.rowid DESC, f.event_id DESC`,
-			)
-			.all(windowStart, windowEnd) as Array<{ event_id: string; detail: string }>;
-		let observationRows: Array<{ event_id: string; operation: string; cli_subcommand: string }> = [];
-		try {
-			observationRows = this.#db
-				.prepare(
-					`SELECT o.event_id AS event_id, o.operation AS operation, o.cli_subcommand AS cli_subcommand
-FROM monitor_first_attempt_bind_observations o
-JOIN monitor_events e ON e.event_id = o.event_id
-WHERE e.fired_at >= ? AND e.fired_at < ? AND e.stage <> 'skipped'`,
-				)
-				.all(windowStart, windowEnd) as Array<{
-				event_id: string;
-				operation: string;
-				cli_subcommand: string;
-			}>;
-		} catch (error) {
-			// Pre-v65 read-only databases have no observation table yet.
-			if (!(error as Error).message.includes("no such table: monitor_first_attempt_bind_observations")) throw error;
-		}
+ORDER BY f.failed_at DESC, f.rowid DESC, f.event_id DESC LIMIT ?`,
+		);
+		const nextFailureRows = this.#db.prepare(
+			`SELECT f.event_id AS event_id, f.detail AS detail, f.failed_at AS failed_at, f.rowid AS row_id
+FROM monitor_failures f
+JOIN monitor_events e ON e.event_id = f.event_id
+WHERE e.fired_at >= ? AND e.fired_at < ? AND e.stage <> 'skipped' AND f.code = 'session_bind_failed'
+	AND (f.failed_at < ? OR (f.failed_at = ? AND (f.rowid < ? OR (f.rowid = ? AND f.event_id < ?))))
+ORDER BY f.failed_at DESC, f.rowid DESC, f.event_id DESC LIMIT ?`,
+		);
 		const failedEvents = new Set<string>();
 		const byOperation: Record<string, number> = {};
 		const byCliSubcommand: Record<string, number> = {};
@@ -1568,18 +1576,76 @@ WHERE e.fired_at >= ? AND e.fired_at < ? AND e.stage <> 'skipped'`,
 			byOperation[operationKey] = (byOperation[operationKey] ?? 0) + 1;
 			byCliSubcommand[subcommandKey] = (byCliSubcommand[subcommandKey] ?? 0) + 1;
 		};
-		for (const row of failureRows) {
-			if (failedEvents.has(row.event_id)) continue;
-			const metadata = monitorFailureMetadata(row.detail);
-			if (metadata?.phase !== "bind" || metadata.attempt !== 1) continue;
-			recordFailure(row.event_id, metadata.operation, metadata.cliSubcommand);
+		let lastFailure: { failedAt: string; rowId: number; eventId: string } | undefined;
+		for (;;) {
+			const rows = (
+				lastFailure === undefined
+					? failureRows.all(effectiveWindowStart, windowEnd, FIRST_ATTEMPT_BIND_SUMMARY_BATCH_SIZE)
+					: nextFailureRows.all(
+							effectiveWindowStart,
+							windowEnd,
+							lastFailure.failedAt,
+							lastFailure.failedAt,
+							lastFailure.rowId,
+							lastFailure.rowId,
+							lastFailure.eventId,
+							FIRST_ATTEMPT_BIND_SUMMARY_BATCH_SIZE,
+						)
+			) as Array<{ event_id: string; detail: string; failed_at: string; row_id: number }>;
+			for (const row of rows) {
+				if (failedEvents.has(row.event_id)) continue;
+				const metadata = monitorFailureMetadata(row.detail);
+				if (metadata?.phase !== "bind" || metadata.attempt !== 1) continue;
+				recordFailure(row.event_id, metadata.operation, metadata.cliSubcommand);
+			}
+			if (rows.length < FIRST_ATTEMPT_BIND_SUMMARY_BATCH_SIZE) break;
+			const last = rows[rows.length - 1];
+			if (!last) break;
+			lastFailure = { failedAt: last.failed_at, rowId: last.row_id, eventId: last.event_id };
 		}
-		for (const row of observationRows) recordFailure(row.event_id, row.operation, row.cli_subcommand);
+		try {
+			const observationQuery = this.#db.prepare(
+				`SELECT o.event_id AS event_id, o.operation AS operation, o.cli_subcommand AS cli_subcommand
+FROM monitor_first_attempt_bind_observations o
+JOIN monitor_events e ON e.event_id = o.event_id
+WHERE e.fired_at >= ? AND e.fired_at < ? AND e.stage <> 'skipped'
+ORDER BY o.event_id LIMIT ?`,
+			);
+			const nextObservationQuery = this.#db.prepare(
+				`SELECT o.event_id AS event_id, o.operation AS operation, o.cli_subcommand AS cli_subcommand
+FROM monitor_first_attempt_bind_observations o
+JOIN monitor_events e ON e.event_id = o.event_id
+WHERE e.fired_at >= ? AND e.fired_at < ? AND e.stage <> 'skipped' AND o.event_id > ?
+ORDER BY o.event_id LIMIT ?`,
+			);
+			let lastObservationEventId: string | undefined;
+			for (;;) {
+				const rows = (
+					lastObservationEventId === undefined
+						? observationQuery.all(effectiveWindowStart, windowEnd, FIRST_ATTEMPT_BIND_SUMMARY_BATCH_SIZE)
+						: nextObservationQuery.all(
+								effectiveWindowStart,
+								windowEnd,
+								lastObservationEventId,
+								FIRST_ATTEMPT_BIND_SUMMARY_BATCH_SIZE,
+							)
+				) as Array<{ event_id: string; operation: string; cli_subcommand: string }>;
+				for (const row of rows) recordFailure(row.event_id, row.operation, row.cli_subcommand);
+				if (rows.length < FIRST_ATTEMPT_BIND_SUMMARY_BATCH_SIZE) break;
+				const last = rows[rows.length - 1];
+				if (!last) break;
+				lastObservationEventId = last.event_id;
+			}
+		} catch (error) {
+			// Pre-v65 read-only databases have no observation table yet.
+			if (!(error as Error).message.includes("no such table: monitor_first_attempt_bind_observations")) throw error;
+		}
 		return {
 			totalEvents,
 			firstAttemptFailures: failedEvents.size,
 			byOperation: sortedCounts(byOperation),
 			byCliSubcommand: sortedCounts(byCliSubcommand),
+			coverageStart,
 		};
 	}
 

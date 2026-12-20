@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { mkdtemp, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -895,6 +896,111 @@ test.each([
 		expect(readinessSuccesses.length).toBe(1);
 
 		database.close();
+	} finally {
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("first-attempt bind observation commits atomically with epoch rotation and survives recovery (#748)", async () => {
+	const home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-bind-atomic-"));
+	const path = join(home, "gateway.db");
+	try {
+		const database = await Store.open(path);
+		const registry = new MonitorRegistry(database);
+		const monitor = registry.add({
+			name: "bind-atomic-test",
+			trigger: { kind: "cron", schedule: "* * * * *" },
+			eventTypes: ["test.atomic_observation"],
+			burstPolicy: "serialize",
+		});
+		const originKey = `monitor/eventtype/test.atomic_observation/parent=${monitor.monitorId}`;
+		// One more failure reaches the rotation threshold so the next dispatch
+		// exercises the epoch rotation and observation commit together.
+		database.core.metaSet(
+			`monitor_bind_timeout:${originKey}`,
+			JSON.stringify({ count: 2, epoch: 0, timestamp: Date.now() }),
+		);
+		const raw = new Database(path);
+		raw.exec(
+			"CREATE TRIGGER abort_bind_observation BEFORE INSERT ON monitor_first_attempt_bind_observations BEGIN SELECT RAISE(ABORT, 'simulated crash'); END;",
+		);
+		raw.close();
+		let bindAttempts = 0;
+		const port: Partial<SessionPort> = {
+			bind: async (input: SessionBindInput) => {
+				bindAttempts++;
+				if (bindAttempts <= 2) throw new GjcCliUnavailableError("request timed out after 30000ms queue=5 occupancy=4");
+				return {
+					sessionId: `atomic-session-${input.epoch}`,
+					epoch: input.epoch,
+					originKey: input.originKey,
+					repo: input.repo,
+					startupModelApplied: false,
+				};
+			},
+			request: async (input) =>
+				({
+					workerOutput: {
+						status: "proven",
+						text: JSON.stringify(eventIdsFromPrompt(input.text).map((eventId) => ({ eventId, note: "[SILENT]" }))),
+					},
+				}) as never,
+			runExclusive: async (_, fn) => fn(),
+		};
+		const pipeline = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort: port as SessionPort,
+			memory: { enqueue: () => "intent", enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+			repo: join(home, "workspace"),
+			model: undefined,
+			serviceTier: undefined,
+		});
+		await pipeline.submitAwaitable(monitor.monitorId, "test.atomic_observation", { tick: 0 });
+		// The blocked observation insert rolls the epoch rotation back with it; no
+		// durable state can show a rotated epoch without first-attempt provenance.
+		expect(database.bindings.getSessionRecord(originKey)?.epoch ?? 0).toBe(0);
+		const blocked = new Database(path, { readonly: true });
+		try {
+			expect(blocked.query("SELECT COUNT(*) AS count FROM monitor_first_attempt_bind_observations").get()).toEqual({
+				count: 0,
+			});
+		} finally {
+			blocked.close();
+		}
+		const reopen = new Database(path);
+		reopen.exec("DROP TRIGGER abort_bind_observation");
+		reopen.close();
+		const recovered = await pipeline.submitAwaitable(monitor.monitorId, "test.atomic_observation", { tick: 1 });
+		expect(database.monitors.eventGet(recovered)?.stage).toBe("authored_no_delivery");
+		expect(database.bindings.getSessionRecord(originKey)?.epoch).toBe(1);
+		database.close();
+		const persisted = new Database(path, { readonly: true });
+		try {
+			expect(persisted.query("SELECT event_id FROM monitor_first_attempt_bind_observations").all()).toEqual([
+				{ event_id: recovered },
+			]);
+		} finally {
+			persisted.close();
+		}
+		const reopened = await Store.open(path);
+		try {
+			const now = Date.now();
+			const summary = reopened.monitors.firstAttemptBindSummary(
+				new Date(now - 60_000).toISOString(),
+				new Date(now + 60_000).toISOString(),
+			);
+			expect(summary).toMatchObject({
+				totalEvents: 2,
+				firstAttemptFailures: 2,
+				byOperation: { bind: 2 },
+				byCliSubcommand: { unknown: 2 },
+			});
+		} finally {
+			reopened.close();
+		}
 	} finally {
 		await rm(home, { recursive: true, force: true });
 	}

@@ -12,6 +12,7 @@ export interface CensusMonitorFirstAttemptBind24h extends MonitorFirstAttemptBin
 	readonly windowStart: string;
 	readonly windowEnd: string;
 	readonly failureRate: number;
+	readonly complete: boolean;
 }
 
 export interface CensusAuthorityCounts {
@@ -148,12 +149,20 @@ export async function runCensus(config: GatewayConfig, now = Date.now()): Promis
 			const freelistByteSize = freelistCount * pageSize;
 
 			const windowEnd = new Date(now).toISOString();
-			const windowStart = new Date(now - MONITOR_BIND_RATE_WINDOW_MS).toISOString();
-			const bindSummary = database.monitors.firstAttemptBindSummary(windowStart, windowEnd);
+			const requestedWindowStart = new Date(now - MONITOR_BIND_RATE_WINDOW_MS).toISOString();
+			const bindSummary = database.monitors.firstAttemptBindSummary(requestedWindowStart, windowEnd);
+			const complete = bindSummary.coverageStart !== null && bindSummary.coverageStart <= requestedWindowStart;
+			const windowStart =
+				bindSummary.coverageStart === null
+					? windowEnd
+					: bindSummary.coverageStart > requestedWindowStart
+						? bindSummary.coverageStart
+						: requestedWindowStart;
 			const monitorFirstAttemptBind24h: CensusMonitorFirstAttemptBind24h = {
 				windowStart,
 				windowEnd,
 				...bindSummary,
+				complete,
 				failureRate: bindSummary.totalEvents === 0 ? 0 : bindSummary.firstAttemptFailures / bindSummary.totalEvents,
 			};
 

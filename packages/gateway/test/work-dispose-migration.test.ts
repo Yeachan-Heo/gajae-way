@@ -46,6 +46,7 @@ test("v44 legacy fixture without lane_reports or work_attempt_runtime migrates s
 			{ version: 60 },
 			{ version: 62 },
 			{ version: 63 },
+			{ version: 64 },
 			{ version: 65 },
 		]);
 		expect(db.query("SELECT job_id, record_json FROM lane_jobs").all()).toEqual([
@@ -133,7 +134,12 @@ test("v44 disposition upgrade preserves lane rows and journal sequence with clos
 		expect(db.query("SELECT * FROM lane_jobs ORDER BY job_id").all()).toEqual(lanes);
 		expect(db.query("SELECT * FROM work_journal ORDER BY seq").all()).toEqual(events);
 		expect(db.query("SELECT * FROM monitor_events ORDER BY event_id").all()).toEqual(
-			monitorEvents.map((event) => ({ ...event, session_origin_key: null, escalation_epoch: null })),
+			monitorEvents.map((event) => ({
+				...event,
+				session_origin_key: null,
+				escalation_epoch: null,
+				retry_budget_generation: 0,
+			})),
 		);
 		expect(db.query("SELECT * FROM broker_operations ORDER BY operation, scope").all()).toEqual(brokerOperations);
 
@@ -212,6 +218,7 @@ test("v55 creates a missing recall table and adds dedupe_key to an existing one"
 			[60],
 			[62],
 			[63],
+			[64],
 			[65],
 		]);
 	} finally {
@@ -231,13 +238,13 @@ test("v55 creates a missing recall table and adds dedupe_key to an existing one"
 		]);
 		expect(
 			existing.query("SELECT version FROM schema_migrations WHERE version >= 55 ORDER BY version").values(),
-		).toEqual([[55], [56], [57], [59], [60], [62], [63], [65]]);
+		).toEqual([[55], [56], [57], [59], [60], [62], [63], [64], [65]]);
 	} finally {
 		existing.close();
 	}
 });
 
-test("a dev-56 database upgrades to the latest schema with lane report owner persistence without synthetic 58, 61, or 64 rows", () => {
+test("a dev-56 database upgrades to the latest schema with lane report owner persistence without synthetic 58 or 61 rows", () => {
 	const db = new Database(":memory:");
 	try {
 		db.exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT);
@@ -268,6 +275,7 @@ test("a dev-56 database upgrades to the latest schema with lane report owner per
 			[60],
 			[62],
 			[63],
+			[64],
 			[65],
 		]);
 	} finally {
@@ -340,6 +348,7 @@ test("v60 reconciles legacy pending work-lane reports against disposed-source pr
 			[60],
 			[62],
 			[63],
+			[64],
 			[65],
 		]);
 	} finally {
@@ -368,6 +377,7 @@ test("a dev-60 database upgrades to the latest schema with requester answers and
 			[60],
 			[62],
 			[63],
+			[64],
 			[65],
 		]);
 		expect(
