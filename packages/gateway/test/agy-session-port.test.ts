@@ -658,4 +658,262 @@ describe("AgySessionPort", () => {
 			await rm(home, { recursive: true, force: true });
 		}
 	});
+
+	test("persistent worker drains stderr concurrently so diagnostics cannot stall turns", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-persist-stderr-"));
+		const stateDir = join(home, "broker", "agy");
+		const workspace = join(home, "workspace");
+		const invocations: FakeTurnInvocation[] = [];
+		let stderrPulls = 0;
+		let resolveStderrConsumed: (() => void) | undefined;
+		const stderrConsumed = new Promise<void>((resolve) => {
+			resolveStderrConsumed = resolve;
+		});
+		const encoder = new TextEncoder();
+		const spawn = ((cmd: readonly string[], opts?: { cwd?: string }) => {
+			if (cmd[1] === "--version") return simpleProc(0, "1.6.1\n");
+			if (cmd[1] === "server" && cmd[2] === "status") return simpleProc(0, "Status: running\nPID: 7777\n");
+			const record: FakeTurnInvocation = { cmd, stdinLines: [], cwd: opts?.cwd ?? "" };
+			invocations.push(record);
+			let stdoutCtrl!: ReadableStreamDefaultController<Uint8Array>;
+			const stdout = new ReadableStream<Uint8Array>({
+				start(controller) {
+					stdoutCtrl = controller;
+				},
+			});
+			let stderrCtrl!: ReadableStreamDefaultController<Uint8Array>;
+			const stderr = new ReadableStream<Uint8Array>(
+				{
+					start(controller) {
+						stderrCtrl = controller;
+					},
+					pull(controller) {
+						stderrPulls += 1;
+						if (stderrPulls > 4) {
+							controller.close();
+							return;
+						}
+						if (stderrPulls === 1) resolveStderrConsumed?.();
+						controller.enqueue(encoder.encode(`${"diag ".repeat(2048)}\n`));
+					},
+				},
+				new CountQueuingStrategy({ highWaterMark: 0 }),
+			);
+			let resolveExit!: (code: number) => void;
+			const exited = new Promise<number>((res) => {
+				resolveExit = res;
+			});
+			let closed = false;
+			const closeProcess = () => {
+				if (closed) return;
+				closed = true;
+				try {
+					stdoutCtrl.close();
+				} catch {}
+				try {
+					stderrCtrl.close();
+				} catch {}
+				resolveExit(0);
+			};
+			const handleLine = (line: string) => {
+				const trimmed = line.trim();
+				if (!trimmed) return;
+				record.stdinLines.push(trimmed);
+				const parsed = JSON.parse(trimmed) as { message?: { content?: string } };
+				const prompt = parsed.message?.content ?? "";
+				void stderrConsumed.then(() => {
+					if (closed) return;
+					const emit = (obj: unknown) => {
+						stdoutCtrl.enqueue(encoder.encode(`${JSON.stringify(obj)}\n`));
+					};
+					emit({
+						event: "init",
+						conversation_id: "agy-stderr-conv",
+						init: { model: "gemini-4-neon-low", cwd: workspace },
+					});
+					emit({
+						event: "step_update",
+						step_update: {
+							conversation_id: "agy-stderr-conv",
+							step_index: 0,
+							state: "DONE",
+							step_type: "agent_response",
+							text_delta: `drained: ${prompt}`,
+						},
+					});
+					emit({
+						event: "result",
+						result: {
+							conversation_id: "agy-stderr-conv",
+							status: "SUCCESS",
+							response: `drained: ${prompt}`,
+							finished_reason: "end_turn",
+						},
+					});
+				});
+			};
+			let buffer = "";
+			const stdin = {
+				write(chunk: string | Uint8Array) {
+					buffer += typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk);
+					let nl = buffer.indexOf("\n");
+					while (nl >= 0) {
+						const line = buffer.slice(0, nl);
+						buffer = buffer.slice(nl + 1);
+						handleLine(line);
+						nl = buffer.indexOf("\n");
+					}
+				},
+				async flush() {},
+				async end() {
+					closeProcess();
+				},
+			};
+			return {
+				pid: 8888,
+				stdout,
+				stderr,
+				stdin,
+				exited,
+				kill() {
+					closeProcess();
+				},
+			};
+		}) as unknown as SpawnFn;
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir,
+			gatewayHome: home,
+			cwd: workspace,
+			serverMode: "attached",
+			spawn,
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store = await Store.open(join(home, "gateway.db"), { authority });
+		try {
+			await client.preflight();
+			await client.start();
+			const port = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store,
+				client,
+				config: { serverMode: "attached", transport: "persistent" },
+				authority,
+			});
+			const binding = await port.bind({ originKey: "slack/dm/STDERR", epoch: 1, repo: workspace });
+			const r1 = await port.request({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "Turn one",
+				opRef: "gw-stderr-1",
+				maxWaitMs: 1_000,
+			});
+			const r2 = await port.request({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "Turn two",
+				opRef: "gw-stderr-2",
+				maxWaitMs: 1_000,
+			});
+			expect(r1.assistant.text).toBe("drained: Turn one");
+			expect(r2.assistant.text).toBe("drained: Turn two");
+			expect(stderrPulls).toBeGreaterThan(0);
+			expect(invocations).toHaveLength(1);
+			await port.close({ sessionId: binding.sessionId, repo: workspace });
+			await client.stop();
+		} finally {
+			store.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("persistent worker routes each turn's frames and lifecycle to that turn's relay", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-persist-relay-"));
+		const stateDir = join(home, "broker", "agy");
+		const workspace = join(home, "workspace");
+		const invocations: FakeTurnInvocation[] = [];
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir,
+			gatewayHome: home,
+			cwd: workspace,
+			serverMode: "attached",
+			spawn: makeFakeAgySpawn(invocations, (prompt, _cmd, convId) => ({
+				reply: `persist(${convId}): ${prompt}`,
+			})),
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store = await Store.open(join(home, "gateway.db"), { authority });
+		try {
+			await client.preflight();
+			await client.start();
+			const port = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store,
+				client,
+				config: { serverMode: "attached", transport: "persistent" },
+				authority,
+			});
+			const binding = await port.bind({ originKey: "slack/dm/RELAY", epoch: 1, repo: workspace });
+			const tail1Frames: TailFrame[] = [];
+			const tail1 = await port.attachTail({
+				sessionId: binding.sessionId,
+				brokerGeneration: client.generation,
+				repo: workspace,
+				onFrame: (frame) => {
+					tail1Frames.push(frame);
+				},
+			});
+			const tail2Frames: TailFrame[] = [];
+			const tail2 = await port.attachTail({
+				sessionId: binding.sessionId,
+				brokerGeneration: client.generation,
+				repo: workspace,
+				onFrame: (frame) => {
+					tail2Frames.push(frame);
+				},
+			});
+
+			tail1.beginTurn("gw-relay-1");
+			const r1 = await port.request({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "Turn one",
+				opRef: "gw-relay-1",
+				relay: tail1,
+			});
+			const tail1AfterFirstTurn = tail1Frames.length;
+			expect(r1.assistant.text).toBe("persist(agy-conv-1): Turn one");
+			expect(tail1Frames.some((frame) => frame.kind === "agent_end")).toBe(true);
+			expect(tail2Frames).toHaveLength(0);
+
+			tail2.beginTurn("gw-relay-2");
+			const r2 = await port.request({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "Turn two",
+				opRef: "gw-relay-2",
+				relay: tail2,
+			});
+			expect(r2.assistant.text).toBe("persist(agy-conv-1): Turn two");
+			expect(tail2Frames.some((frame) => frame.kind === "agent_start")).toBe(true);
+			expect(tail2Frames.some((frame) => frame.kind === "agent_end")).toBe(true);
+			expect(
+				tail2Frames.some(
+					(frame) => frame.kind === "message_end" && frame.assistantText === "persist(agy-conv-1): Turn two",
+				),
+			).toBe(true);
+			expect(tail1Frames.slice(tail1AfterFirstTurn)).toHaveLength(0);
+			expect(invocations).toHaveLength(1);
+			await tail1.close();
+			await tail2.close();
+			await port.close({ sessionId: binding.sessionId, repo: workspace });
+			await client.stop();
+		} finally {
+			store.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
 });

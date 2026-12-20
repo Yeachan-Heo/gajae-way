@@ -114,6 +114,7 @@ interface PersistentWorker {
 	activeTurn?: {
 		readonly op: AgyOperationRecord;
 		readonly translator: AgyTurnFrameTranslator;
+		readonly relay: TailHandle | undefined;
 		readonly resolveTurn: () => void;
 		lastActivityAt: number;
 		sawResult: boolean;
@@ -1318,7 +1319,7 @@ export class AgySessionPort implements SessionPort {
 			}
 			worker = { sessionId: record.sessionId, repo, child, modelKey, closed: false };
 			this.#persistentWorkers.set(record.sessionId, worker);
-			this.#pumpPersistentWorker(worker, relay);
+			this.#pumpPersistentWorker(worker);
 		}
 
 		const active: ActiveTurnState = {
@@ -1337,6 +1338,7 @@ export class AgySessionPort implements SessionPort {
 		worker.activeTurn = {
 			op: record,
 			translator,
+			relay,
 			resolveTurn,
 			lastActivityAt: this.#now(),
 			sawResult: false,
@@ -1380,7 +1382,8 @@ export class AgySessionPort implements SessionPort {
 		}
 	}
 
-	#pumpPersistentWorker(worker: PersistentWorker, defaultRelay: TailHandle | undefined): void {
+	#pumpPersistentWorker(worker: PersistentWorker): void {
+		void this.#drainPersistentStderr(worker);
 		void (async () => {
 			try {
 				if (worker.child.stdout instanceof ReadableStream) {
@@ -1395,7 +1398,7 @@ export class AgySessionPort implements SessionPort {
 						while (nl >= 0) {
 							const line = buffer.slice(0, nl);
 							buffer = buffer.slice(nl + 1);
-							this.#handlePersistentLine(worker, line, defaultRelay);
+							this.#handlePersistentLine(worker, line);
 							nl = buffer.indexOf("\n");
 						}
 					}
@@ -1419,7 +1422,7 @@ export class AgySessionPort implements SessionPort {
 						error: turn.op.errorMessage,
 						finishedReason: turn.op.errorCode,
 					})) {
-						this.#emitToTails(worker.sessionId, defaultRelay, frame);
+						this.#emitToTails(worker.sessionId, turn.relay, frame);
 					}
 					worker.activeTurn = undefined;
 					turn.resolveTurn();
@@ -1428,7 +1431,25 @@ export class AgySessionPort implements SessionPort {
 		})();
 	}
 
-	#handlePersistentLine(worker: PersistentWorker, line: string, relay: TailHandle | undefined): void {
+	async #drainPersistentStderr(worker: PersistentWorker): Promise<void> {
+		if (!(worker.child.stderr instanceof ReadableStream)) return;
+		const stream = worker.child.stderr;
+		try {
+			const reader = stream.getReader();
+			try {
+				while (true) {
+					const { done } = await reader.read();
+					if (done) break;
+				}
+			} finally {
+				reader.releaseLock();
+			}
+		} catch {
+			/* worker stderr closed or errored */
+		}
+	}
+
+	#handlePersistentLine(worker: PersistentWorker, line: string): void {
 		const event = parseAgyStreamLine(line);
 		if (!event) return;
 		if (event.conversationId) this.#setAgyConversationId(worker.sessionId, event.conversationId);
@@ -1443,7 +1464,7 @@ export class AgySessionPort implements SessionPort {
 			if (frame.kind === "message_end" && frame.assistantText !== undefined) {
 				turn.lastText = frame.assistantText;
 			}
-			this.#emitToTails(worker.sessionId, relay, frame);
+			this.#emitToTails(worker.sessionId, turn.relay, frame);
 		}
 		if (event.event === "result") {
 			turn.sawResult = true;
