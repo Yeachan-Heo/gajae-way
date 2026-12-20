@@ -152,6 +152,19 @@ test("language guard falls back to English in fenced code when no Korean prose s
 	expect(checkKanaGuard("```\nThis is an entirely fenced English answer.\n```", "ko")).toBeDefined();
 });
 
+test("language guard checks prose wrapped in code markers even with punctuation", () => {
+	for (const text of [
+		"`This is an English answer (see notes).`",
+		"```\nThis is an English answer (see notes).\n```",
+		"```text\nThis is an English answer (see notes); read [notes].\n```",
+		"```This is an English answer (see notes).```",
+	]) {
+		const violation = checkKanaGuard(text, "ko");
+		expect(violation?.blocked).toBe(true);
+		expect(violation?.code).toBe("non_korean_in_korean_conversation");
+	}
+});
+
 test("language guard allows Korean prose with redaction placeholders and technical tokens", () => {
 	expect(
 		checkKanaGuard(

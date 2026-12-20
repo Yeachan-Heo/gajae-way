@@ -1,5 +1,10 @@
 import { createHash } from "node:crypto";
-import { isChatPlatform, type OpsCycleResult } from "@gajae-gateway/protocol";
+import {
+	originKey as formatOriginKey,
+	isChatPlatform,
+	type OpsCycleResult,
+	parseOriginKey,
+} from "@gajae-gateway/protocol";
 import type { GroupDb, StoreCore } from "../core";
 import { BrokerAuthorityError } from "../errors";
 import type { WriteTx } from "../tx";
@@ -927,7 +932,11 @@ export class InboxGroup {
 			.all(opRef) as InboundMessageRow[];
 	}
 
-	/** Delayed notices need human language even after the triggering turn has settled. */
+	/**
+	 * Delayed notices need human language even after the triggering turn has
+	 * settled. A Slack thread with no thread-local human message falls back to its
+	 * human root stored in the parent channel context.
+	 */
 	latestHumanBody(originKey: string): string | undefined {
 		const row = this.#db
 			.prepare(
@@ -939,7 +948,51 @@ export class InboxGroup {
 				ORDER BY received_at DESC, rowid DESC LIMIT 1`,
 			)
 			.get(originKey) as { body: string } | null;
-		return row?.body;
+		if (row) return row.body;
+		return this.#slackThreadRootHumanBody(originKey);
+	}
+
+	#slackThreadRootHumanBody(threadOriginKey: string): string | undefined {
+		let thread: ReturnType<typeof parseOriginKey>;
+		try {
+			thread = parseOriginKey(threadOriginKey);
+		} catch {
+			return undefined;
+		}
+		if (thread.platform !== "slack" || thread.kind !== "thread" || !thread.parentId) return undefined;
+		const rootMessageId = thread.conversationId;
+		const parentKey = formatOriginKey({ platform: "slack", kind: "channel", conversationId: thread.parentId });
+		const candidates = [rootMessageId];
+		const slackId = /^([^:]+):(.+)$/.exec(rootMessageId);
+		if (slackId?.[1] === thread.parentId && slackId[2]) candidates.push(slackId[2]);
+		for (const candidate of candidates) {
+			const parentRow = this.#db
+				.prepare(
+					`SELECT body, source, engagement_json FROM inbound_messages
+					WHERE origin_key = ? AND message_id = ? AND ${REPLAYABLE_INBOUND}
+					LIMIT 1`,
+				)
+				.get(parentKey, candidate) as { body: string; source: string; engagement_json: string | null } | null;
+			if (parentRow) {
+				if (parentRow.source !== "platform") return undefined;
+				let engagement: { authorIsBot?: unknown; handoff?: unknown } | undefined;
+				try {
+					engagement = parentRow.engagement_json
+						? (JSON.parse(parentRow.engagement_json) as { authorIsBot?: unknown; handoff?: unknown })
+						: undefined;
+				} catch {
+					return undefined;
+				}
+				if (engagement?.authorIsBot === true || engagement?.handoff !== undefined) return undefined;
+				return parentRow.body;
+			}
+			const context = this.contextRowByMessage(parentKey, candidate);
+			if (context) return context.body;
+			const aliased = this.lookupMessageIdAlias(candidate, parentKey);
+			const aliasedContext = aliased ? this.contextRowByMessage(parentKey, aliased) : undefined;
+			if (aliasedContext) return aliasedContext.body;
+		}
+		return undefined;
 	}
 
 	nonterminalTurns(originKey: string, epoch?: number): readonly InboundTurn[] {

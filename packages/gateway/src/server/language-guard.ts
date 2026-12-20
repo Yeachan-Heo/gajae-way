@@ -131,17 +131,61 @@ function effectiveProse(text: string): { readonly text: string; readonly exemptO
 	return { text: stripTechnicalTokens(text), exemptOnly: true };
 }
 
+function codeOnlyContent(text: string): string {
+	return stripProtocolTokens(text)
+		.replace(/^[ \t]*(?:```|~~~)([^\n]*?)(?:```|~~~)[ \t]*$/gm, "$1 ")
+		.replace(/^[ \t]*(?:```|~~~)[^\n]*$/gm, " ")
+		.replace(/`/g, " ");
+}
+
+function stripCodeStringsAndComments(code: string): string {
+	return code
+		.replace(/(["'])(?:\\[\s\S]|(?!\1)[^\\])*\1/g, " ")
+		.replace(/\/\*[\s\S]*?\*\//g, " ")
+		.replace(/\/\/[^\n]*/g, " ");
+}
+
+/**
+ * Executable syntax, not ordinary prose punctuation: a fenced or inline English
+ * sentence with parentheses/brackets is natural language and must still be
+ * checked, while a syntax-only code answer stays executable content.
+ */
+function hasExecutableCodeSyntax(code: string): boolean {
+	const syntax = stripCodeStringsAndComments(code);
+	if (/[{}]/.test(syntax)) return true;
+	if (/=>|::|===|!==|<=|>=|&&|\|\||\?\?|\+=|-=|\*=|\/=|\+\+|--|->/.test(syntax)) return true;
+	if (/\b(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*[:=;]/.test(syntax)) return true;
+	if (/\bfunction\s*(?:[A-Za-z_$][\w$]*)?\s*\(/.test(syntax)) return true;
+	if (/\b(?:def|fn|func)\s+[A-Za-z_$][\w$]*\s*\(/.test(syntax)) return true;
+	if (/\bclass\s+[A-Za-z_$][\w$]*/.test(syntax)) return true;
+	if (/\b(?:if|for|while|switch|catch)\s*\(/.test(syntax)) return true;
+	if (/\b(?:import|export)\b[^;\n]*(?:\{|from\b|;)/.test(syntax)) return true;
+	if (/\b(?:SELECT|INSERT|UPDATE|DELETE)\b[\s\S]*\b(?:FROM|INTO|SET|VALUES)\b/.test(syntax)) return true;
+	if (/\b[A-Za-z_$][\w$]*\s*=\s*(?![=\s])/.test(syntax)) return true;
+	if (/\breturn\b[^;\n]*;/.test(syntax)) return true;
+	if (/<\/?[A-Za-z][^>\n]*>/.test(syntax)) return true;
+	if (
+		/^\s*\[(?:[\s\n]*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|-?\d+(?:\.\d+)?|true|false|null)[\s\n]*,?)*[\s\n]*\]\s*$/.test(
+			syntax,
+		)
+	)
+		return true;
+	for (const match of syntax.matchAll(/\b[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\(([^()\n]*)\)/g)) {
+		const args = match[1] ?? "";
+		// "answer(see notes)" is a parenthetical in prose, not a call expression.
+		if (/[A-Za-z]{2,}\s+[A-Za-z]{2,}/.test(args)) continue;
+		return true;
+	}
+	return false;
+}
+
 function looksLikeCodeOnly(text: string): boolean {
 	const withoutCode = stripProtocolTokens(text)
 		.replace(/```[\s\S]*?```/g, " ")
 		.replace(/~~~[\s\S]*?~~~/g, " ")
 		.replace(/`[^`\n]*`/g, " ");
 	if (hasProseLetters(withoutCode)) return false;
-	const code = stripProtocolTokens(text)
-		.replace(/```[^\n]*/g, " ")
-		.replace(/~~~/g, " ")
-		.replace(/`/g, " ");
-	return /[{}();=<>[\]]|::|=>|\.\w+\(/.test(code);
+	return hasExecutableCodeSyntax(codeOnlyContent(text));
 }
 
 function scriptStats(text: string): {

@@ -4854,15 +4854,9 @@ async function createInboundTurnLifecycle(
 			console.error(
 				`gateway language guard withheld handoff origin=${key} target=${relay.originKey} kana=${handoffViolation.kanaCount}/${handoffViolation.letterCount} ratio=${handoffViolation.kanaRatio.toFixed(3)}`,
 			);
-			deliverTerminalLine(
-				renderHandoffFailure(
-					handoff.target,
-					"the handoff note did not match the destination conversation language",
-					runtime.personaSessions.localizationResolver,
-					userText,
-				),
-				deliveredParts.length,
-			);
+			const resolver = runtime.personaSessions.localizationResolver;
+			const reason = resolver.renderForLocale("handoff.reason.language_mismatch", resolver.resolveLocale(userText));
+			deliverTerminalLine(renderHandoffFailure(handoff.target, reason, resolver, userText), deliveredParts.length);
 			return;
 		}
 		const provenance = relayProvenance(relay.chain);
@@ -5094,9 +5088,9 @@ async function createInboundTurnLifecycle(
 	};
 	const heldFiles = new Set<string>(readMetaList(heldFilesMetaKey));
 	const heldNativeMedia = new Set<string>(readMetaList(heldMediaMetaKey));
-	const readHeldPosts = (): Map<string, HeldPostRecord> => {
+	const readHeldPosts = (metaKey = heldPostsMetaKey): Map<string, HeldPostRecord> => {
 		const records = new Map<string, HeldPostRecord>();
-		const raw = options.database.core.metaGet(heldPostsMetaKey);
+		const raw = options.database.core.metaGet(metaKey);
 		if (!raw) return records;
 		try {
 			const parsed = JSON.parse(raw) as unknown;
@@ -6156,6 +6150,18 @@ async function createInboundTurnLifecycle(
 		// under a new lifecycle. Without the final tick the 10s heartbeat kept
 		// the adapter's "working…" status alive for hours (live: 286m, 2026-09-05).
 		onRetired: endProgress,
+		onRewriteRequeue: ({ nextOpRef }) => {
+			const targetMetaKey = `held-posts:${nextOpRef}`;
+			const target = readHeldPosts(targetMetaKey);
+			const source = readHeldPosts(heldPostsMetaKey);
+			for (const [key, value] of heldPosts) if (!source.has(key)) source.set(key, value);
+			if (source.size > 0) {
+				for (const [key, value] of source) if (!target.has(key)) target.set(key, value);
+				options.database.core.metaSet(targetMetaKey, JSON.stringify([...target.values()]));
+			}
+			options.database.core.metaDelete(heldPostsMetaKey);
+			heldPosts.clear();
+		},
 		onReleased: endProgress,
 		onStall: ({ elapsedMs }) =>
 			console.error(`gateway persona turn stalled (${turnId}) after ${elapsedMs}ms; reconciling status.`),

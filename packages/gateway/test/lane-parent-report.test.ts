@@ -374,6 +374,54 @@ test("standalone one-kana interim is withheld before a terminal rewrite in a Kor
 	expect(chatMessages(f).some((message) => /[\u3040-\u30ff]/.test(message.payload.text))).toBe(false);
 });
 
+test("a language-guard rewrite carries a held interim POST to the retried turn", async () => {
+	const origin: OriginRef = { platform: "discord", kind: "channel", conversationId: "ko-rewrite-post-source" };
+	const target: OriginRef = { platform: "discord", kind: "channel", conversationId: "ko-rewrite-post-target" };
+	const f = await fixture({
+		ownerTarget: origin,
+		channels: {
+			"ko-rewrite-post-source": { engagement: "open" as const, audience: "all" as const },
+			"ko-rewrite-post-target": { engagement: "open" as const, audience: "all" as const },
+		},
+	});
+	const persona = await startPersonaTurn(f, origin, "ko-rewrite-post-human", "한국어로 보고해 주세요.");
+	f.port.emitAssistant(
+		persona.sessionId,
+		`[POST:${originKey(target)}] 중간에만 쓴 보고`,
+		"rewrite-post-interim",
+		persona.opRef,
+	);
+	await eventually(() => f.database.core.metaGet(`held-posts:${persona.opRef}`), Boolean, "held interim POST");
+	f.port.complete(persona.opRef, "修正内容と判定結果の独立確認も始めました。");
+	const rewrite = (
+		await eventually(
+			() => f.port.sends,
+			(sends) => sends.some((send) => send.text.includes("Rewrite that reply now in Korean only")),
+			"rewrite request for terminal language violation",
+		)
+	).find((send) => send.text.includes("Rewrite that reply now in Korean only"))!;
+	expect(f.database.core.metaGet(`held-posts:${persona.opRef}`)).toBeUndefined();
+	expect(f.database.core.metaGet(`held-posts:${rewrite.opRef}`)).toBeDefined();
+	f.port.complete(rewrite.opRef, "수정 내용을 확인했습니다.");
+	await eventually(
+		() => f.database.outbox.rows().filter((row) => row.origin_key === originKey(target)),
+		(rows) => rows.length === 1,
+		"carried held POST delivery",
+	);
+	await eventually(
+		() => f.database.inbox.turnRow(rewrite.opRef),
+		(row) => row?.turn_state === "done",
+		"rewritten turn settled",
+	);
+	expect(
+		f.database.outbox
+			.rows()
+			.filter((row) => row.origin_key === originKey(target))
+			.map((row) => JSON.parse(row.payload_json).text),
+	).toEqual(["중간에만 쓴 보고"]);
+	expect(f.database.core.metaGet(`held-posts:${rewrite.opRef}`)).toBeUndefined();
+});
+
 test("Korean reply hands off a Japanese note to another room without a source-language rewrite", async () => {
 	const origin: OriginRef = { platform: "discord", kind: "channel", conversationId: "ko-handoff-source" };
 	const f = await fixture({
@@ -633,6 +681,95 @@ test("cross-locale handoff validation still withholds a note in the wrong destin
 					message.payload.text.includes("did not match the destination conversation language"),
 			),
 		"blocked handoff source notice",
+	);
+	expect(f.port.sends.some((send) => send.text.includes("[Handoff note from the source session]"))).toBe(false);
+});
+
+test("a handoff language failure notice is localized for a Korean source", async () => {
+	const origin: OriginRef = { platform: "discord", kind: "channel", conversationId: "ko-handoff-bad-source" };
+	const target: OriginRef = { platform: "discord", kind: "channel", conversationId: "ko-handoff-bad-target" };
+	const f = await fixture({
+		ownerTarget: origin,
+		channels: {
+			"ko-handoff-bad-source": { engagement: "open" as const, audience: "all" as const },
+			"ko-handoff-bad-target": { engagement: "open" as const, audience: "all" as const },
+		},
+		handoffTargets: { "ko-bad-room": target },
+	});
+	const targetSeed = await startPersonaTurn(f, target, "ko-handoff-bad-target-human", "한국어로 부탁해요.");
+	f.port.complete(targetSeed.opRef, "[SILENT]");
+	await eventually(
+		() => f.database.inbox.turnRow(targetSeed.opRef)?.turn_state,
+		(state) => state === "done",
+		"target language seed turn",
+	);
+	const persona = await startPersonaTurn(f, origin, "ko-handoff-bad-human", "한국어로 작업을 넘겨 주세요.");
+	f.port.complete(
+		persona.opRef,
+		"넘기겠습니다.\n\n[HANDOFF:ko-bad-room] This English note does not match the destination. [HANDOFFDONE]",
+	);
+	await eventually(
+		() => chatMessages(f),
+		(messages) =>
+			messages.some(
+				(message) =>
+					message.payload.origin.conversationId === "ko-handoff-bad-source" &&
+					message.payload.text.includes("핸드오프 실패"),
+			),
+		"localized blocked handoff notice",
+	);
+	const notice = chatMessages(f).find(
+		(message) =>
+			message.payload.origin.conversationId === "ko-handoff-bad-source" &&
+			message.payload.text.includes("핸드오프 실패"),
+	)!;
+	expect(notice.payload.text).toContain("핸드오프 메모가 대상 대화의 언어와 일치하지 않습니다");
+	expect(notice.payload.text).not.toContain("did not match the destination conversation language");
+	expect(f.port.sends.some((send) => send.text.includes("[Handoff note from the source session]"))).toBe(false);
+});
+
+test("a Slack thread handoff locale falls back to the parent-stored human root context", async () => {
+	const origin: OriginRef = { platform: "discord", kind: "channel", conversationId: "en-handoff-thread-source" };
+	const target: OriginRef = {
+		platform: "slack",
+		kind: "thread",
+		conversationId: "C1:1700000000.000300",
+		parentId: "C1",
+	};
+	const f = await fixture({
+		ownerTarget: origin,
+		channels: {
+			"en-handoff-thread-source": { engagement: "open" as const, audience: "all" as const },
+			"slack:C1": { engagement: "open" as const, audience: "all" as const },
+		},
+		handoffTargets: { "ko-slack-thread": target },
+	});
+	const parentKey = originKey({ platform: "slack", kind: "channel", conversationId: "C1" });
+	f.database.transaction((tx) =>
+		f.database.inbox.contextRecord(tx, {
+			messageId: target.conversationId,
+			originKey: parentKey,
+			authorId: "human-1",
+			authorName: "Alice",
+			body: "한국어로 부탁해요.",
+		}),
+	);
+	const persona = await startPersonaTurn(f, origin, "en-handoff-thread-human", "Hand this off to the Korean thread.");
+	expect(persona.text).toContain("ko-slack-thread");
+	expect(persona.text).toContain("Korean (ko)");
+	f.port.complete(
+		persona.opRef,
+		"Handing this off.\n\n[HANDOFF:ko-slack-thread] This English note does not match the destination. [HANDOFFDONE]",
+	);
+	await eventually(
+		() => chatMessages(f),
+		(messages) =>
+			messages.some(
+				(message) =>
+					message.payload.origin.conversationId === "en-handoff-thread-source" &&
+					message.payload.text.includes("did not match the destination conversation language"),
+			),
+		"blocked handoff for parent-stored root locale",
 	);
 	expect(f.port.sends.some((send) => send.text.includes("[Handoff note from the source session]"))).toBe(false);
 });

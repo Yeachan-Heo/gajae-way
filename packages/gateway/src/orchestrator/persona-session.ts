@@ -1400,6 +1400,12 @@ export interface PersonaTurnLifecycle {
 	onSettled?(input: PersonaTurnSettledInput): void | Promise<void>;
 	onRetired?(input: PersonaTurnIdentity): void | Promise<void>;
 	/**
+	 * A language-guard rewrite requeued this trigger under a fresh opRef. Turn-end
+	 * obligations held for the aborted attempt (held cross-room POSTs) belong to
+	 * the retrying lifecycle and must be carried to `nextOpRef`.
+	 */
+	onRewriteRequeue?(input: PersonaTurnIdentity & { readonly nextOpRef: string }): void;
+	/**
 	 * The turn was dropped WITHOUT a terminal: its send provably never landed
 	 * (or its session is provably dead) and the trigger went back to plain
 	 * pending for a fresh dispatch. Nothing will ever call onTerminal/onFailure
@@ -7687,7 +7693,15 @@ class OriginActor {
 				this.#manager.database.transaction((tx) => {
 					this.#manager.database.core.metaSet(retryKey, String(attempts + 1));
 					this.#manager.database.core.metaSet(directiveKey, languageRewritePrompt(locale));
-					retryInboundTurn(this.#manager.database, tx, bound.turn.opRef, { provenance: "other" });
+					const attempt = retryInboundTurn(this.#manager.database, tx, bound.turn.opRef, { provenance: "other" });
+					const nextOpRef = personaTurnOpRef(
+						this.#manager.instanceId,
+						this.originKey,
+						this.#epoch(),
+						bound.turn.triggerMessageId,
+						attempt,
+					);
+					bound.lifecycle.onRewriteRequeue?.({ ...bound, nextOpRef });
 				});
 				requeued = true;
 			} catch (error) {

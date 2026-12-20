@@ -91,6 +91,7 @@ export const EN_CATALOG: MessageCatalog = {
 		"Moved to {targetLabel}: this work belongs to that conversation, and the follow-up continues there.",
 	"handoff.failure":
 		"Handoff to {target} failed: {reason}. Nothing was sent there; the work stays in this conversation.",
+	"handoff.reason.language_mismatch": "the handoff note did not match the destination conversation language",
 	"reply.withheld.language":
 		"[Language guard] A reply was withheld because it was not written in the conversation language (Korean). Please ask again if you still need it.",
 	"post.withheld.language":
@@ -125,6 +126,7 @@ export const KO_CATALOG: MessageCatalog = {
 	"handoff.pointer": "{targetLabel}로 이동됨: 이 작업은 해당 대화에 속하고 후속 작업은 그곳에서 계속됩니다.",
 	"handoff.failure":
 		"{target}로의 핸드오프 실패: {reason}. 아무것도 그곳으로 전송되지 않았고 작업은 이 대화에서 유지됩니다.",
+	"handoff.reason.language_mismatch": "핸드오프 메모가 대상 대화의 언어와 일치하지 않습니다",
 	"reply.withheld.language":
 		"[언어 가드] 응답이 대화 언어(한국어)로 작성되지 않아 전송을 보류했습니다. 필요하면 다시 요청해 주세요.",
 	"post.withheld.language":
