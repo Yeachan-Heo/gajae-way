@@ -3391,7 +3391,7 @@ const HOST_SIGTERM_ESCALATION_GRACE_MS = 1_000;
 const HOST_SIGKILL_GRACE_MS = 1_000;
 const HOST_EXIT_POLL_MS = 100;
 
-type ProcessCommandInspection =
+export type ProcessCommandInspection =
 	| { readonly outcome: "live"; readonly command: string; readonly identity: string; readonly context: string }
 	| { readonly outcome: "gone" }
 	| { readonly outcome: "unreadable"; readonly reason: string };
@@ -3420,7 +3420,7 @@ async function waitForProcessExit(
  * no-match, or a zombie without live threads: it runs nothing, and its pid
  * cannot be reused until its parent reaps it.
  */
-async function processCommand(pid: number): Promise<ProcessCommandInspection> {
+export async function processCommand(pid: number): Promise<ProcessCommandInspection> {
 	try {
 		const proc = Bun.spawn(["ps", "-o", "pid=,ppid=,pgid=,stat=,lstart=,command=", "-p", String(pid)], {
 			stdout: "pipe",

@@ -6,7 +6,11 @@ import { join } from "node:path";
 import { homeLayout } from "@gajae-gateway/home";
 import { GjcCliError } from "@gajae-gateway/subsession";
 import { AgyClient } from "../src/orchestrator/agy-client";
-import { AgySessionPort } from "../src/orchestrator/agy-session-port";
+import {
+	type AgyProcessControl,
+	type AgyProducerInspection,
+	AgySessionPort,
+} from "../src/orchestrator/agy-session-port";
 import type { SpawnFn } from "../src/orchestrator/broker";
 import { SessionRequestTimeoutError, SessionTerminalError } from "../src/orchestrator/session-port";
 import type { TailFrame } from "../src/orchestrator/tail-runner";
@@ -16,6 +20,7 @@ interface FakeTurnInvocation {
 	readonly cmd: readonly string[];
 	readonly stdinLines: string[];
 	readonly cwd: string;
+	readonly env?: Record<string, string>;
 }
 
 function makeFakeAgySpawn(
@@ -210,13 +215,13 @@ function makeSilentAgySpawn() {
 	const activities: Array<(text?: string) => void> = [];
 	let nextConv = 1;
 	const encoder = new TextEncoder();
-	const spawn = ((cmd: readonly string[], opts?: { cwd?: string }) => {
+	const spawn = ((cmd: readonly string[], opts?: { cwd?: string; env?: Record<string, string> }) => {
 		if (cmd[1] === "--version") return simpleProc(0, "1.6.1\n");
 		if (cmd[1] === "server" && cmd[2] === "status") return simpleProc(0, "Status: running\nPID: 7777\n");
 		const convFlagIdx = cmd.indexOf("--conversation");
 		const existingConv = convFlagIdx >= 0 ? cmd[convFlagIdx + 1] : undefined;
 		const convId = existingConv ?? `agy-conv-${nextConv++}`;
-		const record: FakeTurnInvocation = { cmd, stdinLines: [], cwd: opts?.cwd ?? "" };
+		const record: FakeTurnInvocation = { cmd, stdinLines: [], cwd: opts?.cwd ?? "", env: opts?.env };
 		invocations.push(record);
 		let stdoutCtrl!: ReadableStreamDefaultController<Uint8Array>;
 		const stdout = new ReadableStream<Uint8Array>({
@@ -310,6 +315,49 @@ function makeSilentAgySpawn() {
 		};
 	}) as unknown as SpawnFn;
 	return { spawn, invocations, releases, activities };
+}
+
+interface FakeProducerState {
+	identity: string;
+	command: string;
+	env: Map<string, string>;
+	live: boolean;
+}
+
+function makeProcessControl(
+	producers: Map<number, FakeProducerState>,
+	unkillablePids: ReadonlySet<number> = new Set(),
+) {
+	const signals: Array<{ readonly pid: number; readonly signal: "SIGTERM" | "SIGKILL" }> = [];
+	const control: AgyProcessControl = {
+		async inspect(pid): Promise<AgyProducerInspection> {
+			const producer = producers.get(pid);
+			if (!producer?.live) return { outcome: "gone" };
+			return {
+				outcome: "live",
+				snapshot: {
+					identity: producer.identity,
+					command: producer.command,
+					async env(name) {
+						const value = producer.env.get(name);
+						return value === undefined ? { outcome: "absent" } : { outcome: "found", value };
+					},
+				},
+			};
+		},
+		async kill(pid, signal) {
+			signals.push({ pid, signal });
+			const producer = producers.get(pid);
+			if (!producer?.live) {
+				const error = new Error("ESRCH") as NodeJS.ErrnoException;
+				error.code = "ESRCH";
+				throw error;
+			}
+			if (unkillablePids.has(pid)) return;
+			producer.live = false;
+		},
+	};
+	return { control, signals };
 }
 
 describe("AgySessionPort", () => {
@@ -1376,6 +1424,245 @@ describe("AgySessionPort", () => {
 			expect(replay.commandId).toBe(receipt.commandId);
 			expect(replay.turnId).toBe(receipt.turnId);
 			expect(fake.invocations).toHaveLength(1);
+		} finally {
+			if (!store1Closed) store1.close();
+			store2?.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("fences and terminates a surviving agy producer before reconciling the interrupted turn", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-fence-"));
+		const workspace = join(home, "workspace");
+		const dbPath = join(home, "gateway.db");
+		const fake = makeSilentAgySpawn();
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+			spawn: fake.spawn,
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store1 = await Store.open(dbPath, { authority });
+		let store1Closed = false;
+		let store2: Store | undefined;
+		try {
+			const port1 = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store1,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+			});
+			const binding = await port1.bind({ originKey: "slack/dm/FENCE", epoch: 1, repo: workspace });
+			await port1.send({ sessionId: binding.sessionId, repo: workspace, text: "survivor", opRef: "gw-fence-1" });
+			while (!(await port1.turnRunning({ sessionId: binding.sessionId, repo: workspace }))) await Bun.sleep(1);
+			const invocation = fake.invocations[0];
+			const token = invocation?.env?.GAJAEWAY_AGY_PRODUCER_TOKEN;
+			expect(token).toBeDefined();
+			const pid = 9000 + fake.invocations.length;
+			store1.close();
+			store1Closed = true;
+
+			const producers = new Map<number, FakeProducerState>([
+				[
+					pid,
+					{
+						identity: `${pid}:start`,
+						command: "/usr/local/bin/agy --input-format stream-json --output-format stream-json",
+						env: new Map([["GAJAEWAY_AGY_PRODUCER_TOKEN", token ?? ""]]),
+						live: true,
+					},
+				],
+			]);
+			const { control, signals } = makeProcessControl(producers);
+			store2 = await Store.open(dbPath, { authority });
+			const port2 = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store2,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+				processControl: control,
+			});
+			const report = await port2.status({ sessionId: binding.sessionId, repo: workspace, opRef: "gw-fence-1" });
+			expect(signals).toEqual([{ pid, signal: "SIGTERM" }]);
+			expect(producers.get(pid)?.live).toBe(false);
+			expect(report.status.status).toBe("failed");
+			expect(report.status.error?.code).toBe("agy_interrupted");
+			expect(report.summaryCompleted).toBe(true);
+
+			const replacement = await port2.send({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "replacement",
+				opRef: "gw-fence-2",
+			});
+			expect(replacement.operationRef).toBe("gw-fence-2");
+			while (fake.invocations.length < 2) await Bun.sleep(1);
+			expect(fake.invocations).toHaveLength(2);
+		} finally {
+			if (!store1Closed) store1.close();
+			store2?.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("keeps an interrupted turn unresolved and blocks replacement while its producer survives", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-unresolved-"));
+		const workspace = join(home, "workspace");
+		const dbPath = join(home, "gateway.db");
+		const clock = { now: 1_000 };
+		const fake = makeSilentAgySpawn();
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+			spawn: fake.spawn,
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store1 = await Store.open(dbPath, { authority });
+		let store1Closed = false;
+		let store2: Store | undefined;
+		try {
+			const port1 = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store1,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+				now: () => clock.now,
+			});
+			const binding = await port1.bind({ originKey: "slack/dm/UNRESOLVED", epoch: 1, repo: workspace });
+			await port1.send({ sessionId: binding.sessionId, repo: workspace, text: "survivor", opRef: "gw-unresolved-1" });
+			while (!(await port1.turnRunning({ sessionId: binding.sessionId, repo: workspace }))) await Bun.sleep(1);
+			const token = fake.invocations[0]?.env?.GAJAEWAY_AGY_PRODUCER_TOKEN;
+			expect(token).toBeDefined();
+			const pid = 9000 + fake.invocations.length;
+			store1.close();
+			store1Closed = true;
+
+			const producer: FakeProducerState = {
+				identity: `${pid}:start`,
+				command: "/usr/local/bin/agy --input-format stream-json --output-format stream-json",
+				env: new Map([["GAJAEWAY_AGY_PRODUCER_TOKEN", token ?? ""]]),
+				live: true,
+			};
+			const producers = new Map<number, FakeProducerState>([[pid, producer]]);
+			const { control, signals } = makeProcessControl(producers, new Set([pid]));
+			store2 = await Store.open(dbPath, { authority });
+			const port2 = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store2,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+				now: () => clock.now,
+				sleep: async () => {
+					clock.now += 10_000;
+				},
+				processControl: control,
+			});
+			const report = await port2.status({ sessionId: binding.sessionId, repo: workspace, opRef: "gw-unresolved-1" });
+			expect(report.status.status).toBe("in_flight");
+			expect(report.summaryCompleted).toBe(false);
+			expect(signals.map((signal) => signal.signal)).toContain("SIGTERM");
+			expect(producer.live).toBe(true);
+
+			const refused = await port2
+				.send({
+					sessionId: binding.sessionId,
+					repo: workspace,
+					text: "replacement",
+					opRef: "gw-unresolved-2",
+					busyWaitMs: 1,
+				})
+				.catch((error: unknown) => error);
+			expect(refused).toBeInstanceOf(GjcCliError);
+			expect((refused as GjcCliError).details).toEqual({ code: "busy", refused: true });
+			expect(fake.invocations).toHaveLength(1);
+
+			producer.live = false;
+			const settled = await port2.status({ sessionId: binding.sessionId, repo: workspace, opRef: "gw-unresolved-1" });
+			expect(settled.status.status).toBe("failed");
+			expect(settled.status.error?.code).toBe("agy_interrupted");
+			const replacement = await port2.send({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "replacement",
+				opRef: "gw-unresolved-2",
+			});
+			expect(replacement.operationRef).toBe("gw-unresolved-2");
+			while (fake.invocations.length < 2) await Bun.sleep(1);
+			expect(fake.invocations).toHaveLength(2);
+		} finally {
+			if (!store1Closed) store1.close();
+			store2?.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("does not signal a reused PID whose producer identity does not match", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-reused-"));
+		const workspace = join(home, "workspace");
+		const dbPath = join(home, "gateway.db");
+		const fake = makeSilentAgySpawn();
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+			spawn: fake.spawn,
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store1 = await Store.open(dbPath, { authority });
+		let store1Closed = false;
+		let store2: Store | undefined;
+		try {
+			const port1 = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store1,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+			});
+			const binding = await port1.bind({ originKey: "slack/dm/REUSED", epoch: 1, repo: workspace });
+			await port1.send({ sessionId: binding.sessionId, repo: workspace, text: "interrupted", opRef: "gw-reused-1" });
+			while (!(await port1.turnRunning({ sessionId: binding.sessionId, repo: workspace }))) await Bun.sleep(1);
+			const pid = 9000 + fake.invocations.length;
+			store1.close();
+			store1Closed = true;
+
+			const producer: FakeProducerState = {
+				identity: `${pid}:start`,
+				command: "/usr/local/bin/agy --input-format stream-json --output-format stream-json",
+				env: new Map([["GAJAEWAY_AGY_PRODUCER_TOKEN", "someone-elses-token"]]),
+				live: true,
+			};
+			const producers = new Map<number, FakeProducerState>([[pid, producer]]);
+			const { control, signals } = makeProcessControl(producers);
+			store2 = await Store.open(dbPath, { authority });
+			const port2 = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store2,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+				processControl: control,
+			});
+			const report = await port2.status({ sessionId: binding.sessionId, repo: workspace, opRef: "gw-reused-1" });
+			expect(signals).toHaveLength(0);
+			expect(producer.live).toBe(true);
+			expect(report.status.status).toBe("failed");
+			expect(report.status.error?.code).toBe("agy_interrupted");
 		} finally {
 			if (!store1Closed) store1.close();
 			store2?.close();
