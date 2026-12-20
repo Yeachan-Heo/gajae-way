@@ -26,6 +26,7 @@ export interface ExitReporterOptions {
 	readonly writer?: ExitWriter;
 	readonly target?: ExitReporterTarget;
 	readonly exit?: (code: number) => void;
+	readonly onReport?: (cause: ExitCause, detail: unknown, code?: number) => void;
 }
 
 export interface ExitReporter {
@@ -98,6 +99,11 @@ export function installExitReporter(options: ExitReporterOptions = {}): ExitRepo
 	const report: ExitReporter["report"] = (cause, detail, code) => {
 		if (reported) return;
 		reported = true;
+		try {
+			options.onReport?.(cause, detail, code);
+		} catch {
+			// Persisting history must never replace the exit cause being reported.
+		}
 		writer(renderExitReport(cause, detail, code));
 	};
 

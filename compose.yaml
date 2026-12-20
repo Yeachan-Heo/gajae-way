@@ -25,7 +25,7 @@ services:
       - "127.0.0.1::9000"  # placeholder; actual socket is at ~/.gajaeway/gateway.sock
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "gajaeway", "status"]
+      test: ["CMD", "gajaeway", "status", "--ready"]
       interval: 30s
       timeout: 10s
       retries: 3
