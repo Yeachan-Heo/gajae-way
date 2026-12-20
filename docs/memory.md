@@ -136,9 +136,9 @@ Memory writes use a durable closure ladder so a reply does not have to wait for 
 2. Write the daily Markdown capture and regenerate `MEMORY.md`.
 3. Commit the whole corpus in the memory repository with `Gajaeway-Mutation-Id: <id>` in the commit message. Staging is not limited to the capture axis: every registered axis is committed, so hand-written changes in other axes enter the same reviewable history.
 4. Mark the intent `receipted` in the gateway database. There is no separate filesystem receipt; recovery verifies the commit by its mutation-id trailer and durable intent state.
-5. On startup, resume queued, written, or committed intents. If the evidence cannot be recovered, mark the intent **quarantined**; do not erase the intent or Git history to hide it.
+5. On startup, resume queued, written, or committed intents. The intent payload snapshots the capture content at enqueue time: if the daily source was rotated, rewritten, or deleted before commit, recovery restores the entry from that snapshot instead of losing it. If the evidence still cannot be recovered, mark the intent **quarantined** and record the missing content reference and intent age; do not erase the intent or Git history to hide it.
 
-The queue serializes closure work and checks for an existing commit before repeating a step. A Git index lock keeps the intent retryable; after the blocking Git process finishes, the cycle gate clears and normal recovery can proceed.
+The queue serializes closure work and checks for an existing commit before repeating a step. A Git index lock keeps the intent retryable; after the blocking Git process finishes, the cycle gate clears and normal recovery can proceed. The reconcile sweep periodically re-drives quarantined intents with backoff from their snapshotted payload, so a repaired corpus or transient failure can close without manual surgery.
 
 ## Audit gate
 

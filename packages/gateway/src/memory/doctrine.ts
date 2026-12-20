@@ -52,10 +52,14 @@ export class CorpusWriter {
 	async stageFiles(...paths: string[]): Promise<void> {
 		for (const path of paths) await memoryGit(this.#root, ["add", path]);
 	}
-	async commit(message: string, trailer?: string): Promise<string | undefined> {
+	async commit(
+		message: string,
+		trailer?: string,
+		options?: { readonly allowEmpty?: boolean },
+	): Promise<string | undefined> {
 		const msg = trailer ? `${message}\n\n${trailer}` : message;
 		try {
-			await memoryGit(this.#root, ["commit", "-m", msg]);
+			await memoryGit(this.#root, ["commit", ...(options?.allowEmpty ? ["--allow-empty"] : []), "-m", msg]);
 			return (await memoryGit(this.#root, ["rev-parse", "HEAD"])).trim();
 		} catch (error) {
 			if (error instanceof Error && error.message.includes("nothing to commit")) return undefined;

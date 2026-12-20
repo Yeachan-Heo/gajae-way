@@ -1,9 +1,9 @@
-import { afterEach, expect, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MemoryClosureQueue } from "../src/memory/closure";
-import { memoryGit, memoryRoot } from "../src/memory/doctrine";
+import { appendDaily, CorpusWriter, initializeMemory, memoryGit, memoryRoot } from "../src/memory/doctrine";
 import { validateMemory } from "../src/memory/validator";
 import { Store } from "../src/store";
 
@@ -129,4 +129,128 @@ test("a rejected memory git commit is contained, keeps its reason, and later int
 	const report = errors.find((line) => line.includes(`memory intent ${rejected} failed`));
 	expect(report).toContain("memory git commit failed (exit 1, argv: git commit -m");
 	expect(report).toContain("hook says no");
+});
+
+async function seedReceiptedCapture(database: Store, home: string): Promise<string> {
+	const queue = new MemoryClosureQueue(database, home);
+	await queue.initialize();
+	const id = queue.enqueue({ kind: "daily_capture", originRefJson: "{}", userText: "seed", replyText: "seed" });
+	await queue.drain();
+	expect(database.memory.get(id)?.state).toBe("receipted");
+	return id;
+}
+
+test("issue #1013: deleting the capture before commit restores it from the intent snapshot", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-memory-delete-source-"));
+	database = await Store.open(join(home, "gateway.db"));
+	await seedReceiptedCapture(database, home);
+	const root = memoryRoot(home);
+	const daily = join(root, "daily", `${new Date().toISOString().slice(0, 10)}.md`);
+	const queue = new MemoryClosureQueue(database, home, {
+		afterWrite: async () => {
+			await rm(daily, { force: true });
+		},
+	});
+	await queue.initialize();
+	const id = queue.enqueue({
+		kind: "daily_capture",
+		originRefJson: "{}",
+		userText: "snapshot survives source deletion",
+		replyText: "reply survives source deletion",
+	});
+	await queue.drain();
+	expect(await readFile(daily, "utf8")).toContain("snapshot survives source deletion");
+	expect(database.memory.get(id)).toMatchObject({ state: "receipted", quarantine_reason: null });
+	const commits = await memoryGit(root, ["log", "--format=%H", "--grep", `Gajaeway-Mutation-Id: ${id}`]);
+	expect(commits.split("\n").filter(Boolean)).toHaveLength(1);
+});
+
+test("issue #1013: rewriting the capture before commit recovers from the intent snapshot on boot", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-memory-rewrite-source-"));
+	database = await Store.open(join(home, "gateway.db"));
+	await seedReceiptedCapture(database, home);
+	const root = memoryRoot(home);
+	const daily = join(root, "daily", `${new Date().toISOString().slice(0, 10)}.md`);
+	const queue = new MemoryClosureQueue(database, home, {
+		afterWrite: async () => {
+			await memoryGit(root, ["checkout", "--", "."]);
+		},
+	});
+	await queue.initialize();
+	const id = queue.enqueue({
+		kind: "daily_capture",
+		originRefJson: "{}",
+		userText: "snapshot survives source rewrite",
+		replyText: "reply survives source rewrite",
+	});
+	await queue.drain();
+	if (database.memory.get(id)?.state !== "receipted") {
+		const boot = new MemoryClosureQueue(database, home);
+		await boot.initialize();
+	}
+	expect(await readFile(daily, "utf8")).toContain("snapshot survives source rewrite");
+	expect(database.memory.get(id)).toMatchObject({ state: "receipted", quarantine_reason: null });
+	const commits = await memoryGit(root, ["log", "--format=%H", "--grep", `Gajaeway-Mutation-Id: ${id}`]);
+	expect(commits.split("\n").filter(Boolean)).toHaveLength(1);
+});
+
+test("issue #1013: missing content quarantine records the reference and intent age", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-memory-quarantine-diagnostics-"));
+	const root = await initializeMemory(home);
+	const db = await Store.open(join(home, "gateway.db"));
+	database = db;
+	const id = "quarantine-diagnostics";
+	const daily = join(root, "daily", `${new Date().toISOString().slice(0, 10)}.md`);
+	db.transaction((tx) =>
+		db.memory.createIntent(tx, {
+			id,
+			kind: "daily_capture",
+			payloadJson: JSON.stringify({ originRefJson: "{}", userText: "kept", replyText: "reply" }),
+		}),
+	);
+	await appendDaily(root, "{}", "kept", "reply", id);
+	db.transaction((tx) => db.memory.update(tx, id, "written"));
+	const commit = spyOn(CorpusWriter.prototype, "commit").mockResolvedValue(undefined);
+	const warning = spyOn(console, "warn").mockImplementation(() => {});
+	try {
+		await new MemoryClosureQueue(db, home).initialize();
+		const row = db.memory.get(id);
+		expect(row?.state).toBe("quarantined");
+		expect(row?.quarantine_reason).toContain(`reference=daily/${new Date().toISOString().slice(0, 10)}.md`);
+		expect(row?.quarantine_reason).toMatch(/age_ms=\d+/);
+		expect(warning.mock.calls[0]?.[0]).toMatch(/age_ms=\d+/);
+	} finally {
+		commit.mockRestore();
+		warning.mockRestore();
+	}
+	expect(await readFile(daily, "utf8")).toContain("kept");
+});
+
+test("issue #1013: periodic redrive retries quarantined intents from their snapshotted payload", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-memory-redrive-"));
+	const root = await initializeMemory(home);
+	const db = await Store.open(join(home, "gateway.db"));
+	database = db;
+	const id = "redrive-quarantined";
+	db.transaction((tx) => {
+		db.memory.createIntent(tx, {
+			id,
+			kind: "daily_capture",
+			payloadJson: JSON.stringify({
+				originRefJson: "{}",
+				userText: "redrive snapshot content",
+				replyText: "redrive reply",
+			}),
+		});
+		db.memory.quarantine(tx, id, "Error: memory intent redrive-quarantined content not found");
+	});
+	const queue = new MemoryClosureQueue(db, home);
+	await queue.initialize();
+	expect(db.memory.get(id)?.state).toBe("quarantined");
+	expect(await queue.redriveQuarantined()).toBe(1);
+	expect(db.memory.get(id)).toMatchObject({ state: "receipted" });
+	const daily = join(root, "daily", `${new Date().toISOString().slice(0, 10)}.md`);
+	expect(await readFile(daily, "utf8")).toContain("redrive snapshot content");
+	const commits = await memoryGit(root, ["log", "--format=%H", "--grep", `Gajaeway-Mutation-Id: ${id}`]);
+	expect(commits.split("\n").filter(Boolean)).toHaveLength(1);
 });

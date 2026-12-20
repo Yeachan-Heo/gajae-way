@@ -1,8 +1,12 @@
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { originKey, validateOriginRef } from "@gajae-gateway/protocol";
 import type { Store } from "../store";
 import {
 	appendDaily,
 	CorpusWriter,
+	captureRoot,
+	corpusEntries,
 	initializeMemory,
 	MemoryGitLockedError,
 	MemoryGitTimeoutError,
@@ -23,7 +27,20 @@ type Intent = {
 	state: "queued" | "written" | "committed" | "receipted" | "quarantined";
 	attempts: number;
 	quarantine_reason: string | null;
+	created_at: string;
+	updated_at: string;
 };
+
+class MemoryContentNotFoundError extends Error {
+	readonly reference: string;
+	readonly ageMs: number;
+
+	constructor(intentId: string, reference: string, ageMs: number) {
+		super(`memory intent ${intentId} content not found (reference=${reference}, age_ms=${ageMs})`);
+		this.reference = reference;
+		this.ageMs = ageMs;
+	}
+}
 export type RecoveryReport = {
 	queued: number;
 	written: number;
@@ -104,12 +121,10 @@ export class MemoryClosureQueue {
 					console.error(`memory intent ${intent.id} failed; left for boot recovery: ${error.name}: ${error.message}`);
 					continue;
 				}
-				const reason = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+				const reason = this.#quarantineReason(error);
 				this.#database.transaction((tx) => this.#database.memory.quarantine(tx, intent.id, reason));
 				this.recovery.quarantined++;
-				console.warn(
-					`memory_intent_quarantined id=${this.#logField(intent.id)} kind=${this.#logField(intent.kind)} origin=${this.#originKey(intent)} reason=${this.#logField(reason)}`,
-				);
+				this.#logQuarantined(intent, error, reason);
 			}
 		}
 		return this.recovery;
@@ -181,11 +196,12 @@ export class MemoryClosureQueue {
 		const root = await initializeMemory(this.#home);
 		const mutation = this.#parse(intent);
 		let state = intent.state;
+		let capturePath: string | undefined;
 
 		// appendDaily regenerates the map; the enclosing FIFO task keeps its file
 		// write and later commit together with all other memory writes.
 		if (state === "queued") {
-			await appendDaily(root, mutation.originRefJson, mutation.userText, mutation.replyText, intent.id);
+			capturePath = await appendDaily(root, mutation.originRefJson, mutation.userText, mutation.replyText, intent.id);
 			this.#database.transaction((tx) => this.#database.memory.update(tx, intent.id, "written"));
 			state = "written";
 			this.#kill("after-write");
@@ -195,15 +211,28 @@ export class MemoryClosureQueue {
 		const existing = await this.#commitFor(root, intent.id);
 		if (!existing) {
 			if (state !== "written") throw new Error(`memory intent ${intent.id} lacks recoverable written evidence`);
+			// The intent payload snapshots the capture content at enqueue time. If the
+			// source file was rotated, rewritten or deleted before this commit, restore
+			// the entry from that snapshot instead of quarantining a recoverable intent.
+			const hasContent = capturePath
+				? await this.#fileHasIntent(join(root, capturePath), intent.id)
+				: await this.#hasIntentContent(root, intent.id);
+			if (!hasContent)
+				capturePath = await appendDaily(root, mutation.originRefJson, mutation.userText, mutation.replyText, intent.id);
+
 			const writer = this.getWriter(root);
 			const trailer = `Gajaeway-Mutation-Id: ${intent.id}`;
 			await memoryGit(root, ["add", "--all", "."]);
-			const intentCommit = await writer.commit("Memory mutation", trailer);
+			let intentCommit = await writer.commit("Memory mutation", trailer);
 
-			// If nothing was staged, content must already be in HEAD (recovery case).
+			// Nothing staged means another writer committed our entry without this
+			// intent's mutation trailer. Verify the entry exists, then record the
+			// trailer in an empty commit so crash recovery has durable evidence.
+			if (!intentCommit && (await this.#hasIntentContent(root, intent.id)))
+				intentCommit = await writer.commit("Memory mutation", trailer, { allowEmpty: true });
 			if (!intentCommit) {
-				const found = await writer.findCommitByTrailer(`intent-id: ${intent.id}`);
-				if (!found) throw new Error(`memory intent ${intent.id} content not found`);
+				const reference = await this.#contentReference(root, intent);
+				throw new MemoryContentNotFoundError(intent.id, reference, this.#intentAgeMs(intent));
 			}
 
 			this.#database.transaction((tx) => this.#database.memory.update(tx, intent.id, "committed"));
@@ -211,6 +240,102 @@ export class MemoryClosureQueue {
 		}
 
 		this.#database.transaction((tx) => this.#database.memory.update(tx, intent.id, "receipted"));
+	}
+
+	async redriveQuarantined(now = Date.now()): Promise<number> {
+		return this.enqueueWork(async () => {
+			await this.#ensureInitialized();
+			const root = await initializeMemory(this.#home);
+			let retried = 0;
+			for (const intent of this.#database.memory.quarantinedRows()) {
+				if (!this.#redriveEligible(intent, now)) continue;
+				const startState = (await this.#hasIntentContent(root, intent.id)) ? "written" : "queued";
+				this.#database.transaction((tx) => this.#database.memory.requeue(tx, intent.id, startState));
+				const current = this.#database.memory.get(intent.id);
+				if (!current) continue;
+				try {
+					await this.#process(current);
+					retried++;
+				} catch (error) {
+					if (error instanceof MemoryGitLockedError || error instanceof MemoryGitTimeoutError) {
+						this.failures++;
+						this.#database.transaction((tx) =>
+							this.#database.memory.quarantine(
+								tx,
+								intent.id,
+								intent.quarantine_reason ?? this.#quarantineReason(error),
+							),
+						);
+						console.error(`memory intent ${intent.id} failed; left for boot recovery: ${error.name}: ${error.message}`);
+						continue;
+					}
+					const reason = this.#quarantineReason(error);
+					this.#database.transaction((tx) => this.#database.memory.quarantine(tx, intent.id, reason));
+					this.#logQuarantined(current, error, reason);
+				}
+			}
+			return retried;
+		});
+	}
+
+	#redriveEligible(intent: Intent, now: number): boolean {
+		const updated = Date.parse(intent.updated_at);
+		if (!Number.isFinite(updated)) return true;
+		const delayMs = intent.attempts <= 1 ? 0 : Math.min(60_000 * 2 ** Math.min(intent.attempts - 2, 6), 3_600_000);
+		return now - updated >= delayMs;
+	}
+
+	#quarantineReason(error: unknown): string {
+		return error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+	}
+
+	#logQuarantined(intent: Intent, error: unknown, reason: string): void {
+		const ageMs = this.#intentAgeMs(intent);
+		const reference =
+			error instanceof MemoryContentNotFoundError ? ` content_ref=${this.#logField(error.reference)}` : "";
+		console.warn(
+			`memory_intent_quarantined id=${this.#logField(intent.id)} kind=${this.#logField(intent.kind)} origin=${this.#originKey(intent)} reason=${this.#logField(reason)} age_ms=${ageMs}${reference}`,
+		);
+	}
+
+	#intentAgeMs(intent: Intent, now = Date.now()): number {
+		const created = Date.parse(intent.created_at);
+		return Number.isFinite(created) ? Math.max(0, now - created) : 0;
+	}
+
+	async #contentReference(root: string, intent: Intent): Promise<string> {
+		let identity: string | undefined;
+		try {
+			const raw = JSON.parse(intent.payload_json) as { identity?: unknown };
+			if (typeof raw?.identity === "string" && raw.identity !== "") identity = raw.identity;
+		} catch {
+			// Malformed payloads still report their capture reference below.
+		}
+		const date = (intent.created_at || intent.updated_at || new Date().toISOString()).slice(0, 10);
+		const capture = `${await captureRoot(root)}/${date}.md`;
+		return identity ? `${identity} (${capture})` : capture;
+	}
+
+	async #fileHasIntent(path: string, id: string): Promise<boolean> {
+		try {
+			return (await readFile(path, "utf8")).includes(`- intent-id: ${id}`);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+			throw error;
+		}
+	}
+
+	async #hasIntentContent(root: string, id: string): Promise<boolean> {
+		const marker = `- intent-id: ${id}`;
+		for (const path of await corpusEntries(root)) {
+			try {
+				if ((await readFile(join(root, path), "utf8")).includes(marker)) return true;
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+				throw error;
+			}
+		}
+		return false;
 	}
 
 	#parse(intent: Intent): DailyCaptureMutation {

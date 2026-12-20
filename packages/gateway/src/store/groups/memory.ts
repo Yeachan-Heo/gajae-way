@@ -8,6 +8,8 @@ export interface MemoryIntentDbRow {
 	readonly state: "queued" | "written" | "committed" | "receipted" | "quarantined";
 	readonly attempts: number;
 	readonly quarantine_reason: string | null;
+	readonly created_at: string;
+	readonly updated_at: string;
 }
 
 /** Persistence for durable memory-closure intents. */
@@ -37,7 +39,9 @@ export class MemoryGroup {
 	/** Insertion-order view preserves admission order within the same millisecond. */
 	rowsByRowid(): MemoryIntentDbRow[] {
 		return this.#db
-			.prepare("SELECT id, kind, payload_json, state, attempts, quarantine_reason FROM memory_intents ORDER BY rowid")
+			.prepare(
+				"SELECT id, kind, payload_json, state, attempts, quarantine_reason, created_at, updated_at FROM memory_intents ORDER BY rowid",
+			)
 			.all() as MemoryIntentDbRow[];
 	}
 
@@ -62,10 +66,19 @@ export class MemoryGroup {
 			.run(tx, state, new Date().toISOString(), id);
 	}
 
+	/** Reset a quarantined intent for one more closure attempt, clearing the prior reason. */
+	requeue(tx: WriteTx, id: string, state: "queued" | "written"): void {
+		this.#db
+			.prepare(
+				"UPDATE memory_intents SET state = ?, quarantine_reason = NULL, updated_at = ? WHERE id = ? AND state = 'quarantined'",
+			)
+			.run(tx, state, new Date().toISOString(), id);
+	}
+
 	rows(): MemoryIntentDbRow[] {
 		return this.#db
 			.prepare(
-				"SELECT id, kind, payload_json, state, attempts, quarantine_reason FROM memory_intents ORDER BY created_at, id",
+				"SELECT id, kind, payload_json, state, attempts, quarantine_reason, created_at, updated_at FROM memory_intents ORDER BY created_at, id",
 			)
 			.all() as MemoryIntentDbRow[];
 	}
@@ -74,7 +87,15 @@ export class MemoryGroup {
 	openRows(): MemoryIntentDbRow[] {
 		return this.#db
 			.prepare(
-				"SELECT id, kind, payload_json, state, attempts, quarantine_reason FROM memory_intents WHERE state <> 'receipted' ORDER BY created_at, id",
+				"SELECT id, kind, payload_json, state, attempts, quarantine_reason, created_at, updated_at FROM memory_intents WHERE state <> 'receipted' ORDER BY created_at, id",
+			)
+			.all() as MemoryIntentDbRow[];
+	}
+
+	quarantinedRows(): MemoryIntentDbRow[] {
+		return this.#db
+			.prepare(
+				"SELECT id, kind, payload_json, state, attempts, quarantine_reason, created_at, updated_at FROM memory_intents WHERE state = 'quarantined' ORDER BY created_at, id",
 			)
 			.all() as MemoryIntentDbRow[];
 	}
@@ -82,7 +103,9 @@ export class MemoryGroup {
 	get(id: string): MemoryIntentDbRow | undefined {
 		return (
 			(this.#db
-				.prepare("SELECT id, kind, payload_json, state, attempts, quarantine_reason FROM memory_intents WHERE id = ?")
+				.prepare(
+					"SELECT id, kind, payload_json, state, attempts, quarantine_reason, created_at, updated_at FROM memory_intents WHERE id = ?",
+				)
 				.get(id) as MemoryIntentDbRow | null) ?? undefined
 		);
 	}
