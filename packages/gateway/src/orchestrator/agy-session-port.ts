@@ -1880,6 +1880,12 @@ export class AgySessionPort implements SessionPort {
 					this.#emitToTails(record.sessionId, relay, frame);
 				}
 			}
+			// A failed write/flush may have partially delivered the prompt while the
+			// worker is still alive. Detach the turn so late output cannot be
+			// attributed to it, then retire the worker and confirm its exit before
+			// the finally block releases the session's busy fence.
+			if (worker.activeTurn?.op === record) worker.activeTurn = undefined;
+			await this.#terminatePersistentWorker(worker);
 		} finally {
 			if (worker.recycleAfterTurn && !worker.closed) {
 				if (worker.activeTurn?.op === record) worker.activeTurn = undefined;
