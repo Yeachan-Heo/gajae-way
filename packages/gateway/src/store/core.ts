@@ -50,6 +50,7 @@ const AUTHORITY_CENSUS_TABLES = [
 	"conversation_context",
 	"lane_jobs",
 	"monitor_failures",
+	"monitor_first_attempt_bind_observations",
 	"monitor_slots",
 	"dispatch_leases",
 	"conversation_context_state",
