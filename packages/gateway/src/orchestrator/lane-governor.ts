@@ -3258,6 +3258,8 @@ function parseTreeEntries(stdout: string): Map<string, TreeEntry> {
  * commit's tree objects only. It never runs `git status` or any worker
  * configuration/attributes/filter/clean pipeline, so worker-controlled filters
  * cannot execute and assume-unchanged/skip-worktree flags cannot hide edits.
+ * Untracked gjc session runtime paths are discounted like `dirtyCheckout`;
+ * tracked changes at those paths still compare against the commit.
  */
 async function worktreeMatchesCommit(
 	root: string,
@@ -3314,6 +3316,7 @@ async function worktreeMatchesCommit(
 					const tracked = entries.get(rel);
 					if (stat.isDirectory() && !stat.isSymbolicLink()) {
 						if (tracked === undefined) {
+							if (gjcSessionRuntimePath(`${rel}/`) && !hasTrackedEntryUnder(entries, rel)) continue;
 							stack.push({ dir: abs, rel });
 							continue;
 						}
@@ -3335,7 +3338,10 @@ async function worktreeMatchesCommit(
 						seen.add(rel);
 						continue;
 					}
-					if (tracked === undefined) return false;
+					if (tracked === undefined) {
+						if (gjcSessionRuntimePath(rel)) continue;
+						return false;
+					}
 					if (tracked.kind === "gitlink") return false;
 					if (tracked.kind === "symlink") {
 						if (!stat.isSymbolicLink()) return false;
@@ -3376,6 +3382,12 @@ async function worktreeMatchesCommit(
 	}
 }
 
+function hasTrackedEntryUnder(entries: Map<string, TreeEntry>, directory: string): boolean {
+	const prefix = `${directory}/`;
+	for (const path of entries.keys()) if (path.startsWith(prefix)) return true;
+	return false;
+}
+
 function parseIndexEntries(stdout: string): Map<string, TreeEntry> | undefined {
 	const entries = new Map<string, TreeEntry>();
 	for (const record of stdout.split("\0")) {
@@ -3405,9 +3417,10 @@ function parseIndexEntries(stdout: string): Map<string, TreeEntry> | undefined {
 }
 
 /**
- * Verifies the per-worktree index equals HEAD's tree. Index flags are not
- * consulted: any staged blob, mode, addition, deletion, or conflict stage is
- * a staged change even when the worktree bytes were restored to HEAD.
+ * Verifies the per-worktree index equals HEAD's tree, including every
+ * initialized submodule index. Index flags are not consulted: any staged blob,
+ * mode, addition, deletion, or conflict stage is a staged change even when the
+ * worktree bytes were restored to HEAD.
  */
 async function indexMatchesCommit(
 	worktreePath: string,
@@ -3415,28 +3428,65 @@ async function indexMatchesCommit(
 	objectDir: string,
 	env: Record<string, string | undefined>,
 	budget: ReclaimWorktreeBudget,
+	depth = 0,
 ): Promise<boolean> {
-	const tree = await budgetedRunGit(
-		["ls-tree", "-r", "-z", "--full-tree", commitSha],
-		{
-			cwd: worktreePath,
-			env: { ...env, GIT_ALTERNATE_OBJECT_DIRECTORIES: objectDir },
-			maxOutputBytes: RECLAIM_PROOF_MAX_OUTPUT_BYTES,
-		},
-		budget,
-	);
-	if (tree.exitCode !== 0) throw new Error(tree.stderr.trim() || "ls-tree failed");
-	const expected = parseTreeEntries(tree.stdout);
-	const index = await budgetedRunGit(["ls-files", "--stage", "-z"], { cwd: worktreePath, env }, budget);
-	if (index.exitCode !== 0) throw new Error(index.stderr.trim() || "ls-files failed");
-	const actual = parseIndexEntries(index.stdout);
-	if (actual === undefined || actual.size !== expected.size) return false;
-	for (const [path, entry] of expected) {
-		const indexed = actual.get(path);
-		if (indexed === undefined || indexed.kind !== entry.kind || indexed.executable !== entry.executable) return false;
-		if (indexed.oid !== entry.oid) return false;
+	if (depth > 8) throw new Error("submodule nesting too deep");
+	const topLevel = depth === 0;
+	if (topLevel) budget.begin();
+	try {
+		const tree = await budgetedRunGit(
+			["ls-tree", "-r", "-z", "--full-tree", commitSha],
+			{
+				cwd: worktreePath,
+				env: { ...env, GIT_ALTERNATE_OBJECT_DIRECTORIES: objectDir },
+				maxOutputBytes: RECLAIM_PROOF_MAX_OUTPUT_BYTES,
+			},
+			budget,
+		);
+		if (tree.exitCode !== 0) throw new Error(tree.stderr.trim() || "ls-tree failed");
+		const expected = parseTreeEntries(tree.stdout);
+		const index = await budgetedRunGit(["ls-files", "--stage", "-z"], { cwd: worktreePath, env }, budget);
+		if (index.exitCode !== 0) throw new Error(index.stderr.trim() || "ls-files failed");
+		const actual = parseIndexEntries(index.stdout);
+		if (actual === undefined || actual.size !== expected.size) return false;
+		const resolvedRoot = resolve(worktreePath);
+		for (const [path, entry] of expected) {
+			const indexed = actual.get(path);
+			if (indexed === undefined || indexed.kind !== entry.kind || indexed.executable !== entry.executable) return false;
+			if (indexed.oid !== entry.oid) return false;
+			if (entry.kind !== "gitlink") continue;
+			// An uninitialized or replaced submodule must not pass as a clean index.
+			const segments = safeSubmoduleSegments(path);
+			if (segments === undefined) return false;
+			const subPath = resolve(resolvedRoot, ...segments);
+			if (subPath === resolvedRoot || !pathWithin(subPath, resolvedRoot)) return false;
+			let stat: Awaited<ReturnType<typeof lstat>>;
+			try {
+				stat = await budget.race(lstat(subPath));
+			} catch (error) {
+				if (error instanceof ReclaimWorktreeBudgetExhausted) throw error;
+				return false;
+			}
+			if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
+			const subHead = await budgetedRunGit(
+				["rev-parse", "--verify", "HEAD^{commit}"],
+				{ cwd: subPath, env, maxOutputBytes: RECLAIM_PROOF_MAX_OUTPUT_BYTES },
+				budget,
+			);
+			if (subHead.exitCode !== 0 || subHead.stdout.trim() !== entry.oid) return false;
+			const subGitDir = await budgetedRunGit(
+				["rev-parse", "--absolute-git-dir"],
+				{ cwd: subPath, env, maxOutputBytes: RECLAIM_PROOF_MAX_OUTPUT_BYTES },
+				budget,
+			);
+			if (subGitDir.exitCode !== 0) return false;
+			const subObjects = join(resolve(subGitDir.stdout.trim()), "objects");
+			if (!(await indexMatchesCommit(subPath, entry.oid, subObjects, env, budget, depth + 1))) return false;
+		}
+		return true;
+	} finally {
+		if (topLevel) budget.end();
 	}
-	return true;
 }
 
 /**

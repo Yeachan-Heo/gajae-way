@@ -340,6 +340,25 @@ async function pushHead(paths: Awaited<ReturnType<typeof managedWorktree>>): Pro
 	git(["fetch", "origin", "+refs/heads/*:refs/remotes/origin/*"], paths.repositoryPath);
 }
 
+async function addInitializedSubmodule(
+	f: Awaited<ReturnType<typeof fixture>>,
+	paths: Awaited<ReturnType<typeof managedWorktree>>,
+	name: string,
+): Promise<string> {
+	const subSrc = join(f.directory, `sub-src-${name}`);
+	await mkdir(subSrc, { recursive: true });
+	git(["init", "--initial-branch=main"], subSrc);
+	git(["config", "user.name", "Lane Reclaimer Test"], subSrc);
+	git(["config", "user.email", "lane-reclaimer@example.test"], subSrc);
+	await writeFile(join(subSrc, "keep.txt"), "sub keep\n");
+	git(["add", "keep.txt"], subSrc);
+	git(["commit", "-q", "-m", "sub initial"], subSrc);
+	git(["-c", "protocol.file.allow=always", "submodule", "add", "-q", subSrc, "mods/sub"], paths.worktreePath);
+	git(["-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q"], paths.worktreePath);
+	git(["commit", "-q", "-m", "add initialized submodule"], paths.worktreePath);
+	return join(paths.worktreePath, "mods", "sub");
+}
+
 test("a done lane past its grace period is removed and marked reclaimed", async () => {
 	const f = await fixture();
 	try {
@@ -1136,6 +1155,68 @@ test("packed-refs base ref is resolved and a no-op fetch keeps it fresh (issue #
 		persistJob(f.database, "packed-base", paths, "attempt_ended", NOW - DAY * 7);
 		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(1);
 		expect(existsSync(paths.worktreePath)).toBe(false);
+	} finally {
+		await f.close();
+	}
+});
+
+test("automatic reclamation retains a lane with staged changes in an initialized submodule", async () => {
+	const f = await fixture();
+	try {
+		const name = "submodule-staged";
+		const paths = await managedWorktree(f, name);
+		const subPath = await addInitializedSubmodule(f, paths, name);
+		await writeFile(join(subPath, "staged.txt"), "staged submodule work\n");
+		git(["add", "staged.txt"], subPath);
+		await rm(join(subPath, "staged.txt"));
+		expect(git(["status", "--porcelain"], subPath).trim()).toBe("AD staged.txt");
+		persistJob(f.database, name, paths, "done", NOW - DAY - 1);
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		expect(existsSync(paths.worktreePath)).toBe(true);
+		expect(savedJob(f.database, name).reclaimedAt).toBeUndefined();
+		expect(f.logs).toContain(`lane_reclaim_skipped name=${name} reason=dirty`);
+		expect(git(["ls-files", "--stage", "staged.txt"], subPath)).toContain("staged.txt");
+	} finally {
+		await f.close();
+	}
+});
+
+test("automatic reclamation discounts and removes gjc session runtime state from a clean lane", async () => {
+	const f = await fixture();
+	try {
+		const name = "runtime-clean";
+		const paths = await managedWorktree(f, name);
+		const sessionState = join(paths.worktreePath, ".gjc", "_session-test", "state.json");
+		await mkdir(dirname(sessionState), { recursive: true });
+		await writeFile(sessionState, "session runtime\n");
+		const sdkState = join(paths.worktreePath, ".gjc", "state", "sdk", "session.json");
+		await mkdir(dirname(sdkState), { recursive: true });
+		await writeFile(sdkState, "sdk runtime\n");
+		persistJob(f.database, name, paths, "done", NOW - DAY - 1);
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(1);
+		expect(existsSync(paths.worktreePath)).toBe(false);
+	} finally {
+		await f.close();
+	}
+});
+
+test("automatic reclamation still retains user work beside discounted gjc runtime state", async () => {
+	const f = await fixture();
+	try {
+		const name = "runtime-user-file";
+		const paths = await managedWorktree(f, name);
+		const sessionState = join(paths.worktreePath, ".gjc", "_session-test", "state.json");
+		await mkdir(dirname(sessionState), { recursive: true });
+		await writeFile(sessionState, "session runtime\n");
+		const userFile = join(paths.worktreePath, ".gjc", "skills", "notes.md");
+		await mkdir(dirname(userFile), { recursive: true });
+		await writeFile(userFile, "user skill work\n");
+		persistJob(f.database, name, paths, "done", NOW - DAY - 1);
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		expect(existsSync(paths.worktreePath)).toBe(true);
+		expect(await readFile(userFile, "utf8")).toBe("user skill work\n");
+		expect(await readFile(sessionState, "utf8")).toBe("session runtime\n");
+		expect(f.logs).toContain(`lane_reclaim_skipped name=${name} reason=dirty`);
 	} finally {
 		await f.close();
 	}
