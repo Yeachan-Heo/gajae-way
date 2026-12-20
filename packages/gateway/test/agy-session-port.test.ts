@@ -35,6 +35,7 @@ function makeFakeAgySpawn(
 		readonly error?: string;
 		readonly withTool?: boolean;
 	},
+	lifecycle?: { readonly onEnd?: () => void },
 ): SpawnFn {
 	let nextConv = 1;
 	return ((cmd: readonly string[], opts?: { cwd?: string }) => {
@@ -164,6 +165,7 @@ function makeFakeAgySpawn(
 			async end() {
 				if (ended) return;
 				ended = true;
+				lifecycle?.onEnd?.();
 				if (stdinBuf.trim()) processLine(stdinBuf);
 				stdoutCtrl.close();
 				resolveExit(0);
@@ -808,6 +810,151 @@ describe("AgySessionPort", () => {
 			// Single persistent subprocess handled both turns!
 			expect(invocations).toHaveLength(1);
 			expect(invocations[0]?.stdinLines).toHaveLength(2);
+			await port.close({ sessionId: binding.sessionId, repo: workspace });
+			await client.stop();
+		} finally {
+			store.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("model switch during an active persistent turn preserves the result and applies to the next turn", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-persist-model-busy-"));
+		const workspace = join(home, "workspace");
+		const fake = makeSilentAgySpawn();
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+			spawn: fake.spawn,
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store = await Store.open(join(home, "gateway.db"), { authority });
+		try {
+			const port = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store,
+				client,
+				config: { serverMode: "attached", transport: "persistent" },
+				authority,
+			});
+			const binding = await port.bind({ originKey: "slack/dm/MODEL-BUSY", epoch: 1, repo: workspace });
+
+			const firstRequest = port.request({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "Turn one",
+				opRef: "gw-model-busy-1",
+				pollMs: 5,
+				maxWaitMs: 5_000,
+			});
+			while ((fake.invocations[0]?.stdinLines.length ?? 0) < 1) await Bun.sleep(1);
+
+			const set = await port.setModel({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				selection: "claude-opus-5-5:high",
+			});
+			expect(set.changed).toBe(true);
+			await Bun.sleep(20);
+			expect(await port.turnRunning({ sessionId: binding.sessionId, repo: workspace })).toBe(true);
+			expect(fake.invocations).toHaveLength(1);
+
+			fake.releases[0]?.("first reply");
+			const r1 = await firstRequest;
+			expect(r1.status.status.status).toBe("terminal_ok");
+			expect(r1.assistant.text).toBe("first reply");
+
+			const secondRequest = port.request({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "Turn two",
+				opRef: "gw-model-busy-2",
+				pollMs: 5,
+				maxWaitMs: 5_000,
+			});
+			while (fake.invocations.length < 2) await Bun.sleep(1);
+			while ((fake.invocations[1]?.stdinLines.length ?? 0) < 1) await Bun.sleep(1);
+			fake.releases[1]?.("second reply");
+			const r2 = await secondRequest;
+			expect(r2.status.status.status).toBe("terminal_ok");
+			expect(r2.assistant.text).toBe("second reply");
+			const secondCmd = fake.invocations[1]?.cmd ?? [];
+			expect(secondCmd).toContain("--model");
+			expect(secondCmd).toContain("claude-opus-5-5");
+			expect(secondCmd).toContain("--effort");
+			expect(secondCmd).toContain("high");
+			expect(fake.invocations).toHaveLength(2);
+			await port.close({ sessionId: binding.sessionId, repo: workspace });
+			await client.stop();
+		} finally {
+			store.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("model switch recycles an idle persistent worker immediately", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-persist-model-idle-"));
+		const workspace = join(home, "workspace");
+		const invocations: FakeTurnInvocation[] = [];
+		let endCalls = 0;
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+			serverMode: "attached",
+			spawn: makeFakeAgySpawn(invocations, (prompt, _cmd, convId) => ({ reply: `persist(${convId}): ${prompt}` }), {
+				onEnd: () => {
+					endCalls += 1;
+				},
+			}),
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store = await Store.open(join(home, "gateway.db"), { authority });
+		try {
+			const port = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store,
+				client,
+				config: { serverMode: "attached", transport: "persistent" },
+				authority,
+			});
+			const binding = await port.bind({ originKey: "slack/dm/MODEL-IDLE", epoch: 1, repo: workspace });
+			const r1 = await port.request({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "Turn one",
+				opRef: "gw-model-idle-1",
+			});
+			expect(r1.assistant.text).toBe("persist(agy-conv-1): Turn one");
+			expect(invocations).toHaveLength(1);
+			expect(endCalls).toBe(0);
+
+			const set = await port.setModel({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				selection: "claude-opus-5-5:high",
+			});
+			expect(set.changed).toBe(true);
+			expect(endCalls).toBe(1);
+
+			const r2 = await port.request({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "Turn two",
+				opRef: "gw-model-idle-2",
+			});
+			expect(r2.assistant.text).toBe("persist(agy-conv-1): Turn two");
+			expect(invocations).toHaveLength(2);
+			const secondCmd = invocations[1]?.cmd ?? [];
+			expect(secondCmd).toContain("--model");
+			expect(secondCmd).toContain("claude-opus-5-5");
+			expect(secondCmd).toContain("--effort");
+			expect(secondCmd).toContain("high");
 			await port.close({ sessionId: binding.sessionId, repo: workspace });
 			await client.stop();
 		} finally {

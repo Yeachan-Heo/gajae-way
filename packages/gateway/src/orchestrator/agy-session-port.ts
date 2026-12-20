@@ -151,6 +151,7 @@ interface PersistentWorker {
 		sawResult: boolean;
 		lastText: string;
 	};
+	recycleAfterTurn: boolean;
 	closed: boolean;
 }
 
@@ -869,8 +870,16 @@ export class AgySessionPort implements SessionPort {
 		const changed = !Bun.deepEquals(previous, input.selection);
 		this.#setSessionModel(input.sessionId, input.selection);
 		if (changed) {
-			// Persistent workers bind `--model` at launch; recycle idle worker on model switch.
-			await this.#closePersistentWorker(input.sessionId);
+			// Persistent workers bind `--model` at launch. Recycle idle workers now;
+			// defer recycling a busy worker until its active turn finishes so the
+			// current turn is not aborted and the next turn uses the new model.
+			const worker = this.#persistentWorkers.get(input.sessionId);
+			if (worker && !worker.closed && worker.activeTurn !== undefined) {
+				const { model, effort } = resolveAgyModelAndEffort(input.selection, this.#config.effort);
+				worker.recycleAfterTurn = worker.modelKey !== `${model ?? ""}:${effort ?? ""}`;
+			} else {
+				await this.#closePersistentWorker(input.sessionId);
+			}
 		}
 		return { changed };
 	}
@@ -1805,7 +1814,15 @@ export class AgySessionPort implements SessionPort {
 				record.resolveCompletion();
 				return;
 			}
-			worker = { sessionId: record.sessionId, repo, child, modelKey, producerToken, closed: false };
+			worker = {
+				sessionId: record.sessionId,
+				repo,
+				child,
+				modelKey,
+				producerToken,
+				closed: false,
+				recycleAfterTurn: false,
+			};
 			this.#persistentWorkers.set(record.sessionId, worker);
 			this.#pumpPersistentWorker(worker);
 		}
@@ -1864,6 +1881,10 @@ export class AgySessionPort implements SessionPort {
 				}
 			}
 		} finally {
+			if (worker.recycleAfterTurn && !worker.closed) {
+				if (worker.activeTurn?.op === record) worker.activeTurn = undefined;
+				await this.#closePersistentWorker(record.sessionId);
+			}
 			if (this.#activeTurns.get(record.sessionId) === active) {
 				this.#activeTurns.delete(record.sessionId);
 			}
