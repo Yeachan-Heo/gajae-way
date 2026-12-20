@@ -1769,6 +1769,9 @@ test("restart recovery skips prior-process acknowledged images before preparatio
 	const afterLive = await loadRecoveryCursors(cursorPath);
 	expect(afterLive.recoveredThrough["channel-1"]).toBeUndefined();
 	expect(afterLive.acknowledged[acked[0].id]).toBeDefined();
+	// The head version records the database identity on connect; persist it here so the
+	// restart fixture represents same-database acknowledgements rather than a legacy cursor.
+	await saveRecoveryCursors(cursorPath, { ...afterLive, gatewayDbIdentity: "test-db" });
 	// New process: in-memory gate and pending map are empty, only durable state survives.
 	const restart = makePreparer();
 	const recoveredSends: string[] = [];
@@ -2501,6 +2504,43 @@ test("a populated legacy cursor state is rewound before its first database ident
 		expect(snowflakeIsAfter(recent, state.quarantined["thread-7"]?.watermark as string)).toBe(true);
 		// Completion evidence from the unknown baseline is invalidated with it.
 		expect(JSON.parse(await readFile(outboxPath, "utf8"))).toEqual([]);
+	} finally {
+		cleanupTimers();
+	}
+});
+
+test("an acknowledgement-only legacy cursor rewinds and replays after database replacement", async () => {
+	const directory = join(home, "ack-only-legacy-db");
+	const cursorPath = join(directory, "recovery-cursor.json");
+	const cleanupTimers = trackTimers();
+	const recent = snowflakeFromTimestamp(Date.now() - 60_000);
+	const staleAcknowledgement = 1;
+	const sent: string[] = [];
+	await mkdir(directory, { recursive: true });
+	await writeFile(join(directory, "image-outbox.json"), "[]");
+	await saveRecoveryCursors(cursorPath, {
+		...cursorState({}),
+		acknowledged: { [recent]: staleAcknowledgement },
+		gatewayDbIdentity: undefined,
+	});
+	const channel = fakeChannel([message(recent)]);
+	const gateway = wiredGateway(
+		channel,
+		{
+			request: async (verb: string, params: unknown) => {
+				if (verb === "chat.send") sent.push((params as { messageId: string }).messageId);
+				return { engaged: true, turnId: "turn" };
+			},
+		},
+		cursorPath,
+	);
+	try {
+		await gateway.recoverMissedMessages();
+		await gateway.cursorsFlushed;
+		const state = await loadRecoveryCursors(cursorPath);
+		expect(state.gatewayDbIdentity).toBe("test-db");
+		expect(sent).toContain(recent);
+		expect(state.acknowledged[recent]).toBeGreaterThan(staleAcknowledgement);
 	} finally {
 		cleanupTimers();
 	}

@@ -1941,6 +1941,11 @@ function isImageReplayBeyondDedupe(entry: PendingImage, now = Date.now()): boole
 	return now - createdAt >= IMAGE_REPLAY_RETENTION_MS;
 }
 
+/** Gateway rejects prompt images combined with these control commands as invalid params. */
+function isImageControlCommandBody(text: string): boolean {
+	return text === "/new" || text === "/reset" || text === "/restart" || text === "/model" || text.startsWith("/model ");
+}
+
 export class ReconnectingGateway {
 	#client: GajaewayClient | undefined;
 	#reconnecting = false;
@@ -1982,6 +1987,7 @@ export class ReconnectingGateway {
 	#cursors: RecoveryCursorState | undefined;
 	#cursorLoads: Promise<void> | undefined;
 	#loadedKnownDms = false;
+	#loadedAcknowledged = false;
 	#cursorFault: string | undefined;
 	#cursorSaves: Promise<void> = Promise.resolve();
 	#cursorSaveFault = false;
@@ -2377,6 +2383,8 @@ export class ReconnectingGateway {
 		await this.ensureCursors();
 		if (this.#cursors?.acknowledged[entry.messageId] !== undefined) return this.completeAcknowledgedImage(entry);
 		if (isImageIntentExpired(entry)) return this.terminateImage(entry, "image intent unresolved for 24 hours");
+		if (isImageControlCommandBody(describeInboundBody(message)))
+			return this.terminateImage(entry, "image input cannot be combined with a control command");
 		// Live ingress and every independent recovery dispatch are separate owners: none of
 		// them carries the batch pass's per-channel cursor, so each asks the journal before
 		// preparing bytes or sending. The batch loops keep their own hold to avoid this work.
@@ -2604,8 +2612,10 @@ export class ReconnectingGateway {
 		if (destination !== undefined) return destination === conversationId;
 		// Discord threads created from a message share its snowflake. A crash
 		// between creation and persisting the origin leaves that thread a possible
-		// destination until adoption or a durable fallback to the parent.
-		return entry.live === true && !entry.dm && !entry.request && entry.messageId === conversationId;
+		// destination until adoption or a durable fallback to the parent. History-owned
+		// intents carry no `live` flag, so the requestless message id is the durable
+		// possible-destination evidence for both live and recovered starters.
+		return !entry.dm && !entry.request && entry.messageId === conversationId;
 	}
 
 	/** The conversation a durable image intent's acknowledged turn belongs to. */
@@ -2929,6 +2939,8 @@ export class ReconnectingGateway {
 		if (isImageIntentExpired(entry)) return this.terminateImage(entry, "image intent unresolved for 24 hours");
 		await this.ensureCursors();
 		if (this.#cursors?.acknowledged[entry.messageId] !== undefined) return this.completeAcknowledgedImage(entry);
+		if (isImageControlCommandBody(request.text))
+			return this.terminateImage(entry, "image input cannot be combined with a control command");
 		const generation = this.#imageGeneration;
 		// Preparation can span a restore. An actual send belongs to the
 		// generation it joins, not the one that started downloading bytes.
@@ -2995,7 +3007,8 @@ export class ReconnectingGateway {
 				if (
 					(error as { code?: unknown } | null)?.code === "invalid_params" &&
 					error instanceof Error &&
-					error.message === "messageId was already accepted with different image content"
+					(error.message === "messageId was already accepted with different image content" ||
+						error.message === "chat.send cannot combine prompt images with control commands")
 				) {
 					await this.terminateImage(entry, error.message);
 					return "unavailable";
@@ -3913,6 +3926,7 @@ export class ReconnectingGateway {
 			.then((state) => {
 				this.#cursors = state;
 				this.#loadedKnownDms = Object.keys(pruneKnownDms(state, Date.now()).knownDms).length > 0;
+				this.#loadedAcknowledged = Object.keys(state.acknowledged).length > 0;
 				this.#cursorFault = undefined;
 			})
 			.catch((error: unknown) => {
@@ -4123,6 +4137,7 @@ export class ReconnectingGateway {
 		// Legacy adapters recorded live DMs even without a watermark. Distinguish
 		// those from traffic seen on a fresh install before its first status poll.
 		if (this.#loadedKnownDms) return true;
+		if (this.#loadedAcknowledged) return true;
 		if (Object.keys(state.recoveredThrough).length > 0 || Object.keys(state.quarantined).length > 0) return true;
 		const pending = await this.#imageOutbox.load().catch(() => undefined);
 		return pending === undefined ? true : pending.some((entry) => entry.completed === true);

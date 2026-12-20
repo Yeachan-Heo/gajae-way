@@ -4587,7 +4587,10 @@ test("recovered thread text cannot overtake an older parent-channel image target
 	}
 });
 
-test("a requestless parent starter blocks discovered thread history until preparation succeeds", async () => {
+test.each([
+	true,
+	false,
+] as const)("a requestless parent starter blocks discovered thread history until preparation succeeds (live=%s)", async (live) => {
 	const home = await mkdtemp(join(tmpdir(), "discord-requestless-starter-"));
 	const held = holdRetryTimers();
 	const cursorPath = join(home, "recovery-cursor.json");
@@ -4642,7 +4645,9 @@ test("a requestless parent starter blocks discovered thread history until prepar
 		await saveRecoveryCursors(cursorPath, { ...emptyCursors(), recoveredThrough: { [parentId]: watermark } });
 		await writeFile(
 			join(home, "image-outbox.json"),
-			JSON.stringify([{ messageId: imageId, channelId: parentId, live: true, createdAt: now - 120_000 }]),
+			JSON.stringify([
+				{ messageId: imageId, channelId: parentId, ...(live ? { live: true } : {}), createdAt: now - 120_000 },
+			]),
 		);
 		const adapter = gateway(
 			cursorPath,
@@ -4679,6 +4684,229 @@ test("a requestless parent starter blocks discovered thread history until prepar
 		await rm(home, { recursive: true, force: true });
 	}
 });
+
+test("an image message with a /model control caption is rejected before preparation and releases later history", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-control-combo-"));
+	const cleanupTimers = trackTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "control-dm";
+	const now = Date.now();
+	const imageId = snowflakeFromTimestamp(now - 120_000);
+	const textId = snowflakeFromTimestamp(now - 60_000);
+	const watermark = snowflakeFromTimestamp(now - 180_000);
+	const imageMessage = { ...dmMessage(imageId, channelId, true), content: "/model set fast" };
+	const textMessage = dmMessage(textId, channelId);
+	const messages = [imageMessage, textMessage];
+	const requests: Array<{ verb: string; params: any }> = [];
+	let preparations = 0;
+	try {
+		await saveRecoveryCursors(cursorPath, {
+			...emptyCursors(),
+			recoveredThrough: { [channelId]: watermark },
+			knownDms: { [channelId]: { lastSeenAt: new Date(now).toISOString(), seq: 1 } },
+			sequence: 1,
+		});
+		await writeFile(outboxPath, "[]");
+		const adapter = gateway(
+			cursorPath,
+			async () => ({
+				messages: {
+					fetch: async (query: unknown) => {
+						const single = singleFetchId(query);
+						if (single !== undefined) return messages.find((message) => message.id === single);
+						const after = historyAfter(query);
+						return messages.filter((message) => !after || BigInt(message.id) > BigInt(after));
+					},
+				},
+			}),
+			requests,
+			{},
+			async (verb) =>
+				verb === "gateway.status" ? { database: { identity: "test-db" } } : { engaged: true, turnId: "turn-text" },
+			async () => {
+				preparations++;
+				return { images: [image], notice: "" };
+			},
+		);
+		await bounded(adapter.recoverMissedMessages());
+		await adapter.cursorsFlushed;
+		expect(preparations).toBe(0);
+		expect(requests.filter((entry) => entry.verb === "chat.send").map((entry) => entry.params.messageId)).toEqual([
+			textId,
+		]);
+		expect(JSON.parse(await readFile(outboxPath, "utf8"))).toMatchObject([
+			{ messageId: imageId, terminal: true, audited: true },
+		]);
+		expect(adapter.deadLetters.find((entry) => entry.messageId === imageId)?.summary).toContain(
+			"image input cannot be combined with a control command",
+		);
+		expect((await loadRecoveryCursors(cursorPath)).recoveredThrough[channelId]).toBe(textId);
+	} finally {
+		cleanupTimers();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 12_000);
+
+test("a live control-command image releases its ordered ingress waiter before preparation", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-control-live-"));
+	const cleanupTimers = trackTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "live-control-dm";
+	const id = snowflakeFromTimestamp(Date.now() - 60_000);
+	const message = { ...dmMessage(id, channelId, true), content: "/model set fast" };
+	const requests: Array<{ verb: string; params: any }> = [];
+	let preparations = 0;
+	try {
+		await saveRecoveryCursors(cursorPath, emptyCursors());
+		const adapter = gateway(
+			cursorPath,
+			async () => ({ messages: { fetch: async () => [] } }),
+			requests,
+			{},
+			async (verb) =>
+				verb === "gateway.status" ? { database: { identity: "test-db" } } : { engaged: true, turnId: "turn" },
+			async () => {
+				preparations++;
+				return { images: [image], notice: "" };
+			},
+		);
+		const engagement = decideInbound(message as never, bot, {});
+		expect(engagement).toBeDefined();
+		const first = adapter.processImage(message as never, engagement!);
+		const waiter = adapter.waitForImage(message as never, first);
+		expect(await bounded(first)).toBe("skip");
+		await bounded(waiter, 2_000);
+		expect(preparations).toBe(0);
+		expect(requests.filter((entry) => entry.verb === "chat.send")).toEqual([]);
+		expect(JSON.parse(await readFile(outboxPath, "utf8"))).toMatchObject([
+			{ messageId: id, terminal: true, audited: true },
+		]);
+	} finally {
+		cleanupTimers();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 12_000);
+
+test("a persisted control-command image request is terminated without sending", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-control-request-"));
+	const cleanupTimers = trackTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "persisted-control-dm";
+	const now = Date.now();
+	const imageId = snowflakeFromTimestamp(now - 120_000);
+	const watermark = snowflakeFromTimestamp(now - 60_000);
+	const requests: Array<{ verb: string; params: any }> = [];
+	let preparations = 0;
+	try {
+		await saveRecoveryCursors(cursorPath, {
+			...emptyCursors(),
+			recoveredThrough: { [channelId]: watermark },
+			knownDms: { [channelId]: { lastSeenAt: new Date(now).toISOString(), seq: 1 } },
+			sequence: 1,
+		});
+		await writeFile(
+			outboxPath,
+			JSON.stringify([
+				{
+					messageId: imageId,
+					channelId,
+					request: { ...imageRequest(imageId, channelId), text: "/model set fast\n[image · photo.png]" },
+				},
+			]),
+		);
+		const adapter = gateway(
+			cursorPath,
+			async (id) => ({
+				messages: {
+					fetch: async (query: unknown) => {
+						const single = singleFetchId(query);
+						if (single !== undefined)
+							return single === imageId ? { ...dmMessage(imageId, id, true), content: "/model set fast" } : undefined;
+						return [];
+					},
+				},
+			}),
+			requests,
+			{},
+			async (verb) =>
+				verb === "gateway.status" ? { database: { identity: "test-db" } } : { engaged: true, turnId: "turn" },
+			async () => {
+				preparations++;
+				return { images: [image], notice: "" };
+			},
+		);
+		await bounded(adapter.recoverMissedMessages());
+		await adapter.cursorsFlushed;
+		await bounded(adapter.recoverMissedMessages());
+		expect(preparations).toBe(0);
+		expect(requests.filter((entry) => entry.verb === "chat.send")).toEqual([]);
+		expect(JSON.parse(await readFile(outboxPath, "utf8"))).toMatchObject([
+			{ messageId: imageId, terminal: true, audited: true },
+		]);
+		expect(adapter.deadLetters.find((entry) => entry.messageId === imageId)?.summary).toContain(
+			"image input cannot be combined with a control command",
+		);
+	} finally {
+		cleanupTimers();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 12_000);
+
+test("a generic invalid_params image failure remains retryable", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-generic-invalid-params-"));
+	const cleanupTimers = trackTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "generic-invalid-dm";
+	const now = Date.now();
+	const imageId = snowflakeFromTimestamp(now - 120_000);
+	const watermark = snowflakeFromTimestamp(now - 60_000);
+	const requests: Array<{ verb: string; params: any }> = [];
+	try {
+		await saveRecoveryCursors(cursorPath, {
+			...emptyCursors(),
+			recoveredThrough: { [channelId]: watermark },
+			knownDms: { [channelId]: { lastSeenAt: new Date(now).toISOString(), seq: 1 } },
+			sequence: 1,
+		});
+		await writeFile(
+			outboxPath,
+			JSON.stringify([{ messageId: imageId, channelId, request: imageRequest(imageId, channelId) }]),
+		);
+		const adapter = gateway(
+			cursorPath,
+			async (id) => ({
+				messages: {
+					fetch: async (query: unknown) => {
+						const single = singleFetchId(query);
+						if (single !== undefined) return single === imageId ? dmMessage(imageId, id, true) : undefined;
+						return [];
+					},
+				},
+			}),
+			requests,
+			{},
+			async (verb) => {
+				if (verb === "gateway.status") return { database: { identity: "test-db" } };
+				throw Object.assign(new Error("non-loopback chat.send requires engagement"), { code: "invalid_params" });
+			},
+		);
+		await bounded(adapter.recoverMissedMessages());
+		await adapter.cursorsFlushed;
+		expect(requests.filter((entry) => entry.verb === "chat.send")).toHaveLength(1);
+		const rows = JSON.parse(await readFile(outboxPath, "utf8")) as Array<Record<string, unknown>>;
+		expect(rows[0]).toMatchObject({ messageId: imageId });
+		expect(rows[0]?.terminal).toBeUndefined();
+		expect(rows[0]?.request).toBeDefined();
+		expect(adapter.deadLetters).toEqual([]);
+	} finally {
+		cleanupTimers();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 12_000);
 
 for (const scenario of [
 	"legacy-known-dm-missing-outbox",

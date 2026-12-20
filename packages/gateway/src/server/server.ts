@@ -3507,15 +3507,6 @@ async function sendChat(
 	const userText: string =
 		params.text ||
 		`The user sent ${promptImages.length} image${promptImages.length === 1 ? "" : "s"} without accompanying text.`;
-	if (
-		promptImages.length > 0 &&
-		(userText === "/new" ||
-			userText === "/reset" ||
-			userText === "/restart" ||
-			userText === "/model" ||
-			userText.startsWith("/model "))
-	)
-		throw new ProtocolError("invalid_params", "chat.send cannot combine prompt images with control commands");
 	let origin: ReturnType<typeof validateOriginRef>;
 	try {
 		origin = validateOriginRef(params.origin as typeof LOOPBACK_ORIGIN);
@@ -3545,6 +3536,8 @@ async function sendChat(
 			});
 			return;
 		}
+		if (promptImages.length > 0)
+			throw new ProtocolError("invalid_params", "chat.send cannot combine prompt images with control commands");
 		// Read, apply and record inside the origin's mailbox so two `/model`
 		// commands cannot interleave. Only a selection gjc accepted is stored: a
 		// stored selection gjc refuses would fail every later turn here. A
@@ -3604,6 +3597,8 @@ async function sendChat(
 			});
 			return;
 		}
+		if (promptImages.length > 0)
+			throw new ProtocolError("invalid_params", "chat.send cannot combine prompt images with control commands");
 		const payload = {
 			turnId: crypto.randomUUID(),
 			origin,
@@ -3716,6 +3711,8 @@ async function sendChat(
 			});
 			return;
 		}
+		if (promptImages.length > 0)
+			throw new ProtocolError("invalid_params", "chat.send cannot combine prompt images with control commands");
 		await runtime.personaSessions.reset(key, JSON.stringify(origin));
 		const payload = {
 			turnId: crypto.randomUUID(),
