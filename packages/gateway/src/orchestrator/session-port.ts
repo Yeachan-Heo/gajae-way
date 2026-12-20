@@ -55,6 +55,12 @@ import {
 	parseObserverSnapshot,
 } from "./observer-snapshot";
 import { isRebindableCode, sanitizeDiagnostic } from "./rebind";
+import {
+	parseSessionCgroupRecord,
+	SessionCgroupManager,
+	sessionCgroupIdentity,
+	sessionCgroupMetaKey,
+} from "./session-cgroup";
 import { SESSION_PRINCIPAL_ENV, sessionPrincipalToken } from "./session-principal";
 import { currentSweep, inSweep, SWEEP_READ_TIMEOUT_MS, sweepControl, sweepHandOn } from "./sweep-limiter";
 import {
@@ -133,7 +139,7 @@ export interface SessionLiveness {
  * this session. Retirement ignores such a row, and cold-create readiness keeps
  * polling it, because it is no proof the created session is dead.
  */
-type InspectedLiveness = SessionLiveness & { readonly unprovenDead?: true };
+type InspectedLiveness = SessionLiveness & { readonly unprovenDead?: true; readonly hostPid?: number };
 
 /**
  * The parts of a reply the delivery path would post: split on `[BREAK]`,
@@ -675,6 +681,8 @@ export interface BrokerSessionPortOptions {
 	readonly brokerGeneration?: () => number;
 	/** Called after a host is launched or resumed with the current principal credential. */
 	readonly onSessionPrincipalDelivered?: () => void;
+	/** Per-session OS containment boundary; defaults to this process's cgroup v2 delegation. */
+	readonly sessionCgroups?: SessionCgroupManager;
 }
 
 const DEFAULT_REQUEST_WAIT_MS = 30 * 60_000;
@@ -791,6 +799,8 @@ export class BrokerSessionPort implements SessionPort {
 	readonly #retiredCreateReconciliations = new Map<string, Promise<void>>();
 	readonly #signaledHosts = new Map<string, SignaledHost>();
 	readonly #authority: BrokerAuthority;
+	readonly #fixedSessionCgroups?: SessionCgroupManager;
+	#discoveredSessionCgroups?: Promise<SessionCgroupManager | undefined>;
 	readonly #onSessionPrincipalDelivered?: () => void;
 
 	constructor(options: BrokerSessionPortOptions) {
@@ -798,6 +808,7 @@ export class BrokerSessionPort implements SessionPort {
 		this.#database = options.database;
 		this.#authority = { ...options.authority };
 		this.#onSessionPrincipalDelivered = options.onSessionPrincipalDelivered;
+		this.#fixedSessionCgroups = options.sessionCgroups;
 		this.#database.bindings.assertAuthority(this.#authority);
 		const run: CliRunner = async (args, commandOptions) => {
 			this.#database.bindings.assertAuthority(this.#authority);
@@ -1004,7 +1015,7 @@ export class BrokerSessionPort implements SessionPort {
 				// indexing (or startup model configuration) did not finish. Keep
 				// waiting on this known cold session instead of treating an
 				// unindexed ID as a dead reusable binding and rotating the epoch.
-				await this.#awaitIndexed(existing.sessionId, input.repo);
+				const indexed = await this.#awaitIndexed(existing.sessionId, input.repo);
 				if (typeof input.model === "string") {
 					const { thinking } = splitThinkingSuffix(input.model);
 					if (thinking) await this.#setThinking(this.#cliTransport(existing.sessionId), thinking);
@@ -1012,18 +1023,21 @@ export class BrokerSessionPort implements SessionPort {
 				this.#markSessionPrincipalDelivered(input.originKey, input.epoch, existing.sessionId);
 				this.#releaseOperation(pendingCreate);
 				this.#resetCreateRotations(input.originKey);
-				return {
+				const binding = {
 					sessionId: existing.sessionId,
 					originKey: input.originKey,
 					epoch: input.epoch,
 					repo: input.repo,
 					...(input.model ? { startupModelApplied: true } : {}),
 				};
+				await this.#ensureWorkSessionContainment(binding, indexed?.hostPid);
+				return binding;
 			}
 			this.#assertOwned({ sessionId: existing.sessionId, repo: input.repo });
 			// Only owned bindings may be inspected, resumed, or replaced.
 			let indexed = true;
 			let principalRefreshAttempted = false;
+			let inspectionPid: number | undefined;
 			try {
 				// Judge the raw envelope: a persisted id is reusable if live, and
 				// resumable if it still has saved authority. Monitor authoring reaches
@@ -1032,7 +1046,15 @@ export class BrokerSessionPort implements SessionPort {
 				const result = await this.#cli(["sdk", "session", "inspect", existing.sessionId]);
 				const envelope = JSON.parse(result.stdout) as {
 					ok?: unknown;
-					result?: { session?: { live?: unknown; deleted?: unknown } };
+					result?: {
+						session?: {
+							sessionId?: unknown;
+							ambiguous?: unknown;
+							live?: unknown;
+							deleted?: unknown;
+							pid?: unknown;
+						};
+					};
 					error?: { code?: unknown; message?: unknown };
 				};
 				if (envelope.ok === false && envelope.error?.code === "broker_unavailable")
@@ -1041,6 +1063,16 @@ export class BrokerSessionPort implements SessionPort {
 							"broker unavailable",
 					);
 				if (envelope.ok === false) indexed = !isSessionGoneCode(envelope.error?.code);
+				const inspectedSession = envelope.result?.session;
+				if (
+					envelope.ok === true &&
+					inspectedSession?.sessionId === existing.sessionId &&
+					inspectedSession.ambiguous !== true &&
+					typeof inspectedSession.pid === "number" &&
+					Number.isSafeInteger(inspectedSession.pid) &&
+					inspectedSession.pid > 1
+				)
+					inspectionPid = inspectedSession.pid;
 				// A previous gateway may have resumed this host and crashed before
 				// invalidating the prior incarnation's close intent.
 				if (envelope.ok === true && envelope.result?.session?.live === true) {
@@ -1089,7 +1121,14 @@ export class BrokerSessionPort implements SessionPort {
 			}
 			if (indexed) {
 				this.#resetCreateRotations(input.originKey);
-				return { sessionId: existing.sessionId, originKey: input.originKey, epoch: input.epoch, repo: input.repo };
+				const binding = {
+					sessionId: existing.sessionId,
+					originKey: input.originKey,
+					epoch: input.epoch,
+					repo: input.repo,
+				};
+				await this.#ensureWorkSessionContainment(binding, inspectionPid);
+				return binding;
 			}
 			const rebound = this.#database.transaction((tx) => this.#database.bindings.rotateEpoch(tx, input.originKey));
 			console.info(
@@ -1224,7 +1263,7 @@ export class BrokerSessionPort implements SessionPort {
 		// session.create returns once the host is admitted; the Router indexes it
 		// a moment later. A tail/send before that answers session_unavailable, so
 		// wait until the broker reports the id live before handing the binding out.
-		await this.#awaitIndexed(sessionId, input.repo);
+		const indexed = await this.#awaitIndexed(sessionId, input.repo);
 		// Apply a model selector's thinking level while the newly-created host is
 		// ready and before the binding escapes; a later turn can hit endpoint_stale.
 		if (typeof input.model === "string") {
@@ -1234,13 +1273,15 @@ export class BrokerSessionPort implements SessionPort {
 		this.#markSessionPrincipalDelivered(input.originKey, input.epoch, sessionId);
 		this.#releaseOperation(intent);
 		this.#resetCreateRotations(input.originKey);
-		return {
+		const binding = {
 			sessionId,
 			originKey: input.originKey,
 			epoch: input.epoch,
 			repo: input.repo,
 			...(input.model ? { startupModelApplied: true } : {}),
 		};
+		await this.#ensureWorkSessionContainment(binding, indexed?.hostPid);
+		return binding;
 	}
 
 	#operationCutoff() {
@@ -1368,7 +1409,7 @@ export class BrokerSessionPort implements SessionPort {
 	#createChain: Promise<unknown> = Promise.resolve();
 
 	/** Wait for the broker to index a created session; broker outages must reach the caller's readiness retry. */
-	async #awaitIndexed(sessionId: string, repo: string): Promise<void> {
+	async #awaitIndexed(sessionId: string, repo: string): Promise<InspectedLiveness | undefined> {
 		this.#assertOwned({ sessionId, repo });
 		const deadline = this.#now() + SESSION_READY_TIMEOUT_MS;
 		let lastCode: string | undefined;
@@ -1376,7 +1417,7 @@ export class BrokerSessionPort implements SessionPort {
 			try {
 				const state = await this.#readLiveness({ sessionId, repo });
 				// A dead row that is not exclusive to this session proves nothing: keep asking.
-				if (!state.disowned && state.live !== false && state.unprovenDead !== true) return;
+				if (!state.disowned && state.live !== false && state.unprovenDead !== true) return state;
 				lastCode = state.disowned ? "session_unavailable" : "not_live";
 			} catch (error) {
 				if (error instanceof BrokerAuthorityError || isCliQueueTimeout(error) || isBrokerUnavailable(error))
@@ -1456,6 +1497,7 @@ export class BrokerSessionPort implements SessionPort {
 					ambiguous?: unknown;
 					live?: unknown;
 					deleted?: unknown;
+					pid?: unknown;
 					locator?: { cwd?: unknown };
 					activity?: { state?: unknown; at?: unknown };
 					hostIncarnation?: unknown;
@@ -1482,6 +1524,7 @@ export class BrokerSessionPort implements SessionPort {
 		const at = session?.activity?.at;
 		const workspace = session?.locator?.cwd;
 		const host = session?.hostIncarnation;
+		const pid = session?.pid;
 		return {
 			live: typeof live === "boolean" ? live : undefined,
 			disowned: false,
@@ -1489,6 +1532,7 @@ export class BrokerSessionPort implements SessionPort {
 			...(session?.deleted === true ? { deleted: true } : {}),
 			...(typeof workspace === "string" ? { workspace } : {}),
 			...(typeof host === "string" && /^[A-Za-z0-9:._-]{1,128}$/.test(host) ? { hostIncarnation: host } : {}),
+			...(exclusive && typeof pid === "number" && Number.isSafeInteger(pid) && pid > 1 ? { hostPid: pid } : {}),
 			...(typeof state === "string" && typeof at === "number" && Number.isFinite(at) && at > 0
 				? { activity: { state, at } }
 				: {}),
@@ -1540,20 +1584,89 @@ export class BrokerSessionPort implements SessionPort {
 		}
 	}
 
+	async #sessionCgroupManager(): Promise<SessionCgroupManager | undefined> {
+		if (this.#fixedSessionCgroups !== undefined) return this.#fixedSessionCgroups;
+		this.#discoveredSessionCgroups ??= SessionCgroupManager.discover().catch(() => undefined);
+		return await this.#discoveredSessionCgroups;
+	}
+
 	/**
-	 * Broker-spawned session hosts are not launched inside a per-session
-	 * OS-enforced containment boundary (for example a dedicated cgroup), and an
-	 * inherited environment marker or process-table scan cannot prove an escaped
-	 * detached descendant is gone. Reclamation therefore retains the worktree
-	 * fail-closed until such a boundary can be established at launch and proven
-	 * terminated empty here.
+	 * Places a work-lane session host and its current descendants inside the
+	 * session's dedicated cgroup. Best-effort at bind time: when the kernel
+	 * boundary cannot be established (non-Linux, unwritable delegation, no host
+	 * pid), no record is persisted and reclamation fails closed later.
 	 */
-	async hostWritersContainmentProven(_input: {
+	async #ensureWorkSessionContainment(binding: SessionBinding, hostPid: number | undefined): Promise<void> {
+		if (!binding.originKey.startsWith("work/task/")) return;
+		const metaKey = sessionCgroupMetaKey(this.#authority.canonicalAgentDir, binding.sessionId);
+		const existing = parseSessionCgroupRecord(this.#database.core.metaGet(metaKey));
+		const dropRecord = () => {
+			if (existing !== undefined) this.#database.core.metaDelete(metaKey);
+		};
+		try {
+			const manager = await this.#sessionCgroupManager();
+			if (manager === undefined || hostPid === undefined || hostPid === process.pid) {
+				dropRecord();
+				return;
+			}
+			const inspection = await processCommand(hostPid);
+			if (inspection.outcome !== "live" || /\b(broker|daemon)-internal\b/.test(inspection.command)) {
+				dropRecord();
+				return;
+			}
+			const scopeToken = workLaneScopeToken(this.#authority.canonicalAgentDir, binding.originKey);
+			const record = await manager.contain({
+				identity: sessionCgroupIdentity(this.#authority.canonicalAgentDir, binding.sessionId),
+				hostPid,
+				...(existing === undefined ? {} : { existing }),
+				scope: { envName: WORK_LANE_SCOPE_ENV, envValue: scopeToken },
+			});
+			if (record !== undefined) this.#database.core.metaSet(metaKey, JSON.stringify(record));
+			else dropRecord();
+		} catch (error) {
+			if (error instanceof BrokerAuthorityError) throw error;
+			// Fail-closed proof remains absent; bind itself stays usable.
+			dropRecord();
+		}
+	}
+
+	/**
+	 * OS-enforced writer containment proof for a broker-hosted work-lane
+	 * session: the host was migrated into a dedicated cgroup v2 boundary at
+	 * launch, the boundary is the same persisted kernel object, the current
+	 * host pid (when still live) belongs to it, and cgroup.kill plus
+	 * cgroup.events prove it terminated empty. Any missing, unwritable,
+	 * replaced, or unpopulated boundary returns false fail-closed.
+	 */
+	async hostWritersContainmentProven(input: {
 		sessionId: string;
 		repo: string;
 		paths?: readonly string[];
 	}): Promise<boolean> {
-		return false;
+		try {
+			const binding = this.#database.bindings.assertOwnedSession(input.sessionId, input.repo, this.#authority);
+			if (!binding.originKey.startsWith("work/task/")) return false;
+			const manager = await this.#sessionCgroupManager();
+			if (manager === undefined) return false;
+			const metaKey = sessionCgroupMetaKey(this.#authority.canonicalAgentDir, input.sessionId);
+			const record = parseSessionCgroupRecord(this.#database.core.metaGet(metaKey));
+			if (record === undefined || !(await manager.verify(record))) return false;
+			const host = await this.#inspectHost({ sessionId: input.sessionId });
+			if (!host.ok) {
+				if (!isSessionGoneCode(host.code)) return false;
+			} else {
+				if (!host.succeeded || !host.exclusive) return false;
+				if (host.pid !== undefined) {
+					const inspection = await processCommand(host.pid);
+					if (inspection.outcome === "unreadable") return false;
+					if (inspection.outcome === "live" && !(await manager.isMember(record, host.pid))) return false;
+				} else if (host.live === true) return false;
+			}
+			return await manager.terminateAndVerify(record);
+		} catch (error) {
+			if (error instanceof BrokerAuthorityError) throw error;
+			return false;
+		}
 	}
 
 	async hostWritersExcluded(input: { sessionId: string; repo: string; paths?: readonly string[] }): Promise<boolean> {
@@ -1816,6 +1929,7 @@ export class BrokerSessionPort implements SessionPort {
 			throw new Error(`cannot resume session ${input.sessionId}: saved authority is unavailable`);
 		const launched = !existing.live;
 		let resumeConflict = false;
+		let liveHostPid = existing.hostPid;
 		if (!existing.live) {
 			// `session.resume` is a global lifecycle op, not a session control
 			// (gjc broker/lifecycle.ts launchInput): it needs the workspace `cwd`
@@ -1885,13 +1999,16 @@ export class BrokerSessionPort implements SessionPort {
 					`session_resume_conflict_reconciled origin=${input.originKey} epoch=${input.epoch} session=${input.sessionId} live=true`,
 				);
 			}
+			liveHostPid = resumed.hostPid;
 		}
 		// A conflict means the live host came from an earlier request under this key,
 		// which may predate principal-token delivery. Do not claim the token reached it.
 		if (launched && !resumeConflict) this.#markSessionPrincipalDelivered(input.originKey, input.epoch, input.sessionId);
 		this.#resetCreateRotations(input.originKey);
 		this.#releaseCloseOperation(input.sessionId);
-		return { sessionId: input.sessionId, originKey: input.originKey, epoch: input.epoch, repo: input.repo };
+		const binding = { sessionId: input.sessionId, originKey: input.originKey, epoch: input.epoch, repo: input.repo };
+		await this.#ensureWorkSessionContainment(binding, liveHostPid);
+		return binding;
 	}
 
 	async ensureSessionPrincipal(input: {

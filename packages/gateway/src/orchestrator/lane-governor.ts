@@ -1066,20 +1066,19 @@ export class LaneGovernor {
 							this.#log(`lane_reclaim_skipped name=${name} reason=git_config_unreadable`, "warn");
 							return skipped;
 						}
-						// Make tracked files read-only as a best-effort pre-filter, then move the
-						// whole worktree off its path before the final verification. Clearing write
-						// bits alone cannot exclude a same-UID writer that chmods and rewrites a
-						// tracked file while assume-unchanged/skip-worktree hides it from Git
-						// status; the atomic path cutover makes path-based writes fail, and the
-						// post-move raw scan re-checks the bytes underneath the quarantined path.
+						// Move the whole worktree off its path BEFORE the final verification.
+						// Clearing write bits alone cannot exclude a same-UID writer that chmods
+						// and rewrites a tracked file while assume-unchanged/skip-worktree hides
+						// it from Git status; the atomic path cutover makes path-based writes
+						// fail, and the post-move raw scan re-checks the bytes underneath the
+						// quarantined path. File modes are fenced only after writer exclusion
+						// so an untrusted hardlink cannot make this gateway chmod an external
+						// inode.
 						const fenceJournalPath = reclaimFenceJournalPath(laneRoot, worktreePath);
-						const fenced = await fenceWorktreeWrites(worktreePath, fenceJournalPath);
-						if (fenced === undefined) {
-							this.#log(`lane_reclaim_skipped name=${name} reason=worktree_fence_failed`, "warn");
-							return skipped;
-						}
 						let quarantinePath: string | undefined;
 						let restoreOnExit = true;
+						let fenced: FencedWorktreeFile[] | undefined;
+						let fenceCleared = false;
 						try {
 							// Re-check immediately before deletion and require the proven HEAD to
 							// still be the worktree HEAD.
@@ -1155,6 +1154,15 @@ export class LaneGovernor {
 								this.#log(`lane_reclaim_skipped name=${name} reason=session_writers_not_excluded`, "warn");
 								return skipped;
 							}
+							// Writers are now excluded under the OS boundary. Fence modes only
+							// here, and refuse hardlinked inodes instead of mutating an inode
+							// shared with a path outside the worktree.
+							const fenceFiles = await fenceWorktreeWrites(quarantinePath, fenceJournalPath, worktreePath);
+							if (fenceFiles === undefined) {
+								this.#log(`lane_reclaim_skipped name=${name} reason=worktree_fence_failed`, "warn");
+								return skipped;
+							}
+							fenced = fenceFiles;
 							// The original worktree path no longer exists; re-verify the raw bytes
 							// underneath the quarantined path AFTER writer exclusion. Any write
 							// that raced earlier scans, including chmod plus hidden-index-flag
@@ -1200,6 +1208,15 @@ export class LaneGovernor {
 								this.#log(`lane_reclaim_failed name=${name} reason=worktree_remains`, "error");
 								return skipped;
 							}
+							// Restore modes while the quarantined files still exist, then clear
+							// the journal. Deleting a fence-journaled path first would make an
+							// unresolved inode look resolved via ENOENT.
+							if (!(await restoreWorktreeWrites(quarantinePath, fenced))) {
+								this.#log(`lane_reclaim_failed name=${name} reason=worktree_fence_restore_failed`, "error");
+								return skipped;
+							}
+							await removeFenceJournal(fenceJournalPath);
+							fenceCleared = true;
 							const removed = await isolatedRunGit([...filterOverrides, "worktree", "remove", "--", worktreePath], {
 								cwd: repositoryPath,
 								env,
@@ -1265,9 +1282,20 @@ export class LaneGovernor {
 									);
 								}
 							}
-							const restored = await restoreWorktreeWrites(fenced);
-							if (restored) await removeFenceJournal(fenceJournalPath);
-							else this.#log(`lane_reclaim_failed name=${name} reason=worktree_fence_restore_failed`, "error");
+							if (fenced !== undefined && !fenceCleared) {
+								const restoreRoot = existsSync(worktreePath)
+									? worktreePath
+									: quarantinePath !== undefined && existsSync(quarantinePath)
+										? quarantinePath
+										: undefined;
+								if (restoreRoot === undefined) {
+									this.#log(`lane_reclaim_failed name=${name} reason=worktree_fence_restore_failed`, "error");
+								} else {
+									const restored = await restoreWorktreeWrites(restoreRoot, fenced);
+									if (restored) await removeFenceJournal(fenceJournalPath);
+									else this.#log(`lane_reclaim_failed name=${name} reason=worktree_fence_restore_failed`, "error");
+								}
+							}
 						}
 					} finally {
 						if (guard?.ok) await guard.release();
@@ -2833,19 +2861,23 @@ async function restoreFenceJournal(
 	const journal = parseFenceJournal(raw);
 	if (journal === undefined) return "invalid";
 	if (resolve(journal.worktreePath) !== resolve(worktreePath)) return "invalid";
-	const quarantinePath = reclaimQuarantinePath(worktreePath);
-	const root = existsSync(worktreePath) ? worktreePath : existsSync(quarantinePath) ? quarantinePath : undefined;
-	if (root === undefined) {
+	if (journal.entries.length === 0) {
 		await removeFenceJournal(journalPath);
 		return "restored";
 	}
+	const quarantinePath = reclaimQuarantinePath(worktreePath);
+	const root = existsSync(worktreePath) ? worktreePath : existsSync(quarantinePath) ? quarantinePath : undefined;
+	// A missing tree leaves the journaled inode's original mode unresolved: an
+	// external hardlink may still share that inode. Retain the journal instead
+	// of claiming restoration and discarding the only recovery evidence.
+	if (root === undefined) return "failed";
 	const targets: FencedWorktreeFile[] = [];
 	for (const entry of journal.entries) {
 		const path = resolveFenceJournalEntryPath(root, entry.path);
 		if (path === undefined) return "invalid";
 		targets.push({ path, relativePath: entry.path, mode: entry.mode, dev: entry.dev, ino: entry.ino });
 	}
-	if (!(await restoreWorktreeWrites(targets))) return "failed";
+	if (!(await restoreWorktreeWrites(root, targets))) return "failed";
 	await removeFenceJournal(journalPath);
 	return "restored";
 }
@@ -2860,7 +2892,11 @@ async function restoreFenceJournal(
  * changes underneath us; callers retain the worktree instead of trusting Git
  * status.
  */
-async function fenceWorktreeWrites(root: string, journalPath: string): Promise<FencedWorktreeFile[] | undefined> {
+async function fenceWorktreeWrites(
+	root: string,
+	journalPath: string,
+	logicalWorktreePath: string = root,
+): Promise<FencedWorktreeFile[] | undefined> {
 	const budget = new ReclaimWorktreeBudget();
 	const fenced: FencedWorktreeFile[] = [];
 	const touched: FencedWorktreeFile[] = [];
@@ -2899,7 +2935,10 @@ async function fenceWorktreeWrites(root: string, journalPath: string): Promise<F
 				try {
 					handle = await budget.race(open(abs, WORKTREE_READ_FLAGS), (late) => late.close().catch(() => undefined));
 					const opened = await budget.race(handle.stat());
-					if (!opened.isFile() || !statIdentityMatches(opened, stat)) return undefined;
+					// A hardlinked inode is shared with paths outside this worktree;
+					// changing its mode would mutate an untrusted external file. Fail
+					// the fence closed instead of touching a shared inode.
+					if (!opened.isFile() || !statIdentityMatches(opened, stat) || opened.nlink !== 1) return undefined;
 					const originalMode = opened.mode & 0o777;
 					if ((originalMode & 0o222) === 0) continue;
 					const relativePath = relative(resolvedRoot, abs);
@@ -2930,7 +2969,7 @@ async function fenceWorktreeWrites(root: string, journalPath: string): Promise<F
 			return fenced;
 		}
 		if (existsSync(journalPath)) return undefined;
-		await writeFenceJournal(journalPath, resolvedRoot, fenced);
+		await writeFenceJournal(journalPath, resolve(logicalWorktreePath), fenced);
 		journalWritten = true;
 		for (const file of fenced) {
 			let handle: Awaited<ReturnType<typeof open>> | undefined;
@@ -2939,11 +2978,17 @@ async function fenceWorktreeWrites(root: string, journalPath: string): Promise<F
 			try {
 				handle = await budget.race(open(file.path, WORKTREE_READ_FLAGS), (late) => late.close().catch(() => undefined));
 				const opened = await budget.race(handle.stat());
-				if (!opened.isFile() || !statIdentityMatches(opened, file) || (opened.mode & 0o777) !== file.mode)
+				if (
+					!opened.isFile() ||
+					!statIdentityMatches(opened, file) ||
+					opened.nlink !== 1 ||
+					(opened.mode & 0o777) !== file.mode
+				)
 					return undefined;
 				await budget.race(handle.chmod(file.mode & ~0o222));
 				const after = await budget.race(handle.stat());
-				if (!after.isFile() || !statIdentityMatches(opened, after) || (after.mode & 0o222) !== 0) return undefined;
+				if (!after.isFile() || !statIdentityMatches(opened, after) || after.nlink !== 1 || (after.mode & 0o222) !== 0)
+					return undefined;
 			} catch (error) {
 				if (error instanceof ReclaimWorktreeBudgetExhausted) {
 					timedOut = true;
@@ -2964,26 +3009,38 @@ async function fenceWorktreeWrites(root: string, journalPath: string): Promise<F
 	} finally {
 		budget.end();
 		if (!completed) {
-			const restored = await restoreWorktreeWrites(touched);
+			const restored = await restoreWorktreeWrites(resolve(root), touched);
 			if (journalWritten && restored) await removeFenceJournal(journalPath);
 		}
 	}
 }
 
-/** Best-effort restoration of original file modes when a fenced worktree is retained. */
-async function restoreWorktreeWrites(fenced: readonly FencedWorktreeFile[]): Promise<boolean> {
+/**
+ * Restores original file modes at the current tree root. Missing, replaced, or
+ * unreadable entries leave the original inode's mode unresolved: an external
+ * hardlink may still share it, so the caller must retain the recovery journal.
+ */
+async function restoreWorktreeWrites(root: string, fenced: readonly FencedWorktreeFile[]): Promise<boolean> {
 	let complete = true;
 	for (const file of fenced) {
+		const path = resolveFenceJournalEntryPath(root, file.relativePath);
+		if (path === undefined) {
+			complete = false;
+			continue;
+		}
 		let handle: Awaited<ReturnType<typeof open>> | undefined;
 		try {
-			handle = await open(file.path, WORKTREE_READ_FLAGS);
+			handle = await open(path, WORKTREE_READ_FLAGS);
 			const stat = await handle.stat();
-			if (!stat.isFile() || !statIdentityMatches(stat, file)) continue;
+			if (!stat.isFile() || !statIdentityMatches(stat, file)) {
+				complete = false;
+				continue;
+			}
 			if ((stat.mode & 0o777) !== file.mode) await handle.chmod(file.mode);
-		} catch (error) {
-			const code = (error as NodeJS.ErrnoException | undefined)?.code;
-			/* Missing or replaced entries are resolved without touching them. */
-			if (code !== "ENOENT" && code !== "ENOTDIR" && code !== "ELOOP" && code !== "EISDIR") complete = false;
+			const after = await handle.stat();
+			if (!after.isFile() || !statIdentityMatches(after, file) || (after.mode & 0o777) !== file.mode) complete = false;
+		} catch {
+			complete = false;
 		} finally {
 			if (handle !== undefined) await handle.close().catch(() => undefined);
 		}

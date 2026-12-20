@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { chmod, lstat, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -1680,7 +1680,7 @@ test("late tracked writes at removal are fenced even with assume-unchanged set (
 	}
 });
 
-test("a fence journal from a crash before reclaim intent restores modes before an early proof failure (issue #834 review, finding 1)", async () => {
+test("a fence journal from a crash after writer exclusion restores modes before an early proof failure (issue #834 review, finding 1)", async () => {
 	const f = await fixture();
 	const originalPath = process.env.PATH;
 	try {
@@ -1701,11 +1701,11 @@ test("a fence journal from a crash before reclaim intent restores modes before a
 		const statePath = join(f.directory, "fence-crash-count").replaceAll("'", "'\\''");
 		const quotedGit = realGit.replaceAll("'", "'\\''");
 		const wrapper = join(wrapperDirectory, "git");
-		// Kill the child process during the final cleanliness scan, after the
-		// fence journal/chmod and before reclaim intent persists.
+		// Kill the child process during the post-exclusion cleanliness scan, after
+		// the fence journal/chmod and before restoration.
 		await writeFile(
 			wrapper,
-			`#!/bin/sh\ncount=0\nif [ -f '${statePath}' ]; then count=$(cat '${statePath}'); fi\nfor argument in "$@"; do\n  if [ "$argument" = 'HEAD^{commit}' ]; then\n    count=$((count + 1))\n    printf '%s' "$count" > '${statePath}'\n    if [ "$count" = "2" ]; then\n      kill -9 "$PPID"\n      exit 137\n    fi\n  fi\ndone\nexec '${quotedGit}' "$@"\n`,
+			`#!/bin/sh\ncount=0\nif [ -f '${statePath}' ]; then count=$(cat '${statePath}'); fi\nfor argument in "$@"; do\n  if [ "$argument" = 'HEAD^{commit}' ]; then\n    count=$((count + 1))\n    printf '%s' "$count" > '${statePath}'\n    if [ "$count" = "3" ]; then\n      kill -9 "$PPID"\n      exit 137\n    fi\n  fi\ndone\nexec '${quotedGit}' "$@"\n`,
 		);
 		await chmod(wrapper, 0o755);
 		const childScript = join(f.directory, "fence-crash-child.ts");
@@ -1719,7 +1719,10 @@ test("a fence journal from a crash before reclaim intent restores modes before a
 				`const { LaneGovernor } = await import(${JSON.stringify(governorModule)});`,
 				`const { ScriptedSessionPort } = await import(${JSON.stringify(portModule)});`,
 				`const database = await Store.open(process.env.GJC_TEST_DB);`,
-				`const governor = new LaneGovernor({ database, sessionPort: new ScriptedSessionPort(), laneRoot: process.env.GJC_TEST_LANE_ROOT, serviceDirectory: process.env.GJC_TEST_SERVICE_DIR, now: () => Number(process.env.GJC_TEST_NOW), log: () => undefined });`,
+				`const port = new ScriptedSessionPort();`,
+				`port.setHostExited(${JSON.stringify(SESSION_ID)}, true);`,
+				`port.setHostWritersContainmentProven(${JSON.stringify(SESSION_ID)}, true);`,
+				`const governor = new LaneGovernor({ database, sessionPort: port, laneRoot: process.env.GJC_TEST_LANE_ROOT, serviceDirectory: process.env.GJC_TEST_SERVICE_DIR, now: () => Number(process.env.GJC_TEST_NOW), log: () => undefined });`,
 				`try { await governor.reclaimTerminalWorktrees(Number(process.env.GJC_TEST_NOW)); } finally { await governor.stop(); database.close(); }`,
 			].join("\n"),
 		);
@@ -1740,22 +1743,25 @@ test("a fence journal from a crash before reclaim intent restores modes before a
 		if (originalPath === undefined) delete process.env.PATH;
 		else process.env.PATH = originalPath;
 		const journalPath = join(f.laneRoot, "reclaim-fences", `${basename(paths.worktreePath)}.json`);
+		const quarantinePath = quarantinePathFor(paths.worktreePath);
+		const quarantinedReadme = join(quarantinePath, "README.md");
 		expect(existsSync(journalPath)).toBe(true);
-		expect((await lstat(readme)).mode & 0o222).toBe(0);
-		expect(savedJob(f.database, name).reclaimIntentAt).toBeUndefined();
+		expect(existsSync(paths.worktreePath)).toBe(false);
+		expect((await lstat(quarantinedReadme)).mode & 0o222).toBe(0);
+		expect(savedJob(f.database, name).reclaimIntentAt).toBe(new Date(NOW).toISOString());
 		const journal = JSON.parse(await readFile(journalPath, "utf8")) as {
 			readonly worktreePath: string;
 			readonly entries: readonly { readonly path: string; readonly mode: number }[];
 		};
 		expect(journal.worktreePath).toBe(paths.worktreePath);
 		expect(journal.entries.find((entry) => entry.path === "README.md")?.mode).toBe(originalMode);
-		// A later reclaim attempt fails the landing proof before fencing again;
-		// startup recovery must restore the journaled modes before that return.
-		const notBare = join(f.directory, "not-bare-origin");
-		await mkdir(notBare);
-		git(["init", "--quiet", notBare]);
+		// Clear the intent so the next pass fails early at missing-worktree
+		// recovery; startup recovery must still restore the journaled modes.
 		rewriteSavedJobJson(f.database, name, (raw) => {
-			raw.integrationUrl = notBare;
+			delete raw.reclaimIntentAt;
+			delete raw.reclaimIntentState;
+			delete raw.reclaimIntentUpdatedAt;
+			delete raw.reclaimHeadSha;
 		});
 		const restarted = new LaneGovernor({
 			database: f.database,
@@ -1768,9 +1774,9 @@ test("a fence journal from a crash before reclaim intent restores modes before a
 		try {
 			expect(await restarted.reclaimTerminalWorktrees(NOW)).toBe(0);
 			expect(existsSync(journalPath)).toBe(false);
-			expect((await lstat(readme)).mode & 0o777).toBe(originalMode);
+			expect((await lstat(quarantinedReadme)).mode & 0o777).toBe(originalMode);
 			expect(f.logs).toContain(`lane_reclaim_fence_restored name=${name}`);
-			expect(f.logs).toContain(`lane_reclaim_skipped name=${name} reason=integration_url_untrusted`);
+			expect(f.logs).toContain(`lane_reclaim_skipped name=${name} reason=missing_worktree_needs_recovery`);
 			expect(savedJob(f.database, name).reclaimedAt).toBeUndefined();
 		} finally {
 			await restarted.stop();
@@ -1778,6 +1784,58 @@ test("a fence journal from a crash before reclaim intent restores modes before a
 	} finally {
 		if (originalPath === undefined) delete process.env.PATH;
 		else process.env.PATH = originalPath;
+		await f.close();
+	}
+});
+
+test("worktree fence refuses a hardlinked inode without changing its mode (issue #834 review, finding 2)", async () => {
+	const f = await fixture();
+	try {
+		const name = "hardlink-inode";
+		const paths = await managedWorktree(f, name);
+		persistJob(f.database, name, paths, "done", NOW - DAY - 1);
+		const readme = join(paths.worktreePath, "README.md");
+		const outside = join(f.directory, "outside-hardlink.md");
+		const originalMode = (await lstat(readme)).mode & 0o777;
+		expect(originalMode & 0o200).toBe(0o200);
+		await link(readme, outside);
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		expect(existsSync(paths.worktreePath)).toBe(true);
+		expect((await lstat(readme)).mode & 0o777).toBe(originalMode);
+		expect((await lstat(outside)).mode & 0o777).toBe(originalMode);
+		expect(f.logs).toContain(`lane_reclaim_skipped name=${name} reason=worktree_fence_failed`);
+		expect(existsSync(join(f.laneRoot, "reclaim-fences", `${basename(paths.worktreePath)}.json`))).toBe(false);
+	} finally {
+		await f.close();
+	}
+});
+
+test("fence recovery retains its journal when a journaled inode path is missing (issue #834 review, finding 2)", async () => {
+	const f = await fixture();
+	try {
+		const name = "fence-enoent";
+		const paths = await managedWorktree(f, name);
+		const readme = join(paths.worktreePath, "README.md");
+		const outside = join(f.directory, "outside-enoent.md");
+		await link(readme, outside);
+		const stat = await lstat(readme);
+		const originalMode = stat.mode & 0o777;
+		const journalDirectory = join(f.laneRoot, "reclaim-fences");
+		await mkdir(journalDirectory, { recursive: true });
+		const journalPath = join(journalDirectory, `${basename(paths.worktreePath)}.json`);
+		await writeFile(
+			journalPath,
+			JSON.stringify({
+				version: 1,
+				worktreePath: paths.worktreePath,
+				entries: [{ path: "README.md", mode: originalMode, dev: stat.dev, ino: stat.ino }],
+			}),
+		);
+		await rm(readme);
+		await expect(f.governor.recoverFenceJournals()).rejects.toThrow(`lane ${name} worktree fence restore failed`);
+		expect(existsSync(journalPath)).toBe(true);
+		expect((await lstat(outside)).mode & 0o777).toBe(originalMode);
+	} finally {
 		await f.close();
 	}
 });

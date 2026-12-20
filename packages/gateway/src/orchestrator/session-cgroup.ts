@@ -1,0 +1,493 @@
+import { createHash } from "node:crypto";
+import { constants } from "node:fs";
+import { access, lstat, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
+
+/**
+ * Durable identity of a per-session cgroup v2 directory. `path`, `dev`, and
+ * `ino` are persisted by the session port so a restarted gateway can verify
+ * that the boundary it created is still the same kernel object before it
+ * terminates and proves it empty.
+ */
+export interface SessionCgroupRecord {
+	readonly version: 1;
+	readonly path: string;
+	readonly dev: number;
+	readonly ino: number;
+}
+
+export interface SessionCgroupScope {
+	readonly envName: string;
+	readonly envValue: string;
+}
+
+export interface SessionCgroupManagerOptions {
+	readonly mountPoint?: string;
+	readonly relativePath?: string;
+	readonly procRoot?: string;
+	readonly now?: () => number;
+	readonly sleep?: (ms: number) => Promise<void>;
+	readonly killTimeoutMs?: number;
+	readonly killPollMs?: number;
+	readonly maxMigrationPasses?: number;
+}
+
+const CGROUP_PROCS = "cgroup.procs";
+const CGROUP_EVENTS = "cgroup.events";
+const CGROUP_KILL = "cgroup.kill";
+const SESSION_CGROUP_PREFIX = "gajaeway-session-";
+const DEFAULT_KILL_TIMEOUT_MS = 5_000;
+const DEFAULT_KILL_POLL_MS = 25;
+const DEFAULT_MIGRATION_PASSES = 16;
+
+/** Parses a persisted cgroup record; malformed records fail closed. */
+export function parseSessionCgroupRecord(raw: string | undefined): SessionCgroupRecord | undefined {
+	if (raw === undefined) return undefined;
+	let value: unknown;
+	try {
+		value = JSON.parse(raw);
+	} catch {
+		return undefined;
+	}
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+	const record = value as Record<string, unknown>;
+	if (
+		record.version !== 1 ||
+		typeof record.path !== "string" ||
+		!isAbsolute(record.path) ||
+		typeof record.dev !== "number" ||
+		!Number.isFinite(record.dev) ||
+		record.dev < 0 ||
+		typeof record.ino !== "number" ||
+		!Number.isFinite(record.ino) ||
+		record.ino < 0
+	)
+		return undefined;
+	return { version: 1, path: record.path, dev: record.dev, ino: record.ino };
+}
+
+function decodePathField(value: string): string {
+	return value.replace(/\\([0-7]{3})/g, (_match, code: string) => String.fromCharCode(Number.parseInt(code, 8)));
+}
+
+function parseSelfCgroupPath(raw: string): string | undefined {
+	for (const line of raw.split(/\r?\n/)) {
+		if (!line.startsWith("0::")) continue;
+		const path = decodePathField(line.slice(3));
+		if (!path.startsWith("/")) return undefined;
+		const normalized = resolve("/", path);
+		return normalized;
+	}
+	return undefined;
+}
+
+function parseCgroup2MountInfo(raw: string): { readonly mountPoint: string; readonly root: string } | undefined {
+	for (const line of raw.split(/\r?\n/)) {
+		const fields = line.split(" ");
+		const separator = fields.indexOf("-");
+		if (separator < 0 || separator + 1 >= fields.length) continue;
+		if (fields[separator + 1] !== "cgroup2") continue;
+		if (fields.length < 5) continue;
+		const root = decodePathField(fields[3] ?? "");
+		const mountPoint = decodePathField(fields[4] ?? "");
+		if (!mountPoint.startsWith("/")) continue;
+		return { root: resolve("/", root), mountPoint };
+	}
+	return undefined;
+}
+
+function relativeToMount(root: string, selfPath: string): string | undefined {
+	if (root === "/") return selfPath;
+	if (selfPath === root) return "/";
+	if (!selfPath.startsWith(root.endsWith("/") ? root : `${root}${sep}`)) return undefined;
+	return `/${selfPath.slice(root.length).replace(/^\/+/, "")}`;
+}
+
+function validCgroupPathWithin(base: string, target: string): boolean {
+	const rel = relative(base, target);
+	return rel.length > 0 && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+function sessionCgroupName(identity: string): string {
+	return `${SESSION_CGROUP_PREFIX}${createHash("sha256").update(identity, "utf8").digest("hex")}`;
+}
+
+type ProcStat = { readonly pid: number; readonly ppid: number; readonly state: string };
+
+function parseProcStat(pid: number, raw: string): ProcStat | undefined {
+	const close = raw.lastIndexOf(")");
+	if (close < 0) return undefined;
+	const fields = raw
+		.slice(close + 2)
+		.trim()
+		.split(/\s+/);
+	if (fields.length < 2) return undefined;
+	const state = fields[0];
+	const ppid = Number(fields[1]);
+	if (state === undefined || state.length === 0 || !Number.isSafeInteger(ppid) || ppid < 0) return undefined;
+	return { pid, ppid, state };
+}
+
+async function readProcStat(procRoot: string, pid: number): Promise<ProcStat | undefined> {
+	try {
+		const raw = await readFile(join(procRoot, String(pid), "stat"), "utf8");
+		return parseProcStat(pid, raw);
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException | undefined)?.code;
+		if (code === "ENOENT" || code === "ESRCH" || code === "ENOTDIR") return undefined;
+		throw error;
+	}
+}
+
+async function readProcessTable(
+	procRoot: string,
+): Promise<{ readonly stats: Map<number, ProcStat>; readonly children: Map<number, number[]> } | undefined> {
+	let names: string[];
+	try {
+		names = await readdir(procRoot);
+	} catch {
+		return undefined;
+	}
+	const stats = new Map<number, ProcStat>();
+	for (const name of names) {
+		if (!/^\d+$/.test(name)) continue;
+		const pid = Number(name);
+		if (!Number.isSafeInteger(pid) || pid <= 0) continue;
+		let stat: ProcStat | undefined;
+		try {
+			stat = await readProcStat(procRoot, pid);
+		} catch {
+			return undefined;
+		}
+		if (stat !== undefined) stats.set(pid, stat);
+	}
+	const children = new Map<number, number[]>();
+	for (const stat of stats.values()) {
+		if (stat.ppid <= 0) continue;
+		const siblings = children.get(stat.ppid);
+		if (siblings === undefined) children.set(stat.ppid, [stat.pid]);
+		else siblings.push(stat.pid);
+	}
+	return { stats, children };
+}
+
+function descendantPids(children: ReadonlyMap<number, number[]>, rootPid: number): number[] {
+	const found: number[] = [];
+	const seen = new Set<number>([rootPid]);
+	const queue = [...(children.get(rootPid) ?? [])];
+	while (queue.length > 0) {
+		const pid = queue.shift();
+		if (pid === undefined || seen.has(pid)) continue;
+		seen.add(pid);
+		found.push(pid);
+		for (const child of children.get(pid) ?? []) queue.push(child);
+	}
+	return found;
+}
+
+async function scopeMatchingPids(
+	procRoot: string,
+	stats: ReadonlyMap<number, ProcStat>,
+	scope: SessionCgroupScope,
+): Promise<number[] | undefined> {
+	const expected = `${scope.envName}=${scope.envValue}`;
+	const matches: number[] = [];
+	for (const stat of stats.values()) {
+		if (stat.state.startsWith("Z")) continue;
+		try {
+			const raw = await readFile(join(procRoot, String(stat.pid), "environ"), "utf8");
+			if (raw.split("\0").includes(expected)) matches.push(stat.pid);
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException | undefined)?.code;
+			// Another UID's process, a process that exited mid-scan, or a
+			// non-dumpable process that cannot carry our random scope marker.
+			if (code === "ENOENT" || code === "ESRCH" || code === "EACCES" || code === "EINVAL" || code === "ENOTDIR")
+				continue;
+			return undefined;
+		}
+	}
+	return matches;
+}
+
+function parsePopulated(events: string): number | undefined {
+	const match = /^populated\s+(\d+)\s*$/m.exec(events);
+	if (!match) return undefined;
+	const value = Number(match[1]);
+	return Number.isSafeInteger(value) ? value : undefined;
+}
+
+/**
+ * Manages one dedicated cgroup v2 directory per broker-hosted work-lane
+ * session. A host migrated into the directory once keeps every future child
+ * there through ordinary Linux cgroup inheritance, including children that
+ * setsid/daemonize, double-fork, clear their environment, chdir, and close
+ * every inherited descriptor.
+ */
+export class SessionCgroupManager {
+	readonly #mountPoint: string;
+	readonly #basePath: string;
+	readonly #procRoot: string;
+	readonly #now: () => number;
+	readonly #sleep: (ms: number) => Promise<void>;
+	readonly #killTimeoutMs: number;
+	readonly #killPollMs: number;
+	readonly #maxMigrationPasses: number;
+
+	private constructor(mountPoint: string, basePath: string, procRoot: string, options: SessionCgroupManagerOptions) {
+		this.#mountPoint = mountPoint;
+		this.#basePath = basePath;
+		this.#procRoot = procRoot;
+		this.#now = options.now ?? (() => Date.now());
+		this.#sleep = options.sleep ?? ((ms: number) => Bun.sleep(ms));
+		this.#killTimeoutMs = options.killTimeoutMs ?? DEFAULT_KILL_TIMEOUT_MS;
+		this.#killPollMs = options.killPollMs ?? DEFAULT_KILL_POLL_MS;
+		this.#maxMigrationPasses = options.maxMigrationPasses ?? DEFAULT_MIGRATION_PASSES;
+	}
+
+	/**
+	 * Discovers the current process's cgroup v2 mount and delegated directory.
+	 * Returns undefined when cgroup v2 is unavailable so callers fail closed.
+	 */
+	static async discover(options: SessionCgroupManagerOptions = {}): Promise<SessionCgroupManager | undefined> {
+		if (process.platform !== "linux" && options.mountPoint === undefined) return undefined;
+		const procRoot = options.procRoot ?? "/proc";
+		let mountPoint = options.mountPoint;
+		let relativePath = options.relativePath;
+		if (mountPoint === undefined || relativePath === undefined) {
+			try {
+				const [selfRaw, mountRaw] = await Promise.all([
+					readFile(join(procRoot, "self", "cgroup"), "utf8"),
+					readFile(join(procRoot, "self", "mountinfo"), "utf8"),
+				]);
+				const selfPath = parseSelfCgroupPath(selfRaw);
+				const mount = parseCgroup2MountInfo(mountRaw);
+				if (selfPath === undefined || mount === undefined) return undefined;
+				const relativeSelf = relativeToMount(mount.root, selfPath);
+				if (relativeSelf === undefined) return undefined;
+				mountPoint ??= mount.mountPoint;
+				relativePath ??= relativeSelf;
+			} catch {
+				return undefined;
+			}
+		}
+		const resolvedMount = resolve(mountPoint);
+		const basePath = resolve(resolvedMount, `.${relativePath.startsWith("/") ? relativePath : `/${relativePath}`}`);
+		if (!validCgroupPathWithin(resolvedMount, basePath) && basePath !== resolvedMount) return undefined;
+		// The delegated directory must itself be a real cgroup v2 directory.
+		try {
+			const stat = await lstat(basePath);
+			if (!stat.isDirectory() || stat.isSymbolicLink()) return undefined;
+		} catch {
+			return undefined;
+		}
+		return new SessionCgroupManager(resolvedMount, basePath, procRoot, options);
+	}
+
+	get basePath(): string {
+		return this.#basePath;
+	}
+
+	#sessionPath(identity: string): string {
+		return join(this.#basePath, sessionCgroupName(identity));
+	}
+
+	async #verifyRecord(record: SessionCgroupRecord, requireKillWritable: boolean): Promise<boolean> {
+		if (!isAbsolute(record.path) || !validCgroupPathWithin(this.#mountPoint, record.path)) return false;
+		if (!validCgroupPathWithin(this.#basePath, record.path)) return false;
+		try {
+			const stat = await lstat(record.path);
+			if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
+			if (stat.dev !== record.dev || stat.ino !== record.ino) return false;
+			await access(join(record.path, CGROUP_PROCS), constants.R_OK | constants.W_OK);
+			await access(join(record.path, CGROUP_EVENTS), constants.R_OK);
+			if (requireKillWritable) await access(join(record.path, CGROUP_KILL), constants.W_OK);
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
+	/** Verifies that a persisted record still names the same delegated cgroup. */
+	async verify(record: SessionCgroupRecord): Promise<boolean> {
+		return await this.#verifyRecord(record, false);
+	}
+
+	async #ensureDirectory(
+		identity: string,
+		existing: SessionCgroupRecord | undefined,
+	): Promise<SessionCgroupRecord | undefined> {
+		if (existing !== undefined) {
+			if (!(await this.#verifyRecord(existing, true))) return undefined;
+			return existing;
+		}
+		const path = this.#sessionPath(identity);
+		try {
+			const stat = await lstat(path);
+			if (!stat.isDirectory() || stat.isSymbolicLink()) return undefined;
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException | undefined)?.code;
+			if (code !== "ENOENT") return undefined;
+			try {
+				await mkdir(path, { mode: 0o700 });
+			} catch (mkdirError) {
+				if ((mkdirError as NodeJS.ErrnoException | undefined)?.code !== "EEXIST") return undefined;
+			}
+		}
+		let stat: Awaited<ReturnType<typeof lstat>>;
+		try {
+			stat = await lstat(path);
+		} catch {
+			return undefined;
+		}
+		if (!stat.isDirectory() || stat.isSymbolicLink()) return undefined;
+		const record: SessionCgroupRecord = { version: 1, path, dev: stat.dev, ino: stat.ino };
+		if (!(await this.#verifyRecord(record, true))) return undefined;
+		return record;
+	}
+
+	async #readMembers(path: string): Promise<Set<number> | undefined> {
+		try {
+			const raw = await readFile(join(path, CGROUP_PROCS), "utf8");
+			const members = new Set<number>();
+			for (const line of raw.split(/\r?\n/)) {
+				const trimmed = line.trim();
+				if (trimmed.length === 0) continue;
+				if (!/^\d+$/.test(trimmed)) return undefined;
+				const pid = Number(trimmed);
+				if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
+				members.add(pid);
+			}
+			return members;
+		} catch {
+			return undefined;
+		}
+	}
+
+	async isMember(record: SessionCgroupRecord, pid: number): Promise<boolean> {
+		if (!(await this.verify(record))) return false;
+		const members = await this.#readMembers(record.path);
+		return members?.has(pid) === true;
+	}
+
+	async #movePid(path: string, pid: number): Promise<"moved" | "gone" | "error"> {
+		try {
+			await writeFile(join(path, CGROUP_PROCS), `${pid}\n`, "utf8");
+			return "moved";
+		} catch {
+			const stat = await readProcStat(this.#procRoot, pid).catch(() => undefined);
+			return stat === undefined ? "gone" : "error";
+		}
+	}
+
+	/**
+	 * Establishes the session's cgroup and migrates the host plus every
+	 * currently attributable descendant into it. Returns undefined when the
+	 * kernel boundary cannot be created, verified, or populated completely;
+	 * callers must not record containment in that case.
+	 */
+	async contain(input: {
+		readonly identity: string;
+		readonly hostPid: number;
+		readonly existing?: SessionCgroupRecord;
+		readonly scope?: SessionCgroupScope;
+	}): Promise<SessionCgroupRecord | undefined> {
+		try {
+			const { hostPid } = input;
+			if (!Number.isSafeInteger(hostPid) || hostPid <= 1 || hostPid === process.pid) return undefined;
+			const hostStat = await readProcStat(this.#procRoot, hostPid);
+			if (hostStat === undefined || hostStat.state.startsWith("Z")) return undefined;
+			const record = await this.#ensureDirectory(input.identity, input.existing);
+			if (record === undefined) return undefined;
+			const initialMembers = await this.#readMembers(record.path);
+			if (initialMembers === undefined) return undefined;
+			// A host already inside its verified boundary keeps every future child
+			// inside by inheritance; no rewrite is needed on an idempotent rebind.
+			if (input.existing !== undefined && initialMembers.has(hostPid)) return record;
+			const movedHost = await this.#movePid(record.path, hostPid);
+			if (movedHost !== "moved") return undefined;
+			for (let pass = 0; pass < this.#maxMigrationPasses; pass++) {
+				const table = await readProcessTable(this.#procRoot);
+				if (table === undefined) return undefined;
+				const members = await this.#readMembers(record.path);
+				if (members === undefined) return undefined;
+				const candidates = new Set<number>();
+				for (const pid of descendantPids(table.children, hostPid)) candidates.add(pid);
+				if (input.scope !== undefined) {
+					const scoped = await scopeMatchingPids(this.#procRoot, table.stats, input.scope);
+					if (scoped === undefined) return undefined;
+					for (const pid of scoped) candidates.add(pid);
+				}
+				candidates.delete(process.pid);
+				const remaining = [...candidates].filter((pid) => {
+					if (members.has(pid)) return false;
+					const stat = table.stats.get(pid);
+					return stat !== undefined && !stat.state.startsWith("Z");
+				});
+				if (remaining.length === 0) {
+					if (!(await this.verify(record))) return undefined;
+					return record;
+				}
+				let progressed = false;
+				for (const pid of remaining) {
+					const outcome = await this.#movePid(record.path, pid);
+					if (outcome === "moved") progressed = true;
+					if (outcome === "error") return undefined;
+				}
+				if (!progressed) {
+					// Candidates vanished between the snapshot and the move; retry the
+					// snapshot once, but fail closed if no progress can be made.
+					const after = await readProcessTable(this.#procRoot);
+					if (after === undefined) return undefined;
+					const stillPresent = remaining.some((pid) => {
+						const stat = after.stats.get(pid);
+						return stat !== undefined && !stat.state.startsWith("Z");
+					});
+					if (stillPresent) return undefined;
+				}
+			}
+			return undefined;
+		} catch {
+			return undefined;
+		}
+	}
+
+	/**
+	 * Terminates every process in the cgroup with cgroup.kill and verifies via
+	 * cgroup.events (`populated 0`) and an empty cgroup.procs that the kernel
+	 * boundary is empty. Any missing/unwritable interface fails closed.
+	 */
+	async terminateAndVerify(record: SessionCgroupRecord): Promise<boolean> {
+		if (!(await this.#verifyRecord(record, true))) return false;
+		try {
+			await writeFile(join(record.path, CGROUP_KILL), "1\n", "utf8");
+		} catch {
+			return false;
+		}
+		const deadline = this.#now() + this.#killTimeoutMs;
+		for (;;) {
+			try {
+				const [events, procs] = await Promise.all([
+					readFile(join(record.path, CGROUP_EVENTS), "utf8"),
+					this.#readMembers(record.path),
+				]);
+				if (parsePopulated(events) === 0 && procs !== undefined && procs.size === 0) {
+					return await this.verify(record);
+				}
+			} catch {
+				return false;
+			}
+			if (this.#now() >= deadline) return false;
+			await this.#sleep(Math.min(this.#killPollMs, Math.max(1, deadline - this.#now())));
+		}
+	}
+}
+
+/** Deterministic session identity input for per-session cgroup naming. */
+export function sessionCgroupIdentity(canonicalAgentDir: string, sessionId: string): string {
+	return JSON.stringify([canonicalAgentDir, sessionId]);
+}
+
+/** Stable persisted metadata key for one authority + session cgroup record. */
+export function sessionCgroupMetaKey(canonicalAgentDir: string, sessionId: string): string {
+	return `work_session_cgroup:${createHash("sha256").update(sessionCgroupIdentity(canonicalAgentDir, sessionId), "utf8").digest("hex")}`;
+}
