@@ -21,6 +21,7 @@ import {
 	adapterConfigPath,
 	BROKER_UNIT,
 	currentPlatform,
+	launchAgentBootstrapCommand,
 	launchAgentPlistPath,
 	removeStaleServices,
 	restartOrder,
@@ -682,12 +683,12 @@ function serviceBootstrapCommand(
 	label: string,
 ): readonly string[] {
 	if (platform === "linux") return ["systemctl", "--user", "start", BROKER_UNIT];
-	const target = options.uid ?? process.getuid?.() ?? 0;
-	const userHome = options.env?.HOME || homedir();
-	const agentsDir = options.launchAgentsDir ?? join(userHome, "Library", "LaunchAgents");
-	const spec = serviceSpecs().find((candidate) => candidate.label === label);
-	if (spec === undefined) throw new Error(`unknown service label: ${label}`);
-	return ["launchctl", "bootstrap", `gui/${target}`, launchAgentPlistPath(spec, agentsDir)];
+	return launchAgentBootstrapCommand({
+		label,
+		...(options.uid === undefined ? {} : { uid: options.uid }),
+		...(options.env === undefined ? {} : { env: options.env }),
+		...(options.launchAgentsDir === undefined ? {} : { launchAgentsDir: options.launchAgentsDir }),
+	});
 }
 
 interface BrokerProvisionManifestState {
