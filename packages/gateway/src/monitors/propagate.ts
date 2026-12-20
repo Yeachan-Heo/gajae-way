@@ -2059,7 +2059,11 @@ export class MonitorPropagator {
 								this.#database.monitors.eventFencedSetProcedure(tx, row.event_id, leaseId, versionsJson, now());
 						});
 					}
-					const languageTarget = monitor.reportTo ?? resolvePublicationTarget(monitor, this.#ownerTarget)?.origin;
+					// A published note is judged by its publication audience, not by an
+					// independently pinned internal reportTo conversation. Only a monitor
+					// with no external publication falls back to reportTo for language.
+					const publicationTarget = resolvePublicationTarget(monitor, this.#ownerTarget)?.origin;
+					const languageTarget = publicationTarget ?? monitor.reportTo;
 					const languageInstruction = languageTarget
 						? conversationLanguageInstruction(
 								this.#localization.resolveLocale(this.#database.inbox.latestHumanBody(originKey(languageTarget))),

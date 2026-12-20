@@ -4284,7 +4284,11 @@ async function createInboundTurnLifecycle(
 	const agentsMdSection = agentsMdChanged ? updatedAgentsMdSection(agentsMdSnapshot) : undefined;
 	const internalTriggerText = () =>
 		`${row.message_id.startsWith("agent-run/") ? userText : laneReportTriggerText(userText)}\n\n${internalLanguageLine}`;
-	let turnText = laneReport ? internalTriggerText() : userText;
+	let turnText = laneReport
+		? internalTriggerText()
+		: incomingHandoff !== undefined
+			? `${userText}\n\n${internalLanguageLine}`
+			: userText;
 	let contextMessageIds: readonly string[] = [];
 	let contextOmissionRevision = 0;
 	if (nonLoopback && input.sentContextIds !== undefined) {
@@ -4411,7 +4415,8 @@ async function createInboundTurnLifecycle(
 						: ""
 			}`,
 		);
-		turnText = `${header}${laneReport ? internalTriggerText() : `${speaker ? `${composeTurnHeader({ speaker, place, authorId: engagement?.authorId, messageId: row.message_id, engagement })}\n` : ""}${userText}`}`;
+		const triggerBody = incomingHandoff !== undefined ? `${userText}\n\n${internalLanguageLine}` : userText;
+		turnText = `${header}${laneReport ? internalTriggerText() : `${speaker ? `${composeTurnHeader({ speaker, place, authorId: engagement?.authorId, messageId: row.message_id, engagement })}\n` : ""}${triggerBody}`}`;
 	}
 	if (promptImages.length > 0) {
 		turnText += `\n\n[Current message: ${promptImages.length} native image(s) attached, resized/JPEG-compressed for model input; fine detail may be lost. Images mentioned only in earlier messages are not attached.]`;
@@ -4456,6 +4461,7 @@ async function createInboundTurnLifecycle(
 	const deliveredParts: string[] = [];
 	/** Ledger ids of every text part and reaction this turn put on the wire, in order. */
 	const deliveredIds: string[] = [];
+	const inboundThreadRoot = inboundReplyThreadRoot(row, origin);
 	// A matching legacy notice is a replay unless its receipt expired or was swept.
 	const firstTerminalId = deterministicTerminalDeliveryId(key, input.turn.triggerMessageId, 0);
 	const firstTerminalRow = runtime.delivery.get(firstTerminalId);
@@ -4969,7 +4975,6 @@ async function createInboundTurnLifecycle(
 					)
 				: spokenParts;
 		// Explicit [REPLY:…] always wins over the trigger's default thread.
-		const inboundThreadRoot = inboundReplyThreadRoot(row, origin);
 		let planned: PlannedPart[] = [];
 		for (const rawPart of parts) {
 			if (planned.length >= maxTurnParts) break;
@@ -5026,6 +5031,14 @@ async function createInboundTurnLifecycle(
 			const replyTo = replyTarget || inboundThreadRoot;
 			planned.push({ body, ...(replyTo ? { replyTo } : {}) });
 		}
+		// Destination language policy withholds the payload of any [POST:] that does
+		// not match the destination conversation. Terminal post-only/mixed answers
+		// still get a source-side notice and are never counted as satisfied.
+		const blockedPostSteps = new Set<PlannedPart>();
+		for (const step of planned) {
+			if (step.post && languageBlockedPost(step.body, step.post)) blockedPostSteps.add(step);
+		}
+		if (blockedPostSteps.size > 0) planned = planned.filter((step) => !blockedPostSteps.has(step));
 		// Language enforcement runs after routing resolution: the source locale applies only
 		// to locally delivered prose, never to a successful cross-room payload.
 		let localLanguageWithheld = false;
@@ -5056,6 +5069,10 @@ async function createInboundTurnLifecycle(
 				planned = planned.filter((step) => step.post !== undefined);
 			}
 		}
+		if (source === "terminal" && blockedPostSteps.size > 0 && !localLanguageWithheld) {
+			const notice = runtime.personaSessions.renderConversationNotice("reply.withheld.language", undefined, key);
+			planned.push({ body: notice, ...(inboundThreadRoot ? { replyTo: inboundThreadRoot } : {}) });
+		}
 		const local = planned.filter((step) => step.post === undefined);
 		const spoken = spokenReply(
 			local.map((step) => step.body),
@@ -5068,8 +5085,8 @@ async function createInboundTurnLifecycle(
 			isLegacyTerminalFallbackNotice(planned[0]?.body)
 		)
 			terminalPartOffset = 0;
-		let terminalDeliverySatisfied = true;
-		let terminalDeliveryPlanned = false;
+		let terminalDeliverySatisfied = !(source === "terminal" && blockedPostSteps.size > 0);
+		let terminalDeliveryPlanned = source === "terminal" && blockedPostSteps.size > 0;
 		for (let index = 0; index < planned.length; index++) {
 			const terminalIndex = index + terminalPartOffset;
 			// The per-turn part budget bounds MID-WORK speech only. The terminal
@@ -5078,7 +5095,6 @@ async function createInboundTurnLifecycle(
 			if (source === "interim" && deliveredParts.length >= maxTurnParts) break;
 			const step = planned[index] as PlannedPart;
 			if (step.post) {
-				if (languageBlockedPost(step.body, step.post)) continue;
 				// A post leaves this conversation, so it is sent once, from the
 				// finished answer: mid-work speech only holds it for the turn's end.
 				const postKey = `${step.post.key}\n${step.body}`;
@@ -5205,7 +5221,23 @@ async function createInboundTurnLifecycle(
 		for (const line of wakeOutput.wakes) wake(line);
 		for (const [postKey, held] of heldPosts) {
 			if (terminalPosts.has(postKey)) continue;
-			if (languageBlockedPost(held.body, held.post)) continue;
+			if (languageBlockedPost(held.body, held.post)) {
+				const notice = runtime.personaSessions.renderConversationNotice("reply.withheld.language", undefined, key);
+				if (!deliveredParts.includes(notice)) {
+					const noticeId = `gw-lw-${createHash("sha256")
+						.update(JSON.stringify([key, input.turn.triggerMessageId, "post-language-withheld"]))
+						.digest("hex")
+						.slice(0, 32)}`;
+					const payload = runtime.delivery.prepare(turnId, origin, notice, inboundThreadRoot, noticeId, true, key);
+					if (payload) {
+						deliveredParts.push(notice);
+						deliveredIds.push(payload.deliveryId as string);
+						assistantDeliveryStarted = true;
+						broadcastDelivery(runtime, payload);
+					}
+				}
+				return false;
+			}
 			postElsewhere(
 				held.body,
 				held.post,

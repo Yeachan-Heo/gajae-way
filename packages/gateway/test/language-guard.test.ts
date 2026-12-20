@@ -85,3 +85,36 @@ test("kana guard does not count katakana middle-dot punctuation as kana", () => 
 	expect(kanaStats("네・네・네").kanaCount).toBe(0);
 	expect(checkKanaGuard("네・네・네", "ko")).toBeUndefined();
 });
+
+test("language guard falls back to exempted content when the whole answer is quoted or fenced", () => {
+	expect(checkKanaGuard("「修正内容と判定結果の独立確認も始めました。」", "ko")).toBeDefined();
+	expect(checkKanaGuard("```\n修正内容と判定結果の独立確認も始めました。\n```", "ko")).toBeDefined();
+	expect(checkKanaGuard("> 修正内容と判定結果の独立確認も始めました。", "ko")).toBeDefined();
+	expect(checkKanaGuard('"This is an entirely quoted English answer."', "ko")).toBeDefined();
+});
+
+test("language guard blocks English and Chinese prose in a Korean conversation", () => {
+	const english = checkKanaGuard("Here is the summary of the deployment result.", "ko");
+	expect(english?.blocked).toBe(true);
+	expect(english?.code).toBe("non_korean_in_korean_conversation");
+	const chinese = checkKanaGuard("这是部署结果的总结。", "ko");
+	expect(chinese?.blocked).toBe(true);
+	expect(chinese?.code).toBe("non_korean_in_korean_conversation");
+});
+
+test("language guard keeps quotes, quotes of translations and code exempt with Korean prose", () => {
+	const text = [
+		'수정 내용을 정리했습니다. 원문은 "This is quoted English." 입니다.',
+		"번역하면 다음 문장입니다: 「修正内容と判定結果の独立確認」",
+		"```ts",
+		'const message = "こんにちは世界";',
+		"```",
+	].join("\n");
+	expect(checkKanaGuard(text, "ko")).toBeUndefined();
+	expect(checkKanaGuard("```ts\nconst value = 1;\n```", "ko")).toBeUndefined();
+	expect(checkKanaGuard("`const value = 1;`", "ko")).toBeUndefined();
+});
+
+test("language guard falls back to English in fenced code when no Korean prose surrounds it", () => {
+	expect(checkKanaGuard("```\nThis is an entirely fenced English answer.\n```", "ko")).toBeDefined();
+});

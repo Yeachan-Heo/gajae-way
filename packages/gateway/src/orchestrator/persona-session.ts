@@ -2623,10 +2623,13 @@ export class PersonaSessionManager {
 		originKey = trigger?.origin_key,
 	): string {
 		try {
-			// A report or bot prompt can be in a different language from the conversation.
+			// A report, relayed handoff/wake/watch prompt, or bot prompt can be in a
+			// different language from the conversation's human speakers.
+			const engagement = trigger?.engagement_json
+				? (JSON.parse(trigger.engagement_json) as { readonly authorIsBot?: boolean; readonly handoff?: unknown })
+				: undefined;
 			const humanTrigger =
-				trigger?.source === "platform" &&
-				(!trigger.engagement_json || !JSON.parse(trigger.engagement_json)?.authorIsBot);
+				trigger?.source === "platform" && engagement?.authorIsBot !== true && engagement?.handoff === undefined;
 			const lastHumanMessage = humanTrigger
 				? trigger.body
 				: originKey && this.database.inbox.latestHumanBody(originKey);

@@ -561,6 +561,26 @@ test("a wake delivers an internal information-only turn to the target; the sourc
 	expect(JSON.stringify(wakeAudit)).not.toContain("relay stall fixed in chan-a");
 });
 
+test("internal wake turns carry the conversation language directive without replacing the human language", async () => {
+	const { client, database, turns } = await gateway({
+		[KEY_A]: () => "Fixed the relay here.\n[WAKE:gajae-way-dev] relay stall fixed in chan-a, no action needed",
+		[KEY_B]: () => "[SILENT]",
+	});
+	say(client, B, "ko-human", "한국어로 답해 주세요.");
+	await settle();
+	expect(database.inbox.latestHumanBody(KEY_B)).toBe("한국어로 답해 주세요.");
+	say(client, A, "m1", "relay status?");
+	await settle();
+	for (let attempt = 0; attempt < 200; attempt++) {
+		if (turns.some((turn) => turn.originKey === KEY_B && turn.text.includes("INTERNAL WAKE"))) break;
+		await Bun.sleep(5);
+	}
+	const woken = turns.find((turn) => turn.originKey === KEY_B && turn.text.includes("INTERNAL WAKE"))?.text ?? "";
+	expect(woken).toContain("INTERNAL WAKE - information only");
+	expect(woken).toContain("Conversation language: Korean (ko)");
+	expect(database.inbox.latestHumanBody(KEY_B)).toBe("한국어로 답해 주세요.");
+});
+
 test("a wake that would exceed the hop limit is refused and reported in the source", async () => {
 	const D = { platform: "discord", kind: "channel", conversationId: "chan-d" } as const;
 	const { client, turns } = await gateway({

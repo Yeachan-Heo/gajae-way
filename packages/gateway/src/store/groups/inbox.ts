@@ -917,6 +917,7 @@ export class InboxGroup {
 				`SELECT body FROM inbound_messages
 				WHERE origin_key = ? AND source = 'platform'
 					AND COALESCE(json_extract(engagement_json, '$.authorIsBot'), 0) <> 1
+					AND json_extract(engagement_json, '$.handoff') IS NULL
 					AND ${REPLAYABLE_INBOUND}
 				ORDER BY received_at DESC, rowid DESC LIMIT 1`,
 			)

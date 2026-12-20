@@ -154,6 +154,64 @@ test("monitor authoring prompt carries the report conversation language", async 
 	}
 });
 
+test("monitor authoring prompt follows the publication audience language over a differently pinned reportTo", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-publication-language-"));
+	try {
+		const database = await Store.open(join(directory, "gateway.db"));
+		const registry = new MonitorRegistry(database);
+		const reportRoom = { platform: "discord", kind: "channel", conversationId: "en-report-room" } as const;
+		const publicationRoom = { platform: "discord", kind: "channel", conversationId: "ko-publication-room" } as const;
+		database.transaction((tx) => {
+			database.inbox.enqueue(tx, {
+				messageId: "en-human",
+				originKey: originKey(reportRoom),
+				originRefJson: JSON.stringify(reportRoom),
+				body: "Please report the result here in English.",
+			});
+			database.inbox.enqueue(tx, {
+				messageId: "ko-human",
+				originKey: originKey(publicationRoom),
+				originRefJson: JSON.stringify(publicationRoom),
+				body: "한국어로 결과를 보고해 주세요.",
+			});
+		});
+		const monitor = registry.add({
+			name: "publication-language-watch",
+			trigger: { kind: "cron", schedule: "*/5 * * * *" },
+			eventTypes: ["deploy.blocked"],
+			reportTo: reportRoom,
+			publication: { kind: "target", target: { origin: publicationRoom } },
+		});
+		const prompts: string[] = [];
+		const sessionPort = new ScriptedSessionPort({
+			onSend: (input, scripted) => {
+				prompts.push(input.text);
+				const match = input.text.match(/\[.*\]$/s);
+				if (!match) throw new Error("monitor prompt has no event array");
+				const events = JSON.parse(match[0]) as Array<{ eventId: string }>;
+				scripted.complete(input.opRef, JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "보고 완료" }))));
+			},
+		});
+		const pipeline = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort,
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+		});
+		pipeline.submit(monitor.monitorId, "deploy.blocked", {});
+		await Bun.sleep(250);
+		expect(prompts).toHaveLength(1);
+		expect(prompts[0]).toContain("Conversation language: Korean (ko)");
+		expect(prompts[0]).not.toContain("Conversation language: English (en)");
+		await pipeline.drain();
+		database.close();
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 test("a monitor's instruction reaches the authoring prompt and survives a store round-trip", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-instruction-"));
 	try {

@@ -4,17 +4,24 @@ import type { SupportedLocale } from "./localization";
 export const KANA_RATIO_THRESHOLD = 0.1;
 /** A couple of stray kana characters are quoted/annotated prose, not an answer language switch. */
 export const MIN_KANA_COUNT = 2;
+/** Non-Korean prose below this Hangul share of replies in a Korean conversation is a language violation. */
+export const HANGUL_RATIO_THRESHOLD = 0.2;
+/** Isolated Latin/Han tokens and identifiers are not a reply language switch. */
+export const MIN_NON_KOREAN_COUNT = 2;
 /** One in-turn rewrite request before withholding the violating reply with a visible notice. */
 export const MAX_LANGUAGE_REWRITE_ATTEMPTS = 1;
 
-export interface KanaGuardViolation {
+export interface LanguageGuardViolation {
 	readonly blocked: true;
-	readonly code: "kana_in_korean_conversation";
+	readonly code: "kana_in_korean_conversation" | "non_korean_in_korean_conversation";
 	readonly reason: string;
 	readonly kanaCount: number;
 	readonly letterCount: number;
 	readonly kanaRatio: number;
 }
+
+/** Backward-compatible name for the expanded Korean-conversation language guard violation. */
+export type KanaGuardViolation = LanguageGuardViolation;
 
 function isKana(codePoint: number): boolean {
 	return (
@@ -24,16 +31,40 @@ function isKana(codePoint: number): boolean {
 	);
 }
 
+function isHangul(codePoint: number): boolean {
+	return (
+		(codePoint >= 0x1100 && codePoint <= 0x11ff) ||
+		(codePoint >= 0x3130 && codePoint <= 0x318f) ||
+		(codePoint >= 0xac00 && codePoint <= 0xd7a3) ||
+		(codePoint >= 0xa960 && codePoint <= 0xa97f) ||
+		(codePoint >= 0xd7b0 && codePoint <= 0xd7ff)
+	);
+}
+
+function isHan(codePoint: number): boolean {
+	return (
+		(codePoint >= 0x3400 && codePoint <= 0x4dbf) ||
+		(codePoint >= 0x4e00 && codePoint <= 0x9fff) ||
+		(codePoint >= 0xf900 && codePoint <= 0xfaff) ||
+		(codePoint >= 0x20000 && codePoint <= 0x2ebef) ||
+		(codePoint >= 0x2f800 && codePoint <= 0x2fa1f) ||
+		(codePoint >= 0x30000 && codePoint <= 0x3134f)
+	);
+}
+
 /**
- * Removes code and quoted spans so quoted Japanese, Hanja names, or code samples
- * do not count as the reply's own language. Hanja are CJK ideographs, not kana,
- * and remain prose (they affect the denominator without raising the kana count).
+ * Removes code, quoted spans and URLs so quoted Japanese, Hanja names, or code
+ * samples do not count as the reply's own language. Hanja are CJK ideographs,
+ * not kana, and remain prose (they affect the denominator without raising the
+ * kana count).
  */
 export function stripNonProse(text: string): string {
-	return text
+	return stripProtocolTokens(text)
 		.replace(/```[\s\S]*?```/g, " ")
 		.replace(/~~~[\s\S]*?~~~/g, " ")
 		.replace(/`[^`\n]*`/g, " ")
+		.replace(/https?:\/\/\S+/gi, " ")
+		.replace(/<[#@!&][^>\n]+>/g, " ")
 		.replace(/^[ \t]*>>>[\s\S]*$/m, " ")
 		.replace(/^[ \t]*>.*$/gm, " ")
 		.replace(/"[^"\n]*"/g, " ")
@@ -46,23 +77,81 @@ export function stripNonProse(text: string): string {
 		.replace(/(^|[^\p{L}\p{N}])'[^'\n]*'(?=$|[^\p{L}\p{N}])/gu, "$1 ");
 }
 
+function stripProtocolTokens(text: string): string {
+	return text.replace(/\[(?:SILENT|SHUTUP|BREAK|REACT:[^\]\n]+|REPLY:[^\]\s]+)\]/g, " ");
+}
+
+function hasProseLetters(text: string): boolean {
+	for (const char of text) if (/\p{L}/u.test(char)) return true;
+	return false;
+}
+
+/**
+ * The reply text whose own script determines its language. When the whole answer
+ * is exempted content (quotes, fenced/inline code, block quotes), fall back to
+ * that raw content so a fully quoted Japanese/English/Chinese answer cannot
+ * bypass the guard; surrounding Korean prose still retains the exemptions.
+ */
+function effectiveProse(text: string): { readonly text: string; readonly exemptOnly: boolean } {
+	const stripped = stripNonProse(text);
+	if (hasProseLetters(stripped)) return { text: stripped, exemptOnly: false };
+	return { text: stripProtocolTokens(text), exemptOnly: true };
+}
+
+function looksLikeCodeOnly(text: string): boolean {
+	const withoutCode = stripProtocolTokens(text)
+		.replace(/```[\s\S]*?```/g, " ")
+		.replace(/~~~[\s\S]*?~~~/g, " ")
+		.replace(/`[^`\n]*`/g, " ");
+	if (hasProseLetters(withoutCode)) return false;
+	const code = stripProtocolTokens(text)
+		.replace(/```[^\n]*/g, " ")
+		.replace(/~~~/g, " ")
+		.replace(/`/g, " ");
+	return /[{}();=<>[\]]|::|=>|\.\w+\(/.test(code);
+}
+
+function scriptStats(text: string): {
+	readonly kanaCount: number;
+	readonly hangulCount: number;
+	readonly hanCount: number;
+	readonly letterCount: number;
+	readonly kanaRatio: number;
+} {
+	let kanaCount = 0;
+	let hangulCount = 0;
+	let hanCount = 0;
+	let letterCount = 0;
+	for (const char of text) {
+		const codePoint = char.codePointAt(0);
+		if (codePoint === undefined) continue;
+		if (!/\p{L}/u.test(char)) continue;
+		letterCount++;
+		if (isKana(codePoint)) kanaCount++;
+		else if (isHangul(codePoint)) hangulCount++;
+		else if (isHan(codePoint)) hanCount++;
+	}
+	return {
+		kanaCount,
+		hangulCount,
+		hanCount,
+		letterCount,
+		kanaRatio: letterCount > 0 ? kanaCount / letterCount : 0,
+	};
+}
+
 /** Kana share among prose letters; code blocks, block quotes and quoted spans are excluded. */
 export function kanaStats(text: string): {
 	readonly kanaCount: number;
 	readonly letterCount: number;
 	readonly kanaRatio: number;
 } {
-	const prose = stripNonProse(text);
-	let kanaCount = 0;
-	let letterCount = 0;
-	for (const char of prose) {
-		const codePoint = char.codePointAt(0);
-		if (codePoint === undefined) continue;
-		if (!/\p{L}/u.test(char)) continue;
-		letterCount++;
-		if (isKana(codePoint)) kanaCount++;
-	}
-	return { kanaCount, letterCount, kanaRatio: letterCount > 0 ? kanaCount / letterCount : 0 };
+	const stats = scriptStats(effectiveProse(text).text);
+	return {
+		kanaCount: stats.kanaCount,
+		letterCount: stats.letterCount,
+		kanaRatio: stats.kanaRatio,
+	};
 }
 
 /** Kana ratio over prose letters (0 when there are no prose letters). */
@@ -70,26 +159,46 @@ export function getKanaRatio(text: string): number {
 	return kanaStats(text).kanaRatio;
 }
 
-/** Returns the violation when a Korean conversation reply contains too much Japanese kana. */
+/** Returns the violation when a Korean conversation reply is not written in Korean. */
 export function checkKanaGuard(
 	text: string,
 	conversationLanguage: SupportedLocale | undefined,
-): KanaGuardViolation | undefined {
+): LanguageGuardViolation | undefined {
 	if (conversationLanguage !== "ko") return undefined;
-	const stats = kanaStats(text);
-	if (stats.kanaCount < MIN_KANA_COUNT || stats.kanaRatio <= KANA_RATIO_THRESHOLD) return undefined;
-	return {
-		blocked: true,
-		code: "kana_in_korean_conversation",
-		reason: `reply contains Japanese kana (${stats.kanaCount}/${stats.letterCount} letters, ${(stats.kanaRatio * 100).toFixed(1)}%) in a Korean conversation`,
-		...stats,
-	};
+	const { text: prose, exemptOnly } = effectiveProse(text);
+	const stats = scriptStats(prose);
+	if (stats.kanaCount >= MIN_KANA_COUNT && stats.kanaRatio > KANA_RATIO_THRESHOLD) {
+		return {
+			blocked: true,
+			code: "kana_in_korean_conversation",
+			reason: `reply contains Japanese kana (${stats.kanaCount}/${stats.letterCount} letters, ${(stats.kanaRatio * 100).toFixed(1)}%) in a Korean conversation`,
+			kanaCount: stats.kanaCount,
+			letterCount: stats.letterCount,
+			kanaRatio: stats.kanaRatio,
+		};
+	}
+	// A code-only answer with code syntax and no East Asian script is executable
+	// content, not an English prose reply.
+	if (exemptOnly && looksLikeCodeOnly(text) && stats.hanCount === 0) return undefined;
+	const nonKoreanCount = stats.letterCount - stats.hangulCount;
+	const hangulRatio = stats.letterCount > 0 ? stats.hangulCount / stats.letterCount : 1;
+	if (nonKoreanCount >= MIN_NON_KOREAN_COUNT && hangulRatio <= HANGUL_RATIO_THRESHOLD) {
+		return {
+			blocked: true,
+			code: "non_korean_in_korean_conversation",
+			reason: `reply is not Korean (${stats.hangulCount}/${stats.letterCount} letters are Hangul) in a Korean conversation`,
+			kanaCount: stats.kanaCount,
+			letterCount: stats.letterCount,
+			kanaRatio: stats.kanaRatio,
+		};
+	}
+	return undefined;
 }
 
 /** Explicit conversation-language directive for internal, lane-report and monitor prompts. */
 export function conversationLanguageInstruction(locale: SupportedLocale): string {
 	if (locale === "ko") {
-		return "Conversation language: Korean (ko). Write every reply to this conversation in Korean, including replies to internal reports and monitor results. Do not answer in Japanese or any other language.";
+		return "Conversation language: Korean (ko). Write every reply to this conversation in Korean, including replies to internal reports and monitor results. Do not answer in Japanese, Chinese, English, or any other language.";
 	}
 	return "Conversation language: English (en). Write every reply to this conversation in English, including replies to internal reports and monitor results.";
 }
@@ -99,7 +208,7 @@ export const buildLanguageInstruction = conversationLanguageInstruction;
 /** Prompt directive for the single in-turn rewrite after the pre-send guard holds a reply. */
 export function languageRewritePrompt(locale: SupportedLocale): string {
 	if (locale === "ko") {
-		return "Language guard: Your previous reply was withheld because this conversation is Korean and the reply contained Japanese kana. Rewrite that reply now in Korean only. Do not redo completed work, do not repeat tool calls, and return only the corrected reply text.";
+		return "Language guard: Your previous reply was withheld because this conversation is Korean and the reply was not written in Korean. Rewrite that reply now in Korean only. Do not redo completed work, do not repeat tool calls, and return only the corrected reply text.";
 	}
 	return "Language guard: Your previous reply was withheld because it did not match the conversation language. Rewrite that reply now in English only. Do not redo completed work, do not repeat tool calls, and return only the corrected reply text.";
 }

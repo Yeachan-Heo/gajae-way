@@ -450,6 +450,93 @@ test("Korean reply with a Japanese post to a Korean destination is withheld by d
 	).toBe(false);
 });
 
+test("a language-blocked terminal post is withheld with a localized source notice", async () => {
+	const origin: OriginRef = { platform: "discord", kind: "channel", conversationId: "ko-post-only-source" };
+	const target: OriginRef = { platform: "discord", kind: "channel", conversationId: "ko-post-only-target" };
+	const f = await fixture({
+		ownerTarget: origin,
+		channels: {
+			"ko-post-only-source": { engagement: "open" as const, audience: "all" as const },
+			"ko-post-only-target": { engagement: "open" as const, audience: "all" as const },
+		},
+	});
+	f.database.transaction((tx) =>
+		f.database.inbox.enqueue(tx, {
+			messageId: "ko-post-only-target-human",
+			originKey: originKey(target),
+			originRefJson: JSON.stringify(target),
+			body: "한국어로 부탁해요.",
+		}),
+	);
+	const persona = await startPersonaTurn(f, origin, "ko-post-only-human", "한국어로 보고해 주세요.");
+	f.port.complete(persona.opRef, "[POST:ko-post-only-target] 修正内容と判定結果の独立確認も始めました。 [POSTDONE]");
+	await eventually(
+		() => chatMessages(f),
+		(messages) =>
+			messages.some(
+				(message) =>
+					message.payload.origin.conversationId === "ko-post-only-source" &&
+					message.payload.text.includes("[언어 가드]"),
+			),
+		"source-side language withheld notice",
+	);
+	await Bun.sleep(50);
+	expect(
+		chatMessages(f).some(
+			(message) =>
+				message.payload.origin.conversationId === "ko-post-only-target" && message.payload.text.includes("修正内容"),
+		),
+	).toBe(false);
+	expect(f.database.outbox.rows().some((row) => row.origin_key === originKey(target))).toBe(false);
+});
+
+test("a mixed terminal reply keeps its Korean local part and reports the blocked post", async () => {
+	const origin: OriginRef = { platform: "discord", kind: "channel", conversationId: "ko-post-mixed-source" };
+	const target: OriginRef = { platform: "discord", kind: "channel", conversationId: "ko-post-mixed-target" };
+	const f = await fixture({
+		ownerTarget: origin,
+		channels: {
+			"ko-post-mixed-source": { engagement: "open" as const, audience: "all" as const },
+			"ko-post-mixed-target": { engagement: "open" as const, audience: "all" as const },
+		},
+	});
+	f.database.transaction((tx) =>
+		f.database.inbox.enqueue(tx, {
+			messageId: "ko-post-mixed-target-human",
+			originKey: originKey(target),
+			originRefJson: JSON.stringify(target),
+			body: "한국어로 부탁해요.",
+		}),
+	);
+	const persona = await startPersonaTurn(f, origin, "ko-post-mixed-human", "한국어로 보고해 주세요.");
+	f.port.complete(
+		persona.opRef,
+		"한국어로 정리했습니다.\n\n[POST:ko-post-mixed-target] 修正内容と判定結果の独立確認も始めました。 [POSTDONE]",
+	);
+	await eventually(
+		() => chatMessages(f),
+		(messages) =>
+			messages.some(
+				(message) =>
+					message.payload.origin.conversationId === "ko-post-mixed-source" &&
+					message.payload.text.includes("[언어 가드]"),
+			),
+		"mixed source-side language withheld notice",
+	);
+	expect(
+		chatMessages(f)
+			.filter((message) => message.payload.origin.conversationId === "ko-post-mixed-source")
+			.map((message) => message.payload.text),
+	).toEqual(["한국어로 정리했습니다.", expect.stringContaining("[언어 가드]")]);
+	await Bun.sleep(50);
+	expect(
+		chatMessages(f).some(
+			(message) =>
+				message.payload.origin.conversationId === "ko-post-mixed-target" && message.payload.text.includes("修正内容"),
+		),
+	).toBe(false);
+});
+
 test("withholding a local reply keeps its valid handoff", async () => {
 	const origin: OriginRef = { platform: "discord", kind: "channel", conversationId: "ko-withhold-source" };
 	const f = await fixture({
