@@ -71,9 +71,9 @@ const THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhi
 type RequestObservation = <T>(work: () => Promise<T>, mode?: "dispatch") => Promise<T>;
 const observeWithoutDeadline: RequestObservation = (work) => work();
 
-class PromptSubmissionDeadlineExpiredError extends GjcCliError {
-	constructor() {
-		super("gjc sdk turn.prompt submission deadline expired", 0, "", {
+export class PromptSubmissionDeadlineExpiredError extends GjcCliError {
+	constructor(runtime = "gjc sdk") {
+		super(`${runtime} turn.prompt submission deadline expired`, 0, "", {
 			code: "submission_deadline_expired",
 			refused: true,
 		});

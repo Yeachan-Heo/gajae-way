@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { homeLayout } from "@gajae-gateway/home";
 import { GjcCliError } from "@gajae-gateway/subsession";
 import { AgyClient } from "../src/orchestrator/agy-client";
 import { AgySessionPort } from "../src/orchestrator/agy-session-port";
@@ -201,6 +202,98 @@ function simpleProc(exitCode: number, stdoutText: string) {
 		exited: Promise.resolve(exitCode),
 		kill() {},
 	};
+}
+
+function makeSilentAgySpawn() {
+	const invocations: FakeTurnInvocation[] = [];
+	const releases: Array<(reply?: string) => void> = [];
+	let nextConv = 1;
+	const encoder = new TextEncoder();
+	const spawn = ((cmd: readonly string[], opts?: { cwd?: string }) => {
+		if (cmd[1] === "--version") return simpleProc(0, "1.6.1\n");
+		if (cmd[1] === "server" && cmd[2] === "status") return simpleProc(0, "Status: running\nPID: 7777\n");
+		const convFlagIdx = cmd.indexOf("--conversation");
+		const existingConv = convFlagIdx >= 0 ? cmd[convFlagIdx + 1] : undefined;
+		const convId = existingConv ?? `agy-conv-${nextConv++}`;
+		const record: FakeTurnInvocation = { cmd, stdinLines: [], cwd: opts?.cwd ?? "" };
+		invocations.push(record);
+		let stdoutCtrl!: ReadableStreamDefaultController<Uint8Array>;
+		const stdout = new ReadableStream<Uint8Array>({
+			start(controller) {
+				stdoutCtrl = controller;
+			},
+		});
+		const stderr = new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.close();
+			},
+		});
+		let resolveExit!: (code: number) => void;
+		const exited = new Promise<number>((res) => {
+			resolveExit = res;
+		});
+		let finished = false;
+		const emit = (obj: unknown) => {
+			if (!finished) stdoutCtrl.enqueue(encoder.encode(`${JSON.stringify(obj)}\n`));
+		};
+		const release = (reply = "released") => {
+			if (finished) return;
+			emit({ event: "init", conversation_id: convId, init: { model: "gemini-4-neon-low", cwd: opts?.cwd ?? "/" } });
+			emit({
+				event: "step_update",
+				step_update: { conversation_id: convId, step_index: 0, state: "DONE", step_type: "user_input" },
+			});
+			emit({
+				event: "step_update",
+				step_update: {
+					conversation_id: convId,
+					step_index: 1,
+					state: "DONE",
+					step_type: "agent_response",
+					text_delta: reply,
+				},
+			});
+			emit({
+				event: "result",
+				result: {
+					conversation_id: convId,
+					status: "SUCCESS",
+					response: reply,
+					duration_seconds: 0.1,
+					num_turns: 1,
+					usage: { input_tokens: 100, output_tokens: 10, total_tokens: 110 },
+				},
+			});
+			finished = true;
+			try {
+				stdoutCtrl.close();
+			} catch {}
+			resolveExit(0);
+		};
+		releases.push(release);
+		return {
+			pid: 9000 + invocations.length,
+			stdout,
+			stderr,
+			stdin: {
+				write(chunk: string | Uint8Array) {
+					record.stdinLines.push(typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk));
+				},
+				async flush() {},
+				async end() {},
+			},
+			exited,
+			kill() {
+				if (finished) return;
+				finished = true;
+				try {
+					stdoutCtrl.close();
+				} catch {}
+				resolveExit(143);
+			},
+		};
+	}) as unknown as SpawnFn;
+	return { spawn, invocations, releases };
 }
 
 describe("AgySessionPort", () => {
@@ -913,6 +1006,254 @@ describe("AgySessionPort", () => {
 			await client.stop();
 		} finally {
 			store.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("rejects an already-expired submission deadline before acceptance", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-deadline-idle-"));
+		const workspace = join(home, "workspace");
+		const clock = { now: 1_000 };
+		const fake = makeSilentAgySpawn();
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+			spawn: fake.spawn,
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store = await Store.open(join(home, "gateway.db"), { authority });
+		try {
+			const port = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+				now: () => clock.now,
+			});
+			const binding = await port.bind({ originKey: "slack/dm/EXPIRED", epoch: 1, repo: workspace });
+			let beforeWrite = 0;
+			const error = await port
+				.send({
+					sessionId: binding.sessionId,
+					repo: workspace,
+					text: "too late",
+					opRef: "gw-expired-idle",
+					sendDeadlineAtMs: 1_000,
+					beforeWrite: () => {
+						beforeWrite++;
+					},
+				})
+				.catch((caught: unknown) => caught);
+			expect(error).toBeInstanceOf(GjcCliError);
+			expect((error as GjcCliError).details).toMatchObject({ code: "submission_deadline_expired", refused: true });
+			expect((error as Error).message).toMatch(/deadline/);
+			expect(beforeWrite).toBe(0);
+			expect(fake.invocations).toHaveLength(0);
+			const status = await port.status({ sessionId: binding.sessionId, repo: workspace, opRef: "gw-expired-idle" });
+			expect(status.status.status).toBe("unknown");
+			await client.stop();
+		} finally {
+			store.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("rechecks the submission deadline after asynchronous image staging", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-deadline-stage-"));
+		const workspace = join(home, "workspace");
+		const clock = { now: 1_000 };
+		const fake = makeSilentAgySpawn();
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+			spawn: fake.spawn,
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store = await Store.open(join(home, "gateway.db"), { authority });
+		try {
+			const port = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+				now: () => clock.now,
+			});
+			const binding = await port.bind({ originKey: "slack/dm/STAGE", epoch: 1, repo: workspace });
+			let beforeWrite = 0;
+			queueMicrotask(() => {
+				clock.now = 2_000;
+			});
+			const error = await port
+				.send({
+					sessionId: binding.sessionId,
+					repo: workspace,
+					text: "stage image",
+					opRef: "gw-expired-stage",
+					images: [{ mimeType: "image/jpeg", data: Buffer.from("fake-jpg").toString("base64") }],
+					sendDeadlineAtMs: 1_500,
+					beforeWrite: () => {
+						beforeWrite++;
+					},
+				})
+				.catch((caught: unknown) => caught);
+			expect(error).toBeInstanceOf(GjcCliError);
+			expect((error as GjcCliError).details).toMatchObject({ code: "submission_deadline_expired", refused: true });
+			expect(beforeWrite).toBe(0);
+			expect(fake.invocations).toHaveLength(0);
+			expect(existsSync(join(homeLayout(home).agyTempDir, "gw-expired-stage"))).toBe(false);
+			const status = await port.status({ sessionId: binding.sessionId, repo: workspace, opRef: "gw-expired-stage" });
+			expect(status.status.status).toBe("unknown");
+			await client.stop();
+		} finally {
+			store.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("rechecks the submission deadline after waiting for an active turn to become idle", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-deadline-wait-"));
+		const workspace = join(home, "workspace");
+		const clock = { now: 1_000 };
+		const fake = makeSilentAgySpawn();
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+			spawn: fake.spawn,
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store = await Store.open(join(home, "gateway.db"), { authority });
+		let bindingId = "";
+		let port!: AgySessionPort;
+		try {
+			port = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+				now: () => clock.now,
+				sleep: async () => {
+					clock.now = 2_000;
+					fake.releases[0]?.("first done");
+					while (await port.turnRunning({ sessionId: bindingId, repo: workspace })) await Bun.sleep(1);
+				},
+			});
+			const binding = await port.bind({ originKey: "slack/dm/WAIT", epoch: 1, repo: workspace });
+			bindingId = binding.sessionId;
+			await port.send({ sessionId: binding.sessionId, repo: workspace, text: "first", opRef: "gw-wait-1" });
+			while (!(await port.turnRunning({ sessionId: binding.sessionId, repo: workspace }))) await Bun.sleep(1);
+			let beforeWrite = 0;
+			const error = await port
+				.send({
+					sessionId: binding.sessionId,
+					repo: workspace,
+					text: "second",
+					opRef: "gw-wait-2",
+					sendDeadlineAtMs: 1_500,
+					beforeWrite: () => {
+						beforeWrite++;
+					},
+				})
+				.catch((caught: unknown) => caught);
+			expect(error).toBeInstanceOf(GjcCliError);
+			expect((error as GjcCliError).details).toMatchObject({ code: "submission_deadline_expired", refused: true });
+			expect(beforeWrite).toBe(0);
+			expect(fake.invocations).toHaveLength(1);
+			const first = await port.status({ sessionId: binding.sessionId, repo: workspace, opRef: "gw-wait-1" });
+			expect(first.status.status).toBe("terminal_ok");
+			await client.stop();
+		} finally {
+			store.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("persists accepted operations before submission and reconciles them as failed after restart", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-restart-"));
+		const workspace = join(home, "workspace");
+		const dbPath = join(home, "gateway.db");
+		const clock = { now: 1_000 };
+		const fake = makeSilentAgySpawn();
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+			spawn: fake.spawn,
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store1 = await Store.open(dbPath, { authority });
+		let store1Closed = false;
+		let store2: Store | undefined;
+		try {
+			const port1 = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store1,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+				now: () => clock.now,
+			});
+			const binding = await port1.bind({ originKey: "slack/dm/RESTART", epoch: 1, repo: workspace });
+			const receipt = await port1.send({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "interrupted turn",
+				opRef: "gw-restart-1",
+			});
+			while (!(await port1.turnRunning({ sessionId: binding.sessionId, repo: workspace }))) await Bun.sleep(1);
+			const before = await port1.status({ sessionId: binding.sessionId, repo: workspace, opRef: "gw-restart-1" });
+			expect(before.status.status).toBe("in_flight");
+			store1.close();
+			store1Closed = true;
+
+			store2 = await Store.open(dbPath, { authority });
+			const port2 = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store2,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+				now: () => clock.now,
+			});
+			const report = await port2.status({ sessionId: binding.sessionId, repo: workspace, opRef: "gw-restart-1" });
+			expect(report.status.status).toBe("failed");
+			expect(report.status.commandId).toBe(receipt.commandId);
+			expect(report.status.turnId).toBe(receipt.turnId);
+			expect(report.status.error?.code).toBe("agy_interrupted");
+			expect(report.summaryCompleted).toBe(true);
+			const output = await port2.fetchWorkerOutput({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				opRef: "gw-restart-1",
+				notBeforeMs: receipt.acceptedAt ? Date.parse(receipt.acceptedAt) : 0,
+			});
+			expect(output).toMatchObject({ status: "unavailable", code: "output_unavailable", definitiveLoss: true });
+			const replay = await port2.send({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "interrupted turn",
+				opRef: "gw-restart-1",
+			});
+			expect(replay.commandId).toBe(receipt.commandId);
+			expect(replay.turnId).toBe(receipt.turnId);
+			expect(fake.invocations).toHaveLength(1);
+		} finally {
+			if (!store1Closed) store1.close();
+			store2?.close();
 			await rm(home, { recursive: true, force: true });
 		}
 	});

@@ -87,6 +87,36 @@ test("a linux install writes one bound systemd user unit per service", async () 
 	}
 });
 
+test("a linux agy install with the attached server keeps the broker unit without the gjc provisioning gate", async () => {
+	const { home, cleanup } = await configuredHome();
+	const binDir = join(home, "bin");
+	const written = new Map<string, string>();
+	try {
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }), "utf8");
+		await mkdir(binDir);
+		for (const spec of serviceSpecs()) await writeFile(join(binDir, spec.binary), "stub");
+		const paths = await installServices({
+			binDir,
+			platform: "linux",
+			unitDir: join(home, "units"),
+			env: { HOME: home, GAJAEWAY_HOME: home },
+			loginPathRunner: () => "/usr/bin:/bin",
+			writeFile: (path, contents) => {
+				written.set(path, contents);
+			},
+		});
+		const brokerPath = join(home, "units", BROKER_UNIT);
+		expect(paths).toContain(brokerPath);
+		expect(written.get(brokerPath)).not.toContain("ConditionPathExists=");
+		// The gateway still wants/orders the broker unit on agy installs.
+		const gateway = written.get(join(home, "units", GATEWAY_UNIT)) ?? "";
+		expect(gateway).toContain(`Wants=${BROKER_UNIT}`);
+		expect(gateway).toContain(`After=${BROKER_UNIT}`);
+	} finally {
+		await cleanup();
+	}
+});
+
 test("a darwin install still writes launch agents, not units", async () => {
 	const { home, paths, written, cleanup } = await generate("darwin");
 	try {

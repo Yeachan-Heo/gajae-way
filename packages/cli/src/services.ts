@@ -278,13 +278,21 @@ function unitPath(path: string): string {
 	return path.replaceAll("%", "%%");
 }
 
-export function renderSystemdUnit(spec: ServiceSpec, binDir: string, home: string, path: string): string {
+export function renderSystemdUnit(
+	spec: ServiceSpec,
+	binDir: string,
+	home: string,
+	path: string,
+	engine: ServiceEngineConfig["engine"] = "gjc",
+): string {
 	const execStart = [join(binDir, spec.binary), ...spec.args].join(" ");
 	const unit = [
 		"[Unit]",
 		`Description=gajaeway ${spec.id}`,
 		...(spec.id === "broker"
-			? [`ConditionPathExists=${unitPath(homeLayout(home).brokerProvisionManifest)}`]
+			? engine === "gjc"
+				? [`ConditionPathExists=${unitPath(homeLayout(home).brokerProvisionManifest)}`]
+				: []
 			: spec.id === "gateway"
 				? [`Wants=${BROKER_UNIT}`, `After=${BROKER_UNIT}`]
 				: spec.dependsOnGateway
@@ -577,7 +585,10 @@ export async function installServices(options: InstallServicesOptions): Promise<
 					path: join(targetDir, `dev.gajaeway.${spec.id}.plist`),
 					contents: renderLaunchAgent(spec, binDir, home, path),
 				}
-			: { path: join(targetDir, systemdUnitName(spec)), contents: renderSystemdUnit(spec, binDir, home, path) },
+			: {
+					path: join(targetDir, systemdUnitName(spec)),
+					contents: renderSystemdUnit(spec, binDir, home, path, engineConfig.engine),
+				},
 	);
 	const write = options.writeFile;
 	for (const definition of definitions) {

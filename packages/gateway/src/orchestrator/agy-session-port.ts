@@ -26,6 +26,7 @@ import {
 import { sanitizeDiagnostic } from "./rebind";
 import {
 	isSilentReply,
+	PromptSubmissionDeadlineExpiredError,
 	type RunningHostJob,
 	type SessionBindInput,
 	type SessionBinding,
@@ -75,6 +76,7 @@ interface AgyOperationRecord {
 	readonly turnId: string;
 	readonly acceptedAt: number;
 	readonly startedAt: number;
+	pid?: number;
 	status: "accepted" | "in_flight" | "terminal_ok" | "failed";
 	terminalAt?: number;
 	replyText?: string;
@@ -87,12 +89,14 @@ interface AgyOperationRecord {
 }
 
 interface PersistedAgyOperation {
-	readonly status: "terminal_ok" | "failed";
+	readonly status: "accepted" | "in_flight" | "terminal_ok" | "failed";
 	readonly commandId: string;
 	readonly turnId: string;
 	readonly acceptedAt: number;
 	readonly startedAt: number;
-	readonly terminalAt: number;
+	readonly repo?: string;
+	readonly pid?: number;
+	readonly terminalAt?: number;
 	readonly replyText?: string;
 	readonly stopReason?: string;
 	readonly errorCode?: string;
@@ -138,6 +142,28 @@ function agyModelMetaKey(sessionId: string): string {
 
 function agyOperationMetaKey(sessionId: string, opRef: string): string {
 	return `agy_op:${sessionId}:${opRef}`;
+}
+
+function parsePersistedAgyOperation(raw: string): PersistedAgyOperation | undefined {
+	try {
+		const value: unknown = JSON.parse(raw);
+		if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+		const record = value as Record<string, unknown>;
+		if (
+			(record.status !== "accepted" &&
+				record.status !== "in_flight" &&
+				record.status !== "terminal_ok" &&
+				record.status !== "failed") ||
+			typeof record.commandId !== "string" ||
+			typeof record.turnId !== "string" ||
+			typeof record.acceptedAt !== "number" ||
+			typeof record.startedAt !== "number"
+		)
+			return undefined;
+		return value as PersistedAgyOperation;
+	} catch {
+		return undefined;
+	}
 }
 
 function imageExtension(mediaType: string): string {
@@ -390,6 +416,7 @@ export class AgySessionPort implements SessionPort {
 		this.#sleep = options.sleep ?? ((ms) => new Promise((done) => setTimeout(done, ms)));
 		this.#onSessionPrincipalDelivered = options.onSessionPrincipalDelivered;
 		this.#database.bindings.assertAuthority(this.#authority);
+		this.#reconcileInterruptedOperations();
 	}
 
 	async bind(input: SessionBindInput): Promise<SessionBinding> {
@@ -532,6 +559,11 @@ export class AgySessionPort implements SessionPort {
 		assertValidOpRef(input.opRef);
 		const repo = resolve(input.repo || this.#workspace);
 		const owned = this.#database.bindings.assertOwnedSession(input.sessionId, repo, this.#authority);
+		const deadlineExpired = () => input.sendDeadlineAtMs !== undefined && this.#now() >= input.sendDeadlineAtMs;
+		const rejectExpired = (): void => {
+			if (deadlineExpired()) throw new PromptSubmissionDeadlineExpiredError("agy");
+		};
+		rejectExpired();
 		const opKey = `${input.sessionId}:${input.opRef}`;
 
 		const existing = this.#operations.get(opKey);
@@ -545,6 +577,17 @@ export class AgySessionPort implements SessionPort {
 				taskKey: existing.opRef,
 			};
 		}
+		const persisted = this.#readPersistedOp(input.sessionId, input.opRef);
+		if (persisted) {
+			return {
+				sessionId: input.sessionId,
+				operationRef: input.opRef,
+				commandId: persisted.commandId,
+				turnId: persisted.turnId,
+				acceptedAt: new Date(persisted.acceptedAt).toISOString(),
+				taskKey: input.opRef,
+			};
+		}
 
 		// Wait boundedly if another turn is currently running on the same session.
 		const busyDeadline = Math.min(
@@ -552,6 +595,7 @@ export class AgySessionPort implements SessionPort {
 			input.sendDeadlineAtMs ?? Number.POSITIVE_INFINITY,
 		);
 		while (this.#activeTurns.has(input.sessionId)) {
+			rejectExpired();
 			if (this.#now() >= busyDeadline) {
 				throw new GjcCliError("agy session is busy with an active turn", 1, "", {
 					code: "busy",
@@ -560,6 +604,7 @@ export class AgySessionPort implements SessionPort {
 			}
 			await this.#sleep(Math.min(BUSY_POLL_MS, Math.max(10, busyDeadline - this.#now())));
 		}
+		rejectExpired();
 
 		if (input.model !== undefined) this.#setSessionModel(input.sessionId, input.model);
 
@@ -567,8 +612,15 @@ export class AgySessionPort implements SessionPort {
 		const staged = await this.#stageImages(input.opRef, input.images);
 		const promptText = composeAgyPrompt(input, staged.paths);
 
-		// Durable pre-write fence required by PersonaSessionManager & MonitorPropagator.
-		input.beforeWrite?.();
+		try {
+			// Recheck after asynchronous staging, immediately before the acceptance/write fence.
+			rejectExpired();
+			// Durable pre-write fence required by PersonaSessionManager & MonitorPropagator.
+			input.beforeWrite?.();
+		} catch (error) {
+			if (staged.dir) await rm(staged.dir, { recursive: true, force: true }).catch(() => {});
+			throw error;
+		}
 
 		const acceptedAt = this.#now();
 		const commandId = `agy-cmd-${randomUUID()}`;
@@ -596,6 +648,8 @@ export class AgySessionPort implements SessionPort {
 			this.#sessionOperations.set(input.sessionId, sessionOps);
 		}
 		sessionOps.push(record);
+		// Persist acceptance before submission so a restart reconciles the op instead of forgetting it.
+		this.#persistOp(record);
 
 		const selection = input.model ?? this.#getSessionModel(input.sessionId);
 		const { model, effort } = resolveAgyModelAndEffort(selection, this.#config.effort);
@@ -836,7 +890,27 @@ export class AgySessionPort implements SessionPort {
 		const opKey = `${input.sessionId}:${input.opRef}`;
 		const record = this.#operations.get(opKey);
 		if (!record) {
-			throw new Error(`agy operation ${input.opRef} disappeared after send`);
+			const persisted = this.#readPersistedOp(input.sessionId, input.opRef);
+			if (!persisted) {
+				throw new Error(`agy operation ${input.opRef} disappeared after send`);
+			}
+			const report = await this.status({ sessionId: input.sessionId, repo: input.repo, opRef: input.opRef });
+			if (!isTerminalStatus(report.status.status)) {
+				throw new SessionRequestTimeoutError(input.sessionId, input.opRef, report);
+			}
+			if (report.status.status === "failed") {
+				throw new SessionTerminalError(report);
+			}
+			return {
+				receipt,
+				status: report,
+				assistant: {
+					text: persisted.replyText ?? "",
+					pages: 1,
+					complete: true,
+					...(persisted.stopReason ? { stopReason: persisted.stopReason } : {}),
+				},
+			};
 		}
 
 		const maxWaitMs = input.maxWaitMs ?? input.waitTimeoutMs ?? DEFAULT_REQUEST_WAIT_MS;
@@ -965,14 +1039,15 @@ export class AgySessionPort implements SessionPort {
 	}
 
 	#persistOp(record: AgyOperationRecord): void {
-		if (record.status !== "terminal_ok" && record.status !== "failed") return;
 		const payload: PersistedAgyOperation = {
 			status: record.status,
 			commandId: record.commandId,
 			turnId: record.turnId,
 			acceptedAt: record.acceptedAt,
 			startedAt: record.startedAt,
-			terminalAt: record.terminalAt ?? this.#now(),
+			repo: record.repo,
+			...(record.pid === undefined ? {} : { pid: record.pid }),
+			...(record.terminalAt === undefined ? {} : { terminalAt: record.terminalAt }),
 			...(record.replyText === undefined ? {} : { replyText: record.replyText }),
 			...(record.stopReason === undefined ? {} : { stopReason: record.stopReason }),
 			...(record.errorCode === undefined ? {} : { errorCode: record.errorCode }),
@@ -987,11 +1062,34 @@ export class AgySessionPort implements SessionPort {
 
 	#readPersistedOp(sessionId: string, opRef: string): PersistedAgyOperation | undefined {
 		const raw = this.#database.core.metaGet(agyOperationMetaKey(sessionId, opRef));
-		if (!raw) return undefined;
-		try {
-			return JSON.parse(raw) as PersistedAgyOperation;
-		} catch {
-			return undefined;
+		return raw === undefined ? undefined : parsePersistedAgyOperation(raw);
+	}
+
+	#reconcileInterruptedOperations(): void {
+		const core = this.#database.core;
+		const now = this.#now();
+		for (const key of core.metaKeysInRange("agy_op:", "agy_op;")) {
+			const raw = core.metaGet(key);
+			if (raw === undefined) continue;
+			const record = parsePersistedAgyOperation(raw);
+			if (!record || (record.status !== "accepted" && record.status !== "in_flight")) continue;
+			const reconciled: PersistedAgyOperation = {
+				status: "failed",
+				commandId: record.commandId,
+				turnId: record.turnId,
+				acceptedAt: record.acceptedAt,
+				startedAt: record.startedAt,
+				terminalAt: now,
+				errorCode: "agy_interrupted",
+				errorMessage: "agy operation was interrupted by gateway restart",
+				...(record.repo === undefined ? {} : { repo: record.repo }),
+				...(record.pid === undefined ? {} : { pid: record.pid }),
+			};
+			try {
+				core.metaSet(key, JSON.stringify(reconciled));
+			} catch {
+				/* store may already be closed during shutdown */
+			}
 		}
 	}
 
@@ -1135,6 +1233,8 @@ export class AgySessionPort implements SessionPort {
 			return;
 		}
 
+		record.pid = child.pid;
+		this.#persistOp(record);
 		const active: ActiveTurnState = {
 			opRef: record.opRef,
 			child,
@@ -1322,6 +1422,8 @@ export class AgySessionPort implements SessionPort {
 			this.#pumpPersistentWorker(worker);
 		}
 
+		record.pid = worker.child.pid;
+		this.#persistOp(record);
 		const active: ActiveTurnState = {
 			opRef: record.opRef,
 			child: worker.child,
@@ -1541,5 +1643,6 @@ export class AgySessionPort implements SessionPort {
 			record.errorCode = event.finishedReason ?? "agy_turn_failed";
 			record.errorMessage = event.error ?? `agy turn ended with status ${event.status}`;
 		}
+		this.#persistOp(record);
 	}
 }
