@@ -6983,7 +6983,9 @@ class OriginActor {
 	 * only the last resort before posting a placeholder notice. The row must fall
 	 * inside this turn's startedAt..terminalAt interval: a settled turn can share its
 	 * session with a later turn, and that turn's answer must never be attributed to
-	 * this one.
+	 * this one. The lower bound is strict because the floor and transcript rows use
+	 * the host clock: the default skew tolerance would admit an earlier turn's answer
+	 * stamped just before startedAt, which preferSpoken prefers over a current silent row.
 	 */
 	async #recoverTerminalTextFromTranscript(input: {
 		readonly sessionId: string;
@@ -7009,6 +7011,7 @@ class OriginActor {
 				notBeforeMs: input.notBeforeMs,
 				notAfterMs: input.notAfterMs,
 				preferSpoken: true,
+				strictLowerBound: true,
 				...(input.relay ? { relay: input.relay } : {}),
 			});
 			const text = found?.text;

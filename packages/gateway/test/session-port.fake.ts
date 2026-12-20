@@ -580,11 +580,14 @@ export class ScriptedSessionPort implements SessionPort {
 		notBeforeMs: number;
 		notAfterMs?: number;
 		preferSpoken?: boolean;
+		strictLowerBound?: boolean;
 	}) {
 		const rows = this.#assistantRows.get(input.sessionId);
 		if (rows) {
 			const eligible = rows.filter(
-				(row) => row.at + 2_000 >= input.notBeforeMs && (input.notAfterMs === undefined || row.at <= input.notAfterMs),
+				(row) =>
+					(input.strictLowerBound ? row.at >= input.notBeforeMs : row.at + 2_000 >= input.notBeforeMs) &&
+					(input.notAfterMs === undefined || row.at <= input.notAfterMs),
 			);
 			const chosen =
 				(input.preferSpoken ? eligible.filter((row) => !isSilentReply(row.text)).at(-1) : undefined) ?? eligible.at(-1);
@@ -596,7 +599,9 @@ export class ScriptedSessionPort implements SessionPort {
 		if (
 			!operation ||
 			operation.terminalAt === undefined ||
-			operation.terminalAt + 2_000 < input.notBeforeMs ||
+			(input.strictLowerBound
+				? operation.terminalAt < input.notBeforeMs
+				: operation.terminalAt + 2_000 < input.notBeforeMs) ||
 			(input.notAfterMs !== undefined && operation.terminalAt > input.notAfterMs)
 		)
 			return undefined;

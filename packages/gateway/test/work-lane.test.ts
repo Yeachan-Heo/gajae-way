@@ -6610,6 +6610,25 @@ test("#924 unrecoverable output_pending reads the transcript before posting the 
 	expect(f.notices.map((notice) => notice.text)).toEqual(["[lane a] completed: transcript recovered answer"]);
 });
 
+test("#924 transcript recovery rejects a previous turn's answer inside the skew window", async () => {
+	let now = Date.now();
+	const f = await fixture({ now: () => now });
+	const result = await started(f, "a", origin);
+	f.port.fetchWorkerOutput = async () => ({ status: "absent", code: "output_pending" });
+	f.port.complete(result.opRef, "unused operation output");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.terminal?.status?.startedAt !== undefined);
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	const floor = Math.max(Date.parse(runtime.startedAt), runtime.terminal?.status?.startedAt ?? 0);
+	f.port.appendAssistant(result.sessionId, "previous turn answer", floor - 1_000, "stop");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.reads === 1);
+	now += 1000;
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.reads === 2);
+	now += 5000;
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
+	expect(f.db.work.workAttemptGet(result.opRef)?.output).toMatchObject({ disposition: "unavailable", excerpt: null });
+	expect(f.notices.map((notice) => notice.text)).toEqual(["[lane a] completed: output_unavailable"]);
+});
+
 test("#924 missing-receipt lane settlement prefers the transcript over final_response_missing", async () => {
 	let now = Date.now();
 	const f = await fixture({ now: () => now });

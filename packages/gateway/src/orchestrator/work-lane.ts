@@ -4014,6 +4014,7 @@ export class WorkLaneManager {
 				repo: runtime.cwd,
 				notBeforeMs,
 				preferSpoken: true,
+				strictLowerBound: true,
 				...(observer.tail ? { relay: observer.tail } : {}),
 			});
 			const text = found?.text;
