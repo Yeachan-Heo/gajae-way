@@ -334,3 +334,130 @@ test("issue #1013: ignored untracked capture is quarantined instead of an empty 
 	const commits = await memoryGit(root, ["log", "--format=%H", "--grep", `Gajaeway-Mutation-Id: ${id}`]);
 	expect(commits.trim()).toBe("");
 });
+
+test("issue #1013: inline marker text cannot certify a missing intent entry", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-memory-inline-marker-"));
+	const root = await initializeMemory(home);
+	const db = await Store.open(join(home, "gateway.db"));
+	database = db;
+	const id = "monitor-event-intent:inline-collision";
+	const payload = {
+		originRefJson: JSON.stringify({ platform: "discord", kind: "dm", conversationId: "c1" }),
+		userText: "intended capture",
+		replyText: "intended reply",
+	};
+	const capture = await appendDaily(root, "{}", `unrelated chat - intent-id: ${id}`, "unrelated reply");
+	await memoryGit(root, ["add", "--all", "."]);
+	await new CorpusWriter(root).commit("unrelated capture");
+	db.transaction((tx) => {
+		db.memory.createIntent(tx, {
+			id,
+			kind: "monitor-event",
+			payloadJson: JSON.stringify(payload),
+		});
+		db.memory.update(tx, id, "written");
+	});
+
+	const queue = new MemoryClosureQueue(db, home);
+	await queue.initialize();
+	expect(db.memory.get(id)).toMatchObject({ state: "receipted", quarantine_reason: null });
+	const body = await readFile(join(root, capture), "utf8");
+	const lines = body.split("\n");
+	expect(lines).toContain(`- user: unrelated chat - intent-id: ${id}`);
+	expect(lines).toContain(`- user: intended capture`);
+	expect(lines).toContain(`- intent-id: ${id}`);
+	const commit = (await memoryGit(root, ["log", "--format=%H", "-1", "--grep", `Gajaeway-Mutation-Id: ${id}`])).trim();
+	expect(commit).not.toBe("");
+	const changed = await memoryGit(root, ["diff-tree", "--no-commit-id", "--name-only", "-r", commit]);
+	expect(changed).toContain(capture);
+});
+
+test("issue #1013: committed inline marker cannot authorize an empty trailer commit", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-memory-committed-marker-"));
+	const root = await initializeMemory(home);
+	const db = await Store.open(join(home, "gateway.db"));
+	database = db;
+	const id = "monitor-event-intent:committed-collision";
+	const payload = { originRefJson: "{}", userText: "intended capture", replyText: "intended reply" };
+	await mkdir(join(root, "ops"), { recursive: true });
+	await writeFile(
+		join(root, "ops", "notes.md"),
+		`## 2026-12-20T00:00:00.000Z\n\n- origin: {}\n- user: unrelated chat - intent-id: ${id}\n- reply: unrelated\n`,
+	);
+	await writeFile(join(root, ".gitignore"), "daily/\n");
+	const capture = await appendDaily(root, payload.originRefJson, payload.userText, payload.replyText, id);
+	await memoryGit(root, ["add", "--all", "."]);
+	await new CorpusWriter(root).commit("other writer commits corpus and map");
+	expect(await memoryGit(root, ["ls-files"])).not.toContain(capture);
+	db.transaction((tx) => {
+		db.memory.createIntent(tx, {
+			id,
+			kind: "monitor-event",
+			payloadJson: JSON.stringify(payload),
+		});
+		db.memory.update(tx, id, "written");
+	});
+	const before = await memoryGit(root, ["rev-parse", "HEAD"]);
+	const warning = spyOn(console, "warn").mockImplementation(() => {});
+	try {
+		const queue = new MemoryClosureQueue(db, home);
+		await queue.initialize();
+		expect(db.memory.get(id)).toMatchObject({ state: "quarantined" });
+		expect(db.memory.get(id)?.quarantine_reason).toContain("content not found");
+	} finally {
+		warning.mockRestore();
+	}
+	expect(await memoryGit(root, ["rev-parse", "HEAD"])).toBe(before);
+	const commits = await memoryGit(root, ["log", "--format=%H", "--grep", `Gajaeway-Mutation-Id: ${id}`]);
+	expect(commits.trim()).toBe("");
+});
+
+test("issue #1013: unreadable corpus file leaves redrive row quarantined and later rows continue", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-memory-redrive-unreadable-"));
+	const root = await initializeMemory(home);
+	const db = await Store.open(join(home, "gateway.db"));
+	database = db;
+	const blocked = "a-redrive-blocked";
+	const later = "z-redrive-later";
+	const blockedPayload = { originRefJson: "{}", userText: "blocked capture", replyText: "blocked reply" };
+	const laterPayload = { originRefJson: "{}", userText: "later capture", replyText: "later reply" };
+	db.transaction((tx) => {
+		db.memory.createIntent(tx, {
+			id: blocked,
+			kind: "daily_capture",
+			payloadJson: JSON.stringify(blockedPayload),
+		});
+		db.memory.quarantine(tx, blocked, "Error: original quarantine");
+		db.memory.createIntent(tx, {
+			id: later,
+			kind: "daily_capture",
+			payloadJson: JSON.stringify(laterPayload),
+		});
+	});
+	await appendDaily(root, laterPayload.originRefJson, laterPayload.userText, laterPayload.replyText, later);
+	await memoryGit(root, ["add", "--all", "."]);
+	await new CorpusWriter(root).commit("Memory mutation", `Gajaeway-Mutation-Id: ${later}`);
+	db.transaction((tx) => db.memory.quarantine(tx, later, "Error: transient commit failure"));
+	const queue = new MemoryClosureQueue(db, home);
+	await queue.initialize();
+	const unreadable = join(root, "daily", "9999-12-31.md");
+	await writeFile(unreadable, "# unreadable\n");
+	await chmod(unreadable, 0o000);
+	const errors: string[] = [];
+	const originalError = console.error;
+	console.error = (...parts: unknown[]) => {
+		errors.push(parts.map(String).join(" "));
+	};
+	try {
+		expect(await queue.redriveQuarantined()).toBe(1);
+	} finally {
+		console.error = originalError;
+		await chmod(unreadable, 0o600);
+	}
+	expect(db.memory.get(blocked)).toMatchObject({
+		state: "quarantined",
+		quarantine_reason: "Error: original quarantine",
+	});
+	expect(errors.some((line) => line.includes(`${blocked} redrive preflight failed`))).toBe(true);
+	expect(db.memory.get(later)).toMatchObject({ state: "receipted" });
+});

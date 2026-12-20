@@ -5,6 +5,7 @@ import type { Store } from "../store";
 import {
 	appendDaily,
 	CorpusWriter,
+	captureEntryFields,
 	captureRoot,
 	corpusEntries,
 	initializeMemory,
@@ -30,6 +31,50 @@ type Intent = {
 	created_at: string;
 	updated_at: string;
 };
+
+const CAPTURE_ORIGIN_PREFIX = "- origin: ";
+const CAPTURE_INTENT_PREFIX = "- intent-id: ";
+const CAPTURE_USER_PREFIX = "- user: ";
+const CAPTURE_REPLY_PREFIX = "- reply: ";
+
+/**
+ * Whether Markdown carries a well-formed capture entry with the exact metadata
+ * line for this intent. Inline text on a `- user:`/`- reply:` line cannot
+ * satisfy the structured header shape, and when the intent payload is known the
+ * entry must also match its captured snapshot.
+ */
+function captureEntryMatches(content: string, intentId: string, mutation?: DailyCaptureMutation): boolean {
+	const expected = mutation
+		? captureEntryFields(mutation.originRefJson, mutation.userText, mutation.replyText, intentId)
+		: undefined;
+	const lines = content.split(/\r?\n/);
+	let index = 0;
+	while (index < lines.length) {
+		if (!lines[index].startsWith("## ")) {
+			index++;
+			continue;
+		}
+		index++;
+		while (index < lines.length && lines[index].trim() === "") index++;
+		if (!lines[index]?.startsWith(CAPTURE_ORIGIN_PREFIX)) continue;
+		const origin = lines[index].slice(CAPTURE_ORIGIN_PREFIX.length);
+		index++;
+		let entryIntentId: string | undefined;
+		if (lines[index]?.startsWith(CAPTURE_INTENT_PREFIX)) {
+			entryIntentId = lines[index].slice(CAPTURE_INTENT_PREFIX.length);
+			index++;
+		}
+		if (!lines[index]?.startsWith(CAPTURE_USER_PREFIX)) continue;
+		const user = lines[index].slice(CAPTURE_USER_PREFIX.length);
+		index++;
+		if (!lines[index]?.startsWith(CAPTURE_REPLY_PREFIX)) continue;
+		const reply = lines[index].slice(CAPTURE_REPLY_PREFIX.length);
+		index++;
+		if (entryIntentId !== intentId) continue;
+		if (!expected || (origin === expected.origin && user === expected.user && reply === expected.reply)) return true;
+	}
+	return false;
+}
 
 class MemoryContentNotFoundError extends Error {
 	readonly reference: string;
@@ -215,8 +260,8 @@ export class MemoryClosureQueue {
 			// source file was rotated, rewritten or deleted before this commit, restore
 			// the entry from that snapshot instead of quarantining a recoverable intent.
 			const hasContent = capturePath
-				? await this.#fileHasIntent(join(root, capturePath), intent.id)
-				: await this.#hasIntentContent(root, intent.id);
+				? await this.#fileHasIntent(join(root, capturePath), intent.id, mutation)
+				: await this.#hasIntentContent(root, intent.id, mutation);
 			if (!hasContent)
 				capturePath = await appendDaily(root, mutation.originRefJson, mutation.userText, mutation.replyText, intent.id);
 
@@ -229,7 +274,7 @@ export class MemoryClosureQueue {
 			// intent's mutation trailer. Verify the entry is in HEAD, not only in
 			// the working tree (an untracked ignored capture is not in Git history),
 			// then record the trailer in an empty commit so crash recovery has durable evidence.
-			if (!intentCommit && (await this.#hasCommittedIntentContent(root, intent.id)))
+			if (!intentCommit && (await this.#hasCommittedIntentContent(root, intent.id, mutation)))
 				intentCommit = await writer.commit("Memory mutation", trailer, { allowEmpty: true });
 			if (!intentCommit) {
 				const reference = await this.#contentReference(root, intent);
@@ -250,37 +295,54 @@ export class MemoryClosureQueue {
 			let retried = 0;
 			for (const intent of this.#database.memory.quarantinedRows()) {
 				if (!this.#redriveEligible(intent, now)) continue;
-				// Existing commit evidence means the mutation already landed. Never
-				// rematerialize a capture that was rotated or deleted afterwards:
-				// `#process` would skip the commit and leave the restored content
-				// uncommitted.
-				const startState: "queued" | "written" | "committed" = (await this.#commitFor(root, intent.id))
-					? "committed"
-					: (await this.#hasIntentContent(root, intent.id))
-						? "written"
-						: "queued";
-				this.#database.transaction((tx) => this.#database.memory.requeue(tx, intent.id, startState));
-				const current = this.#database.memory.get(intent.id);
-				if (!current) continue;
+				let requeued = false;
+				let current: Intent | undefined;
 				try {
+					let mutation: DailyCaptureMutation | undefined;
+					try {
+						mutation = this.#parse(intent);
+					} catch {
+						// Invalid payloads are quarantined by #process with the parse error.
+					}
+					// Existing commit evidence means the mutation already landed. Never
+					// rematerialize a capture that was rotated or deleted afterwards:
+					// `#process` would skip the commit and leave the restored content
+					// uncommitted.
+					const startState: "queued" | "written" | "committed" = (await this.#commitFor(root, intent.id))
+						? "committed"
+						: (await this.#hasIntentContent(root, intent.id, mutation))
+							? "written"
+							: "queued";
+					this.#database.transaction((tx) => this.#database.memory.requeue(tx, intent.id, startState));
+					requeued = true;
+					current = this.#database.memory.get(intent.id);
+					if (!current) continue;
 					await this.#process(current);
 					retried++;
 				} catch (error) {
 					if (error instanceof MemoryGitLockedError || error instanceof MemoryGitTimeoutError) {
 						this.failures++;
-						this.#database.transaction((tx) =>
-							this.#database.memory.quarantine(
-								tx,
-								intent.id,
-								intent.quarantine_reason ?? this.#quarantineReason(error),
-							),
-						);
+						if (requeued) {
+							this.#database.transaction((tx) =>
+								this.#database.memory.quarantine(
+									tx,
+									intent.id,
+									intent.quarantine_reason ?? this.#quarantineReason(error),
+								),
+							);
+						}
 						console.error(`memory intent ${intent.id} failed; left for boot recovery: ${error.name}: ${error.message}`);
 						continue;
 					}
 					const reason = this.#quarantineReason(error);
+					if (!requeued) {
+						// Preflight could not read the corpus. Leave the row quarantined instead
+						// of treating unreadable content as absent, and keep going with later rows.
+						console.error(`memory intent ${intent.id} redrive preflight failed; left quarantined: ${reason}`);
+						continue;
+					}
 					this.#database.transaction((tx) => this.#database.memory.quarantine(tx, intent.id, reason));
-					this.#logQuarantined(current, error, reason);
+					this.#logQuarantined(current ?? intent, error, reason);
 				}
 			}
 			return retried;
@@ -325,20 +387,19 @@ export class MemoryClosureQueue {
 		return identity ? `${identity} (${capture})` : capture;
 	}
 
-	async #fileHasIntent(path: string, id: string): Promise<boolean> {
+	async #fileHasIntent(path: string, id: string, mutation: DailyCaptureMutation): Promise<boolean> {
 		try {
-			return (await readFile(path, "utf8")).includes(`- intent-id: ${id}`);
+			return captureEntryMatches(await readFile(path, "utf8"), id, mutation);
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
 			throw error;
 		}
 	}
 
-	async #hasIntentContent(root: string, id: string): Promise<boolean> {
-		const marker = `- intent-id: ${id}`;
+	async #hasIntentContent(root: string, id: string, mutation?: DailyCaptureMutation): Promise<boolean> {
 		for (const path of await corpusEntries(root)) {
 			try {
-				if ((await readFile(join(root, path), "utf8")).includes(marker)) return true;
+				if (captureEntryMatches(await readFile(join(root, path), "utf8"), id, mutation)) return true;
 			} catch (error) {
 				if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
 				throw error;
@@ -347,11 +408,17 @@ export class MemoryClosureQueue {
 		return false;
 	}
 
-	async #hasCommittedIntentContent(root: string, id: string): Promise<boolean> {
+	async #hasCommittedIntentContent(root: string, id: string, mutation: DailyCaptureMutation): Promise<boolean> {
 		const marker = `- intent-id: ${id}`;
 		try {
-			await memoryGit(root, ["grep", "-q", "-F", "-e", marker, "HEAD", "--", "*.md"]);
-			return true;
+			const matches = await memoryGit(root, ["grep", "-l", "-F", "-e", marker, "HEAD", "--", "*.md"]);
+			for (const line of matches.split("\n")) {
+				if (!line) continue;
+				const path = line.startsWith("HEAD:") ? line.slice("HEAD:".length) : line;
+				const content = await memoryGit(root, ["show", `HEAD:${path}`]);
+				if (captureEntryMatches(content, id, mutation)) return true;
+			}
+			return false;
 		} catch (error) {
 			if (!(error instanceof Error)) throw error;
 			// An empty repository has no HEAD; git grep also exits 1 with no output

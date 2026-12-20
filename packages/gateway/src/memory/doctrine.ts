@@ -723,6 +723,35 @@ function capturedText(text: string): string {
 	return `${points.slice(0, CAPTURE_TEXT_MAX_CHARS).join("")} [cut: ${points.length - CAPTURE_TEXT_MAX_CHARS} more characters]`;
 }
 
+export interface CaptureEntryFields {
+	readonly origin: string;
+	readonly intentId?: string;
+	readonly user: string;
+	readonly reply: string;
+}
+
+/**
+ * The exact one-line field values serialized into a daily capture entry. Shared
+ * with closure so recovery compares against the canonical format rather than a
+ * substring or a second copy of the normalization rules.
+ */
+export function captureEntryFields(
+	originRefJson: string,
+	userText: string,
+	replyText: string,
+	intentId?: string,
+): CaptureEntryFields {
+	// Each field must stay on one physical line: a captured newline would let reply text
+	// containing "## " forge an entry delimiter and escape its own list item.
+	const oneLine = (text: string) => text.replaceAll("\u0000", "").replaceAll(/\r\n|\r|\n/g, "\\n");
+	return {
+		origin: oneLine(originRefJson.slice(0, 500)),
+		...(intentId ? { intentId } : {}),
+		user: oneLine(capturedText(userText)),
+		reply: oneLine(capturedText(replyText)),
+	};
+}
+
 export async function appendDaily(
 	root: string,
 	originRefJson: string,
@@ -736,11 +765,9 @@ export async function appendDaily(
 	// turn would lose its capture to ENOENT.
 	const registry = await loadRegistry(root);
 	const path = join(root, await captureRoot(root, registry), `${date}.md`);
-	// Each field must stay on one physical line: a captured newline would let reply text
-	// containing "## " forge an entry delimiter and escape its own list item.
-	const oneLine = (text: string) => text.replaceAll("\u0000", "").replaceAll(/\r\n|\r|\n/g, "\\n");
-	const intentMarker = intentId ? `- intent-id: ${intentId}\n` : "";
-	const entry = `\n## ${new Date().toISOString()}\n\n- origin: ${oneLine(originRefJson.slice(0, 500))}\n${intentMarker}- user: ${oneLine(capturedText(userText))}\n- reply: ${oneLine(capturedText(replyText))}\n`;
+	const fields = captureEntryFields(originRefJson, userText, replyText, intentId);
+	const intentMarker = fields.intentId ? `- intent-id: ${fields.intentId}\n` : "";
+	const entry = `\n## ${new Date().toISOString()}\n\n- origin: ${fields.origin}\n${intentMarker}- user: ${fields.user}\n- reply: ${fields.reply}\n`;
 	await appendFile(path, entry, { encoding: "utf8" });
 	await regenerateMap(root, registry);
 	return relative(root, path).replaceAll("\\", "/");
