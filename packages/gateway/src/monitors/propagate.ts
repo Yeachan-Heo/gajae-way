@@ -230,7 +230,9 @@ type DispatchFailureCode =
  * does not apply: `session_busy` and the classified prior-run-busy terminal
  * failure sent nothing (and the roll moves the next attempt to a fresh session),
  * while `gateway_shutdown` was this process's own stop (#225: the next boot
- * re-dispatches at once). All still consume the dispatch budget.
+ * re-dispatches at once). `gateway_shutdown` also refunds its dispatch attempt
+ * in `#interruptClaims`, so repeated supervisor restarts cannot exhaust the
+ * retry budget for monitor work that never failed on its own (#998).
  */
 const BACKOFF_EXEMPT_FAILURES: ReadonlySet<string> = new Set<DispatchFailureCode>([
 	"session_busy",
@@ -635,7 +637,7 @@ export class MonitorPropagator {
 				stoppedAt,
 			});
 			this.#database.transaction((tx) => {
-				this.#database.monitors.eventFencedFail(
+				const failed = this.#database.monitors.eventFencedFail(
 					tx,
 					eventId,
 					claim.leaseId,
@@ -643,7 +645,15 @@ export class MonitorPropagator {
 					"gateway_shutdown",
 					`dispatch interrupted by gateway shutdown (gateway_shutdown): the authoring turn was still in flight when the gateway stopped at ${stoppedAt}; its session host may outlive this process ${evidence}`,
 					now,
+					false,
+					{ preserveExistingFailure: true },
 				);
+				// A controlled stop is not an authoring failure; keep the event's retry budget
+				// intact so repeated healthcheck restarts cannot push it to failed_no_retry.
+				// If a normal dispatch failure already committed while this attempt awaited
+				// failure handling, shutdown loses: preserve the original diagnostic and the
+				// attempt it consumed instead of appending a backoff-exempt row and refunding.
+				if (failed) this.#database.monitors.eventRefundShutdownAttempt(tx, eventId);
 				this.#database.monitors.eventReleaseLease(tx, eventId, claim.leaseId);
 			});
 			console.error(`monitor dispatch interrupted by shutdown: event ${eventId} session=${sessionId ?? "unbound"}`);
@@ -924,8 +934,9 @@ export class MonitorPropagator {
 			for (const batch of this.#batches.values()) for (const id of batch.eventIds) resumedAuthoringEvents.add(id);
 			for (const candidate of this.#database.monitors.eventsOpen()) {
 				if (resumedAuthoringEvents.has(candidate.event_id)) continue;
-				const row = this.#database.monitors.eventGet(candidate.event_id);
-				if (!row) continue;
+				const loaded = this.#database.monitors.eventGet(candidate.event_id);
+				if (!loaded) continue;
+				let row = loaded;
 				// A closing propagator starts no new dispatch: the rows stay recoverable
 				// for the next boot's sweep instead of being claimed by a dying process.
 				if (this.#closing) break;
@@ -967,6 +978,20 @@ export class MonitorPropagator {
 					// process must not re-author concurrently. Only unclaimed events
 					// are reclaimed here (the dispatcher acquires its own lease).
 					if (this.#database.monitors.eventLiveLeaseOwner(row.event_id, this.#now())) continue;
+					const legacyCompensated =
+						row.stage === "failed" &&
+						// Legacy (pre-#998) gateway_shutdown rows consumed dispatch attempts without
+						// refunding. Compensate unmarked shutdown rows from the current retry
+						// budget before cap terminalization so pre-pointer interruptions recover;
+						// pointer-bearing rows keep their saved-operation path.
+						this.#database.transaction((tx) =>
+							this.#database.monitors.eventCompensateLegacyShutdownAttempt(tx, row.event_id),
+						);
+					if (legacyCompensated) {
+						const refreshed = this.#database.monitors.eventGet(row.event_id);
+						if (!refreshed) continue;
+						row = refreshed;
+					}
 					const expiredPointer = this.#expiredScheduledRetry(row);
 					const exhausted = row.dispatch_attempts >= MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS;
 					const disposition =
@@ -1089,7 +1114,7 @@ export class MonitorPropagator {
 					if (
 						row.stage === "failed" &&
 						this.#now() - Date.parse(row.updated_at) < (MONITOR_EVENT_RETRY_BACKOFF_MS[row.dispatch_attempts] ?? 0) &&
-						!BACKOFF_EXEMPT_FAILURES.has(this.#database.monitors.failure(row.event_id)?.code ?? "")
+						!BACKOFF_EXEMPT_FAILURES.has(this.#database.monitors.failureBackoffCode(row.event_id) ?? "")
 					)
 						continue;
 					const eventIds = this.#savedBatch(row, resumedAuthoringEvents) ?? [row.event_id];
@@ -4838,7 +4863,12 @@ export function failureDetail(error: unknown): string {
 		const found: Record<string, unknown>[] = [];
 		const seen = new Set<object>();
 		const visit = (candidate: unknown, depth: number, inCause: boolean): void => {
-			if (depth > 4 || candidate === null || typeof candidate !== "object" || seen.has(candidate)) return;
+			if (depth > 4) return;
+			if (typeof candidate === "string") {
+				if (inCause) found.push({ message: candidate });
+				return;
+			}
+			if (candidate === null || typeof candidate !== "object" || seen.has(candidate)) return;
 			seen.add(candidate);
 			const fields = object(candidate);
 			if (inCause) found.push(fields);
@@ -4849,9 +4879,15 @@ export function failureDetail(error: unknown): string {
 		return found;
 	};
 	const causes = nestedCauses(error);
+	// Untrusted cause/detail codes and messages must not leak credential or
+	// env-shaped tokens (#657), whether at the top level or inside a cause chain.
+	const unsafeGenericMessage =
+		/(?:^|[^A-Za-z0-9])(?:[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+|[A-Z]{6,}|[A-Za-z0-9_-]{32,})(?=$|[^A-Za-z0-9])/;
 	const safeCode = (value: unknown): string | undefined => {
 		const token = sdkToken(value);
-		return token !== undefined && sanitizeDiagnostic(token) === token ? token : undefined;
+		return token !== undefined && sanitizeDiagnostic(token) === token && !unsafeGenericMessage.test(token)
+			? token
+			: undefined;
 	};
 	const causeCode = causes
 		.slice()
@@ -4864,18 +4900,30 @@ export function failureDetail(error: unknown): string {
 		if (!cleaned || cleaned === causeCode) return undefined;
 		return cleaned;
 	};
-	// A top-level message is recorded only for classes that build it from fixed
-	// text and numbers. Every other message can carry operation ids or remote
-	// text (SessionTerminalError, RelayRefusedError, plain Error).
+	// A plain Error's top-level message is only a fallback when a cause chain
+	// exists without a message. Fixed-text classes keep their messages
+	// unconditionally; a cause-less plain Error stays body-free (public-safe).
+	const genericMessage = (value: unknown): string | undefined => {
+		const cleaned = safeMessage(value);
+		if (!cleaned || unsafeGenericMessage.test(cleaned)) return undefined;
+		return cleaned;
+	};
+	// Named classes that build their message from fixed text and numbers are
+	// safe to record directly. Other classes can carry operation ids or remote
+	// text (SessionTerminalError, RelayRefusedError, unlisted subclasses).
 	const messageSourceClasses = new Set(["RelayHelloError", "ModelNotSelectedError", "SessionContractError"]);
+	const topLevelMessage = (): string | undefined => {
+		if (!(error instanceof Error)) return undefined;
+		if (messageSourceClasses.has(name)) return safeMessage(error.message);
+		return rawName === "Error" && causes.length > 0 ? genericMessage(error.message) : undefined;
+	};
 	const message =
 		causes
 			.slice()
 			.reverse()
-			.flatMap((fields) => [fields.runtimeMessage, fields.message, fields.reason])
-			.map(safeMessage)
-			.find((candidate) => candidate !== undefined) ??
-		(messageSourceClasses.has(name) && error instanceof Error ? safeMessage(error.message) : undefined);
+			.flatMap((fields) => [fields.runtimeMessage, fields.message, fields.reason, fields.detail])
+			.map(genericMessage)
+			.find((candidate) => candidate !== undefined) ?? topLevelMessage();
 	const outcomeBody = object(terminal.outcome);
 	// #178: a GjcCliError carries the SDK envelope code in `details`, and a
 	// terminal status carries it in `error.code` or `outcome.code`. Those are the

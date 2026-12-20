@@ -1,15 +1,222 @@
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { type OriginRef, originKey, validateOriginRef } from "@gajae-gateway/protocol";
+import {
+	LANE_JOB_SCHEMA_VERSION,
+	type LaneJobRecord,
+	parseLaneJobRecord,
+	retainedReportReason,
+} from "@gajae-gateway/subsession";
 import { DatabaseStartupError } from "./errors";
 import { JOURNAL_PROJECTIONS, type JournalEntity, journalSnapshotSql } from "./groups/journal";
 import type { WorkAttemptRuntime, WorkParent } from "./groups/work";
-import { collectKnownLaneReportSources, validateWorkRuntime, workAssert, workAttemptReportId } from "./groups/work";
+import {
+	collectKnownLaneReportSources,
+	laneJobDatabaseId,
+	laneReportOwner,
+	validateWorkRuntime,
+	workAssert,
+	workAttemptReportId,
+} from "./groups/work";
 
 export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | "get"> & {
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 62;
+export const LATEST_SCHEMA_VERSION = 64;
+
+type RetainedLaneReport = NonNullable<LaneJobRecord["retainedReports"]>[number];
+
+function validatedRetainedOwner(candidate: unknown): RetainedLaneReport["owner"] {
+	if (candidate === null || candidate === undefined) return null;
+	try {
+		return laneReportOwner({ owner_json: JSON.stringify(candidate) });
+	} catch {
+		return null;
+	}
+}
+
+function retainedOwnerFromLaneReportJson(raw: string | null): RetainedLaneReport["owner"] {
+	try {
+		return laneReportOwner({ owner_json: raw });
+	} catch {
+		return null;
+	}
+}
+
+function retainedOwnerFromRuntimeJson(raw: string): RetainedLaneReport["owner"] {
+	try {
+		const runtime = JSON.parse(raw) as {
+			readonly authorizationOwner?: unknown;
+			readonly parent?: WorkParent | null;
+		};
+		if (runtime.authorizationOwner !== undefined) return validatedRetainedOwner(runtime.authorizationOwner);
+		const parent = runtime.parent;
+		if (!parent) return null;
+		if (parent.kind === "persona" && typeof parent.originKey === "string")
+			return validatedRetainedOwner({ kind: "persona", originKey: parent.originKey });
+		if (parent.kind === "lane" && typeof parent.name === "string")
+			return validatedRetainedOwner({
+				kind: "lane",
+				name: parent.name,
+				rootOriginKey: typeof parent.root?.originKey === "string" ? parent.root.originKey : null,
+			});
+		return null;
+	} catch {
+		return null;
+	}
+}
+
+/** Promote legacy undeliverable reports and no_target holds outside bounded hold history. */
+function promoteLegacyLaneReports(host: MigrationHost): void {
+	const tableExists = (name: string) =>
+		Boolean(
+			host.database.statement("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?").get(name),
+		);
+	const columnsOf = (table: string) =>
+		new Set(
+			host.database
+				.statement<{ name: string }>(`PRAGMA table_info(${table})`)
+				.all()
+				.map((column) => column.name),
+		);
+	const hasLaneReports = tableExists("lane_reports");
+	const laneReportColumns = hasLaneReports ? columnsOf("lane_reports") : new Set<string>();
+	const hasLegacyLaneReports =
+		hasLaneReports &&
+		["report_id", "child_name", "child_op_ref", "body", "created_at", "state"].every((name) =>
+			laneReportColumns.has(name),
+		);
+	const hasLaneJobs = tableExists("lane_jobs");
+	const laneJobColumns = hasLaneJobs ? columnsOf("lane_jobs") : new Set<string>();
+	const hasLaneJobRecords = hasLaneJobs && ["job_id", "record_json"].every((name) => laneJobColumns.has(name));
+	const hasAttemptRuntime = tableExists("work_attempt_runtime");
+	const hasAttemptRuntimeRecords = hasAttemptRuntime && columnsOf("work_attempt_runtime").has("record_json");
+	const hasQuarantine = tableExists("broker_quarantine");
+	const hasQuarantineRows =
+		hasQuarantine && ["kind", "subject_id"].every((name) => columnsOf("broker_quarantine").has(name));
+	const hasJournal = tableExists("work_journal");
+	const hasJournalRows =
+		hasJournal &&
+		["entity", "entity_key", "event_type", "row_json", "recorded_at"].every((name) =>
+			columnsOf("work_journal").has(name),
+		);
+	const hasOwnerJson = laneReportColumns.has("owner_json");
+	const undeliverable = hasLegacyLaneReports
+		? host.database
+				.statement<{
+					report_id: string;
+					child_name: string;
+					child_op_ref: string;
+					body: string;
+					created_at: string;
+					owner_json: string | null;
+				}>(
+					`SELECT report_id, child_name, child_op_ref, body, created_at, ${hasOwnerJson ? "owner_json" : "NULL AS owner_json"} FROM lane_reports WHERE state = 'undeliverable' ORDER BY report_id`,
+				)
+				.all()
+		: [];
+	const byJob = new Map<string, typeof undeliverable>();
+	for (const row of undeliverable) {
+		const jobId = laneJobDatabaseId(row.child_name);
+		const rows = byJob.get(jobId) ?? [];
+		rows.push(row);
+		byJob.set(jobId, rows);
+	}
+	const attemptStmt = hasAttemptRuntimeRecords
+		? host.database.statement<{ record_json: string }>("SELECT record_json FROM work_attempt_runtime WHERE op_ref = ?")
+		: undefined;
+	const quarantineStmt = hasQuarantineRows
+		? host.database.statement<{ present: number }>(
+				"SELECT 1 AS present FROM broker_quarantine WHERE kind = 'work' AND subject_id = ?",
+			)
+		: undefined;
+	const updateStmt = hasLaneJobRecords
+		? host.database.statement("UPDATE lane_jobs SET record_json = ? WHERE job_id = ?")
+		: undefined;
+	const journalStmt =
+		hasJournalRows &&
+		hasLaneJobRecords &&
+		JOURNAL_PROJECTIONS.lane_job.columns.every((name) => laneJobColumns.has(name))
+			? host.database.statement(
+					`INSERT INTO work_journal (entity, entity_key, event_type, row_json, recorded_at)
+					 SELECT 'lane_job', ?, 'baseline', ${journalSnapshotSql("lane_job")}, ? FROM lane_jobs WHERE job_id = ?`,
+				)
+			: undefined;
+	const jobs = hasLaneJobRecords
+		? host.database
+				.statement<{ job_id: string; record_json: string }>("SELECT job_id, record_json FROM lane_jobs ORDER BY job_id")
+				.all()
+		: [];
+	for (const row of jobs) {
+		let record: LaneJobRecord;
+		let storedVersion: unknown;
+		try {
+			storedVersion = (JSON.parse(row.record_json) as { schemaVersion?: unknown }).schemaVersion;
+			record = parseLaneJobRecord(row.record_json);
+		} catch {
+			// Leave historical/corrupt JSON untouched; the sweep guard keeps its lane_reports.
+			continue;
+		}
+		const reports = new Map<string, RetainedLaneReport>();
+		for (const report of record.retainedReports ?? []) reports.set(report.id, report);
+		let changed = false;
+		for (const event of record.holdEvents ?? []) {
+			if (event.routing !== "no_target" || reports.has(event.id)) continue;
+			reports.set(event.id, {
+				id: event.id,
+				opRef: event.opRef ?? `hold-${event.id.slice(12)}`,
+				at: event.at,
+				body: event.body,
+				owner: event.owner,
+				reason: retainedReportReason(event.owner, event.routingFailure),
+				state: "retained",
+			});
+			changed = true;
+		}
+		for (const legacy of byJob.get(row.job_id) ?? []) {
+			const rowOwner = retainedOwnerFromLaneReportJson(legacy.owner_json);
+			const existing = reports.get(legacy.report_id);
+			if (existing) {
+				if (existing.owner === null && rowOwner !== null) {
+					reports.set(existing.id, { ...existing, owner: rowOwner });
+					changed = true;
+				}
+				continue;
+			}
+			const hold = record.holdEvents?.find((event) => event.id === legacy.report_id);
+			const knownOwner = hold?.owner ?? rowOwner;
+			const runtime = knownOwner === null ? attemptStmt?.get(legacy.child_op_ref) : undefined;
+			reports.set(legacy.report_id, {
+				id: legacy.report_id,
+				opRef: legacy.child_op_ref,
+				at: legacy.created_at,
+				body: legacy.body,
+				owner: knownOwner ?? (runtime ? retainedOwnerFromRuntimeJson(runtime.record_json) : null),
+				reason: "unavailable_root",
+				state: "retained",
+			});
+			changed = true;
+		}
+		if (!changed && !(reports.size > 0 && storedVersion !== LANE_JOB_SCHEMA_VERSION)) continue;
+		if (quarantineStmt?.get(row.job_id)) continue;
+		let serialized: string;
+		try {
+			serialized = JSON.stringify(
+				parseLaneJobRecord(
+					JSON.stringify({
+						...record,
+						schemaVersion: LANE_JOB_SCHEMA_VERSION,
+						retainedReports: [...reports.values()],
+					}),
+				),
+			);
+		} catch {
+			continue;
+		}
+		updateStmt?.run(serialized, row.job_id);
+		journalStmt?.run(row.job_id, new Date().toISOString(), row.job_id);
+	}
+}
 
 export interface MigrationHost {
 	readonly database: {
@@ -96,6 +303,80 @@ function monitorRetryProvenanceBackfillNeeded(host: MigrationHost): boolean {
 		!host.database.statement("SELECT 1 FROM meta WHERE key = 'monitor_retry_budget_upgrade_v1'").get() &&
 		Boolean(host.database.statement("SELECT 1 FROM monitor_slots LIMIT 1").get())
 	);
+}
+
+/**
+ * Retry-budget provenance schema; idempotent so databases upgrading
+ * through v64 (including schema-62 and schema-63 sources, and partially applied schemas)
+ * get the same columns and legacy failure attribution as databases that ran v61.
+ */
+function ensureMonitorRetryBudgetSchema(host: MigrationHost): void {
+	const tables = new Set(
+		host.database
+			.statement<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'")
+			.all()
+			.map((row) => row.name),
+	);
+	if (
+		tables.has("meta") &&
+		tables.has("monitor_slots") &&
+		tables.has("monitor_events") &&
+		monitorRetryProvenanceBackfillNeeded(host)
+	)
+		backfillMonitorRetryProvenance(host);
+	const columns = tables.has("monitor_events")
+		? new Set(
+				host.database
+					.statement<{ name: string }>("PRAGMA table_info(monitor_events)")
+					.all()
+					.map((row) => row.name),
+			)
+		: new Set<string>();
+	// Operator retry starts a fresh dispatch budget. Track its generation on the
+	// event and stamp each failure row with the generation it consumed, so
+	// upgrade compensation never attributes a pre-retry shutdown row to the
+	// current budget. Legacy failure rows keep NULL (unknown provenance) unless
+	// the initial budget is established by the absence of operator-retry
+	// provenance, or a timestamped operator-retry marker provably precedes the
+	// shutdown row (strictly later `failed_at`). Ties and invalid timestamps
+	// stay ambiguous and uncredited.
+	if (tables.has("monitor_events") && !columns.has("retry_budget_generation"))
+		host.database.execute("ALTER TABLE monitor_events ADD COLUMN retry_budget_generation INTEGER NOT NULL DEFAULT 0");
+	const failureColumns = tables.has("monitor_failures")
+		? new Set(
+				host.database
+					.statement<{ name: string }>("PRAGMA table_info(monitor_failures)")
+					.all()
+					.map((row) => row.name),
+			)
+		: new Set<string>();
+	if (tables.has("monitor_failures") && !failureColumns.has("retry_budget_generation"))
+		host.database.execute("ALTER TABLE monitor_failures ADD COLUMN retry_budget_generation INTEGER");
+	if (failureColumns.has("code") && tables.has("monitor_events") && tables.has("meta")) {
+		host.database.execute(`
+			UPDATE monitor_failures
+			SET retry_budget_generation = 0
+			WHERE retry_budget_generation IS NULL
+				AND code = 'gateway_shutdown'
+				AND EXISTS (
+					SELECT 1 FROM monitor_events e
+					WHERE e.event_id = monitor_failures.event_id
+						AND e.retry_budget_generation = 0
+						AND (
+							NOT EXISTS (
+								SELECT 1 FROM meta m WHERE m.key = 'monitor_operator_retry:' || e.event_id
+							)
+							OR EXISTS (
+								SELECT 1 FROM meta m
+								WHERE m.key = 'monitor_operator_retry:' || e.event_id
+									AND unixepoch(m.value, 'subsec') IS NOT NULL
+									AND unixepoch(monitor_failures.failed_at, 'subsec') IS NOT NULL
+									AND unixepoch(monitor_failures.failed_at, 'subsec') > unixepoch(m.value, 'subsec')
+							)
+						)
+				)
+		`);
+	}
 }
 
 /** Late-answer recall dedupe schema; idempotent so the merged v55 collision heals too. */
@@ -1111,10 +1392,17 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 		});
 	}
 	if (current < 45) {
-		// Preserve the rowids used by context floors through VACUUM and future deletes.
+		// Version 5 lane jobs carry retainedReports outside bounded hold history. Promote legacy
+		// no_target holds and undeliverable lane_reports before retention can prune the evidence.
+		// Legacy v44 fixtures may omit some tables; only touch tables that exist.
 		host.withTransaction(() => {
-			host.database.execute(`
-				CREATE TABLE conversation_context_v45 (
+			const tableExists = (name: string) =>
+				Boolean(
+					host.database.statement("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?").get(name),
+				);
+			if (tableExists("conversation_context") && tableExists("conversation_context_state"))
+				host.database.execute(`
+					CREATE TABLE conversation_context_v45 (
 					context_row_id INTEGER PRIMARY KEY AUTOINCREMENT,
 					message_id TEXT UNIQUE, origin_key TEXT NOT NULL, author_id TEXT, author_name TEXT,
 					body TEXT NOT NULL, received_at TEXT NOT NULL, consumed_at TEXT
@@ -1131,6 +1419,7 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 				UPDATE sqlite_sequence SET seq = MAX(seq, (SELECT COALESCE(MAX(floor_row_id), 0) FROM conversation_context_state))
 					WHERE name = 'conversation_context';
 			`);
+			promoteLegacyLaneReports(host);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(45, new Date().toISOString());
@@ -1484,7 +1773,15 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 				.run(60, new Date().toISOString());
 		});
 	}
-	// 58 and 61 are reserved by other schema changes; no synthetic marker rows.
+	if (current < 61) {
+		host.withTransaction(() => {
+			ensureMonitorRetryBudgetSchema(host);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(61, new Date().toISOString());
+		});
+	}
+	// 58 is reserved by another schema change; no synthetic marker rows.
 	if (current < 62) {
 		// Requester-answer obligations and authored delivery provenance. Never infer
 		// authorship from the destination or backfill old receipts. Databases at dev
@@ -1517,6 +1814,27 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(62, new Date().toISOString());
+		});
+	}
+	if (current < 63) {
+		// Schema-62 databases skipped migration 45, so promote eligible legacy reports
+		// idempotently before a rollback can let retention prune the only evidence.
+		host.withTransaction(() => {
+			promoteLegacyLaneReports(host);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(63, new Date().toISOString());
+		});
+	}
+	if (current < 64) {
+		// Databases already at schema 63 never entered the v61 block, so the
+		// retry-budget columns and legacy failure attribution must be applied here.
+		// The migration is idempotent for databases that already ran v61 or v63.
+		host.withTransaction(() => {
+			ensureMonitorRetryBudgetSchema(host);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(64, new Date().toISOString());
 		});
 	}
 }

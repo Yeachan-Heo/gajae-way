@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { encodeFrame, PROFILE_VERSION } from "@gajae-gateway/protocol";
+import { encodeFrame, PROFILE_VERSION, ProtocolError } from "@gajae-gateway/protocol";
 import { GajaewayClient } from "../src/client";
 
 const servers: Server[] = [];
@@ -114,6 +114,29 @@ test("connectSocketWithBackoff rejects with the last error when its deadline exp
 		expect(retries.length).toBeGreaterThan(0);
 		expect(retries.at(-1)?.error).toBe(failures.at(-1));
 		expect(retries.every(({ delayMs }) => delayMs <= 5)).toBe(true);
+	} finally {
+		connectSocket.mockRestore();
+	}
+});
+
+test("connectSocketWithBackoff fails fast on permanent negotiation rejection", async () => {
+	const rejection = new ProtocolError(
+		"missing_required_capability",
+		"server lacks required capabilities: work.retire.preserve",
+	);
+	const connectSocket = spyOn(GajaewayClient, "connectSocket").mockRejectedValue(rejection);
+	const retries: number[] = [];
+	try {
+		await expect(
+			GajaewayClient.connectSocketWithBackoff("unused", {
+				initialMs: 5,
+				maxMs: 5,
+				deadlineMs: 100,
+				onRetry: (attempt) => retries.push(attempt),
+			}),
+		).rejects.toBe(rejection);
+		expect(connectSocket).toHaveBeenCalledTimes(1);
+		expect(retries).toEqual([]);
 	} finally {
 		connectSocket.mockRestore();
 	}

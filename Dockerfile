@@ -61,9 +61,9 @@ ENV GJC_CODING_AGENT_DIR=/home/gajaeway/.gjc
 VOLUME ${GAJAEWAY_HOME}
 VOLUME /home/gajaeway/.gjc
 
-# Health check: verify the gateway is responsive
+# Health check: verify the gateway is accepting connections and ready
 HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
-    CMD gajaeway status > /dev/null 2>&1 || exit 1
+    CMD gajaeway status --ready > /dev/null 2>&1 || exit 1
 
 # Run the gateway in daemon mode
 CMD ["gajaeway-gateway", "daemon"]

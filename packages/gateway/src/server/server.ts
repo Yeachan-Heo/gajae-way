@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { readFile, unlink } from "node:fs/promises";
 import { basename, join } from "node:path";
+import { type GatewayStoppingMarker, writeGatewayStoppingMarker } from "@gajae-gateway/home";
 import { validatePromptImages } from "@gajae-gateway/images";
 import {
 	type AdapterOwnersParams,
@@ -14,6 +15,7 @@ import {
 	encodeFrame,
 	type Frame,
 	FrameDecoder,
+	GATEWAY_STARTING_GRACE_MS,
 	type HelloPayload,
 	isChatPlatform,
 	isPlatformMessageId,
@@ -149,6 +151,7 @@ import {
 import { getServiceDirectory, laneLastCommits, utf8Prefix, WorkLaneManager } from "../orchestrator/work-lane";
 import { buildSessionBootstrap } from "../persona/bootstrap";
 import { PersonaLoader } from "../persona/persona";
+import { readGatewayRestartHistory } from "../restart-history";
 import type { Store } from "../store";
 import {
 	type ConversationContextRow,
@@ -363,7 +366,7 @@ export interface GatewayServerOptions {
 	/** Canonical persona workspace (symlinks resolved); defaults to `<home>/workspace`. */
 	readonly workspace?: string;
 	readonly startedAt?: string;
-	readonly onStop?: () => void | Promise<void>;
+	readonly onStop?: (reason?: string) => void | Promise<void>;
 	readonly persona?: PersonaLoader;
 	/** Durable SLO recorder started only after the Unix socket is listening. */
 	readonly slo?: SloRecorder;
@@ -393,8 +396,16 @@ export interface GatewayServerOptions {
 	readonly reconcileIntervalMs?: number;
 	/** Mid-work speech gating configuration (issue #71). */
 	readonly interimSpeech?: { readonly maxPerTurn?: number; readonly minGapMs?: number };
+	/** Gateway lease token owned by the booted process, for the cross-process stopping marker. */
+	readonly leaseToken?: string;
+	/** Test seam for the async stopping-marker write; production writes through the home layout. */
+	readonly writeStoppingMarker?: (home: string, marker: GatewayStoppingMarker) => Promise<void>;
 	/** Test seam: outbound secret redaction; production reads its sources from the process env and the broker agent dir. */
 	readonly secretGuard?: SecretGuard;
+	/** Test seam: pre-listener monitor startup operation; production starts the monitor runtime. */
+	readonly monitorStartup?: () => Promise<void>;
+	/** Test seam: pre-listener monitor startup deadline; production uses GATEWAY_STARTING_GRACE_MS. */
+	readonly monitorStartupDeadlineMs?: number;
 }
 interface InboundContext {
 	readonly turnId: string;
@@ -611,7 +622,7 @@ interface Runtime {
 	readonly requesterAnswerDestinations: Map<string, Connection>;
 	/** Terminal reply deliveries remain a restart barrier after their actor settles. */
 	readonly restartTerminalDeliveryIds: Set<string>;
-	/** Read-only runtime-cycle projection (ops.cycle); owns no writes. */
+	/** Runtime-cycle projection (ops.cycle); persists only bounded gate episode timestamps. */
 	readonly cycle: RuntimeCycleProjector;
 	/** Admission cap and retirement for `work.run` lanes. */
 	readonly lanes: LaneGovernor;
@@ -773,6 +784,49 @@ function notifyOwnerRestartCancelled(
 	broadcastDelivery(runtime, delivery);
 }
 
+async function markGatewayStopping(options: GatewayServerOptions): Promise<void> {
+	try {
+		const writeMarker = options.writeStoppingMarker ?? writeGatewayStoppingMarker;
+		await writeMarker(options.config.home, {
+			pid: process.pid,
+			sinceMs: Date.now(),
+			...(options.leaseToken === undefined ? {} : { token: options.leaseToken }),
+		});
+	} catch (error) {
+		console.warn(`gateway stopping marker could not be written: ${diagnostic(error)}`);
+	}
+}
+
+function disposeFailedStartup(runtime: Runtime): void {
+	clearInterval(runtime.reconcileTimer);
+	clearInterval(runtime.deliverySweepTimer);
+	clearInterval(runtime.panelExpirySweepTimer);
+	clearInterval(runtime.stallTimer);
+	clearInterval(runtime.contextMaintenanceTimer);
+	clearInterval(runtime.memoryOpsCleanupTimer);
+	runtime.stopRetention();
+	runtime.monitorRuntime.cancel();
+}
+
+async function awaitMonitorStartup(runtime: Runtime, options: GatewayServerOptions): Promise<void> {
+	const deadlineMs = options.monitorStartupDeadlineMs ?? GATEWAY_STARTING_GRACE_MS;
+	const startup = (options.monitorStartup ?? (() => runtime.monitorRuntime.start()))();
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		await Promise.race([
+			startup,
+			new Promise<never>((_resolve, reject) => {
+				timer = setTimeout(() => {
+					runtime.monitorRuntime.cancel();
+					reject(new Error(`gateway monitor startup deadline exceeded after ${deadlineMs}ms`));
+				}, deadlineMs);
+			}),
+		]);
+	} finally {
+		if (timer !== undefined) clearTimeout(timer);
+	}
+}
+
 export async function startUnixServer(options: GatewayServerOptions): Promise<GatewayServer> {
 	try {
 		await unlink(options.config.socketPath);
@@ -780,8 +834,13 @@ export async function startUnixServer(options: GatewayServerOptions): Promise<Ga
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 	}
 	const runtime = createRuntime(options);
-	void runtime.memory.initialize();
-	await runtime.monitorRuntime.start();
+	try {
+		void runtime.memory.initialize();
+		await awaitMonitorStartup(runtime, options);
+	} catch (error) {
+		disposeFailedStartup(runtime);
+		throw error;
+	}
 	// Catch-up admissions must supersede stale unattempted slots before recovery dispatches them.
 	void runtime.monitors.reconcile();
 	let stopping = false;
@@ -811,16 +870,22 @@ export async function startUnixServer(options: GatewayServerOptions): Promise<Ga
 			clearInterval(runtime.contextMaintenanceTimer);
 			clearInterval(runtime.memoryOpsCleanupTimer);
 			runtime.stopRetention();
-			// Stop accepting new sockets first, but keep existing sockets alive. Then
-			// quiesce every admitted producer before taking the final writer snapshot.
+			// Stop accepting new sockets first, but keep existing sockets alive. Close
+			// monitor admission and stop trigger sources before the async stopping-marker
+			// write, so no webhook or trigger can admit new work during that await.
 			listener.stop(false);
 			runtime.stopBrokerGenerationListener?.();
-			runtime.monitorRuntime.cancel();
+			// Suspend monitor dispatch at the start of shutdown, not after unrelated
+			// requests finish draining, so no new authoring turn starts under teardown.
+			runtime.monitors.dispose();
 			runtime.personaSessions.beginDrain();
+			// Publish the stopping marker before awaiting potentially slow monitor
+			// teardown so liveness probes never mistake this lease for a stalled boot.
+			await markGatewayStopping(options);
+			await runtime.monitorRuntime.stop();
 			await runtime.work.stop();
 			await Promise.all([...runtime.requests]);
 			await Promise.all([...runtime.memoryOperationTasks]);
-			await runtime.monitorRuntime.stop();
 			// Stop persona admission before draining both producers; monitor results
 			// can still persist inbound rows, but they remain queued for the next boot.
 			await Promise.all([runtime.personaSessions.drain(), runtime.monitors.drain()]);
@@ -835,7 +900,7 @@ export async function startUnixServer(options: GatewayServerOptions): Promise<Ga
 			);
 			listener.stop(true);
 			await settleMemory(runtime);
-			await options.onStop?.();
+			await options.onStop?.(reason);
 		})();
 		return stopPromise;
 	};
@@ -987,17 +1052,25 @@ export function startStdioServer(options: GatewayServerOptions): GatewayServer {
 			clearInterval(runtime.contextMaintenanceTimer);
 			clearInterval(runtime.memoryOpsCleanupTimer);
 			runtime.stopRetention();
+			// Close monitor admission and stop trigger sources before the async
+			// stopping-marker write, so no webhook or trigger can admit new work during
+			// that await.
+			runtime.monitors.dispose();
+			runtime.stopBrokerGenerationListener?.();
+			// Suspend monitor dispatch at the start of shutdown, not after unrelated
+			// requests finish draining, so no new authoring turn starts under teardown.
+			runtime.personaSessions.beginDrain();
+			// Publish the stopping marker before awaiting potentially slow monitor
+			// teardown so liveness probes never mistake this lease for a stalled boot.
+			await markGatewayStopping(options);
+			await runtime.monitorRuntime.stop();
 			// Announce the start of stdio shutdown; the stream remains open during teardown.
 			connection.write({ v: PROFILE_VERSION, type: "event", event: "gateway.stopping", payload: { reason } });
-			runtime.stopBrokerGenerationListener?.();
-			runtime.monitorRuntime.cancel();
-			runtime.personaSessions.beginDrain();
 			await runtime.work.stop();
 			// Same producer quiescence as the Unix server: in-flight stdio requests are
 			// tracked and awaited before persona/tail/broker teardown.
 			await Promise.all([...runtime.requests]);
 			await Promise.all([...runtime.memoryOperationTasks]);
-			await runtime.monitorRuntime.stop();
 			// Stop persona admission before draining both producers; monitor results
 			// can still persist inbound rows, but they remain queued for the next boot.
 			await Promise.all([runtime.personaSessions.drain(), runtime.monitors.drain()]);
@@ -1005,7 +1078,7 @@ export function startStdioServer(options: GatewayServerOptions): GatewayServer {
 			await options.broker?.stop();
 			connection.close();
 			await settleMemory(runtime);
-			await options.onStop?.();
+			await options.onStop?.(reason);
 			await connection.settle();
 		})();
 		return stopPromise;
@@ -1445,6 +1518,13 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		() => console.info("reconcile_sweep_skipped subsystem=lane reason=in_flight"),
 	);
 	const reconcileTimer = setInterval(() => {
+		try {
+			const persistenceError = runtime.cycle.observeGateEpisodes();
+			if (persistenceError !== undefined)
+				console.error(`cycle gate observation persistence failed: ${persistenceError}`);
+		} catch (error) {
+			console.error(`cycle gate observation failed: ${diagnostic(error)}`);
+		}
 		alertSilentOrigins(runtime, originSilent);
 		void monitors.reconcile();
 		void personaReconcile().catch((error: unknown) =>
@@ -1613,6 +1693,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 			gjcVersion: () => options.broker?.gjcVersion,
 			brokerRespawnChurn: () =>
 				typeof options.broker?.respawnChurn === "function" ? options.broker.respawnChurn() : false,
+			maxObservationGapMs: Math.max(2 * (options.reconcileIntervalMs ?? 60_000), 1_000),
 		}),
 		lanes,
 		work,
@@ -1918,6 +1999,12 @@ async function handleFrame(
 				connectedAt: new Date().toISOString(),
 			};
 			connection.write({ v: PROFILE_VERSION, type: "negotiated", payload: result.negotiated });
+			// Liveness probes only need gateway.status. Skipping the delivery sweep keeps
+			// the probe cheap and free of ledger side effects during incidents (#998).
+			// The client name is diagnostic and free-form, so never let it suppress
+			// replay for a connection that declared an adapter platform: a custom or
+			// configured adapter may legitimately share the probe's name.
+			if (connection.client?.name === "gajaeway-cli-status" && !connection.adapterDeclared) return;
 			const sweepStartedAt = performance.now();
 			const sweep = (() => {
 				try {
@@ -2016,6 +2103,7 @@ async function handleRequest(
 					pid: process.pid,
 					startedAt: gatewayStartedAt,
 					schemaVersion: options.database.schemaVersion,
+					restartHistory: readGatewayRestartHistory(options.config.home),
 					readiness: (() => {
 						const drainId = runtime.personaSessions.restartDrainId;
 						if (drainId !== undefined) {
@@ -2411,6 +2499,11 @@ async function handleRequest(
 						: request.verb === "work.status"
 							? await runtime.work.status(request.params)
 							: await runtime.work.steer(request.params);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
+		case "work.reports": {
+			const result = await runtime.work.reports(request.params, connection.sessionPrincipal);
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
 		}
