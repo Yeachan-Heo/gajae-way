@@ -512,6 +512,7 @@ export class LaneGovernor {
 					branches: laneBranches(name, record),
 					survivors: [],
 					proofDeadlineAt: Date.now() + this.#retireProofTimeoutMs,
+					proofFetchMaxBytes: this.#proofFetchMaxBytes,
 				};
 				// Plain retire never deletes ignored files other than gjc runtime state: when
 				// any other ignored file is present, retire normally and keep the worktree,
@@ -983,9 +984,12 @@ export class LaneGovernor {
 									// Writers are excluded and the registration still owns the
 									// submodule Git directories that removal deletes; revalidate
 									// nested unpublished history before unregistering.
-									const nestedHistory = await reclaimNestedRepositoryHistory(worktreePath, repositoryPath, {
-										inspectPath: quarantinePath,
-									});
+									const nestedHistory = await reclaimNestedRepositoryHistory(
+										worktreePath,
+										repositoryPath,
+										this.#proofFetchMaxBytes,
+										{ inspectPath: quarantinePath },
+									);
 									if (nestedHistory !== undefined) {
 										this.#log(
 											`lane_reclaim_skipped name=${name} reason=nested_repository_history detail=${sanitizeDiagnostic(nestedHistory)}`,
@@ -1190,7 +1194,11 @@ export class LaneGovernor {
 								};
 							}
 						}
-						const nestedHistory = await reclaimNestedRepositoryHistory(worktreePath, repositoryPath);
+						const nestedHistory = await reclaimNestedRepositoryHistory(
+							worktreePath,
+							repositoryPath,
+							this.#proofFetchMaxBytes,
+						);
 						if (nestedHistory !== undefined) {
 							this.#log(
 								`lane_reclaim_skipped name=${name} reason=nested_repository_history detail=${sanitizeDiagnostic(nestedHistory)}`,
@@ -1356,9 +1364,12 @@ export class LaneGovernor {
 							// Writers are excluded, so any nested unpublished refs a lingering
 							// worker created before termination are now stable. Revalidate before
 							// unregistering the worktree, which deletes its submodule Git dirs.
-							const movedNestedHistory = await reclaimNestedRepositoryHistory(worktreePath, repositoryPath, {
-								inspectPath: quarantinePath,
-							});
+							const movedNestedHistory = await reclaimNestedRepositoryHistory(
+								worktreePath,
+								repositoryPath,
+								this.#proofFetchMaxBytes,
+								{ inspectPath: quarantinePath },
+							);
 							if (movedNestedHistory !== undefined) {
 								this.#log(
 									`lane_reclaim_skipped name=${name} reason=nested_repository_history detail=${sanitizeDiagnostic(movedNestedHistory)}`,
@@ -4297,6 +4308,8 @@ type LaneWorktreeCleanup = {
 	readonly survivors: readonly ProofSource[];
 	/** Epoch millis after which proof fetches stop; shared by every proof round of one retirement. */
 	readonly proofDeadlineAt: number;
+	/** Byte cap for objects a proof fetch may add to the temporary proof repository. */
+	readonly proofFetchMaxBytes: number;
 };
 
 function uniqueSiblingPath(target: string, label: string): string {
@@ -4561,6 +4574,7 @@ async function runRepositoryGit(
 		readonly timeoutMs?: number;
 		readonly input?: string;
 		readonly env?: Record<string, string | undefined>;
+		readonly storageLimit?: { readonly directory: string; readonly maxBytes: number };
 	} = {},
 ) {
 	// Repository config is worker-controlled in a lane, so every ref-writing proof
@@ -4968,6 +4982,7 @@ async function fetchProofShas(
 	handle: RepositoryHandle,
 	survivors: readonly ProofSource[],
 	deadlineAt: number,
+	maxBytes: number,
 	envFor: (origin: string) => Record<string, string | undefined>,
 ): Promise<{ readonly shas: string[]; readonly errors: string[]; readonly survived: number }> {
 	if (survivors.length === 0) return { shas: [], errors: ["no origin remote to verify against"], survived: 0 };
@@ -4988,16 +5003,26 @@ async function fetchProofShas(
 		const fetched = await runRepositoryGit(
 			handle,
 			["fetch", "--no-tags", "--no-write-fetch-head", "--", url, ...refspecs],
-			{ timeoutMs: remaining, env: envFor(url) },
+			{
+				timeoutMs: remaining,
+				env: envFor(url),
+				storageLimit: { directory: handle.cwd, maxBytes },
+			},
 		).catch((error: unknown) => ({ exitCode: -1, failure: error }));
 		// Fetch stderr can echo the raw URL and its credentials; reasons carry only the label.
 		if (fetched.exitCode !== 0) {
-			const timedOut =
-				"failure" in fetched &&
-				fetched.failure instanceof ProtocolError &&
-				(fetched.failure.detail as { reasonCode?: string } | undefined)?.reasonCode === "git_command_timeout";
+			const failureCode =
+				"failure" in fetched && fetched.failure instanceof ProtocolError
+					? (fetched.failure.detail as { reasonCode?: string } | undefined)?.reasonCode
+					: undefined;
 			errors.push(
-				`${label}: ${timedOut ? `git fetch timed out after ${remaining}ms` : `git fetch exited ${fetched.exitCode}`}`,
+				`${label}: ${
+					failureCode === "git_command_timeout"
+						? `git fetch timed out after ${remaining}ms`
+						: failureCode === "git_command_storage_limit"
+							? `git fetch exceeded the proof storage budget of ${maxBytes} bytes`
+							: `git fetch exited ${fetched.exitCode}`
+				}`,
 			);
 			continue;
 		}
@@ -5098,8 +5123,12 @@ async function unlandedRepositoryCommits(
 		const init = await runGit(["init", "--bare", "--template="], { cwd: scratch, env: baseEnv });
 		if (init.exitCode !== 0)
 			return `cannot verify that lane commits exist in a surviving repository: proof repository could not be initialized`;
-		const proof = await fetchProofShas({ cwd: scratch }, survivors, cleanup.proofDeadlineAt, (origin) =>
-			proofFetchEnv(baseEnv, origin),
+		const proof = await fetchProofShas(
+			{ cwd: scratch },
+			survivors,
+			cleanup.proofDeadlineAt,
+			cleanup.proofFetchMaxBytes,
+			(origin) => proofFetchEnv(baseEnv, origin),
 		);
 		if (proof.survived === 0)
 			return `cannot verify that lane commits exist in a surviving repository: ${proof.errors.join("; ")}`;
@@ -5496,6 +5525,7 @@ async function unkeptNestedRepositories(cleanup: LaneWorktreeCleanup, root: Chec
 async function reclaimNestedRepositoryHistory(
 	worktreePath: string,
 	repositoryPath: string,
+	proofFetchMaxBytes: number,
 	options: { readonly inspectPath?: string } = {},
 ): Promise<string | undefined> {
 	const inspectPath = options.inspectPath ?? worktreePath;
@@ -5512,6 +5542,7 @@ async function reclaimNestedRepositoryHistory(
 		branches: [],
 		survivors: [],
 		proofDeadlineAt: Date.now() + RECLAIM_REMOTE_FETCH_TIMEOUT_MS,
+		proofFetchMaxBytes,
 	};
 	return await unkeptNestedRepositories(cleanup, root);
 }

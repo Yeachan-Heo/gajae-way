@@ -3059,6 +3059,34 @@ test("reflog-only submodule commits block reclamation", async () => {
 	}
 });
 
+test("nested-history proof retains the lane when its fetch exceeds the storage budget", async () => {
+	const f = await fixture({ proofFetchMaxBytes: 1024 });
+	try {
+		const name = "submodule-proof-storage-limit";
+		const paths = await managedWorktree(f, name);
+		await addInitializedSubmodule(f, paths, name);
+		// New source history arrives after the lane clone; the proof fetch must not
+		// exhaust the temporary filesystem on a low-disk gateway.
+		const subSrc = join(f.directory, `sub-src-${name}`);
+		await writeFile(join(subSrc, "large.bin"), Buffer.alloc(256 * 1024, 7));
+		git(["add", "large.bin"], subSrc);
+		git(["commit", "-q", "-m", "large source history"], subSrc);
+		persistJob(f.database, name, paths, "done", NOW - DAY - 1);
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		expect(savedJob(f.database, name).reclaimedAt).toBeUndefined();
+		expect(existsSync(paths.worktreePath)).toBe(true);
+		expect(
+			f.logs.some(
+				(line) =>
+					line.startsWith(`lane_reclaim_skipped name=${name} reason=nested_repository_history`) &&
+					line.includes("proof storage budget"),
+			),
+		).toBe(true);
+	} finally {
+		await f.close();
+	}
+});
+
 test("restart finalization retains a quarantined worktree until its host is positively excluded", async () => {
 	const f = await fixture();
 	try {
