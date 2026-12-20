@@ -252,7 +252,7 @@ describe("agy engine end-to-end", () => {
 			await rm(home, { recursive: true, force: true });
 		}
 	}, 20_000);
-	test("first AGY use invalidates an incompatible persisted GJC model override and falls back to config model", async () => {
+	test("first AGY use preserves an incompatible persisted GJC model override and falls back to config model", async () => {
 		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-e2e-model-"));
 		const binDir = join(home, "bin");
 		const stateDir = join(home, "agy-state");
@@ -349,7 +349,9 @@ describe("agy engine end-to-end", () => {
 		}
 		const check = await Store.openReadonly(join(home, "gateway.db"));
 		try {
-			expect(check.bindings.modelGet("slack/channel/C-MODEL")).toBeUndefined();
+			// The owner's GJC-only selection is preserved for a later cutover; AGY only
+			// falls back to the configured model for this engine.
+			expect(check.bindings.modelGet("slack/channel/C-MODEL")?.selection).toEqual({ preset: "gjc-only" });
 		} finally {
 			check.close();
 			await rm(home, { recursive: true, force: true });

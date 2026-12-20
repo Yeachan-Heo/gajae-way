@@ -624,3 +624,12 @@ test("concurrent reloads serialize stale reads and keep the latest default model
 	);
 	expect(port.models.at(-1)?.selection).toBe("provider/model-v2");
 });
+
+test("agy config rejects service tiers it cannot apply", () => {
+	expect(() => parseConfigFile({ schemaVersion: 1, engine: "agy", serviceTier: "priority" })).toThrow(
+		/not supported by the agy engine/,
+	);
+	for (const serviceTier of ["none", "auto", "default"] as const)
+		expect(parseConfigFile({ schemaVersion: 1, engine: "agy", serviceTier }).serviceTier).toBe(serviceTier);
+	expect(parseConfigFile({ schemaVersion: 1, engine: "gjc", serviceTier: "priority" }).serviceTier).toBe("priority");
+});

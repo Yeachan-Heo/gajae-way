@@ -3674,14 +3674,18 @@ async function sendChat(
 		// message queued behind it.
 		const replyText = await runtime.personaSessions.runModelCommand(key, async (apply) => {
 			const outcome = applyModelCommand(userText, key, origin, options.database, runtime.config.model);
-			let change = outcome.rebind;
+			const change = outcome.rebind;
 			if (!change) return outcome.text;
 			if (change.kind === "set" && runtime.config.engine === "agy") {
+				// Refuse an unusable selection before touching the live session, but keep
+				// the owner's selection as typed in `conversation_model`. The AGY session
+				// port resolves a GJC profile preset for the live session itself, so the
+				// shared override never becomes an AGY model id that a later GJC cutover
+				// would consume as a profile ID.
 				const validated = await validateAgyModelSelection(change.selection, runtime.config.gjc.agentDir);
 				if (!validated.ok) {
 					return `could not set the model to **${describeSelection(change.selection)}**: ${validated.error}. The previous model stays in effect.`;
 				}
-				change = { ...change, selection: validated.selection };
 			}
 			const selection = change.kind === "set" ? change.selection : runtime.config.model;
 			if (!selection) throw new Error("/model clear produced a rebind without a configured gateway default");
@@ -4722,18 +4726,15 @@ async function createInboundTurnLifecycle(
 	].join("\n\n");
 	let modelOverride = options.database.bindings.modelGet(key)?.selection;
 	if (modelOverride !== undefined && runtime.config.engine === "agy") {
+		// Validate for this engine without rewriting the shared override: it stores
+		// the owner's selection as typed, so a GJC profile preset must survive here
+		// and resolve to an AGY selector only inside the AGY session port. An
+		// override AGY cannot serve falls back to the configured model for this
+		// engine and is preserved for a later cutover back to GJC.
 		const validated = await validateAgyModelSelection(modelOverride, runtime.config.gjc.agentDir);
 		if (!validated.ok) {
-			options.database.transaction((tx) => {
-				options.database.bindings.modelClear(tx, key);
-			});
-			console.warn(`model_override_invalidated origin=${key} reason=${validated.error}`);
+			console.warn(`model_override_incompatible engine=agy origin=${key} action=fallback reason=${validated.error}`);
 			modelOverride = undefined;
-		} else if (!Bun.deepEquals(validated.selection, modelOverride)) {
-			options.database.transaction((tx) => {
-				options.database.bindings.modelSet(tx, key, validated.selection, "agy-migration");
-			});
-			modelOverride = validated.selection;
 		}
 	}
 	const effectiveModel = modelOverride ?? runtime.config.model;

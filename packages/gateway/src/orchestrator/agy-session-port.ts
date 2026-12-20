@@ -13,7 +13,12 @@ import {
 	type SendReceipt,
 	type StatusReport,
 } from "@gajae-gateway/subsession";
-import type { AgyEngineConfig, GjcModelSelection, GjcServiceTier } from "../config";
+import {
+	type AgyEngineConfig,
+	type GjcModelSelection,
+	type GjcServiceTier,
+	isServiceTierSupportedByEngine,
+} from "../config";
 import { installLaneGuard } from "../guard/gh-guard";
 import type { Store } from "../store";
 import type { BrokerAuthority } from "../store/groups/bindings";
@@ -80,40 +85,30 @@ export interface AgyProcessControl {
 }
 
 /**
- * Migrates persisted conversation model overrides from a GJC configuration to
- * AGY selections. Supported GJC profiles resolve to their AGY model id; overrides
- * that cannot run on AGY are removed so the configured/default model can serve
- * the next turn instead of failing forever with invalid_model. Owners can pick a
- * replacement with /model.
+ * Reports persisted conversation model overrides that the AGY engine cannot
+ * serve. The shared `conversation_model` row is deliberately not rewritten:
+ * it stores the owner's selection as typed, and AGY resolves GJC profile presets
+ * to an AGY selector only for the live session. Writing the AGY selector back
+ * used to turn a profile ID such as `agy-balanced` into `gemini-4-pro:high`,
+ * which a later cutover to GJC would feed to `model.profile.set` as a profile ID.
  */
-export async function migrateAgyModelOverrides(
+export async function inspectAgyModelOverrides(
 	database: Store,
 	agentDir: string | undefined,
 	log?: (line: string) => void,
-): Promise<{ readonly migrated: number; readonly invalidated: number }> {
-	let migrated = 0;
-	let invalidated = 0;
+): Promise<{ readonly checked: number; readonly incompatible: number }> {
+	let checked = 0;
+	let incompatible = 0;
 	for (const override of database.bindings.modelOverrides()) {
+		checked += 1;
 		const validation = await validateAgyModelSelection(override.selection, agentDir);
-		if (!validation.ok) {
-			database.transaction((tx) => {
-				database.bindings.modelClear(tx, override.originKey);
-			});
-			invalidated += 1;
-			log?.(
-				`agy_model_override_invalidated origin=${override.originKey} reason=${sanitizeDiagnostic(validation.error)}`,
-			);
-			continue;
-		}
-		if (!Bun.deepEquals(validation.selection, override.selection)) {
-			database.transaction((tx) => {
-				database.bindings.modelSet(tx, override.originKey, validation.selection, override.setBy ?? "agy-migration");
-			});
-			migrated += 1;
-			log?.(`agy_model_override_migrated origin=${override.originKey}`);
-		}
+		if (validation.ok) continue;
+		incompatible += 1;
+		log?.(
+			`agy_model_override_incompatible origin=${override.originKey} reason=${sanitizeDiagnostic(validation.error)}`,
+		);
 	}
-	return { migrated, invalidated };
+	return { checked, incompatible };
 }
 
 export interface AgySessionPortOptions {
@@ -1064,6 +1059,16 @@ export class AgySessionPort implements SessionPort {
 		await this.#awaitRecovery();
 		const repo = resolve(input.repo || this.#workspace);
 		this.#database.bindings.assertOwnedSession(input.sessionId, repo, this.#authority);
+		// AGY exposes no processing-tier control. Returning `changed: false` for a
+		// tier that would have cost more (or routed differently) under GJC made
+		// callers cache it as applied, so a non-neutral tier is refused instead.
+		if (!isServiceTierSupportedByEngine("agy", input.tier))
+			throw new GjcCliError(
+				`agy does not support service tier ${input.tier}; the model's default processing tier is used`,
+				0,
+				"",
+				{ code: "unsupported_service_tier", outcomeCertainty: "not-applied", retryability: "no" },
+			);
 		return { changed: false };
 	}
 
@@ -1706,7 +1711,7 @@ export class AgySessionPort implements SessionPort {
 	}
 
 	async #reconcileInterruptedOperations(): Promise<void> {
-		await migrateAgyModelOverrides(this.#database, this.#gjcAgentDir, this.#log);
+		await inspectAgyModelOverrides(this.#database, this.#gjcAgentDir, this.#log);
 		const core = this.#database.core;
 		const keys = [...core.metaKeysInRange("agy_op:", "agy_op;")];
 		const unresolvedOpRefs = new Set<string>();

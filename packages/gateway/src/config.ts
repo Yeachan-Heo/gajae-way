@@ -179,6 +179,20 @@ const GJC_SERVICE_TIERS: readonly GjcServiceTier[] = [
 	"claude-only",
 ];
 
+/**
+ * AGY has no processing-tier control: a turn runs at the model's default
+ * processing tier and the CLI exposes no equivalent of GJC's `service_tier.set`.
+ * These values ask for nothing beyond that default, so the agy engine accepts
+ * them as no-ops. Every other tier would be silently dropped, which is why the
+ * config parser rejects it instead.
+ */
+export const AGY_SERVICE_TIERS: readonly GjcServiceTier[] = ["none", "auto", "default"];
+
+/** True when `tier` would actually take effect on `engine`, or requests no tier change. */
+export function isServiceTierSupportedByEngine(engine: GatewayEngine, tier: GjcServiceTier | undefined): boolean {
+	return tier === undefined || engine !== "agy" || AGY_SERVICE_TIERS.includes(tier);
+}
+
 export interface GatewayConfigFile {
 	readonly schemaVersion: typeof CONFIG_SCHEMA_VERSION;
 	readonly logVerbosity?: "debug" | "info" | "warn" | "error";
@@ -1106,6 +1120,11 @@ export function parseConfigFile(value: unknown): GatewayConfigFile {
 	const agy = parseAgyConfig(input.agy);
 	const model = parseModel(input.model);
 	const serviceTier = parseServiceTier(input.serviceTier);
+	if (engine === "agy" && !isServiceTierSupportedByEngine(engine, serviceTier))
+		throw new ConfigError(
+			"config_invalid",
+			`serviceTier "${serviceTier}" is not supported by the agy engine: agy has no processing-tier control, so only ${AGY_SERVICE_TIERS.join(", ")} are accepted; remove serviceTier or use one of those`,
+		);
 	const runtime = parseRuntimeConfig(input.runtime);
 	const sqlite = parseSqliteConfig(input.sqlite);
 	const rawSocketPath = optionalString(input.socketPath, "socketPath");

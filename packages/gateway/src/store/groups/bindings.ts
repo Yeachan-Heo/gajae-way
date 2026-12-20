@@ -669,6 +669,13 @@ export class BindingsGroup {
 			readonly targetAuthority: BrokerAuthority;
 			readonly evidence: string;
 			readonly disposition?: "quarantine";
+			/**
+			 * Per-conversation model overrides the target engine cannot consume. They
+			 * are cleared in the same transaction as the authority change, so a fresh
+			 * authority can never read a previous engine's selector as its own profile
+			 * or model id. An override valid for both engines is left untouched.
+			 */
+			readonly invalidateModelOverrides?: readonly string[];
 		},
 	): string {
 		const target = brokerAuthorityKey(input.targetAuthority);
@@ -797,6 +804,7 @@ export class BindingsGroup {
 			"INSERT INTO broker_retired_sessions(session_id, cutover_id) VALUES (?, ?) ON CONFLICT(session_id) DO NOTHING",
 		);
 		for (const sessionId of retired) retire.run(tx, sessionId, id);
+		for (const originKey of input.invalidateModelOverrides ?? []) this.modelClear(tx, originKey);
 		this.#db.prepare("UPDATE sessions SET epoch = epoch + 1, gjc_session_id = '', turn_count = 0").run(tx);
 		this.setAuthority(tx, input.targetAuthority);
 		return id;

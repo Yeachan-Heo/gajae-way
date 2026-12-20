@@ -3511,7 +3511,7 @@ describe("AgySessionPort", () => {
 		}
 	});
 
-	test("migrates or invalidates persisted conversation model overrides for the agy engine", async () => {
+	test("preserves persisted conversation model overrides while reporting those agy cannot serve", async () => {
 		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-model-migrate-"));
 		const workspace = join(home, "workspace");
 		const agentDir = join(home, "gjc-agent");
@@ -3551,12 +3551,58 @@ describe("AgySessionPort", () => {
 				authority,
 				log: (line) => logs.push(line),
 			});
-			await port.bind({ originKey: "slack/dm/MODEL-WAIT", epoch: 1, repo: workspace });
-			expect(store.bindings.modelGet("slack/dm/MODEL-OLD")).toBeUndefined();
-			expect(store.bindings.modelGet("slack/dm/MODEL-GOOD")?.selection).toEqual({ preset: "gemini-4-pro:high" });
+			const binding = await port.bind({ originKey: "slack/dm/MODEL-WAIT", epoch: 1, repo: workspace });
+			// Applying a resolvable GJC profile stores the normalized AGY selector only
+			// in the engine-local session state, never in the shared override row.
+			await port.setModel({ sessionId: binding.sessionId, repo: workspace, selection: { preset: "agy-balanced" } });
+			expect(store.bindings.modelGet("slack/dm/MODEL-WAIT")).toBeUndefined();
+			// The shared override keeps the owner's selection as typed: an AGY
+			// selector written back here would later be consumed by GJC as a profile id.
+			expect(store.bindings.modelGet("slack/dm/MODEL-OLD")?.selection).toEqual({ preset: "gjc-only" });
+			expect(store.bindings.modelGet("slack/dm/MODEL-GOOD")?.selection).toEqual({ preset: "agy-balanced" });
 			expect(store.bindings.modelGet("slack/dm/MODEL-LITERAL")?.selection).toBe("claude-opus-5-5:high");
-			expect(logs.some((line) => line.includes("agy_model_override_invalidated"))).toBe(true);
-			expect(logs.some((line) => line.includes("agy_model_override_migrated"))).toBe(true);
+			expect(logs.some((line) => line.includes("agy_model_override_incompatible origin=slack/dm/MODEL-OLD"))).toBe(
+				true,
+			);
+			expect(logs.some((line) => line.includes("agy_model_override_migrated"))).toBe(false);
+			expect(logs.some((line) => line.includes("agy_model_override_invalidated"))).toBe(false);
+		} finally {
+			store.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("refuses service tiers the agy engine cannot apply", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-service-tier-"));
+		const workspace = join(home, "workspace");
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store = await Store.open(join(home, "gateway.db"), { authority });
+		try {
+			const port = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+			});
+			const binding = await port.bind({ originKey: "slack/dm/SERVICE-TIER", epoch: 1, repo: workspace });
+			for (const tier of ["none", "auto", "default"] as const)
+				expect(await port.setServiceTier({ sessionId: binding.sessionId, repo: workspace, tier })).toEqual({
+					changed: false,
+				});
+			for (const tier of ["priority", "flex", "scale"] as const)
+				await expect(
+					port.setServiceTier({ sessionId: binding.sessionId, repo: workspace, tier }),
+				).rejects.toMatchObject({
+					details: { code: "unsupported_service_tier" },
+				});
 		} finally {
 			store.close();
 			await rm(home, { recursive: true, force: true });
