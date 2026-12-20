@@ -112,7 +112,13 @@ export interface MonitorFirstAttemptBindSummary {
 }
 
 const MONITOR_FAILURE_DETAIL_LIMIT = 500;
-const MONITOR_FAILURE_CLASSIFICATION_KEYS = ["phase", "attempt", "operation", "cliSubcommand"] as const;
+const MONITOR_FAILURE_CLASSIFICATION_KEYS = [
+	"phase",
+	"attempt",
+	"dispatch_attempt",
+	"operation",
+	"cliSubcommand",
+] as const;
 const MONITOR_FAILURE_CLASSIFICATION_KEY_SET = new Set<string>(MONITOR_FAILURE_CLASSIFICATION_KEYS);
 
 interface MonitorFailureMetadataRange {
@@ -177,7 +183,7 @@ function fitMonitorFailureMetadata(record: Record<string, unknown>, limit: numbe
 		for (const key of MONITOR_FAILURE_CLASSIFICATION_KEYS) {
 			if (!(key in record)) continue;
 			const value = record[key];
-			if (key === "attempt" && typeof value === "number") minimal[key] = value;
+			if ((key === "attempt" || key === "dispatch_attempt") && typeof value === "number") minimal[key] = value;
 			else if (typeof value === "string") {
 				const overhead = JSON.stringify({ ...minimal, [key]: "" }).length;
 				minimal[key] = value.slice(0, Math.max(0, limit - overhead));
@@ -327,8 +333,19 @@ const TERMINAL_MONITOR_EVENT =
 	"stage IN ('delivered','authored_no_delivery','failed_no_retry','skipped','contract_unmet')";
 const IN_FLIGHT_MONITOR_STAGES = "'admitted','batched','dispatched','failed'";
 
-/** Extract the dispatch attempt persisted in a failure detail evidence object. */
-function failureAttemptFromDetail(detail: string): number | undefined {
+/**
+ * Extract the logical dispatch attempt persisted in a failure detail evidence
+ * object. Bind-phase rows also persist their physical bind count in `attempt`
+ * (the historical field), so explicit `dispatch_attempt` wins; legacy rows
+ * without it stored the logical dispatch number in `attempt`.
+ */
+function failureDispatchAttemptFromDetail(detail: string): number | undefined {
+	let dispatchAttempt: number | undefined;
+	for (const match of detail.matchAll(/"dispatch_attempt"\s*:\s*(\d+)/g)) {
+		const parsed = Number(match[1]);
+		if (Number.isSafeInteger(parsed) && parsed > 0) dispatchAttempt = parsed;
+	}
+	if (dispatchAttempt !== undefined) return dispatchAttempt;
 	let attempt: number | undefined;
 	for (const match of detail.matchAll(/"attempt"\s*:\s*(\d+)/g)) {
 		const parsed = Number(match[1]);
@@ -1428,10 +1445,31 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 	eventRecordBindAttempt(eventId: string): number {
 		const key = `monitor_bind_attempts:${eventId}`;
 		const current = parseMonitorBindAttemptRecord(this.#core.metaGet(key));
-		const committed = current === undefined ? 0 : current.invoked ? current.attempt : Math.max(0, current.attempt - 1);
+		const committed =
+			current === undefined
+				? this.#priorBindFailureCount(eventId)
+				: current.invoked
+					? current.attempt
+					: Math.max(0, current.attempt - 1);
 		const next = committed + 1;
 		this.#core.metaSet(key, JSON.stringify({ attempt: next, invoked: false } satisfies MonitorBindAttemptRecord));
 		return next;
+	}
+
+	/**
+	 * Legacy (pre-v66) events have no bind-attempt metadata. A prior persisted bind
+	 * failure proves an earlier physical bind occurred, so a replay must not be
+	 * assigned the first physical bind attempt.
+	 */
+	#priorBindFailureCount(eventId: string): number {
+		const rows = this.#db
+			.prepare("SELECT code, detail FROM monitor_failures WHERE event_id = ?")
+			.all(eventId) as Array<{ code: string; detail: string }>;
+		let failures = 0;
+		for (const row of rows) {
+			if (row.code === "session_bind_failed" || monitorFailureMetadata(row.detail)?.phase === "bind") failures++;
+		}
+		return failures;
 	}
 
 	/** Mark the reserved bind attempt as physically invoked before calling the session port. */
@@ -1524,14 +1562,14 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		const normalAttempts = new Set<number>();
 		let ambiguousNormal = false;
 		for (const failure of normalRows) {
-			const attempt = failureAttemptFromDetail(failure.detail);
+			const attempt = failureDispatchAttemptFromDetail(failure.detail);
 			if (attempt === undefined) ambiguousNormal = true;
 			else normalAttempts.add(attempt);
 		}
 		const eligible: number[] = [];
 		const claimedAttempts = new Set<number>();
 		for (const failure of pending) {
-			const attempt = failureAttemptFromDetail(failure.detail);
+			const attempt = failureDispatchAttemptFromDetail(failure.detail);
 			if (normalRows.length > 0) {
 				// A normal failure exists in this budget: only persisted attempt
 				// evidence can prove this shutdown belongs to a distinct interrupted
@@ -1997,16 +2035,18 @@ ORDER BY o.event_id LIMIT ?`,
 		};
 		const normalRows = rows.slice(0, -1).filter((failure) => failure.code !== "gateway_shutdown" && inBudget(failure));
 		if (normalRows.length === 0) return latest.code;
-		const shutdownAttempt = failureAttemptFromDetail(latest.detail);
+		const shutdownAttempt = failureDispatchAttemptFromDetail(latest.detail);
 		if (shutdownAttempt !== undefined) {
-			const sameAttempt = normalRows.filter((failure) => failureAttemptFromDetail(failure.detail) === shutdownAttempt);
+			const sameAttempt = normalRows.filter(
+				(failure) => failureDispatchAttemptFromDetail(failure.detail) === shutdownAttempt,
+			);
 			if (sameAttempt.length > 0) return sameAttempt.at(-1)?.code;
 		}
 		// Ambiguous histories keep normal-failure backoff instead of treating the
 		// trailing shutdown row as an independent exempt interruption.
 		if (
 			shutdownAttempt === undefined ||
-			normalRows.some((failure) => failureAttemptFromDetail(failure.detail) === undefined)
+			normalRows.some((failure) => failureDispatchAttemptFromDetail(failure.detail) === undefined)
 		)
 			return normalRows.at(-1)?.code;
 		return latest.code;

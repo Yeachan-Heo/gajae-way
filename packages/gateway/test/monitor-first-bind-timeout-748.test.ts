@@ -1160,6 +1160,94 @@ test("startup recovery discards a pre-invoke bind reservation so the first physi
 	}
 });
 
+test("legacy failed-event replay seeds prior bind state so readiness does not count it as first-attempt (#748)", async () => {
+	const home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-legacy-bind-replay-"));
+	const path = join(home, "gateway.db");
+	try {
+		const database = await Store.open(path);
+		const registry = new MonitorRegistry(database);
+		const monitor = registry.add({
+			name: "legacy-bind-replay",
+			trigger: { kind: "cron", schedule: "* * * * *" },
+			eventTypes: ["test.legacy_bind_replay"],
+			burstPolicy: "serialize",
+		});
+		const originKey = `monitor/eventtype/test.legacy_bind_replay/parent=${monitor.monitorId}`;
+		const eventId = crypto.randomUUID();
+		database.transaction((tx) => {
+			database.monitors.eventCreate(tx, {
+				eventId,
+				monitorId: monitor.monitorId,
+				eventType: "test.legacy_bind_replay",
+				payloadJson: "{}",
+				firedAt: new Date().toISOString(),
+			});
+			database.monitors.eventIncrementAttempts(tx, eventId);
+			database.monitors.eventUpdate(tx, eventId, "failed");
+			database.monitors.failureRecord(
+				tx,
+				eventId,
+				"session_bind_failed",
+				`dispatch phase failed (session_bind_failed): legacy timeout ${JSON.stringify({
+					phase: "bind",
+					sessionId: null,
+					origin: originKey,
+					attempt: 1,
+				})}`,
+			);
+		});
+		const raw = new Database(path);
+		try {
+			raw
+				.query("UPDATE monitor_events SET updated_at = ? WHERE event_id = ?")
+				.run(new Date(Date.now() - 11 * 60_000).toISOString(), eventId);
+			expect(raw.query("SELECT value FROM meta WHERE key = ?").get(`monitor_bind_attempts:${eventId}`)).toBeNull();
+		} finally {
+			raw.close();
+		}
+		let bindAttempts = 0;
+		const port: Partial<SessionPort> = {
+			bind: async () => {
+				bindAttempts++;
+				throw new GjcCliUnavailableError(
+					'request timed out after 30000ms queue=5 occupancy=4 operation=session.create cliSubcommand="sdk request"',
+				);
+			},
+			runExclusive: async (_, fn) => fn(),
+		};
+		const pipeline = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort: port as SessionPort,
+			memory: { enqueue: () => "intent", enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+			repo: join(home, "workspace"),
+			model: undefined,
+			serviceTier: undefined,
+		});
+		await pipeline.reconcile();
+		expect(bindAttempts).toBe(1);
+		const failure = database.monitors.failure(eventId);
+		expect(failure?.code).toBe("session_bind_failed");
+		expect(failure?.detail).toContain('"attempt":2');
+		expect(failure?.detail).toContain('"dispatch_attempt":3');
+		expect(pipeline.sessionSafetyState(originKey).firstAttemptBindFailures).toBe(0);
+		const persisted = new Database(path, { readonly: true });
+		try {
+			const state = persisted.query("SELECT value FROM meta WHERE key = ?").get(`monitor_bind_attempts:${eventId}`) as {
+				value: string;
+			} | null;
+			expect(JSON.parse(state?.value ?? "null")).toEqual({ attempt: 2, invoked: true });
+		} finally {
+			persisted.close();
+		}
+		database.close();
+	} finally {
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
 test("startup recovery records an inline-recovered first bind observation independently of the retry budget (#748)", async () => {
 	const home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-startup-inline-bind-"));
 	const path = join(home, "gateway.db");

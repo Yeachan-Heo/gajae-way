@@ -2873,7 +2873,8 @@ export class MonitorPropagator {
 						for (const row of leased) {
 							if (recovered.has(row.event_id)) continue;
 							const bindAttempt = dispatchPhase === "bind" ? bindAttemptCounts?.get(row.event_id) : undefined;
-							const attempt = bindAttempt ?? row.dispatch_attempts + 1;
+							const dispatchAttempt = row.dispatch_attempts + 1;
+							const attempt = bindAttempt ?? dispatchAttempt;
 							const failed = this.#database.monitors.eventFencedFail(
 								tx,
 								row.event_id,
@@ -2891,9 +2892,7 @@ export class MonitorPropagator {
 									sessionId: boundSessionId ?? null,
 									origin: sessionOriginKey,
 									attempt,
-									...(bindAttempt !== undefined && bindAttempt !== row.dispatch_attempts + 1
-										? { dispatch_attempt: row.dispatch_attempts + 1 }
-										: {}),
+									...(dispatchPhase === "bind" ? { dispatch_attempt: dispatchAttempt } : {}),
 								})}`,
 								now(),
 								false,
