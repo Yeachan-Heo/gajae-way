@@ -19,7 +19,7 @@ export type PendingImage = {
 	readonly audited?: boolean;
 	/** The intent started as live ingress, so a retry may still select its destination. */
 	readonly live?: boolean;
-	/** The gateway explicitly declined this send: no work ran, so no quota-charged tombstone. */
+	/** Gateway policy or adapter pre-send policy declined this send: no work ran, so no quota-charged tombstone. */
 	readonly declined?: boolean;
 	/** A restore turned this completion into a replay target; it is already queued. */
 	readonly restored?: boolean;
