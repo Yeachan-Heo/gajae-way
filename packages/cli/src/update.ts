@@ -353,6 +353,8 @@ export async function runUpdate(options: RunUpdateOptions): Promise<UpdateResult
 		return { current, latest, tag: release.tag, repo, checkedOnly: true, upToDate: false, installed: [] };
 	if (binDir === undefined) throw new Error("run the update from a compiled gajaeway binary, or pass --bin-dir DIR");
 
+	// Keep services out through launch, even after releasing the worker's update lease.
+	await using _services = await acquireLease(options.home, "services");
 	let lease: Lease;
 	try {
 		lease = await acquireLease(options.home, "update");
@@ -663,6 +665,7 @@ async function defaultQueueRestart(
 		trigger,
 		gatewaySocketPath,
 		gjcVersionToPinAfterBrokerRestart: gjcVersion,
+		servicesLeaseHeld: true,
 	});
 	return { receiptId: receipt.id, supervisorPid };
 }
