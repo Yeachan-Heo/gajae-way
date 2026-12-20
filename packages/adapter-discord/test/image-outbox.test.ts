@@ -682,6 +682,42 @@ describe("ImageOutbox", () => {
 		]);
 	});
 
+	test("a restore does not replay a completed DM beyond the replay horizon", async () => {
+		const outbox = new ImageOutbox(path);
+		// An already-delivered DM older than the horizon cannot be rediscovered by the
+		// restore's rewind, so replaying it would post a duplicate turn instead of
+		// restoring lost work. It stays completion evidence until reclamation drops it.
+		const aged = {
+			messageId: recentSnowflake(1, Date.now() - 31 * 24 * 60 * 60 * 1000),
+			channelId: "old-dm",
+			completed: true,
+			completedAt: Date.now() - 40 * 24 * 60 * 60 * 1000,
+			dm: true,
+			sourceIdentity: "attachment-1",
+		};
+		const recent = {
+			messageId: recentSnowflake(2),
+			channelId: "recent-dm",
+			completed: true,
+			completedAt: 1,
+			dm: true,
+			sourceIdentity: "attachment-2",
+		};
+		await outbox.put(aged);
+		await outbox.put(recent);
+		await outbox.invalidateCompleted(() => true);
+		expect(await new ImageOutbox(path).load()).toEqual([
+			aged,
+			{
+				messageId: recent.messageId,
+				channelId: recent.channelId,
+				sourceIdentity: recent.sourceIdentity,
+				dm: true,
+				restored: true,
+			},
+		]);
+	});
+
 	test("restoring completion tombstones preserves declined rows as fences", async () => {
 		const outbox = new ImageOutbox(path);
 		const dm = {

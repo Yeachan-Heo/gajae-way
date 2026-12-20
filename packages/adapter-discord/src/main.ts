@@ -2856,9 +2856,39 @@ export class ReconnectingGateway {
 	}
 
 	/**
+	 * Completed rows whose source message is past the replay horizon protect
+	 * nothing: a restore rewinds every watermark only to that floor and history
+	 * never reads older, so the row can never suppress a replayed send. Keeping
+	 * it only spends the global completion quota. This is the routine reclamation
+	 * for rows watermark compaction cannot reach, and it deliberately covers DMs:
+	 * a DM ages out of the bounded known-DM set with no watermark at all, so
+	 * excluding it would let completed DMs fill the quota until an operator
+	 * intervened. Message age alone proves unreachability, so this does not wait
+	 * for a pass that read every target; a short outage elsewhere must not pin
+	 * aged evidence forever.
+	 */
+	private async reclaimAgedCompletedImages(): Promise<void> {
+		try {
+			const drop = new Set(
+				(await this.#imageOutbox.load())
+					.filter((entry) => entry.completed === true && isImageReplayBeyondDedupe(entry))
+					.map((entry) => entry.messageId),
+			);
+			if (drop.size > 0) await this.#imageOutbox.compact((entry) => !drop.has(entry.messageId));
+		} catch (error) {
+			console.error(
+				`Discord aged completion reclamation failed: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
+	}
+
+	/**
 	 * Completed rows in channels history never revisits cannot be compacted by a
 	 * watermark. Remove them after compaction so live-only traffic in an
 	 * unconfigured channel cannot occupy the completion quota indefinitely.
+	 * DMs stay excluded here: within the replay horizon a restore still needs
+	 * their completion evidence, and `reclaimAgedCompletedImages` reclaims them
+	 * once no rewind can reach the message.
 	 */
 	private async reclaimUnreachableCompletedImages(): Promise<void> {
 		// Durable scope only: per-pass discovery is incomplete by definition (a thread
@@ -3589,6 +3619,9 @@ export class ReconnectingGateway {
 			// resurrecting a rejected intent on the next rewalk.
 			if (!this.#cursorSaveFault) {
 				await this.compactTerminalImages();
+				// Age, not reachability, is what licenses this reclamation, so it runs on
+				// every resolved pass even when another target kept the pass incomplete.
+				await this.reclaimAgedCompletedImages();
 				// Only a pass that read every target can decide a channel is unreachable:
 				// a failed thread discovery would otherwise hide live targets for good.
 				// `completed` also excludes a thrown or incomplete pass; durable reachability

@@ -280,6 +280,11 @@ export class ImageOutbox {
 				// the message as replayable work when policy later allows the sender.
 				if (entry.declined) return [entry];
 				if (!entry.dm && !retainGuild(entry)) return [];
+				// A completed DM beyond the replay horizon can never be rediscovered by the
+				// rewind, so replaying it would post a duplicate turn for a message the
+				// restore did not lose. Keep it as completion evidence; routine reclamation
+				// drops aged rows once no rewind can reach them.
+				if (entry.dm && Date.now() - snowflakeTime(entry.messageId) >= IMAGE_REPLAY_RETENTION_MS) return [entry];
 				const { messageId, channelId } = entry;
 				return [
 					{ messageId, channelId, ...imageReplayEvidence(entry), ...(entry.dm ? { dm: true } : {}), restored: true },

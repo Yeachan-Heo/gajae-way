@@ -2963,6 +2963,55 @@ test("expired completed rows outside every recovery target are reclaimed", async
 	}
 }, 12_000);
 
+test("aged completed DMs are reclaimed without a watermark and release the completion quota", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-order-reclaim-dm-"));
+	const cleanupTimers = trackTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const now = Date.now();
+	const aged = now - 31 * 86400000;
+	// A DM that aged out of the bounded known-DM set has no watermark, so ordinary
+	// watermark compaction can never reach these rows.
+	const agedRows = Array.from({ length: 10_000 }, (_, index) => ({
+		messageId: String(((BigInt(aged) - 1_420_070_400_000n) << 22n) + BigInt(index)),
+		channelId: `gone-dm-${index % 100}`,
+		dm: true,
+		completed: true,
+		completedAt: aged,
+	}));
+	const recentId = snowflakeFromTimestamp(now - 120_000);
+	const recent = { messageId: recentId, channelId: "live-dm", dm: true, completed: true, completedAt: now };
+	try {
+		await saveRecoveryCursors(cursorPath, {
+			...emptyCursors(),
+			recoveredThrough: { other: snowflakeFromTimestamp(now - 60_000) },
+			gatewayDbIdentity: "0:0",
+		});
+		await writeFile(outboxPath, JSON.stringify([...agedRows, recent]));
+		const adapter = gateway(
+			cursorPath,
+			async () => ({ messages: { fetch: async () => [] } }),
+			[],
+			{},
+			async (verb) =>
+				verb === "gateway.status" ? { database: { identity: "0:0" } } : { engaged: false, turnId: null },
+		);
+		await bounded(adapter.recoverMissedMessages());
+		await adapter.cursorsFlushed;
+		// Recent completion evidence still guards a restore replay; only rows no rewind
+		// can reach are dropped.
+		expect(JSON.parse(await readFile(outboxPath, "utf8"))).toEqual([recent]);
+		// Ten thousand reclaimed rows are one horizon of DMs, not a permanent quota
+		// wall: a new image intent must be admitted without manual intervention.
+		await expect(
+			new ImageOutbox(outboxPath).put({ messageId: snowflakeFromTimestamp(now), channelId: "new-dm", dm: true }),
+		).resolves.toBeUndefined();
+	} finally {
+		cleanupTimers();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 20_000);
+
 test("a restore never displaces recent live known DMs with completed tombstones", async () => {
 	const home = await mkdtemp(join(tmpdir(), "discord-image-order-restore-cap-"));
 	const cleanupTimers = trackTimers();
