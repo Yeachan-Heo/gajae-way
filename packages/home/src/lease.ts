@@ -235,6 +235,11 @@ export interface Lease extends AsyncDisposable {
 	release(): Promise<void>;
 }
 
+export interface FileLock extends AsyncDisposable {
+	/** Closes the descriptor; the kernel drops the lock. Idempotent. Never unlinks. */
+	release(): Promise<void>;
+}
+
 type LeaseOpenMode = "existing" | "create";
 
 async function openLeaseFile(
@@ -413,6 +418,38 @@ async function openGuardMarker(markerPath: string, path: string, lib: Libc): Pro
 		}
 		if (error instanceof LeaseError && error.syscall === "fstat" && error.errno === "not_regular_file")
 			return undefined;
+		throw error;
+	}
+}
+
+/**
+ * Non-blocking exclusive kernel flock on an arbitrary file, creating it 0600
+ * when absent. Used for cross-process serialization that is not one of the
+ * home ownership leases (for example, the healthcheck state sequence).
+ */
+export async function tryLockFile(path: string): Promise<FileLock | undefined> {
+	const name = "file-lock";
+	const lib = loadLibc(name);
+	const handle = await openLeaseFile(path, name, lib, "create");
+	let locked = false;
+	try {
+		locked = tryLock(handle, name, lib);
+		if (!locked) {
+			await handle.close();
+			return undefined;
+		}
+		heldHandles.add(handle);
+		let released = false;
+		const release = async () => {
+			if (released) return;
+			released = true;
+			heldHandles.delete(handle);
+			await handle.close();
+		};
+		return { release, [Symbol.asyncDispose]: release };
+	} catch (error) {
+		if (locked) heldHandles.delete(handle);
+		await handle.close().catch(() => {});
 		throw error;
 	}
 }

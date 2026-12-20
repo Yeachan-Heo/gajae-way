@@ -11,6 +11,7 @@ import {
 	LeaseHeldError,
 	leaseHeld,
 	readLeaseOwner,
+	tryLockFile,
 } from "../src/index";
 import { setRenameNoReplaceUnavailableForTests, setSyscallRenameUnavailableForTests } from "../src/lease";
 
@@ -202,6 +203,19 @@ describe("acquirePathGuard", () => {
 		expect(existsSync(path)).toBe(true);
 		expect(await readFile(join(path, "native"), "utf8")).toBe("native writer\n");
 		expect(await readFile(join(path, ".gajae-path-guard"), "utf8")).toBe("gajae-way-path-guard\n");
+	});
+});
+
+describe("tryLockFile", () => {
+	test("is exclusive across separate descriptors and releases on close", async () => {
+		const path = join(home, "healthcheck.json.lock");
+		const first = await tryLockFile(path);
+		expect(first).toBeDefined();
+		expect(await tryLockFile(path)).toBeUndefined();
+		await first?.release();
+		const second = await tryLockFile(path);
+		expect(second).toBeDefined();
+		await second?.release();
 	});
 });
 
