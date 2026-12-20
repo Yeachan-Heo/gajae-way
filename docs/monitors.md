@@ -417,8 +417,9 @@ Pages are live, not snapshots. Schema 46 fences older binaries that cannot track
 admissions, schema 51 fences older binaries that predate native coverage
 checkpoints, schema 54 fences older binaries that cannot honor
 `operator_cancelled` receipts, schema 57 fences older binaries that do not record
-operator-retry provenance, and schema 65 fences older binaries that predate the
-`/monitor` command cutover and reaction classification; rollback requires restoring
+operator-retry provenance, schema 65 fences older binaries that predate the
+`/monitor` command cutover and reaction classification, and schema 66 repairs
+retry-budget columns on base-stamped schema-65 databases; rollback requires restoring
 the corresponding pre-upgrade database.
 
 The socket RPC `monitor.coverage.resolve` accepts `monitorId`, `claimId`,
