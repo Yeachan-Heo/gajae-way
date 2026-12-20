@@ -164,12 +164,12 @@ export class InboxGroup {
 	}
 
 	/**
-	 * Migration 64 lands the `/monitor` command. A pre-/monitor binary swept
+	 * Migration 65 lands the `/monitor` command cutover. A pre-/monitor binary swept
 	 * completed Slack rows without a durable identity marker, so messages older than
 	 * the history retention window at that migration are legacy chat, not commands.
 	 */
 	slackMonitorCommandLegacyCutoffMs(): number | undefined {
-		const appliedAt = this.#core.schemaMigrationAppliedAt(64);
+		const appliedAt = this.#core.schemaMigrationAppliedAt(65);
 		if (appliedAt === undefined) return undefined;
 		const migratedAtMs = Date.parse(appliedAt);
 		return Number.isFinite(migratedAtMs) ? migratedAtMs - HISTORY_RETENTION_MS : undefined;

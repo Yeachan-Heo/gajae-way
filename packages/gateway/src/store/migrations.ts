@@ -22,7 +22,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 64;
+export const LATEST_SCHEMA_VERSION = 65;
 
 type RetainedLaneReport = NonNullable<LaneJobRecord["retainedReports"]>[number];
 
@@ -1830,17 +1830,25 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 		// Databases already at schema 63 never entered the v61 block, so the
 		// retry-budget columns and legacy failure attribution must be applied here.
 		// The migration is idempotent for databases that already ran v61 or v63.
+		host.withTransaction(() => {
+			ensureMonitorRetryBudgetSchema(host);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(64, new Date().toISOString());
+		});
+	}
+	if (current < 65) {
+		// Schema-64 databases already ran the retry-budget migration, so follow-up
+		// schema changes must land in this migration to affect existing installations.
 		// Pre-fix reaction rows persisted only author id/name, never whether the reactor
 		// was a bot. They are unclassifiable, so retire pending legacy reaction rows
 		// before unread selection; only post-migration human reactions enter context.
 		// The base reaction producer used the synthetic `reaction/...` message-id
 		// namespace; never match ordinary message text that merely starts `[reaction]`.
-		// The `/monitor` command also lands at schema 64. Its cutover timestamp is this
-		// migration's applied_at; older Slack messages may have been swept by a
-		// pre-/monitor binary without a durable identity marker and must not replay as
-		// fresh monitor mutations.
+		// The `/monitor` command cutover timestamp is this migration's applied_at; older
+		// Slack messages may have been swept by a pre-/monitor binary without a durable
+		// identity marker and must not replay as fresh monitor mutations.
 		host.withTransaction(() => {
-			ensureMonitorRetryBudgetSchema(host);
 			const hasContext = Boolean(
 				host.database
 					.statement("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'conversation_context'")
@@ -1854,7 +1862,7 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 					.run(new Date().toISOString());
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
-				.run(64, new Date().toISOString());
+				.run(65, new Date().toISOString());
 		});
 	}
 }

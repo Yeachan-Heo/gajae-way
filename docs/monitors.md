@@ -417,7 +417,7 @@ Pages are live, not snapshots. Schema 46 fences older binaries that cannot track
 admissions, schema 51 fences older binaries that predate native coverage
 checkpoints, schema 54 fences older binaries that cannot honor
 `operator_cancelled` receipts, schema 57 fences older binaries that do not record
-operator-retry provenance, and schema 64 fences older binaries that predate the
+operator-retry provenance, and schema 65 fences older binaries that predate the
 `/monitor` command cutover and reaction classification; rollback requires restoring
 the corresponding pre-upgrade database.
 
