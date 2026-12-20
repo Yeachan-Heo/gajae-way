@@ -2089,6 +2089,135 @@ describe("AgySessionPort", () => {
 				.catch((error: unknown) => error);
 			expect(failure).toBeInstanceOf(SessionRequestTimeoutError);
 			expect(clock.now).toBe(60);
+			fake.releases[0]?.("finished after timeout");
+			const deadline = Date.now() + 1_000;
+			let report = await port.status({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				opRef: "gw-lease-cap-1",
+			});
+			while (report.status.status !== "terminal_ok" && Date.now() < deadline) {
+				await Bun.sleep(1);
+				report = await port.status({
+					sessionId: binding.sessionId,
+					repo: workspace,
+					opRef: "gw-lease-cap-1",
+				});
+			}
+			expect(report.status.status).toBe("terminal_ok");
+			await client.stop();
+		} finally {
+			store.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("request maxWaitMs bounds busy submission waiting before acceptance", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-req-busy-"));
+		const workspace = join(home, "workspace");
+		const clock = { now: 1_000 };
+		const fake = makeSilentAgySpawn();
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+			spawn: fake.spawn,
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store = await Store.open(join(home, "gateway.db"), { authority });
+		try {
+			const port = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+				now: () => clock.now,
+				sleep: async (ms) => {
+					clock.now += ms;
+					await Bun.sleep(0);
+				},
+			});
+			const binding = await port.bind({ originKey: "slack/dm/REQ-BUSY", epoch: 1, repo: workspace });
+			await port.send({ sessionId: binding.sessionId, repo: workspace, text: "first", opRef: "gw-req-busy-1" });
+			while (!(await port.turnRunning({ sessionId: binding.sessionId, repo: workspace }))) await Bun.sleep(1);
+
+			const failure = await port
+				.request({
+					sessionId: binding.sessionId,
+					repo: workspace,
+					text: "second",
+					opRef: "gw-req-busy-2",
+					maxWaitMs: 50,
+					pollMs: 10,
+				})
+				.catch((error: unknown) => error);
+			expect(failure).toBeInstanceOf(SessionRequestTimeoutError);
+			expect(clock.now).toBe(1_050);
+			expect(fake.invocations).toHaveLength(1);
+			const status = await port.status({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				opRef: "gw-req-busy-2",
+			});
+			expect(status.status.status).toBe("unknown");
+			fake.releases[0]?.("first done");
+			await client.stop();
+		} finally {
+			store.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("request maxWaitMs bounds image staging submission waiting", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-req-stage-"));
+		const workspace = join(home, "workspace");
+		const clock = { now: 1_000 };
+		const fake = makeSilentAgySpawn();
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+			spawn: fake.spawn,
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store = await Store.open(join(home, "gateway.db"), { authority });
+		try {
+			const port = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+				now: () => clock.now,
+			});
+			const binding = await port.bind({ originKey: "slack/dm/REQ-STAGE", epoch: 1, repo: workspace });
+			queueMicrotask(() => {
+				clock.now = 2_000;
+			});
+			const failure = await port
+				.request({
+					sessionId: binding.sessionId,
+					repo: workspace,
+					text: "stage image",
+					opRef: "gw-req-stage-1",
+					images: [{ mimeType: "image/jpeg", data: Buffer.from("fake-jpg").toString("base64") }],
+					maxWaitMs: 50,
+				})
+				.catch((error: unknown) => error);
+			expect(failure).toBeInstanceOf(SessionRequestTimeoutError);
+			expect(fake.invocations).toHaveLength(0);
+			expect(existsSync(join(homeLayout(home).agyTempDir, "gw-req-stage-1"))).toBe(false);
+			const status = await port.status({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				opRef: "gw-req-stage-1",
+			});
+			expect(status.status.status).toBe("unknown");
 			await client.stop();
 		} finally {
 			store.close();

@@ -135,6 +135,11 @@ interface AgyTurnEnvironment {
 	readonly unsetEnv: readonly string[];
 }
 
+interface AgySendObservation {
+	readonly deadlineAtMs: number;
+	readonly timeout: () => Error;
+}
+
 interface ActiveTurnState {
 	readonly opRef: string;
 	readonly child: AgySpawnedProcess;
@@ -700,17 +705,18 @@ export class AgySessionPort implements SessionPort {
 		return handle;
 	}
 
-	async send(input: SessionSendInput): Promise<SendReceipt> {
+	async send(input: SessionSendInput, observation?: AgySendObservation): Promise<SendReceipt> {
 		assertValidOpRef(input.opRef);
 		const repo = resolve(input.repo || this.#workspace);
 		const owned = this.#database.bindings.assertOwnedSession(input.sessionId, repo, this.#authority);
 		await this.#awaitRecovery();
 		await this.#settleProducerFences(input.sessionId);
-		const deadlineExpired = () => input.sendDeadlineAtMs !== undefined && this.#now() >= input.sendDeadlineAtMs;
+		const sendDeadlineExpired = () => input.sendDeadlineAtMs !== undefined && this.#now() >= input.sendDeadlineAtMs;
 		const rejectExpired = (): void => {
-			if (deadlineExpired()) throw new PromptSubmissionDeadlineExpiredError("agy");
+			if (sendDeadlineExpired()) throw new PromptSubmissionDeadlineExpiredError("agy");
+			if (observation !== undefined && this.#now() >= observation.deadlineAtMs) throw observation.timeout();
 		};
-		rejectExpired();
+		if (sendDeadlineExpired()) throw new PromptSubmissionDeadlineExpiredError("agy");
 		const opKey = `${input.sessionId}:${input.opRef}`;
 
 		const existing = this.#operations.get(opKey);
@@ -741,6 +747,7 @@ export class AgySessionPort implements SessionPort {
 		const busyDeadline = Math.min(
 			this.#now() + (input.busyWaitMs ?? DEFAULT_BUSY_WAIT_MS),
 			input.sendDeadlineAtMs ?? Number.POSITIVE_INFINITY,
+			observation?.deadlineAtMs ?? Number.POSITIVE_INFINITY,
 		);
 		for (;;) {
 			if (this.#sessionProducerFence(input.sessionId)) {
@@ -1088,7 +1095,23 @@ export class AgySessionPort implements SessionPort {
 	}
 
 	async request(input: SessionRequestInput): Promise<SessionRequestResult> {
-		const receipt = await this.send(input);
+		const requestStartedAt = this.#now();
+		const waitUntil =
+			input.maxWaitMs === undefined ? Number.POSITIVE_INFINITY : requestStartedAt + Math.max(0, input.maxWaitMs);
+		const receipt = await this.send(
+			input,
+			waitUntil === Number.POSITIVE_INFINITY
+				? undefined
+				: {
+						deadlineAtMs: waitUntil,
+						timeout: () =>
+							new SessionRequestTimeoutError(input.sessionId, input.opRef, {
+								operationRef: input.opRef,
+								status: { status: "unknown", clientRef: input.opRef },
+								summaryCompleted: false,
+							}),
+					},
+		);
 		const opKey = `${input.sessionId}:${input.opRef}`;
 		const record = this.#operations.get(opKey);
 		if (!record) {
@@ -1115,10 +1138,8 @@ export class AgySessionPort implements SessionPort {
 			};
 		}
 
-		const waitStartedAt = this.#now();
+		const waitStartedAt = requestStartedAt;
 		const leaseMs = input.waitTimeoutMs ?? DEFAULT_REQUEST_WAIT_MS;
-		const waitUntil =
-			input.maxWaitMs === undefined ? Number.POSITIVE_INFINITY : waitStartedAt + Math.max(0, input.maxWaitMs);
 		const pollMs = Math.max(0, input.pollMs ?? DEFAULT_REQUEST_POLL_MS);
 		let lastActivityAt = Math.max(waitStartedAt, record.lastActivityAt);
 		let finished = false;

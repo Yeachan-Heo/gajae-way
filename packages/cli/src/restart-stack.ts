@@ -1001,8 +1001,9 @@ async function runRestartStackWithLease(
 	// This must happen before broker-host verification so it accepts the new version.
 	// The agy engine does not install or launch gjc, so there is no pin to validate or flip.
 	const engineConfig = await readServiceEngineConfig(options.home);
+	const requiresGjcBrokerProvisioning = engineConfig.engine !== "agy";
 	let pinnedGjcVersion = engineConfig.engine === "agy" ? undefined : options.gjcVersionToPinAfterBrokerRestart;
-	if (engineConfig.engine !== "agy" && pinnedGjcVersion === undefined && binDir !== undefined) {
+	if (requiresGjcBrokerProvisioning && pinnedGjcVersion === undefined && binDir !== undefined) {
 		try {
 			pinnedGjcVersion = await readPinnedGjcVersion(join(binDir, "package.json"));
 		} catch {
@@ -1065,8 +1066,10 @@ async function runRestartStackWithLease(
 		try {
 			const brokerManifestPath = homeLayout(options.home).brokerProvisionManifest;
 			const brokerManifest =
-				step.label === "dev.gajaeway.broker" ? await readBrokerProvisionManifestState(brokerManifestPath) : undefined;
-			if (step.label === "dev.gajaeway.broker" && brokerManifest?.exists === false) {
+				step.label === "dev.gajaeway.broker" && requiresGjcBrokerProvisioning
+					? await readBrokerProvisionManifestState(brokerManifestPath)
+					: undefined;
+			if (step.label === "dev.gajaeway.broker" && requiresGjcBrokerProvisioning && brokerManifest?.exists === false) {
 				step.result = "skipped";
 				step.detail = "broker agent is not provisioned";
 				await writeReceipt(options.home, receipt);
@@ -1094,8 +1097,12 @@ async function runRestartStackWithLease(
 				continue;
 			}
 
-			const legacyBrokerMigration = brokerManifest?.version === 2;
-			if (step.label === "dev.gajaeway.broker" && (receipt.trigger === "update" || legacyBrokerMigration)) {
+			const legacyBrokerMigration = requiresGjcBrokerProvisioning && brokerManifest?.version === 2;
+			if (
+				step.label === "dev.gajaeway.broker" &&
+				requiresGjcBrokerProvisioning &&
+				(receipt.trigger === "update" || legacyBrokerMigration)
+			) {
 				const provisionPaths = await validateBrokerProvisionPaths(brokerManifest);
 				if ((brokerManifest?.version === 2 || brokerManifest?.version === 3) && provisionPaths === undefined) {
 					throw new Error(
@@ -1257,6 +1264,7 @@ async function runRestartStackWithLease(
 			receipt.state = step.result === "stale" ? "stale" : "failed";
 			const legacyBrokerAfterFailure =
 				step.label === "dev.gajaeway.broker" &&
+				requiresGjcBrokerProvisioning &&
 				(await readBrokerProvisionManifestState(homeLayout(options.home).brokerProvisionManifest)).version === 2;
 
 			// Restore the broker if it was successfully stopped but a drain-rejection occurred
@@ -1323,7 +1331,11 @@ async function runRestartStackWithLease(
 						receipt.detail = step.detail;
 					}
 				}
-			} else if (step.label === "dev.gajaeway.broker" && receipt.trigger === "update") {
+			} else if (
+				step.label === "dev.gajaeway.broker" &&
+				receipt.trigger === "update" &&
+				requiresGjcBrokerProvisioning
+			) {
 				// Broker step failed but conditions weren't met for recovery attempt
 				if (!brokerStopSucceeded) {
 					step.brokerRecoveryState = "not_attempted";

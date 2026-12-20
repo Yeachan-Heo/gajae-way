@@ -1770,6 +1770,32 @@ test("manual restart bootstraps a provisioned LaunchAgent that was never loaded"
 	}
 });
 
+test("agy restart restarts the broker without a gjc provisioning manifest or broker-agent provision", async () => {
+	const { home, cleanup } = await tempHome();
+	const binDir = join(home, "bin");
+	await mkdir(binDir);
+	await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }), "utf8");
+	await rm(join(home, "broker", "provision", "manifest.json"));
+	const host = await fakeHost({ home });
+	try {
+		const receipt = await runRestartStack({
+			...host.options,
+			id: "agy-unprovisioned-broker",
+			trigger: "update",
+			binDir,
+		});
+
+		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
+		expect(receipt.state).toBe("ok");
+		expect(brokerStep?.result).toBe("ok");
+		expect(host.ran).toContain("dev.gajaeway.broker");
+		expect(host.ran).not.toContain("provision");
+	} finally {
+		await host.close();
+		await cleanup();
+	}
+});
+
 test("manual restart does not bootstrap the broker before it is provisioned", async () => {
 	const { home, cleanup } = await tempHome();
 	const commands: string[][] = [];
