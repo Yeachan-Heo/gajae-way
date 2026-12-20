@@ -411,10 +411,13 @@ export class MemoryClosureQueue {
 	async #hasCommittedIntentContent(root: string, id: string, mutation: DailyCaptureMutation): Promise<boolean> {
 		const marker = `- intent-id: ${id}`;
 		try {
-			const matches = await memoryGit(root, ["grep", "-l", "-F", "-e", marker, "HEAD", "--", "*.md"]);
-			for (const line of matches.split("\n")) {
-				if (!line) continue;
-				const path = line.startsWith("HEAD:") ? line.slice("HEAD:".length) : line;
+			// NUL-delimited: with its default path quoting Git emits a non-ASCII name as
+			// `HEAD:"daily/\353\263\264...md"`, and `git show` cannot open a quoted name, so a
+			// rotated capture read as absent and its intent stayed quarantined forever.
+			const matches = await memoryGit(root, ["grep", "-l", "-z", "-F", "-e", marker, "HEAD", "--", "*.md"]);
+			for (const match of matches.split("\0")) {
+				if (!match) continue;
+				const path = match.startsWith("HEAD:") ? match.slice("HEAD:".length) : match;
 				const content = await memoryGit(root, ["show", `HEAD:${path}`]);
 				if (captureEntryMatches(content, id, mutation)) return true;
 			}

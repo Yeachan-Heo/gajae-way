@@ -412,6 +412,41 @@ test("issue #1013: committed inline marker cannot authorize an empty trailer com
 	expect(commits.trim()).toBe("");
 });
 
+test("issue #1013: committed capture at a non-ASCII path verifies despite Git path quoting", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-memory-committed-unicode-"));
+	const root = await initializeMemory(home);
+	const db = await Store.open(join(home, "gateway.db"));
+	database = db;
+	const id = "monitor-event-intent:committed-unicode";
+	const payload = { originRefJson: "{}", userText: "intended capture", replyText: "intended reply" };
+	// Rotation moved the capture to a non-ASCII filename, and the writer that
+	// committed it carried no mutation trailer: the entry exists only in HEAD.
+	await mkdir(join(root, "daily"), { recursive: true });
+	await writeFile(
+		join(root, "daily", "보관.md"),
+		`## 2026-12-20T00:00:00.000Z\n\n- origin: {}\n- intent-id: ${id}\n- user: intended capture\n- reply: intended reply\n`,
+	);
+	await memoryGit(root, ["add", "--all", "."]);
+	await new CorpusWriter(root).commit("rotation renames the capture");
+	db.transaction((tx) => {
+		db.memory.createIntent(tx, {
+			id,
+			kind: "monitor-event",
+			payloadJson: JSON.stringify(payload),
+		});
+		db.memory.update(tx, id, "written");
+	});
+	const queue = new MemoryClosureQueue(db, home);
+	await queue.initialize();
+	// Git C-quotes a non-ASCII filename by default; a quoted name is not the path
+	// `git show` accepts, so the committed entry was read as absent and the intent
+	// stayed quarantined on every redrive.
+	expect(db.memory.get(id)).toMatchObject({ state: "receipted", quarantine_reason: null });
+	const commits = await memoryGit(root, ["log", "--format=%H", "--grep", `Gajaeway-Mutation-Id: ${id}`]);
+	expect(commits.trim()).not.toBe("");
+	expect((await memoryGit(root, ["status", "--porcelain"])).trim()).toBe("");
+});
+
 test("issue #1013: unreadable corpus file leaves redrive row quarantined and later rows continue", async () => {
 	home = await mkdtemp(join(tmpdir(), "gajaeway-memory-redrive-unreadable-"));
 	const root = await initializeMemory(home);
