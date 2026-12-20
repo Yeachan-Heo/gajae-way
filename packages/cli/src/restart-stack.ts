@@ -843,12 +843,23 @@ function legacyStoppedBrokerFailure(receipt: RestartReceipt, brokerStep: Restart
 	return detail.includes("broker left stopped") || brokerStep.agentSync?.error === "broker_agent_unrecoverable";
 }
 
+function legacyStartedUnverifiedBrokerFailure(receipt: RestartReceipt, brokerStep: RestartStep | undefined): boolean {
+	if (receipt.state !== "failed" && receipt.state !== "stale") return false;
+	if (brokerStep === undefined) return false;
+	if (brokerStep.result !== "failed" && brokerStep.result !== "stale") return false;
+	return (
+		brokerStep.brokerRecoveryState === "not_attempted" &&
+		brokerStep.brokerRecoveryReason === "new broker was already started"
+	);
+}
+
 function brokerRecoveryMarker(receipt: RestartReceipt): boolean {
 	const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
 	return (
 		brokerStep?.brokerRecoveryState === "recovery_required" ||
 		brokerStep?.brokerRecoveryState === "recovered" ||
-		legacyStoppedBrokerFailure(receipt, brokerStep)
+		legacyStoppedBrokerFailure(receipt, brokerStep) ||
+		legacyStartedUnverifiedBrokerFailure(receipt, brokerStep)
 	);
 }
 

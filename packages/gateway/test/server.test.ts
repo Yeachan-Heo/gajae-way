@@ -4940,6 +4940,44 @@ test.each([
 		}),
 	],
 	[
+		"base started-unverified broker failed receipt",
+		JSON.stringify({
+			id: "fenced-evidence",
+			trigger: "update",
+			state: "failed",
+			drainPrepared: true,
+			steps: [
+				{
+					label: "dev.gajaeway.broker",
+					result: "failed",
+					detail: "broker start verification failed",
+					brokerRecoveryState: "not_attempted",
+					brokerRecoveryReason: "new broker was already started",
+				},
+				{ label: "dev.gajaeway.gateway", result: "pending" },
+			],
+		}),
+	],
+	[
+		"base started-unverified broker stale receipt",
+		JSON.stringify({
+			id: "fenced-evidence",
+			trigger: "update",
+			state: "stale",
+			drainPrepared: true,
+			steps: [
+				{
+					label: "dev.gajaeway.broker",
+					result: "stale",
+					detail: "MainPID did not change after restart",
+					brokerRecoveryState: "not_attempted",
+					brokerRecoveryReason: "new broker was already started",
+				},
+				{ label: "dev.gajaeway.gateway", result: "pending" },
+			],
+		}),
+	],
+	[
 		"base recovered-broker failed receipt",
 		JSON.stringify({
 			id: "fenced-evidence",
@@ -8880,6 +8918,83 @@ test("gateway startup inherits the exact legacy failed receipt documenting a sto
 		const stillHeld = client.frames.find((frame) => frame.id === "still-held")?.result.readiness;
 		expect(stillHeld.ready).toBe(false);
 		expect(stillHeld.failure).toMatchObject({ code: "restart_drain_held" });
+	} finally {
+		client?.close();
+		await server?.stop();
+		server = undefined;
+	}
+});
+
+test.each([
+	{ state: "failed", result: "failed" },
+	{ state: "stale", result: "stale" },
+] as const)("gateway startup inherits the base started-unverified broker $state receipt", async ({ state, result }) => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-base-started-unverified-broker-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+	};
+	const baseReceipt = {
+		id: `base-started-unverified-${state}`,
+		trigger: "update",
+		state,
+		drainPrepared: true,
+		platform: "darwin",
+		requestedAt: "2026-12-17T00:00:00.000Z",
+		steps: [
+			{
+				label: "dev.gajaeway.broker",
+				result,
+				detail: result === "stale" ? "MainPID did not change after restart" : "broker start verification failed",
+				brokerRecoveryState: "not_attempted",
+				brokerRecoveryReason: "new broker was already started",
+			},
+			{ label: "dev.gajaeway.gateway", result: "pending" },
+		],
+	};
+	await writeFile(join(directory, "restart-stack.json"), JSON.stringify(baseReceipt), { mode: 0o600 });
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => "reply",
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	let client: Awaited<ReturnType<typeof connect>> | undefined;
+	try {
+		server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+		client = await connect(config.socketPath);
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		client.send({ v: "0.1", type: "request", id: "held", verb: "gateway.status" });
+		await client.waitForFrame("held");
+		const held = client.frames.find((frame) => frame.id === "held")?.result.readiness;
+		expect(held.ready).toBe(false);
+		expect(held.failure).toMatchObject({ code: "restart_drain_held" });
+		expect(held.failure.detail).toContain(`id=base-started-unverified-${state}`);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "reattach",
+			verb: "gateway.restart.prepare",
+			params: { restartId: `base-started-unverified-${state}`, waitMs: 0 },
+		});
+		await client.waitForFrame("reattach");
+		expect(client.frames.find((frame) => frame.id === "reattach")?.result).toEqual({ ready: true, drained: true });
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "cancel",
+			verb: "gateway.restart.cancel",
+			params: { restartId: `base-started-unverified-${state}` },
+		});
+		await client.waitForFrame("cancel");
+		expect(client.frames.find((frame) => frame.id === "cancel")?.result).toEqual({ cancelled: false });
 	} finally {
 		client?.close();
 		await server?.stop();

@@ -674,11 +674,22 @@ function legacyStoppedBrokerFailure(receipt: ReceiptRecord, brokerStep: ReceiptR
 	return detail.includes("broker left stopped") || agentSyncError === "broker_agent_unrecoverable";
 }
 
+function legacyStartedUnverifiedBrokerFailure(receipt: ReceiptRecord, brokerStep: ReceiptRecord | undefined): boolean {
+	if (receipt.state !== "failed" && receipt.state !== "stale") return false;
+	if (brokerStep === undefined) return false;
+	if (brokerStep.result !== "failed" && brokerStep.result !== "stale") return false;
+	return (
+		brokerStep.brokerRecoveryState === "not_attempted" &&
+		brokerStep.brokerRecoveryReason === "new broker was already started"
+	);
+}
+
 function receiptHasBrokerRecoveryMarker(receipt: ReceiptRecord, brokerStep: ReceiptRecord | undefined): boolean {
 	return (
 		brokerStep?.brokerRecoveryState === "recovery_required" ||
 		brokerStep?.brokerRecoveryState === "recovered" ||
-		legacyStoppedBrokerFailure(receipt, brokerStep)
+		legacyStoppedBrokerFailure(receipt, brokerStep) ||
+		legacyStartedUnverifiedBrokerFailure(receipt, brokerStep)
 	);
 }
 
