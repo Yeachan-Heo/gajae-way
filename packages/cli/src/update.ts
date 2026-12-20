@@ -21,6 +21,7 @@ import { launchRestartStack } from "./restart-stack";
 import {
 	type InstallServicesOptions,
 	installServices,
+	readServiceEngineConfig,
 	type ServicePlatform,
 	serviceSpecs,
 	systemdUnitName,
@@ -381,12 +382,16 @@ export async function runUpdate(options: RunUpdateOptions): Promise<UpdateResult
 				throw new Error(`release tarball is missing core binaries: ${missingCore.join(", ")}`);
 			await assertStagedBinariesUsable(staged, toInstall);
 
-			const gjcVersion = await readPinnedGjcVersion(join(staged.dir, "package.json"));
-			await installPinnedGjcWithoutFlip({
-				home: options.home,
-				version: gjcVersion,
-				...(deps.gjcInstallRunner === undefined ? {} : { runner: deps.gjcInstallRunner }),
-			});
+			const engineConfig = await readServiceEngineConfig(options.home);
+			const gjcVersion =
+				engineConfig.engine === "agy" ? undefined : await readPinnedGjcVersion(join(staged.dir, "package.json"));
+			if (gjcVersion !== undefined) {
+				await installPinnedGjcWithoutFlip({
+					home: options.home,
+					version: gjcVersion,
+					...(deps.gjcInstallRunner === undefined ? {} : { runner: deps.gjcInstallRunner }),
+				});
+			}
 
 			const stamp = new Date((deps.now ?? Date.now)()).toISOString().replace(/[-:]/g, "").slice(0, 15);
 			const backupDir = join(binDir, `backup-${current}-${stamp}Z`);
@@ -428,13 +433,16 @@ export async function runUpdate(options: RunUpdateOptions): Promise<UpdateResult
 	})();
 
 	if (options.args.noRestart) {
-		// When not restarting, flip the pin immediately since restart-stack won't do it
-		try {
-			await flipGjcPin({ home: options.home, version: installed.gjcVersion });
-		} catch (error) {
-			console.error(
-				`warning: gjc pin flip failed: ${error instanceof Error ? error.message : String(error)}; run 'gajaeway ops restart-stack' to retry`,
-			);
+		// When not restarting, flip the pin immediately since restart-stack won't do it.
+		// The agy engine does not install or launch gjc, so there is no pin to flip.
+		if (installed.gjcVersion !== undefined) {
+			try {
+				await flipGjcPin({ home: options.home, version: installed.gjcVersion });
+			} catch (error) {
+				console.error(
+					`warning: gjc pin flip failed: ${error instanceof Error ? error.message : String(error)}; run 'gajaeway ops restart-stack' to retry`,
+				);
+			}
 		}
 		return {
 			current,
