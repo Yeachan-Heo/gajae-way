@@ -1,6 +1,6 @@
 import { chmod, lstat, mkdir, realpath } from "node:fs/promises";
 import { hostname } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { homeLayout } from "@gajae-gateway/home";
 import type { GatewayConfig } from "../config";
 import { assertNoRestoreJournal, withGatewayLease } from "../offline";
@@ -47,7 +47,8 @@ export async function runCutover(input: {
 			const expectedDir =
 				engine === "agy" ? (config.agy?.stateDir ?? homeLayout(config.home).agyStateDir) : config.gjc?.agentDir;
 			const expectedLabel = engine === "agy" ? "config.agy.stateDir" : "config.gjc.agentDir";
-			if (!expectedDir || targetPath !== expectedDir) {
+			const expectedPath = expectedDir ? await realpath(expectedDir).catch(() => resolve(expectedDir)) : undefined;
+			if (!expectedPath || targetPath !== expectedPath) {
 				throw new Error(`cutover_config_mismatch: --agent-dir must resolve to ${expectedLabel}`);
 			}
 			const targetAuthority: BrokerAuthority = {

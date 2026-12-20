@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
-import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { acquireLease, homeLayout } from "@gajae-gateway/home";
@@ -157,6 +157,44 @@ test("a corrupt record is exported as invalid before settlement refuses it", asy
 		expect(check.bindings.isQuarantined("work", "lanejob-cutover-invalid")).toBe(false);
 	} finally {
 		check.close();
+	}
+});
+
+test("agy cutover accepts a symlinked configured stateDir by comparing canonical paths", async () => {
+	const root = await mkdtemp(join(tmpdir(), "gajaeway-cutover-agy-"));
+	homes.push(root);
+	const home = join(root, "home");
+	const oldState = join(root, "old-state");
+	const targetState = join(root, "target-state");
+	const linkedState = join(root, "linked-state");
+	await Promise.all([mkdir(home), mkdir(oldState), mkdir(targetState)]);
+	await symlink(targetState, linkedState);
+	await writeFile(
+		join(home, "config.json"),
+		JSON.stringify({ schemaVersion: 1, engine: "agy", agy: { stateDir: linkedState } }),
+	);
+	const config = await loadConfig({ home });
+	const layout = homeLayout(home);
+	const database = await Store.open(layout.db, { canonicalAgentDir: await realpath(oldState) });
+	database.close();
+	const log = console.log;
+	const error = console.error;
+	console.log = () => {};
+	console.error = () => {};
+	try {
+		expect(await runCutover({ config, agentDir: targetState })).toBe(0);
+	} finally {
+		console.log = log;
+		console.error = error;
+	}
+	const current = await Store.openReadonly(layout.db);
+	try {
+		expect(current.bindings.authority).toEqual({
+			canonicalAgentDir: await realpath(targetState),
+			identity: `agy:${await realpath(targetState)}`,
+		});
+	} finally {
+		current.close();
 	}
 });
 

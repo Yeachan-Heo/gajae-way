@@ -1,4 +1,4 @@
-import { existsSync, realpathSync } from "node:fs";
+import { accessSync, existsSync, constants as fsConstants, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import type { AgyServerMode } from "../config";
@@ -19,6 +19,7 @@ import type { RuntimeBrokerClient } from "./runtime-client";
 /** Minimum agy CLI version that supports `agy server`, `--server`, and `stream-json`. */
 export const MIN_AGY_VERSION = "1.6.0";
 const COMMAND_TIMEOUT_MS = 30_000;
+const DEFAULT_TURN_QUEUE_TIMEOUT_MS = 30 * 60_000;
 const MIN_CLI_POOL = 4;
 const MAX_CLI_POOL = 16;
 
@@ -56,27 +57,84 @@ export interface AgyClientOptions {
 
 export type AgySpawnedProcess = ReturnType<SpawnFn>;
 
+const PROJECT_ENV_FILES = [
+	".env",
+	".env.local",
+	".env.development",
+	".env.production",
+	".env.test",
+	".env.development.local",
+	".env.production.local",
+	".env.test.local",
+];
+
+/** Fail closed when a project dotenv could feed the executable selector. */
+function assertTrustedAgyEnvironment(cwd: string, env: NodeJS.ProcessEnv): void {
+	const sensitive = new Set(["AGY_EXECUTABLE", "HOME", "USERPROFILE", "PATH"]);
+	for (const root of new Set([cwd, process.cwd()])) {
+		for (const file of PROJECT_ENV_FILES) {
+			let text: string;
+			try {
+				text = readFileSync(join(root, file), "utf8");
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+				throw error;
+			}
+			for (const match of text.matchAll(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/gm)) {
+				const name = match[1];
+				if (name === undefined) continue;
+				const key = process.platform === "win32" ? name.toUpperCase() : name;
+				if (sensitive.has(key) && env[key] !== undefined) {
+					throw new Error(`Cannot trust project-declared ${key}; launch from a clean service directory`);
+				}
+			}
+		}
+	}
+}
+
+function executablePath(candidate: string): string | undefined {
+	if (!candidate || !isAbsolute(candidate) || !existsSync(candidate)) return undefined;
+	let resolved: string;
+	try {
+		resolved = realpathSync(candidate);
+	} catch {
+		resolved = candidate;
+	}
+	try {
+		if (!statSync(resolved).isFile()) return undefined;
+		accessSync(resolved, fsConstants.X_OK);
+		return resolved;
+	} catch {
+		return undefined;
+	}
+}
+
 /**
- * Resolves the `agy` CLI executable from explicit config, `AGY_EXECUTABLE`,
+ * Resolves the `agy` CLI executable from explicit config, trusted `AGY_EXECUTABLE`,
  * current PATH, or standard user install locations (`~/.local/bin/agy`).
+ * Project dotenv declarations are rejected before their values can select a binary.
  */
-export function resolveAgyExecutable(configured?: string, env: NodeJS.ProcessEnv = process.env): string {
+export function resolveAgyExecutable(
+	configured?: string,
+	env: NodeJS.ProcessEnv = process.env,
+	options: { readonly cwd?: string } = {},
+): string {
+	if (configured) {
+		const resolved = executablePath(configured);
+		if (!resolved) throw new Error(`agy executable is not an executable file: ${configured}`);
+		return resolved;
+	}
+	assertTrustedAgyEnvironment(options.cwd ?? process.cwd(), env);
 	const candidates: string[] = [];
-	if (configured) candidates.push(configured);
 	if (env.AGY_EXECUTABLE) candidates.push(env.AGY_EXECUTABLE);
-	const fromPath = Bun.which("agy");
+	const fromPath = env.PATH !== undefined ? Bun.which("agy", { PATH: env.PATH }) : Bun.which("agy");
 	if (fromPath) candidates.push(fromPath);
 	const home = env.HOME || homedir();
 	candidates.push(join(home, ".local", "bin", "agy"), "/usr/local/bin/agy", "/opt/homebrew/bin/agy");
 
 	for (const candidate of candidates) {
-		if (!candidate || !isAbsolute(candidate)) continue;
-		if (!existsSync(candidate)) continue;
-		try {
-			return realpathSync(candidate);
-		} catch {
-			return candidate;
-		}
+		const resolved = executablePath(candidate);
+		if (resolved) return resolved;
 	}
 	throw new Error(
 		"agy executable could not be resolved; install Antigravity CLI (>= 1.6.0) or set config.agy.executable / AGY_EXECUTABLE",
@@ -84,15 +142,56 @@ export function resolveAgyExecutable(configured?: string, env: NodeJS.ProcessEnv
 }
 
 export function parseAgyVersion(output: string): string | undefined {
-	return output.match(/\b(\d+\.\d+\.\d+)\b/)?.[1];
+	return output.match(
+		/\b(\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)\b/,
+	)?.[1];
+}
+
+interface ParsedSemver {
+	readonly major: number;
+	readonly minor: number;
+	readonly patch: number;
+	readonly prerelease: readonly string[];
+}
+
+function parseSemver(version: string): ParsedSemver | undefined {
+	const withoutBuild = version.split("+", 1)[0] ?? version;
+	const hyphen = withoutBuild.indexOf("-");
+	const core = hyphen >= 0 ? withoutBuild.slice(0, hyphen) : withoutBuild;
+	const prereleaseText = hyphen >= 0 ? withoutBuild.slice(hyphen + 1) : "";
+	const parts = core.split(".").map((part) => Number(part));
+	if (parts.length !== 3 || parts.some((part) => !Number.isInteger(part) || part < 0)) return undefined;
+	return {
+		major: parts[0] as number,
+		minor: parts[1] as number,
+		patch: parts[2] as number,
+		prerelease: prereleaseText ? prereleaseText.split(".") : [],
+	};
 }
 
 export function compareSemver(left: string, right: string): number {
-	const a = left.split(".").map(Number);
-	const b = right.split(".").map(Number);
-	for (let i = 0; i < 3; i++) {
-		const diff = (a[i] ?? 0) - (b[i] ?? 0);
+	const a = parseSemver(left);
+	const b = parseSemver(right);
+	if (!a || !b) return left.localeCompare(right);
+	for (const key of ["major", "minor", "patch"] as const) {
+		const diff = a[key] - b[key];
 		if (diff !== 0) return diff;
+	}
+	if (a.prerelease.length === 0 && b.prerelease.length > 0) return 1;
+	if (a.prerelease.length > 0 && b.prerelease.length === 0) return -1;
+	const length = Math.max(a.prerelease.length, b.prerelease.length);
+	for (let i = 0; i < length; i++) {
+		const l = a.prerelease[i];
+		const r = b.prerelease[i];
+		if (l === undefined) return -1;
+		if (r === undefined) return 1;
+		if (l === r) continue;
+		const lNumeric = /^\d+$/.test(l);
+		const rNumeric = /^\d+$/.test(r);
+		if (lNumeric && rNumeric) return Number(l) - Number(r);
+		if (lNumeric) return -1;
+		if (rNumeric) return 1;
+		return l.localeCompare(r);
 	}
 	return 0;
 }
@@ -434,35 +533,52 @@ export class AgyClient implements RuntimeBrokerClient {
 
 	/**
 	 * Spawns a streaming `agy` turn subprocess with piped stdin/stdout/stderr.
-	 * Tracked for clean teardown on `stop()`.
+	 * Holds one shared pool slot for the child's lifetime and tracks it for clean
+	 * teardown on `stop()`.
 	 */
-	spawnTurn(
+	async spawnTurn(
 		args: readonly string[],
 		options: {
 			readonly cwd?: string;
 			readonly env?: Record<string, string>;
 			readonly unsetEnv?: readonly string[];
+			readonly priority?: "interactive" | "background";
+			readonly queueTimeoutMs?: number;
 		} = {},
-	): AgySpawnedProcess {
-		const env = { ...this.#env, ...options.env };
-		for (const name of options.unsetEnv ?? []) delete env[name];
-		const child = this.#spawn([this.executable, ...args], {
-			cwd: options.cwd ?? this.#cwd,
-			env,
-			stdin: "pipe",
-			stdout: "pipe",
-			stderr: "pipe",
-		});
-		this.#track(child);
+	): Promise<AgySpawnedProcess> {
+		const priority = options.priority ?? "interactive";
+		const queueTimeoutMs = options.queueTimeoutMs ?? DEFAULT_TURN_QUEUE_TIMEOUT_MS;
+		await this.#acquireSlot(priority, queueTimeoutMs, "turn");
+		if (this.#stopped) {
+			this.#releaseSlot();
+			throw new GjcCliUnavailableError("agy client stopped", "turn");
+		}
+		let child: AgySpawnedProcess;
+		try {
+			const env = { ...this.#env, ...options.env };
+			for (const name of options.unsetEnv ?? []) delete env[name];
+			child = this.#spawn([this.executable, ...args], {
+				cwd: options.cwd ?? this.#cwd,
+				env,
+				stdin: "pipe",
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+		} catch (error) {
+			this.#releaseSlot();
+			throw error;
+		}
+		this.#track(child, () => this.#releaseSlot());
 		return child;
 	}
 
-	#track(child: AgySpawnedProcess): void {
+	#track(child: AgySpawnedProcess, onExit?: () => void): void {
 		this.#children.add(child);
-		void child.exited.then(
-			() => this.#children.delete(child),
-			() => this.#children.delete(child),
-		);
+		const finish = (): void => {
+			this.#children.delete(child);
+			onExit?.();
+		};
+		void child.exited.then(finish, finish);
 	}
 
 	async #acquireSlot(

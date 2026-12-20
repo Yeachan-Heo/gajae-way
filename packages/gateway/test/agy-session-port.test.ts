@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { homeLayout } from "@gajae-gateway/home";
@@ -2823,6 +2823,126 @@ describe("AgySessionPort", () => {
 		} finally {
 			if (!store1Closed) store1.close();
 			store2?.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("prunes excess and expired terminal agy operations while preserving latest and unresolved records", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-retention-"));
+		const workspace = join(home, "workspace");
+		const clock = { now: 1_000 };
+		const invocations: FakeTurnInvocation[] = [];
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+			spawn: makeFakeAgySpawn(invocations, (prompt) => ({ reply: `reply:${prompt}` })),
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store = await Store.open(join(home, "gateway.db"), { authority });
+		try {
+			const port = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+				now: () => clock.now,
+				maxPersistedTerminalOperations: 1,
+				persistedTerminalOperationTtlMs: 1_000,
+			});
+			const binding = await port.bind({ originKey: "slack/dm/RETAIN", epoch: 1, repo: workspace });
+			const runTurn = async (opRef: string, at: number) => {
+				clock.now = at;
+				await port.request({
+					sessionId: binding.sessionId,
+					repo: workspace,
+					text: opRef,
+					opRef,
+					pollMs: 1,
+					maxWaitMs: 5_000,
+				});
+			};
+			const opKey = (opRef: string) => `agy_op:${binding.sessionId}:${opRef}`;
+			const unresolvedKey = `agy_op:${binding.sessionId}:gw-retain-live`;
+
+			await runTurn("gw-retain-1", 1_000);
+			await runTurn("gw-retain-2", 2_000);
+			expect(store.core.metaGet(opKey("gw-retain-1"))).toBeUndefined();
+			expect(store.core.metaGet(opKey("gw-retain-2"))).toBeDefined();
+
+			store.core.metaSet(
+				unresolvedKey,
+				JSON.stringify({
+					status: "in_flight",
+					commandId: "cmd-live",
+					turnId: "turn-live",
+					acceptedAt: 2_500,
+					startedAt: 2_500,
+				}),
+			);
+			await runTurn("gw-retain-3", 3_000);
+			expect(store.core.metaGet(unresolvedKey)).toBeDefined();
+			expect(store.core.metaGet(opKey("gw-retain-2"))).toBeUndefined();
+			expect(store.core.metaGet(opKey("gw-retain-3"))).toBeDefined();
+
+			await runTurn("gw-retain-4", 5_000);
+			expect(store.core.metaGet(opKey("gw-retain-3"))).toBeUndefined();
+			expect(store.core.metaGet(opKey("gw-retain-4"))).toBeDefined();
+			expect(store.core.metaGet(unresolvedKey)).toBeDefined();
+			await port.close({ sessionId: binding.sessionId, repo: workspace });
+		} finally {
+			store.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("removes partially staged image dirs when staging fails and sweeps orphans on startup", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-stage-cleanup-"));
+		const workspace = join(home, "workspace");
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+			spawn: makeSilentAgySpawn().spawn,
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store = await Store.open(join(home, "gateway.db"), { authority });
+		try {
+			const orphanDir = join(homeLayout(home).agyTempDir, "gw-orphan-stage");
+			await mkdir(orphanDir, { recursive: true });
+			const port = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+			});
+			const binding = await port.bind({ originKey: "slack/dm/STAGE-CLEANUP", epoch: 1, repo: workspace });
+			expect(existsSync(orphanDir)).toBe(false);
+
+			const partialDir = join(homeLayout(home).agyTempDir, "gw-stage-partial");
+			await mkdir(join(partialDir, "image-2.jpg"), { recursive: true });
+			const error = await port
+				.send({
+					sessionId: binding.sessionId,
+					repo: workspace,
+					text: "partial stage",
+					opRef: "gw-stage-partial",
+					images: [
+						{ mimeType: "image/jpeg", data: Buffer.from("one").toString("base64") },
+						{ mimeType: "image/jpeg", data: Buffer.from("two").toString("base64") },
+					],
+				})
+				.catch((caught: unknown) => caught);
+			expect(error).toBeInstanceOf(Error);
+			expect(existsSync(partialDir)).toBe(false);
+		} finally {
+			store.close();
 			await rm(home, { recursive: true, force: true });
 		}
 	});

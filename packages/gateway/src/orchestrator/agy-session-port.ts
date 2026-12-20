@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { homeLayout } from "@gajae-gateway/home";
 import type { PromptImage } from "@gajae-gateway/protocol";
@@ -18,6 +18,7 @@ import { installLaneGuard } from "../guard/gh-guard";
 import type { Store } from "../store";
 import type { BrokerAuthority } from "../store/groups/bindings";
 import type { AgyClient, AgySpawnedProcess } from "./agy-client";
+import { validateAgyModelSelection } from "./agy-profiles";
 import {
 	AgyTurnFrameTranslator,
 	encodeAgyUserInputFrame,
@@ -86,7 +87,10 @@ export interface AgySessionPortOptions {
 	readonly config: AgyEngineConfig;
 	readonly authority: BrokerAuthority;
 	readonly stallTimeoutMs?: number;
+	readonly gjcAgentDir?: string;
 	readonly maxCachedTerminalOperations?: number;
+	readonly maxPersistedTerminalOperations?: number;
+	readonly persistedTerminalOperationTtlMs?: number;
 	readonly now?: () => number;
 	readonly sleep?: (ms: number) => Promise<void>;
 	readonly onSessionPrincipalDelivered?: () => void;
@@ -180,6 +184,7 @@ interface ProducerFence {
 
 const DEFAULT_STALL_TIMEOUT_MS = 120_000;
 const DEFAULT_MAX_CACHED_TERMINAL_OPERATIONS = 128;
+const DEFAULT_PERSISTED_TERMINAL_OPERATION_TTL_MS = 7 * 24 * 60 * 60_000;
 const DEFAULT_REQUEST_WAIT_MS = 30 * 60_000;
 const DEFAULT_REQUEST_POLL_MS = 100;
 const DEFAULT_BUSY_WAIT_MS = 10 * 60_000;
@@ -523,6 +528,7 @@ export class AgySessionPort implements SessionPort {
 	readonly #client: AgyClient;
 	readonly #config: AgyEngineConfig;
 	readonly #authority: BrokerAuthority;
+	readonly #gjcAgentDir: string | undefined;
 	readonly #now: () => number;
 	readonly #sleep: (ms: number) => Promise<void>;
 	readonly #onSessionPrincipalDelivered?: () => void;
@@ -533,6 +539,9 @@ export class AgySessionPort implements SessionPort {
 	readonly #sessionOperations = new Map<string, AgyOperationRecord[]>();
 	readonly #terminalOperations = new Set<string>();
 	readonly #maxCachedTerminalOperations: number;
+	readonly #maxPersistedTerminalOperations: number;
+	readonly #persistedTerminalOperationTtlMs: number;
+	readonly #pendingStarts = new Set<string>();
 	readonly #producerFences = new Map<string, ProducerFence>();
 	readonly #activeTurns = new Map<string, ActiveTurnState>();
 	readonly #tails = new Map<string, Set<AgyTailHandle>>();
@@ -549,12 +558,23 @@ export class AgySessionPort implements SessionPort {
 		this.#client = options.client;
 		this.#config = options.config;
 		this.#authority = { ...options.authority };
+		this.#gjcAgentDir = options.gjcAgentDir;
 		this.#stallTimeoutMs = options.stallTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS;
 		const cacheLimit = options.maxCachedTerminalOperations;
 		this.#maxCachedTerminalOperations =
 			cacheLimit !== undefined && Number.isFinite(cacheLimit) && cacheLimit >= 1
 				? Math.trunc(cacheLimit)
 				: DEFAULT_MAX_CACHED_TERMINAL_OPERATIONS;
+		const persistedLimit = options.maxPersistedTerminalOperations;
+		this.#maxPersistedTerminalOperations =
+			persistedLimit !== undefined && Number.isFinite(persistedLimit) && persistedLimit >= 0
+				? Math.trunc(persistedLimit)
+				: this.#maxCachedTerminalOperations;
+		const persistedTtl = options.persistedTerminalOperationTtlMs;
+		this.#persistedTerminalOperationTtlMs =
+			persistedTtl !== undefined && Number.isFinite(persistedTtl) && persistedTtl >= 0
+				? Math.trunc(persistedTtl)
+				: DEFAULT_PERSISTED_TERMINAL_OPERATION_TTL_MS;
 		this.#now = options.now ?? (() => Date.now());
 		this.#sleep = options.sleep ?? ((ms) => new Promise((done) => setTimeout(done, ms)));
 		this.#onSessionPrincipalDelivered = options.onSessionPrincipalDelivered;
@@ -571,18 +591,19 @@ export class AgySessionPort implements SessionPort {
 		this.#database.bindings.assertAuthority(this.#authority);
 		await this.#awaitRecovery();
 		const repo = resolve(input.repo || this.#workspace);
+		const startupModel = input.model === undefined ? undefined : await this.#validatedSelection(input.model);
 		const existing = this.#database.bindings.getSessionRecord(input.originKey);
 		if (existing && existing.epoch === input.epoch && existing.sessionId) {
 			try {
 				const owned = this.#database.bindings.assertOwnedSession(existing.sessionId, repo, this.#authority);
-				if (input.model !== undefined) this.#setSessionModel(owned.sessionId, input.model);
+				if (startupModel !== undefined) this.#setSessionModel(owned.sessionId, startupModel);
 				this.#touchActivity(owned.sessionId, "idle");
 				return {
 					sessionId: owned.sessionId,
 					originKey: owned.originKey,
 					epoch: owned.epoch,
 					repo: owned.repo,
-					...(input.model !== undefined ? { startupModelApplied: true } : {}),
+					...(startupModel !== undefined ? { startupModelApplied: true } : {}),
 				};
 			} catch {
 				/* existing row belongs to another authority or repo; create a fresh binding below */
@@ -599,14 +620,14 @@ export class AgySessionPort implements SessionPort {
 				authority: this.#authority,
 			});
 		});
-		if (input.model !== undefined) this.#setSessionModel(sessionId, input.model);
+		if (startupModel !== undefined) this.#setSessionModel(sessionId, startupModel);
 		this.#touchActivity(sessionId, "idle");
 		return {
 			sessionId,
 			originKey: input.originKey,
 			epoch: input.epoch,
 			repo,
-			...(input.model !== undefined ? { startupModelApplied: true } : {}),
+			...(startupModel !== undefined ? { startupModelApplied: true } : {}),
 		};
 	}
 
@@ -634,14 +655,15 @@ export class AgySessionPort implements SessionPort {
 			);
 			const active = this.#activeTurns.get(input.sessionId);
 			const fence = this.#sessionProducerFence(input.sessionId);
+			const starting = this.#pendingStarts.has(input.sessionId);
 			const activity = this.#sessionActivity.get(input.sessionId);
 			return {
 				sessionId: owned.sessionId,
 				repo: owned.repo,
 				...(active ? { pid: active.child.pid } : fence ? { pid: fence.pid } : {}),
-				live: this.#client.isAvailable || active !== undefined || fence !== undefined,
+				live: this.#client.isAvailable || active !== undefined || starting || fence !== undefined,
 				deleted: false,
-				activityState: active || fence ? "running" : (activity?.state ?? "idle"),
+				activityState: active || starting || fence ? "running" : (activity?.state ?? "idle"),
 				lastHeartbeatAt: active?.lastActivityAt ?? fence?.startedAt ?? activity?.at ?? this.#now(),
 			};
 		} catch {
@@ -656,6 +678,7 @@ export class AgySessionPort implements SessionPort {
 		}
 		const active = this.#activeTurns.get(input.sessionId);
 		const fence = this.#sessionProducerFence(input.sessionId);
+		const starting = this.#pendingStarts.has(input.sessionId);
 		const activity = this.#sessionActivity.get(input.sessionId);
 		return {
 			live: inspected.live,
@@ -663,7 +686,7 @@ export class AgySessionPort implements SessionPort {
 			deleted: false,
 			workspace: inspected.repo,
 			activity: {
-				state: active || fence ? "running" : (activity?.state ?? "idle"),
+				state: active || starting || fence ? "running" : (activity?.state ?? "idle"),
 				at: active?.lastActivityAt ?? fence?.startedAt ?? activity?.at ?? this.#now(),
 			},
 		};
@@ -672,13 +695,21 @@ export class AgySessionPort implements SessionPort {
 	async queueEmpty(input: { sessionId: string; repo: string; relay?: TailHandle }): Promise<boolean> {
 		await this.#awaitRecovery();
 		await this.#settleProducerFences(input.sessionId);
-		return !this.#activeTurns.has(input.sessionId) && this.#sessionProducerFence(input.sessionId) === undefined;
+		return (
+			!this.#activeTurns.has(input.sessionId) &&
+			!this.#pendingStarts.has(input.sessionId) &&
+			this.#sessionProducerFence(input.sessionId) === undefined
+		);
 	}
 
 	async turnRunning(input: { sessionId: string; repo: string; relay?: TailHandle }): Promise<boolean | undefined> {
 		await this.#awaitRecovery();
 		await this.#settleProducerFences(input.sessionId);
-		return this.#activeTurns.has(input.sessionId) || this.#sessionProducerFence(input.sessionId) !== undefined;
+		return (
+			this.#activeTurns.has(input.sessionId) ||
+			this.#pendingStarts.has(input.sessionId) ||
+			this.#sessionProducerFence(input.sessionId) !== undefined
+		);
 	}
 
 	async runningJobs(_input: { sessionId: string; repo: string }): Promise<readonly RunningHostJob[]> {
@@ -768,7 +799,12 @@ export class AgySessionPort implements SessionPort {
 			if (this.#sessionProducerFence(input.sessionId)) {
 				await this.#settleProducerFences(input.sessionId);
 			}
-			if (!this.#activeTurns.has(input.sessionId) && !this.#sessionProducerFence(input.sessionId)) break;
+			if (
+				!this.#activeTurns.has(input.sessionId) &&
+				!this.#pendingStarts.has(input.sessionId) &&
+				!this.#sessionProducerFence(input.sessionId)
+			)
+				break;
 			rejectExpired();
 			if (this.#now() >= busyDeadline) {
 				throw new GjcCliError("agy session is busy with an active turn", 1, "", {
@@ -781,8 +817,12 @@ export class AgySessionPort implements SessionPort {
 		rejectExpired();
 
 		const turnEnv = this.#buildTurnEnv(owned.originKey, owned.epoch);
-
-		if (input.model !== undefined) this.#setSessionModel(input.sessionId, input.model);
+		const inputModel = input.model === undefined ? undefined : await this.#validatedSelection(input.model);
+		const rawSelection = inputModel ?? this.#getSessionModel(input.sessionId);
+		const selection = rawSelection === undefined ? undefined : await this.#validatedSelection(rawSelection);
+		if (selection !== undefined && (inputModel !== undefined || !Bun.deepEquals(selection, rawSelection))) {
+			this.#setSessionModel(input.sessionId, selection);
+		}
 
 		// Stage inbound images (if any) before invoking beforeWrite so any fs error fails cleanly pre-submission.
 		const staged = await this.#stageImages(input.opRef, input.images);
@@ -801,7 +841,6 @@ export class AgySessionPort implements SessionPort {
 		const acceptedAt = this.#now();
 		const commandId = `agy-cmd-${randomUUID()}`;
 		const turnId = `agy-turn-${randomUUID()}`;
-		const selection = input.model ?? this.#getSessionModel(input.sessionId);
 		const { model, effort } = resolveAgyModelAndEffort(selection, this.#config.effort);
 		const transport = this.#config.transport ?? "per-turn";
 		let producerToken: string = randomUUID();
@@ -843,6 +882,7 @@ export class AgySessionPort implements SessionPort {
 		this.#persistOp(record);
 
 		const agyConversationId = this.#getAgyConversationId(input.sessionId);
+		this.#pendingStarts.add(input.sessionId);
 
 		// Yield one microtask so callers finish recording `turnAccept` and `tail.correlate`
 		// before fast or cached streams emit `agent_start` / `agent_end`.
@@ -916,16 +956,17 @@ export class AgySessionPort implements SessionPort {
 		await this.#awaitRecovery();
 		const repo = resolve(input.repo || this.#workspace);
 		this.#database.bindings.assertOwnedSession(input.sessionId, repo, this.#authority);
+		const selection = await this.#validatedSelection(input.selection);
 		const previous = this.#getSessionModel(input.sessionId);
-		const changed = !Bun.deepEquals(previous, input.selection);
-		this.#setSessionModel(input.sessionId, input.selection);
+		const changed = !Bun.deepEquals(previous, selection);
+		this.#setSessionModel(input.sessionId, selection);
 		if (changed) {
 			// Persistent workers bind `--model` at launch. Recycle idle workers now;
 			// defer recycling a busy worker until its active turn finishes so the
 			// current turn is not aborted and the next turn uses the new model.
 			const worker = this.#persistentWorkers.get(input.sessionId);
 			if (worker && !worker.closed && worker.activeTurn !== undefined) {
-				const { model, effort } = resolveAgyModelAndEffort(input.selection, this.#config.effort);
+				const { model, effort } = resolveAgyModelAndEffort(selection, this.#config.effort);
 				worker.recycleAfterTurn = worker.modelKey !== `${model ?? ""}:${effort ?? ""}`;
 			} else {
 				await this.#closePersistentWorker(input.sessionId);
@@ -1325,6 +1366,14 @@ export class AgySessionPort implements SessionPort {
 		}
 	}
 
+	async #validatedSelection(selection: GjcModelSelection): Promise<GjcModelSelection> {
+		const validation = await validateAgyModelSelection(selection, this.#gjcAgentDir);
+		if (!validation.ok) {
+			throw new GjcCliError(validation.error, 1, "", { code: "invalid_model", refused: true });
+		}
+		return validation.selection;
+	}
+
 	#setSessionModel(sessionId: string, selection: GjcModelSelection): void {
 		this.#database.core.metaSet(agyModelMetaKey(sessionId), JSON.stringify(selection));
 	}
@@ -1351,7 +1400,118 @@ export class AgySessionPort implements SessionPort {
 		} catch {
 			/* store may already be closed during shutdown */
 		}
-		if (record.status === "terminal_ok" || record.status === "failed") this.#trackTerminalOperation(record);
+		if (record.status === "terminal_ok" || record.status === "failed") {
+			this.#trackTerminalOperation(record);
+			this.#prunePersistedTerminalOperations(agyOperationMetaKey(record.sessionId, record.opRef));
+		}
+	}
+
+	#prunePersistedTerminalOperations(protectKey?: string): void {
+		interface PersistedTerminalEntry {
+			readonly key: string;
+			readonly opRef: string;
+			readonly operation: PersistedAgyOperation;
+			readonly terminalAt: number;
+		}
+		const now = this.#now();
+		let keys: string[];
+		try {
+			keys = this.#database.core.metaKeysInRange("agy_op:", "agy_op;");
+		} catch {
+			return;
+		}
+		const entries: PersistedTerminalEntry[] = [];
+		const latestAny = new Map<string, PersistedTerminalEntry>();
+		const latestReply = new Map<string, PersistedTerminalEntry>();
+		const latestContext = new Map<string, PersistedTerminalEntry>();
+		const remember = (
+			map: Map<string, PersistedTerminalEntry>,
+			sessionId: string,
+			entry: PersistedTerminalEntry,
+		): void => {
+			const previous = map.get(sessionId);
+			if (
+				previous === undefined ||
+				entry.terminalAt > previous.terminalAt ||
+				(entry.terminalAt === previous.terminalAt && entry.key > previous.key)
+			) {
+				map.set(sessionId, entry);
+			}
+		};
+		for (const key of keys) {
+			const raw = this.#database.core.metaGet(key);
+			if (raw === undefined) continue;
+			const operation = parsePersistedAgyOperation(raw);
+			if (!operation || (operation.status !== "terminal_ok" && operation.status !== "failed")) continue;
+			const identity = persistedOperationIdentity(key);
+			if (!identity) continue;
+			const entry: PersistedTerminalEntry = {
+				key,
+				opRef: identity.opRef,
+				operation,
+				terminalAt: operation.terminalAt ?? operation.startedAt,
+			};
+			entries.push(entry);
+			remember(latestAny, identity.sessionId, entry);
+			if (operation.status === "terminal_ok" && operation.replyText !== undefined) {
+				remember(latestReply, identity.sessionId, entry);
+			}
+			if (operation.contextUsage !== undefined) remember(latestContext, identity.sessionId, entry);
+		}
+		const protectedKeys = new Set<string>();
+		if (protectKey !== undefined) protectedKeys.add(protectKey);
+		for (const map of [latestAny, latestReply, latestContext]) {
+			for (const entry of map.values()) protectedKeys.add(entry.key);
+		}
+		const referencedOpRefs = this.#referencedOpRefs();
+		const candidates: PersistedTerminalEntry[] = [];
+		for (const entry of entries) {
+			if (protectedKeys.has(entry.key)) continue;
+			if (referencedOpRefs.has(entry.opRef)) {
+				protectedKeys.add(entry.key);
+				continue;
+			}
+			if (now - entry.terminalAt > this.#persistedTerminalOperationTtlMs) {
+				this.#database.core.metaDelete(entry.key);
+				continue;
+			}
+			candidates.push(entry);
+		}
+		candidates.sort((left, right) =>
+			right.terminalAt !== left.terminalAt ? right.terminalAt - left.terminalAt : right.key.localeCompare(left.key),
+		);
+		const budget = Math.max(0, this.#maxPersistedTerminalOperations - protectedKeys.size);
+		for (const entry of candidates.slice(budget)) this.#database.core.metaDelete(entry.key);
+	}
+
+	#referencedOpRefs(): Set<string> {
+		const refs = new Set<string>();
+		try {
+			const rows = this.#database.core.readOpenWorkRows("all");
+			for (const row of rows.inbound) if (row.turn_op_ref) refs.add(row.turn_op_ref);
+			for (const row of rows.attempts) if (row.op_ref) refs.add(row.op_ref);
+		} catch {
+			/* malformed open work must not block retention */
+		}
+		const suffixKeys = [
+			"terminal-plan-complete:",
+			"tool_boundary_end:",
+			"escalation-notice-confirmed:",
+			"escalation-notice-reissued:",
+		] as const;
+		for (const prefix of suffixKeys) {
+			for (const key of this.#database.core.metaKeysInRange(prefix, `${prefix}\uffff`)) {
+				const opRef = key.slice(prefix.length);
+				if (opRef && !opRef.includes(":")) refs.add(opRef);
+			}
+		}
+		for (const prefix of ["terminal-text-late:", "escalation-notice:"] as const) {
+			for (const key of this.#database.core.metaKeysInRange(prefix, `${prefix}\uffff`)) {
+				const at = key.lastIndexOf("#");
+				if (at >= 0 && at < key.length - 1) refs.add(key.slice(at + 1));
+			}
+		}
+		return refs;
 	}
 
 	#readPersistedOp(sessionId: string, opRef: string): PersistedAgyOperation | undefined {
@@ -1450,6 +1610,7 @@ export class AgySessionPort implements SessionPort {
 	async #reconcileInterruptedOperations(): Promise<void> {
 		const core = this.#database.core;
 		const keys = [...core.metaKeysInRange("agy_op:", "agy_op;")];
+		const unresolvedOpRefs = new Set<string>();
 		for (const key of keys) {
 			const raw = core.metaGet(key);
 			if (raw === undefined) continue;
@@ -1474,9 +1635,30 @@ export class AgySessionPort implements SessionPort {
 			const outcome = await this.#fenceProducer(record, fence);
 			if (outcome === "unresolved") {
 				this.#producerFences.set(key, fence);
+				unresolvedOpRefs.add(identity.opRef);
 			} else {
 				this.#writeInterrupted(key, record);
 			}
+		}
+		this.#prunePersistedTerminalOperations();
+		await this.#cleanupOrphanStagedImages(unresolvedOpRefs);
+	}
+
+	#agyTempBaseDir(): string {
+		return this.#gatewayHome ? homeLayout(resolve(this.#gatewayHome)).agyTempDir : join(this.#workspace, ".agy-tmp");
+	}
+
+	async #cleanupOrphanStagedImages(keepOpRefs: ReadonlySet<string>): Promise<void> {
+		const baseDir = this.#agyTempBaseDir();
+		let entries: string[];
+		try {
+			entries = await readdir(baseDir);
+		} catch {
+			return;
+		}
+		for (const name of entries) {
+			if (keepOpRefs.has(name)) continue;
+			await rm(join(baseDir, name), { recursive: true, force: true }).catch(() => {});
 		}
 	}
 
@@ -1682,20 +1864,22 @@ export class AgySessionPort implements SessionPort {
 		images?: readonly PromptImage[],
 	): Promise<{ readonly dir?: string; readonly paths: readonly string[] }> {
 		if (!images || images.length === 0) return { paths: [] };
-		const baseDir = this.#gatewayHome
-			? homeLayout(resolve(this.#gatewayHome)).agyTempDir
-			: join(this.#workspace, ".agy-tmp");
-		const turnDir = join(baseDir, opRef);
+		const turnDir = join(this.#agyTempBaseDir(), opRef);
 		await mkdir(turnDir, { recursive: true, mode: 0o700 });
-		const paths: string[] = [];
-		for (let i = 0; i < images.length; i++) {
-			const img = images[i];
-			if (!img) continue;
-			const filePath = join(turnDir, `image-${i + 1}.${imageExtension(img.mimeType)}`);
-			await writeFile(filePath, Buffer.from(img.data, "base64"), { mode: 0o600 });
-			paths.push(filePath);
+		try {
+			const paths: string[] = [];
+			for (let i = 0; i < images.length; i++) {
+				const img = images[i];
+				if (!img) continue;
+				const filePath = join(turnDir, `image-${i + 1}.${imageExtension(img.mimeType)}`);
+				await writeFile(filePath, Buffer.from(img.data, "base64"), { mode: 0o600 });
+				paths.push(filePath);
+			}
+			return { dir: turnDir, paths };
+		} catch (error) {
+			await rm(turnDir, { recursive: true, force: true }).catch(() => {});
+			throw error;
 		}
-		return { dir: turnDir, paths };
 	}
 
 	#emitToTails(sessionId: string, relay: TailHandle | undefined, frame: TailFrame): void {
@@ -1746,12 +1930,13 @@ export class AgySessionPort implements SessionPort {
 		try {
 			const producerToken = record.producerToken ?? randomUUID();
 			record.producerToken = producerToken;
-			child = this.#client.spawnTurn(args, {
+			child = await this.#client.spawnTurn(args, {
 				cwd: repo,
 				env: { ...(turnEnv?.env ?? {}), [AGY_PRODUCER_TOKEN_ENV]: producerToken },
 				unsetEnv: turnEnv?.unsetEnv,
 			});
 		} catch (error) {
+			this.#pendingStarts.delete(record.sessionId);
 			record.status = "failed";
 			record.terminalAt = this.#now();
 			record.errorCode = "spawn_failed";
@@ -1773,6 +1958,7 @@ export class AgySessionPort implements SessionPort {
 			return;
 		}
 
+		this.#pendingStarts.delete(record.sessionId);
 		record.pid = child.pid;
 		this.#persistOp(record);
 		const active: ActiveTurnState = {
@@ -1902,6 +2088,7 @@ export class AgySessionPort implements SessionPort {
 			// Keep the active-turn fence armed until the child's exit is confirmed.
 			await this.#terminatePerTurnChild(child);
 		} finally {
+			this.#pendingStarts.delete(record.sessionId);
 			if (this.#activeTurns.get(record.sessionId) === active) {
 				this.#activeTurns.delete(record.sessionId);
 			}
@@ -1963,12 +2150,13 @@ export class AgySessionPort implements SessionPort {
 			const producerToken = record.producerToken ?? randomUUID();
 			record.producerToken = producerToken;
 			try {
-				child = this.#client.spawnTurn(args, {
+				child = await this.#client.spawnTurn(args, {
 					cwd: repo,
 					env: { ...(turnEnv?.env ?? {}), [AGY_PRODUCER_TOKEN_ENV]: producerToken },
 					unsetEnv: turnEnv?.unsetEnv,
 				});
 			} catch (error) {
+				this.#pendingStarts.delete(record.sessionId);
 				record.status = "failed";
 				record.terminalAt = this.#now();
 				record.errorCode = "spawn_failed";
@@ -2012,6 +2200,7 @@ export class AgySessionPort implements SessionPort {
 			lastActivityAt: this.#now(),
 		};
 		record.lastActivityAt = active.lastActivityAt;
+		this.#pendingStarts.delete(record.sessionId);
 		this.#activeTurns.set(record.sessionId, active);
 		this.#touchActivity(record.sessionId, "running");
 
@@ -2062,6 +2251,7 @@ export class AgySessionPort implements SessionPort {
 			if (worker.activeTurn?.op === record) worker.activeTurn = undefined;
 			await this.#terminatePersistentWorker(worker);
 		} finally {
+			this.#pendingStarts.delete(record.sessionId);
 			if (worker.recycleAfterTurn && !worker.closed) {
 				if (worker.activeTurn?.op === record) worker.activeTurn = undefined;
 				await this.#closePersistentWorker(record.sessionId);

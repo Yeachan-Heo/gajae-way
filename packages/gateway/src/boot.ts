@@ -246,6 +246,7 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 					database,
 					client: agyClient,
 					config: agyConfig,
+					gjcAgentDir: config.gjc.agentDir,
 					authority,
 					stallTimeoutMs: config.stallTimeoutMs,
 					onSessionPrincipalDelivered: () => secretGuard.refreshSecrets(),

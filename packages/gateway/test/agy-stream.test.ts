@@ -139,5 +139,9 @@ describe("agy-stream", () => {
 			model: "gemini-4-carbon-medium",
 			effort: "high",
 		});
+		expect(resolveAgyModelAndEffort("google-antigravity/gemini-4-pro:high")).toEqual({
+			model: "gemini-4-pro",
+			effort: "high",
+		});
 	});
 });

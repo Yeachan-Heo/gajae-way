@@ -107,6 +107,7 @@ import { backupDatabase, integrityDatabase } from "../ops/backup";
 import { cycleResponse, RuntimeCycleProjector } from "../ops/cycle";
 import { OriginSilentAlerter } from "../ops/origin-silent";
 import { DEFAULT_SLO_DAYS, evaluateSlo, type SloRecorder } from "../ops/slo";
+import { validateAgyModelSelection } from "../orchestrator/agy-profiles";
 import { commandCompletionCheck } from "../orchestrator/completion-check";
 import { ghCheckStatusClient } from "../orchestrator/gh-checks";
 import { LaneGovernor } from "../orchestrator/lane-governor";
@@ -200,6 +201,7 @@ import { isLegacyTerminalFallbackNotice } from "./localization";
 import {
 	applyModelCommand,
 	commitModelChange,
+	describeSelection,
 	listModelChoices,
 	modelChangeRefusedText,
 	ProviderModelCatalog,
@@ -3672,8 +3674,15 @@ async function sendChat(
 		// message queued behind it.
 		const replyText = await runtime.personaSessions.runModelCommand(key, async (apply) => {
 			const outcome = applyModelCommand(userText, key, origin, options.database, runtime.config.model);
-			const change = outcome.rebind;
+			let change = outcome.rebind;
 			if (!change) return outcome.text;
+			if (change.kind === "set" && runtime.config.engine === "agy") {
+				const validated = await validateAgyModelSelection(change.selection, runtime.config.gjc.agentDir);
+				if (!validated.ok) {
+					return `could not set the model to **${describeSelection(change.selection)}**: ${validated.error}. The previous model stays in effect.`;
+				}
+				change = { ...change, selection: validated.selection };
+			}
 			const selection = change.kind === "set" ? change.selection : runtime.config.model;
 			if (!selection) throw new Error("/model clear produced a rebind without a configured gateway default");
 			const applied = await apply(selection, () => commitModelChange(options.database, key, change));

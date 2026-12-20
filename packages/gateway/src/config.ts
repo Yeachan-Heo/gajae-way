@@ -16,6 +16,7 @@ import {
 	RuntimeConfigError,
 	validateOriginRef,
 } from "@gajae-gateway/protocol";
+import { validateAgyModelSelection } from "./orchestrator/agy-profiles";
 import { isSqliteJournalMode, SQLITE_JOURNAL_MODES, type SqliteJournalMode } from "./sqlite-journal";
 
 export type { RuntimeConfig } from "@gajae-gateway/protocol";
@@ -1212,7 +1213,7 @@ export async function loadConfig(
 	const overrideSocketPath = overrides.socketPath === undefined ? undefined : migrateSocketPath(overrides.socketPath);
 	const socketPath = overrideSocketPath ?? fileConfig.socketPath ?? join(home, "gateway.sock");
 	if (!isAbsolute(socketPath)) throw new ConfigError("config_invalid", "socketPath must be an absolute path");
-	return {
+	const config: GatewayConfig = {
 		...fileConfig,
 		engine: fileConfig.engine ?? "gjc",
 		gjc: { ...fileConfig.gjc, agentDir: fileConfig.gjc?.agentDir ?? layout.brokerAgentDir },
@@ -1224,6 +1225,12 @@ export async function loadConfig(
 		logVerbosity: overrides.logVerbosity ?? fileConfig.logVerbosity ?? "info",
 		stallTimeoutMs: fileConfig.stallTimeoutMs ?? 120_000,
 	};
+	if (config.engine === "agy" && config.model !== undefined) {
+		const validation = await validateAgyModelSelection(config.model, config.gjc.agentDir);
+		if (!validation.ok) throw new ConfigError("config_invalid", validation.error);
+		return { ...config, model: validation.selection };
+	}
+	return config;
 }
 
 /**

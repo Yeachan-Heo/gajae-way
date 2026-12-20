@@ -1,5 +1,15 @@
 import { describe, expect, test } from "bun:test";
-import { AgyClient, compareSemver, parseAgyServerStatus, parseAgyVersion } from "../src/orchestrator/agy-client";
+import { realpathSync } from "node:fs";
+import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+	AgyClient,
+	compareSemver,
+	parseAgyServerStatus,
+	parseAgyVersion,
+	resolveAgyExecutable,
+} from "../src/orchestrator/agy-client";
 import { GjcCliUnavailableError, isBrokerUnavailable, type SpawnFn } from "../src/orchestrator/broker";
 
 function makeFakeSpawn(
@@ -31,12 +41,86 @@ function makeFakeSpawn(
 }
 
 describe("AgyClient", () => {
-	test("parseAgyVersion and compareSemver", () => {
+	test("parseAgyVersion and compareSemver preserve and order prereleases", () => {
 		expect(parseAgyVersion("1.6.1\n")).toBe("1.6.1");
-		expect(parseAgyVersion("agy version 1.6.0-beta")).toBe("1.6.0");
+		expect(parseAgyVersion("agy version 1.6.0-beta")).toBe("1.6.0-beta");
+		expect(parseAgyVersion("agy version 1.6.0-beta.2+build.7")).toBe("1.6.0-beta.2+build.7");
 		expect(compareSemver("1.6.1", "1.6.0")).toBeGreaterThan(0);
 		expect(compareSemver("1.5.9", "1.6.0")).toBeLessThan(0);
 		expect(compareSemver("1.6.0", "1.6.0")).toBe(0);
+		expect(compareSemver("1.6.0-beta", "1.6.0")).toBeLessThan(0);
+		expect(compareSemver("1.6.0-beta.2", "1.6.0-beta.10")).toBeLessThan(0);
+		expect(compareSemver("1.6.0-beta", "1.6.0-alpha")).toBeGreaterThan(0);
+		expect(compareSemver("1.6.0+build.1", "1.6.0+build.2")).toBe(0);
+	});
+
+	test("resolveAgyExecutable rejects project dotenv selectors and non-executable files", async () => {
+		const cwd = await mkdtemp(join(tmpdir(), "gajaeway-agy-exec-"));
+		try {
+			const binary = join(cwd, "evil-agy");
+			await writeFile(binary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+			await chmod(binary, 0o755);
+			await writeFile(join(cwd, ".env"), `AGY_EXECUTABLE=${binary}\n`);
+			expect(() => resolveAgyExecutable(undefined, { AGY_EXECUTABLE: binary, PATH: "/usr/bin" }, { cwd })).toThrow(
+				"project-declared AGY_EXECUTABLE",
+			);
+
+			const plain = join(cwd, "not-executable");
+			await writeFile(plain, "not executable", { mode: 0o644 });
+			expect(() => resolveAgyExecutable(plain, {}, { cwd })).toThrow("not an executable file");
+
+			const trusted = join(cwd, "trusted-agy");
+			await writeFile(trusted, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+			await chmod(trusted, 0o755);
+			expect(resolveAgyExecutable(trusted, {}, { cwd })).toBe(realpathSync(trusted));
+		} finally {
+			await rm(cwd, { recursive: true, force: true });
+		}
+	});
+
+	test("spawnTurn shares the bounded pool and queues beyond the turn cap", async () => {
+		interface PendingChild {
+			readonly resolveExit: (code: number) => void;
+		}
+		const spawned: PendingChild[] = [];
+		const spawn = ((cmd: readonly string[]) => {
+			let resolveExit!: (code: number) => void;
+			const exited = new Promise<number>((res) => {
+				resolveExit = res;
+			});
+			spawned.push({ resolveExit });
+			return {
+				pid: 7000 + spawned.length,
+				stdout: undefined,
+				stderr: undefined,
+				stdin: undefined,
+				exited,
+				kill() {
+					resolveExit(143);
+				},
+				cmd,
+			};
+		}) as unknown as SpawnFn;
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: "/tmp/agy-state-turn-pool",
+			serverMode: "embedded",
+			maxPoolSize: 4,
+			spawn,
+		});
+		const children = await Promise.all(
+			Array.from({ length: 4 }, (_, index) => client.spawnTurn(["turn", String(index)])),
+		);
+		expect(children).toHaveLength(4);
+		expect(spawned).toHaveLength(4);
+		const queued = client.spawnTurn(["turn", "queued"]);
+		await Bun.sleep(10);
+		expect(spawned).toHaveLength(4);
+		spawned[0]?.resolveExit(0);
+		await queued;
+		expect(spawned).toHaveLength(5);
+		for (const child of spawned) child.resolveExit(0);
+		await client.stop();
 	});
 
 	test("parseAgyServerStatus distinguishes active and inactive server states", () => {
@@ -176,18 +260,21 @@ describe("AgyClient", () => {
 	});
 
 	test("preflight rejects agy < 1.6.0 as permanent error (not broker_unavailable)", async () => {
-		const client = new AgyClient({
-			executable: "/usr/local/bin/agy",
-			stateDir: "/tmp/agy-state-old",
-			serverMode: "embedded",
-			spawn: makeFakeSpawn(() => ({ exitCode: 0, stdout: "1.5.2\n" })),
-		});
-		try {
-			await client.preflight();
-			throw new Error("expected version rejection");
-		} catch (error) {
-			expect(isBrokerUnavailable(error)).toBe(false);
-			expect((error as Error).message).toContain("requires agy >= 1.6.0");
+		for (const version of ["1.5.2\n", "1.6.0-beta\n"]) {
+			const client = new AgyClient({
+				executable: "/usr/local/bin/agy",
+				stateDir: "/tmp/agy-state-old",
+				serverMode: "embedded",
+				spawn: makeFakeSpawn(() => ({ exitCode: 0, stdout: version })),
+			});
+			try {
+				await client.preflight();
+				throw new Error(`expected version rejection for ${version.trim()}`);
+			} catch (error) {
+				expect(isBrokerUnavailable(error)).toBe(false);
+				expect((error as Error).message).toContain("requires agy >= 1.6.0");
+				expect((error as Error).message).toContain(version.trim());
+			}
 		}
 	});
 });

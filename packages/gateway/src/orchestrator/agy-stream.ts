@@ -498,7 +498,10 @@ export function resolveAgyModelAndEffort(
 	}
 	const raw = typeof selection === "string" ? selection.trim() : selection.preset.trim();
 	if (!raw) return defaultEffort ? { effort: defaultEffort } : {};
-	const { model, thinking } = splitThinkingSuffix(raw);
+	const split = splitThinkingSuffix(raw);
+	let model = split.model;
+	if (model.startsWith("google-antigravity/")) model = model.slice("google-antigravity/".length);
+	const thinking = split.thinking;
 	let effort = defaultEffort;
 	if (thinking !== undefined) {
 		if (thinking === "off") effort = "none";
