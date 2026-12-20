@@ -1363,7 +1363,12 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		if (row.stage !== "failed" && row.stage !== "failed_no_retry")
 			return { retried: false, reason: `stage_${row.stage}` };
 		if (this.authoredOutput(eventId) !== undefined) return { retried: false, reason: "already_authored" };
-		if (this.eventSettlement(eventId)?.committed === true) return { retried: false, reason: "side_effects_committed" };
+		const settlement = this.eventSettlement(eventId);
+		if (settlement?.committed === true) return { retried: false, reason: "side_effects_committed" };
+		// An incomplete committed-file scan never proved the turn wrote nothing, so
+		// an automatic or operator retry could re-execute completed work.
+		if (settlement?.outcome === "side_effect_scan_incomplete")
+			return { retried: false, reason: "side_effect_scan_incomplete" };
 		const nowIso = new Date(now).toISOString();
 		const changed = this.#db
 			.prepare(
@@ -1865,7 +1870,11 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		try {
 			const value = JSON.parse(raw) as Partial<MonitorEventSettlement> & Record<string, unknown>;
 			if (!value || typeof value !== "object" || typeof value.committed !== "boolean") return undefined;
-			const outcome = value.committed ? "committed_envelope_unreadable" : "no_committed_side_effect";
+			const outcome = value.committed
+				? "committed_envelope_unreadable"
+				: value.outcome === "side_effect_scan_incomplete"
+					? "side_effect_scan_incomplete"
+					: "no_committed_side_effect";
 			if (value.outcome !== outcome) return undefined;
 			if (typeof value.idempotencyKey !== "string" || !value.idempotencyKey) return undefined;
 			if (value.committed && (typeof value.eventFile !== "string" || !value.eventFile)) return undefined;

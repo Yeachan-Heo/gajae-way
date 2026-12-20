@@ -199,6 +199,10 @@ type DispatchFailureCode =
 	// The protocol response was unreadable, but the turn already committed its
 	// authored side-effect evidence (event file). Terminal and never re-authored.
 	| "authoring_response_invalid_committed"
+	// The protocol response was unreadable, but the turn's committed side-effect
+	// evidence could not be ruled out (an incomplete committed-file scan).
+	// Held terminally without replay.
+	| "authoring_response_invalid_scan_incomplete"
 	// Executor-class: the aside collection worker hit its 300s cap. Its own code
 	// so it can never be read as, or aggregated with, context exhaustion.
 	| "aside_timeout"
@@ -2883,9 +2887,16 @@ export class MonitorPropagator {
 						);
 						for (const row of leased) {
 							if (recovered.has(row.event_id)) continue;
-							const eventFile = committedFiles.get(row.event_id);
+							const eventFile = committedFiles.matches.get(row.event_id);
+							// An incomplete scan never proves absence, so an unmatched event is
+							// unknown and must be held instead of left retryable.
+							const outcome: MonitorEventSettlement["outcome"] = eventFile
+								? "committed_envelope_unreadable"
+								: committedFiles.complete
+									? "no_committed_side_effect"
+									: "side_effect_scan_incomplete";
 							settlements.set(row.event_id, {
-								outcome: eventFile ? "committed_envelope_unreadable" : "no_committed_side_effect",
+								outcome,
 								committed: eventFile !== undefined,
 								idempotencyKey: `monitor-event:${row.event_id}`,
 								...(eventFile ? { eventFile } : {}),
@@ -2896,6 +2907,7 @@ export class MonitorPropagator {
 					}
 					let transitionedFailure = false;
 					let committedAny = false;
+					let scanIncompleteAny = false;
 					this.#database.transaction((tx) => {
 						for (const row of leased) {
 							if (recovered.has(row.event_id)) continue;
@@ -2904,14 +2916,20 @@ export class MonitorPropagator {
 							const attempt = bindAttempt ?? dispatchAttempt;
 							const settlement = settlements.get(row.event_id);
 							const committed = settlement?.committed === true;
-							const rowCode: DispatchFailureCode = committed ? "authoring_response_invalid_committed" : code;
+							const scanIncomplete = settlement?.outcome === "side_effect_scan_incomplete";
+							const held = committed || scanIncomplete;
+							const rowCode: DispatchFailureCode = committed
+								? "authoring_response_invalid_committed"
+								: scanIncomplete
+									? "authoring_response_invalid_scan_incomplete"
+									: code;
 							const failed = this.#database.monitors.eventFencedFail(
 								tx,
 								row.event_id,
 								leaseId,
 								batchId,
 								rowCode,
-								`dispatch phase failed (${rowCode}): ${failureDetail(error)}${committed && settlement ? ` committed_side_effects eventFile=${settlement.eventFile} idempotencyKey=${settlement.idempotencyKey}` : ""} ${JSON.stringify(
+								`dispatch phase failed (${rowCode}): ${failureDetail(error)}${committed && settlement ? ` committed_side_effects eventFile=${settlement.eventFile} idempotencyKey=${settlement.idempotencyKey}` : ""}${scanIncomplete && settlement ? ` side_effect_scan_incomplete idempotencyKey=${settlement.idempotencyKey}` : ""} ${JSON.stringify(
 									{
 										phase: dispatchPhase,
 										...cliDiagnostic,
@@ -2931,10 +2949,13 @@ export class MonitorPropagator {
 													idempotency_key: settlement.idempotencyKey,
 												}
 											: {}),
+										...(scanIncomplete && settlement
+											? { side_effect_scan_incomplete: true, idempotency_key: settlement.idempotencyKey }
+											: {}),
 									},
 								)}`,
 								now(),
-								committed,
+								held,
 								{
 									...(protocolFailure ?? {}),
 									sessionId: boundSessionId,
@@ -2944,12 +2965,17 @@ export class MonitorPropagator {
 							if (failed) {
 								if (settlement) this.#database.monitors.eventSettlementSet(row.event_id, settlement);
 								if (committed) committedAny = true;
+								if (scanIncomplete) scanIncompleteAny = true;
 								transitionedFailure = true;
-								this.#emitStage(row, committed ? "failed_no_retry" : "failed");
+								this.#emitStage(row, held ? "failed_no_retry" : "failed");
 							}
 						}
 					});
-					const reportedCode: DispatchFailureCode = committedAny ? "authoring_response_invalid_committed" : code;
+					const reportedCode: DispatchFailureCode = committedAny
+						? "authoring_response_invalid_committed"
+						: scanIncompleteAny
+							? "authoring_response_invalid_scan_incomplete"
+							: code;
 					// Track consecutive first-attempt bind failures per monitor origin (#748)
 					if (
 						transitionedFailure &&
@@ -4704,41 +4730,67 @@ const COMMITTED_EVENT_FILE_SCAN_MAX_BYTES = 4 * 1024 * 1024;
 const COMMITTED_EVENT_FILE_MAX_BYTES = 512 * 1024;
 
 /**
+ * Outcome of the committed-event-file scan. `complete: false` means the scan
+ * stopped (file/byte limit, unreadable directory or file) before it could
+ * prove absence, so an unmatched event is unknown, never "no side effect".
+ */
+export interface CommittedMonitorEventFileScan {
+	readonly matches: ReadonlyMap<string, string>;
+	readonly complete: boolean;
+}
+
+/** A path that no longer exists holds no committed event file, so absence stays proven. */
+function isMissingPath(error: unknown): boolean {
+	const code = (error as NodeJS.ErrnoException | undefined)?.code;
+	return code === "ENOENT" || code === "ENOTDIR";
+}
+
+/**
  * Finds evidence under the workspace event axis that an authoring turn already
  * committed its outcome for any of these events. Matches the full event id or
  * its 8-character prefix in the filename, or the full id in file content so a
  * file written under a generic name is still attributable. Bounded so an
- * unreadable or huge memory corpus cannot stall failure settlement.
+ * unreadable or huge memory corpus cannot stall failure settlement; a bounded
+ * scan that could not finish reports `complete: false` instead of an empty map
+ * that would read as proof of no committed side effect.
  */
 export async function findCommittedMonitorEventFiles(
 	repo: string,
 	eventIds: readonly string[],
-): Promise<Map<string, string>> {
+): Promise<CommittedMonitorEventFileScan> {
 	const matches = new Map<string, string>();
 	const targets = eventIds
 		.filter((eventId) => eventId.length > 0)
 		.map((eventId) => ({ eventId, id: eventId.toLowerCase(), prefix: eventId.slice(0, 8).toLowerCase() }));
-	if (!targets.length) return matches;
+	if (!targets.length) return { matches, complete: true };
 	const unmatched = () => targets.filter((target) => !matches.has(target.eventId));
 	let files = 0;
 	let bytes = 0;
+	let incomplete = false;
 	const pending = ["memory/events"];
 	const visited = new Set<string>();
-	while (
-		pending.length > 0 &&
-		files < COMMITTED_EVENT_FILE_SCAN_MAX_FILES &&
-		bytes < COMMITTED_EVENT_FILE_SCAN_MAX_BYTES &&
-		unmatched().length > 0
-	) {
+	scan: while (pending.length > 0) {
+		if (unmatched().length === 0) break;
+		if (files >= COMMITTED_EVENT_FILE_SCAN_MAX_FILES || bytes >= COMMITTED_EVENT_FILE_SCAN_MAX_BYTES) {
+			incomplete = true;
+			break;
+		}
 		const relativeDir = pending.pop();
 		if (!relativeDir) break;
 		const absoluteDir = join(repo, ...relativeDir.split("/"));
 		if (visited.has(absoluteDir)) continue;
 		visited.add(absoluteDir);
-		const entries = await readdir(absoluteDir, { withFileTypes: true }).catch(() => undefined);
+		const entries = await readdir(absoluteDir, { withFileTypes: true }).catch((error: unknown) => {
+			if (!isMissingPath(error)) incomplete = true;
+			return undefined;
+		});
 		if (!entries) continue;
 		for (const entry of entries) {
-			if (++files > COMMITTED_EVENT_FILE_SCAN_MAX_FILES) return matches;
+			if (files >= COMMITTED_EVENT_FILE_SCAN_MAX_FILES) {
+				incomplete = true;
+				break scan;
+			}
+			files++;
 			const relative = `${relativeDir}/${entry.name}`;
 			const absolute = join(absoluteDir, entry.name);
 			if (entry.isDirectory()) {
@@ -4754,28 +4806,40 @@ export async function findCommittedMonitorEventFiles(
 				)
 					matches.set(target.eventId, relative);
 			}
-			if (unmatched().length === 0) break;
+			if (unmatched().length === 0) break scan;
 			let size = 0;
 			try {
 				size = (await stat(absolute)).size;
-			} catch {
+			} catch (statError) {
+				// Without a size the content cannot be searched for a generic filename.
+				if (!isMissingPath(statError)) incomplete = true;
 				continue;
 			}
-			if (size <= COMMITTED_EVENT_FILE_MAX_BYTES && bytes + size <= COMMITTED_EVENT_FILE_SCAN_MAX_BYTES) {
-				try {
-					const text = await readFile(absolute, "utf8");
-					bytes += size;
-					const lowerText = text.toLowerCase();
-					for (const target of unmatched()) {
-						if (lowerText.includes(target.id)) matches.set(target.eventId, relative);
-					}
-				} catch {
-					// Unreadable files are not evidence of committed output.
+			if (size > COMMITTED_EVENT_FILE_MAX_BYTES) {
+				incomplete = true;
+				continue;
+			}
+			if (bytes + size > COMMITTED_EVENT_FILE_SCAN_MAX_BYTES) {
+				// Scanning on for name matches is fine, but this file's content, and
+				// any later content, stays unsearched.
+				incomplete = true;
+				continue;
+			}
+			try {
+				const text = await readFile(absolute, "utf8");
+				bytes += size;
+				const lowerText = text.toLowerCase();
+				for (const target of unmatched()) {
+					if (lowerText.includes(target.id)) matches.set(target.eventId, relative);
 				}
+			} catch (readError) {
+				// Unreadable files are not evidence of committed output, but they are
+				// also not evidence that the turn wrote nothing.
+				if (!isMissingPath(readError)) incomplete = true;
 			}
 		}
 	}
-	return matches;
+	return { matches, complete: unmatched().length === 0 || !incomplete };
 }
 
 export function parseAuthoredArray(response: string): unknown {

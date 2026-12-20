@@ -870,7 +870,12 @@ export interface MonitorEventRecovery {
  * re-authored blindly; `idempotencyKey` is the stable key for its side effects.
  */
 export interface MonitorEventSettlement {
-	readonly outcome: "committed_envelope_unreadable" | "no_committed_side_effect";
+	/**
+	 * `side_effect_scan_incomplete` means the committed-file scan could not prove
+	 * absence (file/byte limit, unreadable directory or file): the event is held
+	 * terminally rather than replayed.
+	 */
+	readonly outcome: "committed_envelope_unreadable" | "no_committed_side_effect" | "side_effect_scan_incomplete";
 	readonly committed: boolean;
 	readonly idempotencyKey: string;
 	readonly eventFile?: string;
