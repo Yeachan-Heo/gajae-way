@@ -22,7 +22,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 65;
+export const LATEST_SCHEMA_VERSION = 66;
 
 type RetainedLaneReport = NonNullable<LaneJobRecord["retainedReports"]>[number];
 
@@ -451,7 +451,7 @@ function monitorRetryBudgetSchemaNeedsRepair(host: MigrationHost): boolean {
 	return false;
 }
 
-/** Durable event-linked first-attempt bind observations; schema 65 applied_at marks coverage start. */
+/** Durable event-linked first-attempt bind observations; schema 66 applied_at marks coverage start. */
 function ensureMonitorFirstAttemptBindObservations(host: MigrationHost): void {
 	host.database.execute(`
 		CREATE TABLE IF NOT EXISTS monitor_first_attempt_bind_observations (
@@ -463,20 +463,6 @@ function ensureMonitorFirstAttemptBindObservations(host: MigrationHost): void {
 	`);
 }
 
-/** Retire unclassifiable pre-schema-65 reaction rows; idempotent across merged v65 branches. */
-function retireLegacyReactionRows(host: MigrationHost): void {
-	const hasContext = Boolean(
-		host.database
-			.statement("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'conversation_context'")
-			.get(),
-	);
-	if (hasContext)
-		host.database
-			.statement(
-				"UPDATE conversation_context SET consumed_at = ? WHERE consumed_at IS NULL AND message_id LIKE 'reaction/%'",
-			)
-			.run(new Date().toISOString());
-}
 /** Late-answer recall dedupe schema; idempotent so the merged v55 collision heals too. */
 function ensureRecallDedupeSchema(host: MigrationHost): void {
 	// Minimal fixtures can reach v55 without the v3 recall table. Production
@@ -1929,7 +1915,7 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 		// 63 never entered the v61 block, so the retry-budget columns and legacy
 		// failure attribution must be applied here. The migration is idempotent
 		// for databases that already ran v61 or v63. Databases advancing past 64
-		// must apply it before schema 65 can stamp the high-water mark.
+		// must apply it before later migrations can stamp the high-water mark.
 		host.withTransaction(() => {
 			ensureMonitorRetryBudgetSchema(host);
 			host.database
@@ -1938,37 +1924,46 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 		});
 	} else if (current >= 64 && monitorRetryBudgetSchemaNeedsRepair(host)) {
 		// Repair databases already stamped 64/65 by branches that advanced past
-		// the reserved v64 migration (including the schema-65 observation change).
+		// the reserved v64 migration.
 		host.withTransaction(() => ensureMonitorRetryBudgetSchema(host));
 	}
 	if (current < 65) {
 		// Schema-64 databases already ran the retry-budget migration, so follow-up
 		// schema changes must land in this migration to affect existing installations.
-		// Merge both concurrent v65 changes: durable event-linked first-attempt bind
-		// observations (their applied_at marks census coverage start) and retiring
-		// unclassifiable pre-fix reaction rows plus the legacy `/monitor` Slack cutover.
+		// Pre-fix reaction rows persisted only author id/name, never whether the reactor
+		// was a bot. They are unclassifiable, so retire pending legacy reaction rows
+		// before unread selection; only post-migration human reactions enter context.
 		// The base reaction producer used the synthetic `reaction/...` message-id
 		// namespace; never match ordinary message text that merely starts `[reaction]`.
+		// The `/monitor` command cutover timestamp is this migration's applied_at; older
+		// Slack messages may have been swept by a pre-/monitor binary without a durable
+		// identity marker and must not replay as fresh monitor mutations.
 		host.withTransaction(() => {
-			ensureMonitorFirstAttemptBindObservations(host);
-			retireLegacyReactionRows(host);
+			const hasContext = Boolean(
+				host.database
+					.statement("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'conversation_context'")
+					.get(),
+			);
+			if (hasContext)
+				host.database
+					.statement(
+						"UPDATE conversation_context SET consumed_at = ? WHERE consumed_at IS NULL AND message_id LIKE 'reaction/%'",
+					)
+					.run(new Date().toISOString());
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(65, new Date().toISOString());
 		});
-	} else if (current >= 65) {
-		// Heal databases stamped 65 by either concurrent branch: ensure the observation
-		// table exists and finish retiring pending legacy reaction rows idempotently.
-		const tableExists = Boolean(
-			host.database
-				.statement(
-					"SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'monitor_first_attempt_bind_observations'",
-				)
-				.get(),
-		);
+	}
+	if (current < 66) {
+		// Durable event-linked first-attempt bind observations at schema 66 for
+		// databases already at dev schema 65 (reaction cleanup / /monitor cutover),
+		// fresh installs, and older upgrades. Its applied_at is the census coverage start.
 		host.withTransaction(() => {
-			if (!tableExists) ensureMonitorFirstAttemptBindObservations(host);
-			retireLegacyReactionRows(host);
+			ensureMonitorFirstAttemptBindObservations(host);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(66, new Date().toISOString());
 		});
 	}
 }

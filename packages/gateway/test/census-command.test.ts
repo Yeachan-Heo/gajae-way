@@ -46,7 +46,7 @@ async function fixture() {
 	raw
 		.query("INSERT INTO broker_quarantine(kind, subject_id, cutover_id) VALUES ('work', ?, ?)")
 		.run("lanejob-invalid-census", "cutover-census");
-	raw.query("UPDATE schema_migrations SET applied_at = ? WHERE version = 65").run(MONITOR_OBSERVATION_COVERAGE_EPOCH);
+	raw.query("UPDATE schema_migrations SET applied_at = ? WHERE version = 66").run(MONITOR_OBSERVATION_COVERAGE_EPOCH);
 	raw.close();
 	return { home, path, config: await loadConfig({ home }) };
 }
@@ -453,7 +453,7 @@ test("census excludes pre-coverage events from the first-attempt bind cohort and
 	const preCoverage = new Date(MONITOR_WINDOW_NOW - 2 * 60 * 60_000).toISOString();
 	const postCoverage = new Date(MONITOR_WINDOW_NOW - 30 * 60_000).toISOString();
 	const raw = new Database(f.path);
-	raw.query("UPDATE schema_migrations SET applied_at = ? WHERE version = 65").run(coverageStart);
+	raw.query("UPDATE schema_migrations SET applied_at = ? WHERE version = 66").run(coverageStart);
 	raw.close();
 	insertMonitorRows(f.path, {
 		events: [

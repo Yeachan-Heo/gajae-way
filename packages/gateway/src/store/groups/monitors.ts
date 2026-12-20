@@ -1819,7 +1819,7 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 
 	firstAttemptBindSummary(windowStart: string, windowEnd: string): MonitorFirstAttemptBindSummary {
 		const coverageRow = this.#db
-			.prepare("SELECT applied_at FROM schema_migrations WHERE version = 65 ORDER BY applied_at DESC LIMIT 1")
+			.prepare("SELECT applied_at FROM schema_migrations WHERE version = 66 ORDER BY applied_at DESC LIMIT 1")
 			.get() as { applied_at: string } | null;
 		const coverageStart =
 			coverageRow && Number.isFinite(Date.parse(coverageRow.applied_at)) ? coverageRow.applied_at : null;
@@ -1946,7 +1946,7 @@ ORDER BY o.event_id LIMIT ?`,
 				lastObservationEventId = last.event_id;
 			}
 		} catch (error) {
-			// Pre-v65 read-only databases have no observation table yet.
+			// Pre-v66 read-only databases have no observation table yet.
 			if (!(error as Error).message.includes("no such table: monitor_first_attempt_bind_observations")) throw error;
 		}
 		return {

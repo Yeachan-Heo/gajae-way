@@ -46,7 +46,7 @@ async function schema64Fixture() {
 	database.close();
 	const raw = new Database(layout.db);
 	try {
-		raw.exec("DROP TABLE monitor_first_attempt_bind_observations; DELETE FROM schema_migrations WHERE version = 65;");
+		raw.exec("DROP TABLE monitor_first_attempt_bind_observations; DELETE FROM schema_migrations WHERE version >= 65;");
 		expect(raw.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 64 });
 	} finally {
 		raw.close();
@@ -67,7 +67,7 @@ test("migrate backs up and upgrades schema 64 while preserving recorded authorit
 	const code = await runMigrate(f.config);
 	expect(code).toBe(0);
 	const backups = await readdir(f.layout.backupsDir);
-	const backupName = backups.find((name) => /^pre-migrate-schema-64-to-65-.*\.db$/.test(name));
+	const backupName = backups.find((name) => /^pre-migrate-schema-64-to-66-.*\.db$/.test(name));
 	expect(backupName).toBeDefined();
 	const backup = await Store.openReadonly(join(f.layout.backupsDir, backupName as string));
 	try {
@@ -92,6 +92,11 @@ test("migrate backs up and upgrades schema 64 while preserving recorded authorit
 				.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'monitor_first_attempt_bind_observations'")
 				.get(),
 		).toBeTruthy();
+		expect(raw.query("SELECT version FROM schema_migrations WHERE version >= 64 ORDER BY version").values()).toEqual([
+			[64],
+			[65],
+			[66],
+		]);
 	} finally {
 		raw.close();
 	}
