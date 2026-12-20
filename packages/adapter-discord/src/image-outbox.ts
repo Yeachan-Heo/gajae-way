@@ -58,11 +58,16 @@ const MAX_DEFERRED_IMAGES_PER_CHANNEL = 50;
 const MAX_DEFERRED_IMAGES = 250;
 /**
  * Declined sends keep dedupe evidence, not delivery evidence: they never gate
- * admission and never keep an authorized image out, so they carry their own
- * bound and are evicted oldest-first. Losing one only costs a re-declined
- * retry; the gateway's inbound ledger still owns exactly-once.
+ * admission and never keep an authorized image out. A declined send creates no
+ * gateway inbound ledger row, so the fence is the only thing that stops a
+ * restore or legacy rewind from replaying the message as new work once policy
+ * changes. It must therefore outlive the 30-day replay horizon: compact it by
+ * message age, never by count. A fixed count can evict a fence that is still
+ * reachable, while an aged-out message can never be rediscovered by a rewind.
+ * The journal is thus bounded by one horizon of declines rather than by an
+ * arbitrary count that trades correctness for capacity.
  */
-const MAX_DECLINED_IMAGES = 2_000;
+export const IMAGE_REPLAY_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
 export class ImageOutboxCapacityError extends Error {
 	constructor() {
@@ -146,9 +151,11 @@ async function readEntries(path: string): Promise<{ entries: PendingImage[]; dro
  * Keeps every readable row; time-based eviction is unsafe because a lagging
  * watermark could resurrect a rejected or already-delivered send. Completed and
  * terminal evidence is removed by watermark compaction in the caller, and
- * unresolved rows alone use admission backoff.
+ * unresolved rows alone use admission backoff. Declined fences are the one
+ * exception: they are compacted by the replay horizon itself, so their lifetime
+ * is bounded without ever dropping a message a rewind can still rediscover.
  */
-function pruneEntries(entries: readonly PendingImage[]): PendingImage[] {
+function pruneEntries(entries: readonly PendingImage[], now = Date.now()): PendingImage[] {
 	const kept: PendingImage[] = [];
 	for (const entry of entries) {
 		try {
@@ -156,19 +163,11 @@ function pruneEntries(entries: readonly PendingImage[]): PendingImage[] {
 			kept.push(entry);
 		} catch {}
 	}
-	const declined = kept.filter((entry) => entry.declined === true);
-	if (declined.length <= MAX_DECLINED_IMAGES) return kept;
-	const evicted = new Set(
-		declined
-			.sort(
-				(a, b) =>
-					(a.completedAt ?? 0) - (b.completedAt ?? 0) ||
-					(a.messageId < b.messageId ? -1 : a.messageId > b.messageId ? 1 : 0),
-			)
-			.slice(0, declined.length - MAX_DECLINED_IMAGES)
-			.map((entry) => entry.messageId),
-	);
-	return kept.filter((entry) => entry.declined !== true || !evicted.has(entry.messageId));
+	// Compaction is safe only once the message itself is outside the replay
+	// horizon: a restore rewinds every watermark to that floor, so an older
+	// message can never be rediscovered and replayed as new work.
+	const floor = now - IMAGE_REPLAY_RETENTION_MS;
+	return kept.filter((entry) => entry.declined !== true || snowflakeTime(entry.messageId) >= floor);
 }
 
 async function writeEntries(path: string, entries: readonly PendingImage[]): Promise<void> {

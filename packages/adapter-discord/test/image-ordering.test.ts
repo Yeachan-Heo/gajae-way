@@ -288,6 +288,8 @@ async function startRestartedAdapter(options: {
 	outbox: unknown;
 	/** Discord messages a replay revalidation may re-read; defaults to the live test source. */
 	sources?: Readonly<Record<string, unknown>>;
+	/** History page for a channel (DM or configured parent); defaults to empty. */
+	history?: (channelId: string, after: string | undefined) => unknown[];
 	channels?: Record<string, { engagement: "open" }>;
 	chatSend: (messageId: string, params: unknown) => Promise<unknown>;
 }) {
@@ -322,7 +324,7 @@ async function startRestartedAdapter(options: {
 			messages: {
 				fetch: async (query: unknown) => {
 					const single = singleFetchId(query);
-					if (single === undefined) return [];
+					if (single === undefined) return options.history?.(id, historyAfter(query)) ?? [];
 					return (
 						options.sources?.[single] ?? (single === options.imageId ? dmMessage(options.imageId, id, true) : undefined)
 					);
@@ -4814,7 +4816,7 @@ test("an image message with a /model control caption is rejected before preparat
 			textId,
 		]);
 		expect(JSON.parse(await readFile(outboxPath, "utf8"))).toMatchObject([
-			{ messageId: imageId, terminal: true, audited: true },
+			{ messageId: imageId, completed: true, declined: true },
 		]);
 		expect(adapter.deadLetters.find((entry) => entry.messageId === imageId)?.summary).toContain(
 			"image input cannot be combined with a control command",
@@ -4859,8 +4861,61 @@ test("a live control-command image releases its ordered ingress waiter before pr
 		expect(preparations).toBe(0);
 		expect(requests.filter((entry) => entry.verb === "chat.send")).toEqual([]);
 		expect(JSON.parse(await readFile(outboxPath, "utf8"))).toMatchObject([
-			{ messageId: id, terminal: true, audited: true },
+			{ messageId: id, completed: true, declined: true },
 		]);
+	} finally {
+		cleanupTimers();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 12_000);
+
+test("a pre-authorization control-caption image keeps the channel's terminal quota", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-control-quota-"));
+	const cleanupTimers = trackTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "control-quota-dm";
+	const now = Date.now();
+	const terminalIds = Array.from({ length: 499 }, (_, index) => snowflakeFromTimestamp(now - 600_000 + index));
+	const controlId = snowflakeFromTimestamp(now - 60_000);
+	const authorizedId = snowflakeFromTimestamp(now - 30_000);
+	const controlMessage = { ...dmMessage(controlId, channelId, true), content: "/new" };
+	const authorizedMessage = dmMessage(authorizedId, channelId, true);
+	const requests: Array<{ verb: string; params: any }> = [];
+	try {
+		await saveRecoveryCursors(cursorPath, emptyCursors());
+		await writeFile(
+			outboxPath,
+			JSON.stringify(terminalIds.map((messageId) => ({ messageId, channelId, terminal: true, audited: true }))),
+		);
+		const adapter = gateway(
+			cursorPath,
+			async () => ({ messages: { fetch: async () => [] } }),
+			requests,
+			{},
+			async (verb) =>
+				verb === "gateway.status" ? { database: { identity: "test-db" } } : { engaged: true, turnId: "turn" },
+		);
+		const controlEngagement = decideInbound(controlMessage as never, bot, {});
+		expect(controlEngagement).toBeDefined();
+		expect(await bounded(adapter.processImage(controlMessage as never, controlEngagement!))).toBe("skip");
+		let rows = JSON.parse(await readFile(outboxPath, "utf8")) as PendingImage[];
+		// The refusal is a reclaimable declined fence: it stops a replay but does
+		// not consume the channel's terminal evidence budget.
+		expect(rows.find((entry) => entry.messageId === controlId)).toMatchObject({
+			completed: true,
+			declined: true,
+		});
+		expect(rows.filter((entry) => entry.terminal)).toHaveLength(499);
+
+		const engagement = decideInbound(authorizedMessage as never, bot, {});
+		expect(engagement).toBeDefined();
+		expect(await bounded(adapter.processImage(authorizedMessage as never, engagement!))).toBe("acked");
+		expect(requests.filter((entry) => entry.verb === "chat.send").map((entry) => entry.params.messageId)).toEqual([
+			authorizedId,
+		]);
+		rows = JSON.parse(await readFile(outboxPath, "utf8")) as PendingImage[];
+		expect(rows.filter((entry) => entry.terminal)).toHaveLength(499);
 	} finally {
 		cleanupTimers();
 		await rm(home, { recursive: true, force: true });
@@ -4919,7 +4974,7 @@ for (const command of ["/new", "/reset", "/restart"] as const) {
 				textId,
 			]);
 			expect(JSON.parse(await readFile(outboxPath, "utf8"))).toMatchObject([
-				{ messageId: imageId, terminal: true, audited: true },
+				{ messageId: imageId, completed: true, declined: true },
 			]);
 			expect(adapter.deadLetters.find((entry) => entry.messageId === imageId)?.summary).toContain(
 				"image input cannot be combined with a control command",
@@ -4964,7 +5019,7 @@ for (const command of ["/new", "/reset", "/restart"] as const) {
 			expect(preparations).toBe(0);
 			expect(requests.filter((entry) => entry.verb === "chat.send")).toEqual([]);
 			expect(JSON.parse(await readFile(outboxPath, "utf8"))).toMatchObject([
-				{ messageId: id, terminal: true, audited: true },
+				{ messageId: id, completed: true, declined: true },
 			]);
 		} finally {
 			cleanupTimers();
@@ -5027,7 +5082,7 @@ for (const command of ["/new", "/reset", "/restart"] as const) {
 			expect(preparations).toBe(0);
 			expect(requests.filter((entry) => entry.verb === "chat.send")).toEqual([]);
 			expect(JSON.parse(await readFile(outboxPath, "utf8"))).toMatchObject([
-				{ messageId: imageId, terminal: true, audited: true },
+				{ messageId: imageId, completed: true, declined: true },
 			]);
 			expect(adapter.deadLetters.find((entry) => entry.messageId === imageId)?.summary).toContain(
 				"image input cannot be combined with a control command",
@@ -5094,7 +5149,7 @@ test("a persisted control-command image request is terminated without sending", 
 		expect(preparations).toBe(0);
 		expect(requests.filter((entry) => entry.verb === "chat.send")).toEqual([]);
 		expect(JSON.parse(await readFile(outboxPath, "utf8"))).toMatchObject([
-			{ messageId: imageId, terminal: true, audited: true },
+			{ messageId: imageId, completed: true, declined: true },
 		]);
 		expect(adapter.deadLetters.find((entry) => entry.messageId === imageId)?.summary).toContain(
 			"image input cannot be combined with a control command",
@@ -5307,6 +5362,74 @@ test("an owner settling after ACK during restore persistence cannot suppress ima
 		await rm(home, { recursive: true, force: true });
 	}
 });
+
+test("live dispatch waits for restore reconciliation before passing a completed image predecessor", async () => {
+	const channelId = "dm-restore-window";
+	const now = Date.now();
+	const imageId = snowflakeFromTimestamp(now - 120_000);
+	const liveId = snowflakeFromTimestamp(now - 20_000);
+	const watermark = snowflakeFromTimestamp(now - 90_000);
+	const invalidateEntered = deferred();
+	const invalidateRelease = deferred();
+	const realInvalidate = ImageOutbox.prototype.invalidateCompleted;
+	const invalidateSpy = spyOn(ImageOutbox.prototype, "invalidateCompleted").mockImplementation(async function (
+		this: ImageOutbox,
+		retainGuild: (entry: PendingImage) => boolean,
+	) {
+		invalidateEntered.release();
+		await invalidateRelease.promise;
+		return realInvalidate.call(this, retainGuild);
+	});
+	const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(
+		(async () => new Response(png, { headers: { "content-type": "image/png" } })) as unknown as typeof fetch,
+	);
+	const adapter = await startRestartedAdapter({
+		imageId,
+		cursor: {
+			...emptyCursors(),
+			gatewayDbIdentity: "old-db",
+			recoveredThrough: { [channelId]: watermark },
+			knownDms: { [channelId]: { lastSeenAt: new Date(now).toISOString(), seq: 1 } },
+			sequence: 1,
+		},
+		outbox: [
+			{
+				messageId: imageId,
+				channelId,
+				completed: true,
+				completedAt: now - 60_000,
+				origin: { platform: "discord", kind: "dm", conversationId: channelId, peerId: "human" },
+			},
+		],
+		// After the rewind, sorted history rediscovers the older image and replays it.
+		history: (_channelId, after) =>
+			!after || BigInt(after) < BigInt(imageId) ? [dmMessage(imageId, channelId, true)] : [],
+		chatSend: async (messageId) => ({ engaged: true, turnId: `turn-${messageId}` }),
+	});
+	try {
+		// Hold the rewind before completed rows become replay intents.
+		await bounded(invalidateEntered.promise);
+		adapter.discord()!.emit("messageCreate", liveDmText(liveId, channelId, "what about this next?") as never);
+		await delay(300);
+		// The live text must not be dispatched while the older image is still a
+		// completed row that reconciliation has not yet requeued.
+		expect(adapter.chatSends).toHaveLength(0);
+		invalidateRelease.release();
+		await eventually(
+			() =>
+				adapter.chatSends.some((entry) => entry.messageId === imageId) &&
+				adapter.chatSends.some((entry) => entry.messageId === liveId),
+			15_000,
+		);
+		const order = adapter.chatSends.map((entry) => entry.messageId);
+		expect(order.indexOf(imageId)).toBeLessThan(order.indexOf(liveId));
+	} finally {
+		invalidateRelease.release();
+		await adapter.restore();
+		invalidateSpy.mockRestore();
+		fetchSpy.mockRestore();
+	}
+}, 20_000);
 
 test("recovered text is fail-closed while the image journal is unreadable", async () => {
 	const home = await mkdtemp(join(tmpdir(), "discord-image-recovered-text-unreadable-"));

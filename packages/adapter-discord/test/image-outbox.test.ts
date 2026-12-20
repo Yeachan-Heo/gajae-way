@@ -5,6 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ImageOutbox, ImageOutboxCapacityError, type PendingImage, syncOutboxDirectory } from "../src/image-outbox";
 
+/** A message snowflake inside the 30-day replay horizon. */
+function recentSnowflake(index: number, at = Date.now() - 60_000): string {
+	return String(((BigInt(at) - 1_420_070_400_000n) << 22n) + BigInt(index));
+}
+
 describe("ImageOutbox", () => {
 	let directory: string;
 	let path: string;
@@ -374,12 +379,12 @@ describe("ImageOutbox", () => {
 	});
 
 	test("declined tombstones never consume the completed admission quota", async () => {
-		const base = 1571558400000000000n;
+		const at = Date.now() - 60_000;
 		await writeFile(
 			path,
 			JSON.stringify(
 				Array.from({ length: 10_000 }, (_, index) => ({
-					messageId: String(base + BigInt(index)),
+					messageId: recentSnowflake(index, at),
 					channelId: "channel",
 					completed: true,
 					completedAt: Date.now(),
@@ -388,13 +393,36 @@ describe("ImageOutbox", () => {
 			),
 		);
 		const outbox = new ImageOutbox(path);
-		const admitted: PendingImage = { messageId: String(base + 20_000n), channelId: "channel" };
+		const admitted: PendingImage = { messageId: recentSnowflake(20_000, at), channelId: "channel" };
 		// Ten thousand declines from bot-visible channels must not keep an authorized
 		// image out; only real completions hold delivery quota.
 		await expect(outbox.put(admitted)).resolves.toBeUndefined();
 		const loaded = await outbox.load();
 		expect(loaded).toContainEqual(admitted);
-		expect(loaded.filter((entry) => entry.declined === true).length).toBeLessThanOrEqual(2_000);
+		// A fixed-count bound would have dropped 8,000 still-replayable fences here.
+		expect(loaded.filter((entry) => entry.declined === true)).toHaveLength(10_000);
+	});
+
+	test("declined fences are compacted by the replay horizon, never by count", async () => {
+		const at = Date.now() - 60_000;
+		const recent = Array.from({ length: 2_500 }, (_, index) => ({
+			messageId: recentSnowflake(index, at),
+			channelId: "channel",
+			completed: true,
+			completedAt: Date.now(),
+			declined: true,
+		}));
+		const expired = {
+			// 2019: outside every 30-day rewind floor, so no restore can rediscover it.
+			messageId: "123456789012345685",
+			channelId: "channel",
+			completed: true,
+			completedAt: Date.now(),
+			declined: true,
+		};
+		await writeFile(path, JSON.stringify([expired, ...recent]));
+		const loaded = await new ImageOutbox(path).load();
+		expect(loaded.filter((entry) => entry.declined === true)).toEqual(recent);
 	});
 
 	test("refuses a new unresolved intent past the admission bound", async () => {
@@ -657,7 +685,7 @@ describe("ImageOutbox", () => {
 	test("restoring completion tombstones preserves declined rows as fences", async () => {
 		const outbox = new ImageOutbox(path);
 		const dm = {
-			messageId: "123456789012345685",
+			messageId: recentSnowflake(1),
 			channelId: "dm-1",
 			completed: true,
 			completedAt: 1,
@@ -666,7 +694,7 @@ describe("ImageOutbox", () => {
 			sourceText: "describe this",
 		};
 		const guild = {
-			messageId: "123456789012345686",
+			messageId: recentSnowflake(2),
 			channelId: "channel-1",
 			completed: true,
 			completedAt: 1,

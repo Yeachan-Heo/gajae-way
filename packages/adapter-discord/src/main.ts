@@ -44,7 +44,13 @@ import {
 	type StatusReactionsMode,
 } from "./config";
 import { GatewayDownAlarm, lastLogLine } from "./down-alert";
-import { ImageOutbox, ImageOutboxCapacityError, imageReplayEvidence, type PendingImage } from "./image-outbox";
+import {
+	IMAGE_REPLAY_RETENTION_MS,
+	ImageOutbox,
+	ImageOutboxCapacityError,
+	imageReplayEvidence,
+	type PendingImage,
+} from "./image-outbox";
 import { type DiscordMessageOriginShape, discordMessageOrigin } from "./origin";
 import { loadDiscordMedia, parseDiscordMedia } from "./outgoing-attachments";
 import {
@@ -1887,8 +1893,6 @@ export type ImageOutcome = "acked" | "skip" | "unavailable";
  * an ingress chain and a recovery watermark wedged forever.
  */
 const IMAGE_INTENT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
-/** Gateway inbound dedupe retention; a replay older than this is never safe. */
-const IMAGE_REPLAY_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 /** Bounded pre-intent admission attempts before releasing ordered ingress. */
 const MAX_IMAGE_ADMISSION_FAILURES = 3;
 const RESOLVED_TURN: Promise<void> = Promise.resolve();
@@ -2235,7 +2239,11 @@ export class ReconnectingGateway {
 		let readAttempt = 0;
 		let registered = false;
 		for (;;) {
+			await this.awaitRestoreReconciliation();
 			const blockers = await this.unresolvedImagePredecessors(messageId, channelId, conversationId);
+			// A rewind detected while the journal was read makes that read stale:
+			// completed rows it treated as resolved may still become replay intents.
+			if (this.#restorePending || this.#restoreCheck) continue;
 			if (blockers === undefined) {
 				if (!registered && origin) {
 					registered = true;
@@ -2419,7 +2427,7 @@ export class ReconnectingGateway {
 		if (this.#cursors?.acknowledged[entry.messageId] !== undefined) return this.completeAcknowledgedImage(entry);
 		if (isImageIntentExpired(entry)) return this.terminateImage(entry, "image intent unresolved for 24 hours");
 		if (isImageControlCommandBody(admittedText))
-			return this.terminateImage(entry, "image input cannot be combined with a control command");
+			return this.terminateImage(entry, "image input cannot be combined with a control command", true);
 		// Live ingress and every independent recovery dispatch are separate owners: none of
 		// them carries the batch pass's per-channel cursor, so each asks the journal before
 		// preparing bytes or sending. The batch loops keep their own hold to avoid this work.
@@ -2599,13 +2607,21 @@ export class ReconnectingGateway {
 	 * holds the intent retryable instead of sending out of order.
 	 */
 	private async hasUnresolvedImagePredecessor(entry: PendingImage): Promise<boolean> {
-		const predecessors = await this.unresolvedImagePredecessors(
-			entry.messageId,
-			entry.channelId,
-			this.imageDestinationConversation(entry) ?? entry.channelId,
-		);
-		// An unreadable journal cannot prove ordering, so it holds the intent retryable.
-		return predecessors === undefined || predecessors.length > 0;
+		for (;;) {
+			// A pending restore can still turn an older completed row into a replay
+			// intent. Do not let this owner prepare or send past it.
+			await this.awaitRestoreReconciliation();
+			const predecessors = await this.unresolvedImagePredecessors(
+				entry.messageId,
+				entry.channelId,
+				this.imageDestinationConversation(entry) ?? entry.channelId,
+			);
+			// A rewind detected while the journal was read makes that read stale:
+			// completed rows it treated as resolved may still become replay intents.
+			if (this.#restorePending || this.#restoreCheck) continue;
+			// An unreadable journal cannot prove ordering, so it holds the intent retryable.
+			return predecessors === undefined || predecessors.length > 0;
+		}
 	}
 
 	/**
@@ -2679,8 +2695,8 @@ export class ReconnectingGateway {
 		return next;
 	}
 
-	private async terminateImage(entry: PendingImage, summary: string): Promise<"skip"> {
-		await this.recordTerminalImage(entry, summary);
+	private async terminateImage(entry: PendingImage, summary: string, beforeAuthorization = false): Promise<"skip"> {
+		await this.recordTerminalImage(entry, summary, beforeAuthorization);
 		this.#imageDone.add(entry.messageId);
 		if (this.#imageDone.size > 10_000) this.#imageDone.delete(this.#imageDone.values().next().value as string);
 		this.cleanupImageState(entry.messageId);
@@ -2721,8 +2737,14 @@ export class ReconnectingGateway {
 	 * Durably records a rejected image intent, then releases its waiters. The
 	 * dead-letter write is best-effort: the terminal outbox state is what stops the
 	 * resend, so an unusable cursor store must not pin the conversation forever.
+	 *
+	 * A refusal decided before any chat.send is different evidence: the gateway
+	 * never authorized the message and never charged a turn, so it is kept as a
+	 * reclaimable declined fence instead of terminal quota. Otherwise a member who
+	 * can post but not engage the bot could exhaust a channel's terminal budget
+	 * with command captions and keep authorized images out.
 	 */
-	private async recordTerminalImage(entry: PendingImage, summary: string): Promise<void> {
+	private async recordTerminalImage(entry: PendingImage, summary: string, beforeAuthorization = false): Promise<void> {
 		await this.ensureCursors();
 		const attempts = this.#cursors?.attempts[entry.messageId]?.attempts ?? 1;
 		if (this.#cursors) {
@@ -2744,15 +2766,18 @@ export class ReconnectingGateway {
 		await this.#imageOutbox.put({
 			messageId: entry.messageId,
 			channelId: entry.channelId,
-			terminal: true,
-			audited: this.#cursors !== undefined && !this.#cursorSaveFault,
+			...(beforeAuthorization
+				? { completed: true, completedAt: Date.now(), declined: true }
+				: { terminal: true, audited: this.#cursors !== undefined && !this.#cursorSaveFault }),
 			...(entry.dm ? { dm: true } : {}),
 		});
-		// The terminal row is now durable, so the in-memory fence has done its job.
+		// The durable row is now the fence, so the in-memory one has done its job.
 		// A failed write above leaves it set for the next owner/retry attempt.
 		this.#imageSourceFences.delete(entry.messageId);
 		console.error(
-			`Discord image intent rejected message=${entry.messageId} channel=${entry.channelId} (${summary}); dead-lettered without chat.send.`,
+			beforeAuthorization
+				? `Discord image intent rejected before authorization message=${entry.messageId} channel=${entry.channelId} (${summary}); dead-lettered without chat.send or terminal quota.`
+				: `Discord image intent rejected message=${entry.messageId} channel=${entry.channelId} (${summary}); dead-lettered without chat.send.`,
 		);
 	}
 
@@ -2978,7 +3003,7 @@ export class ReconnectingGateway {
 			isImageControlCommandBody(entry.sourceText ?? "") ||
 			isRenderedImageControlCommandBody(typeof request.text === "string" ? request.text : "")
 		)
-			return this.terminateImage(entry, "image input cannot be combined with a control command");
+			return this.terminateImage(entry, "image input cannot be combined with a control command", true);
 		const generation = this.#imageGeneration;
 		// Preparation can span a restore. An actual send belongs to the
 		// generation it joins, not the one that started downloading bytes.
@@ -3999,12 +4024,53 @@ export class ReconnectingGateway {
 
 	/** Single-flight guard: concurrent monitor ticks and recovery passes adopt one identity once. */
 	#restoreCheck: Promise<boolean> | undefined;
+	/**
+	 * Resolves only after a detected database-identity change has been adopted. A
+	 * failed attempt keeps it pending so live dispatch cannot pass a completed
+	 * image predecessor while its replay intent is still unwritten.
+	 */
+	#restorePending: Promise<void> | undefined;
+	#restorePendingRelease: (() => void) | undefined;
 
 	private reconcileGatewayRestore(fromRecovery = false): Promise<boolean> {
 		this.#restoreCheck ??= this.checkGatewayRestore(fromRecovery).finally(() => {
 			this.#restoreCheck = undefined;
 		});
 		return this.#restoreCheck;
+	}
+
+	private markRestorePending(): void {
+		if (this.#restorePending) return;
+		this.#restorePending = new Promise<void>((resolve) => {
+			this.#restorePendingRelease = resolve;
+		});
+	}
+
+	private settleRestorePending(): void {
+		const release = this.#restorePendingRelease;
+		this.#restorePending = undefined;
+		this.#restorePendingRelease = undefined;
+		release?.();
+	}
+
+	/**
+	 * Hold a live ordering decision until a database-identity reconciliation has
+	 * settled. Until then a completed image row may still be converted into a
+	 * replay intent; treating it as resolved evidence would let newer work reach
+	 * the gateway first and invert restored/live order.
+	 */
+	private async awaitRestoreReconciliation(): Promise<void> {
+		for (;;) {
+			if (this.#restorePending) {
+				await this.#restorePending;
+				continue;
+			}
+			if (this.#restoreCheck) {
+				await this.#restoreCheck.catch(() => {});
+				continue;
+			}
+			return;
+		}
 	}
 
 	/**
@@ -4046,7 +4112,14 @@ export class ReconnectingGateway {
 			}
 			return true;
 		}
-		if (identity === state.gatewayDbIdentity) return true;
+		if (identity === state.gatewayDbIdentity) {
+			this.settleRestorePending();
+			return true;
+		}
+		// Mark the rewind before any await: live dispatch that observes the old
+		// completed rows must wait for their invalidation, not just for the cursor
+		// flush in progress.
+		this.markRestorePending();
 		const legacy = state.gatewayDbIdentity === undefined;
 		let next: RecoveryCursorState = this.#cursors ?? state;
 		// Legacy live guild sends never advanced cursors, even before the first history pass.
@@ -4164,9 +4237,11 @@ export class ReconnectingGateway {
 				restoredThreadParents: [...configured],
 				gatewayDbIdentity: identity,
 			});
+			this.settleRestorePending();
 			return true;
 		}
 		this.persist({ ...(this.#cursors ?? next), gatewayDbIdentity: identity });
+		this.settleRestorePending();
 		return true;
 	}
 
