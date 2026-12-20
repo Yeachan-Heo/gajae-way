@@ -76,6 +76,7 @@ interface AgyOperationRecord {
 	readonly turnId: string;
 	readonly acceptedAt: number;
 	readonly startedAt: number;
+	lastActivityAt: number;
 	pid?: number;
 	status: "accepted" | "in_flight" | "terminal_ok" | "failed";
 	terminalAt?: number;
@@ -129,6 +130,7 @@ interface PersistentWorker {
 
 const DEFAULT_STALL_TIMEOUT_MS = 120_000;
 const DEFAULT_REQUEST_WAIT_MS = 30 * 60_000;
+const DEFAULT_REQUEST_POLL_MS = 100;
 const DEFAULT_BUSY_WAIT_MS = 10 * 60_000;
 const BUSY_POLL_MS = 250;
 
@@ -637,6 +639,7 @@ export class AgySessionPort implements SessionPort {
 			turnId,
 			acceptedAt,
 			startedAt: acceptedAt,
+			lastActivityAt: acceptedAt,
 			status: "in_flight",
 			completion,
 			resolveCompletion,
@@ -913,8 +916,22 @@ export class AgySessionPort implements SessionPort {
 			};
 		}
 
-		const maxWaitMs = input.maxWaitMs ?? input.waitTimeoutMs ?? DEFAULT_REQUEST_WAIT_MS;
-		const finished = await Promise.race([record.completion.then(() => true), this.#sleep(maxWaitMs).then(() => false)]);
+		const waitStartedAt = this.#now();
+		const leaseMs = input.waitTimeoutMs ?? DEFAULT_REQUEST_WAIT_MS;
+		const waitUntil =
+			input.maxWaitMs === undefined ? Number.POSITIVE_INFINITY : waitStartedAt + Math.max(0, input.maxWaitMs);
+		const pollMs = Math.max(0, input.pollMs ?? DEFAULT_REQUEST_POLL_MS);
+		let lastActivityAt = Math.max(waitStartedAt, record.lastActivityAt);
+		let finished = false;
+		void record.completion.then(() => {
+			finished = true;
+		});
+		while (!finished && this.#now() < Math.min(lastActivityAt + leaseMs, waitUntil)) {
+			const now = this.#now();
+			const chunk = Math.min(pollMs, Math.max(0, waitUntil - now));
+			await this.#sleep(chunk);
+			lastActivityAt = Math.max(lastActivityAt, record.lastActivityAt);
+		}
 		const report = await this.status({ sessionId: input.sessionId, repo: input.repo, opRef: input.opRef });
 		if (!finished || !isTerminalStatus(report.status.status)) {
 			throw new SessionRequestTimeoutError(input.sessionId, input.opRef, report);
@@ -1241,6 +1258,7 @@ export class AgySessionPort implements SessionPort {
 			startedAt: record.startedAt,
 			lastActivityAt: this.#now(),
 		};
+		record.lastActivityAt = active.lastActivityAt;
 		this.#activeTurns.set(record.sessionId, active);
 		this.#touchActivity(record.sessionId, "running");
 
@@ -1430,6 +1448,7 @@ export class AgySessionPort implements SessionPort {
 			startedAt: record.startedAt,
 			lastActivityAt: this.#now(),
 		};
+		record.lastActivityAt = active.lastActivityAt;
 		this.#activeTurns.set(record.sessionId, active);
 		this.#touchActivity(record.sessionId, "running");
 
@@ -1560,6 +1579,7 @@ export class AgySessionPort implements SessionPort {
 		const active = this.#activeTurns.get(worker.sessionId);
 		if (active) active.lastActivityAt = this.#now();
 		turn.lastActivityAt = this.#now();
+		turn.op.lastActivityAt = turn.lastActivityAt;
 
 		const frames = turn.translator.push(event);
 		for (const frame of frames) {
@@ -1608,6 +1628,7 @@ export class AgySessionPort implements SessionPort {
 		const event = parseAgyStreamLine(line);
 		if (!event) return;
 		active.lastActivityAt = this.#now();
+		record.lastActivityAt = active.lastActivityAt;
 		this.#touchActivity(record.sessionId, "running");
 		if (event.conversationId) {
 			this.#setAgyConversationId(record.sessionId, event.conversationId);

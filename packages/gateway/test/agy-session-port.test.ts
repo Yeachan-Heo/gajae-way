@@ -8,7 +8,7 @@ import { GjcCliError } from "@gajae-gateway/subsession";
 import { AgyClient } from "../src/orchestrator/agy-client";
 import { AgySessionPort } from "../src/orchestrator/agy-session-port";
 import type { SpawnFn } from "../src/orchestrator/broker";
-import { SessionTerminalError } from "../src/orchestrator/session-port";
+import { SessionRequestTimeoutError, SessionTerminalError } from "../src/orchestrator/session-port";
 import type { TailFrame } from "../src/orchestrator/tail-runner";
 import { Store } from "../src/store";
 
@@ -207,6 +207,7 @@ function simpleProc(exitCode: number, stdoutText: string) {
 function makeSilentAgySpawn() {
 	const invocations: FakeTurnInvocation[] = [];
 	const releases: Array<(reply?: string) => void> = [];
+	const activities: Array<(text?: string) => void> = [];
 	let nextConv = 1;
 	const encoder = new TextEncoder();
 	const spawn = ((cmd: readonly string[], opts?: { cwd?: string }) => {
@@ -236,6 +237,21 @@ function makeSilentAgySpawn() {
 		const emit = (obj: unknown) => {
 			if (!finished) stdoutCtrl.enqueue(encoder.encode(`${JSON.stringify(obj)}\n`));
 		};
+		const activity = (text = "working") => {
+			if (finished) return;
+			emit({
+				event: "step_update",
+				step_update: {
+					conversation_id: convId,
+					step_index: 1,
+					state: "ACTIVE",
+					step_type: "tool",
+					tool_name: "view_file",
+					text_delta: text,
+				},
+			});
+		};
+		activities.push(activity);
 		const release = (reply = "released") => {
 			if (finished) return;
 			emit({ event: "init", conversation_id: convId, init: { model: "gemini-4-neon-low", cwd: opts?.cwd ?? "/" } });
@@ -293,7 +309,7 @@ function makeSilentAgySpawn() {
 			},
 		};
 	}) as unknown as SpawnFn;
-	return { spawn, invocations, releases };
+	return { spawn, invocations, releases, activities };
 }
 
 describe("AgySessionPort", () => {
@@ -1172,6 +1188,115 @@ describe("AgySessionPort", () => {
 			expect(fake.invocations).toHaveLength(1);
 			const first = await port.status({ sessionId: binding.sessionId, repo: workspace, opRef: "gw-wait-1" });
 			expect(first.status.status).toBe("terminal_ok");
+			await client.stop();
+		} finally {
+			store.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	for (const transport of ["per-turn", "persistent"] as const) {
+		test(`request wait renews the inactivity lease on ${transport} turn activity`, async () => {
+			const home = await mkdtemp(join(tmpdir(), `gajaeway-agy-lease-${transport}-`));
+			const workspace = join(home, "workspace");
+			const clock = { now: 0 };
+			const fake = makeSilentAgySpawn();
+			const client = new AgyClient({
+				executable: "/usr/local/bin/agy",
+				stateDir: join(home, "broker", "agy"),
+				gatewayHome: home,
+				cwd: workspace,
+				spawn: fake.spawn,
+			});
+			const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+			const store = await Store.open(join(home, "gateway.db"), { authority });
+			try {
+				let slept = 0;
+				const port = new AgySessionPort({
+					gatewayHome: home,
+					workspace,
+					database: store,
+					client,
+					config: { serverMode: "attached", sandbox: true, transport },
+					authority,
+					now: () => clock.now,
+					sleep: async (ms) => {
+						clock.now += ms;
+						slept += 1;
+						if (clock.now < 80) {
+							fake.activities[0]?.();
+						} else if (clock.now >= 80) {
+							fake.releases[0]?.("long work finished");
+						}
+						await Bun.sleep(1);
+					},
+				});
+				const binding = await port.bind({ originKey: "slack/dm/LEASE", epoch: 1, repo: workspace });
+				const result = await port.request({
+					sessionId: binding.sessionId,
+					repo: workspace,
+					text: "long work",
+					opRef: "gw-lease-1",
+					waitTimeoutMs: 30,
+					maxWaitMs: 500,
+					pollMs: 10,
+				});
+				expect(result.status.status.status).toBe("terminal_ok");
+				expect(result.assistant.text).toBe("long work finished");
+				expect(clock.now).toBeGreaterThanOrEqual(80);
+				expect(slept).toBeGreaterThan(3);
+				await port.close({ sessionId: binding.sessionId, repo: workspace });
+				await client.stop();
+			} finally {
+				store.close();
+				await rm(home, { recursive: true, force: true });
+			}
+		});
+	}
+
+	test("request wait still enforces maxWaitMs despite renewed activity", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-lease-cap-"));
+		const workspace = join(home, "workspace");
+		const clock = { now: 0 };
+		const fake = makeSilentAgySpawn();
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+			spawn: fake.spawn,
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store = await Store.open(join(home, "gateway.db"), { authority });
+		try {
+			const port = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+				now: () => clock.now,
+				sleep: async (ms) => {
+					clock.now += ms;
+					fake.activities[0]?.();
+					await Bun.sleep(1);
+				},
+			});
+			const binding = await port.bind({ originKey: "slack/dm/LEASE-CAP", epoch: 1, repo: workspace });
+			const failure = await port
+				.request({
+					sessionId: binding.sessionId,
+					repo: workspace,
+					text: "endless work",
+					opRef: "gw-lease-cap-1",
+					waitTimeoutMs: 30,
+					maxWaitMs: 60,
+					pollMs: 10,
+				})
+				.catch((error: unknown) => error);
+			expect(failure).toBeInstanceOf(SessionRequestTimeoutError);
+			expect(clock.now).toBe(60);
 			await client.stop();
 		} finally {
 			store.close();

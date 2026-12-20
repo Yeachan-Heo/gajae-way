@@ -186,7 +186,11 @@ export class AgyClient implements RuntimeBrokerClient {
 	readonly #liveOutageLimit: number;
 	readonly #listeners = new Set<BrokerGenerationListener>();
 	readonly #children = new Set<AgySpawnedProcess>();
-	readonly #queue: Array<{ resolve: () => void; priority: "interactive" | "background" }> = [];
+	readonly #queue: Array<{
+		priority: "interactive" | "background";
+		resolve: () => void;
+		reject: (error: Error) => void;
+	}> = [];
 	#maxPoolSize: number;
 	#inflight = 0;
 	#generation = 0;
@@ -372,7 +376,9 @@ export class AgyClient implements RuntimeBrokerClient {
 		++this.#epoch;
 		if (this.#timer) clearTimeout(this.#timer);
 		this.#timer = undefined;
-		for (const waiter of this.#queue.splice(0)) waiter.resolve();
+		for (const waiter of this.#queue.splice(0)) {
+			waiter.reject(new GjcCliUnavailableError("agy client stopped"));
+		}
 		await Promise.allSettled([...this.#children].map((child) => terminateChild(child)));
 	}
 
@@ -392,6 +398,9 @@ export class AgyClient implements RuntimeBrokerClient {
 		const priority = options.priority ?? "interactive";
 		await this.#acquireSlot(priority, options.queueTimeoutMs ?? timeoutMs, args[0] ?? "agy");
 		try {
+			if (this.#stopped) {
+				throw new GjcCliUnavailableError("agy client stopped", args[0] ?? "agy");
+			}
 			const child = this.#spawn([this.executable, ...args], {
 				cwd: options.cwd ?? this.#cwd,
 				env: this.#env,
@@ -455,6 +464,9 @@ export class AgyClient implements RuntimeBrokerClient {
 		queueTimeoutMs: number,
 		subcommand: string,
 	): Promise<void> {
+		if (this.#stopped) {
+			throw new GjcCliUnavailableError("agy client stopped", subcommand);
+		}
 		if (this.#inflight < this.#maxPoolSize) {
 			this.#inflight += 1;
 			return;
@@ -470,6 +482,12 @@ export class AgyClient implements RuntimeBrokerClient {
 					clearTimeout(timer);
 					this.#inflight += 1;
 					resolveWait();
+				},
+				reject: (error: Error) => {
+					if (settled) return;
+					settled = true;
+					clearTimeout(timer);
+					rejectWait(error);
 				},
 			};
 			const timer = setTimeout(() => {

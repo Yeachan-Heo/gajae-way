@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { AgyClient, compareSemver, parseAgyServerStatus, parseAgyVersion } from "../src/orchestrator/agy-client";
-import { isBrokerUnavailable, type SpawnFn } from "../src/orchestrator/broker";
+import { GjcCliUnavailableError, isBrokerUnavailable, type SpawnFn } from "../src/orchestrator/broker";
 
 function makeFakeSpawn(
 	handler: (cmd: readonly string[]) => { exitCode: number; stdout?: string; stderr?: string },
@@ -130,6 +130,50 @@ describe("AgyClient", () => {
 			await client.stop();
 		}
 	}, 5_000);
+
+	test("stop rejects queued commands instead of granting slots after shutdown", async () => {
+		const spawnCalls: string[][] = [];
+		const spawn = ((cmd: readonly string[]) => {
+			spawnCalls.push([...cmd]);
+			let resolveExit!: (code: number) => void;
+			const exited = new Promise<number>((res) => {
+				resolveExit = res;
+			});
+			return {
+				pid: 5000 + spawnCalls.length,
+				stdout: undefined,
+				stderr: undefined,
+				stdin: undefined,
+				exited,
+				kill() {
+					resolveExit(143);
+				},
+			};
+		}) as unknown as SpawnFn;
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: "/tmp/agy-state-stop-queue",
+			serverMode: "embedded",
+			maxPoolSize: 4,
+			spawn,
+		});
+		const inflight = Array.from({ length: 4 }, (_, index) =>
+			client.runCommand(["hold", String(index)], { timeoutMs: 60_000 }),
+		);
+		while (spawnCalls.length < 4) await Bun.sleep(1);
+		const queued = client.runCommand(["queued"], { timeoutMs: 60_000 }).then(
+			() => "resolved" as const,
+			(error: unknown) => error,
+		);
+		await Bun.sleep(1);
+		await client.stop();
+		const outcome = await queued;
+		expect(outcome).toBeInstanceOf(GjcCliUnavailableError);
+		expect(isBrokerUnavailable(outcome)).toBe(true);
+		expect(spawnCalls).toHaveLength(4);
+		expect(spawnCalls.some((cmd) => cmd[1] === "queued")).toBe(false);
+		await Promise.allSettled(inflight);
+	});
 
 	test("preflight rejects agy < 1.6.0 as permanent error (not broker_unavailable)", async () => {
 		const client = new AgyClient({
