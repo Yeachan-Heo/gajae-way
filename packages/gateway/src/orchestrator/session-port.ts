@@ -217,6 +217,13 @@ export interface SessionPort {
 		/** Additional paths (for example the quarantine path) still owned by the same writer set. */
 		paths?: readonly string[];
 	}): Promise<boolean>;
+	/**
+	 * Retires the persisted per-session containment boundaries once their lane
+	 * is durably reclaimed. Until then the records are the crash-recovery proof
+	 * `hostWritersContainmentProven` re-verifies. Only exact, empty boundaries
+	 * are removed; a populated or replaced one keeps its record for a retry.
+	 */
+	releaseSessionContainment?(input: { sessionIds: readonly string[] }): Promise<void>;
 	/** True when the session's prompt queue has no pending messages (queue.messages.list empty). */
 	queueEmpty?(input: { sessionId: string; repo: string; relay?: TailHandle }): Promise<boolean>;
 	/** Live execution/queued-turn state from context.get; undefined is not idle proof. */
@@ -1679,6 +1686,26 @@ export class BrokerSessionPort implements SessionPort {
 		} catch (error) {
 			if (error instanceof BrokerAuthorityError) throw error;
 			return false;
+		}
+	}
+
+	async releaseSessionContainment(input: { sessionIds: readonly string[] }): Promise<void> {
+		try {
+			const manager = await this.#sessionCgroupManager();
+			if (manager === undefined) return;
+			for (const sessionId of input.sessionIds) {
+				const metaKey = sessionCgroupMetaKey(this.#authority.canonicalAgentDir, sessionId);
+				const record = parseSessionCgroupRecord(this.#database.core.metaGet(metaKey));
+				if (record === undefined) continue;
+				// The record is the durable proof until the boundary is gone; a failed
+				// removal leaves both for the next reclamation pass to retry.
+				if (!(await manager.release(record))) continue;
+				this.#database.core.metaDelete(metaKey);
+			}
+		} catch (error) {
+			if (error instanceof BrokerAuthorityError) throw error;
+			// A missing boundary, unwritable cgroupfs, or authority failure leaves the
+			// records intact; cleanup is best effort after durable reclamation.
 		}
 	}
 

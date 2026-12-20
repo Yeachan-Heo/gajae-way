@@ -449,6 +449,23 @@ test("a done lane past its grace period is removed and marked reclaimed", async 
 	}
 });
 
+test("a reclaimed lane retires its session containment boundaries and retries leftovers", async () => {
+	const f = await fixture();
+	try {
+		const paths = await managedWorktree(f, "done-cgroup-cleanup");
+		persistJob(f.database, "done-cgroup-cleanup", paths, "done", NOW - DAY - 1);
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(1);
+		expect(savedJob(f.database, "done-cgroup-cleanup").reclaimedAt).toBe(new Date(NOW).toISOString());
+		expect(f.sessionPort.releasedSessionContainment).toEqual([[SESSION_ID]]);
+		// A crash after the durable mark leaves the boundaries for the next pass.
+		f.sessionPort.releasedSessionContainment.length = 0;
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		expect(f.sessionPort.releasedSessionContainment).toEqual([[SESSION_ID]]);
+	} finally {
+		await f.close();
+	}
+});
+
 test("registered quarantine in the deletion phase is unregistered and recovered instead of stranded", async () => {
 	const f = await fixture();
 	try {

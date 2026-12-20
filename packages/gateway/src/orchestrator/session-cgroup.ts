@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { access, lstat, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { access, lstat, mkdir, readdir, readFile, rmdir, writeFile } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 /**
@@ -375,6 +375,36 @@ export class SessionCgroupManager {
 
 	#sessionPath(identity: string): string {
 		return join(this.#basePath, sessionCgroupName(identity));
+	}
+
+	/**
+	 * Retires a proven session boundary after its lane is durably reclaimed. The
+	 * exact persisted kernel object is re-verified and must be empty
+	 * (`populated 0`, no members) before removal, so a replaced, populated, or
+	 * concurrently recreated directory is never deleted. The caller keeps its
+	 * durable record when this returns false and must retry later.
+	 */
+	async release(record: SessionCgroupRecord): Promise<boolean> {
+		if (!(await this.#verifyRecord(record, true))) return false;
+		let populated: number | undefined;
+		let members: Set<number> | undefined;
+		try {
+			const [events, procs] = await Promise.all([
+				readFile(join(record.path, CGROUP_EVENTS), "utf8"),
+				this.#readMembers(record.path),
+			]);
+			populated = parsePopulated(events);
+			members = procs;
+		} catch {
+			return false;
+		}
+		if (populated !== 0 || members === undefined || members.size !== 0) return false;
+		try {
+			await rmdir(record.path);
+		} catch {
+			return false;
+		}
+		return true;
 	}
 
 	async #verifyRecord(record: SessionCgroupRecord, requireKillWritable: boolean): Promise<boolean> {

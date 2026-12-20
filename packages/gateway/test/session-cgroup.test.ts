@@ -443,6 +443,93 @@ cgroupTest("reusing a live work host without launch provenance does not persist 
 	}
 });
 
+cgroupTest("a proven empty session boundary can be retired while a populated one is retained", async () => {
+	const manager = cgroups!;
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-session-release-"));
+	let host: ReturnType<typeof Bun.spawn> | undefined;
+	let recordPath: string | undefined;
+	try {
+		const loop = "while :; do sleep 1; done";
+		host = Bun.spawn(["sh", "-c", loop, "sdk session-host-internal"], { stdout: "ignore", stderr: "ignore" });
+		await waitFor(() => processAlive(host!.pid));
+		const record = await manager.contain({
+			identity: sessionCgroupIdentity(directory, "release-empty"),
+			hostPid: host.pid,
+		});
+		expect(record).toBeDefined();
+		recordPath = record?.path;
+		// A populated boundary is crash-recovery evidence, never cleanup.
+		expect(await manager.release(record!)).toBe(false);
+		expect(existsSync(record!.path)).toBe(true);
+		await killAndWait(host.pid);
+		await waitFor(async () => await manager.release(record!));
+		expect(existsSync(record!.path)).toBe(false);
+		// Already retired: the durable record no longer names a live boundary.
+		expect(await manager.release(record!)).toBe(false);
+	} finally {
+		if (host !== undefined) await killAndWait(host.pid);
+		if (recordPath !== undefined) await removeCgroup(manager, recordPath);
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+cgroupTest("releasing a reclaimed session removes the boundary and its durable record", async () => {
+	const manager = cgroups!;
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-session-release-record-"));
+	const home = join(directory, "home");
+	const repo = join(directory, "repo");
+	await mkdir(home, { recursive: true });
+	await mkdir(repo, { recursive: true });
+	const database = await Store.open(join(directory, "gateway.sqlite"));
+	const authority = { canonicalAgentDir: home, identity: `gjc:${home}` };
+	database.transaction((tx) =>
+		database.bindings.initializeAuthority(tx, authority, database.inspectBrokerAuthority().populated),
+	);
+	let host: ReturnType<typeof Bun.spawn> | undefined;
+	let recordPath: string | undefined;
+	try {
+		const sessionId = "release-record";
+		const metaKey = sessionCgroupMetaKey(authority.canonicalAgentDir, sessionId);
+		const loop = "while :; do sleep 1; done";
+		host = Bun.spawn(["sh", "-c", loop, "sdk session-host-internal"], { stdout: "ignore", stderr: "ignore" });
+		await waitFor(() => processAlive(host!.pid));
+		const record = await manager.contain({
+			identity: sessionCgroupIdentity(authority.canonicalAgentDir, sessionId),
+			hostPid: host.pid,
+		});
+		expect(record).toBeDefined();
+		recordPath = record?.path;
+		database.core.metaSet(metaKey, JSON.stringify(record));
+		const port = new BrokerSessionPort({
+			database,
+			authority,
+			cli: async () => {
+				throw new Error("unexpected command");
+			},
+			tailRunner: new TailRunner({ stream: noRelay, repo }),
+			sleep: async () => {},
+			sessionCgroups: manager,
+		});
+		// A live boundary keeps both the directory and the evidence.
+		await port.releaseSessionContainment({ sessionIds: [sessionId] });
+		expect(database.core.metaGet(metaKey)).toBeDefined();
+		expect(existsSync(record!.path)).toBe(true);
+		await killAndWait(host.pid);
+		await waitFor(async () => {
+			await port.releaseSessionContainment({ sessionIds: [sessionId] });
+			return database.core.metaGet(metaKey) === undefined;
+		});
+		expect(existsSync(record!.path)).toBe(false);
+		await port.releaseSessionContainment({ sessionIds: [sessionId] });
+		expect(database.core.metaGet(metaKey)).toBeUndefined();
+	} finally {
+		if (host !== undefined) await killAndWait(host.pid);
+		if (recordPath !== undefined) await removeCgroup(manager, recordPath);
+		database.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 cgroupTest("containment proof refuses a live host outside its persisted cgroup without killing it", async () => {
 	const manager = cgroups!;
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-session-outside-"));

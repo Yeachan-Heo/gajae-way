@@ -356,6 +356,13 @@ export class ScriptedSessionPort implements SessionPort {
 		return this.#writerContainment.get(input.sessionId) === true;
 	}
 
+	/** Session-id batches whose reclaimed containment boundary was released, in order. */
+	readonly releasedSessionContainment: string[][] = [];
+
+	async releaseSessionContainment(input: { sessionIds: readonly string[] }): Promise<void> {
+		this.releasedSessionContainment.push([...input.sessionIds]);
+	}
+
 	async hostWritersExcluded(input: { sessionId: string; repo: string; paths?: readonly string[] }): Promise<boolean> {
 		const override = this.#writerExclusionOverrides.get(input.sessionId);
 		if (override !== undefined) return override;

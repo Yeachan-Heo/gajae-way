@@ -760,7 +760,14 @@ export class LaneGovernor {
 					if (this.#stopped || this.#database.bindings.isQuarantined("work", laneJobIdentity(name).jobId))
 						return skipped;
 					const record = this.#job(name);
-					if (!record || record === "corrupt" || record.reclaimedAt !== undefined) return skipped;
+					if (!record || record === "corrupt") return skipped;
+					if (record.reclaimedAt !== undefined) {
+						// The durable reclamation committed, so the session boundaries are no
+						// longer crash evidence; retire them before they consume the fixed
+						// containment-proof walk budget. A crash before this point retries here.
+						await this.#releaseReclaimedSessionContainment(record);
+						return skipped;
+					}
 					const reclaimIntent = currentReclaimIntent(record);
 					const graceMs =
 						record.state === "done"
@@ -1085,6 +1092,7 @@ export class LaneGovernor {
 								this.#log(`lane_reclaim_failed name=${name} reason=job_changed_after_remove`, "error");
 								return skipped;
 							}
+							await this.#releaseReclaimedSessionContainment(record);
 							this.#log(
 								`lane_worktree_reclaimed name=${name} state=${record.state} reclaimed_at=${new Date(now).toISOString()}`,
 								"info",
@@ -1447,6 +1455,7 @@ export class LaneGovernor {
 								this.#log(`lane_reclaim_failed name=${name} reason=job_changed_after_remove`, "error");
 								return skipped;
 							}
+							await this.#releaseReclaimedSessionContainment(record);
 							const at = new Date(now).toISOString();
 							this.#log(`lane_worktree_reclaimed name=${name} state=${record.state} reclaimed_at=${at}`, "info");
 							return { reclaimed: true, eligible: true, bytes: 0, dirty: false, unprovenLanding: false };
@@ -1560,6 +1569,25 @@ export class LaneGovernor {
 			for (const attempt of record.attempts) ids.add(attempt.sessionId);
 		}
 		return [...ids].filter((sessionId) => sessionId.length > 0);
+	}
+
+	/**
+	 * Best-effort retirement of the per-session cgroup boundaries of a durably
+	 * reclaimed lane. The containment proof needs them until `reclaimedAt`
+	 * commits; afterwards they are stale directories that every later proof walk
+	 * must still visit. A refused removal keeps its durable record so a later
+	 * reclamation pass retries instead of losing the evidence.
+	 */
+	async #releaseReclaimedSessionContainment(record: LaneJobRecord): Promise<void> {
+		if (this.#port.releaseSessionContainment === undefined) return;
+		try {
+			await this.#port.releaseSessionContainment({ sessionIds: this.#laneSessionIds(record) });
+		} catch (error) {
+			this.#log(
+				`lane_session_cgroup_release_failed jobId=${record.jobId} detail=${sanitizeDiagnostic(diagnostic(error))}`,
+				"warn",
+			);
+		}
 	}
 
 	/**
