@@ -60,6 +60,7 @@ import { GjcRuntimeError, sanitizeDiagnostic, sanitizeDiagnosticDetail } from ".
 import {
 	isPermanentBindFailure,
 	isPermanentRefusal,
+	isSilentReply,
 	ModelNotSelectedError,
 	ModelPartiallyAppliedError,
 	modelRefusalCode,
@@ -4042,7 +4043,7 @@ class OriginActor {
 			sessionId,
 			triggerMessageId: trigger.message_id,
 		};
-		let found = await this.#readLateTerminalText(turn, sessionId);
+		let found = await this.#readLateTerminalText(turn, sessionId, expired);
 		if (this.#stopped || this.#manager.stopped) return;
 		if (current.legacyNotice && found !== "lost" && isLegacyTerminalFallbackNotice(found?.text)) {
 			const receipt = database.outbox.get(deterministicTerminalDeliveryId(this.originKey, trigger.message_id, 0));
@@ -4130,6 +4131,7 @@ class OriginActor {
 	async #readLateTerminalText(
 		turn: InboundTurn,
 		sessionId: string,
+		recoverTranscript = false,
 	): Promise<{ readonly text: string; readonly report: StatusReport } | "lost" | undefined> {
 		const port = this.#manager.port;
 		const repo = this.#manager.repo;
@@ -4149,7 +4151,18 @@ class OriginActor {
 				isCurrent: () => !this.#stopped && !this.#manager.stopped,
 			});
 			if (output.status === "proven") return { text: output.text, report };
-			if (output.status === "unavailable" && output.definitiveLoss === true) return "lost";
+			const definitiveLoss = output.status === "unavailable" && output.definitiveLoss === true;
+			if (recoverTranscript || definitiveLoss) {
+				const recovered = await this.#recoverTerminalTextFromTranscript({
+					sessionId,
+					opRef: turn.opRef,
+					epoch: turn.epoch,
+					notBeforeMs,
+					notAfterMs: report.status.terminalAt,
+				});
+				if (recovered !== undefined) return { text: recovered, report };
+			}
+			if (definitiveLoss) return "lost";
 			this.#manager.log(
 				`terminal_text_late_miss origin=${this.originKey} opRef=${turn.opRef} reason=${output.code}`,
 				"info",
@@ -7070,6 +7083,57 @@ class OriginActor {
 	}
 
 	/**
+	 * Reads the turn's last spoken assistant row when its operation-owned result is
+	 * no longer recoverable. Transcript rows are not operation receipts, so this is
+	 * only the last resort before posting a placeholder notice. The row must fall
+	 * inside this turn's startedAt..terminalAt interval: a settled turn can share its
+	 * session with a later turn, and that turn's answer must never be attributed to
+	 * this one. The lower bound is strict because the floor and transcript rows use
+	 * the host clock: the default skew tolerance would admit an earlier turn's answer
+	 * stamped just before startedAt, which preferSpoken prefers over a current silent row.
+	 */
+	async #recoverTerminalTextFromTranscript(input: {
+		readonly sessionId: string;
+		readonly opRef: string;
+		readonly epoch: number;
+		readonly notBeforeMs: number | undefined;
+		readonly notAfterMs: number | undefined;
+		readonly relay?: TailHandle;
+	}): Promise<string | undefined> {
+		const port = this.#manager.port;
+		if (
+			!port.fetchAssistantSince ||
+			input.notBeforeMs === undefined ||
+			typeof input.notAfterMs !== "number" ||
+			!Number.isFinite(input.notAfterMs) ||
+			input.notAfterMs <= 0
+		)
+			return undefined;
+		try {
+			const found = await port.fetchAssistantSince({
+				sessionId: input.sessionId,
+				repo: this.#manager.repo,
+				notBeforeMs: input.notBeforeMs,
+				notAfterMs: input.notAfterMs,
+				preferSpoken: true,
+				strictLowerBound: true,
+				...(input.relay ? { relay: input.relay } : {}),
+			});
+			const text = found?.text;
+			if (typeof text !== "string" || isSilentReply(text)) return undefined;
+			this.#manager.log(
+				`terminal_text_transcript_recovered origin=${this.originKey} epoch=${input.epoch} opRef=${input.opRef} chars=${text.length}`,
+			);
+			return text;
+		} catch (error) {
+			this.#manager.log(
+				`terminal_text_transcript_probe_failed origin=${this.originKey} epoch=${input.epoch} opRef=${input.opRef} detail=${safeDiagnostic(error)}`,
+			);
+			return undefined;
+		}
+	}
+
+	/**
 	 * Check if the turn's last assistant message has stopReason "stop",
 	 * indicating the agent properly concluded and did not have an error.
 	 * Returns true if the last message is confirmed to end with stopReason "stop",
@@ -8017,23 +8081,36 @@ class OriginActor {
 						};
 						await bound.lifecycle.onAnswerPending?.(bound);
 					} else {
-						const requested = this.#humanRequestInTurn(bound.turn.opRef);
-						this.#manager.log(
-							`terminal_text_unrecoverable origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} misses=${bound.terminalTextMisses} heldMs=${now - bound.terminalTextFirstMissAtMs} notice=${requested ? "resend" : "internal"}`,
-							"warn",
-						);
-						// The operation completed, so silence is not a valid answer: settle its
-						// trigger with one notice instead of holding the turn forever.
-						// A turn no human request took part in gets no resend advice: repeating
-						// an internal event could duplicate work (#993).
-						const triggerRow = this.#manager.database.inbox.turnRow(bound.turn.opRef);
-						text = this.#manager.renderLocalizedNotice(
-							requested ? "turn.completed.text_unrecoverable" : "turn.completed.internal_text_unrecoverable",
-							undefined,
-							triggerRow ?? undefined,
-							this.originKey,
-						);
-						localizedSystemNotice = true;
+						const recovered = await this.#recoverTerminalTextFromTranscript({
+							sessionId: bound.sessionId,
+							opRef: bound.turn.opRef,
+							epoch: bound.epoch,
+							notBeforeMs,
+							notAfterMs: report.status.terminalAt,
+							relay: this.#liveRelay(bound).relay,
+						});
+						if (!this.#stillTracked(bound) || this.#quarantinedTurn(bound.turn.opRef)) return;
+						if (recovered !== undefined) {
+							text = recovered;
+						} else {
+							const requested = this.#humanRequestInTurn(bound.turn.opRef);
+							this.#manager.log(
+								`terminal_text_unrecoverable origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} misses=${bound.terminalTextMisses} heldMs=${now - bound.terminalTextFirstMissAtMs} notice=${requested ? "resend" : "internal"}`,
+								"warn",
+							);
+							// The operation completed, so silence is not a valid answer: settle its
+							// trigger with one notice instead of holding the turn forever.
+							// A turn no human request took part in gets no resend advice: repeating
+							// an internal event could duplicate work (#993).
+							const triggerRow = this.#manager.database.inbox.turnRow(bound.turn.opRef);
+							text = this.#manager.renderLocalizedNotice(
+								requested ? "turn.completed.text_unrecoverable" : "turn.completed.internal_text_unrecoverable",
+								undefined,
+								triggerRow ?? undefined,
+								this.originKey,
+							);
+							localizedSystemNotice = true;
+						}
 					}
 				}
 				if (text !== undefined && !localizedSystemNotice) {

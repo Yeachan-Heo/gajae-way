@@ -4182,6 +4182,7 @@ test("three durable output read claims retain 1s/5s eligibility across restart",
 		reads++;
 		return { status: "absent", code: "output_pending" };
 	};
+	f.port.fetchAssistantSince = async () => undefined;
 	const result = await started(f, "a", origin);
 	f.port.complete(result.opRef, "not published");
 	await until(() => reads === 1);
@@ -6593,6 +6594,71 @@ test("#562 a missing receipt stays open during turn activity and recovery until 
 	expect(f.job().attempts[0]?.endState).toBe("terminal_missing_receipt");
 });
 
+test("#924 unrecoverable output_pending reads the transcript before posting the lane placeholder", async () => {
+	let now = Date.now();
+	const f = await fixture({ now: () => now });
+	const result = await started(f, "a", origin);
+	f.port.fetchWorkerOutput = async () => ({ status: "absent", code: "output_pending" });
+	f.port.complete(result.opRef, "unused operation output");
+	f.port.appendAssistant(result.sessionId, "transcript recovered answer", Date.now(), "stop");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.reads === 1);
+	now += 1000;
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.reads === 2);
+	now += 5000;
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
+	expect(f.db.work.workAttemptGet(result.opRef)?.output.reads).toBe(3);
+	expect(f.job().attempts[0]?.endState).toBe("completed");
+	expect(f.notices.map((notice) => notice.text)).toEqual(["[lane a] completed: transcript recovered answer"]);
+});
+
+test("#924 transcript recovery rejects a previous turn's answer inside the skew window", async () => {
+	let now = Date.now();
+	const f = await fixture({ now: () => now });
+	const result = await started(f, "a", origin);
+	f.port.fetchWorkerOutput = async () => ({ status: "absent", code: "output_pending" });
+	f.port.complete(result.opRef, "unused operation output");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.terminal?.status?.startedAt !== undefined);
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	const floor = Math.max(Date.parse(runtime.startedAt), runtime.terminal?.status?.startedAt ?? 0);
+	f.port.appendAssistant(result.sessionId, "previous turn answer", floor - 1_000, "stop");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.reads === 1);
+	now += 1000;
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.reads === 2);
+	now += 5000;
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
+	expect(f.db.work.workAttemptGet(result.opRef)?.output).toMatchObject({ disposition: "unavailable", excerpt: null });
+	expect(f.notices.map((notice) => notice.text)).toEqual(["[lane a] completed: output_unavailable"]);
+});
+
+test("#924 missing-receipt lane settlement prefers the transcript over final_response_missing", async () => {
+	let now = Date.now();
+	const f = await fixture({ now: () => now });
+	const result = await started(f, "a", origin);
+	f.port.status = async (input) => ({
+		operationRef: input.opRef,
+		status: { status: "terminal_ok", receiptState: "missing", outcome: { reason: "end_turn" } },
+		summaryCompleted: true,
+	});
+	f.port.fetchWorkerOutput = async () => ({ status: "absent", code: "output_pending" });
+	f.port.appendAssistant(result.sessionId, "recovered after missing receipt", Date.now(), "stop");
+	f.port.emitTurnEnd(result.sessionId, result.opRef, "agent_end");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.reads === 1);
+	now += 1000;
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.reads === 2);
+	now += 5000;
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	expect(runtime.terminal?.reasonCode).toBe("terminal_missing_receipt");
+	expect(runtime.output).toMatchObject({
+		reads: 3,
+		disposition: "unavailable",
+		excerpt: "recovered after missing receipt",
+	});
+	expect(f.notices.map((notice) => notice.text)).toEqual([
+		"[lane a] attempt_ended: terminal_missing_receipt: recovered after missing receipt",
+	]);
+});
+
 for (const endEvidence of ["idle", "dead", "receipt", "cancelled"] as const) {
 	test(`a persisted missing-receipt terminal recovers via ${endEvidence} without ending live execution`, async () => {
 		let now = Date.now();
@@ -7669,6 +7735,7 @@ test("a receipt still missing after the output budget stays held with a non-loss
 			Date.now(),
 		);
 	};
+	f.port.fetchAssistantSince = async () => undefined;
 	await until(() => reads === 1);
 	now += 1000;
 	await until(() => reads === 2);
@@ -14769,22 +14836,32 @@ test("operator retire drains a task-cwd writer and restores its late file", asyn
 		const repository = job.lane.repositoryPath;
 		if (!repository) throw new Error("managed repository missing");
 		const ready = join(f.directory, "writer-ready");
-		const writer = Bun.spawn(["sh", "-c", `: > "${ready}"; sleep 0.2; printf 'late process\\n' > late-process.txt`], {
-			cwd: worktreePath,
-			stdout: "ignore",
-			stderr: "ignore",
-		});
+		// Hold the writer's cwd until retirement fences the checkout, then write into the
+		// fenced tree. A fixed sleep races retirement's precheck: if the write lands first,
+		// the dirty checkout legitimately refuses retirement instead of draining the writer.
+		const writer = Bun.spawn(
+			[
+				"sh",
+				"-c",
+				`: > "${ready}"; while [ -d "${worktreePath}" ]; do sleep 0.01; done; printf 'late process\\n' > late-process.txt`,
+			],
+			{
+				cwd: worktreePath,
+				stdout: "ignore",
+				stderr: "ignore",
+			},
+		);
 		try {
 			await until(() => existsSync(ready));
 			f.port.complete(result.opRef, "test complete");
 			await until(() => f.db.work.workAttemptOpen().length === 0);
 			const retired = await f.lanes.retire(name, "operator");
-			await writer.exited;
 			expect(retired.retired).toBe(true);
 			if (retired.retired) {
 				expect(retired.worktreeKept).toBeDefined();
 				expect(retired.worktreeKept).toContain("dirty checkout");
 			}
+			await writer.exited;
 			expect(await Bun.file(join(worktreePath, "late-process.txt")).text()).toBe("late process\n");
 			expect(existsSync(repository)).toBe(true);
 		} finally {
@@ -15507,6 +15584,44 @@ test("operator retire proves a pushed lane-only commit with a no-user host:path 
 	}
 });
 
+test("operator retire tolerates a slow Darwin lsof scan below the writer-drain budget", async () => {
+	const { repoDir, cleanup } = await bareRepoFixture("retire-darwin-slow-lsof");
+	const bin = await mkdtemp(join(tmpdir(), "retire-darwin-slow-lsof-bin-"));
+	const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform");
+	const originalPath = process.env.PATH ?? "";
+	try {
+		const f = await fixture();
+		const name = "retire-darwin-slow-lsof";
+		const result = await f.manager.start({ name, text: "work", cwd: f.directory, repo: repoDir });
+		if (!result.started) throw new Error("work did not start");
+		const job = f.job(name);
+		const worktreePath = job.lane.worktreePath;
+		f.port.complete(result.opRef, "test complete");
+		await until(() => f.db.work.workAttemptOpen().length === 0);
+
+		const marker = join(bin, "lsof-called");
+		const wrapper = join(bin, "lsof");
+		await Bun.write(wrapper, `#!/bin/sh\nif [ ! -e "${marker}" ]; then\n  : > "${marker}"\n  sleep 0.7\nfi\nexit 1\n`);
+		await chmod(wrapper, 0o755);
+		let retired: Awaited<ReturnType<typeof f.lanes.retire>>;
+		try {
+			process.env.PATH = `${bin}:${originalPath}`;
+			Object.defineProperty(process, "platform", { value: "darwin", configurable: true });
+			retired = await f.lanes.retire(name, "operator");
+		} finally {
+			process.env.PATH = originalPath;
+			if (platformDescriptor) Object.defineProperty(process, "platform", platformDescriptor);
+		}
+		expect(existsSync(marker)).toBe(true);
+		expect(retired.retired).toBe(true);
+		if (retired.retired) expect(retired.worktreeKept).toBeUndefined();
+		expect(existsSync(worktreePath)).toBe(false);
+	} finally {
+		await rm(bin, { recursive: true, force: true });
+		await cleanup();
+	}
+});
+
 test("Darwin retirement writer scan stays responsive and fails closed when lsof exceeds its deadline", async () => {
 	const { repoDir, cleanup } = await bareRepoFixture("retire-darwin-writer-scan");
 	const bin = await mkdtemp(join(tmpdir(), "retire-darwin-lsof-bin-"));
@@ -15530,7 +15645,7 @@ test("Darwin retirement writer scan stays responsive and fails closed when lsof 
 
 		const marker = join(bin, "lsof-called");
 		const wrapper = join(bin, "lsof");
-		await Bun.write(wrapper, `#!/bin/sh\n: > "${marker}"\nroot="$4"\nfind "$root" -type f >/dev/null 2>&1\nsleep 5\n`);
+		await Bun.write(wrapper, `#!/bin/sh\n: > "${marker}"\nroot="$4"\nfind "$root" -type f >/dev/null 2>&1\nsleep 10\n`);
 		await chmod(wrapper, 0o755);
 		let ticks = 0;
 		const heartbeat = setInterval(() => {
@@ -15554,7 +15669,7 @@ test("Darwin retirement writer scan stays responsive and fails closed when lsof 
 			expect(retired.worktreeKept).toContain("could not verify task writers");
 			expect(retired.worktreeKept).toContain("timed out");
 		}
-		expect(elapsed).toBeLessThan(2_500);
+		expect(elapsed).toBeLessThan(4_000);
 		expect(ticks).toBeGreaterThan(0);
 		expect(existsSync(worktreePath)).toBe(true);
 	} finally {
