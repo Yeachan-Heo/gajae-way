@@ -1090,12 +1090,14 @@ test("a newer unengaged human context message sets the destination locale and gu
 			originRefJson: JSON.stringify(target),
 			body: "Please summarize the deployment status.",
 			engagementJson: JSON.stringify({ mentioned: true, group: true, authorId: "human-1" }),
+			receivedAt: "2026-01-01T00:00:00.000Z",
 		}),
 	);
 	const declined = await f.client.request("chat.send", {
 		origin: target,
 		messageId: "new-declined-korean",
 		text: "한국어로 부탁해요.",
+		receivedAt: "2026-01-01T00:01:00.000Z",
 		engagement: { mentioned: true, group: true, authorId: "human-1", authorName: "Alice", contextOnly: true },
 	});
 	expect(declined.error).toBeUndefined();
