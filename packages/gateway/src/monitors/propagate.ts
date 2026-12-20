@@ -309,6 +309,8 @@ class AuthoringResultUnavailableError extends Error {
 	}
 }
 
+class FirstAttemptBindObservationUnconfirmedError extends Error {}
+
 export interface MonitorDispatchFailure {
 	readonly eventId: string;
 	readonly code: DispatchFailureCode;
@@ -1674,6 +1676,7 @@ export class MonitorPropagator {
 			let dispatchPhase = "bind";
 			let dispatchOperation: string | undefined;
 			let dispatchOperationArgs: Record<string, unknown> | undefined;
+			let bindAttemptCounts: Map<string, number> | undefined;
 			// Registered before the per-origin queue: an event still waiting for its
 			// turn is just as interrupted by a shutdown as one mid-request.
 			for (const row of claimed)
@@ -1881,6 +1884,12 @@ export class MonitorPropagator {
 									epoch: boundEpoch,
 									hasModel: effectiveModel !== undefined,
 								};
+								bindAttemptCounts = this.#database.transaction(() => {
+									const counts = new Map<string, number>();
+									for (const row of claimed)
+										counts.set(row.event_id, this.#database.monitors.eventRecordBindAttempt(row.event_id));
+									return counts;
+								});
 								binding = await this.#sessionPort.bind({
 									originKey: sessionOriginKey,
 									epoch: boundEpoch,
@@ -1936,54 +1945,63 @@ export class MonitorPropagator {
 
 									if (safety.bindTimeoutFailures >= MONITOR_BIND_TIMEOUT_REBIND_THRESHOLD) {
 										// A successful inline rebind is still a retry, not a first-attempt success.
+										const firstPhysicalBindRows = claimed.filter((row) => bindAttemptCounts?.get(row.event_id) === 1);
 										const recordFirstAttemptObservation =
-											rebindAttempts === 0 &&
+											firstPhysicalBindRows.length > 0 &&
 											failureCode(bindError, classifyAuthoringFailure(bindError), "bind") === "session_bind_failed";
 										const bindDiagnostic = recordFirstAttemptObservation ? cliFailureDiagnostic(bindError) : undefined;
 										const bindOperation = bindDiagnostic?.operation ?? dispatchOperation ?? "unknown";
 										const bindSubcommand = bindDiagnostic?.cliSubcommand ?? "unknown";
-										let firstAttemptObservationRecorded = false;
-										const rotation = this.#database.transaction((tx) => {
-											const pendingCreateScopeCount = this.#database.bindings.pendingSessionCreateCount(
-												sessionOriginKey,
-												MAX_PENDING_MONITOR_SESSION_CREATE_SCOPES,
-												tx,
-											);
-											if (pendingCreateScopeCount >= MAX_PENDING_MONITOR_SESSION_CREATE_SCOPES)
-												return { rotated: false as const, pendingCreateScopeCount };
-
-											const retired = this.#database.bindings.getSessionRecord(sessionOriginKey);
-											if (retired?.sessionId) {
-												this.#database.core.metaSet(
-													`monitor_retired_session:${sessionOriginKey}:${retired.sessionId}`,
-													JSON.stringify({
-														sessionId: retired.sessionId,
-														epoch: retired.epoch,
-														retiredAt: this.#now(),
-													}),
+										let rotation:
+											| { readonly rotated: false; readonly pendingCreateScopeCount: number }
+											| { readonly rotated: true; readonly pendingCreateScopeCount: number; readonly epoch: number };
+										try {
+											rotation = this.#database.transaction((tx) => {
+												const transitionAt = now();
+												const pendingCreateScopeCount = this.#database.bindings.pendingSessionCreateCount(
+													sessionOriginKey,
+													MAX_PENDING_MONITOR_SESSION_CREATE_SCOPES,
+													tx,
 												);
-											}
-											const epoch = this.#database.bindings.rotateEpoch(tx, sessionOriginKey);
-											// Commit the first-attempt observation in the same transaction as
-											// the epoch rotation so a crash cannot lose bind provenance before
-											// reconciliation advances dispatch_attempts.
-											if (recordFirstAttemptObservation) {
-												for (const row of claimed) {
-													if (row.dispatch_attempts !== 0) continue;
-													if (this.#database.monitors.eventLiveLeaseOwner(row.event_id, now()) !== leaseId) continue;
-													firstAttemptObservationRecorded = true;
-													this.#database.monitors.eventFencedFirstAttemptBindObservation(
-														tx,
-														row.event_id,
-														leaseId,
-														bindOperation,
-														bindSubcommand,
-														now(),
+												if (pendingCreateScopeCount >= MAX_PENDING_MONITOR_SESSION_CREATE_SCOPES)
+													return { rotated: false as const, pendingCreateScopeCount };
+												// Confirm the first-attempt observation before rotating, using one
+												// timestamp for the lease fence and insert. A fenced insert that
+												// cannot confirm durable evidence must defer the transition.
+												if (recordFirstAttemptObservation) {
+													for (const row of firstPhysicalBindRows) {
+														const recorded = this.#database.monitors.eventFencedFirstAttemptBindObservation(
+															tx,
+															row.event_id,
+															leaseId,
+															bindOperation,
+															bindSubcommand,
+															transitionAt,
+														);
+														if (!recorded) throw new FirstAttemptBindObservationUnconfirmedError();
+													}
+												}
+												const retired = this.#database.bindings.getSessionRecord(sessionOriginKey);
+												if (retired?.sessionId) {
+													this.#database.core.metaSet(
+														`monitor_retired_session:${sessionOriginKey}:${retired.sessionId}`,
+														JSON.stringify({
+															sessionId: retired.sessionId,
+															epoch: retired.epoch,
+															retiredAt: transitionAt,
+														}),
 													);
 												}
-											}
-											return { rotated: true as const, pendingCreateScopeCount, epoch };
-										});
+												const epoch = this.#database.bindings.rotateEpoch(tx, sessionOriginKey);
+												return { rotated: true as const, pendingCreateScopeCount, epoch };
+											});
+										} catch (error) {
+											if (!(error instanceof FirstAttemptBindObservationUnconfirmedError)) throw error;
+											console.error(
+												`monitor bind recovery deferred for ${sessionOriginKey}: first-attempt observation could not be confirmed under the live lease`,
+											);
+											throw bindError;
+										}
 										if (!rotation.rotated) {
 											console.error(
 												`monitor bind recovery held for ${sessionOriginKey}: pending session.create scopes=${rotation.pendingCreateScopeCount}/${MAX_PENDING_MONITOR_SESSION_CREATE_SCOPES}; retrying the current epoch`,
@@ -2005,7 +2023,7 @@ export class MonitorPropagator {
 										// cross-epoch escalation duplicates. Each new epoch starts with a fresh streak.
 										safety.escalatedForCurrentStreak = false;
 										this.#safety.set(sessionOriginKey, safety);
-										if (firstAttemptObservationRecorded) recordFirstAttemptBindFailure();
+										if (recordFirstAttemptObservation) recordFirstAttemptBindFailure();
 										continue;
 									}
 								}
@@ -2722,6 +2740,8 @@ export class MonitorPropagator {
 					this.#database.transaction((tx) => {
 						for (const row of leased) {
 							if (recovered.has(row.event_id)) continue;
+							const bindAttempt = dispatchPhase === "bind" ? bindAttemptCounts?.get(row.event_id) : undefined;
+							const attempt = bindAttempt ?? row.dispatch_attempts + 1;
 							const failed = this.#database.monitors.eventFencedFail(
 								tx,
 								row.event_id,
@@ -2738,7 +2758,10 @@ export class MonitorPropagator {
 									...(Object.keys(cliDiagnostic).length === 0 ? { operation_args: dispatchOperationArgs } : {}),
 									sessionId: boundSessionId ?? null,
 									origin: sessionOriginKey,
-									attempt: row.dispatch_attempts + 1,
+									attempt,
+									...(bindAttempt !== undefined && bindAttempt !== row.dispatch_attempts + 1
+										? { dispatch_attempt: row.dispatch_attempts + 1 }
+										: {}),
 								})}`,
 								now(),
 								false,
@@ -2758,7 +2781,7 @@ export class MonitorPropagator {
 					if (
 						transitionedFailure &&
 						code === "session_bind_failed" &&
-						claimed.some((row) => row.stage === "admitted") &&
+						claimed.some((row) => bindAttemptCounts?.get(row.event_id) === 1) &&
 						!firstAttemptBindFailureRecorded
 					)
 						recordFirstAttemptBindFailure();

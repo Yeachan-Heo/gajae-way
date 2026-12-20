@@ -109,7 +109,17 @@ export interface MonitorFirstAttemptBindSummary {
 	readonly coverageStart: string | null;
 }
 
-function monitorFailureMetadata(detail: string): Record<string, unknown> | undefined {
+const MONITOR_FAILURE_DETAIL_LIMIT = 500;
+const MONITOR_FAILURE_CLASSIFICATION_KEYS = ["phase", "attempt", "operation", "cliSubcommand"] as const;
+const MONITOR_FAILURE_CLASSIFICATION_KEY_SET = new Set<string>(MONITOR_FAILURE_CLASSIFICATION_KEYS);
+
+interface MonitorFailureMetadataRange {
+	readonly start: number;
+	readonly end: number;
+	readonly record: Record<string, unknown>;
+}
+
+function monitorFailureMetadataRange(detail: string): MonitorFailureMetadataRange | undefined {
 	const end = detail.lastIndexOf("}");
 	if (end < 2) return undefined;
 	let start = detail.lastIndexOf("{", end);
@@ -118,7 +128,7 @@ function monitorFailureMetadata(detail: string): Record<string, unknown> | undef
 			const parsed = JSON.parse(detail.slice(start, end + 1));
 			if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
 				const record = parsed as Record<string, unknown>;
-				if (typeof record.phase === "string" && typeof record.attempt === "number") return record;
+				if (typeof record.phase === "string" && typeof record.attempt === "number") return { start, end, record };
 			}
 		} catch {
 			// Truncated or non-JSON detail: keep scanning for the trailing metadata object.
@@ -127,6 +137,67 @@ function monitorFailureMetadata(detail: string): Record<string, unknown> | undef
 		start = detail.lastIndexOf("{", start - 1);
 	}
 	return undefined;
+}
+
+function monitorFailureMetadata(detail: string): Record<string, unknown> | undefined {
+	return monitorFailureMetadataRange(detail)?.record;
+}
+
+function fitMonitorFailureMetadata(record: Record<string, unknown>, limit: number): string {
+	const copy: Record<string, unknown> = { ...record };
+	let json = JSON.stringify(copy);
+	if (json.length <= limit) return json;
+	const trimStrings = (eligible: (key: string) => boolean) => {
+		for (;;) {
+			if (json.length <= limit) return;
+			let bestKey: string | undefined;
+			let bestLength = 0;
+			for (const [key, value] of Object.entries(copy)) {
+				if (typeof value !== "string" || !eligible(key) || value.length <= bestLength) continue;
+				bestKey = key;
+				bestLength = value.length;
+			}
+			if (!bestKey || bestLength === 0) return;
+			const nextLength = Math.max(0, bestLength - Math.max(json.length - limit, 1));
+			copy[bestKey] = (copy[bestKey] as string).slice(0, nextLength);
+			json = JSON.stringify(copy);
+		}
+	};
+	// Keep the classification fields intact and trim non-classification text first.
+	trimStrings((key) => !MONITOR_FAILURE_CLASSIFICATION_KEY_SET.has(key));
+	if (json.length > limit) {
+		for (const key of Object.keys(copy)) if (!MONITOR_FAILURE_CLASSIFICATION_KEY_SET.has(key)) delete copy[key];
+		json = JSON.stringify(copy);
+	}
+	trimStrings((key) => MONITOR_FAILURE_CLASSIFICATION_KEY_SET.has(key));
+	if (json.length > limit) {
+		const minimal: Record<string, unknown> = {};
+		for (const key of MONITOR_FAILURE_CLASSIFICATION_KEYS) {
+			if (!(key in record)) continue;
+			const value = record[key];
+			if (key === "attempt" && typeof value === "number") minimal[key] = value;
+			else if (typeof value === "string") {
+				const overhead = JSON.stringify({ ...minimal, [key]: "" }).length;
+				minimal[key] = value.slice(0, Math.max(0, limit - overhead));
+			}
+		}
+		json = JSON.stringify(minimal);
+	}
+	return json.length <= limit ? json : json.slice(0, limit);
+}
+
+/** Preserve complete classification metadata when the 500-char detail cap trims a long prefix. */
+function truncateMonitorFailureDetail(detail: string): string {
+	if (detail.length <= MONITOR_FAILURE_DETAIL_LIMIT) return detail;
+	const range = monitorFailureMetadataRange(detail);
+	if (!range) return detail.slice(0, MONITOR_FAILURE_DETAIL_LIMIT);
+	let metadata = detail.slice(range.start, range.end + 1);
+	if (metadata.length > MONITOR_FAILURE_DETAIL_LIMIT)
+		metadata = fitMonitorFailureMetadata(range.record, MONITOR_FAILURE_DETAIL_LIMIT);
+	const prefix = detail.slice(0, range.start).trimEnd();
+	if (!prefix) return metadata;
+	const maxPrefix = MONITOR_FAILURE_DETAIL_LIMIT - metadata.length - 1;
+	return maxPrefix <= 0 ? metadata : `${prefix.slice(0, maxPrefix)} ${metadata}`;
 }
 
 function sortedCounts(counts: Record<string, number>): Record<string, number> {
@@ -1001,7 +1072,11 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		return true;
 	}
 
-	/** Record a first-attempt bind failure recovered by an inline retry without failing the event. */
+	/**
+	 * Record a first-attempt bind failure recovered by an inline retry without failing the event.
+	 * Returns true only when durable observation evidence is confirmed under the same
+	 * timestamp used for the lease fence, or an existing observation already exists.
+	 */
 	eventFencedFirstAttemptBindObservation(
 		tx: WriteTx,
 		eventId: string,
@@ -1012,7 +1087,7 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 	): boolean {
 		this.#core.assertNotQuarantined("monitor", eventId);
 		const observedAt = new Date(now).toISOString();
-		return (
+		const inserted =
 			this.#db
 				.prepare(
 					`INSERT OR IGNORE INTO monitor_first_attempt_bind_observations (event_id, observed_at, operation, cli_subcommand)
@@ -1032,7 +1107,12 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = ? AND l.lease_id = ? AND l.ex
 					eventId,
 					leaseId,
 					observedAt,
-				).changes > 0
+				).changes > 0;
+		if (inserted) return true;
+		return Boolean(
+			this.#db
+				.prepare("SELECT 1 FROM monitor_first_attempt_bind_observations WHERE event_id = ?")
+				.getWithWrite(tx, eventId),
 		);
 	}
 
@@ -1293,6 +1373,16 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			.prepare("UPDATE monitor_events SET dispatch_attempts = dispatch_attempts + 1, updated_at = ? WHERE event_id = ?")
 			.run(tx, new Date().toISOString(), eventId);
 		return this.eventDispatchAttempts(eventId);
+	}
+
+	/** Durable physical-bind attempt count, independent of the retry-budget counter. */
+	eventRecordBindAttempt(eventId: string): number {
+		const key = `monitor_bind_attempts:${eventId}`;
+		const raw = this.#core.metaGet(key);
+		const parsed = raw === undefined ? 0 : Number.parseInt(raw, 10);
+		const next = Number.isSafeInteger(parsed) && parsed > 0 ? parsed + 1 : 1;
+		this.#core.metaSet(key, String(next));
+		return next;
 	}
 
 	eventDispatchAttempts(eventId: string): number {
@@ -1693,7 +1783,7 @@ ORDER BY monitor_failures.rowid DESC LIMIT ?`,
 				tx,
 				eventId,
 				code,
-				detail.slice(0, 500),
+				truncateMonitorFailureDetail(detail),
 				failedAt,
 				protocolFailure?.reason ?? null,
 				protocolFailure?.responseByteLength ?? null,
@@ -1850,6 +1940,7 @@ ORDER BY monitor_failures.rowid DESC LIMIT ?`,
 			// A pointer outliving its event can never be recovered or matched again.
 			this.#core.metaDelete(`monitor_authoring_turn:${event_id}`);
 			this.#core.metaDelete(`monitor_operator_retry:${event_id}`);
+			this.#core.metaDelete(`monitor_bind_attempts:${event_id}`);
 		}
 		const slots = this.#db
 			.prepare(
