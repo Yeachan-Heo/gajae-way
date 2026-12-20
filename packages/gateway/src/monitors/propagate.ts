@@ -4346,6 +4346,12 @@ export class MonitorPropagator {
 				// settles immediately for silence or report-only delivery.
 				const storedOutput = this.#database.monitors.authoredOutput(eventId);
 				if (storedOutput === undefined) return false;
+				// The stored output is authoritative and immutable, so this event no
+				// longer needs its authoring-turn pointer for recovery. Retire only this
+				// event's captured pointer; unfinished batch siblings keep theirs (and
+				// any shared busy-refusal proof) until they recover.
+				const savedPointer = this.#database.core.metaGet(authoringTurnKey(eventId));
+				if (savedPointer !== undefined) this.#forgetAuthoringTurn(tx, [eventId], savedPointer);
 				if (!this.#database.memory.coversEvent(eventId)) {
 					this.#database.memory.createIntent(tx, {
 						id: intentId,
