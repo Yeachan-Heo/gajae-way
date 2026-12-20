@@ -1250,7 +1250,7 @@ function cycleResult(overrides: Partial<OpsCycleResult> = {}): OpsCycleResult {
 	return {
 		phase: "idle",
 		gates: [],
-		gateDurations: [],
+		gateObservations: [],
 		generatedAt: "2026-08-26T00:00:00.000Z",
 		instanceId: "inst-1",
 		memoryClosing: false,
@@ -1318,38 +1318,42 @@ describe("cycle rendering", () => {
 		).join("\n");
 		expect(lines).toContain("gates: stale_session_identity, memory_closure_blocked");
 	});
-	test("active gates render first-seen timestamp and elapsed duration", () => {
+	test("active gates render sampled observed-since age, never continuous degraded duration", () => {
 		const lines = renderCycle(
 			cycleResult({
 				phase: "degraded",
 				gates: ["memory_closure_blocked"],
-				gateDurations: [
+				gateObservations: [
 					{
 						gate: "memory_closure_blocked",
-						since: "2026-08-25T23:00:00.000Z",
-						durationMs: 3_600_000,
+						observedSince: "2026-08-25T23:00:00.000Z",
+						sampledAgeMs: 3_600_000,
+						basis: "sampled",
 					},
 				],
 			}),
 		);
-		expect(lines).toContain("gate memory_closure_blocked: since 2026-08-25T23:00:00.000Z durationMs=3600000");
-	});
-	test("active gates render when an older gateway omits gateDurations", () => {
-		const { gateDurations, ...older } = cycleResult({ phase: "degraded", gates: ["memory_closure_blocked"] });
-		expect(gateDurations).toEqual([]);
-		const lines = renderCycle(older);
-		expect(lines).toContain("gates: memory_closure_blocked");
+		expect(lines).toContain(
+			"gate memory_closure_blocked: observedSince 2026-08-25T23:00:00.000Z sampledAgeMs=3600000 (sampled age, not continuous degraded duration)",
+		);
 		expect(lines.join("\n")).not.toContain("durationMs=");
 	});
-	test("gate duration persistence failures render as a bounded diagnostic", () => {
+	test("active gates render when an older gateway omits gateObservations", () => {
+		const { gateObservations, ...older } = cycleResult({ phase: "degraded", gates: ["memory_closure_blocked"] });
+		expect(gateObservations).toEqual([]);
+		const lines = renderCycle(older);
+		expect(lines).toContain("gates: memory_closure_blocked");
+		expect(lines.join("\n")).not.toContain("sampledAgeMs=");
+	});
+	test("gate observation persistence failures render as a bounded diagnostic", () => {
 		const lines = renderCycle(
 			cycleResult({
 				phase: "degraded",
 				gates: ["memory_closure_blocked"],
-				gateDurationPersistenceError: "SQLITE_FULL: database or disk is full",
+				gateObservationPersistenceError: "SQLITE_FULL: database or disk is full",
 			}),
 		);
-		expect(lines).toContain("gate duration persistence error: SQLITE_FULL: database or disk is full");
+		expect(lines).toContain("gate observation persistence error: SQLITE_FULL: database or disk is full");
 	});
 	test("memory git index lock renders its path and age", () => {
 		const path = "/memory/.git/index.lock";

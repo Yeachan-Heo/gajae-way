@@ -1666,13 +1666,28 @@ export interface OpsHoldsResult {
 	readonly nextOffset?: number;
 }
 
-/** How long one currently-active fail-closed gate has stayed degraded. */
-export interface CycleGateDuration {
+/**
+ * Sampled observation of one currently-active fail-closed gate. Gates are
+ * evaluated only at cycle snapshot instants (periodic reconcile sweeps and
+ * on-demand ops.cycle reads), so a gate may clear and reactivate between
+ * observations without being recorded. This record reports the age of the
+ * sampled observed-active run, never a proven continuous degraded duration.
+ */
+export interface CycleGateObservation {
 	readonly gate: CycleGateReason;
-	/** ISO-8601 timestamp when the gate was first observed degraded (persisted across restarts). */
-	readonly since: string;
-	/** Elapsed milliseconds from `since` to `generatedAt`; 0 when first observed in this snapshot. */
-	readonly durationMs: number;
+	/**
+	 * ISO-8601 timestamp of the earliest sample in the current observed-active
+	 * run (persisted across restarts within the observation-gap bound).
+	 */
+	readonly observedSince: string;
+	/**
+	 * Elapsed milliseconds from `observedSince` to `generatedAt`. This is the
+	 * age of the sampled run, not a continuous duration of degradation; 0 when
+	 * first observed in this snapshot.
+	 */
+	readonly sampledAgeMs: number;
+	/** Always "sampled": gate continuity between observations is unproven. */
+	readonly basis: "sampled";
 }
 
 export interface OpsCycleResult {
@@ -1684,16 +1699,18 @@ export interface OpsCycleResult {
 	 */
 	readonly gates: readonly CycleGateReason[];
 	/**
-	 * First-observed timestamp and elapsed duration for each active gate, in
-	 * the same order as `gates`. Omitted by gateways that predate this
-	 * diagnostic, so consumers must handle an absent field.
+	 * Sampled first-observed age for each active gate, in the same order as
+	 * `gates`. Reports the observed-active span only; an unobserved clear and
+	 * reactivation between samples is not observable and is never asserted away.
+	 * Omitted by gateways that predate this diagnostic, so consumers must handle
+	 * an absent field.
 	 */
-	readonly gateDurations?: readonly CycleGateDuration[];
+	readonly gateObservations?: readonly CycleGateObservation[];
 	/**
-	 * Bounded diagnostic when persisting `gateDurations` timestamps failed; the
+	 * Bounded diagnostic when persisting `gateObservations` timestamps failed; the
 	 * computed cycle result is still returned. Absent on healthy writes.
 	 */
-	readonly gateDurationPersistenceError?: string;
+	readonly gateObservationPersistenceError?: string;
 	readonly generatedAt: string;
 	/** Gateway instance id that produced this snapshot (provenance). */
 	readonly instanceId: string;

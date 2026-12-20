@@ -767,7 +767,7 @@ describe("runtime cycle projection", () => {
 			await rm(directory, { recursive: true, force: true });
 		}
 	});
-	test("gateDurations calculate elapsed time from injected gateSince and ignore corrupt values", () => {
+	test("gateObservations report sampled age from injected gateSince and ignore corrupt values", () => {
 		const result = projectRuntimeCycle(
 			sources({
 				memoryIntents: new Map([["quarantined", 1]]),
@@ -776,11 +776,12 @@ describe("runtime cycle projection", () => {
 			generatedAt,
 		);
 		expect(result.gates).toEqual(["memory_closure_blocked"]);
-		expect(result.gateDurations).toEqual([
+		expect(result.gateObservations).toEqual([
 			{
 				gate: "memory_closure_blocked",
-				since: "2026-08-25T23:59:30.000Z",
-				durationMs: 30_000,
+				observedSince: "2026-08-25T23:59:30.000Z",
+				sampledAgeMs: 30_000,
+				basis: "sampled",
 			},
 		]);
 		const corrupt = projectRuntimeCycle(
@@ -790,10 +791,12 @@ describe("runtime cycle projection", () => {
 			}),
 			generatedAt,
 		);
-		expect(corrupt.gateDurations).toEqual([{ gate: "memory_closure_blocked", since: generatedAt, durationMs: 0 }]);
+		expect(corrupt.gateObservations).toEqual([
+			{ gate: "memory_closure_blocked", observedSince: generatedAt, sampledAgeMs: 0, basis: "sampled" },
+		]);
 	});
 
-	test("gateDurations persist first-seen time and accumulate across projector restarts", async () => {
+	test("gateObservations persist first-seen sample and accumulate across projector restarts", async () => {
 		const directory = await mkdtemp(join(tmpdir(), "gajaeway-cycle-gate-duration-"));
 		const database = await Store.open(join(directory, "gateway.db"));
 		try {
@@ -802,7 +805,9 @@ describe("runtime cycle projection", () => {
 			const initial = first.project(t0);
 			expect(initial.phase).toBe("degraded");
 			expect(initial.gates).toEqual(["broker_respawn_churn"]);
-			expect(initial.gateDurations).toEqual([{ gate: "broker_respawn_churn", since: t0.toISOString(), durationMs: 0 }]);
+			expect(initial.gateObservations).toEqual([
+				{ gate: "broker_respawn_churn", observedSince: t0.toISOString(), sampledAgeMs: 0, basis: "sampled" },
+			]);
 			expect(
 				JSON.parse(database.core.metaGet(`${CYCLE_GATE_SINCE_META_PREFIX}broker_respawn_churn`) ?? "null"),
 			).toEqual({
@@ -811,18 +816,18 @@ describe("runtime cycle projection", () => {
 			});
 
 			const t1 = new Date(t0.getTime() + 90_000);
-			expect(first.project(t1).gateDurations).toEqual([
-				{ gate: "broker_respawn_churn", since: t0.toISOString(), durationMs: 90_000 },
+			expect(first.project(t1).gateObservations).toEqual([
+				{ gate: "broker_respawn_churn", observedSince: t0.toISOString(), sampledAgeMs: 90_000, basis: "sampled" },
 			]);
 
-			// A restarted gateway carries the episode across a short observation gap.
+			// A restarted gateway carries the sampled run across a short observation gap.
 			const restarted = new RuntimeCycleProjector(database, { queueDepth: 0 }, { brokerRespawnChurn: () => true });
 			const t2 = new Date(t1.getTime() + 90_000);
 			const afterRestart = restarted.project(t2);
 			expect(afterRestart.phase).toBe("degraded");
 			expect(afterRestart.gates).toEqual(["broker_respawn_churn"]);
-			expect(afterRestart.gateDurations).toEqual([
-				{ gate: "broker_respawn_churn", since: t0.toISOString(), durationMs: 180_000 },
+			expect(afterRestart.gateObservations).toEqual([
+				{ gate: "broker_respawn_churn", observedSince: t0.toISOString(), sampledAgeMs: 180_000, basis: "sampled" },
 			]);
 		} finally {
 			database.close();
@@ -830,15 +835,15 @@ describe("runtime cycle projection", () => {
 		}
 	});
 
-	test("gateDurations track clear and reactivation without an intervening ops.cycle request", async () => {
+	test("gateObservations track observed clear and reactivation without an intervening ops.cycle request", async () => {
 		const directory = await mkdtemp(join(tmpdir(), "gajaeway-cycle-gate-observer-"));
 		const database = await Store.open(join(directory, "gateway.db"));
 		try {
 			let churn = true;
 			const projector = new RuntimeCycleProjector(database, { queueDepth: 0 }, { brokerRespawnChurn: () => churn });
 			const t0 = new Date("2026-12-19T10:00:00.000Z");
-			expect(projector.project(t0).gateDurations).toEqual([
-				{ gate: "broker_respawn_churn", since: t0.toISOString(), durationMs: 0 },
+			expect(projector.project(t0).gateObservations).toEqual([
+				{ gate: "broker_respawn_churn", observedSince: t0.toISOString(), sampledAgeMs: 0, basis: "sampled" },
 			]);
 			const key = `${CYCLE_GATE_SINCE_META_PREFIX}broker_respawn_churn`;
 
@@ -848,13 +853,13 @@ describe("runtime cycle projection", () => {
 			expect(projector.observeGateEpisodes(t1)).toBeUndefined();
 			expect(database.core.metaGet(key)).toBeUndefined();
 
-			// Reactivation is recorded as a fresh episode before the next request.
+			// Reactivation is recorded as a fresh sampled run before the next request.
 			churn = true;
 			const t2 = new Date(t0.getTime() + 120_000);
 			expect(projector.observeGateEpisodes(t2)).toBeUndefined();
 			const t3 = new Date(t0.getTime() + 150_000);
-			expect(projector.project(t3).gateDurations).toEqual([
-				{ gate: "broker_respawn_churn", since: t2.toISOString(), durationMs: 30_000 },
+			expect(projector.project(t3).gateObservations).toEqual([
+				{ gate: "broker_respawn_churn", observedSince: t2.toISOString(), sampledAgeMs: 30_000, basis: "sampled" },
 			]);
 		} finally {
 			database.close();
@@ -862,16 +867,51 @@ describe("runtime cycle projection", () => {
 		}
 	});
 
-	test("gateDurations restart an episode when the observation gap leaves continuity unproven", async () => {
+	test("gateObservations keep sampled-age semantics across an unobserved clear and reactivation", async () => {
+		const directory = await mkdtemp(join(tmpdir(), "gajaeway-cycle-gate-unobserved-"));
+		const database = await Store.open(join(directory, "gateway.db"));
+		try {
+			let churn = true;
+			const projector = new RuntimeCycleProjector(database, { queueDepth: 0 }, { brokerRespawnChurn: () => churn });
+			const t0 = new Date("2026-12-19T10:00:00.000Z");
+			expect(projector.project(t0).gateObservations).toEqual([
+				{ gate: "broker_respawn_churn", observedSince: t0.toISOString(), sampledAgeMs: 0, basis: "sampled" },
+			]);
+
+			// The gate clears and reactivates between samples (e.g. old events expire
+			// and new churn arrives before the next 60s reconcile tick). The projector
+			// cannot observe that transition, so it must not present the reused
+			// timestamp as continuous degraded time.
+			churn = false;
+			churn = true;
+			const t1 = new Date(t0.getTime() + 30_000);
+			const observed = projector.project(t1).gateObservations;
+			expect(observed).toEqual([
+				{
+					gate: "broker_respawn_churn",
+					observedSince: t0.toISOString(),
+					sampledAgeMs: 30_000,
+					basis: "sampled",
+				},
+			]);
+			expect(observed?.[0]).not.toHaveProperty("durationMs");
+			expect(observed?.[0]).not.toHaveProperty("since");
+		} finally {
+			database.close();
+			await rm(directory, { recursive: true, force: true });
+		}
+	});
+
+	test("gateObservations restart a sampled run when the observation gap leaves continuity unproven", async () => {
 		const directory = await mkdtemp(join(tmpdir(), "gajaeway-cycle-gate-gap-"));
 		const database = await Store.open(join(directory, "gateway.db"));
 		try {
 			const projector = new RuntimeCycleProjector(database, { queueDepth: 0 }, { brokerRespawnChurn: () => true });
 			const t0 = new Date("2026-12-19T10:00:00.000Z");
-			expect(projector.project(t0).gateDurations?.[0]?.since).toBe(t0.toISOString());
+			expect(projector.project(t0).gateObservations?.[0]?.observedSince).toBe(t0.toISOString());
 			const t1 = new Date(t0.getTime() + 10 * 60_000);
-			expect(projector.project(t1).gateDurations).toEqual([
-				{ gate: "broker_respawn_churn", since: t1.toISOString(), durationMs: 0 },
+			expect(projector.project(t1).gateObservations).toEqual([
+				{ gate: "broker_respawn_churn", observedSince: t1.toISOString(), sampledAgeMs: 0, basis: "sampled" },
 			]);
 		} finally {
 			database.close();
@@ -879,7 +919,7 @@ describe("runtime cycle projection", () => {
 		}
 	});
 
-	test("gateDurations persistence failure does not abort the computed cycle result", async () => {
+	test("gateObservation persistence failure does not abort the computed cycle result", async () => {
 		const directory = await mkdtemp(join(tmpdir(), "gajaeway-cycle-gate-write-failure-"));
 		const database = await Store.open(join(directory, "gateway.db"));
 		const originalMetaSet = database.core.metaSet;
@@ -892,9 +932,11 @@ describe("runtime cycle projection", () => {
 			const result = projector.project(t0);
 			expect(result.phase).toBe("degraded");
 			expect(result.gates).toEqual(["broker_respawn_churn"]);
-			expect(result.gateDurations).toEqual([{ gate: "broker_respawn_churn", since: t0.toISOString(), durationMs: 0 }]);
-			expect(result.gateDurationPersistenceError).toContain("SQLITE_FULL");
-			expect(result.gateDurationPersistenceError).not.toContain("/var/lib/gateway");
+			expect(result.gateObservations).toEqual([
+				{ gate: "broker_respawn_churn", observedSince: t0.toISOString(), sampledAgeMs: 0, basis: "sampled" },
+			]);
+			expect(result.gateObservationPersistenceError).toContain("SQLITE_FULL");
+			expect(result.gateObservationPersistenceError).not.toContain("/var/lib/gateway");
 		} finally {
 			database.core.metaSet = originalMetaSet;
 			database.close();
@@ -902,7 +944,7 @@ describe("runtime cycle projection", () => {
 		}
 	});
 
-	test("gateDurations clear stored entries when the gate clears and reset on re-degrade", async () => {
+	test("gateObservations clear stored entries when a sample finds the gate clear and reset on re-degrade", async () => {
 		const directory = await mkdtemp(join(tmpdir(), "gajaeway-cycle-gate-clear-"));
 		const database = await Store.open(join(directory, "gateway.db"));
 		try {
@@ -911,13 +953,13 @@ describe("runtime cycle projection", () => {
 			const t0 = new Date("2026-12-19T10:00:00.000Z");
 			expect(projector.project(t0).gates).toEqual(["broker_respawn_churn"]);
 			const t1 = new Date(t0.getTime() + 60_000);
-			expect(projector.project(t1).gateDurations?.[0]?.durationMs).toBe(60_000);
+			expect(projector.project(t1).gateObservations?.[0]?.sampledAgeMs).toBe(60_000);
 
 			churn = false;
 			const cleared = projector.project(new Date(t0.getTime() + 120_000));
 			expect(cleared.phase).toBe("idle");
 			expect(cleared.gates).toEqual([]);
-			expect(cleared.gateDurations).toEqual([]);
+			expect(cleared.gateObservations).toEqual([]);
 			expect(database.core.metaGet(`${CYCLE_GATE_SINCE_META_PREFIX}broker_respawn_churn`)).toBeUndefined();
 			expect(
 				database.core.metaKeysInRange(CYCLE_GATE_SINCE_META_PREFIX, `${CYCLE_GATE_SINCE_META_PREFIX}\uffff`),
@@ -925,8 +967,8 @@ describe("runtime cycle projection", () => {
 
 			churn = true;
 			const t2 = new Date(t0.getTime() + 180_000);
-			expect(projector.project(t2).gateDurations).toEqual([
-				{ gate: "broker_respawn_churn", since: t2.toISOString(), durationMs: 0 },
+			expect(projector.project(t2).gateObservations).toEqual([
+				{ gate: "broker_respawn_churn", observedSince: t2.toISOString(), sampledAgeMs: 0, basis: "sampled" },
 			]);
 		} finally {
 			database.close();
@@ -934,7 +976,7 @@ describe("runtime cycle projection", () => {
 		}
 	});
 
-	test("gateDurations reset corrupt or future stored timestamps and prune orphan entries", async () => {
+	test("gateObservations reset corrupt or future stored timestamps and prune orphan entries", async () => {
 		const directory = await mkdtemp(join(tmpdir(), "gajaeway-cycle-gate-corrupt-"));
 		const database = await Store.open(join(directory, "gateway.db"));
 		try {
@@ -947,7 +989,9 @@ describe("runtime cycle projection", () => {
 
 			const corrupt = projector.project(t0);
 			expect(corrupt.gates).toEqual(["broker_respawn_churn"]);
-			expect(corrupt.gateDurations).toEqual([{ gate: "broker_respawn_churn", since: t0.toISOString(), durationMs: 0 }]);
+			expect(corrupt.gateObservations).toEqual([
+				{ gate: "broker_respawn_churn", observedSince: t0.toISOString(), sampledAgeMs: 0, basis: "sampled" },
+			]);
 			expect(JSON.parse(database.core.metaGet(key) ?? "null")).toEqual({
 				since: t0.toISOString(),
 				observedAt: t0.toISOString(),
@@ -959,7 +1003,9 @@ describe("runtime cycle projection", () => {
 			const futureIso = new Date(t0.getTime() + 3_600_000).toISOString();
 			database.core.metaSet(key, JSON.stringify({ since: futureIso, observedAt: futureIso }));
 			const future = projector.project(t1);
-			expect(future.gateDurations).toEqual([{ gate: "broker_respawn_churn", since: t1.toISOString(), durationMs: 0 }]);
+			expect(future.gateObservations).toEqual([
+				{ gate: "broker_respawn_churn", observedSince: t1.toISOString(), sampledAgeMs: 0, basis: "sampled" },
+			]);
 			expect(JSON.parse(database.core.metaGet(key) ?? "null")).toEqual({
 				since: t1.toISOString(),
 				observedAt: t1.toISOString(),
@@ -967,8 +1013,8 @@ describe("runtime cycle projection", () => {
 
 			database.core.metaDelete(key);
 			const t2 = new Date(t0.getTime() + 120_000);
-			expect(projector.project(t2).gateDurations).toEqual([
-				{ gate: "broker_respawn_churn", since: t2.toISOString(), durationMs: 0 },
+			expect(projector.project(t2).gateObservations).toEqual([
+				{ gate: "broker_respawn_churn", observedSince: t2.toISOString(), sampledAgeMs: 0, basis: "sampled" },
 			]);
 		} finally {
 			database.close();
