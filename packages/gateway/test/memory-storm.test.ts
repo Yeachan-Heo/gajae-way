@@ -295,3 +295,42 @@ test("issue #1013: redrive with commit evidence does not rematerialize a rotated
 	const commits = await memoryGit(root, ["log", "--format=%H", "--grep", `Gajaeway-Mutation-Id: ${id}`]);
 	expect(commits.split("\n").filter(Boolean)).toHaveLength(1);
 });
+
+test("issue #1013: ignored untracked capture is quarantined instead of an empty trailer commit", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-memory-ignored-capture-"));
+	const root = await initializeMemory(home);
+	const db = await Store.open(join(home, "gateway.db"));
+	database = db;
+	const id = "ignored-capture";
+	const payload = { originRefJson: "{}", userText: "ignored capture content", replyText: "ignored reply" };
+	const capture = await appendDaily(root, payload.originRefJson, payload.userText, payload.replyText, id);
+	await writeFile(join(root, ".gitignore"), `${capture.split("/")[0]}/\n`);
+	await memoryGit(root, ["add", "--all", "."]);
+	await new CorpusWriter(root).commit("other writer commits regenerated map");
+	expect(await memoryGit(root, ["ls-files"])).not.toContain(capture);
+	expect(await readFile(join(root, capture), "utf8")).toContain(`- intent-id: ${id}`);
+	db.transaction((tx) => {
+		db.memory.createIntent(tx, {
+			id,
+			kind: "daily_capture",
+			payloadJson: JSON.stringify(payload),
+		});
+		db.memory.update(tx, id, "written");
+	});
+	const before = await memoryGit(root, ["rev-parse", "HEAD"]);
+	const warning = spyOn(console, "warn").mockImplementation(() => {});
+	try {
+		const queue = new MemoryClosureQueue(db, home);
+		await queue.initialize();
+		expect(db.memory.get(id)).toMatchObject({ state: "quarantined" });
+		expect(db.memory.get(id)?.quarantine_reason).toContain("content not found");
+		expect(db.memory.get(id)?.quarantine_reason).toContain(`reference=${capture}`);
+		expect(await queue.redriveQuarantined()).toBe(0);
+		expect(db.memory.get(id)).toMatchObject({ state: "quarantined" });
+	} finally {
+		warning.mockRestore();
+	}
+	expect(await memoryGit(root, ["rev-parse", "HEAD"])).toBe(before);
+	const commits = await memoryGit(root, ["log", "--format=%H", "--grep", `Gajaeway-Mutation-Id: ${id}`]);
+	expect(commits.trim()).toBe("");
+});

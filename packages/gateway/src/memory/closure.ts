@@ -226,9 +226,10 @@ export class MemoryClosureQueue {
 			let intentCommit = await writer.commit("Memory mutation", trailer);
 
 			// Nothing staged means another writer committed our entry without this
-			// intent's mutation trailer. Verify the entry exists, then record the
-			// trailer in an empty commit so crash recovery has durable evidence.
-			if (!intentCommit && (await this.#hasIntentContent(root, intent.id)))
+			// intent's mutation trailer. Verify the entry is in HEAD, not only in
+			// the working tree (an untracked ignored capture is not in Git history),
+			// then record the trailer in an empty commit so crash recovery has durable evidence.
+			if (!intentCommit && (await this.#hasCommittedIntentContent(root, intent.id)))
 				intentCommit = await writer.commit("Memory mutation", trailer, { allowEmpty: true });
 			if (!intentCommit) {
 				const reference = await this.#contentReference(root, intent);
@@ -344,6 +345,23 @@ export class MemoryClosureQueue {
 			}
 		}
 		return false;
+	}
+
+	async #hasCommittedIntentContent(root: string, id: string): Promise<boolean> {
+		const marker = `- intent-id: ${id}`;
+		try {
+			await memoryGit(root, ["grep", "-q", "-F", "-e", marker, "HEAD", "--", "*.md"]);
+			return true;
+		} catch (error) {
+			if (!(error instanceof Error)) throw error;
+			// An empty repository has no HEAD; git grep also exits 1 with no output
+			// when HEAD exists but carries no such entry.
+			if (error.message.includes("does not have any commits")) return false;
+			if (error.message.includes("unable to resolve revision: HEAD")) return false;
+			if (error.message.includes("memory git grep failed (exit 1,") && error.message.endsWith(": (no output)"))
+				return false;
+			throw error;
+		}
 	}
 
 	#parse(intent: Intent): DailyCaptureMutation {
