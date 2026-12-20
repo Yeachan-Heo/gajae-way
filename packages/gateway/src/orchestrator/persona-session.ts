@@ -4073,6 +4073,7 @@ class OriginActor {
 					opRef: turn.opRef,
 					epoch: turn.epoch,
 					notBeforeMs,
+					notAfterMs: report.status.terminalAt,
 				});
 				if (recovered !== undefined) return { text: recovered, report };
 			}
@@ -6979,22 +6980,34 @@ class OriginActor {
 	/**
 	 * Reads the turn's last spoken assistant row when its operation-owned result is
 	 * no longer recoverable. Transcript rows are not operation receipts, so this is
-	 * only the last resort before posting a placeholder notice.
+	 * only the last resort before posting a placeholder notice. The row must fall
+	 * inside this turn's startedAt..terminalAt interval: a settled turn can share its
+	 * session with a later turn, and that turn's answer must never be attributed to
+	 * this one.
 	 */
 	async #recoverTerminalTextFromTranscript(input: {
 		readonly sessionId: string;
 		readonly opRef: string;
 		readonly epoch: number;
 		readonly notBeforeMs: number | undefined;
+		readonly notAfterMs: number | undefined;
 		readonly relay?: TailHandle;
 	}): Promise<string | undefined> {
 		const port = this.#manager.port;
-		if (!port.fetchAssistantSince || input.notBeforeMs === undefined) return undefined;
+		if (
+			!port.fetchAssistantSince ||
+			input.notBeforeMs === undefined ||
+			typeof input.notAfterMs !== "number" ||
+			!Number.isFinite(input.notAfterMs) ||
+			input.notAfterMs <= 0
+		)
+			return undefined;
 		try {
 			const found = await port.fetchAssistantSince({
 				sessionId: input.sessionId,
 				repo: this.#manager.repo,
 				notBeforeMs: input.notBeforeMs,
+				notAfterMs: input.notAfterMs,
 				preferSpoken: true,
 				...(input.relay ? { relay: input.relay } : {}),
 			});
@@ -7829,6 +7842,7 @@ class OriginActor {
 							opRef: bound.turn.opRef,
 							epoch: bound.epoch,
 							notBeforeMs,
+							notAfterMs: report.status.terminalAt,
 							relay: this.#liveRelay(bound).relay,
 						});
 						if (!this.#stillTracked(bound) || this.#quarantinedTurn(bound.turn.opRef)) return;

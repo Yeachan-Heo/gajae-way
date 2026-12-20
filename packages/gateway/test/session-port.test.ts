@@ -2063,7 +2063,7 @@ test("fetchAssistantSince follows transcript continuation pages and returns the 
 	}
 });
 
-test("fetchAssistantSince with preferSpoken skips a trailing silent row for the last spoken answer", async () => {
+test("fetchAssistantSince with preferSpoken skips a trailing silent row and honors the turn's upper bound", async () => {
 	const home = await mkdtemp(join(tmpdir(), "gajaeway-session-port-spoken-"));
 	const database = await Store.open(join(home, "gateway.db"));
 	const authority = initializeTestBrokerAuthority(database, join(home, "agent"));
@@ -2109,6 +2109,13 @@ test("fetchAssistantSince with preferSpoken skips a trailing silent row for the 
 		// Only silent rows since the floor: the silent row is still reported, never an older turn's answer.
 		items = [row(-60_000, "before the turn"), row(1_000, "[SILENT]")];
 		expect((await port.fetchAssistantSince({ ...target, preferSpoken: true }))?.text).toBe("[SILENT]");
+		// A later turn's answer after terminalAt must not be attributed to this turn.
+		items = [row(1_000, "the real answer"), row(8_000, "a newer turn's answer")];
+		expect((await port.fetchAssistantSince({ ...target, notAfterMs: floor + 5_000, preferSpoken: true }))?.text).toBe(
+			"the real answer",
+		);
+		items = [row(8_000, "a newer turn's answer")];
+		expect(await port.fetchAssistantSince({ ...target, notAfterMs: floor + 5_000 })).toBeUndefined();
 	} finally {
 		database.close();
 		await rm(home, { recursive: true, force: true });

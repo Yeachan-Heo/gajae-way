@@ -4471,7 +4471,8 @@ test("a result the runtime proves lost ends the late watch early with the final 
 test("a lost output_pending result reads the transcript before posting the unrecoverable notice", async () => {
 	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
 	const { clock, logs, terminal, holds, first } = await caseB(port);
-	port.appendAssistant(first.sessionId, "answer recovered from transcript", Date.now(), "stop");
+	const report = await port.status({ sessionId: first.sessionId, repo: join(home, "workspace"), opRef: first.opRef });
+	port.appendAssistant(first.sessionId, "answer recovered from transcript", report.status.terminalAt!, "stop");
 	port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable", definitiveLoss: true });
 	clock.offsetMs = OLD_IDLE_REGISTRY_AGE_MS + MINUTE;
 	await manager!.tick(KEY);
@@ -4497,7 +4498,8 @@ test("a lost output_pending result still ignores a silent transcript row", async
 test("a late watch reads the transcript before posting the final lost notice", async () => {
 	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
 	const { clock, terminal, holds, first } = await settledPendingTurn(port);
-	port.appendAssistant(first.sessionId, "late answer recovered from transcript", Date.now(), "stop");
+	const report = await port.status({ sessionId: first.sessionId, repo: join(home, "workspace"), opRef: first.opRef });
+	port.appendAssistant(first.sessionId, "late answer recovered from transcript", report.status.terminalAt!, "stop");
 	for (let minute = 3; minute <= TERMINAL_TEXT_LATE_DEADLINE_MS / MINUTE + 1; minute++) {
 		clock.offsetMs = minute * MINUTE;
 		await manager!.recover();
@@ -4505,6 +4507,36 @@ test("a late watch reads the transcript before posting the final lost notice", a
 	expect(lateWatch(first.opRef)).toBeUndefined();
 	expect(terminal).toEqual(["late answer recovered from transcript"]);
 	expect(holds).toEqual([`${TERMINAL_TEXT_PENDING}:m-1`]);
+});
+
+test("a late watch does not deliver a newer turn's transcript answer as the settled turn's", async () => {
+	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	const { clock, logs, terminal, holds, first } = await settledPendingTurn(port);
+	const report = await port.status({ sessionId: first.sessionId, repo: join(home, "workspace"), opRef: first.opRef });
+	port.appendAssistant(first.sessionId, "answer for a later turn", report.status.terminalAt! + MINUTE, "stop");
+	for (let minute = 3; minute <= TERMINAL_TEXT_LATE_DEADLINE_MS / MINUTE + 1; minute++) {
+		clock.offsetMs = minute * MINUTE;
+		await manager!.recover();
+	}
+	expect(lateWatch(first.opRef)).toBeUndefined();
+	expect(terminal).toEqual([]);
+	expect(holds).toEqual([`${TERMINAL_TEXT_PENDING}:m-1`, `${TERMINAL_TEXT_LOST}:m-1`]);
+	expect(logs.some((line) => line.startsWith("terminal_text_transcript_recovered"))).toBe(false);
+});
+
+test("a definitively lost late watch rejects a newer turn's transcript answer before the deadline", async () => {
+	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	const { clock, logs, terminal, holds, first } = await settledPendingTurn(port);
+	const report = await port.status({ sessionId: first.sessionId, repo: join(home, "workspace"), opRef: first.opRef });
+	port.appendAssistant(first.sessionId, "answer for a later turn", report.status.terminalAt! + MINUTE, "stop");
+	port.pending.delete(first.opRef);
+	port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable", definitiveLoss: true });
+	clock.offsetMs += 2 * MINUTE;
+	await manager!.recover();
+	expect(lateWatch(first.opRef)).toBeUndefined();
+	expect(terminal).toEqual([]);
+	expect(holds).toEqual([`${TERMINAL_TEXT_PENDING}:m-1`, `${TERMINAL_TEXT_LOST}:m-1`]);
+	expect(logs.some((line) => line.startsWith("terminal_text_transcript_recovered"))).toBe(false);
 });
 
 test("pending and lost late-result notices localize to the conversation language", async () => {
