@@ -782,6 +782,7 @@ test("SILENT cannot close a failed interval or suppress escalation", async () =>
 	f.event("failed", 1, 3, "failed_no_retry");
 	f.event("silent", 1, 3, "authored_no_delivery", "[SILENT]");
 	f.reconcile();
+	expect(f.gaps()).toHaveLength(1);
 	expect(f.gaps()[0]?.remaining).toEqual([{ from: at(1), to: at(3) }]);
 	expect(f.store.monitors.coverage(id).claims).toHaveLength(0);
 	expect(f.store.transaction((tx) => f.store.monitors.claimCoverageEscalation(tx, id, "failed"))).toBe(true);
@@ -789,6 +790,40 @@ test("SILENT cannot close a failed interval or suppress escalation", async () =>
 	f.event("verified", 1, 3, "authored_no_delivery");
 	f.reconcile();
 	expect(new MonitorRegistry(f.store).remove(id)).toBe(true);
+});
+
+test("routine SILENT success is not a coverage failure", async () => {
+	const f = await fixture();
+	const id = f.monitor.monitorId;
+	new MonitorRegistry(f.store).update({
+		monitorId: id,
+		reportTo: { platform: "discord", kind: "channel", conversationId: "operator" },
+	});
+	f.event("silent", 1, 2, "authored_no_delivery", "[SILENT]");
+	f.event("blank", 2, 3, "authored_no_delivery", "");
+	f.reconcile();
+	expect(f.store.monitors.coverage(id)).toEqual({ pending: [], gaps: [], claims: [] });
+	const propagator = new MonitorPropagator({
+		database: f.store,
+		registry: new MonitorRegistry(f.store),
+		sessionPort: sessionPortFromScript({
+			respond: async () => {
+				throw new Error("must not replay");
+			},
+		}),
+		memory: {} as never,
+		delivery: new DeliveryService(f.store),
+		emit: () => {},
+	});
+	const claimEscalated = spyOn(f.store.monitors, "claimCoverageEscalation");
+	try {
+		propagator.reconcileCoverage();
+		expect(claimEscalated).not.toHaveBeenCalled();
+	} finally {
+		claimEscalated.mockRestore();
+		propagator.dispose();
+	}
+	expect(f.store.inbox.pendingOldest("discord/channel/operator")).toBeUndefined();
 });
 
 test("coverage flags exist only for opted-in live monitors", async () => {
@@ -1765,6 +1800,51 @@ test("cron catch-up skipping a configured checkpoint persists an unresolved cove
 	]);
 	expect(state.claims).toEqual([]);
 	expect(f.store.monitors.failure(state.gaps[0]?.eventId ?? "")?.code).toBe("cron_catch_up_skipped");
+});
+
+test("disabled and non-continuous native schedules create no coverage obligations", async () => {
+	const f = await fixture();
+	const registry = new MonitorRegistry(f.store);
+	const disabled = registry.add({
+		name: "disabled-cron",
+		eventTypes: ["poll"],
+		continuousCoverage: true,
+		enabled: false,
+		trigger: {
+			kind: "cron",
+			schedule: "* * * * *",
+			timezone: "Etc/UTC",
+			coverageCheckpoints: [{ source: at(3), from: at(2), to: at(3) }],
+		},
+	});
+	const nonContinuous = registry.add({
+		name: "plain-cron",
+		eventTypes: ["poll"],
+		trigger: { kind: "cron", schedule: "* * * * *", timezone: "Etc/UTC" },
+	});
+	for (const id of [disabled.monitorId, nonContinuous.monitorId])
+		f.store.transaction((tx) => f.store.monitors.setCreatedAt(tx, id, at(0)));
+	const runtime = new MonitorRuntime(
+		{} as never,
+		registry,
+		{
+			submit: () => crypto.randomUUID(),
+			submitSlot: () => {
+				throw new Error("unexpected slot");
+			},
+		} as never,
+		{
+			now: () => new Date(at(5)),
+			catchUp: { maxSlots: 0, maxAgeMs: 2 * 60 * 60 * 1000 },
+		},
+	);
+	await runtime.start();
+	await runtime.stop();
+	expect(f.store.monitors.coverage(disabled.monitorId)).toEqual({ pending: [], gaps: [], claims: [] });
+	expect(f.store.monitors.coverage(nonContinuous.monitorId)).toEqual({ pending: [], gaps: [], claims: [] });
+	expect(registry.cronState(disabled.monitorId)).toBeUndefined();
+	expect(registry.cronState(nonContinuous.monitorId)?.cursor).toBe("2030-12-01T05:00:00.000Z");
+	expect(f.store.monitors.eventRows()).toEqual([]);
 });
 
 test("runtime stop joins watcher startup and closes a late-registered closer", async () => {

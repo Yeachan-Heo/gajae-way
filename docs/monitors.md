@@ -379,9 +379,10 @@ failure references, remaining ranges and recovery claims in `monitor.inspect.cov
 On startup and each reconciliation sweep, a terminal successful event for the
 same monitor and event type subtracts only its explicitly declared range. Partial
 coverage splits the remainder. A successful unrelated poll, elapsed time and
-`[SILENT]` alone do not resolve a gap. A bounded poll without a delivery target
-must persist a nonempty, non-silent note to count as success. Otherwise its
-interval remains an unverified gap eligible for escalation and backfill.
+`[SILENT]` alone do not resolve a gap. A routine `[SILENT]` success is not a
+failure and creates no gap; a bounded poll without a delivery target must
+persist a nonempty, non-silent note to count as coverage evidence. A silent or
+blank result neither closes an existing gap nor opens a new one.
 No recovery action or external side effect is replayed by coverage accounting.
 
 Previously reconciled successes also count against later gaps of the same type.
