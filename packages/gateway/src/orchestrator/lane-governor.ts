@@ -14,7 +14,19 @@ import {
 	statfsSync,
 	statSync,
 } from "node:fs";
-import { lstat, mkdir, mkdtemp, open, readdir, readFile, readlink, rename, rm } from "node:fs/promises";
+import {
+	copyFile,
+	lstat,
+	mkdir,
+	mkdtemp,
+	open,
+	readdir,
+	readFile,
+	readlink,
+	rename,
+	rm,
+	writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -851,6 +863,15 @@ export class LaneGovernor {
 										`lane_reclaim_failed name=${name} reason=worktree_restore_failed detail=${sanitizeDiagnostic(diagnostic(error))}`,
 										"error",
 									);
+									return;
+								}
+								try {
+									await removeReclaimAdminProof(worktreePath);
+								} catch (error) {
+									this.#log(
+										`lane_reclaim_proof_cleanup_failed name=${name} detail=${sanitizeDiagnostic(diagnostic(error))}`,
+										"warn",
+									);
 								}
 							};
 							// Positive writer exclusion, OS-enforced containment proof, and a
@@ -875,13 +896,25 @@ export class LaneGovernor {
 									// before the quarantined bytes were deleted: the .git pointer is gone,
 									// so Git cleanliness cannot run. Finish the already-proven clean
 									// reclaim only when the raw bytes still match the persisted HEAD.
+									const proof = await readReclaimAdminProof(worktreePath, repositoryPath);
+									if (!proof.ok) {
+										this.#log(
+											`lane_reclaim_skipped name=${name} reason=reclaim_admin_proof_invalid detail=${sanitizeDiagnostic(proof.reason)}`,
+											"warn",
+										);
+										return skipped;
+									}
 									const bytes = await quarantinedWorktreeBytesMatchCommit(
 										quarantinePath,
 										repositoryPath,
 										reclaimIntent.headSha,
 										quarantineBudget,
 										reclaimDeleting,
-										{ currentRoot: quarantinePath, originalRoot: worktreePath },
+										{
+											currentRoot: quarantinePath,
+											originalRoot: worktreePath,
+											...(proof.proof === undefined ? {} : { adminRemap: proof.proof.adminRemap }),
+										},
 									);
 									if (bytes.status === "error") {
 										this.#log(`lane_reclaim_skipped name=${name} reason=git_status_failed`, "warn");
@@ -953,11 +986,20 @@ export class LaneGovernor {
 										this.#log(`lane_reclaim_skipped name=${name} reason=git_config_unreadable`, "warn");
 										return skipped;
 									}
+									const proof = await prepareReclaimAdminProof(repositoryPath, worktreePath);
+									if (!proof.ok) {
+										this.#log(
+											`lane_reclaim_failed name=${name} reason=reclaim_admin_proof_failed detail=${sanitizeDiagnostic(proof.reason)}`,
+											"error",
+										);
+										return skipped;
+									}
 									const removed = await isolatedRunGit(
 										[...recoveryFilterOverrides, "worktree", "remove", "--", worktreePath],
 										{ cwd: repositoryPath, env },
 									);
 									if (removed.exitCode !== 0) {
+										await removeReclaimAdminProof(worktreePath).catch(() => undefined);
 										const detail = sanitizeDiagnostic(removed.stderr.trim() || "unknown error");
 										this.#log(
 											`lane_reclaim_failed name=${name} reason=git_worktree_remove_failed detail=${detail}`,
@@ -1024,6 +1066,14 @@ export class LaneGovernor {
 									);
 									return skipped;
 								}
+							}
+							try {
+								await removeReclaimAdminProof(worktreePath);
+							} catch (error) {
+								this.#log(
+									`lane_reclaim_proof_cleanup_failed name=${name} detail=${sanitizeDiagnostic(diagnostic(error))}`,
+									"warn",
+								);
 							}
 							if (!this.#markReclaimed(name, record, now)) {
 								this.#log(`lane_reclaim_failed name=${name} reason=job_changed_after_remove`, "error");
@@ -1318,11 +1368,20 @@ export class LaneGovernor {
 							}
 							await removeFenceJournal(fenceJournalPath);
 							fenceCleared = true;
+							const proof = await prepareReclaimAdminProof(repositoryPath, worktreePath);
+							if (!proof.ok) {
+								this.#log(
+									`lane_reclaim_failed name=${name} reason=reclaim_admin_proof_failed detail=${sanitizeDiagnostic(proof.reason)}`,
+									"error",
+								);
+								return skipped;
+							}
 							const removed = await isolatedRunGit([...filterOverrides, "worktree", "remove", "--", worktreePath], {
 								cwd: repositoryPath,
 								env,
 							});
 							if (removed.exitCode !== 0) {
+								await removeReclaimAdminProof(worktreePath).catch(() => undefined);
 								const detail = sanitizeDiagnostic(removed.stderr.trim() || "unknown error");
 								this.#log(
 									`lane_reclaim_failed name=${name} reason=git_worktree_remove_failed detail=${detail}`,
@@ -1370,6 +1429,14 @@ export class LaneGovernor {
 								this.#log(`lane_reclaim_failed name=${name} reason=worktree_remains`, "error");
 								return skipped;
 							}
+							try {
+								await removeReclaimAdminProof(worktreePath);
+							} catch (error) {
+								this.#log(
+									`lane_reclaim_proof_cleanup_failed name=${name} detail=${sanitizeDiagnostic(diagnostic(error))}`,
+									"warn",
+								);
+							}
 							if (!this.#markReclaimed(name, record, now)) {
 								this.#log(`lane_reclaim_failed name=${name} reason=job_changed_after_remove`, "error");
 								return skipped;
@@ -1387,6 +1454,16 @@ export class LaneGovernor {
 										`lane_reclaim_failed name=${name} reason=worktree_restore_failed detail=${sanitizeDiagnostic(diagnostic(error))}`,
 										"error",
 									);
+								}
+								if (quarantinePath === undefined && existsSync(worktreePath)) {
+									try {
+										await removeReclaimAdminProof(worktreePath);
+									} catch (error) {
+										this.#log(
+											`lane_reclaim_proof_cleanup_failed name=${name} detail=${sanitizeDiagnostic(diagnostic(error))}`,
+											"warn",
+										);
+									}
 								}
 							}
 							if (fenced !== undefined && !fenceCleared) {
@@ -2843,6 +2920,159 @@ function reclaimQuarantinePath(worktreePath: string): string {
 	return join(dirname(worktreePath), `.${basename(worktreePath)}.reclaim`);
 }
 
+const RECLAIM_ADMIN_PROOF_MANIFEST = "reclaim-admin.json";
+const RECLAIM_ADMIN_PROOF_VERSION = 1;
+
+function reclaimAdminProofPath(worktreePath: string): string {
+	return join(dirname(worktreePath), `.${basename(worktreePath)}.reclaim-admin`);
+}
+
+function reclaimAdminProofTempPath(worktreePath: string): string {
+	return `${reclaimAdminProofPath(worktreePath)}.tmp`;
+}
+
+async function removeReclaimAdminProof(worktreePath: string): Promise<void> {
+	await rm(reclaimAdminProofTempPath(worktreePath), { recursive: true, force: true });
+	await rm(reclaimAdminProofPath(worktreePath), { recursive: true, force: true });
+}
+
+async function copyReclaimProofTree(source: string, destination: string): Promise<string | undefined> {
+	const sourceStat = await lstat(source);
+	if (!sourceStat.isDirectory() || sourceStat.isSymbolicLink()) return "submodule metadata is not a real directory";
+	await mkdir(destination, { recursive: true, mode: 0o700 });
+	for (const entry of await readdir(source)) {
+		const from = join(source, entry);
+		const to = join(destination, entry);
+		const stat = await lstat(from);
+		if (stat.isSymbolicLink()) return `submodule metadata contains a symlink: ${entry}`;
+		if (stat.isDirectory()) {
+			const nested = await copyReclaimProofTree(from, to);
+			if (nested !== undefined) return nested;
+			continue;
+		}
+		if (!stat.isFile()) return `submodule metadata contains an unsupported entry: ${entry}`;
+		await copyFile(from, to, constants.COPYFILE_EXCL);
+	}
+	return undefined;
+}
+
+/**
+ * Copies the linked worktree's submodule Git directories outside the worktree
+ * registration before `git worktree remove` deletes them, so crash recovery can
+ * still verify quarantined submodule bytes against the persisted superproject
+ * HEAD. Returns ok without a proof when the worktree has no initialized
+ * submodules.
+ */
+async function prepareReclaimAdminProof(
+	repositoryPath: string,
+	worktreePath: string,
+): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
+	const admin = await registeredWorktreeAdmin(repositoryPath, worktreePath);
+	if (!admin.ok) return { ok: false, reason: admin.reason };
+	try {
+		await removeReclaimAdminProof(worktreePath);
+	} catch (error) {
+		return { ok: false, reason: `cannot clear stale reclaim proof: ${sanitizeDiagnostic(diagnostic(error))}` };
+	}
+	if (admin.dir === undefined) return { ok: true };
+	const modulesPath = join(admin.dir, "modules");
+	let modulesStat: Awaited<ReturnType<typeof lstat>>;
+	try {
+		modulesStat = await lstat(modulesPath);
+	} catch (error) {
+		if (isMissingPath(error)) return { ok: true };
+		return { ok: false, reason: `cannot inspect submodule metadata: ${sanitizeDiagnostic(diagnostic(error))}` };
+	}
+	if (!modulesStat.isDirectory() || modulesStat.isSymbolicLink())
+		return { ok: false, reason: "submodule metadata is not a real directory" };
+	let entries: string[];
+	try {
+		entries = await readdir(modulesPath);
+	} catch (error) {
+		return { ok: false, reason: `cannot read submodule metadata: ${sanitizeDiagnostic(diagnostic(error))}` };
+	}
+	if (entries.length === 0) return { ok: true };
+	const proofPath = reclaimAdminProofPath(worktreePath);
+	const tempPath = reclaimAdminProofTempPath(worktreePath);
+	try {
+		const copyError = await copyReclaimProofTree(modulesPath, join(tempPath, "modules"));
+		if (copyError !== undefined) {
+			await rm(tempPath, { recursive: true, force: true });
+			return { ok: false, reason: copyError };
+		}
+		await writeFile(
+			join(tempPath, RECLAIM_ADMIN_PROOF_MANIFEST),
+			JSON.stringify({
+				version: RECLAIM_ADMIN_PROOF_VERSION,
+				adminDir: canonicalPathIncludingMissing(admin.dir),
+			}),
+			{ mode: 0o600 },
+		);
+		await rename(tempPath, proofPath);
+		return { ok: true };
+	} catch (error) {
+		await rm(tempPath, { recursive: true, force: true }).catch(() => undefined);
+		return { ok: false, reason: sanitizeDiagnostic(diagnostic(error)) };
+	}
+}
+
+type ReclaimAdminProof = {
+	readonly adminRemap: { readonly from: string; readonly to: string };
+};
+
+async function readReclaimAdminProof(
+	worktreePath: string,
+	repositoryPath: string,
+): Promise<
+	{ readonly ok: true; readonly proof?: ReclaimAdminProof } | { readonly ok: false; readonly reason: string }
+> {
+	const proofPath = reclaimAdminProofPath(worktreePath);
+	let proofStat: Awaited<ReturnType<typeof lstat>>;
+	try {
+		proofStat = await lstat(proofPath);
+	} catch (error) {
+		if (isMissingPath(error)) return { ok: true };
+		return { ok: false, reason: `cannot inspect reclaim proof: ${sanitizeDiagnostic(diagnostic(error))}` };
+	}
+	if (!proofStat.isDirectory() || proofStat.isSymbolicLink())
+		return { ok: false, reason: "reclaim proof is not a real directory" };
+	const manifestPath = join(proofPath, RECLAIM_ADMIN_PROOF_MANIFEST);
+	let manifestStat: Awaited<ReturnType<typeof lstat>>;
+	try {
+		manifestStat = await lstat(manifestPath);
+	} catch (error) {
+		return { ok: false, reason: `reclaim proof manifest is missing: ${sanitizeDiagnostic(diagnostic(error))}` };
+	}
+	if (!manifestStat.isFile() || manifestStat.isSymbolicLink())
+		return { ok: false, reason: "reclaim proof manifest is not a real file" };
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(await readFile(manifestPath, "utf8"));
+	} catch (error) {
+		return { ok: false, reason: `reclaim proof manifest is unreadable: ${sanitizeDiagnostic(diagnostic(error))}` };
+	}
+	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
+		return { ok: false, reason: "reclaim proof manifest is invalid" };
+	const manifest = parsed as Record<string, unknown>;
+	if (
+		manifest.version !== RECLAIM_ADMIN_PROOF_VERSION ||
+		typeof manifest.adminDir !== "string" ||
+		!isAbsolute(manifest.adminDir)
+	)
+		return { ok: false, reason: "reclaim proof manifest is invalid" };
+	const adminDir = canonicalPathIncludingMissing(manifest.adminDir);
+	const repositoryDir = canonicalPathIncludingMissing(repositoryPath);
+	if (adminDir === repositoryDir || !pathWithin(adminDir, repositoryDir) || basename(dirname(adminDir)) !== "worktrees")
+		return { ok: false, reason: "reclaim proof admin path is outside the managed worktree registry" };
+	let canonicalProof: string;
+	try {
+		canonicalProof = realpathSync(proofPath);
+	} catch (error) {
+		return { ok: false, reason: `cannot resolve reclaim proof: ${sanitizeDiagnostic(diagnostic(error))}` };
+	}
+	return { ok: true, proof: { adminRemap: { from: adminDir, to: canonicalProof } } };
+}
+
 const RECLAIM_FENCE_DIRECTORY = "reclaim-fences";
 const RECLAIM_FENCE_JOURNAL_SUFFIX = ".json";
 const RECLAIM_FENCE_JOURNAL_VERSION = 1;
@@ -3454,7 +3684,11 @@ type TreeEntry = {
 	readonly oid: string;
 };
 
-type CheckoutRelocation = { readonly currentRoot: string; readonly originalRoot: string };
+type CheckoutRelocation = {
+	readonly currentRoot: string;
+	readonly originalRoot: string;
+	readonly adminRemap?: { readonly from: string; readonly to: string };
+};
 
 function relocatedOriginalPath(path: string, relocation: CheckoutRelocation | undefined): string | undefined {
 	if (relocation === undefined) return resolve(path);
@@ -3482,7 +3716,7 @@ function fallbackCheckoutGitDir(root: string, relocation: CheckoutRelocation | u
 			if (original === undefined) return undefined;
 			candidate = resolve(original, recorded);
 		}
-		const resolved = realpathSync(candidate);
+		const resolved = realpathSync(remapGitDir(candidate, relocation?.adminRemap));
 		const gitStat = lstatSync(resolved);
 		if (!gitStat.isDirectory() || gitStat.isSymbolicLink()) return undefined;
 		return resolved;

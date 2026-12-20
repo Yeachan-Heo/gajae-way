@@ -374,6 +374,67 @@ async function addInitializedSubmodule(
 	return join(paths.worktreePath, "mods", "sub");
 }
 
+async function crashReclaimAfterWorktreeRemove(
+	f: Awaited<ReturnType<typeof fixture>>,
+	paths: Awaited<ReturnType<typeof managedWorktree>>,
+	label: string,
+): Promise<void> {
+	const originalPath = process.env.PATH;
+	const realGit = Bun.which("git");
+	if (realGit === null) throw new Error("git is unavailable");
+	const wrapperDirectory = join(f.directory, `git-reclaim-crash-wrapper-${label}`);
+	await mkdir(wrapperDirectory);
+	const quotedTarget = paths.worktreePath.replaceAll("'", "'\\''");
+	const quotedGit = realGit.replaceAll("'", "'\\''");
+	const wrapper = join(wrapperDirectory, "git");
+	await writeFile(
+		wrapper,
+		`#!/bin/sh\nis_remove=0\ntarget=""\nprevious=""\nfor argument in "$@"; do\n  if [ "$previous" = "worktree" ] && [ "$argument" = "remove" ]; then is_remove=1; fi\n  if [ "$previous" = "--" ]; then target="$argument"; fi\n  previous="$argument"\ndone\nif [ "$is_remove" = "1" ] && [ "$target" = '${quotedTarget}' ]; then\n  '${quotedGit}' "$@"\n  status=$?\n  kill -9 "$PPID"\n  exit "$status"\nfi\nexec '${quotedGit}' "$@"\n`,
+	);
+	await chmod(wrapper, 0o755);
+	const childScript = join(f.directory, `reclaim-crash-${label}.ts`);
+	const storeModule = pathToFileURL(join(import.meta.dir, "../src/store/index.ts")).href;
+	const governorModule = pathToFileURL(join(import.meta.dir, "../src/orchestrator/lane-governor.ts")).href;
+	const portModule = pathToFileURL(join(import.meta.dir, "session-port.fake.ts")).href;
+	await writeFile(
+		childScript,
+		[
+			`const { Store } = await import(${JSON.stringify(storeModule)});`,
+			`const { LaneGovernor } = await import(${JSON.stringify(governorModule)});`,
+			`const { ScriptedSessionPort } = await import(${JSON.stringify(portModule)});`,
+			`const database = await Store.open(process.env.GJC_TEST_DB);`,
+			`const port = new ScriptedSessionPort();`,
+			`port.setHostExited(${JSON.stringify(SESSION_ID)}, true);`,
+			`port.setHostWritersContainmentProven(${JSON.stringify(SESSION_ID)}, true);`,
+			`const governor = new LaneGovernor({ database, sessionPort: port, laneRoot: process.env.GJC_TEST_LANE_ROOT, serviceDirectory: process.env.GJC_TEST_SERVICE_DIR, now: () => Number(process.env.GJC_TEST_NOW), log: () => undefined });`,
+			`try { await governor.reclaimTerminalWorktrees(Number(process.env.GJC_TEST_NOW)); } finally { await governor.stop(); database.close(); }`,
+		].join("\n"),
+	);
+	try {
+		process.env.PATH = `${wrapperDirectory}:${originalPath ?? ""}`;
+		const child = Bun.spawn([process.execPath, childScript], {
+			cwd: f.directory,
+			env: {
+				...process.env,
+				GJC_TEST_DB: join(f.directory, "gateway.sqlite"),
+				GJC_TEST_LANE_ROOT: f.laneRoot,
+				GJC_TEST_SERVICE_DIR: f.serviceDirectory,
+				GJC_TEST_NOW: String(NOW),
+			},
+			stdout: "ignore",
+			stderr: "ignore",
+		});
+		await child.exited;
+	} finally {
+		if (originalPath === undefined) delete process.env.PATH;
+		else process.env.PATH = originalPath;
+	}
+}
+
+function reclaimAdminProofPathFor(worktreePath: string): string {
+	return join(dirname(worktreePath), `.${basename(worktreePath)}.reclaim-admin`);
+}
+
 test("a done lane past its grace period is removed and marked reclaimed", async () => {
 	const f = await fixture();
 	try {
@@ -3048,6 +3109,52 @@ test("restart finalization never restores dirty quarantined bytes after Git remo
 		expect(existsSync(quarantinePath)).toBe(true);
 		expect(savedJob(f.database, name).reclaimedAt).toBeUndefined();
 		expect(f.logs).toContain(`lane_reclaim_skipped name=${name} reason=dirty`);
+	} finally {
+		await f.close();
+	}
+});
+
+test("restart finalization completes a clean submodule reclaim after Git removed the worktree registration", async () => {
+	const f = await fixture();
+	try {
+		const name = "post-unregister-submodule";
+		const paths = await managedWorktree(f, name);
+		await addInitializedSubmodule(f, paths, name);
+		persistJob(f.database, name, paths, "done", NOW - 2 * DAY);
+		await crashReclaimAfterWorktreeRemove(f, paths, name);
+		const quarantinePath = quarantinePathFor(paths.worktreePath);
+		expect(existsSync(paths.worktreePath)).toBe(false);
+		expect(existsSync(quarantinePath)).toBe(true);
+		expect(gitAllow(["worktree", "list", "--porcelain"], paths.repositoryPath).stdout).not.toContain(
+			paths.worktreePath,
+		);
+		expect(existsSync(reclaimAdminProofPathFor(paths.worktreePath))).toBe(true);
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(1);
+		expect(existsSync(quarantinePath)).toBe(false);
+		expect(savedJob(f.database, name).reclaimedAt).toBe(new Date(NOW).toISOString());
+		expect(existsSync(reclaimAdminProofPathFor(paths.worktreePath))).toBe(false);
+	} finally {
+		await f.close();
+	}
+});
+
+test("post-unregister submodule recovery still rejects tampered quarantined bytes", async () => {
+	const f = await fixture();
+	try {
+		const name = "post-unregister-submodule-dirty";
+		const paths = await managedWorktree(f, name);
+		const subPath = await addInitializedSubmodule(f, paths, name);
+		persistJob(f.database, name, paths, "done", NOW - 2 * DAY);
+		await crashReclaimAfterWorktreeRemove(f, paths, name);
+		const quarantinePath = quarantinePathFor(paths.worktreePath);
+		await writeFile(join(quarantinePath, "mods", "sub", "keep.txt"), "tampered\n");
+		expect(subPath).toBe(join(paths.worktreePath, "mods", "sub"));
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		expect(existsSync(quarantinePath)).toBe(true);
+		expect(savedJob(f.database, name).reclaimedAt).toBeUndefined();
+		expect(f.logs).toContain(`lane_reclaim_skipped name=${name} reason=dirty`);
+		// Retain proof data while quarantined bytes still need verification.
+		expect(existsSync(reclaimAdminProofPathFor(paths.worktreePath))).toBe(true);
 	} finally {
 		await f.close();
 	}
