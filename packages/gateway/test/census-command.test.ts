@@ -283,6 +283,7 @@ test("census reports the 24-hour first-attempt monitor bind failure rate and slo
 		windowEnd: new Date(MONITOR_WINDOW_NOW).toISOString(),
 		coverageStart: MONITOR_OBSERVATION_COVERAGE_EPOCH,
 		complete: true,
+		truncated: false,
 		totalEvents: 5,
 		firstAttemptFailures: 2,
 		failureRate: 2 / 5,
@@ -348,6 +349,7 @@ test("census aggregates recovered first-attempt bind observations with the same 
 		windowEnd: new Date(MONITOR_WINDOW_NOW).toISOString(),
 		coverageStart: MONITOR_OBSERVATION_COVERAGE_EPOCH,
 		complete: true,
+		truncated: false,
 		totalEvents: 1,
 		firstAttemptFailures: 1,
 		failureRate: 1,
@@ -401,7 +403,7 @@ test("census aligns the first-attempt failure numerator with the non-skipped eve
 	});
 });
 
-test("census counts qualifying first-attempt bind failures beyond 5000 candidate failure rows", async () => {
+test("census enforces the 5000-row candidate scan budget and exposes truncated coverage", async () => {
 	const f = await fixture();
 	const older = new Date(MONITOR_WINDOW_NOW - 120_000).toISOString();
 	const newer = new Date(MONITOR_WINDOW_NOW - 60_000).toISOString();
@@ -436,10 +438,12 @@ test("census counts qualifying first-attempt bind failures beyond 5000 candidate
 
 	expect(report.monitorFirstAttemptBind24h).toMatchObject({
 		totalEvents: 3,
-		firstAttemptFailures: 1,
-		failureRate: 1 / 3,
-		byOperation: { "session.create": 1 },
-		byCliSubcommand: { "sdk request": 1 },
+		firstAttemptFailures: 0,
+		failureRate: 0,
+		byOperation: {},
+		byCliSubcommand: {},
+		truncated: true,
+		complete: false,
 	});
 });
 
@@ -483,6 +487,7 @@ test("census excludes pre-coverage events from the first-attempt bind cohort and
 		windowEnd: new Date(MONITOR_WINDOW_NOW).toISOString(),
 		coverageStart,
 		complete: false,
+		truncated: false,
 		totalEvents: 2,
 		firstAttemptFailures: 1,
 		failureRate: 0.5,
@@ -582,6 +587,8 @@ test("census counts exact first-attempt bind totals across paginated failure and
 		totalEvents: failureCount + observationCount,
 		firstAttemptFailures: failureCount + observationCount,
 		failureRate: 1,
+		truncated: false,
+		complete: true,
 		byOperation: { "session.create": failureCount, "session.resume": observationCount },
 		byCliSubcommand: { "sdk request": failureCount, "sdk session": observationCount },
 	});

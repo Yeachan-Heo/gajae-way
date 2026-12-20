@@ -107,6 +107,8 @@ export interface MonitorFirstAttemptBindSummary {
 	readonly byOperation: Readonly<Record<string, number>>;
 	readonly byCliSubcommand: Readonly<Record<string, number>>;
 	readonly coverageStart: string | null;
+	/** True when candidate failure/observation scans hit the bounded row budget. */
+	readonly truncated: boolean;
 }
 
 const MONITOR_FAILURE_DETAIL_LIMIT = 500;
@@ -205,6 +207,33 @@ function sortedCounts(counts: Record<string, number>): Record<string, number> {
 }
 
 const FIRST_ATTEMPT_BIND_SUMMARY_BATCH_SIZE = 500;
+const FIRST_ATTEMPT_BIND_SUMMARY_MAX_ROWS = 5_000;
+
+interface MonitorBindAttemptRecord {
+	readonly attempt: number;
+	readonly invoked: boolean;
+}
+
+function parseMonitorBindAttemptRecord(raw: string | undefined): MonitorBindAttemptRecord | undefined {
+	if (raw === undefined) return undefined;
+	if (raw.trimStart().startsWith("{")) {
+		try {
+			const parsed = JSON.parse(raw) as { readonly attempt?: unknown; readonly invoked?: unknown };
+			if (
+				parsed !== null &&
+				typeof parsed === "object" &&
+				typeof parsed.attempt === "number" &&
+				Number.isSafeInteger(parsed.attempt) &&
+				parsed.attempt > 0
+			)
+				return { attempt: parsed.attempt, invoked: parsed.invoked === true };
+		} catch {
+			return undefined;
+		}
+	}
+	const legacy = Number.parseInt(raw, 10);
+	return Number.isSafeInteger(legacy) && legacy > 0 ? { attempt: legacy, invoked: true } : undefined;
+}
 
 export interface MonitorFailureOptions {
 	readonly protocolFailure?: Pick<MonitorProtocolFailureRecord, "reason" | "responseByteLength" | "responseEntryCount">;
@@ -1390,14 +1419,30 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		return this.eventDispatchAttempts(eventId);
 	}
 
-	/** Durable physical-bind attempt count, independent of the retry-budget counter. */
+	/**
+	 * Reserve the next physical-bind attempt count, independent of the retry-budget counter.
+	 * A stale `reserved` record belongs to a crash before the bind call; discard it so the
+	 * first physical bind after restart keeps attempt 1. Call eventMarkBindAttemptInvoked
+	 * at the bind call boundary to distinguish a committed reservation from an invocation.
+	 */
 	eventRecordBindAttempt(eventId: string): number {
 		const key = `monitor_bind_attempts:${eventId}`;
-		const raw = this.#core.metaGet(key);
-		const parsed = raw === undefined ? 0 : Number.parseInt(raw, 10);
-		const next = Number.isSafeInteger(parsed) && parsed > 0 ? parsed + 1 : 1;
-		this.#core.metaSet(key, String(next));
+		const current = parseMonitorBindAttemptRecord(this.#core.metaGet(key));
+		const committed = current === undefined ? 0 : current.invoked ? current.attempt : Math.max(0, current.attempt - 1);
+		const next = committed + 1;
+		this.#core.metaSet(key, JSON.stringify({ attempt: next, invoked: false } satisfies MonitorBindAttemptRecord));
 		return next;
+	}
+
+	/** Mark the reserved bind attempt as physically invoked before calling the session port. */
+	eventMarkBindAttemptInvoked(eventId: string): void {
+		const key = `monitor_bind_attempts:${eventId}`;
+		const current = parseMonitorBindAttemptRecord(this.#core.metaGet(key));
+		if (current === undefined || current.invoked) return;
+		this.#core.metaSet(
+			key,
+			JSON.stringify({ attempt: current.attempt, invoked: true } satisfies MonitorBindAttemptRecord),
+		);
 	}
 
 	/**
@@ -1785,6 +1830,7 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 				byOperation: {},
 				byCliSubcommand: {},
 				coverageStart: null,
+				truncated: false,
 			};
 		// Events fired before durable observation coverage started have no reliable
 		// recovered-first-attempt record, so exclude them from both numerator and
@@ -1824,29 +1870,39 @@ ORDER BY f.failed_at DESC, f.rowid DESC, f.event_id DESC LIMIT ?`,
 			byOperation[operationKey] = (byOperation[operationKey] ?? 0) + 1;
 			byCliSubcommand[subcommandKey] = (byCliSubcommand[subcommandKey] ?? 0) + 1;
 		};
+		// Candidate failure and observation rows share one bounded scan budget so census
+		// stays bounded even when the 24-hour cohort is large.
+		let remainingRows = FIRST_ATTEMPT_BIND_SUMMARY_MAX_ROWS;
+		let truncated = false;
 		let lastFailure: { failedAt: string; rowId: number; eventId: string } | undefined;
+		const fetchFailureRows = (limit: number) =>
+			(lastFailure === undefined
+				? failureRows.all(effectiveWindowStart, windowEnd, limit)
+				: nextFailureRows.all(
+						effectiveWindowStart,
+						windowEnd,
+						lastFailure.failedAt,
+						lastFailure.failedAt,
+						lastFailure.rowId,
+						lastFailure.rowId,
+						lastFailure.eventId,
+						limit,
+					)) as Array<{ event_id: string; detail: string; failed_at: string; row_id: number }>;
 		for (;;) {
-			const rows = (
-				lastFailure === undefined
-					? failureRows.all(effectiveWindowStart, windowEnd, FIRST_ATTEMPT_BIND_SUMMARY_BATCH_SIZE)
-					: nextFailureRows.all(
-							effectiveWindowStart,
-							windowEnd,
-							lastFailure.failedAt,
-							lastFailure.failedAt,
-							lastFailure.rowId,
-							lastFailure.rowId,
-							lastFailure.eventId,
-							FIRST_ATTEMPT_BIND_SUMMARY_BATCH_SIZE,
-						)
-			) as Array<{ event_id: string; detail: string; failed_at: string; row_id: number }>;
+			if (remainingRows <= 0) {
+				if (fetchFailureRows(1).length > 0) truncated = true;
+				break;
+			}
+			const limit = Math.min(FIRST_ATTEMPT_BIND_SUMMARY_BATCH_SIZE, remainingRows);
+			const rows = fetchFailureRows(limit);
+			remainingRows -= rows.length;
 			for (const row of rows) {
 				if (failedEvents.has(row.event_id)) continue;
 				const metadata = monitorFailureMetadata(row.detail);
 				if (metadata?.phase !== "bind" || metadata.attempt !== 1) continue;
 				recordFailure(row.event_id, metadata.operation, metadata.cliSubcommand);
 			}
-			if (rows.length < FIRST_ATTEMPT_BIND_SUMMARY_BATCH_SIZE) break;
+			if (rows.length < limit) break;
 			const last = rows[rows.length - 1];
 			if (!last) break;
 			lastFailure = { failedAt: last.failed_at, rowId: last.row_id, eventId: last.event_id };
@@ -1867,19 +1923,24 @@ WHERE e.fired_at >= ? AND e.fired_at < ? AND e.stage <> 'skipped' AND o.event_id
 ORDER BY o.event_id LIMIT ?`,
 			);
 			let lastObservationEventId: string | undefined;
+			const fetchObservationRows = (limit: number) =>
+				(lastObservationEventId === undefined
+					? observationQuery.all(effectiveWindowStart, windowEnd, limit)
+					: nextObservationQuery.all(effectiveWindowStart, windowEnd, lastObservationEventId, limit)) as Array<{
+					event_id: string;
+					operation: string;
+					cli_subcommand: string;
+				}>;
 			for (;;) {
-				const rows = (
-					lastObservationEventId === undefined
-						? observationQuery.all(effectiveWindowStart, windowEnd, FIRST_ATTEMPT_BIND_SUMMARY_BATCH_SIZE)
-						: nextObservationQuery.all(
-								effectiveWindowStart,
-								windowEnd,
-								lastObservationEventId,
-								FIRST_ATTEMPT_BIND_SUMMARY_BATCH_SIZE,
-							)
-				) as Array<{ event_id: string; operation: string; cli_subcommand: string }>;
+				if (remainingRows <= 0) {
+					if (fetchObservationRows(1).length > 0) truncated = true;
+					break;
+				}
+				const limit = Math.min(FIRST_ATTEMPT_BIND_SUMMARY_BATCH_SIZE, remainingRows);
+				const rows = fetchObservationRows(limit);
+				remainingRows -= rows.length;
 				for (const row of rows) recordFailure(row.event_id, row.operation, row.cli_subcommand);
-				if (rows.length < FIRST_ATTEMPT_BIND_SUMMARY_BATCH_SIZE) break;
+				if (rows.length < limit) break;
 				const last = rows[rows.length - 1];
 				if (!last) break;
 				lastObservationEventId = last.event_id;
@@ -1894,6 +1955,7 @@ ORDER BY o.event_id LIMIT ?`,
 			byOperation: sortedCounts(byOperation),
 			byCliSubcommand: sortedCounts(byCliSubcommand),
 			coverageStart,
+			truncated,
 		};
 	}
 

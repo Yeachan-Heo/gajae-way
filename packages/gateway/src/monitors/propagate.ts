@@ -2009,11 +2009,18 @@ export class MonitorPropagator {
 									epoch: boundEpoch,
 									hasModel: effectiveModel !== undefined,
 								};
+								// Reserve durable attempt counts first, then commit the invocation marker
+								// at the bind call boundary. A crash between the two leaves a stale
+								// reservation that restart reconciliation discards instead of hiding the
+								// first physical bind failure behind attempt count 2.
 								bindAttemptCounts = this.#database.transaction(() => {
 									const counts = new Map<string, number>();
 									for (const row of claimed)
 										counts.set(row.event_id, this.#database.monitors.eventRecordBindAttempt(row.event_id));
 									return counts;
+								});
+								this.#database.transaction(() => {
+									for (const row of claimed) this.#database.monitors.eventMarkBindAttemptInvoked(row.event_id);
 								});
 								binding = await this.#sessionPort.bind({
 									originKey: sessionOriginKey,

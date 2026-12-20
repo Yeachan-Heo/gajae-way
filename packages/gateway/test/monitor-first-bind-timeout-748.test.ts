@@ -1072,6 +1072,94 @@ test("startup recovery classifies the first physical bind independently of the r
 	}
 });
 
+test("startup recovery discards a pre-invoke bind reservation so the first physical bind failure stays attempt 1 (#748)", async () => {
+	const home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-bind-reservation-restart-"));
+	const path = join(home, "gateway.db");
+	try {
+		const database = await Store.open(path);
+		const registry = new MonitorRegistry(database);
+		const monitor = registry.add({
+			name: "reservation-restart",
+			trigger: { kind: "cron", schedule: "* * * * *" },
+			eventTypes: ["test.reservation_restart"],
+			burstPolicy: "serialize",
+		});
+		const eventId = crypto.randomUUID();
+		database.transaction((tx) =>
+			database.monitors.eventCreate(tx, {
+				eventId,
+				monitorId: monitor.monitorId,
+				eventType: "test.reservation_restart",
+				payloadJson: "{}",
+				firedAt: new Date().toISOString(),
+			}),
+		);
+		// Simulate a stop after the reservation commit but before the invocation marker
+		// or the physical SessionPort.bind call.
+		expect(database.transaction(() => database.monitors.eventRecordBindAttempt(eventId))).toBe(1);
+		database.close();
+
+		const reopened = await Store.open(path);
+		const reopenedRegistry = new MonitorRegistry(reopened);
+		let bindAttempts = 0;
+		const port: Partial<SessionPort> = {
+			bind: async () => {
+				bindAttempts++;
+				throw new GjcCliUnavailableError(
+					'request timed out after 30000ms queue=5 occupancy=4 operation=session.create cliSubcommand="sdk request"',
+				);
+			},
+			runExclusive: async (_, fn) => fn(),
+		};
+		const pipeline = new MonitorPropagator({
+			database: reopened,
+			registry: reopenedRegistry,
+			sessionPort: port as SessionPort,
+			memory: { enqueue: () => "intent", enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(reopened),
+			emit: () => {},
+			repo: join(home, "workspace"),
+			model: undefined,
+			serviceTier: undefined,
+		});
+		try {
+			await pipeline.reconcile();
+			expect(bindAttempts).toBe(1);
+			expect(reopened.monitors.eventGet(eventId)?.stage).toBe("failed");
+			const failure = reopened.monitors.failure(eventId);
+			expect(failure?.code).toBe("session_bind_failed");
+			expect(failure?.detail).toContain('"attempt":1');
+			const raw = new Database(path, { readonly: true });
+			try {
+				const state = raw.query("SELECT value FROM meta WHERE key = ?").get(`monitor_bind_attempts:${eventId}`) as {
+					value: string;
+				} | null;
+				expect(state).not.toBeNull();
+				expect(JSON.parse(state?.value ?? "null")).toEqual({ attempt: 1, invoked: true });
+			} finally {
+				raw.close();
+			}
+			const now = Date.now();
+			expect(
+				reopened.monitors.firstAttemptBindSummary(
+					new Date(now - 60_000).toISOString(),
+					new Date(now + 60_000).toISOString(),
+				),
+			).toMatchObject({
+				totalEvents: 1,
+				firstAttemptFailures: 1,
+				truncated: false,
+				byOperation: { "session.create": 1 },
+				byCliSubcommand: { "sdk request": 1 },
+			});
+		} finally {
+			reopened.close();
+		}
+	} finally {
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
 test("startup recovery records an inline-recovered first bind observation independently of the retry budget (#748)", async () => {
 	const home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-startup-inline-bind-"));
 	const path = join(home, "gateway.db");

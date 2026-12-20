@@ -151,7 +151,10 @@ export async function runCensus(config: GatewayConfig, now = Date.now()): Promis
 			const windowEnd = new Date(now).toISOString();
 			const requestedWindowStart = new Date(now - MONITOR_BIND_RATE_WINDOW_MS).toISOString();
 			const bindSummary = database.monitors.firstAttemptBindSummary(requestedWindowStart, windowEnd);
-			const complete = bindSummary.coverageStart !== null && bindSummary.coverageStart <= requestedWindowStart;
+			const complete =
+				bindSummary.coverageStart !== null &&
+				bindSummary.coverageStart <= requestedWindowStart &&
+				!bindSummary.truncated;
 			const windowStart =
 				bindSummary.coverageStart === null
 					? windowEnd

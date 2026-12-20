@@ -264,7 +264,9 @@ Changing the configured `gjc.agentDir` changes database authority; it is not a r
    GAJAEWAY_HOME=ABS gajaeway-gateway census
    ```
 
-   `monitorFirstAttemptBind24h` also reports `coverageStart` and `complete`. Events fired before durable first-attempt bind observation coverage started are excluded from both its denominator and numerator; `windowStart` starts at `coverageStart` when coverage is shorter than 24 hours, and `complete` is `false` until the full 24-hour window is covered.
+   Check `schemaVersion` in the report. If it is older than 65, stop here, run `GAJAEWAY_HOME=ABS gajaeway-gateway migrate`, and repeat census. The migrate command requires the stopped gateway lease and no restore journal, writes a validated `backups/pre-migrate-schema-*.db` backup, applies migrations without initializing or changing recorded broker authority, and verifies the recorded authority is unchanged. Do not start the gateway against the new private directory or alter the recorded authority manually.
+
+   `monitorFirstAttemptBind24h` also reports `coverageStart`, `complete`, and `truncated`. Events fired before durable first-attempt bind observation coverage started are excluded from both its denominator and numerator; `windowStart` starts at `coverageStart` when coverage is shorter than 24 hours. `complete` is `false` until the full 24-hour window is covered and remains `false` whenever `truncated` is `true`, which means the bounded 5,000-row candidate failure/observation scan stopped before exhausting the cohort.
 
 3. Review the current authority and open-work counts, then apply the explicit cutover:
 
