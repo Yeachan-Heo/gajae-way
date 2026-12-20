@@ -576,11 +576,22 @@ export class ScriptedSessionPort implements SessionPort {
 		this.#assistantRows.set(sessionId, rows);
 	}
 
-	/** Same turn-floor rule as the broker port: only an assistant row produced at/after `notBeforeMs` counts. */
-	async fetchAssistantSince(input: { sessionId: string; repo: string; notBeforeMs: number; preferSpoken?: boolean }) {
+	/** Same turn-interval rule as the broker port: an assistant row must fall between `notBeforeMs` and `notAfterMs`. */
+	async fetchAssistantSince(input: {
+		sessionId: string;
+		repo: string;
+		notBeforeMs: number;
+		notAfterMs?: number;
+		preferSpoken?: boolean;
+		strictLowerBound?: boolean;
+	}) {
 		const rows = this.#assistantRows.get(input.sessionId);
 		if (rows) {
-			const eligible = rows.filter((row) => row.at + 2_000 >= input.notBeforeMs);
+			const eligible = rows.filter(
+				(row) =>
+					(input.strictLowerBound ? row.at >= input.notBeforeMs : row.at + 2_000 >= input.notBeforeMs) &&
+					(input.notAfterMs === undefined || row.at <= input.notAfterMs),
+			);
 			const chosen =
 				(input.preferSpoken ? eligible.filter((row) => !isSilentReply(row.text)).at(-1) : undefined) ?? eligible.at(-1);
 			return chosen ? { text: chosen.text, pages: 1, complete: true, stopReason: chosen.stopReason } : undefined;
@@ -588,7 +599,14 @@ export class ScriptedSessionPort implements SessionPort {
 		const operation = [...this.#operations.values()]
 			.reverse()
 			.find((entry) => entry.sessionId === input.sessionId && entry.state === "terminal_ok");
-		if (!operation || operation.terminalAt === undefined || operation.terminalAt + 2_000 < input.notBeforeMs)
+		if (
+			!operation ||
+			operation.terminalAt === undefined ||
+			(input.strictLowerBound
+				? operation.terminalAt < input.notBeforeMs
+				: operation.terminalAt + 2_000 < input.notBeforeMs) ||
+			(input.notAfterMs !== undefined && operation.terminalAt > input.notAfterMs)
+		)
 			return undefined;
 		return { text: operation.text, pages: 1, complete: true };
 	}
