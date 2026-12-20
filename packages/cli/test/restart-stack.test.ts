@@ -4097,3 +4097,25 @@ test("supervisorArgv escapes the gateway cgroup on systemd without bootout", () 
 	expect(linux.slice(-worker.length)).toEqual(worker);
 	expect([...linux, ...worker]).not.toContain("bootout");
 });
+
+for (const mode of [{ agy: { serverMode: "embedded" as const } }, { agy: { attachExternalServer: true } }]) {
+	test(`restart-stack skips the broker in agy mode ${JSON.stringify(mode.agy)}`, async () => {
+		const { home, cleanup } = await tempHome();
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy", ...mode }), "utf8");
+		const host = await fakeHost({ home });
+		try {
+			const receipt = await runRestartStack({
+				...host.options,
+				id: `agy-skip-broker-${Object.keys(mode.agy)[0]}`,
+				trigger: "manual",
+			});
+			expect(receipt.state).toBe("ok");
+			expect(receipt.steps.some((step) => step.label === "dev.gajaeway.broker")).toBe(false);
+			expect(host.ran).not.toContain("dev.gajaeway.broker");
+			expect(host.ran).toContain("dev.gajaeway.gateway");
+		} finally {
+			await host.close();
+			await cleanup();
+		}
+	});
+}

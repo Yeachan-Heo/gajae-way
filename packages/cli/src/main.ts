@@ -311,7 +311,10 @@ export async function restartGatewayService(options: RestartGatewayServiceOption
 }
 
 export interface MainOptions {
-	readonly services?: Pick<InstallServicesOptions, "loginPathRunner" | "writeFile"> & {
+	readonly services?: Pick<
+		InstallServicesOptions,
+		"loginPathRunner" | "writeFile" | "run" | "uid" | "reloadSystemd"
+	> & {
 		gjcInstallRunner?: GjcInstallRunner;
 	};
 	/** Test seams for `setup`: the platform fetch and the prompter. */

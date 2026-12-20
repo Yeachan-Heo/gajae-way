@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readServiceEngineConfig } from "../../cli/src/services";
@@ -8,6 +8,7 @@ import { GajaewayClient } from "../../sdk/src/index";
 import { bootGateway } from "../src/boot";
 import { parseConfigFile, RESTART_REQUIRED_FIELDS } from "../src/config";
 import { checkConfigFile, renderConfigCheck } from "../src/config-check";
+import { Store } from "../src/store";
 
 async function writeFakeAgyBinary(dir: string, logFile: string): Promise<string> {
 	const binPath = join(dir, "fake-agy");
@@ -248,6 +249,109 @@ describe("agy engine end-to-end", () => {
 		} finally {
 			await client?.close().catch(() => {});
 			await gateway.stop("test complete");
+			await rm(home, { recursive: true, force: true });
+		}
+	}, 20_000);
+	test("first AGY use invalidates an incompatible persisted GJC model override and falls back to config model", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-e2e-model-"));
+		const binDir = join(home, "bin");
+		const stateDir = join(home, "agy-state");
+		const agentDir = join(home, "gjc-agent");
+		await mkdir(binDir, { recursive: true });
+		await mkdir(stateDir, { recursive: true });
+		await mkdir(agentDir, { recursive: true });
+		const logFile = join(home, "agy-calls.jsonl");
+		const fakeAgy = await writeFakeAgyBinary(binDir, logFile);
+		await writeFile(
+			join(agentDir, "models.yml"),
+			["profiles:", "  gjc-only:", "    model_mapping: { default: 'openai-codex/gpt-6-luna:high' }"].join("\n"),
+		);
+		const socketPath = join(home, "gateway.sock");
+		await writeFile(
+			join(home, "config.json"),
+			JSON.stringify(
+				{
+					schemaVersion: 1,
+					engine: "agy",
+					model: "gemini-4-neon-high",
+					socketPath,
+					dmPolicy: "open",
+					memory: { seedDefaultMonitors: false },
+					gjc: { agentDir },
+					channels: { "slack:C-MODEL": { engagement: "open" } },
+					agy: {
+						executable: fakeAgy,
+						stateDir,
+						serverMode: "attached",
+						sandbox: true,
+						mode: "auto",
+						dangerouslySkipPermissions: true,
+					},
+				},
+				null,
+				2,
+			),
+		);
+		const realStateDir = await realpath(stateDir);
+		const authority = { canonicalAgentDir: realStateDir, identity: `agy:${realStateDir}` };
+		const seedStore = await Store.open(join(home, "gateway.db"), { authority });
+		try {
+			seedStore.transaction((tx) => {
+				seedStore.bindings.modelSet(tx, "slack/channel/C-MODEL", { preset: "gjc-only" }, "owner");
+			});
+		} finally {
+			seedStore.close();
+		}
+
+		const gateway = await bootGateway({ home });
+		const deliveries: Array<{ readonly originKey: string; readonly text: string }> = [];
+		let client: GajaewayClient | undefined;
+		try {
+			client = await GajaewayClient.connectSocket(socketPath, { clientName: "agy-model-e2e-test" });
+			client.onChatMessage((message) => {
+				deliveries.push({
+					originKey: `${message.origin.platform}/${message.origin.kind}/${message.origin.conversationId}`,
+					text: message.text,
+				});
+				if (message.deliveryId) {
+					void client?.request("delivery.ack", { deliveryId: message.deliveryId }).catch(() => {});
+				}
+			});
+			await client.request("chat.send", {
+				messageId: "model-1",
+				origin: { platform: "slack", kind: "channel", conversationId: "C-MODEL" },
+				text: "hello after model override cutover",
+				engagement: {
+					mentioned: true,
+					explicitMention: true,
+					group: true,
+					authorId: "U-MODEL",
+					authorName: "Model Tester",
+				},
+			});
+			await waitUntil(() =>
+				deliveries.some(
+					(delivery) => delivery.originKey === "slack/channel/C-MODEL" && delivery.text.includes("AGY_REPLY"),
+				),
+			);
+			const rawCalls = (await readFile(logFile, "utf8"))
+				.trim()
+				.split("\n")
+				.map((line) => JSON.parse(line) as { args: string[]; content: string });
+			const turnCall = rawCalls.find((call) => call.content.includes("hello after model override cutover"));
+			expect(turnCall).toBeDefined();
+			expect(turnCall?.args).toContain("--model");
+			expect(turnCall?.args[turnCall.args.indexOf("--model") + 1]).toBe("gemini-4-neon-high");
+			expect(turnCall?.args).not.toContain("gjc-only");
+		} finally {
+			await client?.close().catch(() => {});
+			await gateway.stop("test complete");
+		}
+		const check = await Store.openReadonly(join(home, "gateway.db"));
+		try {
+			expect(check.bindings.modelGet("slack/channel/C-MODEL")).toBeUndefined();
+		} finally {
+			check.close();
 			await rm(home, { recursive: true, force: true });
 		}
 	}, 20_000);

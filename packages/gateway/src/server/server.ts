@@ -4720,7 +4720,22 @@ async function createInboundTurnLifecycle(
 		ACTION_GUARD_SYSTEM_NOTICE,
 		SECRET_GUARD_SYSTEM_NOTICE,
 	].join("\n\n");
-	const modelOverride = options.database.bindings.modelGet(key)?.selection;
+	let modelOverride = options.database.bindings.modelGet(key)?.selection;
+	if (modelOverride !== undefined && runtime.config.engine === "agy") {
+		const validated = await validateAgyModelSelection(modelOverride, runtime.config.gjc.agentDir);
+		if (!validated.ok) {
+			options.database.transaction((tx) => {
+				options.database.bindings.modelClear(tx, key);
+			});
+			console.warn(`model_override_invalidated origin=${key} reason=${validated.error}`);
+			modelOverride = undefined;
+		} else if (!Bun.deepEquals(validated.selection, modelOverride)) {
+			options.database.transaction((tx) => {
+				options.database.bindings.modelSet(tx, key, validated.selection, "agy-migration");
+			});
+			modelOverride = validated.selection;
+		}
+	}
 	const effectiveModel = modelOverride ?? runtime.config.model;
 
 	const deliveredParts: string[] = [];

@@ -3084,4 +3084,482 @@ describe("AgySessionPort", () => {
 			await rm(home, { recursive: true, force: true });
 		}
 	});
+	test("reclaims an idle persistent worker across sessions when the CLI pool is full", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-pool-idle-"));
+		const workspace = join(home, "workspace");
+		const invocations: FakeTurnInvocation[] = [];
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+			maxPoolSize: 4,
+			spawn: makeFakeAgySpawn(invocations, (prompt) => ({ reply: `reply:${prompt}` })),
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store = await Store.open(join(home, "gateway.db"), { authority });
+		try {
+			const port = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store,
+				client,
+				config: { serverMode: "attached", sandbox: true, transport: "persistent" },
+				authority,
+			});
+			const sessions: string[] = [];
+			for (let index = 0; index < 4; index++) {
+				const binding = await port.bind({ originKey: `slack/dm/POOL-IDLE-${index}`, epoch: 1, repo: workspace });
+				sessions.push(binding.sessionId);
+				const result = await port.request({
+					sessionId: binding.sessionId,
+					repo: workspace,
+					text: `warm ${index}`,
+					opRef: `gw-pool-idle-${index}`,
+					waitTimeoutMs: 10,
+					maxWaitMs: 2_000,
+					pollMs: 5,
+				});
+				expect(result.status.status.status).toBe("terminal_ok");
+			}
+			expect(invocations).toHaveLength(4);
+			expect(client.hasQueuedWaiters).toBe(false);
+
+			const fifth = await port.bind({ originKey: "slack/dm/POOL-IDLE-4", epoch: 1, repo: workspace });
+			sessions.push(fifth.sessionId);
+			const result = await port.request({
+				sessionId: fifth.sessionId,
+				repo: workspace,
+				text: "new session must not starve behind idle residents",
+				opRef: "gw-pool-idle-4",
+				waitTimeoutMs: 10,
+				maxWaitMs: 2_000,
+				pollMs: 5,
+			});
+			expect(result.status.status.status).toBe("terminal_ok");
+			expect(invocations).toHaveLength(5);
+			for (const sessionId of sessions) await port.close({ sessionId, repo: workspace });
+			await client.stop();
+		} finally {
+			store.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("retires an idle persistent worker when another session is already queued for a slot", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-pool-queued-"));
+		const workspace = join(home, "workspace");
+		const invocations: FakeTurnInvocation[] = [];
+		const finishTurns: Array<() => void> = [];
+		const spawn = ((cmd: readonly string[], opts?: { cwd?: string }) => {
+			if (cmd[1] === "--version") return simpleProc(0, "1.6.1\n");
+			if (cmd[1] === "server" && cmd[2] === "status") return simpleProc(0, "Status: running\nPID: 7777\n");
+			const record: FakeTurnInvocation = { cmd, stdinLines: [], cwd: opts?.cwd ?? "" };
+			invocations.push(record);
+			const index = invocations.length;
+			let stdoutCtrl!: ReadableStreamDefaultController<Uint8Array>;
+			const stdout = new ReadableStream<Uint8Array>({
+				start(controller) {
+					stdoutCtrl = controller;
+				},
+			});
+			const stderr = new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.close();
+				},
+			});
+			let resolveExit!: (code: number) => void;
+			const exited = new Promise<number>((res) => {
+				resolveExit = res;
+			});
+			let turnFinished = false;
+			let childClosed = false;
+			const emit = (obj: unknown) => {
+				if (!childClosed) stdoutCtrl.enqueue(new TextEncoder().encode(`${JSON.stringify(obj)}\n`));
+			};
+			const close = (code: number) => {
+				if (childClosed) return;
+				childClosed = true;
+				try {
+					stdoutCtrl.close();
+				} catch {}
+				resolveExit(code);
+			};
+			finishTurns[index] = () => {
+				if (turnFinished) return;
+				turnFinished = true;
+				emit({
+					event: "init",
+					conversation_id: `queued-conv-${index}`,
+					init: { model: "gemini-4-neon-low", cwd: workspace },
+				});
+				emit({
+					event: "step_update",
+					step_update: {
+						conversation_id: `queued-conv-${index}`,
+						step_index: 0,
+						state: "DONE",
+						step_type: "user_input",
+					},
+				});
+				emit({
+					event: "step_update",
+					step_update: {
+						conversation_id: `queued-conv-${index}`,
+						step_index: 1,
+						state: "DONE",
+						step_type: "agent_response",
+						text_delta: "done",
+					},
+				});
+				emit({
+					event: "result",
+					result: {
+						conversation_id: `queued-conv-${index}`,
+						status: "SUCCESS",
+						response: "done",
+						duration_seconds: 0.1,
+						num_turns: 1,
+					},
+				});
+			};
+			return {
+				pid: 7000 + index,
+				stdout,
+				stderr,
+				stdin: {
+					write(chunk: string | Uint8Array) {
+						record.stdinLines.push(typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk));
+					},
+					async flush() {},
+					async end() {
+						close(0);
+					},
+				},
+				exited,
+				kill() {
+					close(143);
+				},
+			};
+		}) as unknown as SpawnFn;
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+			maxPoolSize: 4,
+			spawn,
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store = await Store.open(join(home, "gateway.db"), { authority });
+		try {
+			const port = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store,
+				client,
+				config: { serverMode: "attached", sandbox: true, transport: "persistent" },
+				authority,
+			});
+			const sessions: string[] = [];
+			for (let i = 0; i < 4; i++) {
+				const binding = await port.bind({ originKey: `slack/dm/POOL-QUEUED-${i}`, epoch: 1, repo: workspace });
+				sessions.push(binding.sessionId);
+				await port.send({
+					sessionId: binding.sessionId,
+					repo: workspace,
+					text: `active ${i}`,
+					opRef: `gw-pool-queued-${i}`,
+				});
+			}
+			while (invocations.length < 4 || invocations.some((invocation) => invocation.stdinLines.length === 0))
+				await Bun.sleep(1);
+			const fifth = await port.bind({ originKey: "slack/dm/POOL-QUEUED-4", epoch: 1, repo: workspace });
+			sessions.push(fifth.sessionId);
+			await port.send({
+				sessionId: fifth.sessionId,
+				repo: workspace,
+				text: "queued behind four active workers",
+				opRef: "gw-pool-queued-4",
+			});
+			while (!client.hasQueuedWaiters) await Bun.sleep(1);
+			expect(invocations).toHaveLength(4);
+
+			finishTurns[1]?.();
+			const deadline = Date.now() + 2_000;
+			while (invocations.length < 5 && Date.now() < deadline) await Bun.sleep(1);
+			expect(invocations).toHaveLength(5);
+			finishTurns[5]?.();
+			let status = await port.status({
+				sessionId: fifth.sessionId,
+				repo: workspace,
+				opRef: "gw-pool-queued-4",
+			});
+			while (status.status.status !== "terminal_ok" && Date.now() < deadline) {
+				await Bun.sleep(1);
+				status = await port.status({
+					sessionId: fifth.sessionId,
+					repo: workspace,
+					opRef: "gw-pool-queued-4",
+				});
+			}
+			expect(status.status.status).toBe("terminal_ok");
+			await client.stop();
+		} finally {
+			store.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("persists the agy operation intent before beforeWrite and fails closed on persistence errors", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-intent-order-"));
+		const workspace = join(home, "workspace");
+		const invocations: FakeTurnInvocation[] = [];
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+			spawn: makeFakeAgySpawn(invocations, () => ({ reply: "ok" })),
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store = await Store.open(join(home, "gateway.db"), { authority });
+		const originalMetaSet = store.core.metaSet.bind(store.core);
+		try {
+			const port = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+			});
+			const binding = await port.bind({ originKey: "slack/dm/INTENT-ORDER", epoch: 1, repo: workspace });
+			let seenIntent: { status?: string; submitted?: boolean } | undefined;
+			await port.send({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "ordered intent",
+				opRef: "gw-intent-1",
+				beforeWrite: () => {
+					const raw = store.core.metaGet(`agy_op:${binding.sessionId}:gw-intent-1`);
+					seenIntent = raw === undefined ? undefined : (JSON.parse(raw) as { status?: string; submitted?: boolean });
+				},
+			});
+			expect(seenIntent).toMatchObject({ status: "in_flight", submitted: false });
+			const deadline = Date.now() + 1_000;
+			let report = await port.status({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				opRef: "gw-intent-1",
+			});
+			while (report.status.status === "in_flight" && Date.now() < deadline) {
+				await Bun.sleep(1);
+				report = await port.status({ sessionId: binding.sessionId, repo: workspace, opRef: "gw-intent-1" });
+			}
+			expect(report.status.status).toBe("terminal_ok");
+
+			let beforeWriteCalls = 0;
+			store.core.metaSet = ((key: string, value: string) => {
+				if (key.startsWith(`agy_op:${binding.sessionId}:`)) throw new Error("meta store unavailable");
+				originalMetaSet(key, value);
+			}) as typeof store.core.metaSet;
+			await expect(
+				port.send({
+					sessionId: binding.sessionId,
+					repo: workspace,
+					text: "intent persist failure",
+					opRef: "gw-intent-fail-1",
+					beforeWrite: () => {
+						beforeWriteCalls += 1;
+					},
+				}),
+			).rejects.toThrow("meta store unavailable");
+			expect(beforeWriteCalls).toBe(0);
+			expect(store.core.metaGet(`agy_op:${binding.sessionId}:gw-intent-fail-1`)).toBeUndefined();
+			expect(invocations).toHaveLength(1);
+
+			store.core.metaSet = originalMetaSet as typeof store.core.metaSet;
+			beforeWriteCalls = 0;
+			await expect(
+				port.send({
+					sessionId: binding.sessionId,
+					repo: workspace,
+					text: "write fence rejects",
+					opRef: "gw-intent-fail-2",
+					beforeWrite: () => {
+						beforeWriteCalls += 1;
+						throw new Error("write fence rejects");
+					},
+				}),
+			).rejects.toThrow("write fence rejects");
+			expect(beforeWriteCalls).toBe(1);
+			expect(store.core.metaGet(`agy_op:${binding.sessionId}:gw-intent-fail-2`)).toBeUndefined();
+			expect(invocations).toHaveLength(1);
+
+			let failSubmissionWrite = true;
+			store.core.metaSet = ((key: string, value: string) => {
+				if (key.startsWith(`agy_op:${binding.sessionId}:`) && failSubmissionWrite) {
+					const payload = JSON.parse(value) as { submitted?: boolean; status?: string };
+					if (payload.submitted === true && payload.status === "in_flight")
+						throw new Error("submission metadata persist failure");
+				}
+				originalMetaSet(key, value);
+			}) as typeof store.core.metaSet;
+			await port.send({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "must not reach stdin",
+				opRef: "gw-intent-fail-3",
+			});
+			const failDeadline = Date.now() + 1_000;
+			let failed = await port.status({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				opRef: "gw-intent-fail-3",
+			});
+			while (failed.status.status === "in_flight" && Date.now() < failDeadline) {
+				await Bun.sleep(1);
+				failed = await port.status({ sessionId: binding.sessionId, repo: workspace, opRef: "gw-intent-fail-3" });
+			}
+			expect(failed.status.status).toBe("failed");
+			expect(failed.status.error?.code).toBe("agy_persist_failed");
+			expect(failed.status.outcome?.phase).toBe("submission");
+			expect(invocations[1]?.stdinLines ?? []).toHaveLength(0);
+			failSubmissionWrite = false;
+			store.core.metaSet = originalMetaSet as typeof store.core.metaSet;
+			await client.stop();
+		} finally {
+			store.core.metaSet = originalMetaSet as typeof store.core.metaSet;
+			store.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("reconciles a persisted non-submitted intent as submission-retryable", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-intent-reconcile-"));
+		const workspace = join(home, "workspace");
+		const dbPath = join(home, "gateway.db");
+		const invocations: FakeTurnInvocation[] = [];
+		const fake = makeFakeAgySpawn(invocations, () => ({ reply: "retry ok" }));
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+			spawn: fake,
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store1 = await Store.open(dbPath, { authority });
+		let closed1 = false;
+		let store2: Store | undefined;
+		try {
+			const port1 = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store1,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+			});
+			const binding = await port1.bind({ originKey: "slack/dm/INTENT-RECONCILE", epoch: 1, repo: workspace });
+			store1.core.metaSet(
+				`agy_op:${binding.sessionId}:gw-intent-crashed`,
+				JSON.stringify({
+					status: "in_flight",
+					submitted: false,
+					commandId: "cmd-crashed",
+					turnId: "turn-crashed",
+					acceptedAt: 1_000,
+					startedAt: 1_000,
+				}),
+			);
+			store1.close();
+			closed1 = true;
+			store2 = await Store.open(dbPath, { authority });
+			const port2 = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store2,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+			});
+			const report = await port2.status({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				opRef: "gw-intent-crashed",
+			});
+			expect(report.status.status).toBe("failed");
+			expect(report.status.error?.code).toBe("agy_not_submitted");
+			expect(report.status.outcome?.phase).toBe("submission");
+			expect(report.summaryCompleted).toBe(true);
+			const replacement = await port2.request({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "safe retry",
+				opRef: "gw-intent-retry",
+				waitTimeoutMs: 10,
+				maxWaitMs: 2_000,
+				pollMs: 5,
+			});
+			expect(replacement.status.status.status).toBe("terminal_ok");
+		} finally {
+			if (!closed1) store1.close();
+			store2?.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("migrates or invalidates persisted conversation model overrides for the agy engine", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-model-migrate-"));
+		const workspace = join(home, "workspace");
+		const agentDir = join(home, "gjc-agent");
+		await mkdir(agentDir, { recursive: true });
+		await Bun.write(
+			join(agentDir, "models.yml"),
+			[
+				"profiles:",
+				"  agy-balanced:",
+				"    model_mapping: { default: 'google-antigravity/gemini-4-pro:high' }",
+				"  gjc-only:",
+				"    model_mapping: { default: 'openai-codex/gpt-6-luna:high' }",
+			].join("\n"),
+		);
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store = await Store.open(join(home, "gateway.db"), { authority });
+		try {
+			store.transaction((tx) => {
+				store.bindings.modelSet(tx, "slack/dm/MODEL-OLD", { preset: "gjc-only" }, "owner");
+				store.bindings.modelSet(tx, "slack/dm/MODEL-GOOD", { preset: "agy-balanced" }, "owner");
+				store.bindings.modelSet(tx, "slack/dm/MODEL-LITERAL", "claude-opus-5-5:high", "owner");
+			});
+			const logs: string[] = [];
+			const port = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				gjcAgentDir: agentDir,
+				authority,
+				log: (line) => logs.push(line),
+			});
+			await port.bind({ originKey: "slack/dm/MODEL-WAIT", epoch: 1, repo: workspace });
+			expect(store.bindings.modelGet("slack/dm/MODEL-OLD")).toBeUndefined();
+			expect(store.bindings.modelGet("slack/dm/MODEL-GOOD")?.selection).toEqual({ preset: "gemini-4-pro:high" });
+			expect(store.bindings.modelGet("slack/dm/MODEL-LITERAL")?.selection).toBe("claude-opus-5-5:high");
+			expect(logs.some((line) => line.includes("agy_model_override_invalidated"))).toBe(true);
+			expect(logs.some((line) => line.includes("agy_model_override_migrated"))).toBe(true);
+		} finally {
+			store.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
 });

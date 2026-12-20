@@ -11,7 +11,7 @@ import { assertNoRestoreJournal } from "./offline";
 import { reapLeftoverWorkers } from "./ops/process-reaper";
 import { SloRecorder } from "./ops/slo";
 import { AgyClient, resolveAgyExecutable } from "./orchestrator/agy-client";
-import { AgySessionPort } from "./orchestrator/agy-session-port";
+import { AgySessionPort, migrateAgyModelOverrides } from "./orchestrator/agy-session-port";
 import {
 	type BrokerWaitOptions,
 	GlobalGjcClient,
@@ -211,6 +211,11 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 			database.replayJournal();
 			// Authority already checked in Store.open(); this assertion confirms immutability.
 			database.bindings.assertAuthority(authority);
+			if (agyClient) {
+				const migrated = await migrateAgyModelOverrides(database, config.gjc.agentDir, (line) => console.warn(line));
+				if (migrated.migrated > 0 || migrated.invalidated > 0)
+					console.info(`agy_model_overrides migrated=${migrated.migrated} invalidated=${migrated.invalidated}`);
+			}
 			// F92-C-P1-005: the Stage 0 floor is a boot gate, never an offline config check.
 			const client = broker;
 			await waitForBroker("preflight", () => client.preflight(), options.brokerWait);

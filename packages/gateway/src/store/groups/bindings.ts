@@ -818,6 +818,35 @@ export class BindingsGroup {
 		return { selection: parsed, ...(row.set_by === null ? {} : { setBy: row.set_by }), updatedAt: row.updated_at };
 	}
 
+	modelOverrides(): Array<{ readonly originKey: string } & ConversationModelRecord> {
+		const rows = this.#db
+			.prepare("SELECT origin_key, selection_json, set_by, updated_at FROM conversation_model ORDER BY origin_key")
+			.all() as Array<{
+			origin_key: string;
+			selection_json: string;
+			set_by: string | null;
+			updated_at: string;
+		}>;
+		const overrides: Array<{ readonly originKey: string } & ConversationModelRecord> = [];
+		for (const row of rows) {
+			let selection: unknown;
+			try {
+				selection = JSON.parse(row.selection_json);
+			} catch {
+				continue;
+			}
+			const parsed = parseModelSelection(selection);
+			if (!parsed) continue;
+			overrides.push({
+				originKey: row.origin_key,
+				selection: parsed,
+				...(row.set_by === null ? {} : { setBy: row.set_by }),
+				updatedAt: row.updated_at,
+			});
+		}
+		return overrides;
+	}
+
 	modelSet(tx: WriteTx, originKey: string, selection: GjcModelSelection, setBy?: string): void {
 		this.#db
 			.prepare(

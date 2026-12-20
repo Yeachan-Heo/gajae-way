@@ -237,8 +237,9 @@ function newReceipt(
 	uid: number | undefined,
 	now: number,
 	trigger: "update" | "manual",
+	skipBrokerUnit = false,
 ): RestartReceipt {
-	const commands = restartStackCommands(platform, uid);
+	const commands = restartStackCommands(platform, uid, { skipBrokerUnit });
 	return {
 		id,
 		trigger,
@@ -246,14 +247,14 @@ function newReceipt(
 		drainPrepared: false,
 		platform,
 		requestedAt: new Date(now).toISOString(),
-		steps: restartOrder(platform).map((spec, index) => ({
+		steps: restartOrder(platform, { skipBrokerUnit }).map((spec, index) => ({
 			label: spec.label,
 			...(platform === "darwin"
 				? { command: commands[index] }
 				: spec.id === "broker"
 					? { command: commands[0] }
 					: spec.id === "gateway"
-						? { command: commands[1] }
+						? { command: commands[skipBrokerUnit ? 0 : 1] }
 						: {}),
 			result: "pending",
 		})),
@@ -822,9 +823,11 @@ async function runRestartStackWithLease(
 			? dirname(deployedExecutable)
 			: undefined);
 	const binDir = installedBinDir ?? dirname(process.execPath);
+	const engineConfig = await readServiceEngineConfig(options.home);
+	const skipBrokerUnit = engineConfig.skipBrokerUnit;
 
 	const originalPids = new Map<string, number | undefined>();
-	for (const spec of restartOrder(platform)) {
+	for (const spec of restartOrder(platform, { skipBrokerUnit })) {
 		if (SERVICE_LEASES[spec.id] === undefined && (await isInstalled(spec.label)))
 			originalPids.set(spec.label, (await probe(spec.label))?.pid);
 	}
@@ -835,7 +838,7 @@ async function runRestartStackWithLease(
 	const receipt =
 		existing?.id === options.id
 			? existing
-			: newReceipt(options.id, platform, options.uid, now(), options.trigger ?? "manual");
+			: newReceipt(options.id, platform, options.uid, now(), options.trigger ?? "manual", skipBrokerUnit);
 	receipt.state = "running";
 	receipt.supervisorPid = process.pid;
 	await writeReceipt(options.home, receipt);
@@ -1000,7 +1003,6 @@ async function runRestartStackWithLease(
 	// Any later restart-stack, including manual, must apply the pending pin if it differs from current.
 	// This must happen before broker-host verification so it accepts the new version.
 	// The agy engine does not install or launch gjc, so there is no pin to validate or flip.
-	const engineConfig = await readServiceEngineConfig(options.home);
 	const requiresGjcBrokerProvisioning = engineConfig.engine !== "agy";
 	let pinnedGjcVersion = engineConfig.engine === "agy" ? undefined : options.gjcVersionToPinAfterBrokerRestart;
 	if (requiresGjcBrokerProvisioning && pinnedGjcVersion === undefined && binDir !== undefined) {
@@ -1064,6 +1066,13 @@ async function runRestartStackWithLease(
 			continue;
 		}
 		try {
+			if (step.label === "dev.gajaeway.broker" && skipBrokerUnit) {
+				step.result = "skipped";
+				step.detail = "broker service is not used with the embedded or external agy server";
+				delete step.command;
+				await writeReceipt(options.home, receipt);
+				continue;
+			}
 			const brokerManifestPath = homeLayout(options.home).brokerProvisionManifest;
 			const brokerManifest =
 				step.label === "dev.gajaeway.broker" && requiresGjcBrokerProvisioning
@@ -1598,7 +1607,15 @@ export async function launchRestartStack(
 		if (!options.servicesLeaseHeld) servicesLease = await acquireLease(options.home, "services");
 		if (await leaseHeld(options.home, "update"))
 			throw new LeaseHeldError("update", await readLeaseOwner(options.home, "update"));
-		const receipt = newReceipt(randomUUID(), platform, options.uid, Date.now(), options.trigger ?? "manual");
+		const engineConfig = await readServiceEngineConfig(options.home);
+		const receipt = newReceipt(
+			randomUUID(),
+			platform,
+			options.uid,
+			Date.now(),
+			options.trigger ?? "manual",
+			engineConfig.skipBrokerUnit,
+		);
 		await writeReceipt(options.home, receipt);
 		const worker = [...(options.worker ?? [...cliCommand(), "ops", "restart-stack"]), "--run", receipt.id];
 		const workerEnv = options.env ?? process.env;

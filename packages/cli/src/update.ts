@@ -293,6 +293,7 @@ async function installUpdatedServices(options: {
 	readonly deps: UpdateDeps;
 }): Promise<boolean> {
 	const { home, binDir, platform, noRestart, deps } = options;
+	const engineConfig = await readServiceEngineConfig(home);
 	const brokerProvisioned = await exists(homeLayout(home).brokerProvisionManifest);
 	const env: NodeJS.ProcessEnv = { ...(deps.env ?? process.env), GAJAEWAY_HOME: home };
 	const run = deps.serviceRunner ?? defaultUpdateCommandRunner;
@@ -306,6 +307,7 @@ async function installUpdatedServices(options: {
 		env,
 		configuredAdaptersOnly: true,
 		compareAndWrite: true,
+		run,
 		...deps.serviceOptions,
 	});
 	if (platform === "linux") {
@@ -314,7 +316,7 @@ async function installUpdatedServices(options: {
 			const enableUnits: string[] = [];
 			for (const spec of serviceSpecs()) {
 				if (!(await exists(join(binDir, spec.binary)))) continue;
-				if (spec.id === "broker" && !brokerProvisioned) continue;
+				if (spec.id === "broker" && (engineConfig.skipBrokerUnit || !brokerProvisioned)) continue;
 				if (
 					spec.id.startsWith("adapter-") &&
 					!(await Bun.file(join(home, `adapter-${spec.id.slice(8)}.json`)).exists())
@@ -325,7 +327,7 @@ async function installUpdatedServices(options: {
 			if (enableUnits.length > 0) await execute(["systemctl", "--user", "enable", ...enableUnits]);
 		}
 	}
-	return !brokerProvisioned;
+	return engineConfig.skipBrokerUnit ? false : !brokerProvisioned;
 }
 export async function runUpdate(options: RunUpdateOptions): Promise<UpdateResult> {
 	const deps = options.deps ?? {};

@@ -317,6 +317,8 @@ export class AgyClient implements RuntimeBrokerClient {
 	#version: string | undefined;
 	#respawns: number[] = [];
 	#onStartupWedge: ((wedge: BrokerStartupWedge) => void) | undefined;
+	#reclaimIdleSlot: ((subcommand: string) => Promise<boolean>) | undefined;
+	#reclaiming: Promise<boolean> | undefined;
 
 	constructor(options: AgyClientOptions) {
 		this.#options = options;
@@ -377,6 +379,24 @@ export class AgyClient implements RuntimeBrokerClient {
 	setMaxPoolSize(maxPoolSize: number | undefined): void {
 		this.#maxPoolSize = clampPoolSize(maxPoolSize);
 		this.#drainQueue();
+	}
+
+	get maxPoolSize(): number {
+		return this.#maxPoolSize;
+	}
+
+	get hasQueuedWaiters(): boolean {
+		return this.#queue.length > 0;
+	}
+
+	/**
+	 * Registers the session transport's cross-session reclaimer for idle
+	 * persistent workers. When every pool slot is held by resident workers, a
+	 * new turn or command invokes it to retire one idle worker and free a slot
+	 * instead of starving behind it until the queue timeout.
+	 */
+	setIdleSlotReclaimer(reclaimer: ((subcommand: string) => Promise<boolean>) | undefined): void {
+		this.#reclaimIdleSlot = reclaimer;
 	}
 
 	onGeneration(listener: BrokerGenerationListener): () => void {
@@ -636,6 +656,37 @@ export class AgyClient implements RuntimeBrokerClient {
 		subcommand: string,
 		signal?: AbortSignal,
 	): Promise<void> {
+		if (this.#stopped) {
+			throw new GjcCliUnavailableError("agy client stopped", subcommand);
+		}
+		if (signal?.aborted) throw new AgyTurnCancelledError();
+		if (this.#inflight >= this.#maxPoolSize && this.#queue.length === 0 && this.#reclaimIdleSlot) {
+			while (
+				this.#inflight >= this.#maxPoolSize &&
+				this.#queue.length === 0 &&
+				!this.#stopped &&
+				this.#reclaimIdleSlot
+			) {
+				if (signal?.aborted) throw new AgyTurnCancelledError();
+				let attempt = this.#reclaiming;
+				if (attempt === undefined) {
+					const reclaimer = this.#reclaimIdleSlot;
+					attempt = reclaimer(subcommand).finally(() => {
+						if (this.#reclaiming === attempt) this.#reclaiming = undefined;
+					});
+					this.#reclaiming = attempt;
+				}
+				let reclaimed = false;
+				try {
+					reclaimed = await attempt;
+				} catch (error) {
+					this.#log(
+						`agy idle slot reclamation failed: ${sanitizeDiagnostic(error instanceof Error ? error.message : String(error))}`,
+					);
+				}
+				if (!reclaimed) break;
+			}
+		}
 		if (this.#stopped) {
 			throw new GjcCliUnavailableError("agy client stopped", subcommand);
 		}

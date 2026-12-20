@@ -79,6 +79,43 @@ export interface AgyProcessControl {
 	kill(pid: number, signal: "SIGTERM" | "SIGKILL"): Promise<void>;
 }
 
+/**
+ * Migrates persisted conversation model overrides from a GJC configuration to
+ * AGY selections. Supported GJC profiles resolve to their AGY model id; overrides
+ * that cannot run on AGY are removed so the configured/default model can serve
+ * the next turn instead of failing forever with invalid_model. Owners can pick a
+ * replacement with /model.
+ */
+export async function migrateAgyModelOverrides(
+	database: Store,
+	agentDir: string | undefined,
+	log?: (line: string) => void,
+): Promise<{ readonly migrated: number; readonly invalidated: number }> {
+	let migrated = 0;
+	let invalidated = 0;
+	for (const override of database.bindings.modelOverrides()) {
+		const validation = await validateAgyModelSelection(override.selection, agentDir);
+		if (!validation.ok) {
+			database.transaction((tx) => {
+				database.bindings.modelClear(tx, override.originKey);
+			});
+			invalidated += 1;
+			log?.(
+				`agy_model_override_invalidated origin=${override.originKey} reason=${sanitizeDiagnostic(validation.error)}`,
+			);
+			continue;
+		}
+		if (!Bun.deepEquals(validation.selection, override.selection)) {
+			database.transaction((tx) => {
+				database.bindings.modelSet(tx, override.originKey, validation.selection, override.setBy ?? "agy-migration");
+			});
+			migrated += 1;
+			log?.(`agy_model_override_migrated origin=${override.originKey}`);
+		}
+	}
+	return { migrated, invalidated };
+}
+
 export interface AgySessionPortOptions {
 	readonly gatewayHome?: string;
 	readonly workspace: string;
@@ -95,6 +132,7 @@ export interface AgySessionPortOptions {
 	readonly sleep?: (ms: number) => Promise<void>;
 	readonly onSessionPrincipalDelivered?: () => void;
 	readonly processControl?: AgyProcessControl;
+	readonly log?: (line: string) => void;
 }
 
 interface AgyOperationRecord {
@@ -109,11 +147,13 @@ interface AgyOperationRecord {
 	pid?: number;
 	producerToken?: string;
 	status: "accepted" | "in_flight" | "terminal_ok" | "failed";
+	submitted: boolean;
 	terminalAt?: number;
 	replyText?: string;
 	stopReason?: string;
 	errorCode?: string;
 	errorMessage?: string;
+	errorPhase?: string;
 	contextUsage?: SessionContextUsage;
 	readonly completion: Promise<void>;
 	resolveCompletion: () => void;
@@ -121,6 +161,7 @@ interface AgyOperationRecord {
 
 interface PersistedAgyOperation {
 	readonly status: "accepted" | "in_flight" | "terminal_ok" | "failed";
+	readonly submitted?: boolean;
 	readonly commandId: string;
 	readonly turnId: string;
 	readonly acceptedAt: number;
@@ -133,6 +174,7 @@ interface PersistedAgyOperation {
 	readonly stopReason?: string;
 	readonly errorCode?: string;
 	readonly errorMessage?: string;
+	readonly errorPhase?: string;
 	readonly contextUsage?: SessionContextUsage;
 }
 
@@ -170,6 +212,7 @@ interface PersistentWorker {
 	};
 	recycleAfterTurn: boolean;
 	closed: boolean;
+	lastUsedAt: number;
 }
 
 interface ProducerFence {
@@ -360,6 +403,7 @@ function normalizeStatusReport(record: AgyOperationRecord | PersistedAgyOperatio
 							reason: record.errorCode ?? "agy_turn_failed",
 							code: record.errorCode ?? "agy_turn_failed",
 							message: record.errorMessage ?? "agy turn failed",
+							...(record.errorPhase === undefined ? {} : { phase: record.errorPhase }),
 						},
 					}
 				: {}),
@@ -533,6 +577,7 @@ export class AgySessionPort implements SessionPort {
 	readonly #sleep: (ms: number) => Promise<void>;
 	readonly #onSessionPrincipalDelivered?: () => void;
 	readonly #processControl: AgyProcessControl;
+	readonly #log?: (line: string) => void;
 	readonly #recovery: Promise<void>;
 	readonly #chains = new Map<string, Promise<void>>();
 	readonly #operations = new Map<string, AgyOperationRecord>();
@@ -581,7 +626,9 @@ export class AgySessionPort implements SessionPort {
 		this.#sleep = options.sleep ?? ((ms) => new Promise((done) => setTimeout(done, ms)));
 		this.#onSessionPrincipalDelivered = options.onSessionPrincipalDelivered;
 		this.#processControl = options.processControl ?? defaultAgyProcessControl;
+		this.#log = options.log;
 		this.#database.bindings.assertAuthority(this.#authority);
+		this.#client.setIdleSlotReclaimer(() => this.#reclaimIdlePersistentWorker());
 		this.#recovery = this.#reconcileInterruptedOperations();
 	}
 
@@ -838,16 +885,6 @@ export class AgySessionPort implements SessionPort {
 			await this.#closePersistentWorker(input.sessionId);
 		}
 
-		try {
-			// Recheck after asynchronous staging, immediately before the acceptance/write fence.
-			rejectExpired();
-			// Durable pre-write fence required by PersonaSessionManager & MonitorPropagator.
-			input.beforeWrite?.();
-		} catch (error) {
-			if (staged.dir) await rm(staged.dir, { recursive: true, force: true }).catch(() => {});
-			throw error;
-		}
-
 		const acceptedAt = this.#now();
 		const commandId = `agy-cmd-${randomUUID()}`;
 		const turnId = `agy-turn-${randomUUID()}`;
@@ -877,9 +914,32 @@ export class AgySessionPort implements SessionPort {
 			...(producerPid === undefined ? {} : { pid: producerPid }),
 			producerToken,
 			status: "in_flight",
+			submitted: false,
 			completion,
 			resolveCompletion,
 		};
+		let intentPersisted = false;
+		try {
+			// Recheck after asynchronous staging, immediately before the acceptance/write fence.
+			rejectExpired();
+			// Durably record the operation intent BEFORE crossing the caller's
+			// send-attempt boundary. A restart can then reconcile this op, and a
+			// persistence failure fails closed without invoking beforeWrite.
+			this.#persistOp(record);
+			intentPersisted = true;
+			// Durable pre-write fence required by PersonaSessionManager & MonitorPropagator.
+			input.beforeWrite?.();
+		} catch (error) {
+			if (intentPersisted) {
+				try {
+					this.#database.core.metaDelete(agyOperationMetaKey(input.sessionId, input.opRef));
+				} catch {
+					/* the store is already failing; recovery still sees submitted=false */
+				}
+			}
+			if (staged.dir) await rm(staged.dir, { recursive: true, force: true }).catch(() => {});
+			throw error;
+		}
 		this.#operations.set(opKey, record);
 		let sessionOps = this.#sessionOperations.get(input.sessionId);
 		if (!sessionOps) {
@@ -887,8 +947,6 @@ export class AgySessionPort implements SessionPort {
 			this.#sessionOperations.set(input.sessionId, sessionOps);
 		}
 		sessionOps.push(record);
-		// Persist acceptance before submission so a restart reconciles the op instead of forgetting it.
-		this.#persistOp(record);
 
 		const agyConversationId = this.#getAgyConversationId(input.sessionId);
 		this.#pendingStarts.add(input.sessionId);
@@ -1406,9 +1464,10 @@ export class AgySessionPort implements SessionPort {
 		this.#database.core.metaSet(agyModelMetaKey(sessionId), JSON.stringify(selection));
 	}
 
-	#persistOp(record: AgyOperationRecord): void {
+	#persistOp(record: AgyOperationRecord, options: { readonly bestEffort?: boolean } = {}): void {
 		const payload: PersistedAgyOperation = {
 			status: record.status,
+			submitted: record.submitted,
 			commandId: record.commandId,
 			turnId: record.turnId,
 			acceptedAt: record.acceptedAt,
@@ -1421,11 +1480,13 @@ export class AgySessionPort implements SessionPort {
 			...(record.stopReason === undefined ? {} : { stopReason: record.stopReason }),
 			...(record.errorCode === undefined ? {} : { errorCode: record.errorCode }),
 			...(record.errorMessage === undefined ? {} : { errorMessage: record.errorMessage }),
+			...(record.errorPhase === undefined ? {} : { errorPhase: record.errorPhase }),
 			...(record.contextUsage === undefined ? {} : { contextUsage: record.contextUsage }),
 		};
 		try {
 			this.#database.core.metaSet(agyOperationMetaKey(record.sessionId, record.opRef), JSON.stringify(payload));
-		} catch {
+		} catch (error) {
+			if (!options.bestEffort) throw error;
 			/* store may already be closed during shutdown */
 		}
 		if (record.status === "terminal_ok" || record.status === "failed") {
@@ -1614,16 +1675,25 @@ export class AgySessionPort implements SessionPort {
 		else this.#sessionOperations.set(sessionId, remaining);
 	}
 
-	#writeInterrupted(key: string, record: PersistedAgyOperation): void {
+	#writeInterrupted(
+		key: string,
+		record: PersistedAgyOperation,
+		failure: { readonly code: string; readonly message: string; readonly phase?: string } = {
+			code: "agy_interrupted",
+			message: "agy operation was interrupted by gateway restart",
+		},
+	): void {
 		const reconciled: PersistedAgyOperation = {
 			status: "failed",
+			submitted: record.submitted === true,
 			commandId: record.commandId,
 			turnId: record.turnId,
 			acceptedAt: record.acceptedAt,
 			startedAt: record.startedAt,
 			terminalAt: this.#now(),
-			errorCode: "agy_interrupted",
-			errorMessage: "agy operation was interrupted by gateway restart",
+			errorCode: failure.code,
+			errorMessage: failure.message,
+			...(failure.phase === undefined ? {} : { errorPhase: failure.phase }),
 			...(record.repo === undefined ? {} : { repo: record.repo }),
 			...(record.pid === undefined ? {} : { pid: record.pid }),
 			...(record.producerToken === undefined ? {} : { producerToken: record.producerToken }),
@@ -1636,6 +1706,7 @@ export class AgySessionPort implements SessionPort {
 	}
 
 	async #reconcileInterruptedOperations(): Promise<void> {
+		await migrateAgyModelOverrides(this.#database, this.#gjcAgentDir, this.#log);
 		const core = this.#database.core;
 		const keys = [...core.metaKeysInRange("agy_op:", "agy_op;")];
 		const unresolvedOpRefs = new Set<string>();
@@ -1644,6 +1715,14 @@ export class AgySessionPort implements SessionPort {
 			if (raw === undefined) continue;
 			const record = parsePersistedAgyOperation(raw);
 			if (!record || (record.status !== "accepted" && record.status !== "in_flight")) continue;
+			if (record.submitted === false) {
+				this.#writeInterrupted(key, record, {
+					code: "agy_not_submitted",
+					message: "agy operation was not submitted before gateway restart",
+					phase: "submission",
+				});
+				continue;
+			}
 			if (record.pid === undefined) {
 				this.#writeInterrupted(key, record);
 				continue;
@@ -1947,6 +2026,7 @@ export class AgySessionPort implements SessionPort {
 		message: string,
 	): void {
 		record.status = "failed";
+		record.submitted = false;
 		record.terminalAt = this.#now();
 		record.errorCode = code;
 		record.errorMessage = message;
@@ -1985,7 +2065,42 @@ export class AgySessionPort implements SessionPort {
 			"agy_launch_cancelled",
 			"agy host termination cancelled the pending launch",
 		);
-		this.#persistOp(record);
+		this.#persistOp(record, { bestEffort: true });
+		if (stagedDir) await rm(stagedDir, { recursive: true, force: true }).catch(() => {});
+		await this.#drainTails(record.sessionId, relay);
+		record.resolveCompletion();
+	}
+
+	/** Fails a launch closed when its durable pre-submission metadata could not be persisted. */
+	async #failPreSubmissionPersist(
+		record: AgyOperationRecord,
+		translator: AgyTurnFrameTranslator,
+		conversationId: string | undefined,
+		relay: TailHandle | undefined,
+		launch: AbortController,
+		error: unknown,
+		stagedDir?: string,
+	): Promise<void> {
+		this.#clearPendingLaunch(record.sessionId, launch);
+		this.#pendingStarts.delete(record.sessionId);
+		record.status = "failed";
+		record.submitted = false;
+		record.terminalAt = this.#now();
+		record.errorCode = "agy_persist_failed";
+		record.errorPhase = "submission";
+		record.errorMessage =
+			sanitizeDiagnostic(error instanceof Error ? error.message : String(error)) || "agy operation persistence failed";
+		this.#persistOp(record, { bestEffort: true });
+		for (const frame of translator.push({
+			event: "result",
+			conversationId: conversationId ?? "",
+			status: "ERROR",
+			response: "",
+			error: record.errorMessage,
+			finishedReason: record.errorCode,
+		})) {
+			this.#emitToTails(record.sessionId, relay, frame);
+		}
 		if (stagedDir) await rm(stagedDir, { recursive: true, force: true }).catch(() => {});
 		await this.#drainTails(record.sessionId, relay);
 		record.resolveCompletion();
@@ -2040,7 +2155,7 @@ export class AgySessionPort implements SessionPort {
 			record.errorCode = "spawn_failed";
 			record.errorMessage =
 				sanitizeDiagnostic(error instanceof Error ? error.message : String(error)) || "spawn failed";
-			this.#persistOp(record);
+			this.#persistOp(record, { bestEffort: true });
 			for (const frame of translator.push({
 				event: "result",
 				conversationId: conversationId ?? "",
@@ -2065,7 +2180,15 @@ export class AgySessionPort implements SessionPort {
 		this.#pendingStarts.delete(record.sessionId);
 		this.#clearPendingLaunch(record.sessionId, launch);
 		record.pid = child.pid;
-		this.#persistOp(record);
+		record.status = "in_flight";
+		record.submitted = true;
+		try {
+			this.#persistOp(record);
+		} catch (error) {
+			await this.#terminatePerTurnChild(child);
+			await this.#failPreSubmissionPersist(record, translator, conversationId, relay, launch, error, stagedDir);
+			return;
+		}
 		const active: ActiveTurnState = {
 			opRef: record.opRef,
 			child,
@@ -2199,7 +2322,7 @@ export class AgySessionPort implements SessionPort {
 				this.#activeTurns.delete(record.sessionId);
 			}
 			this.#touchActivity(record.sessionId, "idle");
-			this.#persistOp(record);
+			this.#persistOp(record, { bestEffort: true });
 			await this.#drainTails(record.sessionId, relay);
 			if (stagedDir) await rm(stagedDir, { recursive: true, force: true }).catch(() => {});
 			record.resolveCompletion();
@@ -2259,6 +2382,7 @@ export class AgySessionPort implements SessionPort {
 			await this.#finishCancelledLaunch(record, translator, conversationId, relay, launch);
 			return;
 		}
+		let spawnedWorker = false;
 		if (!worker) {
 			const args = this.#buildAgyArgs({ conversationId, model, effort });
 			let child: AgySpawnedProcess;
@@ -2293,7 +2417,7 @@ export class AgySessionPort implements SessionPort {
 				})) {
 					this.#emitToTails(record.sessionId, relay, frame);
 				}
-				this.#persistOp(record);
+				this.#persistOp(record, { bestEffort: true });
 				await this.#drainTails(record.sessionId, relay);
 				record.resolveCompletion();
 				return;
@@ -2311,14 +2435,27 @@ export class AgySessionPort implements SessionPort {
 				producerToken,
 				closed: false,
 				recycleAfterTurn: false,
+				lastUsedAt: this.#now(),
 			};
-			this.#persistentWorkers.set(record.sessionId, worker);
-			this.#pumpPersistentWorker(worker);
+			spawnedWorker = true;
 		}
 
 		record.pid = worker.child.pid;
 		record.producerToken = worker.producerToken;
-		this.#persistOp(record);
+		record.status = "in_flight";
+		record.submitted = true;
+		try {
+			this.#persistOp(record);
+		} catch (error) {
+			if (spawnedWorker) await this.#terminatePersistentWorker(worker);
+			await this.#failPreSubmissionPersist(record, translator, conversationId, relay, launch, error);
+			return;
+		}
+		if (spawnedWorker) {
+			this.#persistentWorkers.set(record.sessionId, worker);
+			this.#pumpPersistentWorker(worker);
+		}
+		worker.lastUsedAt = this.#now();
 		const active: ActiveTurnState = {
 			opRef: record.opRef,
 			child: worker.child,
@@ -2380,15 +2517,20 @@ export class AgySessionPort implements SessionPort {
 		} finally {
 			this.#pendingStarts.delete(record.sessionId);
 			this.#clearPendingLaunch(record.sessionId, launch);
+			worker.lastUsedAt = this.#now();
 			if (worker.recycleAfterTurn && !worker.closed) {
 				if (worker.activeTurn?.op === record) worker.activeTurn = undefined;
+				await this.#closePersistentWorker(record.sessionId);
+			} else if (!worker.closed && worker.activeTurn === undefined && this.#client.hasQueuedWaiters) {
+				// A turn is already queued for a pool slot. Retire this now-idle
+				// worker so its resident slot releases and the waiter can start.
 				await this.#closePersistentWorker(record.sessionId);
 			}
 			if (this.#activeTurns.get(record.sessionId) === active) {
 				this.#activeTurns.delete(record.sessionId);
 			}
 			this.#touchActivity(record.sessionId, "idle");
-			this.#persistOp(record);
+			this.#persistOp(record, { bestEffort: true });
 			await this.#drainTails(record.sessionId, relay);
 			record.resolveCompletion();
 		}
@@ -2488,6 +2630,19 @@ export class AgySessionPort implements SessionPort {
 		}
 	}
 
+	/** Retires the least-recently-used idle resident worker or reports none available. */
+	async #reclaimIdlePersistentWorker(): Promise<boolean> {
+		let candidate: PersistentWorker | undefined;
+		for (const worker of this.#persistentWorkers.values()) {
+			if (worker.closed || worker.activeTurn !== undefined) continue;
+			if (this.#activeTurns.has(worker.sessionId) || this.#pendingStarts.has(worker.sessionId)) continue;
+			if (candidate === undefined || worker.lastUsedAt < candidate.lastUsedAt) candidate = worker;
+		}
+		if (candidate === undefined) return false;
+		await this.#closePersistentWorker(candidate.sessionId);
+		return true;
+	}
+
 	async #closePersistentWorker(sessionId: string): Promise<void> {
 		const worker = this.#persistentWorkers.get(sessionId);
 		if (!worker) return;
@@ -2558,6 +2713,6 @@ export class AgySessionPort implements SessionPort {
 			record.errorCode = event.finishedReason ?? "agy_turn_failed";
 			record.errorMessage = event.error ?? `agy turn ended with status ${event.status}`;
 		}
-		this.#persistOp(record);
+		this.#persistOp(record, { bestEffort: true });
 	}
 }

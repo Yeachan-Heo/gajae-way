@@ -170,6 +170,11 @@ async function readBrokerEnvironment(path: string): Promise<Record<string, strin
 
 async function runAgyBrokerHost(config: GatewayConfig): Promise<number> {
 	const agyConfig = config.agy ?? { stateDir: homeLayout(config.home).agyStateDir };
+	if (agyConfig.attachExternalServer === true || (agyConfig.serverMode ?? "attached") === "embedded") {
+		throw new Error(
+			`broker host is not used with agy serverMode=${agyConfig.serverMode ?? "attached"}${agyConfig.attachExternalServer === true ? " attachExternalServer=true" : ""}`,
+		);
+	}
 	const stateDir = resolve(agyConfig.stateDir);
 	await mkdir(stateDir, { recursive: true, mode: 0o700 });
 	const exe = resolveAgyExecutable(agyConfig.executable);
