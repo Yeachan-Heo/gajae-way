@@ -9,14 +9,18 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
  * that the boundary it created is still the same kernel object before it
  * terminates and proves it empty. `provenance` records that the boundary was
  * established at launch, before lane work could spawn writers; records from
- * retrospective enrollment are never written.
+ * retrospective enrollment are never written. `workerUid` and `workerGids`
+ * record the hosted worker's credentials so containment proof can verify that
+ * the worker cannot migrate itself to a sibling or ancestor cgroup.
  */
 export interface SessionCgroupRecord {
-	readonly version: 2;
+	readonly version: 3;
 	readonly path: string;
 	readonly dev: number;
 	readonly ino: number;
 	readonly provenance: "launch";
+	readonly workerUid: number;
+	readonly workerGids: readonly number[];
 }
 
 export interface SessionCgroupScope {
@@ -42,6 +46,7 @@ const SESSION_CGROUP_PREFIX = "gajaeway-session-";
 const DEFAULT_KILL_TIMEOUT_MS = 5_000;
 const DEFAULT_KILL_POLL_MS = 25;
 const DEFAULT_MIGRATION_PASSES = 16;
+const MAX_CGROUP_TREE_ENTRIES = 4_096;
 
 /** Parses a persisted cgroup record; malformed records fail closed. */
 export function parseSessionCgroupRecord(raw: string | undefined): SessionCgroupRecord | undefined {
@@ -54,8 +59,9 @@ export function parseSessionCgroupRecord(raw: string | undefined): SessionCgroup
 	}
 	if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
 	const record = value as Record<string, unknown>;
+	const workerGids = record.workerGids;
 	if (
-		record.version !== 2 ||
+		record.version !== 3 ||
 		record.provenance !== "launch" ||
 		typeof record.path !== "string" ||
 		!isAbsolute(record.path) ||
@@ -64,10 +70,24 @@ export function parseSessionCgroupRecord(raw: string | undefined): SessionCgroup
 		record.dev < 0 ||
 		typeof record.ino !== "number" ||
 		!Number.isFinite(record.ino) ||
-		record.ino < 0
+		record.ino < 0 ||
+		typeof record.workerUid !== "number" ||
+		!Number.isSafeInteger(record.workerUid) ||
+		record.workerUid < 0 ||
+		!Array.isArray(workerGids) ||
+		workerGids.length > MAX_CGROUP_TREE_ENTRIES ||
+		!workerGids.every((gid): gid is number => typeof gid === "number" && Number.isSafeInteger(gid) && gid >= 0)
 	)
 		return undefined;
-	return { version: 2, path: record.path, dev: record.dev, ino: record.ino, provenance: "launch" };
+	return {
+		version: 3,
+		path: record.path,
+		dev: record.dev,
+		ino: record.ino,
+		provenance: "launch",
+		workerUid: record.workerUid,
+		workerGids: [...workerGids],
+	};
 }
 
 function decodePathField(value: string): string {
@@ -189,6 +209,66 @@ function descendantPids(children: ReadonlyMap<number, number[]>, rootPid: number
 	return found;
 }
 
+type ProcCredentials = { readonly uid: number; readonly gids: readonly number[] };
+
+function parseProcIdFields(line: string, prefix: string): number[] | undefined {
+	if (!line.startsWith(prefix)) return undefined;
+	const fields = line.slice(prefix.length).trim().split(/\s+/);
+	if (fields.length !== 4 || !fields.every((field) => /^\d+$/.test(field))) return undefined;
+	const values = fields.map(Number);
+	if (!values.every((value) => Number.isSafeInteger(value) && value >= 0)) return undefined;
+	return values;
+}
+
+function parseProcCredentials(raw: string): ProcCredentials | undefined {
+	let uid: number | undefined;
+	const gids = new Set<number>();
+	let sawGid = false;
+	for (const line of raw.split(/\r?\n/)) {
+		const uids = parseProcIdFields(line, "Uid:");
+		if (uids !== undefined) {
+			if (new Set(uids).size !== 1) return undefined;
+			uid = uids[0];
+			continue;
+		}
+		const lineGids = parseProcIdFields(line, "Gid:");
+		if (lineGids !== undefined) {
+			for (const gid of lineGids) gids.add(gid);
+			sawGid = true;
+			continue;
+		}
+		if (line.startsWith("Groups:")) {
+			const value = line.slice("Groups:".length).trim();
+			if (value.length > 0) {
+				const fields = value.split(/\s+/);
+				if (!fields.every((field) => /^\d+$/.test(field))) return undefined;
+				for (const field of fields) {
+					const gid = Number(field);
+					if (!Number.isSafeInteger(gid) || gid < 0) return undefined;
+					gids.add(gid);
+				}
+			}
+			continue;
+		}
+		const cap = /^Cap(?:Inh|Prm|Eff|Amb):\s+([0-9a-fA-F]+)\s*$/.exec(line);
+		if (cap !== null && /[1-9a-fA-F]/.test(cap[1] ?? "")) return undefined;
+	}
+	if (uid === undefined || !sawGid) return undefined;
+	return { uid, gids: [...gids].sort((a, b) => a - b) };
+}
+
+async function readProcCredentials(procRoot: string, pid: number): Promise<ProcCredentials | undefined> {
+	try {
+		return parseProcCredentials(await readFile(join(procRoot, String(pid), "status"), "utf8"));
+	} catch {
+		return undefined;
+	}
+}
+
+function sameGids(left: readonly number[], right: readonly number[]): boolean {
+	return left.length === right.length && left.every((gid, index) => gid === right[index]);
+}
+
 async function scopeMatchingPids(
 	procRoot: string,
 	stats: ReadonlyMap<number, ProcStat>,
@@ -225,7 +305,9 @@ function parsePopulated(events: string): number | undefined {
  * session. A host migrated into the directory once keeps every future child
  * there through ordinary Linux cgroup inheritance, including children that
  * setsid/daemonize, double-fork, clear their environment, chdir, and close
- * every inherited descriptor.
+ * every inherited descriptor. Termination only proves session-wide writer
+ * exclusion when the persisted worker identity cannot write the delegated
+ * cgroupfs to migrate itself into a sibling or ancestor cgroup.
  */
 export class SessionCgroupManager {
 	readonly #mountPoint: string;
@@ -316,12 +398,80 @@ export class SessionCgroupManager {
 		return await this.#verifyRecord(record, false);
 	}
 
+	#workerCanWrite(
+		stat: { readonly uid: number; readonly gid: number; readonly mode: number },
+		record: SessionCgroupRecord,
+	): boolean {
+		// A same-UID inode owner can chmod a cgroupfs entry back to writable, so
+		// ownership alone is an escape capability even without a write bit set.
+		if (stat.uid === record.workerUid) return true;
+		if ((stat.mode & 0o002) !== 0) return true;
+		if ((stat.mode & 0o020) !== 0 && record.workerGids.includes(stat.gid)) return true;
+		return false;
+	}
+
+	/**
+	 * Verifies that a hosted worker cannot migrate itself out of the session
+	 * cgroup through cgroupfs. A same-UID delegated subtree is writable by the
+	 * worker, so the boundary is refused fail-closed unless every cgroup
+	 * directory outside the session subtree (and every cgroup.procs target) is
+	 * unwritable by the worker identity. Migration within the session subtree is
+	 * harmless because cgroup.kill terminates the whole subtree.
+	 */
+	async #verifyWriterIsolation(record: SessionCgroupRecord): Promise<boolean> {
+		if (record.workerUid === 0) return false;
+		const budget = { remaining: MAX_CGROUP_TREE_ENTRIES };
+		try {
+			return await this.#cgroupTreeDeniesWorker(record, this.#mountPoint, budget);
+		} catch {
+			return false;
+		}
+	}
+
+	async #cgroupTreeDeniesWorker(
+		record: SessionCgroupRecord,
+		path: string,
+		budget: { remaining: number },
+	): Promise<boolean> {
+		if (path === record.path) return true;
+		if (budget.remaining-- <= 0) return false;
+		let pathStat: Awaited<ReturnType<typeof lstat>>;
+		try {
+			pathStat = await lstat(path);
+		} catch {
+			return false;
+		}
+		if (!pathStat.isDirectory() || pathStat.isSymbolicLink()) return false;
+		if (this.#workerCanWrite(pathStat, record)) return false;
+		try {
+			const procsStat = await lstat(join(path, CGROUP_PROCS));
+			if (!procsStat.isFile() || procsStat.isSymbolicLink()) return false;
+			if (this.#workerCanWrite(procsStat, record)) return false;
+		} catch {
+			return false;
+		}
+		let entries: readonly { readonly name: string; isDirectory(): boolean; isSymbolicLink(): boolean }[];
+		try {
+			entries = await readdir(path, { withFileTypes: true });
+		} catch {
+			return false;
+		}
+		for (const entry of entries) {
+			if (entry.isSymbolicLink()) return false;
+			if (!entry.isDirectory()) continue;
+			if (!(await this.#cgroupTreeDeniesWorker(record, join(path, entry.name), budget))) return false;
+		}
+		return true;
+	}
+
 	async #ensureDirectory(
 		identity: string,
 		existing: SessionCgroupRecord | undefined,
+		credentials: ProcCredentials,
 	): Promise<SessionCgroupRecord | undefined> {
 		if (existing !== undefined) {
 			if (!(await this.#verifyRecord(existing, true))) return undefined;
+			if (existing.workerUid !== credentials.uid || !sameGids(existing.workerGids, credentials.gids)) return undefined;
 			return existing;
 		}
 		const path = this.#sessionPath(identity);
@@ -345,11 +495,13 @@ export class SessionCgroupManager {
 		}
 		if (!stat.isDirectory() || stat.isSymbolicLink()) return undefined;
 		const record: SessionCgroupRecord = {
-			version: 2,
+			version: 3,
 			path,
 			dev: stat.dev,
 			ino: stat.ino,
 			provenance: "launch",
+			workerUid: credentials.uid,
+			workerGids: [...credentials.gids],
 		};
 		if (!(await this.#verifyRecord(record, true))) return undefined;
 		return record;
@@ -406,7 +558,9 @@ export class SessionCgroupManager {
 			if (!Number.isSafeInteger(hostPid) || hostPid <= 1 || hostPid === process.pid) return undefined;
 			const hostStat = await readProcStat(this.#procRoot, hostPid);
 			if (hostStat === undefined || hostStat.state.startsWith("Z")) return undefined;
-			const record = await this.#ensureDirectory(input.identity, input.existing);
+			const credentials = await readProcCredentials(this.#procRoot, hostPid);
+			if (credentials === undefined) return undefined;
+			const record = await this.#ensureDirectory(input.identity, input.existing, credentials);
 			if (record === undefined) return undefined;
 			const initialMembers = await this.#readMembers(record.path);
 			if (initialMembers === undefined) return undefined;
@@ -464,10 +618,15 @@ export class SessionCgroupManager {
 	/**
 	 * Terminates every process in the cgroup with cgroup.kill and verifies via
 	 * cgroup.events (`populated 0`) and an empty cgroup.procs that the kernel
-	 * boundary is empty. Any missing/unwritable interface fails closed.
+	 * boundary is empty. Before terminating, the persisted worker identity must
+	 * be unable to migrate out to any sibling or ancestor cgroup: individual
+	 * cgroup emptiness is not session-wide writer exclusion when a same-UID
+	 * worker can write the delegated cgroupfs. Any missing/unwritable
+	 * interface or unproven escape boundary fails closed.
 	 */
 	async terminateAndVerify(record: SessionCgroupRecord): Promise<boolean> {
 		if (!(await this.#verifyRecord(record, true))) return false;
+		if (!(await this.#verifyWriterIsolation(record))) return false;
 		try {
 			await writeFile(join(record.path, CGROUP_KILL), "1\n", "utf8");
 		} catch {

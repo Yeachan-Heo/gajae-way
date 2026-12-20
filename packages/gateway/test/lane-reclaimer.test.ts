@@ -388,6 +388,33 @@ test("a done lane past its grace period is removed and marked reclaimed", async 
 	}
 });
 
+test("registered quarantine in the deletion phase is unregistered and recovered instead of stranded", async () => {
+	const f = await fixture();
+	try {
+		const name = "registered-deletion-phase";
+		const paths = await managedWorktree(f, name);
+		persistJob(f.database, name, paths, "done", NOW - 2 * DAY);
+		const head = git(["rev-parse", `refs/heads/${paths.branch}`], paths.repositoryPath).trim();
+		const quarantinePath = quarantinePathFor(paths.worktreePath);
+		await rename(paths.worktreePath, quarantinePath);
+		rewriteSavedJobJson(f.database, name, (raw) => {
+			raw.reclaimIntentAt = new Date(NOW - DAY).toISOString();
+			raw.reclaimIntentState = "done";
+			raw.reclaimIntentUpdatedAt = raw.updatedAt;
+			raw.reclaimHeadSha = head;
+			raw.reclaimDeletingAt = new Date(NOW).toISOString();
+		});
+		expect(git(["worktree", "list", "--porcelain"], paths.repositoryPath)).toContain(paths.worktreePath);
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(1);
+		expect(existsSync(paths.worktreePath)).toBe(false);
+		expect(existsSync(quarantinePath)).toBe(false);
+		expect(savedJob(f.database, name).reclaimedAt).toBe(new Date(NOW).toISOString());
+		expect(git(["worktree", "list", "--porcelain"], paths.repositoryPath)).not.toContain(paths.worktreePath);
+	} finally {
+		await f.close();
+	}
+});
+
 test("interrupted recursive quarantine deletion resumes in the persisted deletion phase", async () => {
 	const f = await fixture();
 	try {

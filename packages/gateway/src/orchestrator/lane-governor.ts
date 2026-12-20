@@ -838,14 +838,12 @@ export class LaneGovernor {
 								return skipped;
 							}
 							const reclaimDeleting = record.reclaimDeletingAt !== undefined;
-							if (reclaimDeleting && worktreeRegistered) {
-								this.#log(`lane_reclaim_failed name=${name} reason=reclaim_deleting_still_registered`, "error");
-								return skipped;
-							}
 							const restoreQuarantine = async (): Promise<void> => {
-								// Restoring without a Git worktree registration would leave a
-								// checkout whose .git pointer is dangling; never do that.
-								if (!worktreeRegistered || quarantineInfo === undefined || existsSync(worktreePath)) return;
+								// Restoring after the deletion phase, or without a Git worktree
+								// registration, would leave a dangling or partial checkout; never
+								// do that.
+								if (reclaimDeleting || !worktreeRegistered || quarantineInfo === undefined || existsSync(worktreePath))
+									return;
 								try {
 									await rename(quarantinePath, worktreePath);
 								} catch (error) {
@@ -930,6 +928,44 @@ export class LaneGovernor {
 										await restoreQuarantine();
 										return skipped;
 									}
+								}
+								// Unregister the worktree before entering the persisted deletion
+								// phase, matching normal reclamation. A registered worktree in the
+								// deletion phase must stay recoverable instead of being stranded
+								// if removal throws or the gateway exits before pruning.
+								if (worktreeRegistered) {
+									const recoveryFilterOverrides = await worktreeFilterOverrides(quarantinePath, env);
+									if (recoveryFilterOverrides === undefined) {
+										this.#log(`lane_reclaim_skipped name=${name} reason=git_config_unreadable`, "warn");
+										return skipped;
+									}
+									const removed = await isolatedRunGit(
+										[...recoveryFilterOverrides, "worktree", "remove", "--", worktreePath],
+										{ cwd: repositoryPath, env },
+									);
+									if (removed.exitCode !== 0) {
+										const detail = sanitizeDiagnostic(removed.stderr.trim() || "unknown error");
+										this.#log(
+											`lane_reclaim_failed name=${name} reason=git_worktree_remove_failed detail=${detail}`,
+											"error",
+										);
+										return skipped;
+									}
+									let stillRegistered: boolean;
+									try {
+										stillRegistered = !(await worktreeIsUnregistered(repositoryPath, worktreePath, env));
+									} catch (error) {
+										this.#log(
+											`lane_reclaim_failed name=${name} reason=git_worktree_verify_failed detail=${sanitizeDiagnostic(diagnostic(error))}`,
+											"error",
+										);
+										return skipped;
+									}
+									if (stillRegistered) {
+										this.#log(`lane_reclaim_failed name=${name} reason=worktree_remains`, "error");
+										return skipped;
+									}
+									worktreeRegistered = false;
 								}
 								// Persist the destructive deletion phase before recursive removal so
 								// a crash mid-removal can resume against the same expected tree.

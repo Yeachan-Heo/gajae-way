@@ -90,23 +90,102 @@ test("persisted session cgroup records fail closed when malformed", () => {
 	expect(parseSessionCgroupRecord(JSON.stringify({ version: 1, path: "/tmp/x", dev: 1, ino: 2 }))).toBeUndefined();
 	expect(
 		parseSessionCgroupRecord(
-			JSON.stringify({ version: 2, provenance: "retrospective", path: "/tmp/x", dev: 1, ino: 2 }),
+			JSON.stringify({
+				version: 3,
+				provenance: "retrospective",
+				path: "/tmp/x",
+				dev: 1,
+				ino: 2,
+				workerUid: 1,
+				workerGids: [],
+			}),
 		),
 	).toBeUndefined();
 	expect(
-		parseSessionCgroupRecord(JSON.stringify({ version: 2, provenance: "launch", path: "relative", dev: 1, ino: 2 })),
+		parseSessionCgroupRecord(
+			JSON.stringify({
+				version: 3,
+				provenance: "launch",
+				path: "relative",
+				dev: 1,
+				ino: 2,
+				workerUid: 1,
+				workerGids: [],
+			}),
+		),
 	).toBeUndefined();
 	expect(
-		parseSessionCgroupRecord(JSON.stringify({ version: 2, provenance: "launch", path: "/tmp/x", dev: -1, ino: 2 })),
+		parseSessionCgroupRecord(
+			JSON.stringify({
+				version: 3,
+				provenance: "launch",
+				path: "/tmp/x",
+				dev: -1,
+				ino: 2,
+				workerUid: 1,
+				workerGids: [],
+			}),
+		),
 	).toBeUndefined();
 	expect(
-		parseSessionCgroupRecord(JSON.stringify({ version: 2, provenance: "launch", path: "/tmp/x", dev: 1, ino: 2 })),
+		parseSessionCgroupRecord(
+			JSON.stringify({
+				version: 2,
+				provenance: "launch",
+				path: "/tmp/x",
+				dev: 1,
+				ino: 2,
+				workerUid: 1,
+				workerGids: [],
+			}),
+		),
+	).toBeUndefined();
+	expect(
+		parseSessionCgroupRecord(
+			JSON.stringify({
+				version: 3,
+				provenance: "launch",
+				path: "/tmp/x",
+				dev: 1,
+				ino: 2,
+				workerUid: -1,
+				workerGids: [],
+			}),
+		),
+	).toBeUndefined();
+	expect(
+		parseSessionCgroupRecord(
+			JSON.stringify({
+				version: 3,
+				provenance: "launch",
+				path: "/tmp/x",
+				dev: 1,
+				ino: 2,
+				workerUid: 1,
+				workerGids: ["x"],
+			}),
+		),
+	).toBeUndefined();
+	expect(
+		parseSessionCgroupRecord(
+			JSON.stringify({
+				version: 3,
+				provenance: "launch",
+				path: "/tmp/x",
+				dev: 1,
+				ino: 2,
+				workerUid: 1000,
+				workerGids: [4, 1000],
+			}),
+		),
 	).toEqual({
-		version: 2,
+		version: 3,
 		provenance: "launch",
 		path: "/tmp/x",
 		dev: 1,
 		ino: 2,
+		workerUid: 1000,
+		workerGids: [4, 1000],
 	});
 });
 
@@ -164,7 +243,15 @@ cgroupTest("a session cgroup migrates existing descendants and kills detached de
 		await waitFor(() => processAlive(detachedPid));
 		expect(await manager.isMember(record!, detachedPid)).toBe(true);
 
-		expect(await manager.terminateAndVerify(record!)).toBe(true);
+		// The delegated cgroup is owned by the same UID as the test worker, so
+		// migration to a sibling cgroup is possible and proof fails closed.
+		expect(await manager.terminateAndVerify(record!)).toBe(false);
+		expect(processAlive(host.pid)).toBe(true);
+
+		// A distinct, non-owner worker identity cannot write the delegated cgroupfs;
+		// termination under that provable boundary empties the cgroup subtree.
+		const isolatedRecord = { ...record!, workerUid: 65_534, workerGids: [] as const };
+		expect(await manager.terminateAndVerify(isolatedRecord)).toBe(true);
 		expect(processAlive(host.pid)).toBe(false);
 		expect(processAlive(scoped.pid)).toBe(false);
 		expect(processAlive(detachedPid)).toBe(false);
@@ -186,103 +273,111 @@ cgroupTest("containment refuses unavailable boundaries and malformed records", a
 	});
 	expect(record).toBeUndefined();
 	const bogus = {
-		version: 2 as const,
+		version: 3 as const,
 		provenance: "launch" as const,
 		path: join(manager.basePath, "does-not-exist"),
 		dev: 0,
 		ino: 0,
+		workerUid: 65_534,
+		workerGids: [] as const,
 	};
 	expect(await manager.verify(bogus)).toBe(false);
 	expect(await manager.terminateAndVerify(bogus)).toBe(false);
 });
 
-cgroupTest("BrokerSessionPort binds work-lane hosts into a cgroup and proves containment across restart", async () => {
-	const manager = cgroups!;
-	const directory = await mkdtemp(join(tmpdir(), "gajaeway-session-bind-"));
-	const home = join(directory, "home");
-	const repo = join(directory, "repo");
-	await mkdir(home, { recursive: true });
-	await mkdir(repo, { recursive: true });
-	const sleep = Bun.which("sleep") ?? "/bin/sleep";
-	let host: ReturnType<typeof Bun.spawn> | undefined;
-	let recordPath: string | undefined;
-	const database = await Store.open(join(directory, "gateway.sqlite"));
-	const authority = { canonicalAgentDir: home, identity: `gjc:${home}` };
-	database.transaction((tx) =>
-		database.bindings.initializeAuthority(tx, authority, database.inspectBrokerAuthority().populated),
-	);
-	try {
-		const loop = "while :; do sleep 1; done";
-		host = Bun.spawn(["sh", "-c", loop, "sdk session-host-internal"], { stdout: "ignore", stderr: "ignore" });
-		await waitFor(() => processAlive(host!.pid));
-		const sessionId = "s-bind";
-		const run: CliRunner = async (args) => {
-			if (args.includes("session.create")) {
-				return {
-					exitCode: 0,
-					stdout: JSON.stringify({ ok: true, result: { sessionId } }),
-					stderr: "",
-				};
-			}
-			if (args.includes("inspect")) {
-				return {
-					exitCode: 0,
-					stdout: JSON.stringify({
-						ok: true,
-						result: {
-							session: {
-								sessionId,
-								live: true,
-								deleted: false,
-								pid: host!.pid,
-								locator: { cwd: repo },
+cgroupTest(
+	"BrokerSessionPort binds work-lane hosts into a cgroup and refuses same-UID containment proof across restart",
+	async () => {
+		const manager = cgroups!;
+		const directory = await mkdtemp(join(tmpdir(), "gajaeway-session-bind-"));
+		const home = join(directory, "home");
+		const repo = join(directory, "repo");
+		await mkdir(home, { recursive: true });
+		await mkdir(repo, { recursive: true });
+		const sleep = Bun.which("sleep") ?? "/bin/sleep";
+		let host: ReturnType<typeof Bun.spawn> | undefined;
+		let recordPath: string | undefined;
+		const database = await Store.open(join(directory, "gateway.sqlite"));
+		const authority = { canonicalAgentDir: home, identity: `gjc:${home}` };
+		database.transaction((tx) =>
+			database.bindings.initializeAuthority(tx, authority, database.inspectBrokerAuthority().populated),
+		);
+		try {
+			const loop = "while :; do sleep 1; done";
+			host = Bun.spawn(["sh", "-c", loop, "sdk session-host-internal"], { stdout: "ignore", stderr: "ignore" });
+			await waitFor(() => processAlive(host!.pid));
+			const sessionId = "s-bind";
+			const run: CliRunner = async (args) => {
+				if (args.includes("session.create")) {
+					return {
+						exitCode: 0,
+						stdout: JSON.stringify({ ok: true, result: { sessionId } }),
+						stderr: "",
+					};
+				}
+				if (args.includes("inspect")) {
+					return {
+						exitCode: 0,
+						stdout: JSON.stringify({
+							ok: true,
+							result: {
+								session: {
+									sessionId,
+									live: true,
+									deleted: false,
+									pid: host!.pid,
+									locator: { cwd: repo },
+								},
 							},
-						},
-					}),
-					stderr: "",
-				};
-			}
-			throw new Error(`unexpected command ${args.join(" ")}`);
-		};
-		const port = new BrokerSessionPort({
-			database,
-			authority,
-			gatewayHome: home,
-			cli: run,
-			tailRunner: new TailRunner({ stream: noRelay, repo }),
-			sleep: async () => {},
-			sessionCgroups: manager,
-		});
-		const binding = await port.bind({ originKey: "work/task/bind-lane", epoch: 0, repo });
-		expect(binding.sessionId).toBe(sessionId);
-		const metaKey = sessionCgroupMetaKey(authority.canonicalAgentDir, sessionId);
-		const record = parseSessionCgroupRecord(database.core.metaGet(metaKey));
-		expect(record).toBeDefined();
-		expect(record?.provenance).toBe("launch");
-		recordPath = record?.path;
-		expect(await manager.isMember(record!, host.pid)).toBe(true);
+						}),
+						stderr: "",
+					};
+				}
+				throw new Error(`unexpected command ${args.join(" ")}`);
+			};
+			const port = new BrokerSessionPort({
+				database,
+				authority,
+				gatewayHome: home,
+				cli: run,
+				tailRunner: new TailRunner({ stream: noRelay, repo }),
+				sleep: async () => {},
+				sessionCgroups: manager,
+			});
+			const binding = await port.bind({ originKey: "work/task/bind-lane", epoch: 0, repo });
+			expect(binding.sessionId).toBe(sessionId);
+			const metaKey = sessionCgroupMetaKey(authority.canonicalAgentDir, sessionId);
+			const record = parseSessionCgroupRecord(database.core.metaGet(metaKey));
+			expect(record).toBeDefined();
+			expect(record?.provenance).toBe("launch");
+			expect(record?.workerUid).toBe(process.getuid?.());
+			expect(record?.workerGids).toContain(process.getgid?.());
+			recordPath = record?.path;
+			expect(await manager.isMember(record!, host.pid)).toBe(true);
 
-		// A fresh port instance over the same durable database/record proves the
-		// persisted boundary terminates and empties the cgroup.
-		const restarted = new BrokerSessionPort({
-			database,
-			authority,
-			gatewayHome: home,
-			cli: run,
-			tailRunner: new TailRunner({ stream: noRelay, repo }),
-			sleep: async () => {},
-			sessionCgroups: manager,
-		});
-		expect(await restarted.hostWritersContainmentProven({ sessionId, repo })).toBe(true);
-		expect(processAlive(host.pid)).toBe(false);
-		expect(await manager.isMember(record!, host.pid)).toBe(false);
-	} finally {
-		if (host !== undefined) await killAndWait(host.pid);
-		if (recordPath !== undefined) await removeCgroup(manager, recordPath);
-		database.close();
-		await rm(directory, { recursive: true, force: true });
-	}
-});
+			// A fresh port instance over the same durable record sees that the
+			// delegated cgroup is same-UID writable, so it refuses containment proof
+			// and leaves the host alive instead of treating cgroup emptiness as proof.
+			const restarted = new BrokerSessionPort({
+				database,
+				authority,
+				gatewayHome: home,
+				cli: run,
+				tailRunner: new TailRunner({ stream: noRelay, repo }),
+				sleep: async () => {},
+				sessionCgroups: manager,
+			});
+			expect(await restarted.hostWritersContainmentProven({ sessionId, repo })).toBe(false);
+			expect(processAlive(host.pid)).toBe(true);
+			expect(await manager.isMember(record!, host.pid)).toBe(true);
+		} finally {
+			if (host !== undefined) await killAndWait(host.pid);
+			if (recordPath !== undefined) await removeCgroup(manager, recordPath);
+			database.close();
+			await rm(directory, { recursive: true, force: true });
+		}
+	},
+);
 
 cgroupTest("reusing a live work host without launch provenance does not persist containment proof", async () => {
 	const manager = cgroups!;
@@ -421,6 +516,45 @@ cgroupTest("containment proof refuses a live host outside its persisted cgroup w
 		if (outside !== undefined) await killAndWait(outside.pid);
 		if (recordPath !== undefined) await removeCgroup(manager, recordPath);
 		database.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+cgroupTest("containment proof refuses a delegated boundary with an escaped sibling-cgroup writer", async () => {
+	const manager = cgroups!;
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-session-sibling-"));
+	const sleep = Bun.which("sleep") ?? "/bin/sleep";
+	let host: ReturnType<typeof Bun.spawn> | undefined;
+	let escaped: ReturnType<typeof Bun.spawn> | undefined;
+	let recordPath: string | undefined;
+	let siblingPath: string | undefined;
+	try {
+		const loop = "while :; do sleep 1; done";
+		host = Bun.spawn(["sh", "-c", loop, "sdk session-host-internal"], { stdout: "ignore", stderr: "ignore" });
+		escaped = Bun.spawn([sleep, "300"], { stdout: "ignore", stderr: "ignore" });
+		await waitFor(() => processAlive(host!.pid) && processAlive(escaped!.pid));
+		const record = await manager.contain({
+			identity: sessionCgroupIdentity(directory, "sibling-escape"),
+			hostPid: host.pid,
+		});
+		expect(record).toBeDefined();
+		recordPath = record?.path;
+		expect(await manager.isMember(record!, host.pid)).toBe(true);
+		// A same-UID descendant can create a sibling cgroup under the gateway's
+		// delegated subtree and migrate itself out of the session boundary.
+		siblingPath = join(manager.basePath, `gajaeway-session-escape-${process.pid}-${randomUUID()}`);
+		await mkdir(siblingPath, { mode: 0o700 });
+		await writeFile(join(siblingPath, "cgroup.procs"), `${escaped.pid}\n`, "utf8");
+		expect(await manager.isMember(record!, escaped.pid)).toBe(false);
+
+		expect(await manager.terminateAndVerify(record!)).toBe(false);
+		expect(processAlive(escaped.pid)).toBe(true);
+		expect(processAlive(host.pid)).toBe(true);
+	} finally {
+		if (host !== undefined) await killAndWait(host.pid);
+		if (escaped !== undefined) await killAndWait(escaped.pid);
+		if (siblingPath !== undefined) await removeCgroup(manager, siblingPath);
+		if (recordPath !== undefined) await removeCgroup(manager, recordPath);
 		await rm(directory, { recursive: true, force: true });
 	}
 });
