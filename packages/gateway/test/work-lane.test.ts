@@ -14769,22 +14769,32 @@ test("operator retire drains a task-cwd writer and restores its late file", asyn
 		const repository = job.lane.repositoryPath;
 		if (!repository) throw new Error("managed repository missing");
 		const ready = join(f.directory, "writer-ready");
-		const writer = Bun.spawn(["sh", "-c", `: > "${ready}"; sleep 0.2; printf 'late process\\n' > late-process.txt`], {
-			cwd: worktreePath,
-			stdout: "ignore",
-			stderr: "ignore",
-		});
+		// Hold the writer's cwd until retirement fences the checkout, then write into the
+		// fenced tree. A fixed sleep races retirement's precheck: if the write lands first,
+		// the dirty checkout legitimately refuses retirement instead of draining the writer.
+		const writer = Bun.spawn(
+			[
+				"sh",
+				"-c",
+				`: > "${ready}"; while [ -d "${worktreePath}" ]; do sleep 0.01; done; printf 'late process\\n' > late-process.txt`,
+			],
+			{
+				cwd: worktreePath,
+				stdout: "ignore",
+				stderr: "ignore",
+			},
+		);
 		try {
 			await until(() => existsSync(ready));
 			f.port.complete(result.opRef, "test complete");
 			await until(() => f.db.work.workAttemptOpen().length === 0);
 			const retired = await f.lanes.retire(name, "operator");
-			await writer.exited;
 			expect(retired.retired).toBe(true);
 			if (retired.retired) {
 				expect(retired.worktreeKept).toBeDefined();
 				expect(retired.worktreeKept).toContain("dirty checkout");
 			}
+			await writer.exited;
 			expect(await Bun.file(join(worktreePath, "late-process.txt")).text()).toBe("late process\n");
 			expect(existsSync(repository)).toBe(true);
 		} finally {
