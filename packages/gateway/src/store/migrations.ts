@@ -462,6 +462,21 @@ function ensureMonitorFirstAttemptBindObservations(host: MigrationHost): void {
 		);
 	`);
 }
+
+/** Retire unclassifiable pre-schema-65 reaction rows; idempotent across merged v65 branches. */
+function retireLegacyReactionRows(host: MigrationHost): void {
+	const hasContext = Boolean(
+		host.database
+			.statement("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'conversation_context'")
+			.get(),
+	);
+	if (hasContext)
+		host.database
+			.statement(
+				"UPDATE conversation_context SET consumed_at = ? WHERE consumed_at IS NULL AND message_id LIKE 'reaction/%'",
+			)
+			.run(new Date().toISOString());
+}
 /** Late-answer recall dedupe schema; idempotent so the merged v55 collision heals too. */
 function ensureRecallDedupeSchema(host: MigrationHost): void {
 	// Minimal fixtures can reach v55 without the v3 recall table. Production
@@ -1927,17 +1942,23 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 		host.withTransaction(() => ensureMonitorRetryBudgetSchema(host));
 	}
 	if (current < 65) {
-		// Durable event-linked first-attempt bind failure observations. Recovered
-		// inline retries do not transition the event to failed, but census still
-		// needs them in the same event cohort as the denominator. The migration's
-		// applied_at marks the start of durable observation coverage.
+		// Schema-64 databases already ran the retry-budget migration, so follow-up
+		// schema changes must land in this migration to affect existing installations.
+		// Merge both concurrent v65 changes: durable event-linked first-attempt bind
+		// observations (their applied_at marks census coverage start) and retiring
+		// unclassifiable pre-fix reaction rows plus the legacy `/monitor` Slack cutover.
+		// The base reaction producer used the synthetic `reaction/...` message-id
+		// namespace; never match ordinary message text that merely starts `[reaction]`.
 		host.withTransaction(() => {
 			ensureMonitorFirstAttemptBindObservations(host);
+			retireLegacyReactionRows(host);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(65, new Date().toISOString());
 		});
 	} else if (current >= 65) {
+		// Heal databases stamped 65 by either concurrent branch: ensure the observation
+		// table exists and finish retiring pending legacy reaction rows idempotently.
 		const tableExists = Boolean(
 			host.database
 				.statement(
@@ -1945,6 +1966,9 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 				)
 				.get(),
 		);
-		if (!tableExists) host.withTransaction(() => ensureMonitorFirstAttemptBindObservations(host));
+		host.withTransaction(() => {
+			if (!tableExists) ensureMonitorFirstAttemptBindObservations(host);
+			retireLegacyReactionRows(host);
+		});
 	}
 }

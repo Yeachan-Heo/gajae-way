@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { createLaneJobRecord, LANE_JOB_SCHEMA_VERSION, parseLaneJobRecord } from "@gajae-gateway/subsession";
 import { MonitorRegistry } from "../src/monitors/registry";
 import { LATEST_SCHEMA_VERSION, Store } from "../src/store";
+import { HISTORY_RETENTION_MS } from "../src/store/groups/inbox";
 
 test("coverage storage fences schema-45 binaries on fresh databases and upgrades", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-coverage-schema-"));
@@ -884,7 +885,7 @@ test("migration 63 promotes schema-62 legacy reports with validated owners and f
 
 		const migrated = await Store.open(path);
 		try {
-			expect(migrated.schemaVersion).toBe(65);
+			expect(migrated.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
 			expect(LATEST_SCHEMA_VERSION).toBe(65);
 			const persistedJson = migrated.work.laneJobJson(jobId);
 			if (persistedJson === undefined) throw new Error("migrated job missing");
@@ -909,7 +910,7 @@ test("migration 63 promotes schema-62 legacy reports with validated owners and f
 		}
 		const reopened = await Store.open(path);
 		try {
-			expect(reopened.schemaVersion).toBe(65);
+			expect(reopened.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
 			const reopenedJson = reopened.work.laneJobJson(jobId);
 			if (reopenedJson === undefined) throw new Error("reopened job missing");
 			expect(parseLaneJobRecord(reopenedJson).retainedReports).toHaveLength(3);
@@ -918,7 +919,9 @@ test("migration 63 promotes schema-62 legacy reports with validated owners and f
 		}
 		const persisted = new Database(path, { readonly: true });
 		try {
-			expect(persisted.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 65 });
+			expect(persisted.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
+				version: LATEST_SCHEMA_VERSION,
+			});
 		} finally {
 			persisted.close();
 		}
@@ -1469,6 +1472,37 @@ test("a schema-64 observation-only database repairs the skipped retry-budget mig
 			).toEqual([[64], [65]]);
 		} finally {
 			after.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("an existing schema-64 database records a fresh migration-65 /monitor cutover timestamp", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-schema64-monitor-cutover-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const initial = await Store.open(path);
+		initial.close();
+		const legacyAppliedAt = "2020-01-01T00:00:00.000Z";
+		const raw = new Database(path);
+		try {
+			raw.exec("DELETE FROM schema_migrations WHERE version >= 65");
+			raw.query("UPDATE schema_migrations SET applied_at = ? WHERE version = 64").run(legacyAppliedAt);
+		} finally {
+			raw.close();
+		}
+		const upgraded = await Store.open(path);
+		try {
+			expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+			const appliedAt = upgraded.core.schemaMigrationAppliedAt(65);
+			expect(appliedAt).toBeDefined();
+			expect(Date.parse(appliedAt as string)).toBeGreaterThan(Date.parse(legacyAppliedAt));
+			expect(upgraded.inbox.slackMonitorCommandLegacyCutoffMs()).toBe(
+				Date.parse(appliedAt as string) - HISTORY_RETENTION_MS,
+			);
+		} finally {
+			upgraded.close();
 		}
 	} finally {
 		await rm(directory, { recursive: true, force: true });
