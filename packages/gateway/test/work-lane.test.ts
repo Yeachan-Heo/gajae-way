@@ -4181,6 +4181,7 @@ test("three durable output read claims retain 1s/5s eligibility across restart",
 		reads++;
 		return { status: "absent", code: "output_pending" };
 	};
+	f.port.fetchAssistantSince = async () => undefined;
 	const result = await started(f, "a", origin);
 	f.port.complete(result.opRef, "not published");
 	await until(() => reads === 1);
@@ -6592,6 +6593,52 @@ test("#562 a missing receipt stays open during turn activity and recovery until 
 	expect(f.job().attempts[0]?.endState).toBe("terminal_missing_receipt");
 });
 
+test("#924 unrecoverable output_pending reads the transcript before posting the lane placeholder", async () => {
+	let now = Date.now();
+	const f = await fixture({ now: () => now });
+	const result = await started(f, "a", origin);
+	f.port.fetchWorkerOutput = async () => ({ status: "absent", code: "output_pending" });
+	f.port.complete(result.opRef, "unused operation output");
+	f.port.appendAssistant(result.sessionId, "transcript recovered answer", Date.now(), "stop");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.reads === 1);
+	now += 1000;
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.reads === 2);
+	now += 5000;
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
+	expect(f.db.work.workAttemptGet(result.opRef)?.output.reads).toBe(3);
+	expect(f.job().attempts[0]?.endState).toBe("completed");
+	expect(f.notices.map((notice) => notice.text)).toEqual(["[lane a] completed: transcript recovered answer"]);
+});
+
+test("#924 missing-receipt lane settlement prefers the transcript over final_response_missing", async () => {
+	let now = Date.now();
+	const f = await fixture({ now: () => now });
+	const result = await started(f, "a", origin);
+	f.port.status = async (input) => ({
+		operationRef: input.opRef,
+		status: { status: "terminal_ok", receiptState: "missing", outcome: { reason: "end_turn" } },
+		summaryCompleted: true,
+	});
+	f.port.fetchWorkerOutput = async () => ({ status: "absent", code: "output_pending" });
+	f.port.appendAssistant(result.sessionId, "recovered after missing receipt", Date.now(), "stop");
+	f.port.emitTurnEnd(result.sessionId, result.opRef, "agent_end");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.reads === 1);
+	now += 1000;
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.reads === 2);
+	now += 5000;
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	expect(runtime.terminal?.reasonCode).toBe("terminal_missing_receipt");
+	expect(runtime.output).toMatchObject({
+		reads: 3,
+		disposition: "unavailable",
+		excerpt: "recovered after missing receipt",
+	});
+	expect(f.notices.map((notice) => notice.text)).toEqual([
+		"[lane a] attempt_ended: terminal_missing_receipt: recovered after missing receipt",
+	]);
+});
+
 for (const endEvidence of ["idle", "dead", "receipt", "cancelled"] as const) {
 	test(`a persisted missing-receipt terminal recovers via ${endEvidence} without ending live execution`, async () => {
 		let now = Date.now();
@@ -7668,6 +7715,7 @@ test("a receipt still missing after the output budget stays held with a non-loss
 			Date.now(),
 		);
 	};
+	f.port.fetchAssistantSince = async () => undefined;
 	await until(() => reads === 1);
 	now += 1000;
 	await until(() => reads === 2);
