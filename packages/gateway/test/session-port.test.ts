@@ -14,6 +14,7 @@ import { isDefinitiveSteerRejection } from "../src/orchestrator/persona-session"
 import {
 	BrokerSessionPort,
 	CREATE_HOLD_BASE_MS,
+	hostWritersContained,
 	isPermanentBindFailure,
 	isPermanentRefusal,
 	linuxProcessPathState,
@@ -1545,6 +1546,47 @@ test("linux procfs path inspection treats EACCES as inaccessible rather than wri
 			readdir: async () => ["3"],
 		}),
 	).toBe("clear");
+});
+
+test("inaccessible pre-existing processes must prove path state clear before writer exclusion", async () => {
+	const uid = typeof process.getuid === "function" ? process.getuid() : 0;
+	const rows = [
+		{ pid: 100, ppid: 1, pgid: 100, uid, stat: "S" },
+		{ pid: 200, ppid: 1, pgid: 200, uid, stat: "S" },
+	];
+	const seen: number[] = [];
+	expect(
+		await hostWritersContained(100, "scope", ["/tmp/worktree"], {
+			rows,
+			scopeState: async (pid) => {
+				seen.push(pid);
+				return "inaccessible";
+			},
+			pathState: async () => "clear",
+		}),
+	).toBe(true);
+	expect(seen).toContain(200);
+	expect(
+		await hostWritersContained(100, "scope", ["/tmp/worktree"], {
+			rows,
+			scopeState: async () => "inaccessible",
+			pathState: async () => "inaccessible",
+		}),
+	).toBe(false);
+	expect(
+		await hostWritersContained(100, "scope", ["/tmp/worktree"], {
+			rows,
+			scopeState: async () => "clear",
+			pathState: async (pid) => (pid === 200 ? "match" : "clear"),
+		}),
+	).toBe(false);
+	expect(
+		await hostWritersContained(100, "scope", ["/tmp/worktree"], {
+			rows,
+			scopeState: async () => "clear",
+			pathState: async () => "unreadable",
+		}),
+	).toBe(false);
 });
 
 test("reusing a pre-feature live host refreshes its principal credential via idle close and resume", async () => {

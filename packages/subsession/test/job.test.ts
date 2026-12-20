@@ -7,6 +7,7 @@ import {
 	clearCompletionCheck,
 	closeAttempt,
 	createLaneJobRecord,
+	isValidIntegrationRef,
 	type JobAttempt,
 	LANE_JOB_SCHEMA_VERSION,
 	LaneJobError,
@@ -279,10 +280,43 @@ describe("durable record schema: versioned, frozen, fail-closed", () => {
 		expect(reclaimed.reclaimedAt).toBe(NOW.toISOString());
 		expect(reclaimed.reclaimIntentAt).toBe(NOW.toISOString());
 		expect(reclaimed.reclaimHeadSha).toBe("a".repeat(40));
+		const deleting = parseLaneJobRecord(
+			JSON.stringify({
+				...created,
+				state: "done",
+				attempts: [{ ...attempt(), endedAt: NOW.toISOString(), endState: "completed" }],
+				reclaimIntentAt: NOW.toISOString(),
+				reclaimIntentState: "done",
+				reclaimIntentUpdatedAt: NOW.toISOString(),
+				reclaimHeadSha: "a".repeat(40),
+				reclaimDeletingAt: NOW.toISOString(),
+			}),
+		);
+		expect(deleting.reclaimDeletingAt).toBe(NOW.toISOString());
+		expect(() =>
+			parseLaneJobRecord(
+				JSON.stringify({
+					...created,
+					state: "done",
+					attempts: [{ ...attempt(), endedAt: NOW.toISOString(), endState: "completed" }],
+					reclaimDeletingAt: NOW.toISOString(),
+				}),
+			),
+		).toThrow(/reclaimDeletingAt requires/);
 		// Dev v5 semantics accepted only versions 1-5, so a v6 record carrying
 		// #834 reclamation/integration provenance is unreadable to them rather
 		// than normalized with those landing-proof fields silently dropped.
 		expect(() => parseLaneJobRecord(JSON.stringify({ ...record(), schemaVersion: 7 }))).toThrow(/schemaVersion/);
+	});
+
+	test("accepts valid Git branch names with + for integration provenance", () => {
+		expect(isValidIntegrationRef("feature/a+b")).toBe(true);
+		expect(isValidIntegrationRef("release/v1.0+meta")).toBe(true);
+		expect(isValidIntegrationRef("dev")).toBe(true);
+		expect(isValidIntegrationRef("--upload-pack=x")).toBe(false);
+		expect(isValidIntegrationRef("a..b")).toBe(false);
+		expect(isValidIntegrationRef("bad name")).toBe(false);
+		expect(isValidIntegrationRef("glob/*")).toBe(false);
 	});
 
 	test("reads a version-1 record without repository metadata", () => {

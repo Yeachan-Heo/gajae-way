@@ -87,10 +87,23 @@ async function removeCgroup(manager: SessionCgroupManager, path: string | undefi
 test("persisted session cgroup records fail closed when malformed", () => {
 	expect(parseSessionCgroupRecord(undefined)).toBeUndefined();
 	expect(parseSessionCgroupRecord("not json")).toBeUndefined();
-	expect(parseSessionCgroupRecord(JSON.stringify({ version: 1, path: "relative", dev: 1, ino: 2 }))).toBeUndefined();
-	expect(parseSessionCgroupRecord(JSON.stringify({ version: 1, path: "/tmp/x", dev: -1, ino: 2 }))).toBeUndefined();
-	expect(parseSessionCgroupRecord(JSON.stringify({ version: 1, path: "/tmp/x", dev: 1, ino: 2 }))).toEqual({
-		version: 1,
+	expect(parseSessionCgroupRecord(JSON.stringify({ version: 1, path: "/tmp/x", dev: 1, ino: 2 }))).toBeUndefined();
+	expect(
+		parseSessionCgroupRecord(
+			JSON.stringify({ version: 2, provenance: "retrospective", path: "/tmp/x", dev: 1, ino: 2 }),
+		),
+	).toBeUndefined();
+	expect(
+		parseSessionCgroupRecord(JSON.stringify({ version: 2, provenance: "launch", path: "relative", dev: 1, ino: 2 })),
+	).toBeUndefined();
+	expect(
+		parseSessionCgroupRecord(JSON.stringify({ version: 2, provenance: "launch", path: "/tmp/x", dev: -1, ino: 2 })),
+	).toBeUndefined();
+	expect(
+		parseSessionCgroupRecord(JSON.stringify({ version: 2, provenance: "launch", path: "/tmp/x", dev: 1, ino: 2 })),
+	).toEqual({
+		version: 2,
+		provenance: "launch",
 		path: "/tmp/x",
 		dev: 1,
 		ino: 2,
@@ -172,7 +185,13 @@ cgroupTest("containment refuses unavailable boundaries and malformed records", a
 		hostPid: 2_147_000_000,
 	});
 	expect(record).toBeUndefined();
-	const bogus = { version: 1 as const, path: join(manager.basePath, "does-not-exist"), dev: 0, ino: 0 };
+	const bogus = {
+		version: 2 as const,
+		provenance: "launch" as const,
+		path: join(manager.basePath, "does-not-exist"),
+		dev: 0,
+		ino: 0,
+	};
 	expect(await manager.verify(bogus)).toBe(false);
 	expect(await manager.terminateAndVerify(bogus)).toBe(false);
 });
@@ -239,6 +258,7 @@ cgroupTest("BrokerSessionPort binds work-lane hosts into a cgroup and proves con
 		const metaKey = sessionCgroupMetaKey(authority.canonicalAgentDir, sessionId);
 		const record = parseSessionCgroupRecord(database.core.metaGet(metaKey));
 		expect(record).toBeDefined();
+		expect(record?.provenance).toBe("launch");
 		recordPath = record?.path;
 		expect(await manager.isMember(record!, host.pid)).toBe(true);
 
@@ -259,6 +279,70 @@ cgroupTest("BrokerSessionPort binds work-lane hosts into a cgroup and proves con
 	} finally {
 		if (host !== undefined) await killAndWait(host.pid);
 		if (recordPath !== undefined) await removeCgroup(manager, recordPath);
+		database.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+cgroupTest("reusing a live work host without launch provenance does not persist containment proof", async () => {
+	const manager = cgroups!;
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-session-retrospective-"));
+	const home = join(directory, "home");
+	const repo = join(directory, "repo");
+	await mkdir(home, { recursive: true });
+	await mkdir(repo, { recursive: true });
+	let host: ReturnType<typeof Bun.spawn> | undefined;
+	const database = await Store.open(join(directory, "gateway.sqlite"));
+	const authority = { canonicalAgentDir: home, identity: `gjc:${home}` };
+	database.transaction((tx) =>
+		database.bindings.initializeAuthority(tx, authority, database.inspectBrokerAuthority().populated),
+	);
+	try {
+		const loop = "while :; do sleep 1; done";
+		host = Bun.spawn(["sh", "-c", loop, "sdk session-host-internal"], { stdout: "ignore", stderr: "ignore" });
+		await waitFor(() => processAlive(host!.pid));
+		const sessionId = "s-retrospective";
+		const originKey = "work/task/retrospective-lane";
+		const owned = database.transaction((tx) =>
+			database.bindings.recordOwnedBinding(tx, {
+				authority,
+				sessionId,
+				originKey,
+				epoch: 0,
+				repo,
+			}),
+		);
+		expect(owned).toBe(true);
+		database.core.metaSet(`session_principal_delivered:${originKey}`, `0:${sessionId}`);
+		const run: CliRunner = async (args) => {
+			if (!args.includes("inspect")) throw new Error(`unexpected command ${args.join(" ")}`);
+			return {
+				exitCode: 0,
+				stdout: JSON.stringify({
+					ok: true,
+					result: {
+						session: { sessionId, live: true, deleted: false, pid: host!.pid, locator: { cwd: repo } },
+					},
+				}),
+				stderr: "",
+			};
+		};
+		const port = new BrokerSessionPort({
+			database,
+			authority,
+			gatewayHome: home,
+			cli: run,
+			tailRunner: new TailRunner({ stream: noRelay, repo }),
+			sleep: async () => {},
+			sessionCgroups: manager,
+		});
+		await expect(port.bind({ originKey, epoch: 0, repo })).resolves.toMatchObject({ sessionId });
+		const metaKey = sessionCgroupMetaKey(authority.canonicalAgentDir, sessionId);
+		expect(parseSessionCgroupRecord(database.core.metaGet(metaKey))).toBeUndefined();
+		expect(await port.hostWritersContainmentProven({ sessionId, repo })).toBe(false);
+		expect(processAlive(host!.pid)).toBe(true);
+	} finally {
+		if (host !== undefined) await killAndWait(host.pid);
 		database.close();
 		await rm(directory, { recursive: true, force: true });
 	}

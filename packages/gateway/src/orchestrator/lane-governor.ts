@@ -130,6 +130,7 @@ function reclaimSnapshotKey(record: LaneJobRecord): string {
 		record.reclaimIntentState ?? null,
 		record.reclaimIntentUpdatedAt ?? null,
 		record.reclaimHeadSha ?? null,
+		record.reclaimDeletingAt ?? null,
 		record.doneHeadSha ?? null,
 		record.lane.branch,
 		record.lane.worktreePath,
@@ -836,6 +837,11 @@ export class LaneGovernor {
 								);
 								return skipped;
 							}
+							const reclaimDeleting = record.reclaimDeletingAt !== undefined;
+							if (reclaimDeleting && worktreeRegistered) {
+								this.#log(`lane_reclaim_failed name=${name} reason=reclaim_deleting_still_registered`, "error");
+								return skipped;
+							}
 							const restoreQuarantine = async (): Promise<void> => {
 								// Restoring without a Git worktree registration would leave a
 								// checkout whose .git pointer is dangling; never do that.
@@ -876,6 +882,8 @@ export class LaneGovernor {
 										repositoryPath,
 										reclaimIntent.headSha,
 										quarantineBudget,
+										reclaimDeleting,
+										{ currentRoot: quarantinePath, originalRoot: worktreePath },
 									);
 									if (bytes.status === "error") {
 										this.#log(`lane_reclaim_skipped name=${name} reason=git_status_failed`, "warn");
@@ -897,6 +905,7 @@ export class LaneGovernor {
 										quarantinePath,
 										repositoryPath,
 										quarantineBudget,
+										{ currentRoot: quarantinePath, originalRoot: worktreePath },
 									);
 									if (quarantineCleanliness.status === "error") {
 										this.#log(`lane_reclaim_skipped name=${name} reason=git_status_failed`, "warn");
@@ -921,6 +930,12 @@ export class LaneGovernor {
 										await restoreQuarantine();
 										return skipped;
 									}
+								}
+								// Persist the destructive deletion phase before recursive removal so
+								// a crash mid-removal can resume against the same expected tree.
+								if (!this.#markReclaimDeleting(name, record, now, reclaimIntent.headSha)) {
+									this.#log(`lane_reclaim_failed name=${name} reason=job_changed_after_intent`, "error");
+									return skipped;
 								}
 								try {
 									await rm(quarantinePath, { recursive: true, force: true });
@@ -1061,6 +1076,21 @@ export class LaneGovernor {
 								};
 							}
 						}
+						const nestedHistory = await reclaimNestedRepositoryHistory(worktreePath, repositoryPath);
+						if (nestedHistory !== undefined) {
+							this.#log(
+								`lane_reclaim_skipped name=${name} reason=nested_repository_history detail=${sanitizeDiagnostic(nestedHistory)}`,
+								"warn",
+							);
+							cacheable = true;
+							return {
+								reclaimed: false,
+								eligible: false,
+								bytes: 0,
+								dirty: false,
+								unprovenLanding: false,
+							};
+						}
 						const filterOverrides = await worktreeFilterOverrides(worktreePath, env);
 						if (filterOverrides === undefined) {
 							this.#log(`lane_reclaim_skipped name=${name} reason=git_config_unreadable`, "warn");
@@ -1171,6 +1201,7 @@ export class LaneGovernor {
 								quarantinePath,
 								repositoryPath,
 								worktreeBudget,
+								{ currentRoot: quarantinePath, originalRoot: worktreePath },
 							);
 							if (movedCleanliness.status === "error") {
 								this.#log(`lane_reclaim_skipped name=${name} reason=git_status_failed`, "warn");
@@ -1243,6 +1274,12 @@ export class LaneGovernor {
 									`lane_reclaim_failed name=${name} reason=git_worktree_verify_failed detail=${sanitizeDiagnostic(diagnostic(error))}`,
 									"error",
 								);
+								return skipped;
+							}
+							// Persist the destructive deletion phase before recursive removal so
+							// an interrupted delete can resume against the same expected tree.
+							if (!this.#markReclaimDeleting(name, record, now, headSha)) {
+								this.#log(`lane_reclaim_failed name=${name} reason=job_changed_after_intent`, "error");
 								return skipped;
 							}
 							try {
@@ -1453,6 +1490,39 @@ export class LaneGovernor {
 		return true;
 	}
 
+	#markReclaimDeleting(name: string, expected: LaneJobRecord, now: number, headSha: string): boolean {
+		const current = this.#job(name);
+		if (
+			!current ||
+			current === "corrupt" ||
+			current.reclaimedAt !== undefined ||
+			current.state !== expected.state ||
+			current.updatedAt !== expected.updatedAt ||
+			current.attempts.some((attempt) => attempt.endedAt === undefined) ||
+			this.activeLanes().some((lane) => lane.name === name) ||
+			currentReclaimIntent(current)?.headSha !== headSha
+		)
+			return false;
+		if (current.reclaimDeletingAt !== undefined) return true;
+		const deletingRecord: LaneJobRecord = {
+			...current,
+			reclaimDeletingAt: new Date(now).toISOString(),
+		};
+		const { laneKey } = laneJobIdentity(name);
+		this.#database.transaction((tx) =>
+			this.#database.work.putLaneJob(tx, {
+				jobId: deletingRecord.jobId,
+				laneKey,
+				state: deletingRecord.state,
+				createdAt: deletingRecord.createdAt,
+				updatedAt: deletingRecord.updatedAt,
+				lane: deletingRecord.lane,
+				json: JSON.stringify(deletingRecord),
+			}),
+		);
+		return true;
+	}
+
 	#markReclaimed(name: string, expected: LaneJobRecord, now: number): boolean {
 		const current = this.#job(name);
 		if (
@@ -1471,6 +1541,7 @@ export class LaneGovernor {
 			reclaimIntentState: _reclaimIntentState,
 			reclaimIntentUpdatedAt: _reclaimIntentUpdatedAt,
 			reclaimHeadSha: _reclaimHeadSha,
+			reclaimDeletingAt: _reclaimDeletingAt,
 			...rest
 		} = current;
 		const reclaimedRecord: LaneJobRecord = { ...rest, updatedAt: at, reclaimedAt: at };
@@ -1556,7 +1627,9 @@ export class LaneGovernor {
 				GIT_CONFIG_NOSYSTEM: "1",
 				GIT_CONFIG_GLOBAL: "/dev/null",
 				GIT_ALLOW_PROTOCOL: "file:git:http:https:ssh",
-				GIT_SSH_COMMAND: "ssh -F /dev/null -o BatchMode=yes",
+				// Keep batch mode (no interactive prompts) but allow the trusted gateway
+				// user's SSH config (host aliases, ports, IdentityFile, ProxyJump).
+				GIT_SSH_COMMAND: "ssh -o BatchMode=yes",
 				GIT_ALTERNATE_OBJECT_DIRECTORIES: join(repositoryPath, "objects"),
 			};
 			const recordedBase = record.integrationRef;
@@ -1583,24 +1656,22 @@ export class LaneGovernor {
 				});
 			const init = await git(["init", "--bare", "--template="]);
 			if (init.exitCode !== 0) return { ok: false, reason: "proof_init_failed" };
-			// HTTPS uses the gateway user's global credential helpers; SSH uses the
-			// trusted gateway agent socket and known_hosts. Git repo/config overrides
-			// stay blocked and the scratch cwd remains the proof repository.
+			// HTTPS uses the gateway user's trusted global credential helpers; SSH uses
+			// the trusted gateway agent socket, known_hosts, and ~/.ssh/config.
+			// Worker-controlled Git config stays isolated (/dev/null) and the scratch
+			// cwd remains the proof repository.
 			const sshOrigin = /^ssh:\/\//i.test(origin) || /^[^/@:\s]+@[^/:\s]+:.+/.test(origin);
-			const fetchEnv = /^https?:\/\//i.test(origin)
-				? {
-						...env,
-						HOME: process.env.HOME,
-						XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
-						GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL,
-					}
-				: sshOrigin
-					? {
-							...env,
-							...(process.env.HOME === undefined ? {} : { HOME: process.env.HOME }),
-							...(process.env.SSH_AUTH_SOCK === undefined ? {} : { SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK }),
-						}
-					: env;
+			const fetchEnv: Record<string, string | undefined> = { ...env };
+			if (/^https?:\/\//i.test(origin)) {
+				if (process.env.HOME !== undefined) fetchEnv.HOME = process.env.HOME;
+				if (process.env.XDG_CONFIG_HOME !== undefined) fetchEnv.XDG_CONFIG_HOME = process.env.XDG_CONFIG_HOME;
+				if (process.env.GIT_CONFIG_GLOBAL !== undefined) fetchEnv.GIT_CONFIG_GLOBAL = process.env.GIT_CONFIG_GLOBAL;
+				else delete fetchEnv.GIT_CONFIG_GLOBAL;
+			} else if (sshOrigin) {
+				if (process.env.HOME !== undefined) fetchEnv.HOME = process.env.HOME;
+				if (process.env.SSH_AUTH_SOCK !== undefined) fetchEnv.SSH_AUTH_SOCK = process.env.SSH_AUTH_SOCK;
+				if (process.env.SSH_AGENT_PID !== undefined) fetchEnv.SSH_AGENT_PID = process.env.SSH_AGENT_PID;
+			}
 			const fetch = await git(
 				[
 					"-c",
@@ -3300,6 +3371,58 @@ type TreeEntry = {
 	readonly oid: string;
 };
 
+type CheckoutRelocation = { readonly currentRoot: string; readonly originalRoot: string };
+
+function relocatedOriginalPath(path: string, relocation: CheckoutRelocation | undefined): string | undefined {
+	if (relocation === undefined) return resolve(path);
+	const rel = relative(resolve(relocation.currentRoot), resolve(path));
+	if (rel.length === 0) return resolve(relocation.originalRoot);
+	if (rel.startsWith("..") || isAbsolute(rel)) return undefined;
+	return join(resolve(relocation.originalRoot), rel);
+}
+
+function fallbackCheckoutGitDir(root: string, relocation: CheckoutRelocation | undefined): string | undefined {
+	try {
+		const dotGit = join(root, ".git");
+		const stat = lstatSync(dotGit);
+		if (stat.isDirectory() && !stat.isSymbolicLink()) return realpathSync(dotGit);
+		if (!stat.isFile() || stat.isSymbolicLink()) return undefined;
+		const raw = readFileSync(dotGit, "utf8");
+		const line = stripGitNewline(raw);
+		if (!line.startsWith("gitdir: ")) return undefined;
+		const recorded = line.slice("gitdir: ".length);
+		if (!recorded) return undefined;
+		let candidate: string;
+		if (isAbsolute(recorded)) candidate = recorded;
+		else {
+			const original = relocatedOriginalPath(root, relocation);
+			if (original === undefined) return undefined;
+			candidate = resolve(original, recorded);
+		}
+		const resolved = realpathSync(candidate);
+		const gitStat = lstatSync(resolved);
+		if (!gitStat.isDirectory() || gitStat.isSymbolicLink()) return undefined;
+		return resolved;
+	} catch {
+		return undefined;
+	}
+}
+
+async function resolveCheckoutGitDir(
+	root: string,
+	env: Record<string, string | undefined>,
+	budget: ReclaimWorktreeBudget,
+	relocation: CheckoutRelocation | undefined,
+): Promise<string | undefined> {
+	const probe = await budgetedRunGit(
+		["rev-parse", "--absolute-git-dir"],
+		{ cwd: root, env, maxOutputBytes: RECLAIM_PROOF_MAX_OUTPUT_BYTES },
+		budget,
+	);
+	if (probe.exitCode === 0 && probe.stdout.trim()) return probe.stdout.trim();
+	return fallbackCheckoutGitDir(root, relocation);
+}
+
 function parseTreeEntries(stdout: string): Map<string, TreeEntry> {
 	const entries = new Map<string, TreeEntry>();
 	for (const record of stdout.split("\0")) {
@@ -3343,6 +3466,8 @@ async function worktreeMatchesCommit(
 	env: Record<string, string | undefined>,
 	depth: number,
 	budget: ReclaimWorktreeBudget,
+	allowMissing = false,
+	relocation?: CheckoutRelocation,
 ): Promise<boolean> {
 	if (depth > 8) throw new Error("submodule nesting too deep");
 	const topLevel = depth === 0;
@@ -3396,20 +3521,28 @@ async function worktreeMatchesCommit(
 							continue;
 						}
 						if (tracked.kind !== "gitlink") return false;
+						const subGitDir = await resolveCheckoutGitDir(abs, env, budget, relocation);
+						if (subGitDir === undefined) return false;
 						const subHead = await budgetedRunGit(
-							["rev-parse", "--verify", "HEAD^{commit}"],
+							["--git-dir", subGitDir, "--work-tree", abs, "rev-parse", "--verify", "HEAD^{commit}"],
 							{ cwd: abs, env, maxOutputBytes: RECLAIM_PROOF_MAX_OUTPUT_BYTES },
 							budget,
 						);
 						if (subHead.exitCode !== 0 || subHead.stdout.trim() !== tracked.oid) return false;
-						const subGitDir = await budgetedRunGit(
-							["rev-parse", "--absolute-git-dir"],
-							{ cwd: abs, env, maxOutputBytes: RECLAIM_PROOF_MAX_OUTPUT_BYTES },
-							budget,
-						);
-						if (subGitDir.exitCode !== 0) return false;
-						const subObjects = join(resolve(subGitDir.stdout.trim()), "objects");
-						if (!(await worktreeMatchesCommit(abs, tracked.oid, subObjects, env, depth + 1, budget))) return false;
+						const subObjects = join(resolve(subGitDir), "objects");
+						if (
+							!(await worktreeMatchesCommit(
+								abs,
+								tracked.oid,
+								subObjects,
+								env,
+								depth + 1,
+								budget,
+								allowMissing,
+								relocation,
+							))
+						)
+							return false;
 						seen.add(rel);
 						continue;
 					}
@@ -3448,7 +3581,7 @@ async function worktreeMatchesCommit(
 					seen.add(rel);
 				}
 			}
-			return seen.size === entries.size;
+			return allowMissing || seen.size === entries.size;
 		} finally {
 			await rm(treeScratch, { recursive: true, force: true });
 		}
@@ -3504,13 +3637,15 @@ async function indexMatchesCommit(
 	env: Record<string, string | undefined>,
 	budget: ReclaimWorktreeBudget,
 	depth = 0,
+	gitArgs: readonly string[] = [],
+	relocation?: CheckoutRelocation,
 ): Promise<boolean> {
 	if (depth > 8) throw new Error("submodule nesting too deep");
 	const topLevel = depth === 0;
 	if (topLevel) budget.begin();
 	try {
 		const tree = await budgetedRunGit(
-			["ls-tree", "-r", "-z", "--full-tree", commitSha],
+			[...gitArgs, "ls-tree", "-r", "-z", "--full-tree", commitSha],
 			{
 				cwd: worktreePath,
 				env: { ...env, GIT_ALTERNATE_OBJECT_DIRECTORIES: objectDir },
@@ -3520,7 +3655,7 @@ async function indexMatchesCommit(
 		);
 		if (tree.exitCode !== 0) throw new Error(tree.stderr.trim() || "ls-tree failed");
 		const expected = parseTreeEntries(tree.stdout);
-		const index = await budgetedRunGit(["ls-files", "--stage", "-z"], { cwd: worktreePath, env }, budget);
+		const index = await budgetedRunGit([...gitArgs, "ls-files", "--stage", "-z"], { cwd: worktreePath, env }, budget);
 		if (index.exitCode !== 0) throw new Error(index.stderr.trim() || "ls-files failed");
 		const actual = parseIndexEntries(index.stdout);
 		if (actual === undefined || actual.size !== expected.size) return false;
@@ -3543,20 +3678,18 @@ async function indexMatchesCommit(
 				return false;
 			}
 			if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
+			const subGitDir = await resolveCheckoutGitDir(subPath, env, budget, relocation);
+			if (subGitDir === undefined) return false;
+			const childGitArgs = ["--git-dir", subGitDir, "--work-tree", subPath];
 			const subHead = await budgetedRunGit(
-				["rev-parse", "--verify", "HEAD^{commit}"],
+				[...childGitArgs, "rev-parse", "--verify", "HEAD^{commit}"],
 				{ cwd: subPath, env, maxOutputBytes: RECLAIM_PROOF_MAX_OUTPUT_BYTES },
 				budget,
 			);
 			if (subHead.exitCode !== 0 || subHead.stdout.trim() !== entry.oid) return false;
-			const subGitDir = await budgetedRunGit(
-				["rev-parse", "--absolute-git-dir"],
-				{ cwd: subPath, env, maxOutputBytes: RECLAIM_PROOF_MAX_OUTPUT_BYTES },
-				budget,
-			);
-			if (subGitDir.exitCode !== 0) return false;
-			const subObjects = join(resolve(subGitDir.stdout.trim()), "objects");
-			if (!(await indexMatchesCommit(subPath, entry.oid, subObjects, env, budget, depth + 1))) return false;
+			const subObjects = join(resolve(subGitDir), "objects");
+			if (!(await indexMatchesCommit(subPath, entry.oid, subObjects, env, budget, depth + 1, childGitArgs, relocation)))
+				return false;
 		}
 		return true;
 	} finally {
@@ -3574,6 +3707,8 @@ async function quarantinedWorktreeBytesMatchCommit(
 	repositoryPath: string,
 	commitSha: string,
 	budget: ReclaimWorktreeBudget,
+	allowMissing = false,
+	relocation?: CheckoutRelocation,
 ): Promise<WorktreeCleanliness> {
 	let directory: string | undefined;
 	try {
@@ -3582,7 +3717,16 @@ async function quarantinedWorktreeBytesMatchCommit(
 		);
 		const env = isolatedGitEnv(directory);
 		const objectDir = join(resolve(repositoryPath), "objects");
-		const clean = await worktreeMatchesCommit(worktreePath, commitSha, objectDir, env, 0, budget);
+		const clean = await worktreeMatchesCommit(
+			worktreePath,
+			commitSha,
+			objectDir,
+			env,
+			0,
+			budget,
+			allowMissing,
+			relocation,
+		);
 		return clean ? { status: "clean", headSha: commitSha } : { status: "dirty" };
 	} catch (error) {
 		if (error instanceof ReclaimWorktreeBudgetExhausted) return { status: "exhausted", detail: error.detail };
@@ -3601,6 +3745,7 @@ async function independentWorktreeCleanliness(
 	worktreePath: string,
 	repositoryPath: string,
 	budget: ReclaimWorktreeBudget,
+	relocation?: CheckoutRelocation,
 ): Promise<WorktreeCleanliness> {
 	let directory: string | undefined;
 	try {
@@ -3616,8 +3761,10 @@ async function independentWorktreeCleanliness(
 		const headSha = head.stdout.trim();
 		if (head.exitCode !== 0 || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(headSha)) return { status: "error" };
 		const objectDir = join(resolve(repositoryPath), "objects");
-		if (!(await worktreeMatchesCommit(worktreePath, headSha, objectDir, env, 0, budget))) return { status: "dirty" };
-		if (!(await indexMatchesCommit(worktreePath, headSha, objectDir, env, budget))) return { status: "dirty" };
+		if (!(await worktreeMatchesCommit(worktreePath, headSha, objectDir, env, 0, budget, false, relocation)))
+			return { status: "dirty" };
+		if (!(await indexMatchesCommit(worktreePath, headSha, objectDir, env, budget, 0, [], relocation)))
+			return { status: "dirty" };
 		return { status: "clean", headSha };
 	} catch (error) {
 		if (error instanceof ReclaimWorktreeBudgetExhausted) return { status: "exhausted", detail: error.detail };
@@ -4822,6 +4969,28 @@ async function unkeptNestedRepositories(cleanup: LaneWorktreeCleanup, root: Chec
 	} catch (error) {
 		return `cannot verify nested repository state: ${sanitizeDiagnostic(diagnostic(error))}`;
 	}
+}
+
+/** Refuses reclamation when a nested repository's unpublished refs/commits would be deleted. */
+async function reclaimNestedRepositoryHistory(
+	worktreePath: string,
+	repositoryPath: string,
+): Promise<string | undefined> {
+	const root: CheckoutRoot = {
+		label: "",
+		workTree: worktreePath,
+		originalWorkTree: worktreePath,
+		ownedRoots: [worktreePath, repositoryPath],
+	};
+	const cleanup: LaneWorktreeCleanup = {
+		worktreePath,
+		repository: repositoryPath,
+		removeRepository: false,
+		branches: [],
+		survivors: [],
+		proofDeadlineAt: Date.now() + RECLAIM_REMOTE_FETCH_TIMEOUT_MS,
+	};
+	return await unkeptNestedRepositories(cleanup, root);
 }
 
 function sameRefMap(left: Map<string, string>, right: Map<string, string>): boolean {

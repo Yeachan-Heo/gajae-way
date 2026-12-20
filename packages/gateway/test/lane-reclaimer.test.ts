@@ -375,6 +375,98 @@ test("a done lane past its grace period is removed and marked reclaimed", async 
 	}
 });
 
+test("interrupted recursive quarantine deletion resumes in the persisted deletion phase", async () => {
+	const f = await fixture();
+	try {
+		const name = "partial-quarantine";
+		const paths = await managedWorktree(f, name);
+		await writeFile(join(paths.worktreePath, "keep.txt"), "keep me\n");
+		await writeFile(join(paths.worktreePath, "already-deleted.txt"), "delete me\n");
+		git(["add", "-A"], paths.worktreePath);
+		git(["commit", "-q", "-m", "quarantine files"], paths.worktreePath);
+		const head = git(["rev-parse", "HEAD"], paths.worktreePath).trim();
+		const record = persistJob(f.database, name, paths, "done", NOW - DAY - 1);
+		const quarantine = join(dirname(paths.worktreePath), `.${basename(paths.worktreePath)}.reclaim`);
+		await rename(paths.worktreePath, quarantine);
+		git(["worktree", "remove", "--", paths.worktreePath], paths.repositoryPath);
+		await rm(join(quarantine, "already-deleted.txt"));
+		rewriteSavedJobJson(f.database, name, (raw) => {
+			raw.reclaimIntentAt = new Date(NOW).toISOString();
+			raw.reclaimIntentState = "done";
+			raw.reclaimIntentUpdatedAt = record.updatedAt;
+			raw.reclaimHeadSha = head;
+			raw.reclaimDeletingAt = new Date(NOW).toISOString();
+		});
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(1);
+		expect(existsSync(quarantine)).toBe(false);
+		expect(savedJob(f.database, name).reclaimedAt).toBe(new Date(NOW).toISOString());
+	} finally {
+		await f.close();
+	}
+});
+
+test("partial quarantine is retained without a persisted deletion phase", async () => {
+	const f = await fixture();
+	try {
+		const name = "partial-no-phase";
+		const paths = await managedWorktree(f, name);
+		await writeFile(join(paths.worktreePath, "keep.txt"), "keep me\n");
+		await writeFile(join(paths.worktreePath, "already-deleted.txt"), "delete me\n");
+		git(["add", "-A"], paths.worktreePath);
+		git(["commit", "-q", "-m", "quarantine files"], paths.worktreePath);
+		const head = git(["rev-parse", "HEAD"], paths.worktreePath).trim();
+		const record = persistJob(f.database, name, paths, "done", NOW - DAY - 1);
+		const quarantine = join(dirname(paths.worktreePath), `.${basename(paths.worktreePath)}.reclaim`);
+		await rename(paths.worktreePath, quarantine);
+		git(["worktree", "remove", "--", paths.worktreePath], paths.repositoryPath);
+		await rm(join(quarantine, "already-deleted.txt"));
+		rewriteSavedJobJson(f.database, name, (raw) => {
+			raw.reclaimIntentAt = new Date(NOW).toISOString();
+			raw.reclaimIntentState = "done";
+			raw.reclaimIntentUpdatedAt = record.updatedAt;
+			raw.reclaimHeadSha = head;
+		});
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		expect(existsSync(quarantine)).toBe(true);
+		expect(savedJob(f.database, name).reclaimedAt).toBeUndefined();
+		expect(f.logs).toContain(`lane_reclaim_skipped name=${name} reason=dirty`);
+	} finally {
+		await f.close();
+	}
+});
+
+test("deletion-phase recovery still rejects a tampered surviving quarantine file", async () => {
+	const f = await fixture();
+	try {
+		const name = "partial-tampered";
+		const paths = await managedWorktree(f, name);
+		await writeFile(join(paths.worktreePath, "keep.txt"), "keep me\n");
+		await writeFile(join(paths.worktreePath, "already-deleted.txt"), "delete me\n");
+		git(["add", "-A"], paths.worktreePath);
+		git(["commit", "-q", "-m", "quarantine files"], paths.worktreePath);
+		const head = git(["rev-parse", "HEAD"], paths.worktreePath).trim();
+		const record = persistJob(f.database, name, paths, "done", NOW - DAY - 1);
+		const quarantine = join(dirname(paths.worktreePath), `.${basename(paths.worktreePath)}.reclaim`);
+		await rename(paths.worktreePath, quarantine);
+		git(["worktree", "remove", "--", paths.worktreePath], paths.repositoryPath);
+		await rm(join(quarantine, "already-deleted.txt"));
+		await writeFile(join(quarantine, "keep.txt"), "tampered\n");
+		rewriteSavedJobJson(f.database, name, (raw) => {
+			raw.reclaimIntentAt = new Date(NOW).toISOString();
+			raw.reclaimIntentState = "done";
+			raw.reclaimIntentUpdatedAt = record.updatedAt;
+			raw.reclaimHeadSha = head;
+			raw.reclaimDeletingAt = new Date(NOW).toISOString();
+		});
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		expect(existsSync(quarantine)).toBe(true);
+		expect(await readFile(join(quarantine, "keep.txt"), "utf8")).toBe("tampered\n");
+		expect(savedJob(f.database, name).reclaimedAt).toBeUndefined();
+	} finally {
+		await f.close();
+	}
+});
+
 for (const state of ["done", "attempt_ended"] as const) {
 	test(`an ignored-only stale ${state} lane is retained without deleting local files`, async () => {
 		const f = await fixture();
@@ -1212,6 +1304,49 @@ test("automatic reclamation retains a lane with staged changes in an initialized
 		expect(savedJob(f.database, name).reclaimedAt).toBeUndefined();
 		expect(f.logs).toContain(`lane_reclaim_skipped name=${name} reason=dirty`);
 		expect(git(["ls-files", "--stage", "staged.txt"], subPath)).toContain("staged.txt");
+	} finally {
+		await f.close();
+	}
+});
+
+test("automatic reclamation retains a lane with unpublished history in an initialized submodule", async () => {
+	const f = await fixture();
+	try {
+		const name = "submodule-unpublished";
+		const paths = await managedWorktree(f, name);
+		const subPath = await addInitializedSubmodule(f, paths, name);
+		const gitlinkHead = git(["rev-parse", "HEAD"], subPath).trim();
+		const branch = git(["symbolic-ref", "--short", "HEAD"], subPath).trim();
+		git(["checkout", "-q", "-b", "local-only"], subPath);
+		await writeFile(join(subPath, "local.txt"), "unpublished submodule work\n");
+		git(["add", "local.txt"], subPath);
+		git(["commit", "-q", "-m", "unpublished submodule commit"], subPath);
+		git(["checkout", "-q", branch], subPath);
+		expect(git(["rev-parse", "HEAD"], subPath).trim()).toBe(gitlinkHead);
+		expect(git(["status", "--porcelain"], subPath).trim()).toBe("");
+		expect(git(["status", "--porcelain"], paths.worktreePath).trim()).toBe("");
+		persistJob(f.database, name, paths, "done", NOW - DAY - 1);
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		expect(existsSync(paths.worktreePath)).toBe(true);
+		expect(savedJob(f.database, name).reclaimedAt).toBeUndefined();
+		expect(
+			f.logs.some((line) => line.startsWith(`lane_reclaim_skipped name=${name} reason=nested_repository_history`)),
+		).toBe(true);
+	} finally {
+		await f.close();
+	}
+});
+
+test("automatic reclamation of a clean initialized submodule lane succeeds when history is published", async () => {
+	const f = await fixture();
+	try {
+		const name = "submodule-clean";
+		const paths = await managedWorktree(f, name);
+		await addInitializedSubmodule(f, paths, name);
+		persistJob(f.database, name, paths, "done", NOW - DAY - 1);
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(1);
+		expect(existsSync(paths.worktreePath)).toBe(false);
+		expect(savedJob(f.database, name).reclaimedAt).toBeDefined();
 	} finally {
 		await f.close();
 	}
@@ -2104,6 +2239,40 @@ test("lane without integrationUrl derives proof provenance from a persisted remo
 	}
 });
 
+test("HTTPS proof fetch preserves trusted gateway HOME global git configuration", async () => {
+	const f = await fixture();
+	const previousHome = process.env.HOME;
+	const previousGlobal = process.env.GIT_CONFIG_GLOBAL;
+	try {
+		const name = "https-home-config";
+		const paths = await managedWorktree(f, name);
+		await addCommit(paths.worktreePath, "https home proof change");
+		await pushHead(paths);
+		await squashMergeLaneToBase(paths);
+		persistJob(f.database, name, paths, "attempt_ended", NOW - 8 * DAY);
+		const remoteUrl = "https://example.invalid/home-proof.git";
+		const gatewayHome = join(f.directory, "gateway-home-config");
+		await mkdir(gatewayHome, { recursive: true });
+		git(
+			["config", "--file", join(gatewayHome, ".gitconfig"), `url.${paths.upstream}.insteadOf`, remoteUrl],
+			f.directory,
+		);
+		process.env.HOME = gatewayHome;
+		delete process.env.GIT_CONFIG_GLOBAL;
+		rewriteSavedJobJson(f.database, name, (raw) => {
+			delete raw.integrationUrl;
+			(raw.lane as Record<string, unknown>).repository = remoteUrl;
+		});
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(1);
+	} finally {
+		if (previousHome === undefined) delete process.env.HOME;
+		else process.env.HOME = previousHome;
+		if (previousGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+		else process.env.GIT_CONFIG_GLOBAL = previousGlobal;
+		await f.close();
+	}
+});
+
 test("non-bare local origin cannot prove landing even when it contains the lane merge", async () => {
 	const f = await fixture();
 	try {
@@ -2132,10 +2301,11 @@ test("non-bare local origin cannot prove landing even when it contains the lane 
 	}
 });
 
-test("SSH proof fetch preserves the gateway agent socket and reclaims (issue #834 review, finding 6)", async () => {
+test("SSH proof fetch preserves gateway agent, HOME, and SSH host config and reclaims", async () => {
 	const f = await fixture();
 	const previousPath = process.env.PATH;
 	const previousSock = process.env.SSH_AUTH_SOCK;
+	const previousHome = process.env.HOME;
 	try {
 		const bin = join(f.directory, "fake-ssh-bin");
 		await mkdir(bin);
@@ -2145,7 +2315,10 @@ test("SSH proof fetch preserves the gateway agent socket and reclaims (issue #83
 			sshPath,
 			[
 				"#!/bin/sh",
-				`printf '%s\\n' "\${SSH_AUTH_SOCK:-}" >> '${sshLog}'`,
+				`printf 'SOCK=%s\\n' "\${SSH_AUTH_SOCK:-}" >> '${sshLog}'`,
+				`printf 'HOME=%s\\n' "$HOME" >> '${sshLog}'`,
+				`printf 'ARGS=%s\\n' "$*" >> '${sshLog}'`,
+				'test -f "$HOME/.ssh/config" || { echo "missing trusted ssh config" >&2; exit 1; }',
 				'last=""',
 				'for arg in "$@"; do last="$arg"; done',
 				'case "$last" in git-upload-pack*) ;; *) echo "unexpected ssh command: $last" >&2; exit 1;; esac',
@@ -2157,6 +2330,10 @@ test("SSH proof fetch preserves the gateway agent socket and reclaims (issue #83
 			{ mode: 0o755 },
 		);
 		await chmod(sshPath, 0o755);
+		const gatewayHome = join(f.directory, "gateway-home");
+		await mkdir(join(gatewayHome, ".ssh"), { recursive: true });
+		await writeFile(join(gatewayHome, ".ssh", "config"), "Host gateway-alias\n  HostName 127.0.0.1\n  Port 2222\n");
+		process.env.HOME = gatewayHome;
 		process.env.PATH = `${bin}:${previousPath ?? ""}`;
 		process.env.SSH_AUTH_SOCK = "gateway-agent-socket";
 		const name = "ssh-reclaim";
@@ -2164,15 +2341,21 @@ test("SSH proof fetch preserves the gateway agent socket and reclaims (issue #83
 		await addCommit(paths.worktreePath, "ssh change");
 		await pushHead(paths);
 		git(["push", "origin", `${paths.branch}:refs/heads/main`], paths.worktreePath);
-		const sshUrl = `ssh://gateway@test-host${paths.upstream}`;
+		const sshUrl = `ssh://gateway-alias${paths.upstream}`;
 		persistJob(f.database, name, { ...paths, upstream: sshUrl }, "attempt_ended", NOW - 8 * DAY);
 		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(1);
-		expect(await readFile(sshLog, "utf8")).toContain("gateway-agent-socket");
+		const sshLogText = await readFile(sshLog, "utf8");
+		expect(sshLogText).toContain("gateway-agent-socket");
+		expect(sshLogText).toContain(`HOME=${gatewayHome}`);
+		expect(sshLogText).toContain("gateway-alias");
+		expect(sshLogText).not.toContain("-F /dev/null");
 	} finally {
 		if (previousPath === undefined) delete process.env.PATH;
 		else process.env.PATH = previousPath;
 		if (previousSock === undefined) delete process.env.SSH_AUTH_SOCK;
 		else process.env.SSH_AUTH_SOCK = previousSock;
+		if (previousHome === undefined) delete process.env.HOME;
+		else process.env.HOME = previousHome;
 		await f.close();
 	}
 });

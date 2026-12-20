@@ -1030,7 +1030,7 @@ export class BrokerSessionPort implements SessionPort {
 					repo: input.repo,
 					...(input.model ? { startupModelApplied: true } : {}),
 				};
-				await this.#ensureWorkSessionContainment(binding, indexed?.hostPid);
+				await this.#ensureWorkSessionContainment(binding, indexed?.hostPid, true);
 				return binding;
 			}
 			this.#assertOwned({ sessionId: existing.sessionId, repo: input.repo });
@@ -1127,7 +1127,7 @@ export class BrokerSessionPort implements SessionPort {
 					epoch: input.epoch,
 					repo: input.repo,
 				};
-				await this.#ensureWorkSessionContainment(binding, inspectionPid);
+				await this.#ensureWorkSessionContainment(binding, inspectionPid, false);
 				return binding;
 			}
 			const rebound = this.#database.transaction((tx) => this.#database.bindings.rotateEpoch(tx, input.originKey));
@@ -1280,7 +1280,7 @@ export class BrokerSessionPort implements SessionPort {
 			repo: input.repo,
 			...(input.model ? { startupModelApplied: true } : {}),
 		};
-		await this.#ensureWorkSessionContainment(binding, indexed?.hostPid);
+		await this.#ensureWorkSessionContainment(binding, indexed?.hostPid, true);
 		return binding;
 	}
 
@@ -1596,7 +1596,11 @@ export class BrokerSessionPort implements SessionPort {
 	 * boundary cannot be established (non-Linux, unwritable delegation, no host
 	 * pid), no record is persisted and reclamation fails closed later.
 	 */
-	async #ensureWorkSessionContainment(binding: SessionBinding, hostPid: number | undefined): Promise<void> {
+	async #ensureWorkSessionContainment(
+		binding: SessionBinding,
+		hostPid: number | undefined,
+		allowEstablish: boolean,
+	): Promise<void> {
 		if (!binding.originKey.startsWith("work/task/")) return;
 		const metaKey = sessionCgroupMetaKey(this.#authority.canonicalAgentDir, binding.sessionId);
 		const existing = parseSessionCgroupRecord(this.#database.core.metaGet(metaKey));
@@ -1614,6 +1618,11 @@ export class BrokerSessionPort implements SessionPort {
 				dropRecord();
 				return;
 			}
+			// Retrospective enrollment of an already-running host cannot prove an
+			// escaped pre-upgrade or failed-containment worker was ever inside the
+			// boundary. Only a fresh launch (or an already persisted launch proof)
+			// may establish containment evidence.
+			if (existing === undefined && !allowEstablish) return;
 			const scopeToken = workLaneScopeToken(this.#authority.canonicalAgentDir, binding.originKey);
 			const record = await manager.contain({
 				identity: sessionCgroupIdentity(this.#authority.canonicalAgentDir, binding.sessionId),
@@ -1679,12 +1688,7 @@ export class BrokerSessionPort implements SessionPort {
 			const host = await this.#inspectHost(input);
 			if (!host.ok || !host.succeeded || !host.exclusive || host.pid === undefined) return false;
 			if ((await processCommand(host.pid)).outcome !== "gone") return false;
-			const bindingStartedAt = this.#database.bindings.ownedBindingCreatedAt(
-				input.sessionId,
-				input.repo,
-				this.#authority,
-			);
-			return await hostWritersContained(host.pid, scope, [binding.repo, ...(input.paths ?? [])], bindingStartedAt);
+			return await hostWritersContained(host.pid, scope, [binding.repo, ...(input.paths ?? [])]);
 		} catch (error) {
 			if (error instanceof BrokerAuthorityError) throw error;
 			return false;
@@ -2007,7 +2011,7 @@ export class BrokerSessionPort implements SessionPort {
 		this.#resetCreateRotations(input.originKey);
 		this.#releaseCloseOperation(input.sessionId);
 		const binding = { sessionId: input.sessionId, originKey: input.originKey, epoch: input.epoch, repo: input.repo };
-		await this.#ensureWorkSessionContainment(binding, liveHostPid);
+		await this.#ensureWorkSessionContainment(binding, liveHostPid, false);
 		return binding;
 	}
 
@@ -3612,7 +3616,7 @@ export function workLaneScopeToken(canonicalAgentDir: string, originKey: string)
 		.digest("hex");
 }
 
-interface ProcessTableRow {
+export interface ProcessTableRow {
 	readonly pid: number;
 	readonly ppid: number;
 	readonly pgid: number;
@@ -3627,44 +3631,58 @@ interface ProcessTableRow {
  * worktree as its cwd/open directory unnoticed. An unreadable process table or
  * inspection failure is treated as a possible writer (fail closed).
  */
-async function hostWritersContained(
+export interface HostWriterScanOptions {
+	readonly rows?: readonly ProcessTableRow[];
+	readonly scopeState?: (pid: number, scopeToken: string) => Promise<ProcessCheckState>;
+	readonly pathState?: (pid: number, pathPrefixes: readonly string[]) => Promise<ProcessCheckState>;
+}
+
+async function readProcessRows(): Promise<ProcessTableRow[] | undefined> {
+	const args =
+		process.platform === "darwin"
+			? ["ps", "-axo", "pid=,ppid=,pgid=,uid=,stat="]
+			: ["ps", "-eo", "pid=,ppid=,pgid=,uid=,stat="];
+	const proc = Bun.spawn(args, {
+		stdout: "pipe",
+		stderr: "pipe",
+		env: { ...process.env, LC_ALL: "C" },
+	});
+	const [stdout, _stderr, exitCode] = await Promise.all([
+		new Response(proc.stdout).text(),
+		new Response(proc.stderr).text(),
+		proc.exited,
+	]);
+	if (exitCode !== 0) return undefined;
+	const rows: ProcessTableRow[] = [];
+	for (const line of stdout.split(/\r?\n/)) {
+		const trimmed = line.trim();
+		if (trimmed.length === 0) continue;
+		const match = /^(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\S+)$/.exec(trimmed);
+		if (!match) return undefined;
+		rows.push({
+			pid: Number(match[1]),
+			ppid: Number(match[2]),
+			pgid: Number(match[3]),
+			uid: Number(match[4]),
+			stat: match[5]!,
+		});
+	}
+	return rows;
+}
+
+export async function hostWritersContained(
 	rootPid: number,
 	scopeToken: string,
 	protectedPaths: readonly string[],
-	bindingStartedAtMs?: number,
+	options: HostWriterScanOptions = {},
 ): Promise<boolean> {
 	try {
-		const args =
-			process.platform === "darwin"
-				? ["ps", "-axo", "pid=,ppid=,pgid=,uid=,stat="]
-				: ["ps", "-eo", "pid=,ppid=,pgid=,uid=,stat="];
-		const proc = Bun.spawn(args, {
-			stdout: "pipe",
-			stderr: "pipe",
-			env: { ...process.env, LC_ALL: "C" },
-		});
-		const [stdout, _stderr, exitCode] = await Promise.all([
-			new Response(proc.stdout).text(),
-			new Response(proc.stderr).text(),
-			proc.exited,
-		]);
-		if (exitCode !== 0) return false;
-		const rows: ProcessTableRow[] = [];
-		for (const line of stdout.split(/\r?\n/)) {
-			const trimmed = line.trim();
-			if (trimmed.length === 0) continue;
-			const match = /^(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\S+)$/.exec(trimmed);
-			if (!match) return false;
-			rows.push({
-				pid: Number(match[1]),
-				ppid: Number(match[2]),
-				pgid: Number(match[3]),
-				uid: Number(match[4]),
-				stat: match[5]!,
-			});
-		}
+		const rows = options.rows ?? (await readProcessRows());
+		if (rows === undefined) return false;
 		const ownUid = typeof process.getuid === "function" ? process.getuid() : undefined;
 		const pathPrefixes = protectedPathPrefixes(protectedPaths);
+		const scopeState = options.scopeState ?? processScopeState;
+		const pathState = options.pathState ?? processPathState;
 		// (resolved once: the worktree may be absent while its quarantine exists)
 		for (const row of rows) {
 			if (row.stat.startsWith("Z")) continue;
@@ -3673,22 +3691,15 @@ async function hostWritersContained(
 			// Other-UID processes cannot be inspected without privileges, and a
 			// same-UID hosted writer is the writer this fence guards against.
 			if (ownUid !== undefined && row.uid !== ownUid) continue;
-			const environment = await processScopeState(row.pid, scopeToken);
+			const environment = await scopeState(row.pid, scopeToken);
 			if (environment === "gone") continue;
-			if (environment === "inaccessible") {
-				// A same-UID process that predates this session binding cannot be a
-				// descendant of the session host; a newer inaccessible process leaves
-				// writer absence unproven.
-				if (await processPredatesBinding(row.pid, bindingStartedAtMs)) continue;
-				return false;
-			}
-			if (environment !== "clear") return false;
+			if (environment === "unreadable") return false;
+			if (environment === "match") return false;
 			if (row.pid === process.pid) continue;
-			// Inaccessible procfs inspection (for example EACCES from a same-UID
-			// non-dumpable process) is unknown, not proof that no writer remains.
-			const references = await processPathState(row.pid, pathPrefixes);
+			// A clear or inaccessible environment is not proof of writer absence.
+			// Always inspect cwd and open descriptors; only gone/clear is safe.
+			const references = await pathState(row.pid, pathPrefixes);
 			if (references === "gone" || references === "clear") continue;
-			if (references === "inaccessible" && (await processPredatesBinding(row.pid, bindingStartedAtMs))) continue;
 			return false;
 		}
 		return true;
@@ -3702,29 +3713,6 @@ type ProcessCheckState = "clear" | "match" | "gone" | "unreadable" | "inaccessib
 export interface ProcessPathProbe {
 	readlink(path: string): Promise<string>;
 	readdir(path: string): Promise<string[]>;
-}
-
-/** Linux user-space clock ticks used by /proc/<pid>/stat starttime. */
-const LINUX_USER_HZ = 100;
-/** Tolerance when comparing kernel starttime-derived epochs with a stored binding timestamp. */
-const PROCESS_START_MARGIN_MS = 5_000;
-
-async function processPredatesBinding(pid: number, bindingStartedAtMs: number | undefined): Promise<boolean> {
-	if (process.platform !== "linux" || bindingStartedAtMs === undefined || !Number.isFinite(bindingStartedAtMs))
-		return false;
-	try {
-		const stat = await readFile(`/proc/${pid}/stat`, "utf8");
-		const close = stat.lastIndexOf(")");
-		if (close < 0) return false;
-		const fields = stat.slice(close + 2).split(" ");
-		const startTicks = Number(fields[19]);
-		const bootMatch = /^btime\s+(\d+)/m.exec(await readFile("/proc/stat", "utf8"));
-		if (!Number.isFinite(startTicks) || !bootMatch) return false;
-		const startedAtMs = Number(bootMatch[1]) * 1000 + (startTicks * 1000) / LINUX_USER_HZ;
-		return startedAtMs + PROCESS_START_MARGIN_MS < bindingStartedAtMs;
-	} catch {
-		return false;
-	}
 }
 
 async function processScopeState(pid: number, scopeToken: string): Promise<ProcessCheckState> {

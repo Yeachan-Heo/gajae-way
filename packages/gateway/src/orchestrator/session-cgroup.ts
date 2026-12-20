@@ -7,13 +7,16 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
  * Durable identity of a per-session cgroup v2 directory. `path`, `dev`, and
  * `ino` are persisted by the session port so a restarted gateway can verify
  * that the boundary it created is still the same kernel object before it
- * terminates and proves it empty.
+ * terminates and proves it empty. `provenance` records that the boundary was
+ * established at launch, before lane work could spawn writers; records from
+ * retrospective enrollment are never written.
  */
 export interface SessionCgroupRecord {
-	readonly version: 1;
+	readonly version: 2;
 	readonly path: string;
 	readonly dev: number;
 	readonly ino: number;
+	readonly provenance: "launch";
 }
 
 export interface SessionCgroupScope {
@@ -52,7 +55,8 @@ export function parseSessionCgroupRecord(raw: string | undefined): SessionCgroup
 	if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
 	const record = value as Record<string, unknown>;
 	if (
-		record.version !== 1 ||
+		record.version !== 2 ||
+		record.provenance !== "launch" ||
 		typeof record.path !== "string" ||
 		!isAbsolute(record.path) ||
 		typeof record.dev !== "number" ||
@@ -63,7 +67,7 @@ export function parseSessionCgroupRecord(raw: string | undefined): SessionCgroup
 		record.ino < 0
 	)
 		return undefined;
-	return { version: 1, path: record.path, dev: record.dev, ino: record.ino };
+	return { version: 2, path: record.path, dev: record.dev, ino: record.ino, provenance: "launch" };
 }
 
 function decodePathField(value: string): string {
@@ -340,7 +344,13 @@ export class SessionCgroupManager {
 			return undefined;
 		}
 		if (!stat.isDirectory() || stat.isSymbolicLink()) return undefined;
-		const record: SessionCgroupRecord = { version: 1, path, dev: stat.dev, ino: stat.ino };
+		const record: SessionCgroupRecord = {
+			version: 2,
+			path,
+			dev: stat.dev,
+			ino: stat.ino,
+			provenance: "launch",
+		};
 		if (!(await this.#verifyRecord(record, true))) return undefined;
 		return record;
 	}

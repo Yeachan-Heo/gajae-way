@@ -272,6 +272,13 @@ export type LaneJobRecord = {
 	readonly reclaimIntentUpdatedAt?: string;
 	/** Exact durable lane branch tip proven and authorized for removal with {@link reclaimIntentAt}. */
 	readonly reclaimHeadSha?: string;
+	/**
+	 * Set immediately before recursive deletion of the quarantined worktree. Once
+	 * set, crash recovery may finish an interrupted deletion by accepting only
+	 * missing committed entries that match the exact expected tree; surviving
+	 * entries must still match that tree and unexpected files still refuse.
+	 */
+	readonly reclaimDeletingAt?: string;
 	/** The integration branch this lane's work lands on (recorded by work.start). */
 	readonly integrationRef?: string;
 	/** Trusted original fetch URL for the integration repository, without credentials. */
@@ -375,22 +382,24 @@ function assertSessionIdShape(sessionId: string): string {
 
 const SLASH_SAFE_BRANCH = /^[A-Za-z0-9._/-]+$/;
 /**
- * A git ref we will pass to `git fetch` verbatim. Beyond the branch charset,
- * option-like and traversal shapes are rejected: the ref must never become a
- * git flag or escape its namespace.
+ * A git ref we will pass to `git fetch` verbatim. It accepts valid Git branch
+ * names (including `+` and other ordinary ref characters), while rejecting
+ * option-like, traversal, wildcard, and control shapes: the ref must never
+ * become a git flag, a glob, or escape its namespace.
  */
 export function isValidIntegrationRef(value: string): boolean {
-	return (
-		typeof value === "string" &&
-		SLASH_SAFE_BRANCH.test(value) &&
-		value.length > 0 &&
-		value.length <= 200 &&
-		!value.startsWith("-") &&
-		!value.startsWith("/") &&
-		!value.endsWith("/") &&
-		!value.includes("..") &&
-		!/\s/.test(value)
-	);
+	if (typeof value !== "string" || value.length === 0 || value.length > 200) return false;
+	if (value === "@" || value.startsWith("-") || value.startsWith("/") || value.endsWith("/")) return false;
+	for (let index = 0; index < value.length; index++) {
+		const code = value.charCodeAt(index);
+		if (code <= 0x20 || code === 0x7f) return false;
+	}
+	if (/[~^:?*[\\]/.test(value)) return false;
+	if (value.includes("..") || value.includes("@{") || value.includes("//")) return false;
+	for (const part of value.split("/")) {
+		if (part.length === 0 || part.startsWith(".") || part.endsWith(".") || part.endsWith(".lock")) return false;
+	}
+	return true;
 }
 
 function assertIntegrationRef(value: string): string {
@@ -502,6 +511,18 @@ export function parseLaneJobRecord(raw: string): LaneJobRecord {
 			: assertRequiredTimestamp(record.reclaimIntentUpdatedAt, "reclaimIntentUpdatedAt");
 	const reclaimHeadSha =
 		record.reclaimHeadSha === undefined ? undefined : assertFullSha(asString(record.reclaimHeadSha), "reclaimHeadSha");
+	const reclaimDeletingAt =
+		record.reclaimDeletingAt === undefined
+			? undefined
+			: assertRequiredTimestamp(record.reclaimDeletingAt, "reclaimDeletingAt");
+	if (
+		reclaimDeletingAt !== undefined &&
+		(reclaimIntentAt === undefined ||
+			reclaimIntentState === undefined ||
+			reclaimIntentUpdatedAt === undefined ||
+			reclaimHeadSha === undefined)
+	)
+		throw new LaneJobError("reclaimDeletingAt requires a complete reclaim intent");
 	const integrationRef =
 		record.integrationRef === undefined ? undefined : assertIntegrationRef(asString(record.integrationRef));
 	const integrationUrl = record.integrationUrl === undefined ? undefined : asString(record.integrationUrl);
@@ -545,6 +566,7 @@ export function parseLaneJobRecord(raw: string): LaneJobRecord {
 		...(reclaimIntentState === undefined ? {} : { reclaimIntentState }),
 		...(reclaimIntentUpdatedAt === undefined ? {} : { reclaimIntentUpdatedAt }),
 		...(reclaimHeadSha === undefined ? {} : { reclaimHeadSha }),
+		...(reclaimDeletingAt === undefined ? {} : { reclaimDeletingAt }),
 		escalations,
 		...(integrationRef === undefined ? {} : { integrationRef }),
 		...(integrationUrl === undefined ? {} : { integrationUrl }),
