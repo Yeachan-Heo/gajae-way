@@ -62,6 +62,20 @@ export interface GatewayClientLike {
 	close?(): Promise<void>;
 }
 
+const TELEGRAM_BOT_ADDRESSED_CONTROL_COMMAND = /^\/(new|reset|restart|model|monitor)@([A-Za-z0-9_]+)(?=$|[ \t])/;
+
+/**
+ * Telegram group commands are addressed as `/command@bot_username`. Strip that
+ * suffix when it addresses this bot so the gateway dispatches the command like
+ * `/command`; ordinary messages and commands for other bots stay verbatim.
+ */
+export function normalizeTelegramControlCommand(text: string, botUsername: string): string {
+	if (!botUsername) return text;
+	const match = TELEGRAM_BOT_ADDRESSED_CONTROL_COMMAND.exec(text);
+	if (!match || match[2]?.toLocaleLowerCase() !== botUsername.toLocaleLowerCase()) return text;
+	return `/${match[1]}${text.slice(match[0].length)}`;
+}
+
 export interface TelegramMessage extends TelegramMessageOriginShape, TelegramAttachmentCarrier {
 	readonly message_id: number;
 	readonly text?: string;
@@ -95,7 +109,12 @@ export interface TelegramReactionType {
 export interface TelegramMessageReactionUpdated {
 	readonly chat: TelegramMessageOriginShape["chat"];
 	readonly message_id: number;
-	readonly user?: { readonly id: number | string; readonly username?: string; readonly first_name?: string };
+	readonly user?: {
+		readonly id: number | string;
+		readonly username?: string;
+		readonly first_name?: string;
+		readonly is_bot?: boolean;
+	};
 	readonly actor_chat?: { readonly id: number | string; readonly title?: string };
 	readonly date: number;
 	readonly old_reaction: readonly TelegramReactionType[];
@@ -958,7 +977,8 @@ export class TelegramAdapter {
 			stored = await this.attachments.save(attachment, String(message.chat.id), message.message_id);
 			if (!("path" in stored) && stored.retryable) throw new TelegramAttachmentRetryableError();
 		}
-		const body = describeInboundBody(content, attachment, stored, images !== undefined);
+		const commandText = normalizeTelegramControlCommand(content, this.botUsername);
+		const body = describeInboundBody(commandText, attachment, stored, images !== undefined);
 		try {
 			await gateway.request("chat.send", {
 				origin,
@@ -1063,6 +1083,7 @@ export function describeTelegramReaction(
 			mentioned: false,
 			group: origin.kind !== "dm",
 			authorId: actorId,
+			authorIsBot: update.user?.is_bot === true,
 			...(authorName ? { authorName } : {}),
 			...(update.chat.title ? { channelLabel: update.chat.title } : {}),
 		},

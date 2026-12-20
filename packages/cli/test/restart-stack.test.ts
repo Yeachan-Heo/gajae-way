@@ -208,7 +208,9 @@ test("a timed-out launchd command retains the drain until explicit operator reco
 			...host.options,
 			id: "launchd-command-timeout",
 			runner: undefined,
-			commandTimeoutMs: 20,
+			// Allow a loaded macOS runner to start sh and write child.pid before
+			// timing out the fake launchctl's 30-second sleep.
+			commandTimeoutMs: 500,
 			prepareRestartDrain: async () => ({
 				superseded: new AbortController().signal,
 				assertActive: async () => {},
@@ -1093,6 +1095,72 @@ test("restart-stack CLI exits 1 when an update owns the lease", async () => {
 
 		if (previousHome === undefined) delete process.env.GAJAEWAY_HOME;
 		else process.env.GAJAEWAY_HOME = previousHome;
+		await holder.release();
+		await cleanup();
+	}
+});
+
+test("manual restart launch is fenced by the services handoff lease instead of queueing a stranded receipt", async () => {
+	const { home, cleanup } = await tempHome();
+	const services = await acquireLease(home, "services");
+	try {
+		await expect(
+			launchRestartStack({
+				home,
+				platform: "darwin",
+				worker: [process.execPath, "-e", "process.exit(0)"],
+			}),
+		).rejects.toThrow("lease_held name=services");
+		expect(await readRestartReceipt(home)).toBeUndefined();
+	} finally {
+		await services.release();
+		await cleanup();
+	}
+});
+
+test("update restart launch reuses the services lease already held by the update", async () => {
+	const { home, cleanup } = await tempHome();
+	const services = await acquireLease(home, "services");
+	try {
+		const queued = await launchRestartStack({
+			home,
+			platform: "darwin",
+			trigger: "update",
+			servicesLeaseHeld: true,
+			worker: [process.execPath, "-e", "process.exit(0)"],
+		});
+		expect(queued.receipt.state).toBe("queued");
+		expect(queued.receipt.trigger).toBe("update");
+	} finally {
+		await services.release();
+		await cleanup();
+	}
+});
+
+test("a restart worker that loses update lease contention fails its queued receipt", async () => {
+	const { home, cleanup } = await tempHome();
+	const holder = await acquireLease(home, "update");
+	try {
+		await writeFile(
+			restartReceiptPath(home),
+			JSON.stringify({
+				id: "raced-worker",
+				trigger: "manual",
+				state: "queued",
+				platform: "darwin",
+				requestedAt: new Date(DEPLOYED_AT).toISOString(),
+				steps: restartOrder("darwin").map((spec) => ({ label: spec.label, result: "pending" })),
+			}),
+		);
+		await expect(runRestartStack({ home, id: "raced-worker", platform: "darwin" })).rejects.toThrow(
+			"lease_held name=update",
+		);
+		const receipt = await readRestartReceipt(home);
+		expect(receipt?.state).toBe("failed");
+		expect(receipt?.finishedAt).toBeDefined();
+		expect(receipt?.detail).toContain("update lease held before restart worker could start");
+		expect(receipt?.steps.every((step) => step.result === "skipped")).toBe(true);
+	} finally {
 		await holder.release();
 		await cleanup();
 	}

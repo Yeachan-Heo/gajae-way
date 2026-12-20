@@ -2023,6 +2023,115 @@ test("a rejected engagement.reaction is logged, never a reconnect (live: 313 rec
 	}
 });
 
+test("partial reactor hydration retries transient failures and dispatches once", async () => {
+	const requests: Array<{ verb: string; params: unknown }> = [];
+	const gateway = wiredGateway(
+		fakeChannel([]),
+		{
+			request: async (verb: string, params?: unknown) => {
+				requests.push({ verb, params });
+				return {};
+			},
+		},
+		join(home, "reaction-retry", "recovery-cursor.json"),
+	);
+	const original = console.error;
+	console.error = () => {};
+	try {
+		let fetched = 0;
+		await gateway.sendReaction(
+			{
+				emoji: { name: "👍" },
+				message: { id: "target-2", channel: { id: "channel-1", name: "general" } },
+			},
+			{
+				id: "transient-user",
+				bot: null,
+				partial: true,
+				fetch: async () => {
+					fetched++;
+					if (fetched === 1) throw new Error("Discord 500");
+					return { id: "transient-user", username: "human", bot: false };
+				},
+			},
+			"add",
+			bot,
+		);
+		expect(fetched).toBe(2);
+		const reactions = requests.filter((entry) => entry.verb === "engagement.reaction");
+		expect(reactions).toHaveLength(1);
+		expect(reactions[0]?.params).toMatchObject({
+			action: "add",
+			engagement: { authorId: "transient-user", authorIsBot: false },
+		});
+	} finally {
+		console.error = original;
+	}
+});
+
+test("partial reaction removers are hydrated before bot classification and unresolved identities are dropped", async () => {
+	const cursorPath = join(home, "reaction-partial", "recovery-cursor.json");
+	const cursorStatePath = cursorPath;
+	const requests: Array<{ verb: string; params: unknown }> = [];
+	const gateway = wiredGateway(
+		fakeChannel([]),
+		{
+			request: async (verb: string, params?: unknown) => {
+				requests.push({ verb, params });
+				return {};
+			},
+		},
+		cursorStatePath,
+	);
+	const errors: string[] = [];
+	const originalError = console.error;
+	console.error = (...args: unknown[]) => void errors.push(args.map(String).join(" "));
+	try {
+		const reaction = {
+			emoji: { name: "👍" },
+			message: { id: "target-1", channel: { id: "channel-1", name: "general" } },
+		};
+		let fetched = 0;
+		await gateway.sendReaction(
+			reaction,
+			{
+				id: "other-bot",
+				bot: null,
+				partial: true,
+				fetch: async () => {
+					fetched++;
+					return { id: "other-bot", username: "otherbot", bot: true };
+				},
+			},
+			"remove",
+			bot,
+		);
+		expect(fetched).toBe(1);
+		expect(requests.find((entry) => entry.verb === "engagement.reaction")?.params).toMatchObject({
+			action: "remove",
+			engagement: { authorId: "other-bot", authorIsBot: true },
+		});
+		requests.length = 0;
+		await gateway.sendReaction(
+			reaction,
+			{
+				id: "unknown-user",
+				bot: null,
+				partial: true,
+				fetch: async () => {
+					throw new Error("Discord 500");
+				},
+			},
+			"remove",
+			bot,
+		);
+		expect(requests).toEqual([]);
+		expect(errors.some((line) => line.includes("user fetch failed"))).toBe(true);
+	} finally {
+		console.error = originalError;
+	}
+});
+
 test("a live chat.send the gateway rejects is logged with its message and channel, never swallowed (#176)", async () => {
 	const cursorPath = join(home, "live-send-failure", "recovery-cursor.json");
 	const logs: string[] = [];

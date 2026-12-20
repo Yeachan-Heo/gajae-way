@@ -14,6 +14,7 @@ import { loadTelegramAdapterConfig, TelegramAdapterStartupError } from "../src/c
 import { telegramHtmlToPlainText } from "../src/format";
 import {
 	type GatewayClientLike,
+	normalizeTelegramControlCommand,
 	renderTelegramDelivery,
 	settleTelegramDelivery,
 	subscribeTelegramDeliveries,
@@ -140,6 +141,57 @@ test("deduplicates update ids durably after successfully sending an inbound turn
 			engagement: { mentioned: true, group: true, authorId: "42" },
 			messageId: "-100123:7",
 		});
+	} finally {
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("normalizes bot-addressed control commands and leaves ordinary text alone", () => {
+	expect(normalizeTelegramControlCommand("/monitor@Gajae_Way_Bot model digest cheap-fast", "gajae_way_bot")).toBe(
+		"/monitor model digest cheap-fast",
+	);
+	expect(normalizeTelegramControlCommand("/monitor@gajae_way_bot", "gajae_way_bot")).toBe("/monitor");
+	expect(normalizeTelegramControlCommand("/model@gajae_way_bot cheap-fast", "gajae_way_bot")).toBe("/model cheap-fast");
+	for (const text of [
+		"/monitor@other_bot model digest cheap-fast",
+		"please /monitor@gajae_way_bot model digest",
+		"/monitor@gajae_way_bot_extra model digest",
+		"/unknown@gajae_way_bot value",
+		"hello @gajae_way_bot",
+	]) {
+		expect(normalizeTelegramControlCommand(text, "gajae_way_bot")).toBe(text);
+	}
+});
+
+test("forwards a bot-addressed group /monitor command in the gateway's plain form", async () => {
+	const home = await temporaryHome();
+	try {
+		const state = await TelegramAdapterState.load(home);
+		const adapter = new TelegramAdapter(state, "agent", "900", { chats: {} }, noAttachments);
+		const requests: Array<{ verb: string; params: unknown }> = [];
+		const gateway = mockGateway(requests);
+		await adapter.handleUpdate(gateway, {
+			update_id: 82,
+			message: {
+				message_id: 8,
+				chat: { id: -20, type: "group" },
+				from: { id: 42 },
+				text: "/monitor@agent model digest cheap-fast",
+			},
+		});
+		await adapter.handleUpdate(gateway, {
+			update_id: 83,
+			message: {
+				message_id: 9,
+				chat: { id: -20, type: "group" },
+				from: { id: 42 },
+				text: "note: /monitor@agent model digest cheap-fast",
+			},
+		});
+		expect(requests.map(({ verb }) => verb)).toEqual(["chat.send", "chat.send"]);
+		expect((requests[0]?.params as ChatSendParams).text).toBe("/monitor model digest cheap-fast");
+		expect((requests[0]?.params as ChatSendParams).engagement).toMatchObject({ mentioned: true, group: true });
+		expect((requests[1]?.params as ChatSendParams).text).toBe("note: /monitor@agent model digest cheap-fast");
 	} finally {
 		await rm(home, { recursive: true, force: true });
 	}
