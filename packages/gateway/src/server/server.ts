@@ -698,6 +698,10 @@ function receiptCommittedBrokerReplacement(
 function legacyStoppedBrokerFailure(receipt: ReceiptRecord, brokerStep: ReceiptRecord | undefined): boolean {
 	if (receipt.state !== "failed" || brokerStep === undefined) return false;
 	if (brokerStep.result !== "failed" || brokerStep.brokerRecoveryState !== "not_attempted") return false;
+	// Base producers recorded a successful broker stop followed by a failed start
+	// (or another non-drain-rejection failure) under this reason; the broker is
+	// still stopped and must be recovered before dispatch resumes.
+	if (brokerStep.brokerRecoveryReason === "failure was not a drain-rejection error") return true;
 	const detail = `${typeof brokerStep.detail === "string" ? brokerStep.detail : ""}\n${typeof receipt.detail === "string" ? receipt.detail : ""}`;
 	const agentSync = brokerStep.agentSync;
 	const agentSyncError =

@@ -855,6 +855,10 @@ export interface RecoverRestartStackOptions {
 function legacyStoppedBrokerFailure(receipt: RestartReceipt, brokerStep: RestartStep | undefined): boolean {
 	if (receipt.state !== "failed" || brokerStep === undefined || brokerStep.result !== "failed") return false;
 	if (brokerStep.brokerRecoveryState !== "not_attempted") return false;
+	// Base producers recorded a successful broker stop followed by a failed start
+	// (or another non-drain-rejection failure) under this reason; the broker is
+	// still stopped and must be recovered before dispatch resumes.
+	if (brokerStep.brokerRecoveryReason === "failure was not a drain-rejection error") return true;
 	const detail = `${brokerStep.detail ?? ""}\n${receipt.detail ?? ""}`;
 	return detail.includes("broker left stopped") || brokerStep.agentSync?.error === "broker_agent_unrecoverable";
 }

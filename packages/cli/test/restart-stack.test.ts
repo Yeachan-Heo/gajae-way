@@ -6131,6 +6131,68 @@ test("launcher retains the exact legacy stopped-broker failed receipt until full
 	}
 });
 
+test("launcher, worker, and recovery preserve a base failed-start broker receipt until full-stack recovery", async () => {
+	const { home, cleanup } = await tempHome();
+	const host = await fakeHost({ home });
+	const fixture: RestartReceipt = {
+		id: "base-failed-start-broker",
+		trigger: "update",
+		state: "failed",
+		drainPrepared: true,
+		platform: "darwin",
+		requestedAt: "2026-12-17T00:00:00.000Z",
+		steps: [
+			{
+				label: "dev.gajaeway.broker",
+				result: "failed",
+				command: ["launchctl", "bootstrap", "gui/501", join(home, "agents", "dev.gajaeway.broker.plist")],
+				exitStatus: 5,
+				detail: `launchctl bootstrap gui/501 ${join(home, "agents", "dev.gajaeway.broker.plist")} exited with status 5; gjc pin restored to 0.5.5`,
+				agentSync: {
+					command: [
+						join(BIN_DIR, "gajaeway-gateway"),
+						"broker-agent",
+						"provision",
+						"--mode",
+						"update",
+						"--lease-wait-ms",
+						"35000",
+					],
+					exitStatus: 0,
+				},
+				brokerRecoveryState: "not_attempted",
+				brokerRecoveryReason: "failure was not a drain-rejection error",
+			},
+			{ label: "dev.gajaeway.gateway", result: "skipped" },
+		],
+	};
+	try {
+		await writeFile(restartReceiptPath(home), `${JSON.stringify(fixture, null, 2)}\n`, { mode: 0o600 });
+		await expect(launchRestartStack({ home, platform: "darwin", worker: ["/bin/true"] })).rejects.toThrow(
+			"full-stack broker recovery is required before another restart",
+		);
+		await expect(runRestartStack({ ...host.options, id: "must-not-replace-failed-start-broker" })).rejects.toThrow(
+			"full-stack broker recovery is required before another restart",
+		);
+		expect(await readRestartReceipt(home)).toEqual(fixture);
+		const gatewayLease = await acquireLease(home, "gateway");
+		try {
+			await expect(recoverRestartStack({ home, confirmServiceManagerSettled: true })).rejects.toThrow(
+				"full-stack broker recovery requires stopping the unverified gateway",
+			);
+			expect(await readRestartReceipt(home)).toEqual(fixture);
+		} finally {
+			await gatewayLease.release();
+		}
+		const recovered = await recoverRestartStack({ home, confirmServiceManagerSettled: true });
+		expect(recovered.state).toBe("failed");
+		expect(recovered.steps.find((step) => step.label === "dev.gajaeway.broker")?.brokerRecoveryState).toBeUndefined();
+	} finally {
+		await host.close();
+		await cleanup();
+	}
+});
+
 test.each([
 	{ state: "failed", result: "failed" },
 	{ state: "stale", result: "stale" },
