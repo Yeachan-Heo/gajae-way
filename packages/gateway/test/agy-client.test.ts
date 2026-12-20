@@ -96,6 +96,41 @@ describe("AgyClient", () => {
 		expect(client.isAvailable).toBe(false);
 	});
 
+	test("live outage timer starts after a previously available server becomes unreachable", async () => {
+		let serverActive = true;
+		const outageHandlerCalls: string[] = [];
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: "/tmp/agy-state-outage",
+			serverMode: "attached",
+			healthIntervalMs: 5,
+			reconnectBackoff: { initialMs: 5, maxMs: 5 },
+			liveOutageLimitMs: 25,
+			onLiveOutageExceeded: (detail) => outageHandlerCalls.push(detail),
+			spawn: makeFakeSpawn((cmd) => {
+				if (cmd[1] === "--version") return { exitCode: 0, stdout: "1.6.1\n" };
+				if (cmd[1] === "server" && cmd[2] === "status") {
+					return serverActive
+						? { exitCode: 0, stdout: "Status: running\nPID: 9001\n" }
+						: { exitCode: 0, stdout: "Status: inactive\n" };
+				}
+				return { exitCode: 1, stderr: "unexpected" };
+			}),
+		});
+		try {
+			await client.start();
+			expect(client.isAvailable).toBe(true);
+			expect(outageHandlerCalls).toHaveLength(0);
+			serverActive = false;
+			const deadline = Date.now() + 1_500;
+			while (outageHandlerCalls.length === 0 && Date.now() < deadline) await Bun.sleep(10);
+			expect(outageHandlerCalls.length).toBeGreaterThan(0);
+			expect(outageHandlerCalls[0]).toContain("agy server unreachable");
+		} finally {
+			await client.stop();
+		}
+	}, 5_000);
+
 	test("preflight rejects agy < 1.6.0 as permanent error (not broker_unavailable)", async () => {
 		const client = new AgyClient({
 			executable: "/usr/local/bin/agy",

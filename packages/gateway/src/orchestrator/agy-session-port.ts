@@ -373,7 +373,6 @@ export class AgySessionPort implements SessionPort {
 	readonly #sessionOperations = new Map<string, AgyOperationRecord[]>();
 	readonly #activeTurns = new Map<string, ActiveTurnState>();
 	readonly #tails = new Map<string, Set<AgyTailHandle>>();
-	readonly #queuedSteers = new Map<string, string[]>();
 	readonly #persistentWorkers = new Map<string, PersistentWorker>();
 	readonly #sessionActivity = new Map<string, { state: string; at: number }>();
 	#stallTimeoutMs: number;
@@ -489,7 +488,7 @@ export class AgySessionPort implements SessionPort {
 	}
 
 	async queueEmpty(input: { sessionId: string; repo: string; relay?: TailHandle }): Promise<boolean> {
-		return !this.#activeTurns.has(input.sessionId) && (this.#queuedSteers.get(input.sessionId)?.length ?? 0) === 0;
+		return !this.#activeTurns.has(input.sessionId);
 	}
 
 	async turnRunning(input: { sessionId: string; repo: string; relay?: TailHandle }): Promise<boolean | undefined> {
@@ -565,13 +564,7 @@ export class AgySessionPort implements SessionPort {
 
 		// Stage inbound images (if any) before invoking beforeWrite so any fs error fails cleanly pre-submission.
 		const staged = await this.#stageImages(input.opRef, input.images);
-		const queuedSteers = this.#queuedSteers.get(input.sessionId);
-		const pendingSteerText =
-			queuedSteers && queuedSteers.length > 0 ? queuedSteers.splice(0, queuedSteers.length).join("\n\n") : undefined;
-		const effectiveInput: SessionSendInput = pendingSteerText
-			? { ...input, text: `${pendingSteerText}\n\n${input.text}` }
-			: input;
-		const promptText = composeAgyPrompt(effectiveInput, staged.paths);
+		const promptText = composeAgyPrompt(input, staged.paths);
 
 		// Durable pre-write fence required by PersonaSessionManager & MonitorPropagator.
 		input.beforeWrite?.();
@@ -633,20 +626,23 @@ export class AgySessionPort implements SessionPort {
 		this.#database.bindings.assertAuthority(this.#authority);
 		const repo = resolve(input.repo || this.#workspace);
 		this.#database.bindings.assertOwnedSession(input.sessionId, repo, this.#authority);
-		input.beforeWrite?.();
-
 		const worker = this.#persistentWorkers.get(input.sessionId);
-		if (worker && !worker.closed && worker.child.stdin && typeof worker.child.stdin !== "number") {
+		if (
+			worker &&
+			!worker.closed &&
+			worker.activeTurn !== undefined &&
+			worker.child.stdin &&
+			typeof worker.child.stdin !== "number"
+		) {
+			input.beforeWrite?.();
 			worker.child.stdin.write(encodeAgyUserInputFrame(input.text));
 			await worker.child.stdin.flush();
 			return;
 		}
-		let queue = this.#queuedSteers.get(input.sessionId);
-		if (!queue) {
-			queue = [];
-			this.#queuedSteers.set(input.sessionId, queue);
-		}
-		queue.push(input.text);
+		throw new GjcCliError("agy live steering is unavailable for this turn", 0, "", {
+			code: "steer_refused",
+			refused: true,
+		});
 	}
 
 	async setModel(input: {
@@ -1284,6 +1280,11 @@ export class AgySessionPort implements SessionPort {
 		relay: TailHandle | undefined,
 	): Promise<void> {
 		const modelKey = `${model ?? ""}:${effort ?? ""}`;
+		const translator = new AgyTurnFrameTranslator({
+			opRef: record.opRef,
+			commandId: record.commandId,
+			turnId: record.turnId,
+		});
 		let worker = this.#persistentWorkers.get(record.sessionId);
 		if (worker && (worker.closed || worker.modelKey !== modelKey)) {
 			await this.#closePersistentWorker(record.sessionId);
@@ -1291,7 +1292,30 @@ export class AgySessionPort implements SessionPort {
 		}
 		if (!worker) {
 			const args = this.#buildAgyArgs({ conversationId, model, effort });
-			const child = this.#client.spawnTurn(args, { cwd: repo, env });
+			let child: AgySpawnedProcess;
+			try {
+				child = this.#client.spawnTurn(args, { cwd: repo, env });
+			} catch (error) {
+				record.status = "failed";
+				record.terminalAt = this.#now();
+				record.errorCode = "spawn_failed";
+				record.errorMessage =
+					sanitizeDiagnostic(error instanceof Error ? error.message : String(error)) || "spawn failed";
+				for (const frame of translator.push({
+					event: "result",
+					conversationId: conversationId ?? "",
+					status: "ERROR",
+					response: "",
+					error: record.errorMessage,
+					finishedReason: "spawn_failed",
+				})) {
+					this.#emitToTails(record.sessionId, relay, frame);
+				}
+				this.#persistOp(record);
+				await this.#drainTails(record.sessionId, relay);
+				record.resolveCompletion();
+				return;
+			}
 			worker = { sessionId: record.sessionId, repo, child, modelKey, closed: false };
 			this.#persistentWorkers.set(record.sessionId, worker);
 			this.#pumpPersistentWorker(worker, relay);
@@ -1306,11 +1330,6 @@ export class AgySessionPort implements SessionPort {
 		this.#activeTurns.set(record.sessionId, active);
 		this.#touchActivity(record.sessionId, "running");
 
-		const translator = new AgyTurnFrameTranslator({
-			opRef: record.opRef,
-			commandId: record.commandId,
-			turnId: record.turnId,
-		});
 		let resolveTurn!: () => void;
 		const turnDone = new Promise<void>((res) => {
 			resolveTurn = res;
@@ -1339,6 +1358,16 @@ export class AgySessionPort implements SessionPort {
 				record.errorCode = "agy_persistent_write_failed";
 				record.errorMessage =
 					sanitizeDiagnostic(error instanceof Error ? error.message : String(error)) || "persistent worker failed";
+				for (const frame of translator.push({
+					event: "result",
+					conversationId: conversationId ?? "",
+					status: "ERROR",
+					response: "",
+					error: record.errorMessage,
+					finishedReason: record.errorCode,
+				})) {
+					this.#emitToTails(record.sessionId, relay, frame);
+				}
 			}
 		} finally {
 			if (this.#activeTurns.get(record.sessionId) === active) {

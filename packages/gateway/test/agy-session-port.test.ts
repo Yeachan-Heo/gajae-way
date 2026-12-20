@@ -3,9 +3,11 @@ import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { GjcCliError } from "@gajae-gateway/subsession";
 import { AgyClient } from "../src/orchestrator/agy-client";
 import { AgySessionPort } from "../src/orchestrator/agy-session-port";
 import type { SpawnFn } from "../src/orchestrator/broker";
+import { SessionTerminalError } from "../src/orchestrator/session-port";
 import type { TailFrame } from "../src/orchestrator/tail-runner";
 import { Store } from "../src/store";
 
@@ -383,6 +385,219 @@ describe("AgySessionPort", () => {
 			expect(seenImagePath ? existsSync(seenImagePath) : true).toBe(false);
 			expect(invocations[0]?.cmd).toContain("--no-server");
 			expect(invocations[0]?.cmd).not.toContain("--sandbox");
+			await client.stop();
+		} finally {
+			store.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("per-turn steer refuses definitively while a turn is active and keeps text out of later prompts", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-steer-"));
+		const stateDir = join(home, "broker", "agy");
+		const workspace = join(home, "workspace");
+		const invocations: FakeTurnInvocation[] = [];
+		const finishTurns: Array<() => void> = [];
+		const spawn = ((cmd: readonly string[], opts?: { cwd?: string }) => {
+			if (cmd[1] === "--version") return simpleProc(0, "1.6.1\n");
+			const record: FakeTurnInvocation = { cmd, stdinLines: [], cwd: opts?.cwd ?? "" };
+			invocations.push(record);
+			let stdoutCtrl!: ReadableStreamDefaultController<Uint8Array>;
+			const stdout = new ReadableStream<Uint8Array>({
+				start(controller) {
+					stdoutCtrl = controller;
+				},
+			});
+			const stderr = new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.close();
+				},
+			});
+			let resolveExit!: (code: number) => void;
+			const exited = new Promise<number>((res) => {
+				resolveExit = res;
+			});
+			let finished = false;
+			const finish = () => {
+				if (finished) return;
+				finished = true;
+				stdoutCtrl.enqueue(
+					new TextEncoder().encode(
+						`${JSON.stringify({
+							event: "result",
+							result: {
+								conversation_id: "agy-steer-conv",
+								status: "SUCCESS",
+								response: "finished",
+								finished_reason: "end_turn",
+							},
+						})}\n`,
+					),
+				);
+				stdoutCtrl.close();
+				resolveExit(0);
+			};
+			let buffer = "";
+			const stdin = {
+				write(chunk: string | Uint8Array) {
+					buffer += typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk);
+					const nl = buffer.indexOf("\n");
+					if (nl >= 0) {
+						record.stdinLines.push(buffer.slice(0, nl).trim());
+						finishTurns.push(finish);
+					}
+				},
+				async flush() {},
+				async end() {},
+			};
+			return {
+				pid: 8888,
+				stdout,
+				stderr,
+				stdin,
+				exited,
+				kill() {
+					finish();
+				},
+			};
+		}) as unknown as SpawnFn;
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir,
+			gatewayHome: home,
+			cwd: workspace,
+			serverMode: "embedded",
+			spawn,
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store = await Store.open(join(home, "gateway.db"), { authority });
+		try {
+			const port = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store,
+				client,
+				config: { serverMode: "embedded" },
+				authority,
+			});
+			const binding = await port.bind({ originKey: "slack/dm/STEER", epoch: 1, repo: workspace });
+			const firstTurn = port.request({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "first turn",
+				opRef: "gw-steer-1",
+				maxWaitMs: 2_000,
+			});
+			const deadline = Date.now() + 1_000;
+			while (finishTurns.length === 0 && Date.now() < deadline) await Bun.sleep(5);
+			expect(finishTurns).toHaveLength(1);
+
+			let beforeWriteCalled = false;
+			let steerError: unknown;
+			try {
+				await port.steer({
+					sessionId: binding.sessionId,
+					repo: workspace,
+					text: "mid-turn message",
+					clientRef: "steer-ref-1",
+					beforeWrite: () => {
+						beforeWriteCalled = true;
+					},
+				});
+			} catch (error) {
+				steerError = error;
+			}
+			expect(steerError).toBeInstanceOf(GjcCliError);
+			expect((steerError as GjcCliError).exitCode).toBe(0);
+			expect((steerError as GjcCliError).details).toEqual({ code: "steer_refused", refused: true });
+			expect(beforeWriteCalled).toBe(false);
+
+			finishTurns.shift()?.();
+			const first = await firstTurn;
+			expect(first.assistant.text).toBe("finished");
+
+			const secondTurn = port.request({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "second turn",
+				opRef: "gw-steer-2",
+				maxWaitMs: 2_000,
+			});
+			const secondDeadline = Date.now() + 1_000;
+			while (finishTurns.length === 0 && Date.now() < secondDeadline) await Bun.sleep(5);
+			finishTurns.shift()?.();
+			await secondTurn;
+			const secondPrompt = invocations[1]?.stdinLines[0] ?? "";
+			expect(secondPrompt).not.toContain("mid-turn message");
+			expect(secondPrompt).toContain("second turn");
+			await client.stop();
+		} finally {
+			store.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("persistent worker spawn failure settles the request and emits agent_failed", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-spawn-fail-"));
+		const stateDir = join(home, "broker", "agy");
+		const workspace = join(home, "workspace");
+		const spawn = ((cmd: readonly string[]) => {
+			if (cmd[1] === "--version") return simpleProc(0, "1.6.1\n");
+			if (cmd[1] === "server" && cmd[2] === "status") return simpleProc(0, "Status: running\nPID: 7777\n");
+			if (cmd.includes("--input-format")) throw new Error("spawn agy ENOENT");
+			return simpleProc(1, "");
+		}) as unknown as SpawnFn;
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir,
+			gatewayHome: home,
+			cwd: workspace,
+			serverMode: "attached",
+			spawn,
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store = await Store.open(join(home, "gateway.db"), { authority });
+		try {
+			await client.preflight();
+			await client.start();
+			const port = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store,
+				client,
+				config: { serverMode: "attached", transport: "persistent" },
+				authority,
+			});
+			const binding = await port.bind({ originKey: "slack/dm/SPAWN", epoch: 1, repo: workspace });
+			const frames: TailFrame[] = [];
+			const tail = await port.attachTail({
+				sessionId: binding.sessionId,
+				brokerGeneration: client.generation,
+				repo: workspace,
+				onFrame: (frame) => {
+					frames.push(frame);
+				},
+			});
+			let caught: unknown;
+			try {
+				await port.request({
+					sessionId: binding.sessionId,
+					repo: workspace,
+					text: "spawn should fail",
+					opRef: "gw-spawn-1",
+					maxWaitMs: 1_000,
+				});
+			} catch (error) {
+				caught = error;
+			}
+			expect(caught).toBeInstanceOf(SessionTerminalError);
+			const report = (caught as SessionTerminalError).status;
+			expect(report.status.status).toBe("failed");
+			expect(report.status.error?.code).toBe("spawn_failed");
+			expect(report.status.error?.message).toContain("spawn agy ENOENT");
+			expect(frames.some((frame) => frame.kind === "agent_start")).toBe(true);
+			expect(frames.some((frame) => frame.kind === "agent_failed")).toBe(true);
+			await tail.close();
 			await client.stop();
 		} finally {
 			store.close();

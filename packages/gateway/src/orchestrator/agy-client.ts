@@ -552,16 +552,18 @@ export class AgyClient implements RuntimeBrokerClient {
 	}
 
 	#noteUnavailable(reason: string): void {
+		const wasAvailable = this.#available;
 		const now = Date.now();
 		this.#available = false;
 		this.#failures += 1;
 		this.#unavailableReason = reason;
 		if (this.#outageSince === undefined) this.#outageSince = now;
+		if (wasAvailable) this.#liveOutageSince ??= now;
 		this.#options.onUnavailable?.(now);
 		if (this.#liveOutageSince !== undefined && now - this.#liveOutageSince >= this.#liveOutageLimit) {
-			this.#options.onLiveOutageExceeded?.(
-				`agy server unreachable for ${Math.floor((now - this.#liveOutageSince) / 1000)}s`,
-			);
+			const elapsed = now - this.#liveOutageSince;
+			this.#liveOutageSince = now;
+			this.#options.onLiveOutageExceeded?.(`agy server unreachable for ${Math.floor(elapsed / 1000)}s`);
 		}
 		void this.#onStartupWedge;
 	}
