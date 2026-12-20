@@ -1,14 +1,21 @@
 import { expect, test } from "bun:test";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { advanceWatchdogState } from "../src/liveness-watchdog";
+import { advanceWatchdogState, installStartupWatchdog } from "../src/liveness-watchdog";
 
 const watchdogModule = join(import.meta.dir, "../src/liveness-watchdog.ts");
 
 /** Runs a child that installs the watchdog and then executes `body`. */
-async function runChild(body: string, whileRunning?: (child: Bun.Subprocess) => Promise<void>) {
+async function runChild(
+	body: string,
+	whileRunning?: (child: Bun.Subprocess) => Promise<void>,
+	options: { readonly exitMarkerPath?: string } = {},
+) {
+	const installOptions = JSON.stringify({ stallMs: 400, beatMs: 50, ...options });
 	const script = `
 		const { installLivenessWatchdog } = await import(${JSON.stringify(watchdogModule)});
-		installLivenessWatchdog({ stallMs: 400, beatMs: 50 });
+		installLivenessWatchdog(${installOptions});
 		${body}
 	`;
 	const child = Bun.spawn([process.execPath, "--eval", script], { stdout: "pipe", stderr: "pipe" });
@@ -42,6 +49,34 @@ test("#615: a main thread wedged in a synchronous child wait is SIGKILLed with o
 	expect(Date.now() - startedAt).toBeLessThan(6_000);
 });
 
+test("the watchdog persists its exit cause before SIGKILL for next-boot restart history", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-watchdog-marker-"));
+	const markerPath = join(directory, "gateway.pending-exit.json");
+	try {
+		const result = await runChild(
+			`
+			setTimeout(() => {
+				Bun.spawnSync(["sleep", "6.15"]);
+			}, 200);
+		`,
+			undefined,
+			{ exitMarkerPath: markerPath },
+		);
+		Bun.spawnSync(["pkill", "-f", "sleep 6.15"]);
+		expect(result.signalCode).toBe("SIGKILL");
+		const marker = JSON.parse(await readFile(markerPath, "utf8")) as {
+			pid: number;
+			exitCause: string;
+			stopReason: string;
+		};
+		expect(marker.exitCause).toBe("event_loop_stalled");
+		expect(marker.pid).toBeGreaterThan(0);
+		expect(marker.stopReason).toContain("main thread serviced no timer for 400ms");
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 test("a serviced event loop is never killed and the watchdog does not hold the process open", async () => {
 	const result = await runChild(`
 		let ticks = 0;
@@ -56,6 +91,108 @@ test("a serviced event loop is never killed and the watchdog does not hold the p
 	expect(result.exitCode).toBe(0);
 	expect(result.stdout).toContain("done");
 	expect(result.stderr).not.toContain("event_loop_stalled");
+});
+
+test("the startup watchdog fires on a never-settling boot and can be disposed", async () => {
+	let fired = 0;
+	const neverSettling = new Promise<void>(() => {});
+	const outcome = await Promise.race([
+		neverSettling.then(() => "settled"),
+		new Promise<string>((resolve) => {
+			const dispose = installStartupWatchdog({
+				deadlineMs: 20,
+				onTimeout: () => {
+					dispose();
+					fired++;
+					resolve("timed_out");
+				},
+			});
+		}),
+	]);
+	expect(outcome).toBe("timed_out");
+	expect(fired).toBe(1);
+
+	const cancelled = installStartupWatchdog({
+		deadlineMs: 20,
+		onTimeout: () => {
+			fired++;
+		},
+	});
+	cancelled();
+	await Bun.sleep(50);
+	expect(fired).toBe(1);
+});
+
+test("the startup watchdog kills a pre-listener event-loop stall from off-thread", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-startup-watchdog-"));
+	const markerPath = join(directory, "gateway.pending-exit.json");
+	try {
+		const startedAt = Date.now();
+		const script = `
+			const { installStartupWatchdog } = await import(${JSON.stringify(watchdogModule)});
+			installStartupWatchdog({
+				deadlineMs: 200,
+				onTimeout: () => {
+					console.log("timed_out");
+					process.exit(99);
+				},
+				exitMarkerPath: ${JSON.stringify(markerPath)},
+			});
+			Bun.spawnSync(["sleep", "5.4321"]);
+			console.log("survived");
+		`;
+		const child = Bun.spawn([process.execPath, "--eval", script], { stdout: "pipe", stderr: "pipe" });
+		const deadline = setTimeout(() => child.kill("SIGKILL"), 15_000);
+		const [, stdout, stderr] = await Promise.all([
+			child.exited,
+			new Response(child.stdout).text(),
+			new Response(child.stderr).text(),
+		]);
+		clearTimeout(deadline);
+		Bun.spawnSync(["pkill", "-f", "sleep 5.4321"]);
+		expect(child.signalCode).toBe("SIGKILL");
+		expect(stdout).not.toContain("survived");
+		expect(stderr).toContain("gateway_exit cause=boot_failure code=1 detail=gateway startup exceeded 200ms");
+		expect(Date.now() - startedAt).toBeLessThan(5_000);
+		const marker = JSON.parse(await readFile(markerPath, "utf8")) as {
+			pid: number;
+			exitCause: string;
+			stopReason: string;
+		};
+		expect(marker.exitCause).toBe("boot_failure");
+		expect(marker.stopReason).toContain("gateway startup exceeded 200ms");
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("the startup watchdog kills a timeout handler stuck in synchronous reporting", async () => {
+	const startedAt = Date.now();
+	const script = `
+		const { installStartupWatchdog } = await import(${JSON.stringify(watchdogModule)});
+		installStartupWatchdog({
+			deadlineMs: 50,
+			onTimeout: () => {
+				console.log("timeout_handler_started");
+				Bun.spawnSync(["sleep", "5.4321"]);
+				console.log("survived");
+			},
+		});
+		setTimeout(() => {}, 10_000);
+	`;
+	const child = Bun.spawn([process.execPath, "--eval", script], { stdout: "pipe", stderr: "pipe" });
+	const deadline = setTimeout(() => child.kill("SIGKILL"), 15_000);
+	const [, stdout, stderr] = await Promise.all([
+		child.exited,
+		new Response(child.stdout).text(),
+		new Response(child.stderr).text(),
+	]);
+	clearTimeout(deadline);
+	Bun.spawnSync(["pkill", "-f", "sleep 5.4321"]);
+	expect(child.signalCode).toBe("SIGKILL");
+	expect(stdout).not.toContain("survived");
+	expect(stderr).toContain("gateway_exit cause=boot_failure");
+	expect(Date.now() - startedAt).toBeLessThan(5_000);
 });
 
 test("a whole-process suspension longer than the deadline is not a stall", () => {
