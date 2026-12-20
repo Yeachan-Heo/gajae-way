@@ -1960,7 +1960,25 @@ function isImageReplayBeyondDedupe(entry: PendingImage, now = Date.now()): boole
 
 /** Gateway rejects prompt images combined with these control commands as invalid params. */
 function isImageControlCommandBody(text: string): boolean {
-	return text === "/new" || text === "/reset" || text === "/restart" || text === "/model" || text.startsWith("/model ");
+	return (
+		text === "/new" ||
+		text === "/reset" ||
+		text === "/restart" ||
+		text === "/model" ||
+		text.startsWith("/model ") ||
+		text === "/monitor" ||
+		text.startsWith("/monitor ")
+	);
+}
+
+/**
+ * Rendered Discord bodies append attachment descriptor lines after the caption.
+ * Control captions must still match when the caption is the first line of such a body.
+ */
+function isRenderedImageControlCommandBody(text: string): boolean {
+	if (isImageControlCommandBody(text)) return true;
+	const caption = text.split(/\r?\n/, 1)[0] ?? text;
+	return caption !== text && isImageControlCommandBody(caption);
 }
 
 export class ReconnectingGateway {
@@ -2400,7 +2418,7 @@ export class ReconnectingGateway {
 		await this.ensureCursors();
 		if (this.#cursors?.acknowledged[entry.messageId] !== undefined) return this.completeAcknowledgedImage(entry);
 		if (isImageIntentExpired(entry)) return this.terminateImage(entry, "image intent unresolved for 24 hours");
-		if (isImageControlCommandBody(describeInboundBody(message)))
+		if (isImageControlCommandBody(admittedText))
 			return this.terminateImage(entry, "image input cannot be combined with a control command");
 		// Live ingress and every independent recovery dispatch are separate owners: none of
 		// them carries the batch pass's per-channel cursor, so each asks the journal before
@@ -2956,7 +2974,10 @@ export class ReconnectingGateway {
 		if (isImageIntentExpired(entry)) return this.terminateImage(entry, "image intent unresolved for 24 hours");
 		await this.ensureCursors();
 		if (this.#cursors?.acknowledged[entry.messageId] !== undefined) return this.completeAcknowledgedImage(entry);
-		if (typeof request.text === "string" && isImageControlCommandBody(request.text))
+		if (
+			isImageControlCommandBody(entry.sourceText ?? "") ||
+			isRenderedImageControlCommandBody(typeof request.text === "string" ? request.text : "")
+		)
 			return this.terminateImage(entry, "image input cannot be combined with a control command");
 		const generation = this.#imageGeneration;
 		// Preparation can span a restore. An actual send belongs to the
@@ -4436,7 +4457,9 @@ export class ReconnectingGateway {
 				return this.requestPrepared(messageId, send);
 			}
 		}
-		if (this.imageInFlight(messageId)) return { verdict: "duplicate" };
+		if (this.#imageDone.has(messageId)) return { verdict: "duplicate" };
+		if (this.imageInFlight(messageId))
+			return { verdict: "unavailable", failure: "retryable", summary: "image delivery is still in progress" };
 		if (this.#inbound.acked(messageId) || this.#cursors?.acknowledged[messageId] !== undefined)
 			return { verdict: "duplicate" };
 		const attempt = send();

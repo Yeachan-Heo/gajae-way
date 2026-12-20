@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { ImageOutbox, type PendingImage } from "../src/image-outbox";
 import { engagementForMessage, ReconnectingGateway } from "../src/main";
-import { saveRecoveryCursors, snowflakeFromTimestamp } from "../src/recovery";
+import { loadRecoveryCursors, saveRecoveryCursors, snowflakeFromTimestamp } from "../src/recovery";
 
 const bot = { id: "bot" };
 const image = { data: "AQID", mimeType: "image/jpeg" as const };
@@ -373,6 +373,105 @@ for (const scenario of [
 		}
 	}, 12_000);
 }
+
+test("recovery holds the cursor behind an active live image owner before its durable intent exists", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-race-active-owner-"));
+	const cleanupTimers = trackTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const id = snowflakeFromTimestamp(Date.now() - 60_000);
+	const channelId = "active-owner-dm";
+	const watermark = snowflakeFromTimestamp(Date.now() - 120_000);
+	await saveRecoveryCursors(cursorPath, {
+		recoveredThrough: { [channelId]: watermark },
+		quarantined: {},
+		knownDms: { [channelId]: { lastSeenAt: new Date().toISOString(), seq: 1 } },
+		attempts: {},
+		acknowledged: {},
+		deadLetters: [],
+		deadLetterDigest: {},
+		sequence: 1,
+		gatewayDbIdentity: "test-db",
+	});
+	const message = {
+		id,
+		content: "describe this",
+		author: { id: "human", username: "human", bot: false },
+		channel: { id: channelId, isDMBased: () => true },
+		attachments: [{ name: "photo.png", contentType: "image/png", url: "https://cdn.discordapp.com/photo.png" }],
+	};
+	let releaseAdmission!: () => void;
+	const admission = new Promise<void>((resolve) => {
+		releaseAdmission = resolve;
+	});
+	let reachedAdmission!: () => void;
+	const reached = new Promise<void>((resolve) => {
+		reachedAdmission = resolve;
+	});
+	const outbox = new ImageOutbox(outboxPath);
+	const realGet = outbox.get.bind(outbox);
+	let blockInitialRead = true;
+	outbox.get = async (messageId: string) => {
+		const entry = await realGet(messageId);
+		if (blockInitialRead) {
+			blockInitialRead = false;
+			reachedAdmission();
+			await admission;
+		}
+		return entry;
+	};
+	const requests: Array<{ verb: string; params: any }> = [];
+	const channel = {
+		messages: {
+			fetch: async (query: unknown) => {
+				if (typeof query === "string" || (query as { message?: string })?.message !== undefined) return message;
+				const after = (query as { after?: string }).after;
+				return !after || BigInt(after) < BigInt(id) ? [message] : [];
+			},
+		},
+	};
+	const gateway = new ReconnectingGateway(
+		"unused-socket",
+		{ channels: { fetch: async () => channel } } as never,
+		{ token: "unused", tokenFile: "unused", configPath: "unused", channels: {} } as never,
+		undefined,
+		undefined,
+		cursorPath,
+		() => bot,
+		{
+			request: async (verb: string, params: unknown) => {
+				if (verb === "gateway.status") return { database: { identity: "test-db" } };
+				requests.push({ verb, params });
+				return { engaged: true, turnId: "turn-1" };
+			},
+			onChatMessage: () => () => {},
+		} as never,
+		async () => {},
+		undefined,
+		undefined,
+		async () => ({ images: [image], notice: "" }),
+		outbox,
+	);
+	try {
+		const live = gateway.processImage(message as never, engagementForMessage(message as never, bot));
+		await reached;
+		// The live owner is active but has not persisted any durable intent yet.
+		await gateway.recoverMissedMessages();
+		await gateway.cursorsFlushed;
+		expect((await loadRecoveryCursors(cursorPath)).recoveredThrough[channelId]).toBe(watermark);
+		expect(requests).toEqual([]);
+		releaseAdmission();
+		expect(await live).toBe("acked");
+		await gateway.recoverMissedMessages();
+		await gateway.cursorsFlushed;
+		expect((await loadRecoveryCursors(cursorPath)).recoveredThrough[channelId]).toBe(id);
+		expect(requests.map((entry) => entry.params.messageId)).toEqual([id]);
+	} finally {
+		releaseAdmission();
+		cleanupTimers();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 12_000);
 
 test("a transient terminal journal failure keeps the invalidation fence until the row is durable", async () => {
 	const f = await invalidationFixture({

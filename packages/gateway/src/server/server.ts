@@ -3624,6 +3624,10 @@ async function sendChat(
 	const userText: string =
 		params.text ||
 		`The user sent ${promptImages.length} image${promptImages.length === 1 ? "" : "s"} without accompanying text.`;
+	// Adapters render native attachments as trailing descriptor lines (`\n[image …]`).
+	// A control caption with prompt images must still classify as that command so the
+	// image combination is rejected instead of falling through as ordinary chat.
+	const commandText = promptImages.length > 0 ? (userText.split(/\r?\n/, 1)[0] ?? userText) : userText;
 	let origin: ReturnType<typeof validateOriginRef>;
 	try {
 		origin = validateOriginRef(params.origin as typeof LOOPBACK_ORIGIN);
@@ -3652,7 +3656,7 @@ async function sendChat(
 	// of the owner's persona and `show` reveals private preset names. Ordinary
 	// engagement authorisation applies first, then the author must be the
 	// configured owner. Loopback is the local operator socket itself.
-	if (userText === "/model" || userText.startsWith("/model ")) {
+	if (commandText === "/model" || commandText.startsWith("/model ")) {
 		if (
 			!commandAuthorised(origin, runtime.config, params.engagement, threadFollowUp, connection) ||
 			(origin.platform !== "loopback" && !ownerAuthoredOn(origin, runtime.config, params.engagement, connection))
@@ -3674,7 +3678,7 @@ async function sendChat(
 		// makes the adapter replay this same message forever, holding every
 		// message queued behind it.
 		const replyText = await runtime.personaSessions.runModelCommand(key, async (apply) => {
-			const outcome = applyModelCommand(userText, key, origin, options.database, runtime.config.model);
+			const outcome = applyModelCommand(commandText, key, origin, options.database, runtime.config.model);
 			const change = outcome.rebind;
 			if (!change) return outcome.text;
 			const selection = change.kind === "set" ? change.selection : runtime.config.model;
@@ -3710,7 +3714,7 @@ async function sendChat(
 		}
 		return;
 	}
-	if (userText === "/monitor" || userText.startsWith("/monitor ")) {
+	if (commandText === "/monitor" || commandText.startsWith("/monitor ")) {
 		// `/monitor model` changes a scheduled monitor's model, the same authority
 		// as `/model`: engagement authorization first, then the owner gate.
 		if (
@@ -3797,7 +3801,7 @@ async function sendChat(
 		if (replayReceipt()) return;
 		const turnId = crypto.randomUUID();
 		const deliveryId = origin.platform === "loopback" ? undefined : crypto.randomUUID();
-		const outcome = await applyMonitorModelCommand(userText, {
+		const outcome = await applyMonitorModelCommand(commandText, {
 			registry: runtime.registry,
 			agentDir: options.broker?.agentDir ?? runtime.config.gjc.agentDir,
 			configModel: runtime.config.model,
@@ -3852,7 +3856,7 @@ async function sendChat(
 		}
 		return;
 	}
-	if (userText === "/restart") {
+	if (commandText === "/restart") {
 		// Owner-only: restarts the gateway process. The supervisor (launchd
 		// KeepAlive / systemd Restart=always) brings it back; sessions are durable
 		// and resume through recovery, so the persona keeps its transcript.
@@ -3970,7 +3974,7 @@ async function sendChat(
 			});
 		return;
 	}
-	if (userText === "/new" || userText === "/reset") {
+	if (commandText === "/new" || commandText === "/reset") {
 		// Session resets are privileged control paths: an unauthorized DM must not
 		// erase the caller's session merely because commands bypass normal dispatch.
 		if (!commandAuthorised(origin, runtime.config, params.engagement, threadFollowUp, connection)) {

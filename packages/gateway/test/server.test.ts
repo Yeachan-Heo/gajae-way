@@ -1960,23 +1960,32 @@ test("an authorized control command with prompt images is rejected as invalid pa
 		const engagement = { mentioned: false, group: false, authorId: "owner" };
 		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
 		await waitFor(client.frames, 1);
-		client.send({
-			v: "0.1",
-			type: "request",
-			id: "owner-model-image",
-			verb: "chat.send",
-			params: {
-				origin,
-				text: "/model set forbidden\n[image · photo.png]",
-				images: [await makePromptImage()],
-				engagement,
-			},
-		});
-		await waitFrame(client.frames, "owner-model-image");
-		expect(client.frames.find((frame) => frame.id === "owner-model-image")).toMatchObject({
-			type: "error",
-			error: { code: "invalid_params" },
-		});
+		for (const [index, text] of [
+			"/model set forbidden\n[image · photo.png]",
+			"/new\n[image · photo.png]",
+			"/reset\n[image · photo.png]",
+			"/restart\n[image · photo.png]",
+		].entries()) {
+			const id = `owner-command-image-${index}`;
+			client.send({
+				v: "0.1",
+				type: "request",
+				id,
+				verb: "chat.send",
+				params: {
+					origin,
+					text,
+					images: [await makePromptImage()],
+					engagement,
+				},
+			});
+			await waitFrame(client.frames, id);
+			expect(client.frames.find((frame) => frame.id === id)).toMatchObject({
+				type: "error",
+				error: { code: "invalid_params" },
+			});
+		}
+		expect(sessionPort.sends).toHaveLength(0);
 		client.close();
 	} finally {
 		client.close();
