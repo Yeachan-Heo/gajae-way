@@ -2,7 +2,15 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmod, link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { acquireLease, homeLayout, LeaseError, LeaseHeldError, leaseHeld, readLeaseOwner } from "../src/index";
+import {
+	acquireLease,
+	homeLayout,
+	LeaseError,
+	LeaseHeldError,
+	leaseHeld,
+	readLeaseOwner,
+	tryLockFile,
+} from "../src/index";
 
 let home: string;
 beforeEach(async () => {
@@ -85,6 +93,19 @@ describe("leaseHeld", () => {
 		expect(await acquireLease(home, "gateway").catch((e: unknown) => e)).toBeInstanceOf(LeaseHeldError);
 		await lease.release();
 		expect(await leaseHeld(home, "gateway")).toBe(false);
+	});
+});
+
+describe("tryLockFile", () => {
+	test("is exclusive across separate descriptors and releases on close", async () => {
+		const path = join(home, "healthcheck.json.lock");
+		const first = await tryLockFile(path);
+		expect(first).toBeDefined();
+		expect(await tryLockFile(path)).toBeUndefined();
+		await first?.release();
+		const second = await tryLockFile(path);
+		expect(second).toBeDefined();
+		await second?.release();
 	});
 });
 

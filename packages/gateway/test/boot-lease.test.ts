@@ -3,7 +3,13 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { acquireLease, homeLayout, leaseHeld } from "@gajae-gateway/home";
+import {
+	acquireLease,
+	homeLayout,
+	leaseHeld,
+	readGatewayStoppingMarker,
+	writeGatewayStoppingMarker,
+} from "@gajae-gateway/home";
 import type { CliRunner } from "@gajae-gateway/subsession";
 import { bootGateway } from "../src/boot";
 import { readPinnedGjcVersion } from "../src/orchestrator/broker";
@@ -75,6 +81,18 @@ test("memory lease acquisition failure releases the gateway lease", async () => 
 	} finally {
 		await memoryLease.release();
 	}
+});
+
+test("boot clears a stale stopping marker and close clears its own", async () => {
+	const home = await temporaryHome();
+	await writeGatewayStoppingMarker(home, { pid: 999_999, sinceMs: Date.now() - 60_000 });
+	const server = await bootGateway({ home, broker: brokerFor(home) });
+	try {
+		expect(await readGatewayStoppingMarker(home)).toBeUndefined();
+	} finally {
+		await server.stop("test shutdown");
+	}
+	expect(await readGatewayStoppingMarker(home)).toBeUndefined();
 });
 
 test("boot restores the outbox projection from the journal before starting recovery", async () => {
