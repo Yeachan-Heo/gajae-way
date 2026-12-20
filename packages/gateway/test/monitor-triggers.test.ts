@@ -5,6 +5,7 @@ import * as nodeFsPromises from "node:fs/promises";
 import { chmod, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { GatewayStoppingMarker } from "@gajae-gateway/home";
 import { CATCH_ALL_EVENT_ORIGIN, originKey } from "@gajae-gateway/protocol";
 import { MonitorPropagator } from "../src/monitors/propagate";
 import { MonitorRegistry } from "../src/monitors/registry";
@@ -958,13 +959,14 @@ test("memory config validates debloatByteThreshold as positive integer", async (
 	).toThrow("unknown field");
 });
 
-test("shutdown closes monitor admission and stops trigger sources before awaiting the stopping marker (#999)", async () => {
+test("shutdown closes monitor admission before writing the stopping marker and writes it before monitor teardown (#999)", async () => {
 	for (const mode of ["unix", "stdio"] as const) {
 		const home = await mkdtemp(join(tmpdir(), `gajaeway-shutdown-monitors-${mode}-`));
 		const database = await Store.open(join(home, "gateway.db"));
 		const order: string[] = [];
 		const markerEntered = Promise.withResolvers<void>();
 		const markerRelease = Promise.withResolvers<void>();
+		let writtenToken: string | undefined;
 		const originalDispose = MonitorPropagator.prototype.dispose;
 		const originalStop = MonitorRuntime.prototype.stop;
 		const disposeSpy = spyOn(MonitorPropagator.prototype, "dispose").mockImplementation(function (
@@ -1002,8 +1004,10 @@ test("shutdown closes monitor admission and stops trigger sources before awaitin
 				database,
 				sessionPort: sessionPortFromScript({ respond: async () => "[]" }),
 				onStop: () => {},
-				writeStoppingMarker: async () => {
+				leaseToken: "lease-test-token",
+				writeStoppingMarker: async (_home: string, marker: GatewayStoppingMarker) => {
 					order.push("stoppingMarker");
+					writtenToken = marker.token;
 					markerEntered.resolve();
 					await markerRelease.promise;
 				},
@@ -1013,16 +1017,89 @@ test("shutdown closes monitor admission and stops trigger sources before awaitin
 			await markerEntered.promise;
 			const markerIndex = order.indexOf("stoppingMarker");
 			expect(markerIndex).toBeGreaterThanOrEqual(0);
+			expect(writtenToken).toBe("lease-test-token");
 			expect(order.indexOf("monitor.dispose")).toBeGreaterThanOrEqual(0);
-			expect(order.indexOf("monitorRuntime.stop")).toBeGreaterThanOrEqual(0);
 			expect(order.indexOf("monitor.dispose")).toBeLessThan(markerIndex);
-			expect(order.indexOf("monitorRuntime.stop")).toBeLessThan(markerIndex);
+			expect(order).not.toContain("monitorRuntime.stop");
 			markerRelease.resolve();
 			await stopping;
+			expect(order.indexOf("monitorRuntime.stop")).toBeGreaterThan(markerIndex);
 		} finally {
 			markerRelease.resolve();
 			await server?.stop().catch(() => {});
 			disposeSpy.mockRestore();
+			stopSpy.mockRestore();
+			stdoutSpy?.mockRestore();
+			database.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	}
+});
+
+test("shutdown writes and awaits the token-bound stopping marker before awaiting delayed monitor teardown", async () => {
+	for (const mode of ["unix", "stdio"] as const) {
+		const home = await mkdtemp(join(tmpdir(), `gajaeway-shutdown-marker-${mode}-`));
+		const database = await Store.open(join(home, "gateway.db"));
+		const stopEntered = Promise.withResolvers<void>();
+		const stopRelease = Promise.withResolvers<void>();
+		const markerWritten = Promise.withResolvers<void>();
+		const originalStop = MonitorRuntime.prototype.stop;
+		const stopSpy = spyOn(MonitorRuntime.prototype, "stop").mockImplementation(async function (this: MonitorRuntime) {
+			stopEntered.resolve();
+			await stopRelease.promise;
+			return originalStop.call(this);
+		});
+		const stdoutSpy =
+			mode === "stdio"
+				? spyOn(process.stdout, "write").mockImplementation(((
+						_chunk: unknown,
+						callback?: (error?: Error | null) => void,
+					) => {
+						callback?.(null);
+						return true;
+					}) as never)
+				: undefined;
+		let server: Awaited<ReturnType<typeof startUnixServer>> | undefined;
+		let writtenPid: number | undefined;
+		let writtenToken: string | undefined;
+		try {
+			const options = {
+				config: {
+					schemaVersion: 1 as const,
+					home,
+					gjc: { agentDir: join(home, "agent") },
+					configPath: join(home, "config.json"),
+					socketPath: join(home, "gateway.sock"),
+					dbPath: join(home, "gateway.db"),
+					logVerbosity: "info" as const,
+				},
+				database,
+				sessionPort: sessionPortFromScript({ respond: async () => "[]" }),
+				onStop: () => {},
+				leaseToken: "lease-token-before-monitor-teardown",
+				writeStoppingMarker: async (_home: string, marker: GatewayStoppingMarker) => {
+					writtenPid = marker.pid;
+					writtenToken = marker.token;
+					markerWritten.resolve();
+				},
+			};
+			server = mode === "unix" ? await startUnixServer(options) : startStdioServer(options);
+			let settled = false;
+			const stopping = server.stop("test shutdown").then(() => {
+				settled = true;
+			});
+			await markerWritten.promise;
+			expect(writtenPid).toBe(process.pid);
+			expect(writtenToken).toBe("lease-token-before-monitor-teardown");
+			await stopEntered.promise;
+			await Bun.sleep(10);
+			expect(settled).toBe(false);
+			stopRelease.resolve();
+			await stopping;
+			expect(settled).toBe(true);
+		} finally {
+			stopRelease.resolve();
+			await server?.stop().catch(() => {});
 			stopSpy.mockRestore();
 			stdoutSpy?.mockRestore();
 			database.close();

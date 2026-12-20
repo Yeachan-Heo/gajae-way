@@ -211,10 +211,17 @@ export async function readGatewayStatus(
 		throw new Error("gateway status probe aborted");
 	}
 	try {
+		const leaseBefore = options.observeServing !== false ? await liveGatewayLease(home) : undefined;
 		const status = await client.status();
 		if (options.observeServing !== false && status.lifecycle === undefined) {
 			const owner = await liveGatewayLease(home);
-			if (owner && owner.pid === status.pid) {
+			if (
+				leaseBefore &&
+				owner &&
+				leaseBefore.pid === status.pid &&
+				owner.pid === status.pid &&
+				leaseBefore.token === owner.token
+			) {
 				try {
 					await writeGatewayServingMarker(home, {
 						pid: owner.pid,

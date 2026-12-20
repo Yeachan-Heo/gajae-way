@@ -37,7 +37,13 @@ afterEach(async () => {
 	directory = "";
 });
 
-const emptyState: HealthcheckState = { consecutiveFailures: 0, restartTimes: [], lastSuccessAt: null };
+const emptyState: HealthcheckState = {
+	consecutiveFailures: 0,
+	restartTimes: [],
+	lastSuccessAt: null,
+	observedAtMs: null,
+	observedUptimeMs: null,
+};
 
 async function loadState(path: string): Promise<HealthcheckState> {
 	const loaded = await loadHealthcheckState(path);
@@ -193,6 +199,69 @@ test("running status observation records the lease so a later marker-less drain 
 		const status = await readGatewayStatus(socketPath, directory);
 		expect(status.lifecycle).toBeUndefined();
 		expect(await readGatewayServingMarker(directory)).toMatchObject({ pid: process.pid, token: lease.token });
+	} finally {
+		listener.stop(true);
+	}
+});
+
+test("running status observation skips the serving marker when the lease token changes mid-request", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-cli-status-recycled-pid-"));
+	lease = await acquireLease(directory, "gateway");
+	const predecessorToken = lease.token;
+	const socketPath = join(directory, "gateway.sock");
+	let successorToken: string | undefined;
+	const statusPayload = {
+		profileVersion: "1.0",
+		capabilities: [],
+		pid: process.pid,
+		startedAt: new Date().toISOString(),
+		schemaVersion: 1,
+		readiness: {
+			ready: true,
+			state: "ready",
+			windowMs: 0,
+			failureThreshold: 0,
+			reason: null,
+			failure: null,
+		},
+		sessions: { active: 0 },
+	};
+	const listener = Bun.listen<{ buffer: string }>({
+		unix: socketPath,
+		socket: {
+			open(socket) {
+				socket.data = { buffer: "" };
+			},
+			data(socket, data) {
+				socket.data.buffer += Buffer.from(data).toString("utf8");
+				let newline = socket.data.buffer.indexOf("\n");
+				while (newline >= 0) {
+					const line = socket.data.buffer.slice(0, newline);
+					socket.data.buffer = socket.data.buffer.slice(newline + 1);
+					const frame = JSON.parse(line) as { type: string; id?: string };
+					if (frame.type === "hello")
+						socket.write(`${JSON.stringify({ v: "0.1", type: "negotiated", payload: { profileVersion: "v0.1" } })}\n`);
+					else if (frame.type === "request") {
+						void (async () => {
+							const current = lease;
+							if (!current) return;
+							await current.release();
+							lease = await acquireLease(directory, "gateway");
+							successorToken = lease.token;
+							socket.write(`${JSON.stringify({ v: "0.1", type: "response", id: frame.id, result: statusPayload })}\n`);
+						})();
+					}
+					newline = socket.data.buffer.indexOf("\n");
+				}
+			},
+		},
+	});
+	try {
+		const status = await readGatewayStatus(socketPath, directory);
+		expect(status.lifecycle).toBeUndefined();
+		expect(successorToken).toBeDefined();
+		expect(successorToken).not.toBe(predecessorToken);
+		expect(await readGatewayServingMarker(directory)).toBeUndefined();
 	} finally {
 		listener.stop(true);
 	}
@@ -519,6 +588,43 @@ test("healthcheck preserves future-dated restarts across backward wall-clock jum
 	expect(result.decision.state.restartTimes).toEqual(futureRestarts);
 	expect(result.decision.retryAtMs).toBe(futureRestarts[0] + HEALTHCHECK_RESTART_WINDOW_MS);
 	expect((await loadState(statePath)).restartTimes).toEqual(futureRestarts);
+});
+
+test("healthcheck preserves restart budget across forward wall-clock jumps", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-cli-healthcheck-forward-clock-"));
+	const statePath = join(directory, "healthcheck.json");
+	const start = Date.parse("2026-12-17T00:00:00.000Z");
+	const recentRestarts = [start - 30 * 60_000, start - 20 * 60_000, start - 10 * 60_000];
+	await writeFile(
+		statePath,
+		JSON.stringify({
+			consecutiveFailures: HEALTHCHECK_FAILURE_THRESHOLD - 1,
+			restartTimes: recentRestarts,
+			lastSuccessAt: start - 40 * 60_000,
+			observedAtMs: start - 5 * 60_000,
+			observedUptimeMs: 1_000,
+		}),
+	);
+	let restarts = 0;
+	// The wall clock jumps forward two hours while monotonic uptime advances 30s.
+	const now = start + 2 * 60 * 60_000;
+	const result = await runHealthcheck({
+		statePath,
+		probe: async () => false,
+		restart: () => {
+			restarts++;
+		},
+		now: () => now,
+		monotonicNow: () => 31_000,
+		log: () => {},
+	});
+	expect(result.decision.action).toBe("suppress_circuit");
+	if (result.decision.action !== "suppress_circuit") throw new Error("unreachable");
+	expect(restarts).toBe(0);
+	const expectedRestarts = recentRestarts.map((at) => at + (now - (start - 5 * 60_000) - 30_000));
+	expect(result.decision.state.restartTimes).toEqual(expectedRestarts);
+	expect(result.decision.retryAtMs).toBe(expectedRestarts[0] + HEALTHCHECK_RESTART_WINDOW_MS);
+	expect((await loadState(statePath)).restartTimes).toEqual(expectedRestarts);
 });
 
 test("overlapping healthchecks serialize so concurrent invocations cannot exceed the restart cap", async () => {

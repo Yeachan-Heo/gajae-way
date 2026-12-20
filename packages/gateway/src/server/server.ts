@@ -871,8 +871,10 @@ export async function startUnixServer(options: GatewayServerOptions): Promise<Ga
 			// requests finish draining, so no new authoring turn starts under teardown.
 			runtime.monitors.dispose();
 			runtime.personaSessions.beginDrain();
-			await runtime.monitorRuntime.stop();
+			// Publish the stopping marker before awaiting potentially slow monitor
+			// teardown so liveness probes never mistake this lease for a stalled boot.
 			await markGatewayStopping(options);
+			await runtime.monitorRuntime.stop();
 			await runtime.work.stop();
 			await Promise.all([...runtime.requests]);
 			await Promise.all([...runtime.memoryOperationTasks]);
@@ -1050,8 +1052,10 @@ export function startStdioServer(options: GatewayServerOptions): GatewayServer {
 			// Suspend monitor dispatch at the start of shutdown, not after unrelated
 			// requests finish draining, so no new authoring turn starts under teardown.
 			runtime.personaSessions.beginDrain();
-			await runtime.monitorRuntime.stop();
+			// Publish the stopping marker before awaiting potentially slow monitor
+			// teardown so liveness probes never mistake this lease for a stalled boot.
 			await markGatewayStopping(options);
+			await runtime.monitorRuntime.stop();
 			// Announce the start of stdio shutdown; the stream remains open during teardown.
 			connection.write({ v: PROFILE_VERSION, type: "event", event: "gateway.stopping", payload: { reason } });
 			await runtime.work.stop();

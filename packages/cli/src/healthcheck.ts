@@ -1,5 +1,5 @@
 import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { homedir, uptime } from "node:os";
 import { dirname, join } from "node:path";
 import { type FileLock, tryLockFile } from "@gajae-gateway/home";
 
@@ -16,6 +16,10 @@ export interface HealthcheckState {
 	/** Epoch milliseconds of restarts still inside the rolling window, oldest first. */
 	readonly restartTimes: readonly number[];
 	readonly lastSuccessAt: number | null;
+	/** Wall-clock time of the last persisted decision, when the state records it. */
+	readonly observedAtMs: number | null;
+	/** Monotonic uptime at the last persisted decision, when it was observable. */
+	readonly observedUptimeMs: number | null;
 }
 
 export type HealthcheckDecision =
@@ -70,10 +74,19 @@ function validState(value: unknown): HealthcheckState | undefined {
 		return undefined;
 	if (row.lastSuccessAt !== null && (typeof row.lastSuccessAt !== "number" || !Number.isFinite(row.lastSuccessAt)))
 		return undefined;
+	if (row.observedAtMs !== undefined && (typeof row.observedAtMs !== "number" || !Number.isFinite(row.observedAtMs)))
+		return undefined;
+	if (
+		row.observedUptimeMs !== undefined &&
+		(typeof row.observedUptimeMs !== "number" || !Number.isFinite(row.observedUptimeMs))
+	)
+		return undefined;
 	return {
 		consecutiveFailures: row.consecutiveFailures,
 		restartTimes: (row.restartTimes as number[]).slice(-HEALTHCHECK_MAX_RESTARTS_PER_WINDOW),
 		lastSuccessAt: row.lastSuccessAt as number | null,
+		observedAtMs: (row.observedAtMs as number | undefined) ?? null,
+		observedUptimeMs: (row.observedUptimeMs as number | undefined) ?? null,
 	};
 }
 
@@ -83,7 +96,7 @@ export type HealthcheckStateLoad =
 	| { readonly kind: "invalid"; readonly reason: string };
 
 function emptyHealthcheckState(): HealthcheckState {
-	return { consecutiveFailures: 0, restartTimes: [], lastSuccessAt: null };
+	return { consecutiveFailures: 0, restartTimes: [], lastSuccessAt: null, observedAtMs: null, observedUptimeMs: null };
 }
 
 export async function loadHealthcheckState(path: string): Promise<HealthcheckStateLoad> {
@@ -128,6 +141,31 @@ function recentRestarts(restartTimes: readonly number[], nowMs: number): number[
 	return restartTimes.filter((at) => nowMs - at < HEALTHCHECK_RESTART_WINDOW_MS);
 }
 
+function reconcileRestartTimes(previous: HealthcheckState, nowMs: number, monotonicMs: number | null): number[] {
+	if (previous.observedAtMs === null) return recentRestarts(previous.restartTimes, nowMs);
+	const wallDelta = nowMs - previous.observedAtMs;
+	let elapsedMs: number;
+	if (monotonicMs !== null && previous.observedUptimeMs !== null && monotonicMs >= previous.observedUptimeMs) {
+		// Monotonic uptime is immune to wall-clock steps, so it is the durable
+		// elapsed basis between healthcheck invocations on the same boot.
+		elapsedMs = monotonicMs - previous.observedUptimeMs;
+	} else if (wallDelta >= 0 && wallDelta <= HEALTHCHECK_RESTART_WINDOW_MS) {
+		elapsedMs = wallDelta;
+	} else {
+		// No comparable monotonic baseline or an unverifiable wall-clock jump:
+		// fail closed by not aging restart history across the discontinuity.
+		elapsedMs = 0;
+	}
+	// Rebase timestamps into the new wall-clock frame by the discrepancy between
+	// wall time and monotonic elapsed time. A forward jump that skipped an hour
+	// therefore cannot expire recent restarts or replenish the restart budget.
+	const shift = wallDelta - elapsedMs;
+	return recentRestarts(
+		previous.restartTimes.map((at) => at + shift),
+		nowMs,
+	);
+}
+
 function restartBackoffMs(priorRestartsInWindow: number): number {
 	if (priorRestartsInWindow <= 0) return 0;
 	return (
@@ -140,19 +178,30 @@ function restartBackoffMs(priorRestartsInWindow: number): number {
  * rolling restart window and per-restart cooldown put a hard ceiling on how
  * often a healthcheck timer can kill and restart the gateway (#998).
  */
-export function decideHealthcheck(previous: HealthcheckState, ok: boolean, nowMs: number): HealthcheckPolicyDecision {
-	const restarts = recentRestarts(previous.restartTimes, nowMs);
+export function decideHealthcheck(
+	previous: HealthcheckState,
+	ok: boolean,
+	nowMs: number,
+	monotonicMs: number | null = null,
+): HealthcheckPolicyDecision {
+	const restarts = reconcileRestartTimes(previous, nowMs, monotonicMs);
+	const observed = { observedAtMs: nowMs, observedUptimeMs: monotonicMs };
 	if (ok) {
 		return {
 			action: "healthy",
-			state: { consecutiveFailures: 0, restartTimes: restarts, lastSuccessAt: nowMs },
+			state: { consecutiveFailures: 0, restartTimes: restarts, lastSuccessAt: nowMs, ...observed },
 		};
 	}
 	const failures = previous.consecutiveFailures + 1;
 	if (failures < HEALTHCHECK_FAILURE_THRESHOLD) {
 		return {
 			action: "wait",
-			state: { consecutiveFailures: failures, restartTimes: restarts, lastSuccessAt: previous.lastSuccessAt },
+			state: {
+				consecutiveFailures: failures,
+				restartTimes: restarts,
+				lastSuccessAt: previous.lastSuccessAt,
+				...observed,
+			},
 			failures,
 			threshold: HEALTHCHECK_FAILURE_THRESHOLD,
 		};
@@ -161,7 +210,12 @@ export function decideHealthcheck(previous: HealthcheckState, ok: boolean, nowMs
 		const oldest = restarts[0] ?? nowMs;
 		return {
 			action: "suppress_circuit",
-			state: { consecutiveFailures: failures, restartTimes: restarts, lastSuccessAt: previous.lastSuccessAt },
+			state: {
+				consecutiveFailures: failures,
+				restartTimes: restarts,
+				lastSuccessAt: previous.lastSuccessAt,
+				...observed,
+			},
 			retryAtMs: oldest + HEALTHCHECK_RESTART_WINDOW_MS,
 		};
 	}
@@ -170,7 +224,12 @@ export function decideHealthcheck(previous: HealthcheckState, ok: boolean, nowMs
 	if (lastRestart !== undefined && nowMs - lastRestart < backoff) {
 		return {
 			action: "suppress_backoff",
-			state: { consecutiveFailures: failures, restartTimes: restarts, lastSuccessAt: previous.lastSuccessAt },
+			state: {
+				consecutiveFailures: failures,
+				restartTimes: restarts,
+				lastSuccessAt: previous.lastSuccessAt,
+				...observed,
+			},
 			nextAllowedAtMs: lastRestart + backoff,
 		};
 	}
@@ -180,7 +239,12 @@ export function decideHealthcheck(previous: HealthcheckState, ok: boolean, nowMs
 	const nextAllowedAtMs = attempted >= HEALTHCHECK_MAX_RESTARTS_PER_WINDOW ? null : nowMs + restartBackoffMs(attempted);
 	return {
 		action: "restart",
-		state: { consecutiveFailures: 0, restartTimes: nextRestarts, lastSuccessAt: previous.lastSuccessAt },
+		state: {
+			consecutiveFailures: 0,
+			restartTimes: nextRestarts,
+			lastSuccessAt: previous.lastSuccessAt,
+			...observed,
+		},
 		restartIndex: nextIndex,
 		nextAllowedAtMs,
 	};
@@ -192,6 +256,8 @@ export interface RunHealthcheckOptions {
 	readonly restart: () => Promise<void> | void;
 	readonly timeoutMs?: number;
 	readonly now?: () => number;
+	/** Test seam for monotonic uptime milliseconds; defaults to OS uptime. */
+	readonly monotonicNow?: () => number;
 	readonly dryRun?: boolean;
 	/** How long overlapping invocations wait for the state lock before failing. */
 	readonly lockTimeoutMs?: number;
@@ -251,7 +317,8 @@ async function runHealthcheckUnlocked(options: RunHealthcheckOptions): Promise<R
 		ok = false;
 	}
 	const nowMs = now();
-	const decision = decideHealthcheck(previous, ok, nowMs);
+	const monotonic = (options.monotonicNow ?? (() => uptime() * 1000))();
+	const decision = decideHealthcheck(previous, ok, nowMs, Number.isFinite(monotonic) ? monotonic : null);
 	if (options.dryRun) {
 		const message =
 			decision.action === "restart"
