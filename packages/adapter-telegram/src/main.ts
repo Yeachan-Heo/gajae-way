@@ -977,7 +977,7 @@ export class TelegramAdapter {
 			stored = await this.attachments.save(attachment, String(message.chat.id), message.message_id);
 			if (!("path" in stored) && stored.retryable) throw new TelegramAttachmentRetryableError();
 		}
-		const commandText = attachment ? content : normalizeTelegramControlCommand(content, this.botUsername);
+		const commandText = normalizeTelegramControlCommand(content, this.botUsername);
 		const body = describeInboundBody(commandText, attachment, stored, images !== undefined);
 		try {
 			await gateway.request("chat.send", {

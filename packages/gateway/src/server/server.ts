@@ -3570,17 +3570,6 @@ function chatEngagement(
 	return { muteKey, mutedThread, muteAddressed, threadFollowUpForEngagement, engagementDecision };
 }
 
-const BOT_ADDRESSED_CONTROL_COMMAND = /^\/(new|reset|restart|model|monitor)@[A-Za-z0-9_]+(?=$|[ \t])/;
-
-/**
- * Telegram group commands are addressed as `/command@bot_username`. Strip that
- * suffix from recognised control commands so they dispatch like `/command`,
- * while leaving ordinary messages and unknown commands untouched.
- */
-function normalizeBotAddressedControlCommand(text: string): string {
-	const match = text.match(BOT_ADDRESSED_CONTROL_COMMAND);
-	return match ? `/${match[1]}${text.slice(match[0].length)}` : text;
-}
 async function sendChat(
 	connection: Connection,
 	request: RequestFrame,
@@ -3615,10 +3604,9 @@ async function sendChat(
 		throw new ProtocolError("invalid_params", "chat.send requires non-empty text");
 	if (typeof params.messageId === "string" && isInternalReportMessageId(params.messageId))
 		throw new ProtocolError("invalid_params", "internal report identifiers cannot be sent to chat");
-	const rawUserText: string =
+	const userText: string =
 		params.text ||
 		`The user sent ${promptImages.length} image${promptImages.length === 1 ? "" : "s"} without accompanying text.`;
-	const userText = normalizeBotAddressedControlCommand(rawUserText);
 	if (
 		promptImages.length > 0 &&
 		(userText === "/new" ||
@@ -3734,8 +3722,11 @@ async function sendChat(
 			origin.platform !== "loopback" && inboundMessageId
 				? monitorModelCommandReceiptKey(key, inboundMessageId)
 				: undefined;
-		const receipt = receiptKey ? parseMonitorModelCommandReceipt(options.database.core.metaGet(receiptKey)) : undefined;
-		if (receipt) {
+		const replayReceipt = (): boolean => {
+			const receipt = receiptKey
+				? parseMonitorModelCommandReceipt(options.database.core.metaGet(receiptKey))
+				: undefined;
+			if (!receipt) return false;
 			connection.write({
 				v: PROFILE_VERSION,
 				type: "response",
@@ -3750,8 +3741,9 @@ async function sendChat(
 				receipt.deliveryId,
 			);
 			if (delivery) broadcastDelivery(runtime, delivery);
-			return;
-		}
+			return true;
+		};
+		if (replayReceipt()) return;
 		// Before `/monitor` was extracted as a command, an addressed message was
 		// persisted as ordinary chat under its mention-thread origin. A recovered
 		// Slack message from that version must be acknowledged as already accepted,
@@ -3790,6 +3782,9 @@ async function sendChat(
 		}
 		const sharedOrigin = origin.platform !== "loopback" && origin.kind !== "dm";
 		const providerModels = sharedOrigin ? [] : await (runtime.providerModels?.list() ?? []);
+		// A concurrent replay of this message can finish while the catalog loads;
+		// recheck its durable receipt before mutating or minting another delivery.
+		if (replayReceipt()) return;
 		const turnId = crypto.randomUUID();
 		const deliveryId = origin.platform === "loopback" ? undefined : crypto.randomUUID();
 		const outcome = await applyMonitorModelCommand(userText, {
@@ -5810,7 +5805,6 @@ async function createInboundTurnLifecycle(
 				options.database.transaction((tx) => options.database.outbox.expireSuperseded(tx, firstTerminalId));
 			}
 			const replyText = deliveredParts.length > 0 ? deliveredParts.join("\n") : text;
-			commitFinishedTurn(replyText);
 			applyShutup(text);
 			if (
 				deliveredParts.length === 0 &&
@@ -5819,12 +5813,18 @@ async function createInboundTurnLifecycle(
 				heldLocal.size === 0 &&
 				heldNativeMedia.size === 0 &&
 				isSilentOutput(text)
-			)
+			) {
+				commitFinishedTurn(replyText);
 				return true;
+			}
 			// Recovered from the transcript after it already reached the room under
 			// another turn: recorded above, never posted a second time.
-			if (alreadyPosted) return true;
+			if (alreadyPosted) {
+				commitFinishedTurn(replyText);
+				return true;
+			}
 			if (!nonLoopback) {
+				commitFinishedTurn(replyText);
 				if (connection)
 					connection.write({
 						v: PROFILE_VERSION,
@@ -5850,6 +5850,11 @@ async function createInboundTurnLifecycle(
 			// former "same text → skip" shortcut left that hole whenever the
 			// finalized frame arrived on the tail before onTerminal.
 			const delivered = await deliverAssistantText(text, "terminal");
+			// Terminal delivery records the final answer in deliveredParts after a
+			// steer reply already did; commit and remember the combined reply so
+			// recall and daily memory do not keep only the steer exchange.
+			const finalReplyText = deliveredParts.length > 0 ? deliveredParts.join("\n") : text;
+			commitFinishedTurn(finalReplyText);
 			if (deliveredParts.length === 0) {
 				if (reactionTokensSeen)
 					runtime.memory.enqueue({
@@ -5864,7 +5869,7 @@ async function createInboundTurnLifecycle(
 				kind: "daily_capture",
 				originRefJson: JSON.stringify(origin),
 				userText: capturedUser,
-				replyText,
+				replyText: finalReplyText,
 			});
 			return delivered === true;
 		} catch (error) {

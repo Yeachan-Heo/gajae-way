@@ -336,6 +336,7 @@ async function withMonitorGateway<T>(
 		readonly model?: GatewayConfig["model"] | null;
 		readonly ownerTarget?: GatewayConfig["ownerTarget"];
 		readonly channels?: GatewayConfig["channels"];
+		readonly listProviderModels?: () => Promise<readonly string[]>;
 	} = {},
 ): Promise<T> {
 	const home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-model-command-server-"));
@@ -399,6 +400,7 @@ async function withMonitorGateway<T>(
 			database,
 			sessionPort: port,
 			onStop: () => database.close(),
+			...(options.listProviderModels ? { listProviderModels: options.listProviderModels } : {}),
 		});
 		client = await connect(config.socketPath);
 		const connected = client;
@@ -1165,36 +1167,44 @@ test("a replayed /monitor command reuses its persisted outcome and delivery iden
 	});
 });
 
-test("a Telegram bot-addressed /monitor command updates the monitor for the owner and stays owner-gated", async () => {
-	const TELEGRAM_GROUP = { platform: "telegram", kind: "channel", conversationId: "-20" } as const;
+test("concurrent duplicates of a /monitor update share one receipt after the catalog await", async () => {
+	let release!: () => void;
+	const catalogGate = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	let catalogCalls = 0;
 	await withMonitorGateway(
-		async ({ request, replyText, database, monitors }) => {
+		async ({ request, database, monitors, client }) => {
 			const target = monitors[0];
 			if (!target) throw new Error("missing fixture monitor");
-			const response = await request("telegram-addressed", "chat.send", {
-				origin: TELEGRAM_GROUP,
-				messageId: "-20:101",
-				text: `/monitor@gajae_way_bot model ${target.name} cheap-fast`,
+			const messageId = freshSlackMessageId("D-owner");
+			const params = {
+				origin: OWNER_DM,
+				messageId,
+				text: `/monitor model ${target.name} cheap-fast`,
 				engagement: as(OWNER_ID),
-			});
-			expect(response).toMatchObject({ type: "response", result: { engaged: true } });
-			expect(await replyText("telegram-addressed")).toContain("default model → preset cheap-fast");
+			};
+			const first = request("first", "chat.send", params);
+			const second = request("second", "chat.send", params);
+			for (let attempt = 0; attempt < 200 && catalogCalls === 0; attempt++) await Bun.sleep(5);
+			expect(catalogCalls).toBe(1);
+			await Bun.sleep(20);
+			release();
+			const [firstResponse, secondResponse] = await Promise.all([first, second]);
+			const firstResult = firstResponse.result as { turnId?: string } | undefined;
+			const secondResult = secondResponse.result as { turnId?: string } | undefined;
+			expect(firstResult?.turnId).toBeDefined();
+			expect(secondResult?.turnId).toBe(firstResult?.turnId);
 			expect(new MonitorRegistry(database).get(target.monitorId)?.model).toEqual({ preset: "cheap-fast" });
-
-			const denied = await request("telegram-addressed-denied", "chat.send", {
-				origin: TELEGRAM_GROUP,
-				messageId: "-20:102",
-				text: `/monitor@gajae_way_bot model ${target.name} default`,
-				engagement: as("U-MEMBER"),
-			});
-			expect(denied).toMatchObject({ type: "response", result: { turnId: null, engaged: false } });
-			expect(new MonitorRegistry(database).get(target.monitorId)?.model).toEqual({ preset: "cheap-fast" });
+			const replies = client.frames.filter((frame) => frame.type === "event" && frame.event === "chat.message");
+			expect(replies).toHaveLength(1);
 		},
 		{
-			ownerTarget: {
-				origin: { platform: "telegram", kind: "dm", conversationId: "tg-owner", peerId: OWNER_ID },
+			listProviderModels: async () => {
+				catalogCalls++;
+				await catalogGate;
+				return [];
 			},
-			channels: { "telegram:-20": { engagement: "mention-open" } },
 		},
 	);
 });
