@@ -212,6 +212,126 @@ test("monitor authoring prompt follows the publication audience language over a 
 	}
 });
 
+test("monitor publication keeps the authoring language when the target locale changes mid-dispatch", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-language-race-"));
+	try {
+		const database = await Store.open(join(directory, "gateway.db"));
+		const registry = new MonitorRegistry(database);
+		const target = { platform: "discord", kind: "channel", conversationId: "en-then-ko-room" } as const;
+		database.transaction((tx) =>
+			database.inbox.enqueue(tx, {
+				messageId: "en-human",
+				originKey: originKey(target),
+				originRefJson: JSON.stringify(target),
+				body: "Please report the result here in English.",
+			}),
+		);
+		const monitor = registry.add({
+			name: "language-race-watch",
+			trigger: { kind: "cron", schedule: "*/5 * * * *" },
+			eventTypes: ["deploy.blocked"],
+			reportTo: target,
+			publication: { kind: "target", target: { origin: target } },
+			burstPolicy: "serialize",
+		});
+		const prompts: string[] = [];
+		const delivered: ChatMessagePayload[] = [];
+		const note = "The deploy is blocked on release r-1.";
+		const sessionPort = new ScriptedSessionPort({
+			onSend: (input, scripted) => {
+				prompts.push(input.text);
+				// A Korean post arrives while the authoring turn is in flight, after
+				// the prompt sampled English and before publication guards the note.
+				database.transaction((tx) =>
+					database.inbox.enqueue(tx, {
+						messageId: "ko-human-late",
+						originKey: originKey(target),
+						originRefJson: JSON.stringify(target),
+						body: "한국어로 다시 보고해 주세요.",
+					}),
+				);
+				const events = JSON.parse(input.text.match(/\[.*\]$/s)![0]) as Array<{ eventId: string }>;
+				scripted.complete(input.opRef, JSON.stringify(events.map(({ eventId }) => ({ eventId, note }))));
+			},
+		});
+		const pipeline = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort,
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+			deliver: (payload) => delivered.push(payload),
+		});
+		const eventId = await pipeline.submitAwaitable(monitor.monitorId, "deploy.blocked", {});
+		expect(prompts[0]).toContain("Conversation language: English (en)");
+		expect(delivered).toHaveLength(1);
+		expect(delivered[0]?.text).toBe(note);
+		expect(database.monitors.eventGet(eventId)?.stage).toBe("authored");
+		await pipeline.drain();
+		database.close();
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("stored-output recovery keeps the authoring language when the target locale changed", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-language-recovery-"));
+	try {
+		const database = await Store.open(join(directory, "gateway.db"));
+		const registry = new MonitorRegistry(database);
+		const target = { platform: "discord", kind: "channel", conversationId: "ko-after-authoring-room" } as const;
+		database.transaction((tx) =>
+			database.inbox.enqueue(tx, {
+				messageId: "ko-human-late",
+				originKey: originKey(target),
+				originRefJson: JSON.stringify(target),
+				body: "한국어로 결과를 보고해 주세요.",
+			}),
+		);
+		const monitor = registry.add({
+			name: "language-recovery-watch",
+			trigger: { kind: "cron", schedule: "*/5 * * * *" },
+			eventTypes: ["deploy.blocked"],
+			reportTo: target,
+			publication: { kind: "target", target: { origin: target } },
+			burstPolicy: "serialize",
+		});
+		const eventId = crypto.randomUUID();
+		const note = "The deploy is blocked on release r-1.";
+		database.transaction((tx) => {
+			database.monitors.eventCreate(tx, {
+				eventId,
+				monitorId: monitor.monitorId,
+				eventType: "deploy.blocked",
+				payloadJson: "{}",
+				firedAt: new Date().toISOString(),
+			});
+			expect(database.monitors.authorFenced(tx, eventId, "", note, false)).toBe(true);
+			database.core.metaSet(`monitor_language_contract:${eventId}`, JSON.stringify({ locale: "en" }));
+		});
+		const delivered: ChatMessagePayload[] = [];
+		const sessionPort = new ScriptedSessionPort();
+		const pipeline = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort,
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+			deliver: (payload) => delivered.push(payload),
+		});
+		await pipeline.reconcile();
+		expect(sessionPort.sends).toHaveLength(0);
+		expect(delivered).toHaveLength(1);
+		expect(delivered[0]?.text).toBe(note);
+		await pipeline.drain();
+		database.close();
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 test("a monitor's instruction reaches the authoring prompt and survives a store round-trip", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-instruction-"));
 	try {

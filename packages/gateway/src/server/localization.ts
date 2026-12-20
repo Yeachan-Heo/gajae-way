@@ -199,7 +199,11 @@ export class LocalizationResolver {
 	/** Render a message with optional language detection. */
 	render(messageId: string, vars?: Record<string, string>, lastHumanMessage?: string): string {
 		const locale = this.getEffectiveLocale(lastHumanMessage);
-		const catalog = getCatalog(locale);
-		return renderMessage(catalog, messageId, vars);
+		return this.renderForLocale(messageId, locale, vars);
+	}
+
+	/** Render a message in an already-resolved locale, keeping an authoring/publication contract stable. */
+	renderForLocale(messageId: string, locale: SupportedLocale, vars?: Record<string, string>): string {
+		return renderMessage(getCatalog(locale), messageId, vars);
 	}
 }

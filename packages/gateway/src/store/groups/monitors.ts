@@ -1868,6 +1868,7 @@ ORDER BY monitor_failures.rowid DESC LIMIT ?`,
 			this.#db.prepare("DELETE FROM monitor_events WHERE event_id = ?").run(tx, event_id);
 			// A pointer outliving its event can never be recovered or matched again.
 			this.#core.metaDelete(`monitor_authoring_turn:${event_id}`);
+			this.#core.metaDelete(`monitor_language_contract:${event_id}`);
 			this.#core.metaDelete(`monitor_legacy_shutdown_refund:${event_id}`);
 			this.#core.metaDelete(`monitor_operator_retry:${event_id}`);
 		}
