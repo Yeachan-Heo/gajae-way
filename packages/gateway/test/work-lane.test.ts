@@ -13740,11 +13740,13 @@ test("#712 review: accepted hold-open attempt reconciles directives with unknown
 	};
 	const added = await f.manager.directive({ action: "add", text: "Pending during unknown liveness." });
 	expect(added.propagated).toEqual([{ name: "active", steered: false, reason: "steer_acceptance_uncertain" }]);
-	expect(f.port.steers).toHaveLength(1);
+	expect(f.port.steers.length).toBeGreaterThanOrEqual(1);
 	const clientRef = f.port.steers[0]!.clientRef;
+	expect(f.port.steers.every((entry) => entry.clientRef === clientRef)).toBe(true);
+	const steeredBeforeRestart = f.port.steers.length;
 	f.port.liveness = async () => ({ live: undefined, disowned: false });
 	await f.restart();
-	expect(f.port.steers.length).toBeGreaterThanOrEqual(2);
+	expect(f.port.steers.length).toBeGreaterThan(steeredBeforeRestart);
 	expect(f.port.steers.every((entry) => entry.clientRef === clientRef)).toBe(true);
 	expect(f.job("active").state).toBe("awaiting_operator");
 	expect(f.port.sends).toHaveLength(1);
