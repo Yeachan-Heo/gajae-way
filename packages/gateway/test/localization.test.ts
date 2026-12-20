@@ -53,6 +53,13 @@ test("LocalizationResolver does not fall back to English for quoted-only Korean"
 	assert(resolver.render("reply.withheld.language", undefined, quoted).includes("한국어"));
 });
 
+test("detectLanguage prefers unquoted human prose over foreign quoted text", () => {
+	const longEnglishQuote = `"${"This is a deliberately long English quotation about release notes and deployment status. ".repeat(3)}"`;
+	assert.equal(detectLanguage(`다음 인용문을 한국어로 요약해 주세요.\n\n${longEnglishQuote}`), "ko");
+	assert.equal(detectLanguage('Please summarize this.\n\n"한국어로 부탁해요."'), "en");
+	assert.equal(detectLanguage('"Hello, this is quoted English text."'), "en");
+});
+
 test("LocalizationResolver renders English by default", () => {
 	const resolver = new LocalizationResolver("en");
 	const message = resolver.render("turn.held.unresolved");

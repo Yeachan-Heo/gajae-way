@@ -934,8 +934,9 @@ export class InboxGroup {
 
 	/**
 	 * Delayed notices need human language even after the triggering turn has
-	 * settled. A Slack thread with no thread-local human message falls back to its
-	 * human root stored in the parent channel context.
+	 * settled. A thread with no thread-local human message falls back to its human
+	 * root stored on the parent channel context (Slack threads, Discord
+	 * message-started threads, and Telegram topic/reply-chain roots).
 	 */
 	latestHumanBody(originKey: string): string | undefined {
 		const row = this.#db
@@ -949,23 +950,40 @@ export class InboxGroup {
 			)
 			.get(originKey) as { body: string } | null;
 		if (row) return row.body;
-		return this.#slackThreadRootHumanBody(originKey);
+		return this.#parentStoredThreadRootHumanBody(originKey);
 	}
 
-	#slackThreadRootHumanBody(threadOriginKey: string): string | undefined {
+	#parentStoredThreadRootHumanBody(threadOriginKey: string): string | undefined {
 		let thread: ReturnType<typeof parseOriginKey>;
 		try {
 			thread = parseOriginKey(threadOriginKey);
 		} catch {
 			return undefined;
 		}
-		if (thread.platform !== "slack" || thread.kind !== "thread" || !thread.parentId) return undefined;
-		const rootMessageId = thread.conversationId;
-		const parentKey = formatOriginKey({ platform: "slack", kind: "channel", conversationId: thread.parentId });
-		const candidates = [rootMessageId];
-		const slackId = /^([^:]+):(.+)$/.exec(rootMessageId);
-		if (slackId?.[1] === thread.parentId && slackId[2]) candidates.push(slackId[2]);
-		for (const candidate of candidates) {
+		if (!thread.parentId) return undefined;
+		let rootMessageIds: string[];
+		if (thread.platform === "slack") {
+			if (thread.kind !== "thread") return undefined;
+			rootMessageIds = [thread.conversationId];
+			const slackId = /^([^:]+):(.+)$/.exec(thread.conversationId);
+			if (slackId?.[1] === thread.parentId && slackId[2]) rootMessageIds.push(slackId[2]);
+		} else if (thread.platform === "discord") {
+			if (thread.kind !== "thread") return undefined;
+			// A Discord thread id equals the starter message id that lives on the parent.
+			rootMessageIds = [thread.conversationId];
+		} else if (thread.platform === "telegram") {
+			if (thread.kind !== "topic" && thread.kind !== "thread") return undefined;
+			// A Telegram topic `<chat>.<thread>` (or reply-chain thread) is rooted at `telegramInboundMessageId` `<chat>:<thread>`.
+			const rootMessageId = thread.conversationId.replace(".", ":");
+			rootMessageIds =
+				rootMessageId === thread.conversationId ? [rootMessageId] : [rootMessageId, thread.conversationId];
+		} else return undefined;
+		const parentKey = formatOriginKey({
+			platform: thread.platform,
+			kind: "channel",
+			conversationId: thread.parentId,
+		});
+		for (const candidate of rootMessageIds) {
 			const parentRow = this.#db
 				.prepare(
 					`SELECT body, source, engagement_json FROM inbound_messages
@@ -987,12 +1005,28 @@ export class InboxGroup {
 				return parentRow.body;
 			}
 			const context = this.contextRowByMessage(parentKey, candidate);
-			if (context) return context.body;
+			if (context) return this.#humanParentContextBody(context);
 			const aliased = this.lookupMessageIdAlias(candidate, parentKey);
-			const aliasedContext = aliased ? this.contextRowByMessage(parentKey, aliased) : undefined;
-			if (aliasedContext) return aliasedContext.body;
+			if (aliased) {
+				const aliasedContext = this.contextRowByMessage(parentKey, aliased);
+				if (aliasedContext) return this.#humanParentContextBody(aliasedContext);
+			}
 		}
 		return undefined;
+	}
+
+	/**
+	 * A parent-root context row counts as human only when it carries a real human
+	 * author. Gateway deliveries are persisted with authorName "you" and no author
+	 * id (sometimes behind a platform message-ID alias), and must not set the
+	 * conversation language.
+	 */
+	#humanParentContextBody(row: ConversationContextRow): string | undefined {
+		const authorId = row.author_id?.trim();
+		if (!authorId || authorId === "you") return undefined;
+		const authorName = row.author_name?.trim();
+		if (authorName === "you" || authorName?.startsWith("you (")) return undefined;
+		return row.body;
 	}
 
 	nonterminalTurns(originKey: string, epoch?: number): readonly InboundTurn[] {

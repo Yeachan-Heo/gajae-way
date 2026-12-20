@@ -244,6 +244,11 @@ export function checkKanaGuard(
 	if (conversationLanguage !== "ko") return undefined;
 	const { text: prose, exemptOnly } = effectiveProse(text);
 	const stats = scriptStats(prose);
+	// A code-only answer with code syntax (including kana identifiers or strings) is
+	// executable content, not prose. Apply this before the kana check so admitted
+	// syntax is not rejected for kana; prose-like fenced replies still fail
+	// looksLikeCodeOnly and remain guarded.
+	if (exemptOnly && looksLikeCodeOnly(text) && stats.hanCount === 0) return undefined;
 	const standaloneKana = stats.kanaCount >= 1 && stats.hangulCount === 0 && stats.kanaCount === stats.letterCount;
 	if ((stats.kanaCount >= MIN_KANA_COUNT && stats.kanaRatio > KANA_RATIO_THRESHOLD) || standaloneKana) {
 		return {
@@ -255,9 +260,6 @@ export function checkKanaGuard(
 			kanaRatio: stats.kanaRatio,
 		};
 	}
-	// A code-only answer with code syntax and no East Asian script is executable
-	// content, not an English prose reply.
-	if (exemptOnly && looksLikeCodeOnly(text) && stats.hanCount === 0) return undefined;
 	const nonKoreanCount = stats.letterCount - stats.hangulCount;
 	const hangulRatio = stats.letterCount > 0 ? stats.hangulCount / stats.letterCount : 1;
 	if (nonKoreanCount >= MIN_NON_KOREAN_COUNT && hangulRatio <= HANGUL_RATIO_THRESHOLD) {

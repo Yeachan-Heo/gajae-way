@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -422,6 +422,82 @@ test("a language-guard rewrite carries a held interim POST to the retried turn",
 	expect(f.database.core.metaGet(`held-posts:${rewrite.opRef}`)).toBeUndefined();
 });
 
+test("a language-guard rewrite carries held files and refused local output to the retried turn", async () => {
+	const origin: OriginRef = { platform: "slack", kind: "channel", conversationId: "C1" };
+	const f = await fixture({
+		ownerTarget: origin,
+		channels: { "slack:C1": { engagement: "open" as const, audience: "all" as const } },
+	});
+	await mkdir(join(f.home, "workspace"), { recursive: true });
+	const attachment = join(f.home, "workspace", "rewrite-report.txt");
+	await writeFile(attachment, "report");
+	const persona = await startPersonaTurn(f, origin, "slack-ko-rewrite-human", "한국어로 보고해 주세요.");
+	const heldFrame = `[POST:slack/channel/unlisted] 거부된 로컬 출력\n[BREAK]\nMEDIA:${attachment}`;
+	f.port.emitAssistant(persona.sessionId, heldFrame, "rewrite-file-local-1", persona.opRef);
+	f.port.emitAssistant(persona.sessionId, heldFrame, "rewrite-file-local-2", persona.opRef);
+	await eventually(() => f.database.core.metaGet(`held-files:${persona.opRef}`), Boolean, "held file");
+	await eventually(() => f.database.core.metaGet(`held-local:${persona.opRef}`), Boolean, "held refused local output");
+	f.port.complete(persona.opRef, "修正内容と判定結果の独立確認も始めました。");
+	const rewrite = (
+		await eventually(
+			() => f.port.sends,
+			(sends) => sends.some((send) => send.text.includes("Rewrite that reply now in Korean only")),
+			"rewrite request for terminal language violation",
+		)
+	).find((send) => send.text.includes("Rewrite that reply now in Korean only"))!;
+	expect(f.database.core.metaGet(`held-files:${persona.opRef}`)).toBeUndefined();
+	expect(f.database.core.metaGet(`held-local:${persona.opRef}`)).toBeUndefined();
+	expect(JSON.parse(f.database.core.metaGet(`held-files:${rewrite.opRef}`) ?? "[]")).toEqual([attachment]);
+	expect(JSON.parse(f.database.core.metaGet(`held-local:${rewrite.opRef}`) ?? "[]")).toHaveLength(1);
+	f.port.complete(rewrite.opRef, "수정 내용을 확인했습니다.");
+	await eventually(
+		() => chatMessages(f).filter((message) => message.payload.origin.conversationId === "C1"),
+		(messages) =>
+			messages.some((message) => message.payload.file) &&
+			messages.some((message) => message.payload.text?.includes("거부된 로컬 출력")),
+		"carried held file and local output delivery",
+	);
+	const uploads = chatMessages(f).filter((message) => message.payload.file);
+	expect(uploads).toHaveLength(1);
+	expect(uploads[0]!.payload.file).toMatchObject({ path: await realpath(attachment), name: "rewrite-report.txt" });
+	expect(f.database.core.metaGet(`held-files:${rewrite.opRef}`)).toBeUndefined();
+	expect(f.database.core.metaGet(`held-local:${rewrite.opRef}`)).toBeUndefined();
+});
+
+test("a language-guard rewrite carries held native MEDIA to the retried turn", async () => {
+	const origin: OriginRef = { platform: "discord", kind: "channel", conversationId: "ko-rewrite-media-source" };
+	const f = await fixture({
+		ownerTarget: origin,
+		channels: { "ko-rewrite-media-source": { engagement: "open" as const, audience: "all" as const } },
+	});
+	await mkdir(join(f.home, "workspace"), { recursive: true });
+	const attachment = join(f.home, "workspace", "rewrite-media.txt");
+	await writeFile(attachment, "report");
+	const persona = await startPersonaTurn(f, origin, "ko-rewrite-media-human", "한국어로 보고해 주세요.");
+	f.port.emitAssistant(persona.sessionId, `MEDIA:${attachment}`, "rewrite-media-interim", persona.opRef);
+	await eventually(() => f.database.core.metaGet(`held-media:${persona.opRef}`), Boolean, "held native MEDIA");
+	f.port.complete(persona.opRef, "修正内容と判定結果の独立確認も始めました。");
+	const rewrite = (
+		await eventually(
+			() => f.port.sends,
+			(sends) => sends.some((send) => send.text.includes("Rewrite that reply now in Korean only")),
+			"rewrite request for terminal language violation",
+		)
+	).find((send) => send.text.includes("Rewrite that reply now in Korean only"))!;
+	expect(f.database.core.metaGet(`held-media:${persona.opRef}`)).toBeUndefined();
+	expect(JSON.parse(f.database.core.metaGet(`held-media:${rewrite.opRef}`) ?? "[]")).toEqual([attachment]);
+	f.port.complete(rewrite.opRef, "수정 내용을 확인했습니다.");
+	await eventually(
+		() => chatMessages(f).filter((message) => message.payload.origin.conversationId === "ko-rewrite-media-source"),
+		(messages) =>
+			messages.some(
+				(message) => typeof message.payload.text === "string" && message.payload.text.includes(`MEDIA:${attachment}`),
+			),
+		"carried held native MEDIA delivery",
+	);
+	expect(f.database.core.metaGet(`held-media:${rewrite.opRef}`)).toBeUndefined();
+});
+
 test("Korean reply hands off a Japanese note to another room without a source-language rewrite", async () => {
 	const origin: OriginRef = { platform: "discord", kind: "channel", conversationId: "ko-handoff-source" };
 	const f = await fixture({
@@ -501,6 +577,7 @@ test("English reply gets Korean destination context for a cross-locale post", as
 			"en-post-ko-source": { engagement: "open" as const, audience: "all" as const },
 			"en-post-ko-target": { engagement: "open" as const, audience: "all" as const },
 		},
+		handoffTargets: { "ko-room": target },
 	});
 	f.database.transaction((tx) =>
 		f.database.inbox.enqueue(tx, {
@@ -512,8 +589,8 @@ test("English reply gets Korean destination context for a cross-locale post", as
 	);
 	const persona = await startPersonaTurn(f, origin, "en-post-ko-human", "Post the summary to the Korean room.");
 	expect(persona.text).toContain("Cross-room routing language");
-	expect(persona.text).toContain("discord/channel/en-post-ko-target");
-	expect(persona.text).toContain("Korean (ko)");
+	expect(persona.text).toContain("ko-room -> Korean (ko)");
+	expect(persona.text).not.toContain("discord/channel/en-post-ko-target");
 	f.port.complete(
 		persona.opRef,
 		"Posted the summary.\n\n[POST:discord/channel/en-post-ko-target] 요약을 한국어로 전달했습니다. [POSTDONE]",
@@ -562,7 +639,8 @@ test("group prompt omits the private owner DM key from cross-language destinatio
 	}
 	const persona = await startPersonaTurn(f, source, "group-prompt-human", "Please hand this off.");
 	expect(persona.text).toContain("Cross-room routing language");
-	expect(persona.text).toContain("ko-room / discord/channel/group-prompt-ko-target");
+	expect(persona.text).toContain("ko-room -> Korean (ko)");
+	expect(persona.text).not.toContain("discord/channel/group-prompt-ko-target");
 	expect(persona.text).not.toContain(originKey(ownerDm));
 	expect(persona.text).not.toContain("private-owner-dm");
 	f.port.complete(persona.opRef, "[SILENT]");
@@ -606,6 +684,66 @@ test("explicit private DM handoff alias is listed without its canonical key in a
 	);
 });
 
+test("group prompt omits unaliased configured cross-language destination IDs", async () => {
+	const source: OriginRef = { platform: "discord", kind: "channel", conversationId: "group-hidden-source" };
+	const target: OriginRef = { platform: "discord", kind: "channel", conversationId: "group-hidden-ko-target" };
+	const f = await fixture({
+		ownerTarget: source,
+		channels: {
+			"group-hidden-source": { engagement: "open" as const, audience: "all" as const },
+			"group-hidden-ko-target": { engagement: "open" as const, audience: "all" as const },
+		},
+	});
+	f.database.transaction((tx) =>
+		f.database.inbox.enqueue(tx, {
+			messageId: "group-hidden-target-human",
+			originKey: originKey(target),
+			originRefJson: JSON.stringify(target),
+			body: "한국어로 부탁해요.",
+		}),
+	);
+	const persona = await startPersonaTurn(f, source, "group-hidden-human", "Please report the status.");
+	expect(persona.text).toContain("Cross-room routing language");
+	expect(persona.text).not.toContain("discord/channel/group-hidden-ko-target");
+	expect(persona.text).not.toContain("group-hidden-ko-target");
+	f.port.complete(persona.opRef, "[SILENT]");
+	await eventually(
+		() => f.database.inbox.turnRow(persona.opRef)?.turn_state,
+		(state) => state === "done",
+		"group hidden destination turn settled",
+	);
+});
+
+test("DM prompt keeps configured cross-language destination keys", async () => {
+	const source: OriginRef = {
+		platform: "discord",
+		kind: "dm",
+		conversationId: "dm-language-source",
+		peerId: "dm-language-source",
+	};
+	const target: OriginRef = { platform: "discord", kind: "channel", conversationId: "dm-ko-target" };
+	const f = await fixture({
+		ownerTarget: source,
+		channels: { "dm-ko-target": { engagement: "open" as const, audience: "all" as const } },
+	});
+	f.database.transaction((tx) =>
+		f.database.inbox.enqueue(tx, {
+			messageId: "dm-target-human",
+			originKey: originKey(target),
+			originRefJson: JSON.stringify(target),
+			body: "한국어로 부탁해요.",
+		}),
+	);
+	const persona = await startPersonaTurn(f, source, "dm-language-human", "Please report the status.");
+	expect(persona.text).toContain("discord/channel/dm-ko-target -> Korean (ko)");
+	f.port.complete(persona.opRef, "[SILENT]");
+	await eventually(
+		() => f.database.inbox.turnRow(persona.opRef)?.turn_state,
+		(state) => state === "done",
+		"DM destination turn settled",
+	);
+});
+
 test("English reply gets Korean destination context for a cross-locale handoff", async () => {
 	const origin: OriginRef = { platform: "discord", kind: "channel", conversationId: "en-handoff-ko-source" };
 	const target: OriginRef = { platform: "discord", kind: "channel", conversationId: "en-handoff-ko-target" };
@@ -626,8 +764,8 @@ test("English reply gets Korean destination context for a cross-locale handoff",
 	);
 	const persona = await startPersonaTurn(f, origin, "en-handoff-ko-human", "Hand this off to the Korean room.");
 	expect(persona.text).toContain("Cross-room routing language");
-	expect(persona.text).toContain("ko-room / discord/channel/en-handoff-ko-target");
-	expect(persona.text).toContain("Korean (ko)");
+	expect(persona.text).toContain("ko-room -> Korean (ko)");
+	expect(persona.text).not.toContain("discord/channel/en-handoff-ko-target");
 	f.port.complete(persona.opRef, "Handing this off.\n\n[HANDOFF:ko-room] 한국어로 넘길 작업입니다. [HANDOFFDONE]");
 	const targetSend = (
 		await eventually(

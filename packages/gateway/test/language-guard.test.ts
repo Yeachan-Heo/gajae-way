@@ -102,6 +102,14 @@ test("quoted-only Korean input resolves Korean and activates the kana guard", ()
 	}
 });
 
+test("a Korean request with a long foreign quote still resolves Korean and guards the reply", () => {
+	const quote = `"${"This English quotation is deliberately long and describes deployment details. ".repeat(3)}"`;
+	const input = `다음 인용문을 한국어로 요약해 주세요.\n\n${quote}`;
+	const resolver = new LocalizationResolver("en");
+	expect(resolver.resolveLocale(input)).toBe("ko");
+	expect(checkKanaGuard("Here is the deployment summary.", resolver.resolveLocale(input))).toBeDefined();
+});
+
 test("kana guard ignores Discord multiline quotes through the end of the message", () => {
 	const text = ["한국어로 정리했습니다.", ">>> 修正内容と判定結果の独立確認も始めました。", "目安は5〜10分です。"].join(
 		"\n",
@@ -179,6 +187,14 @@ test("language guard allows Korean prose with a MEDIA file-path line", () => {
 	expect(checkKanaGuard("여기요\nMEDIA:/tmp/gajaeway/workspace/report.csv", "ko")).toBeUndefined();
 	expect(checkKanaGuard("MEDIA:/tmp/gajaeway/workspace/report.csv", "ko")).toBeUndefined();
 	expect(checkKanaGuard("파일은 /tmp/gajaeway/workspace/report.csv 입니다.", "ko")).toBeUndefined();
+});
+
+test("language guard admits syntax-only code with kana identifiers but rejects prose-like fences", () => {
+	const fencedCode = ["```ts", "function あいさつ() {", "  return 1;", "}", "```"].join("\n");
+	expect(checkKanaGuard(fencedCode, "ko")).toBeUndefined();
+	expect(checkKanaGuard("`function あいさつ() {}`", "ko")).toBeUndefined();
+	const proseFence = ["```", "修正内容と判定結果の独立確認も始めました。", "```"].join("\n");
+	expect(checkKanaGuard(proseFence, "ko")).toBeDefined();
 });
 
 test("language guard still blocks English prose alongside placeholders and paths", () => {

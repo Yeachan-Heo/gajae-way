@@ -4,7 +4,7 @@
  * appropriate locale, falling back to the configured default.
  */
 
-import { stripNonProseForLocale } from "./language-guard";
+import { stripNonProse, stripNonProseForLocale } from "./language-guard";
 
 /** Supported locale codes. */
 export type SupportedLocale = "en" | "ko";
@@ -14,6 +14,10 @@ export function detectLanguage(text: string): SupportedLocale | undefined {
 	if (!text || text.trim().length === 0) return undefined;
 	const readable = stripNonProseForLocale(text);
 	if (readable.trim().length === 0) return undefined;
+	// Quoted text is kept for quote-only messages, but foreign quoted prose must
+	// not overrule the speaker's own unquoted language-bearing text.
+	const unquoted = stripNonProse(text);
+	const sample = /\p{L}/u.test(unquoted) ? unquoted : readable;
 
 	// Count Hangul characters (Korean script) and ASCII/Latin characters (English)
 	// Hangul syllables: AC00–D7A3 (19,968 characters)
@@ -22,7 +26,7 @@ export function detectLanguage(text: string): SupportedLocale | undefined {
 	let latinCount = 0;
 	let totalCharCount = 0;
 
-	for (const char of readable) {
+	for (const char of sample) {
 		const code = char.charCodeAt(0);
 		totalCharCount++;
 

@@ -1401,8 +1401,9 @@ export interface PersonaTurnLifecycle {
 	onRetired?(input: PersonaTurnIdentity): void | Promise<void>;
 	/**
 	 * A language-guard rewrite requeued this trigger under a fresh opRef. Turn-end
-	 * obligations held for the aborted attempt (held cross-room POSTs) belong to
-	 * the retrying lifecycle and must be carried to `nextOpRef`.
+	 * obligations held for the aborted attempt (held cross-room POSTs, files, native
+	 * media and refused local output) belong to the retrying lifecycle and must be
+	 * carried to `nextOpRef`.
 	 */
 	onRewriteRequeue?(input: PersonaTurnIdentity & { readonly nextOpRef: string }): void;
 	/**

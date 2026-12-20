@@ -5116,9 +5116,9 @@ async function createInboundTurnLifecycle(
 		if (heldPosts.size === 0) options.database.core.metaDelete(heldPostsMetaKey);
 		else options.database.core.metaSet(heldPostsMetaKey, JSON.stringify([...heldPosts.values()]));
 	};
-	const readHeldLocal = (): Map<string, HeldLocalRecord> => {
+	const readHeldLocal = (metaKey = heldLocalMetaKey): Map<string, HeldLocalRecord> => {
 		const records = new Map<string, HeldLocalRecord>();
-		const raw = options.database.core.metaGet(heldLocalMetaKey);
+		const raw = options.database.core.metaGet(metaKey);
 		if (!raw) return records;
 		try {
 			const parsed = JSON.parse(raw) as unknown;
@@ -6151,16 +6151,50 @@ async function createInboundTurnLifecycle(
 		// the adapter's "working…" status alive for hours (live: 286m, 2026-09-05).
 		onRetired: endProgress,
 		onRewriteRequeue: ({ nextOpRef }) => {
-			const targetMetaKey = `held-posts:${nextOpRef}`;
-			const target = readHeldPosts(targetMetaKey);
-			const source = readHeldPosts(heldPostsMetaKey);
-			for (const [key, value] of heldPosts) if (!source.has(key)) source.set(key, value);
-			if (source.size > 0) {
-				for (const [key, value] of source) if (!target.has(key)) target.set(key, value);
-				options.database.core.metaSet(targetMetaKey, JSON.stringify([...target.values()]));
+			const targetPostsMetaKey = `held-posts:${nextOpRef}`;
+			const targetPosts = readHeldPosts(targetPostsMetaKey);
+			const sourcePosts = readHeldPosts(heldPostsMetaKey);
+			for (const [entryKey, value] of heldPosts) if (!sourcePosts.has(entryKey)) sourcePosts.set(entryKey, value);
+			if (sourcePosts.size > 0) {
+				for (const [entryKey, value] of sourcePosts) if (!targetPosts.has(entryKey)) targetPosts.set(entryKey, value);
+				options.database.core.metaSet(targetPostsMetaKey, JSON.stringify([...targetPosts.values()]));
 			}
 			options.database.core.metaDelete(heldPostsMetaKey);
 			heldPosts.clear();
+
+			const targetFilesMetaKey = `held-files:${nextOpRef}`;
+			const sourceFiles = new Set<string>(readMetaList(heldFilesMetaKey));
+			for (const path of heldFiles) sourceFiles.add(path);
+			if (sourceFiles.size > 0) {
+				const targetFiles = new Set<string>(readMetaList(targetFilesMetaKey));
+				for (const path of sourceFiles) targetFiles.add(path);
+				writeMetaList(targetFilesMetaKey, targetFiles);
+			}
+			writeMetaList(heldFilesMetaKey, []);
+			heldFiles.clear();
+
+			const targetMediaMetaKey = `held-media:${nextOpRef}`;
+			const sourceMedia = new Set<string>(readMetaList(heldMediaMetaKey));
+			for (const path of heldNativeMedia) sourceMedia.add(path);
+			if (sourceMedia.size > 0) {
+				const targetMedia = new Set<string>(readMetaList(targetMediaMetaKey));
+				for (const path of sourceMedia) targetMedia.add(path);
+				writeMetaList(targetMediaMetaKey, targetMedia);
+			}
+			writeMetaList(heldMediaMetaKey, []);
+			heldNativeMedia.clear();
+
+			const targetLocalMetaKey = `held-local:${nextOpRef}`;
+			const sourceLocal = readHeldLocal(heldLocalMetaKey);
+			for (const [entryKey, value] of heldLocal) if (!sourceLocal.has(entryKey)) sourceLocal.set(entryKey, value);
+			if (sourceLocal.size > 0) {
+				const targetLocal = readHeldLocal(targetLocalMetaKey);
+				for (const [entryKey, value] of sourceLocal) if (!targetLocal.has(entryKey)) targetLocal.set(entryKey, value);
+				if (targetLocal.size > 0)
+					options.database.core.metaSet(targetLocalMetaKey, JSON.stringify([...targetLocal.values()]));
+			}
+			options.database.core.metaDelete(heldLocalMetaKey);
+			heldLocal.clear();
 		},
 		onReleased: endProgress,
 		onStall: ({ elapsedMs }) =>
@@ -6710,9 +6744,13 @@ function routedDestinationLanguageInstruction(
 		// never expose it to a group-visible prompt. An explicitly aliased private
 		// target stays addressable by alias without revealing its canonical key.
 		if (privateInGroup && !explicit) return;
+		const visibleLabel = label && label !== targetKey ? label : undefined;
+		// Group-visible prompts may name only a safe alias, never canonical channel
+		// IDs or locale classes for unaliased configured destinations.
+		if (groupVisible && !visibleLabel) return;
 		const existing = destinations.get(targetKey) ?? { labels: new Set<string>(), locale: localeFor(targetKey) };
-		if (label && label !== targetKey) existing.labels.add(label);
-		if (!privateInGroup || !label) existing.labels.add(targetKey);
+		if (visibleLabel) existing.labels.add(visibleLabel);
+		if (!groupVisible && (!privateInGroup || !label)) existing.labels.add(targetKey);
 		destinations.set(targetKey, existing);
 	};
 	for (const [alias, target] of Object.entries(config.handoffTargets ?? {})) add(target, alias, true);

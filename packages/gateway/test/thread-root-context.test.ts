@@ -28,6 +28,92 @@ async function open(): Promise<Store> {
 	return database;
 }
 
+test("latestHumanBody resolves parent-stored Discord and Telegram thread roots", async () => {
+	database = await open();
+	const cases: Array<{
+		readonly thread: OriginRef;
+		readonly parent: OriginRef;
+		readonly rootMessageId: string;
+		readonly body: string;
+	}> = [
+		{
+			thread: { platform: "discord", kind: "thread", conversationId: "1300000000000000101", parentId: "CH-PARENT" },
+			parent: { platform: "discord", kind: "channel", conversationId: "CH-PARENT" },
+			rootMessageId: "1300000000000000101",
+			body: "디스코드 루트입니다.",
+		},
+		{
+			thread: { platform: "telegram", kind: "topic", conversationId: "-100123.42", parentId: "-100123" },
+			parent: { platform: "telegram", kind: "channel", conversationId: "-100123" },
+			rootMessageId: "-100123:42",
+			body: "텔레그램 루트입니다.",
+		},
+		{
+			thread: { platform: "telegram", kind: "thread", conversationId: "-100456.77", parentId: "-100456" },
+			parent: { platform: "telegram", kind: "channel", conversationId: "-100456" },
+			rootMessageId: "-100456:77",
+			body: "텔레그램 스레드 루트입니다.",
+		},
+	];
+	for (const entry of cases) {
+		database.transaction((tx) =>
+			database?.inbox.contextRecord(tx, {
+				originKey: originKey(entry.parent),
+				messageId: entry.rootMessageId,
+				authorId: "human-1",
+				authorName: "Alice",
+				body: entry.body,
+			}),
+		);
+		expect(database.inbox.latestHumanBody(originKey(entry.thread))).toBe(entry.body);
+	}
+});
+
+test("latestHumanBody requires human provenance for parent-stored thread context roots", async () => {
+	database = await open();
+	const parentKey = originKey({ platform: "slack", kind: "channel", conversationId: "C1" });
+	const directKey = originKey({ platform: "slack", kind: "thread", conversationId: "C1:1700.100", parentId: "C1" });
+	database.transaction((tx) => {
+		database?.inbox.contextUpsert(tx, {
+			originKey: parentKey,
+			messageId: "C1:1700.100",
+			authorName: "you",
+			body: "잘못된 봇 루트입니다.",
+		});
+	});
+	expect(database.inbox.latestHumanBody(directKey)).toBeUndefined();
+
+	database.transaction((tx) => {
+		database?.inbox.contextUpsert(tx, {
+			originKey: parentKey,
+			messageId: "post/delivery-1",
+			authorName: "you (posted here from another conversation)",
+			body: "다른 대화에서 게시한 봇 루트입니다.",
+		});
+		database?.inbox.recordMessageIdAlias(tx, "C1:1700.200", "post/delivery-1", parentKey);
+	});
+	expect(
+		database.inbox.latestHumanBody(
+			originKey({ platform: "slack", kind: "thread", conversationId: "C1:1700.200", parentId: "C1" }),
+		),
+	).toBeUndefined();
+
+	database.transaction((tx) => {
+		database?.inbox.contextRecord(tx, {
+			originKey: parentKey,
+			messageId: "C1:1700.300",
+			authorId: "U-human",
+			authorName: "Alice",
+			body: "한국어로 답해 주세요.",
+		});
+	});
+	expect(
+		database.inbox.latestHumanBody(
+			originKey({ platform: "slack", kind: "thread", conversationId: "C1:1700.300", parentId: "C1" }),
+		),
+	).toBe("한국어로 답해 주세요.");
+});
+
 test("hasThreadTurns returns false when no trigger/steer turns with send_attempted_at exist on origin", async () => {
 	database = await open();
 	const threadOriginKey = originKey({
