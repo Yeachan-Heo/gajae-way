@@ -6773,20 +6773,31 @@ type CreatedRepoWorktree = {
 	readonly integrationUrl?: string;
 };
 /**
- * The branch name a resolved base belongs to: `refs/heads/<ref>` must exist and
- * point at the same commit the base resolved to. A tag (or any other ref kind)
- * sharing the name keeps the base unrecorded, so reclamation fails closed
- * instead of fetching an unrelated tip.
+ * The branch name a resolved base belongs to: the exact resolved ref must be
+ * `refs/heads/<ref>` and point at the same commit the base resolved to. A
+ * short name shadowed by a tag (or any other ref kind), including a same-name
+ * tag/branch pointing at the same commit, keeps the base unrecorded, so
+ * reclamation fails closed instead of recording branch provenance for a tag
+ * and later fetching an unrelated branch tip.
  */
 async function branchWithSha(repositoryPath: string, baseRef: string): Promise<string | undefined> {
+	if (baseRef.startsWith("refs/") && !baseRef.startsWith("refs/heads/")) return undefined;
 	const branchName = baseRef.startsWith("refs/heads/") ? baseRef.slice("refs/heads/".length) : baseRef;
 	if (!isValidIntegrationRef(branchName)) return undefined;
+	const targetRef = `refs/heads/${branchName}`;
+	// Preserve the namespace Git actually resolved: `v1` with both tag and
+	// branch resolves ambiguously (or to the tag), never infer branch provenance
+	// from SHA equality against an independently looked-up refs/heads/v1.
+	const resolvedRef = await runGit(["rev-parse", "--symbolic-full-name", "--verify", "--quiet", baseRef], {
+		cwd: repositoryPath,
+	});
+	if (resolvedRef.exitCode !== 0 || resolvedRef.stdout.trim() !== targetRef) return undefined;
 	const baseSha = (
 		await runGit(["rev-parse", "--verify", "--quiet", `${baseRef}^{commit}`], { cwd: repositoryPath })
 	).stdout.trim();
 	if (!/^[0-9a-f]{40}$/.test(baseSha)) return undefined;
 	const branchSha = (
-		await runGit(["rev-parse", "--verify", "--quiet", `refs/heads/${branchName}^{commit}`], { cwd: repositoryPath })
+		await runGit(["rev-parse", "--verify", "--quiet", `${targetRef}^{commit}`], { cwd: repositoryPath })
 	).stdout.trim();
 	return branchSha === baseSha ? branchName : undefined;
 }

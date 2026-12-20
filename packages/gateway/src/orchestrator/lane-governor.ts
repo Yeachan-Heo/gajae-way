@@ -849,13 +849,16 @@ export class LaneGovernor {
 									);
 								}
 							};
-							// Positive writer exclusion and a fresh content/index revalidation
-							// are required before crash-finalization deletes quarantined bytes.
+							// Positive writer exclusion, OS-enforced containment proof, and a
+							// fresh content/index revalidation are required before
+							// crash-finalization deletes quarantined bytes.
 							if (
-								!(await this.#sessionWritersExcluded(this.#laneSessionIds(record), worktreePath, [
+								!(await this.#sessionWritersExcluded(
+									this.#laneSessionIds(record),
 									worktreePath,
-									quarantinePath,
-								]))
+									[worktreePath, quarantinePath],
+									{ requireOsContainment: true },
+								))
 							) {
 								this.#log(`lane_reclaim_skipped name=${name} reason=session_writers_not_excluded`, "warn");
 								await restoreQuarantine();
@@ -1139,12 +1142,15 @@ export class LaneGovernor {
 							}
 							quarantinePath = candidateQuarantine;
 							// Positively exclude the exact session host and its writer
-							// jobs/descendants; broker liveness alone is not process-exit proof.
+							// jobs/descendants under an OS-enforced containment/termination
+							// boundary; broker liveness alone is not process-exit proof.
 							if (
-								!(await this.#sessionWritersExcluded(this.#laneSessionIds(record), worktreePath, [
+								!(await this.#sessionWritersExcluded(
+									this.#laneSessionIds(record),
 									worktreePath,
-									quarantinePath,
-								]))
+									[worktreePath, quarantinePath],
+									{ requireOsContainment: true },
+								))
 							) {
 								this.#log(`lane_reclaim_skipped name=${name} reason=session_writers_not_excluded`, "warn");
 								return skipped;
@@ -1342,16 +1348,25 @@ export class LaneGovernor {
 	 * Positive writer exclusion before a binding is cleared, a worktree is removed,
 	 * or quarantined bytes are deleted. Broker liveness alone never proves the host
 	 * process exited: the port must prove the exact session host (and its writer
-	 * jobs/descendants) can no longer write.
+	 * jobs/descendants) can no longer write. Reclamation additionally requires an
+	 * explicit OS-enforced containment/termination boundary covering detached
+	 * descendants; without that proof the worktree is retained fail-closed.
 	 */
 	async #sessionWritersExcluded(
 		sessionIds: readonly string[],
 		repo: string,
 		paths: readonly string[] = [],
+		options: { readonly requireOsContainment?: boolean } = {},
 	): Promise<boolean> {
 		if (sessionIds.length === 0) return false;
+		if (options.requireOsContainment && !this.#port.hostWritersContainmentProven) return false;
 		for (const sessionId of sessionIds) {
 			try {
+				if (
+					options.requireOsContainment &&
+					(await this.#port.hostWritersContainmentProven?.({ sessionId, repo, paths })) !== true
+				)
+					return false;
 				if (this.#port.hostWritersExcluded) {
 					if ((await this.#port.hostWritersExcluded({ sessionId, repo, paths })) !== true) return false;
 				} else if (this.#port.hostExited) {
@@ -1461,13 +1476,16 @@ export class LaneGovernor {
 	 * guessed `origin/HEAD` or first tracking ref, and the lane counts as
 	 * merged only when one of these holds, checked in order:
 	 *
-	 * 1. the lane head is an ancestor of the base tip (regular merge), or
-	 * 2. every lane-only commit is single-parent and has an exact counterpart
-	 *    on the base (rebase/cherry-pick), or
+	 * 1. the lane head is an ancestor of the freshly fetched integration-base
+	 *    tip (regular merge), or
+	 * 2. every lane-only commit is single-parent and has a patch-equivalent
+	 *    counterpart on the base (rebase/cherry-pick), or
 	 * 3. the combined lane changes exactly match a base commit (squash).
 	 *
-	 * Anything else — including a clean push to the lane's own remote branch —
-	 * fails closed: the worktree keeps its commits and stays resumable. A lane
+	 * HEAD merely being reachable from some remote-tracking ref, or from the
+	 * lane's own branch, is NOT sufficient: only the recorded integration ref
+	 * is fetched and compared. Anything else — including a clean push to the
+	 * lane's own remote branch — fails closed: the worktree keeps its commits and stays resumable. A lane
 	 * whose base cannot be identified (SHA/tag base, legacy record) has no
 	 * recorded integration ref and is never validated against an unrelated
 	 * branch: it fails closed with `integration_ref_unrecorded`. Every git
@@ -1509,7 +1527,7 @@ export class LaneGovernor {
 				HOME: cwd,
 				GIT_CONFIG_NOSYSTEM: "1",
 				GIT_CONFIG_GLOBAL: "/dev/null",
-				GIT_ALLOW_PROTOCOL: "file:git:https:ssh",
+				GIT_ALLOW_PROTOCOL: "file:git:http:https:ssh",
 				GIT_SSH_COMMAND: "ssh -F /dev/null -o BatchMode=yes",
 				GIT_ALTERNATE_OBJECT_DIRECTORIES: join(repositoryPath, "objects"),
 			};
@@ -1541,7 +1559,7 @@ export class LaneGovernor {
 			// trusted gateway agent socket and known_hosts. Git repo/config overrides
 			// stay blocked and the scratch cwd remains the proof repository.
 			const sshOrigin = /^ssh:\/\//i.test(origin) || /^[^/@:\s]+@[^/:\s]+:.+/.test(origin);
-			const fetchEnv = /^https:\/\//i.test(origin)
+			const fetchEnv = /^https?:\/\//i.test(origin)
 				? {
 						...env,
 						HOME: process.env.HOME,

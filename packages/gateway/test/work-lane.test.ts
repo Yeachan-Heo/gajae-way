@@ -12167,6 +12167,57 @@ test.each([
 	}
 });
 
+test("work.start refuses branch provenance when a short base name is shadowed by a tag", async () => {
+	const { repoDir, bareRepo, cleanup } = await bareRepoFixture("tag-branch-collision");
+	const env = {
+		...process.env,
+		GIT_AUTHOR_NAME: "test",
+		GIT_AUTHOR_EMAIL: "test@test",
+		GIT_COMMITTER_NAME: "test",
+		GIT_COMMITTER_EMAIL: "test@test",
+	};
+	const git = (...args: string[]) => {
+		const result = Bun.spawnSync(["git", "-C", repoDir, ...args], { env, stdout: "pipe", stderr: "pipe" });
+		if (result.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${result.stderr.toString()}`);
+		return result.stdout.toString().trim();
+	};
+	try {
+		const defaultBranch = git("branch", "--show-current");
+		git("remote", "add", "origin", bareRepo);
+		git("push", "-q", "-u", "origin", defaultBranch);
+		git("checkout", "-q", "-b", "collision");
+		git("commit", "-q", "--allow-empty", "-m", "collision commit");
+		git("push", "-q", "-u", "origin", "collision");
+		const collisionSha = git("rev-parse", "HEAD");
+		// Same-name tag and branch at the same commit: short `collision` resolves
+		// ambiguously/to the tag, so it must not record refs/heads/collision.
+		git("tag", "collision", collisionSha);
+
+		const f = await fixture();
+		const shadowed = await f.manager.start({
+			name: "tag-branch-collision",
+			text: "work",
+			repo: repoDir,
+			base: "collision",
+		});
+		if (!shadowed.started) throw new Error("work did not start");
+		const shadowedJob = f.job("tag-branch-collision");
+		expect(shadowedJob.baselineSha).toBe(collisionSha);
+		expect(shadowedJob.integrationRef).toBeUndefined();
+
+		const explicit = await f.manager.start({
+			name: "explicit-heads-collision",
+			text: "work",
+			repo: repoDir,
+			base: "refs/heads/collision",
+		});
+		if (!explicit.started) throw new Error("work did not start");
+		expect(f.job("explicit-heads-collision").integrationRef).toBe("collision");
+	} finally {
+		await cleanup();
+	}
+});
+
 test("work.start defaults to origin/HEAD when its branch exists only as a remote-tracking ref", async () => {
 	const { repoDir, bareRepo, cleanup } = await bareRepoFixture("remote-default-base");
 	const env = {

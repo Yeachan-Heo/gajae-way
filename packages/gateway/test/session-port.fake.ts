@@ -232,6 +232,7 @@ export class ScriptedSessionPort implements SessionPort {
 
 	readonly #hostDescendants = new Map<string, number>();
 	readonly #writerExclusionOverrides = new Map<string, boolean>();
+	readonly #writerContainment = new Map<string, boolean>();
 
 	async close(input: { sessionId: string; repo: string; ifIdle?: boolean }): Promise<void> {
 		this.closes.push(input);
@@ -252,6 +253,12 @@ export class ScriptedSessionPort implements SessionPort {
 	setHostWritersExcluded(sessionId: string, excluded: boolean | undefined): void {
 		if (excluded === undefined) this.#writerExclusionOverrides.delete(sessionId);
 		else this.#writerExclusionOverrides.set(sessionId, excluded);
+	}
+
+	/** Models proof of an OS-enforced containment/termination boundary for a session's writers. */
+	setHostWritersContainmentProven(sessionId: string, proven: boolean): void {
+		if (proven) this.#writerContainment.set(sessionId, true);
+		else this.#writerContainment.delete(sessionId);
 	}
 
 	/** Background jobs each scripted host reports as running; an Error makes the read fail. */
@@ -339,6 +346,14 @@ export class ScriptedSessionPort implements SessionPort {
 
 	async hostExited(input: { sessionId: string; repo: string }): Promise<boolean> {
 		return this.#exitedHosts.has(input.sessionId);
+	}
+
+	async hostWritersContainmentProven(input: {
+		sessionId: string;
+		repo: string;
+		paths?: readonly string[];
+	}): Promise<boolean> {
+		return this.#writerContainment.get(input.sessionId) === true;
 	}
 
 	async hostWritersExcluded(input: { sessionId: string; repo: string; paths?: readonly string[] }): Promise<boolean> {

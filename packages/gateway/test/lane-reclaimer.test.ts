@@ -146,9 +146,11 @@ async function fixture(options: Partial<ConstructorParameters<typeof LaneGoverno
 	const database = await Store.open(join(directory, "gateway.sqlite"));
 	const logs: string[] = [];
 	const sessionPort = new ScriptedSessionPort();
-	// Default fixture lanes have a proven-exited session host; authoring tests
-	// override this to model a still-live host or lingering writers.
+	// Default fixture lanes have a proven-exited session host and an OS-enforced
+	// containment proof; authoring tests override these to model live hosts,
+	// lingering writers, or unproven containment.
 	sessionPort.setHostExited(SESSION_ID, true);
+	sessionPort.setHostWritersContainmentProven(SESSION_ID, true);
 	const governor = new LaneGovernor({
 		database,
 		sessionPort,
@@ -907,6 +909,40 @@ test("HTTPS proof fetch reads gateway global config but not worker transport set
 	} finally {
 		if (previous === undefined) delete process.env.GIT_CONFIG_GLOBAL;
 		else process.env.GIT_CONFIG_GLOBAL = previous;
+		await f.close();
+	}
+});
+
+test("HTTP proof fetch follows the recorded integration branch and reclaims", async () => {
+	const f = await fixture();
+	let server: ReturnType<typeof Bun.serve> | undefined;
+	try {
+		const name = "http-proof";
+		const paths = await managedWorktree(f, name);
+		await addCommit(paths.worktreePath, "http proof change");
+		await pushHead(paths);
+		git(["push", "origin", `${paths.branch}:refs/heads/main`], paths.worktreePath);
+		git(["--git-dir=" + paths.upstream, "update-server-info"]);
+		let requests = 0;
+		server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				requests++;
+				const url = new URL(request.url);
+				const relative = decodeURIComponent(url.pathname).replace(/^\/repo\.git\//, "");
+				if (!relative || relative.includes("..")) return new Response("not found", { status: 404 });
+				const file = Bun.file(join(paths.upstream, relative));
+				if (!(await file.exists())) return new Response("not found", { status: 404 });
+				return new Response(file);
+			},
+		});
+		const httpUrl = `http://127.0.0.1:${server.port}/repo.git`;
+		persistJob(f.database, name, { ...paths, upstream: httpUrl }, "attempt_ended", NOW - 8 * DAY);
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(1);
+		expect(requests).toBeGreaterThan(0);
+	} finally {
+		await server?.stop(true);
 		await f.close();
 	}
 });
@@ -2397,6 +2433,26 @@ function markSavedReclaimIntent(database: Store, name: string, head: string): vo
 		raw.reclaimHeadSha = head;
 	});
 }
+
+test("reclamation retains a worktree without OS-enforced containment proof even when writer scan clears", async () => {
+	const f = await fixture();
+	try {
+		const name = "containment-unproven";
+		const paths = await managedWorktree(f, name);
+		persistJob(f.database, name, paths, "done", NOW - DAY - 1);
+		f.sessionPort.setHostWritersContainmentProven(SESSION_ID, false);
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		expect(existsSync(paths.worktreePath)).toBe(true);
+		expect(existsSync(quarantinePathFor(paths.worktreePath))).toBe(false);
+		expect(savedJob(f.database, name).reclaimedAt).toBeUndefined();
+		expect(f.logs).toContain(`lane_reclaim_skipped name=${name} reason=session_writers_not_excluded`);
+		f.sessionPort.setHostWritersContainmentProven(SESSION_ID, true);
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(1);
+		expect(existsSync(paths.worktreePath)).toBe(false);
+	} finally {
+		await f.close();
+	}
+});
 
 test("reclamation retains a worktree while its session host cannot be positively excluded", async () => {
 	const f = await fixture();

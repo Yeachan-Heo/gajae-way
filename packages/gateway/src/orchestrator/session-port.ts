@@ -196,6 +196,21 @@ export interface SessionPort {
 		/** Additional paths (for example the quarantine path) still owned by the same writer set. */
 		paths?: readonly string[];
 	}): Promise<boolean>;
+	/**
+	 * Explicit OS-enforced containment/termination capability proof: true only
+	 * when the port proves the session host and every detached descendant are
+	 * confined to an operating-system boundary that has been terminated and
+	 * verified empty, so no escaped process can reopen the worktree or its
+	 * quarantine path. Process-table scans and inherited environment markers
+	 * are point-in-time observations, not an OS boundary, and are never proof.
+	 * Reclamation retains the worktree when this capability is absent or false.
+	 */
+	hostWritersContainmentProven?(input: {
+		sessionId: string;
+		repo: string;
+		/** Additional paths (for example the quarantine path) still owned by the same writer set. */
+		paths?: readonly string[];
+	}): Promise<boolean>;
 	/** True when the session's prompt queue has no pending messages (queue.messages.list empty). */
 	queueEmpty?(input: { sessionId: string; repo: string; relay?: TailHandle }): Promise<boolean>;
 	/** Live execution/queued-turn state from context.get; undefined is not idle proof. */
@@ -1523,6 +1538,22 @@ export class BrokerSessionPort implements SessionPort {
 			if (error instanceof BrokerAuthorityError) throw error;
 			return false;
 		}
+	}
+
+	/**
+	 * Broker-spawned session hosts are not launched inside a per-session
+	 * OS-enforced containment boundary (for example a dedicated cgroup), and an
+	 * inherited environment marker or process-table scan cannot prove an escaped
+	 * detached descendant is gone. Reclamation therefore retains the worktree
+	 * fail-closed until such a boundary can be established at launch and proven
+	 * terminated empty here.
+	 */
+	async hostWritersContainmentProven(_input: {
+		sessionId: string;
+		repo: string;
+		paths?: readonly string[];
+	}): Promise<boolean> {
+		return false;
 	}
 
 	async hostWritersExcluded(input: { sessionId: string; repo: string; paths?: readonly string[] }): Promise<boolean> {
