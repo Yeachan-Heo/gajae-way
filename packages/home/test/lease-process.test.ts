@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { acquireLease, acquirePathGuard, leaseHeld } from "../src/index";
@@ -101,8 +101,65 @@ test("interruption before guard publication never exposes a partial native lock 
 	expect(entries.some((name) => name.startsWith(".HEAD.lock.gajae-guard-"))).toBe(true);
 	const guard = await acquirePathGuard(path);
 	expect(guard).toBeDefined();
+	// Acquisition reclaims the owned stale staging sibling before publishing its own.
+	expect(await readdir(directory)).toEqual(["HEAD.lock"]);
 	await guard?.release();
 	expect(existsSync(path)).toBe(false);
+});
+
+test("path guard acquisition preserves active staging directories and foreign files", async () => {
+	const directory = join(home, "git");
+	const path = join(directory, "HEAD.lock");
+	await mkdir(directory, { recursive: true });
+	const foreignDir = join(directory, ".HEAD.lock.gajae-guard-foreign");
+	await mkdir(foreignDir);
+	await writeFile(join(foreignDir, "foreign.txt"), "keep\n");
+	const mixedDir = join(directory, ".HEAD.lock.gajae-guard-mixed");
+	await mkdir(mixedDir);
+	await writeFile(join(mixedDir, ".gajae-path-guard"), "gajae-way-path-guard\n");
+	await writeFile(join(mixedDir, "keep.txt"), "keep\n");
+	const foreignFile = join(directory, ".HEAD.lock.gajae-guard-file");
+	await writeFile(foreignFile, "not a directory\n");
+	let entered!: () => void;
+	let unblock!: () => void;
+	const hookEntered = new Promise<void>((resolve) => {
+		entered = resolve;
+	});
+	const hookRelease = new Promise<void>((resolve) => {
+		unblock = resolve;
+	});
+	let activeStaging: string | undefined;
+	const active = acquirePathGuard(path, async (phase) => {
+		if (phase !== "publication-before-rename") return;
+		const entries = await readdir(directory);
+		activeStaging = entries.find(
+			(name) =>
+				name.startsWith(".HEAD.lock.gajae-guard-") &&
+				name !== ".HEAD.lock.gajae-guard-foreign" &&
+				name !== ".HEAD.lock.gajae-guard-mixed" &&
+				name !== ".HEAD.lock.gajae-guard-file",
+		);
+		entered();
+		await hookRelease;
+	});
+	await hookEntered;
+	expect(activeStaging).toBeDefined();
+	if (activeStaging === undefined) throw new Error("active staging directory was not observed");
+	const second = await acquirePathGuard(path);
+	expect(second).toBeDefined();
+	expect(await readdir(directory)).toContain(activeStaging);
+	expect(await readFile(join(foreignDir, "foreign.txt"), "utf8")).toBe("keep\n");
+	expect(await readFile(join(mixedDir, ".gajae-path-guard"), "utf8")).toBe("gajae-way-path-guard\n");
+	expect(await readFile(join(mixedDir, "keep.txt"), "utf8")).toBe("keep\n");
+	expect(await readFile(foreignFile, "utf8")).toBe("not a directory\n");
+	unblock();
+	expect(await active).toBeUndefined();
+	expect(existsSync(join(directory, activeStaging))).toBe(false);
+	await second?.release();
+	expect(existsSync(path)).toBe(false);
+	expect(existsSync(join(foreignDir, "foreign.txt"))).toBe(true);
+	expect(existsSync(join(mixedDir, "keep.txt"))).toBe(true);
+	expect(existsSync(foreignFile)).toBe(true);
 });
 
 test("interruption after guard publication leaves a recoverable complete marker", async () => {

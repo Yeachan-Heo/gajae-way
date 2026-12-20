@@ -2774,6 +2774,35 @@ test("reclamation retains a worktree when writer jobs or descendants remain afte
 	}
 });
 
+test("reclamation rejects a worktree whose .git pointer names another linked worktree admin", async () => {
+	const f = await fixture();
+	try {
+		const name = "repointed-admin";
+		const paths = await managedWorktree(f, name);
+		persistJob(f.database, name, paths, "done", NOW - DAY - 1);
+		const head = git(["rev-parse", "HEAD"], paths.worktreePath).trim();
+		const otherPath = join(f.directory, "other-worktree");
+		git(["worktree", "add", "--detach", otherPath, head], paths.repositoryPath);
+		const otherAdmin = git(["rev-parse", "--absolute-git-dir"], otherPath).trim();
+		const originalAdmin = git(["rev-parse", "--absolute-git-dir"], paths.worktreePath).trim();
+		// Stage work only in the lane's real index, then remove the working copy so
+		// the raw tree still matches HEAD.
+		await writeFile(join(paths.worktreePath, "staged-only.txt"), "staged work\n");
+		git(["add", "staged-only.txt"], paths.worktreePath);
+		await rm(join(paths.worktreePath, "staged-only.txt"));
+		// A worker repoints the writable .git file at the other worktree's clean admin.
+		await writeFile(join(paths.worktreePath, ".git"), `gitdir: ${otherAdmin}\n`);
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		expect(existsSync(paths.worktreePath)).toBe(true);
+		expect(savedJob(f.database, name).reclaimedAt).toBeUndefined();
+		expect(f.logs).toContain(`lane_reclaim_skipped name=${name} reason=git_status_failed`);
+		// The staged-only index entry in the lane's real admin must survive.
+		expect(git(["--git-dir", originalAdmin, "ls-files", "--stage"])).toContain("staged-only.txt");
+	} finally {
+		await f.close();
+	}
+});
+
 test("normal finalization revalidates the quarantined worktree and index after writer exclusion", async () => {
 	for (const kind of ["worktree", "index"] as const) {
 		const f = await fixture();

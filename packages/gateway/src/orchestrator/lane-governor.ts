@@ -3284,6 +3284,19 @@ async function acquireWorktreeWriterGuard(
 	const worktreesRoot = canonicalPathIncludingMissing(join(repositoryPath, "worktrees"));
 	const worktreesPrefix = worktreesRoot.endsWith(sep) ? worktreesRoot : `${worktreesRoot}${sep}`;
 	if (!canonicalGitDir.startsWith(worktreesPrefix)) return { ok: false, reason: "unverifiable" };
+	// The worktree's `.git` pointer is worker-writable: bind the resolved admin
+	// directory to the repository registry entry whose gitdir points back at this
+	// exact lane path, so a repointed pointer cannot substitute another
+	// worktree's clean HEAD/index for the lane's staged state.
+	const registered = await registeredWorktreeAdmin(repositoryPath, worktreePath);
+	if (!registered.ok || registered.dir === undefined) return { ok: false, reason: "unverifiable" };
+	let canonicalRegistered: string;
+	try {
+		canonicalRegistered = realpathSync(registered.dir);
+	} catch {
+		return { ok: false, reason: "unverifiable" };
+	}
+	if (canonicalRegistered !== canonicalGitDir) return { ok: false, reason: "unverifiable" };
 	const symbolic = await isolatedRunGit(["symbolic-ref", "--quiet", "HEAD"], {
 		cwd: worktreePath,
 		env,

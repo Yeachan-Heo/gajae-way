@@ -463,6 +463,66 @@ export type PathGuardPhase =
 /** Internal fault-injection seam for crash-window tests. */
 export type PathGuardPhaseHook = (phase: PathGuardPhase) => void | Promise<void>;
 
+function pathGuardStagingPrefix(path: string): string {
+	return `.${basename(path)}.gajae-guard-`;
+}
+
+/**
+ * Removes only complete, marker-owned staging directories stranded by a crash
+ * before guard publication. A staging directory is reclaimed only when it is a
+ * real directory containing exactly our unlocked marker file with the exact
+ * marker bytes; active staging holds the marker flock, and anything foreign or
+ * ambiguous is left untouched.
+ */
+async function reclaimStalePathGuardStaging(directory: string, path: string, lib: Libc): Promise<void> {
+	const prefix = pathGuardStagingPrefix(path);
+	let names: string[];
+	try {
+		names = await readdir(directory);
+	} catch {
+		return;
+	}
+	for (const name of names) {
+		if (!name.startsWith(prefix)) continue;
+		const candidate = join(directory, name);
+		let handle: FileHandle | undefined;
+		try {
+			const info = await lstat(candidate);
+			if (!info.isDirectory() || info.isSymbolicLink()) continue;
+			const entries = await readdir(candidate);
+			if (entries.length !== 1 || entries[0] !== PATH_GUARD_MARKER_FILE) continue;
+			const markerPath = join(candidate, PATH_GUARD_MARKER_FILE);
+			handle = await openGuardMarker(markerPath, path, lib);
+			if (handle === undefined) continue;
+			if (!tryLock(handle, path, lib)) continue;
+			if (!(await readGuardMarker(handle))) continue;
+			const [opened, markerInfo, currentDirectory] = await Promise.all([
+				handle.stat().catch(() => undefined),
+				lstat(markerPath).catch(() => undefined),
+				lstat(candidate).catch(() => undefined),
+			]);
+			if (
+				!sameFileIdentity(opened, markerInfo) ||
+				!sameFileIdentity(info, currentDirectory) ||
+				!currentDirectory?.isDirectory() ||
+				currentDirectory.isSymbolicLink()
+			)
+				continue;
+			const after = await readdir(candidate).catch(() => undefined);
+			if (after === undefined || after.length !== 1 || after[0] !== PATH_GUARD_MARKER_FILE) continue;
+			await closeAndUnlinkOwnedPath(handle, markerPath);
+			handle = undefined;
+			const emptyDirectory = await lstat(candidate).catch(() => undefined);
+			if (emptyDirectory?.isDirectory() && sameFileIdentity(info, emptyDirectory))
+				await rmdir(candidate).catch(() => undefined);
+		} catch {
+			// Leave unreadable or racing entries untouched; cleanup is best-effort only.
+		} finally {
+			if (handle !== undefined) await handle.close().catch(() => undefined);
+		}
+	}
+}
+
 function renameNoReplace(
 	rename: RenameNoReplace,
 	lib: Libc,
@@ -561,6 +621,7 @@ export async function acquirePathGuard(path: string, onPhase?: PathGuardPhaseHoo
 	} catch (error) {
 		throw new LeaseError("lease_failed", path, "mkdir", (error as NodeJS.ErrnoException).code ?? String(error));
 	}
+	await reclaimStalePathGuardStaging(directory, path, lib);
 	const markerPath = join(path, PATH_GUARD_MARKER_FILE);
 	for (let attempt = 0; attempt < 4; attempt++) {
 		let current: Awaited<ReturnType<typeof lstat>> | undefined;
@@ -612,7 +673,7 @@ export async function acquirePathGuard(path: string, onPhase?: PathGuardPhaseHoo
 		let markerTempPath: string | undefined;
 		let tempHandle: FileHandle | undefined;
 		try {
-			stagingDir = await mkdtemp(join(directory, `.${basename(path)}.gajae-guard-`));
+			stagingDir = await mkdtemp(join(directory, pathGuardStagingPrefix(path)));
 			const directoryInfo = await lstat(stagingDir);
 			if (!directoryInfo.isDirectory() || directoryInfo.isSymbolicLink())
 				throw new LeaseError("lease_failed", path, "lstat", "not_directory");
