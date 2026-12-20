@@ -105,8 +105,8 @@ test("a Slack channel message becomes a turn and its reply is posted as mrkdwn a
 	const result = await adapter.requestInbound(
 		slackMessageId("C1", "1726543210.000100"),
 		CHANNEL_ORIGIN,
-		"형님 이거 봐주세요",
-		{ mentioned: true, group: true, authorId: "U1", authorName: "형님" },
+		"please take a look at this",
+		{ mentioned: true, group: true, authorId: "U1", authorName: "Boss" },
 		"2026-09-17T00:00:10.000Z",
 	);
 	expect(result?.engaged).toBe(true);

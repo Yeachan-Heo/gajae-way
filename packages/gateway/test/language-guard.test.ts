@@ -118,3 +118,30 @@ test("language guard keeps quotes, quotes of translations and code exempt with K
 test("language guard falls back to English in fenced code when no Korean prose surrounds it", () => {
 	expect(checkKanaGuard("```\nThis is an entirely fenced English answer.\n```", "ko")).toBeDefined();
 });
+
+test("language guard allows Korean prose with redaction placeholders and technical tokens", () => {
+	expect(
+		checkKanaGuard(
+			"형님 요청하신 키입니다: [REDACTED:known_secret] / base64 [REDACTED:known_secret]AbC123 / [REDACTED:anthropic_key]",
+			"ko",
+		),
+	).toBeUndefined();
+	expect(checkKanaGuard("설정 값은 SOME_ENV_VAR 와 v2 입니다.", "ko")).toBeUndefined();
+});
+
+test("language guard allows Korean prose with a MEDIA file-path line", () => {
+	expect(checkKanaGuard("여기요\nMEDIA:/tmp/gajaeway/workspace/report.csv", "ko")).toBeUndefined();
+	expect(checkKanaGuard("MEDIA:/tmp/gajaeway/workspace/report.csv", "ko")).toBeUndefined();
+	expect(checkKanaGuard("파일은 /tmp/gajaeway/workspace/report.csv 입니다.", "ko")).toBeUndefined();
+});
+
+test("language guard still blocks English prose alongside placeholders and paths", () => {
+	const withPlaceholder = checkKanaGuard("Here is the requested key: [REDACTED:known_secret] and more details.", "ko");
+	expect(withPlaceholder?.blocked).toBe(true);
+	expect(withPlaceholder?.code).toBe("non_korean_in_korean_conversation");
+	const withMedia = checkKanaGuard("Here is the deployment summary.\nMEDIA:/tmp/gajaeway/workspace/report.csv", "ko");
+	expect(withMedia?.blocked).toBe(true);
+	expect(withMedia?.code).toBe("non_korean_in_korean_conversation");
+	const withPath = checkKanaGuard("See /tmp/gajaeway/workspace/report.csv for the full English details.", "ko");
+	expect(withPath?.blocked).toBe(true);
+});

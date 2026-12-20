@@ -59,7 +59,7 @@ function isHan(codePoint: number): boolean {
  * kana count).
  */
 export function stripNonProse(text: string): string {
-	return stripProtocolTokens(text)
+	return stripTechnicalTokens(text)
 		.replace(/```[\s\S]*?```/g, " ")
 		.replace(/~~~[\s\S]*?~~~/g, " ")
 		.replace(/`[^`\n]*`/g, " ")
@@ -81,6 +81,21 @@ function stripProtocolTokens(text: string): string {
 	return text.replace(/\[(?:SILENT|SHUTUP|BREAK|REACT:[^\]\n]+|REPLY:[^\]\s]+)\]/g, " ");
 }
 
+/**
+ * Technical tokens are not prose letters: redaction placeholders, MEDIA file
+ * lines, paths and identifier-like tokens must not raise a non-Korean share.
+ */
+function stripTechnicalTokens(text: string): string {
+	return stripProtocolTokens(text)
+		.replace(/\[REDACTED:[^\]\n]+\]/g, " ")
+		.replace(/^[ \t]*MEDIA:[^\n]*$/gm, " ")
+		.replace(/(^|[\s([{"'])(?:~\/|[A-Za-z]:\\|\/)[A-Za-z0-9._~@%+=/\\:-]*/g, "$1 ")
+		.replace(/(^|[\s([{"'])(?:[A-Za-z0-9._~@%+-]+\/){2,}[A-Za-z0-9._~@%+-]+/g, "$1 ")
+		.replace(/(^|[\s([{"'])[A-Za-z0-9._~@%+-]+\/[A-Za-z0-9._~@%+-]+\.[A-Za-z0-9]{1,8}/g, "$1 ")
+		.replace(/\b[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+\b/g, " ")
+		.replace(/\b(?=[A-Za-z_]*\d)[A-Za-z_][A-Za-z0-9_]*\b/g, " ");
+}
+
 function hasProseLetters(text: string): boolean {
 	for (const char of text) if (/\p{L}/u.test(char)) return true;
 	return false;
@@ -95,7 +110,7 @@ function hasProseLetters(text: string): boolean {
 function effectiveProse(text: string): { readonly text: string; readonly exemptOnly: boolean } {
 	const stripped = stripNonProse(text);
 	if (hasProseLetters(stripped)) return { text: stripped, exemptOnly: false };
-	return { text: stripProtocolTokens(text), exemptOnly: true };
+	return { text: stripTechnicalTokens(text), exemptOnly: true };
 }
 
 function looksLikeCodeOnly(text: string): boolean {
