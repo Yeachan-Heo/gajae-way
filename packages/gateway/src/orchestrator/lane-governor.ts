@@ -934,6 +934,20 @@ export class LaneGovernor {
 								// deletion phase must stay recoverable instead of being stranded
 								// if removal throws or the gateway exits before pruning.
 								if (worktreeRegistered) {
+									// Writers are excluded and the registration still owns the
+									// submodule Git directories that removal deletes; revalidate
+									// nested unpublished history before unregistering.
+									const nestedHistory = await reclaimNestedRepositoryHistory(worktreePath, repositoryPath, {
+										inspectPath: quarantinePath,
+									});
+									if (nestedHistory !== undefined) {
+										this.#log(
+											`lane_reclaim_skipped name=${name} reason=nested_repository_history detail=${sanitizeDiagnostic(nestedHistory)}`,
+											"warn",
+										);
+										await restoreQuarantine();
+										return skipped;
+									}
 									const recoveryFilterOverrides = await worktreeFilterOverrides(quarantinePath, env);
 									if (recoveryFilterOverrides === undefined) {
 										this.#log(`lane_reclaim_skipped name=${name} reason=git_config_unreadable`, "warn");
@@ -1274,6 +1288,26 @@ export class LaneGovernor {
 							if (existsSync(worktreePath)) {
 								this.#log(`lane_reclaim_failed name=${name} reason=worktree_remains`, "error");
 								return skipped;
+							}
+							// Writers are excluded, so any nested unpublished refs a lingering
+							// worker created before termination are now stable. Revalidate before
+							// unregistering the worktree, which deletes its submodule Git dirs.
+							const movedNestedHistory = await reclaimNestedRepositoryHistory(worktreePath, repositoryPath, {
+								inspectPath: quarantinePath,
+							});
+							if (movedNestedHistory !== undefined) {
+								this.#log(
+									`lane_reclaim_skipped name=${name} reason=nested_repository_history detail=${sanitizeDiagnostic(movedNestedHistory)}`,
+									"warn",
+								);
+								cacheable = true;
+								return {
+									reclaimed: false,
+									eligible: false,
+									bytes: 0,
+									dirty: false,
+									unprovenLanding: false,
+								};
 							}
 							// Restore modes while the quarantined files still exist, then clear
 							// the journal. Deleting a fence-journaled path first would make an
@@ -4982,6 +5016,13 @@ async function unkeptNestedRepositories(cleanup: LaneWorktreeCleanup, root: Chec
 		if (root.gitDir === undefined) {
 			const admin = await linkedWorktreeAdmin(root.workTree, cleanup.repository);
 			if (admin.ok) deletedRoots.push(admin.dir);
+			else if (root.originalWorkTree !== root.workTree) {
+				// A relocated lane checkout (quarantine) is no longer registered under its
+				// inspected path, but its admin directory still owns the submodule Git
+				// directories that worktree removal will delete.
+				const registered = await registeredWorktreeAdmin(cleanup.repository, root.originalWorkTree);
+				if (registered.ok && registered.dir !== undefined) deletedRoots.push(registered.dir);
+			}
 		}
 		const normalizedRoots = deletedRoots.map((entry) => canonicalPathIncludingMissing(entry));
 		for (const node of tree.nodes.slice(1)) {
@@ -5011,12 +5052,14 @@ async function unkeptNestedRepositories(cleanup: LaneWorktreeCleanup, root: Chec
 async function reclaimNestedRepositoryHistory(
 	worktreePath: string,
 	repositoryPath: string,
+	options: { readonly inspectPath?: string } = {},
 ): Promise<string | undefined> {
+	const inspectPath = options.inspectPath ?? worktreePath;
 	const root: CheckoutRoot = {
 		label: "",
-		workTree: worktreePath,
+		workTree: inspectPath,
 		originalWorkTree: worktreePath,
-		ownedRoots: [worktreePath, repositoryPath],
+		ownedRoots: [inspectPath, repositoryPath],
 	};
 	const cleanup: LaneWorktreeCleanup = {
 		worktreePath,

@@ -2807,6 +2807,61 @@ test("normal finalization revalidates the quarantined worktree and index after w
 	}
 });
 
+test("normal finalization revalidates nested unpublished history after writer exclusion", async () => {
+	const f = await fixture();
+	try {
+		const name = "submodule-late-branch";
+		const paths = await managedWorktree(f, name);
+		const subPath = await addInitializedSubmodule(f, paths, name);
+		const subGitDir = git(["rev-parse", "--absolute-git-dir"], subPath).trim();
+		const recordedHead = git(["rev-parse", "HEAD"], subPath).trim();
+		const recordedBranch = git(["symbolic-ref", "--short", "HEAD"], subPath).trim();
+		persistJob(f.database, name, paths, "done", NOW - DAY - 1);
+		const quarantinePath = quarantinePathFor(paths.worktreePath);
+		const base = f.sessionPort.hostWritersExcluded.bind(f.sessionPort);
+		let branchCommit = "";
+		f.sessionPort.hostWritersExcluded = async (input) => {
+			const quarantinedSub = join(quarantinePath, "mods", "sub");
+			const subGit = (args: readonly string[]) =>
+				git(["--git-dir", subGitDir, "--work-tree", quarantinedSub, ...args], quarantinedSub);
+			subGit(["checkout", "-q", "-b", "lingering-local-only"]);
+			await writeFile(join(quarantinedSub, "late.txt"), "lingering submodule work\n");
+			subGit(["add", "late.txt"]);
+			subGit(["commit", "-q", "-m", "lingering unpublished submodule commit"]);
+			branchCommit = subGit(["rev-parse", "HEAD"]).trim();
+			subGit(["checkout", "-q", recordedBranch]);
+			expect(subGit(["rev-parse", "HEAD"]).trim()).toBe(recordedHead);
+			expect(subGit(["status", "--porcelain"]).trim()).toBe("");
+			return await base(input);
+		};
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		expect(existsSync(paths.worktreePath)).toBe(true);
+		expect(existsSync(quarantinePath)).toBe(false);
+		expect(savedJob(f.database, name).reclaimedAt).toBeUndefined();
+		expect(
+			f.logs.some((line) => line.startsWith(`lane_reclaim_skipped name=${name} reason=nested_repository_history`)),
+		).toBe(true);
+		expect(branchCommit).toMatch(/^[0-9a-f]{40}$/);
+		const restoredSub = join(paths.worktreePath, "mods", "sub");
+		expect(
+			git(
+				[
+					"--git-dir",
+					subGitDir,
+					"--work-tree",
+					restoredSub,
+					"rev-parse",
+					"--verify",
+					"refs/heads/lingering-local-only^{commit}",
+				],
+				restoredSub,
+			).trim(),
+		).toBe(branchCommit);
+	} finally {
+		await f.close();
+	}
+});
+
 test("restart finalization retains a quarantined worktree until its host is positively excluded", async () => {
 	const f = await fixture();
 	try {
@@ -2857,6 +2912,64 @@ test("restart finalization revalidates quarantined worktree and index after writ
 		} finally {
 			await f.close();
 		}
+	}
+});
+
+test("restart finalization revalidates nested unpublished history after writer exclusion", async () => {
+	const f = await fixture();
+	try {
+		const name = "restart-submodule-late-branch";
+		const paths = await managedWorktree(f, name);
+		const subPath = await addInitializedSubmodule(f, paths, name);
+		const subGitDir = git(["rev-parse", "--absolute-git-dir"], subPath).trim();
+		const recordedHead = git(["rev-parse", "HEAD"], subPath).trim();
+		const recordedBranch = git(["symbolic-ref", "--short", "HEAD"], subPath).trim();
+		persistJob(f.database, name, paths, "done", NOW - 2 * DAY);
+		const head = git(["rev-parse", `refs/heads/${paths.branch}`], paths.repositoryPath).trim();
+		markSavedReclaimIntent(f.database, name, head);
+		const quarantinePath = quarantinePathFor(paths.worktreePath);
+		await rename(paths.worktreePath, quarantinePath);
+		const base = f.sessionPort.hostWritersExcluded.bind(f.sessionPort);
+		let branchCommit = "";
+		f.sessionPort.hostWritersExcluded = async (input) => {
+			const quarantinedSub = join(quarantinePath, "mods", "sub");
+			const subGit = (args: readonly string[]) =>
+				git(["--git-dir", subGitDir, "--work-tree", quarantinedSub, ...args], quarantinedSub);
+			subGit(["checkout", "-q", "-b", "lingering-local-only"]);
+			await writeFile(join(quarantinedSub, "late.txt"), "lingering submodule work\n");
+			subGit(["add", "late.txt"]);
+			subGit(["commit", "-q", "-m", "lingering unpublished submodule commit"]);
+			branchCommit = subGit(["rev-parse", "HEAD"]).trim();
+			subGit(["checkout", "-q", recordedBranch]);
+			expect(subGit(["rev-parse", "HEAD"]).trim()).toBe(recordedHead);
+			expect(subGit(["status", "--porcelain"]).trim()).toBe("");
+			return await base(input);
+		};
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		expect(existsSync(paths.worktreePath)).toBe(true);
+		expect(existsSync(quarantinePath)).toBe(false);
+		expect(savedJob(f.database, name).reclaimedAt).toBeUndefined();
+		expect(
+			f.logs.some((line) => line.startsWith(`lane_reclaim_skipped name=${name} reason=nested_repository_history`)),
+		).toBe(true);
+		expect(branchCommit).toMatch(/^[0-9a-f]{40}$/);
+		const restoredSub = join(paths.worktreePath, "mods", "sub");
+		expect(
+			git(
+				[
+					"--git-dir",
+					subGitDir,
+					"--work-tree",
+					restoredSub,
+					"rev-parse",
+					"--verify",
+					"refs/heads/lingering-local-only^{commit}",
+				],
+				restoredSub,
+			).trim(),
+		).toBe(branchCommit);
+	} finally {
+		await f.close();
 	}
 });
 
