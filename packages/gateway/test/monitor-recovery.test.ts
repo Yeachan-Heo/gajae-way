@@ -1448,6 +1448,92 @@ describe("monitor crash-boundary state machine", () => {
 		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(1);
 	});
 
+	test("base-shaped legacy shutdown duplicate preserves the normal failure attempt and backoff (#999)", async () => {
+		let turns = 0;
+		const {
+			propagator,
+			monitor,
+			database: db,
+		} = await harness(async (_id, text) => {
+			turns++;
+			return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "recovered" })));
+		});
+		const eventId = seedEvent(db, monitor.monitorId, "failed");
+		db.transaction((tx) => {
+			db.monitors.eventIncrementAttempts(tx, eventId);
+			db.monitors.failureRecord(
+				tx,
+				eventId,
+				"authoring_context_exhausted",
+				`dispatch phase failed (authoring_context_exhausted): empty authoring response ${JSON.stringify({
+					phase: "request",
+					sessionId: "s1",
+					origin: `monitor/eventtype/memory.canonicalize/parent=${monitor.monitorId}`,
+					attempt: 1,
+				})}`,
+			);
+			db.monitors.failureRecord(
+				tx,
+				eventId,
+				"gateway_shutdown",
+				`dispatch interrupted by gateway shutdown (gateway_shutdown): compaction in flight ${JSON.stringify({
+					phase: "compaction",
+					sessionId: "s1",
+					origin: `monitor/eventtype/memory.canonicalize/parent=${monitor.monitorId}`,
+					attempt: 1,
+					stoppedAt: new Date().toISOString(),
+				})}`,
+			);
+		});
+		expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBeUndefined();
+		expect(db.transaction((tx) => db.monitors.eventCompensateLegacyShutdownAttempt(tx, eventId))).toBe(false);
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(1);
+		await propagator.reconcile();
+		expect(turns).toBe(0);
+		expect(stage(db, eventId)).toBe("failed");
+	});
+
+	test("base-shaped legacy shutdown duplicate cannot bypass the retry cap (#999)", async () => {
+		let turns = 0;
+		const {
+			propagator,
+			monitor,
+			database: db,
+		} = await harness(async (_id, text) => {
+			turns++;
+			return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "recovered" })));
+		});
+		const eventId = seedEvent(db, monitor.monitorId, "failed");
+		const attempts = MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS;
+		db.transaction((tx) => {
+			for (let attempt = 0; attempt < attempts; attempt++) db.monitors.eventIncrementAttempts(tx, eventId);
+			db.monitors.failureRecord(
+				tx,
+				eventId,
+				"authoring_context_exhausted",
+				`dispatch phase failed (authoring_context_exhausted): empty authoring response ${JSON.stringify({
+					phase: "request",
+					attempt: attempts,
+				})}`,
+			);
+			db.monitors.failureRecord(
+				tx,
+				eventId,
+				"gateway_shutdown",
+				`dispatch interrupted by gateway shutdown (gateway_shutdown): compaction in flight ${JSON.stringify({
+					phase: "compaction",
+					attempt: attempts,
+					stoppedAt: new Date().toISOString(),
+				})}`,
+			);
+		});
+		expect(db.transaction((tx) => db.monitors.eventCompensateLegacyShutdownAttempt(tx, eventId))).toBe(false);
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(attempts);
+		await propagator.reconcile();
+		expect(turns).toBe(0);
+		expect(stage(db, eventId)).toBe("failed_no_retry");
+	});
+
 	test("upgrade compensates a legacy capped gateway_shutdown row without a saved pointer (#998)", async () => {
 		let turns = 0;
 		const {
@@ -1486,9 +1572,19 @@ describe("monitor crash-boundary state machine", () => {
 				db.monitors.eventIncrementAttempts(tx, eventId);
 			}
 			for (let shutdown = 0; shutdown < MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS - 1; shutdown++) {
-				db.monitors.failureRecord(tx, eventId, "gateway_shutdown", `legacy shutdown ${shutdown}`);
+				db.monitors.failureRecord(
+					tx,
+					eventId,
+					"gateway_shutdown",
+					`legacy shutdown ${shutdown} ${JSON.stringify({ attempt: shutdown + 1 })}`,
+				);
 			}
-			db.monitors.failureRecord(tx, eventId, "session_bind_failed", "newer bind failure");
+			db.monitors.failureRecord(
+				tx,
+				eventId,
+				"session_bind_failed",
+				`newer bind failure ${JSON.stringify({ attempt: MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS })}`,
+			);
 		});
 		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS);
 		let turns = 0;
@@ -1519,9 +1615,19 @@ describe("monitor crash-boundary state machine", () => {
 				db.monitors.eventIncrementAttempts(tx, eventId);
 			}
 			for (let shutdown = 0; shutdown < 3; shutdown++) {
-				db.monitors.failureRecord(tx, eventId, "gateway_shutdown", `legacy shutdown ${shutdown}`);
+				db.monitors.failureRecord(
+					tx,
+					eventId,
+					"gateway_shutdown",
+					`legacy shutdown ${shutdown} ${JSON.stringify({ attempt: shutdown + 1 })}`,
+				);
 			}
-			db.monitors.failureRecord(tx, eventId, "session_bind_failed", "newer bind failure");
+			db.monitors.failureRecord(
+				tx,
+				eventId,
+				"session_bind_failed",
+				`newer bind failure ${JSON.stringify({ attempt: 4 })}`,
+			);
 		});
 		expect(db.transaction((tx) => db.monitors.eventCompensateLegacyShutdownAttempt(tx, eventId))).toBe(true);
 		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS - 3);
@@ -1702,7 +1808,12 @@ describe("monitor crash-boundary state machine", () => {
 		});
 		db.transaction((tx) => {
 			db.monitors.eventIncrementAttempts(tx, eventId);
-			db.monitors.failureRecord(tx, eventId, "session_bind_failed", "failure after retry");
+			db.monitors.failureRecord(
+				tx,
+				eventId,
+				"session_bind_failed",
+				`failure after retry ${JSON.stringify({ attempt: 1 })}`,
+			);
 		});
 		// Rewrite the rows as schema-54 state: operator retry left the pre-retry
 		// shutdown row in place without any generation provenance.
@@ -1732,7 +1843,12 @@ describe("monitor crash-boundary state machine", () => {
 		});
 		db.transaction((tx) => {
 			db.monitors.eventIncrementAttempts(tx, eventId);
-			db.monitors.failureRecord(tx, eventId, "session_bind_failed", "failure after retry");
+			db.monitors.failureRecord(
+				tx,
+				eventId,
+				"session_bind_failed",
+				`failure after retry ${JSON.stringify({ attempt: 1 })}`,
+			);
 		});
 		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(1);
 		expect(db.transaction((tx) => db.monitors.eventCompensateLegacyShutdownAttempt(tx, eventId))).toBe(false);
@@ -1740,7 +1856,12 @@ describe("monitor crash-boundary state machine", () => {
 
 		db.transaction((tx) => {
 			db.monitors.eventIncrementAttempts(tx, eventId);
-			db.monitors.failureRecord(tx, eventId, "gateway_shutdown", "shutdown after retry");
+			db.monitors.failureRecord(
+				tx,
+				eventId,
+				"gateway_shutdown",
+				`shutdown after retry ${JSON.stringify({ attempt: 2 })}`,
+			);
 		});
 		expect(db.transaction((tx) => db.monitors.eventCompensateLegacyShutdownAttempt(tx, eventId))).toBe(true);
 		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(1);
@@ -1754,9 +1875,9 @@ describe("monitor crash-boundary state machine", () => {
 			for (let attempt = 0; attempt < MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS; attempt++) {
 				db.monitors.eventIncrementAttempts(tx, eventId);
 			}
-			db.monitors.failureRecord(tx, eventId, "gateway_shutdown", "legacy shutdown 1");
-			db.monitors.failureRecord(tx, eventId, "gateway_shutdown", "legacy shutdown 2");
-			db.monitors.failureRecord(tx, eventId, "gateway_shutdown", "current shutdown");
+			db.monitors.failureRecord(tx, eventId, "gateway_shutdown", `legacy shutdown 1 ${JSON.stringify({ attempt: 1 })}`);
+			db.monitors.failureRecord(tx, eventId, "gateway_shutdown", `legacy shutdown 2 ${JSON.stringify({ attempt: 2 })}`);
+			db.monitors.failureRecord(tx, eventId, "gateway_shutdown", `current shutdown ${JSON.stringify({ attempt: 3 })}`);
 			db.monitors.eventRefundShutdownAttempt(tx, eventId);
 		});
 		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS - 1);

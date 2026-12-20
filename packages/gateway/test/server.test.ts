@@ -3760,6 +3760,7 @@ test("hello replay filters by adapter platform and does not refresh another plat
 	const discord = await connect(config.socketPath);
 	let slack: Awaited<ReturnType<typeof connect>> | undefined;
 	let untyped: Awaited<ReturnType<typeof connect>> | undefined;
+	let statusProbe: Awaited<ReturnType<typeof connect>> | undefined;
 	let replayed: Awaited<ReturnType<typeof connect>> | undefined;
 	try {
 		discord.send({
@@ -3839,11 +3840,30 @@ test("hello replay filters by adapter platform and does not refresh another plat
 		).toHaveLength(0);
 		expect(database.outbox.get(deliveryId)?.updatedAt).toBe(staleAt);
 
+		statusProbe = await connect(config.socketPath);
+		statusProbe.send({
+			v: "0.1",
+			type: "hello",
+			payload: { supportedVersions: ["0.1"], clientInfo: { name: "gajaeway-cli-status" } },
+		});
+		await waitFor(statusProbe.frames, 1);
+		await Bun.sleep(30);
+		expect(
+			statusProbe.frames.filter(
+				(frame) => frame.type === "event" && frame.event === "chat.message" && frame.payload.deliveryId === deliveryId,
+			),
+		).toHaveLength(0);
+		expect(database.outbox.get(deliveryId)?.updatedAt).toBe(staleAt);
+
 		replayed = await connect(config.socketPath);
 		replayed.send({
 			v: "0.1",
 			type: "hello",
-			payload: { supportedVersions: ["0.1"], adapter: { platform: "discord" } },
+			payload: {
+				supportedVersions: ["0.1"],
+				clientInfo: { name: "gajaeway-cli-status" },
+				adapter: { platform: "discord" },
+			},
 		});
 		await waitFor(replayed.frames, 1);
 		for (
@@ -3870,6 +3890,7 @@ test("hello replay filters by adapter platform and does not refresh another plat
 		discord.close();
 		slack?.close();
 		untyped?.close();
+		statusProbe?.close();
 		replayed?.close();
 	}
 });

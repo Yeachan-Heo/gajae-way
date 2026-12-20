@@ -1106,7 +1106,7 @@ export class MonitorPropagator {
 					if (
 						row.stage === "failed" &&
 						this.#now() - Date.parse(row.updated_at) < (MONITOR_EVENT_RETRY_BACKOFF_MS[row.dispatch_attempts] ?? 0) &&
-						!BACKOFF_EXEMPT_FAILURES.has(this.#database.monitors.failure(row.event_id)?.code ?? "")
+						!BACKOFF_EXEMPT_FAILURES.has(this.#database.monitors.failureBackoffCode(row.event_id) ?? "")
 					)
 						continue;
 					const eventIds = this.#savedBatch(row, resumedAuthoringEvents) ?? [row.event_id];

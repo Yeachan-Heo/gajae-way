@@ -1980,7 +1980,10 @@ async function handleFrame(
 			connection.write({ v: PROFILE_VERSION, type: "negotiated", payload: result.negotiated });
 			// Liveness probes only need gateway.status. Skipping the delivery sweep keeps
 			// the probe cheap and free of ledger side effects during incidents (#998).
-			if (connection.client?.name === "gajaeway-cli-status") return;
+			// The client name is diagnostic and free-form, so never let it suppress
+			// replay for a connection that declared an adapter platform: a custom or
+			// configured adapter may legitimately share the probe's name.
+			if (connection.client?.name === "gajaeway-cli-status" && !connection.adapterDeclared) return;
 			const sweepStartedAt = performance.now();
 			const sweep = (() => {
 				try {

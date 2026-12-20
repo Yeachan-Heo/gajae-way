@@ -1188,3 +1188,79 @@ test("a schema-62 database applies retry budget generation columns and legacy sh
 		await rm(directory, { recursive: true, force: true });
 	}
 });
+
+test("a schema-63 database keeps a base-shaped shutdown duplicate consumed and unrefunded on upgrade to schema 64", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-v63-shutdown-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const initial = await Store.open(path);
+		const monitor = new MonitorRegistry(initial).add({
+			name: "schema-63-shutdown",
+			trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },
+			eventTypes: ["schema63.tick"],
+		});
+		const eventId = crypto.randomUUID();
+		initial.transaction((tx) => {
+			initial.monitors.eventCreate(tx, {
+				eventId,
+				monitorId: monitor.monitorId,
+				eventType: "schema63.tick",
+				payloadJson: "{}",
+				firedAt: "2026-01-01T00:00:00.000Z",
+			});
+			initial.monitors.eventIncrementAttempts(tx, eventId);
+			initial.monitors.eventUpdate(tx, eventId, "failed");
+			initial.monitors.failureRecord(
+				tx,
+				eventId,
+				"authoring_context_exhausted",
+				`dispatch phase failed (authoring_context_exhausted): empty authoring response ${JSON.stringify({ attempt: 1 })}`,
+			);
+			initial.monitors.failureRecord(
+				tx,
+				eventId,
+				"gateway_shutdown",
+				`dispatch interrupted by gateway shutdown (gateway_shutdown): compaction in flight ${JSON.stringify({ attempt: 1 })}`,
+			);
+		});
+		initial.close();
+		const legacy = new Database(path);
+		try {
+			legacy.exec(`
+				ALTER TABLE monitor_events DROP COLUMN retry_budget_generation;
+				ALTER TABLE monitor_failures DROP COLUMN retry_budget_generation;
+				DELETE FROM schema_migrations WHERE version > 63;
+			`);
+			expect(legacy.query<{ v: number }, []>("SELECT MAX(version) AS v FROM schema_migrations").get()?.v).toBe(63);
+		} finally {
+			legacy.close();
+		}
+		const upgraded = await Store.open(path);
+		try {
+			expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+			expect(upgraded.monitors.eventDispatchAttempts(eventId)).toBe(1);
+			expect(upgraded.transaction((tx) => upgraded.monitors.eventCompensateLegacyShutdownAttempt(tx, eventId))).toBe(
+				false,
+			);
+			expect(upgraded.monitors.eventDispatchAttempts(eventId)).toBe(1);
+		} finally {
+			upgraded.close();
+		}
+		const after = new Database(path, { readonly: true });
+		try {
+			const generations = after
+				.query<{ retry_budget_generation: number | null }, [string]>(
+					"SELECT retry_budget_generation FROM monitor_failures WHERE event_id = ? ORDER BY id",
+				)
+				.all(eventId);
+			expect(generations.map((row) => row.retry_budget_generation)).toEqual([null, 0]);
+			expect(
+				after.query("SELECT version FROM schema_migrations WHERE version >= 63 ORDER BY version").values(),
+			).toEqual([[63], [64]]);
+		} finally {
+			after.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});

@@ -192,6 +192,16 @@ const TERMINAL_MONITOR_EVENT =
 	"stage IN ('delivered','authored_no_delivery','failed_no_retry','skipped','contract_unmet')";
 const IN_FLIGHT_MONITOR_STAGES = "'admitted','batched','dispatched','failed'";
 
+/** Extract the dispatch attempt persisted in a failure detail evidence object. */
+function failureAttemptFromDetail(detail: string): number | undefined {
+	let attempt: number | undefined;
+	for (const match of detail.matchAll(/"attempt"\s*:\s*(\d+)/g)) {
+		const parsed = Number(match[1]);
+		if (Number.isSafeInteger(parsed) && parsed > 0) attempt = parsed;
+	}
+	return attempt;
+}
+
 /** Persistence for monitor definitions, event dispatch, authored output and cron slots. */
 export class MonitorsGroup {
 	readonly #core: StoreCore;
@@ -1259,7 +1269,11 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 	 * rows keep their saved-operation checks. Legacy rows without a stored
 	 * generation belong to the initial budget only when no operator retry marker
 	 * exists; rows after an operator retry remain ambiguous and are never refunded.
-	 * Each row is compensated once.
+	 * A shutdown row is also skipped when a normal failure already consumed the same
+	 * dispatch attempt (the base shutdown-during-compaction duplicate): persisted
+	 * attempt evidence must establish a distinct interrupted attempt, and ambiguous
+	 * histories keep the consumed attempt and normal-failure backoff. Each row is
+	 * compensated once.
 	 */
 	eventCompensateLegacyShutdownAttempt(tx: WriteTx, eventId: string): boolean {
 		if (this.#core.metaGet(`monitor_authoring_turn:${eventId}`) !== undefined) return false;
@@ -1268,35 +1282,80 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			.prepare("SELECT stage, dispatch_attempts, retry_budget_generation FROM monitor_events WHERE event_id = ?")
 			.get(eventId) as { stage: string; dispatch_attempts: number; retry_budget_generation: number } | undefined;
 		if (row?.stage !== "failed") return false;
-		const initialBudgetEstablished =
-			row.retry_budget_generation === 0 && this.#core.metaGet(`monitor_operator_retry:${eventId}`) === undefined;
+		const operatorRetryAt = this.#core.metaGet(`monitor_operator_retry:${eventId}`);
+		const initialBudgetEstablished = row.retry_budget_generation === 0 && operatorRetryAt === undefined;
 		const failureRows = this.#db
 			.prepare(
-				"SELECT id, retry_budget_generation FROM monitor_failures WHERE event_id = ? AND code = 'gateway_shutdown' ORDER BY id ASC",
+				"SELECT id, code, detail, failed_at, retry_budget_generation FROM monitor_failures WHERE event_id = ? ORDER BY id ASC",
 			)
-			.all(eventId) as Array<{ id: number; retry_budget_generation: number | null }>;
-		const pending = failureRows
-			.filter(
-				(failure) =>
-					!refunded.has(failure.id) &&
-					(failure.retry_budget_generation === null
-						? initialBudgetEstablished
-						: failure.retry_budget_generation === row.retry_budget_generation),
-			)
-			.map((failure) => failure.id);
+			.all(eventId) as Array<{
+			id: number;
+			code: string;
+			detail: string;
+			failed_at: string;
+			retry_budget_generation: number | null;
+		}>;
+		const shutdownInBudget = (failure: { retry_budget_generation: number | null }) =>
+			failure.retry_budget_generation === null
+				? initialBudgetEstablished
+				: failure.retry_budget_generation === row.retry_budget_generation;
+		// A legacy normal row has NULL provenance. Attribute it to the initial
+		// budget, or to a timestamped post-retry budget when its failure follows
+		// the operator retry marker (mirroring the migration's strict ordering).
+		const normalInBudget = (failure: { failed_at: string; retry_budget_generation: number | null }) => {
+			if (failure.retry_budget_generation !== null)
+				return failure.retry_budget_generation === row.retry_budget_generation;
+			if (initialBudgetEstablished) return true;
+			if (row.retry_budget_generation !== 0 || operatorRetryAt === undefined) return false;
+			const failedMs = Date.parse(failure.failed_at);
+			const retryMs = Date.parse(operatorRetryAt);
+			return !Number.isFinite(failedMs) || !Number.isFinite(retryMs) || failedMs > retryMs;
+		};
+		const pending = failureRows.filter(
+			(failure) => failure.code === "gateway_shutdown" && !refunded.has(failure.id) && shutdownInBudget(failure),
+		);
 		if (pending.length === 0) return false;
-		const refund = Math.min(pending.length, row.dispatch_attempts);
-		if (refund > 0) {
-			const changed = this.#db
-				.prepare(
-					"UPDATE monitor_events SET dispatch_attempts = dispatch_attempts - ? WHERE event_id = ? AND stage = 'failed' AND dispatch_attempts >= ?",
-				)
-				.run(tx, refund, eventId, refund).changes;
-			if (changed === 0) return false;
+		const normalRows = failureRows.filter((failure) => failure.code !== "gateway_shutdown" && normalInBudget(failure));
+		const normalAttempts = new Set<number>();
+		let ambiguousNormal = false;
+		for (const failure of normalRows) {
+			const attempt = failureAttemptFromDetail(failure.detail);
+			if (attempt === undefined) ambiguousNormal = true;
+			else normalAttempts.add(attempt);
 		}
-		for (const failureId of pending) refunded.add(failureId);
+		const eligible: number[] = [];
+		const claimedAttempts = new Set<number>();
+		for (const failure of pending) {
+			const attempt = failureAttemptFromDetail(failure.detail);
+			if (normalRows.length > 0) {
+				// A normal failure exists in this budget: only persisted attempt
+				// evidence can prove this shutdown belongs to a distinct interrupted
+				// attempt. Same-attempt and ambiguous histories remain consumed.
+				if (ambiguousNormal || attempt === undefined) continue;
+				if (normalAttempts.has(attempt) || claimedAttempts.has(attempt)) continue;
+				claimedAttempts.add(attempt);
+				eligible.push(failure.id);
+				continue;
+			}
+			if (attempt !== undefined) {
+				if (claimedAttempts.has(attempt)) continue;
+				claimedAttempts.add(attempt);
+			}
+			eligible.push(failure.id);
+		}
+		if (eligible.length === 0) return false;
+		const refundRows = eligible.slice(0, row.dispatch_attempts);
+		const refund = refundRows.length;
+		if (refund === 0) return false;
+		const changed = this.#db
+			.prepare(
+				"UPDATE monitor_events SET dispatch_attempts = dispatch_attempts - ? WHERE event_id = ? AND stage = 'failed' AND dispatch_attempts >= ?",
+			)
+			.run(tx, refund, eventId, refund).changes;
+		if (changed === 0) return false;
+		for (const failureId of refundRows) refunded.add(failureId);
 		this.#writeShutdownRefundedRowids(eventId, refunded);
-		return refund > 0;
+		return true;
 	}
 
 	#shutdownRefundedRowids(eventId: string): Set<number> {
@@ -1551,6 +1610,59 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 				)
 				.get(eventId) as MonitorFailureRow | null) ?? undefined
 		);
+	}
+
+	/**
+	 * Failure code governing #179 retry backoff. A legacy gateway_shutdown row
+	 * appended after a normal failure in the same dispatch attempt is duplicate
+	 * evidence of that attempt, so it must not waive the normal failure's backoff.
+	 * Known attempt provenance establishes a distinct shutdown attempt; ambiguous
+	 * histories conservatively keep the normal failure diagnostic for backoff.
+	 */
+	failureBackoffCode(eventId: string): string | undefined {
+		const event = this.#db
+			.prepare("SELECT retry_budget_generation FROM monitor_events WHERE event_id = ?")
+			.get(eventId) as { retry_budget_generation: number } | null;
+		const rows = this.#db
+			.prepare(
+				"SELECT id, code, detail, failed_at, retry_budget_generation FROM monitor_failures WHERE event_id = ? ORDER BY id ASC",
+			)
+			.all(eventId) as Array<{
+			id: number;
+			code: string;
+			detail: string;
+			failed_at: string;
+			retry_budget_generation: number | null;
+		}>;
+		const latest = rows.at(-1);
+		if (!latest) return undefined;
+		if (latest.code !== "gateway_shutdown") return latest.code;
+		const rowGeneration = event?.retry_budget_generation ?? 0;
+		const operatorRetryAt = this.#core.metaGet(`monitor_operator_retry:${eventId}`);
+		const initialBudgetEstablished = rowGeneration === 0 && operatorRetryAt === undefined;
+		const inBudget = (failure: { failed_at: string; retry_budget_generation: number | null }) => {
+			if (failure.retry_budget_generation !== null) return failure.retry_budget_generation === rowGeneration;
+			if (initialBudgetEstablished) return true;
+			if (rowGeneration !== 0 || operatorRetryAt === undefined) return false;
+			const failedMs = Date.parse(failure.failed_at);
+			const retryMs = Date.parse(operatorRetryAt);
+			return !Number.isFinite(failedMs) || !Number.isFinite(retryMs) || failedMs > retryMs;
+		};
+		const normalRows = rows.slice(0, -1).filter((failure) => failure.code !== "gateway_shutdown" && inBudget(failure));
+		if (normalRows.length === 0) return latest.code;
+		const shutdownAttempt = failureAttemptFromDetail(latest.detail);
+		if (shutdownAttempt !== undefined) {
+			const sameAttempt = normalRows.filter((failure) => failureAttemptFromDetail(failure.detail) === shutdownAttempt);
+			if (sameAttempt.length > 0) return sameAttempt.at(-1)?.code;
+		}
+		// Ambiguous histories keep normal-failure backoff instead of treating the
+		// trailing shutdown row as an independent exempt interruption.
+		if (
+			shutdownAttempt === undefined ||
+			normalRows.some((failure) => failureAttemptFromDetail(failure.detail) === undefined)
+		)
+			return normalRows.at(-1)?.code;
+		return latest.code;
 	}
 
 	recentFailures(limit: number): RecentMonitorFailureRow[] {

@@ -121,7 +121,11 @@ export async function saveHealthcheckState(path: string, state: HealthcheckState
 }
 
 function recentRestarts(restartTimes: readonly number[], nowMs: number): number[] {
-	return restartTimes.filter((at) => nowMs - at < HEALTHCHECK_RESTART_WINDOW_MS && at <= nowMs + 1_000);
+	// Retain timestamps after a backward wall-clock jump: dropping future-dated
+	// restarts would shorten persisted history and replenish the restart budget
+	// once the clock returns. Future records stay in the rolling window until the
+	// clock passes them, conservatively preserving the cap and cooldown.
+	return restartTimes.filter((at) => nowMs - at < HEALTHCHECK_RESTART_WINDOW_MS);
 }
 
 function restartBackoffMs(priorRestartsInWindow: number): number {

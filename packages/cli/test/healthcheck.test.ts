@@ -489,6 +489,38 @@ test("healthcheck restarts on the second consecutive failure, then applies coold
 	expect(circuit.retryAtMs).toBe(oldest + HEALTHCHECK_RESTART_WINDOW_MS);
 });
 
+test("healthcheck preserves future-dated restarts across backward wall-clock jumps", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-cli-healthcheck-clock-"));
+	const statePath = join(directory, "healthcheck.json");
+	const now = Date.parse("2026-12-17T00:00:00.000Z");
+	// A backward wall-clock jump leaves persisted restarts in the future.
+	const futureRestarts = [now + 30 * 60_000, now + 40 * 60_000, now + 50 * 60_000];
+	await writeFile(
+		statePath,
+		JSON.stringify({
+			consecutiveFailures: HEALTHCHECK_FAILURE_THRESHOLD - 1,
+			restartTimes: futureRestarts,
+			lastSuccessAt: null,
+		}),
+	);
+	let restarts = 0;
+	const result = await runHealthcheck({
+		statePath,
+		probe: async () => false,
+		restart: () => {
+			restarts++;
+		},
+		now: () => now,
+		log: () => {},
+	});
+	expect(result.decision.action).toBe("suppress_circuit");
+	if (result.decision.action !== "suppress_circuit") throw new Error("unreachable");
+	expect(restarts).toBe(0);
+	expect(result.decision.state.restartTimes).toEqual(futureRestarts);
+	expect(result.decision.retryAtMs).toBe(futureRestarts[0] + HEALTHCHECK_RESTART_WINDOW_MS);
+	expect((await loadState(statePath)).restartTimes).toEqual(futureRestarts);
+});
+
 test("overlapping healthchecks serialize so concurrent invocations cannot exceed the restart cap", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-cli-healthcheck-overlap-"));
 	const statePath = join(directory, "healthcheck.json");
