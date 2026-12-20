@@ -4537,6 +4537,11 @@ type RepositoryHandle = {
 	readonly gitDir?: string;
 	/** Explicit worktree paired with gitDir. */
 	readonly workTree?: string;
+	/**
+	 * Runs with gateway hook/filter overrides so a worker-controlled repository
+	 * config cannot execute commands during reclamation proofs.
+	 */
+	readonly isolated?: boolean;
 };
 
 function repositoryGitArgs(handle: RepositoryHandle, args: readonly string[]): string[] {
@@ -4554,9 +4559,22 @@ async function runRepositoryGit(
 	args: readonly string[],
 	options: { readonly timeoutMs?: number; readonly input?: string } = {},
 ) {
-	if (handle.gitDir !== undefined)
-		return await runGit(repositoryGitArgs(handle, args), { cwd: handle.cwd, ...options });
-	return await runGit(args, { cwd: handle.cwd, ...options });
+	// Repository config is worker-controlled in a lane, so every ref-writing proof
+	// command must override its hooks, fsmonitor, and attributes explicitly, and
+	// may only use transports the trusted proof paths allow.
+	const overrides =
+		handle.isolated === true ? ISOLATED_GIT_CONFIG.flatMap(([key, value]) => ["-c", `${key}=${value}`]) : [];
+	const env =
+		handle.isolated === true
+			? {
+					...process.env,
+					GIT_ALLOW_PROTOCOL: "file:git:http:https:ssh",
+					GIT_SSH_COMMAND: "ssh -o BatchMode=yes",
+				}
+			: undefined;
+	const runOptions = { cwd: handle.cwd, ...options, ...(env === undefined ? {} : { env }) };
+	if (handle.gitDir !== undefined) return await runGit([...overrides, ...repositoryGitArgs(handle, args)], runOptions);
+	return await runGit([...overrides, ...args], runOptions);
 }
 
 /** Runs a worktree-local command (status/rev-parse), keeping `-C` for unfenced checkouts. */
@@ -5391,7 +5409,7 @@ async function unkeptNestedRepositories(cleanup: LaneWorktreeCleanup, root: Chec
 			const gitDirPath = node.root.gitDir ?? join(node.root.workTree, ".git");
 			const canonicalGitDir = canonicalPathIncludingMissing(gitDirPath);
 			if (!normalizedRoots.some((entry) => pathWithin(canonicalGitDir, entry))) continue;
-			const handle = checkoutHandle(node.root);
+			const handle: RepositoryHandle = { ...checkoutHandle(node.root), isolated: true };
 			const headResult = await runRepositoryGit(handle, ["rev-parse", "--verify", "HEAD"]).catch((error: unknown) => ({
 				exitCode: -1,
 				stdout: "",

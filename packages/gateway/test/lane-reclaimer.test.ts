@@ -2969,6 +2969,31 @@ test("normal finalization revalidates nested unpublished history after writer ex
 	}
 });
 
+test("nested-history proof never executes worker-configured Git hooks", async () => {
+	const f = await fixture();
+	try {
+		const name = "submodule-hook-isolation";
+		const paths = await managedWorktree(f, name);
+		const subPath = await addInitializedSubmodule(f, paths, name);
+		const subGitDir = git(["rev-parse", "--absolute-git-dir"], subPath).trim();
+		const hookDirectory = join(f.directory, "worker-hooks");
+		await mkdir(hookDirectory, { recursive: true });
+		const marker = join(f.directory, "hook-ran");
+		const hook = join(hookDirectory, "reference-transaction");
+		await writeFile(hook, `#!/bin/sh\necho \"$1\" >> '${marker}'\n`);
+		await chmod(hook, 0o755);
+		// The worker owns the nested repository config; its fetch/update-ref proof
+		// must override the hook path instead of executing gateway-privileged code.
+		git(["--git-dir", subGitDir, "config", "core.hooksPath", hookDirectory]);
+		persistJob(f.database, name, paths, "done", NOW - DAY - 1);
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(1);
+		expect(existsSync(marker)).toBe(false);
+		expect(savedJob(f.database, name).reclaimedAt).toBe(new Date(NOW).toISOString());
+	} finally {
+		await f.close();
+	}
+});
+
 test("restart finalization retains a quarantined worktree until its host is positively excluded", async () => {
 	const f = await fixture();
 	try {
