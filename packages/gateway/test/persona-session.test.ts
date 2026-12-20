@@ -9339,6 +9339,42 @@ test("language guard does not rewrite a turn that already used tools", async () 
 	expect(delivered[0]).toBe(KO_CATALOG["reply.withheld.language"]);
 });
 
+test("language guard withholds instead of requeuing after relay loss hides tool evidence", async () => {
+	const port = new ScriptedSessionPort();
+	const delivered: string[] = [];
+	const logs: string[] = [];
+	await harness(
+		port,
+		{
+			terminal: (text) => {
+				delivered.push(text);
+				return true;
+			},
+		},
+		(line) => logs.push(line),
+	);
+	enqueue("ko-relay-lost-tool", "한국어로 작업해 주세요.");
+	await manager!.notifyInbound(KEY);
+	await eventually(() => port.sends.length === 1, "first turn did not start");
+	const send = port.sends[0]!;
+	// The relay drops before any tool_execution_start reaches the gateway. The host
+	// still executes an external tool after the loss; no tool evidence reaches the
+	// tail, so only tailEvidenceUnavailable records that the evidence is gone.
+	port.loseRelay(send.opRef);
+	await eventually(
+		() => logs.some((line) => line.includes("reason=relay_lost_mid_turn")),
+		"relay loss was not observed",
+	);
+	for (const tail of port.tailsOf(send.sessionId)) await tail.close();
+	port.emitTool(send.sessionId, { toolName: "bash" });
+	port.seedOperation(send.opRef, send.sessionId, "terminal_ok", "修正内容と判定結果の独立確認も始めました。");
+	await manager!.tick(KEY);
+	await eventually(() => delivered.length === 1, "withheld notice was not delivered");
+	expect(port.sends).toHaveLength(1);
+	expect(delivered[0]).toBe(KO_CATALOG["reply.withheld.language"]);
+	expect(logs.some((line) => line.includes("language_guard_violation") && line.includes("action=withhold"))).toBe(true);
+});
+
 test("withheld notice follows the latest human message language instead of the older trigger", async () => {
 	const port = new ScriptedSessionPort();
 	const delivered: string[] = [];

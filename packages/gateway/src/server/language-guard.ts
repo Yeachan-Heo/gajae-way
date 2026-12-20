@@ -54,9 +54,11 @@ function isHan(codePoint: number): boolean {
 
 /**
  * Removes code, quoted spans and URLs so quoted Japanese, Hanja names, or code
- * samples do not count as the reply's own language. Hanja are CJK ideographs,
- * not kana, and remain prose (they affect the denominator without raising the
- * kana count).
+ * samples do not count as the reply's own language inside a prose reply. Hanja
+ * are CJK ideographs, not kana, and remain prose (they affect the denominator
+ * without raising the kana count). A reply made ONLY of exempted content is
+ * not exempt: effectiveProse falls back to its underlying text so a fully
+ * quoted or fenced language switch cannot bypass the guard.
  */
 export function stripNonProse(text: string): string {
 	return stripTechnicalTokens(text)
@@ -102,10 +104,13 @@ function hasProseLetters(text: string): boolean {
 }
 
 /**
- * The reply text whose own script determines its language. When the whole answer
- * is exempted content (quotes, fenced/inline code, block quotes), fall back to
- * that raw content so a fully quoted Japanese/English/Chinese answer cannot
- * bypass the guard; surrounding Korean prose still retains the exemptions.
+ * The reply text whose own script determines its language. Quote/code/blockquote
+ * exemptions apply to spans inside a reply that also has ordinary prose. When
+ * the whole answer is exempted content, fall back to its underlying text so a
+ * fully quoted/fenced Japanese/English/Chinese answer cannot bypass the guard;
+ * the only exception is a syntax-only code answer (looksLikeCodeOnly), which
+ * checkKanaGuard admits as executable content rather than prose. Surrounding
+ * Korean prose still retains the span exemptions.
  */
 function effectiveProse(text: string): { readonly text: string; readonly exemptOnly: boolean } {
 	const stripped = stripNonProse(text);
@@ -219,6 +224,26 @@ export function conversationLanguageInstruction(locale: SupportedLocale): string
 }
 
 export const buildLanguageInstruction = conversationLanguageInstruction;
+
+/** One configured destination whose language differs from the authoring conversation. */
+export interface RoutedLanguageDestination {
+	readonly label: string;
+	readonly locale: SupportedLocale;
+}
+
+/**
+ * Authoring guidance for cross-room [POST:] and [HANDOFF:] blocks: the source
+ * conversation's language directive must not make the model write routed
+ * content in the wrong destination language, but the pre-send destination
+ * guard still validates the authored block.
+ */
+export function routedLanguageInstruction(destinations: readonly RoutedLanguageDestination[]): string {
+	const listed = destinations.map(
+		(destination) => `${destination.label} -> ${destination.locale === "ko" ? "Korean (ko)" : "English (en)"}`,
+	);
+	const known = listed.length > 0 ? ` Known cross-language destinations: ${listed.join("; ")}.` : "";
+	return `Cross-room routing language: [POST:] and [HANDOFF:] blocks are delivered to another conversation and must be written in that destination conversation's language, not this conversation's language.${known} Keep text outside routed blocks in this conversation's language.`;
+}
 
 /** Prompt directive for the single in-turn rewrite after the pre-send guard holds a reply. */
 export function languageRewritePrompt(locale: SupportedLocale): string {

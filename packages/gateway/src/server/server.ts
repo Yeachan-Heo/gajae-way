@@ -194,8 +194,13 @@ import {
 } from "./handoff";
 import { skipWhileInFlight } from "./in-flight";
 import { InterimSpeechGate } from "./interim-speech";
-import { checkKanaGuard, conversationLanguageInstruction, languageRewriteDirectiveMetaKey } from "./language-guard";
-import { isLegacyTerminalFallbackNotice } from "./localization";
+import {
+	checkKanaGuard,
+	conversationLanguageInstruction,
+	languageRewriteDirectiveMetaKey,
+	routedLanguageInstruction,
+} from "./language-guard";
+import { isLegacyTerminalFallbackNotice, type SupportedLocale } from "./localization";
 import {
 	applyModelCommand,
 	commitModelChange,
@@ -4421,6 +4426,9 @@ async function createInboundTurnLifecycle(
 	if (promptImages.length > 0) {
 		turnText += `\n\n[Current message: ${promptImages.length} native image(s) attached, resized/JPEG-compressed for model input; fine detail may be lost. Images mentioned only in earlier messages are not attached.]`;
 	}
+	if (nonLoopback && isChatPlatform(origin.platform)) {
+		turnText += `\n\n${routedDestinationLanguageInstruction(origin, key, runtime.config, (targetKey) => runtime.personaSessions.conversationLocale(targetKey))}`;
+	}
 	const languageRewriteDirective = options.database.core.metaGet(languageRewriteDirectiveMetaKey(key, row.message_id));
 	if (languageRewriteDirective) turnText = `${languageRewriteDirective}\n\n${turnText}`;
 
@@ -4853,6 +4861,21 @@ async function createInboundTurnLifecycle(
 		);
 		return true;
 	};
+	/** One localized source notice per turn for language-blocked posts; the deterministic id survives replay. */
+	const deliverBlockedPostNotice = (final: boolean): void => {
+		const notice = runtime.personaSessions.renderConversationNotice("reply.withheld.language", undefined, key);
+		if (deliveredParts.includes(notice)) return;
+		const noticeId = `gw-lw-${createHash("sha256")
+			.update(JSON.stringify([key, input.turn.triggerMessageId, "post-language-withheld"]))
+			.digest("hex")
+			.slice(0, 32)}`;
+		const payload = runtime.delivery.prepare(turnId, origin, notice, inboundThreadRoot, noticeId, final, key);
+		if (!payload) return;
+		deliveredParts.push(notice);
+		deliveredIds.push(payload.deliveryId as string);
+		assistantDeliveryStarted = true;
+		broadcastDelivery(runtime, payload);
+	};
 	const deliverTurnText = async (rawMessage: string, source: "interim" | "terminal"): Promise<boolean> => {
 		if (!nonLoopback) return true;
 		// Routing blocks may sit anywhere and repeat. Handoff blocks never post
@@ -5033,7 +5056,9 @@ async function createInboundTurnLifecycle(
 		}
 		// Destination language policy withholds the payload of any [POST:] that does
 		// not match the destination conversation. Terminal post-only/mixed answers
-		// still get a source-side notice and are never counted as satisfied.
+		// still get a source-side notice and are never counted as satisfied; an
+		// interim blocked post notifies the source immediately so a silent or
+		// omitted terminal reply cannot drop it without notice.
 		const blockedPostSteps = new Set<PlannedPart>();
 		for (const step of planned) {
 			if (step.post && languageBlockedPost(step.body, step.post)) blockedPostSteps.add(step);
@@ -5071,7 +5096,8 @@ async function createInboundTurnLifecycle(
 		}
 		if (source === "terminal" && blockedPostSteps.size > 0 && !localLanguageWithheld) {
 			const notice = runtime.personaSessions.renderConversationNotice("reply.withheld.language", undefined, key);
-			planned.push({ body: notice, ...(inboundThreadRoot ? { replyTo: inboundThreadRoot } : {}) });
+			if (!deliveredParts.includes(notice))
+				planned.push({ body: notice, ...(inboundThreadRoot ? { replyTo: inboundThreadRoot } : {}) });
 		}
 		const local = planned.filter((step) => step.post === undefined);
 		const spoken = spokenReply(
@@ -5171,6 +5197,7 @@ async function createInboundTurnLifecycle(
 			const isLast = step === local.at(-1);
 			broadcastDelivery(runtime, isLast && spoken !== "" ? { ...payload, voiceText: spoken } : payload);
 		}
+		if (source === "interim" && blockedPostSteps.size > 0) deliverBlockedPostNotice(false);
 		if (fileReply && !localLanguageWithheld)
 			await deliverFiles(fileReply.paths, planned.at(-1)?.replyTo ?? inboundThreadRoot);
 		await handOffAll(handoffsAfterDelivery);
@@ -5222,20 +5249,7 @@ async function createInboundTurnLifecycle(
 		for (const [postKey, held] of heldPosts) {
 			if (terminalPosts.has(postKey)) continue;
 			if (languageBlockedPost(held.body, held.post)) {
-				const notice = runtime.personaSessions.renderConversationNotice("reply.withheld.language", undefined, key);
-				if (!deliveredParts.includes(notice)) {
-					const noticeId = `gw-lw-${createHash("sha256")
-						.update(JSON.stringify([key, input.turn.triggerMessageId, "post-language-withheld"]))
-						.digest("hex")
-						.slice(0, 32)}`;
-					const payload = runtime.delivery.prepare(turnId, origin, notice, inboundThreadRoot, noticeId, true, key);
-					if (payload) {
-						deliveredParts.push(notice);
-						deliveredIds.push(payload.deliveryId as string);
-						assistantDeliveryStarted = true;
-						broadcastDelivery(runtime, payload);
-					}
-				}
+				deliverBlockedPostNotice(true);
 				return false;
 			}
 			postElsewhere(
@@ -6179,6 +6193,52 @@ function adapterMediaDirectoriesFor(runtime: Runtime, platform: string): readonl
 	}
 	return [...directories];
 }
+const ROUTED_LANGUAGE_DESTINATIONS_MAX = 20;
+
+/**
+ * Destination-language context for cross-room [POST:] and [HANDOFF:] authoring.
+ * The source turn's language directive describes this conversation; without
+ * naming known cross-language destinations the model authors routed content in
+ * the source language and the destination guard withholds it.
+ */
+function routedDestinationLanguageInstruction(
+	origin: OriginRef,
+	key: string,
+	config: GatewayConfig,
+	localeFor: (originKey: string) => SupportedLocale,
+): string {
+	const sourceLocale = localeFor(key);
+	const destinations = new Map<string, { readonly labels: Set<string>; readonly locale: SupportedLocale }>();
+	const add = (target: OriginRef, label?: string) => {
+		if (!isChatPlatform(target.platform)) return;
+		const targetKey = originKey(target);
+		if (targetKey === key) return;
+		const existing = destinations.get(targetKey) ?? { labels: new Set<string>(), locale: localeFor(targetKey) };
+		if (label && label !== targetKey) existing.labels.add(label);
+		existing.labels.add(targetKey);
+		destinations.set(targetKey, existing);
+	};
+	for (const [alias, target] of Object.entries(config.handoffTargets ?? {})) add(target, alias);
+	for (const channelKey of Object.keys(config.channels ?? {})) {
+		const namespaced = channelKey.match(/^([a-z]+):(.+)$/);
+		const platform = namespaced?.[1] ?? "discord";
+		const conversationId = namespaced?.[2] ?? channelKey;
+		if ((platform !== "discord" && platform !== "slack" && platform !== "telegram") || !conversationId) continue;
+		try {
+			add(parseOriginKey(`${platform}/channel/${conversationId}`));
+		} catch {
+			// Ignore a config spelling that is not a canonical channel origin.
+		}
+	}
+	if (config.ownerTarget) add(config.ownerTarget.origin);
+	const crossLanguage = [...destinations.entries()]
+		.filter(([, entry]) => entry.locale !== sourceLocale)
+		.sort(([left], [right]) => left.localeCompare(right))
+		.slice(0, ROUTED_LANGUAGE_DESTINATIONS_MAX)
+		.map(([, entry]) => ({ label: [...entry.labels].join(" / "), locale: entry.locale }));
+	return routedLanguageInstruction(crossLanguage);
+}
+
 /**
  * Session-context grounding (live finding: without it the persona could not
  * tell which conversation it was in and imported other origins' memory as if

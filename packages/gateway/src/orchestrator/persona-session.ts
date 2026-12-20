@@ -7571,6 +7571,7 @@ class OriginActor {
 			!bound.hadToolActivity &&
 			!bound.permissionRequestObserved &&
 			!bound.openTool &&
+			!bound.tailEvidenceUnavailable &&
 			attempts < MAX_LANGUAGE_REWRITE_ATTEMPTS &&
 			trigger?.state === "pending";
 		this.#manager.log(
