@@ -934,22 +934,52 @@ export class InboxGroup {
 	}
 
 	/**
-	 * Delayed notices need human language even after the triggering turn has
-	 * settled. A thread with no thread-local human message falls back to its human
-	 * root stored on the parent channel context (Slack threads, Discord
+	 * Delayed notices and language policy need the latest human language even after
+	 * the triggering turn has settled. Declined platform messages live only in
+	 * conversation_context, so the newest positively human message is selected across
+	 * both ledgers; a thread with no thread-local human message falls back to its
+	 * human root stored on the parent channel context (Slack threads, Discord
 	 * message-started threads, and Telegram topic/reply-chain roots).
 	 */
 	latestHumanBody(originKey: string): string | undefined {
 		const row = this.#db
 			.prepare(
-				`SELECT body FROM inbound_messages
-				WHERE origin_key = ? AND source = 'platform'
-					AND COALESCE(json_extract(engagement_json, '$.authorIsBot'), 0) <> 1
-					AND json_extract(engagement_json, '$.handoff') IS NULL
-					AND ${REPLAYABLE_INBOUND}
-				ORDER BY received_at DESC, rowid DESC LIMIT 1`,
+				`SELECT body FROM (
+					SELECT body, received_at, 0 AS source_rank, rowid AS source_order
+					FROM inbound_messages
+					WHERE origin_key = ? AND source = 'platform'
+						AND COALESCE(json_extract(engagement_json, '$.authorIsBot'), 0) <> 1
+						AND json_extract(engagement_json, '$.handoff') IS NULL
+						AND ${REPLAYABLE_INBOUND}
+					UNION ALL
+					SELECT body, received_at, 1 AS source_rank, context_row_id AS source_order
+					FROM conversation_context
+					WHERE origin_key = ?
+						AND (author_is_bot IS NULL OR author_is_bot = 0)
+						AND author_id IS NOT NULL AND trim(author_id) <> '' AND trim(author_id) <> 'you'
+						AND (
+							author_name IS NULL
+							OR (trim(author_name) <> 'you' AND trim(author_name) NOT LIKE 'you (%')
+						)
+						AND message_id NOT LIKE 'reaction/%'
+						AND message_id NOT LIKE 'callback/%'
+						AND message_id NOT LIKE 'panel/%'
+						AND message_id NOT LIKE 'post/%'
+						AND NOT EXISTS (
+							SELECT 1 FROM inbound_messages i
+							WHERE i.message_id = conversation_context.message_id
+								AND i.origin_key = conversation_context.origin_key
+								AND i.source = 'platform'
+								AND (
+									json_extract(i.engagement_json, '$.authorIsBot') = 1
+									OR json_extract(i.engagement_json, '$.handoff') IS NOT NULL
+								)
+						)
+				)
+				ORDER BY received_at DESC, source_rank ASC, source_order DESC
+				LIMIT 1`,
 			)
-			.get(originKey) as { body: string } | null;
+			.get(originKey, originKey) as { body: string } | null;
 		if (row) return row.body;
 		return this.#parentStoredThreadRootHumanBody(originKey);
 	}
@@ -1026,12 +1056,28 @@ export class InboxGroup {
 	}
 
 	/**
-	 * A root context row counts as human only when it carries affirmative human
-	 * provenance. Gateway deliveries and external bots are not human evidence, and
-	 * legacy rows without provenance must not set the conversation language.
+	 * A root context row counts as human when it is explicitly human (0) or when it
+	 * is a legacy row whose provenance is unknown (NULL). Explicit bot rows are
+	 * rejected, and gateway deliveries ("you") are never human evidence. Migration
+	 * 68 backfills trustworthy provenance from matching inbound rows; legacy rows
+	 * without a match stay human-compatible only behind these identity checks.
 	 */
 	#humanParentContextBody(row: ConversationContextRow): string | undefined {
-		if (row.author_is_bot !== 0) return undefined;
+		if (row.author_is_bot !== undefined && row.author_is_bot !== null && row.author_is_bot !== 0) return undefined;
+		if (row.author_is_bot === undefined || row.author_is_bot === null) {
+			const botInbound = this.#db
+				.prepare(
+					`SELECT 1 AS present FROM inbound_messages
+					WHERE message_id = ? AND source = 'platform'
+						AND (
+							json_extract(engagement_json, '$.authorIsBot') = 1
+							OR json_extract(engagement_json, '$.handoff') IS NOT NULL
+						)
+					LIMIT 1`,
+				)
+				.get(row.message_id);
+			if (botInbound) return undefined;
+		}
 		const authorId = row.author_id?.trim();
 		if (!authorId || authorId === "you") return undefined;
 		const authorName = row.author_name?.trim();

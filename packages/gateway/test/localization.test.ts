@@ -53,6 +53,16 @@ test("LocalizationResolver does not fall back to English for quoted-only Korean"
 	assert(resolver.render("reply.withheld.language", undefined, quoted).includes("한국어"));
 });
 
+test("English withholding notices do not hardcode Korean as the expected language", () => {
+	const resolver = new LocalizationResolver("en");
+	const reply = resolver.renderForLocale("reply.withheld.language", "en");
+	const post = resolver.renderForLocale("post.withheld.language", "en");
+	assert(reply.includes("conversation language"));
+	assert(post.includes("destination conversation's language"));
+	assert(!reply.includes("Korean"));
+	assert(!post.includes("Korean"));
+});
+
 test("detectLanguage prefers unquoted human prose over foreign quoted text", () => {
 	const longEnglishQuote = `"${"This is a deliberately long English quotation about release notes and deployment status. ".repeat(3)}"`;
 	assert.equal(detectLanguage(`다음 인용문을 한국어로 요약해 주세요.\n\n${longEnglishQuote}`), "ko");

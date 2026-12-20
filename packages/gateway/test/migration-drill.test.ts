@@ -3,6 +3,7 @@ import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { type OriginRef, originKey } from "@gajae-gateway/protocol";
 import { createLaneJobRecord, LANE_JOB_SCHEMA_VERSION, parseLaneJobRecord } from "@gajae-gateway/subsession";
 import { MonitorRegistry } from "../src/monitors/registry";
 import { LATEST_SCHEMA_VERSION, Store } from "../src/store";
@@ -1535,6 +1536,95 @@ test("a schema-67 database without conversation-context bot provenance upgrades 
 			});
 		} finally {
 			after.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("schema-68 migration backfills legacy context provenance only from matching platform inbound rows", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-v67-context-backfill-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const initial = await Store.open(path);
+		const parentKey = originKey({ platform: "slack", kind: "channel", conversationId: "C-legacy" });
+		const humanMessageId = "C-legacy:1700.500";
+		const botMessageId = "C-legacy:1700.501";
+		const unknownMessageId = "C-legacy:1700.502";
+		initial.transaction((tx) => {
+			initial.inbox.enqueue(tx, {
+				messageId: humanMessageId,
+				originKey: parentKey,
+				originRefJson: JSON.stringify({ platform: "slack", kind: "channel", conversationId: "C-legacy" }),
+				body: "human root",
+				engagementJson: JSON.stringify({ mentioned: true, group: true, authorId: "U-human" }),
+			});
+			initial.inbox.enqueue(tx, {
+				messageId: botMessageId,
+				originKey: parentKey,
+				originRefJson: JSON.stringify({ platform: "slack", kind: "channel", conversationId: "C-legacy" }),
+				body: "bot root",
+				engagementJson: JSON.stringify({
+					mentioned: true,
+					group: true,
+					authorId: "B-bot",
+					authorIsBot: true,
+				}),
+			});
+			initial.inbox.contextRecord(tx, {
+				messageId: humanMessageId,
+				originKey: parentKey,
+				authorId: "U-human",
+				authorName: "Alice",
+				body: "한국어로 부탁해요.",
+			});
+			initial.inbox.contextRecord(tx, {
+				messageId: botMessageId,
+				originKey: parentKey,
+				authorId: "B-bot",
+				authorName: "Other Bot",
+				body: "봇 루트입니다.",
+			});
+			initial.inbox.contextRecord(tx, {
+				messageId: unknownMessageId,
+				originKey: parentKey,
+				authorId: "U-legacy",
+				authorName: "Alice",
+				body: "한국어 레거시 루트입니다.",
+			});
+		});
+		initial.close();
+		const legacy = new Database(path);
+		try {
+			legacy.exec(`
+				ALTER TABLE conversation_context DROP COLUMN author_is_bot;
+				DELETE FROM schema_migrations WHERE version >= 68;
+			`);
+		} finally {
+			legacy.close();
+		}
+		const upgraded = await Store.open(path);
+		try {
+			expect(upgraded.schemaVersion).toBe(68);
+			expect(upgraded.inbox.contextRowByMessage(parentKey, humanMessageId)?.author_is_bot).toBe(0);
+			expect(upgraded.inbox.contextRowByMessage(parentKey, botMessageId)?.author_is_bot).toBe(1);
+			expect(upgraded.inbox.contextRowByMessage(parentKey, unknownMessageId)?.author_is_bot).toBeNull();
+			const legacyHumanThread: OriginRef = {
+				platform: "slack",
+				kind: "thread",
+				conversationId: unknownMessageId,
+				parentId: "C-legacy",
+			};
+			expect(upgraded.inbox.latestHumanBody(originKey(legacyHumanThread))).toBe("한국어 레거시 루트입니다.");
+			const legacyBotThread: OriginRef = {
+				platform: "slack",
+				kind: "thread",
+				conversationId: botMessageId,
+				parentId: "C-legacy",
+			};
+			expect(upgraded.inbox.latestHumanBody(originKey(legacyBotThread))).toBeUndefined();
+		} finally {
+			upgraded.close();
 		}
 	} finally {
 		await rm(directory, { recursive: true, force: true });

@@ -1985,8 +1985,10 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 	}
 	if (current < 68) {
 		// Context rows carry explicit human/bot provenance so a context-only thread
-		// root authored by another bot cannot set the conversation locale. Legacy rows
-		// remain NULL and are not treated as affirmative human evidence.
+		// root authored by another bot cannot set the conversation locale. Backfill
+		// only trustworthy provenance from matching platform inbound rows; legacy
+		// rows without a classified inbound row stay NULL and are handled by the
+		// legacy human-compatible policy after the author identity checks.
 		host.withTransaction(() => {
 			const hasContext = Boolean(
 				host.database
@@ -1997,6 +1999,34 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 				const columns = host.database.statement<{ name: string }>("PRAGMA table_info(conversation_context)").all();
 				if (!columns.some(({ name }) => name === "author_is_bot"))
 					host.database.execute("ALTER TABLE conversation_context ADD COLUMN author_is_bot INTEGER");
+				const hasInbound = Boolean(
+					host.database
+						.statement("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'inbound_messages'")
+						.get(),
+				);
+				if (hasInbound)
+					host.database.execute(`
+						UPDATE conversation_context
+						SET author_is_bot = CASE
+							WHEN EXISTS (
+								SELECT 1 FROM inbound_messages i
+								WHERE i.message_id = conversation_context.message_id
+									AND i.origin_key = conversation_context.origin_key
+									AND i.source = 'platform'
+									AND json_extract(i.engagement_json, '$.handoff') IS NULL
+									AND json_extract(i.engagement_json, '$.authorIsBot') = 1
+							) THEN 1
+							ELSE 0
+						END
+						WHERE author_is_bot IS NULL
+							AND EXISTS (
+								SELECT 1 FROM inbound_messages i
+								WHERE i.message_id = conversation_context.message_id
+									AND i.origin_key = conversation_context.origin_key
+									AND i.source = 'platform'
+									AND json_extract(i.engagement_json, '$.handoff') IS NULL
+							)
+					`);
 			}
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")

@@ -97,9 +97,9 @@ export const EN_CATALOG: MessageCatalog = {
 		"Handoff to {target} failed: {reason}. Nothing was sent there; the work stays in this conversation.",
 	"handoff.reason.language_mismatch": "the handoff note did not match the destination conversation language",
 	"reply.withheld.language":
-		"[Language guard] A reply was withheld because it was not written in the conversation language (Korean). Please ask again if you still need it.",
+		"[Language guard] A reply was withheld because it was not written in the conversation language. Please ask again if you still need it.",
 	"post.withheld.language":
-		"[Language guard] A post to another conversation was withheld because it was not written in the destination conversation's language (Korean). Please ask again if you still need it.",
+		"[Language guard] A post to another conversation was withheld because it was not written in the destination conversation's language. Please ask again if you still need it.",
 };
 
 /** Korean message catalog. */

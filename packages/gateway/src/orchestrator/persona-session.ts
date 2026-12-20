@@ -1404,9 +1404,12 @@ export interface PersonaTurnLifecycle {
 	 * A language-guard rewrite requeued this trigger under a fresh opRef. Turn-end
 	 * obligations held for the aborted attempt (held cross-room POSTs, handoffs,
 	 * files, native media and refused local output) belong to the retrying lifecycle
-	 * and must be carried to `nextOpRef`.
+	 * and must be carried to `nextOpRef`. Returns an optional cleanup that runs
+	 * only after the requeue transaction commits.
 	 */
-	onRewriteRequeue?(input: PersonaTurnIdentity & { readonly nextOpRef: string; readonly rejectedReply?: string }): void;
+	onRewriteRequeue?(
+		input: PersonaTurnIdentity & { readonly nextOpRef: string; readonly rejectedReply?: string },
+	): void | (() => void);
 	/**
 	 * The turn was dropped WITHOUT a terminal: its send provably never landed
 	 * (or its session is provably dead) and the trigger went back to plain
@@ -7754,6 +7757,7 @@ class OriginActor {
 				);
 			}
 			let requeued = false;
+			let afterRewriteCommit: (() => void) | undefined;
 			try {
 				this.#manager.database.transaction((tx) => {
 					this.#manager.database.core.metaSet(retryKey, String(attempts + 1));
@@ -7766,7 +7770,12 @@ class OriginActor {
 						bound.turn.triggerMessageId,
 						attempt,
 					);
-					bound.lifecycle.onRewriteRequeue?.({ ...bound, nextOpRef, rejectedReply: text });
+					const cleanup = bound.lifecycle.onRewriteRequeue?.({
+						...bound,
+						nextOpRef,
+						rejectedReply: text,
+					});
+					afterRewriteCommit = typeof cleanup === "function" ? cleanup : undefined;
 				});
 				requeued = true;
 			} catch (error) {
@@ -7776,6 +7785,7 @@ class OriginActor {
 				);
 			}
 			if (requeued) {
+				afterRewriteCommit?.();
 				this.#current = undefined;
 				this.#state = "idle";
 				await this.#notifyReleased(bound);

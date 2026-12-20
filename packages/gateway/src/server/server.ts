@@ -6215,6 +6215,7 @@ async function createInboundTurnLifecycle(
 		onRetired: endProgress,
 		onRewriteRequeue: ({ nextOpRef, rejectedReply }) => {
 			const rejected = rejectedReply === undefined ? undefined : extractRoutingSegments(rejectedReply);
+			const rejectedPosts = new Map<string, HeldPostRecord>();
 			for (const postText of rejected?.posts ?? []) {
 				const match = postText.match(POST_TOKEN);
 				if (!match) continue;
@@ -6223,19 +6224,19 @@ async function createInboundTurnLifecycle(
 				const resolved = resolvePostTarget(match[1] ?? "", origin, runtime.config);
 				if (!resolved.ok) continue;
 				const entryKey = `${resolved.key}\n${body}`;
-				if (!heldPosts.has(entryKey))
-					heldPosts.set(entryKey, { body, post: { origin: resolved.target, key: resolved.key } });
+				if (!rejectedPosts.has(entryKey))
+					rejectedPosts.set(entryKey, { body, post: { origin: resolved.target, key: resolved.key } });
 			}
 			const targetPostsMetaKey = `held-posts:${nextOpRef}`;
 			const targetPosts = readHeldPosts(targetPostsMetaKey);
 			const sourcePosts = readHeldPosts(heldPostsMetaKey);
 			for (const [entryKey, value] of heldPosts) if (!sourcePosts.has(entryKey)) sourcePosts.set(entryKey, value);
+			for (const [entryKey, value] of rejectedPosts) if (!sourcePosts.has(entryKey)) sourcePosts.set(entryKey, value);
 			if (sourcePosts.size > 0) {
 				for (const [entryKey, value] of sourcePosts) if (!targetPosts.has(entryKey)) targetPosts.set(entryKey, value);
 				options.database.core.metaSet(targetPostsMetaKey, JSON.stringify([...targetPosts.values()]));
 			}
 			options.database.core.metaDelete(heldPostsMetaKey);
-			heldPosts.clear();
 
 			const targetFilesMetaKey = `held-files:${nextOpRef}`;
 			const sourceFiles = new Set<string>(readMetaList(heldFilesMetaKey));
@@ -6246,7 +6247,6 @@ async function createInboundTurnLifecycle(
 				writeMetaList(targetFilesMetaKey, targetFiles);
 			}
 			writeMetaList(heldFilesMetaKey, []);
-			heldFiles.clear();
 
 			const targetMediaMetaKey = `held-media:${nextOpRef}`;
 			const sourceMedia = new Set<string>(readMetaList(heldMediaMetaKey));
@@ -6257,7 +6257,6 @@ async function createInboundTurnLifecycle(
 				writeMetaList(targetMediaMetaKey, targetMedia);
 			}
 			writeMetaList(heldMediaMetaKey, []);
-			heldNativeMedia.clear();
 
 			const targetLocalMetaKey = `held-local:${nextOpRef}`;
 			const sourceLocal = readHeldLocal(heldLocalMetaKey);
@@ -6269,7 +6268,6 @@ async function createInboundTurnLifecycle(
 					options.database.core.metaSet(targetLocalMetaKey, JSON.stringify([...targetLocal.values()]));
 			}
 			options.database.core.metaDelete(heldLocalMetaKey);
-			heldLocal.clear();
 
 			const targetHandoffsMetaKey = `held-handoffs:${nextOpRef}`;
 			const targetHandoffs = readHeldHandoffs(targetHandoffsMetaKey);
@@ -6279,7 +6277,17 @@ async function createInboundTurnLifecycle(
 				options.database.core.metaSet(targetHandoffsMetaKey, JSON.stringify(targetHandoffs));
 			else options.database.core.metaDelete(targetHandoffsMetaKey);
 			options.database.core.metaDelete(heldHandoffsMetaKey);
-			heldHandoffs.length = 0;
+
+			// The lifecycle's in-memory mirrors stay intact until the transfer
+			// transaction commits, so a rollback cannot orphan held output still
+			// awaiting terminal delivery.
+			return () => {
+				heldPosts.clear();
+				heldFiles.clear();
+				heldNativeMedia.clear();
+				heldLocal.clear();
+				heldHandoffs.length = 0;
+			};
 		},
 		onReleased: endProgress,
 		onStall: ({ elapsedMs }) =>
