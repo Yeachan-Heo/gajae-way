@@ -170,7 +170,7 @@ For a continuous monitor, use the [shared coverage contract and read-only script
 gajaeway monitors test <monitor-id> --type audit.complete --payload '{"source":"manual","coverage":{"from":"2026-12-01T01:00:00.000Z","to":"2026-12-01T02:00:00.000Z"}}' --wait=60
 ```
 
-Inspect `coverage` for pending obligations and remaining gaps. Admission is not successful completion; unrelated successful polls and `[SILENT]` alone do not close gaps. Disable intake before removal, and resolve outstanding obligations through verified bounded completion or evidence-backed operator resolution, not blind replay.
+Inspect `coverage` for pending obligations and remaining gaps. Admission is not successful completion; unrelated successful polls and `[SILENT]` alone do not close gaps. A routine `[SILENT]` or blank success waives only its own pending interval without creating a gap or blocking removal, including after upgrade; materialized gaps remain until resolved with evidence. Disable intake before removal, and resolve outstanding obligations through verified bounded completion or evidence-backed operator resolution, not blind replay.
 
 ## Memory
 

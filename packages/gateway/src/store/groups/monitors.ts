@@ -259,12 +259,10 @@ export class MonitorsGroup {
 			}
 			if (event.stage !== "delivered" && event.stage !== "authored_no_delivery") return true;
 			if (event.stage === "authored_no_delivery") {
-				// Both silence and a completed poll without a delivery target settle here.
+				// Silence and a completed poll without a delivery target are routine
+				// success, not failure, but they are not coverage evidence either.
 				const note = this.authoredOutput(entry.eventId);
-				if (!note?.trim() || isSilentOutput(note)) {
-					this.#openCoverageGap(state, entry, "unverified_output");
-					return false;
-				}
+				if (!note?.trim() || isSilentOutput(note)) return false;
 			}
 			applyCoverage(state, {
 				...entry.interval,
