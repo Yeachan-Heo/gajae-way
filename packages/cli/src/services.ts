@@ -125,7 +125,7 @@ export function adapterConfigPath(home: string, specId: string): string | undefi
 	return join(home, `adapter-${specId.slice("adapter-".length)}.json`);
 }
 
-function homeForEnvironment(env: NodeJS.ProcessEnv): string {
+export function homeForEnvironment(env: NodeJS.ProcessEnv): string {
 	return env.GAJAEWAY_HOME || join(env.HOME || homedir(), ".gajaeway");
 }
 

@@ -2,6 +2,7 @@
 
 import { isAbsolute, join, resolve } from "node:path";
 
+import { acquireLease, LeaseHeldError } from "@gajae-gateway/home";
 import type {
 	MonitorEventOperatorResult,
 	MonitorEventRecord,
@@ -77,6 +78,7 @@ import {
 	runRestartStack,
 } from "./restart-stack";
 import {
+	homeForEnvironment,
 	type InstallServicesOptions,
 	installPinnedGjcForServices,
 	installServices,
@@ -159,8 +161,8 @@ function successorRefusalMessage(error: unknown): string | undefined {
 	return undefined;
 }
 
-export function socketPath(home = process.env.GAJAEWAY_HOME): string {
-	return `${home ?? `${process.env.HOME ?? "~"}/.gajaeway`}/gateway.sock`;
+export function socketPath(home = homeForEnvironment(process.env)): string {
+	return join(home, "gateway.sock");
 }
 
 /**
@@ -205,10 +207,6 @@ export function parseArgs(args: string[]): { command?: string; rest: string[]; s
 		else rest.push(args[i]);
 	}
 	return { command: rest[0], rest: rest.slice(1), socket };
-}
-
-function gatewayHome(): string {
-	return process.env.GAJAEWAY_HOME ?? `${process.env.HOME ?? "~"}/.gajaeway`;
 }
 
 const STATUS_USAGE = "usage: gajaeway status [--ready]";
@@ -1049,7 +1047,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 				// A live gateway lease without a listening socket is booting/stopping, not wedged.
 				// The fallback returns a degraded `starting` status with exit 0 instead of
 				// hanging until an external liveness timeout restarts the gateway (#998).
-				const status = await readGatewayStatus(parsed.socket, gatewayHome());
+				const status = await readGatewayStatus(parsed.socket, homeForEnvironment(process.env));
 				console.log(JSON.stringify(status));
 				// `--ready` is the readiness gate for service managers/Compose: the
 				// starting/stopping fallback stays available to status callers, but only a
@@ -1060,7 +1058,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 			}
 			case "healthcheck": {
 				const healthcheck = parseHealthcheckArgs(parsed.rest);
-				const home = gatewayHome();
+				const home = homeForEnvironment(process.env);
 				const managedSocket = await effectiveGatewaySocketPath(home);
 				const explicitSocketOverride = process.env.GAJAEWAY_SOCKET_PATH !== undefined || args.includes("--socket");
 				let targetSocket: string;
@@ -1220,7 +1218,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 					// It also runs detached: restarting the gateway kills a persona turn that
 					// invoked it, which must not end the sequence half-applied (issue #54).
 					const usage = "usage: gajaeway ops restart-stack [--status]|--recover --confirm-service-manager-settled";
-					const home = gatewayHome();
+					const home = homeForEnvironment(process.env);
 					const flag = parsed.rest[1];
 					if (flag === "--run" && parsed.rest.length === 3 && parsed.rest[2]) {
 						// Resolve the gjc version to pin after broker restart: the explicit
@@ -2094,28 +2092,46 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 			}
 			case "services": {
 				const service = parseServicesArgs(parsed.rest);
-				const home = gatewayHome();
-				const engineConfig = await readServiceEngineConfig(home);
-				if (engineConfig.engine === "agy") {
-					console.log("configured engine is agy; skipping pinned gjc install");
-				} else {
-					const gjcVersion = await installPinnedGjcForServices({
-						home,
-						manifestPath: servicePinManifest(service.binDir),
-						...(options.services?.gjcInstallRunner === undefined ? {} : { runner: options.services.gjcInstallRunner }),
-					});
-					console.log(`installed pinned gjc ${gjcVersion}`);
-				}
-				const written = await installServices({
-					binDir: service.binDir,
-					...(service.launchAgentsDir === undefined ? {} : { launchAgentsDir: service.launchAgentsDir }),
-					...(service.unitDir === undefined ? {} : { unitDir: service.unitDir }),
-					...(service.platform === undefined ? {} : { platform: service.platform }),
-					env: process.env,
-					...options.services,
+				const home = homeForEnvironment(process.env);
+				await using _services = await acquireLease(home, "services");
+				// Check before touching the worker's lease: even brief contention aborts it.
+				const restart = await readRestartReceipt(home);
+				if (restart?.state === "queued")
+					throw new Error(`services ${service.action} refused while restart-stack ${restart.id} is queued`);
+				const lease = await acquireLease(home, "update").catch((error: unknown) => {
+					if (error instanceof LeaseHeldError)
+						throw new Error(`services ${service.action} refused while the update lease is held: ${error.message}`, {
+							cause: error,
+						});
+					throw error;
 				});
-				console.log(`services ${service.action}: wrote ${written.length} service definitions`);
-				for (const definition of written) console.log(definition);
+				try {
+					const engineConfig = await readServiceEngineConfig(home);
+					if (engineConfig.engine === "agy") {
+						console.log("configured engine is agy; skipping pinned gjc install");
+					} else {
+						const gjcVersion = await installPinnedGjcForServices({
+							home,
+							manifestPath: servicePinManifest(service.binDir),
+							...(options.services?.gjcInstallRunner === undefined
+								? {}
+								: { runner: options.services.gjcInstallRunner }),
+						});
+						console.log(`installed pinned gjc ${gjcVersion}`);
+					}
+					const written = await installServices({
+						binDir: service.binDir,
+						...(service.launchAgentsDir === undefined ? {} : { launchAgentsDir: service.launchAgentsDir }),
+						...(service.unitDir === undefined ? {} : { unitDir: service.unitDir }),
+						...(service.platform === undefined ? {} : { platform: service.platform }),
+						env: process.env,
+						...options.services,
+					});
+					console.log(`services ${service.action}: wrote ${written.length} service definitions`);
+					for (const definition of written) console.log(definition);
+				} finally {
+					await lease.release();
+				}
 				break;
 			}
 			case "migrate":
@@ -2125,7 +2141,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 				const update = parseUpdateArgs(parsed.rest);
 				const result = await runUpdate({
 					args: update,
-					home: gatewayHome(),
+					home: homeForEnvironment(process.env),
 					gatewaySocketPath: parsed.socket,
 					...(options.update === undefined ? {} : { deps: options.update }),
 				});
@@ -2134,7 +2150,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 			}
 			case "setup": {
 				// Socket-free: setup runs before any gateway exists.
-				await runSetup(parsed.rest, { home: gatewayHome(), ...options.setup });
+				await runSetup(parsed.rest, { home: homeForEnvironment(process.env), ...options.setup });
 				break;
 			}
 			default:

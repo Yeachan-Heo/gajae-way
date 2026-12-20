@@ -358,6 +358,7 @@ test("inbound reactions ignore our own bot and describe human adds and removes i
 			mentioned: false,
 			group: true,
 			authorId: "user-1",
+			authorIsBot: false,
 			authorName: "Eunji",
 			authorHandle: "eunji",
 			channelLabel: "#general",
@@ -372,6 +373,14 @@ test("inbound reactions ignore our own bot and describe human adds and removes i
 	});
 	expect(describeInboundReaction(inboundReaction("👍"), { id: "bot-1" }, bot, "add")).toBeUndefined();
 	expect(describeInboundReaction(inboundReaction("👍"), { id: "bot-1" }, bot, "remove")).toBeUndefined();
+	// Another bot's reaction is described but marked authorIsBot so the gateway excludes it.
+	const otherBot = describeInboundReaction(inboundReaction("👍"), { id: "bot-2", bot: true }, bot, "add");
+	expect(otherBot?.engagement.authorIsBot).toBe(true);
+	expect(describeInboundReaction(inboundReaction("👍"), human, bot, "add")?.engagement.authorIsBot).toBe(false);
+	// A partial reactor must be hydrated by the adapter before classification.
+	expect(
+		describeInboundReaction(inboundReaction("👍"), { id: "partial-1", bot: null, partial: true }, bot, "remove"),
+	).toBeUndefined();
 });
 
 test("inbound reactions report a custom emoji as custom:name and drop unplaceable ones", () => {
@@ -397,7 +406,7 @@ test("a DM reaction is not a group engagement and keeps the reactor as peer", ()
 		"add",
 	);
 	expect(described?.origin).toEqual({ platform: "discord", kind: "dm", conversationId: "dm-1", peerId: "user-1" });
-	expect(described?.engagement).toEqual({ mentioned: false, group: false, authorId: "user-1" });
+	expect(described?.engagement).toEqual({ mentioned: false, group: false, authorId: "user-1", authorIsBot: false });
 });
 
 test("a custom emoji (empty unicode) from the protocol reacts with name:id when guild has it", async () => {

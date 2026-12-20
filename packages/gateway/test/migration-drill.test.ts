@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { createLaneJobRecord, LANE_JOB_SCHEMA_VERSION, parseLaneJobRecord } from "@gajae-gateway/subsession";
 import { MonitorRegistry } from "../src/monitors/registry";
 import { LATEST_SCHEMA_VERSION, Store } from "../src/store";
+import { HISTORY_RETENTION_MS } from "../src/store/groups/inbox";
 
 test("coverage storage fences schema-45 binaries on fresh databases and upgrades", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-coverage-schema-"));
@@ -884,8 +885,8 @@ test("migration 63 promotes schema-62 legacy reports with validated owners and f
 
 		const migrated = await Store.open(path);
 		try {
-			expect(migrated.schemaVersion).toBe(64);
-			expect(LATEST_SCHEMA_VERSION).toBe(64);
+			expect(migrated.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+			expect(LATEST_SCHEMA_VERSION).toBe(65);
 			const persistedJson = migrated.work.laneJobJson(jobId);
 			if (persistedJson === undefined) throw new Error("migrated job missing");
 			const persisted = parseLaneJobRecord(persistedJson);
@@ -909,7 +910,7 @@ test("migration 63 promotes schema-62 legacy reports with validated owners and f
 		}
 		const reopened = await Store.open(path);
 		try {
-			expect(reopened.schemaVersion).toBe(64);
+			expect(reopened.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
 			const reopenedJson = reopened.work.laneJobJson(jobId);
 			if (reopenedJson === undefined) throw new Error("reopened job missing");
 			expect(parseLaneJobRecord(reopenedJson).retainedReports).toHaveLength(3);
@@ -918,7 +919,9 @@ test("migration 63 promotes schema-62 legacy reports with validated owners and f
 		}
 		const persisted = new Database(path, { readonly: true });
 		try {
-			expect(persisted.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 64 });
+			expect(persisted.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
+				version: LATEST_SCHEMA_VERSION,
+			});
 		} finally {
 			persisted.close();
 		}
@@ -988,7 +991,7 @@ test("migrations 46, 47, 56, 61, 62, 63, and 64 are idempotent when a partially 
 		const versions = new Database(path, { readonly: true });
 		const recorded = versions
 			.query<{ version: number }, []>(
-				"SELECT version FROM schema_migrations WHERE version IN (46, 47, 55, 56, 57, 61, 62, 63, 64) ORDER BY version",
+				"SELECT version FROM schema_migrations WHERE version IN (46, 47, 55, 56, 57, 61, 62, 63, 64, 65) ORDER BY version",
 			)
 			.all();
 		versions.close();
@@ -1002,6 +1005,7 @@ test("migrations 46, 47, 56, 61, 62, 63, and 64 are idempotent when a partially 
 			{ version: 62 },
 			{ version: 63 },
 			{ version: 64 },
+			{ version: 65 },
 		]);
 	} finally {
 		await rm(directory, { recursive: true, force: true });
@@ -1099,7 +1103,7 @@ test("a dev-56 database upgrades to schema 64 with retry budget generation colum
 		}
 		const upgraded = await Store.open(path);
 		expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
-		expect(LATEST_SCHEMA_VERSION).toBe(64);
+		expect(LATEST_SCHEMA_VERSION).toBe(65);
 		upgraded.close();
 		const after = new Database(path, { readonly: true });
 		try {
@@ -1113,7 +1117,7 @@ test("a dev-56 database upgrades to schema 64 with retry budget generation colum
 			).toBeTruthy();
 			expect(
 				after.query("SELECT version FROM schema_migrations WHERE version >= 56 ORDER BY version").values(),
-			).toEqual([[56], [57], [59], [60], [61], [62], [63], [64]]);
+			).toEqual([[56], [57], [59], [60], [61], [62], [63], [64], [65]]);
 		} finally {
 			after.close();
 		}
@@ -1160,7 +1164,7 @@ test("a schema-62 database applies retry budget generation columns and legacy sh
 		const upgraded = await Store.open(path);
 		try {
 			expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
-			expect(LATEST_SCHEMA_VERSION).toBe(64);
+			expect(LATEST_SCHEMA_VERSION).toBe(65);
 			// The new monitor queries reference retry_budget_generation and must work
 			// immediately after a schema-62 upgrade.
 			expect(upgraded.monitors.eventGet(eventId)).toBeDefined();
@@ -1180,7 +1184,7 @@ test("a schema-62 database applies retry budget generation columns and legacy sh
 			).toEqual({ retry_budget_generation: 0 });
 			expect(
 				after.query("SELECT version FROM schema_migrations WHERE version >= 62 ORDER BY version").values(),
-			).toEqual([[62], [63], [64]]);
+			).toEqual([[62], [63], [64], [65]]);
 		} finally {
 			after.close();
 		}
@@ -1256,9 +1260,40 @@ test("a schema-63 database keeps a base-shaped shutdown duplicate consumed and u
 			expect(generations.map((row) => row.retry_budget_generation)).toEqual([null, 0]);
 			expect(
 				after.query("SELECT version FROM schema_migrations WHERE version >= 63 ORDER BY version").values(),
-			).toEqual([[63], [64]]);
+			).toEqual([[63], [64], [65]]);
 		} finally {
 			after.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("an existing schema-64 database records a fresh migration-65 /monitor cutover timestamp", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-schema64-monitor-cutover-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const initial = await Store.open(path);
+		initial.close();
+		const legacyAppliedAt = "2020-01-01T00:00:00.000Z";
+		const raw = new Database(path);
+		try {
+			raw.exec("DELETE FROM schema_migrations WHERE version >= 65");
+			raw.query("UPDATE schema_migrations SET applied_at = ? WHERE version = 64").run(legacyAppliedAt);
+		} finally {
+			raw.close();
+		}
+		const upgraded = await Store.open(path);
+		try {
+			expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+			const appliedAt = upgraded.core.schemaMigrationAppliedAt(65);
+			expect(appliedAt).toBeDefined();
+			expect(Date.parse(appliedAt as string)).toBeGreaterThan(Date.parse(legacyAppliedAt));
+			expect(upgraded.inbox.slackMonitorCommandLegacyCutoffMs()).toBe(
+				Date.parse(appliedAt as string) - HISTORY_RETENTION_MS,
+			);
+		} finally {
+			upgraded.close();
 		}
 	} finally {
 		await rm(directory, { recursive: true, force: true });

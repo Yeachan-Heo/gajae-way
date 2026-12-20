@@ -4,6 +4,7 @@ import { join } from "node:path";
 export type LeaseName =
 	| "gateway"
 	| "broker"
+	| "services"
 	| "update"
 	| "memory"
 	| "adapter-discord"
@@ -13,6 +14,7 @@ export type LeaseName =
 export const LEASE_NAMES: readonly LeaseName[] = [
 	"gateway",
 	"broker",
+	"services",
 	"update",
 	"memory",
 	"adapter-discord",
