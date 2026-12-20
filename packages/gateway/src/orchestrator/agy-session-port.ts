@@ -1222,8 +1222,7 @@ export class AgySessionPort implements SessionPort {
 				timeoutMs: 120_000,
 				priority: "background",
 			});
-			if (result.exitCode === 0) return { status: "succeeded", answered: true };
-			return { status: "failed", code: `exit_${result.exitCode}`, answered: true };
+			if (result.exitCode !== 0) return { status: "failed", code: `exit_${result.exitCode}`, answered: true };
 		} catch (error) {
 			return {
 				status: "failed",
@@ -1231,6 +1230,8 @@ export class AgySessionPort implements SessionPort {
 				outcomeUnknown: true,
 			};
 		}
+		this.#invalidateContextUsage(input.sessionId);
+		return { status: "succeeded", answered: true };
 	}
 
 	checkStalls(now = this.#now()): void {
@@ -1611,6 +1612,31 @@ export class AgySessionPort implements SessionPort {
 	#readPersistedOp(sessionId: string, opRef: string): PersistedAgyOperation | undefined {
 		const raw = this.#database.core.metaGet(agyOperationMetaKey(sessionId, opRef));
 		return raw === undefined ? undefined : parsePersistedAgyOperation(raw);
+	}
+
+	/**
+	 * Drops context samples recorded before a successful compaction. AGY reports
+	 * usage only on turn results, so a pre-compaction measurement would otherwise
+	 * stay cached in operation history and keep tripping the pre-send compaction
+	 * threshold after the session was already compacted.
+	 */
+	#invalidateContextUsage(sessionId: string): void {
+		const history = this.#sessionOperations.get(sessionId);
+		if (history) {
+			for (const record of history) delete record.contextUsage;
+		}
+		const prefix = `agy_op:${sessionId}:`;
+		for (const key of this.#database.core.metaKeysInRange(prefix, `${prefix}\uffff`)) {
+			const identity = persistedOperationIdentity(key);
+			if (!identity || identity.sessionId !== sessionId) continue;
+			const raw = this.#database.core.metaGet(key);
+			if (raw === undefined) continue;
+			const operation = parsePersistedAgyOperation(raw);
+			if (!operation || operation.contextUsage === undefined) continue;
+			const rest: Record<string, unknown> = { ...operation };
+			delete rest.contextUsage;
+			this.#database.core.metaSet(key, JSON.stringify(rest));
+		}
 	}
 
 	#persistedOperationsForSession(sessionId: string): PersistedAgyOperation[] {

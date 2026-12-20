@@ -34,6 +34,8 @@ function makeFakeAgySpawn(
 		readonly reply: string;
 		readonly error?: string;
 		readonly withTool?: boolean;
+		/** Omitted `null` leaves the result without a usage field. */
+		readonly totalTokens?: number | null;
 	},
 	lifecycle?: { readonly onEnd?: () => void },
 ): SpawnFn {
@@ -144,7 +146,9 @@ function makeFakeAgySpawn(
 						response: outcome.reply,
 						duration_seconds: 0.1,
 						num_turns: 1,
-						usage: { input_tokens: 100, output_tokens: 10, total_tokens: 110 },
+						...(outcome.totalTokens === null
+							? {}
+							: { usage: { input_tokens: 100, output_tokens: 10, total_tokens: outcome.totalTokens ?? 110 } }),
 					},
 				});
 			}
@@ -2456,6 +2460,174 @@ describe("AgySessionPort", () => {
 			);
 		} finally {
 			store.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("successful compaction invalidates pre-compaction context usage in memory", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-compact-context-memory-"));
+		const workspace = join(home, "workspace");
+		const invocations: FakeTurnInvocation[] = [];
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+			spawn: makeFakeAgySpawn(invocations, (prompt, _cmd, convId) =>
+				prompt.includes("after")
+					? { reply: `after:${convId}`, totalTokens: null }
+					: { reply: `before:${convId}`, totalTokens: 250_000 },
+			),
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store = await Store.open(join(home, "gateway.db"), { authority });
+		try {
+			const port = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+			});
+			const binding = await port.bind({ originKey: "slack/dm/COMPACT-CONTEXT", epoch: 1, repo: workspace });
+			const tail = await port.attachTail({
+				sessionId: binding.sessionId,
+				brokerGeneration: 1,
+				repo: workspace,
+			});
+			const usage = () => port.contextUsage({ sessionId: binding.sessionId, repo: workspace, relay: tail });
+
+			const first = await port.request({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "before compaction",
+				opRef: "gw-compact-context-1",
+				sampleContext: true,
+				pollMs: 1,
+				maxWaitMs: 5_000,
+			});
+			expect(first.assistant.text).toContain("before:agy-conv-1");
+			expect(first.contextUsage).toEqual({ percent: 0, tokens: 250_000 });
+			expect(await usage()).toEqual({ percent: 0, tokens: 250_000 });
+
+			const compacted = await port.runCompaction({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				originKey: "slack/dm/COMPACT-CONTEXT",
+			});
+			expect(compacted.status).toBe("succeeded");
+			expect(await usage()).toBeUndefined();
+
+			const second = await port.request({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "after compaction",
+				opRef: "gw-compact-context-2",
+				sampleContext: true,
+				pollMs: 1,
+				maxWaitMs: 5_000,
+			});
+			expect(second.assistant.text).toContain("after:agy-conv-1");
+			expect(second.contextUsage).toBeUndefined();
+			expect(await usage()).toBeUndefined();
+		} finally {
+			store.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("successful compaction invalidates pre-compaction context usage in persisted history", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-compact-context-persisted-"));
+		const workspace = join(home, "workspace");
+		const dbPath = join(home, "gateway.db");
+		const invocations: FakeTurnInvocation[] = [];
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+			spawn: makeFakeAgySpawn(invocations, (prompt, _cmd, convId) =>
+				prompt.includes("after")
+					? { reply: `after:${convId}`, totalTokens: null }
+					: { reply: `before:${convId}`, totalTokens: 250_000 },
+			),
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store1 = await Store.open(dbPath, { authority });
+		let store1Closed = false;
+		let store2: Store | undefined;
+		try {
+			const port1 = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store1,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+			});
+			const binding = await port1.bind({ originKey: "slack/dm/COMPACT-CONTEXT-PERSISTED", epoch: 1, repo: workspace });
+			const first = await port1.request({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "before compaction",
+				opRef: "gw-compact-persist-1",
+				sampleContext: true,
+				pollMs: 1,
+				maxWaitMs: 5_000,
+			});
+			expect(first.assistant.text).toContain("before:agy-conv-1");
+			expect(first.contextUsage).toEqual({ percent: 0, tokens: 250_000 });
+			store1.close();
+			store1Closed = true;
+
+			store2 = await Store.open(dbPath, { authority });
+			const port2 = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store2,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+			});
+			const rebound = await port2.bind({ originKey: "slack/dm/COMPACT-CONTEXT-PERSISTED", epoch: 1, repo: workspace });
+			expect(rebound.sessionId).toBe(binding.sessionId);
+			const tail = await port2.attachTail({
+				sessionId: binding.sessionId,
+				brokerGeneration: 1,
+				repo: workspace,
+			});
+			const usage = () => port2.contextUsage({ sessionId: binding.sessionId, repo: workspace, relay: tail });
+
+			// Fresh port: the pre-compaction sample is read from persisted operation history.
+			expect(await usage()).toEqual({ percent: 0, tokens: 250_000 });
+			const compacted = await port2.runCompaction({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				originKey: "slack/dm/COMPACT-CONTEXT-PERSISTED",
+			});
+			expect(compacted.status).toBe("succeeded");
+			expect(invocations.at(-1)?.cmd.slice(1)).toEqual(["conversations", "compact", "agy-conv-1"]);
+			expect(await usage()).toBeUndefined();
+			const persisted = store2.core.metaGet(`agy_op:${binding.sessionId}:gw-compact-persist-1`);
+			expect(persisted).toBeDefined();
+			expect(JSON.parse(persisted ?? "{}")).not.toHaveProperty("contextUsage");
+
+			const second = await port2.request({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "after compaction",
+				opRef: "gw-compact-persist-2",
+				sampleContext: true,
+				pollMs: 1,
+				maxWaitMs: 5_000,
+			});
+			expect(second.assistant.text).toContain("after:agy-conv-1");
+			expect(second.contextUsage).toBeUndefined();
+			expect(await usage()).toBeUndefined();
+		} finally {
+			if (!store1Closed) store1.close();
+			store2?.close();
 			await rm(home, { recursive: true, force: true });
 		}
 	});
