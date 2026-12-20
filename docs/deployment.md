@@ -64,9 +64,9 @@ On macOS, `bun run build` finishes with `scripts/sign-dist.sh`, which re-signs e
 
 Each adapter binary runs in the foreground. Discord and Slack `--help` and `--version` return without connecting. Every adapter acquires its own non-blocking home lease (`adapter-discord`, `adapter-slack`, or `adapter-telegram`) and refuses a second owner for the same `$GAJAEWAY_HOME`; no PID file decides ownership.
 
-The release gateway does not use an arbitrary executable found on `PATH`. It reads the exact GJC version from the package manifest beside the installed binaries; only a source run under Bun falls back to the build-time checkout's manifest, and a compiled release whose adjacent manifest is missing, unreadable, malformed, or pin-less refuses to boot instead of enforcing another manifest's pin. The current pin is `0.23.0`. When installing a release or running `gajaeway update --force`, the updater installs that version under `$GAJAEWAY_HOME/gjc/<version>/bin/gjc`, verifies its reported version, and atomically flips `$GAJAEWAY_HOME/gjc/current` to it. The previous version is retained for rollback. The binaries need no source checkout or Bun to run; installing/updating the pinned GJC package uses Bun on the update host.
+The release gateway does not use an arbitrary executable found on `PATH`. It reads the exact GJC version from the package manifest beside the installed binaries; only a source run under Bun falls back to the build-time checkout's manifest, and a compiled release whose adjacent manifest is missing, unreadable, malformed, or pin-less refuses to boot instead of enforcing another manifest's pin. The current pin is `0.23.3`. When installing a release or running `gajaeway update --force`, the updater installs that version under `$GAJAEWAY_HOME/gjc/<version>/bin/gjc`, verifies its reported version, and atomically flips `$GAJAEWAY_HOME/gjc/current` to it. The previous version is retained for rollback. The binaries need no source checkout or Bun to run; installing/updating the pinned GJC package uses Bun on the update host.
 
-The gateway's error contract is verified through GJC 0.23.x. Client preflight admits the package pin or newer, but this is not production runtime selection: the broker host requires exact equality with the package pin before spawning. A newer unverified minor raises `gjc_unverified_version`. Updating a host-global `gjc` does not upgrade the private runtime or an already-running broker. GJC 0.22.0 keeps a supervised foreground broker alive when idle; only detached autostart brokers reap themselves when abandoned. The gateway continues to use the public foreground command and owns shutdown through its service manager. The 0.23.0 pin includes upstream session/broker performance and idle-host release changes; isolated contract checks establish compatibility, not a measured improvement to production broker latency.
+The gateway's error contract is verified through GJC 0.23.x. Client preflight admits the package pin or newer, but this is not production runtime selection: the broker host requires exact equality with the package pin before spawning. A newer unverified minor raises `gjc_unverified_version`. Updating a host-global `gjc` does not upgrade the private runtime or an already-running broker. GJC 0.22.0 keeps a supervised foreground broker alive when idle; only detached autostart brokers reap themselves when abandoned. The gateway continues to use the public foreground command and owns shutdown through its service manager. The 0.23.3 pin includes upstream session/broker performance and idle-host release changes; isolated contract checks establish compatibility, not a measured improvement to production broker latency.
 
 GJC lifecycle hosts can detach into their own process groups (also in 0.18.12). Terminating the broker's group is not proof that every session host exited; Linux systemd adds a cgroup fence, while other supervisors need independent host-liveness evidence. Preserve the lifecycle ledger. In 0.19.0 and later, `lifecycle_legacy_history_ambiguous` is an explicit admission fence: retain the original operation, key, target and pending intent for operator reconciliation; never rotate the key or infer no effect from a stopped host or empty transcript.
 
@@ -109,7 +109,8 @@ gajaeway ops restart-stack --status
 
 Before census, stop the gateway service and disable managed startup for the entire cutover window; follow [Explicit broker-authority cutover](runbooks/gajaeway-v1.md#explicit-broker-authority-cutover) and retain its census and cutover evidence. The final restart loads a missing macOS LaunchAgent from its plist, including `dev.gajaeway.broker` once its provision manifest exists.
 
-Check `schemaVersion` in the census report before cutover. This procedure requires the current schema 47; cutover refuses older databases. Gateway startup migrates older schemas only after confirming that configured `gjc.agentDir` matches the authority recorded in the database. If census reports an older version, stop here, migrate under the recorded authority, stop the gateway again, and repeat census. Do not start it against the new private directory or manually alter the recorded authority.
+Check `schemaVersion` in the census report before cutover. This procedure requires the current schema 64; cutover refuses older databases. Schema 64 retires pre-classification reaction rows and cuts over legacy `/monitor` Slack commands. Schema 62 adds `requester_answers`, their unsettled work links, and delivery coordinator provenance. Schema 60 reconciles pre-fence pending work-lane reports against durable source provenance. Schema 57 is a marker-only compatibility fence so schema-55 gateways that do not record operator-retry provenance refuse startup. Schema 56 records monitor event admission origin and escalation epoch for failure escalation. Schema 55 adds a dedupe key to recall snippets so replayed late-answer callbacks stay idempotent. Gateway startup migrates older schemas only after confirming that configured `gjc.agentDir` matches the authority recorded in the database. If census reports an older version, stop here, migrate under the recorded authority, stop the gateway again, and repeat census. Do not start it against the new private directory or manually alter the recorded authority.
+Cutover exports pending queue tasks in `work.queued` and quarantines them by entry ID. Restart and limit changes cannot dispatch them. Review the task, workspace, model, and notification destination under the new authority. Remove the held entry with `work queue remove` and explicitly submit approved work with `work queue add` under a fresh lane name. Removing a FIFO head wakes eligible successors in that conversation.
 
 ## Home and configuration
 
@@ -224,6 +225,8 @@ A template is 1–1000 characters, may use `{name}` any number of times, and is 
 
 `monitorCatchUp` bounds cron replay after downtime: `maxSlots` is the newest due slots to admit (1–1000, default 24), and `maxAgeMs` excludes slots older than the lookback (60000–604800000 ms, default 86400000 / 24 hours). Refused slots advance the durable monitor cursor, are counted and logged, and appear in `gajaeway monitors inspect <id>` as `catchUp`; the setting is restart-required.
 
+Continuous coverage is configured on each persisted monitor, not inferred from `monitorCatchUp` or process uptime. With `continuousCoverage: true`, native cron/script/watcher triggers require `trigger.coverageCheckpoints`: 1–256 `{source, from, to}` string-valued entries predeclared by a trusted local operator, with canonical UTC half-open bounds. Exact sources are the cron slot's UTC ISO timestamp, an exit-0 script's entire trimmed stdout token, or the watcher's emitted absolute path resolved from its real root (a direct child of that root; nested checkpoint paths are rejected because watching is non-recursive). Only matching notifications are admitted; their configured bounds become `payload.coverage`, and sources are deduplicated per monitor. Keep source identities and intervals immutable and never reuse a source, including across restarts or updates. Use read-only scripts and immutable, uniquely named watcher receipts; a successful check is not itself proof of a covered interval. Webhook and manual admissions still require explicit `payload.coverage`. See the [shared contract and read-only script example](monitors.md#continuous-coverage-accounting) before enabling intake.
+
 `memory.seedDefaultMonitors` is an optional boolean (default `true`). Set it to `false` in `config.json` before the first boot to skip creation of the three built-in memory-maintenance monitors and their seed markers. It does not disable or remove existing monitors. Changing it requires restart; switching back to `true` or omitting it uses the normal seed-once behavior, preserving removals and disabled records. See [default memory monitors](monitors.md#default-memory-monitors).
 
 ### Private broker runtime
@@ -235,6 +238,25 @@ Provision the private directory with `gajaeway setup --broker-agent` while the b
 Provisioning uses the `broker` lease and journaled generations under `broker/provision/`. A staged `gen-*` generation is swapped into the private agent directory while the old files are held in `prev-*`; a manifest records the generation and entry fingerprints. If provisioning is interrupted, the broker host or next provisioning command recovers the journal under the same lease by finishing the manifest-committed generation or rolling back to the previous files.
 
 Inspect the provision result with `gajaeway-gateway broker-agent status` (or `--json`). Entry states distinguish source changes, private-copy changes, divergence, and missing inputs. `gajaeway ops cycle` projects that drift under `brokerAgent`; it raises `broker_agent_unprovisioned` for an unprovisioned/interrupted state or a missing required `agent.db` copy. Review other drift before forcing a new snapshot, since a changed private copy may contain broker-refreshed state.
+
+### GitHub access for work lanes
+
+With the pinned GJC 0.22.0 broker, new and resumed work hosts receive a private
+`GH_CONFIG_DIR` under `$GAJAEWAY_HOME/lane-gh/` keyed by the SHA-256 of the lane
+name. They do not inherit `GH_TOKEN` or `GITHUB_TOKEN`. Provision a separate bot
+identity there for authenticated PR operations. The owning conversation keeps
+its normal environment. Drain pre-upgrade live lanes first: an already running
+host cannot acquire a new environment by reconnecting to the gateway.
+
+The gateway puts `gh` and `git` wrappers first on the lane's `PATH` to reject
+PR merges, auto-merge requests and pushes to `main` or `dev`. Use explicit
+feature destinations such as `git push origin HEAD:refs/heads/my-feature`.
+Opaque API inputs and ambiguous pushes can be refused even for benign operations.
+These checks prevent mistakes, not hostile execution: a same-user process can
+change `PATH`, run other clients or use accessible credentials over the network.
+Git credential helpers and SSH are not isolated. For enforcement use a separate
+OS identity and bot credentials without merge rights, with server-side branch
+rules that the bot cannot bypass.
 
 ## Docker Compose
 
@@ -498,6 +520,36 @@ Presence is a reaction gradient on the message the persona is answering, not a p
 
 After every socket connect and gateway reconnect the adapter backfills missed messages from `conversations.history`, keyed by `channel:ts`, so the gateway's durable dedupe makes overlap with live traffic safe. Coverage is bounded on purpose: only channels listed in `adapter-slack.json` `channels`, the 100 most recently active DMs seen live within 30 days, and threads the persona replied in during the last 7 days are revisited; a channel with no watermark is backfilled 24 hours deep, and an oversized gap drains across passes in bounded slices. Channels the bot cannot read are quarantined after three consecutive failures and probed again on the next connect. A message the gateway refuses three times for its own content is dead-lettered into `adapters/slack/recovery-cursor.json` (with a per-channel digest) rather than pinning the channel; a gateway outage never discards anything.
 
+### Slack voice messages
+
+An optional `voice` section in `adapter-slack.json` turns on voice in and out. Without it nothing changes: an audio clip arrives as its `[audio · …]` line and replies stay text. With it, the first audio clip of a message (a Slack recorder clip, `subtype: "slack_audio"`, or any `audio/*` upload) is rendered as `[voice message · 4.3s · id F… · size · url]`, downloaded from `url_private_download` with the bot token (Slack file hosts only, at most 25 MB), transcribed, and the transcript is appended on the next line — the same convention as the Discord adapter. The message is also flagged as a voice turn, so the final reply carries `voiceText`; after the text is posted and confirmed, the adapter synthesizes it and uploads `voice-reply.wav` into the same thread. Any OpenAI-compatible speech endpoint works: transcription posts multipart audio to a `/v1/audio/transcriptions` url with `response_format=json`, spoken replies post JSON to a `/v1/audio/speech` url with `response_format=wav`. Nothing about the provider is defaulted — no endpoint, model or voice — so the adapter only ever talks to what the operator wrote down:
+
+```json
+{
+  "voice": {
+    "endpoint": "https://<provider>/v1/audio/transcriptions",
+    "model": "<stt-model>",
+    "language": "ko",
+    "apiKeyFile": "secrets/speech-api-key",
+    "timeoutMs": 20000,
+    "speechEndpoint": "https://<provider>/v1/audio/speech",
+    "speechModel": "<tts-model>",
+    "voice": "<voice>",
+    "voices": { "U0123456789": "voice-a", "C0123456789": "voice-b" },
+    "speechTimeoutMs": 30000
+  }
+}
+```
+
+- `endpoint` and `model` are required; `language` pins the transcription language (omit to let the model detect it). Slack's `webm` and `m4a` clips are sent as-is with their mime type and container filename, so no transcoding or ffmpeg step is involved; the endpoint must accept those containers, which OpenAI-compatible transcription APIs do.
+- The key comes from exactly one of `apiKeyFile` (relative to the config directory) or `apiKeyEnv` (an environment variable name). Errors name the file or variable, never the value.
+- `speechEndpoint`, `speechModel` and `voice` turn on spoken replies and must be set together; omit all three for transcription only. `maxSpokenChars` optionally caps the spoken text (default: the whole reply, with urls and code removed). Long replies are split into segments of at most 4,096 characters and uploaded in order as separate WAVs. Speech runs after text confirmation without blocking later text deliveries.
+- `voices` optionally overrides the voice per Slack user id (`U…`/`W…`) or conversation id (`C…`/`D…`/`G…`). The speaker of the voice turn wins over the conversation, which wins over `voice`. Any non-empty string is accepted as a voice name — the set of valid voices belongs to the provider, not to the adapter — and an invalid key or a blank value is logged as a warning and ignored, so that speaker gets the default voice.
+- Before downloading audio, the adapter checks `chat.preflight` against gateway engagement policy. A denial or unavailable check skips transcription and the voice flag; `chat.send` still applies final policy. Only matching supported audio MIME types are forwarded (WebM, MP4/M4A, MPEG, Ogg, WAV, FLAC). Clips are limited to 25 MiB and, when Slack reports a duration, five minutes.
+- Any other malformed configuration field is a startup error. At runtime a failed download or a timeout forwards the clip line alone, a provider rejection appends `[transcription unavailable · <code>]`, and a synthesis or upload failure is logged while the text reply stays delivered. Response limits are 1 MiB for transcription JSON and 25 MiB for speech WAV. Slack file uploads have a 60-second deadline including retries.
+- Scopes: `files:read` downloads clips and `files:write` uploads the spoken reply; both are already in the scope list above.
+- A voice clip backfilled by recovery is transcribed while it is still recent enough to race a live event (within the live-delivery grace window); an older history backfill arrives as its voice-message line without a transcript, and a reply redelivered after a gateway restart is text only.
+
 ## Reloading configuration without a restart
 
 A running gateway re-reads `config.json` on `SIGHUP` (`kill -HUP <pid>`) or on the `gateway.reloadConfig` verb; both run the same implementation, so the console and the signal behave identically.
@@ -556,8 +608,7 @@ If a service command times out with an indeterminate outcome, the restart receip
 
 An update-triggered restart stops the broker, runs journaled `broker-agent provision --mode update` under the broker lease, then starts the broker. If provisioning is unrecoverable, the restart receipt says to run `gajaeway setup --broker-agent`; inspect the provision status before restarting. On Linux, the service manager names the broker unit `gajaeway-broker.service`; on macOS the supervisor uses `dev.gajaeway.broker`.
 
-`ops cycle` includes the private broker agent's status and source/copy drift. It also reports `broker_respawn_churn`, `broker_index_lock_blocked`, and `gjc_unverified_version` when those gates apply, and `origin_silent` when a user message has gone unanswered for 15 minutes (see the runbook). The current schema is 47; `broker_quarantine` and `broker_cutovers` remain part of the broker-authority evidence.
-
+`ops cycle` includes the private broker agent's status and source/copy drift. It also reports `broker_respawn_churn`, `broker_index_lock_blocked`, and `gjc_unverified_version` when those gates apply, and `origin_silent` when a user message has gone unanswered for 15 minutes (see the runbook). The current schema is 64: schema 64 retires pre-classification reaction rows and cuts over legacy `/monitor` Slack commands; schema 63 idempotently promotes eligible legacy reports on schema-62 databases and fences rollback; schema 62 adds `requester_answers`, their unsettled work links, and delivery coordinator provenance; schema 60 reconciles pre-fence pending work-lane reports against durable source provenance; schema 59 adds lane report owner persistence (`owner_json`) so cross-owner resumption can fail closed; schema 57 is a marker-only compatibility fence so schema-55 gateways that do not record operator-retry provenance refuse startup; schema 56 records monitor event admission origin and escalation epoch for failure escalation; schema 55 adds a dedupe key to recall snippets so replayed late-answer callbacks stay idempotent; schema 51 fences older binaries before native continuous-coverage checkpoint admission and adds monitor coverage accounting, explicit publication choice for monitor external delivery, opt-in monitor change-only publication policy with persisted authored facts, outbox fact reservations/confirmations/associations, and origin-scoped platform message aliases for thread roots; schema 52 adds the per-conversation `work_queue`/`work_queue_limit` tables; schema 53 limits queue name uniqueness to queued entries; and schema 54 is a marker-only fence so schema-53 binaries refuse startup before sweeping or replaying `operator_cancelled` receipts they do not understand. `broker_quarantine` and `broker_cutovers` remain part of the broker-authority evidence.
 ## Speech gate
 
 A persona told in its prompt to answer `[SILENT]` when it will not speak sometimes posts its reasoning instead ("not my lane, only recording this"). The speech gate makes that decision in code. It uses the same gate model as the kev value shadow and is off by default:

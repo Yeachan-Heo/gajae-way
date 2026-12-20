@@ -7,6 +7,55 @@ import { LOOPBACK_ORIGIN, originKey } from "@gajae-gateway/protocol";
 import { MonitorRegistry } from "../src/monitors/registry";
 import { type DatabaseStartupError, LATEST_SCHEMA_VERSION, Store, StoreCore } from "../src/store";
 
+test("schema 53 preserves schema 52 queue history and permits inactive name reuse", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-queue-migration-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const initial = await Store.open(path);
+		initial.close();
+		const old = new Database(path);
+		old.exec(`
+			DROP TABLE work_queue;
+			CREATE TABLE work_queue (
+				id TEXT PRIMARY KEY, conversation_origin_key TEXT NOT NULL, name TEXT NOT NULL, text TEXT NOT NULL,
+				cwd TEXT, repo TEXT, base_ref TEXT, model TEXT, notify_origin_key TEXT,
+				state TEXT NOT NULL CHECK(state IN ('queued','started','removed')),
+				lane_attempt_name TEXT, created_at TEXT NOT NULL, last_error TEXT,
+				UNIQUE(conversation_origin_key, name)
+			);
+			DELETE FROM schema_migrations WHERE version >= 53;
+			INSERT INTO work_queue VALUES ('history', 'discord/channel/queue', 'reuse', 'task', '/tmp', NULL, NULL, NULL, NULL, 'removed', NULL, '2026-01-01', 'retained');
+		`);
+		old.close();
+		const migrated = await Store.open(path);
+		try {
+			expect(migrated.transaction((tx) => migrated.workQueue.list(tx, "discord/channel/queue"))[0]).toMatchObject({
+				id: "history",
+				state: "removed",
+				last_error: "retained",
+			});
+			const add = (id: string) =>
+				migrated.transaction((tx) =>
+					migrated.workQueue.add(tx, {
+						id,
+						originKey: "discord/channel/queue",
+						name: "reuse",
+						text: "new task",
+						state: "queued",
+						createdAt: "2026-01-02",
+					}),
+				);
+			add("new");
+			expect(() => add("duplicate")).toThrow("UNIQUE constraint failed");
+			expect(migrated.transaction((tx) => migrated.workQueue.list(tx, "discord/channel/queue"))).toHaveLength(2);
+		} finally {
+			migrated.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 test("migrates the sessions foundation", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-db-"));
 	try {
@@ -161,7 +210,7 @@ test("adds quarantine diagnostics to existing memory intents", async () => {
 
 		const legacy = new Database(path);
 		legacy.exec(
-			"DROP TABLE lane_reports; ALTER TABLE inbound_messages DROP COLUMN source; ALTER TABLE memory_intents DROP COLUMN quarantine_reason; ALTER TABLE memory_intents DROP COLUMN attempts; ALTER TABLE deliveries DROP COLUMN last_error; DELETE FROM schema_migrations WHERE version >= 23",
+			"DROP TABLE lane_reports; ALTER TABLE inbound_messages DROP COLUMN source; ALTER TABLE memory_intents DROP COLUMN quarantine_reason; ALTER TABLE memory_intents DROP COLUMN attempts; ALTER TABLE deliveries DROP COLUMN last_error; ALTER TABLE monitors DROP COLUMN publication_json; DELETE FROM schema_migrations WHERE version >= 23",
 		);
 		legacy.close();
 
@@ -237,7 +286,9 @@ test("adds last_error to existing deliveries without touching their state (#171)
 		current.close();
 
 		const legacy = new Database(path);
-		legacy.exec("ALTER TABLE deliveries DROP COLUMN last_error; DELETE FROM schema_migrations WHERE version >= 26");
+		legacy.exec(
+			"ALTER TABLE deliveries DROP COLUMN last_error; ALTER TABLE monitors DROP COLUMN publication_json; DELETE FROM schema_migrations WHERE version >= 26",
+		);
 		legacy.close();
 
 		const migrated = await Store.open(path);
@@ -249,6 +300,312 @@ test("adds last_error to existing deliveries without touching their state (#171)
 			last_error: null,
 		});
 		migrated.close();
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("schema 51 fences native continuous checkpoint state and preserves open events across versions", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-db-native-fence-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const database = await Store.open(path);
+		const registry = new MonitorRegistry(database);
+		const monitor = registry.add({
+			name: "native-fence",
+			trigger: {
+				kind: "script",
+				command: ["poll"],
+				intervalMs: 60_000,
+				coverageCheckpoints: [{ source: "batch", from: "2030-12-01T00:00:00.000Z", to: "2030-12-01T01:00:00.000Z" }],
+			},
+			eventTypes: ["poll"],
+			continuousCoverage: true,
+		});
+		const openEventId = crypto.randomUUID();
+		database.transaction((tx) =>
+			database.monitors.eventCreate(tx, {
+				eventId: openEventId,
+				monitorId: monitor.monitorId,
+				eventType: "poll",
+				payloadJson: JSON.stringify({
+					stdout: "batch",
+					coverage: { from: "2030-12-01T00:00:00.000Z", to: "2030-12-01T01:00:00.000Z" },
+				}),
+				firedAt: "2030-12-01T01:00:00.000Z",
+			}),
+		);
+		expect(database.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+		// The admitted base supports schema 50 and refuses newer versions.
+		expect(database.schemaVersion).toBeGreaterThan(50);
+		database.close();
+		const baseView = new Database(path);
+		expect(baseView.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
+			version: LATEST_SCHEMA_VERSION,
+		});
+		// A schema-50 database carrying native checkpoint state still upgrades in place with its open event intact.
+		baseView.exec("DELETE FROM schema_migrations WHERE version > 50");
+		baseView.close();
+		const migrated = await Store.open(path);
+		try {
+			expect(migrated.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+			expect(new MonitorRegistry(migrated).list().map((record) => record.monitorId)).toEqual([monitor.monitorId]);
+			expect(migrated.monitors.eventGet(openEventId)?.stage).toBe("admitted");
+		} finally {
+			migrated.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("schema 57 is a marker-only fence for operator-retry provenance", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-db-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const store = await Store.open(path);
+		expect(store.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+		store.core.metaSet("monitor_operator_retry:event-1", "2030-01-01T00:00:00.000Z");
+		store.close();
+		const raw = new Database(path);
+		expect(raw.query("SELECT 1 AS present FROM schema_migrations WHERE version = 55").get()).toEqual({ present: 1 });
+		expect(raw.query("SELECT 1 AS present FROM schema_migrations WHERE version = 57").get()).toEqual({ present: 1 });
+		expect(raw.query("SELECT 1 AS present FROM schema_migrations WHERE version = 56").get()).toEqual({ present: 1 });
+		raw.exec("DELETE FROM schema_migrations WHERE version >= 57");
+		raw.close();
+		const upgraded = await Store.open(path);
+		try {
+			expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+			expect(upgraded.core.metaGet("monitor_operator_retry:event-1")).toBe("2030-01-01T00:00:00.000Z");
+		} finally {
+			upgraded.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("schema 57 backfill preserves pointerless operator-retry provenance", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-db-pointerless-reset-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const eventId = crypto.randomUUID();
+		const initial = await Store.open(path);
+		try {
+			const monitor = new MonitorRegistry(initial).add({
+				name: "pointerless-reset",
+				trigger: { kind: "cron", schedule: "35 * * * *", timezone: "UTC" },
+				eventTypes: ["hourly.tick"],
+			});
+			initial.transaction((tx) => {
+				initial.monitors.slotClaimWithEvent(tx, {
+					monitorId: monitor.monitorId,
+					slotAt: "2030-12-01T00:35:00.000Z",
+					eventId,
+					eventType: "hourly.tick",
+					payloadJson: "{}",
+				});
+				initial.monitors.eventUpdate(tx, eventId, "failed");
+				initial.monitors.eventIncrementAttempts(tx, eventId);
+				initial.monitors.eventUpdate(tx, eventId, "failed_no_retry");
+				initial.monitors.eventOperatorRetry(tx, eventId, Date.parse("2030-12-01T00:45:00.000Z"));
+			});
+		} finally {
+			initial.close();
+		}
+
+		// Emulate a schema-55 base where the operator reset committed without a
+		// saved-turn pointer and without the new retry-provenance marker.
+		const legacy = new Database(path);
+		legacy.exec(`
+			DELETE FROM schema_migrations WHERE version > 55;
+			DELETE FROM meta WHERE key = 'monitor_retry_budget_upgrade_v1';
+			DELETE FROM meta WHERE key LIKE 'monitor_operator_retry:%';
+		`);
+		legacy.close();
+
+		const upgraded = await Store.open(path);
+		try {
+			expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+			expect(upgraded.core.metaGet("monitor_retry_budget_upgrade_v1")).toBe("1");
+			expect(upgraded.core.metaGet(`monitor_operator_retry:${eventId}`)).toBe("2030-12-01T00:45:00.000Z");
+			expect(upgraded.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBeUndefined();
+			const row = upgraded.monitors.eventGet(eventId);
+			expect(row).toBeDefined();
+			expect(row?.stage).toBe("failed");
+			expect(row?.dispatch_attempts).toBe(0);
+			expect(row && upgraded.monitors.scheduledRetrySlot(row)).toBeUndefined();
+		} finally {
+			upgraded.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("schema 57 backfill preserves interrupted pointerless retry after attempt increment", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-db-pointerless-increment-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const eventId = crypto.randomUUID();
+		const initial = await Store.open(path);
+		try {
+			const monitor = new MonitorRegistry(initial).add({
+				name: "pointerless-increment",
+				trigger: { kind: "cron", schedule: "35 * * * *", timezone: "UTC" },
+				eventTypes: ["hourly.tick"],
+			});
+			initial.transaction((tx) => {
+				initial.monitors.slotClaimWithEvent(tx, {
+					monitorId: monitor.monitorId,
+					slotAt: "2030-12-01T00:35:00.000Z",
+					eventId,
+					eventType: "hourly.tick",
+					payloadJson: "{}",
+				});
+				initial.monitors.eventUpdate(tx, eventId, "failed");
+				initial.monitors.eventIncrementAttempts(tx, eventId);
+				initial.monitors.eventUpdate(tx, eventId, "failed_no_retry");
+				initial.monitors.eventOperatorRetry(tx, eventId, Date.parse("2030-12-01T00:45:00.000Z"));
+			});
+			// Base reconciliation incremented attempts in a separate transaction
+			// and crashed before persisting the authoring-turn pointer.
+			initial.transaction((tx) => initial.monitors.eventIncrementAttempts(tx, eventId));
+		} finally {
+			initial.close();
+		}
+
+		// Emulate the schema-55 base: no saved-turn pointer, attempt already
+		// incremented, and neither retry-provenance marker persisted.
+		const legacy = new Database(path);
+		legacy.exec(`
+			DELETE FROM schema_migrations WHERE version > 55;
+			DELETE FROM meta WHERE key = 'monitor_retry_budget_upgrade_v1';
+			DELETE FROM meta WHERE key LIKE 'monitor_operator_retry:%';
+		`);
+		legacy.close();
+
+		const upgraded = await Store.open(path);
+		try {
+			expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+			expect(upgraded.core.metaGet("monitor_retry_budget_upgrade_v1")).toBe("1");
+			const row = upgraded.monitors.eventGet(eventId);
+			expect(row).toBeDefined();
+			expect(row?.stage).toBe("failed");
+			expect(row?.dispatch_attempts).toBe(1);
+			expect(upgraded.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBeUndefined();
+			expect(upgraded.core.metaGet(`monitor_operator_retry:${eventId}`)).toBe(row?.updated_at);
+			expect(row && upgraded.monitors.scheduledRetrySlot(row)).toBeUndefined();
+		} finally {
+			upgraded.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("schema 57 commit is atomic with the retry-provenance backfill fence from dev schema 55", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-db-backfill-fence-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const eventId = crypto.randomUUID();
+		const initial = await Store.open(path);
+		try {
+			const monitor = new MonitorRegistry(initial).add({
+				name: "retry-provenance-fence",
+				trigger: { kind: "cron", schedule: "35 * * * *", timezone: "UTC" },
+				eventTypes: ["hourly.tick"],
+			});
+			initial.transaction((tx) => {
+				initial.monitors.slotClaimWithEvent(tx, {
+					monitorId: monitor.monitorId,
+					slotAt: "2030-12-01T00:35:00.000Z",
+					eventId,
+					eventType: "hourly.tick",
+					payloadJson: "{}",
+				});
+				initial.monitors.eventUpdate(tx, eventId, "failed");
+				initial.monitors.eventIncrementAttempts(tx, eventId);
+				initial.monitors.eventUpdate(tx, eventId, "failed_no_retry");
+			});
+			initial.core.metaSet(
+				`monitor_authoring_turn:${eventId}`,
+				JSON.stringify({ sessionId: "s1", opRef: "op", eventIds: [eventId] }),
+			);
+		} finally {
+			initial.close();
+		}
+
+		// Simulate a dev schema-55 database (already carrying schema 55's recall
+		// dedupe key) whose schema-57 upgrade is interrupted after the backfill
+		// would have run but before the rollback fence commits.
+		const interrupting = new Database(path);
+		interrupting.exec(`
+			DELETE FROM schema_migrations WHERE version >= 56;
+			DELETE FROM meta WHERE key = 'monitor_retry_budget_upgrade_v1';
+			DELETE FROM meta WHERE key LIKE 'monitor_operator_retry:%';
+			CREATE TRIGGER interrupt_schema_57 BEFORE INSERT ON schema_migrations
+			WHEN NEW.version = 57
+			BEGIN SELECT RAISE(ABORT, 'interrupted before schema 57 fence'); END;
+		`);
+		interrupting.close();
+		const atDev55 = new Database(path, { readonly: true });
+		try {
+			expect(atDev55.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 55 });
+			expect(atDev55.query("SELECT 1 AS present FROM schema_migrations WHERE version = 55").get()).toEqual({
+				present: 1,
+			});
+			expect(atDev55.query("SELECT 1 AS present FROM schema_migrations WHERE version = 56").get()).toBeNull();
+		} finally {
+			atDev55.close();
+		}
+		await expect(Store.open(path)).rejects.toThrow("interrupted before schema 57 fence");
+
+		const interrupted = new Database(path, { readonly: true });
+		try {
+			expect(interrupted.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 56 });
+			expect(
+				interrupted.query("SELECT value FROM meta WHERE key = 'monitor_retry_budget_upgrade_v1'").get(),
+			).toBeNull();
+			expect(
+				interrupted.query("SELECT value FROM meta WHERE key = ?").get(`monitor_operator_retry:${eventId}`),
+			).toBeNull();
+		} finally {
+			interrupted.close();
+		}
+
+		// A pre-schema-57 binary can still start now and retry the event without
+		// writing a per-event provenance marker.
+		const baseRetryAt = "2030-12-01T01:00:00.000Z";
+		const base = new Database(path);
+		try {
+			base.exec("DROP TRIGGER interrupt_schema_57");
+			base
+				.query("UPDATE monitor_events SET stage = 'failed', dispatch_attempts = 0, updated_at = ? WHERE event_id = ?")
+				.run(baseRetryAt, eventId);
+		} finally {
+			base.close();
+		}
+
+		const upgraded = await Store.open(path);
+		try {
+			expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+			expect(upgraded.core.metaGet("monitor_retry_budget_upgrade_v1")).toBe("1");
+			expect(upgraded.core.metaGet(`monitor_operator_retry:${eventId}`)).toBe(baseRetryAt);
+			const row = upgraded.monitors.eventGet(eventId);
+			expect(row).toBeDefined();
+			expect(row && upgraded.monitors.scheduledRetrySlot(row)).toBeUndefined();
+		} finally {
+			upgraded.close();
+		}
+		const migrated = new Database(path, { readonly: true });
+		try {
+			expect(
+				migrated.query("SELECT version FROM schema_migrations WHERE version >= 55 ORDER BY version").values(),
+			).toEqual([[55], [56], [57], [59], [60], [62], [63], [64]]);
+		} finally {
+			migrated.close();
+		}
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}
@@ -342,7 +699,11 @@ test("legacy database with auto_vacuum=0 is converted on open and gives its free
 		const insert = legacy.prepare("INSERT INTO bloat VALUES (randomblob(4096))");
 		for (let index = 0; index < 2_000; index++) insert.run();
 		legacy.exec("DROP TABLE bloat");
-		const pragma = (name: string) => (legacy.query(`PRAGMA ${name}`).get() as Record<string, number>)[name]!;
+		const pragma = (name: string) => {
+			const value = (legacy.query(`PRAGMA ${name}`).get() as Record<string, number>)[name];
+			if (value === undefined) throw new Error(`missing pragma ${name}`);
+			return value;
+		};
 		expect(pragma("auto_vacuum")).toBe(0);
 		const pagesBefore = pragma("page_count");
 		expect(pragma("freelist_count")).toBeGreaterThan(1_900);
@@ -376,6 +737,7 @@ test("legacy context floors survive vacuum and future inserts after deleted high
 			CREATE TABLE conversation_context (message_id TEXT PRIMARY KEY, origin_key TEXT NOT NULL, author_id TEXT, author_name TEXT, body TEXT NOT NULL, received_at TEXT NOT NULL, consumed_at TEXT);
 			CREATE INDEX conversation_context_unread ON conversation_context (origin_key, consumed_at, received_at);
 			CREATE INDEX conversation_context_retention ON conversation_context (consumed_at, received_at);
+			ALTER TABLE monitors DROP COLUMN publication_json;
 			DELETE FROM schema_migrations WHERE version >= 45;
 		`);
 		expect(

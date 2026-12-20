@@ -105,6 +105,8 @@ test("RT-SLACK-21 mention-open engages and persona markup is escaped at Slack bo
 	expect(f.posts).toEqual([["C1", "&lt;script&gt;&amp;", "1.0"]]);
 	await waitFor(() => f.database.outbox.rows()[0]?.state === "confirmed");
 	expect(f.database.outbox.rows()[0]?.state).toBe("confirmed");
+	const [delivery] = f.database.outbox.rows();
+	expect(f.database.inbox.lookupMessageIdAlias("C1:9.0", "slack/channel/C1")).toBe(`post/${delivery?.delivery_id}`);
 });
 
 test("RT-SLACK-22 check reaction token delivers on Slack and is refused on Telegram", async () => {
@@ -113,16 +115,16 @@ test("RT-SLACK-22 check reaction token delivers on Slack and is refused on Teleg
 		"[REACT:✅]",
 	);
 	await f.adapter.requestInbound("C1:1.0", origin, "check", engagement);
-	await settle();
+	await eventually(() => f.database.outbox.rows()[0]?.state === "confirmed");
 	expect(f.reactions).toEqual([["C1", "1.0", "white_check_mark"]]);
-	expect(f.database.outbox.rows()[0]?.state).toBe("confirmed");
 	await f.client.request("chat.send", {
 		origin: { platform: "telegram", kind: "channel", conversationId: "C2" },
 		messageId: "2",
 		text: "check",
 		engagement,
 	});
-	await settle();
+	// Check for absent reactions only once the Telegram turn has finished.
+	await eventually(() => f.database.inbox.messageRow("2", "telegram/channel/C2")?.turn_state === "done");
 	expect(f.turns).toHaveLength(2);
 	expect(
 		f.database.outbox
@@ -162,8 +164,8 @@ test("RT-SLACK-24 thread and channel isolate sessions and route replies", async 
 	await settle();
 	expect(
 		f.database.bindings
-			.sessionRows()
-			.map((row) => JSON.parse(row.origin_ref_json ?? "{}").conversationId)
+			.sessionPage({ limit: 500, offset: 0 })
+			.rows.map((row) => JSON.parse(row.origin_ref_json ?? "{}").conversationId)
 			.sort(),
 	).toEqual(["C1", "C1:1.0"]);
 	// The channel turn (root 1.0) and the thread turn (thread C1:1.0) both land in thread 1.0.
@@ -189,7 +191,7 @@ for (const explicit of [false, true]) {
 				})
 			)?.engaged,
 		).toBe(true);
-		await settle();
+		await eventually(() => f.posts.length === 2 && f.database.outbox.rows().every((row) => row.state === "confirmed"));
 		expect(f.posts).toHaveLength(2);
 		for (const post of f.posts) {
 			expect(post[0]).toBe("D1");

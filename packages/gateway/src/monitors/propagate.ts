@@ -4,6 +4,7 @@ import {
 	type ChatMessagePayload,
 	eventTypeOrigin,
 	isSilentOutput,
+	type MonitorChannelTarget,
 	type MonitorEventOperatorResult,
 	type MonitorEventRecord,
 	type MonitorRecord,
@@ -23,13 +24,18 @@ import {
 } from "@gajae-gateway/subsession";
 import type { GjcModelSelection, GjcServiceTier } from "../config";
 import type { DeliveryService } from "../delivery/delivery";
+import { FUNCTIONAL_READINESS_FAILURE_THRESHOLD, FUNCTIONAL_READINESS_WINDOW_MS } from "../functional-readiness";
 import type { MemoryClosureQueue } from "../memory/closure";
 import { oversizedMemoryFiles } from "../memory/debloat";
+import { isBrokerUnavailable, isCliQueueTimeout } from "../orchestrator/broker";
 import { sanitizeDiagnostic, sanitizeDiagnosticDetail } from "../orchestrator/rebind";
 import {
 	isSessionBusy,
+	isSessionUnavailable,
 	LastAssistantUnreadableError,
+	type SessionBinding,
 	type SessionPort,
+	SessionReadinessTimeoutError,
 	type SessionRequestResult,
 	SessionRequestTimeoutError,
 	SessionTerminalError,
@@ -78,6 +84,36 @@ import {
 } from "./compaction";
 import { readMonitorProcedure } from "./procedure";
 import { MONITOR_PENDING_SESSION_RESET_PREFIX, type MonitorRegistry, monitorPendingSessionResetKey } from "./registry";
+import { cronMatches, nextCronFire } from "./triggers/cron";
+
+function cronPeriodMs(monitor: MonitorRecord, firedAt: string): number | undefined {
+	const trigger = monitor.trigger;
+	if (trigger.kind !== "cron") return undefined;
+	const from = new Date(firedAt);
+	const next = nextCronFire(
+		trigger.schedule,
+		from,
+		trigger.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
+	);
+	return next ? next.getTime() - from.getTime() : undefined;
+}
+
+/**
+ * Legacy scheduled slots carried exact cron-minute timestamps even after an
+ * older retention sweep deleted their monitor_slots row. Manual submissions
+ * carry ordinary arrival timestamps. This is only used for pre-marker pointers.
+ */
+function isCronSlotTimestamp(monitor: MonitorRecord, firedAt: string): boolean {
+	const trigger = monitor.trigger;
+	if (trigger.kind !== "cron") return false;
+	const at = new Date(firedAt);
+	if (!Number.isFinite(at.getTime()) || at.getUTCSeconds() !== 0 || at.getUTCMilliseconds() !== 0) return false;
+	try {
+		return cronMatches(trigger.schedule, at, trigger.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone);
+	} catch {
+		return false;
+	}
+}
 
 // A blank note is still an authored answer, but has nothing to deliver.
 function isSilentNote(note: string): boolean {
@@ -124,14 +160,23 @@ export function buildMonitorAuthoringPrompt(input: {
 	readonly procedure?: string;
 	readonly digest?: string;
 	readonly events: readonly { readonly eventId: string; readonly eventType: string; readonly payload: unknown }[];
+	readonly changeOnlyPolicy?: boolean;
 }): string {
 	const lines = [MONITOR_AUTHORING_HEADER];
 	if (input.guidance) lines.push(`Task: ${input.guidance}`);
 	if (input.procedure) lines.push(input.procedure);
 	if (input.digest) lines.push(input.digest);
+	lines.push(MONITOR_AUTHORING_REPORT_RULE);
+	if (input.changeOnlyPolicy) {
+		const msg1 = "Include optional `factKey` and `revision` fields for stable facts. ";
+		const msg2 = "Use consistent keys (e.g., 'repo-A/pr/42/merge') and distinct revisions ";
+		const msg3 = "for each outcome (e.g., 'merged@abc123'). Identical pairs deliver once per ";
+		const msg4 = "audience; re-reports are recorded but not sent again.";
+		lines.push(msg1 + msg2 + msg3 + msg4);
+	}
+	const format = input.changeOnlyPolicy ? `{"eventId","note","factKey"?,"revision"?}` : `{"eventId","note"}`;
 	lines.push(
-		MONITOR_AUTHORING_REPORT_RULE,
-		`Respond ONLY with a JSON array containing exactly one {"eventId","note"} entry per event: ${JSON.stringify(input.events)}`,
+		`Respond ONLY with a JSON array containing exactly one ${format} entry per event: ${JSON.stringify(input.events)}`,
 	);
 	return lines.join("\n");
 }
@@ -191,12 +236,28 @@ const BACKOFF_EXEMPT_FAILURES: ReadonlySet<string> = new Set<DispatchFailureCode
 ]);
 
 /**
- * How long shutdown waits for in-flight authoring turns before marking them
+/** How long shutdown waits for in-flight authoring turns before marking them
  * interrupted. The monitor and persona drains run concurrently; together with
  * the 5s connection settle this keeps an ordered stop inside a 40s
  * `TimeoutStopSec` (#225).
  */
 export const MONITOR_SHUTDOWN_DRAIN_MS = 10_000;
+
+/**
+ * Consecutive scoped bind failures on the same origin+epoch before triggering
+ * a rebind to a fresh epoch. Issue #780: one poisoned session key caused 6
+ * consecutive events to drop with no escalation until restarted.
+ */
+export const MONITOR_BIND_TIMEOUT_REBIND_THRESHOLD = 3;
+/** One retired and one active uncertain create scope per monitor origin at most. */
+const MAX_PENDING_MONITOR_SESSION_CREATE_SCOPES = 2;
+
+/**
+ * Consecutive terminal failed events per origin before emitting an escalation.
+ * Issue #780: when K consecutive events fail, escalate once per streak so the
+ * operator sees the dark monitor within hours.
+ */
+export const MONITOR_FAILED_EVENT_ESCALATION_THRESHOLD = 3;
 
 /** A live dispatch claim, so a bounded shutdown can fail and release exactly what this process holds. */
 interface LiveClaim {
@@ -221,6 +282,7 @@ interface AuthoringTurnPointer {
 	readonly sessionId: string;
 	readonly opRef: string;
 	readonly eventIds: readonly string[];
+	readonly manualCron?: boolean;
 	readonly sizeRolled?: boolean;
 }
 
@@ -311,6 +373,8 @@ export interface MonitorSessionSafetyState {
 	stalledSessionId: string | undefined;
 	/** Consecutive exact `sdk_prompt_terminal_failed` prior-run-busy failures in this epoch. */
 	priorRunBusyFailures: number;
+	/** Consecutive first-attempt bind failures for this origin, across session rolls. */
+	firstAttemptBindFailures: number;
 	/** Result of the last native-compaction attempt, or undefined if never attempted. */
 	nativeCompaction: NativeCompactionStatus | undefined;
 	/** Last observed context token count in the current session epoch. */
@@ -319,6 +383,32 @@ export interface MonitorSessionSafetyState {
 	pendingRoll: SessionRollReason | undefined;
 	/** Reason of the last roll actually performed. */
 	lastRoll: SessionRollReason | undefined;
+	/** Consecutive scoped bind failures for the current epoch. Issue #780 rebind. */
+	bindTimeoutFailures: number;
+	/** Epoch number when bind failures started being tracked. */
+	bindTimeoutEpoch: number | undefined;
+	/** Whether we've escalated for the current streak of failed events. */
+	escalatedForCurrentStreak: boolean;
+}
+
+/**
+ * Determine the effective external publication target based on the monitor's publication mode.
+ * Returns undefined if publication should not happen (kind: "none").
+ */
+function resolvePublicationTarget(
+	{ publication, channelTarget }: MonitorRecord,
+	ownerTarget: { readonly origin: OriginRef } | undefined,
+): MonitorChannelTarget | undefined {
+	if (!publication) return channelTarget ?? ownerTarget;
+
+	switch (publication.kind) {
+		case "none":
+			return undefined;
+		case "owner":
+			return ownerTarget;
+		case "target":
+			return publication.target;
+	}
 }
 
 export class MonitorPropagator {
@@ -343,9 +433,12 @@ export class MonitorPropagator {
 		  }) => void)
 		| undefined;
 	readonly #onReadinessSuccess: ((input: { readonly originKey: string; readonly at: number }) => void) | undefined;
+	readonly #onFirstAttemptBindSuccess:
+		| ((input: { readonly originKey: string; readonly at: number }) => void)
+		| undefined;
 	readonly #now: () => number;
 	readonly #acquireLease: (eventId: string, owner: string, leaseId: string, ttlMs: number, now: number) => boolean;
-	readonly #fencedUpdate: (eventId: string, leaseId: string, batchId: string, now: number) => boolean;
+	readonly #fencedUpdate: (tx: WriteTx, eventId: string, leaseId: string, batchId: string, now: number) => boolean;
 	#batches = new Map<string, { eventIds: string[]; timer: ReturnType<typeof setTimeout> }>();
 	/** Event ids this process is dispatching right now, so reconcile never double-runs them. */
 	#inFlight = new Set<string>();
@@ -374,6 +467,11 @@ export class MonitorPropagator {
 	 * bind anyway, so persisting it would only carry a stale verdict forward.
 	 */
 	readonly #safety = new Map<string, MonitorSessionSafetyState>();
+	/** Track origins with monitor_bind_degradation so we only clear when ALL are resolved (#748). */
+	readonly #degradedBindOrigins = new Map<
+		string,
+		{ monitorId: string; eventType: string; at: number; detail: string }
+	>();
 	/** THE ONE seam that asks for native compaction. */
 	readonly #compaction: CompactionPort;
 	/** Consecutive context-class authoring failures required before a roll. */
@@ -402,6 +500,8 @@ export class MonitorPropagator {
 		}) => void;
 		/** Reports successful monitor dispatches that require no adapter delivery. */
 		onReadinessSuccess?: (input: { readonly originKey: string; readonly at: number }) => void;
+		/** Clears bind readiness after first-attempt recovery or retirement of the last degraded origin. */
+		onFirstAttemptBindSuccess?: (input: { readonly originKey: string; readonly at: number }) => void;
 		/** Workspace used for broker-session creation and all SDK queries. */
 		repo?: string;
 		/** Memory corpus scanned for `memory.debloat` events, and the byte size a file must exceed. */
@@ -418,7 +518,7 @@ export class MonitorPropagator {
 		 */
 		acquireLease?: (eventId: string, owner: string, leaseId: string, ttlMs: number, now: number) => boolean;
 		/** Injectable fenced-batching seam (tests): defaults to the durable fenced update. */
-		fencedUpdate?: (eventId: string, leaseId: string, batchId: string, now: number) => boolean;
+		fencedUpdate?: (tx: WriteTx, eventId: string, leaseId: string, batchId: string, now: number) => boolean;
 		/** Native-compaction seam. Defaults to the honest `unavailable` port. */
 		compaction?: CompactionPort;
 		/**
@@ -451,6 +551,7 @@ export class MonitorPropagator {
 		this.#notifyInbound = options.notifyInbound;
 		this.#onReadinessFailure = options.onReadinessFailure;
 		this.#onReadinessSuccess = options.onReadinessSuccess;
+		this.#onFirstAttemptBindSuccess = options.onFirstAttemptBindSuccess;
 		this.#now = options.now ?? (() => Date.now());
 		this.#acquireLease =
 			options.acquireLease ??
@@ -460,10 +561,8 @@ export class MonitorPropagator {
 				));
 		this.#fencedUpdate =
 			options.fencedUpdate ??
-			((eventId, lease, batch, at) =>
-				this.#database.transaction((tx) =>
-					this.#database.monitors.eventFencedUpdate(tx, eventId, lease, "batched", batch, at),
-				));
+			((tx, eventId, lease, batch, at) =>
+				this.#database.monitors.eventFencedUpdate(tx, eventId, lease, "batched", batch, at));
 		this.#compaction = options.compaction ?? unavailableCompactionPort;
 		this.#contextFailureRollThreshold = options.contextFailureRollThreshold ?? MONITOR_CONTEXT_FAILURE_ROLL_THRESHOLD;
 		this.#protocolFailureRollThreshold =
@@ -638,7 +737,52 @@ export class MonitorPropagator {
 		return this.#database.monitors.webhookReceipt(monitorId, key);
 	}
 
-	submit(monitorId: string, eventType: string, payload: unknown, idempotencyKey?: string): string {
+	submit(
+		monitorId: string,
+		eventType: string,
+		payload: unknown,
+		idempotencyKey?: string,
+		scope: "webhook" | "native" = "webhook",
+	): string {
+		return this.#submit(
+			monitorId,
+			eventType,
+			payload,
+			idempotencyKey === undefined ? undefined : { scope, key: idempotencyKey },
+		);
+	}
+
+	/**
+	 * Admits a callback event idempotently by its stable source id and records any
+	 * callback context in the same transaction. A retried source event returns the
+	 * already-admitted event id without emitting or dispatching a second event.
+	 */
+	submitCallback(
+		monitorId: string,
+		eventType: string,
+		payload: unknown,
+		sourceEventId: string,
+		recordContext?: (tx: WriteTx) => void,
+	): string {
+		return this.#submit(monitorId, eventType, payload, {
+			scope: "callback",
+			key: sourceEventId,
+			...(recordContext ? { recordContext } : {}),
+		});
+	}
+
+	#submit(
+		monitorId: string,
+		eventType: string,
+		payload: unknown,
+		idempotency?:
+			| {
+					readonly scope: "webhook" | "callback" | "native";
+					readonly key: string;
+					readonly recordContext?: (tx: WriteTx) => void;
+			  }
+			| undefined,
+	): string {
 		if (this.#closing) throw new Error("monitor propagator is closing");
 		const monitor = this.#registry.get(monitorId);
 		if (!monitor?.enabled) throw new Error("unknown or disabled monitor");
@@ -650,21 +794,30 @@ export class MonitorPropagator {
 				eventId,
 				monitorId,
 				eventType,
+				sessionOriginKey: sessionOriginKeyForEvent(monitor, eventType),
 				payloadJson: JSON.stringify(payload ?? null),
 				firedAt,
 				overlap: monitor.overlap,
 			};
-			if (idempotencyKey !== undefined) return this.#database.monitors.webhookAdmit(tx, idempotencyKey, row);
-			return { eventId, created: true, skippedBy: this.#database.monitors.eventCreate(tx, row) };
+			const admitted = idempotency
+				? idempotency.scope === "callback"
+					? this.#database.monitors.callbackAdmit(tx, idempotency.key, row)
+					: idempotency.scope === "native"
+						? this.#database.monitors.nativeAdmit(tx, idempotency.key, row)
+						: this.#database.monitors.webhookAdmit(tx, idempotency.key, row)
+				: { eventId, created: true, skippedBy: this.#database.monitors.eventCreate(tx, row) };
+			idempotency?.recordContext?.(tx);
+			return admitted;
 		});
 		if (!admission.created) return admission.eventId;
+		this.deliveryExpired(this.#database.monitors.pendingExpiredEscalations());
 		const { skippedBy } = admission;
 		if (skippedBy) {
 			this.#noteSkipped({ eventId, monitorId, eventType, firedAt }, skippedBy);
 			return eventId;
 		}
 		this.#emit({ eventId, monitorId, eventType, firedAt, stage: "admitted" });
-		const key = `${monitorId}\u0000${eventType}`;
+		const key = `${monitorId}\u0000${eventType}\u0000${this.#database.monitors.eventGet(eventId)?.session_origin_key}`;
 		if (monitor.burstPolicy === "serialize") {
 			void this.#dispatch([eventId]).catch((error: unknown) => this.#reportBackgroundDispatchFailure(error));
 			return eventId;
@@ -736,17 +889,20 @@ export class MonitorPropagator {
 				slotAt: slotAt.toISOString(),
 				eventId,
 				eventType,
+				sessionOriginKey: sessionOriginKeyForEvent(monitor, eventType),
 				payloadJson: JSON.stringify(payload ?? null),
 				overlap: monitor.overlap,
 			}),
 		);
 		if (!claim.admitted) return null;
+		this.deliveryExpired(this.#database.monitors.pendingExpiredEscalations());
 		if (claim.skippedBy) {
 			this.#noteSkipped({ eventId, monitorId, eventType, firedAt: slotAt.toISOString() }, claim.skippedBy);
 			return eventId;
 		}
 		this.#emit({ eventId, monitorId, eventType, firedAt: slotAt.toISOString(), stage: "admitted" });
-		const key = `${monitorId}\u0000${eventType}`;
+		// Manual monitor.test submissions must never inherit a slot deadline.
+		const key = `slot:${monitorId}\u0000${eventType}\u0000${this.#database.monitors.eventGet(eventId)?.session_origin_key}`;
 		if (monitor.burstPolicy === "serialize") {
 			void this.#dispatch([eventId]).catch((error: unknown) => this.#reportBackgroundDispatchFailure(error));
 			return eventId;
@@ -799,6 +955,7 @@ export class MonitorPropagator {
 	 * than five consecutive sweeps (#179); BACKOFF_EXEMPT_FAILURES retry at once.
 	 */
 	async reconcile(): Promise<void> {
+		this.refreshBindReadiness();
 		this.reconcileCoverage();
 		this.reapStale();
 		this.#startRetiredSessionSweep();
@@ -839,11 +996,16 @@ export class MonitorPropagator {
 					for (const row of batch)
 						if (row.stage === "authored") this.#database.monitors.eventUpdate(tx, row.event_id, "delivered");
 				});
+				this.deliveryConfirmed(delivery.turn_id);
 			}
+			this.deliveryExpired(this.#database.monitors.pendingExpiredEscalations());
 			// The late-result scan only reads: its status/output reads share the sweep read bound.
 			await this.#sweep.run(() => this.#recoverUnresolvedTurns());
 			// Replay oldest-first: recovery must re-author events in the order they fired.
 			const resumedAuthoringEvents = new Set<string>();
+			// Startup catch-up is already admitted but still inside its burst window.
+			// Leave these events to their timer instead of replaying them as singletons.
+			for (const batch of this.#batches.values()) for (const id of batch.eventIds) resumedAuthoringEvents.add(id);
 			for (const candidate of this.#database.monitors.eventsOpen()) {
 				if (resumedAuthoringEvents.has(candidate.event_id)) continue;
 				const row = this.#database.monitors.eventGet(candidate.event_id);
@@ -866,7 +1028,9 @@ export class MonitorPropagator {
 				// live authoring turn still completes and fences on its own lease.
 				if (output !== undefined) {
 					if (this.#database.monitors.eventLiveLeaseOwner(row.event_id, this.#now())) continue;
-					this.#author(row.event_id, output, isSilentNote(output), row);
+					const silent = row.stage === "authored_no_delivery" || isSilentNote(output);
+					this.#author(row.event_id, output, silent, row);
+					if (silent) this.deliveryExpired([row.event_id]);
 					continue;
 				}
 				// A silent note is never delivered, so `authored` would wait forever for a
@@ -879,6 +1043,7 @@ export class MonitorPropagator {
 						this.#database.monitors.eventUpdate(tx, row.event_id, "authored_no_delivery"),
 					);
 					this.#emitStage(row, "authored_no_delivery");
+					this.deliveryExpired([row.event_id]);
 				}
 				if (this.#recoverable(row)) {
 					// Red-team blocker 1: a live dispatch lease owned by ANOTHER attempt
@@ -886,9 +1051,16 @@ export class MonitorPropagator {
 					// process must not re-author concurrently. Only unclaimed events
 					// are reclaimed here (the dispatcher acquires its own lease).
 					if (this.#database.monitors.eventLiveLeaseOwner(row.event_id, this.#now())) continue;
-					if (row.dispatch_attempts >= MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS) {
+					const expiredPointer = this.#expiredScheduledRetry(row);
+					const exhausted = row.dispatch_attempts >= MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS;
+					const disposition =
+						exhausted || expiredPointer !== undefined
+							? await this.#sweep.run(() => this.#exhaustedTurnDisposition(row))
+							: undefined;
+					// An expired readback gets one status probe before backoff. Positive
+					// failure evidence still permits ordinary retry within the attempt budget.
+					if (disposition && (exhausted || disposition.kind === "hold" || disposition.kind === "resume")) {
 						// Exhausting dispatch attempts does not settle the turn they may have started.
-						const disposition = await this.#sweep.run(() => this.#exhaustedTurnDisposition(row));
 						if (disposition.kind === "hold") {
 							// Bound the unresolved hold (#702). The authoring-turn pointer exempts this
 							// event from supersession and from the stale reaper, and overlap=skip counts
@@ -901,7 +1073,8 @@ export class MonitorPropagator {
 							// flight is never aged out: it keeps its overlap protection until it ends.
 							if (
 								disposition.reason === "unresolved" &&
-								this.#now() - Date.parse(row.updated_at) > MONITOR_EVENT_MAX_OPEN_AGE_MS
+								(expiredPointer !== undefined ||
+									this.#now() - Date.parse(row.updated_at) > MONITOR_EVENT_MAX_OPEN_AGE_MS)
 							) {
 								const settled = this.#database.transaction((tx) => {
 									const current = this.#database.monitors.eventGet(row.event_id);
@@ -910,6 +1083,8 @@ export class MonitorPropagator {
 										(TERMINAL_STAGES as readonly string[]).includes(current.stage) ||
 										current.dispatch_attempts !== row.dispatch_attempts ||
 										current.updated_at !== row.updated_at ||
+										(expiredPointer !== undefined &&
+											this.#database.core.metaGet(authoringTurnKey(row.event_id)) !== expiredPointer) ||
 										this.#database.monitors.authoredOutput(row.event_id) !== undefined ||
 										this.#database.core.metaGet(authoringTurnKey(row.event_id)) === undefined ||
 										this.#database.monitors.eventLiveLeaseOwner(row.event_id, this.#now())
@@ -920,13 +1095,20 @@ export class MonitorPropagator {
 											tx,
 											row.event_id,
 											AUTHORING_TURN_UNRESOLVED,
-											`authoring turn unresolved after ${Math.round((this.#now() - Date.parse(row.updated_at)) / 1000)}s; pointer kept, the batch reopens if its own result becomes readable (#702)`,
+											`authoring turn unresolved ${expiredPointer ? "at next scheduled slot (#910)" : `after ${Math.round((this.#now() - Date.parse(row.updated_at)) / 1000)}s`}; pointer kept, the batch reopens if its own result becomes readable (#702)`,
 										)
 									)
 										return undefined;
 									return current;
 								});
-								if (settled) this.#emitStage(settled, "failed_no_retry");
+								if (settled) {
+									this.#emitStage(settled, "failed_no_retry");
+									if (expiredPointer)
+										console.error(
+											`monitor ${row.monitor_id} event ${row.event_id}: authoring_turn_unresolved at next scheduled slot; late result recovery retained`,
+										);
+									this.deliveryExpired([settled.event_id]);
+								}
 							}
 							continue;
 						}
@@ -959,7 +1141,10 @@ export class MonitorPropagator {
 									return undefined;
 								return current;
 							});
-							if (failedRow) this.#emitStage(failedRow, "failed_no_retry");
+							if (failedRow) {
+								this.#emitStage(failedRow, "failed_no_retry");
+								this.deliveryExpired([failedRow.event_id]);
+							}
 							continue;
 						}
 						const expectedRaw = disposition.kind === "terminal" ? disposition.raw : undefined;
@@ -975,11 +1160,14 @@ export class MonitorPropagator {
 								this.#database.monitors.eventLiveLeaseOwner(row.event_id, this.#now())
 							)
 								return undefined;
-							this.#database.monitors.eventUpdate(tx, row.event_id, "failed_no_retry", null);
+							this.#database.monitors.eventExhaustRetries(tx, row.event_id);
 							this.#forgetAuthoringTurn(tx, [row.event_id], expectedRaw);
 							return current;
 						});
-						if (failedRow) this.#emitStage(failedRow, "failed_no_retry");
+						if (failedRow) {
+							this.#emitStage(failedRow, "failed_no_retry");
+							this.deliveryExpired([failedRow.event_id]);
+						}
 						continue;
 					}
 					if (
@@ -989,6 +1177,7 @@ export class MonitorPropagator {
 					)
 						continue;
 					const eventIds = this.#savedBatch(row, resumedAuthoringEvents) ?? [row.event_id];
+					if (!eventIds.length) continue;
 					for (const eventId of eventIds) resumedAuthoringEvents.add(eventId);
 					this.#database.transaction((tx) => {
 						for (const eventId of eventIds) this.#database.monitors.eventIncrementAttempts(tx, eventId);
@@ -1001,6 +1190,27 @@ export class MonitorPropagator {
 		}
 	}
 
+	// Do not split shared turns, expire manual events on a cron monitor, infer
+	// scheduled provenance from an unlinked legacy slot, or override an
+	// operator's explicit reset of the dispatch budget.
+	#expiredScheduledRetry(row: MonitorEventDbRow): string | undefined {
+		if (row.stage !== "failed" || !row.dispatch_attempts) return;
+		const raw = this.#database.core.metaGet(authoringTurnKey(row.event_id));
+		const turn = raw && parseAuthoringTurnPointer(raw);
+		if (!turn || turn.eventIds.length !== 1 || turn.eventIds[0] !== row.event_id) return;
+		if (turn.manualCron === true) return;
+		const trigger = this.#registry.get(row.monitor_id)?.trigger;
+		if (trigger?.kind !== "cron") return;
+		const slot = this.#database.monitors.scheduledRetrySlot(row);
+		if (!slot) return;
+		const next = nextCronFire(
+			trigger.schedule,
+			new Date(slot),
+			trigger.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
+		);
+		return next && next.getTime() <= this.#now() ? raw : undefined;
+	}
+
 	/** End one recoverable event without discarding its saved authoring-turn pointer. */
 	settle(eventId: string): MonitorEventOperatorResult {
 		const result = this.#database.transaction((tx) =>
@@ -1008,7 +1218,10 @@ export class MonitorPropagator {
 		);
 		if (!result.settled) return { eventId, done: false, reason: result.reason };
 		const row = this.#database.monitors.eventGet(eventId);
-		if (row) this.#emitStage(row, "failed_no_retry");
+		if (row) {
+			this.#emitStage(row, "failed_no_retry");
+			this.deliveryExpired([eventId]);
+		}
 		return { eventId, done: true, previousStage: result.previousStage };
 	}
 
@@ -1045,7 +1258,10 @@ export class MonitorPropagator {
 		const now = this.#now();
 		const cutoff = new Date(now - MONITOR_EVENT_MAX_OPEN_AGE_MS).toISOString();
 		const rows = this.#database.transaction((tx) => this.#database.monitors.eventReapStale(tx, cutoff, now));
-		for (const row of rows) this.#emitStage(row, "failed_no_retry");
+		for (const row of rows) {
+			this.#emitStage(row, "failed_no_retry");
+			this.deliveryExpired([row.event_id]);
+		}
 		return rows.length;
 	}
 
@@ -1193,7 +1409,6 @@ export class MonitorPropagator {
 				rows.every(
 					(row) =>
 						row.stage === "failed_no_retry" &&
-						row.dispatch_attempts >= MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS &&
 						row.monitor_id === candidate.monitor_id &&
 						row.event_type === candidate.event_type &&
 						this.#database.monitors.failure(row.event_id)?.code === AUTHORING_TURN_UNRESOLVED &&
@@ -1247,18 +1462,34 @@ export class MonitorPropagator {
 	}
 
 	/**
-	 * The other events of `row`'s saved authoring turn when the whole batch can be
-	 * dispatched again together, so a reused op-ref still matches its batch. A
-	 * lone event of a coalesced batch would otherwise forget the shared pointer
-	 * and author afresh.
+	 * Recover a saved turn together so its op-ref still matches its batch.
+	 * Before the first pointer is saved, restore catch-up siblings together
+	 * so a fresh dispatch batch ID doesn't make them supersede one another.
 	 */
 	#savedBatch(row: MonitorEventDbRow, skip: ReadonlySet<string>): string[] | undefined {
 		const raw = this.#database.core.metaGet(authoringTurnKey(row.event_id));
 		const turn = raw === undefined ? undefined : parseAuthoringTurnPointer(raw);
-		if (!turn || turn.eventIds.length < 2 || !turn.eventIds.includes(row.event_id)) return undefined;
-		const rows = this.#database.monitors.eventsByIds([...turn.eventIds]);
+		const monitor = this.#registry.get(row.monitor_id);
+		const isScheduledMember = (member: MonitorEventDbRow): boolean =>
+			this.#database.monitors.isScheduledSlot(member) ||
+			(monitor !== undefined && monitor.trigger.kind === "cron" && isCronSlotTimestamp(monitor, member.fired_at));
+		let rows: MonitorEventDbRow[];
+		if (raw === undefined && row.stage === "batched" && row.batch_id && isScheduledMember(row)) {
+			// Legacy batches could also contain manual submissions. Recover those separately.
+			rows = this.#database.monitors
+				.eventsByBatch(row.batch_id)
+				.filter((member) => member.stage === "batched" && isScheduledMember(member));
+			if (rows.length < 2 || !rows.some((member) => member.event_id === row.event_id)) return undefined;
+			// Per-event leases can expire between sweeps. Defer instead of falling
+			// back to a singleton that its still-leased sibling could supersede.
+			const now = this.#now();
+			if (rows.some((member) => this.#database.monitors.eventLiveLeaseOwner(member.event_id, now))) return [];
+		} else {
+			if (!turn || turn.eventIds.length < 2 || !turn.eventIds.includes(row.event_id)) return undefined;
+			rows = this.#database.monitors.eventsByIds([...turn.eventIds]);
+			if (rows.length !== turn.eventIds.length) return undefined;
+		}
 		if (
-			rows.length !== turn.eventIds.length ||
 			!rows.every(
 				(member) =>
 					!skip.has(member.event_id) &&
@@ -1386,7 +1617,16 @@ export class MonitorPropagator {
 		// even if startup reconciliation has not reached it yet.
 		if (this.#database.core.metaGet(monitorPendingSessionResetKey(monitor.monitorId)) !== undefined)
 			await this.recreateMonitorSessions(monitor.monitorId, "model_default_changed", { requirePending: true });
-		const batchId = crypto.randomUUID();
+		// A second interruption between per-event fences must not split a
+		// recovered catch-up batch. The lease ID still identifies this attempt.
+		const priorBatch = rows[0]?.batch_id;
+		const recoveringBatch =
+			monitor.trigger.kind === "cron" &&
+			rows.length > 1 &&
+			priorBatch != null &&
+			rows.every((row) => row.stage === "batched" && row.batch_id === priorBatch);
+		const batchId = recoveringBatch ? priorBatch : crypto.randomUUID();
+		const requireWholeBatch = resumeTurn !== undefined || recoveringBatch;
 		// Red-team blocker 1: acquire a durable lease per event BEFORE claiming the
 		// batch. The lease survives this process (owner token + expiry), so a new
 		// gateway process whose reconcile sees the stranded `batched` rows will NOT
@@ -1404,7 +1644,7 @@ export class MonitorPropagator {
 				leased.push(row);
 			}
 		}
-		if (!leased.length || (resumeTurn && leased.length !== rows.length)) {
+		if (!leased.length || (requireWholeBatch && leased.length !== rows.length)) {
 			for (const row of leased)
 				this.#database.transaction((tx) => this.#database.monitors.eventReleaseLease(tx, row.event_id, leaseId));
 			return;
@@ -1440,13 +1680,16 @@ export class MonitorPropagator {
 				this.#database.transaction((tx) => this.#database.monitors.eventReleaseLease(tx, stale.row.event_id, leaseId));
 			}
 			const recovered = new Set(staleAuthoredRows.map((stale) => stale.row.event_id));
-			// Fence the initial stage claim: only rows we still own transition.
-			const claimed: typeof leased = [];
-			for (const row of leased) {
-				if (recovered.has(row.event_id)) continue;
-				if (this.#fencedUpdate(row.event_id, leaseId, batchId, now())) claimed.push(row);
-			}
-			if (!claimed.length || (resumeTurn && claimed.length !== leased.length)) {
+			// Publish membership in one commit: a crash between fences must not
+			// leave a catch-up sibling looking like a separate, newer batch.
+			const claimed = this.#database.transaction((tx) =>
+				leased.filter((row) => {
+					if (recovered.has(row.event_id)) return false;
+					return this.#fencedUpdate(tx, row.event_id, leaseId, batchId, now());
+				}),
+			);
+			const expectedClaimCount = leased.length - recovered.size;
+			if (!claimed.length || (requireWholeBatch && claimed.length !== expectedClaimCount)) {
 				// Ownership changed during the claim: release every acquired lease and
 				// let a later sweep reclaim any rows already moved to `batched`.
 				for (const row of leased)
@@ -1459,11 +1702,23 @@ export class MonitorPropagator {
 			let sessionOriginKey: string;
 			try {
 				if (!claimedEventType) throw new Error("missing event type");
-				originKey(eventTypeOrigin(claimedEventType));
-				// The session is owned by THIS monitor (#177): monitors that declare the
-				// same event type must not share history, instruction, or failure domain.
-				sessionOrigin = monitorOriginForEvent(monitor, claimedEventType);
+				const claimedOrigins = claimed.map((row) => {
+					// Validate the actual event type before mapping undeclared types to catch-all.
+					originKey(eventTypeOrigin(row.event_type));
+					const key = row.session_origin_key ?? sessionOriginKeyForEvent(monitor, row.event_type);
+					if (!key) throw new Error("missing monitor event session origin");
+					return key;
+				});
+				const claimedOrigin = claimedOrigins[0];
+				if (!claimedOrigin || claimedOrigins.some((key) => key !== claimedOrigin))
+					throw new Error("monitor batch spans multiple session origins");
+				sessionOrigin = parseOriginKey(claimedOrigin);
 				sessionOriginKey = originKey(sessionOrigin);
+				if (sessionOriginKey !== claimedOrigin) throw new Error("monitor event session origin is not canonical");
+				const originsRecorded = this.#database.transaction((tx) =>
+					claimed.every((row) => this.#database.monitors.eventSetSessionOrigin(tx, row.event_id, sessionOriginKey)),
+				);
+				if (!originsRecorded) throw new Error("monitor event session origin changed during dispatch");
 			} catch {
 				const transitionedFailure = this.#database.transaction((tx) => {
 					let transitioned = false;
@@ -1533,28 +1788,144 @@ export class MonitorPropagator {
 				// waiting behind the origin lock.
 				if (this.#database.core.metaGet(monitorPendingSessionResetKey(monitor.monitorId)) !== undefined)
 					this.#rotateMonitorSessionLocked(sessionOrigin, monitor.monitorId, "model_default_changed");
-				// A replayed batch: reconcile bumps dispatch_attempts before re-dispatching
-				// a stranded or failed event, so a non-zero count means these events are
-				// not this session's own fresh work. Their context failure says nothing
-				// about the CURRENT session and must not feed its streak — the payload is
-				// old, and the failure may well have been produced against a session that
-				// no longer exists.
-				const replayedBatch = claimed.some((row) => row.dispatch_attempts > 0);
+				// The pre-claim stage records prior dispatch. Reconcile spends retry
+				// budget even for admitted rows that have never reached a session.
+				const replayedBatch = claimed.some((row) => row.stage !== "admitted");
+				let periodAlarm: ReturnType<typeof setTimeout> | undefined;
 				let protocolResponseByteLength: number | undefined;
 				let protocolResponseEntryCount: number | null = null;
 				let protocolValidationActive = false;
-				let readinessFailure: { readonly code: string; readonly detail: string } | undefined;
+				let readinessFailure: { readonly code: string; readonly detail: string; readonly at?: number } | undefined;
+				let firstBindFailed = false;
+				let firstAttemptBindFailureRecorded = false;
+				const recordFirstAttemptBindFailure = () => {
+					if (firstAttemptBindFailureRecorded) return;
+					firstAttemptBindFailureRecorded = true;
+					const state = this.#safetyState(sessionOriginKey);
+					state.firstAttemptBindFailures += 1;
+					if (state.firstAttemptBindFailures >= FUNCTIONAL_READINESS_FAILURE_THRESHOLD) {
+						const at = this.#now();
+						readinessFailure = {
+							at,
+							code: "monitor_bind_degraded",
+							detail: `monitor first-attempt bind failed ${state.firstAttemptBindFailures} times consecutively; binding may be slow or queue-saturated (#748)`,
+						};
+						this.#degradedBindOrigins.set(sessionOriginKey, {
+							monitorId: monitor.monitorId,
+							eventType: claimedEventType ?? "unknown",
+							at,
+							detail: readinessFailure.detail,
+						});
+					}
+				};
 				let opRef: string | undefined;
 				const flushReadinessFailure = () => {
 					if (!readinessFailure) return;
 					this.#recordReadinessFailure({
 						...readinessFailure,
 						originKey: sessionOriginKey,
-						at: this.#now(),
+						at: readinessFailure.at ?? this.#now(),
 					});
 					readinessFailure = undefined;
 				};
 				try {
+					// Recover legacy scheduled provenance from the durable slot or the
+					// event's exact cron timestamp when the slot row and pointer were both
+					// lost to base retention. Explicit manual turns stay manual.
+					const isScheduled = (row: MonitorEventDbRow): boolean => {
+						if (this.#database.monitors.isScheduledSlot(row)) return true;
+						if (monitor.trigger.kind !== "cron") return false;
+						if (resumeTurn?.manualCron === true) return false;
+						const raw = this.#database.core.metaGet(authoringTurnKey(row.event_id));
+						if (raw !== undefined) {
+							const saved = parseAuthoringTurnPointer(raw);
+							if (!saved || saved.manualCron === true) return false;
+						}
+						return isCronSlotTimestamp(monitor, row.fired_at);
+					};
+					const newerScheduledSuccessor = (row: MonitorEventDbRow): string | undefined => {
+						for (const candidate of this.#database.monitors.newerOpenEvents(
+							row.monitor_id,
+							row.event_type,
+							row.fired_at,
+							batchId,
+						)) {
+							if (this.#database.core.metaGet(authoringTurnKey(candidate.event_id)) !== undefined) continue;
+							if (isScheduled(candidate)) return candidate.event_id;
+						}
+						return undefined;
+					};
+					// Recheck after waiting for the origin, not just at admission. Only
+					// the durable turn pointer proves possible submission: reconcile
+					// increments dispatch_attempts even before the first prompt.
+					if (
+						monitor.trigger.kind === "cron" &&
+						!resumeTurn &&
+						monitor.burstPolicy === "coalesce" &&
+						monitor.overlap === "queue"
+					) {
+						for (const row of [...claimed]) {
+							if (!isScheduled(row)) continue;
+							const rowPeriod = cronPeriodMs(monitor, row.fired_at);
+							if (!rowPeriod || now() < Date.parse(row.fired_at) + rowPeriod) continue;
+							// A saved pointer may come from a pre-send attach timeout. Resolve
+							// the exact operation before fencing: only authoritative no-send
+							// evidence retires the pointer and lets the stale slot be skipped;
+							// otherwise keep the pointer and recovery identity.
+							const priorRaw = this.#database.core.metaGet(authoringTurnKey(row.event_id));
+							const prior = priorRaw === undefined ? undefined : parseAuthoringTurnPointer(priorRaw);
+							if (prior) {
+								if (!this.#promptBusyRefused(prior) && !this.#batchNeverSent(prior)) {
+									// Without exact no-send proof the saved operation stays authoritative;
+									// do not let this obsolete slot overwrite or resend it behind a successor.
+									if (newerScheduledSuccessor(row)) throw new AuthoringResultUnavailableError("output_pending");
+									continue;
+								}
+								this.#database.transaction((tx) => this.#forgetAuthoringTurn(tx, [row.event_id], priorRaw));
+							}
+							const successorEventId = newerScheduledSuccessor(row);
+							const successor = this.#database.transaction((tx) =>
+								this.#database.monitors.eventSkipForNewerSlot(
+									tx,
+									row.event_id,
+									leaseId,
+									batchId,
+									now(),
+									successorEventId,
+								),
+							);
+							if (!successor) continue;
+							claimed.splice(claimed.indexOf(row), 1);
+							this.#emitStage(row, "skipped");
+						}
+						if (!claimed.length) return;
+					}
+					// A catch-up batch covers the window through its newest scheduled member.
+					// A saved mixed turn is indivisible; its scheduled members still bound the wait.
+					const scheduled = monitor.trigger.kind === "cron" ? claimed.filter(isScheduled) : [];
+					const slot = scheduled.length
+						? scheduled.reduce((latest, row) => (row.fired_at > latest.fired_at ? row : latest))
+						: undefined;
+					const period = slot && cronPeriodMs(monitor, slot.fired_at);
+					const deadline = slot && period ? Date.parse(slot.fired_at) + period : undefined;
+					if (period) {
+						let remaining = period;
+						const armPeriodAlarm = () => {
+							const delay = Math.min(remaining, 2_147_483_647);
+							periodAlarm = setTimeout(() => {
+								remaining -= delay;
+								if (remaining > 0) {
+									if (!this.#closing) armPeriodAlarm();
+									return;
+								}
+								console.warn(
+									`monitor_origin_blocked origin=${sessionOriginKey} monitor=${monitor.monitorId} periodMs=${period} phase=${dispatchPhase}`,
+								);
+							}, delay);
+							periodAlarm.unref();
+						};
+						armPeriodAlarm();
+					}
 					if (!resumeTurn) {
 						const liveSessionId = this.#database.bindings.getSessionRecord(sessionOriginKey)?.sessionId;
 						for (const row of claimed) {
@@ -1598,18 +1969,138 @@ export class MonitorPropagator {
 						dispatchOperationArgs = { opRef: resumeTurn.opRef };
 						dispatchPhase = "procedure";
 					} else {
-						const boundEpoch = this.#database.bindings.getSessionRecord(sessionOriginKey)?.epoch ?? 0;
-						dispatchOperation = "bind";
-						dispatchOperationArgs = {
-							epoch: boundEpoch,
-							hasModel: effectiveModel !== undefined,
-						};
-						const binding = await this.#sessionPort.bind({
-							originKey: sessionOriginKey,
-							epoch: boundEpoch,
-							repo: this.#repo,
-							...(effectiveModel ? { model: effectiveModel } : {}),
-						});
+						let boundEpoch = this.#database.bindings.getSessionRecord(sessionOriginKey)?.epoch ?? 0;
+						let binding: SessionBinding | undefined;
+						let lastBindError: unknown;
+
+						// Try bind, potentially rebinding on consecutive timeouts (issue #780).
+						for (let rebindAttempts = 0; rebindAttempts < 3 && !binding; rebindAttempts++) {
+							try {
+								dispatchOperation = "bind";
+								dispatchOperationArgs = {
+									epoch: boundEpoch,
+									hasModel: effectiveModel !== undefined,
+								};
+								binding = await this.#sessionPort.bind({
+									originKey: sessionOriginKey,
+									epoch: boundEpoch,
+									repo: this.#repo,
+									...(effectiveModel ? { model: effectiveModel } : {}),
+								});
+								// Bind succeeded: reset timeout counter for this epoch and persist (issue #780, P2 #2)
+								const safety = this.#safetyState(sessionOriginKey);
+								safety.bindTimeoutFailures = 0;
+								safety.bindTimeoutEpoch = undefined;
+								this.#persistBindTimeoutCounter(sessionOriginKey, 0, boundEpoch);
+							} catch (bindError) {
+								if (rebindAttempts === 0) firstBindFailed = true;
+								lastBindError = bindError;
+								// A request that never left the local queue says nothing about the session key.
+								if (isCliQueueTimeout(bindError)) throw bindError;
+								const safety = this.#safetyState(sessionOriginKey);
+								const pendingCreate = this.#hasPendingCreateIntent(sessionOriginKey, boundEpoch);
+								const currentSession = this.#database.bindings.getSessionRecord(sessionOriginKey);
+								const sessionExists = currentSession?.epoch === boundEpoch && Boolean(currentSession.sessionId);
+								// Issue #780 P2 #1: Only count bind failures that are:
+								// 1. Timeout errors (poison key detection)
+								// 2. Session-gone codes (endpoint_stale, session_unavailable, not_found)
+								// 3. Pending creates without an existing session
+								// Non-timeout errors on an existing valid session should not trigger rotation:
+								// they're transient inspection failures, not evidence of a poisoned key.
+								// Broker-unavailable and authority/ownership errors must NOT count, except timeouts
+								// which may come wrapped as GjcCliUnavailableError with a timeout message.
+								const isTimeout = isBindTimeoutError(bindError);
+								const isSessionGone = isSessionUnavailable(bindError);
+								const isPendingWithoutSession = pendingCreate && !sessionExists;
+								// The create journal stays pending through Router indexing. Once the
+								// session ID is persisted, a broker outage is not a torn create.
+								const isPureBrokerUnavailable = !isTimeout && isBrokerUnavailable(bindError);
+								const countBindFailure =
+									(isTimeout || isSessionGone || isPendingWithoutSession) &&
+									!(
+										bindError instanceof GjcCliError &&
+										bindError.diagnostics.includes("lifecycle_legacy_history_ambiguous")
+									) &&
+									!(bindError instanceof BrokerAuthorityError || (isPureBrokerUnavailable && !isPendingWithoutSession));
+								if (countBindFailure) {
+									if (safety.bindTimeoutEpoch !== boundEpoch) {
+										safety.bindTimeoutFailures = 0;
+										safety.bindTimeoutEpoch = boundEpoch;
+									}
+									safety.bindTimeoutFailures++;
+									this.#safety.set(sessionOriginKey, safety);
+									this.#persistBindTimeoutCounter(sessionOriginKey, safety.bindTimeoutFailures, boundEpoch);
+									console.error(
+										`monitor bind failure for ${sessionOriginKey}: count=${safety.bindTimeoutFailures}/${MONITOR_BIND_TIMEOUT_REBIND_THRESHOLD} epoch=${boundEpoch} pending_create=${pendingCreate} existing_session=${sessionExists}`,
+									);
+
+									if (safety.bindTimeoutFailures >= MONITOR_BIND_TIMEOUT_REBIND_THRESHOLD) {
+										const rotation = this.#database.transaction((tx) => {
+											const pendingCreateScopeCount = this.#database.bindings.pendingSessionCreateCount(
+												sessionOriginKey,
+												MAX_PENDING_MONITOR_SESSION_CREATE_SCOPES,
+												tx,
+											);
+											if (pendingCreateScopeCount >= MAX_PENDING_MONITOR_SESSION_CREATE_SCOPES)
+												return { rotated: false as const, pendingCreateScopeCount };
+
+											const retired = this.#database.bindings.getSessionRecord(sessionOriginKey);
+											if (retired?.sessionId) {
+												this.#database.core.metaSet(
+													`monitor_retired_session:${sessionOriginKey}:${retired.sessionId}`,
+													JSON.stringify({
+														sessionId: retired.sessionId,
+														epoch: retired.epoch,
+														retiredAt: this.#now(),
+													}),
+												);
+											}
+											return {
+												rotated: true as const,
+												pendingCreateScopeCount,
+												epoch: this.#database.bindings.rotateEpoch(tx, sessionOriginKey),
+											};
+										});
+										if (!rotation.rotated) {
+											console.error(
+												`monitor bind recovery held for ${sessionOriginKey}: pending session.create scopes=${rotation.pendingCreateScopeCount}/${MAX_PENDING_MONITOR_SESSION_CREATE_SCOPES}; retrying the current epoch`,
+											);
+											throw bindError;
+										}
+										if (pendingCreate)
+											console.error(
+												`monitor bind failure with pending session.create for ${sessionOriginKey} epoch=${boundEpoch}; retaining old journal row while rotating`,
+											);
+										console.error(
+											`monitor bind recovery triggered for ${sessionOriginKey}: epoch=${boundEpoch} -> ${rotation.epoch} pending_create=${pendingCreate} existing_session=${sessionExists}`,
+										);
+										boundEpoch = rotation.epoch;
+										this.#persistBindTimeoutCounter(sessionOriginKey, 0, boundEpoch);
+										safety.bindTimeoutFailures = 0;
+										safety.bindTimeoutEpoch = boundEpoch;
+										// Issue #780 P2 #2: Clear escalation streaks when epoch rotates to prevent
+										// cross-epoch escalation duplicates. Each new epoch starts with a fresh streak.
+										safety.escalatedForCurrentStreak = false;
+										this.#safety.set(sessionOriginKey, safety);
+										// A successful inline rebind is still a retry, not a first-attempt success.
+										if (
+											rebindAttempts === 0 &&
+											failureCode(bindError, classifyAuthoringFailure(bindError), "bind") === "session_bind_failed" &&
+											claimed.some(
+												(row) =>
+													row.dispatch_attempts === 0 &&
+													this.#database.monitors.eventLiveLeaseOwner(row.event_id, now()) === leaseId,
+											)
+										)
+											recordFirstAttemptBindFailure();
+										continue;
+									}
+								}
+								throw bindError;
+							}
+						}
+
+						if (!binding) throw lastBindError ?? new Error("bind failed");
 						sessionId = binding.sessionId;
 						boundSessionId = sessionId;
 						boundSessionEpoch = binding.epoch;
@@ -1632,6 +2123,11 @@ export class MonitorPropagator {
 							};
 							await this.#sessionPort.setServiceTier({ sessionId, repo: this.#repo, tier: effectiveServiceTier });
 							this.#appliedServiceTiers.set(sessionId, effectiveServiceTier);
+						}
+						// Binding and configuration have recovered even if procedure or payload preparation fails.
+						if (!replayedBatch && !firstBindFailed) {
+							this.#safetyState(sessionOriginKey).firstAttemptBindFailures = 0;
+							this.refreshBindReadiness(sessionOriginKey);
 						}
 					}
 					boundSessionId = sessionId;
@@ -1659,11 +2155,13 @@ export class MonitorPropagator {
 						guidance,
 						procedure: procedure.prompt,
 						digest,
+						changeOnlyPolicy: monitor.changeOnlyPolicy,
 						events: await Promise.all(
 							claimed.map(async (row) => ({
 								eventId: row.event_id,
 								eventType: row.event_type,
 								payload: await this.#authoringPayload(row),
+								coalescedSlots: period ? this.#database.monitors.skippedSlotWindow(row.event_id) : undefined,
 							})),
 						),
 					});
@@ -1835,10 +2333,14 @@ export class MonitorPropagator {
 					// Build turn with sizeRolled tracking from #738
 					const savedRaw = this.#database.core.metaGet(authoringTurnKey(authoringEventIds[0] ?? ""));
 					const savedTurn = savedRaw === undefined ? undefined : parseAuthoringTurnPointer(savedRaw);
+					const priorManualCron = (resumeTurn ?? savedTurn)?.manualCron;
 					const turn: AuthoringTurnPointer = {
 						sessionId,
 						opRef,
 						eventIds: authoringEventIds,
+						...(monitor.trigger.kind === "cron"
+							? { manualCron: reusedOpRef === undefined || slot ? !slot : priorManualCron }
+							: {}),
 						...(resumeTurn?.sizeRolled || (reusedOpRef !== undefined && savedTurn?.sizeRolled)
 							? { sizeRolled: true }
 							: {}),
@@ -1869,6 +2371,13 @@ export class MonitorPropagator {
 						originKey: sessionOriginKey,
 						text: prompt,
 						opRef,
+						...(deadline !== undefined
+							? { maxWaitMs: Math.max(0, deadline - now()) }
+							: monitor.trigger.kind === "cron" &&
+									turn.manualCron === false &&
+									(resumeTurn || replayedBatch || reusedOpRef !== undefined)
+								? { maxWaitMs: 0 } // Scheduled turns after slot retention are probe-only.
+								: {}),
 						// Bind the answer to this operation (#809): request() reads the
 						// op-owned turn.result over its own relay before closing it.
 						fetchWorkerOutput: true,
@@ -1986,7 +2495,13 @@ export class MonitorPropagator {
 					if (!response.trim()) throw new Error("authoring response is empty");
 					protocolValidationActive = true;
 					for (const row of fenced) this.#emitStage(row, "dispatched");
-					const authored = parseAuthoredArray(response) as Array<{ eventId?: unknown; note?: unknown }>;
+					const authored = parseAuthoredArray(response) as Array<{
+						eventId?: unknown;
+						note?: unknown;
+						factKey?: unknown;
+						revision?: unknown;
+					}>;
+					const facts = new Map<string, { factKey: string; revision: string }>();
 					protocolResponseEntryCount = authored.length;
 					if (!Array.isArray(authored)) throw new Error("authoring response is not an array");
 					// Strict response contract: exactly one valid entry per claimed event —
@@ -1998,6 +2513,14 @@ export class MonitorPropagator {
 					for (const entry of authored) {
 						if (typeof entry.eventId !== "string" || typeof entry.note !== "string") {
 							throw new Error("authoring response entry missing eventId or note");
+						}
+						if (monitor.changeOnlyPolicy && (entry.factKey !== undefined || entry.revision !== undefined)) {
+							const { factKey, revision } = entry;
+							if (typeof factKey !== "string" || !/^[\p{L}\p{N}\-._:/@+]{1,1024}$/u.test(factKey))
+								throw new Error("authoring response factKey is invalid");
+							if (typeof revision !== "string" || !/^[\p{L}\p{N}\-._@+]{1,512}$/u.test(revision))
+								throw new Error("authoring response revision is invalid");
+							facts.set(entry.eventId, { factKey, revision });
 						}
 						if (!claimedIds.has(entry.eventId)) {
 							throw new Error(`authoring response contains unknown event ${entry.eventId}`);
@@ -2022,6 +2545,7 @@ export class MonitorPropagator {
 							if (!row) continue;
 							const intentId = `monitor-event-intent:${entry.eventId}`;
 							const reportable = Boolean(monitor.reportTo && this.#isReportableResult(monitor, row, entry.note));
+							const fact = facts.get(entry.eventId);
 							let reportInserted = false;
 							const authoredOk = this.#database.transaction((tx) => {
 								const authored = this.#database.monitors.authorFenced(
@@ -2029,6 +2553,9 @@ export class MonitorPropagator {
 									entry.eventId as string,
 									leaseId,
 									entry.note as string,
+									false,
+									Date.now(),
+									fact,
 								);
 								if (!authored) return false;
 								if (!this.#database.memory.get(intentId))
@@ -2077,14 +2604,16 @@ export class MonitorPropagator {
 							});
 						}
 					dispatchPhase = "delivery";
-					// A monitor without its own channel target reports to the configured owner
-					// target when one exists: a personal agent's maintenance and event notes go
-					// to the owner by default rather than vanishing into the logs. With no
-					// target at all the event settles terminally as `authored_no_delivery`
-					// instead of pretending a delivery is still pending (issue #29 defect 3).
-					const target = monitor.channelTarget ?? this.#ownerTarget;
+					// Resolve the external publication target based on the monitor's publication mode.
+					// publication: "none" -> no external delivery (but internal reportTo still fires)
+					// publication: "owner" -> deliver to the configured owner target when one exists
+					// publication: "target" -> deliver to the explicitly named channel target
+					// Legacy monitors without publication migrate deterministically:
+					// channelTarget present -> { kind: "target" }, channelTarget null -> { kind: "owner" }
+					const target = resolvePublicationTarget(monitor, this.#ownerTarget);
 					if (!target) {
 						let noDeliveryRecorded = false;
+						const settledNoDelivery: string[] = [];
 						for (const row of fenced) {
 							if (!successfullyAuthoredIds.has(row.event_id)) {
 								// Skip rows whose persistence was rejected: they were not authored by this dispatch
@@ -2096,10 +2625,16 @@ export class MonitorPropagator {
 							);
 							if (updated) {
 								noDeliveryRecorded = true;
+								settledNoDelivery.push(row.event_id);
 								this.#emitStage(row, "authored_no_delivery");
 							}
 						}
-						if (noDeliveryRecorded) this.#recordReadinessSuccess(sessionOriginKey);
+						if (noDeliveryRecorded) {
+							this.#recordReadinessSuccess(sessionOriginKey);
+							// Issue #4: clear escalation state on successful targetless dispatch
+							this.#clearConsecutiveFailedEventCount(sessionOriginKey, monitor.monitorId);
+							this.deliveryExpired(settledNoDelivery);
+						}
 						return;
 					}
 					// Fenced delivery admission: the ledger insert is conditional on every
@@ -2129,14 +2664,19 @@ export class MonitorPropagator {
 						.filter((entry) => isSilentNote(entry.note));
 					// Mark all silent notes as authored_no_delivery
 					let noDeliveryRecorded = false;
+					const settledSilent: string[] = [];
 					for (const entry of silentEntries) {
 						if (this.#database.monitors.authoredOutput(entry.eventId) === undefined) continue;
 						const updated = this.#database.transaction((tx) =>
 							this.#database.monitors.eventFencedUpdate(tx, entry.eventId, leaseId, "authored_no_delivery", batchId),
 						);
-						if (updated) noDeliveryRecorded = true;
+						if (updated) {
+							noDeliveryRecorded = true;
+							settledSilent.push(entry.eventId);
+						}
 					}
 					const validDeliveryEntries: typeof nonSilentEntries = [];
+					const contractFailures = new Map<number | null, [MonitorEventDbRow, ...MonitorEventDbRow[]]>();
 					for (const entry of nonSilentEntries) {
 						const eventRow = fenced.find((row) => row.event_id === entry.eventId);
 						const isEcho = eventRow ? this.#isContractEcho(monitor, eventRow, entry.note) : false;
@@ -2160,38 +2700,88 @@ export class MonitorPropagator {
 								code: ECHO_FAILURE_CODE,
 								detail: "monitor authoring result echoed its contract",
 							};
-							if (eventRow) this.#emitStage(eventRow, "contract_unmet");
+							if (eventRow) {
+								this.#emitStage(eventRow, "contract_unmet");
+								const group = contractFailures.get(eventRow.escalation_epoch);
+								if (group) group.push(eventRow);
+								else contractFailures.set(eventRow.escalation_epoch, [eventRow]);
+							}
 						}
 					}
 					// Deliver only non-silent notes that contain information beyond the contract.
-					const deliveryText = validDeliveryEntries.map((entry) => entry.note).join("\n");
-					if (deliveryText.length > 0) {
+					if (validDeliveryEntries.length > 0) {
 						const origin = target.origin;
-						const payload = monitorDelivery(monitor, origin, batchId, deliveryId, deliveryText);
+						const audience = originKey(origin);
+						const suppressed = new Set<string>();
 						const preparedAt = this.#now();
-						const admitted = this.#database.transaction((tx) => {
+						const payload = this.#database.transaction((tx) => {
 							for (const { event_id: eventId } of fenced) {
 								this.#database.core.assertNotQuarantined("monitor", eventId);
-								if (this.#database.monitors.eventLiveLeaseOwner(eventId, preparedAt) !== leaseId) return false;
+								if (this.#database.monitors.eventLiveLeaseOwner(eventId, preparedAt) !== leaseId) return;
 							}
-							return this.#database.outbox.enqueue(
+							const notes: string[] = [];
+							for (const { eventId, note } of validDeliveryEntries) {
+								const fact = facts.get(eventId);
+								if (
+									!fact ||
+									this.#database.outbox.reserveMonitorFact(
+										tx,
+										deliveryId,
+										monitor.monitorId,
+										audience,
+										fact.factKey,
+										fact.revision,
+									)
+								) {
+									notes.push(note);
+								} else if (
+									this.#database.monitors.eventFencedUpdate(tx, eventId, leaseId, "authored_no_delivery", batchId)
+								) {
+									suppressed.add(eventId);
+								}
+							}
+							if (!notes.length) return;
+							const message = monitorDelivery(target, origin, batchId, deliveryId, notes.join("\n"));
+							const admitted = this.#database.outbox.enqueue(
 								tx,
 								{
 									deliveryId,
 									turnId: batchId,
-									originKey: originKey(origin),
-									payloadJson: JSON.stringify(payload),
+									originKey: audience,
+									payloadJson: JSON.stringify(message),
 								},
 								preparedAt,
 							);
+							if (!admitted) throw new Error("monitor delivery already exists");
+							return message;
 						});
-						if (!admitted) return;
-						this.#delivery.markInflight(deliveryId);
-						// Push to live adapters NOW: without this the note sat in the ledger
-						// until the next adapter reconnect flushed redeliveries (live finding:
-						// owner-DM canonicalize note stuck inflight for minutes).
-						this.#deliver?.(payload);
+						for (const row of fenced) if (suppressed.has(row.event_id)) this.#emitStage(row, "authored_no_delivery");
+						for (const eventId of suppressed) settledSilent.push(eventId);
+						if (payload) {
+							this.#delivery.markInflight(deliveryId);
+							// Push to live adapters NOW: without this the note sat in the ledger
+							// until the next adapter reconnect flushed redeliveries (live finding:
+							// owner-DM canonicalize note stuck inflight for minutes).
+							this.#deliver?.(payload);
+						} else if (suppressed.size && !readinessFailure) this.#recordReadinessSuccess(sessionOriginKey);
 					} else if (noDeliveryRecorded && !readinessFailure) this.#recordReadinessSuccess(sessionOriginKey);
+					// Issue #4: contract_unmet outcomes on success path must also feed failure-streak check
+					// After a successful dispatch (even mixed with contract_unmet), clear escalation marker
+					// as the successful outcome creates a recovery boundary (issue #780, Codex P2 #3)
+					if (validDeliveryEntries.length > 0) {
+						// Success creates a recovery boundary, so clear the escalation marker
+						this.#clearConsecutiveFailedEventCount(sessionOriginKey, monitor.monitorId);
+					}
+					if (contractFailures.size > 0) {
+						for (const rows of contractFailures.values()) {
+							if (!this.#trackTerminalFailure(rows[0])) continue;
+							for (const row of rows) this.#database.monitors.clearExpiredEscalation(row.event_id);
+						}
+					} else if (validDeliveryEntries.length === 0) {
+						// Dispatch succeeded with no failures and no contract_unmet: clear the failed event streak (issue #780)
+						this.#clearConsecutiveFailedEventCount(sessionOriginKey, monitor.monitorId);
+					}
+					if (settledSilent.length > 0) this.deliveryExpired(settledSilent);
 				} catch (error) {
 					// Public-safe structured evidence only: a stable phase code and event ids.
 					// The raw error body can carry secrets and is never persisted or logged.
@@ -2214,6 +2804,7 @@ export class MonitorPropagator {
 								}
 							: undefined;
 					const code: DispatchFailureCode = failureCode(error, failureClass, dispatchPhase);
+					const cliDiagnostic = cliFailureDiagnostic(error);
 					let transitionedFailure = false;
 					this.#database.transaction((tx) => {
 						for (const row of leased) {
@@ -2224,7 +2815,18 @@ export class MonitorPropagator {
 								leaseId,
 								batchId,
 								code,
-								`dispatch phase failed (${code}): ${failureDetail(error)} ${JSON.stringify({ phase: dispatchPhase, operation: dispatchOperation, operation_args: dispatchOperationArgs, sessionId: boundSessionId ?? null, origin: sessionOriginKey, attempt: row.dispatch_attempts + 1 })}`,
+								`dispatch phase failed (${code}): ${failureDetail(error)} ${JSON.stringify({
+									phase: dispatchPhase,
+									...cliDiagnostic,
+									operation: cliDiagnostic.operation ?? dispatchOperation,
+									...(cliDiagnostic.operation && cliDiagnostic.operation !== dispatchOperation
+										? { dispatch_operation: dispatchOperation }
+										: {}),
+									...(Object.keys(cliDiagnostic).length === 0 ? { operation_args: dispatchOperationArgs } : {}),
+									sessionId: boundSessionId ?? null,
+									origin: sessionOriginKey,
+									attempt: row.dispatch_attempts + 1,
+								})}`,
 								now(),
 								false,
 								{
@@ -2239,7 +2841,15 @@ export class MonitorPropagator {
 							}
 						}
 					});
-					if (transitionedFailure)
+					// Track consecutive first-attempt bind failures per monitor origin (#748)
+					if (
+						transitionedFailure &&
+						code === "session_bind_failed" &&
+						claimed.some((row) => row.stage === "admitted") &&
+						!firstAttemptBindFailureRecorded
+					)
+						recordFirstAttemptBindFailure();
+					if (transitionedFailure && !readinessFailure)
 						readinessFailure = { code, detail: `monitor dispatch failed during ${dispatchPhase}` };
 					flushReadinessFailure();
 					console.error(`monitor dispatch failed (${code}): events ${claimed.map((row) => row.event_id).join(",")}`);
@@ -2255,9 +2865,10 @@ export class MonitorPropagator {
 						monitor,
 					});
 				} finally {
+					clearTimeout(periodAlarm);
 					flushReadinessFailure();
 					stopHeartbeat();
-					for (const row of claimed) this.#claims.delete(row.event_id);
+					for (const row of leased) this.#claims.delete(row.event_id);
 					// Release the leases this attempt holds. Lease-guarded: if this attempt
 					// expired and another process stole the claim, this release is a no-op,
 					// and a stale attempt's completion can never overwrite the newer claim.
@@ -2338,6 +2949,8 @@ export class MonitorPropagator {
 		if (turn.sizeRolled && report.status.status !== "terminal_ok")
 			throw new AuthoringResultUnavailableError("output_pending");
 		if (report.status.status === "accepted" || report.status.status === "in_flight") {
+			// A saved scheduled prompt must not reacquire a full period on every sweep.
+			if (requestInput.maxWaitMs !== undefined) throw new AuthoringResultUnavailableError("output_pending");
 			await this.#sessionPort.request(requestInput);
 			report = await readStatus();
 		}
@@ -2492,13 +3105,50 @@ export class MonitorPropagator {
 	sessionSafetyState(sessionOriginKey: string): MonitorSessionSafetyState {
 		return { ...this.#safetyState(sessionOriginKey) };
 	}
+
+	/** Recheck failures that arrived before the adapter confirmed recovery. */
+	deliveryConfirmed(turnId: string): void {
+		for (const row of this.#database.monitors.eventsByBatch(turnId)) {
+			if (row.stage !== "delivered") continue;
+			if (!row.session_origin_key || row.escalation_epoch === null) continue;
+			this.#clearConsecutiveFailedEventCount(row.session_origin_key, row.monitor_id, row.escalation_epoch);
+			if (this.#trackTerminalFailure(row)) this.#database.monitors.clearExpiredEscalation(row.event_id);
+		}
+	}
+
+	/** Process queued terminal transitions after commit; failed checks are retried by reconcile. */
+	deliveryExpired(eventIds: readonly string[]): void {
+		for (const eventId of eventIds) {
+			try {
+				const row = this.#database.monitors.eventGet(eventId);
+				if (row?.stage === "authored_no_delivery" && row.session_origin_key && row.escalation_epoch !== null)
+					this.#clearConsecutiveFailedEventCount(row.session_origin_key, row.monitor_id, row.escalation_epoch);
+				if (
+					(row?.stage === "failed_no_retry" ||
+						row?.stage === "contract_unmet" ||
+						row?.stage === "delivered" ||
+						row?.stage === "authored_no_delivery") &&
+					!this.#trackTerminalFailure(row)
+				)
+					continue;
+				this.#database.monitors.clearExpiredEscalation(eventId);
+			} catch {
+				console.error(`monitor escalation check failed for terminal event ${eventId}`);
+			}
+		}
+	}
 	#safetyState(sessionOriginKey: string): MonitorSessionSafetyState {
 		const existing = this.#safety.get(sessionOriginKey);
 		if (existing) return existing;
+		// Load persisted bind timeout counter for this origin (issue #780, P2 #2)
+		const currentBinding = this.#database.bindings.getSessionRecord(sessionOriginKey);
+		const currentEpoch = currentBinding?.epoch ?? 0;
+		const persistedCount = this.#loadBindTimeoutCounter(sessionOriginKey, currentEpoch);
 		const fresh: MonitorSessionSafetyState = {
 			turns: 0,
 			contextFailures: 0,
 			staleContextFailures: 0,
+			firstAttemptBindFailures: 0,
 			orphanedExecutorFailures: 0,
 			lastExecutorReason: undefined,
 			executorFailures: 0,
@@ -2511,10 +3161,283 @@ export class MonitorPropagator {
 			lastContextTokens: undefined,
 			pendingRoll: undefined,
 			lastRoll: undefined,
+			bindTimeoutFailures: persistedCount, // Restore from durable storage
+			bindTimeoutEpoch: currentEpoch,
+			escalatedForCurrentStreak: false,
 		};
 		this.#safety.set(sessionOriginKey, fresh);
+		// Note: escalatedForCurrentStreak is checked from durable storage in #trackConsecutiveFailedEvent,
+		// so in-memory state is just for tracking within a single boot cycle.
 		return fresh;
 	}
+
+	/** Query the SessionPort-owned create journal for the exact origin and epoch. */
+	#hasPendingCreateIntent(sessionOriginKey: string, epoch: number): boolean {
+		return this.#sessionPort.hasPendingSessionCreate?.({ originKey: sessionOriginKey, epoch }) ?? false;
+	}
+
+	/**
+	 * Persist the scoped bind-failure counter for this origin to survive gateway restarts.
+	 * Issue #780: the counter must be durable, not just in memory.
+	 */
+	#persistBindTimeoutCounter(sessionOriginKey: string, count: number, epoch: number): void {
+		const key = `monitor_bind_timeout:${sessionOriginKey}`;
+		try {
+			this.#database.core.metaSet(key, JSON.stringify({ count, epoch, timestamp: this.#now() }));
+		} catch (error) {
+			console.error(`failed to persist bind timeout counter for ${sessionOriginKey}:`, error);
+		}
+	}
+
+	/**
+	 * Load the persisted bind-failure counter from durable storage.
+	 * Returns the count if it's still valid for the current epoch, 0 otherwise.
+	 */
+	#loadBindTimeoutCounter(sessionOriginKey: string, currentEpoch: number): number {
+		const key = `monitor_bind_timeout:${sessionOriginKey}`;
+		try {
+			const raw = this.#database.core.metaGet(key);
+			if (!raw) return 0;
+			const data = JSON.parse(raw);
+			// Only return the count if we're still on the same epoch
+			if (data.epoch === currentEpoch) {
+				return data.count ?? 0;
+			}
+			return 0; // Epoch changed, reset the counter
+		} catch {
+			return 0; // Ignore parse errors
+		}
+	}
+
+	/**
+	 * Count consecutive failed monitor events from the database per session origin.
+	 * Issue #780: derive from durable failure rows to survive gateway restarts.
+	 * Issue #3: count per session origin, not per monitor across all event types.
+	 * Issue #5: skip unfinished (batched/queued) events.
+	 * Issue #6: bound the query with database parameters instead of selecting all rows.
+	 * Codex P2 #1: exclude overlap-skipped events from failure-streak boundaries.
+	 * Codex P2 #2: page through rows so interleaved other-origin events cannot hide a same-origin streak.
+	 * Issue #780 P2 #2 (snowykr): scope the streak itself to the epoch captured on each
+	 * event row at admission, not just the escalation marker key. A rotation therefore
+	 * starts a fresh streak: N-1 failures in epoch E plus 1 failure in epoch E+1 must
+	 * NOT escalate, because the rotation replaced the poisoned session and is a
+	 * recovery boundary.
+	 */
+	#countConsecutiveFailures(
+		monitorId: string,
+		sessionOriginKey: string,
+		epoch: number,
+	): { count: number; latestFailureEventId?: string; sawSuccess?: boolean } {
+		const monitor = this.#registry.get(monitorId);
+		if (!monitor?.enabled) return { count: 0 };
+
+		// Count consecutive recent failures on this monitor, filtered by session origin
+		// AND the epoch live when each event was admitted. Other origins' and other
+		// epochs' rows are skipped, so read newest-first in pages until the streak ends,
+		// reaches the threshold, or the history runs out: interleaved events never hide
+		// a streak and a rotation always splits one.
+		const pageSize = MONITOR_FAILED_EVENT_ESCALATION_THRESHOLD * 4;
+		let count = 0;
+		let latestFailureEventId: string | undefined;
+		for (let offset = 0; ; offset += pageSize) {
+			const page = this.#database.monitors.eventRows(monitorId, "newest", false, pageSize, offset);
+			for (const row of page) {
+				// Issue #3: only count failures for this specific session origin
+				if (row.session_origin_key !== sessionOriginKey) continue;
+				// Issue #780 P2 #2: only count failures admitted under this epoch. The epoch
+				// is stamped on the row at admission time, so a rotation splits the streak
+				// even when the failure rows themselves survive the rotation.
+				if (row.escalation_epoch !== epoch) continue;
+				// Codex P2 #1: overlap-skipped events are scheduling outcomes, not failures
+				if (row.stage === "skipped") continue;
+				if (row.stage === "failed_no_retry" || row.stage === "contract_unmet") {
+					latestFailureEventId ??= row.event_id;
+					count++;
+					if (count >= MONITOR_FAILED_EVENT_ESCALATION_THRESHOLD) return { count, latestFailureEventId };
+					continue;
+				}
+				// Only a terminal success closes a streak. Retryable `failed` and every
+				// other nonterminal stage remain undecided until a later transition.
+				if (row.stage === "delivered" || row.stage === "authored_no_delivery")
+					return { count, latestFailureEventId, sawSuccess: true };
+			}
+			if (page.length < pageSize) return { count, latestFailureEventId };
+		}
+	}
+
+	/**
+	 * Track a failed monitor event and check if escalation is needed.
+	 * Issue #780: when K consecutive events fail, escalate once per streak.
+	 */
+	/** Feed a terminal failure into the escalation streak; a removed monitor has no origin left to escalate. */
+	#trackTerminalFailure(
+		row: Pick<MonitorEventDbRow, "monitor_id" | "session_origin_key" | "escalation_epoch">,
+	): boolean {
+		const monitor = this.#registry.get(row.monitor_id);
+		if (!monitor || !row.session_origin_key || row.escalation_epoch === null) return true;
+		// Issue #780 P2 #2: use the epoch captured on the event row at admission, not
+		// the binding's current epoch — by the time a failure settles, the binding may
+		// already have rotated to a new epoch, and that failure belongs to the old one.
+		return this.#trackConsecutiveFailedEvent(row.session_origin_key, row.monitor_id, row.escalation_epoch);
+	}
+
+	#trackConsecutiveFailedEvent(sessionOriginKey: string, monitorId: string, epoch: number): boolean {
+		const state = this.#safetyState(sessionOriginKey);
+		const { count: consecutiveCount, latestFailureEventId } = this.#countConsecutiveFailures(
+			monitorId,
+			sessionOriginKey,
+			epoch,
+		);
+
+		// Delivery confirmations also recheck the streak, including during journal replay.
+		if (consecutiveCount === 0) return true;
+		console.error(
+			`monitor failure streak for ${sessionOriginKey} (monitor ${monitorId}): consecutive_failures=${consecutiveCount}/${MONITOR_FAILED_EVENT_ESCALATION_THRESHOLD}`,
+		);
+
+		if (consecutiveCount < MONITOR_FAILED_EVENT_ESCALATION_THRESHOLD || !latestFailureEventId) return true;
+		const escalationKey = this.#database.monitors.escalationKey(sessionOriginKey, monitorId, epoch);
+		const prior = this.#database.core.metaGet(escalationKey);
+		if (prior !== undefined) {
+			if (!this.#database.monitors.escalationRecovered(prior, monitorId, sessionOriginKey, epoch)) {
+				state.escalatedForCurrentStreak = true;
+				return true;
+			}
+			// Keep the old marker until the replacement notice and marker commit atomically.
+			state.escalatedForCurrentStreak = false;
+		}
+		if (
+			!this.#emitMonitorEscalation(
+				prior,
+				monitorId,
+				consecutiveCount,
+				escalationKey,
+				latestFailureEventId,
+				sessionOriginKey,
+				epoch,
+			)
+		)
+			return false;
+		console.error(
+			`monitor escalation triggered for ${sessionOriginKey} (monitor ${monitorId}): consecutive_failures=${consecutiveCount}`,
+		);
+		state.escalatedForCurrentStreak = true;
+		return true;
+	}
+
+	/**
+	 * Emit an operator escalation for consecutive monitor failures.
+	 * Issue #780: wire to the existing operator escalation path.
+	 * Returns true if escalation was durably persisted, false otherwise.
+	 */
+	#emitMonitorEscalation(
+		expectedMarker: string | undefined,
+		monitorId: string,
+		failureCount: number,
+		escalationKey: string,
+		eventId: string,
+		sessionOriginKey: string,
+		epoch: number,
+	): boolean {
+		const monitor = this.#registry.get(monitorId);
+		if (!monitor) return false;
+
+		const target = monitor.channelTarget ?? this.#ownerTarget;
+		if (!target) return false;
+
+		const message = `[monitor escalation] The monitor "${monitor.name}" (${monitorId}) has failed ${failureCount} consecutive times. Please investigate and consider rolling the session.`;
+		// Generate deliveryId first so it's included in both live delivery and outbox persistence
+		const deliveryId = crypto.randomUUID();
+		const payload: ChatMessagePayload = {
+			turnId: crypto.randomUUID(),
+			origin: target.origin,
+			role: "assistant",
+			text: message,
+			final: true,
+			deliveryId,
+		};
+
+		// Issue #780, P2 #4: Persist escalation BEFORE calling live delivery callback.
+		// This ensures that if a crash/failure occurs between persistence and delivery,
+		// the durable outbox will still have the message for retry, guaranteeing one-per-streak delivery.
+		try {
+			const admitted = this.#database.transaction((tx) => {
+				// Another reconciler may have claimed or reset this streak since the history read.
+				if (this.#database.core.metaGet(escalationKey) !== expectedMarker) return false;
+				// A delayed confirmation can split the streak without changing an absent marker.
+				// Leave the check journaled for replay rather than enqueue a stale alert.
+				const current = this.#countConsecutiveFailures(monitorId, sessionOriginKey, epoch);
+				if (current.count !== failureCount || current.latestFailureEventId !== eventId) return false;
+				const enqueued = this.#database.outbox.enqueue(
+					tx,
+					{
+						deliveryId,
+						turnId: payload.turnId,
+						originKey: originKey(target.origin),
+						payloadJson: JSON.stringify(payload),
+					},
+					this.#now(),
+				);
+				// Mark escalation as sent durably only after outbox enqueue succeeds
+				if (enqueued) {
+					const boundary = this.#database.monitors.escalationBoundary(eventId);
+					this.#database.core.metaSet(
+						escalationKey,
+						JSON.stringify({ escalatedAt: this.#now(), monitorId, eventId, ...boundary }),
+					);
+				}
+				return enqueued;
+			});
+
+			// Only deliver to live adapters if persistence succeeded
+			if (!admitted) {
+				return false;
+			}
+
+			// Persistence succeeded; now deliver to live adapters
+			this.#delivery.markInflight(deliveryId);
+			try {
+				this.#deliver?.(payload);
+			} catch (error) {
+				this.#recordReadinessFailure({
+					code: "monitor_escalation_delivery_failed",
+					detail: `escalation delivery failed: ${failureDetail(error)}`,
+					originKey: originKey(target.origin),
+					at: this.#now(),
+				});
+				// Delivery to live clients failed, but it's persisted in the outbox for retry
+			}
+			return true; // Persistence succeeded, even if live delivery had issues
+		} catch (error) {
+			this.#recordReadinessFailure({
+				code: "monitor_escalation_persistence_failed",
+				detail: `escalation persistence failed: ${failureDetail(error)}`,
+				originKey: originKey(target.origin),
+				at: this.#now(),
+			});
+			return false;
+		}
+	}
+
+	/**
+	 * Reset the failed event counter when a successful dispatch happens.
+	 * Issue #780: a success clears the failure streak and the escalation flag.
+	 * Issue #780 P2 #2: use epoch-scoped escalation keys so clearing only affects the current epoch.
+	 */
+	#clearConsecutiveFailedEventCount(sessionOriginKey: string, monitorId: string, capturedEpoch?: number): void {
+		const state = this.#safetyState(sessionOriginKey);
+		const currentBinding = this.#database.bindings.getSessionRecord(sessionOriginKey);
+		const epoch = capturedEpoch ?? currentBinding?.epoch ?? 0;
+		const { count, sawSuccess } = this.#countConsecutiveFailures(monitorId, sessionOriginKey, epoch);
+
+		// An empty history after retention is not evidence of recovery.
+		if (count === 0 && sawSuccess) {
+			const escalationKey = this.#database.monitors.escalationKey(sessionOriginKey, monitorId, epoch);
+			this.#database.core.metaDelete(escalationKey);
+			state.escalatedForCurrentStreak = false;
+		}
+	}
+
 	/**
 	 * THE ONE monitor-session failure classifier and native-compaction request
 	 * point (issue #68).
@@ -2763,9 +3686,10 @@ export class MonitorPropagator {
 			const prefix = sessionOriginKey ? `monitor_retired_session:${sessionOriginKey}:` : "monitor_retired_session:";
 			const records = this.#database.core.metaKeysInRange(prefix, `${prefix}\uffff`).flatMap((key) => {
 				const raw = this.#database.core.metaGet(key);
-				let record = raw === undefined ? undefined : parseRetiredSession(raw);
+				if (raw === undefined) return [];
+				let record = parseRetiredSession(raw);
 				// Repair an invalid logical counter without granting authority to any other invalid fields.
-				if (!record && raw !== undefined) {
+				if (!record) {
 					try {
 						const value = JSON.parse(raw);
 						if (value && typeof value === "object" && "lastAttemptAt" in value) {
@@ -2784,7 +3708,7 @@ export class MonitorPropagator {
 				} catch {
 					return [];
 				}
-				return [{ key, raw: raw!, record, sessionOriginKey: recordOriginKey }];
+				return [{ key, raw, record, sessionOriginKey: recordOriginKey }];
 			});
 			records.sort(
 				(a, b) =>
@@ -3025,6 +3949,26 @@ export class MonitorPropagator {
 				return undefined;
 			}
 		}
+		// Keep a still-starting create on its current scope, but don't let a create
+		// that exceeded the same readiness budget used by SessionPort block recovery.
+		const boundEpoch = this.#database.bindings.getSessionRecord(sessionOriginKey)?.epoch ?? 0;
+		const pendingCreate = this.#hasPendingCreateIntent(sessionOriginKey, boundEpoch);
+		const pendingCreateExceededReadiness =
+			pendingCreate &&
+			(this.#sessionPort.pendingSessionCreateExceededReadiness?.({ originKey: sessionOriginKey, epoch: boundEpoch }) ??
+				false);
+		if (pendingCreate && !pendingCreateExceededReadiness) {
+			console.error(
+				`monitor session roll blocked for ${sessionOriginKey} (monitor ${monitor.monitorId}): reason=${reason} pending_create=true epoch=${boundEpoch}`,
+			);
+			// A create still within its readiness budget may resolve under this scope.
+			return undefined;
+		}
+		if (pendingCreateExceededReadiness)
+			console.warn(
+				`monitor session roll proceeding for ${sessionOriginKey} (monitor ${monitor.monitorId}): reason=${reason} pending_create=readiness_exceeded epoch=${boundEpoch}`,
+			);
+
 		// Build the digest BEFORE the roll: it reads durable authored notes, which
 		// the roll does not touch, but reading first keeps the ordering obvious.
 		const digest = buildMonitorCompactionDigest({
@@ -3089,6 +4033,7 @@ export class MonitorPropagator {
 		state.protocolFailures = 0;
 		state.busyFailures = 0;
 		state.priorRunBusyFailures = 0;
+		// Rotation alone is not evidence that the next bind will succeed.
 		state.turns = 0;
 		state.lastContextTokens = undefined;
 		console.info(
@@ -3199,9 +4144,10 @@ export class MonitorPropagator {
 					this.#database.monitors.eventUpdate(tx, eventId, terminalStage);
 					return false;
 				}
-				const target = monitor?.channelTarget ?? this.#ownerTarget;
+				const target = monitor ? resolvePublicationTarget(monitor, this.#ownerTarget) : this.#ownerTarget;
 				let batchId = current.batch_id;
 				const needsDelivery = !batchId || !this.#database.outbox.hasForTurn(batchId);
+				const storedFact = this.#database.monitors.authoredFact(eventId);
 				// An admitted delivery can still settle after its monitor disappears.
 				if (!monitor && needsDelivery) {
 					if (
@@ -3239,7 +4185,22 @@ export class MonitorPropagator {
 					// cannot settle siblings still missing their delivery.
 					batchId = crypto.randomUUID();
 					const deliveryId = crypto.randomUUID();
-					recovered = monitorDelivery(monitor, target.origin, batchId, deliveryId, storedOutput);
+					if (
+						storedFact &&
+						!this.#database.outbox.reserveMonitorFact(
+							tx,
+							deliveryId,
+							monitor.monitorId,
+							originKey(target.origin),
+							storedFact.factKey,
+							storedFact.revision,
+						)
+					) {
+						terminalStage = "authored_no_delivery";
+						this.#database.monitors.eventUpdate(tx, eventId, terminalStage);
+						return false;
+					}
+					recovered = monitorDelivery(target, target.origin, batchId, deliveryId, storedOutput);
 					this.#database.outbox.enqueue(
 						tx,
 						{
@@ -3298,6 +4259,38 @@ export class MonitorPropagator {
 			console.error("monitor readiness observer failed");
 		}
 	}
+	/** Keep the category's latest observation tied to a live monitor session, without renewing its TTL. */
+	refreshBindReadiness(recoveredOrigin?: string): void {
+		const now = this.#now();
+		let removed: string | undefined;
+		let latest: { originKey: string; at: number; detail: string } | undefined;
+		for (const [key, evidence] of this.#degradedBindOrigins) {
+			const monitor = this.#registry.get(evidence.monitorId);
+			if (
+				key === recoveredOrigin ||
+				now < evidence.at ||
+				now - evidence.at >= FUNCTIONAL_READINESS_WINDOW_MS ||
+				!monitor?.enabled ||
+				originKey(monitorOriginForEvent(monitor, evidence.eventType)) !== key
+			) {
+				this.#degradedBindOrigins.delete(key);
+				removed = key;
+			} else if (!latest || evidence.at >= latest.at) {
+				latest = { originKey: key, at: evidence.at, detail: evidence.detail };
+			}
+		}
+		if (latest) {
+			if (removed) this.#recordReadinessFailure({ ...latest, code: "monitor_bind_degraded" });
+			return;
+		}
+		const cleared = recoveredOrigin ?? removed;
+		if (!cleared) return;
+		try {
+			this.#onFirstAttemptBindSuccess?.({ originKey: cleared, at: now });
+		} catch {
+			console.error("monitor readiness observer failed");
+		}
+	}
 	#recordReadinessFailure(input: {
 		readonly code: string;
 		readonly detail: string;
@@ -3316,7 +4309,7 @@ export class MonitorPropagator {
 		note: string,
 	): boolean {
 		if (isSilentNote(note)) return false;
-		if (!monitor.channelTarget && !this.#ownerTarget) return true;
+		if (!resolvePublicationTarget(monitor, this.#ownerTarget)) return true;
 		return !this.#isContractEcho(monitor, event, note);
 	}
 	#isContractEcho(
@@ -3441,6 +4434,20 @@ function isDurableNoSendFailureForOperation(
 	return failure.session_id === sessionId && failure.op_ref === opRef;
 }
 
+/**
+ * True when the error is a bind-phase timeout or broker unavailability.
+ * Issue #780: detect poisoned session keys where every bind for an epoch
+ * times out and never recovers without a rebind.
+ */
+function isBindTimeoutError(error: unknown): boolean {
+	if (error instanceof SessionReadinessTimeoutError) return true;
+	const message = error instanceof Error ? error.message : String(error);
+	return (
+		(message.includes("timeout") || message.includes("timed out")) &&
+		(message.includes("broker_unavailable") || message.includes("GjcCliUnavailableError"))
+	);
+}
+
 function failureCode(error: unknown, failureClass: AuthoringFailureClass, phase: string): DispatchFailureCode {
 	const step = phase === "request" ? sessionRequestStep(error) : undefined;
 	if (
@@ -3451,6 +4458,9 @@ function failureCode(error: unknown, failureClass: AuthoringFailureClass, phase:
 		(isRelayTransportFailure(error) && step === undefined)
 	)
 		return "authoring_result_unreadable";
+	// Capacity expired before send() could create an intent. Only this step
+	// proves non-admission; later timeouts must preserve the operation.
+	if (step === "attach" && error instanceof SessionRequestTimeoutError) return "session_busy";
 	if (isSessionHostUnavailable(error)) return "session_host_unavailable";
 	if (isWedgedSubmissionError(error) || isPriorRunBusyTerminalFailure(error)) return "session_submission_wedged";
 	if (error instanceof BrokerAuthorityError) return "broker_authority_refused";
@@ -3485,11 +4495,23 @@ function failureCode(error: unknown, failureClass: AuthoringFailureClass, phase:
 		if (phase === "bind" || phase === "configure") return "session_bind_failed";
 		if (phase === "request") return "authoring_turn_failed";
 	}
+	// Local queue congestion is a bind/configuration failure, not evidence of a poisoned session.
+	if (isCliQueueTimeout(error) || isBrokerUnavailable(error)) {
+		if (phase === "bind" || phase === "configure") return "session_bind_failed";
+		if (phase === "request") return "authoring_turn_failed";
+	}
 	const message = error instanceof Error ? error.message : String(error);
 	if (message.includes("session send") || message.includes("SessionPort")) return "authoring_turn_failed";
 	if (message.includes("session bind")) return "session_bind_failed";
-	if (/timeout|timed out|tool failed|external tool|lock/i.test(message)) return "executor_failed";
+	// A bind-phase error with executor evidence in its message (the classifier's
+	// timeout/tool markers) stays an executor failure: #recordAuthoringFailure
+	// keeps feeding the executor bucket that deliberately never touches the
+	// session. Everything else bind/configure is a bind failure, not an opaque
+	// internal_error.
+	if (failureClass === "executor" && /timeout|timed out|tool failed|external tool|lock/i.test(message))
+		return "executor_failed";
 	if (step !== undefined) return "authoring_turn_failed";
+	if (phase === "bind" || phase === "configure") return "session_bind_failed";
 	return "internal_error";
 }
 
@@ -3729,6 +4751,7 @@ function parseAuthoringTurnPointer(raw: string): AuthoringTurnPointer | undefine
 		sessionId: record.sessionId,
 		opRef: record.opRef,
 		eventIds,
+		...(typeof record.manualCron === "boolean" ? { manualCron: record.manualCron } : {}),
 		...(record.sizeRolled === true ? { sizeRolled: true } : {}),
 	};
 }
@@ -3743,13 +4766,13 @@ function sameAuthoringTurn(left: AuthoringTurnPointer, right: AuthoringTurnPoint
 }
 
 function monitorDelivery(
-	monitor: MonitorRecord,
+	target: MonitorChannelTarget,
 	origin: OriginRef,
 	turnId: string,
 	deliveryId: string,
 	text: string,
 ): ChatMessagePayload {
-	const mentions = (monitor.channelTarget?.mentionUserIds ?? []).map((id) => `<@${id}>`).join(" ");
+	const mentions = (target.mentionUserIds ?? []).map((id) => `<@${id}>`).join(" ");
 	return { turnId, origin, role: "assistant", text: mentions ? `${mentions} ${text}` : text, final: true, deliveryId };
 }
 
@@ -3760,8 +4783,51 @@ function monitorOriginForEvent(monitor: MonitorRecord, eventType: string): Origi
 	);
 }
 
+function sessionOriginKeyForEvent(monitor: MonitorRecord, eventType: string): string | undefined {
+	try {
+		return originKey(monitorOriginForEvent(monitor, eventType));
+	} catch {
+		return undefined;
+	}
+}
+
 function monitorReadinessOriginKey(monitorId: string): string {
 	return originKey(monitorSessionOrigin(monitorId, CATCH_ALL_EVENT_ORIGIN.conversationId));
+}
+
+function cliFailureDiagnostic(error: unknown): {
+	operation?: string;
+	cliSubcommand?: string;
+	queueWaitMs?: number;
+	queueLength?: number;
+	poolOccupancy?: number;
+	poolSize?: number;
+} {
+	const fields = error !== null && typeof error === "object" ? (error as Record<string, unknown>) : {};
+	const message = error instanceof Error ? error.message : "";
+	const numberValue = (value: unknown): number | undefined => {
+		const number = typeof value === "number" ? value : typeof value === "string" ? Number(value) : Number.NaN;
+		return Number.isSafeInteger(number) && number >= 0 ? number : undefined;
+	};
+	const numberFromMessage = (pattern: RegExp): number | undefined => numberValue(message.match(pattern)?.[1]);
+	const operation =
+		typeof fields.operation === "string"
+			? fields.operation
+			: message.match(/\boperation=([a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*)\b/)?.[1];
+	const cliSubcommand = message.match(/\bcliSubcommand="([a-z][a-z0-9_]*(?: [a-z][a-z0-9_]*)?)"/)?.[1];
+	const occupancy = message.match(/\boccupancy=(\d+)(?:\/(\d+))?/);
+	const queueWaitMs = numberValue(fields.queueWaitMs) ?? numberFromMessage(/\bqueueWaitMs=(\d+)\b/);
+	const queueLength = numberValue(fields.queueLength) ?? numberFromMessage(/\bqueue=(\d+)\b/);
+	const poolOccupancy = numberValue(fields.poolOccupancy) ?? numberValue(occupancy?.[1]);
+	const poolSize = numberValue(fields.poolSize) ?? numberValue(occupancy?.[2]);
+	return {
+		...(operation && /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*$/.test(operation) ? { operation } : {}),
+		...(cliSubcommand ? { cliSubcommand } : {}),
+		...(queueWaitMs !== undefined ? { queueWaitMs } : {}),
+		...(queueLength !== undefined ? { queueLength } : {}),
+		...(poolOccupancy !== undefined ? { poolOccupancy } : {}),
+		...(poolSize !== undefined ? { poolSize } : {}),
+	};
 }
 
 /** Extract a bounded, sanitized lower-level diagnosis without persisting raw error payloads. */
@@ -3858,7 +4924,12 @@ export function failureDetail(error: unknown): string {
 		const found: Record<string, unknown>[] = [];
 		const seen = new Set<object>();
 		const visit = (candidate: unknown, depth: number, inCause: boolean): void => {
-			if (depth > 4 || candidate === null || typeof candidate !== "object" || seen.has(candidate)) return;
+			if (depth > 4) return;
+			if (typeof candidate === "string") {
+				if (inCause) found.push({ message: candidate });
+				return;
+			}
+			if (candidate === null || typeof candidate !== "object" || seen.has(candidate)) return;
 			seen.add(candidate);
 			const fields = object(candidate);
 			if (inCause) found.push(fields);
@@ -3869,9 +4940,15 @@ export function failureDetail(error: unknown): string {
 		return found;
 	};
 	const causes = nestedCauses(error);
+	// Untrusted cause/detail codes and messages must not leak credential or
+	// env-shaped tokens (#657), whether at the top level or inside a cause chain.
+	const unsafeGenericMessage =
+		/(?:^|[^A-Za-z0-9])(?:[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+|[A-Z]{6,}|[A-Za-z0-9_-]{32,})(?=$|[^A-Za-z0-9])/;
 	const safeCode = (value: unknown): string | undefined => {
 		const token = sdkToken(value);
-		return token !== undefined && sanitizeDiagnostic(token) === token ? token : undefined;
+		return token !== undefined && sanitizeDiagnostic(token) === token && !unsafeGenericMessage.test(token)
+			? token
+			: undefined;
 	};
 	const causeCode = causes
 		.slice()
@@ -3884,18 +4961,30 @@ export function failureDetail(error: unknown): string {
 		if (!cleaned || cleaned === causeCode) return undefined;
 		return cleaned;
 	};
-	// A top-level message is recorded only for classes that build it from fixed
-	// text and numbers. Every other message can carry operation ids or remote
-	// text (SessionTerminalError, RelayRefusedError, plain Error).
+	// A plain Error's top-level message is only a fallback when a cause chain
+	// exists without a message. Fixed-text classes keep their messages
+	// unconditionally; a cause-less plain Error stays body-free (public-safe).
+	const genericMessage = (value: unknown): string | undefined => {
+		const cleaned = safeMessage(value);
+		if (!cleaned || unsafeGenericMessage.test(cleaned)) return undefined;
+		return cleaned;
+	};
+	// Named classes that build their message from fixed text and numbers are
+	// safe to record directly. Other classes can carry operation ids or remote
+	// text (SessionTerminalError, RelayRefusedError, unlisted subclasses).
 	const messageSourceClasses = new Set(["RelayHelloError", "ModelNotSelectedError", "SessionContractError"]);
+	const topLevelMessage = (): string | undefined => {
+		if (!(error instanceof Error)) return undefined;
+		if (messageSourceClasses.has(name)) return safeMessage(error.message);
+		return rawName === "Error" && causes.length > 0 ? genericMessage(error.message) : undefined;
+	};
 	const message =
 		causes
 			.slice()
 			.reverse()
-			.flatMap((fields) => [fields.runtimeMessage, fields.message, fields.reason])
-			.map(safeMessage)
-			.find((candidate) => candidate !== undefined) ??
-		(messageSourceClasses.has(name) && error instanceof Error ? safeMessage(error.message) : undefined);
+			.flatMap((fields) => [fields.runtimeMessage, fields.message, fields.reason, fields.detail])
+			.map(genericMessage)
+			.find((candidate) => candidate !== undefined) ?? topLevelMessage();
 	const outcomeBody = object(terminal.outcome);
 	// #178: a GjcCliError carries the SDK envelope code in `details`, and a
 	// terminal status carries it in `error.code` or `outcome.code`. Those are the

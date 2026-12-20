@@ -31,8 +31,8 @@ export class WebhookIdempotencyConflict extends Error {
 	}
 }
 
-function webhookReceiptKey(monitorId: string, key: string): string {
-	return `monitor_webhook_receipt:${JSON.stringify([monitorId, key])}`;
+function receiptKey(scope: "webhook" | "callback" | "native", monitorId: string, key: string): string {
+	return `monitor_${scope}_receipt:${JSON.stringify([monitorId, key])}`;
 }
 
 // Canonicalize parsed JSON, including nested objects, without changing array order.
@@ -44,6 +44,16 @@ function canonicalJson(value: unknown): string {
 			.map((key) => `${JSON.stringify(key)}:${canonicalJson((value as Record<string, unknown>)[key])}`)
 			.join(",")}}`;
 	return JSON.stringify(value);
+}
+
+/** Durable unresolved interval recorded without dispatch when evidence is missing or refused. */
+export interface MonitorCoverageObligationRow {
+	readonly monitorId: string;
+	readonly eventType: string;
+	readonly payloadJson: string;
+	readonly firedAt: string;
+	readonly code: string;
+	readonly detail: string;
 }
 
 /** Durable cron catch-up diagnostics for one monitor (issue #157), stored in `meta`. */
@@ -114,9 +124,9 @@ export interface MonitorFailureOptions {
  * - failed: the last dispatch attempt failed; reconcile redispatches.
  * - failed_no_retry: dispatch failed and reconcile will not retry it again
  *   (reclaim budget exhausted); operator-visible terminal state.
- * - skipped: terminal — the monitor's overlap policy is `skip` and an earlier
- *   event of the same monitor was still awaiting authoring when this one
- *   fired (`skipped_by` names it). A scheduling outcome, never a failure.
+ * - skipped: terminal — overlap policy kept an earlier event, or a newer
+ *   scheduled slot superseded this slot before its first dispatch.
+ *   `skipped_by` names the retained event. A scheduling outcome, never a failure.
  * - contract_unmet: terminal — the authored note only restated the contract
  *   and provided no new evidence of work.
  */
@@ -161,6 +171,7 @@ export interface MonitorEventDbRow {
 	readonly event_id: string;
 	readonly monitor_id: string;
 	readonly event_type: string;
+	readonly session_origin_key: string | null;
 	readonly payload_json: string;
 	readonly fired_at: string;
 	readonly stage: string;
@@ -169,6 +180,8 @@ export interface MonitorEventDbRow {
 	readonly skipped_by: string | null;
 	readonly updated_at: string;
 	readonly procedure_json: string | null;
+	/** Admission epoch; 0 for a new binding, null for unknown legacy provenance. */
+	readonly escalation_epoch: number | null;
 }
 
 const REPLAYABLE_MONITOR =
@@ -253,6 +266,20 @@ export class MonitorsGroup {
 			return false;
 		});
 		saveCoverage(this.#core, monitorId, state);
+	}
+
+	/** Create a terminal event and its coverage gap without dispatch: an explicit unresolved obligation. */
+	recordCoverageObligation(tx: WriteTx, row: MonitorCoverageObligationRow): string {
+		const eventId = crypto.randomUUID();
+		this.eventCreate(tx, {
+			eventId,
+			monitorId: row.monitorId,
+			eventType: row.eventType,
+			payloadJson: row.payloadJson,
+			firedAt: row.firedAt,
+		});
+		this.eventTerminalFail(tx, eventId, row.code, row.detail);
+		return eventId;
 	}
 
 	claimCoverageEscalation(_tx: WriteTx, monitorId: string, eventId: string): boolean {
@@ -378,11 +405,15 @@ export class MonitorsGroup {
 			serviceTier: string | null;
 			procedureFilesJson?: string | null;
 			contextRollTokens?: number | null;
+			publicationJson?: string | null;
+			changeOnlyPolicy?: boolean;
+			createdAt?: string;
 		},
-	): void {
+	): string {
+		const createdAt = row.createdAt ?? new Date().toISOString();
 		this.#db
 			.prepare(
-				"INSERT INTO monitors (monitor_id, name, trigger_json, event_types_json, burst_policy, overlap, channel_target_json, enabled, created_at, instruction, model_json, service_tier, procedure_files_json, context_roll_tokens) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+				"INSERT INTO monitors (monitor_id, name, trigger_json, event_types_json, burst_policy, overlap, channel_target_json, enabled, created_at, instruction, model_json, service_tier, procedure_files_json, context_roll_tokens, publication_json, change_only_policy) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 			)
 			.run(
 				tx,
@@ -394,13 +425,16 @@ export class MonitorsGroup {
 				row.overlap ?? "queue",
 				row.channelTargetJson,
 				row.enabled ? 1 : 0,
-				new Date().toISOString(),
+				createdAt,
 				row.instruction,
 				row.modelJson,
 				row.serviceTier,
 				row.procedureFilesJson ?? null,
 				row.contextRollTokens ?? null,
+				row.publicationJson ?? null,
+				row.changeOnlyPolicy ? 1 : 0,
 			);
+		return createdAt;
 	}
 
 	rows(): Array<{
@@ -418,10 +452,12 @@ export class MonitorsGroup {
 		service_tier: string | null;
 		procedure_files_json: string | null;
 		context_roll_tokens: number | null;
+		publication_json: string | null;
+		change_only_policy: number;
 	}> {
 		return this.#db
 			.prepare(
-				"SELECT monitor_id, name, trigger_json, event_types_json, burst_policy, overlap, channel_target_json, enabled, created_at, instruction, model_json, service_tier, procedure_files_json, context_roll_tokens FROM monitors ORDER BY created_at",
+				"SELECT monitor_id, name, trigger_json, event_types_json, burst_policy, overlap, channel_target_json, enabled, created_at, instruction, model_json, service_tier, procedure_files_json, context_roll_tokens, publication_json, change_only_policy FROM monitors ORDER BY created_at",
 			)
 			.all() as Array<{
 			monitor_id: string;
@@ -438,23 +474,17 @@ export class MonitorsGroup {
 			service_tier: string | null;
 			procedure_files_json: string | null;
 			context_roll_tokens: number | null;
+			publication_json: string | null;
+			change_only_policy: number;
 		}>;
 	}
 
 	row(monitorId: string): ReturnType<MonitorsGroup["rows"]>[number] | undefined {
 		return (this.#db
 			.prepare(
-				"SELECT monitor_id, name, trigger_json, event_types_json, burst_policy, overlap, channel_target_json, enabled, created_at, instruction, model_json, service_tier, procedure_files_json, context_roll_tokens FROM monitors WHERE monitor_id = ?",
+				"SELECT monitor_id, name, trigger_json, event_types_json, burst_policy, overlap, channel_target_json, enabled, created_at, instruction, model_json, service_tier, procedure_files_json, context_roll_tokens, publication_json, change_only_policy FROM monitors WHERE monitor_id = ?",
 			)
 			.get(monitorId) ?? undefined) as ReturnType<MonitorsGroup["rows"]>[number] | undefined;
-	}
-
-	/** The stored channel target JSON; `undefined` when no such monitor exists. */
-	channelTargetJson(monitorId: string): string | null | undefined {
-		const row = this.#db.prepare("SELECT channel_target_json FROM monitors WHERE monitor_id = ?").get(monitorId) as {
-			channel_target_json: string | null;
-		} | null;
-		return row ? row.channel_target_json : undefined;
 	}
 
 	update(
@@ -472,12 +502,14 @@ export class MonitorsGroup {
 			serviceTier: string | null;
 			procedureFilesJson: string | null;
 			contextRollTokens: number | null;
+			publicationJson?: string | null;
+			changeOnlyPolicy?: boolean;
 		},
 	): boolean {
 		return (
 			this.#db
 				.prepare(
-					"UPDATE monitors SET name = ?, trigger_json = ?, event_types_json = ?, burst_policy = ?, channel_target_json = ?, enabled = ?, instruction = ?, model_json = ?, service_tier = ?, procedure_files_json = ?, context_roll_tokens = ? WHERE monitor_id = ?",
+					"UPDATE monitors SET name = ?, trigger_json = ?, event_types_json = ?, burst_policy = ?, channel_target_json = ?, enabled = ?, instruction = ?, model_json = ?, service_tier = ?, procedure_files_json = ?, context_roll_tokens = ?, publication_json = ?, change_only_policy = ? WHERE monitor_id = ?",
 				)
 				.run(
 					tx,
@@ -492,6 +524,8 @@ export class MonitorsGroup {
 					row.serviceTier,
 					row.procedureFilesJson,
 					row.contextRollTokens,
+					row.publicationJson ?? null,
+					row.changeOnlyPolicy ? 1 : 0,
 					row.id,
 				).changes > 0
 		);
@@ -507,7 +541,7 @@ export class MonitorsGroup {
 	}
 
 	webhookReceipt(monitorId: string, key: string): WebhookAdmissionReceipt | undefined {
-		const stored = this.#core.metaGet(webhookReceiptKey(monitorId, key));
+		const stored = this.#core.metaGet(receiptKey("webhook", monitorId, key));
 		if (stored === undefined) return undefined;
 		const { eventId } = JSON.parse(stored) as { eventId: string };
 		return { eventId, state: "admitted" };
@@ -519,16 +553,53 @@ export class MonitorsGroup {
 		key: string,
 		row: Parameters<MonitorsGroup["eventCreate"]>[1],
 	): { eventId: string; created: boolean; skippedBy?: string } {
+		return this.#admit(tx, "webhook", key, row, true);
+	}
+
+	/**
+	 * Idempotent callback admission: the source event receipt and event row land in
+	 * one transaction, and a retried source event returns the already-admitted event.
+	 */
+	callbackAdmit(
+		tx: WriteTx,
+		key: string,
+		row: Parameters<MonitorsGroup["eventCreate"]>[1],
+	): { eventId: string; created: boolean; skippedBy?: string } {
+		return this.#admit(tx, "callback", key, row, false);
+	}
+
+	/**
+	 * Native checkpoint admission uses its own receipt scope so webhook idempotency keys
+	 * can never collide with or suppress a checkpoint admission.
+	 */
+	nativeAdmit(
+		tx: WriteTx,
+		key: string,
+		row: Parameters<MonitorsGroup["eventCreate"]>[1],
+	): { eventId: string; created: boolean; skippedBy?: string } {
+		return this.#admit(tx, "native", key, row, true);
+	}
+
+	#admit(
+		tx: WriteTx,
+		scope: "webhook" | "callback" | "native",
+		key: string,
+		row: Parameters<MonitorsGroup["eventCreate"]>[1],
+		conflictOnPayload: boolean,
+	): { eventId: string; created: boolean; skippedBy?: string } {
 		this.#core.assertActive(tx);
 		if (!/^[\x21-\x7e]{1,256}$/.test(key)) throw new Error("invalid idempotency key");
-		const metaKey = webhookReceiptKey(row.monitorId, key);
+		const metaKey = receiptKey(scope, row.monitorId, key);
+		const canonicalPayload = canonicalJson(JSON.parse(row.payloadJson));
+		// Native receipt identity is the consumed source; an eventTypes update must not
+		// turn a repeated checkpoint into a new event or a payload-conflict failure.
 		const hash = createHash("sha256")
-			.update(JSON.stringify([row.eventType, canonicalJson(JSON.parse(row.payloadJson))]))
+			.update(JSON.stringify(scope === "native" ? [canonicalPayload] : [row.eventType, canonicalPayload]))
 			.digest("hex");
 		const stored = this.#core.metaGet(metaKey);
 		if (stored !== undefined) {
-			const receipt = JSON.parse(stored) as { eventId: string; hash: string };
-			if (receipt.hash !== hash) throw new WebhookIdempotencyConflict();
+			const receipt = JSON.parse(stored) as { eventId: string; hash?: string };
+			if (conflictOnPayload && receipt.hash !== hash) throw new WebhookIdempotencyConflict();
 			return { eventId: receipt.eventId, created: false };
 		}
 		const skippedBy = this.eventCreate(tx, row);
@@ -542,6 +613,7 @@ export class MonitorsGroup {
 			eventId: string;
 			monitorId: string;
 			eventType: string;
+			sessionOriginKey?: string;
 			payloadJson: string;
 			firedAt: string;
 			overlap?: "queue" | "skip";
@@ -559,15 +631,20 @@ export class MonitorsGroup {
 			row.overlap === "skip"
 				? `(SELECT event_id FROM monitor_events WHERE monitor_id = ? AND stage IN (${IN_FLIGHT_MONITOR_STAGES}) AND ${REPLAYABLE_MONITOR} ORDER BY fired_at, rowid LIMIT 1)`
 				: "NULL";
+		// Event rows carry the epoch of their origin's session binding at admission
+		// time so the failure-streak count can be scoped to that epoch even after the
+		// binding rotates. COALESCE covers targetless events (no binding row) with 0.
 		const inserted = this.#db
 			.prepare(
-				`INSERT INTO monitor_events (event_id, monitor_id, event_type, payload_json, fired_at, stage, batch_id, skipped_by, updated_at) SELECT ?, ?, ?, ?, ?, CASE WHEN p.id IS NULL THEN 'admitted' ELSE 'skipped' END, NULL, p.id, ? FROM (SELECT ${predecessor} AS id) AS p RETURNING skipped_by`,
+				`INSERT INTO monitor_events (event_id, monitor_id, event_type, session_origin_key, escalation_epoch, payload_json, fired_at, stage, batch_id, skipped_by, updated_at) SELECT ?, ?, ?, ?, COALESCE((SELECT epoch FROM sessions WHERE origin_key = ?), 0), ?, ?, CASE WHEN p.id IS NULL THEN 'admitted' ELSE 'skipped' END, NULL, p.id, ? FROM (SELECT ${predecessor} AS id) AS p RETURNING skipped_by`,
 			)
 			.getWithWrite(
 				tx,
 				row.eventId,
 				row.monitorId,
 				row.eventType,
+				row.sessionOriginKey ?? null,
+				row.sessionOriginKey ?? null,
 				row.payloadJson,
 				row.firedAt,
 				new Date().toISOString(),
@@ -580,6 +657,20 @@ export class MonitorsGroup {
 			if (inserted?.skipped_by) this.#recordCoverageFailure(row.eventId, "overlap_skip");
 		}
 		return inserted?.skipped_by ?? undefined;
+	}
+
+	/** Capture an event's dispatch scope once; a later monitor update cannot reassign it. */
+	eventSetSessionOrigin(tx: WriteTx, eventId: string, sessionOriginKey: string): boolean {
+		const row = this.#db
+			.prepare("SELECT session_origin_key FROM monitor_events WHERE event_id = ?")
+			.getWithWrite(tx, eventId) as { session_origin_key: string | null } | null;
+		if (!row) return false;
+		if (row.session_origin_key !== null) return row.session_origin_key === sessionOriginKey;
+		return (
+			this.#db
+				.prepare("UPDATE monitor_events SET session_origin_key = ? WHERE event_id = ? AND session_origin_key IS NULL")
+				.run(tx, sessionOriginKey, eventId).changes === 1
+		);
 	}
 
 	#supersedeFailedPredecessors(tx: WriteTx, monitorId: string, successorId: string): void {
@@ -609,6 +700,7 @@ export class MonitorsGroup {
 				)
 				.run(tx, nowIso, event_id, nowIso).changes;
 			if (changed === 0) continue;
+			this.#core.metaSet(`monitor_escalation_pending:${event_id}`, "1");
 			this.failureRecord(
 				tx,
 				event_id,
@@ -685,7 +777,7 @@ WHERE excluded.acquired_at IS NOT NULL AND (SELECT expires_at FROM dispatch_leas
 		now = Date.now(),
 	): boolean {
 		if (!MONITOR_EVENT_STAGES.includes(stage)) throw new Error(`unknown monitor event stage: ${stage}`);
-		return (
+		const changed =
 			this.#db
 				.prepare(
 					`UPDATE monitor_events SET stage = ?, batch_id = COALESCE(?, batch_id), updated_at = ?
@@ -693,8 +785,113 @@ WHERE event_id = ? AND stage NOT IN ('delivered','authored_no_delivery','failed_
 SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l.lease_id = ? AND l.expires_at > ?
 )`,
 				)
-				.run(tx, stage, batchId, new Date(now).toISOString(), eventId, leaseId, new Date(now).toISOString()).changes > 0
-		);
+				.run(tx, stage, batchId, new Date(now).toISOString(), eventId, leaseId, new Date(now).toISOString()).changes >
+			0;
+		// A silent/no-target success is a recovery boundary: retain its escalation reevaluation
+		// durably with the transition so a later persistence failure or restart cannot lose it.
+		if (changed && stage === "authored_no_delivery") this.#core.metaSet(`monitor_escalation_pending:${eventId}`, "1");
+		return changed;
+	}
+
+	isScheduledSlot(row: MonitorEventDbRow): boolean {
+		return !!this.#db
+			.prepare("SELECT 1 FROM monitor_slots WHERE monitor_id = ? AND slot_at = ? AND event_id = ?")
+			.get(row.monitor_id, row.fired_at, row.event_id);
+	}
+
+	/** Whether an admitted or batched newer scheduled slot would supersede this row. */
+	scheduledSlotHasNewerSuccessor(eventId: string, batchId: string): boolean {
+		return !!this.#db
+			.prepare(
+				`SELECT 1 FROM monitor_events current
+				JOIN monitor_events newer ON newer.monitor_id = current.monitor_id AND newer.event_type = current.event_type
+				JOIN monitor_slots newer_slot ON newer_slot.event_id = newer.event_id AND newer_slot.monitor_id = newer.monitor_id AND newer_slot.slot_at = newer.fired_at
+				WHERE current.event_id = ? AND newer_slot.slot_at > current.fired_at
+				AND newer.stage IN ('admitted','batched')
+				AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'monitor_authoring_turn:' || newer.event_id)
+				AND newer.batch_id IS NOT ? LIMIT 1`,
+			)
+			.get(eventId, batchId);
+	}
+
+	newerOpenEvents(monitorId: string, eventType: string, firedAt: string, batchId: string): MonitorEventDbRow[] {
+		return this.#db
+			.prepare(
+				`SELECT * FROM monitor_events
+				WHERE monitor_id = ? AND event_type = ? AND fired_at > ?
+				AND stage IN ('admitted','batched') AND batch_id IS NOT ?
+				AND ${REPLAYABLE_MONITOR}
+				ORDER BY fired_at DESC, rowid DESC`,
+			)
+			.all(monitorId, eventType, firedAt, batchId) as MonitorEventDbRow[];
+	}
+
+	/** Supersede an unattempted scheduled slot only while its exact batch lease is live. */
+	eventSkipForNewerSlot(
+		tx: WriteTx,
+		eventId: string,
+		leaseId: string,
+		batchId: string,
+		now: number,
+		successorEventId?: string,
+	): string | undefined {
+		const nowIso = new Date(now).toISOString();
+		const sql = successorEventId
+			? `UPDATE monitor_events SET stage = 'skipped', skipped_by = ?, updated_at = ?
+				WHERE event_id = ? AND stage = 'batched' AND batch_id = ?
+				AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'monitor_authoring_turn:' || monitor_events.event_id)
+				AND EXISTS (SELECT 1 FROM monitor_events successor
+					WHERE successor.event_id = ? AND successor.monitor_id = monitor_events.monitor_id
+					AND successor.event_type = monitor_events.event_type AND successor.fired_at > monitor_events.fired_at
+					AND successor.stage IN ('admitted','batched')
+					AND NOT EXISTS (SELECT 1 FROM meta sm WHERE sm.key = 'monitor_authoring_turn:' || successor.event_id)
+					AND successor.batch_id IS NOT ?)
+				AND EXISTS (SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l.lease_id = ? AND l.expires_at > ?)
+				RETURNING skipped_by`
+			: `WITH successor AS (
+					SELECT newer.event_id FROM monitor_events current
+					JOIN monitor_events newer ON newer.monitor_id = current.monitor_id AND newer.event_type = current.event_type
+					JOIN monitor_slots newer_slot ON newer_slot.event_id = newer.event_id AND newer_slot.monitor_id = newer.monitor_id AND newer_slot.slot_at = newer.fired_at
+					WHERE current.event_id = ? AND newer_slot.slot_at > current.fired_at
+					AND newer.stage IN ('admitted','batched')
+					AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'monitor_authoring_turn:' || newer.event_id)
+					AND newer.batch_id IS NOT ?
+					ORDER BY newer_slot.slot_at DESC, newer.rowid DESC LIMIT 1
+				)
+				UPDATE monitor_events SET stage = 'skipped', skipped_by = (SELECT event_id FROM successor), updated_at = ?
+				WHERE event_id = ? AND stage = 'batched' AND batch_id = ?
+				AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'monitor_authoring_turn:' || monitor_events.event_id)
+				AND EXISTS (SELECT 1 FROM successor)
+				AND EXISTS (SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l.lease_id = ? AND l.expires_at > ?)
+				RETURNING skipped_by`;
+		const params = successorEventId
+			? [successorEventId, nowIso, eventId, batchId, successorEventId, batchId, leaseId, nowIso]
+			: [eventId, batchId, nowIso, eventId, batchId, leaseId, nowIso];
+		const changed = this.#db.prepare(sql).getWithWrite(tx, ...(params as [string, ...string[]])) as {
+			skipped_by: string;
+		} | null;
+		return changed?.skipped_by ?? undefined;
+	}
+
+	/** Earlier scheduled slots superseded by this event, including transitive links but not overlap skips. */
+	skippedSlotWindow(eventId: string): { oldest: string; count: number } | undefined {
+		const window = this.#db
+			.prepare(
+				`WITH RECURSIVE slots(event_id, monitor_id, event_type, fired_at, slot_at) AS (
+					SELECT e.event_id, e.monitor_id, e.event_type, e.fired_at, s.slot_at
+					FROM monitor_events e JOIN monitor_slots s ON s.event_id = e.event_id AND s.monitor_id = e.monitor_id AND s.slot_at = e.fired_at
+					WHERE e.event_id = ?
+					UNION
+					SELECT e.event_id, e.monitor_id, e.event_type, e.fired_at, s.slot_at
+					FROM slots newer JOIN monitor_events e ON e.skipped_by = newer.event_id
+					JOIN monitor_slots s ON s.event_id = e.event_id AND s.monitor_id = e.monitor_id AND s.slot_at = e.fired_at
+					WHERE e.stage = 'skipped' AND e.monitor_id = newer.monitor_id AND e.event_type = newer.event_type
+					AND s.slot_at < newer.slot_at
+				)
+				SELECT MIN(fired_at) AS oldest, COUNT(*) AS count FROM slots WHERE event_id != ?`,
+			)
+			.get(eventId, eventId) as { oldest: string | null; count: number } | null;
+		return window?.oldest != null ? { oldest: window.oldest, count: window.count } : undefined;
 	}
 
 	/** Fenced authored-output upsert; callers compose memory-intent writes in the same transaction. */
@@ -705,6 +902,7 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		note: string,
 		noDelivery = false,
 		now = Date.now(),
+		fact?: { readonly factKey: string; readonly revision: string },
 	): boolean {
 		const leasePredicate =
 			leaseId === ""
@@ -730,7 +928,8 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 				...leaseParams,
 			).changes;
 		if (changes === 0) return false;
-		this.authoredOutputCreate(tx, eventId, note);
+		if (noDelivery) this.#core.metaSet(`monitor_escalation_pending:${eventId}`, "1");
+		this.authoredOutputCreate(tx, eventId, note, fact);
 		return true;
 	}
 
@@ -786,6 +985,7 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			)
 			.run(tx, batchId, new Date(now).toISOString(), eventId, leaseId, new Date(now).toISOString()).changes;
 		if (changes === 0) return false;
+		this.#core.metaSet(`monitor_escalation_pending:${eventId}`, "1");
 		this.failureRecord(tx, eventId, code, detail);
 		return true;
 	}
@@ -797,6 +997,7 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			)
 			.run(tx, new Date().toISOString(), eventId).changes;
 		if (changes === 0) return false;
+		this.#core.metaSet(`monitor_escalation_pending:${eventId}`, "1");
 		this.failureRecord(tx, eventId, code, detail);
 		return true;
 	}
@@ -808,14 +1009,22 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		return row?.lease_id === leaseId && Date.parse(row.expires_at) > now;
 	}
 
+	eventExhaustRetries(tx: WriteTx, eventId: string): void {
+		this.eventUpdate(tx, eventId, "failed_no_retry");
+		// Terminal events leave eventsOpen(), so commit the escalation check with the transition.
+		this.#core.metaSet(`monitor_escalation_pending:${eventId}`, "1");
+	}
+
 	eventUpdate(tx: WriteTx, eventId: string, stage: MonitorEventStage, batchId: string | null = null): void {
 		if (!MONITOR_EVENT_STAGES.includes(stage)) throw new Error(`unknown monitor event stage: ${stage}`);
 		this.#core.assertNotQuarantined("monitor", eventId);
-		this.#db
+		const changed = this.#db
 			.prepare(
 				"UPDATE monitor_events SET stage = ?, batch_id = COALESCE(?, batch_id), updated_at = ? WHERE event_id = ? AND stage <> 'contract_unmet'",
 			)
-			.run(tx, stage, batchId, new Date().toISOString(), eventId);
+			.run(tx, stage, batchId, new Date().toISOString(), eventId).changes;
+		if (changed > 0 && stage === "authored_no_delivery")
+			this.#core.metaSet(`monitor_escalation_pending:${eventId}`, "1");
 		this.#recordCoverageFailure(eventId, stage);
 	}
 
@@ -827,11 +1036,14 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 	}
 
 	eventSettle(tx: WriteTx, eventId: string, stage: "delivered" | "authored"): boolean {
-		if (this.#db.prepare("SELECT 1 FROM broker_quarantine WHERE kind = 'monitor' AND subject_id = ?").get(eventId))
-			return false;
-		const row = this.#db.prepare("SELECT stage FROM monitor_events WHERE event_id = ?").get(eventId) as {
-			stage: string;
-		} | null;
+		const row = this.#db
+			.prepare(
+				`SELECT stage, monitor_id, session_origin_key, escalation_epoch FROM monitor_events WHERE event_id = ? AND ${REPLAYABLE_MONITOR}`,
+			)
+			.get(eventId) as Pick<
+			MonitorEventDbRow,
+			"stage" | "monitor_id" | "session_origin_key" | "escalation_epoch"
+		> | null;
 		if (!row) return false;
 		if (
 			stage === "delivered" &&
@@ -839,6 +1051,17 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		) {
 			this.eventUpdate(tx, eventId, "delivered");
 			if (row.stage === "failed_no_retry") this.#restoreCoveragePending(eventId);
+			// Commit recovery with confirmation, even if the post-commit callback never runs.
+			// A late acknowledgment must not clear a newer streak's marker.
+			if (row.session_origin_key && row.escalation_epoch !== null) {
+				const key = this.escalationKey(row.session_origin_key, row.monitor_id, row.escalation_epoch);
+				const marker = this.#core.metaGet(key);
+				if (marker && this.escalationRecovered(marker, row.monitor_id, row.session_origin_key, row.escalation_epoch)) {
+					this.#core.metaDelete(key);
+					// The old marker may have suppressed a newer streak before this acknowledgment.
+					this.#core.metaSet(`monitor_escalation_pending:${eventId}`, "1");
+				}
+			}
 			return true;
 		}
 		if (stage === "authored" && row.stage === "authored") return false;
@@ -879,6 +1102,7 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 				)
 				.run(tx, nowIso, row.event_id, cutoff, nowIso).changes;
 			if (changed === 0) continue;
+			this.#core.metaSet(`monitor_escalation_pending:${row.event_id}`, "1");
 			this.failureRecord(
 				tx,
 				row.event_id,
@@ -909,6 +1133,7 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			)
 			.run(tx, nowIso, eventId, nowIso).changes;
 		if (changed === 0) return { settled: false, reason: "dispatch_in_flight" };
+		this.#core.metaSet(`monitor_escalation_pending:${eventId}`, "1");
 		this.failureRecord(tx, eventId, "operator_settled", `settled by operator from ${row.stage}`);
 		return { settled: true, previousStage: row.stage };
 	}
@@ -934,22 +1159,26 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			if (this.authoredOutput(eventId) !== undefined) return { retried: false, reason: "already_authored" };
 			return { retried: false, reason: "dispatch_in_flight" };
 		}
+		// Attempts increment again on dispatch; the reset budget belongs to the
+		// operator, not the original slot, even across a gateway restart.
+		this.#core.metaSet(`monitor_operator_retry:${eventId}`, nowIso);
 		if (row.stage === "failed_no_retry") this.#restoreCoveragePending(eventId);
 		return { retried: true, previousStage: row.stage };
 	}
 
 	/**
 	 * Reopen a given-up event for late-result recovery: back to `failed` with its
-	 * exhausted reclaim budget kept, so reconcile can only resume the saved turn,
-	 * never send a fresh prompt.
+	 * reclaim budget exhausted, including events given up early at a scheduled
+	 * slot's expiry, so reconcile can only resume the saved turn, never send a
+	 * fresh prompt. Preserve any attempt count already above the limit.
 	 */
 	eventReopenGivenUp(tx: WriteTx, eventId: string, now = Date.now()): boolean {
 		const nowIso = new Date(now).toISOString();
 		const changed = this.#db
 			.prepare(
-				"UPDATE monitor_events SET stage = 'failed', updated_at = ? WHERE event_id = ? AND stage = 'failed_no_retry' AND NOT EXISTS (SELECT 1 FROM authored_outputs a WHERE a.event_id = monitor_events.event_id) AND NOT EXISTS (SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l.expires_at > ?)",
+				"UPDATE monitor_events SET stage = 'failed', dispatch_attempts = MAX(dispatch_attempts, ?), updated_at = ? WHERE event_id = ? AND stage = 'failed_no_retry' AND NOT EXISTS (SELECT 1 FROM authored_outputs a WHERE a.event_id = monitor_events.event_id) AND NOT EXISTS (SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l.expires_at > ?)",
 			)
-			.run(tx, nowIso, eventId, nowIso).changes;
+			.run(tx, MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS, nowIso, eventId, nowIso).changes;
 		if (changed) this.#restoreCoveragePending(eventId);
 		return changed > 0;
 	}
@@ -975,7 +1204,18 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 				`delivery ${deliveryId} expired after ${attempts} attempts: ${reason}`,
 			);
 		}
+		for (const { event_id } of events) this.#core.metaSet(`monitor_escalation_pending:${event_id}`, "1");
 		return events.map((row) => row.event_id);
+	}
+
+	/** Durable work left when a terminal transition commits before escalation is checked. */
+	pendingExpiredEscalations(): string[] {
+		const prefix = "monitor_escalation_pending:";
+		return this.#core.metaKeysInRange(prefix, `${prefix}\uffff`).map((key) => key.slice(prefix.length));
+	}
+
+	clearExpiredEscalation(eventId: string): void {
+		this.#core.metaDelete(`monitor_escalation_pending:${eventId}`);
 	}
 
 	eventIncrementAttempts(tx: WriteTx, eventId: string): number {
@@ -1000,6 +1240,7 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		order: "newest" | "oldest" = "newest",
 		includeQuarantined = false,
 		limit?: number,
+		offset = 0,
 	): MonitorEventDbRow[] {
 		const direction = order === "oldest" ? "ASC" : "DESC";
 		const terms = [
@@ -1008,12 +1249,45 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		];
 		const where = terms.filter((term) => term !== undefined).join(" AND ") || "1=1";
 		const params: Array<string | number> = monitorId === undefined ? [] : [monitorId];
-		if (limit !== undefined) params.push(limit);
+		if (limit !== undefined) params.push(limit, offset);
 		return this.#db
 			.prepare(
-				`SELECT * FROM monitor_events WHERE ${where} ORDER BY fired_at ${direction}, rowid ${direction}${limit === undefined ? "" : " LIMIT ?"}`,
+				`SELECT * FROM monitor_events WHERE ${where} ORDER BY fired_at ${direction}, rowid ${direction}${limit === undefined ? "" : " LIMIT ? OFFSET ?"}`,
 			)
 			.all(...params) as MonitorEventDbRow[];
+	}
+
+	// Snapshot the same ordering tuple as eventRows: the marker outlives history retention.
+	escalationBoundary(eventId: string): { firedAt: string; eventRowId: number } {
+		const boundary = this.#db
+			.prepare("SELECT fired_at AS firedAt, rowid AS eventRowId FROM monitor_events WHERE event_id = ?")
+			.get(eventId) as { firedAt: string; eventRowId: number } | null;
+		if (!boundary) throw new Error("Missing escalation boundary event");
+		return boundary;
+	}
+
+	escalationKey(sessionOriginKey: string, monitorId: string, epoch: number): string {
+		return `monitor_escalation:${sessionOriginKey}:${monitorId}:epoch=${epoch}`;
+	}
+
+	escalationRecovered(marker: string, monitorId: string, origin: string, epoch: number): boolean {
+		let boundary: { firedAt?: unknown; eventRowId?: unknown };
+		try {
+			boundary = JSON.parse(marker);
+		} catch {
+			// A malformed marker remains conservative: do not duplicate an alert.
+			return false;
+		}
+		if (typeof boundary?.firedAt !== "string" || typeof boundary.eventRowId !== "number") return false;
+		return Boolean(
+			this.#db
+				.prepare(
+					`SELECT 1 FROM monitor_events WHERE monitor_id = ? AND session_origin_key = ?
+					 AND stage IN ('delivered', 'authored_no_delivery') AND ${REPLAYABLE_MONITOR}
+					 AND escalation_epoch = ? AND (fired_at, rowid) > (?, ?) LIMIT 1`,
+				)
+				.get(monitorId, origin, epoch, boundary.firedAt, boundary.eventRowId),
+		);
 	}
 
 	eventGet(eventId: string, includeQuarantined = false): MonitorEventDbRow | undefined {
@@ -1050,6 +1324,8 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 	 * that operation, even when the cursor has passed it. Ordered and limited by
 	 * `event_id` so the caller can advance a durable cursor one operation at a time;
 	 * `fired_at` ordering is not cursor-comparable when timestamps tie.
+	 * No attempt-count floor: scheduled events may give up before exhausting their
+	 * reclaim budget and must remain eligible for saved-turn late-result recovery.
 	 */
 	eventsGivenUp(code: string, afterEventId: string): MonitorEventDbRow[] {
 		return this.#db
@@ -1117,13 +1393,18 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		}>;
 	}
 
-	authoredOutputCreate(tx: WriteTx, eventId: string, outputText: string): void {
+	authoredOutputCreate(
+		tx: WriteTx,
+		eventId: string,
+		outputText: string,
+		fact?: { readonly factKey: string; readonly revision: string },
+	): void {
 		this.#core.assertNotQuarantined("monitor", eventId);
 		this.#db
 			.prepare(
-				"INSERT INTO authored_outputs (event_id, output_text, authored_at) VALUES (?, ?, ?) ON CONFLICT(event_id) DO NOTHING",
+				"INSERT INTO authored_outputs (event_id, output_text, authored_at, fact_key, revision) VALUES (?, ?, ?, ?, ?) ON CONFLICT(event_id) DO NOTHING",
 			)
-			.run(tx, eventId, outputText, new Date().toISOString());
+			.run(tx, eventId, outputText, new Date().toISOString(), fact?.factKey ?? null, fact?.revision ?? null);
 	}
 
 	eventFencedSetProcedure(
@@ -1152,6 +1433,15 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 				output_text: string;
 			} | null
 		)?.output_text;
+	}
+
+	authoredFact(eventId: string): { factKey: string; revision: string } | undefined {
+		const row = this.#db.prepare("SELECT fact_key, revision FROM authored_outputs WHERE event_id = ?").get(eventId) as {
+			fact_key: string | null;
+			revision: string | null;
+		} | null;
+		if (!row || row.fact_key === null || row.revision === null) return undefined;
+		return { factKey: row.fact_key, revision: row.revision };
 	}
 
 	failure(eventId: string): MonitorFailureRow | undefined {
@@ -1291,6 +1581,7 @@ ORDER BY monitor_failures.rowid DESC LIMIT ?`,
 			slotAt: string;
 			eventId: string;
 			eventType: string;
+			sessionOriginKey?: string;
 			payloadJson: string;
 			overlap?: "queue" | "skip";
 		},
@@ -1301,10 +1592,15 @@ ORDER BY monitor_failures.rowid DESC LIMIT ?`,
 			)
 			.run(tx, row.monitorId, row.slotAt, row.eventId, new Date().toISOString()).changes;
 		if (claim === 0) return { admitted: false };
+		// Fresh stores must remain pristine for broker initialization. Mark
+		// their first slot here so restart won't grandfather a new retry.
+		if (this.#core.metaGet("monitor_retry_budget_upgrade_v1") === undefined)
+			this.#core.metaSet("monitor_retry_budget_upgrade_v1", "1");
 		const skippedBy = this.eventCreate(tx, {
 			eventId: row.eventId,
 			monitorId: row.monitorId,
 			eventType: row.eventType,
+			sessionOriginKey: row.sessionOriginKey,
 			payloadJson: row.payloadJson,
 			firedAt: row.slotAt,
 			...(row.overlap ? { overlap: row.overlap } : {}),
@@ -1321,6 +1617,15 @@ ORDER BY monitor_failures.rowid DESC LIMIT ?`,
 			.prepare("SELECT COUNT(*) AS n FROM monitor_slots WHERE monitor_id = ? AND slot_at = ?")
 			.get(monitorId, slotAt) as { n: number } | null;
 		return (row?.n ?? 0) > 0;
+	}
+
+	/** Resolve the atomically linked slot governing this retry, never an inferred legacy claim. */
+	scheduledRetrySlot(event: MonitorEventDbRow): string | undefined {
+		if (this.#core.metaGet(`monitor_operator_retry:${event.event_id}`) !== undefined) return;
+		// Only an atomic slot claim (schema 12+) proves scheduled provenance.
+		// Unlinked legacy slots can be matched by payload and dispatch time from a
+		// pre-v12 manual monitor.test event whose scheduled counterpart was pruned.
+		return this.isScheduledSlot(event) ? event.fired_at : undefined;
 	}
 
 	slotCursor(monitorId: string): string | undefined {
@@ -1348,10 +1653,15 @@ ORDER BY monitor_failures.rowid DESC LIMIT ?`,
 			this.#db.prepare("DELETE FROM monitor_events WHERE event_id = ?").run(tx, event_id);
 			// A pointer outliving its event can never be recovered or matched again.
 			this.#core.metaDelete(`monitor_authoring_turn:${event_id}`);
+			this.#core.metaDelete(`monitor_operator_retry:${event_id}`);
 		}
 		const slots = this.#db
 			.prepare(
-				"DELETE FROM monitor_slots WHERE rowid IN (SELECT t.rowid FROM monitor_slots t WHERE t.slot_at < ? AND t.slot_at < (SELECT MAX(m.slot_at) FROM monitor_slots m WHERE m.monitor_id = t.monitor_id) LIMIT ?)",
+				`DELETE FROM monitor_slots WHERE rowid IN (
+					SELECT t.rowid FROM monitor_slots t WHERE t.slot_at < ?
+					AND t.slot_at < (SELECT MAX(m.slot_at) FROM monitor_slots m WHERE m.monitor_id = t.monitor_id)
+					AND NOT EXISTS (SELECT 1 FROM monitor_events e WHERE e.event_id = t.event_id)
+					LIMIT ?)`,
 			)
 			.run(tx, cutoffs.historyCutoff, cutoffs.batch).changes;
 		return { events: events.length, slots };

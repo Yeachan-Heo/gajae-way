@@ -19,6 +19,20 @@ import {
  */
 const UNLINKED_ESCALATION_NOTICE =
 	"NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = 'escalation-notice-delivery:' || deliveries.delivery_id)";
+const UNLINKED_REQUESTER_ANSWER =
+	"NOT EXISTS (SELECT 1 FROM requester_answers a WHERE a.delivery_id = deliveries.delivery_id AND a.state = 'open')";
+
+/** Keep terminal claim evidence until the trigger and its late-text watch are finished.
+ * The uncorrelated set avoids scanning all trigger claims for each delivery.
+ */
+const UNLINKED_ACTIVE_TERMINAL_CLAIM = `delivery_id NOT IN (
+		SELECT terminal.value FROM inbound_messages i
+		JOIN json_each(CASE WHEN json_valid(i.terminal_delivery_id) THEN i.terminal_delivery_id END) terminal
+		WHERE i.turn_role = 'trigger' AND terminal.key <> 'none' AND terminal.type = 'text'
+		AND (i.turn_state IS NOT 'done' OR EXISTS (
+			SELECT 1 FROM meta m WHERE m.key = 'terminal-text-late:' || i.origin_key || '#' || i.turn_op_ref
+		))
+	)`;
 
 export type DeliveryState = "pending" | "inflight" | "confirmed" | "failed_ambiguous" | "expired";
 export type LedgerOutcome = "unknown" | "transitioned" | "already_terminal";
@@ -46,6 +60,7 @@ export interface DeliveryDbRow {
 	readonly turn_id: string;
 	readonly origin_key: string;
 	readonly payload_json: string;
+	readonly coordinator_origin_key: string | null;
 	readonly state: string;
 	readonly attempts: number;
 	readonly created_at: string;
@@ -85,7 +100,7 @@ export interface UnsettledDeliveryRow {
 }
 
 const DELIVERY_COLUMNS =
-	"delivery_id, turn_id, origin_key, payload_json, state, attempts, created_at, updated_at, last_error";
+	"delivery_id, turn_id, origin_key, payload_json, coordinator_origin_key, state, attempts, created_at, updated_at, last_error";
 
 /** Persistence and retry policy for the durable delivery outbox. */
 export class OutboxGroup {
@@ -100,6 +115,44 @@ export class OutboxGroup {
 		this.#journal = new JournalGroup(core);
 	}
 
+	/** Cross-owner cascades are forbidden. Remove both sets in the monitor deletion transaction. */
+	forgetMonitorFacts(tx: WriteTx, monitorId: string): void {
+		this.#db.prepare("DELETE FROM monitor_fact_reservations WHERE monitor_id = ?").run(tx, monitorId);
+		this.#db.prepare("DELETE FROM monitor_delivery_facts WHERE monitor_id = ?").run(tx, monitorId);
+		this.#db.prepare("DELETE FROM monitor_delivered_facts WHERE monitor_id = ?").run(tx, monitorId);
+	}
+
+	/** Reserve before composing the message. The deferred FK requires enqueue in this transaction. */
+	reserveMonitorFact(
+		tx: WriteTx,
+		deliveryId: string,
+		monitorId: string,
+		originKey: string,
+		factKey: string,
+		revision: string,
+	): boolean {
+		const reserved =
+			this.#db
+				.prepare(
+					`INSERT INTO monitor_fact_reservations (monitor_id, origin_key, fact_key, revision, delivery_id)
+					 SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS (
+					     SELECT 1 FROM monitor_delivered_facts WHERE monitor_id = ? AND origin_key = ? AND fact_key = ? AND revision = ?
+					 ) ON CONFLICT(monitor_id, origin_key, fact_key, revision) DO NOTHING`,
+				)
+				.run(tx, monitorId, originKey, factKey, revision, deliveryId, monitorId, originKey, factKey, revision)
+				.changes === 1;
+		if (!reserved) return false;
+		this.#db
+			.prepare(
+				`INSERT INTO monitor_delivery_facts (delivery_id, monitor_id, origin_key, fact_key, revision, admission)
+				 SELECT delivery_id, monitor_id, origin_key, fact_key, revision, admission FROM monitor_fact_reservations
+				 WHERE monitor_id = ? AND origin_key = ? AND fact_key = ? AND revision = ? AND delivery_id = ?
+				 ON CONFLICT(delivery_id, monitor_id, origin_key, fact_key, revision) DO NOTHING`,
+			)
+			.run(tx, monitorId, originKey, factKey, revision, deliveryId);
+		return true;
+	}
+
 	/** Strict deduplicating enqueue used by composites: a reused id must name the same obligation. */
 	enqueue(
 		tx: WriteTx,
@@ -108,16 +161,23 @@ export class OutboxGroup {
 			readonly turnId: string;
 			readonly originKey: string;
 			readonly payloadJson: string;
+			readonly coordinatorOriginKey?: string;
 		},
 		now = Date.now(),
 	): boolean {
 		const existing = this.#db
-			.prepare("SELECT turn_id, origin_key, payload_json FROM deliveries WHERE delivery_id = ?")
-			.get(row.deliveryId) as { turn_id: string; origin_key: string; payload_json: string } | null;
+			.prepare("SELECT turn_id, origin_key, payload_json, coordinator_origin_key FROM deliveries WHERE delivery_id = ?")
+			.get(row.deliveryId) as {
+			turn_id: string;
+			origin_key: string;
+			payload_json: string;
+			coordinator_origin_key: string | null;
+		} | null;
 		if (existing) {
 			if (
 				existing.turn_id !== row.turnId ||
 				existing.origin_key !== row.originKey ||
+				existing.coordinator_origin_key !== (row.coordinatorOriginKey ?? null) ||
 				existing.payload_json !== row.payloadJson
 			)
 				throw new Error("delivery id conflicts with a different obligation");
@@ -126,9 +186,9 @@ export class OutboxGroup {
 		const at = new Date(now).toISOString();
 		this.#db
 			.prepare(
-				"INSERT INTO deliveries (delivery_id, turn_id, origin_key, payload_json, state, attempts, created_at, updated_at) VALUES (?, ?, ?, ?, 'pending', 0, ?, ?)",
+				"INSERT INTO deliveries (delivery_id, turn_id, origin_key, payload_json, coordinator_origin_key, state, attempts, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?)",
 			)
-			.run(tx, row.deliveryId, row.turnId, row.originKey, row.payloadJson, at, at);
+			.run(tx, row.deliveryId, row.turnId, row.originKey, row.payloadJson, row.coordinatorOriginKey ?? null, at, at);
 		this.#journal.record(tx, "delivery", row.deliveryId, "delivery_queued");
 		return true;
 	}
@@ -141,6 +201,7 @@ export class OutboxGroup {
 			readonly turnId: string;
 			readonly originKey: string;
 			readonly payloadJson: string;
+			readonly coordinatorOriginKey?: string;
 		},
 		now = Date.now(),
 	): boolean {
@@ -148,9 +209,10 @@ export class OutboxGroup {
 		const created =
 			this.#db
 				.prepare(
-					"INSERT OR IGNORE INTO deliveries (delivery_id, turn_id, origin_key, payload_json, state, attempts, created_at, updated_at) VALUES (?, ?, ?, ?, 'pending', 0, ?, ?)",
+					"INSERT OR IGNORE INTO deliveries (delivery_id, turn_id, origin_key, payload_json, coordinator_origin_key, state, attempts, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?)",
 				)
-				.run(tx, row.deliveryId, row.turnId, row.originKey, row.payloadJson, at, at).changes === 1;
+				.run(tx, row.deliveryId, row.turnId, row.originKey, row.payloadJson, row.coordinatorOriginKey ?? null, at, at)
+				.changes === 1;
 		if (created) this.#journal.record(tx, "delivery", row.deliveryId, "delivery_queued");
 		return created;
 	}
@@ -165,6 +227,7 @@ export class OutboxGroup {
 	expirePending(tx: WriteTx, deliveryId: string): void {
 		if (this.get(deliveryId)?.state !== "pending") return;
 		this.#update(tx, deliveryId, "delivery_expired", "expired");
+		this.#releaseFacts(tx, deliveryId);
 	}
 
 	/** Terminal states are monotonic: late duplicate confirms/fails cannot rewrite them. */
@@ -173,8 +236,49 @@ export class OutboxGroup {
 		if (!row) return "unknown";
 		if (row.state === "confirmed" || row.state === "expired") return "already_terminal";
 		this.#update(tx, deliveryId, "delivery_confirmed", "confirmed");
+		// Use admission order, not ACK order: a late confirm must not undo a newer revision.
+		const recorded = this.#db
+			.prepare(
+				`INSERT INTO monitor_delivered_facts (monitor_id, origin_key, fact_key, revision, admission)
+				 SELECT monitor_id, origin_key, fact_key, revision, admission FROM monitor_delivery_facts
+				 WHERE delivery_id = ?
+				 ON CONFLICT(monitor_id, origin_key, fact_key) DO UPDATE
+				 SET revision = excluded.revision, admission = excluded.admission
+				 WHERE excluded.admission > monitor_delivered_facts.admission`,
+			)
+			.run(tx, deliveryId);
+		if (recorded.changes > 0) {
+			// Bound confirmed history per monitor. Pending obligations never count toward eviction.
+			const monitors = this.#db
+				.prepare("SELECT DISTINCT monitor_id FROM monitor_delivery_facts WHERE delivery_id = ?")
+				.all(deliveryId) as Array<{ monitor_id: string }>;
+			for (const { monitor_id } of monitors) {
+				this.#db
+					.prepare(
+						`DELETE FROM monitor_delivered_facts WHERE rowid IN (
+							SELECT rowid FROM monitor_delivered_facts WHERE monitor_id = ?
+							ORDER BY admission DESC LIMIT -1 OFFSET 4096
+						)`,
+					)
+					.run(tx, monitor_id);
+			}
+		}
+		this.#releaseFacts(tx, deliveryId);
 		this.onConfirmed?.(tx, deliveryId);
 		return "transitioned";
+	}
+
+	/** Stop retries without claiming the adapter did (or did not) post the original payload. */
+	expireSuperseded(tx: WriteTx, deliveryId: string): LedgerOutcome {
+		const row = this.get(deliveryId);
+		if (!row) return "unknown";
+		if (row.state === "confirmed" || row.state === "expired") return "already_terminal";
+		this.#update(tx, deliveryId, "delivery_expired", "expired");
+		return "transitioned";
+	}
+
+	#releaseFacts(tx: WriteTx, deliveryId: string): void {
+		this.#db.prepare("DELETE FROM monitor_fact_reservations WHERE delivery_id = ?").run(tx, deliveryId);
 	}
 
 	fail(tx: WriteTx, deliveryId: string, ambiguous = false, reason?: string): LedgerOutcome {
@@ -188,6 +292,7 @@ export class OutboxGroup {
 				? "expired"
 				: "pending";
 		this.#update(tx, deliveryId, "delivery_failed", state, attempts, classifyDeliveryError(reason));
+		if (state === "expired") this.#releaseFacts(tx, deliveryId);
 		return "transitioned";
 	}
 
@@ -225,10 +330,17 @@ export class OutboxGroup {
 			.filter((text): text is string => typeof text === "string" && text.length > 0);
 	}
 
+	isRequesterAnswer(deliveryId: string): boolean {
+		return !!this.#db.prepare("SELECT 1 FROM requester_answers WHERE delivery_id = ? LIMIT 1").get(deliveryId);
+	}
+
 	/** Fresh unsettled rows, with the retry backoff and adapter-ack timeout applied. */
 	listUndelivered(freshnessMs: number, now = Date.now(), ignoreBackoff = false): DeliveryRow[] {
 		return this.unsettledRows().filter(
 			(row) =>
+				!(row.state === "inflight" || row.state === "failed_ambiguous"
+					? this.isRequesterAnswer(row.deliveryId)
+					: false) &&
 				now - Date.parse(row.createdAt) <= freshnessMs &&
 				(ignoreBackoff || row.attempts === 0 || now - Date.parse(row.updatedAt) >= retryBackoffMs(row.attempts)) &&
 				(row.state !== "inflight" || ignoreBackoff || now - Date.parse(row.updatedAt) >= ACK_TIMEOUT_MS),
@@ -240,16 +352,19 @@ export class OutboxGroup {
 		const expiredAt = new Date(now).toISOString();
 		const rows = this.#db
 			.prepare(
-				"SELECT delivery_id, origin_key, attempts, last_error FROM deliveries WHERE state NOT IN ('confirmed', 'expired') AND created_at < ?",
+				`SELECT delivery_id, origin_key, attempts, last_error FROM deliveries WHERE state NOT IN ('confirmed', 'expired') AND created_at < ? AND (state = 'pending' OR ${UNLINKED_REQUESTER_ANSWER})`,
 			)
 			.all(before) as Array<{ delivery_id: string; origin_key: string; attempts: number; last_error: string | null }>;
 		if (rows.length === 0) return [];
 		this.#db
 			.prepare(
-				"UPDATE deliveries SET state = 'expired', updated_at = ? WHERE state NOT IN ('confirmed', 'expired') AND created_at < ?",
+				`UPDATE deliveries SET state = 'expired', updated_at = ? WHERE state NOT IN ('confirmed', 'expired') AND created_at < ? AND (state = 'pending' OR ${UNLINKED_REQUESTER_ANSWER})`,
 			)
 			.run(tx, expiredAt, before);
-		for (const row of rows) this.#journal.record(tx, "delivery", row.delivery_id, "delivery_expired");
+		for (const row of rows) {
+			this.#releaseFacts(tx, row.delivery_id);
+			this.#journal.record(tx, "delivery", row.delivery_id, "delivery_expired");
+		}
 		return rows.map((row) => ({
 			deliveryId: row.delivery_id,
 			originKey: row.origin_key,
@@ -266,6 +381,7 @@ export class OutboxGroup {
 			)
 			.run(tx, new Date().toISOString(), deliveryId).changes;
 		if (changed !== 1) return [];
+		this.#restoreFactReservations(tx, deliveryId);
 		this.#journal.record(tx, "delivery", deliveryId, "delivery_requeued");
 		return [deliveryId];
 	}
@@ -282,8 +398,28 @@ export class OutboxGroup {
 				"UPDATE deliveries SET state = 'pending', attempts = 0, updated_at = ? WHERE state IN ('expired', 'failed_ambiguous', 'pending') AND updated_at >= ?",
 			)
 			.run(tx, new Date().toISOString(), since);
-		for (const row of rows) this.#journal.record(tx, "delivery", row.delivery_id, "delivery_requeued");
+		for (const row of rows) {
+			this.#restoreFactReservations(tx, row.delivery_id);
+			this.#journal.record(tx, "delivery", row.delivery_id, "delivery_requeued");
+		}
 		return rows.map((row) => row.delivery_id);
+	}
+
+	/** Re-activate active reservations for a requeued delivery; association keeps its original admission. */
+	#restoreFactReservations(tx: WriteTx, deliveryId: string): void {
+		this.#db
+			.prepare(
+				`INSERT INTO monitor_fact_reservations (monitor_id, origin_key, fact_key, revision, delivery_id)
+				 SELECT f.monitor_id, f.origin_key, f.fact_key, f.revision, f.delivery_id
+				 FROM monitor_delivery_facts f
+				 WHERE f.delivery_id = ? AND NOT EXISTS (
+				     SELECT 1 FROM monitor_delivered_facts d
+				     WHERE d.monitor_id = f.monitor_id AND d.origin_key = f.origin_key
+				       AND d.fact_key = f.fact_key AND d.revision = f.revision
+				 )
+				 ON CONFLICT(monitor_id, origin_key, fact_key, revision) DO NOTHING`,
+			)
+			.run(tx, deliveryId);
 	}
 
 	getMany(deliveryIds: readonly string[]): DeliveryRow[] {
@@ -296,7 +432,7 @@ export class OutboxGroup {
 	prune(tx: WriteTx, deliveredOlderThanMs: number, now = Date.now()): number {
 		const ids = this.#db
 			.prepare(
-				`SELECT delivery_id FROM deliveries WHERE state = 'confirmed' AND updated_at < ? AND ${UNLINKED_ESCALATION_NOTICE}`,
+				`SELECT delivery_id FROM deliveries WHERE state = 'confirmed' AND updated_at < ? AND ${UNLINKED_ESCALATION_NOTICE} AND ${UNLINKED_ACTIVE_TERMINAL_CLAIM}`,
 			)
 			.all(new Date(now - deliveredOlderThanMs).toISOString()) as Array<{ delivery_id: string }>;
 		return this.#delete(tx, ids);
@@ -426,7 +562,7 @@ export class OutboxGroup {
 	sweep(tx: WriteTx, cutoffs: { deliveryCutoff: string; historyCutoff: string; batch: number }): number {
 		const ids = this.#db
 			.prepare(
-				`SELECT delivery_id FROM deliveries WHERE ((state = 'confirmed' AND updated_at < ? AND ${UNLINKED_ESCALATION_NOTICE}) OR (state = 'expired' AND updated_at < ?)) ORDER BY rowid LIMIT ?`,
+				`SELECT delivery_id FROM deliveries WHERE ((state = 'confirmed' AND updated_at < ? AND ${UNLINKED_ESCALATION_NOTICE} AND ${UNLINKED_ACTIVE_TERMINAL_CLAIM}) OR (state = 'expired' AND updated_at < ?)) AND ${UNLINKED_REQUESTER_ANSWER} ORDER BY rowid LIMIT ?`,
 			)
 			.all(cutoffs.deliveryCutoff, cutoffs.historyCutoff, cutoffs.batch) as Array<{ delivery_id: string }>;
 		return this.#delete(tx, ids);
@@ -442,21 +578,22 @@ export class OutboxGroup {
 	/** Make the outbox projection equal to the journaled snapshots; returns the number of rows rewritten. */
 	replayProjection(tx: WriteTx, deliveries: ReadonlyMap<string, JournalRows["delivery"] | null>): number {
 		const stale = staleJournalKeys("delivery", this.projectionRows(), deliveries);
-		for (const deliveryId of stale)
+		for (const deliveryId of stale) {
+			this.#db.prepare("DELETE FROM monitor_delivery_facts WHERE delivery_id = ?").run(tx, deliveryId);
 			this.#db.prepare("DELETE FROM deliveries WHERE delivery_id = ?").run(tx, deliveryId);
+		}
 		for (const deliveryId of stale) {
 			const row = deliveries.get(deliveryId);
 			if (row)
 				this.#db
-					.prepare(
-						"INSERT INTO deliveries (delivery_id, turn_id, origin_key, payload_json, state, attempts, created_at, updated_at, last_error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-					)
+					.prepare(`INSERT INTO deliveries (${DELIVERY_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 					.run(
 						tx,
 						row.delivery_id,
 						row.turn_id,
 						row.origin_key,
 						row.payload_json,
+						row.coordinator_origin_key,
 						row.state,
 						row.attempts,
 						row.created_at,
@@ -468,8 +605,10 @@ export class OutboxGroup {
 	}
 
 	#delete(tx: WriteTx, rows: readonly { readonly delivery_id: string }[]): number {
+		const removeFacts = this.#db.prepare("DELETE FROM monitor_delivery_facts WHERE delivery_id = ?");
 		const remove = this.#db.prepare("DELETE FROM deliveries WHERE delivery_id = ?");
 		for (const row of rows) {
+			removeFacts.run(tx, row.delivery_id);
 			remove.run(tx, row.delivery_id);
 			this.#journal.record(tx, "delivery", row.delivery_id, "delivery_deleted");
 		}

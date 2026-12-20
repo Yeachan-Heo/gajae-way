@@ -27,6 +27,16 @@ interface SweepScope {
 	readonly limiter: SweepLimiter;
 	/** The persona sweep turn of this unit (held until the unit ends or hands it on). */
 	readonly turn?: SweepTurn;
+	/** Deadline (ms) for acquiring the shared read slot in this scope, when set. */
+	readonly slotAcquireTimeoutMs?: number;
+}
+
+/** A shared sweep read slot was not acquired before its optional acquisition deadline. */
+export class SweepSlotTimeoutError extends Error {
+	constructor(readonly timeoutMs: number) {
+		super(`sweep read slot was not acquired within ${timeoutMs}ms`);
+		this.name = "SweepSlotTimeoutError";
+	}
 }
 
 const scope = new AsyncLocalStorage<SweepScope>();
@@ -43,10 +53,12 @@ const PRIORITY_RUN = 8;
  * first, except that an ordinary waiter is served after PRIORITY_RUN priority
  * grants passed it over, so neither class can starve the other.
  */
+type SlotWaiter = { readonly grant: () => void };
+
 class Slot {
 	#available: number;
-	readonly #waiting: Array<() => void> = [];
-	readonly #priority: Array<() => void> = [];
+	readonly #waiting: Array<SlotWaiter> = [];
+	readonly #priority: Array<SlotWaiter> = [];
 	#passedOver = 0;
 
 	constructor(capacity: number) {
@@ -63,22 +75,41 @@ class Slot {
 		return true;
 	}
 
-	acquire(lane: "ordinary" | "priority" = "ordinary"): Promise<void> {
+	acquire(lane: "ordinary" | "priority" = "ordinary", timeoutMs?: number): Promise<void> {
 		if (this.#available > 0) {
 			this.#available--;
 			return Promise.resolve();
 		}
 		const queue = lane === "priority" ? this.#priority : this.#waiting;
-		return new Promise<void>((resolve) => queue.push(resolve));
+		return new Promise<void>((resolve, reject) => {
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			const waiter: SlotWaiter = {
+				grant: () => {
+					clearTimeout(timer);
+					resolve();
+				},
+			};
+			if (timeoutMs !== undefined) {
+				timer = setTimeout(
+					() => {
+						const index = queue.indexOf(waiter);
+						if (index >= 0) queue.splice(index, 1);
+						reject(new SweepSlotTimeoutError(timeoutMs));
+					},
+					Math.max(0, timeoutMs),
+				);
+			}
+			queue.push(waiter);
+		});
 	}
 
 	release(): void {
 		const next = this.#nextWaiter();
-		if (next) next();
+		if (next) next.grant();
 		else this.#available++;
 	}
 
-	#nextWaiter(): (() => void) | undefined {
+	#nextWaiter(): SlotWaiter | undefined {
 		if (this.#waiting.length === 0) {
 			this.#passedOver = 0;
 			return this.#priority.shift();
@@ -115,15 +146,23 @@ export class SweepLimiter {
 	readonly #reads = new Slot(SWEEP_READ_CONCURRENCY);
 
 	/** Runs `work` in sweep scope. Nested calls join the enclosing scope. */
-	run<T>(work: () => Promise<T>): Promise<T> {
+	run<T>(work: () => Promise<T>, options?: { readonly slotAcquireTimeoutMs?: number }): Promise<T> {
 		const current = scope.getStore();
 		if (current?.limiter === this) return work();
-		return scope.run({ limiter: this }, work);
+		return scope.run(
+			{
+				limiter: this,
+				...(options?.slotAcquireTimeoutMs === undefined ? {} : { slotAcquireTimeoutMs: options.slotAcquireTimeoutMs }),
+			},
+			work,
+		);
 	}
 
 	/** @internal One sweep read under the shared slot. */
 	async read<T>(work: () => Promise<T>): Promise<T> {
-		const turn = scope.getStore()?.turn;
+		const store = scope.getStore();
+		const turn = store?.turn;
+		const acquireTimeoutMs = store?.slotAcquireTimeoutMs;
 		// A read a finished unit left behind (a fire-and-forget promise) is an ordinary sweep read.
 		if (turn && !turn.finished)
 			return await turn.serialRead(async () => {
@@ -134,7 +173,7 @@ export class SweepLimiter {
 				}
 				// Queue before releasing after the initial yield. Otherwise every
 				// ordinary waiter wins by default, bypassing PRIORITY_RUN entirely.
-				const grant = this.#reads.acquire("priority");
+				const grant = this.#reads.acquire("priority", acquireTimeoutMs);
 				turn.dropReadSlot();
 				await grant;
 				// Only a unit that holds its turn keeps the slot between reads.
@@ -148,7 +187,7 @@ export class SweepLimiter {
 				turn.holdReadSlot(() => this.#reads.release());
 				return await this.#heldRead(turn, work);
 			});
-		await this.#reads.acquire("ordinary");
+		await this.#reads.acquire("ordinary", acquireTimeoutMs);
 		try {
 			return await work();
 		} finally {

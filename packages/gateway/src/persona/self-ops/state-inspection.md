@@ -6,9 +6,12 @@ Prefer supported runtime surfaces first:
 gajaeway status
 gajaeway sessions list --json
 gajaeway sessions inspect <origin-key-or-index>
+gajaeway work status <name>
 gajaeway ops cycle --json
 gajaeway memory audit
 ```
+
+`sessions list` is paged by the gateway; follow its `next: --offset` hint instead of raising `--limit`. Transcript progress is operator-only; use `work steer` only to change what the lane does.
 
 Use supported read-only projections: `gajaeway ops cycle|deliveries|integrity` while the gateway is online, and `gajaeway-gateway census` while it is stopped. Do not inspect the database file directly.
 

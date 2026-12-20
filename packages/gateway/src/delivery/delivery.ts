@@ -7,13 +7,20 @@ import {
 	originKey,
 	type ReactionRef,
 } from "@gajae-gateway/protocol";
-import type { ExpiredDeliveryRow, LedgerOutcome } from "../store/groups/outbox";
+import type { DeliveryRow, ExpiredDeliveryRow, LedgerOutcome } from "../store/groups/outbox";
 import type { Store } from "../store/store";
 import type { WriteTx } from "../store/tx";
 
 export { ACK_TIMEOUT_MS, classifyDeliveryError } from "../store/groups/outbox";
 
 const DELIVERY_FRESHNESS_MS = 24 * 60 * 60 * 1_000;
+
+/** Deterministic cross-post delivery ids: deterministicPostDeliveryId / deterministicHeldPostDeliveryId. */
+export function isPostDeliveryId(deliveryId: string): boolean {
+	return deliveryId.startsWith("gw-po-") || deliveryId.startsWith("gw-ph-");
+}
+
+const REPAIRED_POST_AUTHOR = "you (posted here from another conversation)";
 
 export interface DeliverySweep {
 	readonly payloads: readonly ChatMessagePayload[];
@@ -54,8 +61,10 @@ export function buildDeliveryPayload(
 
 export class DeliveryService {
 	readonly #store: Store;
-	constructor(store: Store) {
+	readonly #redactContext: (text: string) => string;
+	constructor(store: Store, redactContext: (text: string) => string = (text) => text) {
 		this.#store = store;
+		this.#redactContext = redactContext;
 	}
 	prepare(
 		turnId: string,
@@ -64,6 +73,7 @@ export class DeliveryService {
 		replyToMessageId?: string,
 		deliveryId: string = crypto.randomUUID(),
 		final = true,
+		coordinatorOriginKey?: string,
 	): ChatMessagePayload | undefined {
 		const payload = buildDeliveryPayload(turnId, origin, text, deliveryId, replyToMessageId, final);
 		if (!payload) return undefined;
@@ -73,6 +83,7 @@ export class DeliveryService {
 					deliveryId,
 					turnId,
 					originKey: originKey(origin),
+					coordinatorOriginKey,
 					payloadJson: JSON.stringify(payload),
 				}),
 			)
@@ -117,6 +128,60 @@ export class DeliveryService {
 		},
 	): boolean {
 		return this.#store.outbox.enqueue(tx, row);
+	}
+
+	/**
+	 * A cross-post ([POST:]) ledger row and its `post/<deliveryId>` context row are
+	 * committed atomically: a crash between them must not leave a recovered
+	 * delivery that acquires a thread-root alias with no context row to resolve.
+	 * Re-preparing an existing id still repairs a missing context row idempotently.
+	 */
+	preparePost(
+		turnId: string,
+		origin: OriginRef,
+		text: string,
+		deliveryId: string,
+		authorName: string,
+	): ChatMessagePayload | undefined {
+		const payload = buildDeliveryPayload(turnId, origin, text, deliveryId, undefined, false);
+		if (!payload) return undefined;
+		const contextBody = this.#redactContext(text);
+		const created = this.#store.transaction((tx) => {
+			const inserted = this.#store.outbox.create(tx, {
+				deliveryId,
+				turnId,
+				originKey: originKey(origin),
+				payloadJson: JSON.stringify(payload),
+			});
+			this.#store.inbox.contextRecord(tx, {
+				messageId: `post/${deliveryId}`,
+				originKey: originKey(origin),
+				authorName,
+				body: contextBody,
+			});
+			return inserted;
+		});
+		return created ? payload : undefined;
+	}
+
+	#repairPostContext(tx: WriteTx, row: DeliveryRow): void {
+		if (!isPostDeliveryId(row.deliveryId)) return;
+		const messageId = `post/${row.deliveryId}`;
+		if (this.#store.inbox.contextRowByMessage(row.originKey, messageId)) return;
+		let text: unknown;
+		try {
+			text = (JSON.parse(row.payloadJson) as { text?: unknown }).text;
+		} catch {
+			return;
+		}
+		if (typeof text !== "string" || text.length === 0) return;
+		this.#store.inbox.contextRecord(tx, {
+			messageId,
+			originKey: row.originKey,
+			authorName: REPAIRED_POST_AUTHOR,
+			body: this.#redactContext(text),
+			receivedAt: row.createdAt,
+		});
 	}
 
 	/** A reaction is a durable delivery; reconnects replay it and adapter settlement is idempotent. */
@@ -208,6 +273,11 @@ export class DeliveryService {
 			throw new TypeError("exactly one of deliveryId or since is required");
 		const requeued = deliveryId === undefined ? this.requeueSince(since as string) : this.requeueById(deliveryId);
 		const rows = new Map(this.getMany(requeued).map((row) => [row.deliveryId, row]));
+		if (rows.size > 0) {
+			this.#store.transaction((tx) => {
+				for (const row of rows.values()) this.#repairPostContext(tx, row);
+			});
+		}
 		return {
 			requeued,
 			payloads: requeued.flatMap((id) => {
@@ -228,7 +298,13 @@ export class DeliveryService {
 		return this.counts();
 	}
 	#redeliveries(now = Date.now(), ignoreBackoff = false): ChatMessagePayload[] {
-		return this.listUndelivered(DELIVERY_FRESHNESS_MS, now, ignoreBackoff).map((row) => ({
+		const rows = this.listUndelivered(DELIVERY_FRESHNESS_MS, now, ignoreBackoff);
+		if (rows.some((row) => isPostDeliveryId(row.deliveryId))) {
+			this.#store.transaction((tx) => {
+				for (const row of rows) this.#repairPostContext(tx, row);
+			});
+		}
+		return rows.map((row) => ({
 			...(JSON.parse(row.payloadJson) as ChatMessagePayload),
 			redelivered: true,
 			...(row.state === "inflight" || row.state === "failed_ambiguous" ? { duplicateWarning: true } : {}),

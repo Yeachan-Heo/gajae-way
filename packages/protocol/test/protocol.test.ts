@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import type { VerbCatalogV01 } from "../src/catalog";
 import {
 	CHAT_PLATFORMS,
 	containsSilenceToken,
@@ -19,6 +20,23 @@ import {
 	parseOriginKey,
 	validateOriginRef,
 } from "../src/index";
+
+test("requestId belongs to work.start rather than work.run", () => {
+	const params = {
+		name: "worker",
+		text: "Answer the requester",
+		requestId: "request-one",
+	} satisfies VerbCatalogV01["work.start"]["params"];
+	const runParams = {
+		name: "worker",
+		text: "Run synchronously",
+		// @ts-expect-error requestId is only supported by work.start.
+		requestId: "request-one",
+	} satisfies VerbCatalogV01["work.run"]["params"];
+	void runParams;
+	const frame = { v: PROFILE_VERSION, type: "request", id: "start-one", verb: "work.start", params } as const;
+	expect(decodeFrame(encodeFrame(frame).trim())).toEqual(frame);
+});
 
 describe("negotiation", () => {
 	test("picks highest mutual version", () => {

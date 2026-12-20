@@ -3,11 +3,13 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CliResult, CliRunner } from "@gajae-gateway/subsession";
+import { MAX_SNAPSHOT_BYTES } from "../src/orchestrator/observer-snapshot";
 import { BrokerSessionPort } from "../src/orchestrator/session-port";
 import {
 	inSweep,
 	SWEEP_READ_TIMEOUT_MS,
 	SweepLimiter,
+	SweepSlotTimeoutError,
 	SweepTurns,
 	sweepControl,
 	sweepHandOn,
@@ -180,15 +182,88 @@ test("a sweep read that straddles a broker replacement is unknown, never evidenc
 	expect(liveCalls).toBe(3);
 });
 
+test("observer snapshots use a bounded background read and endpoint_stale remains exact evidence", async () => {
+	const commands: string[][] = [];
+	let generation = 1;
+	let changeGeneration = false;
+	let fail = false;
+	const cli: CliRunner = async (args, options) => {
+		commands.push([...args]);
+		if (args.includes("list")) {
+			expect(options?.priority).toBe("background");
+			expect(options?.timeoutMs).toBe(2_000);
+			expect(options?.queueTimeoutMs).toBe(2_000);
+			expect(options?.maxStdoutBytes).toBe(MAX_SNAPSHOT_BYTES);
+			if (fail) throw new Error("timeout");
+			if (changeGeneration) generation++;
+			return {
+				exitCode: 0,
+				stderr: "",
+				stdout: JSON.stringify({
+					ok: true,
+					result: { version: 2, source: "broker", scope: "all", indexSeq: 1, sessions: [], warnings: [] },
+				}),
+			};
+		}
+		return { exitCode: 1, stderr: "", stdout: JSON.stringify({ ok: false, error: { code: "endpoint_stale" } }) };
+	};
+	const { port, repo, sessionIds } = await ownedPort(cli, () => generation);
+	const limiter = new SweepLimiter();
+	const snapshot = await limiter.run(() => port.observerSnapshot());
+	expect(snapshot?.has(sessionIds[0]!)).toBe(false);
+	expect(commands[0]).toEqual(["sdk", "session", "list", "--scope", "all", "--attach-only", "--json"]);
+	expect(await limiter.run(() => port.liveness({ sessionId: sessionIds[0]!, repo }))).toEqual({
+		live: undefined,
+		disowned: true,
+	});
+	changeGeneration = true;
+	expect(await limiter.run(() => port.observerSnapshot())).toBeUndefined();
+	fail = true;
+	expect(await limiter.run(() => port.observerSnapshot())).toBeUndefined();
+});
+
+test("an optional sweep read cancels its queued work when slot acquisition exceeds its deadline", async () => {
+	const limiter = new SweepLimiter();
+	const gate = deferred();
+	const holding = limiter.read(async () => await gate.promise);
+	let ran = false;
+	const optional = limiter.run(
+		() =>
+			limiter.read(async () => {
+				ran = true;
+				return "value";
+			}),
+		{ slotAcquireTimeoutMs: 20 },
+	);
+	await expect(optional).rejects.toBeInstanceOf(SweepSlotTimeoutError);
+	expect(ran).toBe(false);
+	gate.resolve();
+	await holding;
+	// The expired waiter was removed: a later read takes the slot immediately.
+	expect(await limiter.run(() => limiter.read(async () => "next"))).toBe("next");
+	expect(ran).toBe(false);
+});
+
 test("a control operation inside a sweep never waits for the sweep read slot", async () => {
+	const readStarted = deferred();
 	const readGate = deferred();
+	const authority = { endpointGeneration: 7, endpointIncarnation: "a".repeat(64) };
 	const closed: Array<string | undefined> = [];
 	const cli: CliRunner = async (args, options) => {
 		if (args.includes("inspect")) {
+			readStarted.resolve();
 			await readGate.promise;
 			return liveInspect();
 		}
+		if (args.includes("session.list")) {
+			expect(options?.priority).toBeUndefined();
+			const { resolveSessionId } = JSON.parse(args[args.indexOf("--json-input") + 1] ?? "");
+			const result = { sessions: [{ sessionId: resolveSessionId, ...authority }] };
+			return { exitCode: 0, stdout: JSON.stringify({ ok: true, result }), stderr: "" };
+		}
 		if (args.includes("session.close")) {
+			const request = JSON.parse(args[args.indexOf("--json-input") + 1] ?? "");
+			expect(request).toEqual({ sessionId: sessionIds[1], ...authority });
 			closed.push(options?.priority);
 			return { exitCode: 0, stdout: JSON.stringify({ ok: true, result: {} }), stderr: "" };
 		}
@@ -198,7 +273,7 @@ test("a control operation inside a sweep never waits for the sweep read slot", a
 	const limiter = new SweepLimiter();
 	// One sweep read holds the slot...
 	const reading = limiter.run(async () => await port.liveness({ sessionId: sessionIds[0]!, repo }));
-	await Bun.sleep(1);
+	await readStarted.promise;
 	// ...while another sweep's close (a control operation) proceeds as interactive work.
 	await limiter.run(async () => await port.close({ sessionId: sessionIds[1]!, repo }));
 	expect(closed).toEqual([undefined]);

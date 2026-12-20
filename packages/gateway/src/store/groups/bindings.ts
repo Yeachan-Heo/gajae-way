@@ -126,6 +126,15 @@ export class BindingsGroup {
 		return row ? { sessionId: row.gjc_session_id, epoch: row.epoch } : undefined;
 	}
 
+	/** Current bound session identities whose launch credential is still valid. */
+	sessionPrincipalBindings(): Array<{ readonly originKey: string; readonly epoch: number }> {
+		return (
+			this.#db
+				.prepare("SELECT origin_key, epoch FROM sessions WHERE gjc_session_id <> '' ORDER BY origin_key")
+				.all() as Array<{ origin_key: string; epoch: number }>
+		).map((row) => ({ originKey: row.origin_key, epoch: row.epoch }));
+	}
+
 	/** Every persisted monitor/eventtype session origin owned by one monitor, including removed event types. */
 	monitorSessionOrigins(monitorId: string): OriginRef[] {
 		const rows = this.#db
@@ -283,6 +292,10 @@ export class BindingsGroup {
 			.run(tx, at, originRefJson, originKey);
 	}
 
+	updateSessionEpoch(tx: WriteTx, originKey: string, newEpoch: number): void {
+		this.#db.prepare("UPDATE sessions SET epoch = ? WHERE origin_key = ?").run(tx, newEpoch, originKey);
+	}
+
 	touchBoundSession(tx: WriteTx, originKey: string, sessionId: string, epoch: number, at: string): boolean {
 		return (
 			this.#db
@@ -324,23 +337,13 @@ export class BindingsGroup {
 		);
 	}
 
-	sessionRows(): Array<{
-		origin_ref_json: string | null;
-		created_at: string;
-		last_activity_at: string | null;
-		epoch: number;
-		last_bootstrapped_epoch: number;
-		bootstrap_applied_at: string | null;
-		bootstrap_sections_json: string;
-		bootstrap_byte_count: number;
-		bootstrap_truncated: number;
-		bootstrap_diagnostics_json: string;
-	}> {
-		return this.#db
-			.prepare(
-				"SELECT origin_ref_json, created_at, last_activity_at, epoch, last_bootstrapped_epoch, bootstrap_applied_at, bootstrap_sections_json, bootstrap_byte_count, bootstrap_truncated, bootstrap_diagnostics_json FROM sessions ORDER BY created_at",
-			)
-			.all() as Array<{
+	/**
+	 * One page of session rows, oldest first, plus the matching total. Paged in
+	 * SQL: a home holds a row per conversation and lane, without bound (#814).
+	 */
+	sessionPage(page: { limit: number; offset: number; originKey?: string }): {
+		total: number;
+		rows: Array<{
 			origin_ref_json: string | null;
 			created_at: string;
 			last_activity_at: string | null;
@@ -352,6 +355,29 @@ export class BindingsGroup {
 			bootstrap_truncated: number;
 			bootstrap_diagnostics_json: string;
 		}>;
+	} {
+		const where = page.originKey === undefined ? "" : " WHERE origin_key = ?";
+		const filter = page.originKey === undefined ? [] : [page.originKey];
+		const total = (
+			this.#db.prepare(`SELECT COUNT(*) AS total FROM sessions${where}`).get(...filter) as { total: number }
+		).total;
+		const rows = this.#db
+			.prepare(
+				`SELECT origin_ref_json, created_at, last_activity_at, epoch, last_bootstrapped_epoch, bootstrap_applied_at, bootstrap_sections_json, bootstrap_byte_count, bootstrap_truncated, bootstrap_diagnostics_json FROM sessions${where} ORDER BY created_at, origin_key LIMIT ? OFFSET ?`,
+			)
+			.all(...filter, page.limit, page.offset) as Array<{
+			origin_ref_json: string | null;
+			created_at: string;
+			last_activity_at: string | null;
+			epoch: number;
+			last_bootstrapped_epoch: number;
+			bootstrap_applied_at: string | null;
+			bootstrap_sections_json: string;
+			bootstrap_byte_count: number;
+			bootstrap_truncated: number;
+			bootstrap_diagnostics_json: string;
+		}>;
+		return { total, rows };
 	}
 
 	sessionIdentityRows(): Array<{
@@ -606,6 +632,14 @@ export class BindingsGroup {
 			.run(tx, "work", jobId, "recovery-auto-quarantine");
 	}
 
+	quarantineUnprovenLaneReport(tx: WriteTx, messageId: string): void {
+		this.#db
+			.prepare(
+				"INSERT INTO broker_quarantine(kind, subject_id, cutover_id) VALUES (?, ?, ?) ON CONFLICT(kind, subject_id) DO NOTHING",
+			)
+			.run(tx, "inbound", messageId, "lane-report-source-reconcile");
+	}
+
 	hasCutoverTarget(authority: BrokerAuthority): boolean {
 		return (
 			this.#db
@@ -650,8 +684,17 @@ export class BindingsGroup {
 		if (typeof input.evidence !== "string" || !input.evidence.trim()) throw new Error("cutover evidence is required");
 		if (input.disposition !== undefined && input.disposition !== "quarantine")
 			throw new Error("invalid cutover disposition");
+		// Quarantining the originating inbound or lane would prevent subsequent answer correlation.
+		if (this.#db.prepare("SELECT 1 FROM requester_answers WHERE state = 'open' LIMIT 1").get())
+			throw new Error("resolve open requester answers under the current authority before cutover");
 
-		let openWork = 0;
+		// Queue identities share the work quarantine but never the lanejob- namespace.
+		const pendingQueue = this.#db
+			.prepare(
+				"SELECT 'queue:' || id AS subject FROM work_queue WHERE state = 'queued' AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'work' AND q.subject_id = 'queue:' || work_queue.id)",
+			)
+			.all() as Array<{ subject: string }>;
+		let openWork = pendingQueue.length;
 		for (const row of this.#db.prepare("SELECT job_id, record_json FROM lane_jobs").all() as Array<{
 			job_id: string;
 			record_json: string;
@@ -722,6 +765,7 @@ export class BindingsGroup {
 			);
 
 		const quarantines: ReadonlyArray<readonly [BrokerQuarantineKind, string[]]> = [
+			["work", pendingQueue.map((row) => row.subject)],
 			[
 				"inbound",
 				(this.#db.prepare("SELECT message_id AS id FROM inbound_messages").all() as Array<{ id: string }>).map(
@@ -1068,6 +1112,86 @@ export class BindingsGroup {
 				)
 				.get(operationRef, JSON.stringify(BROKER_PROMPT_BUSY_REFUSAL)) !== null
 		);
+	}
+
+	/**
+	 * Check if the active authority has a pending session.create operation for the given scope.
+	 * Issue #780, P2 #1: used to distinguish a pending create from a missing
+	 * binding so recovery can retain its journal scope until the retired create
+	 * is replayed and any unbound session is closed.
+	 */
+	hasPendingSessionCreate(scope: string): boolean {
+		return (
+			this.#db
+				.prepare(
+					"SELECT 1 FROM broker_operations WHERE authority_key = (SELECT authority_key FROM broker_authority WHERE singleton = 1) AND operation = 'session.create' AND scope = ? AND state = 'pending' LIMIT 1",
+				)
+				.get(scope) !== null
+		);
+	}
+
+	/** Count up to `limit` unresolved create scopes for durable monitor backpressure. */
+	pendingSessionCreateCount(originKey: string, limit: number, tx?: WriteTx): number {
+		if (!Number.isSafeInteger(limit) || limit < 0) throw new Error("pending session.create limit must be non-negative");
+		const scopePrefix = `${JSON.stringify([originKey]).slice(0, -1)},`;
+		const query = this.#db.prepare(
+			"SELECT scope FROM broker_operations WHERE authority_key = (SELECT authority_key FROM broker_authority WHERE singleton = 1) AND operation = 'session.create' AND state = 'pending' AND scope >= ? AND scope < ? LIMIT ?",
+		);
+		return (
+			tx
+				? query.allWithWrite(tx, scopePrefix, `${scopePrefix}\uffff`, limit)
+				: query.all(scopePrefix, `${scopePrefix}\uffff`, limit)
+		).length;
+	}
+
+	/** Read a bounded set of unresolved retired create scopes for replay after a fresh bind. */
+	pendingSessionCreateScopes(
+		authority: BrokerAuthority,
+		originKey: string,
+		beforeEpoch: number,
+		limit: number,
+	): Array<{ scope: string; epoch: number }> {
+		this.assertAuthority(authority);
+		if (!Number.isSafeInteger(beforeEpoch) || beforeEpoch < 0)
+			throw new Error("pending session.create epoch must be non-negative");
+		if (!Number.isSafeInteger(limit) || limit < 0) throw new Error("pending session.create limit must be non-negative");
+		const scopePrefix = `${JSON.stringify([originKey]).slice(0, -1)},`;
+		const rows = this.#db
+			.prepare(
+				"SELECT scope FROM broker_operations WHERE authority_key = ? AND operation = 'session.create' AND state = 'pending' AND scope >= ? AND scope < ? ORDER BY scope LIMIT ?",
+			)
+			.all(brokerAuthorityKey(authority), scopePrefix, `${scopePrefix}\uffff`, limit) as Array<{ scope: string }>;
+		const scopes: Array<{ scope: string; epoch: number }> = [];
+		for (const { scope } of rows) {
+			try {
+				const parsed: unknown = JSON.parse(scope);
+				if (
+					Array.isArray(parsed) &&
+					parsed.length === 2 &&
+					parsed[0] === originKey &&
+					typeof parsed[1] === "number" &&
+					Number.isSafeInteger(parsed[1]) &&
+					parsed[1] >= 0 &&
+					parsed[1] < beforeEpoch
+				)
+					scopes.push({ scope, epoch: parsed[1] });
+			} catch {
+				// Malformed journal scopes do not authorize reconciliation.
+			}
+		}
+		return scopes.sort((left, right) => left.epoch - right.epoch).slice(0, limit);
+	}
+
+	pendingSessionCreateCreatedAt(authority: BrokerAuthority, scope: string): number | undefined {
+		this.assertAuthority(authority);
+		const row = this.#db
+			.prepare(
+				"SELECT created_at FROM broker_operations WHERE authority_key = ? AND operation = 'session.create' AND scope = ? AND state = 'pending'",
+			)
+			.get(brokerAuthorityKey(authority), scope) as { created_at: string } | null;
+		if (!row) return undefined;
+		const createdAt = Date.parse(row.created_at);
+		return Number.isFinite(createdAt) ? createdAt : undefined;
 	}
 }
 

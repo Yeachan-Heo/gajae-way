@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, readlink, rm, writeFile } from "node:fs/promi
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { acquireLease, readLeaseOwner } from "@gajae-gateway/home";
-import type { OpsCycleResult, OpsSloResult } from "@gajae-gateway/protocol";
+import type { OpsCycleResult, OpsSloResult, SessionListResult, WorkProgressResult } from "@gajae-gateway/protocol";
 import { ProtocolError } from "@gajae-gateway/protocol";
 import { GajaewayClient } from "@gajae-gateway/sdk";
 import pkg from "../package.json";
@@ -1020,12 +1020,125 @@ describe("list flag validation", () => {
 		});
 });
 
-describe("monitor update", () => {
-	async function run(commands: string[][]) {
+describe("sessions paging is done by the gateway (#814)", () => {
+	const session = (conversationId: string): SessionListResult["sessions"][number] => ({
+		origin: { platform: "discord", kind: "channel", conversationId },
+		createdAt: "2026-11-15T00:00:00.000Z",
+		lastActivityAt: null,
+		epoch: 0,
+		bootstrap: {
+			epoch: 0,
+			pending: false,
+			appliedAt: null,
+			includedSections: [],
+			byteCount: 10,
+			truncated: false,
+			diagnostics: [],
+		},
+	});
+	async function run(args: string[], result: SessionListResult) {
 		const requests: Array<{ verb: string; params: unknown }> = [];
 		const lines: string[] = [];
 		const errors: string[] = [];
 		const client: GajaewayClient = Object.create(GajaewayClient.prototype);
+		client.request = async <T>(verb: string, params?: unknown): Promise<T> => {
+			requests.push({ verb, params });
+			return result as T;
+		};
+		client.close = async () => {};
+		const connect = spyOn(GajaewayClient, "connectSocketWithBackoff").mockResolvedValue(client);
+		const log = spyOn(console, "log").mockImplementation((line) => {
+			lines.push(String(line));
+		});
+		const error = spyOn(console, "error").mockImplementation((line) => {
+			errors.push(String(line));
+		});
+		const previousExit = process.exitCode;
+		try {
+			await main(["--socket", "/test/sessions.sock", "sessions", ...args]);
+			return { requests, lines, errors, connections: connect.mock.calls.length, exitCode: process.exitCode };
+		} finally {
+			connect.mockRestore();
+			log.mockRestore();
+			error.mockRestore();
+			process.exitCode = previousExit ?? 0;
+		}
+	}
+
+	test("sessions list --limit/--offset are sent to the gateway and rows keep their absolute index", async () => {
+		const output = await run(["list", "--limit", "2", "--offset", "5", "--fields", "index,origin"], {
+			total: 9,
+			offset: 5,
+			sessions: [session("c5"), session("c6")],
+		});
+		expect(output.requests).toEqual([{ verb: "session.list", params: { limit: 2, offset: 5 } }]);
+		expect(output.lines).toEqual(["INDEX  ORIGIN", "5      discord/channel/c5", "6      discord/channel/c6"]);
+		expect(output.errors).toEqual(["sessions 6-7 of 9 (next: --offset 7)"]);
+	});
+
+	test("sessions list --json keeps the gateway page envelope verbatim", async () => {
+		const result = { total: 1, offset: 0, sessions: [session("c0")] };
+		const output = await run(["list", "--json", "--limit", "5"], result);
+		expect(output.requests).toEqual([{ verb: "session.list", params: { limit: 5 } }]);
+		expect(output.lines).toEqual([JSON.stringify(result)]);
+		expect(output.errors).toEqual([]);
+	});
+
+	test("sessions list opts into paging even without flags and reports the next offset", async () => {
+		for (const args of [["list"], ["list", "--offset", "0"]]) {
+			const output = await run(args, { total: 400, offset: 0, sessions: [session("c0"), session("c1")] });
+			expect(output.requests).toEqual([{ verb: "session.list", params: { offset: 0 } }]);
+			expect(output.errors).toEqual(["sessions 1-2 of 400 (next: --offset 2)"]);
+		}
+	});
+
+	test("sessions inspect asks for exactly one row by index or by origin key", async () => {
+		const byIndex = await run(["inspect", "3"], { total: 9, offset: 3, sessions: [session("c3")] });
+		expect(byIndex.requests).toEqual([{ verb: "session.list", params: { limit: 1, offset: 3 } }]);
+		expect(byIndex.lines[0]).toBe("origin: discord/channel/c3");
+		const byKey = await run(["inspect", "discord/channel/c9"], { total: 1, offset: 0, sessions: [session("c9")] });
+		expect(byKey.requests).toEqual([{ verb: "session.list", params: { limit: 1, originKey: "discord/channel/c9" } }]);
+		const missing = await run(["inspect", "work/task/none"], { total: 0, offset: 0, sessions: [] });
+		expect(missing.errors.join(" ")).toContain("Unknown session: work/task/none");
+		expect(missing.exitCode).toBe(1);
+	});
+
+	test("inspection fails closed when the gateway ignores paging or the origin filter", async () => {
+		const legacy = { sessions: [session("first"), session("second")] } as unknown as SessionListResult;
+		for (const selector of ["1", "discord/channel/second"]) {
+			const output = await run(["inspect", selector], legacy);
+			expect(output.lines).toEqual([]);
+			expect(output.errors.join(" ")).toContain("does not support session paging");
+			expect(output.exitCode).toBe(1);
+		}
+		const wrongKey = await run(["inspect", "discord/channel/second"], {
+			total: 1,
+			offset: 0,
+			sessions: [session("first")],
+		});
+		expect(wrongKey.lines).toEqual([]);
+		expect(wrongKey.errors.join(" ")).toContain("did not honor the session inspection filter");
+		const wrongOffset = await run(["inspect", "1"], { total: 2, offset: 0, sessions: [session("first")] });
+		expect(wrongOffset.lines).toEqual([]);
+		expect(wrongOffset.errors.join(" ")).toContain("does not support session paging");
+	});
+
+	for (const args of [["list", "--limit", "0"], ["list", "--limit", "501"], ["inspect"], ["inspect", "-1"], ["bogus"]])
+		test(`sessions ${args.join(" ")} fails before connecting`, async () => {
+			const output = await run(args, { total: 0, offset: 0, sessions: [] });
+			expect(output.connections).toBe(0);
+			expect(output.requests).toEqual([]);
+			expect(output.exitCode).not.toBe(0);
+		});
+});
+
+describe("monitor update", () => {
+	async function run(commands: string[][], capabilities: readonly string[] = ["gateway.core", "monitor.publication"]) {
+		const requests: Array<{ verb: string; params: unknown }> = [];
+		const lines: string[] = [];
+		const errors: string[] = [];
+		const client: GajaewayClient = Object.create(GajaewayClient.prototype);
+		client.negotiatedCapabilities = capabilities;
 		client.request = async <T>(verb: string, params?: unknown): Promise<T> => {
 			requests.push({ verb, params });
 			return { monitorId: "monitor-42" } as T;
@@ -1083,6 +1196,22 @@ describe("monitor update", () => {
 		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
 		expect(result.errors).toEqual([]);
 		expect(result.connections).toBe(1);
+	});
+
+	test("refuses an explicit publication update when the gateway lacks monitor.publication", async () => {
+		const result = await run([["monitor-42", "--json", '{"publication":{"kind":"none"}}']], ["gateway.core"]);
+		expect(result.requests).toEqual([]);
+		expect(result.errors).toHaveLength(1);
+		expect(result.errors[0]).toContain("monitor.publication");
+		expect(result.exitCode).toBe(1);
+	});
+
+	test("sends an explicit publication update after capability negotiation", async () => {
+		const publication = { kind: "none" as const };
+		const result = await run([["monitor-42", "--json", JSON.stringify({ publication })]]);
+		expect(result.requests).toEqual([{ verb: "monitor.update", params: { monitorId: "monitor-42", publication } }]);
+		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
+		expect(result.errors).toEqual([]);
 	});
 
 	const invalidCases: Array<[string, string[]]> = [
@@ -1156,6 +1285,77 @@ describe("monitor add coverage capability", () => {
 	test("sends continuousCoverage after capability negotiation", async () => {
 		const result = await run(["gateway.core", "monitor.coverage"], coverageSpec);
 		expect(result.requests).toEqual([{ verb: "monitor.add", params: coverageSpec }]);
+		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
+		expect(result.errors).toEqual([]);
+	});
+
+	const changeOnlySpec = {
+		name: "change-only",
+		eventTypes: ["status.changed"],
+		trigger: { kind: "webhook", route: "" },
+		changeOnlyPolicy: true,
+	};
+
+	test("refuses changeOnlyPolicy when the gateway did not negotiate monitor.change-only", async () => {
+		const result = await run(["gateway.core", "monitor.coverage"], changeOnlySpec);
+		expect(result.requests).toEqual([]);
+		expect(result.lines).toEqual([]);
+		expect(result.errors).toHaveLength(1);
+		expect(result.errors[0]).toContain("monitor.change-only");
+		expect(result.exitCode).toBe(1);
+	});
+
+	test("keeps ordinary monitor creation working without monitor.change-only", async () => {
+		const ordinarySpec = {
+			name: "ordinary",
+			eventTypes: ["status.changed"],
+			trigger: { kind: "webhook", route: "" },
+		};
+		const result = await run(["gateway.core"], ordinarySpec);
+		expect(result.requests).toEqual([{ verb: "monitor.add", params: ordinarySpec }]);
+		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
+		expect(result.errors).toEqual([]);
+	});
+
+	test("sends changeOnlyPolicy after capability negotiation", async () => {
+		const result = await run(["gateway.core", "monitor.change-only"], changeOnlySpec);
+		expect(result.requests).toEqual([{ verb: "monitor.add", params: changeOnlySpec }]);
+		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
+		expect(result.errors).toEqual([]);
+	});
+
+	const publicationSpec = {
+		name: "publication",
+		eventTypes: ["status.changed"],
+		trigger: { kind: "webhook", route: "" },
+		publication: { kind: "none" },
+	};
+
+	test("refuses explicit publication on a profile-1.0 base gateway lacking monitor.publication", async () => {
+		const result = await run(["gateway.core", "monitor.coverage", "monitor.change-only"], publicationSpec);
+		expect(result.requests).toEqual([]);
+		expect(result.lines).toEqual([]);
+		expect(result.errors).toHaveLength(1);
+		expect(result.errors[0]).toContain("monitor.publication");
+		expect(result.exitCode).toBe(1);
+	});
+
+	test("keeps ordinary monitor creation working without monitor.publication", async () => {
+		const ordinarySpec = {
+			name: "ordinary-publication",
+			eventTypes: ["status.changed"],
+			trigger: { kind: "webhook", route: "" },
+			channelTarget: { origin: { platform: "discord", kind: "channel", conversationId: "1493635653441945762" } },
+		};
+		const result = await run(["gateway.core"], ordinarySpec);
+		expect(result.requests).toEqual([{ verb: "monitor.add", params: ordinarySpec }]);
+		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
+		expect(result.errors).toEqual([]);
+	});
+
+	test("sends explicit publication after capability negotiation", async () => {
+		const result = await run(["gateway.core", "monitor.publication"], publicationSpec);
+		expect(result.requests).toEqual([{ verb: "monitor.add", params: publicationSpec }]);
 		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
 		expect(result.errors).toEqual([]);
 	});
@@ -1493,6 +1693,9 @@ describe("usage exits the process instead of blocking", () => {
 		const result = await run([]);
 		expect(result.code).toBe(USAGE_EXIT_CODE);
 		expect(result.stderr).toContain(CLI_USAGE);
+		expect(result.stderr).toContain("work status <name> [--progress [--limit N] [--json]]");
+		expect(result.stderr).toContain("ops cycle [--limit N] [--offset N] [--wait SECONDS]");
+		expect(result.stderr).toContain("[--owner ID] [--discord-app-id ID]");
 		expect(result.stdout).toBe("");
 	}, 30_000);
 
@@ -1504,7 +1707,12 @@ describe("usage exits the process instead of blocking", () => {
 });
 
 describe("work operator commands", () => {
-	async function run(args: string[], result: unknown, sessionId?: string) {
+	async function run(
+		args: string[],
+		result: unknown,
+		sessionId?: string,
+		capabilities: readonly string[] = ["work.retire.preserve"],
+	) {
 		const previousSessionId = process.env.GJC_SESSION_ID;
 		if (sessionId === undefined) delete process.env.GJC_SESSION_ID;
 		else process.env.GJC_SESSION_ID = sessionId;
@@ -1513,6 +1721,7 @@ describe("work operator commands", () => {
 		const errors: string[] = [];
 		let closed = false;
 		const client: GajaewayClient = Object.create(GajaewayClient.prototype);
+		client.negotiatedCapabilities = capabilities;
 		client.request = async <T>(verb: string, params?: unknown): Promise<T> => {
 			requests.push({ verb, params });
 			if (result instanceof Error) throw result;
@@ -1976,6 +2185,141 @@ describe("work operator commands", () => {
 		expect(output.closed).toBe(true);
 	});
 
+	const progressResult: WorkProgressResult = {
+		name: "fix",
+		jobId: "job-1",
+		state: "running",
+		sessionId: "session-1",
+		lastActivityAt: "2026-11-15T10:00:05.000Z",
+		attempt: { opRef: "op-1", startedAt: "2026-11-15T10:00:00.000Z" },
+		transcript: { status: "ok", bytes: 9000, scannedBytes: 4000, complete: true, skippedRows: 0 },
+		turnStartedAt: "2026-11-15T10:00:00.000Z",
+		toolInFlight: { name: "bash", intent: "Running tests", at: "2026-11-15T10:00:04.000Z", status: "running" },
+		assistantTexts: [{ at: "2026-11-15T10:00:03.000Z", text: "Parser fixed;\nrunning tests.", truncated: false }],
+		toolCalls: [
+			{ name: "edit", intent: "Fixing parser", at: "2026-11-15T10:00:02.000Z", status: "ok" },
+			{ name: "bash", intent: "Running tests", at: "2026-11-15T10:00:04.000Z", status: "running" },
+		],
+	};
+
+	test("work status --progress is the read-only work.progress verb, never status or steer", async () => {
+		const output = await run(["status", "fix", "--progress", "--limit", "3"], progressResult);
+		const operatorToken = process.env.GAJAEWAY_PROGRESS_TOKEN ?? "";
+		expect(output.requests).toEqual([{ verb: "work.progress", params: { name: "fix", limit: 3, operatorToken } }]);
+		expect(output.lines).toEqual([
+			"lane fix: running session=session-1 attempt=op-1 started=2026-11-15T10:00:00.000Z",
+			"transcript: 9000B, read last 4000B",
+			"tool calls (oldest first):",
+			'  2026-11-15T10:00:02.000Z ok edit "Fixing parser"',
+			'  2026-11-15T10:00:04.000Z running bash "Running tests"',
+			"assistant (oldest first):",
+			"  2026-11-15T10:00:03.000Z Parser fixed; running tests.",
+			"turn started: 2026-11-15T10:00:00.000Z",
+			'now running: bash "Running tests" since 2026-11-15T10:00:04.000Z',
+		]);
+		expect(output.closed).toBe(true);
+		const json = await run(["status", "fix", "--progress", "--json"], progressResult);
+		expect(json.requests).toEqual([{ verb: "work.progress", params: { name: "fix", operatorToken } }]);
+		expect(json.lines).toEqual([JSON.stringify(progressResult)]);
+	});
+
+	test("human progress marks an unconfirmed tool call unknown instead of running", async () => {
+		const unconfirmed: WorkProgressResult = {
+			...progressResult,
+			toolInFlight: {
+				name: "bash",
+				intent: "Running tests",
+				at: "2026-11-15T10:00:04.000Z",
+				status: "unknown",
+			},
+		};
+		const output = await run(["status", "fix", "--progress"], unconfirmed);
+		expect(output.lines.at(-1)).toBe(
+			'now running: unknown (unproven) bash "Running tests" since 2026-11-15T10:00:04.000Z',
+		);
+	});
+
+	test("human progress escapes transcript terminal controls while JSON retains encoded data", async () => {
+		const malicious = {
+			...progressResult,
+			toolInFlight: null,
+			toolCalls: [{ name: "bad\x1b[2J", intent: "intent\x9b31m", at: null, status: "unknown" as const }],
+			assistantTexts: [
+				{ at: null, text: "start\x1b]0;spoof\x07\u202eend\u0080\u009f\u200d\u{e0001}\u{10000}", truncated: false },
+			],
+		};
+		const output = await run(["status", "fix", "--progress"], malicious);
+		const rendered = output.lines.join("\n");
+		for (const code of [0x1b, 0x07, 0x9b, 0x202e]) expect(rendered).not.toContain(String.fromCodePoint(code));
+		expect(rendered).toContain("bad\\u{1b}[2J");
+		expect(rendered).toContain("start\\u{1b}]0;spoof\\u{7}\\u{202e}end");
+		expect(rendered).toContain("now running: unknown (skipped transcript rows)");
+		const json = await run(["status", "fix", "--progress", "--json"], malicious);
+		const encoded = json.lines[0] ?? "";
+		expect(encoded).not.toMatch(/[\p{Cc}\p{Cf}]/u);
+		for (const escaped of [
+			"\\u001b",
+			"\\u0007",
+			"\\u009b",
+			"\\u202e",
+			"\\u0080",
+			"\\u009f",
+			"\\u200d",
+			"\\udb40\\udc01",
+		])
+			expect(encoded).toContain(escaped);
+		expect(encoded).toContain("\u{10000}");
+		expect(JSON.parse(encoded)).toEqual(malicious);
+	});
+
+	test("work status --progress names an unreadable transcript instead of inventing progress", async () => {
+		const output = await run(["status", "fix", "--progress"], {
+			...progressResult,
+			transcript: { status: "unavailable", reason: "not_found" },
+			turnStartedAt: null,
+			toolInFlight: null,
+			assistantTexts: [],
+			toolCalls: [],
+		});
+		expect(output.lines.slice(1)).toEqual([
+			"transcript: unavailable (not_found)",
+			"turn started: -",
+			"now running: unknown (transcript unavailable)",
+		]);
+	});
+
+	test("human progress reports unknown when transcript evidence is incomplete or skipped", async () => {
+		const incomplete = await run(["status", "fix", "--progress"], {
+			...progressResult,
+			transcript: { status: "ok", bytes: 9000, scannedBytes: 4000, complete: false, skippedRows: 0 },
+			toolInFlight: null,
+			toolCalls: [],
+		});
+		expect(incomplete.lines.at(-1)).toBe("now running: unknown (transcript scan incomplete)");
+		const skipped = await run(["status", "fix", "--progress"], {
+			...progressResult,
+			transcript: { status: "ok", bytes: 9000, scannedBytes: 4000, complete: true, skippedRows: 2 },
+			toolInFlight: null,
+			toolCalls: [],
+		});
+		expect(skipped.lines.at(-1)).toBe("now running: unknown (skipped transcript rows)");
+	});
+
+	for (const args of [
+		["status", "fix", "--limit", "3"],
+		["status", "fix", "--progress", "--limit", "0"],
+		["status", "fix", "--progress", "--limit", "21"],
+		["status", "fix", "--progress", "--progress"],
+		["status", "fix", "--progress", "extra"],
+		["steer", "fix", "--progress"],
+	])
+		test(`work ${args.join(" ")} is a usage error before connecting`, async () => {
+			const output = await run(args, progressResult);
+			expect(output.connections).toBe(0);
+			expect(output.requests).toEqual([]);
+			expect(output.errors.join(" ")).toContain("status <name> [--progress [--limit N] [--json]]");
+		});
+
 	test("work dispose passes explicit decision identity and dry-run without retire", async () => {
 		const output = await run(
 			[
@@ -2017,7 +2361,6 @@ describe("work operator commands", () => {
 		expect(output.requests).toEqual([]);
 		expect(output.errors.join(" ")).toContain("--reason");
 	});
-
 	test("work steer refusal is not acceptance", async () => {
 		const output = await run(["steer", "fix", "focus"], { steered: false, reason: "steer_refused:sdk_refused" });
 		expect(output.lines).toEqual(["not steered: steer_refused:sdk_refused"]);
@@ -2083,6 +2426,50 @@ describe("work operator commands", () => {
 			expect(output.exitCode).toBe(1);
 		});
 	}
+
+	test("work retire requires the preservation capability before sending requests", async () => {
+		for (const args of [
+			["retire", "fix"],
+			["retire", "fix", "--force"],
+			["retire", "--all-dead"],
+		]) {
+			const output = await run(args, { retired: true }, undefined, []);
+			expect(output.requests).toEqual([]);
+			expect(output.errors.join(" ")).toContain("work.retire.preserve");
+			expect(output.exitCode).toBe(1);
+			expect(output.closed).toBe(true);
+		}
+	});
+
+	test("work retire requests the preservation capability at negotiation", async () => {
+		const output = await run(["retire", "fix"], {
+			retired: true,
+			sessionKey: "work/task/fix",
+			sessionId: "session-1",
+			closed: true,
+		});
+		expect(output.connectOptions).toMatchObject({ requiredCapabilities: ["work.retire.preserve"] });
+		expect(output.requests).toEqual([{ verb: "work.retire", params: { name: "fix" } }]);
+	});
+
+	test("work retire escapes control characters in worktree_kept and refusal lines", async () => {
+		const kept = await run(["retire", "fix"], {
+			retired: true,
+			sessionKey: "work/task/fix",
+			sessionId: "session-1",
+			closed: true,
+			worktreeKept: "ignored files present: \u001b[31mspoof\u001b[0m",
+		});
+		expect(kept.lines).toEqual([
+			"retired: work/task/fix session=session-1 closed=true worktree_kept=ignored files present: \\u001b[31mspoof\\u001b[0m",
+		]);
+		const refused = await run(["retire", "fix"], {
+			retired: false,
+			sessionKey: "work/task/fix",
+			reason: "retire keeps worktree: \u001b[2Jspoof",
+		});
+		expect(refused.lines).toEqual(["not retired: retire keeps worktree: \\u001b[2Jspoof"]);
+	});
 
 	test("work jobs renders bound and unbound lanes", async () => {
 		const output = await run(["jobs"], {

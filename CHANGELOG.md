@@ -1,5 +1,58 @@
 # Changelog
 
+## [0.5.6] - 2026-12-20
+
+### Features
+- **work**: Enforce no-merge with a lane-scoped GitHub credential guard that blocks `gh pr merge`, merge API endpoints, and merge GraphQL mutations in lane shells (#571)
+- **work**: Append opt-in related gajae-commons candidates to lane prompts when `work.commons.enabled` is set (#653)
+- **work**: Add `gajaeway work queue` for a durable, daemon-owned queue that starts lanes when slots free, with `add`, `list`, `remove`, and `limit` operations (#919)
+- **work**: Add a read-only lane progress view from the lane's session transcript (#816)
+- **work**: Retain undeliverable no-target lane reports for authorized recovery (`work reports list|recover|resolve`), and emit actionable private owner hold events independently of the report destination (#942, #945)
+- **work**: Track explicit `work start --request` answer obligations beyond lane settlement and expose `work answers list|resolve` (#946)
+- **work**: Run an optional `work.completionCheck` command for explicitly trusted local worktrees before settling a completed lane (#803)
+- **gateway**: Add `ops.cancelInbound` for exact-ID operator cancellation of unbound pending inbound rows (#661)
+- **gateway**: Add `/monitor model <name|id> [<model>|default]` to inspect and change a monitor's model from chat with owner authorization, replay receipts, and durable model-clear session resets (#996)
+- **gateway**: Localize gateway system notices to the conversation language with English fallback (#841)
+- **gateway**: Add platform message ID aliasing for thread roots across Slack, Discord, and Telegram (#894)
+- **gateway**: Deliver inline button presses (`callback_query`) from the Telegram adapter (#917)
+- **gateway**: Deliver only answers to human steers mid-turn instead of work narration, with durable held-output recovery for suppressed mid-work text (#916)
+- **gateway**: Add a bounded idle observer discovery snapshot for persona recovery sweeps (#943)
+- **monitors**: Default `reportTo` to the delivery channel unless explicitly configured or opted out, and add explicit publication modes including internal-only `none` (#840, #921)
+- **monitors**: Add opt-in change-only publication backed by stable fact keys and revisions (#932)
+- **monitors**: Persist explicit native `trigger.coverageCheckpoints` and validate coverage intervals for cron, script, and watcher triggers (#966)
+- **adapter-slack**: Support voice clips in and spoken replies out with provider-agnostic per-user voices (#824)
+- **cli**: Authenticate GitHub release lookups with `GH_TOKEN` or `GITHUB_TOKEN` and report API rate limits (#984)
+
+### Deps
+- **gateway**: Pin GJC 0.23.3 (a patch update within the verified 0.23 contract, replacing 0.23.0)
+
+### Fixes
+- **gateway**: Resolve service pin candidates from the wired binaries first, serialize install/repair/restart leases, and resolve one home for CLI sockets, services, and update leases (#762)
+- **gateway**: Exclude bot reactions, including the gateway's own presence markers, from unread conversation context and retire unclassifiable pre-migration reaction rows (#986)
+- **gateway**: Migrate the database to schema 64, retiring unclassifiable legacy reaction rows and recording the `/monitor` command cutover (#986, #996)
+- **gateway**: Give provider-specific remedies in turn-failure chat notices while preserving provider codes and quota evidence (#782)
+- **work**: Start `awaiting_checks` only when the lane's HEAD moved past its admission head, and bind a discovered PR only for that exact commit (#727)
+- **work**: Scope directives per attempt and reconcile unconfirmed directive delivery after restart (#761)
+- **work**: Keep unsaved lane work on plain `work retire`: refuse cleanup when uncommitted files or unpushed commits would be deleted (#997)
+- **work**: Queue agent-run notices instead of steering them into a running turn, so later human messages still steer and the notice runs as its own turn (#982)
+- **work**: Deliver silent lane reports once and pin per-attempt report parents instead of retrying forever (#925)
+- **gateway**: Track and diagnose first-attempt monitor bind timeouts per CLI operation, and rebind a monitor origin after repeated consecutive bind timeouts (#749, #781)
+- **gateway**: Pass stale escalated retired holds whose hosts are proven exited through restart drain, diagnose socket reattachment timeouts without extending the deadline, stage update binaries in fresh inodes, and defer replayable terminal replies during drain (#860, #868, #869, #870)
+- **gateway**: Retry submission-phase `agent_busy` with bounded backoff and keep update restarts coherent after a post-stop drain timeout (#989, #991)
+- **gateway**: Deliver a turn's late-saved answer once to its thread (#922)
+- **gateway**: Bind `session.close` to the broker's endpoint authority so lifecycle-ledger rows are evictable (#958)
+- **gateway**: Settle awaited-work yields without offering a resend and recognize durable tool-boundary yield markers (#993, #995)
+- **gateway**: Do not copy rotating OAuth refresh tokens into the broker agent store during provisioning (#729)
+- **monitors**: Bound scheduled prompt waits, coalesce stale queued slots, bound unresolved scheduled readback retries, and capture generic Error cause chains in `authoring_turn_failed` details (#956, #964, #1003)
+- **discord**: Dedupe inbound ids before image preparation so recovery re-walks no longer consume the image budget (#1001)
+
+### Tests
+- **gateway**: Make guest-policy polling timeouts diagnosable (#988)
+- **gateway**: Answer the close-authority lookup in the resume harness fixture (#1002)
+
+### Chores
+- **ci/cd**: Align with the branch strategy and support GitHub-native stacked PRs (#693, #1000)
+
 ## [0.5.5] - 2026-12-16
 
 ### Features

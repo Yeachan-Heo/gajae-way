@@ -5,7 +5,10 @@ import { join } from "node:path";
 import { MonitorRegistry } from "../src/monitors/registry";
 import { startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
+import { coverageEnabledKey } from "../src/store/monitor-coverage";
 import { sessionPortFromScript } from "./session-port.fake";
+
+const at = (hour: number) => `2030-12-01T${String(hour).padStart(2, "0")}:00:00.000Z`;
 
 test("monitor update changes a cron schedule without replacing identity or event history", async () => {
 	const home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-update-"));
@@ -51,7 +54,7 @@ test("monitor update changes a cron schedule without replacing identity or event
 	}
 });
 
-test("monitor.update RPC returns the stable ID and monitor.inspect reads the changed schedule", async () => {
+test("monitor.update RPC preserves identity and monitor.inspect reads schedule and publication changes", async () => {
 	const home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-update-rpc-"));
 	let database: Store | undefined;
 	let server: Awaited<ReturnType<typeof startUnixServer>> | undefined;
@@ -62,6 +65,7 @@ test("monitor.update RPC returns the stable ID and monitor.inspect reads the cha
 			name: "rpc-schedule-change",
 			trigger: { kind: "cron", schedule: "*/30 * * * *" },
 			eventTypes: ["rpc.schedule.changed"],
+			channelTarget: { origin: { platform: "discord", kind: "channel", conversationId: "old-room" } },
 			enabled: false,
 		});
 		const socketPath = join(home, "gateway.sock");
@@ -113,6 +117,7 @@ test("monitor.update RPC returns the stable ID and monitor.inspect reads the cha
 			monitorId: monitor.monitorId,
 			schedule: "0 */2 * * *",
 			contextRollTokens: 100_000,
+			publication: { kind: "none" },
 			reportTo: { platform: "discord", kind: "channel", conversationId: "report-room" },
 		});
 		expect(update).toMatchObject({ type: "response", result: { monitorId: monitor.monitorId } });
@@ -124,6 +129,8 @@ test("monitor.update RPC returns the stable ID and monitor.inspect reads the cha
 					monitorId: monitor.monitorId,
 					trigger: { kind: "cron", schedule: "0 */2 * * *" },
 					contextRollTokens: 100_000,
+					publication: { kind: "none" },
+					channelTarget: null,
 					reportTo: { platform: "discord", kind: "channel", conversationId: "report-room" },
 				},
 			},
@@ -138,11 +145,31 @@ test("monitor.update RPC returns the stable ID and monitor.inspect reads the cha
 		});
 		expect(cleared).toMatchObject({ type: "response", result: { monitorId: monitor.monitorId } });
 		const inspectedCleared = await request("inspect-cleared", "monitor.inspect", { monitorId: monitor.monitorId });
-		expect(inspectedCleared).toMatchObject({ type: "response", result: { monitor: { monitorId: monitor.monitorId } } });
+		expect(inspectedCleared).toMatchObject({
+			type: "response",
+			result: { monitor: { monitorId: monitor.monitorId, publication: { kind: "none" }, channelTarget: null } },
+		});
 		expect((inspectedCleared.result as { monitor: Record<string, unknown> }).monitor).not.toHaveProperty(
 			"contextRollTokens",
 		);
 		expect(database.monitors.rows()[0]?.context_roll_tokens).toBeNull();
+		const origin = { platform: "discord", kind: "channel", conversationId: "delivery" };
+		const spec = {
+			name: "default-report",
+			trigger: { kind: "cron", schedule: "0 * * * *" },
+			eventTypes: ["rpc.report"],
+			channelTarget: { origin },
+			enabled: false,
+		};
+		expect(await request("default", "monitor.add", spec)).toMatchObject({
+			result: { monitorId: expect.any(String), reportTo: origin },
+		});
+		expect(await request("explicit", "monitor.add", { ...spec, name: "explicit", reportTo: origin })).toMatchObject({
+			result: { monitorId: expect.any(String), reportTo: origin },
+		});
+		expect(await request("silent", "monitor.add", { ...spec, name: "silent", reportTo: null })).toMatchObject({
+			result: { monitorId: expect.any(String), reportTo: null },
+		});
 	} finally {
 		socket?.end();
 		await server?.stop();
@@ -200,6 +227,90 @@ test("contextRollTokens validates bounds and round-trips set, omitted and cleare
 		database.close();
 		database = await Store.open(path);
 		expect(new MonitorRegistry(database).get(monitor.monitorId)?.contextRollTokens).toBeUndefined();
+	} finally {
+		database?.close();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("replacement cron triggers omit timezone but persist the effective IANA zone", async () => {
+	const home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-update-timezone-"));
+	let database: Store | undefined;
+	try {
+		database = await Store.open(join(home, "gateway.db"));
+		const registry = new MonitorRegistry(database);
+		const timezone = new Intl.DateTimeFormat().resolvedOptions().timeZone;
+		const coverageCheckpoints = [{ source: at(1), from: at(0), to: at(1) }];
+		const created = registry.add({
+			name: "cron-zone",
+			eventTypes: ["poll"],
+			continuousCoverage: true,
+			trigger: { kind: "cron", schedule: "* * * * *", coverageCheckpoints },
+		});
+		const updated = registry.update({
+			monitorId: created.monitorId,
+			trigger: { kind: "cron", schedule: "* * * * *", coverageCheckpoints },
+		});
+		expect(updated?.trigger).toEqual({
+			kind: "cron",
+			schedule: "* * * * *",
+			timezone,
+			coverageCheckpoints,
+		});
+		const row = database.monitors.rows().find((entry) => entry.monitor_id === created.monitorId);
+		expect(JSON.parse(row?.trigger_json ?? "{}")).toEqual(updated?.trigger);
+	} finally {
+		database?.close();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("records rejected by checkpoint validation stay repairable", async () => {
+	const home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-update-checkpoint-repair-"));
+	let database: Store | undefined;
+	try {
+		const db = await Store.open(join(home, "gateway.db"));
+		database = db;
+		const registry = new MonitorRegistry(db);
+		const monitorId = "invalid-checkpoint";
+		db.transaction((tx) => {
+			db.monitors.create(tx, {
+				id: monitorId,
+				name: "checkpoint-repair",
+				triggerJson: JSON.stringify({
+					kind: "cron",
+					schedule: "0 9 * * *",
+					timezone: "UTC",
+					coverageCheckpoints: [{ source: at(0), from: at(0), to: at(1) }],
+				}),
+				eventTypesJson: JSON.stringify(["poll"]),
+				burstPolicy: "coalesce",
+				overlap: "queue",
+				channelTargetJson: null,
+				enabled: true,
+				instruction: null,
+				modelJson: null,
+				serviceTier: null,
+				procedureFilesJson: null,
+			});
+			db.core.metaSet(coverageEnabledKey(monitorId), "true");
+		});
+		expect(registry.get(monitorId)).toBeUndefined();
+		const invalid = registry.invalid().find((entry) => entry.monitorId === monitorId);
+		expect(invalid).toMatchObject({ loadable: true });
+		expect(invalid?.reason).toContain("match a slot");
+		const repaired = registry.update({
+			monitorId,
+			trigger: {
+				kind: "cron",
+				schedule: "0 9 * * *",
+				timezone: "Asia/Seoul",
+				coverageCheckpoints: [{ source: at(0), from: at(0), to: at(1) }],
+			},
+		});
+		expect(repaired?.trigger).toMatchObject({ timezone: "Asia/Seoul" });
+		expect(registry.get(monitorId)?.trigger).toMatchObject({ timezone: "Asia/Seoul" });
+		expect(registry.invalid()).toEqual([]);
 	} finally {
 		database?.close();
 		await rm(home, { recursive: true, force: true });

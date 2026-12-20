@@ -9,7 +9,7 @@
 <p align="center"><sub>Mascot artwork is a derivative of <a href="https://github.com/Yeachan-Heo/gajae-code">gajae-code</a>'s branding — see <a href="assets/NOTICE.md">assets/NOTICE.md</a> for attribution.</sub></p>
 
 <p align="center">
-  <a href="https://github.com/Yeachan-Heo/gajae-way/actions/workflows/build.yml"><img alt="Build" src="https://github.com/Yeachan-Heo/gajae-way/actions/workflows/build.yml/badge.svg"></a>
+  <a href="https://github.com/Yeachan-Heo/gajae-way/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Yeachan-Heo/gajae-way/actions/workflows/ci.yml/badge.svg"></a>
   <a href="LICENSE"><img alt="License: AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg"></a>
   <img alt="Bun" src="https://img.shields.io/badge/bun-%3E%3D1.4.0-000000?logo=bun&logoColor=white">
   <img alt="Runtime" src="https://img.shields.io/badge/runtime-TypeScript-3178C6?logo=typescript&logoColor=white">
@@ -78,7 +78,7 @@ For how memory, monitors, and the gateway work end to end, see [the documentatio
 
 **Local installation from source**
 
-Requirements: Bun ≥1.4.0 and an authenticated GJC source profile at `~/.gjc/agent` (credentials and model configuration). The runtime uses the exact GJC version pinned in [`packages/gateway/package.json`](packages/gateway/package.json), currently 0.23.0, installed privately under `$GAJAEWAY_HOME/gjc`; a `gjc` on your PATH is not sufficient.
+Requirements: Bun ≥1.4.0 and an authenticated GJC source profile at `~/.gjc/agent` (credentials and model configuration). The runtime uses the exact GJC version pinned in [`packages/gateway/package.json`](packages/gateway/package.json), currently 0.23.3, installed privately under `$GAJAEWAY_HOME/gjc`; a `gjc` on your PATH is not sufficient.
 
 ```sh
 # Clone and enter the repository
@@ -204,7 +204,7 @@ That run-scoped key is deliberate: manual dispatches on a branch that request no
 
 ### CI/CD
 
-[`build.yml`](.github/workflows/build.yml) runs on every push and pull request: Biome, `tsc --noEmit`, `bun test packages/`, and the frozen-corpus benchmark gate, each across macOS arm64, Linux x64, and Linux arm64. A separate Linux x64 job validates Compose, builds its setup image, and exercises `setup --status`; it does not test a live broker-backed chat deployment.
+[`ci.yml`](.github/workflows/ci.yml) covers pushes and pull requests to `main`, `v*` tags, and a daily run. [`dev-ci.yml`](.github/workflows/dev-ci.yml) covers pushes to `dev` and pull requests targeting any branch except `main`, resolving stacked PRs against the current `dev` tip. Both run workflow checks, Biome, `tsc --noEmit`, `bun test packages/`, and the frozen-corpus benchmark gate across macOS arm64, Linux x64, and Linux arm64. A separate Linux x64 job validates Compose, builds its setup image, and exercises `setup --status`; it does not test a live broker-backed chat deployment. For pull requests, `dev-ci.yml` ends in a `Dev integration gate` check when the base is `dev` and an `Advisory stack snapshot` check otherwise.
 
 [`release.yml`](.github/workflows/release.yml) runs on a `v*.*.*` tag push (or manually via `workflow_dispatch`, with an optional `npm_tag` input for a non-`latest` dist-tag). Its `verify` matrix runs Biome, `tsc --noEmit`, and package tests on the same three platforms, but omits the build workflow's benchmark and Docker checks. Only on green does it publish the four packages (`@gajae-gateway/protocol`, `@gajae-gateway/images`, `@gajae-gateway/sdk`, and `@gajae-gateway/cli`) in dependency order via `bun run release:publish`, build and archive the six standalone binaries for each platform, and, for a tag ref, create a GitHub release with the archives attached and auto-generated notes (a manual dispatch on a branch publishes but creates no release). The publish job uses npm trusted publishing (OIDC), not a token: it grants `id-token: write` and installs current npm on Node 24. Each package needs a matching GitHub Actions trusted publisher on npmjs.com for repository `Yeachan-Heo/gajae-way` and workflow `release.yml`, with "Allow npm dist-tag" enabled because the release applies dist-tags over the same OIDC connection; that registry-side configuration is not created by repository code. Configure the `@gajae-gateway/images` trusted publisher before its first release. npm >= 11.5.1 can exchange the job's OIDC token for a short-lived publish credential and attach provenance. No `NPM_TOKEN` secret is used. This workflow uses GitHub-hosted runners; renaming the workflow file requires updating the trusted publisher on all four packages.
 

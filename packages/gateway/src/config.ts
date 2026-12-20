@@ -33,11 +33,37 @@ export const DEFAULT_WORK_MAX_LANES = 4;
 export const DEFAULT_WORK_IDLE_RETIRE_MS = 6 * 60 * 60_000;
 const WORK_IDLE_RETIRE_MIN_MS = 60_000;
 const WORK_IDLE_RETIRE_MAX_MS = 7 * 24 * 60 * 60_000;
+/** Wall-clock bound for one completion-check command. */
+export const DEFAULT_COMPLETION_CHECK_TIMEOUT_MS = 30_000;
+const COMPLETION_CHECK_TIMEOUT_MIN_MS = 1_000;
+const COMPLETION_CHECK_TIMEOUT_MAX_MS = 120_000;
+/** Re-steers a lane may spend on failed completion checks before it settles anyway. */
+export const DEFAULT_COMPLETION_CHECK_MAX_RESTEERS = 2;
+const COMPLETION_CHECK_MAX_RESTEERS_MAX = 10;
+const COMPLETION_CHECK_ARGV_MAX = 32;
+
+/** Operator-owned command the gateway runs before it settles a completed `work.start` attempt. */
+export interface WorkCompletionCheckConfig {
+	/** argv; the first entry is an absolute executable path. Never run through a shell. */
+	readonly command: readonly string[];
+	/** Absolute local worktree paths trusted to run the completion check. */
+	readonly trustedWorktrees: readonly string[];
+	readonly timeoutMs?: number;
+	readonly maxResteers?: number;
+}
 
 export interface WorkLaneConfig {
 	readonly maxLanes?: number;
 	readonly idleRetireMs?: number;
 	readonly allowNested?: boolean;
+	readonly commons?: WorkCommonsConfig;
+	readonly completionCheck?: WorkCompletionCheckConfig;
+}
+
+export interface WorkCommonsConfig {
+	/** Absolute path to a gajae-commons checkout containing `bin/commons`. */
+	readonly dir: string;
+	readonly enabled?: boolean;
 }
 
 /**
@@ -172,6 +198,8 @@ export interface GatewayConfigFile {
 	readonly sqlite?: { readonly journalMode?: SqliteJournalMode };
 	/** Chat notices around a stack restart; on unless `enabled` is false. */
 	readonly restartNotice?: RestartNoticeConfig;
+	/** Default locale for gateway system notices; unset means `en`. Detected per-conversation from recent human message language. */
+	readonly locale?: "en" | "ko";
 	/** Platform-specific policies. */
 	readonly slack?: SlackGatewayPolicy;
 }
@@ -607,10 +635,87 @@ function parseMonitorCatchUp(value: unknown): MonitorCatchUpConfig {
 	};
 }
 
+function parseCompletionCheck(value: unknown): WorkCompletionCheckConfig {
+	// Composed so the last segment is checked against the config type, and so the
+	// SDK coverage inventory does not read a quoted dotted name as a gateway verb.
+	const field = `work.${"completionCheck" satisfies keyof WorkLaneConfig}`;
+	const input = requireObject(value, field);
+	if (
+		Object.keys(input).some(
+			(key) => key !== "command" && key !== "trustedWorktrees" && key !== "timeoutMs" && key !== "maxResteers",
+		)
+	)
+		throw new ConfigError(
+			"config_invalid",
+			`${field} may only contain command, trustedWorktrees, timeoutMs, and maxResteers`,
+		);
+	const command = parseStringArray(input.command, `${field}.command`);
+	if (command.length === 0)
+		throw new ConfigError("config_invalid", `${field}.command must be a non-empty string array`);
+	if (command.length > COMPLETION_CHECK_ARGV_MAX)
+		throw new ConfigError(
+			"config_invalid",
+			`${field}.command must contain at most ${COMPLETION_CHECK_ARGV_MAX} entries`,
+		);
+	if (command.some((entry) => entry.includes("\0")))
+		throw new ConfigError("config_invalid", `${field}.command entries must not contain NUL`);
+	if (!isAbsolute(command[0] as string))
+		throw new ConfigError("config_invalid", `${field}.command[0] must be an absolute path`);
+	if (
+		input.timeoutMs !== undefined &&
+		(!Number.isInteger(input.timeoutMs) ||
+			(input.timeoutMs as number) < COMPLETION_CHECK_TIMEOUT_MIN_MS ||
+			(input.timeoutMs as number) > COMPLETION_CHECK_TIMEOUT_MAX_MS)
+	)
+		throw new ConfigError(
+			"config_invalid",
+			`${field}.timeoutMs must be an integer between ${COMPLETION_CHECK_TIMEOUT_MIN_MS} and ${COMPLETION_CHECK_TIMEOUT_MAX_MS}`,
+		);
+	if (
+		input.maxResteers !== undefined &&
+		(!Number.isInteger(input.maxResteers) ||
+			(input.maxResteers as number) < 1 ||
+			(input.maxResteers as number) > COMPLETION_CHECK_MAX_RESTEERS_MAX)
+	)
+		throw new ConfigError(
+			"config_invalid",
+			`${field}.maxResteers must be an integer between 1 and ${COMPLETION_CHECK_MAX_RESTEERS_MAX}`,
+		);
+	const trustedWorktrees = parseStringArray(input.trustedWorktrees, `${field}.trustedWorktrees`);
+	if (trustedWorktrees.length === 0)
+		throw new ConfigError("config_invalid", `${field}.trustedWorktrees must be a non-empty string array`);
+	for (const path of trustedWorktrees) {
+		if (path.includes("\0"))
+			throw new ConfigError("config_invalid", `${field}.trustedWorktrees entries must not contain NUL`);
+		if (!isAbsolute(path) || path.startsWith("//"))
+			throw new ConfigError("config_invalid", `${field}.trustedWorktrees entries must be absolute local paths`);
+		if (resolve(path) === dirname(resolve(path)))
+			throw new ConfigError("config_invalid", `${field}.trustedWorktrees entries must not be filesystem roots`);
+	}
+	return {
+		command,
+		trustedWorktrees,
+		...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs as number }),
+		...(input.maxResteers === undefined ? {} : { maxResteers: input.maxResteers as number }),
+	};
+}
+
 function parseWork(value: unknown): WorkLaneConfig {
 	const input = requireObject(value, "work");
-	if (Object.keys(input).some((key) => key !== "maxLanes" && key !== "idleRetireMs" && key !== "allowNested"))
-		throw new ConfigError("config_invalid", "work may only contain maxLanes, idleRetireMs, and allowNested");
+	if (
+		Object.keys(input).some(
+			(key) =>
+				key !== "maxLanes" &&
+				key !== "idleRetireMs" &&
+				key !== "allowNested" &&
+				key !== "commons" &&
+				key !== "completionCheck",
+		)
+	)
+		throw new ConfigError(
+			"config_invalid",
+			"work may only contain maxLanes, idleRetireMs, allowNested, commons, and completionCheck",
+		);
 	if (
 		input.maxLanes !== undefined &&
 		(!Number.isInteger(input.maxLanes) || (input.maxLanes as number) < 1 || (input.maxLanes as number) > 256)
@@ -628,11 +733,31 @@ function parseWork(value: unknown): WorkLaneConfig {
 		);
 	if (input.allowNested !== undefined && typeof input.allowNested !== "boolean")
 		throw new ConfigError("config_invalid", "work.allowNested must be a boolean");
+	const commons = parseWorkCommons(input.commons);
 	return {
 		...(input.maxLanes === undefined ? {} : { maxLanes: input.maxLanes as number }),
 		...(input.idleRetireMs === undefined ? {} : { idleRetireMs: input.idleRetireMs as number }),
 		...(input.allowNested === undefined ? {} : { allowNested: input.allowNested as boolean }),
+		...(commons === undefined ? {} : { commons }),
+		...(input.completionCheck === undefined ? {} : { completionCheck: parseCompletionCheck(input.completionCheck) }),
 	};
+}
+
+function parseWorkCommons(value: unknown): WorkCommonsConfig | undefined {
+	if (value === undefined) return undefined;
+	// Field labels stay inside full sentences: a bare dotted `work.*` literal reads as a protocol verb
+	// to the conformance inventory (packages/conformance/test/sdk-coverage-inventory.test.ts).
+	if (typeof value !== "object" || value === null || Array.isArray(value))
+		throw new ConfigError("config_invalid", "work.commons must be an object");
+	const input = value as Record<string, unknown>;
+	if (Object.keys(input).some((key) => key !== "dir" && key !== "enabled"))
+		throw new ConfigError("config_invalid", "work.commons may only contain dir and enabled");
+	const dir = input.dir;
+	if (typeof dir !== "string" || !isAbsolute(dir))
+		throw new ConfigError("config_invalid", "work.commons.dir must be an absolute path");
+	if (input.enabled !== undefined && typeof input.enabled !== "boolean")
+		throw new ConfigError("config_invalid", "work.commons.enabled must be a boolean");
+	return { dir, ...(input.enabled === undefined ? {} : { enabled: input.enabled }) };
 }
 
 function parseSessions(value: unknown): SessionHostConfig {
@@ -752,6 +877,11 @@ function parseDmPolicy(value: unknown): DmPolicy {
 	if (typeof value !== "string" || !DM_POLICIES.includes(value as DmPolicy))
 		throw new ConfigError("config_invalid", `dmPolicy must be one of ${DM_POLICIES.join(", ")}`);
 	return value as DmPolicy;
+}
+
+function parseLocale(value: unknown): "en" | "ko" {
+	if (value !== "en" && value !== "ko") throw new ConfigError("config_invalid", 'locale must be "en" or "ko"');
+	return value;
 }
 
 function parseSlackConfig(value: unknown): SlackGatewayPolicy {
@@ -883,6 +1013,7 @@ export function parseConfigFile(value: unknown): GatewayConfigFile {
 		...(input.monitorCatchUp === undefined ? {} : { monitorCatchUp: parseMonitorCatchUp(input.monitorCatchUp) }),
 		...(input.memory === undefined ? {} : { memory: parseMemory(input.memory) }),
 		...(parseGjcConfig(input.gjc) ? { gjc: parseGjcConfig(input.gjc) } : {}),
+		...(input.locale === undefined ? {} : { locale: parseLocale(input.locale) }),
 		...(input.slack === undefined ? {} : { slack: parseSlackConfig(input.slack) }),
 	};
 }
@@ -1007,6 +1138,7 @@ export const RELOADABLE_FIELDS = [
 	"handoffTargets",
 	"sessions",
 	"restartNotice",
+	"locale",
 	"slack",
 ] as const;
 

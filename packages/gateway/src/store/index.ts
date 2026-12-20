@@ -73,6 +73,7 @@ export {
 	type UnsettledDeliveryRow,
 } from "./groups/outbox";
 export * from "./groups/work";
+export { WorkQueueGroup, type WorkQueueRow } from "./groups/work-queue";
 export { LATEST_SCHEMA_VERSION, runMigrations } from "./migrations";
 export * from "./open-work";
 export { OWNER_FILE, type OwnedTable, type OwnerGroup, TABLE_OWNER } from "./ownership";

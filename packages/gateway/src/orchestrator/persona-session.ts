@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { LogLevel } from "@gajae-gateway/log";
-import type { PromptImage } from "@gajae-gateway/protocol";
+import { type GatewayHoldReport, type PromptImage, SILENCE_TOKENS } from "@gajae-gateway/protocol";
 import {
 	assertControlAllowed,
 	assertValidOpRef,
@@ -26,6 +26,12 @@ import {
 	type GjcServiceTier,
 	type SessionHostConfig,
 } from "../config";
+import {
+	EN_CATALOG,
+	isLegacyTerminalFallbackNotice,
+	LocalizationResolver,
+	type SupportedLocale,
+} from "../server/localization";
 import { BrokerAuthorityError, type Store } from "../store";
 import {
 	editedOriginalId,
@@ -40,6 +46,7 @@ import type { WriteTx } from "../store/tx";
 import { type BrokerLivenessProbe, type BrokerLivenessVerdict, describeBindHold } from "./broker-liveness";
 import type { FailedTurnEvidence } from "./failed-turn-evidence";
 import { isSessionGoneCode } from "./gjc-contract";
+import { OBSERVER_SNAPSHOT_TIMEOUT_MS } from "./observer-snapshot";
 import { GjcRuntimeError, sanitizeDiagnostic, sanitizeDiagnosticDetail } from "./rebind";
 import {
 	isPermanentBindFailure,
@@ -65,6 +72,7 @@ import {
 } from "./sweep-limiter";
 import {
 	deterministicInterimDeliveryId,
+	deterministicTerminalDeliveryId,
 	isRelayTransportFailure,
 	MAX_RELAY_REQUEST_FRAME_BYTES,
 	RelayClosedError,
@@ -112,13 +120,37 @@ const STATUS_RECHECK_MIN_MS = 250;
 const STATUS_RECHECK_MAX_MS = 5_000;
 /**
  * A decidable-terminal turn whose text neither the owned relay nor the original
- * result produced must not hold forever: keep probing briefly for a late
- * receipt, then post one notice so the conversation is never left silent.
+ * result produced must not hold its origin: probe briefly for a late receipt,
+ * then settle the trigger. A result that is still pending is then awaited in
+ * the background (see {@link TERMINAL_TEXT_LATE_DEADLINE_MS}); a definitively
+ * lost one settles with the unrecoverable notice right away.
  */
 const TERMINAL_TEXT_RECOVERY_WINDOW_MS = 60_000;
 const TERMINAL_TEXT_RECOVERY_MAX_ATTEMPTS = 12;
-const TERMINAL_TEXT_UNRECOVERABLE_NOTICE =
+/**
+ * How long a settled turn's pending result is still looked for, measured from
+ * its first miss. Probes back off from the minimum to the maximum delay; the
+ * recovery sweep that runs them ticks every 60 s.
+ */
+export const TERMINAL_TEXT_LATE_DEADLINE_MS = 30 * 60_000;
+const TERMINAL_TEXT_LATE_PROBE_MIN_MS = 60_000;
+const TERMINAL_TEXT_LATE_PROBE_MAX_MS = 8 * 60_000;
+/** Bind-hold reason of the notice that a finished turn's answer is still being looked for. */
+export const TERMINAL_TEXT_PENDING = "terminal_text_pending";
+/** Bind-hold reason of the notice that a pending answer was never found before the deadline. */
+export const TERMINAL_TEXT_LOST = "terminal_text_lost";
+export const TERMINAL_TEXT_PENDING_NOTICE = EN_CATALOG["turn.completed.text_pending"];
+export const TERMINAL_TEXT_LOST_NOTICE = EN_CATALOG["turn.completed.text_lost"];
+export const TERMINAL_TEXT_UNRECOVERABLE_NOTICE =
 	"[turn completed] The session finished but its result text was not recoverable. Send the request again if you need the answer.";
+/**
+ * Settles an operation that yielded to background work without writing a reply.
+ * The runtime ends a run that launched `await: true` jobs (or folded a tool into
+ * the background) right after the tool results, with no final assistant message:
+ * that operation owes no text. Its continuation is a separate agent-owned run
+ * that the agent-run observer reports, so this turn posts nothing (#993).
+ */
+const YIELDED_TURN_TEXT = SILENCE_TOKENS[0];
 const HOST_TERMINATION_RECHECK_MS = 1_000;
 /**
  * A transcript row is judged against the turn's dispatch floor with this much
@@ -130,10 +162,13 @@ const TURN_FLOOR_SKEW_MS = 2_000;
 const DISPATCH_FAILURE_RETRY_MS = 2_000;
 /**
  * A prompt the host rejected in its submission phase never ran (gjc's
- * AgentBusy wait expired, #424). It is re-sent once after this pause, which
- * gives the still-finishing prior run time to go idle.
+ * AgentBusy wait expired, #424). Re-send with bounded exponential backoff while
+ * the deadline holds, giving a still-finishing prior run time to go idle (#968).
  */
 const SUBMISSION_RETRY_DELAY_MS = 3_000;
+const SUBMISSION_RETRY_DEADLINE_MS = 60_000;
+const SUBMISSION_RETRY_MAX_DELAY_MS = 30_000;
+const MAX_SUBMISSION_RETRY_ATTEMPTS = 4;
 /** Torn steer transports are replayed on the same clientRef this many times before the row is held. */
 const STEER_REPLAY_ATTEMPTS = 2;
 /** Bind failures back off exponentially from DISPATCH_FAILURE_RETRY_MS up to this ceiling. */
@@ -148,6 +183,9 @@ const PRESET_FAILURE_REJECTION_CODE = "invalid_preset";
 const MAX_PRESET_FAILURE_ATTEMPTS = 3;
 
 class SendTurnNoLongerBoundError extends Error {}
+
+/** The steer row or its source lane was fenced before the transport write. */
+class SteerEffectFencedError extends Error {}
 
 /** The pre-send compaction may still be running on the host; the send must wait for evidence it is over. */
 class CompactionUnresolvedError extends Error {
@@ -212,8 +250,40 @@ function freshTurnMetaKey(originKey: string, epoch: number, triggerMessageId: st
 	return `fresh_turn_attempt:${originKey}:${epoch}:${triggerMessageId}`;
 }
 
+/**
+ * Marks a fresh-turn counter written by this version. Base versions incremented
+ * only the shared epoch-scoped counter, so an unmarked counter cannot prove a
+ * submission retry and must not be migrated into submission-retry provenance.
+ */
+function freshTurnProvenanceKey(originKey: string, epoch: number, triggerMessageId: string): string {
+	return `fresh_turn_attempt_provenance:${originKey}:${epoch}:${triggerMessageId}`;
+}
+
 function providerTransportRetryMetaKey(originKey: string, epoch: number, triggerMessageId: string): string {
 	return `provider_transport_retry_attempt:${originKey}:${epoch}:${triggerMessageId}`;
+}
+
+function freshTurnAttemptTotalKey(originKey: string, triggerMessageId: string): string {
+	return `fresh_turn_attempt_total:${originKey}:${triggerMessageId}`;
+}
+
+function submissionRetryAttemptKey(originKey: string, triggerMessageId: string): string {
+	return `submission_retry_attempt:${originKey}:${triggerMessageId}`;
+}
+
+function submissionRetryStartedKey(originKey: string, triggerMessageId: string): string {
+	return `submission_retry_started_at:${originKey}:${triggerMessageId}`;
+}
+
+function submissionRetryNextKey(originKey: string, triggerMessageId: string): string {
+	return `submission_retry_next_at:${originKey}:${triggerMessageId}`;
+}
+
+function clearSubmissionRetryMeta(store: Store, originKey: string, triggerMessageId: string): void {
+	store.core.metaDelete(submissionRetryAttemptKey(originKey, triggerMessageId));
+	store.core.metaDelete(submissionRetryStartedKey(originKey, triggerMessageId));
+	store.core.metaDelete(submissionRetryNextKey(originKey, triggerMessageId));
+	store.core.metaDelete(freshTurnAttemptTotalKey(originKey, triggerMessageId));
 }
 
 function failedTurnKeyPrefix(originKey: string): string {
@@ -229,6 +299,188 @@ function failedTurnResetCapKey(originKey: string): string {
 export function freshTurnAttempt(store: Store, originKey: string, epoch: number, triggerMessageId: string): number {
 	const value = Number.parseInt(store.core.metaGet(freshTurnMetaKey(originKey, epoch, triggerMessageId)) ?? "0", 10);
 	return Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+
+interface LegacySubmissionRetryEvidence {
+	readonly attempts: number;
+	readonly startedAt?: number;
+	readonly nextEligibleAt?: number;
+	readonly migratedKeys: readonly string[];
+}
+
+function parseEpochScopedTriggerKey(key: string, prefix: string, triggerMessageId: string): number | undefined {
+	const rest = key.slice(prefix.length);
+	const separator = rest.indexOf(":");
+	if (separator <= 0 || rest.slice(separator + 1) !== triggerMessageId) return undefined;
+	const epochPart = rest.slice(0, separator);
+	if (!/^(0|[1-9]\d*)$/.test(epochPart)) return undefined;
+	const epoch = Number(epochPart);
+	return Number.isSafeInteger(epoch) ? epoch : undefined;
+}
+
+/**
+ * Sums the pre-trigger-scoped shared retry counters across epochs. Older
+ * versions wrote only these epoch-scoped keys, so recovery must account for
+ * them until a trigger-scoped total is durably written.
+ */
+function legacyEpochScopedFreshTurnAttempts(store: Store, originKey: string, triggerMessageId: string): number {
+	const prefix = `fresh_turn_attempt:${originKey}:`;
+	let attempts = 0;
+	for (const key of store.core.metaKeysInRange(prefix, `${prefix}\uffff`)) {
+		const epoch = parseEpochScopedTriggerKey(key, prefix, triggerMessageId);
+		if (epoch === undefined) continue;
+		const value = Number.parseInt(store.core.metaGet(key) ?? "", 10);
+		if (Number.isSafeInteger(value) && value > 0) attempts += value;
+	}
+	return attempts;
+}
+
+function freshTurnAttemptTotal(store: Store, originKey: string, triggerMessageId: string): number {
+	const raw = store.core.metaGet(freshTurnAttemptTotalKey(originKey, triggerMessageId));
+	if (raw !== undefined) {
+		const value = Number.parseInt(raw, 10);
+		if (Number.isSafeInteger(value) && value >= 0) return value;
+	}
+	return legacyEpochScopedFreshTurnAttempts(store, originKey, triggerMessageId);
+}
+
+function recoverLegacyFreshTurnAttemptTotal(store: Store, originKey: string, triggerMessageId: string): void {
+	const key = freshTurnAttemptTotalKey(originKey, triggerMessageId);
+	const raw = store.core.metaGet(key);
+	if (raw !== undefined) {
+		const value = Number.parseInt(raw, 10);
+		if (Number.isSafeInteger(value) && value >= 0) return;
+	}
+	const legacy = legacyEpochScopedFreshTurnAttempts(store, originKey, triggerMessageId);
+	if (legacy === 0) return;
+	store.transaction((tx) => {
+		store.core.assertActive(tx);
+		const current = store.core.metaGet(key);
+		if (current !== undefined) {
+			const value = Number.parseInt(current, 10);
+			if (Number.isSafeInteger(value) && value >= 0) return;
+		}
+		store.core.metaSet(key, String(legacy));
+	});
+}
+
+/**
+ * Submission retries written before the trigger-scoped metadata key format are
+ * durable proof of a prior submission attempt. Migrate them without guessing
+ * from the shared fresh-turn counter, which also counts pre-send and other
+ * retries.
+ */
+function epochScopedSubmissionRetryEvidence(
+	store: Store,
+	originKey: string,
+	triggerMessageId: string,
+): LegacySubmissionRetryEvidence | undefined {
+	const attemptPrefix = `submission_retry_attempt:${originKey}:`;
+	let attempts = 0;
+	const epochs: number[] = [];
+	for (const key of store.core.metaKeysInRange(attemptPrefix, `${attemptPrefix}\uffff`)) {
+		const epoch = parseEpochScopedTriggerKey(key, attemptPrefix, triggerMessageId);
+		if (epoch === undefined) continue;
+		const value = Number.parseInt(store.core.metaGet(key) ?? "", 10);
+		if (!Number.isSafeInteger(value) || value <= 0) continue;
+		attempts += value;
+		epochs.push(epoch);
+	}
+	if (attempts === 0) return undefined;
+	const migratedKeys: string[] = [];
+	let startedAt: number | undefined;
+	let nextEligibleAt: number | undefined;
+	for (const epoch of epochs) {
+		const attemptKey = `submission_retry_attempt:${originKey}:${epoch}:${triggerMessageId}`;
+		const startedKey = `submission_retry_started_at:${originKey}:${epoch}:${triggerMessageId}`;
+		const nextKey = `submission_retry_next_at:${originKey}:${epoch}:${triggerMessageId}`;
+		migratedKeys.push(attemptKey, startedKey, nextKey);
+		const started = Number.parseInt(store.core.metaGet(startedKey) ?? "", 10);
+		if (Number.isSafeInteger(started) && started >= 0)
+			startedAt = startedAt === undefined ? started : Math.min(startedAt, started);
+		const next = Number.parseInt(store.core.metaGet(nextKey) ?? "", 10);
+		if (Number.isSafeInteger(next) && next >= 0)
+			nextEligibleAt = nextEligibleAt === undefined ? next : Math.max(nextEligibleAt, next);
+	}
+	return {
+		attempts,
+		...(startedAt === undefined ? {} : { startedAt }),
+		...(nextEligibleAt === undefined ? {} : { nextEligibleAt }),
+		migratedKeys,
+	};
+}
+
+/** Only an explicit head-created submission marker is durable provenance; unmarked counters are ambiguous. */
+function markedSubmissionFreshRetryEvidence(
+	store: Store,
+	originKey: string,
+	triggerMessageId: string,
+): LegacySubmissionRetryEvidence | undefined {
+	const prefix = `fresh_turn_attempt:${originKey}:`;
+	let attempts = 0;
+	for (const key of store.core.metaKeysInRange(prefix, `${prefix}\uffff`)) {
+		const epoch = parseEpochScopedTriggerKey(key, prefix, triggerMessageId);
+		if (epoch === undefined) continue;
+		if (store.core.metaGet(freshTurnProvenanceKey(originKey, epoch, triggerMessageId)) !== "submission") continue;
+		const value = Number.parseInt(store.core.metaGet(key) ?? "", 10);
+		if (Number.isSafeInteger(value) && value > 0) attempts += value;
+	}
+	return attempts === 0 ? undefined : { attempts, migratedKeys: [] };
+}
+
+function recoverLegacySubmissionRetry(
+	store: Store,
+	originKey: string,
+	triggerMessageId: string,
+	now: number,
+): number | undefined {
+	if (submissionRetryAttemptCount(store, originKey, triggerMessageId) > 0) return undefined;
+	const evidence =
+		epochScopedSubmissionRetryEvidence(store, originKey, triggerMessageId) ??
+		markedSubmissionFreshRetryEvidence(store, originKey, triggerMessageId);
+	if (evidence === undefined) return undefined;
+	return store.transaction(() => {
+		if (submissionRetryAttemptCount(store, originKey, triggerMessageId) > 0) return undefined;
+		store.core.metaSet(submissionRetryAttemptKey(originKey, triggerMessageId), String(evidence.attempts));
+		if (submissionRetryStartedAt(store, originKey, triggerMessageId) === undefined)
+			store.core.metaSet(submissionRetryStartedKey(originKey, triggerMessageId), String(evidence.startedAt ?? now));
+		if (
+			evidence.nextEligibleAt !== undefined &&
+			submissionRetryNextEligibleAt(store, originKey, triggerMessageId) === undefined
+		)
+			store.core.metaSet(submissionRetryNextKey(originKey, triggerMessageId), String(evidence.nextEligibleAt));
+		for (const key of evidence.migratedKeys) store.core.metaDelete(key);
+		return evidence.attempts;
+	});
+}
+
+function submissionRetryAttemptCount(store: Store, originKey: string, triggerMessageId: string): number {
+	const value = Number.parseInt(store.core.metaGet(submissionRetryAttemptKey(originKey, triggerMessageId)) ?? "0", 10);
+	return Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+
+function submissionRetryStartedAt(store: Store, originKey: string, triggerMessageId: string): number | undefined {
+	const raw = store.core.metaGet(submissionRetryStartedKey(originKey, triggerMessageId));
+	if (raw === undefined) return undefined;
+	const value = Number.parseInt(raw, 10);
+	return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+function submissionRetryNextEligibleAt(store: Store, originKey: string, triggerMessageId: string): number | undefined {
+	const raw = store.core.metaGet(submissionRetryNextKey(originKey, triggerMessageId));
+	if (raw === undefined) return undefined;
+	const value = Number.parseInt(raw, 10);
+	return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+function submissionRetryDeadlineAt(store: Store, originKey: string, triggerMessageId: string): number | undefined {
+	if (submissionRetryAttemptCount(store, originKey, triggerMessageId) === 0) return undefined;
+	const startedAt = submissionRetryStartedAt(store, originKey, triggerMessageId);
+	return startedAt === undefined ? undefined : startedAt + SUBMISSION_RETRY_DEADLINE_MS;
+}
+
+function submissionRetryDelayMs(baseDelayMs: number, attempt: number): number {
+	return Math.min(SUBMISSION_RETRY_MAX_DELAY_MS, baseDelayMs * 2 ** Math.max(0, attempt - 1));
 }
 
 function providerTransportRetryAttempt(
@@ -264,6 +516,37 @@ async function beforeDeadline<T>(work: Promise<T>, deadlineMs: number): Promise<
 function escalatedHoldKey(opRef: string): string {
 	return `escalated-hold:${opRef}`;
 }
+
+function holdRequiresExitKey(opRef: string): string {
+	return `retired-hold-requires-exit:${opRef}`;
+}
+
+/** Written when this version bound the turn, so the aged exemption excludes legacy rows. */
+function holdActivityProvenanceKey(opRef: string): string {
+	return `retired-hold-activity-provenance:${opRef}`;
+}
+
+/**
+ * When a hold was first durably observed (epoch ms, decimal string). The
+ * restart drain's bounded exemption and `ops holds` read it: a hold whose
+ * operator bound long elapsed while its status stayed unreadable is recoverable
+ * after a restart - recovery re-adopts it from this marker, the escalated-hold
+ * marker and the pending trigger - so it must not refuse every restart forever.
+ * Written once at escalation or adoption; never rewritten, so a restarted
+ * actor inherits the original window.
+ */
+function retiredHoldFirstSeenKey(opRef: string): string {
+	return `retired-hold-first-seen:${opRef}`;
+}
+
+/** Parses a first-seen stamp; garbage never exempts anything. */
+function parseRetiredHoldFirstSeen(value: string | undefined): number | undefined {
+	if (value === undefined) return undefined;
+	const parsed = Number.parseInt(value, 10);
+	return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+export type { GatewayHoldReport };
 
 /**
  * When an escalated retired hold was first seen with its host provably not live,
@@ -317,7 +600,13 @@ function escalationNoticeDeliveryKey(deliveryId: string): string {
 
 /** Deterministic delivery id of a bind-hold or escalation notice, so a replayed notice posts once. */
 export function deterministicBindHoldDeliveryId(originKey: string, triggerMessageId: string, reason: string): string {
-	const kind = reason === UNRESOLVED_HOLD_ESCALATED || reason === COMPACTION_HOLD_ESCALATED ? reason : "bind_hold";
+	const kind =
+		reason === UNRESOLVED_HOLD_ESCALATED ||
+		reason === COMPACTION_HOLD_ESCALATED ||
+		reason === TERMINAL_TEXT_PENDING ||
+		reason === TERMINAL_TEXT_LOST
+			? reason
+			: "bind_hold";
 	return `gw-h-${createHash("sha256").update(`${originKey}|${triggerMessageId}|${kind}`).digest("hex").slice(0, 32)}`;
 }
 
@@ -481,6 +770,128 @@ function heldOutputKey(opRef: string): string {
 
 function terminalTextMissKey(opRef: string): string {
 	return `terminal_text_miss:${opRef}`;
+}
+
+const TERMINAL_TEXT_LATE_PREFIX = "terminal-text-late:";
+
+/**
+ * Durable watch for a settled turn whose result was still pending: written in
+ * the same transaction that settles the trigger and deleted once the late
+ * answer was handed to the turn's terminal delivery or the deadline notice was
+ * accepted. The answer's terminal slot and deterministic delivery id make a
+ * replay after a crash post nothing twice.
+ */
+function terminalTextLateKey(originKey: string, opRef: string): string {
+	return `${TERMINAL_TEXT_LATE_PREFIX}${originKey}#${opRef}`;
+}
+
+/** Origins holding a late-result watch; op-refs never contain `#`. */
+function terminalTextLateOrigins(store: Store): string[] {
+	return store.core
+		.metaKeysInRange(TERMINAL_TEXT_LATE_PREFIX, `${TERMINAL_TEXT_LATE_PREFIX}\uffff`)
+		.map((key) => key.slice(TERMINAL_TEXT_LATE_PREFIX.length, key.lastIndexOf("#")));
+}
+
+interface TerminalTextLateWatch {
+	/** First terminal-text miss; the deadline is measured from here. */
+	readonly since: number;
+	readonly probes: number;
+	readonly nextProbeAt: number;
+	/** The pending notice was accepted by the delivery hook. */
+	readonly noticed: boolean;
+	readonly legacyNotice?: boolean;
+}
+
+function parseTerminalTextLateWatch(value: string | undefined): TerminalTextLateWatch | undefined {
+	if (value === undefined) return undefined;
+	try {
+		const watch = JSON.parse(value) as Partial<TerminalTextLateWatch>;
+		if (typeof watch.since !== "number" || !Number.isFinite(watch.since)) return undefined;
+		if (!Number.isSafeInteger(watch.probes) || (watch.probes ?? -1) < 0) return undefined;
+		if (typeof watch.nextProbeAt !== "number" || !Number.isFinite(watch.nextProbeAt)) return undefined;
+		if (typeof watch.noticed !== "boolean") return undefined;
+		return {
+			since: watch.since,
+			probes: watch.probes!,
+			nextProbeAt: watch.nextProbeAt,
+			noticed: watch.noticed,
+			legacyNotice: watch.legacyNotice === true,
+		};
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * The owned relay saw this operation end on a tool result with no reply after
+ * it: provisional evidence of a yield, durable before settlement can await so
+ * a restart still recognises the yield (#993). Per operation, so it never
+ * displaces another yield's owed report.
+ */
+function toolBoundaryEndKey(opRef: string): string {
+	return `tool_boundary_end:${opRef}`;
+}
+
+/**
+ * A turn of this origin yielded to background work, so the runtime's own
+ * continuation still owes the conversation a report. Durable so a restart can
+ * both re-derive the yield of a turn it has not settled yet and report a
+ * continuation that finished while the gateway was down, once (#993).
+ */
+function agentRunOwedKey(originKey: string): string {
+	return `agent_run_owed:${originKey}`;
+}
+
+function agentRunOwedValue(sessionId: string, epoch: number, opRef: string): string {
+	return JSON.stringify([sessionId, epoch, opRef]);
+}
+
+function pendingAutonomousCompletionKey(originKey: string): string {
+	return `agent_run_pending:${originKey}`;
+}
+
+function pendingAutonomousCompletionValue(completion: PendingAutonomousCompletion): string {
+	return JSON.stringify([completion.sessionId, completion.epoch, completion.batchId, completion.observedAt]);
+}
+
+function parsePendingAutonomousCompletion(value: string | undefined): PendingAutonomousCompletion | undefined {
+	if (value === undefined) return undefined;
+	try {
+		const parsed: unknown = JSON.parse(value);
+		if (
+			Array.isArray(parsed) &&
+			parsed.length === 4 &&
+			typeof parsed[0] === "string" &&
+			parsed[0].length > 0 &&
+			typeof parsed[1] === "number" &&
+			Number.isSafeInteger(parsed[1]) &&
+			typeof parsed[2] === "string" &&
+			parsed[2].length > 0 &&
+			typeof parsed[3] === "number" &&
+			Number.isFinite(parsed[3])
+		)
+			return { sessionId: parsed[0], epoch: parsed[1], batchId: parsed[2], observedAt: parsed[3] };
+	} catch {
+		/* malformed provenance is ignored */
+	}
+	return undefined;
+}
+
+/** The yielded turn's op-ref when `value` is owed by this session and epoch. */
+function agentRunOwedOpRef(value: string | undefined, sessionId: string, epoch: number): string | undefined {
+	if (value === undefined) return undefined;
+	try {
+		const parsed: unknown = JSON.parse(value);
+		return Array.isArray(parsed) &&
+			parsed.length === 3 &&
+			parsed[0] === sessionId &&
+			parsed[1] === epoch &&
+			typeof parsed[2] === "string"
+			? parsed[2]
+			: undefined;
+	} catch {
+		return undefined;
+	}
 }
 
 const ESCALATION_NOTICE_PREFIX = "escalation-notice:";
@@ -727,10 +1138,13 @@ export function completeInboundTurn(
 	if (changed === 1 && consumeExit) store.core.metaDelete(stalledExitProofKey(opRef));
 	if (changed === 1) store.core.metaDelete(stalledAnswerKey(opRef));
 	if (changed === 1) store.core.metaDelete(escalatedHoldKey(opRef));
+	if (changed === 1) store.core.metaDelete(holdRequiresExitKey(opRef));
+	if (changed === 1) store.core.metaDelete(holdActivityProvenanceKey(opRef));
 	// Clean up relay unavailability tracker when turn completes (#766)
 	if (changed === 1) store.core.metaDelete(relayUnavailableTrackerKey(opRef));
 	if (changed === 1) store.core.metaDelete(retiredHoldDeadSinceKey(opRef));
 	if (changed === 1) store.core.metaDelete(retiredHoldParkedKey(opRef));
+	if (changed === 1) store.core.metaDelete(retiredHoldFirstSeenKey(opRef));
 	if (changed === 1) store.core.metaDelete(escalationNoticeConfirmedKey(opRef));
 	if (changed === 1) store.core.metaDelete(escalationNoticeReissuedKey(opRef));
 	if (changed === 1 && trigger) {
@@ -739,12 +1153,20 @@ export function completeInboundTurn(
 		const intentKey = escalationNoticeKey(trigger.origin_key, opRef);
 		if (store.core.metaGet(intentKey) === ESCALATION_NOTICE_REISSUE) store.core.metaDelete(intentKey);
 	}
+	if (trigger && (changed === 1 || store.inbox.turnRow(opRef)?.state === "done"))
+		clearSubmissionRetryMeta(store, trigger.origin_key, trigger.message_id);
 	if (changed === 1) store.core.metaDelete(terminalTextMissKey(opRef));
+	if (changed === 1) store.core.metaDelete(toolBoundaryEndKey(opRef));
 	if (changed === 1) store.core.metaDelete(heldOutputKey(opRef));
 	return changed;
 }
 
-export function retryInboundTurn(store: Store, tx: WriteTx, opRef: string): number {
+export function retryInboundTurn(
+	store: Store,
+	tx: WriteTx,
+	opRef: string,
+	options: { readonly provenance?: "submission" | "other" } = {},
+): number {
 	store.core.assertActive(tx);
 	const trigger = store.inbox.turnRow(opRef);
 	if (!trigger || trigger.turn_epoch === null) throw new Error(`turn ${opRef} has no retryable trigger`);
@@ -756,7 +1178,17 @@ export function retryInboundTurn(store: Store, tx: WriteTx, opRef: string): numb
 	const attempt = Number.isSafeInteger(prior) && prior >= 0 ? prior + 1 : 1;
 	const prompt = ownedTurnPrompt(store, opRef);
 	const consumeExit = prompt !== undefined && confirmedStalledExit(store, prompt);
+	// Every requeue consumes the trigger's shared retry budget, across epoch
+	// rotations and regardless of provenance. Read before writing this epoch's
+	// counter so a legacy epoch-scoped total is not counted twice.
+	const sharedAttempt = freshTurnAttemptTotal(store, trigger.origin_key, trigger.message_id) + 1;
 	store.core.metaSet(key, String(attempt));
+	store.core.metaSet(freshTurnAttemptTotalKey(trigger.origin_key, trigger.message_id), String(sharedAttempt));
+	if (options.provenance !== undefined)
+		store.core.metaSet(
+			freshTurnProvenanceKey(trigger.origin_key, trigger.turn_epoch, trigger.message_id),
+			options.provenance,
+		);
 	const changed = store.inbox.turnRequeue(tx, opRef);
 	if (changed > 0 && prompt) store.bindings.abandonBrokerPromptBusyRefusal(tx, prompt);
 	if (changed > 0 && consumeExit) store.core.metaDelete(stalledExitProofKey(opRef));
@@ -773,7 +1205,7 @@ function retryProviderTransportTurn(store: Store, tx: WriteTx, opRef: string): n
 	if (!trigger || trigger.turn_epoch === null) throw new Error(`turn ${opRef} has no retryable trigger`);
 	const retryKey = providerTransportRetryMetaKey(trigger.origin_key, trigger.turn_epoch, trigger.message_id);
 	const previous = providerTransportRetryAttempt(store, trigger.origin_key, trigger.turn_epoch, trigger.message_id);
-	retryInboundTurn(store, tx, opRef);
+	retryInboundTurn(store, tx, opRef, { provenance: "other" });
 	const attempt = previous + 1;
 	store.core.metaSet(retryKey, String(attempt));
 	return attempt;
@@ -943,7 +1375,13 @@ export interface PersonaTurnLifecycle {
 	/** The steer landed in the session (durably, context consumed): release transient ownership. */
 	onSteerAccepted?(input: PersonaSteerInput): void | Promise<void>;
 	onFrame?(input: PersonaTailFrameInput): boolean | void | "held" | Promise<boolean | void | "held">;
-	onTerminal?(input: PersonaTerminalInput): void | Promise<void>;
+	onTerminal?(input: PersonaTerminalInput): unknown;
+	/**
+	 * The operation finished but its answer is still pending: the trigger settles
+	 * without one and a later lifecycle delivers it through `onTerminal`. Commit
+	 * the turn's bookkeeping and end its presentation, but claim no terminal slot.
+	 */
+	onAnswerPending?(input: PersonaTurnIdentity): void | Promise<void>;
 	onFailure?(input: PersonaFailureInput): void | Promise<void>;
 	/** Persists one safe notice for an authenticated prompt refusal after its trigger is requeued. */
 	onModelRefusal?(input: PersonaFailureInput): void | Promise<void>;
@@ -1009,7 +1447,7 @@ export interface PersonaFailureInput extends PersonaTurnIdentity {
 }
 
 export interface PersonaTurnSettledInput extends PersonaTurnIdentity {
-	/** JSON terminal-slot claims after the trigger row reached `done`; NULL means no answer. */
+	/** JSON terminal-slot claims after the trigger row reached `done`; NULL means no slot claimed yet. */
 	readonly terminalDeliveryId: string | null;
 }
 
@@ -1025,14 +1463,10 @@ export interface PersonaBindHoldInput {
 export const UNRESOLVED_HOLD_ESCALATED = "unresolved_hold_escalated";
 /** How often a parked dead retired hold is still probed for a late terminal, instead of every sweep. */
 export const RETIRED_HOLD_PARKED_PROBE_MS = 60 * 60_000;
-const UNRESOLVED_HOLD_NOTICE =
-	"[turn held] I could not confirm whether my answer to an earlier message finished, so I will not run it again. Newer messages continue in a fresh session; if that earlier answer still arrives, it will be posted here.";
 
 export const AGENT_RUN_GRACE_MS = 120_000;
 export const AGENT_RUN_MAX_MS = 6 * 60 * 60_000;
 const AGENT_RUN_NOTICE_DELAY_MS = 3_000;
-const AGENT_RUN_NOTICE =
-	"[Gateway notice] The runtime started one or more runs on its own (background job / subagent results) since your last reply that reached this conversation. Text you wrote in those runs was NOT delivered, except replies you gave to user messages. If anything the user should see is still undelivered, send it now in full; otherwise reply [SILENT].";
 
 type AgentRunObserver = {
 	readonly sessionId: string;
@@ -1046,6 +1480,36 @@ type AgentRunObserver = {
 	active?: boolean;
 	lost?: boolean;
 	noticeTimer?: unknown;
+	/** The pending end was inferred from host state, not observed; an owed report confirms it first (#993). */
+	inferredEnd?: boolean;
+	/** Attached before the global discovery snapshot only to observe lifecycle ends during its wait. */
+	discovery?: boolean;
+};
+
+/** Snapshot idle observation retained across a deferred discovery retry. */
+type ObserverDiscoveryCompletion = {
+	readonly sessionId: string;
+	readonly epoch: number;
+	readonly generation: number;
+	readonly idleAt: number;
+};
+
+/** Run-specific active evidence for an autonomous completion during discovery. */
+type ObserverDiscoveryActive = {
+	readonly sessionId: string;
+	readonly epoch: number;
+	readonly generation: number;
+	readonly turnSerial: number;
+	readonly activeAt: number;
+	readonly hostIncarnation?: string;
+};
+
+/** Durable provenance of an observed autonomous end, replayed after a restart. */
+type PendingAutonomousCompletion = {
+	readonly sessionId: string;
+	readonly epoch: number;
+	readonly batchId: string;
+	readonly observedAt: number;
 };
 
 export interface PersonaSessionManagerOptions {
@@ -1103,6 +1567,8 @@ export interface PersonaSessionManagerOptions {
 	readonly brokerLiveness?: BrokerLivenessProbe;
 	/** Emits a cause-bearing hold notice while the inbound trigger remains pending. */
 	readonly onBindHold?: (input: PersonaBindHoldInput) => void | Promise<void>;
+	/** Whether the transport can still address the recipient after settlement. */
+	readonly canDeliverLate?: (originKey: string) => boolean;
 	/** Records a failed persona bind in the durable SLO journal. */
 	readonly onSloEvent?: (code: "persona_bind_failed", at: number) => void;
 	/** Readiness observers receive bind outcomes separately from the durable SLO event stream. */
@@ -1165,6 +1631,8 @@ export interface PersonaSessionManagerOptions {
 			payload: { method: string; payload: unknown };
 		};
 	}) => void | Promise<void>;
+	/** Default locale for gateway system notices. */
+	readonly defaultLocale?: SupportedLocale;
 	readonly log?: (line: string, level?: LogLevel) => void;
 }
 
@@ -1199,6 +1667,7 @@ export class PersonaSessionManager {
 	readonly #heldSteerContextMessageId: PersonaSessionManagerOptions["heldSteerContextMessageId"];
 	readonly #brokerLiveness: BrokerLivenessProbe | undefined;
 	readonly #onBindHold: PersonaSessionManagerOptions["onBindHold"];
+	readonly canDeliverLate: (originKey: string) => boolean;
 	readonly #escalationNoticeReceipt: PersonaSessionManagerOptions["escalationNoticeReceipt"];
 	readonly #onReverseRequest: PersonaSessionManagerOptions["onReverseRequest"];
 	readonly #onSloEvent: PersonaSessionManagerOptions["onSloEvent"];
@@ -1210,6 +1679,7 @@ export class PersonaSessionManager {
 	readonly #onRestartDrainCancelled: PersonaSessionManagerOptions["onRestartDrainCancelled"];
 	readonly #onRestartDrainTransferred: PersonaSessionManagerOptions["onRestartDrainTransferred"];
 	readonly #log: (line: string, level?: LogLevel) => void;
+	readonly #localizationResolver: LocalizationResolver;
 	readonly #actors = new Map<string, OriginActor>();
 	/** Host slots claimed by bind attempts that have not yet become live actors. */
 	readonly #hostAdmissionReservations = new Map<OriginActor, "free" | "replacement">();
@@ -1222,6 +1692,7 @@ export class PersonaSessionManager {
 	#retiredHoldAbandonMs: number;
 	#draining = false;
 	#restartDrainId: string | undefined;
+	#restartDrainDrained = false;
 	#stopped = false;
 
 	constructor(options: PersonaSessionManagerOptions) {
@@ -1248,6 +1719,7 @@ export class PersonaSessionManager {
 		this.#heldSteerContextMessageId = options.heldSteerContextMessageId;
 		this.#brokerLiveness = options.brokerLiveness;
 		this.#onBindHold = options.onBindHold;
+		this.canDeliverLate = options.canDeliverLate ?? (() => true);
 		this.#escalationNoticeReceipt = options.escalationNoticeReceipt;
 		this.#onReverseRequest = options.onReverseRequest;
 		this.#maxLiveHosts = positiveInteger(options.maxLiveHosts, DEFAULT_SESSIONS_MAX_LIVE_HOSTS, "maxLiveHosts");
@@ -1276,6 +1748,7 @@ export class PersonaSessionManager {
 		this.#onRestartDrainStarted = options.onRestartDrainStarted;
 		this.#onRestartDrainCancelled = options.onRestartDrainCancelled;
 		this.#onRestartDrainTransferred = options.onRestartDrainTransferred;
+		this.#localizationResolver = new LocalizationResolver(options.defaultLocale ?? "en");
 	}
 
 	#observeRestartDrain(event: string, notify: () => void): void {
@@ -1326,6 +1799,11 @@ export class PersonaSessionManager {
 
 	get restartDrainId(): string | undefined {
 		return this.#restartDrainId;
+	}
+
+	/** True once the current restart drain completed its active-turn wait. */
+	get restartDrainDrained(): boolean {
+		return this.#restartDrainId !== undefined && this.#restartDrainDrained;
 	}
 
 	get onReverseRequest(): PersonaSessionManagerOptions["onReverseRequest"] {
@@ -1516,7 +1994,9 @@ export class PersonaSessionManager {
 		}
 		if (this.#hostReplacementAdmissionOwner !== undefined && this.#hostReplacementAdmissionOwner !== requester)
 			return { admitted: false, live: live.length };
-		const idle = live.filter((actor) => actor.hostIdle).sort((a, b) => a.hostLastActiveAt - b.hostLastActiveAt);
+		const idle = live
+			.filter((actor) => actor.hostIdleCandidate)
+			.sort((a, b) => a.hostLastActiveAt - b.hostLastActiveAt);
 		if (reservation === undefined && idle.length > 0) {
 			this.#hostAdmissionReservations.set(requester, "replacement");
 			this.#hostReplacementAdmissionOwner = requester;
@@ -1572,7 +2052,7 @@ export class PersonaSessionManager {
 		if (this.#stopped) return 0;
 		await this.#sweepActors("observer", [...this.#actors.values()], async (actor) => await actor.sweepObserver(now));
 		const stale = [...this.#actors.values()].filter(
-			(actor) => actor.hostIdle && now - actor.hostLastActiveAt >= this.#hostIdleRetireMs,
+			(actor) => actor.hostIdleCandidate && now - actor.hostLastActiveAt >= this.#hostIdleRetireMs,
 		);
 		// Idle retirement reads the host's running jobs before ending it: sweep reads too.
 		let retired = 0;
@@ -1622,6 +2102,41 @@ export class PersonaSessionManager {
 		);
 	}
 
+	#checkedLegacyNotices = false;
+
+	// Scan once on startup, anchoring the deadline to the original notice, not
+	// the restart. The probe still requires the exact bound op's terminal proof.
+	#adoptRecentNotices(): void {
+		const now = this.now();
+		const candidates = this.#database.inbox.recentTerminalNotices(
+			new Date(now - TERMINAL_TEXT_LATE_DEADLINE_MS).toISOString(),
+			new Date(now).toISOString(),
+		);
+		for (const row of candidates) {
+			const key = terminalTextLateKey(row.origin_key, row.turn_op_ref);
+			if (
+				!isLegacyTerminalFallbackNotice(row.text) ||
+				!this.canDeliverLate(row.origin_key) ||
+				this.#database.core.metaGet(key) !== undefined ||
+				row.delivery_id !== deterministicTerminalDeliveryId(row.origin_key, row.message_id, 0)
+			)
+				continue;
+			// An adopted fallback is only a notice once its ledger receipt confirms it.
+			// An expired or still-unconfirmed row may never reach the recipient, so the
+			// watch keeps the pending/lost notice obligation alive.
+			const receipt = this.#database.outbox.get(row.delivery_id);
+			const watch: TerminalTextLateWatch = {
+				since: Date.parse(row.created_at),
+				probes: 0,
+				nextProbeAt: 0,
+				noticed: receipt?.state === "confirmed",
+				legacyNotice: true,
+			};
+			this.#database.core.metaSet(key, JSON.stringify(watch));
+		}
+		this.#checkedLegacyNotices = true;
+	}
+
 	/**
 	 * Recovers nonterminal turns, pending inputs, terminal turns' unresolved held
 	 * steers and undelivered escalation notices after restart. A notice intent is
@@ -1639,9 +2154,11 @@ export class PersonaSessionManager {
 	}
 
 	async #recoverOrigins(): Promise<void> {
+		if (!this.#checkedLegacyNotices) this.#adoptRecentNotices();
 		const origins = new Set<string>([
 			...escalationNoticeOrigins(this.#database),
 			...compactionNoticeOrigins(this.#database),
+			...terminalTextLateOrigins(this.#database),
 			...this.#database.inbox.nonterminalOrigins(),
 			...this.#database.inbox.pendingOrigins(),
 			...this.#database.inbox.heldSteerOrigins(),
@@ -1656,17 +2173,122 @@ export class PersonaSessionManager {
 				)
 				.map((row) => row.origin_key),
 		]);
-		await this.#sweepActors(
-			"recover",
-			[...origins].map((originKey) => this.#actor(originKey)),
-			async (actor) => {
+		const actors: OriginActor[] = [];
+		const candidates = [...origins].map((originKey) => this.#actor(originKey));
+		for (const actor of candidates) actor.markObserverDiscoveryPending();
+		// Attach inactive discovery observers before the recovery cohort wait: an
+		// autonomous run that ends while another origin is still recovering must
+		// leave durable lifecycle-end provenance rather than disappear before an
+		// observer exists. Prearming is passive: it only consumes free tail slots,
+		// never evicts an existing observer. If every eligible binding cannot be
+		// prearmed without eviction, fall back to exact per-actor recovery for this
+		// pass instead of delaying probes behind a snapshot.
+		const prearmed = new Map<OriginActor, string>();
+		let snapshotEnabled = true;
+		const bindingKey = (binding: { readonly sessionId: string; readonly epoch: number }): string =>
+			`${binding.sessionId}\0${binding.epoch}`;
+		const prearm = (list: readonly OriginActor[], skipPending: boolean): Promise<void> | undefined => {
+			const pending: Array<{ readonly actor: OriginActor; readonly key: string }> = [];
+			for (const actor of list) {
+				// A pending trigger is about to own a turn; its recovery attach is not
+				// a passive discovery observation.
+				if (skipPending && this.#database.inbox.pendingOldest(actor.originKey)) continue;
+				const binding = actor.observerDiscoveryBinding();
+				if (!binding) continue;
+				const key = bindingKey(binding);
+				if (prearmed.get(actor) === key) continue;
+				pending.push({ actor, key });
+			}
+			if (pending.length === 0) return undefined;
+			const available = this.#port.availableTailSlots?.();
+			if (available !== undefined && pending.length > available) {
+				snapshotEnabled = false;
+				return undefined;
+			}
+			return (async () => {
+				for (const { actor, key } of pending) {
+					if (prearmed.has(actor)) {
+						await actor.enqueue(async () => await actor.closePassiveDiscoveryObserver("binding_changed"));
+					}
+					prearmed.set(actor, key);
+					const outcome = await actor.enqueue(async () => await actor.armObserverDiscovery());
+					if (outcome === "capacity" || outcome === "failed") {
+						snapshotEnabled = false;
+						break;
+					}
+				}
+			})();
+		};
+		const initialPrearm = prearm(candidates, true);
+		if (initialPrearm) await initialPrearm;
+		let recoveryFailure: { readonly error: unknown } | undefined;
+		try {
+			await this.#sweepActors("recover", candidates, async (actor) => {
 				await actor.recover();
 				await actor.reconcile();
-				await actor.recoverObserver();
 				// Admission is ordinary mailbox work and must proceed even if another origin fails.
 				await sweepControl(async () => await actor.admit());
-			},
-		);
+				actors.push(actor);
+			});
+		} catch (error) {
+			recoveryFailure = { error };
+		}
+		// Recovery and inbox admission never wait for a full-index discovery read.
+		// Capture bindings before the read; an epoch or broker change makes the hint
+		// unusable. This local snapshot is discarded at the end of this pass.
+		const bindings = new Map(actors.map((actor) => [actor.originKey, actor.observerDiscoveryBinding()]));
+		const eligible = actors.filter((actor) => bindings.get(actor.originKey) !== undefined);
+		// An origin that became eligible during recovery (for example a just-settled
+		// turn) is armed before the snapshot wait as well.
+		if (snapshotEnabled) {
+			const remainingPrearm = prearm(eligible, false);
+			if (remainingPrearm) await remainingPrearm;
+		}
+		snapshotEnabled = snapshotEnabled && eligible.length > 0;
+		if (eligible.length > 0 && !snapshotEnabled) {
+			for (const actor of actors) {
+				await actor.enqueue(async () => await actor.closePassiveDiscoveryObserver("discovery_deferred"));
+			}
+		}
+		const generation = this.brokerGeneration;
+		let discoveryFailure: { readonly error: unknown } | undefined;
+		try {
+			const inactive = snapshotEnabled
+				? await this.#sweep.run(async () => await this.#port.observerSnapshot?.(), {
+						slotAcquireTimeoutMs: OBSERVER_SNAPSHOT_TIMEOUT_MS,
+					})
+				: undefined;
+			// Record snapshot completion evidence before the discovery sweep can defer
+			// an actor: the snapshot is local to this pass, while the host may disappear.
+			if (inactive) {
+				for (const actor of actors) {
+					if (generation !== this.brokerGeneration) break;
+					const before = bindings.get(actor.originKey);
+					if (!before) continue;
+					const current = actor.observerDiscoveryIdentity();
+					if (current?.sessionId !== before.sessionId || current.epoch !== before.epoch) continue;
+					const idleAt = inactive.get(before.sessionId);
+					if (idleAt !== undefined) actor.recordObserverDiscoverySnapshot(before, idleAt);
+				}
+			}
+			await this.#sweepActors("observer_discovery", actors, async (actor) => {
+				const before = bindings.get(actor.originKey);
+				const current = actor.observerDiscoveryBinding();
+				const skipDiscovery =
+					generation === this.brokerGeneration &&
+					before !== undefined &&
+					current?.sessionId === before.sessionId &&
+					current?.epoch === before.epoch &&
+					inactive?.has(before.sessionId) === true;
+				if (await actor.recoverObserver(skipDiscovery)) actor.clearObserverDiscoveryPending();
+			});
+		} catch (error) {
+			discoveryFailure = { error };
+		}
+		// Observer discovery is best effort for the actors that did recover; the
+		// recovery failure remains the caller-visible failure for this pass.
+		if (recoveryFailure) throw recoveryFailure.error;
+		if (discoveryFailure) throw discoveryFailure.error;
 		// Deferred origins are admitted by their next inbound message or the next sweep.
 	}
 
@@ -1726,7 +2348,76 @@ export class PersonaSessionManager {
 		}
 	}
 
+	/** Durable rows precede actor recovery; absent or busy actors fail closed. */
+	async listHoldPage(offset: number, limit: number) {
+		const deadline = Date.now() + 2000;
+		const rows = this.database.inbox.openHoldPage(escalatedHoldKey(""), offset, limit + 1);
+		const holds: GatewayHoldReport[] = [];
+		let bytes = 0;
+		for (const row of rows.slice(0, limit)) {
+			const actor = this.#actors.get(row.origin_key);
+			const probeDeadline = Math.min(deadline, Date.now() + STATUS_RECHECK_MIN_MS);
+			const report = this.holdReport(row.origin_key, row.turn_op_ref, row.bound_session_id, true);
+			// Reserve ample space for the response envelope and separators.
+			bytes += Buffer.byteLength(JSON.stringify(report)) + 2;
+			if (bytes > 512 * 1024) {
+				if (!holds.length) throw new Error("hold exceeds response budget");
+				break;
+			}
+			const blocked =
+				actor && Date.now() < probeDeadline
+					? await beforeDeadline(
+							actor.enqueue(() => actor.holdBlocksDrain(row.turn_epoch, row.turn_op_ref, probeDeadline)),
+							probeDeadline,
+						)
+					: true;
+			holds.push({ ...report, wouldBlockDrain: blocked !== false });
+		}
+		return { holds, ...(rows.length > holds.length ? { nextOffset: offset + holds.length } : {}) };
+	}
+
+	holdReport(originKey: string, opRef: string, sessionId: string | null, wouldBlockDrain: boolean): GatewayHoldReport {
+		const database = this.database;
+		const trigger = database.inbox.turnRow(opRef);
+		const now = this.now();
+		const heldForMs = parseRetiredHoldFirstSeen(database.core.metaGet(retiredHoldFirstSeenKey(opRef)));
+		const deadMark = parseDeadHostMark(database.core.metaGet(retiredHoldDeadSinceKey(opRef)));
+		const parked = parseParkedMark(database.core.metaGet(retiredHoldParkedKey(opRef))) !== undefined;
+		return {
+			wouldBlockDrain,
+			originKey,
+			opRef,
+			sessionId,
+			triggerState: (trigger?.state ?? "other") as GatewayHoldReport["triggerState"],
+			turnState: trigger?.turn_state ?? null,
+			...(heldForMs === undefined ? {} : { heldForMs: now - heldForMs }),
+			escalated: true,
+			parked,
+			...(deadMark === undefined ? {} : { deadForMs: now - deadMark.at }),
+			noticeConfirmed: database.core.metaGet(escalationNoticeConfirmedKey(opRef)) !== undefined,
+		};
+	}
+
+	/** Blocking holds recorded by the last timed-out drainForRestart (#859). */
+	#lastDrainBlockers: GatewayHoldReport[] = [];
+
+	#describeBlockers(): string {
+		return (
+			this.#lastDrainBlockers
+				.map(
+					(hold) =>
+						`origin=${hold.originKey} opRef=${hold.opRef} session=${hold.sessionId ?? "none"} reason=${hold.escalated ? "stale_escalated_retired_hold" : "unsettled_turn"} heldMs=${hold.heldForMs ?? "unknown"} parked=${hold.parked}`,
+				)
+				.join("; ") || "unsettled_turns"
+		);
+	}
+
 	/** Pause new dispatches and wait a bounded interval for accepted turns to deliver. */
+	/** Blocking holds recorded by the last timed-out drainForRestart (#859). */
+	get lastDrainBlockers(): GatewayHoldReport[] {
+		return [...this.#lastDrainBlockers];
+	}
+
 	async drainForRestart(
 		restartId: string,
 		waitMs = PERSONA_RESTART_DRAIN_WAIT_MS,
@@ -1739,14 +2430,17 @@ export class PersonaSessionManager {
 			throw new Error(`restart drain already owned by ${this.#restartDrainId}`);
 		const firstEntry = this.#restartDrainId === undefined;
 		this.#restartDrainId = restartId;
+		this.#restartDrainDrained = false;
 		const deadline = Date.now() + waitMs;
+		this.#lastDrainBlockers = [];
 		this.#log(`persona_restart_drain_started id=${restartId} waitMs=${waitMs}`);
 		if (firstEntry) this.#observeRestartDrain("start", () => this.#onRestartDrainStarted?.(restartId));
 		for (;;) {
 			if (this.#stopped || this.#restartDrainId !== restartId) return "stopped";
 			const actors = [...this.#actors.values()];
+			const snapshots: { blocker?: GatewayHoldReport }[] = actors.map(() => ({}));
 			const checks = Promise.all(
-				actors.map((actor) => actor.enqueue(async () => await actor.hasUnsettledTurns(deadline))),
+				actors.map((actor, index) => actor.enqueue(() => actor.hasUnsettledTurns(deadline, snapshots[index]!))),
 			);
 			let timer: ReturnType<typeof setTimeout> | undefined;
 			const timedOut = Symbol("restart drain timed out");
@@ -1763,16 +2457,17 @@ export class PersonaSessionManager {
 				if (timer !== undefined) clearTimeout(timer);
 			}
 			if (this.#stopped || this.#restartDrainId !== restartId) return "stopped";
-			if (unsettled === timedOut) {
-				this.#log(`persona_restart_drain_timed_out id=${restartId} waitMs=${waitMs}`, "warn");
-				return "timed_out";
-			}
-			if (!unsettled.some(Boolean)) {
+			if (unsettled !== timedOut && !unsettled.some(Boolean)) {
+				this.#restartDrainDrained = true;
 				this.#log(`persona_restart_drain_ready id=${restartId}`);
 				return "drained";
 			}
-			if (Date.now() >= deadline) {
-				this.#log(`persona_restart_drain_timed_out id=${restartId} waitMs=${waitMs}`, "warn");
+			if (unsettled === timedOut || Date.now() >= deadline) {
+				this.#lastDrainBlockers = snapshots.flatMap(({ blocker }) => (blocker ? [blocker] : []));
+				this.#log(
+					`persona_restart_drain_timed_out id=${restartId} waitMs=${waitMs} blockers=${this.#describeBlockers()}`,
+					"warn",
+				);
 				return "timed_out";
 			}
 			await Bun.sleep(10);
@@ -1783,6 +2478,7 @@ export class PersonaSessionManager {
 	async cancelRestartDrain(restartId: string): Promise<boolean> {
 		if (this.#restartDrainId !== restartId) return false;
 		this.#restartDrainId = undefined;
+		this.#restartDrainDrained = false;
 		this.#log(`persona_restart_drain_cancelled id=${restartId}`);
 		this.#observeRestartDrain("cancel", () => this.#onRestartDrainCancelled?.(restartId));
 		for (const actor of this.#actors.values())
@@ -1799,6 +2495,7 @@ export class PersonaSessionManager {
 		if (!/^[A-Za-z0-9_-]{1,128}$/.test(nextRestartId)) throw new Error("invalid restart id");
 		if (this.#restartDrainId !== restartId) return false;
 		this.#restartDrainId = nextRestartId;
+		this.#restartDrainDrained = false;
 		this.#log(`persona_restart_drain_transferred from=${restartId} to=${nextRestartId}`);
 		this.#observeRestartDrain("transfer", () => this.#onRestartDrainTransferred?.(restartId, nextRestartId));
 		return true;
@@ -1942,6 +2639,39 @@ export class PersonaSessionManager {
 		}
 	}
 
+	/** Render a localized system notice based on the trigger's detected language or provided message text. */
+	renderLocalizedNotice(
+		messageId: string,
+		vars?: Record<string, string>,
+		trigger?: InboundMessageRow,
+		originKey = trigger?.origin_key,
+	): string {
+		try {
+			// A report or bot prompt can be in a different language from the conversation.
+			const humanTrigger =
+				trigger?.source === "platform" &&
+				(!trigger.engagement_json || !JSON.parse(trigger.engagement_json)?.authorIsBot);
+			const lastHumanMessage = humanTrigger
+				? trigger.body
+				: originKey && this.database.inbox.latestHumanBody(originKey);
+			return this.#localizationResolver.render(messageId, vars, lastHumanMessage);
+		} catch (error) {
+			this.#log(`localized_notice_render_failed messageId=${messageId} detail=${safeDiagnostic(error)}`, "error");
+			// Fall back to the live configured locale.
+			return this.#localizationResolver.render(messageId, vars);
+		}
+	}
+
+	/** Update the default locale when config reloads. */
+	setDefaultLocale(locale: SupportedLocale): void {
+		this.#localizationResolver.setDefaultLocale(locale);
+	}
+
+	/** Get the localization resolver for rendering localized notices outside persona sessions. */
+	get localizationResolver(): LocalizationResolver {
+		return this.#localizationResolver;
+	}
+
 	/** False when the notice hook failed; a durable notice intent is then retried. */
 	async emitBindHold(input: PersonaBindHoldInput): Promise<boolean> {
 		try {
@@ -1992,6 +2722,8 @@ type BoundTurn = PersonaTurnIdentity & {
 	answerWanted: boolean;
 	/** Only blocked restart probes are shared across the drain loop's short polling interval. */
 	restartDrainVerdict?: { checkedAtMs: number; blocked: true };
+	pendingRestartReads?: number;
+	activeUntilTerminal?: boolean;
 	/**
 	 * The relay that owned this turn is gone (died mid-turn, or the turn was
 	 * adopted after a restart): its content will never arrive on a stream, so
@@ -2009,6 +2741,8 @@ type BoundTurn = PersonaTurnIdentity & {
 	terminalTextMisses: number;
 	/** First terminal-text miss for this turn; bounds how long a late receipt is awaited. */
 	terminalTextFirstMissAtMs?: number;
+	/** The last miss left the result pending (absent or unreadable), not definitively lost. */
+	terminalTextPending?: boolean;
 	/** First live-tail stall timestamp; only a nonterminal operation can expire against this deadline. */
 	stallStartedAtMs?: number;
 	/** Tail activity version captured when the current stall began. */
@@ -2027,6 +2761,14 @@ type BoundTurn = PersonaTurnIdentity & {
 	staleOutput?: { count: number; firstAt: number; lastAt: number };
 	/** Last assistant message the owned relay delivered for THIS turn (correlation-fenced by the handle). */
 	lastAssistantText?: string;
+	/**
+	 * The newest content the owned relay delivered for this turn was a tool
+	 * result, with no assistant message after it. A run only ends there when it
+	 * yields to background work instead of answering (#993).
+	 */
+	endedAtToolBoundary?: boolean;
+	/** Uncorrelated (agent-owned) lifecycle boundaries that arrived before this turn armed its successor observer. */
+	earlyAgentRunLifecycle?: Array<"agent_start" | "agent_end" | "agent_failed">;
 	/** The latest assistant frame contained local speech withheld until settlement. */
 	lastAssistantHeld?: boolean;
 	/** A tool ran during this turn; replaying its trigger could repeat external side effects. */
@@ -2071,6 +2813,23 @@ class OriginActor {
 	#stopped = false;
 	readonly #deliveredEvents = new Set<string>();
 	#recoveryScanned = false;
+	/** Set during recovery until observer discovery runs, so dispatch cannot outrun it. */
+	#observerDiscoveryPending = false;
+	/** Snapshot membership deferred exact observer discovery; retirement may demand that read. */
+	#observerDiscoverySnapshotSkipped = false;
+	/**
+	 * Observation start for an origin that was idle when recovery began. A host
+	 * that becomes idle at or after this stamp completed an autonomous run while
+	 * the global snapshot delayed discovery, so its end is replayable evidence.
+	 */
+	#observerDiscoverySince: number | undefined;
+	/** Gateway-owned turn generation; any turn change invalidates idle-stamp evidence. */
+	#observerDiscoveryTurnSerial = 0;
+	/** Snapshot observation retained while discovery is deferred or the host is unreachable. */
+	#observerDiscoveryCompleted: ObserverDiscoveryCompletion | undefined;
+	/** Same-host active observation that can turn a later idle read into completion provenance. */
+	#observerDiscoveryActive: ObserverDiscoveryActive | undefined;
+	#turnSerial = 0;
 	/** The session whose host this origin counts as holding; cleared when that host is ended. */
 	#hostSessionId: string | undefined;
 	/** A signalled host remains counted but cannot be reused until its process exits. */
@@ -2111,8 +2870,11 @@ class OriginActor {
 		);
 	}
 
-	/** An available idle host with no turn in flight, nothing retired, and nothing about to dispatch. */
-	get hostIdle(): boolean {
+	/**
+	 * An available idle host with no turn in flight, nothing retired, and nothing
+	 * about to dispatch, before the pending-discovery gate is applied.
+	 */
+	#hostIdleBase(): boolean {
 		return (
 			this.#manager.brokerAvailable &&
 			this.#hostSessionId !== undefined &&
@@ -2122,7 +2884,44 @@ class OriginActor {
 			this.#retired.size === 0 &&
 			!this.#observer?.active &&
 			this.#observer?.firstEndAt === undefined &&
-			!this.#stopped
+			!this.#stopped &&
+			!this.#hostOwesReport()
+		);
+	}
+
+	/**
+	 * An available idle host with no turn in flight, nothing retired, no pending
+	 * observer discovery, and nothing about to dispatch. Pending discovery can
+	 * still hide an autonomous run on an otherwise idle host, so that host is not
+	 * eligible for capacity replacement or idle retirement.
+	 */
+	get hostIdle(): boolean {
+		return this.#hostIdleBase() && !this.#observerDiscoveryPending;
+	}
+
+	/**
+	 * Otherwise idle, with exact verification deferred only by a completed
+	 * snapshot pass. Retirement calls exact discovery before treating it as idle
+	 * or signaling its host, so a same-session resume is observed first.
+	 */
+	get hostIdleCandidate(): boolean {
+		return this.#hostIdleBase() && (!this.#observerDiscoveryPending || this.#observerDiscoverySnapshotSkipped);
+	}
+
+	/**
+	 * A yield on this host still owes its continuation's report. The host may be
+	 * running that continuation unseen, so it is never idle until the report is
+	 * enqueued, whatever the observer's transient state (#993).
+	 */
+	#hostOwesReport(): boolean {
+		const sessionId = this.#hostSessionId;
+		return (
+			sessionId !== undefined &&
+			agentRunOwedOpRef(
+				this.#manager.database.core.metaGet(agentRunOwedKey(this.originKey)),
+				sessionId,
+				this.#epoch(),
+			) !== undefined
 		);
 	}
 
@@ -2147,7 +2946,17 @@ class OriginActor {
 	 * background jobs is left alone; ending it would lose them.
 	 */
 	async retireIdleHost(reason: HostRetireReason, wakeWaiter = true): Promise<boolean> {
-		if (!this.hostIdle || this.#manager.stopped) return false;
+		if (!this.hostIdleCandidate || this.#manager.stopped) return false;
+		if (this.#observerDiscoveryPending) {
+			if (!this.#observerDiscoverySnapshotSkipped) return false;
+			// Snapshot membership is only a discovery hint: a separate client can
+			// resume this same session after the list was captured. Verify exact
+			// liveness/activity before treating the host as idle or signaling it.
+			const verified = await this.recoverObserver();
+			if (!verified) return false;
+			this.clearObserverDiscoveryPending();
+		}
+		if (!this.hostIdle) return false;
 		const sessionId = this.#hostSessionId;
 		if (sessionId === undefined) return false;
 		if (this.#manager.database.inbox.pendingOldest(this.originKey)) return false;
@@ -2166,9 +2975,16 @@ class OriginActor {
 				// An unanswerable host is not proof of work in progress; terminateHost re-proves liveness itself.
 			}
 		}
+		// Recovery can mark discovery pending while the job read awaited; revalidate
+		// idle state before signaling and again immediately before the signal.
+		if (!this.hostIdle) return false;
 		let result: TerminateHostOutcome;
 		try {
-			result = await port.terminateHost({ sessionId, repo: this.#manager.repo });
+			result = await port.terminateHost({
+				sessionId,
+				repo: this.#manager.repo,
+				shouldTerminate: () => this.#hostSessionId === sessionId && this.hostIdle,
+			});
 		} catch (error) {
 			this.#manager.log(
 				`persona_host_retired origin=${this.originKey} session=${sessionId} reason=${reason} outcome=error detail=${safeDiagnostic(error)}`,
@@ -2222,11 +3038,16 @@ class OriginActor {
 		this.#hostHeldSince ??= this.#manager.now();
 		if (this.#lastBindHoldReason !== "host_capacity") {
 			this.#lastBindHoldReason = "host_capacity";
+			const notice = this.#manager.renderLocalizedNotice(
+				"turn.held.capacity",
+				{ live: String(live), max: String(max) },
+				trigger,
+			);
 			await this.#manager.emitBindHold({
 				originKey: this.originKey,
 				trigger,
 				reason: "host_capacity",
-				notice: `[turn held] session hosts at capacity (${live}/${max} busy). Starting as soon as one frees.`,
+				notice,
 				verdict: undefined,
 			});
 		}
@@ -2244,55 +3065,172 @@ class OriginActor {
 		return this.#state;
 	}
 
-	/**
-	 * Restart-drain check. `deadlineMs` (epoch ms) is the drain's own deadline: a
-	 * host probe still running then counts as blocked and releases this actor's
-	 * queue, so a hung status read or inspect cannot hold up the origin after
-	 * the drain has given up.
-	 */
-	async hasUnsettledTurns(deadlineMs = Number.POSITIVE_INFINITY): Promise<boolean> {
-		if (this.#state !== "idle" || this.#current !== undefined) return true;
+	/** Record the candidate before awaiting its probe: the manager deadline
+	 * can win the race while the actor queue is still occupied. */
+	async hasUnsettledTurns(deadlineMs: number, snapshot: { blocker?: GatewayHoldReport }): Promise<boolean> {
+		if (this.#state !== "idle" || this.#current !== undefined) {
+			snapshot.blocker = this.#blocker(this.#current);
+			return true;
+		}
 		for (const bound of this.#retired.values()) {
-			// Only a detached escalated hold whose operation is not reported active and
-			// whose host process is proven exited by OS `ps` can be skipped: recovery
-			// readopts it from the durable marker and pending trigger, and no producer
-			// can be lost. Registry liveness alone is not process-exit evidence.
-			if (
-				bound.answerWanted !== true ||
-				bound.detached !== true ||
-				this.#manager.database.core.metaGet(escalatedHoldKey(bound.turn.opRef)) === undefined
-			) {
-				bound.restartDrainVerdict = undefined;
+			snapshot.blocker = this.#blocker(bound);
+			if (!snapshot.blocker.escalated || (await this.#blocksDrain(bound, deadlineMs))) return true;
+			snapshot.blocker = undefined;
+		}
+		// Recovery can leave a durable nonterminal turn unadopted (operator_hold
+		// without escalation). Its persisted producer fence still blocks restart
+		// until a matching terminal report removes it.
+		for (const turn of this.#manager.database.inbox.nonterminalTurns(this.originKey)) {
+			if (this.#retired.has(retiredKey({ epoch: turn.epoch, turn }))) continue;
+			if (await this.#durableActiveTurnBlocksDrain(turn, deadlineMs)) {
+				snapshot.blocker = {
+					...this.#blocker(undefined),
+					opRef: turn.opRef,
+					sessionId: turn.sessionId,
+					turnState: turn.state,
+				};
 				return true;
 			}
-			// Only a blocked verdict is cached. An exemption is re-proven on every
-			// drain poll, because it lets the restart go ahead while this turn's
-			// producer would be lost if the host were in fact still running.
-			const verdict = bound.restartDrainVerdict;
-			if (verdict && this.#manager.now() - verdict.checkedAtMs < STATUS_RECHECK_MIN_MS) return true;
-			const blocked = await beforeDeadline(this.#restartDrainProbe(bound), deadlineMs);
-			if (blocked === undefined) return true;
-			if (this.#stopped || this.#manager.stopped) return true;
-			bound.restartDrainVerdict = blocked ? { checkedAtMs: this.#manager.now(), blocked: true } : undefined;
-			if (blocked) return true;
 		}
 		return false;
 	}
 
-	/** True unless the held operation is reported settled and its host process is proven exited. */
-	async #restartDrainProbe(bound: BoundTurn): Promise<boolean> {
+	async #durableActiveTurnBlocksDrain(turn: InboundTurn, deadlineMs: number): Promise<boolean> {
+		const core = this.#manager.database.core;
+		const fence = core.metaGet(holdRequiresExitKey(turn.opRef));
+		const legacyActive =
+			fence === undefined &&
+			(turn.state === "accepted" ||
+				(turn.state === "bound" && core.metaGet(holdActivityProvenanceKey(turn.opRef)) === undefined));
+		if (fence !== "active" && !legacyActive) return false;
+		if (!turn.sessionId) return true;
+		const report = await beforeDeadline(
+			this.#statusForRecovery(turn.sessionId, turn.opRef).then((result) => {
+				if (!this.#stopped && !this.#manager.stopped) this.#recordProducerEvidence(turn.opRef, result);
+				return result;
+			}),
+			deadlineMs,
+		);
+		if (!report) return true;
+		return core.metaGet(holdRequiresExitKey(turn.opRef)) !== "terminal";
+	}
+
+	#blocker(bound?: BoundTurn): GatewayHoldReport {
+		if (bound && this.#manager.database.core.metaGet(escalatedHoldKey(bound.turn.opRef)) !== undefined)
+			return this.#manager.holdReport(this.originKey, bound.turn.opRef, bound.sessionId, true);
+		return {
+			originKey: this.originKey,
+			opRef: bound?.turn.opRef ?? "current",
+			sessionId: bound?.sessionId ?? null,
+			triggerState: "other",
+			turnState: bound?.retired ? "retired" : "running",
+			escalated: false,
+			parked: false,
+			noticeConfirmed: false,
+			wouldBlockDrain: true,
+		};
+	}
+
+	/**
+	 * Only detached escalated holds qualify, and only with a matching operation
+	 * status plus host-exit proof: the age bound never substitutes for proof
+	 * that the producer cannot still run. Recheck exemptions on every poll.
+	 */
+	async #blocksDrain(bound: BoundTurn, deadlineMs: number, observeOnly = false): Promise<boolean> {
+		if (!bound.retired || !bound.answerWanted || !bound.detached) return true;
+		const opRef = bound.turn.opRef;
+		const firstSeen = parseRetiredHoldFirstSeen(this.#manager.database.core.metaGet(retiredHoldFirstSeenKey(opRef)));
+		const aged = firstSeen !== undefined && this.#manager.now() - firstSeen >= this.#manager.retiredHoldAbandonMs;
+		// An aged hold re-probes on every poll: its status or host exit may be
+		// observed after the age bound without waiting out a cached verdict.
+		if (aged) {
+			const blocked = await beforeDeadline(this.#restartDrainProbe(bound, observeOnly), deadlineMs);
+			return blocked !== false || this.#stopped || this.#manager.stopped;
+		}
+		const verdict = bound.restartDrainVerdict;
+		if (!observeOnly && verdict && this.#manager.now() - verdict.checkedAtMs < STATUS_RECHECK_MIN_MS) return true;
+		const blocked = await beforeDeadline(this.#restartDrainProbe(bound, observeOnly), deadlineMs);
+		if (blocked === undefined || this.#stopped || this.#manager.stopped) return true;
+		if (!observeOnly)
+			bound.restartDrainVerdict = blocked ? { checkedAtMs: this.#manager.now(), blocked: true } : undefined;
+		return blocked;
+	}
+
+	/** `ops.holds` is diagnostic: its probe must not persist producer evidence. */
+	async holdBlocksDrain(epoch: number, opRef: string, deadline: number): Promise<boolean> {
+		const bound = this.#retired.get(`${epoch}:${opRef}`);
+		return !bound || Date.now() >= deadline || (await this.#blocksDrain(bound, deadline, true));
+	}
+
+	/**
+	 * Neither losing the endpoint nor restarting turns positive evidence into
+	 * a never-confirmed send. Persist the matching producer state for legacy
+	 * holds and unadopted recovery probes: `active` keeps blocking until a
+	 * matching terminal report, which records `terminal` (#860).
+	 */
+	#recordProducerEvidence(opRef: string, report: StatusReport): void {
+		if (report.operationRef !== opRef) return;
+		const status = report.status.status;
+		const core = this.#manager.database.core;
+		const key = holdRequiresExitKey(opRef);
+		if (status === "accepted" || status === "in_flight") core.metaSet(key, "active");
+		else if (isTerminalStatus(status)) core.metaSet(key, "terminal");
+	}
+
+	/** Age and inconclusive reads cannot erase evidence of a running producer. */
+	#recordActivity(bound: BoundTurn, report: StatusReport): void {
+		if (report.operationRef !== bound.turn.opRef) return;
+		const status = report.status.status;
+		if (status === "accepted" || status === "in_flight") bound.activeUntilTerminal = true;
+		else if (isTerminalStatus(status)) bound.activeUntilTerminal = false;
+		else return;
+		this.#recordProducerEvidence(bound.turn.opRef, report);
+	}
+
+	/** The deadline bounds waiting, not recording evidence that arrives after a timeout. */
+	async #restartDrainStatus(bound: BoundTurn, observeOnly = false): Promise<StatusReport> {
+		bound.pendingRestartReads = (bound.pendingRestartReads ?? 0) + 1;
 		try {
 			const report = await this.#statusForRecovery(bound.sessionId, bound.turn.opRef);
+			if (!this.#stopped && !this.#manager.stopped) {
+				// A diagnostic probe must not discard the only matching active-status
+				// observation: preserve active evidence in the durable fence so a later
+				// unknown status cannot be exempted by host exit alone. Terminal evidence
+				// remains observational and is not persisted by ops.holds.
+				const active =
+					report.operationRef === bound.turn.opRef &&
+					(report.status.status === "accepted" || report.status.status === "in_flight");
+				if (!observeOnly || active) this.#recordActivity(bound, report);
+			}
+			return report;
+		} finally {
+			bound.pendingRestartReads--;
+		}
+	}
+
+	async #restartDrainProbe(bound: BoundTurn, observeOnly = false): Promise<boolean> {
+		try {
+			// Do not start another probe behind one that can still record active evidence.
+			if ((bound.pendingRestartReads ?? 0) > 0) return true;
+			const report = await this.#restartDrainStatus(bound, observeOnly);
 			if (this.#stopped || this.#manager.stopped) return true;
 			const port = this.#manager.port;
+			// A diagnostic probe that outlived its caller can still observe and persist
+			// active producer evidence. Keep restart readiness fenced until every
+			// matching status read has quiesced.
+			if ((bound.pendingRestartReads ?? 0) > 0) return true;
 			// A report for another (or no) operation says nothing about this one, as in recovery.
+			const persistedFence = this.#manager.database.core.metaGet(holdRequiresExitKey(bound.turn.opRef));
+			const matchingTerminal = report.operationRef === bound.turn.opRef && isTerminalStatus(report.status.status);
+			// A matching terminal observation overrides an active fence for this
+			// decision even when ops.holds is observational and does not persist it.
 			if (
 				report.operationRef !== bound.turn.opRef ||
-				report.status.status === "accepted" ||
-				report.status.status === "in_flight" ||
-				port.hostExited === undefined
+				((bound.activeUntilTerminal === true || persistedFence === "active") && !matchingTerminal)
 			)
 				return true;
+			if (report.status.status === "accepted" || report.status.status === "in_flight") return true;
+			if (!port.hostExited) return true;
 			return (await port.hostExited({ sessionId: bound.sessionId, repo: this.#manager.repo })) !== true;
 		} catch {
 			// Unreadable host evidence keeps the producer fence.
@@ -2397,6 +3335,7 @@ class OriginActor {
 			nextEpoch = this.#manager.database.bindings.rotateEpoch(tx, this.originKey, originRefJson);
 			setContextFloor(this.#manager.database, tx, this.originKey, floorAt);
 			discarded = this.#manager.database.inbox.discardBefore(tx, this.originKey, floorAt);
+			for (const messageId of discarded) clearSubmissionRetryMeta(this.#manager.database, this.originKey, messageId);
 			clearFailedTurnResetCap(this.#manager.database, tx, this.originKey);
 		});
 		this.#modelRefusalPaused = false;
@@ -2543,8 +3482,11 @@ class OriginActor {
 
 	async recover(): Promise<void> {
 		this.#recoveryScanned = true;
+		this.#manager.database.reconcileLaneReportSources();
+		await this.#replayPendingAutonomousCompletion();
 		await this.#emitEscalationNotices();
 		await this.#emitCompactionNotices();
+		await this.#probeLateTerminalTexts();
 		const turns = this.#manager.database.inbox.nonterminalTurns(this.originKey);
 		const open = new Set(turns.map((turn) => turn.opRef));
 		for (const key of this.#loggedRecoveryHolds) {
@@ -2631,6 +3573,7 @@ class OriginActor {
 		}
 		bound.tail = undefined;
 		if (!bound.retired || bound.answerWanted) {
+			this.#expirePendingTerminalNotice(bound.turn.triggerMessageId);
 			try {
 				await bound.lifecycle.onFailure?.({ ...bound, error, forceFailureNotice: true });
 			} catch (noticeError) {
@@ -2700,7 +3643,7 @@ class OriginActor {
 		const reason = this.#unadmittedReason(turn.opRef, turn.sessionId);
 		if (!reason) return false;
 		const attempt = this.#manager.database.transaction((tx) => {
-			if (!retired) return retryInboundTurn(this.#manager.database, tx, turn.opRef);
+			if (!retired) return retryInboundTurn(this.#manager.database, tx, turn.opRef, { provenance: "other" });
 			completeInboundTurn(this.#manager.database, tx, turn.opRef, "retired");
 			return undefined;
 		});
@@ -2728,7 +3671,11 @@ class OriginActor {
 	async #escalateUnresolvedHold(
 		turn: InboundTurn,
 		bound: BoundTurn | undefined,
-		evidence: { readonly status?: PromptStatus | "unavailable"; readonly holdKind?: HoldKind } = {},
+		evidence: {
+			readonly status?: PromptStatus | "unavailable";
+			readonly holdKind?: HoldKind;
+			readonly recoveryReport?: StatusReport;
+		} = {},
 	): Promise<boolean> {
 		if (this.#stopped || this.#manager.stopped || bound?.retired) return false;
 		if (bound && this.#current !== bound) return false;
@@ -2743,7 +3690,7 @@ class OriginActor {
 			if (bound || !heldSession) return false;
 			if (this.#current?.turn.opRef === turn.opRef || this.#retired.has(retiredKey({ epoch: turn.epoch, turn })))
 				return false;
-			if (!(await this.#adoptEscalatedHold(turn, heldSession))) return false;
+			if (!(await this.#adoptEscalatedHold(turn, heldSession, evidence.recoveryReport))) return false;
 			this.#manager.log(
 				`retired_hold originKey=${this.originKey} epoch=${turn.epoch} opRef=${turn.opRef} reason=unresolved_hold_readopted`,
 				"warn",
@@ -2779,6 +3726,7 @@ class OriginActor {
 		if (!bound) {
 			// A turn recovery never adopted carries no status verdict yet: read it fresh.
 			const report = await this.#statusForRecovery(sessionId, turn.opRef);
+			this.#recordProducerEvidence(turn.opRef, report);
 			status = report.status.status;
 			// An accepted or in-flight op may still be mutating the workspace; no hold
 			// kind lifts that fence, whatever the broker liveness says (#772).
@@ -2802,6 +3750,11 @@ class OriginActor {
 		const { nextEpoch, closedInputs } = database.transaction((tx) => {
 			const epoch = retiredEpoch ? this.#epoch() : database.bindings.rotateEpoch(tx, this.originKey);
 			database.core.metaSet(escalatedHoldKey(turn.opRef), "1");
+			// A lost ACK can leave a confirmed producer bound. Persist its evidence
+			// before adoption: the endpoint may never answer another probe.
+			if (bound?.activeUntilTerminal === true) database.core.metaSet(holdRequiresExitKey(turn.opRef), "active");
+			else if (bound?.activeUntilTerminal === false) database.core.metaSet(holdRequiresExitKey(turn.opRef), "terminal");
+			database.core.metaSet(retiredHoldFirstSeenKey(turn.opRef), String(this.#manager.now()));
 			database.core.metaSet(escalationNoticeKey(this.originKey, turn.opRef), "1");
 			const claimed = database.inbox.sentContextIds(turn.opRef);
 			database.inbox.contextConsume(tx, claimed);
@@ -2850,7 +3803,7 @@ class OriginActor {
 			this.#scheduleRetiredReattach(bound);
 		} else {
 			// On failure the escalation marker stays durable: the next recovery scan re-adopts it.
-			await this.#adoptEscalatedHold(turn, sessionId);
+			await this.#adoptEscalatedHold(turn, sessionId, evidence.recoveryReport);
 		}
 		this.#manager.log(
 			`retired_hold originKey=${this.originKey} epoch=${turn.epoch} opRef=${turn.opRef} reason=unresolved_hold_escalated`,
@@ -2865,11 +3818,13 @@ class OriginActor {
 	 * periodic sweep reads its status and a late answer is still delivered. Used
 	 * by the escalation itself and by recovery after a restart that lost it.
 	 */
-	async #adoptEscalatedHold(turn: InboundTurn, sessionId: string): Promise<boolean> {
+	async #adoptEscalatedHold(turn: InboundTurn, sessionId: string, recoveryReport?: StatusReport): Promise<boolean> {
 		try {
 			// Adopted without a relay: the host is gone. Periodic reconcile reads
 			// its status; a reattach is tried on the bounded retired schedule.
 			const adopted = await this.#adoptRecoveredTurn(turn, sessionId, true, true);
+			// Ambiguous broker authority does not negate matching producer activity.
+			if (recoveryReport) this.#recordActivity(adopted, recoveryReport);
 			// No bounded-cadence rechecks for an escalated hold: the sweep reads it (#715).
 			adopted.tailEvidenceUnavailable = false;
 			this.#clearStallReconciliation(adopted);
@@ -2913,11 +3868,12 @@ class OriginActor {
 				continue;
 			}
 			this.#linkEscalationNotice(trigger);
+			const notice = this.#manager.renderLocalizedNotice("turn.held.unresolved", undefined, trigger);
 			const delivered = await this.#manager.emitBindHold({
 				originKey: this.originKey,
 				trigger,
 				reason: UNRESOLVED_HOLD_ESCALATED,
-				notice: UNRESOLVED_HOLD_NOTICE,
+				notice,
 				verdict: undefined,
 			});
 			if (delivered) database.core.metaDelete(key);
@@ -2947,6 +3903,221 @@ class OriginActor {
 			});
 			if (delivered) database.core.metaDelete(key);
 		}
+	}
+
+	/**
+	 * Probes every settled turn of this origin whose result was still pending at
+	 * settlement. A found answer goes through a fresh settlement lifecycle's
+	 * `onTerminal`, i.e. the trigger's own terminal slot and deterministic
+	 * delivery ids, so a probe replayed after a crash or restart posts nothing
+	 * twice. Past the deadline one final notice ends the watch.
+	 */
+	async #probeLateTerminalTexts(): Promise<void> {
+		const database = this.#manager.database;
+		const prefix = terminalTextLateKey(this.originKey, "");
+		for (const key of database.core.metaKeysInRange(prefix, `${prefix}\uffff`)) {
+			if (this.#stopped || this.#manager.stopped) return;
+			const opRef = key.slice(prefix.length);
+			try {
+				await this.#probeLateTerminalText(key, opRef);
+			} catch (error) {
+				// The watch stays durable; the next sweep tries again.
+				this.#manager.log(
+					`terminal_text_late_probe_failed origin=${this.originKey} opRef=${opRef} detail=${safeDiagnostic(error)}`,
+					"error",
+				);
+			}
+		}
+	}
+
+	/** Stop a retryable pending notice once this trigger has a final outcome. */
+	#expirePendingTerminalNotice(triggerMessageId: string): void {
+		const pendingNoticeId = deterministicBindHoldDeliveryId(this.originKey, triggerMessageId, TERMINAL_TEXT_PENDING);
+		this.#manager.database.transaction((tx) => this.#manager.database.outbox.expireSuperseded(tx, pendingNoticeId));
+	}
+
+	/** Supersede an unacknowledged pending notice before retiring its watch. */
+	#resolveLateWatch(key: string, trigger: InboundMessageRow | undefined): void {
+		if (trigger) this.#expirePendingTerminalNotice(trigger.message_id);
+		this.#manager.database.core.metaDelete(key);
+	}
+
+	async #probeLateTerminalText(key: string, opRef: string): Promise<void> {
+		const database = this.#manager.database;
+		const watch = parseTerminalTextLateWatch(database.core.metaGet(key));
+		const trigger = database.inbox.turnRow(opRef);
+		const sessionId = trigger?.bound_session_id;
+		if (
+			!watch ||
+			!trigger ||
+			!sessionId ||
+			trigger.turn_epoch === null ||
+			!this.#manager.canDeliverLate(this.originKey)
+		) {
+			this.#resolveLateWatch(key, trigger);
+			this.#manager.log(`terminal_text_late_unresolvable origin=${this.originKey} opRef=${opRef}`, "error");
+			return;
+		}
+		// Only a settled trigger is watched; an open one is still its turn's to answer.
+		if (trigger.turn_state !== "done" || this.#quarantinedTurn(opRef)) return;
+		let current = watch;
+		if (!current.noticed) {
+			if (current.legacyNotice) {
+				const receipt = database.outbox.get(deterministicTerminalDeliveryId(this.originKey, trigger.message_id, 0));
+				if (receipt?.state === "confirmed") {
+					// A base-version fallback that was retried and confirmed already told the user.
+					current = { ...current, noticed: true };
+					database.core.metaSet(key, JSON.stringify(current));
+				}
+			} else {
+				const noticed = await this.#manager.emitBindHold({
+					originKey: this.originKey,
+					trigger,
+					reason: TERMINAL_TEXT_PENDING,
+					notice: this.#manager.renderLocalizedNotice(
+						"turn.completed.text_pending",
+						undefined,
+						trigger,
+						this.originKey,
+					),
+					verdict: undefined,
+				});
+				if (noticed) {
+					current = { ...current, noticed };
+					database.core.metaSet(key, JSON.stringify(current));
+				}
+			}
+		}
+		const now = this.#manager.now();
+		const expired = now - current.since >= TERMINAL_TEXT_LATE_DEADLINE_MS;
+		// Backoff can cross the deadline. Always give the bound op one final read.
+		if (!expired && now < current.nextProbeAt) return;
+		const turn: InboundTurn = {
+			originKey: this.originKey,
+			epoch: trigger.turn_epoch,
+			state: "accepted",
+			opRef,
+			sessionId,
+			triggerMessageId: trigger.message_id,
+		};
+		let found = await this.#readLateTerminalText(turn, sessionId);
+		if (this.#stopped || this.#manager.stopped) return;
+		if (current.legacyNotice && found !== "lost" && isLegacyTerminalFallbackNotice(found?.text)) {
+			const receipt = database.outbox.get(deterministicTerminalDeliveryId(this.originKey, trigger.message_id, 0));
+			if (receipt?.state === "confirmed") {
+				this.#resolveLateWatch(key, trigger);
+				return;
+			}
+			// Let the outbox retry an unsettled row; keep probing in case it expires.
+			if (receipt && receipt.state !== "expired") found = undefined;
+		}
+		if (found && found !== "lost") {
+			const lifecycle = await this.#manager.startTurn({
+				originKey: this.originKey,
+				epoch: turn.epoch,
+				sessionId,
+				turn,
+				trigger,
+				sentContextIds: database.inbox.sentContextIds(opRef),
+			});
+			this.#expirePendingTerminalNotice(trigger.message_id);
+			const delivered = await lifecycle.onTerminal?.({
+				originKey: this.originKey,
+				epoch: turn.epoch,
+				sessionId,
+				turn,
+				text: found.text,
+				status: found.report,
+			});
+			if (delivered === false) {
+				const probes = current.probes + 1;
+				const delayMs = Math.min(TERMINAL_TEXT_LATE_PROBE_MAX_MS, TERMINAL_TEXT_LATE_PROBE_MIN_MS * 2 ** probes);
+				database.core.metaSet(key, JSON.stringify({ ...current, probes, nextProbeAt: now + delayMs }));
+				this.#manager.log(
+					`terminal_text_late_delivery_pending origin=${this.originKey} epoch=${turn.epoch} opRef=${opRef} probes=${probes}`,
+					"warn",
+				);
+				return;
+			}
+			this.#resolveLateWatch(key, trigger);
+			this.#manager.log(
+				`terminal_text_late_delivered origin=${this.originKey} epoch=${turn.epoch} opRef=${opRef} probes=${current.probes + 1} lateMs=${now - current.since}`,
+				"warn",
+			);
+			return;
+		}
+		if (expired || found === "lost") {
+			const legacyReceipt = current.legacyNotice
+				? database.outbox.get(deterministicTerminalDeliveryId(this.originKey, trigger.message_id, 0))
+				: undefined;
+			if (current.legacyNotice && legacyReceipt?.state === "confirmed") {
+				// The recipient already received the older fallback notice.
+				this.#resolveLateWatch(key, trigger);
+				return;
+			}
+			if (current.legacyNotice && legacyReceipt && legacyReceipt.state !== "expired") {
+				// The final loss notice supersedes a fallback that never confirmed.
+				this.#manager.database.transaction((tx) => database.outbox.expireSuperseded(tx, legacyReceipt.deliveryId));
+			}
+			this.#expirePendingTerminalNotice(trigger.message_id);
+			const delivered = await this.#manager.emitBindHold({
+				originKey: this.originKey,
+				trigger,
+				reason: TERMINAL_TEXT_LOST,
+				notice: this.#manager.renderLocalizedNotice("turn.completed.text_lost", undefined, trigger, this.originKey),
+				verdict: undefined,
+			});
+			if (delivered) this.#resolveLateWatch(key, trigger);
+			this.#manager.log(
+				`terminal_text_late_expired origin=${this.originKey} epoch=${turn.epoch} opRef=${opRef} probes=${current.probes + 1} heldMs=${now - current.since} reason=${found === "lost" ? "result_lost" : "deadline"} noticeAccepted=${delivered}`,
+				"warn",
+			);
+			return;
+		}
+		const probes = current.probes + 1;
+		const delayMs = Math.min(TERMINAL_TEXT_LATE_PROBE_MAX_MS, TERMINAL_TEXT_LATE_PROBE_MIN_MS * 2 ** probes);
+		database.core.metaSet(key, JSON.stringify({ ...current, probes, nextProbeAt: now + delayMs }));
+	}
+
+	/**
+	 * The settled op's exact original output once its receipt has been saved;
+	 * `lost` when the runtime proved it will never be readable; undefined while
+	 * it may still arrive.
+	 */
+	async #readLateTerminalText(
+		turn: InboundTurn,
+		sessionId: string,
+	): Promise<{ readonly text: string; readonly report: StatusReport } | "lost" | undefined> {
+		const port = this.#manager.port;
+		const repo = this.#manager.repo;
+		try {
+			const report = await port.status({ sessionId, repo, opRef: turn.opRef });
+			if (report.status.status !== "terminal_ok") return undefined;
+			const startedAt = report.status.startedAt;
+			const notBeforeMs =
+				typeof startedAt === "number" && Number.isFinite(startedAt) ? startedAt : this.#dispatchFloorMs(turn.opRef);
+			if (notBeforeMs === undefined) return undefined;
+			const output = await port.fetchWorkerOutput({
+				sessionId,
+				repo,
+				opRef: turn.opRef,
+				notBeforeMs,
+				terminalIdentity: report.status,
+				isCurrent: () => !this.#stopped && !this.#manager.stopped,
+			});
+			if (output.status === "proven") return { text: output.text, report };
+			if (output.status === "unavailable" && output.definitiveLoss === true) return "lost";
+			this.#manager.log(
+				`terminal_text_late_miss origin=${this.originKey} opRef=${turn.opRef} reason=${output.code}`,
+				"info",
+			);
+		} catch (error) {
+			this.#manager.log(
+				`terminal_text_late_miss origin=${this.originKey} opRef=${turn.opRef} reason=read_failed detail=${safeDiagnostic(error)}`,
+				"info",
+			);
+		}
+		return undefined;
 	}
 
 	async #recoverTurn(turn: InboundTurn): Promise<void> {
@@ -2992,6 +4163,7 @@ class OriginActor {
 			})
 		) {
 			const status = await this.#statusForRecovery(sessionId, turn.opRef);
+			this.#recordProducerEvidence(turn.opRef, status);
 			const bound = await this.#adoptRecoveredTurn(turn, sessionId, retired, true);
 			bound.stallHostTerminated = true;
 			await this.#reconcileBound(bound, status);
@@ -3002,6 +4174,7 @@ class OriginActor {
 		// reason to resend an accepted operation.
 		const first = await this.#inspectForRecovery(sessionId);
 		const status = await this.#statusForRecovery(sessionId, turn.opRef);
+		this.#recordProducerEvidence(turn.opRef, status);
 		const second = await this.#inspectForRecovery(sessionId);
 		// Registry liveness describes broker ownership, not producer-process exit.
 		// Unavailable status cannot close or replay an accepted operation.
@@ -3013,6 +4186,11 @@ class OriginActor {
 			this.#logRecoveryHoldOnce(turn, "operation_state_unknown");
 			return;
 		}
+		const recordedYield =
+			status.status.status === "terminal_ok" &&
+			status.status.outcome?.reason === "end_turn" &&
+			status.status.receiptState === "missing" &&
+			this.#yieldRecorded(sessionId, turn.epoch, turn.opRef);
 		const authorityShifted =
 			first.failed ||
 			second.failed ||
@@ -3043,7 +4221,9 @@ class OriginActor {
 			operation: {
 				status: status.status.status,
 				...(status.status.receiptState ? { receiptState: status.status.receiptState } : {}),
-				supervisorState: projectOpState(status.status),
+				// A recorded yield ended without a receipt by design, so its terminal
+				// status is decidable: settle it instead of holding the trigger (#993).
+				supervisorState: recordedYield ? "completed" : projectOpState(status.status),
 			},
 			lane: {
 				// Persona side effects are durable ledger deliveries keyed by tail event;
@@ -3063,6 +4243,7 @@ class OriginActor {
 				if (turn.state === "bound")
 					this.#manager.database.transaction((tx) => this.#manager.database.inbox.turnAccept(tx, turn.opRef));
 				const bound = await this.#adoptRecoveredTurn(turn, sessionId, retired, knownTerminal);
+				this.#recordActivity(bound, status);
 				await this.#reconcileBound(bound);
 				if (!bound.retired && this.#current === bound) await this.#steerPending();
 				return;
@@ -3105,7 +4286,11 @@ class OriginActor {
 			case "operator_hold": {
 				// Unknown status and an empty queue do not authenticate non-admission.
 				// Also escalate terminal_uncertain and ambiguous authority holds after unresolvedHoldMs (#772).
-				if (await this.#escalateUnresolvedHold(turn, undefined, { holdKind: decision.holdKind })) return;
+				if (
+					await this.#escalateUnresolvedHold(turn, undefined, { holdKind: decision.holdKind, recoveryReport: status })
+				)
+					return;
+				this.#recordProducerEvidence(turn.opRef, status);
 				this.#logRecoveryHoldOnce(turn, decision.reason);
 				return;
 			}
@@ -3203,13 +4388,40 @@ class OriginActor {
 			providerRetryAttempt,
 			...(dispatchedAtMs === undefined ? {} : { dispatchedAtMs }),
 		};
+		// Restore the durable producer fence before any recovery drain can consume
+		// the hold; unknown or mismatched status cannot clear an active fence.
+		const persistedFence = this.#manager.database.core.metaGet(holdRequiresExitKey(turn.opRef));
+		if (persistedFence === "active") bound.activeUntilTerminal = true;
+		else if (persistedFence === "terminal") bound.activeUntilTerminal = false;
+		else if (
+			trigger.turn_state === "accepted" ||
+			(trigger.turn_state === "bound" &&
+				this.#manager.database.core.metaGet(holdActivityProvenanceKey(turn.opRef)) === undefined)
+		) {
+			// Legacy recovery could persist turn_state=bound or accepted after
+			// observing a nonterminal producer status without recording a fence.
+			// Conservatively restore the active fence; only a matching terminal
+			// report clears it.
+			bound.activeUntilTerminal = true;
+			this.#manager.database.core.metaSet(holdRequiresExitKey(turn.opRef), "active");
+		}
+		// Both ordinary active recovery and detached adoption can restore legacy holds.
+		if (bound.answerWanted) {
+			const key = retiredHoldFirstSeenKey(turn.opRef);
+			this.#manager.database.transaction(() => {
+				const core = this.#manager.database.core;
+				if (core.metaGet(key) === undefined) core.metaSet(key, String(this.#manager.now()));
+			});
+		}
 		tail?.beginTurn(turn.opRef);
 		tail?.setTurnRunning(true);
 		if (retired) {
 			this.#retired.set(retiredKey(bound), bound);
 			if (detached) this.#scheduleRetiredReattach(bound);
 		} else {
+			this.#fenceObserverDiscovery();
 			this.#current = bound;
+			this.#turnSerial++;
 			this.#state = "turn-running";
 		}
 		return bound;
@@ -3301,6 +4513,8 @@ class OriginActor {
 			await bound.tail?.close();
 			if (this.#stopped || this.#manager.stopped) return;
 			bound.detached = true;
+			// Lifecycle buffered from the fenced tail belongs to a broker that is gone.
+			bound.earlyAgentRunLifecycle = undefined;
 			this.#manager.log(
 				`broker_generation_fenced originKey=${this.originKey} epoch=${bound.epoch} oldGeneration=${bound.brokerGeneration} generation=${generation}`,
 				"warn",
@@ -3390,7 +4604,7 @@ class OriginActor {
 					this.#manager.database.core.metaSet(compactionNoticeKey(this.originKey, opRef), triggerId);
 			}
 			return {
-				attempt: retryInboundTurn(this.#manager.database, tx, opRef),
+				attempt: retryInboundTurn(this.#manager.database, tx, opRef, { provenance: "other" }),
 				nextEpoch: sessionGone ? this.#manager.database.bindings.rotateEpoch(tx, this.originKey) : undefined,
 			};
 		});
@@ -3444,7 +4658,9 @@ class OriginActor {
 	 */
 	async #releaseUnadmittedSend(current: BoundTurn, error: unknown, reason: string): Promise<void> {
 		const { opRef } = current.turn;
-		const attempt = this.#manager.database.transaction((tx) => retryInboundTurn(this.#manager.database, tx, opRef));
+		const attempt = this.#manager.database.transaction((tx) =>
+			retryInboundTurn(this.#manager.database, tx, opRef, { provenance: "other" }),
+		);
 		this.#current = undefined;
 		this.#state = "idle";
 		try {
@@ -3510,6 +4726,7 @@ class OriginActor {
 			}
 			return false;
 		}
+		this.#reportOwedOnHostExit(sessionId, "gateway_exit");
 		if (this.#observer?.sessionId === sessionId) await this.#closeObserver("host_terminated");
 		if (this.#hostSessionId === sessionId) this.#hostSessionId = undefined;
 		this.#manager.hostFreed();
@@ -3566,6 +4783,30 @@ class OriginActor {
 		await this.#resolveStaleHolds();
 		const trigger = this.#manager.database.inbox.pendingOldest(this.originKey);
 		if (!trigger) return;
+		const recoveredLegacyAttempts = recoverLegacySubmissionRetry(
+			this.#manager.database,
+			this.originKey,
+			trigger.message_id,
+			this.#manager.now(),
+		);
+		if (recoveredLegacyAttempts !== undefined)
+			this.#manager.log(
+				`submission_retry_recovered origin=${this.originKey} epoch=${epoch} message=${trigger.message_id} attempts=${recoveredLegacyAttempts}`,
+				"warn",
+			);
+		recoverLegacyFreshTurnAttemptTotal(this.#manager.database, this.originKey, trigger.message_id);
+		const pendingSubmissionRetry = this.#pendingSubmissionRetryTiming(trigger.message_id);
+		if (pendingSubmissionRetry !== undefined) {
+			const now = this.#manager.now();
+			if (pendingSubmissionRetry.deadlineAtMs !== undefined && now < pendingSubmissionRetry.deadlineAtMs) {
+				const nextAt = pendingSubmissionRetry.nextEligibleAtMs ?? now;
+				const delayMs = Math.max(0, Math.min(nextAt - now, pendingSubmissionRetry.deadlineAtMs - now));
+				if (delayMs > 0) {
+					this.#scheduleDispatchRetry(delayMs);
+					return;
+				}
+			}
+		}
 		const turnAttempt = freshTurnAttempt(this.#manager.database, this.originKey, epoch, trigger.message_id);
 		const providerRetryAttempt = providerTransportRetryAttempt(
 			this.#manager.database,
@@ -3589,6 +4830,19 @@ class OriginActor {
 		// Outside the bind retry: the stored binding's liveness probe throws only
 		// on lost broker authority, which fails closed as on the attach-failure probe.
 		const stored = await this.#reuseStoredBinding(epoch);
+		if (stored) {
+			try {
+				await this.#requireSessionPrincipal(stored);
+			} catch (error) {
+				if (error instanceof BrokerAuthorityError) throw error;
+				try {
+					await this.#noteBindFailure(trigger, epoch, error);
+				} finally {
+					this.#manager.releaseHostAdmission(this);
+				}
+				return;
+			}
+		}
 		try {
 			binding = stored ?? (await this.#bindSession(epoch));
 			this.#clearBindWedgeProbe();
@@ -3602,17 +4856,34 @@ class OriginActor {
 			}
 			return;
 		}
+		// A live host may already be running an autonomous run when recovery's
+		// global snapshot is still pending. Observe it before dispatch takes the
+		// origin's mailbox forward, or its end event would reach the current tail
+		// with no observer and the current-turn guard would hide the later probe.
+		// Dispatch is interactive work: keep this probe in the current scope
+		// (usually outside sweep) instead of queueing behind a sweep read slot.
+		if (
+			stored &&
+			this.#observerDiscoveryPending &&
+			!this.#current &&
+			(!this.#observer || this.#observer.discovery === true)
+		) {
+			const settled = await this.recoverObserver();
+			if (settled) this.clearObserverDiscoveryPending();
+		}
 		let bound: InboundMessageRow;
 		try {
-			bound = this.#manager.database.transaction((tx) =>
-				this.#manager.database.inbox.bindTurn(tx, {
+			bound = this.#manager.database.transaction((tx) => {
+				const row = this.#manager.database.inbox.bindTurn(tx, {
 					messageId: trigger.message_id,
 					originKey: this.originKey,
 					epoch,
 					opRef,
 					sessionId: binding.sessionId,
-				}),
-			);
+				});
+				this.#manager.database.core.metaSet(holdActivityProvenanceKey(opRef), "1");
+				return row;
+			});
 		} catch (error) {
 			this.#manager.releaseHostAdmission(this);
 			throw error;
@@ -3733,11 +5004,17 @@ class OriginActor {
 			agentErrorRetryScheduled: false,
 			...(dispatchedAtMs === undefined ? {} : { dispatchedAtMs }),
 		};
+		this.#fenceObserverDiscovery();
 		tail.beginTurn(opRef);
 		this.#current = current;
+		this.#turnSerial++;
 		this.#state = "turn-running";
 		this.#manager.releaseHostAdmission(this);
 		tail.setTurnRunning(true);
+		if (this.#submissionRetryExpired(trigger.message_id)) {
+			await this.#settleExpiredSubmissionRetry(current);
+			return;
+		}
 		// Session state, rather than a per-send selector, is authoritative for
 		// persona turns. Model selection happens BEFORE send; if it fails, no
 		// prompt can have landed, so holding the BOUND row as an ambiguous send
@@ -3846,7 +5123,7 @@ class OriginActor {
 			await tail.close();
 			const sessionGone = sdkStatusErrorCode(error) === "session_unavailable";
 			const { attempt, nextEpoch } = this.#manager.database.transaction((tx) => {
-				const attempt = retryInboundTurn(this.#manager.database, tx, opRef);
+				const attempt = retryInboundTurn(this.#manager.database, tx, opRef, { provenance: "other" });
 				const nextEpoch = sessionGone ? this.#manager.database.bindings.rotateEpoch(tx, this.originKey) : undefined;
 				return { attempt, nextEpoch };
 			});
@@ -3875,6 +5152,11 @@ class OriginActor {
 		const expectedRebuild =
 			base.contextLoss !== undefined && !lifecycle.sessionBootstrap && !!lifecycle.rebuildSessionBootstrap;
 		try {
+			const submissionDeadlineAtMs = submissionRetryDeadlineAt(
+				this.#manager.database,
+				this.originKey,
+				trigger.message_id,
+			);
 			const receipt = await this.#manager.port.send({
 				sessionId: binding.sessionId,
 				repo: this.#manager.repo,
@@ -3883,6 +5165,7 @@ class OriginActor {
 				opRef,
 				relay: tail,
 				busyStallMs: this.#manager.busyStallMs,
+				...(submissionDeadlineAtMs === undefined ? {} : { sendDeadlineAtMs: submissionDeadlineAtMs }),
 				...(systemPreamble ? { systemPreamble } : {}),
 				...(base.text !== preamble.text
 					? {
@@ -3897,7 +5180,7 @@ class OriginActor {
 					// The exact frame is already validated; persist intent and context before it can land.
 					if (
 						!this.#manager.database.transaction((tx) =>
-							this.#manager.database.inbox.markSendAttempted(tx, opRef, [...(lifecycle.contextMessageIds ?? [])]),
+							this.#manager.database.markSendAttempted(tx, opRef, [...(lifecycle.contextMessageIds ?? [])]),
 						)
 					)
 						throw new SendTurnNoLongerBoundError();
@@ -3954,7 +5237,9 @@ class OriginActor {
 						message: "request was not admitted because no model is selected",
 					},
 				);
-				const attempt = this.#manager.database.transaction((tx) => retryInboundTurn(this.#manager.database, tx, opRef));
+				const attempt = this.#manager.database.transaction((tx) =>
+					retryInboundTurn(this.#manager.database, tx, opRef, { provenance: "other" }),
+				);
 				this.#modelRefusalPaused = true;
 				this.#current = undefined;
 				this.#state = "idle";
@@ -4074,9 +5359,11 @@ class OriginActor {
 					repo: this.#manager.repo,
 					text: laneSteerText(held),
 					clientRef,
+					...(held.source === "lane_report" ? { beforeWrite: this.#steerBeforeWrite(held, opRef) } : {}),
 				});
 				await this.#finalizeSteerAcceptance(held, epoch, opRef, undefined);
 			} catch (error) {
+				if (error instanceof SteerEffectFencedError) continue;
 				if (isDefinitiveSteerRejection(error))
 					this.#manager.database.transaction((tx) =>
 						this.#manager.database.inbox.steerRefused(tx, held.message_id, opRef),
@@ -4191,7 +5478,36 @@ class OriginActor {
 				);
 				if (hold.reason !== this.#lastBindHoldReason) {
 					this.#lastBindHoldReason = hold.reason;
-					await this.#manager.emitBindHold({ originKey: this.originKey, trigger, ...hold, verdict });
+					// Render localized notice based on the broker hold reason
+					let messageId: string;
+					let vars: Record<string, string> = {};
+					if (hold.reason === "broker_wedged" && verdict?.state === "wedged") {
+						messageId = "turn.held.broker_wedged";
+						vars = {
+							since: new Date(verdict.heartbeatAt).toISOString(),
+							why:
+								verdict.reason === "pid_dead"
+									? `daemon pid ${verdict.pid} is dead`
+									: `daemon pid ${verdict.pid} stopped heartbeating`,
+							failures: `${this.#sameDetailBindFailures} consecutive bind failures: ${detail}`,
+							exitDetails: hold.brokerExitReason ? ` (broker exit: ${hold.brokerExitReason})` : "",
+						};
+					} else if (hold.reason === "broker_discovery_absent") {
+						messageId = "turn.held.broker_discovery_absent";
+						vars = {
+							failures: `${this.#sameDetailBindFailures} consecutive bind failures: ${detail}`,
+							exitDetails: hold.brokerExitReason ? ` (broker exit: ${hold.brokerExitReason})` : "",
+						};
+					} else {
+						messageId = "turn.held.sdk_unavailable";
+						vars = {
+							verdict: verdict ? "is live" : "liveness unknown",
+							failures: `${this.#sameDetailBindFailures} consecutive bind failures: ${detail}`,
+							exitDetails: hold.brokerExitReason ? ` (broker exit: ${hold.brokerExitReason})` : "",
+						};
+					}
+					const notice = this.#manager.renderLocalizedNotice(messageId, vars, trigger);
+					await this.#manager.emitBindHold({ originKey: this.originKey, trigger, ...hold, notice, verdict });
 				}
 			}
 		}
@@ -4341,7 +5657,7 @@ class OriginActor {
 		for (const held of this.#manager.database.inbox.steersHeld(current.turn.opRef))
 			if (!(await this.#steerRow(current, held))) return;
 		for (;;) {
-			const row = this.#manager.database.inbox.pendingOldest(this.originKey);
+			const row = this.#manager.database.inbox.pendingOldestSteerable(this.originKey);
 			if (!row) return;
 			if (!(await this.#steerRow(current, row))) return;
 		}
@@ -4352,6 +5668,19 @@ class OriginActor {
 	 * stop: the outcome is still unknown (row held, durably attributed to this
 	 * turn) or the session refused and is being recovered.
 	 */
+	#steerBeforeWrite(row: InboundMessageRow, opRef: string): () => void {
+		return () => {
+			const allowed = this.#manager.database.transaction((tx) =>
+				this.#manager.database.markSteerSendAttempted(tx, {
+					messageId: row.message_id,
+					originKey: this.originKey,
+					opRef,
+				}),
+			);
+			if (!allowed) throw new SteerEffectFencedError();
+		};
+	}
+
 	async #steerRow(current: BoundTurn, row: InboundMessageRow): Promise<boolean> {
 		// turn.steer is text-only; uncertain persisted image data stays queued as well.
 		if (hasPersistedImages(row.images_json)) return false;
@@ -4385,6 +5714,25 @@ class OriginActor {
 			return true;
 		}
 		{
+			try {
+				await this.#requireSessionPrincipal({
+					sessionId: current.sessionId,
+					originKey: this.originKey,
+					epoch: current.epoch,
+					repo: this.#manager.repo,
+				});
+			} catch (error) {
+				if (error instanceof BrokerAuthorityError) throw error;
+				const key = `${current.turn.opRef}:steer_principal`;
+				if (!this.#loggedRecoveryHolds.has(key)) {
+					this.#loggedRecoveryHolds.add(key);
+					this.#manager.log(
+						`steer_principal_hold origin=${this.originKey} session=${current.sessionId} opRef=${current.turn.opRef} detail=${safeDiagnostic(error)}`,
+						"warn",
+					);
+				}
+				return false;
+			}
 			assertControlAllowed("turn.steer", { operatorApproval: true });
 			const clientRef = steerClientRef(this.#manager.instanceId, this.originKey, current.epoch, row.message_id);
 			// Durable BEFORE the first attempt: from here the row belongs to this
@@ -4403,6 +5751,7 @@ class OriginActor {
 				repo: this.#manager.repo,
 				text: laneSteerText(row, current.lifecycle),
 				clientRef,
+				...(row.source === "lane_report" ? { beforeWrite: this.#steerBeforeWrite(row, current.turn.opRef) } : {}),
 				...(current.tail ? { relay: current.tail } : {}),
 			};
 			let outcome: "accepted" | "refused" | "ambiguous" = "accepted";
@@ -4425,6 +5774,13 @@ class OriginActor {
 					outcome = "accepted";
 					break;
 				} catch (error) {
+					if (error instanceof SteerEffectFencedError) {
+						this.#manager.log(
+							`steer_fenced origin=${this.originKey} message=${row.message_id} opRef=${current.turn.opRef} reason=pre_write_fence`,
+							"warn",
+						);
+						return false;
+					}
 					failure = error;
 					if (isDefinitiveSteerRejection(error)) {
 						outcome = "refused";
@@ -4466,7 +5822,24 @@ class OriginActor {
 	}
 
 	async #ensureSession(epoch: number): Promise<SessionBinding> {
-		return (await this.#reuseStoredBinding(epoch)) ?? (await this.#bindSession(epoch));
+		const stored = await this.#reuseStoredBinding(epoch);
+		if (stored) {
+			await this.#requireSessionPrincipal(stored);
+			return stored;
+		}
+		return await this.#bindSession(epoch);
+	}
+
+	/** A stored binding is dispatched only after its host carries the session principal credential. */
+	async #requireSessionPrincipal(binding: SessionBinding): Promise<void> {
+		const ensure = this.#manager.port.ensureSessionPrincipal;
+		if (!ensure) return;
+		await ensure.call(this.#manager.port, {
+			sessionId: binding.sessionId,
+			repo: this.#manager.repo,
+			originKey: this.originKey,
+			epoch: binding.epoch,
+		});
 	}
 
 	/** The stored binding when its session is live or was resumed; undefined when a bind must replace it. */
@@ -4541,13 +5914,333 @@ class OriginActor {
 		return binding;
 	}
 
-	async recoverObserver(): Promise<void> {
-		if (this.#observer || this.#current) return;
+	markObserverDiscoveryPending(): void {
+		const binding = this.observerDiscoveryBinding();
+		// A new discovery pass takes over; retirement waits for its snapshot again
+		// instead of demanding exact verification while the list is in flight.
+		this.#observerDiscoverySnapshotSkipped = false;
+		// A discovery unit that was deferred leaves the original observation start
+		// in place: a run may have completed against that earlier window.
+		if (
+			this.#observerDiscoveryPending &&
+			binding &&
+			this.#observerDiscoverySince !== undefined &&
+			this.#observerDiscoveryTurnSerial === this.#turnSerial
+		)
+			return;
+		this.#observerDiscoveryPending = true;
+		// Only an origin already idle with a stored binding can complete an
+		// autonomous run during the snapshot wait without a gateway turn owning it.
+		this.#observerDiscoverySince = binding ? this.#manager.now() : undefined;
+		this.#observerDiscoveryTurnSerial = this.#turnSerial;
+		this.#observerDiscoveryCompleted = undefined;
+		this.#observerDiscoveryActive = undefined;
+	}
+
+	clearObserverDiscoveryPending(): void {
+		this.#observerDiscoveryPending = false;
+		this.#observerDiscoverySnapshotSkipped = false;
+		this.#observerDiscoverySince = undefined;
+		this.#observerDiscoveryCompleted = undefined;
+		this.#observerDiscoveryActive = undefined;
+	}
+
+	recordObserverDiscoverySnapshot(
+		binding: { readonly sessionId: string; readonly epoch: number },
+		idleAt: number,
+	): void {
+		if (!this.#observerDiscoveryPending || this.#observerDiscoverySince === undefined) return;
+		if (this.#observerDiscoveryTurnSerial !== this.#turnSerial) return;
+		if (idleAt < this.#observerDiscoverySince) return;
+		this.#observerDiscoveryCompleted ??= {
+			sessionId: binding.sessionId,
+			epoch: binding.epoch,
+			generation: this.#manager.brokerGeneration,
+			idleAt,
+		};
+	}
+
+	observerDiscoveryBinding(): { sessionId: string; epoch: number } | undefined {
+		if (this.#current || this.#manager.database.inbox.nonterminalTurns(this.originKey).length > 0) return undefined;
+		const observer = this.#observer;
+		const discoveryOnly =
+			observer !== undefined && observer.discovery === true && !observer.active && observer.firstEndAt === undefined;
+		if (observer && !discoveryOnly) return undefined;
+		return this.observerDiscoveryIdentity();
+	}
+
+	/** The stored binding identity, independent of observer ownership. */
+	observerDiscoveryIdentity(): { sessionId: string; epoch: number } | undefined {
 		const binding = this.#manager.database.bindings.getSessionRecord(this.originKey);
-		if (!binding?.sessionId || !this.#manager.port.liveness) return;
+		return binding?.sessionId ? { sessionId: binding.sessionId, epoch: binding.epoch } : undefined;
+	}
+
+	/** Attach an inactive discovery observer before the global snapshot waits, so a run ending during it is observed. */
+	async armObserverDiscovery(): Promise<"attached" | "capacity" | "failed" | "skipped"> {
+		if (this.#current || this.#stopped || this.#observer) return "skipped";
+		const binding = this.observerDiscoveryBinding();
+		if (!binding) return "skipped";
+		this.#armObserver(binding.sessionId, binding.epoch, undefined, "discovery", false);
+		const observer = this.#observer as AgentRunObserver | undefined;
+		if (!observer || observer.sessionId !== binding.sessionId || observer.epoch !== binding.epoch) return "skipped";
+		observer.discovery = true;
+		try {
+			const tail = await this.#attachTail(binding.sessionId, binding.epoch, false, true, true);
+			if ((this.#observer as AgentRunObserver | undefined) === observer && !observer.tail) {
+				observer.tail = tail;
+				tail.setObserving(true);
+				return "attached";
+			}
+			await tail.close();
+			return "skipped";
+		} catch (error) {
+			this.#manager.log(
+				`agent_run_observer_lost origin=${this.originKey} session=${binding.sessionId} reason=discovery_attach detail=${safeDiagnostic(error)}`,
+				"warn",
+			);
+			return error instanceof TailCapacityError ? "capacity" : "failed";
+		}
+	}
+
+	async closePassiveDiscoveryObserver(reason: string): Promise<void> {
+		await this.#closeDiscoveryObserver(reason);
+	}
+
+	async #closeDiscoveryObserver(reason: string): Promise<void> {
+		const observer = this.#observer;
+		if (!observer?.discovery || observer.active || observer.firstEndAt !== undefined) return;
+		await this.#closeObserver(reason);
+	}
+
+	#observerDiscoveryCompletionFor(binding: {
+		readonly sessionId: string;
+		readonly epoch: number;
+	}): ObserverDiscoveryCompletion | undefined {
+		const evidence = this.#observerDiscoveryCompleted;
+		if (!evidence) return undefined;
+		if (
+			evidence.sessionId !== binding.sessionId ||
+			evidence.epoch !== binding.epoch ||
+			evidence.generation !== this.#manager.brokerGeneration ||
+			this.#observerDiscoveryTurnSerial !== this.#turnSerial
+		) {
+			this.#observerDiscoveryCompleted = undefined;
+			return undefined;
+		}
+		return evidence;
+	}
+
+	#recordObserverDiscoveryActive(sessionId: string, epoch: number, activeAt: number, hostIncarnation?: string): void {
+		if (!this.#observerDiscoveryPending || this.#observerDiscoveryTurnSerial !== this.#turnSerial) return;
+		const existing = this.#observerDiscoveryActive;
+		if (existing?.sessionId === sessionId && existing.epoch === epoch) {
+			if (
+				existing.generation === this.#manager.brokerGeneration &&
+				existing.turnSerial === this.#turnSerial &&
+				existing.hostIncarnation === hostIncarnation
+			) {
+				// A distinct observed start refreshes the completion fence even on the
+				// same host; active observation samples only move it forward.
+				this.#observerDiscoveryActive = {
+					...existing,
+					activeAt: Math.max(existing.activeAt, activeAt),
+				};
+				return;
+			}
+		}
+		this.#observerDiscoveryActive = {
+			sessionId,
+			epoch,
+			generation: this.#manager.brokerGeneration,
+			turnSerial: this.#turnSerial,
+			activeAt,
+			...(hostIncarnation === undefined ? {} : { hostIncarnation }),
+		};
+	}
+
+	#hasObserverDiscoveryActiveEvidence(
+		binding: { readonly sessionId: string; readonly epoch: number },
+		live: { readonly hostIncarnation?: string },
+	): boolean {
+		const evidence = this.#observerDiscoveryActive;
+		if (!evidence) return false;
+		if (
+			evidence.sessionId !== binding.sessionId ||
+			evidence.epoch !== binding.epoch ||
+			evidence.generation !== this.#manager.brokerGeneration ||
+			evidence.turnSerial !== this.#turnSerial
+		)
+			return false;
+		if (
+			evidence.hostIncarnation === undefined ||
+			live.hostIncarnation === undefined ||
+			evidence.hostIncarnation !== live.hostIncarnation
+		)
+			return false;
+		return true;
+	}
+
+	#completedWhileDiscovering(
+		binding: { readonly sessionId: string; readonly epoch: number },
+		activity: { readonly state: string; readonly at: number } | undefined,
+		discoverySince: number | undefined,
+		discoveryTurnSerial: number,
+		live: { readonly hostIncarnation?: string },
+	): boolean {
+		return (
+			activity?.state === "idle" &&
+			discoverySince !== undefined &&
+			discoveryTurnSerial === this.#turnSerial &&
+			activity.at >= discoverySince &&
+			// Completion must be strictly newer than the latest observed start or
+			// active checkpoint; an equal stamp cannot distinguish two runs.
+			activity.at > (this.#observerDiscoveryActive?.activeAt ?? activity.at) &&
+			this.#hasObserverDiscoveryActiveEvidence(binding, live)
+		);
+	}
+
+	async #persistObserverNoticeBeforeClose(observer: AgentRunObserver): Promise<boolean> {
+		if (observer.firstEndAt === undefined) return true;
+		if (observer.noticeTimer !== undefined) {
+			this.#manager.cancel(observer.noticeTimer);
+			observer.noticeTimer = undefined;
+		}
+		// Broker liveness=false or a disowned id is not process-exit proof: the
+		// orphaned host may still be running background jobs. Only positive OS
+		// process-exit evidence skips the job guard; otherwise retain the durable
+		// pending completion for guarded replay once the host is proven done.
+		if (!(await this.#hostProcessExited(observer.sessionId))) return false;
+		try {
+			await this.#noticeAgentRun(observer, true);
+		} catch (error) {
+			this.#manager.log(
+				`agent_run_notice_failed origin=${this.originKey} session=${observer.sessionId} detail=${safeDiagnostic(error)}`,
+				"warn",
+			);
+		}
+		return observer.firstEndAt === undefined;
+	}
+
+	/** Persist an autonomous completion observed without a live event stream, then close the observer. */
+	async #completeObserverDiscovery(binding: { readonly sessionId: string; readonly epoch: number }): Promise<boolean> {
+		this.#armObserver(binding.sessionId, binding.epoch, undefined, "recover", false);
+		const observer = this.#observer;
+		if (!observer) return true;
+		observer.discovery = false;
+		observer.active = true;
+		await this.#observerLifecycle("agent_end");
+		const persisted = await this.#persistObserverNoticeBeforeClose(observer);
+		await this.#closeObserver("host_terminated");
+		return persisted;
+	}
+
+	async recoverObserver(skipDiscovery = false): Promise<boolean> {
+		if (this.#current) return true;
+		const existing = this.#observer;
+		if (existing && !existing.discovery) return true;
+		const binding = this.#manager.database.bindings.getSessionRecord(this.originKey);
+		const owedKey = agentRunOwedKey(this.originKey);
+		const owed = this.#manager.database.core.metaGet(owedKey);
+		const owedOpRef = binding?.sessionId ? agentRunOwedOpRef(owed, binding.sessionId, binding.epoch) : undefined;
+		if (owed !== undefined && owedOpRef === undefined) this.#manager.database.core.metaDelete(owedKey);
+		// An unsettled yielded turn re-derives its yield when it recovers; observation starts once it settles.
+		const owedHere = owedOpRef !== undefined && !this.#owedTurnUnsettled(owedOpRef);
+		if (!binding?.sessionId) {
+			await this.#closeDiscoveryObserver("binding_changed");
+			return true;
+		}
+		if (existing && (existing.sessionId !== binding.sessionId || existing.epoch !== binding.epoch)) {
+			await this.#closeObserver("binding_changed");
+		}
+		const snapshotObservation = this.#observerDiscoveryCompletionFor(binding);
+		if (!this.#manager.port.liveness) {
+			await this.#closeDiscoveryObserver("discovery_pending");
+			return true;
+		}
+		// Snapshot membership is only a hint: an entry from before discovery
+		// started can skip exact reads only while a confirmed discovery tail is
+		// still attached, while a fresh idle stamp may be a run or same-session
+		// resume after that stamp and must be revalidated exactly.
+		if (
+			skipDiscovery &&
+			!snapshotObservation &&
+			!owedHere &&
+			this.observerDiscoveryBinding() &&
+			this.#observerDiscoveryTailAvailable(binding)
+		) {
+			this.#observerDiscoverySnapshotSkipped = true;
+			await this.#closeDiscoveryObserver("discovery_deferred");
+			return false;
+		}
+		const discoverySince = this.#observerDiscoverySince;
+		const discoveryTurnSerial = this.#observerDiscoveryTurnSerial;
 		try {
 			const live = await this.#manager.port.liveness({ sessionId: binding.sessionId, repo: this.#manager.repo });
-			if (live.live !== true || live.disowned) return;
+			const active = live.activity?.state !== undefined && live.activity.state !== "idle";
+			const confirmedHostExit = live.live === false && !live.disowned;
+			const confirmedLive = live.live === true && !live.disowned;
+			const completedWhileDiscovering =
+				(confirmedLive || confirmedHostExit) &&
+				this.#completedWhileDiscovering(binding, live.activity, discoverySince, discoveryTurnSerial, live);
+			if (confirmedHostExit) {
+				this.#reportOwedOnHostExit(binding.sessionId, "host_gone");
+				await this.#releaseConfirmedHostExit(binding.sessionId);
+			}
+			const observedDiscoveryEnd = existing?.discovery === true && existing.firstEndAt !== undefined;
+			if (!confirmedLive) {
+				if (observedDiscoveryEnd) {
+					const observer = this.#observer;
+					if (observer?.firstEndAt !== undefined) {
+						if (confirmedHostExit || live.disowned) {
+							observer.discovery = false;
+							const persisted = await this.#persistObserverNoticeBeforeClose(observer);
+							await this.#closeObserver("host_terminated");
+							if (persisted) this.#observerDiscoveryCompleted = undefined;
+							return persisted;
+						}
+						// Unknown liveness is not completion authority: keep the durable
+						// completion intent for retry or replay across restart.
+						await this.#closeObserver("discovery_pending");
+						return false;
+					}
+				}
+				if (completedWhileDiscovering) {
+					this.#observerDiscoveryCompleted = {
+						sessionId: binding.sessionId,
+						epoch: binding.epoch,
+						generation: this.#manager.brokerGeneration,
+						idleAt: live.activity!.at,
+					};
+					const persisted = await this.#completeObserverDiscovery(binding);
+					if (persisted) this.#observerDiscoveryCompleted = undefined;
+					return persisted;
+				}
+				if (confirmedHostExit && snapshotObservation) {
+					// A confirmed exit that omits exact activity cannot validate the
+					// retained snapshot proof. Consume it only with same-host run
+					// provenance; otherwise keep pending state for a later retry.
+					if (this.#hasObserverDiscoveryActiveEvidence(binding, live)) {
+						const persisted = await this.#completeObserverDiscovery(binding);
+						if (persisted) this.#observerDiscoveryCompleted = undefined;
+						return persisted;
+					}
+					await this.#closeDiscoveryObserver("discovery_pending");
+					return false;
+				}
+				// Unknown or non-exclusive liveness is not completion evidence and
+				// keeps discovery pending for retry; disowned or confirmed host exit
+				// leaves no host to discover.
+				await this.#closeDiscoveryObserver("discovery_settled");
+				return confirmedHostExit || live.disowned;
+			}
+			if (active) {
+				this.#recordObserverDiscoveryActive(
+					binding.sessionId,
+					binding.epoch,
+					live.activity?.at ?? this.#manager.now(),
+					live.hostIncarnation,
+				);
+			}
 			let jobs = false;
 			try {
 				jobs =
@@ -4556,20 +6249,74 @@ class OriginActor {
 			} catch {
 				jobs = true;
 			}
-			const active = live.activity?.state !== undefined && live.activity.state !== "idle";
-			if (!jobs && !active) return;
+			if (observedDiscoveryEnd) {
+				const observer = this.#observer;
+				if (observer?.firstEndAt !== undefined) {
+					observer.discovery = false;
+					return true;
+				}
+			}
+			if (!jobs && !active && !completedWhileDiscovering && !owedHere) {
+				const discoveryObserver = this.#observer;
+				if (
+					discoveryObserver?.discovery === true &&
+					(discoveryObserver.active === true ||
+						discoveryObserver.lost === true ||
+						discoveryObserver.tail === undefined ||
+						discoveryObserver.tail.connectionEpoch === undefined)
+				) {
+					// A newer observed run may still be active behind a stale idle
+					// checkpoint, or a lost/disconnected discovery tail may have missed
+					// its end. Neither is completion evidence: retain pending discovery
+					// until an actual end is observed (closing a stale passive handle so
+					// a later pass can rearm it).
+					await this.#closeDiscoveryObserver("discovery_pending");
+					return false;
+				}
+				await this.#closeDiscoveryObserver("discovery_settled");
+				return true;
+			}
+			// Promote the pre-armed discovery observer to exact recovery observation
+			// (or arm one if none survived); #armObserver reuses a matching observer.
 			this.#armObserver(binding.sessionId, binding.epoch, undefined, "recover");
-			if (active) this.#observer!.active = true;
+			const observer = this.#observer;
+			if (!observer) return true;
+			observer.discovery = false;
+			if (active || completedWhileDiscovering) observer.active = true;
+			if (completedWhileDiscovering) await this.#observerLifecycle("agent_end");
+			// Nothing was watching while the gateway was down.
+			if (owedHere) observer.lost = true;
 			await this.sweepObserver(this.#manager.now());
+			return true;
 		} catch (error) {
 			this.#manager.log(
 				`agent_run_observer_lost origin=${this.originKey} session=${binding.sessionId} reason=recover detail=${safeDiagnostic(error)}`,
 				"warn",
 			);
+			// An uninspectable host may become readable again; keep the observation
+			// window so a completion that lands meanwhile is not forgotten.
+			await this.#closeDiscoveryObserver("discovery_pending");
+			return false;
 		}
 	}
 
-	#armObserver(sessionId: string, epoch: number, tail: TailHandle | undefined, reason: string): void {
+	/** A gateway-owned turn owns lifecycle attribution; never reuse a discovery observation window. */
+	#fenceObserverDiscovery(): void {
+		const observer = this.#observer;
+		if (observer?.discovery === true) observer.discovery = false;
+	}
+
+	/** The run end belongs to an independent discovery window, not a gateway-owned turn. */
+	#hasIndependentDiscoveryProvenance(observer: AgentRunObserver): boolean {
+		if (observer.discovery !== true) return false;
+		if (!this.#observerDiscoveryPending || this.#observerDiscoverySince === undefined) return false;
+		if (this.#current !== undefined) return false;
+		if (this.#observerDiscoveryTurnSerial !== this.#turnSerial) return false;
+		const binding = this.observerDiscoveryIdentity();
+		return binding?.sessionId === observer.sessionId && binding.epoch === observer.epoch;
+	}
+
+	#armObserver(sessionId: string, epoch: number, tail: TailHandle | undefined, reason: string, touchHost = true): void {
 		const now = this.#manager.now();
 		if (this.#observer?.sessionId === sessionId && this.#observer.epoch === epoch) {
 			this.#observer.settledAt = now;
@@ -4585,7 +6332,7 @@ class OriginActor {
 				until: now + AGENT_RUN_GRACE_MS,
 			};
 		this.#observer.tail?.setObserving(true);
-		this.#touchHost(sessionId);
+		if (touchHost) this.#touchHost(sessionId);
 		this.#manager.log(`agent_run_observer_open origin=${this.originKey} session=${sessionId} reason=${reason}`);
 	}
 
@@ -4612,26 +6359,67 @@ class OriginActor {
 		if (closed) observer.tail = undefined;
 	}
 
-	#observerLifecycle(kind: "agent_start" | "agent_end" | "agent_failed", correlated = false): void {
+	#recordPendingAutonomousCompletion(observer: AgentRunObserver): void {
+		if (observer.firstEndAt === undefined || observer.batchId === undefined) return;
+		this.#manager.database.core.metaSet(
+			pendingAutonomousCompletionKey(this.originKey),
+			pendingAutonomousCompletionValue({
+				sessionId: observer.sessionId,
+				epoch: observer.epoch,
+				batchId: observer.batchId,
+				observedAt: observer.firstEndAt,
+			}),
+		);
+	}
+
+	async #observerLifecycle(
+		kind: "agent_start" | "agent_end" | "agent_failed",
+		correlated = false,
+		inferred = false,
+	): Promise<void> {
 		const observer = this.#observer;
 		if (!observer) return;
 		if (kind === "agent_start") {
 			if (!correlated) {
 				observer.active = true;
 				observer.tail?.setObserving(true);
+				const activeAt = this.#manager.now();
+				let hostIncarnation: string | undefined;
+				if (this.#observerDiscoveryPending && this.#observerDiscoveryTurnSerial === this.#turnSerial) {
+					try {
+						const live = await this.#manager.port.liveness?.({
+							sessionId: observer.sessionId,
+							repo: this.#manager.repo,
+						});
+						if (live?.live === true && !live.disowned) hostIncarnation = live.hostIncarnation;
+					} catch {
+						/* Unknown host provenance fails closed for discovery completion. */
+					}
+					if (this.#observer !== observer) return;
+				}
+				this.#recordObserverDiscoveryActive(observer.sessionId, observer.epoch, activeAt, hostIncarnation);
+				this.#manager.log(`agent_run_autonomous_start origin=${this.originKey} session=${observer.sessionId}`);
 			}
 			return;
 		}
 		if (!observer.active) {
-			if (!correlated)
-				this.#manager.log(`agent_run_unattributed_end origin=${this.originKey} session=${observer.sessionId}`);
-			return;
+			// An uncorrelated end on an untouched discovery observer is an
+			// independently observed lifecycle end even when its start predates
+			// observation. A gateway-owned turn fences that attribution.
+			if (!correlated && this.#hasIndependentDiscoveryProvenance(observer)) observer.active = true;
+			else {
+				if (!correlated)
+					this.#manager.log(`agent_run_unattributed_end origin=${this.originKey} session=${observer.sessionId}`);
+				return;
+			}
 		}
 		observer.active = false;
 		observer.lost = false;
+		observer.inferredEnd = inferred;
 		observer.tail?.setObserving(true);
 		observer.firstEndAt ??= this.#manager.now();
 		observer.batchId ??= randomUUID();
+		this.#recordPendingAutonomousCompletion(observer);
 		this.#manager.log(`agent_run_autonomous_end origin=${this.originKey} session=${observer.sessionId}`);
 		if (observer.noticeTimer !== undefined) this.#manager.cancel(observer.noticeTimer);
 		observer.noticeTimer = this.#manager.schedule(() => {
@@ -4647,7 +6435,127 @@ class OriginActor {
 		}, AGENT_RUN_NOTICE_DELAY_MS);
 	}
 
-	async #noticeAgentRun(observer: AgentRunObserver): Promise<void> {
+	/**
+	 * A host with positive process-exit evidence no longer owns a live-host slot,
+	 * whatever notice uncertainty remains. Broker liveness=false alone only means
+	 * the broker no longer serves the id; its process may still be running.
+	 */
+	async #releaseConfirmedHostExit(sessionId: string): Promise<void> {
+		if (this.#hostSessionId !== sessionId) return;
+		if (!(await this.#hostProcessExited(sessionId))) return;
+		if (this.#hostSessionId !== sessionId) return;
+		const wasLive = this.hostLive;
+		this.#hostSessionId = undefined;
+		if (wasLive && !this.hostLive) this.#manager.hostFreed();
+	}
+
+	/** True only on the port's positive process-exit evidence for a session host. */
+	async #hostProcessExited(sessionId: string): Promise<boolean> {
+		const port = this.#manager.port;
+		if (port.hostExited === undefined) return false;
+		try {
+			return (await port.hostExited({ sessionId, repo: this.#manager.repo })) === true;
+		} catch (error) {
+			if (error instanceof BrokerAuthorityError) throw error;
+			return false;
+		}
+	}
+
+	/** Defer exact discovery only while a confirmed tail for this binding remains attached. */
+	#observerDiscoveryTailAvailable(binding: { readonly sessionId: string; readonly epoch: number }): boolean {
+		const observer = this.#observer;
+		if (!observer || observer.discovery !== true || observer.active || observer.firstEndAt !== undefined) return false;
+		if (observer.sessionId !== binding.sessionId || observer.epoch !== binding.epoch) return false;
+		if (observer.generation !== this.#manager.brokerGeneration) return false;
+		if (observer.lost) return false;
+		const tail = observer.tail;
+		return (
+			tail !== undefined &&
+			tail.sessionId === binding.sessionId &&
+			tail.brokerGeneration === this.#manager.brokerGeneration &&
+			tail.connectionEpoch !== undefined
+		);
+	}
+
+	/**
+	 * The bound host exited while a settled yield still owed its continuation's
+	 * report: on its own (`host_gone`) or ended by the gateway (`gateway_exit`).
+	 * The continuation may have written its answer before the exit, and the
+	 * session resumes from that history, so report now. That consumes the debt
+	 * durably, and it no longer pins the dead host (#993). A spontaneous-looking
+	 * exit of a host the gateway is stopping is reported by that stop's
+	 * confirmation instead.
+	 */
+	#reportOwedOnHostExit(sessionId: string, reason: "host_gone" | "gateway_exit"): void {
+		if (reason === "host_gone" && this.#hostStopping(sessionId)) return;
+		const binding = this.#manager.database.bindings.getSessionRecord(this.originKey);
+		if (binding?.sessionId !== sessionId) return;
+		const opRef = agentRunOwedOpRef(
+			this.#manager.database.core.metaGet(agentRunOwedKey(this.originKey)),
+			sessionId,
+			binding.epoch,
+		);
+		if (opRef === undefined || this.#owedTurnUnsettled(opRef)) return;
+		if (!this.#manager.database.bindings.getOriginByKey(this.originKey)) {
+			// Nowhere to report to: the debt can never be paid, so it must not pin the host.
+			this.#manager.database.core.metaDelete(agentRunOwedKey(this.originKey));
+			this.#manager.log(
+				`agent_run_owed_dropped origin=${this.originKey} session=${sessionId} reason=${reason} detail=no_bound_origin`,
+				"warn",
+			);
+			return;
+		}
+		this.#enqueueAgentRunReport(sessionId, randomUUID(), true, reason);
+	}
+
+	/** A settled yield of this observer's session still owes its continuation report (#993). */
+	#owesReport(observer: AgentRunObserver): boolean {
+		const opRef = agentRunOwedOpRef(
+			this.#manager.database.core.metaGet(agentRunOwedKey(this.originKey)),
+			observer.sessionId,
+			observer.epoch,
+		);
+		return opRef !== undefined && !this.#owedTurnUnsettled(opRef);
+	}
+
+	/** The host reports itself idle with no running jobs; unknown evidence is not done. */
+	async #hostAffirmativelyDone(sessionId: string): Promise<boolean> {
+		try {
+			const [live, jobs] = await Promise.all([
+				this.#manager.port.liveness?.({ sessionId, repo: this.#manager.repo }),
+				this.#manager.port.runningJobs?.({ sessionId, repo: this.#manager.repo }),
+			]);
+			return live?.activity?.state === "idle" && jobs !== undefined && jobs.length === 0;
+		} catch {
+			return false;
+		}
+	}
+
+	/**
+	 * Affirmative foreground-idle evidence: the host reports idle, or its process
+	 * exit is proven. Broker liveness=false or a disowned id does not prove the
+	 * host process exited, so it is not host_gone evidence.
+	 */
+	async #foregroundActivity(sessionId: string): Promise<"idle" | "host_gone" | "active" | "unknown"> {
+		if (!this.#manager.port.liveness) return "unknown";
+		try {
+			const live = await this.#manager.port.liveness({ sessionId, repo: this.#manager.repo });
+			if (live.live === false || live.disowned)
+				return (await this.#hostProcessExited(sessionId)) ? "host_gone" : "unknown";
+			if (live.activity?.state === "idle") return "idle";
+			return live.activity?.state === undefined ? "unknown" : "active";
+		} catch {
+			return "unknown";
+		}
+	}
+
+	/** The yielded turn still has a trigger to settle; a pruned row settled long ago (#993). */
+	#owedTurnUnsettled(opRef: string): boolean {
+		const row = this.#manager.database.inbox.turnRow(opRef);
+		return row !== undefined && row.turn_state !== "done";
+	}
+
+	async #noticeAgentRun(observer: AgentRunObserver, skipJobs = false): Promise<void> {
 		if (this.#hostStopping(observer.sessionId)) {
 			await this.#closeObserver("host_terminated");
 			return;
@@ -4658,37 +6566,170 @@ class OriginActor {
 			await this.#closeObserver("binding_changed");
 			return;
 		}
-		try {
-			const jobs = await this.#manager.port.runningJobs?.({ sessionId: observer.sessionId, repo: this.#manager.repo });
-			if (jobs?.length) {
+		if (!skipJobs) {
+			try {
+				const jobs = await this.#manager.port.runningJobs?.({
+					sessionId: observer.sessionId,
+					repo: this.#manager.repo,
+				});
+				if (jobs?.length) {
+					this.#manager.log(
+						`agent_run_notice_deferred origin=${this.originKey} session=${observer.sessionId} jobs=${jobs.length}`,
+					);
+					return;
+				}
+			} catch {
+				/* An unavailable job report must not indefinitely suppress the notice. */
+			}
+		}
+		if (
+			!skipJobs &&
+			(observer.inferredEnd || observer.lost || !observer.tail) &&
+			this.#owesReport(observer) &&
+			!(await this.#hostAffirmativelyDone(observer.sessionId))
+		) {
+			// The end was inferred, or the relay has dropped since: a continuation of
+			// the owed yield may have started unseen. Keep the debt and the gap, and
+			// let a later sweep infer the end again (#993).
+			this.#manager.log(
+				`agent_run_notice_deferred origin=${this.originKey} session=${observer.sessionId} reason=end_unconfirmed`,
+			);
+			observer.inferredEnd = false;
+			observer.firstEndAt = undefined;
+			observer.batchId = undefined;
+			observer.lost = true;
+			return;
+		}
+		const owedKey = agentRunOwedKey(this.originKey);
+		const owedOpRef = agentRunOwedOpRef(
+			this.#manager.database.core.metaGet(owedKey),
+			observer.sessionId,
+			observer.epoch,
+		);
+		if (owedOpRef !== undefined && this.#owedTurnUnsettled(owedOpRef)) {
+			// The yielded turn has not settled (its settlement failed and will be
+			// retried): report once it has, so the report consumes its debt (#993).
+			this.#manager.log(
+				`agent_run_notice_deferred origin=${this.originKey} session=${observer.sessionId} reason=yield_unsettled`,
+			);
+			return;
+		}
+		this.#enqueueAgentRunReport(observer.sessionId, observer.batchId!, owedOpRef !== undefined, "agent_end");
+		observer.firstEndAt = undefined;
+		observer.batchId = undefined;
+	}
+
+	/** Replay an observed autonomous end that was durably recorded before a restart. */
+	async #replayPendingAutonomousCompletion(): Promise<void> {
+		const key = pendingAutonomousCompletionKey(this.originKey);
+		const raw = this.#manager.database.core.metaGet(key);
+		if (raw === undefined) return;
+		const pending = parsePendingAutonomousCompletion(raw);
+		if (!pending) {
+			this.#manager.database.core.metaDelete(key);
+			return;
+		}
+		const binding = this.#manager.database.bindings.getSessionRecord(this.originKey);
+		if (
+			!binding?.sessionId ||
+			binding.sessionId !== pending.sessionId ||
+			binding.epoch !== pending.epoch ||
+			!this.#manager.database.bindings.getOriginByKey(this.originKey)
+		) {
+			this.#manager.database.core.metaDelete(key);
+			return;
+		}
+		// A live observer owns its delayed notice; replay only an orphaned completion
+		// (for example one recorded before a restart).
+		const observer = this.#observer;
+		if (
+			observer?.sessionId === pending.sessionId &&
+			observer.epoch === pending.epoch &&
+			observer.batchId === pending.batchId
+		)
+			return;
+		const owedKey = agentRunOwedKey(this.originKey);
+		const owedOpRef = agentRunOwedOpRef(this.#manager.database.core.metaGet(owedKey), pending.sessionId, pending.epoch);
+		if (owedOpRef !== undefined && this.#owedTurnUnsettled(owedOpRef)) return;
+		// A newer foreground run may be active across the restart; only replay on
+		// affirmative foreground-idle evidence, retaining the marker otherwise.
+		const foreground = this.#current ? "active" : await this.#foregroundActivity(pending.sessionId);
+		if (foreground !== "idle" && foreground !== "host_gone") {
+			this.#manager.log(
+				`agent_run_notice_deferred origin=${this.originKey} session=${pending.sessionId} reason=foreground_${foreground}`,
+			);
+			return;
+		}
+		// A dead host took its background jobs with it; a live idle host still needs
+		// an affirmative empty job list. Failed or malformed evidence is unknown, not
+		// empty: keep the completion marker for a later recovery.
+		if (foreground === "idle") {
+			let jobs: unknown;
+			if (this.#manager.port.runningJobs) {
+				try {
+					jobs = await this.#manager.port.runningJobs({ sessionId: pending.sessionId, repo: this.#manager.repo });
+				} catch (error) {
+					this.#manager.log(
+						`agent_run_notice_deferred origin=${this.originKey} session=${pending.sessionId} reason=jobs_unknown detail=${safeDiagnostic(error)}`,
+					);
+					return;
+				}
+			}
+			if (!Array.isArray(jobs)) {
 				this.#manager.log(
-					`agent_run_notice_deferred origin=${this.originKey} session=${observer.sessionId} jobs=${jobs.length}`,
+					`agent_run_notice_deferred origin=${this.originKey} session=${pending.sessionId} reason=jobs_unknown`,
 				);
 				return;
 			}
-		} catch {
-			/* An unavailable job report must not indefinitely suppress the notice. */
+			if (jobs.length > 0) {
+				this.#manager.log(
+					`agent_run_notice_deferred origin=${this.originKey} session=${pending.sessionId} jobs=${jobs.length}`,
+				);
+				return;
+			}
 		}
+		try {
+			this.#enqueueAgentRunReport(pending.sessionId, pending.batchId, owedOpRef !== undefined, "agent_end");
+		} catch (error) {
+			this.#manager.log(
+				`agent_run_notice_failed origin=${this.originKey} session=${pending.sessionId} detail=${safeDiagnostic(error)}`,
+				"warn",
+			);
+		}
+	}
+
+	/** Queue the agent-run report, consuming owed debt in the same transaction. */
+	#enqueueAgentRunReport(sessionId: string, batchId: string, owed: boolean, reason: string): void {
+		const owedKey = agentRunOwedKey(this.originKey);
 		const origin = this.#manager.database.bindings.getOriginByKey(this.originKey);
 		if (!origin) throw new Error("agent run notice has no bound origin");
-		const messageId = `agent-run/${observer.sessionId}/${observer.batchId}`;
+		const messageId = `agent-run/${sessionId}/${batchId}`;
+		const localizedNotice = this.#manager.localizationResolver.render(
+			"notice.agent_run",
+			undefined,
+			this.#manager.database.inbox.latestHumanBody(this.originKey),
+		);
+		const pendingKey = pendingAutonomousCompletionKey(this.originKey);
 		const coalesced = this.#manager.database.transaction((tx) => {
+			if (owed) this.#manager.database.core.metaDelete(owedKey);
+			const pending = parsePendingAutonomousCompletion(this.#manager.database.core.metaGet(pendingKey));
+			if (pending?.sessionId === sessionId && pending.batchId === batchId)
+				this.#manager.database.core.metaDelete(pendingKey);
 			if (this.#manager.database.inbox.hasPendingAgentRunNotice(this.originKey)) return true;
+			if (this.#manager.database.inbox.messageExists(messageId)) return true;
 			const enqueued = this.#manager.database.inbox.enqueue(tx, {
 				messageId,
 				originKey: this.originKey,
 				originRefJson: JSON.stringify(origin),
-				body: AGENT_RUN_NOTICE,
+				body: localizedNotice,
 				source: "lane_report",
 				receivedAt: new Date(this.#manager.now()).toISOString(),
 			});
 			if (!enqueued) throw new Error("agent run notice was not enqueued");
 			return false;
 		});
-		observer.firstEndAt = undefined;
-		observer.batchId = undefined;
 		this.#manager.log(
-			`agent_run_notice_${coalesced ? "coalesced" : "enqueued"} origin=${this.originKey} session=${observer.sessionId}${coalesced ? "" : ` messageId=${messageId}`}`,
+			`agent_run_notice_${coalesced ? "coalesced" : "enqueued"} origin=${this.originKey} session=${sessionId}${coalesced ? "" : ` messageId=${messageId}`}${reason === "agent_end" ? "" : ` reason=${reason}`}`,
 		);
 		// Queue admission after this mailbox transition, like work-lane reports.
 		void this.#manager.notifyInbound(this.originKey).catch(() => {});
@@ -4697,6 +6738,9 @@ class OriginActor {
 	async sweepObserver(now: number): Promise<void> {
 		const observer = this.#observer;
 		if (!observer) return;
+		// A discovery-only observer is passive until exact discovery resolves it;
+		// polling it here would replace the snapshot optimization with cold reads.
+		if (observer.discovery && !observer.active && observer.firstEndAt === undefined) return;
 		if (this.#hostStopping(observer.sessionId)) {
 			await this.#closeObserver("host_terminated");
 			return;
@@ -4722,10 +6766,20 @@ class OriginActor {
 		try {
 			const live = await this.#manager.port.liveness?.({ sessionId: observer.sessionId, repo: this.#manager.repo });
 			if (live?.live === false || live?.disowned) {
+				if (live.live === false) this.#reportOwedOnHostExit(observer.sessionId, "host_gone");
+				if (observer.firstEndAt !== undefined) await this.#persistObserverNoticeBeforeClose(observer);
 				await this.#closeObserver("host_terminated");
 				return;
 			}
 			active = live?.activity?.state !== "idle";
+			if (active && live?.live === true && !live.disowned) {
+				this.#recordObserverDiscoveryActive(
+					observer.sessionId,
+					observer.epoch,
+					live.activity?.at ?? now,
+					live.hostIncarnation,
+				);
+			}
 			if ((!observer.tail || observer.lost) && active && live?.activity && !this.#current) {
 				// A start can fall in the disconnect gap. A working host with no
 				// gateway owner is sufficient to infer autonomous work in progress.
@@ -4733,7 +6787,24 @@ class OriginActor {
 				observer.tail?.setObserving(true);
 			}
 			if ((!observer.tail || observer.lost) && observer.active && !active && !this.#current)
-				this.#observerLifecycle("agent_end");
+				await this.#observerLifecycle("agent_end", false, true);
+			if (
+				(!observer.tail || observer.lost) &&
+				observer.firstEndAt === undefined &&
+				!observer.active &&
+				!running &&
+				live?.activity?.state === "idle" &&
+				!this.#current &&
+				this.#owesReport(observer)
+			) {
+				// A yielded turn's continuation may have run while nothing was watching
+				// (downtime or a relay gap): the host is affirmatively idle with no jobs
+				// left, so infer its end. Unknown activity is not idle. The inferred end
+				// goes through the notice delay, so a continuation that is only about to
+				// start supersedes it with its own lifecycle (#993).
+				observer.active = true;
+				await this.#observerLifecycle("agent_end", false, true);
+			}
 		} catch {
 			/* Liveness unavailable: retain observation until the hard cap. */
 		}
@@ -4777,9 +6848,16 @@ class OriginActor {
 		);
 	}
 
-	async #attachTail(sessionId: string, epoch: number, retired: boolean, observing = false): Promise<TailHandle> {
+	async #attachTail(
+		sessionId: string,
+		epoch: number,
+		retired: boolean,
+		observing = false,
+		passive = false,
+	): Promise<TailHandle> {
 		if (this.#observer && (this.#observer.sessionId !== sessionId || this.#observer.epoch !== epoch))
 			await this.#closeObserver("binding_changed");
+		if (!retired && !observing) this.#fenceObserverDiscovery();
 		// Reuse without awaiting another slot inside the origin mailbox.
 		// Transport callbacks carry the turn identity captured at receipt.
 		if (!retired && !observing && this.#observer?.tail) return this.#observer.tail;
@@ -4795,7 +6873,7 @@ class OriginActor {
 			brokerGeneration: generation,
 			repo: this.#manager.repo,
 			originKey: this.originKey,
-			priority: retired || observing ? "retired" : "current",
+			priority: passive ? "passive" : retired || observing ? "retired" : "current",
 			onObserverLifecycle: retired
 				? undefined
 				: async (kind, correlated) => {
@@ -4811,8 +6889,25 @@ class OriginActor {
 									this.#observer.epoch === epoch &&
 									this.#observer.generation === generation)
 							)
-								this.#observerLifecycle(kind, correlated);
-							else
+								await this.#observerLifecycle(kind, correlated);
+							else if (
+								!observer &&
+								!correlated &&
+								owns(this.#current) &&
+								!this.#current.detached &&
+								this.#current.sessionId === sessionId &&
+								this.#current.epoch === epoch &&
+								this.#current.brokerGeneration === generation
+							) {
+								// An agent-owned run can start right after the current run yields,
+								// before the owned terminal frame settles the turn and arms the
+								// observer. Keep its lifecycle for that observer instead of
+								// dropping the continuation's report (#993).
+								this.#current.earlyAgentRunLifecycle = [...(this.#current.earlyAgentRunLifecycle ?? []), kind];
+								this.#manager.log(
+									`agent_run_lifecycle_buffered origin=${this.originKey} session=${sessionId} kind=${kind}`,
+								);
+							} else
 								this.#manager.log(
 									`agent_run_observer_lost origin=${this.originKey} session=${sessionId} reason=lifecycle_discarded kind=${kind}`,
 									"warn",
@@ -4956,6 +7051,17 @@ class OriginActor {
 			);
 			return undefined;
 		}
+	}
+
+	/**
+	 * A platform message started this turn or was confirmed steered into it. Only
+	 * then can a lost reply be answered by sending the request again; a steer still
+	 * awaiting its outcome may yet become fresh input of its own.
+	 */
+	#humanRequestInTurn(opRef: string): boolean {
+		return this.#manager.database.inbox
+			.turnRows(opRef)
+			.some((row) => row.source === "platform" && (row.turn_role === "trigger" || row.turn_state === "done"));
 	}
 
 	/** True while `bound` is still this actor's current or retired turn and the actor runs. */
@@ -5106,6 +7212,7 @@ class OriginActor {
 		}
 		// Persist before observer, tail, status or lifecycle cleanup can yield.
 		if (!persistStalledExit(this.#manager.database, bound.stallExitOwner ?? exitOwner, result.outcome)) return false;
+		this.#reportOwedOnHostExit(bound.sessionId, "gateway_exit");
 		const firstHostTermination = !bound.stallHostTerminated;
 		bound.stallHostTerminated = true;
 		if (this.#observer?.sessionId === bound.sessionId) await this.#closeObserver("host_terminated");
@@ -5258,6 +7365,8 @@ class OriginActor {
 			if (!bound.stallHostTerminated && !bound.stallHostTerminating && (!frame.idle || ownedTerminalFrame(frame)))
 				this.#clearStallReconciliation(bound);
 			if (frame.assistantText && !frame.steerEcho) bound.lastAssistantText = frame.assistantText;
+			if (frame.rawKind === "tool_execution_end") bound.endedAtToolBoundary = true;
+			else if (frame.rawKind === "message_end" && frame.payload.role === "assistant") bound.endedAtToolBoundary = false;
 			if (frame.rawKind === "tool_execution_start" || frame.payload.toolCallStarted === true)
 				bound.hadToolActivity = true;
 			if (frame.rawKind === "tool_execution_start")
@@ -5302,8 +7411,32 @@ class OriginActor {
 		// only wakes a status reconcile. Treating it as tail evidence settled the turn
 		// with its last mid-work line as the answer (#228).
 		const ownedTerminal = ownedTerminalFrame(frame);
-		if (ownedTerminal && !bound.tailEvidenceUnavailable) bound.tailTerminalObserved = true;
+		if (ownedTerminal && !bound.tailEvidenceUnavailable) {
+			bound.tailTerminalObserved = true;
+			if (frame.rawKind === "agent_end" && bound.endedAtToolBoundary === true) this.#recordToolBoundaryEnd(bound);
+		}
 		if (ownedTerminal || frame.idle) await this.#reconcileBound(bound);
+	}
+
+	/**
+	 * The run ended on a tool result with no reply after it: a likely yield to
+	 * background work (#993). Persist that provenance before settlement can
+	 * await, so a gateway that stops first still recognises the yield on
+	 * recovery; settlement re-checks the receipt, and completing the trigger
+	 * clears it.
+	 */
+	#recordToolBoundaryEnd(bound: BoundTurn): void {
+		if (bound.retired || this.#current !== bound) return;
+		this.#manager.database.core.metaSet(toolBoundaryEndKey(bound.turn.opRef), "1");
+	}
+
+	/** A durable marker records that this operation yielded, or likely did (#993). */
+	#yieldRecorded(sessionId: string, epoch: number, opRef: string): boolean {
+		const core = this.#manager.database.core;
+		return (
+			agentRunOwedOpRef(core.metaGet(agentRunOwedKey(this.originKey)), sessionId, epoch) === opRef ||
+			core.metaGet(toolBoundaryEndKey(opRef)) !== undefined
+		);
 	}
 
 	async #onStall(
@@ -5464,6 +7597,13 @@ class OriginActor {
 			await this.#settleLocalPreflightRejection(bound, localRejection);
 			return;
 		}
+		if (
+			!this.#manager.database.inbox.sendAttempted(bound.turn.opRef) &&
+			this.#submissionRetryExpired(bound.turn.triggerMessageId)
+		) {
+			await this.#settleExpiredSubmissionRetry(bound);
+			return;
+		}
 		bound.stallHostTerminated = confirmedStalledExit(this.#manager.database, {
 			opRef: bound.turn.opRef,
 			originKey: this.originKey,
@@ -5477,6 +7617,7 @@ class OriginActor {
 		let report: StatusReport;
 		try {
 			report = knownReport ?? (await this.#statusOf(bound));
+			this.#recordActivity(bound, report);
 		} catch (error) {
 			if (this.#stopped || this.#manager.stopped) return;
 			// Endpoint/registry loss cannot prove producer exit. Only the separately
@@ -5599,6 +7740,8 @@ class OriginActor {
 		}
 		let failedTurnEvidence: FailedTurnEvidence | undefined;
 		let failedTurnEvidenceChecked = false;
+		let lateWatch: TerminalTextLateWatch | undefined;
+		let yieldedToBackground = false;
 		try {
 			if (report.status.status === "terminal_ok" && bound.bootstrapBaseline) {
 				this.#manager.database.core.metaSet(bound.bootstrapBaseline.key, bound.bootstrapBaseline.value);
@@ -5635,6 +7778,8 @@ class OriginActor {
 							...this.#liveRelay(bound),
 						});
 						if (!isCurrent()) return;
+						bound.terminalTextPending =
+							output.status === "absent" || (output.status === "unavailable" && output.definitiveLoss !== true);
 						if (output.status === "proven") text = output.text;
 						else
 							this.#manager.log(
@@ -5643,6 +7788,8 @@ class OriginActor {
 							);
 					} catch (error) {
 						if (!isCurrent()) return;
+						// A failed read proves nothing about the result: it may still arrive.
+						bound.terminalTextPending = true;
 						this.#manager.log(
 							`terminal_text_unavailable origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} reason=original_result_read_failed detail=${safeDiagnostic(error)}`,
 							"error",
@@ -5661,7 +7808,34 @@ class OriginActor {
 					// the durable stop answer unless stronger terminal evidence replaced it.
 					if (confirmedStalledExit(this.#manager.database, owner)) text = stalledAnswer(this.#manager.database, owner);
 				}
-				if (text === undefined) {
+				const toolBoundaryEnd = bound.tailTerminalObserved && bound.endedAtToolBoundary === true;
+				const yieldRecorded = this.#yieldRecorded(bound.sessionId, bound.epoch, bound.turn.opRef);
+				if (
+					report.status.receiptState === "missing" &&
+					report.status.outcome?.reason === "end_turn" &&
+					(toolBoundaryEnd || yieldRecorded) &&
+					!bound.retired &&
+					this.#current === bound
+				) {
+					// The owned relay saw the run end, uncancelled, on a tool result with no
+					// reply after it: the run yielded to background work, so no receipt will
+					// ever arrive. Probing for one and then asking the user to resend would
+					// invite a duplicate of work that is still running (#993). Progress text
+					// the run wrote before its tools is still its reply; otherwise it posts
+					// nothing. The observer armed at settlement owns the continuation's
+					// report. The tool-boundary end is durable before settlement can await,
+					// and the owed marker before any settlement effect, so a restart that
+					// lost the relay evidence still recognises this yield.
+					this.#manager.log(
+						`terminal_text_yielded origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} reason=${toolBoundaryEnd ? "tool_boundary" : "recorded"} text=${text === undefined ? "none" : "interim"}`,
+					);
+					this.#manager.database.core.metaSet(
+						agentRunOwedKey(this.originKey),
+						agentRunOwedValue(bound.sessionId, bound.epoch, bound.turn.opRef),
+					);
+					yieldedToBackground = true;
+					text ??= YIELDED_TURN_TEXT;
+				} else if (text === undefined) {
 					const now = this.#manager.now();
 					// The window is a limit on how long the turn may hold, not on how long
 					// this process may live: recover the first miss from durable state so a
@@ -5687,18 +7861,47 @@ class OriginActor {
 						this.#scheduleStatusRecheck(bound);
 						return;
 					}
-					this.#manager.log(
-						`terminal_text_unrecoverable origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} misses=${bound.terminalTextMisses} heldMs=${now - bound.terminalTextFirstMissAtMs}`,
-						"warn",
-					);
-					// The operation completed, so silence is not a valid answer: settle its
-					// trigger with one notice instead of holding the turn forever.
-					text = TERMINAL_TEXT_UNRECOVERABLE_NOTICE;
+					if (
+						bound.terminalTextPending === true &&
+						notBeforeMs !== undefined &&
+						this.#manager.canDeliverLate(this.originKey)
+					) {
+						// The result may still be saved: the trigger settles now so the origin
+						// is not held, and the recovery sweep keeps probing until the late
+						// deadline. Persist the watch with the trigger settlement before
+						// queuing its pending notice; a crash in between leaves a recoverable
+						// watch that retries the notice or delivers the answer on restart.
+						lateWatch = {
+							since: bound.terminalTextFirstMissAtMs,
+							probes: 0,
+							nextProbeAt: now + TERMINAL_TEXT_LATE_PROBE_MIN_MS,
+							noticed: false,
+						};
+						await bound.lifecycle.onAnswerPending?.(bound);
+					} else {
+						const requested = this.#humanRequestInTurn(bound.turn.opRef);
+						this.#manager.log(
+							`terminal_text_unrecoverable origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} misses=${bound.terminalTextMisses} heldMs=${now - bound.terminalTextFirstMissAtMs} notice=${requested ? "resend" : "internal"}`,
+							"warn",
+						);
+						// The operation completed, so silence is not a valid answer: settle its
+						// trigger with one notice instead of holding the turn forever.
+						// A turn no human request took part in gets no resend advice: repeating
+						// an internal event could duplicate work (#993).
+						const triggerRow = this.#manager.database.inbox.turnRow(bound.turn.opRef);
+						text = this.#manager.renderLocalizedNotice(
+							requested ? "turn.completed.text_unrecoverable" : "turn.completed.internal_text_unrecoverable",
+							undefined,
+							triggerRow ?? undefined,
+							this.originKey,
+						);
+					}
 				}
-				if (bound.lifecycle.onTerminal) {
+				if (text !== undefined && bound.lifecycle.onTerminal) {
 					// A recovered callback may still be awaiting files or handoffs. Never
 					// let the sweep use an earlier attempt's seal during that interval.
 					this.#manager.database.core.metaDelete(terminalPlanKey(bound.turn.opRef));
+					this.#expirePendingTerminalNotice(bound.turn.triggerMessageId);
 					await bound.lifecycle.onTerminal({ ...bound, text, status: report });
 					sealTerminalPlan(this.#manager.database, bound.turn.opRef);
 				}
@@ -5762,6 +7965,7 @@ class OriginActor {
 					// A recovered answer is delivered through the terminal slot like
 					// onTerminal's plan; seal it before completing the trigger (#951).
 					this.#manager.database.core.metaDelete(terminalPlanKey(bound.turn.opRef));
+					this.#expirePendingTerminalNotice(bound.turn.triggerMessageId);
 					await bound.lifecycle.onFailure({
 						...bound,
 						error: terminalError(report, openTool, failedTurnEvidence),
@@ -5794,6 +7998,21 @@ class OriginActor {
 						bound.turn.opRef,
 						bound.retired && !bound.answerWanted ? "retired" : "no_delivery",
 					);
+					if (changed === 1 && lateWatch)
+						this.#manager.database.core.metaSet(
+							terminalTextLateKey(this.originKey, bound.turn.opRef),
+							JSON.stringify(lateWatch),
+						);
+					// A recorded yield whose receipt turned up after all settled with that
+					// answer: nothing is owed for it any more (#993).
+					if (changed === 1 && !yieldedToBackground) {
+						const owedKey = agentRunOwedKey(this.originKey);
+						if (
+							agentRunOwedOpRef(this.#manager.database.core.metaGet(owedKey), bound.sessionId, bound.epoch) ===
+							bound.turn.opRef
+						)
+							this.#manager.database.core.metaDelete(owedKey);
+					}
 					if (
 						changed === 1 &&
 						!bound.retired &&
@@ -5828,6 +8047,30 @@ class OriginActor {
 			if (this.#manager.database.inbox.turnRow(bound.turn.opRef)?.state === "done") await this.#forgetClosed(bound);
 			return;
 		}
+		if (lateWatch) {
+			const trigger = this.#manager.database.inbox.turnRow(bound.turn.opRef);
+			const noticed =
+				trigger !== undefined &&
+				(await this.#manager.emitBindHold({
+					originKey: this.originKey,
+					trigger,
+					reason: TERMINAL_TEXT_PENDING,
+					notice: this.#manager.renderLocalizedNotice(
+						"turn.completed.text_pending",
+						undefined,
+						trigger,
+						this.originKey,
+					),
+					verdict: undefined,
+				}));
+			const watchKey = terminalTextLateKey(this.originKey, bound.turn.opRef);
+			if (this.#manager.database.core.metaGet(watchKey) !== undefined)
+				this.#manager.database.core.metaSet(watchKey, JSON.stringify({ ...lateWatch, noticed }));
+			this.#manager.log(
+				`terminal_text_late_watch origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} misses=${bound.terminalTextMisses} heldMs=${lateWatch.nextProbeAt - TERMINAL_TEXT_LATE_PROBE_MIN_MS - lateWatch.since} deadlineMs=${TERMINAL_TEXT_LATE_DEADLINE_MS} noticed=${noticed}`,
+				"warn",
+			);
+		}
 		// A steer issued into this turn whose answer tore: try the clientRef one
 		// more time now that the turn is over (the runtime still holds the
 		// recorded outcome). What stays unresolved is held on this op-ref for
@@ -5840,9 +8083,11 @@ class OriginActor {
 					repo: this.#manager.repo,
 					text: laneSteerText(held, bound.lifecycle),
 					clientRef,
+					...(held.source === "lane_report" ? { beforeWrite: this.#steerBeforeWrite(held, bound.turn.opRef) } : {}),
 				});
 				await this.#finalizeSteerAcceptance(held, bound.epoch, bound.turn.opRef, bound);
 			} catch (error) {
+				if (error instanceof SteerEffectFencedError) continue;
 				if (isDefinitiveSteerRejection(error)) {
 					// Never reached the turn: an ordinary pending message for the next one.
 					this.#manager.database.transaction((tx) =>
@@ -6135,13 +8380,32 @@ class OriginActor {
 			bound.epoch === this.#epoch() &&
 			!bound.stallHostTerminated &&
 			!bound.stallHostTerminating;
-		if (observing)
+		if (observing) {
 			this.#armObserver(
 				bound.sessionId,
 				bound.epoch,
 				!bound.detached && bound.brokerGeneration === this.#manager.brokerGeneration ? bound.tail : undefined,
 				"settled",
 			);
+			// Settled from status without a relay: nothing has watched this session,
+			// so the owed continuation may already have run unseen (#993).
+			if (
+				!this.#observer?.tail &&
+				this.#observer &&
+				agentRunOwedOpRef(
+					this.#manager.database.core.metaGet(agentRunOwedKey(this.originKey)),
+					bound.sessionId,
+					bound.epoch,
+				) === bound.turn.opRef
+			)
+				this.#observer.lost = true;
+			const early = bound.earlyAgentRunLifecycle ?? [];
+			bound.earlyAgentRunLifecycle = undefined;
+			// Evidence received from this broker generation stays valid after its relay
+			// died; a generation fence already discarded anything older.
+			if (bound.brokerGeneration === this.#manager.brokerGeneration)
+				for (const kind of early) await this.#observerLifecycle(kind);
+		}
 		try {
 			if (!observing) await bound.tail?.close();
 		} catch (error) {
@@ -6168,10 +8432,21 @@ class OriginActor {
 
 	/**
 	 * A submission-phase failure means the host never started the prompt, so
-	 * re-sending it cannot repeat any work. Only the first such failure of a
-	 * live turn that showed nothing is retried; a second one is reported.
+	 * re-sending it cannot repeat any work. Retry only while the turn is still
+	 * within the bounded retry window and attempts; after that, report once.
 	 */
 	#submissionRetryable(bound: BoundTurn, report: StatusReport, evidence: FailedTurnEvidence | undefined): boolean {
+		const sharedAttempts = freshTurnAttemptTotal(this.#manager.database, this.originKey, bound.turn.triggerMessageId);
+		const attempts = submissionRetryAttemptCount(this.#manager.database, this.originKey, bound.turn.triggerMessageId);
+		// Preserve the shared retry budget for non-submission retries (e.g. an
+		// authenticated refusal or stalled-exit replay) before the first submission
+		// retry. The trigger-scoped total survives epoch rotations; any excess over
+		// submission attempts is non-submission budget already consumed.
+		if (sharedAttempts > attempts) return false;
+		if (attempts >= MAX_SUBMISSION_RETRY_ATTEMPTS) return false;
+		const startedAt = submissionRetryStartedAt(this.#manager.database, this.originKey, bound.turn.triggerMessageId);
+		if (attempts > 0 && startedAt !== undefined && this.#manager.now() - startedAt >= SUBMISSION_RETRY_DEADLINE_MS)
+			return false;
 		return (
 			report.status.outcome?.phase === "submission" &&
 			evidence?.reason !== "provider_quota_exhausted" &&
@@ -6180,8 +8455,7 @@ class OriginActor {
 			this.#current === bound &&
 			!bound.replyVisible &&
 			bound.lastAssistantText === undefined &&
-			!bound.openTool &&
-			freshTurnAttempt(this.#manager.database, this.originKey, bound.epoch, bound.turn.triggerMessageId) === 0
+			!bound.openTool
 		);
 	}
 
@@ -6191,17 +8465,110 @@ class OriginActor {
 		bound.tail?.setTurnRunning(false);
 		this.#flushStaleOutput(bound, "unlanded");
 		await bound.tail?.close();
-		const attempt = this.#manager.database.transaction((tx) =>
-			retryInboundTurn(this.#manager.database, tx, bound.turn.opRef),
-		);
+		const attemptKey = submissionRetryAttemptKey(this.originKey, bound.turn.triggerMessageId);
+		const startedAtKey = submissionRetryStartedKey(this.originKey, bound.turn.triggerMessageId);
+		const nextKey = submissionRetryNextKey(this.originKey, bound.turn.triggerMessageId);
+		const now = this.#manager.now();
+		let delayMs = 0;
+		const attempt = this.#manager.database.transaction((tx) => {
+			const next = submissionRetryAttemptCount(this.#manager.database, this.originKey, bound.turn.triggerMessageId) + 1;
+			this.#manager.database.core.metaSet(attemptKey, String(next));
+			const existingStartedAt = submissionRetryStartedAt(
+				this.#manager.database,
+				this.originKey,
+				bound.turn.triggerMessageId,
+			);
+			const startedAt = existingStartedAt ?? now;
+			if (existingStartedAt === undefined) this.#manager.database.core.metaSet(startedAtKey, String(startedAt));
+			const nextEligibleAt = Math.min(
+				now + submissionRetryDelayMs(this.#manager.submissionRetryDelayMs, next),
+				startedAt + SUBMISSION_RETRY_DEADLINE_MS,
+			);
+			delayMs = Math.max(0, nextEligibleAt - now);
+			this.#manager.database.core.metaSet(nextKey, String(nextEligibleAt));
+			retryInboundTurn(this.#manager.database, tx, bound.turn.opRef, { provenance: "submission" });
+			return next;
+		});
 		this.#current = undefined;
 		this.#state = "idle";
 		this.#manager.log(
-			`submission_retry origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} session=${bound.sessionId} attempt=${attempt}`,
+			`submission_retry origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} session=${bound.sessionId} attempt=${attempt} delayMs=${delayMs}`,
 			"warn",
 		);
 		await this.#notifyReleased(bound);
-		this.#scheduleDispatchRetry(this.#manager.submissionRetryDelayMs);
+		this.#scheduleDispatchRetry(delayMs);
+	}
+
+	#submissionRetryAttempt(triggerMessageId: string): number {
+		return submissionRetryAttemptCount(this.#manager.database, this.originKey, triggerMessageId);
+	}
+
+	#pendingSubmissionRetryTiming(
+		triggerMessageId: string,
+	): { readonly deadlineAtMs?: number; readonly nextEligibleAtMs?: number } | undefined {
+		const attempts = this.#submissionRetryAttempt(triggerMessageId);
+		if (attempts === 0) return undefined;
+		const startedAt = submissionRetryStartedAt(this.#manager.database, this.originKey, triggerMessageId);
+		const nextEligibleAtMs = submissionRetryNextEligibleAt(this.#manager.database, this.originKey, triggerMessageId);
+		return {
+			...(startedAt === undefined ? {} : { deadlineAtMs: startedAt + SUBMISSION_RETRY_DEADLINE_MS }),
+			...(nextEligibleAtMs === undefined ? {} : { nextEligibleAtMs }),
+		};
+	}
+
+	#submissionRetryExpired(triggerMessageId: string): boolean {
+		const attempts = this.#submissionRetryAttempt(triggerMessageId);
+		if (attempts === 0) return false;
+		const startedAt = submissionRetryStartedAt(this.#manager.database, this.originKey, triggerMessageId);
+		if (startedAt === undefined) return false;
+		return this.#manager.now() >= startedAt + SUBMISSION_RETRY_DEADLINE_MS;
+	}
+
+	async #settleExpiredSubmissionRetry(bound: BoundTurn): Promise<void> {
+		const opRef = bound.turn.opRef;
+		const triggerId = bound.turn.triggerMessageId;
+		const attempts = submissionRetryAttemptCount(this.#manager.database, this.originKey, triggerId);
+		const startedAt = submissionRetryStartedAt(this.#manager.database, this.originKey, triggerId);
+		this.#manager.log(
+			`submission_retry_expired origin=${this.originKey} epoch=${bound.epoch} session=${bound.sessionId} opRef=${opRef} attempts=${attempts}${startedAt === undefined ? "" : ` heldMs=${this.#manager.now() - startedAt}`}`,
+			"warn",
+		);
+		bound.tail?.setTurnRunning(false);
+		try {
+			await bound.tail?.close();
+		} catch (closeError) {
+			this.#manager.log(
+				`submission_retry_expired_tail_close_failed origin=${this.originKey} opRef=${opRef} detail=${safeDiagnostic(closeError)}`,
+				"warn",
+			);
+		}
+		bound.tail = undefined;
+		const error = new GjcRuntimeError(
+			"submission_retry_expired: the host stayed busy through the retry deadline; send the request again",
+			{
+				code: "submission_retry_expired",
+				message: "the host stayed busy through the retry deadline; send the request again",
+			},
+		);
+		if (!bound.retired || bound.answerWanted) {
+			this.#expirePendingTerminalNotice(triggerId);
+			try {
+				await bound.lifecycle.onFailure?.({ ...bound, error, forceFailureNotice: true });
+			} catch (noticeError) {
+				this.#manager.log(
+					`submission_retry_expired_notice_failed origin=${this.originKey} opRef=${opRef} detail=${safeDiagnostic(noticeError)}`,
+					"error",
+				);
+				this.#scheduleStatusRecheck(bound);
+				return;
+			}
+		}
+		const completed = this.#manager.database.transaction((tx) =>
+			completeInboundTurn(this.#manager.database, tx, opRef, "turn_failed"),
+		);
+		await this.#notifySettled(bound);
+		if (completed > 0 || this.#manager.database.inbox.turnRow(opRef)?.turn_state === "done")
+			await this.#settleAfterTerminal(bound);
 	}
 
 	/**
@@ -6250,6 +8617,7 @@ class OriginActor {
 					this.#manager.log(
 						`stall_turn_answered_properly origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} last_stop_reason=stop`,
 					);
+				this.#expirePendingTerminalNotice(bound.turn.triggerMessageId);
 				await bound.lifecycle.onFailure?.({
 					...bound,
 					error: new GjcRuntimeError(`session_unavailable: ${message}`, { code: "session_unavailable", message }),
@@ -6432,14 +8800,7 @@ class OriginActor {
 
 	/** True only on the port's positive process-exit evidence; no probe, a failed probe, or a present process is false. */
 	async #producerExited(bound: BoundTurn): Promise<boolean> {
-		const port = this.#manager.port;
-		if (port.hostExited === undefined) return false;
-		try {
-			return (await port.hostExited({ sessionId: bound.sessionId, repo: this.#manager.repo })) === true;
-		} catch (error) {
-			if (error instanceof BrokerAuthorityError) throw error;
-			return false;
-		}
+		return await this.#hostProcessExited(bound.sessionId);
 	}
 
 	/** Posts a hold's escalation notice again, once, when its ledger row is gone; logged as an audit line. */
@@ -6661,6 +9022,7 @@ class OriginActor {
 		}
 		// No awaited cleanup may precede the durable confirmation.
 		if (bound && !persistStalledExit(this.#manager.database, exitOwner, result.outcome)) return;
+		this.#reportOwedOnHostExit(sessionId, "gateway_exit");
 		if (this.#observer?.sessionId === sessionId) await this.#closeObserver("host_terminated");
 		this.#hostTerminatingSessionId = undefined;
 		if (this.#hostSessionId === sessionId) this.#hostSessionId = undefined;

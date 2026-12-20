@@ -178,10 +178,13 @@ function settleAttempt(
 	patch: WorkAttemptSettlement,
 	admission?: WorkAttemptAdmission,
 ) {
+	const personaSession =
+		admission?.kind === "persona" ? database.bindings.getSessionRecord(admission.row.originKey) : undefined;
 	const checks = {
 		...(admission?.kind === "persona"
 			? {
-					personaSessionExists: database.bindings.getSessionRecord(admission.row.originKey) !== undefined,
+					personaSessionExists: personaSession !== undefined,
+					personaSessionBound: personaSession !== undefined && personaSession.sessionId !== "",
 					personaMessageExists: database.inbox.messageExists(admission.row.messageId),
 				}
 			: {}),
@@ -1112,6 +1115,170 @@ describe("work attempt durable transactions", () => {
 		expect(reopened.outbox.rows()).toHaveLength(0);
 	});
 
+	test("silent persona report without a bound session settles suppressed from its base version", async () => {
+		const f = await fixture();
+		f.database.transaction((tx) => prepareAttempt(f.database, tx, f.runtime, f.record));
+		const proof = {
+			opRef: f.runtime.opRef,
+			sessionId: SESSION,
+			epoch: 0,
+			observedAtMs: Date.parse(END),
+			source: "turn.result" as const,
+			attribution: "operation_ref" as const,
+			fullness: "original" as const,
+			clientRef: f.runtime.opRef,
+			repo: f.runtime.cwd,
+			terminalAt: Date.parse(END),
+			contentVersion: 1 as const,
+			byteLength: 8,
+		};
+		const output = { ...f.runtime.output, disposition: "silent" as const, knownSilence: proof, proof, excerpt: null };
+		const staged = f.database.transaction((tx) =>
+			updateAttempt(f.database, tx, f.runtime.opRef, 0, { terminal: f.settlement.terminal, output }),
+		)!;
+		const admission: WorkAttemptAdmission = {
+			kind: "persona",
+			row: { ...f.admission.row },
+		};
+		const result = f.database.transaction((tx) =>
+			settleAttempt(
+				f.database,
+				tx,
+				f.runtime.opRef,
+				staged.version,
+				f.closed,
+				{ ...f.settlement, output, decision: "report" },
+				admission,
+			),
+		)!;
+		expect(result.runtime.decision).toBe("suppressed");
+		expect(result.runtime.version).toBe(staged.version + 1);
+		expect(result.runtime.settledAt).toBe(END);
+		expect(f.database.work.laneJobJson(f.runtime.jobId)).toContain(END);
+		expect(f.database.inbox.messageExists(f.runtime.reportId)).toBe(false);
+		expect(f.database.outbox.rows()).toHaveLength(0);
+	});
+
+	test("silent persona report with durable quarantined_turn hold settles suppressed without chat fallback", async () => {
+		const f = await fixture();
+		f.database.transaction((tx) => prepareAttempt(f.database, tx, f.runtime, f.record));
+		f.database.transaction((tx) =>
+			f.database.bindings.recordOwnedBinding(tx, {
+				authority: f.authority,
+				sessionId: PARENT_SESSION,
+				originKey: originKey(LOOPBACK_ORIGIN),
+				epoch: 0,
+				repo: f.runtime.cwd,
+			}),
+		);
+		const proof = {
+			opRef: f.runtime.opRef,
+			sessionId: SESSION,
+			epoch: 0,
+			observedAtMs: Date.parse(END),
+			source: "turn.result" as const,
+			attribution: "operation_ref" as const,
+			fullness: "original" as const,
+			clientRef: f.runtime.opRef,
+			repo: f.runtime.cwd,
+			terminalAt: Date.parse(END),
+			contentVersion: 1 as const,
+			byteLength: 8,
+		};
+		const output = { ...f.runtime.output, disposition: "silent" as const, knownSilence: proof, proof, excerpt: null };
+		const staged = f.database.transaction((tx) =>
+			updateAttempt(f.database, tx, f.runtime.opRef, 0, { terminal: f.settlement.terminal, output }),
+		)!;
+		const admission: WorkAttemptAdmission = {
+			kind: "persona",
+			row: { ...f.admission.row, body: "[lane a] lane ended with no text" },
+			holdReason: "quarantined_turn",
+		};
+		const result = f.database.transaction((tx) =>
+			settleAttempt(
+				f.database,
+				tx,
+				f.runtime.opRef,
+				staged.version,
+				f.closed,
+				{ ...f.settlement, output, decision: "report" },
+				admission,
+			),
+		)!;
+		expect(result.runtime.decision).toBe("suppressed");
+		expect(result.runtime.output.knownSilence).toEqual(proof);
+		expect(result.runtime.settledAt).toBe(END);
+		expect(f.database.inbox.messageExists(f.runtime.reportId)).toBe(false);
+		expect(f.database.outbox.rows()).toHaveLength(0);
+	});
+
+	test("settled silent report persists a base-readable schema-43 record", async () => {
+		const f = await fixture();
+		f.database.transaction((tx) => prepareAttempt(f.database, tx, f.runtime, f.record));
+		f.database.transaction((tx) =>
+			f.database.bindings.recordOwnedBinding(tx, {
+				authority: f.authority,
+				sessionId: PARENT_SESSION,
+				originKey: originKey(LOOPBACK_ORIGIN),
+				epoch: 0,
+				repo: f.runtime.cwd,
+			}),
+		);
+		const proof = {
+			opRef: f.runtime.opRef,
+			sessionId: SESSION,
+			epoch: 0,
+			observedAtMs: Date.parse(END),
+			source: "turn.result" as const,
+			attribution: "operation_ref" as const,
+			fullness: "original" as const,
+			clientRef: f.runtime.opRef,
+			repo: f.runtime.cwd,
+			terminalAt: Date.parse(END),
+			contentVersion: 1 as const,
+			byteLength: 8,
+		};
+		const output = { ...f.runtime.output, disposition: "silent" as const, knownSilence: proof, proof, excerpt: null };
+		const staged = f.database.transaction((tx) =>
+			updateAttempt(f.database, tx, f.runtime.opRef, 0, { terminal: f.settlement.terminal, output }),
+		)!;
+		const admission: WorkAttemptAdmission = {
+			kind: "persona",
+			row: { ...f.admission.row, body: "[lane a] lane ended with no text" },
+		};
+		const result = f.database.transaction((tx) =>
+			settleAttempt(
+				f.database,
+				tx,
+				f.runtime.opRef,
+				staged.version,
+				f.closed,
+				{ ...f.settlement, output, decision: "report" },
+				admission,
+			),
+		)!;
+		expect(result.runtime.decision).toBe("reported");
+		expect(result.runtime.output).toMatchObject({
+			disposition: "unavailable",
+			knownSilence: null,
+			reportedSilence: true,
+			proof,
+		});
+		expect(f.database.inbox.messageExists(f.runtime.reportId)).toBe(true);
+		const row = f.raw.query("SELECT record_json FROM work_attempt_runtime WHERE op_ref = ?").get(f.runtime.opRef) as {
+			record_json: string;
+		};
+		const persisted = JSON.parse(row.record_json) as WorkAttemptRuntime;
+		// Base schema-43 validation rules that must remain satisfied on the same DB.
+		expect(persisted.parent).not.toBeNull();
+		expect(!["reported", "fallback"].includes(persisted.decision) || persisted.output.knownSilence === null).toBe(true);
+		expect(persisted.output.disposition !== "silent" || persisted.output.knownSilence !== null).toBe(true);
+		expect(persisted.decision !== "suppressed" || persisted.output.knownSilence !== null).toBe(true);
+		const reopened = await Store.open(f.path);
+		handles.push(reopened);
+		expect(reopened.work.workAttemptGet(f.runtime.opRef)).toEqual(result.runtime);
+	});
+
 	test("output claims persist three-read budget; stale/wrong proof and oversized excerpt fail closed", async () => {
 		const f = await fixture();
 		f.database.transaction((tx) => prepareAttempt(f.database, tx, f.runtime, f.record));
@@ -1447,6 +1614,56 @@ describe("work attempt durable transactions", () => {
 		}
 	});
 
+	test("disposed wake source settles undeliverable without public fallback", async () => {
+		const f = await fixture();
+		const linkedId = seedLinkedWakeReport(f, {
+			originKey: originKey(LOOPBACK_ORIGIN),
+			origin: LOOPBACK_ORIGIN,
+		});
+		const childJobId = `lanejob-${Buffer.from("child", "utf8").toString("hex")}`;
+		const childRecord = {
+			...createLaneJobRecord({
+				jobId: childJobId,
+				branch: "main",
+				worktreePath: "/child",
+				now: () => new Date(START),
+			}),
+			state: "disposed" as const,
+		};
+		f.database.transaction((tx) =>
+			f.database.work.putLaneJob(tx, {
+				...childRecord,
+				laneKey: "work-child",
+				json: JSON.stringify(childRecord),
+			}),
+		);
+		const runtime = { ...f.runtime, wakeReportId: linkedId };
+		f.database.transaction((tx) => prepareAttempt(f.database, tx, runtime, f.record));
+		const closed = closeAttempt({
+			record: f.record,
+			opRef: runtime.opRef,
+			endState: "failed",
+			errorCode: "send_rejected",
+			endedAt: END,
+		});
+		const result = f.database.transaction((tx) =>
+			settleAttempt(f.database, tx, runtime.opRef, 0, closed, {
+				terminal: { kind: "local", observedAt: END, reasonCode: "send_rejected" },
+				output: { ...runtime.output, disposition: "unavailable" },
+				decision: "wake_unaccepted",
+				settledAt: END,
+			}),
+		);
+		expect(result?.runtime.decision).toBe("wake_unaccepted");
+		expect(result?.childFallback).toBeUndefined();
+		expect(f.database.work.laneReportGet(linkedId)).toMatchObject({
+			state: "undeliverable",
+			claim_kind: null,
+			claim_ref: null,
+		});
+		expect(f.database.outbox.rows()).toHaveLength(0);
+	});
+
 	test("accepted wake consumes its child and reports normally to its inherited persona", async () => {
 		const f = await fixture();
 		const root = { originKey: originKey(LOOPBACK_ORIGIN), origin: LOOPBACK_ORIGIN };
@@ -1602,7 +1819,7 @@ describe("work attempt durable transactions", () => {
 			BEGIN SELECT RAISE(ABORT, 'broker authority: quarantined'); END;
 		`);
 		f.raw.exec(
-			"DROP TABLE lane_reports; ALTER TABLE inbound_messages DROP COLUMN source; DELETE FROM schema_migrations WHERE version >= 24",
+			"DROP TABLE lane_reports; ALTER TABLE inbound_messages DROP COLUMN source; ALTER TABLE monitors DROP COLUMN publication_json; DELETE FROM schema_migrations WHERE version >= 24",
 		);
 
 		const migrated = await Store.open(f.path);
@@ -1632,7 +1849,7 @@ describe("work attempt durable transactions", () => {
 		const f = await fixture();
 		f.database.transaction((tx) => prepareAttempt(f.database, tx, f.runtime, f.record));
 		f.raw.exec(
-			"DROP TABLE lane_reports; ALTER TABLE inbound_messages DROP COLUMN source; DELETE FROM schema_migrations WHERE version >= 24",
+			"DROP TABLE lane_reports; ALTER TABLE inbound_messages DROP COLUMN source; ALTER TABLE monitors DROP COLUMN publication_json; DELETE FROM schema_migrations WHERE version >= 24",
 		);
 		f.raw.query("UPDATE work_attempt_runtime SET record_json = '{' WHERE op_ref = ?").run(f.runtime.opRef);
 		await expect(Store.open(f.path)).rejects.toBeInstanceOf(DatabaseStartupError);
@@ -1671,6 +1888,7 @@ CREATE TRIGGER lane_jobs_quarantine_delete BEFORE DELETE ON lane_jobs
 	WHEN EXISTS (SELECT 1 FROM broker_quarantine WHERE kind = 'work' AND subject_id = OLD.job_id)
 	BEGIN SELECT RAISE(ABORT, 'broker authority: quarantined'); END;
 INSERT INTO broker_quarantine (kind, subject_id, cutover_id) VALUES ('work', '${f.record.jobId}', 'cutover-v35');
+ALTER TABLE monitors DROP COLUMN publication_json;
 DELETE FROM schema_migrations WHERE version > 34;
 `);
 
@@ -1735,6 +1953,7 @@ ALTER TABLE memory_intents DROP COLUMN attempts;
 DROP TABLE work_attempt_runtime;
 ALTER TABLE inbound_messages DROP COLUMN source;
 DROP TABLE lane_reports;
+ALTER TABLE monitors DROP COLUMN publication_json;
 DELETE FROM schema_migrations WHERE version >= 21;
 `);
 		const migrated = await Store.open(f.path);
@@ -1889,6 +2108,27 @@ DELETE FROM schema_migrations WHERE version >= 21;
 		expect(afterReplay.sendPhase).toBe(beforeWipe.sendPhase);
 		expect(afterReplay.sendEvidence).toEqual(beforeWipe.sendEvidence);
 	});
+});
+
+test("sweep does not prune an undeliverable report without a durable retained receipt", async () => {
+	const f = await fixture();
+	f.database.transaction((tx) =>
+		f.database.work.putLaneJob(tx, {
+			...f.record,
+			laneKey: f.runtime.laneKey,
+			json: JSON.stringify(f.record),
+		}),
+	);
+	const reportId = `lane-report-${"9".repeat(64)}`;
+	const old = "2026-01-01T00:00:00.000Z";
+	f.raw
+		.query(
+			"INSERT INTO lane_reports (report_id, parent_name, child_name, child_op_ref, body, root_json, state, claim_kind, claim_ref, claim_target_op_ref, claim_seq, hold_reason, consumed_op_ref, created_at, updated_at) VALUES (?, 'parent', 'a', 'gw-unpromoted-01hq00000000', 'PRIVATE unpromoted', NULL, 'undeliverable', NULL, NULL, NULL, 0, NULL, NULL, ?, ?)",
+		)
+		.run(reportId, old, old);
+	const result = f.database.sweep(new Date("2026-12-01T00:00:00.000Z"), 100);
+	expect(result.deleted.lane_reports).toBe(0);
+	expect(f.database.work.laneReportGet(reportId)?.state).toBe("undeliverable");
 });
 
 test("#778: settles and validates force-retired attempt with operator_abandoned reason", async () => {

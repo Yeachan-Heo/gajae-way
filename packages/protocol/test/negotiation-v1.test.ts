@@ -40,4 +40,24 @@ describe("profile v1 freeze", () => {
 	test("v1 capabilities no longer advertise instability", () => {
 		expect(CAPABILITIES as readonly string[]).not.toContain("unstable");
 	});
+
+	test("work.retire preservation is advertised and fenced by negotiation", () => {
+		expect(CAPABILITIES as readonly string[]).toContain("work.retire.preserve");
+		const accepted = negotiate({
+			supportedVersions: [PROFILE_VERSION],
+			requiredCapabilities: ["work.retire.preserve"],
+		});
+		expect(accepted.ok).toBe(true);
+		if (accepted.ok) expect(accepted.negotiated.capabilities).toContain("work.retire.preserve");
+		const rejected = negotiate(
+			{ supportedVersions: [PROFILE_VERSION], requiredCapabilities: ["work.retire.preserve"] },
+			SUPPORTED_PROFILE_VERSIONS,
+			["gateway.core", "chat.loopback"],
+		);
+		expect(rejected.ok).toBe(false);
+		if (!rejected.ok) {
+			expect(rejected.code).toBe("missing_required_capability");
+			expect(rejected.detail).toContain("work.retire.preserve");
+		}
+	});
 });

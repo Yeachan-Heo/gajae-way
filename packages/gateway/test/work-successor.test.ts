@@ -29,6 +29,22 @@ function git(cwd: string, ...args: string[]) {
 	if (result.exitCode !== 0) throw new Error(result.stderr.toString());
 	return result.stdout.toString().trim();
 }
+function pushLaneCommit(cwd: string) {
+	// The managed clone does not inherit the source repository's local Git identity.
+	git(
+		cwd,
+		"-c",
+		"user.name=Recovery fixture",
+		"-c",
+		"user.email=recovery@example.invalid",
+		"commit",
+		"--allow-empty",
+		"-m",
+		"lane progress",
+	);
+	git(cwd, "push", "-u", "origin", git(cwd, "branch", "--show-current"));
+	return git(cwd, "rev-parse", "HEAD");
+}
 async function fixture(
 	maxLanes = 8,
 	initialTrigger?: string,
@@ -410,6 +426,59 @@ test("rootless child report survives a held parent's end evidence until late rec
 	} finally {
 		release();
 	}
+});
+
+test("a private child hold retains an unavailable-owner receipt for an accepted open held parent", async () => {
+	const f = await fixture(8, undefined, { allowNested: true });
+	const parent = await f.manager.start({ name: "held-parent", text: "parent work", repo: f.repo, base: f.base });
+	if (!parent.started) throw new Error("unexpected parent hold");
+	const child = await f.manager.start({
+		name: "held-child",
+		text: "child work",
+		cwd: f.dir,
+		callerSessionId: parent.sessionId,
+	});
+	if (!child.started) throw new Error("unexpected child hold");
+	await until(() => f.db.work.workAttemptGet(child.opRef)?.sendPhase === "accepted");
+	const missing = new Set([parent.opRef]);
+	const live = f.port.status;
+	f.port.status = async (input) => {
+		if (!missing.has(input.opRef)) return live(input);
+		const startedAt = Date.parse(f.db.work.workAttemptGet(input.opRef)!.startedAt);
+		return {
+			operationRef: input.opRef,
+			status: {
+				status: "failed",
+				clientRef: input.opRef,
+				commandId: `command-${input.opRef}`,
+				turnId: `turn-${input.opRef}`,
+				startedAt,
+				terminalAt: startedAt + 1,
+				receiptState: "missing",
+				error: { code: "prompt_deadline_exceeded" },
+			},
+			summaryCompleted: true,
+		};
+	};
+	await until(() => f.job("held-parent").state === "awaiting_operator");
+	// Ordinary settlement still considers this accepted, bound open parent available.
+	expect(f.db.work.laneParentAvailable("held-parent")).toBe(true);
+	expect(f.db.bindings.getSessionRecord(workSessionKey("held-parent"))?.sessionId).toBe(parent.sessionId);
+	expect(f.job("held-parent").attempts.at(-1)?.endedAt).toBeUndefined();
+	missing.add(child.opRef);
+	await until(() => f.job("held-child").state === "awaiting_operator");
+	expect(f.job("held-child").holdEvents).toEqual([
+		expect.objectContaining({
+			opRef: child.opRef,
+			owner: { kind: "lane", name: "held-parent", rootOriginKey: "discord/channel/recovery-owner" },
+			routing: "no_target",
+			routingFailure: "owner_unavailable",
+			execution: "unproven",
+		}),
+	]);
+	expect(f.db.work.laneReportsByParent("held-parent")).toEqual([]);
+	expect(f.notices).toEqual([]);
+	expect(f.db.outbox.rows()).toHaveLength(0);
 });
 
 test("a child report drained after the parent's hold lands is retained instead of steered", async () => {
@@ -955,15 +1024,15 @@ test("response-only successor replacement preserves its original owner and null 
 	};
 	const f = await fixture(8, undefined, {
 		runPredecessor: true,
-		callerOriginKey: "discord/channel/caller-owner",
+		callerOriginKey: "discord/dm/caller-owner/peer=caller",
 		checkStatusClient: checks,
 	});
 	const other = crypto.randomUUID();
-	f.db.transaction((tx) => f.db.bindings.bind(tx, "discord/channel/other-caller", other));
+	f.db.transaction((tx) => f.db.bindings.bind(tx, "discord/dm/other-caller/peer=caller", other));
 	const successor = await f.manager.start({ ...f.request(), callerSessionId: f.callerSessionId });
 	if (!successor.started) throw new Error("successor held");
 	const initial = f.db.work.workAttemptGet(successor.opRef)!;
-	git(initial.cwd, "push", "-u", "origin", git(initial.cwd, "branch", "--show-current"));
+	pushLaneCommit(initial.cwd);
 	f.port.complete(successor.opRef, "first response-only answer");
 	await until(() => f.job("authorized-successor").state === "awaiting_checks");
 	f.port.setSessionState(successor.sessionId, { live: false });
@@ -982,7 +1051,23 @@ test("response-only successor replacement preserves its original owner and null 
 	await until(() => f.db.work.workAttemptGet(replacement.opRef)?.settledAt != null);
 	expect(f.db.work.workAttemptGet(replacement.opRef)?.decision).toBe("no_target");
 	expect(f.db.outbox.rows()).toHaveLength(0);
-	expect(f.db.inbox.pendingCount("discord/channel/caller-owner")).toBe(0);
+	// Response-only completions stay silent; the predecessor's execution hold
+	// independently owes its captured owner one private intervention (#934).
+	const holdEvent = f.job("predecessor").holdEvents?.[0];
+	expect(holdEvent).toMatchObject({
+		opRef: f.first.opRef,
+		state: "awaiting_operator",
+		sequence: 1,
+		routing: "admitted",
+	});
+	const inbox = f.db.core
+		.collectOpenWork("all")
+		.inbound.filter((row) => row.originKey === "discord/dm/caller-owner/peer=caller" && row.state === "pending");
+	expect(inbox.filter((row) => row.messageId === holdEvent?.id && row.source === "lane_report")).toHaveLength(1);
+	expect(inbox.filter((row) => row.messageId !== holdEvent?.id)).toHaveLength(0);
+	expect(f.db.inbox.pendingOldest("discord/dm/caller-owner/peer=caller")?.body).not.toContain(
+		"private replacement answer",
+	);
 	expect(f.db.inbox.pendingCount("discord/channel/recovery-owner")).toBe(0);
 	expect(f.notices).toEqual([]);
 	expect(f.db.work.workAttemptGet(f.first.opRef)).toMatchObject({
@@ -1207,6 +1292,23 @@ test("store rejects an attempted successor using the predecessor checkout", asyn
 	expect(f.db.work.workAttemptGet(f.first.opRef)?.successor).toBeUndefined();
 });
 
+test("a successor pushing only its admission commit does not adopt ambient checks", async () => {
+	const f = await fixture(8, undefined, {
+		checkStatusClient: {
+			async getCheckStatus(headSha) {
+				return { prNumber: 701, headSha, status: "pending", failingChecks: [] };
+			},
+		},
+	});
+	const successor = await f.manager.start(f.request());
+	if (!successor.started) throw new Error("unexpected successor hold");
+	const cwd = f.job("authorized-successor").lane.worktreePath;
+	git(cwd, "push", "-u", "origin", git(cwd, "branch", "--show-current"));
+	f.port.complete(successor.opRef, "review only");
+	await until(() => f.job("authorized-successor").state === "attempt_ended");
+	expect(f.job("authorized-successor").awaitingChecks).toBeUndefined();
+});
+
 async function successorAwaitingChecks() {
 	let status: "pending" | "red" = "pending";
 	const checks: CheckStatusClient = {
@@ -1218,10 +1320,11 @@ async function successorAwaitingChecks() {
 	const successor = await f.manager.start(f.request());
 	if (!successor.started) throw new Error("unexpected successor hold");
 	const initial = f.db.work.workAttemptGet(successor.opRef)!;
-	const branch = git(initial.cwd, "branch", "--show-current");
-	git(initial.cwd, "push", "-u", "origin", branch);
+	git(initial.cwd, "config", "user.useConfigOnly", "true");
+	const headSha = pushLaneCommit(initial.cwd);
 	f.port.complete(successor.opRef, "first isolated work completed");
 	await until(() => f.job("authorized-successor").state === "awaiting_checks");
+	expect(f.job("authorized-successor").awaitingChecks).toMatchObject({ headSha, prNumber: 701 });
 	return {
 		f,
 		successor,
@@ -1284,7 +1387,7 @@ test("source forward link survives definitive completion, check repair, restart 
 	const successor = await f.manager.start(f.request());
 	if (!successor.started) throw new Error("successor held");
 	const link = f.db.work.workAttemptGet(f.first.opRef)!.successor;
-	git(f.runtime.cwd, "push", "-u", "origin", git(f.runtime.cwd, "branch", "--show-current"));
+	pushLaneCommit(f.runtime.cwd);
 	f.port.status = f.liveStatus;
 	f.port.complete(f.first.opRef, "source actually finished");
 	await until(() => f.job().state === "awaiting_checks");
