@@ -1293,6 +1293,31 @@ export interface WorkDisposeResult {
 	readonly dryRun: boolean;
 	readonly disposition: WorkDisposition;
 }
+export interface WorkQuarantineAcknowledgement {
+	readonly subjectId: string;
+	readonly cutoverId: string;
+	readonly key: string;
+	readonly actor: string;
+	readonly reason: string;
+	readonly evidence: string;
+	readonly forced: boolean;
+	readonly at: string;
+}
+export interface WorkUnquarantineParams {
+	readonly name: string;
+	readonly reason: string;
+	readonly evidence: string;
+	readonly key: string;
+	readonly force?: boolean;
+	readonly dryRun?: boolean;
+	readonly callerSessionId?: string;
+}
+export interface WorkUnquarantineResult {
+	readonly jobId: string;
+	readonly eligible: true;
+	readonly dryRun: boolean;
+	readonly acknowledgement: WorkQuarantineAcknowledgement;
+}
 
 /**
  * Retirement closes the worker's gjc session and clears the gateway binding,
@@ -2040,6 +2065,7 @@ export interface VerbCatalogV01 {
 	"work.jobs": { params: WorkJobsParams | undefined; result: WorkJobsResult };
 	"work.retire": { params: WorkRetireParams; result: WorkRetireResult };
 	"work.dispose": { params: WorkDisposeParams; result: WorkDisposeResult };
+	"work.unquarantine": { params: WorkUnquarantineParams; result: WorkUnquarantineResult };
 	"work.directive": { params: WorkDirectiveParams; result: WorkDirectiveResult };
 	"chat.react": { params: ChatReactParams; result: ChatReactResult };
 	"engagement.reaction": { params: EngagementReactionParams; result: EngagementReactionResult };
@@ -2107,6 +2133,7 @@ export const VERBS_V01 = [
 	"work.jobs",
 	"work.retire",
 	"work.dispose",
+	"work.unquarantine",
 	"work.directive",
 	"chat.react",
 	"engagement.reaction",

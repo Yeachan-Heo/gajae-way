@@ -136,6 +136,7 @@ export {
 	type WorkProgressResult,
 	type WorkProgressText,
 	type WorkProgressToolCall,
+	type WorkQuarantineAcknowledgement,
 	type WorkQueueAddParams,
 	type WorkQueueAddResult,
 	type WorkQueueLimitParams,
@@ -155,6 +156,8 @@ export {
 	type WorkStatusResult,
 	type WorkSteerParams,
 	type WorkSteerResult,
+	type WorkUnquarantineParams,
+	type WorkUnquarantineResult,
 } from "./catalog";
 export {
 	type ChannelEngagementDecision,

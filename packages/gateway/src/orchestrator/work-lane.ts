@@ -22,6 +22,7 @@ import {
 	type WorkDirectiveResult,
 	type WorkDisposeResult,
 	type WorkProgressResult,
+	type WorkQuarantineAcknowledgement,
 	type WorkQueueAddParams,
 	type WorkQueueAddResult,
 	type WorkQueueLimitResult,
@@ -30,6 +31,7 @@ import {
 	type WorkStartResult,
 	type WorkStatusResult,
 	type WorkSteerResult,
+	type WorkUnquarantineResult,
 } from "@gajae-gateway/protocol";
 import {
 	type AwaitingChecks,
@@ -1146,6 +1148,82 @@ export class WorkLaneManager {
 	#latestRuntime(name: string): WorkAttemptRuntime | undefined {
 		const opRef = this.#job(name)?.attempts.at(-1)?.opRef;
 		return opRef ? this.#db.work.workAttemptGet(opRef) : undefined;
+	}
+	#rawJob(name: string): LaneJobRecord | undefined {
+		const json = this.#db.work.laneJobJson(laneJobIdentity(name).jobId);
+		if (json === undefined) return undefined;
+		try {
+			return parseLaneJobRecord(json);
+		} catch {
+			return undefined;
+		}
+	}
+	#authorizeWorkOperator(
+		callerSessionId: string | undefined,
+		verb: "dispose" | "unquarantine",
+		name: string,
+		job = this.#rawJob(name),
+	): string {
+		if (callerSessionId === undefined) return "local-operator";
+		const caller = this.#db.bindings.originForSessionId(callerSessionId);
+		if (!caller || caller.startsWith(WORK_SESSION_PREFIX))
+			throw new ProtocolError("unauthorized", `work.${verb} requires the owning conversation or operator`);
+		const attempt = job?.attempts.at(-1);
+		let runtime: WorkAttemptRuntime | undefined;
+		if (attempt?.opRef) {
+			try {
+				runtime = this.#db.work.workAttemptGet(attempt.opRef);
+			} catch {
+				/* Corrupt history falls through to the conversation/operator check. */
+			}
+		}
+		const owner = runtime ? runtimeAuthorizationOwner(runtime) : null;
+		const ownerKey = owner?.kind === "persona" ? owner.originKey : owner?.rootOriginKey;
+		const configuredOwner = this.#options.ownerTarget?.();
+		const configuredOwnerKey = configuredOwner ? originKey(configuredOwner) : undefined;
+		if (caller === ownerKey || caller === configuredOwnerKey) return caller;
+		if (this.#monitorCanOperateLane(caller, name, job, runtime, configuredOwnerKey)) return caller;
+		throw new ProtocolError("unauthorized", `work.${verb} requires the owning conversation or operator`);
+	}
+	#monitorCanOperateLane(
+		caller: string,
+		name: string,
+		job: LaneJobRecord | undefined,
+		runtime: WorkAttemptRuntime | undefined,
+		configuredOwnerKey: string | undefined,
+	): boolean {
+		let monitorOrigin: OriginRef;
+		try {
+			monitorOrigin = parseOriginKey(caller);
+		} catch {
+			return false;
+		}
+		if (monitorOrigin.platform !== "monitor" || !monitorOrigin.parentId) return false;
+		const monitor = this.#db.monitors.row(monitorOrigin.parentId);
+		if (!monitor) return false;
+		const owner = runtime ? runtimeAuthorizationOwner(runtime) : null;
+		const ownerKey = owner?.kind === "persona" ? owner.originKey : owner?.rootOriginKey;
+		let targetKey: string | undefined;
+		try {
+			const resolved = this.#monitorTargetParent(monitorOrigin);
+			if ("parent" in resolved && resolved.parent.kind === "persona") targetKey = resolved.parent.originKey;
+		} catch {
+			/* An invalid publication target cannot authorize a lane operation. */
+		}
+		if (targetKey && ownerKey && sameMonitorOriginScope(ownerKey, targetKey)) return true;
+		if (targetKey && configuredOwnerKey && targetKey === configuredOwnerKey) return true;
+		const slug = monitorRepoSlug(monitor.name, monitor.event_types_json);
+		if (ownerKey && configuredOwnerKey && ownerKey === configuredOwnerKey) {
+			if (!slug || !laneExplicitRepositoryMismatches(job, slug)) return true;
+		}
+		return slug !== undefined && laneMatchesMonitorRepo(name, job, slug);
+	}
+	#workQuarantineAckResult(
+		jobId: string,
+		acknowledgement: WorkQuarantineAcknowledgement,
+		dryRun: boolean,
+	): WorkUnquarantineResult {
+		return { jobId, eligible: true, dryRun, acknowledgement };
 	}
 	#successorProvenance(name: string): WorkAttemptRuntime["successorOf"] {
 		return this.#db.work.workAttemptLinkedByLane(laneJobIdentity(name).laneKey, "successorOf")?.successorOf;
@@ -2657,21 +2735,7 @@ export class WorkLaneManager {
 		this.#live();
 		return this.#port.runExclusive(workSessionKey(name), async () => {
 			this.#live();
-			const authorize = () => {
-				if (input.callerSessionId === undefined) return "local-operator";
-				const caller = this.#db.bindings.originForSessionId(input.callerSessionId as string);
-				const runtime = this.#latestRuntime(name);
-				const owner = runtime && runtimeAuthorizationOwner(runtime);
-				const configuredOwner = this.#options.ownerTarget?.();
-				if (
-					!caller ||
-					caller.startsWith(WORK_SESSION_PREFIX) ||
-					(caller !== (owner?.kind === "persona" ? owner.originKey : owner?.rootOriginKey) &&
-						caller !== (configuredOwner ? originKey(configuredOwner) : undefined))
-				)
-					throw new ProtocolError("unauthorized", "work.dispose requires the owning conversation or operator");
-				return caller;
-			};
+			const authorize = () => this.#authorizeWorkOperator(input.callerSessionId as string | undefined, "dispose", name);
 			const actor = authorize();
 			const validate = () => {
 				const job = this.#job(name, true)!;
@@ -2711,18 +2775,28 @@ export class WorkLaneManager {
 			if (!job.disposition) {
 				const attempt = job.attempts.at(-1)!;
 				let terminal = false;
+				let operationLive = false;
 				try {
 					const result = await this.#port.status({ sessionId: attempt.sessionId, repo: job.lane.worktreePath, opRef });
-					terminal =
+					const correlated =
 						result.operationRef === opRef &&
-						(result.status.clientRef === undefined || result.status.clientRef === opRef) &&
-						hasTerminalReceipt(result.status);
+						(result.status.clientRef === undefined || result.status.clientRef === opRef);
+					terminal = correlated && hasTerminalReceipt(result.status);
+					operationLive = correlated && (result.status.status === "accepted" || result.status.status === "in_flight");
 				} catch {
 					/* Liveness must independently prove absence below. */
 				}
 				if (!terminal) {
 					const live = await this.#port.liveness?.({ sessionId: attempt.sessionId, repo: job.lane.worktreePath });
-					if (!live || live.live !== false || live.disowned)
+					const genuinelyLive = operationLive || live?.live === true;
+					const livenessProvedDead = Boolean(live && live.live === false && !live.disowned);
+					// A terminal_uncertain attempt whose lane is unbound (status sessionId "")
+					// and whose recorded worktree no longer exists cannot have a live worker
+					// in that checkout; explicit live evidence still refuses above.
+					const absentWorktree = !existsSync(job.lane.worktreePath);
+					const provenAbsent =
+						attempt.endState === "terminal_uncertain" && attempt.endedAt !== undefined && absentWorktree;
+					if (genuinelyLive || (!livenessProvedDead && !provenAbsent))
 						throw new ProtocolError("invalid_params", "dispose execution end unproven");
 				}
 			}
@@ -2759,6 +2833,108 @@ export class WorkLaneManager {
 				}
 				return { jobId: job.jobId, eligible: true, dryRun: input.dryRun === true, disposition };
 			});
+		});
+	}
+	async unquarantine(params: unknown): Promise<WorkUnquarantineResult> {
+		const name = parseName(params);
+		const input = params as Record<string, unknown>;
+		for (const field of ["reason", "evidence", "key"])
+			if (
+				typeof input[field] !== "string" ||
+				!(input[field] as string).trim() ||
+				(input[field] as string).length > 2048
+			)
+				throw new ProtocolError("invalid_params", `work.unquarantine requires ${field} (1-2048 characters)`);
+		if (input.force !== undefined && typeof input.force !== "boolean")
+			throw new ProtocolError("invalid_params", "force must be boolean");
+		if (input.dryRun !== undefined && typeof input.dryRun !== "boolean")
+			throw new ProtocolError("invalid_params", "dryRun must be boolean");
+		if (input.callerSessionId !== undefined && (typeof input.callerSessionId !== "string" || !input.callerSessionId))
+			throw new ProtocolError("unauthorized", "invalid caller session");
+		const key = input.key as string;
+		const reason = (input.reason as string).trim();
+		const evidence = (input.evidence as string).trim();
+		const force = input.force === true;
+		const jobId = laneJobIdentity(name).jobId;
+		this.#live();
+		return this.#port.runExclusive(workSessionKey(name), async () => {
+			this.#live();
+			const authorize = () =>
+				this.#authorizeWorkOperator(input.callerSessionId as string | undefined, "unquarantine", name);
+			const actor = authorize();
+			const validate = () => {
+				const quarantine = this.#db.bindings.workQuarantine(jobId);
+				if (!quarantine)
+					throw new ProtocolError("invalid_params", "work.unquarantine requires a quarantined work lane", {
+						reasonCode: "not_quarantined",
+						jobId,
+						name,
+					});
+				const existing = this.#db.bindings.workQuarantineAcknowledgement(jobId);
+				if (existing) {
+					if (
+						existing.key !== key ||
+						existing.reason !== reason ||
+						existing.evidence !== evidence ||
+						existing.actor !== actor
+					)
+						throw new ProtocolError("invalid_params", "conflicting quarantine acknowledgement");
+					return { cutoverId: quarantine.cutoverId, existing };
+				}
+				if (!force) {
+					const job = this.#rawJob(name);
+					const openRuntime = this.#db.work
+						.workAttemptRows()
+						.some((row) => row.job_id === jobId && this.#db.work.workAttemptGet(row.op_ref)?.settledAt === null);
+					if (
+						!job ||
+						job.attempts.length === 0 ||
+						job.attempts.some((attempt) => attempt.endedAt === undefined) ||
+						openRuntime ||
+						Boolean(this.#db.bindings.getSessionRecord(workSessionKey(name))?.sessionId) ||
+						this.#admissions.has(name)
+					)
+						throw new ProtocolError(
+							"invalid_params",
+							"work.unquarantine requires a settled unbound lane; pass force to acknowledge anyway",
+							{ reasonCode: "work_quarantine_not_proven", jobId, name },
+						);
+				}
+				return { cutoverId: quarantine.cutoverId, existing: undefined };
+			};
+			const initial = validate();
+			const acknowledgement: WorkQuarantineAcknowledgement = initial.existing ?? {
+				subjectId: jobId,
+				cutoverId: initial.cutoverId,
+				key,
+				actor,
+				reason,
+				evidence,
+				forced: force,
+				at: this.#at(),
+			};
+			if (input.dryRun !== true && !initial.existing) {
+				this.#db.transaction((tx) => {
+					this.#live();
+					authorize();
+					const fresh = validate();
+					if (fresh.existing) return;
+					this.#db.bindings.acknowledgeWorkQuarantine(tx, {
+						subjectId: acknowledgement.subjectId,
+						cutoverId: acknowledgement.cutoverId,
+						key: acknowledgement.key,
+						actor: acknowledgement.actor,
+						reason: acknowledgement.reason,
+						evidence: acknowledgement.evidence,
+						forced: acknowledgement.forced,
+						acknowledgedAt: acknowledgement.at,
+					});
+				});
+				console.info(
+					`work_quarantine_acknowledged name=${name} jobId=${jobId} actor=${JSON.stringify(actor)} forced=${force}`,
+				);
+			}
+			return this.#workQuarantineAckResult(jobId, acknowledgement, input.dryRun === true);
 		});
 	}
 	async status(params: unknown): Promise<WorkStatusResult> {
@@ -6034,6 +6210,54 @@ function directiveText(
 
 function invalid(field: string): never {
 	throw new ProtocolError("invalid_params", "invalid work parameters", { reasonCode: "invalid_work_params", field });
+}
+function monitorRepoSlug(name: string, eventTypesJson: string): string | undefined {
+	const candidates = [name];
+	try {
+		const parsed = JSON.parse(eventTypesJson) as unknown;
+		if (Array.isArray(parsed)) for (const item of parsed) if (typeof item === "string") candidates.push(item);
+	} catch {
+		/* An unparseable event list cannot contribute a repository scope. */
+	}
+	for (const candidate of candidates) {
+		const nameMatch = /^repo-followup-(.+)$/i.exec(candidate);
+		if (nameMatch?.[1]) return nameMatch[1].toLowerCase();
+		const eventMatch = /^repo-followup\.([^.]+)/i.exec(candidate);
+		if (eventMatch?.[1]) return eventMatch[1].toLowerCase();
+	}
+	return undefined;
+}
+function sameMonitorOriginScope(ownerKey: string, targetKey: string): boolean {
+	if (ownerKey === targetKey) return true;
+	try {
+		const owner = parseOriginKey(ownerKey);
+		const target = parseOriginKey(targetKey);
+		if (owner.platform !== target.platform) return false;
+		if (owner.conversationId === target.conversationId) return true;
+		if (owner.parentId !== undefined && owner.parentId === target.conversationId) return true;
+		if (target.parentId !== undefined && owner.conversationId === target.parentId) return true;
+	} catch {
+		return false;
+	}
+	return false;
+}
+function laneExplicitRepositoryMismatches(job: LaneJobRecord | undefined, slug: string): boolean {
+	const repository = job?.lane.repository?.toLowerCase();
+	if (!repository) return false;
+	const normalized = repository.replace(/[\\/]+$/, "").replace(/\.git$/, "");
+	const tail = normalized.split(/[\\/]/).pop();
+	return tail !== slug;
+}
+function laneMatchesMonitorRepo(name: string, job: LaneJobRecord | undefined, slug: string): boolean {
+	const lowerName = name.toLowerCase();
+	if (lowerName === slug || lowerName.startsWith(`${slug}-`) || lowerName.startsWith(`${slug}.`)) return true;
+	const candidates = [job?.lane.repository, job?.lane.repositoryPath, job?.lane.worktreePath];
+	for (const candidate of candidates) {
+		if (typeof candidate !== "string" || !candidate) continue;
+		const normalized = candidate.toLowerCase();
+		if (normalized.split(/[\\/]+/).includes(slug)) return true;
+	}
+	return false;
 }
 function parseName(params: unknown): string {
 	const name = (params as { name?: unknown } | null)?.name;

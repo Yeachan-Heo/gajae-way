@@ -18,7 +18,7 @@ export interface WorkQueueRow {
 }
 
 const runnable = `state = 'queued' AND NOT EXISTS (
-	SELECT 1 FROM broker_quarantine q WHERE q.kind = 'work' AND q.subject_id = 'queue:' || work_queue.id
+	SELECT 1 FROM broker_quarantine_active q WHERE q.kind = 'work' AND q.subject_id = 'queue:' || work_queue.id
 )`;
 
 export class WorkQueueGroup {

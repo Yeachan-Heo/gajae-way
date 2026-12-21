@@ -7,7 +7,13 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 import { pathToFileURL } from "node:url";
-import { type ChatMessagePayload, type OriginRef, originKey, ProtocolError } from "@gajae-gateway/protocol";
+import {
+	type ChatMessagePayload,
+	monitorSessionOrigin,
+	type OriginRef,
+	originKey,
+	ProtocolError,
+} from "@gajae-gateway/protocol";
 import {
 	appendAttempt,
 	type CliRunner,
@@ -2284,8 +2290,13 @@ test("#934 dispose during prepared wake send fences at pre-write and preserves n
 	expect(f.port.sendAttempts).toHaveLength(sendAttempts);
 });
 
-async function disposableFixture(broker = false) {
+async function disposableFixture(
+	broker = false,
+	options: { name?: string; worktreeMissing?: boolean; bindLane?: boolean } = {},
+) {
 	const f = await fixture();
+	const name = options.name ?? "dispose";
+	const worktreePath = options.worktreeMissing ? join(f.directory, "deleted-worktree") : f.directory;
 	f.port.liveness = async () => ({ live: false, disowned: false });
 	if (broker) initializeTestBrokerAuthority(f.db, join(f.directory, "agent"));
 	const opRef = `op-${crypto.randomUUID()}`;
@@ -2293,9 +2304,9 @@ async function disposableFixture(broker = false) {
 	const record = closeAttempt({
 		record: appendAttempt(
 			createLaneJobRecord({
-				jobId: laneJobIdentity("dispose").jobId,
-				branch: "work/dispose",
-				worktreePath: f.directory,
+				jobId: laneJobIdentity(name).jobId,
+				branch: `work/${name}`,
+				worktreePath,
 			}),
 			{ opRef, sessionId, startedAt: new Date().toISOString() },
 		),
@@ -2304,24 +2315,50 @@ async function disposableFixture(broker = false) {
 		endedAt: new Date().toISOString(),
 	});
 	f.db.transaction((tx) => {
-		if (!broker) f.db.bindings.bind(tx, workSessionKey("dispose"), "");
+		if (!broker && options.bindLane !== false) f.db.bindings.bind(tx, workSessionKey(name), "");
 		f.db.work.putLaneJob(tx, {
 			...record,
 			state: "awaiting_operator",
-			laneKey: laneJobIdentity("dispose").laneKey,
+			laneKey: laneJobIdentity(name).laneKey,
 			json: JSON.stringify({ ...record, state: "awaiting_operator" }),
 		});
 	});
 	return {
 		...f,
 		params: {
-			name: "dispose",
+			name,
 			opRef,
 			reason: "Superseded by verified successor",
 			evidence: "https://example.test/decision/1",
 			key: "decision-1",
 		},
 	};
+}
+function createMonitorFixture(
+	f: Awaited<ReturnType<typeof fixture>>,
+	input: { id: string; name: string; eventType: string; channelId: string },
+): { origin: OriginRef; sessionId: string } {
+	f.db.transaction((tx) =>
+		f.db.monitors.create(tx, {
+			id: input.id,
+			name: input.name,
+			triggerJson: JSON.stringify({ kind: "cron", schedule: "0 * * * *", timezone: "UTC" }),
+			eventTypesJson: JSON.stringify([input.eventType]),
+			burstPolicy: "coalesce",
+			overlap: "queue",
+			channelTargetJson: JSON.stringify({
+				origin: { platform: "discord", kind: "channel", conversationId: input.channelId },
+			}),
+			enabled: true,
+			instruction: null,
+			modelJson: null,
+			serviceTier: null,
+			procedureFilesJson: null,
+		}),
+	);
+	const monitorOrigin = monitorSessionOrigin(input.id, input.eventType);
+	const { sessionId } = bindPrincipal(f, originKey(monitorOrigin));
+	return { origin: monitorOrigin, sessionId };
 }
 
 test("#937 disposed lanes and rootless reports permit resolution only, preserving both audits", async () => {
@@ -2535,6 +2572,133 @@ test("dispose rejects quarantined ownership", async () => {
 	f.db.transaction((tx) => f.db.bindings.quarantineInvalidWork(tx, laneJobIdentity("dispose").jobId));
 	await expect(f.manager.dispose(f.params)).rejects.toThrow();
 	expect(f.job("dispose").state).toBe("awaiting_operator");
+});
+
+test("dispose accepts terminal_uncertain unbound lane whose worktree is gone when liveness is unavailable", async () => {
+	const f = await disposableFixture(false, { name: "ch-release", worktreeMissing: true });
+	f.port.liveness = async () => ({ live: undefined, disowned: true });
+	const status = await f.manager.status({ name: "ch-release" });
+	expect(status).toMatchObject({ sessionId: "", attempt: { endState: "terminal_uncertain" } });
+	const result = await f.manager.dispose(f.params);
+	expect(result.disposition).toMatchObject({ actor: "local-operator", opRef: f.params.opRef });
+	expect(f.job("ch-release").state).toBe("disposed");
+});
+
+test("dispose still refuses genuinely live terminal_uncertain attempt with missing worktree", async () => {
+	const f = await disposableFixture(false, { name: "ch-release", worktreeMissing: true });
+	f.port.liveness = async () => ({ live: true, disowned: false });
+	await expect(f.manager.dispose(f.params)).rejects.toThrow("unproven");
+	expect(f.job("ch-release").state).toBe("awaiting_operator");
+});
+
+test("work.unquarantine acknowledges a settled unbound lane with durable audit and restores dispose", async () => {
+	const f = await disposableFixture();
+	const jobId = laneJobIdentity("dispose").jobId;
+	f.db.transaction((tx) => f.db.bindings.quarantineInvalidWork(tx, jobId));
+	const params = {
+		name: "dispose",
+		reason: "historical cleanup after cutover",
+		evidence: "git log and worktree state reviewed",
+		key: "ack-1",
+	};
+	const first = await f.manager.unquarantine(params);
+	expect(first).toMatchObject({
+		jobId,
+		eligible: true,
+		dryRun: false,
+		acknowledgement: {
+			subjectId: jobId,
+			cutoverId: "recovery-auto-quarantine",
+			key: "ack-1",
+			actor: "local-operator",
+			forced: false,
+		},
+	});
+	expect(await f.manager.unquarantine(params)).toEqual(first);
+	await expect(f.manager.unquarantine({ ...params, key: "ack-2" })).rejects.toThrow("conflicting");
+	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(false);
+	expect(f.db.bindings.workQuarantine(jobId)).toEqual({ cutoverId: "recovery-auto-quarantine" });
+	const raw = new Database(join(f.directory, "gateway.db"));
+	try {
+		expect(
+			raw.query("SELECT cutover_id FROM broker_quarantine WHERE kind = 'work' AND subject_id = ?").get(jobId),
+		).toEqual({ cutover_id: "recovery-auto-quarantine" });
+		expect(() => raw.exec("DELETE FROM broker_quarantine_ack")).toThrow("immutable broker provenance");
+	} finally {
+		raw.close();
+	}
+	expect((await f.manager.status({ name: "dispose" })).sessionId).toBe("");
+	const disposed = await f.manager.dispose(f.params);
+	expect(disposed.disposition.opRef).toBe(f.params.opRef);
+	expect(f.job("dispose").state).toBe("disposed");
+});
+
+test("work.unquarantine requires force when the lane is still bound", async () => {
+	const f = await disposableFixture();
+	const jobId = laneJobIdentity("dispose").jobId;
+	f.db.transaction((tx) => {
+		f.db.bindings.bind(tx, workSessionKey("dispose"), "session-still-bound");
+		f.db.bindings.quarantineInvalidWork(tx, jobId);
+	});
+	const params = {
+		name: "dispose",
+		reason: "operator override",
+		evidence: "reviewed bound session",
+		key: "force-ack-1",
+	};
+	await expect(f.manager.unquarantine(params)).rejects.toThrow("settled unbound lane");
+	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(true);
+	const forced = await f.manager.unquarantine({ ...params, force: true });
+	expect(forced.acknowledgement.forced).toBe(true);
+	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(false);
+});
+
+test("dispose lets a repo monitor session act for lanes under its repo prefix", async () => {
+	const f = await disposableFixture(false, { name: "clawhip-release" });
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+	});
+	const result = await f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId });
+	expect(result.disposition.actor).toBe(originKey(monitor.origin));
+	expect(f.job("clawhip-release").state).toBe("disposed");
+});
+
+test("dispose still rejects a monitor for an unrelated repo lane", async () => {
+	const f = await disposableFixture(false, { name: "other-release" });
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+	});
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId })).rejects.toThrow("owning");
+	expect(f.job("other-release").state).toBe("awaiting_operator");
+});
+
+test("repo monitor session can act for its configured owner's legacy ch- lane", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	await started(f, "ch-release", origin);
+	const attempt = f.job("ch-release").attempts.at(-1);
+	if (!attempt) throw new Error("started attempt missing");
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+	});
+	await expect(
+		f.manager.dispose({
+			name: "ch-release",
+			opRef: attempt.opRef,
+			reason: "reviewed",
+			evidence: "decision",
+			key: "monitor-decision",
+			callerSessionId: monitor.sessionId,
+		}),
+	).rejects.toThrow("unbound lane");
 });
 
 test("dispose rejects durable pending attempt dispatch", async () => {

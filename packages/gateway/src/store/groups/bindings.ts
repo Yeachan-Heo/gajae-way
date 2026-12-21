@@ -20,6 +20,16 @@ export interface OwnedBrokerBinding {
 }
 
 export type BrokerQuarantineKind = "inbound" | "work" | "monitor";
+export interface WorkQuarantineAcknowledgementRecord {
+	readonly subjectId: string;
+	readonly cutoverId: string;
+	readonly key: string;
+	readonly actor: string;
+	readonly reason: string;
+	readonly evidence: string;
+	readonly forced: boolean;
+	readonly at: string;
+}
 export type GjcModelSelection = string | { readonly preset: string };
 
 export interface ConversationModelRecord {
@@ -480,7 +490,7 @@ export class BindingsGroup {
 					WHERE bound_session_id IS NOT NULL AND state = 'pending'
 					AND message_id NOT IN (SELECT subject_id FROM broker_quarantine WHERE kind = 'inbound')
 					UNION SELECT session_id FROM work_attempt_runtime WHERE settled_at IS NULL
-					AND job_id NOT IN (SELECT subject_id FROM broker_quarantine WHERE kind = 'work')
+					AND job_id NOT IN (SELECT subject_id FROM broker_quarantine_active WHERE kind = 'work')
 				)`)
 			.all() as Array<{ id: string }>;
 		return new Set(rows.map((row) => row.id));
@@ -621,7 +631,75 @@ export class BindingsGroup {
 	}
 
 	isQuarantined(kind: BrokerQuarantineKind, id: string): boolean {
-		return this.#db.prepare("SELECT 1 FROM broker_quarantine WHERE kind = ? AND subject_id = ?").get(kind, id) !== null;
+		return (
+			this.#db.prepare("SELECT 1 FROM broker_quarantine_active WHERE kind = ? AND subject_id = ?").get(kind, id) !==
+			null
+		);
+	}
+
+	workQuarantine(subjectId: string): { readonly cutoverId: string } | undefined {
+		const row = this.#db
+			.prepare("SELECT cutover_id FROM broker_quarantine WHERE kind = 'work' AND subject_id = ?")
+			.get(subjectId) as { cutover_id: string } | null;
+		return row ? { cutoverId: row.cutover_id } : undefined;
+	}
+
+	workQuarantineAcknowledgement(subjectId: string): WorkQuarantineAcknowledgementRecord | undefined {
+		const row = this.#db
+			.prepare(
+				"SELECT cutover_id, key, actor, reason, evidence, forced, acknowledged_at FROM broker_quarantine_ack WHERE kind = 'work' AND subject_id = ?",
+			)
+			.get(subjectId) as {
+			cutover_id: string;
+			key: string;
+			actor: string;
+			reason: string;
+			evidence: string;
+			forced: number;
+			acknowledged_at: string;
+		} | null;
+		return row
+			? {
+					subjectId,
+					cutoverId: row.cutover_id,
+					key: row.key,
+					actor: row.actor,
+					reason: row.reason,
+					evidence: row.evidence,
+					forced: row.forced === 1,
+					at: row.acknowledged_at,
+				}
+			: undefined;
+	}
+
+	acknowledgeWorkQuarantine(
+		tx: WriteTx,
+		input: {
+			readonly subjectId: string;
+			readonly cutoverId: string;
+			readonly key: string;
+			readonly actor: string;
+			readonly reason: string;
+			readonly evidence: string;
+			readonly forced: boolean;
+			readonly acknowledgedAt: string;
+		},
+	): void {
+		this.#db
+			.prepare(
+				"INSERT INTO broker_quarantine_ack(kind, subject_id, cutover_id, actor, reason, evidence, key, forced, acknowledged_at) VALUES ('work', ?, ?, ?, ?, ?, ?, ?, ?)",
+			)
+			.run(
+				tx,
+				input.subjectId,
+				input.cutoverId,
+				input.actor,
+				input.reason,
+				input.evidence,
+				input.key,
+				input.forced ? 1 : 0,
+				input.acknowledgedAt,
+			);
 	}
 
 	quarantineInvalidWork(tx: WriteTx, jobId: string): void {
@@ -691,7 +769,7 @@ export class BindingsGroup {
 		// Queue identities share the work quarantine but never the lanejob- namespace.
 		const pendingQueue = this.#db
 			.prepare(
-				"SELECT 'queue:' || id AS subject FROM work_queue WHERE state = 'queued' AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'work' AND q.subject_id = 'queue:' || work_queue.id)",
+				"SELECT 'queue:' || id AS subject FROM work_queue WHERE state = 'queued' AND NOT EXISTS (SELECT 1 FROM broker_quarantine_active q WHERE q.kind = 'work' AND q.subject_id = 'queue:' || work_queue.id)",
 			)
 			.all() as Array<{ subject: string }>;
 		let openWork = pendingQueue.length;
@@ -712,7 +790,7 @@ export class BindingsGroup {
 			(
 				this.#db
 					.prepare(
-						"SELECT COUNT(*) AS n FROM work_attempt_runtime WHERE settled_at IS NULL AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'work' AND q.subject_id = work_attempt_runtime.job_id)",
+						"SELECT COUNT(*) AS n FROM work_attempt_runtime WHERE settled_at IS NULL AND NOT EXISTS (SELECT 1 FROM broker_quarantine_active q WHERE q.kind = 'work' AND q.subject_id = work_attempt_runtime.job_id)",
 					)
 					.get() as { n: number } | null
 			)?.n ?? 0;
@@ -1081,7 +1159,7 @@ export class BindingsGroup {
 							AND owner.epoch = json_extract(runtime.record_json, '$.epoch')
 							AND owner.repo = json_extract(runtime.record_json, '$.cwd')
 							AND NOT EXISTS (
-								SELECT 1 FROM broker_quarantine quarantine
+								SELECT 1 FROM broker_quarantine_active quarantine
 								WHERE quarantine.kind = 'work' AND quarantine.subject_id = runtime.job_id
 							)
 					)

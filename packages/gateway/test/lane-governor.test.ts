@@ -515,6 +515,35 @@ test("quarantined historical names refuse admission and retirement before recove
 	expect(() => governor.assertAdmission("fresh")).not.toThrow();
 });
 
+test("acknowledged work quarantine restores retirement with preserved provenance", async () => {
+	database = await Store.open(":memory:");
+	bind("old", NOW, SESSION_ID);
+	persistJob("old", "done");
+	const jobId = laneJobIdentity("old").jobId;
+	database.transaction((tx) => database.bindings.quarantineInvalidWork(tx, jobId));
+	const port = new ScriptedSessionPort();
+	const governor = new LaneGovernor({ database, sessionPort: port, now: () => NOW });
+	expect(await governor.retire("old", "operator")).toMatchObject({
+		retired: false,
+		reason: "broker_authority_quarantined",
+	});
+	database.transaction((tx) =>
+		database.bindings.acknowledgeWorkQuarantine(tx, {
+			subjectId: jobId,
+			cutoverId: database.bindings.workQuarantine(jobId)!.cutoverId,
+			key: "ack-old",
+			actor: "local-operator",
+			reason: "historical lane reviewed",
+			evidence: "settled done attempt",
+			forced: false,
+			acknowledgedAt: new Date(NOW).toISOString(),
+		}),
+	);
+	expect(database.bindings.workQuarantine(jobId)).toEqual({ cutoverId: "recovery-auto-quarantine" });
+	expect(await governor.retire("old", "operator")).toMatchObject({ retired: true, sessionKey: "work/task/old" });
+	expect(database.bindings.getSessionRecord("work/task/old")?.sessionId).toBe("");
+});
+
 test("#340: broker mode - lane with no job record must use binding repo from workLaneRepoBySessionId", async () => {
 	// Broker mode setup
 	const AUTHORITY = { canonicalAgentDir: "/broker/agent", identity: "test-broker" };
