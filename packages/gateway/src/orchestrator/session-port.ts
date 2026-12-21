@@ -58,8 +58,10 @@ import { isRebindableCode, sanitizeDiagnostic } from "./rebind";
 import {
 	parseSessionCgroupRecord,
 	SessionCgroupManager,
+	type SessionContainmentStatus,
 	sessionCgroupIdentity,
 	sessionCgroupMetaKey,
+	sessionContainmentStatus,
 } from "./session-cgroup";
 import { SESSION_PRINCIPAL_ENV, sessionPrincipalToken } from "./session-principal";
 import { currentSweep, inSweep, SWEEP_READ_TIMEOUT_MS, sweepControl, sweepHandOn } from "./sweep-limiter";
@@ -224,6 +226,13 @@ export interface SessionPort {
 	 * are removed; a populated or replaced one keeps its record for a retry.
 	 */
 	releaseSessionContainment?(input: { sessionIds: readonly string[] }): Promise<void>;
+	/**
+	 * Read-only capability of the OS-enforced writer-containment boundary
+	 * reclamation requires. `available: false` means every eligible terminal
+	 * worktree is retained; the reason is reported to operators instead of
+	 * silently retrying an impossible proof on this host.
+	 */
+	sessionContainmentStatus?(): Promise<SessionContainmentStatus>;
 	/** True when the session's prompt queue has no pending messages (queue.messages.list empty). */
 	queueEmpty?(input: { sessionId: string; repo: string; relay?: TailHandle }): Promise<boolean>;
 	/** Live execution/queued-turn state from context.get; undefined is not idle proof. */
@@ -690,6 +699,8 @@ export interface BrokerSessionPortOptions {
 	readonly onSessionPrincipalDelivered?: () => void;
 	/** Per-session OS containment boundary; defaults to this process's cgroup v2 delegation. */
 	readonly sessionCgroups?: SessionCgroupManager;
+	/** Test seam: platform used for containment-provider discovery. */
+	readonly platform?: NodeJS.Platform;
 	/** Test seam: overrides the OS process table scan used to verify writer exclusion. */
 	readonly processRows?: () => Promise<readonly ProcessTableRow[] | undefined>;
 }
@@ -809,6 +820,7 @@ export class BrokerSessionPort implements SessionPort {
 	readonly #signaledHosts = new Map<string, SignaledHost>();
 	readonly #authority: BrokerAuthority;
 	readonly #fixedSessionCgroups?: SessionCgroupManager;
+	readonly #platform: NodeJS.Platform;
 	#discoveredSessionCgroups?: Promise<SessionCgroupManager | undefined>;
 	readonly #onSessionPrincipalDelivered?: () => void;
 	readonly #processRows?: () => Promise<readonly ProcessTableRow[] | undefined>;
@@ -819,6 +831,7 @@ export class BrokerSessionPort implements SessionPort {
 		this.#authority = { ...options.authority };
 		this.#onSessionPrincipalDelivered = options.onSessionPrincipalDelivered;
 		this.#fixedSessionCgroups = options.sessionCgroups;
+		this.#platform = options.platform ?? process.platform;
 		this.#processRows = options.processRows;
 		this.#database.bindings.assertAuthority(this.#authority);
 		const run: CliRunner = async (args, commandOptions) => {
@@ -1597,8 +1610,15 @@ export class BrokerSessionPort implements SessionPort {
 
 	async #sessionCgroupManager(): Promise<SessionCgroupManager | undefined> {
 		if (this.#fixedSessionCgroups !== undefined) return this.#fixedSessionCgroups;
-		this.#discoveredSessionCgroups ??= SessionCgroupManager.discover().catch(() => undefined);
+		this.#discoveredSessionCgroups ??= SessionCgroupManager.discover({ platform: this.#platform }).catch(
+			() => undefined,
+		);
 		return await this.#discoveredSessionCgroups;
+	}
+
+	/** Reports whether this host can prove writer containment, never a bypass. */
+	async sessionContainmentStatus(): Promise<SessionContainmentStatus> {
+		return sessionContainmentStatus(await this.#sessionCgroupManager(), this.#platform);
 	}
 
 	/**

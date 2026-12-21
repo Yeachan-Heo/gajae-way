@@ -1577,6 +1577,18 @@ export interface AgentDiskView {
 	readonly totalBytes: number | null;
 }
 
+/**
+ * OS-enforced writer-containment capability of the gateway host. Terminal lane
+ * worktrees are retained fail-closed whenever it is unavailable; the reason is
+ * a bounded code, never host detail.
+ */
+export interface LaneWriterContainmentView {
+	readonly available: boolean;
+	readonly provider: "cgroup" | "none";
+	readonly platform: string;
+	readonly reason: "cgroup" | "platform_without_cgroup" | "cgroup_v2_unavailable" | "provider_unsupported";
+}
+
 /** Disk census for gateway-owned work-lane worktrees and their filesystem headroom. */
 export interface LaneDiskView {
 	readonly path: string;
@@ -1592,6 +1604,8 @@ export interface LaneDiskView {
 	 * is not proven. This is not a push-state claim.
 	 */
 	readonly unprovenLandingAttemptEnded: number;
+	/** Omitted by gateways older than the containment capability report. */
+	readonly writerContainment?: LaneWriterContainmentView;
 	readonly lowFreeDisk: boolean;
 }
 

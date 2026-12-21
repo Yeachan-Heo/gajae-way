@@ -10,6 +10,7 @@ import {
 import type { GjcModelSelection, GjcServiceTier } from "../src/config";
 import { RelayStreamUnwrittenError, type SessionRelayStream } from "../src/orchestrator/broker";
 import type { FailedTurnEvidence } from "../src/orchestrator/failed-turn-evidence";
+import type { SessionContainmentStatus } from "../src/orchestrator/session-cgroup";
 import type {
 	RunningHostJob,
 	SessionActivity,
@@ -259,6 +260,22 @@ export class ScriptedSessionPort implements SessionPort {
 	setHostWritersContainmentProven(sessionId: string, proven: boolean): void {
 		if (proven) this.#writerContainment.set(sessionId, true);
 		else this.#writerContainment.delete(sessionId);
+	}
+
+	/** Host-level containment capability; available by default so existing fixtures reclaim. */
+	#containmentStatus: SessionContainmentStatus = {
+		available: true,
+		provider: "cgroup",
+		platform: process.platform,
+		reason: "cgroup",
+	};
+
+	setSessionContainmentStatus(status: SessionContainmentStatus): void {
+		this.#containmentStatus = status;
+	}
+
+	async sessionContainmentStatus(): Promise<SessionContainmentStatus> {
+		return this.#containmentStatus;
 	}
 
 	/** Background jobs each scripted host reports as running; an Error makes the read fail. */

@@ -54,6 +54,7 @@ import {
 	stripGitNewline,
 } from "./git-command";
 import { sanitizeDiagnostic } from "./rebind";
+import type { SessionContainmentStatus } from "./session-cgroup";
 import type { SessionPort } from "./session-port";
 import { currentSweep, inSweep, SweepLimiter, sweepControl } from "./sweep-limiter";
 
@@ -118,6 +119,16 @@ export function managedLaneWorktreePath(laneRoot: string, workName: string): str
 
 export function workSessionKey(name: string): string {
 	return `${WORK_LANE_PREFIX}${name}`;
+}
+
+/** A port without a containment provider cannot authorize any reclaim deletion. */
+function unsupportedWriterContainment(): SessionContainmentStatus {
+	return {
+		available: false,
+		provider: "none",
+		platform: process.platform,
+		reason: "provider_unsupported",
+	};
 }
 
 /** A reclaim intent authorizes grace bypass and crash finalization only for its exact record snapshot. */
@@ -236,6 +247,12 @@ export interface LaneDiskSnapshot {
 	readonly dirtyAttemptEnded: number;
 	/** Clean stale `attempt_ended` lanes retained because integration-base landing is not proven; not a push-state claim. */
 	readonly unprovenLandingAttemptEnded: number;
+	/**
+	 * Whether this host can prove the OS-enforced writer-containment boundary a
+	 * reclaim needs. When unavailable, every eligible terminal worktree is
+	 * retained and the capability is reported instead of silently retried.
+	 */
+	readonly writerContainment: SessionContainmentStatus;
 	readonly lowFreeDisk: boolean;
 }
 
@@ -272,6 +289,8 @@ export class LaneGovernor {
 	readonly #censusMaxEntries: number;
 	readonly #statfs: NonNullable<LaneGovernorOptions["statfs"]>;
 	#laneDiskSnapshot: LaneDiskSnapshot | null = null;
+	#writerContainment: SessionContainmentStatus | null = null;
+	#writerContainmentNoticeKey: string | undefined;
 	#reclaimPass: Promise<number> | undefined;
 	#fenceRecoveryPass: Promise<number> | undefined;
 	readonly #reclaimMemo = new Map<
@@ -733,6 +752,10 @@ export class LaneGovernor {
 	async #reclaimTerminalWorktrees(now: number): Promise<number> {
 		const laneRoot = this.#laneRoot;
 		if (!laneRoot || this.#stopped) return 0;
+		// Capability first: an unavailable OS boundary is reported once and makes
+		// every later writer gate fail closed for this pass.
+		this.#writerContainment = await this.#writerContainmentStatus();
+		this.#noteWriterContainment(this.#writerContainment);
 		await this.recoverFenceJournals();
 		if (this.#stopped) return 0;
 		const lanesPath = join(laneRoot, "lanes");
@@ -754,6 +777,11 @@ export class LaneGovernor {
 			if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name)) continue;
 			seenNames.add(name);
 			if (this.#stopped) break;
+			// A host without an OS writer-containment boundary can never authorize a
+			// deletion. Skip the per-lane proof work (quarantine churn and remote
+			// fetches) instead of retrying an impossible gate every sweep; the
+			// capability notice above already states why nothing is reclaimed.
+			if (this.#writerContainment?.available !== true) continue;
 			try {
 				let cacheable = false;
 				let candidateSnapshotKey: string | undefined;
@@ -894,7 +922,7 @@ export class LaneGovernor {
 									{ requireOsContainment: true },
 								))
 							) {
-								this.#log(`lane_reclaim_skipped name=${name} reason=session_writers_not_excluded`, "warn");
+								this.#log(`lane_reclaim_skipped name=${name} reason=${this.#writerGateReason()}`, "warn");
 								await restoreQuarantine();
 								return skipped;
 							}
@@ -1303,7 +1331,7 @@ export class LaneGovernor {
 									{ requireOsContainment: true },
 								))
 							) {
-								this.#log(`lane_reclaim_skipped name=${name} reason=session_writers_not_excluded`, "warn");
+								this.#log(`lane_reclaim_skipped name=${name} reason=${this.#writerGateReason()}`, "warn");
 								return skipped;
 							}
 							// Writers are now excluded under the OS boundary. Fence modes only
@@ -1568,6 +1596,7 @@ export class LaneGovernor {
 			filesystemTotalBytes,
 			dirtyAttemptEnded,
 			unprovenLandingAttemptEnded,
+			writerContainment: this.#writerContainment ?? unsupportedWriterContainment(),
 			lowFreeDisk,
 		};
 		return reclaimed;
@@ -1602,6 +1631,45 @@ export class LaneGovernor {
 	}
 
 	/**
+	 * Whether this host can prove the OS-enforced writer-containment boundary
+	 * reclamation requires. The port reports the capability; a port without it
+	 * (or one that throws) is treated as unsupported, never as proof.
+	 */
+	async #writerContainmentStatus(): Promise<SessionContainmentStatus> {
+		try {
+			const status = await this.#port.sessionContainmentStatus?.();
+			if (status !== undefined) return status;
+		} catch {
+			// An unreadable capability is not an available boundary.
+		}
+		return unsupportedWriterContainment();
+	}
+
+	/**
+	 * Reports a capability change once. A host that cannot establish the boundary
+	 * keeps every eligible worktree (fail closed), so the operator must see why
+	 * reclamation is not making progress instead of inferring it from silence.
+	 */
+	#noteWriterContainment(status: SessionContainmentStatus): void {
+		const key = `${status.available}:${status.provider}:${status.platform}:${status.reason}`;
+		if (this.#writerContainmentNoticeKey === key) return;
+		this.#writerContainmentNoticeKey = key;
+		if (status.available) {
+			this.#log(`lane_reclaim_containment_available provider=${status.provider} platform=${status.platform}`, "info");
+			return;
+		}
+		this.#log(
+			`lane_reclaim_containment_unavailable provider=none platform=${status.platform} reason=${status.reason} ` +
+				"impact=terminal_worktrees_retained docs=docs/runbooks/gajaeway-v1.md#os-writer-containment-for-lane-reclamation",
+			"warn",
+		);
+	}
+
+	#writerGateReason(): string {
+		return this.#writerContainment?.available === false ? "os_containment_unavailable" : "session_writers_not_excluded";
+	}
+
+	/**
 	 * Positive writer exclusion before a binding is cleared, a worktree is removed,
 	 * or quarantined bytes are deleted. Broker liveness alone never proves the host
 	 * process exited: the port must prove the exact session host (and its writer
@@ -1616,6 +1684,7 @@ export class LaneGovernor {
 		options: { readonly requireOsContainment?: boolean } = {},
 	): Promise<boolean> {
 		if (sessionIds.length === 0) return false;
+		if (options.requireOsContainment && this.#writerContainment?.available !== true) return false;
 		if (options.requireOsContainment && !this.#port.hostWritersContainmentProven) return false;
 		for (const sessionId of sessionIds) {
 			try {

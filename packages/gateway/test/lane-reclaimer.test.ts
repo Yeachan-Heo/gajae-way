@@ -2793,6 +2793,64 @@ function markSavedReclaimIntent(database: Store, name: string, head: string): vo
 	});
 }
 
+test("reclamation reports and retains lanes when the host has no OS containment provider", async () => {
+	const f = await fixture();
+	try {
+		const name = "containment-unsupported";
+		const paths = await managedWorktree(f, name);
+		persistJob(f.database, name, paths, "done", NOW - DAY - 1);
+		// The documented macOS LaunchAgent host has no cgroup v2 delegation, so the
+		// port reports the boundary as unavailable instead of naming a provider.
+		f.sessionPort.setSessionContainmentStatus({
+			available: false,
+			provider: "none",
+			platform: "darwin",
+			reason: "platform_without_cgroup",
+		});
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		expect(existsSync(paths.worktreePath)).toBe(true);
+		expect(savedJob(f.database, name).reclaimedAt).toBeUndefined();
+		expect(f.logs.filter((line) => line.startsWith("lane_reclaim_containment_unavailable"))).toEqual([
+			"lane_reclaim_containment_unavailable provider=none platform=darwin " +
+				"reason=platform_without_cgroup impact=terminal_worktrees_retained " +
+				"docs=docs/runbooks/gajaeway-v1.md#os-writer-containment-for-lane-reclamation",
+		]);
+		expect(f.logs.filter((line) => line.includes(`name=${name}`))).toEqual([]);
+		expect(f.governor.laneDiskSnapshot?.writerContainment).toEqual({
+			available: false,
+			provider: "none",
+			platform: "darwin",
+			reason: "platform_without_cgroup",
+		});
+		const health = new RuntimeCycleProjector(
+			f.database,
+			{ queueDepth: 0 },
+			{ laneDisk: () => f.governor.laneDiskSnapshot },
+		).project(new Date(NOW));
+		expect(health.laneDisk?.writerContainment).toEqual({
+			available: false,
+			provider: "none",
+			platform: "darwin",
+			reason: "platform_without_cgroup",
+		});
+		// The capability notice is per state change, not per sweep.
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		expect(f.logs.filter((line) => line.startsWith("lane_reclaim_containment_unavailable"))).toHaveLength(1);
+		// Restoring a proof-capable provider lets the same lane reclaim.
+		f.sessionPort.setSessionContainmentStatus({
+			available: true,
+			provider: "cgroup",
+			platform: "linux",
+			reason: "cgroup",
+		});
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(1);
+		expect(existsSync(paths.worktreePath)).toBe(false);
+		expect(f.logs).toContain("lane_reclaim_containment_available provider=cgroup platform=linux");
+	} finally {
+		await f.close();
+	}
+});
+
 test("reclamation retains a worktree without OS-enforced containment proof even when writer scan clears", async () => {
 	const f = await fixture();
 	try {
@@ -2980,7 +3038,7 @@ test("nested-history proof never executes worker-configured Git hooks", async ()
 		await mkdir(hookDirectory, { recursive: true });
 		const marker = join(f.directory, "hook-ran");
 		const hook = join(hookDirectory, "reference-transaction");
-		await writeFile(hook, `#!/bin/sh\necho \"$1\" >> '${marker}'\n`);
+		await writeFile(hook, `#!/bin/sh\necho "$1" >> '${marker}'\n`);
 		await chmod(hook, 0o755);
 		// The worker owns the nested repository config; its fetch/update-ref proof
 		// must override the hook path instead of executing gateway-privileged code.
@@ -3003,7 +3061,7 @@ test("nested-history proof never executes a worker-configured git proxy", async 
 		const subGitDir = git(["rev-parse", "--absolute-git-dir"], subPath).trim();
 		const marker = join(f.directory, "proxy-ran");
 		const proxy = join(f.directory, "worker-proxy");
-		await writeFile(proxy, `#!/bin/sh\necho \"$@\" >> '${marker}'\nexit 1\n`);
+		await writeFile(proxy, `#!/bin/sh\necho "$@" >> '${marker}'\nexit 1\n`);
 		await chmod(proxy, 0o755);
 		// The worker owns the nested repository config: a git:// proof fetch must
 		// not execute its core.gitProxy command with gateway privileges.

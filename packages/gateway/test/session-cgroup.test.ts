@@ -10,6 +10,7 @@ import {
 	SessionCgroupManager,
 	sessionCgroupIdentity,
 	sessionCgroupMetaKey,
+	sessionContainmentStatus,
 } from "../src/orchestrator/session-cgroup";
 import { BrokerSessionPort, WORK_LANE_SCOPE_ENV, workLaneScopeToken } from "../src/orchestrator/session-port";
 import { TailRunner } from "../src/orchestrator/tail-runner";
@@ -642,6 +643,74 @@ cgroupTest("containment proof refuses a delegated boundary with an escaped sibli
 		if (escaped !== undefined) await killAndWait(escaped.pid);
 		if (siblingPath !== undefined) await removeCgroup(manager, siblingPath);
 		if (recordPath !== undefined) await removeCgroup(manager, recordPath);
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("containment discovery fails closed on the documented macOS path", async () => {
+	// cgroup v2 is Linux-only. The default macOS LaunchAgent host must report the
+	// boundary as unavailable so lane reclamation retains worktrees instead of
+	// treating a point-in-time process scan as containment proof.
+	expect(await SessionCgroupManager.discover({ platform: "darwin" })).toBeUndefined();
+	expect(sessionContainmentStatus(undefined, "darwin")).toEqual({
+		available: false,
+		provider: "none",
+		platform: "darwin",
+		reason: "platform_without_cgroup",
+	});
+});
+
+test("containment capability names an unavailable Linux cgroup delegation", () => {
+	expect(sessionContainmentStatus(undefined, "linux")).toEqual({
+		available: false,
+		provider: "none",
+		platform: "linux",
+		reason: "cgroup_v2_unavailable",
+	});
+});
+
+test("BrokerSessionPort reports unavailable containment and refuses proof on macOS", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-session-darwin-"));
+	const home = join(directory, "home");
+	const repo = join(directory, "repo");
+	await mkdir(home, { recursive: true });
+	await mkdir(repo, { recursive: true });
+	const database = await Store.open(join(directory, "gateway.sqlite"));
+	const authority = { canonicalAgentDir: home, identity: `gjc:${home}` };
+	database.transaction((tx) =>
+		database.bindings.initializeAuthority(tx, authority, database.inspectBrokerAuthority().populated),
+	);
+	try {
+		const port = new BrokerSessionPort({
+			database,
+			authority,
+			gatewayHome: home,
+			cli: async () => {
+				throw new Error("no broker command is expected");
+			},
+			tailRunner: new TailRunner({ stream: noRelay, repo }),
+			platform: "darwin",
+		});
+		expect(await port.sessionContainmentStatus()).toEqual({
+			available: false,
+			provider: "none",
+			platform: "darwin",
+			reason: "platform_without_cgroup",
+		});
+		const sessionId = "s-darwin";
+		database.transaction((tx) =>
+			database.bindings.recordOwnedBinding(tx, {
+				sessionId,
+				originKey: "work/task/darwin-lane",
+				epoch: 0,
+				repo,
+				authority,
+			}),
+		);
+		// No durable boundary exists to terminate and verify, so the proof stays false.
+		expect(await port.hostWritersContainmentProven({ sessionId, repo })).toBe(false);
+	} finally {
+		database.close();
 		await rm(directory, { recursive: true, force: true });
 	}
 });

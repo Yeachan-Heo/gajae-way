@@ -32,11 +32,50 @@ export interface SessionCgroupManagerOptions {
 	readonly mountPoint?: string;
 	readonly relativePath?: string;
 	readonly procRoot?: string;
+	/** Platform under test; production discovery always reads `process.platform`. */
+	readonly platform?: NodeJS.Platform;
 	readonly now?: () => number;
 	readonly sleep?: (ms: number) => Promise<void>;
 	readonly killTimeoutMs?: number;
 	readonly killPollMs?: number;
 	readonly maxMigrationPasses?: number;
+}
+
+export type SessionContainmentProvider = "cgroup" | "none";
+
+/** Bounded capability reason; never carries host or path detail. */
+export type SessionContainmentReason =
+	| "cgroup"
+	| "platform_without_cgroup"
+	| "cgroup_v2_unavailable"
+	| "provider_unsupported";
+
+/**
+ * Whether this host can prove an OS-enforced writer-containment boundary for a
+ * work-lane session. Lane reclamation retains every eligible worktree while
+ * `available` is false; an unavailable boundary is reported, never bypassed.
+ */
+export interface SessionContainmentStatus {
+	readonly available: boolean;
+	readonly provider: SessionContainmentProvider;
+	readonly platform: NodeJS.Platform;
+	readonly reason: SessionContainmentReason;
+}
+
+/** Capability of a discovered (or absent) boundary, for logs and `ops.cycle`. */
+export function sessionContainmentStatus(
+	manager: SessionCgroupManager | undefined,
+	platform: NodeJS.Platform = process.platform,
+): SessionContainmentStatus {
+	if (manager === undefined) {
+		return {
+			available: false,
+			provider: "none",
+			platform,
+			reason: platform === "linux" ? "cgroup_v2_unavailable" : "platform_without_cgroup",
+		};
+	}
+	return { available: true, provider: "cgroup", platform, reason: "cgroup" };
 }
 
 const CGROUP_PROCS = "cgroup.procs";
@@ -335,7 +374,10 @@ export class SessionCgroupManager {
 	 * Returns undefined when cgroup v2 is unavailable so callers fail closed.
 	 */
 	static async discover(options: SessionCgroupManagerOptions = {}): Promise<SessionCgroupManager | undefined> {
-		if (process.platform !== "linux" && options.mountPoint === undefined) return undefined;
+		const platform = options.platform ?? process.platform;
+		// cgroup v2 is Linux-only: off Linux (the documented macOS LaunchAgent path)
+		// discovery returns undefined so every caller fails closed.
+		if (platform !== "linux" && options.mountPoint === undefined) return undefined;
 		const procRoot = options.procRoot ?? "/proc";
 		let mountPoint = options.mountPoint;
 		let relativePath = options.relativePath;
