@@ -67,7 +67,7 @@ test("migrate backs up and upgrades schema 64 while preserving recorded authorit
 	const code = await runMigrate(f.config);
 	expect(code).toBe(0);
 	const backups = await readdir(f.layout.backupsDir);
-	const backupName = backups.find((name) => /^pre-migrate-schema-64-to-69-.*\.db$/.test(name));
+	const backupName = backups.find((name) => /^pre-migrate-schema-64-to-67-.*\.db$/.test(name));
 	expect(backupName).toBeDefined();
 	const backup = await Store.openReadonly(join(f.layout.backupsDir, backupName as string));
 	try {
@@ -97,7 +97,6 @@ test("migrate backs up and upgrades schema 64 while preserving recorded authorit
 			[65],
 			[66],
 			[67],
-			[69],
 		]);
 	} finally {
 		raw.close();

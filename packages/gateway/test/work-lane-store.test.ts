@@ -1933,24 +1933,16 @@ DELETE FROM schema_migrations WHERE version > 34;
 		// Preserve the fixture's explicit provenance while replaying v21 through v26.
 		// Restoring a snapshot is not initialization/adoption of a populated database.
 		f.raw.exec(`CREATE TEMP TABLE saved_authority AS SELECT * FROM broker_authority;
-			CREATE TEMP TABLE saved_bindings AS SELECT * FROM broker_owned_bindings;
-			DROP VIEW IF EXISTS broker_quarantine_active;`);
+			CREATE TEMP TABLE saved_bindings AS SELECT * FROM broker_owned_bindings;`);
 		for (const table of ["inbound_messages", "lane_jobs", "work_attempt_runtime", "monitor_events", "authored_outputs"])
 			for (const action of ["update", "delete"]) f.raw.exec(`DROP TRIGGER ${table}_quarantine_${action}`);
-		for (const table of [
-			"broker_owned_bindings",
-			"broker_cutovers",
-			"broker_quarantine",
-			"broker_quarantine_ack",
-			"broker_retired_sessions",
-		])
+		for (const table of ["broker_owned_bindings", "broker_cutovers", "broker_quarantine", "broker_retired_sessions"])
 			for (const action of ["update", "delete"]) f.raw.exec(`DROP TRIGGER ${table}_immutable_${action}`);
 		for (const table of [
 			"broker_authority",
 			"broker_owned_bindings",
 			"broker_tail_cursors",
 			"broker_cutovers",
-			"broker_quarantine_ack",
 			"broker_quarantine",
 			"broker_retired_sessions",
 		])

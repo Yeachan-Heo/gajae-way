@@ -22,7 +22,6 @@ import {
 	type WorkDirectiveResult,
 	type WorkDisposeResult,
 	type WorkProgressResult,
-	type WorkQuarantineAcknowledgement,
 	type WorkQueueAddParams,
 	type WorkQueueAddResult,
 	type WorkQueueLimitResult,
@@ -31,7 +30,6 @@ import {
 	type WorkStartResult,
 	type WorkStatusResult,
 	type WorkSteerResult,
-	type WorkUnquarantineResult,
 } from "@gajae-gateway/protocol";
 import {
 	type AwaitingChecks,
@@ -1158,16 +1156,11 @@ export class WorkLaneManager {
 			return undefined;
 		}
 	}
-	#authorizeWorkOperator(
-		callerSessionId: string | undefined,
-		verb: "dispose" | "unquarantine",
-		name: string,
-		job = this.#rawJob(name),
-	): string {
+	#authorizeWorkOperator(callerSessionId: string | undefined, name: string, job = this.#rawJob(name)): string {
 		if (callerSessionId === undefined) return "local-operator";
 		const caller = this.#db.bindings.originForSessionId(callerSessionId);
 		if (!caller || caller.startsWith(WORK_SESSION_PREFIX))
-			throw new ProtocolError("unauthorized", `work.${verb} requires the owning conversation or operator`);
+			throw new ProtocolError("unauthorized", "work.dispose requires the owning conversation or operator");
 		const attempt = job?.attempts.at(-1);
 		let runtime: WorkAttemptRuntime | undefined;
 		if (attempt?.opRef) {
@@ -1183,7 +1176,7 @@ export class WorkLaneManager {
 		const configuredOwnerKey = configuredOwner ? originKey(configuredOwner) : undefined;
 		if (caller === ownerKey || caller === configuredOwnerKey) return caller;
 		if (this.#monitorCanOperateLane(caller, name, job, runtime, configuredOwnerKey)) return caller;
-		throw new ProtocolError("unauthorized", `work.${verb} requires the owning conversation or operator`);
+		throw new ProtocolError("unauthorized", "work.dispose requires the owning conversation or operator");
 	}
 	#monitorCanOperateLane(
 		caller: string,
@@ -1218,13 +1211,6 @@ export class WorkLaneManager {
 		if (targetKey && configuredOwnerKey && targetKey === configuredOwnerKey) return true;
 		if (ownerKey && configuredOwnerKey && ownerKey === configuredOwnerKey) return true;
 		return slug !== undefined && laneMatchesMonitorRepo(name, job, slug);
-	}
-	#workQuarantineAckResult(
-		jobId: string,
-		acknowledgement: WorkQuarantineAcknowledgement,
-		dryRun: boolean,
-	): WorkUnquarantineResult {
-		return { jobId, eligible: true, dryRun, acknowledgement };
 	}
 	#successorProvenance(name: string): WorkAttemptRuntime["successorOf"] {
 		return this.#db.work.workAttemptLinkedByLane(laneJobIdentity(name).laneKey, "successorOf")?.successorOf;
@@ -2044,27 +2030,6 @@ export class WorkLaneManager {
 				};
 			job = acknowledgeHold({ record: job, note: "operator resumed the work lane", at: this.#at() });
 		}
-		const priorAttempt = job?.attempts.at(-1);
-		if (
-			job &&
-			priorAttempt &&
-			priorAttempt.endedAt !== undefined &&
-			priorAttempt.endState !== undefined &&
-			UNPROVEN_ATTEMPT_END_STATES.has(priorAttempt.endState) &&
-			this.#db.bindings.workQuarantineAcknowledgement(jobId) &&
-			!(await this.#executionEndProven(priorAttempt, job.lane.worktreePath))
-		)
-			throw new ProtocolError(
-				"invalid_params",
-				"work lane resume requires proof the prior attempt execution end; reconcile the lane before starting another session in its worktree",
-				{
-					reasonCode: "execution_end_unproven",
-					jobId,
-					name: input.name,
-					opRef: priorAttempt.opRef,
-					sessionId: priorAttempt.sessionId,
-				},
-			);
 		// Finish the optional lookup before binding or persisting an attempt. Shutdown
 		// during the lookup must not leave an unsent attempt that recovery treats as open.
 		let prompt = input.text;
@@ -2757,7 +2722,7 @@ export class WorkLaneManager {
 		this.#live();
 		return this.#port.runExclusive(workSessionKey(name), async () => {
 			this.#live();
-			const authorize = () => this.#authorizeWorkOperator(input.callerSessionId as string | undefined, "dispose", name);
+			const authorize = () => this.#authorizeWorkOperator(input.callerSessionId as string | undefined, name);
 			const actor = authorize();
 			const validate = () => {
 				const job = this.#job(name, true)!;
@@ -2858,145 +2823,6 @@ export class WorkLaneManager {
 				}
 				return { jobId: job.jobId, eligible: true, dryRun: input.dryRun === true, disposition };
 			});
-		});
-	}
-	async #executionEndProven(
-		attempt: { readonly opRef: string; readonly sessionId: string },
-		worktreePath: string,
-	): Promise<boolean> {
-		let terminal = false;
-		let operationLive = false;
-		try {
-			const result = await this.#port.status({
-				sessionId: attempt.sessionId,
-				repo: worktreePath,
-				opRef: attempt.opRef,
-			});
-			const correlated =
-				result.operationRef === attempt.opRef &&
-				(result.status.clientRef === undefined || result.status.clientRef === attempt.opRef);
-			terminal = correlated && hasTerminalReceipt(result.status);
-			operationLive = correlated && (result.status.status === "accepted" || result.status.status === "in_flight");
-		} catch {
-			/* Liveness must independently prove exit below. */
-		}
-		if (terminal) return true;
-		if (operationLive) return false;
-		let live: { readonly live: boolean | undefined; readonly disowned: boolean } | undefined;
-		try {
-			live = await this.#port.liveness?.({ sessionId: attempt.sessionId, repo: worktreePath });
-		} catch {
-			/* Unknown liveness is not execution-end proof. */
-		}
-		if (live?.live === false && !live.disowned) return true;
-		if (live?.live === true) return false;
-		try {
-			return (await this.#port.hostExited?.({ sessionId: attempt.sessionId, repo: worktreePath })) === true;
-		} catch (error) {
-			if (error instanceof BrokerAuthorityError) throw error;
-			return false;
-		}
-	}
-	async unquarantine(params: unknown): Promise<WorkUnquarantineResult> {
-		const name = parseName(params);
-		const input = params as Record<string, unknown>;
-		for (const field of ["reason", "evidence", "key"])
-			if (
-				typeof input[field] !== "string" ||
-				!(input[field] as string).trim() ||
-				(input[field] as string).length > 2048
-			)
-				throw new ProtocolError("invalid_params", `work.unquarantine requires ${field} (1-2048 characters)`);
-		if (input.force !== undefined && typeof input.force !== "boolean")
-			throw new ProtocolError("invalid_params", "force must be boolean");
-		if (input.dryRun !== undefined && typeof input.dryRun !== "boolean")
-			throw new ProtocolError("invalid_params", "dryRun must be boolean");
-		if (input.callerSessionId !== undefined && (typeof input.callerSessionId !== "string" || !input.callerSessionId))
-			throw new ProtocolError("unauthorized", "invalid caller session");
-		const key = input.key as string;
-		const reason = (input.reason as string).trim();
-		const evidence = (input.evidence as string).trim();
-		const force = input.force === true;
-		const jobId = laneJobIdentity(name).jobId;
-		this.#live();
-		return this.#port.runExclusive(workSessionKey(name), async () => {
-			this.#live();
-			const authorize = () =>
-				this.#authorizeWorkOperator(input.callerSessionId as string | undefined, "unquarantine", name);
-			const actor = authorize();
-			const validate = () => {
-				const quarantine = this.#db.bindings.workQuarantine(jobId);
-				if (!quarantine)
-					throw new ProtocolError("invalid_params", "work.unquarantine requires a quarantined work lane", {
-						reasonCode: "not_quarantined",
-						jobId,
-						name,
-					});
-				const existing = this.#db.bindings.workQuarantineAcknowledgement(jobId);
-				if (existing) {
-					if (
-						existing.key !== key ||
-						existing.reason !== reason ||
-						existing.evidence !== evidence ||
-						existing.actor !== actor
-					)
-						throw new ProtocolError("invalid_params", "conflicting quarantine acknowledgement");
-					return { cutoverId: quarantine.cutoverId, existing };
-				}
-				if (!force) {
-					const job = this.#rawJob(name);
-					const openRuntime = this.#db.work
-						.workAttemptRows()
-						.some((row) => row.job_id === jobId && this.#db.work.workAttemptGet(row.op_ref)?.settledAt === null);
-					if (
-						!job ||
-						job.attempts.length === 0 ||
-						job.attempts.some((attempt) => attempt.endedAt === undefined) ||
-						openRuntime ||
-						Boolean(this.#db.bindings.getSessionRecord(workSessionKey(name))?.sessionId) ||
-						this.#admissions.has(name)
-					)
-						throw new ProtocolError(
-							"invalid_params",
-							"work.unquarantine requires a settled unbound lane; pass force to acknowledge anyway",
-							{ reasonCode: "work_quarantine_not_proven", jobId, name },
-						);
-				}
-				return { cutoverId: quarantine.cutoverId, existing: undefined };
-			};
-			const initial = validate();
-			const acknowledgement: WorkQuarantineAcknowledgement = initial.existing ?? {
-				subjectId: jobId,
-				cutoverId: initial.cutoverId,
-				key,
-				actor,
-				reason,
-				evidence,
-				forced: force,
-				at: this.#at(),
-			};
-			if (input.dryRun !== true && !initial.existing) {
-				this.#db.transaction((tx) => {
-					this.#live();
-					authorize();
-					const fresh = validate();
-					if (fresh.existing) return;
-					this.#db.bindings.acknowledgeWorkQuarantine(tx, {
-						subjectId: acknowledgement.subjectId,
-						cutoverId: acknowledgement.cutoverId,
-						key: acknowledgement.key,
-						actor: acknowledgement.actor,
-						reason: acknowledgement.reason,
-						evidence: acknowledgement.evidence,
-						forced: acknowledgement.forced,
-						acknowledgedAt: acknowledgement.at,
-					});
-				});
-				console.info(
-					`work_quarantine_acknowledged name=${name} jobId=${jobId} actor=${JSON.stringify(actor)} forced=${force}`,
-				);
-			}
-			return this.#workQuarantineAckResult(jobId, acknowledgement, input.dryRun === true);
 		});
 	}
 	async status(params: unknown): Promise<WorkStatusResult> {

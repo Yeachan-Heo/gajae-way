@@ -2292,7 +2292,7 @@ test("#934 dispose during prepared wake send fences at pre-write and preserves n
 
 async function disposableFixture(
 	broker = false,
-	options: { name?: string; worktreeMissing?: boolean; bindLane?: boolean; repository?: string } = {},
+	options: { name?: string; worktreeMissing?: boolean; repository?: string } = {},
 ) {
 	const f = await fixture();
 	const name = options.name ?? "dispose";
@@ -2316,7 +2316,7 @@ async function disposableFixture(
 		endedAt: new Date().toISOString(),
 	});
 	f.db.transaction((tx) => {
-		if (!broker && options.bindLane !== false) f.db.bindings.bind(tx, workSessionKey(name), "");
+		if (!broker) f.db.bindings.bind(tx, workSessionKey(name), "");
 		f.db.work.putLaneJob(tx, {
 			...record,
 			state: "awaiting_operator",
@@ -2617,138 +2617,6 @@ test("dispose accepts terminal_uncertain lane whose worktree is gone with a corr
 	expect(f.job("ch-release").state).toBe("disposed");
 });
 
-test("work.unquarantine acknowledges a settled unbound lane with durable audit and restores dispose", async () => {
-	const f = await disposableFixture();
-	const jobId = laneJobIdentity("dispose").jobId;
-	f.db.transaction((tx) => f.db.bindings.quarantineInvalidWork(tx, jobId));
-	const params = {
-		name: "dispose",
-		reason: "historical cleanup after cutover",
-		evidence: "git log and worktree state reviewed",
-		key: "ack-1",
-	};
-	const first = await f.manager.unquarantine(params);
-	expect(first).toMatchObject({
-		jobId,
-		eligible: true,
-		dryRun: false,
-		acknowledgement: {
-			subjectId: jobId,
-			cutoverId: "recovery-auto-quarantine",
-			key: "ack-1",
-			actor: "local-operator",
-			forced: false,
-		},
-	});
-	expect(await f.manager.unquarantine(params)).toEqual(first);
-	await expect(f.manager.unquarantine({ ...params, key: "ack-2" })).rejects.toThrow("conflicting");
-	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(false);
-	expect(f.db.bindings.workQuarantine(jobId)).toEqual({ cutoverId: "recovery-auto-quarantine" });
-	const raw = new Database(join(f.directory, "gateway.db"));
-	try {
-		expect(
-			raw.query("SELECT cutover_id FROM broker_quarantine WHERE kind = 'work' AND subject_id = ?").get(jobId),
-		).toEqual({ cutover_id: "recovery-auto-quarantine" });
-		expect(() => raw.exec("DELETE FROM broker_quarantine_ack")).toThrow("immutable broker provenance");
-	} finally {
-		raw.close();
-	}
-	expect((await f.manager.status({ name: "dispose" })).sessionId).toBe("");
-	const disposed = await f.manager.dispose(f.params);
-	expect(disposed.disposition.opRef).toBe(f.params.opRef);
-	expect(f.job("dispose").state).toBe("disposed");
-});
-
-test("work.unquarantine requires force when the lane is still bound", async () => {
-	const f = await disposableFixture();
-	const jobId = laneJobIdentity("dispose").jobId;
-	f.db.transaction((tx) => {
-		f.db.bindings.bind(tx, workSessionKey("dispose"), "session-still-bound");
-		f.db.bindings.quarantineInvalidWork(tx, jobId);
-	});
-	const params = {
-		name: "dispose",
-		reason: "operator override",
-		evidence: "reviewed bound session",
-		key: "force-ack-1",
-	};
-	await expect(f.manager.unquarantine(params)).rejects.toThrow("settled unbound lane");
-	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(true);
-	const forced = await f.manager.unquarantine({ ...params, force: true });
-	expect(forced.acknowledgement.forced).toBe(true);
-	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(false);
-});
-
-test("work.unquarantine acknowledged lane refuses same-worktree resume without execution-end proof", async () => {
-	const f = await disposableFixture();
-	const jobId = laneJobIdentity("dispose").jobId;
-	f.db.transaction((tx) => f.db.bindings.quarantineInvalidWork(tx, jobId));
-	await f.manager.unquarantine({
-		name: "dispose",
-		reason: "historical cleanup after cutover",
-		evidence: "git log and worktree state reviewed",
-		key: "ack-resume",
-	});
-	for (const liveness of [
-		{ live: undefined, disowned: false },
-		{ live: undefined, disowned: true },
-		{ live: true, disowned: false },
-	]) {
-		f.port.liveness = async () => liveness;
-		await expect(f.manager.start({ name: "dispose", text: "continue", resume: true })).rejects.toMatchObject({
-			detail: { reasonCode: "execution_end_unproven" },
-		});
-	}
-	expect(f.job("dispose").attempts).toHaveLength(1);
-});
-
-test("work.unquarantine acknowledged lane resumes same worktree after process-exit proof", async () => {
-	const f = await disposableFixture();
-	const jobId = laneJobIdentity("dispose").jobId;
-	f.db.transaction((tx) => f.db.bindings.quarantineInvalidWork(tx, jobId));
-	await f.manager.unquarantine({
-		name: "dispose",
-		reason: "historical cleanup after cutover",
-		evidence: "host exit verified",
-		key: "ack-resume-dead",
-	});
-	f.port.liveness = async () => ({ live: false, disowned: false });
-	const resumed = await f.manager.start({ name: "dispose", text: "continue", resume: true });
-	expect(resumed.started).toBe(true);
-	expect(f.job("dispose").attempts).toHaveLength(2);
-});
-
-test("work.unquarantine acknowledged lane resumes same worktree with a correlated terminal receipt", async () => {
-	const f = await disposableFixture();
-	const oldOpRef = f.params.opRef;
-	const jobId = laneJobIdentity("dispose").jobId;
-	f.db.transaction((tx) => f.db.bindings.quarantineInvalidWork(tx, jobId));
-	await f.manager.unquarantine({
-		name: "dispose",
-		reason: "historical cleanup after cutover",
-		evidence: "terminal receipt verified",
-		key: "ack-resume-receipt",
-	});
-	const originalStatus = f.port.status.bind(f.port);
-	f.port.status = async (input) =>
-		input.opRef === oldOpRef
-			? {
-					operationRef: input.opRef,
-					status: {
-						status: "terminal_ok",
-						receiptState: "present",
-						clientRef: input.opRef,
-						outcome: { reason: "end_turn" },
-					},
-					summaryCompleted: true,
-				}
-			: originalStatus(input);
-	f.port.liveness = async () => ({ live: true, disowned: false });
-	const resumed = await f.manager.start({ name: "dispose", text: "continue", resume: true });
-	expect(resumed.started).toBe(true);
-	expect(f.job("dispose").attempts).toHaveLength(2);
-});
-
 test("dispose lets a repo monitor session act for lanes under its repo prefix", async () => {
 	const f = await disposableFixture(false, { name: "clawhip-release" });
 	const monitor = createMonitorFixture(f, {
@@ -2817,29 +2685,6 @@ test("repo monitor cannot dispose a configured-owner lane whose persisted reposi
 			callerSessionId: monitor.sessionId,
 		}),
 	).rejects.toThrow("owning");
-});
-
-test("work.unquarantine denies a repo monitor when the lane persists a different repository", async () => {
-	const f = await disposableFixture(false, { name: "clawhip-release", repository: "org/other" });
-	const jobId = laneJobIdentity("clawhip-release").jobId;
-	f.db.transaction((tx) => f.db.bindings.quarantineInvalidWork(tx, jobId));
-	const monitor = createMonitorFixture(f, {
-		id: "monitor-clawhip",
-		name: "repo-followup-clawhip",
-		eventType: "repo-followup.clawhip.hourly",
-		channelId: "clawhip-channel",
-	});
-	await expect(
-		f.manager.unquarantine({
-			name: "clawhip-release",
-			reason: "reviewed",
-			evidence: "decision",
-			key: "monitor-unquarantine",
-			force: true,
-			callerSessionId: monitor.sessionId,
-		}),
-	).rejects.toThrow("owning");
-	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(true);
 });
 
 test("dispose still rejects a monitor for an unrelated repo lane", async () => {

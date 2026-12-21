@@ -624,23 +624,15 @@ test("G7: migration 19 requeues a settled-bound trigger and ride-along member to
 	try {
 		(await Store.open(path)).close();
 		const raw = new Database(path);
-		raw.exec("DROP VIEW IF EXISTS broker_quarantine_active;");
 		for (const table of ["inbound_messages", "lane_jobs", "work_attempt_runtime", "monitor_events", "authored_outputs"])
 			for (const action of ["update", "delete"]) raw.exec(`DROP TRIGGER ${table}_quarantine_${action}`);
-		for (const table of [
-			"broker_owned_bindings",
-			"broker_cutovers",
-			"broker_quarantine",
-			"broker_quarantine_ack",
-			"broker_retired_sessions",
-		])
+		for (const table of ["broker_owned_bindings", "broker_cutovers", "broker_quarantine", "broker_retired_sessions"])
 			for (const action of ["update", "delete"]) raw.exec(`DROP TRIGGER ${table}_immutable_${action}`);
 		for (const table of [
 			"broker_authority",
 			"broker_owned_bindings",
 			"broker_tail_cursors",
 			"broker_cutovers",
-			"broker_quarantine_ack",
 			"broker_quarantine",
 			"broker_retired_sessions",
 		])

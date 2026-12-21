@@ -772,7 +772,7 @@ export class WorkGroup {
 	}
 
 	#assertNotQuarantined(jobId: string): void {
-		if (this.#db.prepare("SELECT 1 FROM broker_quarantine_active WHERE kind = 'work' AND subject_id = ?").get(jobId))
+		if (this.#db.prepare("SELECT 1 FROM broker_quarantine WHERE kind = 'work' AND subject_id = ?").get(jobId))
 			throw new BrokerAuthorityError("quarantined");
 	}
 
@@ -816,7 +816,7 @@ export class WorkGroup {
 		workAssert(Number.isSafeInteger(limit) && limit >= 1 && limit <= 1000);
 		const rows = this.#db
 			.prepare(
-				"SELECT op_ref, job_id FROM work_attempt_runtime WHERE settled_at IS NULL AND op_ref > ? AND NOT EXISTS (SELECT 1 FROM broker_quarantine_active q WHERE q.kind = 'work' AND q.subject_id = work_attempt_runtime.job_id) ORDER BY op_ref LIMIT ?",
+				"SELECT op_ref, job_id FROM work_attempt_runtime WHERE settled_at IS NULL AND op_ref > ? AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'work' AND q.subject_id = work_attempt_runtime.job_id) ORDER BY op_ref LIMIT ?",
 			)
 			.all(afterOpRef, limit) as Array<{ op_ref: string; job_id: string }>;
 
@@ -837,7 +837,7 @@ export class WorkGroup {
 	workAttemptOpenByLane(laneKey: string): WorkAttemptRuntime | undefined {
 		const row = this.#db
 			.prepare(
-				"SELECT op_ref FROM work_attempt_runtime WHERE lane_key = ? AND settled_at IS NULL AND NOT EXISTS (SELECT 1 FROM broker_quarantine_active q WHERE q.kind = 'work' AND q.subject_id = work_attempt_runtime.job_id)",
+				"SELECT op_ref FROM work_attempt_runtime WHERE lane_key = ? AND settled_at IS NULL AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'work' AND q.subject_id = work_attempt_runtime.job_id)",
 			)
 			.get(laneKey) as { op_ref: string } | null;
 
@@ -1230,7 +1230,7 @@ export class WorkGroup {
 
 	laneParentAvailable(name: string): boolean {
 		const jobId = laneJobDatabaseId(name);
-		if (this.#db.prepare("SELECT 1 FROM broker_quarantine_active WHERE kind = 'work' AND subject_id = ?").get(jobId))
+		if (this.#db.prepare("SELECT 1 FROM broker_quarantine WHERE kind = 'work' AND subject_id = ?").get(jobId))
 			return false;
 		const json = this.laneJobJsonByLaneKey(`work-${name}`);
 		if (json === undefined) return false;
@@ -1557,7 +1557,7 @@ export class WorkGroup {
 	}> {
 		return this.#db
 			.prepare(
-				`SELECT job_id, lane_key, state, branch, worktree_path, updated_at FROM lane_jobs WHERE ${includeQuarantined ? "1=1" : "NOT EXISTS (SELECT 1 FROM broker_quarantine_active q WHERE q.kind = 'work' AND q.subject_id = lane_jobs.job_id)"} ORDER BY updated_at DESC, job_id DESC`,
+				`SELECT job_id, lane_key, state, branch, worktree_path, updated_at FROM lane_jobs WHERE ${includeQuarantined ? "1=1" : "NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'work' AND q.subject_id = lane_jobs.job_id)"} ORDER BY updated_at DESC, job_id DESC`,
 			)
 			.all() as Array<{
 			job_id: string;
@@ -1573,12 +1573,12 @@ export class WorkGroup {
 		const quarantine = (table: string, id: string): string => {
 			if (scope === "all") return "1 = 1";
 			const exists = scope === "quarantined" ? "EXISTS" : "NOT EXISTS";
-			return `${exists} (SELECT 1 FROM broker_quarantine_active q WHERE q.kind = 'work' AND q.subject_id = ${table}.${id})`;
+			return `${exists} (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'work' AND q.subject_id = ${table}.${id})`;
 		};
 		const reportQuarantine =
 			scope === "all"
 				? "1 = 1"
-				: `${scope === "quarantined" ? "EXISTS" : "NOT EXISTS"} (SELECT 1 FROM broker_quarantine_active q WHERE q.kind = 'work' AND q.subject_id = 'lanejob-' || lower(hex(lane_reports.child_name)))`;
+				: `${scope === "quarantined" ? "EXISTS" : "NOT EXISTS"} (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'work' AND q.subject_id = 'lanejob-' || lower(hex(lane_reports.child_name)))`;
 		const read = <T>(sql: string): T[] => {
 			try {
 				return this.#db.prepare(sql).all() as T[];
@@ -1589,13 +1589,13 @@ export class WorkGroup {
 		};
 		return {
 			laneJobs: read<OpenWorkRows["laneJobs"][number]>(
-				`SELECT job_id, lane_key, branch, worktree_path, state, record_json, (SELECT cutover_id FROM broker_quarantine_active q WHERE q.kind = 'work' AND q.subject_id = lane_jobs.job_id) AS cutover_id FROM lane_jobs WHERE ${quarantine("lane_jobs", "job_id")} ORDER BY job_id`,
+				`SELECT job_id, lane_key, branch, worktree_path, state, record_json, (SELECT cutover_id FROM broker_quarantine q WHERE q.kind = 'work' AND q.subject_id = lane_jobs.job_id) AS cutover_id FROM lane_jobs WHERE ${quarantine("lane_jobs", "job_id")} ORDER BY job_id`,
 			),
 			attempts: read<OpenWorkRows["attempts"][number]>(
-				`SELECT op_ref, job_id, lane_key, session_id, version, settled_at, delivery_id, record_json, (SELECT cutover_id FROM broker_quarantine_active q WHERE q.kind = 'work' AND q.subject_id = work_attempt_runtime.job_id) AS cutover_id FROM work_attempt_runtime WHERE ${quarantine("work_attempt_runtime", "job_id")} ORDER BY op_ref`,
+				`SELECT op_ref, job_id, lane_key, session_id, version, settled_at, delivery_id, record_json, (SELECT cutover_id FROM broker_quarantine q WHERE q.kind = 'work' AND q.subject_id = work_attempt_runtime.job_id) AS cutover_id FROM work_attempt_runtime WHERE ${quarantine("work_attempt_runtime", "job_id")} ORDER BY op_ref`,
 			),
 			laneReports: read<OpenWorkRows["laneReports"][number]>(
-				`SELECT report_id, parent_name, child_name, state, body, (SELECT q.cutover_id FROM broker_quarantine_active q WHERE q.kind = 'work' AND q.subject_id = 'lanejob-' || lower(hex(lane_reports.child_name)) LIMIT 1) AS cutover_id FROM lane_reports WHERE state IN ('pending','claimed') AND ${reportQuarantine} ORDER BY report_id`,
+				`SELECT report_id, parent_name, child_name, state, body, (SELECT q.cutover_id FROM broker_quarantine q WHERE q.kind = 'work' AND q.subject_id = 'lanejob-' || lower(hex(lane_reports.child_name)) LIMIT 1) AS cutover_id FROM lane_reports WHERE state IN ('pending','claimed') AND ${reportQuarantine} ORDER BY report_id`,
 			),
 		};
 	}

@@ -1676,7 +1676,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 					break;
 				}
 				const usage =
-					'usage: gajaeway work run|start <name> [--request INBOUND_ID (start only)] [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--successor-of NAME --source-op REF --source-session ID --acknowledge-unresolved (start only; requires --repo and --base FULL_SHA; no --cwd/--resume)] "<task text>"|status <name> [--progress [--limit N] [--json]]|steer <name> <text>|retire <name>|dispose <name> ...|unquarantine <name> --reason TEXT --evidence REF --key KEY [--force] [--dry-run]|jobs|answers list [--json] [--offset N]|answers resolve (--delivery ID|--text ANSWER) REQUEST_ID... [--json]|directive add "<text>"|directive list|directive remove <id>|queue add|list|remove|limit';
+					'usage: gajaeway work run|start <name> [--request INBOUND_ID (start only)] [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--successor-of NAME --source-op REF --source-session ID --acknowledge-unresolved (start only; requires --repo and --base FULL_SHA; no --cwd/--resume)] "<task text>"|status <name> [--progress [--limit N] [--json]]|steer <name> <text>|retire <name>|jobs|answers list [--json] [--offset N]|answers resolve (--delivery ID|--text ANSWER) REQUEST_ID... [--json]|directive add "<text>"|directive list|directive remove <id>|queue add|list|remove|limit';
 				if (command === "answers") {
 					const { params, json } = parseWorkAnswersArgs(args, process.env.GJC_SESSION_ID?.trim());
 					const client = await connectGatewaySocket(parsed.socket);
@@ -1726,55 +1726,6 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 						await client.close();
 					}
 					break;
-				}
-				if (command === "unquarantine") {
-					const [name, ...flags] = args;
-					const values: Record<string, string> = {};
-					let force = false;
-					let dryRun = false;
-					const usage =
-						"usage: gajaeway work unquarantine <name> --reason TEXT --evidence REF --key KEY [--force] [--dry-run]";
-					if (!name || name.startsWith("--")) throw new Error(usage);
-					for (let i = 0; i < flags.length; i++) {
-						const flag = flags[i];
-						if (flag === "--force" && !force) {
-							force = true;
-							continue;
-						}
-						if (flag === "--dry-run" && !dryRun) {
-							dryRun = true;
-							continue;
-						}
-						if (
-							(flag !== "--reason" && flag !== "--evidence" && flag !== "--key") ||
-							values[flag] !== undefined ||
-							i + 1 >= flags.length ||
-							flags[i + 1]!.startsWith("--")
-						)
-							throw new Error(usage);
-						values[flag] = flags[++i]!;
-					}
-					const reason = values["--reason"];
-					const evidence = values["--evidence"];
-					const key = values["--key"];
-					if (!reason || !evidence || !key) throw new Error(usage);
-					const client = await connectGatewaySocket(parsed.socket);
-					try {
-						const callerSessionId = process.env.GJC_SESSION_ID?.trim();
-						const result = await client.request("work.unquarantine", {
-							name,
-							reason,
-							evidence,
-							key,
-							...(force ? { force: true } : {}),
-							...(dryRun ? { dryRun: true } : {}),
-							...(callerSessionId ? { callerSessionId } : {}),
-						});
-						console.log(JSON.stringify(result, null, 2));
-					} finally {
-						await client.close();
-					}
-					return;
 				}
 				if (command === "dispose") {
 					const [name, ...flags] = args;

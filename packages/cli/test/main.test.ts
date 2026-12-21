@@ -2399,52 +2399,6 @@ describe("work operator commands", () => {
 		expect(output.requests).toEqual([]);
 		expect(output.errors.join(" ")).toContain("--reason");
 	});
-	test("work unquarantine forwards explicit evidence, force, dry-run and monitor session", async () => {
-		const output = await run(
-			[
-				"unquarantine",
-				"clawhip-pr374-fixforward",
-				"--reason",
-				"historical cleanup",
-				"--evidence",
-				"git-log:abc123",
-				"--key",
-				"ack-1",
-				"--force",
-				"--dry-run",
-			],
-			{
-				jobId: "job-1",
-				eligible: true,
-				dryRun: true,
-				acknowledgement: { subjectId: "job-1", forced: true, at: "2026-01-01T00:00:00.000Z" },
-			},
-			"monitor-session-1",
-		);
-		expect(output.requests).toEqual([
-			{
-				verb: "work.unquarantine",
-				params: {
-					name: "clawhip-pr374-fixforward",
-					reason: "historical cleanup",
-					evidence: "git-log:abc123",
-					key: "ack-1",
-					force: true,
-					dryRun: true,
-					callerSessionId: "monitor-session-1",
-				},
-			},
-		]);
-		expect(output.closed).toBe(true);
-	});
-	test("work unquarantine requires explicit evidence and key before connecting", async () => {
-		const output = await run(["unquarantine", "fix", "--reason", "cleanup", "--key", "ack-1"], {});
-		expect(output.requests).toEqual([]);
-		expect(output.errors.join(" ")).toContain("--evidence");
-		const missingKey = await run(["unquarantine", "fix", "--reason", "cleanup", "--evidence", "review"], {});
-		expect(missingKey.requests).toEqual([]);
-		expect(missingKey.errors.join(" ")).toContain("--key");
-	});
 	test("work steer refusal is not acceptance", async () => {
 		const output = await run(["steer", "fix", "focus"], { steered: false, reason: "steer_refused:sdk_refused" });
 		expect(output.lines).toEqual(["not steered: steer_refused:sdk_refused"]);

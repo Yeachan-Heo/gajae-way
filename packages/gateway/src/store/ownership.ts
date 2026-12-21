@@ -21,7 +21,6 @@ export const TABLE_OWNER = {
 	broker_authority: "bindings",
 	broker_retired_sessions: "bindings",
 	broker_quarantine: "bindings",
-	broker_quarantine_ack: "bindings",
 	broker_cutovers: "bindings",
 	broker_operations: "bindings",
 	deliveries: "outbox",

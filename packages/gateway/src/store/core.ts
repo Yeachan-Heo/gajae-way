@@ -400,8 +400,7 @@ export class StoreCore {
 		const quarantine = (kind: string, table: string, id: string): string => {
 			if (scope === "all") return "1 = 1";
 			const exists = scope === "quarantined" ? "EXISTS" : "NOT EXISTS";
-			const source = kind === "work" ? "broker_quarantine_active" : "broker_quarantine";
-			return `${exists} (SELECT 1 FROM ${source} q WHERE q.kind = '${kind}' AND q.subject_id = ${table}.${id})`;
+			return `${exists} (SELECT 1 FROM broker_quarantine q WHERE q.kind = '${kind}' AND q.subject_id = ${table}.${id})`;
 		};
 		const read = <T>(sql: string): T[] => {
 			try {
@@ -419,7 +418,7 @@ export class StoreCore {
 			...work,
 			queued: read<OpenWorkRows["queued"][number]>(
 				`SELECT w.id, w.name, w.conversation_origin_key, w.text, q.cutover_id
-				FROM work_queue w LEFT JOIN broker_quarantine_active q ON q.kind = 'work' AND q.subject_id = 'queue:' || w.id
+				FROM work_queue w LEFT JOIN broker_quarantine q ON q.kind = 'work' AND q.subject_id = 'queue:' || w.id
 				WHERE w.state = 'queued' AND ${scope === "all" ? "1 = 1" : scope === "quarantined" ? "q.cutover_id IS NOT NULL" : "q.cutover_id IS NULL"}
 				ORDER BY w.created_at, w.rowid`,
 			),
@@ -430,7 +429,7 @@ export class StoreCore {
 	}
 
 	assertNotQuarantined(kind: string, id: string): void {
-		if (this.#database.query("SELECT 1 FROM broker_quarantine_active WHERE kind = ? AND subject_id = ?").get(kind, id))
+		if (this.#database.query("SELECT 1 FROM broker_quarantine WHERE kind = ? AND subject_id = ?").get(kind, id))
 			throw new BrokerAuthorityError("quarantined");
 	}
 

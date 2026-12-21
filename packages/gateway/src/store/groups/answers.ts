@@ -72,7 +72,7 @@ export class AnswersGroup {
 		return (
 			this.#db
 				.prepare(
-					"SELECT 1 FROM (SELECT kind, subject_id FROM broker_quarantine WHERE kind = 'inbound' UNION ALL SELECT kind, subject_id FROM broker_quarantine_active WHERE kind = 'work') q WHERE (q.kind = 'inbound' AND q.subject_id = ?) OR (q.kind = 'work' AND EXISTS (SELECT 1 FROM requester_answers a, json_each(a.record_json, '$.work') link WHERE a.request_id = ? AND json_extract(link.value, '$.jobId') = q.subject_id)) LIMIT 1",
+					"SELECT 1 FROM broker_quarantine q WHERE (q.kind = 'inbound' AND q.subject_id = ?) OR (q.kind = 'work' AND EXISTS (SELECT 1 FROM requester_answers a, json_each(a.record_json, '$.work') link WHERE a.request_id = ? AND json_extract(link.value, '$.jobId') = q.subject_id)) LIMIT 1",
 				)
 				.get(requestId, requestId) !== null
 		);
