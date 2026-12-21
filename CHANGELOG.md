@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.5.7] - 2026-12-21
+
+### Fixes
+- **gateway**: Send authenticated `session.create` and `session.resume` requests via stdin. GJC 0.23.3 rejected the inline session token with `usage` in 0.5.6. The GJC pin and database schema are unchanged from 0.5.6 (#1015).
+
 ## [0.5.6] - 2026-12-20
 
 ### Features
