@@ -18,6 +18,42 @@ import {
 import { brokerAgentDrift } from "../src/broker-agent/drift";
 import { provisionBrokerAgent, recoverProvision } from "../src/broker-agent/provision";
 
+// Exact stored definition from GJC 0.23.3 packages/ai/src/auth-storage.ts after SQLite drops
+// IF NOT EXISTS, leading whitespace, and the trailing semicolon.
+const CANONICAL_TRIGGER_STORED_SQL_LINES = [
+	"CREATE TRIGGER retire_oauth_rejected_refresh_attempt_on_complete",
+	"\t\t\tAFTER UPDATE OF data ON auth_credentials",
+	"\t\t\tWHEN NEW.credential_type = 'oauth'",
+	"\t\t\t\tAND EXISTS (",
+	"\t\t\t\t\tSELECT 1 FROM oauth_refresh_leases l",
+	"\t\t\t\t\tJOIN oauth_rejected_refresh_attempts m",
+	"\t\t\t\t\t\tON m.credential_id = l.credential_id",
+	"\t\t\t\t\t\tAND m.token_fingerprint = l.token_fingerprint",
+	"\t\t\t\t\tWHERE l.credential_id = NEW.id",
+	"\t\t\t\t)",
+	"\t\t\t\tAND CASE",
+	"\t\t\t\t\tWHEN json_valid(OLD.data) AND json_valid(NEW.data) THEN (",
+	"\t\t\t\t\t\tjson_extract(OLD.data, '$.access') IS NOT json_extract(NEW.data, '$.access')",
+	"\t\t\t\t\t\tOR json_extract(OLD.data, '$.refresh') IS NOT json_extract(NEW.data, '$.refresh')",
+	"\t\t\t\t\t\tOR json_extract(OLD.data, '$.expires') IS NOT json_extract(NEW.data, '$.expires')",
+	"\t\t\t\t\t)",
+	"\t\t\t\t\tELSE 0",
+	"\t\t\t\tEND",
+	"\t\t\tBEGIN",
+	"\t\t\t\tDELETE FROM oauth_rejected_refresh_attempts",
+	"\t\t\t\tWHERE credential_id = NEW.id",
+	"\t\t\t\t\tAND token_fingerprint = (",
+	"\t\t\t\t\t\tSELECT token_fingerprint FROM oauth_refresh_leases WHERE credential_id = NEW.id",
+	"\t\t\t\t\t);",
+	"\t\t\tEND",
+];
+const CANONICAL_TRIGGER_STORED_SQL = CANONICAL_TRIGGER_STORED_SQL_LINES.join("\n");
+const UPSTREAM_CANONICAL_TRIGGER_DDL = [
+	"\t\t\tCREATE TRIGGER IF NOT EXISTS retire_oauth_rejected_refresh_attempt_on_complete",
+	...CANONICAL_TRIGGER_STORED_SQL_LINES.slice(1, -1),
+	"\t\t\tEND;",
+].join("\n");
+
 interface Fixture {
 	readonly root: string;
 	readonly home: string;
@@ -65,6 +101,20 @@ async function provision(f: Fixture, mode: "force" | "update" = "force", source 
 	} finally {
 		await lease.release();
 	}
+}
+
+async function provisionFailure(promise: Promise<unknown>): Promise<{ code: unknown; message: string }> {
+	let failure: unknown;
+	try {
+		await promise;
+	} catch (error) {
+		failure = error;
+	}
+	if (!failure) throw new Error("expected provision to fail");
+	return {
+		code: (failure as { code?: unknown }).code,
+		message: failure instanceof Error ? failure.message : String(failure),
+	};
 }
 
 async function putCredential(path: string, token: string): Promise<void> {
@@ -134,6 +184,53 @@ function credentialRows(path: string): Array<Record<string, unknown>> {
 		return database
 			.query("SELECT provider, credential_type, data FROM auth_credentials ORDER BY provider, credential_type, data")
 			.all() as Array<Record<string, unknown>>;
+	} finally {
+		database.close();
+	}
+}
+
+function installGjcAuthSchema(
+	database: Database,
+	options: {
+		readonly triggers?: readonly string[];
+		readonly credentials?: readonly {
+			readonly id: number;
+			readonly provider: string;
+			readonly credentialType: string;
+			readonly data: string;
+		}[];
+	} = {},
+): void {
+	database.exec(
+		"DROP TABLE IF EXISTS auth_credentials; DROP TABLE IF EXISTS oauth_refresh_leases; DROP TABLE IF EXISTS oauth_rejected_refresh_attempts;",
+	);
+	database.exec(`
+		CREATE TABLE auth_credentials (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			provider TEXT NOT NULL,
+			credential_type TEXT NOT NULL,
+			data TEXT NOT NULL,
+			identity_key TEXT DEFAULT NULL,
+			revision INTEGER NOT NULL DEFAULT 1
+		);
+		CREATE TABLE oauth_refresh_leases (credential_id INTEGER NOT NULL, token_fingerprint TEXT NOT NULL);
+		CREATE TABLE oauth_rejected_refresh_attempts (credential_id INTEGER NOT NULL, token_fingerprint TEXT NOT NULL);
+	`);
+	for (const trigger of options.triggers ?? []) database.exec(trigger);
+	const insert = "INSERT INTO auth_credentials (id, provider, credential_type, data) VALUES (?, ?, ?, ?)";
+	for (const credential of options.credentials ?? []) {
+		database.query(insert).run(credential.id, credential.provider, credential.credentialType, credential.data);
+	}
+}
+
+function credentialTriggers(path: string): Array<{ name: string; sql: string }> {
+	const database = new Database(path, { readonly: true });
+	try {
+		return database
+			.query(
+				"SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND lower(tbl_name) = 'auth_credentials' ORDER BY name",
+			)
+			.all() as Array<{ name: string; sql: string }>;
 	} finally {
 		database.close();
 	}
@@ -1580,6 +1677,264 @@ describe("broker agent allowlist provisioning", () => {
 		expect(manifest.version).toBe(3);
 		const drift = await brokerAgentDrift({ home: f.home, agentDir: f.agentDir, source: f.source });
 		expect(drift.entries.find((entry) => entry.name === "agent.db")?.state).toBe("in_sync");
+	});
+
+	test("canonical GJC trigger is preserved and remains functional across re-provisioning", async () => {
+		const f = await fixture();
+		const sourcePath = join(f.source, "agent.db");
+		const sourceDb = new Database(sourcePath);
+		try {
+			installGjcAuthSchema(sourceDb, {
+				triggers: [UPSTREAM_CANONICAL_TRIGGER_DDL],
+				credentials: [
+					{ id: 1, provider: "github", credentialType: "api_key", data: "operator-github-key" },
+					{
+						id: 2,
+						provider: "anthropic",
+						credentialType: "oauth",
+						data: '{"access":"operator-access","refresh":"operator-refresh","expires":1}',
+					},
+				],
+			});
+		} finally {
+			sourceDb.close();
+		}
+		const sourceDigest = await fileDigest(sourcePath);
+
+		await expect(provision(f, "force")).resolves.toMatchObject({ status: "ok" });
+		const brokerPath = join(f.agentDir, "agent.db");
+		expect(credentialRows(brokerPath)).toEqual([
+			{ provider: "github", credential_type: "api_key", data: "operator-github-key" },
+		]);
+		expect(credentialRows(sourcePath)).toContainEqual({
+			provider: "anthropic",
+			credential_type: "oauth",
+			data: '{"access":"operator-access","refresh":"operator-refresh","expires":1}',
+		});
+		expect(await fileDigest(sourcePath)).toBe(sourceDigest);
+		expect(credentialTriggers(brokerPath)).toEqual([
+			{ name: "retire_oauth_rejected_refresh_attempt_on_complete", sql: CANONICAL_TRIGGER_STORED_SQL },
+		]);
+
+		// Simulate a broker-owned login, then re-provision so the broker row is merged into a fresh copy.
+		const brokerDb = new Database(brokerPath);
+		try {
+			brokerDb
+				.query("INSERT INTO auth_credentials (id, provider, credential_type, data) VALUES (?, ?, ?, ?)")
+				.run(3, "openai-codex", "oauth", '{"access":"broker-access","refresh":"broker-refresh","expires":10}');
+		} finally {
+			brokerDb.close();
+		}
+		await expect(provision(f, "force")).resolves.toMatchObject({ status: "ok" });
+		expect(credentialRows(brokerPath)).toEqual([
+			{ provider: "github", credential_type: "api_key", data: "operator-github-key" },
+			{
+				provider: "openai-codex",
+				credential_type: "oauth",
+				data: '{"access":"broker-access","refresh":"broker-refresh","expires":10}',
+			},
+		]);
+		expect(credentialTriggers(brokerPath)).toEqual([
+			{ name: "retire_oauth_rejected_refresh_attempt_on_complete", sql: CANONICAL_TRIGGER_STORED_SQL },
+		]);
+
+		const exercised = new Database(brokerPath);
+		try {
+			const brokerRow = exercised.query("SELECT id FROM auth_credentials WHERE provider = 'openai-codex'").get() as {
+				id: number;
+			};
+			exercised
+				.query("INSERT INTO oauth_refresh_leases (credential_id, token_fingerprint) VALUES (?, ?)")
+				.run(brokerRow.id, "match-fp");
+			exercised
+				.query(
+					"INSERT INTO oauth_rejected_refresh_attempts (credential_id, token_fingerprint) VALUES (?, ?), (?, ?), (?, ?)",
+				)
+				.run(brokerRow.id, "match-fp", brokerRow.id, "other-fp", brokerRow.id + 100, "match-fp");
+			exercised
+				.query("UPDATE auth_credentials SET data = ? WHERE id = ?")
+				.run('{"access":"broker-access-refreshed","refresh":"broker-refresh","expires":20}', brokerRow.id);
+			expect(
+				exercised
+					.query(
+						"SELECT credential_id, token_fingerprint FROM oauth_rejected_refresh_attempts ORDER BY credential_id, token_fingerprint",
+					)
+					.all(),
+			).toEqual([
+				{ credential_id: brokerRow.id, token_fingerprint: "other-fp" },
+				{ credential_id: brokerRow.id + 100, token_fingerprint: "match-fp" },
+			]);
+		} finally {
+			exercised.close();
+		}
+		expect(await fileDigest(sourcePath)).toBe(sourceDigest);
+	});
+
+	test("provisioning rejects a same-name altered canonical trigger definition", async () => {
+		const f = await fixture();
+		const sourcePath = join(f.source, "agent.db");
+		const alteredTrigger = UPSTREAM_CANONICAL_TRIGGER_DDL.replace(
+			"NEW.credential_type = 'oauth'",
+			"NEW.credential_type = 'api_key'",
+		);
+		expect(alteredTrigger).not.toBe(UPSTREAM_CANONICAL_TRIGGER_DDL);
+		const sourceDb = new Database(sourcePath);
+		try {
+			installGjcAuthSchema(sourceDb, {
+				triggers: [alteredTrigger],
+				credentials: [
+					{ id: 1, provider: "github", credentialType: "api_key", data: "operator-github-key" },
+					{ id: 2, provider: "anthropic", credentialType: "oauth", data: "operator-anthropic-oauth" },
+				],
+			});
+		} finally {
+			sourceDb.close();
+		}
+		const sourceDigest = await fileDigest(sourcePath);
+
+		const failure = await provisionFailure(provision(f, "force"));
+		expect(failure.code).toBe("broker_agent_failed_restored");
+		expect(failure.message).toContain("verified canonical definition");
+		expect(await Bun.file(homeLayout(f.home).brokerProvisionManifest).exists()).toBe(false);
+		expect(await Bun.file(join(f.agentDir, "agent.db")).exists()).toBe(false);
+		expect(await fileDigest(sourcePath)).toBe(sourceDigest);
+		expect(credentialRows(sourcePath)).toContainEqual({
+			provider: "anthropic",
+			credential_type: "oauth",
+			data: "operator-anthropic-oauth",
+		});
+		const leftovers = (await readdir(homeLayout(f.home).brokerProvisionDir)).filter(
+			(name) => name.startsWith("gen-") || name.startsWith("prev-") || name === "journal.json",
+		);
+		expect(leftovers).toEqual([]);
+	});
+
+	test("trigger validation rejects a same-name altered definition before any DELETE in the copy", async () => {
+		const f = await fixture();
+		const sourcePath = join(f.source, "agent.db");
+		const sourceDb = new Database(sourcePath);
+		try {
+			installGjcAuthSchema(sourceDb, {
+				triggers: [
+					"CREATE TRIGGER retire_oauth_rejected_refresh_attempt_on_complete BEFORE DELETE ON auth_credentials BEGIN SELECT RAISE(ABORT, 'delete-attempted'); END;",
+				],
+				credentials: [
+					{ id: 1, provider: "github", credentialType: "api_key", data: "operator-github-key" },
+					{ id: 2, provider: "anthropic", credentialType: "oauth", data: "operator-anthropic-oauth" },
+				],
+			});
+		} finally {
+			sourceDb.close();
+		}
+		const sourceDigest = await fileDigest(sourcePath);
+		const destination = join(f.root, "staged-copy.db");
+
+		let message = "";
+		try {
+			snapshotAgentDbWithoutRotatingCredentials(sourcePath, destination);
+		} catch (error) {
+			message = error instanceof Error ? error.message : String(error);
+		}
+		expect(message).toContain("verified canonical definition");
+		expect(message).not.toContain("delete-attempted");
+		expect(credentialRows(destination)).toContainEqual({
+			provider: "anthropic",
+			credential_type: "oauth",
+			data: "operator-anthropic-oauth",
+		});
+		expect(await fileDigest(sourcePath)).toBe(sourceDigest);
+	});
+
+	test("provisioning rejects canonical plus unexpected auth_credentials triggers", async () => {
+		const f = await fixture();
+		const sourcePath = join(f.source, "agent.db");
+		const sourceDb = new Database(sourcePath);
+		try {
+			installGjcAuthSchema(sourceDb, {
+				triggers: [
+					UPSTREAM_CANONICAL_TRIGGER_DDL,
+					"CREATE TRIGGER unexpected_auth_trigger AFTER DELETE ON auth_credentials BEGIN SELECT 1; END;",
+				],
+				credentials: [
+					{ id: 1, provider: "github", credentialType: "api_key", data: "operator-github-key" },
+					{ id: 2, provider: "anthropic", credentialType: "oauth", data: "operator-anthropic-oauth" },
+				],
+			});
+		} finally {
+			sourceDb.close();
+		}
+		const sourceDigest = await fileDigest(sourcePath);
+
+		const failure = await provisionFailure(provision(f, "force"));
+		expect(failure.code).toBe("broker_agent_failed_restored");
+		expect(failure.message).toContain("verified canonical definition");
+		expect(await Bun.file(homeLayout(f.home).brokerProvisionManifest).exists()).toBe(false);
+		expect(await Bun.file(join(f.agentDir, "agent.db")).exists()).toBe(false);
+		expect(await fileDigest(sourcePath)).toBe(sourceDigest);
+	});
+
+	test("no-rotating-row source with canonical plus unexpected trigger fails before broker merge and preserves prior broker", async () => {
+		const f = await fixture();
+		const sourcePath = join(f.source, "agent.db");
+		const seedSource = new Database(sourcePath);
+		try {
+			installGjcAuthSchema(seedSource, {
+				triggers: [UPSTREAM_CANONICAL_TRIGGER_DDL],
+				credentials: [{ id: 1, provider: "github", credentialType: "api_key", data: "operator-github-key" }],
+			});
+		} finally {
+			seedSource.close();
+		}
+		await expect(provision(f, "force")).resolves.toMatchObject({ status: "ok" });
+		const brokerPath = join(f.agentDir, "agent.db");
+		const manifestPath = homeLayout(f.home).brokerProvisionManifest;
+		expect(credentialRows(brokerPath)).toEqual([
+			{ provider: "github", credential_type: "api_key", data: "operator-github-key" },
+		]);
+		expect(credentialTriggers(brokerPath)).toEqual([
+			{ name: "retire_oauth_rejected_refresh_attempt_on_complete", sql: CANONICAL_TRIGGER_STORED_SQL },
+		]);
+
+		const brokerDb = new Database(brokerPath);
+		try {
+			brokerDb
+				.query("INSERT INTO auth_credentials (id, provider, credential_type, data) VALUES (?, ?, ?, ?)")
+				.run(10, "openai-codex", "oauth", "broker-openai-oauth");
+		} finally {
+			brokerDb.close();
+		}
+		const brokerDigest = await fileDigest(brokerPath);
+		const manifestBytes = await readFile(manifestPath, "utf8");
+
+		const sourceDb = new Database(sourcePath);
+		try {
+			sourceDb.exec(
+				"CREATE TRIGGER reject_merge_insert BEFORE INSERT ON auth_credentials BEGIN SELECT RAISE(ABORT, 'unexpected merge insert'); END;",
+			);
+		} finally {
+			sourceDb.close();
+		}
+		expect(credentialRows(sourcePath)).toEqual([
+			{ provider: "github", credential_type: "api_key", data: "operator-github-key" },
+		]);
+		const sourceDigest = await fileDigest(sourcePath);
+
+		const failure = await provisionFailure(provision(f, "force"));
+		expect(failure.code).toBe("broker_agent_failed_restored");
+		expect(failure.message).toContain("verified canonical definition");
+		expect(failure.message).not.toContain("unexpected merge insert");
+		expect(await fileDigest(brokerPath)).toBe(brokerDigest);
+		expect(await readFile(manifestPath, "utf8")).toBe(manifestBytes);
+		expect(credentialRows(brokerPath)).toContainEqual({
+			provider: "openai-codex",
+			credential_type: "oauth",
+			data: "broker-openai-oauth",
+		});
+		expect(await fileDigest(sourcePath)).toBe(sourceDigest);
+		const leftovers = (await readdir(homeLayout(f.home).brokerProvisionDir)).filter(
+			(name) => name.startsWith("gen-") || name.startsWith("prev-") || name === "journal.json",
+		);
+		expect(leftovers).toEqual([]);
 	});
 
 	test("provisioning fails closed when a source trigger suppresses rotating OAuth deletion", async () => {
