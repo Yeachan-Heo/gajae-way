@@ -23,7 +23,8 @@ const UNLINKED_REQUESTER_ANSWER =
 	"NOT EXISTS (SELECT 1 FROM requester_answers a WHERE a.delivery_id = deliveries.delivery_id AND a.state = 'open')";
 const LINKED_REQUESTER_ANSWER =
 	"EXISTS (SELECT 1 FROM requester_answers a WHERE a.delivery_id = deliveries.delivery_id AND a.state = 'open')";
-/** An unattempted requester answer handed to an adapter but never acknowledged cannot be replayed safely; expire it. */
+/** An unattempted requester answer handed to an adapter but never acknowledged cannot be replayed safely; expire it.
+ * markInflight refreshes updated_at, so the ACK window starts at the adapter handoff, not at enqueue. */
 const UNATTEMPTED_LINKED_REQUESTER_ANSWER_INFLIGHT = `state = 'inflight' AND attempts = 0 AND ${LINKED_REQUESTER_ANSWER}`;
 
 /** Keep terminal claim evidence until the trigger and its late-text watch are finished.
@@ -353,12 +354,14 @@ export class OutboxGroup {
 
 	expireStale(tx: WriteTx, freshnessMs: number, now = Date.now()): ExpiredDeliveryRow[] {
 		const before = new Date(now - freshnessMs).toISOString();
-		const linkedBefore = new Date(now - Math.min(freshnessMs, ACK_TIMEOUT_MS)).toISOString();
+		// A handoff starts the ACK window; a base-persisted row dispatched after upgrade must get the
+		// full window from markInflight even when its created_at is already older than it.
+		const ackBefore = new Date(now - ACK_TIMEOUT_MS).toISOString();
 		const expiredAt = new Date(now).toISOString();
-		const stale = `state NOT IN ('confirmed', 'expired') AND ((created_at < ? AND (state = 'pending' OR ${UNLINKED_REQUESTER_ANSWER})) OR (${UNATTEMPTED_LINKED_REQUESTER_ANSWER_INFLIGHT} AND created_at < ?))`;
+		const stale = `state NOT IN ('confirmed', 'expired') AND ((created_at < ? AND (state = 'pending' OR ${UNLINKED_REQUESTER_ANSWER})) OR (${UNATTEMPTED_LINKED_REQUESTER_ANSWER_INFLIGHT} AND updated_at < ?))`;
 		const rows = this.#db
 			.prepare(`SELECT delivery_id, origin_key, attempts, last_error FROM deliveries WHERE ${stale}`)
-			.all(before, linkedBefore) as Array<{
+			.all(before, ackBefore) as Array<{
 			delivery_id: string;
 			origin_key: string;
 			attempts: number;
@@ -367,7 +370,7 @@ export class OutboxGroup {
 		if (rows.length === 0) return [];
 		this.#db
 			.prepare(`UPDATE deliveries SET state = 'expired', updated_at = ? WHERE ${stale}`)
-			.run(tx, expiredAt, before, linkedBefore);
+			.run(tx, expiredAt, before, ackBefore);
 		for (const row of rows) {
 			this.#releaseFacts(tx, row.delivery_id);
 			this.#journal.record(tx, "delivery", row.delivery_id, "delivery_expired");

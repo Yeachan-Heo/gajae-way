@@ -251,11 +251,11 @@ export class AnswersGroup {
 				const previous = this.#db
 					.prepare("SELECT state, attempts FROM deliveries WHERE delivery_id = ?")
 					.get(row.deliveryId) as { state: string; attempts: number } | null;
-				// A confirmed delivery proves the requester was answered; it may supersede a correlated
-				// delivery that never reached an adapter attempt (or was already expired unattempted).
-				const supersedable =
-					delivery.state === "confirmed" &&
-					(previous === null || (previous.state !== "confirmed" && previous.attempts === 0));
+				// Only a still-queued delivery proves no adapter could have posted it: markInflight is the
+				// handoff, and it leaves attempts at 0 until the adapter reports a failure. An inflight or
+				// expired correlated delivery may already be visible in the channel, so a confirmed
+				// replacement cannot supersede it without discarding that evidence.
+				const supersedable = delivery.state === "confirmed" && previous?.state === "pending" && previous.attempts === 0;
 				if (!supersedable) {
 					if (previous?.state === "expired") throw expiredAnswerError(row.deliveryId);
 					throw new ProtocolError(

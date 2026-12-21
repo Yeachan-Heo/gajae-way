@@ -453,7 +453,67 @@ test("requester answer delivery redacts an echoed session-principal bearer", asy
 	}
 }, 30_000);
 
-test("a confirmed normal reply supersedes a stuck requester-answer delivery", async () => {
+test("a confirmed normal reply supersedes a pending unattempted requester-answer delivery", async () => {
+	const f = await answerServerFixture();
+	const { config, db, workspace, key, requestId, callerSessionId, token } = f;
+	const client = await wire(config.socketPath, { sessionToken: token });
+	try {
+		const start = await client.request("work.start", {
+			name: "review",
+			text: "Review",
+			cwd: workspace,
+			requestId,
+			callerSessionId,
+		});
+		expect(start.error).toBeUndefined();
+		// No matching adapter is connected: the linked answer stays queued, which is the only
+		// state that proves no adapter could have posted it.
+		const answer = await client.request("work.answers", {
+			action: "resolve",
+			requestIds: [requestId],
+			callerSessionId,
+			text: "Answer that was never handed off",
+		});
+		expect(answer.error).toBeUndefined();
+		const queuedId = answer.result.answers[0].deliveryId;
+		expect(db.outbox.get(queuedId)?.state).toBe("pending");
+		const terminalId = "gw-t-confirmed";
+		const threadOrigin = {
+			platform: "slack" as const,
+			kind: "thread" as const,
+			conversationId: requestId,
+			parentId: "C123456",
+		};
+		db.transaction((tx) => {
+			db.outbox.enqueue(tx, {
+				deliveryId: terminalId,
+				turnId: terminalId,
+				originKey: originKey(threadOrigin),
+				coordinatorOriginKey: key,
+				payloadJson: JSON.stringify({
+					origin: threadOrigin,
+					text: "Answer that was never handed off",
+					turnId: terminalId,
+					deliveryId: terminalId,
+				}),
+			});
+			db.outbox.confirm(tx, terminalId);
+		});
+		const resolved = await client.request("work.answers", {
+			action: "resolve",
+			requestIds: [requestId],
+			deliveryId: terminalId,
+			callerSessionId,
+		});
+		expect(resolved.error).toBeUndefined();
+		expect(db.answers.get(requestId)).toMatchObject({ state: "delivered", deliveryId: terminalId });
+		expect(db.outbox.get(queuedId)?.state).toBe("expired");
+	} finally {
+		client.close();
+	}
+}, 30_000);
+
+test("a confirmed normal reply does not supersede a handed-off requester-answer delivery", async () => {
 	const f = await answerServerFixture();
 	const { config, db, workspace, key, requestId, callerSessionId, token } = f;
 	const client = await wire(config.socketPath, { sessionToken: token });
@@ -471,16 +531,17 @@ test("a confirmed normal reply supersedes a stuck requester-answer delivery", as
 			action: "resolve",
 			requestIds: [requestId],
 			callerSessionId,
-			text: "Answer that stayed inflight",
+			text: "Answer handed to the adapter",
 		});
 		expect(answer.error).toBeUndefined();
-		const stuckId = answer.result.answers[0].deliveryId;
+		const inflightId = answer.result.answers[0].deliveryId;
 		await eventually(
-			() => destination.frames.some((frame) => frame.event === "chat.message" && frame.payload.deliveryId === stuckId),
+			() =>
+				destination.frames.some((frame) => frame.event === "chat.message" && frame.payload.deliveryId === inflightId),
 			Boolean,
-			"stuck requester answer dispatch",
+			"requester answer dispatch",
 		);
-		expect(db.outbox.get(stuckId)).toMatchObject({ state: "inflight", attempts: 0 });
+		expect(db.outbox.get(inflightId)).toMatchObject({ state: "inflight", attempts: 0 });
 		const terminalId = "gw-t-confirmed";
 		const threadOrigin = {
 			platform: "slack" as const,
@@ -496,7 +557,7 @@ test("a confirmed normal reply supersedes a stuck requester-answer delivery", as
 				coordinatorOriginKey: key,
 				payloadJson: JSON.stringify({
 					origin: threadOrigin,
-					text: "Answer that stayed inflight",
+					text: "Answer handed to the adapter",
 					turnId: terminalId,
 					deliveryId: terminalId,
 				}),
@@ -509,9 +570,10 @@ test("a confirmed normal reply supersedes a stuck requester-answer delivery", as
 			deliveryId: terminalId,
 			callerSessionId,
 		});
-		expect(resolved.error).toBeUndefined();
-		expect(db.answers.get(requestId)).toMatchObject({ state: "delivered", deliveryId: terminalId });
-		expect(db.outbox.get(stuckId)?.state).toBe("expired");
+		expect(resolved.error?.code).toBe("invalid_params");
+		expect(resolved.error?.message).toContain("already has a correlated delivery");
+		expect(db.outbox.get(inflightId)?.state).toBe("inflight");
+		expect(db.answers.get(requestId)).toMatchObject({ state: "open", deliveryId: inflightId });
 	} finally {
 		destination.close();
 		client.close();

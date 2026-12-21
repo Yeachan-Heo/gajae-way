@@ -401,49 +401,93 @@ test("only explicitly correlated confirmed delivery closes; restart does not res
 	expect(f.answers().answers[0].acknowledgedAt).toBeNull();
 });
 
-test("stuck unattempted requester answer expires and a confirmed coordinator reply supersedes it", async () => {
+test("a confirmed coordinator reply supersedes a pending unattempted requester answer", async () => {
 	const f = await fixture();
 	await f.start();
-	f.answers({ action: "resolve", requestIds: ["request-1"], text: "Stuck answer" });
-	const stuckId = required(f.sent[0].deliveryId);
-	f.db.transaction((tx) => f.db.outbox.markInflight(tx, stuckId));
-	expect(f.db.outbox.get(stuckId)).toMatchObject({ state: "inflight", attempts: 0 });
+	f.answers({ action: "resolve", requestIds: ["request-1"], text: "Queued answer" });
+	const queuedId = required(f.sent[0].deliveryId);
+	expect(f.db.outbox.get(queuedId)?.state).toBe("pending");
 	f.delivery("gw-t-confirmed");
 	f.db.transaction((tx) => f.db.outbox.confirm(tx, "gw-t-confirmed"));
 	const resolved = f.answers({ action: "resolve", requestIds: ["request-1"], deliveryId: "gw-t-confirmed" });
 	expect(resolved.answers[0]).toMatchObject({ state: "delivered", deliveryId: "gw-t-confirmed" });
-	expect(f.db.outbox.get(stuckId)?.state).toBe("expired");
+	expect(f.db.outbox.get(queuedId)?.state).toBe("expired");
 	expect(f.sent).toHaveLength(1);
 });
 
-test("an unattempted inflight requester-answer delivery expires after the ack timeout", async () => {
+test("an inflight requester answer with zero attempts stays ambiguous and is not superseded", async () => {
 	const f = await fixture();
 	await f.start();
-	f.answers({ action: "resolve", requestIds: ["request-1"], text: "Stuck answer" });
-	const id = required(f.sent[0].deliveryId);
-	const delivery = new DeliveryService(f.db);
-	delivery.markInflight(id);
-	const createdAt = Date.parse(required(delivery.get(id)).createdAt);
-	const sweep = delivery.sweep(createdAt + ACK_TIMEOUT_MS + 1_000, false, true);
-	expect(sweep.expired.map((row) => row.deliveryId)).toContain(id);
-	expect(delivery.get(id)?.state).toBe("expired");
-	expect(sweep.payloads.some((payload) => payload.deliveryId === id)).toBe(false);
-	expect(f.db.answers.get("request-1")).toMatchObject({ state: "open", deliveryId: id });
+	f.answers({ action: "resolve", requestIds: ["request-1"], text: "Answer in flight" });
+	const inflightId = required(f.sent[0].deliveryId);
+	f.db.transaction((tx) => f.db.outbox.markInflight(tx, inflightId));
+	expect(f.db.outbox.get(inflightId)).toMatchObject({ state: "inflight", attempts: 0 });
+	f.delivery("gw-t-confirmed");
+	f.db.transaction((tx) => f.db.outbox.confirm(tx, "gw-t-confirmed"));
+	expect(() => f.answers({ action: "resolve", requestIds: ["request-1"], deliveryId: "gw-t-confirmed" })).toThrow(
+		"already has a correlated delivery",
+	);
+	expect(f.db.answers.get("request-1")).toMatchObject({
+		state: "open",
+		deliveryId: inflightId,
+		blocker: "delivery_unconfirmed",
+	});
+	expect(f.db.outbox.get(inflightId)?.state).toBe("inflight");
 });
 
-test("an expired unattempted requester deliverable is superseded by a confirmed reply", async () => {
+test("an ack-timeout-expired requester answer stays ambiguous and is not superseded", async () => {
 	const f = await fixture();
 	await f.start();
-	f.answers({ action: "resolve", requestIds: ["request-1"], text: "Stuck answer" });
+	f.answers({ action: "resolve", requestIds: ["request-1"], text: "Answer handed off" });
 	const id = required(f.sent[0].deliveryId);
 	f.db.transaction((tx) => f.db.outbox.markInflight(tx, id));
 	f.db.transaction((tx) => f.db.outbox.expireStale(tx, 1000, Date.now() + ACK_TIMEOUT_MS + 1_000));
 	expect(f.db.outbox.get(id)?.state).toBe("expired");
 	f.delivery("gw-t-confirmed");
 	f.db.transaction((tx) => f.db.outbox.confirm(tx, "gw-t-confirmed"));
-	const resolved = f.answers({ action: "resolve", requestIds: ["request-1"], deliveryId: "gw-t-confirmed" });
-	expect(resolved.answers[0]).toMatchObject({ state: "delivered", deliveryId: "gw-t-confirmed" });
-	expect(f.db.outbox.get(id)?.state).toBe("expired");
+	expect(() => f.answers({ action: "resolve", requestIds: ["request-1"], deliveryId: "gw-t-confirmed" })).toThrow(
+		`gajaeway ops redeliver ${id}`,
+	);
+	expect(f.db.answers.get("request-1")).toMatchObject({ state: "open", deliveryId: id });
+});
+
+test("a linked inflight requester answer expires after a full ack window from handoff, not creation", async () => {
+	const f = await fixture();
+	await f.start();
+	// Base-persisted pending row: enqueued long before the upgraded adapter could hand it off.
+	const created = Date.now() - 2 * 60 * 60_000;
+	const id = "requester-answer-base-pending";
+	f.db.transaction((tx) =>
+		f.db.outbox.enqueue(
+			tx,
+			{
+				deliveryId: id,
+				turnId: id,
+				originKey: key,
+				coordinatorOriginKey: key,
+				payloadJson: JSON.stringify({ origin, text: "Base-persisted answer", turnId: id, deliveryId: id }),
+			},
+			created,
+		),
+	);
+	const answer = required(f.db.answers.get("request-1"));
+	f.db.transaction((tx) =>
+		f.db.answers.put(tx, {
+			...answer,
+			deliveryId: id,
+			blocker: "delivery_unconfirmed",
+			nextAction: "reconcile_delivery",
+		}),
+	);
+	const delivery = new DeliveryService(f.db);
+	const handoff = Date.now();
+	delivery.markInflight(id);
+	const early = delivery.sweep(handoff + ACK_TIMEOUT_MS - 5_000, false, false);
+	expect(early.expired.map((row) => row.deliveryId)).not.toContain(id);
+	expect(delivery.get(id)?.state).toBe("inflight");
+	const late = delivery.sweep(handoff + ACK_TIMEOUT_MS + 5_000, false, false);
+	expect(late.expired.map((row) => row.deliveryId)).toContain(id);
+	expect(delivery.get(id)?.state).toBe("expired");
 });
 
 test("ambiguous correlated delivery stays open and is not blindly retried", async () => {

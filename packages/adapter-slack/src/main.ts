@@ -786,7 +786,6 @@ export class ReconnectingGateway implements GatewayClientLike {
 
 	adoptClient(client: GatewayClientLike): void {
 		const previous = this.#client;
-		if (previous !== undefined && previous !== client) void previous.close?.().catch(() => {});
 		++this.#connectionGeneration;
 		clearTimeout(this.#reconnectTimer);
 		clearTimeout(this.#monitorTimer);
@@ -794,6 +793,7 @@ export class ReconnectingGateway implements GatewayClientLike {
 		this.#client = client;
 		this.#attempt = 0;
 		this.#deliveryOff?.();
+		if (previous !== undefined && previous !== client) this.#retire(previous);
 		// Old in-flight Slack writes still own their place across a gateway reconnect.
 		settlementQueues.set(client, this.#settlements);
 		const off = subscribeSlackDeliveries(
@@ -824,6 +824,18 @@ export class ReconnectingGateway implements GatewayClientLike {
 		void this.#drainEdits().then(() => {
 			if (this.#client === client && generation === this.#connectionGeneration) this.onConnected?.();
 		});
+	}
+
+	/**
+	 * Detach a superseded connection and close its transport only after its settlements drain.
+	 * A delivery posts to Slack and then confirms through the client it arrived on, so closing
+	 * that client mid-settlement strands the receipt and lets reconnect replay a posted answer.
+	 */
+	#retire(client: GatewayClientLike): void {
+		void this.#settlements
+			.drain()
+			.then(() => client.close?.())
+			.catch(() => {});
 	}
 
 	/**
@@ -1128,9 +1140,10 @@ export class ReconnectingGateway implements GatewayClientLike {
 		this.#deliveryOff?.();
 		this.#deliveryOff = undefined;
 		clearTimeout(this.#monitorTimer);
-		// Leave no zombie gateway connection behind: it would still advertise this adapter's
-		// platform and could capture requester-answer deliveries that only the live link can post.
-		if (stale !== undefined) void stale.close?.().catch(() => {});
+		// Leave no zombie gateway connection behind, but never close one that is still settling a
+		// delivery: it would still advertise this adapter's platform and could capture
+		// requester-answer deliveries that only the live link can post.
+		if (stale !== undefined) this.#retire(stale);
 		const delay = Math.min(30_000, this.reconnectDelayMs * 2 ** Math.min(this.#attempt++, 6));
 		const jitter = Math.floor(Math.random() * Math.max(1, delay / 4));
 		console.log(`Slack adapter gateway reconnecting in ${delay + jitter}ms.`);
