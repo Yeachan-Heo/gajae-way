@@ -55,7 +55,7 @@ import {
 	settleAwaitingChecks,
 	transitionToAwaitingChecks,
 } from "@gajae-gateway/subsession";
-import type { GjcModelSelection, WorkCommonsConfig } from "../config";
+import { DEFAULT_WORK_HELD_WAIT_LIMIT_MS, type GjcModelSelection, type WorkCommonsConfig } from "../config";
 import { buildDeliveryPayload } from "../delivery/delivery";
 import { BrokerAuthorityError, type Store } from "../store";
 import { ANSWER_CHECK_MS } from "../store/groups/answers";
@@ -465,6 +465,14 @@ interface Observer {
 	wakeRequested?: boolean;
 	touchedAt?: number;
 	turnEndObservedAt?: string;
+	/** Elapsed time of completed awaited-jobs holds in this attempt. */
+	heldWaitMs?: number;
+	/** Start of the open awaited-jobs hold, cleared on `awaited-jobs-resume`. */
+	heldSince?: number;
+	/** The attempt crossed the held-wait limit and is being aborted. */
+	heldExceeded?: boolean;
+	/** The abort was issued (or the host had no active turn); it is not sent again. */
+	heldAborted?: boolean;
 	/** Earliest next directive reconciliation retry while delivery remains unconfirmed. */
 	directiveRetryAt?: number;
 	/** First of an unbroken run of host-gone verdicts; any other observation resets it. */
@@ -544,6 +552,8 @@ export interface WorkLaneManagerOptions {
 	readonly waitTimeoutMs?: number;
 	/** How long consecutive host-gone verdicts must persist before a live observer settles `host_lost`. */
 	readonly hostLostGraceMs?: number;
+	/** Held awaited-jobs wait allowed per attempt before the gateway aborts the turn. */
+	readonly heldWaitLimitMs?: number;
 	readonly now?: () => number;
 	readonly checkStatusClient?: CheckStatusClient;
 	/**
@@ -3412,6 +3422,37 @@ export class WorkLaneManager {
 		this.#observerDisposals.add(disposal);
 		return disposal;
 	}
+	/** Records gjc's awaited-jobs hold boundaries and latches the per-attempt held-time limit. */
+	#observeHeldNotice(observer: Observer, source: "awaited-jobs-wait" | "awaited-jobs-resume"): void {
+		if (source === "awaited-jobs-wait") {
+			observer.heldSince ??= this.#now();
+		} else if (observer.heldSince !== undefined) {
+			observer.heldWaitMs = this.#heldWaitMs(observer);
+			observer.heldSince = undefined;
+		}
+		if (this.#heldWaitMs(observer) >= (this.#options.heldWaitLimitMs ?? DEFAULT_WORK_HELD_WAIT_LIMIT_MS))
+			observer.heldExceeded = true;
+	}
+	#heldWaitMs(observer: Observer): number {
+		return (observer.heldWaitMs ?? 0) + (observer.heldSince === undefined ? 0 : this.#now() - observer.heldSince);
+	}
+	/** Sends `turn.abort` once the held-wait limit is crossed; a failed abort is retried on the next tick. */
+	async #abortHeldAttempt(observer: Observer, runtime: WorkAttemptRuntime): Promise<void> {
+		try {
+			const aborted = await this.#port.abortTurn({
+				sessionId: runtime.sessionId,
+				repo: runtime.cwd,
+				...(observer.tail ? { relay: observer.tail } : {}),
+			});
+			if (!this.#writeCurrent(observer)) return;
+			observer.heldAborted = true;
+			console.error(
+				`work_held_wait_exceeded opRef=${runtime.opRef} heldMs=${this.#heldWaitMs(observer)} aborted=${aborted}`,
+			);
+		} catch (error) {
+			console.error(`work_held_wait_abort_failed opRef=${runtime.opRef} reason=${failureReason(error)}`);
+		}
+	}
 	/** Counts the failure and reports it once per distinct reason instead of on every poll. */
 	#failed(observer: Observer, error: unknown): void {
 		const opRef = observer.runtime.opRef;
@@ -3483,6 +3524,11 @@ export class WorkLaneManager {
 				},
 				onFrame: (frame) => {
 					if (!this.#writeCurrent(observer)) return;
+					if (frame.kind === "notice") {
+						const source = typeof frame.payload.source === "string" ? frame.payload.source : undefined;
+						if (source === "awaited-jobs-wait" || source === "awaited-jobs-resume")
+							this.#observeHeldNotice(observer, source);
+					}
 					if (
 						(frame.kind === "agent_end" || frame.kind === "agent_failed") &&
 						(frame.commandId !== undefined || frame.turnId !== undefined)
@@ -3655,6 +3701,15 @@ export class WorkLaneManager {
 		if (!this.#writeCurrent(observer)) return;
 		let runtime = this.#db.work.workAttemptGet(observer.runtime.opRef)!;
 		if (runtime.settledAt) return;
+		if (
+			!observer.heldExceeded &&
+			this.#heldWaitMs(observer) >= (this.#options.heldWaitLimitMs ?? DEFAULT_WORK_HELD_WAIT_LIMIT_MS)
+		)
+			observer.heldExceeded = true;
+		if (observer.heldExceeded && !observer.heldAborted && observer.turnEndObservedAt === undefined) {
+			await this.#abortHeldAttempt(observer, runtime);
+			if (!this.#writeCurrent(observer)) return;
+		}
 		const unresolvedReceipt = unresolvedTerminalReceipt(runtime.terminal) && runtime.turnEndObservedAt === undefined;
 		if (!runtime.terminal || unresolvedReceipt) this.#attach(observer);
 		// A saved SDK terminal is still incomplete without execution-end proof.
@@ -3692,6 +3747,10 @@ export class WorkLaneManager {
 			let terminal = status
 				? terminalEvidence(status, this.#at())
 				: { kind: "local" as const, observedAt: this.#at(), reasonCode: "host_lost" };
+			// A turn the held-wait limit aborted settles under that reason, not as a
+			// generic cancellation or failure; a reply that still completed wins.
+			if (observer.heldExceeded && terminal && !(terminal.kind === "broker" && terminal.reasonCode === "end_turn"))
+				terminal = { kind: "local", observedAt: this.#at(), reasonCode: "held_wait_exceeded" };
 			let hostDeathProved = false;
 			if (unresolvedReceipt && !terminal) {
 				observer.receiptDeadSince = undefined;

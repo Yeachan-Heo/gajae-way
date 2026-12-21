@@ -12,6 +12,7 @@ import { RelayStreamUnwrittenError, type SessionRelayStream } from "../src/orche
 import type { FailedTurnEvidence } from "../src/orchestrator/failed-turn-evidence";
 import type {
 	RunningHostJob,
+	SessionAbortInput,
 	SessionActivity,
 	SessionBindInput,
 	SessionBinding,
@@ -175,6 +176,7 @@ export class ScriptedSessionPort implements SessionPort {
 	readonly #chains = new Map<string, Promise<void>>();
 	readonly onSend?: (input: SessionSendInput, port: ScriptedSessionPort) => void | Promise<void>;
 	readonly onSteer?: (input: SessionSteerInput, port: ScriptedSessionPort) => void | Promise<void>;
+	readonly onAbort?: (input: SessionAbortInput, port: ScriptedSessionPort) => void | Promise<void>;
 	readonly #onBind:
 		| ((
 				input: SessionBindInput,
@@ -186,6 +188,7 @@ export class ScriptedSessionPort implements SessionPort {
 		options: {
 			onSend?: (input: SessionSendInput, port: ScriptedSessionPort) => void | Promise<void>;
 			onSteer?: (input: SessionSteerInput, port: ScriptedSessionPort) => void | Promise<void>;
+			onAbort?: (input: SessionAbortInput, port: ScriptedSessionPort) => void | Promise<void>;
 			onBind?: (
 				input: SessionBindInput,
 			) => string | { readonly sessionId: string } | Promise<string | { readonly sessionId: string }>;
@@ -194,6 +197,7 @@ export class ScriptedSessionPort implements SessionPort {
 	) {
 		this.onSend = options.onSend;
 		this.onSteer = options.onSteer;
+		this.onAbort = options.onAbort;
 		this.#onBind = options.onBind;
 		this.#sessionIdForBind = options.sessionIdForBind;
 	}
@@ -379,6 +383,21 @@ export class ScriptedSessionPort implements SessionPort {
 				this.fail(input.opRef, error instanceof Error ? error.message : String(error));
 			});
 		return { sessionId: input.sessionId, operationRef: input.opRef, ...correlation } as SendReceipt;
+	}
+
+	readonly aborts: SessionAbortInput[] = [];
+
+	/** Aborts the session's in-flight turn like gjc's `turn.abort`, failing it `cancelled`. */
+	async abortTurn(input: SessionAbortInput): Promise<boolean> {
+		this.aborts.push(input);
+		if (this.onAbort) {
+			await this.onAbort(input, this);
+			return true;
+		}
+		const opRef = this.#inFlightOpRef(input.sessionId);
+		if (!opRef) return false;
+		this.fail(opRef, "cancelled", { code: "cancelled" });
+		return true;
 	}
 
 	/** Like gjc, an accepted steer is echoed on the running turn's tail as a user row. */
@@ -760,6 +779,17 @@ export class ScriptedSessionPort implements SessionPort {
 			payload: { outcome: { reason: "end_turn" } },
 			steerEcho: false,
 			idle: true,
+		});
+	}
+
+	/** gjc's awaited-jobs hold boundary notice, streamed to the turn's owner relay. */
+	emitNotice(sessionId: string, source: "awaited-jobs-wait" | "awaited-jobs-resume", opRef?: string): void {
+		this.#emit(sessionId, opRef ?? this.#inFlightOpRef(sessionId), {
+			kind: "notice",
+			rawKind: "notice",
+			payload: { source },
+			steerEcho: false,
+			idle: false,
 		});
 	}
 

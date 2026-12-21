@@ -33,6 +33,14 @@ export const DEFAULT_WORK_MAX_LANES = 4;
 export const DEFAULT_WORK_IDLE_RETIRE_MS = 6 * 60 * 60_000;
 const WORK_IDLE_RETIRE_MIN_MS = 60_000;
 const WORK_IDLE_RETIRE_MAX_MS = 7 * 24 * 60 * 60_000;
+/**
+ * How long a worker lane attempt may stay in a held awaited-jobs wait before the
+ * gateway aborts it. Matches gjc's default `sdk.promptMaxRuntimeMs` (6h), which
+ * the hold pauses; a held turn gets one more such window before it is failed.
+ */
+export const DEFAULT_WORK_HELD_WAIT_LIMIT_MS = 6 * 60 * 60_000;
+const WORK_HELD_WAIT_LIMIT_MIN_MS = 60_000;
+const WORK_HELD_WAIT_LIMIT_MAX_MS = 7 * 24 * 60 * 60_000;
 /** Wall-clock bound for one completion-check command. */
 export const DEFAULT_COMPLETION_CHECK_TIMEOUT_MS = 30_000;
 const COMPLETION_CHECK_TIMEOUT_MIN_MS = 1_000;
@@ -55,6 +63,7 @@ export interface WorkCompletionCheckConfig {
 export interface WorkLaneConfig {
 	readonly maxLanes?: number;
 	readonly idleRetireMs?: number;
+	readonly heldWaitLimitMs?: number;
 	readonly allowNested?: boolean;
 	readonly commons?: WorkCommonsConfig;
 	readonly completionCheck?: WorkCompletionCheckConfig;
@@ -707,6 +716,7 @@ function parseWork(value: unknown): WorkLaneConfig {
 			(key) =>
 				key !== "maxLanes" &&
 				key !== "idleRetireMs" &&
+				key !== "heldWaitLimitMs" &&
 				key !== "allowNested" &&
 				key !== "commons" &&
 				key !== "completionCheck",
@@ -714,7 +724,7 @@ function parseWork(value: unknown): WorkLaneConfig {
 	)
 		throw new ConfigError(
 			"config_invalid",
-			"work may only contain maxLanes, idleRetireMs, allowNested, commons, and completionCheck",
+			"work may only contain maxLanes, idleRetireMs, heldWaitLimitMs, allowNested, commons, and completionCheck",
 		);
 	if (
 		input.maxLanes !== undefined &&
@@ -733,10 +743,21 @@ function parseWork(value: unknown): WorkLaneConfig {
 		);
 	if (input.allowNested !== undefined && typeof input.allowNested !== "boolean")
 		throw new ConfigError("config_invalid", "work.allowNested must be a boolean");
+	if (
+		input.heldWaitLimitMs !== undefined &&
+		(!Number.isInteger(input.heldWaitLimitMs) ||
+			(input.heldWaitLimitMs as number) < WORK_HELD_WAIT_LIMIT_MIN_MS ||
+			(input.heldWaitLimitMs as number) > WORK_HELD_WAIT_LIMIT_MAX_MS)
+	)
+		throw new ConfigError(
+			"config_invalid",
+			`work.heldWaitLimitMs must be an integer between ${WORK_HELD_WAIT_LIMIT_MIN_MS} and ${WORK_HELD_WAIT_LIMIT_MAX_MS}`,
+		);
 	const commons = parseWorkCommons(input.commons);
 	return {
 		...(input.maxLanes === undefined ? {} : { maxLanes: input.maxLanes as number }),
 		...(input.idleRetireMs === undefined ? {} : { idleRetireMs: input.idleRetireMs as number }),
+		...(input.heldWaitLimitMs === undefined ? {} : { heldWaitLimitMs: input.heldWaitLimitMs as number }),
 		...(input.allowNested === undefined ? {} : { allowNested: input.allowNested as boolean }),
 		...(commons === undefined ? {} : { commons }),
 		...(input.completionCheck === undefined ? {} : { completionCheck: parseCompletionCheck(input.completionCheck) }),

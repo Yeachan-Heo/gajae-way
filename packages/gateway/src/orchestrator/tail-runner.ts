@@ -46,6 +46,7 @@ export type TailEventKind =
 	| "tool_execution_end"
 	| "activity"
 	| "progress"
+	| "notice"
 	| "unknown";
 
 /**
@@ -1367,6 +1368,18 @@ function decodeEvent(kind: string, event: Record<string, unknown>, correlation: 
 				...(kind === "tool_execution_start" ? { toolCallStarted: true } : {}),
 				...(kind === "tool_execution_end" && event.isError === true ? { isError: true } : {}),
 			},
+			steerEcho: false,
+			idle: false,
+		};
+	}
+	// gjc streams only its awaited-jobs hold notices (`awaited-jobs-wait`,
+	// `awaited-jobs-resume`) as turn content; the source names the transition.
+	if (kind === "notice") {
+		return {
+			kind: "notice",
+			rawKind: kind,
+			...correlation,
+			payload: typeof event.source === "string" ? { source: event.source } : {},
 			steerEcho: false,
 			idle: false,
 		};

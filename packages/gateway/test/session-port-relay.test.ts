@@ -530,6 +530,47 @@ test("session send adds holdAwaitedJobs only when the caller requests it", async
 	await f.handle.close();
 });
 
+test("session abortTurn sends turn.abort on the caller relay and reports active-turn outcome", async () => {
+	const replies: ScriptedRelayReply[] = [
+		{ ok: true, result: { aborted: true } },
+		{ ok: true, result: { aborted: false, turn: "no_active_turn" } },
+	];
+	const f = await fixture({
+		mode: "answer",
+		relayReply: () => replies.shift() ?? { ok: true, result: { aborted: false } },
+		cliReply: () => {
+			throw new Error("CLI must not run");
+		},
+	});
+	expect(await f.port.abortTurn({ sessionId: "sdk-1", repo: f.repo, relay: f.handle })).toBe(true);
+	expect(await f.port.abortTurn({ sessionId: "sdk-1", repo: f.repo, relay: f.handle })).toBe(false);
+	const inputs = f.relay.streams[0]!.written.filter((candidate) => candidate.type === "control_request").map(
+		(frame) => ({
+			operation: frame.operation,
+			input: frame.input,
+		}),
+	);
+	expect(inputs).toEqual([
+		{ operation: "turn.abort", input: { mode: "turn" } },
+		{ operation: "turn.abort", input: { mode: "turn" } },
+	]);
+	expect(f.cli).toEqual([]);
+	await f.handle.close();
+});
+
+test("session abortTurn surfaces a host refusal without falling back to the CLI", async () => {
+	const f = await fixture({
+		mode: "refuse",
+		relayReply: () => ({ ok: true, result: { aborted: true } }),
+		cliReply: () => {
+			throw new Error("CLI must not run");
+		},
+	});
+	await expect(f.port.abortTurn({ sessionId: "sdk-1", repo: f.repo, relay: f.handle })).rejects.toThrow();
+	expect(f.cli).toEqual([]);
+	await f.handle.close();
+});
+
 test("session send rejects a changed image set under a reused op ref", async () => {
 	const f = await fixture({
 		mode: "answer",

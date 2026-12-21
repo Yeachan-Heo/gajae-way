@@ -226,6 +226,12 @@ export interface SessionPort {
 	ensureSessionPrincipal?(input: { sessionId: string; repo: string; originKey: string; epoch: number }): Promise<void>;
 	send(input: SessionSendInput): Promise<SendReceipt>;
 	steer(input: SessionSteerInput): Promise<void>;
+	/**
+	 * Aborts the session's active turn (`turn.abort` in `turn` mode). Resolves
+	 * true when a turn was aborted, false when none was active. An uncertain
+	 * transport failure throws: the abort may or may not have landed.
+	 */
+	abortTurn(input: SessionAbortInput): Promise<boolean>;
 	setModel(input: {
 		sessionId: string;
 		repo: string;
@@ -410,6 +416,12 @@ export interface SessionSteerInput {
 	readonly relay?: TailHandle;
 	/** Durable local fence invoked synchronously after attachment/readiness and before the steer write. */
 	readonly beforeWrite?: () => void;
+}
+
+export interface SessionAbortInput {
+	readonly sessionId: string;
+	readonly repo: string;
+	readonly relay?: TailHandle;
 }
 
 export interface WorkerOutputInput {
@@ -2236,6 +2248,27 @@ export class BrokerSessionPort implements SessionPort {
 		}
 		if (!isSteerAccepted(body))
 			throw new GjcCliError("gjc sdk turn.steer acceptance unavailable", 0, "", { code: "receipt_identity_mismatch" });
+	}
+
+	async abortTurn(input: SessionAbortInput): Promise<boolean> {
+		if (inSweep()) return await sweepControl(() => this.abortTurn(input));
+		this.#assertOwned(input);
+		assertControlAllowed("turn.abort", { operatorApproval: true });
+		const relay =
+			input.relay ?? (await this.attachTail({ sessionId: input.sessionId, brokerGeneration: 0, repo: input.repo }));
+		let response: RelayResponse;
+		try {
+			this.#database.bindings.assertAuthority(this.#authority);
+			response = await relay.control("turn.abort", { mode: "turn" });
+			this.#database.bindings.assertAuthority(this.#authority);
+		} finally {
+			if (!input.relay) await relay.close();
+		}
+		if (!response.ok) throw relayFailure("turn.abort", response);
+		const body = workerRecord(response.result);
+		if (typeof body?.aborted !== "boolean")
+			throw new GjcCliError("gjc sdk turn.abort receipt unavailable", 0, "", { code: "receipt_identity_mismatch" });
+		return body.aborted;
 	}
 
 	async setModel(input: {
