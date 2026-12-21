@@ -227,9 +227,10 @@ export interface SessionPort {
 	send(input: SessionSendInput): Promise<SendReceipt>;
 	steer(input: SessionSteerInput): Promise<void>;
 	/**
-	 * Aborts the session's active turn (`turn.abort` in `turn` mode). Resolves
-	 * true when a turn was aborted, false when none was active. An uncertain
-	 * transport failure throws: the abort may or may not have landed.
+	 * Aborts the session's active turn through the broker's operator terminal
+	 * abort route, which gjc honors across connections. Resolves true only when
+	 * gjc acknowledged `turn: "stopped"`; false when no turn was active. An
+	 * uncertain outcome throws: the abort may or may not have landed.
 	 */
 	abortTurn(input: SessionAbortInput): Promise<boolean>;
 	setModel(input: {
@@ -421,7 +422,8 @@ export interface SessionSteerInput {
 export interface SessionAbortInput {
 	readonly sessionId: string;
 	readonly repo: string;
-	readonly relay?: TailHandle;
+	/** The open attempt's operation ref; scopes the terminal-abort idempotency key. */
+	readonly opRef: string;
 }
 
 export interface WorkerOutputInput {
@@ -2254,21 +2256,41 @@ export class BrokerSessionPort implements SessionPort {
 		if (inSweep()) return await sweepControl(() => this.abortTurn(input));
 		this.#assertOwned(input);
 		assertControlAllowed("turn.abort", { operatorApproval: true });
-		const relay =
-			input.relay ?? (await this.attachTail({ sessionId: input.sessionId, brokerGeneration: 0, repo: input.repo }));
-		let response: RelayResponse;
-		try {
-			this.#database.bindings.assertAuthority(this.#authority);
-			response = await relay.control("turn.abort", { mode: "turn" });
-			this.#database.bindings.assertAuthority(this.#authority);
-		} finally {
-			if (!input.relay) await relay.close();
-		}
-		if (!response.ok) throw relayFailure("turn.abort", response);
-		const body = workerRecord(response.result);
-		if (typeof body?.aborted !== "boolean")
+		// gjc's relay `turn.abort` in turn mode is owner-only; a reconnecting
+		// relay is a different connection and gets `no_active_turn`. The broker
+		// operator route injects the host's abort capability and overrides
+		// connection ownership, so this abort lands after a relay reopen or
+		// gateway recovery. The operator CLI requires --confirm and a stable
+		// idempotency key scoped to this attempt.
+		const key = `gw-held-wait-abort-${createHash("sha256")
+			.update(`${input.sessionId}\u0000${input.opRef}`)
+			.digest("hex")}`;
+		const result = parseEnvelope<unknown>(
+			await this.#cli(
+				[
+					"sdk",
+					"session",
+					"raw",
+					"control",
+					input.sessionId,
+					"--op",
+					"turn.abort",
+					"--json-input",
+					JSON.stringify({ mode: "terminal", scope: "turn", operator: true }),
+					"--confirm",
+					"--idempotency-key",
+					key,
+				],
+				{ timeoutMs: 30_000 },
+			),
+			"turn.abort",
+		);
+		const body = workerRecord(result);
+		if (body?.ok !== true || typeof body.turn !== "string")
 			throw new GjcCliError("gjc sdk turn.abort receipt unavailable", 0, "", { code: "receipt_identity_mismatch" });
-		return body.aborted;
+		if (body.turn === "stopped") return true;
+		if (["no_active_turn", "no_effect", "no_store"].includes(body.turn)) return false;
+		throw new GjcCliError("gjc sdk turn.abort outcome uncertain", 0, "", { code: "abort_uncertain" });
 	}
 
 	async setModel(input: {

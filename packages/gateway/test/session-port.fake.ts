@@ -176,7 +176,7 @@ export class ScriptedSessionPort implements SessionPort {
 	readonly #chains = new Map<string, Promise<void>>();
 	readonly onSend?: (input: SessionSendInput, port: ScriptedSessionPort) => void | Promise<void>;
 	readonly onSteer?: (input: SessionSteerInput, port: ScriptedSessionPort) => void | Promise<void>;
-	readonly onAbort?: (input: SessionAbortInput, port: ScriptedSessionPort) => void | Promise<void>;
+	readonly onAbort?: (input: SessionAbortInput, port: ScriptedSessionPort) => boolean | void | Promise<boolean | void>;
 	readonly #onBind:
 		| ((
 				input: SessionBindInput,
@@ -188,7 +188,7 @@ export class ScriptedSessionPort implements SessionPort {
 		options: {
 			onSend?: (input: SessionSendInput, port: ScriptedSessionPort) => void | Promise<void>;
 			onSteer?: (input: SessionSteerInput, port: ScriptedSessionPort) => void | Promise<void>;
-			onAbort?: (input: SessionAbortInput, port: ScriptedSessionPort) => void | Promise<void>;
+			onAbort?: (input: SessionAbortInput, port: ScriptedSessionPort) => boolean | void | Promise<boolean | void>;
 			onBind?: (
 				input: SessionBindInput,
 			) => string | { readonly sessionId: string } | Promise<string | { readonly sessionId: string }>;
@@ -387,12 +387,17 @@ export class ScriptedSessionPort implements SessionPort {
 
 	readonly aborts: SessionAbortInput[] = [];
 
-	/** Aborts the session's in-flight turn like gjc's `turn.abort`, failing it `cancelled`. */
+	/**
+	 * Aborts the session's in-flight turn like gjc's `turn.abort`, failing it `cancelled`.
+	 * `onAbort` can return false to model a declined abort (for example gjc's
+	 * owner-only `no_active_turn` reply for a foreign connection) while the turn
+	 * keeps running; void acknowledges the callback's own scripted turn change.
+	 */
 	async abortTurn(input: SessionAbortInput): Promise<boolean> {
 		this.aborts.push(input);
 		if (this.onAbort) {
-			await this.onAbort(input, this);
-			return true;
+			const outcome = await this.onAbort(input, this);
+			return outcome !== false;
 		}
 		const opRef = this.#inFlightOpRef(input.sessionId);
 		if (!opRef) return false;

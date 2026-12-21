@@ -3901,7 +3901,9 @@ test("a lane turn held on awaited jobs stays open and settles with the final rep
 	const result = await started(f, "a", origin);
 	await until(() => f.port.sends.length === 1);
 	const op = result.opRef;
+	const sessionId = f.db.work.workAttemptGet(op)!.sessionId;
 	expect(f.port.sends[0]?.holdAwaitedJobs).toBe(true);
+	f.port.emitNotice(sessionId, "awaited-jobs-wait", op);
 	// The held turn is still in flight: an idle sweep and a long wait settle nothing.
 	expect(await f.lanes.sweep(Date.now() + 6 * 60 * 60_000)).toBe(0);
 	await Bun.sleep(30);
@@ -3911,6 +3913,13 @@ test("a lane turn held on awaited jobs stays open and settles with the final rep
 	const steer = await f.manager.steer({ name: "a", text: "course correction" });
 	expect(steer.steered).toBe(true);
 	if (steer.steered) expect(f.port.steers[0]?.text).toBe("course correction");
+	// gjc promotes the steer out of the hold, emits resume, then can hold again
+	// on a later awaited job in the same turn.
+	f.port.emitNotice(sessionId, "awaited-jobs-resume", op);
+	f.port.emitNotice(sessionId, "awaited-jobs-wait", op);
+	await Bun.sleep(10);
+	expect(f.port.aborts).toHaveLength(0);
+	expect(f.job().state).toBe("running");
 	releaseJob();
 	await until(() => f.db.work.workAttemptGet(op)?.settledAt !== null);
 	expect(f.job().attempts[0]?.endState).toBe("completed");
@@ -3932,6 +3941,7 @@ test("a lane turn held past the held-wait limit is aborted and settles as held_w
 	const runtime = f.db.work.workAttemptGet(result.opRef)!;
 	expect(f.port.aborts).toHaveLength(1);
 	expect(f.port.aborts[0]?.sessionId).toBe(runtime.sessionId);
+	expect(f.port.aborts[0]?.opRef).toBe(result.opRef);
 	expect(runtime.terminal?.reasonCode).toBe("held_wait_exceeded");
 	expect(f.job().attempts[0]?.endState).toBe("attempt_ended");
 	expect(f.notices).toHaveLength(1);
@@ -4010,6 +4020,132 @@ test("a final reply arriving after the held-wait abort settles once as the reply
 	expect(f.notices.map((notice) => notice.text)).toEqual(["[lane a] completed: late final reply"]);
 	await Bun.sleep(40);
 	expect(f.notices).toHaveLength(1);
+});
+
+test("a held wait that resumes before the next tick is not aborted", async () => {
+	const f = await fixture(
+		{ heldWaitLimitMs: 30, pollMs: 100 },
+		{
+			onSend: (input, port) => {
+				port.emitNotice(input.sessionId, "awaited-jobs-wait", input.opRef);
+				setTimeout(() => {
+					port.emitNotice(input.sessionId, "awaited-jobs-resume", input.opRef);
+					port.complete(input.opRef, "completed after resume");
+				}, 50);
+				return new Promise<void>(() => {});
+			},
+		},
+	);
+	const result = await started(f, "a", origin);
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	expect(f.port.aborts).toHaveLength(0);
+	expect(f.job().attempts[0]?.endState).toBe("completed");
+	expect(f.notices.map((notice) => notice.text)).toEqual(["[lane a] completed: completed after resume"]);
+});
+
+test("a declined held-wait abort retries and escalates while the turn runs", async () => {
+	let allowAbort = false;
+	let opRef = "";
+	const f = await fixture(
+		{ heldWaitLimitMs: 30, pollMs: 5 },
+		{
+			onSend: (input, port) => {
+				opRef = input.opRef;
+				port.emitNotice(input.sessionId, "awaited-jobs-wait", input.opRef);
+				return new Promise<void>(() => {});
+			},
+			// Like gjc's owner-only abort, a foreign connection gets no_active_turn
+			// while the run keeps going; the limit must not latch on that reply.
+			onAbort: (_input, port) => {
+				if (!allowAbort) return false;
+				port.fail(opRef, "cancelled", { code: "cancelled" });
+				return true;
+			},
+		},
+	);
+	const result = await started(f, "a", origin);
+	await until(() => f.job().state === "awaiting_operator");
+	const declined = f.port.aborts.length;
+	expect(declined).toBeGreaterThanOrEqual(3);
+	expect(f.job().escalations.at(-1)).toContain("held-wait abort was not acknowledged");
+	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
+	await until(() => f.port.aborts.length > declined);
+	allowAbort = true;
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	expect(f.db.work.workAttemptGet(result.opRef)?.terminal?.reasonCode).toBe("held_wait_exceeded");
+	expect(f.job().attempts[0]?.endState).toBe("attempt_ended");
+	expect(f.notices).toHaveLength(1);
+});
+
+test("a held-wait failure without an acknowledged abort is not relabeled", async () => {
+	let opRef = "";
+	const f = await fixture(
+		{ heldWaitLimitMs: 30, pollMs: 5 },
+		{
+			onSend: (input, port) => {
+				opRef = input.opRef;
+				port.emitNotice(input.sessionId, "awaited-jobs-wait", input.opRef);
+				setTimeout(() => port.fail(opRef, "provider</think> failed", { code: "provider_error" }), 60);
+				return new Promise<void>(() => {});
+			},
+			onAbort: () => false,
+		},
+	);
+	const result = await started(f, "a", origin);
+	f.port.setWorkerOutputFixture(result.opRef, {
+		exitCode: 0,
+		stdout: JSON.stringify({ ok: true, result: { kind: "prompt", clientRef: "wrong" } }),
+		stderr: "",
+	});
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const terminal = f.db.work.workAttemptGet(result.opRef)?.terminal;
+	expect(terminal?.reasonCode).not.toBe("held_wait_exceeded");
+	expect(f.port.aborts.length).toBeGreaterThanOrEqual(1);
+	expect(f.notices).toHaveLength(1);
+});
+
+test("a relay reconnect during a held wait freezes the limit and escalates until the turn completes", async () => {
+	const f = await fixture(
+		{ heldWaitLimitMs: 200, pollMs: 5 },
+		{
+			onSend: (input, port) => {
+				port.emitNotice(input.sessionId, "awaited-jobs-wait", input.opRef);
+				return new Promise<void>(() => {});
+			},
+		},
+	);
+	const result = await started(f, "a", origin);
+	await until(() => f.port.tailsOf(result.sessionId).some((tail) => tail.opRef === result.opRef));
+	const tail = f.port.tailsOf(result.sessionId).find((candidate) => candidate.opRef === result.opRef)!;
+	tail.reconnect();
+	await until(() => f.job().state === "awaiting_operator");
+	expect(f.port.aborts).toHaveLength(0);
+	expect(f.job().escalations.at(-1)).toContain("held-wait limit is unverifiable");
+	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
+	f.port.complete(result.opRef, "final after reconnect");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	expect(f.job().attempts[0]?.endState).toBe("completed");
+	expect(f.db.work.workAttemptGet(result.opRef)?.terminal?.reasonCode).not.toBe("held_wait_exceeded");
+	expect(f.notices.map((notice) => notice.text)).toEqual(["[lane a] completed: final after reconnect"]);
+});
+
+test("a gateway restart during a held wait marks the limit unverifiable and escalates", async () => {
+	const f = await fixture(
+		{ heldWaitLimitMs: 200, pollMs: 5 },
+		{
+			onSend: (input, port) => {
+				port.emitNotice(input.sessionId, "awaited-jobs-wait", input.opRef);
+				return new Promise<void>(() => {});
+			},
+		},
+	);
+	const result = await started(f, "a", origin);
+	await Bun.sleep(10);
+	await f.restart();
+	await until(() => f.job().state === "awaiting_operator");
+	expect(f.port.aborts).toHaveLength(0);
+	expect(f.job().escalations.at(-1)).toContain("held-wait limit is unverifiable");
+	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
 });
 
 test("status unknown, malformed and changed-binding edges never rewrite durable evidence", async () => {

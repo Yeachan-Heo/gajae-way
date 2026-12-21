@@ -530,44 +530,39 @@ test("session send adds holdAwaitedJobs only when the caller requests it", async
 	await f.handle.close();
 });
 
-test("session abortTurn sends turn.abort on the caller relay and reports active-turn outcome", async () => {
-	const replies: ScriptedRelayReply[] = [
-		{ ok: true, result: { aborted: true } },
-		{ ok: true, result: { aborted: false, turn: "no_active_turn" } },
+test("session abortTurn uses the operator terminal route across connections and reports acknowledged outcome", async () => {
+	const replies = [
+		ok({ ok: true, selection: "turn", turn: "stopped", ownedWork: "left_running" }),
+		ok({ ok: true, selection: "turn", turn: "no_active_turn", terminal: "terminal_no_effect" }),
 	];
 	const f = await fixture({
 		mode: "answer",
-		relayReply: () => replies.shift() ?? { ok: true, result: { aborted: false } },
-		cliReply: () => {
-			throw new Error("CLI must not run");
-		},
+		relayReply: () => ({ ok: true, result: { aborted: false } }),
+		cliReply: () => replies.shift() ?? ok({ ok: true, selection: "turn", turn: "no_effect" }),
 	});
-	expect(await f.port.abortTurn({ sessionId: "sdk-1", repo: f.repo, relay: f.handle })).toBe(true);
-	expect(await f.port.abortTurn({ sessionId: "sdk-1", repo: f.repo, relay: f.handle })).toBe(false);
-	const inputs = f.relay.streams[0]!.written.filter((candidate) => candidate.type === "control_request").map(
-		(frame) => ({
-			operation: frame.operation,
-			input: frame.input,
-		}),
-	);
-	expect(inputs).toEqual([
-		{ operation: "turn.abort", input: { mode: "turn" } },
-		{ operation: "turn.abort", input: { mode: "turn" } },
-	]);
-	expect(f.cli).toEqual([]);
+	expect(await f.port.abortTurn({ sessionId: "sdk-1", repo: f.repo, opRef: "gw-work-a-1" })).toBe(true);
+	expect(await f.port.abortTurn({ sessionId: "sdk-1", repo: f.repo, opRef: "gw-work-a-1" })).toBe(false);
+	expect(f.cli).toHaveLength(2);
+	const args = f.cli[0]!;
+	expect(args.slice(0, 8)).toEqual(["sdk", "session", "raw", "control", "sdk-1", "--op", "turn.abort", "--json-input"]);
+	expect(JSON.parse(args[8]!)).toEqual({ mode: "terminal", scope: "turn", operator: true });
+	expect(args.slice(9, 12)).toEqual(["--confirm", "--idempotency-key", args[11]]);
+	expect(args[11]).toStartWith("gw-held-wait-abort-");
+	expect(f.cli[1]).toEqual(args);
+	expect(f.relay.streams[0]!.written.filter((candidate) => candidate.type === "control_request")).toEqual([]);
 	await f.handle.close();
 });
 
-test("session abortTurn surfaces a host refusal without falling back to the CLI", async () => {
+test("session abortTurn surfaces an uncertain operator abort outcome", async () => {
 	const f = await fixture({
-		mode: "refuse",
-		relayReply: () => ({ ok: true, result: { aborted: true } }),
-		cliReply: () => {
-			throw new Error("CLI must not run");
-		},
+		mode: "answer",
+		relayReply: () => ({ ok: true, result: { aborted: false } }),
+		cliReply: () => ok({ ok: true, selection: "turn", turn: "uncertain", reason: "worker_unsettled" }),
 	});
-	await expect(f.port.abortTurn({ sessionId: "sdk-1", repo: f.repo, relay: f.handle })).rejects.toThrow();
-	expect(f.cli).toEqual([]);
+	await expect(f.port.abortTurn({ sessionId: "sdk-1", repo: f.repo, opRef: "gw-work-a-1" })).rejects.toThrow(
+		"turn.abort outcome uncertain",
+	);
+	expect(f.cli).toHaveLength(1);
 	await f.handle.close();
 });
 
