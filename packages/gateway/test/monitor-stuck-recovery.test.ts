@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -49,6 +49,7 @@ async function harness(
 		readonly respond?: SessionPortResponder;
 		readonly initializeAuthority?: boolean;
 		readonly overlap?: "skip" | "queue";
+		readonly bind?: (originKey: string, epoch: number) => string;
 	} = {},
 ) {
 	home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-stuck-"));
@@ -65,7 +66,7 @@ async function harness(
 		enabled: true,
 	});
 	const sessionPort = sessionPortFromScript({
-		bind: async () => ({ sessionId: "s1" }),
+		bind: async (originKey, epoch) => ({ sessionId: options.bind?.(originKey, epoch) ?? "s1" }),
 		respond:
 			options.respond ??
 			(async (_sessionId, prompt) =>
@@ -459,6 +460,90 @@ test("a cancelled prompt submission never rolls the session", async () => {
 	expect(db.monitors.failure(eventId)?.code).toBe("authoring_turn_failed");
 	expect(propagator.sessionSafetyState(sessionOriginKey).pendingRoll).toBeUndefined();
 });
+
+for (const scenario of [
+	{
+		name: "managed_append_identity_mismatch",
+		report: (): StatusReport => ({
+			operationRef: "gw-p-managed-append",
+			status: {
+				status: "failed",
+				terminalAt: Date.now(),
+				error: { code: "managed_append_identity_mismatch", message: "bound session identity changed" },
+				outcome: {
+					kind: "failed",
+					code: "managed_append_identity_mismatch",
+					phase: "post_start",
+					category: "agent_runtime",
+					provenance: "agent_failed",
+				},
+			},
+			summaryCompleted: true,
+		}),
+	},
+	{
+		name: "cancelled post_start",
+		report: (): StatusReport => ({
+			operationRef: "gw-p-cancelled-post-start",
+			status: {
+				status: "failed",
+				terminalAt: Date.now(),
+				error: { code: "cancelled", message: "Agent run was cancelled" },
+				outcome: {
+					kind: "failed",
+					reason: "cancelled",
+					code: "cancelled",
+					providerCode: "aborted",
+					phase: "post_start",
+					category: "agent_runtime",
+					provenance: "agent_failed",
+				},
+			},
+			summaryCompleted: true,
+		}),
+	},
+]) {
+	test(`${scenario.name} terminal failure rolls the monitor session once and preserves the terminal code`, async () => {
+		const info = spyOn(console, "info").mockImplementation(() => {});
+		try {
+			const { db, monitor, propagator, sessionPort, sessionOriginKey } = await harness({
+				bind: (_originKey, epoch) => `s${epoch + 1}`,
+				overlap: "queue",
+			});
+			const originalRequest = sessionPort.request.bind(sessionPort);
+			const requests: string[] = [];
+			sessionPort.request = async (input) => {
+				requests.push(input.sessionId);
+				if (input.sessionId === "s1") throw new SessionTerminalError(scenario.report());
+				return await originalRequest(input);
+			};
+			const first = await propagator.submitAwaitable(monitor.monitorId, "test.tick", { tick: 0 });
+			expect(db.monitors.failure(first)?.code).toBe("authoring_turn_failed");
+			expect(db.monitors.failure(first)?.detail).toContain(
+				scenario.name === "managed_append_identity_mismatch" ? "managed_append_identity_mismatch" : "cancelled",
+			);
+			expect(propagator.sessionSafetyState(sessionOriginKey).pendingRoll).toBe("session_terminal_rebindable");
+			expect(db.core.metaGet(`monitor_authoring_turn:${first}`)).toBeUndefined();
+
+			const second = await propagator.submitAwaitable(monitor.monitorId, "test.tick", { tick: 1 });
+			expect(db.bindings.getSessionRecord(sessionOriginKey)?.epoch).toBe(1);
+			expect(db.monitors.authoredOutput(second)).toBe("recovered");
+			expect(requests).toEqual(["s1", "s2"]);
+			const rolled = info.mock.calls
+				.map((call) => String(call[0]))
+				.find((line) => line.includes("reason=session_terminal_rebindable"));
+			expect(rolled).toContain("epoch=0 -> 1");
+
+			// The failed event recovers on the fresh session instead of staying held
+			// on the poisoned one as authoring_result_unreadable/output_pending.
+			await propagator.reconcile();
+			expect(db.monitors.authoredOutput(first)).toBe("recovered");
+			expect(stageOf(db, first)).not.toBe("failed_no_retry");
+		} finally {
+			info.mockRestore();
+		}
+	});
+}
 
 test("only consecutive prior-run-busy terminal failures enter the recovery streak", async () => {
 	const { db, monitor, propagator, sessionPort, sessionOriginKey } = await harness({ overlap: "queue" });

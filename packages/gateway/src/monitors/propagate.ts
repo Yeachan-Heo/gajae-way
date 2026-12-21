@@ -28,7 +28,7 @@ import { FUNCTIONAL_READINESS_FAILURE_THRESHOLD, FUNCTIONAL_READINESS_WINDOW_MS 
 import type { MemoryClosureQueue } from "../memory/closure";
 import { oversizedMemoryFiles } from "../memory/debloat";
 import { isBrokerUnavailable, isCliQueueTimeout } from "../orchestrator/broker";
-import { sanitizeDiagnostic, sanitizeDiagnosticDetail } from "../orchestrator/rebind";
+import { isRebindableCode, sanitizeDiagnostic, sanitizeDiagnosticDetail } from "../orchestrator/rebind";
 import {
 	isSessionBusy,
 	isSessionUnavailable,
@@ -2322,35 +2322,37 @@ export class MonitorPropagator {
 										opRef: prior.opRef,
 									});
 									const state = report.status?.status;
+									const lastRoll = this.#safetyState(sessionOriginKey).lastRoll;
+									const terminalRebindRoll = lastRoll === "session_terminal_rebindable";
 									const resolvedFailure =
 										isResolvedFailure(report.status) ||
-										(state === "failed" && prior.eventIds.includes(row.event_id) && this.#batchNeverSent(prior));
+										(state === "failed" && prior.eventIds.includes(row.event_id) && this.#batchNeverSent(prior)) ||
+										(terminalRebindRoll && state === "failed");
 									heldUnresolvedStatus =
 										state === "terminal_ok"
-											? !completedAuthoringTurn(report.status)
+											? !completedAuthoringTurn(report.status) && !terminalRebindRoll
 											: state === "failed" && !resolvedFailure;
 									if (state === "accepted" || state === "in_flight") {
 										// Old turn still running: hold this dispatch, keep the pointer.
 										throw new AuthoringResultUnavailableError("output_pending");
 									}
 									if (state === "terminal_ok") {
-										// Old turn finished: would harvest, but session context differs.
-										// For safety, hold instead of attempting cross-session harvest.
-										throw new AuthoringResultUnavailableError("output_pending");
-									}
-									if (resolvedFailure) {
+										if (terminalRebindRoll && !completedAuthoringTurn(report.status)) {
+											// The rolled session ended without a result; retrying the same
+											// poisoned session would only hold output_pending forever (#1026).
+											eventIdsToForget.push(row.event_id);
+										} else {
+											// Old turn finished: would harvest, but session context differs.
+											// For safety, hold instead of attempting cross-session harvest.
+											throw new AuthoringResultUnavailableError("output_pending");
+										}
+									} else if (resolvedFailure) {
 										// A proven failure or an ended attempt permits a fresh prompt.
 										eventIdsToForget.push(row.event_id);
 									} else if (state === "unknown" || typeof state === "undefined") {
 										// Unknown status: hold pointer for operator judgement (#742).
 										// Exception: explicit failure rolls invalidate old session context and allow fresh authoring.
-										const lastRoll = this.#safetyState(sessionOriginKey).lastRoll;
-										if (
-											lastRoll === "session_submission_wedged" ||
-											lastRoll === "session_busy_stalled" ||
-											lastRoll === "session_prior_run_busy_stalled" ||
-											lastRoll === "session_host_unavailable"
-										) {
+										if (isExplicitFailureRoll(lastRoll)) {
 											// Explicit failure roll: old context is invalid, forget the pointer
 											eventIdsToForget.push(row.event_id);
 										} else {
@@ -2374,12 +2376,7 @@ export class MonitorPropagator {
 									// Failure codes (session_*_stalled, session_submission_wedged, session_host_unavailable)
 									// are definitive reasons to roll. The old session context is invalid.
 									const lastRoll = this.#safetyState(sessionOriginKey).lastRoll;
-									if (
-										lastRoll === "session_submission_wedged" ||
-										lastRoll === "session_busy_stalled" ||
-										lastRoll === "session_prior_run_busy_stalled" ||
-										lastRoll === "session_host_unavailable"
-									) {
+									if (isExplicitFailureRoll(lastRoll)) {
 										// Explicit failure roll: forget the old pointer
 										eventIdsToForget.push(row.event_id);
 									} else {
@@ -2868,6 +2865,10 @@ export class MonitorPropagator {
 							: undefined;
 					const code: DispatchFailureCode = failureCode(error, failureClass, dispatchPhase);
 					const cliDiagnostic = cliFailureDiagnostic(error);
+					const terminalRebind = terminalRebindCause(error);
+					const terminalSessionCurrent =
+						boundSessionEpoch !== undefined &&
+						boundSessionEpoch === (this.#database.bindings.getSessionRecord(sessionOriginKey)?.epoch ?? 0);
 					let transitionedFailure = false;
 					this.#database.transaction((tx) => {
 						for (const row of leased) {
@@ -2905,6 +2906,14 @@ export class MonitorPropagator {
 							if (failed) {
 								transitionedFailure = true;
 								this.#emitStage(row, "failed");
+								// A terminal error that poisons the bound session must not leave a
+								// pointer whose retries only hold `output_pending` on the same session.
+								if (terminalRebind && terminalSessionCurrent && boundSessionId && opRef) {
+									const savedRaw = this.#database.core.metaGet(authoringTurnKey(row.event_id));
+									const saved = savedRaw === undefined ? undefined : parseAuthoringTurnPointer(savedRaw);
+									if (savedRaw !== undefined && saved?.sessionId === boundSessionId && saved.opRef === opRef)
+										this.#forgetAuthoringTurn(tx, [row.event_id], savedRaw);
+								}
 							}
 						}
 					});
@@ -3630,6 +3639,21 @@ export class MonitorPropagator {
 			}
 			return;
 		}
+		const terminalRebind = terminalRebindCause(error);
+		if (terminalRebind) {
+			// A terminal failure that condemns the bound session (`managed_append_identity_mismatch`,
+			// or a cancelled/aborted post-start turn that leaves it unusable) cannot recover
+			// by retrying the same key/session. Arm one roll at the next dispatch boundary.
+			state.busyFailures = 0;
+			if (currentEpoch && (!state.pendingRoll || state.pendingRoll === "context_budget")) {
+				state.pendingRoll = "session_terminal_rebindable";
+				state.stalledSessionId = sessionId;
+				console.error(
+					`monitor session safety net armed for ${sessionOriginKey} (monitor ${monitor.monitorId}): reason=session_terminal_rebindable cause=${terminalRebind} session=${sessionId ?? "none"} turns=${state.turns}`,
+				);
+			}
+			return;
+		}
 		// Any other outcome means the runtime accepted a prompt: not stalled.
 		state.busyFailures = 0;
 		if (failureClass === "executor") {
@@ -4049,10 +4073,13 @@ export class MonitorPropagator {
 		const stalledSessionId =
 			reason === "session_busy_stalled" ||
 			reason === "session_prior_run_busy_stalled" ||
-			reason === "session_submission_wedged"
+			reason === "session_submission_wedged" ||
+			reason === "session_terminal_rebindable"
 				? state.stalledSessionId
 				: undefined;
+		const rolledFromEpoch = boundEpoch;
 		state.stalledSessionId = undefined;
+		let rolledToEpoch = boundEpoch;
 		this.#database.transaction((tx) => {
 			if (reason === "context_budget") {
 				const retired = this.#database.bindings.getSessionRecord(sessionOriginKey);
@@ -4071,6 +4098,7 @@ export class MonitorPropagator {
 				}
 			}
 			const epoch = this.#database.bindings.rotateEpoch(tx, sessionOriginKey, originRefJson);
+			rolledToEpoch = epoch;
 			this.#database.core.metaSet(handoffKey, JSON.stringify({ epoch, reason }));
 			this.#database.core.metaDelete(armKey);
 		});
@@ -4104,7 +4132,7 @@ export class MonitorPropagator {
 		state.turns = 0;
 		state.lastContextTokens = undefined;
 		console.info(
-			`monitor session rolled for ${sessionOriginKey} (monitor ${monitor.monitorId}): reason=${reason} native_compaction=${state.nativeCompaction ?? "not_attempted"} digest=${digest.length}B.`,
+			`monitor session rolled for ${sessionOriginKey} (monitor ${monitor.monitorId}): reason=${reason} epoch=${rolledFromEpoch} -> ${rolledToEpoch} native_compaction=${state.nativeCompaction ?? "not_attempted"} digest=${digest.length}B.`,
 		);
 		return digest;
 	}
@@ -4639,6 +4667,40 @@ function isWedgedSubmissionError(error: unknown): boolean {
 	return ![status.error?.code, outcome.code, outcome.providerCode].includes("aborted");
 }
 
+/** Explicit failure rolls invalidate the old session's saved op context (#742). */
+function isExplicitFailureRoll(reason: SessionRollReason | undefined): boolean {
+	return (
+		reason === "session_submission_wedged" ||
+		reason === "session_busy_stalled" ||
+		reason === "session_prior_run_busy_stalled" ||
+		reason === "session_host_unavailable" ||
+		reason === "session_terminal_rebindable"
+	);
+}
+
+/**
+ * Terminal turn errors whose remedy is a fresh session key rather than retrying
+ * the bound session (issue #1026, regression of #13). `managed_append_identity_mismatch`
+ * (and any other rebindable structured code) means the session identity is
+ * condemned; a cancelled/aborted post-start turn is the shape the runtime
+ * surfaced when the poisoned session refused further managed appends.
+ */
+function terminalRebindCause(error: unknown): string | undefined {
+	if (!(error instanceof SessionTerminalError)) return undefined;
+	const status = error.status.status;
+	for (const code of [status.error?.code, status.outcome?.code, status.outcome?.providerCode])
+		if (isRebindableCode(code)) return code;
+	if (status.status !== "failed" && status.status !== "terminal_ok") return undefined;
+	const outcome = status.outcome;
+	if (outcome?.phase !== "post_start") return undefined;
+	const cancelled =
+		status.error?.code === "cancelled" ||
+		outcome.reason === "cancelled" ||
+		outcome.code === "cancelled" ||
+		outcome.providerCode === "aborted";
+	return cancelled ? "cancelled_post_start" : undefined;
+}
+
 /** Only positive evidence that the prompt was not sent can justify rolling a session. */
 function isSessionHostUnavailable(error: unknown): boolean {
 	if (error instanceof RelayHelloError) return true;
@@ -4973,6 +5035,9 @@ export function failureDetail(error: unknown): string {
 		"invalid_evidence",
 		"identity_mismatch",
 		"incomplete_body",
+		"managed_append_identity_mismatch",
+		"resume_unusable",
+		"idempotency_conflict",
 	]);
 	const rawName = error instanceof Error ? error.constructor.name : typeof error;
 	const name = allowedClasses.has(rawName) ? rawName : error instanceof Error ? "Error" : "unknown";

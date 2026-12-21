@@ -318,7 +318,12 @@ export type SessionRollReason =
 	// (`phase=submission`): a session wedged on a prior run fails every later
 	// prompt identically, so it earns the same one-shot roll as an unavailable
 	// host. See `isWedgedSubmissionError` in propagate.ts.
-	| "session_submission_wedged";
+	| "session_submission_wedged"
+	// A turn failed with a terminal error that poisons the bound session for
+	// monitor authoring: `managed_append_identity_mismatch`, or a terminal
+	// cancelled/aborted post-start turn that leaves the session unusable.
+	// Rolling replaces the session instead of retrying it forever (issue #1026).
+	| "session_terminal_rebindable";
 
 const ROLL_REASON_BY_STATUS: Partial<Record<NativeCompactionStatus, SessionRollReason>> = {
 	unavailable: "context_failures_native_compaction_unavailable",
