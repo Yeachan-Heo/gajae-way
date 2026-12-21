@@ -3,6 +3,7 @@
 // transport failure falls back to the CLI exactly once; a relay refusal is the
 // host's answer and never reaches the CLI.
 import { afterEach, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -530,25 +531,49 @@ test("session send adds holdAwaitedJobs only when the caller requests it", async
 	await f.handle.close();
 });
 
-test("session abortTurn uses the operator terminal route across connections and reports acknowledged outcome", async () => {
+test("session abortTurn uses the owned terminal operator route with exact argv and reports outcomes", async () => {
+	const abortKey = (seq: number) =>
+		`gw-held-wait-abort-${createHash("sha256").update(`sdk-1\u0000gw-work-a-1\u0000${seq}`).digest("hex")}`;
+	const argv = (seq: number) => [
+		"sdk",
+		"session",
+		"raw",
+		"control",
+		"sdk-1",
+		"--op",
+		"turn.abort",
+		"--json-input",
+		JSON.stringify({ mode: "terminal", scope: "owned", operator: true }),
+		"--confirm",
+		"--idempotency-key",
+		abortKey(seq),
+	];
 	const replies = [
-		ok({ ok: true, selection: "turn", turn: "stopped", ownedWork: "left_running" }),
-		ok({ ok: true, selection: "turn", turn: "no_active_turn", terminal: "terminal_no_effect" }),
+		ok({ ok: true, selection: "owned", turn: "stopped", ownedWork: "stopped", automaticDelivery: "none" }),
+		ok({ ok: true, selection: "owned", turn: "no_active_turn", terminal: "terminal_no_effect" }),
+		ok({ ok: true, selection: "owned", turn: "stopped", ownedWork: "uncertain" }),
 	];
 	const f = await fixture({
 		mode: "answer",
 		relayReply: () => ({ ok: true, result: { aborted: false } }),
-		cliReply: () => replies.shift() ?? ok({ ok: true, selection: "turn", turn: "no_effect" }),
+		cliReply: () => replies.shift() ?? ok({ ok: true, selection: "owned", turn: "no_effect" }),
 	});
-	expect(await f.port.abortTurn({ sessionId: "sdk-1", repo: f.repo, opRef: "gw-work-a-1" })).toBe(true);
-	expect(await f.port.abortTurn({ sessionId: "sdk-1", repo: f.repo, opRef: "gw-work-a-1" })).toBe(false);
-	expect(f.cli).toHaveLength(2);
-	const args = f.cli[0]!;
-	expect(args.slice(0, 8)).toEqual(["sdk", "session", "raw", "control", "sdk-1", "--op", "turn.abort", "--json-input"]);
-	expect(JSON.parse(args[8]!)).toEqual({ mode: "terminal", scope: "turn", operator: true });
-	expect(args.slice(9, 12)).toEqual(["--confirm", "--idempotency-key", args[11]]);
-	expect(args[11]).toStartWith("gw-held-wait-abort-");
-	expect(f.cli[1]).toEqual(args);
+	expect(await f.port.abortTurn({ sessionId: "sdk-1", repo: f.repo, opRef: "gw-work-a-1", abortSeq: 0 })).toEqual({
+		aborted: true,
+		ownedWork: "stopped",
+	});
+	expect(await f.port.abortTurn({ sessionId: "sdk-1", repo: f.repo, opRef: "gw-work-a-1", abortSeq: 1 })).toEqual({
+		aborted: false,
+	});
+	expect(await f.port.abortTurn({ sessionId: "sdk-1", repo: f.repo, opRef: "gw-work-a-1", abortSeq: 2 })).toEqual({
+		aborted: true,
+		ownedWork: "uncertain",
+	});
+	expect(f.cli).toHaveLength(3);
+	expect(f.cli[0]).toEqual(argv(0));
+	expect(f.cli[1]).toEqual(argv(1));
+	expect(f.cli[2]).toEqual(argv(2));
+	expect(abortKey(0)).not.toBe(abortKey(1));
 	expect(f.relay.streams[0]!.written.filter((candidate) => candidate.type === "control_request")).toEqual([]);
 	await f.handle.close();
 });
@@ -557,11 +582,11 @@ test("session abortTurn surfaces an uncertain operator abort outcome", async () 
 	const f = await fixture({
 		mode: "answer",
 		relayReply: () => ({ ok: true, result: { aborted: false } }),
-		cliReply: () => ok({ ok: true, selection: "turn", turn: "uncertain", reason: "worker_unsettled" }),
+		cliReply: () => ok({ ok: true, selection: "owned", turn: "uncertain", reason: "worker_unsettled" }),
 	});
-	await expect(f.port.abortTurn({ sessionId: "sdk-1", repo: f.repo, opRef: "gw-work-a-1" })).rejects.toThrow(
-		"turn.abort outcome uncertain",
-	);
+	await expect(
+		f.port.abortTurn({ sessionId: "sdk-1", repo: f.repo, opRef: "gw-work-a-1", abortSeq: 0 }),
+	).rejects.toThrow("turn.abort outcome uncertain");
 	expect(f.cli).toHaveLength(1);
 	await f.handle.close();
 });

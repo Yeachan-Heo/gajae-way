@@ -3994,6 +3994,9 @@ test("a failed held-wait abort is retried and the attempt settles once", async (
 	const result = await started(f, "a", origin);
 	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
 	expect(abortCalls).toBeGreaterThanOrEqual(2);
+	// A thrown/uncertain abort retries under the same idempotency key.
+	expect(f.port.aborts[0]?.abortSeq).toBe(0);
+	expect(f.port.aborts[1]?.abortSeq).toBe(0);
 	expect(f.db.work.workAttemptGet(result.opRef)?.terminal?.reasonCode).toBe("held_wait_exceeded");
 	expect(f.job().attempts[0]?.endState).toBe("attempt_ended");
 	expect(f.notices).toHaveLength(1);
@@ -4072,6 +4075,42 @@ test("a declined held-wait abort retries and escalates while the turn runs", asy
 	await until(() => f.port.aborts.length > declined);
 	allowAbort = true;
 	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	expect(f.db.work.workAttemptGet(result.opRef)?.terminal?.reasonCode).toBe("held_wait_exceeded");
+	expect(f.job().attempts[0]?.endState).toBe("attempt_ended");
+	expect(f.notices).toHaveLength(1);
+	const seqs = f.port.aborts.map((abort) => abort.abortSeq);
+	expect(new Set(seqs).size).toBe(seqs.length);
+	expect(seqs).toEqual(seqs.map((_, index) => index));
+});
+
+test("a declined held-wait abort and the next hold in one attempt each reach gjc under their own key", async () => {
+	let opRef = "";
+	const seen: number[] = [];
+	const f = await fixture(
+		{ heldWaitLimitMs: 30, pollMs: 5 },
+		{
+			onSend: (input, port) => {
+				opRef = input.opRef;
+				port.emitNotice(input.sessionId, "awaited-jobs-wait", input.opRef);
+				return new Promise<void>(() => {});
+			},
+			onAbort: (input, port) => {
+				seen.push(input.abortSeq);
+				if (seen.length === 1) {
+					// The first abort has no effect; gjc resumes the hold and the turn holds again.
+					port.emitNotice(input.sessionId, "awaited-jobs-resume", opRef);
+					port.emitNotice(input.sessionId, "awaited-jobs-wait", opRef);
+					return false;
+				}
+				port.fail(opRef, "cancelled", { code: "cancelled" });
+				return { aborted: true, ownedWork: "uncertain" };
+			},
+		},
+	);
+	const result = await started(f, "a", origin);
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	expect(seen).toEqual([0, 2]);
+	expect(f.port.aborts.map((abort) => abort.abortSeq)).toEqual([0, 2]);
 	expect(f.db.work.workAttemptGet(result.opRef)?.terminal?.reasonCode).toBe("held_wait_exceeded");
 	expect(f.job().attempts[0]?.endState).toBe("attempt_ended");
 	expect(f.notices).toHaveLength(1);

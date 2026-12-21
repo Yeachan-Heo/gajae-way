@@ -476,6 +476,13 @@ interface Observer {
 	heldAbortAcknowledged?: boolean;
 	/** Consecutive unacknowledged abort attempts, used to escalate visibly. */
 	heldAbortFailures?: number;
+	/**
+	 * Sequence in the durable abort idempotency key. It advances after a
+	 * definitive no-effect reply or a resumed hold; uncertain retries keep it.
+	 * In-memory is sufficient: a recovered observer has `heldWatchLost` and never
+	 * sends an abort, so a gateway restart cannot reuse a key.
+	 */
+	heldAbortSeq?: number;
 	/** Connection epoch whose awaited-jobs notices this observer can trust. */
 	heldWatchEpoch?: number;
 	/** Relay changed or recovery started mid-attempt: hold state is no longer observable. */
@@ -3452,13 +3459,17 @@ export class WorkLaneManager {
 		if (source === "awaited-jobs-wait") {
 			observer.heldSince ??= this.#now();
 			this.#refreshHeldLimit(observer);
-		} else if (observer.heldSince !== undefined) {
-			observer.heldWaitMs = this.#heldWaitMs(observer);
-			observer.heldSince = undefined;
-			if (!observer.heldAbortAcknowledged) {
-				observer.heldExceeded = false;
-				observer.heldAbortFailures = 0;
+		} else {
+			if (observer.heldSince !== undefined) {
+				observer.heldWaitMs = this.#heldWaitMs(observer);
+				observer.heldSince = undefined;
+				if (!observer.heldAbortAcknowledged) {
+					observer.heldExceeded = false;
+					observer.heldAbortFailures = 0;
+				}
 			}
+			// gjc caches the abort outcome by key; a resumed hold is a new abort.
+			observer.heldAbortSeq = (observer.heldAbortSeq ?? 0) + 1;
 		}
 	}
 	#refreshHeldLimit(observer: Observer): void {
@@ -3493,26 +3504,34 @@ export class WorkLaneManager {
 	/** Sends the cross-connection operator abort until gjc acknowledges `turn: "stopped"`. */
 	async #abortHeldAttempt(observer: Observer, runtime: WorkAttemptRuntime): Promise<void> {
 		try {
-			const aborted = await this.#port.abortTurn({
+			const outcome = await this.#port.abortTurn({
 				sessionId: runtime.sessionId,
 				repo: runtime.cwd,
 				opRef: runtime.opRef,
+				abortSeq: observer.heldAbortSeq ?? 0,
 			});
 			if (!this.#writeCurrent(observer)) return;
-			if (aborted) {
+			if (outcome.aborted) {
 				observer.heldAbortAcknowledged = true;
 				observer.heldAbortFailures = 0;
 				console.error(
-					`work_held_wait_exceeded opRef=${runtime.opRef} heldMs=${this.#heldWaitMs(observer)} aborted=true`,
+					`work_held_wait_exceeded opRef=${runtime.opRef} heldMs=${this.#heldWaitMs(observer)} aborted=true ownedWork=${outcome.ownedWork ?? "unknown"}`,
 				);
 				return;
 			}
 			observer.heldAbortFailures = (observer.heldAbortFailures ?? 0) + 1;
-			console.error(`work_held_wait_abort_declined opRef=${runtime.opRef} abortFailures=${observer.heldAbortFailures}`);
+			// A definitive no-effect reply is cached under this key; advance so the
+			// next tick's abort reaches gjc as a fresh request instead of a replay.
+			observer.heldAbortSeq = (observer.heldAbortSeq ?? 0) + 1;
+			console.error(
+				`work_held_wait_abort_declined opRef=${runtime.opRef} abortFailures=${observer.heldAbortFailures} nextAbortSeq=${observer.heldAbortSeq}`,
+			);
 		} catch (error) {
+			// Uncertain or transport-failed: keep the same sequence. Retrying the
+			// same key is gjc's documented replay/reconcile path for that outcome.
 			observer.heldAbortFailures = (observer.heldAbortFailures ?? 0) + 1;
 			console.error(
-				`work_held_wait_abort_failed opRef=${runtime.opRef} abortFailures=${observer.heldAbortFailures} reason=${failureReason(error)}`,
+				`work_held_wait_abort_failed opRef=${runtime.opRef} abortFailures=${observer.heldAbortFailures} abortSeq=${observer.heldAbortSeq ?? 0} reason=${failureReason(error)}`,
 			);
 		}
 	}

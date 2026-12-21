@@ -13,6 +13,7 @@ import type { FailedTurnEvidence } from "../src/orchestrator/failed-turn-evidenc
 import type {
 	RunningHostJob,
 	SessionAbortInput,
+	SessionAbortOutcome,
 	SessionActivity,
 	SessionBindInput,
 	SessionBinding,
@@ -173,10 +174,14 @@ export class ScriptedSessionPort implements SessionPort {
 	readonly #tailFrames = new Map<string, TailFrame[]>();
 	/** Relay that submitted each op (undefined: a throwaway send relay, so nobody observes the content). */
 	readonly #owner = new Map<string, ScriptedTailHandle | undefined>();
+	readonly #abortOutcomes = new Map<string, SessionAbortOutcome>();
 	readonly #chains = new Map<string, Promise<void>>();
 	readonly onSend?: (input: SessionSendInput, port: ScriptedSessionPort) => void | Promise<void>;
 	readonly onSteer?: (input: SessionSteerInput, port: ScriptedSessionPort) => void | Promise<void>;
-	readonly onAbort?: (input: SessionAbortInput, port: ScriptedSessionPort) => boolean | void | Promise<boolean | void>;
+	readonly onAbort?: (
+		input: SessionAbortInput,
+		port: ScriptedSessionPort,
+	) => boolean | SessionAbortOutcome | void | Promise<boolean | SessionAbortOutcome | void>;
 	readonly #onBind:
 		| ((
 				input: SessionBindInput,
@@ -188,7 +193,10 @@ export class ScriptedSessionPort implements SessionPort {
 		options: {
 			onSend?: (input: SessionSendInput, port: ScriptedSessionPort) => void | Promise<void>;
 			onSteer?: (input: SessionSteerInput, port: ScriptedSessionPort) => void | Promise<void>;
-			onAbort?: (input: SessionAbortInput, port: ScriptedSessionPort) => boolean | void | Promise<boolean | void>;
+			onAbort?: (
+				input: SessionAbortInput,
+				port: ScriptedSessionPort,
+			) => boolean | SessionAbortOutcome | void | Promise<boolean | SessionAbortOutcome | void>;
 			onBind?: (
 				input: SessionBindInput,
 			) => string | { readonly sessionId: string } | Promise<string | { readonly sessionId: string }>;
@@ -388,21 +396,33 @@ export class ScriptedSessionPort implements SessionPort {
 	readonly aborts: SessionAbortInput[] = [];
 
 	/**
-	 * Aborts the session's in-flight turn like gjc's `turn.abort`, failing it `cancelled`.
-	 * `onAbort` can return false to model a declined abort (for example gjc's
-	 * owner-only `no_active_turn` reply for a foreign connection) while the turn
-	 * keeps running; void acknowledges the callback's own scripted turn change.
+	 * Aborts the in-flight turn and owned work like gjc's owned terminal abort.
+	 * Outcomes are recorded and replayed by idempotency key, like gjc's durable
+	 * abort records. `onAbort` can return false to model a definitive no-effect
+	 * reply while the turn keeps running; void acknowledges the callback's own
+	 * scripted turn change.
 	 */
-	async abortTurn(input: SessionAbortInput): Promise<boolean> {
+	async abortTurn(input: SessionAbortInput): Promise<SessionAbortOutcome> {
 		this.aborts.push(input);
+		const key = `${input.sessionId}\u0000${input.opRef}\u0000${input.abortSeq}`;
+		const recorded = this.#abortOutcomes.get(key);
+		if (recorded) return { ...recorded };
+		let outcome: SessionAbortOutcome;
 		if (this.onAbort) {
-			const outcome = await this.onAbort(input, this);
-			return outcome !== false;
+			const scripted = await this.onAbort(input, this);
+			if (scripted === false) outcome = { aborted: false };
+			else if (scripted === true || scripted === undefined) outcome = { aborted: true, ownedWork: "stopped" };
+			else outcome = scripted;
+		} else {
+			const opRef = this.#inFlightOpRef(input.sessionId);
+			if (!opRef) outcome = { aborted: false };
+			else {
+				this.fail(opRef, "cancelled", { code: "cancelled" });
+				outcome = { aborted: true, ownedWork: "stopped" };
+			}
 		}
-		const opRef = this.#inFlightOpRef(input.sessionId);
-		if (!opRef) return false;
-		this.fail(opRef, "cancelled", { code: "cancelled" });
-		return true;
+		this.#abortOutcomes.set(key, { ...outcome });
+		return { ...outcome };
 	}
 
 	/** Like gjc, an accepted steer is echoed on the running turn's tail as a user row. */

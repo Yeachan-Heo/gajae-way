@@ -227,12 +227,14 @@ export interface SessionPort {
 	send(input: SessionSendInput): Promise<SendReceipt>;
 	steer(input: SessionSteerInput): Promise<void>;
 	/**
-	 * Aborts the session's active turn through the broker's operator terminal
-	 * abort route, which gjc honors across connections. Resolves true only when
-	 * gjc acknowledged `turn: "stopped"`; false when no turn was active. An
-	 * uncertain outcome throws: the abort may or may not have landed.
+	 * Aborts the session's active turn and its owned work through the broker's
+	 * operator terminal abort route, which gjc honors across connections.
+	 * `aborted` is true only when gjc acknowledged `turn: "stopped"`; `ownedWork`
+	 * carries gjc's owned-work disposition (which may be `uncertain`). A
+	 * definitive no-effect reply resolves `aborted: false`; an uncertain outcome
+	 * throws: the abort may or may not have landed.
 	 */
-	abortTurn(input: SessionAbortInput): Promise<boolean>;
+	abortTurn(input: SessionAbortInput): Promise<SessionAbortOutcome>;
 	setModel(input: {
 		sessionId: string;
 		repo: string;
@@ -424,6 +426,18 @@ export interface SessionAbortInput {
 	readonly repo: string;
 	/** The open attempt's operation ref; scopes the terminal-abort idempotency key. */
 	readonly opRef: string;
+	/**
+	 * Attempt-local abort sequence. Retries of an uncertain/thrown abort keep the
+	 * sequence so gjc replays that outcome; it advances after a definitive
+	 * no-effect reply or a resumed hold so a later abort reaches gjc fresh.
+	 */
+	readonly abortSeq: number;
+}
+
+export interface SessionAbortOutcome {
+	readonly aborted: boolean;
+	/** gjc's owned-work disposition for an acknowledged terminal abort. */
+	readonly ownedWork?: string;
 }
 
 export interface WorkerOutputInput {
@@ -2252,7 +2266,7 @@ export class BrokerSessionPort implements SessionPort {
 			throw new GjcCliError("gjc sdk turn.steer acceptance unavailable", 0, "", { code: "receipt_identity_mismatch" });
 	}
 
-	async abortTurn(input: SessionAbortInput): Promise<boolean> {
+	async abortTurn(input: SessionAbortInput): Promise<SessionAbortOutcome> {
 		if (inSweep()) return await sweepControl(() => this.abortTurn(input));
 		this.#assertOwned(input);
 		assertControlAllowed("turn.abort", { operatorApproval: true });
@@ -2260,10 +2274,16 @@ export class BrokerSessionPort implements SessionPort {
 		// relay is a different connection and gets `no_active_turn`. The broker
 		// operator route injects the host's abort capability and overrides
 		// connection ownership, so this abort lands after a relay reopen or
-		// gateway recovery. The operator CLI requires --confirm and a stable
-		// idempotency key scoped to this attempt.
+		// gateway recovery. The operator CLI requires --confirm. Scope `owned`
+		// stops the awaited jobs too; scope `turn` would leave them running and
+		// gjc could start a successor turn after this attempt has settled.
+		//
+		// gjc durably records the outcome under the idempotency key, so the key
+		// includes the caller's abort sequence: uncertain retries keep the same
+		// sequence to replay, while a definitive no-effect reply or resumed hold
+		// advances it so the next abort is a fresh gjc request.
 		const key = `gw-held-wait-abort-${createHash("sha256")
-			.update(`${input.sessionId}\u0000${input.opRef}`)
+			.update(`${input.sessionId}\u0000${input.opRef}\u0000${input.abortSeq}`)
 			.digest("hex")}`;
 		const result = parseEnvelope<unknown>(
 			await this.#cli(
@@ -2276,7 +2296,7 @@ export class BrokerSessionPort implements SessionPort {
 					"--op",
 					"turn.abort",
 					"--json-input",
-					JSON.stringify({ mode: "terminal", scope: "turn", operator: true }),
+					JSON.stringify({ mode: "terminal", scope: "owned", operator: true }),
 					"--confirm",
 					"--idempotency-key",
 					key,
@@ -2288,8 +2308,9 @@ export class BrokerSessionPort implements SessionPort {
 		const body = workerRecord(result);
 		if (body?.ok !== true || typeof body.turn !== "string")
 			throw new GjcCliError("gjc sdk turn.abort receipt unavailable", 0, "", { code: "receipt_identity_mismatch" });
-		if (body.turn === "stopped") return true;
-		if (["no_active_turn", "no_effect", "no_store"].includes(body.turn)) return false;
+		const ownedWork = typeof body.ownedWork === "string" ? body.ownedWork : undefined;
+		if (body.turn === "stopped") return { aborted: true, ...(ownedWork === undefined ? {} : { ownedWork }) };
+		if (["no_active_turn", "no_effect", "no_store"].includes(body.turn)) return { aborted: false };
 		throw new GjcCliError("gjc sdk turn.abort outcome uncertain", 0, "", { code: "abort_uncertain" });
 	}
 
