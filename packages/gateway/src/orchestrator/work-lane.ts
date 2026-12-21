@@ -98,7 +98,7 @@ import {
 	workSessionKey,
 } from "./lane-governor";
 import { sanitizeDiagnostic } from "./rebind";
-import { isSessionUnavailable, type SessionLiveness, type SessionPort } from "./session-port";
+import { isSessionUnavailable, type RunningHostJob, type SessionLiveness, type SessionPort } from "./session-port";
 import type { SessionPrincipal } from "./session-principal";
 import { SweepLimiter } from "./sweep-limiter";
 import { isRelayTransportFailure, RelayClosedError, RelayPayloadTooLargeError, type TailHandle } from "./tail-runner";
@@ -1381,6 +1381,15 @@ export class WorkLaneManager {
 		if (!PERSONA_PARENT_PLATFORMS.includes(target.platform)) return { reason: "channel_target_not_chat" };
 		return { parent: { kind: "persona", originKey: originKey(target), origin: target } };
 	}
+	async #runningHelperJobs(sessionId: string | undefined, repo: string): Promise<readonly RunningHostJob[]> {
+		if (!sessionId || !this.#port.runningJobs) return [];
+		try {
+			return await this.#port.runningJobs({ sessionId, repo });
+		} catch {
+			// An unreadable host is not evidence of live helpers; bind will recover or replace it.
+			return [];
+		}
+	}
 	#laneNotice(
 		name: string,
 		parent: WorkParent | null,
@@ -1948,6 +1957,21 @@ export class WorkLaneManager {
 						? "the obligation was explicitly disposed; use a new lane name for new work"
 						: "the lane is complete; retire it before creating another lane with this name",
 			};
+		let liveHelperJobs: readonly RunningHostJob[] = [];
+		const lastRecordedAttempt = job?.attempts.at(-1);
+		if (job && lastRecordedAttempt) {
+			const previousSessionId =
+				lastRecordedAttempt.sessionId || this.#db.bindings.getSessionRecord(sessionKey)?.sessionId;
+			liveHelperJobs = await this.#runningHelperJobs(previousSessionId, job.lane.worktreePath);
+			if (liveHelperJobs.length > 0 && !input.resume)
+				return {
+					started: false,
+					held: true,
+					jobId,
+					state: job.state,
+					reason: `live helper jobs from an earlier attempt are still running in this session (${runningHelperJobsSummary(liveHelperJobs)}); review or wait for them, then resume explicitly with resume=true to proceed`,
+				};
+		}
 		if (job && (job.state === "awaiting_operator" || job.state === "stalled")) {
 			// A queue entry retries its own failed-bind hold; it never acknowledges an unrelated operator hold.
 			const queueRetry =
@@ -2108,6 +2132,10 @@ export class WorkLaneManager {
 			mode === "start" || provenance
 				? this.#laneNotice(input.name, context.parent, binding.epoch, mode === "start", provenance)
 				: undefined;
+		const preamble = [
+			notice?.text,
+			liveHelperJobs.length > 0 ? runningHelperJobsNotice(liveHelperJobs) : undefined,
+		].filter((part): part is string => part !== undefined && part.length > 0);
 		const runtime: WorkAttemptRuntime = {
 			...makeRuntime(
 				this.#db,
@@ -2144,7 +2172,7 @@ export class WorkLaneManager {
 		return this.#sendPrepared(
 			observer,
 			input.text,
-			notice?.text,
+			preamble.length > 0 ? preamble.join("\n\n") : undefined,
 			binding.startupModelApplied === true ? undefined : input.model,
 			prompt,
 		);
@@ -6280,6 +6308,38 @@ function workBindFailureMessage(error: unknown): string {
 function failureReason(error: unknown): string {
 	const text = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
 	return sanitizeDiagnostic(text).slice(0, 200) || "unknown";
+}
+
+function boundedRunningJobField(value: string, max: number): string {
+	let sanitized = "";
+	for (const char of value) {
+		const code = char.codePointAt(0) ?? 0;
+		if (code < 32 || code === 127) {
+			if (!sanitized.endsWith(" ")) sanitized += " ";
+		} else sanitized += char;
+		if (sanitized.length >= max) break;
+	}
+	return sanitized.trim().slice(0, max);
+}
+
+function runningJobDescription(job: RunningHostJob): string {
+	const id = boundedRunningJobField(job.id, 128) || "unknown";
+	const type = boundedRunningJobField(job.type, 40) || "unknown";
+	const label = boundedRunningJobField(job.label, 160);
+	return `id=${id} type=${type}${label ? ` label=${JSON.stringify(label)}` : ""}`;
+}
+
+function runningHelperJobsSummary(jobs: readonly RunningHostJob[]): string {
+	const shown = jobs.slice(0, 8).map(runningJobDescription);
+	const more = jobs.length > shown.length ? `; +${jobs.length - shown.length} more` : "";
+	return `${shown.join("; ")}${more}`;
+}
+
+function runningHelperJobsNotice(jobs: readonly RunningHostJob[]): string {
+	return [
+		`Live helper jobs from earlier attempts are still running in this session (${jobs.length}): ${runningHelperJobsSummary(jobs)}.`,
+		"Do not assume they exited or start duplicate work for them; inspect their status or wait for their results before continuing.",
+	].join("\n");
 }
 function safeRefusal(error: unknown): string {
 	const code =

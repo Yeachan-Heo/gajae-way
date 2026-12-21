@@ -15680,3 +15680,77 @@ test("Darwin retirement writer scan stays responsive and fails closed when lsof 
 		await cleanup();
 	}
 });
+
+test("#1027 a resumed lane attempt is told which live helper jobs are still running in its session", async () => {
+	const f = await fixture();
+	const first = await started(f, "a", origin);
+	f.port.hostJobs.set(first.sessionId, [
+		{ id: "helper-1027", type: "task", label: "feature test" },
+		{ id: "bash-1027", type: "bash", label: "dev server" },
+	]);
+	f.port.complete(first.opRef, "first attempt over");
+	await until(() => f.db.work.workAttemptGet(first.opRef)?.settledAt != null);
+
+	const resumed = await f.manager.start({ name: "a", text: "continue the work", resume: true });
+	expect(resumed).toMatchObject({ started: true, sessionId: first.sessionId });
+	const preamble = f.port.sends.at(-1)?.systemPreamble;
+	expect(preamble).toContain("Live helper jobs from earlier attempts are still running");
+	expect(preamble).toContain("id=helper-1027");
+	expect(preamble).toContain("type=task");
+	expect(preamble).toContain("feature test");
+	expect(preamble).toContain("id=bash-1027");
+});
+
+test("#1027 a non-explicit continuation is held while helper jobs from the lane remain live", async () => {
+	const f = await fixture();
+	const first = await started(f, "a", origin);
+	f.port.hostJobs.set(first.sessionId, [{ id: "helper-held", type: "task", label: "feature test" }]);
+	f.port.complete(first.opRef, "first attempt over");
+	await until(() => f.db.work.workAttemptGet(first.opRef)?.settledAt != null);
+
+	const held = await f.manager.start({ name: "a", text: "continue the work" });
+	expect(held).toMatchObject({ started: false, held: true });
+	if (held.started) throw new Error("expected hold");
+	expect(held.reason).toContain("helper-held");
+	expect(held.reason).toContain("resume=true");
+	expect(f.port.sends).toHaveLength(1);
+
+	// Once the helper finishes, the continuation is admitted again.
+	f.port.hostJobs.set(first.sessionId, []);
+	const next = await f.manager.start({ name: "a", text: "continue the work" });
+	expect(next).toMatchObject({ started: true, sessionId: first.sessionId });
+	if (!next.started) throw new Error("expected start");
+	expect(f.port.sends.at(-1)?.systemPreamble ?? "").not.toContain("Live helper jobs");
+});
+
+test("#1027 a missing-receipt resume surfaces the helper job left running by the ended attempt", async () => {
+	let now = Date.now();
+	const f = await fixture({ now: () => now });
+	const first = await started(f, "a", origin);
+	f.port.hostJobs.set(first.sessionId, [{ id: "task-await-1027", type: "task", label: "feature test" }]);
+	f.port.status = async (input) => ({
+		operationRef: input.opRef,
+		status: { status: "terminal_ok", receiptState: "missing", outcome: { reason: "end_turn" } },
+		summaryCompleted: true,
+	});
+	f.port.fetchWorkerOutput = async () => ({ status: "absent", code: "output_pending" });
+	f.port.appendAssistant(first.sessionId, "helper still running", Date.now(), "stop");
+	f.port.emitTurnEnd(first.sessionId, first.opRef, "agent_end");
+	await until(() => f.db.work.workAttemptGet(first.opRef)?.output.reads === 1);
+	now += 1000;
+	await until(() => f.db.work.workAttemptGet(first.opRef)?.output.reads === 2);
+	now += 5000;
+	await until(() => f.db.work.workAttemptGet(first.opRef)?.settledAt != null);
+	expect(f.job().state).toBe("awaiting_operator");
+
+	const held = await f.manager.start({ name: "a", text: "continue", cwd: f.directory });
+	expect(held).toMatchObject({ started: false, held: true });
+	if (held.started) throw new Error("expected hold");
+	expect(held.reason).toContain("task-await-1027");
+
+	const resumed = await f.manager.start({ name: "a", text: "continue", cwd: f.directory, resume: true });
+	expect(resumed).toMatchObject({ started: true, sessionId: first.sessionId });
+	const preamble = f.port.sends.at(-1)?.systemPreamble;
+	expect(preamble).toContain("Live helper jobs from earlier attempts are still running");
+	expect(preamble).toContain("id=task-await-1027");
+});
