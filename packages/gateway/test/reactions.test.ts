@@ -1014,7 +1014,7 @@ test("upgrade retires pending legacy bot reaction rows before the next unread pr
 			raw.close();
 		}
 	});
-	expect(h.database.schemaVersion).toBe(64);
+	expect(h.database.schemaVersion).toBe(65);
 	expect(h.database.inbox.contextUnread(ORIGIN_KEY).map((row) => row.body)).not.toContain(legacyBody);
 	expect(h.database.inbox.contextUnread(ORIGIN_KEY).map((row) => row.body)).toContain("[reaction] literal human text");
 	sendMessage(h.client, "c1");
