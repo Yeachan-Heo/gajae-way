@@ -785,6 +785,8 @@ export class ReconnectingGateway implements GatewayClientLike {
 	}
 
 	adoptClient(client: GatewayClientLike): void {
+		const previous = this.#client;
+		if (previous !== undefined && previous !== client) void previous.close?.().catch(() => {});
 		++this.#connectionGeneration;
 		clearTimeout(this.#reconnectTimer);
 		clearTimeout(this.#monitorTimer);
@@ -1121,9 +1123,14 @@ export class ReconnectingGateway implements GatewayClientLike {
 		if (this.#reconnecting) return;
 		this.#reconnecting = true;
 		this.onDisconnected?.();
+		const stale = this.#client;
 		this.#client = undefined;
 		this.#deliveryOff?.();
+		this.#deliveryOff = undefined;
 		clearTimeout(this.#monitorTimer);
+		// Leave no zombie gateway connection behind: it would still advertise this adapter's
+		// platform and could capture requester-answer deliveries that only the live link can post.
+		if (stale !== undefined) void stale.close?.().catch(() => {});
 		const delay = Math.min(30_000, this.reconnectDelayMs * 2 ** Math.min(this.#attempt++, 6));
 		const jitter = Math.floor(Math.random() * Math.max(1, delay / 4));
 		console.log(`Slack adapter gateway reconnecting in ${delay + jitter}ms.`);

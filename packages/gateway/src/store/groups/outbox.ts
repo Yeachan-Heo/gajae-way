@@ -21,6 +21,10 @@ const UNLINKED_ESCALATION_NOTICE =
 	"NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = 'escalation-notice-delivery:' || deliveries.delivery_id)";
 const UNLINKED_REQUESTER_ANSWER =
 	"NOT EXISTS (SELECT 1 FROM requester_answers a WHERE a.delivery_id = deliveries.delivery_id AND a.state = 'open')";
+const LINKED_REQUESTER_ANSWER =
+	"EXISTS (SELECT 1 FROM requester_answers a WHERE a.delivery_id = deliveries.delivery_id AND a.state = 'open')";
+/** An unattempted requester answer handed to an adapter but never acknowledged cannot be replayed safely; expire it. */
+const UNATTEMPTED_LINKED_REQUESTER_ANSWER_INFLIGHT = `state = 'inflight' AND attempts = 0 AND ${LINKED_REQUESTER_ANSWER}`;
 
 /** Keep terminal claim evidence until the trigger and its late-text watch are finished.
  * The uncorrelated set avoids scanning all trigger claims for each delivery.
@@ -349,18 +353,21 @@ export class OutboxGroup {
 
 	expireStale(tx: WriteTx, freshnessMs: number, now = Date.now()): ExpiredDeliveryRow[] {
 		const before = new Date(now - freshnessMs).toISOString();
+		const linkedBefore = new Date(now - Math.min(freshnessMs, ACK_TIMEOUT_MS)).toISOString();
 		const expiredAt = new Date(now).toISOString();
+		const stale = `state NOT IN ('confirmed', 'expired') AND ((created_at < ? AND (state = 'pending' OR ${UNLINKED_REQUESTER_ANSWER})) OR (${UNATTEMPTED_LINKED_REQUESTER_ANSWER_INFLIGHT} AND created_at < ?))`;
 		const rows = this.#db
-			.prepare(
-				`SELECT delivery_id, origin_key, attempts, last_error FROM deliveries WHERE state NOT IN ('confirmed', 'expired') AND created_at < ? AND (state = 'pending' OR ${UNLINKED_REQUESTER_ANSWER})`,
-			)
-			.all(before) as Array<{ delivery_id: string; origin_key: string; attempts: number; last_error: string | null }>;
+			.prepare(`SELECT delivery_id, origin_key, attempts, last_error FROM deliveries WHERE ${stale}`)
+			.all(before, linkedBefore) as Array<{
+			delivery_id: string;
+			origin_key: string;
+			attempts: number;
+			last_error: string | null;
+		}>;
 		if (rows.length === 0) return [];
 		this.#db
-			.prepare(
-				`UPDATE deliveries SET state = 'expired', updated_at = ? WHERE state NOT IN ('confirmed', 'expired') AND created_at < ? AND (state = 'pending' OR ${UNLINKED_REQUESTER_ANSWER})`,
-			)
-			.run(tx, expiredAt, before);
+			.prepare(`UPDATE deliveries SET state = 'expired', updated_at = ? WHERE ${stale}`)
+			.run(tx, expiredAt, before, linkedBefore);
 		for (const row of rows) {
 			this.#releaseFacts(tx, row.delivery_id);
 			this.#journal.record(tx, "delivery", row.delivery_id, "delivery_expired");

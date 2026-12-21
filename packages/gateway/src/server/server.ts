@@ -6183,12 +6183,16 @@ export function spokenReply(parts: readonly string[], voiceTurn: boolean): strin
 /** Linked answers enter flight only when handed to their destination adapter. */
 function broadcastDelivery(runtime: Runtime, payload: ChatMessagePayload): void {
 	if (runtime.outbox.isRequesterAnswer(payload.deliveryId as string)) {
-		const recipient = [...runtime.connections].find(
-			(connection) =>
-				connection.negotiated &&
-				connection.adapterDeclared === true &&
-				connection.adapterPlatform === payload.origin.platform,
-		);
+		// Prefer the most recently negotiated matching adapter: a stale connection that has
+		// not finished closing must not capture an answer that only the live adapter can post.
+		const recipient = [...runtime.connections]
+			.reverse()
+			.find(
+				(connection) =>
+					connection.negotiated &&
+					connection.adapterDeclared === true &&
+					connection.adapterPlatform === payload.origin.platform,
+			);
 		if (!recipient) return;
 		if (payload.deliveryId) runtime.requesterAnswerDestinations.set(payload.deliveryId, recipient);
 		runtime.delivery.markInflight(payload.deliveryId as string);

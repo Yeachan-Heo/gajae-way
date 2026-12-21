@@ -11,6 +11,7 @@ import {
 import type { GroupDb, StoreCore } from "../core";
 import type { WriteTx } from "../tx";
 import { editedOriginalId } from "./inbox";
+import type { OutboxGroup } from "./outbox";
 import { resolveLaneReportOrigin } from "./work";
 
 export const ANSWER_CHECK_MS = 15 * 60_000;
@@ -57,8 +58,10 @@ function answerDeliveryOrigin(origin: OriginRef, replyToMessageId?: unknown): Or
 /** Request obligations are independent of attempts, parent inbox consumption, and human acknowledgement. */
 export class AnswersGroup {
 	readonly #db: GroupDb;
-	constructor(core: StoreCore) {
+	readonly #outbox: OutboxGroup | undefined;
+	constructor(core: StoreCore, outbox?: OutboxGroup) {
 		this.#db = core.groupDb("answers");
+		this.#outbox = outbox;
 	}
 
 	get(requestId: string): RequesterAnswer | undefined {
@@ -245,19 +248,27 @@ export class AnswersGroup {
 			if (!row || this.quarantined(id) || row.originKey !== owner || row.answerOriginKey !== answerOriginKey)
 				throw new ProtocolError("unauthorized", "answer and requests must belong to the caller conversation");
 			if (row.deliveryId && row.deliveryId !== deliveryId) {
-				const expired = this.#db
-					.prepare("SELECT 1 FROM deliveries WHERE delivery_id = ? AND state = 'expired'")
-					.get(row.deliveryId);
-				if (expired) throw expiredAnswerError(row.deliveryId);
-				throw new ProtocolError(
-					"invalid_params",
-					"request already has a correlated delivery; reconcile it rather than resend",
-				);
+				const previous = this.#db
+					.prepare("SELECT state, attempts FROM deliveries WHERE delivery_id = ?")
+					.get(row.deliveryId) as { state: string; attempts: number } | null;
+				// A confirmed delivery proves the requester was answered; it may supersede a correlated
+				// delivery that never reached an adapter attempt (or was already expired unattempted).
+				const supersedable =
+					delivery.state === "confirmed" &&
+					(previous === null || (previous.state !== "confirmed" && previous.attempts === 0));
+				if (!supersedable) {
+					if (previous?.state === "expired") throw expiredAnswerError(row.deliveryId);
+					throw new ProtocolError(
+						"invalid_params",
+						"request already has a correlated delivery; reconcile it rather than resend",
+					);
+				}
+				return { row, supersedes: row.deliveryId };
 			}
-			return row;
+			return { row, supersedes: undefined };
 		});
 		if (delivery.state === "expired") throw expiredAnswerError(deliveryId);
-		for (const row of rows) {
+		for (const { row } of rows) {
 			const confirmed = delivery.state === "confirmed";
 			this.put(tx, {
 				...row,
@@ -268,6 +279,13 @@ export class AnswersGroup {
 				blocker: confirmed ? null : "delivery_unconfirmed",
 				nextAction: confirmed ? "none" : "reconcile_delivery",
 			});
+		}
+		const superseded = new Set(rows.flatMap((entry) => (entry.supersedes === undefined ? [] : [entry.supersedes])));
+		for (const oldDeliveryId of superseded) {
+			const stillLinked = this.#db
+				.prepare("SELECT 1 FROM requester_answers WHERE delivery_id = ? AND state = 'open' LIMIT 1")
+				.get(oldDeliveryId);
+			if (!stillLinked) this.#outbox?.expireSuperseded(tx, oldDeliveryId);
 		}
 	}
 
