@@ -497,6 +497,39 @@ test("session send carries image bytes on its existing resident turn.prompt fram
 	await f.handle.close();
 });
 
+test("session send adds holdAwaitedJobs only when the caller requests it", async () => {
+	const f = await fixture({
+		mode: "answer",
+		relayReply: (request) => ({ ok: true, result: { accepted: true, clientRef: request.input.clientRef } }),
+		cliReply: () => {
+			throw new Error("CLI must not run");
+		},
+	});
+	await f.port.send({
+		sessionId: "sdk-1",
+		repo: f.repo,
+		text: "persona turn",
+		opRef: "gw-persona-prompt",
+		relay: f.handle,
+	});
+	await f.port.send({
+		sessionId: "sdk-1",
+		repo: f.repo,
+		text: "lane turn",
+		opRef: "gw-lane-prompt",
+		holdAwaitedJobs: true,
+		relay: f.handle,
+	});
+	const inputs = f.relay.streams[0]!.written.filter((candidate) => candidate.type === "control_request").map(
+		(frame) => frame.input as Record<string, unknown>,
+	);
+	expect(inputs).toEqual([
+		{ text: "persona turn", clientRef: "gw-persona-prompt" },
+		{ text: "lane turn", clientRef: "gw-lane-prompt", holdAwaitedJobs: true },
+	]);
+	await f.handle.close();
+});
+
 test("session send rejects a changed image set under a reused op ref", async () => {
 	const f = await fixture({
 		mode: "answer",

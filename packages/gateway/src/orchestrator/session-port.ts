@@ -373,6 +373,14 @@ export interface SessionSendInput {
 	readonly onRebuildOmitted?: () => void;
 	readonly model?: GjcModelSelection;
 	readonly codingRegister?: boolean;
+	/**
+	 * Ask gjc to hold this turn open while jobs launched with `await: true` run, and
+	 * to feed their results back into the same turn (gjc `turn.prompt` input
+	 * `holdAwaitedJobs: true`). Without it gjc ends the turn at the launch and
+	 * delivers the results in a later run. Work lanes set it so the attempt ends
+	 * with the model's final reply; persona turns leave it unset.
+	 */
+	readonly holdAwaitedJobs?: boolean;
 	/** How long a `busy` refusal is retried before it surfaces as a failure. */
 	readonly busyWaitMs?: number;
 	/** Absolute deadline (epoch ms) after which no prompt may be accepted, including after busy re-arms. */
@@ -1903,6 +1911,8 @@ export class BrokerSessionPort implements SessionPort {
 		// intents reconcile the same clientRef and never resend on unknown.
 		// The hash covers every field that shapes the turn, so an op ref reused
 		// with the same text but another preamble or model is a different prompt.
+		// `holdAwaitedJobs` is a fixed property of the calling path (work lane), not
+		// part of the prompt, so a replayed intent still matches across an upgrade.
 		const promptIdentity = input.images?.length
 			? [input.text, input.systemPreamble ?? null, input.model ?? null, input.images]
 			: [input.text, input.systemPreamble ?? null, input.model ?? null];
@@ -2046,6 +2056,7 @@ export class BrokerSessionPort implements SessionPort {
 							text,
 							clientRef: input.opRef,
 							...(input.images?.length ? { images: input.images } : {}),
+							...(input.holdAwaitedJobs === true ? { holdAwaitedJobs: true } : {}),
 						},
 						{
 							beforeWrite: () => {

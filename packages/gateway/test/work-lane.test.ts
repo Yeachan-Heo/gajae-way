@@ -3867,6 +3867,51 @@ test("status is pure during a run wait and steer returns the exact supplied clie
 	});
 });
 
+test("lane prompts request the awaited-jobs hold while persona prompts do not", async () => {
+	const f = await fixture({ ownerTarget: () => origin, pollMs: 1 });
+	const ownerKey = originKey(origin);
+	await started(f, "a");
+	expect(f.port.sends[0]?.holdAwaitedJobs).toBe(true);
+	await runningPersonaTurn(f, ownerKey);
+	const personaSend = f.port.sends.at(-1)!;
+	expect("holdAwaitedJobs" in personaSend).toBe(false);
+});
+
+test("a lane turn held on awaited jobs stays open and settles with the final reply after the job ends", async () => {
+	let releaseJob!: () => void;
+	const jobDone = new Promise<void>((resolve) => {
+		releaseJob = resolve;
+	});
+	const f = await fixture(
+		{},
+		{
+			onSend: async (input, port) => {
+				// gjc with holdAwaitedJobs keeps the run open until the awaited job settles
+				// and feeds its result back into the same turn.
+				await jobDone;
+				port.complete(input.opRef, "final after the awaited job");
+			},
+		},
+	);
+	const result = await started(f, "a", origin);
+	await until(() => f.port.sends.length === 1);
+	const op = result.opRef;
+	expect(f.port.sends[0]?.holdAwaitedJobs).toBe(true);
+	// The held turn is still in flight: an idle sweep and a long wait settle nothing.
+	expect(await f.lanes.sweep(Date.now() + 6 * 60 * 60_000)).toBe(0);
+	await Bun.sleep(30);
+	expect(f.db.work.workAttemptOpen()).toHaveLength(1);
+	expect(f.job().attempts[0]?.endedAt).toBeUndefined();
+	expect(f.notices).toHaveLength(0);
+	const steer = await f.manager.steer({ name: "a", text: "course correction" });
+	expect(steer.steered).toBe(true);
+	if (steer.steered) expect(f.port.steers[0]?.text).toBe("course correction");
+	releaseJob();
+	await until(() => f.db.work.workAttemptGet(op)?.settledAt !== null);
+	expect(f.job().attempts[0]?.endState).toBe("completed");
+	expect(f.notices.map((notice) => notice.text)).toEqual(["[lane a] completed: final after the awaited job"]);
+});
+
 test("status unknown, malformed and changed-binding edges never rewrite durable evidence", async () => {
 	const f = await fixture();
 	const result = await started(f);

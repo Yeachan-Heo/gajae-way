@@ -2206,6 +2206,9 @@ export class WorkLaneManager {
 				...(observer.tail ? { relay: observer.tail } : {}),
 				...(preamble ? { systemPreamble: preamble } : {}),
 				codingRegister: true,
+				// A `task` launched with `await: true` keeps this attempt's turn open
+				// until its jobs settle, so the attempt ends with the final reply.
+				holdAwaitedJobs: true,
 				...(model ? { model } : {}),
 			};
 			// Let the relay budget the exact serialized envelope, including its live IDs.
