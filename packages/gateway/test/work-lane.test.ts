@@ -2506,6 +2506,28 @@ test("dispose rejects live uncertain operation and unknown liveness", async () =
 	expect(f.job("dispose").state).toBe("awaiting_operator");
 });
 
+test("dispose accepts a broker-deleted session as proof the attempt ended (#1022)", async () => {
+	const f = await disposableFixture();
+	const { opRef } = f.params;
+	// The 2026-10-12 ch-release lane: attempt closed terminal_uncertain, its session
+	// purged long ago, its worktree reclaimed, so no receipt and no live process
+	// remain to observe. A deleted broker row is the only surviving evidence.
+	f.port.status = async () => {
+		throw new Error("offline");
+	};
+	f.port.liveness = async () => ({ live: undefined, deleted: true, disowned: false });
+	await f.manager.dispose(f.params);
+	expect(f.job("dispose").state).toBe("disposed");
+	expect(f.job("dispose").disposition).toMatchObject({ opRef, reason: "Superseded by verified successor" });
+	// A deleted row that still claims a live process, or a disowned one, stays unproven.
+	const g = await disposableFixture();
+	g.port.liveness = async () => ({ live: true, deleted: true, disowned: false });
+	await expect(g.manager.dispose(g.params)).rejects.toThrow("unproven");
+	g.port.liveness = async () => ({ live: undefined, deleted: true, disowned: true });
+	await expect(g.manager.dispose(g.params)).rejects.toThrow("unproven");
+	expect(g.job("dispose").state).toBe("awaiting_operator");
+});
+
 for (const status of ["terminal_ok", "failed"] as const) {
 	test(`dispose requires a correlated present ${status} receipt on a live host`, async () => {
 		const f = await disposableFixture();

@@ -2722,8 +2722,14 @@ export class WorkLaneManager {
 				}
 				if (!terminal) {
 					const live = await this.#port.liveness?.({ sessionId: attempt.sessionId, repo: job.lane.worktreePath });
-					if (!live || live.live !== false || live.disowned)
-						throw new ProtocolError("invalid_params", "dispose execution end unproven");
+					// A broker-deleted session record proves absence too: a deleted row cannot
+					// carry a live process. Without this, dispose can never settle the unbound
+					// historical lanes it exists for once their session is gone (#1022).
+					const proven =
+						live !== undefined &&
+						!live.disowned &&
+						(live.live === false || (live.live === undefined && live.deleted === true));
+					if (!proven) throw new ProtocolError("invalid_params", "dispose execution end unproven");
 				}
 			}
 			// No await between revalidation and the journaled write; rollback covers both state and audit.
