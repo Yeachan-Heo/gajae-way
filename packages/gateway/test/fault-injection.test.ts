@@ -216,6 +216,40 @@ test("broker restart mid-send: an accepted prompt whose receipt was lost is reco
 	}
 });
 
+test("host death mid-turn with a durable broker exit receipt escalates promptly instead of waiting out the hold bound (#970)", async () => {
+	const port = new ScriptedSessionPort({
+		onSend: (input, scripted) => {
+			if (!input.text.includes("held")) scripted.complete(input.opRef, "fresh answer");
+		},
+	});
+	const f = await origin("host-death-exit-receipt", port, { unresolvedHoldMs: 10 * MINUTE });
+	f.enqueue("m-1", "held request");
+	try {
+		await f.manager.recover();
+		const held = port.sendAttempts[0]!;
+		port.setHostIncarnation(held.sessionId, "linux:1001");
+		port.setSessionState(held.sessionId, { live: false });
+		port.forgetOperation(held.opRef);
+		const receipt = port.setExitReceipt(held.sessionId, {
+			hostIncarnation: "linux:1001",
+			reason: "process_exited",
+		});
+		f.enqueue("m-2", "newer message");
+		// No virtual time passes: the receipt settles the hold without waiting unresolvedHoldMs.
+		await f.manager.reconcile(f.originKey);
+		await until(() => f.answers.length === 1);
+		const after = port.sendAttempts.slice(1);
+		expect(after).toHaveLength(1);
+		expect(after[0]!.text).toContain("newer message");
+		expect(after[0]!.text).not.toContain("held request");
+		expect(attemptsByOpRef(port).get(held.opRef)).toBe(1);
+		expect(f.logs.some((line) => line.startsWith("recovery_hold_escalated"))).toBe(true);
+		expect(port.acknowledgedExitReceipts).toContain(receipt.receiptId);
+	} finally {
+		await f.manager.stop();
+	}
+});
+
 test("host death mid-turn: past the hold bound the origin answers new messages, the held op is never resent (#689)", async () => {
 	const port = new ScriptedSessionPort({
 		onSend: (input, scripted) => {

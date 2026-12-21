@@ -4287,3 +4287,82 @@ test("brokerPortFixture resolves close authority for bind cleanup requests", asy
 	await expect(port.bind(input)).resolves.toMatchObject({ sessionId: nextSessionId, epoch: 1 });
 	expect(closeInputs).toContainEqual({ sessionId: oldSessionId, ...fakeCloseAuthority(oldSessionId) });
 });
+
+test("BrokerSessionPort queries and acknowledges a durable session exit receipt by exact identity", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-exit-receipt-"));
+	database = await Store.open(join(home, "gateway.db"));
+	const authority = initializeTestBrokerAuthority(database, join(home, "agent"));
+	const repo = join(home, "workspace");
+	await createOwnedSessionFixture(database, authority, {
+		sessionId: "exit-session",
+		repo,
+		originKey: "exit-origin",
+		epoch: 0,
+	});
+	const calls: string[][] = [];
+	let receiptBody: unknown = {
+		version: 1,
+		source: "terminal_event",
+		receiptId: "receipt-1",
+		sessionId: "exit-session",
+		endpointGeneration: 1,
+		pid: 4242,
+		hostIncarnation: "linux:4242",
+		reason: "host_unregistered",
+		endedAt: 1_766_000_000_000,
+		indexSeq: 7,
+	};
+	const run: CliRunner = async (args) => {
+		calls.push([...args]);
+		if (args.includes("session.exit_receipt"))
+			return {
+				exitCode: 0,
+				stdout: JSON.stringify({ ok: true, result: { receipt: receiptBody } }),
+				stderr: "",
+			};
+		if (args.includes("session.acknowledge_exit_receipt"))
+			return {
+				exitCode: 0,
+				stdout: JSON.stringify({ ok: true, result: { acknowledged: true } }),
+				stderr: "",
+			};
+		throw new Error(`unexpected command ${args.join(" ")}`);
+	};
+	const port = new BrokerSessionPort({
+		database,
+		authority,
+		cli: run,
+		tailRunner: new TailRunner({ stream: noRelay, repo }),
+	});
+	const target = { sessionId: "exit-session", repo };
+
+	const receipt = await port.exitReceipt({ ...target, hostIncarnation: "linux:4242" });
+	expect(receipt).toMatchObject({
+		receiptId: "receipt-1",
+		sessionId: "exit-session",
+		hostIncarnation: "linux:4242",
+		reason: "host_unregistered",
+	});
+	const query = calls.find((args) => args.includes("session.exit_receipt"));
+	expect(query).toEqual(expect.arrayContaining(["raw", "global", "--op", "session.exit_receipt", "--json-input"]));
+	expect(JSON.parse(query![query!.indexOf("--json-input") + 1]!)).toEqual({
+		sessionId: "exit-session",
+		hostIncarnation: "linux:4242",
+	});
+
+	await port.acknowledgeExitReceipt({ ...target, receiptId: "receipt-1" });
+	const ack = calls.find((args) => args.includes("session.acknowledge_exit_receipt"));
+	expect(ack).toEqual(
+		expect.arrayContaining(["raw", "global", "--op", "session.acknowledge_exit_receipt", "--json-input"]),
+	);
+	expect(JSON.parse(ack![ack!.indexOf("--json-input") + 1]!)).toEqual({
+		sessionId: "exit-session",
+		receiptId: "receipt-1",
+	});
+
+	// A malformed or mismatched receipt is not durable exit evidence.
+	receiptBody = { ...(receiptBody as Record<string, unknown>), version: 2 };
+	await expect(port.exitReceipt(target)).resolves.toBeUndefined();
+	receiptBody = { ...(receiptBody as Record<string, unknown>), version: 1, sessionId: "another-session" };
+	await expect(port.exitReceipt(target)).resolves.toBeUndefined();
+});

@@ -58,6 +58,7 @@ import {
 	type SessionBinding,
 	SessionBusyStalledError,
 	type SessionContextUsage,
+	type SessionExitReceipt,
 	type SessionPort,
 	type TerminateHostOutcome,
 } from "./session-port";
@@ -759,6 +760,11 @@ function compactionNoticeOrigins(store: Store): string[] {
 /** Track relay unavailable events for a turn to detect unresponsive relays even on live hosts (#766). */
 function relayUnavailableTrackerKey(opRef: string): string {
 	return `relay_unavailable:${opRef}`;
+}
+
+/** Host incarnation observed for this turn, matched against a broker exit receipt before early escalation. */
+function turnHostIncarnationKey(opRef: string): string {
+	return `turn-host-incarnation:${opRef}`;
 }
 
 /**
@@ -3698,6 +3704,8 @@ class OriginActor {
 			);
 			return true;
 		}
+		const sessionId = bound?.sessionId ?? turn.sessionId;
+		if (!sessionId) return false;
 		// The hold starts at the send. A row stamped by the schema 39 backfill
 		// ('pre-migration-39') or bound before dispatch was recorded falls back to
 		// its bind and then its arrival, so an old stranded row is still bounded (#705).
@@ -3711,9 +3719,14 @@ class OriginActor {
 			.find((ms) => Number.isFinite(ms));
 		if (sinceMs === undefined) return false;
 		const heldMs = this.#manager.now() - sinceMs;
-		if (heldMs < this.#manager.unresolvedHoldMs) return false;
-		const sessionId = bound?.sessionId ?? turn.sessionId;
-		if (!sessionId) return false;
+		let exitReceipt: SessionExitReceipt | undefined;
+		if (heldMs < this.#manager.unresolvedHoldMs) {
+			// A durable broker receipt for this exact session host ending settles the
+			// hold without waiting out the generic bound. A stale heartbeat or a
+			// broker restart alone is not proof; only a matched receipt is.
+			exitReceipt = await this.#sessionExitProof(turn, sessionId);
+			if (!exitReceipt) return false;
+		}
 		// Check for relay unavailable evidence even if the host is live (#766).
 		// A live host whose relay is unresponsive should escalate if the evidence spans long enough.
 		const relayTrackerTs = database.core.metaGet(relayUnavailableTrackerKey(turn.opRef));
@@ -3722,7 +3735,7 @@ class OriginActor {
 			this.#manager.now() - Number.parseInt(relayTrackerTs, 10) >= this.#manager.unresolvedHoldMs;
 		// A dead host is always evidence; a live unresponsive relay is if evidence spans long enough.
 		const host = await this.#bindingState(sessionId);
-		if (!hasRelayUnavailableEvidence && host.live !== false && host.disowned !== true) return false;
+		if (!exitReceipt && !hasRelayUnavailableEvidence && host.live !== false && host.disowned !== true) return false;
 		let status = evidence.status;
 		if (!bound) {
 			// A turn recovery never adopted carries no status verdict yet: read it fresh.
@@ -3770,6 +3783,7 @@ class OriginActor {
 			return { nextEpoch: epoch, closedInputs: closed };
 		});
 		this.#holdSweeps.delete(turn.opRef);
+		if (exitReceipt) await this.#acknowledgeSessionExit(exitReceipt);
 		// Clean up logged holds for this opRef when it's escalated
 		for (const key of this.#loggedRecoveryHolds) {
 			if (key.startsWith(`${turn.opRef}:`)) this.#loggedRecoveryHolds.delete(key);
@@ -4194,6 +4208,7 @@ class OriginActor {
 		const raw = this.#manager.port.liveness
 			? await this.#manager.port.liveness({ sessionId, repo: this.#manager.repo })
 			: undefined;
+		this.#recordTurnHostIncarnation(turn.opRef, raw?.hostIncarnation);
 		if (turn.state === "bound" && status.status.status === "unknown") {
 			if (await this.#escalateUnresolvedHold(turn, undefined)) return;
 			this.#logRecoveryHoldOnce(turn, "operation_state_unknown");
@@ -4487,6 +4502,65 @@ class OriginActor {
 		return session === undefined
 			? { live: undefined }
 			: { live: session.live, deleted: session.deleted, workspace: session.repo };
+	}
+
+	#recordTurnHostIncarnation(opRef: string, hostIncarnation: string | undefined): void {
+		if (hostIncarnation === undefined || !/^[A-Za-z0-9:._-]{1,128}$/.test(hostIncarnation)) return;
+		const key = turnHostIncarnationKey(opRef);
+		const core = this.#manager.database.core;
+		if (core.metaGet(key) !== undefined) return;
+		core.metaSet(key, hostIncarnation);
+	}
+
+	/**
+	 * A durable broker exit receipt for this exact session host incarnation. The
+	 * receipt's session and host incarnation must both match the held turn; a
+	 * broker restart, negative heartbeat or receipt for another incarnation is
+	 * not proof of producer exit.
+	 */
+	async #sessionExitProof(turn: InboundTurn, sessionId: string): Promise<SessionExitReceipt | undefined> {
+		const port = this.#manager.port;
+		if (!port.exitReceipt) return undefined;
+		const database = this.#manager.database;
+		const key = turnHostIncarnationKey(turn.opRef);
+		const stored = database.core.metaGet(key);
+		try {
+			const receipt = await port.exitReceipt({
+				sessionId,
+				repo: this.#manager.repo,
+				...(stored === undefined ? {} : { hostIncarnation: stored }),
+			});
+			if (!receipt || receipt.sessionId !== sessionId) return undefined;
+			let expected = stored;
+			if (expected === undefined) {
+				const host = await this.#bindingState(sessionId);
+				expected = host.hostIncarnation;
+				if (expected !== undefined) this.#recordTurnHostIncarnation(turn.opRef, expected);
+			}
+			if (expected === undefined || receipt.hostIncarnation !== expected) return undefined;
+			return receipt;
+		} catch (error) {
+			if (error instanceof BrokerAuthorityError) throw error;
+			return undefined;
+		}
+	}
+
+	async #acknowledgeSessionExit(receipt: SessionExitReceipt): Promise<void> {
+		const port = this.#manager.port;
+		if (!port.acknowledgeExitReceipt) return;
+		try {
+			await port.acknowledgeExitReceipt({
+				sessionId: receipt.sessionId,
+				repo: this.#manager.repo,
+				receiptId: receipt.receiptId,
+			});
+		} catch (error) {
+			if (error instanceof BrokerAuthorityError) throw error;
+			this.#manager.log(
+				`session_exit_receipt_ack_failed origin=${this.originKey} session=${receipt.sessionId} receipt=${receipt.receiptId} detail=${safeDiagnostic(error)}`,
+				"warn",
+			);
+		}
 	}
 
 	async #inspectForRecovery(

@@ -189,6 +189,72 @@ async function heldOrigin(
 	};
 }
 
+test("a held turn with a durable broker exit receipt for its exact host escalates immediately after a gateway restart (#970)", async () => {
+	const f = await heldOrigin("broker-restart-exit-receipt", { heldForMs: 30_000, live: false });
+	const receipt = f.port.setExitReceipt(f.binding.sessionId, {
+		hostIncarnation: "linux:1001",
+		reason: "process_exited",
+	});
+	await f.manager.stop();
+	const restarted = f.startManager();
+	try {
+		await restarted.recover();
+		await until(() => f.port.sends.length === 1);
+		expect(f.port.sends[0]?.text).toContain("a newer message");
+		expect(f.port.sends.some((send) => send.opRef === f.heldOpRef)).toBe(false);
+		expect(f.db.bindings.getSessionRecord(f.originKey)?.epoch).toBe(1);
+		expect(f.notices).toHaveLength(1);
+		expect(f.notices[0]).toMatchObject({ reason: UNRESOLVED_HOLD_ESCALATED, originKey: f.originKey });
+		const escalated = f.logs.find((line) => line.startsWith("recovery_hold_escalated"));
+		expect(escalated).toContain(`opRef=${f.heldOpRef}`);
+		expect(escalated).toMatch(/heldMs=\d+/);
+		expect(f.port.acknowledgedExitReceipts).toContain(receipt.receiptId);
+	} finally {
+		await restarted.stop();
+	}
+});
+
+test("negative liveness after a broker restart without an exact exit receipt still holds until unresolvedHoldMs (#970)", async () => {
+	const f = await heldOrigin("broker-restart-no-receipt", { heldForMs: 30_000, live: false });
+	try {
+		await f.manager.recover();
+		expect(f.port.sends).toHaveLength(0);
+		expect(f.db.bindings.getSessionRecord(f.originKey)?.epoch).toBe(0);
+		expect(f.notices).toHaveLength(0);
+		expect(f.logs.some((line) => line.startsWith("recovery_hold_escalated"))).toBe(false);
+		expect(
+			f.logs.some(
+				(line) =>
+					line.startsWith("recovery_hold ") &&
+					line.includes(`opRef=${f.heldOpRef}`) &&
+					line.includes("reason=operation_state_unknown"),
+			),
+		).toBe(true);
+	} finally {
+		await f.manager.stop();
+	}
+});
+
+test("an exit receipt for a different host incarnation does not escalate the held turn (#970)", async () => {
+	const f = await heldOrigin("broker-restart-other-host", { heldForMs: 30_000, live: false });
+	try {
+		const receipt = f.port.setExitReceipt(f.binding.sessionId, {
+			hostIncarnation: "linux:9999",
+			reason: "host_unregistered",
+		});
+		// A broker that ignores the host filter still cannot settle the wrong host.
+		f.port.exitReceipt = async () => receipt;
+		await f.manager.recover();
+		expect(f.port.sends).toHaveLength(0);
+		expect(f.db.bindings.getSessionRecord(f.originKey)?.epoch).toBe(0);
+		expect(f.notices).toHaveLength(0);
+		expect(f.logs.some((line) => line.startsWith("recovery_hold_escalated"))).toBe(false);
+		expect(f.port.acknowledgedExitReceipts).toHaveLength(0);
+	} finally {
+		await f.manager.stop();
+	}
+});
+
 test("a held ambiguous turn on a dead host past the bound moves to a retired hold and the origin answers new messages (#686)", async () => {
 	const f = await heldOrigin("escalated", { heldForMs: 11 * MINUTE, live: false });
 	try {
