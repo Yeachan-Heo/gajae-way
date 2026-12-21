@@ -472,8 +472,31 @@ interface Observer {
 	heldSince?: number;
 	/** Cumulative held time crossed the limit during the open hold. */
 	heldExceeded?: boolean;
-	/** gjc acknowledged `turn.abort` with `turn: "stopped"` for this attempt. */
+	/**
+	 * Monotonic generation of the observed hold state. Every awaited-jobs notice
+	 * receipt (applied or deferred while an abort is in flight) and every lost
+	 * watch boundary advances it, so an abort can prove it still targets the same
+	 * open hold after its asynchronous broker effect returns.
+	 */
+	heldGeneration?: number;
+	/** An operator abort for the open hold is awaiting its broker effect. */
+	heldAbortInFlight?: boolean;
+	/** Hold notices received while the abort effect is in flight, applied after it settles. */
+	pendingHeldNotices?: Array<"awaited-jobs-wait" | "awaited-jobs-resume">;
+	/** gjc acknowledged `turn.abort` with `turn: "stopped"` and `ownedWork: "stopped"`. */
 	heldAbortAcknowledged?: boolean;
+	/**
+	 * The abort stopped the turn but could not prove owned work terminated
+	 * (`ownedWork` was uncertain or absent). The lane is held for the operator
+	 * instead of settling as a continuable `attempt_ended`.
+	 */
+	heldAbortOwnedUnproven?: boolean;
+	/**
+	 * The abort's broker effect crossed a hold-generation change (a resume or
+	 * lost watch arrived while it was in flight). It is never acknowledged as a
+	 * held-wait limit enforcement; the lane is held for the operator instead.
+	 */
+	heldAbortStale?: boolean;
 	/** Consecutive unacknowledged abort attempts, used to escalate visibly. */
 	heldAbortFailures?: number;
 	/**
@@ -3456,6 +3479,21 @@ export class WorkLaneManager {
 	 */
 	#observeHeldNotice(observer: Observer, source: "awaited-jobs-wait" | "awaited-jobs-resume"): void {
 		if (observer.heldWatchLost) return;
+		observer.heldGeneration = (observer.heldGeneration ?? 0) + 1;
+		if (observer.heldAbortInFlight) {
+			// Serialize the notice behind the in-flight abort: the abort's effect is
+			// still the in-flight one, and applying a resume now would let the stale
+			// abort race a hold generation the gateway already left. The generation
+			// bump above still exposes the overlap when the abort returns.
+			const pending = observer.pendingHeldNotices ?? [];
+			pending.push(source);
+			observer.pendingHeldNotices = pending;
+			return;
+		}
+		this.#applyHeldNotice(observer, source);
+	}
+	#applyHeldNotice(observer: Observer, source: "awaited-jobs-wait" | "awaited-jobs-resume"): void {
+		if (observer.heldWatchLost) return;
 		if (source === "awaited-jobs-wait") {
 			observer.heldSince ??= this.#now();
 			this.#refreshHeldLimit(observer);
@@ -3471,6 +3509,12 @@ export class WorkLaneManager {
 			// gjc caches the abort outcome by key; a resumed hold is a new abort.
 			observer.heldAbortSeq = (observer.heldAbortSeq ?? 0) + 1;
 		}
+	}
+	#drainHeldNotices(observer: Observer): void {
+		const pending = observer.pendingHeldNotices;
+		if (!pending?.length) return;
+		observer.pendingHeldNotices = undefined;
+		for (const source of pending) this.#applyHeldNotice(observer, source);
 	}
 	#refreshHeldLimit(observer: Observer): void {
 		if (observer.heldSince === undefined || observer.heldAbortAcknowledged) {
@@ -3494,6 +3538,7 @@ export class WorkLaneManager {
 	#markHeldWatchLost(observer: Observer, reason: "relay_lost" | "relay_dead" | "relay_reconnected"): void {
 		if (observer.heldWatchLost) return;
 		observer.heldWatchLost = true;
+		observer.heldGeneration = (observer.heldGeneration ?? 0) + 1;
 		if (observer.heldSince !== undefined) {
 			observer.heldWaitMs = this.#heldWaitMs(observer);
 			observer.heldSince = undefined;
@@ -3501,42 +3546,94 @@ export class WorkLaneManager {
 		if (!observer.heldAbortAcknowledged) observer.heldExceeded = false;
 		console.error(`work_held_wait_unobserved opRef=${observer.runtime.opRef} reason=${reason}`);
 	}
-	/** Sends the cross-connection operator abort until gjc acknowledges `turn: "stopped"`. */
+	/**
+	 * Sends the cross-connection operator abort until gjc acknowledges
+	 * `turn: "stopped"` with proven owned-work termination. The broker effect is
+	 * asynchronous and gjc's C04 turn.abort accepts no expected turn/generation,
+	 * so this method fences it locally: notices that arrive while it is in flight
+	 * are serialized behind it, and a changed hold generation or an unproven
+	 * `ownedWork` disposition prevents acknowledgement and holds the lane for an
+	 * operator instead of letting a later same-lane start reuse the worktree.
+	 */
 	async #abortHeldAttempt(observer: Observer, runtime: WorkAttemptRuntime): Promise<void> {
+		const generation = observer.heldGeneration ?? 0;
+		observer.heldAbortInFlight = true;
+		let outcome: Awaited<ReturnType<SessionPort["abortTurn"]>> | undefined;
+		let failure: unknown;
 		try {
-			const outcome = await this.#port.abortTurn({
+			outcome = await this.#port.abortTurn({
 				sessionId: runtime.sessionId,
 				repo: runtime.cwd,
 				opRef: runtime.opRef,
 				abortSeq: observer.heldAbortSeq ?? 0,
 			});
+		} catch (error) {
+			failure = error;
+		} finally {
+			observer.heldAbortInFlight = false;
+		}
+		try {
 			if (!this.#writeCurrent(observer)) return;
-			if (outcome.aborted) {
-				observer.heldAbortAcknowledged = true;
-				observer.heldAbortFailures = 0;
+			if (!outcome) {
+				// Uncertain or transport-failed: keep the same sequence. Retrying the
+				// same key is gjc's documented replay/reconcile path for that outcome.
+				observer.heldAbortFailures = (observer.heldAbortFailures ?? 0) + 1;
 				console.error(
-					`work_held_wait_exceeded opRef=${runtime.opRef} heldMs=${this.#heldWaitMs(observer)} aborted=true ownedWork=${outcome.ownedWork ?? "unknown"}`,
+					`work_held_wait_abort_failed opRef=${runtime.opRef} abortFailures=${observer.heldAbortFailures} abortSeq=${observer.heldAbortSeq ?? 0} reason=${failureReason(failure)}`,
 				);
 				return;
 			}
-			observer.heldAbortFailures = (observer.heldAbortFailures ?? 0) + 1;
-			// A definitive no-effect reply is cached under this key; advance so the
-			// next tick's abort reaches gjc as a fresh request instead of a replay.
-			observer.heldAbortSeq = (observer.heldAbortSeq ?? 0) + 1;
+			if (!outcome.aborted) {
+				observer.heldAbortFailures = (observer.heldAbortFailures ?? 0) + 1;
+				// A definitive no-effect reply is cached under this key; advance so the
+				// next tick's abort reaches gjc as a fresh request instead of a replay.
+				observer.heldAbortSeq = (observer.heldAbortSeq ?? 0) + 1;
+				console.error(
+					`work_held_wait_abort_declined opRef=${runtime.opRef} abortFailures=${observer.heldAbortFailures} nextAbortSeq=${observer.heldAbortSeq}`,
+				);
+				return;
+			}
+			const currentGeneration = observer.heldGeneration ?? 0;
+			if (currentGeneration !== generation) {
+				// A notice receipt or lost watch changed the hold generation while the
+				// broker applied the abort. Never acknowledge that stale effect.
+				observer.heldAbortStale = true;
+				this.#holdOpenExecution(
+					observer,
+					"held-wait abort raced an awaited-jobs hold change; reconcile the stopped turn before resuming",
+				);
+				console.error(
+					`work_held_wait_abort_stale opRef=${runtime.opRef} heldGeneration=${generation} currentGeneration=${currentGeneration} ownedWork=${outcome.ownedWork ?? "unknown"}`,
+				);
+				return;
+			}
+			if (outcome.ownedWork !== "stopped") {
+				// `turn: "stopped"` only proves the root turn stopped. scope:"owned"
+				// must also prove the awaited work stopped; uncertain work may still be
+				// running in this worktree. Hold the lane for an operator instead of
+				// mapping a later non-end-turn terminal to continuable attempt_ended.
+				observer.heldAbortOwnedUnproven = true;
+				this.#holdOpenExecution(
+					observer,
+					"held-wait abort stopped the turn but owned work termination is unproven; reconcile the worktree before resuming",
+				);
+				console.error(
+					`work_held_wait_abort_owned_uncertain opRef=${runtime.opRef} ownedWork=${outcome.ownedWork ?? "unknown"}`,
+				);
+				return;
+			}
+			observer.heldAbortAcknowledged = true;
+			observer.heldAbortFailures = 0;
 			console.error(
-				`work_held_wait_abort_declined opRef=${runtime.opRef} abortFailures=${observer.heldAbortFailures} nextAbortSeq=${observer.heldAbortSeq}`,
+				`work_held_wait_exceeded opRef=${runtime.opRef} heldMs=${this.#heldWaitMs(observer)} aborted=true ownedWork=stopped`,
 			);
-		} catch (error) {
-			// Uncertain or transport-failed: keep the same sequence. Retrying the
-			// same key is gjc's documented replay/reconcile path for that outcome.
-			observer.heldAbortFailures = (observer.heldAbortFailures ?? 0) + 1;
-			console.error(
-				`work_held_wait_abort_failed opRef=${runtime.opRef} abortFailures=${observer.heldAbortFailures} abortSeq=${observer.heldAbortSeq ?? 0} reason=${failureReason(error)}`,
-			);
+		} finally {
+			this.#drainHeldNotices(observer);
 		}
 	}
 	#escalateHeldWait(observer: Observer, runtime: WorkAttemptRuntime): void {
 		if (observer.heldEscalated) return;
+		if (observer.heldAbortOwnedUnproven || observer.heldAbortStale) return;
 		if (runtime.terminal || observer.turnEndObservedAt !== undefined || runtime.turnEndObservedAt !== undefined) return;
 		const abortUnacknowledged =
 			observer.heldExceeded === true &&
@@ -3809,9 +3906,13 @@ export class WorkLaneManager {
 		let runtime = this.#db.work.workAttemptGet(observer.runtime.opRef)!;
 		if (runtime.settledAt) return;
 		this.#checkHeldWatchEpoch(observer);
+		const abortSettled =
+			observer.heldAbortAcknowledged === true ||
+			observer.heldAbortOwnedUnproven === true ||
+			observer.heldAbortStale === true;
 		if (observer.heldAbortAcknowledged || observer.heldSince === undefined) observer.heldExceeded = false;
 		else this.#refreshHeldLimit(observer);
-		if (observer.heldExceeded && !observer.heldAbortAcknowledged && observer.turnEndObservedAt === undefined) {
+		if (observer.heldExceeded && !abortSettled && observer.turnEndObservedAt === undefined) {
 			await this.#abortHeldAttempt(observer, runtime);
 			if (!this.#writeCurrent(observer)) return;
 		}
@@ -3855,13 +3956,16 @@ export class WorkLaneManager {
 				: { kind: "local" as const, observedAt: this.#at(), reasonCode: "host_lost" };
 			// A turn the held-wait limit aborted settles under that reason, not as a
 			// generic cancellation or failure; a reply that still completed wins.
-			// Only an acknowledged abort relabels a terminal outcome.
-			if (
-				observer.heldAbortAcknowledged &&
-				terminal &&
-				!(terminal.kind === "broker" && terminal.reasonCode === "end_turn")
-			)
-				terminal = { kind: "local", observedAt: this.#at(), reasonCode: "held_wait_exceeded" };
+			// Only an acknowledged abort with proven owned-work termination relabels
+			// to held_wait_exceeded. An abort that crossed a hold-generation change or
+			// left owned work unproven maps to terminal_uncertain, which holds the
+			// lane in awaiting_operator instead of a continuable attempt_ended.
+			if (terminal && !(terminal.kind === "broker" && terminal.reasonCode === "end_turn")) {
+				if (observer.heldAbortAcknowledged)
+					terminal = { kind: "local", observedAt: this.#at(), reasonCode: "held_wait_exceeded" };
+				else if (observer.heldAbortOwnedUnproven || observer.heldAbortStale)
+					terminal = { kind: "local", observedAt: this.#at(), reasonCode: "terminal_uncertain" };
+			}
 			let hostDeathProved = false;
 			if (unresolvedReceipt && !terminal) {
 				observer.receiptDeadSince = undefined;
@@ -4214,7 +4318,14 @@ export class WorkLaneManager {
 			if (!current || current.version !== runtime.version || current.settledAt) return;
 			const name = runtime.sessionKey.slice("work/task/".length);
 			const at = this.#at();
-			const reason = runtime.terminal?.reasonCode ?? "unknown";
+			const rawReason = runtime.terminal?.reasonCode ?? "unknown";
+			// Defensive settlement fence: an unproven or stale held-wait abort must
+			// never end this attempt as a continuable attempt_ended, even if a broker
+			// terminal was already persisted before the abort settled.
+			const reason =
+				(observer.heldAbortOwnedUnproven || observer.heldAbortStale) && rawReason !== "end_turn"
+					? "terminal_uncertain"
+					: rawReason;
 			// Preserve bounded transport diagnostics independently of the classified cause.
 			let output = runtime.output;
 			if (

@@ -230,9 +230,11 @@ export interface SessionPort {
 	 * Aborts the session's active turn and its owned work through the broker's
 	 * operator terminal abort route, which gjc honors across connections.
 	 * `aborted` is true only when gjc acknowledged `turn: "stopped"`; `ownedWork`
-	 * carries gjc's owned-work disposition (which may be `uncertain`). A
-	 * definitive no-effect reply resolves `aborted: false`; an uncertain outcome
-	 * throws: the abort may or may not have landed.
+	 * carries gjc's owned-work disposition (which may be `uncertain` or absent).
+	 * Root-turn settlement alone is not proof that owned work stopped: callers
+	 * that need quiescence must require `ownedWork: "stopped"`. A definitive
+	 * no-effect reply resolves `aborted: false`; an uncertain outcome throws:
+	 * the abort may or may not have landed.
 	 */
 	abortTurn(input: SessionAbortInput): Promise<SessionAbortOutcome>;
 	setModel(input: {
@@ -2277,6 +2279,9 @@ export class BrokerSessionPort implements SessionPort {
 		// gateway recovery. The operator CLI requires --confirm. Scope `owned`
 		// stops the awaited jobs too; scope `turn` would leave them running and
 		// gjc could start a successor turn after this attempt has settled.
+		// `turn: "stopped"` proves only the root turn stopped; the returned
+		// `ownedWork` disposition (`stopped` vs `uncertain`) is the settlement
+		// proof and belongs to the work-lane acknowledgement decision.
 		//
 		// gjc durably records the outcome under the idempotency key, so the key
 		// includes the caller's abort sequence: uncertain retries keep the same
