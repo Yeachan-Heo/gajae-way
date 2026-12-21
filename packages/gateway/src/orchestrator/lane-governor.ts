@@ -1646,18 +1646,20 @@ export class LaneGovernor {
 	}
 
 	/**
-	 * Reports a capability change once. A host that cannot establish the boundary
-	 * keeps every eligible worktree (fail closed), so the operator must see why
-	 * reclamation is not making progress instead of inferring it from silence.
+	 * Reports an unavailable boundary once per capability state. A host that cannot
+	 * establish the boundary keeps every eligible worktree (fail closed), so the
+	 * operator must see why reclamation is not making progress instead of inferring
+	 * it from silence. The available state is not logged: this callback defaults to
+	 * stdout, which is the protocol channel of a stdio server.
 	 */
 	#noteWriterContainment(status: SessionContainmentStatus): void {
-		const key = `${status.available}:${status.provider}:${status.platform}:${status.reason}`;
-		if (this.#writerContainmentNoticeKey === key) return;
-		this.#writerContainmentNoticeKey = key;
 		if (status.available) {
-			this.#log(`lane_reclaim_containment_available provider=${status.provider} platform=${status.platform}`, "info");
+			this.#writerContainmentNoticeKey = undefined;
 			return;
 		}
+		const key = `${status.provider}:${status.platform}:${status.reason}`;
+		if (this.#writerContainmentNoticeKey === key) return;
+		this.#writerContainmentNoticeKey = key;
 		this.#log(
 			`lane_reclaim_containment_unavailable provider=none platform=${status.platform} reason=${status.reason} ` +
 				"impact=terminal_worktrees_retained docs=docs/runbooks/gajaeway-v1.md#os-writer-containment-for-lane-reclamation",

@@ -2845,7 +2845,6 @@ test("reclamation reports and retains lanes when the host has no OS containment 
 		});
 		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(1);
 		expect(existsSync(paths.worktreePath)).toBe(false);
-		expect(f.logs).toContain("lane_reclaim_containment_available provider=cgroup platform=linux");
 	} finally {
 		await f.close();
 	}
