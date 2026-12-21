@@ -2362,7 +2362,7 @@ describe("work operator commands", () => {
 		expect(output.errors.join(" ")).toContain("--reason");
 	});
 
-	test("work quarantine lift passes audited evidence and dry-run without a caller session", async () => {
+	test("work quarantine lift supplies the operator credential without a caller session", async () => {
 		const result = {
 			jobId: "job-1",
 			eligible: true,
@@ -2379,6 +2379,9 @@ describe("work operator commands", () => {
 				at: "now",
 			},
 		};
+		const operatorToken = "12".repeat(32);
+		const previousOperatorToken = process.env.GAJAEWAY_PROGRESS_TOKEN;
+		process.env.GAJAEWAY_PROGRESS_TOKEN = operatorToken;
 		const output = await run(
 			[
 				"quarantine",
@@ -2394,7 +2397,10 @@ describe("work operator commands", () => {
 			],
 			result,
 			"session-1",
-		);
+		).finally(() => {
+			if (previousOperatorToken === undefined) delete process.env.GAJAEWAY_PROGRESS_TOKEN;
+			else process.env.GAJAEWAY_PROGRESS_TOKEN = previousOperatorToken;
+		});
 		expect(output.requests).toEqual([
 			{
 				verb: "work.quarantine.lift",
@@ -2404,6 +2410,7 @@ describe("work operator commands", () => {
 					evidence: "review:1022",
 					key: "lift-1",
 					dryRun: true,
+					operatorToken,
 				},
 			},
 		]);

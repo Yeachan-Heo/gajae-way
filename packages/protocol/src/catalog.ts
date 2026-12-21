@@ -1258,6 +1258,8 @@ export interface WorkQuarantineLiftParams {
 	readonly evidence: string;
 	readonly key: string;
 	readonly dryRun?: boolean;
+	/** Operator credential; session callers are rejected even when it is valid. */
+	readonly operatorToken: string;
 }
 
 export interface WorkQuarantineLift {

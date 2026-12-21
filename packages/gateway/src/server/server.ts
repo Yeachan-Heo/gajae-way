@@ -2478,7 +2478,7 @@ async function handleRequest(
 			return;
 		}
 		case "work.quarantine.lift": {
-			const result = await runtime.work.quarantineLift(request.params);
+			const result = await runtime.work.quarantineLift(request.params, connection.sessionPrincipal);
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
 		}

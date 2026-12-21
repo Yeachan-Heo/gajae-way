@@ -1567,7 +1567,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 				if (command === "quarantine") {
 					const [action, name, ...flags] = args;
 					const quarantineUsage =
-						"usage: gajaeway work quarantine lift <name> --reason TEXT --evidence REF --key KEY [--dry-run]";
+						"usage: gajaeway work quarantine lift <name> --reason TEXT --evidence REF --key KEY [--dry-run] (set GAJAEWAY_PROGRESS_TOKEN as the operator)";
 					if (action !== "lift" || !name || name.startsWith("--") || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name))
 						throw new Error(quarantineUsage);
 					const values: Record<string, string> = {};
@@ -1603,6 +1603,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 							evidence,
 							key,
 							dryRun,
+							operatorToken: process.env.GAJAEWAY_PROGRESS_TOKEN ?? "",
 						});
 						console.log(JSON.stringify(result, null, 2));
 					} finally {

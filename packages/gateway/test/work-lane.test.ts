@@ -96,6 +96,21 @@ async function reportsAsOperator(f: Awaited<ReturnType<typeof fixture>>, params:
 	}
 }
 
+async function liftAsOperator(
+	f: Awaited<ReturnType<typeof fixture>>,
+	params: Record<string, unknown>,
+	principal?: { originKey: string; epoch: number; sessionId: string },
+) {
+	const previous = process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+	process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = TEST_OPERATOR_VERIFIER;
+	try {
+		return await f.manager.quarantineLift({ ...params, operatorToken: TEST_OPERATOR_TOKEN }, principal);
+	} finally {
+		if (previous === undefined) delete process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+		else process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = previous;
+	}
+}
+
 function bindPrincipal(
 	f: Awaited<ReturnType<typeof fixture>>,
 	key: string,
@@ -2581,7 +2596,7 @@ test("work quarantine lift records append-only provenance and unblocks status, r
 		evidence: "https://example.test/review/1022",
 		key: "lift-1022-1",
 	};
-	await expect(f.manager.quarantineLift({ ...params, dryRun: true })).resolves.toMatchObject({
+	await expect(liftAsOperator(f, { ...params, dryRun: true })).resolves.toMatchObject({
 		jobId,
 		eligible: true,
 		dryRun: true,
@@ -2596,10 +2611,26 @@ test("work quarantine lift records append-only provenance and unblocks status, r
 		},
 	});
 	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(true);
-	await expect(f.manager.quarantineLift({ ...params, callerSessionId: crypto.randomUUID() })).rejects.toThrow(
+	await expect(liftAsOperator(f, { ...params, callerSessionId: crypto.randomUUID() })).rejects.toThrow(
 		"exclusive operator authority",
 	);
-	const lift = await f.manager.quarantineLift(params);
+	// A hosted session principal is never operator authority, even with a valid
+	// operator token and an omitted callerSessionId.
+	const hosted = bindPrincipal(f, originKey(origin));
+	await expect(liftAsOperator(f, params, hosted.principal)).rejects.toMatchObject({ code: "unauthorized" });
+	// An unknown (unbound) principal is rejected too instead of falling back to
+	// the local operator.
+	await expect(
+		liftAsOperator(f, params, {
+			originKey: "discord/dm/unknown-lift-caller",
+			epoch: 0,
+			sessionId: crypto.randomUUID(),
+		}),
+	).rejects.toMatchObject({ code: "unauthorized" });
+	// A local operator connection still needs the operator credential.
+	await expect(f.manager.quarantineLift(params)).rejects.toThrow("operator token");
+	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(true);
+	const lift = await liftAsOperator(f, params);
 	expect(lift).toMatchObject({
 		jobId,
 		eligible: true,
@@ -2658,10 +2689,8 @@ test("work quarantine lift records append-only provenance and unblocks status, r
 	} finally {
 		raw.close();
 	}
-	await expect(f.manager.quarantineLift(params)).resolves.toEqual(lift);
-	await expect(f.manager.quarantineLift({ ...params, reason: "different" })).rejects.toThrow(
-		"conflicting quarantine lift",
-	);
+	await expect(liftAsOperator(f, params)).resolves.toEqual(lift);
+	await expect(liftAsOperator(f, { ...params, reason: "different" })).rejects.toThrow("conflicting quarantine lift");
 	const before = f.job(name);
 	const sends = f.port.sends.length;
 	const closes = f.port.closes.length;
@@ -2689,7 +2718,7 @@ test("work quarantine lift rejects an open attempt or a bound lane", async () =>
 		f.db.bindings.quarantineInvalidWork(tx, identity.jobId);
 	});
 	await expect(
-		f.manager.quarantineLift({
+		liftAsOperator(f, {
 			name,
 			reason: "reviewed",
 			evidence: "https://example.test/review/open",
@@ -2706,7 +2735,7 @@ test("work quarantine lift rejects an open attempt or a bound lane", async () =>
 		g.db.bindings.quarantineInvalidWork(tx, boundJobId);
 	});
 	await expect(
-		g.manager.quarantineLift({
+		liftAsOperator(g, {
 			name: "dispose",
 			reason: "reviewed",
 			evidence: "https://example.test/review/bound",
@@ -2751,7 +2780,7 @@ test("an earlier quarantine lift is superseded by a later broker cutover", async
 		);
 	cutover(null, authorityA);
 	expect(f.db.bindings.isQuarantined("work", identity.jobId)).toBe(true);
-	const first = await f.manager.quarantineLift({
+	const first = await liftAsOperator(f, {
 		name,
 		reason: "historical settled lane",
 		evidence: "https://example.test/review/cutover-1",
@@ -2763,7 +2792,7 @@ test("an earlier quarantine lift is superseded by a later broker cutover", async
 	expect(f.db.bindings.isQuarantined("work", identity.jobId)).toBe(true);
 	await expect(f.manager.status({ name })).rejects.toThrow("quarantined broker authority");
 	await expect(
-		f.manager.quarantineLift({
+		liftAsOperator(f, {
 			name,
 			reason: "historical settled lane after cutover",
 			evidence: "https://example.test/review/cutover-2",
@@ -2794,7 +2823,7 @@ test("a lifted settled attempt is not re-observed by recovery", async () => {
 		f.db.bindings.quarantineInvalidWork(tx, laneJobIdentity("a").jobId);
 	});
 	const before = f.job("a");
-	await f.manager.quarantineLift({
+	await liftAsOperator(f, {
 		name: "a",
 		reason: "settled attempt",
 		evidence: "https://example.test/review/settled",
@@ -2814,7 +2843,7 @@ test("a lifted quarantine leaves a disposed job terminal", async () => {
 	const name = "dispose";
 	const jobId = laneJobIdentity(name).jobId;
 	f.db.transaction((tx) => f.db.bindings.quarantineInvalidWork(tx, jobId));
-	await f.manager.quarantineLift({
+	await liftAsOperator(f, {
 		name,
 		reason: "unblock disposition",
 		evidence: "https://example.test/review/lift-dispose",
@@ -2831,7 +2860,7 @@ test("a lifted quarantine leaves a disposed job terminal", async () => {
 		}),
 	);
 	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(true);
-	await f.manager.quarantineLift({
+	await liftAsOperator(f, {
 		name,
 		reason: "re-lift disposed history",
 		evidence: "https://example.test/review/lift-dispose-2",

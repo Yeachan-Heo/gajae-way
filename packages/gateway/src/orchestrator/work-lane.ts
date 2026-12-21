@@ -2637,10 +2637,10 @@ export class WorkLaneManager {
 		});
 		return result;
 	}
-	async quarantineLift(params: unknown): Promise<WorkQuarantineLiftResult> {
+	async quarantineLift(params: unknown, principal?: SessionPrincipal): Promise<WorkQuarantineLiftResult> {
 		const name = parseName(params);
 		const input = params as Record<string, unknown>;
-		const usageFields = ["name", "reason", "evidence", "key", "dryRun", "callerSessionId"];
+		const usageFields = ["name", "reason", "evidence", "key", "dryRun", "callerSessionId", "operatorToken"];
 		for (const field of Object.keys(input)) if (!usageFields.includes(field)) invalid(field);
 		for (const field of ["reason", "evidence", "key"])
 			if (
@@ -2651,8 +2651,21 @@ export class WorkLaneManager {
 				throw new ProtocolError("invalid_params", `work quarantine lift requires ${field} (1-2048 characters)`);
 		if (input.dryRun !== undefined && typeof input.dryRun !== "boolean")
 			throw new ProtocolError("invalid_params", "dryRun must be boolean");
-		if (input.callerSessionId !== undefined)
-			throw new ProtocolError("unauthorized", "work quarantine lift requires exclusive operator authority");
+		// Lifting undoes quarantine fencing, so authority never comes from a routing hint.
+		// A connection that authenticated a hosted session principal is a session caller
+		// even when it omits callerSessionId; only the local operator holding the operator
+		// credential may lift.
+		const authorize = () => {
+			if (principal) {
+				this.#requireCurrentSessionPrincipal(principal);
+				throw new ProtocolError("unauthorized", "work quarantine lift requires exclusive operator authority");
+			}
+			if (input.callerSessionId !== undefined)
+				throw new ProtocolError("unauthorized", "work quarantine lift requires exclusive operator authority");
+			if (!verifyOperatorToken(input.operatorToken))
+				throw new ProtocolError("unauthorized", "work quarantine lift requires a valid operator token");
+		};
+		authorize();
 		const key = (input.key as string).trim();
 		const reason = (input.reason as string).trim();
 		const evidence = (input.evidence as string).trim();
@@ -2662,8 +2675,7 @@ export class WorkLaneManager {
 		return this.#port.runExclusive(workSessionKey(name), async () => {
 			this.#live();
 			const validate = () => {
-				if (input.callerSessionId !== undefined)
-					throw new ProtocolError("unauthorized", "work quarantine lift requires exclusive operator authority");
+				authorize();
 				const job = this.#job(name, true, true)!;
 				if (this.#db.bindings.getSessionRecord(workSessionKey(name))?.sessionId)
 					throw new ProtocolError("invalid_params", "quarantine lift requires an unbound lane");
