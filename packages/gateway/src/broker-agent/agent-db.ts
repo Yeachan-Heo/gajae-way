@@ -8,33 +8,31 @@ const ROTATING_OAUTH_PROVIDERS = new Set(["anthropic", "gitlab-duo", "openai-cod
 // definition without IF NOT EXISTS, leading whitespace, or the trailing semicolon, so the
 // exact stored SQL is matched byte-for-byte, including every literal and whitespace character.
 const CANONICAL_AUTH_TRIGGER_NAME = "retire_oauth_rejected_refresh_attempt_on_complete";
-const CANONICAL_AUTH_TRIGGER_SQL = [
-	"CREATE TRIGGER retire_oauth_rejected_refresh_attempt_on_complete",
-	"\t\t\tAFTER UPDATE OF data ON auth_credentials",
-	"\t\t\tWHEN NEW.credential_type = 'oauth'",
-	"\t\t\t\tAND EXISTS (",
-	"\t\t\t\t\tSELECT 1 FROM oauth_refresh_leases l",
-	"\t\t\t\t\tJOIN oauth_rejected_refresh_attempts m",
-	"\t\t\t\t\t\tON m.credential_id = l.credential_id",
-	"\t\t\t\t\t\tAND m.token_fingerprint = l.token_fingerprint",
-	"\t\t\t\t\tWHERE l.credential_id = NEW.id",
-	"\t\t\t\t)",
-	"\t\t\t\tAND CASE",
-	"\t\t\t\t\tWHEN json_valid(OLD.data) AND json_valid(NEW.data) THEN (",
-	"\t\t\t\t\t\tjson_extract(OLD.data, '$.access') IS NOT json_extract(NEW.data, '$.access')",
-	"\t\t\t\t\t\tOR json_extract(OLD.data, '$.refresh') IS NOT json_extract(NEW.data, '$.refresh')",
-	"\t\t\t\t\t\tOR json_extract(OLD.data, '$.expires') IS NOT json_extract(NEW.data, '$.expires')",
-	"\t\t\t\t\t)",
-	"\t\t\t\t\tELSE 0",
-	"\t\t\t\tEND",
-	"\t\t\tBEGIN",
-	"\t\t\t\tDELETE FROM oauth_rejected_refresh_attempts",
-	"\t\t\t\tWHERE credential_id = NEW.id",
-	"\t\t\t\t\tAND token_fingerprint = (",
-	"\t\t\t\t\t\tSELECT token_fingerprint FROM oauth_refresh_leases WHERE credential_id = NEW.id",
-	"\t\t\t\t\t);",
-	"\t\t\tEND",
-].join("\n");
+const CANONICAL_AUTH_TRIGGER_SQL = `CREATE TRIGGER retire_oauth_rejected_refresh_attempt_on_complete
+\t\t\tAFTER UPDATE OF data ON auth_credentials
+\t\t\tWHEN NEW.credential_type = 'oauth'
+\t\t\t\tAND EXISTS (
+\t\t\t\t\tSELECT 1 FROM oauth_refresh_leases l
+\t\t\t\t\tJOIN oauth_rejected_refresh_attempts m
+\t\t\t\t\t\tON m.credential_id = l.credential_id
+\t\t\t\t\t\tAND m.token_fingerprint = l.token_fingerprint
+\t\t\t\t\tWHERE l.credential_id = NEW.id
+\t\t\t\t)
+\t\t\t\tAND CASE
+\t\t\t\t\tWHEN json_valid(OLD.data) AND json_valid(NEW.data) THEN (
+\t\t\t\t\t\tjson_extract(OLD.data, '$.access') IS NOT json_extract(NEW.data, '$.access')
+\t\t\t\t\t\tOR json_extract(OLD.data, '$.refresh') IS NOT json_extract(NEW.data, '$.refresh')
+\t\t\t\t\t\tOR json_extract(OLD.data, '$.expires') IS NOT json_extract(NEW.data, '$.expires')
+\t\t\t\t\t)
+\t\t\t\t\tELSE 0
+\t\t\t\tEND
+\t\t\tBEGIN
+\t\t\t\tDELETE FROM oauth_rejected_refresh_attempts
+\t\t\t\tWHERE credential_id = NEW.id
+\t\t\t\t\tAND token_fingerprint = (
+\t\t\t\t\t\tSELECT token_fingerprint FROM oauth_refresh_leases WHERE credential_id = NEW.id
+\t\t\t\t\t);
+\t\t\tEND`;
 
 export class AgentDatabaseError extends Error {
 	readonly code = "agent_database_invalid";
