@@ -1994,15 +1994,7 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 				Boolean(
 					host.database.statement("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?").get(name),
 				);
-			if (hasTable("broker_quarantine")) {
-				const hasCutoverId = Boolean(
-					host.database
-						.statement<{ name: string }>("PRAGMA table_info(broker_quarantine)")
-						.all()
-						.some((column) => column.name === "cutover_id"),
-				);
-				const cutoverExpression = hasCutoverId ? "q.cutover_id" : "NULL";
-				host.database.execute(`
+			host.database.execute(`
 					CREATE TABLE IF NOT EXISTS broker_quarantine_ack (
 						kind TEXT NOT NULL CHECK(kind IN ('inbound','work','monitor')),
 						subject_id TEXT NOT NULL,
@@ -2022,6 +2014,20 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 					CREATE TRIGGER broker_quarantine_ack_immutable_delete BEFORE DELETE ON broker_quarantine_ack
 					BEGIN SELECT RAISE(ABORT, 'immutable broker provenance'); END;
 					DROP VIEW IF EXISTS broker_quarantine_active;
+					DROP TRIGGER IF EXISTS lane_jobs_quarantine_update;
+					DROP TRIGGER IF EXISTS lane_jobs_quarantine_delete;
+					DROP TRIGGER IF EXISTS work_attempt_runtime_quarantine_update;
+					DROP TRIGGER IF EXISTS work_attempt_runtime_quarantine_delete;
+				`);
+			if (hasTable("broker_quarantine")) {
+				const hasCutoverId = Boolean(
+					host.database
+						.statement<{ name: string }>("PRAGMA table_info(broker_quarantine)")
+						.all()
+						.some((column) => column.name === "cutover_id"),
+				);
+				const cutoverExpression = hasCutoverId ? "q.cutover_id" : "NULL";
+				host.database.execute(`
 					CREATE VIEW broker_quarantine_active AS
 					SELECT q.kind, q.subject_id, ${cutoverExpression} AS cutover_id FROM broker_quarantine q
 					WHERE NOT EXISTS (
@@ -2031,8 +2037,6 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 				`);
 				if (hasTable("lane_jobs")) {
 					host.database.execute(`
-						DROP TRIGGER IF EXISTS lane_jobs_quarantine_update;
-						DROP TRIGGER IF EXISTS lane_jobs_quarantine_delete;
 						CREATE TRIGGER lane_jobs_quarantine_update BEFORE UPDATE ON lane_jobs
 						WHEN EXISTS (SELECT 1 FROM broker_quarantine_active WHERE kind = 'work' AND subject_id = OLD.job_id)
 						BEGIN SELECT RAISE(ABORT, 'broker authority: quarantined'); END;
@@ -2043,8 +2047,6 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 				}
 				if (hasTable("work_attempt_runtime")) {
 					host.database.execute(`
-						DROP TRIGGER IF EXISTS work_attempt_runtime_quarantine_update;
-						DROP TRIGGER IF EXISTS work_attempt_runtime_quarantine_delete;
 						CREATE TRIGGER work_attempt_runtime_quarantine_update BEFORE UPDATE ON work_attempt_runtime
 						WHEN EXISTS (SELECT 1 FROM broker_quarantine_active WHERE kind = 'work' AND subject_id = OLD.job_id)
 						BEGIN SELECT RAISE(ABORT, 'broker authority: quarantined'); END;

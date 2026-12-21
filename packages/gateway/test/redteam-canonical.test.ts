@@ -1195,15 +1195,23 @@ test("D8: migration 19 maps every v18 row exactly once even when a corrupt attri
 	try {
 		(await Store.open(path)).close();
 		const raw = new (await import("bun:sqlite")).Database(path);
+		raw.exec("DROP VIEW IF EXISTS broker_quarantine_active;");
 		for (const table of ["inbound_messages", "lane_jobs", "work_attempt_runtime", "monitor_events", "authored_outputs"])
 			for (const action of ["update", "delete"]) raw.exec(`DROP TRIGGER ${table}_quarantine_${action}`);
-		for (const table of ["broker_owned_bindings", "broker_cutovers", "broker_quarantine", "broker_retired_sessions"])
+		for (const table of [
+			"broker_owned_bindings",
+			"broker_cutovers",
+			"broker_quarantine",
+			"broker_quarantine_ack",
+			"broker_retired_sessions",
+		])
 			for (const action of ["update", "delete"]) raw.exec(`DROP TRIGGER ${table}_immutable_${action}`);
 		for (const table of [
 			"broker_authority",
 			"broker_owned_bindings",
 			"broker_tail_cursors",
 			"broker_cutovers",
+			"broker_quarantine_ack",
 			"broker_quarantine",
 			"broker_retired_sessions",
 		])
