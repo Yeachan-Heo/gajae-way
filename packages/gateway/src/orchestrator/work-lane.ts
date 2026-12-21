@@ -1210,12 +1210,13 @@ export class WorkLaneManager {
 		} catch {
 			/* An invalid publication target cannot authorize a lane operation. */
 		}
+		const slug = monitorRepoSlug(monitor.name, monitor.event_types_json);
+		// An explicit persisted repository mismatch always denies; a caller-chosen lane
+		// name prefix or path must never override the lane's recorded repository.
+		if (slug !== undefined && laneExplicitRepositoryMismatches(job, slug)) return false;
 		if (targetKey && ownerKey && sameMonitorOriginScope(ownerKey, targetKey)) return true;
 		if (targetKey && configuredOwnerKey && targetKey === configuredOwnerKey) return true;
-		const slug = monitorRepoSlug(monitor.name, monitor.event_types_json);
-		if (ownerKey && configuredOwnerKey && ownerKey === configuredOwnerKey) {
-			if (!slug || !laneExplicitRepositoryMismatches(job, slug)) return true;
-		}
+		if (ownerKey && configuredOwnerKey && ownerKey === configuredOwnerKey) return true;
 		return slug !== undefined && laneMatchesMonitorRepo(name, job, slug);
 	}
 	#workQuarantineAckResult(
@@ -2043,6 +2044,27 @@ export class WorkLaneManager {
 				};
 			job = acknowledgeHold({ record: job, note: "operator resumed the work lane", at: this.#at() });
 		}
+		const priorAttempt = job?.attempts.at(-1);
+		if (
+			job &&
+			priorAttempt &&
+			priorAttempt.endedAt !== undefined &&
+			priorAttempt.endState !== undefined &&
+			UNPROVEN_ATTEMPT_END_STATES.has(priorAttempt.endState) &&
+			this.#db.bindings.workQuarantineAcknowledgement(jobId) &&
+			!(await this.#executionEndProven(priorAttempt, job.lane.worktreePath))
+		)
+			throw new ProtocolError(
+				"invalid_params",
+				"work lane resume requires proof the prior attempt execution end; reconcile the lane before starting another session in its worktree",
+				{
+					reasonCode: "execution_end_unproven",
+					jobId,
+					name: input.name,
+					opRef: priorAttempt.opRef,
+					sessionId: priorAttempt.sessionId,
+				},
+			);
 		// Finish the optional lookup before binding or persisting an attempt. Shutdown
 		// during the lookup must not leave an unsent attempt that recovery treats as open.
 		let prompt = input.text;
@@ -2789,14 +2811,17 @@ export class WorkLaneManager {
 				if (!terminal) {
 					const live = await this.#port.liveness?.({ sessionId: attempt.sessionId, repo: job.lane.worktreePath });
 					const genuinelyLive = operationLive || live?.live === true;
-					const livenessProvedDead = Boolean(live && live.live === false && !live.disowned);
-					// A terminal_uncertain attempt whose lane is unbound (status sessionId "")
-					// and whose recorded worktree no longer exists cannot have a live worker
-					// in that checkout; explicit live evidence still refuses above.
-					const absentWorktree = !existsSync(job.lane.worktreePath);
-					const provenAbsent =
-						attempt.endState === "terminal_uncertain" && attempt.endedAt !== undefined && absentWorktree;
-					if (genuinelyLive || (!livenessProvedDead && !provenAbsent))
+					let processExited = Boolean(live && live.live === false && !live.disowned);
+					if (!genuinelyLive && !processExited) {
+						try {
+							processExited =
+								(await this.#port.hostExited?.({ sessionId: attempt.sessionId, repo: job.lane.worktreePath })) === true;
+						} catch (error) {
+							if (error instanceof BrokerAuthorityError) throw error;
+							processExited = false;
+						}
+					}
+					if (genuinelyLive || !processExited)
 						throw new ProtocolError("invalid_params", "dispose execution end unproven");
 				}
 			}
@@ -2834,6 +2859,43 @@ export class WorkLaneManager {
 				return { jobId: job.jobId, eligible: true, dryRun: input.dryRun === true, disposition };
 			});
 		});
+	}
+	async #executionEndProven(
+		attempt: { readonly opRef: string; readonly sessionId: string },
+		worktreePath: string,
+	): Promise<boolean> {
+		let terminal = false;
+		let operationLive = false;
+		try {
+			const result = await this.#port.status({
+				sessionId: attempt.sessionId,
+				repo: worktreePath,
+				opRef: attempt.opRef,
+			});
+			const correlated =
+				result.operationRef === attempt.opRef &&
+				(result.status.clientRef === undefined || result.status.clientRef === attempt.opRef);
+			terminal = correlated && hasTerminalReceipt(result.status);
+			operationLive = correlated && (result.status.status === "accepted" || result.status.status === "in_flight");
+		} catch {
+			/* Liveness must independently prove exit below. */
+		}
+		if (terminal) return true;
+		if (operationLive) return false;
+		let live: { readonly live: boolean | undefined; readonly disowned: boolean } | undefined;
+		try {
+			live = await this.#port.liveness?.({ sessionId: attempt.sessionId, repo: worktreePath });
+		} catch {
+			/* Unknown liveness is not execution-end proof. */
+		}
+		if (live?.live === false && !live.disowned) return true;
+		if (live?.live === true) return false;
+		try {
+			return (await this.#port.hostExited?.({ sessionId: attempt.sessionId, repo: worktreePath })) === true;
+		} catch (error) {
+			if (error instanceof BrokerAuthorityError) throw error;
+			return false;
+		}
 	}
 	async unquarantine(params: unknown): Promise<WorkUnquarantineResult> {
 		const name = parseName(params);
