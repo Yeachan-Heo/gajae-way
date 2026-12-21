@@ -343,10 +343,10 @@ test("only operator retirement deletes a repo-bound lane worktree; the sweep kee
 		database = await Store.open(":memory:");
 		const port = new ScriptedSessionPort();
 		const governor = new LaneGovernor({ database, sessionPort: port, idleRetireMs: 60_000, now: () => NOW });
-		const lane = async (name: string) => {
+		const lane = async (name: string, unpushed = true) => {
 			const worktreePath = join(root, name);
 			git(repo, "worktree", "add", "-q", "-b", `work/${name}`, worktreePath);
-			git(worktreePath, "commit", "-q", "--allow-empty", "-m", "unpushed work");
+			if (unpushed) git(worktreePath, "commit", "-q", "--allow-empty", "-m", "unpushed work");
 			const record = createLaneJobRecord({
 				jobId: laneJobIdentity(name).jobId,
 				branch: `work/${name}`,
@@ -369,7 +369,8 @@ test("only operator retirement deletes a repo-bound lane worktree; the sweep kee
 		expect(await governor.sweep()).toBe(1);
 		expect(existsSync(swept)).toBe(true);
 
-		const operator = await lane("operator");
+		// The lane commit must not be unlanded: cleanup refuses to delete unpushed work.
+		const operator = await lane("operator", false);
 		expect(await governor.retire("operator", "operator")).toMatchObject({ retired: true });
 		expect(existsSync(operator)).toBe(false);
 	} finally {
