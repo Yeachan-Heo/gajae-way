@@ -3719,14 +3719,14 @@ class OriginActor {
 			.find((ms) => Number.isFinite(ms));
 		if (sinceMs === undefined) return false;
 		const heldMs = this.#manager.now() - sinceMs;
-		let exitReceipt: SessionExitReceipt | undefined;
-		if (heldMs < this.#manager.unresolvedHoldMs) {
-			// A durable broker receipt for this exact session host ending settles the
-			// hold without waiting out the generic bound. A stale heartbeat or a
-			// broker restart alone is not proof; only a matched receipt is.
-			exitReceipt = await this.#sessionExitProof(turn, sessionId);
-			if (!exitReceipt) return false;
-		}
+		// A durable broker receipt for this exact session host ending settles the
+		// hold without waiting out the generic bound. A stale heartbeat or a broker
+		// restart alone is not proof; only a matched receipt is. Read it regardless
+		// of age: the first reconciliation after a gateway restart may already be
+		// past the bound, and by then the dead host's registry row is gone while the
+		// receipt still proves it exited.
+		const exitReceipt = await this.#sessionExitProof(turn, sessionId);
+		if (!exitReceipt && heldMs < this.#manager.unresolvedHoldMs) return false;
 		// Check for relay unavailable evidence even if the host is live (#766).
 		// A live host whose relay is unresponsive should escalate if the evidence spans long enough.
 		const relayTrackerTs = database.core.metaGet(relayUnavailableTrackerKey(turn.opRef));
@@ -4943,6 +4943,13 @@ class OriginActor {
 			}
 			return;
 		}
+		// Persist the producer incarnation this turn is dispatched to before the send
+		// can reach it: a durable exit receipt must stay matchable after the host's
+		// registry row is gone. The only other recording paths are recovery and the
+		// receipt lookup itself, and both need the dead host to remain inspectable.
+		// Read after the principal requirement so a relaunch for the credential names
+		// the host that actually runs the turn, never the closed incarnation.
+		this.#recordTurnHostIncarnation(opRef, (await this.#bindingState(binding.sessionId)).hostIncarnation);
 		// A live host may already be running an autonomous run when recovery's
 		// global snapshot is still pending. Observe it before dispatch takes the
 		// origin's mailbox forward, or its end event would reach the current tail
