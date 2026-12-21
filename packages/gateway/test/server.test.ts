@@ -6364,6 +6364,7 @@ test("socket work.reports authenticates hosted session principal from the connec
 
 test("socket work.quarantine.lift rejects hosted session principals and accepts only the local operator", async () => {
 	const f = await workSocketFixture();
+	f.port.liveness = async () => ({ live: false, disowned: false });
 	const operatorToken = "9a".repeat(32);
 	const previousVerifier = process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
 	process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = createHash("sha256").update(operatorToken).digest("hex");

@@ -1224,6 +1224,15 @@ export class BindingsGroup {
 		return row ? brokerOperationRecord(row) : undefined;
 	}
 
+	/** Any authority's durable intent for this operation/scope, including pre-cutover authority. */
+	hasPendingBrokerOperation(operation: BrokerOperationKind, scope: string): boolean {
+		return (
+			this.#db
+				.prepare("SELECT 1 FROM broker_operations WHERE operation = ? AND scope = ? AND state = 'pending' LIMIT 1")
+				.get(operation, scope) !== null
+		);
+	}
+
 	/** Observation only (#688): whether any authority holds a durable `busy` refusal for this prompt op-ref. */
 	promptBusyRefused(operationRef: string): boolean {
 		return (

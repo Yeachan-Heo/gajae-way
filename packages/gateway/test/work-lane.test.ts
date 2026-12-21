@@ -2745,6 +2745,155 @@ test("work quarantine lift rejects an open attempt or a bound lane", async () =>
 	expect(g.db.bindings.isQuarantined("work", boundJobId)).toBe(true);
 });
 
+test("work quarantine lift validates audit fields by UTF-8 bytes before dry-run or persistence", async () => {
+	const f = await disposableFixture();
+	const { name } = f.params;
+	const jobId = laneJobIdentity(name).jobId;
+	f.db.transaction((tx) => f.db.bindings.quarantineInvalidWork(tx, jobId));
+	const base = {
+		name,
+		reason: "reviewed",
+		evidence: "https://example.test/review/utf8",
+		key: "lift-utf8",
+	};
+	const overLimit = "界".repeat(683); // 2049 UTF-8 bytes, 683 JS characters
+	expect(Buffer.byteLength(overLimit, "utf8")).toBe(2049);
+	for (const field of ["reason", "evidence", "key"] as const) {
+		const params = { ...base, [field]: overLimit };
+		await expect(liftAsOperator(f, params)).rejects.toMatchObject({ code: "invalid_params" });
+		await expect(liftAsOperator(f, { ...params, dryRun: true })).rejects.toMatchObject({
+			code: "invalid_params",
+		});
+	}
+	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(true);
+	expect(f.db.bindings.activeQuarantineLift("work", jobId)).toBeUndefined();
+	// 682 three-byte scalars plus two ASCII bytes is exactly the 2048-byte schema limit.
+	const exact = `${"界".repeat(682)}aa`;
+	expect(Buffer.byteLength(exact, "utf8")).toBe(2048);
+	await expect(liftAsOperator(f, { ...base, reason: exact, dryRun: true })).resolves.toMatchObject({
+		eligible: true,
+		dryRun: true,
+		lift: { reason: exact },
+	});
+	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(true);
+});
+
+test("quarantine lift refuses terminal_uncertain recovery history until execution end is proven", async () => {
+	const f = await fixture({ pollMs: 1 });
+	const send = f.port.send.bind(f.port);
+	f.port.send = async (input) => {
+		// The broker records the accepted prompt, then receipt loss leaves WorkLane
+		// without durable acceptance evidence before the crash.
+		await send(input);
+		throw new Error("lost send receipt after broker acceptance");
+	};
+	f.port.status = async () => {
+		throw new Error("offline");
+	};
+	f.port.liveness = async () => {
+		throw new Error("offline");
+	};
+	await expect(f.manager.start({ name: "interrupted", text: "work", cwd: f.directory })).rejects.toMatchObject({
+		code: "verb_failed",
+		detail: { reasonCode: "send_acceptance_uncertain" },
+	});
+	const restarted = await f.restart();
+	await until(() => f.job("interrupted").attempts[0]?.endState === "terminal_uncertain");
+	const attempt = f.job("interrupted").attempts[0]!;
+	const runtime = f.db.work.workAttemptGet(attempt.opRef)!;
+	expect(runtime.sendPhase).not.toBe("accepted");
+	expect(runtime.terminal?.reasonCode).toBe("recovery_indeterminate");
+	f.db.transaction((tx) => f.db.bindings.bind(tx, workSessionKey("interrupted"), ""));
+	const jobId = laneJobIdentity("interrupted").jobId;
+	f.db.transaction((tx) => f.db.bindings.quarantineInvalidWork(tx, jobId));
+	const params = {
+		name: "interrupted",
+		reason: "historical lane settled",
+		evidence: "https://example.test/review/interrupted",
+		key: "lift-interrupted",
+	};
+	await expect(liftAsOperator(f, { ...params, dryRun: true })).rejects.toMatchObject({
+		code: "invalid_params",
+		detail: { reasonCode: "quarantine_lift_execution_unproven" },
+	});
+	await expect(liftAsOperator(f, params)).rejects.toThrow("execution end unproven");
+	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(true);
+	// A cutover disowned session does not prove the old worker stopped.
+	f.port.liveness = async () => ({ live: undefined, disowned: true });
+	await expect(liftAsOperator(f, params)).rejects.toThrow("execution end unproven");
+	await expect(
+		restarted.start({ name: "interrupted", text: "reuse", cwd: f.directory, resume: true }),
+	).rejects.toMatchObject({ code: "verb_failed", detail: { reasonCode: "broker_authority_quarantined" } });
+	// An authoritative process-exit verdict unlocks same-checkout reuse.
+	f.port.setHostExited(attempt.sessionId, true);
+	await expect(liftAsOperator(f, params)).resolves.toMatchObject({ eligible: true, dryRun: false });
+	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(false);
+});
+
+test("quarantine lift requires a correlated terminal receipt when process evidence is unavailable", async () => {
+	const f = await disposableFixture();
+	const { name, opRef } = f.params;
+	const jobId = laneJobIdentity(name).jobId;
+	f.db.transaction((tx) => f.db.bindings.quarantineInvalidWork(tx, jobId));
+	f.port.liveness = async () => {
+		throw new Error("offline");
+	};
+	const params = {
+		name,
+		reason: "reviewed",
+		evidence: "https://example.test/review/receipt",
+		key: "lift-receipt",
+	};
+	f.port.status = async (input) => ({
+		operationRef: input.opRef,
+		status: { status: "terminal_ok", clientRef: "other", receiptState: "present", outcome: { reason: "end_turn" } },
+		summaryCompleted: true,
+	});
+	await expect(liftAsOperator(f, params)).rejects.toThrow("execution end unproven");
+	f.port.status = async (input) => ({
+		operationRef: input.opRef,
+		status: { status: "terminal_ok", clientRef: opRef, receiptState: "present", outcome: { reason: "end_turn" } },
+		summaryCompleted: true,
+	});
+	await expect(liftAsOperator(f, params)).resolves.toMatchObject({ eligible: true, dryRun: false });
+	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(false);
+});
+
+test("quarantine lift checks pending dispatch under the attempt's prior broker authority", async () => {
+	const f = await disposableFixture(true);
+	const { name, opRef } = f.params;
+	const jobId = laneJobIdentity(name).jobId;
+	const attempt = f.job(name).attempts[0]!;
+	const priorAuthority = f.db.bindings.brokerAuthority();
+	if (!priorAuthority) throw new Error("fixture authority missing");
+	f.db.transaction((tx) =>
+		f.db.bindings.beginBrokerOperation(tx, priorAuthority, {
+			operation: "turn.prompt",
+			scope: JSON.stringify([attempt.sessionId, opRef]),
+			operationRef: opRef,
+			requestJson: "{}",
+		}),
+	);
+	f.db.transaction((tx) =>
+		f.db.bindings.cutoverBrokerAuthority(tx, {
+			expectedAuthority: priorAuthority,
+			targetAuthority: { canonicalAgentDir: join(f.directory, "agent-next"), identity: "gjc-next" },
+			evidence: "operator authorized archive",
+			disposition: "quarantine",
+		}),
+	);
+	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(true);
+	await expect(
+		liftAsOperator(f, {
+			name,
+			reason: "historical lane settled",
+			evidence: "https://example.test/review/prior-authority",
+			key: "lift-prior-authority",
+		}),
+	).rejects.toThrow("dispatch pending");
+	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(true);
+});
+
 test("an earlier quarantine lift is superseded by a later broker cutover", async () => {
 	const f = await fixture();
 	const name = "cutover-lift";
@@ -2818,6 +2967,7 @@ test("a lifted settled attempt is not re-observed by recovery", async () => {
 	});
 	f.port.complete(attempt.opRef, "[SILENT]");
 	await until(() => f.db.work.workAttemptGet(attempt.opRef)?.settledAt != null);
+	f.port.liveness = async () => ({ live: false, disowned: false });
 	f.db.transaction((tx) => {
 		f.db.bindings.bind(tx, workSessionKey("a"), "");
 		f.db.bindings.quarantineInvalidWork(tx, laneJobIdentity("a").jobId);

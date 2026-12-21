@@ -2637,6 +2637,63 @@ export class WorkLaneManager {
 		});
 		return result;
 	}
+	async #provenExecutionEnd(job: LaneJobRecord): Promise<boolean> {
+		const attempt = job.attempts.at(-1);
+		if (!attempt) return false;
+		const runtime = this.#db.work.workAttemptGet(attempt.opRef);
+		// A correlated broker terminal receipt persisted with the attempt is proof.
+		if (
+			runtime?.terminal?.kind === "broker" &&
+			hasTerminalReceipt(runtime.terminal.status) &&
+			(runtime.terminal.status?.clientRef === undefined || runtime.terminal.status.clientRef === attempt.opRef)
+		)
+			return true;
+		try {
+			const result = await this.#port.status({
+				sessionId: attempt.sessionId,
+				repo: job.lane.worktreePath,
+				opRef: attempt.opRef,
+			});
+			if (
+				result.operationRef === attempt.opRef &&
+				(result.status.clientRef === undefined || result.status.clientRef === attempt.opRef) &&
+				hasTerminalReceipt(result.status)
+			)
+				return true;
+		} catch (error) {
+			if (error instanceof BrokerAuthorityError) throw error;
+			/* unavailable status is not execution-end proof */
+		}
+		try {
+			const live = await this.#port.liveness?.({
+				sessionId: attempt.sessionId,
+				repo: job.lane.worktreePath,
+			});
+			if (
+				live !== undefined &&
+				!live.disowned &&
+				live.unprovenDead !== true &&
+				(live.live === false || (live.live === undefined && live.deleted === true))
+			)
+				return true;
+		} catch (error) {
+			if (error instanceof BrokerAuthorityError) throw error;
+			/* unavailable liveness is not execution-end proof */
+		}
+		try {
+			if (
+				(await this.#port.hostExited?.({
+					sessionId: attempt.sessionId,
+					repo: job.lane.worktreePath,
+				})) === true
+			)
+				return true;
+		} catch (error) {
+			if (error instanceof BrokerAuthorityError) throw error;
+			/* process-exit probe failure is not proof */
+		}
+		return false;
+	}
 	async quarantineLift(params: unknown, principal?: SessionPrincipal): Promise<WorkQuarantineLiftResult> {
 		const name = parseName(params);
 		const input = params as Record<string, unknown>;
@@ -2646,9 +2703,9 @@ export class WorkLaneManager {
 			if (
 				typeof input[field] !== "string" ||
 				!(input[field] as string).trim() ||
-				(input[field] as string).length > 2048
+				Buffer.byteLength((input[field] as string).trim(), "utf8") > 2048
 			)
-				throw new ProtocolError("invalid_params", `work quarantine lift requires ${field} (1-2048 characters)`);
+				throw new ProtocolError("invalid_params", `work quarantine lift requires ${field} (1-2048 UTF-8 bytes)`);
 		if (input.dryRun !== undefined && typeof input.dryRun !== "boolean")
 			throw new ProtocolError("invalid_params", "dryRun must be boolean");
 		// Lifting undoes quarantine fencing, so authority never comes from a routing hint.
@@ -2710,19 +2767,29 @@ export class WorkLaneManager {
 						reasonCode: "quarantine_lift_attempt_open",
 						name,
 					});
-				const authority = this.#db.bindings.brokerAuthority();
 				if (
-					authority &&
-					this.#db.bindings.brokerOperation(
-						authority,
-						"turn.prompt",
-						JSON.stringify([attempt.sessionId, attempt.opRef]),
-					)?.state === "pending"
+					this.#db.bindings.hasPendingBrokerOperation("turn.prompt", JSON.stringify([attempt.sessionId, attempt.opRef]))
 				)
 					throw new ProtocolError("invalid_params", "quarantine lift attempt dispatch pending");
 				return { job, quarantine, active: undefined };
 			};
 			let state = validate();
+			let provenOpRef: string | undefined;
+			if (!state.active) {
+				const attempt = state.job.attempts.at(-1)!;
+				const runtime = this.#db.work.workAttemptGet(attempt.opRef);
+				// Completed is the only terminal ledger end state recorded from a broker
+				// receipt. Terminal-uncertain/recovery-indeterminate history needs fresh
+				// terminal or host-exit proof before this checkout can be reused.
+				const proven =
+					attempt.endState === "completed" && runtime === undefined ? true : await this.#provenExecutionEnd(state.job);
+				if (!proven)
+					throw new ProtocolError("invalid_params", "quarantine lift execution end unproven", {
+						reasonCode: "quarantine_lift_execution_unproven",
+						name,
+					});
+				provenOpRef = attempt.opRef;
+			}
 			const publicLift = (lift: {
 				readonly liftId: number;
 				readonly subjectId: string;
@@ -2747,6 +2814,11 @@ export class WorkLaneManager {
 			return this.#db.transaction((tx) => {
 				this.#live();
 				state = validate();
+				if (!state.active && provenOpRef !== undefined && state.job.attempts.at(-1)?.opRef !== provenOpRef)
+					throw new ProtocolError("invalid_params", "quarantine lift attempt changed", {
+						reasonCode: "quarantine_lift_attempt_changed",
+						name,
+					});
 				const dryRun = input.dryRun === true;
 				if (state.active) return { jobId, eligible: true as const, dryRun, lift: publicLift(state.active) };
 				const at = this.#at();
@@ -2832,12 +2904,7 @@ export class WorkLaneManager {
 					return job;
 				}
 				const attempt = job.attempts.at(-1)!;
-				const authority = this.#db.bindings.brokerAuthority();
-				if (
-					authority &&
-					this.#db.bindings.brokerOperation(authority, "turn.prompt", JSON.stringify([attempt.sessionId, opRef]))
-						?.state === "pending"
-				)
+				if (this.#db.bindings.hasPendingBrokerOperation("turn.prompt", JSON.stringify([attempt.sessionId, opRef])))
 					throw new ProtocolError("invalid_params", "dispose attempt dispatch pending");
 				if (
 					job.state !== "awaiting_operator" ||
