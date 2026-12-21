@@ -22,7 +22,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 68;
+export const LATEST_SCHEMA_VERSION = 69;
 
 type RetainedLaneReport = NonNullable<LaneJobRecord["retainedReports"]>[number];
 
@@ -1983,8 +1983,9 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 				.run(67, new Date().toISOString());
 		});
 	}
-	if (current < 68) {
-		// Schema 68 adds an audited acknowledgement for work quarantine rows. The
+	// 68 is reserved by another schema change; no synthetic marker rows.
+	if (current < 69) {
+		// Schema 69 adds an audited acknowledgement for work quarantine rows. The
 		// original broker_quarantine provenance row stays immutable; acknowledged
 		// subjects are removed from the effective quarantine view that readers and
 		// triggers use so historical lanes can be inspected and retired.
@@ -2055,7 +2056,7 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			}
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
-				.run(68, new Date().toISOString());
+				.run(69, new Date().toISOString());
 		});
 	}
 }
