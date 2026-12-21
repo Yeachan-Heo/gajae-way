@@ -27,8 +27,8 @@ export const VERIFIED_GJC_THROUGH = "0.23";
 
 /**
  * First GJC release that may carry the durable session exit receipt global
- * operations (`session.exit_receipt` and `session.acknowledge_exit_receipt`,
- * gajae-code#8620). No release through 0.23.4 includes them, including the
+ * operations (`exit_receipt` and `acknowledge_exit_receipt`, gajae-code#8620).
+ * No release through 0.23.4 includes them, including the
  * pinned 0.23.3; newer runtimes are still probed once per broker generation
  * because GJC advertises no global-operation capability list.
  */
