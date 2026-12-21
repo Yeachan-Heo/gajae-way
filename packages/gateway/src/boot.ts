@@ -209,6 +209,7 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 				tailRunner,
 				authority,
 				brokerGeneration: () => supervisor.generation,
+				gjcVersion: () => supervisor.gjcVersion,
 				onSessionPrincipalDelivered: () => secretGuard.refreshSecrets(),
 			});
 			const close = async (reason?: string) => {

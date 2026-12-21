@@ -45,7 +45,7 @@ import {
 	readFailedTransportCause,
 	readFailedTurnEvidence,
 } from "./failed-turn-evidence";
-import { isSessionGoneCode } from "./gjc-contract";
+import { gjcMaySupportSessionExitReceipts, isSessionGoneCode } from "./gjc-contract";
 import {
 	MAX_SNAPSHOT_BYTES,
 	OBSERVER_SNAPSHOT_TIMEOUT_MS,
@@ -248,6 +248,84 @@ export function parseSessionExitReceipt(value: unknown, expectedSessionId: strin
 		...(indexSeq === undefined ? {} : { indexSeq }),
 		...(acknowledgedAt === undefined ? {} : { acknowledgedAt }),
 	};
+}
+
+const UNSUPPORTED_OPERATION_CODES: ReadonlySet<string> = new Set([
+	"unknown_operation",
+	"unsupported_operation",
+	"not_supported",
+]);
+const UNKNOWN_OPERATION_DIAGNOSTIC = "sdk_unknown_operation";
+
+/**
+ * GJC renders public command failures as a JSON envelope on stdout with
+ * --json, or as COMMAND/ERROR/DIAGNOSTICS text on stderr without it. Unknown
+ * global operations surface as kind `usage` plus the fixed
+ * `sdk_unknown_operation` diagnostic, while direct broker replies use an
+ * unsupported-operation code.
+ */
+function publicFailureSaysUnsupported(value: unknown): boolean {
+	if (Array.isArray(value)) {
+		return value.some((entry) => {
+			const record = recordOf(entry);
+			if (!record) return false;
+			return (
+				record.code === UNKNOWN_OPERATION_DIAGNOSTIC ||
+				(typeof record.code === "string" && UNSUPPORTED_OPERATION_CODES.has(record.code))
+			);
+		});
+	}
+	const record = recordOf(value);
+	if (!record) return false;
+	const code = record.code;
+	if (typeof code === "string" && UNSUPPORTED_OPERATION_CODES.has(code)) return true;
+	const diagnostics = Array.isArray(record.diagnostics) ? record.diagnostics : [];
+	return diagnostics.some((entry) => {
+		const diagnostic = recordOf(entry);
+		return (
+			diagnostic?.code === UNKNOWN_OPERATION_DIAGNOSTIC ||
+			(typeof diagnostic?.code === "string" && UNSUPPORTED_OPERATION_CODES.has(diagnostic.code))
+		);
+	});
+}
+
+function publicFailureTextSaysUnsupported(text: string): boolean {
+	const trimmed = text.trim();
+	if (!trimmed) return false;
+	try {
+		const parsed: unknown = JSON.parse(trimmed);
+		const envelope = recordOf(parsed);
+		if (publicFailureSaysUnsupported(envelope) || publicFailureSaysUnsupported(envelope?.error)) return true;
+	} catch {
+		// Not a JSON envelope; fall through to the text command-error format.
+	}
+	for (const line of text.split(/\r?\n/)) {
+		const value = line.trimStart();
+		const boundary = value.startsWith("ERROR ")
+			? "ERROR "
+			: value.startsWith("DIAGNOSTICS ")
+				? "DIAGNOSTICS "
+				: undefined;
+		if (!boundary) continue;
+		try {
+			const parsed: unknown = JSON.parse(value.slice(boundary.length));
+			if (publicFailureSaysUnsupported(parsed)) return true;
+		} catch {
+			// Ignore malformed diagnostics; a real failure remains a normal operation error.
+		}
+	}
+	return false;
+}
+
+function isUnsupportedOperationResult(result: CliResult): boolean {
+	return publicFailureTextSaysUnsupported(result.stdout) || publicFailureTextSaysUnsupported(result.stderr);
+}
+
+function isUnsupportedOperationFailure(error: unknown): boolean {
+	if (!(error instanceof GjcCliError)) return false;
+	const code = sdkErrorCode(error);
+	if (code !== undefined && UNSUPPORTED_OPERATION_CODES.has(code)) return true;
+	return publicFailureTextSaysUnsupported(error.stderr);
 }
 
 /**
@@ -782,6 +860,8 @@ export interface BrokerSessionPortOptions {
 	readonly sleep?: (ms: number) => Promise<void>;
 	/** Broker incarnation counter; a sweep read that straddles a change is rejected as unknown. */
 	readonly brokerGeneration?: () => number;
+	/** GJC runtime version read by the broker client; used to skip operations known to predate a release. */
+	readonly gjcVersion?: () => string | undefined;
 	/** Called after a host is launched or resumed with the current principal credential. */
 	readonly onSessionPrincipalDelivered?: () => void;
 }
@@ -895,12 +975,16 @@ export class BrokerSessionPort implements SessionPort {
 	readonly #tailRunner: TailRunner;
 	readonly #now: () => number;
 	readonly #sleep: (ms: number) => Promise<void>;
+	readonly #brokerGeneration: () => number;
+	readonly #gjcVersion?: () => string | undefined;
 	readonly #chains = new Map<string, Promise<void>>();
 	readonly #bindings = new Map<string, Promise<SessionBinding>>();
 	readonly #retiredCreateReconciliations = new Map<string, Promise<void>>();
 	readonly #signaledHosts = new Map<string, SignaledHost>();
 	readonly #authority: BrokerAuthority;
 	readonly #onSessionPrincipalDelivered?: () => void;
+	/** Broker generation whose GJC rejected the exit receipt operations as unknown. */
+	#exitReceiptsUnsupportedGeneration: number | undefined;
 
 	constructor(options: BrokerSessionPortOptions) {
 		this.#gatewayHome = options.gatewayHome;
@@ -916,7 +1000,9 @@ export class BrokerSessionPort implements SessionPort {
 			// failed transport to a definitive rejection merely because stdout is JSON.
 			return args.includes("turn.steer") ? result : normalizeSdkEnvelopeFailure(result);
 		};
-		const generation = options.brokerGeneration ?? (() => 0);
+		this.#brokerGeneration = options.brokerGeneration ?? (() => 0);
+		const generation = this.#brokerGeneration;
+		this.#gjcVersion = options.gjcVersion;
 		// Inside a sweep unit every CLI call is a read (control operations leave the
 		// sweep scope): it runs at background priority, one at a time process-wide,
 		// with a 10s default bound, and a read that straddles a broker replacement
@@ -1551,37 +1637,75 @@ export class BrokerSessionPort implements SessionPort {
 
 	async exitReceipt(input: SessionExitReceiptFilter): Promise<SessionExitReceipt | undefined> {
 		this.#assertOwned(input);
+		if (!this.#exitReceiptsSupported()) return undefined;
 		const { repo: _repo, ...filter } = input;
-		const result = parseEnvelope<{ receipt?: unknown }>(
-			await this.#cli(
-				["sdk", "session", "raw", "global", "--op", "session.exit_receipt", "--json-input", JSON.stringify(filter)],
-				{ timeoutMs: 10_000 },
-			),
+		const command = [
+			"sdk",
+			"session",
+			"raw",
+			"global",
+			"--op",
 			"session.exit_receipt",
-		);
-		return parseSessionExitReceipt(result?.receipt, input.sessionId);
+			"--json-input",
+			JSON.stringify(filter),
+		];
+		let result: CliResult;
+		try {
+			result = await this.#cli(command, { timeoutMs: 10_000 });
+		} catch (error) {
+			if (isUnsupportedOperationFailure(error)) {
+				this.#markExitReceiptsUnsupported();
+				return undefined;
+			}
+			throw error;
+		}
+		if (isUnsupportedOperationResult(result)) {
+			this.#markExitReceiptsUnsupported();
+			return undefined;
+		}
+		const parsed = parseEnvelope<{ receipt?: unknown }>(result, "session.exit_receipt");
+		return parseSessionExitReceipt(parsed?.receipt, input.sessionId);
 	}
 
 	async acknowledgeExitReceipt(input: { sessionId: string; repo: string; receiptId: string }): Promise<void> {
 		this.#assertOwned(input);
-		const result = parseEnvelope<{ acknowledged?: unknown }>(
-			await this.#cli(
-				[
-					"sdk",
-					"session",
-					"raw",
-					"global",
-					"--op",
-					"session.acknowledge_exit_receipt",
-					"--json-input",
-					JSON.stringify({ sessionId: input.sessionId, receiptId: input.receiptId }),
-				],
-				{ timeoutMs: 10_000 },
-			),
+		if (!this.#exitReceiptsSupported()) return;
+		const command = [
+			"sdk",
+			"session",
+			"raw",
+			"global",
+			"--op",
 			"session.acknowledge_exit_receipt",
-		);
-		if (result?.acknowledged !== true)
+			"--json-input",
+			JSON.stringify({ sessionId: input.sessionId, receiptId: input.receiptId }),
+		];
+		let result: CliResult;
+		try {
+			result = await this.#cli(command, { timeoutMs: 10_000 });
+		} catch (error) {
+			if (isUnsupportedOperationFailure(error)) {
+				this.#markExitReceiptsUnsupported();
+				return;
+			}
+			throw error;
+		}
+		if (isUnsupportedOperationResult(result)) {
+			this.#markExitReceiptsUnsupported();
+			return;
+		}
+		const parsed = parseEnvelope<{ acknowledged?: unknown }>(result, "session.acknowledge_exit_receipt");
+		if (parsed?.acknowledged !== true)
 			throw new SessionContractError("session exit receipt acknowledgement was not confirmed");
+	}
+
+	#exitReceiptsSupported(): boolean {
+		if (!gjcMaySupportSessionExitReceipts(this.#gjcVersion?.())) return false;
+		return this.#exitReceiptsUnsupportedGeneration !== this.#brokerGeneration();
+	}
+
+	#markExitReceiptsUnsupported(): void {
+		this.#exitReceiptsUnsupportedGeneration = this.#brokerGeneration();
 	}
 
 	/** Raw probe for recovery paths that must preserve broker-unavailable errors. */

@@ -4332,6 +4332,7 @@ test("BrokerSessionPort queries and acknowledges a durable session exit receipt 
 		database,
 		authority,
 		cli: run,
+		gjcVersion: () => "0.23.5",
 		tailRunner: new TailRunner({ stream: noRelay, repo }),
 	});
 	const target = { sessionId: "exit-session", repo };
@@ -4365,4 +4366,84 @@ test("BrokerSessionPort queries and acknowledges a durable session exit receipt 
 	await expect(port.exitReceipt(target)).resolves.toBeUndefined();
 	receiptBody = { ...(receiptBody as Record<string, unknown>), version: 1, sessionId: "another-session" };
 	await expect(port.exitReceipt(target)).resolves.toBeUndefined();
+});
+
+test("BrokerSessionPort skips exit-receipt operations on the pinned GJC 0.23.3 runtime (#970)", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-exit-receipt-pinned-"));
+	database = await Store.open(join(home, "gateway.db"));
+	const authority = initializeTestBrokerAuthority(database, join(home, "agent"));
+	const repo = join(home, "workspace");
+	await createOwnedSessionFixture(database, authority, {
+		sessionId: "exit-session",
+		repo,
+		originKey: "exit-origin",
+		epoch: 0,
+	});
+	const calls: string[][] = [];
+	const run: CliRunner = async (args) => {
+		calls.push([...args]);
+		throw new Error(`unexpected command ${args.join(" ")}`);
+	};
+	const port = new BrokerSessionPort({
+		database,
+		authority,
+		cli: run,
+		gjcVersion: () => "0.23.3",
+		tailRunner: new TailRunner({ stream: noRelay, repo }),
+	});
+	const target = { sessionId: "exit-session", repo };
+
+	await expect(port.exitReceipt({ ...target, hostIncarnation: "linux:4242" })).resolves.toBeUndefined();
+	await expect(port.acknowledgeExitReceipt({ ...target, receiptId: "receipt-1" })).resolves.toBeUndefined();
+	expect(calls).toHaveLength(0);
+});
+
+test("BrokerSessionPort caches an unsupported exit-receipt operation per broker generation (#970)", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-exit-receipt-unsupported-"));
+	database = await Store.open(join(home, "gateway.db"));
+	const authority = initializeTestBrokerAuthority(database, join(home, "agent"));
+	const repo = join(home, "workspace");
+	await createOwnedSessionFixture(database, authority, {
+		sessionId: "exit-session",
+		repo,
+		originKey: "exit-origin",
+		epoch: 0,
+	});
+	let generation = 0;
+	const calls: string[][] = [];
+	const run: CliRunner = async (args) => {
+		calls.push([...args]);
+		// What pinned GJC renders without --json when the raw global operation is unknown.
+		return {
+			exitCode: 2,
+			stdout: "",
+			stderr: [
+				'COMMAND ["sdk","session","raw","global"]',
+				'ERROR {"code":"usage","category":"usage","message":"The command arguments are invalid.","retryability":"no","outcomeCertainty":"not-applied","references":[],"nextSteps":[]}',
+				'DIAGNOSTICS [{"code":"sdk_unknown_operation","message":"The SDK operation is unknown to this runtime."}]',
+				"COMPLETE true",
+			].join("\n"),
+		};
+	};
+	const port = new BrokerSessionPort({
+		database,
+		authority,
+		cli: run,
+		brokerGeneration: () => generation,
+		gjcVersion: () => "0.23.5",
+		tailRunner: new TailRunner({ stream: noRelay, repo }),
+	});
+	const target = { sessionId: "exit-session", repo };
+
+	await expect(port.exitReceipt({ ...target, hostIncarnation: "linux:4242" })).resolves.toBeUndefined();
+	expect(calls).toHaveLength(1);
+	await expect(port.exitReceipt({ ...target, hostIncarnation: "linux:4242" })).resolves.toBeUndefined();
+	await expect(port.acknowledgeExitReceipt({ ...target, receiptId: "receipt-1" })).resolves.toBeUndefined();
+	expect(calls).toHaveLength(1);
+
+	generation = 1;
+	await expect(port.exitReceipt({ ...target, hostIncarnation: "linux:4242" })).resolves.toBeUndefined();
+	expect(calls).toHaveLength(2);
+	await expect(port.exitReceipt({ ...target, hostIncarnation: "linux:4242" })).resolves.toBeUndefined();
+	expect(calls).toHaveLength(2);
 });

@@ -270,7 +270,9 @@ test("a dispatched turn records the producer host incarnation before the prompt 
 		await until(() => port.sendAttempts.length === 1);
 		const sent = port.sendAttempts[0]!;
 		expect(atSend).toBe("linux:7001");
-		expect(f.db.core.metaGet(`turn-host-incarnation:${sent.opRef}`)).toBe("linux:7001");
+		expect(sent.sessionId).toBe("session-dispatch");
+		await until(() => f.answers.length === 1);
+		expect(f.db.core.metaGet(`turn-host-incarnation:${sent.opRef}`)).toBeUndefined();
 	} finally {
 		await f.manager.stop();
 	}
@@ -402,7 +404,9 @@ test("a dispatched turn records the producer host incarnation before the prompt 
 		await until(() => port.sendAttempts.length === 1);
 		const sent = port.sendAttempts[0]!;
 		expect(atSend).toBe("linux:7001");
-		expect(f.db.core.metaGet(`turn-host-incarnation:${sent.opRef}`)).toBe("linux:7001");
+		expect(sent.sessionId).toBe("session-dispatch");
+		await until(() => f.answers.length === 1);
+		expect(f.db.core.metaGet(`turn-host-incarnation:${sent.opRef}`)).toBeUndefined();
 	} finally {
 		await f.manager.stop();
 	}
@@ -817,3 +821,44 @@ for (const outcome of ["host_finishes", "host_dies"] as const) {
 		}
 	});
 }
+
+test("a safely requeued pre-send turn removes its persisted host incarnation row (#970)", async () => {
+	let failAttach = true;
+	const port = new (class extends ScriptedSessionPort {
+		override async attachTail(input: Parameters<ScriptedSessionPort["attachTail"]>[0]) {
+			if (failAttach) {
+				failAttach = false;
+				throw new Error("relay unavailable");
+			}
+			return await super.attachTail(input);
+		}
+	})();
+	port.setHostIncarnation("session-1", "linux:7101");
+	const f = await origin("requeue-host-incarnation", port, { unresolvedHoldMs: 10 * MINUTE });
+	f.enqueue("m-1", "answer me");
+	try {
+		await f.manager.recover();
+		await until(() => f.logs.some((line) => line.startsWith("send_pre_send_requeue stage=attach")));
+		expect(port.sendAttempts).toHaveLength(0);
+		expect([...f.db.core.metaKeysInRange("turn-host-incarnation:", "turn-host-incarnation:\uffff")]).toEqual([]);
+	} finally {
+		await f.manager.stop();
+	}
+});
+
+test("a pre-bind dispatch failure writes no host incarnation row (#970)", async () => {
+	const port = new (class extends ScriptedSessionPort {
+		override async bind(_input: Parameters<ScriptedSessionPort["bind"]>[0]): Promise<never> {
+			throw new Error("bind failed");
+		}
+	})();
+	const f = await origin("prebind-host-incarnation", port, { unresolvedHoldMs: 10 * MINUTE });
+	f.enqueue("m-1", "answer me");
+	try {
+		await f.manager.recover();
+		await until(() => f.logs.some((line) => line.startsWith("persona_bind_failed")));
+		expect([...f.db.core.metaKeysInRange("turn-host-incarnation:", "turn-host-incarnation:\uffff")]).toEqual([]);
+	} finally {
+		await f.manager.stop();
+	}
+});

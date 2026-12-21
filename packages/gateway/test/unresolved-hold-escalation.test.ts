@@ -209,8 +209,44 @@ test("a held turn with a durable broker exit receipt for its exact host escalate
 		expect(escalated).toContain(`opRef=${f.heldOpRef}`);
 		expect(escalated).toMatch(/heldMs=\d+/);
 		expect(f.port.acknowledgedExitReceipts).toContain(receipt.receiptId);
+		expect(f.db.core.metaGet(`session-exit-receipt-ack:${f.heldOpRef}`)).toBeUndefined();
 	} finally {
 		await restarted.stop();
+	}
+});
+
+test("a failed exit-receipt acknowledgement is persisted and retried after a restart (#970)", async () => {
+	const f = await heldOrigin("broker-restart-ack-retry", { heldForMs: 30_000, live: false });
+	const receipt = f.port.setExitReceipt(f.binding.sessionId, {
+		hostIncarnation: "linux:1001",
+		reason: "process_exited",
+	});
+	const ackKey = `session-exit-receipt-ack:${f.heldOpRef}`;
+	const acknowledge = f.port.acknowledgeExitReceipt.bind(f.port);
+	let failAck = true;
+	f.port.acknowledgeExitReceipt = async (input) => {
+		if (failAck) throw new Error("ack transport failed");
+		await acknowledge(input);
+	};
+	await f.manager.stop();
+	const restarted = f.startManager();
+	try {
+		await restarted.recover();
+		await until(() => f.port.sends.length === 1);
+		expect(f.port.acknowledgedExitReceipts).not.toContain(receipt.receiptId);
+		expect(f.db.core.metaGet(ackKey)).toBeDefined();
+		expect(f.logs.some((line) => line.startsWith("session_exit_receipt_ack_failed"))).toBe(true);
+	} finally {
+		await restarted.stop();
+	}
+	failAck = false;
+	const retried = f.startManager();
+	try {
+		await retried.recover();
+		await until(() => f.port.acknowledgedExitReceipts.includes(receipt.receiptId));
+		expect(f.db.core.metaGet(ackKey)).toBeUndefined();
+	} finally {
+		await retried.stop();
 	}
 });
 
