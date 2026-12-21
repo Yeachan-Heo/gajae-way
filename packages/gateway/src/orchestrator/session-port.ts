@@ -118,20 +118,18 @@ export interface SessionLiveness {
 	readonly live: boolean | undefined;
 	readonly disowned: boolean;
 	readonly activity?: SessionActivity;
-	/** The broker still holds the saved session but marks it deleted. */
+	/** The broker still holds the saved session but marks it deleted. Only forwarded for an exclusive row. */
 	readonly deleted?: boolean;
 	/** The broker's canonical `locator.cwd`. */
 	readonly workspace?: string;
 	/** The (last) host process identity; a closed session keeps its dead host's. */
 	readonly hostIncarnation?: string;
+	/**
+	 * A dead inspect row that is not exclusive to this session proves nothing:
+	 * retirement ignores it and cold-create readiness keeps polling it.
+	 */
+	readonly unprovenDead?: true;
 }
-
-/**
- * `#readLiveness` adds `unprovenDead` for a dead row that is not exclusive to
- * this session. Retirement ignores such a row, and cold-create readiness keeps
- * polling it, because it is no proof the created session is dead.
- */
-type InspectedLiveness = SessionLiveness & { readonly unprovenDead?: true };
 
 /**
  * The parts of a reply the delivery path would post: split on `[BREAK]`,
@@ -1410,7 +1408,7 @@ export class BrokerSessionPort implements SessionPort {
 	}
 
 	/** Raw probe for recovery paths that must preserve broker-unavailable errors. */
-	async #readLiveness(input: { sessionId: string; repo: string; queueTimeoutMs?: number }): Promise<InspectedLiveness> {
+	async #readLiveness(input: { sessionId: string; repo: string; queueTimeoutMs?: number }): Promise<SessionLiveness> {
 		this.#assertOwned(input);
 		const result = await this.#cli(["sdk", "session", "inspect", input.sessionId], {
 			timeoutMs: 10_000,
@@ -1443,6 +1441,8 @@ export class BrokerSessionPort implements SessionPort {
 			throw new GjcCliUnavailableError("session inspect did not provide a successful envelope");
 		const session = envelope.result?.session;
 		// A dead row is proof only when it is exclusive to this session, as in #inspectHost.
+		// The deleted marker is the same proof and carries the same fence: an ambiguous
+		// or mismatched row says nothing about this session's other hosts.
 		const exclusive = session?.sessionId === input.sessionId && session.ambiguous !== true;
 		const unprovenDead = session?.live === false && !exclusive;
 		const live = unprovenDead ? undefined : session?.live;
@@ -1454,7 +1454,7 @@ export class BrokerSessionPort implements SessionPort {
 			live: typeof live === "boolean" ? live : undefined,
 			disowned: false,
 			...(unprovenDead ? { unprovenDead: true as const } : {}),
-			...(session?.deleted === true ? { deleted: true } : {}),
+			...(session?.deleted === true && exclusive ? { deleted: true } : {}),
 			...(typeof workspace === "string" ? { workspace } : {}),
 			...(typeof host === "string" && /^[A-Za-z0-9:._-]{1,128}$/.test(host) ? { hostIncarnation: host } : {}),
 			...(typeof state === "string" && typeof at === "number" && Number.isFinite(at) && at > 0

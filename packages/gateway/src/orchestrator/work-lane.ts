@@ -2725,9 +2725,12 @@ export class WorkLaneManager {
 					// A broker-deleted session record proves absence too: a deleted row cannot
 					// carry a live process. Without this, dispose can never settle the unbound
 					// historical lanes it exists for once their session is gone (#1022).
+					// Only an exclusive row proves anything: an ambiguous or mismatched dead
+					// row is `unprovenDead` and carries no deleted marker.
 					const proven =
 						live !== undefined &&
 						!live.disowned &&
+						live.unprovenDead !== true &&
 						(live.live === false || (live.live === undefined && live.deleted === true));
 					if (!proven) throw new ProtocolError("invalid_params", "dispose execution end unproven");
 				}

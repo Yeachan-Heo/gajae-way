@@ -2525,6 +2525,12 @@ test("dispose accepts a broker-deleted session as proof the attempt ended (#1022
 	await expect(g.manager.dispose(g.params)).rejects.toThrow("unproven");
 	g.port.liveness = async () => ({ live: undefined, deleted: true, disowned: true });
 	await expect(g.manager.dispose(g.params)).rejects.toThrow("unproven");
+	// An ambiguous or mismatched dead row is downgraded to unprovenDead by the
+	// producer; it proves nothing even when it also carries a deleted marker.
+	g.port.liveness = async () => ({ live: undefined, deleted: true, disowned: false, unprovenDead: true });
+	await expect(g.manager.dispose(g.params)).rejects.toThrow("unproven");
+	g.port.liveness = async () => ({ live: undefined, disowned: false, unprovenDead: true });
+	await expect(g.manager.dispose(g.params)).rejects.toThrow("unproven");
 	expect(g.job("dispose").state).toBe("awaiting_operator");
 });
 
