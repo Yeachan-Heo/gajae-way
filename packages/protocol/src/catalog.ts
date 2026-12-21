@@ -1252,6 +1252,33 @@ export interface WorkDisposeResult {
 	readonly disposition: WorkDisposition;
 }
 
+export interface WorkQuarantineLiftParams {
+	readonly name: string;
+	readonly reason: string;
+	readonly evidence: string;
+	readonly key: string;
+	readonly dryRun?: boolean;
+}
+
+export interface WorkQuarantineLift {
+	readonly liftId: number;
+	readonly subjectId: string;
+	readonly quarantineCutoverId: string;
+	readonly cutoverSeq: number;
+	readonly actor: string;
+	readonly reason: string;
+	readonly evidence: string;
+	readonly key: string;
+	readonly at: string;
+}
+
+export interface WorkQuarantineLiftResult {
+	readonly jobId: string;
+	readonly eligible: true;
+	readonly dryRun: boolean;
+	readonly lift: WorkQuarantineLift;
+}
+
 /**
  * Retirement closes the worker's gjc session and clears the gateway binding,
  * so the next `work.run` for that name creates a fresh session. A lane with an
@@ -1961,6 +1988,7 @@ export interface VerbCatalogV01 {
 	"work.jobs": { params: WorkJobsParams | undefined; result: WorkJobsResult };
 	"work.retire": { params: WorkRetireParams; result: WorkRetireResult };
 	"work.dispose": { params: WorkDisposeParams; result: WorkDisposeResult };
+	"work.quarantine.lift": { params: WorkQuarantineLiftParams; result: WorkQuarantineLiftResult };
 	"work.directive": { params: WorkDirectiveParams; result: WorkDirectiveResult };
 	"chat.react": { params: ChatReactParams; result: ChatReactResult };
 	"engagement.reaction": { params: EngagementReactionParams; result: EngagementReactionResult };
@@ -2028,6 +2056,7 @@ export const VERBS_V01 = [
 	"work.jobs",
 	"work.retire",
 	"work.dispose",
+	"work.quarantine.lift",
 	"work.directive",
 	"chat.react",
 	"engagement.reaction",

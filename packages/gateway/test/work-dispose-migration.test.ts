@@ -47,6 +47,7 @@ test("v44 legacy fixture without lane_reports or work_attempt_runtime migrates s
 			{ version: 62 },
 			{ version: 63 },
 			{ version: 64 },
+			{ version: 65 },
 		]);
 		expect(db.query("SELECT job_id, record_json FROM lane_jobs").all()).toEqual([
 			{ job_id: "job-0", record_json: "{}" },
@@ -213,6 +214,7 @@ test("v55 creates a missing recall table and adds dedupe_key to an existing one"
 			[62],
 			[63],
 			[64],
+			[65],
 		]);
 	} finally {
 		missing.close();
@@ -231,7 +233,7 @@ test("v55 creates a missing recall table and adds dedupe_key to an existing one"
 		]);
 		expect(
 			existing.query("SELECT version FROM schema_migrations WHERE version >= 55 ORDER BY version").values(),
-		).toEqual([[55], [56], [57], [59], [60], [62], [63], [64]]);
+		).toEqual([[55], [56], [57], [59], [60], [62], [63], [64], [65]]);
 	} finally {
 		existing.close();
 	}
@@ -269,6 +271,7 @@ test("a dev-56 database upgrades to schema 63 with lane report owner persistence
 			[62],
 			[63],
 			[64],
+			[65],
 		]);
 	} finally {
 		db.close();
@@ -341,6 +344,7 @@ test("v60 reconciles legacy pending work-lane reports against disposed-source pr
 			[62],
 			[63],
 			[64],
+			[65],
 		]);
 	} finally {
 		db.close();
@@ -369,6 +373,7 @@ test("a dev-60 database upgrades to schema 63 with requester answers and deliver
 			[62],
 			[63],
 			[64],
+			[65],
 		]);
 		expect(
 			db

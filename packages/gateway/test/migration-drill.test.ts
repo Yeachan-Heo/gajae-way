@@ -885,7 +885,7 @@ test("migration 63 promotes schema-62 legacy reports with validated owners and f
 		const migrated = await Store.open(path);
 		try {
 			expect(migrated.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
-			expect(LATEST_SCHEMA_VERSION).toBe(64);
+			expect(LATEST_SCHEMA_VERSION).toBe(65);
 			const persistedJson = migrated.work.laneJobJson(jobId);
 			if (persistedJson === undefined) throw new Error("migrated job missing");
 			const persisted = parseLaneJobRecord(persistedJson);
@@ -1095,7 +1095,7 @@ test("a dev-56 database upgrades to schema 63 with lane report owner_json and no
 		}
 		const upgraded = await Store.open(path);
 		expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
-		expect(LATEST_SCHEMA_VERSION).toBe(64);
+		expect(LATEST_SCHEMA_VERSION).toBe(65);
 		upgraded.close();
 		const after = new Database(path, { readonly: true });
 		try {
@@ -1104,7 +1104,7 @@ test("a dev-56 database upgrades to schema 63 with lane report owner_json and no
 			).toBeTruthy();
 			expect(
 				after.query("SELECT version FROM schema_migrations WHERE version >= 56 ORDER BY version").values(),
-			).toEqual([[56], [57], [59], [60], [62], [63], [64]]);
+			).toEqual([[56], [57], [59], [60], [62], [63], [64], [65]]);
 		} finally {
 			after.close();
 		}

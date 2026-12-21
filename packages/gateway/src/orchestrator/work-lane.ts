@@ -22,6 +22,7 @@ import {
 	type WorkDirectiveResult,
 	type WorkDisposeResult,
 	type WorkProgressResult,
+	type WorkQuarantineLiftResult,
 	type WorkQueueAddParams,
 	type WorkQueueAddResult,
 	type WorkQueueLimitResult,
@@ -918,9 +919,9 @@ export class WorkLaneManager {
 		return this.#db.transaction(operation);
 	}
 
-	#job(name: string, required = false): LaneJobRecord | undefined {
+	#job(name: string, required = false, ignoreQuarantine = false): LaneJobRecord | undefined {
 		const { jobId } = laneJobIdentity(name);
-		this.#assertNotQuarantined(jobId, name);
+		if (!ignoreQuarantine) this.#assertNotQuarantined(jobId, name);
 		try {
 			const { jobId, laneKey } = laneJobIdentity(name);
 			const byId = this.#db.work.laneJobJson(jobId);
@@ -2635,6 +2636,136 @@ export class WorkLaneManager {
 			console.error("work_report_recovery_nudge_failed");
 		});
 		return result;
+	}
+	async quarantineLift(params: unknown): Promise<WorkQuarantineLiftResult> {
+		const name = parseName(params);
+		const input = params as Record<string, unknown>;
+		const usageFields = ["name", "reason", "evidence", "key", "dryRun", "callerSessionId"];
+		for (const field of Object.keys(input)) if (!usageFields.includes(field)) invalid(field);
+		for (const field of ["reason", "evidence", "key"])
+			if (
+				typeof input[field] !== "string" ||
+				!(input[field] as string).trim() ||
+				(input[field] as string).length > 2048
+			)
+				throw new ProtocolError("invalid_params", `work quarantine lift requires ${field} (1-2048 characters)`);
+		if (input.dryRun !== undefined && typeof input.dryRun !== "boolean")
+			throw new ProtocolError("invalid_params", "dryRun must be boolean");
+		if (input.callerSessionId !== undefined)
+			throw new ProtocolError("unauthorized", "work quarantine lift requires exclusive operator authority");
+		const key = (input.key as string).trim();
+		const reason = (input.reason as string).trim();
+		const evidence = (input.evidence as string).trim();
+		const actor = "local-operator";
+		const { jobId, laneKey } = laneJobIdentity(name);
+		this.#live();
+		return this.#port.runExclusive(workSessionKey(name), async () => {
+			this.#live();
+			const validate = () => {
+				if (input.callerSessionId !== undefined)
+					throw new ProtocolError("unauthorized", "work quarantine lift requires exclusive operator authority");
+				const job = this.#job(name, true, true)!;
+				if (this.#db.bindings.getSessionRecord(workSessionKey(name))?.sessionId)
+					throw new ProtocolError("invalid_params", "quarantine lift requires an unbound lane");
+				const quarantine = this.#db.bindings.quarantineRow("work", jobId);
+				if (!quarantine)
+					throw new ProtocolError("invalid_params", "work lane is not quarantined", {
+						reasonCode: "not_quarantined",
+						name,
+					});
+				const active = this.#db.bindings.activeQuarantineLift("work", jobId);
+				if (active) {
+					if (
+						active.quarantineCutoverId !== quarantine.cutoverId ||
+						active.key !== key ||
+						active.reason !== reason ||
+						active.evidence !== evidence ||
+						active.actor !== actor
+					)
+						throw new ProtocolError("invalid_params", "conflicting quarantine lift");
+					return { job, quarantine, active };
+				}
+				const attempt = job.attempts.at(-1);
+				if (
+					!attempt ||
+					!attempt.endedAt ||
+					!attempt.endState ||
+					["running", "accepted"].includes(attempt.endState) ||
+					this.#db.work.workAttemptOpenByLane(laneKey, true) ||
+					this.#admissions.has(name)
+				)
+					throw new ProtocolError("invalid_params", "quarantine lift requires a settled attempt", {
+						reasonCode: "quarantine_lift_attempt_open",
+						name,
+					});
+				const authority = this.#db.bindings.brokerAuthority();
+				if (
+					authority &&
+					this.#db.bindings.brokerOperation(
+						authority,
+						"turn.prompt",
+						JSON.stringify([attempt.sessionId, attempt.opRef]),
+					)?.state === "pending"
+				)
+					throw new ProtocolError("invalid_params", "quarantine lift attempt dispatch pending");
+				return { job, quarantine, active: undefined };
+			};
+			let state = validate();
+			const publicLift = (lift: {
+				readonly liftId: number;
+				readonly subjectId: string;
+				readonly quarantineCutoverId: string;
+				readonly cutoverSeq: number;
+				readonly reason: string;
+				readonly evidence: string;
+				readonly key: string;
+				readonly actor: string;
+				readonly at: string;
+			}) => ({
+				liftId: lift.liftId,
+				subjectId: lift.subjectId,
+				quarantineCutoverId: lift.quarantineCutoverId,
+				cutoverSeq: lift.cutoverSeq,
+				actor: lift.actor,
+				reason: lift.reason,
+				evidence: lift.evidence,
+				key: lift.key,
+				at: lift.at,
+			});
+			return this.#db.transaction((tx) => {
+				this.#live();
+				state = validate();
+				const dryRun = input.dryRun === true;
+				if (state.active) return { jobId, eligible: true as const, dryRun, lift: publicLift(state.active) };
+				const at = this.#at();
+				if (dryRun) {
+					const lift = {
+						liftId: 0,
+						subjectId: jobId,
+						quarantineCutoverId: state.quarantine.cutoverId,
+						cutoverSeq: this.#db.bindings.latestCutoverSeq(),
+						reason,
+						evidence,
+						key,
+						actor,
+						at,
+					};
+					return { jobId, eligible: true as const, dryRun, lift: publicLift(lift) };
+				}
+				const lift = this.#db.bindings.recordQuarantineLift(tx, {
+					kind: "work",
+					subjectId: jobId,
+					quarantineCutoverId: state.quarantine.cutoverId,
+					cutoverSeq: this.#db.bindings.latestCutoverSeq(),
+					reason,
+					evidence,
+					key,
+					actor,
+					at,
+				});
+				return { jobId, eligible: true as const, dryRun, lift: publicLift(lift) };
+			});
+		});
 	}
 	async dispose(params: unknown): Promise<WorkDisposeResult> {
 		const name = parseName(params);
@@ -5556,6 +5687,8 @@ export class WorkLaneManager {
 				} catch {
 					return undefined;
 				}
+				// Disposed lanes are terminal; a lifted quarantine must never reopen them.
+				if (job?.state === "disposed") return undefined;
 				const open = job?.attempts.find((attempt) => attempt.endedAt === undefined);
 				// The settlement and the re-steer start are two transactions; this closes the gap between them.
 				if (job?.completionCheck?.pendingResteer && !open) {

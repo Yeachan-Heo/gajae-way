@@ -2361,6 +2361,61 @@ describe("work operator commands", () => {
 		expect(output.requests).toEqual([]);
 		expect(output.errors.join(" ")).toContain("--reason");
 	});
+
+	test("work quarantine lift passes audited evidence and dry-run without a caller session", async () => {
+		const result = {
+			jobId: "job-1",
+			eligible: true,
+			dryRun: true,
+			lift: {
+				liftId: 0,
+				subjectId: "job-1",
+				quarantineCutoverId: "cutover-1",
+				cutoverSeq: 1,
+				actor: "local-operator",
+				reason: "historical lane settled",
+				evidence: "review:1022",
+				key: "lift-1",
+				at: "now",
+			},
+		};
+		const output = await run(
+			[
+				"quarantine",
+				"lift",
+				"fix",
+				"--reason",
+				"historical lane settled",
+				"--evidence",
+				"review:1022",
+				"--key",
+				"lift-1",
+				"--dry-run",
+			],
+			result,
+			"session-1",
+		);
+		expect(output.requests).toEqual([
+			{
+				verb: "work.quarantine.lift",
+				params: {
+					name: "fix",
+					reason: "historical lane settled",
+					evidence: "review:1022",
+					key: "lift-1",
+					dryRun: true,
+				},
+			},
+		]);
+		expect(output.lines).toEqual([JSON.stringify(result, null, 2)]);
+		expect(output.closed).toBe(true);
+	});
+
+	test("work quarantine lift missing evidence never connects", async () => {
+		const output = await run(["quarantine", "lift", "fix", "--reason", "reviewed", "--key", "lift-1"], {});
+		expect(output.requests).toEqual([]);
+		expect(output.errors.join(" ")).toContain("--evidence");
+	});
 	test("work steer refusal is not acceptance", async () => {
 		const output = await run(["steer", "fix", "focus"], { steered: false, reason: "steer_refused:sdk_refused" });
 		expect(output.lines).toEqual(["not steered: steer_refused:sdk_refused"]);
