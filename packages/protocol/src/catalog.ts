@@ -1022,6 +1022,11 @@ export type WorkStartResult =
 			readonly jobId: string;
 			readonly state: string;
 			readonly reason: string;
+			/**
+			 * Stable machine code for a hold a caller may retry after its cause clears
+			 * (`helper_jobs_live`, `helper_jobs_unknown`); absent for operator holds.
+			 */
+			readonly reasonCode?: string;
 	  };
 
 export interface WorkQueueAddParams {

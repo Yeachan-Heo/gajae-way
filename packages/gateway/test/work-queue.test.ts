@@ -60,6 +60,7 @@ async function fixture(maxLanes = 20) {
 			serviceDirectory,
 			ownerTarget: () => owner,
 			pollMs: 5,
+			helperRecheckMs: 20,
 			brokerWait: { deadlineMs: 0 },
 			deliverFallback: () => {},
 		});
@@ -646,4 +647,46 @@ test("settlement advances only the completing conversation's queue", async () =>
 	await Bun.sleep(100);
 	expect(f.entries(otherOrigin)[0]?.state).toBe("queued");
 	expect(f.port.sends.map((send) => send.text)).toEqual(["task first", "task origin-one-next"]);
+});
+
+test("a queue entry held by live helper jobs stays queued and starts after they finish", async () => {
+	const f = await fixture();
+	f.limit(1);
+	const first = await f.start("a");
+	f.port.hostJobs.set(first.sessionId, [{ id: "queue-helper", type: "task", label: "still running" }]);
+	f.seed("a");
+	f.port.complete(first.opRef, "done");
+	await until(() => f.db.work.workAttemptGet(first.opRef)?.settledAt != null);
+
+	// A held start is not an admission failure: the entry keeps its place with no error.
+	await f.manager.queueSetLimit(originKey(origin), 1);
+	expect(f.entries()[0]?.state).toBe("queued");
+	expect(f.entries()[0]?.last_error).toBeNull();
+	expect(f.port.sends).toHaveLength(1);
+
+	// The bounded recheck drains the queue once the blocking helper is gone.
+	f.port.hostJobs.set(first.sessionId, []);
+	await until(() => f.entries()[0]?.state === "started");
+	expect(f.entries()[0]?.last_error).toBeNull();
+	expect(f.port.sends).toHaveLength(2);
+	expect(f.port.sends[1]?.text).toBe("task a");
+});
+
+test("a queue entry whose helper-job query failed stays queued without an error", async () => {
+	const f = await fixture();
+	f.limit(1);
+	const first = await f.start("a");
+	f.port.hostJobs.set(first.sessionId, new Error("runtime.jobs.list timed out"));
+	f.seed("a");
+	f.port.complete(first.opRef, "done");
+	await until(() => f.db.work.workAttemptGet(first.opRef)?.settledAt != null);
+
+	await f.manager.queueSetLimit(originKey(origin), 1);
+	expect(f.entries()[0]?.state).toBe("queued");
+	expect(f.entries()[0]?.last_error).toBeNull();
+	expect(f.port.sends).toHaveLength(1);
+
+	f.port.hostJobs.set(first.sessionId, []);
+	await until(() => f.entries()[0]?.state === "started");
+	expect(f.port.sends).toHaveLength(2);
 });
