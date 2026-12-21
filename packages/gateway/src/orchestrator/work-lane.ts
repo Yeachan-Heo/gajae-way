@@ -6539,6 +6539,7 @@ function truncateJsonString(text: string, maxBytes: number): string | undefined 
 	}
 	return undefined;
 }
+
 function safeRefusal(error: unknown): string {
 	const code =
 		error instanceof OpRefRejectedError
