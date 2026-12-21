@@ -86,6 +86,7 @@ async function harness(
 	return {
 		db,
 		monitor,
+		registry,
 		propagator,
 		sessionPort,
 		emitted,
@@ -461,89 +462,215 @@ test("a cancelled prompt submission never rolls the session", async () => {
 	expect(propagator.sessionSafetyState(sessionOriginKey).pendingRoll).toBeUndefined();
 });
 
-for (const scenario of [
-	{
-		name: "managed_append_identity_mismatch",
-		report: (): StatusReport => ({
-			operationRef: "gw-p-managed-append",
-			status: {
-				status: "failed",
-				terminalAt: Date.now(),
-				error: { code: "managed_append_identity_mismatch", message: "bound session identity changed" },
-				outcome: {
-					kind: "failed",
-					code: "managed_append_identity_mismatch",
-					phase: "post_start",
-					category: "agent_runtime",
-					provenance: "agent_failed",
-				},
-			},
-			summaryCompleted: true,
-		}),
+const managedAppendMismatchReport = (receiptState?: "missing" | "unknown"): StatusReport => ({
+	operationRef: "gw-p-managed-append",
+	status: {
+		status: "failed",
+		...(receiptState === undefined ? {} : { receiptState }),
+		terminalAt: Date.now(),
+		error: { code: "managed_append_identity_mismatch", message: "bound session identity changed" },
+		outcome: {
+			kind: "failed",
+			code: "managed_append_identity_mismatch",
+			phase: "post_start",
+			category: "agent_runtime",
+			provenance: "agent_failed",
+		},
 	},
-	{
-		name: "cancelled post_start",
-		report: (): StatusReport => ({
-			operationRef: "gw-p-cancelled-post-start",
-			status: {
-				status: "failed",
-				terminalAt: Date.now(),
-				error: { code: "cancelled", message: "Agent run was cancelled" },
-				outcome: {
-					kind: "failed",
-					reason: "cancelled",
-					code: "cancelled",
-					providerCode: "aborted",
-					phase: "post_start",
-					category: "agent_runtime",
-					provenance: "agent_failed",
-				},
-			},
-			summaryCompleted: true,
-		}),
+	summaryCompleted: true,
+});
+
+const cancelledPostStartReport = (): StatusReport => ({
+	operationRef: "gw-p-cancelled-post-start",
+	status: {
+		status: "failed",
+		terminalAt: Date.now(),
+		error: { code: "cancelled", message: "Agent run was cancelled" },
+		outcome: {
+			kind: "failed",
+			reason: "cancelled",
+			code: "cancelled",
+			providerCode: "aborted",
+			phase: "post_start",
+			category: "agent_runtime",
+			provenance: "agent_failed",
+		},
 	},
-]) {
-	test(`${scenario.name} terminal failure rolls the monitor session once and preserves the terminal code`, async () => {
-		const info = spyOn(console, "info").mockImplementation(() => {});
-		try {
-			const { db, monitor, propagator, sessionPort, sessionOriginKey } = await harness({
-				bind: (_originKey, epoch) => `s${epoch + 1}`,
-				overlap: "queue",
-			});
-			const originalRequest = sessionPort.request.bind(sessionPort);
-			const requests: string[] = [];
-			sessionPort.request = async (input) => {
-				requests.push(input.sessionId);
-				if (input.sessionId === "s1") throw new SessionTerminalError(scenario.report());
-				return await originalRequest(input);
-			};
-			const first = await propagator.submitAwaitable(monitor.monitorId, "test.tick", { tick: 0 });
-			expect(db.monitors.failure(first)?.code).toBe("authoring_turn_failed");
-			expect(db.monitors.failure(first)?.detail).toContain(
-				scenario.name === "managed_append_identity_mismatch" ? "managed_append_identity_mismatch" : "cancelled",
-			);
-			expect(propagator.sessionSafetyState(sessionOriginKey).pendingRoll).toBe("session_terminal_rebindable");
-			expect(db.core.metaGet(`monitor_authoring_turn:${first}`)).toBeUndefined();
+	summaryCompleted: true,
+});
 
-			const second = await propagator.submitAwaitable(monitor.monitorId, "test.tick", { tick: 1 });
-			expect(db.bindings.getSessionRecord(sessionOriginKey)?.epoch).toBe(1);
-			expect(db.monitors.authoredOutput(second)).toBe("recovered");
-			expect(requests).toEqual(["s1", "s2"]);
-			const rolled = info.mock.calls
-				.map((call) => String(call[0]))
-				.find((line) => line.includes("reason=session_terminal_rebindable"));
-			expect(rolled).toContain("epoch=0 -> 1");
+test("managed_append_identity_mismatch terminal failure rolls the monitor session once and preserves the terminal code", async () => {
+	const info = spyOn(console, "info").mockImplementation(() => {});
+	try {
+		const { db, monitor, propagator, sessionPort, sessionOriginKey } = await harness({
+			bind: (_originKey, epoch) => `s${epoch + 1}`,
+			overlap: "queue",
+		});
+		const originalRequest = sessionPort.request.bind(sessionPort);
+		const requests: string[] = [];
+		sessionPort.request = async (input) => {
+			requests.push(input.sessionId);
+			if (input.sessionId === "s1") throw new SessionTerminalError(managedAppendMismatchReport());
+			return await originalRequest(input);
+		};
+		const first = await propagator.submitAwaitable(monitor.monitorId, "test.tick", { tick: 0 });
+		expect(db.monitors.failure(first)?.code).toBe("authoring_turn_failed");
+		expect(db.monitors.failure(first)?.detail).toContain("managed_append_identity_mismatch");
+		expect(propagator.sessionSafetyState(sessionOriginKey).pendingRoll).toBe("session_terminal_rebindable");
+		expect(db.core.metaGet(`monitor_authoring_turn:${first}`)).toBeUndefined();
 
-			// The failed event recovers on the fresh session instead of staying held
-			// on the poisoned one as authoring_result_unreadable/output_pending.
-			await propagator.reconcile();
-			expect(db.monitors.authoredOutput(first)).toBe("recovered");
-			expect(stageOf(db, first)).not.toBe("failed_no_retry");
-		} finally {
-			info.mockRestore();
-		}
-	});
-}
+		const second = await propagator.submitAwaitable(monitor.monitorId, "test.tick", { tick: 1 });
+		expect(db.bindings.getSessionRecord(sessionOriginKey)?.epoch).toBe(1);
+		expect(db.monitors.authoredOutput(second)).toBe("recovered");
+		expect(requests).toEqual(["s1", "s2"]);
+		const rolled = info.mock.calls
+			.map((call) => String(call[0]))
+			.find((line) => line.includes("reason=session_terminal_rebindable"));
+		expect(rolled).toContain("epoch=0 -> 1");
+
+		// The failed event recovers on the fresh session instead of staying held
+		// on the poisoned one as authoring_result_unreadable/output_pending.
+		await propagator.reconcile();
+		expect(db.monitors.authoredOutput(first)).toBe("recovered");
+		expect(stageOf(db, first)).not.toBe("failed_no_retry");
+	} finally {
+		info.mockRestore();
+	}
+});
+
+test("a cancelled post-start terminal outcome never rolls or forgets the authoring pointer", async () => {
+	const { db, monitor, propagator, sessionPort, sessionOriginKey } = await harness({ overlap: "queue" });
+	sessionPort.request = async () => {
+		throw new SessionTerminalError(cancelledPostStartReport());
+	};
+	const eventId = await propagator.submitAwaitable(monitor.monitorId, "test.tick", {});
+	expect(db.monitors.failure(eventId)?.code).toBe("authoring_turn_failed");
+	expect(propagator.sessionSafetyState(sessionOriginKey).pendingRoll).toBeUndefined();
+	expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBeDefined();
+	expect(db.bindings.getSessionRecord(sessionOriginKey)?.epoch ?? 0).toBe(0);
+});
+
+test("a provider-supplied rebindable code never arms a session roll", async () => {
+	const { db, monitor, propagator, sessionPort, sessionOriginKey } = await harness({ overlap: "queue" });
+	const report: StatusReport = {
+		operationRef: "gw-p-provider-code",
+		status: {
+			status: "failed",
+			terminalAt: Date.now(),
+			error: { code: "agent_error", message: "provider rejected the turn" },
+			outcome: {
+				kind: "failed",
+				code: "agent_error",
+				providerCode: "managed_append_identity_mismatch",
+				phase: "post_start",
+				category: "provider_transport",
+				provenance: "agent_failed",
+			},
+		},
+		summaryCompleted: true,
+	};
+	sessionPort.request = async () => {
+		throw new SessionTerminalError(report);
+	};
+	const eventId = await propagator.submitAwaitable(monitor.monitorId, "test.tick", {});
+	expect(db.monitors.failure(eventId)?.code).toBe("authoring_turn_failed");
+	expect(propagator.sessionSafetyState(sessionOriginKey).pendingRoll).toBeUndefined();
+	expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBeDefined();
+	expect(db.bindings.getSessionRecord(sessionOriginKey)?.epoch ?? 0).toBe(0);
+});
+
+test("an unaccounted terminal rebind failure rolls but preserves its authoring pointer", async () => {
+	const info = spyOn(console, "info").mockImplementation(() => {});
+	try {
+		const { db, monitor, propagator, sessionPort, sessionOriginKey } = await harness({
+			bind: (_originKey, epoch) => `s${epoch + 1}`,
+			overlap: "queue",
+		});
+		const originalRequest = sessionPort.request.bind(sessionPort);
+		sessionPort.request = async (input) => {
+			if (input.sessionId === "s1") throw new SessionTerminalError(managedAppendMismatchReport("missing"));
+			return await originalRequest(input);
+		};
+		const first = await propagator.submitAwaitable(monitor.monitorId, "test.tick", { tick: 0 });
+		expect(propagator.sessionSafetyState(sessionOriginKey).pendingRoll).toBe("session_terminal_rebindable");
+		const pointer = db.core.metaGet(`monitor_authoring_turn:${first}`);
+		expect(pointer).toBeDefined();
+
+		// The roll replaces the condemned session, but the missing receipt keeps the
+		// old operation identity until its effects are accounted for.
+		await propagator.submitAwaitable(monitor.monitorId, "test.tick", { tick: 1 });
+		expect(db.bindings.getSessionRecord(sessionOriginKey)?.epoch).toBe(1);
+		expect(db.core.metaGet(`monitor_authoring_turn:${first}`)).toBe(pointer);
+	} finally {
+		info.mockRestore();
+	}
+});
+
+test("terminal-rebind recovery reason survives restart and resolves only proven old-session pointers", async () => {
+	const info = spyOn(console, "info").mockImplementation(() => {});
+	try {
+		const { db, monitor, registry, propagator, sessionPort, sessionOriginKey } = await harness({
+			bind: (_originKey, epoch) => `s${epoch + 1}`,
+			overlap: "queue",
+		});
+		const held = seedEvent(db, monitor.monitorId, "admitted");
+		const oldOpRef = "gw-old-unaccounted";
+		const pointer = JSON.stringify({ sessionId: "s1", opRef: oldOpRef, eventIds: [held] });
+		db.core.metaSet(`monitor_authoring_turn:${held}`, pointer);
+		const originalRequest = sessionPort.request.bind(sessionPort);
+		sessionPort.request = async (input) => {
+			if (input.sessionId === "s1") throw new SessionTerminalError(managedAppendMismatchReport());
+			return await originalRequest(input);
+		};
+		await propagator.submitAwaitable(monitor.monitorId, "test.tick", { tick: 0 });
+		await propagator.submitAwaitable(monitor.monitorId, "test.tick", { tick: 1 });
+		expect(db.bindings.getSessionRecord(sessionOriginKey)?.epoch).toBe(1);
+		// The successful fresh-epoch turn consumes the roll handoff digest, while
+		// the terminal-rebind decision must outlive it until old pointers resolve.
+		expect(db.core.metaGet(`monitor_roll_handoff:${sessionOriginKey}`)).toBeUndefined();
+		expect(db.core.metaGet(`monitor_authoring_turn:${held}`)).toBe(pointer);
+
+		const defaultStatus = sessionPort.status.bind(sessionPort);
+		let oldReceipt: "missing" | "present" = "missing";
+		sessionPort.status = async (input) =>
+			input.opRef === oldOpRef
+				? {
+						operationRef: oldOpRef,
+						status: {
+							status: "failed",
+							receiptState: oldReceipt,
+							error: { code: "agent_error" },
+						},
+						summaryCompleted: true,
+					}
+				: await defaultStatus(input);
+
+		const restarted = new MonitorPropagator({
+			database: db,
+			registry,
+			sessionPort,
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(db),
+			emit: () => {},
+		});
+		propagators.push(restarted);
+		expect(restarted.sessionSafetyState(sessionOriginKey).lastRoll).toBe("session_terminal_rebindable");
+		await restarted.reconcile();
+		// Unaccounted terminal status: the old pointer survives the restart and
+		// still holds instead of replaying a turn whose effects may have landed.
+		expect(db.core.metaGet(`monitor_authoring_turn:${held}`)).toBe(pointer);
+		expect(stageOf(db, held)).toBe("failed");
+
+		oldReceipt = "present";
+		expect(restarted.retry(held).done).toBe(true);
+		for (let attempt = 0; attempt < 200 && db.core.metaGet(`monitor_authoring_turn:${held}`) !== undefined; attempt++)
+			await Bun.sleep(5);
+		expect(db.core.metaGet(`monitor_authoring_turn:${held}`)).toBeUndefined();
+		expect(stageOf(db, held)).not.toBe("failed_no_retry");
+	} finally {
+		info.mockRestore();
+	}
+});
 
 test("only consecutive prior-run-busy terminal failures enter the recovery streak", async () => {
 	const { db, monitor, propagator, sessionPort, sessionOriginKey } = await harness({ overlap: "queue" });

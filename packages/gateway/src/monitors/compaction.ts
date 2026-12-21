@@ -319,10 +319,10 @@ export type SessionRollReason =
 	// prompt identically, so it earns the same one-shot roll as an unavailable
 	// host. See `isWedgedSubmissionError` in propagate.ts.
 	| "session_submission_wedged"
-	// A turn failed with a terminal error that poisons the bound session for
-	// monitor authoring: `managed_append_identity_mismatch`, or a terminal
-	// cancelled/aborted post-start turn that leaves the session unusable.
-	// Rolling replaces the session instead of retrying it forever (issue #1026).
+	// A turn failed with a trusted runtime-owned terminal diagnostic that
+	// condemns the bound session for monitor authoring
+	// (`managed_append_identity_mismatch`). Rolling replaces the session instead
+	// of retrying forever (issue #1026). Cancellation and provider codes never roll.
 	| "session_terminal_rebindable";
 
 const ROLL_REASON_BY_STATUS: Partial<Record<NativeCompactionStatus, SessionRollReason>> = {

@@ -676,9 +676,6 @@ const RETIRED_SESSION_CREATE_RECONCILIATION_LIMIT = 32;
 function createRotationMetaKey(originKey: string): string {
 	return `create_rotation:${originKey}`;
 }
-function pendingCreateReconcileFailureKey(operationRef: string): string {
-	return `pending_create_reconcile_failed:${operationRef}`;
-}
 /**
  * Once an origin's rotation budget is spent, session.create stays held for this
  * long before one probe create may go out again. Each probe that fails the same
@@ -897,31 +894,8 @@ export class BrokerSessionPort implements SessionPort {
 					if (
 						unknownModelCreateError(error) !== undefined ||
 						poisonedCreateKeyCode(error, pendingCreate.operationRef) !== undefined
-					) {
+					)
 						this.#releaseOperation(pendingCreate);
-						this.#database.core.metaDelete(pendingCreateReconcileFailureKey(pendingCreate.operationRef));
-					} else if (sdkErrorCode(error) === "operation_failed") {
-						// A retired create replayed with a public `operation_failed` envelope
-						// that names no poisoned key. Keep one ambiguous replay intact, but
-						// terminalize a stale (or repeatedly failing) retired scope instead
-						// of replaying and logging it forever on every bind (#1026).
-						const markerKey = pendingCreateReconcileFailureKey(pendingCreate.operationRef);
-						const createdAt = this.#database.bindings.pendingSessionCreateCreatedAt(
-							this.#authority,
-							pendingCreate.scope,
-						);
-						const stale = createdAt !== undefined && this.#now() - createdAt >= BROKER_OPERATION_RETENTION_MS;
-						const repeated = this.#database.core.metaGet(markerKey) === pendingCreate.operationRef;
-						if (stale || repeated) {
-							this.#releaseOperation(pendingCreate);
-							this.#database.core.metaDelete(markerKey);
-							console.error(
-								`pending session.create reconciliation terminalized origin=${originKey} epoch=${retiredEpoch} code=operation_failed reason=${stale ? "stale" : "repeated_failure"}`,
-							);
-							continue;
-						}
-						this.#database.core.metaSet(markerKey, pendingCreate.operationRef);
-					}
 					throw error;
 				}
 				if (typeof created.sessionId !== "string" || created.sessionId.length === 0)
@@ -937,7 +911,6 @@ export class BrokerSessionPort implements SessionPort {
 					}
 				}
 				this.#releaseOperation(pendingCreate);
-				this.#database.core.metaDelete(pendingCreateReconcileFailureKey(pendingCreate.operationRef));
 			} catch (error) {
 				console.error(
 					`pending session.create reconciliation failed origin=${originKey} epoch=${retiredEpoch} detail=${sanitizeDiagnostic(error instanceof Error ? error.message : String(error))}`,

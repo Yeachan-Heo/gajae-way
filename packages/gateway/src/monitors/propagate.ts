@@ -651,6 +651,7 @@ export class MonitorPropagator {
 			this.#database.core.metaSet(`monitor_retired_session:${key}:${current.sessionId}`, JSON.stringify(retired));
 			this.#database.core.metaDelete(monitorContextBudgetArmKey(key));
 			this.#database.core.metaDelete(monitorRollHandoffKey(key));
+			this.#database.core.metaDelete(monitorTerminalRebindRecoveryKey(key));
 			this.#database.bindings.rotateEpoch(tx, key, JSON.stringify(origin));
 		});
 		this.#appliedModels.delete(current.sessionId);
@@ -2322,36 +2323,31 @@ export class MonitorPropagator {
 										opRef: prior.opRef,
 									});
 									const state = report.status?.status;
-									const lastRoll = this.#safetyState(sessionOriginKey).lastRoll;
-									const terminalRebindRoll = lastRoll === "session_terminal_rebindable";
+									// A roll never makes an unaccounted terminal outcome safe to replay.
+									// Only an accounted failure or exact durable no-send evidence permits
+									// retrying the event on the fresh session (#827/#918/#1026).
 									const resolvedFailure =
 										isResolvedFailure(report.status) ||
-										(state === "failed" && prior.eventIds.includes(row.event_id) && this.#batchNeverSent(prior)) ||
-										(terminalRebindRoll && state === "failed");
+										(state === "failed" && prior.eventIds.includes(row.event_id) && this.#batchNeverSent(prior));
 									heldUnresolvedStatus =
 										state === "terminal_ok"
-											? !completedAuthoringTurn(report.status) && !terminalRebindRoll
+											? !completedAuthoringTurn(report.status)
 											: state === "failed" && !resolvedFailure;
 									if (state === "accepted" || state === "in_flight") {
 										// Old turn still running: hold this dispatch, keep the pointer.
 										throw new AuthoringResultUnavailableError("output_pending");
 									}
 									if (state === "terminal_ok") {
-										if (terminalRebindRoll && !completedAuthoringTurn(report.status)) {
-											// The rolled session ended without a result; retrying the same
-											// poisoned session would only hold output_pending forever (#1026).
-											eventIdsToForget.push(row.event_id);
-										} else {
-											// Old turn finished: would harvest, but session context differs.
-											// For safety, hold instead of attempting cross-session harvest.
-											throw new AuthoringResultUnavailableError("output_pending");
-										}
+										// Old turn finished: would harvest, but session context differs.
+										// For safety, hold instead of attempting cross-session harvest.
+										throw new AuthoringResultUnavailableError("output_pending");
 									} else if (resolvedFailure) {
 										// A proven failure or an ended attempt permits a fresh prompt.
 										eventIdsToForget.push(row.event_id);
 									} else if (state === "unknown" || typeof state === "undefined") {
 										// Unknown status: hold pointer for operator judgement (#742).
-										// Exception: explicit failure rolls invalidate old session context and allow fresh authoring.
+										// Exception: pre-send explicit failure rolls invalidate old session context and allow fresh authoring.
+										const lastRoll = this.#safetyState(sessionOriginKey).lastRoll;
 										if (isExplicitFailureRoll(lastRoll)) {
 											// Explicit failure roll: old context is invalid, forget the pointer
 											eventIdsToForget.push(row.event_id);
@@ -2466,7 +2462,7 @@ export class MonitorPropagator {
 								JSON.stringify(sessionOrigin),
 							);
 							const handoffKey = monitorRollHandoffKey(sessionOriginKey);
-							const handoffEpoch = parseRollHandoffEpoch(this.#database.core.metaGet(handoffKey));
+							const handoffEpoch = parseRollHandoff(this.#database.core.metaGet(handoffKey))?.epoch;
 							if (
 								response.trim() &&
 								this.#database.bindings.getSessionRecord(sessionOriginKey)?.epoch === answeredEpoch &&
@@ -2869,6 +2865,23 @@ export class MonitorPropagator {
 					const terminalSessionCurrent =
 						boundSessionEpoch !== undefined &&
 						boundSessionEpoch === (this.#database.bindings.getSessionRecord(sessionOriginKey)?.epoch ?? 0);
+					const terminalReport = error instanceof SessionTerminalError ? error.status.status : undefined;
+					const terminalAccountedFailure = terminalReport !== undefined && isResolvedFailure(terminalReport);
+					const terminalForget = new Map<string, string>();
+					if (terminalRebind && terminalSessionCurrent && boundSessionId && opRef) {
+						for (const row of leased) {
+							if (recovered.has(row.event_id)) continue;
+							const savedRaw = this.#database.core.metaGet(authoringTurnKey(row.event_id));
+							const saved = savedRaw === undefined ? undefined : parseAuthoringTurnPointer(savedRaw);
+							if (savedRaw === undefined || saved?.sessionId !== boundSessionId || saved.opRef !== opRef) continue;
+							// The roll replaces a condemned session, but only proof that this
+							// operation ended accounted (or was never sent) makes its identity
+							// safe to forget. Cancellation and unaccounted terminal outcomes
+							// may already have produced external effects (#827/#918/#1026).
+							if (terminalAccountedFailure || this.#promptBusyRefused(saved) || this.#batchNeverSent(saved))
+								terminalForget.set(row.event_id, savedRaw);
+						}
+					}
 					let transitionedFailure = false;
 					this.#database.transaction((tx) => {
 						for (const row of leased) {
@@ -2906,14 +2919,8 @@ export class MonitorPropagator {
 							if (failed) {
 								transitionedFailure = true;
 								this.#emitStage(row, "failed");
-								// A terminal error that poisons the bound session must not leave a
-								// pointer whose retries only hold `output_pending` on the same session.
-								if (terminalRebind && terminalSessionCurrent && boundSessionId && opRef) {
-									const savedRaw = this.#database.core.metaGet(authoringTurnKey(row.event_id));
-									const saved = savedRaw === undefined ? undefined : parseAuthoringTurnPointer(savedRaw);
-									if (savedRaw !== undefined && saved?.sessionId === boundSessionId && saved.opRef === opRef)
-										this.#forgetAuthoringTurn(tx, [row.event_id], savedRaw);
-								}
+								const savedRaw = terminalForget.get(row.event_id);
+								if (savedRaw !== undefined) this.#forgetAuthoringTurn(tx, [row.event_id], savedRaw);
 							}
 						}
 					});
@@ -3220,6 +3227,10 @@ export class MonitorPropagator {
 		const currentBinding = this.#database.bindings.getSessionRecord(sessionOriginKey);
 		const currentEpoch = currentBinding?.epoch ?? 0;
 		const persistedCount = this.#loadBindTimeoutCounter(sessionOriginKey, currentEpoch);
+		const handoff = parseRollHandoff(this.#database.core.metaGet(monitorRollHandoffKey(sessionOriginKey)));
+		const restoredRoll =
+			(handoff && handoff.epoch <= currentEpoch ? handoff.reason : undefined) ??
+			this.#terminalRebindRecoveryReason(sessionOriginKey);
 		const fresh: MonitorSessionSafetyState = {
 			turns: 0,
 			contextFailures: 0,
@@ -3236,7 +3247,7 @@ export class MonitorPropagator {
 			nativeCompaction: undefined,
 			lastContextTokens: undefined,
 			pendingRoll: undefined,
-			lastRoll: undefined,
+			lastRoll: restoredRoll,
 			bindTimeoutFailures: persistedCount, // Restore from durable storage
 			bindTimeoutEpoch: currentEpoch,
 			escalatedForCurrentStreak: false,
@@ -3245,6 +3256,28 @@ export class MonitorPropagator {
 		// Note: escalatedForCurrentStreak is checked from durable storage in #trackConsecutiveFailedEvent,
 		// so in-memory state is just for tracking within a single boot cycle.
 		return fresh;
+	}
+
+	/** Restore the terminal-rebind decision until every retired-session pointer resolves. */
+	#terminalRebindRecoveryReason(sessionOriginKey: string): "session_terminal_rebindable" | undefined {
+		const key = monitorTerminalRebindRecoveryKey(sessionOriginKey);
+		const raw = this.#database.core.metaGet(key);
+		if (raw === undefined) return undefined;
+		const marker = parseTerminalRebindRecovery(raw);
+		if (!marker || !this.#hasAuthoringTurnPointerForSession(marker.retiredSessionId)) {
+			this.#database.core.metaDelete(key);
+			return undefined;
+		}
+		return marker.reason;
+	}
+
+	#hasAuthoringTurnPointerForSession(sessionId: string): boolean {
+		for (const key of this.#database.core.metaKeysInRange("monitor_authoring_turn:", "monitor_authoring_turn;")) {
+			const raw = this.#database.core.metaGet(key);
+			const turn = raw === undefined ? undefined : parseAuthoringTurnPointer(raw);
+			if (turn?.sessionId === sessionId) return true;
+		}
+		return false;
 	}
 
 	/** Query the SessionPort-owned create journal for the exact origin and epoch. */
@@ -3641,9 +3674,9 @@ export class MonitorPropagator {
 		}
 		const terminalRebind = terminalRebindCause(error);
 		if (terminalRebind) {
-			// A terminal failure that condemns the bound session (`managed_append_identity_mismatch`,
-			// or a cancelled/aborted post-start turn that leaves it unusable) cannot recover
-			// by retrying the same key/session. Arm one roll at the next dispatch boundary.
+			// A trusted runtime-owned terminal diagnosis that condemns the bound
+			// session (`managed_append_identity_mismatch`) cannot recover by
+			// retrying the same key/session. Arm one roll at the next dispatch boundary.
 			state.busyFailures = 0;
 			if (currentEpoch && (!state.pendingRoll || state.pendingRoll === "context_budget")) {
 				state.pendingRoll = "session_terminal_rebindable";
@@ -3964,6 +3997,7 @@ export class MonitorPropagator {
 			this.#database.transaction(() => {
 				this.#database.core.metaDelete(armKey);
 				this.#database.core.metaDelete(handoffKey);
+				this.#database.core.metaDelete(monitorTerminalRebindRecoveryKey(sessionOriginKey));
 			});
 			return undefined;
 		}
@@ -3992,7 +4026,7 @@ export class MonitorPropagator {
 		if (!reason) {
 			const handoff = this.#database.core.metaGet(handoffKey);
 			if (handoff === undefined) return undefined;
-			const epoch = parseRollHandoffEpoch(handoff);
+			const epoch = parseRollHandoff(handoff)?.epoch;
 			const liveEpoch = this.#database.bindings.getSessionRecord(sessionOriginKey)?.epoch ?? 0;
 			if (epoch === undefined || epoch > liveEpoch) {
 				this.#database.transaction(() => this.#database.core.metaDelete(handoffKey));
@@ -4081,6 +4115,7 @@ export class MonitorPropagator {
 		state.stalledSessionId = undefined;
 		let rolledToEpoch = boundEpoch;
 		this.#database.transaction((tx) => {
+			const retiredBeforeRoll = this.#database.bindings.getSessionRecord(sessionOriginKey);
 			if (reason === "context_budget") {
 				const retired = this.#database.bindings.getSessionRecord(sessionOriginKey);
 				if (retired?.sessionId) {
@@ -4100,6 +4135,18 @@ export class MonitorPropagator {
 			const epoch = this.#database.bindings.rotateEpoch(tx, sessionOriginKey, originRefJson);
 			rolledToEpoch = epoch;
 			this.#database.core.metaSet(handoffKey, JSON.stringify({ epoch, reason }));
+			const retiredSessionId =
+				retiredBeforeRoll?.sessionId ?? (reason === "session_terminal_rebindable" ? stalledSessionId : undefined);
+			if (reason === "session_terminal_rebindable" && retiredSessionId)
+				this.#database.core.metaSet(
+					monitorTerminalRebindRecoveryKey(sessionOriginKey),
+					JSON.stringify({
+						retiredSessionId,
+						retiredEpoch: retiredBeforeRoll?.epoch ?? boundEpoch,
+						epoch,
+						reason,
+					}),
+				);
 			this.#database.core.metaDelete(armKey);
 		});
 		// A stalled session is still holding its wedged turn; nothing will prompt
@@ -4667,38 +4714,31 @@ function isWedgedSubmissionError(error: unknown): boolean {
 	return ![status.error?.code, outcome.code, outcome.providerCode].includes("aborted");
 }
 
-/** Explicit failure rolls invalidate the old session's saved op context (#742). */
+/** Explicit pre-send failure rolls invalidate the old session's saved op context (#742). */
 function isExplicitFailureRoll(reason: SessionRollReason | undefined): boolean {
 	return (
 		reason === "session_submission_wedged" ||
 		reason === "session_busy_stalled" ||
 		reason === "session_prior_run_busy_stalled" ||
-		reason === "session_host_unavailable" ||
-		reason === "session_terminal_rebindable"
+		reason === "session_host_unavailable"
 	);
 }
 
 /**
  * Terminal turn errors whose remedy is a fresh session key rather than retrying
- * the bound session (issue #1026, regression of #13). `managed_append_identity_mismatch`
- * (and any other rebindable structured code) means the session identity is
- * condemned; a cancelled/aborted post-start turn is the shape the runtime
- * surfaced when the poisoned session refused further managed appends.
+ * the bound session (issue #1026, regression of #13). Only trusted runtime-owned
+ * session diagnostics count: `managed_append_identity_mismatch` (and other
+ * rebindable runtime codes) means the session identity is condemned. A
+ * provider-supplied code is not a session-health diagnosis, and a generic
+ * post-start cancellation is a normal terminal outcome that proves nothing about
+ * session poisoning, so neither can arm a roll.
  */
 function terminalRebindCause(error: unknown): string | undefined {
 	if (!(error instanceof SessionTerminalError)) return undefined;
 	const status = error.status.status;
-	for (const code of [status.error?.code, status.outcome?.code, status.outcome?.providerCode])
-		if (isRebindableCode(code)) return code;
 	if (status.status !== "failed" && status.status !== "terminal_ok") return undefined;
-	const outcome = status.outcome;
-	if (outcome?.phase !== "post_start") return undefined;
-	const cancelled =
-		status.error?.code === "cancelled" ||
-		outcome.reason === "cancelled" ||
-		outcome.code === "cancelled" ||
-		outcome.providerCode === "aborted";
-	return cancelled ? "cancelled_post_start" : undefined;
+	for (const code of [status.error?.code, status.outcome?.code]) if (isRebindableCode(code)) return code;
+	return undefined;
 }
 
 /** Only positive evidence that the prompt was not sent can justify rolling a session. */
@@ -4778,6 +4818,10 @@ function monitorRollHandoffKey(sessionOriginKey: string): string {
 	return `monitor_roll_handoff:${sessionOriginKey}`;
 }
 
+function monitorTerminalRebindRecoveryKey(sessionOriginKey: string): string {
+	return `monitor_terminal_rebind_recovery:${sessionOriginKey}`;
+}
+
 function monitorContextBudgetArmKey(sessionOriginKey: string): string {
 	return `monitor_context_budget_arm:${sessionOriginKey}`;
 }
@@ -4843,13 +4887,58 @@ function parseContextBudgetArm(raw: string): { epoch: number; tokens: number } |
 	}
 }
 
-function parseRollHandoffEpoch(raw: string | undefined): number | undefined {
+function parseRollHandoff(
+	raw: string | undefined,
+): { readonly epoch: number; readonly reason?: SessionRollReason } | undefined {
 	if (raw === undefined) return undefined;
 	try {
 		const value: unknown = JSON.parse(raw);
 		if (!value || typeof value !== "object") return undefined;
-		const epoch = (value as Record<string, unknown>).epoch;
-		return typeof epoch === "number" && Number.isInteger(epoch) && epoch >= 0 ? epoch : undefined;
+		const record = value as Record<string, unknown>;
+		const epoch = record.epoch;
+		if (typeof epoch !== "number" || !Number.isInteger(epoch) || epoch < 0) return undefined;
+		const reason =
+			typeof record.reason === "string" && SESSION_ROLL_REASONS.has(record.reason)
+				? (record.reason as SessionRollReason)
+				: undefined;
+		return { epoch, ...(reason === undefined ? {} : { reason }) };
+	} catch {
+		return undefined;
+	}
+}
+
+const SESSION_ROLL_REASONS: ReadonlySet<string> = new Set<SessionRollReason>([
+	"context_budget",
+	"context_failures_native_compaction_unavailable",
+	"context_failures_native_compaction_failed",
+	"context_failures_native_compaction_skipped",
+	"protocol_failures_off_contract",
+	"session_busy_stalled",
+	"session_prior_run_busy_stalled",
+	"session_host_unavailable",
+	"session_submission_wedged",
+	"session_terminal_rebindable",
+]);
+
+function parseTerminalRebindRecovery(
+	raw: string,
+):
+	| { readonly retiredSessionId: string; readonly epoch: number; readonly reason: "session_terminal_rebindable" }
+	| undefined {
+	try {
+		const value: unknown = JSON.parse(raw);
+		if (!value || typeof value !== "object") return undefined;
+		const record = value as Record<string, unknown>;
+		if (
+			record.reason !== "session_terminal_rebindable" ||
+			typeof record.retiredSessionId !== "string" ||
+			!record.retiredSessionId ||
+			typeof record.epoch !== "number" ||
+			!Number.isInteger(record.epoch) ||
+			record.epoch < 0
+		)
+			return undefined;
+		return { retiredSessionId: record.retiredSessionId, epoch: record.epoch, reason: "session_terminal_rebindable" };
 	} catch {
 		return undefined;
 	}

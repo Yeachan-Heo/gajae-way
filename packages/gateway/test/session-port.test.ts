@@ -449,7 +449,7 @@ for (const scenario of [
 	});
 }
 
-test("pending session.create reconciliation clears a repeatedly failing stale retired scope", async () => {
+test("repeated ambiguous session.create failures retain the pending intent and legacy fence", async () => {
 	const originKey = "discord/dm/retired-reconciliation-repeated-failure";
 	const scope = JSON.stringify([originKey, 0]);
 	const operationRef = "gw-retired-reconciliation-failing";
@@ -472,6 +472,7 @@ test("pending session.create reconciliation clears a repeatedly failing stale re
 								retryability: "unknown",
 								references: [],
 							},
+							diagnostics: [{ code: "lifecycle_legacy_history_ambiguous" }],
 						}),
 						stderr: "",
 					};
@@ -507,14 +508,13 @@ test("pending session.create reconciliation clears a repeatedly failing stale re
 		for (let attempt = 0; attempt < 100 && creates.filter((key) => key === operationRef).length < 1; attempt++)
 			await Bun.sleep(10);
 		await Bun.sleep(10);
-		// One ambiguous replay is preserved for intent safety.
 		expect(database.bindings.brokerOperation(authority, "session.create", scope)).toMatchObject({
 			operationRef,
 			state: "pending",
 		});
 
-		// A post-restart sweep replays the same stale scope and terminalizes it
-		// instead of failing silently forever.
+		// A repeated replay after restart still cannot prove the create was not
+		// applied, so the only durable intent and the legacy fence stay intact.
 		const restarted = new BrokerSessionPort({
 			database,
 			authority,
@@ -526,21 +526,17 @@ test("pending session.create reconciliation clears a repeatedly failing stale re
 			sessionId: "fresh-reconciliation-session",
 			epoch: 1,
 		});
-		for (
-			let attempt = 0;
-			attempt < 100 && database.bindings.brokerOperation(authority, "session.create", scope);
-			attempt++
-		)
+		for (let attempt = 0; attempt < 100 && creates.filter((key) => key === operationRef).length < 2; attempt++)
 			await Bun.sleep(10);
-		expect(database.bindings.brokerOperation(authority, "session.create", scope)).toBeUndefined();
+		await Bun.sleep(10);
+		expect(database.bindings.brokerOperation(authority, "session.create", scope)).toMatchObject({
+			operationRef,
+			state: "pending",
+		});
 		expect(creates.filter((key) => key === operationRef)).toHaveLength(2);
 		expect(
-			errors.mock.calls.some(
-				(call) =>
-					String(call[0]).includes("pending session.create reconciliation terminalized") &&
-					String(call[0]).includes("code=operation_failed"),
-			),
-		).toBe(true);
+			errors.mock.calls.some((call) => String(call[0]).includes("pending session.create reconciliation terminalized")),
+		).toBe(false);
 	} finally {
 		errors.mockRestore();
 	}
