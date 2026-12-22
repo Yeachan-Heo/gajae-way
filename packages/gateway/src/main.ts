@@ -13,6 +13,7 @@ import { installLivenessWatchdog, installStartupWatchdog } from "./liveness-watc
 import { assertNoRestoreJournal } from "./offline";
 import { runCensus } from "./ops/census";
 import { runCutover } from "./ops/cutover";
+import { runMigrate } from "./ops/migrate";
 import { runRestore } from "./ops/restore";
 import { sanitizeDiagnostic } from "./orchestrator/rebind";
 import { gatewayPendingExitMarkerPath, recordGatewayStop } from "./restart-history";
@@ -89,6 +90,22 @@ if (command === "config" && args[0] === "check") {
 		try {
 			await runCensus(await loadConfig());
 			process.exitCode = 0;
+		} catch (error) {
+			console.error(
+				error instanceof LeaseHeldError
+					? error.message
+					: sanitizeDiagnostic(error instanceof Error ? error.message : String(error)),
+			);
+			process.exitCode = 1;
+		}
+	}
+} else if (command === "migrate") {
+	if (args.length !== 0) {
+		console.error("usage: gajaeway-gateway migrate");
+		process.exitCode = 2;
+	} else {
+		try {
+			process.exitCode = await runMigrate(await loadConfig());
 		} catch (error) {
 			console.error(
 				error instanceof LeaseHeldError
@@ -227,7 +244,7 @@ if (command === "config" && args[0] === "check") {
 	}
 } else {
 	console.error(
-		"usage: gajaeway-gateway daemon [--stdio] | broker | broker-agent ... | cutover --agent-dir <dir> | census | restore <backup> [--abort] | config check [path] | redact < text",
+		"usage: gajaeway-gateway daemon [--stdio] | broker | broker-agent ... | cutover --agent-dir <dir> | census | migrate | restore <backup> [--abort] | config check [path] | redact < text",
 	);
 	process.exitCode = 2;
 }

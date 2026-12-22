@@ -283,6 +283,20 @@ Bearer authentication is unchanged. For keyed HMAC requests the signed bytes are
 
 Receipts persist in the existing SQLite `meta` table in the event admission transaction. There is no schema migration, time-based expiry or automatic pruning, including after event-history retention. Records therefore grow with admitted keys. Explicit audited pruning with a producer retention agreement is a follow-up; deleting keys prematurely would permit duplicate admission. Monitor removal revokes its route and does not transfer receipts to a replacement monitor.
 
+## Model command
+
+A monitor's `model` field can be changed from chat without editing its spec by hand:
+
+```
+/monitor model <name-or-id>                       # show the current model and available choices
+/monitor model <name-or-id> <preset-or-selector>  # set a model override
+/monitor model <name-or-id> default               # clear the override (inherit the gateway default)
+```
+
+Bare `default` clears the override. To select a profile literally named `default`, use `preset:default`; the show reply advertises that escape as `preset:default`.
+
+The command uses the same owner gate as `/model` and the same `MonitorRegistry.update` path as `monitor.update` / `gajaeway monitors update --json`. An ambiguous name is not applied and the reply lists the matching monitor ids.
+
 ## CLI
 
 ### Continuous coverage accounting
@@ -379,9 +393,15 @@ failure references, remaining ranges and recovery claims in `monitor.inspect.cov
 On startup and each reconciliation sweep, a terminal successful event for the
 same monitor and event type subtracts only its explicitly declared range. Partial
 coverage splits the remainder. A successful unrelated poll, elapsed time and
-`[SILENT]` alone do not resolve a gap. A bounded poll without a delivery target
-must persist a nonempty, non-silent note to count as success. Otherwise its
-interval remains an unverified gap eligible for escalation and backfill.
+`[SILENT]` alone do not resolve a gap. A routine `[SILENT]` or blank success is
+not a failure and creates no gap; a bounded poll without a delivery target must
+persist a nonempty, non-silent note to count as coverage evidence. Reconciling
+a terminal silent or blank `authored_no_delivery` result waives its own pending
+interval as routine success without evidence: it removes that entry from
+pending (including entries persisted before upgrade), so `monitor.inspect`
+shows no obligation for it and `monitor.remove` is not blocked by it. A silent
+or blank result never closes an existing gap, and a gap already materialized
+before upgrade remains an obligation until resolved with evidence.
 No recovery action or external side effect is replayed by coverage accounting.
 
 Previously reconciled successes also count against later gaps of the same type.
@@ -396,14 +416,19 @@ does not erase already admitted obligations; disabled and non-continuous monitor
 do not acquire new obligations. History and claims remain after resolution.
 
 Removal is blocked until pending work succeeds or its gaps are resolved with
-evidence. Disable intake first. For large ledgers pass `coverage.nextOffset`
+evidence, except pending intervals waived by routine silent or blank success as
+described above. Disable intake first. For large ledgers pass `coverage.nextOffset`
 as `coverageOffset` to `monitor.inspect` until absent; concatenate pending and
 claims, and concatenate remaining ranges and claims by gap event ID across pages.
 Pages are live, not snapshots. Schema 46 fences older binaries that cannot track
 admissions, schema 51 fences older binaries that predate native coverage
 checkpoints, schema 54 fences older binaries that cannot honor
-`operator_cancelled` receipts, and schema 57 fences older binaries that do not record
-operator-retry provenance; rollback requires restoring the corresponding pre-upgrade database.
+`operator_cancelled` receipts, schema 57 fences older binaries that do not record
+operator-retry provenance, schema 65 fences older binaries that predate the
+`/monitor` command cutover and reaction classification, schema 66 adds durable
+event-linked first-attempt bind failure observations, and schema 67 repairs
+retry-budget columns on base-stamped schema-65 databases; rollback requires restoring
+the corresponding pre-upgrade database.
 
 The socket RPC `monitor.coverage.resolve` accepts `monitorId`, `claimId`,
 `from`, `to`, and an `evidence` reference. It journals `actor=socket-peer`, rejects

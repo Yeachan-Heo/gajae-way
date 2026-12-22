@@ -141,6 +141,9 @@ test("Slack command extraction ignores quoted code, prose, attachments, and fore
 	expect(extractBotCommand(inbound({ text: "<@UBOT> /model model_with_underscores" }), "UBOT")).toBe(
 		"/model model_with_underscores",
 	);
+	expect(extractBotCommand(inbound({ text: "<@UBOT> /monitor model digest cheap-fast" }), "UBOT")).toBe(
+		"/monitor model digest cheap-fast",
+	);
 });
 
 test("Slack live and recovered top-level mentions and bot commands choose identical origins", async () => {
@@ -1440,9 +1443,98 @@ test("Slack inbound reactions carry action metadata and ignore the bot", async (
 		expect(f.client.requests).toEqual(
 			["add", "remove"].map((action) => ({
 				verb: "engagement.reaction",
-				params: { origin, targetMessageId: "C1:1.000", emoji: "👍", action, engagement },
+				params: {
+					origin,
+					targetMessageId: "C1:1.000",
+					emoji: "👍",
+					action,
+					engagement: { ...engagement, authorIsBot: false, authorName: "Alice" },
+				},
 			})),
 		);
+	} finally {
+		f.socket.stop();
+	}
+});
+
+test("Slack cold-cache bot reactions resolve classification before forwarding", async () => {
+	const f = await fixture(undefined, { autoRecover: false });
+	const calls: string[] = [];
+	f.api.usersInfo = async (id) => {
+		calls.push(id);
+		return { id, name: "otherbot", is_bot: true, profile: { display_name: "otherbot" } };
+	};
+	try {
+		await f.event({
+			type: "reaction_removed",
+			user: "UOTHER",
+			reaction: "+1",
+			item: { type: "message", channel: "C1", ts: "1.000" },
+			event_ts: "2.000",
+		});
+		expect(calls).toEqual(["UOTHER"]);
+		const reactions = f.client.requests.filter((request) => request.verb === "engagement.reaction");
+		expect(reactions).toHaveLength(1);
+		expect(reactions[0]?.params).toMatchObject({
+			action: "remove",
+			engagement: { authorId: "UOTHER", authorIsBot: true },
+		});
+	} finally {
+		f.socket.stop();
+	}
+});
+
+test("Slack uncached human reactions are retained and retried after transient users.info failure", async () => {
+	const f = await fixture(undefined, { autoRecover: false });
+	let calls = 0;
+	f.api.usersInfo = async (id) => {
+		calls++;
+		if (calls === 1) throw new Error("Slack unavailable");
+		return { id, name: "human", profile: { display_name: "Human" } };
+	};
+	try {
+		await f.event({
+			type: "reaction_added",
+			user: "UFAIL",
+			reaction: "+1",
+			item: { type: "message", channel: "C1", ts: "1.000" },
+			event_ts: "2.000",
+		});
+		let reactions = f.client.requests.filter((request) => request.verb === "engagement.reaction");
+		for (let attempt = 0; attempt < 100 && reactions.length === 0; attempt++) {
+			await Bun.sleep(10);
+			reactions = f.client.requests.filter((request) => request.verb === "engagement.reaction");
+		}
+		expect(calls).toBe(2);
+		expect(reactions).toHaveLength(1);
+		expect(reactions[0]?.params).toMatchObject({
+			action: "add",
+			engagement: { authorId: "UFAIL", authorIsBot: false },
+		});
+	} finally {
+		f.socket.stop();
+	}
+});
+
+test("Slack permanently unclassified reactor is logged and not forwarded as human", async () => {
+	const f = await fixture(undefined, { autoRecover: false });
+	f.api.usersInfo = async () => {
+		throw new Error("Slack unavailable");
+	};
+	try {
+		await f.event({
+			type: "reaction_added",
+			user: "UFAIL",
+			reaction: "+1",
+			item: { type: "message", channel: "C1", ts: "1.000" },
+			event_ts: "2.000",
+		});
+		for (let attempt = 0; attempt < 100; attempt++) {
+			if (f.logs.some((line) => line.includes("reactor identity lookup failed"))) break;
+			await Bun.sleep(10);
+		}
+		expect(f.client.requests.filter((request) => request.verb === "engagement.reaction")).toHaveLength(0);
+		expect(f.logs.some((line) => line.includes("reactor identity lookup failed"))).toBe(true);
 	} finally {
 		f.socket.stop();
 	}
@@ -1637,6 +1729,13 @@ test("a failed late file-share confirmation is retained and replayed after an ad
 			verb: "delivery.confirm",
 			params: { deliveryId: "retry-file", platformMessageId: "C1:1700000006.000001" },
 		});
+		// The pending entry is persisted clear after the confirmed request settles,
+		// so wait for that write instead of racing it with a single file read.
+		for (let i = 0; i < 200; i++) {
+			const persistedState = await loadRecoveryCursors(f.recoveryCursorPath);
+			if (persistedState.pendingDeliveryConfirms["retry-file"] === undefined) break;
+			await Bun.sleep(5);
+		}
 		expect((await loadRecoveryCursors(f.recoveryCursorPath)).pendingDeliveryConfirms["retry-file"]).toBeUndefined();
 	} finally {
 		f.socket.stop();
@@ -1723,7 +1822,7 @@ test("Slack adapter stop clears monitor and reconnect timers", async () => {
 	}
 });
 
-for (const command of ["/new", "/reset", "/restart", "/model", "/unknown"])
+for (const command of ["/new", "/reset", "/restart", "/model", "/monitor", "/unknown"])
 	test(`Slack slash ${command} delegates authorization and responds honestly`, async () => {
 		const f = await fixture();
 		try {
@@ -1750,7 +1849,9 @@ for (const command of ["/new", "/reset", "/restart", "/model", "/unknown"])
 										? "🦞 restarting the gateway"
 										: command === "/model"
 											? "🦞 model command accepted"
-											: "🦞 session reset"
+											: command === "/monitor"
+												? "🦞 monitor command accepted"
+												: "🦞 session reset"
 									: "not authorized for session commands here",
 					},
 				]);

@@ -22,7 +22,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 64;
+export const LATEST_SCHEMA_VERSION = 67;
 
 type RetainedLaneReport = NonNullable<LaneJobRecord["retainedReports"]>[number];
 
@@ -306,8 +306,8 @@ function monitorRetryProvenanceBackfillNeeded(host: MigrationHost): boolean {
 }
 
 /**
- * Retry-budget provenance schema; idempotent so databases upgrading
- * through v64 (including schema-62 and schema-63 sources, and partially applied schemas)
+ * Retry-budget provenance schema; idempotent so databases upgrading through v64
+ * (including schema-62 and schema-63 sources, and partially applied schemas)
  * get the same columns and legacy failure attribution as databases that ran v61.
  */
 function ensureMonitorRetryBudgetSchema(host: MigrationHost): void {
@@ -377,6 +377,90 @@ function ensureMonitorRetryBudgetSchema(host: MigrationHost): void {
 				)
 		`);
 	}
+}
+
+/** Detect whether a schema-64/65 database still lacks required retry-budget effects. */
+function monitorRetryBudgetSchemaNeedsRepair(host: MigrationHost): boolean {
+	const tables = new Set(
+		host.database
+			.statement<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'")
+			.all()
+			.map((row) => row.name),
+	);
+	let eventColumns: Set<string> | undefined;
+	if (tables.has("monitor_events")) {
+		eventColumns = new Set(
+			host.database
+				.statement<{ name: string }>("PRAGMA table_info(monitor_events)")
+				.all()
+				.map((row) => row.name),
+		);
+		if (!eventColumns.has("retry_budget_generation")) return true;
+	}
+	let failureColumns: Set<string> | undefined;
+	if (tables.has("monitor_failures")) {
+		failureColumns = new Set(
+			host.database
+				.statement<{ name: string }>("PRAGMA table_info(monitor_failures)")
+				.all()
+				.map((row) => row.name),
+		);
+		if (!failureColumns.has("retry_budget_generation")) return true;
+	}
+	if (
+		tables.has("meta") &&
+		tables.has("monitor_slots") &&
+		tables.has("monitor_events") &&
+		monitorRetryProvenanceBackfillNeeded(host)
+	)
+		return true;
+	if (
+		tables.has("monitor_events") &&
+		tables.has("monitor_failures") &&
+		tables.has("meta") &&
+		eventColumns?.has("retry_budget_generation") &&
+		failureColumns?.has("code")
+	) {
+		const eligible = host.database
+			.statement(
+				`SELECT 1 FROM monitor_failures
+				WHERE retry_budget_generation IS NULL
+					AND code = 'gateway_shutdown'
+					AND EXISTS (
+						SELECT 1 FROM monitor_events e
+						WHERE e.event_id = monitor_failures.event_id
+							AND e.retry_budget_generation = 0
+							AND (
+								NOT EXISTS (
+									SELECT 1 FROM meta m WHERE m.key = 'monitor_operator_retry:' || e.event_id
+								)
+								OR EXISTS (
+									SELECT 1 FROM meta m
+									WHERE m.key = 'monitor_operator_retry:' || e.event_id
+										AND unixepoch(m.value, 'subsec') IS NOT NULL
+										AND unixepoch(monitor_failures.failed_at, 'subsec') IS NOT NULL
+										AND unixepoch(monitor_failures.failed_at, 'subsec') > unixepoch(m.value, 'subsec')
+								)
+							)
+					)
+				LIMIT 1`,
+			)
+			.get();
+		if (eligible) return true;
+	}
+	return false;
+}
+
+/** Durable event-linked first-attempt bind observations; schema 66 applied_at marks coverage start. */
+function ensureMonitorFirstAttemptBindObservations(host: MigrationHost): void {
+	host.database.execute(`
+		CREATE TABLE IF NOT EXISTS monitor_first_attempt_bind_observations (
+			event_id TEXT PRIMARY KEY,
+			observed_at TEXT NOT NULL,
+			operation TEXT NOT NULL,
+			cli_subcommand TEXT NOT NULL
+		);
+	`);
 }
 
 /** Late-answer recall dedupe schema; idempotent so the merged v55 collision heals too. */
@@ -1827,14 +1911,76 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 		});
 	}
 	if (current < 64) {
-		// Databases already at schema 63 never entered the v61 block, so the
-		// retry-budget columns and legacy failure attribution must be applied here.
-		// The migration is idempotent for databases that already ran v61 or v63.
+		// Retry-budget provenance as schema 64 (#999); databases already at schema
+		// 63 never entered the v61 block, so the retry-budget columns and legacy
+		// failure attribution must be applied here. The migration is idempotent
+		// for databases that already ran v61 or v63. Databases advancing past 64
+		// must apply it before later migrations can stamp the high-water mark.
 		host.withTransaction(() => {
 			ensureMonitorRetryBudgetSchema(host);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(64, new Date().toISOString());
+		});
+	} else if (current >= 64 && monitorRetryBudgetSchemaNeedsRepair(host)) {
+		// Repair databases already stamped 64/65 by branches that advanced past
+		// the reserved v64 migration.
+		host.withTransaction(() => ensureMonitorRetryBudgetSchema(host));
+	}
+	if (current < 65) {
+		// Schema-64 databases can come from two paths: dev schema 64 already ran the
+		// retry-budget migration, but released v0.5.6 recorded schema 64 with the
+		// reaction cleanup and `/monitor` cutover instead and never ran v61. Re-apply
+		// the idempotent retry-budget schema here so v0.5.6 databases gain the monitor
+		// retry-budget columns and legacy failure attribution while dev schema-64
+		// databases replay it as a no-op.
+		// Pre-fix reaction rows persisted only author id/name, never whether the reactor
+		// was a bot. They are unclassifiable, so retire pending legacy reaction rows
+		// before unread selection; only post-migration human reactions enter context.
+		// The base reaction producer used the synthetic `reaction/...` message-id
+		// namespace; never match ordinary message text that merely starts `[reaction]`.
+		// The `/monitor` command cutover timestamp is this migration's applied_at; older
+		// Slack messages may have been swept by a pre-/monitor binary without a durable
+		// identity marker and must not replay as fresh monitor mutations.
+		host.withTransaction(() => {
+			ensureMonitorRetryBudgetSchema(host);
+			const hasContext = Boolean(
+				host.database
+					.statement("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'conversation_context'")
+					.get(),
+			);
+			if (hasContext)
+				host.database
+					.statement(
+						"UPDATE conversation_context SET consumed_at = ? WHERE consumed_at IS NULL AND message_id LIKE 'reaction/%'",
+					)
+					.run(new Date().toISOString());
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(65, new Date().toISOString());
+		});
+	}
+	if (current < 66) {
+		// Durable event-linked first-attempt bind observations at schema 66 for
+		// databases already at dev schema 65 (reaction cleanup / /monitor cutover),
+		// fresh installs, and older upgrades. Its applied_at is the census coverage start.
+		host.withTransaction(() => {
+			ensureMonitorFirstAttemptBindObservations(host);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(66, new Date().toISOString());
+		});
+	}
+	if (current < 67) {
+		// A released v0.5.6 schema-64 database opened once by the base build can
+		// commit schema 65 without the retry-budget columns: the base migration 65
+		// did not call the repair. Re-apply the idempotent retry-budget schema for
+		// every database already stamped 65 or 66 before monitor consumers run.
+		host.withTransaction(() => {
+			ensureMonitorRetryBudgetSchema(host);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(67, new Date().toISOString());
 		});
 	}
 }

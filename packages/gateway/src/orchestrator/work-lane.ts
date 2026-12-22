@@ -4048,6 +4048,34 @@ export class WorkLaneManager {
 		if (this.#observers.get(opRef) === observer) this.#observers.delete(opRef);
 		this.#failures.delete(opRef);
 	}
+	/**
+	 * Reads the attempt's last spoken assistant row when its operation-owned result
+	 * is no longer recoverable. Transcript rows never substitute for a receipt on
+	 * failed terminals; this is the last resort before a lane placeholder report.
+	 */
+	async #recoverOutputTextFromTranscript(observer: Observer, runtime: WorkAttemptRuntime): Promise<string | undefined> {
+		const port = this.#port;
+		if (!port.fetchAssistantSince) return undefined;
+		if (runtime.terminal?.kind !== "broker" || runtime.terminal.status?.status !== "terminal_ok") return undefined;
+		const notBeforeMs = Math.max(Date.parse(runtime.startedAt), runtime.terminal.status.startedAt ?? 0);
+		if (!Number.isFinite(notBeforeMs)) return undefined;
+		try {
+			const found = await port.fetchAssistantSince({
+				sessionId: runtime.sessionId,
+				repo: runtime.cwd,
+				notBeforeMs,
+				preferSpoken: true,
+				strictLowerBound: true,
+				...(observer.tail ? { relay: observer.tail } : {}),
+			});
+			const text = found?.text;
+			if (typeof text !== "string" || text.trim().length === 0 || isSilentOutput(text)) return undefined;
+			return text;
+		} catch (error) {
+			console.error(`work_output_transcript_read_error opRef=${runtime.opRef} reason=${failureReason(error)}`);
+			return undefined;
+		}
+	}
 	async #settle(observer: Observer, runtime: WorkAttemptRuntime): Promise<void> {
 		const check = await this.#completionCheck(observer, runtime);
 		const resteer = check?.kind === "resteer" ? check : undefined;
@@ -4098,6 +4126,20 @@ export class WorkLaneManager {
 					}
 				} catch (error) {
 					console.error(`work_transport_cause_read_error opRef=${runtime.opRef} reason=${failureReason(error)}`);
+				}
+			}
+			if (
+				output.disposition === "unavailable" &&
+				output.excerpt === null &&
+				output.reads > 0 &&
+				runtime.terminal?.kind === "broker" &&
+				runtime.terminal.status?.status === "terminal_ok"
+			) {
+				const recovered = await this.#recoverOutputTextFromTranscript(observer, runtime);
+				if (!this.#writeCurrent(observer)) return;
+				if (recovered !== undefined) {
+					output = { ...output, excerpt: utf8Prefix(recovered) };
+					console.error(`work_output_transcript_recovered opRef=${runtime.opRef} chars=${recovered.length}`);
 				}
 			}
 			// Diagnostics may suspend while shutdown, generation recovery or a
@@ -6449,13 +6491,14 @@ export function reportText(
 	const safeRefusalCode = reason === "send_rejected" && isWorkRefusalCause(refusalCode) ? refusalCode : undefined;
 	let body =
 		output.disposition === "unavailable"
-			? pendingOutput
-				? `final_response_pending opRef=${opRef}`
-				: safeRefusalCode === "busy"
-					? "prompt_not_accepted"
-					: reason === "terminal_missing_receipt" || status?.receiptState === "missing"
-						? `final_response_missing opRef=${opRef}`
-						: "output_unavailable"
+			? (output.excerpt ??
+				(pendingOutput
+					? `final_response_pending opRef=${opRef}`
+					: safeRefusalCode === "busy"
+						? "prompt_not_accepted"
+						: reason === "terminal_missing_receipt" || status?.receiptState === "missing"
+							? `final_response_missing opRef=${opRef}`
+							: "output_unavailable"))
 			: (output.excerpt ?? "");
 	// A client-ref conflict can name already-admitted work; only busy proves non-admission here.
 	if (output.disposition === "unavailable" && safeRefusalCode) body += ` cause=${safeRefusalCode}`;

@@ -1198,7 +1198,7 @@ test("a turn that fails with a tool still running names the tool and hands over 
 	const probes: number[] = [];
 	port.fetchAssistantSince = async (input) => {
 		probes.push(input.notBeforeMs);
-		return { text: "the answer written before the tool hung", pages: 1, complete: true };
+		return { text: "the answer written before the tool hung", pages: 1, complete: true, stopReason: "stop" };
 	};
 	enqueue("tool-timeout", "check the 1password session");
 	await manager.notifyInbound(KEY);
@@ -1223,6 +1223,52 @@ test("a turn that fails with a tool still running names the tool and hands over 
 	expect(logs.some((line) => line.startsWith("failed_turn_answer_recovered "))).toBe(true);
 });
 
+for (const held of [false, true]) {
+	test(`failed-turn transcript recovery rejects a non-concluded answer (held=${held})`, async () => {
+		const now = 1_000_000;
+		const port = new ScriptedSessionPort();
+		const failures: { notice: string; recovered?: string }[] = [];
+		home = await mkdtemp(join(tmpdir(), "gajaeway-persona-session-"));
+		database = await Store.open(join(home, "gateway.db"));
+		registerFixtureBindings(port);
+		manager = new PersonaSessionManager({
+			database,
+			port,
+			instanceId: "instance-test",
+			repo: join(home, "workspace"),
+			now: () => now,
+			onTurnStart: ({ trigger }) => ({
+				text: trigger.body,
+				onFrame: () => (held ? "held" : undefined),
+				onFailure: ({ error, recoveredText }) => {
+					failures.push({
+						notice: formatFailureNotice(error),
+						...(recoveredText ? { recovered: recoveredText } : {}),
+					});
+				},
+			}),
+		});
+		port.fetchAssistantSince = async () => ({
+			text: "partial narration",
+			pages: 1,
+			complete: true,
+			stopReason: "toolUse",
+		});
+		enqueue(held ? "held-provenance" : "plain-failure", "do work");
+		await manager.notifyInbound(KEY);
+		const first = port.sends[0]!;
+		if (held) {
+			port.emitAssistant(first.sessionId, "partial narration", "held-frame", first.opRef);
+			await eventually(
+				() => database!.core.metaGet(`held-output:${first.opRef}`) !== undefined,
+				"held provenance was not persisted",
+			);
+		}
+		port.fail(first.opRef, "Agent run failed after execution started.", { code: "prompt_failed" });
+		await eventually(() => failures.length === 1, "failure did not reach the lifecycle");
+		expect(failures[0]!.recovered).toBeUndefined();
+	});
+}
 test("a recovered failure answer seals its terminal plan and resolves a held receipt (#951)", async () => {
 	let now = 1_000_000;
 	const port = new ScriptedSessionPort();
@@ -4468,6 +4514,92 @@ test("a result the runtime proves lost ends the late watch early with the final 
 	).toBe(true);
 });
 
+test("a lost output_pending result reads the transcript before posting the unrecoverable notice", async () => {
+	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	const { clock, logs, terminal, holds, first } = await caseB(port);
+	const report = await port.status({ sessionId: first.sessionId, repo: join(home, "workspace"), opRef: first.opRef });
+	port.appendAssistant(first.sessionId, "answer recovered from transcript", report.status.terminalAt!, "stop");
+	port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable", definitiveLoss: true });
+	clock.offsetMs = OLD_IDLE_REGISTRY_AGE_MS + MINUTE;
+	await manager!.tick(KEY);
+	expect(database!.inbox.turnRow(first.opRef)?.turn_state).toBe("done");
+	expect(terminal).toEqual(["answer recovered from transcript"]);
+	expect(holds).toEqual([]);
+	expect(logs.some((line) => line.startsWith("terminal_text_unrecoverable"))).toBe(false);
+	expect(logs.some((line) => line.startsWith("terminal_text_transcript_recovered"))).toBe(true);
+});
+
+test("a lost output_pending result rejects an earlier turn's answer within the skew tolerance", async () => {
+	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	const { clock, logs, terminal, first } = await caseB(port);
+	const report = await port.status({ sessionId: first.sessionId, repo: join(home, "workspace"), opRef: first.opRef });
+	port.appendAssistant(first.sessionId, "answer from an earlier turn", report.status.startedAt! - 1_000, "stop");
+	port.appendAssistant(first.sessionId, "[SILENT]", report.status.terminalAt!, "stop");
+	port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable", definitiveLoss: true });
+	clock.offsetMs = OLD_IDLE_REGISTRY_AGE_MS + MINUTE;
+	await manager!.tick(KEY);
+	expect(database!.inbox.turnRow(first.opRef)?.turn_state).toBe("done");
+	expect(terminal).toHaveLength(1);
+	expect(terminal[0]).toContain("was not recoverable");
+	expect(logs.some((line) => line.startsWith("terminal_text_transcript_recovered"))).toBe(false);
+});
+
+test("a lost output_pending result still ignores a silent transcript row", async () => {
+	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	const { clock, terminal, first } = await caseB(port);
+	port.appendAssistant(first.sessionId, "[SILENT]", Date.now(), "stop");
+	port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable", definitiveLoss: true });
+	clock.offsetMs = OLD_IDLE_REGISTRY_AGE_MS + MINUTE;
+	await manager!.tick(KEY);
+	expect(database!.inbox.turnRow(first.opRef)?.turn_state).toBe("done");
+	expect(terminal).toHaveLength(1);
+	expect(terminal[0]).toContain("was not recoverable");
+});
+
+test("a late watch reads the transcript before posting the final lost notice", async () => {
+	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	const { clock, terminal, holds, first } = await settledPendingTurn(port);
+	const report = await port.status({ sessionId: first.sessionId, repo: join(home, "workspace"), opRef: first.opRef });
+	port.appendAssistant(first.sessionId, "late answer recovered from transcript", report.status.terminalAt!, "stop");
+	for (let minute = 3; minute <= TERMINAL_TEXT_LATE_DEADLINE_MS / MINUTE + 1; minute++) {
+		clock.offsetMs = minute * MINUTE;
+		await manager!.recover();
+	}
+	expect(lateWatch(first.opRef)).toBeUndefined();
+	expect(terminal).toEqual(["late answer recovered from transcript"]);
+	expect(holds).toEqual([`${TERMINAL_TEXT_PENDING}:m-1`]);
+});
+
+test("a late watch does not deliver a newer turn's transcript answer as the settled turn's", async () => {
+	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	const { clock, logs, terminal, holds, first } = await settledPendingTurn(port);
+	const report = await port.status({ sessionId: first.sessionId, repo: join(home, "workspace"), opRef: first.opRef });
+	port.appendAssistant(first.sessionId, "answer for a later turn", report.status.terminalAt! + MINUTE, "stop");
+	for (let minute = 3; minute <= TERMINAL_TEXT_LATE_DEADLINE_MS / MINUTE + 1; minute++) {
+		clock.offsetMs = minute * MINUTE;
+		await manager!.recover();
+	}
+	expect(lateWatch(first.opRef)).toBeUndefined();
+	expect(terminal).toEqual([]);
+	expect(holds).toEqual([`${TERMINAL_TEXT_PENDING}:m-1`, `${TERMINAL_TEXT_LOST}:m-1`]);
+	expect(logs.some((line) => line.startsWith("terminal_text_transcript_recovered"))).toBe(false);
+});
+
+test("a definitively lost late watch rejects a newer turn's transcript answer before the deadline", async () => {
+	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	const { clock, logs, terminal, holds, first } = await settledPendingTurn(port);
+	const report = await port.status({ sessionId: first.sessionId, repo: join(home, "workspace"), opRef: first.opRef });
+	port.appendAssistant(first.sessionId, "answer for a later turn", report.status.terminalAt! + MINUTE, "stop");
+	port.pending.delete(first.opRef);
+	port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable", definitiveLoss: true });
+	clock.offsetMs += 2 * MINUTE;
+	await manager!.recover();
+	expect(lateWatch(first.opRef)).toBeUndefined();
+	expect(terminal).toEqual([]);
+	expect(holds).toEqual([`${TERMINAL_TEXT_PENDING}:m-1`, `${TERMINAL_TEXT_LOST}:m-1`]);
+	expect(logs.some((line) => line.startsWith("terminal_text_transcript_recovered"))).toBe(false);
+});
+
 test("pending and lost late-result notices localize to the conversation language", async () => {
 	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
 	const notices: string[] = [];
@@ -4696,7 +4828,7 @@ function stalledExitProofKey(opRef: string): string {
 }
 
 /** Crash after positive exit, but before the failure receipt/completion transaction. */
-async function durableExitFixture(outcome: "terminated" | "already_gone" | "async") {
+async function durableExitFixture(outcome: "terminated" | "already_gone" | "async", answer?: string) {
 	const port = new ScriptedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
 	const clock = { now: 10_000 };
 	const timers = new Map<object, { work: () => void; delay: number }>();
@@ -4726,6 +4858,11 @@ async function durableExitFixture(outcome: "terminated" | "already_gone" | "asyn
 	enqueue("durable-exit-original", "execute exactly once");
 	await manager!.notifyInbound(KEY);
 	const first = port.sends[0]!;
+	if (answer) {
+		port.appendAssistant(first.sessionId, answer, Date.now(), "stop");
+		port.emitAssistant(first.sessionId, answer, "held-answer", first.opRef);
+		await manager!.tick(KEY);
+	}
 	port.setActivity(first.sessionId, "tool", clock.now);
 	port.emitStall(first.sessionId);
 	await manager!.reconcile(KEY);
@@ -4759,6 +4896,7 @@ async function durableExitFixture(outcome: "terminated" | "already_gone" | "asyn
 	const proof = database!.core.metaGet(proofKey);
 	expect(proof, "confirmed exit must be durable before onFailure can throw").toBeDefined();
 	const failures: string[] = [];
+	const recovered: string[] = [];
 	const terminal: string[] = [];
 	const status = port.status.bind(port);
 	async function reopen(observation: "unknown" | "unavailable" | "terminal" = "unknown") {
@@ -4781,7 +4919,8 @@ async function durableExitFixture(outcome: "terminated" | "already_gone" | "asyn
 			...timing,
 			onTurnStart: ({ trigger }) => ({
 				text: trigger.body,
-				onFailure: ({ error }) => {
+				onFailure: ({ error, recoveredText, forceFailureNotice }) => {
+					if (recoveredText && !forceFailureNotice) recovered.push(recoveredText);
 					failures.push(error.message);
 				},
 				onTerminal: ({ text }) => {
@@ -4795,12 +4934,66 @@ async function durableExitFixture(outcome: "terminated" | "already_gone" | "asyn
 		first,
 		proofKey,
 		proof: proof!,
+		recovered,
 		failures,
 		terminal,
 		reopen,
 		terminationAttempts: () => terminationAttempts,
 	};
 }
+
+test("confirmed exit restores a stop-concluded answer once after Store reopen", async () => {
+	const f = await durableExitFixture("async", "The replicas are ready.");
+	await f.reopen("unknown");
+	await manager!.recover();
+	await manager!.tick(KEY);
+	await manager!.recover();
+	expect(f.recovered).toEqual(["The replicas are ready."]);
+	expect(f.port.sends).toHaveLength(1);
+});
+
+for (const workerAnswer of [undefined, "The complete worker answer."])
+	test(`terminal reconciliation preserves the stalled stop answer unless worker output is proven (${workerAnswer !== undefined})`, async () => {
+		const answer = "The replicas are ready.";
+		const f = await durableExitFixture("terminated", answer);
+		await f.reopen("terminal");
+		f.port.seedOperation(f.first.opRef, f.first.sessionId, "terminal_ok", workerAnswer ?? "");
+		if (workerAnswer === undefined)
+			f.port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable" });
+		const answerKey = `${f.proofKey}:answer`;
+		expect(database!.core.metaGet(answerKey)).toBeDefined();
+		await manager!.recover();
+		await manager!.tick(KEY);
+		expect(f.terminal).toEqual([workerAnswer ?? answer]);
+		expect(f.failures).toEqual([]);
+		expect(database!.inbox.turnRow(f.first.opRef)?.turn_state).toBe("done");
+		expect(database!.core.metaGet(answerKey)).toBeUndefined();
+		expect(database!.core.metaGet(f.proofKey)).toBeUndefined();
+		await manager!.recover();
+		await manager!.tick(KEY);
+		expect(f.terminal).toEqual([workerAnswer ?? answer]);
+		expect(f.port.sends).toHaveLength(1);
+	});
+
+test("terminal failed after confirmed stalled exit uses the saved stop answer when the transcript is unavailable after Store reopen", async () => {
+	const answer = "The replicas are ready.";
+	const f = await durableExitFixture("terminated", answer);
+	await f.reopen("terminal");
+	f.port.seedOperation(f.first.opRef, f.first.sessionId, "failed", "");
+	f.port.fetchAssistantSince = async () => {
+		throw new Error("endpoint_stale: session is not live");
+	};
+	const answerKey = `${f.proofKey}:answer`;
+	expect(database!.core.metaGet(answerKey)).toBeDefined();
+	await manager!.recover();
+	await manager!.tick(KEY);
+	expect(f.recovered).toEqual([answer]);
+	expect(f.failures).toHaveLength(1);
+	expect(f.terminal).toEqual([]);
+	expect(database!.inbox.turnRow(f.first.opRef)?.turn_state).toBe("done");
+	expect(database!.core.metaGet(answerKey)).toBeUndefined();
+	expect(database!.core.metaGet(f.proofKey)).toBeUndefined();
+});
 
 for (const outcome of ["terminated", "already_gone", "async"] as const)
 	for (const observation of ["unknown", "unavailable"] as const)

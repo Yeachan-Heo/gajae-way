@@ -79,7 +79,7 @@ import {
 } from "./recovery";
 import { SlackRootTexts } from "./root-text";
 import { type SlackSlashCommand, SlackSocketMode, type SocketModeOptions } from "./socket";
-import { isPresenceReaction, WorkingStatus } from "./status";
+import { WorkingStatus } from "./status";
 import { mentionedUserIds, normalizeSlackText } from "./text";
 import { firstSlackVoiceClip, SlackVoiceReplies, transcribeSlackVoiceClip } from "./voice";
 
@@ -228,7 +228,7 @@ export function extractBotCommand(message: SlackInboundMessage, botUserId: strin
 	if (!/^[ \t]+/.test(rest)) return undefined;
 	const command = rest.trim();
 	if (/[\r\n`]/.test(command) || command.includes("<@")) return undefined;
-	return /^\/(?:new|reset|model|restart)(?:[ \t]+[^\r\n]*)?$/.test(command)
+	return /^\/(?:new|reset|model|monitor|restart)(?:[ \t]+[^\r\n]*)?$/.test(command)
 		? command.replace(/^(\S+)[ \t]+/, "$1 ")
 		: undefined;
 }
@@ -1441,6 +1441,32 @@ export async function startSlackAdapter(
 				.map((id) => directory.user(id)),
 		]);
 	};
+	const deliverSlackReaction = (reaction: SlackReactionEvent, attempt = 0): void => {
+		if (directory.isBot(reaction.user) !== undefined) {
+			const description = describeSlackReaction(reaction, identity.botUserId, directory, (id) =>
+				messageOrigins.get(id),
+			);
+			if (description) gateway.sendReaction(description);
+			return;
+		}
+		if (attempt >= 4) {
+			log.error(`Slack reaction from ${reaction.user} ignored: reactor identity lookup failed`);
+			return;
+		}
+		void directory.user(reaction.user).then(async () => {
+			if (directory.isBot(reaction.user) === undefined) {
+				directory.forgetUser(reaction.user);
+				if (attempt >= 4) {
+					log.error(`Slack reaction from ${reaction.user} ignored: reactor identity lookup failed`);
+					return;
+				}
+				await new Promise((resolve) => setTimeout(resolve, 50 * (attempt + 1)));
+				deliverSlackReaction(reaction, attempt + 1);
+				return;
+			}
+			deliverSlackReaction(reaction, attempt);
+		});
+	};
 	const handleEvent = async (event: Record<string, unknown>): Promise<void> => {
 		// A mention in a channel the bot has not joined yet arrives ONLY as app_mention
 		// (Slack sends no message.channels event for it, even after the user accepts the
@@ -1558,13 +1584,12 @@ export async function startSlackAdapter(
 			});
 		} else if (event.type === "reaction_added" || event.type === "reaction_removed") {
 			const reaction = event as unknown as SlackReactionEvent;
-			// Our own presence markers are not engagement, even if the identity check
-			// ever misses (e.g. a legacy bot user id): never report them inbound.
-			if (reaction.user === identity.botUserId && isPresenceReaction(reaction.reaction)) return;
-			const description = describeSlackReaction(reaction, identity.botUserId, directory, (id) =>
-				messageOrigins.get(id),
-			);
-			if (description) gateway.sendReaction(description);
+			// Our own reactions are never conversation input. Cached reactors are
+			// classified immediately; an unclassified cache miss is withheld and
+			// retried through the bounded directory cache rather than forwarded as a
+			// confirmed human or dropped on the first transient users.info failure.
+			if (reaction.user === identity.botUserId) return;
+			deliverSlackReaction(reaction);
 		} else if (event.type === "block_actions") {
 			const blockAction = event as unknown as SlackBlockAction;
 			const response = describePanelResponse(blockAction);
@@ -2024,7 +2049,7 @@ export const SLACK_USAGE = [
 ].join("\n");
 export const USAGE_EXIT_CODE = 2;
 /** Every command the gateway implements as a chat command; anything else is refused here. */
-const SLASH_COMMANDS: ReadonlySet<string> = new Set(["/new", "/reset", "/restart", "/model"]);
+const SLASH_COMMANDS: ReadonlySet<string> = new Set(["/new", "/reset", "/restart", "/model", "/monitor"]);
 /** A clean recovery pass younger than this is not repeated for a short blip. */
 export const RECOVERY_RECENT_PASS_MS = 60_000;
 /** An outage at least this long always earns a fresh recovery pass. */
@@ -2071,6 +2096,7 @@ export function slashCommandAck(command: string, sent: Pick<RecoveredSend, "verd
 	// `/model` neither resets the session nor restarts anything: it reads or rebinds
 	// the model for this conversation and the gateway answers with the selection.
 	if (command === "/model") return "🦞 model command accepted";
+	if (command === "/monitor") return "🦞 monitor command accepted";
 	return "🦞 session reset";
 }
 

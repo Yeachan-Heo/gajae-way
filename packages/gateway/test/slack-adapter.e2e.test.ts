@@ -49,7 +49,7 @@ function fakeSlackApi(): {
 		api: {
 			async postMessage(channel, text, threadTs) {
 				posts.push({ channel, text, ...(threadTs === undefined ? {} : { threadTs }) });
-				return { ts: `${Date.now() / 1000}`, channel };
+				return { ts: (Date.now() / 1000).toFixed(6), channel };
 			},
 			async addReaction(channel, ts, name) {
 				reactions.push({ channel, ts, name });

@@ -445,6 +445,7 @@ describe("runUpdate", () => {
 						calls.restarts.push(restartHome);
 						expect(trigger).toBe("update");
 						expect(await leaseHeld(restartHome, "update")).toBe(false);
+						expect(await leaseHeld(restartHome, "services")).toBe(true);
 						return { receiptId: "r-1", supervisorPid: 42 };
 					},
 					platform: "darwin",
@@ -458,6 +459,7 @@ describe("runUpdate", () => {
 			expect(calls.downloads).toEqual([DARWIN_ASSET]);
 			expect(calls.restarts).toEqual([home]);
 			expect(await leaseHeld(home, "update")).toBe(false);
+			expect(await leaseHeld(home, "services")).toBe(false);
 			expect(serviceFiles.has(join(home, "agents", "dev.gajaeway.admin.plist"))).toBe(false);
 			for (const name of ["gajaeway", "gajaeway-gateway", "gajaeway-slack"]) {
 				const body = await readFile(join(dir, name), "utf8");
@@ -999,6 +1001,42 @@ describe("update dispatch through main", () => {
 			await holder.release();
 			await rm(dir, { recursive: true, force: true });
 			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("an empty GAJAEWAY_HOME resolves to the same update lease that services repair takes", async () => {
+		const root = await mkdtemp(join(tmpdir(), "gajaeway-empty-home-"));
+		const dir = await mkdtemp(join(tmpdir(), "gajaeway-empty-home-bin-"));
+		const saved = { HOME: process.env.HOME, GAJAEWAY_HOME: process.env.GAJAEWAY_HOME };
+		const previousCwd = process.cwd();
+		const previousExitCode = process.exitCode;
+		const originalError = console.error;
+		const errors: string[] = [];
+		const holder = await acquireLease(join(root, ".gajaeway"), "update");
+		try {
+			process.chdir(root);
+			process.env.HOME = root;
+			process.env.GAJAEWAY_HOME = "";
+			console.error = (message: unknown) => errors.push(String(message));
+			await main(["update", "--bin-dir", dir], {
+				update: {
+					fetchLatestRelease: async () => release("v99.0.0", [DARWIN_ASSET]),
+					platform: "darwin",
+					arch: "arm64",
+				},
+			});
+			expect(process.exitCode).toBe(1);
+			expect(errors.join("\n")).toContain("another gajaeway update is running (lease_held name=update");
+		} finally {
+			process.chdir(previousCwd);
+			console.error = originalError;
+			process.exitCode = previousExitCode;
+			for (const [key, value] of Object.entries(saved))
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+			await holder.release();
+			await rm(dir, { recursive: true, force: true });
+			await rm(root, { recursive: true, force: true });
 		}
 	});
 });

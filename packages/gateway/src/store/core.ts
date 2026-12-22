@@ -50,6 +50,7 @@ const AUTHORITY_CENSUS_TABLES = [
 	"conversation_context",
 	"lane_jobs",
 	"monitor_failures",
+	"monitor_first_attempt_bind_observations",
 	"monitor_slots",
 	"dispatch_leases",
 	"conversation_context_state",
@@ -153,6 +154,12 @@ export class StoreCore {
 
 	getJournalMode(): string {
 		return this.#database.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()?.journal_mode ?? "unknown";
+	}
+
+	schemaMigrationAppliedAt(version: number): string | undefined {
+		return this.#database
+			.query<{ applied_at: string }, [number]>("SELECT applied_at FROM schema_migrations WHERE version = ?")
+			.get(version)?.applied_at;
 	}
 
 	get instanceId(): string {

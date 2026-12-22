@@ -735,7 +735,14 @@ export interface MonitorCoverageState {
 }
 
 export interface MonitorSpec {
-	/** Explicit payload.coverage intervals are continuously owed until verified. */
+	/**
+	 * Explicit payload.coverage intervals are owed until verified, except that
+	 * reconciling a terminal authored_no_delivery result with a blank or
+	 * `[SILENT]` note waives that interval as routine success: it creates no gap,
+	 * removes the pending entry (including pre-upgrade pending entries), cannot
+	 * close existing gaps, and leaves no inspection or removal obligation.
+	 * Already materialized gaps remain obligations until resolved.
+	 */
 	readonly continuousCoverage?: boolean;
 	readonly name: string;
 	readonly trigger: TriggerSpec;
@@ -1437,7 +1444,9 @@ export interface ChatReactResult {
  * Inbound reaction (engagement.reaction): someone reacted to a message, or took
  * their reaction back. This is engagement metadata and NEVER a turn: it is
  * recorded as conversation context for the next engaged turn to read, and it does
- * not wake the persona. `engaged` is therefore always false.
+ * not wake the persona. `engaged` is therefore always false. Reactions from bots
+ * (including this gateway's own progress markers), marked `engagement.authorIsBot`,
+ * are not recorded: `recorded` is false so progress noise never reaches unread context.
  */
 export interface EngagementReactionParams {
 	readonly origin: OriginRef;
