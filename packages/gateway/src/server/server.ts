@@ -3104,6 +3104,20 @@ async function handleRequest(
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
 		}
+		case "monitor.resolve": {
+			if (connection.adapterDeclared)
+				throw new ProtocolError("unauthorized", "monitor.resolve is not available to adapter connections");
+			const params = request.params as { eventId?: unknown; evidence?: unknown } | undefined;
+			const eventId = params?.eventId;
+			if (typeof eventId !== "string" || eventId.trim().length === 0)
+				throw new ProtocolError("invalid_params", "monitor.resolve requires a non-empty eventId");
+			const evidence = params?.evidence;
+			if (typeof evidence !== "string" || evidence.trim().length === 0)
+				throw new ProtocolError("invalid_params", "monitor.resolve requires non-empty evidence");
+			const result: MonitorEventOperatorResult = await runtime.monitors.resolve(eventId, evidence);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
 		case "monitor.remove": {
 			await runtime.monitorStartup;
 			const monitorId = (request.params as { monitorId?: unknown } | undefined)?.monitorId;

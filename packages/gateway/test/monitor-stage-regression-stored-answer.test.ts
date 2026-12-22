@@ -407,14 +407,16 @@ test("a fresh authoring failure in a mixed batch preserves recovered pending del
 		});
 		for (let attempt = 0; attempt < 400; attempt++) {
 			if (
-				database.monitors.eventGet(freshId)?.stage === "failed" &&
+				database.monitors.eventGet(freshId)?.stage === "failed_no_retry" &&
 				database.monitors.eventLiveLeaseOwner(freshId) === undefined
 			)
 				break;
 			await Bun.sleep(5);
 		}
 		expect(prompts.map((events) => events.map((event) => event.eventId))).toEqual([[freshId]]);
-		expect(database.monitors.eventGet(freshId)?.stage).toBe("failed");
+		// The off-contract response is held: a clean events-axis scan is not proof
+		// that this turn left no effect on another axis.
+		expect(database.monitors.eventGet(freshId)?.stage).toBe("failed_no_retry");
 		expect(database.monitors.eventLiveLeaseOwner(freshId)).toBeUndefined();
 		expect(delivered).toHaveLength(1);
 		expect(delivered[0]?.text).toBe(answer);

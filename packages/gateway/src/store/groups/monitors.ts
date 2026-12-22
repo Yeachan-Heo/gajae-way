@@ -3,6 +3,7 @@ import {
 	isSilentOutput,
 	type MonitorEventRecovery,
 	type MonitorEventSettlement,
+	type MonitorEventSettlementResolution,
 	type MonitorProtocolFailureRecord,
 	PROTOCOL_FAILURE_REASONS,
 	type ProtocolFailureReason,
@@ -1365,10 +1366,17 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		if (this.authoredOutput(eventId) !== undefined) return { retried: false, reason: "already_authored" };
 		const settlement = this.eventSettlement(eventId);
 		if (settlement?.committed === true) return { retried: false, reason: "side_effects_committed" };
-		// An incomplete committed-file scan never proved the turn wrote nothing, so
-		// an automatic or operator retry could re-execute completed work.
-		if (settlement?.outcome === "side_effect_scan_incomplete")
-			return { retried: false, reason: "side_effect_scan_incomplete" };
+		// The events axis is one tool surface; a clean or incomplete scan is not
+		// proof that the turn wrote nothing elsewhere. Only an operator resolution
+		// records the evidence required to replay this event.
+		if (settlement !== undefined && settlement.resolution === undefined)
+			return {
+				retried: false,
+				reason:
+					settlement.outcome === "side_effect_scan_incomplete"
+						? "side_effect_scan_incomplete"
+						: "side_effects_unverified",
+			};
 		const nowIso = new Date(now).toISOString();
 		const changed = this.#db
 			.prepare(
@@ -1384,6 +1392,47 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		this.#core.metaSet(`monitor_operator_retry:${eventId}`, nowIso);
 		if (row.stage === "failed_no_retry") this.#restoreCoveragePending(eventId);
 		return { retried: true, previousStage: row.stage };
+	}
+
+	/**
+	 * Record the operator's evidence that a held protocol-failure settlement left
+	 * no committed effect, permitting the normal retry path. The caller must have
+	 * just re-scanned the events axis and proven that scan complete and clean: a
+	 * match or an incomplete scan keeps the hold, because an events-axis miss is
+	 * not proof that an effectful tool call elsewhere wrote nothing.
+	 */
+	eventOperatorResolve(
+		tx: WriteTx,
+		eventId: string,
+		evidence: string,
+		now = Date.now(),
+	): { resolved: true; previousStage: string } | { resolved: false; reason: string } {
+		const row = this.eventGet(eventId);
+		if (!row) return { resolved: false, reason: "unknown_event" };
+		if (row.stage !== "failed" && row.stage !== "failed_no_retry")
+			return { resolved: false, reason: `stage_${row.stage}` };
+		if (this.authoredOutput(eventId) !== undefined) return { resolved: false, reason: "already_authored" };
+		const settlement = this.eventSettlement(eventId);
+		if (!settlement) return { resolved: false, reason: "no_settlement" };
+		if (settlement.committed) return { resolved: false, reason: "side_effects_committed" };
+		if (settlement.resolution) return { resolved: false, reason: "already_resolved" };
+		const trimmed = evidence.trim();
+		if (!trimmed) return { resolved: false, reason: "evidence_required" };
+		// Same bound as coverage evidence: the settlement is a durable meta row.
+		if (trimmed.length > 1000) return { resolved: false, reason: "evidence_too_long" };
+		const resolution: MonitorEventSettlementResolution = {
+			evidence: trimmed,
+			scan: "complete",
+			resolvedAt: new Date(now).toISOString(),
+		};
+		this.eventSettlementSet(eventId, { ...settlement, resolution });
+		this.failureRecord(
+			tx,
+			eventId,
+			"operator_resolved_side_effects",
+			`operator resolved held side-effect settlement idempotencyKey=${settlement.idempotencyKey} evidence=${trimmed}`,
+		);
+		return { resolved: true, previousStage: row.stage };
 	}
 
 	/**
@@ -1868,14 +1917,19 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		const raw = this.#core.metaGet(monitorEventSettlementKey(eventId));
 		if (raw === undefined) return undefined;
 		try {
-			const value = JSON.parse(raw) as Partial<MonitorEventSettlement> & Record<string, unknown>;
+			const value = JSON.parse(raw) as Record<string, unknown>;
 			if (!value || typeof value !== "object" || typeof value.committed !== "boolean") return undefined;
+			const rawOutcome = value.outcome;
 			const outcome = value.committed
 				? "committed_envelope_unreadable"
-				: value.outcome === "side_effect_scan_incomplete"
+				: rawOutcome === "side_effect_scan_incomplete"
 					? "side_effect_scan_incomplete"
-					: "no_committed_side_effect";
-			if (value.outcome !== outcome) return undefined;
+					: "side_effects_unverified";
+			// The intermediate head persisted `no_committed_side_effect` for a clean
+			// events-axis scan. That value never proved cross-axis absence, so it is
+			// read back as the held outcome instead of silently dropping the guard.
+			if (rawOutcome !== outcome && !(value.committed === false && rawOutcome === "no_committed_side_effect"))
+				return undefined;
 			if (typeof value.idempotencyKey !== "string" || !value.idempotencyKey) return undefined;
 			if (value.committed && (typeof value.eventFile !== "string" || !value.eventFile)) return undefined;
 			if (
@@ -1884,6 +1938,15 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			)
 				return undefined;
 			if (typeof value.detectedAt !== "string" || !Number.isFinite(Date.parse(value.detectedAt))) return undefined;
+			let resolution: MonitorEventSettlementResolution | undefined;
+			if (value.resolution !== undefined) {
+				if (typeof value.resolution !== "object" || value.resolution === null) return undefined;
+				const fields = value.resolution as Record<string, unknown>;
+				if (typeof fields.evidence !== "string" || !fields.evidence.trim()) return undefined;
+				if (fields.scan !== "complete") return undefined;
+				if (typeof fields.resolvedAt !== "string" || !Number.isFinite(Date.parse(fields.resolvedAt))) return undefined;
+				resolution = { evidence: fields.evidence, scan: "complete", resolvedAt: fields.resolvedAt };
+			}
 			return {
 				outcome,
 				committed: value.committed,
@@ -1891,6 +1954,7 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 				...(typeof value.eventFile === "string" ? { eventFile: value.eventFile } : {}),
 				protocolReason: value.protocolReason as ProtocolFailureReason,
 				detectedAt: value.detectedAt,
+				...(resolution === undefined ? {} : { resolution }),
 			};
 		} catch {
 			return undefined;

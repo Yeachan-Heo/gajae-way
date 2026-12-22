@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DeliveryService } from "../src/delivery/delivery";
@@ -240,6 +240,11 @@ test("an unparseable authoring response after the event file committed settles t
 			done: false,
 			reason: "side_effects_committed",
 		});
+		await expect(pipeline.resolve(eventId, "checked the turn by hand")).resolves.toEqual({
+			eventId,
+			done: false,
+			reason: "side_effects_committed",
+		});
 		await pipeline.reconcile();
 		expect(responds).toBe(1);
 		expect(sideEffectWrites).toBe(1);
@@ -315,6 +320,11 @@ test("an unparseable authoring response with an incomplete committed-file scan h
 			done: false,
 			reason: "side_effect_scan_incomplete",
 		});
+		await expect(pipeline.resolve(eventId, "checked the turn by hand")).resolves.toEqual({
+			eventId,
+			done: false,
+			reason: "side_effect_scan_incomplete",
+		});
 		await pipeline.reconcile();
 		expect(responds).toBe(1);
 		expect(sideEffectWrites).toBe(1);
@@ -322,6 +332,225 @@ test("an unparseable authoring response with an incomplete committed-file scan h
 		await pipeline.drain();
 		database.close();
 		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+async function cleanProtocolFailureFixture(label: string, sideEffects: "none" | "tasks") {
+	const directory = await mkdtemp(join(tmpdir(), `gajaeway-monitor-${label}-`));
+	const repo = join(directory, "workspace");
+	await mkdir(join(repo, "memory", "events", "2026", "12"), { recursive: true });
+	const database = await Store.open(join(directory, "gateway.db"));
+	const registry = new MonitorRegistry(database);
+	const monitor = registry.add({
+		name: `sns-research-${label}`,
+		trigger: { kind: "cron", schedule: "30 3 * * *", timezone: "UTC" },
+		eventTypes: ["sns.research"],
+		burstPolicy: "serialize",
+	});
+	let responds = 0;
+	let tasksWrites = 0;
+	const sessionPort = sessionPortFromScript({
+		bind: async () => ({ sessionId: "event-session" }),
+		respond: async (_sessionId, text) => {
+			responds++;
+			const events = JSON.parse(text.match(/\[.*\]$/s)![0]) as Array<{ eventId: string }>;
+			if (responds === 1) {
+				if (sideEffects === "tasks") {
+					await mkdir(join(repo, "memory", "tasks"), { recursive: true });
+					for (const { eventId } of events) {
+						tasksWrites++;
+						await writeFile(join(repo, "memory", "tasks", `${eventId}.json`), JSON.stringify({ eventId }));
+					}
+				}
+				return "the final envelope is not parseable JSON";
+			}
+			return JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "re-authored" })));
+		},
+	});
+	const pipeline = new MonitorPropagator({
+		database,
+		registry,
+		sessionPort,
+		repo,
+		memory: { enqueueExistingId() {} } as never,
+		delivery: new DeliveryService(database),
+		emit: () => {},
+	});
+	return {
+		monitorId: monitor.monitorId,
+		database,
+		pipeline,
+		repo,
+		submit: () => pipeline.submitAwaitable(monitor.monitorId, "sns.research", {}),
+		responds: () => responds,
+		tasksWrites: () => tasksWrites,
+		cleanup: async () => {
+			await pipeline.drain();
+			database.close();
+			await rm(directory, { recursive: true, force: true });
+		},
+	};
+}
+
+test("a clean events-axis scan after a non-events write stays held as unverified", async () => {
+	const fixture = await cleanProtocolFailureFixture("unverified", "tasks");
+	try {
+		const eventId = await fixture.submit();
+		// The turn wrote only to the tasks axis before its invalid envelope. The
+		// events-axis scan is complete and clean, which is exactly why it cannot
+		// authorize replay on its own.
+		expect(fixture.tasksWrites()).toBe(1);
+		await expect(readFile(join(fixture.repo, "memory", "tasks", `${eventId}.json`), "utf8")).resolves.toContain(
+			eventId,
+		);
+		expect(fixture.database.monitors.eventGet(eventId)?.stage).toBe("failed_no_retry");
+		expect(fixture.database.monitors.eventSettlement(eventId)).toEqual({
+			outcome: "side_effects_unverified",
+			committed: false,
+			idempotencyKey: `monitor-event:${eventId}`,
+			protocolReason: "protocol_unparseable_json",
+			detectedAt: expect.any(String),
+		});
+		const failure = fixture.database.monitors.failure(eventId);
+		expect(failure?.code).toBe("authoring_response_invalid_side_effects_unverified");
+		expect(failure?.detail).toContain("side_effects_unverified");
+
+		expect(fixture.pipeline.retry(eventId)).toEqual({
+			eventId,
+			done: false,
+			reason: "side_effects_unverified",
+		});
+		await fixture.pipeline.reconcile();
+		expect(fixture.responds()).toBe(1);
+		expect(fixture.tasksWrites()).toBe(1);
+	} finally {
+		await fixture.cleanup();
+	}
+});
+
+test("an evidence-backed operator resolution replays a clean-scan hold exactly once", async () => {
+	const fixture = await cleanProtocolFailureFixture("resolve", "none");
+	try {
+		const eventId = await fixture.submit();
+		expect(fixture.database.monitors.eventGet(eventId)?.stage).toBe("failed_no_retry");
+		await expect(fixture.pipeline.resolve(eventId, " ")).resolves.toEqual({
+			eventId,
+			done: false,
+			reason: "evidence_required",
+		});
+		await expect(fixture.pipeline.resolve(eventId, "x".repeat(1001))).resolves.toEqual({
+			eventId,
+			done: false,
+			reason: "evidence_too_long",
+		});
+		const evidence = "inspected the transcript and every axis: the turn wrote nothing";
+		await expect(fixture.pipeline.resolve(eventId, evidence)).resolves.toEqual({
+			eventId,
+			done: true,
+			previousStage: "failed_no_retry",
+		});
+		for (
+			let attempt = 0;
+			attempt < 400 && fixture.database.monitors.eventGet(eventId)?.stage !== "authored_no_delivery";
+			attempt++
+		)
+			await Bun.sleep(5);
+		expect(fixture.responds()).toBe(2);
+		expect(fixture.database.monitors.eventGet(eventId)?.stage).toBe("authored_no_delivery");
+		expect(fixture.database.monitors.eventSettlement(eventId)).toMatchObject({
+			outcome: "side_effects_unverified",
+			committed: false,
+			resolution: { evidence, scan: "complete", resolvedAt: expect.any(String) },
+		});
+		expect(fixture.database.monitors.failure(eventId)?.code).toBe("operator_resolved_side_effects");
+		await expect(fixture.pipeline.resolve(eventId, evidence)).resolves.toEqual({
+			eventId,
+			done: false,
+			reason: "already_resolved",
+		});
+	} finally {
+		await fixture.cleanup();
+	}
+});
+
+test("resolution refuses an event without a side-effect settlement", async () => {
+	const fixture = await cleanProtocolFailureFixture("no-settlement", "none");
+	try {
+		const eventId = crypto.randomUUID();
+		fixture.database.transaction((tx) => {
+			fixture.database.monitors.eventCreate(tx, {
+				eventId,
+				monitorId: fixture.monitorId,
+				eventType: "sns.research",
+				payloadJson: "{}",
+				firedAt: new Date().toISOString(),
+			});
+			fixture.database.monitors.eventUpdate(tx, eventId, "failed");
+		});
+		await expect(fixture.pipeline.resolve(eventId, "checked")).resolves.toEqual({
+			eventId,
+			done: false,
+			reason: "no_settlement",
+		});
+	} finally {
+		await fixture.cleanup();
+	}
+});
+
+test("an intermediate-head clean-scan settlement is read back as held, not replayed", async () => {
+	const fixture = await cleanProtocolFailureFixture("intermediate", "none");
+	try {
+		const eventId = crypto.randomUUID();
+		const detectedAt = new Date().toISOString();
+		fixture.database.transaction((tx) => {
+			fixture.database.monitors.eventCreate(tx, {
+				eventId,
+				monitorId: fixture.monitorId,
+				eventType: "sns.research",
+				payloadJson: "{}",
+				firedAt: new Date().toISOString(),
+			});
+			fixture.database.monitors.failureRecord(tx, eventId, "authoring_response_invalid", "intermediate head", {
+				protocolFailure: {
+					reason: "protocol_unparseable_json",
+					responseByteLength: 20,
+					responseEntryCount: null,
+				},
+			});
+			fixture.database.monitors.eventUpdate(tx, eventId, "failed");
+			fixture.database.core.metaSet(
+				`monitor_event_settlement:${eventId}`,
+				JSON.stringify({
+					outcome: "no_committed_side_effect",
+					committed: false,
+					idempotencyKey: `monitor-event:${eventId}`,
+					protocolReason: "protocol_unparseable_json",
+					detectedAt,
+				}),
+			);
+		});
+		expect(fixture.database.monitors.eventSettlement(eventId)).toEqual({
+			outcome: "side_effects_unverified",
+			committed: false,
+			idempotencyKey: `monitor-event:${eventId}`,
+			protocolReason: "protocol_unparseable_json",
+			detectedAt,
+		});
+		expect(fixture.pipeline.retry(eventId)).toEqual({
+			eventId,
+			done: false,
+			reason: "side_effects_unverified",
+		});
+		await fixture.pipeline.reconcile();
+		expect(fixture.responds()).toBe(0);
+		expect(fixture.database.monitors.eventGet(eventId)?.stage).toBe("failed");
+		await expect(fixture.pipeline.resolve(eventId, "checked every axis: nothing was written")).resolves.toEqual({
+			eventId,
+			done: true,
+			previousStage: "failed",
+		});
+	} finally {
+		await fixture.cleanup();
 	}
 });
 
@@ -548,14 +777,28 @@ test("a base-version failed protocol row is classified before a fresh request", 
 	}
 });
 
-test("a legacy protocol-invalid row with a complete clean scan is re-authored", async () => {
+test("a legacy protocol-invalid row with a complete clean scan is held, not re-authored", async () => {
 	const fixture = await interruptedProtocolFailureFixture("failed", false);
 	try {
 		await fixture.pipeline.reconcile();
-		expect(fixture.prompts()).toBe(1);
-		expect(fixture.database.monitors.eventGet(fixture.eventId)?.stage).toBe("authored_no_delivery");
-		expect(fixture.database.monitors.authoredOutput(fixture.eventId)).toBe("re-authored");
-		expect(fixture.database.monitors.eventSettlement(fixture.eventId)).toBeUndefined();
+		expect(fixture.prompts()).toBe(0);
+		expect(fixture.database.monitors.eventGet(fixture.eventId)?.stage).toBe("failed_no_retry");
+		expect(fixture.database.monitors.authoredOutput(fixture.eventId)).toBeUndefined();
+		expect(fixture.database.monitors.eventSettlement(fixture.eventId)).toEqual({
+			outcome: "side_effects_unverified",
+			committed: false,
+			idempotencyKey: `monitor-event:${fixture.eventId}`,
+			protocolReason: "protocol_unparseable_json",
+			detectedAt: expect.any(String),
+		});
+		expect(fixture.database.monitors.failure(fixture.eventId)?.code).toBe(
+			"authoring_response_invalid_side_effects_unverified",
+		);
+		expect(fixture.pipeline.retry(fixture.eventId)).toEqual({
+			eventId: fixture.eventId,
+			done: false,
+			reason: "side_effects_unverified",
+		});
 	} finally {
 		await fixture.cleanup();
 	}

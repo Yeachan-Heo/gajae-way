@@ -200,6 +200,10 @@ type DispatchFailureCode =
 	// The protocol response was unreadable, but the turn already committed its
 	// authored side-effect evidence (event file). Terminal and never re-authored.
 	| "authoring_response_invalid_committed"
+	// The protocol response was unreadable and the events axis was clean, but that
+	// scan covers one tool surface only: an effect committed to another axis is
+	// not disproven. Held terminally without replay until an operator resolves it.
+	| "authoring_response_invalid_side_effects_unverified"
 	// The protocol response was unreadable, but the turn's committed side-effect
 	// evidence could not be ruled out (an incomplete committed-file scan).
 	// Held terminally without replay.
@@ -1076,9 +1080,10 @@ export class MonitorPropagator {
 					// are reclaimed here (the dispatcher acquires its own lease).
 					if (this.#database.monitors.eventLiveLeaseOwner(row.event_id, this.#now())) continue;
 					// A row left by a crash or by base-version dispatch after its authoring
-					// pointer was retired has no settlement. Never re-author it until the
-					// committed event axis proves the turn wrote nothing.
-					if (await this.#classifyLegacyCommittedSideEffect(row)) continue;
+					// pointer was retired has no settlement. Settle it on the committed-event
+					// evidence, or hold it: a clean events-axis scan is not proof that the
+					// turn left no effect on another tool surface.
+					if (await this.#settleLegacyProtocolFailure(row)) continue;
 					const legacyCompensated =
 						row.stage === "failed" &&
 						// Legacy (pre-#998) gateway_shutdown rows consumed dispatch attempts without
@@ -1293,6 +1298,29 @@ export class MonitorPropagator {
 		}
 		void this.reconcile().catch(() => console.error(`monitor retry reconcile failed: event ${eventId}`));
 		return { eventId, done: true, previousStage: result.previousStage };
+	}
+
+	/**
+	 * Resolve a held protocol-failure settlement after the operator verified that
+	 * the authoring turn left no committed effect. The events axis is re-scanned
+	 * now: a match or an incomplete scan keeps the hold. Only a complete, clean
+	 * rescan plus recorded operator evidence permits the normal retry path.
+	 */
+	async resolve(eventId: string, evidence: string): Promise<MonitorEventOperatorResult> {
+		if (!evidence.trim()) return { eventId, done: false, reason: "evidence_required" };
+		if (evidence.trim().length > 1000) return { eventId, done: false, reason: "evidence_too_long" };
+		const settlement = this.#database.monitors.eventSettlement(eventId);
+		if (!settlement) return { eventId, done: false, reason: "no_settlement" };
+		if (settlement.committed) return { eventId, done: false, reason: "side_effects_committed" };
+		if (settlement.resolution) return { eventId, done: false, reason: "already_resolved" };
+		const scan = await findCommittedMonitorEventFiles(this.#repo, [eventId]);
+		if (scan.matches.has(eventId)) return { eventId, done: false, reason: "side_effects_committed" };
+		if (!scan.complete) return { eventId, done: false, reason: "side_effect_scan_incomplete" };
+		const resolved = this.#database.transaction((tx) =>
+			this.#database.monitors.eventOperatorResolve(tx, eventId, evidence, this.#now()),
+		);
+		if (!resolved.resolved) return { eventId, done: false, reason: resolved.reason };
+		return this.retry(eventId);
 	}
 
 	/** Reap stale open events while retaining any #508 authoring-turn pointer for recovery. */
@@ -1549,33 +1577,44 @@ export class MonitorPropagator {
 	}
 
 	/**
-	 * Recover a protocol-invalid event whose authoring pointer was already retired
-	 * before committed evidence was classified (a crash on the previous head, or a
-	 * base-version row after upgrade). The event file is the only proof that the
-	 * turn already did its work, so a match settles terminally and an incomplete
-	 * scan holds; only a complete, clean scan permits re-authoring. Returns true
-	 * when the row was settled here.
+	 * Settle a protocol-invalid event whose authoring pointer was already retired
+	 * before committed evidence was classified (a base-version row after upgrade,
+	 * or an intermediate head that retired the pointer at the fence). A recorded
+	 * protocol failure is terminal even when the events axis is clean, because an
+	 * unmatched id is NEVER proof that no effect landed on another axis; both
+	 * non-committed outcomes hold the row until an operator resolves it. A
+	 * pointerless `dispatched` row without a match has no protocol evidence and is
+	 * left to the ordinary crash-recovery path. Returns true when settled here.
 	 */
-	async #classifyLegacyCommittedSideEffect(row: MonitorEventDbRow): Promise<boolean> {
+	async #settleLegacyProtocolFailure(row: MonitorEventDbRow): Promise<boolean> {
 		if (this.#database.monitors.eventSettlement(row.event_id) !== undefined) return false;
 		if (this.#database.core.metaGet(authoringTurnKey(row.event_id)) !== undefined) return false;
-		const protocolInvalid =
-			row.stage === "dispatched" ||
-			(row.stage === "failed" && this.#database.monitors.failure(row.event_id)?.code === "authoring_response_invalid");
-		if (!protocolInvalid) return false;
+		const failure = this.#database.monitors.failure(row.event_id);
+		const recordedProtocolFailure = row.stage === "failed" && failure?.code === "authoring_response_invalid";
+		if (!recordedProtocolFailure && row.stage !== "dispatched") return false;
 		const scan = await findCommittedMonitorEventFiles(this.#repo, [row.event_id]);
 		const eventFile = scan.matches.get(row.event_id);
-		if (!eventFile && scan.complete) return false;
-		const failure = this.#database.monitors.failure(row.event_id);
+		// A pointerless dispatched row with no matching event file has no protocol
+		// evidence at all: it is an ordinary crash-stranded row, not a classified
+		// protocol failure, so its existing recovery path is unchanged.
+		if (!eventFile && !recordedProtocolFailure) return false;
 		const settlement: MonitorEventSettlement = {
-			outcome: eventFile ? "committed_envelope_unreadable" : "side_effect_scan_incomplete",
+			outcome: eventFile
+				? "committed_envelope_unreadable"
+				: scan.complete
+					? "side_effects_unverified"
+					: "side_effect_scan_incomplete",
 			committed: eventFile !== undefined,
 			idempotencyKey: `monitor-event:${row.event_id}`,
 			...(eventFile ? { eventFile } : {}),
 			protocolReason: failure?.protocol_reason ?? "protocol_off_contract",
 			detectedAt: new Date(this.#now()).toISOString(),
 		};
-		const code = eventFile ? "authoring_response_invalid_committed" : "authoring_response_invalid_scan_incomplete";
+		const code: DispatchFailureCode = eventFile
+			? "authoring_response_invalid_committed"
+			: scan.complete
+				? "authoring_response_invalid_side_effects_unverified"
+				: "authoring_response_invalid_scan_incomplete";
 		const settled = this.#database.transaction((tx) => {
 			const current = this.#database.monitors.eventGet(row.event_id);
 			if (
@@ -1594,7 +1633,7 @@ export class MonitorPropagator {
 					code,
 					eventFile
 						? `dispatch failed (${code}): committed_side_effects eventFile=${eventFile} idempotencyKey=${settlement.idempotencyKey}`
-						: `dispatch failed (${code}): side_effect_scan_incomplete idempotencyKey=${settlement.idempotencyKey}`,
+						: `dispatch failed (${code}): ${settlement.outcome} idempotencyKey=${settlement.idempotencyKey}`,
 				)
 			)
 				return undefined;
@@ -1617,7 +1656,10 @@ export class MonitorPropagator {
 	 */
 	#recoverable(row: { stage: string; event_id: string }): boolean {
 		if ((TERMINAL_STAGES as readonly string[]).includes(row.stage)) return false;
-		if (this.#database.monitors.eventSettlement(row.event_id)?.committed === true) return false;
+		// A committed or unresolved side-effect settlement is held at any stage;
+		// only an evidence-backed operator resolution makes the row retryable.
+		const settlement = this.#database.monitors.eventSettlement(row.event_id);
+		if (settlement !== undefined && settlement.resolution === undefined) return false;
 		if (!RECONCILABLE_STAGES.includes(row.stage as never) && row.stage !== "authored_no_delivery") return false;
 		if (row.stage === "authored_no_delivery") return false;
 		if (row.stage === "batched" || row.stage === "admitted") return !this.#inFlight.has(row.event_id);
@@ -2972,12 +3014,14 @@ export class MonitorPropagator {
 						for (const row of leased) {
 							if (recovered.has(row.event_id)) continue;
 							const eventFile = committedFiles.matches.get(row.event_id);
-							// An incomplete scan never proves absence, so an unmatched event is
-							// unknown and must be held instead of left retryable.
+							// A clean events-axis scan is not proof that the turn wrote nothing: the
+							// authoring prompt directs tool work first, and a write to another axis
+							// (tasks, ops) would be missed here. Only an event file proves a commit;
+							// everything else stays held until an operator resolves it.
 							const outcome: MonitorEventSettlement["outcome"] = eventFile
 								? "committed_envelope_unreadable"
 								: committedFiles.complete
-									? "no_committed_side_effect"
+									? "side_effects_unverified"
 									: "side_effect_scan_incomplete";
 							settlements.set(row.event_id, {
 								outcome,
@@ -2992,6 +3036,7 @@ export class MonitorPropagator {
 					let transitionedFailure = false;
 					let committedAny = false;
 					let scanIncompleteAny = false;
+					let unverifiedAny = false;
 					this.#database.transaction((tx) => {
 						for (const row of leased) {
 							if (recovered.has(row.event_id)) continue;
@@ -3001,19 +3046,24 @@ export class MonitorPropagator {
 							const settlement = settlements.get(row.event_id);
 							const committed = settlement?.committed === true;
 							const scanIncomplete = settlement?.outcome === "side_effect_scan_incomplete";
-							const held = committed || scanIncomplete;
+							const unverified = settlement !== undefined && !committed && !scanIncomplete;
+							// Every protocol-invalid response is held: an events-axis scan covers one
+							// tool surface, so none of these outcomes authorizes replay.
+							const held = settlement !== undefined;
 							const rowCode: DispatchFailureCode = committed
 								? "authoring_response_invalid_committed"
 								: scanIncomplete
 									? "authoring_response_invalid_scan_incomplete"
-									: code;
+									: unverified
+										? "authoring_response_invalid_side_effects_unverified"
+										: code;
 							const failed = this.#database.monitors.eventFencedFail(
 								tx,
 								row.event_id,
 								leaseId,
 								batchId,
 								rowCode,
-								`dispatch phase failed (${rowCode}): ${failureDetail(error)}${committed && settlement ? ` committed_side_effects eventFile=${settlement.eventFile} idempotencyKey=${settlement.idempotencyKey}` : ""}${scanIncomplete && settlement ? ` side_effect_scan_incomplete idempotencyKey=${settlement.idempotencyKey}` : ""} ${JSON.stringify(
+								`dispatch phase failed (${rowCode}): ${failureDetail(error)}${committed && settlement ? ` committed_side_effects eventFile=${settlement.eventFile} idempotencyKey=${settlement.idempotencyKey}` : ""}${scanIncomplete && settlement ? ` side_effect_scan_incomplete idempotencyKey=${settlement.idempotencyKey}` : ""}${unverified && settlement ? ` side_effects_unverified (the events-axis scan cannot prove another axis is clean) idempotencyKey=${settlement.idempotencyKey}` : ""} ${JSON.stringify(
 									{
 										phase: dispatchPhase,
 										...cliDiagnostic,
@@ -3036,6 +3086,9 @@ export class MonitorPropagator {
 										...(scanIncomplete && settlement
 											? { side_effect_scan_incomplete: true, idempotency_key: settlement.idempotencyKey }
 											: {}),
+										...(unverified && settlement
+											? { side_effects_unverified: true, idempotency_key: settlement.idempotencyKey }
+											: {}),
 									},
 								)}`,
 								now(),
@@ -3055,6 +3108,7 @@ export class MonitorPropagator {
 								}
 								if (committed) committedAny = true;
 								if (scanIncomplete) scanIncompleteAny = true;
+								if (unverified) unverifiedAny = true;
 								transitionedFailure = true;
 								this.#emitStage(row, held ? "failed_no_retry" : "failed");
 							}
@@ -3064,7 +3118,9 @@ export class MonitorPropagator {
 						? "authoring_response_invalid_committed"
 						: scanIncompleteAny
 							? "authoring_response_invalid_scan_incomplete"
-							: code;
+							: unverifiedAny
+								? "authoring_response_invalid_side_effects_unverified"
+								: code;
 					// Track consecutive first-attempt bind failures per monitor origin (#748)
 					if (
 						transitionedFailure &&

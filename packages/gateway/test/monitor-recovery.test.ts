@@ -1048,10 +1048,18 @@ describe("monitor crash-boundary state machine", () => {
 			{ ownerTarget: { origin: { platform: "loopback", kind: "loopback", conversationId: "loopback" } } },
 		);
 		const eventId = propagator.submit(monitor.monitorId, "memory.canonicalize", { at: "now" });
-		for (let attempt = 0; attempt < 100 && stage(db, eventId) !== "failed"; attempt++) await Bun.sleep(10);
-		expect(stage(db, eventId)).toBe("failed");
+		for (let attempt = 0; attempt < 100 && stage(db, eventId) !== "failed_no_retry"; attempt++) await Bun.sleep(10);
+		// A clean events-axis scan cannot prove the invalid turn wrote nothing on
+		// another axis, so reconcile must not re-author it on its own.
+		expect(stage(db, eventId)).toBe("failed_no_retry");
 		await propagator.reconcile();
+		expect(turns).toBe(1);
+		await expect(
+			propagator.resolve(eventId, "verified the turn transcript and every axis: no committed effect"),
+		).resolves.toEqual({ eventId, done: true, previousStage: "failed_no_retry" });
+		for (let attempt = 0; attempt < 100 && stage(db, eventId) !== "authored"; attempt++) await Bun.sleep(10);
 		expect(stage(db, eventId)).toBe("authored");
+		expect(turns).toBe(2);
 		const event = db.monitors.eventRows().find((row) => row.event_id === eventId);
 		const delivery = db.outbox.rows().find((row) => row.turn_id === event?.batch_id);
 		expect(delivery).toBeDefined();
@@ -1079,7 +1087,7 @@ describe("monitor crash-boundary state machine", () => {
 		const hostileResponse = '[{"eventId":"ghp_attacker_event_id","note":"https://secret.example/token"}]';
 		const { propagator, monitor, database: db } = await harness(async () => hostileResponse);
 		const eventId = propagator.submit(monitor.monitorId, "memory.canonicalize", { at: "now" });
-		for (let attempt = 0; attempt < 100 && stage(db, eventId) !== "failed"; attempt++) await Bun.sleep(10);
+		for (let attempt = 0; attempt < 100 && stage(db, eventId) !== "failed_no_retry"; attempt++) await Bun.sleep(10);
 
 		const failure = db.monitors.failure(eventId);
 		const durable = `${failure?.detail ?? ""} ${JSON.stringify(db.monitors.eventRecovery(eventId))}`;

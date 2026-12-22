@@ -865,22 +865,38 @@ export interface MonitorEventRecovery {
 }
 
 /**
+ * Operator resolution of a held protocol-failure settlement. The events axis is
+ * only one tool surface, so a clean scan is not proof on its own: the operator
+ * must record the evidence that the authoring turn left no committed effect on
+ * any axis before the event becomes retryable.
+ */
+export interface MonitorEventSettlementResolution {
+	readonly evidence: string;
+	/** The rescan backing this resolution walked the whole events axis without a match. */
+	readonly scan: "complete";
+	readonly resolvedAt: string;
+}
+
+/**
  * Durable settlement state for a protocol-invalid authoring response. A turn
  * that already committed its authored event file is terminal and must never be
  * re-authored blindly; `idempotencyKey` is the stable key for its side effects.
  */
 export interface MonitorEventSettlement {
 	/**
-	 * `side_effect_scan_incomplete` means the committed-file scan could not prove
-	 * absence (file/byte limit, unreadable directory or file): the event is held
-	 * terminally rather than replayed.
+	 * Every non-committed outcome is held terminally without replay. A complete
+	 * events-axis scan cannot prove that the turn wrote nothing to another axis
+	 * (tasks, ops), so `side_effects_unverified` is not permission to retry;
+	 * `side_effect_scan_incomplete` could not even prove the events axis clean.
 	 */
-	readonly outcome: "committed_envelope_unreadable" | "no_committed_side_effect" | "side_effect_scan_incomplete";
+	readonly outcome: "committed_envelope_unreadable" | "side_effects_unverified" | "side_effect_scan_incomplete";
 	readonly committed: boolean;
 	readonly idempotencyKey: string;
 	readonly eventFile?: string;
 	readonly protocolReason: ProtocolFailureReason;
 	readonly detectedAt: string;
+	/** Present only after an operator resolved the hold with evidence; permits retry. */
+	readonly resolution?: MonitorEventSettlementResolution;
 }
 
 export interface MonitorTestParams {
@@ -2014,6 +2030,10 @@ export interface VerbCatalogV01 {
 		params: { readonly eventId: string };
 		result: MonitorEventOperatorResult;
 	};
+	"monitor.resolve": {
+		params: { readonly eventId: string; readonly evidence: string };
+		result: MonitorEventOperatorResult;
+	};
 	"monitor.remove": { params: { readonly monitorId: string }; result: { readonly removed: true } };
 	"ops.backup": {
 		params: { readonly path: string };
@@ -2108,6 +2128,7 @@ export const VERBS_V01 = [
 	"monitor.test",
 	"monitor.settle",
 	"monitor.retry",
+	"monitor.resolve",
 	"monitor.remove",
 	"ops.backup",
 	"ops.redeliver",
