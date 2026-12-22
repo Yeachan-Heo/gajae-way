@@ -8,16 +8,20 @@ import { ProtocolError } from "@gajae-gateway/protocol";
 
 import { main } from "../src/main";
 import {
+	type CycleGateProbe,
 	defaultServiceProbe,
+	describeBlockedRestartCycle,
 	effectiveRestartState,
 	launchRestartStack,
 	parseSystemdJobs,
+	RESTART_CYCLE_SETTLE_ENV,
 	readRestartReceipt,
 	recoverRestartStack,
 	renderRestartReceipt,
 	restartReceiptPath,
 	runRestartStack,
 	supervisorArgv,
+	waitForCycleGates,
 } from "../src/restart-stack";
 
 import { launchAgentPlistPath, restartOrder, serviceSpecs, systemdUnitName, systemdUnitPath } from "../src/services";
@@ -50,6 +54,7 @@ async function fakeHost(options: {
 	stuck?: ReadonlySet<string>;
 	fail?: string;
 	installed?: (label: string) => Promise<boolean>;
+	cycleProbe?: CycleGateProbe;
 }) {
 	let clock = Date.now();
 	const ran: string[] = [];
@@ -113,6 +118,7 @@ async function fakeHost(options: {
 				return DEPLOYED_AT;
 			},
 			isServiceInstalled: options.installed ?? (async () => true),
+			cycleProbe: options.cycleProbe ?? (async () => ({ phase: "idle", gates: [] })),
 		},
 	};
 }
@@ -1927,6 +1933,7 @@ test("an uninstalled service is skipped and does not abort the remaining stack",
 				binaryModifiedAt: async () => DEPLOYED_AT,
 				sleep: async () => {},
 				now: () => Date.now(),
+				cycleProbe: async () => ({ phase: "idle", gates: [] }),
 			});
 			expect(receipt.state).toBe("ok");
 			expect(receipt.steps.map((step) => step.result)).toEqual([
@@ -4027,13 +4034,202 @@ test("supervisorArgv escapes the gateway cgroup on systemd without bootout", () 
 	const worker = ["/opt/bin/gajaeway", "ops", "restart-stack", "--run", "r1"];
 	expect(supervisorArgv("darwin", worker, "/h", "r1")).toEqual(worker);
 	const socketPath = "/run/user/1000/gajaeway/custom.sock";
-	const linux = supervisorArgv("linux", worker, "/h", "r1", BIN_DIR, socketPath);
+	const linux = supervisorArgv("linux", worker, "/h", "r1", BIN_DIR, socketPath, undefined, "45000");
 
 	expect(linux.slice(0, 2)).toEqual(["systemd-run", "--user"]);
 	expect(linux).toContain("--service-type=exec");
 	expect(linux).toContain("--unit=gajaeway-restart-stack-r1");
 	expect(linux).toContain(`--setenv=GAJAEWAY_BIN_DIR=${BIN_DIR}`);
 	expect(linux).toContain(`--setenv=GAJAEWAY_SOCKET_PATH=${socketPath}`);
+	expect(linux).toContain(`--setenv=${RESTART_CYCLE_SETTLE_ENV}=45000`);
 	expect(linux.slice(-worker.length)).toEqual(worker);
 	expect([...linux, ...worker]).not.toContain("bootout");
+});
+
+test("post-restart cycle settle waits for a blocked first read to clear and reports settled", async () => {
+	const startMs = Date.parse("2026-12-22T10:00:00.000Z");
+	const observedSince = new Date(startMs - 5_000).toISOString();
+	let clock = startMs;
+	let polls = 0;
+	const result = await waitForCycleGates({
+		probe: async () => {
+			polls++;
+			if (polls < 3) {
+				return {
+					phase: "degraded",
+					gates: ["stale_session_identity"],
+					gateObservations: [
+						{
+							gate: "stale_session_identity",
+							observedSince,
+							sampledAgeMs: 5_000 + polls * 1_000,
+							basis: "sampled",
+						},
+					],
+					generatedAt: new Date(clock).toISOString(),
+				};
+			}
+			return { phase: "idle", gates: [], generatedAt: new Date(clock).toISOString() };
+		},
+		socketPath: "/tmp/gateway.sock",
+		settleMs: 5_000,
+		pollMs: 1_000,
+		now: () => clock,
+		sleep: async (ms) => {
+			clock += ms;
+		},
+	});
+	expect(result.outcome).toBe("settled");
+	expect(result.polls).toBe(3);
+	expect(result.waitedMs).toBe(2_000);
+	expect(result.blocked).toEqual([]);
+	expect(result.initiallyBlocked).toEqual([
+		{
+			gate: "stale_session_identity",
+			observedSince,
+			elapsedMs: 6_000,
+			basis: "sampled",
+		},
+	]);
+});
+
+test("post-restart cycle settle reports a healthy first read without waiting", async () => {
+	let polls = 0;
+	let slept = false;
+	const result = await waitForCycleGates({
+		probe: async () => {
+			polls++;
+			return { phase: "idle", gates: [] };
+		},
+		socketPath: "/tmp/gateway.sock",
+		settleMs: 5_000,
+		pollMs: 1_000,
+		now: () => 0,
+		sleep: async () => {
+			slept = true;
+		},
+	});
+	expect(result.outcome).toBe("healthy");
+	expect(polls).toBe(1);
+	expect(result.polls).toBe(1);
+	expect(result.waitedMs).toBe(0);
+	expect(slept).toBe(false);
+});
+
+test("post-restart cycle settle fails at the deadline with blocked gate names and durations", async () => {
+	const startMs = Date.parse("2026-12-22T10:00:00.000Z");
+	const observedSince = new Date(startMs - 12_000).toISOString();
+	let clock = startMs;
+	const result = await waitForCycleGates({
+		probe: async () => ({
+			phase: "degraded",
+			gates: ["stale_session_identity", "memory_closure_blocked"],
+			gateObservations: [{ gate: "stale_session_identity", observedSince, sampledAgeMs: 12_000, basis: "sampled" }],
+			generatedAt: new Date(clock).toISOString(),
+		}),
+		socketPath: "/tmp/gateway.sock",
+		settleMs: 3_000,
+		pollMs: 1_000,
+		now: () => clock,
+		sleep: async (ms) => {
+			clock += ms;
+		},
+	});
+	expect(result.outcome).toBe("blocked");
+	expect(result.polls).toBe(4);
+	expect(result.waitedMs).toBe(3_000);
+	expect(result.blocked).toEqual([
+		{ gate: "stale_session_identity", observedSince, elapsedMs: 12_000, basis: "sampled" },
+		{
+			gate: "memory_closure_blocked",
+			observedSince: new Date(startMs).toISOString(),
+			elapsedMs: 3_000,
+			basis: "first-seen-during-check",
+		},
+	]);
+	const detail = describeBlockedRestartCycle(result);
+	expect(detail).toContain(`stale_session_identity (observedSince=${observedSince} elapsedMs=12000 basis=sampled)`);
+	expect(detail).toContain(
+		`memory_closure_blocked (observedSince=${new Date(startMs).toISOString()} elapsedMs=3000 basis=first-seen-during-check)`,
+	);
+});
+
+test("post-restart cycle verification records a cleared initial gate as settled", async () => {
+	const { home, cleanup } = await tempHome();
+	let probes = 0;
+	const observedSince = "2026-12-22T09:59:00.000Z";
+	const host = await fakeHost({
+		home,
+		cycleProbe: async () => {
+			probes++;
+			if (probes === 1)
+				return {
+					phase: "degraded",
+					gates: ["memory_closure_blocked"],
+					gateObservations: [{ gate: "memory_closure_blocked", observedSince, sampledAgeMs: 60_000, basis: "sampled" }],
+					generatedAt: "2026-12-22T10:00:00.000Z",
+				};
+			return { phase: "idle", gates: [], generatedAt: "2026-12-22T10:00:01.000Z" };
+		},
+	});
+	try {
+		const receipt = await runRestartStack({
+			...host.options,
+			id: "cycle-settled",
+			cycleSettleMs: 5_000,
+			cyclePollMs: 1_000,
+		});
+		expect(receipt.state).toBe("ok");
+		expect(receipt.cycle?.outcome).toBe("settled");
+		expect(receipt.cycle?.polls).toBe(2);
+		expect(receipt.cycle?.blocked).toEqual([]);
+		expect(receipt.cycle?.initiallyBlocked).toEqual([
+			{ gate: "memory_closure_blocked", observedSince, elapsedMs: 60_000, basis: "sampled" },
+		]);
+		const rendered = renderRestartReceipt(receipt);
+		expect(rendered).toContain("cycle: settled waitedMs=1000 polls=2");
+		expect(rendered).toContain(
+			`cycle initially blocked: memory_closure_blocked (observedSince=${observedSince} elapsedMs=60000 basis=sampled)`,
+		);
+	} finally {
+		await host.close();
+		await cleanup();
+	}
+});
+
+test("post-restart cycle verification fails on persistent gates and bounds the wait by env config", async () => {
+	const { home, cleanup } = await tempHome();
+	const observedSince = "2026-12-22T09:59:00.000Z";
+	const host = await fakeHost({
+		home,
+		cycleProbe: async () => ({
+			phase: "degraded",
+			gates: ["stale_session_identity"],
+			gateObservations: [{ gate: "stale_session_identity", observedSince, sampledAgeMs: 60_000, basis: "sampled" }],
+			generatedAt: "2026-12-22T10:00:00.000Z",
+		}),
+	});
+	try {
+		const receipt = await runRestartStack({
+			...host.options,
+			id: "cycle-blocked",
+			env: { ...host.options.env, [RESTART_CYCLE_SETTLE_ENV]: "2000" },
+			cyclePollMs: 1_000,
+		});
+		expect(receipt.state).toBe("failed");
+		expect(receipt.cycle?.outcome).toBe("blocked");
+		expect(receipt.cycle?.polls).toBe(3);
+		expect(receipt.cycle?.waitedMs).toBe(2_000);
+		expect(receipt.detail).toContain(
+			`stale_session_identity (observedSince=${observedSince} elapsedMs=60000 basis=sampled)`,
+		);
+		const rendered = renderRestartReceipt(receipt);
+		expect(rendered).toContain("cycle: blocked waitedMs=2000 polls=3");
+		expect(rendered).toContain(
+			`cycle still blocked: stale_session_identity (observedSince=${observedSince} elapsedMs=60000 basis=sampled)`,
+		);
+	} finally {
+		await host.close();
+		await cleanup();
+	}
 });

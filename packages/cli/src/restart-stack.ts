@@ -13,7 +13,7 @@ import {
 	leaseHeld,
 	readLeaseOwner,
 } from "@gajae-gateway/home";
-import { ProtocolError } from "@gajae-gateway/protocol";
+import { type CycleGateObservation, ProtocolError } from "@gajae-gateway/protocol";
 import { GajaewayClient } from "@gajae-gateway/sdk";
 
 import { flipGjcPin } from "./gjc-install";
@@ -59,6 +59,47 @@ export interface RestartDrainLease {
 
 export type RestartTrigger = "update" | "manual";
 
+/** Active gate attribution reported by the post-restart ops.cycle check. */
+export interface RestartBlockedGate {
+	readonly gate: string;
+	/** First-observed active timestamp, from persisted gate observations when available. */
+	readonly observedSince: string;
+	/** Elapsed milliseconds from observedSince; sampled age, not proven continuous downtime. */
+	readonly elapsedMs: number;
+	readonly basis: "sampled" | "first-seen-during-check";
+}
+
+export type RestartCycleOutcome = "healthy" | "settled" | "blocked";
+
+/** Result of the bounded post-restart ops.cycle gate check. */
+export interface RestartCycleVerification {
+	readonly outcome: RestartCycleOutcome;
+	readonly waitedMs: number;
+	readonly polls: number;
+	readonly initiallyBlocked: readonly RestartBlockedGate[];
+	readonly blocked: readonly RestartBlockedGate[];
+	readonly error?: string;
+}
+
+/** Minimal gate projection consumed from ops.cycle (newer gateways include observations). */
+export interface CycleGateSnapshot {
+	readonly phase?: string;
+	readonly gates: readonly string[];
+	readonly gateObservations?: readonly CycleGateObservation[];
+	readonly generatedAt?: string;
+}
+
+export type CycleGateProbe = (socketPath: string) => Promise<CycleGateSnapshot>;
+
+export interface WaitForCycleGatesOptions {
+	readonly probe: CycleGateProbe;
+	readonly socketPath: string;
+	readonly settleMs: number;
+	readonly pollMs: number;
+	readonly now?: () => number;
+	readonly sleep?: (ms: number) => Promise<void>;
+}
+
 export interface RestartStep {
 	readonly label: string;
 	/** The final service-manager command; update broker receipts separately record agent sync. */
@@ -99,6 +140,8 @@ export interface RestartReceipt {
 	detail?: string;
 	/** Warning for a safe, narrowly-scoped transition from a pre-drain gateway release. */
 	warning?: string;
+	/** Post-restart ops.cycle gate verification and settle outcome. */
+	cycle?: RestartCycleVerification;
 	readonly steps: RestartStep[];
 }
 
@@ -161,10 +204,30 @@ export interface RunRestartOptions {
 	readonly launchAgentsDir?: string;
 	readonly binDir?: string;
 	readonly unitDir?: string;
+	/**
+	 * Bounded post-restart settle window (ms) for ops.cycle gates after all
+	 * services verify. Defaults to RESTART_CYCLE_SETTLE_DEFAULT_MS (90s); the
+	 * environment variable GAJAEWAY_RESTART_CYCLE_SETTLE_MS overrides it
+	 * (0..300000). Expiry with blocked gates fails the receipt; gates are never hidden.
+	 */
+	readonly cycleSettleMs?: number;
+	/** Poll interval (ms) for the post-restart cycle gate check; defaults to 1000ms. */
+	readonly cyclePollMs?: number;
+	/** Test seam for the post-restart ops.cycle gate probe. */
+	readonly cycleProbe?: CycleGateProbe;
 }
 
 const RECEIPT_FILE = "restart-stack.json";
 const VERIFY_TIMEOUT_MS = 90_000;
+/**
+ * Bounded post-restart ops.cycle gate settle window. The supervisor polls the
+ * gateway projection after the stack verifies and still fails when gates
+ * remain blocked at expiry, naming each gate with its observed age.
+ */
+export const RESTART_CYCLE_SETTLE_DEFAULT_MS = 90_000;
+export const RESTART_CYCLE_SETTLE_MAX_MS = 300_000;
+export const RESTART_CYCLE_SETTLE_ENV = "GAJAEWAY_RESTART_CYCLE_SETTLE_MS";
+export const RESTART_CYCLE_POLL_DEFAULT_MS = 1_000;
 const POLL_MS = 1_000;
 const RESTART_DRAIN_WAIT_MS = 120_000;
 const RESTART_DRAIN_REQUEST_TIMEOUT_MS = RESTART_DRAIN_WAIT_MS + 15_000;
@@ -215,6 +278,143 @@ export async function readRestartReceipt(home: string): Promise<RestartReceipt |
 		throw error;
 	}
 	return JSON.parse(raw) as RestartReceipt;
+}
+
+function parseEnvCycleSettleMs(raw: string | undefined): number | undefined {
+	if (raw === undefined) return undefined;
+	const trimmed = raw.trim();
+	if (!/^\d+$/.test(trimmed)) return undefined;
+	const value = Number(trimmed);
+	if (!Number.isSafeInteger(value)) return undefined;
+	return Math.min(value, RESTART_CYCLE_SETTLE_MAX_MS);
+}
+
+function configuredCycleSettleMs(options: RunRestartOptions): number {
+	if (options.cycleSettleMs !== undefined && Number.isFinite(options.cycleSettleMs))
+		return Math.min(Math.max(0, Math.floor(options.cycleSettleMs)), RESTART_CYCLE_SETTLE_MAX_MS);
+	const env = options.env ?? process.env;
+	return parseEnvCycleSettleMs(env[RESTART_CYCLE_SETTLE_ENV]) ?? RESTART_CYCLE_SETTLE_DEFAULT_MS;
+}
+
+function configuredCyclePollMs(options: RunRestartOptions): number {
+	const raw = options.cyclePollMs;
+	if (raw === undefined || !Number.isFinite(raw)) return RESTART_CYCLE_POLL_DEFAULT_MS;
+	return Math.max(1, Math.floor(raw));
+}
+
+async function defaultCycleGateProbe(socketPath: string): Promise<CycleGateSnapshot> {
+	const client = await GajaewayClient.connectSocket(socketPath, {
+		clientName: "gajaeway-restart-healthcheck",
+		negotiationTimeoutMs: 5_000,
+		requestTimeoutMs: 5_000,
+	});
+	try {
+		// Explicit parameters keep the probe a paged snapshot instead of a
+		// parameterless legacy request that fails above the default session page.
+		return await client.opsCycle({});
+	} finally {
+		await client.close();
+	}
+}
+
+function blockedGateReports(
+	snapshot: CycleGateSnapshot,
+	nowMs: number,
+	firstSeen: Map<string, string>,
+): RestartBlockedGate[] {
+	const observations = new Map<string, CycleGateObservation>();
+	for (const observation of snapshot.gateObservations ?? []) observations.set(observation.gate, observation);
+	return snapshot.gates.map((gate) => {
+		const observation = observations.get(gate);
+		if (observation !== undefined) {
+			return {
+				gate,
+				observedSince: observation.observedSince,
+				elapsedMs: Math.max(0, Math.round(observation.sampledAgeMs)),
+				basis: "sampled",
+			};
+		}
+		let observedSince = firstSeen.get(gate);
+		if (observedSince === undefined) {
+			observedSince = snapshot.generatedAt ?? new Date(nowMs).toISOString();
+			firstSeen.set(gate, observedSince);
+		}
+		const sinceMs = Date.parse(observedSince);
+		return {
+			gate,
+			observedSince,
+			elapsedMs: Number.isFinite(sinceMs) ? Math.max(0, nowMs - sinceMs) : 0,
+			basis: "first-seen-during-check",
+		};
+	});
+}
+
+/**
+ * Polls ops.cycle gates for a bounded settle window. A blocked first read is
+ * never reported healthy: it waits for gates to clear, then distinguishes a
+ * delayed clear (`settled`) from a healthy first read, and otherwise fails
+ * with each still-blocked gate's first-observed timestamp and elapsed age.
+ */
+export async function waitForCycleGates(options: WaitForCycleGatesOptions): Promise<RestartCycleVerification> {
+	const now = options.now ?? Date.now;
+	const sleep = options.sleep ?? ((ms: number) => Bun.sleep(ms));
+	const settleMs = Math.max(0, Math.floor(options.settleMs));
+	const pollMs = Math.max(1, Math.floor(options.pollMs));
+	const startedAt = now();
+	const deadline = startedAt + settleMs;
+	const firstSeen = new Map<string, string>();
+	let polls = 0;
+	let initiallyBlocked: RestartBlockedGate[] = [];
+	let lastBlocked: RestartBlockedGate[] = [];
+	let sawBlocked = false;
+	let lastError: string | undefined;
+	for (;;) {
+		polls++;
+		try {
+			const snapshot = await options.probe(options.socketPath);
+			lastError = undefined;
+			if (snapshot.gates.length === 0) {
+				return {
+					outcome: sawBlocked ? "settled" : "healthy",
+					waitedMs: Math.max(0, now() - startedAt),
+					polls,
+					initiallyBlocked,
+					blocked: [],
+				};
+			}
+			sawBlocked = true;
+			const blocked = blockedGateReports(snapshot, now(), firstSeen);
+			if (initiallyBlocked.length === 0) initiallyBlocked = blocked;
+			lastBlocked = blocked;
+		} catch (error) {
+			lastError = error instanceof Error ? error.message : String(error);
+		}
+		const remaining = deadline - now();
+		if (remaining <= 0) break;
+		await sleep(Math.min(pollMs, remaining));
+	}
+	return {
+		outcome: "blocked",
+		waitedMs: Math.max(0, now() - startedAt),
+		polls,
+		initiallyBlocked,
+		blocked: lastBlocked,
+		...(lastError === undefined ? {} : { error: lastError }),
+	};
+}
+
+function formatBlockedGateList(gates: readonly RestartBlockedGate[]): string {
+	return gates
+		.map((gate) => `${gate.gate} (observedSince=${gate.observedSince} elapsedMs=${gate.elapsedMs} basis=${gate.basis})`)
+		.join("; ");
+}
+
+/** Failure detail naming each still-blocked gate with its observed age. */
+export function describeBlockedRestartCycle(cycle: RestartCycleVerification): string {
+	const suffix = cycle.error === undefined ? "" : `; last probe error: ${cycle.error}`;
+	if (cycle.blocked.length > 0)
+		return `ops cycle gates still blocked after ${cycle.waitedMs}ms: ${formatBlockedGateList(cycle.blocked)}${suffix}`;
+	return `ops cycle health check failed after ${cycle.waitedMs}ms: ${cycle.error ?? "no cycle snapshot observed"}`;
 }
 
 async function writeReceipt(home: string, receipt: RestartReceipt): Promise<void> {
@@ -1378,6 +1578,25 @@ async function runRestartStackWithLease(
 		markDrainReleasePending(receipt, gatewayRestarted);
 		await writeReceipt(options.home, receipt);
 	}
+	if (receipt.state === "running" && !brokerRecoveredContinuation && gatewayRestarted) {
+		// Service verification only proves processes restarted. Gates are polled
+		// for a bounded settle window and never hidden: a blocked first read is
+		// not success, and expiry still fails the receipt with gate ages.
+		const cycle = await waitForCycleGates({
+			probe: options.cycleProbe ?? defaultCycleGateProbe,
+			socketPath: options.gatewaySocketPath ?? env.GAJAEWAY_SOCKET_PATH ?? join(options.home, "gateway.sock"),
+			settleMs: configuredCycleSettleMs(options),
+			pollMs: configuredCyclePollMs(options),
+			now,
+			sleep,
+		});
+		receipt.cycle = cycle;
+		if (cycle.outcome === "blocked") {
+			receipt.state = "failed";
+			receipt.detail = describeBlockedRestartCycle(cycle);
+		}
+		await writeReceipt(options.home, receipt);
+	}
 	if (brokerRecoveredContinuation && receipt.state === "running") receipt.state = "failed";
 	if (receipt.state !== "running") receipt.finishedAt = new Date(now()).toISOString();
 	markDrainReleasePending(receipt, gatewayRestarted);
@@ -1596,6 +1815,7 @@ export async function launchRestartStack(
 			options.binDir,
 			gatewaySocketPath,
 			options.gjcVersionToPinAfterBrokerRestart,
+			workerEnv[RESTART_CYCLE_SETTLE_ENV],
 		);
 		const spawnOptions = {
 			detached: true,
@@ -1688,6 +1908,7 @@ export function supervisorArgv(
 	binDir?: string,
 	gatewaySocketPath?: string,
 	gjcVersionToPinAfterBrokerRestart?: string,
+	cycleSettleMsEnv?: string,
 ): string[] {
 	if (platform === "darwin") return [...worker];
 	return [
@@ -1703,6 +1924,7 @@ export function supervisorArgv(
 		...(gjcVersionToPinAfterBrokerRestart === undefined
 			? []
 			: [`--setenv=GAJAEWAY_GJC_VERSION_TO_PIN=${gjcVersionToPinAfterBrokerRestart}`]),
+		...(cycleSettleMsEnv === undefined ? [] : [`--setenv=${RESTART_CYCLE_SETTLE_ENV}=${cycleSettleMsEnv}`]),
 		"--",
 		...worker,
 	];
@@ -1730,6 +1952,18 @@ export function renderRestartReceipt(
 		`finishedAt: ${receipt.finishedAt ?? "-"}`,
 		...(receipt.detail === undefined ? [] : [`detail: ${receipt.detail}`]),
 		...(receipt.warning === undefined ? [] : [`warning: ${receipt.warning}`]),
+		...(receipt.cycle === undefined
+			? []
+			: [
+					`cycle: ${receipt.cycle.outcome} waitedMs=${receipt.cycle.waitedMs} polls=${receipt.cycle.polls}`,
+					...(receipt.cycle.initiallyBlocked.length === 0
+						? []
+						: [`cycle initially blocked: ${formatBlockedGateList(receipt.cycle.initiallyBlocked)}`]),
+					...(receipt.cycle.blocked.length === 0
+						? []
+						: [`cycle still blocked: ${formatBlockedGateList(receipt.cycle.blocked)}`]),
+					...(receipt.cycle.error === undefined ? [] : [`cycle error: ${receipt.cycle.error}`]),
+				]),
 	];
 	for (const step of receipt.steps) {
 		const facts = [
