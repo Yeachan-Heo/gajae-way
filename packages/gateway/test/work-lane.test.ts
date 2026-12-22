@@ -2344,7 +2344,14 @@ async function disposableFixture(
 }
 function createMonitorFixture(
 	f: Awaited<ReturnType<typeof fixture>>,
-	input: { id: string; name: string; eventType: string; channelId: string; target?: OriginRef },
+	input: {
+		id: string;
+		name: string;
+		eventType: string;
+		channelId: string;
+		target?: OriginRef;
+		canonicalRepository?: string;
+	},
 ): { origin: OriginRef; sessionId: string } {
 	f.db.transaction((tx) =>
 		f.db.monitors.create(tx, {
@@ -2362,6 +2369,7 @@ function createMonitorFixture(
 			modelJson: null,
 			serviceTier: null,
 			procedureFilesJson: null,
+			canonicalRepository: input.canonicalRepository ?? null,
 		}),
 	);
 	const monitorOrigin = monitorSessionOrigin(input.id, input.eventType);
@@ -2641,11 +2649,11 @@ test("dispose lets a repo monitor session act for lanes under its repo prefix", 
 	expect(f.job("clawhip-release").state).toBe("disposed");
 });
 
-test("dispose lets a repo monitor act when the lane's persisted repository matches", async () => {
+test("dispose lets a repo monitor act when the lane's persisted repository matches the legacy basename", async () => {
 	const f = await disposableFixture(false, { name: "clawhip-release", repository: "org/clawhip" });
 	const monitor = createMonitorFixture(f, {
 		id: "monitor-clawhip",
-		name: "repo-followup-org/clawhip",
+		name: "repo-followup-clawhip",
 		eventType: "repo-followup.clawhip.hourly",
 		channelId: "clawhip-channel",
 	});
@@ -2654,35 +2662,92 @@ test("dispose lets a repo monitor act when the lane's persisted repository match
 	expect(f.job("clawhip-release").state).toBe("disposed");
 });
 
-test("dispose lets a repo monitor act on an exact full repository identity without a name match", async () => {
+test("dispose lets a repo monitor act on an exact canonical repository identity without a name match", async () => {
 	const f = await disposableFixture(false, {
 		name: "release",
 		repository: "https://github.com/acme/clawhip.git",
 	});
 	const monitor = createMonitorFixture(f, {
 		id: "monitor-clawhip",
-		name: "repo-followup-acme/clawhip",
+		name: "repo-followup-clawhip",
 		eventType: "repo-followup.clawhip.hourly",
 		channelId: "clawhip-channel",
+		canonicalRepository: "acme/clawhip",
 	});
 	const result = await f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId });
 	expect(result.disposition.actor).toBe(originKey(monitor.origin));
 	expect(f.job("release").state).toBe("disposed");
 });
 
+test("dispose matches canonical monitor identity against SCP and local-path repository forms", async () => {
+	const scp = await disposableFixture(false, {
+		name: "release",
+		repository: "git@github.com:Acme/Clawhip.git",
+	});
+	const scpMonitor = createMonitorFixture(scp, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "https://github.com/acme/clawhip.git",
+	});
+	const scpResult = await scp.manager.dispose({ ...scp.params, callerSessionId: scpMonitor.sessionId });
+	expect(scpResult.disposition.actor).toBe(originKey(scpMonitor.origin));
+	expect(scp.job("release").state).toBe("disposed");
+
+	const local = await disposableFixture(false, {
+		name: "release",
+		repository: "/srv/repositories/acme/clawhip",
+	});
+	const localMonitor = createMonitorFixture(local, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "acme/clawhip",
+	});
+	const localResult = await local.manager.dispose({ ...local.params, callerSessionId: localMonitor.sessionId });
+	expect(localResult.disposition.actor).toBe(originKey(localMonitor.origin));
+	expect(local.job("release").state).toBe("disposed");
+});
+
 test("dispose denies a repo monitor for the same basename under another owner", async () => {
 	const f = await disposableFixture(false, {
-		name: "repo-release",
-		repository: "https://github.com/other-owner/repo.git",
+		name: "clawhip-release",
+		repository: "https://github.com/other-owner/clawhip.git",
 	});
 	const monitor = createMonitorFixture(f, {
-		id: "monitor-repo",
-		name: "repo-followup-repo",
-		eventType: "repo-followup.repo.hourly",
-		channelId: "repo-channel",
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "acme/clawhip",
 	});
 	await expect(f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId })).rejects.toThrow("owning");
-	expect(f.job("repo-release").state).toBe("awaiting_operator");
+	expect(f.job("clawhip-release").state).toBe("awaiting_operator");
+});
+
+test("dispose denies a legacy repo monitor when the persisted owner contradicts an observed identity", async () => {
+	const f = await disposableFixture(false, {
+		name: "clawhip-release",
+		repository: "https://github.com/other-owner/clawhip.git",
+	});
+	// Another monitor has already bound this basename slug to acme/clawhip.
+	createMonitorFixture(f, {
+		id: "monitor-clawhip-canonical",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "acme/clawhip",
+	});
+	const legacy = createMonitorFixture(f, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+	});
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: legacy.sessionId })).rejects.toThrow("owning");
+	expect(f.job("clawhip-release").state).toBe("awaiting_operator");
 });
 
 test("dispose denies a repo monitor that only shares the lane owner's publication target", async () => {

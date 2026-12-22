@@ -57,6 +57,7 @@ import {
 } from "@gajae-gateway/subsession";
 import type { GjcModelSelection, WorkCommonsConfig } from "../config";
 import { buildDeliveryPayload } from "../delivery/delivery";
+import { normalizeRepositoryIdentity } from "../repository-identity";
 import { BrokerAuthorityError, type Store } from "../store";
 import { ANSWER_CHECK_MS } from "../store/groups/answers";
 import {
@@ -1203,12 +1204,23 @@ export class WorkLaneManager {
 		} catch {
 			/* An invalid publication target cannot authorize a lane operation. */
 		}
-		const scope = monitorRepoScope(monitor.name, monitor.event_types_json);
+		const scope = monitorRepoScope(monitor.name, monitor.event_types_json, monitor.canonical_repository);
 		const repository = job?.lane.repository?.trim();
-		// A persisted repository is only operated on with positive full-identity
-		// proof. A shared publication target is delivery scope, not repo ownership,
-		// and a basename slug never proves full repository scope.
-		if (repository) return scope !== undefined && laneRepositoryMatchesMonitorScope(repository, scope);
+		// A shared publication target is delivery scope, not repo ownership. A lane
+		// that persists a repository must prove repository scope before any name or
+		// path prefix can authorize it.
+		if (repository) {
+			if (!scope) return false;
+			if (scope.identity !== undefined) return normalizeRepositoryIdentity(repository) === scope.identity;
+			// Legacy monitors without a canonical identity keep the documented
+			// basename fallback, but a persisted owner/identity that contradicts an
+			// identity already observed for this basename is denied outright.
+			if (legacyRepositoryBasename(repository) !== scope.slug) return false;
+			const observed = observedRepositoryIdentities(this.#db.monitors.rows(), scope.slug);
+			if (!observed.length) return true;
+			const laneIdentity = normalizeRepositoryIdentity(repository);
+			return laneIdentity !== undefined && observed.every((identity) => identity === laneIdentity);
+		}
 		// No persisted repository: only the configured-owner legacy exception may act.
 		// A lane owned by the configured owner is the legacy `ch-`/`clawhip-` shape.
 		if (ownerKey !== undefined && configuredOwnerKey !== undefined && ownerKey === configuredOwnerKey) return true;
@@ -6109,11 +6121,13 @@ function invalid(field: string): never {
 type MonitorRepoScope = {
 	/** The configured token with any `.git` suffix and trailing separators removed, case preserved. */
 	readonly token: string;
-	/** Canonical lowercased `owner/repo` identity when the token names a full repository. */
+	/** Lowercased configured token used by legacy basename/name fallback. */
+	readonly slug: string;
+	/** Canonical lowercased `owner/repo` identity from the monitor column or a full token. */
 	readonly identity?: string;
 };
 
-function monitorRepoScope(name: string, eventTypesJson: string): MonitorRepoScope | undefined {
+function monitorRepoTokens(name: string, eventTypesJson: string): string[] {
 	const candidates = [name];
 	try {
 		const parsed = JSON.parse(eventTypesJson) as unknown;
@@ -6121,6 +6135,7 @@ function monitorRepoScope(name: string, eventTypesJson: string): MonitorRepoScop
 	} catch {
 		/* An unparseable event list cannot contribute a repository scope. */
 	}
+	const tokens: string[] = [];
 	for (const candidate of candidates) {
 		const nameMatch = /^repo-followup-(.+)$/i.exec(candidate);
 		const eventMatch = /^repo-followup\.([^.]+)/i.exec(candidate);
@@ -6128,62 +6143,50 @@ function monitorRepoScope(name: string, eventTypesJson: string): MonitorRepoScop
 			?.trim()
 			.replace(/[\\/]+$/, "")
 			.replace(/\.git$/i, "");
-		if (!token) continue;
-		return { token, identity: canonicalRepoIdentity(token) };
+		if (token) tokens.push(token);
 	}
-	return undefined;
+	return tokens;
 }
 
-/** Only an exact `owner/repo` token is a canonical full identity; local paths and slugs are not. */
-function canonicalRepoIdentity(value: string): string | undefined {
-	if (
-		value.includes("\\") ||
-		value.startsWith("/") ||
-		value.startsWith("./") ||
-		value.startsWith("../") ||
-		value.startsWith("~")
-	)
-		return undefined;
-	const parts = value.split("/");
-	if (parts.length !== 2 || !parts[0] || !parts[1]) return undefined;
-	if (parts.some((part) => part === "." || part === "..")) return undefined;
-	return `${parts[0]}/${parts[1]}`.toLowerCase();
+function monitorRepoScope(
+	name: string,
+	eventTypesJson: string,
+	canonicalRepository: string | null | undefined,
+): MonitorRepoScope | undefined {
+	const token = monitorRepoTokens(name, eventTypesJson)[0];
+	const canonical = canonicalRepository ? normalizeRepositoryIdentity(canonicalRepository) : undefined;
+	const tokenIdentity = token ? normalizeRepositoryIdentity(token) : undefined;
+	const identity = canonical ?? tokenIdentity;
+	if (!token && !identity) return undefined;
+	const resolvedToken = token ?? identity!;
+	return { token: resolvedToken, slug: resolvedToken.toLowerCase(), identity };
 }
 
-/** Canonical `owner/repo` identity of a persisted lane; local filesystem paths do not qualify. */
-function laneRepositoryIdentity(repository: string): string | undefined {
-	const trimmed = repository.trim().replace(/[\\/]+$/, "");
-	if (
-		isAbsolute(trimmed) ||
-		trimmed.startsWith("./") ||
-		trimmed.startsWith("../") ||
-		trimmed.startsWith("~") ||
-		/^[A-Za-z]:[\\/]/.test(trimmed)
-	)
-		return undefined;
-	if (trimmed.includes("://")) {
-		try {
-			const path = new URL(trimmed).pathname.replace(/^\/+/, "").replace(/\.git$/i, "");
-			return canonicalRepoIdentity(path);
-		} catch {
-			/* An invalid URL cannot prove repository scope. */
-		}
-		return undefined;
-	}
-	// SCP-style Git URL: git@host:owner/repo.git.
-	const scp = /^(?:[^@/\s]+@)?([^:/\s]+):(.+)$/.exec(trimmed);
-	if (scp) {
-		const identity = canonicalRepoIdentity(scp[2]!.replace(/^\/+/, "").replace(/\.git$/i, ""));
-		if (identity !== undefined) return identity;
-	}
-	return canonicalRepoIdentity(trimmed.replace(/\.git$/i, ""));
+function legacyRepositoryBasename(repository: string): string | undefined {
+	const normalized = repository
+		.trim()
+		.toLowerCase()
+		.replace(/[\\/]+$/, "")
+		.replace(/\.git$/, "");
+	return normalized.split(/[\\/]+/).pop();
 }
 
-function laneRepositoryMatchesMonitorScope(repository: string, scope: MonitorRepoScope): boolean {
-	// A local filesystem path is not a repository slug: a basename segment never
-	// proves the full repository scope a repo-followup monitor claims.
-	const identity = laneRepositoryIdentity(repository);
-	return identity !== undefined && scope.identity !== undefined && identity === scope.identity;
+/** Any canonical identity already observed for this basename slug, across monitor config and names. */
+function observedRepositoryIdentities(
+	rows: readonly { name: string; event_types_json: string; canonical_repository: string | null }[],
+	slug: string,
+): string[] {
+	const identities = new Set<string>();
+	const add = (value: string | null | undefined) => {
+		if (!value) return;
+		const identity = normalizeRepositoryIdentity(value);
+		if (identity !== undefined && identity.split("/").pop() === slug) identities.add(identity);
+	};
+	for (const row of rows) {
+		add(row.canonical_repository);
+		for (const token of monitorRepoTokens(row.name, row.event_types_json)) add(token);
+	}
+	return [...identities];
 }
 
 /**

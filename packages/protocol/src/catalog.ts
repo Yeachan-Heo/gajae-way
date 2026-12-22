@@ -800,6 +800,8 @@ export interface MonitorSpec {
 	 * suppressed per monitor, target origin and fact. See issue #930.
 	 */
 	readonly changeOnlyPolicy?: boolean;
+	/** Canonical lowercased `owner/repo` repository identity this monitor's repo scope is bound to. */
+	readonly canonicalRepository?: string;
 	readonly enabled?: boolean;
 }
 
@@ -823,8 +825,11 @@ export interface MonitorInvalidRecord {
 	readonly loadable: boolean;
 }
 
-export interface MonitorUpdateParams extends Partial<Omit<MonitorSpec, "trigger" | "contextRollTokens">> {
+export interface MonitorUpdateParams
+	extends Partial<Omit<MonitorSpec, "trigger" | "contextRollTokens" | "canonicalRepository">> {
 	readonly monitorId: string;
+	/** Null clears the monitor's canonical repository identity. */
+	readonly canonicalRepository?: string | null;
 	/** Null clears the observed-usage roll threshold on update. */
 	readonly contextRollTokens?: number | null;
 	/** Replace the trigger spec; use schedule to change only a cron schedule. */

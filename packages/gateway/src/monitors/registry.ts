@@ -16,6 +16,7 @@ import {
 	type TriggerSpec,
 	validateOriginRef,
 } from "@gajae-gateway/protocol";
+import { normalizeRepositoryIdentity } from "../repository-identity";
 import type { Store } from "../store";
 import type { MonitorCronState } from "../store/groups/monitors";
 import { coverageEnabledKey, coverageInterval } from "../store/monitor-coverage";
@@ -234,6 +235,7 @@ const MONITOR_UPDATE_FIELDS = new Set([
 	"procedureFiles",
 	"publication",
 	"changeOnlyPolicy",
+	"canonicalRepository",
 ]);
 /** Durable unresolved interval recorded when a native checkpoint cannot be admitted as trusted evidence. */
 export interface MonitorCoverageObligation {
@@ -270,6 +272,10 @@ export class MonitorRegistry {
 					? { ...normalizedTrigger, timezone: normalizedTrigger.timezone ?? localTimezone() }
 					: normalizedTrigger;
 		const instruction = spec.instruction?.trim() || undefined;
+		const canonicalRepository =
+			spec.canonicalRepository === undefined ? undefined : normalizeRepositoryIdentity(spec.canonicalRepository);
+		if (spec.canonicalRepository !== undefined && canonicalRepository === undefined)
+			throw new Error("monitor canonicalRepository must identify an owner/repo repository");
 		const procedureFiles = spec.procedureFiles?.length ? spec.procedureFiles.map((file) => file.trim()) : undefined;
 		const reportTo = spec.reportTo !== undefined ? spec.reportTo : defaultReportTo(spec.channelTarget);
 		const publication = spec.publication ?? legacyPublication(spec.channelTarget);
@@ -282,6 +288,7 @@ export class MonitorRegistry {
 			enabled: spec.enabled ?? true,
 			changeOnlyPolicy: spec.changeOnlyPolicy ?? false,
 			instruction,
+			canonicalRepository,
 			procedureFiles,
 			reportTo,
 			publication,
@@ -308,6 +315,7 @@ export class MonitorRegistry {
 				procedureFilesJson: procedureFiles ? JSON.stringify(procedureFiles) : null,
 				publicationJson,
 				changeOnlyPolicy: record.changeOnlyPolicy,
+				canonicalRepository: canonicalRepository ?? null,
 			});
 			if (spec.reportTo !== undefined) {
 				this.#database.core.metaSet(reportToKey, JSON.stringify(spec.reportTo));
@@ -478,6 +486,20 @@ export class MonitorRegistry {
 			const instruction = Object.hasOwn(patch, "instruction")
 				? patch.instruction?.trim() || undefined
 				: current.instruction;
+			const canonicalRepository = Object.hasOwn(patch, "canonicalRepository")
+				? patch.canonicalRepository === null || patch.canonicalRepository === undefined
+					? undefined
+					: typeof patch.canonicalRepository === "string"
+						? normalizeRepositoryIdentity(patch.canonicalRepository)
+						: undefined
+				: current.canonicalRepository;
+			if (
+				Object.hasOwn(patch, "canonicalRepository") &&
+				patch.canonicalRepository !== null &&
+				patch.canonicalRepository !== undefined &&
+				canonicalRepository === undefined
+			)
+				throw new Error("monitor canonicalRepository must identify an owner/repo repository");
 			if (patch.procedureFiles !== undefined) validateProcedureFiles(patch.procedureFiles);
 			const procedureFiles = Object.hasOwn(patch, "procedureFiles")
 				? patch.procedureFiles?.length
@@ -522,6 +544,7 @@ export class MonitorRegistry {
 				...routing,
 				trigger,
 				instruction,
+				canonicalRepository,
 				procedureFiles,
 				contextRollTokens,
 				reportTo,
@@ -615,6 +638,7 @@ export class MonitorRegistry {
 				procedureFilesJson: procedureFiles ? JSON.stringify(procedureFiles) : null,
 				publicationJson,
 				changeOnlyPolicy: updated.changeOnlyPolicy,
+				canonicalRepository: canonicalRepository ?? null,
 			});
 			if (!persisted) return undefined;
 			const coverageKey = coverageEnabledKey(current.monitorId);
@@ -838,6 +862,7 @@ function rowToRecord(
 					: parseReportToBinding(reportToJson),
 		publication: row.publication_json === null ? legacyPublication(channelTarget) : JSON.parse(row.publication_json),
 		changeOnlyPolicy: Boolean(row.change_only_policy),
+		canonicalRepository: row.canonical_repository ?? undefined,
 		createdAt: row.created_at,
 	};
 	validateSpec(record, { checkCoverageCheckpoints });
@@ -955,6 +980,12 @@ export function validateSpec(spec: MonitorSpec, options: { checkCoverageCheckpoi
 		throw new Error("monitor contextRollTokens is invalid");
 	if (spec.changeOnlyPolicy !== undefined && typeof spec.changeOnlyPolicy !== "boolean")
 		throw new Error("monitor changeOnlyPolicy must be a boolean");
+	if (
+		spec.canonicalRepository !== undefined &&
+		(typeof spec.canonicalRepository !== "string" ||
+			normalizeRepositoryIdentity(spec.canonicalRepository) === undefined)
+	)
+		throw new Error("monitor canonicalRepository must identify an owner/repo repository");
 	if (spec.instruction !== undefined) {
 		if (typeof spec.instruction !== "string") throw new Error("monitor instruction must be a string");
 		if (spec.instruction.length > MONITOR_INSTRUCTION_MAX_LENGTH)
