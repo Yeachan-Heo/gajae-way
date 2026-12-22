@@ -2649,17 +2649,31 @@ test("dispose lets a repo monitor session act for lanes under its repo prefix", 
 	expect(f.job("clawhip-release").state).toBe("disposed");
 });
 
-test("dispose lets a repo monitor act when the lane's persisted repository matches the legacy basename", async () => {
-	const f = await disposableFixture(false, { name: "clawhip-release", repository: "org/clawhip" });
+test("dispose denies a legacy NULL-canonical monitor for a same-basename repository under another owner", async () => {
+	const f = await disposableFixture(false, {
+		name: "clawhip-release",
+		repository: "https://github.com/other-owner/clawhip.git",
+	});
 	const monitor = createMonitorFixture(f, {
 		id: "monitor-clawhip",
 		name: "repo-followup-clawhip",
 		eventType: "repo-followup.clawhip.hourly",
 		channelId: "clawhip-channel",
 	});
-	const result = await f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId });
-	expect(result.disposition.actor).toBe(originKey(monitor.origin));
-	expect(f.job("clawhip-release").state).toBe("disposed");
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId })).rejects.toThrow("owning");
+	expect(f.job("clawhip-release").state).toBe("awaiting_operator");
+});
+
+test("dispose denies a legacy NULL-canonical monitor even for a matching basename", async () => {
+	const f = await disposableFixture(false, { name: "clawhip-release", repository: "acme/clawhip" });
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+	});
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId })).rejects.toThrow("owning");
+	expect(f.job("clawhip-release").state).toBe("awaiting_operator");
 });
 
 test("dispose lets a repo monitor act on an exact canonical repository identity without a name match", async () => {
@@ -2869,6 +2883,57 @@ test("repo monitor cannot dispose a configured-owner lane whose persisted reposi
 			callerSessionId: monitor.sessionId,
 		}),
 	).rejects.toThrow("owning");
+});
+
+test("repo monitor cannot dispose a configured-owner task lane started without a repository", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	await started(f, "task-without-repo", origin);
+	const attempt = f.job("task-without-repo").attempts.at(-1);
+	if (!attempt) throw new Error("started attempt missing");
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-other",
+		name: "repo-followup-other",
+		eventType: "repo-followup.other.hourly",
+		channelId: "other-channel",
+		target: origin,
+		canonicalRepository: "acme/other",
+	});
+	await expect(
+		f.manager.dispose({
+			name: "task-without-repo",
+			opRef: attempt.opRef,
+			reason: "reviewed",
+			evidence: "decision",
+			key: "monitor-decision",
+			callerSessionId: monitor.sessionId,
+		}),
+	).rejects.toThrow("owning");
+});
+
+test("dispose denies a non-repo-followup monitor that declares another repository", async () => {
+	const f = await disposableFixture(false, { name: "clawhip-release", repository: "acme/clawhip" });
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-plain",
+		name: "plain-monitor",
+		eventType: "task.done.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "acme/clawhip",
+	});
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId })).rejects.toThrow("owning");
+	expect(f.job("clawhip-release").state).toBe("awaiting_operator");
+});
+
+test("dispose denies a repo monitor whose canonical identity disagrees with its repo-followup token", async () => {
+	const f = await disposableFixture(false, { name: "clawhip-release", repository: "acme/clawhip" });
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "acme/other",
+	});
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId })).rejects.toThrow("owning");
+	expect(f.job("clawhip-release").state).toBe("awaiting_operator");
 });
 
 test("dispose still rejects a monitor for an unrelated repo lane", async () => {

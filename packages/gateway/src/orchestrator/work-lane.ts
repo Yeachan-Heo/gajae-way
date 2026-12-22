@@ -57,7 +57,11 @@ import {
 } from "@gajae-gateway/subsession";
 import type { GjcModelSelection, WorkCommonsConfig } from "../config";
 import { buildDeliveryPayload } from "../delivery/delivery";
-import { normalizeRepositoryIdentity } from "../repository-identity";
+import {
+	monitorRepoFollowupTokens,
+	normalizeRepositoryIdentity,
+	repositoryTokenMatchesIdentity,
+} from "../repository-identity";
 import { BrokerAuthorityError, type Store } from "../store";
 import { ANSWER_CHECK_MS } from "../store/groups/answers";
 import {
@@ -1207,25 +1211,23 @@ export class WorkLaneManager {
 		const scope = monitorRepoScope(monitor.name, monitor.event_types_json, monitor.canonical_repository);
 		const repository = job?.lane.repository?.trim();
 		// A shared publication target is delivery scope, not repo ownership. A lane
-		// that persists a repository must prove repository scope before any name or
-		// path prefix can authorize it.
+		// that persists a repository must prove a full canonical repository identity
+		// before any name or path prefix can authorize it; a legacy monitor without
+		// one cannot act on it.
 		if (repository) {
-			if (!scope) return false;
-			if (scope.identity !== undefined) return normalizeRepositoryIdentity(repository) === scope.identity;
-			// Legacy monitors without a canonical identity keep the documented
-			// basename fallback, but a persisted owner/identity that contradicts an
-			// identity already observed for this basename is denied outright.
-			if (legacyRepositoryBasename(repository) !== scope.slug) return false;
-			const observed = observedRepositoryIdentities(this.#db.monitors.rows(), scope.slug);
-			if (!observed.length) return true;
-			const laneIdentity = normalizeRepositoryIdentity(repository);
-			return laneIdentity !== undefined && observed.every((identity) => identity === laneIdentity);
+			if (!scope?.identity) return false;
+			return normalizeRepositoryIdentity(repository) === scope.identity;
 		}
-		// No persisted repository: only the configured-owner legacy exception may act.
-		// A lane owned by the configured owner is the legacy `ch-`/`clawhip-` shape.
-		if (ownerKey !== undefined && configuredOwnerKey !== undefined && ownerKey === configuredOwnerKey) return true;
-		// Legacy lanes admitted without a runtime owner are decided by lane name or
-		// local path, but only for the configured owner's own monitor target.
+		// No persisted repository: the configured-owner legacy exception is limited
+		// to the legacy repository-less `ch-`/`clawhip-` lane shapes. Any other
+		// repository-less lane must match the monitor's target and lane/path scope.
+		if (
+			isLegacyRepositoryLessLaneName(name) &&
+			ownerKey !== undefined &&
+			configuredOwnerKey !== undefined &&
+			ownerKey === configuredOwnerKey
+		)
+			return true;
 		if (scope === undefined || targetKey === undefined || configuredOwnerKey === undefined) return false;
 		if (targetKey !== configuredOwnerKey) return false;
 		return laneNameOrLocalPathMatchesMonitorScope(name, job, scope);
@@ -6121,31 +6123,18 @@ function invalid(field: string): never {
 type MonitorRepoScope = {
 	/** The configured token with any `.git` suffix and trailing separators removed, case preserved. */
 	readonly token: string;
-	/** Lowercased configured token used by legacy basename/name fallback. */
-	readonly slug: string;
-	/** Canonical lowercased `owner/repo` identity from the monitor column or a full token. */
+	/** Canonical lowercased `owner/repo` identity verified against the repo-followup token. */
 	readonly identity?: string;
 };
 
-function monitorRepoTokens(name: string, eventTypesJson: string): string[] {
-	const candidates = [name];
+function monitorTopLevelEventTypes(eventTypesJson: string): string[] {
 	try {
 		const parsed = JSON.parse(eventTypesJson) as unknown;
-		if (Array.isArray(parsed)) for (const item of parsed) if (typeof item === "string") candidates.push(item);
+		return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : [];
 	} catch {
 		/* An unparseable event list cannot contribute a repository scope. */
+		return [];
 	}
-	const tokens: string[] = [];
-	for (const candidate of candidates) {
-		const nameMatch = /^repo-followup-(.+)$/i.exec(candidate);
-		const eventMatch = /^repo-followup\.([^.]+)/i.exec(candidate);
-		const token = (nameMatch?.[1] ?? eventMatch?.[1])
-			?.trim()
-			.replace(/[\\/]+$/, "")
-			.replace(/\.git$/i, "");
-		if (token) tokens.push(token);
-	}
-	return tokens;
 }
 
 function monitorRepoScope(
@@ -6153,40 +6142,19 @@ function monitorRepoScope(
 	eventTypesJson: string,
 	canonicalRepository: string | null | undefined,
 ): MonitorRepoScope | undefined {
-	const token = monitorRepoTokens(name, eventTypesJson)[0];
-	const canonical = canonicalRepository ? normalizeRepositoryIdentity(canonicalRepository) : undefined;
-	const tokenIdentity = token ? normalizeRepositoryIdentity(token) : undefined;
-	const identity = canonical ?? tokenIdentity;
-	if (!token && !identity) return undefined;
-	const resolvedToken = token ?? identity!;
-	return { token: resolvedToken, slug: resolvedToken.toLowerCase(), identity };
-}
-
-function legacyRepositoryBasename(repository: string): string | undefined {
-	const normalized = repository
-		.trim()
-		.toLowerCase()
-		.replace(/[\\/]+$/, "")
-		.replace(/\.git$/, "");
-	return normalized.split(/[\\/]+/).pop();
-}
-
-/** Any canonical identity already observed for this basename slug, across monitor config and names. */
-function observedRepositoryIdentities(
-	rows: readonly { name: string; event_types_json: string; canonical_repository: string | null }[],
-	slug: string,
-): string[] {
-	const identities = new Set<string>();
-	const add = (value: string | null | undefined) => {
-		if (!value) return;
-		const identity = normalizeRepositoryIdentity(value);
-		if (identity !== undefined && identity.split("/").pop() === slug) identities.add(identity);
-	};
-	for (const row of rows) {
-		add(row.canonical_repository);
-		for (const token of monitorRepoTokens(row.name, row.event_types_json)) add(token);
+	const token = monitorRepoFollowupTokens(name, monitorTopLevelEventTypes(eventTypesJson))[0];
+	if (!token) return undefined;
+	if (canonicalRepository !== null && canonicalRepository !== undefined) {
+		const identity = normalizeRepositoryIdentity(canonicalRepository);
+		if (identity === undefined || !repositoryTokenMatchesIdentity(token, identity)) return undefined;
+		return { token, identity };
 	}
-	return [...identities];
+	return { token };
+}
+
+function isLegacyRepositoryLessLaneName(name: string): boolean {
+	const lower = name.toLowerCase();
+	return lower.startsWith("ch-") || lower.startsWith("clawhip-");
 }
 
 /**

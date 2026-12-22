@@ -13,9 +13,9 @@ test("schema 67 databases migrate cleanly to nullable monitor canonical reposito
 		const initial = await Store.open(path);
 		const registry = new MonitorRegistry(initial);
 		const created = registry.add({
-			name: "repo-followup-legacy",
+			name: "repo-followup-clawhip",
 			trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },
-			eventTypes: ["repo-followup.legacy.hourly"],
+			eventTypes: ["repo-followup.clawhip.hourly"],
 		});
 		initial.close();
 
@@ -62,6 +62,13 @@ test("schema 67 databases migrate cleanly to nullable monitor canonical reposito
 					canonicalRepository: "clawhip",
 				}),
 			).toThrow("canonicalRepository");
+			expect(() =>
+				reopenedRegistry.update({
+					monitorId: created.monitorId,
+					canonicalRepository: null,
+				}),
+			).toThrow("cannot be cleared");
+			expect(reopened.monitors.row(created.monitorId)?.canonical_repository).toBe("acme/clawhip");
 		} finally {
 			reopened.close();
 		}
@@ -84,9 +91,9 @@ test("monitor creation accepts canonical repository URL, SCP remote and local pa
 				["local", "/srv/repos/Acme/Clawhip"],
 			] as const) {
 				const record = registry.add({
-					name: `repo-followup-${label}`,
+					name: `monitor-${label}`,
 					trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },
-					eventTypes: [`repo-followup.${label}.hourly`],
+					eventTypes: [`repo-followup.clawhip.${label}.hourly`],
 					canonicalRepository,
 				});
 				expect(record.canonicalRepository).toBe("acme/clawhip");
@@ -100,6 +107,51 @@ test("monitor creation accepts canonical repository URL, SCP remote and local pa
 					canonicalRepository: "clawhip",
 				}),
 			).toThrow("canonicalRepository");
+			expect(() =>
+				registry.add({
+					name: "plain-monitor",
+					trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },
+					eventTypes: ["plain.hourly"],
+					canonicalRepository: "acme/clawhip",
+				}),
+			).toThrow("repo-followup");
+			expect(() =>
+				registry.add({
+					name: "repo-followup-other",
+					trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },
+					eventTypes: ["repo-followup.other.hourly"],
+					canonicalRepository: "acme/clawhip",
+				}),
+			).toThrow("agree");
+			expect(() =>
+				registry.add(
+					{
+						name: "repo-followup-clawhip",
+						trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },
+						eventTypes: ["repo-followup.clawhip.hourly"],
+						canonicalRepository: "acme/clawhip",
+					},
+					{ canonicalRepositoryAuthority: false },
+				),
+			).toThrow("operator authority");
+			const bounded = registry.add({
+				name: "monitor-updatable",
+				trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },
+				eventTypes: ["repo-followup.clawhip.hourly"],
+				canonicalRepository: "acme/clawhip",
+			});
+			expect(() => registry.update({ monitorId: bounded.monitorId, canonicalRepository: null })).toThrow(
+				"cannot be cleared",
+			);
+			expect(() =>
+				registry.update(
+					{ monitorId: bounded.monitorId, canonicalRepository: "acme/other" },
+					{ canonicalRepositoryAuthority: false },
+				),
+			).toThrow("operator authority");
+			expect(() => registry.update({ monitorId: bounded.monitorId, canonicalRepository: "acme/other" })).toThrow(
+				"agree",
+			);
 		} finally {
 			store.close();
 		}

@@ -1985,8 +1985,8 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 	}
 	if (current < 68) {
 		// Optional canonical owner/repo identity binding a repo-followup monitor
-		// to one full repository instead of its basename slug. Null keeps legacy
-		// monitors on the documented basename fallback.
+		// to one full repository instead of its basename slug. Null legacy rows
+		// cannot authorize lanes that persist a repository.
 		host.withTransaction(() => {
 			const columns = new Set(
 				host.database

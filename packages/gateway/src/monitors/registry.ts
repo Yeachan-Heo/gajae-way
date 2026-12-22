@@ -16,7 +16,11 @@ import {
 	type TriggerSpec,
 	validateOriginRef,
 } from "@gajae-gateway/protocol";
-import { normalizeRepositoryIdentity } from "../repository-identity";
+import {
+	monitorRepoFollowupTokens,
+	normalizeRepositoryIdentity,
+	repositoryTokenMatchesIdentity,
+} from "../repository-identity";
 import type { Store } from "../store";
 import type { MonitorCronState } from "../store/groups/monitors";
 import { coverageEnabledKey, coverageInterval } from "../store/monitor-coverage";
@@ -189,6 +193,8 @@ function watcherCheckpointEligibility(source: string): WatcherCheckpointEligibil
 	}
 }
 const monitorReportToProvenanceMetaKey = (monitorId: string) => `monitor_report_to_provenance:${monitorId}`;
+const monitorCanonicalRepositoryProvenanceMetaKey = (monitorId: string) =>
+	`monitor_canonical_repository_provenance:${monitorId}`;
 
 type ReportToProvenance = "follow" | "null";
 
@@ -257,7 +263,15 @@ export class MonitorRegistry {
 	constructor(database: Store) {
 		this.#database = database;
 	}
-	add(spec: MonitorSpec): MonitorRecord {
+	add(
+		spec: MonitorSpec,
+		options: {
+			/** False for bare adapter callers; canonical repository scope requires operator authority. */
+			readonly canonicalRepositoryAuthority?: boolean;
+		} = {},
+	): MonitorRecord {
+		if (options.canonicalRepositoryAuthority === false && spec.canonicalRepository !== undefined)
+			throw new Error("monitor canonicalRepository requires operator authority");
 		const createdAt = new Date().toISOString();
 		const normalizedTrigger = normalizeWatcherTrigger(spec.trigger);
 		validateSpec(normalizedTrigger === spec.trigger ? spec : { ...spec, trigger: normalizedTrigger });
@@ -298,6 +312,8 @@ export class MonitorRegistry {
 		const persistedCreatedAt = this.#database.transaction((tx) => {
 			const reportToKey = monitorReportToMetaKey(record.monitorId);
 			const provenanceKey = monitorReportToProvenanceMetaKey(record.monitorId);
+			const canonicalProvenanceKey = monitorCanonicalRepositoryProvenanceMetaKey(record.monitorId);
+			if (canonicalRepository !== undefined) this.#database.core.metaSet(canonicalProvenanceKey, "operator");
 			if (record.continuousCoverage) this.#database.core.metaSet(coverageEnabledKey(record.monitorId), "true");
 			const insertedAt = this.#database.monitors.create(tx, {
 				id: record.monitorId,
@@ -444,6 +460,8 @@ export class MonitorRegistry {
 		params: MonitorUpdateParams,
 		options: {
 			readonly pendingSessionReset?: boolean;
+			/** False for bare adapter callers; canonical repository scope requires operator authority. */
+			readonly canonicalRepositoryAuthority?: boolean;
 			/** Runs inside the update transaction, after all mutations and before commit. */
 			readonly beforeCommit?: (updated: MonitorRecord) => void;
 		} = {},
@@ -451,6 +469,8 @@ export class MonitorRegistry {
 		if (!params || typeof params !== "object" || typeof params.monitorId !== "string" || !params.monitorId)
 			throw new Error("monitorId is required");
 		const { monitorId, schedule, ...patch } = params;
+		if (options.canonicalRepositoryAuthority === false && Object.hasOwn(patch, "canonicalRepository"))
+			throw new Error("monitor canonicalRepository requires operator authority");
 		for (const field of Object.keys(patch))
 			if (!MONITOR_UPDATE_FIELDS.has(field)) throw new Error(`unknown monitor update field: ${field}`);
 		if (schedule !== undefined && typeof schedule !== "string") throw new Error("monitor schedule must be a string");
@@ -486,7 +506,14 @@ export class MonitorRegistry {
 			const instruction = Object.hasOwn(patch, "instruction")
 				? patch.instruction?.trim() || undefined
 				: current.instruction;
-			const canonicalRepository = Object.hasOwn(patch, "canonicalRepository")
+			const hasCanonicalPatch = Object.hasOwn(patch, "canonicalRepository");
+			if (
+				hasCanonicalPatch &&
+				(patch.canonicalRepository === null || patch.canonicalRepository === undefined) &&
+				current.canonicalRepository !== undefined
+			)
+				throw new Error("monitor canonicalRepository cannot be cleared once set");
+			const canonicalRepository = hasCanonicalPatch
 				? patch.canonicalRepository === null || patch.canonicalRepository === undefined
 					? undefined
 					: typeof patch.canonicalRepository === "string"
@@ -494,7 +521,7 @@ export class MonitorRegistry {
 						: undefined
 				: current.canonicalRepository;
 			if (
-				Object.hasOwn(patch, "canonicalRepository") &&
+				hasCanonicalPatch &&
 				patch.canonicalRepository !== null &&
 				patch.canonicalRepository !== undefined &&
 				canonicalRepository === undefined
@@ -644,6 +671,10 @@ export class MonitorRegistry {
 			const coverageKey = coverageEnabledKey(current.monitorId);
 			if (updated.continuousCoverage) this.#database.core.metaSet(coverageKey, "true");
 			else this.#database.core.metaDelete(coverageKey);
+			const canonicalProvenanceKey = monitorCanonicalRepositoryProvenanceMetaKey(current.monitorId);
+			if (canonicalRepository !== undefined && (hasCanonicalPatch || current.canonicalRepository === undefined))
+				this.#database.core.metaSet(canonicalProvenanceKey, "operator");
+			else if (canonicalRepository === undefined) this.#database.core.metaDelete(canonicalProvenanceKey);
 			if (binding !== undefined) {
 				if (binding.raw === null) this.#database.core.metaDelete(reportToKey);
 				else this.#database.core.metaSet(reportToKey, binding.raw);
@@ -683,6 +714,7 @@ export class MonitorRegistry {
 			this.#database.core.metaDelete(monitorWatcherMetaKey(monitorId));
 			this.#database.core.metaDelete(monitorCoverageSourcesMetaKey(monitorId));
 			this.#database.core.metaDelete(monitorReportToProvenanceMetaKey(monitorId));
+			this.#database.core.metaDelete(monitorCanonicalRepositoryProvenanceMetaKey(monitorId));
 			this.#database.core.metaDelete(monitorPendingSessionResetKey(monitorId));
 			// Roll intents expire with the monitor; retired hosts remain owned until safely closed.
 			for (const prefix of ["monitor_context_budget_arm:", "monitor_roll_handoff:"]) {
@@ -980,12 +1012,17 @@ export function validateSpec(spec: MonitorSpec, options: { checkCoverageCheckpoi
 		throw new Error("monitor contextRollTokens is invalid");
 	if (spec.changeOnlyPolicy !== undefined && typeof spec.changeOnlyPolicy !== "boolean")
 		throw new Error("monitor changeOnlyPolicy must be a boolean");
-	if (
-		spec.canonicalRepository !== undefined &&
-		(typeof spec.canonicalRepository !== "string" ||
-			normalizeRepositoryIdentity(spec.canonicalRepository) === undefined)
-	)
-		throw new Error("monitor canonicalRepository must identify an owner/repo repository");
+	if (spec.canonicalRepository !== undefined) {
+		if (typeof spec.canonicalRepository !== "string")
+			throw new Error("monitor canonicalRepository must identify an owner/repo repository");
+		const identity = normalizeRepositoryIdentity(spec.canonicalRepository);
+		if (identity === undefined) throw new Error("monitor canonicalRepository must identify an owner/repo repository");
+		const token = monitorRepoFollowupTokens(spec.name, Array.isArray(spec.eventTypes) ? spec.eventTypes : [])[0];
+		if (token === undefined)
+			throw new Error("monitor canonicalRepository requires a repo-followup monitor name or event type");
+		if (!repositoryTokenMatchesIdentity(token, identity))
+			throw new Error("monitor canonicalRepository must agree with the repo-followup token");
+	}
 	if (spec.instruction !== undefined) {
 		if (typeof spec.instruction !== "string") throw new Error("monitor instruction must be a string");
 		if (spec.instruction.length > MONITOR_INSTRUCTION_MAX_LENGTH)

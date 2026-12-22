@@ -800,7 +800,7 @@ export interface MonitorSpec {
 	 * suppressed per monitor, target origin and fact. See issue #930.
 	 */
 	readonly changeOnlyPolicy?: boolean;
-	/** Canonical lowercased `owner/repo` repository identity this monitor's repo scope is bound to. */
+	/** Canonical lowercased `owner/repo` repository identity this repo-followup monitor's scope is bound to. */
 	readonly canonicalRepository?: string;
 	readonly enabled?: boolean;
 }
@@ -828,7 +828,7 @@ export interface MonitorInvalidRecord {
 export interface MonitorUpdateParams
 	extends Partial<Omit<MonitorSpec, "trigger" | "contextRollTokens" | "canonicalRepository">> {
 	readonly monitorId: string;
-	/** Null clears the monitor's canonical repository identity. */
+	/** Canonical `owner/repo` repository identity for a repo-followup monitor; cannot clear an existing identity. */
 	readonly canonicalRepository?: string | null;
 	/** Null clears the observed-usage roll threshold on update. */
 	readonly contextRollTokens?: number | null;

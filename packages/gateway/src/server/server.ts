@@ -2080,6 +2080,13 @@ function scheduleProjection(monitor: MonitorRecord, now: Date): MonitorScheduleP
 	};
 }
 
+function monitorCanonicalRepositoryAuthority(connection: Connection, runtime: Runtime): boolean {
+	if (!connection.adapterDeclared) return true;
+	const principal = connection.sessionPrincipal;
+	const owner = runtime.config.ownerTarget?.origin;
+	return principal !== undefined && owner !== undefined && principal.originKey === originKey(owner);
+}
+
 async function handleRequest(
 	connection: Connection,
 	request: RequestFrame,
@@ -2953,14 +2960,25 @@ async function handleRequest(
 		}
 		case "monitor.add": {
 			await runtime.monitorStartup;
-			const params = request.params as { continuousCoverage?: unknown } | undefined;
+			const params = request.params as { continuousCoverage?: unknown; canonicalRepository?: unknown } | undefined;
 			if (connection.adapterDeclared && params?.continuousCoverage === true)
 				throw new ProtocolError(
 					"unauthorized",
 					"monitor.add with continuousCoverage is not available to adapter connections",
 				);
+			const canonicalAuthority = monitorCanonicalRepositoryAuthority(connection, runtime);
+			if (
+				!canonicalAuthority &&
+				params !== null &&
+				typeof params === "object" &&
+				Object.hasOwn(params, "canonicalRepository") &&
+				params.canonicalRepository !== undefined
+			)
+				throw new ProtocolError("unauthorized", "monitor canonicalRepository requires operator authority");
 			try {
-				const monitor = runtime.registry.add(request.params as never);
+				const monitor = runtime.registry.add(request.params as never, {
+					canonicalRepositoryAuthority: canonicalAuthority,
+				});
 				connection.write({
 					v: PROFILE_VERSION,
 					type: "response",
@@ -2976,7 +2994,13 @@ async function handleRequest(
 		case "monitor.update": {
 			await runtime.monitorStartup;
 			const params = request.params as
-				| { monitorId?: unknown; trigger?: unknown; schedule?: unknown; continuousCoverage?: unknown }
+				| {
+						monitorId?: unknown;
+						trigger?: unknown;
+						schedule?: unknown;
+						continuousCoverage?: unknown;
+						canonicalRepository?: unknown;
+				  }
 				| undefined;
 			if (connection.adapterDeclared) {
 				const target = typeof params?.monitorId === "string" ? runtime.registry.get(params.monitorId) : undefined;
@@ -2989,8 +3013,19 @@ async function handleRequest(
 						"monitor.update enabling continuous coverage or altering a continuous-coverage trigger is not available to adapter connections",
 					);
 			}
+			const canonicalAuthority = monitorCanonicalRepositoryAuthority(connection, runtime);
+			if (
+				!canonicalAuthority &&
+				params !== null &&
+				typeof params === "object" &&
+				Object.hasOwn(params, "canonicalRepository") &&
+				params.canonicalRepository !== undefined
+			)
+				throw new ProtocolError("unauthorized", "monitor canonicalRepository requires operator authority");
 			try {
-				const monitor = runtime.registry.update(request.params as never);
+				const monitor = runtime.registry.update(request.params as never, {
+					canonicalRepositoryAuthority: canonicalAuthority,
+				});
 				if (!monitor) throw new Error("unknown monitorId");
 				runtime.monitors.refreshBindReadiness();
 				connection.write({
