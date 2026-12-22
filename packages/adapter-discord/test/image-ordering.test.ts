@@ -5634,6 +5634,207 @@ test("live dispatch waits for restore reconciliation before passing a completed 
 	}
 }, 20_000);
 
+test("live image dispatch rechecks a predecessor requeued during preparation", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-restore-prep-"));
+	const cleanupTimers = trackTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "dm-restore-prep";
+	const now = Date.now();
+	const imageId = snowflakeFromTimestamp(now - 120_000);
+	const liveId = snowflakeFromTimestamp(now - 20_000);
+	const watermark = snowflakeFromTimestamp(now - 90_000);
+	const prepareEntered = deferred();
+	const prepareRelease = deferred();
+	const oldSendEntered = deferred();
+	const oldSendRelease = deferred();
+	const sends: string[] = [];
+	let identity = "old-db";
+	let prepareCalls = 0;
+	const liveMessage = dmMessage(liveId, channelId, true);
+	try {
+		await saveRecoveryCursors(cursorPath, {
+			...emptyCursors(),
+			gatewayDbIdentity: "old-db",
+			recoveredThrough: { [channelId]: watermark },
+			knownDms: { [channelId]: { lastSeenAt: new Date(now).toISOString(), seq: 1 } },
+			sequence: 1,
+		});
+		await writeFile(
+			outboxPath,
+			JSON.stringify([
+				{
+					messageId: imageId,
+					channelId,
+					completed: true,
+					completedAt: now - 60_000,
+					origin: { platform: "discord", kind: "dm", conversationId: channelId, peerId: "human" },
+				},
+			]),
+		);
+		const adapter = gateway(
+			cursorPath,
+			async (id: string) => ({
+				messages: {
+					fetch: async (query: unknown) => {
+						const single = singleFetchId(query);
+						if (single === imageId) return dmMessage(imageId, channelId, true);
+						if (single === liveId) return liveMessage;
+						const after = historyAfter(query);
+						return after === undefined || BigInt(after) < BigInt(imageId) ? [dmMessage(imageId, channelId, true)] : [];
+					},
+				},
+			}),
+			[],
+			{},
+			async (verb, params) => {
+				if (verb === "gateway.status") return { database: { identity } };
+				if (verb !== "chat.send") return { engaged: false, turnId: null };
+				const messageId = (params as { messageId: string }).messageId;
+				if (messageId === imageId) {
+					oldSendEntered.release();
+					await oldSendRelease.promise;
+				}
+				sends.push(messageId);
+				return { engaged: true, turnId: `turn-${messageId}` };
+			},
+			async () => {
+				prepareCalls++;
+				if (prepareCalls === 1) {
+					prepareEntered.release();
+					await prepareRelease.promise;
+				}
+				return { images: [image], notice: "" };
+			},
+		);
+		const engagement = decideInbound(liveMessage as never, bot, {});
+		expect(engagement).toBeDefined();
+		const live = adapter.processImage(liveMessage as never, engagement!);
+		await bounded(prepareEntered.promise);
+		// The live owner already passed its one-time predecessor check while the
+		// older image was still a completed row. A database restore during
+		// preparation requeues that older image; the live send must not override it.
+		identity = "new-db";
+		const recovery = adapter.recoverMissedMessages();
+		await bounded(oldSendEntered.promise);
+		prepareRelease.release();
+		expect(await bounded(live)).toBe("unavailable");
+		expect(sends).toEqual([]);
+		oldSendRelease.release();
+		await bounded(recovery);
+		await eventually(() => sends.includes(imageId), 5_000);
+		await eventually(() => sends.includes(liveId), 15_000);
+		expect(sends.indexOf(imageId)).toBeLessThan(sends.indexOf(liveId));
+	} finally {
+		prepareRelease.release();
+		oldSendRelease.release();
+		cleanupTimers();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 25_000);
+
+test("old image owner waits for a newly installed client's identity reconciliation", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-client-epoch-"));
+	const cleanupTimers = trackTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "dm-client-epoch";
+	const now = Date.now();
+	const imageId = snowflakeFromTimestamp(now - 120_000);
+	const liveId = snowflakeFromTimestamp(now - 20_000);
+	const watermark = snowflakeFromTimestamp(now - 90_000);
+	const prepareEntered = deferred();
+	const prepareRelease = deferred();
+	const statusEntered = deferred();
+	const statusRelease = deferred();
+	const newSends: string[] = [];
+	let prepareCalls = 0;
+	const liveMessage = dmMessage(liveId, channelId, true);
+	try {
+		await saveRecoveryCursors(cursorPath, {
+			...emptyCursors(),
+			gatewayDbIdentity: "old-db",
+			recoveredThrough: { [channelId]: watermark },
+			knownDms: { [channelId]: { lastSeenAt: new Date(now).toISOString(), seq: 1 } },
+			sequence: 1,
+		});
+		await writeFile(
+			outboxPath,
+			JSON.stringify([
+				{
+					messageId: imageId,
+					channelId,
+					completed: true,
+					completedAt: now - 60_000,
+					origin: { platform: "discord", kind: "dm", conversationId: channelId, peerId: "human" },
+				},
+			]),
+		);
+		const adapter = gateway(
+			cursorPath,
+			async () => ({
+				messages: {
+					fetch: async (query: unknown) => {
+						const single = singleFetchId(query);
+						if (single === imageId) return dmMessage(imageId, channelId, true);
+						if (single === liveId) return liveMessage;
+						const after = historyAfter(query);
+						return after === undefined || BigInt(after) < BigInt(imageId) ? [dmMessage(imageId, channelId, true)] : [];
+					},
+				},
+			}),
+			[],
+			{},
+			async (verb) =>
+				verb === "gateway.status" ? { database: { identity: "old-db" } } : { engaged: false, turnId: null },
+			async () => {
+				prepareCalls++;
+				if (prepareCalls === 1) {
+					prepareEntered.release();
+					await prepareRelease.promise;
+				}
+				return { images: [image], notice: "" };
+			},
+		);
+		const engagement = decideInbound(liveMessage as never, bot, {});
+		expect(engagement).toBeDefined();
+		const live = adapter.processImage(liveMessage as never, engagement!);
+		await bounded(prepareEntered.promise);
+		// A reconnect installs a new client before identity reconciliation runs. An
+		// owner that started on the old client must not use the new one until the
+		// gateway status check settles (and any requeued predecessor is observed).
+		adapter.adoptClient({
+			request: async (verb: string, params: unknown) => {
+				if (verb === "gateway.status") {
+					statusEntered.release();
+					await statusRelease.promise;
+					return { database: { identity: "new-db" } };
+				}
+				if (verb !== "chat.send") return { engaged: false, turnId: null };
+				const messageId = (params as { messageId: string }).messageId;
+				newSends.push(messageId);
+				return { engaged: true, turnId: `turn-${messageId}` };
+			},
+		} as never);
+		await bounded(statusEntered.promise);
+		const recovery = adapter.recoverMissedMessages();
+		prepareRelease.release();
+		await delay(100);
+		expect(newSends).toEqual([]);
+		statusRelease.release();
+		expect(await bounded(live)).toBe("unavailable");
+		await bounded(recovery);
+		await eventually(() => newSends.includes(imageId), 5_000);
+		await eventually(() => newSends.includes(liveId), 15_000);
+		expect(newSends.indexOf(imageId)).toBeLessThan(newSends.indexOf(liveId));
+	} finally {
+		statusRelease.release();
+		prepareRelease.release();
+		cleanupTimers();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 25_000);
+
 test("recovered text is fail-closed while the image journal is unreadable", async () => {
 	const home = await mkdtemp(join(tmpdir(), "discord-image-recovered-text-unreadable-"));
 	const cleanupTimers = trackTimers();

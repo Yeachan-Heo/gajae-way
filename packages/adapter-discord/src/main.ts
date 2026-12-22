@@ -2004,6 +2004,11 @@ export class ReconnectingGateway {
 	readonly #imageSettled = new Map<string, Set<() => void>>();
 	readonly #imageDone = new Set<string>();
 	#imageGeneration = 0;
+	/** Incremented whenever a newly connected gateway client is installed. */
+	#clientEpoch = 0;
+	/** Highest client epoch whose database identity reconciliation has settled. */
+	#reconciledClientEpoch = 0;
+	readonly #clientReconcileWaiters: Array<() => void> = [];
 	readonly #imageUnsent = new Set<string>();
 	readonly #imageAdmissionFailures = new Map<string, number>();
 	readonly #imageTurnOpen = new Set<string>();
@@ -2130,10 +2135,11 @@ export class ReconnectingGateway {
 	/** Test seam: the link came back with this client (what connect() does after a successful socket open). */
 	adoptClient(client: GajaewayClient): void {
 		this.#client = client;
+		this.#clientEpoch++;
 		this.#attempt = 0;
 		void this.downAlarm?.up();
 		void this.#flushEdits();
-		void this.ensureCursors().then(() => this.reconcileGatewayRestore());
+		this.scheduleClientReconciliation();
 	}
 
 	/** True while a live/recovered image event already owns or awaits this message. */
@@ -2244,10 +2250,17 @@ export class ReconnectingGateway {
 		let registered = false;
 		for (;;) {
 			await this.awaitRestoreReconciliation();
+			const generation = this.#imageGeneration;
 			const blockers = await this.unresolvedImagePredecessors(messageId, channelId, conversationId);
 			// A rewind detected while the journal was read makes that read stale:
 			// completed rows it treated as resolved may still become replay intents.
-			if (this.#restorePending || this.#restoreCheck) continue;
+			if (
+				this.#restorePending ||
+				this.#restoreCheck ||
+				generation !== this.#imageGeneration ||
+				this.clientReconciliationPending()
+			)
+				continue;
 			if (blockers === undefined) {
 				if (!registered && origin) {
 					registered = true;
@@ -2282,7 +2295,17 @@ export class ReconnectingGateway {
 			}
 			// Re-read after registering: a predecessor that settled between the snapshot and
 			// this registration is resolved evidence, not a reason to wait.
+			const remainingGeneration = this.#imageGeneration;
 			const remaining = await this.unresolvedImagePredecessors(messageId, channelId, conversationId);
+			if (
+				this.#restorePending ||
+				this.#restoreCheck ||
+				remainingGeneration !== this.#imageGeneration ||
+				this.clientReconciliationPending()
+			) {
+				for (const wait of waits) wait.cancel();
+				continue;
+			}
 			if (remaining === undefined) {
 				for (const wait of waits) wait.cancel();
 				const backoff = Math.min(RECOVERY_RETRY_MAX_MS, RECOVERY_ATTEMPT_BACKOFF_MS * 2 ** Math.min(readAttempt++, 6));
@@ -2615,6 +2638,7 @@ export class ReconnectingGateway {
 			// A pending restore can still turn an older completed row into a replay
 			// intent. Do not let this owner prepare or send past it.
 			await this.awaitRestoreReconciliation();
+			const generation = this.#imageGeneration;
 			const predecessors = await this.unresolvedImagePredecessors(
 				entry.messageId,
 				entry.channelId,
@@ -2622,7 +2646,13 @@ export class ReconnectingGateway {
 			);
 			// A rewind detected while the journal was read makes that read stale:
 			// completed rows it treated as resolved may still become replay intents.
-			if (this.#restorePending || this.#restoreCheck) continue;
+			if (
+				this.#restorePending ||
+				this.#restoreCheck ||
+				generation !== this.#imageGeneration ||
+				this.clientReconciliationPending()
+			)
+				continue;
 			// An unreadable journal cannot prove ordering, so it holds the intent retryable.
 			return predecessors === undefined || predecessors.length > 0;
 		}
@@ -3060,6 +3090,19 @@ export class ReconnectingGateway {
 		this.#imageRetries.set(id, timer);
 	}
 
+	private async deferMissingImageClient(entry: PendingImage): Promise<"unavailable"> {
+		entry = await this.noteImageFailure(entry);
+		if (isImageIntentExpired(entry)) {
+			await this.terminateImage(entry, "image intent unresolved for 24 hours");
+			return "unavailable";
+		}
+		this.scheduleReconnect();
+		console.error(
+			`Discord image chat.send deferred message=${entry.messageId} channel=${entry.channelId}: gateway link unavailable.`,
+		);
+		return "unavailable";
+	}
+
 	private async sendPendingImage(entry: PendingImage, livePresence = false): Promise<ImageOutcome> {
 		const request = entry.request;
 		if (!request || !isReplayableImageRequest(request, entry.messageId))
@@ -3102,19 +3145,7 @@ export class ReconnectingGateway {
 				await this.terminateImage(latest ?? entry, sendFence);
 				return "unavailable";
 			}
-			const client = this.#client;
-			if (!client) {
-				entry = await this.noteImageFailure(entry);
-				if (isImageIntentExpired(entry)) {
-					await this.terminateImage(entry, "image intent unresolved for 24 hours");
-					return "unavailable";
-				}
-				this.scheduleReconnect();
-				console.error(
-					`Discord image chat.send deferred message=${entry.messageId} channel=${entry.channelId}: gateway link unavailable.`,
-				);
-				return "unavailable";
-			}
+			if (!this.#client) return this.deferMissingImageClient(entry);
 			// The prepared bytes are not authority: the live source can be edited or
 			// cleared while preparation, the ingress wait, or a cache-missed update is
 			// in flight. Fail closed against the current Discord message immediately
@@ -3130,74 +3161,115 @@ export class ReconnectingGateway {
 				}
 				return "unavailable";
 			}
-			let confirmed: PendingImage | undefined;
-			try {
-				confirmed = await this.#imageOutbox.get(entry.messageId);
-			} catch {
-				return "unavailable";
-			}
-			if (!confirmed || confirmed.completed || confirmed.terminal) {
-				if (confirmed?.completed || confirmed?.terminal) this.#imageSourceFences.delete(entry.messageId);
-				return "unavailable";
-			}
-			const lateFence = this.#imageSourceFences.get(entry.messageId);
-			if (lateFence) {
-				await this.terminateImage(confirmed, lateFence);
-				return "unavailable";
-			}
-			try {
-				const response = await client.request<{ engaged?: boolean; turnId?: string | null }>("chat.send", request);
-				// Presence belongs to a message this process admitted as live and whose
-				// acknowledgement opened a fresh turn. The persisted `live:true` marker is not
-				// eligibility (a restart or restore replay must stay silent), and a duplicate
-				// delivery reports engaged:true with turnId:null because the gateway already owns
-				// that turn; decorating it again would double the typing/status cycle.
-				const liveEligible = livePresence || this.#liveImageIds.has(entry.messageId);
-				if (liveEligible && response?.engaged && typeof response.turnId === "string" && response.turnId !== "") {
-					const origin = request.origin as OriginRef;
-					this.status?.arm(
-						origin.conversationId,
-						entry.messageId,
-						request.engagement as EngagementContext,
-						entry.channelId,
-					);
-					this.typing?.begin(origin.conversationId);
+			// Final dispatch guard: a restore can start after the earlier predecessor
+			// check and during preparation or source validation. Re-check the restore
+			// state, the authoritative row/fence, and the predecessor set immediately
+			// before chat.send, and use the client only after its identity reconciliation
+			// has settled. The check and send share this synchronous handoff (no await
+			// between the last guard and client.request), so the decision cannot go stale.
+			for (;;) {
+				await this.awaitRestoreReconciliation();
+				const generationBeforeCheck = this.#imageGeneration;
+				let confirmed: PendingImage | undefined;
+				try {
+					confirmed = await this.#imageOutbox.get(entry.messageId);
+				} catch {
+					return "unavailable";
 				}
-				if (response?.engaged !== false) this.markAcknowledged(entry.messageId);
-				return response?.engaged === false ? "declined" : "acked";
-			} catch (error) {
-				// A legacy rewind can rediscover an edited image whose original
-				// turn already exists. Retrying cannot replace that turn.
 				if (
-					(error as { code?: unknown } | null)?.code === "invalid_params" &&
-					error instanceof Error &&
-					(error.message === "messageId was already accepted with different image content" ||
-						error.message === "chat.send cannot combine prompt images with control commands")
-				) {
-					await this.terminateImage(entry, error.message);
+					this.#restorePending ||
+					this.#restoreCheck ||
+					generationBeforeCheck !== this.#imageGeneration ||
+					this.clientReconciliationPending()
+				)
+					continue;
+				if (!confirmed || confirmed.completed || confirmed.terminal) {
+					if (confirmed?.completed || confirmed?.terminal) this.#imageSourceFences.delete(entry.messageId);
 					return "unavailable";
 				}
-				const failure = classifyRecoveryFailure(error);
-				const summary = summarizeRecoveryFailure(error);
-				// Never silent (#176): without this line an operator cannot tell that a
-				// channel's image intent is stuck.
-				console.error(
-					`Discord image chat.send failed message=${entry.messageId} channel=${entry.channelId}: ${summary}; left for image recovery.`,
+				const lateFence = this.#imageSourceFences.get(entry.messageId);
+				if (lateFence) {
+					await this.terminateImage(confirmed, lateFence);
+					return "unavailable";
+				}
+				const predecessors = await this.unresolvedImagePredecessors(
+					entry.messageId,
+					confirmed.channelId,
+					this.imageDestinationConversation(confirmed) ?? confirmed.channelId,
 				);
-				this.noteAttempt(entry.messageId, entry.channelId, failure, summary);
-				this.flushCursors();
-				if (failure !== "terminal-message") this.scheduleReconnect();
-				entry = await this.noteImageFailure(entry);
-				if (isImageIntentExpired(entry)) {
-					await this.terminateImage(entry, "image intent unresolved for 24 hours");
+				if (
+					this.#restorePending ||
+					this.#restoreCheck ||
+					generationBeforeCheck !== this.#imageGeneration ||
+					this.clientReconciliationPending()
+				)
+					continue;
+				if (predecessors === undefined || predecessors.length > 0) {
+					entry = await this.noteImageFailure(confirmed);
+					if (isImageIntentExpired(entry)) await this.terminateImage(entry, "image intent unresolved for 24 hours");
 					return "unavailable";
 				}
-				const terminalAttempts = this.#cursors?.attempts[entry.messageId]?.terminalAttempts ?? 0;
-				if (failure === "terminal-message" && terminalAttempts >= RECOVERY_MAX_ATTEMPTS) {
-					await this.terminateImage(entry, summary);
+				const finalFence = this.#imageSourceFences.get(entry.messageId);
+				if (finalFence) {
+					await this.terminateImage(confirmed, finalFence);
 					return "unavailable";
 				}
-				return "unavailable";
+				const client = this.#client;
+				if (!client) return this.deferMissingImageClient(confirmed);
+				try {
+					const response = await client.request<{ engaged?: boolean; turnId?: string | null }>("chat.send", request);
+					// Presence belongs to a message this process admitted as live and whose
+					// acknowledgement opened a fresh turn. The persisted `live:true` marker is not
+					// eligibility (a restart or restore replay must stay silent), and a duplicate
+					// delivery reports engaged:true with turnId:null because the gateway already owns
+					// that turn; decorating it again would double the typing/status cycle.
+					const liveEligible = livePresence || this.#liveImageIds.has(entry.messageId);
+					if (liveEligible && response?.engaged && typeof response.turnId === "string" && response.turnId !== "") {
+						const origin = request.origin as OriginRef;
+						this.status?.arm(
+							origin.conversationId,
+							entry.messageId,
+							request.engagement as EngagementContext,
+							entry.channelId,
+						);
+						this.typing?.begin(origin.conversationId);
+					}
+					if (response?.engaged !== false) this.markAcknowledged(entry.messageId);
+					return response?.engaged === false ? "declined" : "acked";
+				} catch (error) {
+					// A legacy rewind can rediscover an edited image whose original
+					// turn already exists. Retrying cannot replace that turn.
+					if (
+						(error as { code?: unknown } | null)?.code === "invalid_params" &&
+						error instanceof Error &&
+						(error.message === "messageId was already accepted with different image content" ||
+							error.message === "chat.send cannot combine prompt images with control commands")
+					) {
+						await this.terminateImage(entry, error.message);
+						return "unavailable";
+					}
+					const failure = classifyRecoveryFailure(error);
+					const summary = summarizeRecoveryFailure(error);
+					// Never silent (#176): without this line an operator cannot tell that a
+					// channel's image intent is stuck.
+					console.error(
+						`Discord image chat.send failed message=${entry.messageId} channel=${entry.channelId}: ${summary}; left for image recovery.`,
+					);
+					this.noteAttempt(entry.messageId, entry.channelId, failure, summary);
+					this.flushCursors();
+					if (failure !== "terminal-message") this.scheduleReconnect();
+					entry = await this.noteImageFailure(entry);
+					if (isImageIntentExpired(entry)) {
+						await this.terminateImage(entry, "image intent unresolved for 24 hours");
+						return "unavailable";
+					}
+					const terminalAttempts = this.#cursors?.attempts[entry.messageId]?.terminalAttempts ?? 0;
+					if (failure === "terminal-message" && terminalAttempts >= RECOVERY_MAX_ATTEMPTS) {
+						await this.terminateImage(entry, summary);
+						return "unavailable";
+					}
+					return "unavailable";
+				}
 			}
 		});
 		if (generation !== this.#imageGeneration) return "unavailable";
@@ -3439,6 +3511,7 @@ export class ReconnectingGateway {
 				? await GajaewayClient.connectSocketWithBackoff(this.socketPath, options)
 				: await GajaewayClient.connectSocket(this.socketPath, options);
 			this.#client = client;
+			this.#clientEpoch++;
 			this.#everConnected = true;
 			this.#attempt = 0;
 			void this.downAlarm?.up();
@@ -3678,6 +3751,7 @@ export class ReconnectingGateway {
 			);
 		} finally {
 			this.#recovering = false;
+			if (this.clientReconciliationPending()) void this.reconcileGatewayRestore().catch(() => {});
 			// Image retries defer only for their own conversation: an unrelated
 			// unreadable channel must not starve a healthy repaired intent.
 			this.#blockedRecoveryChannels.clear();
@@ -4128,6 +4202,39 @@ export class ReconnectingGateway {
 		);
 	}
 
+	private scheduleClientReconciliation(): void {
+		const run = () =>
+			this.ensureCursors()
+				.then(() => this.reconcileGatewayRestore())
+				.catch(() => {});
+		const active = this.#restoreCheck;
+		if (active) void active.catch(() => {}).then(run);
+		else void run();
+	}
+
+	private clientReconciliationPending(): boolean {
+		return this.#client !== undefined && this.#cursors !== undefined && this.#reconciledClientEpoch < this.#clientEpoch;
+	}
+
+	private wakeClientReconcileWaiters(): void {
+		const waiters = this.#clientReconcileWaiters.splice(0);
+		for (const wake of waiters) wake();
+	}
+
+	private markClientReconciled(epoch: number, client: GajaewayClient): void {
+		if (this.#client !== client || this.#clientEpoch !== epoch) return;
+		if (epoch <= this.#reconciledClientEpoch) return;
+		this.#reconciledClientEpoch = epoch;
+		this.wakeClientReconcileWaiters();
+	}
+
+	private awaitClientReconciled(): Promise<void> {
+		if (!this.#client || !this.clientReconciliationPending()) return Promise.resolve();
+		return new Promise<void>((resolve) => {
+			this.#clientReconcileWaiters.push(resolve);
+		});
+	}
+
 	/** Single-flight guard: concurrent monitor ticks and recovery passes adopt one identity once. */
 	#restoreCheck: Promise<boolean> | undefined;
 	/**
@@ -4175,6 +4282,14 @@ export class ReconnectingGateway {
 				await this.#restoreCheck.catch(() => {});
 				continue;
 			}
+			if (this.clientReconciliationPending()) {
+				// A newly installed client must reconcile its database identity before an
+				// existing owner (or a fresh image) may dispatch through it.
+				const reconciled = this.awaitClientReconciled();
+				void this.reconcileGatewayRestore().catch(() => {});
+				await reconciled;
+				continue;
+			}
 			return;
 		}
 	}
@@ -4200,6 +4315,7 @@ export class ReconnectingGateway {
 		const state = this.#cursors;
 		const client = this.#client;
 		if (!state || !client) return true;
+		const clientEpoch = this.#clientEpoch;
 		let result: GatewayStatusResult | undefined;
 		try {
 			result = await client.request<GatewayStatusResult>("gateway.status");
@@ -4208,6 +4324,7 @@ export class ReconnectingGateway {
 				console.error("Discord gateway database identity probe failed; holding recovery.");
 				return false;
 			}
+			this.markClientReconciled(clientEpoch, client);
 			return true;
 		}
 		const identity = result?.database?.identity;
@@ -4216,9 +4333,11 @@ export class ReconnectingGateway {
 				console.error("Discord gateway database identity unavailable; holding recovery.");
 				return false;
 			}
+			this.markClientReconciled(clientEpoch, client);
 			return true;
 		}
 		if (identity === state.gatewayDbIdentity) {
+			this.markClientReconciled(clientEpoch, client);
 			this.settleRestorePending();
 			return true;
 		}
@@ -4343,10 +4462,12 @@ export class ReconnectingGateway {
 				restoredThreadParents: [...configured],
 				gatewayDbIdentity: identity,
 			});
+			this.markClientReconciled(clientEpoch, client);
 			this.settleRestorePending();
 			return true;
 		}
 		this.persist({ ...(this.#cursors ?? next), gatewayDbIdentity: identity });
+		this.markClientReconciled(clientEpoch, client);
 		this.settleRestorePending();
 		return true;
 	}
@@ -4865,6 +4986,7 @@ export class ReconnectingGateway {
 		this.#reconnecting = true;
 		this.#reconnectCount++;
 		this.#client = undefined;
+		this.wakeClientReconcileWaiters();
 		this.#deliveryOff?.();
 		void this.downAlarm?.down();
 		const delay = Math.min(30_000, 500 * 2 ** Math.min(this.#attempt++, 6));
