@@ -3,6 +3,7 @@ import { constants } from "node:fs";
 import { access, mkdir, readFile, readlink, realpath, rename, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
+import { performance } from "node:perf_hooks";
 import {
 	acquireLease,
 	formatBrokerCredentialWarning,
@@ -96,7 +97,10 @@ export interface WaitForCycleGatesOptions {
 	readonly socketPath: string;
 	readonly settleMs: number;
 	readonly pollMs: number;
+	/** Wall-clock ms used for gate attribution timestamps and first-seen ages. */
 	readonly now?: () => number;
+	/** Monotonic ms used for the settle deadline, remaining time, and waitedMs. */
+	readonly monotonicNow?: () => number;
 	readonly sleep?: (ms: number) => Promise<void>;
 }
 
@@ -194,6 +198,8 @@ export interface RunRestartOptions {
 	/** Epoch ms modification time of a deployed binary. */
 	readonly binaryModifiedAt?: (path: string) => Promise<number>;
 	readonly now?: () => number;
+	/** Test seam for the monotonic cycle settle clock; defaults to performance.now(). */
+	readonly monotonicNow?: () => number;
 	readonly sleep?: (ms: number) => Promise<void>;
 	/** How long one service may take to come back verified; covers the gateway's ordered shutdown. */
 	readonly verifyTimeoutMs?: number;
@@ -357,10 +363,11 @@ function blockedGateReports(
  */
 export async function waitForCycleGates(options: WaitForCycleGatesOptions): Promise<RestartCycleVerification> {
 	const now = options.now ?? Date.now;
+	const monotonicNow = options.monotonicNow ?? (() => performance.now());
 	const sleep = options.sleep ?? ((ms: number) => Bun.sleep(ms));
 	const settleMs = Math.max(0, Math.floor(options.settleMs));
 	const pollMs = Math.max(1, Math.floor(options.pollMs));
-	const startedAt = now();
+	const startedAt = monotonicNow();
 	const deadline = startedAt + settleMs;
 	const firstSeen = new Map<string, string>();
 	let polls = 0;
@@ -376,7 +383,7 @@ export async function waitForCycleGates(options: WaitForCycleGatesOptions): Prom
 			if (snapshot.gates.length === 0) {
 				return {
 					outcome: sawBlocked ? "settled" : "healthy",
-					waitedMs: Math.max(0, now() - startedAt),
+					waitedMs: Math.max(0, monotonicNow() - startedAt),
 					polls,
 					initiallyBlocked,
 					blocked: [],
@@ -389,13 +396,13 @@ export async function waitForCycleGates(options: WaitForCycleGatesOptions): Prom
 		} catch (error) {
 			lastError = error instanceof Error ? error.message : String(error);
 		}
-		const remaining = deadline - now();
+		const remaining = deadline - monotonicNow();
 		if (remaining <= 0) break;
 		await sleep(Math.min(pollMs, remaining));
 	}
 	return {
 		outcome: "blocked",
-		waitedMs: Math.max(0, now() - startedAt),
+		waitedMs: Math.max(0, monotonicNow() - startedAt),
 		polls,
 		initiallyBlocked,
 		blocked: lastBlocked,
@@ -901,16 +908,48 @@ export async function runRestartStack(options: RunRestartOptions): Promise<Resta
 	}
 	let preparedDrain: { readonly lease: RestartDrainLease; readonly receipt: RestartReceipt } | undefined;
 	let receipt: RestartReceipt | undefined;
+	const runContext: { cycleEligible: boolean } = { cycleEligible: false };
 	try {
-		receipt = await runRestartStackWithLease(options, (drain, preparedReceipt) => {
-			preparedDrain = { lease: drain, receipt: preparedReceipt };
-		});
+		receipt = await runRestartStackWithLease(
+			options,
+			(drain, preparedReceipt) => {
+				preparedDrain = { lease: drain, receipt: preparedReceipt };
+			},
+			runContext,
+		);
 		return receipt;
 	} finally {
 		try {
 			const completedReceipt = receipt ?? preparedDrain?.receipt;
 			if (completedReceipt !== undefined) {
 				await releaseRestartDrain(preparedDrain?.lease, completedReceipt, options.id, options);
+				if (
+					runContext.cycleEligible &&
+					completedReceipt.cycle === undefined &&
+					completedReceipt.state !== "indeterminate"
+				) {
+					// Probe only after the inherited restart drain is released so an
+					// inbound row held by the fence is admitted before gate settlement.
+					const cycle = await waitForCycleGates({
+						probe: options.cycleProbe ?? defaultCycleGateProbe,
+						socketPath:
+							options.gatewaySocketPath ?? options.env?.GAJAEWAY_SOCKET_PATH ?? join(options.home, "gateway.sock"),
+						settleMs: configuredCycleSettleMs(options),
+						pollMs: configuredCyclePollMs(options),
+						now: options.now ?? Date.now,
+						monotonicNow: options.monotonicNow ?? (() => performance.now()),
+						sleep: options.sleep ?? ((ms: number) => Bun.sleep(ms)),
+					});
+					completedReceipt.cycle = cycle;
+					if (cycle.outcome === "blocked") {
+						const diagnostic = describeBlockedRestartCycle(cycle);
+						completedReceipt.detail =
+							completedReceipt.detail === undefined ? diagnostic : `${completedReceipt.detail}; ${diagnostic}`;
+						completedReceipt.state = "failed";
+						completedReceipt.finishedAt = new Date((options.now ?? Date.now)()).toISOString();
+					}
+					await writeReceipt(options.home, completedReceipt);
+				}
 				if (receipt !== undefined && completedReceipt.state === "running") {
 					completedReceipt.state = "ok";
 					completedReceipt.finishedAt = new Date((options.now ?? Date.now)()).toISOString();
@@ -994,6 +1033,7 @@ export async function recoverRestartStack(options: RecoverRestartStackOptions): 
 async function runRestartStackWithLease(
 	options: RunRestartOptions,
 	onDrainPrepared: (drain: RestartDrainLease, receipt: RestartReceipt) => void,
+	runContext: { cycleEligible: boolean },
 ): Promise<RestartReceipt> {
 	const platform = options.platform ?? currentPlatform();
 	const runner = options.runner ?? defaultCommandRunner;
@@ -1578,24 +1618,12 @@ async function runRestartStackWithLease(
 		markDrainReleasePending(receipt, gatewayRestarted);
 		await writeReceipt(options.home, receipt);
 	}
-	if (receipt.state === "running" && !brokerRecoveredContinuation && gatewayRestarted) {
-		// Service verification only proves processes restarted. Gates are polled
-		// for a bounded settle window and never hidden: a blocked first read is
-		// not success, and expiry still fails the receipt with gate ages.
-		const cycle = await waitForCycleGates({
-			probe: options.cycleProbe ?? defaultCycleGateProbe,
-			socketPath: options.gatewaySocketPath ?? env.GAJAEWAY_SOCKET_PATH ?? join(options.home, "gateway.sock"),
-			settleMs: configuredCycleSettleMs(options),
-			pollMs: configuredCyclePollMs(options),
-			now,
-			sleep,
-		});
-		receipt.cycle = cycle;
-		if (cycle.outcome === "blocked") {
-			receipt.state = "failed";
-			receipt.detail = describeBlockedRestartCycle(cycle);
-		}
-		await writeReceipt(options.home, receipt);
+	if (gatewayRestarted && receipt.state !== "indeterminate") {
+		const remainingStepsVerified = receipt.steps.every(
+			(step) => step.label === "dev.gajaeway.broker" || step.result === "ok" || step.result === "skipped",
+		);
+		if (receipt.state === "running" || (brokerRecoveredContinuation && remainingStepsVerified))
+			runContext.cycleEligible = true;
 	}
 	if (brokerRecoveredContinuation && receipt.state === "running") receipt.state = "failed";
 	if (receipt.state !== "running") receipt.finishedAt = new Date(now()).toISOString();

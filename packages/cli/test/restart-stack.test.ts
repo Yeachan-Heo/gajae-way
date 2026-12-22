@@ -90,6 +90,7 @@ async function fakeHost(options: {
 			launchAgentsDir: join(options.home, "agents"),
 			unitDir: join(options.home, "units"),
 			now: () => clock,
+			monotonicNow: () => clock,
 			sleep: async (ms: number) => {
 				clock += ms;
 			},
@@ -2492,6 +2493,7 @@ test("broker restart restores and verifies the broker when drain fails after a s
 			},
 			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
 			now: () => clock,
+			monotonicNow: () => clock,
 			sleep: async (ms: number) => {
 				clock += ms;
 			},
@@ -2615,6 +2617,7 @@ test("post-stop provision assertion timeout recovers the broker and finishes the
 			},
 			isServiceInstalled: async (label) => label === "dev.gajaeway.broker" || label === "dev.gajaeway.gateway",
 			now: () => clock,
+			monotonicNow: () => clock,
 			sleep: async (ms) => {
 				clock += ms;
 			},
@@ -2664,7 +2667,12 @@ test("post-stop provision assertion timeout recovers the broker and finishes the
 });
 
 async function runLinuxPostStopProvisionTimeout(
-	options: { gatewayFails?: boolean; terminalDeliveriesUnsettled?: boolean } = {},
+	options: {
+		gatewayFails?: boolean;
+		terminalDeliveriesUnsettled?: boolean;
+		cycleProbe?: CycleGateProbe;
+		cycleSettleMs?: number;
+	} = {},
 ) {
 	const { home, cleanup } = await tempHome();
 	const binDir = join(home, "bin");
@@ -2750,12 +2758,15 @@ async function runLinuxPostStopProvisionTimeout(
 			isServiceInstalled: async (label) =>
 				label === "dev.gajaeway.broker" || label === "dev.gajaeway.gateway" || label === "dev.gajaeway.adapter-discord",
 			now: () => clock,
+			monotonicNow: () => clock,
 			sleep: async (ms) => {
 				clock += ms;
 			},
 			binaryModifiedAt: async () => clock - 10_000,
 			verifyTimeoutMs: 5_000,
 			pollMs: 1_000,
+			cycleProbe: options.cycleProbe ?? (async () => ({ phase: "idle", gates: [] })),
+			...(options.cycleSettleMs === undefined ? {} : { cycleSettleMs: options.cycleSettleMs }),
 			prepareRestartDrain: async (_socketPath, _restartId, _trigger, prepareOptions) => {
 				if (prepareOptions?.mode === "reattach") {
 					reattachReceiptAtRelease = await readRestartReceipt(home);
@@ -2841,6 +2852,7 @@ test("post-stop provision assertion timeout on Linux systemd recovers the broker
 		expect((await readRestartReceipt(home))?.drainReleasePending).toBeUndefined();
 		expect(gatewayStep?.result).toBe("ok");
 		expect(adapterStep?.result).toBe("ok");
+		expect(receipt.cycle?.outcome).toBe("healthy");
 		expect(fixture.postStopAsserts).toBe(1);
 		expect(fixture.terminalDeliveryChecks).toBe(1);
 		expect(await readlink(fixture.currentLink)).toBe(fixture.newVersion);
@@ -3020,6 +3032,7 @@ async function runBaseGatewayUpdate(
 			},
 			isServiceInstalled: async (label) => label === "dev.gajaeway.broker" || label === "dev.gajaeway.gateway",
 			now: () => clock,
+			monotonicNow: () => clock,
 			sleep: async (ms) => {
 				clock += ms;
 			},
@@ -3310,6 +3323,7 @@ test.each([
 			},
 			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
 			now: () => clock,
+			monotonicNow: () => clock,
 			sleep: async (ms: number) => {
 				clock += ms;
 			},
@@ -3433,6 +3447,7 @@ test("drain recovery starts and keeps the gjc pin required by the installed brok
 			},
 			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
 			now: () => clock,
+			monotonicNow: () => clock,
 			sleep: async (ms: number) => {
 				clock += ms;
 			},
@@ -3542,6 +3557,7 @@ test("broker restore command failure records recovery_required state", async () 
 			},
 			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
 			now: () => clock,
+			monotonicNow: () => clock,
 			sleep: async (ms: number) => {
 				clock += ms;
 			},
@@ -3655,6 +3671,7 @@ test("broker restore succeeds but verification fails records recovery_required s
 			},
 			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
 			now: () => clock,
+			monotonicNow: () => clock,
 			sleep: async (ms: number) => {
 				clock += ms;
 			},
@@ -3767,6 +3784,7 @@ test("non-zero provision exit after successful stop does not attempt drain-path 
 			},
 			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
 			now: () => clock,
+			monotonicNow: () => clock,
 			sleep: async (ms: number) => {
 				clock += ms;
 			},
@@ -3879,6 +3897,7 @@ test("provision spawn error after successful stop does not attempt drain-path re
 			},
 			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
 			now: () => clock,
+			monotonicNow: () => clock,
 			sleep: async (ms: number) => {
 				clock += ms;
 			},
@@ -3986,6 +4005,7 @@ test("broker restart on linux systemd with drain failure after stop", async () =
 			},
 			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
 			now: () => clock,
+			monotonicNow: () => clock,
 			sleep: async (ms: number) => {
 				clock += ms;
 			},
@@ -4075,6 +4095,7 @@ test("post-restart cycle settle waits for a blocked first read to clear and repo
 		settleMs: 5_000,
 		pollMs: 1_000,
 		now: () => clock,
+		monotonicNow: () => clock,
 		sleep: async (ms) => {
 			clock += ms;
 		},
@@ -4105,6 +4126,7 @@ test("post-restart cycle settle reports a healthy first read without waiting", a
 		settleMs: 5_000,
 		pollMs: 1_000,
 		now: () => 0,
+		monotonicNow: () => 0,
 		sleep: async () => {
 			slept = true;
 		},
@@ -4131,6 +4153,7 @@ test("post-restart cycle settle fails at the deadline with blocked gate names an
 		settleMs: 3_000,
 		pollMs: 1_000,
 		now: () => clock,
+		monotonicNow: () => clock,
 		sleep: async (ms) => {
 			clock += ms;
 		},
@@ -4231,5 +4254,191 @@ test("post-restart cycle verification fails on persistent gates and bounds the w
 	} finally {
 		await host.close();
 		await cleanup();
+	}
+});
+
+test("post-restart cycle settle deadline is monotonic while gate attribution keeps wall-clock time", async () => {
+	const wallStart = Date.parse("2026-12-22T10:00:00.000Z");
+	let wallClock = wallStart;
+	let monoClock = 100;
+	let stepped = false;
+	const result = await waitForCycleGates({
+		probe: async () => ({
+			phase: "degraded",
+			gates: ["memory_closure_blocked"],
+			generatedAt: new Date(wallClock).toISOString(),
+		}),
+		socketPath: "/tmp/gateway.sock",
+		settleMs: 3_000,
+		pollMs: 1_000,
+		now: () => wallClock,
+		monotonicNow: () => monoClock,
+		sleep: async (ms) => {
+			monoClock += ms;
+			if (!stepped) {
+				stepped = true;
+				wallClock -= 10_000;
+			} else wallClock += ms;
+		},
+	});
+	expect(result.outcome).toBe("blocked");
+	expect(result.polls).toBe(4);
+	expect(result.waitedMs).toBe(3_000);
+	expect(result.blocked).toEqual([
+		{
+			gate: "memory_closure_blocked",
+			observedSince: new Date(wallStart).toISOString(),
+			elapsedMs: 0,
+			basis: "first-seen-during-check",
+		},
+	]);
+});
+
+test("post-restart cycle probe runs only after the inherited drain is released and admits held inbound work", async () => {
+	const { home, cleanup } = await tempHome();
+	const observedSince = "2026-12-22T09:58:00.000Z";
+	let drainHeld = true;
+	const events: string[] = [];
+	const host = await fakeHost({
+		home,
+		cycleProbe: async () => {
+			events.push(`cycle-probe:${drainHeld ? "fenced" : "admitted"}`);
+			if (drainHeld)
+				return {
+					phase: "degraded",
+					gates: ["inbound_starved"],
+					gateObservations: [{ gate: "inbound_starved", observedSince, sampledAgeMs: 120_000, basis: "sampled" }],
+					generatedAt: "2026-12-22T10:00:00.000Z",
+				};
+			return { phase: "idle", gates: [], generatedAt: "2026-12-22T10:00:01.000Z" };
+		},
+	});
+	try {
+		const receipt = await runRestartStack({
+			...host.options,
+			id: "restart-drain-inbound",
+			prepareRestartDrain: async (_socketPath, _restartId, _trigger, prepareOptions) => {
+				if (prepareOptions?.mode === "reattach") {
+					events.push("drain-reattach");
+					return {
+						superseded: new AbortController().signal,
+						assertActive: async () => {},
+						cancel: async () => {
+							events.push("drain-cancel");
+							drainHeld = false;
+						},
+						close: async () => {
+							events.push("drain-close");
+						},
+					};
+				}
+				events.push("drain-prepare");
+				return {
+					superseded: new AbortController().signal,
+					assertActive: async () => {},
+					cancel: async () => {
+						events.push("prepare-cancel");
+						drainHeld = false;
+					},
+					close: async () => {},
+				};
+			},
+		});
+		expect(receipt.state).toBe("ok");
+		expect(receipt.cycle?.outcome).toBe("healthy");
+		expect(receipt.cycle?.blocked).toEqual([]);
+		const cancelIndex = events.indexOf("drain-cancel");
+		const firstProbeIndex = events.findIndex((event) => event.startsWith("cycle-probe:"));
+		expect(events).toContain("drain-reattach");
+		expect(cancelIndex).toBeGreaterThanOrEqual(0);
+		expect(firstProbeIndex).toBeGreaterThan(cancelIndex);
+		expect(events[firstProbeIndex]).toBe("cycle-probe:admitted");
+	} finally {
+		await host.close();
+		await cleanup();
+	}
+});
+
+test("post-restart cycle probe still fails for an unrelated gate blocked after drain release", async () => {
+	const { home, cleanup } = await tempHome();
+	const observedSince = "2026-12-22T09:58:00.000Z";
+	let drainHeld = true;
+	let probeSeenReleased = false;
+	const host = await fakeHost({
+		home,
+		cycleProbe: async () => {
+			probeSeenReleased = !drainHeld;
+			return {
+				phase: "degraded",
+				gates: ["memory_closure_blocked"],
+				gateObservations: [{ gate: "memory_closure_blocked", observedSince, sampledAgeMs: 60_000, basis: "sampled" }],
+				generatedAt: "2026-12-22T10:00:00.000Z",
+			};
+		},
+	});
+	try {
+		const receipt = await runRestartStack({
+			...host.options,
+			id: "restart-drain-unrelated-gate",
+			cycleSettleMs: 0,
+			cyclePollMs: 1_000,
+			prepareRestartDrain: async (_socketPath, _restartId, _trigger, prepareOptions) => {
+				if (prepareOptions?.mode === "reattach")
+					return {
+						superseded: new AbortController().signal,
+						assertActive: async () => {},
+						cancel: async () => {
+							drainHeld = false;
+						},
+						close: async () => {},
+					};
+				return {
+					superseded: new AbortController().signal,
+					assertActive: async () => {},
+					cancel: async () => {
+						drainHeld = false;
+					},
+					close: async () => {},
+				};
+			},
+		});
+		expect(probeSeenReleased).toBe(true);
+		expect(receipt.state).toBe("failed");
+		expect(receipt.cycle?.outcome).toBe("blocked");
+		expect(receipt.detail).toContain(
+			`memory_closure_blocked (observedSince=${observedSince} elapsedMs=60000 basis=sampled)`,
+		);
+	} finally {
+		await host.close();
+		await cleanup();
+	}
+});
+
+test("recovered-broker continuation probes cycle gates and keeps the receipt failed with the gate diagnostic", async () => {
+	const observedSince = "2026-12-22T09:59:00.000Z";
+	const fixture = await runLinuxPostStopProvisionTimeout({
+		cycleSettleMs: 2_000,
+		cycleProbe: async () => ({
+			phase: "degraded",
+			gates: ["memory_closure_blocked"],
+			gateObservations: [{ gate: "memory_closure_blocked", observedSince, sampledAgeMs: 60_000, basis: "sampled" }],
+			generatedAt: "2026-12-22T10:00:00.000Z",
+		}),
+	});
+	try {
+		const { receipt } = fixture;
+		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
+		expect(receipt.state).toBe("failed");
+		expect(receipt.cycle?.outcome).toBe("blocked");
+		expect(receipt.cycle?.polls).toBe(3);
+		expect(receipt.cycle?.waitedMs).toBe(2_000);
+		expect(receipt.detail).toContain(
+			`memory_closure_blocked (observedSince=${observedSince} elapsedMs=60000 basis=sampled)`,
+		);
+		expect(brokerStep?.brokerRecoveryState).toBe("recovered");
+		expect(brokerStep?.detail).toContain("broker recovered and verified");
+	} finally {
+		await fixture.releaseLeases();
+		await fixture.cleanup();
 	}
 });
