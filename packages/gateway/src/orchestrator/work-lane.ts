@@ -1223,10 +1223,11 @@ export class WorkLaneManager {
 		// overridden by a monitor target, lane name or local path. An ownerless
 		// record is still subject to the target check below.
 		if (ownerKey !== undefined && ownerKey !== configuredOwnerKey) return false;
-		// No persisted repository: the monitor must carry a validated repo-followup
-		// scope whose token/identity relates to the lane name or local path. Legacy
-		// prefixes alone do not grant authority for an unrelated monitor token.
-		if (scope === undefined) return false;
+		// No persisted repository: the monitor must carry an operator-derived,
+		// validated canonical repository identity whose lane name or local path
+		// scope relates to this lane. An unscoped token or legacy NULL-scoped
+		// monitor cannot dispose repository-less lanes.
+		if (scope?.identity === undefined) return false;
 		if (!laneNameOrLocalPathMatchesMonitorScope(name, job, scope)) return false;
 		if (configuredOwnerKey === undefined) return false;
 		if (ownerKey !== undefined) return ownerKey === configuredOwnerKey;
@@ -2796,18 +2797,26 @@ export class WorkLaneManager {
 				if (!terminal) {
 					const live = await this.#port.liveness?.({ sessionId: attempt.sessionId, repo: job.lane.worktreePath });
 					const genuinelyLive = operationLive || live?.live === true;
-					let processExited = Boolean(live && live.live === false && !live.disowned);
-					if (!genuinelyLive && !processExited) {
+					if (genuinelyLive) throw new ProtocolError("invalid_params", "dispose execution end unproven");
+					const hostExited = async (): Promise<boolean> => {
 						try {
-							processExited =
-								(await this.#port.hostExited?.({ sessionId: attempt.sessionId, repo: job.lane.worktreePath })) === true;
+							return (
+								(await this.#port.hostExited?.({ sessionId: attempt.sessionId, repo: job.lane.worktreePath })) === true
+							);
 						} catch (error) {
 							if (error instanceof BrokerAuthorityError) throw error;
-							processExited = false;
+							return false;
 						}
-					}
-					if (genuinelyLive || !processExited)
-						throw new ProtocolError("invalid_params", "dispose execution end unproven");
+					};
+					// A repo-followup monitor's newly authorized disposal must not treat
+					// broker live:false as worker-host exit proof: the broker can report
+					// live:false while the OS process is still alive. Require OS-PID
+					// host-exit evidence when no correlated terminal receipt exists.
+					const monitorCaller = isMonitorOriginKey(actor);
+					const processExited = monitorCaller
+						? await hostExited()
+						: Boolean(live && live.live === false && !live.disowned) || (await hostExited());
+					if (!processExited) throw new ProtocolError("invalid_params", "dispose execution end unproven");
 				}
 			}
 			// No await between revalidation and the journaled write; rollback covers both state and audit.
@@ -6123,7 +6132,7 @@ function invalid(field: string): never {
 type MonitorRepoScope = {
 	/** The configured token with any `.git` suffix and trailing separators removed, case preserved. */
 	readonly token: string;
-	/** Canonical lowercased repository identity (nested namespaces preserved) verified against the repo-followup token. */
+	/** Canonical repository identity (remote lowercased, local case-preserved) verified against the repo-followup token. */
 	readonly identity?: string;
 };
 
@@ -6154,9 +6163,10 @@ function monitorRepoScope(
 
 /**
  * Name and local-path fallback for lanes that persist no repository.
- * Names are matched case-insensitively; basename tokens match a filesystem path
- * segment case-sensitively, while a full owner/repo token matches the path's
- * normalized final components (the final two for a simple identity).
+ * Names are matched case-insensitively. A validated canonical identity (preferred
+ * when present) or full owner/repo token matches the path's final components
+ * case-sensitively; an unscoped basename token matches a filesystem path
+ * segment case-sensitively.
  */
 function laneNameOrLocalPathMatchesMonitorScope(
 	name: string,
@@ -6167,7 +6177,7 @@ function laneNameOrLocalPathMatchesMonitorScope(
 	const lowerToken = scope.token.toLowerCase();
 	if (lowerName === lowerToken || lowerName.startsWith(`${lowerToken}-`) || lowerName.startsWith(`${lowerToken}.`))
 		return true;
-	const tokenIdentity = normalizeRepositoryIdentity(scope.token);
+	const tokenIdentity = scope.identity ?? normalizeRepositoryIdentity(scope.token);
 	for (const candidate of [job?.lane.repositoryPath, job?.lane.worktreePath]) {
 		if (typeof candidate !== "string" || !candidate) continue;
 		if (tokenIdentity !== undefined) {
@@ -6183,6 +6193,13 @@ function laneNameOrLocalPathMatchesMonitorScope(
 			return true;
 	}
 	return false;
+}
+function isMonitorOriginKey(value: string): boolean {
+	try {
+		return parseOriginKey(value).platform === "monitor";
+	} catch {
+		return false;
+	}
 }
 function parseName(params: unknown): string {
 	const name = (params as { name?: unknown } | null)?.name;

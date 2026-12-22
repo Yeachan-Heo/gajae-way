@@ -4,6 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MonitorRegistry } from "../src/monitors/registry";
+import { normalizeRepositoryIdentity } from "../src/repository-identity";
 import { LATEST_SCHEMA_VERSION, Store } from "../src/store";
 
 test("schema 67 databases migrate cleanly to nullable monitor canonical repository identity", async () => {
@@ -86,6 +87,16 @@ test("schema 67 databases migrate cleanly to nullable monitor canonical reposito
 	}
 });
 
+test("repository identity keeps remote owner/repo folding while preserving local path case", () => {
+	expect(normalizeRepositoryIdentity("https://github.com/Acme/Clawhip.git")).toBe("acme/clawhip");
+	expect(normalizeRepositoryIdentity("git@github.com:Acme/Clawhip.git")).toBe("acme/clawhip");
+	expect(normalizeRepositoryIdentity("/srv/repositories/Acme/Clawhip")).toBe("srv/repositories/Acme/Clawhip");
+	expect(normalizeRepositoryIdentity("/srv/repositories/acme/clawhip")).toBe("srv/repositories/acme/clawhip");
+	expect(normalizeRepositoryIdentity("/srv/repositories/Acme/Clawhip")).not.toBe(
+		normalizeRepositoryIdentity("/srv/repositories/acme/clawhip"),
+	);
+});
+
 test("monitor creation accepts canonical repository URL, SCP remote and local path forms", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-canonical-repo-forms-"));
 	const path = join(directory, "gateway.db");
@@ -97,7 +108,7 @@ test("monitor creation accepts canonical repository URL, SCP remote and local pa
 				["url", "https://github.com/Acme/Clawhip.git", "acme/clawhip"],
 				["scp", "git@github.com:Acme/Clawhip.git", "acme/clawhip"],
 				["host", "github.com:Acme/Clawhip", "acme/clawhip"],
-				["local", "/srv/repos/Acme/Clawhip", "srv/repos/acme/clawhip"],
+				["local", "/srv/repos/Acme/Clawhip", "srv/repos/Acme/Clawhip"],
 			] as const) {
 				const record = registry.add(
 					{

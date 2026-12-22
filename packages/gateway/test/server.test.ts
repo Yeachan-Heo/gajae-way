@@ -6561,13 +6561,30 @@ test("monitor.add and monitor.update require owner operator authority for hosted
 		eventTypes: ["repo-followup.clawhip.hourly"],
 		canonicalRepository: "acme/clawhip",
 	};
+	const connectAdapter = async () => {
+		const client = await connect(f.config.socketPath);
+		client.send({
+			v: "0.1",
+			type: "hello",
+			payload: { supportedVersions: ["0.1"], adapter: { platform: "discord" } },
+		});
+		await waitFor(client.frames, 1);
+		return client;
+	};
 	const other = await connectSession(sessionPrincipalToken(f.database, otherKey, 0));
 	const invalid = await connectSession("gwp1.invalid.token");
+	const adapter = await connectAdapter();
 	try {
 		const deniedAdd = await request(other, "monitor.add", spec);
 		expect(deniedAdd).toMatchObject({ error: { code: "unauthorized" } });
 		const invalidAdd = await request(invalid, "monitor.add", spec);
 		expect(invalidAdd).toMatchObject({ error: { code: "unauthorized" } });
+		const adapterUnscopedAdd = await request(adapter, "monitor.add", {
+			name: "repo-followup-unscoped",
+			trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },
+			eventTypes: ["repo-followup.unscoped.hourly"],
+		});
+		expect(adapterUnscopedAdd).toMatchObject({ error: { code: "unauthorized" } });
 		const owner = await connectSession(sessionPrincipalToken(f.database, ownerKey, 0));
 		try {
 			const added = await request(owner, "monitor.add", spec);
@@ -6577,6 +6594,8 @@ test("monitor.add and monitor.update require owner operator authority for hosted
 			expect(f.database.monitors.row(monitorId)?.canonical_repository).toBe("acme/clawhip");
 			const deniedUpdate = await request(other, "monitor.update", { monitorId, enabled: false });
 			expect(deniedUpdate).toMatchObject({ error: { code: "unauthorized" } });
+			const adapterUpdate = await request(adapter, "monitor.update", { monitorId, enabled: false });
+			expect(adapterUpdate).toMatchObject({ error: { code: "unauthorized" } });
 			const ownerUpdate = await request(owner, "monitor.update", { monitorId, enabled: false });
 			expect(ownerUpdate?.error).toBeUndefined();
 		} finally {
@@ -6592,6 +6611,7 @@ test("monitor.add and monitor.update require owner operator authority for hosted
 	} finally {
 		other.close();
 		invalid.close();
+		adapter.close();
 		f.client.close();
 	}
 });

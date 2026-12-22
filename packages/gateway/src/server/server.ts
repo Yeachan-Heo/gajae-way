@@ -152,6 +152,7 @@ import {
 import { getServiceDirectory, laneLastCommits, utf8Prefix, WorkLaneManager } from "../orchestrator/work-lane";
 import { buildSessionBootstrap } from "../persona/bootstrap";
 import { PersonaLoader } from "../persona/persona";
+import { monitorRepoFollowupTokens } from "../repository-identity";
 import { readGatewayRestartHistory } from "../restart-history";
 import type { Store } from "../store";
 import {
@@ -2104,6 +2105,12 @@ function monitorOperatorAuthority(connection: Connection, database: Store, runti
 	return !connection.adapterDeclared;
 }
 
+function monitorRepoFollowupParams(name: unknown, eventTypes: unknown): boolean {
+	const specName = typeof name === "string" ? name : "";
+	const types = Array.isArray(eventTypes) ? eventTypes.filter((item): item is string => typeof item === "string") : [];
+	return monitorRepoFollowupTokens(specName, types).length > 0;
+}
+
 function assertMonitorOperatorAuthority(connection: Connection, database: Store, runtime: Runtime, verb: string): void {
 	if (
 		(connection.sessionPrincipal !== undefined || connection.sessionTokenDeclared === true) &&
@@ -2986,13 +2993,22 @@ async function handleRequest(
 		case "monitor.add": {
 			await runtime.monitorStartup;
 			assertMonitorOperatorAuthority(connection, options.database, runtime, "monitor.add");
-			const params = request.params as { continuousCoverage?: unknown; canonicalRepository?: unknown } | undefined;
+			const params = request.params as
+				| {
+						name?: unknown;
+						eventTypes?: unknown;
+						continuousCoverage?: unknown;
+						canonicalRepository?: unknown;
+				  }
+				| undefined;
 			if (connection.adapterDeclared && params?.continuousCoverage === true)
 				throw new ProtocolError(
 					"unauthorized",
 					"monitor.add with continuousCoverage is not available to adapter connections",
 				);
 			const canonicalAuthority = monitorOperatorAuthority(connection, options.database, runtime);
+			if (!canonicalAuthority && monitorRepoFollowupParams(params?.name, params?.eventTypes))
+				throw new ProtocolError("unauthorized", "repo-followup monitor.add requires operator authority");
 			if (
 				!canonicalAuthority &&
 				params !== null &&
@@ -3023,15 +3039,17 @@ async function handleRequest(
 			const params = request.params as
 				| {
 						monitorId?: unknown;
+						name?: unknown;
+						eventTypes?: unknown;
 						trigger?: unknown;
 						schedule?: unknown;
 						continuousCoverage?: unknown;
 						canonicalRepository?: unknown;
 				  }
 				| undefined;
+			const has = (key: string) => params !== null && params !== undefined && Object.hasOwn(params, key);
+			const target = typeof params?.monitorId === "string" ? runtime.registry.get(params.monitorId) : undefined;
 			if (connection.adapterDeclared) {
-				const target = typeof params?.monitorId === "string" ? runtime.registry.get(params.monitorId) : undefined;
-				const has = (key: string) => params !== null && params !== undefined && Object.hasOwn(params, key);
 				const mutatesContinuous =
 					target?.continuousCoverage === true && (has("continuousCoverage") || has("trigger") || has("schedule"));
 				if (params?.continuousCoverage === true || mutatesContinuous)
@@ -3041,6 +3059,14 @@ async function handleRequest(
 					);
 			}
 			const canonicalAuthority = monitorOperatorAuthority(connection, options.database, runtime);
+			const prospectiveName = has("name") ? params?.name : target?.name;
+			const prospectiveEventTypes = has("eventTypes") ? params?.eventTypes : target?.eventTypes;
+			if (
+				!canonicalAuthority &&
+				(monitorRepoFollowupParams(target?.name, target?.eventTypes) ||
+					monitorRepoFollowupParams(prospectiveName, prospectiveEventTypes))
+			)
+				throw new ProtocolError("unauthorized", "repo-followup monitor.update requires operator authority");
 			if (
 				!canonicalAuthority &&
 				params !== null &&

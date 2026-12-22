@@ -6,14 +6,16 @@
  * nested namespaces such as `group/team/repo`), and absolute local repository
  * paths. Remote hosts are ignored for host-agnostic equality, but every
  * repository path segment is preserved so distinct nested namespaces cannot
- * collapse to the same identity. Local paths keep their full normalized path.
- * Returns a lowercased identity, or undefined when no full identity exists.
+ * collapse to the same identity. Remote owner/repo identities are lowercased;
+ * absolute local filesystem paths preserve their case so case-distinct paths
+ * stay distinct on case-sensitive filesystems. Returns undefined when no full
+ * identity exists.
  */
 export function normalizeRepositoryIdentity(value: string): string | undefined {
 	const raw = value.trim();
 	if (!raw || raw.includes("\0")) return undefined;
 	const local = raw.startsWith("/") || raw.startsWith("\\") || /^[A-Za-z]:[\\/]/.test(raw) || raw.startsWith("~");
-	if (local) return normalizeRepositoryPath(raw.replace(/^~[\\/]?/, ""));
+	if (local) return normalizeRepositoryPath(raw.replace(/^~[\\/]?/, ""), true);
 	if (raw.includes("://")) {
 		try {
 			return normalizeRepositoryPath(new URL(raw).pathname);
@@ -29,20 +31,23 @@ export function normalizeRepositoryIdentity(value: string): string | undefined {
 	return normalizeRepositoryPath(raw);
 }
 
-function normalizeRepositoryPath(value: string): string | undefined {
+function normalizeRepositoryPath(value: string, preserveCase = false): string | undefined {
 	const segments = value.split(/[\\/]+/).filter(Boolean);
 	if (segments.length < 2) return undefined;
 	if (segments.some((segment) => segment === "." || segment === "..")) return undefined;
 	const repo = segments[segments.length - 1]!.replace(/\.git$/i, "");
 	if (!repo) return undefined;
-	return [...segments.slice(0, -1), repo].join("/").toLowerCase();
+	const identity = [...segments.slice(0, -1), repo].join("/");
+	return preserveCase ? identity : identity.toLowerCase();
 }
 
 /**
  * Whether a local filesystem path ends with a canonical repository identity.
  * A simple `owner/repo` identity therefore compares against the path's final
  * two components, preserving the repository-less local-path contract, while a
- * nested identity requires its full namespace suffix.
+ * nested identity requires its full namespace suffix. Local path components
+ * compare case-sensitively, matching case-preserving local repository identity
+ * normalization.
  */
 export function repositoryPathMatchesIdentity(path: string, identity: string): boolean {
 	const identitySegments = identity.split("/");
@@ -53,7 +58,7 @@ export function repositoryPathMatchesIdentity(path: string, identity: string): b
 	if (tail.some((segment) => segment === "." || segment === "..")) return false;
 	const repo = tail[tail.length - 1]!.replace(/\.git$/i, "");
 	if (!repo) return false;
-	return [...tail.slice(0, -1), repo].join("/").toLowerCase() === identity;
+	return [...tail.slice(0, -1), repo].join("/") === identity;
 }
 
 /**
@@ -76,9 +81,9 @@ export function monitorRepoFollowupTokens(name: string, eventTypes: readonly str
 }
 
 /**
- * Whether a repo-followup token agrees with a canonical `owner/repo` identity.
- * A full token must equal the identity; a bare basename token must equal its
- * repository segment. Case is folded by identity normalization.
+ * Whether a repo-followup token agrees with a canonical repository identity.
+ * A full token must equal the normalized identity; a bare basename token must
+ * equal its repository segment case-insensitively.
  */
 export function repositoryTokenMatchesIdentity(token: string, identity: string): boolean {
 	const tokenIdentity = normalizeRepositoryIdentity(token);
@@ -88,5 +93,5 @@ export function repositoryTokenMatchesIdentity(token: string, identity: string):
 		.toLowerCase()
 		.replace(/[\\/]+$/, "")
 		.replace(/\.git$/i, "");
-	return slug.length > 0 && !/[\\/]/.test(slug) && identity.split("/").pop() === slug;
+	return slug.length > 0 && !/[\\/]/.test(slug) && identity.split("/").pop()?.toLowerCase() === slug;
 }
