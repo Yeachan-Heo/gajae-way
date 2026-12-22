@@ -534,6 +534,8 @@ test("session send adds holdAwaitedJobs only when the caller requests it", async
 test("session abortTurn uses the owned terminal operator route with exact argv and reports outcomes", async () => {
 	const abortKey = (seq: number) =>
 		`gw-held-wait-abort-${createHash("sha256").update(`sdk-1\u0000gw-work-a-1\u0000${seq}`).digest("hex")}`;
+	const expectedTurn = "turn-sdk-1-held";
+	const expectedHoldGeneration = 2;
 	const argv = (seq: number) => [
 		"sdk",
 		"session",
@@ -543,7 +545,13 @@ test("session abortTurn uses the owned terminal operator route with exact argv a
 		"--op",
 		"turn.abort",
 		"--json-input",
-		JSON.stringify({ mode: "terminal", scope: "owned", operator: true }),
+		JSON.stringify({
+			mode: "terminal",
+			scope: "owned",
+			operator: true,
+			expectedTurnId: expectedTurn,
+			expectedHoldGeneration,
+		}),
 		"--confirm",
 		"--idempotency-key",
 		abortKey(seq),
@@ -558,14 +566,22 @@ test("session abortTurn uses the owned terminal operator route with exact argv a
 		relayReply: () => ({ ok: true, result: { aborted: false } }),
 		cliReply: () => replies.shift() ?? ok({ ok: true, selection: "owned", turn: "no_effect" }),
 	});
-	expect(await f.port.abortTurn({ sessionId: "sdk-1", repo: f.repo, opRef: "gw-work-a-1", abortSeq: 0 })).toEqual({
+	const abort = (abortSeq: number) => ({
+		sessionId: "sdk-1",
+		repo: f.repo,
+		opRef: "gw-work-a-1",
+		abortSeq,
+		expectedTurnId: expectedTurn,
+		expectedHoldGeneration,
+	});
+	expect(await f.port.abortTurn(abort(0))).toEqual({
 		aborted: true,
 		ownedWork: "stopped",
 	});
-	expect(await f.port.abortTurn({ sessionId: "sdk-1", repo: f.repo, opRef: "gw-work-a-1", abortSeq: 1 })).toEqual({
+	expect(await f.port.abortTurn(abort(1))).toEqual({
 		aborted: false,
 	});
-	expect(await f.port.abortTurn({ sessionId: "sdk-1", repo: f.repo, opRef: "gw-work-a-1", abortSeq: 2 })).toEqual({
+	expect(await f.port.abortTurn(abort(2))).toEqual({
 		aborted: true,
 		ownedWork: "uncertain",
 	});
@@ -585,7 +601,14 @@ test("session abortTurn surfaces an uncertain operator abort outcome", async () 
 		cliReply: () => ok({ ok: true, selection: "owned", turn: "uncertain", reason: "worker_unsettled" }),
 	});
 	await expect(
-		f.port.abortTurn({ sessionId: "sdk-1", repo: f.repo, opRef: "gw-work-a-1", abortSeq: 0 }),
+		f.port.abortTurn({
+			sessionId: "sdk-1",
+			repo: f.repo,
+			opRef: "gw-work-a-1",
+			abortSeq: 0,
+			expectedTurnId: "turn-sdk-1-held",
+			expectedHoldGeneration: 1,
+		}),
 	).rejects.toThrow("turn.abort outcome uncertain");
 	expect(f.cli).toHaveLength(1);
 	await f.handle.close();

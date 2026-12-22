@@ -434,6 +434,14 @@ export interface SessionAbortInput {
 	 * no-effect reply or a resumed hold so a later abort reaches gjc fresh.
 	 */
 	readonly abortSeq: number;
+	/** Host turn identity the conditional abort must match at effect admission. */
+	readonly expectedTurnId: string;
+	/**
+	 * Monotonic awaited-jobs hold generation the conditional abort must match.
+	 * A resume advances the generation, so an in-flight abort must return no
+	 * effect instead of stopping the resumed root turn.
+	 */
+	readonly expectedHoldGeneration: number;
 }
 
 export interface SessionAbortOutcome {
@@ -2283,6 +2291,13 @@ export class BrokerSessionPort implements SessionPort {
 		// `ownedWork` disposition (`stopped` vs `uncertain`) is the settlement
 		// proof and belongs to the work-lane acknowledgement decision.
 		//
+		// The request also carries the expected turn and hold generation for the
+		// host-side atomic conditional abort contract (gajae-code issue #8740).
+		// Pinned gjc 0.23.3's C04 terminal turn.abort accepts only
+		// mode/scope/operator, so it rejects this conditional request; the caller
+		// treats that (and any non-conditional host response) as unacknowledged
+		// and fails closed. Never retry with an unconditional abort.
+		//
 		// gjc durably records the outcome under the idempotency key, so the key
 		// includes the caller's abort sequence: uncertain retries keep the same
 		// sequence to replay, while a definitive no-effect reply or resumed hold
@@ -2301,7 +2316,13 @@ export class BrokerSessionPort implements SessionPort {
 					"--op",
 					"turn.abort",
 					"--json-input",
-					JSON.stringify({ mode: "terminal", scope: "owned", operator: true }),
+					JSON.stringify({
+						mode: "terminal",
+						scope: "owned",
+						operator: true,
+						expectedTurnId: input.expectedTurnId,
+						expectedHoldGeneration: input.expectedHoldGeneration,
+					}),
 					"--confirm",
 					"--idempotency-key",
 					key,
