@@ -782,6 +782,7 @@ test("SILENT cannot close a failed interval or suppress escalation", async () =>
 	f.event("failed", 1, 3, "failed_no_retry");
 	f.event("silent", 1, 3, "authored_no_delivery", "[SILENT]");
 	f.reconcile();
+	expect(f.gaps()).toHaveLength(1);
 	expect(f.gaps()[0]?.remaining).toEqual([{ from: at(1), to: at(3) }]);
 	expect(f.store.monitors.coverage(id).claims).toHaveLength(0);
 	expect(f.store.transaction((tx) => f.store.monitors.claimCoverageEscalation(tx, id, "failed"))).toBe(true);
@@ -789,6 +790,157 @@ test("SILENT cannot close a failed interval or suppress escalation", async () =>
 	f.event("verified", 1, 3, "authored_no_delivery");
 	f.reconcile();
 	expect(new MonitorRegistry(f.store).remove(id)).toBe(true);
+});
+
+test("routine SILENT success is not a coverage failure", async () => {
+	const f = await fixture();
+	const id = f.monitor.monitorId;
+	new MonitorRegistry(f.store).update({
+		monitorId: id,
+		reportTo: { platform: "discord", kind: "channel", conversationId: "operator" },
+	});
+	f.event("silent", 1, 2, "authored_no_delivery", "[SILENT]");
+	f.event("blank", 2, 3, "authored_no_delivery", "");
+	f.reconcile();
+	expect(f.store.monitors.coverage(id)).toEqual({ pending: [], gaps: [], claims: [] });
+	const propagator = new MonitorPropagator({
+		database: f.store,
+		registry: new MonitorRegistry(f.store),
+		sessionPort: sessionPortFromScript({
+			respond: async () => {
+				throw new Error("must not replay");
+			},
+		}),
+		memory: {} as never,
+		delivery: new DeliveryService(f.store),
+		emit: () => {},
+	});
+	const claimEscalated = spyOn(f.store.monitors, "claimCoverageEscalation");
+	try {
+		propagator.reconcileCoverage();
+		expect(claimEscalated).not.toHaveBeenCalled();
+	} finally {
+		claimEscalated.mockRestore();
+		propagator.dispose();
+	}
+	expect(f.store.inbox.pendingOldest("discord/channel/operator")).toBeUndefined();
+	expect(new MonitorRegistry(f.store).remove(id)).toBe(true);
+});
+
+for (const [label, note] of [
+	["silent", "[SILENT]"],
+	["blank", ""],
+] as const) {
+	test(`upgrade reconciliation waives base-version pending ${label} state interrupted before head reconciliation`, async () => {
+		const f = await fixture();
+		const id = f.monitor.monitorId;
+		new MonitorRegistry(f.store).update({
+			monitorId: id,
+			reportTo: { platform: "discord", kind: "channel", conversationId: "operator" },
+		});
+		// Base persisted admission pending state and the terminal authored result,
+		// then stopped before base reconciliation could materialize a gap.
+		f.store.transaction((tx) => {
+			f.store.monitors.eventCreate(tx, {
+				eventId: "base-pending",
+				monitorId: id,
+				eventType: "poll",
+				payloadJson: JSON.stringify({ coverage: { from: at(1), to: at(2) } }),
+				firedAt: at(2),
+			});
+			f.store.monitors.authoredOutputCreate(tx, "base-pending", note);
+			f.store.monitors.eventUpdate(tx, "base-pending", "authored_no_delivery");
+		});
+		expect(f.store.monitors.coverage(id).pending).toHaveLength(1);
+		expect(f.gaps()).toEqual([]);
+		f.store.close();
+		stores.splice(stores.indexOf(f.store), 1);
+		const reopened = await Store.open(f.path);
+		stores.push(reopened);
+		const propagator = new MonitorPropagator({
+			database: reopened,
+			registry: new MonitorRegistry(reopened),
+			sessionPort: sessionPortFromScript({
+				respond: async () => {
+					throw new Error("must not replay");
+				},
+			}),
+			memory: {} as never,
+			delivery: new DeliveryService(reopened),
+			emit: () => {},
+		});
+		const claimEscalated = spyOn(reopened.monitors, "claimCoverageEscalation");
+		try {
+			propagator.reconcileCoverage();
+			expect(claimEscalated).not.toHaveBeenCalled();
+		} finally {
+			claimEscalated.mockRestore();
+			propagator.dispose();
+		}
+		expect(reopened.monitors.coverage(id)).toEqual({ pending: [], gaps: [], claims: [] });
+		expect(reopened.inbox.pendingOldest("discord/channel/operator")).toBeUndefined();
+		expect(new MonitorRegistry(reopened).remove(id)).toBe(true);
+	});
+}
+
+test("upgrade reconciliation preserves a materialized gap alongside base-version pending silent state", async () => {
+	const f = await fixture();
+	const id = f.monitor.monitorId;
+	f.event("failed", 1, 3, "failed_no_retry");
+	f.reconcile();
+	f.store.transaction((tx) => {
+		f.store.monitors.eventCreate(tx, {
+			eventId: "base-silent",
+			monitorId: id,
+			eventType: "poll",
+			payloadJson: JSON.stringify({ coverage: { from: at(1), to: at(3) } }),
+			firedAt: at(3),
+		});
+		f.store.monitors.authoredOutputCreate(tx, "base-silent", "[SILENT]");
+		f.store.monitors.eventUpdate(tx, "base-silent", "authored_no_delivery");
+	});
+	f.store.close();
+	stores.splice(stores.indexOf(f.store), 1);
+	const reopened = await Store.open(f.path);
+	stores.push(reopened);
+	reopened.transaction((tx) => reopened.monitors.reconcileCoverage(tx, id));
+	const state = reopened.monitors.coverage(id);
+	expect(state.pending).toEqual([]);
+	expect(state.gaps).toHaveLength(1);
+	expect(state.gaps[0]?.remaining).toEqual([{ from: at(1), to: at(3) }]);
+	expect(state.claims).toEqual([]);
+	expect(() => new MonitorRegistry(reopened).remove(id)).toThrow("coverage");
+});
+
+test("upgrade reconciliation preserves base-version pending verified evidence interrupted before reconciliation", async () => {
+	const f = await fixture();
+	const id = f.monitor.monitorId;
+	f.event("failed", 1, 3, "failed_no_retry");
+	f.reconcile();
+	f.store.transaction((tx) => {
+		f.store.monitors.eventCreate(tx, {
+			eventId: "base-verified",
+			monitorId: id,
+			eventType: "poll",
+			payloadJson: JSON.stringify({ coverage: { from: at(0), to: at(4) } }),
+			firedAt: at(4),
+		});
+		f.store.monitors.authoredOutputCreate(tx, "base-verified", "Verified the full interval.");
+		f.store.monitors.eventUpdate(tx, "base-verified", "authored_no_delivery");
+	});
+	f.store.close();
+	stores.splice(stores.indexOf(f.store), 1);
+	const reopened = await Store.open(f.path);
+	stores.push(reopened);
+	reopened.transaction((tx) => reopened.monitors.reconcileCoverage(tx, id));
+	reopened.transaction((tx) => reopened.monitors.reconcileCoverage(tx, id));
+	const state = reopened.monitors.coverage(id);
+	expect(state.pending).toEqual([]);
+	expect(state.gaps).toHaveLength(1);
+	expect(state.gaps[0]?.remaining).toEqual([]);
+	expect(state.gaps[0]?.claims).toHaveLength(1);
+	expect(state.claims).toHaveLength(1);
+	expect(new MonitorRegistry(reopened).remove(id)).toBe(true);
 });
 
 test("coverage flags exist only for opted-in live monitors", async () => {
@@ -1765,6 +1917,51 @@ test("cron catch-up skipping a configured checkpoint persists an unresolved cove
 	]);
 	expect(state.claims).toEqual([]);
 	expect(f.store.monitors.failure(state.gaps[0]?.eventId ?? "")?.code).toBe("cron_catch_up_skipped");
+});
+
+test("disabled and non-continuous native schedules create no coverage obligations", async () => {
+	const f = await fixture();
+	const registry = new MonitorRegistry(f.store);
+	const disabled = registry.add({
+		name: "disabled-cron",
+		eventTypes: ["poll"],
+		continuousCoverage: true,
+		enabled: false,
+		trigger: {
+			kind: "cron",
+			schedule: "* * * * *",
+			timezone: "Etc/UTC",
+			coverageCheckpoints: [{ source: at(3), from: at(2), to: at(3) }],
+		},
+	});
+	const nonContinuous = registry.add({
+		name: "plain-cron",
+		eventTypes: ["poll"],
+		trigger: { kind: "cron", schedule: "* * * * *", timezone: "Etc/UTC" },
+	});
+	for (const id of [disabled.monitorId, nonContinuous.monitorId])
+		f.store.transaction((tx) => f.store.monitors.setCreatedAt(tx, id, at(0)));
+	const runtime = new MonitorRuntime(
+		{} as never,
+		registry,
+		{
+			submit: () => crypto.randomUUID(),
+			submitSlot: () => {
+				throw new Error("unexpected slot");
+			},
+		} as never,
+		{
+			now: () => new Date(at(5)),
+			catchUp: { maxSlots: 0, maxAgeMs: 2 * 60 * 60 * 1000 },
+		},
+	);
+	await runtime.start();
+	await runtime.stop();
+	expect(f.store.monitors.coverage(disabled.monitorId)).toEqual({ pending: [], gaps: [], claims: [] });
+	expect(f.store.monitors.coverage(nonContinuous.monitorId)).toEqual({ pending: [], gaps: [], claims: [] });
+	expect(registry.cronState(disabled.monitorId)).toBeUndefined();
+	expect(registry.cronState(nonContinuous.monitorId)?.cursor).toBe("2030-12-01T05:00:00.000Z");
+	expect(f.store.monitors.eventRows()).toEqual([]);
 });
 
 test("runtime stop joins watcher startup and closes a late-registered closer", async () => {
