@@ -3,6 +3,17 @@ import type { GatewayConfig } from "../config";
 import { assertNoRestoreJournal, withGatewayLease } from "../offline";
 import { Store } from "../store";
 import type { BrokerAuthority } from "../store/groups/bindings";
+import type { MonitorFirstAttemptBindSummary } from "../store/groups/monitors";
+
+const MONITOR_BIND_RATE_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+/** 24-hour first-attempt monitor bind failure rate and slow-step diagnostics. */
+export interface CensusMonitorFirstAttemptBind24h extends MonitorFirstAttemptBindSummary {
+	readonly windowStart: string;
+	readonly windowEnd: string;
+	readonly failureRate: number;
+	readonly complete: boolean;
+}
 
 export interface CensusAuthorityCounts {
 	readonly authority: BrokerAuthority | null;
@@ -39,6 +50,7 @@ export interface CensusReport {
 	readonly pageCount: number;
 	readonly freelistCount: number;
 	readonly freelistByteSize: number;
+	readonly monitorFirstAttemptBind24h: CensusMonitorFirstAttemptBind24h;
 }
 
 function addCutoverCount(
@@ -98,7 +110,7 @@ function authoritySummary(database: Store): CensusAuthorityCounts {
 		};
 	}
 }
-export async function runCensus(config: GatewayConfig): Promise<CensusReport> {
+export async function runCensus(config: GatewayConfig, now = Date.now()): Promise<CensusReport> {
 	return withGatewayLease(config.home, async () => {
 		await assertNoRestoreJournal(config.home);
 		const database = await Store.openReadonly(homeLayout(config.home).db);
@@ -136,6 +148,27 @@ export async function runCensus(config: GatewayConfig): Promise<CensusReport> {
 			const pageSize = database.core.getPageSize();
 			const freelistByteSize = freelistCount * pageSize;
 
+			const windowEnd = new Date(now).toISOString();
+			const requestedWindowStart = new Date(now - MONITOR_BIND_RATE_WINDOW_MS).toISOString();
+			const bindSummary = database.monitors.firstAttemptBindSummary(requestedWindowStart, windowEnd);
+			const complete =
+				bindSummary.coverageStart !== null &&
+				bindSummary.coverageStart <= requestedWindowStart &&
+				!bindSummary.truncated;
+			const windowStart =
+				bindSummary.coverageStart === null
+					? windowEnd
+					: bindSummary.coverageStart > requestedWindowStart
+						? bindSummary.coverageStart
+						: requestedWindowStart;
+			const monitorFirstAttemptBind24h: CensusMonitorFirstAttemptBind24h = {
+				windowStart,
+				windowEnd,
+				...bindSummary,
+				complete,
+				failureRate: bindSummary.totalEvents === 0 ? 0 : bindSummary.firstAttemptFailures / bindSummary.totalEvents,
+			};
+
 			const report: CensusReport = {
 				schemaVersion: database.schemaVersion,
 				authority: authorityCounts.authority,
@@ -151,6 +184,7 @@ export async function runCensus(config: GatewayConfig): Promise<CensusReport> {
 				pageCount,
 				freelistCount,
 				freelistByteSize,
+				monitorFirstAttemptBind24h,
 			};
 			console.log(JSON.stringify(report, null, 2));
 			return report;

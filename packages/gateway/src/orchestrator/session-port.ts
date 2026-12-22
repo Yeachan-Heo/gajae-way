@@ -249,21 +249,27 @@ export interface SessionPort {
 	fetchWorkerOutput(input: WorkerOutputInput): Promise<WorkerOutputResult>;
 	fetchLastAssistant(input: { sessionId: string; repo: string; relay?: TailHandle }): Promise<LastAssistantResult>;
 	/**
-	 * Last assistant row NOT older than `notBeforeMs`. Callers pass the op's
-	 * reported startedAt when present, otherwise the turn's `dispatched_at`
-	 * (stamped at bind, before the send, and cleared on requeue). Turn-scoped
-	 * by wall clock, independent of gjc ring
-	 * coordinates (gajae-code#5200); undefined when the newest row predates
-	 * the turn. With `preferSpoken`, the last row that is not a silent reply
+	 * Last assistant row inside the turn interval: not older than
+	 * `notBeforeMs` and, when provided, not newer than `notAfterMs`. Callers
+	 * pass the op's reported startedAt/terminalAt when present, otherwise the
+	 * turn's `dispatched_at` (stamped at bind, before the send, and cleared on
+	 * requeue). Bounds are turn-scoped by wall clock, independent of gjc ring
+	 * coordinates (gajae-code#5200); undefined when no row falls in the
+	 * interval. With `preferSpoken`, the last row that is not a silent reply
 	 * wins over a later silent one (a trailing `[SILENT]` after a real answer);
-	 * a silent row is returned only when no spoken row qualifies.
+	 * a silent row is returned only when no spoken row qualifies. The default
+	 * lower bound tolerates TURN_FLOOR_SKEW_MS of clock skew; callers attributing
+	 * a row to a specific turn from host-stamped bounds pass `strictLowerBound`
+	 * to exclude earlier-row answers stamped just before the floor.
 	 */
 	fetchAssistantSince?(input: {
 		sessionId: string;
 		repo: string;
 		notBeforeMs: number;
+		notAfterMs?: number;
 		relay?: TailHandle;
 		preferSpoken?: boolean;
+		strictLowerBound?: boolean;
 	}): Promise<LastAssistantResult | undefined>;
 	attachTail(input: TailAttachInput): Promise<TailHandle>;
 	runCompaction(input: SessionCompactionInput): Promise<SessionCompactionResult>;
@@ -2572,15 +2578,17 @@ export class BrokerSessionPort implements SessionPort {
 		sessionId: string;
 		repo: string;
 		notBeforeMs: number;
+		notAfterMs?: number;
 		relay?: TailHandle;
 		preferSpoken?: boolean;
+		strictLowerBound?: boolean;
 	}): Promise<LastAssistantResult | undefined> {
 		this.#assertOwned(input);
 		return await this.#overRelay(input, "transcript.list", async (sdk) => await this.#assistantSince(input, sdk));
 	}
 
 	async #assistantSince(
-		input: { notBeforeMs: number; preferSpoken?: boolean },
+		input: { notBeforeMs: number; notAfterMs?: number; preferSpoken?: boolean; strictLowerBound?: boolean },
 		sdk: SdkTransport,
 	): Promise<LastAssistantResult | undefined> {
 		let cursor: string | undefined;
@@ -2611,7 +2619,9 @@ export class BrokerSessionPort implements SessionPort {
 			for (const row of page.items) {
 				if (row.role !== "assistant") continue;
 				const at = typeof row.ts === "string" ? Date.parse(row.ts) : Number.NaN;
-				if (!Number.isFinite(at) || at + 2_000 < input.notBeforeMs) continue;
+				if (!Number.isFinite(at) || (input.strictLowerBound ? at < input.notBeforeMs : at + 2_000 < input.notBeforeMs))
+					continue;
+				if (input.notAfterMs !== undefined && at > input.notAfterMs) continue;
 				latest = row;
 				const text = rowText(row);
 				if (text.trim() && !isSilentReply(text)) latestSpoken = row;

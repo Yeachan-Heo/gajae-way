@@ -1729,6 +1729,13 @@ test("a failed late file-share confirmation is retained and replayed after an ad
 			verb: "delivery.confirm",
 			params: { deliveryId: "retry-file", platformMessageId: "C1:1700000006.000001" },
 		});
+		// The pending entry is persisted clear after the confirmed request settles,
+		// so wait for that write instead of racing it with a single file read.
+		for (let i = 0; i < 200; i++) {
+			const persistedState = await loadRecoveryCursors(f.recoveryCursorPath);
+			if (persistedState.pendingDeliveryConfirms["retry-file"] === undefined) break;
+			await Bun.sleep(5);
+		}
 		expect((await loadRecoveryCursors(f.recoveryCursorPath)).pendingDeliveryConfirms["retry-file"]).toBeUndefined();
 	} finally {
 		f.socket.stop();
