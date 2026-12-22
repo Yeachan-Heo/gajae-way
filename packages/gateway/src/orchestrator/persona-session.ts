@@ -762,7 +762,7 @@ function relayUnavailableTrackerKey(opRef: string): string {
 	return `relay_unavailable:${opRef}`;
 }
 
-/** Host incarnation observed for this turn, matched against a broker exit receipt before early escalation. */
+/** Host incarnation observed for this turn, matched against a broker exit receipt when the bounded hold escalates. */
 function turnHostIncarnationKey(opRef: string): string {
 	return `turn-host-incarnation:${opRef}`;
 }
@@ -3748,14 +3748,13 @@ class OriginActor {
 			.find((ms) => Number.isFinite(ms));
 		if (sinceMs === undefined) return false;
 		const heldMs = this.#manager.now() - sinceMs;
-		// A durable broker receipt for this exact session host ending settles the
-		// hold without waiting out the generic bound. A stale heartbeat or a broker
-		// restart alone is not proof; only a matched receipt is. Read it regardless
-		// of age: the first reconciliation after a gateway restart may already be
-		// past the bound, and by then the dead host's registry row is gone while the
-		// receipt still proves it exited.
-		const exitReceipt = await this.#sessionExitProof(turn, sessionId);
-		if (!exitReceipt && heldMs < this.#manager.unresolvedHoldMs) return false;
+		// The broker does not fence prompt submission to a host incarnation: the
+		// dispatch-time identity is only the host observed before the send, and the
+		// same session may resume on another host after that one exits. Without
+		// proof of the actual producer, retain the bounded hold and current-host
+		// evidence; a matching receipt is still acknowledged once the bounded hold
+		// escalates so the broker can retire it.
+		if (heldMs < this.#manager.unresolvedHoldMs) return false;
 		// Check for relay unavailable evidence even if the host is live (#766).
 		// A live host whose relay is unresponsive should escalate if the evidence spans long enough.
 		const relayTrackerTs = database.core.metaGet(relayUnavailableTrackerKey(turn.opRef));
@@ -3764,7 +3763,7 @@ class OriginActor {
 			this.#manager.now() - Number.parseInt(relayTrackerTs, 10) >= this.#manager.unresolvedHoldMs;
 		// A dead host is always evidence; a live unresponsive relay is if evidence spans long enough.
 		const host = await this.#bindingState(sessionId);
-		if (!exitReceipt && !hasRelayUnavailableEvidence && host.live !== false && host.disowned !== true) return false;
+		if (!hasRelayUnavailableEvidence && host.live !== false && host.disowned !== true) return false;
 		let status = evidence.status;
 		if (!bound) {
 			// A turn recovery never adopted carries no status verdict yet: read it fresh.
@@ -3785,6 +3784,7 @@ class OriginActor {
 		}
 		const trigger = database.inbox.turnRow(turn.opRef);
 		if (!trigger) return false;
+		const exitReceipt = await this.#sessionExitProof(turn, sessionId);
 		// One transaction: the fresh epoch, the held op's answer-wanted
 		// disposition, its replayable notice, and a fence over every input its
 		// prompt may have carried (trigger, claimed context, steers) so the fresh
@@ -4550,7 +4550,8 @@ class OriginActor {
 	 * A durable broker exit receipt for this exact session host incarnation. The
 	 * receipt's session and host incarnation must both match the held turn; a
 	 * broker restart, negative heartbeat or receipt for another incarnation is
-	 * not proof of producer exit.
+	 * not proof of producer exit. Matching identifies the receipt to acknowledge
+	 * only after the bounded hold and current-host evidence authorize escalation.
 	 */
 	async #sessionExitProof(turn: InboundTurn, sessionId: string): Promise<SessionExitReceipt | undefined> {
 		const port = this.#manager.port;
@@ -5018,14 +5019,15 @@ class OriginActor {
 			const settled = await this.recoverObserver();
 			if (settled) this.clearObserverDiscoveryPending();
 		}
-		// Persist the producer incarnation this turn is dispatched to atomically with
-		// its bound row and before the send can reach it: a durable exit receipt must
-		// stay matchable after the host's registry row is gone. The only other recording
-		// paths are recovery and the receipt lookup itself, and both need the dead host
-		// to remain inspectable. Read after the principal requirement so a relaunch for
-		// the credential names the host that actually runs the turn, never the closed
-		// incarnation. Writing inside the bind transaction leaves no orphan row if the
-		// bind fails or the process is interrupted before the turn is bound.
+		// Persist the host incarnation observed before dispatch atomically with its
+		// bound row and before the send can reach it. The broker does not fence prompt
+		// delivery to this incarnation, so it is not proof of the producer: it only
+		// lets a matching durable exit receipt stay matchable for acknowledgement if
+		// the host's registry row is gone after the bounded hold escalates. Read after
+		// the principal requirement so a relaunch names the host live at bind time,
+		// never the closed incarnation. Writing inside the bind transaction leaves no
+		// orphan row if the bind fails or the process is interrupted before the turn
+		// is bound.
 		const hostIncarnation = (await this.#bindingState(binding.sessionId)).hostIncarnation;
 		let bound: InboundMessageRow;
 		try {

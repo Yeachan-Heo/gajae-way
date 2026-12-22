@@ -136,7 +136,6 @@ export type SessionExitReceiptReason =
 
 export interface SessionExitReceipt {
 	readonly version: 1;
-	readonly source: "terminal_event" | "process_exit";
 	readonly receiptId: string;
 	readonly sessionId: string;
 	readonly endpointGeneration: number;
@@ -188,7 +187,6 @@ export function parseSessionExitReceipt(value: unknown, expectedSessionId: strin
 	if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
 	const receipt = value as Record<string, unknown>;
 	if (receipt.version !== 1) return undefined;
-	if (receipt.source !== "terminal_event" && receipt.source !== "process_exit") return undefined;
 	const receiptId = optionalReceiptString(receipt.receiptId);
 	if (receiptId === undefined || receipt.sessionId !== expectedSessionId) return undefined;
 	if (
@@ -231,7 +229,6 @@ export function parseSessionExitReceipt(value: unknown, expectedSessionId: strin
 	if (receipt.acknowledgedAt !== undefined && acknowledgedAt === undefined) return undefined;
 	return {
 		version: 1,
-		source: receipt.source,
 		receiptId,
 		sessionId: expectedSessionId,
 		endpointGeneration: receipt.endpointGeneration,

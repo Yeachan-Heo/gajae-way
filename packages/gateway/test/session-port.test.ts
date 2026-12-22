@@ -4300,9 +4300,10 @@ test("BrokerSessionPort queries and acknowledges a durable session exit receipt 
 		epoch: 0,
 	});
 	const calls: string[][] = [];
+	// The GJC #8620 producer emits version, receiptId, sessionId, identity,
+	// reason, endedAt and indexSeq with no `source` field.
 	let receiptBody: unknown = {
 		version: 1,
-		source: "terminal_event",
 		receiptId: "receipt-1",
 		sessionId: "exit-session",
 		endpointGeneration: 1,

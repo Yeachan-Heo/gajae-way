@@ -216,7 +216,7 @@ test("broker restart mid-send: an accepted prompt whose receipt was lost is reco
 	}
 });
 
-test("host death mid-turn with a durable broker exit receipt escalates promptly instead of waiting out the hold bound (#970)", async () => {
+test("host death mid-turn with a durable broker exit receipt still waits for the hold bound (#970)", async () => {
 	const port = new ScriptedSessionPort({
 		onSend: (input, scripted) => {
 			if (!input.text.includes("held")) scripted.complete(input.opRef, "fresh answer");
@@ -235,7 +235,11 @@ test("host death mid-turn with a durable broker exit receipt escalates promptly 
 			reason: "process_exited",
 		});
 		f.enqueue("m-2", "newer message");
-		// No virtual time passes: the receipt settles the hold without waiting unresolvedHoldMs.
+		// No virtual time passes: the receipt cannot shorten the bounded hold.
+		await f.manager.reconcile(f.originKey);
+		expect(port.sendAttempts).toHaveLength(1);
+		expect(f.logs.some((line) => line.startsWith("recovery_hold_escalated"))).toBe(false);
+		f.advance(11 * MINUTE);
 		await f.manager.reconcile(f.originKey);
 		await until(() => f.answers.length === 1);
 		const after = port.sendAttempts.slice(1);
@@ -250,13 +254,13 @@ test("host death mid-turn with a durable broker exit receipt escalates promptly 
 	}
 });
 
-test("a dispatched turn records the producer host incarnation before the prompt is sent (#970)", async () => {
+test("a dispatched turn records the observed host incarnation before the prompt is sent (#970)", async () => {
 	let atSend: string | undefined;
 	let store: Store | undefined;
 	const port = new ScriptedSessionPort({
 		onBind: () => "session-dispatch",
 		onSend: (input, scripted) => {
-			// The evidence must already be durable when the prompt can reach the producer.
+			// The dispatch-time identity must already be durable when the prompt can be written.
 			atSend = store?.core.metaGet(`turn-host-incarnation:${input.opRef}`);
 			scripted.complete(input.opRef, "answer");
 		},
@@ -278,7 +282,7 @@ test("a dispatched turn records the producer host incarnation before the prompt 
 	}
 });
 
-test("an exit receipt still matches a dispatched turn after the host's registry row is gone (#970)", async () => {
+test("a durable exit receipt does not bypass the bounded hold after host registry loss (#970)", async () => {
 	const port = new ScriptedSessionPort({
 		onBind: () => "session-unregistered",
 		onSend: (input, scripted) => {
@@ -292,8 +296,8 @@ test("an exit receipt still matches a dispatched turn after the host's registry 
 		await f.manager.recover();
 		const held = port.sendAttempts[0]!;
 		// The producer exits and its registry row disappears before the first
-		// reconciliation: liveness cannot name the host any more, so only the
-		// incarnation persisted at dispatch can match the durable receipt.
+		// reconciliation: liveness cannot name the host any more, and the
+		// dispatch-time incarnation is not proof the prompt reached that host.
 		port.forgetOperation(held.opRef);
 		port.setSessionState(held.sessionId, { live: undefined });
 		const receipt = port.setExitReceipt(held.sessionId, {
@@ -302,20 +306,27 @@ test("an exit receipt still matches a dispatched turn after the host's registry 
 		});
 		f.enqueue("m-2", "newer message");
 		await f.manager.reconcile(f.originKey);
-		await until(() => f.answers.length === 1);
-		const after = port.sendAttempts.slice(1);
-		expect(after).toHaveLength(1);
-		expect(after[0]!.text).toContain("newer message");
-		expect(after[0]!.text).not.toContain("held request");
-		expect(attemptsByOpRef(port).get(held.opRef)).toBe(1);
-		expect(f.logs.some((line) => line.startsWith("recovery_hold_escalated"))).toBe(true);
-		expect(port.acknowledgedExitReceipts).toContain(receipt.receiptId);
+		expect(port.sendAttempts).toHaveLength(1);
+		expect(f.logs.some((line) => line.startsWith("recovery_hold_escalated"))).toBe(false);
+		expect(port.acknowledgedExitReceipts).toHaveLength(0);
+		f.advance(11 * MINUTE);
+		await f.manager.reconcile(f.originKey);
+		expect(port.sendAttempts).toHaveLength(1);
+		expect(f.logs.some((line) => line.startsWith("recovery_hold_escalated"))).toBe(false);
+		expect(port.acknowledgedExitReceipts).not.toContain(receipt.receiptId);
+		const heldLog = f.logs.find(
+			(line) =>
+				line.startsWith("recovery_hold ") &&
+				line.includes(`opRef=${held.opRef}`) &&
+				line.includes("reason=operation_state_unknown"),
+		);
+		expect(heldLog).toBeDefined();
 	} finally {
 		await f.manager.stop();
 	}
 });
 
-test("an exit receipt is consulted past the hold bound instead of waiting for liveness that is gone (#970)", async () => {
+test("a matching exit receipt past the hold bound cannot replace missing host liveness (#970)", async () => {
 	const port = new ScriptedSessionPort({
 		onBind: () => "session-past-bound",
 		onSend: (input, scripted) => {
@@ -335,151 +346,58 @@ test("an exit receipt is consulted past the hold bound instead of waiting for li
 			reason: "process_exited",
 		});
 		f.enqueue("m-2", "newer message");
-		// The gateway was offline through the whole bound: the first reconciliation
-		// after the producer exited already sees heldMs >= unresolvedHoldMs.
-		f.advance(11 * MINUTE);
-		await f.manager.reconcile(f.originKey);
-		await until(() => f.answers.length === 1);
-		const after = port.sendAttempts.slice(1);
-		expect(after).toHaveLength(1);
-		expect(after[0]!.text).toContain("newer message");
-		expect(attemptsByOpRef(port).get(held.opRef)).toBe(1);
-		expect(f.logs.some((line) => line.startsWith("recovery_hold_escalated"))).toBe(true);
-		expect(port.acknowledgedExitReceipts).toContain(receipt.receiptId);
-	} finally {
-		await f.manager.stop();
-	}
-});
-
-test("past the hold bound without a matching receipt the existing bounded liveness fallback still holds (#970)", async () => {
-	const port = new ScriptedSessionPort({
-		onBind: () => "session-bounded",
-		onSend: (input, scripted) => {
-			if (!input.text.includes("held")) scripted.complete(input.opRef, "fresh answer");
-		},
-	});
-	port.setHostIncarnation("session-bounded", "linux:7004");
-	const f = await origin("receipt-past-bound-no-match", port, { unresolvedHoldMs: 10 * MINUTE });
-	f.enqueue("m-1", "held request");
-	try {
-		await f.manager.recover();
-		const held = port.sendAttempts[0]!;
-		port.forgetOperation(held.opRef);
-		port.setSessionState(held.sessionId, { live: undefined });
-		// A receipt for another incarnation is not exit evidence for this turn.
-		port.setExitReceipt(held.sessionId, { hostIncarnation: "linux:9999", reason: "process_exited" });
-		f.enqueue("m-2", "newer message");
+		// The gateway was offline through the whole bound: without current-host
+		// liveness evidence the bounded fallback still holds.
 		f.advance(11 * MINUTE);
 		await f.manager.reconcile(f.originKey);
 		expect(port.sendAttempts).toHaveLength(1);
 		expect(attemptsByOpRef(port).get(held.opRef)).toBe(1);
 		expect(f.logs.some((line) => line.startsWith("recovery_hold_escalated"))).toBe(false);
-		expect(f.logs.some((line) => line.startsWith("recovery_hold ") && line.includes("operation_state_unknown"))).toBe(
-			true,
+		expect(port.acknowledgedExitReceipts).not.toContain(receipt.receiptId);
+		const heldLog = f.logs.find(
+			(line) =>
+				line.startsWith("recovery_hold ") &&
+				line.includes(`opRef=${held.opRef}`) &&
+				line.includes("reason=operation_state_unknown"),
 		);
-		// The held op is still owned by the boundary and no new turn may take its epoch.
-		expect(f.db.inbox.sendAttempted(held.opRef)).toBe(true);
+		expect(heldLog).toBeDefined();
 	} finally {
 		await f.manager.stop();
 	}
 });
 
-test("a dispatched turn records the producer host incarnation before the prompt is sent (#970)", async () => {
-	let atSend: string | undefined;
-	let store: Store | undefined;
+test("a prior host's exit receipt cannot escalate a bound turn after the same session resumes on another host (#970)", async () => {
 	const port = new ScriptedSessionPort({
-		onBind: () => "session-dispatch",
-		onSend: (input, scripted) => {
-			// The evidence must already be durable when the prompt can reach the producer.
-			atSend = store?.core.metaGet(`turn-host-incarnation:${input.opRef}`);
-			scripted.complete(input.opRef, "answer");
-		},
-	});
-	port.setHostIncarnation("session-dispatch", "linux:7001");
-	const f = await origin("dispatch-host-incarnation", port, { unresolvedHoldMs: 10 * MINUTE });
-	store = f.db;
-	f.enqueue("m-1", "answer me");
-	try {
-		await f.manager.recover();
-		await until(() => port.sendAttempts.length === 1);
-		const sent = port.sendAttempts[0]!;
-		expect(atSend).toBe("linux:7001");
-		expect(sent.sessionId).toBe("session-dispatch");
-		await until(() => f.answers.length === 1);
-		expect(f.db.core.metaGet(`turn-host-incarnation:${sent.opRef}`)).toBeUndefined();
-	} finally {
-		await f.manager.stop();
-	}
-});
-
-test("an exit receipt still matches a dispatched turn after the host's registry row is gone (#970)", async () => {
-	const port = new ScriptedSessionPort({
-		onBind: () => "session-unregistered",
+		onBind: () => "session-resumed",
 		onSend: (input, scripted) => {
 			if (!input.text.includes("held")) scripted.complete(input.opRef, "fresh answer");
 		},
 	});
-	port.setHostIncarnation("session-unregistered", "linux:7002");
-	const f = await origin("receipt-after-registry-loss", port, { unresolvedHoldMs: 10 * MINUTE });
+	port.setHostIncarnation("session-resumed", "linux:8001");
+	const f = await origin("bound-resumed-host-exit-receipt", port, { unresolvedHoldMs: 10 * MINUTE });
 	f.enqueue("m-1", "held request");
 	try {
 		await f.manager.recover();
 		const held = port.sendAttempts[0]!;
-		// The producer exits and its registry row disappears before the first
-		// reconciliation: liveness cannot name the host any more, so only the
-		// incarnation persisted at dispatch can match the durable receipt.
+		expect(f.db.core.metaGet(`turn-host-incarnation:${held.opRef}`)).toBe("linux:8001");
+		// The same session resumes on H2 while the bound turn is still held.
+		port.setHostIncarnation(held.sessionId, "linux:8002");
+		port.setSessionState(held.sessionId, { live: true });
 		port.forgetOperation(held.opRef);
-		port.setSessionState(held.sessionId, { live: undefined });
 		const receipt = port.setExitReceipt(held.sessionId, {
-			hostIncarnation: "linux:7002",
-			reason: "host_unregistered",
-		});
-		f.enqueue("m-2", "newer message");
-		await f.manager.reconcile(f.originKey);
-		await until(() => f.answers.length === 1);
-		const after = port.sendAttempts.slice(1);
-		expect(after).toHaveLength(1);
-		expect(after[0]!.text).toContain("newer message");
-		expect(after[0]!.text).not.toContain("held request");
-		expect(attemptsByOpRef(port).get(held.opRef)).toBe(1);
-		expect(f.logs.some((line) => line.startsWith("recovery_hold_escalated"))).toBe(true);
-		expect(port.acknowledgedExitReceipts).toContain(receipt.receiptId);
-	} finally {
-		await f.manager.stop();
-	}
-});
-
-test("an exit receipt is consulted past the hold bound instead of waiting for liveness that is gone (#970)", async () => {
-	const port = new ScriptedSessionPort({
-		onBind: () => "session-past-bound",
-		onSend: (input, scripted) => {
-			if (!input.text.includes("held")) scripted.complete(input.opRef, "fresh answer");
-		},
-	});
-	port.setHostIncarnation("session-past-bound", "linux:7003");
-	const f = await origin("receipt-past-bound", port, { unresolvedHoldMs: 10 * MINUTE });
-	f.enqueue("m-1", "held request");
-	try {
-		await f.manager.recover();
-		const held = port.sendAttempts[0]!;
-		port.forgetOperation(held.opRef);
-		port.setSessionState(held.sessionId, { live: undefined });
-		const receipt = port.setExitReceipt(held.sessionId, {
-			hostIncarnation: "linux:7003",
+			hostIncarnation: "linux:8001",
 			reason: "process_exited",
 		});
 		f.enqueue("m-2", "newer message");
-		// The gateway was offline through the whole bound: the first reconciliation
-		// after the producer exited already sees heldMs >= unresolvedHoldMs.
+		await f.manager.reconcile(f.originKey);
+		expect(port.sendAttempts).toHaveLength(1);
+		expect(f.logs.some((line) => line.startsWith("recovery_hold_escalated"))).toBe(false);
 		f.advance(11 * MINUTE);
 		await f.manager.reconcile(f.originKey);
-		await until(() => f.answers.length === 1);
-		const after = port.sendAttempts.slice(1);
-		expect(after).toHaveLength(1);
-		expect(after[0]!.text).toContain("newer message");
-		expect(attemptsByOpRef(port).get(held.opRef)).toBe(1);
-		expect(f.logs.some((line) => line.startsWith("recovery_hold_escalated"))).toBe(true);
-		expect(port.acknowledgedExitReceipts).toContain(receipt.receiptId);
+		// H2 is still live, so the prior host's receipt cannot retire the turn.
+		expect(port.sendAttempts).toHaveLength(1);
+		expect(f.logs.some((line) => line.startsWith("recovery_hold_escalated"))).toBe(false);
+		expect(port.acknowledgedExitReceipts).not.toContain(receipt.receiptId);
 	} finally {
 		await f.manager.stop();
 	}

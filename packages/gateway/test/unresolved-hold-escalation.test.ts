@@ -189,7 +189,7 @@ async function heldOrigin(
 	};
 }
 
-test("a held turn with a durable broker exit receipt for its exact host escalates immediately after a gateway restart (#970)", async () => {
+test("a durable broker exit receipt does not bypass the bounded hold after a gateway restart (#970)", async () => {
 	const f = await heldOrigin("broker-restart-exit-receipt", { heldForMs: 30_000, live: false });
 	const receipt = f.port.setExitReceipt(f.binding.sessionId, {
 		hostIncarnation: "linux:1001",
@@ -199,24 +199,26 @@ test("a held turn with a durable broker exit receipt for its exact host escalate
 	const restarted = f.startManager();
 	try {
 		await restarted.recover();
-		await until(() => f.port.sends.length === 1);
-		expect(f.port.sends[0]?.text).toContain("a newer message");
-		expect(f.port.sends.some((send) => send.opRef === f.heldOpRef)).toBe(false);
-		expect(f.db.bindings.getSessionRecord(f.originKey)?.epoch).toBe(1);
-		expect(f.notices).toHaveLength(1);
-		expect(f.notices[0]).toMatchObject({ reason: UNRESOLVED_HOLD_ESCALATED, originKey: f.originKey });
-		const escalated = f.logs.find((line) => line.startsWith("recovery_hold_escalated"));
-		expect(escalated).toContain(`opRef=${f.heldOpRef}`);
-		expect(escalated).toMatch(/heldMs=\d+/);
-		expect(f.port.acknowledgedExitReceipts).toContain(receipt.receiptId);
+		expect(f.port.sends).toHaveLength(0);
+		expect(f.db.bindings.getSessionRecord(f.originKey)?.epoch).toBe(0);
+		expect(f.notices).toHaveLength(0);
+		expect(f.logs.some((line) => line.startsWith("recovery_hold_escalated"))).toBe(false);
+		expect(f.port.acknowledgedExitReceipts).not.toContain(receipt.receiptId);
 		expect(f.db.core.metaGet(`session-exit-receipt-ack:${f.heldOpRef}`)).toBeUndefined();
+		const held = f.logs.find(
+			(line) =>
+				line.startsWith("recovery_hold ") &&
+				line.includes(`opRef=${f.heldOpRef}`) &&
+				line.includes("reason=operation_state_unknown"),
+		);
+		expect(held).toBeDefined();
 	} finally {
 		await restarted.stop();
 	}
 });
 
-test("a failed exit-receipt acknowledgement is persisted and retried after a restart (#970)", async () => {
-	const f = await heldOrigin("broker-restart-ack-retry", { heldForMs: 30_000, live: false });
+test("a matching exit-receipt acknowledgement is persisted on bounded escalation and retried after a restart (#970)", async () => {
+	const f = await heldOrigin("broker-restart-ack-retry", { heldForMs: 11 * MINUTE, live: false });
 	const receipt = f.port.setExitReceipt(f.binding.sessionId, {
 		hostIncarnation: "linux:1001",
 		reason: "process_exited",
@@ -271,8 +273,8 @@ test("negative liveness after a broker restart without an exact exit receipt sti
 	}
 });
 
-test("an exit receipt for a different host incarnation does not escalate the held turn (#970)", async () => {
-	const f = await heldOrigin("broker-restart-other-host", { heldForMs: 30_000, live: false });
+test("an exit receipt for a different host incarnation is not acknowledged for the held turn (#970)", async () => {
+	const f = await heldOrigin("broker-restart-other-host", { heldForMs: 11 * MINUTE, live: false });
 	try {
 		const receipt = f.port.setExitReceipt(f.binding.sessionId, {
 			hostIncarnation: "linux:9999",
@@ -281,6 +283,34 @@ test("an exit receipt for a different host incarnation does not escalate the hel
 		// A broker that ignores the host filter still cannot settle the wrong host.
 		f.port.exitReceipt = async () => receipt;
 		await f.manager.recover();
+		await until(() => f.port.sends.length === 1);
+		expect(f.port.sends[0]?.text).toContain("a newer message");
+		expect(f.notices).toHaveLength(1);
+		expect(f.port.acknowledgedExitReceipts).not.toContain(receipt.receiptId);
+		expect(f.db.core.metaGet(`session-exit-receipt-ack:${f.heldOpRef}`)).toBeUndefined();
+	} finally {
+		await f.manager.stop();
+	}
+});
+
+test("a prior host's exit receipt cannot escalate after the same session resumes on another host (#970)", async () => {
+	const clock = new VirtualClock();
+	const f = await heldOrigin("resume-new-host-exit-receipt", { heldForMs: 30_000, live: true, clock });
+	try {
+		// Dispatch observed H1; the same session has since resumed on H2.
+		f.db.core.metaSet(`turn-host-incarnation:${f.heldOpRef}`, "linux:1001");
+		f.port.setHostIncarnation(f.binding.sessionId, "linux:1002");
+		f.port.setExitReceipt(f.binding.sessionId, {
+			hostIncarnation: "linux:1001",
+			reason: "process_exited",
+		});
+		await f.manager.recover();
+		// Under the bound the receipt cannot shorten the hold.
+		expect(f.port.sends).toHaveLength(0);
+		expect(f.db.bindings.getSessionRecord(f.originKey)?.epoch).toBe(0);
+		await clock.advance(11 * MINUTE);
+		await f.manager.reconcile(f.originKey);
+		// The replacement host's liveness still blocks receipt escalation past the bound.
 		expect(f.port.sends).toHaveLength(0);
 		expect(f.db.bindings.getSessionRecord(f.originKey)?.epoch).toBe(0);
 		expect(f.notices).toHaveLength(0);

@@ -310,7 +310,6 @@ export class ScriptedSessionPort implements SessionPort {
 	setExitReceipt(sessionId: string, patch: Partial<SessionExitReceipt> = {}): SessionExitReceipt {
 		const receipt: SessionExitReceipt = {
 			version: 1,
-			source: patch.source ?? "terminal_event",
 			receiptId: patch.receiptId ?? `receipt-${sessionId}-${this.#exitReceipts.length + 1}`,
 			sessionId,
 			endpointGeneration: patch.endpointGeneration ?? 1,
