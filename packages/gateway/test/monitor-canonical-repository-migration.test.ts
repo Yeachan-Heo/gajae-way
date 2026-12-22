@@ -93,11 +93,11 @@ test("monitor creation accepts canonical repository URL, SCP remote and local pa
 		const store = await Store.open(path);
 		try {
 			const registry = new MonitorRegistry(store);
-			for (const [label, canonicalRepository] of [
-				["url", "https://github.com/Acme/Clawhip.git"],
-				["scp", "git@github.com:Acme/Clawhip.git"],
-				["host", "github.com:Acme/Clawhip"],
-				["local", "/srv/repos/Acme/Clawhip"],
+			for (const [label, canonicalRepository, expected] of [
+				["url", "https://github.com/Acme/Clawhip.git", "acme/clawhip"],
+				["scp", "git@github.com:Acme/Clawhip.git", "acme/clawhip"],
+				["host", "github.com:Acme/Clawhip", "acme/clawhip"],
+				["local", "/srv/repos/Acme/Clawhip", "srv/repos/acme/clawhip"],
 			] as const) {
 				const record = registry.add(
 					{
@@ -108,9 +108,20 @@ test("monitor creation accepts canonical repository URL, SCP remote and local pa
 					},
 					{ canonicalRepositoryAuthority: true },
 				);
-				expect(record.canonicalRepository).toBe("acme/clawhip");
-				expect(store.monitors.row(record.monitorId)?.canonical_repository).toBe("acme/clawhip");
+				expect(record.canonicalRepository).toBe(expected);
+				expect(store.monitors.row(record.monitorId)?.canonical_repository).toBe(expected);
 			}
+			const nested = registry.add(
+				{
+					name: "repo-followup-repo",
+					trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },
+					eventTypes: ["repo-followup.repo.hourly"],
+					canonicalRepository: "https://github.com/Group-A/Team/Repo.git",
+				},
+				{ canonicalRepositoryAuthority: true },
+			);
+			expect(nested.canonicalRepository).toBe("group-a/team/repo");
+			expect(store.monitors.row(nested.monitorId)?.canonical_repository).toBe("group-a/team/repo");
 			expect(() =>
 				registry.add(
 					{

@@ -60,6 +60,7 @@ import { buildDeliveryPayload } from "../delivery/delivery";
 import {
 	monitorRepoFollowupTokens,
 	normalizeRepositoryIdentity,
+	repositoryPathMatchesIdentity,
 	repositoryTokenMatchesIdentity,
 } from "../repository-identity";
 import { BrokerAuthorityError, type Store } from "../store";
@@ -6122,7 +6123,7 @@ function invalid(field: string): never {
 type MonitorRepoScope = {
 	/** The configured token with any `.git` suffix and trailing separators removed, case preserved. */
 	readonly token: string;
-	/** Canonical lowercased `owner/repo` identity verified against the repo-followup token. */
+	/** Canonical lowercased repository identity (nested namespaces preserved) verified against the repo-followup token. */
 	readonly identity?: string;
 };
 
@@ -6155,7 +6156,7 @@ function monitorRepoScope(
  * Name and local-path fallback for lanes that persist no repository.
  * Names are matched case-insensitively; basename tokens match a filesystem path
  * segment case-sensitively, while a full owner/repo token matches the path's
- * normalized final two components.
+ * normalized final components (the final two for a simple identity).
  */
 function laneNameOrLocalPathMatchesMonitorScope(
 	name: string,
@@ -6170,7 +6171,7 @@ function laneNameOrLocalPathMatchesMonitorScope(
 	for (const candidate of [job?.lane.repositoryPath, job?.lane.worktreePath]) {
 		if (typeof candidate !== "string" || !candidate) continue;
 		if (tokenIdentity !== undefined) {
-			if (normalizeRepositoryIdentity(candidate) === tokenIdentity) return true;
+			if (repositoryPathMatchesIdentity(candidate, tokenIdentity)) return true;
 			continue;
 		}
 		if (

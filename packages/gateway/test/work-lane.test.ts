@@ -2720,11 +2720,75 @@ test("dispose matches canonical monitor identity against SCP and local-path repo
 		name: "repo-followup-clawhip",
 		eventType: "repo-followup.clawhip.hourly",
 		channelId: "clawhip-channel",
-		canonicalRepository: "acme/clawhip",
+		canonicalRepository: "/srv/repositories/Acme/Clawhip",
 	});
 	const localResult = await local.manager.dispose({ ...local.params, callerSessionId: localMonitor.sessionId });
 	expect(localResult.disposition.actor).toBe(originKey(localMonitor.origin));
 	expect(local.job("release").state).toBe("disposed");
+});
+
+test("dispose separates nested repository namespaces that share the same final two segments", async () => {
+	const denied = await disposableFixture(false, {
+		name: "release",
+		repository: "https://host/group-a/team/repo.git",
+	});
+	const wrong = createMonitorFixture(denied, {
+		id: "monitor-wrong",
+		name: "repo-followup-repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "https://host/group-b/team/repo.git",
+	});
+	await expect(denied.manager.dispose({ ...denied.params, callerSessionId: wrong.sessionId })).rejects.toThrow(
+		"owning",
+	);
+	expect(denied.job("release").state).toBe("awaiting_operator");
+
+	const reverse = await disposableFixture(false, {
+		name: "release",
+		repository: "https://host/group-b/team/repo.git",
+	});
+	const wrongReverse = createMonitorFixture(reverse, {
+		id: "monitor-wrong-reverse",
+		name: "repo-followup-repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "https://host/group-a/team/repo.git",
+	});
+	await expect(reverse.manager.dispose({ ...reverse.params, callerSessionId: wrongReverse.sessionId })).rejects.toThrow(
+		"owning",
+	);
+	expect(reverse.job("release").state).toBe("awaiting_operator");
+
+	const allowed = await disposableFixture(false, {
+		name: "release",
+		repository: "https://host/group-a/team/repo.git",
+	});
+	const match = createMonitorFixture(allowed, {
+		id: "monitor-match",
+		name: "repo-followup-repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "https://host/group-a/team/repo.git",
+	});
+	const result = await allowed.manager.dispose({ ...allowed.params, callerSessionId: match.sessionId });
+	expect(result.disposition.actor).toBe(originKey(match.origin));
+	expect(allowed.job("release").state).toBe("disposed");
+
+	const bare = await disposableFixture(false, {
+		name: "release",
+		repository: "group-a/team/repo",
+	});
+	const bareMatch = createMonitorFixture(bare, {
+		id: "monitor-bare-match",
+		name: "repo-followup-repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "https://host/group-a/team/repo.git",
+	});
+	const bareResult = await bare.manager.dispose({ ...bare.params, callerSessionId: bareMatch.sessionId });
+	expect(bareResult.disposition.actor).toBe(originKey(bareMatch.origin));
+	expect(bare.job("release").state).toBe("disposed");
 });
 
 test("dispose denies a repo monitor for the same basename under another owner", async () => {
