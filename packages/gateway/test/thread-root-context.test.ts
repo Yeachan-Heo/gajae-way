@@ -178,10 +178,10 @@ test("latestHumanBody rejects context-only roots authored by an external bot", a
 	expect(database.inbox.latestHumanBody(topicKey)).toBeUndefined();
 });
 
-test("latestHumanBody keeps legacy NULL context-only roots human-compatible and rejects bot or gateway roots", async () => {
+test("latestHumanBody rejects legacy NULL context-only roots with unknown provenance and bot or gateway roots", async () => {
 	database = await open();
 	const parentKey = originKey({ platform: "slack", kind: "channel", conversationId: "C-legacy" });
-	const legacyHumanKey = originKey({
+	const legacyUnknownKey = originKey({
 		platform: "slack",
 		kind: "thread",
 		conversationId: "C-legacy:1700.400",
@@ -197,7 +197,7 @@ test("latestHumanBody keeps legacy NULL context-only roots human-compatible and 
 		}),
 	);
 	expect(database.inbox.contextRowByMessage(parentKey, "C-legacy:1700.400")?.author_is_bot).toBeNull();
-	expect(database.inbox.latestHumanBody(legacyHumanKey)).toBe("한국어로 부탁해요.");
+	expect(database.inbox.latestHumanBody(legacyUnknownKey)).toBeUndefined();
 
 	database.transaction((tx) =>
 		database?.inbox.contextRecord(tx, {
@@ -228,6 +228,34 @@ test("latestHumanBody keeps legacy NULL context-only roots human-compatible and 
 			originKey({ platform: "slack", kind: "thread", conversationId: "C-legacy:1700.402", parentId: "C-legacy" }),
 		),
 	).toBeUndefined();
+});
+
+test("latestHumanBody ignores newer legacy unknown-provenance context over prior human evidence", async () => {
+	database = await open();
+	const origin = { platform: "discord" as const, kind: "channel" as const, conversationId: "legacy-provenance-order" };
+	const key = originKey(origin);
+	database.transaction((tx) =>
+		database?.inbox.enqueue(tx, {
+			messageId: "older-human-english",
+			originKey: key,
+			originRefJson: JSON.stringify(origin),
+			body: "Please summarize the deployment status.",
+			engagementJson: JSON.stringify({ mentioned: true, group: true, authorId: "human-1" }),
+			receivedAt: "2026-01-01T00:00:00.000Z",
+		}),
+	);
+	database.transaction((tx) =>
+		database?.inbox.contextRecord(tx, {
+			messageId: "newer-legacy-bot",
+			originKey: key,
+			authorId: "external-bot-1",
+			authorName: "Other Bot",
+			body: "한국어 봇 메시지입니다.",
+			receivedAt: "2026-01-01T00:01:00.000Z",
+		}),
+	);
+	expect(database.inbox.contextRowByMessage(key, "newer-legacy-bot")?.author_is_bot).toBeNull();
+	expect(database.inbox.latestHumanBody(key)).toBe("Please summarize the deployment status.");
 });
 
 test("latestHumanBody resolves the latest human across inbound and conversation context", async () => {

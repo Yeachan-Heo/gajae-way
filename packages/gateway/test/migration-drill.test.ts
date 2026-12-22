@@ -1609,13 +1609,13 @@ test("schema-68 migration backfills legacy context provenance only from matching
 			expect(upgraded.inbox.contextRowByMessage(parentKey, humanMessageId)?.author_is_bot).toBe(0);
 			expect(upgraded.inbox.contextRowByMessage(parentKey, botMessageId)?.author_is_bot).toBe(1);
 			expect(upgraded.inbox.contextRowByMessage(parentKey, unknownMessageId)?.author_is_bot).toBeNull();
-			const legacyHumanThread: OriginRef = {
+			const legacyUnknownThread: OriginRef = {
 				platform: "slack",
 				kind: "thread",
 				conversationId: unknownMessageId,
 				parentId: "C-legacy",
 			};
-			expect(upgraded.inbox.latestHumanBody(originKey(legacyHumanThread))).toBe("한국어 레거시 루트입니다.");
+			expect(upgraded.inbox.latestHumanBody(originKey(legacyUnknownThread))).toBeUndefined();
 			const legacyBotThread: OriginRef = {
 				platform: "slack",
 				kind: "thread",

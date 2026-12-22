@@ -1987,8 +1987,8 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 		// Context rows carry explicit human/bot provenance so a context-only thread
 		// root authored by another bot cannot set the conversation locale. Backfill
 		// only trustworthy provenance from matching platform inbound rows; legacy
-		// rows without a classified inbound row stay NULL and are handled by the
-		// legacy human-compatible policy after the author identity checks.
+		// rows without a classified inbound row stay NULL and are ignored as
+		// human-language evidence, falling back to the configured/default locale.
 		host.withTransaction(() => {
 			const hasContext = Boolean(
 				host.database

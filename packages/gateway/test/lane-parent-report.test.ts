@@ -13,6 +13,7 @@ import {
 import { maybeCreateThreadOnMention, settleDiscordDelivery, UnnamedThreads } from "../../adapter-discord/src/main";
 import { discordMessageOrigin } from "../../adapter-discord/src/origin";
 import type { GatewayConfig } from "../src/config";
+import { handoffMessageId } from "../src/server/handoff";
 import { EN_CATALOG } from "../src/server/localization";
 import { type GatewayServer, startUnixServer, sweepIdleSessions } from "../src/server/server";
 import { Store } from "../src/store";
@@ -27,6 +28,7 @@ const fixtures: Array<{
 	database: Store;
 	port: ScriptedSessionPort;
 	client: Awaited<ReturnType<typeof connect>>;
+	config: GatewayConfig;
 }> = [];
 
 afterEach(async () => {
@@ -144,7 +146,7 @@ async function fixture(
 	attachTestBrokerOwnership(database, port, join(home, "agent"));
 	const server = await startUnixServer({ config, database, sessionPort: port, onStop: () => database.close() });
 	const client = await connect(config.socketPath);
-	const current = { home, server, database, port, client };
+	const current = { home, server, database, port, client, config };
 	fixtures.push(current);
 	return current;
 }
@@ -1024,7 +1026,7 @@ test("a Slack thread handoff locale falls back to the parent-stored human root c
 	expect(f.port.sends.some((send) => send.text.includes("[Handoff note from the source session]"))).toBe(false);
 });
 
-test("a legacy context-only human Slack thread root keeps routed Korean locale and destination guard", async () => {
+test("a legacy context-only Slack thread root with unknown provenance falls back to the default locale", async () => {
 	const origin: OriginRef = { platform: "discord", kind: "channel", conversationId: "en-legacy-thread-source" };
 	const target: OriginRef = {
 		platform: "slack",
@@ -1051,12 +1053,12 @@ test("a legacy context-only human Slack thread root keeps routed Korean locale a
 		}),
 	);
 	expect(f.database.inbox.contextRowByMessage(parentKey, target.conversationId)?.author_is_bot).toBeNull();
+	expect(f.database.inbox.latestHumanBody(originKey(target))).toBeUndefined();
 	const persona = await startPersonaTurn(f, origin, "en-legacy-thread-human", "Hand this off to the Korean thread.");
-	expect(persona.text).toContain("ko-legacy-thread");
-	expect(persona.text).toContain("Korean (ko)");
+	expect(persona.text).not.toContain("Korean (ko)");
 	f.port.complete(
 		persona.opRef,
-		"Handing this off.\n\n[HANDOFF:ko-legacy-thread] This English note does not match the destination. [HANDOFFDONE]",
+		"Handing this off.\n\n[HANDOFF:ko-legacy-thread] 한국어로 넘길 작업입니다. [HANDOFFDONE]",
 	);
 	await eventually(
 		() => chatMessages(f),
@@ -1066,7 +1068,7 @@ test("a legacy context-only human Slack thread root keeps routed Korean locale a
 					message.payload.origin.conversationId === "en-legacy-thread-source" &&
 					message.payload.text.includes("did not match the destination conversation language"),
 			),
-		"blocked handoff for legacy parent-stored root locale",
+		"blocked handoff for legacy unknown-provenance root locale",
 	);
 	expect(f.port.sends.some((send) => send.text.includes("[Handoff note from the source session]"))).toBe(false);
 });
@@ -1470,6 +1472,118 @@ test("a language-guard rewrite carries terminal-only HANDOFF payloads to the ret
 					message.payload.text === "수정 내용을 확인했습니다.",
 			),
 		"rewritten Korean source reply",
+	);
+});
+
+test("a carried terminal HANDOFF survives a crash before target enqueue and recovers after restart", async () => {
+	const origin: OriginRef = { platform: "discord", kind: "channel", conversationId: "ko-rewrite-crash-source" };
+	const target: OriginRef = { platform: "discord", kind: "channel", conversationId: "ko-rewrite-crash-target" };
+	const f = await fixture({
+		ownerTarget: origin,
+		channels: {
+			"ko-rewrite-crash-source": { engagement: "open" as const, audience: "all" as const },
+			"ko-rewrite-crash-target": { engagement: "open" as const, audience: "all" as const },
+		},
+	});
+	const sourceKey = originKey(origin);
+	const targetKey = originKey(target);
+	const targetSeed = await startPersonaTurn(f, target, "ko-rewrite-crash-target-human", "한국어로 부탁해요.");
+	f.port.complete(targetSeed.opRef, "[SILENT]");
+	await eventually(
+		() => f.database.inbox.turnRow(targetSeed.opRef)?.turn_state,
+		(state) => state === "done",
+		"target language seed turn",
+	);
+	const persona = await startPersonaTurn(f, origin, "ko-rewrite-crash-human", "한국어로 작업을 넘겨 주세요.");
+	f.port.complete(
+		persona.opRef,
+		"修正内容と判定結果の独立確認も始めました。\n\n[HANDOFF:discord/channel/ko-rewrite-crash-target] 한국어로 넘길 작업입니다. [HANDOFFDONE]",
+	);
+	const rewrite = (
+		await eventually(
+			() => f.port.sends,
+			(sends) => sends.some((send) => send.text.includes("Rewrite that reply now in Korean only")),
+			"rewrite request for terminal language violation",
+		)
+	).find((send) => send.text.includes("Rewrite that reply now in Korean only"))!;
+	const heldKey = `held-handoffs:${rewrite.opRef}`;
+	const handoffId = handoffMessageId(sourceKey, "ko-rewrite-crash-human", targetKey);
+	expect(f.database.core.metaGet(heldKey)).toContain("한국어로 넘길 작업입니다.");
+
+	const originalEnqueue = f.database.inbox.enqueue.bind(f.database.inbox);
+	let failed = false;
+	(f.database.inbox as { enqueue: typeof originalEnqueue }).enqueue = (tx, row) => {
+		if (!failed && row.messageId.startsWith("handoff:")) {
+			failed = true;
+			throw new Error("simulated crash before target enqueue");
+		}
+		return originalEnqueue(tx, row);
+	};
+	f.port.complete(rewrite.opRef, "수정 내용을 확인했습니다.");
+	await eventually(
+		() => failed,
+		(value) => value,
+		"simulated handoff enqueue crash",
+	);
+	await Bun.sleep(50);
+	expect(f.database.core.metaGet(heldKey)).toContain("한국어로 넘길 작업입니다.");
+	expect(f.database.inbox.messageRow(handoffId, targetKey)).toBeUndefined();
+
+	f.client.close();
+	await f.server.stop();
+	const reopened = await Store.open(join(f.home, "gateway.db"));
+	const sourceSession = reopened.bindings.getSessionRecord(sourceKey);
+	if (!sourceSession) throw new Error("source session binding missing after restart");
+	const restartedPort = new ScriptedSessionPort({
+		onBind: (input) => {
+			const known = reopened.bindings.getSessionRecord(input.originKey);
+			return known?.epoch === input.epoch && known.sessionId ? known.sessionId : crypto.randomUUID();
+		},
+	});
+	for (const key of [sourceKey, targetKey]) {
+		const known = reopened.bindings.getSessionRecord(key);
+		if (known) restartedPort.setSessionState(known.sessionId, { live: true, repo: join(f.home, "workspace") });
+	}
+	restartedPort.seedOperation(rewrite.opRef, sourceSession.sessionId, "terminal_ok", "수정 내용을 확인했습니다.");
+	attachTestBrokerOwnership(reopened, restartedPort, join(f.home, "agent"));
+	const restartedServer = await startUnixServer({
+		config: f.config,
+		database: reopened,
+		sessionPort: restartedPort,
+		onStop: () => reopened.close(),
+	});
+	const restartedClient = await connect(f.config.socketPath);
+	await Bun.sleep(10);
+	const oldIndex = fixtures.indexOf(f);
+	if (oldIndex >= 0) fixtures.splice(oldIndex, 1);
+	fixtures.push({
+		home: f.home,
+		server: restartedServer,
+		database: reopened,
+		port: restartedPort,
+		client: restartedClient,
+		config: f.config,
+	});
+
+	const targetSend = (
+		await eventually(
+			() => restartedPort.sends,
+			(sends) =>
+				sends.some(
+					(send) =>
+						send.text.includes("[Handoff note from the source session]") &&
+						send.text.includes("한국어로 넘길 작업입니다."),
+				),
+			"recovered carried handoff send",
+		)
+	).find((send) => send.text.includes("[Handoff note from the source session]"))!;
+	expect(reopened.inbox.messageRow(handoffId, targetKey)).toBeDefined();
+	expect(reopened.core.metaGet(heldKey)).toBeUndefined();
+	restartedPort.complete(targetSend.opRef, "[SILENT]");
+	await eventually(
+		() => reopened.inbox.turnRow(targetSend.opRef)?.turn_state,
+		(state) => state === "done",
+		"recovered handoff target turn",
 	);
 });
 

@@ -4850,7 +4850,7 @@ async function createInboundTurnLifecycle(
 				}),
 		at: row.received_at,
 	});
-	const handOff = async (handoff: HandoffReply) => {
+	const handOff = async (handoff: HandoffReply, heldRecords: readonly HandoffReply[] = []) => {
 		const relay = planRelay(handoff.target);
 		if (!relay.ok) {
 			console.error(
@@ -4860,6 +4860,7 @@ async function createInboundTurnLifecycle(
 				renderHandoffFailure(handoff.target, relay.reason, runtime.personaSessions.localizationResolver, userText),
 				deliveredParts.length,
 			);
+			releaseHeldHandoffs(heldRecords);
 			return;
 		}
 		const handoffViolation = checkKanaGuard(handoff.note, runtime.personaSessions.conversationLocale(relay.originKey));
@@ -4870,6 +4871,7 @@ async function createInboundTurnLifecycle(
 			const resolver = runtime.personaSessions.localizationResolver;
 			const reason = resolver.renderForLocale("handoff.reason.language_mismatch", resolver.resolveLocale(userText));
 			deliverTerminalLine(renderHandoffFailure(handoff.target, reason, resolver, userText), deliveredParts.length);
+			releaseHeldHandoffs(heldRecords);
 			return;
 		}
 		const provenance = relayProvenance(relay.chain);
@@ -4884,15 +4886,25 @@ async function createInboundTurnLifecycle(
 		);
 		// No author identity on the relayed row: nobody in the target conversation
 		// sent it, so it must not read (or authorise) as the requester speaking there.
-		const accepted = options.database.transaction((tx) =>
-			options.database.inbox.enqueue(tx, {
+		// A carried handoff leaves durable storage only inside the transaction that
+		// commits its target row, so a crash before enqueue can be replayed while
+		// the deterministic id still blocks duplicates after commit.
+		let remainingHeld: HandoffReply[] | undefined;
+		const accepted = options.database.transaction((tx) => {
+			const written = options.database.inbox.enqueue(tx, {
 				messageId: handoffMessageId(key, relaySourceMessageId, relay.originKey),
 				originKey: relay.originKey,
 				originRefJson: JSON.stringify(relay.origin),
 				body: redactPromptContext(renderHandoffTurn({ provenance, sourcePlace: place, note: handoff.note, digest })),
 				engagementJson: JSON.stringify({ mentioned: false, group: relay.origin.kind !== "dm", handoff: provenance }),
-			}),
-		);
+			});
+			if (heldRecords.length > 0) {
+				remainingHeld = withoutHeldHandoffs(heldRecords);
+				persistHeldHandoffs(remainingHeld);
+			}
+			return written;
+		});
+		if (remainingHeld !== undefined) heldHandoffs.splice(0, heldHandoffs.length, ...remainingHeld);
 		if (accepted) {
 			console.error(`gateway handoff enqueued origin=${key} target=${relay.originKey} chain=${relay.chain.length}`);
 			// Not awaited: the target actor runs its own turn under its own serialization.
@@ -4910,11 +4922,14 @@ async function createInboundTurnLifecycle(
 	 * conversation are one hop: the source message may enqueue one row there, so
 	 * their notes travel together instead of the later ones being dropped.
 	 */
-	const handOffAll = async (handoffs: readonly HandoffReply[]) => {
+	const handOffGroupKey = (target: string): string => {
+		const resolved = resolveHandoffTarget(target, runtime.config);
+		return resolved.ok ? resolved.originKey : `unresolved:${target}`;
+	};
+	const handOffAll = async (handoffs: readonly HandoffReply[], heldRecords: readonly HandoffReply[] = []) => {
 		const merged = new Map<string, HandoffReply>();
 		for (const handoff of handoffs) {
-			const resolved = resolveHandoffTarget(handoff.target, runtime.config);
-			const id = resolved.ok ? resolved.originKey : `unresolved:${handoff.target}`;
+			const id = handOffGroupKey(handoff.target);
 			const prior = merged.get(id);
 			if (!prior) {
 				merged.set(id, handoff);
@@ -4924,7 +4939,14 @@ async function createInboundTurnLifecycle(
 			const unique = notes.filter((note, at) => notes.indexOf(note) === at);
 			merged.set(id, { target: prior.target, note: unique.join("\n\n") });
 		}
-		for (const handoff of merged.values()) await handOff(handoff);
+		const heldByGroup = new Map<string, HandoffReply[]>();
+		for (const record of heldRecords) {
+			const id = handOffGroupKey(record.target);
+			const list = heldByGroup.get(id);
+			if (list) list.push(record);
+			else heldByGroup.set(id, [record]);
+		}
+		for (const [id, handoff] of merged) await handOff(handoff, heldByGroup.get(id) ?? []);
 	};
 	/**
 	 * A `[WAKE:<origin>] <summary>` line (#442): the target conversation's session
@@ -5179,9 +5201,23 @@ async function createInboundTurnLifecycle(
 		}
 	};
 	const heldHandoffs = readHeldHandoffs();
-	const writeHeldHandoffs = () => {
-		if (heldHandoffs.length === 0) options.database.core.metaDelete(heldHandoffsMetaKey);
-		else options.database.core.metaSet(heldHandoffsMetaKey, JSON.stringify(heldHandoffs));
+	/** Records are durable until their carrying turn delivers them; filtering is pure. */
+	const withoutHeldHandoffs = (removed: readonly HandoffReply[]): HandoffReply[] =>
+		heldHandoffs.filter(
+			(record) => !removed.some((candidate) => candidate.target === record.target && candidate.note === record.note),
+		);
+	const persistHeldHandoffs = (records: readonly HandoffReply[]) => {
+		if (records.length === 0) options.database.core.metaDelete(heldHandoffsMetaKey);
+		else options.database.core.metaSet(heldHandoffsMetaKey, JSON.stringify(records));
+	};
+	const releaseHeldHandoffs = (records: readonly HandoffReply[]) => {
+		if (records.length === 0) return;
+		let remaining: HandoffReply[] = heldHandoffs;
+		options.database.transaction(() => {
+			remaining = withoutHeldHandoffs(records);
+			persistHeldHandoffs(remaining);
+		});
+		heldHandoffs.splice(0, heldHandoffs.length, ...remaining);
 	};
 	const mergeHandoffRecord = (records: HandoffReply[], incoming: HandoffReply) => {
 		const index = records.findIndex((record) => record.target === incoming.target);
@@ -5197,13 +5233,6 @@ async function createInboundTurnLifecycle(
 		const notes = [existing.note, incoming.note].filter(Boolean);
 		const unique = notes.filter((note, at) => notes.indexOf(note) === at);
 		records[index] = { target: existing.target, note: unique.join("\n\n") };
-	};
-	const takeHeldHandoffs = (): HandoffReply[] => {
-		if (heldHandoffs.length === 0) return [];
-		const carried = heldHandoffs.map((record) => ({ ...record }));
-		heldHandoffs.length = 0;
-		writeHeldHandoffs();
-		return carried;
 	};
 	/**
 	 * Uploads the reply's MEDIA:<path> attachments into the same place its text
@@ -5293,7 +5322,8 @@ async function createInboundTurnLifecycle(
 		// here and leave only with the final answer, after this conversation's own
 		// parts; post blocks come back as ordinary [POST:] parts.
 		const routed = extractRoutingBlocks(rawMessage);
-		const handoffsAfterDelivery = source === "terminal" ? [...routed.handoffs, ...takeHeldHandoffs()] : [];
+		const carriedHeldHandoffs = source === "terminal" ? heldHandoffs.slice() : [];
+		const handoffsAfterDelivery = source === "terminal" ? [...routed.handoffs, ...carriedHeldHandoffs] : [];
 		let message = routed.text;
 		if (source === "terminal" && !platformSupportsFiles(origin.platform) && heldNativeMedia.size > 0) {
 			const parsed = parseFileReply(message);
@@ -5306,7 +5336,7 @@ async function createInboundTurnLifecycle(
 		}
 		if (!message) {
 			await flushHeldFilesAtTurnEnd();
-			await handOffAll(handoffsAfterDelivery);
+			await handOffAll(handoffsAfterDelivery, carriedHeldHandoffs);
 			return true;
 		}
 		const reactionReply = parseReactionReply(message);
@@ -5314,7 +5344,7 @@ async function createInboundTurnLifecycle(
 			message = reactionReply.body;
 			if (!message) {
 				await flushHeldFilesAtTurnEnd();
-				await handOffAll(handoffsAfterDelivery);
+				await handOffAll(handoffsAfterDelivery, carriedHeldHandoffs);
 				return true;
 			}
 		} else if (reactionReply) {
@@ -5390,7 +5420,7 @@ async function createInboundTurnLifecycle(
 			message = reactionReply.body;
 			if (!message) {
 				await flushHeldFilesAtTurnEnd();
-				await handOffAll(handoffsAfterDelivery);
+				await handOffAll(handoffsAfterDelivery, carriedHeldHandoffs);
 				return true;
 			}
 		}
@@ -5653,7 +5683,7 @@ async function createInboundTurnLifecycle(
 			heldFiles.clear();
 			writeMetaList(heldFilesMetaKey, []);
 		}
-		await handOffAll(handoffsAfterDelivery);
+		await handOffAll(handoffsAfterDelivery, carriedHeldHandoffs);
 		if (source === "held") return local.length > 0 || (fileReply?.paths.length ?? 0) > 0 ? "held" : false;
 		if (interimLanguageWithheld) return false;
 		return source !== "terminal" || !terminalDeliveryPlanned || terminalDeliverySatisfied;
