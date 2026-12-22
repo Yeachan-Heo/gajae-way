@@ -6529,6 +6529,73 @@ test("socket work.reports authenticates hosted session principal from the connec
 	f.client.close();
 });
 
+test("monitor.add and monitor.update require owner operator authority for hosted sessions", async () => {
+	const f = await workSocketFixture();
+	const ownerOrigin = { platform: "discord", kind: "channel", conversationId: "results" } as const;
+	const otherOrigin = {
+		platform: "discord",
+		kind: "dm",
+		conversationId: "other-hosted-session",
+		peerId: "other",
+	} as const;
+	const ownerKey = originKey(ownerOrigin);
+	const otherKey = originKey(otherOrigin);
+	await f.port.bind({ originKey: ownerKey, epoch: 0, repo: directory });
+	await f.port.bind({ originKey: otherKey, epoch: 0, repo: directory });
+	let sequence = 0;
+	const request = async (client: Awaited<ReturnType<typeof connect>>, verb: string, params: unknown) => {
+		const id = `monitor-auth-${sequence++}`;
+		client.send({ v: "0.1", type: "request", id, verb, params });
+		await waitFrame(client.frames, id);
+		return client.frames.find((frame) => frame.id === id);
+	};
+	const connectSession = async (sessionToken: string) => {
+		const client = await connect(f.config.socketPath);
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"], sessionToken } });
+		await waitFor(client.frames, 1);
+		return client;
+	};
+	const spec = {
+		name: "repo-followup-clawhip",
+		trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },
+		eventTypes: ["repo-followup.clawhip.hourly"],
+		canonicalRepository: "acme/clawhip",
+	};
+	const other = await connectSession(sessionPrincipalToken(f.database, otherKey, 0));
+	const invalid = await connectSession("gwp1.invalid.token");
+	try {
+		const deniedAdd = await request(other, "monitor.add", spec);
+		expect(deniedAdd).toMatchObject({ error: { code: "unauthorized" } });
+		const invalidAdd = await request(invalid, "monitor.add", spec);
+		expect(invalidAdd).toMatchObject({ error: { code: "unauthorized" } });
+		const owner = await connectSession(sessionPrincipalToken(f.database, ownerKey, 0));
+		try {
+			const added = await request(owner, "monitor.add", spec);
+			expect(added?.error).toBeUndefined();
+			const monitorId = added?.result?.monitorId as string;
+			expect(typeof monitorId).toBe("string");
+			expect(f.database.monitors.row(monitorId)?.canonical_repository).toBe("acme/clawhip");
+			const deniedUpdate = await request(other, "monitor.update", { monitorId, enabled: false });
+			expect(deniedUpdate).toMatchObject({ error: { code: "unauthorized" } });
+			const ownerUpdate = await request(owner, "monitor.update", { monitorId, enabled: false });
+			expect(ownerUpdate?.error).toBeUndefined();
+		} finally {
+			owner.close();
+		}
+		const operatorAdded = await request(f.client, "monitor.add", {
+			name: "repo-followup-other",
+			trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },
+			eventTypes: ["repo-followup.other.hourly"],
+			canonicalRepository: "acme/other",
+		});
+		expect(operatorAdded?.error).toBeUndefined();
+	} finally {
+		other.close();
+		invalid.close();
+		f.client.close();
+	}
+});
+
 test("socket work.start accepts before terminal, status/steer stay available, one completion notice", async () => {
 	const f = await workSocketFixture();
 	f.client.send({

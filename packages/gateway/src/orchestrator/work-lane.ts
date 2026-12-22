@@ -1218,22 +1218,18 @@ export class WorkLaneManager {
 			if (!scope?.identity) return false;
 			return normalizeRepositoryIdentity(repository) === scope.identity;
 		}
-		// No persisted repository: the configured-owner legacy exception requires a
-		// validated repo-followup monitor scope and a matching lane relationship
-		// (the legacy `ch-`/`clawhip-` lane shape or the monitor's own lane/path
-		// scope). Any other repository-less lane must match the monitor's target
-		// and lane/path scope.
-		if (
-			scope !== undefined &&
-			ownerKey !== undefined &&
-			configuredOwnerKey !== undefined &&
-			ownerKey === configuredOwnerKey &&
-			(isLegacyRepositoryLessLaneName(name) || laneNameOrLocalPathMatchesMonitorScope(name, job, scope))
-		)
-			return true;
-		if (scope === undefined || targetKey === undefined || configuredOwnerKey === undefined) return false;
-		if (targetKey !== configuredOwnerKey) return false;
-		return laneNameOrLocalPathMatchesMonitorScope(name, job, scope);
+		// A recorded lane owner that disagrees with the configured owner cannot be
+		// overridden by a monitor target, lane name or local path. An ownerless
+		// record is still subject to the target check below.
+		if (ownerKey !== undefined && ownerKey !== configuredOwnerKey) return false;
+		// No persisted repository: the monitor must carry a validated repo-followup
+		// scope whose token/identity relates to the lane name or local path. Legacy
+		// prefixes alone do not grant authority for an unrelated monitor token.
+		if (scope === undefined) return false;
+		if (!laneNameOrLocalPathMatchesMonitorScope(name, job, scope)) return false;
+		if (configuredOwnerKey === undefined) return false;
+		if (ownerKey !== undefined) return ownerKey === configuredOwnerKey;
+		return targetKey === configuredOwnerKey;
 	}
 	#successorProvenance(name: string): WorkAttemptRuntime["successorOf"] {
 		return this.#db.work.workAttemptLinkedByLane(laneJobIdentity(name).laneKey, "successorOf")?.successorOf;
@@ -6155,14 +6151,11 @@ function monitorRepoScope(
 	return { token };
 }
 
-function isLegacyRepositoryLessLaneName(name: string): boolean {
-	const lower = name.toLowerCase();
-	return lower.startsWith("ch-") || lower.startsWith("clawhip-");
-}
-
 /**
- * Name and local-path fallback for legacy lanes that persist no repository.
- * Names are matched case-insensitively; filesystem paths keep their case.
+ * Name and local-path fallback for lanes that persist no repository.
+ * Names are matched case-insensitively; basename tokens match a filesystem path
+ * segment case-sensitively, while a full owner/repo token matches the path's
+ * normalized final two components.
  */
 function laneNameOrLocalPathMatchesMonitorScope(
 	name: string,
@@ -6173,8 +6166,13 @@ function laneNameOrLocalPathMatchesMonitorScope(
 	const lowerToken = scope.token.toLowerCase();
 	if (lowerName === lowerToken || lowerName.startsWith(`${lowerToken}-`) || lowerName.startsWith(`${lowerToken}.`))
 		return true;
+	const tokenIdentity = normalizeRepositoryIdentity(scope.token);
 	for (const candidate of [job?.lane.repositoryPath, job?.lane.worktreePath]) {
 		if (typeof candidate !== "string" || !candidate) continue;
+		if (tokenIdentity !== undefined) {
+			if (normalizeRepositoryIdentity(candidate) === tokenIdentity) return true;
+			continue;
+		}
 		if (
 			candidate
 				.split(/[\\/]+/)

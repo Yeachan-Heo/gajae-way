@@ -266,11 +266,11 @@ export class MonitorRegistry {
 	add(
 		spec: MonitorSpec,
 		options: {
-			/** False for bare adapter callers; canonical repository scope requires operator authority. */
+			/** Only an explicit server-derived operator authority grants canonical repository scope. */
 			readonly canonicalRepositoryAuthority?: boolean;
 		} = {},
 	): MonitorRecord {
-		if (options.canonicalRepositoryAuthority === false && spec.canonicalRepository !== undefined)
+		if (options.canonicalRepositoryAuthority !== true && spec.canonicalRepository !== undefined)
 			throw new Error("monitor canonicalRepository requires operator authority");
 		const createdAt = new Date().toISOString();
 		const normalizedTrigger = normalizeWatcherTrigger(spec.trigger);
@@ -460,7 +460,7 @@ export class MonitorRegistry {
 		params: MonitorUpdateParams,
 		options: {
 			readonly pendingSessionReset?: boolean;
-			/** False for bare adapter callers; canonical repository scope requires operator authority. */
+			/** Only an explicit server-derived operator authority grants canonical repository scope. */
 			readonly canonicalRepositoryAuthority?: boolean;
 			/** Runs inside the update transaction, after all mutations and before commit. */
 			readonly beforeCommit?: (updated: MonitorRecord) => void;
@@ -469,7 +469,7 @@ export class MonitorRegistry {
 		if (!params || typeof params !== "object" || typeof params.monitorId !== "string" || !params.monitorId)
 			throw new Error("monitorId is required");
 		const { monitorId, schedule, ...patch } = params;
-		if (options.canonicalRepositoryAuthority === false && Object.hasOwn(patch, "canonicalRepository"))
+		if (options.canonicalRepositoryAuthority !== true && Object.hasOwn(patch, "canonicalRepository"))
 			throw new Error("monitor canonicalRepository requires operator authority");
 		for (const field of Object.keys(patch))
 			if (!MONITOR_UPDATE_FIELDS.has(field)) throw new Error(`unknown monitor update field: ${field}`);

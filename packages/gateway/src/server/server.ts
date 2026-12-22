@@ -276,6 +276,8 @@ interface Connection {
 	client?: { readonly name: string; readonly startedAt?: string; readonly connectedAt: string };
 	/** Authenticated conversation session identity from the hello session token, when valid. */
 	sessionPrincipal?: SessionPrincipal;
+	/** Whether hello presented a session token, even if it was stale or invalid. */
+	sessionTokenDeclared?: boolean;
 	/**
 	 * Platform user ids the ADAPTER resolved as owners of its own application
 	 * (issue #862), recorded at negotiation together with the platform they
@@ -1958,6 +1960,7 @@ async function handleFrame(
 					capabilities: result.capabilities,
 				});
 			connection.negotiated = true;
+			connection.sessionTokenDeclared = hello.sessionToken !== undefined;
 			const principal = verifySessionPrincipalToken(options.database, hello.sessionToken);
 			if (principal) connection.sessionPrincipal = principal;
 			const info = hello.clientInfo;
@@ -2080,11 +2083,33 @@ function scheduleProjection(monitor: MonitorRecord, now: Date): MonitorScheduleP
 	};
 }
 
-function monitorCanonicalRepositoryAuthority(connection: Connection, runtime: Runtime): boolean {
-	if (!connection.adapterDeclared) return true;
+function monitorOperatorAuthority(connection: Connection, database: Store, runtime: Runtime): boolean {
 	const principal = connection.sessionPrincipal;
-	const owner = runtime.config.ownerTarget?.origin;
-	return principal !== undefined && owner !== undefined && principal.originKey === originKey(owner);
+	if (principal === undefined && connection.sessionTokenDeclared === true) return false;
+	if (principal !== undefined) {
+		const current = database.bindings.getSessionRecord(principal.originKey);
+		if (
+			!current ||
+			!current.sessionId ||
+			current.sessionId !== principal.sessionId ||
+			current.epoch !== principal.epoch
+		)
+			return false;
+		const owner = runtime.config.ownerTarget?.origin;
+		return owner !== undefined && principal.originKey === originKey(owner);
+	}
+	// A connection without an authenticated session principal is either the local
+	// operator or an adapter that declared itself on hello; only the former has
+	// operator authority.
+	return !connection.adapterDeclared;
+}
+
+function assertMonitorOperatorAuthority(connection: Connection, database: Store, runtime: Runtime, verb: string): void {
+	if (
+		(connection.sessionPrincipal !== undefined || connection.sessionTokenDeclared === true) &&
+		!monitorOperatorAuthority(connection, database, runtime)
+	)
+		throw new ProtocolError("unauthorized", `${verb} requires the owner operator`);
 }
 
 async function handleRequest(
@@ -2960,13 +2985,14 @@ async function handleRequest(
 		}
 		case "monitor.add": {
 			await runtime.monitorStartup;
+			assertMonitorOperatorAuthority(connection, options.database, runtime, "monitor.add");
 			const params = request.params as { continuousCoverage?: unknown; canonicalRepository?: unknown } | undefined;
 			if (connection.adapterDeclared && params?.continuousCoverage === true)
 				throw new ProtocolError(
 					"unauthorized",
 					"monitor.add with continuousCoverage is not available to adapter connections",
 				);
-			const canonicalAuthority = monitorCanonicalRepositoryAuthority(connection, runtime);
+			const canonicalAuthority = monitorOperatorAuthority(connection, options.database, runtime);
 			if (
 				!canonicalAuthority &&
 				params !== null &&
@@ -2993,6 +3019,7 @@ async function handleRequest(
 		}
 		case "monitor.update": {
 			await runtime.monitorStartup;
+			assertMonitorOperatorAuthority(connection, options.database, runtime, "monitor.update");
 			const params = request.params as
 				| {
 						monitorId?: unknown;
@@ -3013,7 +3040,7 @@ async function handleRequest(
 						"monitor.update enabling continuous coverage or altering a continuous-coverage trigger is not available to adapter connections",
 					);
 			}
-			const canonicalAuthority = monitorCanonicalRepositoryAuthority(connection, runtime);
+			const canonicalAuthority = monitorOperatorAuthority(connection, options.database, runtime);
 			if (
 				!canonicalAuthority &&
 				params !== null &&
