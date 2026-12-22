@@ -4,6 +4,36 @@ import { createHash } from "node:crypto";
 /** Providers that use rotating OAuth refresh tokens and should not be copied to the broker agent. */
 const ROTATING_OAUTH_PROVIDERS = new Set(["anthropic", "gitlab-duo", "openai-codex"]);
 
+// GJC 0.23.1+ creates this trigger in packages/ai/src/auth-storage.ts. SQLite stores the
+// definition without IF NOT EXISTS, leading whitespace, or the trailing semicolon, so the
+// exact stored SQL is matched byte-for-byte, including every literal and whitespace character.
+const CANONICAL_AUTH_TRIGGER_NAME = "retire_oauth_rejected_refresh_attempt_on_complete";
+const CANONICAL_AUTH_TRIGGER_SQL = `CREATE TRIGGER retire_oauth_rejected_refresh_attempt_on_complete
+\t\t\tAFTER UPDATE OF data ON auth_credentials
+\t\t\tWHEN NEW.credential_type = 'oauth'
+\t\t\t\tAND EXISTS (
+\t\t\t\t\tSELECT 1 FROM oauth_refresh_leases l
+\t\t\t\t\tJOIN oauth_rejected_refresh_attempts m
+\t\t\t\t\t\tON m.credential_id = l.credential_id
+\t\t\t\t\t\tAND m.token_fingerprint = l.token_fingerprint
+\t\t\t\t\tWHERE l.credential_id = NEW.id
+\t\t\t\t)
+\t\t\t\tAND CASE
+\t\t\t\t\tWHEN json_valid(OLD.data) AND json_valid(NEW.data) THEN (
+\t\t\t\t\t\tjson_extract(OLD.data, '$.access') IS NOT json_extract(NEW.data, '$.access')
+\t\t\t\t\t\tOR json_extract(OLD.data, '$.refresh') IS NOT json_extract(NEW.data, '$.refresh')
+\t\t\t\t\t\tOR json_extract(OLD.data, '$.expires') IS NOT json_extract(NEW.data, '$.expires')
+\t\t\t\t\t)
+\t\t\t\t\tELSE 0
+\t\t\t\tEND
+\t\t\tBEGIN
+\t\t\t\tDELETE FROM oauth_rejected_refresh_attempts
+\t\t\t\tWHERE credential_id = NEW.id
+\t\t\t\t\tAND token_fingerprint = (
+\t\t\t\t\t\tSELECT token_fingerprint FROM oauth_refresh_leases WHERE credential_id = NEW.id
+\t\t\t\t\t);
+\t\t\tEND`;
+
 export class AgentDatabaseError extends Error {
 	readonly code = "agent_database_invalid";
 	constructor(message: string) {
@@ -43,6 +73,10 @@ export function snapshotAgentDbWithoutRotatingCredentials(source: string, destin
 	const destDb = new Database(destination);
 	let filtered: string[] = [];
 	try {
+		// Validate copied triggers before any DELETE or merge INSERT can run. SQLite copies
+		// persistent triggers with VACUUM INTO; permit only the verified canonical GJC trigger
+		// and fail closed for unknown or altered definitions (including the same trigger name).
+		assertSupportedAuthCredentialTriggers(destDb);
 		const columns = destDb.query("PRAGMA table_info(auth_credentials)").all() as Array<{ name: string }>;
 		const hasCredentialType = columns.some((col) => col.name === "credential_type");
 		const rotatingRows = selectRotatingOAuthRows(destDb);
@@ -66,16 +100,6 @@ export function snapshotAgentDbWithoutRotatingCredentials(source: string, destin
 					`rotating OAuth credentials remain after filtering providers=${remainingProviders}`,
 				);
 			}
-			// SQLite copies persistent triggers with VACUUM INTO. A BEFORE DELETE trigger using
-			// RAISE(IGNORE) can silently suppress credential removal, so reject databases whose
-			// copied schema still carries auth_credentials triggers even if deletion appeared to work.
-			const triggers = destDb
-				.query("SELECT name FROM sqlite_master WHERE type = 'trigger' AND lower(tbl_name) = 'auth_credentials'")
-				.all() as Array<{ name: unknown }>;
-			if (triggers.length > 0)
-				throw new AgentDatabaseError(
-					"agent.db auth_credentials triggers prevent safe rotating OAuth credential filtering",
-				);
 			filtered = [...providers];
 		}
 	} finally {
@@ -84,6 +108,18 @@ export function snapshotAgentDbWithoutRotatingCredentials(source: string, destin
 
 	assertAgentDb(destination);
 	return filtered;
+}
+
+function assertSupportedAuthCredentialTriggers(database: Database): void {
+	const triggers = database
+		.query("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND lower(tbl_name) = 'auth_credentials'")
+		.all() as Array<{ name: unknown; sql: unknown }>;
+	for (const trigger of triggers) {
+		if (trigger.name !== CANONICAL_AUTH_TRIGGER_NAME || trigger.sql !== CANONICAL_AUTH_TRIGGER_SQL)
+			throw new AgentDatabaseError(
+				`agent.db auth_credentials trigger is not the verified canonical definition name=${String(trigger.name ?? "")}`,
+			);
+	}
 }
 
 function rotatingOAuthWhere(hasCredentialType: boolean): string {
