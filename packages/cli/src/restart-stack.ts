@@ -136,6 +136,8 @@ export interface RestartReceipt {
 	drainPrepared?: boolean;
 	/** The replacement gateway holds an inherited drain that has not yet been cancelled; startup and recovery honor this even when state is failed. */
 	drainReleasePending?: boolean;
+	/** The supervisor confirmed cancellation of this restart drain; startup must not inherit it even while the sequence is still running. */
+	drainReleased?: boolean;
 	readonly platform: ServicePlatform;
 	readonly requestedAt: string;
 	supervisorPid?: number;
@@ -1002,10 +1004,11 @@ export async function recoverRestartStack(options: RecoverRestartStackOptions): 
 		}
 		if (client !== undefined) {
 			try {
-				const result = await client.request<{ cancelled: boolean }>("gateway.restart.cancel", {
+				const result = await client.request<{ cancelled: boolean; transferred?: boolean }>("gateway.restart.cancel", {
 					restartId: receipt.id,
 				});
-				if (!result.cancelled) throw new Error("gateway did not confirm restart-drain cancellation");
+				if (!result.cancelled && !(receipt.drainReleased === true && result.transferred !== true))
+					throw new Error("gateway did not confirm restart-drain cancellation");
 			} finally {
 				await client.close();
 			}
@@ -1752,7 +1755,8 @@ async function releaseRestartDrain(
 			await closeRestartDrain(reattached, restartId);
 			await closeRestartDrain(restartDrain, restartId);
 		}
-		if (drainCancelled && receipt.drainReleasePending === true) {
+		if (drainCancelled) {
+			receipt.drainReleased = true;
 			delete receipt.drainReleasePending;
 			await writeReceipt(options.home, receipt);
 		}
@@ -1772,7 +1776,8 @@ async function releaseRestartDrain(
 		}
 	}
 	await closeRestartDrain(restartDrain, restartId);
-	if (drainCancelled && receipt.drainReleasePending === true) {
+	if (drainCancelled) {
+		receipt.drainReleased = true;
 		delete receipt.drainReleasePending;
 		await writeReceipt(options.home, receipt);
 	}

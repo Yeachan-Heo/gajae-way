@@ -15,6 +15,7 @@ import {
 	launchRestartStack,
 	parseSystemdJobs,
 	RESTART_CYCLE_SETTLE_ENV,
+	type RestartReceipt,
 	readRestartReceipt,
 	recoverRestartStack,
 	renderRestartReceipt,
@@ -2904,7 +2905,10 @@ test("recovered-broker continuation preserves the terminal-delivery ACK barrier 
 	}
 });
 
-async function startBaseGatewayServer(socketPath: string, options: { supportsTerminalDeliveries?: boolean } = {}) {
+async function startBaseGatewayServer(
+	socketPath: string,
+	options: { supportsTerminalDeliveries?: boolean; cancelConfirmed?: boolean } = {},
+) {
 	const state = {
 		brokerRunning: true,
 		terminalDeliveriesSettled: true,
@@ -2962,7 +2966,7 @@ async function startBaseGatewayServer(socketPath: string, options: { supportsTer
 								fail("unknown_verb", `unknown verb: ${verb}`);
 							}
 						} else if (verb === "gateway.restart.cancel") {
-							write({ type: "response", id: frame.id, result: { cancelled: true } });
+							write({ type: "response", id: frame.id, result: { cancelled: options.cancelConfirmed !== false } });
 						} else {
 							fail("unknown_verb", `unknown verb: ${verb}`);
 						}
@@ -3158,6 +3162,80 @@ test("recoverRestartStack accepts a failed receipt with a pending drain release"
 		expect(recovered.drainReleasePending).toBeUndefined();
 		expect((await readRestartReceipt(home))?.drainReleasePending).toBeUndefined();
 	} finally {
+		await cleanup();
+	}
+});
+
+test("recoverRestartStack accepts an interrupted receipt whose drain was already released", async () => {
+	const { home, cleanup } = await tempHome();
+	const socketPath = join(home, "gateway.sock");
+	const gateway = await startBaseGatewayServer(socketPath, { cancelConfirmed: false });
+	try {
+		await writeFile(
+			restartReceiptPath(home),
+			JSON.stringify({
+				id: "running-released-drain",
+				trigger: "update",
+				state: "running",
+				drainPrepared: true,
+				drainReleased: true,
+				platform: "darwin",
+				requestedAt: new Date().toISOString(),
+				steps: [],
+			}),
+		);
+		const recovered = await recoverRestartStack({
+			home,
+			gatewaySocketPath: socketPath,
+			confirmServiceManagerSettled: true,
+		});
+		expect(recovered.state).toBe("failed");
+		expect(recovered.drainReleased).toBe(true);
+	} finally {
+		gateway.stop();
+		await cleanup();
+	}
+});
+
+test("an unconfirmed replacement drain cancellation stays recovery-eligible", async () => {
+	const { home, cleanup } = await tempHome();
+	const host = await fakeHost({ home });
+	let hostClosed = false;
+	const closeHost = async () => {
+		if (hostClosed) return;
+		hostClosed = true;
+		await host.close();
+	};
+	try {
+		const receipt = await runRestartStack({
+			...host.options,
+			id: "unconfirmed-replacement-release",
+			prepareRestartDrain: async (_socketPath, _restartId, _trigger, prepareOptions) => {
+				if (prepareOptions?.mode === "reattach")
+					return {
+						superseded: new AbortController().signal,
+						assertActive: async () => {},
+						cancel: async () => {
+							throw new Error("gateway did not confirm restart-drain cancellation");
+						},
+						close: async () => {},
+					};
+				return {
+					superseded: new AbortController().signal,
+					assertActive: async () => {},
+					cancel: async () => {},
+					close: async () => {},
+				};
+			},
+		});
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.drainReleased).toBeUndefined();
+		expect(receipt.detail).toContain("restart drain reattachment failed");
+		await closeHost();
+		const recovered = await recoverRestartStack({ home, confirmServiceManagerSettled: true });
+		expect(recovered.state).toBe("failed");
+	} finally {
+		await closeHost();
 		await cleanup();
 	}
 });
@@ -4408,6 +4486,73 @@ test("post-restart cycle probe still fails for an unrelated gate blocked after d
 		expect(receipt.detail).toContain(
 			`memory_closure_blocked (observedSince=${observedSince} elapsedMs=60000 basis=sampled)`,
 		);
+	} finally {
+		await host.close();
+		await cleanup();
+	}
+});
+
+test("post-restart cycle wait persists a released drain before probing so a replacement gateway does not inherit it", async () => {
+	const { home, cleanup } = await tempHome();
+	const receiptsDuringWait: RestartReceipt[] = [];
+	let probes = 0;
+	let drainHeld = true;
+	const host = await fakeHost({
+		home,
+		cycleProbe: async () => {
+			probes++;
+			const snapshot = await readRestartReceipt(home);
+			if (snapshot === undefined) throw new Error("restart receipt disappeared during cycle wait");
+			receiptsDuringWait.push(snapshot);
+			// A replacement gateway booting during the wait inherits the prepared fence
+			// unless the persisted receipt records that the drain was already released.
+			if (
+				snapshot.drainReleased !== true &&
+				((snapshot.state === "running" && snapshot.drainPrepared === true) ||
+					snapshot.state === "indeterminate" ||
+					snapshot.drainReleasePending === true)
+			)
+				drainHeld = true;
+			if (probes === 1) return { phase: "degraded", gates: ["inbound_starved"] };
+			return { phase: "idle", gates: [] };
+		},
+	});
+	try {
+		const receipt = await runRestartStack({
+			...host.options,
+			id: "cycle-wait-released-drain",
+			cycleSettleMs: 5_000,
+			cyclePollMs: 1_000,
+			prepareRestartDrain: async (_socketPath, _restartId, _trigger, prepareOptions) => {
+				if (prepareOptions?.mode === "reattach")
+					return {
+						superseded: new AbortController().signal,
+						assertActive: async () => {},
+						cancel: async () => {
+							drainHeld = false;
+						},
+						close: async () => {},
+					};
+				return {
+					superseded: new AbortController().signal,
+					assertActive: async () => {},
+					cancel: async () => {},
+					close: async () => {},
+				};
+			},
+		});
+		expect(probes).toBe(2);
+		expect(receiptsDuringWait).toHaveLength(2);
+		for (const snapshot of receiptsDuringWait) {
+			expect(snapshot.state).toBe("running");
+			expect(snapshot.drainPrepared).toBe(true);
+			expect(snapshot.drainReleased).toBe(true);
+			expect(snapshot.drainReleasePending).toBeUndefined();
+		}
+		expect(drainHeld).toBe(false);
+		expect(receipt.state).toBe("ok");
+		expect(receipt.cycle?.outcome).toBe("settled");
+		expect(receipt.drainReleased).toBe(true);
 	} finally {
 		await host.close();
 		await cleanup();
