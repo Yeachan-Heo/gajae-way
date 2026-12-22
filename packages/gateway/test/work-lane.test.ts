@@ -15585,7 +15585,10 @@ test("operator retire drains a task-cwd writer and restores its late file", asyn
 			expect(retired.retired).toBe(true);
 			if (retired.retired) {
 				expect(retired.worktreeKept).toBeDefined();
-				expect(retired.worktreeKept).toContain("dirty checkout");
+				// The late writer can land before the dirty check or while runtime-state
+				// removal re-scans the fenced checkout; both must keep it with the file.
+				expect(retired.worktreeKept).toMatch(/dirty checkout|checkout changed during cleanup/);
+				expect(retired.worktreeKept).toContain("tracked or untracked change(s)");
 			}
 			await writer.exited;
 			expect(await Bun.file(join(worktreePath, "late-process.txt")).text()).toBe("late process\n");
