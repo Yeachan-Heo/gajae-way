@@ -261,15 +261,23 @@ export class MemoryClosureQueue {
 			if (this.#afterWrite) await this.#afterWrite();
 		}
 
-		const existing = await this.#commitFor(root, intent.id);
-		if (existing && !(await this.#hasCommittedIntentContent(root, existing, intent.id, mutation))) {
-			// A trailer is not durable evidence by itself: it may come from an older
-			// base that committed unrelated changes under the trailer while omitting an
-			// ignored capture, or from a hook that mutated the index before commit.
-			const reference = await this.#contentReference(root, intent);
-			throw new MemoryContentNotFoundError(intent.id, reference, this.#intentAgeMs(intent));
-		}
+		// A trailer is durable evidence only when the commit it names carries the
+		// exact capture. An older base could commit unrelated staged files under the
+		// trailer while an ignored capture stayed untracked, and a hook can mutate the
+		// index after the staged-content guard; neither commit tree holds this intent's
+		// capture. Such a trailer is not evidence of closure, so recovery falls through
+		// to the persisted payload snapshot instead of quarantining the intent forever.
+		// A valid historical trailer keeps the no-rematerialization path below.
+		const candidate = await this.#commitFor(root, intent.id);
+		const existing =
+			candidate !== undefined && (await this.#hasCommittedIntentContent(root, candidate, intent.id, mutation))
+				? candidate
+				: undefined;
 		if (!existing) {
+			// A `committed` row whose only trailer lacks the capture has nothing durable
+			// to verify, but its payload still holds the capture, so restore it as a
+			// written intent and prove closure with a newly created, verified commit.
+			if (state === "committed") state = "written";
 			if (state !== "written") throw new Error(`memory intent ${intent.id} lacks recoverable written evidence`);
 			// The intent payload snapshots the capture content at enqueue time. If the
 			// source file was rotated, rewritten or deleted before this commit, restore
@@ -353,14 +361,14 @@ export class MemoryClosureQueue {
 					// Existing commit evidence means the mutation already landed. Never
 					// rematerialize a capture that was rotated or deleted afterwards:
 					// `#process` would skip the commit and leave the restored content
-					// uncommitted. A trailer whose commit tree omits the exact capture
-					// (a base-era false trailer) is not evidence: fail closed and leave
-					// the row quarantined instead of promoting it.
-					const existing = await this.#commitFor(root, intent.id);
-					if (existing && !(await this.#hasCommittedIntentContent(root, existing, intent.id, mutation))) {
-						const reference = await this.#contentReference(root, intent);
-						throw new MemoryContentNotFoundError(intent.id, reference, this.#intentAgeMs(intent));
-					}
+					// uncommitted. A trailer whose own commit tree omits the exact capture
+					// (a base-era false trailer) is not evidence; the payload snapshot is
+					// then restored and committed anew like any other written intent.
+					const candidate = await this.#commitFor(root, intent.id);
+					const existing =
+						candidate !== undefined && (await this.#hasCommittedIntentContent(root, candidate, intent.id, mutation))
+							? candidate
+							: undefined;
 					const startState: "queued" | "written" | "committed" = existing
 						? "committed"
 						: (await this.#hasIntentContent(root, intent.id, mutation))
@@ -383,6 +391,11 @@ export class MemoryClosureQueue {
 									intent.quarantine_reason ?? this.#quarantineReason(error),
 								),
 							);
+						} else {
+							// A preflight that never left quarantine still counts as a failed retry,
+							// so the next sweep waits out the exponential delay instead of hitting
+							// the same lock or stuck git again immediately.
+							this.#recordRedriveFailure(intent.id);
 						}
 						console.error(`memory intent ${intent.id} failed; left for boot recovery: ${error.name}: ${error.message}`);
 						continue;
@@ -390,7 +403,9 @@ export class MemoryClosureQueue {
 					const reason = this.#quarantineReason(error);
 					if (!requeued) {
 						// Preflight could not read the corpus. Leave the row quarantined instead
-						// of treating unreadable content as absent, and keep going with later rows.
+						// of treating unreadable content as absent, keep later rows moving, and
+						// record the failed retry so the row backs off before its next attempt.
+						this.#recordRedriveFailure(intent.id);
 						console.error(`memory intent ${intent.id} redrive preflight failed; left quarantined: ${reason}`);
 						continue;
 					}
@@ -402,10 +417,17 @@ export class MemoryClosureQueue {
 		});
 	}
 
+	#recordRedriveFailure(id: string): void {
+		this.#database.transaction((tx) => this.#database.memory.recordRedriveFailure(tx, id));
+	}
+
 	#redriveEligible(intent: Intent, now: number): boolean {
 		const updated = Date.parse(intent.updated_at);
 		if (!Number.isFinite(updated)) return true;
-		const delayMs = intent.attempts <= 1 ? 0 : Math.min(60_000 * 2 ** Math.min(intent.attempts - 2, 6), 3_600_000);
+		// The first recorded attempt gets a 60s delay rather than none: a redrive that
+		// already failed (including at preflight) must back off before the next sweep
+		// touches the same corpus again. The delay doubles up to one hour.
+		const delayMs = intent.attempts < 1 ? 0 : Math.min(60_000 * 2 ** Math.min(intent.attempts - 1, 6), 3_600_000);
 		return now - updated >= delayMs;
 	}
 

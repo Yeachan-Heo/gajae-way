@@ -75,6 +75,20 @@ export class MemoryGroup {
 			.run(tx, state, new Date().toISOString(), id);
 	}
 
+	/**
+	 * Count a redrive that failed before requeueing, leaving the row quarantined.
+	 * `attempts` and `updated_at` drive the exponential retry delay, so a persistent
+	 * preflight fault (Git lock, timeout, unreadable corpus) backs off instead of
+	 * being retried on every eligible sweep. The state and prior reason stay intact.
+	 */
+	recordRedriveFailure(tx: WriteTx, id: string): void {
+		this.#db
+			.prepare(
+				"UPDATE memory_intents SET attempts = attempts + 1, updated_at = ? WHERE id = ? AND state = 'quarantined'",
+			)
+			.run(tx, new Date().toISOString(), id);
+	}
+
 	rows(): MemoryIntentDbRow[] {
 		return this.#db
 			.prepare(
