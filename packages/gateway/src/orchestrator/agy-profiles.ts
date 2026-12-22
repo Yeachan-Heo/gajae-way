@@ -88,6 +88,29 @@ export function resolveGjcProfileToAgy(definition: unknown): AgyProfileResolutio
 	};
 }
 
+function validateAgyStringSelection(raw: string): AgySelectionValidation {
+	const trimmed = raw.trim();
+	if (!trimmed) return { ok: false, error: "model selector must not be empty" };
+	let model = trimmed;
+	if (model.startsWith(AGY_PROVIDER_PREFIX)) model = model.slice(AGY_PROVIDER_PREFIX.length).trim();
+	if (!model) {
+		return { ok: false, error: `model selector "${trimmed}" is missing an agy model id after ${AGY_PROVIDER_PREFIX}` };
+	}
+	if (model.includes("/")) {
+		return {
+			ok: false,
+			error: `model selector "${trimmed}" targets another provider; the agy engine only accepts bare agy model ids or ${AGY_PROVIDER_PREFIX}<model>`,
+		};
+	}
+	let bare = model;
+	const at = bare.lastIndexOf(":");
+	if (at > 0 && THINKING_LEVELS.has(bare.slice(at + 1))) bare = bare.slice(0, at);
+	if (!AGY_MODEL_ID_RE.test(bare)) {
+		return { ok: false, error: `model "${trimmed}" is not a valid agy model id` };
+	}
+	return { ok: true, selection: raw };
+}
+
 /**
  * Validates a model selection at AGY ingress (config load and `/model set`).
  * GJC profile presets are resolved into AGY model selections; unknown presets
@@ -97,7 +120,7 @@ export async function validateAgyModelSelection(
 	selection: AgyModelSelection,
 	agentDir: string | undefined,
 ): Promise<AgySelectionValidation> {
-	if (typeof selection === "string") return { ok: true, selection };
+	if (typeof selection === "string") return validateAgyStringSelection(selection);
 	const preset = selection.preset.trim();
 	if (!preset) return { ok: false, error: "model preset must not be empty" };
 	const profiles = await loadGjcProfiles(agentDir);

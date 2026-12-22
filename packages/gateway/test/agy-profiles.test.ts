@@ -51,6 +51,16 @@ describe("agy profiles", () => {
 				ok: true,
 				selection: { preset: "gemini-4-neon-high" },
 			});
+			expect(await validateAgyModelSelection("openai/gpt-6-luna", agentDir)).toMatchObject({ ok: false });
+			expect(await validateAgyModelSelection("z-ai/glm-5.3", agentDir)).toMatchObject({ ok: false });
+			expect(await validateAgyModelSelection("google-antigravity/gemini-4-pro:high", agentDir)).toEqual({
+				ok: true,
+				selection: "google-antigravity/gemini-4-pro:high",
+			});
+			expect(await validateAgyModelSelection("claude-opus-5-5:high", agentDir)).toEqual({
+				ok: true,
+				selection: "claude-opus-5-5:high",
+			});
 		} finally {
 			await rm(agentDir, { recursive: true, force: true });
 		}
@@ -90,6 +100,12 @@ describe("agy profiles", () => {
 			await writeConfig({ preset: "agy-balanced" });
 			const config = await loadConfig({ home });
 			expect(config.model).toEqual({ preset: "gemini-4-pro:high" });
+
+			await writeConfig("openai/gpt-6-luna");
+			await expect(loadConfig({ home })).rejects.toThrow("targets another provider");
+
+			await writeConfig("gemini-4-neon-high");
+			expect((await loadConfig({ home })).model).toBe("gemini-4-neon-high");
 		} finally {
 			await rm(root, { recursive: true, force: true });
 		}

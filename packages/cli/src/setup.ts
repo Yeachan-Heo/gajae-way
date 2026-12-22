@@ -21,6 +21,11 @@ export const SETUP_PLATFORMS = ["discord", "slack", "telegram"] as const;
 export type SetupPlatform = (typeof SETUP_PLATFORMS)[number];
 export const SETUP_ENGINES = ["gjc", "agy"] as const;
 export type SetupEngine = (typeof SETUP_ENGINES)[number];
+/**
+ * Service tiers the gateway's AGY engine accepts as no-ops. Every other tier
+ * is rejected by the gateway config parser, so setup must refuse to persist it.
+ */
+const AGY_SERVICE_TIERS = ["none", "auto", "default"] as const;
 
 /** Environment variables `--from-env` reads. Tokens have no flag spelling on purpose. */
 export const SETUP_ENV = {
@@ -438,6 +443,17 @@ export async function applySetup(options: ApplySetupOptions): Promise<AppliedSet
 	const configPath = join(home, "config.json");
 	const adapterPath = (platform: SetupPlatform) => join(home, `adapter-${platform}.json`);
 	const existingConfig = await readJsonObject(configPath);
+	const mergedEngine = options.engine ?? existingConfig?.engine ?? "gjc";
+	const existingServiceTier = existingConfig?.serviceTier;
+	if (
+		mergedEngine === "agy" &&
+		existingServiceTier !== undefined &&
+		!(typeof existingServiceTier === "string" && (AGY_SERVICE_TIERS as readonly string[]).includes(existingServiceTier))
+	) {
+		throw new SetupError(
+			`cannot configure engine "agy" with serviceTier ${JSON.stringify(existingServiceTier)}: the agy engine has no processing-tier control and only accepts ${AGY_SERVICE_TIERS.join(", ")}; remove serviceTier or set it to one of those in ${configPath}, then rerun setup`,
+		);
+	}
 	const existingAdapters = new Map<SetupPlatform, Record<string, unknown> | undefined>();
 	for (const platform of SETUP_PLATFORMS)
 		if (tokens[platform]) existingAdapters.set(platform, await readJsonObject(adapterPath(platform)));

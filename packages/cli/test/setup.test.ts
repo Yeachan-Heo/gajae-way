@@ -348,6 +348,39 @@ describe("setup writing", () => {
 		});
 	});
 
+	test("setup --engine agy refuses to persist a service tier the gateway rejects", async () => {
+		await withHome(async (home) => {
+			await mkdir(home, { recursive: true });
+			const configPath = join(home, "config.json");
+			const existing = { schemaVersion: 1, engine: "gjc", serviceTier: "priority" };
+			await writeFile(configPath, JSON.stringify(existing));
+			const error = await runSetup(["--from-env", "--engine", "agy", "--adapters", "discord"], {
+				home,
+				env: fullEnv,
+				fetch: fakePlatform().fetch,
+				log: () => {},
+			}).catch((e: Error) => e);
+			expect(error).toBeInstanceOf(SetupError);
+			const message = (error as Error).message;
+			expect(message).toContain('cannot configure engine "agy"');
+			expect(message).toContain('serviceTier "priority"');
+			expect(message).toContain("remove serviceTier");
+			expect(JSON.parse(await readFile(configPath, "utf8"))).toEqual(existing);
+			expect(await allFiles(home)).toEqual([configPath]);
+
+			await writeFile(configPath, JSON.stringify({ ...existing, serviceTier: "auto" }));
+			await runSetup(["--from-env", "--engine", "agy", "--adapters", "discord"], {
+				home,
+				env: fullEnv,
+				fetch: fakePlatform().fetch,
+				log: () => {},
+			});
+			const updated = JSON.parse(await readFile(configPath, "utf8"));
+			expect(updated.engine).toBe("agy");
+			expect(updated.serviceTier).toBe("auto");
+		});
+	});
+
 	test("the Discord application owner is allowlisted when no owner is named", async () => {
 		await withHome(async (home) => {
 			await runSetup(["--from-env", "--adapters", "discord"], {

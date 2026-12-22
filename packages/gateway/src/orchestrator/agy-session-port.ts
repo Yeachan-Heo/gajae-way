@@ -1358,6 +1358,12 @@ export class AgySessionPort implements SessionPort {
 		this.#database.bindings.assertAuthority(this.#authority);
 		await this.#awaitRecovery();
 		await this.#settleProducerFences(input.sessionId);
+		if (this.#sessionProducerFence(input.sessionId)) {
+			throw new GjcCliError("agy session has an unresolved producer fence", 1, "", {
+				code: "producer_unresolved",
+				refused: true,
+			});
+		}
 		const active = this.#activeTurns.get(input.sessionId);
 		const starting = this.#pendingStarts.has(input.sessionId);
 		if ((active !== undefined || starting) && input.ifIdle) {

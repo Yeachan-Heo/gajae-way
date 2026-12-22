@@ -2775,6 +2775,12 @@ describe("AgySessionPort", () => {
 			expect(report.summaryCompleted).toBe(false);
 			expect(signals.map((signal) => signal.signal)).toContain("SIGTERM");
 			expect(producer.live).toBe(true);
+			const closeRefused = await port2
+				.close({ sessionId: binding.sessionId, repo: workspace })
+				.catch((error: unknown) => error);
+			expect(closeRefused).toBeInstanceOf(GjcCliError);
+			expect((closeRefused as GjcCliError).details).toEqual({ code: "producer_unresolved", refused: true });
+			expect(producer.live).toBe(true);
 
 			const refused = await port2
 				.send({
@@ -2793,6 +2799,7 @@ describe("AgySessionPort", () => {
 			const settled = await port2.status({ sessionId: binding.sessionId, repo: workspace, opRef: "gw-unresolved-1" });
 			expect(settled.status.status).toBe("failed");
 			expect(settled.status.error?.code).toBe("agy_interrupted");
+			await port2.close({ sessionId: binding.sessionId, repo: workspace });
 			const replacement = await port2.send({
 				sessionId: binding.sessionId,
 				repo: workspace,

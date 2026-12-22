@@ -107,7 +107,7 @@ import { backupDatabase, integrityDatabase } from "../ops/backup";
 import { cycleResponse, RuntimeCycleProjector } from "../ops/cycle";
 import { OriginSilentAlerter } from "../ops/origin-silent";
 import { DEFAULT_SLO_DAYS, evaluateSlo, type SloRecorder } from "../ops/slo";
-import { validateAgyModelSelection } from "../orchestrator/agy-profiles";
+import { resolveGjcProfileToAgy, validateAgyModelSelection } from "../orchestrator/agy-profiles";
 import { commandCompletionCheck } from "../orchestrator/completion-check";
 import { ghCheckStatusClient } from "../orchestrator/gh-checks";
 import { LaneGovernor } from "../orchestrator/lane-governor";
@@ -2849,10 +2849,12 @@ async function handleRequest(
 				connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result: { choices: [] } });
 				return;
 			}
+			const profileContext = modelChoiceProfileContext(runtime.config, options.broker?.agentDir);
 			const choices = await listModelChoices(
-				options.broker?.agentDir,
+				profileContext.agentDir,
 				runtime.config.model,
 				await (runtime.providerModels?.list() ?? []),
+				profileContext.includeProfile ? { includeProfile: profileContext.includeProfile } : {},
 			);
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result: { choices } });
 			return;
@@ -3805,9 +3807,11 @@ async function sendChat(
 		if (replayReceipt()) return;
 		const turnId = crypto.randomUUID();
 		const deliveryId = origin.platform === "loopback" ? undefined : crypto.randomUUID();
+		const profileContext = modelChoiceProfileContext(runtime.config, options.broker?.agentDir);
 		const outcome = await applyMonitorModelCommand(userText, {
 			registry: runtime.registry,
-			agentDir: options.broker?.agentDir ?? runtime.config.gjc.agentDir,
+			agentDir: profileContext.agentDir,
+			...(profileContext.includeProfile ? { includeProfile: profileContext.includeProfile } : {}),
 			configModel: runtime.config.model,
 			providerModels,
 			sharedOrigin,
@@ -6740,6 +6744,26 @@ function clipByCodePoints(text: string, limit: number): string {
 function writeError(connection: Connection, error: unknown, id?: string): void {
 	const protocol = error instanceof ProtocolError ? error : new ProtocolError("verb_failed", "gateway request failed");
 	connection.write({ v: PROFILE_VERSION, type: "error", ...(id ? { id } : {}), error: protocol.toPayload() });
+}
+
+/**
+ * Model-choice profiles come from the configured GJC agent directory even when
+ * the active broker is AGY (whose `agentDir` is broker authority state).
+ */
+function modelChoiceProfileContext(
+	config: GatewayConfig,
+	brokerAgentDir: string | undefined,
+): {
+	readonly agentDir: string | undefined;
+	readonly includeProfile?: (name: string, definition: unknown) => boolean;
+} {
+	if (config.engine === "agy") {
+		return {
+			agentDir: config.gjc.agentDir,
+			includeProfile: (_name, definition) => resolveGjcProfileToAgy(definition).ok,
+		};
+	}
+	return { agentDir: brokerAgentDir ?? config.gjc.agentDir };
 }
 
 /**
