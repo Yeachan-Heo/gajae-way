@@ -1218,14 +1218,17 @@ export class WorkLaneManager {
 			if (!scope?.identity) return false;
 			return normalizeRepositoryIdentity(repository) === scope.identity;
 		}
-		// No persisted repository: the configured-owner legacy exception is limited
-		// to the legacy repository-less `ch-`/`clawhip-` lane shapes. Any other
-		// repository-less lane must match the monitor's target and lane/path scope.
+		// No persisted repository: the configured-owner legacy exception requires a
+		// validated repo-followup monitor scope and a matching lane relationship
+		// (the legacy `ch-`/`clawhip-` lane shape or the monitor's own lane/path
+		// scope). Any other repository-less lane must match the monitor's target
+		// and lane/path scope.
 		if (
-			isLegacyRepositoryLessLaneName(name) &&
+			scope !== undefined &&
 			ownerKey !== undefined &&
 			configuredOwnerKey !== undefined &&
-			ownerKey === configuredOwnerKey
+			ownerKey === configuredOwnerKey &&
+			(isLegacyRepositoryLessLaneName(name) || laneNameOrLocalPathMatchesMonitorScope(name, job, scope))
 		)
 			return true;
 		if (scope === undefined || targetKey === undefined || configuredOwnerKey === undefined) return false;

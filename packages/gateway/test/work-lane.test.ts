@@ -2994,6 +2994,52 @@ test("repo monitor session can act for its configured owner's legacy clawhip- la
 	).rejects.toThrow("unbound lane");
 });
 
+test("unrelated non-repo-followup monitor cannot dispose a configured-owner legacy ch- lane", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	await started(f, "ch-release", origin);
+	const attempt = f.job("ch-release").attempts.at(-1);
+	if (!attempt) throw new Error("started attempt missing");
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-plain",
+		name: "plain-monitor",
+		eventType: "task.done.hourly",
+		channelId: "clawhip-channel",
+	});
+	await expect(
+		f.manager.dispose({
+			name: "ch-release",
+			opRef: attempt.opRef,
+			reason: "reviewed",
+			evidence: "decision",
+			key: "monitor-decision",
+			callerSessionId: monitor.sessionId,
+		}),
+	).rejects.toThrow("owning");
+});
+
+test("unrelated non-repo-followup monitor cannot dispose a configured-owner legacy clawhip- lane", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	await started(f, "clawhip-release", origin);
+	const attempt = f.job("clawhip-release").attempts.at(-1);
+	if (!attempt) throw new Error("started attempt missing");
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-plain",
+		name: "plain-monitor",
+		eventType: "task.done.hourly",
+		channelId: "clawhip-channel",
+	});
+	await expect(
+		f.manager.dispose({
+			name: "clawhip-release",
+			opRef: attempt.opRef,
+			reason: "reviewed",
+			evidence: "decision",
+			key: "monitor-decision",
+			callerSessionId: monitor.sessionId,
+		}),
+	).rejects.toThrow("owning");
+});
+
 test("dispose rejects durable pending attempt dispatch", async () => {
 	const f = await disposableFixture(true);
 	const authority = f.db.bindings.brokerAuthority();

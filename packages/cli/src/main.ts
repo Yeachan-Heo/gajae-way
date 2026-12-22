@@ -1462,6 +1462,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 							continuousCoverage?: unknown;
 							changeOnlyPolicy?: unknown;
 							publication?: unknown;
+							canonicalRepository?: unknown;
 						};
 						if (spec?.continuousCoverage === true && !client.negotiatedCapabilities.includes("monitor.coverage"))
 							throw new Error(
@@ -1480,9 +1481,22 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 							throw new Error(
 								"gateway does not support explicit monitor publication (missing capability monitor.publication); restart it on a newer build first",
 							);
+						if (
+							spec !== null &&
+							typeof spec === "object" &&
+							Object.hasOwn(spec, "canonicalRepository") &&
+							!client.negotiatedCapabilities.includes("monitor.canonical-repository")
+						)
+							throw new Error(
+								"gateway does not support canonicalRepository (missing capability monitor.canonical-repository); restart it on a newer build first",
+							);
 						console.log(JSON.stringify(await client.request("monitor.add", spec)));
 					} else if (command === "update" && update) {
-						const params = update.params as { changeOnlyPolicy?: unknown; publication?: unknown };
+						const params = update.params as {
+							changeOnlyPolicy?: unknown;
+							publication?: unknown;
+							canonicalRepository?: unknown;
+						};
 						if (params.changeOnlyPolicy === true && !client.negotiatedCapabilities.includes("monitor.change-only"))
 							throw new Error(
 								"gateway does not support changeOnlyPolicy (missing capability monitor.change-only); restart it on a newer build first",
@@ -1495,6 +1509,15 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 						)
 							throw new Error(
 								"gateway does not support explicit monitor publication (missing capability monitor.publication); restart it on a newer build first",
+							);
+						if (
+							params !== null &&
+							typeof params === "object" &&
+							Object.hasOwn(params, "canonicalRepository") &&
+							!client.negotiatedCapabilities.includes("monitor.canonical-repository")
+						)
+							throw new Error(
+								"gateway does not support canonicalRepository (missing capability monitor.canonical-repository); restart it on a newer build first",
 							);
 						console.log(JSON.stringify(await client.request<{ monitorId: string }>("monitor.update", params)));
 					} else if (command === "list") {

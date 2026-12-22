@@ -60,4 +60,24 @@ describe("profile v1 freeze", () => {
 			expect(rejected.detail).toContain("work.retire.preserve");
 		}
 	});
+
+	test("monitor canonical repository identity is advertised and fenced by negotiation", () => {
+		expect(CAPABILITIES as readonly string[]).toContain("monitor.canonical-repository");
+		const accepted = negotiate({
+			supportedVersions: [PROFILE_VERSION],
+			requiredCapabilities: ["monitor.canonical-repository"],
+		});
+		expect(accepted.ok).toBe(true);
+		if (accepted.ok) expect(accepted.negotiated.capabilities).toContain("monitor.canonical-repository");
+		const rejected = negotiate(
+			{ supportedVersions: [PROFILE_VERSION], requiredCapabilities: ["monitor.canonical-repository"] },
+			SUPPORTED_PROFILE_VERSIONS,
+			["gateway.core", "chat.loopback"],
+		);
+		expect(rejected.ok).toBe(false);
+		if (!rejected.ok) {
+			expect(rejected.code).toBe("missing_required_capability");
+			expect(rejected.detail).toContain("monitor.canonical-repository");
+		}
+	});
 });

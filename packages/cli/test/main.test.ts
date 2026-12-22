@@ -1214,6 +1214,29 @@ describe("monitor update", () => {
 		expect(result.errors).toEqual([]);
 	});
 
+	test("refuses a canonicalRepository update when the gateway lacks monitor.canonical-repository", async () => {
+		const result = await run(
+			[["monitor-42", "--json", '{"canonicalRepository":"acme/clawhip"}']],
+			["gateway.core", "monitor.publication"],
+		);
+		expect(result.requests).toEqual([]);
+		expect(result.errors).toHaveLength(1);
+		expect(result.errors[0]).toContain("monitor.canonical-repository");
+		expect(result.exitCode).toBe(1);
+	});
+
+	test("sends a canonicalRepository update after capability negotiation", async () => {
+		const result = await run(
+			[["monitor-42", "--json", '{"canonicalRepository":"acme/clawhip"}']],
+			["gateway.core", "monitor.canonical-repository"],
+		);
+		expect(result.requests).toEqual([
+			{ verb: "monitor.update", params: { monitorId: "monitor-42", canonicalRepository: "acme/clawhip" } },
+		]);
+		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
+		expect(result.errors).toEqual([]);
+	});
+
 	const invalidCases: Array<[string, string[]]> = [
 		["missing id", ["--enabled", "true"]],
 		["missing patch", ["monitor-42"]],
@@ -1356,6 +1379,44 @@ describe("monitor add coverage capability", () => {
 	test("sends explicit publication after capability negotiation", async () => {
 		const result = await run(["gateway.core", "monitor.publication"], publicationSpec);
 		expect(result.requests).toEqual([{ verb: "monitor.add", params: publicationSpec }]);
+		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
+		expect(result.errors).toEqual([]);
+	});
+
+	const canonicalRepositorySpec = {
+		name: "repo-followup-clawhip",
+		eventTypes: ["repo-followup.clawhip.hourly"],
+		trigger: { kind: "webhook", route: "" },
+		canonicalRepository: "acme/clawhip",
+	};
+
+	test("refuses canonicalRepository when the gateway did not negotiate monitor.canonical-repository", async () => {
+		const result = await run(
+			["gateway.core", "monitor.coverage", "monitor.change-only", "monitor.publication"],
+			canonicalRepositorySpec,
+		);
+		expect(result.requests).toEqual([]);
+		expect(result.lines).toEqual([]);
+		expect(result.errors).toHaveLength(1);
+		expect(result.errors[0]).toContain("monitor.canonical-repository");
+		expect(result.exitCode).toBe(1);
+	});
+
+	test("keeps ordinary monitor creation working without monitor.canonical-repository", async () => {
+		const ordinarySpec = {
+			name: "ordinary-canonical-repository",
+			eventTypes: ["status.changed"],
+			trigger: { kind: "webhook", route: "" },
+		};
+		const result = await run(["gateway.core"], ordinarySpec);
+		expect(result.requests).toEqual([{ verb: "monitor.add", params: ordinarySpec }]);
+		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
+		expect(result.errors).toEqual([]);
+	});
+
+	test("sends canonicalRepository after capability negotiation", async () => {
+		const result = await run(["gateway.core", "monitor.canonical-repository"], canonicalRepositorySpec);
+		expect(result.requests).toEqual([{ verb: "monitor.add", params: canonicalRepositorySpec }]);
 		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
 		expect(result.errors).toEqual([]);
 	});
