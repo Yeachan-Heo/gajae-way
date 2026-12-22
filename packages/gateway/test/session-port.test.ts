@@ -2063,7 +2063,7 @@ test("fetchAssistantSince follows transcript continuation pages and returns the 
 	}
 });
 
-test("fetchAssistantSince with preferSpoken skips a trailing silent row for the last spoken answer", async () => {
+test("fetchAssistantSince with preferSpoken skips a trailing silent row and honors the turn's upper bound", async () => {
 	const home = await mkdtemp(join(tmpdir(), "gajaeway-session-port-spoken-"));
 	const database = await Store.open(join(home, "gateway.db"));
 	const authority = initializeTestBrokerAuthority(database, join(home, "agent"));
@@ -2109,6 +2109,63 @@ test("fetchAssistantSince with preferSpoken skips a trailing silent row for the 
 		// Only silent rows since the floor: the silent row is still reported, never an older turn's answer.
 		items = [row(-60_000, "before the turn"), row(1_000, "[SILENT]")];
 		expect((await port.fetchAssistantSince({ ...target, preferSpoken: true }))?.text).toBe("[SILENT]");
+		// A later turn's answer after terminalAt must not be attributed to this turn.
+		items = [row(1_000, "the real answer"), row(8_000, "a newer turn's answer")];
+		expect((await port.fetchAssistantSince({ ...target, notAfterMs: floor + 5_000, preferSpoken: true }))?.text).toBe(
+			"the real answer",
+		);
+		items = [row(8_000, "a newer turn's answer")];
+		expect(await port.fetchAssistantSince({ ...target, notAfterMs: floor + 5_000 })).toBeUndefined();
+	} finally {
+		database.close();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("fetchAssistantSince strictLowerBound excludes an earlier turn's row inside the skew tolerance", async () => {
+	const home = await mkdtemp(join(tmpdir(), "gajaeway-session-port-strict-"));
+	const database = await Store.open(join(home, "gateway.db"));
+	const authority = initializeTestBrokerAuthority(database, join(home, "agent"));
+	const floor = Date.now();
+	let items: Array<{ role: string; ts: string; body: string }> = [];
+	const run: CliRunner = async (args) => {
+		if (!args.includes("transcript.list")) throw new Error(`unexpected command ${args.join(" ")}`);
+		return { exitCode: 0, stdout: JSON.stringify({ page: { items, complete: true } }), stderr: "" };
+	};
+	const port = new BrokerSessionPort({
+		authority,
+		database,
+		cli: run,
+		tailRunner: new TailRunner({ stream: noRelay, repo: join(home, "workspace"), stallTimeoutMs: 1_000 }),
+	});
+	const row = (offsetMs: number, body: string) => ({
+		role: "assistant",
+		ts: new Date(floor + offsetMs).toISOString(),
+		body,
+	});
+	try {
+		await createOwnedSessionFixture(database, authority, {
+			sessionId: "11111111-2222-3333-4444-555555555555",
+			repo: join(home, "workspace"),
+			originKey: "work/strict",
+			epoch: 0,
+		});
+		const target = {
+			sessionId: "11111111-2222-3333-4444-555555555555",
+			repo: join(home, "workspace"),
+			notBeforeMs: floor,
+		};
+		items = [row(-1_000, "previous turn's answer"), row(1_000, "[SILENT]")];
+		// The default floor still tolerates TURN_FLOOR_SKEW_MS of clock skew.
+		expect((await port.fetchAssistantSince({ ...target, preferSpoken: true }))?.text).toBe("previous turn's answer");
+		// Strict attribution drops the earlier answer instead of preferring it over the silent row.
+		expect((await port.fetchAssistantSince({ ...target, preferSpoken: true, strictLowerBound: true }))?.text).toBe(
+			"[SILENT]",
+		);
+		items = [row(-1_000, "previous turn's answer")];
+		expect(await port.fetchAssistantSince({ ...target, strictLowerBound: true })).toBeUndefined();
+		items = [row(0, "answer at the floor")];
+		expect((await port.fetchAssistantSince({ ...target, strictLowerBound: true }))?.text).toBe("answer at the floor");
 	} finally {
 		database.close();
 		await rm(home, { recursive: true, force: true });
