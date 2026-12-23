@@ -52,10 +52,14 @@ export class CorpusWriter {
 	async stageFiles(...paths: string[]): Promise<void> {
 		for (const path of paths) await memoryGit(this.#root, ["add", path]);
 	}
-	async commit(message: string, trailer?: string): Promise<string | undefined> {
+	async commit(
+		message: string,
+		trailer?: string,
+		options?: { readonly allowEmpty?: boolean },
+	): Promise<string | undefined> {
 		const msg = trailer ? `${message}\n\n${trailer}` : message;
 		try {
-			await memoryGit(this.#root, ["commit", "-m", msg]);
+			await memoryGit(this.#root, ["commit", ...(options?.allowEmpty ? ["--allow-empty"] : []), "-m", msg]);
 			return (await memoryGit(this.#root, ["rev-parse", "HEAD"])).trim();
 		} catch (error) {
 			if (error instanceof Error && error.message.includes("nothing to commit")) return undefined;
@@ -90,6 +94,17 @@ export function memoryGit(
 	timeoutMs: number = MEMORY_GIT_TIMEOUT_MS,
 ): Promise<string> {
 	return memoryGitUnserialized(root, args, timeoutMs);
+}
+
+/**
+ * `memoryGit` without its final trim, for output whose edge whitespace is data.
+ *
+ * A capture whose reply is empty ends in `- reply: `, and one whose reply ends in a
+ * space carries it as content; trimming either reads a valid committed entry as a
+ * different one, so blob content must be compared exactly as git holds it.
+ */
+export function memoryGitVerbatim(root: string, args: readonly string[]): Promise<string> {
+	return memoryGitUnserialized(root, args, MEMORY_GIT_TIMEOUT_MS, false);
 }
 
 export class MemoryGitLockedError extends Error {
@@ -155,7 +170,12 @@ process.on("exit", () => {
 	for (const group of liveMemoryGitGroups) killGroup(group);
 });
 
-async function memoryGitUnserialized(root: string, args: readonly string[], timeoutMs: number): Promise<string> {
+async function memoryGitUnserialized(
+	root: string,
+	args: readonly string[],
+	timeoutMs: number,
+	trimOutput: boolean = true,
+): Promise<string> {
 	const deadline = performance.now() + timeoutMs;
 	const scratch = await mkdtemp(join(tmpdir(), "gajaeway-memory-git-"));
 	let group: number | undefined;
@@ -223,7 +243,7 @@ async function memoryGitUnserialized(root: string, args: readonly string[], time
 			readIfPresent(stdoutPath).then((text) => text ?? ""),
 			readIfPresent(stderrPath).then((text) => text ?? ""),
 		]);
-		if (code === 0) return stdout.trim();
+		if (code === 0) return trimOutput ? stdout.trim() : stdout;
 		const lockPath = join(root, ".git", "index.lock");
 		if (stderr.includes("Unable to create") && stderr.includes(".git/index.lock") && stderr.includes("File exists")) {
 			let ageMs: number | undefined;
@@ -719,24 +739,63 @@ function capturedText(text: string): string {
 	return `${points.slice(0, CAPTURE_TEXT_MAX_CHARS).join("")} [cut: ${points.length - CAPTURE_TEXT_MAX_CHARS} more characters]`;
 }
 
+export interface CaptureEntryFields {
+	readonly origin: string;
+	readonly intentId?: string;
+	readonly user: string;
+	readonly reply: string;
+}
+
+/**
+ * The exact one-line field values serialized into a daily capture entry. Shared
+ * with closure so recovery compares against the canonical format rather than a
+ * substring or a second copy of the normalization rules.
+ */
+export function captureEntryFields(
+	originRefJson: string,
+	userText: string,
+	replyText: string,
+	intentId?: string,
+): CaptureEntryFields {
+	// Each field must stay on one physical line: a captured newline would let reply text
+	// containing "## " forge an entry delimiter and escape its own list item.
+	const oneLine = (text: string) => text.replaceAll("\u0000", "").replaceAll(/\r\n|\r|\n/g, "\\n");
+	return {
+		origin: oneLine(originRefJson.slice(0, 500)),
+		...(intentId ? { intentId } : {}),
+		user: oneLine(capturedText(userText)),
+		reply: oneLine(capturedText(replyText)),
+	};
+}
+
+/**
+ * The timestamp a capture is filed under. Admission records it on the intent row,
+ * and recovery reuses that value so a capture written or restored after midnight
+ * still lands in the daily file and heading of the event it captured.
+ */
+function captureTimestamp(capturedAt?: string | Date): string {
+	const parsed = capturedAt === undefined ? new Date() : capturedAt instanceof Date ? capturedAt : new Date(capturedAt);
+	return Number.isFinite(parsed.getTime()) ? parsed.toISOString() : new Date().toISOString();
+}
+
 export async function appendDaily(
 	root: string,
 	originRefJson: string,
 	userText: string,
 	replyText: string,
 	intentId?: string,
+	capturedAt?: string | Date,
 ): Promise<string> {
-	const date = new Date().toISOString().slice(0, 10);
+	const timestamp = captureTimestamp(capturedAt);
+	const date = timestamp.slice(0, 10);
 	// Resolved, never hardcoded: a deployment that re-roots the capture axis in
 	// axes.json would otherwise append into a directory nothing creates, and every
 	// turn would lose its capture to ENOENT.
 	const registry = await loadRegistry(root);
 	const path = join(root, await captureRoot(root, registry), `${date}.md`);
-	// Each field must stay on one physical line: a captured newline would let reply text
-	// containing "## " forge an entry delimiter and escape its own list item.
-	const oneLine = (text: string) => text.replaceAll("\u0000", "").replaceAll(/\r\n|\r|\n/g, "\\n");
-	const intentMarker = intentId ? `- intent-id: ${intentId}\n` : "";
-	const entry = `\n## ${new Date().toISOString()}\n\n- origin: ${oneLine(originRefJson.slice(0, 500))}\n${intentMarker}- user: ${oneLine(capturedText(userText))}\n- reply: ${oneLine(capturedText(replyText))}\n`;
+	const fields = captureEntryFields(originRefJson, userText, replyText, intentId);
+	const intentMarker = fields.intentId ? `- intent-id: ${fields.intentId}\n` : "";
+	const entry = `\n## ${timestamp}\n\n- origin: ${fields.origin}\n${intentMarker}- user: ${fields.user}\n- reply: ${fields.reply}\n`;
 	await appendFile(path, entry, { encoding: "utf8" });
 	await regenerateMap(root, registry);
 	return relative(root, path).replaceAll("\\", "/");
