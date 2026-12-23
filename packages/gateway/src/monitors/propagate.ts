@@ -2344,38 +2344,43 @@ export class MonitorPropagator {
 										// A proven failure or an ended attempt permits a fresh prompt.
 										eventIdsToForget.push(row.event_id);
 									} else if (state === "unknown" || typeof state === "undefined") {
-										// Unknown status: hold the pointer unless a durable no-send failure is
-										// scoped to this exact operation. A session-wide roll reason (restored
-										// or otherwise) cannot prove this operation was never sent (#742/#827).
-										if (
-											isDurableNoSendFailureForOperation(
-												this.#database.monitors.failure(row.event_id),
-												prior.sessionId,
-												prior.opRef,
-											)
-										)
+										// Unknown status: hold pointer for operator judgement (#742).
+										// Exception: pre-send explicit failure rolls invalidate old session context and allow fresh authoring.
+										// A restored roll reason starts as undefined and cannot authorize forgetting.
+										const lastRoll = this.#safetyState(sessionOriginKey).lastRoll;
+										if (isExplicitFailureRoll(lastRoll)) {
+											// Explicit failure roll: old context is invalid, forget the pointer
 											eventIdsToForget.push(row.event_id);
-										else throw new AuthoringResultUnavailableError("output_pending");
+										} else {
+											// Size roll or other reasons: hold pointer
+											throw new AuthoringResultUnavailableError("output_pending");
+										}
 									} else {
 										// Other inconclusive status: hold pointer
 										throw new AuthoringResultUnavailableError("output_pending");
 									}
 								} catch (error) {
-									// Accepted/in-flight, terminal-but-unaccounted, and unknown statuses
-									// never prove the old operation was never sent; their explicit
-									// hold propagates unchanged. Only an unreadable status read may be
-									// replaced by exact durable no-send evidence scoped to this operation;
-									// a session-wide roll reason is not proof (#742/#827/#918).
-									if (error instanceof AuthoringResultUnavailableError) throw error;
-									if (
-										isDurableNoSendFailureForOperation(
-											this.#database.monitors.failure(row.event_id),
-											prior.sessionId,
-											prior.opRef,
-										)
-									)
+									// A terminal-but-unaccounted report is never overridden by a failure
+									// roll: a missing/unknown receipt, or a terminal turn that did not
+									// complete, says nothing about whether the turn was sent or produced
+									// an authoring result, so the saved identity must survive the roll
+									// (#827). Exact durable no-send evidence was already checked before
+									// the status read. A completed turn whose cross-session result is
+									// unreadable still keeps origin/dev's failure-roll fresh-authoring path.
+									if (error instanceof AuthoringResultUnavailableError && heldUnresolvedStatus) throw error;
+									// Unreadable status in old session after an in-process explicit failure roll:
+									// forget the pointer (#742/#738). A restored roll reason cannot authorize it.
+									const lastRoll = this.#safetyState(sessionOriginKey).lastRoll;
+									if (isExplicitFailureRoll(lastRoll)) {
+										// Explicit failure roll: forget the old pointer
 										eventIdsToForget.push(row.event_id);
-									else throw new AuthoringResultUnavailableError("output_pending");
+									} else {
+										// Other errors (size roll, unknown reason): hold the pointer
+										if (!(error instanceof AuthoringResultUnavailableError)) {
+											throw new AuthoringResultUnavailableError("output_pending");
+										}
+										throw error;
+									}
 								}
 							}
 						}
@@ -4743,6 +4748,16 @@ function terminalRebindCause(error: unknown): string | undefined {
 	if (status.status !== "failed" && status.status !== "terminal_ok") return undefined;
 	for (const code of [status.error?.code, status.outcome?.code]) if (isRebindableCode(code)) return code;
 	return undefined;
+}
+
+/** Explicit pre-send failure rolls invalidate the old session's saved op context (#742). */
+function isExplicitFailureRoll(reason: SessionRollReason | undefined): boolean {
+	return (
+		reason === "session_submission_wedged" ||
+		reason === "session_busy_stalled" ||
+		reason === "session_prior_run_busy_stalled" ||
+		reason === "session_host_unavailable"
+	);
 }
 
 /** Only positive evidence that the prompt was not sent can justify rolling a session. */
