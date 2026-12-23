@@ -144,9 +144,14 @@ function tidy(text: string): string {
  * conversation. Tokens inside code are text. A handoff with an empty target is
  * still returned, so the server can say why nothing was handed off.
  */
-export function extractRoutingBlocks(text: string): RoutedReply {
+interface ParsedRoutingReply {
+	readonly parts: Array<{ local: string } | { post: string }>;
+	readonly handoffs: readonly HandoffReply[];
+}
+
+function parseRoutingReply(text: string): ParsedRoutingReply | undefined {
 	const tokens = routeTokens(text);
-	if (tokens.length === 0) return { text, handoffs: [] };
+	if (tokens.length === 0) return undefined;
 	const breaks = [...text.matchAll(PART_BREAK)].map((match) => match.index);
 	const notes = new Map<string, string[]>();
 	const parts: Array<{ local: string } | { post: string }> = [];
@@ -195,12 +200,55 @@ export function extractRoutingBlocks(text: string): RoutedReply {
 	}
 	keep(text.slice(cursor));
 	return {
-		text: parts
+		parts,
+		handoffs: [...notes].map(([target, parts]) => ({ target, note: parts.join("\n\n") })),
+	};
+}
+
+export function extractRoutingBlocks(text: string): RoutedReply {
+	const parsed = parseRoutingReply(text);
+	if (!parsed) return { text, handoffs: [] };
+	return {
+		text: parsed.parts
 			.map((part) => ("local" in part ? tidy(part.local) : part.post))
 			.filter((part) => part.length > 0)
 			.join("\n[BREAK]\n"),
-		handoffs: [...notes].map(([target, parts]) => ({ target, note: parts.join("\n\n") })),
+		handoffs: parsed.handoffs,
 	};
+}
+
+/** Local prose and routed payloads separately, for guards that must not read routed text as local prose. */
+export function extractRoutingSegments(text: string): {
+	readonly local: string;
+	readonly posts: readonly string[];
+	readonly handoffs: readonly HandoffReply[];
+} {
+	const parsed = parseRoutingReply(text);
+	if (!parsed)
+		return {
+			local: text,
+			posts: [],
+			handoffs: [],
+		};
+	return {
+		local: parsed.parts
+			.map((part) => ("local" in part ? tidy(part.local) : ""))
+			.filter((part) => part.length > 0)
+			.join("\n\n"),
+		posts: parsed.parts.flatMap((part) => ("post" in part ? [part.post] : [])),
+		handoffs: parsed.handoffs,
+	};
+}
+
+/** Replaces only the local prose, keeping every routed post and handoff payload intact. */
+export function replaceLocalReplyText(text: string, replacement: string): string {
+	const parsed = parseRoutingReply(text);
+	if (!parsed) return replacement;
+	const posts = parsed.parts.flatMap((part) => ("post" in part ? [part.post] : []));
+	const handoffs = parsed.handoffs.map(({ target, note }) =>
+		note ? `[HANDOFF:${target}] ${note} [HANDOFFDONE]` : `[HANDOFF:${target}] [HANDOFFDONE]`,
+	);
+	return [replacement, ...posts, ...handoffs].join("\n\n");
 }
 
 export interface WakeLine {
