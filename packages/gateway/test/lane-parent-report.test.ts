@@ -1647,6 +1647,57 @@ test("a language-blocked handoff rejects Korean prose bound for an English desti
 	expect(f.port.sends.some((send) => send.text.includes("[Handoff note from the source session]"))).toBe(false);
 });
 
+test("a language-blocked handoff on a lane-report turn renders in the source conversation locale", async () => {
+	const origin: OriginRef = {
+		platform: "discord",
+		kind: "channel",
+		conversationId: "ko-lane-report-handoff-source",
+	};
+	const target: OriginRef = {
+		platform: "discord",
+		kind: "channel",
+		conversationId: "en-lane-report-handoff-target",
+	};
+	const f = await fixture({
+		ownerTarget: origin,
+		channels: {
+			"ko-lane-report-handoff-source": { engagement: "open" as const, audience: "all" as const },
+			"en-lane-report-handoff-target": { engagement: "open" as const, audience: "all" as const },
+		},
+		handoffTargets: { "en-room": target },
+	});
+	const persona = await startPersonaTurn(f, origin, "ko-lane-report-handoff-human", "한국어로 작업을 부탁해요.");
+	await silencePersona(f, persona.opRef);
+	const lane = await startLane(f, "report-locale-worker", persona.sessionId);
+	await settleLane(f, lane.result.opRef, "English monitor report body.");
+	const reportSend = (
+		await eventually(
+			() => f.port.sends,
+			(sends) =>
+				sends.some(
+					(send) =>
+						send.text.includes("[Internal report from another Gajae session") &&
+						send.text.includes("English monitor report body."),
+				),
+			"lane-report wake send",
+		)
+	).find((send) => send.text.includes("English monitor report body."));
+	if (!reportSend) throw new Error("lane-report wake send missing");
+	f.port.complete(reportSend.opRef, "넘기겠습니다.\n\n[HANDOFF:en-room] 요약을 한국어로 전달했습니다. [HANDOFFDONE]");
+	await eventually(
+		() => chatMessages(f),
+		(messages) =>
+			messages.some(
+				(message) =>
+					message.payload.origin.conversationId === "ko-lane-report-handoff-source" &&
+					message.payload.text.includes("핸드오프 메모가 대상 대화의 언어와 일치하지 않습니다") &&
+					message.payload.text.includes("핸드오프 실패"),
+			),
+		"Korean source-locale withheld handoff notice",
+	);
+	expect(f.port.sends.some((send) => send.text.includes("[Handoff note from the source session]"))).toBe(false);
+});
+
 test("active lane-report steer carries the latest human language, not the turn-start snapshot", async () => {
 	const origin: OriginRef = {
 		platform: "discord",
