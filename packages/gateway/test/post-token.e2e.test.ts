@@ -61,6 +61,7 @@ function gatewayConfig(): GatewayConfig {
 		socketPath: join(directory, "gateway.sock"),
 		dbPath: join(directory, "gateway.db"),
 		logVerbosity: "info",
+		locale: "ko",
 		channels,
 	};
 }
@@ -118,6 +119,7 @@ async function eventually(predicate: () => boolean, message: string, attempts = 
 }
 
 async function startTurn(port: ScriptedSessionPort, client: Awaited<ReturnType<typeof startGateway>>, id: string) {
+	// Korean trigger makes this a Korean conversation: scripted terminal answers must be Korean or the language guard holds them.
 	sendChannelMessage(client, id, "끝나면 업무보고에 올려");
 	await eventually(() => port.sends.length >= 1, "turn was not sent");
 	return port.sends.at(-1)!;
@@ -337,10 +339,10 @@ test("[REPLY:] in a [POST:] part is ignored: the post carries no reply target", 
 	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
 	const client = await startGateway(port);
 	const send = await startTurn(port, client, "r1");
-	port.complete(send.opRef, `[POST:${REPORT}] [REPLY:msg-9] 완료`);
+	port.complete(send.opRef, `[POST:${REPORT}] [REPLY:msg-9] 완료되었습니다`);
 	await eventually(() => messages(client).length === 1, "post was not delivered");
 	const [post] = messages(client);
-	expect(post.payload).toMatchObject({ text: "완료", origin: { conversationId: "report-room" } });
+	expect(post.payload).toMatchObject({ text: "완료되었습니다", origin: { conversationId: "report-room" } });
 	expect(post.payload.replyToMessageId).toBeUndefined();
 });
 
@@ -348,7 +350,7 @@ test("a silent terminal still sends a held post exactly once", async () => {
 	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
 	const client = await startGateway(port);
 	const send = await startTurn(port, client, "s2");
-	port.emitAssistant(send.sessionId, `[POST:${REPORT}] Report`, "post-mid", send.opRef);
+	port.emitAssistant(send.sessionId, `[POST:${REPORT}] 보고`, "post-mid", send.opRef);
 	port.emitAssistant(send.sessionId, "[SILENT]", "silent-final", send.opRef);
 	port.complete(send.opRef, "[SILENT]");
 	await eventually(() => database!.inbox.nonterminalTurns(HERE).length === 0, "turn never settled");
@@ -381,17 +383,17 @@ test("suppressed mid-work narration still applies its reaction and holds its POS
 	const send = await startTurn(port, client, "p1");
 	port.emitTool(send.sessionId, { toolName: "read" });
 	port.emitToolEnd(send.sessionId, "read");
-	port.emitAssistant(send.sessionId, "Now edit write.ts. [POST:report-room] look at this", "post-mid", send.opRef);
-	port.emitAssistant(send.sessionId, "[REACT:eyes] Now edit write.ts.  \n", "reaction-mid", send.opRef);
+	port.emitAssistant(send.sessionId, "write.ts를 수정합니다. [POST:report-room] 이거 보세요", "post-mid", send.opRef);
+	port.emitAssistant(send.sessionId, "[REACT:eyes] write.ts를 수정합니다.  \n", "reaction-mid", send.opRef);
 	await Bun.sleep(100);
 	// The reaction is not narration; no narration text and no post leave before the end.
 	expect(database!.outbox.rows().map((row) => Boolean(JSON.parse(row.payload_json).reaction))).toEqual([true]);
-	port.complete(send.opRef, "Finished editing.");
+	port.complete(send.opRef, "편집을 마쳤습니다.");
 	await eventually(() => database!.inbox.nonterminalTurns(HERE).length === 0, "turn never settled");
-	expect(rows(REPORT).map((row) => JSON.parse(row.payload_json).text)).toEqual(["look at this"]);
+	expect(rows(REPORT).map((row) => JSON.parse(row.payload_json).text)).toEqual(["이거 보세요"]);
 	const localPayloads = rows(HERE).map((row) => JSON.parse(row.payload_json));
 	expect(localPayloads.filter((payload) => !payload.reaction).map((payload) => payload.text)).toEqual([
-		"Finished editing.",
+		"편집을 마쳤습니다.",
 	]);
 	expect(localPayloads.filter((payload) => payload.reaction)).toHaveLength(1);
 	expect(localPayloads.find((payload) => payload.reaction)?.reaction).toMatchObject({
@@ -456,12 +458,12 @@ test("a refused mid-work POST body is delivered at the terminal", async () => {
 	await Bun.sleep(100);
 	expect(messages(client)).toHaveLength(0);
 	expect(rows(HERE)).toHaveLength(0);
-	port.complete(send.opRef, "A different terminal answer.");
+	port.complete(send.opRef, "다른 최종 답변입니다.");
 	await eventually(() => database!.inbox.nonterminalTurns(HERE).length === 0, "turn never settled");
 	const localTexts = messages(client)
 		.filter((frame) => frame.payload.origin.conversationId === "chan-1" && !frame.payload.reaction)
 		.map((frame) => frame.payload.text);
-	expect(localTexts).toEqual(["A different terminal answer.", "거부된 중간 보고"]);
+	expect(localTexts).toEqual(["다른 최종 답변입니다.", "거부된 중간 보고"]);
 	expect(rows(HERE).some((row) => JSON.parse(row.payload_json).text === "거부된 중간 보고")).toBe(true);
 });
 
