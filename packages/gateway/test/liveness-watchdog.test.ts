@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { closeSync, constants, openSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -239,6 +240,106 @@ test("the startup watchdog kills a pre-listener event-loop stall from off-thread
 		};
 		expect(marker.exitCause).toBe("boot_failure");
 		expect(marker.stopReason).toContain("gateway startup exceeded 200ms");
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("lag logging cannot block the watchdog worker when stderr backpressures", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-watchdog-stderr-block-"));
+	const fifoPath = join(directory, "stderr.fifo");
+	const markerPath = join(directory, "gateway.pending-exit.json");
+	let readFd: number | undefined;
+	let writeFd: number | undefined;
+	try {
+		const mkfifo = Bun.spawnSync(["mkfifo", fifoPath]);
+		expect(mkfifo.exitCode).toBe(0);
+		readFd = openSync(fifoPath, constants.O_RDONLY | constants.O_NONBLOCK);
+		writeFd = openSync(fifoPath, constants.O_WRONLY);
+		const script = `
+			const { writeSync } = await import("node:fs");
+			const { installLivenessWatchdog } = await import(${JSON.stringify(watchdogModule)});
+			const { withMainThreadOperation } = await import(${JSON.stringify(activityModule)});
+			installLivenessWatchdog({
+				stallMs: 400,
+				beatMs: 50,
+				lagLogMs: 100,
+				lagLogIntervalMs: 1000,
+				exitMarkerPath: ${JSON.stringify(markerPath)},
+			});
+			setTimeout(() => {
+				withMainThreadOperation("test.blocked_stderr", () => {
+					writeSync(2, Buffer.alloc(512 * 1024, 65));
+				});
+			}, 50);
+		`;
+		const startedAt = Date.now();
+		const child = Bun.spawn([process.execPath, "--eval", script], { stdout: "pipe", stderr: writeFd });
+		const deadline = setTimeout(() => child.kill("SIGKILL"), 5_000);
+		const [, stdout] = await Promise.all([child.exited, new Response(child.stdout).text()]);
+		clearTimeout(deadline);
+		expect(child.signalCode).toBe("SIGKILL");
+		expect(Date.now() - startedAt).toBeLessThan(3_000);
+		expect(stdout).not.toContain("survived");
+		const marker = JSON.parse(await readFile(markerPath, "utf8")) as {
+			pid: number;
+			exitCause: string;
+			stopReason: string;
+		};
+		expect(marker.exitCause).toBe("event_loop_stalled");
+		expect(marker.stopReason).toContain("test.blocked_stderr");
+	} finally {
+		if (readFd !== undefined) closeSync(readFd);
+		if (writeFd !== undefined) closeSync(writeFd);
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("the startup watchdog reports a tracked boot operation when stalled past the deadline", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-startup-watchdog-operation-"));
+	const markerPath = join(directory, "gateway.pending-exit.json");
+	try {
+		const startedAt = Date.now();
+		const script = `
+			const { installStartupWatchdog } = await import(${JSON.stringify(watchdogModule)});
+			const { withMainThreadOperation } = await import(${JSON.stringify(activityModule)});
+			installStartupWatchdog({
+				deadlineMs: 200,
+				onTimeout: () => {
+					console.log("timed_out");
+					process.exit(99);
+				},
+				exitMarkerPath: ${JSON.stringify(markerPath)},
+			});
+			withMainThreadOperation("sqlite.migrate", () => {
+				Bun.spawnSync(["sleep", "5.4321"]);
+			});
+			console.log("survived");
+		`;
+		const child = Bun.spawn([process.execPath, "--eval", script], { stdout: "pipe", stderr: "pipe" });
+		const deadline = setTimeout(() => child.kill("SIGKILL"), 15_000);
+		const [, stdout, stderr] = await Promise.all([
+			child.exited,
+			new Response(child.stdout).text(),
+			new Response(child.stderr).text(),
+		]);
+		clearTimeout(deadline);
+		Bun.spawnSync(["pkill", "-f", "sleep 5.4321"]);
+		expect(child.signalCode).toBe("SIGKILL");
+		expect(stdout).not.toContain("survived");
+		expect(stderr).toContain("gateway_exit cause=boot_failure code=1 detail=gateway startup exceeded 200ms");
+		expect(stderr).toContain("last_operation=sqlite.migrate");
+		expect(stderr).toMatch(/operation_ms=\d+/);
+		expect(Date.now() - startedAt).toBeLessThan(5_000);
+		const marker = JSON.parse(await readFile(markerPath, "utf8")) as {
+			pid: number;
+			exitCause: string;
+			stopReason: string;
+		};
+		expect(marker.exitCause).toBe("boot_failure");
+		expect(marker.stopReason).toContain("gateway startup exceeded 200ms");
+		expect(marker.stopReason).toContain("last_operation=sqlite.migrate");
+		expect(marker.stopReason).toMatch(/operation_ms=\d+/);
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}
