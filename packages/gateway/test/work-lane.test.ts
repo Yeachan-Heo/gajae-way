@@ -6411,8 +6411,8 @@ test("#1037 resumed execution after a failed lifecycle end invalidates execution
 		},
 	});
 	await until(() => f.db.work.workAttemptGet(result.opRef)?.turnEndObservedAt !== undefined);
-	const tail = f.port.tailsOf(result.sessionId).find((candidate) => candidate.opRef === result.opRef);
-	if (!tail) throw new Error("missing observer tail");
+	await until(() => f.port.tailsOf(result.sessionId).some((candidate) => candidate.opRef === result.opRef));
+	const tail = f.port.tailsOf(result.sessionId).find((candidate) => candidate.opRef === result.opRef)!;
 	// The session starts executing again after the failed lifecycle end.
 	tail.emit({ kind: "agent_start", rawKind: "agent_start", payload: {}, steerEcho: false, idle: false });
 	for (let i = 0; i < 10; i++) {
