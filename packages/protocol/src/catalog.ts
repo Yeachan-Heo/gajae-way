@@ -2036,7 +2036,7 @@ export interface VerbCatalogV01 {
 		result: MonitorEventOperatorResult;
 	};
 	"monitor.resolve": {
-		params: { readonly eventId: string; readonly evidence: string; readonly operatorToken: string };
+		params: { readonly eventId: string; readonly evidence: string; readonly operatorToken?: string };
 		result: MonitorEventOperatorResult;
 	};
 	"monitor.remove": { params: { readonly monitorId: string }; result: { readonly removed: true } };
