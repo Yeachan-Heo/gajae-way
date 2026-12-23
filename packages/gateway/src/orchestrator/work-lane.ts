@@ -63,8 +63,6 @@ import {
 	monitorRepoFollowupTokens,
 	normalizeRepositoryIdentity,
 	repositoryIdentitiesMatch,
-	repositoryIdentityIsHosted,
-	repositoryPathMatchesIdentity,
 	repositoryTokenMatchesIdentity,
 } from "../repository-identity";
 import { BrokerAuthorityError, type Store } from "../store";
@@ -1219,16 +1217,10 @@ export class WorkLaneManager {
 		const configuredOwner = this.#options.ownerTarget?.();
 		const configuredOwnerKey = configuredOwner ? originKey(configuredOwner) : undefined;
 		if (caller === ownerKey || caller === configuredOwnerKey) return caller;
-		if (this.#monitorCanOperateLane(caller, name, job, runtime, configuredOwnerKey)) return caller;
+		if (this.#monitorCanOperateLane(caller, job)) return caller;
 		throw new ProtocolError("unauthorized", "work.dispose requires the owning conversation or operator");
 	}
-	#monitorCanOperateLane(
-		caller: string,
-		name: string,
-		job: LaneJobRecord | undefined,
-		runtime: WorkAttemptRuntime | undefined,
-		configuredOwnerKey: string | undefined,
-	): boolean {
+	#monitorCanOperateLane(caller: string, job: LaneJobRecord | undefined): boolean {
 		let monitorOrigin: OriginRef;
 		try {
 			monitorOrigin = parseOriginKey(caller);
@@ -1238,8 +1230,6 @@ export class WorkLaneManager {
 		if (monitorOrigin.platform !== "monitor" || !monitorOrigin.parentId) return false;
 		const monitor = this.#db.monitors.row(monitorOrigin.parentId);
 		if (!monitor) return false;
-		const owner = runtime ? runtimeAuthorizationOwner(runtime) : null;
-		const ownerKey = owner?.kind === "persona" ? owner.originKey : owner?.rootOriginKey;
 		const scope = monitorRepoScope(monitor.name, monitor.event_types_json, monitor.canonical_repository);
 		// The caller's event-type session must itself carry a repo-followup token
 		// that agrees with the validated monitor scope; a contradictory sibling
@@ -1249,30 +1239,13 @@ export class WorkLaneManager {
 			if (callerTokens.length !== 1 || !repositoryTokenMatchesIdentity(callerTokens[0]!, scope.identity)) return false;
 		}
 		const repository = job?.lane.repository?.trim();
-		// A shared publication target is delivery scope, not repo ownership. A lane
-		// that persists a repository must prove a full canonical repository identity
-		// before any name or path prefix can authorize it; a legacy monitor without
-		// one cannot act on it.
-		if (repository) {
-			if (!scope?.identity) return false;
-			const identity = normalizeRepositoryIdentity(repository);
-			return identity !== undefined && repositoryIdentitiesMatch(identity, scope.identity);
-		}
-		// No persisted repository: the monitor must carry an operator-derived,
-		// validated canonical repository identity whose lane name or local path
-		// scope relates to this lane. An unscoped token or legacy NULL-scoped
-		// monitor cannot dispose repository-less lanes.
-		if (scope?.identity === undefined) return false;
-		// A hosted remote identity includes a forge host that a local cwd path
-		// cannot prove; only local or hostless owner/repo scopes may relate to a
-		// repository-less lane by its persisted path or name.
-		if (repositoryIdentityIsHosted(scope.identity)) return false;
-		if (!lanePathOrNameMatchesMonitorScope(name, job, scope)) return false;
-		// Ownership provenance is required, not inferred from the monitor's shared
-		// publication target. Missing/unknown owner history (for example a
-		// recovered pre-v21 historical attempt with a null owner) is denied.
-		if (configuredOwnerKey === undefined || ownerKey === undefined) return false;
-		return ownerKey === configuredOwnerKey;
+		// A shared publication target is delivery scope, not repo ownership, and a
+		// cwd path or lane name cannot prove repository identity: a repository-less
+		// lane has no durable identity to compare, so a repo-followup monitor can
+		// never dispose it. Only an owning conversation or local operator can.
+		if (!repository || !scope?.identity) return false;
+		const identity = normalizeRepositoryIdentity(repository);
+		return identity !== undefined && repositoryIdentitiesMatch(identity, scope.identity);
 	}
 	#successorProvenance(name: string): WorkAttemptRuntime["successorOf"] {
 		return this.#db.work.workAttemptLinkedByLane(laneJobIdentity(name).laneKey, "successorOf")?.successorOf;
@@ -6435,37 +6408,6 @@ export function monitorHasRepositoryDisposalAuthority(monitor: {
 	);
 }
 
-/**
- * Local-path fallback for lanes that persist no repository, after persisted
- * path evidence has been checked. Names are matched case-insensitively. A
- * validated canonical identity (preferred when present) or full owner/repo
- * token matches the path's final components case-sensitively; an unscoped
- * basename token matches a filesystem path segment case-sensitively.
- */
-function lanePathOrNameMatchesMonitorScope(
-	name: string,
-	job: LaneJobRecord | undefined,
-	scope: MonitorRepoScope,
-): boolean {
-	const tokenIdentity = scope.identity ?? normalizeRepositoryIdentity(scope.token);
-	const persistedPaths = [job?.lane.repositoryPath, job?.lane.worktreePath].filter(
-		(candidate): candidate is string => typeof candidate === "string" && candidate.length > 0,
-	);
-	// Persisted path evidence contradicts a name-only match: never let a lane-name
-	// prefix override a repositoryPath/worktreePath that fails the monitor scope.
-	if (persistedPaths.length > 0) {
-		return persistedPaths.some((candidate) => {
-			if (tokenIdentity !== undefined) return repositoryPathMatchesIdentity(candidate, tokenIdentity);
-			return candidate
-				.split(/[\\/]+/)
-				.filter(Boolean)
-				.includes(scope.token);
-		});
-	}
-	const lowerName = name.toLowerCase();
-	const lowerToken = scope.token.toLowerCase();
-	return lowerName === lowerToken || lowerName.startsWith(`${lowerToken}-`) || lowerName.startsWith(`${lowerToken}.`);
-}
 function isMonitorOriginKey(value: string): boolean {
 	try {
 		return parseOriginKey(value).platform === "monitor";

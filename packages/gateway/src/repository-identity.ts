@@ -19,8 +19,10 @@ import { fileURLToPath } from "node:url";
  *   `owner/repo` tokens remain hostless (`:remote:/acme/clawhip`) and compare
  *   host-agnostically against a hosted identity with the same path.
  * - Local paths, including `file://` URLs and `~` expansion, carry the
- *   `:local:` kind prefix, preserve case and the literal final path component
- *   (including any `.git` suffix), and can never equal a remote identity.
+ *   `:local:` kind prefix, resolve `.` and `..` segments lexically while
+ *   rejecting paths that escape the filesystem root, preserve case and the
+ *   literal final path component (including any `.git` suffix), and can never
+ *   equal a remote identity.
  *   Separators are platform-aware: on POSIX only `/` separates local path
  *   segments and a backslash is a literal filename character; on win32 both
  *   `\` and `/` separate segments. A one-segment absolute local path such as
@@ -167,9 +169,28 @@ function normalizeRepositoryPath(
 	value: string,
 	options: { readonly preserveCase: boolean; readonly stripGitSuffix: boolean; readonly kind: "local" | "remote" },
 ): string | undefined {
-	const segments = value.split(options.kind === "local" ? localPathSeparatorPattern() : /[\\/]+/).filter(Boolean);
+	const rawSegments = value.split(options.kind === "local" ? localPathSeparatorPattern() : /[\\/]+/).filter(Boolean);
+	let segments: string[];
+	if (options.kind === "local") {
+		// Local paths resolve `.` and `..` lexically before comparison. Never
+		// collapse an escaping `..` above the filesystem root into a shorter path.
+		const rootDepth = process.platform === "win32" && /^[A-Za-z]:$/.test(rawSegments[0] ?? "") ? 1 : 0;
+		const resolved: string[] = [];
+		for (const segment of rawSegments) {
+			if (segment === ".") continue;
+			if (segment === "..") {
+				if (resolved.length <= rootDepth) return undefined;
+				resolved.pop();
+				continue;
+			}
+			resolved.push(segment);
+		}
+		segments = resolved;
+	} else {
+		if (rawSegments.some((segment) => segment === "." || segment === "..")) return undefined;
+		segments = rawSegments;
+	}
 	if (segments.length < (options.kind === "local" ? 1 : 2)) return undefined;
-	if (segments.some((segment) => segment === "." || segment === "..")) return undefined;
 	let repo = segments[segments.length - 1]!;
 	if (options.stripGitSuffix) {
 		repo = repo.replace(/\.git$/i, "");
@@ -201,12 +222,6 @@ function parseRepositoryIdentity(identity: string): ParsedRepositoryIdentity | u
 	return parseRepositoryIdentity(normalized);
 }
 
-/** Whether a canonical repository identity names an explicit remote host. */
-export function repositoryIdentityIsHosted(identity: string): boolean {
-	const parsed = parseRepositoryIdentity(identity);
-	return parsed?.kind === "remote" && parsed.host !== undefined;
-}
-
 /** Whether two canonical repository identities name the same repository. */
 export function repositoryIdentitiesMatch(left: string, right: string): boolean {
 	const leftIdentity = normalizeRepositoryIdentity(left);
@@ -226,27 +241,15 @@ export function repositoryIdentitiesMatch(left: string, right: string): boolean 
 
 /**
  * Whether a lane filesystem path matches a canonical repository identity.
- * Local identities compare the full normalized absolute path exactly so
- * distinct absolute checkouts never alias by suffix. A hosted remote identity
- * cannot be proven from a local filesystem path and never matches here; a
- * hostless `owner/repo` token remains root-independent and compares its
- * trailing repository path segments case-sensitively.
+ * Only local identities can be proven from a local filesystem path: compare
+ * the full normalized absolute path exactly so distinct checkouts never alias
+ * by suffix. Hosted and hostless remote identities cannot be proven from a
+ * filesystem path alone and never match here.
  */
 export function repositoryPathMatchesIdentity(path: string, identity: string): boolean {
 	const parsed = parseRepositoryIdentity(identity);
-	if (!parsed) return false;
-	if (parsed.kind === "local") return normalizeRepositoryIdentity(path) === `${LOCAL_IDENTITY_PREFIX}${parsed.path}`;
-	if (parsed.host !== undefined) return false;
-	const identitySegments = parsed.path.split("/");
-	if (identitySegments.length < 2) return false;
-	const segments = path.split(/[\\/]+/).filter(Boolean);
-	if (segments.length < identitySegments.length) return false;
-	const tail = segments.slice(-identitySegments.length);
-	if (tail.some((segment) => segment === "." || segment === "..")) return false;
-	const repo = tail[tail.length - 1]!.replace(/\.git$/i, "");
-	if (!repo) return false;
-	const candidate = [...tail.slice(0, -1), repo].join("/");
-	return candidate === parsed.path;
+	if (!parsed || parsed.kind !== "local") return false;
+	return normalizeRepositoryIdentity(path) === `${LOCAL_IDENTITY_PREFIX}${parsed.path}`;
 }
 
 /**

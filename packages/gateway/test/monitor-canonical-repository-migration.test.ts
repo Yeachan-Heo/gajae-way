@@ -152,7 +152,7 @@ test("repository identity includes forge hosts, expands home and decodes file UR
 	expect(repositoryPathMatchesIdentity("/srv/Acme Group/repo.git", encodedFile!)).toBe(true);
 });
 
-test("local repository identity paths compare in full while hostless remote tokens suffix-match", () => {
+test("local repository identity paths compare in full while remote tokens never suffix-match local paths", () => {
 	const identity = normalizeRepositoryIdentity("/srv/repos/acme/repo")!;
 	expect(identity).toBe(":local:srv/repos/acme/repo");
 	expect(repositoryPathMatchesIdentity("/srv/repos/acme/repo", identity)).toBe(true);
@@ -164,7 +164,28 @@ test("local repository identity paths compare in full while hostless remote toke
 		repositoryPathMatchesIdentity("/srv/acme/clawhip", normalizeRepositoryIdentity("https://github.com/acme/clawhip")!),
 	).toBe(false);
 	const hostlessRemote = normalizeRepositoryIdentity("acme/repo")!;
-	expect(repositoryPathMatchesIdentity("/tmp/srv/repos/acme/repo", hostlessRemote)).toBe(true);
+	expect(repositoryPathMatchesIdentity("/tmp/srv/repos/acme/repo", hostlessRemote)).toBe(false);
+	expect(repositoryPathMatchesIdentity("/srv/acme/repo", hostlessRemote)).toBe(false);
+});
+
+test.skipIf(process.platform === "win32")("local repository identities resolve dot segments lexically", () => {
+	expect(normalizeRepositoryIdentity("/srv/repos/Acme/extra/../Clawhip")).toBe(":local:srv/repos/Acme/Clawhip");
+	expect(normalizeRepositoryIdentity("/srv/repos/Acme/./Clawhip")).toBe(":local:srv/repos/Acme/Clawhip");
+	expect(normalizeRepositoryIdentity("/srv/repos/Acme/extra/../Clawhip")).toBe(
+		normalizeRepositoryIdentity("/srv/repos/Acme/Clawhip"),
+	);
+	expect(repositoryIdentitiesMatch("/srv/repos/Acme/extra/../Clawhip", "/srv/repos/Acme/Clawhip")).toBe(true);
+	expect(
+		repositoryPathMatchesIdentity(
+			"/srv/repos/Acme/extra/../Clawhip",
+			normalizeRepositoryIdentity("/srv/repos/Acme/Clawhip")!,
+		),
+	).toBe(true);
+	expect(normalizeRepositoryIdentity("/srv/../Clawhip")).toBe(":local:Clawhip");
+	expect(normalizeRepositoryIdentity("/../Clawhip")).toBeUndefined();
+	expect(normalizeRepositoryIdentity("/srv/../..")).toBeUndefined();
+	expect(normalizeRepositoryIdentity("/srv/../../Clawhip")).toBeUndefined();
+	expect(normalizeRepositoryIdentity("/srv/repos/Acme/Clawhip/..")).toBe(":local:srv/repos/Acme");
 });
 
 test("raw SCP Remote: input stays distinct from internal typed identities", () => {
@@ -271,6 +292,7 @@ test("monitor creation accepts canonical repository URL, SCP remote and local pa
 				["scp", "git@github.com:Acme/Clawhip.git", ":remote:github.com/acme/clawhip"],
 				["host", "github.com:Acme/Clawhip", ":remote:github.com/acme/clawhip"],
 				["local", "/srv/repos/Acme/Clawhip", ":local:srv/repos/Acme/Clawhip"],
+				["local-dot-segments", "/srv/repos/Acme/extra/../Clawhip", ":local:srv/repos/Acme/Clawhip"],
 			] as const) {
 				const record = registry.add(
 					{

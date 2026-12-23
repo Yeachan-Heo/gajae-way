@@ -3062,8 +3062,13 @@ async function handleRequest(
 					"unauthorized",
 					"monitor.add with continuousCoverage is not available to adapter connections",
 				);
-			const canonicalAuthority = monitorOperatorAuthority(connection, options.database, runtime);
-			if (!canonicalAuthority && monitorRepoFollowupParams(params?.name, params?.eventTypes))
+			const operatorAuthority = monitorOperatorAuthority(connection, options.database, runtime);
+			// Repository binding is stricter than ordinary operator verbs: a hosted
+			// session principal (even the configured owner's session) can never bind
+			// canonicalRepository; only a direct local operator connection can.
+			const sessionPrincipal = connection.sessionPrincipal !== undefined || connection.sessionTokenDeclared === true;
+			const canonicalAuthority = operatorAuthority && !sessionPrincipal;
+			if (!operatorAuthority && monitorRepoFollowupParams(params?.name, params?.eventTypes))
 				throw new ProtocolError("unauthorized", "repo-followup monitor.add requires operator authority");
 			if (
 				!canonicalAuthority &&
@@ -3072,7 +3077,7 @@ async function handleRequest(
 				Object.hasOwn(params, "canonicalRepository") &&
 				params.canonicalRepository !== undefined
 			)
-				throw new ProtocolError("unauthorized", "monitor canonicalRepository requires operator authority");
+				throw new ProtocolError("unauthorized", "monitor canonicalRepository requires direct local operator authority");
 			try {
 				const monitor = runtime.registry.add(request.params as never, {
 					canonicalRepositoryAuthority: canonicalAuthority,

@@ -6587,9 +6587,17 @@ test("monitor.add and monitor.update require owner operator authority for hosted
 		expect(adapterUnscopedAdd).toMatchObject({ error: { code: "unauthorized" } });
 		const owner = await connectSession(sessionPrincipalToken(f.database, ownerKey, 0));
 		try {
-			const added = await request(owner, "monitor.add", spec);
-			expect(added?.error).toBeUndefined();
-			const monitorId = added?.result?.monitorId as string;
+			const ownerCanonicalAdd = await request(owner, "monitor.add", spec);
+			expect(ownerCanonicalAdd).toMatchObject({ error: { code: "unauthorized" } });
+			const ownerUnscopedAdd = await request(owner, "monitor.add", {
+				name: "repo-followup-unscoped-owner",
+				trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },
+				eventTypes: ["repo-followup.unscoped-owner.hourly"],
+			});
+			expect(ownerUnscopedAdd?.error).toBeUndefined();
+			const operatorAdded = await request(f.client, "monitor.add", spec);
+			expect(operatorAdded?.error).toBeUndefined();
+			const monitorId = operatorAdded?.result?.monitorId as string;
 			expect(typeof monitorId).toBe("string");
 			expect(f.database.monitors.row(monitorId)?.canonical_repository).toBe(":remote:/acme/clawhip");
 			const deniedTest = await request(other, "monitor.test", {

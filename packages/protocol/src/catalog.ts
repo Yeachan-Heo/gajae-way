@@ -804,10 +804,13 @@ export interface MonitorSpec {
 	 * Opaque typed canonical repository identity binding this repo-followup
 	 * monitor's disposal scope. Returned forms are `:remote:<host>/<path>` for a
 	 * hosted remote, `:remote:/<owner>/<repo>` for a hostless bare token, and
-	 * `:local:<path>` for an absolute local path (including `~` expansion and
-	 * decoded `file://` URLs). It is not a plain `owner/repo` string. Set only when
-	 * creating the monitor with operator authority; the scope is immutable for an
-	 * existing monitor ID, so bind or change it by creating a new monitor ID.
+	 * `:local:<path>` for an absolute local path (including `~` expansion,
+	 * decoded `file://` URLs, and lexically resolved `.`/`..` segments; escaping
+	 * dot segments are rejected). It is not a plain `owner/repo` string. Set only
+	 * when creating the monitor from a direct local operator connection (session
+	 * principals, including the configured owner's session, cannot bind it); the
+	 * scope is immutable for an existing monitor ID, so bind or change it by
+	 * creating a new monitor ID.
 	 */
 	readonly canonicalRepository?: string;
 	readonly enabled?: boolean;
@@ -1341,6 +1344,13 @@ export interface WorkDisposition {
 	readonly at: string;
 	readonly priorState: "awaiting_operator";
 }
+/**
+ * Dispose an unbound `awaiting_operator` obligation with an ended attempt.
+ * Only the owning conversation, a local operator, or an operator-authorized
+ * repo-followup monitor session whose canonical repository identity matches
+ * the lane's persisted repository prove authorization. A repository-less lane
+ * (no persisted `lane.repository`) cannot be disposed by a monitor session.
+ */
 export interface WorkDisposeParams {
 	readonly name: string;
 	readonly opRef: string;

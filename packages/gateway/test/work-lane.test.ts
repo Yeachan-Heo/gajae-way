@@ -2875,7 +2875,7 @@ test.skipIf(process.platform === "win32")(
 	async () => {
 		const backslashLane = await disposableFixture(false, {
 			name: "release",
-			repositoryPath: "/srv/acme\\repo",
+			repository: "/srv/acme\\repo",
 			owner: origin,
 			fixtureOptions: { ownerTarget: () => origin },
 		});
@@ -2894,7 +2894,7 @@ test.skipIf(process.platform === "win32")(
 
 		const slashLane = await disposableFixture(false, {
 			name: "release",
-			repositoryPath: "/srv/acme/sub/repo",
+			repository: "/srv/acme/sub/repo",
 			owner: origin,
 			fixtureOptions: { ownerTarget: () => origin },
 		});
@@ -2913,10 +2913,10 @@ test.skipIf(process.platform === "win32")(
 	},
 );
 
-test("dispose allows a one-segment absolute local repository path", async () => {
+test("dispose allows a repository-backed one-segment absolute local repository path", async () => {
 	const f = await disposableFixture(false, {
 		name: "release",
-		repositoryPath: "/repo",
+		repository: "/repo",
 		owner: origin,
 		fixtureOptions: { ownerTarget: () => origin },
 	});
@@ -2932,6 +2932,46 @@ test("dispose allows a one-segment absolute local repository path", async () => 
 	expect(result.disposition.actor).toBe(originKey(monitor.origin));
 	expect(f.job("release").state).toBe("disposed");
 });
+
+test.skipIf(process.platform === "win32")(
+	"local repository identities resolve dot segments for monitor and lane comparison",
+	async () => {
+		const laneAlias = await disposableFixture(false, {
+			name: "release",
+			repository: "/srv/repos/Acme/extra/../Clawhip",
+		});
+		const resolvedMonitor = createMonitorFixture(laneAlias, {
+			id: "monitor-clawhip-resolved",
+			name: "repo-followup-clawhip",
+			eventType: "repo-followup.clawhip.hourly",
+			channelId: "clawhip-channel",
+			canonicalRepository: "/srv/repos/Acme/Clawhip",
+		});
+		laneAlias.port.setHostExited(laneAlias.sessionId, true);
+		const first = await laneAlias.manager.dispose({ ...laneAlias.params, callerSessionId: resolvedMonitor.sessionId });
+		expect(first.disposition.actor).toBe(originKey(resolvedMonitor.origin));
+		expect(laneAlias.job("release").state).toBe("disposed");
+
+		const monitorAlias = await disposableFixture(false, {
+			name: "release",
+			repository: "/srv/repos/Acme/Clawhip",
+		});
+		const aliasMonitor = createMonitorFixture(monitorAlias, {
+			id: "monitor-clawhip-alias",
+			name: "repo-followup-clawhip",
+			eventType: "repo-followup.clawhip.hourly",
+			channelId: "clawhip-channel",
+			canonicalRepository: "/srv/repos/Acme/extra/../Clawhip",
+		});
+		monitorAlias.port.setHostExited(monitorAlias.sessionId, true);
+		const second = await monitorAlias.manager.dispose({
+			...monitorAlias.params,
+			callerSessionId: aliasMonitor.sessionId,
+		});
+		expect(second.disposition.actor).toBe(originKey(aliasMonitor.origin));
+		expect(monitorAlias.job("release").state).toBe("disposed");
+	},
+);
 
 test("dispose keeps local .git and non-.git repository paths distinct", async () => {
 	const f = await disposableFixture(false, {
@@ -2964,6 +3004,26 @@ test("hosted repo monitor cannot dispose a repo-less lane by cwd suffix", async 
 		channelId: "work-results",
 		target: origin,
 		canonicalRepository: "https://github.com/acme/clawhip.git",
+	});
+	f.port.setHostExited(f.sessionId, true);
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId })).rejects.toThrow("owning");
+	expect(f.job("release").state).toBe("awaiting_operator");
+});
+
+test("hostless repo monitor cannot dispose an unrelated repository-less cwd lane by path suffix", async () => {
+	const f = await disposableFixture(false, {
+		name: "release",
+		worktreePath: join("/srv", "other", "acme", "repo"),
+		owner: origin,
+		fixtureOptions: { ownerTarget: () => origin },
+	});
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-acme-repo",
+		name: "repo-followup-repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "work-results",
+		target: origin,
+		canonicalRepository: "acme/repo",
 	});
 	f.port.setHostExited(f.sessionId, true);
 	await expect(f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId })).rejects.toThrow("owning");
@@ -3150,11 +3210,11 @@ test("dispose denies a repo monitor that only shares the lane owner's publicatio
 	expect(f.job("repo-release").state).toBe("awaiting_operator");
 });
 
-test("repo monitor local path fallback keeps case-sensitive comparison", async () => {
+test("repo monitor local repository identity keeps case-sensitive comparison", async () => {
 	const fixtureOptions = { ownerTarget: () => origin };
 	const denied = await disposableFixture(false, {
 		name: "release",
-		repositoryPath: join("/tmp", "gajaeway-local-path", "Clawhip"),
+		repository: join("/tmp", "gajaeway-local-path", "Clawhip"),
 		fixtureOptions,
 	});
 	const monitor = createMonitorFixture(denied, {
@@ -3172,7 +3232,7 @@ test("repo monitor local path fallback keeps case-sensitive comparison", async (
 
 	const allowed = await disposableFixture(false, {
 		name: "release",
-		repositoryPath: join("/tmp", "gajaeway-local-path", "clawhip"),
+		repository: join("/tmp", "gajaeway-local-path", "clawhip"),
 		owner: origin,
 		fixtureOptions,
 	});
@@ -3383,9 +3443,10 @@ test("repo monitor cannot dispose a repository-less lane whose recorded owner di
 	expect(f.job("release").state).not.toBe("disposed");
 });
 
-test("repo monitor full owner/repo token matches a repository-less local lane path", async () => {
+test("repo monitor full owner/repo token matches a repository-backed lane identity", async () => {
 	const f = await disposableFixture(false, {
 		name: "release",
+		repository: "acme/repo",
 		worktreePath: join("/srv", "acme", "repo"),
 		owner: origin,
 		fixtureOptions: { ownerTarget: () => origin },
@@ -3486,7 +3547,7 @@ test("repo monitor cannot dispose a recovered historical lane with unknown owner
 	expect(f.job(name).state).toBe("awaiting_operator");
 });
 
-test("repo monitor lane-name prefix cannot override contradictory persisted path evidence", async () => {
+test("repo monitor lane-name prefix cannot authorize a repository-less lane or override persisted path evidence", async () => {
 	const denied = await disposableFixture(false, {
 		name: "repo-release",
 		worktreePath: join("/srv", "group-b", "team", "repo"),
@@ -3506,8 +3567,29 @@ test("repo monitor lane-name prefix cannot override contradictory persisted path
 	);
 	expect(denied.job("repo-release").state).toBe("awaiting_operator");
 
+	const pathOnly = await disposableFixture(false, {
+		name: "group-a-release",
+		worktreePath: join("/srv", "group-a", "team", "repo"),
+		owner: origin,
+		fixtureOptions: { ownerTarget: () => origin },
+	});
+	const pathOnlyMonitor = createMonitorFixture(pathOnly, {
+		id: "monitor-group-a-repo-path",
+		name: "repo-followup-repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "work-results",
+		target: origin,
+		canonicalRepository: "group-a/team/repo",
+	});
+	pathOnly.port.setHostExited(pathOnly.sessionId, true);
+	await expect(
+		pathOnly.manager.dispose({ ...pathOnly.params, callerSessionId: pathOnlyMonitor.sessionId }),
+	).rejects.toThrow("owning");
+	expect(pathOnly.job("group-a-release").state).toBe("awaiting_operator");
+
 	const allowed = await disposableFixture(false, {
 		name: "group-a-release",
+		repository: "group-a/team/repo",
 		worktreePath: join("/srv", "group-a", "team", "repo"),
 		owner: origin,
 		fixtureOptions: { ownerTarget: () => origin },
