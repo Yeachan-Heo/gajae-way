@@ -350,7 +350,8 @@ for (const [label, invalid] of [
 		const [eventId] = await ctx.submit({ ...fact("42"), ...invalid });
 		if (!eventId) throw new Error("expected an observation");
 		expect(ctx.deliveries()).toHaveLength(0);
-		expect(ctx.db.monitors.eventGet(eventId)?.stage).toBe("failed");
+		// Off-contract metadata is a protocol-invalid response: held, never replayed.
+		expect(ctx.db.monitors.eventGet(eventId)?.stage).toBe("failed_no_retry");
 		expect(ctx.db.monitors.failure(eventId)).toBeDefined();
 		expect(ctx.db.monitors.authoredOutput(eventId)).toBeUndefined();
 		expect(ctx.db.monitors.authoredFact(eventId)).toBeUndefined();
