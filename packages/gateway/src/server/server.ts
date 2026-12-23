@@ -3635,6 +3635,49 @@ async function sendChat(
 		throw new ProtocolError("invalid_params", "chat.send requires a valid origin");
 	}
 	const key = originKey(origin);
+	// Context-only ingestion is a durable ledger append, never a command or turn.
+	// Handle it before command dispatch so a restored message whose text resembles
+	// a control command cannot mutate state while rebuilding context.
+	if (
+		origin.platform !== "loopback" &&
+		(params.engagement as { contextOnly?: unknown } | undefined)?.contextOnly === true
+	) {
+		const contextEngagement = params.engagement as {
+			mentioned?: unknown;
+			group?: unknown;
+			authorId?: unknown;
+			authorName?: unknown;
+		};
+		if (
+			typeof contextEngagement?.mentioned !== "boolean" ||
+			typeof contextEngagement?.group !== "boolean" ||
+			typeof contextEngagement?.authorId !== "string"
+		)
+			throw new ProtocolError("invalid_params", "non-loopback chat.send requires engagement");
+		const contextMessageId = typeof params.messageId === "string" && params.messageId ? params.messageId : undefined;
+		if (contextMessageId) {
+			const contextReceivedAt = parseReceivedAt(params.receivedAt);
+			ingestOrReportDrop(key, contextMessageId, false, () =>
+				options.database.transaction((tx) =>
+					options.database.inbox.contextRecord(tx, {
+						messageId: contextMessageId,
+						originKey: key,
+						authorId: contextEngagement.authorId as string,
+						authorName: typeof contextEngagement.authorName === "string" ? contextEngagement.authorName : undefined,
+						body: userText,
+						...(contextReceivedAt ? { receivedAt: contextReceivedAt } : {}),
+					}),
+				),
+			);
+		}
+		connection.write({
+			v: PROFILE_VERSION,
+			type: "response",
+			id: request.id,
+			result: { turnId: null, engaged: false },
+		});
+		return;
+	}
 	const sweptDuplicate = (id: string): boolean => {
 		const sweptOrigin = options.database.inbox.discordSweptOrigin(id);
 		if (sweptOrigin === undefined) return false;

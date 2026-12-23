@@ -105,6 +105,9 @@ describe("ImageOutbox", () => {
 		};
 		await outbox.put(completed);
 		await outbox.put({ messageId: completed.messageId, channelId: "channel", failureAt: 2 });
+		// An async edit/delete terminalization resuming after ACK completion must not
+		// downgrade the authoritative completed row to terminal evidence.
+		await outbox.put({ messageId: completed.messageId, channelId: "channel", terminal: true, audited: true });
 		expect(await outbox.get(completed.messageId)).toMatchObject({ completed: true, completedAt: 1 });
 
 		// Forward evidence still lands: a terminal row can become a completion tombstone.

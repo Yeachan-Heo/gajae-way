@@ -653,6 +653,7 @@ test("a terminal chat.send rejection is dead-lettered after the bounded attempt 
 		const client = {
 			request: async (verb: string) => {
 				// The first status poll of the database identity is additive, not a send.
+				if (verb === "gateway.status") return { database: { identity: "test-db" } };
 				if (verb !== "chat.send") return {};
 				sends++;
 				throw Object.assign(new Error("frame exceeds limit"), { code: "payload_too_large" });
@@ -1114,6 +1115,7 @@ test("a duplicate live image event is coalesced while its first send is settling
 			request: async (verb: string, params: unknown) => {
 				requests.push({ verb, params });
 				// The first status poll of the database identity is additive, not a send.
+				if (verb === "gateway.status") return { database: { identity: "test-db" } };
 				if (verb === "chat.send") sends++;
 				return { engaged: false, turnId: null };
 			},
@@ -3036,14 +3038,24 @@ test("a restore keeps declined DM tombstones as fences when policy later allows 
 			requests,
 			{},
 			// The restored database now allows this sender, so only the tombstone fence can stop the replay.
-			async (verb) =>
-				verb === "gateway.status" ? { database: { identity: "new-db" } } : { engaged: true, turnId: "turn-1" },
+			async (verb, params) =>
+				verb === "gateway.status"
+					? { database: { identity: "new-db" } }
+					: (params as { engagement?: { contextOnly?: boolean } } | undefined)?.engagement?.contextOnly === true
+						? { engaged: false, turnId: null }
+						: { engaged: true, turnId: "turn-1" },
 		);
 		await bounded(adapter.recoverMissedMessages());
 		await adapter.cursorsFlushed;
 		expect(fetched).toContain(channelId);
 		expect(fetched).not.toContain(forgotten);
-		expect(requests.filter((entry) => entry.verb === "chat.send")).toEqual([]);
+		const sends = requests.filter((entry) => entry.verb === "chat.send");
+		expect(sends).toHaveLength(1);
+		expect(sends[0]?.params).toMatchObject({
+			messageId: id,
+			engagement: { contextOnly: true },
+		});
+		expect(sends[0]?.params.images).toBeUndefined();
 		expect(JSON.parse(await readFile(outboxPath, "utf8"))).toEqual(tombstones);
 		const cursors = await loadRecoveryCursors(cursorPath);
 		expect(cursors.gatewayDbIdentity).toBe("new-db");

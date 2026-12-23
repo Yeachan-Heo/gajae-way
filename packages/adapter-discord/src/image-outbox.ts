@@ -22,6 +22,8 @@ export type PendingImage = {
 	readonly live?: boolean;
 	/** Gateway policy or adapter pre-send policy declined this send: no work ran, so no quota-charged tombstone. */
 	readonly declined?: boolean;
+	/** Rejected by adapter policy before any gateway call: no gateway context row ever existed. */
+	readonly adapterDeclined?: boolean;
 	/** A restore turned this completion into a replay target; it is already queued. */
 	readonly restored?: boolean;
 	readonly dm?: boolean;
@@ -114,6 +116,7 @@ function validateEntry(value: unknown): asserts value is PendingImage {
 		("audited" in value && typeof value.audited !== "boolean") ||
 		("live" in value && typeof value.live !== "boolean") ||
 		("declined" in value && typeof value.declined !== "boolean") ||
+		("adapterDeclined" in value && typeof value.adapterDeclined !== "boolean") ||
 		("restored" in value && typeof value.restored !== "boolean") ||
 		("deferred" in value && typeof value.deferred !== "boolean") ||
 		("dm" in value && typeof value.dm !== "boolean") ||
@@ -353,14 +356,12 @@ export class ImageOutbox {
 			const existing = index === -1 ? undefined : entries[index];
 			// Final evidence is monotonic: a stale owner that prepared before a delete/edit
 			// or before acknowledgement must never turn a terminal or completed row back
-			// into a fresh send. Forward evidence writes (terminal -> completed) still land.
-			if (
-				existing &&
-				(existing.terminal === true || existing.completed === true) &&
-				!entry.terminal &&
-				!entry.completed
-			)
-				return;
+			// into a fresh send. In particular an async edit/delete terminalization that
+			// resumes after ACK completion must never downgrade the completed row; replay
+			// treats completed rows as authoritative and skips terminal rows. Forward evidence
+			// writes (terminal -> completed) still land.
+			if (existing?.completed === true && entry.completed !== true) return;
+			if (existing?.terminal === true && entry.terminal !== true && entry.completed !== true) return;
 			if (index === -1) entries.push(entry);
 			else entries[index] = entry;
 			// Enforce the journal bounds on the write path too: a long-lived session

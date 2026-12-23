@@ -2801,7 +2801,7 @@ export class ReconnectingGateway {
 			messageId: entry.messageId,
 			channelId: entry.channelId,
 			...(beforeAuthorization
-				? { completed: true, completedAt: Date.now(), declined: true }
+				? { completed: true, completedAt: Date.now(), declined: true, adapterDeclined: true }
 				: { terminal: true, audited: this.#cursors !== undefined && !this.#cursorSaveFault }),
 			...(entry.dm ? { dm: true } : {}),
 		});
@@ -3907,7 +3907,21 @@ export class ReconnectingGateway {
 					// identity cannot be checked until the outbox is readable again.
 					if (selectNativeImageAttachments(message).length > 0 || message.editedTimestamp != null) return "unavailable";
 				}
-				if (pendingImage?.completed) return "skip";
+				if (pendingImage?.completed) {
+					if (!pendingImage.declined || pendingImage.adapterDeclined === true) return "skip";
+					const engagement = decideInbound(message, botUser, this.config.channels);
+					if (!engagement) return "skip";
+					const text = describeInboundBody(message);
+					if (text === "") return "skip";
+					// A restored gateway database can predate the context ledger row that the
+					// gateway wrote before returning engaged=false. Rebuild that ledger through
+					// the idempotent context-only ingestion path, never as an engaged turn.
+					const result = await this.requestRecovered(message.id, discordMessageOrigin(message), text, {
+						...engagement,
+						contextOnly: true,
+					});
+					return result.verdict === "unavailable" ? "unavailable" : "skip";
+				}
 				if (pendingImage) return this.retryPendingImage(pendingImage, message, true);
 				const engagement = decideInbound(message, botUser, this.config.channels);
 				if (!engagement) return "skip";
@@ -4320,21 +4334,26 @@ export class ReconnectingGateway {
 		try {
 			result = await client.request<GatewayStatusResult>("gateway.status");
 		} catch {
-			if (fromRecovery) {
-				console.error("Discord gateway database identity probe failed; holding recovery.");
-				return false;
-			}
-			this.markClientReconciled(clientEpoch, client);
-			return true;
+			console.error(
+				fromRecovery
+					? "Discord gateway database identity probe failed; holding recovery."
+					: "Discord gateway database identity probe failed; keeping client unreconciled and reconnecting.",
+			);
+			// Never mark an unknown client epoch reconciled: a completed image row may still
+			// need rewind/invalidation against a restored database. Reconnect to obtain an
+			// authoritative identity; live ordering waits on the pending epoch until then.
+			if (!fromRecovery) this.scheduleReconnect();
+			return false;
 		}
 		const identity = result?.database?.identity;
 		if (identity === undefined) {
-			if (fromRecovery) {
-				console.error("Discord gateway database identity unavailable; holding recovery.");
-				return false;
-			}
-			this.markClientReconciled(clientEpoch, client);
-			return true;
+			console.error(
+				fromRecovery
+					? "Discord gateway database identity unavailable; holding recovery."
+					: "Discord gateway database identity unavailable; keeping client unreconciled and reconnecting.",
+			);
+			if (!fromRecovery) this.scheduleReconnect();
+			return false;
 		}
 		if (identity === state.gatewayDbIdentity) {
 			this.markClientReconciled(clientEpoch, client);
@@ -4965,9 +4984,14 @@ export class ReconnectingGateway {
 					(result) => {
 						const identity = result?.database?.identity;
 						// Includes the first observed identity: a populated legacy state must be
-						// reconciled before it is adopted as the baseline.
-						if (identity !== undefined && identity !== this.#cursors?.gatewayDbIdentity)
-							void this.reconcileGatewayRestore();
+						// reconciled before it is adopted as the baseline. An absent identity or
+						// still-unreconciled client also retries rather than accepting dispatch.
+						if (
+							identity === undefined ||
+							identity !== this.#cursors?.gatewayDbIdentity ||
+							this.clientReconciliationPending()
+						)
+							void this.reconcileGatewayRestore().catch(() => {});
 						this.monitor(client, 0);
 					},
 					() => {
