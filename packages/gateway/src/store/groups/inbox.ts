@@ -1,5 +1,10 @@
 import { createHash } from "node:crypto";
-import { isChatPlatform, type OpsCycleResult } from "@gajae-gateway/protocol";
+import {
+	originKey as formatOriginKey,
+	isChatPlatform,
+	type OpsCycleResult,
+	parseOriginKey,
+} from "@gajae-gateway/protocol";
 import type { GroupDb, StoreCore } from "../core";
 import { BrokerAuthorityError } from "../errors";
 import type { WriteTx } from "../tx";
@@ -110,6 +115,7 @@ export interface ConversationContextRow {
 	readonly author_name: string | null;
 	readonly body: string;
 	readonly received_at: string;
+	readonly author_is_bot?: number | null;
 }
 
 export interface ConversationContextDiagnostics {
@@ -927,18 +933,148 @@ export class InboxGroup {
 			.all(opRef) as InboundMessageRow[];
 	}
 
-	/** Delayed notices need human language even after the triggering turn has settled. */
+	/**
+	 * Delayed notices and language policy need the latest human language even after
+	 * the triggering turn has settled. Declined platform messages live only in
+	 * conversation_context, so the newest positively human message is selected across
+	 * both ledgers; legacy rows with unknown provenance are never human evidence.
+	 * A thread with no thread-local human message falls back to its human root
+	 * stored on the parent channel context (Slack threads, Discord message-started
+	 * threads, and Telegram topic/reply-chain roots).
+	 */
 	latestHumanBody(originKey: string): string | undefined {
 		const row = this.#db
 			.prepare(
-				`SELECT body FROM inbound_messages
-				WHERE origin_key = ? AND source = 'platform'
-					AND COALESCE(json_extract(engagement_json, '$.authorIsBot'), 0) <> 1
-					AND ${REPLAYABLE_INBOUND}
-				ORDER BY received_at DESC, rowid DESC LIMIT 1`,
+				`SELECT body FROM (
+					SELECT COALESCE((
+						SELECT c.body FROM conversation_context c
+						WHERE c.origin_key = inbound_messages.origin_key
+							AND c.message_id = inbound_messages.message_id
+							AND c.author_is_bot = 0
+					), body) AS body, received_at, 0 AS source_rank, rowid AS source_order
+					FROM inbound_messages
+					WHERE origin_key = ? AND source = 'platform'
+						AND COALESCE(json_extract(engagement_json, '$.authorIsBot'), 0) <> 1
+						AND json_extract(engagement_json, '$.handoff') IS NULL
+						AND ${REPLAYABLE_INBOUND}
+					UNION ALL
+					SELECT body, received_at, 1 AS source_rank, context_row_id AS source_order
+					FROM conversation_context
+					WHERE origin_key = ?
+						AND author_is_bot = 0
+						AND author_id IS NOT NULL AND trim(author_id) <> '' AND trim(author_id) <> 'you'
+						AND (
+							author_name IS NULL
+							OR (trim(author_name) <> 'you' AND trim(author_name) NOT LIKE 'you (%')
+						)
+						AND message_id NOT LIKE 'reaction/%'
+						AND message_id NOT LIKE 'callback/%'
+						AND message_id NOT LIKE 'panel/%'
+						AND message_id NOT LIKE 'post/%'
+						AND NOT EXISTS (
+							SELECT 1 FROM inbound_messages i
+							WHERE i.message_id = conversation_context.message_id
+								AND i.origin_key = conversation_context.origin_key
+								AND i.source = 'platform'
+								AND (
+									json_extract(i.engagement_json, '$.authorIsBot') = 1
+									OR json_extract(i.engagement_json, '$.handoff') IS NOT NULL
+								)
+						)
+				)
+				ORDER BY received_at DESC, source_rank ASC, source_order DESC
+				LIMIT 1`,
 			)
-			.get(originKey) as { body: string } | null;
-		return row?.body;
+			.get(originKey, originKey) as { body: string } | null;
+		if (row) return row.body;
+		return this.#parentStoredThreadRootHumanBody(originKey);
+	}
+
+	#parentStoredThreadRootHumanBody(threadOriginKey: string): string | undefined {
+		let thread: ReturnType<typeof parseOriginKey>;
+		try {
+			thread = parseOriginKey(threadOriginKey);
+		} catch {
+			return undefined;
+		}
+		if (!thread.parentId) return undefined;
+		let rootMessageIds: string[];
+		if (thread.platform === "slack") {
+			if (thread.kind !== "thread") return undefined;
+			rootMessageIds = [thread.conversationId];
+			const slackId = /^([^:]+):(.+)$/.exec(thread.conversationId);
+			if (slackId?.[1] === thread.parentId && slackId[2]) rootMessageIds.push(slackId[2]);
+		} else if (thread.platform === "discord") {
+			if (thread.kind !== "thread") return undefined;
+			// A Discord thread id equals the starter message id that lives on the parent.
+			rootMessageIds = [thread.conversationId];
+		} else if (thread.platform === "telegram") {
+			if (thread.kind !== "topic" && thread.kind !== "thread") return undefined;
+			// A Telegram topic `<chat>.<thread>` (or reply-chain thread) is rooted at `telegramInboundMessageId` `<chat>:<thread>`.
+			const rootMessageId = thread.conversationId.replace(".", ":");
+			rootMessageIds =
+				rootMessageId === thread.conversationId ? [rootMessageId] : [rootMessageId, thread.conversationId];
+		} else return undefined;
+		const parentKey = formatOriginKey({
+			platform: thread.platform,
+			kind: "channel",
+			conversationId: thread.parentId,
+		});
+		for (const candidate of rootMessageIds) {
+			// A Discord forum starter or Telegram forum-topic root lands directly on
+			// the thread/topic origin instead of the parent channel.
+			const threadContext = this.contextRowByMessage(threadOriginKey, candidate);
+			if (threadContext) return this.#humanParentContextBody(threadContext);
+			const threadAliased = this.lookupMessageIdAlias(candidate, threadOriginKey);
+			if (threadAliased) {
+				const threadAliasedContext = this.contextRowByMessage(threadOriginKey, threadAliased);
+				if (threadAliasedContext) return this.#humanParentContextBody(threadAliasedContext);
+			}
+			const parentRow = this.#db
+				.prepare(
+					`SELECT body, source, engagement_json FROM inbound_messages
+					WHERE origin_key = ? AND message_id = ? AND ${REPLAYABLE_INBOUND}
+					LIMIT 1`,
+				)
+				.get(parentKey, candidate) as { body: string; source: string; engagement_json: string | null } | null;
+			if (parentRow) {
+				if (parentRow.source !== "platform") return undefined;
+				let engagement: { authorIsBot?: unknown; handoff?: unknown } | undefined;
+				try {
+					engagement = parentRow.engagement_json
+						? (JSON.parse(parentRow.engagement_json) as { authorIsBot?: unknown; handoff?: unknown })
+						: undefined;
+				} catch {
+					return undefined;
+				}
+				if (engagement?.authorIsBot === true || engagement?.handoff !== undefined) return undefined;
+				return parentRow.body;
+			}
+			const context = this.contextRowByMessage(parentKey, candidate);
+			if (context) return this.#humanParentContextBody(context);
+			const aliased = this.lookupMessageIdAlias(candidate, parentKey);
+			if (aliased) {
+				const aliasedContext = this.contextRowByMessage(parentKey, aliased);
+				if (aliasedContext) return this.#humanParentContextBody(aliasedContext);
+			}
+		}
+		return undefined;
+	}
+
+	/**
+	 * A root context row counts as human only with positive human provenance (0).
+	 * Explicit bot rows and legacy rows whose authorship is unknown (NULL) are
+	 * rejected, and gateway deliveries ("you") are never human evidence. Migration
+	 * 68 backfills provenance from matching inbound rows; unmatched legacy rows
+	 * stay NULL and fall back to the configured/default locale.
+	 */
+	#humanParentContextBody(row: ConversationContextRow): string | undefined {
+		if (row.author_is_bot !== 0) return undefined;
+		const authorId = row.author_id?.trim();
+		if (!authorId || authorId === "you") return undefined;
+		const authorName = row.author_name?.trim();
+		if (authorName === "you" || authorName?.startsWith("you (")) return undefined;
+		return row.body;
 	}
 
 	nonterminalTurns(originKey: string, epoch?: number): readonly InboundTurn[] {
@@ -1258,6 +1394,7 @@ export class InboxGroup {
 			readonly originKey: string;
 			readonly authorId?: string;
 			readonly authorName?: string;
+			readonly authorIsBot?: boolean;
 			readonly body: string;
 			readonly receivedAt?: string;
 		},
@@ -1265,8 +1402,8 @@ export class InboxGroup {
 		this.#db
 			.prepare(
 				// Adapter redelivery records context before inbox deduplication.
-				`INSERT INTO conversation_context (message_id, origin_key, author_id, author_name, body, received_at)
-				SELECT ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (
+				`INSERT INTO conversation_context (message_id, origin_key, author_id, author_name, author_is_bot, body, received_at)
+				SELECT ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (
 					SELECT 1 FROM inbound_messages WHERE message_id = ? AND state = 'done'
 					AND CASE WHEN json_valid(terminal_delivery_id) THEN json_extract(terminal_delivery_id, '$.none') END = 'operator_cancelled'
 				) ON CONFLICT(message_id) DO NOTHING`,
@@ -1277,6 +1414,7 @@ export class InboxGroup {
 				row.originKey,
 				row.authorId ?? null,
 				row.authorName ?? null,
+				row.authorIsBot === undefined ? null : row.authorIsBot ? 1 : 0,
 				row.body,
 				row.receivedAt ?? new Date().toISOString(),
 				row.messageId,
@@ -1294,13 +1432,14 @@ export class InboxGroup {
 			readonly originKey: string;
 			readonly authorId?: string;
 			readonly authorName?: string;
+			readonly authorIsBot?: boolean;
 			readonly body: string;
 			readonly receivedAt?: string;
 		},
 	): void {
 		this.#db
 			.prepare(
-				"INSERT INTO conversation_context (message_id, origin_key, author_id, author_name, body, received_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(message_id) DO UPDATE SET body = excluded.body",
+				"INSERT INTO conversation_context (message_id, origin_key, author_id, author_name, author_is_bot, body, received_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(message_id) DO UPDATE SET body = excluded.body",
 			)
 			.run(
 				tx,
@@ -1308,6 +1447,7 @@ export class InboxGroup {
 				row.originKey,
 				row.authorId ?? null,
 				row.authorName ?? null,
+				row.authorIsBot === undefined ? null : row.authorIsBot ? 1 : 0,
 				row.body,
 				row.receivedAt ?? new Date().toISOString(),
 			);
@@ -1780,7 +1920,7 @@ export class InboxGroup {
 	contextRowByMessage(originKey: string, messageId: string): ConversationContextRow | undefined {
 		const row = this.#db
 			.prepare(
-				"SELECT message_id, author_id, author_name, body, received_at FROM conversation_context WHERE origin_key = ? AND message_id = ?",
+				"SELECT message_id, author_id, author_name, author_is_bot, body, received_at FROM conversation_context WHERE origin_key = ? AND message_id = ?",
 			)
 			.get(originKey, messageId) as ConversationContextRow | null;
 		return row ?? undefined;
