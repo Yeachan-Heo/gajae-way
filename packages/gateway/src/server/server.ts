@@ -6657,7 +6657,7 @@ function alertSilentOrigins(runtime: Runtime, alerter: OriginSilentAlerter): voi
 function reportDeliveryExpired(
 	runtime: Runtime,
 	database: Store,
-	expired: Pick<ExpiredDeliveryRow, "deliveryId" | "originKey" | "attempts">,
+	expired: Pick<ExpiredDeliveryRow, "deliveryId" | "originKey" | "attempts"> & { readonly ackTimeout?: boolean },
 	reason: string,
 	readinessFailureRecorded = false,
 ): void {
@@ -6708,7 +6708,11 @@ function reportDeliveryExpired(
 	const ownerTarget = runtime.config.ownerTarget?.origin;
 	if (!ownerTarget) return;
 	const noticeId = deterministicDeliveryExpiredNoticeId(expired.deliveryId);
-	const notice = `[delivery lost] ${sanitizeDiagnostic(expired.originKey).slice(0, 160)} 응답 전달이 ${attempts}회 실패해 만료됐습니다. 재전송: gajaeway ops redeliver ${deliveryId}`;
+	const originLabel = sanitizeDiagnostic(expired.originKey).slice(0, 160);
+	const notice =
+		expired.ackTimeout === true
+			? `[delivery unconfirmed] ${originLabel}: ACK timeout before receipt; the answer may already be visible. Verify receipt before redelivery: gajaeway ops redeliver ${deliveryId}`
+			: `[delivery lost] ${originLabel} 응답 전달이 ${attempts}회 실패해 만료됐습니다. 재전송: gajaeway ops redeliver ${deliveryId}`;
 	const payload = runtime.delivery.prepare(noticeId, ownerTarget, notice, undefined, noticeId);
 	if (payload) broadcastDelivery(runtime, payload);
 }

@@ -134,18 +134,41 @@ export class JournalGroup {
 				"SELECT entity_key, row_json FROM work_journal AS j WHERE entity = ? AND seq = (SELECT MAX(seq) FROM work_journal WHERE entity = j.entity AND entity_key = j.entity_key) ORDER BY entity_key",
 			)
 			.all(entity) as Array<{ entity_key: string; row_json: string | null }>;
+		let legacyHandoff: Map<string, number> | undefined;
 		return new Map(
 			rows.map((row) => {
 				const snapshot = row.row_json === null ? null : JSON.parse(row.row_json);
 				// Pre-v52 delivery snapshots have no provenance; never infer it from the destination.
 				if (entity === "delivery" && snapshot) {
 					snapshot.coordinator_origin_key ??= null;
-					// Pre-v68 snapshots have no handoff fence; match the conservative migration backfill.
-					snapshot.handed_off ??= snapshot.state !== "pending" || snapshot.attempts > 0 ? 1 : 0;
+					if (snapshot.handed_off === undefined || snapshot.handed_off === null) {
+						legacyHandoff ??= this.#legacyDeliveryHandoff();
+						// Pre-v69 snapshots have no handoff fence. Use durable history across every
+						// snapshot and fail closed when that history cannot prove a never-handed-off row.
+						snapshot.handed_off = legacyHandoff.get(row.entity_key) ?? 1;
+					}
 				}
 				return [row.entity_key, snapshot];
 			}),
 		);
+	}
+
+	/** Legacy handoff provenance from the full journal, not just the latest snapshot. */
+	#legacyDeliveryHandoff(): Map<string, number> {
+		const rows = this.#db
+			.prepare(
+				`SELECT entity_key,
+					MAX(CASE WHEN event_type = 'delivery_queued' THEN 1 ELSE 0 END) AS queued,
+					MAX(CASE
+						WHEN row_json IS NULL THEN 1
+						WHEN COALESCE(json_extract(row_json, '$.handed_off'), 0) = 1 THEN 1
+						WHEN COALESCE(json_extract(row_json, '$.state'), 'pending') <> 'pending' THEN 1
+						WHEN COALESCE(json_extract(row_json, '$.attempts'), 0) > 0 THEN 1
+						ELSE 0 END) AS handed_off
+				FROM work_journal WHERE entity = 'delivery' GROUP BY entity_key`,
+			)
+			.all() as Array<{ entity_key: string; queued: number; handed_off: number }>;
+		return new Map(rows.map((row) => [row.entity_key, row.queued === 1 && row.handed_off === 0 ? 0 : 1]));
 	}
 
 	/**

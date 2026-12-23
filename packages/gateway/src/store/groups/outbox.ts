@@ -93,6 +93,7 @@ export interface ExpiredDeliveryRow {
 	readonly attempts: number;
 	readonly expiredAt: string;
 	readonly lastError: DeliveryErrorCode | null;
+	readonly ackTimeout?: boolean;
 }
 
 export interface UnsettledDeliveryRow {
@@ -361,12 +362,17 @@ export class OutboxGroup {
 		const expiredAt = new Date(now).toISOString();
 		const stale = `state NOT IN ('confirmed', 'expired') AND ((created_at < ? AND (state = 'pending' OR ${UNLINKED_REQUESTER_ANSWER})) OR (${UNATTEMPTED_LINKED_REQUESTER_ANSWER_INFLIGHT} AND updated_at < ?))`;
 		const rows = this.#db
-			.prepare(`SELECT delivery_id, origin_key, attempts, last_error FROM deliveries WHERE ${stale}`)
+			.prepare(
+				`SELECT delivery_id, origin_key, attempts, last_error,
+					(${UNATTEMPTED_LINKED_REQUESTER_ANSWER_INFLIGHT}) AS ack_timeout
+				 FROM deliveries WHERE ${stale}`,
+			)
 			.all(before, ackBefore) as Array<{
 			delivery_id: string;
 			origin_key: string;
 			attempts: number;
 			last_error: string | null;
+			ack_timeout: number;
 		}>;
 		if (rows.length === 0) return [];
 		this.#db
@@ -382,6 +388,7 @@ export class OutboxGroup {
 			attempts: row.attempts,
 			expiredAt,
 			lastError: row.last_error as DeliveryErrorCode | null,
+			ackTimeout: row.ack_timeout === 1,
 		}));
 	}
 

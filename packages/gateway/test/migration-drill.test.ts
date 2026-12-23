@@ -1552,6 +1552,72 @@ test("a schema-67 database without conversation-context bot provenance upgrades 
 	}
 });
 
+test("schema-69 migration preserves legacy handoff history through requeue and journal replay", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-v68-handoff-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const initial = await Store.open(path);
+		initial.close();
+		const legacy = new Database(path);
+		try {
+			const appliedAt68 = "2000-01-01T00:00:00.000Z";
+			legacy.exec(`
+				ALTER TABLE deliveries DROP COLUMN handed_off;
+				DELETE FROM schema_migrations WHERE version >= 69;
+			`);
+			legacy.query("UPDATE schema_migrations SET applied_at = ? WHERE version = 68").run(appliedAt68);
+			const at = "2020-01-01T00:00:00.000Z";
+			const insertDelivery = legacy.query(
+				"INSERT INTO deliveries (delivery_id, turn_id, origin_key, payload_json, coordinator_origin_key, state, attempts, created_at, updated_at, last_error) VALUES (?, ?, 'loopback/dm/migration', '{}', NULL, 'pending', 0, ?, ?, NULL)",
+			);
+			const insertJournal = legacy.query(
+				"INSERT INTO work_journal (entity, entity_key, event_type, row_json, recorded_at) VALUES ('delivery', ?, ?, ?, ?)",
+			);
+			const snapshot = (deliveryId: string, state: string, attempts: number) =>
+				JSON.stringify({
+					delivery_id: deliveryId,
+					turn_id: `turn-${deliveryId}`,
+					origin_key: "loopback/dm/migration",
+					payload_json: "{}",
+					coordinator_origin_key: null,
+					state,
+					attempts,
+					created_at: at,
+					updated_at: at,
+					last_error: null,
+				});
+			for (const id of ["requeued", "never", "unproven"]) insertDelivery.run(id, `turn-${id}`, at, at);
+			insertJournal.run("requeued", "delivery_queued", snapshot("requeued", "pending", 0), at);
+			insertJournal.run("requeued", "delivery_inflight", snapshot("requeued", "inflight", 0), at);
+			insertJournal.run("requeued", "delivery_failed", snapshot("requeued", "failed_ambiguous", 1), at);
+			insertJournal.run("requeued", "delivery_requeued", snapshot("requeued", "pending", 0), at);
+			insertJournal.run("never", "delivery_queued", snapshot("never", "pending", 0), at);
+			insertJournal.run("unproven", "baseline", snapshot("unproven", "pending", 0), at);
+		} finally {
+			legacy.close();
+		}
+		const upgraded = await Store.open(path);
+		try {
+			expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+			const handoff = () =>
+				new Map(upgraded.outbox.projectionRows().map((row) => [row.delivery_id, row.handed_off]));
+			expect(handoff()).toEqual(new Map([["requeued", 1], ["never", 0], ["unproven", 1]]));
+			const raw = new Database(path);
+			try {
+				raw.exec("DELETE FROM deliveries");
+			} finally {
+				raw.close();
+			}
+			expect(upgraded.replayJournal()).toMatchObject({ deliveries: 3 });
+			expect(handoff()).toEqual(new Map([["requeued", 1], ["never", 0], ["unproven", 1]]));
+		} finally {
+			upgraded.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 test("schema-68 migration backfills legacy context provenance only from matching platform inbound rows", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-v67-context-backfill-"));
 	const path = join(directory, "gateway.db");

@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -93,7 +94,12 @@ async function adapter(
 	return { frames, request, negotiate, close: () => socket.end(), closed };
 }
 
-async function answerServerFixture(options: { readonly deliverySweepIntervalMs?: number } = {}) {
+async function answerServerFixture(
+	options: {
+		readonly deliverySweepIntervalMs?: number;
+		readonly ownerTarget?: GatewayConfig["ownerTarget"];
+	} = {},
+) {
 	home = await mkdtemp(join(tmpdir(), "requester-answer-server-"));
 	const workspace = join(home, "workspace");
 	await mkdir(workspace);
@@ -106,6 +112,7 @@ async function answerServerFixture(options: { readonly deliverySweepIntervalMs?:
 		dbPath: join(home, "gateway.db"),
 		logVerbosity: "info",
 		dmPolicy: "open",
+		...(options.ownerTarget === undefined ? {} : { ownerTarget: options.ownerTarget }),
 	};
 	const db = await Store.open(config.dbPath);
 	const port = attachTestBrokerOwnership(
@@ -657,6 +664,65 @@ test("requester answer dispatch prefers negotiation order over socket-open order
 	} finally {
 		openedFirst.close();
 		negotiatedFirst.close();
+		client.close();
+	}
+}, 30_000);
+
+test("ACK-timeout expiry owner notice asks to verify receipt before redelivery", async () => {
+	const ownerTarget = {
+		origin: { platform: "discord" as const, kind: "dm" as const, conversationId: "owner", peerId: "owner" },
+	};
+	const f = await answerServerFixture({ deliverySweepIntervalMs: 20, ownerTarget });
+	const { config, db, workspace, requestId, callerSessionId, token } = f;
+	const client = await wire(config.socketPath, { sessionToken: token });
+	const destination = await adapter(config.socketPath, "slack");
+	try {
+		const start = await client.request("work.start", {
+			name: "review",
+			text: "Review",
+			cwd: workspace,
+			requestId,
+			callerSessionId,
+		});
+		expect(start.error).toBeUndefined();
+		const answer = await client.request("work.answers", {
+			action: "resolve",
+			requestIds: [requestId],
+			callerSessionId,
+			text: "Answer handed to the adapter",
+		});
+		expect(answer.error).toBeUndefined();
+		const id = answer.result.answers[0].deliveryId as string;
+		await eventually(
+			() =>
+				destination.frames.some(
+					(frame) => frame.event === "chat.message" && frame.payload.deliveryId === id,
+				),
+			Boolean,
+			"requester answer dispatch",
+		);
+		expect(db.outbox.get(id)).toMatchObject({ state: "inflight", attempts: 0 });
+		const raw = new Database(config.dbPath);
+		try {
+			raw
+				.query("UPDATE deliveries SET updated_at = ? WHERE delivery_id = ?")
+				.run(new Date(Date.now() - 120_000).toISOString(), id);
+		} finally {
+			raw.close();
+		}
+		const notice = await eventually(
+			() => db.outbox.rows().find((row) => row.delivery_id.startsWith("gw-x-")),
+			Boolean,
+			"ACK-timeout owner notice",
+		);
+		if (!notice) throw new Error("missing ACK-timeout owner notice");
+		const payload = JSON.parse(notice.payload_json) as { text: string };
+		expect(payload.text).toContain("ACK timeout");
+		expect(payload.text).toContain("may already be visible");
+		expect(payload.text.toLowerCase()).toContain("verify receipt before redelivery");
+		expect(payload.text).not.toContain("실패");
+	} finally {
+		destination.close();
 		client.close();
 	}
 }, 30_000);
