@@ -577,6 +577,13 @@ function packageRef(pkg: (typeof RELEASE_FIXTURES)[number]): string {
 	return `${pkg.name}@${pkg.version}`;
 }
 
+// These cases copy the real release script into a temp dir and drive it through a
+// bun/npm shadow, so each one pays process startup plus a fixture pack. 30s was
+// enough on linux-x64 (this file runs 72 cases in ~103s there) but a linux-arm64
+// runner hit the bound on five cases while a neighbouring case measured 24,892ms
+// (run 50947694746, job 157321764618), turning green changes red and forcing a
+// rerun. Budget four times the x64 observation so the slowest runner is not the
+// gate.
 describe("release script subprocess behavior", () => {
 	for (const tag of ["next", undefined]) {
 		test(`resumes existing packages and publishes fresh packages with ${tag ?? "default latest"} tag`, async () => {
@@ -664,7 +671,7 @@ describe("release script subprocess behavior", () => {
 				}
 				expect(result.commands).toEqual(expected);
 			});
-		}, 30_000);
+		}, 120_000);
 	}
 
 	test("dry-run builds and packs every package without calling npm", async () => {
@@ -682,7 +689,7 @@ describe("release script subprocess behavior", () => {
 				]),
 			);
 		});
-	}, 30_000);
+	}, 120_000);
 
 	test("waits for the registry to list a fresh publish before reconciling its channel", async () => {
 		const protocol = RELEASE_FIXTURES[0];
@@ -723,7 +730,7 @@ describe("release script subprocess behavior", () => {
 			]);
 			expect(result.commands.some((command) => command.cwd === "sdk")).toBe(false);
 		});
-	}, 30_000);
+	}, 120_000);
 
 	test("dist-tag failure stops the release before subsequent packages", async () => {
 		const failed = packageRef(RELEASE_FIXTURES[1]);
@@ -748,7 +755,7 @@ describe("release script subprocess behavior", () => {
 			expect(result.output).toContain(failed);
 			expect(result.commands.some((command) => command.cwd === "sdk")).toBe(false);
 		});
-	}, 30_000);
+	}, 120_000);
 
 	test("publish failure stops the release before subsequent packages", async () => {
 		await withReleaseFixture({ publishError: "gajae-gateway-images.tgz" }, async ({ root, execute }) => {
@@ -769,7 +776,7 @@ describe("release script subprocess behavior", () => {
 			]);
 			expect(result.commands.some((command) => command.cwd === "sdk")).toBe(false);
 		});
-	}, 30_000);
+	}, 120_000);
 
 	test("forwards npm's configured tag to fresh publishes and resumes alike", async () => {
 		const existing = [packageRef(RELEASE_FIXTURES[0]), packageRef(RELEASE_FIXTURES[2])];
@@ -791,7 +798,7 @@ describe("release script subprocess behavior", () => {
 					.every((command) => command.args[command.args.length - 1] === "beta"),
 			).toBe(true);
 		});
-	}, 30_000);
+	}, 120_000);
 
 	test("packed publishConfig tag overrides npm config, and an explicit tag overrides both", async () => {
 		const pkg = RELEASE_FIXTURES[0];
@@ -817,7 +824,7 @@ describe("release script subprocess behavior", () => {
 				},
 			);
 		}
-	}, 30_000);
+	}, 120_000);
 
 	for (const [label, target, shouldWrite] of [
 		["equal", "1.2.3", false],
@@ -836,7 +843,7 @@ describe("release script subprocess behavior", () => {
 					).toEqual(shouldWrite ? [["dist-tag", "add", packageRef(pkg), "next"]] : []);
 				},
 			);
-		}, 30_000);
+		}, 120_000);
 	}
 
 	test("a repeated release observes the tags written by the first release", async () => {
@@ -850,7 +857,7 @@ describe("release script subprocess behavior", () => {
 				second.commands.slice(first.commands.length).filter((command) => command.args[0] === "dist-tag"),
 			).toHaveLength(0);
 		});
-	}, 30_000);
+	}, 120_000);
 
 	// A newer release already moved this tag. Moving it back is never allowed, but
 	// failing would strand this tag's published version and skip its GitHub release, so
@@ -867,7 +874,7 @@ describe("release script subprocess behavior", () => {
 				expect(result.commands.some((command) => command.cwd === "images")).toBe(true);
 			},
 		);
-	}, 30_000);
+	}, 120_000);
 
 	// A rerun of an older release can read a cached dist-tag that still points at the
 	// previous version while a newer release has already published 1.3.0. The published
@@ -891,7 +898,7 @@ describe("release script subprocess behavior", () => {
 				expect(result.commands.some((command) => command.cwd === "images")).toBe(true);
 			},
 		);
-	}, 30_000);
+	}, 120_000);
 
 	test("does not treat a published prerelease as blocking latest", async () => {
 		const pkg = RELEASE_FIXTURES[0];
@@ -909,7 +916,7 @@ describe("release script subprocess behavior", () => {
 				).toEqual([["dist-tag", "add", packageRef(pkg), "latest"]]);
 			},
 		);
-	}, 30_000);
+	}, 120_000);
 
 	// Publishing immutable content must not be blocked by the pointer: the older version is
 	// still published, under a scratch tag, so `latest` never moves backwards at all.
@@ -927,7 +934,7 @@ describe("release script subprocess behavior", () => {
 				["dist-tag", "add", `${pkg.name}@1.3.0`, "latest"],
 			]);
 		});
-	}, 30_000);
+	}, 120_000);
 
 	// A resumed release can read the version list before a newer release publishes and
 	// then write its own older version. The post-write reconciliation re-derives `latest`
@@ -953,7 +960,7 @@ describe("release script subprocess behavior", () => {
 				expect(result.output).toContain("stays with 1.3.0");
 			},
 		);
-	}, 30_000);
+	}, 120_000);
 
 	// The terminal read is retried: a tag map that has not caught up is not evidence that
 	// the channel is still behind, so the retry must be able to reach a converged state.
@@ -981,7 +988,7 @@ describe("release script subprocess behavior", () => {
 				expect(result.commands.some((command) => command.cwd === "images")).toBe(true);
 			},
 		);
-	}, 30_000);
+	}, 120_000);
 
 	// Bounded repair is not a success claim: if the channel tag is still below the floor
 	// after the last attempt, the release must fail rather than report a converged tag.
@@ -1004,7 +1011,7 @@ describe("release script subprocess behavior", () => {
 				expect(result.commands.some((command) => command.cwd === "images")).toBe(false);
 			},
 		);
-	}, 30_000);
+	}, 120_000);
 
 	// `next` is the channel the workflow derives for prereleases, so the same floor
 	// applies: two concurrent prerelease refs must not leave the older one on `next`.
@@ -1030,7 +1037,7 @@ describe("release script subprocess behavior", () => {
 				expect(result.output).toContain("stays with 1.4.0-rc.1");
 			},
 		);
-	}, 30_000);
+	}, 120_000);
 
 	// A scratch tag is a plausible operator tag name, so an existing one is never
 	// overwritten or deleted.
@@ -1060,7 +1067,7 @@ describe("release script subprocess behavior", () => {
 				]);
 			},
 		);
-	}, 30_000);
+	}, 120_000);
 
 	// `tag` is maintainer-supplied, so the channel lookup must not answer for an
 	// Object.prototype key; such a tag is an ordinary pointer-ordered tag.
@@ -1078,7 +1085,7 @@ describe("release script subprocess behavior", () => {
 			);
 			expect(publish.map((command) => command.args.at(-1))).toEqual(["constructor"]);
 		});
-	}, 30_000);
+	}, 120_000);
 
 	test("never reclaims the tag this run is releasing, even in the reserved namespace", async () => {
 		const pkg = RELEASE_FIXTURES[0];
@@ -1092,7 +1099,7 @@ describe("release script subprocess behavior", () => {
 				expect(result.commands.filter((command) => command.args[0] === "dist-tag")).toEqual([]);
 			},
 		);
-	}, 30_000);
+	}, 120_000);
 
 	test("reclaims a run-unique scratch tag left behind by an interrupted run", async () => {
 		const pkg = RELEASE_FIXTURES[0];
@@ -1114,7 +1121,7 @@ describe("release script subprocess behavior", () => {
 				).toEqual([["dist-tag", "rm", pkg.name, "gajae-pending-1-2-3-abcd1234"]]);
 			},
 		);
-	}, 30_000);
+	}, 120_000);
 
 	// Interrupted cleanup: a resumed release removes the scratch tag a previous run left
 	// behind, but only while it still points at that version.
@@ -1133,7 +1140,7 @@ describe("release script subprocess behavior", () => {
 				).toEqual([["dist-tag", "rm", pkg.name, "gajae-pending-1-2-3"]]);
 			},
 		);
-	}, 30_000);
+	}, 120_000);
 
 	test("leaves a scratch tag that no longer points at the resumed version", async () => {
 		const pkg = RELEASE_FIXTURES[0];
@@ -1151,7 +1158,7 @@ describe("release script subprocess behavior", () => {
 				expect(result.commands.some((command) => command.args.includes(`${pkg.name}@gajae-pending-1-2-3`))).toBe(false);
 			},
 		);
-	}, 30_000);
+	}, 120_000);
 
 	// A release that lands while this run uploads is the documented read-to-write window:
 	// `npm publish` has already written `latest` onto this run's older version when the
@@ -1178,7 +1185,7 @@ describe("release script subprocess behavior", () => {
 				expect(result.output).toContain("stays with 1.3.0");
 			},
 		);
-	}, 30_000);
+	}, 120_000);
 
 	// An explicitly promoted prerelease keeps `latest`; a resumed stable release must not
 	// demote it just because it is the highest published stable version.
@@ -1198,7 +1205,7 @@ describe("release script subprocess behavior", () => {
 				expect(result.commands.some((command) => command.cwd === "images")).toBe(true);
 			},
 		);
-	}, 30_000);
+	}, 120_000);
 
 	test("publishes an older version under a scratch tag instead of demoting a newer prerelease", async () => {
 		const pkg = RELEASE_FIXTURES[0];
@@ -1217,7 +1224,7 @@ describe("release script subprocess behavior", () => {
 				).toEqual([["dist-tag", "rm", pkg.name, "gajae-pending-1-2-3"]]);
 			},
 		);
-	}, 30_000);
+	}, 120_000);
 
 	// A pointer equal to the resumed version does not prove it is still the newest one.
 	test("converges a latest pointer that already sits on the resumed version", async () => {
@@ -1237,7 +1244,7 @@ describe("release script subprocess behavior", () => {
 				).toEqual([["dist-tag", "add", `${pkg.name}@1.3.0`, "latest"]]);
 			},
 		);
-	}, 30_000);
+	}, 120_000);
 
 	test("refuses to publish a prerelease without an explicit tag instead of letting npm default to latest", async () => {
 		const pkg = RELEASE_FIXTURES[0];
@@ -1247,7 +1254,7 @@ describe("release script subprocess behavior", () => {
 			expect(result.output).toMatch(/prerelease .* as latest/);
 			expect(result.commands.some((command) => command.args[0] === "publish")).toBe(false);
 		});
-	}, 30_000);
+	}, 120_000);
 
 	// The first stable release after prerelease-only publishes has no `latest` tag to read.
 	// A tag-map read reports that as an absent entry, not as an error that aborts the release.
@@ -1269,7 +1276,7 @@ describe("release script subprocess behavior", () => {
 				expect(result.output).not.toContain("dist-tag lookup failed");
 			},
 		);
-	}, 30_000);
+	}, 120_000);
 
 	test("treats a 404 version list as a package that has never been published", async () => {
 		await withReleaseFixture({}, async ({ execute }) => {
@@ -1279,7 +1286,7 @@ describe("release script subprocess behavior", () => {
 			expect(result.commands.filter((command) => command.args[0] === "publish")).toHaveLength(RELEASE_FIXTURES.length);
 			expect(result.commands.filter((command) => command.args[0] === "dist-tag")).toEqual([]);
 		});
-	}, 30_000);
+	}, 120_000);
 
 	test("passes an explicit latest through to npm publish when this version is the highest", async () => {
 		const pkg = RELEASE_FIXTURES[0];
@@ -1292,7 +1299,7 @@ describe("release script subprocess behavior", () => {
 			expect(publish.map((command) => command.args[command.args.length - 1])).toEqual(["latest"]);
 			expect(result.commands.filter((command) => command.args[0] === "dist-tag")).toEqual([]);
 		});
-	}, 30_000);
+	}, 120_000);
 
 	// An exit-0 read with no body is not evidence that no tag exists, so it must not
 	// authorize a write decision.
@@ -1304,7 +1311,7 @@ describe("release script subprocess behavior", () => {
 			expect(result.output).toContain("invalid JSON");
 			expect(result.commands.some((command) => command.args[0] === "dist-tag" || command.cwd === "images")).toBe(false);
 		});
-	}, 30_000);
+	}, 120_000);
 
 	test("fails closed when the published version list cannot be read", async () => {
 		const pkg = RELEASE_FIXTURES[0];
@@ -1319,7 +1326,7 @@ describe("release script subprocess behavior", () => {
 				);
 			},
 		);
-	}, 30_000);
+	}, 120_000);
 
 	for (const explicit of [false, true]) {
 		test(`prerelease ${explicit ? "explicitly promotes latest" : "rejects implicit latest"}`, async () => {
@@ -1332,7 +1339,7 @@ describe("release script subprocess behavior", () => {
 				expect(mutations.map((command) => command.args)).toEqual(explicit ? [["dist-tag", "add", ref, "latest"]] : []);
 				if (!explicit) expect(result.output).toMatch(/prerelease/i);
 			});
-		}, 30_000);
+		}, 120_000);
 	}
 
 	test("a prerelease that already holds latest is a no-op, not a refusal", async () => {
@@ -1347,7 +1354,7 @@ describe("release script subprocess behavior", () => {
 				expect(result.commands.filter((command) => command.args[0] === "dist-tag")).toEqual([]);
 			},
 		);
-	}, 30_000);
+	}, 120_000);
 
 	// A concurrent release winning forward is the enforced ordering, so it must not fail
 	// this run and strand the packages and GitHub release still to come.
@@ -1361,7 +1368,7 @@ describe("release script subprocess behavior", () => {
 			// Detection only: never a second unconditional write.
 			expect(result.commands.filter((command) => command.args[0] === "dist-tag")).toHaveLength(1);
 		});
-	}, 30_000);
+	}, 120_000);
 
 	test("fails when a concurrent release moved the tag this run just wrote backwards", async () => {
 		const pkg = RELEASE_FIXTURES[0];
@@ -1371,7 +1378,7 @@ describe("release script subprocess behavior", () => {
 			expect(result.output).toContain("moved it backwards");
 			expect(result.commands.some((command) => command.cwd === "images" || command.args[0] === "publish")).toBe(false);
 		});
-	}, 30_000);
+	}, 120_000);
 
 	// A resume reads the tag, a newer release moves it forward, and then the older run
 	// writes: npm has no compare-and-set, so the write must be authorized by a read taken
@@ -1396,7 +1403,7 @@ describe("release script subprocess behavior", () => {
 				expect(tags[`${pkg.name}@beta`]).toBe("1.2.4");
 			},
 		);
-	}, 30_000);
+	}, 120_000);
 
 	// The same interleaving on the fresh-publish path: `npm publish --tag` writes the
 	// pointer unconditionally, so an advanced custom tag must divert this version to a
@@ -1421,7 +1428,7 @@ describe("release script subprocess behavior", () => {
 				expect(tags[`${pkg.name}@gajae-pending-1-2-3`]).toBeUndefined();
 			},
 		);
-	}, 30_000);
+	}, 120_000);
 
 	// The ordering re-read is one observation, not two: an operator tag named like the base
 	// scratch tag that appears before that read must select a suffixed scratch name, and the
@@ -1453,7 +1460,7 @@ describe("release script subprocess behavior", () => {
 				expect(tags[`${pkg.name}@gajae-pending-1-2-3`]).toBe("1.5.0");
 			},
 		);
-	}, 30_000);
+	}, 120_000);
 
 	test("re-reads a lagging registry instead of calling it a concurrent move", async () => {
 		const pkg = RELEASE_FIXTURES[0];
@@ -1472,7 +1479,7 @@ describe("release script subprocess behavior", () => {
 				).toHaveLength(2);
 			},
 		);
-	}, 30_000);
+	}, 120_000);
 
 	test("retries a transient not-found read after the tag write", async () => {
 		const pkg = RELEASE_FIXTURES[0];
@@ -1486,7 +1493,7 @@ describe("release script subprocess behavior", () => {
 				expect(result.commands.filter((command) => command.args[0] === "dist-tag")).toHaveLength(1);
 			},
 		);
-	}, 30_000);
+	}, 120_000);
 
 	test("refuses an option-shaped publishConfig tag instead of passing it to npm", async () => {
 		const pkg = RELEASE_FIXTURES[0];
@@ -1501,7 +1508,7 @@ describe("release script subprocess behavior", () => {
 				);
 			},
 		);
-	}, 30_000);
+	}, 120_000);
 
 	for (const failure of ["tag lookup", "config"] as const) {
 		test(`${failure} error fails without tag mutation`, async () => {
@@ -1524,6 +1531,6 @@ describe("release script subprocess behavior", () => {
 					).toBe(false);
 				},
 			);
-		}, 30_000);
+		}, 120_000);
 	}
 });

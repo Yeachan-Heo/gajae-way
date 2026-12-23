@@ -855,6 +855,7 @@ function restoreCommittedRestartDrain(runtime: Runtime, restartId: string, recov
 }
 
 function parsedReceiptKeepsDrain(receipt: ReceiptRecord): boolean {
+	if (receipt.drainReleased === true) return false;
 	if (
 		receipt.state === "indeterminate" ||
 		receipt.drainReleasePending === true ||

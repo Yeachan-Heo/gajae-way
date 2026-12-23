@@ -48,4 +48,5 @@ await runRestartStack({
 	probe: async (label) => ({ pid: label === "dev.gajaeway.admin" ? adminPid : process.pid }),
 	binaryModifiedAt: async () => 0,
 	isServiceInstalled: async () => true,
+	cycleProbe: async () => ({ phase: "idle", gates: [] }),
 });

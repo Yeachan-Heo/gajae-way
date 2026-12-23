@@ -32,6 +32,13 @@ class PendingOutputPort extends ScriptedSessionPort {
 		if (this.pending.has(input.opRef)) return { status: "absent", code: "output_pending" } as const;
 		return await super.fetchWorkerOutput(input);
 	}
+
+	override async fetchAssistantSince(input: Parameters<ScriptedSessionPort["fetchAssistantSince"]>[0]) {
+		// A pending result is not readable in the transcript either; otherwise the fake
+		// would synthesize the op's text and bypass the pending-output scenario.
+		if (this.pending.size > 0) return undefined;
+		return await super.fetchAssistantSince(input);
+	}
 }
 
 async function until(check: () => boolean, message: string, timeoutMs = 15_000): Promise<void> {

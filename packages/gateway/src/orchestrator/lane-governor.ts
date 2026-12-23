@@ -2839,7 +2839,7 @@ type WorktreeWriterScan =
 	| { readonly ok: true; readonly pids: number[] }
 	| { readonly ok: false; readonly reason: string };
 
-const TASK_WRITER_DRAIN_MS = 500;
+const TASK_WRITER_DRAIN_MS = 2_000;
 
 function spawnLsofWriterScan(root: string) {
 	return Bun.spawn(["lsof", "-nP", "-t", "+D", root], {
