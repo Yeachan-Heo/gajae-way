@@ -1,12 +1,18 @@
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { originKey, validateOriginRef } from "@gajae-gateway/protocol";
 import type { Store } from "../store";
 import {
 	appendDaily,
 	CorpusWriter,
+	captureEntryFields,
+	captureRoot,
+	corpusEntries,
 	initializeMemory,
 	MemoryGitLockedError,
 	MemoryGitTimeoutError,
 	memoryGit,
+	memoryGitVerbatim,
 } from "./doctrine";
 
 export interface DailyCaptureMutation {
@@ -23,7 +29,64 @@ type Intent = {
 	state: "queued" | "written" | "committed" | "receipted" | "quarantined";
 	attempts: number;
 	quarantine_reason: string | null;
+	created_at: string;
+	updated_at: string;
 };
+
+const CAPTURE_ORIGIN_PREFIX = "- origin: ";
+const CAPTURE_INTENT_PREFIX = "- intent-id: ";
+const CAPTURE_USER_PREFIX = "- user: ";
+const CAPTURE_REPLY_PREFIX = "- reply: ";
+
+/**
+ * Whether Markdown carries a well-formed capture entry with the exact metadata
+ * line for this intent. Inline text on a `- user:`/`- reply:` line cannot
+ * satisfy the structured header shape, and when the intent payload is known the
+ * entry must also match its captured snapshot.
+ */
+function captureEntryMatches(content: string, intentId: string, mutation?: DailyCaptureMutation): boolean {
+	const expected = mutation
+		? captureEntryFields(mutation.originRefJson, mutation.userText, mutation.replyText, intentId)
+		: undefined;
+	const lines = content.split(/\r?\n/);
+	let index = 0;
+	while (index < lines.length) {
+		if (!lines[index].startsWith("## ")) {
+			index++;
+			continue;
+		}
+		index++;
+		while (index < lines.length && lines[index].trim() === "") index++;
+		if (!lines[index]?.startsWith(CAPTURE_ORIGIN_PREFIX)) continue;
+		const origin = lines[index].slice(CAPTURE_ORIGIN_PREFIX.length);
+		index++;
+		let entryIntentId: string | undefined;
+		if (lines[index]?.startsWith(CAPTURE_INTENT_PREFIX)) {
+			entryIntentId = lines[index].slice(CAPTURE_INTENT_PREFIX.length);
+			index++;
+		}
+		if (!lines[index]?.startsWith(CAPTURE_USER_PREFIX)) continue;
+		const user = lines[index].slice(CAPTURE_USER_PREFIX.length);
+		index++;
+		if (!lines[index]?.startsWith(CAPTURE_REPLY_PREFIX)) continue;
+		const reply = lines[index].slice(CAPTURE_REPLY_PREFIX.length);
+		index++;
+		if (entryIntentId !== intentId) continue;
+		if (!expected || (origin === expected.origin && user === expected.user && reply === expected.reply)) return true;
+	}
+	return false;
+}
+
+class MemoryContentNotFoundError extends Error {
+	readonly reference: string;
+	readonly ageMs: number;
+
+	constructor(intentId: string, reference: string, ageMs: number) {
+		super(`memory intent ${intentId} content not found (reference=${reference}, age_ms=${ageMs})`);
+		this.reference = reference;
+		this.ageMs = ageMs;
+	}
+}
 export type RecoveryReport = {
 	queued: number;
 	written: number;
@@ -104,12 +167,10 @@ export class MemoryClosureQueue {
 					console.error(`memory intent ${intent.id} failed; left for boot recovery: ${error.name}: ${error.message}`);
 					continue;
 				}
-				const reason = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+				const reason = this.#quarantineReason(error);
 				this.#database.transaction((tx) => this.#database.memory.quarantine(tx, intent.id, reason));
 				this.recovery.quarantined++;
-				console.warn(
-					`memory_intent_quarantined id=${this.#logField(intent.id)} kind=${this.#logField(intent.kind)} origin=${this.#originKey(intent)} reason=${this.#logField(reason)}`,
-				);
+				this.#logQuarantined(intent, error, reason);
 			}
 		}
 		return this.recovery;
@@ -181,29 +242,97 @@ export class MemoryClosureQueue {
 		const root = await initializeMemory(this.#home);
 		const mutation = this.#parse(intent);
 		let state = intent.state;
+		let capturePath: string | undefined;
 
 		// appendDaily regenerates the map; the enclosing FIFO task keeps its file
 		// write and later commit together with all other memory writes.
 		if (state === "queued") {
-			await appendDaily(root, mutation.originRefJson, mutation.userText, mutation.replyText, intent.id);
+			capturePath = await appendDaily(
+				root,
+				mutation.originRefJson,
+				mutation.userText,
+				mutation.replyText,
+				intent.id,
+				intent.created_at,
+			);
 			this.#database.transaction((tx) => this.#database.memory.update(tx, intent.id, "written"));
 			state = "written";
 			this.#kill("after-write");
 			if (this.#afterWrite) await this.#afterWrite();
 		}
 
-		const existing = await this.#commitFor(root, intent.id);
+		// A trailer is durable evidence only when the commit it names carries the
+		// exact capture. An older base could commit unrelated staged files under the
+		// trailer while an ignored capture stayed untracked, and a hook can mutate the
+		// index after the staged-content guard; neither commit tree holds this intent's
+		// capture. Such a trailer is not evidence of closure, so recovery falls through
+		// to the persisted payload snapshot instead of quarantining the intent forever.
+		// A valid historical trailer keeps the no-rematerialization path below.
+		const candidate = await this.#commitFor(root, intent.id);
+		const existing =
+			candidate !== undefined && (await this.#hasCommittedIntentContent(root, candidate, intent.id, mutation))
+				? candidate
+				: undefined;
 		if (!existing) {
+			// A `committed` row whose only trailer lacks the capture has nothing durable
+			// to verify, but its payload still holds the capture, so restore it as a
+			// written intent and prove closure with a newly created, verified commit.
+			if (state === "committed") state = "written";
 			if (state !== "written") throw new Error(`memory intent ${intent.id} lacks recoverable written evidence`);
+			// The intent payload snapshots the capture content at enqueue time. If the
+			// source file was rotated, rewritten or deleted before this commit, restore
+			// the entry from that snapshot instead of quarantining a recoverable intent.
+			// A rotation that moved the entry to another file leaves `capturePath`
+			// stale, so the corpus is searched before anything is appended again.
+			const hasContent =
+				(capturePath !== undefined && (await this.#fileHasIntent(join(root, capturePath), intent.id, mutation))) ||
+				(await this.#hasIntentContent(root, intent.id, mutation));
+			if (!hasContent)
+				capturePath = await appendDaily(
+					root,
+					mutation.originRefJson,
+					mutation.userText,
+					mutation.replyText,
+					intent.id,
+					intent.created_at,
+				);
+
 			const writer = this.getWriter(root);
 			const trailer = `Gajaeway-Mutation-Id: ${intent.id}`;
 			await memoryGit(root, ["add", "--all", "."]);
-			const intentCommit = await writer.commit("Memory mutation", trailer);
+			// The exact capture must be in the index, which is the tree this commit
+			// records, not only in the worktree. An ignored capture is invisible to
+			// `git add --all`, so an unrelated staged edit would otherwise produce a
+			// non-empty commit carrying this intent's trailer while the capture stayed
+			// untracked forever (and a staged removal could drop a HEAD capture).
+			if (!(await this.#hasIndexedIntentContent(root, intent.id, mutation))) {
+				const reference = await this.#contentReference(root, intent);
+				throw new MemoryContentNotFoundError(intent.id, reference, this.#intentAgeMs(intent));
+			}
+			let intentCommit = await writer.commit("Memory mutation", trailer);
 
-			// If nothing was staged, content must already be in HEAD (recovery case).
+			// Nothing staged means the capture already reached HEAD through another
+			// writer; record the trailer in an empty commit for durable recovery
+			// evidence only while HEAD's tree actually carries the exact capture.
 			if (!intentCommit) {
-				const found = await writer.findCommitByTrailer(`intent-id: ${intent.id}`);
-				if (!found) throw new Error(`memory intent ${intent.id} content not found`);
+				const head = await this.#headCommit(root);
+				if (!head || !(await this.#hasCommittedIntentContent(root, head, intent.id, mutation))) {
+					const reference = await this.#contentReference(root, intent);
+					throw new MemoryContentNotFoundError(intent.id, reference, this.#intentAgeMs(intent));
+				}
+				intentCommit = await writer.commit("Memory mutation", trailer, { allowEmpty: true });
+			}
+			if (!intentCommit) {
+				const reference = await this.#contentReference(root, intent);
+				throw new MemoryContentNotFoundError(intent.id, reference, this.#intentAgeMs(intent));
+			}
+			// A pre-commit hook can mutate the index after the staged-content check
+			// and before git records the tree; an empty fallback commits whatever the
+			// index became. Verify the exact capture in the commit that was actually
+			// created before recording durable receipt evidence for its trailer.
+			if (!(await this.#hasCommittedIntentContent(root, intentCommit, intent.id, mutation))) {
+				const reference = await this.#contentReference(root, intent);
+				throw new MemoryContentNotFoundError(intent.id, reference, this.#intentAgeMs(intent));
 			}
 
 			this.#database.transaction((tx) => this.#database.memory.update(tx, intent.id, "committed"));
@@ -211,6 +340,206 @@ export class MemoryClosureQueue {
 		}
 
 		this.#database.transaction((tx) => this.#database.memory.update(tx, intent.id, "receipted"));
+	}
+
+	async redriveQuarantined(now = Date.now()): Promise<number> {
+		return this.enqueueWork(async () => {
+			await this.#ensureInitialized();
+			const root = await initializeMemory(this.#home);
+			let retried = 0;
+			for (const intent of this.#database.memory.quarantinedRows()) {
+				if (!this.#redriveEligible(intent, now)) continue;
+				let requeued = false;
+				let current: Intent | undefined;
+				try {
+					let mutation: DailyCaptureMutation | undefined;
+					try {
+						mutation = this.#parse(intent);
+					} catch {
+						// Invalid payloads are quarantined by #process with the parse error.
+					}
+					// Existing commit evidence means the mutation already landed. Never
+					// rematerialize a capture that was rotated or deleted afterwards:
+					// `#process` would skip the commit and leave the restored content
+					// uncommitted. A trailer whose own commit tree omits the exact capture
+					// (a base-era false trailer) is not evidence; the payload snapshot is
+					// then restored and committed anew like any other written intent.
+					const candidate = await this.#commitFor(root, intent.id);
+					const existing =
+						candidate !== undefined && (await this.#hasCommittedIntentContent(root, candidate, intent.id, mutation))
+							? candidate
+							: undefined;
+					const startState: "queued" | "written" | "committed" = existing
+						? "committed"
+						: (await this.#hasIntentContent(root, intent.id, mutation))
+							? "written"
+							: "queued";
+					this.#database.transaction((tx) => this.#database.memory.requeue(tx, intent.id, startState));
+					requeued = true;
+					current = this.#database.memory.get(intent.id);
+					if (!current) continue;
+					await this.#process(current);
+					retried++;
+				} catch (error) {
+					if (error instanceof MemoryGitLockedError || error instanceof MemoryGitTimeoutError) {
+						this.failures++;
+						if (requeued) {
+							this.#database.transaction((tx) =>
+								this.#database.memory.quarantine(
+									tx,
+									intent.id,
+									intent.quarantine_reason ?? this.#quarantineReason(error),
+								),
+							);
+						} else {
+							// A preflight that never left quarantine still counts as a failed retry,
+							// so the next sweep waits out the exponential delay instead of hitting
+							// the same lock or stuck git again immediately.
+							this.#recordRedriveFailure(intent.id);
+						}
+						console.error(`memory intent ${intent.id} failed; left for boot recovery: ${error.name}: ${error.message}`);
+						continue;
+					}
+					const reason = this.#quarantineReason(error);
+					if (!requeued) {
+						// Preflight could not read the corpus. Leave the row quarantined instead
+						// of treating unreadable content as absent, keep later rows moving, and
+						// record the failed retry so the row backs off before its next attempt.
+						this.#recordRedriveFailure(intent.id);
+						console.error(`memory intent ${intent.id} redrive preflight failed; left quarantined: ${reason}`);
+						continue;
+					}
+					this.#database.transaction((tx) => this.#database.memory.quarantine(tx, intent.id, reason));
+					this.#logQuarantined(current ?? intent, error, reason);
+				}
+			}
+			return retried;
+		});
+	}
+
+	#recordRedriveFailure(id: string): void {
+		this.#database.transaction((tx) => this.#database.memory.recordRedriveFailure(tx, id));
+	}
+
+	#redriveEligible(intent: Intent, now: number): boolean {
+		const updated = Date.parse(intent.updated_at);
+		if (!Number.isFinite(updated)) return true;
+		// The first recorded attempt gets a 60s delay rather than none: a redrive that
+		// already failed (including at preflight) must back off before the next sweep
+		// touches the same corpus again. The delay doubles up to one hour.
+		const delayMs = intent.attempts < 1 ? 0 : Math.min(60_000 * 2 ** Math.min(intent.attempts - 1, 6), 3_600_000);
+		return now - updated >= delayMs;
+	}
+
+	#quarantineReason(error: unknown): string {
+		return error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+	}
+
+	#logQuarantined(intent: Intent, error: unknown, reason: string): void {
+		const ageMs = this.#intentAgeMs(intent);
+		const reference =
+			error instanceof MemoryContentNotFoundError ? ` content_ref=${this.#logField(error.reference)}` : "";
+		console.warn(
+			`memory_intent_quarantined id=${this.#logField(intent.id)} kind=${this.#logField(intent.kind)} origin=${this.#originKey(intent)} reason=${this.#logField(reason)} age_ms=${ageMs}${reference}`,
+		);
+	}
+
+	#intentAgeMs(intent: Intent, now = Date.now()): number {
+		const created = Date.parse(intent.created_at);
+		return Number.isFinite(created) ? Math.max(0, now - created) : 0;
+	}
+
+	async #contentReference(root: string, intent: Intent): Promise<string> {
+		let identity: string | undefined;
+		try {
+			const raw = JSON.parse(intent.payload_json) as { identity?: unknown };
+			if (typeof raw?.identity === "string" && raw.identity !== "") identity = raw.identity;
+		} catch {
+			// Malformed payloads still report their capture reference below.
+		}
+		const date = (intent.created_at || intent.updated_at || new Date().toISOString()).slice(0, 10);
+		const capture = `${await captureRoot(root)}/${date}.md`;
+		return identity ? `${identity} (${capture})` : capture;
+	}
+
+	async #fileHasIntent(path: string, id: string, mutation: DailyCaptureMutation): Promise<boolean> {
+		try {
+			return captureEntryMatches(await readFile(path, "utf8"), id, mutation);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+			throw error;
+		}
+	}
+
+	async #hasIntentContent(root: string, id: string, mutation?: DailyCaptureMutation): Promise<boolean> {
+		for (const path of await corpusEntries(root)) {
+			try {
+				if (captureEntryMatches(await readFile(join(root, path), "utf8"), id, mutation)) return true;
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+				throw error;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Exact capture content in the staged index, which is the tree the next commit
+	 * records. Worktree-only content (an ignored capture) or a staged removal must
+	 * not satisfy receipt.
+	 */
+	async #hasIndexedIntentContent(
+		root: string,
+		id: string,
+		mutation: DailyCaptureMutation | undefined,
+	): Promise<boolean> {
+		return this.#hasScopedIntentContent(root, id, mutation);
+	}
+
+	/** Exact capture content in a commit's tree, for durable trailer evidence. */
+	async #hasCommittedIntentContent(
+		root: string,
+		commit: string,
+		id: string,
+		mutation: DailyCaptureMutation | undefined,
+	): Promise<boolean> {
+		return this.#hasScopedIntentContent(root, id, mutation, commit);
+	}
+
+	async #hasScopedIntentContent(
+		root: string,
+		id: string,
+		mutation: DailyCaptureMutation | undefined,
+		commit?: string,
+	): Promise<boolean> {
+		const marker = `- intent-id: ${id}`;
+		const grepArgs = commit
+			? ["grep", "-l", "-z", "-F", "-e", marker, commit, "--", "*.md"]
+			: ["grep", "-l", "-z", "-F", "-e", marker, "--cached", "--", "*.md"];
+		// For a tree-ish, git grep prefixes each NUL-delimited entry with `<rev>:`.
+		const outputPrefix = commit ? `${commit}:` : "";
+		const objectPrefix = commit ? `${commit}:` : ":";
+		try {
+			// Verbatim: `memoryGit` trims successful stdout, which would drop the
+			// leading space from a valid root-level path like ` capture.md` and make
+			// the lookup fail. NUL-delimited output also avoids Git's C-quoting of a
+			// non-ASCII name, which `git show` cannot open.
+			const matches = await memoryGitVerbatim(root, grepArgs);
+			for (const entry of matches.split("\0")) {
+				if (!entry?.startsWith(outputPrefix)) continue;
+				const path = entry.slice(outputPrefix.length);
+				if (!path) continue;
+				const content = await memoryGitVerbatim(root, ["show", `${objectPrefix}${path}`]);
+				if (captureEntryMatches(content, id, mutation)) return true;
+			}
+			return false;
+		} catch (error) {
+			if (!(error instanceof Error)) throw error;
+			// An empty index or one without the entry makes git grep exit 1 with no output.
+			if (error.message.includes("memory git grep failed (exit 1,") && error.message.endsWith(": (no output)"))
+				return false;
+			throw error;
+		}
 	}
 
 	#parse(intent: Intent): DailyCaptureMutation {
@@ -233,6 +562,15 @@ export class MemoryClosureQueue {
 			return output.split("\n").find(Boolean);
 		} catch (error) {
 			if (error instanceof Error && error.message.includes("does not have any commits")) return undefined;
+			throw error;
+		}
+	}
+
+	async #headCommit(root: string): Promise<string | undefined> {
+		try {
+			return (await memoryGit(root, ["rev-parse", "--verify", "HEAD"])).trim();
+		} catch (error) {
+			if (error instanceof Error && error.message.includes("Needed a single revision")) return undefined;
 			throw error;
 		}
 	}

@@ -7,7 +7,7 @@ gajaeway ops restart-stack
 gajaeway ops restart-stack --status
 ```
 
-After `--status` reports success, check runtime health with `gajaeway ops cycle --wait 60 --json`. A gated first snapshot starts a bounded wait (1–300 seconds) for recovery. The command prints only the last snapshot and exits nonzero if any gate remains. Investigate those gates; a successful service restart alone does not prove runtime health. Omit `--wait` for an immediate snapshot.
+After services verify, the supervisor polls `ops.cycle` gates for a bounded settle window (default 90 seconds; override with `GAJAEWAY_RESTART_CYCLE_SETTLE_MS` from 0 to 300000 ms). Gates are never hidden: the receipt records `cycle: healthy|settled|blocked`, a cleared first read is reported as `settled` with its initial gates, and expiry with blocked gates fails the receipt and names each gate with its first-observed timestamp and elapsed duration. `gajaeway ops cycle --wait 60 --json` (1–300 seconds) remains available for a separate immediate check; a successful service restart alone does not prove runtime health. Once the replacement gateway confirms drain cancellation, the receipt records the released drain before cycle polling so a gateway restarting during the settle wait does not inherit the fence.
 
 The command acquires the `update` lease and returns after a detached supervisor is queued. It restarts the broker service, then the gateway, then its connected adapters and admin service. On Linux, systemd restarts the broker and gateway units; adapter/admin units follow the gateway dependency. On macOS, the supervisor kickstarts each managed job in that order. A gateway-only restart does not restart the broker.
 
