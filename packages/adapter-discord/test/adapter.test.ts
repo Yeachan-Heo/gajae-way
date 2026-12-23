@@ -634,6 +634,7 @@ test("delivery nonces are deterministic per delivery part and at most 25 charact
 	expect(base).toMatch(/^[0-9a-f]{25}$/);
 	expect(discordDeliveryNonce("delivery-1", 1)).not.toBe(base);
 	expect(discordDeliveryNonce("delivery-1", "voice")).not.toBe(base);
+	expect(discordDeliveryNonce("delivery-1", "warning")).not.toBe(base);
 	expect(discordDeliveryNonce("delivery-2", 0)).not.toBe(base);
 });
 
@@ -701,16 +702,20 @@ test("multi-part deliveries use distinct nonces and replays confirm the original
 	const text = "x".repeat(2_001);
 	await settleDiscordDelivery(gateway, discord, delivery(text));
 	await settleDiscordDelivery(gateway, discord, { ...delivery(text), duplicateWarning: true });
-	expect(calls).toHaveLength(4);
+	expect(calls).toHaveLength(5);
 	expect(calls.map((call) => call.nonce)).toEqual([
 		discordDeliveryNonce("delivery-1", 0),
 		discordDeliveryNonce("delivery-1", 1),
+		discordDeliveryNonce("delivery-1", "warning"),
 		discordDeliveryNonce("delivery-1", 0),
 		discordDeliveryNonce("delivery-1", 1),
 	]);
-	expect(new Set(calls.map((call) => call.nonce)).size).toBe(2);
+	expect(new Set(calls.map((call) => call.nonce)).size).toBe(3);
 	expect(calls.every((call) => call.enforceNonce === true)).toBe(true);
-	expect(originalByNonce.size).toBe(2);
+	// The warning cannot fit on the full first chunk, so it is its own create; both content
+	// chunks replay their original nonce and dedupe to the original messages.
+	expect(calls[2]?.content).toBe("[recovered - may be a duplicate]");
+	expect(originalByNonce.size).toBe(3);
 	expect(requests).toEqual([
 		{
 			verb: "delivery.confirm",
@@ -720,6 +725,172 @@ test("multi-part deliveries use distinct nonces and replays confirm the original
 			verb: "delivery.confirm",
 			params: { deliveryId: "delivery-1", platformMessageId: "message-0" },
 		},
+	]);
+});
+
+test("a recovered partial send on a 2,001-character reply posts only the unaccepted tail", async () => {
+	const requests: Array<{ verb: string; params: unknown }> = [];
+	const calls: Array<{ content: string; nonce: string; enforceNonce: boolean }> = [];
+	const created = new Map<string, { id: string; content: string }>();
+	let failTail = true;
+	const discord: DiscordClientLike = {
+		channels: {
+			fetch: async () => ({
+				send: async (payload: unknown) => {
+					const call = payload as { content: string; nonce: string; enforceNonce: boolean };
+					calls.push(call);
+					if (failTail && call.nonce === discordDeliveryNonce("delivery-1", 1)) {
+						failTail = false;
+						throw Object.assign(new Error("Missing Permissions"), { code: 50013 });
+					}
+					const existing = created.get(call.nonce);
+					if (existing) return existing;
+					const message = { id: `message-${created.size}`, content: call.content };
+					created.set(call.nonce, message);
+					return message;
+				},
+			}),
+		},
+	};
+	const gateway = mockGateway(requests);
+	const original = console.error;
+	console.error = () => {};
+	try {
+		await settleDiscordDelivery(gateway, discord, delivery("x".repeat(2_001)));
+		expect(requests).toEqual([
+			{
+				verb: "delivery.fail",
+				params: { deliveryId: "delivery-1", reason: "partial_send: Missing Permissions", ambiguous: true },
+			},
+		]);
+		requests.length = 0;
+		await settleDiscordDelivery(gateway, discord, { ...delivery("x".repeat(2_001)), duplicateWarning: true });
+	} finally {
+		console.error = original;
+	}
+	expect(calls.map((call) => call.nonce)).toEqual([
+		discordDeliveryNonce("delivery-1", 0),
+		discordDeliveryNonce("delivery-1", 1),
+		discordDeliveryNonce("delivery-1", "warning"),
+		discordDeliveryNonce("delivery-1", 0),
+		discordDeliveryNonce("delivery-1", 1),
+	]);
+	expect(calls.map((call) => call.content)).toEqual([
+		"x".repeat(2_000),
+		"x",
+		"[recovered - may be a duplicate]",
+		"x".repeat(2_000),
+		"x",
+	]);
+	// The accepted first chunk dedupes; the previously unaccepted chunk 1 is still the
+	// original 1-character tail, never shifted text from the accepted first chunk.
+	const createdContents = [...created.values()].map((message) => message.content);
+	expect(createdContents).toHaveLength(3);
+	expect(createdContents).toContain("[recovered - may be a duplicate]");
+	expect(createdContents.filter((content) => content !== "[recovered - may be a duplicate]")).toEqual([
+		"x".repeat(2_000),
+		"x",
+	]);
+	expect(calls.every((call) => call.enforceNonce === true)).toBe(true);
+	expect(requests).toEqual([
+		{ verb: "delivery.confirm", params: { deliveryId: "delivery-1", platformMessageId: "message-0" } },
+	]);
+});
+
+test("a recovered partial send on an exact 2,000-character multiple gains no trailing chunk", async () => {
+	const requests: Array<{ verb: string; params: unknown }> = [];
+	const calls: Array<{ content: string; nonce: string; enforceNonce: boolean }> = [];
+	const created = new Map<string, { id: string; content: string }>();
+	let failTail = true;
+	const discord: DiscordClientLike = {
+		channels: {
+			fetch: async () => ({
+				send: async (payload: unknown) => {
+					const call = payload as { content: string; nonce: string; enforceNonce: boolean };
+					calls.push(call);
+					if (failTail && call.nonce === discordDeliveryNonce("delivery-1", 1)) {
+						failTail = false;
+						throw Object.assign(new Error("Missing Permissions"), { code: 50013 });
+					}
+					const existing = created.get(call.nonce);
+					if (existing) return existing;
+					const message = { id: `message-${created.size}`, content: call.content };
+					created.set(call.nonce, message);
+					return message;
+				},
+			}),
+		},
+	};
+	const gateway = mockGateway(requests);
+	const original = console.error;
+	console.error = () => {};
+	try {
+		await settleDiscordDelivery(gateway, discord, delivery("y".repeat(4_000)));
+		requests.length = 0;
+		await settleDiscordDelivery(gateway, discord, { ...delivery("y".repeat(4_000)), duplicateWarning: true });
+	} finally {
+		console.error = original;
+	}
+	expect(calls.map((call) => call.nonce)).toEqual([
+		discordDeliveryNonce("delivery-1", 0),
+		discordDeliveryNonce("delivery-1", 1),
+		discordDeliveryNonce("delivery-1", "warning"),
+		discordDeliveryNonce("delivery-1", 0),
+		discordDeliveryNonce("delivery-1", 1),
+	]);
+	const createdContents = [...created.values()].map((message) => message.content);
+	expect(createdContents).toHaveLength(3);
+	expect(createdContents).toContain("[recovered - may be a duplicate]");
+	const textContents = createdContents.filter((content) => content !== "[recovered - may be a duplicate]");
+	expect(textContents).toEqual(["y".repeat(2_000), "y".repeat(2_000)]);
+	// No 33-character shifted chunk and no fresh trailing chunk past the original 4,000 chars.
+	expect(textContents.join("")).toBe("y".repeat(4_000));
+	expect(requests).toEqual([
+		{ verb: "delivery.confirm", params: { deliveryId: "delivery-1", platformMessageId: "message-0" } },
+	]);
+});
+
+test("a recovered replay of an exact 2,000-character multiple posts no new content chunk", async () => {
+	const requests: Array<{ verb: string; params: unknown }> = [];
+	const calls: Array<{ content: string; nonce: string; enforceNonce: boolean }> = [];
+	const originalByNonce = new Map<string, { id: string; content: string }>();
+	const discord: DiscordClientLike = {
+		channels: {
+			fetch: async () => ({
+				send: async (payload: unknown) => {
+					const call = payload as { content: string; nonce: string; enforceNonce: boolean };
+					calls.push(call);
+					const existing = originalByNonce.get(call.nonce);
+					if (existing) return existing;
+					const message = { id: `message-${originalByNonce.size}`, content: call.content };
+					originalByNonce.set(call.nonce, message);
+					return message;
+				},
+			}),
+		},
+	};
+	const gateway = mockGateway(requests);
+	await settleDiscordDelivery(gateway, discord, delivery("z".repeat(4_000)));
+	expect(requests).toEqual([
+		{ verb: "delivery.confirm", params: { deliveryId: "delivery-1", platformMessageId: "message-0" } },
+	]);
+	requests.length = 0;
+	await settleDiscordDelivery(gateway, discord, { ...delivery("z".repeat(4_000)), duplicateWarning: true });
+	expect(calls.map((call) => call.nonce)).toEqual([
+		discordDeliveryNonce("delivery-1", 0),
+		discordDeliveryNonce("delivery-1", 1),
+		discordDeliveryNonce("delivery-1", "warning"),
+		discordDeliveryNonce("delivery-1", 0),
+		discordDeliveryNonce("delivery-1", 1),
+	]);
+	const createdContents = [...originalByNonce.values()].map((message) => message.content);
+	expect(createdContents).toHaveLength(3);
+	expect(createdContents).toContain("[recovered - may be a duplicate]");
+	const textContents = createdContents.filter((content) => content !== "[recovered - may be a duplicate]");
+	expect(textContents).toEqual(["z".repeat(2_000), "z".repeat(2_000)]);
+	expect(textContents.join("")).toBe("z".repeat(4_000));
+	expect(requests).toEqual([
+		{ verb: "delivery.confirm", params: { deliveryId: "delivery-1", platformMessageId: "message-0" } },
 	]);
 });
 

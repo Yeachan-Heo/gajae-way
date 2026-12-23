@@ -124,6 +124,8 @@ export function monitorFailureDecision(
 	return strikes + 1 >= MONITOR_STRIKES ? { action: "reconnect" } : { action: "retry", strikes: strikes + 1 };
 }
 const DISCORD_MESSAGE_LIMIT = 2_000;
+const DISCORD_DUPLICATE_WARNING = "[recovered - may be a duplicate]";
+const DISCORD_DUPLICATE_WARNING_PREFIX = `${DISCORD_DUPLICATE_WARNING} `;
 // Discord clears the typing hint after ~10s, so refresh inside that window while a turn is running.
 const TYPING_REFRESH_MS = 7_000;
 // Hard ceiling above the gateway's 300s gjc turn timeout: a lost turn must not type forever.
@@ -188,9 +190,12 @@ const DISCORD_NONCE_MAX_LENGTH = 25;
  * for a few minutes, but within that window a replay carrying the same id and part is
  * returned the original message instead of creating a duplicate. It deliberately uses
  * only the delivery id and part, never the body: a replay's `[recovered - may be a
- * duplicate]` prefix changes the text but must still resolve to the original message.
+ * duplicate]` prefix changes the first part's text but must still resolve to the
+ * original message. Recovery keeps the original chunk boundaries (the warning is
+ * inlined only when it fits without moving a boundary, otherwise posted as its own
+ * `warning` part), so a part index always names the same logical payload on replay.
  */
-export function discordDeliveryNonce(deliveryId: string, part: number | "voice"): string {
+export function discordDeliveryNonce(deliveryId: string, part: number | "voice" | "warning"): string {
 	return createHash("sha256").update(`${deliveryId}:${part}`).digest("hex").slice(0, DISCORD_NONCE_MAX_LENGTH);
 }
 
@@ -949,6 +954,14 @@ function endDiscordWorkingState(
  * Body, e.g. a non-snowflake id) fails before anything posts, so the part is resent once without
  * the reference instead of losing the text (#763).
  */
+function discordMessageId(message: unknown): string | undefined {
+	// A deduplicated create returns the original message; its id is the one that was
+	// actually posted, and the delivery still settles as sent even if the body differs.
+	return message && typeof message === "object" && "id" in message && typeof message.id === "string"
+		? message.id
+		: undefined;
+}
+
 async function sendFirstDiscordPart(
 	channel: DiscordTextChannelLike,
 	part: { content: string; files?: readonly unknown[] },
@@ -969,9 +982,7 @@ async function sendFirstDiscordPart(
 		);
 		msg = await channel.send(plain);
 	}
-	// A deduplicated create returns the original message; its id is the one that was
-	// actually posted, and the delivery still settles as sent even if the body differs.
-	return msg && typeof msg === "object" && "id" in msg && typeof msg.id === "string" ? msg.id : undefined;
+	return discordMessageId(msg);
 }
 
 export async function settleDiscordDelivery(
@@ -1000,10 +1011,9 @@ export async function settleDiscordDelivery(
 		const { channel, notice } = await resolveDeliveryChannel(discord, message.origin, deliveryId);
 		resolved = true;
 		const parsed = parseDiscordMedia(message.text);
-		const body = message.duplicateWarning ? `[recovered - may be a duplicate] ${parsed.text}` : parsed.text;
 		const mediaResult = await loadDiscordMedia(parsed.paths, mediaDirectories);
 		const fileNotes = mediaResult.failures.map((f) => `(file not sent: ${basename(f.path)} - ${f.reason})`).join("\n");
-		const fullBody = fileNotes ? (body ? `${body}\n${fileNotes}` : fileNotes) : body;
+		const fullBody = fileNotes ? (parsed.text ? `${parsed.text}\n${fileNotes}` : fileNotes) : parsed.text;
 		const text = notice ? `${notice}\n${fullBody}` : fullBody;
 		if (mediaResult.failures.length > 0) {
 			console.log(
@@ -1012,21 +1022,40 @@ export async function settleDiscordDelivery(
 		}
 		const chunks = text === "" ? [] : chunkDiscordMessage(text);
 		const files = mediaResult.attachments;
-		// Reply-threading applies to the first send only. A reply reference points into the thread, so
+		const warningPrefix = message.duplicateWarning ? DISCORD_DUPLICATE_WARNING_PREFIX : undefined;
+		// Recovery must not repartition the reply: a shifted chunk would carry text already
+		// posted under an earlier part. Inline the warning only when it fits in chunk 0;
+		// otherwise post it as its own part and keep every text chunk byte-identical.
+		const inlineWarning =
+			warningPrefix !== undefined &&
+			chunks.length > 0 &&
+			(chunks[0] as string).length + warningPrefix.length <= DISCORD_MESSAGE_LIMIT;
+		const warningStandalone =
+			warningPrefix !== undefined && !inlineWarning && !(files.length > 0 && chunks.length === 0);
+		// Reply-threading applies to the first content part only. A reply reference points into the thread, so
 		// it is dropped on parent fallback (notice).
 		const reference = message.replyToMessageId && !notice ? message.replyToMessageId : undefined;
 		try {
+			if (warningStandalone) {
+				const warningMessage = await channel.send({
+					content: DISCORD_DUPLICATE_WARNING,
+					nonce: discordDeliveryNonce(deliveryId, "warning"),
+					enforceNonce: true,
+				});
+				firstMessageId = discordMessageId(warningMessage);
+			}
 			if (files.length > 0 && chunks.length === 0) {
 				firstMessageId = await sendFirstDiscordPart(
 					channel,
-					{ files, content: "" },
+					{ files, content: warningPrefix ? DISCORD_DUPLICATE_WARNING : "" },
 					reference,
 					discordDeliveryNonce(deliveryId, 0),
 				);
 				sentParts++;
 			} else {
 				for (let index = 0; index < chunks.length; index++) {
-					const chunk = chunks[index] as string;
+					const baseChunk = chunks[index] as string;
+					const chunk = index === 0 && inlineWarning ? `${warningPrefix}${baseChunk}` : baseChunk;
 					const nonce = discordDeliveryNonce(deliveryId, index);
 					if (index === 0)
 						firstMessageId = await sendFirstDiscordPart(
