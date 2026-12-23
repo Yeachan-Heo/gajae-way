@@ -66,6 +66,7 @@ function gatewayConfig(mirrorChannels: GatewayConfig["threadSummonMirror"]): Gat
 		socketPath: join(directory, "gateway.sock"),
 		dbPath: join(directory, "gateway.db"),
 		logVerbosity: "info",
+		locale: "ko",
 		channels,
 		...(mirrorChannels ? { threadSummonMirror: mirrorChannels } : {}),
 	};
