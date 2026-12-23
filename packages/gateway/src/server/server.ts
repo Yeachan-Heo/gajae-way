@@ -4186,10 +4186,17 @@ async function sendChat(
 			);
 			setTimeout(() => exit(RESTART_EXIT_CODE), RESTART_HARD_EXIT_MS).unref();
 		})()
-			.catch((error: unknown) => {
+			.catch(async (error: unknown) => {
 				const recoveryId = runtime.committedRestartDrainRecoveryIds.get(ownerRestartId);
 				if (recoveryId !== undefined)
 					restoreCommittedRestartDrain(runtime, ownerRestartId, recoveryId, "owner_drain_error");
+				else {
+					try {
+						await runtime.personaSessions.cancelRestartDrain(ownerRestartId);
+					} catch (cancelError) {
+						console.error(`owner restart drain cancellation failed: ${diagnostic(cancelError)}`);
+					}
+				}
 				console.error(`owner restart drain failed: ${diagnostic(error)}`);
 			})
 			.finally(() => {
