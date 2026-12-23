@@ -4357,6 +4357,41 @@ export class MonitorPropagator {
 						},
 						this.#now(),
 					);
+				} else if (monitor && target && batchId) {
+					// A pre-upgrade crash can leave a queued delivery whose payload was
+					// written before the language guard existed. Validate the actual
+					// pending payload before replay; inflight/ambiguous/terminal rows are
+					// never rewritten or duplicated.
+					for (const delivery of this.#database.outbox.pendingForTurn(batchId)) {
+						let payload: ChatMessagePayload;
+						try {
+							payload = JSON.parse(delivery.payloadJson) as ChatMessagePayload;
+						} catch {
+							continue;
+						}
+						if (typeof payload.text !== "string") continue;
+						const audience = delivery.originKey;
+						const languageContract = parseMonitorLanguageContract(
+							this.#database.core.metaGet(languageContractKey(eventId)),
+						);
+						const targetLanguage =
+							languageContract?.originKey === audience
+								? languageContract.locale
+								: this.#localization.resolveLocale(this.#database.inbox.latestHumanBody(audience));
+						const violation = checkKanaGuard(payload.text, targetLanguage);
+						if (!violation) continue;
+						console.error(
+							`monitor language guard withheld note monitor=${monitor.monitorId} target=${audience} kana=${violation.kanaCount}/${violation.letterCount} ratio=${violation.kanaRatio.toFixed(3)}`,
+						);
+						const rewritten = monitorDelivery(
+							target,
+							payload.origin ?? target.origin,
+							payload.turnId ?? batchId,
+							delivery.deliveryId,
+							this.#localization.renderForLocale("reply.withheld.language", targetLanguage),
+						);
+						this.#database.outbox.rewritePendingPayload(tx, delivery.deliveryId, JSON.stringify(rewritten));
+					}
 				}
 				if (regressed || recovered) this.#database.monitors.eventUpdate(tx, eventId, "authored", batchId);
 			}

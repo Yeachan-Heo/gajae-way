@@ -457,6 +457,185 @@ test("stored-output recovery revalidates against the current publication target 
 	}
 });
 
+for (const scenario of [
+	{
+		label: "mismatched",
+		note: "요약을 한국어로 전달했습니다.",
+		expected: EN_CATALOG["reply.withheld.language"],
+	},
+	{
+		label: "matching",
+		note: "The deploy is blocked on release r-1.",
+		expected: "The deploy is blocked on release r-1.",
+	},
+]) {
+	test(`pending pre-upgrade monitor outbox recovery replays a ${scenario.label}-language row through the language guard`, async () => {
+		const directory = await mkdtemp(join(tmpdir(), `gajaeway-monitor-pending-upgrade-${scenario.label}-`));
+		try {
+			const database = await Store.open(join(directory, "gateway.db"));
+			const registry = new MonitorRegistry(database);
+			const target = {
+				platform: "discord",
+				kind: "channel",
+				conversationId: `pending-${scenario.label}-room`,
+			} as const;
+			database.transaction((tx) =>
+				database.inbox.enqueue(tx, {
+					messageId: "en-human",
+					originKey: originKey(target),
+					originRefJson: JSON.stringify(target),
+					body: "Please report the result here in English.",
+				}),
+			);
+			const monitor = registry.add({
+				name: `pending-upgrade-${scenario.label}`,
+				trigger: { kind: "cron", schedule: "*/5 * * * *" },
+				eventTypes: ["deploy.blocked"],
+				reportTo: target,
+				publication: { kind: "target", target: { origin: target } },
+			});
+			const eventId = crypto.randomUUID();
+			const batchId = crypto.randomUUID();
+			const deliveryId = crypto.randomUUID();
+			const queued: ChatMessagePayload = {
+				turnId: batchId,
+				origin: target,
+				role: "assistant",
+				text: scenario.note,
+				final: true,
+				deliveryId,
+			};
+			database.transaction((tx) => {
+				database.monitors.eventCreate(tx, {
+					eventId,
+					monitorId: monitor.monitorId,
+					eventType: "deploy.blocked",
+					payloadJson: "{}",
+					firedAt: new Date().toISOString(),
+				});
+				expect(database.monitors.authorFenced(tx, eventId, "", scenario.note, false)).toBe(true);
+				database.core.metaSet(
+					`monitor_language_contract:${eventId}`,
+					JSON.stringify({ locale: "en", originKey: originKey(target) }),
+				);
+				database.monitors.eventUpdate(tx, eventId, "authored", batchId);
+				expect(
+					database.outbox.enqueue(tx, {
+						deliveryId,
+						turnId: batchId,
+						originKey: originKey(target),
+						payloadJson: JSON.stringify(queued),
+					}),
+				).toBe(true);
+			});
+			const delivery = new DeliveryService(database);
+			const delivered: ChatMessagePayload[] = [];
+			const pipeline = new MonitorPropagator({
+				database,
+				registry,
+				sessionPort: new ScriptedSessionPort(),
+				memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+				delivery,
+				emit: () => {},
+				deliver: (payload) => delivered.push(payload),
+			});
+			await pipeline.reconcile();
+			expect(delivered).toHaveLength(0);
+			const rows = database.outbox.rows();
+			expect(rows).toHaveLength(1);
+			expect(rows[0]).toMatchObject({ delivery_id: deliveryId, state: "pending" });
+			const replayed = delivery.redeliveries();
+			expect(replayed).toHaveLength(1);
+			expect(replayed[0]?.deliveryId).toBe(deliveryId);
+			expect(replayed[0]?.text).toBe(scenario.expected);
+			if (scenario.label === "mismatched") expect(replayed[0]?.text).not.toContain(scenario.note);
+			await pipeline.drain();
+			database.close();
+		} finally {
+			await rm(directory, { recursive: true, force: true });
+		}
+	});
+}
+
+for (const state of ["inflight", "failed_ambiguous"] as const) {
+	test(`pending-delivery recovery leaves ${state} monitor deliveries untouched`, async () => {
+		const directory = await mkdtemp(join(tmpdir(), `gajaeway-monitor-untouched-${state}-`));
+		try {
+			const database = await Store.open(join(directory, "gateway.db"));
+			const registry = new MonitorRegistry(database);
+			const target = { platform: "discord", kind: "channel", conversationId: `untouched-${state}-room` } as const;
+			database.transaction((tx) =>
+				database.inbox.enqueue(tx, {
+					messageId: "en-human",
+					originKey: originKey(target),
+					originRefJson: JSON.stringify(target),
+					body: "Please report the result here in English.",
+				}),
+			);
+			const monitor = registry.add({
+				name: `untouched-${state}`,
+				trigger: { kind: "cron", schedule: "*/5 * * * *" },
+				eventTypes: ["deploy.blocked"],
+				reportTo: target,
+				publication: { kind: "target", target: { origin: target } },
+			});
+			const eventId = crypto.randomUUID();
+			const batchId = crypto.randomUUID();
+			const deliveryId = crypto.randomUUID();
+			const note = "요약을 한국어로 전달했습니다.";
+			const queued: ChatMessagePayload = {
+				turnId: batchId,
+				origin: target,
+				role: "assistant",
+				text: note,
+				final: true,
+				deliveryId,
+			};
+			database.transaction((tx) => {
+				database.monitors.eventCreate(tx, {
+					eventId,
+					monitorId: monitor.monitorId,
+					eventType: "deploy.blocked",
+					payloadJson: "{}",
+					firedAt: new Date().toISOString(),
+				});
+				expect(database.monitors.authorFenced(tx, eventId, "", note, false)).toBe(true);
+				database.monitors.eventUpdate(tx, eventId, "authored", batchId);
+				expect(
+					database.outbox.enqueue(tx, {
+						deliveryId,
+						turnId: batchId,
+						originKey: originKey(target),
+						payloadJson: JSON.stringify(queued),
+					}),
+				).toBe(true);
+				if (state === "inflight") database.outbox.markInflight(tx, deliveryId);
+				else database.outbox.fail(tx, deliveryId, true, "timeout");
+			});
+			const delivered: ChatMessagePayload[] = [];
+			const pipeline = new MonitorPropagator({
+				database,
+				registry,
+				sessionPort: new ScriptedSessionPort(),
+				memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+				delivery: new DeliveryService(database),
+				emit: () => {},
+				deliver: (payload) => delivered.push(payload),
+			});
+			await pipeline.reconcile();
+			expect(delivered).toHaveLength(0);
+			const rows = database.outbox.rows();
+			expect(rows).toHaveLength(1);
+			expect(rows[0]).toMatchObject({ delivery_id: deliveryId, state });
+			expect(JSON.parse(rows[0]?.payload_json ?? "{}").text).toBe(note);
+			await pipeline.drain();
+			database.close();
+		} finally {
+			await rm(directory, { recursive: true, force: true });
+		}
+	});
+}
+
 test("a monitor's instruction reaches the authoring prompt and survives a store round-trip", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-instruction-"));
 	try {

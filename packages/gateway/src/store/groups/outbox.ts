@@ -548,6 +548,31 @@ export class OutboxGroup {
 		return this.#db.prepare("SELECT 1 FROM deliveries WHERE turn_id = ? LIMIT 1").get(turnId) != null;
 	}
 
+	/** Queued, not-yet-sent deliveries for one turn; recovery validates them before replay. */
+	pendingForTurn(turnId: string): DeliveryRow[] {
+		return (
+			this.#db
+				.prepare(
+					`SELECT ${DELIVERY_COLUMNS} FROM deliveries WHERE turn_id = ? AND state = 'pending' ORDER BY created_at, delivery_id`,
+				)
+				.all(turnId) as DeliveryDbRow[]
+		).map((row) => this.#toRow(row));
+	}
+
+	/**
+	 * Replace the payload of a queued delivery before it has been sent. Inflight,
+	 * ambiguous, and terminal rows are never rewritten: their content may already
+	 * have reached the adapter.
+	 */
+	rewritePendingPayload(tx: WriteTx, deliveryId: string, payloadJson: string): boolean {
+		const changed =
+			this.#db
+				.prepare("UPDATE deliveries SET payload_json = ? WHERE delivery_id = ? AND state = 'pending'")
+				.run(tx, payloadJson, deliveryId).changes === 1;
+		if (changed) this.#journal.record(tx, "delivery", deliveryId, "delivery_queued");
+		return changed;
+	}
+
 	terminalForTurns(turnIds: readonly string[]): Array<{ delivery_id: string; turn_id: string; state: string }> {
 		const ids = [...new Set(turnIds)];
 		if (ids.length === 0) return [];
