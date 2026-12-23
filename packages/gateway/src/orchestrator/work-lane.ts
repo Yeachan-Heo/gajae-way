@@ -6186,6 +6186,15 @@ function monitorRepoScope(
 	return { token };
 }
 
+/** Only a monitor with a validated canonical repository scope can authorize lane disposal. */
+export function monitorHasRepositoryDisposalAuthority(monitor: {
+	readonly name: string;
+	readonly eventTypes: readonly string[];
+	readonly canonicalRepository?: string | null;
+}): boolean {
+	return monitorRepoScope(monitor.name, JSON.stringify(monitor.eventTypes), monitor.canonicalRepository)?.identity !== undefined;
+}
+
 /**
  * Local-path fallback for lanes that persist no repository, after persisted
  * path evidence has been checked. Names are matched case-insensitively. A

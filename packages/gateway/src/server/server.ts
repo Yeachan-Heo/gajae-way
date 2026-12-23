@@ -149,7 +149,13 @@ import {
 	deterministicPostDeliveryId,
 	deterministicTerminalDeliveryId,
 } from "../orchestrator/tail-runner";
-import { getServiceDirectory, laneLastCommits, utf8Prefix, WorkLaneManager } from "../orchestrator/work-lane";
+import {
+	getServiceDirectory,
+	laneLastCommits,
+	monitorHasRepositoryDisposalAuthority,
+	utf8Prefix,
+	WorkLaneManager,
+} from "../orchestrator/work-lane";
 import { buildSessionBootstrap } from "../persona/bootstrap";
 import { PersonaLoader } from "../persona/persona";
 import { monitorRepoFollowupTokens } from "../repository-identity";
@@ -3192,6 +3198,14 @@ async function handleRequest(
 				throw new ProtocolError(
 					"unauthorized",
 					"monitor.test is not available to adapter connections for continuous-coverage monitors",
+				);
+			if (
+				monitorHasRepositoryDisposalAuthority(monitor) &&
+				!monitorOperatorAuthority(connection, options.database, runtime)
+			)
+				throw new ProtocolError(
+					"unauthorized",
+					"monitor.test for a repository-disposal monitor requires the owner operator",
 				);
 			const eventId = runtime.monitors.submit(
 				params.monitorId,

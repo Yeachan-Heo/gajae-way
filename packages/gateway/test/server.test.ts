@@ -6592,6 +6592,19 @@ test("monitor.add and monitor.update require owner operator authority for hosted
 			const monitorId = added?.result?.monitorId as string;
 			expect(typeof monitorId).toBe("string");
 			expect(f.database.monitors.row(monitorId)?.canonical_repository).toBe("acme/clawhip");
+			const deniedTest = await request(other, "monitor.test", {
+				monitorId,
+				eventType: spec.eventTypes[0],
+				payload: {},
+			});
+			expect(deniedTest).toMatchObject({ error: { code: "unauthorized" } });
+			const invalidTest = await request(invalid, "monitor.test", { monitorId });
+			expect(invalidTest).toMatchObject({ error: { code: "unauthorized" } });
+			const adapterTest = await request(adapter, "monitor.test", { monitorId });
+			expect(adapterTest).toMatchObject({ error: { code: "unauthorized" } });
+			const ownerTest = await request(owner, "monitor.test", { monitorId });
+			expect(ownerTest?.error).toBeUndefined();
+			expect(ownerTest?.result).toMatchObject({ eventId: expect.any(String) });
 			const deniedUpdate = await request(other, "monitor.update", { monitorId, enabled: false });
 			expect(deniedUpdate).toMatchObject({ error: { code: "unauthorized" } });
 			const adapterUpdate = await request(adapter, "monitor.update", { monitorId, enabled: false });
