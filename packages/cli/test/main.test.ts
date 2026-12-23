@@ -1494,6 +1494,23 @@ describe("cycle rendering", () => {
 		).join("\n");
 		expect(lines).toContain("gates: stale_session_identity, memory_closure_blocked");
 	});
+	test("ops cycle --json preserves per-gate observed-since attribution", async () => {
+		const result = cycleResult({
+			phase: "degraded",
+			gates: ["stale_session_identity"],
+			gateObservations: [
+				{
+					gate: "stale_session_identity",
+					observedSince: "2026-08-25T23:00:00.000Z",
+					sampledAgeMs: 3_600_000,
+					basis: "sampled",
+				},
+			],
+		});
+		const output = await runOpsCycleCli(result, ["--json"]);
+		expect(JSON.parse(output.lines[0] ?? "{}").gateObservations).toEqual(result.gateObservations);
+		expect(output.exitCode).toBe(1);
+	});
 	test("active gates render sampled observed-since age, never continuous degraded duration", () => {
 		const lines = renderCycle(
 			cycleResult({
