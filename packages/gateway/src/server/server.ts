@@ -1519,6 +1519,12 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		},
 		() => console.info("reconcile_sweep_skipped subsystem=lane reason=in_flight"),
 	);
+	const memoryReconcile = skipWhileInFlight(
+		async () => {
+			await memory.redriveQuarantined();
+		},
+		() => console.info("reconcile_sweep_skipped subsystem=memory reason=in_flight"),
+	);
 	const reconcileTimer = setInterval(() => {
 		try {
 			const persistenceError = runtime.cycle.observeGateEpisodes();
@@ -1529,6 +1535,9 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		}
 		alertSilentOrigins(runtime, originSilent);
 		void monitors.reconcile();
+		void memoryReconcile().catch((error: unknown) =>
+			console.error(`memory quarantine redrive failed: ${diagnostic(error)}`),
+		);
 		void personaReconcile().catch((error: unknown) =>
 			console.error(`persona recovery sweep failed: ${diagnostic(error)}`),
 		);
