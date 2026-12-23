@@ -113,9 +113,7 @@ function messages(client: { frames: any[] }): any[] {
 
 /** Non-reaction chat.message events actually broadcast to this client for the parent root. */
 function parentSends(client: { frames: any[] }): any[] {
-	return messages(client).filter(
-		(frame) => frame.payload.origin?.conversationId === PARENT && !frame.payload.reaction,
-	);
+	return messages(client).filter((frame) => frame.payload.origin?.conversationId === PARENT && !frame.payload.reaction);
 }
 
 async function confirmDelivery(
@@ -444,7 +442,10 @@ test("after the turn is fully settled, redelivering the identical summon message
 			engagement: { mentioned: false, group: true, authorId: SUMMON_AUTHOR },
 		},
 	});
-	await eventually(() => client2.frames.some((frame) => frame.id === "summon-redelivered"), "redelivery did not respond");
+	await eventually(
+		() => client2.frames.some((frame) => frame.id === "summon-redelivered"),
+		"redelivery did not respond",
+	);
 	await Bun.sleep(150);
 	expect(port.sends).toHaveLength(1);
 	expect(parentSends(client1).length + parentSends(client2).length).toBe(1);
