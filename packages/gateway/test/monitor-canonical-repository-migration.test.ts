@@ -74,8 +74,8 @@ test("schema 67 databases migrate cleanly to nullable monitor canonical reposito
 				},
 				{ canonicalRepositoryAuthority: true },
 			);
-			expect(bound.canonicalRepository).toBe("Remote:github.com/acme/clawhip");
-			expect(reopened.monitors.row(bound.monitorId)?.canonical_repository).toBe("Remote:github.com/acme/clawhip");
+			expect(bound.canonicalRepository).toBe(":remote:github.com/acme/clawhip");
+			expect(reopened.monitors.row(bound.monitorId)?.canonical_repository).toBe(":remote:github.com/acme/clawhip");
 			expect(() =>
 				reopenedRegistry.update(
 					{
@@ -94,7 +94,7 @@ test("schema 67 databases migrate cleanly to nullable monitor canonical reposito
 					{ canonicalRepositoryAuthority: true },
 				),
 			).toThrow("cannot be cleared");
-			expect(reopened.monitors.row(bound.monitorId)?.canonical_repository).toBe("Remote:github.com/acme/clawhip");
+			expect(reopened.monitors.row(bound.monitorId)?.canonical_repository).toBe(":remote:github.com/acme/clawhip");
 		} finally {
 			reopened.close();
 		}
@@ -104,22 +104,30 @@ test("schema 67 databases migrate cleanly to nullable monitor canonical reposito
 });
 
 test("repository identity keeps remote folding while separating local paths and file URLs", () => {
-	expect(normalizeRepositoryIdentity("https://github.com/Acme/Clawhip.git")).toBe("Remote:github.com/acme/clawhip");
-	expect(normalizeRepositoryIdentity("git@github.com:Acme/Clawhip.git")).toBe("Remote:github.com/acme/clawhip");
-	expect(normalizeRepositoryIdentity("/srv/repositories/Acme/Clawhip")).toBe("Local:srv/repositories/Acme/Clawhip");
-	expect(normalizeRepositoryIdentity("/srv/repositories/acme/clawhip")).toBe("Local:srv/repositories/acme/clawhip");
+	expect(normalizeRepositoryIdentity("https://github.com/Acme/Clawhip.git")).toBe(":remote:github.com/acme/clawhip");
+	expect(normalizeRepositoryIdentity("git@github.com:Acme/Clawhip.git")).toBe(":remote:github.com/acme/clawhip");
+	expect(normalizeRepositoryIdentity("/srv/repositories/Acme/Clawhip")).toBe(":local:srv/repositories/Acme/Clawhip");
+	expect(normalizeRepositoryIdentity("/srv/repositories/acme/clawhip")).toBe(":local:srv/repositories/acme/clawhip");
 	expect(normalizeRepositoryIdentity("/srv/repositories/Acme/Clawhip")).not.toBe(
 		normalizeRepositoryIdentity("/srv/repositories/acme/clawhip"),
 	);
 	const fileUpper = normalizeRepositoryIdentity("file:///srv/Acme/repo.git");
 	const fileLower = normalizeRepositoryIdentity("file:///srv/acme/repo.git");
-	expect(fileUpper).toBe("Local:srv/Acme/repo");
-	expect(fileLower).toBe("Local:srv/acme/repo");
+	expect(fileUpper).toBe(":local:srv/Acme/repo.git");
+	expect(fileLower).toBe(":local:srv/acme/repo.git");
 	expect(fileUpper).not.toBe(fileLower);
 	expect(normalizeRepositoryIdentity(fileUpper!)).toBe(fileUpper);
-	expect(fileUpper).toBe(normalizeRepositoryIdentity("/srv/Acme/repo"));
+	expect(fileUpper).toBe(normalizeRepositoryIdentity("/srv/Acme/repo.git"));
+	// Local filesystem identities preserve the literal final component, so a
+	// checkout named `repo.git` and one named `repo` never alias.
+	const plainLocal = normalizeRepositoryIdentity("/srv/repos/Acme/Clawhip");
+	const gitSuffixedLocal = normalizeRepositoryIdentity("/srv/repos/Acme/Clawhip.git");
+	expect(plainLocal).toBe(":local:srv/repos/Acme/Clawhip");
+	expect(gitSuffixedLocal).toBe(":local:srv/repos/Acme/Clawhip.git");
+	expect(plainLocal).not.toBe(gitSuffixedLocal);
+	expect(repositoryIdentitiesMatch("/srv/repos/Acme/Clawhip", "/srv/repos/Acme/Clawhip.git")).toBe(false);
 	const remoteWithLocalShape = normalizeRepositoryIdentity("https://host/srv/repo.git");
-	expect(remoteWithLocalShape).toBe("Remote:host/srv/repo");
+	expect(remoteWithLocalShape).toBe(":remote:host/srv/repo");
 	expect(remoteWithLocalShape).not.toBe(normalizeRepositoryIdentity("/srv/repo"));
 	// A remote path name that looks like the local kind prefix cannot alias a local path.
 	expect(normalizeRepositoryIdentity("https://host/local:/srv/repo.git")).not.toBe(
@@ -128,18 +136,27 @@ test("repository identity keeps remote folding while separating local paths and 
 });
 
 test("repository identity includes forge hosts, expands home and decodes file URLs", () => {
-	expect(normalizeRepositoryIdentity("https://forge-b.example/acme/repo")).toBe("Remote:forge-b.example/acme/repo");
+	expect(normalizeRepositoryIdentity("https://forge-b.example/acme/repo")).toBe(":remote:forge-b.example/acme/repo");
 	expect(normalizeRepositoryIdentity("https://forge-b.example/acme/repo")).not.toBe(
 		normalizeRepositoryIdentity("https://github.com/acme/repo"),
 	);
 	expect(repositoryIdentitiesMatch("https://forge-b.example/acme/repo", "https://github.com/acme/repo")).toBe(false);
+	// Unknown hosts preserve remote path case; only documented case-insensitive
+	// providers fold owner/repo paths.
+	expect(normalizeRepositoryIdentity("https://forge.example/Acme/Repo.git")).toBe(":remote:forge.example/Acme/Repo");
+	expect(normalizeRepositoryIdentity("https://forge.example/acme/repo.git")).toBe(":remote:forge.example/acme/repo");
+	expect(normalizeRepositoryIdentity("git@forge.example:Acme/Repo.git")).toBe(":remote:forge.example/Acme/Repo");
+	expect(repositoryIdentitiesMatch("https://forge.example/Acme/Repo.git", "https://forge.example/acme/repo.git")).toBe(
+		false,
+	);
+	expect(normalizeRepositoryIdentity("https://github.com/Acme/Repo.git")).toBe(":remote:github.com/acme/repo");
 	// Bare owner/repo tokens remain host-agnostic.
 	expect(repositoryIdentitiesMatch("acme/repo", "https://github.com/acme/repo")).toBe(true);
 	expect(repositoryIdentitiesMatch("https://github.com/acme/repo", "https://github.com/acme/repo")).toBe(true);
 
 	const tilde = normalizeRepositoryIdentity("~/Acme/repo");
 	expect(tilde).toBe(
-		`Local:${homedir()
+		`:local:${homedir()
 			.split(/[\\/]+/)
 			.filter(Boolean)
 			.join("/")}/Acme/repo`,
@@ -148,18 +165,35 @@ test("repository identity includes forge hosts, expands home and decodes file UR
 	expect(repositoryPathMatchesIdentity(join(homedir(), "Acme", "repo"), tilde!)).toBe(true);
 
 	const encodedFile = normalizeRepositoryIdentity("file:///srv/Acme%20Group/repo.git");
-	expect(encodedFile).toBe(normalizeRepositoryIdentity("/srv/Acme Group/repo"));
-	expect(encodedFile).toBe("Local:srv/Acme Group/repo");
-	expect(repositoryPathMatchesIdentity("/srv/Acme Group/repo", encodedFile!)).toBe(true);
+	expect(encodedFile).toBe(normalizeRepositoryIdentity("/srv/Acme Group/repo.git"));
+	expect(encodedFile).toBe(":local:srv/Acme Group/repo.git");
+	expect(repositoryPathMatchesIdentity("/srv/Acme Group/repo.git", encodedFile!)).toBe(true);
 });
 
-test("local repository identity paths compare in full while remote identities suffix-match", () => {
+test("local repository identity paths compare in full while hostless remote tokens suffix-match", () => {
 	const identity = normalizeRepositoryIdentity("/srv/repos/acme/repo")!;
-	expect(identity).toBe("Local:srv/repos/acme/repo");
+	expect(identity).toBe(":local:srv/repos/acme/repo");
 	expect(repositoryPathMatchesIdentity("/srv/repos/acme/repo", identity)).toBe(true);
 	expect(repositoryPathMatchesIdentity("/tmp/srv/repos/acme/repo", identity)).toBe(false);
-	const remote = normalizeRepositoryIdentity("https://github.com/acme/repo")!;
-	expect(repositoryPathMatchesIdentity("/tmp/srv/repos/acme/repo", remote)).toBe(true);
+	// A hosted scope carries a forge host that a local cwd path cannot prove.
+	const hostedRemote = normalizeRepositoryIdentity("https://github.com/acme/repo")!;
+	expect(repositoryPathMatchesIdentity("/tmp/srv/repos/acme/repo", hostedRemote)).toBe(false);
+	expect(
+		repositoryPathMatchesIdentity("/srv/acme/clawhip", normalizeRepositoryIdentity("https://github.com/acme/clawhip")!),
+	).toBe(false);
+	const hostlessRemote = normalizeRepositoryIdentity("acme/repo")!;
+	expect(repositoryPathMatchesIdentity("/tmp/srv/repos/acme/repo", hostlessRemote)).toBe(true);
+});
+
+test("raw SCP Remote: input stays distinct from internal typed identities", () => {
+	const rawScp = normalizeRepositoryIdentity("Remote:/acme/repo")!;
+	expect(rawScp).toBe(":remote:remote/acme/repo");
+	expect(normalizeRepositoryIdentity(rawScp)).toBe(rawScp);
+	expect(repositoryIdentitiesMatch("Remote:/acme/repo", "https://github.com/acme/repo.git")).toBe(false);
+	expect(normalizeRepositoryIdentity("Local:/srv/repo")).toBe(":remote:local/srv/repo");
+	const github = normalizeRepositoryIdentity("https://github.com/acme/repo.git")!;
+	expect(normalizeRepositoryIdentity(github)).toBe(github);
+	expect(repositoryIdentitiesMatch(github, "https://github.com/Acme/Repo.git")).toBe(true);
 });
 
 test("monitor canonicalRepository rejects a contradictory event token", async () => {
@@ -225,10 +259,10 @@ test("monitor creation accepts canonical repository URL, SCP remote and local pa
 		try {
 			const registry = new MonitorRegistry(store);
 			for (const [label, canonicalRepository, expected] of [
-				["url", "https://github.com/Acme/Clawhip.git", "Remote:github.com/acme/clawhip"],
-				["scp", "git@github.com:Acme/Clawhip.git", "Remote:github.com/acme/clawhip"],
-				["host", "github.com:Acme/Clawhip", "Remote:github.com/acme/clawhip"],
-				["local", "/srv/repos/Acme/Clawhip", "Local:srv/repos/Acme/Clawhip"],
+				["url", "https://github.com/Acme/Clawhip.git", ":remote:github.com/acme/clawhip"],
+				["scp", "git@github.com:Acme/Clawhip.git", ":remote:github.com/acme/clawhip"],
+				["host", "github.com:Acme/Clawhip", ":remote:github.com/acme/clawhip"],
+				["local", "/srv/repos/Acme/Clawhip", ":local:srv/repos/Acme/Clawhip"],
 			] as const) {
 				const record = registry.add(
 					{
@@ -251,8 +285,8 @@ test("monitor creation accepts canonical repository URL, SCP remote and local pa
 				},
 				{ canonicalRepositoryAuthority: true },
 			);
-			expect(nested.canonicalRepository).toBe("Remote:github.com/group-a/team/repo");
-			expect(store.monitors.row(nested.monitorId)?.canonical_repository).toBe("Remote:github.com/group-a/team/repo");
+			expect(nested.canonicalRepository).toBe(":remote:github.com/group-a/team/repo");
+			expect(store.monitors.row(nested.monitorId)?.canonical_repository).toBe(":remote:github.com/group-a/team/repo");
 			expect(() =>
 				registry.add(
 					{
@@ -348,20 +382,20 @@ test("monitor canonical repository scope cannot be replaced under an existing mo
 				},
 				{ canonicalRepositoryAuthority: true },
 			);
-			expect(created.canonicalRepository).toBe("Remote:github.com/org-a/repo");
+			expect(created.canonicalRepository).toBe(":remote:github.com/org-a/repo");
 			expect(() =>
 				registry.update(
 					{ monitorId: created.monitorId, canonicalRepository: "https://github.com/org-b/repo.git" },
 					{ canonicalRepositoryAuthority: true },
 				),
 			).toThrow("immutable");
-			expect(store.monitors.row(created.monitorId)?.canonical_repository).toBe("Remote:github.com/org-a/repo");
+			expect(store.monitors.row(created.monitorId)?.canonical_repository).toBe(":remote:github.com/org-a/repo");
 			expect(
 				registry.update(
 					{ monitorId: created.monitorId, canonicalRepository: "git@github.com:ORG-A/Repo.git" },
 					{ canonicalRepositoryAuthority: true },
 				)?.canonicalRepository,
-			).toBe("Remote:github.com/org-a/repo");
+			).toBe(":remote:github.com/org-a/repo");
 			const legacy = registry.add({
 				name: "repo-followup-other",
 				trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },

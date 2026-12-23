@@ -2870,6 +2870,77 @@ test("dispose keeps case-distinct local repository paths separate", async () => 
 	expect(reverse.job("release").state).toBe("awaiting_operator");
 });
 
+test("dispose keeps local .git and non-.git repository paths distinct", async () => {
+	const f = await disposableFixture(false, {
+		name: "release",
+		repository: "/srv/repositories/Acme/Clawhip.git",
+	});
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "/srv/repositories/Acme/Clawhip",
+	});
+	f.port.setHostExited(f.sessionId, true);
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId })).rejects.toThrow("owning");
+	expect(f.job("release").state).toBe("awaiting_operator");
+});
+
+test("hosted repo monitor cannot dispose a repo-less lane by cwd suffix", async () => {
+	const f = await disposableFixture(false, {
+		name: "release",
+		worktreePath: join("/srv", "acme", "clawhip"),
+		owner: origin,
+		fixtureOptions: { ownerTarget: () => origin },
+	});
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "work-results",
+		target: origin,
+		canonicalRepository: "https://github.com/acme/clawhip.git",
+	});
+	f.port.setHostExited(f.sessionId, true);
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId })).rejects.toThrow("owning");
+	expect(f.job("release").state).toBe("awaiting_operator");
+});
+
+test("dispose keeps case-distinct remote paths on case-sensitive hosts separate", async () => {
+	const f = await disposableFixture(false, {
+		name: "release",
+		repository: "https://forge.example/Acme/Repo.git",
+	});
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-repo",
+		name: "repo-followup-repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "repo-channel",
+		canonicalRepository: "https://forge.example/acme/repo.git",
+	});
+	f.port.setHostExited(f.sessionId, true);
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId })).rejects.toThrow("owning");
+	expect(f.job("release").state).toBe("awaiting_operator");
+});
+
+test("dispose does not alias raw SCP Remote: repository with a hosted github monitor", async () => {
+	const f = await disposableFixture(false, {
+		name: "release",
+		repository: "Remote:/acme/repo",
+	});
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-repo",
+		name: "repo-followup-repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "repo-channel",
+		canonicalRepository: "https://github.com/acme/repo.git",
+	});
+	f.port.setHostExited(f.sessionId, true);
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId })).rejects.toThrow("owning");
+	expect(f.job("release").state).toBe("awaiting_operator");
+});
+
 test("dispose separates nested repository namespaces that share the same final two segments", async () => {
 	const denied = await disposableFixture(false, {
 		name: "release",
@@ -3364,7 +3435,7 @@ test("repo monitor lane-name prefix cannot override contradictory persisted path
 		eventType: "repo-followup.repo.hourly",
 		channelId: "work-results",
 		target: origin,
-		canonicalRepository: "https://host/group-a/team/repo.git",
+		canonicalRepository: "group-a/team/repo",
 	});
 	denied.port.setHostExited(denied.sessionId, true);
 	await expect(denied.manager.dispose({ ...denied.params, callerSessionId: monitor.sessionId })).rejects.toThrow(
@@ -3384,7 +3455,7 @@ test("repo monitor lane-name prefix cannot override contradictory persisted path
 		eventType: "repo-followup.repo.hourly",
 		channelId: "work-results",
 		target: origin,
-		canonicalRepository: "https://host/group-a/team/repo.git",
+		canonicalRepository: "group-a/team/repo",
 	});
 	allowed.port.setHostExited(allowed.sessionId, true);
 	const result = await allowed.manager.dispose({ ...allowed.params, callerSessionId: matching.sessionId });
@@ -3485,7 +3556,7 @@ test("dispose separates file-URL case and local versus remote repository identit
 		name: "repo-followup-repo",
 		eventType: "repo-followup.repo.hourly",
 		channelId: "repo-channel",
-		canonicalRepository: "/srv/Acme/repo",
+		canonicalRepository: "/srv/Acme/repo.git",
 	});
 	fileAllowed.port.setHostExited(fileAllowed.sessionId, true);
 	const fileResult = await fileAllowed.manager.dispose({

@@ -62,6 +62,7 @@ import {
 	monitorRepoFollowupTokens,
 	normalizeRepositoryIdentity,
 	repositoryIdentitiesMatch,
+	repositoryIdentityIsHosted,
 	repositoryPathMatchesIdentity,
 	repositoryTokenMatchesIdentity,
 } from "../repository-identity";
@@ -1259,6 +1260,10 @@ export class WorkLaneManager {
 		// scope relates to this lane. An unscoped token or legacy NULL-scoped
 		// monitor cannot dispose repository-less lanes.
 		if (scope?.identity === undefined) return false;
+		// A hosted remote identity includes a forge host that a local cwd path
+		// cannot prove; only local or hostless owner/repo scopes may relate to a
+		// repository-less lane by its persisted path or name.
+		if (repositoryIdentityIsHosted(scope.identity)) return false;
 		if (!lanePathOrNameMatchesMonitorScope(name, job, scope)) return false;
 		// Ownership provenance is required, not inferred from the monitor's shared
 		// publication target. Missing/unknown owner history (for example a
@@ -6384,7 +6389,7 @@ function invalid(field: string): never {
 type MonitorRepoScope = {
 	/** The configured token with any `.git` suffix and trailing separators removed, case preserved. */
 	readonly token: string;
-	/** Canonical repository identity (remote lowercased, local case-preserved) verified against the repo-followup token. */
+	/** Canonical repository identity (host-normalized, provider-case remote path, case-preserved local literal) verified against the repo-followup token. */
 	readonly identity?: string;
 };
 

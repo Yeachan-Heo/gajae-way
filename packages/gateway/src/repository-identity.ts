@@ -9,20 +9,28 @@ import { fileURLToPath } from "node:url";
  * nested namespaces such as `group/team/repo`), local repository paths
  * (`/srv/Acme/repo`, `~/Acme/repo`, Windows drives), and `file://` URLs.
  *
- * Identities are typed so distinct repositories cannot alias:
- * - Hosted remote identities carry the normalized forge host and lowercase
- *   path (`Remote:github.com/acme/clawhip`) so two hosts never alias. Bare
- *   `owner/repo` tokens remain hostless (`Remote:/acme/clawhip`) and compare
+ * Identities are typed with internal prefixes that no valid raw input can
+ * produce, so raw SCP hosts such as `Remote:/acme/repo` are never reinterpreted
+ * as internal identity strings:
+ * - Hosted remote identities carry the lowercase forge host
+ *   (`:remote:github.com/acme/clawhip`) so two hosts never alias. Known
+ *   case-insensitive providers (github.com, gitlab.com, bitbucket.org) fold the
+ *   owner/repo path to lowercase; any other host preserves path case. Bare
+ *   `owner/repo` tokens remain hostless (`:remote:/acme/clawhip`) and compare
  *   host-agnostically against a hosted identity with the same path.
- * - Local paths, including `file://` URLs and `~` expansion, carry the `Local:`
- *   kind prefix, preserve case, and can never equal a remote identity.
+ * - Local paths, including `file://` URLs and `~` expansion, carry the
+ *   `:local:` kind prefix, preserve case and the literal final path component
+ *   (including any `.git` suffix), and can never equal a remote identity.
  * Returns undefined when no full identity exists.
  */
 export function normalizeRepositoryIdentity(value: string): string | undefined {
 	const raw = value.trim();
 	if (!raw || raw.includes("\0")) return undefined;
 	if (raw.startsWith(LOCAL_IDENTITY_PREFIX)) {
-		const path = normalizeRepositoryPath(raw.slice(LOCAL_IDENTITY_PREFIX.length), true);
+		const path = normalizeRepositoryPath(raw.slice(LOCAL_IDENTITY_PREFIX.length), {
+			preserveCase: true,
+			stripGitSuffix: false,
+		});
 		return path === undefined ? undefined : `${LOCAL_IDENTITY_PREFIX}${path}`;
 	}
 	if (raw.startsWith(REMOTE_IDENTITY_PREFIX)) {
@@ -32,12 +40,12 @@ export function normalizeRepositoryIdentity(value: string): string | undefined {
 	if (raw.startsWith("~")) {
 		const expanded = expandHome(raw);
 		if (expanded === undefined) return undefined;
-		const path = normalizeRepositoryPath(expanded, true);
+		const path = normalizeRepositoryPath(expanded, { preserveCase: true, stripGitSuffix: false });
 		return path === undefined ? undefined : `${LOCAL_IDENTITY_PREFIX}${path}`;
 	}
 	const local = raw.startsWith("/") || raw.startsWith("\\") || /^[A-Za-z]:[\\/]/.test(raw);
 	if (local) {
-		const path = normalizeRepositoryPath(raw, true);
+		const path = normalizeRepositoryPath(raw, { preserveCase: true, stripGitSuffix: false });
 		return path === undefined ? undefined : `${LOCAL_IDENTITY_PREFIX}${path}`;
 	}
 	if (raw.includes("://")) {
@@ -50,28 +58,49 @@ export function normalizeRepositoryIdentity(value: string): string | undefined {
 				} catch {
 					return undefined;
 				}
-				const path = normalizeRepositoryPath(filePath, true);
+				const path = normalizeRepositoryPath(filePath, { preserveCase: true, stripGitSuffix: false });
 				return path === undefined ? undefined : `${LOCAL_IDENTITY_PREFIX}${path}`;
 			}
-			const path = normalizeRepositoryPath(url.pathname);
+			const host = url.host.toLowerCase() || undefined;
+			const path = normalizeRepositoryPath(url.pathname, {
+				preserveCase: !isCaseInsensitiveRemoteHost(host),
+				stripGitSuffix: true,
+			});
 			if (path === undefined) return undefined;
-			return formatRemoteIdentity(url.host.toLowerCase() || undefined, path);
+			return formatRemoteIdentity(host, path);
 		} catch {
 			return undefined;
 		}
 	}
 	const scp = /^(?:[^@\s/]+@)?([^:/\s]+):(.+)$/.exec(raw);
 	if (scp) {
-		const identity = normalizeRepositoryPath(scp[2]!.replace(/^\/+/, ""));
-		if (identity !== undefined) return formatRemoteIdentity(scp[1]!.toLowerCase(), identity);
+		const host = scp[1]!.toLowerCase();
+		const identity = normalizeRepositoryPath(scp[2]!.replace(/^\/+/, ""), {
+			preserveCase: !isCaseInsensitiveRemoteHost(host),
+			stripGitSuffix: true,
+		});
+		if (identity !== undefined) return formatRemoteIdentity(host, identity);
 		return undefined;
 	}
-	const bare = normalizeRepositoryPath(raw);
+	// Bare owner/repo inputs cannot contain a colon; rejecting one keeps the
+	// internal `:`-prefixed typed identity space disjoint from raw inputs.
+	if (raw.includes(":")) return undefined;
+	const bare = normalizeRepositoryPath(raw, { preserveCase: true, stripGitSuffix: true });
 	return bare === undefined ? undefined : formatRemoteIdentity(undefined, bare);
 }
 
-const LOCAL_IDENTITY_PREFIX = "Local:";
-const REMOTE_IDENTITY_PREFIX = "Remote:";
+const LOCAL_IDENTITY_PREFIX = ":local:";
+const REMOTE_IDENTITY_PREFIX = ":remote:";
+/**
+ * Forge hosts whose repository paths are documented to be case-insensitive.
+ * Unknown hosts preserve path case so distinct case-sensitive repositories
+ * never collapse into one disposal scope.
+ */
+const CASE_INSENSITIVE_REMOTE_HOSTS = new Set(["github.com", "gitlab.com", "bitbucket.org"]);
+
+function isCaseInsensitiveRemoteHost(host: string | undefined): boolean {
+	return host !== undefined && CASE_INSENSITIVE_REMOTE_HOSTS.has(host);
+}
 
 function expandHome(value: string): string | undefined {
 	if (value === "~") return homedir();
@@ -86,24 +115,33 @@ function formatRemoteIdentity(host: string | undefined, path: string): string {
 function parseRemoteIdentity(body: string): { readonly host?: string; readonly path: string } | undefined {
 	const trimmed = body.trim();
 	if (trimmed.startsWith("/")) {
-		const path = normalizeRepositoryPath(trimmed);
+		const path = normalizeRepositoryPath(trimmed.slice(1), { preserveCase: true, stripGitSuffix: true });
 		return path === undefined ? undefined : { path };
 	}
 	const slash = trimmed.indexOf("/");
 	if (slash <= 0) return undefined;
 	const host = trimmed.slice(0, slash).toLowerCase();
-	const path = normalizeRepositoryPath(trimmed.slice(slash + 1));
+	const path = normalizeRepositoryPath(trimmed.slice(slash + 1), {
+		preserveCase: !isCaseInsensitiveRemoteHost(host),
+		stripGitSuffix: true,
+	});
 	return path === undefined || !host ? undefined : { host, path };
 }
 
-function normalizeRepositoryPath(value: string, preserveCase = false): string | undefined {
+function normalizeRepositoryPath(
+	value: string,
+	options: { readonly preserveCase: boolean; readonly stripGitSuffix: boolean },
+): string | undefined {
 	const segments = value.split(/[\\/]+/).filter(Boolean);
 	if (segments.length < 2) return undefined;
 	if (segments.some((segment) => segment === "." || segment === "..")) return undefined;
-	const repo = segments[segments.length - 1]!.replace(/\.git$/i, "");
-	if (!repo) return undefined;
+	let repo = segments[segments.length - 1]!;
+	if (options.stripGitSuffix) {
+		repo = repo.replace(/\.git$/i, "");
+		if (!repo) return undefined;
+	}
 	const identity = [...segments.slice(0, -1), repo].join("/");
-	return preserveCase ? identity : identity.toLowerCase();
+	return options.preserveCase ? identity : identity.toLowerCase();
 }
 
 type ParsedRepositoryIdentity =
@@ -112,15 +150,25 @@ type ParsedRepositoryIdentity =
 
 function parseRepositoryIdentity(identity: string): ParsedRepositoryIdentity | undefined {
 	if (identity.startsWith(LOCAL_IDENTITY_PREFIX)) {
-		const path = normalizeRepositoryPath(identity.slice(LOCAL_IDENTITY_PREFIX.length), true);
+		const path = normalizeRepositoryPath(identity.slice(LOCAL_IDENTITY_PREFIX.length), {
+			preserveCase: true,
+			stripGitSuffix: false,
+		});
 		return path === undefined ? undefined : { kind: "local", path };
 	}
 	if (identity.startsWith(REMOTE_IDENTITY_PREFIX)) {
 		const parsed = parseRemoteIdentity(identity.slice(REMOTE_IDENTITY_PREFIX.length));
 		return parsed === undefined ? undefined : { kind: "remote", ...parsed };
 	}
-	const path = normalizeRepositoryPath(identity);
-	return path === undefined ? undefined : { kind: "remote", path };
+	const normalized = normalizeRepositoryIdentity(identity);
+	if (normalized === undefined || normalized === identity) return undefined;
+	return parseRepositoryIdentity(normalized);
+}
+
+/** Whether a canonical repository identity names an explicit remote host. */
+export function repositoryIdentityIsHosted(identity: string): boolean {
+	const parsed = parseRepositoryIdentity(identity);
+	return parsed?.kind === "remote" && parsed.host !== undefined;
 }
 
 /** Whether two canonical repository identities name the same repository. */
@@ -143,13 +191,16 @@ export function repositoryIdentitiesMatch(left: string, right: string): boolean 
 /**
  * Whether a lane filesystem path matches a canonical repository identity.
  * Local identities compare the full normalized absolute path exactly so
- * distinct absolute checkouts never alias by suffix. Remote identities remain
- * root-independent and compare only their trailing repository path segments.
+ * distinct absolute checkouts never alias by suffix. A hosted remote identity
+ * cannot be proven from a local filesystem path and never matches here; a
+ * hostless `owner/repo` token remains root-independent and compares its
+ * trailing repository path segments case-sensitively.
  */
 export function repositoryPathMatchesIdentity(path: string, identity: string): boolean {
 	const parsed = parseRepositoryIdentity(identity);
 	if (!parsed) return false;
 	if (parsed.kind === "local") return normalizeRepositoryIdentity(path) === `${LOCAL_IDENTITY_PREFIX}${parsed.path}`;
+	if (parsed.host !== undefined) return false;
 	const identitySegments = parsed.path.split("/");
 	if (identitySegments.length < 2) return false;
 	const segments = path.split(/[\\/]+/).filter(Boolean);
@@ -196,6 +247,10 @@ export function repositoryTokenMatchesIdentity(token: string, identity: string):
 		.replace(/\.git$/i, "");
 	const identityParsed = parseRepositoryIdentity(identity);
 	const parsed = identityParsed ?? parseRepositoryIdentity(normalizeRepositoryIdentity(identity) ?? "");
-	const basename = parsed?.path.split("/").pop()?.toLowerCase();
+	const basename = parsed?.path
+		.split("/")
+		.pop()
+		?.replace(/\.git$/i, "")
+		.toLowerCase();
 	return slug.length > 0 && !/[\\/]/.test(slug) && basename === slug;
 }

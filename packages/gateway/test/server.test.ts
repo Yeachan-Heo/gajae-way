@@ -6591,7 +6591,7 @@ test("monitor.add and monitor.update require owner operator authority for hosted
 			expect(added?.error).toBeUndefined();
 			const monitorId = added?.result?.monitorId as string;
 			expect(typeof monitorId).toBe("string");
-			expect(f.database.monitors.row(monitorId)?.canonical_repository).toBe("Remote:/acme/clawhip");
+			expect(f.database.monitors.row(monitorId)?.canonical_repository).toBe(":remote:/acme/clawhip");
 			const deniedTest = await request(other, "monitor.test", {
 				monitorId,
 				eventType: spec.eventTypes[0],
