@@ -6437,6 +6437,75 @@ test("#1037 resumed execution after a failed lifecycle end invalidates execution
 	expect(f.notices[0]!.text).toContain("code=prompt_failed");
 });
 
+test("#1037 recovery revalidates a persisted execution-end proof after execution resumes during downtime", async () => {
+	let now = Date.now();
+	const f = await fixture({ now: () => now });
+	const result = await started(f, "a", origin);
+	// Stop before seeding to model a base-version process that persisted only the
+	// open terminal and end observation, then went down.
+	await f.manager.stop();
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	const startedAt = Date.parse(runtime.startedAt);
+	const status = {
+		status: "failed" as const,
+		clientRef: result.opRef,
+		commandId: `command-${result.opRef}`,
+		turnId: `turn-${result.opRef}`,
+		startedAt,
+		terminalAt: startedAt + 1,
+		receiptState: "missing" as const,
+		error: { code: "cancelled" as const },
+		outcome: {
+			kind: "failed" as const,
+			code: "prompt_failed",
+			phase: "post_start" as const,
+			category: "agent_runtime" as const,
+			provenance: "agent_failed" as const,
+		},
+	};
+	f.db.transaction((tx) =>
+		f.db.work.workAttemptUpdate(tx, result.opRef, runtime.version, {
+			terminal: {
+				kind: "broker",
+				observedAt: new Date(startedAt + 1).toISOString(),
+				reasonCode: "sdk_failed",
+				status,
+			},
+			turnEndObservedAt: new Date(startedAt + 2).toISOString(),
+		}),
+	);
+	// While the gateway is down the same bound session resumes and stays active,
+	// but the cached terminal status still reports the old missing receipt.
+	f.port.status = async (input) => ({
+		operationRef: input.opRef,
+		status: { ...status, clientRef: input.opRef },
+		summaryCompleted: true,
+	});
+	f.port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable" });
+	f.port.hostTurnRunning.set(result.sessionId, true);
+	await f.restart();
+	for (let i = 0; i < 10; i++) {
+		now += 10_000;
+		await Bun.sleep(10);
+	}
+	const stillOpen = f.db.work.workAttemptGet(result.opRef);
+	expect(stillOpen?.settledAt).toBeNull();
+	expect(stillOpen?.turnEndObservedAt).toBeUndefined();
+	expect(f.notices).toEqual([]);
+	expect(f.job().attempts[0]?.endedAt).toBeUndefined();
+	// Once the resumed execution is idle, fresh proof allows the failure to settle once.
+	f.port.hostTurnRunning.set(result.sessionId, false);
+	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+		now += 10_000;
+		await Bun.sleep(10);
+	}
+	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).not.toBeNull();
+	expect(f.job().attempts[0]?.endState).toBe("failed");
+	expect(f.notices).toHaveLength(1);
+	expect(f.notices[0]!.text).toContain("[lane a] failed: sdk_failed:");
+	expect(f.notices[0]!.text).toContain("code=prompt_failed");
+});
+
 for (const receiptState of ["missing", "unknown", "absent", undefined] as const) {
 	for (const reason of ["end_turn", undefined] as const) {
 		test(`#696 failed ${receiptState} receipt reconciles a proven late ${reason} body across recovery`, async () => {
