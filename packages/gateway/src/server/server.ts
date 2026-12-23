@@ -4888,13 +4888,22 @@ async function createInboundTurnLifecycle(
 		at: row.received_at,
 	});
 	const handOff = async (handoff: HandoffReply, heldRecords: readonly HandoffReply[] = []) => {
+		// A lane-report turn carries the internal report as its trigger body, so
+		// notices addressed to this conversation resolve their language from the
+		// source conversation's latest human message instead.
+		const sourceHumanText = options.database.inbox.latestHumanBody(key);
 		const relay = planRelay(handoff.target);
 		if (!relay.ok) {
 			console.error(
 				`gateway handoff refused origin=${key} target=${safeDiagnosticField(handoff.target)}: ${relay.reason}`,
 			);
 			deliverTerminalLine(
-				renderHandoffFailure(handoff.target, relay.reason, runtime.personaSessions.localizationResolver, userText),
+				renderHandoffFailure(
+					handoff.target,
+					relay.reason,
+					runtime.personaSessions.localizationResolver,
+					sourceHumanText,
+				),
 				deliveredParts.length,
 			);
 			releaseHeldHandoffs(heldRecords);
@@ -4906,8 +4915,14 @@ async function createInboundTurnLifecycle(
 				`gateway language guard withheld handoff origin=${key} target=${relay.originKey} kana=${handoffViolation.kanaCount}/${handoffViolation.letterCount} ratio=${handoffViolation.kanaRatio.toFixed(3)}`,
 			);
 			const resolver = runtime.personaSessions.localizationResolver;
-			const reason = resolver.renderForLocale("handoff.reason.language_mismatch", resolver.resolveLocale(userText));
-			deliverTerminalLine(renderHandoffFailure(handoff.target, reason, resolver, userText), deliveredParts.length);
+			const reason = resolver.renderForLocale(
+				"handoff.reason.language_mismatch",
+				resolver.resolveLocale(sourceHumanText),
+			);
+			deliverTerminalLine(
+				renderHandoffFailure(handoff.target, reason, resolver, sourceHumanText),
+				deliveredParts.length,
+			);
 			releaseHeldHandoffs(heldRecords);
 			return;
 		}
@@ -4950,7 +4965,7 @@ async function createInboundTurnLifecycle(
 				.catch((error) => console.error(`gateway handoff dispatch deferred to recovery: ${diagnostic(error)}`));
 		}
 		deliverTerminalLine(
-			renderHandoffPointer(handoff.target, runtime.personaSessions.localizationResolver, userText),
+			renderHandoffPointer(handoff.target, runtime.personaSessions.localizationResolver, sourceHumanText),
 			deliveredParts.length,
 		);
 	};
