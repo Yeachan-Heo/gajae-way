@@ -4432,6 +4432,13 @@ export class MonitorPropagator {
 		const rolledFromEpoch = boundEpoch;
 		state.stalledSessionId = undefined;
 		let rolledToEpoch = boundEpoch;
+		const retainHostForSavedAuthoringPointer =
+			reason === "session_terminal_rebindable" &&
+			stalledSessionId !== undefined &&
+			this.#database.core.metaKeysInRange("monitor_authoring_turn:", "monitor_authoring_turn;").some((key) => {
+				const raw = this.#database.core.metaGet(key);
+				return raw !== undefined && parseAuthoringTurnPointer(raw)?.sessionId === stalledSessionId;
+			});
 		this.#database.transaction((tx) => {
 			const retiredBeforeRoll = this.#database.bindings.getSessionRecord(sessionOriginKey);
 			if (reason === "context_budget") {
@@ -4449,12 +4456,20 @@ export class MonitorPropagator {
 							this.#database.core.metaSet(key, JSON.stringify({ ...turn, sizeRolled: true }));
 					}
 				}
+			} else if (retainHostForSavedAuthoringPointer && stalledSessionId !== undefined) {
+				// The host stays alive while a saved authoring pointer still targets it,
+				// but it must be discoverable by the retirement sweep once that pointer
+				// resolves or is forgotten.
+				const retiredEpoch =
+					retiredBeforeRoll?.sessionId === stalledSessionId ? retiredBeforeRoll.epoch : rolledFromEpoch;
+				this.#database.core.metaSet(
+					`monitor_retired_session:${sessionOriginKey}:${stalledSessionId}`,
+					JSON.stringify({ sessionId: stalledSessionId, epoch: retiredEpoch, retiredAt: this.#now() }),
+				);
 			}
 			const epoch = this.#database.bindings.rotateEpoch(tx, sessionOriginKey, originRefJson);
 			rolledToEpoch = epoch;
 			this.#database.core.metaSet(handoffKey, JSON.stringify({ epoch, reason }));
-			const retiredSessionId =
-				retiredBeforeRoll?.sessionId ?? (reason === "session_terminal_rebindable" ? stalledSessionId : undefined);
 			this.#database.core.metaDelete(monitorTerminalRebindArmKey(sessionOriginKey));
 			this.#database.core.metaDelete(armKey);
 		});
@@ -4465,13 +4480,6 @@ export class MonitorPropagator {
 		// A terminal-rebind roll must keep the host alive while a saved authoring
 		// pointer still targets it: resolving an unaccounted operation needs its
 		// live status endpoint.
-		const retainHostForSavedAuthoringPointer =
-			reason === "session_terminal_rebindable" &&
-			stalledSessionId !== undefined &&
-			this.#database.core.metaKeysInRange("monitor_authoring_turn:", "monitor_authoring_turn;").some((key) => {
-				const raw = this.#database.core.metaGet(key);
-				return raw !== undefined && parseAuthoringTurnPointer(raw)?.sessionId === stalledSessionId;
-			});
 		if (stalledSessionId && !retainHostForSavedAuthoringPointer && this.#sessionPort.terminateHost) {
 			void this.#sessionPort.terminateHost({ sessionId: stalledSessionId, repo: this.#repo }).then(
 				(result) =>

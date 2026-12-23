@@ -702,6 +702,12 @@ test("terminal-rebind recovery reason survives restart and resolves only proven 
 		// the terminal-rebind decision must outlive it until old pointers resolve.
 		expect(db.core.metaGet(`monitor_roll_handoff:${sessionOriginKey}`)).toBeUndefined();
 		expect(db.core.metaGet(`monitor_authoring_turn:${held}`)).toBe(pointer);
+		const retiredKey = `monitor_retired_session:${sessionOriginKey}:s1`;
+		expect(JSON.parse(db.core.metaGet(retiredKey)!)).toEqual({
+			sessionId: "s1",
+			epoch: 0,
+			retiredAt: expect.any(Number),
+		});
 
 		const defaultStatus = sessionPort.status.bind(sessionPort);
 		let oldReceipt: "missing" | "present" = "missing";
@@ -733,6 +739,8 @@ test("terminal-rebind recovery reason survives restart and resolves only proven 
 		// still holds instead of replaying a turn whose effects may have landed.
 		expect(db.core.metaGet(`monitor_authoring_turn:${held}`)).toBe(pointer);
 		expect(stageOf(db, held)).toBe("failed");
+		await restarted.retiredSessionSweepSettled();
+		expect(sessionPort.closes).toEqual([]);
 
 		oldReceipt = "present";
 		expect(restarted.retry(held).done).toBe(true);
@@ -740,6 +748,73 @@ test("terminal-rebind recovery reason survives restart and resolves only proven 
 			await Bun.sleep(5);
 		expect(db.core.metaGet(`monitor_authoring_turn:${held}`)).toBeUndefined();
 		expect(stageOf(db, held)).not.toBe("failed_no_retry");
+
+		await restarted.reconcile();
+		await restarted.retiredSessionSweepSettled();
+		expect(sessionPort.closes.map(({ sessionId }) => sessionId)).toEqual(["s1"]);
+		expect(db.core.metaGet(retiredKey)).toBeUndefined();
+	} finally {
+		info.mockRestore();
+	}
+});
+
+test("a retained terminal-rebind host is retired after its saved authoring pointer is removed", async () => {
+	const info = spyOn(console, "info").mockImplementation(() => {});
+	try {
+		const { db, monitor, propagator, sessionPort, sessionOriginKey } = await harness({
+			bind: (_originKey, epoch) => `s${epoch + 1}`,
+			overlap: "queue",
+		});
+		const terminate = spyOn(sessionPort, "terminateHost");
+		const originalRequest = sessionPort.request.bind(sessionPort);
+		sessionPort.request = async (input) => {
+			if (input.sessionId === "s1") throw new SessionTerminalError(managedAppendMismatchReport("missing"));
+			return await originalRequest(input);
+		};
+		const first = await propagator.submitAwaitable(monitor.monitorId, "test.tick", { tick: 0 });
+		expect(db.core.metaGet(`monitor_authoring_turn:${first}`)).toBeDefined();
+		await propagator.submitAwaitable(monitor.monitorId, "test.tick", { tick: 1 });
+		expect(db.bindings.getSessionRecord(sessionOriginKey)?.epoch).toBe(1);
+		expect(terminate).not.toHaveBeenCalled();
+		const retiredKey = `monitor_retired_session:${sessionOriginKey}:s1`;
+		expect(JSON.parse(db.core.metaGet(retiredKey)!)).toMatchObject({ sessionId: "s1", epoch: 0 });
+
+		await propagator.reconcile();
+		await propagator.retiredSessionSweepSettled();
+		expect(sessionPort.closes).toEqual([]);
+		expect(db.core.metaGet(retiredKey)).toBeDefined();
+
+		db.core.metaDelete(`monitor_authoring_turn:${first}`);
+		await propagator.reconcile();
+		await propagator.retiredSessionSweepSettled();
+		expect(sessionPort.closes.map(({ sessionId }) => sessionId)).toEqual(["s1"]);
+		expect(db.core.metaGet(retiredKey)).toBeUndefined();
+	} finally {
+		info.mockRestore();
+	}
+});
+
+test("removing a monitor clears its terminal-rebind arm", async () => {
+	const info = spyOn(console, "info").mockImplementation(() => {});
+	try {
+		const { db, monitor, registry, propagator, sessionPort, sessionOriginKey } = await harness({
+			bind: (_originKey, epoch) => `s${epoch + 1}`,
+			overlap: "queue",
+		});
+		const originalRequest = sessionPort.request.bind(sessionPort);
+		sessionPort.request = async (input) => {
+			if (input.sessionId === "s1") throw new SessionTerminalError(managedAppendMismatchReport("missing"));
+			return await originalRequest(input);
+		};
+		await propagator.submitAwaitable(monitor.monitorId, "test.tick", { tick: 0 });
+		const armKey = `monitor_terminal_rebind_arm:${sessionOriginKey}`;
+		expect(JSON.parse(db.core.metaGet(armKey)!)).toEqual({
+			retiredSessionId: "s1",
+			epoch: 0,
+			reason: "session_terminal_rebindable",
+		});
+		expect(registry.remove(monitor.monitorId)).toBe(true);
+		expect(db.core.metaGet(armKey)).toBeUndefined();
 	} finally {
 		info.mockRestore();
 	}
