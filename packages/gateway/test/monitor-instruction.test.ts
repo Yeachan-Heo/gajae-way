@@ -13,7 +13,7 @@ import {
 } from "../src/monitors/propagate";
 import { MONITOR_INSTRUCTION_MAX_LENGTH, MonitorRegistry } from "../src/monitors/registry";
 import { EN_CATALOG, KO_CATALOG } from "../src/server/localization";
-import { startUnixServer } from "../src/server/server";
+import { startStdioServer, startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
 
 import { ScriptedSessionPort, sessionPortFromScript } from "./session-port.fake";
@@ -994,6 +994,117 @@ test("withholding a pending legacy delivery detaches its change-only fact associ
 	}
 });
 
+test("withholding a mixed legacy batch preserves safe-note fact associations", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-pending-mixed-facts-"));
+	try {
+		const database = await Store.open(join(directory, "gateway.db"));
+		const registry = new MonitorRegistry(database);
+		const target = { platform: "discord", kind: "channel", conversationId: "mixed-facts-room" } as const;
+		database.transaction((tx) =>
+			database.inbox.enqueue(tx, {
+				messageId: "ko-human",
+				originKey: originKey(target),
+				originRefJson: JSON.stringify(target),
+				body: "한국어로 결과를 보고해 주세요.",
+			}),
+		);
+		const monitor = registry.add({
+			name: "pending-mixed-facts",
+			trigger: { kind: "cron", schedule: "*/5 * * * *" },
+			eventTypes: ["changes"],
+			changeOnlyPolicy: true,
+			reportTo: target,
+			publication: { kind: "target", target: { origin: target } },
+		});
+		const batchId = crypto.randomUUID();
+		const deliveryId = crypto.randomUUID();
+		const violating = "これは日本語の要約です。";
+		const safe = "배포 검증이 통과되어 변경 사항이 모두 정상적으로 반영되었습니다. ".repeat(3).trim();
+		const events = [
+			{ eventId: crypto.randomUUID(), note: violating, factKey: "deploy", revision: "v1" },
+			{ eventId: crypto.randomUUID(), note: safe, factKey: "build", revision: "v2" },
+		];
+		const queued: ChatMessagePayload = {
+			turnId: batchId,
+			origin: target,
+			role: "assistant",
+			text: `${violating}\n${safe}`,
+			final: true,
+			deliveryId,
+		};
+		database.transaction((tx) => {
+			for (const { eventId, note, factKey, revision } of events) {
+				database.monitors.eventCreate(tx, {
+					eventId,
+					monitorId: monitor.monitorId,
+					eventType: "changes",
+					payloadJson: "{}",
+					firedAt: new Date().toISOString(),
+				});
+				expect(database.monitors.authorFenced(tx, eventId, "", note, false, Date.now(), { factKey, revision })).toBe(
+					true,
+				);
+				database.core.metaSet(
+					`monitor_language_contract:${eventId}`,
+					JSON.stringify({ locale: "ko", originKey: originKey(target) }),
+				);
+				database.monitors.eventUpdate(tx, eventId, "authored", batchId);
+				expect(
+					database.outbox.reserveMonitorFact(tx, deliveryId, monitor.monitorId, originKey(target), factKey, revision),
+				).toBe(true);
+			}
+			expect(
+				database.outbox.enqueue(tx, {
+					deliveryId,
+					turnId: batchId,
+					originKey: originKey(target),
+					payloadJson: JSON.stringify(queued),
+				}),
+			).toBe(true);
+		});
+		const delivery = new DeliveryService(database);
+		const pipeline = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort: new ScriptedSessionPort(),
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery,
+			emit: () => {},
+		});
+		await pipeline.reconcile();
+		const replayed = delivery.redeliveries();
+		expect(replayed).toHaveLength(1);
+		expect(replayed[0]?.text).toBe(`${safe}\n${KO_CATALOG["reply.withheld.language"]}`);
+		const reserveFresh = (factKey: string, revision: string) =>
+			database.transaction((tx) => {
+				const laterDeliveryId = crypto.randomUUID();
+				const reserved = database.outbox.reserveMonitorFact(
+					tx,
+					laterDeliveryId,
+					monitor.monitorId,
+					originKey(target),
+					factKey,
+					revision,
+				);
+				if (reserved)
+					database.outbox.enqueue(tx, {
+						deliveryId: laterDeliveryId,
+						turnId: laterDeliveryId,
+						originKey: originKey(target),
+						payloadJson: "{}",
+					});
+				return reserved;
+			});
+		expect(reserveFresh("deploy", "v1")).toBe(true);
+		database.transaction((tx) => expect(database.outbox.confirm(tx, deliveryId)).toBe("transitioned"));
+		expect(reserveFresh("build", "v2")).toBe(false);
+		await pipeline.drain();
+		database.close();
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 test("startup hello delivery sweep waits for monitor recovery validation", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-startup-hello-race-"));
 	let socket: Awaited<ReturnType<typeof Bun.connect>> | undefined;
@@ -1133,6 +1244,247 @@ test("startup hello delivery sweep waits for monitor recovery validation", async
 		});
 	} finally {
 		socket?.end();
+		await server?.stop();
+		database.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("a concurrent reconcile caller waits for the active pass to validate pending deliveries", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-reconcile-overlap-"));
+	try {
+		const database = await Store.open(join(directory, "gateway.db"));
+		const registry = new MonitorRegistry(database);
+		const target = { platform: "discord", kind: "channel", conversationId: "reconcile-overlap-room" } as const;
+		const monitor = registry.add({
+			name: "reconcile-overlap",
+			trigger: { kind: "cron", schedule: "*/5 * * * *" },
+			eventTypes: ["deploy.blocked"],
+			reportTo: target,
+			publication: { kind: "target", target: { origin: target } },
+		});
+		const eventId = crypto.randomUUID();
+		const batchId = crypto.randomUUID();
+		const deliveryId = crypto.randomUUID();
+		const note = "요약을 한국어로 전달했습니다.";
+		const blockingEventId = crypto.randomUUID();
+		const blockingOpRef = crypto.randomUUID();
+		database.transaction((tx) => {
+			database.inbox.enqueue(tx, {
+				messageId: "en-human",
+				originKey: originKey(target),
+				originRefJson: JSON.stringify(target),
+				body: "Please report the result here in English.",
+			});
+			database.monitors.eventCreate(tx, {
+				eventId,
+				monitorId: monitor.monitorId,
+				eventType: "deploy.blocked",
+				payloadJson: "{}",
+				firedAt: new Date(Date.now() - 1_000).toISOString(),
+			});
+			expect(database.monitors.authorFenced(tx, eventId, "", note, false)).toBe(true);
+			database.core.metaSet(
+				`monitor_language_contract:${eventId}`,
+				JSON.stringify({ locale: "en", originKey: originKey(target) }),
+			);
+			database.monitors.eventUpdate(tx, eventId, "authored", batchId);
+			expect(
+				database.outbox.enqueue(tx, {
+					deliveryId,
+					turnId: batchId,
+					originKey: originKey(target),
+					payloadJson: JSON.stringify({
+						turnId: batchId,
+						origin: target,
+						role: "assistant",
+						text: note,
+						final: true,
+						deliveryId,
+					} satisfies ChatMessagePayload),
+				}),
+			).toBe(true);
+			database.monitors.eventCreate(tx, {
+				eventId: blockingEventId,
+				monitorId: monitor.monitorId,
+				eventType: "deploy.blocked",
+				payloadJson: "{}",
+				firedAt: new Date(Date.now() - 2_000).toISOString(),
+			});
+			database.monitors.eventUpdate(tx, blockingEventId, "failed_no_retry");
+			database.monitors.failureRecord(tx, blockingEventId, "authoring_turn_unresolved", "authoring turn unresolved");
+			database.core.metaSet(
+				`monitor_authoring_turn:${blockingEventId}`,
+				JSON.stringify({ sessionId: "reconcile-overlap-session", opRef: blockingOpRef, eventIds: [blockingEventId] }),
+			);
+		});
+		const sessionPort = sessionPortFromScript({
+			bind: async () => ({ sessionId: "reconcile-overlap-session" }),
+			respond: async () => "[]",
+		});
+		let statusStarted = false;
+		let releaseStatus!: () => void;
+		const heldStatus = new Promise<void>((resolve) => {
+			releaseStatus = resolve;
+		});
+		const baseStatus = sessionPort.status.bind(sessionPort);
+		sessionPort.status = async (input) => {
+			if (input.opRef === blockingOpRef) {
+				statusStarted = true;
+				await heldStatus;
+			}
+			return await baseStatus(input);
+		};
+		const delivery = new DeliveryService(database);
+		const pipeline = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort,
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery,
+			emit: () => {},
+		});
+		const active = pipeline.reconcile();
+		for (let attempt = 0; attempt < 200 && !statusStarted; attempt++) await Bun.sleep(5);
+		expect(statusStarted).toBe(true);
+		let secondSettled = false;
+		const overlapping = pipeline.reconcile().then(() => {
+			secondSettled = true;
+		});
+		await Bun.sleep(20);
+		expect(secondSettled).toBe(false);
+		releaseStatus();
+		await Promise.all([active, overlapping]);
+		expect(secondSettled).toBe(true);
+		const rows = database.outbox.rows();
+		expect(rows).toHaveLength(1);
+		expect(JSON.parse(rows[0]?.payload_json ?? "{}").text).toBe(EN_CATALOG["reply.withheld.language"]);
+		await pipeline.drain();
+		database.close();
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("stdio monitor startup failure keeps pending delivery replay gated", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-stdio-startup-fail-"));
+	const database = await Store.open(join(directory, "gateway.db"));
+	const originalWrite = process.stdout.write;
+	const frames: Array<Record<string, unknown>> = [];
+	let buffered = "";
+	let server: ReturnType<typeof startStdioServer> | undefined;
+	try {
+		const registry = new MonitorRegistry(database);
+		const target = { platform: "discord", kind: "channel", conversationId: "stdio-startup-fail-room" } as const;
+		const monitor = registry.add({
+			name: "stdio-startup-fail",
+			trigger: { kind: "cron", schedule: "*/5 * * * *" },
+			eventTypes: ["deploy.blocked"],
+			reportTo: target,
+			publication: { kind: "target", target: { origin: target } },
+		});
+		const eventId = crypto.randomUUID();
+		const batchId = crypto.randomUUID();
+		const deliveryId = crypto.randomUUID();
+		const note = "요약을 한국어로 전달했습니다.";
+		database.transaction((tx) => {
+			database.monitors.eventCreate(tx, {
+				eventId,
+				monitorId: monitor.monitorId,
+				eventType: "deploy.blocked",
+				payloadJson: "{}",
+				firedAt: new Date().toISOString(),
+			});
+			expect(database.monitors.authorFenced(tx, eventId, "", note, false)).toBe(true);
+			database.core.metaSet(
+				`monitor_language_contract:${eventId}`,
+				JSON.stringify({ locale: "en", originKey: originKey(target) }),
+			);
+			database.monitors.eventUpdate(tx, eventId, "authored", batchId);
+			expect(
+				database.outbox.enqueue(tx, {
+					deliveryId,
+					turnId: batchId,
+					originKey: originKey(target),
+					payloadJson: JSON.stringify({
+						turnId: batchId,
+						origin: target,
+						role: "assistant",
+						text: note,
+						final: true,
+						deliveryId,
+					} satisfies ChatMessagePayload),
+				}),
+			).toBe(true);
+		});
+		const stdinListeners = new Set(process.stdin.listeners("data"));
+		process.stdout.write = ((chunk: unknown, ...args: unknown[]) => {
+			const text = typeof chunk === "string" ? chunk : Buffer.from(chunk as Uint8Array).toString();
+			const lines = `${buffered}${text}`.split("\n");
+			buffered = lines.pop() ?? "";
+			let consumed = false;
+			for (const line of lines) {
+				if (!line) continue;
+				try {
+					const frame = JSON.parse(line) as Record<string, unknown>;
+					if (frame.v === "1.0" && typeof frame.type === "string") {
+						frames.push(frame);
+						consumed = true;
+					}
+				} catch {
+					// Not a protocol frame; forward the original write below.
+				}
+			}
+			if (consumed) {
+				const callback = args.find((arg): arg is (error?: Error | null) => void => typeof arg === "function");
+				callback?.(null);
+				return true;
+			}
+			return (originalWrite as (...writeArgs: unknown[]) => boolean).call(process.stdout, chunk, ...args);
+		}) as typeof process.stdout.write;
+		server = startStdioServer({
+			config: {
+				schemaVersion: 1,
+				home: directory,
+				gjc: { agentDir: join(directory, "agent") },
+				configPath: join(directory, "config.json"),
+				socketPath: join(directory, "gateway.sock"),
+				dbPath: join(directory, "gateway.db"),
+				logVerbosity: "info",
+			},
+			database,
+			sessionPort: sessionPortFromScript({
+				bind: async () => ({ sessionId: "stdio-startup-fail-session" }),
+				respond: async () => "[]",
+			}),
+			onStop: () => {},
+			monitorStartup: async () => {
+				throw new Error("monitor startup exploded");
+			},
+		});
+		const listeners = process.stdin.listeners("data").filter((listener) => !stdinListeners.has(listener));
+		expect(listeners).toHaveLength(1);
+		(listeners[0] as (data: Buffer) => void).call(
+			process.stdin,
+			Buffer.from(
+				`${JSON.stringify({
+					v: "0.1",
+					type: "hello",
+					payload: { supportedVersions: ["0.1"], adapter: { platform: "discord" } },
+				})}\n`,
+			),
+		);
+		for (let attempt = 0; attempt < 200 && !frames.some((frame) => frame.type === "negotiated"); attempt++)
+			await Bun.sleep(5);
+		expect(frames.some((frame) => frame.type === "negotiated")).toBe(true);
+		await Bun.sleep(80);
+		expect(frames.filter((frame) => frame.type === "event" && frame.event === "chat.message")).toEqual([]);
+		const rows = database.outbox.rows();
+		expect(JSON.parse(rows[0]?.payload_json ?? "{}").text).toBe(note);
+		await server.stop();
+		server = undefined;
+	} finally {
+		process.stdout.write = originalWrite;
 		await server?.stop();
 		database.close();
 		await rm(directory, { recursive: true, force: true });

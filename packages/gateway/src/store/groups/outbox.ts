@@ -562,18 +562,48 @@ export class OutboxGroup {
 	/**
 	 * Replace the payload of a queued withholding notice before it has been sent.
 	 * Inflight, ambiguous, and terminal rows are never rewritten: their content may
-	 * already have reached the adapter. The original change-only fact associations
-	 * and active reservations are detached in the same transaction so confirming
-	 * the notice cannot mark those fact revisions delivered.
+	 * already have reached the adapter. Fact associations and active reservations
+	 * for withheld notes are detached in the same transaction, while associations
+	 * listed in `retainedFacts` stay bound to the safe notes still in the payload.
 	 */
-	rewritePendingPayload(tx: WriteTx, deliveryId: string, payloadJson: string): boolean {
+	rewritePendingPayload(
+		tx: WriteTx,
+		deliveryId: string,
+		payloadJson: string,
+		retainedFacts: readonly {
+			readonly monitorId: string;
+			readonly originKey: string;
+			readonly factKey: string;
+			readonly revision: string;
+		}[] = [],
+	): boolean {
 		const changed =
 			this.#db
 				.prepare("UPDATE deliveries SET payload_json = ? WHERE delivery_id = ? AND state = 'pending'")
 				.run(tx, payloadJson, deliveryId).changes === 1;
 		if (!changed) return false;
-		this.#db.prepare("DELETE FROM monitor_delivery_facts WHERE delivery_id = ?").run(tx, deliveryId);
-		this.#db.prepare("DELETE FROM monitor_fact_reservations WHERE delivery_id = ?").run(tx, deliveryId);
+		const keep = new Set(
+			retainedFacts.map(
+				(fact) => `${fact.monitorId}\u0000${fact.originKey}\u0000${fact.factKey}\u0000${fact.revision}`,
+			),
+		);
+		for (const table of ["monitor_delivery_facts", "monitor_fact_reservations"] as const) {
+			const rows = this.#db
+				.prepare(`SELECT monitor_id, origin_key, fact_key, revision FROM ${table} WHERE delivery_id = ?`)
+				.all(deliveryId) as Array<{
+				monitor_id: string;
+				origin_key: string;
+				fact_key: string;
+				revision: string;
+			}>;
+			const remove = this.#db.prepare(
+				`DELETE FROM ${table} WHERE delivery_id = ? AND monitor_id = ? AND origin_key = ? AND fact_key = ? AND revision = ?`,
+			);
+			for (const row of rows) {
+				if (keep.has(`${row.monitor_id}\u0000${row.origin_key}\u0000${row.fact_key}\u0000${row.revision}`)) continue;
+				remove.run(tx, deliveryId, row.monitor_id, row.origin_key, row.fact_key, row.revision);
+			}
+		}
 		this.#journal.record(tx, "delivery", deliveryId, "delivery_queued");
 		return true;
 	}
