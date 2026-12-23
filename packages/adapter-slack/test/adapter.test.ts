@@ -399,6 +399,60 @@ test("Slack client replacement closes the old client only after its settlement d
 	}
 });
 
+test("Slack client replacement retirement ignores work queued for the replacement client", async () => {
+	const f = await fixture(undefined, { autoRecover: false });
+	const old = f.client;
+	const events: string[] = [];
+	let releaseFirst!: () => void;
+	let releaseSecond!: () => void;
+	const firstBlocked = new Promise<void>((resolve) => {
+		releaseFirst = resolve;
+	});
+	const secondBlocked = new Promise<void>((resolve) => {
+		releaseSecond = resolve;
+	});
+	let posts = 0;
+	old.close = async () => {
+		events.push("close");
+	};
+	f.api.postMessage = async (channel) => {
+		const index = ++posts;
+		events.push(`post-${index}`);
+		await (index === 1 ? firstBlocked : secondBlocked);
+		return { channel, ts: `${index}.000` };
+	};
+	try {
+		for (const handler of old.handlers) handler(delivery({ text: "first", deliveryId: "first" }));
+		await flush();
+		expect(events).toEqual(["post-1"]);
+		const replacement = new Gateway();
+		f.gateway.adoptClient(replacement);
+		await flush();
+		// Replacement-client work joins the shared settlement queue for the same conversation.
+		for (const handler of replacement.handlers) handler(delivery({ text: "second", deliveryId: "second" }));
+		await flush();
+		expect(events).toEqual(["post-1"]);
+		releaseFirst();
+		// The retired client closes after its pre-detach settlement even while the replacement's
+		// queued settlement is still blocked.
+		for (let i = 0; i < 100 && !events.includes("close"); i++) await Bun.sleep(5);
+		expect(events).toContain("close");
+		expect(old.requests.map((request) => request.params)).toEqual([
+			{ deliveryId: "first", platformMessageId: "C1:1.000" },
+		]);
+		releaseSecond();
+		for (let i = 0; i < 100 && !replacement.requests.some((request) => request.verb === "delivery.confirm"); i++)
+			await Bun.sleep(5);
+		expect(replacement.requests.map((request) => request.params)).toEqual([
+			{ deliveryId: "second", platformMessageId: "C1:2.000" },
+		]);
+	} finally {
+		releaseFirst();
+		releaseSecond();
+		f.socket.stop();
+	}
+});
+
 test("a lost gateway link drains its settlement before closing the stale client", async () => {
 	const f = await fixture(undefined, { autoRecover: false });
 	const old = f.client;

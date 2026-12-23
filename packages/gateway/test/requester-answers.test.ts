@@ -415,6 +415,44 @@ test("a confirmed coordinator reply supersedes a pending unattempted requester a
 	expect(f.sent).toHaveLength(1);
 });
 
+test("a confirmed coordinator reply supersedes a safely expired pending requester answer", async () => {
+	const f = await fixture();
+	await f.start();
+	f.answers({ action: "resolve", requestIds: ["request-1"], text: "Queued answer" });
+	const queuedId = required(f.sent[0].deliveryId);
+	f.db.transaction((tx) => f.db.outbox.expireStale(tx, 1000, Date.now() + 60000));
+	expect(f.db.outbox.get(queuedId)?.state).toBe("expired");
+	f.delivery("gw-t-confirmed");
+	f.db.transaction((tx) => f.db.outbox.confirm(tx, "gw-t-confirmed"));
+	const resolved = f.answers({ action: "resolve", requestIds: ["request-1"], deliveryId: "gw-t-confirmed" });
+	expect(resolved.answers[0]).toMatchObject({ state: "delivered", deliveryId: "gw-t-confirmed" });
+	expect(f.db.outbox.get(queuedId)?.state).toBe("expired");
+});
+
+test("confirmed supersession re-homes every request sharing the replaced delivery", async () => {
+	const f = await fixture();
+	f.accept("request-2");
+	await f.start();
+	await f.start("request-2", "second");
+	f.answers({ action: "resolve", requestIds: ["request-1", "request-2"], text: "Queued shared answer" });
+	const sharedId = required(f.sent[0].deliveryId);
+	expect(f.db.answers.get("request-1")).toMatchObject({ state: "open", deliveryId: sharedId });
+	expect(f.db.answers.get("request-2")).toMatchObject({ state: "open", deliveryId: sharedId });
+	f.delivery("gw-t-replacement");
+	f.db.transaction((tx) => f.db.outbox.confirm(tx, "gw-t-replacement"));
+	const resolved = f.answers({ action: "resolve", requestIds: ["request-1"], deliveryId: "gw-t-replacement" });
+	expect(resolved.answers).toEqual(
+		expect.arrayContaining([
+			expect.objectContaining({ requestId: "request-1", state: "delivered", deliveryId: "gw-t-replacement" }),
+			expect.objectContaining({ requestId: "request-2", state: "delivered", deliveryId: "gw-t-replacement" }),
+		]),
+	);
+	expect(f.db.outbox.get(sharedId)?.state).toBe("expired");
+	expect(
+		f.db.outbox.listUndelivered(86400_000, Date.now() + 3600_000, true).map((row) => row.deliveryId),
+	).not.toContain(sharedId);
+});
+
 test("an inflight requester answer with zero attempts stays ambiguous and is not superseded", async () => {
 	const f = await fixture();
 	await f.start();

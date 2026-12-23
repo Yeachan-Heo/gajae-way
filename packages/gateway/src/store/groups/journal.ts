@@ -65,6 +65,7 @@ export const JOURNAL_PROJECTIONS: {
 			"coordinator_origin_key",
 			"state",
 			"attempts",
+			"handed_off",
 			"created_at",
 			"updated_at",
 			"last_error",
@@ -137,7 +138,11 @@ export class JournalGroup {
 			rows.map((row) => {
 				const snapshot = row.row_json === null ? null : JSON.parse(row.row_json);
 				// Pre-v52 delivery snapshots have no provenance; never infer it from the destination.
-				if (entity === "delivery" && snapshot) snapshot.coordinator_origin_key ??= null;
+				if (entity === "delivery" && snapshot) {
+					snapshot.coordinator_origin_key ??= null;
+					// Pre-v68 snapshots have no handoff fence; match the conservative migration backfill.
+					snapshot.handed_off ??= snapshot.state !== "pending" || snapshot.attempts > 0 ? 1 : 0;
+				}
 				return [row.entity_key, snapshot];
 			}),
 		);

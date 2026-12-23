@@ -249,13 +249,19 @@ export class AnswersGroup {
 				throw new ProtocolError("unauthorized", "answer and requests must belong to the caller conversation");
 			if (row.deliveryId && row.deliveryId !== deliveryId) {
 				const previous = this.#db
-					.prepare("SELECT state, attempts FROM deliveries WHERE delivery_id = ?")
-					.get(row.deliveryId) as { state: string; attempts: number } | null;
-				// Only a still-queued delivery proves no adapter could have posted it: markInflight is the
-				// handoff, and it leaves attempts at 0 until the adapter reports a failure. An inflight or
-				// expired correlated delivery may already be visible in the channel, so a confirmed
-				// replacement cannot supersede it without discarding that evidence.
-				const supersedable = delivery.state === "confirmed" && previous?.state === "pending" && previous.attempts === 0;
+					.prepare("SELECT state, attempts, handed_off FROM deliveries WHERE delivery_id = ?")
+					.get(row.deliveryId) as { state: string; attempts: number; handed_off: number } | null;
+				// A delivery is safely supersedable only while it was never handed to an adapter:
+				// markInflight is the handoff fence. A pending or safely-expired row with zero
+				// attempts and no handoff proves no adapter could have posted it. An inflight,
+				// handed-off, or expired-after-handoff correlation may already be visible in the
+				// channel, so a confirmed replacement cannot discard that evidence.
+				const supersedable =
+					delivery.state === "confirmed" &&
+					previous !== null &&
+					previous.attempts === 0 &&
+					previous.handed_off === 0 &&
+					(previous.state === "pending" || previous.state === "expired");
 				if (!supersedable) {
 					if (previous?.state === "expired") throw expiredAnswerError(row.deliveryId);
 					throw new ProtocolError(
@@ -268,8 +274,25 @@ export class AnswersGroup {
 			return { row, supersedes: undefined };
 		});
 		if (delivery.state === "expired") throw expiredAnswerError(deliveryId);
-		for (const { row } of rows) {
-			const confirmed = delivery.state === "confirmed";
+		const confirmed = delivery.state === "confirmed";
+		const superseded = new Set(rows.flatMap((entry) => (entry.supersedes === undefined ? [] : [entry.supersedes])));
+		const updates = new Map(rows.map(({ row }) => [row.requestId, row]));
+		// One resolution can link a shared delivery to several requests. Re-home every still-open
+		// request before expiring it; expiring with a remaining open link would either strand that
+		// request or leave the superseded payload dispatchable alongside the replacement.
+		for (const oldDeliveryId of superseded) {
+			const remaining = this.#db
+				.prepare("SELECT request_id FROM requester_answers WHERE delivery_id = ? AND state = 'open'")
+				.all(oldDeliveryId) as Array<{ request_id: string }>;
+			for (const { request_id } of remaining) {
+				if (updates.has(request_id)) continue;
+				const row = this.get(request_id);
+				if (!row || this.quarantined(request_id) || row.originKey !== owner || row.answerOriginKey !== answerOriginKey)
+					throw new ProtocolError("unauthorized", "answer and requests must belong to the caller conversation");
+				updates.set(request_id, row);
+			}
+		}
+		for (const row of updates.values()) {
 			this.put(tx, {
 				...row,
 				deliveryId,
@@ -280,13 +303,7 @@ export class AnswersGroup {
 				nextAction: confirmed ? "none" : "reconcile_delivery",
 			});
 		}
-		const superseded = new Set(rows.flatMap((entry) => (entry.supersedes === undefined ? [] : [entry.supersedes])));
-		for (const oldDeliveryId of superseded) {
-			const stillLinked = this.#db
-				.prepare("SELECT 1 FROM requester_answers WHERE delivery_id = ? AND state = 'open' LIMIT 1")
-				.get(oldDeliveryId);
-			if (!stillLinked) this.#outbox?.expireSuperseded(tx, oldDeliveryId);
-		}
+		for (const oldDeliveryId of superseded) this.#outbox?.expireSuperseded(tx, oldDeliveryId);
 	}
 
 	/** Receipt reconciliation never sends or requeues a delivery. Closure is persisted before retention can remove proof. */

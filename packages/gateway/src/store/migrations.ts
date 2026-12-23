@@ -22,7 +22,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 67;
+export const LATEST_SCHEMA_VERSION = 68;
 
 type RetainedLaneReport = NonNullable<LaneJobRecord["retainedReports"]>[number];
 
@@ -1981,6 +1981,32 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(67, new Date().toISOString());
+		});
+	}
+	if (current < 68) {
+		// Persist the adapter handoff fence so a confirmed replacement can distinguish a delivery
+		// that was never handed off (safe to supersede) from one that expired after handoff
+		// (ambiguous, possibly already visible in the channel).
+		host.withTransaction(() => {
+			const columns = new Set(
+				host.database
+					.statement<{ name: string }>("PRAGMA table_info(deliveries)")
+					.all()
+					.map((row) => row.name),
+			);
+			if (columns.size > 0 && !columns.has("handed_off")) {
+				host.database.execute("ALTER TABLE deliveries ADD COLUMN handed_off INTEGER NOT NULL DEFAULT 0");
+				// Conservative backfill: any pre-fence row that left pending or was attempted may
+				// already be visible in the channel. Synthetic partial tables may lack these columns.
+				const stale = [
+					columns.has("state") ? "state <> 'pending'" : undefined,
+					columns.has("attempts") ? "attempts > 0" : undefined,
+				].filter((clause): clause is string => clause !== undefined);
+				if (stale.length > 0) host.database.execute(`UPDATE deliveries SET handed_off = 1 WHERE ${stale.join(" OR ")}`);
+			}
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(68, new Date().toISOString());
 		});
 	}
 }

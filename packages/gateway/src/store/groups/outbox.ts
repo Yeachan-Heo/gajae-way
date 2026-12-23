@@ -68,6 +68,7 @@ export interface DeliveryDbRow {
 	readonly coordinator_origin_key: string | null;
 	readonly state: string;
 	readonly attempts: number;
+	readonly handed_off: number;
 	readonly created_at: string;
 	readonly updated_at: string;
 	readonly last_error: string | null;
@@ -105,7 +106,7 @@ export interface UnsettledDeliveryRow {
 }
 
 const DELIVERY_COLUMNS =
-	"delivery_id, turn_id, origin_key, payload_json, coordinator_origin_key, state, attempts, created_at, updated_at, last_error";
+	"delivery_id, turn_id, origin_key, payload_json, coordinator_origin_key, state, attempts, handed_off, created_at, updated_at, last_error";
 
 /** Persistence and retry policy for the durable delivery outbox. */
 export class OutboxGroup {
@@ -225,7 +226,7 @@ export class OutboxGroup {
 	markInflight(tx: WriteTx, deliveryId: string): void {
 		const row = this.get(deliveryId);
 		if (!row || row.state === "confirmed" || row.state === "expired") return;
-		this.#update(tx, deliveryId, "delivery_inflight", "inflight", row.attempts);
+		this.#update(tx, deliveryId, "delivery_inflight", "inflight", row.attempts, undefined, true);
 	}
 
 	/** Cancel a queued notice whose obligation has resolved; never rewrite a posted or in-flight delivery. */
@@ -596,7 +597,7 @@ export class OutboxGroup {
 			const row = deliveries.get(deliveryId);
 			if (row)
 				this.#db
-					.prepare(`INSERT INTO deliveries (${DELIVERY_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+					.prepare(`INSERT INTO deliveries (${DELIVERY_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 					.run(
 						tx,
 						row.delivery_id,
@@ -606,6 +607,7 @@ export class OutboxGroup {
 						row.coordinator_origin_key,
 						row.state,
 						row.attempts,
+						row.handed_off,
 						row.created_at,
 						row.updated_at,
 						row.last_error,
@@ -632,12 +634,13 @@ export class OutboxGroup {
 		state: DeliveryState,
 		attempts?: number,
 		lastError?: DeliveryErrorCode,
+		handedOff = false,
 	): void {
 		this.#db
 			.prepare(
-				"UPDATE deliveries SET state = ?, attempts = COALESCE(?, attempts), last_error = COALESCE(?, last_error), updated_at = ? WHERE delivery_id = ?",
+				"UPDATE deliveries SET state = ?, attempts = COALESCE(?, attempts), last_error = COALESCE(?, last_error), handed_off = CASE WHEN ? THEN 1 ELSE handed_off END, updated_at = ? WHERE delivery_id = ?",
 			)
-			.run(tx, state, attempts ?? null, lastError ?? null, new Date().toISOString(), deliveryId);
+			.run(tx, state, attempts ?? null, lastError ?? null, handedOff ? 1 : 0, new Date().toISOString(), deliveryId);
 		this.#journal.record(tx, "delivery", deliveryId, eventType);
 	}
 

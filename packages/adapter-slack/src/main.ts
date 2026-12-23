@@ -322,6 +322,11 @@ export class OrderedIngress {
 	async drain(): Promise<void> {
 		while (this.chains.size > 0) await Promise.all([...this.chains.values()]);
 	}
+	/** Wait only for work already queued when called; later appended tasks do not extend it. */
+	async barrier(): Promise<void> {
+		const pending = [...this.chains.values()];
+		if (pending.length > 0) await Promise.all(pending);
+	}
 }
 
 const SLACK_BARE_TS = /^\d+\.\d+$/;
@@ -836,7 +841,7 @@ export class ReconnectingGateway implements GatewayClientLike {
 	 */
 	#retire(client: GatewayClientLike): void {
 		void (async () => {
-			await this.#settlements.drain();
+			await this.#settlements.barrier();
 			for (;;) {
 				const pending = this.#pendingRequests.get(client);
 				if (!pending || pending.size === 0) break;
