@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { basename, join } from "node:path";
 import { acquireLease, exitOnLeaseHeld, type Lease, LeaseHeldError } from "@gajae-gateway/home";
 import { ImagePreparationBudget } from "@gajae-gateway/images";
@@ -162,15 +163,35 @@ export interface DiscordTextChannelLike {
 	send(
 		payload:
 			| string
-			| { content: string; reply?: { messageReference: string; failIfNotExists?: boolean } }
+			| {
+					content: string;
+					reply?: { messageReference: string; failIfNotExists?: boolean };
+					nonce?: string;
+					enforceNonce?: boolean;
+			  }
 			// A voice message carries no content: only the attachment and the flag.
-			| { files: readonly unknown[]; flags: number }
+			| { files: readonly unknown[]; flags: number; nonce?: string; enforceNonce?: boolean }
 			| {
 					files: readonly unknown[];
 					content?: string;
 					reply?: { messageReference: string; failIfNotExists?: boolean };
+					nonce?: string;
+					enforceNonce?: boolean;
 			  },
 	): Promise<unknown>;
+}
+
+const DISCORD_NONCE_MAX_LENGTH = 25;
+
+/**
+ * Deterministic deduplication nonce for one part of a delivery. Discord only checks it
+ * for a few minutes, but within that window a replay carrying the same id and part is
+ * returned the original message instead of creating a duplicate. It deliberately uses
+ * only the delivery id and part, never the body: a replay's `[recovered - may be a
+ * duplicate]` prefix changes the text but must still resolve to the original message.
+ */
+export function discordDeliveryNonce(deliveryId: string, part: number | "voice"): string {
+	return createHash("sha256").update(`${deliveryId}:${part}`).digest("hex").slice(0, DISCORD_NONCE_MAX_LENGTH);
 }
 
 /**
@@ -932,12 +953,13 @@ async function sendFirstDiscordPart(
 	channel: DiscordTextChannelLike,
 	part: { content: string; files?: readonly unknown[] },
 	reference: string | undefined,
+	nonce: string,
 ): Promise<string | undefined> {
-	const plain = part.files ? part : part.content;
+	const plain = { ...part, nonce, enforceNonce: true };
 	let msg: unknown;
 	try {
 		msg = await channel.send(
-			reference ? { ...part, reply: { messageReference: reference, failIfNotExists: false } } : plain,
+			reference ? { ...plain, reply: { messageReference: reference, failIfNotExists: false } } : plain,
 		);
 	} catch (error) {
 		const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "";
@@ -947,6 +969,8 @@ async function sendFirstDiscordPart(
 		);
 		msg = await channel.send(plain);
 	}
+	// A deduplicated create returns the original message; its id is the one that was
+	// actually posted, and the delivery still settles as sent even if the body differs.
 	return msg && typeof msg === "object" && "id" in msg && typeof msg.id === "string" ? msg.id : undefined;
 }
 
@@ -993,18 +1017,25 @@ export async function settleDiscordDelivery(
 		const reference = message.replyToMessageId && !notice ? message.replyToMessageId : undefined;
 		try {
 			if (files.length > 0 && chunks.length === 0) {
-				firstMessageId = await sendFirstDiscordPart(channel, { files, content: "" }, reference);
+				firstMessageId = await sendFirstDiscordPart(
+					channel,
+					{ files, content: "" },
+					reference,
+					discordDeliveryNonce(deliveryId, 0),
+				);
 				sentParts++;
 			} else {
 				for (let index = 0; index < chunks.length; index++) {
 					const chunk = chunks[index] as string;
+					const nonce = discordDeliveryNonce(deliveryId, index);
 					if (index === 0)
 						firstMessageId = await sendFirstDiscordPart(
 							channel,
 							files.length > 0 ? { content: chunk, files } : { content: chunk },
 							reference,
+							nonce,
 						);
-					else await channel.send(chunk);
+					else await channel.send({ content: chunk, nonce, enforceNonce: true });
 					sentParts++;
 				}
 			}
@@ -1021,7 +1052,7 @@ export async function settleDiscordDelivery(
 		// the one that is guaranteed. A synthesis failure is logged and the
 		// delivery still confirms — the words arrived, which is the deliverable.
 		if (message.voiceText && speech) {
-			await sendVoiceMessage(channel, message.voiceText, speech);
+			await sendVoiceMessage(channel, message.voiceText, speech, discordDeliveryNonce(deliveryId, "voice"));
 			// A voice post clears Discord's typing hint just like a text post.
 			if (!message.final) typing?.refresh(message.origin.conversationId);
 		}
@@ -1213,6 +1244,7 @@ async function sendVoiceMessage(
 	channel: DiscordTextChannelLike,
 	text: string,
 	speech: DiscordSpeechPorts,
+	nonce: string,
 ): Promise<void> {
 	try {
 		const voice = await synthesizeVoice(text, speech.config, speech.ports);
@@ -1222,7 +1254,7 @@ async function sendVoiceMessage(
 			.setWaveform(voice.waveform);
 		// IsVoiceMessage is what makes Discord render a waveform and a play button
 		// instead of a file card, and it requires empty content.
-		await channel.send({ files: [attachment], flags: MessageFlags.IsVoiceMessage });
+		await channel.send({ files: [attachment], flags: MessageFlags.IsVoiceMessage, nonce, enforceNonce: true });
 	} catch (error) {
 		console.error(`Discord voice reply failed: ${error instanceof Error ? error.message : String(error)}`);
 	}
