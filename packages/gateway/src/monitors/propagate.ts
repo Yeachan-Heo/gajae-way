@@ -2361,10 +2361,12 @@ export class MonitorPropagator {
 										throw new AuthoringResultUnavailableError("output_pending");
 									}
 								} catch (error) {
-									// A terminal-but-unaccounted report or an unreadable status read
-									// never proves the old operation was never sent. Keep its saved
-									// identity unless durable no-send evidence is scoped to this exact
-									// operation; a session-wide roll reason is not proof (#742/#827/#918).
+									// Accepted/in-flight, terminal-but-unaccounted, and unknown statuses
+									// never prove the old operation was never sent; their explicit
+									// hold propagates unchanged. Only an unreadable status read may be
+									// replaced by exact durable no-send evidence scoped to this operation;
+									// a session-wide roll reason is not proof (#742/#827/#918).
+									if (error instanceof AuthoringResultUnavailableError) throw error;
 									if (
 										isDurableNoSendFailureForOperation(
 											this.#database.monitors.failure(row.event_id),
@@ -2373,7 +2375,6 @@ export class MonitorPropagator {
 										)
 									)
 										eventIdsToForget.push(row.event_id);
-									else if (error instanceof AuthoringResultUnavailableError) throw error;
 									else throw new AuthoringResultUnavailableError("output_pending");
 								}
 							}
