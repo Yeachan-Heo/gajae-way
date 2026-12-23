@@ -59,15 +59,21 @@ function trackTimers() {
 		timers.push(timer);
 		return timer;
 	}) as typeof setTimeout);
-	return () => {
-		for (const timer of timers) clearTimeout(timer);
-		spy.mockRestore();
+	const cancelPending = () => {
+		for (const timer of timers.splice(0)) clearTimeout(timer);
+	};
+	return {
+		cancelPending,
+		cleanup: () => {
+			cancelPending();
+			spy.mockRestore();
+		},
 	};
 }
 
 test("a first-time DM image intent survives restart before preparation", async () => {
 	const home = await mkdtemp(join(tmpdir(), "discord-image-intent-restart-"));
-	const cleanupTimers = trackTimers();
+	const timers = trackTimers();
 	const cursorPath = join(home, "recovery-cursor.json");
 	const sends: Array<{ verb: string; params: unknown }> = [];
 	const request = async (verb: string, params: unknown) => {
@@ -112,6 +118,7 @@ test("a first-time DM image intent survives restart before preparation", async (
 		]);
 		expect((await loadRecoveryCursors(cursorPath)).knownDms["new-dm"]).toBeDefined();
 
+		timers.cancelPending();
 		let preparations = 0;
 		const restarted = gateway(cursorPath, fetchChannel, request, async (inbound) => {
 			preparations++;
@@ -146,14 +153,14 @@ test("a first-time DM image intent survives restart before preparation", async (
 		await restarted.recoverMissedMessages();
 		expect(sends).toHaveLength(1);
 	} finally {
-		cleanupTimers();
+		timers.cleanup();
 		await rm(home, { recursive: true, force: true });
 	}
 });
 
 test("an ambiguous gateway ACK replays the exact persisted image request after restart", async () => {
 	const home = await mkdtemp(join(tmpdir(), "discord-image-ack-restart-"));
-	const cleanupTimers = trackTimers();
+	const timers = trackTimers();
 	const cursorPath = join(home, "recovery-cursor.json");
 	const sends: Array<{ verb: string; params: unknown }> = [];
 	let preparations = 0;
@@ -198,6 +205,7 @@ test("an ambiguous gateway ACK replays the exact persisted image request after r
 		});
 		expect(sends[0]).toEqual({ verb: "chat.send", params: persisted[0].request });
 
+		timers.cancelPending();
 		const restarted = gateway(
 			cursorPath,
 			fetchChannel,
@@ -230,7 +238,7 @@ test("an ambiguous gateway ACK replays the exact persisted image request after r
 		await restarted.recoverMissedMessages();
 		expect(sends).toHaveLength(2);
 	} finally {
-		cleanupTimers();
+		timers.cleanup();
 		await rm(home, { recursive: true, force: true });
 	}
 });

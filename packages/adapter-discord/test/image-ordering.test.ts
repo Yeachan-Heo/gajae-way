@@ -3025,6 +3025,7 @@ test("a restore keeps declined DM tombstones as fences when policy later allows 
 				completed: true,
 				completedAt: Date.now(),
 				declined: true,
+				adapterDeclined: true,
 			},
 		];
 		await writeFile(outboxPath, JSON.stringify(tombstones));
@@ -3068,6 +3069,93 @@ test("a restore keeps declined DM tombstones as fences when policy later allows 
 		const cursors = await loadRecoveryCursors(cursorPath);
 		expect(cursors.gatewayDbIdentity).toBe("new-db");
 		expect(cursors.knownDms[forgotten]).toBeUndefined();
+	} finally {
+		cleanupTimers();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("a restore repairs context for an evicted gateway-declined DM but not adapter-declined rows", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-order-restore-context-dm-"));
+	const cleanupTimers = trackTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const gatewayChannelId = "evicted-gateway-declined-dm";
+	const adapterChannelId = "evicted-adapter-declined-dm";
+	const id = snowflakeFromTimestamp(Date.now() - 120_000);
+	const adapterId = snowflakeFromTimestamp(Date.now() - 240_000);
+	const gatewayMessage = dmMessage(id, gatewayChannelId, true);
+	const adapterMessage = dmMessage(adapterId, adapterChannelId, true);
+	const requests: Array<{ verb: string; params: any }> = [];
+	const fetched: string[] = [];
+	try {
+		await saveRecoveryCursors(cursorPath, {
+			...emptyCursors(),
+			recoveredThrough: { other: snowflakeFromTimestamp(Date.now() - 60_000) },
+			knownDms: Object.fromEntries(
+				Array.from({ length: 100 }, (_, index) => [
+					`known-${index}`,
+					{ lastSeenAt: new Date().toISOString(), seq: index + 1 },
+				]),
+			),
+			sequence: 100,
+			gatewayDbIdentity: "old-db",
+		});
+		const gatewayTombstone = {
+			messageId: id,
+			channelId: gatewayChannelId,
+			dm: true,
+			completed: true,
+			completedAt: Date.now(),
+			declined: true,
+			sourceIdentity: imageSourceIdentity(gatewayMessage),
+			sourceText: "describe this",
+		};
+		const adapterTombstone = {
+			messageId: adapterId,
+			channelId: adapterChannelId,
+			dm: true,
+			completed: true,
+			completedAt: Date.now(),
+			declined: true,
+			adapterDeclined: true,
+		};
+		await writeFile(outboxPath, JSON.stringify([gatewayTombstone, adapterTombstone]));
+		const adapter = gateway(
+			cursorPath,
+			async (requested: string) => {
+				fetched.push(requested);
+				return {
+					messages: {
+						fetch: async (query: unknown) => {
+							const single = singleFetchId(query);
+							if (single !== undefined)
+								return single === id ? gatewayMessage : single === adapterId ? adapterMessage : undefined;
+							const after = historyAfter(query);
+							if (requested === gatewayChannelId && after && BigInt(after) < BigInt(id)) return [gatewayMessage];
+							if (requested === adapterChannelId && after && BigInt(after) < BigInt(adapterId)) return [adapterMessage];
+							return [];
+						},
+					},
+				};
+			},
+			requests,
+			{},
+			async (verb) =>
+				verb === "gateway.status" ? { database: { identity: "new-db" } } : { engaged: false, turnId: null },
+		);
+		await bounded(adapter.recoverMissedMessages());
+		await adapter.cursorsFlushed;
+		expect(fetched).toContain(gatewayChannelId);
+		expect(fetched).not.toContain(adapterChannelId);
+		const sends = requests.filter((entry) => entry.verb === "chat.send");
+		expect(sends).toHaveLength(1);
+		expect(sends[0]?.params).toMatchObject({
+			messageId: id,
+			engagement: { contextOnly: true },
+		});
+		expect(sends[0]?.params.images).toBeUndefined();
+		expect(JSON.parse(await readFile(outboxPath, "utf8"))).toEqual([gatewayTombstone, adapterTombstone]);
 	} finally {
 		cleanupTimers();
 		await rm(home, { recursive: true, force: true });

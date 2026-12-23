@@ -109,6 +109,8 @@ export interface RecoveryCursorState {
 	readonly gatewayDbIdentity?: string;
 	/** Parents whose as-yet undiscovered threads need the full replay lookback. */
 	readonly restoredThreadParents?: readonly string[];
+	/** Gateway-declined DM targets that still need a context-only history repair pass. */
+	readonly restoredContextDms?: readonly string[];
 }
 
 export type RecoveryGateResult = "acked" | "declined" | "duplicate" | "unavailable";
@@ -234,6 +236,9 @@ export async function loadRecoveryCursors(path: string): Promise<RecoveryCursorS
 		...(typeof record.gatewayDbIdentity === "string" ? { gatewayDbIdentity: record.gatewayDbIdentity } : {}),
 		...(Array.isArray(record.restoredThreadParents)
 			? { restoredThreadParents: record.restoredThreadParents.filter((id): id is string => typeof id === "string") }
+			: {}),
+		...(Array.isArray(record.restoredContextDms)
+			? { restoredContextDms: record.restoredContextDms.filter((id): id is string => typeof id === "string") }
 			: {}),
 	};
 }

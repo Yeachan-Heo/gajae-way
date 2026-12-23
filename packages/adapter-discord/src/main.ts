@@ -3646,6 +3646,7 @@ export class ReconnectingGateway {
 			const queue = [
 				...configuredIds,
 				...Object.keys(this.#cursors.knownDms),
+				...(this.#cursors.restoredContextDms ?? []),
 				...(pendingImages ?? []).filter((entry) => !entry.completed).map((entry) => entry.channelId),
 			];
 			const seen = new Set<string>();
@@ -3754,7 +3755,12 @@ export class ReconnectingGateway {
 					held = true;
 				}
 			}
-			this.persist(retainRecoveryCursors(this.#cursors, this.#recoverableIds));
+			const remainingContextDms = this.#cursors.restoredContextDms?.filter((id) => blocked.has(id));
+			const { restoredContextDms: _settledContextDms, ...cursorBase } = this.#cursors;
+			const nextCursors = remainingContextDms?.length
+				? { ...cursorBase, restoredContextDms: remainingContextDms }
+				: cursorBase;
+			this.persist(retainRecoveryCursors(nextCursors, this.#recoverableIds));
 			completed = !incomplete;
 		} catch (error) {
 			console.error(
@@ -4391,10 +4397,21 @@ export class ReconnectingGateway {
 			const retainGuild = (entry: PendingImage) => !entry.declined && !isImageReplayBeyondDedupe(entry);
 			const replayChannels = new Set<string>();
 			let completedDms: Array<{ channelId: string; at: number }> = [];
+			const contextRepairDms = new Set<string>();
+			const now = Date.now();
+			const cutoff = now - RECOVERY_KNOWN_DM_TTL_MS;
 			try {
 				const observed = new Map<string, number>();
 				for (const entry of await this.#imageOutbox.load()) {
-					if (!entry.completed || entry.declined) continue;
+					if (!entry.completed) continue;
+					if (entry.declined) {
+						if (!entry.dm || entry.adapterDeclined === true) continue;
+						const at = entry.completedAt ?? snowflakeTimestamp(entry.messageId);
+						if (at <= 0 || at < cutoff) continue;
+						observed.set(entry.channelId, Math.max(observed.get(entry.channelId) ?? 0, at));
+						contextRepairDms.add(entry.channelId);
+						continue;
+					}
 					if (!entry.dm) {
 						if (retainGuild(entry)) replayChannels.add(entry.channelId);
 						continue;
@@ -4439,8 +4456,6 @@ export class ReconnectingGateway {
 					]),
 				),
 			};
-			const now = Date.now();
-			const cutoff = now - RECOVERY_KNOWN_DM_TTL_MS;
 			// Rebind below every existing live slot: a completed DM that only needs a history
 			// target must never displace a genuinely recent live DM when the bounded set is
 			// full. `pruneKnownDms` keeps the highest seq, so newest-first ordering is what
@@ -4463,7 +4478,14 @@ export class ReconnectingGateway {
 			// Completed DMs remain recovery targets even when the live set is full.
 			for (const id of [...Object.keys(knownDms), ...completedDms.map((dm) => dm.channelId)])
 				recoveredThrough[id] ??= next.quarantined[id]?.watermark ?? floor;
-			next = { ...next, knownDms, recoveredThrough, restoredThreadParents: [...configured] };
+			const { restoredContextDms: _replacedContextDms, ...nextBase } = next;
+			next = {
+				...nextBase,
+				knownDms,
+				recoveredThrough,
+				restoredThreadParents: [...configured],
+				...(contextRepairDms.size ? { restoredContextDms: [...contextRepairDms] } : {}),
+			};
 			// Persist the rewind and DM discovery while completion tombstones still
 			// exist. A crash or cursor write failure must not lose the only durable
 			// reference to a non-enumerable DM before the restore can replay it.
