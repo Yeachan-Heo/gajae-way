@@ -3195,15 +3195,18 @@ export class MonitorPropagator {
 				// may duplicate work the unaccounted turn already did (#827) — unless an
 				// exact authority-scoped busy refusal, or a durable no-send failure on
 				// every member event of this exact session/op, proves it was never admitted.
-				if (!isResolvedFailure(report.status) && !this.#promptBusyRefused(prior) && !this.#batchNeverSent(prior))
+				if (!isResolvedFailure(report.status) && !this.#promptBusyRefused(prior) && !this.#batchNeverSent(prior)) {
+					if (terminalRebindCause(new SessionTerminalError(report)) !== undefined)
+						throw new SessionTerminalError(report);
 					throw new AuthoringResultUnavailableError("output_pending");
+				}
 				forget();
 				return undefined;
 			}
 			// Unknown status: hold for operator judgement, do not forget or reuse (#742).
 			return undefined;
 		} catch (error) {
-			if (error instanceof AuthoringResultUnavailableError) throw error;
+			if (error instanceof AuthoringResultUnavailableError || error instanceof SessionTerminalError) throw error;
 			// Unreadable status is not evidence of a live turn. Hold on throwing status.
 		}
 		return undefined;
@@ -4234,7 +4237,15 @@ export class MonitorPropagator {
 		// it again now that the origin is bound to a new epoch, so end its host
 		// rather than leave it occupying the runtime forever. Best-effort: the
 		// roll already happened, and a refused kill only costs one idle host.
-		if (stalledSessionId && this.#sessionPort.terminateHost) {
+		// Keep the host alive while a saved authoring pointer still targets it:
+		// resolving an unaccounted operation needs its live status endpoint.
+		const hasSavedAuthoringPointer =
+			stalledSessionId !== undefined &&
+			this.#database.core.metaKeysInRange("monitor_authoring_turn:", "monitor_authoring_turn;").some((key) => {
+				const raw = this.#database.core.metaGet(key);
+				return raw !== undefined && parseAuthoringTurnPointer(raw)?.sessionId === stalledSessionId;
+			});
+		if (stalledSessionId && !hasSavedAuthoringPointer && this.#sessionPort.terminateHost) {
 			void this.#sessionPort.terminateHost({ sessionId: stalledSessionId, repo: this.#repo }).then(
 				(result) =>
 					console.error(

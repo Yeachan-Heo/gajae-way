@@ -506,6 +506,7 @@ test("managed_append_identity_mismatch terminal failure rolls the monitor sessio
 			bind: (_originKey, epoch) => `s${epoch + 1}`,
 			overlap: "queue",
 		});
+		const terminate = spyOn(sessionPort, "terminateHost");
 		const originalRequest = sessionPort.request.bind(sessionPort);
 		const requests: string[] = [];
 		sessionPort.request = async (input) => {
@@ -521,6 +522,7 @@ test("managed_append_identity_mismatch terminal failure rolls the monitor sessio
 
 		const second = await propagator.submitAwaitable(monitor.monitorId, "test.tick", { tick: 1 });
 		expect(db.bindings.getSessionRecord(sessionOriginKey)?.epoch).toBe(1);
+		expect(terminate).toHaveBeenCalledWith({ sessionId: "s1", repo: expect.any(String) });
 		expect(db.monitors.authoredOutput(second)).toBe("recovered");
 		expect(requests).toEqual(["s1", "s2"]);
 		const rolled = info.mock.calls
@@ -586,6 +588,7 @@ test("an unaccounted terminal rebind failure rolls but preserves its authoring p
 			bind: (_originKey, epoch) => `s${epoch + 1}`,
 			overlap: "queue",
 		});
+		const terminate = spyOn(sessionPort, "terminateHost");
 		const originalRequest = sessionPort.request.bind(sessionPort);
 		sessionPort.request = async (input) => {
 			if (input.sessionId === "s1") throw new SessionTerminalError(managedAppendMismatchReport("missing"));
@@ -597,10 +600,45 @@ test("an unaccounted terminal rebind failure rolls but preserves its authoring p
 		expect(pointer).toBeDefined();
 
 		// The roll replaces the condemned session, but the missing receipt keeps the
-		// old operation identity until its effects are accounted for.
+		// old operation identity until its effects are accounted for. Its live status
+		// endpoint must stay available for that resolution.
 		await propagator.submitAwaitable(monitor.monitorId, "test.tick", { tick: 1 });
 		expect(db.bindings.getSessionRecord(sessionOriginKey)?.epoch).toBe(1);
 		expect(db.core.metaGet(`monitor_authoring_turn:${first}`)).toBe(pointer);
+		expect(terminate).not.toHaveBeenCalled();
+	} finally {
+		info.mockRestore();
+	}
+});
+
+test("a saved terminal identity-mismatch status arms the roll after restart without a prior arm", async () => {
+	const info = spyOn(console, "info").mockImplementation(() => {});
+	try {
+		const { db, monitor, propagator, sessionPort, sessionOriginKey } = await harness({
+			bind: (_originKey, epoch) => `s${epoch + 1}`,
+			overlap: "queue",
+		});
+		const terminate = spyOn(sessionPort, "terminateHost");
+		const held = seedEvent(db, monitor.monitorId, "admitted");
+		const savedOpRef = "gw-base-era-managed-append";
+		const pointer = JSON.stringify({ sessionId: "s1", opRef: savedOpRef, eventIds: [held] });
+		db.core.metaSet(`monitor_authoring_turn:${held}`, pointer);
+		const defaultStatus = sessionPort.status.bind(sessionPort);
+		sessionPort.status = async (input) =>
+			input.opRef === savedOpRef
+				? { ...managedAppendMismatchReport("missing"), operationRef: savedOpRef }
+				: await defaultStatus(input);
+
+		await propagator.reconcile();
+		expect(db.monitors.failure(held)?.detail).toContain("managed_append_identity_mismatch");
+		expect(propagator.sessionSafetyState(sessionOriginKey).pendingRoll).toBe("session_terminal_rebindable");
+		expect(db.core.metaGet(`monitor_authoring_turn:${held}`)).toBe(pointer);
+		expect(db.bindings.getSessionRecord(sessionOriginKey)?.epoch ?? 0).toBe(0);
+
+		await propagator.submitAwaitable(monitor.monitorId, "test.tick", { tick: 1 });
+		expect(db.bindings.getSessionRecord(sessionOriginKey)?.epoch).toBe(1);
+		expect(db.core.metaGet(`monitor_authoring_turn:${held}`)).toBe(pointer);
+		expect(terminate).not.toHaveBeenCalled();
 	} finally {
 		info.mockRestore();
 	}
