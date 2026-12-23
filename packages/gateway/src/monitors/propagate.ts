@@ -4237,15 +4237,17 @@ export class MonitorPropagator {
 		// it again now that the origin is bound to a new epoch, so end its host
 		// rather than leave it occupying the runtime forever. Best-effort: the
 		// roll already happened, and a refused kill only costs one idle host.
-		// Keep the host alive while a saved authoring pointer still targets it:
-		// resolving an unaccounted operation needs its live status endpoint.
-		const hasSavedAuthoringPointer =
+		// A terminal-rebind roll must keep the host alive while a saved authoring
+		// pointer still targets it: resolving an unaccounted operation needs its
+		// live status endpoint.
+		const retainHostForSavedAuthoringPointer =
+			reason === "session_terminal_rebindable" &&
 			stalledSessionId !== undefined &&
 			this.#database.core.metaKeysInRange("monitor_authoring_turn:", "monitor_authoring_turn;").some((key) => {
 				const raw = this.#database.core.metaGet(key);
 				return raw !== undefined && parseAuthoringTurnPointer(raw)?.sessionId === stalledSessionId;
 			});
-		if (stalledSessionId && !hasSavedAuthoringPointer && this.#sessionPort.terminateHost) {
+		if (stalledSessionId && !retainHostForSavedAuthoringPointer && this.#sessionPort.terminateHost) {
 			void this.#sessionPort.terminateHost({ sessionId: stalledSessionId, repo: this.#repo }).then(
 				(result) =>
 					console.error(
