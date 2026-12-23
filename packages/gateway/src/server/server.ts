@@ -650,9 +650,11 @@ function restartReceiptKeepsDrain(home: string, restartId?: string): boolean {
 			state?: unknown;
 			drainPrepared?: unknown;
 			drainReleasePending?: unknown;
+			drainReleased?: unknown;
 		};
 		return (
 			receipt.id === restartId &&
+			receipt.drainReleased !== true &&
 			(receipt.state === "indeterminate" ||
 				receipt.drainReleasePending === true ||
 				(receipt.state === "running" && receipt.drainPrepared === true))
@@ -671,8 +673,10 @@ function persistedRestartDrainId(home: string): string | undefined {
 			state?: unknown;
 			drainPrepared?: unknown;
 			drainReleasePending?: unknown;
+			drainReleased?: unknown;
 		};
 		if (typeof receipt.id !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(receipt.id)) return undefined;
+		if (receipt.drainReleased === true) return undefined;
 		if (
 			receipt.state === "indeterminate" ||
 			receipt.drainReleasePending === true ||
