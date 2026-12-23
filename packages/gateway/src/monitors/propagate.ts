@@ -3420,18 +3420,15 @@ export class MonitorPropagator {
 				// may duplicate work the unaccounted turn already did (#827) — unless an
 				// exact authority-scoped busy refusal, or a durable no-send failure on
 				// every member event of this exact session/op, proves it was never admitted.
-				if (!isResolvedFailure(report.status) && !this.#promptBusyRefused(prior) && !this.#batchNeverSent(prior)) {
-					if (terminalRebindCause(new SessionTerminalError(report)) !== undefined)
-						throw new SessionTerminalError(report);
+				if (!isResolvedFailure(report.status) && !this.#promptBusyRefused(prior) && !this.#batchNeverSent(prior))
 					throw new AuthoringResultUnavailableError("output_pending");
-				}
 				forget();
 				return undefined;
 			}
 			// Unknown status: hold for operator judgement, do not forget or reuse (#742).
 			return undefined;
 		} catch (error) {
-			if (error instanceof AuthoringResultUnavailableError || error instanceof SessionTerminalError) throw error;
+			if (error instanceof AuthoringResultUnavailableError) throw error;
 			// Unreadable status is not evidence of a live turn. Hold on throwing status.
 		}
 		return undefined;
@@ -4429,18 +4426,26 @@ export class MonitorPropagator {
 			reason === "session_terminal_rebindable"
 				? state.stalledSessionId
 				: undefined;
-		const rolledFromEpoch = boundEpoch;
-		state.stalledSessionId = undefined;
-		let rolledToEpoch = boundEpoch;
-		const retainHostForSavedAuthoringPointer =
-			reason === "session_terminal_rebindable" &&
+		const savedAuthoringPointerForStalledSession =
 			stalledSessionId !== undefined &&
 			this.#database.core.metaKeysInRange("monitor_authoring_turn:", "monitor_authoring_turn;").some((key) => {
 				const raw = this.#database.core.metaGet(key);
 				return raw !== undefined && parseAuthoringTurnPointer(raw)?.sessionId === stalledSessionId;
 			});
+		if (reason === "session_terminal_rebindable" && savedAuthoringPointerForStalledSession) {
+			// An unresolved authoring pointer may still have unaccounted effects in
+			// the same worktree. Hold the roll and its pointer until the operation is
+			// accounted (or proven never sent) before admitting successor work on a
+			// fresh session binding.
+			console.info(
+				`monitor session roll blocked for ${sessionOriginKey} (monitor ${monitor.monitorId}): reason=${reason} saved_authoring_pointer=true epoch=${boundEpoch}`,
+			);
+			return undefined;
+		}
+		const rolledFromEpoch = boundEpoch;
+		state.stalledSessionId = undefined;
+		let rolledToEpoch = boundEpoch;
 		this.#database.transaction((tx) => {
-			const retiredBeforeRoll = this.#database.bindings.getSessionRecord(sessionOriginKey);
 			if (reason === "context_budget") {
 				const retired = this.#database.bindings.getSessionRecord(sessionOriginKey);
 				if (retired?.sessionId) {
@@ -4456,16 +4461,6 @@ export class MonitorPropagator {
 							this.#database.core.metaSet(key, JSON.stringify({ ...turn, sizeRolled: true }));
 					}
 				}
-			} else if (retainHostForSavedAuthoringPointer && stalledSessionId !== undefined) {
-				// The host stays alive while a saved authoring pointer still targets it,
-				// but it must be discoverable by the retirement sweep once that pointer
-				// resolves or is forgotten.
-				const retiredEpoch =
-					retiredBeforeRoll?.sessionId === stalledSessionId ? retiredBeforeRoll.epoch : rolledFromEpoch;
-				this.#database.core.metaSet(
-					`monitor_retired_session:${sessionOriginKey}:${stalledSessionId}`,
-					JSON.stringify({ sessionId: stalledSessionId, epoch: retiredEpoch, retiredAt: this.#now() }),
-				);
 			}
 			const epoch = this.#database.bindings.rotateEpoch(tx, sessionOriginKey, originRefJson);
 			rolledToEpoch = epoch;
@@ -4477,10 +4472,7 @@ export class MonitorPropagator {
 		// it again now that the origin is bound to a new epoch, so end its host
 		// rather than leave it occupying the runtime forever. Best-effort: the
 		// roll already happened, and a refused kill only costs one idle host.
-		// A terminal-rebind roll must keep the host alive while a saved authoring
-		// pointer still targets it: resolving an unaccounted operation needs its
-		// live status endpoint.
-		if (stalledSessionId && !retainHostForSavedAuthoringPointer && this.#sessionPort.terminateHost) {
+		if (stalledSessionId && this.#sessionPort.terminateHost) {
 			void this.#sessionPort.terminateHost({ sessionId: stalledSessionId, repo: this.#repo }).then(
 				(result) =>
 					console.error(
@@ -5077,6 +5069,10 @@ function terminalRebindCause(error: unknown): string | undefined {
 	if (!(error instanceof SessionTerminalError)) return undefined;
 	const status = error.status.status;
 	if (status.status !== "failed" && status.status !== "terminal_ok") return undefined;
+	// A missing or unknown receipt is not proof the operation ended. Rolling the
+	// session would rotate the epoch while the prior operation's effects remain
+	// unaccounted, admitting successor work in the same worktree (#827/#918/#1026).
+	if (isUnaccountedTerminal(status)) return undefined;
 	for (const code of [status.error?.code, status.outcome?.code]) if (isRebindableCode(code)) return code;
 	return undefined;
 }
