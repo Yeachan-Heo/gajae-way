@@ -29,13 +29,16 @@ function fakeSlackApi(): {
 } {
 	const posts: Array<{ channel: string; text: string; threadTs?: string }> = [];
 	const reactions: Array<{ channel: string; ts: string; name: string }> = [];
+	let nextPostTs = 0;
 	return {
 		posts,
 		reactions,
 		api: {
 			async postMessage(channel, text, threadTs) {
 				posts.push({ channel, text, ...(threadTs === undefined ? {} : { threadTs }) });
-				return { ts: (Date.now() / 1000).toFixed(6), channel };
+				// Slack timestamps always carry a fractional second; Date.now()/1000 drops
+				// the decimal point on whole seconds and slackMessageId rejects that id.
+				return { ts: `${Math.floor(Date.now() / 1000)}.${String(++nextPostTs).padStart(6, "0")}`, channel };
 			},
 			async addReaction(channel, ts, name) {
 				reactions.push({ channel, ts, name });

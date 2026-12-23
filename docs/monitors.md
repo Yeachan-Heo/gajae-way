@@ -426,8 +426,9 @@ checkpoints, schema 54 fences older binaries that cannot honor
 `operator_cancelled` receipts, schema 57 fences older binaries that do not record
 operator-retry provenance, schema 65 fences older binaries that predate the
 `/monitor` command cutover and reaction classification, schema 66 adds durable
-event-linked first-attempt bind failure observations, and schema 67 repairs
-retry-budget columns on base-stamped schema-65 databases; rollback requires restoring
+event-linked first-attempt bind failure observations, schema 67 repairs
+retry-budget columns on base-stamped schema-65 databases, and schema 68 records
+human/bot provenance for conversation context rows; rollback requires restoring
 the corresponding pre-upgrade database.
 
 The socket RPC `monitor.coverage.resolve` accepts `monitorId`, `claimId`,

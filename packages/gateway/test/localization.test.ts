@@ -39,6 +39,37 @@ test("detectLanguage handles empty string", () => {
 	assert.equal(detectLanguage("   "), undefined);
 });
 
+test("detectLanguage keeps quoted-only Korean human input", () => {
+	assert.equal(detectLanguage('"안녕하세요. 한국어로 답해 주세요."'), "ko");
+	assert.equal(detectLanguage("> 한국어로 부탁해요"), "ko");
+	assert.equal(detectLanguage("「한국어로 부탁해요」"), "ko");
+	assert.equal(detectLanguage("“한국어로 부탁해요”"), "ko");
+});
+
+test("LocalizationResolver does not fall back to English for quoted-only Korean", () => {
+	const resolver = new LocalizationResolver("en");
+	const quoted = '"안녕하세요. 한국어로 답해 주세요."';
+	assert.equal(resolver.resolveLocale(quoted), "ko");
+	assert(resolver.render("reply.withheld.language", undefined, quoted).includes("한국어"));
+});
+
+test("English withholding notices do not hardcode Korean as the expected language", () => {
+	const resolver = new LocalizationResolver("en");
+	const reply = resolver.renderForLocale("reply.withheld.language", "en");
+	const post = resolver.renderForLocale("post.withheld.language", "en");
+	assert(reply.includes("conversation language"));
+	assert(post.includes("destination conversation's language"));
+	assert(!reply.includes("Korean"));
+	assert(!post.includes("Korean"));
+});
+
+test("detectLanguage prefers unquoted human prose over foreign quoted text", () => {
+	const longEnglishQuote = `"${"This is a deliberately long English quotation about release notes and deployment status. ".repeat(3)}"`;
+	assert.equal(detectLanguage(`다음 인용문을 한국어로 요약해 주세요.\n\n${longEnglishQuote}`), "ko");
+	assert.equal(detectLanguage('Please summarize this.\n\n"한국어로 부탁해요."'), "en");
+	assert.equal(detectLanguage('"Hello, this is quoted English text."'), "en");
+});
+
 test("LocalizationResolver renders English by default", () => {
 	const resolver = new LocalizationResolver("en");
 	const message = resolver.render("turn.held.unresolved");
@@ -121,6 +152,7 @@ test("EN_CATALOG has all expected message IDs", () => {
 		"wake.failure",
 		"handoff.pointer",
 		"handoff.failure",
+		"post.withheld.language",
 	];
 	for (const id of expectedIds) {
 		assert(EN_CATALOG[id], `EN_CATALOG missing ${id}`);
@@ -142,6 +174,7 @@ test("KO_CATALOG has all expected message IDs", () => {
 		"wake.failure",
 		"handoff.pointer",
 		"handoff.failure",
+		"post.withheld.language",
 	];
 	for (const id of expectedIds) {
 		assert(KO_CATALOG[id], `KO_CATALOG missing ${id}`);
