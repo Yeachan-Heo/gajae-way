@@ -205,7 +205,7 @@ import {
 	languageRewriteDirectiveMetaKey,
 	routedLanguageInstruction,
 } from "./language-guard";
-import { isLegacyTerminalFallbackNotice, type SupportedLocale } from "./localization";
+import { isLanguageWithheldNotice, isLegacyTerminalFallbackNotice, type SupportedLocale } from "./localization";
 import {
 	applyModelCommand,
 	commitModelChange,
@@ -5557,6 +5557,7 @@ async function createInboundTurnLifecycle(
 		// still get a source-side notice and are never counted as satisfied; an
 		// interim blocked post notifies the source immediately so a silent or
 		// omitted terminal reply cannot drop it without notice.
+		const explicitPostKeys = new Set(planned.flatMap((step) => (step.post ? [step.post.key] : [])));
 		const blockedPostSteps = new Set<PlannedPart>();
 		for (const step of planned) {
 			if (step.post && languageBlockedPost(step.body, step.post)) blockedPostSteps.add(step);
@@ -5615,17 +5616,17 @@ async function createInboundTurnLifecycle(
 				engagement?.authorId,
 				runtime.config,
 			);
-			if (mirror && !planned.some((step) => step.post?.key === mirror.key)) {
+			if (mirror && !explicitPostKeys.has(mirror.key)) {
 				const mirrorBody = local
 					.map((step) => step.body)
-					.filter((body) => body.length > 0 && !isLegacyTerminalFallbackNotice(body))
+					.filter((body) => body.length > 0 && !isLegacyTerminalFallbackNotice(body) && !isLanguageWithheldNotice(body))
 					.join("\n\n");
-				if (mirrorBody)
-					postElsewhere(
-						mirrorBody,
-						{ origin: mirror.target, key: mirror.key },
-						deterministicSummonMirrorDeliveryId(key, mirror.key),
-					);
+				const mirrorPost = { origin: mirror.target, key: mirror.key };
+				if (mirrorBody && !languageBlockedPost(mirrorBody, mirrorPost)) {
+					const mirrorId = deterministicSummonMirrorDeliveryId(key, mirror.key);
+					options.database.transaction((tx) => options.database.inbox.linkSummonMirror(tx, input.turn.opRef, mirrorId));
+					postElsewhere(mirrorBody, mirrorPost, mirrorId);
+				}
 			}
 		}
 		if (

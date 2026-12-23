@@ -158,6 +158,20 @@ export function isLegacyTerminalFallbackNotice(text: string | undefined | null):
 	return typeof text === "string" && TERMINAL_FALLBACK_NOTICE_TEXTS.has(text);
 }
 
+/** Gateway-authored language-withholding notices, never mirrored as persona content. */
+export const LANGUAGE_WITHHELD_NOTICE_MESSAGE_IDS = ["reply.withheld.language", "post.withheld.language"] as const;
+
+const LANGUAGE_WITHHELD_NOTICE_TEXTS: ReadonlySet<string> = new Set(
+	[EN_CATALOG, KO_CATALOG]
+		.flatMap((catalog) => LANGUAGE_WITHHELD_NOTICE_MESSAGE_IDS.map((messageId) => catalog[messageId]))
+		.filter((text): text is string => typeof text === "string"),
+);
+
+/** True when the rendered text is any supported locale's language-withholding notice. */
+export function isLanguageWithheldNotice(text: string | undefined | null): boolean {
+	return typeof text === "string" && LANGUAGE_WITHHELD_NOTICE_TEXTS.has(text);
+}
+
 /** Get a catalog for the given locale, with English as fallback. */
 function getCatalog(locale: SupportedLocale | undefined): MessageCatalog {
 	if (locale === "ko") return KO_CATALOG;

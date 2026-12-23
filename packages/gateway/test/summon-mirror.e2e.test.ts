@@ -5,7 +5,8 @@ import { join } from "node:path";
 import type { OriginRef } from "@gajae-gateway/protocol";
 import type { GatewayConfig } from "../src/config";
 import { deterministicSummonMirrorDeliveryId } from "../src/orchestrator/tail-runner";
-import { isLegacyTerminalFallbackNotice } from "../src/server/localization";
+import { languageGuardRetryMetaKey } from "../src/server/language-guard";
+import { EN_CATALOG, isLegacyTerminalFallbackNotice } from "../src/server/localization";
 import { type GatewayServer, resolveSummonMirrorTarget, startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
 import { attachTestBrokerOwnership, ScriptedSessionPort } from "./session-port.fake";
@@ -19,6 +20,8 @@ import { attachTestBrokerOwnership, ScriptedSessionPort } from "./session-port.f
 
 const PARENT = "chan-1";
 const PARENT_KEY = "discord/channel/chan-1";
+const OTHER = "chan-2";
+const OTHER_KEY = "discord/channel/chan-2";
 const SUMMON_AUTHOR = "summoner-1";
 const OTHER_AUTHOR = "other-author";
 // A Discord thread's id equals the starter (summon) message's id.
@@ -57,7 +60,10 @@ async function connect(path: string) {
 	return { send: (value: unknown) => socket.write(`${JSON.stringify(value)}\n`), frames, close: () => socket.end() };
 }
 
-function gatewayConfig(mirrorChannels: GatewayConfig["threadSummonMirror"]): GatewayConfig {
+function gatewayConfig(
+	mirrorChannels: GatewayConfig["threadSummonMirror"],
+	channelPolicies: GatewayConfig["channels"] = channels,
+): GatewayConfig {
 	return {
 		schemaVersion: 1,
 		home: directory,
@@ -67,14 +73,18 @@ function gatewayConfig(mirrorChannels: GatewayConfig["threadSummonMirror"]): Gat
 		dbPath: join(directory, "gateway.db"),
 		logVerbosity: "info",
 		locale: "ko",
-		channels,
+		channels: channelPolicies,
 		...(mirrorChannels ? { threadSummonMirror: mirrorChannels } : {}),
 	};
 }
 
-async function startGateway(port: ScriptedSessionPort, mirrorChannels?: GatewayConfig["threadSummonMirror"]) {
+async function startGateway(
+	port: ScriptedSessionPort,
+	mirrorChannels?: GatewayConfig["threadSummonMirror"],
+	channelPolicies?: GatewayConfig["channels"],
+) {
 	if (!directory) directory = await mkdtemp(join(tmpdir(), "gajaeway-summon-mirror-"));
-	const config = gatewayConfig(mirrorChannels);
+	const config = gatewayConfig(mirrorChannels, channelPolicies);
 	database = await Store.open(config.dbPath);
 	attachTestBrokerOwnership(database, port, join(directory, "agent"));
 	server = await startUnixServer({ config, database, sessionPort: port, onStop: () => database?.close() });
@@ -116,6 +126,19 @@ function messages(client: { frames: any[] }): any[] {
 /** Non-reaction chat.message events actually broadcast to this client for the parent root. */
 function parentSends(client: { frames: any[] }): any[] {
 	return messages(client).filter((frame) => frame.payload.origin?.conversationId === PARENT && !frame.payload.reaction);
+}
+
+function seedHumanContext(messageId: string, originKey: string, body: string): void {
+	database!.transaction((tx) =>
+		database!.inbox.contextRecord(tx, {
+			messageId,
+			originKey,
+			authorId: "human-1",
+			authorName: "human",
+			authorIsBot: false,
+			body,
+		}),
+	);
 }
 
 async function confirmDelivery(
@@ -337,6 +360,69 @@ test("an unrecoverable-result fallback notice is delivered to the thread but not
 	expect(parentSends(client)).toHaveLength(0);
 });
 
+test("an automatic mirror is withheld when the parent destination locale rejects the thread answer", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const client = await startGateway(port, mirrorConfig);
+	// English trigger -> thread locale en; the parent has no human message, so
+	// the configured default locale ko governs the parent destination.
+	sendThreadMessage(client, "summon-en", THREAD_ID, "What is the status?", SUMMON_AUTHOR);
+	await eventually(() => port.sends.length >= 1, "summon turn was not sent");
+	const send = port.sends.at(-1)!;
+	port.complete(send.opRef, "The status is ready.");
+	await eventually(() => database!.inbox.nonterminalTurns(THREAD_KEY).length === 0, "summon turn never settled");
+	const threadTexts = rows(THREAD_KEY).map((row) => JSON.parse(row.payload_json).text as string);
+	expect(threadTexts).toContain("The status is ready.");
+	expect(rows(PARENT_KEY)).toHaveLength(0);
+	expect(parentSends(client)).toHaveLength(0);
+});
+
+test("a blocked explicit post to the same parent still suppresses the mirror, and the source notice is not mirrored", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const client = await startGateway(port, mirrorConfig);
+	seedHumanContext("parent-human-1", PARENT_KEY, "Hello there.");
+	sendThreadMessage(client, "summon-en", THREAD_ID, "Give me the status.", SUMMON_AUTHOR);
+	await eventually(() => port.sends.length >= 1, "summon turn was not sent");
+	const send = port.sends.at(-1)!;
+	port.complete(send.opRef, `The local answer is ready.\n[BREAK]\n[POST:${PARENT_KEY}] 이것은 한국어 게시물입니다.`);
+	await eventually(() => database!.inbox.nonterminalTurns(THREAD_KEY).length === 0, "summon turn never settled");
+	const threadTexts = rows(THREAD_KEY).map((row) => JSON.parse(row.payload_json).text as string);
+	expect(threadTexts).toContain("The local answer is ready.");
+	expect(threadTexts).toContain(EN_CATALOG["post.withheld.language"]);
+	expect(rows(PARENT_KEY)).toHaveLength(0);
+	expect(parentSends(client)).toHaveLength(0);
+});
+
+test("a source-side post-withheld notice is excluded from the mirrored body", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const client = await startGateway(port, mirrorConfig, { ...channels, [OTHER]: { engagement: "open" } });
+	seedHumanContext("parent-human-1", PARENT_KEY, "Hello there.");
+	sendThreadMessage(client, "summon-en", THREAD_ID, "Give me the status.", SUMMON_AUTHOR);
+	await eventually(() => port.sends.length >= 1, "summon turn was not sent");
+	const send = port.sends.at(-1)!;
+	port.complete(send.opRef, `The local answer is ready.\n[BREAK]\n[POST:${OTHER_KEY}] これは日本語の投稿です。`);
+	await eventually(() => database!.inbox.nonterminalTurns(THREAD_KEY).length === 0, "summon turn never settled");
+	const threadTexts = rows(THREAD_KEY).map((row) => JSON.parse(row.payload_json).text as string);
+	expect(threadTexts).toContain(EN_CATALOG["post.withheld.language"]);
+	expect(rows(PARENT_KEY)).toHaveLength(1);
+	expect(JSON.parse(rows(PARENT_KEY)[0]!.payload_json).text).toBe("The local answer is ready.");
+});
+
+test("a source-side language-withheld reply notice is never mirrored", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const client = await startGateway(port, mirrorConfig);
+	seedHumanContext("parent-human-1", PARENT_KEY, "Hello there.");
+	sendThreadMessage(client, "summon-en", THREAD_ID, "Give me the status.", SUMMON_AUTHOR);
+	await eventually(() => port.sends.length >= 1, "summon turn was not sent");
+	const send = port.sends.at(-1)!;
+	database!.core.metaSet(languageGuardRetryMetaKey(THREAD_KEY, THREAD_ID), "1");
+	port.complete(send.opRef, "한국어로만 쓴 답변입니다.");
+	await eventually(() => database!.inbox.nonterminalTurns(THREAD_KEY).length === 0, "summon turn never settled");
+	const threadTexts = rows(THREAD_KEY).map((row) => JSON.parse(row.payload_json).text as string);
+	expect(threadTexts).toContain(EN_CATALOG["reply.withheld.language"]);
+	expect(rows(PARENT_KEY)).toHaveLength(0);
+	expect(parentSends(client)).toHaveLength(0);
+});
+
 // --- Requirement 2: an explicit [POST:]/[SEND:] to the same parent is never mirrored again ---
 
 test("an answer that already [POST:]s to the parent root is not mirrored a second time", async () => {
@@ -497,6 +583,57 @@ test("a mirror already sent and confirmed is never resent when the trigger's own
 	expect(rows(PARENT_KEY)).toHaveLength(1);
 	expect(rows(PARENT_KEY)[0]?.delivery_id).toBe(deliveryId);
 	expect(database!.outbox.get(deliveryId)?.state).toBe("confirmed");
+}, 20_000);
+
+test("a confirmed summon mirror survives confirmed-delivery pruning while its source trigger is still recoverable, and is not resent on recovery", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const bind = port.bind.bind(port);
+	const resume = port.resume.bind(port);
+	const client1 = await startGateway(port, mirrorConfig);
+	const send = await startSummonTurn(port, client1);
+	const finalText = "복구 전에 확인된 거울 답변";
+	port.complete(send.opRef, finalText);
+	await eventually(() => parentSends(client1).length === 1, "mirror was not actually sent to the parent root");
+	const deliveryId = parentSends(client1)[0]!.payload.deliveryId as string;
+	await confirmDelivery(client1, "confirm-mirror", deliveryId);
+	await eventually(() => database!.inbox.nonterminalTurns(THREAD_KEY).length === 0, "summon turn never settled");
+
+	// Simulate a crash after the mirror was confirmed but before the trigger's
+	// completion record landed; terminal_delivery_id (and its mirror link) survives.
+	const resetTrigger = database!.core
+		.groupDb("inbox")
+		.prepare("UPDATE inbound_messages SET state = 'pending', turn_state = 'accepted' WHERE message_id = ?");
+	database!.transaction((tx) => resetTrigger.run(tx, THREAD_ID));
+	expect(database!.inbox.nonterminalTurns(THREAD_KEY)).toHaveLength(1);
+
+	// A boot prune more than seven days later must keep the mirror receipt because
+	// the source trigger is still active/recoverable.
+	const later = Date.now() + 8 * 86_400_000;
+	database!.transaction((tx) => database!.outbox.prune(tx, 7 * 86_400_000, later));
+	expect(database!.outbox.get(deliveryId)?.state).toBe("confirmed");
+
+	const dbPathBeforeRestart = join(directory, "gateway.db");
+	await server!.stop();
+	server = undefined;
+	database = undefined;
+	port.seedOperation(send.opRef, send.sessionId, "terminal_ok", finalText);
+	port.bind = bind;
+	port.resume = resume;
+	const client2 = await startGateway(port, mirrorConfig);
+	expect(join(directory, "gateway.db")).toBe(dbPathBeforeRestart);
+	await eventually(
+		() => database!.inbox.nonterminalTurns(THREAD_KEY).length === 0,
+		"recovered summon turn never completed",
+		2_000,
+	);
+	await Bun.sleep(150);
+	expect(parentSends(client1).length + parentSends(client2).length).toBe(1);
+	expect(rows(PARENT_KEY)).toHaveLength(1);
+	expect(database!.outbox.get(deliveryId)?.state).toBe("confirmed");
+
+	// Once the trigger is settled, ordinary confirmed-delivery retention applies again.
+	database!.transaction((tx) => database!.outbox.prune(tx, 7 * 86_400_000, Date.now() + 8 * 86_400_000));
+	expect(database!.outbox.get(deliveryId)).toBeUndefined();
 }, 20_000);
 
 test("after the turn is fully settled, redelivering the identical summon message after a restart does not mirror again", async () => {

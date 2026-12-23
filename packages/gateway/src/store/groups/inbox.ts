@@ -750,6 +750,34 @@ export class InboxGroup {
 		return deliveryId;
 	}
 
+	/**
+	 * Link the automatic summon-mirror delivery to the source trigger's terminal
+	 * claim under a non-part key (ignored by terminalDeliveryIds) so outbox pruning
+	 * keeps the confirmed mirror receipt while the trigger is still recoverable.
+	 */
+	linkSummonMirror(tx: WriteTx, opRef: string, deliveryId: string): void {
+		this.#assertNotQuarantinedByOpRef(opRef);
+		const row = this.#db
+			.prepare("SELECT terminal_delivery_id FROM inbound_messages WHERE turn_op_ref = ? AND turn_role = 'trigger'")
+			.get(opRef) as { terminal_delivery_id: string | null } | null;
+		if (!row) throw new Error(`turn ${opRef} has no trigger`);
+		let claims: Record<string, string> = {};
+		if (row.terminal_delivery_id) {
+			try {
+				const parsed: unknown = JSON.parse(row.terminal_delivery_id);
+				if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed))
+					claims = parsed as Record<string, string>;
+			} catch {
+				claims = {};
+			}
+		}
+		if (claims["summon-mirror"] === deliveryId) return;
+		claims["summon-mirror"] = deliveryId;
+		this.#db
+			.prepare("UPDATE inbound_messages SET terminal_delivery_id = ? WHERE turn_op_ref = ? AND turn_role = 'trigger'")
+			.run(tx, JSON.stringify(claims), opRef);
+	}
+
 	markUnlinked(tx: WriteTx, opRef: string, reason: TerminalUnlinkedReason): void {
 		this.#db
 			.prepare(
