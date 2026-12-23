@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { OriginRef } from "@gajae-gateway/protocol";
 import type { GatewayConfig } from "../src/config";
 import { deterministicSummonMirrorDeliveryId } from "../src/orchestrator/tail-runner";
+import { isLegacyTerminalFallbackNotice } from "../src/server/localization";
 import { type GatewayServer, resolveSummonMirrorTarget, startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
 import { attachTestBrokerOwnership, ScriptedSessionPort } from "./session-port.fake";
@@ -187,6 +188,78 @@ test("resolveSummonMirrorTarget: a parent configured for mirroring but not an al
 	expect(resolveSummonMirrorTarget(origin, THREAD_ID, SUMMON_AUTHOR, config)).toBeUndefined();
 });
 
+test("resolveSummonMirrorTarget: platform-qualified mirror keys resolve for Slack and Discord", () => {
+	const slackOrigin: OriginRef = {
+		platform: "slack",
+		kind: "thread",
+		conversationId: "1700000000.000100",
+		parentId: "C123",
+	};
+	const slackChannels: GatewayConfig["channels"] = { "slack:C123": { engagement: "open" } };
+	const slackMirror: GatewayConfig["threadSummonMirror"] = {
+		channels: { "slack:C123": { summonerAuthorIds: [SUMMON_AUTHOR] } },
+	};
+	const slackConfig = { channels: slackChannels, threadSummonMirror: slackMirror } as GatewayConfig;
+	expect(resolveSummonMirrorTarget(slackOrigin, slackOrigin.conversationId, SUMMON_AUTHOR, slackConfig)).toEqual({
+		target: { platform: "slack", kind: "channel", conversationId: "C123" },
+		key: "slack/channel/C123",
+	});
+
+	const discordOrigin: OriginRef = { platform: "discord", kind: "thread", conversationId: THREAD_ID, parentId: PARENT };
+	const discordChannels: GatewayConfig["channels"] = { [`discord:${PARENT}`]: { engagement: "open" } };
+	const discordMirror: GatewayConfig["threadSummonMirror"] = {
+		channels: { [`discord:${PARENT}`]: { summonerAuthorIds: [SUMMON_AUTHOR] } },
+	};
+	const discordConfig = { channels: discordChannels, threadSummonMirror: discordMirror } as GatewayConfig;
+	expect(resolveSummonMirrorTarget(discordOrigin, THREAD_ID, SUMMON_AUTHOR, discordConfig)).toEqual({
+		target: { platform: "discord", kind: "channel", conversationId: PARENT },
+		key: PARENT_KEY,
+	});
+});
+
+test("resolveSummonMirrorTarget: bare mirror keys fall back only on Discord", () => {
+	const slackOrigin: OriginRef = {
+		platform: "slack",
+		kind: "thread",
+		conversationId: "1700000000.000100",
+		parentId: "C123",
+	};
+	const slackChannels: GatewayConfig["channels"] = { "slack:C123": { engagement: "open" } };
+	const slackMirror: GatewayConfig["threadSummonMirror"] = {
+		channels: { C123: { summonerAuthorIds: [SUMMON_AUTHOR] } },
+	};
+	const slackConfig = { channels: slackChannels, threadSummonMirror: slackMirror } as GatewayConfig;
+	expect(
+		resolveSummonMirrorTarget(slackOrigin, slackOrigin.conversationId, SUMMON_AUTHOR, slackConfig),
+	).toBeUndefined();
+
+	const discordOrigin: OriginRef = { platform: "discord", kind: "thread", conversationId: THREAD_ID, parentId: PARENT };
+	const discordConfig = {
+		channels,
+		threadSummonMirror: mirrorConfig,
+	} as GatewayConfig;
+	expect(resolveSummonMirrorTarget(discordOrigin, THREAD_ID, SUMMON_AUTHOR, discordConfig)).toEqual({
+		target: { platform: "discord", kind: "channel", conversationId: PARENT },
+		key: PARENT_KEY,
+	});
+});
+
+test("resolveSummonMirrorTarget: platform-qualified mirror key wins over a bare Discord fallback", () => {
+	const origin: OriginRef = { platform: "discord", kind: "thread", conversationId: THREAD_ID, parentId: PARENT };
+	const precedenceMirror: GatewayConfig["threadSummonMirror"] = {
+		channels: {
+			[`discord:${PARENT}`]: { summonerAuthorIds: [OTHER_AUTHOR] },
+			[PARENT]: { summonerAuthorIds: [SUMMON_AUTHOR] },
+		},
+	};
+	const config = { channels, threadSummonMirror: precedenceMirror } as GatewayConfig;
+	expect(resolveSummonMirrorTarget(origin, THREAD_ID, SUMMON_AUTHOR, config)).toBeUndefined();
+	expect(resolveSummonMirrorTarget(origin, THREAD_ID, OTHER_AUTHOR, config)).toEqual({
+		target: { platform: "discord", kind: "channel", conversationId: PARENT },
+		key: PARENT_KEY,
+	});
+});
+
 // --- End to end: the mirror actually ships, once, through the ordinary ledger ---
 
 test("a thread-root summon's finished answer is mirrored to the parent channel root, control tokens stripped", async () => {
@@ -244,6 +317,23 @@ test("a reaction-only summon answer is not mirrored", async () => {
 	port.complete(send.opRef, "[REACT:eyes]");
 	await eventually(() => database!.inbox.nonterminalTurns(THREAD_KEY).length === 0, "summon turn never settled");
 	expect(rows(PARENT_KEY)).toHaveLength(0);
+});
+
+test("an unrecoverable-result fallback notice is delivered to the thread but not mirrored", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const client = await startGateway(port, mirrorConfig);
+	const send = await startSummonTurn(port, client);
+	// The durable first-miss timestamp bounds the recovery window, so seeding an
+	// expired one lets the fallback notice settle on the first terminal reconcile.
+	database!.core.metaSet(`terminal_text_miss:${send.opRef}`, String(Date.now() - 120_000));
+	port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable", definitiveLoss: true });
+	port.completeWithoutAnswerFrame(send.opRef, "", { receiptState: "missing" });
+	await eventually(() => database!.inbox.nonterminalTurns(THREAD_KEY).length === 0, "summon turn never settled");
+	const threadTexts = rows(THREAD_KEY).map((row) => JSON.parse(row.payload_json).text as string);
+	expect(threadTexts.some((text) => isLegacyTerminalFallbackNotice(text))).toBe(true);
+	await Bun.sleep(50);
+	expect(rows(PARENT_KEY)).toHaveLength(0);
+	expect(parentSends(client)).toHaveLength(0);
 });
 
 // --- Requirement 2: an explicit [POST:]/[SEND:] to the same parent is never mirrored again ---

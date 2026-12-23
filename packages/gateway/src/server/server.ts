@@ -5396,7 +5396,8 @@ async function createInboundTurnLifecycle(
 		// summon that opened this thread is copied to its parent channel root, once,
 		// unless the answer already carries its own [POST:]/[SEND:] to that same
 		// root (checked by target key, so any spelling the model used still counts)
-		// or has nothing local to say ([SILENT], reaction-only, or an empty answer).
+		// or has nothing local to say ([SILENT], reaction-only, an empty answer, or a
+		// terminal fallback notice reporting that the result text was unrecoverable).
 		if (source === "terminal") {
 			const mirror = resolveSummonMirrorTarget(
 				origin,
@@ -5407,7 +5408,7 @@ async function createInboundTurnLifecycle(
 			if (mirror && !planned.some((step) => step.post?.key === mirror.key)) {
 				const mirrorBody = local
 					.map((step) => step.body)
-					.filter((body) => body.length > 0)
+					.filter((body) => body.length > 0 && !isLegacyTerminalFallbackNotice(body))
 					.join("\n\n");
 				if (mirrorBody)
 					postElsewhere(
@@ -6567,11 +6568,12 @@ export interface SummonMirrorTarget {
  * The parent-channel mirror target for a thread-root summon turn, or undefined
  * when mirroring does not apply. Requires, in order: a thread origin with a
  * parent; the trigger message id spelling exactly the thread's own id (the
- * summon that opened the thread, never a follow-up turn in it); an opt-in
+ * the summon that opened the thread, never a follow-up turn in it); an opt-in
  * `threadSummonMirror.channels` entry for that parent naming the summoner's
- * author id; and the same allowed-channel gate an explicit [POST:] target
- * must pass (`resolveChannelPolicy`), so an unconfigured channel refuses a
- * mirror exactly as it refuses a model-written post.
+ * author id (`platform:id` first, with a bare-id fallback only on Discord, same
+ * lookup as `channels`); and the same allowed-channel gate an explicit [POST:]
+ * target must pass (`resolveChannelPolicy`), so an unconfigured channel refuses
+ * a mirror exactly as it refuses a model-written post.
  */
 export function resolveSummonMirrorTarget(
 	origin: OriginRef,
@@ -6581,7 +6583,10 @@ export function resolveSummonMirrorTarget(
 ): SummonMirrorTarget | undefined {
 	if (origin.kind !== "thread" || !origin.parentId || triggerMessageId !== origin.conversationId) return undefined;
 	if (!summonerAuthorId) return undefined;
-	const mirrorPolicy = config.threadSummonMirror?.channels?.[origin.parentId];
+	const channels = config.threadSummonMirror?.channels;
+	const mirrorPolicy =
+		channels?.[`${origin.platform}:${origin.parentId}`] ??
+		(origin.platform === "discord" ? channels?.[origin.parentId] : undefined);
 	if (!mirrorPolicy?.summonerAuthorIds.includes(summonerAuthorId)) return undefined;
 	const target: OriginRef = { platform: origin.platform, kind: "channel", conversationId: origin.parentId };
 	if (!resolveChannelPolicy(target, config)) return undefined;
