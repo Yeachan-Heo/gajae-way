@@ -1481,3 +1481,16 @@ export function deterministicHeldLocalDeliveryId(originKey: string, triggerMessa
 	const digest = createHash("sha256").update(`${originKey}|${triggerMessageId}|held-local|`).update(text).digest("hex");
 	return `gw-hl-${digest.slice(0, 32)}`;
 }
+
+/**
+ * Identity of a thread-root summon's mirrored copy posted to its parent channel
+ * root (auto-mirror, never a model-written [POST:]): keyed ONLY on the summon
+ * thread's origin and the target root, never on trigger message, part index, or
+ * text. A restart redelivery, a definitive-failure retry, and every follow-up
+ * turn in the same thread hash to this one row, so the ledger's ordinary
+ * idempotent INSERT OR IGNORE (OutboxGroup#create) keeps it to exactly one post
+ * for the lifetime of that (thread, target) pair.
+ */
+export function deterministicSummonMirrorDeliveryId(originKey: string, targetOriginKey: string): string {
+	return `gw-sm-${createHash("sha256").update(`${originKey}|${targetOriginKey}|summon-mirror`).digest("hex").slice(0, 32)}`;
+}

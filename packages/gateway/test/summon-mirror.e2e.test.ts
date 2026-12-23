@@ -1,0 +1,327 @@
+import { afterEach, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { OriginRef } from "@gajae-gateway/protocol";
+import type { GatewayConfig } from "../src/config";
+import { deterministicSummonMirrorDeliveryId } from "../src/orchestrator/tail-runner";
+import { type GatewayServer, resolveSummonMirrorTarget, startUnixServer } from "../src/server/server";
+import { Store } from "../src/store";
+import { attachTestBrokerOwnership, ScriptedSessionPort } from "./session-port.fake";
+
+/**
+ * Automatic thread-root summon mirror: a thread-root summon's finished answer
+ * is copied once to its parent channel root (round scoring reads only the
+ * root), through the ordinary cross-post ledger, so the agent never hand-writes
+ * a `[POST:discord/channel/<parent>]` block for it. Opt-in, off by default.
+ */
+
+const PARENT = "chan-1";
+const PARENT_KEY = "discord/channel/chan-1";
+const SUMMON_AUTHOR = "summoner-1";
+const OTHER_AUTHOR = "other-author";
+// A Discord thread's id equals the starter (summon) message's id.
+const THREAD_ID = "200000000000000001";
+const FOLLOW_UP_ID = "200000000000000002";
+const THREAD_KEY = `discord/thread/${THREAD_ID}/parent=${PARENT}`;
+
+const channels: GatewayConfig["channels"] = { [PARENT]: { engagement: "open" } };
+
+let directory = "";
+let server: GatewayServer | undefined;
+let database: Store | undefined;
+
+afterEach(async () => {
+	await server?.stop();
+	server = undefined;
+	database = undefined;
+	if (directory) await rm(directory, { recursive: true, force: true });
+	directory = "";
+});
+
+async function connect(path: string) {
+	const frames: any[] = [];
+	let buffered = "";
+	const socket = await Bun.connect({
+		unix: path,
+		socket: {
+			data(_socket, data) {
+				buffered += Buffer.from(data).toString();
+				const lines = buffered.split("\n");
+				buffered = lines.pop() ?? "";
+				for (const line of lines) if (line) frames.push(JSON.parse(line));
+			},
+		},
+	});
+	return { send: (value: unknown) => socket.write(`${JSON.stringify(value)}\n`), frames, close: () => socket.end() };
+}
+
+function gatewayConfig(mirrorChannels: GatewayConfig["threadSummonMirror"]): GatewayConfig {
+	return {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		channels,
+		...(mirrorChannels ? { threadSummonMirror: mirrorChannels } : {}),
+	};
+}
+
+async function startGateway(port: ScriptedSessionPort, mirrorChannels?: GatewayConfig["threadSummonMirror"]) {
+	if (!directory) directory = await mkdtemp(join(tmpdir(), "gajaeway-summon-mirror-"));
+	const config = gatewayConfig(mirrorChannels);
+	database = await Store.open(config.dbPath);
+	attachTestBrokerOwnership(database, port, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort: port, onStop: () => database?.close() });
+	const client = await connect(config.socketPath);
+	client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+	for (let attempt = 0; attempt < 60 && client.frames.length < 1; attempt++) await Bun.sleep(5);
+	return client;
+}
+
+function sendThreadMessage(
+	client: { send(value: unknown): void },
+	requestId: string,
+	messageId: string,
+	text: string,
+	authorId = SUMMON_AUTHOR,
+): void {
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: requestId,
+		verb: "chat.send",
+		params: {
+			origin: { platform: "discord", kind: "thread", conversationId: THREAD_ID, parentId: PARENT },
+			text,
+			messageId,
+			engagement: { mentioned: false, group: true, authorId },
+		},
+	});
+}
+
+function rows(originKey: string) {
+	return database!.outbox.rows().filter((row) => row.origin_key === originKey);
+}
+
+async function eventually(predicate: () => boolean, message: string, attempts = 400): Promise<void> {
+	for (let attempt = 0; attempt < attempts; attempt++) {
+		if (predicate()) return;
+		await Bun.sleep(5);
+	}
+	expect(predicate(), message).toBe(true);
+}
+
+async function startSummonTurn(port: ScriptedSessionPort, client: Awaited<ReturnType<typeof startGateway>>) {
+	sendThreadMessage(client, "summon", THREAD_ID, "무슨 일이야?");
+	await eventually(() => port.sends.length >= 1, "summon turn was not sent");
+	return port.sends.at(-1)!;
+}
+
+const mirrorConfig: GatewayConfig["threadSummonMirror"] = {
+	channels: { [PARENT]: { summonerAuthorIds: [SUMMON_AUTHOR] } },
+};
+
+// --- Requirement 3: only the exact thread-root summon qualifies ---
+
+test("resolveSummonMirrorTarget: thread-root summon with an allowlisted author and a configured parent resolves", () => {
+	const origin: OriginRef = { platform: "discord", kind: "thread", conversationId: THREAD_ID, parentId: PARENT };
+	const config = { channels, threadSummonMirror: mirrorConfig } as GatewayConfig;
+	expect(resolveSummonMirrorTarget(origin, THREAD_ID, SUMMON_AUTHOR, config)).toEqual({
+		target: { platform: "discord", kind: "channel", conversationId: PARENT },
+		key: PARENT_KEY,
+	});
+});
+
+test("resolveSummonMirrorTarget: a follow-up turn in the same thread never resolves (trigger id != thread id)", () => {
+	const origin: OriginRef = { platform: "discord", kind: "thread", conversationId: THREAD_ID, parentId: PARENT };
+	const config = { channels, threadSummonMirror: mirrorConfig } as GatewayConfig;
+	expect(resolveSummonMirrorTarget(origin, FOLLOW_UP_ID, SUMMON_AUTHOR, config)).toBeUndefined();
+});
+
+test("resolveSummonMirrorTarget: a non-thread origin never resolves", () => {
+	const origin: OriginRef = { platform: "discord", kind: "channel", conversationId: PARENT };
+	const config = { channels, threadSummonMirror: mirrorConfig } as GatewayConfig;
+	expect(resolveSummonMirrorTarget(origin, PARENT, SUMMON_AUTHOR, config)).toBeUndefined();
+});
+
+// --- Requirement 4: opt-in config, off by default, scoped to configured channels/authors ---
+
+test("resolveSummonMirrorTarget: unset threadSummonMirror config is off by default", () => {
+	const origin: OriginRef = { platform: "discord", kind: "thread", conversationId: THREAD_ID, parentId: PARENT };
+	const config = { channels } as GatewayConfig;
+	expect(resolveSummonMirrorTarget(origin, THREAD_ID, SUMMON_AUTHOR, config)).toBeUndefined();
+});
+
+test("resolveSummonMirrorTarget: a summoner not on the parent's allowlist never resolves", () => {
+	const origin: OriginRef = { platform: "discord", kind: "thread", conversationId: THREAD_ID, parentId: PARENT };
+	const config = { channels, threadSummonMirror: mirrorConfig } as GatewayConfig;
+	expect(resolveSummonMirrorTarget(origin, THREAD_ID, OTHER_AUTHOR, config)).toBeUndefined();
+});
+
+test("resolveSummonMirrorTarget: a parent configured for mirroring but not an allowed post channel never resolves", () => {
+	const origin: OriginRef = { platform: "discord", kind: "thread", conversationId: THREAD_ID, parentId: PARENT };
+	// No `channels` entry for the parent: the same allowed-channel gate an explicit [POST:] uses refuses it.
+	const config = { threadSummonMirror: mirrorConfig } as GatewayConfig;
+	expect(resolveSummonMirrorTarget(origin, THREAD_ID, SUMMON_AUTHOR, config)).toBeUndefined();
+});
+
+// --- End to end: the mirror actually ships, once, through the ordinary ledger ---
+
+test("a thread-root summon's finished answer is mirrored to the parent channel root, control tokens stripped", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const client = await startGateway(port, mirrorConfig);
+	const send = await startSummonTurn(port, client);
+	port.complete(send.opRef, "[REACT:eyes] 라운드 답변입니다.");
+	await eventually(() => database!.inbox.nonterminalTurns(THREAD_KEY).length === 0, "summon turn never settled");
+	expect(rows(PARENT_KEY)).toHaveLength(1);
+	const mirrored = rows(PARENT_KEY)[0]!;
+	expect(mirrored.delivery_id).toBe(deterministicSummonMirrorDeliveryId(THREAD_KEY, PARENT_KEY));
+	expect(JSON.parse(mirrored.payload_json).text).toBe("라운드 답변입니다.");
+	// Recorded as the persona's own words in the parent, same as an explicit [POST:].
+	expect(database!.transaction((tx) => database!.inbox.contextWindow(tx, PARENT_KEY, "next")).rows).toHaveLength(1);
+});
+
+test("mirroring is off without threadSummonMirror configured, even for an otherwise-qualifying summon", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const client = await startGateway(port);
+	const send = await startSummonTurn(port, client);
+	port.complete(send.opRef, "답변입니다.");
+	await eventually(() => database!.inbox.nonterminalTurns(THREAD_KEY).length === 0, "summon turn never settled");
+	expect(rows(PARENT_KEY)).toHaveLength(0);
+});
+
+test("a follow-up turn in the same thread is never mirrored", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const client = await startGateway(port, mirrorConfig);
+	const send = await startSummonTurn(port, client);
+	port.complete(send.opRef, "첫 답변.");
+	await eventually(() => database!.inbox.nonterminalTurns(THREAD_KEY).length === 0, "summon turn never settled");
+	expect(rows(PARENT_KEY)).toHaveLength(1);
+	sendThreadMessage(client, "followup", FOLLOW_UP_ID, "그 다음엔 어떻게 됐어?");
+	await eventually(() => port.sends.length >= 2, "follow-up turn was not sent");
+	const followUp = port.sends.at(-1)!;
+	port.complete(followUp.opRef, "후속 답변.");
+	await eventually(() => database!.inbox.nonterminalTurns(THREAD_KEY).length === 0, "follow-up turn never settled");
+	// Still exactly the one mirror from the summon; the follow-up never attempted another.
+	expect(rows(PARENT_KEY)).toHaveLength(1);
+});
+
+test("a [SILENT] thread-root summon answer is not mirrored", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const client = await startGateway(port, mirrorConfig);
+	const send = await startSummonTurn(port, client);
+	port.complete(send.opRef, "[SILENT]");
+	await eventually(() => database!.inbox.nonterminalTurns(THREAD_KEY).length === 0, "summon turn never settled");
+	expect(rows(PARENT_KEY)).toHaveLength(0);
+});
+
+test("a reaction-only summon answer is not mirrored", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const client = await startGateway(port, mirrorConfig);
+	const send = await startSummonTurn(port, client);
+	port.complete(send.opRef, "[REACT:eyes]");
+	await eventually(() => database!.inbox.nonterminalTurns(THREAD_KEY).length === 0, "summon turn never settled");
+	expect(rows(PARENT_KEY)).toHaveLength(0);
+});
+
+// --- Requirement 2: an explicit [POST:]/[SEND:] to the same parent is never mirrored again ---
+
+test("an answer that already [POST:]s to the parent root is not mirrored a second time", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const client = await startGateway(port, mirrorConfig);
+	const send = await startSummonTurn(port, client);
+	port.complete(send.opRef, `[POST:${PARENT_KEY}] 직접 올린 보고`);
+	await eventually(() => rows(PARENT_KEY).length >= 1, "explicit post was not sent");
+	await Bun.sleep(50);
+	expect(rows(PARENT_KEY)).toHaveLength(1);
+	expect(JSON.parse(rows(PARENT_KEY)[0]!.payload_json).text).toBe("직접 올린 보고");
+});
+
+// --- Requirement 1: durable idempotency per (summon thread, target root) ---
+
+test("the summon-mirror delivery id is keyed ONLY on (thread, target root): identical for any trigger/part/text, so the ledger's ordinary idempotent create (INSERT OR IGNORE) keeps a regenerated or retried answer to exactly one row", async () => {
+	const idA = deterministicSummonMirrorDeliveryId(THREAD_KEY, PARENT_KEY);
+	const idB = deterministicSummonMirrorDeliveryId(THREAD_KEY, PARENT_KEY);
+	expect(idA).toBe(idB);
+	// Different thread or different target root must never collide with it.
+	expect(deterministicSummonMirrorDeliveryId(`${THREAD_KEY}-other`, PARENT_KEY)).not.toBe(idA);
+	expect(deterministicSummonMirrorDeliveryId(THREAD_KEY, "discord/channel/other-parent")).not.toBe(idA);
+	const dir = await mkdtemp(join(tmpdir(), "gajaeway-summon-mirror-ledger-"));
+	try {
+		const store = await Store.open(join(dir, "gateway.db"));
+		try {
+			const created = store.transaction((tx) =>
+				store.outbox.create(tx, {
+					deliveryId: idA,
+					turnId: "turn-1",
+					originKey: PARENT_KEY,
+					payloadJson: JSON.stringify({ text: "첫 번째 답변" }),
+				}),
+			);
+			expect(created).toBe(true);
+			// A later attempt (restart redelivery, a regenerated answer with different
+			// text, or a follow-up turn that somehow re-resolved the same target) hits
+			// the same id and is silently ignored: the ledger still holds exactly one
+			// row, with the FIRST payload, never a second.
+			const createdAgain = store.transaction((tx) =>
+				store.outbox.create(tx, {
+					deliveryId: idA,
+					turnId: "turn-2-regenerated",
+					originKey: PARENT_KEY,
+					payloadJson: JSON.stringify({ text: "다른 재생성된 답변" }),
+				}),
+			);
+			expect(createdAgain).toBe(false);
+			const rowsForParent = store.outbox.rows().filter((row) => row.origin_key === PARENT_KEY);
+			expect(rowsForParent).toHaveLength(1);
+			expect(JSON.parse(rowsForParent[0]!.payload_json).text).toBe("첫 번째 답변");
+		} finally {
+			store.close();
+		}
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("a pending thread-root summon mirror delivers exactly once after a gateway restart, from a reopened database", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const bind = port.bind.bind(port);
+	const resume = port.resume.bind(port);
+	const client = await startGateway(port, mirrorConfig);
+	const send = await startSummonTurn(port, client);
+	// Mid-work speech streams before the gateway process is torn down: the mirror
+	// must not have shipped yet (it is computed from the finished terminal answer).
+	port.emitTool(send.sessionId);
+	port.emitAssistant(send.sessionId, "재시작 전 중간 발화", "evt-mid-restart", send.opRef);
+	await Bun.sleep(100);
+	expect(rows(PARENT_KEY)).toHaveLength(0);
+	// A real reopened database, not an in-memory flag: `directory` (and so
+	// dbPath) is preserved across the stop/start below, so the second
+	// `startGateway` call opens the exact same on-disk SQLite file the first
+	// process wrote to, not a fresh or in-memory store.
+	const dbPathBeforeRestart = join(directory, "gateway.db");
+	// The process goes down before the turn's terminal answer is recorded as sent.
+	await server!.stop();
+	server = undefined;
+	database = undefined;
+	port.seedOperation(send.opRef, send.sessionId, "terminal_ok", "재시작 후 복구된 최종 답변");
+	port.bind = bind;
+	port.resume = resume;
+	await startGateway(port, mirrorConfig);
+	expect(join(directory, "gateway.db")).toBe(dbPathBeforeRestart);
+	await eventually(
+		() => database!.inbox.nonterminalTurns(THREAD_KEY).length === 0,
+		"recovered summon turn never completed",
+		2_000,
+	);
+	expect(rows(PARENT_KEY).map((row) => [row.delivery_id, JSON.parse(row.payload_json).text])).toEqual([
+		[deterministicSummonMirrorDeliveryId(THREAD_KEY, PARENT_KEY), "재시작 후 복구된 최종 답변"],
+	]);
+	// Still exactly one row: recovery replaying the terminal answer collides on
+	// the same deterministic (thread, target) id instead of creating a second.
+	expect(rows(PARENT_KEY)).toHaveLength(1);
+}, 20_000);

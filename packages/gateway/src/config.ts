@@ -202,6 +202,22 @@ export interface GatewayConfigFile {
 	readonly locale?: "en" | "ko";
 	/** Platform-specific policies. */
 	readonly slack?: SlackGatewayPolicy;
+	/**
+	 * Opt-in mirroring of an agent's thread-root summon answer to its parent channel
+	 * root (round scoring reads only the root; summons arrive in a thread). Unset or
+	 * an empty `channels` map means off: no answer is ever mirrored by default.
+	 */
+	readonly threadSummonMirror?: ThreadSummonMirrorConfig;
+}
+
+export interface ThreadSummonMirrorChannelConfig {
+	/** Platform-scoped author ids whose thread-root summon qualifies for mirroring; empty/absent matches nobody. */
+	readonly summonerAuthorIds: readonly string[];
+}
+
+export interface ThreadSummonMirrorConfig {
+	/** Keyed by parent channel conversation id (legacy bare id on Discord, or `platform:id`), same lookup as `channels`. */
+	readonly channels: Readonly<Record<string, ThreadSummonMirrorChannelConfig>>;
 }
 
 export interface SlackGatewayPolicy {
@@ -464,6 +480,37 @@ function parseChannels(value: unknown): Readonly<Record<string, ChannelPolicy>> 
 		};
 	}
 	return channels;
+}
+
+function parseThreadSummonMirror(value: unknown): ThreadSummonMirrorConfig | undefined {
+	if (value === undefined) return undefined;
+	const input = requireObject(value, "threadSummonMirror");
+	const known = ["channels"] as const;
+	if (Object.keys(input).some((key) => !known.includes(key as (typeof known)[number])))
+		throw new ConfigError("config_invalid", "threadSummonMirror contains an unknown field");
+	const channelsInput =
+		input.channels === undefined ? {} : requireObject(input.channels, "threadSummonMirror.channels");
+	const channels: Record<string, ThreadSummonMirrorChannelConfig> = {};
+	for (const [conversationId, channel] of Object.entries(channelsInput)) {
+		const item = requireObject(channel, `threadSummonMirror.channels.${conversationId}`);
+		const knownChannelFields = ["summonerAuthorIds"] as const;
+		if (Object.keys(item).some((key) => !knownChannelFields.includes(key as (typeof knownChannelFields)[number])))
+			throw new ConfigError(
+				"config_invalid",
+				`threadSummonMirror.channels.${conversationId} contains an unknown field`,
+			);
+		const summonerAuthorIds = parseStringArray(
+			item.summonerAuthorIds,
+			`threadSummonMirror.channels.${conversationId}.summonerAuthorIds`,
+		);
+		if (summonerAuthorIds.length === 0)
+			throw new ConfigError(
+				"config_invalid",
+				`threadSummonMirror.channels.${conversationId}.summonerAuthorIds must be a non-empty array`,
+			);
+		channels[conversationId] = { summonerAuthorIds };
+	}
+	return { channels };
 }
 
 /** Turn budgets are whole positive counts; 0 would mean "never admit", which `audience` already expresses. */
@@ -1026,6 +1073,9 @@ export function parseConfigFile(value: unknown): GatewayConfigFile {
 		...(parseGjcConfig(input.gjc) ? { gjc: parseGjcConfig(input.gjc) } : {}),
 		...(input.locale === undefined ? {} : { locale: parseLocale(input.locale) }),
 		...(input.slack === undefined ? {} : { slack: parseSlackConfig(input.slack) }),
+		...(input.threadSummonMirror === undefined
+			? {}
+			: { threadSummonMirror: parseThreadSummonMirror(input.threadSummonMirror) }),
 	};
 }
 
@@ -1138,9 +1188,10 @@ export async function reloadConfig(current: GatewayConfig, overrides: ConfigOver
  * resolved per inbound message), `stallTimeoutMs` (tail liveness alarms) and
  * `sessions` (persona host cap, host retirement, and idle session reset, applied
  * to the next bind and sweep), `model` (applied to inherited sessions at their
- * next turn), and `restartNotice` (read when the next restart drain starts or
- * closes). Removing a configured model requires restart because GJC has no
- * live reset to its unspecified default.
+ * next turn), `restartNotice` (read when the next restart drain starts or
+ * closes), and `threadSummonMirror` (read per terminal reply to decide whether
+ * to mirror a thread-root summon answer). Removing a configured model requires
+ * restart because GJC has no live reset to its unspecified default.
  */
 export const RELOADABLE_FIELDS = [
 	"mentionAllowlist",
@@ -1154,6 +1205,7 @@ export const RELOADABLE_FIELDS = [
 	"restartNotice",
 	"locale",
 	"slack",
+	"threadSummonMirror",
 ] as const;
 
 /** Fields bound to live startup resources and therefore changeable only by restart. */
