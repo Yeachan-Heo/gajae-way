@@ -3,6 +3,7 @@ import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { type OriginRef, originKey } from "@gajae-gateway/protocol";
 import { createLaneJobRecord, LANE_JOB_SCHEMA_VERSION, parseLaneJobRecord } from "@gajae-gateway/subsession";
 import { MonitorRegistry } from "../src/monitors/registry";
 import { LATEST_SCHEMA_VERSION, Store } from "../src/store";
@@ -225,7 +226,7 @@ test("a fresh database records first-attempt bind observation coverage at schema
 		const database = await Store.open(path);
 		try {
 			expect(database.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
-			expect(LATEST_SCHEMA_VERSION).toBe(67);
+			expect(LATEST_SCHEMA_VERSION).toBe(68);
 			const appliedAt65 = database.core.schemaMigrationAppliedAt(65);
 			const appliedAt66 = database.core.schemaMigrationAppliedAt(66);
 			expect(appliedAt65).toBeDefined();
@@ -243,7 +244,7 @@ test("a fresh database records first-attempt bind observation coverage at schema
 		try {
 			expect(
 				after.query("SELECT version FROM schema_migrations WHERE version >= 64 ORDER BY version").values(),
-			).toEqual([[64], [65], [66], [67]]);
+			).toEqual([[64], [65], [66], [67], [68]]);
 			expect(
 				after
 					.query(
@@ -927,7 +928,7 @@ test("migration 63 promotes schema-62 legacy reports with validated owners and f
 		const migrated = await Store.open(path);
 		try {
 			expect(migrated.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
-			expect(LATEST_SCHEMA_VERSION).toBe(67);
+			expect(LATEST_SCHEMA_VERSION).toBe(68);
 			const persistedJson = migrated.work.laneJobJson(jobId);
 			if (persistedJson === undefined) throw new Error("migrated job missing");
 			const persisted = parseLaneJobRecord(persistedJson);
@@ -1032,7 +1033,7 @@ test("migrations 46, 47, 56, 61, 62, 63, and 64 are idempotent when a partially 
 		const versions = new Database(path, { readonly: true });
 		const recorded = versions
 			.query<{ version: number }, []>(
-				"SELECT version FROM schema_migrations WHERE version IN (46, 47, 55, 56, 57, 61, 62, 63, 64, 65, 66, 67) ORDER BY version",
+				"SELECT version FROM schema_migrations WHERE version IN (46, 47, 55, 56, 57, 61, 62, 63, 64, 65, 66, 67, 68) ORDER BY version",
 			)
 			.all();
 		versions.close();
@@ -1049,6 +1050,7 @@ test("migrations 46, 47, 56, 61, 62, 63, and 64 are idempotent when a partially 
 			{ version: 65 },
 			{ version: 66 },
 			{ version: 67 },
+			{ version: 68 },
 		]);
 	} finally {
 		await rm(directory, { recursive: true, force: true });
@@ -1146,7 +1148,7 @@ test("a dev-56 database upgrades to the latest schema with retry budget generati
 		}
 		const upgraded = await Store.open(path);
 		expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
-		expect(LATEST_SCHEMA_VERSION).toBe(67);
+		expect(LATEST_SCHEMA_VERSION).toBe(68);
 		upgraded.close();
 		const after = new Database(path, { readonly: true });
 		try {
@@ -1160,7 +1162,7 @@ test("a dev-56 database upgrades to the latest schema with retry budget generati
 			).toBeTruthy();
 			expect(
 				after.query("SELECT version FROM schema_migrations WHERE version >= 56 ORDER BY version").values(),
-			).toEqual([[56], [57], [59], [60], [61], [62], [63], [64], [65], [66], [67]]);
+			).toEqual([[56], [57], [59], [60], [61], [62], [63], [64], [65], [66], [67], [68]]);
 		} finally {
 			after.close();
 		}
@@ -1208,7 +1210,7 @@ test("a schema-62 database applies retry budget generation columns and legacy sh
 		const upgraded = await Store.open(path);
 		try {
 			expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
-			expect(LATEST_SCHEMA_VERSION).toBe(67);
+			expect(LATEST_SCHEMA_VERSION).toBe(68);
 			// The new monitor queries reference retry_budget_generation and must work
 			// immediately after a schema-62 upgrade.
 			expect(upgraded.monitors.eventGet(eventId)).toBeDefined();
@@ -1235,7 +1237,7 @@ test("a schema-62 database applies retry budget generation columns and legacy sh
 			).toBeTruthy();
 			expect(
 				after.query("SELECT version FROM schema_migrations WHERE version >= 62 ORDER BY version").values(),
-			).toEqual([[62], [63], [64], [65], [66], [67]]);
+			).toEqual([[62], [63], [64], [65], [66], [67], [68]]);
 		} finally {
 			after.close();
 		}
@@ -1312,7 +1314,7 @@ test("a schema-63 database keeps a base-shaped shutdown duplicate consumed and u
 			expect(generations.map((row) => row.retry_budget_generation)).toEqual([null, 0]);
 			expect(
 				after.query("SELECT version FROM schema_migrations WHERE version >= 63 ORDER BY version").values(),
-			).toEqual([[63], [64], [65], [66], [67]]);
+			).toEqual([[63], [64], [65], [66], [67], [68]]);
 		} finally {
 			after.close();
 		}
@@ -1381,7 +1383,7 @@ test("a schema-63 database applies retry budget provenance at schema 64 before f
 			).toBeTruthy();
 			expect(
 				after.query("SELECT version FROM schema_migrations WHERE version >= 62 ORDER BY version").values(),
-			).toEqual([[62], [63], [64], [65], [66], [67]]);
+			).toEqual([[62], [63], [64], [65], [66], [67], [68]]);
 		} finally {
 			after.close();
 		}
@@ -1420,7 +1422,7 @@ test("a dev schema-65 database applies first-attempt bind observations at schema
 				ALTER TABLE monitor_events DROP COLUMN retry_budget_generation;
 				ALTER TABLE monitor_failures DROP COLUMN retry_budget_generation;
 				DROP TABLE monitor_first_attempt_bind_observations;
-				DELETE FROM schema_migrations WHERE version IN (64, 66, 67);
+				DELETE FROM schema_migrations WHERE version IN (64, 66, 67, 68);
 			`);
 			legacy.query("UPDATE schema_migrations SET applied_at = ? WHERE version = 65").run(appliedAt65);
 			expect(legacy.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 65 });
@@ -1482,7 +1484,154 @@ test("a dev schema-65 database applies first-attempt bind observations at schema
 	}
 });
 
-test("a 0.5.6 schema-64 database repairs the skipped retry-budget migration while upgrading to schema 67", async () => {
+test("a schema-67 database without conversation-context bot provenance upgrades to schema 68 idempotently", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-v67-to-68-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const initial = await Store.open(path);
+		initial.close();
+		const legacy = new Database(path);
+		const appliedAt67 = "2000-01-01T00:00:00.000Z";
+		try {
+			legacy.exec(`
+				ALTER TABLE conversation_context DROP COLUMN author_is_bot;
+				DELETE FROM schema_migrations WHERE version >= 68;
+			`);
+			legacy.query("UPDATE schema_migrations SET applied_at = ? WHERE version = 67").run(appliedAt67);
+			expect(legacy.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 67 });
+			expect(
+				legacy
+					.query<{ name: string }, []>("PRAGMA table_info(conversation_context)")
+					.all()
+					.some((column) => column.name === "author_is_bot"),
+			).toBe(false);
+		} finally {
+			legacy.close();
+		}
+		const appliedAt68Values: string[] = [];
+		for (let reopen = 0; reopen < 2; reopen++) {
+			const upgraded = await Store.open(path);
+			try {
+				expect(upgraded.schemaVersion).toBe(68);
+				const appliedAt68 = upgraded.core.schemaMigrationAppliedAt(68);
+				if (appliedAt68 === undefined) throw new Error("schema 68 applied_at missing");
+				appliedAt68Values.push(appliedAt68 as string);
+				expect(upgraded.core.schemaMigrationAppliedAt(67)).toBe(appliedAt67);
+			} finally {
+				upgraded.close();
+			}
+		}
+		expect(appliedAt68Values).toHaveLength(2);
+		expect(appliedAt68Values[0]).toBe(appliedAt68Values[1]);
+		const after = new Database(path, { readonly: true });
+		try {
+			expect(
+				after
+					.query<{ name: string }, []>("PRAGMA table_info(conversation_context)")
+					.all()
+					.some((column) => column.name === "author_is_bot"),
+			).toBe(true);
+			expect(after.query("SELECT COUNT(*) AS count FROM schema_migrations WHERE version = 68").get()).toEqual({
+				count: 1,
+			});
+		} finally {
+			after.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("schema-68 migration backfills legacy context provenance only from matching platform inbound rows", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-v67-context-backfill-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const initial = await Store.open(path);
+		const parentKey = originKey({ platform: "slack", kind: "channel", conversationId: "C-legacy" });
+		const humanMessageId = "C-legacy:1700.500";
+		const botMessageId = "C-legacy:1700.501";
+		const unknownMessageId = "C-legacy:1700.502";
+		initial.transaction((tx) => {
+			initial.inbox.enqueue(tx, {
+				messageId: humanMessageId,
+				originKey: parentKey,
+				originRefJson: JSON.stringify({ platform: "slack", kind: "channel", conversationId: "C-legacy" }),
+				body: "human root",
+				engagementJson: JSON.stringify({ mentioned: true, group: true, authorId: "U-human" }),
+			});
+			initial.inbox.enqueue(tx, {
+				messageId: botMessageId,
+				originKey: parentKey,
+				originRefJson: JSON.stringify({ platform: "slack", kind: "channel", conversationId: "C-legacy" }),
+				body: "bot root",
+				engagementJson: JSON.stringify({
+					mentioned: true,
+					group: true,
+					authorId: "B-bot",
+					authorIsBot: true,
+				}),
+			});
+			initial.inbox.contextRecord(tx, {
+				messageId: humanMessageId,
+				originKey: parentKey,
+				authorId: "U-human",
+				authorName: "Alice",
+				body: "한국어로 부탁해요.",
+			});
+			initial.inbox.contextRecord(tx, {
+				messageId: botMessageId,
+				originKey: parentKey,
+				authorId: "B-bot",
+				authorName: "Other Bot",
+				body: "봇 루트입니다.",
+			});
+			initial.inbox.contextRecord(tx, {
+				messageId: unknownMessageId,
+				originKey: parentKey,
+				authorId: "U-legacy",
+				authorName: "Alice",
+				body: "한국어 레거시 루트입니다.",
+			});
+		});
+		initial.close();
+		const legacy = new Database(path);
+		try {
+			legacy.exec(`
+				ALTER TABLE conversation_context DROP COLUMN author_is_bot;
+				DELETE FROM schema_migrations WHERE version >= 68;
+			`);
+		} finally {
+			legacy.close();
+		}
+		const upgraded = await Store.open(path);
+		try {
+			expect(upgraded.schemaVersion).toBe(68);
+			expect(upgraded.inbox.contextRowByMessage(parentKey, humanMessageId)?.author_is_bot).toBe(0);
+			expect(upgraded.inbox.contextRowByMessage(parentKey, botMessageId)?.author_is_bot).toBe(1);
+			expect(upgraded.inbox.contextRowByMessage(parentKey, unknownMessageId)?.author_is_bot).toBeNull();
+			const legacyUnknownThread: OriginRef = {
+				platform: "slack",
+				kind: "thread",
+				conversationId: unknownMessageId,
+				parentId: "C-legacy",
+			};
+			expect(upgraded.inbox.latestHumanBody(originKey(legacyUnknownThread))).toBeUndefined();
+			const legacyBotThread: OriginRef = {
+				platform: "slack",
+				kind: "thread",
+				conversationId: botMessageId,
+				parentId: "C-legacy",
+			};
+			expect(upgraded.inbox.latestHumanBody(originKey(legacyBotThread))).toBeUndefined();
+		} finally {
+			upgraded.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("a 0.5.6 schema-64 database repairs the skipped retry-budget migration while upgrading to schema 68", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-v64-repair-66-"));
 	const path = join(directory, "gateway.db");
 	try {
@@ -1539,7 +1688,7 @@ test("a 0.5.6 schema-64 database repairs the skipped retry-budget migration whil
 			).toEqual({ retry_budget_generation: 0 });
 			expect(
 				after.query("SELECT version FROM schema_migrations WHERE version >= 64 ORDER BY version").values(),
-			).toEqual([[64], [65], [66], [67]]);
+			).toEqual([[64], [65], [66], [67], [68]]);
 			expect(
 				after
 					.query(
@@ -1598,7 +1747,7 @@ function tableColumnNames(database: Database, table: string): string[] {
 		.map((column) => column.name);
 }
 
-test("a released v0.5.6 schema-64 database upgrades to schema 67 with retry-budget columns and monitor operations", async () => {
+test("a released v0.5.6 schema-64 database upgrades to schema 68 with retry-budget columns and monitor operations", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-v056-schema64-retry-budget-"));
 	const path = join(directory, "gateway.db");
 	try {
@@ -1653,7 +1802,7 @@ test("a released v0.5.6 schema-64 database upgrades to schema 67 with retry-budg
 		const upgraded = await Store.open(path);
 		try {
 			expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
-			expect(LATEST_SCHEMA_VERSION).toBe(67);
+			expect(LATEST_SCHEMA_VERSION).toBe(68);
 			expect(upgraded.monitors.eventGet(eventId)).toMatchObject({
 				stage: "failed",
 				dispatch_attempts: 1,
@@ -1703,7 +1852,7 @@ test("a released v0.5.6 schema-64 database upgrades to schema 67 with retry-budg
 				after
 					.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version >= 64 ORDER BY version")
 					.values(),
-			).toEqual([[64], [65], [66], [67]]);
+			).toEqual([[64], [65], [66], [67], [68]]);
 		} finally {
 			after.close();
 		}
@@ -1808,7 +1957,7 @@ test("a base-stamped schema-65 database repairs retry-budget columns before moni
 				after
 					.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version >= 64 ORDER BY version")
 					.values(),
-			).toEqual([[64], [65], [66], [67]]);
+			).toEqual([[64], [65], [66], [67], [68]]);
 			expect(
 				after
 					.query(
@@ -1824,7 +1973,7 @@ test("a base-stamped schema-65 database repairs retry-budget columns before moni
 	}
 });
 
-test("a dev schema-64 database upgrades to schema 67 idempotently", async () => {
+test("a dev schema-64 database upgrades to schema 68 idempotently", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-dev-schema64-retry-budget-"));
 	const path = join(directory, "gateway.db");
 	try {
@@ -1893,7 +2042,7 @@ test("a dev schema-64 database upgrades to schema 67 idempotently", async () => 
 				after
 					.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version >= 64 ORDER BY version")
 					.values(),
-			).toEqual([[64], [65], [66], [67]]);
+			).toEqual([[64], [65], [66], [67], [68]]);
 			const generation = after
 				.query<{ retry_budget_generation: number | null }, [string]>(
 					"SELECT retry_budget_generation FROM monitor_failures WHERE event_id = ?",
@@ -1908,7 +2057,7 @@ test("a dev schema-64 database upgrades to schema 67 idempotently", async () => 
 	}
 });
 
-test("a fresh database applies schema 67 with retry-budget columns and working monitor operations", async () => {
+test("a fresh database applies schema 68 with retry-budget columns and working monitor operations", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-fresh-schema65-retry-budget-"));
 	const path = join(directory, "gateway.db");
 	try {
@@ -1916,7 +2065,7 @@ test("a fresh database applies schema 67 with retry-budget columns and working m
 		let eventId = "";
 		try {
 			expect(fresh.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
-			expect(LATEST_SCHEMA_VERSION).toBe(67);
+			expect(LATEST_SCHEMA_VERSION).toBe(68);
 			const monitor = new MonitorRegistry(fresh).add({
 				name: "fresh-schema65-retry",
 				trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },
@@ -1956,7 +2105,7 @@ test("a fresh database applies schema 67 with retry-budget columns and working m
 				after
 					.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version >= 61 ORDER BY version")
 					.values(),
-			).toEqual([[61], [62], [63], [64], [65], [66], [67]]);
+			).toEqual([[61], [62], [63], [64], [65], [66], [67], [68]]);
 		} finally {
 			after.close();
 		}
@@ -1965,7 +2114,7 @@ test("a fresh database applies schema 67 with retry-budget columns and working m
 	}
 });
 
-test("a schema-63 database upgrades to schema 67 with retry-budget columns and monitor operations", async () => {
+test("a schema-63 database upgrades to schema 68 with retry-budget columns and monitor operations", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-v63-schema65-retry-budget-"));
 	const path = join(directory, "gateway.db");
 	try {
@@ -2038,7 +2187,7 @@ test("a schema-63 database upgrades to schema 67 with retry-budget columns and m
 				after
 					.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version >= 63 ORDER BY version")
 					.values(),
-			).toEqual([[63], [64], [65], [66], [67]]);
+			).toEqual([[63], [64], [65], [66], [67], [68]]);
 		} finally {
 			after.close();
 		}

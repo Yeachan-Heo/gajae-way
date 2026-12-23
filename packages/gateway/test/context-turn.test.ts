@@ -278,10 +278,10 @@ test("an answer that quotes [SILENT] in markdown code is delivered, not settled 
 	const database = await Store.open(gatewayConfig.dbPath);
 	const sessionPort = sessionPortFromScript({
 		bind: async (key, epoch) => ({ sessionId: `session-${key}-${epoch}` }),
-		respond: async (_session, text) => (text.includes("quoted marker") ? answer : "answer then [SILENT]"),
+		respond: async (_session, text) => (text.includes("인용 표시") ? answer : "한국어 답변 [SILENT]"),
 	});
 	const { client } = await start(gatewayConfig, database, sessionPort);
-	send(client, "quoted-silent", "quoted marker please");
+	send(client, "quoted-silent", "인용 표시를 보여 주세요");
 	await waitUntil(() => sessionPort.sends.length === 1);
 	const opRef = sessionPort.sends[0]?.opRef ?? "";
 	await waitUntil(() => database.inbox.turnRow(opRef)?.turn_state === "done");
@@ -291,7 +291,7 @@ test("an answer that quotes [SILENT] in markdown code is delivered, not settled 
 		0: delivered[0]?.payload.deliveryId,
 	});
 	// A bare marker outside code still silences the part.
-	send(client, "bare-silent", "bare marker");
+	send(client, "bare-silent", "인용 마커를 보여 주세요");
 	await waitUntil(() => sessionPort.sends.length === 2);
 	const bareOpRef = sessionPort.sends[1]?.opRef ?? "";
 	await waitUntil(() => database.inbox.turnRow(bareOpRef)?.turn_state === "done");
