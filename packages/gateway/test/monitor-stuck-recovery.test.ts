@@ -496,12 +496,12 @@ test("only consecutive prior-run-busy terminal failures enter the recovery strea
 	expect(db.bindings.getSessionRecord(sessionOriginKey)?.epoch ?? 0).toBe(0);
 });
 
-test("the authoring pointer retires atomically with its fenced dispatch transition", async () => {
+test("the authoring pointer outlives the fenced dispatch transition until authoring persists", async () => {
 	const { db, monitor, propagator, databasePath } = await harness();
 	const eventId = seedEvent(db, monitor.monitorId, "admitted");
 	const pointerKey = `monitor_authoring_turn:${eventId}`;
-	// Fault injection: block the pointer retirement and the catch-path failure
-	// transition, so the only observable state is what the fenced write committed.
+	// Fault injection: block pointer retirement and the catch-path failure transition,
+	// so the state after authoring persistence stays observable.
 	const faults = new Database(databasePath);
 	try {
 		faults.exec(
@@ -516,8 +516,10 @@ test("the authoring pointer retires atomically with its fenced dispatch transiti
 
 	await expect(propagator.reconcile()).rejects.toThrow();
 
-	// A stale attempt must not commit `dispatched` while its pointer cleanup fails:
-	// both land in one transaction, so the failed retirement rolls the fence back.
-	expect(stageOf(db, eventId)).toBe("batched");
+	// The fenced dispatch transition no longer retires the pointer. Retirement is
+	// attempted only after authoring persistence, so a crash in between leaves the
+	// saved operation recoverable instead of re-authoring completed work.
+	expect(stageOf(db, eventId)).toBe("authored");
+	expect(db.monitors.authoredOutput(eventId)).toBe("recovered");
 	expect(db.core.metaGet(pointerKey)).toBeDefined();
 });
