@@ -95,10 +95,7 @@ async function adapter(
 }
 
 async function answerServerFixture(
-	options: {
-		readonly deliverySweepIntervalMs?: number;
-		readonly ownerTarget?: GatewayConfig["ownerTarget"];
-	} = {},
+	options: { readonly deliverySweepIntervalMs?: number; readonly ownerTarget?: GatewayConfig["ownerTarget"] } = {},
 ) {
 	home = await mkdtemp(join(tmpdir(), "requester-answer-server-"));
 	const workspace = join(home, "workspace");
@@ -694,10 +691,7 @@ test("ACK-timeout expiry owner notice asks to verify receipt before redelivery",
 		expect(answer.error).toBeUndefined();
 		const id = answer.result.answers[0].deliveryId as string;
 		await eventually(
-			() =>
-				destination.frames.some(
-					(frame) => frame.event === "chat.message" && frame.payload.deliveryId === id,
-				),
+			() => destination.frames.some((frame) => frame.event === "chat.message" && frame.payload.deliveryId === id),
 			Boolean,
 			"requester answer dispatch",
 		);

@@ -1599,9 +1599,14 @@ test("schema-69 migration preserves legacy handoff history through requeue and j
 		const upgraded = await Store.open(path);
 		try {
 			expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
-			const handoff = () =>
-				new Map(upgraded.outbox.projectionRows().map((row) => [row.delivery_id, row.handed_off]));
-			expect(handoff()).toEqual(new Map([["requeued", 1], ["never", 0], ["unproven", 1]]));
+			const handoff = () => new Map(upgraded.outbox.projectionRows().map((row) => [row.delivery_id, row.handed_off]));
+			expect(handoff()).toEqual(
+				new Map([
+					["requeued", 1],
+					["never", 0],
+					["unproven", 1],
+				]),
+			);
 			const raw = new Database(path);
 			try {
 				raw.exec("DELETE FROM deliveries");
@@ -1609,7 +1614,13 @@ test("schema-69 migration preserves legacy handoff history through requeue and j
 				raw.close();
 			}
 			expect(upgraded.replayJournal()).toMatchObject({ deliveries: 3 });
-			expect(handoff()).toEqual(new Map([["requeued", 1], ["never", 0], ["unproven", 1]]));
+			expect(handoff()).toEqual(
+				new Map([
+					["requeued", 1],
+					["never", 0],
+					["unproven", 1],
+				]),
+			);
 		} finally {
 			upgraded.close();
 		}
