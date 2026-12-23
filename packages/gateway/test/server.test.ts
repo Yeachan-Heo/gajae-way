@@ -10776,3 +10776,268 @@ test("a silent Discord terminal delivers held native MEDIA once without the SILE
 		client.close();
 	}
 });
+
+test.each([
+	{ name: "verified warning", retained: false },
+	{ name: "committed recovery", retained: true },
+] as const)("gateway startup honors an acknowledged transfer without a broker recovery fence ($name)", async ({
+	name,
+	retained,
+}) => {
+	directory = await mkdtemp(join(tmpdir(), `gajaeway-server-transfer-fence-${name.replaceAll(" ", "-")}-`));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+	};
+	const restartId = `transfer-fence-${retained ? "retained" : "released"}`;
+	const receipt = {
+		id: restartId,
+		trigger: "update",
+		state: "indeterminate",
+		drainPrepared: true,
+		drainTransferred: true,
+		platform: "linux",
+		requestedAt: "2026-12-17T00:00:00.000Z",
+		detail: "broker-agent provision exited with status 1",
+		steps: [
+			{
+				label: "dev.gajaeway.broker",
+				result: "ok",
+				detail: "broker-agent provision exited with status 1",
+				agentSync: {
+					command: [
+						"/opt/gajaeway/bin/gajaeway-gateway",
+						"broker-agent",
+						"provision",
+						"--mode",
+						"update",
+						"--lease-wait-ms",
+						"35000",
+					],
+					exitStatus: 1,
+					error: "broker-agent provision exited with status 1",
+				},
+				...(retained
+					? {
+							brokerRecoveryState: "recovery_required",
+							brokerRecoveryReason: "broker-agent provision exited with status 1",
+						}
+					: {}),
+			},
+			{ label: "dev.gajaeway.gateway", result: retained ? "skipped" : "ok" },
+		],
+	};
+	await writeFile(join(directory, "restart-stack.json"), JSON.stringify(receipt), { mode: 0o600 });
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => "reply",
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	let client: Awaited<ReturnType<typeof connect>> | undefined;
+	try {
+		server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+		client = await connect(config.socketPath);
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		client.send({ v: "0.1", type: "request", id: "ready", verb: "gateway.status" });
+		await client.waitForFrame("ready");
+		const readiness = client.frames.find((frame) => frame.id === "ready")?.result.readiness;
+		if (retained) {
+			expect(readiness.failure).toMatchObject({ code: "restart_drain_held" });
+			expect(readiness.failure?.detail).toContain(`id=${restartId}`);
+		} else {
+			expect(readiness.failure?.code).not.toBe("restart_drain_held");
+		}
+	} finally {
+		client?.close();
+	}
+});
+
+test("owner /restart between gateway restart and reattach prepare transfers the inherited drain", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-reattach-pending-owner-"));
+	const ownerOrigin = { platform: "discord", kind: "dm", conversationId: "owner", peerId: "owner" } as const;
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+		ownerTarget: { origin: ownerOrigin },
+	};
+	await mkdir(join(directory, "broker", "provision"), { recursive: true });
+	await writeFile(join(directory, "broker", "provision", "manifest.json"), "{}\n", "utf8");
+	const restartId = "reattach-pending-owner-transfer";
+	let brokerLease: Lease | undefined;
+	let brokerPid: number | undefined;
+	let gatewayLease: Lease | undefined;
+	let gatewayRestarted = false;
+	let ownerTriggered = false;
+	let ownerDrainHit = false;
+	const ownerDrainHitPromise = Promise.withResolvers<void>();
+	const releaseOwnerDrain = Promise.withResolvers<void>();
+	const calls: Array<{ readonly verb: string; readonly result?: unknown; readonly error?: unknown }> = [];
+	const originalDrain = PersonaSessionManager.prototype.drainForRestart;
+	PersonaSessionManager.prototype.drainForRestart = async function (
+		this: PersonaSessionManager,
+		id: string,
+		waitMs?: number,
+	) {
+		if (id !== restartId) {
+			ownerDrainHit = true;
+			ownerDrainHitPromise.resolve();
+			await releaseOwnerDrain.promise;
+			return "timed_out";
+		}
+		return await originalDrain.call(this, id, waitMs);
+	};
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => "unused",
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({
+		config,
+		database,
+		sessionPort,
+		onStop: () => database.close(),
+		exitProcess: () => {},
+		ownerRestartSupervisorWaitMs: 60_000,
+		ownerRestartSupervisorCancelWaitMs: 30_000,
+		ownerRestartDrainWaitMs: 300,
+	});
+	let client = await connect(config.socketPath);
+	const originalRequest = GajaewayClient.prototype.request;
+	const callRequest = originalRequest as (this: GajaewayClient, verb: string, params?: unknown) => Promise<unknown>;
+	try {
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		GajaewayClient.prototype.request = async function (
+			this: GajaewayClient,
+			verb: string,
+			params?: unknown,
+		): Promise<unknown> {
+			if (verb === "gateway.restart.prepare" && gatewayRestarted && !ownerTriggered) {
+				ownerTriggered = true;
+				client.send({
+					v: "0.1",
+					type: "request",
+					id: "owner-restart",
+					verb: "chat.send",
+					params: {
+						origin: ownerOrigin,
+						text: "/restart",
+						engagement: { mentioned: false, group: false, authorId: "owner" },
+					},
+				});
+				await client.waitForFrame("owner-restart");
+				await Bun.sleep(20);
+			}
+			try {
+				const result = await callRequest.call(this, verb, params);
+				if (verb.startsWith("gateway.restart.")) calls.push({ verb, result });
+				return result;
+			} catch (error) {
+				if (verb.startsWith("gateway.restart.")) calls.push({ verb, error });
+				throw error;
+			}
+		} as typeof GajaewayClient.prototype.request;
+		const receipt = await runRestartStack({
+			home: directory,
+			id: restartId,
+			gatewaySocketPath: config.socketPath,
+			trigger: "update",
+			platform: "linux",
+			uid: 501,
+			binDir: join(directory, "bin"),
+			env: { ...process.env, HOME: directory },
+			unitDir: join(directory, "systemd", "user"),
+			verifyTimeoutMs: 1_000,
+			pollMs: 10,
+			binaryModifiedAt: async () => Date.parse("2020-01-01T00:00:00.000Z"),
+			cycleProbe: async () => ({ phase: "idle", gates: [] }),
+			isServiceInstalled: async (label) => label === "dev.gajaeway.broker" || label === "dev.gajaeway.gateway",
+			probe: async (label) => {
+				if (label === "dev.gajaeway.broker" && brokerPid !== undefined) return { pid: brokerPid };
+				if (label === "dev.gajaeway.gateway" && gatewayLease !== undefined) return { pid: process.pid };
+				return undefined;
+			},
+			runner: async (command) => {
+				if (command[0] === "systemctl" && command.includes("stop") && command.includes("gajaeway-broker.service")) {
+					brokerPid = undefined;
+					await brokerLease?.release();
+					brokerLease = undefined;
+					return 0;
+				}
+				if (command.includes("provision")) return 0;
+				if (command[0] === "systemctl" && command.includes("start") && command.includes("gajaeway-broker.service")) {
+					brokerLease = await acquireLease(directory, "broker");
+					brokerPid = process.pid;
+					return 0;
+				}
+				if (command.some((part) => part.includes("gajaeway-gateway.service"))) {
+					const previous = server;
+					server = undefined;
+					await previous?.stop();
+					const restartedDatabase = await Store.open(config.dbPath);
+					attachTestBrokerOwnership(restartedDatabase, sessionPort, join(directory, "agent"));
+					server = await startUnixServer({
+						config,
+						database: restartedDatabase,
+						sessionPort,
+						onStop: () => restartedDatabase.close(),
+						exitProcess: () => {},
+						ownerRestartSupervisorWaitMs: 60_000,
+						ownerRestartSupervisorCancelWaitMs: 30_000,
+						ownerRestartDrainWaitMs: 300,
+					});
+					client = await connect(config.socketPath);
+					client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+					await waitFor(client.frames, 1);
+					gatewayLease = await acquireLease(directory, "gateway");
+					gatewayRestarted = true;
+					return 0;
+				}
+				return 0;
+			},
+		});
+		expect(ownerTriggered).toBe(true);
+		expect(gatewayRestarted).toBe(true);
+		const prepareCalls = calls.filter((call) => call.verb === "gateway.restart.prepare");
+		expect(prepareCalls.length).toBeGreaterThanOrEqual(2);
+		for (const prepared of prepareCalls.slice(0, -1)) expect(prepared.result).toEqual({ ready: true, drained: true });
+		const rejectedPrepare = prepareCalls.at(-1);
+		expect(rejectedPrepare?.error).toBeInstanceOf(Error);
+		expect(String((rejectedPrepare?.error as Error).message)).toContain("superseded by an owner restart");
+		const transfer = calls.find((call) => call.verb === "gateway.restart.transfer");
+		expect(transfer?.result).toEqual({ transferred: true });
+		expect(calls.some((call) => call.verb === "gateway.restart.cancel")).toBe(false);
+		expect(receipt.state).toBe("ok");
+		expect(receipt.drainTransferred).toBe(true);
+		expect(receipt.drainReleasePending).toBeUndefined();
+		expect(receipt.detail ?? "").not.toContain("restart drain reattachment failed");
+		const persisted = await readRestartReceipt(directory);
+		expect(persisted?.drainTransferred).toBe(true);
+		expect(persisted?.drainReleasePending).toBeUndefined();
+		for (let attempt = 0; attempt < 200 && !ownerDrainHit; attempt++) await Bun.sleep(5);
+		expect(ownerDrainHit).toBe(true);
+		ownerDrainHitPromise.resolve();
+	} finally {
+		releaseOwnerDrain.resolve();
+		GajaewayClient.prototype.request = originalRequest;
+		PersonaSessionManager.prototype.drainForRestart = originalDrain;
+		await brokerLease?.release();
+		await gatewayLease?.release();
+		client.close();
+	}
+});

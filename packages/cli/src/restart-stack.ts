@@ -702,6 +702,14 @@ async function defaultBinaryModifiedAt(path: string): Promise<number> {
 	return (await stat(path)).mtimeMs;
 }
 
+function isPendingOwnerRestartRejection(error: unknown): error is ProtocolError {
+	return (
+		error instanceof ProtocolError &&
+		error.code === "verb_failed" &&
+		error.message === "restart drain is being superseded by an owner restart"
+	);
+}
+
 async function prepareGatewayRestartDrain(
 	socketPath: string,
 	restartId: string,
@@ -738,6 +746,35 @@ async function prepareGatewayRestartDrain(
 		if (result.ready !== true || result.drained !== true)
 			throw new Error("gateway did not confirm restart-drain delivery readiness");
 	} catch (error) {
+		if (options?.mode === "reattach" && isPendingOwnerRestartRejection(error)) {
+			try {
+				const transfer = await client.request<{ transferred?: unknown }>("gateway.restart.transfer", {
+					restartId,
+				});
+				if (transfer.transferred === true) {
+					// The pending owner now holds the inherited drain. Hand the
+					// acknowledged transfer back to the release path like a reattached
+					// lease so it persists drainTransferred without pending release.
+					return {
+						superseded: superseded.signal,
+						assertActive: async () => {
+							throw new Error("gateway restart drain was transferred to an owner restart");
+						},
+						assertTerminalDeliveries: async () => {
+							throw new Error("gateway restart drain was transferred to an owner restart");
+						},
+						cancel: async () => "transferred",
+						close: async () => {
+							offSuperseded();
+							await client.close();
+						},
+					};
+				}
+			} catch {
+				// Preserve the pending-owner ProtocolError below so release recognizes
+				// the rejected reattach instead of treating it as a generic failure.
+			}
+		}
 		if (options?.mode === "reattach") {
 			try {
 				await options.onIndeterminate?.();
@@ -754,7 +791,8 @@ async function prepareGatewayRestartDrain(
 		}
 		offSuperseded();
 		await client.close();
-		if (error instanceof ProtocolError && error.code === "unknown_verb") throw error;
+		if (error instanceof ProtocolError && (error.code === "unknown_verb" || isPendingOwnerRestartRejection(error)))
+			throw error;
 		throw new Error(`gateway restart drain failed: ${error instanceof Error ? error.message : String(error)}`);
 	}
 	let usePrepareForTerminalDeliveries = false;
@@ -1362,10 +1400,6 @@ async function runRestartStackWithLease(
 				: new Error("gateway restart drain was superseded");
 		return new Error("gateway restart drain was superseded by an owner restart");
 	};
-	const isPendingOwnerRestartRejection = (error: unknown): boolean =>
-		error instanceof ProtocolError &&
-		error.code === "verb_failed" &&
-		error.message === "restart drain is being superseded by an owner restart";
 	const markOwnerSuperseded = (): Error => {
 		ownerSuperseded = true;
 		mutation.superseded = true;
@@ -1384,17 +1418,23 @@ async function runRestartStackWithLease(
 	let brokerReplacementSelected = false;
 	/** Accepted or timed-out broker starts may commit replacement before verification. */
 	let brokerReplacementMayHaveStarted = false;
+	/** Positive stop evidence plus completed provisioning commits replacement before start. */
+	let brokerReplacementProceeded = false;
 	let replacementHalted = false;
 	const brokerReplacementCommitted = (): boolean =>
 		brokerStopMayHaveMutated ||
-		(brokerReplacementSelected && (mutation.brokerMutated || brokerReplacementMayHaveStarted));
+		(brokerReplacementSelected && (mutation.brokerMutated || brokerReplacementMayHaveStarted)) ||
+		(brokerStopObserved && brokerReplacementProceeded);
+	const brokerStepVerified = (): boolean =>
+		receipt.steps.some((step) => step.label === "dev.gajaeway.broker" && step.result === "ok");
 	const assertRestartDrain = async (): Promise<void> => {
 		assertNotSuperseded();
 		try {
 			if (restartDrain !== undefined && !brokerStopMayHaveMutated && !mutation.gatewayVerified)
 				await restartDrain.assertActive();
 		} catch (error) {
-			if (isPendingOwnerRestartRejection(error) && brokerReplacementCommitted()) throw markOwnerSuperseded();
+			if (isPendingOwnerRestartRejection(error) && (brokerReplacementCommitted() || brokerStepVerified()))
+				throw markOwnerSuperseded();
 			assertNotSuperseded();
 			throw error instanceof Error ? error : new Error(String(error));
 		}
@@ -1719,9 +1759,14 @@ async function runRestartStackWithLease(
 							}
 						},
 					});
-					if (provisionOutcome.kind !== "exited")
+					if (provisionOutcome.kind !== "exited") {
+						if (brokerStopObserved) brokerReplacementProceeded = true;
 						throw new RestartOperationIndeterminateError(describeCommandFailure(provisionCommand, provisionOutcome));
+					}
 					const provisionStatus = provisionOutcome.status;
+					// Provisioning after positive stop evidence is a committed broker
+					// replacement even when the subsequent bootstrap/start is rejected.
+					if (brokerStopObserved && provisionStatus !== 4) brokerReplacementProceeded = true;
 					const currentManifest = await readBrokerProvisionManifestState(brokerManifestPath);
 					const provisionedProviders = currentManifest.filteredProviders;
 					const previouslyPending =
@@ -2137,6 +2182,13 @@ async function releaseRestartDrain(
 								: "");
 			// Acknowledging ownership does not verify the replacement gateway. Keep
 			// the original id and durable obligation usable by startup and --recover.
+			if (handoff === "transferred") {
+				receipt.drainTransferred = true;
+				delete receipt.drainReleasePending;
+			} else if (handoff === "cancelled") {
+				receipt.drainReleased = true;
+				delete receipt.drainReleasePending;
+			}
 			await writeReceipt(options.home, receipt);
 		} catch (error) {
 			receipt.state = "indeterminate";
@@ -2201,13 +2253,14 @@ async function releaseRestartDrain(
 			const outcome = await reattached.cancel();
 			drainOutcome = outcome === "transferred" ? "transferred" : outcome === "cancelled" ? "cancelled" : "acknowledged";
 			if (
-				drainOutcome === "cancelled" &&
+				(drainOutcome === "cancelled" || drainOutcome === "transferred") &&
 				receipt.state === "indeterminate" &&
 				verifiedBrokerSyncWarning(receipt) &&
 				!managerUnsettled
 			) {
 				// Preserve the provisioning warning and any later step diagnostics
-				// without leaving an inheritable drain after confirmed cancellation.
+				// without leaving an inheritable drain after confirmed cancellation
+				// or acknowledged ownership transfer.
 				finalizeVerifiedBrokerSyncWarning(receipt, now);
 				await writeReceipt(options.home, receipt);
 			}
@@ -2257,6 +2310,8 @@ async function releaseRestartDrain(
 					(recoveryRequired
 						? "; committed broker replacement remains fenced; full-stack operator recovery is required until the replacement gateway is verified"
 						: "");
+				receipt.drainTransferred = true;
+				delete receipt.drainReleasePending;
 				await writeReceipt(options.home, receipt);
 			}
 		} catch (error) {
