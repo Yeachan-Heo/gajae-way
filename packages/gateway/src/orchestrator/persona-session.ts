@@ -67,6 +67,7 @@ import {
 	type SessionBinding,
 	SessionBusyStalledError,
 	type SessionContextUsage,
+	type SessionExitReceipt,
 	type SessionPort,
 	type TerminateHostOutcome,
 } from "./session-port";
@@ -770,6 +771,35 @@ function relayUnavailableTrackerKey(opRef: string): string {
 	return `relay_unavailable:${opRef}`;
 }
 
+/** Host incarnation observed for this turn, matched against a broker exit receipt when the bounded hold escalates. */
+function turnHostIncarnationKey(opRef: string): string {
+	return `turn-host-incarnation:${opRef}`;
+}
+
+/** Receipt acknowledgement still owed after escalating a hold (#970); deleted only once acknowledged. */
+interface PendingExitReceiptAck {
+	readonly sessionId: string;
+	readonly receiptId: string;
+}
+
+function pendingExitReceiptAckKey(opRef: string): string {
+	return `session-exit-receipt-ack:${opRef}`;
+}
+
+function parsePendingExitReceiptAck(value: string | undefined): PendingExitReceiptAck | undefined {
+	if (value === undefined) return undefined;
+	try {
+		const record = JSON.parse(value) as Partial<PendingExitReceiptAck>;
+		if (typeof record.sessionId !== "string" || record.sessionId.length === 0 || record.sessionId.length > 512)
+			return undefined;
+		if (typeof record.receiptId !== "string" || record.receiptId.length === 0 || record.receiptId.length > 512)
+			return undefined;
+		return { sessionId: record.sessionId, receiptId: record.receiptId };
+	} catch {
+		return undefined;
+	}
+}
+
 /**
  * First miss of a terminal operation's result text. Durable so the bounded
  * recovery window still expires after a gateway restart instead of restarting.
@@ -1144,6 +1174,8 @@ export function completeInboundTurn(
 	const changed = store.inbox.turnComplete(tx, opRef, unlinkedReason);
 	if (changed === 1 && trigger) resolveHeldReconciliation(store, tx, trigger, opRef);
 	if (changed === 1) store.core.metaDelete(terminalPlanKey(opRef));
+	if (changed === 1) store.core.metaDelete(turnHostIncarnationKey(opRef));
+	if (changed === 1) store.core.metaDelete(pendingExitReceiptAckKey(opRef));
 	if (changed === 1 && prompt) store.bindings.abandonBrokerPromptBusyRefusal(tx, prompt);
 	if (changed === 1 && consumeExit) store.core.metaDelete(stalledExitProofKey(opRef));
 	if (changed === 1) store.core.metaDelete(stalledAnswerKey(opRef));
@@ -1207,6 +1239,8 @@ export function retryInboundTurn(
 	if (changed > 0 && consumeExit) store.core.metaDelete(stalledExitProofKey(opRef));
 	if (changed > 0) store.core.metaDelete(stalledAnswerKey(opRef));
 	if (changed > 0) store.core.metaDelete(heldOutputKey(opRef));
+	if (changed > 0) store.core.metaDelete(turnHostIncarnationKey(opRef));
+	if (changed > 0) store.core.metaDelete(pendingExitReceiptAckKey(opRef));
 	// The requeued turn gets a fresh opRef, so nothing else would clear this one's outage evidence.
 	if (changed > 0) store.core.metaDelete(relayUnavailableTrackerKey(opRef));
 	return attempt;
@@ -3732,6 +3766,7 @@ class OriginActor {
 		if (database.core.metaGet(escalatedHoldKey(turn.opRef)) !== undefined) {
 			// Already escalated: a crash between the durable escalation and its adoption
 			// leaves the held op unobserved, so a recovered row is adopted again here.
+			if (!bound) await this.#retryPendingExitReceiptAck(turn);
 			const heldSession = turn.sessionId;
 			if (bound || !heldSession) return false;
 			if (this.#current?.turn.opRef === turn.opRef || this.#retired.has(retiredKey({ epoch: turn.epoch, turn })))
@@ -3743,6 +3778,8 @@ class OriginActor {
 			);
 			return true;
 		}
+		const sessionId = bound?.sessionId ?? turn.sessionId;
+		if (!sessionId) return false;
 		// The hold starts at the send. A row stamped by the schema 39 backfill
 		// ('pre-migration-39') or bound before dispatch was recorded falls back to
 		// its bind and then its arrival, so an old stranded row is still bounded (#705).
@@ -3756,9 +3793,13 @@ class OriginActor {
 			.find((ms) => Number.isFinite(ms));
 		if (sinceMs === undefined) return false;
 		const heldMs = this.#manager.now() - sinceMs;
+		// The broker does not fence prompt submission to a host incarnation: the
+		// dispatch-time identity is only the host observed before the send, and the
+		// same session may resume on another host after that one exits. Without
+		// proof of the actual producer, retain the bounded hold and current-host
+		// evidence; a matching receipt is still acknowledged once the bounded hold
+		// escalates so the broker can retire it.
 		if (heldMs < this.#manager.unresolvedHoldMs) return false;
-		const sessionId = bound?.sessionId ?? turn.sessionId;
-		if (!sessionId) return false;
 		// Check for relay unavailable evidence even if the host is live (#766).
 		// A live host whose relay is unresponsive should escalate if the evidence spans long enough.
 		const relayTrackerTs = database.core.metaGet(relayUnavailableTrackerKey(turn.opRef));
@@ -3788,6 +3829,18 @@ class OriginActor {
 		}
 		const trigger = database.inbox.turnRow(turn.opRef);
 		if (!trigger) return false;
+		const exitReceipt = await this.#sessionExitProof(turn, sessionId);
+		// The receipt lookup (and the status read above) are async: recheck authoritative
+		// host liveness and incarnation immediately before the rotation so a replacement
+		// host that resumed during the await cannot release new work under a stale verdict.
+		const refreshedHost = await this.#bindingState(sessionId);
+		if (
+			(!hasRelayUnavailableEvidence && refreshedHost.live !== false && refreshedHost.disowned !== true) ||
+			refreshedHost.live !== host.live ||
+			refreshedHost.disowned !== host.disowned ||
+			refreshedHost.hostIncarnation !== host.hostIncarnation
+		)
+			return false;
 		// One transaction: the fresh epoch, the held op's answer-wanted
 		// disposition, its replayable notice, and a fence over every input its
 		// prompt may have carried (trigger, claimed context, steers) so the fresh
@@ -3796,6 +3849,11 @@ class OriginActor {
 		const { nextEpoch, closedInputs } = database.transaction((tx) => {
 			const epoch = retiredEpoch ? this.#epoch() : database.bindings.rotateEpoch(tx, this.originKey);
 			database.core.metaSet(escalatedHoldKey(turn.opRef), "1");
+			if (exitReceipt)
+				database.core.metaSet(
+					pendingExitReceiptAckKey(turn.opRef),
+					JSON.stringify({ sessionId: exitReceipt.sessionId, receiptId: exitReceipt.receiptId }),
+				);
 			// A lost ACK can leave a confirmed producer bound. Persist its evidence
 			// before adoption: the endpoint may never answer another probe.
 			if (bound?.activeUntilTerminal === true) database.core.metaSet(holdRequiresExitKey(turn.opRef), "active");
@@ -3815,6 +3873,7 @@ class OriginActor {
 			return { nextEpoch: epoch, closedInputs: closed };
 		});
 		this.#holdSweeps.delete(turn.opRef);
+		if (exitReceipt) await this.#acknowledgeSessionExit(turn.opRef, exitReceipt);
 		// Clean up logged holds for this opRef when it's escalated
 		for (const key of this.#loggedRecoveryHolds) {
 			if (key.startsWith(`${turn.opRef}:`)) this.#loggedRecoveryHolds.delete(key);
@@ -4240,6 +4299,7 @@ class OriginActor {
 		const raw = this.#manager.port.liveness
 			? await this.#manager.port.liveness({ sessionId, repo: this.#manager.repo })
 			: undefined;
+		this.#recordTurnHostIncarnation(turn.opRef, raw?.hostIncarnation);
 		if (turn.state === "bound" && status.status.status === "unknown") {
 			if (await this.#escalateUnresolvedHold(turn, undefined)) return;
 			this.#logRecoveryHoldOnce(turn, "operation_state_unknown");
@@ -4533,6 +4593,92 @@ class OriginActor {
 		return session === undefined
 			? { live: undefined }
 			: { live: session.live, deleted: session.deleted, workspace: session.repo };
+	}
+
+	#recordTurnHostIncarnation(opRef: string, hostIncarnation: string | undefined): void {
+		if (hostIncarnation === undefined || !/^[A-Za-z0-9:._-]{1,128}$/.test(hostIncarnation)) return;
+		const key = turnHostIncarnationKey(opRef);
+		const core = this.#manager.database.core;
+		if (core.metaGet(key) !== undefined) return;
+		core.metaSet(key, hostIncarnation);
+	}
+
+	/**
+	 * A durable broker exit receipt for this exact session host incarnation. The
+	 * receipt's session and host incarnation must both match the held turn; a
+	 * broker restart, negative heartbeat or receipt for another incarnation is
+	 * not proof of producer exit. Matching identifies the receipt to acknowledge
+	 * only after the bounded hold and current-host evidence authorize escalation.
+	 */
+	async #sessionExitProof(turn: InboundTurn, sessionId: string): Promise<SessionExitReceipt | undefined> {
+		const port = this.#manager.port;
+		if (!port.exitReceipt) return undefined;
+		const database = this.#manager.database;
+		const key = turnHostIncarnationKey(turn.opRef);
+		const stored = database.core.metaGet(key);
+		try {
+			const receipt = await port.exitReceipt({
+				sessionId,
+				repo: this.#manager.repo,
+				...(stored === undefined ? {} : { hostIncarnation: stored }),
+			});
+			if (!receipt || receipt.sessionId !== sessionId) return undefined;
+			let expected = stored;
+			if (expected === undefined) {
+				const host = await this.#bindingState(sessionId);
+				expected = host.hostIncarnation;
+				if (expected !== undefined) this.#recordTurnHostIncarnation(turn.opRef, expected);
+			}
+			if (expected === undefined || receipt.hostIncarnation !== expected) return undefined;
+			return receipt;
+		} catch (error) {
+			if (error instanceof BrokerAuthorityError) throw error;
+			return undefined;
+		}
+	}
+
+	async #acknowledgeSessionExit(opRef: string, receipt: SessionExitReceipt): Promise<void> {
+		await this.#acknowledgePendingExitReceipt(opRef, {
+			sessionId: receipt.sessionId,
+			receiptId: receipt.receiptId,
+		});
+	}
+
+	async #retryPendingExitReceiptAck(turn: InboundTurn): Promise<void> {
+		const pending = parsePendingExitReceiptAck(
+			this.#manager.database.core.metaGet(pendingExitReceiptAckKey(turn.opRef)),
+		);
+		if (!pending) return;
+		await this.#acknowledgePendingExitReceipt(turn.opRef, pending);
+	}
+
+	async #acknowledgePendingExitReceipt(opRef: string, pending: PendingExitReceiptAck): Promise<void> {
+		const port = this.#manager.port;
+		if (!port.acknowledgeExitReceipt) {
+			this.#clearPendingExitReceiptAck(opRef, pending.receiptId);
+			return;
+		}
+		try {
+			await port.acknowledgeExitReceipt({
+				sessionId: pending.sessionId,
+				repo: this.#manager.repo,
+				receiptId: pending.receiptId,
+			});
+			this.#clearPendingExitReceiptAck(opRef, pending.receiptId);
+		} catch (error) {
+			if (error instanceof BrokerAuthorityError) throw error;
+			this.#manager.log(
+				`session_exit_receipt_ack_failed origin=${this.originKey} session=${pending.sessionId} receipt=${pending.receiptId} detail=${safeDiagnostic(error)}`,
+				"warn",
+			);
+		}
+	}
+
+	#clearPendingExitReceiptAck(opRef: string, receiptId: string): void {
+		const database = this.#manager.database;
+		const key = pendingExitReceiptAckKey(opRef);
+		if (parsePendingExitReceiptAck(database.core.metaGet(key))?.receiptId !== receiptId) return;
+		database.core.metaDelete(key);
 	}
 
 	async #inspectForRecovery(
@@ -4930,6 +5076,16 @@ class OriginActor {
 			const settled = await this.recoverObserver();
 			if (settled) this.clearObserverDiscoveryPending();
 		}
+		// Persist the host incarnation observed before dispatch atomically with its
+		// bound row and before the send can reach it. The broker does not fence prompt
+		// delivery to this incarnation, so it is not proof of the producer: it only
+		// lets a matching durable exit receipt stay matchable for acknowledgement if
+		// the host's registry row is gone after the bounded hold escalates. Read after
+		// the principal requirement so a relaunch names the host live at bind time,
+		// never the closed incarnation. Writing inside the bind transaction leaves no
+		// orphan row if the bind fails or the process is interrupted before the turn
+		// is bound.
+		const hostIncarnation = (await this.#bindingState(binding.sessionId)).hostIncarnation;
 		let bound: InboundMessageRow;
 		try {
 			bound = this.#manager.database.transaction((tx) => {
@@ -4940,6 +5096,7 @@ class OriginActor {
 					opRef,
 					sessionId: binding.sessionId,
 				});
+				this.#recordTurnHostIncarnation(opRef, hostIncarnation);
 				this.#manager.database.core.metaSet(holdActivityProvenanceKey(opRef), "1");
 				return row;
 			});
@@ -7815,6 +7972,7 @@ class OriginActor {
 			await this.#settleExpiredSubmissionRetry(bound);
 			return;
 		}
+		await this.#retryPendingExitReceiptAck(bound.turn);
 		bound.stallHostTerminated = confirmedStalledExit(this.#manager.database, {
 			opRef: bound.turn.opRef,
 			originKey: this.originKey,
