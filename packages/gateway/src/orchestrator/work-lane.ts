@@ -2065,7 +2065,7 @@ export class WorkLaneManager {
 						jobId,
 						state: job.state,
 						reasonCode: HELPER_JOBS_LIVE,
-						reason: `live helper jobs from an earlier attempt are still running in this session (${runningHelperJobsSummary(helperJobs.jobs)}); review or wait for them, then resume explicitly with resume=true (CLI: --resume) to proceed`,
+						reason: `live helper jobs from an earlier attempt are still running in this session (${runningHelperJobsSummary(helperJobs.jobs)}); review or wait for them, then resume explicitly (RPC: resume=true; CLI: use the resume flag) to proceed`,
 					};
 				// An unreadable host is not evidence that its helpers exited. Hold the
 				// implicit continuation unless the old session is proven gone.
@@ -2080,7 +2080,7 @@ export class WorkLaneManager {
 						state: job.state,
 						reasonCode: HELPER_JOBS_UNKNOWN,
 						reason:
-							"helper jobs from an earlier attempt could not be read (runtime.jobs.list failed); the session may still be running them, so wait for the host or resume explicitly with resume=true (CLI: --resume) to proceed",
+							"helper jobs from an earlier attempt could not be read (runtime.jobs.list failed); the session may still be running them, so wait for the host or resume explicitly (RPC: resume=true; CLI: use the resume flag) to proceed",
 					};
 			}
 		}
