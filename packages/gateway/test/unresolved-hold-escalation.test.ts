@@ -293,6 +293,33 @@ test("an exit receipt for a different host incarnation is not acknowledged for t
 	}
 });
 
+for (const receipt of ["absent", "h1"] as const) {
+	test(`a replacement host resuming during the exit-receipt query blocks escalation (${receipt})`, async () => {
+		const f = await heldOrigin(`resume-during-receipt-${receipt}`, { heldForMs: 11 * MINUTE, live: false });
+		try {
+			f.db.core.metaSet(`turn-host-incarnation:${f.heldOpRef}`, "linux:1001");
+			const seeded = f.port.setExitReceipt(f.binding.sessionId, {
+				hostIncarnation: "linux:1001",
+				reason: "process_exited",
+			});
+			f.port.exitReceipt = async () => {
+				// H2 resumes the same session while the receipt query is pending.
+				f.port.setHostIncarnation(f.binding.sessionId, "linux:1002");
+				f.port.setSessionState(f.binding.sessionId, { live: true });
+				return receipt === "h1" ? seeded : undefined;
+			};
+			await f.manager.recover();
+			expect(f.port.sends).toHaveLength(0);
+			expect(f.db.bindings.getSessionRecord(f.originKey)?.epoch).toBe(0);
+			expect(f.notices).toHaveLength(0);
+			expect(f.logs.some((line) => line.startsWith("recovery_hold_escalated"))).toBe(false);
+			expect(f.port.acknowledgedExitReceipts).toHaveLength(0);
+		} finally {
+			await f.manager.stop();
+		}
+	});
+}
+
 test("a prior host's exit receipt cannot escalate after the same session resumes on another host (#970)", async () => {
 	const clock = new VirtualClock();
 	const f = await heldOrigin("resume-new-host-exit-receipt", { heldForMs: 30_000, live: true, clock });

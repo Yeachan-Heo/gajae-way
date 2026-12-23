@@ -3785,6 +3785,17 @@ class OriginActor {
 		const trigger = database.inbox.turnRow(turn.opRef);
 		if (!trigger) return false;
 		const exitReceipt = await this.#sessionExitProof(turn, sessionId);
+		// The receipt lookup (and the status read above) are async: recheck authoritative
+		// host liveness and incarnation immediately before the rotation so a replacement
+		// host that resumed during the await cannot release new work under a stale verdict.
+		const refreshedHost = await this.#bindingState(sessionId);
+		if (
+			(!hasRelayUnavailableEvidence && refreshedHost.live !== false && refreshedHost.disowned !== true) ||
+			refreshedHost.live !== host.live ||
+			refreshedHost.disowned !== host.disowned ||
+			refreshedHost.hostIncarnation !== host.hostIncarnation
+		)
+			return false;
 		// One transaction: the fresh epoch, the held op's answer-wanted
 		// disposition, its replayable notice, and a fence over every input its
 		// prompt may have carried (trigger, claimed context, steers) so the fresh
