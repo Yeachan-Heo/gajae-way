@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { PromptImage } from "@gajae-gateway/protocol";
+import { originKey, type PromptImage } from "@gajae-gateway/protocol";
 import { GjcCliError } from "@gajae-gateway/subsession";
 import type { GjcModelSelection } from "../src/config";
 import {
@@ -1579,6 +1579,181 @@ test("a provider policy refusal names its category, keeps provider prose private
 	expect(activeDatabase.bindings.getSessionRecord(KEY)).toMatchObject({ epoch: 0, sessionId: first.sessionId });
 	expect(activeDatabase.inbox.turnRow(first.opRef)).toMatchObject({ state: "done", turn_state: "done" });
 });
+
+for (const [label, origin] of [
+	["Slack DM", { platform: "slack", kind: "dm", conversationId: "D1026", peerId: "U1026" }],
+	["Discord thread", { platform: "discord", kind: "thread", conversationId: "T1026", parentId: "C1026" }],
+] as const) {
+	test(`${label} rebinds on managed_append_identity_mismatch without replaying or dropping queued input`, async () => {
+		const port = new ScriptedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+		const notices: string[] = [];
+		const key = originKey(origin);
+		const originRefJson = JSON.stringify(origin);
+		const enqueueOn = (messageId: string, body: string) => {
+			expect(
+				database!.transaction((tx) =>
+					database!.inbox.enqueue(tx, { messageId, originKey: key, originRefJson, body, source: "platform" }),
+				),
+			).toBe(true);
+		};
+		await harness(port, { failureError: (error) => notices.push(formatFailureNotice(error)) });
+		enqueueOn("poison", "first");
+		await manager!.notifyInbound(key);
+		const first = port.sends[0]!;
+		expect(first.sessionId).toBe("session-e0");
+		enqueueOn("queued", "second");
+		port.fail(first.opRef, "Agent run failed after execution started.", {
+			code: "managed_append_identity_mismatch",
+			outcome: {
+				kind: "failed",
+				code: "managed_append_identity_mismatch",
+				phase: "post_start",
+				category: "agent_runtime",
+				provenance: "agent_failed",
+			},
+		});
+		await eventually(
+			() => port.sends.length === 2 && database!.inbox.turnRow(first.opRef)?.turn_state === "done",
+			"rebound origin did not dispatch its queued message",
+		);
+
+		expect(port.sends.map((send) => send.text)).toEqual(["first", "second"]);
+		expect(port.sendAttempts.map((send) => send.text)).toEqual(["first", "second"]);
+		expect(port.sends[1]).toMatchObject({ sessionId: "session-e1", text: "second" });
+		expect(port.binds.map((bind) => bind.epoch)).toEqual([0, 1]);
+		expect(database!.bindings.getSessionRecord(key)?.epoch).toBe(1);
+		expect(database!.inbox.turnRow(first.opRef)).toMatchObject({ state: "done", turn_state: "done" });
+		expect(notices).toEqual([
+			"[turn failed] managed_append_identity_mismatch: Agent run failed after execution started. Send /new to rebind this conversation.",
+		]);
+		expect(port.closes.map((close) => close.sessionId)).toContain("session-e0");
+		port.complete(port.sends[1]!.opRef, "second answer");
+		await eventually(() => manager!.state(key) === "idle", "queued message did not complete on the rebound session");
+
+		port.fail(first.opRef, "duplicate callback");
+		await manager!.tick(key);
+		expect(database!.bindings.getSessionRecord(key)?.epoch).toBe(1);
+		expect(port.sends).toHaveLength(2);
+	});
+}
+
+test("a terminal rebind decision survives a gateway restart before the next message", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	await harness(port);
+	enqueue("poison-before-restart", "first");
+	await manager!.notifyInbound(KEY);
+	const first = port.sends[0]!;
+	port.fail(first.opRef, "Agent run failed after execution started.", {
+		code: "managed_append_identity_mismatch",
+		outcome: {
+			kind: "failed",
+			code: "managed_append_identity_mismatch",
+			phase: "post_start",
+			category: "agent_runtime",
+			provenance: "agent_failed",
+		},
+	});
+	await eventually(() => manager!.state(KEY) === "idle", "poisoned turn did not settle before restart");
+	expect(database!.bindings.getSessionRecord(KEY)?.epoch).toBe(1);
+
+	await manager!.stop();
+	manager = new PersonaSessionManager({
+		database: database!,
+		port,
+		instanceId: "instance-test",
+		repo: join(home, "workspace"),
+		onTurnStart: ({ trigger }) => ({ text: trigger.body }),
+	});
+	await manager.recover();
+	enqueue("after-restart", "second");
+	await manager.notifyInbound(KEY);
+	await eventually(() => port.sends.length === 2, "next message after restart was not dispatched");
+	expect(port.sends.map((send) => send.text)).toEqual(["first", "second"]);
+	expect(port.sends[1]).toMatchObject({ sessionId: "session-e1", text: "second" });
+	expect(port.binds.map((bind) => bind.epoch)).toEqual([0, 1]);
+	expect(database!.bindings.getSessionRecord(KEY)?.epoch).toBe(1);
+});
+
+for (const [label, detail] of [
+	[
+		"provider-supplied code",
+		{
+			code: "agent_error",
+			outcome: {
+				kind: "failed",
+				code: "agent_error",
+				providerCode: "managed_append_identity_mismatch",
+				phase: "post_start",
+				category: "agent_runtime",
+				provenance: "agent_failed",
+			},
+		},
+	],
+	[
+		"cancelled terminal outcome",
+		{
+			code: "cancelled",
+			outcome: {
+				kind: "failed",
+				reason: "cancelled",
+				code: "cancelled",
+				providerCode: "aborted",
+				phase: "post_start",
+				category: "agent_runtime",
+				provenance: "agent_failed",
+			},
+		},
+	],
+	[
+		"aborted terminal outcome",
+		{
+			code: "aborted",
+			outcome: {
+				kind: "failed",
+				reason: "aborted",
+				code: "aborted",
+				phase: "post_start",
+				category: "agent_runtime",
+				provenance: "agent_failed",
+			},
+		},
+	],
+	[
+		"cancelled outcome with a rebindable error code",
+		{
+			code: "managed_append_identity_mismatch",
+			outcome: {
+				kind: "failed",
+				reason: "cancelled",
+				code: "cancelled",
+				providerCode: "aborted",
+				phase: "post_start",
+				category: "agent_runtime",
+				provenance: "agent_failed",
+			},
+		},
+	],
+] as const) {
+	test(`${label} does not rebind a conversation session`, async () => {
+		const port = new ScriptedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+		const logs: string[] = [];
+		await harness(port, {}, (line) => logs.push(line));
+		enqueue("no-rebind", "work");
+		await manager!.notifyInbound(KEY);
+		const first = port.sends[0]!;
+		port.fail(first.opRef, "not a poisoned session", detail);
+		await eventually(() => manager!.state(KEY) === "idle", "negative terminal failure did not settle");
+
+		expect(database!.bindings.getSessionRecord(KEY)).toMatchObject({ epoch: 0, sessionId: first.sessionId });
+		expect(database!.inbox.turnRow(first.opRef)).toMatchObject({ state: "done", turn_state: "done" });
+		expect(logs.some((line) => line.startsWith("session_reset_after_failed_turn "))).toBe(false);
+		enqueue("next", "after negative");
+		await manager!.notifyInbound(KEY);
+		await eventually(() => port.sends.length === 2, "next message did not dispatch on the kept session");
+		expect(port.sends[1]).toMatchObject({ sessionId: "session-e0", text: "after negative" });
+		expect(port.binds.map((bind) => bind.epoch)).toEqual([0]);
+	});
+}
 
 // A submission failure that is not a wedged agent run (that one resets on the
 // first failure, see WEDGED_SUBMISSION) resets only when it repeats.
