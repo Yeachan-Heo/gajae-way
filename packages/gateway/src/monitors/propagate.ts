@@ -1616,7 +1616,9 @@ export class MonitorPropagator {
 			committed: eventFile !== undefined,
 			idempotencyKey: `monitor-event:${row.event_id}`,
 			...(eventFile ? { eventFile } : {}),
-			protocolReason: protocolFailureReason ?? failure?.protocol_reason ?? "protocol_off_contract",
+			protocolReason: (protocolFailureReason ??
+				failure?.protocol_reason ??
+				"protocol_off_contract") as MonitorEventSettlement["protocolReason"],
 			detectedAt: new Date(this.#now()).toISOString(),
 		};
 		const code: DispatchFailureCode = eventFile
