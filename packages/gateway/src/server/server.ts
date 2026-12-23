@@ -283,6 +283,8 @@ function updatedAgentsMdSection(snapshot: AgentsMdSnapshot): string {
 interface Connection {
 	readonly decoder: FrameDecoder;
 	negotiated: boolean;
+	/** Monotonic order in which successful hello negotiation was accepted. */
+	negotiationSequence?: number;
 	adapterDeclared?: boolean;
 	/**
 	 * Chat platform the adapter declared on hello. Used to route ledger replays
@@ -608,6 +610,8 @@ interface Runtime {
 	/** Owner restart currently waiting to take over a cancelled stack drain. */
 	pendingOwnerRestartId?: string;
 	readonly connections: Set<Connection>;
+	/** Monotonic counter assigned as each connection completes hello negotiation. */
+	connectionNegotiationSequence: number;
 	readonly memory: MemoryClosureQueue;
 	/** Tracked memory operations (autolink, audit) keyed by opRef. */
 	readonly memoryOps: Map<string, MemoryOpStatus>;
@@ -1701,6 +1705,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		readiness,
 		providerModels,
 		connections,
+		connectionNegotiationSequence: 0,
 		memory,
 		registry,
 		monitors,
@@ -1993,6 +1998,7 @@ async function handleFrame(
 				});
 			connection.negotiated = true;
 			connection.sessionTokenDeclared = hello.sessionToken !== undefined;
+			connection.negotiationSequence = ++runtime.connectionNegotiationSequence;
 			const principal = verifySessionPrincipalToken(options.database, hello.sessionToken);
 			if (principal) connection.sessionPrincipal = principal;
 			const info = hello.clientInfo;
@@ -6641,12 +6647,19 @@ export function spokenReply(parts: readonly string[], voiceTurn: boolean): strin
 /** Linked answers enter flight only when handed to their destination adapter. */
 function broadcastDelivery(runtime: Runtime, payload: ChatMessagePayload): void {
 	if (runtime.outbox.isRequesterAnswer(payload.deliveryId as string)) {
-		const recipient = [...runtime.connections].find(
-			(connection) =>
-				connection.negotiated &&
-				connection.adapterDeclared === true &&
-				connection.adapterPlatform === payload.origin.platform,
-		);
+		// Prefer the most recently negotiated matching adapter: a stale connection that has
+		// not finished closing must not capture an answer that only the live adapter can post.
+		let recipient: Connection | undefined;
+		for (const connection of runtime.connections) {
+			if (
+				!connection.negotiated ||
+				connection.adapterDeclared !== true ||
+				connection.adapterPlatform !== payload.origin.platform
+			)
+				continue;
+			if (!recipient || (connection.negotiationSequence ?? 0) > (recipient.negotiationSequence ?? 0))
+				recipient = connection;
+		}
 		if (!recipient) return;
 		if (payload.deliveryId) runtime.requesterAnswerDestinations.set(payload.deliveryId, recipient);
 		runtime.delivery.markInflight(payload.deliveryId as string);
@@ -6780,7 +6793,7 @@ function alertSilentOrigins(runtime: Runtime, alerter: OriginSilentAlerter): voi
 function reportDeliveryExpired(
 	runtime: Runtime,
 	database: Store,
-	expired: Pick<ExpiredDeliveryRow, "deliveryId" | "originKey" | "attempts">,
+	expired: Pick<ExpiredDeliveryRow, "deliveryId" | "originKey" | "attempts"> & { readonly ackTimeout?: boolean },
 	reason: string,
 	readinessFailureRecorded = false,
 ): void {
@@ -6831,7 +6844,11 @@ function reportDeliveryExpired(
 	const ownerTarget = runtime.config.ownerTarget?.origin;
 	if (!ownerTarget) return;
 	const noticeId = deterministicDeliveryExpiredNoticeId(expired.deliveryId);
-	const notice = `[delivery lost] ${sanitizeDiagnostic(expired.originKey).slice(0, 160)} 응답 전달이 ${attempts}회 실패해 만료됐습니다. 재전송: gajaeway ops redeliver ${deliveryId}`;
+	const originLabel = sanitizeDiagnostic(expired.originKey).slice(0, 160);
+	const notice =
+		expired.ackTimeout === true
+			? `[delivery unconfirmed] ${originLabel}: ACK timeout before receipt; the answer may already be visible. Verify receipt before redelivery: gajaeway ops redeliver ${deliveryId}`
+			: `[delivery lost] ${originLabel} 응답 전달이 ${attempts}회 실패해 만료됐습니다. 재전송: gajaeway ops redeliver ${deliveryId}`;
 	const payload = runtime.delivery.prepare(noticeId, ownerTarget, notice, undefined, noticeId);
 	if (payload) broadcastDelivery(runtime, payload);
 }

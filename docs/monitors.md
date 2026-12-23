@@ -430,8 +430,10 @@ operator-retry provenance, schema 65 fences older binaries that predate the
 `/monitor` command cutover and reaction classification, schema 66 adds durable
 event-linked first-attempt bind failure observations, schema 67 repairs
 retry-budget columns on base-stamped schema-65 databases, schema 68 records
-human/bot provenance for conversation context rows, schema 69 adds nullable `monitors.canonical_repository`
-for canonical `owner/repo` monitor scope, and rollback requires restoring
+human/bot provenance for conversation context rows, schema 69 records a durable adapter handoff fence
+on `deliveries` (`handed_off`) so a confirmed requester-answer replacement distinguishes never-handed-off
+deliveries (safe to supersede) from post-handoff expiry (ambiguous, possibly already visible in the channel),
+schema 70 adds nullable `monitors.canonical_repository` for canonical `owner/repo` monitor scope, and rollback requires restoring
 the corresponding pre-upgrade database.
 
 The socket RPC `monitor.coverage.resolve` accepts `monitorId`, `claimId`,

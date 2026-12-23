@@ -279,6 +279,7 @@ test("an age sweep expires stale unsettled rows and returns expiry evidence", as
 				attempts: 0,
 				expiredAt: new Date(now).toISOString(),
 				lastError: null,
+				ackTimeout: false,
 			},
 		]);
 		expect(ledger.get("stale")?.state).toBe("expired");
