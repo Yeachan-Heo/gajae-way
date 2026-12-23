@@ -4240,10 +4240,8 @@ test("a host that rejects the conditional held-wait abort fails closed without a
 				port.emitNotice(input.sessionId, "awaited-jobs-wait", input.opRef);
 				return new Promise<void>(() => {});
 			},
-			// Pinned gjc 0.23.3 rejects the new conditional fields as invalid_input.
-			onAbort: () => {
-				throw new Error("gjc sdk turn.abort reported failure: Unknown turn.abort terminal field");
-			},
+			// A runtime that lacks the conditional contract rejects before any effect.
+			onAbort: () => ({ aborted: false, conditionalUnsupported: true }),
 		},
 	);
 	const result = await started(f, "a", origin);

@@ -51,6 +51,7 @@ async function fixture(options: {
 	readonly mode: Mode;
 	readonly relayReply: (request: ScriptedRelayRequest) => ScriptedRelayReply;
 	readonly cliReply: (args: readonly string[]) => CliResult;
+	readonly conditionalAbortSupported?: () => boolean;
 }) {
 	home = await mkdtemp(join(tmpdir(), "gajaeway-relay-control-"));
 	database = await Store.open(join(home, "gateway.db"));
@@ -71,7 +72,13 @@ async function fixture(options: {
 				: options.relayReply(request),
 	);
 	const tailRunner = new TailRunner({ stream: relay.spawn, repo, requestTimeoutMs: 20 });
-	const port = new BrokerSessionPort({ database, authority, cli: run, tailRunner });
+	const port = new BrokerSessionPort({
+		database,
+		authority,
+		cli: run,
+		tailRunner,
+		...(options.conditionalAbortSupported ? { conditionalAbortSupported: options.conditionalAbortSupported } : {}),
+	});
 	const handle = await port.attachTail({ sessionId: "sdk-1", brokerGeneration: 0, repo });
 	return { port, repo, relay, handle, cli };
 }
@@ -498,10 +505,11 @@ test("session send carries image bytes on its existing resident turn.prompt fram
 	await f.handle.close();
 });
 
-test("session send adds holdAwaitedJobs only when the caller requests it", async () => {
+test("session send adds holdAwaitedJobs only when the caller requests it and the runtime supports conditional abort", async () => {
 	const f = await fixture({
 		mode: "answer",
 		relayReply: (request) => ({ ok: true, result: { accepted: true, clientRef: request.input.clientRef } }),
+		conditionalAbortSupported: () => true,
 		cliReply: () => {
 			throw new Error("CLI must not run");
 		},
@@ -528,6 +536,43 @@ test("session send adds holdAwaitedJobs only when the caller requests it", async
 		{ text: "persona turn", clientRef: "gw-persona-prompt" },
 		{ text: "lane turn", clientRef: "gw-lane-prompt", holdAwaitedJobs: true },
 	]);
+	expect(f.cli).toEqual([]);
+	await f.handle.close();
+});
+
+test("session send withholds holdAwaitedJobs when the runtime lacks conditional abort", async () => {
+	const f = await fixture({
+		mode: "answer",
+		relayReply: (request) => ({ ok: true, result: { accepted: true, clientRef: request.input.clientRef } }),
+		conditionalAbortSupported: () => false,
+		cliReply: () => {
+			throw new Error("CLI must not run");
+		},
+	});
+	await f.port.send({
+		sessionId: "sdk-1",
+		repo: f.repo,
+		text: "lane turn one",
+		opRef: "gw-lane-prompt-1",
+		holdAwaitedJobs: true,
+		relay: f.handle,
+	});
+	await f.port.send({
+		sessionId: "sdk-1",
+		repo: f.repo,
+		text: "lane turn two",
+		opRef: "gw-lane-prompt-2",
+		holdAwaitedJobs: true,
+		relay: f.handle,
+	});
+	const inputs = f.relay.streams[0]!.written.filter((candidate) => candidate.type === "control_request").map(
+		(frame) => frame.input as Record<string, unknown>,
+	);
+	expect(inputs).toEqual([
+		{ text: "lane turn one", clientRef: "gw-lane-prompt-1" },
+		{ text: "lane turn two", clientRef: "gw-lane-prompt-2" },
+	]);
+	expect(f.cli).toEqual([]);
 	await f.handle.close();
 });
 
@@ -610,6 +655,30 @@ test("session abortTurn surfaces an uncertain operator abort outcome", async () 
 			expectedHoldGeneration: 1,
 		}),
 	).rejects.toThrow("turn.abort outcome uncertain");
+	expect(f.cli).toHaveLength(1);
+	await f.handle.close();
+});
+
+test("session abortTurn reports conditionalUnsupported when pinned gjc rejects the conditional fields", async () => {
+	const f = await fixture({
+		mode: "answer",
+		relayReply: () => ({ ok: true, result: { aborted: false } }),
+		cliReply: () => ({
+			exitCode: 2,
+			stdout: "",
+			stderr: "SdkSessionCliError: invalid_input: Unknown turn.abort terminal field: expectedTurnId",
+		}),
+	});
+	expect(
+		await f.port.abortTurn({
+			sessionId: "sdk-1",
+			repo: f.repo,
+			opRef: "gw-work-a-1",
+			abortSeq: 0,
+			expectedTurnId: "turn-sdk-1-held",
+			expectedHoldGeneration: 1,
+		}),
+	).toEqual({ aborted: false, conditionalUnsupported: true });
 	expect(f.cli).toHaveLength(1);
 	await f.handle.close();
 });

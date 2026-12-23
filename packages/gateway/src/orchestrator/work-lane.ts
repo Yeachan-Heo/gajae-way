@@ -3601,8 +3601,11 @@ export class WorkLaneManager {
 	 * turn.abort accepts only mode/scope/operator and cannot honor the condition).
 	 * The gateway never falls back to an unconditional abort: host rejection or
 	 * an unacknowledged/raced effect fails closed and holds the lane for an
-	 * operator. Notices received while the request is in flight are serialized
-	 * behind it and still expose a stale generation boundary after the return.
+	 * operator. The prompt path withholds holds on runtimes that lack the
+	 * conditional contract, so reaching this rejection means the host capability
+	 * changed under an already-held turn; it still fails closed. Notices received
+	 * while the request is in flight are serialized behind it and still expose a
+	 * stale generation boundary after the return.
 	 */
 	async #abortHeldAttempt(observer: Observer, runtime: WorkAttemptRuntime): Promise<void> {
 		let expectedTurnId = observer.heldTurnId ?? runtime.heldWaitAbort?.expectedTurnId;
@@ -3661,6 +3664,16 @@ export class WorkLaneManager {
 				observer.heldAbortFailures = (observer.heldAbortFailures ?? 0) + 1;
 				console.error(
 					`work_held_wait_abort_failed opRef=${runtime.opRef} abortFailures=${observer.heldAbortFailures} abortSeq=${observer.heldAbortSeq ?? 0} reason=${failureReason(failure)}`,
+				);
+				return;
+			}
+			if (outcome.conditionalUnsupported) {
+				// The runtime rejected the conditional fields before any effect. Never
+				// retry without the condition: count the failure and fail closed.
+				observer.heldAbortFailures = (observer.heldAbortFailures ?? 0) + 1;
+				observer.heldAbortSeq = (observer.heldAbortSeq ?? 0) + 1;
+				console.error(
+					`work_held_wait_abort_conditional_unsupported opRef=${runtime.opRef} abortFailures=${observer.heldAbortFailures} nextAbortSeq=${observer.heldAbortSeq}`,
 				);
 				return;
 			}
