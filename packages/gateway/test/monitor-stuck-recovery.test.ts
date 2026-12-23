@@ -257,12 +257,14 @@ test("a reentrant reconcile still reaps stale rows before the guard", async () =
 	} finally {
 		raw.close();
 	}
+	const reentrant = propagator.reconcile();
 	try {
-		await propagator.reconcile();
+		// The reentrant sweep reaps stale rows before joining the active pass, but
+		// joining means it cannot settle until that pass completes.
 		expect(stageOf(db, stale)).toBe("failed_no_retry");
 	} finally {
 		release();
-		await activeSweep;
+		await Promise.all([reentrant, activeSweep]);
 	}
 });
 

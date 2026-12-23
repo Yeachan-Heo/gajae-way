@@ -587,18 +587,31 @@ export class OutboxGroup {
 				(fact) => `${fact.monitorId}\u0000${fact.originKey}\u0000${fact.factKey}\u0000${fact.revision}`,
 			),
 		);
-		for (const table of ["monitor_delivery_facts", "monitor_fact_reservations"] as const) {
-			const rows = this.#db
-				.prepare(`SELECT monitor_id, origin_key, fact_key, revision FROM ${table} WHERE delivery_id = ?`)
-				.all(deliveryId) as Array<{
+		const associations = [
+			{
+				read: this.#db.prepare(
+					"SELECT monitor_id, origin_key, fact_key, revision FROM monitor_delivery_facts WHERE delivery_id = ?",
+				),
+				remove: this.#db.prepare(
+					"DELETE FROM monitor_delivery_facts WHERE delivery_id = ? AND monitor_id = ? AND origin_key = ? AND fact_key = ? AND revision = ?",
+				),
+			},
+			{
+				read: this.#db.prepare(
+					"SELECT monitor_id, origin_key, fact_key, revision FROM monitor_fact_reservations WHERE delivery_id = ?",
+				),
+				remove: this.#db.prepare(
+					"DELETE FROM monitor_fact_reservations WHERE delivery_id = ? AND monitor_id = ? AND origin_key = ? AND fact_key = ? AND revision = ?",
+				),
+			},
+		];
+		for (const { read, remove } of associations) {
+			const rows = read.all(deliveryId) as Array<{
 				monitor_id: string;
 				origin_key: string;
 				fact_key: string;
 				revision: string;
 			}>;
-			const remove = this.#db.prepare(
-				`DELETE FROM ${table} WHERE delivery_id = ? AND monitor_id = ? AND origin_key = ? AND fact_key = ? AND revision = ?`,
-			);
 			for (const row of rows) {
 				if (keep.has(`${row.monitor_id}\u0000${row.origin_key}\u0000${row.fact_key}\u0000${row.revision}`)) continue;
 				remove.run(tx, deliveryId, row.monitor_id, row.origin_key, row.fact_key, row.revision);
