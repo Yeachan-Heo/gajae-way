@@ -1,5 +1,5 @@
 import { execSync } from "node:child_process";
-import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import {
@@ -57,6 +57,7 @@ import {
 } from "@gajae-gateway/subsession";
 import type { GjcModelSelection, WorkCommonsConfig } from "../config";
 import { buildDeliveryPayload } from "../delivery/delivery";
+import { verifyOperatorToken } from "../operator-auth";
 import { BrokerAuthorityError, type Store } from "../store";
 import { ANSWER_CHECK_MS } from "../store/groups/answers";
 import {
@@ -6265,19 +6266,6 @@ function parseName(params: unknown): string {
 	const name = (params as { name?: unknown } | null)?.name;
 	if (typeof name !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name)) invalid("name");
 	return name;
-}
-function verifyOperatorToken(token: unknown): boolean {
-	// Socket access and callerSessionId do not distinguish a persona from an
-	// operator. Keep only the verifier on the gateway (and in its children).
-	const verifier = process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
-	if (
-		typeof verifier !== "string" ||
-		!/^[a-f0-9]{64}$/i.test(verifier) ||
-		typeof token !== "string" ||
-		!/^[a-f0-9]{64}$/i.test(token)
-	)
-		return false;
-	return timingSafeEqual(createHash("sha256").update(token).digest(), Buffer.from(verifier, "hex"));
 }
 function parseProgressParams(params: unknown): { name: string; limit: number } {
 	if (!params || typeof params !== "object" || Array.isArray(params)) invalid("params");

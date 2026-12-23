@@ -148,6 +148,8 @@ const CONTEXT_FAILURE_MARKERS = [
 const PROTOCOL_FAILURE_MARKERS = [
 	"authoring response is not an array",
 	"authoring response entry missing",
+	"authoring response factkey is invalid",
+	"authoring response revision is invalid",
 	"authoring response contains unknown event",
 	"authoring response duplicates event",
 	"authoring response omits event",
