@@ -1,3 +1,4 @@
+import { withMainThreadOperation } from "../main-thread-activity";
 import { killGroup } from "./git-command";
 
 /** Bytes of a completion-check command's stdout kept as its unmet-conditions output. */
@@ -169,7 +170,9 @@ function terminate(child: { readonly pid: number }): void {
 }
 
 function descendantsOf(root: number): number[] {
-	const listing = Bun.spawnSync(["ps", "-A", "-o", "pid=,ppid="], { stdout: "pipe", stderr: "ignore" });
+	const listing = withMainThreadOperation("process.list", () =>
+		Bun.spawnSync(["ps", "-A", "-o", "pid=,ppid="], { stdout: "pipe", stderr: "ignore" }),
+	);
 	if (listing.exitCode !== 0) return [];
 	const children = new Map<number, number[]>();
 	for (const line of listing.stdout.toString().split("\n")) {

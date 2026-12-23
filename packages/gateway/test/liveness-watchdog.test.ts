@@ -5,12 +5,21 @@ import { join } from "node:path";
 import { advanceWatchdogState, installStartupWatchdog } from "../src/liveness-watchdog";
 
 const watchdogModule = join(import.meta.dir, "../src/liveness-watchdog.ts");
+const activityModule = join(import.meta.dir, "../src/main-thread-activity.ts");
+
+type ChildWatchdogOptions = {
+	readonly stallMs?: number;
+	readonly beatMs?: number;
+	readonly lagLogMs?: number;
+	readonly lagLogIntervalMs?: number;
+	readonly exitMarkerPath?: string;
+};
 
 /** Runs a child that installs the watchdog and then executes `body`. */
 async function runChild(
 	body: string,
 	whileRunning?: (child: Bun.Subprocess) => Promise<void>,
-	options: { readonly exitMarkerPath?: string } = {},
+	options: ChildWatchdogOptions = {},
 ) {
 	const installOptions = JSON.stringify({ stallMs: 400, beatMs: 50, ...options });
 	const script = `
@@ -46,6 +55,7 @@ test("#615: a main thread wedged in a synchronous child wait is SIGKILLed with o
 	expect(result.stderr).toContain(
 		"gateway_exit cause=event_loop_stalled detail=main thread serviced no timer for 400ms",
 	);
+	expect(result.stderr).toContain("last_operation=none operation_ms=0");
 	expect(Date.now() - startedAt).toBeLessThan(6_000);
 });
 
@@ -75,6 +85,74 @@ test("the watchdog persists its exit cause before SIGKILL for next-boot restart 
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}
+});
+
+test("a stall records the last-entered operation and still exits", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-watchdog-operation-"));
+	const markerPath = join(directory, "gateway.pending-exit.json");
+	const startedAt = Date.now();
+	try {
+		const result = await runChild(
+			`
+			const { withMainThreadOperation } = await import(${JSON.stringify(activityModule)});
+			setTimeout(() => {
+				withMainThreadOperation("test.blocking_sync", () => {
+					Bun.spawnSync(["sleep", "6.15"]);
+				});
+			}, 200);
+		`,
+			undefined,
+			{ exitMarkerPath: markerPath },
+		);
+		Bun.spawnSync(["pkill", "-f", "sleep 6.15"]);
+		expect(result.signalCode).toBe("SIGKILL");
+		expect(result.stdout).not.toContain("survived");
+		expect(result.stderr).toContain("gateway_exit cause=event_loop_stalled");
+		expect(result.stderr).toContain("last_operation=test.blocking_sync");
+		const duration = /operation_ms=(\d+)/.exec(result.stderr);
+		expect(duration).not.toBeNull();
+		expect(Number(duration?.[1])).toBeGreaterThan(100);
+		expect(Date.now() - startedAt).toBeLessThan(6_000);
+		const marker = JSON.parse(await readFile(markerPath, "utf8")) as {
+			pid: number;
+			exitCause: string;
+			stopReason: string;
+		};
+		expect(marker.exitCause).toBe("event_loop_stalled");
+		expect(marker.stopReason).toContain("last_operation=test.blocking_sync");
+		expect(marker.stopReason).toMatch(/operation_ms=\d+/);
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("sub-threshold lag is logged while blocked and rate-limited", async () => {
+	const result = await runChild(
+		`
+		const { withMainThreadOperation } = await import(${JSON.stringify(activityModule)});
+		const block = () => {
+			withMainThreadOperation("test.lag_block", () => {
+				Bun.spawnSync(["sleep", "0.3"]);
+			});
+		};
+		setTimeout(() => {
+			block();
+			setTimeout(() => {
+				block();
+				setTimeout(() => console.log("done"), 100);
+			}, 100);
+		}, 100);
+	`,
+		undefined,
+		{ stallMs: 5000, lagLogMs: 100, lagLogIntervalMs: 1000 },
+	);
+	expect(result.exitCode).toBe(0);
+	expect(result.signalCode).toBeNull();
+	expect(result.stdout).toContain("done");
+	expect(result.stderr).not.toContain("gateway_exit");
+	expect(result.stderr.match(/event_loop_lag/g)?.length).toBe(1);
+	expect(result.stderr).toContain("last_operation=test.lag_block");
+	expect(result.stderr).toMatch(/event_loop_lag lag_ms=\d+ last_operation=test\.lag_block operation_ms=\d+/);
 });
 
 test("a serviced event loop is never killed and the watchdog does not hold the process open", async () => {

@@ -1,13 +1,21 @@
 import { GATEWAY_STARTING_GRACE_MS } from "@gajae-gateway/protocol";
 import { renderExitReport } from "./exit-report";
+import { mainThreadActivityBuffer, readMainThreadOperation } from "./main-thread-activity";
 
 /** A main thread that serviced no timer for this long is wedged, not busy (#615). */
 export const LIVENESS_STALL_MS = 120_000;
 const BEAT_MS = 1_000;
+/** Sub-threshold lag visible in the journal before a stall forces a SIGKILL (#1047). */
+export const EVENT_LOOP_LAG_LOG_MS = 5_000;
+/** At most one event_loop_lag line per interval, even under repeated blocks (#1047). */
+export const EVENT_LOOP_LAG_RATE_LIMIT_MS = 60_000;
 
 export interface LivenessWatchdogOptions {
 	readonly stallMs?: number;
 	readonly beatMs?: number;
+	/** Zero disables sub-threshold lag logging. */
+	readonly lagLogMs?: number;
+	readonly lagLogIntervalMs?: number;
 	/** Persisted synchronously by the worker before SIGKILL for next-boot attribution. */
 	readonly exitMarkerPath?: string;
 }
@@ -112,22 +120,43 @@ export function advanceWatchdogState(state: WatchdogState, currentBeat: number, 
 const WORKER_SOURCE = `
 const { writeFileSync, writeSync } = require("node:fs");
 const advanceWatchdogState = (${advanceWatchdogState.toString()});
+const readMainThreadOperation = (${readMainThreadOperation.toString()});
 self.onmessage = ({ data }) => {
 	const beat = new Int32Array(data.buffer);
 	const state = { seenBeat: Atomics.load(beat, 0), checkedAt: Date.now(), stalledMs: 0 };
+	let lastLagLogAt = -Infinity;
+	const operationDetail = (now) => {
+		const op = readMainThreadOperation(data.activity, now);
+		return op
+			? "last_operation=" + op.name + " operation_ms=" + op.durationMs
+			: "last_operation=none operation_ms=0";
+	};
 	setInterval(() => {
 		const now = Date.now();
 		advanceWatchdogState(state, Atomics.load(beat, 0), now, data.checkMs);
-		if (state.stalledMs < data.stallMs) return;
-		try {
-			writeSync(2, data.line);
-		} catch {}
-		if (data.exitMarkerPath && data.exitMarker) {
+		if (state.stalledMs >= data.stallMs) {
+			const detail = data.detailPrefix + "; " + operationDetail(now);
 			try {
-				writeFileSync(data.exitMarkerPath, data.exitMarker, { mode: 0o600 });
+				writeSync(2, "gateway_exit cause=event_loop_stalled detail=" + detail + "\\n");
 			} catch {}
+			if (data.exitMarkerPath) {
+				try {
+					writeFileSync(
+						data.exitMarkerPath,
+						JSON.stringify({ pid: data.pid, exitCause: "event_loop_stalled", stopReason: detail }),
+						{ mode: 0o600 },
+					);
+				} catch {}
+			}
+			process.kill(data.pid, "SIGKILL");
+			return;
 		}
-		process.kill(data.pid, "SIGKILL");
+		if (data.lagLogMs > 0 && state.stalledMs >= data.lagLogMs && now - lastLagLogAt >= data.lagLogIntervalMs) {
+			try {
+				writeSync(2, "event_loop_lag lag_ms=" + state.stalledMs + " " + operationDetail(now) + "\\n");
+			} catch {}
+			lastLagLogAt = now;
+		}
 	}, data.checkMs);
 };
 `;
@@ -149,19 +178,17 @@ export function installLivenessWatchdog(options: LivenessWatchdogOptions = {}): 
 	worker.unref();
 	const timer = setInterval(() => Atomics.add(beat, 0, 1), beatMs);
 	timer.unref();
-	const detail = `main thread serviced no timer for ${stallMs}ms; SIGKILL for supervisor restart`;
+	const detailPrefix = `main thread serviced no timer for ${stallMs}ms`;
 	worker.postMessage({
 		buffer,
+		activity: mainThreadActivityBuffer(),
 		pid: process.pid,
 		stallMs,
 		checkMs: Math.max(1, Math.min(beatMs, Math.floor(stallMs / 4))),
-		line: renderExitReport("event_loop_stalled", detail),
-		...(options.exitMarkerPath
-			? {
-					exitMarkerPath: options.exitMarkerPath,
-					exitMarker: JSON.stringify({ pid: process.pid, exitCause: "event_loop_stalled", stopReason: detail }),
-				}
-			: {}),
+		lagLogMs: options.lagLogMs ?? EVENT_LOOP_LAG_LOG_MS,
+		lagLogIntervalMs: options.lagLogIntervalMs ?? EVENT_LOOP_LAG_RATE_LIMIT_MS,
+		detailPrefix,
+		...(options.exitMarkerPath ? { exitMarkerPath: options.exitMarkerPath } : {}),
 	});
 	let disposed = false;
 	return () => {

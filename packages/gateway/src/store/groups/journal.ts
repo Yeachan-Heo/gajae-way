@@ -1,4 +1,5 @@
 import type { LaneJobState } from "@gajae-gateway/subsession";
+import { withMainThreadOperation } from "../../main-thread-activity";
 import type { GroupDb, StoreCore } from "../core";
 import type { WriteTx } from "../tx";
 import type { DeliveryDbRow } from "./outbox";
@@ -184,36 +185,38 @@ export class JournalGroup {
 
 	/** Measure work_journal row count and on-disk footprint. Returns 0 for pre-v36 databases without work_journal table. */
 	measure(): { rowCount: number; byteSize: number } {
-		try {
-			const stats = this.#db.prepare("SELECT COUNT(*) as cnt FROM work_journal").get() as { cnt: number };
-			const rowCount = stats.cnt;
-
-			// Measure the on-disk footprint of work_journal (table + its indexes) with the dbstat
-			// virtual table. Only SQLite builds without SQLITE_ENABLE_DBSTAT_VTAB fall back to an
-			// estimate (row_json bytes + ~80 bytes of per-row column overhead).
-			let byteSize: number;
+		return withMainThreadOperation("sqlite.journal_measure", () => {
 			try {
-				const dbstatResult = this.#db
-					.prepare(
-						"SELECT COALESCE(SUM(pgsize), 0) AS size FROM dbstat WHERE name IN (SELECT name FROM sqlite_schema WHERE tbl_name = 'work_journal')",
-					)
-					.get() as { size: number };
-				byteSize = dbstatResult.size;
-			} catch {
-				const sizeStats = this.#db
-					.prepare("SELECT COALESCE(SUM(LENGTH(CAST(row_json AS BLOB))), 0) AS json_size FROM work_journal")
-					.get() as { json_size: number };
-				byteSize = sizeStats.json_size + rowCount * 80;
-			}
+				const stats = this.#db.prepare("SELECT COUNT(*) as cnt FROM work_journal").get() as { cnt: number };
+				const rowCount = stats.cnt;
 
-			return { rowCount, byteSize };
-		} catch (error) {
-			// Pre-v36 databases don't have work_journal table; report 0 for both metrics
-			if ((error as Error).message.includes("no such table")) {
-				return { rowCount: 0, byteSize: 0 };
+				// Measure the on-disk footprint of work_journal (table + its indexes) with the dbstat
+				// virtual table. Only SQLite builds without SQLITE_ENABLE_DBSTAT_VTAB fall back to an
+				// estimate (row_json bytes + ~80 bytes of per-row column overhead).
+				let byteSize: number;
+				try {
+					const dbstatResult = this.#db
+						.prepare(
+							"SELECT COALESCE(SUM(pgsize), 0) AS size FROM dbstat WHERE name IN (SELECT name FROM sqlite_schema WHERE tbl_name = 'work_journal')",
+						)
+						.get() as { size: number };
+					byteSize = dbstatResult.size;
+				} catch {
+					const sizeStats = this.#db
+						.prepare("SELECT COALESCE(SUM(LENGTH(CAST(row_json AS BLOB))), 0) AS json_size FROM work_journal")
+						.get() as { json_size: number };
+					byteSize = sizeStats.json_size + rowCount * 80;
+				}
+
+				return { rowCount, byteSize };
+			} catch (error) {
+				// Pre-v36 databases don't have work_journal table; report 0 for both metrics
+				if ((error as Error).message.includes("no such table")) {
+					return { rowCount: 0, byteSize: 0 };
+				}
+				throw error;
 			}
-			throw error;
-		}
+		});
 	}
 }
 
