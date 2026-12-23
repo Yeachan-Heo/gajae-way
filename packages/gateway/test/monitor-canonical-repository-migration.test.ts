@@ -24,7 +24,7 @@ test("schema 67 databases migrate cleanly to nullable monitor canonical reposito
 		try {
 			legacy.exec(`
 				ALTER TABLE monitors DROP COLUMN canonical_repository;
-				DELETE FROM schema_migrations WHERE version = 68;
+				DELETE FROM schema_migrations WHERE version >= 68;
 			`);
 			expect(legacy.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 67 });
 			expect(
@@ -40,7 +40,7 @@ test("schema 67 databases migrate cleanly to nullable monitor canonical reposito
 		const upgraded = await Store.open(path);
 		try {
 			expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
-			expect(LATEST_SCHEMA_VERSION).toBe(68);
+			expect(LATEST_SCHEMA_VERSION).toBe(69);
 			expect(upgraded.monitors.row(created.monitorId)?.canonical_repository).toBeNull();
 			const upgradedRegistry = new MonitorRegistry(upgraded);
 			expect(upgradedRegistry.get(created.monitorId)?.canonicalRepository).toBeUndefined();

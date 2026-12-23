@@ -175,8 +175,9 @@ test("an edit while idle is sent as the next turn, pointing at the original mess
 	await eventually(() => database!.inbox.pendingCount(ORIGIN_KEY) === 0, "first turn did not complete");
 	edit("e1", "m-1", "what is 2+3");
 	await eventually(() => turns.length === 2, "edit was not sent as the next turn");
-	// The speaker header is prepended like any DM turn; the body is the pointer update.
-	expect(turns[1]).toEndWith(renderMessageEdit("m-1", "what is 2+3"));
+	// The speaker header is prepended like any DM turn; the body is the pointer update,
+	// followed by the routed-language directive injected into chat turns.
+	expect(turns[1]).toContain(`\n${renderMessageEdit("m-1", "what is 2+3")}\n\nCross-room routing language:`);
 	expect(turns[1]).toContain("[MESSAGE POINTER: m-1]");
 	expect(client.response("e1")?.result).toMatchObject({ engaged: true });
 	client.close();

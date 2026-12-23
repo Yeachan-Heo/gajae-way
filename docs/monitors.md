@@ -427,7 +427,8 @@ checkpoints, schema 54 fences older binaries that cannot honor
 operator-retry provenance, schema 65 fences older binaries that predate the
 `/monitor` command cutover and reaction classification, schema 66 adds durable
 event-linked first-attempt bind failure observations, schema 67 repairs
-retry-budget columns, schema 68 adds nullable `monitors.canonical_repository`
+retry-budget columns on base-stamped schema-65 databases, schema 68 records
+human/bot provenance for conversation context rows, schema 69 adds nullable `monitors.canonical_repository`
 for canonical `owner/repo` monitor scope, and rollback requires restoring
 the corresponding pre-upgrade database.
 
