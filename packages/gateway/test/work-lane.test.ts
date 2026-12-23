@@ -15770,10 +15770,14 @@ test("#1027 a failed helper-job query is not an empty list: implicit continuatio
 	expect(held.reason).toContain("could not be read");
 	expect(f.port.sends).toHaveLength(1);
 
-	// An explicit resume is the operator's decision; the unreadable list is not reported as live helpers.
+	// An explicit resume is the operator's decision; the unreadable list is not reported as live helpers,
+	// but the prompt still carries the no-duplicate-work uncertainty warning.
 	const resumed = await f.manager.start({ name: "a", text: "continue the work", resume: true });
 	expect(resumed).toMatchObject({ started: true, sessionId: first.sessionId });
-	expect(f.port.sends.at(-1)?.systemPreamble ?? "").not.toContain("Live helper jobs");
+	const resumedPreamble = f.port.sends.at(-1)?.systemPreamble ?? "";
+	expect(resumedPreamble).not.toContain("Live helper jobs");
+	expect(resumedPreamble).toContain("could not be verified");
+	expect(resumedPreamble).toContain("Do not assume they exited or start duplicate work");
 });
 
 test("#1027 a failed helper-job query does not hold a continuation once the old session is gone", async () => {

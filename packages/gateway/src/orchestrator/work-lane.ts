@@ -186,6 +186,9 @@ const AWAITING_CHECKS_POLL_CONCURRENCY = 16;
  */
 const HELPER_JOBS_LIVE = "helper_jobs_live";
 const HELPER_JOBS_UNKNOWN = "helper_jobs_unknown";
+const HELPER_JOBS_NOTICE_UNFIT = "helper_jobs_notice_unfit";
+const HELPER_NO_DUPLICATE_WARNING =
+	"Do not assume they exited or start duplicate work for them; inspect their status or wait for their results before continuing.";
 /** Rechecks a queue entry held by helper jobs, then leaves it queued for the next trigger. */
 const QUEUE_HELPER_RECHECK_DELAYS_MS = [5_000, 15_000, 30_000, 60_000, 120_000, 300_000] as const;
 /**
@@ -1568,20 +1571,15 @@ export class WorkLaneManager {
 	}
 	/**
 	 * A queue entry parked behind helper jobs has no host event to wake it, so it
-	 * is rechecked a bounded number of times. After that it stays queued with no
-	 * error until an ordinary trigger drains the queue again.
+	 * is rechecked at a bounded rate until the helper hold clears (or the manager
+	 * stops). The delay backs off and then stays at the capped interval.
 	 */
 	#scheduleHelperRecheck(key: string): void {
 		if (this.#stopped) return;
 		const previous = this.#helperRechecks.get(key);
 		if (previous) clearTimeout(previous.timer);
 		const attempts = previous?.attempts ?? 0;
-		const delay = QUEUE_HELPER_RECHECK_DELAYS_MS[attempts];
-		if (delay === undefined) {
-			this.#helperRechecks.delete(key);
-			console.error(`work_queue_helper_recheck_exhausted origin=${key} attempts=${attempts}`);
-			return;
-		}
+		const delay = QUEUE_HELPER_RECHECK_DELAYS_MS[Math.min(attempts, QUEUE_HELPER_RECHECK_DELAYS_MS.length - 1)]!;
 		const timer = setTimeout(() => {
 			if (this.#stopped) {
 				this.#helperRechecks.delete(key);
@@ -1592,7 +1590,10 @@ export class WorkLaneManager {
 			void this.#autoAdvanceQueue(key).catch((error) => console.error("work_queue_advance_failed", error));
 		}, this.#options.helperRecheckMs ?? delay);
 		timer.unref?.();
-		this.#helperRechecks.set(key, { attempts: attempts + 1, timer });
+		this.#helperRechecks.set(key, {
+			attempts: Math.min(attempts + 1, QUEUE_HELPER_RECHECK_DELAYS_MS.length),
+			timer,
+		});
 	}
 	#clearHelperRecheck(key: string): void {
 		const pending = this.#helperRechecks.get(key);
@@ -2064,7 +2065,7 @@ export class WorkLaneManager {
 						jobId,
 						state: job.state,
 						reasonCode: HELPER_JOBS_LIVE,
-						reason: `live helper jobs from an earlier attempt are still running in this session (${runningHelperJobsSummary(helperJobs.jobs)}); review or wait for them, then resume explicitly with resume=true to proceed`,
+						reason: `live helper jobs from an earlier attempt are still running in this session (${runningHelperJobsSummary(helperJobs.jobs)}); review or wait for them, then resume explicitly with resume=true (CLI: --resume) to proceed`,
 					};
 				// An unreadable host is not evidence that its helpers exited. Hold the
 				// implicit continuation unless the old session is proven gone.
@@ -2079,7 +2080,7 @@ export class WorkLaneManager {
 						state: job.state,
 						reasonCode: HELPER_JOBS_UNKNOWN,
 						reason:
-							"helper jobs from an earlier attempt could not be read (runtime.jobs.list failed); the session may still be running them, so wait for the host or resume explicitly with resume=true to proceed",
+							"helper jobs from an earlier attempt could not be read (runtime.jobs.list failed); the session may still be running them, so wait for the host or resume explicitly with resume=true (CLI: --resume) to proceed",
 					};
 			}
 		}
@@ -2246,7 +2247,9 @@ export class WorkLaneManager {
 		const helperNotice =
 			helperJobs.outcome === "known" && helperJobs.jobs.length > 0
 				? runningHelperJobsNotice(helperJobs.jobs)
-				: undefined;
+				: input.resume && job && lastRecordedAttempt && helperJobs.outcome === "unknown"
+					? runningHelperJobsUnknownNotice()
+					: undefined;
 		const runtime: WorkAttemptRuntime = {
 			...makeRuntime(
 				this.#db,
@@ -2264,7 +2267,29 @@ export class WorkLaneManager {
 			authorizationOwner: context.authorizationOwner ?? null,
 			...(successorOf ? { successorOf, successorRequestFingerprint: successorRequestFingerprint(input) } : {}),
 		};
+		if (helperNotice) {
+			const standingDirectives = this.#activeDirectives(runtime);
+			const baseText = standingDirectives.length
+				? `${directiveText(standingDirectives, "standing")}\n\n${input.text}`
+				: input.text;
+			const suffix = prompt.length > input.text.length ? prompt.slice(input.text.length) : "";
+			const fitted = fitRelayPreamble(
+				{ ...(notice?.text ? { notice: notice.text } : {}), helper: helperNotice },
+				`${baseText}${suffix}`,
+			);
+			if (!fitted?.includes(HELPER_NO_DUPLICATE_WARNING))
+				return {
+					started: false,
+					held: true,
+					jobId,
+					state: job?.state ?? "running",
+					reasonCode: HELPER_JOBS_NOTICE_UNFIT,
+					reason:
+						"the live-helper no-duplicate-work warning cannot fit within the relay frame alongside the accepted task text; split or shorten the task instead of starting silently",
+				};
+		}
 		job = appendAttempt(initialJob, { opRef, sessionId: binding.sessionId, startedAt: runtime.startedAt });
+		if (context.checksRetry && job.awaitingChecks) job = recordChecksRetry(job, this.#at());
 		if (job.completionCheck?.pendingResteer)
 			job = {
 				...job,
@@ -4626,11 +4651,16 @@ export class WorkLaneManager {
 				);
 				return;
 			}
-			const spent = this.#spendChecksRetry(name, cycle) ?? retries;
+			// The retry counter was committed atomically with opening the attempt.
+			const spent = this.#job(name)?.awaitingChecks?.retries ?? retries;
 			console.error(`awaiting_checks_resteered jobId=${job.jobId} pr=${cycle.prNumber} retry=${spent}`);
 		} catch (error) {
-			// A failed start still spends its retry, so a lane that cannot be re-steered reaches its bound.
-			this.#spendChecksRetry(name, cycle);
+			// A failed start that never opened an attempt still spends its retry, so a lane
+			// that cannot be re-steered reaches its bound. An opened attempt was already
+			// counted atomically and must not be charged twice.
+			const current = this.#job(name);
+			const opened = (current?.attempts.length ?? 0) > job.attempts.length;
+			if (!opened) this.#spendChecksRetry(name, cycle);
 			console.error(`awaiting_checks_resteer_failed jobId=${job.jobId} reason=${failureReason(error)}`);
 		}
 	}
@@ -6489,8 +6519,15 @@ function isHelperJobsHold(result: WorkStartResult): boolean {
 
 function runningHelperJobsNotice(jobs: readonly RunningHostJob[]): string {
 	return [
+		HELPER_NO_DUPLICATE_WARNING,
 		`Live helper jobs from earlier attempts are still running in this session (${jobs.length}): ${runningHelperJobsSummary(jobs)}.`,
-		"Do not assume they exited or start duplicate work for them; inspect their status or wait for their results before continuing.",
+	].join("\n");
+}
+
+function runningHelperJobsUnknownNotice(): string {
+	return [
+		HELPER_NO_DUPLICATE_WARNING,
+		"Prior helper jobs from an earlier attempt could not be verified (runtime.jobs.list failed) and may still be running in this session.",
 	].join("\n");
 }
 
