@@ -1033,6 +1033,12 @@ export class MonitorPropagator {
 			// Startup catch-up is already admitted but still inside its burst window.
 			// Leave these events to their timer instead of replaying them as singletons.
 			for (const batch of this.#batches.values()) for (const id of batch.eventIds) resumedAuthoringEvents.add(id);
+			// Terminal legacy rows are skipped by eventsOpen(); classify any retained protocol
+			// failure history before an operator retry can reopen them.
+			for (const terminal of this.#database.monitors.terminalProtocolFailureEvents()) {
+				if (this.#closing) break;
+				await this.#settleLegacyProtocolFailure(terminal);
+			}
 			for (const candidate of this.#database.monitors.eventsOpen()) {
 				if (resumedAuthoringEvents.has(candidate.event_id)) continue;
 				const loaded = this.#database.monitors.eventGet(candidate.event_id);
@@ -1580,24 +1586,27 @@ export class MonitorPropagator {
 	 * Settle a protocol-invalid event whose authoring pointer was already retired
 	 * before committed evidence was classified (a base-version row after upgrade,
 	 * or an intermediate head that retired the pointer at the fence). A recorded
-	 * protocol failure is terminal even when the events axis is clean, because an
-	 * unmatched id is NEVER proof that no effect landed on another axis; both
-	 * non-committed outcomes hold the row until an operator resolves it. A
-	 * pointerless `dispatched` row without a match has no protocol evidence and is
-	 * left to the ordinary crash-recovery path. Returns true when settled here.
+	 * protocol failure (including retained history masked by a later failure) is
+	 * terminal even when the events axis is clean, because an unmatched id is NEVER
+	 * proof that no effect landed on another axis; both non-committed outcomes hold
+	 * the row until an operator resolves it. A pointerless legacy `dispatched` row
+	 * without an event file is held the same way: the base retired the pointer before
+	 * recording a protocol failure, so absence cannot prove replay is safe.
+	 * Returns true when settled here.
 	 */
 	async #settleLegacyProtocolFailure(row: MonitorEventDbRow): Promise<boolean> {
 		if (this.#database.monitors.eventSettlement(row.event_id) !== undefined) return false;
 		if (this.#database.core.metaGet(authoringTurnKey(row.event_id)) !== undefined) return false;
 		const failure = this.#database.monitors.failure(row.event_id);
-		const recordedProtocolFailure = row.stage === "failed" && failure?.code === "authoring_response_invalid";
-		if (!recordedProtocolFailure && row.stage !== "dispatched") return false;
+		const protocolFailureReason = this.#database.monitors.protocolFailureReason(row.event_id);
+		const recordedProtocolFailure =
+			protocolFailureReason !== undefined ||
+			((row.stage === "failed" || row.stage === "failed_no_retry") && failure?.code === "authoring_response_invalid");
+		const legacyDispatched = row.stage === "dispatched";
+		if (!recordedProtocolFailure && !legacyDispatched) return false;
+		if (!["failed", "failed_no_retry", "dispatched"].includes(row.stage)) return false;
 		const scan = await findCommittedMonitorEventFiles(this.#repo, [row.event_id]);
 		const eventFile = scan.matches.get(row.event_id);
-		// A pointerless dispatched row with no matching event file has no protocol
-		// evidence at all: it is an ordinary crash-stranded row, not a classified
-		// protocol failure, so its existing recovery path is unchanged.
-		if (!eventFile && !recordedProtocolFailure) return false;
 		const settlement: MonitorEventSettlement = {
 			outcome: eventFile
 				? "committed_envelope_unreadable"
@@ -1607,7 +1616,7 @@ export class MonitorPropagator {
 			committed: eventFile !== undefined,
 			idempotencyKey: `monitor-event:${row.event_id}`,
 			...(eventFile ? { eventFile } : {}),
-			protocolReason: failure?.protocol_reason ?? "protocol_off_contract",
+			protocolReason: protocolFailureReason ?? failure?.protocol_reason ?? "protocol_off_contract",
 			detectedAt: new Date(this.#now()).toISOString(),
 		};
 		const code: DispatchFailureCode = eventFile
@@ -1615,28 +1624,26 @@ export class MonitorPropagator {
 			: scan.complete
 				? "authoring_response_invalid_side_effects_unverified"
 				: "authoring_response_invalid_scan_incomplete";
+		const detail = eventFile
+			? `dispatch failed (${code}): committed_side_effects eventFile=${eventFile} idempotencyKey=${settlement.idempotencyKey}`
+			: `dispatch failed (${code}): ${settlement.outcome} idempotencyKey=${settlement.idempotencyKey}`;
 		const settled = this.#database.transaction((tx) => {
 			const current = this.#database.monitors.eventGet(row.event_id);
 			if (
 				!current ||
-				(current.stage !== "dispatched" && current.stage !== "failed") ||
+				!["dispatched", "failed", "failed_no_retry"].includes(current.stage) ||
 				this.#database.monitors.eventSettlement(row.event_id) !== undefined ||
 				this.#database.core.metaGet(authoringTurnKey(row.event_id)) !== undefined ||
 				this.#database.monitors.authoredOutput(row.event_id) !== undefined ||
 				this.#database.monitors.eventLiveLeaseOwner(row.event_id, this.#now())
 			)
 				return undefined;
-			if (
-				!this.#database.monitors.eventTerminalFail(
-					tx,
-					row.event_id,
-					code,
-					eventFile
-						? `dispatch failed (${code}): committed_side_effects eventFile=${eventFile} idempotencyKey=${settlement.idempotencyKey}`
-						: `dispatch failed (${code}): ${settlement.outcome} idempotencyKey=${settlement.idempotencyKey}`,
-				)
-			)
-				return undefined;
+			if (current.stage === "failed_no_retry") {
+				this.#database.monitors.failureRecord(tx, row.event_id, code, detail);
+				this.#database.monitors.eventSettlementSet(row.event_id, settlement);
+				return current;
+			}
+			if (!this.#database.monitors.eventTerminalFail(tx, row.event_id, code, detail)) return undefined;
 			this.#database.monitors.eventSettlementSet(row.event_id, settlement);
 			return current;
 		});

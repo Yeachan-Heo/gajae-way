@@ -1366,6 +1366,11 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		if (this.authoredOutput(eventId) !== undefined) return { retried: false, reason: "already_authored" };
 		const settlement = this.eventSettlement(eventId);
 		if (settlement?.committed === true) return { retried: false, reason: "side_effects_committed" };
+		// A legacy row with retained protocol-failure history cannot be reset until
+		// classification persists a settlement; later bind failures may be the latest
+		// failure row without erasing the earlier protocol-invalid authoring response.
+		if (settlement === undefined && this.protocolFailureReason(eventId) !== undefined)
+			return { retried: false, reason: "protocol_failure_unsettled" };
 		// The events axis is one tool surface; a clean or incomplete scan is not
 		// proof that the turn wrote nothing elsewhere. Only an operator resolution
 		// records the evidence required to replay this event.
@@ -1804,6 +1809,30 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		return this.#db
 			.prepare(
 				`SELECT * FROM monitor_events WHERE ${OPEN_MONITOR_EVENT} AND ${REPLAYABLE_MONITOR} ORDER BY fired_at, rowid`,
+			)
+			.all() as MonitorEventDbRow[];
+	}
+
+	/** Latest retained protocol-failure reason, including rows whose recovery metadata is incomplete. */
+	protocolFailureReason(eventId: string): string | undefined {
+		const row = this.#db
+			.prepare(
+				"SELECT protocol_reason FROM monitor_failures WHERE event_id = ? AND protocol_reason IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+			)
+			.get(eventId) as { protocol_reason?: string | null } | null;
+		return typeof row?.protocol_reason === "string" ? row.protocol_reason : undefined;
+	}
+
+	/** Terminal rows that still carry retained protocol-failure history needing legacy classification. */
+	terminalProtocolFailureEvents(): MonitorEventDbRow[] {
+		return this.#db
+			.prepare(
+				`SELECT * FROM monitor_events WHERE stage = 'failed_no_retry' AND ${REPLAYABLE_MONITOR}
+				AND EXISTS (
+					SELECT 1 FROM monitor_failures f
+					WHERE f.event_id = monitor_events.event_id AND f.protocol_reason IS NOT NULL
+				)
+				ORDER BY fired_at, rowid`,
 			)
 			.all() as MonitorEventDbRow[];
 	}

@@ -3105,8 +3105,11 @@ async function handleRequest(
 			return;
 		}
 		case "monitor.resolve": {
-			if (connection.adapterDeclared)
-				throw new ProtocolError("unauthorized", "monitor.resolve is not available to adapter connections");
+			if (connection.adapterDeclared || connection.sessionPrincipal !== undefined)
+				throw new ProtocolError(
+					"unauthorized",
+					"monitor.resolve requires operator authority and is not available to adapter or hosted persona session connections",
+				);
 			const params = request.params as { eventId?: unknown; evidence?: unknown } | undefined;
 			const eventId = params?.eventId;
 			if (typeof eventId !== "string" || eventId.trim().length === 0)
