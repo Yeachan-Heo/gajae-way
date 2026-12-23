@@ -11,6 +11,7 @@ import {
 import type { GroupDb, StoreCore } from "../core";
 import type { WriteTx } from "../tx";
 import { editedOriginalId } from "./inbox";
+import type { OutboxGroup } from "./outbox";
 import { resolveLaneReportOrigin } from "./work";
 
 export const ANSWER_CHECK_MS = 15 * 60_000;
@@ -57,8 +58,10 @@ function answerDeliveryOrigin(origin: OriginRef, replyToMessageId?: unknown): Or
 /** Request obligations are independent of attempts, parent inbox consumption, and human acknowledgement. */
 export class AnswersGroup {
 	readonly #db: GroupDb;
-	constructor(core: StoreCore) {
+	readonly #outbox: OutboxGroup | undefined;
+	constructor(core: StoreCore, outbox?: OutboxGroup) {
 		this.#db = core.groupDb("answers");
+		this.#outbox = outbox;
 	}
 
 	get(requestId: string): RequesterAnswer | undefined {
@@ -245,20 +248,51 @@ export class AnswersGroup {
 			if (!row || this.quarantined(id) || row.originKey !== owner || row.answerOriginKey !== answerOriginKey)
 				throw new ProtocolError("unauthorized", "answer and requests must belong to the caller conversation");
 			if (row.deliveryId && row.deliveryId !== deliveryId) {
-				const expired = this.#db
-					.prepare("SELECT 1 FROM deliveries WHERE delivery_id = ? AND state = 'expired'")
-					.get(row.deliveryId);
-				if (expired) throw expiredAnswerError(row.deliveryId);
-				throw new ProtocolError(
-					"invalid_params",
-					"request already has a correlated delivery; reconcile it rather than resend",
-				);
+				const previous = this.#db
+					.prepare("SELECT state, attempts, handed_off FROM deliveries WHERE delivery_id = ?")
+					.get(row.deliveryId) as { state: string; attempts: number; handed_off: number } | null;
+				// markInflight is the handoff fence: a pending row with zero attempts and no
+				// handoff proves no adapter could have posted it. An expired row is terminal and
+				// never replayed automatically; a separately confirmed same-route delivery is
+				// positive evidence that the request was answered, so it can settle the open
+				// obligation while preserving the expired row as evidence. Inflight or ambiguous
+				// rows that have not expired remain blocked.
+				const supersedable =
+					delivery.state === "confirmed" &&
+					previous !== null &&
+					(previous.state === "expired" ||
+						(previous.state === "pending" && previous.attempts === 0 && previous.handed_off === 0));
+				if (!supersedable) {
+					if (previous?.state === "expired") throw expiredAnswerError(row.deliveryId);
+					throw new ProtocolError(
+						"invalid_params",
+						"request already has a correlated delivery; reconcile it rather than resend",
+					);
+				}
+				return { row, supersedes: row.deliveryId };
 			}
-			return row;
+			return { row, supersedes: undefined };
 		});
 		if (delivery.state === "expired") throw expiredAnswerError(deliveryId);
-		for (const row of rows) {
-			const confirmed = delivery.state === "confirmed";
+		const confirmed = delivery.state === "confirmed";
+		const superseded = new Set(rows.flatMap((entry) => (entry.supersedes === undefined ? [] : [entry.supersedes])));
+		const updates = new Map(rows.map(({ row }) => [row.requestId, row]));
+		// One resolution can link a shared delivery to several requests. Re-home every still-open
+		// request before expiring it; expiring with a remaining open link would either strand that
+		// request or leave the superseded payload dispatchable alongside the replacement.
+		for (const oldDeliveryId of superseded) {
+			const remaining = this.#db
+				.prepare("SELECT request_id FROM requester_answers WHERE delivery_id = ? AND state = 'open'")
+				.all(oldDeliveryId) as Array<{ request_id: string }>;
+			for (const { request_id } of remaining) {
+				if (updates.has(request_id)) continue;
+				const row = this.get(request_id);
+				if (!row || this.quarantined(request_id) || row.originKey !== owner || row.answerOriginKey !== answerOriginKey)
+					throw new ProtocolError("unauthorized", "answer and requests must belong to the caller conversation");
+				updates.set(request_id, row);
+			}
+		}
+		for (const row of updates.values()) {
 			this.put(tx, {
 				...row,
 				deliveryId,
@@ -269,6 +303,7 @@ export class AnswersGroup {
 				nextAction: confirmed ? "none" : "reconcile_delivery",
 			});
 		}
+		for (const oldDeliveryId of superseded) this.#outbox?.expireSuperseded(tx, oldDeliveryId);
 	}
 
 	/** Receipt reconciliation never sends or requeues a delivery. Closure is persisted before retention can remove proof. */
