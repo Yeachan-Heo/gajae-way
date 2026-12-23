@@ -251,17 +251,17 @@ export class AnswersGroup {
 				const previous = this.#db
 					.prepare("SELECT state, attempts, handed_off FROM deliveries WHERE delivery_id = ?")
 					.get(row.deliveryId) as { state: string; attempts: number; handed_off: number } | null;
-				// A delivery is safely supersedable only while it was never handed to an adapter:
-				// markInflight is the handoff fence. A pending or safely-expired row with zero
-				// attempts and no handoff proves no adapter could have posted it. An inflight,
-				// handed-off, or expired-after-handoff correlation may already be visible in the
-				// channel, so a confirmed replacement cannot discard that evidence.
+				// markInflight is the handoff fence: a pending row with zero attempts and no
+				// handoff proves no adapter could have posted it. An expired row is terminal and
+				// never replayed automatically; a separately confirmed same-route delivery is
+				// positive evidence that the request was answered, so it can settle the open
+				// obligation while preserving the expired row as evidence. Inflight or ambiguous
+				// rows that have not expired remain blocked.
 				const supersedable =
 					delivery.state === "confirmed" &&
 					previous !== null &&
-					previous.attempts === 0 &&
-					previous.handed_off === 0 &&
-					(previous.state === "pending" || previous.state === "expired");
+					(previous.state === "expired" ||
+						(previous.state === "pending" && previous.attempts === 0 && previous.handed_off === 0));
 				if (!supersedable) {
 					if (previous?.state === "expired") throw expiredAnswerError(row.deliveryId);
 					throw new ProtocolError(

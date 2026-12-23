@@ -473,20 +473,45 @@ test("an inflight requester answer with zero attempts stays ambiguous and is not
 	expect(f.db.outbox.get(inflightId)?.state).toBe("inflight");
 });
 
-test("an ack-timeout-expired requester answer stays ambiguous and is not superseded", async () => {
+test("a confirmed same-route delivery resolves an ack-timeout-expired requester answer without replay", async () => {
 	const f = await fixture();
 	await f.start();
 	f.answers({ action: "resolve", requestIds: ["request-1"], text: "Answer handed off" });
 	const id = required(f.sent[0].deliveryId);
 	f.db.transaction((tx) => f.db.outbox.markInflight(tx, id));
 	f.db.transaction((tx) => f.db.outbox.expireStale(tx, 1000, Date.now() + ACK_TIMEOUT_MS + 1_000));
-	expect(f.db.outbox.get(id)?.state).toBe("expired");
-	f.delivery("gw-t-confirmed");
-	f.db.transaction((tx) => f.db.outbox.confirm(tx, "gw-t-confirmed"));
-	expect(() => f.answers({ action: "resolve", requestIds: ["request-1"], deliveryId: "gw-t-confirmed" })).toThrow(
+	expect(f.db.outbox.get(id)).toMatchObject({ state: "expired", attempts: 0 });
+	expect(required(f.db.outbox.rows().find((row) => row.delivery_id === id)).handed_off).toBe(1);
+	expect(f.db.transaction((tx) => f.db.outbox.confirm(tx, id))).toBe("already_terminal");
+
+	// Automatic retries remain blocked while the expired correlation is ambiguous.
+	expect(() => f.answers({ action: "resolve", requestIds: ["request-1"], text: "Retry answer" })).toThrow(
 		`gajaeway ops redeliver ${id}`,
 	);
 	expect(f.db.answers.get("request-1")).toMatchObject({ state: "open", deliveryId: id });
+	f.delivery("gw-t-unconfirmed");
+	expect(() => f.answers({ action: "resolve", requestIds: ["request-1"], deliveryId: "gw-t-unconfirmed" })).toThrow(
+		`gajaeway ops redeliver ${id}`,
+	);
+
+	// A separately confirmed same-route answer settles the obligation.
+	f.delivery("gw-t-confirmed");
+	f.db.transaction((tx) => f.db.outbox.confirm(tx, "gw-t-confirmed"));
+	const resolved = f.answers({ action: "resolve", requestIds: ["request-1"], deliveryId: "gw-t-confirmed" });
+	expect(resolved.answers[0]).toMatchObject({ state: "delivered", deliveryId: "gw-t-confirmed" });
+	expect(f.db.answers.get("request-1")).toMatchObject({ state: "delivered", deliveryId: "gw-t-confirmed" });
+
+	// The expired row stays terminal evidence and is never replayed automatically.
+	expect(f.db.outbox.get(id)).toMatchObject({ state: "expired", attempts: 0 });
+	expect(
+		f.db.outbox.listUndelivered(86400_000, Date.now() + 3600_000, true).map((row) => row.deliveryId),
+	).not.toContain(id);
+	expect(f.sent).toHaveLength(1);
+	f.advance();
+	await f.restart();
+	expect(f.db.outbox.get(id)?.state).toBe("expired");
+	expect(f.sent).toHaveLength(1);
+	expect(f.db.answers.get("request-1")).toMatchObject({ state: "delivered", deliveryId: "gw-t-confirmed" });
 });
 
 test("a linked inflight requester answer expires after a full ack window from handoff, not creation", async () => {
