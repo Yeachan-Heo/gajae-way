@@ -4,6 +4,7 @@
 
 ### Fixes
 - **gateway**: Permit only the verified canonical GJC 0.23.1+ `retire_oauth_rejected_refresh_attempt_on_complete` trigger when provisioning the broker agent store, and fail closed for unknown or altered definitions (#728)
+- **gateway**: Rebind conversation sessions after trusted runtime-owned rebindable terminal failures such as `managed_append_identity_mismatch`, without replaying the failed turn or rerouting queued messages (#1026)
 
 ## [0.5.6] - 2026-12-20
 
