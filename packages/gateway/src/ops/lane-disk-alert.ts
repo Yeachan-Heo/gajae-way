@@ -53,12 +53,14 @@ export function reconcileLaneDiskAlert(options: {
 	}
 	// An already-delivered incident stays silent until a healthy observation re-arms it.
 	if (incident?.alertedAt !== undefined) return undefined;
-	const detail = `path=${disk.path} free_bytes=${disk.filesystemFreeBytes ?? "unknown"} filesystem_bytes=${disk.filesystemTotalBytes ?? "unknown"} lane_bytes=${disk.totalBytes ?? "unknown"} reclaimable_bytes=${disk.reclaimableBytes ?? "unknown"}`;
-	if (incident === undefined) options.log?.(`lane_disk_low ${detail}`);
+	const metrics = `free_bytes=${disk.filesystemFreeBytes ?? "unknown"} filesystem_bytes=${disk.filesystemTotalBytes ?? "unknown"} lane_bytes=${disk.totalBytes ?? "unknown"} reclaimable_bytes=${disk.reclaimableBytes ?? "unknown"}`;
+	if (incident === undefined) options.log?.(`lane_disk_low path=${disk.path} ${metrics}`);
 	const at = (options.now ?? (() => new Date()))().toISOString();
 	const deliveryId = incident?.deliveryId ?? `lane-disk-low:${randomUUID()}`;
 	const detectedAt = incident?.detectedAt ?? at;
-	const text = `[operator alert] low or unavailable free disk for work lanes: ${detail}`;
+	// Chat alerts can reach a broader channel than the local operator log, so do
+	// not expose the absolute lane path there; keep it in local diagnostics.
+	const text = `[operator alert] low or unavailable free disk for work lanes: ${metrics}`;
 	const candidate = owner ? buildDeliveryPayload(deliveryId, owner, text, deliveryId) : undefined;
 	let payload: ChatMessagePayload | undefined;
 	database.transaction((tx) => {

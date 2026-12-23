@@ -37,7 +37,10 @@ test("a low-disk incident alerts once across restarts and re-arms after a health
 		});
 		expect(first).toBeDefined();
 		expect(first?.deliveryId).toBeString();
-		expect(database.outbox.get(first?.deliveryId ?? "")).toBeDefined();
+		const stored = database.outbox.get(first?.deliveryId ?? "");
+		expect(stored).toBeDefined();
+		expect(JSON.stringify(JSON.parse(stored!.payloadJson))).not.toContain("/tmp/lanes");
+		expect(JSON.stringify(JSON.parse(stored!.payloadJson))).toContain("free_bytes=1");
 		expect(logs).toEqual([expect.stringContaining("lane_disk_low path=/tmp/lanes")]);
 		expect(
 			reconcileLaneDiskAlert({

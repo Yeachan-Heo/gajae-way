@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { access, lstat, mkdir, readdir, readFile, rmdir, writeFile } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -173,6 +173,27 @@ function validCgroupPathWithin(base: string, target: string): boolean {
 
 function sessionCgroupName(identity: string): string {
 	return `${SESSION_CGROUP_PREFIX}${createHash("sha256").update(identity, "utf8").digest("hex")}`;
+}
+
+/**
+ * Verifies the discovered delegated directory can actually create and use a
+ * session cgroup boundary, not merely that it exists. A directory without
+ * writable cgroup interfaces (for example an unwritable cgroup.kill) cannot
+ * provide containment or termination proof and is reported unavailable.
+ */
+async function cgroupDelegationUsable(basePath: string): Promise<boolean> {
+	const probe = join(basePath, `gajaeway-probe-${process.pid}-${randomUUID()}`);
+	try {
+		await mkdir(probe, { mode: 0o700 });
+		await access(join(probe, CGROUP_PROCS), constants.R_OK | constants.W_OK);
+		await readFile(join(probe, CGROUP_EVENTS), "utf8");
+		await writeFile(join(probe, CGROUP_KILL), "1\n", "utf8");
+		return true;
+	} catch {
+		return false;
+	} finally {
+		await rmdir(probe).catch(() => undefined);
+	}
 }
 
 type ProcStat = { readonly pid: number; readonly ppid: number; readonly state: string };
@@ -401,13 +422,15 @@ export class SessionCgroupManager {
 		const resolvedMount = resolve(mountPoint);
 		const basePath = resolve(resolvedMount, `.${relativePath.startsWith("/") ? relativePath : `/${relativePath}`}`);
 		if (!validCgroupPathWithin(resolvedMount, basePath) && basePath !== resolvedMount) return undefined;
-		// The delegated directory must itself be a real cgroup v2 directory.
+		// The delegated directory must itself be a real cgroup v2 directory and
+		// support the session boundary operations the manager later relies on.
 		try {
 			const stat = await lstat(basePath);
 			if (!stat.isDirectory() || stat.isSymbolicLink()) return undefined;
 		} catch {
 			return undefined;
 		}
+		if (!(await cgroupDelegationUsable(basePath))) return undefined;
 		return new SessionCgroupManager(resolvedMount, basePath, procRoot, options);
 	}
 

@@ -1919,6 +1919,27 @@ export class WorkLaneManager {
 		const candidateWorktreePath =
 			job?.lane.worktreePath ?? (input.repo !== undefined ? managedLaneWorktreePath(laneRoot, input.name) : input.cwd);
 		if (candidateWorktreePath === undefined) throw new Error("work lane path was not resolved");
+		// A crash between persisting the reclaim intent and the deletion marker can
+		// leave the checkout renamed to quarantine with no marker yet. Refuse to
+		// resume that lane before binding: the missing path must be finalized by
+		// reclamation, not consumed by a new start that could invalidate its intent.
+		const pendingReclaimIntent =
+			job !== undefined &&
+			job.reclaimIntentAt !== undefined &&
+			job.reclaimHeadSha !== undefined &&
+			job.reclaimIntentState === job.state &&
+			job.reclaimIntentUpdatedAt === job.updatedAt;
+		if (pendingReclaimIntent && job !== undefined && !existsSync(candidateWorktreePath)) {
+			throw new ProtocolError(
+				"invalid_params",
+				"work lane worktree reclamation is in progress; reclamation must settle before the lane can resume",
+				{
+					reasonCode: "lane_reclaim_incomplete",
+					name: input.name,
+					reclaimIntentAt: job.reclaimIntentAt,
+				},
+			);
+		}
 		const gate = this.#options.completionCheck;
 		if (
 			mode === "start" &&

@@ -669,6 +669,23 @@ test("containment capability names an unavailable Linux cgroup delegation", () =
 	});
 });
 
+test("containment discovery rejects a delegated directory that cannot support session cgroups", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-session-discover-"));
+	const delegation = join(directory, "delegated");
+	await mkdir(delegation);
+	try {
+		expect(
+			await SessionCgroupManager.discover({
+				mountPoint: directory,
+				relativePath: "/delegated",
+				procRoot: join(directory, "proc"),
+			}),
+		).toBeUndefined();
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 test("BrokerSessionPort reports unavailable containment and refuses proof on macOS", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-session-darwin-"));
 	const home = join(directory, "home");
