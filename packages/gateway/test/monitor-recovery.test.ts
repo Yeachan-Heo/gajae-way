@@ -489,17 +489,27 @@ describe("monitor crash-boundary state machine", () => {
 		expect(turns).toBe(1);
 	});
 
-	test("dispatched-stranded rows are reclaimed by reconcile", async () => {
+	test("dispatched-stranded rows without a retained authoring pointer are held for operator resolution", async () => {
 		const {
 			propagator,
 			monitor,
 			database: db,
+			sessionPort,
 		} = await harness(async (_id, text) =>
 			JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "recovered" }))),
 		);
 		const stranded = seedEvent(db, monitor.monitorId, "dispatched", crypto.randomUUID());
 		await propagator.reconcile();
-		expect(stage(db, stranded)).toBe("authored_no_delivery");
+		expect(stage(db, stranded)).toBe("failed_no_retry");
+		expect(db.monitors.eventSettlement(stranded)).toMatchObject({
+			outcome: "side_effects_unverified",
+			committed: false,
+			protocolReason: "protocol_off_contract",
+		});
+		expect(sessionPort.sendAttempts).toHaveLength(0);
+		await propagator.reconcile();
+		expect(stage(db, stranded)).toBe("failed_no_retry");
+		expect(sessionPort.sendAttempts).toHaveLength(0);
 	});
 
 	test("legacy origin-invalid event types terminalize without invoking the session port", async () => {
@@ -3612,7 +3622,7 @@ describe("#702: an exhausted event held on an unresolvable authoring turn", () =
 		expect(sessionPort.sendAttempts).toHaveLength(0);
 	});
 
-	test("pre-v12 pointerless manual event stays blocking after its matching scheduled event is pruned", async () => {
+	test("pre-v12 pointerless manual event holds ambiguous replay after its matching scheduled event is pruned", async () => {
 		home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-910-cross-version-"));
 		database = await Store.open(join(home, "gateway.db"));
 		const db = database;
@@ -3676,26 +3686,15 @@ describe("#702: an exhausted event held on an unresolvable authoring turn", () =
 		});
 		propagators.push(propagator);
 		await propagator.reconcile();
-		expect(stage(db, manualEventId)).toBe("failed");
-		const pointerRaw = db.core.metaGet(`monitor_authoring_turn:${manualEventId}`);
-		expect(pointerRaw).toBeDefined();
-		const pointer = pointerRaw === undefined ? undefined : (JSON.parse(pointerRaw) as { manualCron?: boolean });
-		expect(pointer?.manualCron).toBe(true);
-		const sendsBefore = sessionPort.sendAttempts.length;
-		sessionPort.status = async (input) => ({
-			operationRef: input.opRef,
-			status: { status: "unknown" },
-			summaryCompleted: false,
+		expect(stage(db, manualEventId)).toBe("failed_no_retry");
+		expect(db.monitors.eventSettlement(manualEventId)).toMatchObject({
+			outcome: "side_effects_unverified",
+			committed: false,
+			protocolReason: "protocol_off_contract",
 		});
+		const sendsBefore = sessionPort.sendAttempts.length;
 		await propagator.reconcile();
-		expect(stage(db, manualEventId)).toBe("failed");
-		expect(db.monitors.eventGet(manualEventId)?.dispatch_attempts).toBe(2);
-		expect(db.core.metaGet(`monitor_authoring_turn:${manualEventId}`)).toBe(pointerRaw);
-		expect(db.monitors.failure(manualEventId)?.code).not.toBe("authoring_turn_unresolved");
-		expect(sessionPort.sendAttempts).toHaveLength(sendsBefore);
-		const blocked = propagator.submit(monitorId, "other.tick", { probe: true });
-		expect(db.monitors.eventGet(blocked)?.stage).toBe("skipped");
-		expect(db.monitors.eventGet(blocked)?.skipped_by).toBe(manualEventId);
+		expect(stage(db, manualEventId)).toBe("failed_no_retry");
 		expect(sessionPort.sendAttempts).toHaveLength(sendsBefore);
 	});
 
