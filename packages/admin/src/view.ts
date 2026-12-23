@@ -305,8 +305,22 @@ function lastOutcome(events: readonly MonitorEventRecord[] | null): { label: str
 			return { label: "◐ authored, delivery pending", tone: "warn", at: latest.firedAt };
 		case "authored_no_delivery":
 			return { label: "○ authored, nothing to deliver", tone: "muted", at: latest.firedAt };
-		case "failed_no_retry":
+		case "failed_no_retry": {
+			if (latest.settlement && latest.settlement.resolution === undefined)
+				return {
+					label:
+						latest.settlement.outcome === "committed_envelope_unreadable"
+							? "✕ held: committed side effects unreadable, operator resolution required"
+							: latest.settlement.outcome === "side_effect_scan_incomplete"
+								? "✕ held: side-effect scan incomplete, operator resolution required"
+								: "✕ held: side effects unverified, operator resolution required",
+					tone: "danger",
+					at: latest.firedAt,
+				};
+			if (latest.settlement)
+				return { label: "✕ failed, side effects resolved — retry required", tone: "warn", at: latest.firedAt };
 			return { label: "✕ failed, retries exhausted", tone: "danger", at: latest.firedAt };
+		}
 		case "failed":
 			return { label: "✕ failed", tone: "danger", at: latest.firedAt };
 		case "skipped":

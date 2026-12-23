@@ -433,11 +433,28 @@ interface ParsedMonitorTestArgs {
 const MONITOR_TEST_USAGE = "usage: gajaeway monitors test <id> [--type T] [--payload J] [--wait[=SECONDS]]";
 const MONITOR_WAIT_ERROR = `${MONITOR_TEST_USAGE}\n--wait expects a finite non-negative integer up to 86400`;
 const MONITOR_OPERATOR_USAGE = "usage: gajaeway monitors settle <eventId>|retry <eventId>";
+const MONITOR_RESOLVE_USAGE = "usage: gajaeway monitors resolve <eventId> --evidence <text>";
 
 function parseMonitorEventOperatorArgs(args: readonly string[]): string {
 	const eventId = args[0];
 	if (args.length !== 1 || !eventId?.trim() || eventId.startsWith("--")) throw new Error(MONITOR_OPERATOR_USAGE);
 	return eventId;
+}
+
+function parseMonitorResolveArgs(args: readonly string[]): { eventId: string; evidence: string } {
+	const eventId = args[0];
+	if (!eventId?.trim() || eventId.startsWith("--")) throw new Error(MONITOR_RESOLVE_USAGE);
+	let evidence: string | undefined;
+	for (let i = 1; i < args.length; i++) {
+		const flag = args[i];
+		if (flag !== "--evidence" || evidence !== undefined) throw new Error(MONITOR_RESOLVE_USAGE);
+		const value = args[++i];
+		if (value === undefined || !value.trim() || value.startsWith("--"))
+			throw new Error(`${MONITOR_RESOLVE_USAGE}\n--evidence requires the operator's verification text`);
+		evidence = value;
+	}
+	if (evidence === undefined) throw new Error(MONITOR_RESOLVE_USAGE);
+	return { eventId, evidence };
 }
 
 function parseMonitorTestArgs(args: readonly string[]): ParsedMonitorTestArgs {
@@ -1459,6 +1476,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 				const monitorTest = command === "test" ? parseMonitorTestArgs(args) : undefined;
 				const operatorEventId =
 					command === "settle" || command === "retry" ? parseMonitorEventOperatorArgs(args) : undefined;
+				const resolution = command === "resolve" ? parseMonitorResolveArgs(args) : undefined;
 				const client = await connectGatewaySocket(parsed.socket);
 				try {
 					if (command === "add" && args[0] === "--json" && args[1]) {
@@ -1551,9 +1569,20 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 						});
 						console.log(JSON.stringify(result));
 						if (!result.done) process.exitCode = 1;
+					} else if (command === "resolve" && resolution !== undefined) {
+						if (!client.negotiatedCapabilities.includes("monitor.settlement"))
+							throw new Error(
+								"gateway does not support monitor side-effect resolution (missing capability monitor.settlement); restart it on a newer build first",
+							);
+						const result = await client.request<MonitorEventOperatorResult>("monitor.resolve", {
+							...resolution,
+							operatorToken: process.env.GAJAEWAY_PROGRESS_TOKEN ?? "",
+						});
+						console.log(JSON.stringify(result));
+						if (!result.done) process.exitCode = 1;
 					} else
 						throw new Error(
-							`usage: gajaeway monitors add --json '<MonitorSpec json>'|update <id> (--json '<partial MonitorSpec JSON>'|--schedule '<cron>' [--enabled true|false]|--enabled true|false [--schedule '<cron>'])|list [--json] [--fields ${columnNames(MONITOR_COLUMNS).join(",")}] [--limit N] [--offset N]|inspect <id>|remove <id>|settle <eventId>|retry <eventId>|test <id> [--type T] [--payload J] [--wait[=SECONDS]]`,
+							`usage: gajaeway monitors add --json '<MonitorSpec json>'|update <id> (--json '<partial MonitorSpec JSON>'|--schedule '<cron>' [--enabled true|false]|--enabled true|false [--schedule '<cron>'])|list [--json] [--fields ${columnNames(MONITOR_COLUMNS).join(",")}] [--limit N] [--offset N]|inspect <id>|remove <id>|settle <eventId>|retry <eventId>|resolve <eventId> --evidence <text>|test <id> [--type T] [--payload J] [--wait[=SECONDS]]`,
 						);
 				} finally {
 					await client.close();

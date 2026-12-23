@@ -25,6 +25,8 @@ import {
 	MAX_FRAME_BYTES,
 	type MonitorEventOperatorResult,
 	type MonitorEventRecord,
+	type MonitorEventSettlement,
+	type MonitorEventSettlementPublic,
 	type MonitorRecord,
 	type MonitorScheduleProjection,
 	negotiate,
@@ -103,6 +105,7 @@ import { MONITOR_REPORT_MESSAGE_ID_PREFIX, MonitorPropagator } from "../monitors
 import { MonitorRegistry } from "../monitors/registry";
 import { MonitorRuntime } from "../monitors/runtime";
 import { DEFAULT_CRON_CATCH_UP, nextCronFire } from "../monitors/triggers/cron";
+import { verifyOperatorToken } from "../operator-auth";
 import { backupDatabase, integrityDatabase } from "../ops/backup";
 import { cycleResponse, RuntimeCycleProjector } from "../ops/cycle";
 import { OriginSilentAlerter } from "../ops/origin-silent";
@@ -275,6 +278,8 @@ function updatedAgentsMdSection(snapshot: AgentsMdSnapshot): string {
 interface Connection {
 	readonly decoder: FrameDecoder;
 	negotiated: boolean;
+	/** Monotonic order in which successful hello negotiation was accepted. */
+	negotiationSequence?: number;
 	adapterDeclared?: boolean;
 	/**
 	 * Chat platform the adapter declared on hello. Used to route ledger replays
@@ -598,6 +603,8 @@ interface Runtime {
 	/** Owner restart currently waiting to take over a cancelled stack drain. */
 	pendingOwnerRestartId?: string;
 	readonly connections: Set<Connection>;
+	/** Monotonic counter assigned as each connection completes hello negotiation. */
+	connectionNegotiationSequence: number;
 	readonly memory: MemoryClosureQueue;
 	/** Tracked memory operations (autolink, audit) keyed by opRef. */
 	readonly memoryOps: Map<string, MemoryOpStatus>;
@@ -1691,6 +1698,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		readiness,
 		providerModels,
 		connections,
+		connectionNegotiationSequence: 0,
 		memory,
 		registry,
 		monitors,
@@ -1987,6 +1995,7 @@ async function handleFrame(
 					capabilities: result.capabilities,
 				});
 			connection.negotiated = true;
+			connection.negotiationSequence = ++runtime.connectionNegotiationSequence;
 			const principal = verifySessionPrincipalToken(options.database, hello.sessionToken);
 			if (principal) connection.sessionPrincipal = principal;
 			const info = hello.clientInfo;
@@ -2096,6 +2105,14 @@ function localCronFireTime(at: Date, timezone: string): string {
 		return value;
 	};
 	return `${part("year")}-${part("month")}-${part("day")} ${part("hour")}:${part("minute")}:${part("second")}`;
+}
+
+function monitorSettlementProjection(settlement: MonitorEventSettlement): MonitorEventSettlementPublic {
+	const { resolution, ...base } = settlement;
+	return {
+		...base,
+		...(resolution ? { resolution: { scan: resolution.scan, resolvedAt: resolution.resolvedAt } } : {}),
+	};
 }
 
 function scheduleProjection(monitor: MonitorRecord, now: Date): MonitorScheduleProjection {
@@ -3060,6 +3077,7 @@ async function handleRequest(
 			if (!monitor) throw new ProtocolError("invalid_params", "unknown monitorId");
 			const recentEvents = options.database.monitors.eventRows(monitorId, "newest", true, 100).map((row) => {
 				const recovery = options.database.monitors.eventRecovery(row.event_id);
+				const settlement = options.database.monitors.eventSettlement(row.event_id);
 				return {
 					eventId: row.event_id,
 					monitorId: row.monitor_id,
@@ -3067,6 +3085,7 @@ async function handleRequest(
 					firedAt: row.fired_at,
 					stage: row.stage,
 					...(recovery ? { recovery } : {}),
+					...(settlement ? { settlement: monitorSettlementProjection(settlement) } : {}),
 					...(row.procedure_json ? { procedure: JSON.parse(row.procedure_json) } : {}),
 					...(row.skipped_by ? { skippedBy: row.skipped_by } : {}),
 					...(options.database.bindings.isQuarantined("monitor", row.event_id)
@@ -3130,6 +3149,25 @@ async function handleRequest(
 				throw new ProtocolError("invalid_params", `${request.verb} requires a non-empty eventId`);
 			const result: MonitorEventOperatorResult =
 				request.verb === "monitor.settle" ? runtime.monitors.settle(eventId) : runtime.monitors.retry(eventId);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
+		case "monitor.resolve": {
+			const params = request.params as { eventId?: unknown; evidence?: unknown; operatorToken?: unknown } | undefined;
+			if (!verifyOperatorToken(params?.operatorToken))
+				throw new ProtocolError("unauthorized", "monitor.resolve requires a valid operator token");
+			if (connection.adapterDeclared || connection.sessionPrincipal !== undefined)
+				throw new ProtocolError(
+					"unauthorized",
+					"monitor.resolve requires operator authority and is not available to adapter or hosted persona session connections",
+				);
+			const eventId = params?.eventId;
+			if (typeof eventId !== "string" || eventId.trim().length === 0)
+				throw new ProtocolError("invalid_params", "monitor.resolve requires a non-empty eventId");
+			const evidence = params?.evidence;
+			if (typeof evidence !== "string" || evidence.trim().length === 0)
+				throw new ProtocolError("invalid_params", "monitor.resolve requires non-empty evidence");
+			const result: MonitorEventOperatorResult = await runtime.monitors.resolve(eventId, evidence);
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
 		}
@@ -4898,13 +4936,22 @@ async function createInboundTurnLifecycle(
 		at: row.received_at,
 	});
 	const handOff = async (handoff: HandoffReply, heldRecords: readonly HandoffReply[] = []) => {
+		// A lane-report turn carries the internal report as its trigger body, so
+		// notices addressed to this conversation resolve their language from the
+		// source conversation's latest human message instead.
+		const sourceHumanText = options.database.inbox.latestHumanBody(key);
 		const relay = planRelay(handoff.target);
 		if (!relay.ok) {
 			console.error(
 				`gateway handoff refused origin=${key} target=${safeDiagnosticField(handoff.target)}: ${relay.reason}`,
 			);
 			deliverTerminalLine(
-				renderHandoffFailure(handoff.target, relay.reason, runtime.personaSessions.localizationResolver, userText),
+				renderHandoffFailure(
+					handoff.target,
+					relay.reason,
+					runtime.personaSessions.localizationResolver,
+					sourceHumanText,
+				),
 				deliveredParts.length,
 			);
 			releaseHeldHandoffs(heldRecords);
@@ -4916,8 +4963,14 @@ async function createInboundTurnLifecycle(
 				`gateway language guard withheld handoff origin=${key} target=${relay.originKey} kana=${handoffViolation.kanaCount}/${handoffViolation.letterCount} ratio=${handoffViolation.kanaRatio.toFixed(3)}`,
 			);
 			const resolver = runtime.personaSessions.localizationResolver;
-			const reason = resolver.renderForLocale("handoff.reason.language_mismatch", resolver.resolveLocale(userText));
-			deliverTerminalLine(renderHandoffFailure(handoff.target, reason, resolver, userText), deliveredParts.length);
+			const reason = resolver.renderForLocale(
+				"handoff.reason.language_mismatch",
+				resolver.resolveLocale(sourceHumanText),
+			);
+			deliverTerminalLine(
+				renderHandoffFailure(handoff.target, reason, resolver, sourceHumanText),
+				deliveredParts.length,
+			);
 			releaseHeldHandoffs(heldRecords);
 			return;
 		}
@@ -4960,7 +5013,7 @@ async function createInboundTurnLifecycle(
 				.catch((error) => console.error(`gateway handoff dispatch deferred to recovery: ${diagnostic(error)}`));
 		}
 		deliverTerminalLine(
-			renderHandoffPointer(handoff.target, runtime.personaSessions.localizationResolver, userText),
+			renderHandoffPointer(handoff.target, runtime.personaSessions.localizationResolver, sourceHumanText),
 			deliveredParts.length,
 		);
 	};
@@ -6524,12 +6577,19 @@ export function spokenReply(parts: readonly string[], voiceTurn: boolean): strin
 /** Linked answers enter flight only when handed to their destination adapter. */
 function broadcastDelivery(runtime: Runtime, payload: ChatMessagePayload): void {
 	if (runtime.outbox.isRequesterAnswer(payload.deliveryId as string)) {
-		const recipient = [...runtime.connections].find(
-			(connection) =>
-				connection.negotiated &&
-				connection.adapterDeclared === true &&
-				connection.adapterPlatform === payload.origin.platform,
-		);
+		// Prefer the most recently negotiated matching adapter: a stale connection that has
+		// not finished closing must not capture an answer that only the live adapter can post.
+		let recipient: Connection | undefined;
+		for (const connection of runtime.connections) {
+			if (
+				!connection.negotiated ||
+				connection.adapterDeclared !== true ||
+				connection.adapterPlatform !== payload.origin.platform
+			)
+				continue;
+			if (!recipient || (connection.negotiationSequence ?? 0) > (recipient.negotiationSequence ?? 0))
+				recipient = connection;
+		}
 		if (!recipient) return;
 		if (payload.deliveryId) runtime.requesterAnswerDestinations.set(payload.deliveryId, recipient);
 		runtime.delivery.markInflight(payload.deliveryId as string);
@@ -6663,7 +6723,7 @@ function alertSilentOrigins(runtime: Runtime, alerter: OriginSilentAlerter): voi
 function reportDeliveryExpired(
 	runtime: Runtime,
 	database: Store,
-	expired: Pick<ExpiredDeliveryRow, "deliveryId" | "originKey" | "attempts">,
+	expired: Pick<ExpiredDeliveryRow, "deliveryId" | "originKey" | "attempts"> & { readonly ackTimeout?: boolean },
 	reason: string,
 	readinessFailureRecorded = false,
 ): void {
@@ -6714,7 +6774,11 @@ function reportDeliveryExpired(
 	const ownerTarget = runtime.config.ownerTarget?.origin;
 	if (!ownerTarget) return;
 	const noticeId = deterministicDeliveryExpiredNoticeId(expired.deliveryId);
-	const notice = `[delivery lost] ${sanitizeDiagnostic(expired.originKey).slice(0, 160)} 응답 전달이 ${attempts}회 실패해 만료됐습니다. 재전송: gajaeway ops redeliver ${deliveryId}`;
+	const originLabel = sanitizeDiagnostic(expired.originKey).slice(0, 160);
+	const notice =
+		expired.ackTimeout === true
+			? `[delivery unconfirmed] ${originLabel}: ACK timeout before receipt; the answer may already be visible. Verify receipt before redelivery: gajaeway ops redeliver ${deliveryId}`
+			: `[delivery lost] ${originLabel} 응답 전달이 ${attempts}회 실패해 만료됐습니다. 재전송: gajaeway ops redeliver ${deliveryId}`;
 	const payload = runtime.delivery.prepare(noticeId, ownerTarget, notice, undefined, noticeId);
 	if (payload) broadcastDelivery(runtime, payload);
 }

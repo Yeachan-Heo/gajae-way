@@ -3,6 +3,7 @@ import { lstatSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
 import { parseLaneJobRecord } from "@gajae-gateway/subsession";
+import { withMainThreadOperation } from "../main-thread-activity";
 import { isSqliteJournalMode, SQLITE_JOURNAL_MODES, type SqliteJournalMode } from "../sqlite-journal";
 import { BrokerAuthorityError, DatabaseStartupError } from "./errors";
 import { BindingsGroup, type BrokerAuthority } from "./groups/bindings";
@@ -105,7 +106,7 @@ export class StoreCore {
 			);
 			if (options.authority !== undefined) core.assertInitialAuthority(options.authority);
 			else if (options.canonicalAgentDir !== undefined) core.assertInitialAuthority(options.canonicalAgentDir);
-			core.migrate();
+			withMainThreadOperation("sqlite.migrate", () => core.migrate());
 			core.integrityCheck();
 			core.enableAutoVacuum();
 			return core;
@@ -282,13 +283,17 @@ export class StoreCore {
 	}
 
 	writeBackup(path: string): void {
-		this.#database.query("VACUUM INTO ?").run(path);
+		withMainThreadOperation("sqlite.vacuum_into", () => {
+			this.#database.query("VACUUM INTO ?").run(path);
+		});
 	}
 
 	integrityCheckDetail(): string {
-		return (
-			this.#database.query<{ integrity_check: string }, []>("PRAGMA integrity_check").get()?.integrity_check ??
-			"unknown"
+		return withMainThreadOperation(
+			"sqlite.integrity_check",
+			() =>
+				this.#database.query<{ integrity_check: string }, []>("PRAGMA integrity_check").get()?.integrity_check ??
+				"unknown",
 		);
 	}
 
@@ -299,8 +304,10 @@ export class StoreCore {
 	}
 
 	quickCheckDetail(): string {
-		const rows = this.#database.query<{ quick_check: string }, []>("PRAGMA quick_check").all();
-		return rows.length === 0 ? "unknown" : rows.map((row) => row.quick_check).join("; ");
+		return withMainThreadOperation("sqlite.quick_check", () => {
+			const rows = this.#database.query<{ quick_check: string }, []>("PRAGMA quick_check").all();
+			return rows.length === 0 ? "unknown" : rows.map((row) => row.quick_check).join("; ");
+		});
 	}
 
 	tableHasRows(table: OwnedTable): boolean {
@@ -313,18 +320,20 @@ export class StoreCore {
 	}
 
 	tableRowCounts(): Readonly<Record<string, number>> {
-		const tables = this.#database
-			.query<{ name: string }, []>(
-				"SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
-			)
-			.all();
-		const counts: Record<string, number> = {};
-		for (const { name } of tables) {
-			const identifier = `"${name.replaceAll('"', '""')}"`;
-			counts[name] =
-				this.#database.query<{ count: number }, []>(`SELECT COUNT(*) AS count FROM ${identifier}`).get()?.count ?? 0;
-		}
-		return counts;
+		return withMainThreadOperation("sqlite.table_row_counts", () => {
+			const tables = this.#database
+				.query<{ name: string }, []>(
+					"SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+				)
+				.all();
+			const counts: Record<string, number> = {};
+			for (const { name } of tables) {
+				const identifier = `"${name.replaceAll('"', '""')}"`;
+				counts[name] =
+					this.#database.query<{ count: number }, []>(`SELECT COUNT(*) AS count FROM ${identifier}`).get()?.count ?? 0;
+			}
+			return counts;
+		});
 	}
 
 	getPageCount(): number {
@@ -350,7 +359,9 @@ export class StoreCore {
 
 		try {
 			// Converting an existing file requires VACUUM after changing the pragma.
-			this.#database.exec("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;");
+			withMainThreadOperation("sqlite.auto_vacuum_conversion", () =>
+				this.#database.exec("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;"),
+			);
 			const mode = this.#database.query<{ auto_vacuum: number }, []>("PRAGMA auto_vacuum").get()?.auto_vacuum;
 			if (mode !== 2) throw new Error(`unexpected auto_vacuum mode: ${mode ?? "unknown"}`);
 			if (pagesBefore > 1) {
@@ -370,22 +381,26 @@ export class StoreCore {
 	}
 
 	maintain(): void {
-		this.#database.exec("PRAGMA wal_checkpoint(PASSIVE); PRAGMA optimize;");
+		withMainThreadOperation("sqlite.maintain", () => {
+			this.#database.exec("PRAGMA wal_checkpoint(PASSIVE); PRAGMA optimize;");
 
-		const pageCount = this.getPageCount();
-		const freelistCount = this.getFreelistCount();
+			const pageCount = this.getPageCount();
+			const freelistCount = this.getFreelistCount();
 
-		if (pageCount > 0 && freelistCount / pageCount > 0.25) {
-			const pagesBeforeVacuum = freelistCount;
-			// Run incremental_vacuum with bounded N (e.g. 4096 pages)
-			this.#database.exec("PRAGMA incremental_vacuum(4096);");
-			const pagesAfterVacuum = this.getFreelistCount();
-			const freedPages = pagesBeforeVacuum - pagesAfterVacuum;
+			if (pageCount > 0 && freelistCount / pageCount > 0.25) {
+				const pagesBeforeVacuum = freelistCount;
+				// Run incremental_vacuum with bounded N (e.g. 4096 pages)
+				withMainThreadOperation("sqlite.incremental_vacuum", () =>
+					this.#database.exec("PRAGMA incremental_vacuum(4096);"),
+				);
+				const pagesAfterVacuum = this.getFreelistCount();
+				const freedPages = pagesBeforeVacuum - pagesAfterVacuum;
 
-			if (freedPages > 0) {
-				console.info(JSON.stringify({ store_incremental_vacuum: { freed_pages: freedPages } }));
+				if (freedPages > 0) {
+					console.info(JSON.stringify({ store_incremental_vacuum: { freed_pages: freedPages } }));
+				}
 			}
-		}
+		});
 	}
 
 	collectOpenWork(scope: OpenWorkScope) {

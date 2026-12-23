@@ -56,7 +56,7 @@ import { type BrokerLivenessProbe, type BrokerLivenessVerdict, describeBindHold 
 import type { FailedTurnEvidence } from "./failed-turn-evidence";
 import { isSessionGoneCode } from "./gjc-contract";
 import { OBSERVER_SNAPSHOT_TIMEOUT_MS } from "./observer-snapshot";
-import { GjcRuntimeError, sanitizeDiagnostic, sanitizeDiagnosticDetail } from "./rebind";
+import { GjcRuntimeError, isRebindableCode, sanitizeDiagnostic, sanitizeDiagnosticDetail } from "./rebind";
 import {
 	isPermanentBindFailure,
 	isPermanentRefusal,
@@ -299,6 +299,10 @@ function clearSubmissionRetryMeta(store: Store, originKey: string, triggerMessag
 
 function failedTurnKeyPrefix(originKey: string): string {
 	return `turn-failed:${originKey}:`;
+}
+
+function pendingHostRetirePrefix(originKey: string): string {
+	return `pending-host-retire:${originKey}:`;
 }
 
 function failedTurnResetCapKey(originKey: string): string {
@@ -3039,6 +3043,7 @@ class OriginActor {
 		if (!this.hostIdle) return false;
 		const sessionId = this.#hostSessionId;
 		if (sessionId === undefined) return false;
+		if (this.#sessionHasHeldSteers(sessionId)) return false;
 		if (this.#manager.database.inbox.pendingOldest(this.originKey)) return false;
 		const port = this.#manager.port;
 		if (!port.terminateHost) return false;
@@ -5598,6 +5603,37 @@ class OriginActor {
 					);
 			}
 		}
+		await this.#retirePendingHosts();
+	}
+
+	#recordPendingHostRetire(sessionId: string): void {
+		this.#manager.database.core.metaSet(`${pendingHostRetirePrefix(this.originKey)}${sessionId}`, "1");
+	}
+
+	#sessionHasHeldSteers(sessionId: string): boolean {
+		const database = this.#manager.database;
+		for (const held of database.inbox.steersHeldAfterTerminal(this.originKey)) {
+			const opRef = held.turn_op_ref;
+			const heldSession =
+				held.bound_session_id ?? (opRef ? database.inbox.turnRow(opRef)?.bound_session_id : undefined);
+			if (heldSession === sessionId) return true;
+		}
+		return false;
+	}
+
+	async #retirePendingHosts(): Promise<void> {
+		const database = this.#manager.database;
+		const prefix = pendingHostRetirePrefix(this.originKey);
+		for (const key of database.core.metaKeysInRange(prefix, `${prefix}\uffff`)) {
+			const sessionId = key.slice(prefix.length);
+			if (!sessionId) continue;
+			if (this.#current?.sessionId === sessionId) continue;
+			if (database.bindings.getSessionRecord(this.originKey)?.sessionId === sessionId) continue;
+			if ([...this.#retired.values()].some((bound) => bound.sessionId === sessionId)) continue;
+			if (this.#sessionHasHeldSteers(sessionId)) continue;
+			await this.#terminateRetiredSession(sessionId, "failed_turn_reset");
+			database.core.metaDelete(key);
+		}
 	}
 
 	/**
@@ -8109,6 +8145,7 @@ class OriginActor {
 		}
 		let failedTurnEvidence: FailedTurnEvidence | undefined;
 		let failedTurnEvidenceChecked = false;
+		let terminalRebind: string | undefined;
 		let lateWatch: TerminalTextLateWatch | undefined;
 		let yieldedToBackground = false;
 		try {
@@ -8300,7 +8337,9 @@ class OriginActor {
 					name: toolLabel(bound.openTool.name),
 					elapsedMs: Math.max(0, this.#manager.now() - bound.openTool.startedAtMs),
 				};
+				terminalRebind = terminalRebindCode(report);
 				const retryEligible =
+					!terminalRebind &&
 					isRetryableError(report, !!bound.openTool) &&
 					bound.providerRetryAttempt < MAX_AGENT_ERROR_RETRY_ATTEMPTS &&
 					this.#canRetryProviderTransport(bound);
@@ -8335,7 +8374,7 @@ class OriginActor {
 					"error",
 				);
 				if (!failedTurnEvidenceChecked) failedTurnEvidence = await this.#classifyFailedTurn(bound, report);
-				if (this.#submissionRetryable(bound, report, failedTurnEvidence)) {
+				if (!terminalRebind && this.#submissionRetryable(bound, report, failedTurnEvidence)) {
 					await this.#releaseForSubmissionRetry(bound);
 					return;
 				}
@@ -8382,7 +8421,7 @@ class OriginActor {
 		// A failed turn may never have put its preamble into the context: the next
 		// send on this session carries it again.
 		if (report.status.status !== "terminal_ok") this.#personaPreamble.delete(bound.sessionId);
-		const resetApplied = this.#resetFailedTurn(bound, report, failedTurnEvidence);
+		const resetApplied = this.#resetFailedTurn(bound, report, failedTurnEvidence, terminalRebind);
 		const completed = resetApplied
 			? 1
 			: this.#manager.database.transaction((tx) => {
@@ -8816,7 +8855,13 @@ class OriginActor {
 		if (this.#current === bound) {
 			this.#current = undefined;
 			this.#state = "idle";
-			if (bound.stallHostTerminated) {
+			if (resetApplied) {
+				// The failed epoch is durably rotated away; end its host unless a
+				// retired operation or held steer on the same session still needs it.
+				this.#recordPendingHostRetire(bound.sessionId);
+				await this.#retirePendingHosts();
+				if (!this.hostLive) this.#manager.hostFreed();
+			} else if (bound.stallHostTerminated) {
 				if (this.#hostSessionId === bound.sessionId) this.#hostSessionId = undefined;
 			} else if (!bound.stallHostTerminating) this.#touchHost(bound.sessionId);
 			await this.#dispatchNext();
@@ -9572,7 +9617,12 @@ class OriginActor {
 	 * completed, never resent. Quota, rate-limit and policy-refusal failures
 	 * never reset: the session is fine, the request (or the account) is not.
 	 */
-	#resetFailedTurn(bound: BoundTurn, report: StatusReport, evidence: FailedTurnEvidence | undefined): boolean {
+	#resetFailedTurn(
+		bound: BoundTurn,
+		report: StatusReport,
+		evidence: FailedTurnEvidence | undefined,
+		terminalRebind: string | undefined,
+	): boolean {
 		const wedged = isWedgedSubmission(report);
 		const reason = wedged ? "submission_wedged" : evidence?.reason;
 		if (reason !== undefined)
@@ -9632,11 +9682,13 @@ class OriginActor {
 		} else this.#submissionFailures.delete(bound.sessionId);
 		const resetReason = wedged
 			? "submission_wedged"
-			: evidence?.reason === "unsupported_input_status" || evidence?.reason === "context_exhausted"
-				? evidence.reason
-				: repeatedSubmissionFailure
-					? "repeated_submission_failure"
-					: undefined;
+			: terminalRebind
+				? "terminal_rebindable"
+				: evidence?.reason === "unsupported_input_status" || evidence?.reason === "context_exhausted"
+					? evidence.reason
+					: repeatedSubmissionFailure
+						? "repeated_submission_failure"
+						: undefined;
 		if (!resetReason) return false;
 		const nextEpoch = this.#manager.database.transaction((tx) =>
 			resetFailedTurn(this.#manager.database, tx, {
@@ -9666,6 +9718,27 @@ class OriginActor {
 		);
 		return true;
 	}
+}
+
+const TERMINAL_ABORT_CODES: ReadonlySet<string> = new Set(["cancelled", "canceled", "aborted"]);
+
+/**
+ * Trusted runtime-owned rebindable terminal code for a failed conversation
+ * turn. Provider-supplied codes are not session-health diagnoses, and explicit
+ * cancellation/abort outcomes prove nothing about session poisoning, so neither
+ * triggers a roll.
+ */
+function terminalRebindCode(report: StatusReport): string | undefined {
+	if (report.status.status !== "failed") return undefined;
+	const outcome = report.status.outcome;
+	if (
+		(outcome?.reason !== undefined && TERMINAL_ABORT_CODES.has(outcome.reason)) ||
+		(outcome?.code !== undefined && TERMINAL_ABORT_CODES.has(outcome.code)) ||
+		(outcome?.providerCode !== undefined && TERMINAL_ABORT_CODES.has(outcome.providerCode))
+	)
+		return undefined;
+	for (const code of [report.status.error?.code, outcome?.code]) if (isRebindableCode(code)) return code;
+	return undefined;
 }
 
 /**

@@ -21,6 +21,11 @@ const UNLINKED_ESCALATION_NOTICE =
 	"NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = 'escalation-notice-delivery:' || deliveries.delivery_id)";
 const UNLINKED_REQUESTER_ANSWER =
 	"NOT EXISTS (SELECT 1 FROM requester_answers a WHERE a.delivery_id = deliveries.delivery_id AND a.state = 'open')";
+const LINKED_REQUESTER_ANSWER =
+	"EXISTS (SELECT 1 FROM requester_answers a WHERE a.delivery_id = deliveries.delivery_id AND a.state = 'open')";
+/** An unattempted requester answer handed to an adapter but never acknowledged cannot be replayed safely; expire it.
+ * markInflight refreshes updated_at, so the ACK window starts at the adapter handoff, not at enqueue. */
+const UNATTEMPTED_LINKED_REQUESTER_ANSWER_INFLIGHT = `state = 'inflight' AND attempts = 0 AND ${LINKED_REQUESTER_ANSWER}`;
 
 /** Keep terminal claim evidence until the trigger and its late-text watch are finished.
  * The uncorrelated set avoids scanning all trigger claims for each delivery.
@@ -63,6 +68,7 @@ export interface DeliveryDbRow {
 	readonly coordinator_origin_key: string | null;
 	readonly state: string;
 	readonly attempts: number;
+	readonly handed_off: number;
 	readonly created_at: string;
 	readonly updated_at: string;
 	readonly last_error: string | null;
@@ -87,6 +93,7 @@ export interface ExpiredDeliveryRow {
 	readonly attempts: number;
 	readonly expiredAt: string;
 	readonly lastError: DeliveryErrorCode | null;
+	readonly ackTimeout?: boolean;
 }
 
 export interface UnsettledDeliveryRow {
@@ -100,7 +107,7 @@ export interface UnsettledDeliveryRow {
 }
 
 const DELIVERY_COLUMNS =
-	"delivery_id, turn_id, origin_key, payload_json, coordinator_origin_key, state, attempts, created_at, updated_at, last_error";
+	"delivery_id, turn_id, origin_key, payload_json, coordinator_origin_key, state, attempts, handed_off, created_at, updated_at, last_error";
 
 /** Persistence and retry policy for the durable delivery outbox. */
 export class OutboxGroup {
@@ -220,7 +227,7 @@ export class OutboxGroup {
 	markInflight(tx: WriteTx, deliveryId: string): void {
 		const row = this.get(deliveryId);
 		if (!row || row.state === "confirmed" || row.state === "expired") return;
-		this.#update(tx, deliveryId, "delivery_inflight", "inflight", row.attempts);
+		this.#update(tx, deliveryId, "delivery_inflight", "inflight", row.attempts, undefined, true);
 	}
 
 	/** Cancel a queued notice whose obligation has resolved; never rewrite a posted or in-flight delivery. */
@@ -349,18 +356,28 @@ export class OutboxGroup {
 
 	expireStale(tx: WriteTx, freshnessMs: number, now = Date.now()): ExpiredDeliveryRow[] {
 		const before = new Date(now - freshnessMs).toISOString();
+		// A handoff starts the ACK window; a base-persisted row dispatched after upgrade must get the
+		// full window from markInflight even when its created_at is already older than it.
+		const ackBefore = new Date(now - ACK_TIMEOUT_MS).toISOString();
 		const expiredAt = new Date(now).toISOString();
+		const stale = `state NOT IN ('confirmed', 'expired') AND ((created_at < ? AND (state = 'pending' OR ${UNLINKED_REQUESTER_ANSWER})) OR (${UNATTEMPTED_LINKED_REQUESTER_ANSWER_INFLIGHT} AND updated_at < ?))`;
 		const rows = this.#db
 			.prepare(
-				`SELECT delivery_id, origin_key, attempts, last_error FROM deliveries WHERE state NOT IN ('confirmed', 'expired') AND created_at < ? AND (state = 'pending' OR ${UNLINKED_REQUESTER_ANSWER})`,
+				`SELECT delivery_id, origin_key, attempts, last_error,
+					(${UNATTEMPTED_LINKED_REQUESTER_ANSWER_INFLIGHT}) AS ack_timeout
+				 FROM deliveries WHERE ${stale}`,
 			)
-			.all(before) as Array<{ delivery_id: string; origin_key: string; attempts: number; last_error: string | null }>;
+			.all(before, ackBefore) as Array<{
+			delivery_id: string;
+			origin_key: string;
+			attempts: number;
+			last_error: string | null;
+			ack_timeout: number;
+		}>;
 		if (rows.length === 0) return [];
 		this.#db
-			.prepare(
-				`UPDATE deliveries SET state = 'expired', updated_at = ? WHERE state NOT IN ('confirmed', 'expired') AND created_at < ? AND (state = 'pending' OR ${UNLINKED_REQUESTER_ANSWER})`,
-			)
-			.run(tx, expiredAt, before);
+			.prepare(`UPDATE deliveries SET state = 'expired', updated_at = ? WHERE ${stale}`)
+			.run(tx, expiredAt, before, ackBefore);
 		for (const row of rows) {
 			this.#releaseFacts(tx, row.delivery_id);
 			this.#journal.record(tx, "delivery", row.delivery_id, "delivery_expired");
@@ -371,6 +388,7 @@ export class OutboxGroup {
 			attempts: row.attempts,
 			expiredAt,
 			lastError: row.last_error as DeliveryErrorCode | null,
+			ackTimeout: row.ack_timeout === 1,
 		}));
 	}
 
@@ -586,7 +604,7 @@ export class OutboxGroup {
 			const row = deliveries.get(deliveryId);
 			if (row)
 				this.#db
-					.prepare(`INSERT INTO deliveries (${DELIVERY_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+					.prepare(`INSERT INTO deliveries (${DELIVERY_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 					.run(
 						tx,
 						row.delivery_id,
@@ -596,6 +614,7 @@ export class OutboxGroup {
 						row.coordinator_origin_key,
 						row.state,
 						row.attempts,
+						row.handed_off,
 						row.created_at,
 						row.updated_at,
 						row.last_error,
@@ -622,12 +641,13 @@ export class OutboxGroup {
 		state: DeliveryState,
 		attempts?: number,
 		lastError?: DeliveryErrorCode,
+		handedOff = false,
 	): void {
 		this.#db
 			.prepare(
-				"UPDATE deliveries SET state = ?, attempts = COALESCE(?, attempts), last_error = COALESCE(?, last_error), updated_at = ? WHERE delivery_id = ?",
+				"UPDATE deliveries SET state = ?, attempts = COALESCE(?, attempts), last_error = COALESCE(?, last_error), handed_off = CASE WHEN ? THEN 1 ELSE handed_off END, updated_at = ? WHERE delivery_id = ?",
 			)
-			.run(tx, state, attempts ?? null, lastError ?? null, new Date().toISOString(), deliveryId);
+			.run(tx, state, attempts ?? null, lastError ?? null, handedOff ? 1 : 0, new Date().toISOString(), deliveryId);
 		this.#journal.record(tx, "delivery", deliveryId, eventType);
 	}
 
