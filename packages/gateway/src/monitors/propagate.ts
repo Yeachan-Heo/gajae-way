@@ -2867,6 +2867,13 @@ export class MonitorPropagator {
 						boundSessionEpoch === (this.#database.bindings.getSessionRecord(sessionOriginKey)?.epoch ?? 0);
 					const terminalReport = error instanceof SessionTerminalError ? error.status.status : undefined;
 					const terminalAccountedFailure = terminalReport !== undefined && isResolvedFailure(terminalReport);
+					const safety = this.#safetyState(sessionOriginKey);
+					const armTerminalRebind =
+						terminalRebind !== undefined &&
+						terminalSessionCurrent &&
+						boundSessionId !== undefined &&
+						boundSessionEpoch !== undefined &&
+						(!safety.pendingRoll || safety.pendingRoll === "context_budget");
 					const terminalForget = new Map<string, string>();
 					if (terminalRebind && terminalSessionCurrent && boundSessionId && opRef) {
 						for (const row of leased) {
@@ -2923,6 +2930,15 @@ export class MonitorPropagator {
 								if (savedRaw !== undefined) this.#forgetAuthoringTurn(tx, [row.event_id], savedRaw);
 							}
 						}
+						if (armTerminalRebind && boundSessionId !== undefined && boundSessionEpoch !== undefined)
+							this.#database.core.metaSet(
+								monitorTerminalRebindArmKey(sessionOriginKey),
+								JSON.stringify({
+									retiredSessionId: boundSessionId,
+									epoch: boundSessionEpoch,
+									reason: "session_terminal_rebindable",
+								}),
+							);
 					});
 					// Track consecutive first-attempt bind failures per monitor origin (#748)
 					if (
@@ -3231,6 +3247,11 @@ export class MonitorPropagator {
 		const restoredRoll =
 			(handoff && handoff.epoch <= currentEpoch ? handoff.reason : undefined) ??
 			this.#terminalRebindRecoveryReason(sessionOriginKey);
+		const armingTerminalRebind = this.#terminalRebindArmSession(
+			sessionOriginKey,
+			currentBinding?.sessionId,
+			currentEpoch,
+		);
 		const fresh: MonitorSessionSafetyState = {
 			turns: 0,
 			contextFailures: 0,
@@ -3242,11 +3263,11 @@ export class MonitorPropagator {
 			protocolFailures: 0,
 			lastProtocolReason: undefined,
 			busyFailures: 0,
-			stalledSessionId: undefined,
+			stalledSessionId: armingTerminalRebind,
 			priorRunBusyFailures: 0,
 			nativeCompaction: undefined,
 			lastContextTokens: undefined,
-			pendingRoll: undefined,
+			pendingRoll: armingTerminalRebind ? "session_terminal_rebindable" : undefined,
 			lastRoll: restoredRoll,
 			bindTimeoutFailures: persistedCount, // Restore from durable storage
 			bindTimeoutEpoch: currentEpoch,
@@ -3256,6 +3277,31 @@ export class MonitorPropagator {
 		// Note: escalatedForCurrentStreak is checked from durable storage in #trackConsecutiveFailedEvent,
 		// so in-memory state is just for tracking within a single boot cycle.
 		return fresh;
+	}
+
+	/**
+	 * Restore a durable terminal-rebind arm when the condemned session is still the
+	 * bound one. The arm must only survive a restart while it still describes the
+	 * live epoch/session, so a stale record cannot rotate a successor.
+	 */
+	#terminalRebindArmSession(
+		sessionOriginKey: string,
+		sessionId: string | undefined,
+		currentEpoch: number,
+	): string | undefined {
+		const key = monitorTerminalRebindArmKey(sessionOriginKey);
+		const raw = this.#database.core.metaGet(key);
+		if (raw === undefined) return undefined;
+		const marker = parseTerminalRebindRecovery(raw);
+		if (
+			!marker ||
+			marker.epoch !== currentEpoch ||
+			(sessionId !== undefined && marker.retiredSessionId !== sessionId)
+		) {
+			this.#database.core.metaDelete(key);
+			return undefined;
+		}
+		return marker.retiredSessionId;
 	}
 
 	/** Restore the terminal-rebind decision until every retired-session pointer resolves. */
@@ -3681,6 +3727,15 @@ export class MonitorPropagator {
 			if (currentEpoch && (!state.pendingRoll || state.pendingRoll === "context_budget")) {
 				state.pendingRoll = "session_terminal_rebindable";
 				state.stalledSessionId = sessionId;
+				if (sessionId !== undefined && boundEpoch !== undefined)
+					this.#database.core.metaSet(
+						monitorTerminalRebindArmKey(sessionOriginKey),
+						JSON.stringify({
+							retiredSessionId: sessionId,
+							epoch: boundEpoch,
+							reason: "session_terminal_rebindable",
+						}),
+					);
 				console.error(
 					`monitor session safety net armed for ${sessionOriginKey} (monitor ${monitor.monitorId}): reason=session_terminal_rebindable cause=${terminalRebind} session=${sessionId ?? "none"} turns=${state.turns}`,
 				);
@@ -3998,6 +4053,7 @@ export class MonitorPropagator {
 				this.#database.core.metaDelete(armKey);
 				this.#database.core.metaDelete(handoffKey);
 				this.#database.core.metaDelete(monitorTerminalRebindRecoveryKey(sessionOriginKey));
+				this.#database.core.metaDelete(monitorTerminalRebindArmKey(sessionOriginKey));
 			});
 			return undefined;
 		}
@@ -4147,6 +4203,7 @@ export class MonitorPropagator {
 						reason,
 					}),
 				);
+			this.#database.core.metaDelete(monitorTerminalRebindArmKey(sessionOriginKey));
 			this.#database.core.metaDelete(armKey);
 		});
 		// A stalled session is still holding its wedged turn; nothing will prompt
@@ -4820,6 +4877,10 @@ function monitorRollHandoffKey(sessionOriginKey: string): string {
 
 function monitorTerminalRebindRecoveryKey(sessionOriginKey: string): string {
 	return `monitor_terminal_rebind_recovery:${sessionOriginKey}`;
+}
+
+function monitorTerminalRebindArmKey(sessionOriginKey: string): string {
+	return `monitor_terminal_rebind_arm:${sessionOriginKey}`;
 }
 
 function monitorContextBudgetArmKey(sessionOriginKey: string): string {

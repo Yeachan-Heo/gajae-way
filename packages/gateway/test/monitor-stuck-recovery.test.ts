@@ -606,6 +606,41 @@ test("an unaccounted terminal rebind failure rolls but preserves its authoring p
 	}
 });
 
+test("a durable terminal-rebind arm survives restart before the next dispatch rolls", async () => {
+	const info = spyOn(console, "info").mockImplementation(() => {});
+	try {
+		const { db, monitor, registry, propagator, sessionPort, sessionOriginKey } = await harness({
+			bind: (_originKey, epoch) => `s${epoch + 1}`,
+			overlap: "queue",
+		});
+		const originalRequest = sessionPort.request.bind(sessionPort);
+		sessionPort.request = async (input) => {
+			if (input.sessionId === "s1") throw new SessionTerminalError(managedAppendMismatchReport("missing"));
+			return await originalRequest(input);
+		};
+		const first = await propagator.submitAwaitable(monitor.monitorId, "test.tick", { tick: 0 });
+		const pointer = db.core.metaGet(`monitor_authoring_turn:${first}`);
+		expect(pointer).toBeDefined();
+		expect(propagator.sessionSafetyState(sessionOriginKey).pendingRoll).toBe("session_terminal_rebindable");
+
+		const restarted = new MonitorPropagator({
+			database: db,
+			registry,
+			sessionPort,
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(db),
+			emit: () => {},
+		});
+		propagators.push(restarted);
+		expect(restarted.sessionSafetyState(sessionOriginKey).pendingRoll).toBe("session_terminal_rebindable");
+		await restarted.submitAwaitable(monitor.monitorId, "test.tick", { tick: 1 });
+		expect(db.bindings.getSessionRecord(sessionOriginKey)?.epoch).toBe(1);
+		expect(db.core.metaGet(`monitor_authoring_turn:${first}`)).toBe(pointer);
+	} finally {
+		info.mockRestore();
+	}
+});
+
 test("terminal-rebind recovery reason survives restart and resolves only proven old-session pointers", async () => {
 	const info = spyOn(console, "info").mockImplementation(() => {});
 	try {
