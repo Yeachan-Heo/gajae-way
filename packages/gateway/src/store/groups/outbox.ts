@@ -560,17 +560,22 @@ export class OutboxGroup {
 	}
 
 	/**
-	 * Replace the payload of a queued delivery before it has been sent. Inflight,
-	 * ambiguous, and terminal rows are never rewritten: their content may already
-	 * have reached the adapter.
+	 * Replace the payload of a queued withholding notice before it has been sent.
+	 * Inflight, ambiguous, and terminal rows are never rewritten: their content may
+	 * already have reached the adapter. The original change-only fact associations
+	 * and active reservations are detached in the same transaction so confirming
+	 * the notice cannot mark those fact revisions delivered.
 	 */
 	rewritePendingPayload(tx: WriteTx, deliveryId: string, payloadJson: string): boolean {
 		const changed =
 			this.#db
 				.prepare("UPDATE deliveries SET payload_json = ? WHERE delivery_id = ? AND state = 'pending'")
 				.run(tx, payloadJson, deliveryId).changes === 1;
-		if (changed) this.#journal.record(tx, "delivery", deliveryId, "delivery_queued");
-		return changed;
+		if (!changed) return false;
+		this.#db.prepare("DELETE FROM monitor_delivery_facts WHERE delivery_id = ?").run(tx, deliveryId);
+		this.#db.prepare("DELETE FROM monitor_fact_reservations WHERE delivery_id = ?").run(tx, deliveryId);
+		this.#journal.record(tx, "delivery", deliveryId, "delivery_queued");
+		return true;
 	}
 
 	terminalForTurns(turnIds: readonly string[]): Array<{ delivery_id: string; turn_id: string; state: string }> {

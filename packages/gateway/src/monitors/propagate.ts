@@ -4205,6 +4205,28 @@ export class MonitorPropagator {
 		timer.unref?.();
 		return () => clearInterval(timer);
 	}
+	#monitorDeliveryLocale(eventId: string, audience: string): SupportedLocale {
+		const languageContract = parseMonitorLanguageContract(this.#database.core.metaGet(languageContractKey(eventId)));
+		return languageContract?.originKey === audience
+			? languageContract.locale
+			: this.#localization.resolveLocale(this.#database.inbox.latestHumanBody(audience));
+	}
+
+	/** Persisted notes behind a legacy joined payload, or its lines when no per-event notes remain. */
+	#pendingDeliveryNotes(batchId: string, text: string): string[] {
+		const notes = this.#database.monitors
+			.eventsByBatch(batchId)
+			.map((row) => this.#database.monitors.authoredOutput(row.event_id))
+			.filter((note): note is string => typeof note === "string" && note.length > 0 && text.includes(note));
+		if (notes.length > 1) {
+			return notes
+				.map((note, index) => ({ note, index, at: text.indexOf(note) }))
+				.sort((a, b) => (a.at === b.at ? a.index - b.index : a.at - b.at))
+				.map((entry) => entry.note);
+		}
+		return text.split("\n").filter((line) => line.length > 0);
+	}
+
 	#author(
 		eventId: string,
 		note: string,
@@ -4357,11 +4379,12 @@ export class MonitorPropagator {
 						},
 						this.#now(),
 					);
-				} else if (monitor && target && batchId) {
+				} else if (batchId) {
 					// A pre-upgrade crash can leave a queued delivery whose payload was
-					// written before the language guard existed. Validate the actual
-					// pending payload before replay; inflight/ambiguous/terminal rows are
-					// never rewritten or duplicated.
+					// written before the language guard existed. Validate every pending
+					// row regardless of whether the monitor or publication target still
+					// exists; inflight/ambiguous/terminal rows are never rewritten or
+					// duplicated.
 					for (const delivery of this.#database.outbox.pendingForTurn(batchId)) {
 						let payload: ChatMessagePayload;
 						try {
@@ -4371,24 +4394,38 @@ export class MonitorPropagator {
 						}
 						if (typeof payload.text !== "string") continue;
 						const audience = delivery.originKey;
-						const languageContract = parseMonitorLanguageContract(
-							this.#database.core.metaGet(languageContractKey(eventId)),
-						);
-						const targetLanguage =
-							languageContract?.originKey === audience
-								? languageContract.locale
-								: this.#localization.resolveLocale(this.#database.inbox.latestHumanBody(audience));
+						const targetLanguage = this.#monitorDeliveryLocale(eventId, audience);
+						// Legacy pre-guard batches joined per-event notes without validating
+						// each one. Check the aggregate and every persisted constituent note
+						// so a violating note cannot be diluted below the threshold.
+						const notes = this.#pendingDeliveryNotes(batchId, payload.text);
+						const safeNotes = notes.filter((note) => !checkKanaGuard(note, targetLanguage));
+						const noteViolation = safeNotes.length !== notes.length;
 						const violation = checkKanaGuard(payload.text, targetLanguage);
-						if (!violation) continue;
+						if (!violation && !noteViolation) continue;
+						const logged =
+							violation ??
+							checkKanaGuard(
+								notes.find((note) => checkKanaGuard(note, targetLanguage)) ?? payload.text,
+								targetLanguage,
+							);
 						console.error(
-							`monitor language guard withheld note monitor=${monitor.monitorId} target=${audience} kana=${violation.kanaCount}/${violation.letterCount} ratio=${violation.kanaRatio.toFixed(3)}`,
+							`monitor language guard withheld note monitor=${eventRow.monitor_id} target=${audience} kana=${logged?.kanaCount ?? 0}/${logged?.letterCount ?? 0} ratio=${(logged?.kanaRatio ?? 0).toFixed(3)}`,
 						);
-						const rewritten = monitorDelivery(
-							target,
-							payload.origin ?? target.origin,
+						const withheldNotice = this.#localization.renderForLocale("reply.withheld.language", targetLanguage);
+						const withheldText = noteViolation ? [...safeNotes, withheldNotice].join("\n") : withheldNotice;
+						if (!payload.origin) {
+							// Without the persisted destination the row cannot be routed safely.
+							this.#database.outbox.expirePending(tx, delivery.deliveryId);
+							continue;
+						}
+						// Withholding must not inject the current target's mentions into a
+						// row still routed to its persisted, possibly older, origin.
+						const rewritten = withheldMonitorDelivery(
+							payload.origin,
 							payload.turnId ?? batchId,
 							delivery.deliveryId,
-							this.#localization.renderForLocale("reply.withheld.language", targetLanguage),
+							withheldText,
 						);
 						this.#database.outbox.rewritePendingPayload(tx, delivery.deliveryId, JSON.stringify(rewritten));
 					}
@@ -4976,6 +5013,16 @@ function monitorDelivery(
 ): ChatMessagePayload {
 	const mentions = (target.mentionUserIds ?? []).map((id) => `<@${id}>`).join(" ");
 	return { turnId, origin, role: "assistant", text: mentions ? `${mentions} ${text}` : text, final: true, deliveryId };
+}
+
+/** Withholding notices never prepend mentions from a possibly retargeted audience. */
+function withheldMonitorDelivery(
+	origin: OriginRef,
+	turnId: string,
+	deliveryId: string,
+	text: string,
+): ChatMessagePayload {
+	return { turnId, origin, role: "assistant", text, final: true, deliveryId };
 }
 
 function monitorOriginForEvent(monitor: MonitorRecord, eventType: string): OriginRef {
