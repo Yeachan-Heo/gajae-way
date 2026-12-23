@@ -43,13 +43,16 @@ function fakeSlackApi(): {
 } {
 	const posts: Array<{ channel: string; text: string; threadTs?: string }> = [];
 	const reactions: Array<{ channel: string; ts: string; name: string }> = [];
+	let nextPostTs = 0;
 	return {
 		posts,
 		reactions,
 		api: {
 			async postMessage(channel, text, threadTs) {
 				posts.push({ channel, text, ...(threadTs === undefined ? {} : { threadTs }) });
-				return { ts: (Date.now() / 1000).toFixed(6), channel };
+				// Slack timestamps always carry a fractional second; Date.now()/1000 drops
+				// the decimal point on whole seconds and slackMessageId rejects that id.
+				return { ts: `${Math.floor(Date.now() / 1000)}.${String(++nextPostTs).padStart(6, "0")}`, channel };
 			},
 			async addReaction(channel, ts, name) {
 				reactions.push({ channel, ts, name });
@@ -97,6 +100,21 @@ async function gateway(
 
 const CHANNEL_ORIGIN = slackMessageOrigin({ channel: "C1", user: "U1", ts: "1726543210.000100" });
 
+test("a fake Slack post stays a valid message id at a whole-second clock", async () => {
+	const originalNow = Date.now;
+	Date.now = () => 1_726_543_210_000;
+	try {
+		const slack = fakeSlackApi();
+		const first = await slack.api.postMessage("C1", "one");
+		const second = await slack.api.postMessage("C1", "two");
+		expect(first.ts).toMatch(/^1726543210\.\d+$/);
+		expect(second.ts).not.toBe(first.ts);
+		expect(slackMessageId(first.channel, first.ts)).toBe(`C1:${first.ts}`);
+	} finally {
+		Date.now = originalNow;
+	}
+});
+
 test("a Slack channel message becomes a turn and its reply is posted as mrkdwn and confirmed", async () => {
 	const { config, database, turns } = await gateway(() => "**done** — see [the doc](https://x.test/d) & more");
 	const slack = fakeSlackApi();
@@ -105,8 +123,8 @@ test("a Slack channel message becomes a turn and its reply is posted as mrkdwn a
 	const result = await adapter.requestInbound(
 		slackMessageId("C1", "1726543210.000100"),
 		CHANNEL_ORIGIN,
-		"형님 이거 봐주세요",
-		{ mentioned: true, group: true, authorId: "U1", authorName: "형님" },
+		"please take a look at this",
+		{ mentioned: true, group: true, authorId: "U1", authorName: "Boss" },
 		"2026-09-17T00:00:10.000Z",
 	);
 	expect(result?.engaged).toBe(true);
