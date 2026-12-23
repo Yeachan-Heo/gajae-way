@@ -274,6 +274,7 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 					tailRunner,
 					authority,
 					brokerGeneration: () => gjc.generation,
+					gjcVersion: () => gjc.gjcVersion,
 					onSessionPrincipalDelivered: () => secretGuard.refreshSecrets(),
 				});
 			} else {

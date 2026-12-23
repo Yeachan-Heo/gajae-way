@@ -189,6 +189,165 @@ async function heldOrigin(
 	};
 }
 
+test("a durable broker exit receipt does not bypass the bounded hold after a gateway restart (#970)", async () => {
+	const f = await heldOrigin("broker-restart-exit-receipt", { heldForMs: 30_000, live: false });
+	const receipt = f.port.setExitReceipt(f.binding.sessionId, {
+		hostIncarnation: "linux:1001",
+		reason: "process_exited",
+	});
+	await f.manager.stop();
+	const restarted = f.startManager();
+	try {
+		await restarted.recover();
+		expect(f.port.sends).toHaveLength(0);
+		expect(f.db.bindings.getSessionRecord(f.originKey)?.epoch).toBe(0);
+		expect(f.notices).toHaveLength(0);
+		expect(f.logs.some((line) => line.startsWith("recovery_hold_escalated"))).toBe(false);
+		expect(f.port.acknowledgedExitReceipts).not.toContain(receipt.receiptId);
+		expect(f.db.core.metaGet(`session-exit-receipt-ack:${f.heldOpRef}`)).toBeUndefined();
+		const held = f.logs.find(
+			(line) =>
+				line.startsWith("recovery_hold ") &&
+				line.includes(`opRef=${f.heldOpRef}`) &&
+				line.includes("reason=operation_state_unknown"),
+		);
+		expect(held).toBeDefined();
+	} finally {
+		await restarted.stop();
+	}
+});
+
+test("a matching exit-receipt acknowledgement is persisted on bounded escalation and retried after a restart (#970)", async () => {
+	const f = await heldOrigin("broker-restart-ack-retry", { heldForMs: 11 * MINUTE, live: false });
+	const receipt = f.port.setExitReceipt(f.binding.sessionId, {
+		hostIncarnation: "linux:1001",
+		reason: "process_exited",
+	});
+	const ackKey = `session-exit-receipt-ack:${f.heldOpRef}`;
+	const acknowledge = f.port.acknowledgeExitReceipt.bind(f.port);
+	let failAck = true;
+	f.port.acknowledgeExitReceipt = async (input) => {
+		if (failAck) throw new Error("ack transport failed");
+		await acknowledge(input);
+	};
+	await f.manager.stop();
+	const restarted = f.startManager();
+	try {
+		await restarted.recover();
+		await until(() => f.port.sends.length === 1);
+		expect(f.port.acknowledgedExitReceipts).not.toContain(receipt.receiptId);
+		expect(f.db.core.metaGet(ackKey)).toBeDefined();
+		expect(f.logs.some((line) => line.startsWith("session_exit_receipt_ack_failed"))).toBe(true);
+	} finally {
+		await restarted.stop();
+	}
+	failAck = false;
+	const retried = f.startManager();
+	try {
+		await retried.recover();
+		await until(() => f.port.acknowledgedExitReceipts.includes(receipt.receiptId));
+		expect(f.db.core.metaGet(ackKey)).toBeUndefined();
+	} finally {
+		await retried.stop();
+	}
+});
+
+test("negative liveness after a broker restart without an exact exit receipt still holds until unresolvedHoldMs (#970)", async () => {
+	const f = await heldOrigin("broker-restart-no-receipt", { heldForMs: 30_000, live: false });
+	try {
+		await f.manager.recover();
+		expect(f.port.sends).toHaveLength(0);
+		expect(f.db.bindings.getSessionRecord(f.originKey)?.epoch).toBe(0);
+		expect(f.notices).toHaveLength(0);
+		expect(f.logs.some((line) => line.startsWith("recovery_hold_escalated"))).toBe(false);
+		expect(
+			f.logs.some(
+				(line) =>
+					line.startsWith("recovery_hold ") &&
+					line.includes(`opRef=${f.heldOpRef}`) &&
+					line.includes("reason=operation_state_unknown"),
+			),
+		).toBe(true);
+	} finally {
+		await f.manager.stop();
+	}
+});
+
+test("an exit receipt for a different host incarnation is not acknowledged for the held turn (#970)", async () => {
+	const f = await heldOrigin("broker-restart-other-host", { heldForMs: 11 * MINUTE, live: false });
+	try {
+		const receipt = f.port.setExitReceipt(f.binding.sessionId, {
+			hostIncarnation: "linux:9999",
+			reason: "host_unregistered",
+		});
+		// A broker that ignores the host filter still cannot settle the wrong host.
+		f.port.exitReceipt = async () => receipt;
+		await f.manager.recover();
+		await until(() => f.port.sends.length === 1);
+		expect(f.port.sends[0]?.text).toContain("a newer message");
+		expect(f.notices).toHaveLength(1);
+		expect(f.port.acknowledgedExitReceipts).not.toContain(receipt.receiptId);
+		expect(f.db.core.metaGet(`session-exit-receipt-ack:${f.heldOpRef}`)).toBeUndefined();
+	} finally {
+		await f.manager.stop();
+	}
+});
+
+for (const receipt of ["absent", "h1"] as const) {
+	test(`a replacement host resuming during the exit-receipt query blocks escalation (${receipt})`, async () => {
+		const f = await heldOrigin(`resume-during-receipt-${receipt}`, { heldForMs: 11 * MINUTE, live: false });
+		try {
+			f.db.core.metaSet(`turn-host-incarnation:${f.heldOpRef}`, "linux:1001");
+			const seeded = f.port.setExitReceipt(f.binding.sessionId, {
+				hostIncarnation: "linux:1001",
+				reason: "process_exited",
+			});
+			f.port.exitReceipt = async () => {
+				// H2 resumes the same session while the receipt query is pending.
+				f.port.setHostIncarnation(f.binding.sessionId, "linux:1002");
+				f.port.setSessionState(f.binding.sessionId, { live: true });
+				return receipt === "h1" ? seeded : undefined;
+			};
+			await f.manager.recover();
+			expect(f.port.sends).toHaveLength(0);
+			expect(f.db.bindings.getSessionRecord(f.originKey)?.epoch).toBe(0);
+			expect(f.notices).toHaveLength(0);
+			expect(f.logs.some((line) => line.startsWith("recovery_hold_escalated"))).toBe(false);
+			expect(f.port.acknowledgedExitReceipts).toHaveLength(0);
+		} finally {
+			await f.manager.stop();
+		}
+	});
+}
+
+test("a prior host's exit receipt cannot escalate after the same session resumes on another host (#970)", async () => {
+	const clock = new VirtualClock();
+	const f = await heldOrigin("resume-new-host-exit-receipt", { heldForMs: 30_000, live: true, clock });
+	try {
+		// Dispatch observed H1; the same session has since resumed on H2.
+		f.db.core.metaSet(`turn-host-incarnation:${f.heldOpRef}`, "linux:1001");
+		f.port.setHostIncarnation(f.binding.sessionId, "linux:1002");
+		f.port.setExitReceipt(f.binding.sessionId, {
+			hostIncarnation: "linux:1001",
+			reason: "process_exited",
+		});
+		await f.manager.recover();
+		// Under the bound the receipt cannot shorten the hold.
+		expect(f.port.sends).toHaveLength(0);
+		expect(f.db.bindings.getSessionRecord(f.originKey)?.epoch).toBe(0);
+		await clock.advance(11 * MINUTE);
+		await f.manager.reconcile(f.originKey);
+		// The replacement host's liveness still blocks receipt escalation past the bound.
+		expect(f.port.sends).toHaveLength(0);
+		expect(f.db.bindings.getSessionRecord(f.originKey)?.epoch).toBe(0);
+		expect(f.notices).toHaveLength(0);
+		expect(f.logs.some((line) => line.startsWith("recovery_hold_escalated"))).toBe(false);
+		expect(f.port.acknowledgedExitReceipts).toHaveLength(0);
+	} finally {
+		await f.manager.stop();
+	}
+});
+
 test("a held ambiguous turn on a dead host past the bound moves to a retired hold and the origin answers new messages (#686)", async () => {
 	const f = await heldOrigin("escalated", { heldForMs: 11 * MINUTE, live: false });
 	try {

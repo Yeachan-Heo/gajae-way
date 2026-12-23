@@ -4,12 +4,20 @@
  * appropriate locale, falling back to the configured default.
  */
 
+import { stripNonProse, stripNonProseForLocale } from "./language-guard";
+
 /** Supported locale codes. */
 export type SupportedLocale = "en" | "ko";
 
-/** Detect language from text using Hangul ratio heuristic. */
+/** Detect language from human-readable prose using Hangul ratio heuristic. */
 export function detectLanguage(text: string): SupportedLocale | undefined {
 	if (!text || text.trim().length === 0) return undefined;
+	const readable = stripNonProseForLocale(text);
+	if (readable.trim().length === 0) return undefined;
+	// Quoted text is kept for quote-only messages, but foreign quoted prose must
+	// not overrule the speaker's own unquoted language-bearing text.
+	const unquoted = stripNonProse(text);
+	const sample = /\p{L}/u.test(unquoted) ? unquoted : readable;
 
 	// Count Hangul characters (Korean script) and ASCII/Latin characters (English)
 	// Hangul syllables: AC00–D7A3 (19,968 characters)
@@ -18,7 +26,7 @@ export function detectLanguage(text: string): SupportedLocale | undefined {
 	let latinCount = 0;
 	let totalCharCount = 0;
 
-	for (const char of text) {
+	for (const char of sample) {
 		const code = char.charCodeAt(0);
 		totalCharCount++;
 
@@ -87,6 +95,11 @@ export const EN_CATALOG: MessageCatalog = {
 		"Moved to {targetLabel}: this work belongs to that conversation, and the follow-up continues there.",
 	"handoff.failure":
 		"Handoff to {target} failed: {reason}. Nothing was sent there; the work stays in this conversation.",
+	"handoff.reason.language_mismatch": "the handoff note did not match the destination conversation language",
+	"reply.withheld.language":
+		"[Language guard] A reply was withheld because it was not written in the conversation language. Please ask again if you still need it.",
+	"post.withheld.language":
+		"[Language guard] A post to another conversation was withheld because it was not written in the destination conversation's language. Please ask again if you still need it.",
 };
 
 /** Korean message catalog. */
@@ -117,6 +130,11 @@ export const KO_CATALOG: MessageCatalog = {
 	"handoff.pointer": "{targetLabel}로 이동됨: 이 작업은 해당 대화에 속하고 후속 작업은 그곳에서 계속됩니다.",
 	"handoff.failure":
 		"{target}로의 핸드오프 실패: {reason}. 아무것도 그곳으로 전송되지 않았고 작업은 이 대화에서 유지됩니다.",
+	"handoff.reason.language_mismatch": "핸드오프 메모가 대상 대화의 언어와 일치하지 않습니다",
+	"reply.withheld.language":
+		"[언어 가드] 응답이 대화 언어(한국어)로 작성되지 않아 전송을 보류했습니다. 필요하면 다시 요청해 주세요.",
+	"post.withheld.language":
+		"[언어 가드] 다른 대화로 보내려던 게시물이 대상 대화의 언어(한국어)로 작성되지 않아 전송을 보류했습니다. 필요하면 다시 요청해 주세요.",
 };
 
 /**
@@ -179,10 +197,19 @@ export class LocalizationResolver {
 		return detected ?? this.#defaultLocale;
 	}
 
+	/** Effective locale for a conversation from its latest human message, falling back to the configured default. */
+	resolveLocale(lastHumanMessage?: string): SupportedLocale {
+		return this.getEffectiveLocale(lastHumanMessage);
+	}
+
 	/** Render a message with optional language detection. */
 	render(messageId: string, vars?: Record<string, string>, lastHumanMessage?: string): string {
 		const locale = this.getEffectiveLocale(lastHumanMessage);
-		const catalog = getCatalog(locale);
-		return renderMessage(catalog, messageId, vars);
+		return this.renderForLocale(messageId, locale, vars);
+	}
+
+	/** Render a message in an already-resolved locale, keeping an authoring/publication contract stable. */
+	renderForLocale(messageId: string, locale: SupportedLocale, vars?: Record<string, string>): string {
+		return renderMessage(getCatalog(locale), messageId, vars);
 	}
 }
