@@ -260,7 +260,19 @@ async function assertDelivered(f: Awaited<ReturnType<typeof fixture>>, dm = fals
 			// The fake gateway returns `engaged:false`, which is an explicit decline:
 			// the tombstone stays for dedupe but is reclaimable evidence, not quota.
 			declined: true,
-			...(dm ? { dm: true, sourceIdentity: expect.any(String), sourceText: "describe this" } : {}),
+			...(dm
+				? { dm: true, sourceIdentity: expect.any(String), sourceText: "describe this" }
+				: {
+						origin: threaded
+							? {
+									platform: "discord",
+									kind: "thread",
+									conversationId: "thread-1",
+									parentId: f.channelId,
+									threadVisibility: "public",
+								}
+							: { platform: "discord", kind: "channel", conversationId: f.channelId },
+					}),
 		},
 	]);
 }

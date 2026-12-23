@@ -2686,6 +2686,11 @@ export class ReconnectingGateway {
 				!candidate.completed &&
 				!candidate.terminal &&
 				candidate.deferred !== true &&
+				// A live owner whose ingress turn is still held has its turn-opening
+				// callback queued in OrderedIngress. Waiting on it from another ingress
+				// task can cycle (H waits for L while L's callback is queued behind H);
+				// live messages are serialized by ingress arrival order instead.
+				!this.#imageTurnOpen.has(candidate.messageId) &&
 				(candidate.channelId === channelId ||
 					(conversationId !== undefined && this.imageMayTarget(candidate, conversationId))) &&
 				snowflakeIsAfter(messageId, candidate.messageId),
@@ -3295,7 +3300,13 @@ export class ReconnectingGateway {
 			completedAt: Date.now(),
 			...(verdict === "declined" ? { declined: true } : {}),
 			// Restored sources are fetched again. Keep admission evidence, not request bytes.
-			...(entry.dm || verdict !== "declined" ? imageReplayEvidence(evidenceEntry) : {}),
+			// Declined guild tombstones retain the resolved origin so context-only repair
+			// after a gateway DB replacement lands in the original thread, not its parent.
+			...(entry.dm || verdict !== "declined"
+				? imageReplayEvidence(evidenceEntry)
+				: replayEntry.origin !== undefined
+					? { origin: replayEntry.origin }
+					: {}),
 			...(entry.dm ? { dm: true } : {}),
 		});
 		return "acked";
@@ -3916,10 +3927,15 @@ export class ReconnectingGateway {
 					// A restored gateway database can predate the context ledger row that the
 					// gateway wrote before returning engaged=false. Rebuild that ledger through
 					// the idempotent context-only ingestion path, never as an engaged turn.
-					const result = await this.requestRecovered(message.id, discordMessageOrigin(message), text, {
-						...engagement,
-						contextOnly: true,
-					});
+					const result = await this.requestRecovered(
+						message.id,
+						pendingImage.origin ?? discordMessageOrigin(message),
+						text,
+						{
+							...engagement,
+							contextOnly: true,
+						},
+					);
 					return result.verdict === "unavailable" ? "unavailable" : "skip";
 				}
 				if (pendingImage) return this.retryPendingImage(pendingImage, message, true);

@@ -2223,6 +2223,7 @@ test("a declined image is marked reclaimable evidence instead of completion quot
 				completed: true,
 				completedAt: expect.any(Number),
 				declined: true,
+				origin: { platform: "discord", kind: "channel", conversationId: channelId },
 			},
 		]);
 	} finally {
@@ -2271,7 +2272,14 @@ test("a declined acknowledgement survives a pre-rename completion failure on sam
 		expect(await bounded(adapter.processImage(message as never, engagement!))).toBe("acked");
 		expect(requests.filter((entry) => entry.verb === "chat.send")).toHaveLength(1);
 		expect(JSON.parse(await readFile(outboxPath, "utf8"))).toEqual([
-			{ messageId: id, channelId, completed: true, completedAt: expect.any(Number), declined: true },
+			{
+				messageId: id,
+				channelId,
+				completed: true,
+				completedAt: expect.any(Number),
+				declined: true,
+				origin: { platform: "discord", kind: "channel", conversationId: channelId },
+			},
 		]);
 	} finally {
 		putSpy.mockRestore();
@@ -3065,6 +3073,130 @@ test("a restore keeps declined DM tombstones as fences when policy later allows 
 		await rm(home, { recursive: true, force: true });
 	}
 });
+
+test("a restore repairs declined guild-image context at its resolved thread origin", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-order-declined-thread-"));
+	const cleanupTimers = trackTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const parentId = "channel-declined-parent";
+	const threadId = "thread-declined-origin";
+	const id = snowflakeFromTimestamp(Date.now() - 120_000);
+	const watermark = snowflakeFromTimestamp(Date.now() - 60_000);
+	const origin = {
+		platform: "discord",
+		kind: "thread",
+		conversationId: threadId,
+		parentId,
+		threadVisibility: "public",
+	};
+	const message = {
+		id,
+		content: "describe this",
+		author: { id: "human", username: "human", bot: false },
+		channel: { id: parentId, name: "general" },
+		attachments: [{ name: "photo.png", contentType: "image/png", url: "https://cdn.discordapp.com/photo.png" }],
+	};
+	const requests: Array<{ verb: string; params: any }> = [];
+	try {
+		await saveRecoveryCursors(cursorPath, {
+			...emptyCursors(),
+			recoveredThrough: { [parentId]: watermark },
+			gatewayDbIdentity: "old-db",
+		});
+		const tombstone = {
+			messageId: id,
+			channelId: parentId,
+			completed: true,
+			completedAt: Date.now(),
+			declined: true,
+			origin,
+		};
+		await writeFile(outboxPath, JSON.stringify([tombstone]));
+		const adapter = gateway(
+			cursorPath,
+			async () => ({
+				messages: {
+					fetch: async (query: unknown) => {
+						if (singleFetchId(query) === id) return message;
+						const after = historyAfter(query);
+						return after && BigInt(after) < BigInt(id) ? [message] : [];
+					},
+				},
+			}),
+			requests,
+			{ [parentId]: { engagement: "open" } },
+			async (verb) =>
+				verb === "gateway.status" ? { database: { identity: "new-db" } } : { engaged: false, turnId: null },
+		);
+		await bounded(adapter.recoverMissedMessages());
+		await adapter.cursorsFlushed;
+		const sends = requests.filter((entry) => entry.verb === "chat.send");
+		expect(sends).toHaveLength(1);
+		expect(sends[0]?.params).toMatchObject({
+			messageId: id,
+			origin,
+			engagement: { contextOnly: true },
+		});
+		expect(sends[0]?.params.images).toBeUndefined();
+		expect(JSON.parse(await readFile(outboxPath, "utf8"))).toEqual([tombstone]);
+	} finally {
+		cleanupTimers();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("a late lower-snowflake live image cannot deadlock ingress behind held earlier work", async () => {
+	const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(
+		(async () => new Response(png, { headers: { "content-type": "image/png" } })) as unknown as typeof fetch,
+	);
+	const now = Date.now();
+	const channelId = "dm-late-lower-image";
+	const textId = snowflakeFromTimestamp(now - 80_000);
+	const highId = snowflakeFromTimestamp(now - 20_000);
+	const lowId = snowflakeFromTimestamp(now - 40_000);
+	const textStarted = deferred();
+	const releaseText = deferred();
+	const sent: string[] = [];
+	const adapter = await startRestartedAdapter({
+		imageId: highId,
+		cursor: {
+			...emptyCursors(),
+			knownDms: { [channelId]: { lastSeenAt: new Date(now).toISOString(), seq: 1 } },
+			sequence: 1,
+		},
+		outbox: [],
+		sources: {
+			[highId]: dmMessage(highId, channelId, true),
+			[lowId]: dmMessage(lowId, channelId, true),
+		},
+		chatSend: async (messageId) => {
+			if (messageId === textId) {
+				textStarted.release();
+				await releaseText.promise;
+			}
+			sent.push(messageId);
+			return { engaged: true, turnId: `turn-${messageId}` };
+		},
+	});
+	try {
+		adapter.discord()!.emit("messageCreate", liveDmText(textId, channelId, "held earlier text") as never);
+		await bounded(textStarted.promise);
+		// H is higher-snowflake and admitted first; L is lower-snowflake and admitted while H is queued.
+		adapter.discord()!.emit("messageCreate", dmMessage(highId, channelId, true) as never);
+		adapter.discord()!.emit("messageCreate", dmMessage(lowId, channelId, true) as never);
+		await delay(150);
+		releaseText.release();
+		await eventually(() => sent.length === 3, 12_000);
+		expect(sent[0]).toBe(textId);
+		expect(new Set(sent)).toEqual(new Set([textId, highId, lowId]));
+		expect(sent.indexOf(highId)).toBeLessThan(sent.indexOf(lowId));
+	} finally {
+		releaseText.release();
+		fetchSpy.mockRestore();
+		await adapter.restore();
+	}
+}, 20_000);
 
 test("expired completed rows outside every recovery target are reclaimed", async () => {
 	const home = await mkdtemp(join(tmpdir(), "discord-image-order-reclaim-"));
