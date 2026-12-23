@@ -1,4 +1,5 @@
 import { parseLaneJobRecord } from "@gajae-gateway/subsession";
+import { withMainThreadOperation } from "../main-thread-activity";
 import { StoreCore, type StoreOpenOptions } from "./core";
 import { AnswersGroup } from "./groups/answers";
 import { BindingsGroup, type BrokerAuthority } from "./groups/bindings";
@@ -71,7 +72,7 @@ export class Store {
 				this.trackHeldDeliveries(tx, key, receipt);
 		});
 		this.inbox = new InboxGroup(core);
-		this.answers = new AnswersGroup(core);
+		this.answers = new AnswersGroup(core, this.outbox);
 		this.work = new WorkGroup(core, (tx, opRef) => this.answers.settleWorkLink(tx, opRef));
 		this.workQueue = new WorkQueueGroup(core);
 		this.monitors = new MonitorsGroup(core);
@@ -319,38 +320,40 @@ export class Store {
 			now: now.toISOString(),
 			batch,
 		};
-		return this.transaction((tx) => {
-			const deleted: Record<string, number> = {};
-			this.answers.reconcileConfirmed(tx);
-			let more = false;
-			const note = (table: string, count: number) => {
-				deleted[table] = count;
-				if (count >= batch) more = true;
-			};
-			note("inbound_messages", this.inbox.sweep(tx, cutoffs));
-			const watches = this.inbox.sweepWatches(tx, cutoffs);
-			note("cross_session_watches", watches.deleted);
-			if (watches.more) more = true;
-			const monitors = this.monitors.sweep(tx, cutoffs);
-			note("monitor_events", monitors.events);
-			note("monitor_slots", monitors.slots);
-			note("deliveries", this.outbox.sweep(tx, cutoffs));
-			note("message_id_aliases", this.inbox.sweepAliases(tx, batch));
-			note("lane_reports", this.work.sweep(tx, cutoffs));
-			const laneReportSources = this.work.sweepLaneReportSources(tx, batch);
-			note("lane_report_sources", laneReportSources.deleted);
-			if (laneReportSources.more) more = true;
-			let journalDeleted = this.journal.sweep(tx, cutoffs);
-			const remainingBudget = batch - journalDeleted;
-			if (remainingBudget > 0) {
-				journalDeleted += this.journal.sweepAttemptUpdated(tx, {
-					updateCutoff: new Date(now.getTime() - ATTEMPT_UPDATE_RETENTION_MS).toISOString(),
-					batch: remainingBudget,
-				});
-			}
-			note("work_journal", journalDeleted);
-			return { deleted, more };
-		});
+		return withMainThreadOperation("sqlite.retention_sweep", () =>
+			this.transaction((tx) => {
+				const deleted: Record<string, number> = {};
+				this.answers.reconcileConfirmed(tx);
+				let more = false;
+				const note = (table: string, count: number) => {
+					deleted[table] = count;
+					if (count >= batch) more = true;
+				};
+				note("inbound_messages", this.inbox.sweep(tx, cutoffs));
+				const watches = this.inbox.sweepWatches(tx, cutoffs);
+				note("cross_session_watches", watches.deleted);
+				if (watches.more) more = true;
+				const monitors = this.monitors.sweep(tx, cutoffs);
+				note("monitor_events", monitors.events);
+				note("monitor_slots", monitors.slots);
+				note("deliveries", this.outbox.sweep(tx, cutoffs));
+				note("message_id_aliases", this.inbox.sweepAliases(tx, batch));
+				note("lane_reports", this.work.sweep(tx, cutoffs));
+				const laneReportSources = this.work.sweepLaneReportSources(tx, batch);
+				note("lane_report_sources", laneReportSources.deleted);
+				if (laneReportSources.more) more = true;
+				let journalDeleted = this.journal.sweep(tx, cutoffs);
+				const remainingBudget = batch - journalDeleted;
+				if (remainingBudget > 0) {
+					journalDeleted += this.journal.sweepAttemptUpdated(tx, {
+						updateCutoff: new Date(now.getTime() - ATTEMPT_UPDATE_RETENTION_MS).toISOString(),
+						batch: remainingBudget,
+					});
+				}
+				note("work_journal", journalDeleted);
+				return { deleted, more };
+			}),
+		);
 	}
 
 	close(): void {

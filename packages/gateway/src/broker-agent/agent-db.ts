@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
+import { withMainThreadOperation } from "../main-thread-activity";
 
 /** Providers that use rotating OAuth refresh tokens and should not be copied to the broker agent. */
 const ROTATING_OAUTH_PROVIDERS = new Set(["anthropic", "gitlab-duo", "openai-codex"]);
@@ -48,7 +49,7 @@ export function snapshotAgentDb(source: string, destination: string): void {
 	const sourceDb = new Database(source, { readonly: true });
 	try {
 		const quotedDestination = destination.replaceAll("'", "''");
-		sourceDb.exec(`VACUUM INTO '${quotedDestination}'`);
+		withMainThreadOperation("sqlite.vacuum_into", () => sourceDb.exec(`VACUUM INTO '${quotedDestination}'`));
 	} finally {
 		sourceDb.close();
 	}
@@ -64,7 +65,7 @@ export function snapshotAgentDbWithoutRotatingCredentials(source: string, destin
 	const sourceDb = new Database(source, { readonly: true });
 	try {
 		const quotedDestination = destination.replaceAll("'", "''");
-		sourceDb.exec(`VACUUM INTO '${quotedDestination}'`);
+		withMainThreadOperation("sqlite.vacuum_into", () => sourceDb.exec(`VACUUM INTO '${quotedDestination}'`));
 	} finally {
 		sourceDb.close();
 	}

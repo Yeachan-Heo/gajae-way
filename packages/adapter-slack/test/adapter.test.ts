@@ -83,6 +83,10 @@ class Gateway implements GatewayClientLike {
 	engaged = true;
 	turnId: string | null = "accepted-turn";
 	failure?: Error;
+	closed = 0;
+	async close(): Promise<void> {
+		this.closed++;
+	}
 	async request<T = unknown>(verb: string, params?: unknown): Promise<T> {
 		this.requests.push({ verb, params });
 		if (this.failure) throw this.failure;
@@ -355,6 +359,171 @@ test("Slack settlement ordering survives gateway client replacement", async () =
 	} finally {
 		release();
 		f.socket.stop();
+	}
+});
+
+test("Slack client replacement closes the old client only after its settlement drains", async () => {
+	const f = await fixture(undefined, { autoRecover: false });
+	const old = f.client;
+	const events: string[] = [];
+	let release!: () => void;
+	const blocked = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	old.close = async () => {
+		events.push("close");
+	};
+	f.api.postMessage = async (channel) => {
+		events.push("post");
+		await blocked;
+		return { channel, ts: "2.000" };
+	};
+	try {
+		for (const handler of old.handlers) handler(delivery({ text: "first", deliveryId: "first" }));
+		await flush();
+		expect(events).toEqual(["post"]);
+		f.gateway.adoptClient(new Gateway());
+		await flush();
+		// The settlement still owns the old connection: it posts, then confirms through it.
+		expect(events).toEqual(["post"]);
+		expect(old.requests).toEqual([]);
+		release();
+		await flush();
+		expect(old.requests.map((request) => request.params)).toEqual([
+			{ deliveryId: "first", platformMessageId: "C1:2.000" },
+		]);
+		expect(events).toEqual(["post", "close"]);
+	} finally {
+		release();
+		f.socket.stop();
+	}
+});
+
+test("Slack client replacement retirement ignores work queued for the replacement client", async () => {
+	const f = await fixture(undefined, { autoRecover: false });
+	const old = f.client;
+	const events: string[] = [];
+	let releaseFirst!: () => void;
+	let releaseSecond!: () => void;
+	const firstBlocked = new Promise<void>((resolve) => {
+		releaseFirst = resolve;
+	});
+	const secondBlocked = new Promise<void>((resolve) => {
+		releaseSecond = resolve;
+	});
+	let posts = 0;
+	old.close = async () => {
+		events.push("close");
+	};
+	f.api.postMessage = async (channel) => {
+		const index = ++posts;
+		events.push(`post-${index}`);
+		await (index === 1 ? firstBlocked : secondBlocked);
+		return { channel, ts: `${index}.000` };
+	};
+	try {
+		for (const handler of old.handlers) handler(delivery({ text: "first", deliveryId: "first" }));
+		await flush();
+		expect(events).toEqual(["post-1"]);
+		const replacement = new Gateway();
+		f.gateway.adoptClient(replacement);
+		await flush();
+		// Replacement-client work joins the shared settlement queue for the same conversation.
+		for (const handler of replacement.handlers) handler(delivery({ text: "second", deliveryId: "second" }));
+		await flush();
+		expect(events).toEqual(["post-1"]);
+		releaseFirst();
+		// The retired client closes after its pre-detach settlement even while the replacement's
+		// queued settlement is still blocked.
+		for (let i = 0; i < 100 && !events.includes("close"); i++) await Bun.sleep(5);
+		expect(events).toContain("close");
+		expect(old.requests.map((request) => request.params)).toEqual([
+			{ deliveryId: "first", platformMessageId: "C1:1.000" },
+		]);
+		releaseSecond();
+		for (let i = 0; i < 100 && !replacement.requests.some((request) => request.verb === "delivery.confirm"); i++)
+			await Bun.sleep(5);
+		expect(replacement.requests.map((request) => request.params)).toEqual([
+			{ deliveryId: "second", platformMessageId: "C1:2.000" },
+		]);
+	} finally {
+		releaseFirst();
+		releaseSecond();
+		f.socket.stop();
+	}
+});
+
+test("a lost gateway link drains its settlement before closing the stale client", async () => {
+	const f = await fixture(undefined, { autoRecover: false });
+	const old = f.client;
+	const events: string[] = [];
+	let release!: () => void;
+	const blocked = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	old.close = async () => {
+		events.push("close");
+	};
+	f.api.postMessage = async (channel) => {
+		events.push("post");
+		await blocked;
+		return { channel, ts: "2.000" };
+	};
+	old.failure = new Error("gateway link lost");
+	try {
+		for (const handler of old.handlers) handler(delivery({ text: "first", deliveryId: "first" }));
+		await flush();
+		expect(events).toEqual(["post"]);
+		await expect(f.gateway.request("gateway.status")).rejects.toThrow("gateway link lost");
+		await flush();
+		expect(events).toEqual(["post"]);
+		release();
+		await flush();
+		expect(old.requests.map((request) => request.verb)).toContain("delivery.confirm");
+		expect(events).toEqual(["post", "close"]);
+	} finally {
+		release();
+		f.socket.stop();
+	}
+});
+
+test("a retired Slack client waits for an in-flight engagement reaction before closing", async () => {
+	const api = new Api();
+	const old = new Gateway();
+	const gateway = liveGateway("unused", api, old);
+	let release!: () => void;
+	const blocked = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	let entered!: () => void;
+	const started = new Promise<void>((resolve) => {
+		entered = resolve;
+	});
+	const events: string[] = [];
+	const originalRequest = old.request.bind(old);
+	old.request = async (verb, params) => {
+		if (verb === "engagement.reaction") {
+			events.push("reaction-start");
+			entered();
+			await blocked;
+			events.push("reaction-sent");
+		}
+		return originalRequest(verb, params);
+	};
+	old.close = async () => {
+		events.push("close");
+	};
+	try {
+		gateway.sendReaction({ origin, targetMessageId: "C1:1.000", emoji: "👍", action: "add", engagement });
+		await started;
+		gateway.adoptClient(new Gateway());
+		await flush();
+		expect(events).toEqual(["reaction-start"]);
+		release();
+		for (let i = 0; i < 100 && !events.includes("close"); i++) await Bun.sleep(5);
+		expect(events).toEqual(["reaction-start", "reaction-sent", "close"]);
+	} finally {
+		release();
 	}
 });
 

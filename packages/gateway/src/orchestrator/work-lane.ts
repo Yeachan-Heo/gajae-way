@@ -57,6 +57,7 @@ import {
 } from "@gajae-gateway/subsession";
 import type { GjcModelSelection, WorkCommonsConfig } from "../config";
 import { buildDeliveryPayload } from "../delivery/delivery";
+import { withMainThreadOperation } from "../main-thread-activity";
 import { verifyOperatorToken } from "../operator-auth";
 import { BrokerAuthorityError, type Store } from "../store";
 import { ANSWER_CHECK_MS } from "../store/groups/answers";
@@ -635,7 +636,9 @@ export function getServiceDirectory(): string {
 	const moduleDir = import.meta.dir;
 	const anchor = isEmbeddedModuleDir(moduleDir) ? dirname(process.execPath) : moduleDir;
 	try {
-		return execSync("git rev-parse --show-toplevel", { cwd: anchor, encoding: "utf-8" }).trim();
+		return withMainThreadOperation("git.rev_parse_show_toplevel", () =>
+			execSync("git rev-parse --show-toplevel", { cwd: anchor, encoding: "utf-8" }).trim(),
+		);
 	} catch {
 		return anchor;
 	}
