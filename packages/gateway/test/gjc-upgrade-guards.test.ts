@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CliRunner } from "@gajae-gateway/subsession";
 import {
+	gjcMaySupportSessionExitReceipts,
 	gjcSupportsConditionalTerminalAbort,
 	isSessionGoneCode,
 	isVerifiedGjcVersion,
@@ -55,6 +56,14 @@ test("every gjc spelling of a dropped session is one session-gone code", () => {
 	for (const code of ["session_unavailable", "endpoint_stale", "not_found"]) expect(isSessionGoneCode(code)).toBe(true);
 	for (const code of ["broker_unavailable", "operation_failed", undefined, 3])
 		expect(isSessionGoneCode(code)).toBe(false);
+});
+
+test("session exit receipts are skipped for GJC releases known to predate them and probed for newer ones", () => {
+	expect(gjcMaySupportSessionExitReceipts("0.23.3")).toBe(false);
+	expect(gjcMaySupportSessionExitReceipts("gjc/0.23.4")).toBe(false);
+	expect(gjcMaySupportSessionExitReceipts("0.23.5")).toBe(true);
+	expect(gjcMaySupportSessionExitReceipts("0.24.0")).toBe(true);
+	expect(gjcMaySupportSessionExitReceipts(undefined)).toBe(true);
 });
 
 /** The envelope gjc 0.18.1 prints for `sdk session inspect` of an id the broker no longer serves (gaebal-gajae, 2026-09-30). */

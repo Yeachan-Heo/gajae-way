@@ -22,7 +22,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 67;
+export const LATEST_SCHEMA_VERSION = 69;
 
 type RetainedLaneReport = NonNullable<LaneJobRecord["retainedReports"]>[number];
 
@@ -1981,6 +1981,110 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(67, new Date().toISOString());
+		});
+	}
+	if (current < 68) {
+		// Context rows carry explicit human/bot provenance so a context-only thread
+		// root authored by another bot cannot set the conversation locale. Backfill
+		// only trustworthy provenance from matching platform inbound rows; legacy
+		// rows without a classified inbound row stay NULL and are ignored as
+		// human-language evidence, falling back to the configured/default locale.
+		host.withTransaction(() => {
+			const hasContext = Boolean(
+				host.database
+					.statement("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'conversation_context'")
+					.get(),
+			);
+			if (hasContext) {
+				const columns = host.database.statement<{ name: string }>("PRAGMA table_info(conversation_context)").all();
+				if (!columns.some(({ name }) => name === "author_is_bot"))
+					host.database.execute("ALTER TABLE conversation_context ADD COLUMN author_is_bot INTEGER");
+				const hasInbound = Boolean(
+					host.database
+						.statement("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'inbound_messages'")
+						.get(),
+				);
+				if (hasInbound)
+					host.database.execute(`
+						UPDATE conversation_context
+						SET author_is_bot = CASE
+							WHEN EXISTS (
+								SELECT 1 FROM inbound_messages i
+								WHERE i.message_id = conversation_context.message_id
+									AND i.origin_key = conversation_context.origin_key
+									AND i.source = 'platform'
+									AND json_extract(i.engagement_json, '$.handoff') IS NULL
+									AND json_extract(i.engagement_json, '$.authorIsBot') = 1
+							) THEN 1
+							ELSE 0
+						END
+						WHERE author_is_bot IS NULL
+							AND EXISTS (
+								SELECT 1 FROM inbound_messages i
+								WHERE i.message_id = conversation_context.message_id
+									AND i.origin_key = conversation_context.origin_key
+									AND i.source = 'platform'
+									AND json_extract(i.engagement_json, '$.handoff') IS NULL
+							)
+					`);
+			}
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(68, new Date().toISOString());
+		});
+	}
+	if (current < 69) {
+		// Persist the adapter handoff fence so a confirmed replacement can distinguish a delivery
+		// that was never handed off (safe to supersede) from one that expired after handoff
+		// (ambiguous, possibly already visible in the channel).
+		host.withTransaction(() => {
+			const columns = new Set(
+				host.database
+					.statement<{ name: string }>("PRAGMA table_info(deliveries)")
+					.all()
+					.map((row) => row.name),
+			);
+			if (columns.size > 0 && !columns.has("handed_off")) {
+				host.database.execute("ALTER TABLE deliveries ADD COLUMN handed_off INTEGER NOT NULL DEFAULT 0");
+				const hasJournal =
+					host.database
+						.statement<{ name: string }>(
+							"SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'work_journal'",
+						)
+						.all().length > 0;
+				if (columns.has("state") && columns.has("attempts") && hasJournal) {
+					// Conservative backfill: any pre-fence row that left pending or was attempted may
+					// already be visible in the channel. Requeue resets state and attempts, so inspect
+					// every journal snapshot; without durable proof it never left pending, fail closed.
+					host.database.execute(`
+						UPDATE deliveries SET handed_off = 1
+						WHERE handed_off = 0 AND (
+							state <> 'pending' OR attempts > 0
+							OR NOT EXISTS (
+								SELECT 1 FROM work_journal j
+								WHERE j.entity = 'delivery' AND j.entity_key = deliveries.delivery_id
+									AND j.event_type = 'delivery_queued'
+							)
+							OR EXISTS (
+								SELECT 1 FROM work_journal j
+								WHERE j.entity = 'delivery' AND j.entity_key = deliveries.delivery_id
+									AND (
+										j.row_json IS NULL
+										OR COALESCE(json_extract(j.row_json, '$.handed_off'), 0) = 1
+										OR COALESCE(json_extract(j.row_json, '$.state'), 'pending') <> 'pending'
+										OR COALESCE(json_extract(j.row_json, '$.attempts'), 0) > 0
+									)
+							)
+						)
+					`);
+				} else if (columns.size > 0) {
+					// Synthetic or history-less tables cannot prove a delivery was never handed off.
+					host.database.execute("UPDATE deliveries SET handed_off = 1");
+				}
+			}
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(69, new Date().toISOString());
 		});
 	}
 }

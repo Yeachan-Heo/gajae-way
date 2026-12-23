@@ -28,6 +28,331 @@ async function open(): Promise<Store> {
 	return database;
 }
 
+test("latestHumanBody resolves parent-stored Discord and Telegram thread roots", async () => {
+	database = await open();
+	const cases: Array<{
+		readonly thread: OriginRef;
+		readonly parent: OriginRef;
+		readonly rootMessageId: string;
+		readonly body: string;
+	}> = [
+		{
+			thread: { platform: "discord", kind: "thread", conversationId: "1300000000000000101", parentId: "CH-PARENT" },
+			parent: { platform: "discord", kind: "channel", conversationId: "CH-PARENT" },
+			rootMessageId: "1300000000000000101",
+			body: "디스코드 루트입니다.",
+		},
+		{
+			thread: { platform: "telegram", kind: "topic", conversationId: "-100123.42", parentId: "-100123" },
+			parent: { platform: "telegram", kind: "channel", conversationId: "-100123" },
+			rootMessageId: "-100123:42",
+			body: "텔레그램 루트입니다.",
+		},
+		{
+			thread: { platform: "telegram", kind: "thread", conversationId: "-100456.77", parentId: "-100456" },
+			parent: { platform: "telegram", kind: "channel", conversationId: "-100456" },
+			rootMessageId: "-100456:77",
+			body: "텔레그램 스레드 루트입니다.",
+		},
+	];
+	for (const entry of cases) {
+		database.transaction((tx) =>
+			database?.inbox.contextRecord(tx, {
+				originKey: originKey(entry.parent),
+				messageId: entry.rootMessageId,
+				authorId: "human-1",
+				authorName: "Alice",
+				authorIsBot: false,
+				body: entry.body,
+			}),
+		);
+		expect(database.inbox.latestHumanBody(originKey(entry.thread))).toBe(entry.body);
+	}
+});
+
+test("latestHumanBody requires human provenance for parent-stored thread context roots", async () => {
+	database = await open();
+	const parentKey = originKey({ platform: "slack", kind: "channel", conversationId: "C1" });
+	const directKey = originKey({ platform: "slack", kind: "thread", conversationId: "C1:1700.100", parentId: "C1" });
+	database.transaction((tx) => {
+		database?.inbox.contextUpsert(tx, {
+			originKey: parentKey,
+			messageId: "C1:1700.100",
+			authorName: "you",
+			body: "잘못된 봇 루트입니다.",
+		});
+	});
+	expect(database.inbox.latestHumanBody(directKey)).toBeUndefined();
+
+	database.transaction((tx) => {
+		database?.inbox.contextUpsert(tx, {
+			originKey: parentKey,
+			messageId: "post/delivery-1",
+			authorName: "you (posted here from another conversation)",
+			body: "다른 대화에서 게시한 봇 루트입니다.",
+		});
+		database?.inbox.recordMessageIdAlias(tx, "C1:1700.200", "post/delivery-1", parentKey);
+	});
+	expect(
+		database.inbox.latestHumanBody(
+			originKey({ platform: "slack", kind: "thread", conversationId: "C1:1700.200", parentId: "C1" }),
+		),
+	).toBeUndefined();
+
+	database.transaction((tx) => {
+		database?.inbox.contextRecord(tx, {
+			originKey: parentKey,
+			messageId: "C1:1700.300",
+			authorId: "U-human",
+			authorName: "Alice",
+			authorIsBot: false,
+			body: "한국어로 답해 주세요.",
+		});
+	});
+	expect(
+		database.inbox.latestHumanBody(
+			originKey({ platform: "slack", kind: "thread", conversationId: "C1:1700.300", parentId: "C1" }),
+		),
+	).toBe("한국어로 답해 주세요.");
+});
+
+test("latestHumanBody resolves context-only forum and topic roots stored on the thread origin", async () => {
+	database = await open();
+	const cases = [
+		{
+			origin: {
+				platform: "discord" as const,
+				kind: "thread" as const,
+				conversationId: "forum-root-1",
+				parentId: "forum-parent",
+			},
+			messageId: "forum-root-1",
+			body: "포럼 공지입니다.",
+		},
+		{
+			origin: {
+				platform: "telegram" as const,
+				kind: "topic" as const,
+				conversationId: "-100999.7",
+				parentId: "-100999",
+			},
+			messageId: "-100999:7",
+			body: "토픽 공지입니다.",
+		},
+	];
+	for (const [index, entry] of cases.entries()) {
+		const key = originKey(entry.origin);
+		database.transaction((tx) =>
+			database?.inbox.contextRecord(tx, {
+				originKey: key,
+				messageId: entry.messageId,
+				authorId: `human-${index}`,
+				authorName: "Alice",
+				authorIsBot: false,
+				body: entry.body,
+			}),
+		);
+		expect(database.inbox.latestHumanBody(key)).toBe(entry.body);
+	}
+});
+
+test("latestHumanBody rejects context-only roots authored by an external bot", async () => {
+	database = await open();
+	const topic = {
+		platform: "telegram" as const,
+		kind: "topic" as const,
+		conversationId: "-100777.9",
+		parentId: "-100777",
+	};
+	const topicKey = originKey(topic);
+	database.transaction((tx) =>
+		database?.inbox.contextRecord(tx, {
+			originKey: topicKey,
+			messageId: "-100777:9",
+			authorId: "external-bot-1",
+			authorName: "Other Bot",
+			authorIsBot: true,
+			body: "한국어 봇 루트입니다.",
+		}),
+	);
+	expect(database.inbox.latestHumanBody(topicKey)).toBeUndefined();
+});
+
+test("latestHumanBody rejects legacy NULL context-only roots with unknown provenance and bot or gateway roots", async () => {
+	database = await open();
+	const parentKey = originKey({ platform: "slack", kind: "channel", conversationId: "C-legacy" });
+	const legacyUnknownKey = originKey({
+		platform: "slack",
+		kind: "thread",
+		conversationId: "C-legacy:1700.400",
+		parentId: "C-legacy",
+	});
+	database.transaction((tx) =>
+		database?.inbox.contextRecord(tx, {
+			originKey: parentKey,
+			messageId: "C-legacy:1700.400",
+			authorId: "U-human",
+			authorName: "Alice",
+			body: "한국어로 부탁해요.",
+		}),
+	);
+	expect(database.inbox.contextRowByMessage(parentKey, "C-legacy:1700.400")?.author_is_bot).toBeNull();
+	expect(database.inbox.latestHumanBody(legacyUnknownKey)).toBeUndefined();
+
+	database.transaction((tx) =>
+		database?.inbox.contextRecord(tx, {
+			originKey: parentKey,
+			messageId: "C-legacy:1700.401",
+			authorId: "external-bot-1",
+			authorName: "Other Bot",
+			authorIsBot: true,
+			body: "봇 루트입니다.",
+		}),
+	);
+	expect(
+		database.inbox.latestHumanBody(
+			originKey({ platform: "slack", kind: "thread", conversationId: "C-legacy:1700.401", parentId: "C-legacy" }),
+		),
+	).toBeUndefined();
+
+	database.transaction((tx) =>
+		database?.inbox.contextRecord(tx, {
+			originKey: parentKey,
+			messageId: "C-legacy:1700.402",
+			authorName: "you (posted here from another conversation)",
+			body: "Gateway 루트입니다.",
+		}),
+	);
+	expect(
+		database.inbox.latestHumanBody(
+			originKey({ platform: "slack", kind: "thread", conversationId: "C-legacy:1700.402", parentId: "C-legacy" }),
+		),
+	).toBeUndefined();
+});
+
+test("latestHumanBody ignores newer legacy unknown-provenance context over prior human evidence", async () => {
+	database = await open();
+	const origin = { platform: "discord" as const, kind: "channel" as const, conversationId: "legacy-provenance-order" };
+	const key = originKey(origin);
+	database.transaction((tx) =>
+		database?.inbox.enqueue(tx, {
+			messageId: "older-human-english",
+			originKey: key,
+			originRefJson: JSON.stringify(origin),
+			body: "Please summarize the deployment status.",
+			engagementJson: JSON.stringify({ mentioned: true, group: true, authorId: "human-1" }),
+			receivedAt: "2026-01-01T00:00:00.000Z",
+		}),
+	);
+	database.transaction((tx) =>
+		database?.inbox.contextRecord(tx, {
+			messageId: "newer-legacy-bot",
+			originKey: key,
+			authorId: "external-bot-1",
+			authorName: "Other Bot",
+			body: "한국어 봇 메시지입니다.",
+			receivedAt: "2026-01-01T00:01:00.000Z",
+		}),
+	);
+	expect(database.inbox.contextRowByMessage(key, "newer-legacy-bot")?.author_is_bot).toBeNull();
+	expect(database.inbox.latestHumanBody(key)).toBe("Please summarize the deployment status.");
+});
+
+test("latestHumanBody resolves the latest human across inbound and conversation context", async () => {
+	database = await open();
+	const origin = { platform: "discord" as const, kind: "channel" as const, conversationId: "context-order" };
+	const key = originKey(origin);
+	database.transaction((tx) =>
+		database?.inbox.enqueue(tx, {
+			messageId: "older-engaged-english",
+			originKey: key,
+			originRefJson: JSON.stringify(origin),
+			body: "Please summarize the deployment status.",
+			engagementJson: JSON.stringify({ mentioned: true, group: true, authorId: "human-1" }),
+			receivedAt: "2026-01-01T00:00:00.000Z",
+		}),
+	);
+	database.transaction((tx) =>
+		database?.inbox.contextRecord(tx, {
+			messageId: "newer-unengaged-korean",
+			originKey: key,
+			authorId: "human-1",
+			authorName: "Alice",
+			authorIsBot: false,
+			body: "한국어로 부탁해요.",
+			receivedAt: "2026-01-01T00:01:00.000Z",
+		}),
+	);
+	expect(database.inbox.latestHumanBody(key)).toBe("한국어로 부탁해요.");
+
+	database.transaction((tx) =>
+		database?.inbox.contextRecord(tx, {
+			messageId: "even-newer-bot",
+			originKey: key,
+			authorId: "external-bot-1",
+			authorName: "Other Bot",
+			authorIsBot: true,
+			body: "Bot message.",
+			receivedAt: "2026-01-01T00:02:00.000Z",
+		}),
+	);
+	database.transaction((tx) =>
+		database?.inbox.contextRecord(tx, {
+			messageId: "reaction/add/m1/human-1/thumbsup/2026-01-01",
+			originKey: key,
+			authorId: "human-1",
+			authorName: "Alice",
+			authorIsBot: false,
+			body: "[reaction] reacted 👍",
+			receivedAt: "2026-01-01T00:03:00.000Z",
+		}),
+	);
+	expect(database.inbox.latestHumanBody(key)).toBe("한국어로 부탁해요.");
+
+	database.transaction((tx) =>
+		database?.inbox.contextRecord(tx, {
+			messageId: "post/delivery-1",
+			originKey: key,
+			authorName: "you (posted here from another conversation)",
+			body: "Gateway message.",
+			receivedAt: "2026-01-01T00:04:00.000Z",
+		}),
+	);
+	expect(database.inbox.latestHumanBody(key)).toBe("한국어로 부탁해요.");
+});
+
+test("latestHumanBody follows a declined edit's updated context body over its stale inbound row", async () => {
+	database = await open();
+	const origin = { platform: "discord" as const, kind: "channel" as const, conversationId: "declined-language-edit" };
+	const key = originKey(origin);
+	database.transaction((tx) =>
+		database?.inbox.enqueue(tx, {
+			messageId: "edited-human-message",
+			originKey: key,
+			originRefJson: JSON.stringify(origin),
+			body: "Please review the deployment status.",
+			engagementJson: JSON.stringify({ mentioned: true, group: true, authorId: "human-1" }),
+			receivedAt: "2026-01-01T00:00:00.000Z",
+		}),
+	);
+	database.transaction((tx) =>
+		database?.inbox.contextRecord(tx, {
+			messageId: "edited-human-message",
+			originKey: key,
+			authorId: "human-1",
+			authorName: "Alice",
+			authorIsBot: false,
+			body: "Please review the deployment status.",
+			receivedAt: "2026-01-01T00:00:00.000Z",
+		}),
+	);
+	// chat.edit updates the editable context row before engagement declines it.
+	database.transaction((tx) =>
+		database?.inbox.updateContextBody(tx, key, "edited-human-message", "배포 상태를 검토해 주세요."),
+	);
+	expect(database.inbox.latestHumanBody(key)).toBe("배포 상태를 검토해 주세요.");
+});
+
 test("hasThreadTurns returns false when no trigger/steer turns with send_attempted_at exist on origin", async () => {
 	database = await open();
 	const threadOriginKey = originKey({

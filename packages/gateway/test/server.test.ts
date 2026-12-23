@@ -7355,6 +7355,52 @@ for (const fixture of [
 	});
 }
 
+test("gateway does not inherit a restart drain that its receipt already records as released", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-released-drain-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+	};
+	const stackPath = join(directory, "restart-stack.json");
+	await writeFile(
+		stackPath,
+		JSON.stringify({
+			id: "released-drain",
+			state: "running",
+			drainPrepared: true,
+			drainReleased: true,
+		}),
+		{ mode: 0o600 },
+	);
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => "reply",
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	let client: Awaited<ReturnType<typeof connect>> | undefined;
+	try {
+		server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+		client = await connect(config.socketPath);
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		client.send({ v: "0.1", type: "request", id: "released", verb: "gateway.status" });
+		await client.waitForFrame("released");
+		const released = client.frames.find((frame) => frame.id === "released")?.result.readiness;
+		expect(released.failure?.code).not.toBe("restart_drain_held");
+	} finally {
+		client?.close();
+		await server?.stop();
+		server = undefined;
+	}
+});
+
 test("sweep bounds: a persona sweep still in flight is not started again by the next tick", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-reconcile-sweep-"));
 	const config: GatewayConfig = {

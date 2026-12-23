@@ -25,6 +25,15 @@ export const MIN_GJC_VERSION = "0.18.9";
  */
 export const VERIFIED_GJC_THROUGH = "0.23";
 
+/**
+ * First GJC release that may carry the durable session exit receipt global
+ * operations (`exit_receipt` and `acknowledge_exit_receipt`, gajae-code#8620).
+ * No release through 0.23.4 includes them, including the
+ * pinned 0.23.3; newer runtimes are still probed once per broker generation
+ * because GJC advertises no global-operation capability list.
+ */
+export const SESSION_EXIT_RECEIPT_MIN_GJC_VERSION = "0.23.5";
+
 function versionParts(version: string): [number, number, number] | undefined {
 	const match = /(\d+)\.(\d+)\.(\d+)/.exec(version);
 	return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : undefined;
@@ -38,6 +47,18 @@ export function isVerifiedGjcVersion(version: string, verifiedThrough = VERIFIED
 	const [major, minor] = parts;
 	const [maxMajor, maxMinor] = [Number(ceiling[1]), Number(ceiling[2])];
 	return major < maxMajor || (major === maxMajor && minor <= maxMinor);
+}
+
+/** True when `version` is not known to predate the exit receipt operations. An unknown version is left to runtime detection. */
+export function gjcMaySupportSessionExitReceipts(version: string | undefined): boolean {
+	if (version === undefined) return true;
+	const parts = versionParts(version);
+	const floor = versionParts(SESSION_EXIT_RECEIPT_MIN_GJC_VERSION);
+	if (!parts || !floor) return true;
+	for (let index = 0; index < 3; index++) {
+		if (parts[index]! !== floor[index]!) return parts[index]! > floor[index]!;
+	}
+	return true;
 }
 
 /**

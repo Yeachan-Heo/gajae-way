@@ -365,6 +365,8 @@ export function testOnlyBrokerDependencies(
 						: [],
 			});
 		}
+		if (args.includes("session.exit_receipt")) return success({ receipt: null });
+		if (args.includes("session.acknowledge_exit_receipt")) return success({ acknowledged: true });
 		if (args.includes("session.close")) return success({ closed: true });
 		if (args.includes("session.resume")) return success({ resumed: true });
 		if (args[2] === "inspect") {

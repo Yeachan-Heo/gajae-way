@@ -5,6 +5,7 @@ import { homeLayout } from "@gajae-gateway/home";
 import type { ChatMessagePayload, ChatProgressPayload, Frame } from "@gajae-gateway/protocol";
 import { readAuthCredentialData } from "../broker-agent/agent-db";
 import { resolveBrokerAgentDataSource } from "../broker-agent/allowlist";
+import { withMainThreadOperation } from "../main-thread-activity";
 
 /**
  * Outbound secret redaction: the last step before a chat-bound frame leaves the
@@ -759,40 +760,42 @@ export function secretForms(value: string): string[] {
 }
 
 export function collectSecretValues(sources: SecretSources): Set<string> {
-	const values = new Set<string>();
-	const add = (value: unknown) => {
-		if (typeof value !== "string") return;
-		const trimmed = value.trim();
-		if (normalize(trimmed).length > 0) values.add(trimmed);
-	};
-	const explicit = new Set(sources.envNames);
-	for (const [name, value] of Object.entries(sources.env))
-		if (explicit.has(name) || (SECRET_ENV_NAME.test(name) && !POINTER_ENV_NAME.test(name))) add(value);
-	const files: string[] = [];
-	for (const path of sources.files) listFiles(path, 0, files);
-	for (const file of files) {
-		try {
-			addContent(readFileSync(file, "utf8"), add);
-		} catch {
-			// Unreadable or vanished between listing and reading: next reload retries.
+	return withMainThreadOperation("secret_guard.collect_values", () => {
+		const values = new Set<string>();
+		const add = (value: unknown) => {
+			if (typeof value !== "string") return;
+			const trimmed = value.trim();
+			if (normalize(trimmed).length > 0) values.add(trimmed);
+		};
+		const explicit = new Set(sources.envNames);
+		for (const [name, value] of Object.entries(sources.env))
+			if (explicit.has(name) || (SECRET_ENV_NAME.test(name) && !POINTER_ENV_NAME.test(name))) add(value);
+		const files: string[] = [];
+		for (const path of sources.files) listFiles(path, 0, files);
+		for (const file of files) {
+			try {
+				addContent(readFileSync(file, "utf8"), add);
+			} catch {
+				// Unreadable or vanished between listing and reading: next reload retries.
+			}
 		}
-	}
-	for (const database of new Set([sources.gjcDatabase, sources.operatorDatabase])) {
-		if (!database) continue;
-		try {
-			for (const data of readAuthCredentialData(database)) addContent(data, add);
-		} catch {
-			// No agent.db yet, or no auth table: nothing to index.
+		for (const database of new Set([sources.gjcDatabase, sources.operatorDatabase])) {
+			if (!database) continue;
+			try {
+				for (const data of readAuthCredentialData(database)) addContent(data, add);
+			} catch {
+				// No agent.db yet, or no auth table: nothing to index.
+			}
 		}
-	}
-	if (sources.dynamicValues) {
-		try {
-			for (const value of sources.dynamicValues()) add(value);
-		} catch {
-			// A closed or unavailable backing store must not break outbound redaction.
+		if (sources.dynamicValues) {
+			try {
+				for (const value of sources.dynamicValues()) add(value);
+			} catch {
+				// A closed or unavailable backing store must not break outbound redaction.
+			}
 		}
-	}
-	return values;
+		return values;
+	});
 }
 
 function listFiles(path: string, depth: number, out: string[]): void {
