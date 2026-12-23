@@ -4703,7 +4703,23 @@ class OriginActor {
 		await this.#acknowledgePendingExitReceipt(turn.opRef, pending);
 	}
 
+	#retirePendingExitReceiptAck(opRef: string, pending: PendingExitReceiptAck, reason: string): void {
+		this.#clearPendingExitReceiptAck(opRef, pending.receiptId);
+		this.#manager.log(
+			`session_exit_receipt_ack_retired origin=${this.originKey} session=${pending.sessionId} receipt=${pending.receiptId} reason=${reason}`,
+			"warn",
+		);
+	}
+
 	async #acknowledgePendingExitReceipt(opRef: string, pending: PendingExitReceiptAck): Promise<void> {
+		const database = this.#manager.database;
+		// A quarantine cutover retires every session it resets. The broker cannot
+		// acknowledge an old-authority session under the new authority, so retire
+		// its stale marker without recording a false acknowledgement.
+		if (database.bindings.isRetiredSession(pending.sessionId)) {
+			this.#retirePendingExitReceiptAck(opRef, pending, "cutover_retired_session");
+			return;
+		}
 		const port = this.#manager.port;
 		// No port support means no confirmed acknowledgement; keep the marker so a
 		// later capable runtime can retry it.
@@ -4716,7 +4732,15 @@ class OriginActor {
 			});
 			if (acknowledged) this.#clearPendingExitReceiptAck(opRef, pending.receiptId);
 		} catch (error) {
-			if (error instanceof BrokerAuthorityError) throw error;
+			if (error instanceof BrokerAuthorityError) {
+				// Isolation per marker: an unowned session cannot be acknowledged under
+				// the current authority, and must not abort its origin's reconciliation.
+				if (error.code === "unowned_session") {
+					this.#retirePendingExitReceiptAck(opRef, pending, "unowned_session");
+					return;
+				}
+				throw error;
+			}
 			this.#manager.log(
 				`session_exit_receipt_ack_failed origin=${this.originKey} session=${pending.sessionId} receipt=${pending.receiptId} detail=${safeDiagnostic(error)}`,
 				"warn",
