@@ -1214,27 +1214,16 @@ describe("monitor update", () => {
 		expect(result.errors).toEqual([]);
 	});
 
-	test("refuses a canonicalRepository update when the gateway lacks monitor.canonical-repository", async () => {
-		const result = await run(
-			[["monitor-42", "--json", '{"canonicalRepository":"acme/clawhip"}']],
-			["gateway.core", "monitor.publication"],
-		);
-		expect(result.requests).toEqual([]);
-		expect(result.errors).toHaveLength(1);
-		expect(result.errors[0]).toContain("monitor.canonical-repository");
-		expect(result.exitCode).toBe(1);
-	});
-
-	test("sends a canonicalRepository update after capability negotiation", async () => {
+	test("rejects a canonicalRepository update without connecting", async () => {
 		const result = await run(
 			[["monitor-42", "--json", '{"canonicalRepository":"acme/clawhip"}']],
 			["gateway.core", "monitor.canonical-repository"],
 		);
-		expect(result.requests).toEqual([
-			{ verb: "monitor.update", params: { monitorId: "monitor-42", canonicalRepository: "acme/clawhip" } },
-		]);
-		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
-		expect(result.errors).toEqual([]);
+		expect(result.requests).toEqual([]);
+		expect(result.errors).toHaveLength(1);
+		expect(result.errors[0]).toContain("create a new monitor ID");
+		expect(result.exitCode).toBe(1);
+		expect(result.connections).toBe(0);
 	});
 
 	const invalidCases: Array<[string, string[]]> = [

@@ -2870,6 +2870,69 @@ test("dispose keeps case-distinct local repository paths separate", async () => 
 	expect(reverse.job("release").state).toBe("awaiting_operator");
 });
 
+test.skipIf(process.platform === "win32")(
+	"dispose keeps POSIX paths with literal backslashes distinct from slash-separated paths",
+	async () => {
+		const backslashLane = await disposableFixture(false, {
+			name: "release",
+			repositoryPath: "/srv/acme\\repo",
+			owner: origin,
+			fixtureOptions: { ownerTarget: () => origin },
+		});
+		const slashMonitor = createMonitorFixture(backslashLane, {
+			id: "monitor-slash-repo",
+			name: "repo-followup-repo",
+			eventType: "repo-followup.repo.hourly",
+			channelId: "clawhip-channel",
+			canonicalRepository: "/srv/acme/repo",
+		});
+		backslashLane.port.setHostExited(backslashLane.sessionId, true);
+		await expect(
+			backslashLane.manager.dispose({ ...backslashLane.params, callerSessionId: slashMonitor.sessionId }),
+		).rejects.toThrow("owning");
+		expect(backslashLane.job("release").state).toBe("awaiting_operator");
+
+		const slashLane = await disposableFixture(false, {
+			name: "release",
+			repositoryPath: "/srv/acme/sub/repo",
+			owner: origin,
+			fixtureOptions: { ownerTarget: () => origin },
+		});
+		const backslashMonitor = createMonitorFixture(slashLane, {
+			id: "monitor-backslash-repo",
+			name: "repo-followup-repo",
+			eventType: "repo-followup.repo.hourly",
+			channelId: "clawhip-channel",
+			canonicalRepository: "/srv/acme\\sub/repo",
+		});
+		slashLane.port.setHostExited(slashLane.sessionId, true);
+		await expect(
+			slashLane.manager.dispose({ ...slashLane.params, callerSessionId: backslashMonitor.sessionId }),
+		).rejects.toThrow("owning");
+		expect(slashLane.job("release").state).toBe("awaiting_operator");
+	},
+);
+
+test("dispose allows a one-segment absolute local repository path", async () => {
+	const f = await disposableFixture(false, {
+		name: "release",
+		repositoryPath: "/repo",
+		owner: origin,
+		fixtureOptions: { ownerTarget: () => origin },
+	});
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-root-repo",
+		name: "repo-followup-repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "repo-channel",
+		canonicalRepository: "/repo",
+	});
+	f.port.setHostExited(f.sessionId, true);
+	const result = await f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId });
+	expect(result.disposition.actor).toBe(originKey(monitor.origin));
+	expect(f.job("release").state).toBe("disposed");
+});
+
 test("dispose keeps local .git and non-.git repository paths distinct", async () => {
 	const f = await disposableFixture(false, {
 		name: "release",

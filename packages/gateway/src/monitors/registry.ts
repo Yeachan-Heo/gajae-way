@@ -241,7 +241,6 @@ const MONITOR_UPDATE_FIELDS = new Set([
 	"procedureFiles",
 	"publication",
 	"changeOnlyPolicy",
-	"canonicalRepository",
 ]);
 /** Durable unresolved interval recorded when a native checkpoint cannot be admitted as trusted evidence. */
 export interface MonitorCoverageObligation {
@@ -289,7 +288,7 @@ export class MonitorRegistry {
 		const canonicalRepository =
 			spec.canonicalRepository === undefined ? undefined : normalizeRepositoryIdentity(spec.canonicalRepository);
 		if (spec.canonicalRepository !== undefined && canonicalRepository === undefined)
-			throw new Error("monitor canonicalRepository must identify an owner/repo repository");
+			throw new Error("monitor canonicalRepository must identify a canonical repository identity");
 		const procedureFiles = spec.procedureFiles?.length ? spec.procedureFiles.map((file) => file.trim()) : undefined;
 		const reportTo = spec.reportTo !== undefined ? spec.reportTo : defaultReportTo(spec.channelTarget);
 		const publication = spec.publication ?? legacyPublication(spec.channelTarget);
@@ -460,8 +459,6 @@ export class MonitorRegistry {
 		params: MonitorUpdateParams,
 		options: {
 			readonly pendingSessionReset?: boolean;
-			/** Only an explicit server-derived operator authority grants canonical repository scope. */
-			readonly canonicalRepositoryAuthority?: boolean;
 			/** Runs inside the update transaction, after all mutations and before commit. */
 			readonly beforeCommit?: (updated: MonitorRecord) => void;
 		} = {},
@@ -469,8 +466,10 @@ export class MonitorRegistry {
 		if (!params || typeof params !== "object" || typeof params.monitorId !== "string" || !params.monitorId)
 			throw new Error("monitorId is required");
 		const { monitorId, schedule, ...patch } = params;
-		if (options.canonicalRepositoryAuthority !== true && Object.hasOwn(patch, "canonicalRepository"))
-			throw new Error("monitor canonicalRepository requires operator authority");
+		if (Object.hasOwn(patch, "canonicalRepository"))
+			throw new Error(
+				"monitor canonicalRepository is immutable for an existing monitor; create a new monitor ID to bind or change repository scope",
+			);
 		for (const field of Object.keys(patch))
 			if (!MONITOR_UPDATE_FIELDS.has(field)) throw new Error(`unknown monitor update field: ${field}`);
 		if (schedule !== undefined && typeof schedule !== "string") throw new Error("monitor schedule must be a string");
@@ -506,27 +505,7 @@ export class MonitorRegistry {
 			const instruction = Object.hasOwn(patch, "instruction")
 				? patch.instruction?.trim() || undefined
 				: current.instruction;
-			const hasCanonicalPatch = Object.hasOwn(patch, "canonicalRepository");
-			if (
-				hasCanonicalPatch &&
-				(patch.canonicalRepository === null || patch.canonicalRepository === undefined) &&
-				current.canonicalRepository !== undefined
-			)
-				throw new Error("monitor canonicalRepository cannot be cleared once set");
-			const canonicalRepository = hasCanonicalPatch
-				? patch.canonicalRepository === null || patch.canonicalRepository === undefined
-					? undefined
-					: typeof patch.canonicalRepository === "string"
-						? normalizeRepositoryIdentity(patch.canonicalRepository)
-						: undefined
-				: current.canonicalRepository;
-			if (
-				hasCanonicalPatch &&
-				patch.canonicalRepository !== null &&
-				patch.canonicalRepository !== undefined &&
-				canonicalRepository === undefined
-			)
-				throw new Error("monitor canonicalRepository must identify an owner/repo repository");
+			const canonicalRepository = current.canonicalRepository;
 			if (patch.procedureFiles !== undefined) validateProcedureFiles(patch.procedureFiles);
 			const procedureFiles = Object.hasOwn(patch, "procedureFiles")
 				? patch.procedureFiles?.length
@@ -578,12 +557,6 @@ export class MonitorRegistry {
 			};
 			if (typeof updated.enabled !== "boolean") throw new Error("monitor enabled must be a boolean");
 			validateSpec(updated);
-			// Repository scope is immutable for a monitor ID: an in-flight turn from the
-			// old scope must never inherit disposal authority for a replacement scope.
-			if (hasCanonicalPatch && canonicalRepository !== current.canonicalRepository)
-				throw new Error(
-					"monitor canonicalRepository is immutable for an existing monitor; create a new monitor ID to change repository scope",
-				);
 			// Never persist the inferred mode as an explicit publication on unrelated edits.
 			const publicationJson =
 				patch.publication !== undefined
@@ -678,9 +651,7 @@ export class MonitorRegistry {
 			if (updated.continuousCoverage) this.#database.core.metaSet(coverageKey, "true");
 			else this.#database.core.metaDelete(coverageKey);
 			const canonicalProvenanceKey = monitorCanonicalRepositoryProvenanceMetaKey(current.monitorId);
-			if (canonicalRepository !== undefined && (hasCanonicalPatch || current.canonicalRepository === undefined))
-				this.#database.core.metaSet(canonicalProvenanceKey, "operator");
-			else if (canonicalRepository === undefined) this.#database.core.metaDelete(canonicalProvenanceKey);
+			if (canonicalRepository === undefined) this.#database.core.metaDelete(canonicalProvenanceKey);
 			if (binding !== undefined) {
 				if (binding.raw === null) this.#database.core.metaDelete(reportToKey);
 				else this.#database.core.metaSet(reportToKey, binding.raw);
@@ -1020,9 +991,10 @@ export function validateSpec(spec: MonitorSpec, options: { checkCoverageCheckpoi
 		throw new Error("monitor changeOnlyPolicy must be a boolean");
 	if (spec.canonicalRepository !== undefined) {
 		if (typeof spec.canonicalRepository !== "string")
-			throw new Error("monitor canonicalRepository must identify an owner/repo repository");
+			throw new Error("monitor canonicalRepository must identify a canonical repository identity");
 		const identity = normalizeRepositoryIdentity(spec.canonicalRepository);
-		if (identity === undefined) throw new Error("monitor canonicalRepository must identify an owner/repo repository");
+		if (identity === undefined)
+			throw new Error("monitor canonicalRepository must identify a canonical repository identity");
 		const tokens = monitorRepoFollowupTokens(spec.name, Array.isArray(spec.eventTypes) ? spec.eventTypes : []);
 		if (tokens.length === 0)
 			throw new Error("monitor canonicalRepository requires a repo-followup monitor name or event type");

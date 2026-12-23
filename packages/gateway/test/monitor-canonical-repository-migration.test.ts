@@ -11,6 +11,10 @@ import {
 } from "../src/repository-identity";
 import { LATEST_SCHEMA_VERSION, Store } from "../src/store";
 
+function updateWithCanonical(registry: MonitorRegistry, monitorId: string, canonicalRepository: string | null) {
+	return registry.update({ monitorId, canonicalRepository } as never);
+}
+
 test("schema 67 databases migrate cleanly to nullable monitor canonical repository identity", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-canonical-repo-migration-"));
 	const path = join(directory, "gateway.db");
@@ -56,13 +60,7 @@ test("schema 67 databases migrate cleanly to nullable monitor canonical reposito
 		try {
 			const reopenedRegistry = new MonitorRegistry(reopened);
 			expect(() =>
-				reopenedRegistry.update(
-					{
-						monitorId: created.monitorId,
-						canonicalRepository: "https://github.com/Acme/Clawhip.git",
-					},
-					{ canonicalRepositoryAuthority: true },
-				),
+				updateWithCanonical(reopenedRegistry, created.monitorId, "https://github.com/Acme/Clawhip.git"),
 			).toThrow("immutable");
 			expect(reopened.monitors.row(created.monitorId)?.canonical_repository).toBeNull();
 			const bound = reopenedRegistry.add(
@@ -76,24 +74,8 @@ test("schema 67 databases migrate cleanly to nullable monitor canonical reposito
 			);
 			expect(bound.canonicalRepository).toBe(":remote:github.com/acme/clawhip");
 			expect(reopened.monitors.row(bound.monitorId)?.canonical_repository).toBe(":remote:github.com/acme/clawhip");
-			expect(() =>
-				reopenedRegistry.update(
-					{
-						monitorId: bound.monitorId,
-						canonicalRepository: "clawhip",
-					},
-					{ canonicalRepositoryAuthority: true },
-				),
-			).toThrow("canonicalRepository");
-			expect(() =>
-				reopenedRegistry.update(
-					{
-						monitorId: bound.monitorId,
-						canonicalRepository: null,
-					},
-					{ canonicalRepositoryAuthority: true },
-				),
-			).toThrow("cannot be cleared");
+			expect(() => updateWithCanonical(reopenedRegistry, bound.monitorId, "clawhip")).toThrow("canonicalRepository");
+			expect(() => updateWithCanonical(reopenedRegistry, bound.monitorId, null)).toThrow("create a new monitor ID");
 			expect(reopened.monitors.row(bound.monitorId)?.canonical_repository).toBe(":remote:github.com/acme/clawhip");
 		} finally {
 			reopened.close();
@@ -196,6 +178,35 @@ test("raw SCP Remote: input stays distinct from internal typed identities", () =
 	expect(repositoryIdentitiesMatch(github, "https://github.com/Acme/Repo.git")).toBe(true);
 });
 
+test.skipIf(process.platform === "win32")(
+	"POSIX local repository paths keep literal backslashes and allow one-segment absolute roots",
+	() => {
+		const backslash = normalizeRepositoryIdentity("/srv/acme\\repo");
+		const slash = normalizeRepositoryIdentity("/srv/acme/repo");
+		expect(backslash).toBe(":local:srv/acme\\repo");
+		expect(slash).toBe(":local:srv/acme/repo");
+		expect(backslash).not.toBe(slash);
+		expect(repositoryIdentitiesMatch("/srv/acme\\repo", "/srv/acme/repo")).toBe(false);
+		expect(repositoryPathMatchesIdentity("/srv/acme\\repo", slash!)).toBe(false);
+		expect(repositoryPathMatchesIdentity("/srv/acme/repo", backslash!)).toBe(false);
+		expect(repositoryPathMatchesIdentity("/srv/acme\\repo", backslash!)).toBe(true);
+		expect(normalizeRepositoryIdentity("file:///srv/acme%5Crepo")).toBe(backslash);
+		expect(normalizeRepositoryIdentity("file:///srv/acme/repo")).toBe(slash);
+		expect(normalizeRepositoryIdentity("~/acme\\repo")).not.toBe(normalizeRepositoryIdentity("~/acme/repo"));
+
+		const rootRepo = normalizeRepositoryIdentity("/repo");
+		expect(rootRepo).toBe(":local:repo");
+		expect(normalizeRepositoryIdentity(rootRepo!)).toBe(rootRepo);
+		expect(repositoryIdentitiesMatch("/repo", "/repo")).toBe(true);
+		expect(repositoryPathMatchesIdentity("/repo", rootRepo!)).toBe(true);
+		expect(repositoryPathMatchesIdentity("/other/repo", rootRepo!)).toBe(false);
+		// Remote and bare-token identities still require owner/repository segments.
+		expect(normalizeRepositoryIdentity("acme")).toBeUndefined();
+		expect(normalizeRepositoryIdentity("https://github.com/repo")).toBeUndefined();
+		expect(normalizeRepositoryIdentity("git@github.com:repo")).toBeUndefined();
+	},
+);
+
 test("monitor canonicalRepository rejects a contradictory event token", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-canonical-repo-tokens-"));
 	const path = join(directory, "gateway.db");
@@ -235,13 +246,10 @@ test("monitor canonicalRepository rejects a contradictory event token", async ()
 				{ canonicalRepositoryAuthority: true },
 			);
 			expect(() =>
-				registry.update(
-					{
-						monitorId: created.monitorId,
-						eventTypes: ["repo-followup.repo.hourly", "repo-followup.other.hourly"],
-					},
-					{ canonicalRepositoryAuthority: true },
-				),
+				registry.update({
+					monitorId: created.monitorId,
+					eventTypes: ["repo-followup.repo.hourly", "repo-followup.other.hourly"],
+				}),
 			).toThrow("agree");
 		} finally {
 			store.close();
@@ -340,24 +348,11 @@ test("monitor creation accepts canonical repository URL, SCP remote and local pa
 				},
 				{ canonicalRepositoryAuthority: true },
 			);
-			expect(() =>
-				registry.update(
-					{ monitorId: bounded.monitorId, canonicalRepository: null },
-					{ canonicalRepositoryAuthority: true },
-				),
-			).toThrow("cannot be cleared");
-			expect(() =>
-				registry.update(
-					{ monitorId: bounded.monitorId, canonicalRepository: "acme/other" },
-					{ canonicalRepositoryAuthority: false },
-				),
-			).toThrow("operator authority");
-			expect(() =>
-				registry.update(
-					{ monitorId: bounded.monitorId, canonicalRepository: "acme/other" },
-					{ canonicalRepositoryAuthority: true },
-				),
-			).toThrow("agree");
+			expect(() => updateWithCanonical(registry, bounded.monitorId, null)).toThrow("create a new monitor ID");
+			expect(() => updateWithCanonical(registry, bounded.monitorId, "acme/other")).toThrow("immutable");
+			expect(registry.update({ monitorId: bounded.monitorId, enabled: false })?.canonicalRepository).toBe(
+				":remote:/acme/clawhip",
+			);
 		} finally {
 			store.close();
 		}
@@ -366,7 +361,7 @@ test("monitor creation accepts canonical repository URL, SCP remote and local pa
 	}
 });
 
-test("monitor canonical repository scope cannot be replaced under an existing monitor ID", async () => {
+test("monitor canonical repository scope is immutable and not writable through update", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-canonical-repo-immutable-"));
 	const path = join(directory, "gateway.db");
 	try {
@@ -383,30 +378,35 @@ test("monitor canonical repository scope cannot be replaced under an existing mo
 				{ canonicalRepositoryAuthority: true },
 			);
 			expect(created.canonicalRepository).toBe(":remote:github.com/org-a/repo");
-			expect(() =>
-				registry.update(
-					{ monitorId: created.monitorId, canonicalRepository: "https://github.com/org-b/repo.git" },
-					{ canonicalRepositoryAuthority: true },
-				),
-			).toThrow("immutable");
+			expect(() => updateWithCanonical(registry, created.monitorId, "git@github.com:ORG-A/Repo.git")).toThrow(
+				"create a new monitor ID",
+			);
+			expect(() => updateWithCanonical(registry, created.monitorId, "https://github.com/org-b/repo.git")).toThrow(
+				"immutable",
+			);
 			expect(store.monitors.row(created.monitorId)?.canonical_repository).toBe(":remote:github.com/org-a/repo");
-			expect(
-				registry.update(
-					{ monitorId: created.monitorId, canonicalRepository: "git@github.com:ORG-A/Repo.git" },
-					{ canonicalRepositoryAuthority: true },
-				)?.canonicalRepository,
-			).toBe(":remote:github.com/org-a/repo");
+			expect(registry.update({ monitorId: created.monitorId, enabled: false })?.canonicalRepository).toBe(
+				":remote:github.com/org-a/repo",
+			);
+			const rebound = registry.add(
+				{
+					name: "repo-followup-repo",
+					trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },
+					eventTypes: ["repo-followup.repo.hourly"],
+					canonicalRepository: "https://github.com/org-b/repo.git",
+				},
+				{ canonicalRepositoryAuthority: true },
+			);
+			expect(rebound.monitorId).not.toBe(created.monitorId);
+			expect(rebound.canonicalRepository).toBe(":remote:github.com/org-b/repo");
 			const legacy = registry.add({
 				name: "repo-followup-other",
 				trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },
 				eventTypes: ["repo-followup.other.hourly"],
 			});
-			expect(() =>
-				registry.update(
-					{ monitorId: legacy.monitorId, canonicalRepository: "https://github.com/org-a/other.git" },
-					{ canonicalRepositoryAuthority: true },
-				),
-			).toThrow("immutable");
+			expect(() => updateWithCanonical(registry, legacy.monitorId, "https://github.com/org-a/other.git")).toThrow(
+				"immutable",
+			);
 			expect(store.monitors.row(legacy.monitorId)?.canonical_repository).toBeNull();
 		} finally {
 			store.close();

@@ -1,5 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { CAPABILITIES, decodeFrame, negotiate, PROFILE_VERSION, SUPPORTED_PROFILE_VERSIONS } from "../src/index";
+import {
+	CAPABILITIES,
+	decodeFrame,
+	type MonitorUpdateParams,
+	negotiate,
+	PROFILE_VERSION,
+	SUPPORTED_PROFILE_VERSIONS,
+} from "../src/index";
 import priorClientHello from "./fixtures/prior-client-hello-0.1.json";
 
 /**
@@ -59,6 +66,12 @@ describe("profile v1 freeze", () => {
 			expect(rejected.code).toBe("missing_required_capability");
 			expect(rejected.detail).toContain("work.retire.preserve");
 		}
+	});
+
+	test("monitor.update contract leaves immutable canonicalRepository out of writable fields", () => {
+		type UpdateHasCanonicalRepository = "canonicalRepository" extends keyof MonitorUpdateParams ? true : false;
+		const writableCanonicalRepository: UpdateHasCanonicalRepository = false;
+		expect(writableCanonicalRepository).toBe(false);
 	});
 
 	test("monitor canonical repository identity is advertised and fenced by negotiation", () => {

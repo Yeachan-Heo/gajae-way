@@ -28,7 +28,7 @@ export const CAPABILITIES = [
 	"monitor.change-only",
 	/** Explicit monitor publication modes and targets (publication). */
 	"monitor.publication",
-	/** Operator-bound canonical repository identity on repo-followup monitors (canonicalRepository). */
+	/** Operator-bound canonical repository identity on repo-followup monitor creation (canonicalRepository). */
 	"monitor.canonical-repository",
 	/** Evidence-backed operator resolution of a held monitor side-effect settlement. */
 	"monitor.settlement",

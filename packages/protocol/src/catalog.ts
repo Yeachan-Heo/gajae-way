@@ -800,7 +800,15 @@ export interface MonitorSpec {
 	 * suppressed per monitor, target origin and fact. See issue #930.
 	 */
 	readonly changeOnlyPolicy?: boolean;
-	/** Canonical lowercased `owner/repo` repository identity this repo-followup monitor's scope is bound to. */
+	/**
+	 * Opaque typed canonical repository identity binding this repo-followup
+	 * monitor's disposal scope. Returned forms are `:remote:<host>/<path>` for a
+	 * hosted remote, `:remote:/<owner>/<repo>` for a hostless bare token, and
+	 * `:local:<path>` for an absolute local path (including `~` expansion and
+	 * decoded `file://` URLs). It is not a plain `owner/repo` string. Set only when
+	 * creating the monitor with operator authority; the scope is immutable for an
+	 * existing monitor ID, so bind or change it by creating a new monitor ID.
+	 */
 	readonly canonicalRepository?: string;
 	readonly enabled?: boolean;
 }
@@ -825,11 +833,14 @@ export interface MonitorInvalidRecord {
 	readonly loadable: boolean;
 }
 
+/**
+ * Writable monitor fields for an existing monitor ID. Repository scope
+ * (`canonicalRepository`) is intentionally absent: it is immutable once the
+ * monitor exists, and binding or changing it requires a new monitor ID.
+ */
 export interface MonitorUpdateParams
 	extends Partial<Omit<MonitorSpec, "trigger" | "contextRollTokens" | "canonicalRepository">> {
 	readonly monitorId: string;
-	/** Canonical `owner/repo` repository identity for a repo-followup monitor; cannot clear an existing identity. */
-	readonly canonicalRepository?: string | null;
 	/** Null clears the observed-usage roll threshold on update. */
 	readonly contextRollTokens?: number | null;
 	/** Replace the trigger spec; use schedule to change only a cron schedule. */

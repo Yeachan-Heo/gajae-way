@@ -6611,6 +6611,11 @@ test("monitor.add and monitor.update require owner operator authority for hosted
 			expect(adapterUpdate).toMatchObject({ error: { code: "unauthorized" } });
 			const ownerUpdate = await request(owner, "monitor.update", { monitorId, enabled: false });
 			expect(ownerUpdate?.error).toBeUndefined();
+			const ownerCanonicalUpdate = await request(owner, "monitor.update", {
+				monitorId,
+				canonicalRepository: "acme/other",
+			});
+			expect(ownerCanonicalUpdate).toMatchObject({ error: { code: "invalid_params" } });
 		} finally {
 			owner.close();
 		}
@@ -6625,6 +6630,77 @@ test("monitor.add and monitor.update require owner operator authority for hosted
 		other.close();
 		invalid.close();
 		adapter.close();
+		f.client.close();
+	}
+});
+
+test("monitor.list and monitor.inspect redact local canonical repository identities from non-operators", async () => {
+	const f = await workSocketFixture();
+	const ownerOrigin = { platform: "discord", kind: "channel", conversationId: "results" } as const;
+	const otherOrigin = {
+		platform: "discord",
+		kind: "dm",
+		conversationId: "other-monitor-reader",
+		peerId: "other",
+	} as const;
+	const ownerKey = originKey(ownerOrigin);
+	const otherKey = originKey(otherOrigin);
+	await f.port.bind({ originKey: ownerKey, epoch: 0, repo: directory });
+	await f.port.bind({ originKey: otherKey, epoch: 0, repo: directory });
+	let sequence = 0;
+	const request = async (client: Awaited<ReturnType<typeof connect>>, verb: string, params: unknown) => {
+		const id = `monitor-read-${sequence++}`;
+		client.send({ v: "0.1", type: "request", id, verb, params });
+		await waitFrame(client.frames, id);
+		return client.frames.find((frame) => frame.id === id);
+	};
+	const connectSession = async (sessionToken: string) => {
+		const client = await connect(f.config.socketPath);
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"], sessionToken } });
+		await waitFor(client.frames, 1);
+		return client;
+	};
+	const localAdded = await request(f.client, "monitor.add", {
+		name: "repo-followup-repo",
+		trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },
+		eventTypes: ["repo-followup.repo.hourly"],
+		canonicalRepository: "/srv/private/repo",
+	});
+	expect(localAdded?.error).toBeUndefined();
+	const localId = localAdded?.result?.monitorId as string;
+	const remoteAdded = await request(f.client, "monitor.add", {
+		name: "repo-followup-remote",
+		trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },
+		eventTypes: ["repo-followup.remote.hourly"],
+		canonicalRepository: "https://github.com/acme/remote.git",
+	});
+	expect(remoteAdded?.error).toBeUndefined();
+	const remoteId = remoteAdded?.result?.monitorId as string;
+	const operatorList = await request(f.client, "monitor.list", {});
+	const operatorLocal = operatorList?.result?.monitors?.find((monitor: any) => monitor.monitorId === localId);
+	expect(operatorLocal?.canonicalRepository).toBe(":local:srv/private/repo");
+	const other = await connectSession(sessionPrincipalToken(f.database, otherKey, 0));
+	const owner = await connectSession(sessionPrincipalToken(f.database, ownerKey, 0));
+	try {
+		const otherList = await request(other, "monitor.list", {});
+		const otherLocal = otherList?.result?.monitors?.find((monitor: any) => monitor.monitorId === localId);
+		expect(otherLocal).toBeDefined();
+		expect(otherLocal?.canonicalRepository).toBeUndefined();
+		const otherRemote = otherList?.result?.monitors?.find((monitor: any) => monitor.monitorId === remoteId);
+		expect(otherRemote?.canonicalRepository).toBe(":remote:github.com/acme/remote");
+		const otherInspectLocal = await request(other, "monitor.inspect", { monitorId: localId });
+		expect(otherInspectLocal?.error).toBeUndefined();
+		expect(otherInspectLocal?.result?.monitor?.canonicalRepository).toBeUndefined();
+		const otherInspectRemote = await request(other, "monitor.inspect", { monitorId: remoteId });
+		expect(otherInspectRemote?.result?.monitor?.canonicalRepository).toBe(":remote:github.com/acme/remote");
+		const ownerList = await request(owner, "monitor.list", {});
+		const ownerLocal = ownerList?.result?.monitors?.find((monitor: any) => monitor.monitorId === localId);
+		expect(ownerLocal?.canonicalRepository).toBe(":local:srv/private/repo");
+		const ownerInspectLocal = await request(owner, "monitor.inspect", { monitorId: localId });
+		expect(ownerInspectLocal?.result?.monitor?.canonicalRepository).toBe(":local:srv/private/repo");
+	} finally {
+		other.close();
+		owner.close();
 		f.client.close();
 	}
 });

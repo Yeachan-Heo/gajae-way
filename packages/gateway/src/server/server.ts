@@ -2123,6 +2123,17 @@ function scheduleProjection(monitor: MonitorRecord, now: Date): MonitorScheduleP
 	};
 }
 
+function monitorForReader(monitor: MonitorRecord, operatorAuthority: boolean): MonitorRecord {
+	if (
+		operatorAuthority ||
+		monitor.canonicalRepository === undefined ||
+		!monitor.canonicalRepository.startsWith(":local:")
+	)
+		return monitor;
+	const { canonicalRepository: _redacted, ...redacted } = monitor;
+	return redacted;
+}
+
 function monitorOperatorAuthority(connection: Connection, database: Store, runtime: Runtime): boolean {
 	const principal = connection.sessionPrincipal;
 	if (principal === undefined && connection.sessionTokenDeclared === true) return false;
@@ -3083,7 +3094,6 @@ async function handleRequest(
 						trigger?: unknown;
 						schedule?: unknown;
 						continuousCoverage?: unknown;
-						canonicalRepository?: unknown;
 				  }
 				| undefined;
 			const has = (key: string) => params !== null && params !== undefined && Object.hasOwn(params, key);
@@ -3106,18 +3116,8 @@ async function handleRequest(
 					monitorRepoFollowupParams(prospectiveName, prospectiveEventTypes))
 			)
 				throw new ProtocolError("unauthorized", "repo-followup monitor.update requires operator authority");
-			if (
-				!canonicalAuthority &&
-				params !== null &&
-				typeof params === "object" &&
-				Object.hasOwn(params, "canonicalRepository") &&
-				params.canonicalRepository !== undefined
-			)
-				throw new ProtocolError("unauthorized", "monitor canonicalRepository requires operator authority");
 			try {
-				const monitor = runtime.registry.update(request.params as never, {
-					canonicalRepositoryAuthority: canonicalAuthority,
-				});
+				const monitor = runtime.registry.update(request.params as never);
 				if (!monitor) throw new Error("unknown monitorId");
 				runtime.monitors.refreshBindReadiness();
 				connection.write({
@@ -3134,7 +3134,8 @@ async function handleRequest(
 		}
 		case "monitor.list": {
 			const now = new Date();
-			const monitors = runtime.registry.list();
+			const operatorAuthority = monitorOperatorAuthority(connection, options.database, runtime);
+			const monitors = runtime.registry.list().map((monitor) => monitorForReader(monitor, operatorAuthority));
 			const schedules = Object.fromEntries(
 				monitors.map((monitor) => [monitor.monitorId, scheduleProjection(monitor, now)] as const),
 			);
@@ -3154,6 +3155,7 @@ async function handleRequest(
 			if (typeof monitorId !== "string") throw new ProtocolError("invalid_params", "unknown monitorId");
 			const monitor = runtime.registry.get(monitorId);
 			if (!monitor) throw new ProtocolError("invalid_params", "unknown monitorId");
+			const operatorAuthority = monitorOperatorAuthority(connection, options.database, runtime);
 			const recentEvents = options.database.monitors.eventRows(monitorId, "newest", true, 100).map((row) => {
 				const recovery = options.database.monitors.eventRecovery(row.event_id);
 				const settlement = options.database.monitors.eventSettlement(row.event_id);
@@ -3178,7 +3180,7 @@ async function handleRequest(
 				type: "response",
 				id: request.id,
 				result: {
-					monitor,
+					monitor: monitorForReader(monitor, operatorAuthority),
 					schedule: scheduleProjection(monitor, new Date()),
 					recentEvents,
 					coverage: coveragePage(options.database.monitors.coverage(monitorId), offset),

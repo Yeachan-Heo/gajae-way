@@ -394,6 +394,10 @@ function parseMonitorUpdateArgs(args: readonly string[]): ParsedMonitorUpdateArg
 				throw new Error(MONITOR_UPDATE_USAGE);
 			}
 			if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new Error(MONITOR_UPDATE_USAGE);
+			if (Object.hasOwn(parsed, "canonicalRepository"))
+				throw new Error(
+					"monitor canonicalRepository is immutable for an existing monitor; create a new monitor ID to bind or change repository scope",
+				);
 			jsonPatch = parsed as Omit<MonitorUpdateParams, "monitorId">;
 		} else if (option === "--schedule") {
 			const value = options[++i];
@@ -1513,7 +1517,6 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 						const params = update.params as {
 							changeOnlyPolicy?: unknown;
 							publication?: unknown;
-							canonicalRepository?: unknown;
 						};
 						if (params.changeOnlyPolicy === true && !client.negotiatedCapabilities.includes("monitor.change-only"))
 							throw new Error(
@@ -1527,15 +1530,6 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 						)
 							throw new Error(
 								"gateway does not support explicit monitor publication (missing capability monitor.publication); restart it on a newer build first",
-							);
-						if (
-							params !== null &&
-							typeof params === "object" &&
-							Object.hasOwn(params, "canonicalRepository") &&
-							!client.negotiatedCapabilities.includes("monitor.canonical-repository")
-						)
-							throw new Error(
-								"gateway does not support canonicalRepository (missing capability monitor.canonical-repository); restart it on a newer build first",
 							);
 						console.log(JSON.stringify(await client.request<{ monitorId: string }>("monitor.update", params)));
 					} else if (command === "list") {
