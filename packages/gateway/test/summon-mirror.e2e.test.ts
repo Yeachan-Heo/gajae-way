@@ -107,6 +107,26 @@ function rows(originKey: string) {
 	return database!.outbox.rows().filter((row) => row.origin_key === originKey);
 }
 
+function messages(client: { frames: any[] }): any[] {
+	return client.frames.filter((frame: any) => frame.type === "event" && frame.event === "chat.message");
+}
+
+/** Non-reaction chat.message events actually broadcast to this client for the parent root. */
+function parentSends(client: { frames: any[] }): any[] {
+	return messages(client).filter(
+		(frame) => frame.payload.origin?.conversationId === PARENT && !frame.payload.reaction,
+	);
+}
+
+async function confirmDelivery(
+	client: { send(value: unknown): void; frames: any[] },
+	requestId: string,
+	deliveryId: string,
+): Promise<void> {
+	client.send({ v: "0.1", type: "request", id: requestId, verb: "delivery.confirm", params: { deliveryId } });
+	await eventually(() => client.frames.some((frame) => frame.id === requestId), "delivery.confirm did not respond");
+}
+
 async function eventually(predicate: () => boolean, message: string, attempts = 400): Promise<void> {
 	for (let attempt = 0; attempt < attempts; attempt++) {
 		if (predicate()) return;
@@ -325,3 +345,106 @@ test("a pending thread-root summon mirror delivers exactly once after a gateway 
 	// the same deterministic (thread, target) id instead of creating a second.
 	expect(rows(PARENT_KEY)).toHaveLength(1);
 }, 20_000);
+
+test("a mirror already sent and confirmed is never resent when the trigger's own completion record is lost before a restart: exactly one actual send to the parent root across both processes", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const bind = port.bind.bind(port);
+	const resume = port.resume.bind(port);
+	const client1 = await startGateway(port, mirrorConfig);
+	const send = await startSummonTurn(port, client1);
+	const finalText = "완료된 라운드 답변입니다.";
+	port.complete(send.opRef, finalText);
+
+	// (1) The mirror is ACTUALLY sent to the parent channel root over the real
+	// adapter client connection (not just recorded as a DB row), and the adapter
+	// confirms it, exactly as a real Discord send+ack round trip would.
+	await eventually(() => parentSends(client1).length === 1, "mirror was not actually sent to the parent root");
+	const mirrorEvent = parentSends(client1)[0]!;
+	expect(mirrorEvent.payload.text).toBe(finalText);
+	const deliveryId = mirrorEvent.payload.deliveryId as string;
+	expect(deliveryId).toBe(deterministicSummonMirrorDeliveryId(THREAD_KEY, PARENT_KEY));
+	await confirmDelivery(client1, "confirm-mirror", deliveryId);
+	expect(database!.outbox.get(deliveryId)?.state).toBe("confirmed");
+	await eventually(() => database!.inbox.nonterminalTurns(THREAD_KEY).length === 0, "summon turn never settled");
+
+	// (2) Simulate the exact crash window the reviewer asked for: the send (and
+	// its confirm) survived to disk, but the trigger row's OWN completion record
+	// did not. Reset ONLY the trigger row back to its pre-completion shape (the
+	// same shape the existing restart test reaches naturally by never calling
+	// complete()); the already-confirmed delivery row is untouched. On restart,
+	// recovery sees a nonterminal trigger again and replays the identical
+	// finished answer from scratch through the full terminal delivery path.
+	const resetTrigger = database!.core
+		.groupDb("inbox")
+		.prepare(
+			"UPDATE inbound_messages SET state = 'pending', turn_state = 'accepted', terminal_delivery_id = NULL WHERE message_id = ?",
+		);
+	database!.transaction((tx) => resetTrigger.run(tx, THREAD_ID));
+	expect(database!.inbox.nonterminalTurns(THREAD_KEY)).toHaveLength(1);
+	const dbPathBeforeRestart = join(directory, "gateway.db");
+	await server!.stop();
+	server = undefined;
+	database = undefined;
+	port.seedOperation(send.opRef, send.sessionId, "terminal_ok", finalText);
+	port.bind = bind;
+	port.resume = resume;
+	const client2 = await startGateway(port, mirrorConfig);
+	expect(join(directory, "gateway.db")).toBe(dbPathBeforeRestart);
+	await eventually(
+		() => database!.inbox.nonterminalTurns(THREAD_KEY).length === 0,
+		"recovered summon turn never completed",
+		2_000,
+	);
+	// Give any (incorrect) resend a moment to arrive before counting.
+	await Bun.sleep(150);
+
+	// (3) Exactly one actual outbound send to the parent root, counted across
+	// BOTH client connections / BOTH gateway processes — never two, even though
+	// the delivery ledger's own idempotent create is now exercised a second time
+	// AND the startup redelivery sweep runs against this origin's other pending
+	// (local, non-mirror) delivery.
+	const totalParentSends = parentSends(client1).length + parentSends(client2).length;
+	expect(totalParentSends).toBe(1);
+	expect(rows(PARENT_KEY)).toHaveLength(1);
+	expect(rows(PARENT_KEY)[0]?.delivery_id).toBe(deliveryId);
+	expect(database!.outbox.get(deliveryId)?.state).toBe("confirmed");
+}, 20_000);
+
+test("after the turn is fully settled, redelivering the identical summon message after a restart does not mirror again", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const bind = port.bind.bind(port);
+	const resume = port.resume.bind(port);
+	const client1 = await startGateway(port, mirrorConfig);
+	const send = await startSummonTurn(port, client1);
+	port.complete(send.opRef, "정상적으로 끝난 답변.");
+	await eventually(() => rows(PARENT_KEY).length === 1, "mirror was not sent");
+	await eventually(() => database!.inbox.nonterminalTurns(THREAD_KEY).length === 0, "summon turn never settled");
+	expect(database!.inbox.turnRow(send.opRef)?.turn_state).toBe("done");
+
+	await server!.stop();
+	server = undefined;
+	database = undefined;
+	port.bind = bind;
+	port.resume = resume;
+	const client2 = await startGateway(port, mirrorConfig);
+
+	// The adapter (Discord backfill/reconnect) redelivers the exact same summon
+	// message id after the restart; this must not open a new turn or mirror again.
+	client2.send({
+		v: "0.1",
+		type: "request",
+		id: "summon-redelivered",
+		verb: "chat.send",
+		params: {
+			origin: { platform: "discord", kind: "thread", conversationId: THREAD_ID, parentId: PARENT },
+			text: "무슨 일이야?",
+			messageId: THREAD_ID,
+			recovery: true,
+			engagement: { mentioned: false, group: true, authorId: SUMMON_AUTHOR },
+		},
+	});
+	await eventually(() => client2.frames.some((frame) => frame.id === "summon-redelivered"), "redelivery did not respond");
+	await Bun.sleep(150);
+	expect(port.sends).toHaveLength(1);
+	expect(rows(PARENT_KEY)).toHaveLength(1);
+});
