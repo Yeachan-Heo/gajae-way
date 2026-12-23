@@ -252,6 +252,55 @@ test("a matching exit-receipt acknowledgement is persisted on bounded escalation
 	}
 });
 
+test("an unconfirmed exit-receipt acknowledgement survives terminal completion and is retried once (#1043)", async () => {
+	const f = await heldOrigin("terminal-ack-survives", { heldForMs: 11 * MINUTE, live: false });
+	const receipt = f.port.setExitReceipt(f.binding.sessionId, {
+		hostIncarnation: "linux:1001",
+		reason: "process_exited",
+	});
+	const ackKey = `session-exit-receipt-ack:${f.heldOpRef}`;
+	const acknowledge = f.port.acknowledgeExitReceipt.bind(f.port);
+	let failAck = true;
+	let successfulAcks = 0;
+	f.port.acknowledgeExitReceipt = async (input) => {
+		if (failAck) throw new Error("ack transport failed");
+		await acknowledge(input);
+		successfulAcks++;
+	};
+	await f.manager.stop();
+	const first = f.startManager();
+	try {
+		await first.recover();
+		await until(() => f.port.sends.length === 1);
+		expect(f.db.core.metaGet(ackKey)).toBeDefined();
+		// The held turn settles terminally while its acknowledgement still fails.
+		f.port.setSessionState(f.binding.sessionId, { live: true });
+		f.port.seedAcceptedSend({ sessionId: f.binding.sessionId, repo: "", text: "", opRef: f.heldOpRef });
+		f.port.complete(f.heldOpRef, "late answer");
+		await first.reconcile(f.originKey);
+		await until(() => f.db.inbox.turnRow(f.heldOpRef)?.turn_state === "done");
+		expect(f.db.core.metaGet(ackKey)).toBeDefined();
+		expect(f.port.acknowledgedExitReceipts).not.toContain(receipt.receiptId);
+		expect(successfulAcks).toBe(0);
+		failAck = false;
+		await first.reconcile(f.originKey);
+		await until(() => f.port.acknowledgedExitReceipts.includes(receipt.receiptId));
+		expect(f.db.core.metaGet(ackKey)).toBeUndefined();
+		expect(successfulAcks).toBe(1);
+	} finally {
+		await first.stop();
+	}
+	const restarted = f.startManager();
+	try {
+		await restarted.recover();
+		await restarted.reconcile(f.originKey);
+		expect(successfulAcks).toBe(1);
+		expect(f.db.core.metaGet(ackKey)).toBeUndefined();
+	} finally {
+		await restarted.stop();
+	}
+});
+
 test("negative liveness after a broker restart without an exact exit receipt still holds until unresolvedHoldMs (#970)", async () => {
 	const f = await heldOrigin("broker-restart-no-receipt", { heldForMs: 30_000, live: false });
 	try {
