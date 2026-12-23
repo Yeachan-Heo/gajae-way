@@ -1341,7 +1341,13 @@ export interface LaneCapacityDetail {
  * op identities.
  */
 export type WorkRunResult =
-	| { readonly held: true; readonly jobId: string; readonly state: string; readonly reason: string }
+	| {
+			readonly held: true;
+			readonly jobId: string;
+			readonly state: string;
+			readonly reason: string;
+			readonly reasonCode?: string;
+	  }
 	| {
 			readonly held: false;
 			readonly text: string;
