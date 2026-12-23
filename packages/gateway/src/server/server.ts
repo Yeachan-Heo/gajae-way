@@ -25,6 +25,8 @@ import {
 	MAX_FRAME_BYTES,
 	type MonitorEventOperatorResult,
 	type MonitorEventRecord,
+	type MonitorEventSettlement,
+	type MonitorEventSettlementPublic,
 	type MonitorRecord,
 	type MonitorScheduleProjection,
 	negotiate,
@@ -103,6 +105,7 @@ import { MONITOR_REPORT_MESSAGE_ID_PREFIX, MonitorPropagator } from "../monitors
 import { MonitorRegistry } from "../monitors/registry";
 import { MonitorRuntime } from "../monitors/runtime";
 import { DEFAULT_CRON_CATCH_UP, nextCronFire } from "../monitors/triggers/cron";
+import { verifyOperatorToken } from "../operator-auth";
 import { backupDatabase, integrityDatabase } from "../ops/backup";
 import { cycleResponse, RuntimeCycleProjector } from "../ops/cycle";
 import { OriginSilentAlerter } from "../ops/origin-silent";
@@ -2101,6 +2104,14 @@ function localCronFireTime(at: Date, timezone: string): string {
 	return `${part("year")}-${part("month")}-${part("day")} ${part("hour")}:${part("minute")}:${part("second")}`;
 }
 
+function monitorSettlementProjection(settlement: MonitorEventSettlement): MonitorEventSettlementPublic {
+	const { resolution, ...base } = settlement;
+	return {
+		...base,
+		...(resolution ? { resolution: { scan: resolution.scan, resolvedAt: resolution.resolvedAt } } : {}),
+	};
+}
+
 function scheduleProjection(monitor: MonitorRecord, now: Date): MonitorScheduleProjection {
 	if (monitor.trigger.kind !== "cron") return { effectiveTimezone: null, nextFireAt: null };
 	const timezone = monitor.trigger.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -3145,6 +3156,7 @@ async function handleRequest(
 			if (!monitor) throw new ProtocolError("invalid_params", "unknown monitorId");
 			const recentEvents = options.database.monitors.eventRows(monitorId, "newest", true, 100).map((row) => {
 				const recovery = options.database.monitors.eventRecovery(row.event_id);
+				const settlement = options.database.monitors.eventSettlement(row.event_id);
 				return {
 					eventId: row.event_id,
 					monitorId: row.monitor_id,
@@ -3152,6 +3164,7 @@ async function handleRequest(
 					firedAt: row.fired_at,
 					stage: row.stage,
 					...(recovery ? { recovery } : {}),
+					...(settlement ? { settlement: monitorSettlementProjection(settlement) } : {}),
 					...(row.procedure_json ? { procedure: JSON.parse(row.procedure_json) } : {}),
 					...(row.skipped_by ? { skippedBy: row.skipped_by } : {}),
 					...(options.database.bindings.isQuarantined("monitor", row.event_id)
@@ -3223,6 +3236,25 @@ async function handleRequest(
 				throw new ProtocolError("invalid_params", `${request.verb} requires a non-empty eventId`);
 			const result: MonitorEventOperatorResult =
 				request.verb === "monitor.settle" ? runtime.monitors.settle(eventId) : runtime.monitors.retry(eventId);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
+		case "monitor.resolve": {
+			const params = request.params as { eventId?: unknown; evidence?: unknown; operatorToken?: unknown } | undefined;
+			if (!verifyOperatorToken(params?.operatorToken))
+				throw new ProtocolError("unauthorized", "monitor.resolve requires a valid operator token");
+			if (connection.adapterDeclared || connection.sessionPrincipal !== undefined)
+				throw new ProtocolError(
+					"unauthorized",
+					"monitor.resolve requires operator authority and is not available to adapter or hosted persona session connections",
+				);
+			const eventId = params?.eventId;
+			if (typeof eventId !== "string" || eventId.trim().length === 0)
+				throw new ProtocolError("invalid_params", "monitor.resolve requires a non-empty eventId");
+			const evidence = params?.evidence;
+			if (typeof evidence !== "string" || evidence.trim().length === 0)
+				throw new ProtocolError("invalid_params", "monitor.resolve requires non-empty evidence");
+			const result: MonitorEventOperatorResult = await runtime.monitors.resolve(eventId, evidence);
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
 		}

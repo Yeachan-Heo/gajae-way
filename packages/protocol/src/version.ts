@@ -30,6 +30,8 @@ export const CAPABILITIES = [
 	"monitor.publication",
 	/** Operator-bound canonical repository identity on repo-followup monitors (canonicalRepository). */
 	"monitor.canonical-repository",
+	/** Evidence-backed operator resolution of a held monitor side-effect settlement. */
+	"monitor.settlement",
 	/** work.retire preserves unlanded worktrees and managed repositories before rotating a lane binding. */
 	"work.retire.preserve",
 ] as const;
