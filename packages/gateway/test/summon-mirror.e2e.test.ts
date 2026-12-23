@@ -77,7 +77,7 @@ async function startGateway(port: ScriptedSessionPort, mirrorChannels?: GatewayC
 	attachTestBrokerOwnership(database, port, join(directory, "agent"));
 	server = await startUnixServer({ config, database, sessionPort: port, onStop: () => database?.close() });
 	const client = await connect(config.socketPath);
-	client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+	client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"], adapter: { platform: "discord" } } });
 	for (let attempt = 0; attempt < 60 && client.frames.length < 1; attempt++) await Bun.sleep(5);
 	return client;
 }
@@ -417,7 +417,8 @@ test("after the turn is fully settled, redelivering the identical summon message
 	const client1 = await startGateway(port, mirrorConfig);
 	const send = await startSummonTurn(port, client1);
 	port.complete(send.opRef, "정상적으로 끝난 답변.");
-	await eventually(() => rows(PARENT_KEY).length === 1, "mirror was not sent");
+	await eventually(() => parentSends(client1).length === 1, "mirror was not sent");
+	await confirmDelivery(client1, "confirm-mirror", parentSends(client1)[0]!.payload.deliveryId as string);
 	await eventually(() => database!.inbox.nonterminalTurns(THREAD_KEY).length === 0, "summon turn never settled");
 	expect(database!.inbox.turnRow(send.opRef)?.turn_state).toBe("done");
 
@@ -446,5 +447,32 @@ test("after the turn is fully settled, redelivering the identical summon message
 	await eventually(() => client2.frames.some((frame) => frame.id === "summon-redelivered"), "redelivery did not respond");
 	await Bun.sleep(150);
 	expect(port.sends).toHaveLength(1);
+	expect(parentSends(client1).length + parentSends(client2).length).toBe(1);
 	expect(rows(PARENT_KEY)).toHaveLength(1);
 });
+
+// Known limit: delivery is at-least-once. A gateway that dies after the platform
+// accepted the mirror but before `delivery.confirm` cannot tell that apart from
+// a send that never happened, so it replays the row, labelled as a possible duplicate.
+test("a mirror sent but not confirmed before a restart IS resent once, flagged as a possible duplicate", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const client1 = await startGateway(port, mirrorConfig);
+	const send = await startSummonTurn(port, client1);
+	port.complete(send.opRef, "확인 전에 죽는 답변");
+	await eventually(() => parentSends(client1).length === 1, "mirror was not actually sent to the parent root");
+	const deliveryId = parentSends(client1)[0]!.payload.deliveryId as string;
+	await eventually(() => database!.inbox.nonterminalTurns(THREAD_KEY).length === 0, "summon turn never settled");
+	client1.send({ v: "0.1", type: "request", id: "inflight-mirror", verb: "delivery.inflight", params: { deliveryId } });
+	await eventually(() => database!.outbox.get(deliveryId)?.state === "inflight", "delivery was not marked inflight");
+
+	await server!.stop();
+	server = undefined;
+	database = undefined;
+	const client2 = await startGateway(port, mirrorConfig);
+	await eventually(() => parentSends(client2).length === 1, "unconfirmed mirror was not replayed", 2_000);
+
+	expect(parentSends(client2)[0]!.payload.deliveryId).toBe(deliveryId);
+	expect(parentSends(client2)[0]!.payload.redelivered).toBe(true);
+	expect(parentSends(client2)[0]!.payload.duplicateWarning).toBe(true);
+	expect(rows(PARENT_KEY)).toHaveLength(1);
+}, 20_000);
