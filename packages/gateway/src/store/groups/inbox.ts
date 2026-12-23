@@ -946,7 +946,12 @@ export class InboxGroup {
 		const row = this.#db
 			.prepare(
 				`SELECT body FROM (
-					SELECT body, received_at, 0 AS source_rank, rowid AS source_order
+					SELECT COALESCE((
+						SELECT c.body FROM conversation_context c
+						WHERE c.origin_key = inbound_messages.origin_key
+							AND c.message_id = inbound_messages.message_id
+							AND c.author_is_bot = 0
+					), body) AS body, received_at, 0 AS source_rank, rowid AS source_order
 					FROM inbound_messages
 					WHERE origin_key = ? AND source = 'platform'
 						AND COALESCE(json_extract(engagement_json, '$.authorIsBot'), 0) <> 1

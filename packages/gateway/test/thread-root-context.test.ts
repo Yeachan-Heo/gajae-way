@@ -321,6 +321,38 @@ test("latestHumanBody resolves the latest human across inbound and conversation 
 	expect(database.inbox.latestHumanBody(key)).toBe("한국어로 부탁해요.");
 });
 
+test("latestHumanBody follows a declined edit's updated context body over its stale inbound row", async () => {
+	database = await open();
+	const origin = { platform: "discord" as const, kind: "channel" as const, conversationId: "declined-language-edit" };
+	const key = originKey(origin);
+	database.transaction((tx) =>
+		database?.inbox.enqueue(tx, {
+			messageId: "edited-human-message",
+			originKey: key,
+			originRefJson: JSON.stringify(origin),
+			body: "Please review the deployment status.",
+			engagementJson: JSON.stringify({ mentioned: true, group: true, authorId: "human-1" }),
+			receivedAt: "2026-01-01T00:00:00.000Z",
+		}),
+	);
+	database.transaction((tx) =>
+		database?.inbox.contextRecord(tx, {
+			messageId: "edited-human-message",
+			originKey: key,
+			authorId: "human-1",
+			authorName: "Alice",
+			authorIsBot: false,
+			body: "Please review the deployment status.",
+			receivedAt: "2026-01-01T00:00:00.000Z",
+		}),
+	);
+	// chat.edit updates the editable context row before engagement declines it.
+	database.transaction((tx) =>
+		database?.inbox.updateContextBody(tx, key, "edited-human-message", "배포 상태를 검토해 주세요."),
+	);
+	expect(database.inbox.latestHumanBody(key)).toBe("배포 상태를 검토해 주세요.");
+});
+
 test("hasThreadTurns returns false when no trigger/steer turns with send_attempted_at exist on origin", async () => {
 	database = await open();
 	const threadOriginKey = originKey({

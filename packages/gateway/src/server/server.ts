@@ -5286,19 +5286,23 @@ async function createInboundTurnLifecycle(
 		return true;
 	};
 	/** One localized source notice per turn for language-blocked posts; the deterministic id survives replay. */
-	const deliverBlockedPostNotice = (final: boolean): void => {
+	const deliverBlockedPostNotice = (final: boolean): boolean => {
 		const notice = runtime.personaSessions.renderConversationNotice("post.withheld.language", undefined, key);
-		if (deliveredParts.includes(notice)) return;
+		if (deliveredParts.includes(notice)) return true;
 		const noticeId = `gw-lw-${createHash("sha256")
 			.update(JSON.stringify([key, input.turn.triggerMessageId, "post-language-withheld"]))
 			.digest("hex")
 			.slice(0, 32)}`;
 		const payload = runtime.delivery.prepare(turnId, origin, notice, inboundThreadRoot, noticeId, final, key);
-		if (!payload) return;
+		if (!payload) {
+			const existingRow = runtime.delivery.get(noticeId);
+			return deliveryIsUsable(existingRow?.state) && deliveryPayloadText(existingRow) === notice;
+		}
 		deliveredParts.push(notice);
 		deliveredIds.push(payload.deliveryId as string);
 		assistantDeliveryStarted = true;
 		broadcastDelivery(runtime, payload);
+		return true;
 	};
 	/**
 	 * `held` is mid-work text the speech gate suppressed: its reactions still
@@ -5576,8 +5580,8 @@ async function createInboundTurnLifecycle(
 			isLegacyTerminalFallbackNotice(planned[0]?.body)
 		)
 			terminalPartOffset = 0;
-		let terminalDeliverySatisfied = !(source === "terminal" && blockedPostSteps.size > 0);
-		let terminalDeliveryPlanned = source === "terminal" && blockedPostSteps.size > 0;
+		let terminalDeliverySatisfied = true;
+		let terminalDeliveryPlanned = false;
 		for (let index = 0; index < planned.length; index++) {
 			const terminalIndex = index + terminalPartOffset;
 			// The per-turn part budget bounds MID-WORK speech only. The terminal
@@ -5733,11 +5737,12 @@ async function createInboundTurnLifecycle(
 		if (source !== "terminal" || !nonLoopback) return delivered;
 		for (const line of watchOutput.watches) watch(line);
 		for (const line of wakeOutput.wakes) wake(line);
+		let blockedHeldPostNoticeAdmitted = true;
 		for (const [postKey, held] of heldPosts) {
 			if (terminalPosts.has(postKey)) continue;
 			if (languageBlockedPost(held.body, held.post)) {
-				deliverBlockedPostNotice(true);
-				return false;
+				if (!deliverBlockedPostNotice(true)) blockedHeldPostNoticeAdmitted = false;
+				continue;
 			}
 			postElsewhere(
 				held.body,
@@ -5773,7 +5778,7 @@ async function createInboundTurnLifecycle(
 			heldNativeMedia.clear();
 			writeMetaList(heldMediaMetaKey, []);
 		}
-		return delivered;
+		return delivered && blockedHeldPostNoticeAdmitted;
 	};
 
 	const startedAt = Date.now();
