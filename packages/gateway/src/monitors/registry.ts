@@ -1023,11 +1023,11 @@ export function validateSpec(spec: MonitorSpec, options: { checkCoverageCheckpoi
 			throw new Error("monitor canonicalRepository must identify an owner/repo repository");
 		const identity = normalizeRepositoryIdentity(spec.canonicalRepository);
 		if (identity === undefined) throw new Error("monitor canonicalRepository must identify an owner/repo repository");
-		const token = monitorRepoFollowupTokens(spec.name, Array.isArray(spec.eventTypes) ? spec.eventTypes : [])[0];
-		if (token === undefined)
+		const tokens = monitorRepoFollowupTokens(spec.name, Array.isArray(spec.eventTypes) ? spec.eventTypes : []);
+		if (tokens.length === 0)
 			throw new Error("monitor canonicalRepository requires a repo-followup monitor name or event type");
-		if (!repositoryTokenMatchesIdentity(token, identity))
-			throw new Error("monitor canonicalRepository must agree with the repo-followup token");
+		if (!tokens.every((token) => repositoryTokenMatchesIdentity(token, identity)))
+			throw new Error("monitor canonicalRepository must agree with every repo-followup token");
 	}
 	if (spec.instruction !== undefined) {
 		if (typeof spec.instruction !== "string") throw new Error("monitor instruction must be a string");

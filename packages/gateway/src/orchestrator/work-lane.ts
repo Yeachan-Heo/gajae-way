@@ -61,6 +61,7 @@ import { verifyOperatorToken } from "../operator-auth";
 import {
 	monitorRepoFollowupTokens,
 	normalizeRepositoryIdentity,
+	repositoryIdentitiesMatch,
 	repositoryPathMatchesIdentity,
 	repositoryTokenMatchesIdentity,
 } from "../repository-identity";
@@ -1235,14 +1236,14 @@ export class WorkLaneManager {
 		if (!monitor) return false;
 		const owner = runtime ? runtimeAuthorizationOwner(runtime) : null;
 		const ownerKey = owner?.kind === "persona" ? owner.originKey : owner?.rootOriginKey;
-		let targetKey: string | undefined;
-		try {
-			const resolved = this.#monitorTargetParent(monitorOrigin);
-			if ("parent" in resolved && resolved.parent.kind === "persona") targetKey = resolved.parent.originKey;
-		} catch {
-			/* An invalid publication target cannot authorize a lane operation. */
-		}
 		const scope = monitorRepoScope(monitor.name, monitor.event_types_json, monitor.canonical_repository);
+		// The caller's event-type session must itself carry a repo-followup token
+		// that agrees with the validated monitor scope; a contradictory sibling
+		// event session cannot inherit the monitor's canonical repository.
+		if (scope?.identity !== undefined) {
+			const callerTokens = monitorRepoFollowupTokens("", [monitorOrigin.conversationId]);
+			if (callerTokens.length !== 1 || !repositoryTokenMatchesIdentity(callerTokens[0]!, scope.identity)) return false;
+		}
 		const repository = job?.lane.repository?.trim();
 		// A shared publication target is delivery scope, not repo ownership. A lane
 		// that persists a repository must prove a full canonical repository identity
@@ -1250,21 +1251,20 @@ export class WorkLaneManager {
 		// one cannot act on it.
 		if (repository) {
 			if (!scope?.identity) return false;
-			return normalizeRepositoryIdentity(repository) === scope.identity;
+			const identity = normalizeRepositoryIdentity(repository);
+			return identity !== undefined && repositoryIdentitiesMatch(identity, scope.identity);
 		}
-		// A recorded lane owner that disagrees with the configured owner cannot be
-		// overridden by a monitor target, lane name or local path. An ownerless
-		// record is still subject to the target check below.
-		if (ownerKey !== undefined && ownerKey !== configuredOwnerKey) return false;
 		// No persisted repository: the monitor must carry an operator-derived,
 		// validated canonical repository identity whose lane name or local path
 		// scope relates to this lane. An unscoped token or legacy NULL-scoped
 		// monitor cannot dispose repository-less lanes.
 		if (scope?.identity === undefined) return false;
 		if (!lanePathOrNameMatchesMonitorScope(name, job, scope)) return false;
-		if (configuredOwnerKey === undefined) return false;
-		if (ownerKey !== undefined) return ownerKey === configuredOwnerKey;
-		return targetKey === configuredOwnerKey;
+		// Ownership provenance is required, not inferred from the monitor's shared
+		// publication target. Missing/unknown owner history (for example a
+		// recovered pre-v21 historical attempt with a null owner) is denied.
+		if (configuredOwnerKey === undefined || ownerKey === undefined) return false;
+		return ownerKey === configuredOwnerKey;
 	}
 	#successorProvenance(name: string): WorkAttemptRuntime["successorOf"] {
 		return this.#db.work.workAttemptLinkedByLane(laneJobIdentity(name).laneKey, "successorOf")?.successorOf;
@@ -6407,7 +6407,9 @@ function monitorRepoScope(
 	if (!token) return undefined;
 	if (canonicalRepository !== null && canonicalRepository !== undefined) {
 		const identity = normalizeRepositoryIdentity(canonicalRepository);
-		if (identity === undefined || !repositoryTokenMatchesIdentity(token, identity)) return undefined;
+		if (identity === undefined) return undefined;
+		const tokens = monitorRepoFollowupTokens(name, monitorTopLevelEventTypes(eventTypesJson));
+		if (!tokens.every((candidate) => repositoryTokenMatchesIdentity(candidate, identity))) return undefined;
 		return { token, identity };
 	}
 	return { token };

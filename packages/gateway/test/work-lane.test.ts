@@ -21,6 +21,7 @@ import {
 	createLaneJobRecord,
 	GjcCliError,
 	LANE_JOB_SCHEMA_VERSION,
+	type LaneJobRecord,
 	OpRefRejectedError,
 	parseLaneJobRecord,
 } from "@gajae-gateway/subsession";
@@ -75,7 +76,7 @@ import {
 	type WorkLaneManagerOptions,
 } from "../src/orchestrator/work-lane";
 import { BrokerAuthorityError, Store } from "../src/store";
-import { WorkAttemptStateError, workAttemptReportId } from "../src/store/groups/work";
+import { WorkAttemptStateError, workAttemptDeliveryId, workAttemptReportId } from "../src/store/groups/work";
 import { hangingStatusRepo, hookPid, pidAlive, untilGone } from "./fixtures/git-hang";
 import {
 	createOwnedSessionFixture,
@@ -2300,6 +2301,7 @@ async function disposableFixture(
 		worktreePath?: string;
 		repository?: string;
 		repositoryPath?: string;
+		owner?: OriginRef;
 		fixtureOptions?: Partial<WorkLaneManagerOptions>;
 	} = {},
 ) {
@@ -2311,30 +2313,100 @@ async function disposableFixture(
 	if (broker) initializeTestBrokerAuthority(f.db, join(f.directory, "agent"));
 	const opRef = `op-${crypto.randomUUID()}`;
 	const sessionId = crypto.randomUUID();
-	const record = closeAttempt({
-		record: appendAttempt(
-			createLaneJobRecord({
-				jobId: laneJobIdentity(name).jobId,
-				branch: `work/${name}`,
-				worktreePath,
-				...(options.repository === undefined ? {} : { repository: options.repository }),
-				...(options.repositoryPath === undefined ? {} : { repositoryPath: options.repositoryPath }),
-			}),
-			{ opRef, sessionId, startedAt: new Date().toISOString() },
-		),
-		opRef,
-		endState: "terminal_uncertain",
-		endedAt: new Date().toISOString(),
+	const baseRecord = createLaneJobRecord({
+		jobId: laneJobIdentity(name).jobId,
+		branch: `work/${name}`,
+		worktreePath,
+		...(options.repository === undefined ? {} : { repository: options.repository }),
+		...(options.repositoryPath === undefined ? {} : { repositoryPath: options.repositoryPath }),
 	});
-	f.db.transaction((tx) => {
-		if (!broker) f.db.bindings.bind(tx, workSessionKey(name), "");
-		f.db.work.putLaneJob(tx, {
-			...record,
-			state: "awaiting_operator",
+	const startedAt = new Date().toISOString();
+	let record: LaneJobRecord;
+	if (options.owner) {
+		const openRecord = appendAttempt(baseRecord, { opRef, sessionId, startedAt });
+		const runtime = {
+			opRef,
+			jobId: openRecord.jobId,
 			laneKey: laneJobIdentity(name).laneKey,
-			json: JSON.stringify({ ...record, state: "awaiting_operator" }),
+			sessionKey: workSessionKey(name),
+			sessionId,
+			epoch: 0,
+			cwd: worktreePath,
+			startedAt,
+			mode: "historical" as const,
+			sendPhase: "uncertain" as const,
+			sendEvidence: null,
+			terminal: null,
+			output: {
+				disposition: "pending" as const,
+				reads: 0,
+				nextReadAt: null,
+				excerpt: null,
+				proof: null,
+				knownSilence: null,
+			},
+			parent: null,
+			authorizationOwner: { kind: "persona" as const, originKey: originKey(options.owner) },
+			reportId: workAttemptReportId(f.db.instanceId, openRecord.jobId, opRef),
+			wakeReportId: null,
+			noticeHash: null,
+			deliveryId: workAttemptDeliveryId(f.db.instanceId, openRecord.jobId, opRef),
+			decision: "undecided" as const,
+			settledAt: null,
+			version: 0,
+		};
+		f.db.transaction((tx) => {
+			if (!broker) f.db.bindings.bind(tx, workSessionKey(name), "");
+			f.db.work.putLaneJob(tx, {
+				...openRecord,
+				laneKey: laneJobIdentity(name).laneKey,
+				json: JSON.stringify(openRecord),
+			});
+			f.db.work.workAttemptPrepare(tx, runtime, openRecord, true);
 		});
-	});
+		const endedAt = new Date().toISOString();
+		record = closeAttempt({ record: openRecord, opRef, endState: "terminal_uncertain", endedAt });
+		const awaiting = { ...record, state: "awaiting_operator" as const };
+		f.db.transaction((tx) => {
+			f.db.work.workAttemptSettle(
+				tx,
+				opRef,
+				0,
+				awaiting,
+				{
+					decision: "no_target",
+					settledAt: endedAt,
+					terminal: { kind: "local", observedAt: endedAt, reasonCode: "host_lost" },
+					output: {
+						disposition: "unavailable",
+						reads: 0,
+						nextReadAt: null,
+						excerpt: null,
+						proof: null,
+						knownSilence: null,
+					},
+				},
+				undefined,
+				{},
+			);
+		});
+	} else {
+		record = closeAttempt({
+			record: appendAttempt(baseRecord, { opRef, sessionId, startedAt }),
+			opRef,
+			endState: "terminal_uncertain",
+			endedAt: new Date().toISOString(),
+		});
+		f.db.transaction((tx) => {
+			if (!broker) f.db.bindings.bind(tx, workSessionKey(name), "");
+			f.db.work.putLaneJob(tx, {
+				...record,
+				state: "awaiting_operator",
+				laneKey: laneJobIdentity(name).laneKey,
+				json: JSON.stringify({ ...record, state: "awaiting_operator" }),
+			});
+		});
+	}
 	return {
 		...f,
 		sessionId,
@@ -2967,6 +3039,7 @@ test("repo monitor local path fallback keeps case-sensitive comparison", async (
 	const allowed = await disposableFixture(false, {
 		name: "release",
 		repositoryPath: join("/tmp", "gajaeway-local-path", "clawhip"),
+		owner: origin,
 		fixtureOptions,
 	});
 	const exact = createMonitorFixture(allowed, {
@@ -3180,12 +3253,13 @@ test("repo monitor full owner/repo token matches a repository-less local lane pa
 	const f = await disposableFixture(false, {
 		name: "release",
 		worktreePath: join("/srv", "acme", "repo"),
+		owner: origin,
 		fixtureOptions: { ownerTarget: () => origin },
 	});
 	const monitor = createMonitorFixture(f, {
 		id: "monitor-acme-repo",
 		name: "repo-followup-acme/repo",
-		eventType: "repo-followup.hourly",
+		eventType: "repo-followup.repo.hourly",
 		channelId: "work-results",
 		target: origin,
 		canonicalRepository: "acme/repo",
@@ -3194,6 +3268,88 @@ test("repo monitor full owner/repo token matches a repository-less local lane pa
 	const result = await f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId });
 	expect(result.disposition.actor).toBe(originKey(monitor.origin));
 	expect(f.job("release").state).toBe("disposed");
+});
+
+test("repo monitor contradictory event token cannot dispose the monitor's canonical lane", async () => {
+	const f = await disposableFixture(false, {
+		name: "release",
+		repository: "https://github.com/acme/clawhip.git",
+	});
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-contradictory",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.other.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "https://github.com/acme/clawhip.git",
+	});
+	f.port.setHostExited(f.sessionId, true);
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId })).rejects.toThrow("owning");
+	expect(f.job("release").state).toBe("awaiting_operator");
+});
+
+test("repo monitor disposal verifies the caller event token agrees with its canonical scope", async () => {
+	const f = await disposableFixture(false, {
+		name: "release",
+		repository: "https://github.com/acme/clawhip.git",
+	});
+	createMonitorFixture(f, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "https://github.com/acme/clawhip.git",
+	});
+	const otherOrigin = monitorSessionOrigin("monitor-clawhip", "repo-followup.other.hourly");
+	const { sessionId: otherSessionId } = bindPrincipal(f, originKey(otherOrigin));
+	f.port.setHostExited(f.sessionId, true);
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: otherSessionId })).rejects.toThrow("owning");
+	expect(f.job("release").state).toBe("awaiting_operator");
+});
+
+test("repo monitor cannot dispose a recovered historical lane with unknown owner provenance", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	const name = "release";
+	const { jobId, laneKey } = laneJobIdentity(name);
+	const sessionId = crypto.randomUUID();
+	const opRef = "old-open-attempt";
+	const repositoryPath = join(f.directory, "acme", "repo");
+	f.db.transaction((tx) => f.db.bindings.bind(tx, workSessionKey(name), sessionId));
+	f.port.setSessionState(sessionId, { repo: f.directory, live: false });
+	const job = appendAttempt(
+		createLaneJobRecord({ jobId, branch: "work/release", worktreePath: f.directory, repositoryPath }),
+		{ opRef, sessionId, startedAt: new Date().toISOString() },
+	);
+	f.db.transaction((tx) => f.db.work.putLaneJob(tx, { ...job, laneKey, json: JSON.stringify(job) }));
+	await f.manager.recover();
+	await until(() => f.db.work.workAttemptGet(opRef)?.settledAt != null);
+	expect(f.db.work.workAttemptGet(opRef)).toMatchObject({ mode: "historical", parent: null });
+	expect(f.db.work.workAttemptGet(opRef)?.authorizationOwner).toBeUndefined();
+	const recovered = parseLaneJobRecord(f.db.work.laneJobJson(jobId)!);
+	const awaiting = { ...recovered, state: "awaiting_operator" as const };
+	f.db.transaction((tx) => {
+		f.db.bindings.bind(tx, workSessionKey(name), "");
+		f.db.work.putLaneJob(tx, { ...awaiting, laneKey, json: JSON.stringify(awaiting) });
+	});
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-repo",
+		name: "repo-followup-repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "work-results",
+		target: origin,
+		canonicalRepository: repositoryPath,
+	});
+	f.port.setHostExited(sessionId, true);
+	await expect(
+		f.manager.dispose({
+			name,
+			opRef,
+			reason: "reviewed",
+			evidence: "decision",
+			key: "historical-owner-missing",
+			callerSessionId: monitor.sessionId,
+		}),
+	).rejects.toThrow("owning");
+	expect(f.job(name).state).toBe("awaiting_operator");
 });
 
 test("repo monitor lane-name prefix cannot override contradictory persisted path evidence", async () => {
@@ -3219,6 +3375,7 @@ test("repo monitor lane-name prefix cannot override contradictory persisted path
 	const allowed = await disposableFixture(false, {
 		name: "group-a-release",
 		worktreePath: join("/srv", "group-a", "team", "repo"),
+		owner: origin,
 		fixtureOptions: { ownerTarget: () => origin },
 	});
 	const matching = createMonitorFixture(allowed, {
