@@ -1172,7 +1172,11 @@ function verifiedBrokerSyncWarning(receipt: RestartReceipt): boolean {
 	return brokerStep?.result === "ok" && brokerStep.agentSync?.error !== undefined && gatewayVerified(receipt);
 }
 
-function finalizeVerifiedBrokerSyncWarning(receipt: RestartReceipt, now: () => number): void {
+function finalizeVerifiedBrokerSyncWarning(
+	receipt: RestartReceipt,
+	now: () => number,
+	drainOutcome: "cancelled" | "transferred",
+): void {
 	const outstanding = receipt.steps.filter((step) => step.result !== "ok" && step.result !== "skipped");
 	const hasFailure = outstanding.some((step) => step.result !== "stale");
 	receipt.state = !hasFailure && outstanding.some((step) => step.result === "stale") ? "stale" : "failed";
@@ -1180,7 +1184,11 @@ function finalizeVerifiedBrokerSyncWarning(receipt: RestartReceipt, now: () => n
 	const diagnostics = outstanding
 		.map((step) => `${step.label} ${step.result}${step.detail === undefined ? "" : `: ${step.detail}`}`)
 		.join("; ");
-	receipt.detail = `${receipt.detail ?? "broker agent synchronization failed"}${diagnostics.length > 0 ? `; ${diagnostics}` : ""}; ${outstanding.length === 0 ? "full stack verified" : "replacement gateway verified"} and restart drain cancellation confirmed`;
+	const drainRelease =
+		drainOutcome === "transferred"
+			? "restart drain ownership transfer acknowledged"
+			: "restart drain cancellation confirmed";
+	receipt.detail = `${receipt.detail ?? "broker agent synchronization failed"}${diagnostics.length > 0 ? `; ${diagnostics}` : ""}; ${outstanding.length === 0 ? "full stack verified" : "replacement gateway verified"} and ${drainRelease}`;
 	for (const step of receipt.steps) {
 		if (step.label !== "dev.gajaeway.broker") continue;
 		delete step.brokerRecoveryState;
@@ -1472,6 +1480,7 @@ async function runRestartStackWithLease(
 	const runSettledCommand = async (
 		command: readonly string[],
 		onTimedOut?: () => Promise<void>,
+		indeterminateOnTimeout = false,
 	): Promise<ServiceCommandOutcome> => {
 		const controller = new AbortController();
 		let timedOut = false;
@@ -1515,6 +1524,10 @@ async function runRestartStackWithLease(
 			);
 		}
 		if (failure instanceof CommandUnsettledError) throw new RestartOperationIndeterminateError(failure.message);
+		if (indeterminateOnTimeout)
+			throw new RestartOperationIndeterminateError(
+				`command timed out after ${commandTimeoutMs}ms: ${command.join(" ")}`,
+			);
 		throw new Error(`command timed out after ${commandTimeoutMs}ms: ${command.join(" ")}`);
 	};
 	const runServiceCommand = async (
@@ -1522,13 +1535,16 @@ async function runRestartStackWithLease(
 		runOptions?: {
 			readonly allowFailure?: boolean;
 			readonly afterSettled?: (outcome: ServiceCommandOutcome) => void | Promise<void>;
+			readonly onStart?: () => void;
 			readonly onTimedOut?: () => Promise<void>;
+			readonly indeterminateOnTimeout?: boolean;
 		},
 	): Promise<ServiceCommandOutcome> => {
 		await assertRestartDrain();
+		runOptions?.onStart?.();
 		let outcome: ServiceCommandOutcome;
 		try {
-			outcome = await runSettledCommand(command, runOptions?.onTimedOut);
+			outcome = await runSettledCommand(command, runOptions?.onTimedOut, runOptions?.indeterminateOnTimeout);
 		} catch (error) {
 			if (error instanceof RestartOperationIndeterminateError) mutation.managerUnsettled = true;
 			throw error;
@@ -1734,9 +1750,17 @@ async function runRestartStackWithLease(
 						"35000",
 					];
 					const provisionOutcome = await runServiceCommand(provisionCommand, {
+						// Provisioning after positive stop evidence is a committed broker
+						// replacement as soon as the command is issued, so a timeout or owner
+						// supersession cannot misclassify it as an uncommitted failure.
+						onStart: () => {
+							if (brokerStopObserved) brokerReplacementProceeded = true;
+						},
+						indeterminateOnTimeout: true,
 						afterSettled: async (outcome) => {
 							if (outcome.kind !== "exited") return;
 							const status = outcome.status;
+							if (status === 4) brokerReplacementProceeded = false;
 							step.agentSync = {
 								command: provisionCommand,
 								exitStatus: status,
@@ -2261,7 +2285,7 @@ async function releaseRestartDrain(
 				// Preserve the provisioning warning and any later step diagnostics
 				// without leaving an inheritable drain after confirmed cancellation
 				// or acknowledged ownership transfer.
-				finalizeVerifiedBrokerSyncWarning(receipt, now);
+				finalizeVerifiedBrokerSyncWarning(receipt, now, drainOutcome);
 				await writeReceipt(options.home, receipt);
 			}
 		} catch (error) {
