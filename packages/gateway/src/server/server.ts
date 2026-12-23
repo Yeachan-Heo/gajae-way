@@ -3670,6 +3670,7 @@ async function sendChat(
 			group?: unknown;
 			authorId?: unknown;
 			authorName?: unknown;
+			authorIsBot?: unknown;
 		};
 		if (
 			typeof contextEngagement?.mentioned !== "boolean" ||
@@ -3687,6 +3688,7 @@ async function sendChat(
 						originKey: key,
 						authorId: contextEngagement.authorId as string,
 						authorName: typeof contextEngagement.authorName === "string" ? contextEngagement.authorName : undefined,
+						authorIsBot: contextEngagement.authorIsBot === true,
 						body: userText,
 						...(contextReceivedAt ? { receivedAt: contextReceivedAt } : {}),
 					}),
