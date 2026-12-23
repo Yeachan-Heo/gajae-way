@@ -891,3 +891,100 @@ test("a crash after the dispatched fence keeps the saved operation and never re-
 		await rm(directory, { recursive: true, force: true });
 	}
 });
+
+test("protocol-failure provenance survives bounded failure-history pruning", async () => {
+	const fixture = await interruptedProtocolFailureFixture("failed", false);
+	try {
+		fixture.database.transaction((tx) => {
+			for (let index = 0; index < 21; index++)
+				fixture.database.monitors.failureRecord(tx, fixture.eventId, "authoring_bind_failed", `later failure ${index}`);
+		});
+		expect(fixture.database.monitors.failure(fixture.eventId)?.protocol_reason).toBeNull();
+		expect(fixture.database.monitors.protocolFailureReason(fixture.eventId)).toBe("protocol_unparseable_json");
+		expect(fixture.database.monitors.eventRecovery(fixture.eventId)?.protocolFailures).toEqual([
+			expect.objectContaining({ reason: "protocol_unparseable_json" }),
+		]);
+		expect(fixture.pipeline.retry(fixture.eventId)).toEqual({
+			eventId: fixture.eventId,
+			done: false,
+			reason: "protocol_failure_unsettled",
+		});
+		await fixture.pipeline.reconcile();
+		expect(fixture.database.monitors.eventGet(fixture.eventId)?.stage).toBe("failed_no_retry");
+		expect(fixture.database.monitors.eventSettlement(fixture.eventId)).toMatchObject({
+			outcome: "side_effects_unverified",
+			committed: false,
+			protocolReason: "protocol_unparseable_json",
+		});
+		expect(fixture.prompts()).toBe(0);
+	} finally {
+		await fixture.cleanup();
+	}
+});
+
+test("legacy failure history at the pruning bound holds without protocol provenance", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-pruned-legacy-"));
+	const repo = join(directory, "workspace");
+	await mkdir(repo, { recursive: true });
+	const database = await Store.open(join(directory, "gateway.db"));
+	const registry = new MonitorRegistry(database);
+	const monitor = registry.add({
+		name: "sns-research-pruned-legacy",
+		trigger: { kind: "cron", schedule: "30 3 * * *", timezone: "UTC" },
+		eventTypes: ["sns.research"],
+		burstPolicy: "serialize",
+	});
+	const eventId = crypto.randomUUID();
+	database.transaction((tx) => {
+		database.monitors.eventCreate(tx, {
+			eventId,
+			monitorId: monitor.monitorId,
+			eventType: "sns.research",
+			payloadJson: "{}",
+			firedAt: new Date().toISOString(),
+		});
+		database.monitors.eventUpdate(tx, eventId, "failed");
+		for (let index = 0; index < 20; index++)
+			database.monitors.failureRecord(tx, eventId, "authoring_bind_failed", `legacy failure ${index}`);
+	});
+	let prompts = 0;
+	const pipeline = new MonitorPropagator({
+		database,
+		registry,
+		sessionPort: sessionPortFromScript({
+			bind: async () => ({ sessionId: "event-session" }),
+			respond: async () => {
+				prompts++;
+				return "[]";
+			},
+		}),
+		repo,
+		memory: { enqueueExistingId() {} } as never,
+		delivery: new DeliveryService(database),
+		emit: () => {},
+	});
+	try {
+		expect(pipeline.retry(eventId)).toEqual({
+			eventId,
+			done: false,
+			reason: "protocol_failure_unsettled",
+		});
+		await pipeline.reconcile();
+		expect(prompts).toBe(0);
+		expect(database.monitors.eventGet(eventId)?.stage).toBe("failed_no_retry");
+		expect(database.monitors.eventSettlement(eventId)).toMatchObject({
+			outcome: "side_effects_unverified",
+			committed: false,
+			protocolReason: "protocol_off_contract",
+		});
+		await expect(pipeline.resolve(eventId, "operator verified no side effects")).resolves.toEqual({
+			eventId,
+			done: true,
+			previousStage: "failed_no_retry",
+		});
+	} finally {
+		await pipeline.drain();
+		database.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});

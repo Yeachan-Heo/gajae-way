@@ -1570,7 +1570,10 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 							throw new Error(
 								"gateway does not support monitor side-effect resolution (missing capability monitor.settlement); restart it on a newer build first",
 							);
-						const result = await client.request<MonitorEventOperatorResult>("monitor.resolve", resolution);
+						const result = await client.request<MonitorEventOperatorResult>("monitor.resolve", {
+							...resolution,
+							operatorToken: process.env.GAJAEWAY_PROGRESS_TOKEN ?? "",
+						});
 						console.log(JSON.stringify(result));
 						if (!result.done) process.exitCode = 1;
 					} else

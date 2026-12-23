@@ -41,6 +41,40 @@ function monitorEventSettlementKey(eventId: string): string {
 	return `monitor_event_settlement:${eventId}`;
 }
 
+const MONITOR_FAILURE_HISTORY_LIMIT = 20;
+
+function monitorProtocolFailureKey(eventId: string): string {
+	return `monitor_protocol_failure:${eventId}`;
+}
+
+interface MonitorProtocolFailureProvenance extends MonitorProtocolFailureRecord {
+	readonly responseEntryCount: number | null;
+}
+
+function parseProtocolFailureProvenance(value: unknown): MonitorProtocolFailureProvenance | undefined {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+	const fields = value as Record<string, unknown>;
+	if (
+		typeof fields.reason !== "string" ||
+		!(PROTOCOL_FAILURE_REASONS as readonly string[]).includes(fields.reason) ||
+		typeof fields.failedAt !== "string" ||
+		!Number.isFinite(Date.parse(fields.failedAt)) ||
+		!Number.isSafeInteger(fields.responseByteLength) ||
+		(fields.responseByteLength as number) < 0 ||
+		(fields.responseEntryCount !== null &&
+			(!Number.isSafeInteger(fields.responseEntryCount) ||
+				(fields.responseEntryCount as number) < 0 ||
+				(fields.responseEntryCount as number) > (fields.responseByteLength as number)))
+	)
+		return undefined;
+	return {
+		reason: fields.reason as ProtocolFailureReason,
+		failedAt: fields.failedAt,
+		responseByteLength: fields.responseByteLength as number,
+		responseEntryCount: fields.responseEntryCount as number | null,
+	};
+}
+
 // Canonicalize parsed JSON, including nested objects, without changing array order.
 function canonicalJson(value: unknown): string {
 	if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
@@ -1366,10 +1400,14 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		if (this.authoredOutput(eventId) !== undefined) return { retried: false, reason: "already_authored" };
 		const settlement = this.eventSettlement(eventId);
 		if (settlement?.committed === true) return { retried: false, reason: "side_effects_committed" };
-		// A legacy row with retained protocol-failure history cannot be reset until
-		// classification persists a settlement; later bind failures may be the latest
-		// failure row without erasing the earlier protocol-invalid authoring response.
-		if (settlement === undefined && this.protocolFailureReason(eventId) !== undefined)
+		// A legacy row with retained or possibly pruned protocol-failure history
+		// cannot be reset until classification persists a settlement; later bind
+		// failures may be the latest failure row without erasing the earlier
+		// protocol-invalid authoring response.
+		if (
+			settlement === undefined &&
+			(this.protocolFailureReason(eventId) !== undefined || this.legacyProtocolHistoryMayBePruned(eventId))
+		)
 			return { retried: false, reason: "protocol_failure_unsettled" };
 		// The events axis is one tool surface; a clean or incomplete scan is not
 		// proof that the turn wrote nothing elsewhere. Only an operator resolution
@@ -1435,7 +1473,7 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			tx,
 			eventId,
 			"operator_resolved_side_effects",
-			`operator resolved held side-effect settlement idempotencyKey=${settlement.idempotencyKey} evidence=${trimmed}`,
+			`operator resolved held side-effect settlement idempotencyKey=${settlement.idempotencyKey} scan=complete`,
 		);
 		return { resolved: true, previousStage: row.stage };
 	}
@@ -1813,8 +1851,23 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			.all() as MonitorEventDbRow[];
 	}
 
-	/** Latest retained protocol-failure reason, including rows whose recovery metadata is incomplete. */
+	protocolProvenance(eventId: string): MonitorProtocolFailureProvenance | undefined {
+		const raw = this.#core.metaGet(monitorProtocolFailureKey(eventId));
+		if (raw === undefined) return undefined;
+		try {
+			return parseProtocolFailureProvenance(JSON.parse(raw));
+		} catch {
+			return undefined;
+		}
+	}
+
+	/**
+	 * Latest protocol-failure reason from durable provenance or retained diagnostic
+	 * history. Provenance survives failure-history pruning.
+	 */
 	protocolFailureReason(eventId: string): string | undefined {
+		const durable = this.protocolProvenance(eventId);
+		if (durable !== undefined) return durable.reason;
 		const row = this.#db
 			.prepare(
 				"SELECT protocol_reason FROM monitor_failures WHERE event_id = ? AND protocol_reason IS NOT NULL ORDER BY rowid DESC LIMIT 1",
@@ -1823,18 +1876,35 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		return typeof row?.protocol_reason === "string" ? row.protocol_reason : undefined;
 	}
 
-	/** Terminal rows that still carry retained protocol-failure history needing legacy classification. */
+	/**
+	 * A base-era event can have had its only protocol-failure row pruned from the
+	 * bounded failure history before durable provenance existed. Once the history
+	 * reaches the retention bound without provenance, absence is no longer proof
+	 * that replay is safe.
+	 */
+	legacyProtocolHistoryMayBePruned(eventId: string): boolean {
+		if (this.eventSettlement(eventId) !== undefined) return false;
+		if (this.protocolProvenance(eventId) !== undefined) return false;
+		if (this.protocolFailureReason(eventId) !== undefined) return false;
+		const row = this.#db.prepare("SELECT COUNT(*) AS count FROM monitor_failures WHERE event_id = ?").get(eventId) as {
+			count: number;
+		} | null;
+		return (row?.count ?? 0) >= MONITOR_FAILURE_HISTORY_LIMIT;
+	}
+
+	/** Terminal rows that still carry retained or possibly pruned protocol-failure provenance. */
 	terminalProtocolFailureEvents(): MonitorEventDbRow[] {
-		return this.#db
+		const rows = this.#db
 			.prepare(
 				`SELECT * FROM monitor_events WHERE stage = 'failed_no_retry' AND ${REPLAYABLE_MONITOR}
-				AND EXISTS (
-					SELECT 1 FROM monitor_failures f
-					WHERE f.event_id = monitor_events.event_id AND f.protocol_reason IS NOT NULL
-				)
 				ORDER BY fired_at, rowid`,
 			)
 			.all() as MonitorEventDbRow[];
+		return rows.filter(
+			(row) =>
+				this.eventSettlement(row.event_id) === undefined &&
+				(this.protocolFailureReason(row.event_id) !== undefined || this.legacyProtocolHistoryMayBePruned(row.event_id)),
+		);
 	}
 
 	/**
@@ -2247,9 +2317,51 @@ ORDER BY monitor_failures.rowid DESC LIMIT ?`,
 				options?.opRef ?? null,
 				event?.retry_budget_generation ?? null,
 			);
+		// Persist protocol-failure provenance independently of the bounded failure
+		// history so pruning can never erase the hold that blocks unsafe replay.
+		if (
+			protocolFailure &&
+			parseProtocolFailureProvenance({
+				reason: protocolFailure.reason,
+				failedAt,
+				responseByteLength: protocolFailure.responseByteLength,
+				responseEntryCount: protocolFailure.responseEntryCount,
+			}) !== undefined
+		)
+			this.#core.metaSet(
+				monitorProtocolFailureKey(eventId),
+				JSON.stringify({
+					reason: protocolFailure.reason,
+					failedAt,
+					responseByteLength: protocolFailure.responseByteLength,
+					responseEntryCount: protocolFailure.responseEntryCount,
+				}),
+			);
+		else if (this.protocolProvenance(eventId) === undefined) {
+			// Backfill legacy retained history before this insertion can prune it.
+			const legacy = this.#db
+				.prepare(
+					"SELECT protocol_reason, failed_at, response_byte_length, response_entry_count FROM monitor_failures WHERE event_id = ? AND protocol_reason IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+				)
+				.get(eventId) as {
+				protocol_reason: string | null;
+				failed_at: string;
+				response_byte_length: number | null;
+				response_entry_count: number | null;
+			} | null;
+			const provenance = legacy
+				? parseProtocolFailureProvenance({
+						reason: legacy.protocol_reason,
+						failedAt: legacy.failed_at,
+						responseByteLength: legacy.response_byte_length,
+						responseEntryCount: legacy.response_entry_count,
+					})
+				: undefined;
+			if (provenance !== undefined) this.#core.metaSet(monitorProtocolFailureKey(eventId), JSON.stringify(provenance));
+		}
 		this.#db
 			.prepare(
-				"DELETE FROM monitor_failures WHERE event_id = ? AND rowid NOT IN (SELECT rowid FROM monitor_failures WHERE event_id = ? ORDER BY rowid DESC LIMIT 20)",
+				`DELETE FROM monitor_failures WHERE event_id = ? AND rowid NOT IN (SELECT rowid FROM monitor_failures WHERE event_id = ? ORDER BY rowid DESC LIMIT ${MONITOR_FAILURE_HISTORY_LIMIT})`,
 			)
 			.run(tx, eventId, eventId);
 	}
@@ -2288,6 +2400,18 @@ ORDER BY monitor_failures.rowid DESC LIMIT ?`,
 				responseEntryCount: row.response_entry_count,
 			});
 		}
+		const durable = this.protocolProvenance(eventId);
+		if (
+			durable !== undefined &&
+			!protocolFailures.some(
+				(record) =>
+					record.reason === durable.reason &&
+					record.failedAt === durable.failedAt &&
+					record.responseByteLength === durable.responseByteLength &&
+					record.responseEntryCount === durable.responseEntryCount,
+			)
+		)
+			protocolFailures.push(durable);
 		const first = protocolFailures[0];
 		if (!first) return undefined;
 		const deliveredAt = event.stage === "delivered" ? event.updated_at : null;
@@ -2399,6 +2523,7 @@ ORDER BY monitor_failures.rowid DESC LIMIT ?`,
 			this.#core.metaDelete(`monitor_operator_retry:${event_id}`);
 			this.#core.metaDelete(`monitor_bind_attempts:${event_id}`);
 			this.#core.metaDelete(monitorEventSettlementKey(event_id));
+			this.#core.metaDelete(monitorProtocolFailureKey(event_id));
 		}
 		const slots = this.#db
 			.prepare(

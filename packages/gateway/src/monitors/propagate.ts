@@ -1601,6 +1601,7 @@ export class MonitorPropagator {
 		const protocolFailureReason = this.#database.monitors.protocolFailureReason(row.event_id);
 		const recordedProtocolFailure =
 			protocolFailureReason !== undefined ||
+			this.#database.monitors.legacyProtocolHistoryMayBePruned(row.event_id) ||
 			((row.stage === "failed" || row.stage === "failed_no_retry") && failure?.code === "authoring_response_invalid");
 		const legacyDispatched = row.stage === "dispatched";
 		if (!recordedProtocolFailure && !legacyDispatched) return false;

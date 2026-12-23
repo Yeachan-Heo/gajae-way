@@ -25,6 +25,8 @@ import {
 	MAX_FRAME_BYTES,
 	type MonitorEventOperatorResult,
 	type MonitorEventRecord,
+	type MonitorEventSettlement,
+	type MonitorEventSettlementPublic,
 	type MonitorRecord,
 	type MonitorScheduleProjection,
 	negotiate,
@@ -103,6 +105,7 @@ import { MONITOR_REPORT_MESSAGE_ID_PREFIX, MonitorPropagator } from "../monitors
 import { MonitorRegistry } from "../monitors/registry";
 import { MonitorRuntime } from "../monitors/runtime";
 import { DEFAULT_CRON_CATCH_UP, nextCronFire } from "../monitors/triggers/cron";
+import { verifyOperatorToken } from "../operator-auth";
 import { backupDatabase, integrityDatabase } from "../ops/backup";
 import { cycleResponse, RuntimeCycleProjector } from "../ops/cycle";
 import { OriginSilentAlerter } from "../ops/origin-silent";
@@ -2082,6 +2085,14 @@ function localCronFireTime(at: Date, timezone: string): string {
 	return `${part("year")}-${part("month")}-${part("day")} ${part("hour")}:${part("minute")}:${part("second")}`;
 }
 
+function monitorSettlementProjection(settlement: MonitorEventSettlement): MonitorEventSettlementPublic {
+	const { resolution, ...base } = settlement;
+	return {
+		...base,
+		...(resolution ? { resolution: { scan: resolution.scan, resolvedAt: resolution.resolvedAt } } : {}),
+	};
+}
+
 function scheduleProjection(monitor: MonitorRecord, now: Date): MonitorScheduleProjection {
 	if (monitor.trigger.kind !== "cron") return { effectiveTimezone: null, nextFireAt: null };
 	const timezone = monitor.trigger.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -3050,7 +3061,7 @@ async function handleRequest(
 					firedAt: row.fired_at,
 					stage: row.stage,
 					...(recovery ? { recovery } : {}),
-					...(settlement ? { settlement } : {}),
+					...(settlement ? { settlement: monitorSettlementProjection(settlement) } : {}),
 					...(row.procedure_json ? { procedure: JSON.parse(row.procedure_json) } : {}),
 					...(row.skipped_by ? { skippedBy: row.skipped_by } : {}),
 					...(options.database.bindings.isQuarantined("monitor", row.event_id)
@@ -3118,12 +3129,14 @@ async function handleRequest(
 			return;
 		}
 		case "monitor.resolve": {
+			const params = request.params as { eventId?: unknown; evidence?: unknown; operatorToken?: unknown } | undefined;
+			if (!verifyOperatorToken(params?.operatorToken))
+				throw new ProtocolError("unauthorized", "monitor.resolve requires a valid operator token");
 			if (connection.adapterDeclared || connection.sessionPrincipal !== undefined)
 				throw new ProtocolError(
 					"unauthorized",
 					"monitor.resolve requires operator authority and is not available to adapter or hosted persona session connections",
 				);
-			const params = request.params as { eventId?: unknown; evidence?: unknown } | undefined;
 			const eventId = params?.eventId;
 			if (typeof eventId !== "string" || eventId.trim().length === 0)
 				throw new ProtocolError("invalid_params", "monitor.resolve requires a non-empty eventId");

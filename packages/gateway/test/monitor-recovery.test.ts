@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -5253,4 +5254,120 @@ describe("#827: a raw failed report without a receipt is not a proven failure", 
 		expect(stage(db, held)).toBe("failed");
 		expect(db.monitors.failure(held)?.code).toBe("authoring_result_unreadable");
 	});
+});
+
+test("monitor.inspect hides resolution evidence and monitor.resolve requires positive operator auth", async () => {
+	const { database: db, monitor, sessionPort, propagator } = await harness(async () => "[]");
+	const resolvedEvent = seedEvent(db, monitor.monitorId, "failed_no_retry");
+	const unresolvedEvent = seedEvent(db, monitor.monitorId, "failed_no_retry");
+	const firstEvidence = "TOP-SECRET-RESOLUTION-NOTE-ONE";
+	const secondEvidence = "TOP-SECRET-RESOLUTION-NOTE-TWO";
+	const settlement = {
+		outcome: "side_effects_unverified" as const,
+		committed: false,
+		idempotencyKey: "monitor-event:test",
+		protocolReason: "protocol_unparseable_json" as const,
+		detectedAt: new Date().toISOString(),
+	};
+	db.transaction((tx) => {
+		db.monitors.eventSettlementSet(resolvedEvent, {
+			...settlement,
+			idempotencyKey: `monitor-event:${resolvedEvent}`,
+		});
+		expect(db.monitors.eventOperatorResolve(tx, resolvedEvent, firstEvidence).resolved).toBe(true);
+		db.monitors.eventSettlementSet(unresolvedEvent, {
+			...settlement,
+			idempotencyKey: `monitor-event:${unresolvedEvent}`,
+		});
+	});
+	expect(db.monitors.failure(resolvedEvent)?.detail).not.toContain(firstEvidence);
+	const socketPath = join(home, "operator-auth.sock");
+	const server = await startUnixServer({
+		config: {
+			schemaVersion: 1,
+			home,
+			gjc: { agentDir: join(home, "agent") },
+			configPath: join(home, "config.json"),
+			socketPath,
+			dbPath: join(home, "gateway.db"),
+			logVerbosity: "info",
+		},
+		database: db,
+		sessionPort,
+		onStop: () => {},
+	});
+	let socket: Awaited<ReturnType<typeof Bun.connect>> | undefined;
+	const validToken = "a".repeat(64);
+	const invalidToken = "b".repeat(64);
+	const previousVerifier = process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+	process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = createHash("sha256").update(validToken).digest("hex");
+	try {
+		const frames: Array<Record<string, unknown>> = [];
+		let buffered = "";
+		const connected = await Bun.connect({
+			unix: socketPath,
+			socket: {
+				data(_socket, data) {
+					buffered += Buffer.from(data).toString();
+					const lines = buffered.split("\n");
+					buffered = lines.pop() ?? "";
+					for (const line of lines) if (line) frames.push(JSON.parse(line));
+				},
+			},
+		});
+		socket = connected;
+		const request = async (id: string, verb: string, params?: Record<string, unknown>) => {
+			connected.write(
+				`${JSON.stringify({ v: "0.1", type: "request", id, verb, ...(params === undefined ? {} : { params }) })}\n`,
+			);
+			for (let attempt = 0; attempt < 400; attempt++) {
+				const frame = frames.find((entry) => entry.id === id);
+				if (frame) return frame;
+				await Bun.sleep(5);
+			}
+			throw new Error(`no ${verb} response for ${id}`);
+		};
+		connected.write(`${JSON.stringify({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } })}\n`);
+		const inspected = await request("inspect", "monitor.inspect", { monitorId: monitor.monitorId });
+		expect(inspected.type).toBe("response");
+		expect(JSON.stringify(inspected)).not.toContain(firstEvidence);
+		const inspectedRows = (inspected.result as { recentEvents: Array<Record<string, unknown>> }).recentEvents;
+		const resolvedRow = inspectedRows.find((row) => row.eventId === resolvedEvent);
+		expect(resolvedRow?.settlement).toMatchObject({
+			resolution: { scan: "complete", resolvedAt: expect.any(String) },
+		});
+		expect(
+			(resolvedRow?.settlement as { resolution?: Record<string, unknown> } | undefined)?.resolution,
+		).not.toHaveProperty("evidence");
+
+		const missingToken = await request("resolve-missing", "monitor.resolve", {
+			eventId: unresolvedEvent,
+			evidence: secondEvidence,
+		});
+		expect(missingToken).toMatchObject({ type: "error", error: { code: "unauthorized" } });
+		const invalidTokenFrame = await request("resolve-invalid", "monitor.resolve", {
+			eventId: unresolvedEvent,
+			evidence: secondEvidence,
+			operatorToken: invalidToken,
+		});
+		expect(invalidTokenFrame).toMatchObject({ type: "error", error: { code: "unauthorized" } });
+		const resolved = await request("resolve-valid", "monitor.resolve", {
+			eventId: unresolvedEvent,
+			evidence: secondEvidence,
+			operatorToken: validToken,
+		});
+		expect(resolved).toMatchObject({
+			type: "response",
+			result: { eventId: unresolvedEvent, done: true, previousStage: "failed_no_retry" },
+		});
+		expect(db.monitors.failure(unresolvedEvent)?.detail).not.toContain(secondEvidence);
+		const inspectedAfter = await request("inspect-after", "monitor.inspect", { monitorId: monitor.monitorId });
+		expect(JSON.stringify(inspectedAfter)).not.toContain(secondEvidence);
+		await propagator.reconcile();
+	} finally {
+		if (previousVerifier === undefined) delete process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+		else process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = previousVerifier;
+		await server.stop();
+		socket?.end();
+	}
 });

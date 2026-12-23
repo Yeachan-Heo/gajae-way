@@ -59,6 +59,7 @@ export {
 	type MonitorEventRecord,
 	type MonitorEventRecovery,
 	type MonitorEventSettlement,
+	type MonitorEventSettlementPublic,
 	type MonitorEventSettlementResolution,
 	type MonitorFailureDiagnostic,
 	type MonitorInvalidRecord,

@@ -899,6 +899,11 @@ export interface MonitorEventSettlement {
 	readonly resolution?: MonitorEventSettlementResolution;
 }
 
+/** Public settlement projection: operator-supplied free-form evidence never leaves the gateway. */
+export type MonitorEventSettlementPublic = Omit<MonitorEventSettlement, "resolution"> & {
+	readonly resolution?: Omit<MonitorEventSettlementResolution, "evidence">;
+};
+
 export interface MonitorTestParams {
 	readonly monitorId: string;
 	readonly eventType?: string;
@@ -930,7 +935,7 @@ export interface MonitorEventRecord {
 	readonly procedure?: readonly MonitorProcedureVersion[];
 	readonly recovery?: MonitorEventRecovery;
 	/** Explicit disposition when a protocol-invalid response followed committed side effects. */
-	readonly settlement?: MonitorEventSettlement;
+	readonly settlement?: MonitorEventSettlementPublic;
 }
 
 /** Result of an operator action on one monitor event. */
@@ -2031,7 +2036,7 @@ export interface VerbCatalogV01 {
 		result: MonitorEventOperatorResult;
 	};
 	"monitor.resolve": {
-		params: { readonly eventId: string; readonly evidence: string };
+		params: { readonly eventId: string; readonly evidence: string; readonly operatorToken: string };
 		result: MonitorEventOperatorResult;
 	};
 	"monitor.remove": { params: { readonly monitorId: string }; result: { readonly removed: true } };
