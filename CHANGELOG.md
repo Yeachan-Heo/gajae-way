@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Features
+- **gateway**: Add opt-in, duplicate-safe automatic mirroring of a thread-root summon's finished answer to its parent channel root (`threadSummonMirror`), through the ordinary cross-post ledger
+
 ### Fixes
 - **gateway**: Permit only the verified canonical GJC 0.23.1+ `retire_oauth_rejected_refresh_attempt_on_complete` trigger when provisioning the broker agent store, and fail closed for unknown or altered definitions (#728)
 

@@ -147,6 +147,7 @@ import {
 	deterministicHeldPostDeliveryId,
 	deterministicInterimDeliveryId,
 	deterministicPostDeliveryId,
+	deterministicSummonMirrorDeliveryId,
 	deterministicTerminalDeliveryId,
 } from "../orchestrator/tail-runner";
 import { getServiceDirectory, laneLastCommits, utf8Prefix, WorkLaneManager } from "../orchestrator/work-lane";
@@ -5382,6 +5383,31 @@ async function createInboundTurnLifecycle(
 			local.map((step) => step.body),
 			voiceTurn,
 		);
+		// Automatic thread-root summon mirror (#townhall): a finished answer to the
+		// summon that opened this thread is copied to its parent channel root, once,
+		// unless the answer already carries its own [POST:]/[SEND:] to that same
+		// root (checked by target key, so any spelling the model used still counts)
+		// or has nothing local to say ([SILENT], reaction-only, or an empty answer).
+		if (source === "terminal") {
+			const mirror = resolveSummonMirrorTarget(
+				origin,
+				input.turn.triggerMessageId,
+				engagement?.authorId,
+				runtime.config,
+			);
+			if (mirror && !planned.some((step) => step.post?.key === mirror.key)) {
+				const mirrorBody = local
+					.map((step) => step.body)
+					.filter((body) => body.length > 0)
+					.join("\n\n");
+				if (mirrorBody)
+					postElsewhere(
+						mirrorBody,
+						{ origin: mirror.target, key: mirror.key },
+						deterministicSummonMirrorDeliveryId(key, mirror.key),
+					);
+			}
+		}
 		if (
 			canReplayNotice &&
 			source === "terminal" &&
@@ -6521,6 +6547,36 @@ function resolveSpelledPost(target: OriginRef, origin: OriginRef, config: Gatewa
 export function resolvePostTarget(raw: string, origin: OriginRef, config: GatewayConfig): PostTargetResolution {
 	const spelled = spelledConversation(raw, origin, config);
 	return spelled ? resolveSpelledPost(spelled.target, origin, config) : { ok: false, reason: "invalid_origin_key" };
+}
+
+export interface SummonMirrorTarget {
+	readonly target: OriginRef;
+	readonly key: string;
+}
+
+/**
+ * The parent-channel mirror target for a thread-root summon turn, or undefined
+ * when mirroring does not apply. Requires, in order: a thread origin with a
+ * parent; the trigger message id spelling exactly the thread's own id (the
+ * summon that opened the thread, never a follow-up turn in it); an opt-in
+ * `threadSummonMirror.channels` entry for that parent naming the summoner's
+ * author id; and the same allowed-channel gate an explicit [POST:] target
+ * must pass (`resolveChannelPolicy`), so an unconfigured channel refuses a
+ * mirror exactly as it refuses a model-written post.
+ */
+export function resolveSummonMirrorTarget(
+	origin: OriginRef,
+	triggerMessageId: string,
+	summonerAuthorId: string | undefined,
+	config: GatewayConfig,
+): SummonMirrorTarget | undefined {
+	if (origin.kind !== "thread" || !origin.parentId || triggerMessageId !== origin.conversationId) return undefined;
+	if (!summonerAuthorId) return undefined;
+	const mirrorPolicy = config.threadSummonMirror?.channels?.[origin.parentId];
+	if (!mirrorPolicy?.summonerAuthorIds.includes(summonerAuthorId)) return undefined;
+	const target: OriginRef = { platform: origin.platform, kind: "channel", conversationId: origin.parentId };
+	if (!resolveChannelPolicy(target, config)) return undefined;
+	return { target, key: originKey(target) };
 }
 
 /**
