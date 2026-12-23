@@ -228,7 +228,7 @@ test("a matching exit-receipt acknowledgement is persisted on bounded escalation
 	let failAck = true;
 	f.port.acknowledgeExitReceipt = async (input) => {
 		if (failAck) throw new Error("ack transport failed");
-		await acknowledge(input);
+		return await acknowledge(input);
 	};
 	await f.manager.stop();
 	const restarted = f.startManager();
@@ -264,8 +264,9 @@ test("an unconfirmed exit-receipt acknowledgement survives terminal completion a
 	let successfulAcks = 0;
 	f.port.acknowledgeExitReceipt = async (input) => {
 		if (failAck) throw new Error("ack transport failed");
-		await acknowledge(input);
-		successfulAcks++;
+		const acknowledged = await acknowledge(input);
+		if (acknowledged) successfulAcks++;
+		return acknowledged;
 	};
 	await f.manager.stop();
 	const first = f.startManager();
@@ -298,6 +299,41 @@ test("an unconfirmed exit-receipt acknowledgement survives terminal completion a
 		expect(f.db.core.metaGet(ackKey)).toBeUndefined();
 	} finally {
 		await restarted.stop();
+	}
+});
+
+test("an unsupported exit-receipt acknowledgement preserves the durable retry marker (#1043)", async () => {
+	const f = await heldOrigin("terminal-ack-unsupported", { heldForMs: 11 * MINUTE, live: false });
+	const receipt = f.port.setExitReceipt(f.binding.sessionId, {
+		hostIncarnation: "linux:1001",
+		reason: "process_exited",
+	});
+	const ackKey = `session-exit-receipt-ack:${f.heldOpRef}`;
+	// A pinned older GJC runtime or broker without exit-receipt support resolves
+	// false without sending an acknowledgement.
+	let supported = false;
+	const acknowledge = f.port.acknowledgeExitReceipt.bind(f.port);
+	f.port.acknowledgeExitReceipt = async (input) => (supported ? await acknowledge(input) : false);
+	await f.manager.stop();
+	const unsupported = f.startManager();
+	try {
+		await unsupported.recover();
+		await until(() => f.port.sends.length === 1);
+		expect(f.db.core.metaGet(ackKey)).toBeDefined();
+		await unsupported.reconcile(f.originKey);
+		expect(f.db.core.metaGet(ackKey)).toBeDefined();
+		expect(f.port.acknowledgedExitReceipts).not.toContain(receipt.receiptId);
+	} finally {
+		await unsupported.stop();
+	}
+	supported = true;
+	const capable = f.startManager();
+	try {
+		await capable.recover();
+		await until(() => f.port.acknowledgedExitReceipts.includes(receipt.receiptId));
+		expect(f.db.core.metaGet(ackKey)).toBeUndefined();
+	} finally {
+		await capable.stop();
 	}
 });
 

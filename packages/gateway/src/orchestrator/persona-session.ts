@@ -4705,17 +4705,16 @@ class OriginActor {
 
 	async #acknowledgePendingExitReceipt(opRef: string, pending: PendingExitReceiptAck): Promise<void> {
 		const port = this.#manager.port;
-		if (!port.acknowledgeExitReceipt) {
-			this.#clearPendingExitReceiptAck(opRef, pending.receiptId);
-			return;
-		}
+		// No port support means no confirmed acknowledgement; keep the marker so a
+		// later capable runtime can retry it.
+		if (!port.acknowledgeExitReceipt) return;
 		try {
-			await port.acknowledgeExitReceipt({
+			const acknowledged = await port.acknowledgeExitReceipt({
 				sessionId: pending.sessionId,
 				repo: this.#manager.repo,
 				receiptId: pending.receiptId,
 			});
-			this.#clearPendingExitReceiptAck(opRef, pending.receiptId);
+			if (acknowledged) this.#clearPendingExitReceiptAck(opRef, pending.receiptId);
 		} catch (error) {
 			if (error instanceof BrokerAuthorityError) throw error;
 			this.#manager.log(

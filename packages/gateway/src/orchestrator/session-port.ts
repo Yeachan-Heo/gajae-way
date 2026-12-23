@@ -375,8 +375,12 @@ export interface SessionPort {
 	 * caller matches its session and host incarnation to the turn it wants to settle.
 	 */
 	exitReceipt?(input: SessionExitReceiptFilter): Promise<SessionExitReceipt | undefined>;
-	/** Acknowledges one exact receipt so later queries exclude it; idempotent. */
-	acknowledgeExitReceipt?(input: { sessionId: string; repo: string; receiptId: string }): Promise<void>;
+	/**
+	 * Acknowledges one exact receipt so later queries exclude it; idempotent.
+	 * Resolves true only when the broker confirmed the acknowledgement, false when
+	 * the runtime or broker does not support exit-receipt acknowledgements.
+	 */
+	acknowledgeExitReceipt?(input: { sessionId: string; repo: string; receiptId: string }): Promise<boolean>;
 	/**
 	 * Read-only: true only when a successful (exit 0) broker inspect envelope names this session,
 	 * is not flagged `ambiguous` (competing unresolved authority roots), carries a
@@ -1664,9 +1668,9 @@ export class BrokerSessionPort implements SessionPort {
 		return parseSessionExitReceipt(parsed?.receipt, input.sessionId);
 	}
 
-	async acknowledgeExitReceipt(input: { sessionId: string; repo: string; receiptId: string }): Promise<void> {
+	async acknowledgeExitReceipt(input: { sessionId: string; repo: string; receiptId: string }): Promise<boolean> {
 		this.#assertOwned(input);
-		if (!this.#exitReceiptsSupported()) return;
+		if (!this.#exitReceiptsSupported()) return false;
 		const command = [
 			"sdk",
 			"session",
@@ -1683,17 +1687,18 @@ export class BrokerSessionPort implements SessionPort {
 		} catch (error) {
 			if (isUnsupportedOperationFailure(error)) {
 				this.#markExitReceiptsUnsupported();
-				return;
+				return false;
 			}
 			throw error;
 		}
 		if (isUnsupportedOperationResult(result)) {
 			this.#markExitReceiptsUnsupported();
-			return;
+			return false;
 		}
 		const parsed = parseEnvelope<{ acknowledged?: unknown }>(result, "session.acknowledge_exit_receipt");
 		if (parsed?.acknowledged !== true)
 			throw new SessionContractError("session exit receipt acknowledgement was not confirmed");
+		return true;
 	}
 
 	#exitReceiptsSupported(): boolean {
