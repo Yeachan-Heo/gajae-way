@@ -689,7 +689,7 @@ test("terminal-rebind recovery reason survives restart and resolves only proven 
 			emit: () => {},
 		});
 		propagators.push(restarted);
-		expect(restarted.sessionSafetyState(sessionOriginKey).lastRoll).toBe("session_terminal_rebindable");
+		expect(restarted.sessionSafetyState(sessionOriginKey).lastRoll).toBeUndefined();
 		await restarted.reconcile();
 		// Unaccounted terminal status: the old pointer survives the restart and
 		// still holds instead of replaying a turn whose effects may have landed.
@@ -702,6 +702,50 @@ test("terminal-rebind recovery reason survives restart and resolves only proven 
 			await Bun.sleep(5);
 		expect(db.core.metaGet(`monitor_authoring_turn:${held}`)).toBeUndefined();
 		expect(stageOf(db, held)).not.toBe("failed_no_retry");
+	} finally {
+		info.mockRestore();
+	}
+});
+
+test("a restored explicit-failure roll reason cannot forget an unresolved pointer on unknown or throwing status", async () => {
+	const info = spyOn(console, "info").mockImplementation(() => {});
+	try {
+		const { db, monitor, registry, propagator, sessionPort, sessionOriginKey } = await harness({
+			bind: (_originKey, epoch) => `s${epoch + 1}`,
+			overlap: "queue",
+		});
+		const held = seedEvent(db, monitor.monitorId, "admitted");
+		const oldOpRef = "gw-old-unrelated";
+		const pointer = JSON.stringify({ sessionId: "s-old", opRef: oldOpRef, eventIds: [held] });
+		db.core.metaSet(`monitor_authoring_turn:${held}`, pointer);
+		// A persisted handoff reason that is an explicit-failure roll in the allowlist
+		// must not be restored into session-wide authority over unrelated pointers.
+		db.core.metaSet(
+			`monitor_roll_handoff:${sessionOriginKey}`,
+			JSON.stringify({ epoch: 0, reason: "session_host_unavailable" }),
+		);
+		let mode: "unknown" | "throw" = "unknown";
+		const defaultStatus = sessionPort.status.bind(sessionPort);
+		sessionPort.status = async (input) =>
+			input.opRef === oldOpRef
+				? mode === "unknown"
+					? { operationRef: oldOpRef, status: { status: "unknown" }, summaryCompleted: false }
+					: Promise.reject(new Error("old-session status unavailable"))
+				: await defaultStatus(input);
+		const restarted = new MonitorPropagator({
+			database: db,
+			registry,
+			sessionPort,
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(db),
+			emit: () => {},
+		});
+		propagators.push(restarted);
+		await restarted.reconcile();
+		expect(db.core.metaGet(`monitor_authoring_turn:${held}`)).toBe(pointer);
+		mode = "throw";
+		await restarted.retry(held).done;
+		expect(db.core.metaGet(`monitor_authoring_turn:${held}`)).toBe(pointer);
 	} finally {
 		info.mockRestore();
 	}
