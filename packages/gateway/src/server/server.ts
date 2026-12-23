@@ -265,6 +265,8 @@ function updatedAgentsMdSection(snapshot: AgentsMdSnapshot): string {
 interface Connection {
 	readonly decoder: FrameDecoder;
 	negotiated: boolean;
+	/** Monotonic order in which successful hello negotiation was accepted. */
+	negotiationSequence?: number;
 	adapterDeclared?: boolean;
 	/**
 	 * Chat platform the adapter declared on hello. Used to route ledger replays
@@ -588,6 +590,8 @@ interface Runtime {
 	/** Owner restart currently waiting to take over a cancelled stack drain. */
 	pendingOwnerRestartId?: string;
 	readonly connections: Set<Connection>;
+	/** Monotonic counter assigned as each connection completes hello negotiation. */
+	connectionNegotiationSequence: number;
 	readonly memory: MemoryClosureQueue;
 	/** Tracked memory operations (autolink, audit) keyed by opRef. */
 	readonly memoryOps: Map<string, MemoryOpStatus>;
@@ -1667,6 +1671,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		readiness,
 		providerModels,
 		connections,
+		connectionNegotiationSequence: 0,
 		memory,
 		registry,
 		monitors,
@@ -1958,6 +1963,7 @@ async function handleFrame(
 					capabilities: result.capabilities,
 				});
 			connection.negotiated = true;
+			connection.negotiationSequence = ++runtime.connectionNegotiationSequence;
 			const principal = verifySessionPrincipalToken(options.database, hello.sessionToken);
 			if (principal) connection.sessionPrincipal = principal;
 			const info = hello.clientInfo;
@@ -6185,14 +6191,17 @@ function broadcastDelivery(runtime: Runtime, payload: ChatMessagePayload): void 
 	if (runtime.outbox.isRequesterAnswer(payload.deliveryId as string)) {
 		// Prefer the most recently negotiated matching adapter: a stale connection that has
 		// not finished closing must not capture an answer that only the live adapter can post.
-		const recipient = [...runtime.connections]
-			.reverse()
-			.find(
-				(connection) =>
-					connection.negotiated &&
-					connection.adapterDeclared === true &&
-					connection.adapterPlatform === payload.origin.platform,
-			);
+		let recipient: Connection | undefined;
+		for (const connection of runtime.connections) {
+			if (
+				!connection.negotiated ||
+				connection.adapterDeclared !== true ||
+				connection.adapterPlatform !== payload.origin.platform
+			)
+				continue;
+			if (!recipient || (connection.negotiationSequence ?? 0) > (recipient.negotiationSequence ?? 0))
+				recipient = connection;
+		}
 		if (!recipient) return;
 		if (payload.deliveryId) runtime.requesterAnswerDestinations.set(payload.deliveryId, recipient);
 		runtime.delivery.markInflight(payload.deliveryId as string);

@@ -753,6 +753,8 @@ export class ReconnectingGateway implements GatewayClientLike {
 	readonly #pendingPrepared = new Map<string, Promise<RecoveredSend>>();
 	readonly #editOutbox = new Map<string, PendingEdit>();
 	readonly #settlements = new OrderedIngress();
+	/** RPCs issued on each client; a retired client is not closed until they settle. */
+	readonly #pendingRequests = new Map<GatewayClientLike, Set<Promise<unknown>>>();
 	#editFlush: Promise<void> | undefined;
 	#reconnectTimer: ReturnType<typeof setTimeout> | undefined;
 	#monitorTimer: ReturnType<typeof setTimeout> | undefined;
@@ -827,15 +829,44 @@ export class ReconnectingGateway implements GatewayClientLike {
 	}
 
 	/**
-	 * Detach a superseded connection and close its transport only after its settlements drain.
-	 * A delivery posts to Slack and then confirms through the client it arrived on, so closing
-	 * that client mid-settlement strands the receipt and lets reconnect replay a posted answer.
+	 * Detach a superseded connection and close its transport only after its settlements and
+	 * outstanding RPCs settle. A delivery posts to Slack and then confirms through the client
+	 * it arrived on, and an acknowledged inbound reaction sends a direct engagement.reaction
+	 * RPC outside the settlement queue; closing mid-flight would strand them.
 	 */
 	#retire(client: GatewayClientLike): void {
-		void this.#settlements
-			.drain()
-			.then(() => client.close?.())
-			.catch(() => {});
+		void (async () => {
+			await this.#settlements.drain();
+			for (;;) {
+				const pending = this.#pendingRequests.get(client);
+				if (!pending || pending.size === 0) break;
+				await Promise.allSettled([...pending]);
+			}
+			await client.close?.();
+		})().catch(() => {});
+	}
+
+	#request<T>(client: GatewayClientLike, verb: string, params?: unknown): Promise<T> {
+		let request: Promise<T>;
+		try {
+			request = client.request<T>(verb, params);
+		} catch (error) {
+			request = Promise.reject(error);
+		}
+		let pending = this.#pendingRequests.get(client);
+		if (!pending) {
+			pending = new Set();
+			this.#pendingRequests.set(client, pending);
+		}
+		pending.add(request);
+		const clear = () => {
+			const current = this.#pendingRequests.get(client);
+			if (!current) return;
+			current.delete(request);
+			if (current.size === 0) this.#pendingRequests.delete(client);
+		};
+		void request.then(clear, clear);
+		return request;
 	}
 
 	/**
@@ -893,7 +924,10 @@ export class ReconnectingGateway implements GatewayClientLike {
 	async canTranscribe(origin: OriginRef, engagement: EngagementContext): Promise<boolean> {
 		// A failed optional probe must not disconnect the client before chat.send.
 		try {
-			const decision = await this.#client?.request<{ engaged: boolean }>("chat.preflight", { origin, engagement });
+			const client = this.#client;
+			const decision = await (client
+				? this.#request<{ engaged: boolean }>(client, "chat.preflight", { origin, engagement })
+				: undefined);
 			return decision?.engaged === true;
 		} catch {
 			return false;
@@ -904,7 +938,7 @@ export class ReconnectingGateway implements GatewayClientLike {
 		const client = this.#client;
 		if (!client) throw new Error("Slack gateway is not connected");
 		try {
-			return await client.request<T>(verb, params);
+			return await this.#request<T>(client, verb, params);
 		} catch (error) {
 			if (this.#client === client) this.scheduleReconnect();
 			throw error;
@@ -1066,7 +1100,8 @@ export class ReconnectingGateway implements GatewayClientLike {
 						return;
 					}
 					try {
-						const result = await client.request<{ engaged?: boolean; turnId?: string | null } | undefined>(
+						const result = await this.#request<{ engaged?: boolean; turnId?: string | null } | undefined>(
+							client,
 							"chat.edit",
 							edit,
 						);
@@ -1090,16 +1125,18 @@ export class ReconnectingGateway implements GatewayClientLike {
 
 	sendReaction(description: SlackReactionDescription): void {
 		// Rejected engagement metadata is not a link failure; the monitor owns reconnects.
-		void this.#client
-			?.request("engagement.reaction", description)
-			.catch((error) => console.error(`Slack engagement.reaction failed: ${errorText(error)}`));
+		const client = this.#client;
+		if (client)
+			void this.#request(client, "engagement.reaction", description).catch((error) =>
+				console.error(`Slack engagement.reaction failed: ${errorText(error)}`),
+			);
 	}
 
 	async sendPanelResponse(response: EngagementPanelResponseParams): Promise<void> {
 		const client = this.#client;
 		if (!client) throw new Error("Slack gateway is not connected");
 		try {
-			await client.request("engagement.panel_response", response);
+			await this.#request(client, "engagement.panel_response", response);
 		} catch (error) {
 			if (error instanceof ProtocolError && (error.code === "unauthorized" || error.code === "invalid_params")) {
 				console.warn(`Slack panel response rejected: ${error.code}`);
@@ -1114,7 +1151,7 @@ export class ReconnectingGateway implements GatewayClientLike {
 		this.#monitorTimer = setTimeout(
 			() => {
 				if (this.#client !== client || this.#stopped) return;
-				void client.request("gateway.status").then(
+				void this.#request(client, "gateway.status").then(
 					() => {
 						if (this.#client === client && !this.#stopped) this.monitor(client);
 					},

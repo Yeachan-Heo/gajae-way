@@ -22,7 +22,7 @@ afterEach(async () => {
 async function adapter(
 	socketPath: string,
 	platform: "slack" | "discord",
-	options: { readonly diagnosticNameOnly?: boolean } = {},
+	options: { readonly diagnosticNameOnly?: boolean; readonly deferHello?: boolean } = {},
 ) {
 	const frames: any[] = [];
 	let buffered = "";
@@ -60,18 +60,21 @@ async function adapter(
 			},
 		},
 	});
-	socket.write(
-		`${JSON.stringify({
-			v: "0.1",
-			type: "hello",
-			payload: {
-				supportedVersions: ["0.1"],
-				clientInfo: { name: `adapter-${platform}` },
-				...(options.diagnosticNameOnly ? {} : { adapter: { platform } }),
-			},
-		})}\n`,
-	);
-	await eventually(() => frames.some((frame) => frame.type === "negotiated"), Boolean, "adapter negotiation");
+	const negotiate = async () => {
+		socket.write(
+			`${JSON.stringify({
+				v: "0.1",
+				type: "hello",
+				payload: {
+					supportedVersions: ["0.1"],
+					clientInfo: { name: `adapter-${platform}` },
+					...(options.diagnosticNameOnly ? {} : { adapter: { platform } }),
+				},
+			})}\n`,
+		);
+		await eventually(() => frames.some((frame) => frame.type === "negotiated"), Boolean, "adapter negotiation");
+	};
+	if (!options.deferHello) await negotiate();
 	async function request(verb: string, params?: unknown): Promise<any> {
 		const id = `adapter-request-${++nextId}`;
 		const response = new Promise<any>((resolve) => {
@@ -87,7 +90,7 @@ async function adapter(
 		socket.write(`${JSON.stringify({ v: "0.1", type: "request", id, verb, params })}\n`);
 		return await response;
 	}
-	return { frames, request, close: () => socket.end(), closed };
+	return { frames, request, negotiate, close: () => socket.end(), closed };
 }
 
 async function answerServerFixture(options: { readonly deliverySweepIntervalMs?: number } = {}) {
@@ -612,6 +615,48 @@ test("requester answer dispatch prefers the newest matching adapter connection",
 	} finally {
 		stale.close();
 		live.close();
+		client.close();
+	}
+}, 30_000);
+
+test("requester answer dispatch prefers negotiation order over socket-open order", async () => {
+	const f = await answerServerFixture();
+	const { config, workspace, requestId, callerSessionId, token } = f;
+	const client = await wire(config.socketPath, { sessionToken: token });
+	// A opens first but negotiates last; B negotiates in between. The answer must
+	// follow hello order, not connection insertion order.
+	const openedFirst = await adapter(config.socketPath, "slack", { deferHello: true });
+	await Bun.sleep(10);
+	const negotiatedFirst = await adapter(config.socketPath, "slack");
+	await openedFirst.negotiate();
+	try {
+		const start = await client.request("work.start", {
+			name: "review",
+			text: "Review",
+			cwd: workspace,
+			requestId,
+			callerSessionId,
+		});
+		expect(start.error).toBeUndefined();
+		const answer = await client.request("work.answers", {
+			action: "resolve",
+			requestIds: [requestId],
+			callerSessionId,
+			text: "Answer for the last negotiated adapter",
+		});
+		expect(answer.error).toBeUndefined();
+		const id = answer.result.answers[0].deliveryId;
+		await eventually(
+			() => openedFirst.frames.some((frame) => frame.event === "chat.message" && frame.payload.deliveryId === id),
+			Boolean,
+			"latest negotiated adapter requester answer dispatch",
+		);
+		expect(
+			negotiatedFirst.frames.some((frame) => frame.event === "chat.message" && frame.payload.deliveryId === id),
+		).toBe(false);
+	} finally {
+		openedFirst.close();
+		negotiatedFirst.close();
 		client.close();
 	}
 }, 30_000);

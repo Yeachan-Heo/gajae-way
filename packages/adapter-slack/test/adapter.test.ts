@@ -433,6 +433,46 @@ test("a lost gateway link drains its settlement before closing the stale client"
 	}
 });
 
+test("a retired Slack client waits for an in-flight engagement reaction before closing", async () => {
+	const api = new Api();
+	const old = new Gateway();
+	const gateway = liveGateway("unused", api, old);
+	let release!: () => void;
+	const blocked = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	let entered!: () => void;
+	const started = new Promise<void>((resolve) => {
+		entered = resolve;
+	});
+	const events: string[] = [];
+	const originalRequest = old.request.bind(old);
+	old.request = async (verb, params) => {
+		if (verb === "engagement.reaction") {
+			events.push("reaction-start");
+			entered();
+			await blocked;
+			events.push("reaction-sent");
+		}
+		return originalRequest(verb, params);
+	};
+	old.close = async () => {
+		events.push("close");
+	};
+	try {
+		gateway.sendReaction({ origin, targetMessageId: "C1:1.000", emoji: "👍", action: "add", engagement });
+		await started;
+		gateway.adoptClient(new Gateway());
+		await flush();
+		expect(events).toEqual(["reaction-start"]);
+		release();
+		for (let i = 0; i < 100 && !events.includes("close"); i++) await Bun.sleep(5);
+		expect(events).toEqual(["reaction-start", "reaction-sent", "close"]);
+	} finally {
+		release();
+	}
+});
+
 test("Slack file, reaction and panel deliveries share the complete settlement queue", async () => {
 	const { mkdtemp, writeFile, realpath, rm } = await import("node:fs/promises");
 	const home = await mkdtemp(join(tmpdir(), "slack-settlement-"));
