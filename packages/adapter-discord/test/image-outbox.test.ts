@@ -423,9 +423,9 @@ describe("ImageOutbox", () => {
 		expect((await outbox.load()).filter((entry) => entry.declined === true)).toHaveLength(2_000);
 	});
 
-	test("byte-expensive declined fences hit the byte budget without eviction", async () => {
+	test("byte-expensive declined fences hit the per-channel byte budget without eviction", async () => {
 		const at = Date.now() - 60_000;
-		const rows = Array.from({ length: 700 }, (_, index) => ({
+		const rows = Array.from({ length: 300 }, (_, index) => ({
 			messageId: recentSnowflake(index, at),
 			channelId: "dm",
 			completed: true,
@@ -437,12 +437,39 @@ describe("ImageOutbox", () => {
 		}));
 		await writeFile(path, JSON.stringify(rows));
 		const outbox = new ImageOutbox(path);
-		// 700 rows stay well below the row cap but exceed the 1 MiB byte budget.
-		expect((await outbox.load()).filter((entry) => entry.declined === true)).toHaveLength(700);
+		// 300 rows stay below the 2,000-row channel share but exceed the 512 KiB
+		// per-channel byte share while remaining below the global byte budget.
+		expect((await outbox.load()).filter((entry) => entry.declined === true)).toHaveLength(300);
 		await expect(outbox.put({ messageId: recentSnowflake(20_000, at), channelId: "dm" })).rejects.toBeInstanceOf(
 			ImageOutboxCapacityError,
 		);
-		expect((await outbox.load()).filter((entry) => entry.declined === true)).toHaveLength(700);
+		const other: PendingImage = { messageId: recentSnowflake(20_001, at), channelId: "other" };
+		await expect(outbox.put(other)).resolves.toBeUndefined();
+		expect(await outbox.get(other.messageId)).toEqual(other);
+		expect((await outbox.load()).filter((entry) => entry.declined === true)).toHaveLength(300);
+	});
+
+	test("declined fences are scoped per channel so one channel cannot deny another", async () => {
+		const at = Date.now() - 60_000;
+		const declined = Array.from({ length: 2_000 }, (_, index) => ({
+			messageId: recentSnowflake(index, at),
+			channelId: "noisy",
+			completed: true,
+			completedAt: Date.now(),
+			declined: true,
+		}));
+		await writeFile(path, JSON.stringify(declined));
+		const outbox = new ImageOutbox(path);
+		await expect(outbox.put({ messageId: recentSnowflake(20_000, at), channelId: "noisy" })).rejects.toBeInstanceOf(
+			ImageOutboxCapacityError,
+		);
+		const other: PendingImage = { messageId: recentSnowflake(20_001, at), channelId: "quiet" };
+		await expect(outbox.put(other)).resolves.toBeUndefined();
+		expect(await outbox.get(other.messageId)).toEqual(other);
+		await expect(
+			outbox.put({ ...other, completed: true, completedAt: Date.now(), declined: true }),
+		).resolves.toBeUndefined();
+		expect((await outbox.load()).filter((entry) => entry.declined === true)).toHaveLength(2_001);
 	});
 
 	test("declined fences do not consume the completed evidence cap", async () => {
@@ -492,10 +519,14 @@ describe("ImageOutbox", () => {
 		const loaded = await outbox.load();
 		expect(loaded.filter((entry) => entry.declined === true)).toEqual(recent);
 		// An overfull legacy journal preserves every still-replayable fence and stops
-		// growing through admission backpressure instead of evicting one.
+		// growing through admission backpressure instead of evicting one. The overfull
+		// channel's legacy rows stay confined to its own share.
 		await expect(outbox.put({ messageId: recentSnowflake(20_000, at), channelId: "channel" })).rejects.toBeInstanceOf(
 			ImageOutboxCapacityError,
 		);
+		await expect(
+			outbox.put({ messageId: recentSnowflake(20_001, at), channelId: "other-channel" }),
+		).resolves.toBeUndefined();
 		expect((await outbox.load()).filter((entry) => entry.declined === true)).toHaveLength(2_500);
 	});
 

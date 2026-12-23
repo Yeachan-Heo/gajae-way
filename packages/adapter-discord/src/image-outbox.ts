@@ -71,10 +71,14 @@ const MAX_DEFERRED_IMAGES = 250;
  * Because fences are not silently evicted, growth is bounded on the admission
  * path instead: already-declined tombstones plus unresolved intents that could
  * still become declined share a separate row and byte budget, and new intents
- * are refused past it. This keeps the journal's storage and rewrite cost
- * bounded while preserving every live dedupe fence.
+ * are refused past it. The quota is scoped per channel as well as globally:
+ * one noisy channel can only exhaust its own share, and cannot stop another
+ * channel from admitting images. This keeps the journal's storage and rewrite
+ * cost bounded while preserving every live dedupe fence.
  */
-const MAX_DECLINED_IMAGES = 2_000;
+const MAX_DECLINED_IMAGES_PER_CHANNEL = 2_000;
+const MAX_DECLINED_IMAGES = 10_000;
+const MAX_DECLINED_BYTES_PER_CHANNEL = 512 * 1024;
 const MAX_DECLINED_BYTES = 1024 * 1024;
 export const IMAGE_REPLAY_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -162,34 +166,50 @@ async function readEntries(path: string): Promise<{ entries: PendingImage[]; dro
  * projected as the smallest declined tombstone they could become, so admitting
  * a new intent cannot overshoot the budget when existing intents later settle
  * as declines. Terminal and regular completed rows are excluded; only declined
- * tombstones and unresolved rows that could still become declined count.
+ * tombstones and unresolved rows that could still become declined count. The
+ * channel share is reported separately so one channel's fences cannot consume
+ * another channel's admission budget.
  */
 function declinedFenceUsage(
 	entries: readonly PendingImage[],
+	channelId: string,
 	now = Date.now(),
-): { readonly count: number; readonly bytes: number } {
-	let count = 0;
-	let bytes = 0;
+): {
+	readonly total: { readonly count: number; readonly bytes: number };
+	readonly channel: { readonly count: number; readonly bytes: number };
+} {
+	let totalCount = 0;
+	let totalBytes = 0;
+	let channelCount = 0;
+	let channelBytes = 0;
 	for (const entry of entries) {
+		let bytes: number;
 		if (entry.completed) {
 			if (!entry.declined) continue;
-			count++;
-			bytes += Buffer.byteLength(JSON.stringify(entry), "utf8");
-			continue;
+			bytes = Buffer.byteLength(JSON.stringify(entry), "utf8");
+		} else {
+			if (entry.terminal) continue;
+			const projected: PendingImage = {
+				messageId: entry.messageId,
+				channelId: entry.channelId,
+				completed: true,
+				completedAt: now,
+				declined: true,
+				...(entry.dm ? { ...imageReplayEvidence({ ...entry, origin: undefined }), dm: true } : {}),
+			};
+			bytes = Buffer.byteLength(JSON.stringify(projected), "utf8");
 		}
-		if (entry.terminal) continue;
-		count++;
-		const projected: PendingImage = {
-			messageId: entry.messageId,
-			channelId: entry.channelId,
-			completed: true,
-			completedAt: now,
-			declined: true,
-			...(entry.dm ? { ...imageReplayEvidence({ ...entry, origin: undefined }), dm: true } : {}),
-		};
-		bytes += Buffer.byteLength(JSON.stringify(projected), "utf8");
+		totalCount++;
+		totalBytes += bytes;
+		if (entry.channelId === channelId) {
+			channelCount++;
+			channelBytes += bytes;
+		}
 	}
-	return { count, bytes };
+	return {
+		total: { count: totalCount, bytes: totalBytes },
+		channel: { count: channelCount, bytes: channelBytes },
+	};
 }
 
 /**
@@ -406,17 +426,20 @@ export class ImageOutbox {
 					// Declined tombstones keep their own bounded fence budget instead of
 					// consuming delivery evidence: one declined image must not block a later
 					// authorized one, and the fences must not be evicted while a restore can
-					// still rediscover them. New admission reserves against both the row and
-					// byte budget so the journal cannot grow without bound.
+					// still rediscover them. New admission reserves against both the per-channel
+					// and global row and byte budgets so one channel cannot exhaust another's
+					// admission share or grow the journal without bound.
 					const completed = pruned.filter((pending) => pending.completed && pending.declined !== true);
-					const declined = declinedFenceUsage(pruned);
+					const declined = declinedFenceUsage(pruned, entry.channelId);
 					if (
 						terminal.filter((pending) => pending.channelId === entry.channelId).length >=
 							MAX_TERMINAL_IMAGES_PER_CHANNEL ||
 						terminal.length >= MAX_TERMINAL_IMAGES ||
 						completed.length >= MAX_COMPLETED_IMAGES ||
-						declined.count > MAX_DECLINED_IMAGES ||
-						declined.bytes > MAX_DECLINED_BYTES
+						declined.channel.count > MAX_DECLINED_IMAGES_PER_CHANNEL ||
+						declined.total.count > MAX_DECLINED_IMAGES ||
+						declined.channel.bytes > MAX_DECLINED_BYTES_PER_CHANNEL ||
+						declined.total.bytes > MAX_DECLINED_BYTES
 					)
 						throw new ImageOutboxCapacityError();
 				}
