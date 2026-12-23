@@ -3455,17 +3455,25 @@ export class WorkLaneManager {
 				observer.receiptDeadSince = undefined;
 				observer.goneSince = undefined;
 			};
+			const invalidateExecutionEnd = () => {
+				invalidateActivity();
+				observer.turnEndObservedAt = undefined;
+				if (!this.#writeCurrent(observer)) return;
+				const current = this.#db.work.workAttemptGet(runtime.opRef);
+				if (current && current.settledAt === null && current.turnEndObservedAt !== undefined)
+					this.#updateAttempt(current.opRef, current.version, { turnEndObservedAt: undefined });
+			};
 			const tail = await this.#port.attachTail({
 				sessionId: runtime.sessionId,
 				brokerGeneration: observer.generation,
 				repo: runtime.cwd,
 				signal: observer.abort.signal,
 				originKey: runtime.sessionKey,
-				onTurnActivity: invalidateActivity,
+				onTurnActivity: invalidateExecutionEnd,
 				onObserverLifecycle: (kind) => {
 					// A native run can start without SDK correlation or content. It
 					// invalidates end proof, but cannot supply an attempt's receipt.
-					if (kind === "agent_start") invalidateActivity();
+					if (kind === "agent_start") invalidateExecutionEnd();
 				},
 				onRelayLost: invalidateActivity,
 				onRelayDead: () => {
@@ -3475,7 +3483,7 @@ export class WorkLaneManager {
 				// Observed session content after reconnect is execution evidence too:
 				// it must invalidate a pending idle/host-dead proof, not only touch last=.
 				onSessionActivity: () => {
-					invalidateActivity();
+					invalidateExecutionEnd();
 					if (this.#writeCurrent(observer)) this.#touch(observer);
 				},
 				onFrame: (frame) => {

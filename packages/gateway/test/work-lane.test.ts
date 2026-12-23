@@ -6387,6 +6387,56 @@ test("#696 confirmed host death ends execution without replacing an observed pro
 	expect(f.port.resumes).toHaveLength(0);
 });
 
+test("#1037 resumed execution after a failed lifecycle end invalidates execution-end proof until idle", async () => {
+	let now = Date.now();
+	const f = await fixture({ now: () => now });
+	const result = await started(f, "a", origin);
+	const status = f.port.status.bind(f.port);
+	f.port.status = async (input) => {
+		const report = await status(input);
+		if (report.operationRef === result.opRef && report.status.status === "failed")
+			return { ...report, status: { ...report.status, clientRef: result.opRef, receiptState: "missing" as const } };
+		return report;
+	};
+	f.port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable" });
+	f.port.hostTurnRunning.set(result.sessionId, true);
+	f.port.fail(result.opRef, "Agent run failed after execution started.", {
+		code: "cancelled",
+		outcome: {
+			kind: "failed",
+			code: "prompt_failed",
+			phase: "post_start",
+			category: "agent_runtime",
+			provenance: "agent_failed",
+		},
+	});
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.turnEndObservedAt !== undefined);
+	const tail = f.port.tailsOf(result.sessionId).find((candidate) => candidate.opRef === result.opRef);
+	if (!tail) throw new Error("missing observer tail");
+	// The session starts executing again after the failed lifecycle end.
+	tail.emit({ kind: "agent_start", rawKind: "agent_start", payload: {}, steerEcho: false, idle: false });
+	for (let i = 0; i < 10; i++) {
+		now += 10_000;
+		await Bun.sleep(10);
+	}
+	const stillOpen = f.db.work.workAttemptGet(result.opRef);
+	expect(stillOpen?.settledAt).toBeNull();
+	expect(stillOpen?.turnEndObservedAt).toBeUndefined();
+	expect(f.notices).toEqual([]);
+	expect(f.job().attempts[0]?.endedAt).toBeUndefined();
+	// Once the session is idle, the genuine failure settles exactly once.
+	f.port.hostTurnRunning.set(result.sessionId, false);
+	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+		now += 10_000;
+		await Bun.sleep(10);
+	}
+	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).not.toBeNull();
+	expect(f.job().attempts[0]?.endState).toBe("failed");
+	expect(f.notices).toHaveLength(1);
+	expect(f.notices[0]!.text).toContain("[lane a] failed: sdk_failed:");
+	expect(f.notices[0]!.text).toContain("code=prompt_failed");
+});
+
 for (const receiptState of ["missing", "unknown", "absent", undefined] as const) {
 	for (const reason of ["end_turn", undefined] as const) {
 		test(`#696 failed ${receiptState} receipt reconciles a proven late ${reason} body across recovery`, async () => {

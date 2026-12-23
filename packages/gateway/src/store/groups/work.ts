@@ -1356,7 +1356,13 @@ export class WorkGroup {
 		);
 		workAssert(current.sendPhase !== "accepted" || next.sendPhase === "accepted");
 		workAssert(current.sendPhase === "prepared" || next.sendPhase !== "prepared");
-		workAssert(current.turnEndObservedAt === undefined || next.turnEndObservedAt === current.turnEndObservedAt);
+		// New execution invalidates an earlier end observation; rewriting a
+		// recorded timestamp to a different timestamp is still refused.
+		workAssert(
+			current.turnEndObservedAt === undefined ||
+				next.turnEndObservedAt === undefined ||
+				next.turnEndObservedAt === current.turnEndObservedAt,
+		);
 		workAssert(
 			current.terminal === null ||
 				JSON.stringify(current.terminal) === JSON.stringify(next.terminal) ||
