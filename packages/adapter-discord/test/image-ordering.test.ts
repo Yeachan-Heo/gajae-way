@@ -3342,6 +3342,53 @@ test("expired completed rows outside every recovery target are reclaimed", async
 	}
 }, 12_000);
 
+test("a recent declined guild fence outside every recovery target is kept until the replay horizon", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-order-declined-reclaim-"));
+	const cleanupTimers = trackTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const now = Date.now();
+	const recent = {
+		messageId: snowflakeFromTimestamp(now - 120_000),
+		channelId: "unconfigured-declined",
+		completed: true,
+		completedAt: now,
+		declined: true,
+		origin: { platform: "discord", kind: "channel", conversationId: "unconfigured-declined" },
+	};
+	// Declined rows are the only fence protecting a replay after a later channel
+	// reconfiguration; once the source is past the replay horizon it protects nothing.
+	const aged = {
+		messageId: snowflakeFromTimestamp(now - 31 * 86400000),
+		channelId: "unconfigured-declined-aged",
+		completed: true,
+		completedAt: now,
+		declined: true,
+	};
+	try {
+		await saveRecoveryCursors(cursorPath, {
+			...emptyCursors(),
+			recoveredThrough: { other: snowflakeFromTimestamp(now - 60_000) },
+			gatewayDbIdentity: "0:0",
+		});
+		await writeFile(outboxPath, JSON.stringify([recent, aged]));
+		const adapter = gateway(
+			cursorPath,
+			async () => ({ messages: { fetch: async () => [] } }),
+			[],
+			{},
+			async (verb) =>
+				verb === "gateway.status" ? { database: { identity: "0:0" } } : { engaged: false, turnId: null },
+		);
+		await bounded(adapter.recoverMissedMessages());
+		await adapter.cursorsFlushed;
+		expect(JSON.parse(await readFile(outboxPath, "utf8"))).toEqual([recent]);
+	} finally {
+		cleanupTimers();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 12_000);
+
 test("aged completed DMs are reclaimed without a watermark and release the completion quota", async () => {
 	const home = await mkdtemp(join(tmpdir(), "discord-image-order-reclaim-dm-"));
 	const cleanupTimers = trackTimers();

@@ -2925,9 +2925,13 @@ export class ReconnectingGateway {
 	 * Completed rows in channels history never revisits cannot be compacted by a
 	 * watermark. Remove them after compaction so live-only traffic in an
 	 * unconfigured channel cannot occupy the completion quota indefinitely.
-	 * DMs stay excluded here: within the replay horizon a restore still needs
-	 * their completion evidence, and `reclaimAgedCompletedImages` reclaims them
-	 * once no rewind can reach the message.
+	 * Every row must also be past the replay horizon: a declined guild tombstone
+	 * is the only fence that keeps a later-reconfigured channel's recovery from
+	 * replaying the message as fresh work, because a gateway decline leaves no
+	 * accepted-turn dedupe record. DMs stay excluded here: within the replay
+	 * horizon a restore still needs their completion evidence, and
+	 * `reclaimAgedCompletedImages` reclaims them once no rewind can reach the
+	 * message.
 	 */
 	private async reclaimUnreachableCompletedImages(): Promise<void> {
 		// Durable scope only: per-pass discovery is incomplete by definition (a thread
@@ -2949,10 +2953,7 @@ export class ReconnectingGateway {
 				(await this.#imageOutbox.load())
 					.filter(
 						(entry) =>
-							entry.completed &&
-							!entry.dm &&
-							!reachable.has(entry.channelId) &&
-							(entry.declined || isImageReplayBeyondDedupe(entry)),
+							entry.completed && !entry.dm && !reachable.has(entry.channelId) && isImageReplayBeyondDedupe(entry),
 					)
 					.map((entry) => entry.messageId),
 			);
