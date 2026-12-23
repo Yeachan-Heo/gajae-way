@@ -578,6 +578,12 @@ export class MonitorRegistry {
 			};
 			if (typeof updated.enabled !== "boolean") throw new Error("monitor enabled must be a boolean");
 			validateSpec(updated);
+			// Repository scope is immutable for a monitor ID: an in-flight turn from the
+			// old scope must never inherit disposal authority for a replacement scope.
+			if (hasCanonicalPatch && canonicalRepository !== current.canonicalRepository)
+				throw new Error(
+					"monitor canonicalRepository is immutable for an existing monitor; create a new monitor ID to change repository scope",
+				);
 			// Never persist the inferred mode as an explicit publication on unrelated edits.
 			const publicationJson =
 				patch.publication !== undefined

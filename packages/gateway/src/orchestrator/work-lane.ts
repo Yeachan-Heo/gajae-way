@@ -1228,7 +1228,7 @@ export class WorkLaneManager {
 		// scope relates to this lane. An unscoped token or legacy NULL-scoped
 		// monitor cannot dispose repository-less lanes.
 		if (scope?.identity === undefined) return false;
-		if (!laneNameOrLocalPathMatchesMonitorScope(name, job, scope)) return false;
+		if (!lanePathOrNameMatchesMonitorScope(name, job, scope)) return false;
 		if (configuredOwnerKey === undefined) return false;
 		if (ownerKey !== undefined) return ownerKey === configuredOwnerKey;
 		return targetKey === configuredOwnerKey;
@@ -2782,6 +2782,32 @@ export class WorkLaneManager {
 			let job = validate();
 			if (!job.disposition) {
 				const attempt = job.attempts.at(-1)!;
+				const monitorCaller = isMonitorOriginKey(actor);
+				// hostExited() proves only the broker's selected host row for one session.
+				// A same-session resume creates a newer incarnation, so a monitor's
+				// disposal proof must independently cover every earlier unresolved
+				// attempt: without a correlated terminal receipt we cannot prove that
+				// attempt's detached host exited.
+				if (monitorCaller) {
+					for (const prior of job.attempts.slice(0, -1)) {
+						if (prior.endState !== undefined && !UNPROVEN_ATTEMPT_END_STATES.has(prior.endState)) continue;
+						let terminalReceipt = false;
+						try {
+							const result = await this.#port.status({
+								sessionId: prior.sessionId,
+								repo: job.lane.worktreePath,
+								opRef: prior.opRef,
+							});
+							const correlated =
+								result.operationRef === prior.opRef &&
+								(result.status.clientRef === undefined || result.status.clientRef === prior.opRef);
+							terminalReceipt = correlated && hasTerminalReceipt(result.status);
+						} catch {
+							/* Absence of terminal proof rejects monitor disposal below. */
+						}
+						if (!terminalReceipt) throw new ProtocolError("invalid_params", "dispose execution end unproven");
+					}
+				}
 				let terminal = false;
 				let operationLive = false;
 				try {
@@ -2812,7 +2838,6 @@ export class WorkLaneManager {
 					// broker live:false as worker-host exit proof: the broker can report
 					// live:false while the OS process is still alive. Require OS-PID
 					// host-exit evidence when no correlated terminal receipt exists.
-					const monitorCaller = isMonitorOriginKey(actor);
 					const processExited = monitorCaller
 						? await hostExited()
 						: Boolean(live && live.live === false && !live.disowned) || (await hostExited());
@@ -6162,37 +6187,35 @@ function monitorRepoScope(
 }
 
 /**
- * Name and local-path fallback for lanes that persist no repository.
- * Names are matched case-insensitively. A validated canonical identity (preferred
- * when present) or full owner/repo token matches the path's final components
- * case-sensitively; an unscoped basename token matches a filesystem path
- * segment case-sensitively.
+ * Local-path fallback for lanes that persist no repository, after persisted
+ * path evidence has been checked. Names are matched case-insensitively. A
+ * validated canonical identity (preferred when present) or full owner/repo
+ * token matches the path's final components case-sensitively; an unscoped
+ * basename token matches a filesystem path segment case-sensitively.
  */
-function laneNameOrLocalPathMatchesMonitorScope(
+function lanePathOrNameMatchesMonitorScope(
 	name: string,
 	job: LaneJobRecord | undefined,
 	scope: MonitorRepoScope,
 ): boolean {
-	const lowerName = name.toLowerCase();
-	const lowerToken = scope.token.toLowerCase();
-	if (lowerName === lowerToken || lowerName.startsWith(`${lowerToken}-`) || lowerName.startsWith(`${lowerToken}.`))
-		return true;
 	const tokenIdentity = scope.identity ?? normalizeRepositoryIdentity(scope.token);
-	for (const candidate of [job?.lane.repositoryPath, job?.lane.worktreePath]) {
-		if (typeof candidate !== "string" || !candidate) continue;
-		if (tokenIdentity !== undefined) {
-			if (repositoryPathMatchesIdentity(candidate, tokenIdentity)) return true;
-			continue;
-		}
-		if (
-			candidate
+	const persistedPaths = [job?.lane.repositoryPath, job?.lane.worktreePath].filter(
+		(candidate): candidate is string => typeof candidate === "string" && candidate.length > 0,
+	);
+	// Persisted path evidence contradicts a name-only match: never let a lane-name
+	// prefix override a repositoryPath/worktreePath that fails the monitor scope.
+	if (persistedPaths.length > 0) {
+		return persistedPaths.some((candidate) => {
+			if (tokenIdentity !== undefined) return repositoryPathMatchesIdentity(candidate, tokenIdentity);
+			return candidate
 				.split(/[\\/]+/)
 				.filter(Boolean)
-				.includes(scope.token)
-		)
-			return true;
+				.includes(scope.token);
+		});
 	}
-	return false;
+	const lowerName = name.toLowerCase();
+	const lowerToken = scope.token.toLowerCase();
+	return lowerName === lowerToken || lowerName.startsWith(`${lowerToken}-`) || lowerName.startsWith(`${lowerToken}.`);
 }
 function isMonitorOriginKey(value: string): boolean {
 	try {
