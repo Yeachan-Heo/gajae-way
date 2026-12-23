@@ -465,7 +465,7 @@ interface Observer {
 	wakeRequested?: boolean;
 	touchedAt?: number;
 	turnEndObservedAt?: string;
-	/** A persisted proof loaded at startup still needs live execution revalidation before it can settle. */
+	/** A persisted proof loaded for a new observer still needs live execution revalidation before it can settle. */
 	turnEndUnverified?: boolean;
 	/** Earliest next directive reconciliation retry while delivery remains unconfirmed. */
 	directiveRetryAt?: number;
@@ -647,8 +647,6 @@ export class WorkLaneManager {
 	readonly #port: SessionPort;
 	readonly #sweep: SweepLimiter;
 	readonly #observers = new Map<string, Observer>();
-	/** Attempts this manager process has observed; proofs for other attempts were loaded from storage. */
-	readonly #registeredAttempts = new Set<string>();
 	/** Includes dropped observers no longer reachable through #observers. */
 	readonly #observerDisposals = new Set<Promise<void>>();
 	/** Consecutive reconciliation failures per open attempt; cleared by a successful tick or settlement. */
@@ -3303,11 +3301,13 @@ export class WorkLaneManager {
 		const existing = this.#observers.get(runtime.opRef);
 		if (existing && this.#current(existing)) return existing;
 		const binding = this.#db.bindings.getSessionRecord(runtime.sessionKey);
+		// A persisted proof must be revalidated by every new observer when the
+		// terminal is absent or still lacks its receipt. This includes recovery that
+		// discovers the unresolved terminal after registration and replacement
+		// observers created after a broker-generation detach.
 		const unverifiedPersistedProof =
-			!this.#registeredAttempts.has(runtime.opRef) &&
 			runtime.turnEndObservedAt !== undefined &&
-			unresolvedTerminalReceipt(runtime.terminal);
-		this.#registeredAttempts.add(runtime.opRef);
+			(runtime.terminal === null || unresolvedTerminalReceipt(runtime.terminal));
 		const observer: Observer = {
 			runtime,
 			generation: this.#options.brokerGeneration?.() ?? 0,
@@ -3349,7 +3349,6 @@ export class WorkLaneManager {
 					if (this.#db.work.workAttemptGet(opRef)?.settledAt !== null) {
 						this.#observers.delete(opRef);
 						this.#failures.delete(opRef);
-						this.#registeredAttempts.delete(opRef);
 						return;
 					}
 					// The lane was rebound under this observer: it can never write again,
@@ -3383,8 +3382,6 @@ export class WorkLaneManager {
 		void this.#disposeObserver(observer);
 		if (this.#observers.get(opRef) === observer) this.#observers.delete(opRef);
 		this.#failures.delete(opRef);
-		// Recovery must treat any persisted proof as unverified after an abrupt observer loss.
-		this.#registeredAttempts.delete(opRef);
 	}
 	/** Revoke callbacks immediately; dispose relays without waiting on our own tick. */
 	#disposeObserver(observer: Observer): Promise<void> {
@@ -3732,12 +3729,18 @@ export class WorkLaneManager {
 		let runtime = this.#db.work.workAttemptGet(observer.runtime.opRef)!;
 		if (runtime.settledAt) return;
 		if (observer.turnEndUnverified) {
-			const revalidated = await this.#revalidatePersistedExecutionEnd(observer, runtime);
-			if (!this.#writeCurrent(observer)) return;
-			runtime = this.#db.work.workAttemptGet(observer.runtime.opRef) ?? runtime;
-			if (runtime.settledAt) return;
-			if (revalidated !== "valid") return;
-			observer.turnEndUnverified = false;
+			// A terminal with its receipt or a local verdict does not consume the
+			// persisted proof; only an unresolved receipt still needs live evidence.
+			if (runtime.terminal !== null && !unresolvedTerminalReceipt(runtime.terminal)) {
+				observer.turnEndUnverified = false;
+			} else {
+				const revalidated = await this.#revalidatePersistedExecutionEnd(observer, runtime);
+				if (!this.#writeCurrent(observer)) return;
+				runtime = this.#db.work.workAttemptGet(observer.runtime.opRef) ?? runtime;
+				if (runtime.settledAt) return;
+				if (revalidated !== "valid") return;
+				observer.turnEndUnverified = false;
+			}
 		}
 		const unresolvedReceipt = unresolvedTerminalReceipt(runtime.terminal) && runtime.turnEndObservedAt === undefined;
 		if (!runtime.terminal || unresolvedReceipt) this.#attach(observer);
