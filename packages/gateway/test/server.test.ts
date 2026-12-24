@@ -6531,6 +6531,9 @@ test("socket work.reports authenticates hosted session principal from the connec
 
 test("monitor.add and monitor.update require owner operator authority for hosted sessions", async () => {
 	const f = await workSocketFixture();
+	const operatorToken = "ab".repeat(32);
+	const previousVerifier = process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+	process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = createHash("sha256").update(operatorToken).digest("hex");
 	const ownerOrigin = { platform: "discord", kind: "channel", conversationId: "results" } as const;
 	const otherOrigin = {
 		platform: "discord",
@@ -6555,6 +6558,12 @@ test("monitor.add and monitor.update require owner operator authority for hosted
 		await waitFor(client.frames, 1);
 		return client;
 	};
+	const connectOperator = async (token: string) => {
+		const client = await connect(f.config.socketPath);
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"], operatorToken: token } });
+		await waitFor(client.frames, 1);
+		return client;
+	};
 	const spec = {
 		name: "repo-followup-clawhip",
 		trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },
@@ -6574,7 +6583,21 @@ test("monitor.add and monitor.update require owner operator authority for hosted
 	const other = await connectSession(sessionPrincipalToken(f.database, otherKey, 0));
 	const invalid = await connectSession("gwp1.invalid.token");
 	const adapter = await connectAdapter();
+	const badOperator = await connectOperator("cd".repeat(32));
+	const operator = await connectOperator(operatorToken);
 	try {
+		// Omitted hello identity fields (no session token, no adapter, no verified
+		// operator credential) must never be treated as local-operator authority.
+		const tokenlessCanonicalAdd = await request(f.client, "monitor.add", spec);
+		expect(tokenlessCanonicalAdd).toMatchObject({ error: { code: "unauthorized" } });
+		const tokenlessUnscopedAdd = await request(f.client, "monitor.add", {
+			name: "repo-followup-tokenless",
+			trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },
+			eventTypes: ["repo-followup.tokenless.hourly"],
+		});
+		expect(tokenlessUnscopedAdd).toMatchObject({ error: { code: "unauthorized" } });
+		const badOperatorAdd = await request(badOperator, "monitor.add", spec);
+		expect(badOperatorAdd).toMatchObject({ error: { code: "unauthorized" } });
 		const deniedAdd = await request(other, "monitor.add", spec);
 		expect(deniedAdd).toMatchObject({ error: { code: "unauthorized" } });
 		const invalidAdd = await request(invalid, "monitor.add", spec);
@@ -6595,11 +6618,17 @@ test("monitor.add and monitor.update require owner operator authority for hosted
 				eventTypes: ["repo-followup.unscoped-owner.hourly"],
 			});
 			expect(ownerUnscopedAdd?.error).toBeUndefined();
-			const operatorAdded = await request(f.client, "monitor.add", spec);
+			const operatorAdded = await request(operator, "monitor.add", spec);
 			expect(operatorAdded?.error).toBeUndefined();
 			const monitorId = operatorAdded?.result?.monitorId as string;
 			expect(typeof monitorId).toBe("string");
 			expect(f.database.monitors.row(monitorId)?.canonical_repository).toBe(":remote:/acme/clawhip");
+			const tokenlessTest = await request(f.client, "monitor.test", {
+				monitorId,
+				eventType: spec.eventTypes[0],
+				payload: {},
+			});
+			expect(tokenlessTest).toMatchObject({ error: { code: "unauthorized" } });
 			const deniedTest = await request(other, "monitor.test", {
 				monitorId,
 				eventType: spec.eventTypes[0],
@@ -6613,6 +6642,8 @@ test("monitor.add and monitor.update require owner operator authority for hosted
 			const ownerTest = await request(owner, "monitor.test", { monitorId });
 			expect(ownerTest?.error).toBeUndefined();
 			expect(ownerTest?.result).toMatchObject({ eventId: expect.any(String) });
+			const tokenlessUpdate = await request(f.client, "monitor.update", { monitorId, enabled: false });
+			expect(tokenlessUpdate).toMatchObject({ error: { code: "unauthorized" } });
 			const deniedUpdate = await request(other, "monitor.update", { monitorId, enabled: false });
 			expect(deniedUpdate).toMatchObject({ error: { code: "unauthorized" } });
 			const adapterUpdate = await request(adapter, "monitor.update", { monitorId, enabled: false });
@@ -6627,7 +6658,7 @@ test("monitor.add and monitor.update require owner operator authority for hosted
 		} finally {
 			owner.close();
 		}
-		const operatorAdded = await request(f.client, "monitor.add", {
+		const operatorAdded = await request(operator, "monitor.add", {
 			name: "repo-followup-other",
 			trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },
 			eventTypes: ["repo-followup.other.hourly"],
@@ -6638,12 +6669,19 @@ test("monitor.add and monitor.update require owner operator authority for hosted
 		other.close();
 		invalid.close();
 		adapter.close();
+		badOperator.close();
+		operator.close();
 		f.client.close();
+		if (previousVerifier === undefined) delete process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+		else process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = previousVerifier;
 	}
 });
 
 test("monitor.list and monitor.inspect redact local canonical repository identities from non-operators", async () => {
 	const f = await workSocketFixture();
+	const operatorToken = "ef".repeat(32);
+	const previousVerifier = process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+	process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = createHash("sha256").update(operatorToken).digest("hex");
 	const ownerOrigin = { platform: "discord", kind: "channel", conversationId: "results" } as const;
 	const otherOrigin = {
 		platform: "discord",
@@ -6668,7 +6706,14 @@ test("monitor.list and monitor.inspect redact local canonical repository identit
 		await waitFor(client.frames, 1);
 		return client;
 	};
-	const localAdded = await request(f.client, "monitor.add", {
+	const connectOperator = async (token: string) => {
+		const client = await connect(f.config.socketPath);
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"], operatorToken: token } });
+		await waitFor(client.frames, 1);
+		return client;
+	};
+	const operator = await connectOperator(operatorToken);
+	const localAdded = await request(operator, "monitor.add", {
 		name: "repo-followup-repo",
 		trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },
 		eventTypes: ["repo-followup.repo.hourly"],
@@ -6676,7 +6721,7 @@ test("monitor.list and monitor.inspect redact local canonical repository identit
 	});
 	expect(localAdded?.error).toBeUndefined();
 	const localId = localAdded?.result?.monitorId as string;
-	const remoteAdded = await request(f.client, "monitor.add", {
+	const remoteAdded = await request(operator, "monitor.add", {
 		name: "repo-followup-remote",
 		trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },
 		eventTypes: ["repo-followup.remote.hourly"],
@@ -6684,9 +6729,13 @@ test("monitor.list and monitor.inspect redact local canonical repository identit
 	});
 	expect(remoteAdded?.error).toBeUndefined();
 	const remoteId = remoteAdded?.result?.monitorId as string;
-	const operatorList = await request(f.client, "monitor.list", {});
+	const operatorList = await request(operator, "monitor.list", {});
 	const operatorLocal = operatorList?.result?.monitors?.find((monitor: any) => monitor.monitorId === localId);
 	expect(operatorLocal?.canonicalRepository).toBe(":local:srv/private/repo");
+	const tokenlessList = await request(f.client, "monitor.list", {});
+	const tokenlessLocal = tokenlessList?.result?.monitors?.find((monitor: any) => monitor.monitorId === localId);
+	expect(tokenlessLocal).toBeDefined();
+	expect(tokenlessLocal?.canonicalRepository).toBeUndefined();
 	const other = await connectSession(sessionPrincipalToken(f.database, otherKey, 0));
 	const owner = await connectSession(sessionPrincipalToken(f.database, ownerKey, 0));
 	try {
@@ -6709,7 +6758,10 @@ test("monitor.list and monitor.inspect redact local canonical repository identit
 	} finally {
 		other.close();
 		owner.close();
+		operator.close();
 		f.client.close();
+		if (previousVerifier === undefined) delete process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+		else process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = previousVerifier;
 	}
 });
 

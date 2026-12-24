@@ -125,9 +125,11 @@ async function connectGatewaySocket(
 	} = {},
 ): Promise<GajaewayClient> {
 	const sessionToken = process.env.GAJAEWAY_SESSION_TOKEN?.trim();
+	const operatorToken = process.env.GAJAEWAY_PROGRESS_TOKEN?.trim();
 	return GajaewayClient.connectSocketWithBackoff(path, {
 		...options,
 		...(sessionToken ? { sessionToken } : {}),
+		...(operatorToken ? { operatorToken } : {}),
 		deadlineMs: 30_000,
 	});
 }

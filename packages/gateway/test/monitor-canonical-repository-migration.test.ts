@@ -188,6 +188,31 @@ test.skipIf(process.platform === "win32")("local repository identities resolve d
 	expect(normalizeRepositoryIdentity("/srv/repos/Acme/Clawhip/..")).toBe(":local:srv/repos/Acme");
 });
 
+test("Windows local repository identities preserve drive, UNC and drive-rooted kinds", () => {
+	const unc = normalizeRepositoryIdentity("\\\\server\\share\\repo", "win32");
+	const driveRootedBackslash = normalizeRepositoryIdentity("\\server\\share\\repo", "win32");
+	const driveRootedSlash = normalizeRepositoryIdentity("/server/share/repo", "win32");
+	const drive = normalizeRepositoryIdentity("C:\\server\\share\\repo", "win32");
+	expect(unc).toBe(":local://server/share/repo");
+	expect(driveRootedBackslash).toBe(":local:/server/share/repo");
+	expect(driveRootedSlash).toBe(":local:/server/share/repo");
+	expect(drive).toBe(":local:C:/server/share/repo");
+	expect(new Set([unc, driveRootedBackslash, drive]).size).toBe(3);
+	expect(normalizeRepositoryIdentity(unc!, "win32")).toBe(unc);
+	expect(normalizeRepositoryIdentity(driveRootedBackslash!, "win32")).toBe(driveRootedBackslash);
+	expect(repositoryIdentitiesMatch("\\\\server\\share\\repo", "\\server\\share\\repo", "win32")).toBe(false);
+	expect(repositoryIdentitiesMatch("\\\\server\\share\\repo", "\\\\server\\share\\repo", "win32")).toBe(true);
+	expect(repositoryIdentitiesMatch("\\server\\share\\repo", "/server/share/repo", "win32")).toBe(true);
+	expect(repositoryPathMatchesIdentity("\\\\server\\share\\repo", unc!, "win32")).toBe(true);
+	expect(repositoryPathMatchesIdentity("\\server\\share\\repo", unc!, "win32")).toBe(false);
+	expect(repositoryPathMatchesIdentity("\\\\server\\share\\repo", driveRootedBackslash!, "win32")).toBe(false);
+	// Dot segments cannot escape a Windows root: UNC share depth is 2, drive depth is 1.
+	expect(normalizeRepositoryIdentity("\\\\server\\share\\sub\\..\\repo", "win32")).toBe(unc);
+	expect(normalizeRepositoryIdentity("\\\\server\\share\\..\\repo", "win32")).toBeUndefined();
+	expect(normalizeRepositoryIdentity("\\..\\repo", "win32")).toBeUndefined();
+	expect(normalizeRepositoryIdentity("C:\\..\\repo", "win32")).toBeUndefined();
+});
+
 test("raw SCP Remote: input stays distinct from internal typed identities", () => {
 	const rawScp = normalizeRepositoryIdentity("Remote:/acme/repo")!;
 	expect(rawScp).toBe(":remote:remote/acme/repo");

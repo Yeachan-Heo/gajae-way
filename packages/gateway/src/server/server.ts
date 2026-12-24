@@ -298,6 +298,8 @@ interface Connection {
 	sessionPrincipal?: SessionPrincipal;
 	/** Whether hello presented a session token, even if it was stale or invalid. */
 	sessionTokenDeclared?: boolean;
+	/** Whether hello presented a valid gateway-configured local-operator credential. */
+	operatorAuthenticated?: boolean;
 	/**
 	 * Platform user ids the ADAPTER resolved as owners of its own application
 	 * (issue #862), recorded at negotiation together with the platform they
@@ -1990,6 +1992,8 @@ async function handleFrame(
 				throw new ProtocolError("malformed_frame", "hello requires supportedVersions string array");
 			if (hello.sessionToken !== undefined && typeof hello.sessionToken !== "string")
 				throw new ProtocolError("malformed_frame", "hello sessionToken must be a string");
+			if (hello.operatorToken !== undefined && typeof hello.operatorToken !== "string")
+				throw new ProtocolError("malformed_frame", "hello operatorToken must be a string");
 			const result = negotiate(hello);
 			if (!result.ok)
 				throw new ProtocolError(result.code, result.detail, {
@@ -1998,6 +2002,7 @@ async function handleFrame(
 				});
 			connection.negotiated = true;
 			connection.sessionTokenDeclared = hello.sessionToken !== undefined;
+			connection.operatorAuthenticated = verifyOperatorToken(hello.operatorToken);
 			connection.negotiationSequence = ++runtime.connectionNegotiationSequence;
 			const principal = verifySessionPrincipalToken(options.database, hello.sessionToken);
 			if (principal) connection.sessionPrincipal = principal;
@@ -2155,10 +2160,12 @@ function monitorOperatorAuthority(connection: Connection, database: Store, runti
 		const owner = runtime.config.ownerTarget?.origin;
 		return owner !== undefined && principal.originKey === originKey(owner);
 	}
-	// A connection without an authenticated session principal is either the local
-	// operator or an adapter that declared itself on hello; only the former has
-	// operator authority.
-	return !connection.adapterDeclared;
+	// A connection without a session principal receives operator authority only
+	// from a server-verified operator credential on hello. Neither an omitted
+	// session token nor an omitted adapter declaration proves local-operator
+	// identity: a hosted session process can open a token-less connection.
+	if (connection.adapterDeclared === true) return false;
+	return connection.operatorAuthenticated === true;
 }
 
 function monitorRepoFollowupParams(name: unknown, eventTypes: unknown): boolean {
@@ -3065,7 +3072,7 @@ async function handleRequest(
 			const operatorAuthority = monitorOperatorAuthority(connection, options.database, runtime);
 			// Repository binding is stricter than ordinary operator verbs: a hosted
 			// session principal (even the configured owner's session) can never bind
-			// canonicalRepository; only a direct local operator connection can.
+			// canonicalRepository; only a server-verified direct local operator can.
 			const sessionPrincipal = connection.sessionPrincipal !== undefined || connection.sessionTokenDeclared === true;
 			const canonicalAuthority = operatorAuthority && !sessionPrincipal;
 			if (!operatorAuthority && monitorRepoFollowupParams(params?.name, params?.eventTypes))

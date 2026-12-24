@@ -47,6 +47,8 @@ export interface GajaewayClientOptions {
 	clientName?: string;
 	/** Per-session credential from the gateway-injected hosted-session environment. */
 	sessionToken?: string;
+	/** Local-operator credential verified against the gateway's configured digest. */
+	operatorToken?: string;
 	/** Cancels an in-progress socket connection or negotiation. */
 	signal?: AbortSignal;
 	/** Adapter-resolved application owner ids reported on the hello (#862). */
@@ -283,6 +285,7 @@ export class GajaewayClient {
 	#negotiationTimeoutMs: number;
 	#clientName: string;
 	#sessionToken?: string;
+	#operatorToken?: string;
 	readonly #requiredCapabilities: readonly string[];
 	/** Adapter-resolved application owner ids (#862); reported on the hello when set. */
 	#adapterOwnerIds?: readonly string[];
@@ -298,6 +301,7 @@ export class GajaewayClient {
 		this.#negotiationTimeoutMs = options?.negotiationTimeoutMs ?? this.#requestTimeoutMs;
 		this.#clientName = options?.clientName ?? "@gajae-gateway/sdk";
 		this.#sessionToken = options?.sessionToken;
+		this.#operatorToken = options?.operatorToken;
 		this.#requiredCapabilities = [...(options?.requiredCapabilities ?? [])];
 		this.#adapterOwnerIds = options?.adapterOwnerIds;
 		this.#adapterPlatform = options?.adapterPlatform;
@@ -445,6 +449,7 @@ export class GajaewayClient {
 						requiredCapabilities: this.#requiredCapabilities,
 						clientInfo: { name: this.#clientName, startedAt: processStartedAt() },
 						...(this.#sessionToken ? { sessionToken: this.#sessionToken } : {}),
+						...(this.#operatorToken ? { operatorToken: this.#operatorToken } : {}),
 						...(this.#adapterPlatform || this.#adapterOwnerIds || this.#adapterMediaDirectories
 							? {
 									adapter: {

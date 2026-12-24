@@ -807,8 +807,9 @@ export interface MonitorSpec {
 	 * `:local:<path>` for an absolute local path (including `~` expansion,
 	 * decoded `file://` URLs, and lexically resolved `.`/`..` segments; escaping
 	 * dot segments are rejected). It is not a plain `owner/repo` string. Set only
-	 * when creating the monitor from a direct local operator connection (session
-	 * principals, including the configured owner's session, cannot bind it); the
+	 * when creating the monitor from a direct local operator connection with a
+	 * server-verified operator credential (session principals, including the
+	 * configured owner's session, and token-less connections cannot bind it); the
 	 * scope is immutable for an existing monitor ID, so bind or change it by
 	 * creating a new monitor ID.
 	 */
