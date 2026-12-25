@@ -1029,6 +1029,36 @@ test("every sdk session call adds JSON output and binds --agent-dir at the leaf"
 	expect(calls[11]).toContain('{"cwd":"/work"}');
 });
 
+for (const operation of ["session.create", "session.resume"]) {
+	test(`raw global ${operation} passes exact JSON via stdin without exposing tokens on argv`, async () => {
+		const calls: Array<{ cmd: readonly string[]; stdin: Blob }> = [];
+		const spawn = ((options: (typeof calls)[number]) => {
+			calls.push(options);
+			return {
+				exited: Promise.resolve(0),
+				stdout: new Blob([healthy.stdout]).stream(),
+				stderr: new Blob([]).stream(),
+				kill() {},
+			};
+		}) as unknown as SpawnFn;
+		const value = client({ spawn, command: undefined });
+		await value.start();
+		const token = "fixture-only-session-token";
+		const json = JSON.stringify({ cwd: "/work/테스트", env: { API_TOKEN: token } }, null, 2);
+		const prefix = ["sdk", "session", "raw", "global", "--op", operation, "--idempotency-key", "fixture-1"];
+		await value.cli([...prefix, "--json-input", json]);
+
+		expect(calls).toHaveLength(1);
+		const call = calls[0];
+		if (!call) throw new Error("Missing SDK invocation");
+		const { cmd, stdin } = call;
+		expect(cmd.join(" ")).not.toContain(token);
+		expect(cmd).toEqual([value.executable, ...prefix, "--json-input-stdin", "--json", "--agent-dir", value.agentDir]);
+		expect(stdin).toBeInstanceOf(Blob);
+		expect(new Uint8Array(await stdin.arrayBuffer())).toEqual(new TextEncoder().encode(json));
+	});
+}
+
 test("session payload values equal to --json are preserved while output mode is added", async () => {
 	let invocation: readonly string[] | undefined;
 	const value = client({

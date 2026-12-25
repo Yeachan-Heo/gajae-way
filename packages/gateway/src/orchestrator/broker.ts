@@ -917,11 +917,23 @@ export class GlobalGjcClient {
 				throw new GjcCliOutputLimitError(maxStdoutBytes);
 			return result;
 		}
+		// GJC refuses credential-bearing session environments on argv. Keep the
+		// journaled JSON byte-identical and pass it privately to the child.
+		const cmd = [this.executable, ...args];
+		const op = cmd.indexOf("--op");
+		const input = cmd.indexOf("--json-input");
+		let stdin: Blob | "ignore" = "ignore";
+		if (op > 0 && (cmd[op + 1] === "session.create" || cmd[op + 1] === "session.resume") && input > 0) {
+			const json = cmd[input + 1];
+			if (json === undefined) throw new Error("Missing session request JSON");
+			stdin = new Blob([json]);
+			cmd.splice(input, 2, "--json-input-stdin");
+		}
 		const child = this.#spawn({
-			cmd: [this.executable, ...args],
+			cmd,
 			cwd: this.#cwd,
 			env: this.#env,
-			stdin: "ignore",
+			stdin,
 			stdout: "pipe",
 			stderr: "pipe",
 		});
