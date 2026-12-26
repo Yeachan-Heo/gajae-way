@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { appendFile, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -448,6 +448,99 @@ for (const scenario of [
 		});
 	});
 }
+
+test("repeated ambiguous session.create failures retain the pending intent and legacy fence", async () => {
+	const originKey = "discord/dm/retired-reconciliation-repeated-failure";
+	const scope = JSON.stringify([originKey, 0]);
+	const operationRef = "gw-retired-reconciliation-failing";
+	const creates: string[] = [];
+	const errors = spyOn(console, "error").mockImplementation(() => {});
+	try {
+		const rawCli: CliRunner = async (args) => {
+			if (args.includes("session.create")) {
+				const key = args[args.indexOf("--idempotency-key") + 1] ?? "";
+				creates.push(key);
+				if (key === operationRef)
+					return {
+						exitCode: 0,
+						stdout: JSON.stringify({
+							ok: false,
+							error: {
+								code: "operation_failed",
+								message: "The requested operation failed.",
+								outcomeCertainty: "unknown",
+								retryability: "unknown",
+								references: [],
+							},
+							diagnostics: [{ code: "lifecycle_legacy_history_ambiguous" }],
+						}),
+						stderr: "",
+					};
+				return createSuccess("fresh-reconciliation-session");
+			}
+			if (args.includes("inspect"))
+				return {
+					exitCode: 0,
+					stdout: JSON.stringify({
+						ok: true,
+						result: { session: { live: true, deleted: false, locator: { cwd: repo } } },
+					}),
+					stderr: "",
+				};
+			throw new Error(`unexpected command ${args.join(" ")}`);
+		};
+		const cli: CliRunner = async (args) => answerCloseAuthorityLookup(args) ?? rawCli(args);
+		const { port, repo, database, authority } = await brokerPortFixture(cli);
+		database.transaction((tx) => {
+			database.bindings.beginBrokerOperation(tx, authority, {
+				operation: "session.create",
+				scope,
+				operationRef,
+				requestJson: JSON.stringify({ cwd: repo }),
+			});
+			database.bindings.rotateEpoch(tx, originKey);
+		});
+
+		await expect(port.bind({ originKey, epoch: 1, repo })).resolves.toMatchObject({
+			sessionId: "fresh-reconciliation-session",
+			epoch: 1,
+		});
+		for (let attempt = 0; attempt < 100 && creates.filter((key) => key === operationRef).length < 1; attempt++)
+			await Bun.sleep(10);
+		await Bun.sleep(10);
+		expect(database.bindings.brokerOperation(authority, "session.create", scope)).toMatchObject({
+			operationRef,
+			state: "pending",
+		});
+
+		// A repeated replay after restart still cannot prove the create was not
+		// applied, so the only durable intent and the legacy fence stay intact.
+		const restarted = new BrokerSessionPort({
+			database,
+			authority,
+			cli,
+			tailRunner: new TailRunner({ stream: noRelay, repo }),
+			sleep: async () => {},
+		});
+		await expect(restarted.bind({ originKey, epoch: 1, repo })).resolves.toMatchObject({
+			sessionId: "fresh-reconciliation-session",
+			epoch: 1,
+		});
+		for (let attempt = 0; attempt < 100 && creates.filter((key) => key === operationRef).length < 2; attempt++)
+			await Bun.sleep(10);
+		await Bun.sleep(10);
+		expect(database.bindings.brokerOperation(authority, "session.create", scope)).toMatchObject({
+			operationRef,
+			state: "pending",
+		});
+		expect(creates.filter((key) => key === operationRef)).toHaveLength(2);
+		expect(
+			errors.mock.calls.some((call) => String(call[0]).includes("pending session.create reconciliation terminalized")),
+		).toBe(false);
+	} finally {
+		errors.mockRestore();
+	}
+});
 
 function createFailure(code: string, message: string) {
 	return {
