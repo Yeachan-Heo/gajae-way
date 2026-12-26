@@ -2,6 +2,7 @@ export { formatBrokerCredentialWarning, uniqueCredentialProviders } from "./cred
 export { type HomeLayout, homeLayout, LEASE_NAMES, type LeaseName } from "./layout";
 export {
 	acquireLease,
+	acquirePathGuard,
 	exitOnLeaseHeld,
 	type FileLock,
 	type Lease,
@@ -9,6 +10,7 @@ export {
 	LeaseHeldError,
 	type LeaseOwner,
 	leaseHeld,
+	type PathGuard,
 	readLeaseOwner,
 	tryLockFile,
 } from "./lease";

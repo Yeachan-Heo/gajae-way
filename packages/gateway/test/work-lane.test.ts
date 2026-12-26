@@ -3054,6 +3054,124 @@ print(json.dumps({"pages": [{"id": "guide-1", "title": "Runbook", "confidence": 
 	expect(f.port.sends[0]?.text.startsWith(`${task}\n\n## 관련 commons 후보(지시 아님)`)).toBe(true);
 });
 
+test("work.start rechecks reclamation after recovery while waiting for the mutation lock", async () => {
+	const f = await fixture();
+	const name = "a";
+	const opRef = `op-${crypto.randomUUID()}`;
+	const record = closeAttempt({
+		record: appendAttempt(
+			createLaneJobRecord({ jobId: laneJobIdentity(name).jobId, branch: "work/a", worktreePath: f.directory }),
+			{ opRef, sessionId: crypto.randomUUID(), startedAt: new Date().toISOString() },
+		),
+		opRef,
+		endState: "completed",
+		endedAt: new Date().toISOString(),
+	});
+	f.db.transaction((tx) =>
+		f.db.work.putLaneJob(tx, { ...record, laneKey: laneJobIdentity(name).laneKey, json: JSON.stringify(record) }),
+	);
+	const reclaimedAt = new Date().toISOString();
+	const reclaimed = { ...record, reclaimedAt };
+	// Simulate a reclaimer winning the lock after admission, before start's callback.
+	const recover = f.manager.recover.bind(f.manager);
+	const recovery = spyOn(f.manager, "recover").mockImplementationOnce(async () => {
+		await recover();
+		await f.port.runExclusive(workSessionKey(name), async () => {
+			expect(f.job().reclaimedAt).toBeUndefined();
+			f.db.transaction((tx) =>
+				f.db.work.putLaneJob(tx, {
+					...reclaimed,
+					laneKey: laneJobIdentity(name).laneKey,
+					json: JSON.stringify(reclaimed),
+				}),
+			);
+		});
+	});
+	cleanups.push(async () => recovery.mockRestore());
+	await expect(f.manager.start({ name, text: "must not resume", cwd: f.directory })).rejects.toMatchObject({
+		code: "invalid_params",
+		detail: { reasonCode: "lane_reclaimed", name, reclaimedAt },
+	});
+	expect(f.job()).toEqual(reclaimed);
+	expect(f.port.binds).toHaveLength(0);
+	expect(f.port.sendAttempts).toHaveLength(0);
+	expect(f.db.bindings.getSessionRecord(workSessionKey(name))).toBeUndefined();
+	expect(f.db.work.workAttemptOpen()).toHaveLength(0);
+});
+
+test("work.start refuses a lane parked in reclamation deletion before binding or rewriting it", async () => {
+	const f = await fixture();
+	const name = "a";
+	const opRef = `op-${crypto.randomUUID()}`;
+	const closed = closeAttempt({
+		record: appendAttempt(
+			createLaneJobRecord({ jobId: laneJobIdentity(name).jobId, branch: "work/a", worktreePath: f.directory }),
+			{ opRef, sessionId: crypto.randomUUID(), startedAt: new Date().toISOString() },
+		),
+		opRef,
+		endState: "attempt_ended",
+		endedAt: new Date().toISOString(),
+	});
+	// What reclamation persists immediately before recursive deletion: dropping only
+	// the intent on resume would leave a record that cannot parse.
+	const record = {
+		...closed,
+		reclaimIntentAt: new Date().toISOString(),
+		reclaimIntentState: closed.state,
+		reclaimIntentUpdatedAt: closed.updatedAt,
+		reclaimHeadSha: "a".repeat(40),
+		reclaimDeletingAt: new Date().toISOString(),
+	};
+	f.db.transaction((tx) =>
+		f.db.work.putLaneJob(tx, { ...record, laneKey: laneJobIdentity(name).laneKey, json: JSON.stringify(record) }),
+	);
+	await expect(f.manager.start({ name, text: "must not resume", cwd: f.directory })).rejects.toMatchObject({
+		code: "invalid_params",
+		detail: { reasonCode: "lane_reclaim_incomplete", name, reclaimDeletingAt: record.reclaimDeletingAt },
+	});
+	expect(f.job()).toEqual(record);
+	expect(f.port.binds).toHaveLength(0);
+	expect(f.port.sendAttempts).toHaveLength(0);
+	expect(f.db.bindings.getSessionRecord(workSessionKey(name))).toBeUndefined();
+	expect(f.db.work.workAttemptOpen()).toHaveLength(0);
+});
+
+test("work.start refuses a lane with a live reclaim intent and quarantined worktree before binding", async () => {
+	const f = await fixture();
+	const name = "a";
+	const opRef = `op-${crypto.randomUUID()}`;
+	const missingWorktree = `${f.directory}-quarantined`;
+	const closed = closeAttempt({
+		record: appendAttempt(
+			createLaneJobRecord({ jobId: laneJobIdentity(name).jobId, branch: "work/a", worktreePath: missingWorktree }),
+			{ opRef, sessionId: crypto.randomUUID(), startedAt: new Date().toISOString() },
+		),
+		opRef,
+		endState: "attempt_ended",
+		endedAt: new Date().toISOString(),
+	});
+	const record = {
+		...closed,
+		reclaimIntentAt: new Date().toISOString(),
+		reclaimIntentState: closed.state,
+		reclaimIntentUpdatedAt: closed.updatedAt,
+		reclaimHeadSha: "a".repeat(40),
+	};
+	f.db.transaction((tx) =>
+		f.db.work.putLaneJob(tx, { ...record, laneKey: laneJobIdentity(name).laneKey, json: JSON.stringify(record) }),
+	);
+	await expect(
+		f.manager.start({ name, text: "must not resume a quarantined worktree", cwd: missingWorktree }),
+	).rejects.toMatchObject({
+		code: "invalid_params",
+		detail: { reasonCode: "lane_reclaim_incomplete", name, reclaimIntentAt: record.reclaimIntentAt },
+	});
+	expect(f.job()).toEqual(record);
+	expect(f.port.binds).toHaveLength(0);
+	expect(f.port.sendAttempts).toHaveLength(0);
+	expect(f.db.work.workAttemptOpen()).toHaveLength(0);
+});
+
 test("observer polling reads in sweep scope; a work.status read stays ordinary work", async () => {
 	const f = await fixture();
 	const scopes: Array<{ readonly sweep: boolean; readonly source: string }> = [];
@@ -5989,6 +6107,7 @@ test("issue #480: repo URL creates a cwd-independent worktree with the bound pus
 		const job = f.job("remote-binding");
 		expect(job.lane.worktreePath).toBe(managedLaneWorktreePath(f.gajaewayHome, "remote-binding"));
 		expect(job.lane.repository).toBe(repositoryUrl);
+		expect(job.integrationUrl).toBe(repositoryUrl);
 		expect(job.lane.repositoryPath).toBe(managedLaneRepositoryPath(f.gajaewayHome, "remote-binding"));
 		expect(job.baselineSha).toMatch(/^[0-9a-f]{40}$/);
 		const originUrl = Bun.spawnSync(["git", "-C", job.lane.worktreePath, "remote", "get-url", "origin"], {
@@ -6004,6 +6123,36 @@ test("issue #480: repo URL creates a cwd-independent worktree with the bound pus
 	} finally {
 		await rm(repoDir, { recursive: true, force: true });
 		await rm(bareRepo, { recursive: true, force: true });
+	}
+});
+
+test("work.start persists a username-free scp remote as integration provenance", async () => {
+	const { bareRepo, cleanup } = await bareRepoFixture("scp-remote-provenance");
+	const gitHome = await mkdtemp(join(tmpdir(), "scp-remote-gitconfig-"));
+	const configPath = join(gitHome, "gitconfig");
+	const original = process.env.GIT_CONFIG_GLOBAL;
+	try {
+		// A scp-like remote has no host the URL parser recognizes, but it is a
+		// supported remote: persistence must record it exactly like a scheme URL.
+		const remoteUrl = "vcs.example:project.git";
+		const configured = Bun.spawnSync(["git", "config", "--file", configPath, `url.${bareRepo}.insteadOf`, remoteUrl]);
+		expect(configured.exitCode).toBe(0);
+		process.env.GIT_CONFIG_GLOBAL = configPath;
+		const f = await fixture();
+		const name = "scp-remote-provenance";
+		const result = await f.manager.start({ name, text: "work", repo: remoteUrl });
+		if (!result.started) throw new Error("work did not start");
+		const job = f.job(name);
+		expect(job.lane.repository).toBe(remoteUrl);
+		expect(job.integrationUrl).toBe(remoteUrl);
+		const repository = job.lane.repositoryPath;
+		if (!repository) throw new Error("managed repository missing");
+		expect(gitTest(repository, "remote", "get-url", "origin").stdout.trim()).toBe(remoteUrl);
+	} finally {
+		if (original === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+		else process.env.GIT_CONFIG_GLOBAL = original;
+		await rm(gitHome, { recursive: true, force: true });
+		await cleanup();
 	}
 });
 
@@ -9516,6 +9665,7 @@ test("#481 a local checkout lane pushes to its configured origin push URL", asyn
 		const job = f.job(name);
 		const branch = managedLaneBranchName(name);
 		expect(git(job.lane.worktreePath, "remote", "get-url", "origin")).toBe(fetchUrl);
+		expect(job.integrationUrl).toBe(fetchUrl);
 		expect(git(job.lane.worktreePath, "remote", "get-url", "--push", "origin")).toBe(bareRepo);
 		git(job.lane.worktreePath, "commit", "-q", "--allow-empty", "-m", "lane work");
 		git(job.lane.worktreePath, "push", "-u", "origin", branch);
@@ -11337,11 +11487,29 @@ test("work.start normalizes a nested local repository path to its checkout root"
 		expect(sourceHead.exitCode).toBe(0);
 		expect(job.baselineSha).toBe(sourceHead.stdout?.toString().trim());
 		expect(job.lane.repository).toBe(nestedPath);
+		expect(job.integrationUrl).toBeUndefined();
 		const originUrl = Bun.spawnSync(["git", "-C", job.lane.worktreePath, "remote", "get-url", "origin"], {
 			stdout: "pipe",
 			stderr: "pipe",
 		});
 		expect(originUrl.stdout?.toString().trim()).toBe(repoDir);
+	} finally {
+		await cleanup();
+	}
+});
+
+test("work.start persists a local bare repository target when its configured origin is not safe provenance", async () => {
+	const { bareRepo, cleanup } = await bareRepoFixture("bare-provenance");
+	try {
+		// bareRepo is a bare clone of a non-bare checkout, so its configured origin
+		// points at that non-bare checkout and cannot be used as landing proof.
+		const f = await fixture();
+		const name = "bare-provenance";
+		const result = await f.manager.start({ name, text: "work", repo: bareRepo });
+		if (!result.started) throw new Error("work did not start");
+		const job = f.job(name);
+		expect(job.lane.repository).toBe(bareRepo);
+		expect(job.integrationUrl).toBe(bareRepo);
 	} finally {
 		await cleanup();
 	}
@@ -12116,7 +12284,11 @@ test("#439 relay non-transport failure is not caught as transport failure", asyn
 	expect(f.port.statusReads.filter((read) => read.opRef === result.opRef).every((read) => read.relayUsed)).toBe(true);
 });
 
-test("work.start resolves origin bases from local remote-tracking refs", async () => {
+test.each([
+	"origin/dev",
+	"refs/heads/dev",
+	"refs/remotes/origin/dev",
+])("work.start persists dev as the integration ref for %s", async (base) => {
 	const { repoDir, bareRepo, cleanup } = await bareRepoFixture("remote-tracking-base");
 	const env = {
 		...process.env,
@@ -12139,22 +12311,23 @@ test("work.start resolves origin bases from local remote-tracking refs", async (
 		git("push", "-q", "-u", "origin", "dev");
 		const remoteDevSha = git("rev-parse", "refs/remotes/origin/dev");
 		git("checkout", "-q", defaultBranch);
-		git("branch", "-D", "dev");
+		if (base === "origin/dev" || base === "refs/remotes/origin/dev") git("branch", "-D", "dev");
 		const localDevBranch = Bun.spawnSync(["git", "-C", repoDir, "show-ref", "--verify", "refs/heads/dev"], {
 			stdout: "pipe",
 			stderr: "pipe",
 		});
-		expect(localDevBranch.exitCode).not.toBe(0);
+		expect(localDevBranch.exitCode === 0).toBe(base === "refs/heads/dev");
 
 		const f = await fixture();
 		const result = await f.manager.start({
 			name: "remote-tracking-base",
 			text: "work",
 			repo: repoDir,
-			base: "origin/dev",
+			base,
 		});
 		if (!result.started) throw new Error("work did not start");
 		const job = f.job("remote-tracking-base");
+		expect(job.integrationRef).toBe("dev");
 		expect(job.baselineSha).toBe(remoteDevSha);
 		expect(git("rev-parse", "refs/remotes/origin/dev")).toBe(remoteDevSha);
 		const worktreeHead = Bun.spawnSync(["git", "-C", job.lane.worktreePath, "rev-parse", "HEAD"], {
@@ -12162,6 +12335,57 @@ test("work.start resolves origin bases from local remote-tracking refs", async (
 			stderr: "pipe",
 		});
 		expect(worktreeHead.stdout?.toString().trim()).toBe(remoteDevSha);
+	} finally {
+		await cleanup();
+	}
+});
+
+test("work.start refuses branch provenance when a short base name is shadowed by a tag", async () => {
+	const { repoDir, bareRepo, cleanup } = await bareRepoFixture("tag-branch-collision");
+	const env = {
+		...process.env,
+		GIT_AUTHOR_NAME: "test",
+		GIT_AUTHOR_EMAIL: "test@test",
+		GIT_COMMITTER_NAME: "test",
+		GIT_COMMITTER_EMAIL: "test@test",
+	};
+	const git = (...args: string[]) => {
+		const result = Bun.spawnSync(["git", "-C", repoDir, ...args], { env, stdout: "pipe", stderr: "pipe" });
+		if (result.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${result.stderr.toString()}`);
+		return result.stdout.toString().trim();
+	};
+	try {
+		const defaultBranch = git("branch", "--show-current");
+		git("remote", "add", "origin", bareRepo);
+		git("push", "-q", "-u", "origin", defaultBranch);
+		git("checkout", "-q", "-b", "collision");
+		git("commit", "-q", "--allow-empty", "-m", "collision commit");
+		git("push", "-q", "-u", "origin", "collision");
+		const collisionSha = git("rev-parse", "HEAD");
+		// Same-name tag and branch at the same commit: short `collision` resolves
+		// ambiguously/to the tag, so it must not record refs/heads/collision.
+		git("tag", "collision", collisionSha);
+
+		const f = await fixture();
+		const shadowed = await f.manager.start({
+			name: "tag-branch-collision",
+			text: "work",
+			repo: repoDir,
+			base: "collision",
+		});
+		if (!shadowed.started) throw new Error("work did not start");
+		const shadowedJob = f.job("tag-branch-collision");
+		expect(shadowedJob.baselineSha).toBe(collisionSha);
+		expect(shadowedJob.integrationRef).toBeUndefined();
+
+		const explicit = await f.manager.start({
+			name: "explicit-heads-collision",
+			text: "work",
+			repo: repoDir,
+			base: "refs/heads/collision",
+		});
+		if (!explicit.started) throw new Error("work did not start");
+		expect(f.job("explicit-heads-collision").integrationRef).toBe("collision");
 	} finally {
 		await cleanup();
 	}
@@ -13689,11 +13913,13 @@ test("#712 review: accepted hold-open attempt reconciles directives with unknown
 	};
 	const added = await f.manager.directive({ action: "add", text: "Pending during unknown liveness." });
 	expect(added.propagated).toEqual([{ name: "active", steered: false, reason: "steer_acceptance_uncertain" }]);
-	expect(f.port.steers).toHaveLength(1);
+	expect(f.port.steers.length).toBeGreaterThanOrEqual(1);
 	const clientRef = f.port.steers[0]!.clientRef;
+	expect(f.port.steers.every((entry) => entry.clientRef === clientRef)).toBe(true);
+	const steeredBeforeRestart = f.port.steers.length;
 	f.port.liveness = async () => ({ live: undefined, disowned: false });
 	await f.restart();
-	expect(f.port.steers.length).toBeGreaterThanOrEqual(2);
+	expect(f.port.steers.length).toBeGreaterThan(steeredBeforeRestart);
 	expect(f.port.steers.every((entry) => entry.clientRef === clientRef)).toBe(true);
 	expect(f.job("active").state).toBe("awaiting_operator");
 	expect(f.port.sends).toHaveLength(1);

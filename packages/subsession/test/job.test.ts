@@ -7,6 +7,7 @@ import {
 	clearCompletionCheck,
 	closeAttempt,
 	createLaneJobRecord,
+	isValidIntegrationRef,
 	type JobAttempt,
 	LANE_JOB_SCHEMA_VERSION,
 	LaneJobError,
@@ -196,9 +197,12 @@ describe("durable record schema: versioned, frozen, fail-closed", () => {
 			repositoryPath: "/home/user/.gajaeway/repositories/lane-jobs",
 			now: () => NOW,
 		});
-		const parsed = parseLaneJobRecord(JSON.stringify({ ...created, schemaVersion: 3 }));
+		const parsed = parseLaneJobRecord(JSON.stringify(created));
 		expect(parsed.schemaVersion).toBe(LANE_JOB_SCHEMA_VERSION);
 		expect(parseLaneJobRecord(JSON.stringify(parsed))).toEqual(created);
+		expect(parseLaneJobRecord(JSON.stringify({ ...created, schemaVersion: 3 })).schemaVersion).toBe(
+			LANE_JOB_SCHEMA_VERSION,
+		);
 		expect(parsed.lane.repository).toBe("https://example.test/project.git");
 		expect(parsed.lane.repositoryPath).toBe("/home/user/.gajaeway/repositories/lane-jobs");
 	});
@@ -206,10 +210,33 @@ describe("durable record schema: versioned, frozen, fail-closed", () => {
 	test("refuses an unknown schemaVersion (migration boundary, fail closed)", () => {
 		const raw = JSON.stringify({ ...JSON.parse(JSON.stringify(record())), schemaVersion: 999 });
 		expect(() => parseLaneJobRecord(raw)).toThrow(/schemaVersion/);
+		// Dev v5 semantics accepted only versions 1-5, so they reject this v6
+		// record instead of normalizing and dropping #834 reclamation/provenance.
+		// This build also refuses versions it does not know (v7+).
+		expect(() =>
+			parseLaneJobRecord(JSON.stringify({ ...record(), schemaVersion: LANE_JOB_SCHEMA_VERSION + 1 })),
+		).toThrow(/schemaVersion/);
 	});
 
-	test("writes v5 and fences retained reports from v4 writers", () => {
-		expect(LANE_JOB_SCHEMA_VERSION).toBe(5);
+	test("reads dev v4 and v5 records and upgrades them to v6", () => {
+		const hold = {
+			id: `lane-report-${"a".repeat(64)}`,
+			sequence: 1,
+			opRef: null,
+			at: NOW.toISOString(),
+			state: "awaiting_operator" as const,
+			reason: "execution end unproven",
+			body: "Owner must reconcile execution.",
+			owner: null,
+			execution: "unproven" as const,
+			observationActive: true,
+			nextAction: "Do not replay.",
+			routing: "no_target" as const,
+			routingFailure: "owner_missing" as const,
+		};
+		const fromV4 = parseLaneJobRecord(JSON.stringify({ ...record(), schemaVersion: 4, holdEvents: [hold] }));
+		expect(fromV4.schemaVersion).toBe(LANE_JOB_SCHEMA_VERSION);
+		expect(fromV4.holdEvents).toEqual([hold]);
 		const report = {
 			id: `lane-report-${"f".repeat(64)}`,
 			opRef: "gw-lanejob-01hq00000000",
@@ -219,10 +246,77 @@ describe("durable record schema: versioned, frozen, fail-closed", () => {
 			reason: "unavailable_root" as const,
 			state: "retained" as const,
 		};
-		const parsed = parseLaneJobRecord(JSON.stringify({ ...record(), schemaVersion: 4, retainedReports: [report] }));
-		expect(parsed.schemaVersion).toBe(5);
-		expect(parsed.retainedReports).toEqual([report]);
-		expect(() => parseLaneJobRecord(JSON.stringify({ ...record(), schemaVersion: 6 }))).toThrow(/schemaVersion/);
+		const fromV5 = parseLaneJobRecord(JSON.stringify({ ...record(), schemaVersion: 5, retainedReports: [report] }));
+		expect(fromV5.schemaVersion).toBe(LANE_JOB_SCHEMA_VERSION);
+		expect(fromV5.retainedReports).toEqual([report]);
+	});
+
+	test("writes v6 for #834 reclamation and integration provenance, fenced from dev v5 readers", () => {
+		expect(LANE_JOB_SCHEMA_VERSION).toBe(6);
+		const created = createLaneJobRecord({
+			jobId: "lanejob-project-issue-10-lane-jobs",
+			branch: "work/lane-jobs",
+			worktreePath: "/wt/lane-jobs",
+			integrationRef: "dev",
+			integrationUrl: "https://example.test/project.git",
+			now: () => NOW,
+		});
+		expect(created.schemaVersion).toBe(6);
+		const reclaimed = parseLaneJobRecord(
+			JSON.stringify({
+				...created,
+				state: "done",
+				attempts: [{ ...attempt(), endedAt: NOW.toISOString(), endState: "completed" }],
+				reclaimedAt: NOW.toISOString(),
+				reclaimIntentAt: NOW.toISOString(),
+				reclaimIntentState: "done",
+				reclaimIntentUpdatedAt: NOW.toISOString(),
+				reclaimHeadSha: "a".repeat(40),
+			}),
+		);
+		expect(reclaimed.schemaVersion).toBe(6);
+		expect(reclaimed.integrationRef).toBe("dev");
+		expect(reclaimed.integrationUrl).toBe("https://example.test/project.git");
+		expect(reclaimed.reclaimedAt).toBe(NOW.toISOString());
+		expect(reclaimed.reclaimIntentAt).toBe(NOW.toISOString());
+		expect(reclaimed.reclaimHeadSha).toBe("a".repeat(40));
+		const deleting = parseLaneJobRecord(
+			JSON.stringify({
+				...created,
+				state: "done",
+				attempts: [{ ...attempt(), endedAt: NOW.toISOString(), endState: "completed" }],
+				reclaimIntentAt: NOW.toISOString(),
+				reclaimIntentState: "done",
+				reclaimIntentUpdatedAt: NOW.toISOString(),
+				reclaimHeadSha: "a".repeat(40),
+				reclaimDeletingAt: NOW.toISOString(),
+			}),
+		);
+		expect(deleting.reclaimDeletingAt).toBe(NOW.toISOString());
+		expect(() =>
+			parseLaneJobRecord(
+				JSON.stringify({
+					...created,
+					state: "done",
+					attempts: [{ ...attempt(), endedAt: NOW.toISOString(), endState: "completed" }],
+					reclaimDeletingAt: NOW.toISOString(),
+				}),
+			),
+		).toThrow(/reclaimDeletingAt requires/);
+		// Dev v5 semantics accepted only versions 1-5, so a v6 record carrying
+		// #834 reclamation/integration provenance is unreadable to them rather
+		// than normalized with those landing-proof fields silently dropped.
+		expect(() => parseLaneJobRecord(JSON.stringify({ ...record(), schemaVersion: 7 }))).toThrow(/schemaVersion/);
+	});
+
+	test("accepts valid Git branch names with + for integration provenance", () => {
+		expect(isValidIntegrationRef("feature/a+b")).toBe(true);
+		expect(isValidIntegrationRef("release/v1.0+meta")).toBe(true);
+		expect(isValidIntegrationRef("dev")).toBe(true);
+		expect(isValidIntegrationRef("--upload-pack=x")).toBe(false);
+		expect(isValidIntegrationRef("a..b")).toBe(false);
+		expect(isValidIntegrationRef("bad name")).toBe(false);
+		expect(isValidIntegrationRef("glob/*")).toBe(false);
 	});
 
 	test("reads a version-1 record without repository metadata", () => {
@@ -435,6 +529,36 @@ describe("attempts: duplicate prevention and one deterministic continuation path
 		expect(current.attempts).toHaveLength(2);
 		expect(current.sessions).toEqual([SESSION]);
 		expect(current.state).toBe("running");
+	});
+
+	test("appendAttempt refuses a lane whose worktree deletion is still in flight", () => {
+		// Intent plus deletion marker is what reclamation persists before recursive
+		// removal; clearing only the intent would leave a record that cannot parse.
+		const closed = closeAttempt({
+			record: appendAttempt(record(), attempt()),
+			opRef: attempt().opRef,
+			endState: "attempt_ended",
+			endedAt: NOW.toISOString(),
+		});
+		const intent = {
+			...closed,
+			reclaimIntentAt: NOW.toISOString(),
+			reclaimIntentState: closed.state,
+			reclaimIntentUpdatedAt: closed.updatedAt,
+			reclaimHeadSha: "a".repeat(40),
+		};
+		// Before the destructive phase the intent is a recoverable snapshot: a resume
+		// that restored the checkout drops it and still yields a parseable record.
+		const intentOnly = parseLaneJobRecord(JSON.stringify(intent));
+		const resumed = appendAttempt(intentOnly, attempt({ opRef: "gw-lanejob-01hq00000001" }));
+		expect(resumed.reclaimIntentAt).toBeUndefined();
+		expect(resumed.reclaimHeadSha).toBeUndefined();
+		expect(parseLaneJobRecord(JSON.stringify(resumed))).toEqual(resumed);
+		// Mid-deletion the checkout is not trustworthy and the marker is inseparable
+		// from its intent, so opening an attempt fails closed instead of rewriting it.
+		const deleting = parseLaneJobRecord(JSON.stringify({ ...intent, reclaimDeletingAt: NOW.toISOString() }));
+		expect(() => appendAttempt(deleting, attempt({ opRef: "gw-lanejob-01hq00000001" }))).toThrow(/deletion/);
+		expect(parseLaneJobRecord(JSON.stringify(deleting))).toEqual(deleting);
 	});
 
 	test("closeAttempt records the deadline kill as an attempt end, not job failure", () => {
@@ -714,15 +838,20 @@ describe("awaiting_checks cycle (#481)", () => {
 		expect(discovered.awaitingChecks).toEqual({ prNumber: 7, headSha: HEAD, since: startedAt, retries: 0 });
 	});
 
-	test("settling closes the cycle: passed is done, failed holds for an operator, ended is continuable", () => {
+	test("settling closes the cycle: passed is done with its green SHA, failed holds, ended is continuable", () => {
 		const at = NOW.toISOString();
-		expect(settleAwaitingChecks(awaiting(), at, { kind: "passed" })).toMatchObject({ state: "done" });
+		const passed = settleAwaitingChecks(awaiting(), at, { kind: "passed" });
+		expect(passed).toMatchObject({ state: "done", doneHeadSha: HEAD });
+		expect(parseLaneJobRecord(JSON.stringify(passed))).toEqual(passed);
 		const failed = settleAwaitingChecks(awaiting(), at, { kind: "failed", reason: "checks=red(lint)" });
 		expect(failed.state).toBe("awaiting_operator");
+		expect(failed.doneHeadSha).toBeUndefined();
 		expect(failed.escalations.at(-1)).toBe(`${at} awaiting_checks failed: checks=red(lint)`);
 		const ended = settleAwaitingChecks(awaiting(), at, { kind: "ended", reason: "timeout" });
 		expect(ended.state).toBe("attempt_ended");
+		expect(ended.doneHeadSha).toBeUndefined();
 		for (const settled of [failed, ended]) expect(settled.awaitingChecks).toBeUndefined();
+		expect(() => parseLaneJobRecord(JSON.stringify({ ...passed, doneHeadSha: "not-a-sha" }))).toThrow(/doneHeadSha/);
 	});
 
 	test("continuation planning holds an awaiting_checks record until the cycle settles", () => {

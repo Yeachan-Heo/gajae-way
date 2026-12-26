@@ -372,7 +372,7 @@ test("G3 ambiguous close retains identity until broker explicitly disowns sessio
 		}
 		const port = new AmbiguousPort({ onBind: sessionIdsByEpoch() });
 		attachTestBrokerOwnership(database, port, join(import.meta.dir, "canonical-agent"));
-		await port.bind({ originKey: "work/task/a", epoch: 0, repo: process.cwd() });
+		const binding = await port.bind({ originKey: "work/task/a", epoch: 0, repo: process.cwd() });
 		const governor = new LaneGovernor({ database, sessionPort: port });
 		const before = database.bindings.getSessionRecord("work/task/a")!;
 		expect(await governor.retire("a", "operator")).toMatchObject({
@@ -382,6 +382,7 @@ test("G3 ambiguous close retains identity until broker explicitly disowns sessio
 		expect(database.bindings.getSessionRecord("work/task/a")).toEqual(before);
 		expect(governor.activeLanes()).toHaveLength(1);
 		port.disowned = true;
+		port.setHostExited(binding.sessionId, true);
 		expect(await governor.retire("a", "operator")).toMatchObject({ retired: true, closed: false });
 		expect(database.bindings.getSessionRecord("work/task/a")).toEqual({ sessionId: "", epoch: before.epoch + 1 });
 		expect(port.closes).toHaveLength(2);

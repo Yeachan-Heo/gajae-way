@@ -620,6 +620,16 @@ export class BindingsGroup {
 		return { sessionId, originKey: row.origin_key, epoch: row.epoch, repo: row.repo, authority };
 	}
 
+	ownedBindingCreatedAt(sessionId: string, repo: string, authority: BrokerAuthority): number | undefined {
+		this.assertAuthority(authority);
+		const row = this.#db
+			.prepare("SELECT repo, created_at FROM broker_owned_bindings WHERE authority_key = ? AND session_id = ?")
+			.get(brokerAuthorityKey(authority), sessionId) as { repo: string; created_at: string } | null;
+		if (!row || !sameRepo(row.repo, repo)) throw new BrokerAuthorityError("unowned_session");
+		const createdAt = Date.parse(row.created_at);
+		return Number.isFinite(createdAt) ? createdAt : undefined;
+	}
+
 	isQuarantined(kind: BrokerQuarantineKind, id: string): boolean {
 		return this.#db.prepare("SELECT 1 FROM broker_quarantine WHERE kind = ? AND subject_id = ?").get(kind, id) !== null;
 	}

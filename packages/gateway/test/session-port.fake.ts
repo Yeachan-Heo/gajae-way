@@ -10,6 +10,7 @@ import {
 import type { GjcModelSelection, GjcServiceTier } from "../src/config";
 import { RelayStreamUnwrittenError, type SessionRelayStream } from "../src/orchestrator/broker";
 import type { FailedTurnEvidence } from "../src/orchestrator/failed-turn-evidence";
+import type { SessionContainmentStatus } from "../src/orchestrator/session-cgroup";
 import type {
 	RunningHostJob,
 	SessionActivity,
@@ -210,6 +211,7 @@ export class ScriptedSessionPort implements SessionPort {
 			this.#sessionIdForBind?.(input) ??
 			`session-${this.#sessions.size + 1}`;
 		this.#sessions.set(cacheKey, sessionId);
+		this.#exitedHosts.delete(sessionId);
 		this.#sessionStates.set(sessionId, {
 			sessionId,
 			repo: input.repo,
@@ -231,12 +233,51 @@ export class ScriptedSessionPort implements SessionPort {
 		return this.#sessionStates.get(input.sessionId);
 	}
 
+	readonly #hostDescendants = new Map<string, number>();
+	readonly #writerExclusionOverrides = new Map<string, boolean>();
+	readonly #writerContainment = new Map<string, boolean>();
+
 	async close(input: { sessionId: string; repo: string; ifIdle?: boolean }): Promise<void> {
 		this.closes.push(input);
 		const outcome = this.closeOutcomes.get(input.sessionId)?.shift();
 		if (outcome) throw outcome;
 		const state = this.#sessionStates.get(input.sessionId);
 		if (state) this.#sessionStates.set(input.sessionId, { ...state, live: false });
+		this.#exitedHosts.add(input.sessionId);
+	}
+
+	/** Models a lingering writer descendant/process-group member after host exit. */
+	setHostDescendants(sessionId: string, count: number): void {
+		if (count <= 0) this.#hostDescendants.delete(sessionId);
+		else this.#hostDescendants.set(sessionId, count);
+	}
+
+	/** Explicit override for positive writer exclusion, independent of broker liveness. */
+	setHostWritersExcluded(sessionId: string, excluded: boolean | undefined): void {
+		if (excluded === undefined) this.#writerExclusionOverrides.delete(sessionId);
+		else this.#writerExclusionOverrides.set(sessionId, excluded);
+	}
+
+	/** Models proof of an OS-enforced containment/termination boundary for a session's writers. */
+	setHostWritersContainmentProven(sessionId: string, proven: boolean): void {
+		if (proven) this.#writerContainment.set(sessionId, true);
+		else this.#writerContainment.delete(sessionId);
+	}
+
+	/** Host-level containment capability; available by default so existing fixtures reclaim. */
+	#containmentStatus: SessionContainmentStatus = {
+		available: true,
+		provider: "cgroup",
+		platform: process.platform,
+		reason: "cgroup",
+	};
+
+	setSessionContainmentStatus(status: SessionContainmentStatus): void {
+		this.#containmentStatus = status;
+	}
+
+	async sessionContainmentStatus(): Promise<SessionContainmentStatus> {
+		return this.#containmentStatus;
 	}
 
 	/** Background jobs each scripted host reports as running; an Error makes the read fail. */
@@ -384,6 +425,30 @@ export class ScriptedSessionPort implements SessionPort {
 		return this.#exitedHosts.has(input.sessionId);
 	}
 
+	async hostWritersContainmentProven(input: {
+		sessionId: string;
+		repo: string;
+		paths?: readonly string[];
+	}): Promise<boolean> {
+		return this.#writerContainment.get(input.sessionId) === true;
+	}
+
+	/** Session-id batches whose reclaimed containment boundary was released, in order. */
+	readonly releasedSessionContainment: string[][] = [];
+
+	async releaseSessionContainment(input: { sessionIds: readonly string[] }): Promise<void> {
+		this.releasedSessionContainment.push([...input.sessionIds]);
+	}
+
+	async hostWritersExcluded(input: { sessionId: string; repo: string; paths?: readonly string[] }): Promise<boolean> {
+		const override = this.#writerExclusionOverrides.get(input.sessionId);
+		if (override !== undefined) return override;
+		if ((this.#hostDescendants.get(input.sessionId) ?? 0) > 0) return false;
+		const jobs = this.hostJobs.get(input.sessionId);
+		if (jobs instanceof Error || (jobs !== undefined && jobs.length > 0)) return false;
+		return await this.hostExited(input);
+	}
+
 	/** Explicit process-exit evidence, independent of broker liveness. */
 	setHostExited(sessionId: string, exited: boolean): void {
 		if (exited) this.#exitedHosts.add(sessionId);
@@ -397,6 +462,7 @@ export class ScriptedSessionPort implements SessionPort {
 		const state = this.#sessionStates.get(input.sessionId);
 		if (!state || state.deleted || state.repo !== input.repo)
 			throw new Error(`scripted saved authority unavailable for ${input.sessionId}`);
+		this.#exitedHosts.delete(input.sessionId);
 		this.#sessionStates.set(input.sessionId, { ...state, live: true });
 		return { sessionId: input.sessionId, originKey: input.originKey, epoch: input.epoch, repo: input.repo };
 	}

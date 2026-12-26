@@ -45,6 +45,7 @@ import {
 	envelopeErrorCode,
 	GjcCliError,
 	hasNewCommit,
+	isValidIntegrationRef,
 	type LaneJobRecord,
 	newOpRef,
 	OpRefRejectedError,
@@ -89,7 +90,13 @@ import { type BrokerWaitOptions, isBrokerUnavailable, waitForBroker } from "./br
 import type { CompletionCheckClient } from "./completion-check";
 import { isEmbeddedModuleDir } from "./embedded-module";
 import { locateSavedTranscript, readFailedTransportCause } from "./failed-turn-evidence";
-import { GIT_COMMAND_TIMEOUT_MS, isGitRemoteUrl, runGit } from "./git-command";
+import {
+	credentialFreeIntegrationUrl,
+	GIT_COMMAND_TIMEOUT_MS,
+	integrationProofUrl,
+	isGitRemoteUrl,
+	runGit,
+} from "./git-command";
 import {
 	type LaneForceRetireReason,
 	type LaneGovernor,
@@ -670,6 +677,22 @@ export function assertOutsideServiceDirectory(serviceDirectory: string, path: st
 			reasonCode: "cwd_inside_service_dir",
 			name,
 		});
+}
+
+/**
+ * Fail closed while a lane's worktree deletion is still durably in flight: the
+ * quarantined checkout may be partially deleted, and the deletion marker only
+ * parses with the reclaim intent that authorized it. Until reclamation settles
+ * (or an operator repairs the whole reclamation state), the lane must not bind
+ * a new session or open an attempt.
+ */
+function assertLaneReclaimSettled(name: string, record: LaneJobRecord | undefined): void {
+	if (record?.reclaimDeletingAt === undefined) return;
+	throw new ProtocolError(
+		"invalid_params",
+		"work lane worktree deletion is in progress; reclamation must settle before the lane can resume",
+		{ reasonCode: "lane_reclaim_incomplete", name, reclaimDeletingAt: record.reclaimDeletingAt },
+	);
 }
 
 /** Attempt ownership is independent of sockets, response deadlines and broker generations. */
@@ -1768,7 +1791,15 @@ export class WorkLaneManager {
 			relatedCommons: true,
 			...(queuedOpRef ? { opRef: queuedOpRef } : {}),
 		};
-		if (this.#job(input.name)) return await this.#startAdmitted(input, mode, context);
+		const existing = this.#job(input.name);
+		if (existing?.reclaimedAt !== undefined)
+			throw new ProtocolError("invalid_params", "work lane worktree was reclaimed; use a new lane name", {
+				reasonCode: "lane_reclaimed",
+				name: input.name,
+				reclaimedAt: existing.reclaimedAt,
+			});
+		assertLaneReclaimSettled(input.name, existing);
+		if (existing) return await this.#startAdmitted(input, mode, context);
 		const admitting = this.#admissions.get(input.name);
 		// Do not queue another admission behind an in-flight start of this name.
 		if (admitting && admitting.failedAt === undefined)
@@ -1875,6 +1906,16 @@ export class WorkLaneManager {
 	#commonsInFlight = 0;
 	async #startLocked(input: WorkInput, mode: "start" | "run", context: StartContext): Promise<WorkStartResult> {
 		this.#live();
+		// Admission precedes recovery and lock acquisition; reclamation may have won
+		// the mutation lock meanwhile. Reject before binding or appending an attempt.
+		const currentRecord = this.#job(input.name);
+		if (currentRecord?.reclaimedAt !== undefined)
+			throw new ProtocolError("invalid_params", "work lane worktree was reclaimed; use a new lane name", {
+				reasonCode: "lane_reclaimed",
+				name: input.name,
+				reclaimedAt: currentRecord.reclaimedAt,
+			});
+		assertLaneReclaimSettled(input.name, currentRecord);
 		if (input.successorOf) {
 			const expected = input.successorOf;
 			this.#job(expected.name, true);
@@ -1988,6 +2029,27 @@ export class WorkLaneManager {
 		const candidateWorktreePath =
 			job?.lane.worktreePath ?? (input.repo !== undefined ? managedLaneWorktreePath(laneRoot, input.name) : input.cwd);
 		if (candidateWorktreePath === undefined) throw new Error("work lane path was not resolved");
+		// A crash between persisting the reclaim intent and the deletion marker can
+		// leave the checkout renamed to quarantine with no marker yet. Refuse to
+		// resume that lane before binding: the missing path must be finalized by
+		// reclamation, not consumed by a new start that could invalidate its intent.
+		const pendingReclaimIntent =
+			job !== undefined &&
+			job.reclaimIntentAt !== undefined &&
+			job.reclaimHeadSha !== undefined &&
+			job.reclaimIntentState === job.state &&
+			job.reclaimIntentUpdatedAt === job.updatedAt;
+		if (pendingReclaimIntent && job !== undefined && !existsSync(candidateWorktreePath)) {
+			throw new ProtocolError(
+				"invalid_params",
+				"work lane worktree reclamation is in progress; reclamation must settle before the lane can resume",
+				{
+					reasonCode: "lane_reclaim_incomplete",
+					name: input.name,
+					reclaimIntentAt: job.reclaimIntentAt,
+				},
+			);
+		}
 		const gate = this.#options.completionCheck;
 		if (
 			mode === "start" &&
@@ -2155,6 +2217,10 @@ export class WorkLaneManager {
 				branch: facts?.branch ?? managedLaneBranchName(input.name),
 				worktreePath,
 				baselineSha: createdWorktree?.baseSha ?? facts?.headSha,
+				// Persist the lane's selected integration branch so reclamation can
+				// prove landing against exactly that remote ref (issue #834 review).
+				...(createdWorktree?.baseBranchRef !== undefined ? { integrationRef: createdWorktree.baseBranchRef } : {}),
+				...(createdWorktree?.integrationUrl !== undefined ? { integrationUrl: createdWorktree.integrationUrl } : {}),
 				...(context.opRef ? { creationOpRef: context.opRef } : {}),
 				...(input.repo !== undefined ? { repository: input.repo } : {}),
 				...(repositoryPath !== undefined ? { repositoryPath } : {}),
@@ -2967,6 +3033,12 @@ export class WorkLaneManager {
 				admission: { ...admission },
 			};
 		const job = this.#job(name, true)!;
+		if (job?.reclaimedAt !== undefined)
+			throw new ProtocolError("invalid_params", "work lane worktree was reclaimed; use a new lane name", {
+				reasonCode: "lane_reclaimed",
+				name,
+				reclaimedAt: job.reclaimedAt,
+			});
 		const key = workSessionKey(name);
 		const binding = this.#db.bindings.getSessionRecord(key);
 		const attempt = job.attempts.at(-1);
@@ -5803,6 +5875,8 @@ export class WorkLaneManager {
 		});
 	}
 	async #recover(): Promise<void> {
+		await this.#options.lanes.recoverFenceJournals();
+		if (this.#stopped) return;
 		this.#db.reconcileLaneReportSources();
 		this.#recoverAnswers();
 		for (const laneKey of this.#db.work.laneJobRecoveryKeys()) {
@@ -7078,7 +7152,39 @@ type CreatedRepoWorktree = {
 	readonly worktreePath: string;
 	readonly repositoryPath: string;
 	readonly baseSha: string;
+	/** Branch name the base resolved through; absent for SHA or tag bases. */
+	readonly baseBranchRef?: string;
+	readonly integrationUrl?: string;
 };
+/**
+ * The branch name a resolved base belongs to: the exact resolved ref must be
+ * `refs/heads/<ref>` and point at the same commit the base resolved to. A
+ * short name shadowed by a tag (or any other ref kind), including a same-name
+ * tag/branch pointing at the same commit, keeps the base unrecorded, so
+ * reclamation fails closed instead of recording branch provenance for a tag
+ * and later fetching an unrelated branch tip.
+ */
+async function branchWithSha(repositoryPath: string, baseRef: string): Promise<string | undefined> {
+	if (baseRef.startsWith("refs/") && !baseRef.startsWith("refs/heads/")) return undefined;
+	const branchName = baseRef.startsWith("refs/heads/") ? baseRef.slice("refs/heads/".length) : baseRef;
+	if (!isValidIntegrationRef(branchName)) return undefined;
+	const targetRef = `refs/heads/${branchName}`;
+	// Preserve the namespace Git actually resolved: `v1` with both tag and
+	// branch resolves ambiguously (or to the tag), never infer branch provenance
+	// from SHA equality against an independently looked-up refs/heads/v1.
+	const resolvedRef = await runGit(["rev-parse", "--symbolic-full-name", "--verify", "--quiet", baseRef], {
+		cwd: repositoryPath,
+	});
+	if (resolvedRef.exitCode !== 0 || resolvedRef.stdout.trim() !== targetRef) return undefined;
+	const baseSha = (
+		await runGit(["rev-parse", "--verify", "--quiet", `${baseRef}^{commit}`], { cwd: repositoryPath })
+	).stdout.trim();
+	if (!/^[0-9a-f]{40}$/.test(baseSha)) return undefined;
+	const branchSha = (
+		await runGit(["rev-parse", "--verify", "--quiet", `${targetRef}^{commit}`], { cwd: repositoryPath })
+	).stdout.trim();
+	return branchSha === baseSha ? branchName : undefined;
+}
 
 function resolveLocalRemoteUrl(sourceRepository: string, remoteUrl: string): string {
 	const windowsDrivePath = /^[A-Za-z]:/.test(remoteUrl);
@@ -7136,6 +7242,7 @@ async function createWorktreeFromRepo(
 	const lanesDir = join(absoluteLaneRoot, "lanes");
 	let worktreePath = managedLaneWorktreePath(absoluteLaneRoot, laneName);
 	const isRemote = isGitRemoteUrl(repo);
+	let integrationUrl = isRemote ? credentialFreeIntegrationUrl(repo) : undefined;
 	let sourceRepository = repo;
 	let sourceHasOrigin = false;
 	const repositoryPath = managedLaneRepositoryPath(absoluteLaneRoot, laneName);
@@ -7242,6 +7349,7 @@ async function createWorktreeFromRepo(
 					.filter(Boolean)
 					.map((url) => resolveLocalRemoteUrl(sourceRepository, url));
 				sourceHasOrigin = fetchUrls.length > 0;
+				integrationUrl = fetchUrls[0] === undefined ? undefined : credentialFreeIntegrationUrl(fetchUrls[0]);
 				for (const [index, fetchUrl] of fetchUrls.entries()) {
 					const setFetchUrl = await runGit(
 						index === 0
@@ -7376,6 +7484,19 @@ async function createWorktreeFromRepo(
 				repo,
 			});
 		}
+		// A full origin remote-tracking ref is the same integration branch as
+		// `origin/<branch>`; normalize before worktree creation so provenance is
+		// persisted for the exact branch rather than lost as an unknown ref.
+		if (baseRef.startsWith("refs/remotes/origin/")) {
+			const branch = baseRef.slice("refs/remotes/origin/".length);
+			if (!isValidIntegrationRef(branch)) {
+				throw new ProtocolError("invalid_params", "base must be a branch, tag, or commit ref", {
+					reasonCode: "repo_base_invalid",
+					repo,
+				});
+			}
+			baseRef = `origin/${branch}`;
+		}
 		if (baseRef.startsWith("origin/")) {
 			const localBranch = `refs/heads/${baseRef.slice("origin/".length)}`;
 			let fetchedRemoteTrackingBase = false;
@@ -7419,6 +7540,12 @@ async function createWorktreeFromRepo(
 			});
 		}
 
+		// The integration branch is the ref the base actually resolved through:
+		// a branch name (possibly rewritten from `origin/<branch>`), never a
+		// SHA or tag. The reclaimer re-fetches exactly this remote branch ref,
+		// so only a clean ref name that also resolves as refs/heads/<name> is
+		// recorded; SHA and tag bases stay unrecorded and fail closed later.
+		const baseBranchRef = await branchWithSha(repositoryPath, baseRef);
 		const baseResult = await runGit(["rev-parse", "--verify", "--quiet", `${baseRef}^{commit}`], {
 			cwd: repositoryPath,
 			timeoutMs: timeouts.local,
@@ -7443,10 +7570,30 @@ async function createWorktreeFromRepo(
 				repo,
 			});
 		}
+		// Only persist landing provenance that reclaim proof will accept: a local
+		// origin is kept only when it is a bare repository, never a mutable
+		// non-bare checkout whose local merge was never pushed upstream. A local
+		// input without a safe configured origin falls back to its own actual
+		// bare-repository target; non-bare paths still stay unrecorded.
+		const configuredProofIntegrationUrl =
+			integrationUrl === undefined
+				? undefined
+				: await integrationProofUrl(integrationUrl, { timeoutMs: timeouts.local });
+		const localTargetProofIntegrationUrl =
+			!isRemote && configuredProofIntegrationUrl === undefined
+				? await integrationProofUrl(sourceRepository, { timeoutMs: timeouts.local })
+				: undefined;
+		const proofIntegrationUrl = configuredProofIntegrationUrl ?? localTargetProofIntegrationUrl;
 		return {
 			worktreePath,
 			repositoryPath,
 			baseSha,
+			// Record the exact ref the base resolved through so reclamation later
+			// fetches the lane's own integration branch instead of guessing. A
+			// SHA or tag base resolves through a raw sha, not a branch, and stays
+			// unrecorded: the reclaimer then fails closed (issue #834 review).
+			...(baseBranchRef !== undefined ? { baseBranchRef } : {}),
+			...(proofIntegrationUrl !== undefined ? { integrationUrl: proofIntegrationUrl } : {}),
 		};
 	} catch (error) {
 		let partialWorktreeCleanupFailed = false;

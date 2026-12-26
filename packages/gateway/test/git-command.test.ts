@@ -1,6 +1,15 @@
 import { afterEach, expect, test } from "bun:test";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { ProtocolError } from "@gajae-gateway/protocol";
-import { runGit } from "../src/orchestrator/git-command";
+import {
+	credentialFreeIntegrationUrl,
+	integrationProofUrl,
+	isSshIntegrationUrl,
+	remoteIntegrationUrl,
+	runGit,
+} from "../src/orchestrator/git-command";
 import { hangingStatusRepo, hookPid, pidAlive, untilGone } from "./fixtures/git-hang";
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -32,6 +41,39 @@ test("#615: a git command past its deadline is killed with its whole process gro
 	} finally {
 		clearInterval(timer);
 	}
+});
+
+test("a successful command that leaves the directory over the aggregate storage cap is rejected", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gjc-git-storage-cap-"));
+	cleanups.push(async () => rm(directory, { recursive: true, force: true }));
+	await writeFile(join(directory, "pack-1"), Buffer.alloc(300, 1));
+	await writeFile(join(directory, "pack-2"), Buffer.alloc(300, 2));
+	await expect(
+		runGit(["version"], {
+			timeoutMs: 10_000,
+			storageLimit: { directory, maxBytes: 500 },
+		}),
+	).rejects.toMatchObject({
+		code: "verb_failed",
+		detail: { reasonCode: "git_command_storage_limit", command: "version", maxBytes: 500 },
+	});
+});
+
+test("username-free scp remotes are accepted as provenance and SSH origins", async () => {
+	// `vcs.example:project.git` is a supported scp-like remote; URL parsing reads
+	// it as a scheme with an empty host, so provenance must use the shared parser.
+	for (const remote of ["vcs.example:project.git", "vcs_example:project.git", "git@vcs.example:project.git"]) {
+		expect(credentialFreeIntegrationUrl(remote)).toBe(remote);
+		expect(await integrationProofUrl(remote)).toBe(remote);
+		expect(remoteIntegrationUrl(remote)).toBe(remote);
+		expect(isSshIntegrationUrl(remote)).toBe(true);
+	}
+	// Local checkouts stay non-provenance, and SSH selection stays transport-bound.
+	expect(remoteIntegrationUrl("/checkout/project")).toBeUndefined();
+	expect(remoteIntegrationUrl("C:project")).toBeUndefined();
+	expect(isSshIntegrationUrl("https://vcs.example/project.git")).toBe(false);
+	expect(isSshIntegrationUrl("C:project")).toBe(false);
+	expect(await integrationProofUrl("https://user@vcs.example/project.git")).toBeUndefined();
 });
 
 test("runGit returns the exit code and output of a command that finishes in time", async () => {

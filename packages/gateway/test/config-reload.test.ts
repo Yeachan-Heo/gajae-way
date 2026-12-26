@@ -260,7 +260,7 @@ test("work.commons accepts an absolute directory and optional boolean enabled fl
 		parseConfigFile({ schemaVersion: 1, work: { commons: { dir: "/srv/gajae-commons", enabled: 1 } } }),
 	).toThrow("work.commons.enabled");
 	expect(() => parseConfigFile({ schemaVersion: 1, work: { unknown: true } })).toThrow(
-		"allowNested, commons, and completionCheck",
+		"maxLanes, idleRetireMs, allowNested, commons, doneReclaimGraceMs, attemptEndedReclaimAfterMs, lowDiskFreeBytes, lowDiskFreeRatio, completionCheck",
 	);
 });
 
