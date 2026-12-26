@@ -310,6 +310,9 @@ test("requires negotiation then serves status, shutdown, and validates chat para
 			stopReason: null,
 		},
 	]);
+	// The shared GatewayStatusResult contract carries the database identity the
+	// Discord adapter uses to detect a restore; the wire result must match it.
+	expect(client.frames[2].result.database).toEqual({ identity: expect.stringMatching(/^\d+:\d+$/) });
 	expect(client.frames[2].result.readiness).toMatchObject({ ready: true, state: "ready", reason: null, failure: null });
 	expect(client.frames[2].result.contextDiff).toEqual({
 		unread: 0,
@@ -1919,12 +1922,80 @@ test("unauthorized direct messages cannot invoke /new or /model", async () => {
 		verb: "chat.send",
 		params: { origin, text: "/new", engagement },
 	});
-	await waitFor(client.frames, 3);
-	expect(client.frames.filter((frame) => frame.type === "response" && frame.result?.engaged === false)).toHaveLength(2);
+	const image = await makePromptImage();
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "model-image",
+		verb: "chat.send",
+		params: {
+			origin,
+			text: "/model set forbidden\n[image · photo.png]",
+			images: [image],
+			engagement,
+		},
+	});
+	await waitFor(client.frames, 4);
+	expect(client.frames.filter((frame) => frame.type === "response" && frame.result?.engaged === false)).toHaveLength(3);
 	expect(sessionPort.binds).toEqual([]);
 	expect(database.bindings.getSessionRecord("discord/dm/private/peer=intruder")).toBeUndefined();
 	expect(database.bindings.modelGet("discord/dm/private/peer=intruder")).toBeUndefined();
 	client.close();
+});
+
+test("an authorized control command with prompt images is rejected as invalid params", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-command-image-auth-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+		ownerTarget: { origin: { platform: "discord", kind: "dm", conversationId: "owner", peerId: "owner" } },
+	};
+	const database = await Store.open(config.dbPath);
+	const sessionPort = new ScriptedSessionPort({ onBind: (input) => bindWorkFixture(input.originKey, input.epoch) });
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	const client = await connect(config.socketPath);
+	try {
+		const origin = { platform: "discord", kind: "dm", conversationId: "owner", peerId: "owner" };
+		const engagement = { mentioned: false, group: false, authorId: "owner" };
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		for (const [index, text] of [
+			"/model set forbidden\n[image · photo.png]",
+			"/new\n[image · photo.png]",
+			"/reset\n[image · photo.png]",
+			"/restart\n[image · photo.png]",
+		].entries()) {
+			const id = `owner-command-image-${index}`;
+			client.send({
+				v: "0.1",
+				type: "request",
+				id,
+				verb: "chat.send",
+				params: {
+					origin,
+					text,
+					images: [await makePromptImage()],
+					engagement,
+				},
+			});
+			await waitFrame(client.frames, id);
+			expect(client.frames.find((frame) => frame.id === id)).toMatchObject({
+				type: "error",
+				error: { code: "invalid_params" },
+			});
+		}
+		expect(sessionPort.sends).toHaveLength(0);
+		client.close();
+	} finally {
+		client.close();
+	}
 });
 
 test("a mention-less /new inside an engaged thread is authorised", async () => {

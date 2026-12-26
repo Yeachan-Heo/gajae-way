@@ -63,7 +63,12 @@ test("recovery does not send a text fallback when the shared image budget reject
 	};
 	const channel = {
 		messages: {
-			fetch: async ({ after }: { after?: string }) => (!after || BigInt(after) < BigInt(id) ? [message] : []),
+			fetch: async (query: unknown) => {
+				const single = typeof query === "string" ? query : (query as { message?: string } | undefined)?.message;
+				if (single !== undefined) return single === id ? message : undefined;
+				const after = (query as { after?: string } | undefined)?.after;
+				return !after || BigInt(after) < BigInt(id) ? [message] : [];
+			},
 		},
 	};
 	const requests: Array<{ verb: string; params: unknown }> = [];
@@ -82,7 +87,9 @@ test("recovery does not send a text fallback when the shared image budget reject
 		() => ({ id: "bot" }),
 		{
 			request: async (verb: string, params: unknown) => {
-				requests.push({ verb, params });
+				// Identity polling is additive infrastructure, not image delivery.
+				if (verb !== "gateway.status") requests.push({ verb, params });
+				if (verb === "gateway.status") return { database: { identity: "test-db" } };
 				return { engaged: false };
 			},
 			onChatMessage: () => () => {},
@@ -1007,9 +1014,9 @@ test("an unanswered confirm is left inflight for the labeled ACK-timeout replay,
 		console.error = original;
 	}
 	expect(requests.map((request) => request.verb)).toEqual(["delivery.confirm", "delivery.confirm", "delivery.confirm"]);
-	// console.error is process-global for the ~600 ms retry window, so recovery loops
-	// still winding down from earlier tests can log into it; assert only this delivery's lines.
-	expect(errors.filter((line) => line.includes("delivery_confirm"))).toEqual([
+	// Other adapter tests may leave a recovery log in flight; this assertion owns
+	// only delivery-confirm diagnostics.
+	expect(errors.filter((line) => line.startsWith("discord delivery_confirm"))).toEqual([
 		"discord delivery_confirm_unconfirmed deliveryId=delivery-1: gateway connection closed",
 	]);
 });

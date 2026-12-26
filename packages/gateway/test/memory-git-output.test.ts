@@ -85,6 +85,8 @@ test("a capture closes and shutdown drains while every git helper holds its outp
 		await queue.drain();
 		expect(performance.now() - started).toBeLessThan(10_000);
 		expect(queue.failures).toBe(0);
+		// Console is process-global; other concurrently running suites may log.
+		expect(errors.mock.calls.filter(([line]) => !String(line).startsWith("Discord "))).toEqual([]);
 		// Discord recovery timers can log during drain; only this intent belongs to the test.
 		expect(errors).not.toHaveBeenCalledWith(expect.stringContaining(`memory intent ${id} failed`));
 		expect(database.memory.get(id)).toMatchObject({ state: "receipted", attempts: 1 });

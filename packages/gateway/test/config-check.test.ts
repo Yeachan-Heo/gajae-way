@@ -270,6 +270,21 @@ test("invalid runtime PATH settings fail the offline config check", async () => 
 	}
 });
 
+test("an in-memory database path is refused before a gateway can boot without restore identity", async () => {
+	const path = await configFile(JSON.stringify({ schemaVersion: CONFIG_SCHEMA_VERSION, dbPath: ":memory:" }));
+	const result = await checkConfigFile(path);
+	expect(result.ok).toBe(false);
+	if (result.ok) return;
+	expect(result.code).toBe("config_invalid");
+	expect(result.message).toContain("dbPath must be a durable database file");
+	expect(configCheckExitCode(result)).toBe(1);
+	// The CLI override is the other public admission boundary for the same field.
+	const home = await mkdtemp(join(tmpdir(), "gajaeway-config-memory-"));
+	await expect(loadConfig({ home, overrides: { dbPath: ":memory:" } })).rejects.toThrow(
+		"dbPath must be a durable database file",
+	);
+});
+
 test("malformed JSON is reported as not_json rather than crashing", async () => {
 	const result = await checkConfigFile(await configFile('{"schemaVersion": 1,}'));
 	expect(result.ok).toBe(false);

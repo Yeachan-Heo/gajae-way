@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { readFile, unlink } from "node:fs/promises";
+import { readFile, stat, unlink } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { type GatewayStoppingMarker, writeGatewayStoppingMarker } from "@gajae-gateway/home";
 import { validatePromptImages } from "@gajae-gateway/images";
@@ -1749,6 +1749,20 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 	return runtime;
 }
 /**
+ * Identity of the database file this gateway process opened. The supported offline
+ * restore swaps the file, so `dev:ino` changes; an in-place rewrite of the live file
+ * keeps its inode and is outside the supported restore path.
+ */
+async function databaseIdentity(path: string): Promise<string | undefined> {
+	try {
+		const info = await stat(path);
+		return `${info.dev}:${info.ino}`;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
  * Monitor-batch settlement (issue #29 defect 2): the delivery ledger row for a
  * monitor batch carries turn_id === batch_id. When the adapter confirms that
  * delivery, every event of the batch that has already reached `authored`
@@ -2131,7 +2145,8 @@ async function handleRequest(
 ): Promise<void> {
 	const gatewayStartedAt = options.startedAt ?? new Date().toISOString();
 	switch (request.verb) {
-		case "gateway.status":
+		case "gateway.status": {
+			const dbIdentity = await databaseIdentity(options.config.dbPath);
 			connection.write({
 				v: PROFILE_VERSION,
 				type: "response",
@@ -2142,6 +2157,7 @@ async function handleRequest(
 					pid: process.pid,
 					startedAt: gatewayStartedAt,
 					schemaVersion: options.database.schemaVersion,
+					...(dbIdentity === undefined ? {} : { database: { identity: dbIdentity } }),
 					restartHistory: readGatewayRestartHistory(options.config.home),
 					readiness: (() => {
 						const drainId = runtime.personaSessions.restartDrainId;
@@ -2175,6 +2191,7 @@ async function handleRequest(
 				},
 			});
 			return;
+		}
 		case "gateway.adapterOwners": {
 			// An authenticated adapter's live replacement for its hello-announced
 			// owner set (#862 finding 3). Same authority rules as hello.adapter:
@@ -3691,17 +3708,10 @@ async function sendChat(
 	const userText: string =
 		params.text ||
 		`The user sent ${promptImages.length} image${promptImages.length === 1 ? "" : "s"} without accompanying text.`;
-	if (
-		promptImages.length > 0 &&
-		(userText === "/new" ||
-			userText === "/reset" ||
-			userText === "/restart" ||
-			userText === "/model" ||
-			userText.startsWith("/model ") ||
-			userText === "/monitor" ||
-			userText.startsWith("/monitor "))
-	)
-		throw new ProtocolError("invalid_params", "chat.send cannot combine prompt images with control commands");
+	// Adapters render native attachments as trailing descriptor lines (`\n[image …]`).
+	// A control caption with prompt images must still classify as that command so the
+	// image combination is rejected instead of falling through as ordinary chat.
+	const commandText = promptImages.length > 0 ? (userText.split(/\r?\n/, 1)[0] ?? userText) : userText;
 	let origin: ReturnType<typeof validateOriginRef>;
 	try {
 		origin = validateOriginRef(params.origin as typeof LOOPBACK_ORIGIN);
@@ -3709,6 +3719,51 @@ async function sendChat(
 		throw new ProtocolError("invalid_params", "chat.send requires a valid origin");
 	}
 	const key = originKey(origin);
+	// Context-only ingestion is a durable ledger append, never a command or turn.
+	// Handle it before command dispatch so a restored message whose text resembles
+	// a control command cannot mutate state while rebuilding context.
+	if (
+		origin.platform !== "loopback" &&
+		(params.engagement as { contextOnly?: unknown } | undefined)?.contextOnly === true
+	) {
+		const contextEngagement = params.engagement as {
+			mentioned?: unknown;
+			group?: unknown;
+			authorId?: unknown;
+			authorName?: unknown;
+			authorIsBot?: unknown;
+		};
+		if (
+			typeof contextEngagement?.mentioned !== "boolean" ||
+			typeof contextEngagement?.group !== "boolean" ||
+			typeof contextEngagement?.authorId !== "string"
+		)
+			throw new ProtocolError("invalid_params", "non-loopback chat.send requires engagement");
+		const contextMessageId = typeof params.messageId === "string" && params.messageId ? params.messageId : undefined;
+		if (contextMessageId) {
+			const contextReceivedAt = parseReceivedAt(params.receivedAt);
+			ingestOrReportDrop(key, contextMessageId, false, () =>
+				options.database.transaction((tx) =>
+					options.database.inbox.contextRecord(tx, {
+						messageId: contextMessageId,
+						originKey: key,
+						authorId: contextEngagement.authorId as string,
+						authorName: typeof contextEngagement.authorName === "string" ? contextEngagement.authorName : undefined,
+						authorIsBot: contextEngagement.authorIsBot === true,
+						body: userText,
+						...(contextReceivedAt ? { receivedAt: contextReceivedAt } : {}),
+					}),
+				),
+			);
+		}
+		connection.write({
+			v: PROFILE_VERSION,
+			type: "response",
+			id: request.id,
+			result: { turnId: null, engaged: false },
+		});
+		return;
+	}
 	const sweptDuplicate = (id: string): boolean => {
 		const sweptOrigin = options.database.inbox.discordSweptOrigin(id);
 		if (sweptOrigin === undefined) return false;
@@ -3730,7 +3785,7 @@ async function sendChat(
 	// of the owner's persona and `show` reveals private preset names. Ordinary
 	// engagement authorisation applies first, then the author must be the
 	// configured owner. Loopback is the local operator socket itself.
-	if (userText === "/model" || userText.startsWith("/model ")) {
+	if (commandText === "/model" || commandText.startsWith("/model ")) {
 		if (
 			!commandAuthorised(origin, runtime.config, params.engagement, threadFollowUp, connection) ||
 			(origin.platform !== "loopback" && !ownerAuthoredOn(origin, runtime.config, params.engagement, connection))
@@ -3743,6 +3798,8 @@ async function sendChat(
 			});
 			return;
 		}
+		if (promptImages.length > 0)
+			throw new ProtocolError("invalid_params", "chat.send cannot combine prompt images with control commands");
 		// Read, apply and record inside the origin's mailbox so two `/model`
 		// commands cannot interleave. Only a selection gjc accepted is stored: a
 		// stored selection gjc refuses would fail every later turn here. A
@@ -3750,7 +3807,7 @@ async function sendChat(
 		// makes the adapter replay this same message forever, holding every
 		// message queued behind it.
 		const replyText = await runtime.personaSessions.runModelCommand(key, async (apply) => {
-			const outcome = applyModelCommand(userText, key, origin, options.database, runtime.config.model);
+			const outcome = applyModelCommand(commandText, key, origin, options.database, runtime.config.model);
 			const change = outcome.rebind;
 			if (!change) return outcome.text;
 			const selection = change.kind === "set" ? change.selection : runtime.config.model;
@@ -3786,7 +3843,7 @@ async function sendChat(
 		}
 		return;
 	}
-	if (userText === "/monitor" || userText.startsWith("/monitor ")) {
+	if (commandText === "/monitor" || commandText.startsWith("/monitor ")) {
 		// `/monitor model` changes a scheduled monitor's model, the same authority
 		// as `/model`: engagement authorization first, then the owner gate.
 		if (
@@ -3801,6 +3858,8 @@ async function sendChat(
 			});
 			return;
 		}
+		if (promptImages.length > 0)
+			throw new ProtocolError("invalid_params", "chat.send cannot combine prompt images with control commands");
 		const inboundMessageId = typeof params.messageId === "string" && params.messageId ? params.messageId : undefined;
 		const receiptKey =
 			origin.platform !== "loopback" && inboundMessageId
@@ -3871,7 +3930,7 @@ async function sendChat(
 		if (replayReceipt()) return;
 		const turnId = crypto.randomUUID();
 		const deliveryId = origin.platform === "loopback" ? undefined : crypto.randomUUID();
-		const outcome = await applyMonitorModelCommand(userText, {
+		const outcome = await applyMonitorModelCommand(commandText, {
 			registry: runtime.registry,
 			agentDir: options.broker?.agentDir ?? runtime.config.gjc.agentDir,
 			configModel: runtime.config.model,
@@ -3926,7 +3985,7 @@ async function sendChat(
 		}
 		return;
 	}
-	if (userText === "/restart") {
+	if (commandText === "/restart") {
 		// Owner-only: restarts the gateway process. The supervisor (launchd
 		// KeepAlive / systemd Restart=always) brings it back; sessions are durable
 		// and resume through recovery, so the persona keeps its transcript.
@@ -3942,6 +4001,8 @@ async function sendChat(
 			});
 			return;
 		}
+		if (promptImages.length > 0)
+			throw new ProtocolError("invalid_params", "chat.send cannot combine prompt images with control commands");
 		const payload = {
 			turnId: crypto.randomUUID(),
 			origin,
@@ -4042,7 +4103,7 @@ async function sendChat(
 			});
 		return;
 	}
-	if (userText === "/new" || userText === "/reset") {
+	if (commandText === "/new" || commandText === "/reset") {
 		// Session resets are privileged control paths: an unauthorized DM must not
 		// erase the caller's session merely because commands bypass normal dispatch.
 		if (!commandAuthorised(origin, runtime.config, params.engagement, threadFollowUp, connection)) {
@@ -4054,6 +4115,8 @@ async function sendChat(
 			});
 			return;
 		}
+		if (promptImages.length > 0)
+			throw new ProtocolError("invalid_params", "chat.send cannot combine prompt images with control commands");
 		await runtime.personaSessions.reset(key, JSON.stringify(origin));
 		const payload = {
 			turnId: crypto.randomUUID(),

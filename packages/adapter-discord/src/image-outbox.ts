@@ -1,0 +1,507 @@
+import { Buffer } from "node:buffer";
+import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
+import { dirname } from "node:path";
+import type { OriginRef } from "@gajae-gateway/protocol";
+
+export type PendingImage = {
+	readonly messageId: string;
+	readonly channelId: string;
+	readonly request?: Readonly<Record<string, unknown>>;
+	readonly terminal?: boolean;
+	readonly completed?: boolean;
+	readonly completedAt?: number;
+	readonly createdAt?: number;
+	readonly origin?: OriginRef;
+	/** Attachment identity captured at admission, before preparation can fail. */
+	readonly sourceIdentity?: string;
+	/** Message text captured at admission, kept with sourceIdentity. */
+	readonly sourceText?: string;
+	readonly failureAt?: number;
+	readonly audited?: boolean;
+	/** The intent started as live ingress, so a retry may still select its destination. */
+	readonly live?: boolean;
+	/** Gateway policy or adapter pre-send policy declined this send: no work ran, so no quota-charged tombstone. */
+	readonly declined?: boolean;
+	/** Rejected by adapter policy before any gateway call: no gateway context row ever existed. */
+	readonly adapterDeclined?: boolean;
+	/** A restore turned this completion into a replay target; it is already queued. */
+	readonly restored?: boolean;
+	readonly dm?: boolean;
+	/**
+	 * Parked on shared image-budget backpressure: no bytes are prepared and no
+	 * authorization has been obtained, so it holds its own quota instead of the
+	 * pool authorized images compete for.
+	 */
+	readonly deferred?: boolean;
+};
+
+export function imageReplayEvidence({ sourceIdentity, sourceText, origin }: PendingImage) {
+	return {
+		...(origin !== undefined ? { origin } : {}),
+		...(sourceIdentity !== undefined ? { sourceIdentity } : {}),
+		...(sourceText !== undefined ? { sourceText } : {}),
+	};
+}
+
+const SNOWFLAKE = /^\d{1,20}$/;
+/** New unresolved intents are refused past this bound; existing intents keep retrying. */
+const MAX_UNRESOLVED_IMAGES = 1_000;
+/** Terminal evidence is finite without eviction: admission backs off at these bounds. */
+const MAX_TERMINAL_IMAGES_PER_CHANNEL = 500;
+const MAX_TERMINAL_IMAGES = 10_000;
+const MAX_COMPLETED_IMAGES = 10_000;
+/**
+ * A row parked on shared-budget backpressure is not deliverable work: its bytes
+ * were never prepared and the gateway has not been asked about it. It therefore
+ * holds its own bound, so a member whose images are denied before authorization
+ * cannot fill the pool that authorized images compete for. Overflow refuses
+ * admission and dead-letters, which is the same contract as the work pool.
+ */
+const MAX_DEFERRED_IMAGES_PER_CHANNEL = 50;
+const MAX_DEFERRED_IMAGES = 250;
+/**
+ * Declined sends keep dedupe evidence, not delivery evidence: they never charge
+ * the completed quota and never keep another image's delivery evidence out. A
+ * declined send creates no gateway inbound ledger row, so its tombstone is the
+ * only thing that stops a restore or legacy rewind from replaying the message
+ * as new work once policy changes. It must therefore outlive the 30-day replay
+ * horizon and is never evicted by count; compacting it by message age is the
+ * only safe removal because an aged-out message can never be rediscovered.
+ *
+ * Because fences are not silently evicted, growth is bounded on the admission
+ * path instead: already-declined tombstones plus unresolved intents that could
+ * still become declined share a separate row and byte budget, and new intents
+ * are refused past it. The quota is scoped per channel as well as globally:
+ * one noisy channel can only exhaust its own share, and cannot stop another
+ * channel from admitting images. This keeps the journal's storage and rewrite
+ * cost bounded while preserving every live dedupe fence.
+ */
+const MAX_DECLINED_IMAGES_PER_CHANNEL = 2_000;
+const MAX_DECLINED_IMAGES = 10_000;
+const MAX_DECLINED_BYTES_PER_CHANNEL = 512 * 1024;
+const MAX_DECLINED_BYTES = 1024 * 1024;
+export const IMAGE_REPLAY_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+
+export class ImageOutboxCapacityError extends Error {
+	constructor() {
+		super("Image outbox admission bound reached");
+		this.name = "ImageOutboxCapacityError";
+	}
+}
+const DISCORD_EPOCH_MS = 1_420_070_400_000n;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isSnowflake(value: unknown): value is string {
+	return typeof value === "string" && SNOWFLAKE.test(value);
+}
+
+function snowflakeTime(messageId: string): number {
+	return Number((BigInt(messageId) >> 22n) + DISCORD_EPOCH_MS);
+}
+
+function validateEntry(value: unknown): asserts value is PendingImage {
+	if (
+		!isRecord(value) ||
+		!isSnowflake(value.messageId) ||
+		typeof value.channelId !== "string" ||
+		value.channelId === "" ||
+		("request" in value && !isRecord(value.request)) ||
+		("terminal" in value && typeof value.terminal !== "boolean") ||
+		("completed" in value && typeof value.completed !== "boolean") ||
+		("completedAt" in value && typeof value.completedAt !== "number") ||
+		("createdAt" in value && typeof value.createdAt !== "number") ||
+		("origin" in value && !isRecord(value.origin)) ||
+		("sourceIdentity" in value && typeof value.sourceIdentity !== "string") ||
+		("sourceText" in value && typeof value.sourceText !== "string") ||
+		("failureAt" in value && typeof value.failureAt !== "number") ||
+		("audited" in value && typeof value.audited !== "boolean") ||
+		("live" in value && typeof value.live !== "boolean") ||
+		("declined" in value && typeof value.declined !== "boolean") ||
+		("adapterDeclined" in value && typeof value.adapterDeclined !== "boolean") ||
+		("restored" in value && typeof value.restored !== "boolean") ||
+		("deferred" in value && typeof value.deferred !== "boolean") ||
+		("dm" in value && typeof value.dm !== "boolean") ||
+		(value.declined === true && value.completed !== true) ||
+		(value.terminal === true && value.completed === true)
+	) {
+		throw new TypeError("Invalid pending image record");
+	}
+}
+
+/**
+ * Loads every readable entry and drops individual corrupt records. One damaged
+ * record must not disable image delivery for the whole adapter, and the dropped
+ * record's id is logged (never its payload).
+ */
+async function readEntries(path: string): Promise<{ entries: PendingImage[]; dropped: number }> {
+	let contents: string;
+	try {
+		contents = await readFile(path, "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { entries: [], dropped: 0 };
+		throw error;
+	}
+	const value: unknown = JSON.parse(contents);
+	if (!Array.isArray(value)) throw new TypeError("Invalid image outbox");
+	const entries: PendingImage[] = [];
+	let dropped = 0;
+	for (const entry of value) {
+		try {
+			validateEntry(entry);
+			entries.push(entry);
+		} catch {
+			dropped++;
+			const id = isRecord(entry) && isSnowflake(entry.messageId) ? entry.messageId : "unknown";
+			console.error(`Discord image outbox dropped an invalid record for message ${id}.`);
+		}
+	}
+	return { entries, dropped };
+}
+
+/**
+ * Count and bytes reserved by the declined-fence budget. Unresolved rows are
+ * projected as the smallest declined tombstone they could become, so admitting
+ * a new intent cannot overshoot the budget when existing intents later settle
+ * as declines. Terminal and regular completed rows are excluded; only declined
+ * tombstones and unresolved rows that could still become declined count. The
+ * channel share is reported separately so one channel's fences cannot consume
+ * another channel's admission budget.
+ */
+function reachableGuildOrigin(entry: PendingImage): OriginRef | undefined {
+	if (entry.origin !== undefined) return entry.origin;
+	const origin = entry.request?.origin;
+	return isRecord(origin) ? (origin as unknown as OriginRef) : undefined;
+}
+
+function compactDeclinedFence(entry: PendingImage): PendingImage {
+	// Keep the durable dedupe fence and its DM/repairability flags; drop optional
+	// presence evidence that would push the stored tombstone over its byte budget.
+	const { origin: _origin, sourceIdentity: _sourceIdentity, sourceText: _sourceText, ...compact } = entry;
+	return compact;
+}
+
+function declinedFenceUsage(
+	entries: readonly PendingImage[],
+	channelId: string,
+	now = Date.now(),
+): {
+	readonly total: { readonly count: number; readonly bytes: number };
+	readonly channel: { readonly count: number; readonly bytes: number };
+} {
+	let totalCount = 0;
+	let totalBytes = 0;
+	let channelCount = 0;
+	let channelBytes = 0;
+	for (const entry of entries) {
+		let bytes: number;
+		if (entry.completed) {
+			if (!entry.declined) continue;
+			bytes = Buffer.byteLength(JSON.stringify(entry), "utf8");
+		} else {
+			if (entry.terminal) continue;
+			const origin = entry.dm ? undefined : reachableGuildOrigin(entry);
+			const projected: PendingImage = {
+				messageId: entry.messageId,
+				channelId: entry.channelId,
+				completed: true,
+				completedAt: now,
+				declined: true,
+				...(entry.dm
+					? { ...imageReplayEvidence({ ...entry, origin: undefined }), dm: true }
+					: origin !== undefined
+						? { origin }
+						: {}),
+			};
+			bytes = Buffer.byteLength(JSON.stringify(projected), "utf8");
+		}
+		totalCount++;
+		totalBytes += bytes;
+		if (entry.channelId === channelId) {
+			channelCount++;
+			channelBytes += bytes;
+		}
+	}
+	return {
+		total: { count: totalCount, bytes: totalBytes },
+		channel: { count: channelCount, bytes: channelBytes },
+	};
+}
+
+/**
+ * Keeps every readable row; time-based eviction is unsafe because a lagging
+ * watermark could resurrect a rejected or already-delivered send. Completed and
+ * terminal evidence is removed by watermark compaction in the caller, and
+ * unresolved rows alone use admission backoff. Declined fences are the one
+ * exception: they are compacted by the replay horizon itself, so their lifetime
+ * is bounded without ever dropping a message a rewind can still rediscover.
+ */
+function pruneEntries(entries: readonly PendingImage[], now = Date.now()): PendingImage[] {
+	const kept: PendingImage[] = [];
+	for (const entry of entries) {
+		try {
+			snowflakeTime(entry.messageId);
+			kept.push(entry);
+		} catch {}
+	}
+	// Compaction is safe only once the message itself is outside the replay
+	// horizon: a restore rewinds every watermark to that floor, so an older
+	// message can never be rediscovered and replayed as new work.
+	const floor = now - IMAGE_REPLAY_RETENTION_MS;
+	return kept.filter((entry) => entry.declined !== true || snowflakeTime(entry.messageId) >= floor);
+}
+
+async function writeEntries(path: string, entries: readonly PendingImage[]): Promise<void> {
+	const contents = `${JSON.stringify(entries)}\n`;
+	const directory = dirname(path);
+	await mkdir(directory, { recursive: true, mode: 0o700 });
+	const temporary = `${path}.${process.pid}.tmp`;
+	try {
+		const file = await open(temporary, "w", 0o600);
+		try {
+			await file.writeFile(contents, "utf8");
+			await file.sync();
+		} finally {
+			await file.close();
+		}
+		await rename(temporary, path);
+	} finally {
+		await unlink(temporary).catch(() => {});
+	}
+	await syncOutboxDirectory(directory);
+}
+
+/** Fsync the renamed directory entry; only unsupported directory syncs may degrade. */
+export async function syncOutboxDirectory(directory: string, openFile: typeof open = open): Promise<void> {
+	try {
+		const parent = await openFile(directory, "r");
+		try {
+			await parent.sync();
+		} finally {
+			await parent.close();
+		}
+	} catch (error) {
+		// The rename is atomic, but its durability depends on the directory fsync.
+		// Only platforms that cannot fsync a directory may degrade; real I/O errors
+		// must fail admission rather than claim a crash-durable intent.
+		const code = (error as { code?: unknown } | null | undefined)?.code;
+		if (code !== "EINVAL" && code !== "ENOTSUP" && code !== "EISDIR" && code !== "EPERM" && code !== "EBADF")
+			throw error;
+	}
+}
+
+export class ImageOutbox {
+	readonly #path: string;
+	#pending: Promise<void> = Promise.resolve();
+	#entries: PendingImage[] | undefined;
+	#index: Map<string, PendingImage> | undefined;
+	#dropped = 0;
+
+	constructor(path: string) {
+		this.#path = path;
+	}
+
+	#serialize<T>(operation: () => Promise<T>): Promise<T> {
+		const result = this.#pending.then(operation).catch((error: unknown) => {
+			this.#entries = undefined;
+			this.#index = undefined;
+			if (error instanceof ImageOutboxCapacityError) throw error;
+			// Do not log error messages: callers may have supplied sensitive payloads.
+			const code =
+				typeof error === "object" &&
+				error !== null &&
+				"code" in error &&
+				typeof error.code === "string" &&
+				/^[A-Z0-9_]+$/.test(error.code)
+					? ` code=${error.code}`
+					: "";
+			console.error(`Discord image outbox persistence operation failed${code}; the caller must retry.`);
+			throw error;
+		});
+		this.#pending = result.then(
+			() => undefined,
+			() => undefined,
+		);
+		return result;
+	}
+
+	async load(): Promise<readonly PendingImage[]> {
+		return this.#serialize(async () => {
+			const entries = await this.#loadEntries();
+			const pruned = pruneEntries(entries);
+			if (this.#dropped > 0 || pruned.length !== entries.length) {
+				await writeEntries(this.#path, pruned);
+				this.#entries = pruned;
+				this.#index = new Map(pruned.map((entry) => [entry.messageId, entry]));
+				this.#dropped = 0;
+			}
+			return [...pruned];
+		});
+	}
+
+	async #loadEntries(): Promise<PendingImage[]> {
+		if (!this.#entries) {
+			const loaded = await readEntries(this.#path);
+			this.#entries = loaded.entries;
+			this.#dropped = loaded.dropped;
+			this.#index = new Map(this.#entries.map((entry) => [entry.messageId, entry]));
+		}
+		return this.#entries;
+	}
+
+	/** Retain non-enumerable sources as replay intents after a gateway restore. */
+	async invalidateCompleted(retainGuild: (entry: PendingImage) => boolean): Promise<void> {
+		return this.#serialize(async () => {
+			const entries = await this.#loadEntries();
+			if (!entries.some((entry) => entry.completed)) return;
+			const kept: PendingImage[] = entries.flatMap((entry) => {
+				if (!entry.completed) return [entry];
+				// A declined send never created a gateway turn, so its tombstone is the only
+				// dedupe fence left after a database restore. Keep it instead of resurrecting
+				// the message as replayable work when policy later allows the sender.
+				if (entry.declined) return [entry];
+				if (!entry.dm && !retainGuild(entry)) return [];
+				// A completed DM beyond the replay horizon can never be rediscovered by the
+				// rewind, so replaying it would post a duplicate turn for a message the
+				// restore did not lose. Keep it as completion evidence; routine reclamation
+				// drops aged rows once no rewind can reach them.
+				if (entry.dm && Date.now() - snowflakeTime(entry.messageId) >= IMAGE_REPLAY_RETENTION_MS) return [entry];
+				const { messageId, channelId } = entry;
+				return [
+					{ messageId, channelId, ...imageReplayEvidence(entry), ...(entry.dm ? { dm: true } : {}), restored: true },
+				];
+			});
+			await writeEntries(this.#path, kept);
+			this.#entries = kept;
+			this.#index = new Map(kept.map((entry) => [entry.messageId, entry]));
+		});
+	}
+
+	async get(messageId: string): Promise<PendingImage | undefined> {
+		return this.#serialize(async () => {
+			await this.#loadEntries();
+			return this.#index?.get(messageId);
+		});
+	}
+
+	async put(entry: PendingImage): Promise<void> {
+		return this.#serialize(async () => {
+			validateEntry(entry);
+			const entries = [...(await this.#loadEntries())];
+			const index = entries.findIndex((pending) => pending.messageId === entry.messageId);
+			const existing = index === -1 ? undefined : entries[index];
+			// Final evidence is monotonic: a stale owner that prepared before a delete/edit
+			// or before acknowledgement must never turn a terminal or completed row back
+			// into a fresh send. In particular an async edit/delete terminalization that
+			// resumes after ACK completion must never downgrade the completed row; replay
+			// treats completed rows as authoritative and skips terminal rows. Forward evidence
+			// writes (terminal -> completed) still land.
+			if (existing?.completed === true && entry.completed !== true) return;
+			if (existing?.terminal === true && entry.terminal !== true && entry.completed !== true) return;
+			if (index === -1) entries.push(entry);
+			else entries[index] = entry;
+			// Enforce the journal bounds on the write path too: a long-lived session
+			// must not grow until the next recovery load.
+			let pruned = pruneEntries(entries);
+			if (!entry.completed && !entry.terminal) {
+				// Parked rows keep their own bound. Re-marking an already parked row is a
+				// retry, not a new occupant, so only a row entering the pool is counted.
+				if (entry.deferred === true && existing?.deferred !== true) {
+					const deferred = pruned.filter(
+						(pending) => !pending.completed && !pending.terminal && pending.deferred === true,
+					);
+					// The row being admitted already counts here, so the rule is "at most the
+					// bound": the last free slot admits and only the next one is refused.
+					if (
+						deferred.filter((pending) => pending.channelId === entry.channelId).length >
+							MAX_DEFERRED_IMAGES_PER_CHANNEL ||
+						deferred.length > MAX_DEFERRED_IMAGES
+					)
+						throw new ImageOutboxCapacityError();
+				}
+				// Predecessors and a full parked pool can both stall preparation.
+				// Bound this stage separately with the same channel share as parked
+				// rows, without relaxing ordering for non-parked intents.
+				if (!entry.request && !entry.deferred && (!existing || existing.deferred)) {
+					const preparing = pruned.filter((row) => !row.completed && !row.terminal && !row.request && !row.deferred);
+					if (
+						preparing.length > MAX_DEFERRED_IMAGES ||
+						preparing.filter((row) => row.channelId === entry.channelId).length > MAX_DEFERRED_IMAGES_PER_CHANNEL
+					)
+						throw new ImageOutboxCapacityError();
+				}
+				if (entry.request && !existing?.request) {
+					const work = pruned.filter((row) => !row.completed && !row.terminal && row.request);
+					if (work.length > MAX_UNRESOLVED_IMAGES) throw new ImageOutboxCapacityError();
+				}
+				// Evidence caps gate new intents only. A parked row is already an admitted
+				// intent, so its promotion must not be blocked by evidence that cannot be
+				// evicted; otherwise a bounded parked backlog would decay into terminal rows.
+				if (index === -1) {
+					const terminal = pruned.filter((pending) => pending.terminal);
+					// Declined tombstones keep their own bounded fence budget instead of
+					// consuming delivery evidence: one declined image must not block a later
+					// authorized one, and the fences must not be evicted while a restore can
+					// still rediscover them. New admission reserves against both the per-channel
+					// and global row and byte budgets so one channel cannot exhaust another's
+					// admission share or grow the journal without bound.
+					const completed = pruned.filter((pending) => pending.completed && pending.declined !== true);
+					const declined = declinedFenceUsage(pruned, entry.channelId);
+					if (
+						terminal.filter((pending) => pending.channelId === entry.channelId).length >=
+							MAX_TERMINAL_IMAGES_PER_CHANNEL ||
+						terminal.length >= MAX_TERMINAL_IMAGES ||
+						completed.length >= MAX_COMPLETED_IMAGES ||
+						declined.channel.count > MAX_DECLINED_IMAGES_PER_CHANNEL ||
+						declined.total.count > MAX_DECLINED_IMAGES ||
+						declined.channel.bytes > MAX_DECLINED_BYTES_PER_CHANNEL ||
+						declined.total.bytes > MAX_DECLINED_BYTES
+					)
+						throw new ImageOutboxCapacityError();
+				}
+			}
+			if (existing !== undefined && entry.completed === true && entry.declined === true) {
+				const usage = declinedFenceUsage(pruned, entry.channelId);
+				if (usage.channel.bytes > MAX_DECLINED_BYTES_PER_CHANNEL || usage.total.bytes > MAX_DECLINED_BYTES) {
+					// Completion can carry origin metadata resolved after admission. Keep the
+					// fence but compact optional evidence rather than bypassing the byte budget.
+					entries[index] = compactDeclinedFence(entry);
+					pruned = pruneEntries(entries);
+				}
+			}
+			await writeEntries(this.#path, pruned);
+			this.#entries = pruned;
+			this.#dropped = 0;
+			this.#index = new Map(pruned.map((pending) => [pending.messageId, pending]));
+		});
+	}
+
+	/**
+	 * Drops records rejected by `keep` in one atomic write. Terminal rows are
+	 * removed only after the recovery watermark has passed them, so a replay can
+	 * never turn an intentionally rejected image back into a fresh send.
+	 */
+	async compact(keep: (entry: PendingImage) => boolean): Promise<void> {
+		return this.#serialize(async () => {
+			const entries = await this.#loadEntries();
+			const kept = entries.filter(keep);
+			if (kept.length === entries.length) return;
+			await writeEntries(this.#path, kept);
+			this.#entries = kept;
+			this.#dropped = 0;
+			this.#index = new Map(kept.map((entry) => [entry.messageId, entry]));
+		});
+	}
+
+	async remove(messageId: string): Promise<void> {
+		return this.#serialize(async () => {
+			const entries = (await this.#loadEntries()).filter((entry) => entry.messageId !== messageId);
+			await writeEntries(this.#path, entries);
+			this.#entries = entries;
+			this.#dropped = 0;
+			this.#index?.delete(messageId);
+		});
+	}
+}
