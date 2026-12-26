@@ -784,10 +784,13 @@ function turnHostIncarnationKey(opRef: string): string {
 interface PendingExitReceiptAck {
 	readonly sessionId: string;
 	readonly receiptId: string;
+	readonly originKey?: string;
 }
 
+const PENDING_EXIT_RECEIPT_ACK_PREFIX = "session-exit-receipt-ack:";
+
 function pendingExitReceiptAckKey(opRef: string): string {
-	return `session-exit-receipt-ack:${opRef}`;
+	return `${PENDING_EXIT_RECEIPT_ACK_PREFIX}${opRef}`;
 }
 
 function parsePendingExitReceiptAck(value: string | undefined): PendingExitReceiptAck | undefined {
@@ -798,10 +801,35 @@ function parsePendingExitReceiptAck(value: string | undefined): PendingExitRecei
 			return undefined;
 		if (typeof record.receiptId !== "string" || record.receiptId.length === 0 || record.receiptId.length > 512)
 			return undefined;
-		return { sessionId: record.sessionId, receiptId: record.receiptId };
+		if (
+			record.originKey !== undefined &&
+			(typeof record.originKey !== "string" || record.originKey.length === 0 || record.originKey.length > 1024)
+		)
+			return undefined;
+		return {
+			sessionId: record.sessionId,
+			receiptId: record.receiptId,
+			...(record.originKey === undefined ? {} : { originKey: record.originKey }),
+		};
 	} catch {
 		return undefined;
 	}
+}
+
+/** Origins still owing a broker exit-receipt acknowledgement, including settled turns. */
+function pendingExitReceiptAckOrigins(store: Store): string[] {
+	const origins: string[] = [];
+	for (const key of store.core.metaKeysInRange(
+		PENDING_EXIT_RECEIPT_ACK_PREFIX,
+		`${PENDING_EXIT_RECEIPT_ACK_PREFIX}\uffff`,
+	)) {
+		const opRef = key.slice(PENDING_EXIT_RECEIPT_ACK_PREFIX.length);
+		const pending = parsePendingExitReceiptAck(store.core.metaGet(key));
+		if (!pending) continue;
+		const originKey = pending.originKey ?? store.inbox.turnRow(opRef)?.origin_key;
+		if (originKey !== undefined) origins.push(originKey);
+	}
+	return origins;
 }
 
 /**
@@ -1179,7 +1207,6 @@ export function completeInboundTurn(
 	if (changed === 1 && trigger) resolveHeldReconciliation(store, tx, trigger, opRef);
 	if (changed === 1) store.core.metaDelete(terminalPlanKey(opRef));
 	if (changed === 1) store.core.metaDelete(turnHostIncarnationKey(opRef));
-	if (changed === 1) store.core.metaDelete(pendingExitReceiptAckKey(opRef));
 	if (changed === 1 && prompt) store.bindings.abandonBrokerPromptBusyRefusal(tx, prompt);
 	if (changed === 1 && consumeExit) store.core.metaDelete(stalledExitProofKey(opRef));
 	if (changed === 1) store.core.metaDelete(stalledAnswerKey(opRef));
@@ -1244,7 +1271,6 @@ export function retryInboundTurn(
 	if (changed > 0) store.core.metaDelete(stalledAnswerKey(opRef));
 	if (changed > 0) store.core.metaDelete(heldOutputKey(opRef));
 	if (changed > 0) store.core.metaDelete(turnHostIncarnationKey(opRef));
-	if (changed > 0) store.core.metaDelete(pendingExitReceiptAckKey(opRef));
 	// The requeued turn gets a fresh opRef, so nothing else would clear this one's outage evidence.
 	if (changed > 0) store.core.metaDelete(relayUnavailableTrackerKey(opRef));
 	return attempt;
@@ -2218,6 +2244,7 @@ export class PersonaSessionManager {
 		if (!this.#checkedLegacyNotices) this.#adoptRecentNotices();
 		const origins = new Set<string>([
 			...escalationNoticeOrigins(this.#database),
+			...pendingExitReceiptAckOrigins(this.#database),
 			...compactionNoticeOrigins(this.#database),
 			...terminalTextLateOrigins(this.#database),
 			...this.#database.inbox.nonterminalOrigins(),
@@ -3561,6 +3588,7 @@ class OriginActor {
 	}
 
 	async reconcile(): Promise<void> {
+		await this.#retryPendingExitReceiptAcks();
 		if (this.#current) await this.#reconcileBound(this.#current);
 		for (const retired of [...this.#retired.values()]) await this.#reconcileBound(retired);
 	}
@@ -3857,7 +3885,11 @@ class OriginActor {
 			if (exitReceipt)
 				database.core.metaSet(
 					pendingExitReceiptAckKey(turn.opRef),
-					JSON.stringify({ sessionId: exitReceipt.sessionId, receiptId: exitReceipt.receiptId }),
+					JSON.stringify({
+						sessionId: exitReceipt.sessionId,
+						receiptId: exitReceipt.receiptId,
+						originKey: this.originKey,
+					}),
 				);
 			// A lost ACK can leave a confirmed producer bound. Persist its evidence
 			// before adoption: the endpoint may never answer another probe.
@@ -4649,6 +4681,25 @@ class OriginActor {
 		});
 	}
 
+	/** Retries durable acknowledgements left by settled or requeued turns. */
+	async #retryPendingExitReceiptAcks(): Promise<void> {
+		const database = this.#manager.database;
+		for (const key of database.core.metaKeysInRange(
+			PENDING_EXIT_RECEIPT_ACK_PREFIX,
+			`${PENDING_EXIT_RECEIPT_ACK_PREFIX}\uffff`,
+		)) {
+			if (this.#stopped || this.#manager.stopped) return;
+			const opRef = key.slice(PENDING_EXIT_RECEIPT_ACK_PREFIX.length);
+			const pending = parsePendingExitReceiptAck(database.core.metaGet(key));
+			if (!pending) continue;
+			const owner = pending.originKey ?? database.inbox.turnRow(opRef)?.origin_key;
+			if (owner !== this.originKey) continue;
+			if (this.#current?.turn.opRef === opRef) continue;
+			if ([...this.#retired.values()].some((bound) => bound.turn.opRef === opRef)) continue;
+			await this.#acknowledgePendingExitReceipt(opRef, pending);
+		}
+	}
+
 	async #retryPendingExitReceiptAck(turn: InboundTurn): Promise<void> {
 		const pending = parsePendingExitReceiptAck(
 			this.#manager.database.core.metaGet(pendingExitReceiptAckKey(turn.opRef)),
@@ -4657,21 +4708,44 @@ class OriginActor {
 		await this.#acknowledgePendingExitReceipt(turn.opRef, pending);
 	}
 
+	#retirePendingExitReceiptAck(opRef: string, pending: PendingExitReceiptAck, reason: string): void {
+		this.#clearPendingExitReceiptAck(opRef, pending.receiptId);
+		this.#manager.log(
+			`session_exit_receipt_ack_retired origin=${this.originKey} session=${pending.sessionId} receipt=${pending.receiptId} reason=${reason}`,
+			"warn",
+		);
+	}
+
 	async #acknowledgePendingExitReceipt(opRef: string, pending: PendingExitReceiptAck): Promise<void> {
-		const port = this.#manager.port;
-		if (!port.acknowledgeExitReceipt) {
-			this.#clearPendingExitReceiptAck(opRef, pending.receiptId);
+		const database = this.#manager.database;
+		// A quarantine cutover retires every session it resets. The broker cannot
+		// acknowledge an old-authority session under the new authority, so retire
+		// its stale marker without recording a false acknowledgement.
+		if (database.bindings.isRetiredSession(pending.sessionId)) {
+			this.#retirePendingExitReceiptAck(opRef, pending, "cutover_retired_session");
 			return;
 		}
+		const port = this.#manager.port;
+		// No port support means no confirmed acknowledgement; keep the marker so a
+		// later capable runtime can retry it.
+		if (!port.acknowledgeExitReceipt) return;
 		try {
-			await port.acknowledgeExitReceipt({
+			const acknowledged = await port.acknowledgeExitReceipt({
 				sessionId: pending.sessionId,
 				repo: this.#manager.repo,
 				receiptId: pending.receiptId,
 			});
-			this.#clearPendingExitReceiptAck(opRef, pending.receiptId);
+			if (acknowledged) this.#clearPendingExitReceiptAck(opRef, pending.receiptId);
 		} catch (error) {
-			if (error instanceof BrokerAuthorityError) throw error;
+			if (error instanceof BrokerAuthorityError) {
+				// Isolation per marker: an unowned session cannot be acknowledged under
+				// the current authority, and must not abort its origin's reconciliation.
+				if (error.code === "unowned_session") {
+					this.#retirePendingExitReceiptAck(opRef, pending, "unowned_session");
+					return;
+				}
+				throw error;
+			}
 			this.#manager.log(
 				`session_exit_receipt_ack_failed origin=${this.originKey} session=${pending.sessionId} receipt=${pending.receiptId} detail=${safeDiagnostic(error)}`,
 				"warn",

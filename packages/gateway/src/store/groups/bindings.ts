@@ -611,6 +611,10 @@ export class BindingsGroup {
 		return true;
 	}
 
+	isRetiredSession(sessionId: string): boolean {
+		return this.#db.prepare("SELECT 1 FROM broker_retired_sessions WHERE session_id = ?").get(sessionId) !== null;
+	}
+
 	assertOwnedSession(sessionId: string, repo: string, authority: BrokerAuthority): OwnedBrokerBinding {
 		this.assertAuthority(authority);
 		const row = this.#db

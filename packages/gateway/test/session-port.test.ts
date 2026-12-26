@@ -4352,7 +4352,7 @@ test("BrokerSessionPort queries and acknowledges a durable session exit receipt 
 		hostIncarnation: "linux:4242",
 	});
 
-	await port.acknowledgeExitReceipt({ ...target, receiptId: "receipt-1" });
+	await expect(port.acknowledgeExitReceipt({ ...target, receiptId: "receipt-1" })).resolves.toBe(true);
 	const ack = calls.find((args) => args.includes("session.acknowledge_exit_receipt"));
 	expect(ack).toEqual(
 		expect.arrayContaining(["raw", "global", "--op", "session.acknowledge_exit_receipt", "--json-input"]),
@@ -4395,7 +4395,7 @@ test("BrokerSessionPort skips exit-receipt operations on the pinned GJC 0.23.3 r
 	const target = { sessionId: "exit-session", repo };
 
 	await expect(port.exitReceipt({ ...target, hostIncarnation: "linux:4242" })).resolves.toBeUndefined();
-	await expect(port.acknowledgeExitReceipt({ ...target, receiptId: "receipt-1" })).resolves.toBeUndefined();
+	await expect(port.acknowledgeExitReceipt({ ...target, receiptId: "receipt-1" })).resolves.toBe(false);
 	expect(calls).toHaveLength(0);
 });
 
@@ -4439,7 +4439,7 @@ test("BrokerSessionPort caches an unsupported exit-receipt operation per broker 
 	await expect(port.exitReceipt({ ...target, hostIncarnation: "linux:4242" })).resolves.toBeUndefined();
 	expect(calls).toHaveLength(1);
 	await expect(port.exitReceipt({ ...target, hostIncarnation: "linux:4242" })).resolves.toBeUndefined();
-	await expect(port.acknowledgeExitReceipt({ ...target, receiptId: "receipt-1" })).resolves.toBeUndefined();
+	await expect(port.acknowledgeExitReceipt({ ...target, receiptId: "receipt-1" })).resolves.toBe(false);
 	expect(calls).toHaveLength(1);
 
 	generation = 1;
