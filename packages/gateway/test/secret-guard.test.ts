@@ -7,7 +7,11 @@ import { homeLayout } from "@gajae-gateway/home";
 import type { ChatMessagePayload, ChatProgressPayload, Frame } from "@gajae-gateway/protocol";
 import type { GatewayConfig } from "../src/config";
 import { SecretGuard, type SecretSources, secretSourcesFromEnv } from "../src/guard/secret-guard";
-import { activeSessionPrincipalTokens, sessionPrincipalToken } from "../src/orchestrator/session-principal";
+import {
+	activeSessionPrincipalTokens,
+	sessionPrincipalToken,
+	verifySessionPrincipalToken,
+} from "../src/orchestrator/session-principal";
 import { type GatewayServer, startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
 import { attachTestBrokerOwnership, sessionPortFromResponder } from "./session-port.fake";
@@ -431,6 +435,32 @@ describe("frames", () => {
 			g.refreshSecrets();
 			expect(g.redact(`echoed ${next}`).text).toBe("echoed [REDACTED:known_secret]");
 			expect(logs).toContain("secret_guard_redacted event=chat.message kinds=known_secret:1");
+		} finally {
+			store.close();
+		}
+	});
+
+	test("the session-principal verifier redacts every encoding the window index covers", async () => {
+		const directory = tempDir("secret-guard-verifier-");
+		const store = await Store.open(join(directory, "gateway.db"));
+		try {
+			const key = "discord/channel/verifier";
+			store.transaction((tx) => store.bindings.bind(tx, key, "session-a"));
+			const token = sessionPrincipalToken(store, key, 0);
+			const g = guard({
+				sessionPrincipalVerifier: (candidate) => verifySessionPrincipalToken(store, candidate) !== undefined,
+			});
+			const forms = [token, Array.from(token).reverse().join(""), Buffer.from(token).toString("hex")];
+			for (const prefix of ["", "x", "xy"])
+				for (const encoding of ["base64", "base64url"] as const)
+					forms.push(Buffer.from(`${prefix}${token}`).toString(encoding));
+			forms.push(Buffer.from(`{"token":"${token}","한글":1}`).toString("base64"));
+			for (const form of forms) {
+				expect(g.redact(`see ${form} ok`).text).toBe("see [REDACTED:known_secret] ok");
+				expect(g.redact(`see ${form.slice(0, 40)}\n${form.slice(40)} ok`).text).toBe("see [REDACTED:known_secret] ok");
+			}
+			const stale = Buffer.from(sessionPrincipalToken(store, key, 7)).toString("base64");
+			expect(g.redact(`see ${stale} ok`).text).toBe(`see ${stale} ok`);
 		} finally {
 			store.close();
 		}

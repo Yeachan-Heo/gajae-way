@@ -55,6 +55,16 @@ describe("jsonlAuditLog", () => {
 		expect(await log.tail(10)).toEqual([entry({ params: { path: "/tmp/backup" } })]);
 	});
 
+	test("multibyte text survives every read-chunk boundary", async () => {
+		const path = join(await temp(), "admin-audit.jsonl");
+		// Shift the pad by one byte per row so chunk edges land on each byte of a character.
+		const rows = Array.from({ length: 400 }, (_, i) =>
+			entry({ actor: `${"a".repeat(i % 7)}형님`, reason: "점검".repeat(90) }),
+		);
+		await writeFile(path, rows.map((row) => `${JSON.stringify(row)}\n`).join(""));
+		expect(await jsonlAuditLog(path).tail(1_000)).toEqual(rows.toReversed());
+	});
+
 	test("concurrent appends never interleave partial lines", async () => {
 		const path = join(await temp(), "admin-audit.jsonl");
 		const log = jsonlAuditLog(path);

@@ -38,6 +38,15 @@ const MAX_EXPANDED_DYNAMIC_VALUES = 512;
 const GWP1_TOKEN_RE = /gwp1\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{43}/g;
 const GWP1_REVERSED_RE = /[A-Za-z0-9_-]{43}\.[A-Za-z0-9_-]{8,}\.1pwg/g;
 const GWP1_HEX_RE = /677770312e(?:[0-9a-f]{2}){52,}/gi;
+/**
+ * How the fixed `gwp1.` token prefix reads in base64 at each byte alignment. `marker` holds the
+ * characters no neighbouring byte can change; `lead` restores the alignment before decoding.
+ */
+const GWP1_BASE64_FORMS = [0, 1, 2].map((shift) => {
+	const encoded = Buffer.from(`${"\0".repeat(shift)}gwp1.`).toString("base64");
+	const first = Math.ceil((shift * 8) / 6);
+	return { shift, lead: encoded.slice(0, first), marker: encoded.slice(first, Math.floor(((shift + 5) * 8) / 6)) };
+});
 /** Characters an agent can sprinkle into a value without changing it for a reader. */
 function isIgnoredCode(code: number): boolean {
 	// Fast ASCII check: whitespace (\t,\n,\v,\f,\r,' '), quotes (' " `), punctuation (, + | \)
@@ -631,66 +640,62 @@ export class SecretGuard {
 	}
 
 	#crossFieldSessionPrincipal(fields: readonly string[]): boolean {
-		const joined = fields.map((value) => normalize(value)).join("");
-		if (!joined) return false;
-		if (joined.includes("gwp1.")) {
-			for (const match of joined.matchAll(GWP1_TOKEN_RE)) {
-				if (this.#verifyLiveSessionToken(match[0])) return true;
+		return this.#liveTokenRanges(fields.map((value) => normalize(value)).join("")).length > 0;
+	}
+
+	/** Live session tokens in normalized text: plain, reversed, hex, and base64 at every alignment. */
+	#liveTokenRanges(normalized: string): Array<{ start: number; end: number; encoded: boolean }> {
+		const ranges: Array<{ start: number; end: number; encoded: boolean }> = [];
+		const add = (start: number, length: number, encoded = false) =>
+			ranges.push({ start, end: start + length, encoded });
+		if (normalized.includes("gwp1.")) {
+			for (const match of normalized.matchAll(GWP1_TOKEN_RE))
+				if (this.#verifyLiveSessionToken(match[0])) add(match.index, match[0].length);
+		}
+		if (normalized.includes(".1pwg")) {
+			for (const match of normalized.matchAll(GWP1_REVERSED_RE))
+				if (this.#verifyLiveSessionToken(Array.from(match[0]).reverse().join(""))) add(match.index, match[0].length);
+		}
+		for (const match of normalized.matchAll(GWP1_HEX_RE)) {
+			const decoded = Buffer.from(match[0], "hex").toString("utf8");
+			for (const token of decoded.matchAll(GWP1_TOKEN_RE)) {
+				if (!this.#verifyLiveSessionToken(token[0])) continue;
+				add(match.index, match[0].length);
+				break;
 			}
 		}
-		if (joined.includes(".1pwg")) {
-			for (const match of joined.matchAll(GWP1_REVERSED_RE)) {
-				if (this.#verifyLiveSessionToken(Array.from(match[0]).reverse().join(""))) return true;
+		for (const { shift, lead, marker } of GWP1_BASE64_FORMS) {
+			for (let at = normalized.indexOf(marker); at !== -1; at = normalized.indexOf(marker, at + 1)) {
+				const run = /^[A-Za-z0-9+/_-]*/.exec(normalized.slice(at))?.[0] ?? "";
+				const decoded = Buffer.from(lead + run, "base64")
+					.subarray(shift)
+					.toString("latin1");
+				const token = decoded.match(GWP1_TOKEN_RE)?.[0];
+				if (!token || !decoded.startsWith(token) || !this.#verifyLiveSessionToken(token)) continue;
+				add(at, Math.ceil(((shift + token.length) * 8) / 6) - lead.length, true);
 			}
 		}
-		return false;
+		return ranges;
 	}
 
 	#sessionPrincipalSpans(text: string): Span[] {
-		if (!this.#hasSessionPrincipalCheck()) return [];
-		// Ultra-fast skip when text has no hint of gwp1 plain, reversed, hex, or base64 forms.
-		const hasPlain = text.includes("gwp1") || (text.includes("g") && text.includes("1"));
-		if (!hasPlain && !text.includes("6777") && !text.includes("Z3dw") && !text.includes("3dwM")) return [];
+		if (!this.#hasSessionPrincipalCheck() || text.length < 50) return [];
 		const { normalized, positions, lengths, offsets, count } = normalizeWithPositions(text);
 		if (count < 50) return [];
 		const spans: Span[] = [];
-		const pushNormalizedRange = (normStart: number, normEnd: number) => {
+		for (const range of this.#liveTokenRanges(normalized)) {
 			// Map UTF-16 offset in `normalized` back to original `text` bounds via binary search on `offsets`.
-			const startIdx = findOffsetIndex(offsets, count, normStart);
-			const endIdx = findOffsetIndex(offsets, count, Math.max(normStart, normEnd - 1));
-			if (startIdx < 0 || endIdx < 0) return;
-			const start = positions[startIdx]!;
-			const end = positions[endIdx]! + lengths[endIdx]!;
+			const startIdx = findOffsetIndex(offsets, count, range.start);
+			const endIdx = findOffsetIndex(offsets, count, Math.max(range.start, range.end - 1));
+			if (startIdx < 0 || endIdx < 0) continue;
+			let start = positions[startIdx]!;
+			let end = positions[endIdx]! + lengths[endIdx]!;
+			if (range.encoded) {
+				// Edge characters also carry neighbouring bytes, so take the whole encoded run.
+				while (start > 0 && /[A-Za-z0-9+/_-]/.test(text[start - 1]!)) start--;
+				while (end < text.length && /[A-Za-z0-9+/_=-]/.test(text[end]!)) end++;
+			}
 			spans.push({ start, end, kind: "known_secret" });
-		};
-		if (normalized.includes("gwp1.")) {
-			for (const match of normalized.matchAll(GWP1_TOKEN_RE)) {
-				if (this.#verifyLiveSessionToken(match[0])) {
-					const at = match.index ?? 0;
-					pushNormalizedRange(at, at + match[0].length);
-				}
-			}
-		}
-		if (normalized.includes(".1pwg")) {
-			for (const match of normalized.matchAll(GWP1_REVERSED_RE)) {
-				const candidate = Array.from(match[0]).reverse().join("");
-				if (this.#verifyLiveSessionToken(candidate)) {
-					const at = match.index ?? 0;
-					pushNormalizedRange(at, at + match[0].length);
-				}
-			}
-		}
-		if (normalized.toLowerCase().includes("677770312e")) {
-			for (const match of normalized.matchAll(GWP1_HEX_RE)) {
-				const decoded = Buffer.from(match[0], "hex").toString("utf8");
-				for (const tokenMatch of decoded.matchAll(GWP1_TOKEN_RE)) {
-					if (this.#verifyLiveSessionToken(tokenMatch[0])) {
-						const at = match.index ?? 0;
-						pushNormalizedRange(at, at + match[0].length);
-						break;
-					}
-				}
-			}
 		}
 		return spans;
 	}
