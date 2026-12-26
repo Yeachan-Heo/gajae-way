@@ -20,6 +20,7 @@ import { buildDeliveryPayload } from "../../delivery/delivery";
 import type { GroupDb, StoreCore } from "../core";
 import { BrokerAuthorityError } from "../errors";
 import type { OpenWorkRows, OpenWorkScope } from "../open-work";
+import { activeQuarantineSql } from "../quarantine-provenance";
 import type { WriteTx } from "../tx";
 import { JOURNAL_PROJECTIONS, JournalGroup, type JournalRows, staleJournalKeys } from "./journal";
 
@@ -772,7 +773,7 @@ export class WorkGroup {
 	}
 
 	#assertNotQuarantined(jobId: string): void {
-		if (this.#db.prepare("SELECT 1 FROM broker_quarantine WHERE kind = 'work' AND subject_id = ?").get(jobId))
+		if (this.#db.prepare(`SELECT 1 FROM broker_quarantine q WHERE ${activeQuarantineSql("work", "?")}`).get(jobId))
 			throw new BrokerAuthorityError("quarantined");
 	}
 
@@ -816,7 +817,7 @@ export class WorkGroup {
 		workAssert(Number.isSafeInteger(limit) && limit >= 1 && limit <= 1000);
 		const rows = this.#db
 			.prepare(
-				"SELECT op_ref, job_id FROM work_attempt_runtime WHERE settled_at IS NULL AND op_ref > ? AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'work' AND q.subject_id = work_attempt_runtime.job_id) ORDER BY op_ref LIMIT ?",
+				`SELECT op_ref, job_id FROM work_attempt_runtime WHERE settled_at IS NULL AND op_ref > ? AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE ${activeQuarantineSql("work", "work_attempt_runtime.job_id")}) ORDER BY op_ref LIMIT ?`,
 			)
 			.all(afterOpRef, limit) as Array<{ op_ref: string; job_id: string }>;
 
@@ -834,10 +835,10 @@ export class WorkGroup {
 		return attempts;
 	}
 
-	workAttemptOpenByLane(laneKey: string): WorkAttemptRuntime | undefined {
+	workAttemptOpenByLane(laneKey: string, includeQuarantined = false): WorkAttemptRuntime | undefined {
 		const row = this.#db
 			.prepare(
-				"SELECT op_ref FROM work_attempt_runtime WHERE lane_key = ? AND settled_at IS NULL AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'work' AND q.subject_id = work_attempt_runtime.job_id)",
+				`SELECT op_ref FROM work_attempt_runtime WHERE lane_key = ? AND settled_at IS NULL${includeQuarantined ? "" : ` AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE ${activeQuarantineSql("work", "work_attempt_runtime.job_id")})`}`,
 			)
 			.get(laneKey) as { op_ref: string } | null;
 
@@ -1230,7 +1231,7 @@ export class WorkGroup {
 
 	laneParentAvailable(name: string): boolean {
 		const jobId = laneJobDatabaseId(name);
-		if (this.#db.prepare("SELECT 1 FROM broker_quarantine WHERE kind = 'work' AND subject_id = ?").get(jobId))
+		if (this.#db.prepare(`SELECT 1 FROM broker_quarantine q WHERE ${activeQuarantineSql("work", "?")}`).get(jobId))
 			return false;
 		const json = this.laneJobJsonByLaneKey(`work-${name}`);
 		if (json === undefined) return false;
@@ -1547,6 +1548,26 @@ export class WorkGroup {
 		}>;
 	}
 
+	/**
+	 * Lanes a recovery pass may have to act on: an open attempt, an interrupted
+	 * completion re-steer, or a hold that never got an attempt. Settled lanes are
+	 * kept forever, so a pass must not load and validate every one of them.
+	 */
+	laneJobRecoveryKeys(): string[] {
+		return (
+			this.#db
+				.prepare(
+					`SELECT lane_key FROM lane_jobs WHERE json_valid(record_json)
+					 AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE ${activeQuarantineSql("work", "lane_jobs.job_id")})
+					 AND (json_extract(record_json, '$.completionCheck.pendingResteer') IS NOT NULL
+						OR (state = 'awaiting_operator' AND json_array_length(record_json, '$.attempts') = 0)
+						OR EXISTS (SELECT 1 FROM json_each(record_json, '$.attempts') attempt WHERE json_type(record_json, attempt.fullkey || '.endedAt') IS NULL))
+					 ORDER BY updated_at DESC, job_id DESC`,
+				)
+				.all() as Array<{ lane_key: string }>
+		).map((row) => row.lane_key);
+	}
+
 	laneJobRows(includeQuarantined = false): Array<{
 		job_id: string;
 		lane_key: string;
@@ -1557,7 +1578,7 @@ export class WorkGroup {
 	}> {
 		return this.#db
 			.prepare(
-				`SELECT job_id, lane_key, state, branch, worktree_path, updated_at FROM lane_jobs WHERE ${includeQuarantined ? "1=1" : "NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'work' AND q.subject_id = lane_jobs.job_id)"} ORDER BY updated_at DESC, job_id DESC`,
+				`SELECT job_id, lane_key, state, branch, worktree_path, updated_at FROM lane_jobs WHERE ${includeQuarantined ? "1=1" : `NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE ${activeQuarantineSql("work", "lane_jobs.job_id")})`} ORDER BY updated_at DESC, job_id DESC`,
 			)
 			.all() as Array<{
 			job_id: string;
@@ -1573,12 +1594,12 @@ export class WorkGroup {
 		const quarantine = (table: string, id: string): string => {
 			if (scope === "all") return "1 = 1";
 			const exists = scope === "quarantined" ? "EXISTS" : "NOT EXISTS";
-			return `${exists} (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'work' AND q.subject_id = ${table}.${id})`;
+			return `${exists} (SELECT 1 FROM broker_quarantine q WHERE ${activeQuarantineSql("work", `${table}.${id}`)})`;
 		};
 		const reportQuarantine =
 			scope === "all"
 				? "1 = 1"
-				: `${scope === "quarantined" ? "EXISTS" : "NOT EXISTS"} (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'work' AND q.subject_id = 'lanejob-' || lower(hex(lane_reports.child_name)))`;
+				: `${scope === "quarantined" ? "EXISTS" : "NOT EXISTS"} (SELECT 1 FROM broker_quarantine q WHERE ${activeQuarantineSql("work", "'lanejob-' || lower(hex(lane_reports.child_name))")})`;
 		const read = <T>(sql: string): T[] => {
 			try {
 				return this.#db.prepare(sql).all() as T[];
@@ -1589,13 +1610,13 @@ export class WorkGroup {
 		};
 		return {
 			laneJobs: read<OpenWorkRows["laneJobs"][number]>(
-				`SELECT job_id, lane_key, branch, worktree_path, state, record_json, (SELECT cutover_id FROM broker_quarantine q WHERE q.kind = 'work' AND q.subject_id = lane_jobs.job_id) AS cutover_id FROM lane_jobs WHERE ${quarantine("lane_jobs", "job_id")} ORDER BY job_id`,
+				`SELECT job_id, lane_key, branch, worktree_path, state, record_json, (SELECT q.cutover_id FROM broker_quarantine q WHERE ${activeQuarantineSql("work", "lane_jobs.job_id")}) AS cutover_id FROM lane_jobs WHERE ${quarantine("lane_jobs", "job_id")} ORDER BY job_id`,
 			),
 			attempts: read<OpenWorkRows["attempts"][number]>(
-				`SELECT op_ref, job_id, lane_key, session_id, version, settled_at, delivery_id, record_json, (SELECT cutover_id FROM broker_quarantine q WHERE q.kind = 'work' AND q.subject_id = work_attempt_runtime.job_id) AS cutover_id FROM work_attempt_runtime WHERE ${quarantine("work_attempt_runtime", "job_id")} ORDER BY op_ref`,
+				`SELECT op_ref, job_id, lane_key, session_id, version, settled_at, delivery_id, record_json, (SELECT q.cutover_id FROM broker_quarantine q WHERE ${activeQuarantineSql("work", "work_attempt_runtime.job_id")}) AS cutover_id FROM work_attempt_runtime WHERE ${quarantine("work_attempt_runtime", "job_id")} ORDER BY op_ref`,
 			),
 			laneReports: read<OpenWorkRows["laneReports"][number]>(
-				`SELECT report_id, parent_name, child_name, state, body, (SELECT q.cutover_id FROM broker_quarantine q WHERE q.kind = 'work' AND q.subject_id = 'lanejob-' || lower(hex(lane_reports.child_name)) LIMIT 1) AS cutover_id FROM lane_reports WHERE state IN ('pending','claimed') AND ${reportQuarantine} ORDER BY report_id`,
+				`SELECT report_id, parent_name, child_name, state, body, (SELECT q.cutover_id FROM broker_quarantine q WHERE ${activeQuarantineSql("work", "'lanejob-' || lower(hex(lane_reports.child_name))")} LIMIT 1) AS cutover_id FROM lane_reports WHERE state IN ('pending','claimed') AND ${reportQuarantine} ORDER BY report_id`,
 			),
 		};
 	}
@@ -1616,7 +1637,8 @@ export class WorkGroup {
 			.prepare(
 				`DELETE FROM lane_reports WHERE rowid IN (
 					SELECT r.rowid FROM lane_reports r
-					WHERE r.updated_at < ?
+					WHERE r.state IN ('consumed','fallback','undeliverable')
+					AND r.updated_at < ?
 					AND (
 						r.state IN ('consumed','fallback')
 						OR (
@@ -1792,11 +1814,12 @@ export class WorkGroup {
 	cancelableLaneReportIds(reportIds: readonly string[]): readonly string[] {
 		const ids = [...new Set(reportIds)];
 		if (ids.length === 0) return [];
-		const placeholders = ids.map(() => "?").join(", ");
 		return (
 			this.#db
-				.prepare(`SELECT report_id FROM lane_reports WHERE report_id IN (${placeholders}) AND state = 'pending'`)
-				.all(...ids) as Array<{ report_id: string }>
+				.prepare(
+					"SELECT report_id FROM lane_reports WHERE report_id IN (SELECT value FROM json_each(?)) AND state = 'pending'",
+				)
+				.all(JSON.stringify(ids)) as Array<{ report_id: string }>
 		).map((row) => row.report_id);
 	}
 

@@ -5,6 +5,7 @@ import { homeLayout } from "@gajae-gateway/home";
 import type { ChatMessagePayload, ChatProgressPayload, Frame } from "@gajae-gateway/protocol";
 import { readAuthCredentialData } from "../broker-agent/agent-db";
 import { resolveBrokerAgentDataSource } from "../broker-agent/allowlist";
+import { withMainThreadOperation } from "../main-thread-activity";
 
 /**
  * Outbound secret redaction: the last step before a chat-bound frame leaves the
@@ -32,8 +33,41 @@ const DEFAULT_RELOAD_MS = 30_000;
 const MAX_FILE_BYTES = 256 * 1024;
 const MAX_FILES = 256;
 const MAX_DEPTH = 4;
+/** Above this many dynamic values (e.g. 100k session tokens), index exact tokens rather than 10-form sliding windows. */
+const MAX_EXPANDED_DYNAMIC_VALUES = 512;
+const GWP1_TOKEN_RE = /gwp1\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{43}/g;
+const GWP1_REVERSED_RE = /[A-Za-z0-9_-]{43}\.[A-Za-z0-9_-]{8,}\.1pwg/g;
+const GWP1_HEX_RE = /677770312e(?:[0-9a-f]{2}){52,}/gi;
 /** Characters an agent can sprinkle into a value without changing it for a reader. */
-const IGNORED = /[\s\u200b-\u200d\u2060\ufeff'"`,+|\\]/u;
+function isIgnoredCode(code: number): boolean {
+	// Fast ASCII check: whitespace (\t,\n,\v,\f,\r,' '), quotes (' " `), punctuation (, + | \)
+	if (code <= 127) {
+		return (
+			code === 32 ||
+			(code >= 9 && code <= 13) ||
+			code === 39 ||
+			code === 34 ||
+			code === 96 ||
+			code === 44 ||
+			code === 43 ||
+			code === 124 ||
+			code === 92
+		);
+	}
+	// Unicode whitespace & zero-width joiners/BOM
+	return (
+		code === 0x00a0 ||
+		code === 0x1680 ||
+		(code >= 0x2000 && code <= 0x200d) ||
+		code === 0x2028 ||
+		code === 0x2029 ||
+		code === 0x202f ||
+		code === 0x205f ||
+		code === 0x2060 ||
+		code === 0x3000 ||
+		code === 0xfeff
+	);
+}
 /** Env names whose values are credentials (OG_API_KEY, SLACK_BOT_TOKEN, AWS_SECRET_ACCESS_KEY ...). */
 const SECRET_ENV_NAME =
 	/(?:^|_)(?:API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE_KEY|ACCESS_KEY|CREDENTIALS?|AUTH|COOKIE|SESSION)(?:$|_)/i;
@@ -72,6 +106,16 @@ const PATTERNS: readonly Pattern[] = [
 	{ kind: "bearer_token", regex: /\bbearer\s+([A-Za-z0-9._~+/=-]{20,})/gi, group: 1 },
 ];
 
+const CROSS_FIELD_PATTERNS: readonly Pattern[] = PATTERNS.filter(
+	(pattern) => pattern.kind !== "private_key" && pattern.kind !== "bearer_token",
+).map((pattern) => ({
+	...pattern,
+	regex: new RegExp(
+		pattern.regex.source.replace(/^\\b/, "").replace(/\\b$/, ""),
+		pattern.regex.flags.includes("g") ? pattern.regex.flags : `${pattern.regex.flags}g`,
+	),
+}));
+
 export interface SecretSources {
 	/** Files or directories whose contents are secrets (Kubernetes secret mounts work as-is). */
 	readonly files: readonly string[];
@@ -84,6 +128,8 @@ export interface SecretSources {
 	readonly operatorDatabase?: string;
 	/** Re-evaluated on every refresh so lifecycle removals drop stale values. */
 	readonly dynamicValues?: () => Iterable<string>;
+	/** O(1) verifier for high-cardinality live session tokens (scales to 100k+ sessions without window explosion). */
+	readonly sessionPrincipalVerifier?: (candidate: string) => boolean;
 }
 
 /**
@@ -156,10 +202,15 @@ export class SecretGuard {
 	readonly #now: () => number;
 	readonly #log: (line: string) => void;
 	#windows = new Set<string>();
+	#windowPrefixes = new Set<number>();
 	#shortValues = new Set<string>();
+	#shortByLength = new Map<number, Set<string>>();
+	#shortLengths: number[] = [];
+	#exactLargeTokens = new Set<string>();
 	#windowTrie: WindowTrieNode[] | undefined;
 	#known = 0;
 	#loadedAt = Number.NEGATIVE_INFINITY;
+	#lastSourceSignature: string | undefined;
 
 	constructor(
 		sources: SecretSources,
@@ -185,13 +236,23 @@ export class SecretGuard {
 	/** Force the next redaction to re-read sources, e.g. after a session credential is issued or rotated. */
 	refreshSecrets(): void {
 		this.#loadedAt = Number.NEGATIVE_INFINITY;
+		this.#lastSourceSignature = undefined;
 	}
 
 	redact(text: string): Redaction {
 		if (!text) return { text, counts: {} };
 		this.#refresh();
-		const spans = [...this.#patternSpans(text), ...this.#exactSpans(text)];
-		if (spans.length === 0) return { text, counts: {} };
+		const patternSpans = this.#patternSpans(text);
+		const exactSpans = this.#exactSpans(text);
+		const principalSpans = this.#sessionPrincipalSpans(text);
+		const total = patternSpans.length + exactSpans.length + principalSpans.length;
+		if (total === 0) return { text, counts: {} };
+		const spans =
+			patternSpans.length === total
+				? patternSpans
+				: exactSpans.length === total
+					? exactSpans
+					: [...patternSpans, ...exactSpans, ...principalSpans];
 		spans.sort((a, b) => a.start - b.start || b.end - a.end);
 		const merged: Span[] = [];
 		for (const span of spans) {
@@ -373,12 +434,18 @@ export class SecretGuard {
 			}
 			counts[formatKind] = (counts[formatKind] ?? 0) + 1;
 		}
+		if (this.#hasSessionPrincipalCheck() && this.#crossFieldSessionPrincipal(working)) {
+			for (let index = 0; index < working.length; index++) {
+				if ((working[index] ?? "").trim()) working[index] = "[REDACTED:known_secret]";
+			}
+			counts.known_secret = (counts.known_secret ?? 0) + 1;
+		}
 		return Object.keys(counts).length > 0 ? { fields: working, counts } : { fields, counts: {} };
 	}
 
 	/** Full-value matching for configured secrets below the 16-character window. */
 	#redactShortInText(text: string, counts: Record<string, number>): { text: string; counts: Record<string, number> } {
-		if (!this.#shortValues.size || !text) return { text, counts };
+		if (!this.#shortByLength.size || !text) return { text, counts };
 		const spans = this.#shortSpans(text);
 		if (spans.length === 0) return { text, counts };
 		let out = "";
@@ -394,34 +461,23 @@ export class SecretGuard {
 	}
 
 	#shortSpans(text: string): Span[] {
-		const chars: string[] = [];
-		const positions: number[] = [];
-		let index = 0;
-		for (const char of text) {
-			if (!IGNORED.test(char)) {
-				chars.push(char);
-				positions.push(index);
-			}
-			index += char.length;
-		}
-		if (!chars.length) return [];
+		if (this.#shortLengths.length === 0) return [];
+		const { normalized, positions, lengths, offsets, count } = normalizeWithPositions(text);
+		if (count === 0) return [];
 		// Marker-shaped text in transcript fields is untrusted: never exempt it from
 		// matching. Internal markers are generated only after matching below.
-		const needles = [...this.#shortValues].map((value) => Array.from(value));
 		const spans: Span[] = [];
-		for (let i = 0; i < chars.length; i++) {
-			for (const needle of needles) {
-				if (needle.length === 0 || i + needle.length > chars.length) continue;
-				let matched = true;
-				for (let k = 0; k < needle.length; k++)
-					if (chars[i + k] !== needle[k]) {
-						matched = false;
-						break;
-					}
-				if (!matched) continue;
-				const last = i + needle.length - 1;
-				const start = positions[i] as number;
-				const end = (positions[last] as number) + (chars[last] as string).length;
+		for (let i = 0; i < count; i++) {
+			const startOffset = offsets[i]!;
+			for (let li = 0; li < this.#shortLengths.length; li++) {
+				const len = this.#shortLengths[li]!;
+				if (i + len > count) break;
+				const endOffset = i + len < count ? offsets[i + len]! : normalized.length;
+				const candidate = normalized.slice(startOffset, endOffset);
+				if (!this.#shortByLength.get(len)!.has(candidate)) continue;
+				const last = i + len - 1;
+				const start = positions[i]!;
+				const end = positions[last]! + lengths[last]!;
 				const previous = spans.at(-1);
 				if (previous && start <= previous.end) previous.end = Math.max(previous.end, end);
 				else spans.push({ start, end, kind: "known_secret" });
@@ -548,11 +604,9 @@ export class SecretGuard {
 		for (const compact of compactions) {
 			const joined = fields.map((value) => compact(value)).join("");
 			if (!joined) continue;
-			for (const pattern of PATTERNS) {
-				if (pattern.kind === "private_key" || pattern.kind === "bearer_token") continue;
-				const source = pattern.regex.source.replace(/^\\b/, "").replace(/\\b$/, "");
-				const flags = pattern.regex.flags.includes("g") ? pattern.regex.flags : `${pattern.regex.flags}g`;
-				for (const match of joined.matchAll(new RegExp(source, flags))) {
+			for (const pattern of CROSS_FIELD_PATTERNS) {
+				pattern.regex.lastIndex = 0;
+				for (const match of joined.matchAll(pattern.regex)) {
 					const value = pattern.group === undefined ? match[0] : match[pattern.group];
 					if (value === undefined || (pattern.accept && !pattern.accept(value))) continue;
 					return pattern.kind;
@@ -560,6 +614,85 @@ export class SecretGuard {
 			}
 		}
 		return undefined;
+	}
+
+	#hasSessionPrincipalCheck(): boolean {
+		return this.#sources.sessionPrincipalVerifier !== undefined || this.#exactLargeTokens.size > 0;
+	}
+
+	#verifyLiveSessionToken(candidate: string): boolean {
+		if (this.#exactLargeTokens.has(candidate)) return true;
+		if (!this.#sources.sessionPrincipalVerifier) return false;
+		try {
+			return this.#sources.sessionPrincipalVerifier(candidate);
+		} catch {
+			return false;
+		}
+	}
+
+	#crossFieldSessionPrincipal(fields: readonly string[]): boolean {
+		const joined = fields.map((value) => normalize(value)).join("");
+		if (!joined) return false;
+		if (joined.includes("gwp1.")) {
+			for (const match of joined.matchAll(GWP1_TOKEN_RE)) {
+				if (this.#verifyLiveSessionToken(match[0])) return true;
+			}
+		}
+		if (joined.includes(".1pwg")) {
+			for (const match of joined.matchAll(GWP1_REVERSED_RE)) {
+				if (this.#verifyLiveSessionToken(Array.from(match[0]).reverse().join(""))) return true;
+			}
+		}
+		return false;
+	}
+
+	#sessionPrincipalSpans(text: string): Span[] {
+		if (!this.#hasSessionPrincipalCheck()) return [];
+		// Ultra-fast skip when text has no hint of gwp1 plain, reversed, hex, or base64 forms.
+		const hasPlain = text.includes("gwp1") || (text.includes("g") && text.includes("1"));
+		if (!hasPlain && !text.includes("6777") && !text.includes("Z3dw") && !text.includes("3dwM")) return [];
+		const { normalized, positions, lengths, offsets, count } = normalizeWithPositions(text);
+		if (count < 50) return [];
+		const spans: Span[] = [];
+		const pushNormalizedRange = (normStart: number, normEnd: number) => {
+			// Map UTF-16 offset in `normalized` back to original `text` bounds via binary search on `offsets`.
+			const startIdx = findOffsetIndex(offsets, count, normStart);
+			const endIdx = findOffsetIndex(offsets, count, Math.max(normStart, normEnd - 1));
+			if (startIdx < 0 || endIdx < 0) return;
+			const start = positions[startIdx]!;
+			const end = positions[endIdx]! + lengths[endIdx]!;
+			spans.push({ start, end, kind: "known_secret" });
+		};
+		if (normalized.includes("gwp1.")) {
+			for (const match of normalized.matchAll(GWP1_TOKEN_RE)) {
+				if (this.#verifyLiveSessionToken(match[0])) {
+					const at = match.index ?? 0;
+					pushNormalizedRange(at, at + match[0].length);
+				}
+			}
+		}
+		if (normalized.includes(".1pwg")) {
+			for (const match of normalized.matchAll(GWP1_REVERSED_RE)) {
+				const candidate = Array.from(match[0]).reverse().join("");
+				if (this.#verifyLiveSessionToken(candidate)) {
+					const at = match.index ?? 0;
+					pushNormalizedRange(at, at + match[0].length);
+				}
+			}
+		}
+		if (normalized.toLowerCase().includes("677770312e")) {
+			for (const match of normalized.matchAll(GWP1_HEX_RE)) {
+				const decoded = Buffer.from(match[0], "hex").toString("utf8");
+				for (const tokenMatch of decoded.matchAll(GWP1_TOKEN_RE)) {
+					if (this.#verifyLiveSessionToken(tokenMatch[0])) {
+						const at = match.index ?? 0;
+						pushNormalizedRange(at, at + match[0].length);
+						break;
+					}
+				}
+			}
+		}
+		return spans;
 	}
 
 	#ensureWindowTrie(): WindowTrieNode[] {
@@ -635,32 +768,24 @@ export class SecretGuard {
 	}
 
 	#exactSpans(text: string): Span[] {
-		if (this.#windows.size === 0) return [];
-		const chars: string[] = [];
-		const positions: number[] = [];
-		let index = 0;
-		for (const char of text) {
-			if (!IGNORED.test(char)) {
-				chars.push(char);
-				positions.push(index);
-			}
-			index += char.length;
-		}
-		const normalized = chars.join("");
-		// Code-point positions: `chars` holds whole code points, so map through it.
-		const offsets: number[] = [];
-		let offset = 0;
-		for (const char of chars) {
-			offsets.push(offset);
-			offset += char.length;
-		}
+		if (this.#windows.size === 0 || text.length < WINDOW) return [];
+		const { normalized, positions, lengths, offsets, count } = normalizeWithPositions(text);
+		if (count < WINDOW) return [];
 		const spans: Span[] = [];
-		for (let i = 0; i + WINDOW <= chars.length; i++) {
-			const window = normalized.slice(offsets[i], (offsets[i + WINDOW] ?? normalized.length) as number);
-			if (!this.#windows.has(window)) continue;
+		const prefixes = this.#windowPrefixes;
+		const windows = this.#windows;
+		const limit = count - WINDOW;
+		for (let i = 0; i <= limit; i++) {
+			const off0 = offsets[i]!;
+			const off1 = offsets[i + 1]!;
+			const prefix = (normalized.charCodeAt(off0) << 16) | normalized.charCodeAt(off1);
+			if (!prefixes.has(prefix)) continue;
+			const endOff = i + WINDOW < count ? offsets[i + WINDOW]! : normalized.length;
+			const window = normalized.slice(off0, endOff);
+			if (!windows.has(window)) continue;
 			const last = i + WINDOW - 1;
-			const start = positions[i] as number;
-			const end = (positions[last] as number) + (chars[last] as string).length;
+			const start = positions[i]!;
+			const end = positions[last]! + lengths[last]!;
 			const previous = spans.at(-1);
 			if (previous && start <= previous.end) previous.end = Math.max(previous.end, end);
 			else spans.push({ start, end, kind: "known_secret" });
@@ -672,35 +797,77 @@ export class SecretGuard {
 		const now = this.#now();
 		if (now - this.#loadedAt < this.#reloadMs) return;
 		this.#loadedAt = now;
-		const values = collectSecretValues(this.#sources);
+		// When there are no dynamic values and the static files/DBs/env haven't changed on disk,
+		// skip re-reading files, opening SQLite, and rebuilding the window sets.
+		if (!this.#sources.dynamicValues) {
+			const signature = staticSourceSignature(this.#sources);
+			if (signature === this.#lastSourceSignature) return;
+			this.#lastSourceSignature = signature;
+		} else {
+			this.#lastSourceSignature = undefined;
+		}
+		const { staticValues, dynamicValues } = collectSplitSecretValues(this.#sources);
 		const windows = new Set<string>();
+		const windowPrefixes = new Set<number>();
 		const shortValues = new Set<string>();
-		for (const value of values) {
+		const shortByLength = new Map<number, Set<string>>();
+		const exactLargeTokens = new Set<string>();
+		const addShort = (normalizedForm: string) => {
+			if (normalizedForm.length === 0) return;
+			shortValues.add(normalizedForm);
+			const cpLen = codePointLength(normalizedForm);
+			let bucket = shortByLength.get(cpLen);
+			if (!bucket) {
+				bucket = new Set<string>();
+				shortByLength.set(cpLen, bucket);
+			}
+			bucket.add(normalizedForm);
+		};
+		const indexFullSecret = (value: string) => {
 			const normalized = normalize(value);
 			if (normalized.length < WINDOW) {
-				for (const form of shortSecretForms(value)) {
-					const normalizedForm = normalize(form);
-					if (normalizedForm.length > 0) shortValues.add(normalizedForm);
-				}
-				continue;
+				for (const form of shortSecretForms(value)) addShort(normalize(form));
+				return;
 			}
 			for (const form of secretForms(value)) {
-				addWindows(windows, form);
+				addWindows(windows, windowPrefixes, form);
 				// A 15-character prefix or suffix of a longer secret is one character
 				// shy of a window and would otherwise survive progress redaction.
 				const chars = Array.from(normalize(form));
 				if (chars.length >= WINDOW - 1) {
-					shortValues.add(chars.slice(0, WINDOW - 1).join(""));
-					shortValues.add(chars.slice(-(WINDOW - 1)).join(""));
+					addShort(chars.slice(0, WINDOW - 1).join(""));
+					addShort(chars.slice(-(WINDOW - 1)).join(""));
+				}
+			}
+		};
+		for (const value of staticValues) indexFullSecret(value);
+		let uniqueDynamic = 0;
+		if (dynamicValues.size <= MAX_EXPANDED_DYNAMIC_VALUES) {
+			for (const value of dynamicValues) {
+				if (!staticValues.has(value)) {
+					uniqueDynamic++;
+					indexFullSecret(value);
+				}
+			}
+		} else {
+			for (const value of dynamicValues) {
+				if (!staticValues.has(value)) {
+					uniqueDynamic++;
+					exactLargeTokens.add(normalize(value));
 				}
 			}
 		}
-		const changed = values.size !== this.#known;
+		const totalKnown = staticValues.size + uniqueDynamic;
+		const changed = totalKnown !== this.#known;
 		this.#windows = windows;
+		this.#windowPrefixes = windowPrefixes;
 		this.#shortValues = shortValues;
+		this.#shortByLength = shortByLength;
+		this.#shortLengths = [...shortByLength.keys()].sort((a, b) => a - b);
+		this.#exactLargeTokens = exactLargeTokens;
 		this.#windowTrie = undefined;
-		this.#known = values.size;
-		if (changed) this.#log(`secret_guard_loaded known=${values.size}`);
+		this.#known = totalKnown;
+		if (changed) this.#log(`secret_guard_loaded known=${totalKnown}`);
 	}
 }
 
@@ -714,13 +881,117 @@ export function redactionLine(event: string, counts: Readonly<Record<string, num
 
 function normalize(value: string): string {
 	let out = "";
-	for (const char of value) if (!IGNORED.test(char)) out += char;
+	for (let i = 0; i < value.length; ) {
+		const code = value.charCodeAt(i);
+		if (code >= 0xd800 && code <= 0xdbff && i + 1 < value.length) {
+			out += value.slice(i, i + 2);
+			i += 2;
+			continue;
+		}
+		if (!isIgnoredCode(code)) out += value[i]!;
+		i++;
+	}
 	return out;
 }
 
-function addWindows(windows: Set<string>, form: string): void {
+function codePointLength(value: string): number {
+	let count = 0;
+	for (let i = 0; i < value.length; i++) {
+		const code = value.charCodeAt(i);
+		if (code >= 0xd800 && code <= 0xdbff && i + 1 < value.length) i++;
+		count++;
+	}
+	return count;
+}
+
+function normalizeWithPositions(text: string): {
+	normalized: string;
+	positions: Int32Array;
+	lengths: Uint8Array;
+	offsets: Int32Array;
+	count: number;
+} {
+	const textLen = text.length;
+	const positions = new Int32Array(textLen);
+	const lengths = new Uint8Array(textLen);
+	const offsets = new Int32Array(textLen);
+	let normalized = "";
+	let count = 0;
+	let normOffset = 0;
+	for (let i = 0; i < textLen; ) {
+		const code = text.charCodeAt(i);
+		if (code >= 0xd800 && code <= 0xdbff && i + 1 < textLen) {
+			positions[count] = i;
+			lengths[count] = 2;
+			offsets[count] = normOffset;
+			normalized += text.slice(i, i + 2);
+			normOffset += 2;
+			count++;
+			i += 2;
+			continue;
+		}
+		if (!isIgnoredCode(code)) {
+			positions[count] = i;
+			lengths[count] = 1;
+			offsets[count] = normOffset;
+			normalized += text[i]!;
+			normOffset += 1;
+			count++;
+		}
+		i++;
+	}
+	return { normalized, positions, lengths, offsets, count };
+}
+
+function findOffsetIndex(offsets: Int32Array, count: number, target: number): number {
+	let lo = 0;
+	let hi = count - 1;
+	while (lo <= hi) {
+		const mid = (lo + hi) >>> 1;
+		const val = offsets[mid]!;
+		if (val === target) return mid;
+		if (val < target) lo = mid + 1;
+		else hi = mid - 1;
+	}
+	return Math.max(0, hi);
+}
+
+function addWindows(windows: Set<string>, prefixes: Set<number>, form: string): void {
 	const chars = Array.from(normalize(form));
-	for (let i = 0; i + WINDOW <= chars.length; i++) windows.add(chars.slice(i, i + WINDOW).join(""));
+	for (let i = 0; i + WINDOW <= chars.length; i++) {
+		const win = chars.slice(i, i + WINDOW).join("");
+		windows.add(win);
+		const c0 = win.charCodeAt(0);
+		const c1 = win.charCodeAt(chars[i]!.length);
+		prefixes.add((c0 << 16) | c1);
+	}
+}
+
+function statToken(path: string): string {
+	try {
+		const st = statSync(path);
+		return `${st.mtimeMs}:${st.size}`;
+	} catch {
+		return "missing";
+	}
+}
+
+function staticSourceSignature(sources: SecretSources): string {
+	const parts: string[] = [];
+	const explicit = new Set(sources.envNames);
+	for (const [name, value] of Object.entries(sources.env)) {
+		if (explicit.has(name) || (SECRET_ENV_NAME.test(name) && !POINTER_ENV_NAME.test(name))) {
+			if (typeof value === "string") parts.push(`e:${name}=${Bun.hash(value)}`);
+		}
+	}
+	const files: string[] = [];
+	for (const path of sources.files) listFiles(path, 0, files);
+	for (const file of files) parts.push(`f:${file}:${statToken(file)}`);
+	for (const db of new Set([sources.gjcDatabase, sources.operatorDatabase])) {
+		if (!db) continue;
+		parts.push(`d:${db}:${statToken(db)}:${statToken(`${db}-wal`)}`);
+	}
+	return parts.join("|");
 }
 
 /** Exact full-value forms for short secrets and boundary fragments for longer secrets. */
@@ -758,41 +1029,55 @@ export function secretForms(value: string): string[] {
 	return forms;
 }
 
+function collectSplitSecretValues(sources: SecretSources): {
+	staticValues: Set<string>;
+	dynamicValues: Set<string>;
+} {
+	return withMainThreadOperation("secret_guard.collect_values", () => {
+		const staticValues = new Set<string>();
+		const dynamicValues = new Set<string>();
+		const addTo = (target: Set<string>) => (value: unknown) => {
+			if (typeof value !== "string") return;
+			const trimmed = value.trim();
+			if (normalize(trimmed).length > 0) target.add(trimmed);
+		};
+		const addStatic = addTo(staticValues);
+		const explicit = new Set(sources.envNames);
+		for (const [name, value] of Object.entries(sources.env))
+			if (explicit.has(name) || (SECRET_ENV_NAME.test(name) && !POINTER_ENV_NAME.test(name))) addStatic(value);
+		const files: string[] = [];
+		for (const path of sources.files) listFiles(path, 0, files);
+		for (const file of files) {
+			try {
+				addContent(readFileSync(file, "utf8"), addStatic);
+			} catch {
+				// Unreadable or vanished between listing and reading: next reload retries.
+			}
+		}
+		for (const database of new Set([sources.gjcDatabase, sources.operatorDatabase])) {
+			if (!database) continue;
+			try {
+				for (const data of readAuthCredentialData(database)) addContent(data, addStatic);
+			} catch {
+				// No agent.db yet, or no auth table: nothing to index.
+			}
+		}
+		if (sources.dynamicValues) {
+			const addDynamic = addTo(dynamicValues);
+			try {
+				for (const value of sources.dynamicValues()) addDynamic(value);
+			} catch {
+				// A closed or unavailable backing store must not break outbound redaction.
+			}
+		}
+		return { staticValues, dynamicValues };
+	});
+}
+
 export function collectSecretValues(sources: SecretSources): Set<string> {
-	const values = new Set<string>();
-	const add = (value: unknown) => {
-		if (typeof value !== "string") return;
-		const trimmed = value.trim();
-		if (normalize(trimmed).length > 0) values.add(trimmed);
-	};
-	const explicit = new Set(sources.envNames);
-	for (const [name, value] of Object.entries(sources.env))
-		if (explicit.has(name) || (SECRET_ENV_NAME.test(name) && !POINTER_ENV_NAME.test(name))) add(value);
-	const files: string[] = [];
-	for (const path of sources.files) listFiles(path, 0, files);
-	for (const file of files) {
-		try {
-			addContent(readFileSync(file, "utf8"), add);
-		} catch {
-			// Unreadable or vanished between listing and reading: next reload retries.
-		}
-	}
-	for (const database of new Set([sources.gjcDatabase, sources.operatorDatabase])) {
-		if (!database) continue;
-		try {
-			for (const data of readAuthCredentialData(database)) addContent(data, add);
-		} catch {
-			// No agent.db yet, or no auth table: nothing to index.
-		}
-	}
-	if (sources.dynamicValues) {
-		try {
-			for (const value of sources.dynamicValues()) add(value);
-		} catch {
-			// A closed or unavailable backing store must not break outbound redaction.
-		}
-	}
-	return values;
+	const { staticValues, dynamicValues } = collectSplitSecretValues(sources);
+	for (const value of dynamicValues) staticValues.add(value);
+	return staticValues;
 }
 
 function listFiles(path: string, depth: number, out: string[]): void {

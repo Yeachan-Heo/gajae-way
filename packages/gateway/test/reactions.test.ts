@@ -977,7 +977,9 @@ test("reply-token custom emoji are skipped in Discord DMs while the text is deli
 
 test("upgrade retires pending legacy bot reaction rows before the next unread prompt", async () => {
 	const legacyBody = "[reaction] reacted 👍 to message m-ours";
-	const h = await gateway("unused", undefined, ORIGIN, async (dbPath) => {
+	// Korean reply matches the Korean conversation, so the language guard does not
+	// requeue the turn and a single client turn reaches the responder.
+	const h = await gateway("확인했습니다", undefined, ORIGIN, async (dbPath) => {
 		// Build an admitted-base schema-46 database with a recent unconsumed reaction
 		// whose pre-change row has no actor bot classification.
 		const base = await Store.open(dbPath);

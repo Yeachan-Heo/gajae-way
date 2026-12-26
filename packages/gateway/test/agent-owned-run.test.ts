@@ -36,7 +36,7 @@ async function until(predicate: () => boolean) {
 }
 async function fixture(
 	jobs = 0,
-	noticeReply = "비교표",
+	noticeReply = "comparison",
 	maxTailProcesses = 128,
 	seed = "seed",
 	awaitedYield?: (
@@ -325,7 +325,7 @@ test("restart recovers a jobs-done but still-working autonomous wake", async () 
 });
 
 test("one real tail slot permits a same-origin successor during an active autonomous run", async () => {
-	const f = await fixture(0, "비교표", 1);
+	const f = await fixture(0, "comparison", 1);
 	f.host.startAgentRun(f.sessionId);
 	await Bun.sleep(10);
 	f.chat("successor-at-tail-capacity");
@@ -338,7 +338,7 @@ test("one real tail slot permits a same-origin successor during an active autono
 });
 
 test("a complete autonomous run received during delayed successor preparation produces exactly one notice", async () => {
-	const f = await fixture(0, "비교표", 1);
+	const f = await fixture(0, "comparison", 1);
 	let entered = () => {};
 	let release = () => {};
 	const started = new Promise<void>((resolve) => {
@@ -366,7 +366,7 @@ test("a complete autonomous run received during delayed successor preparation pr
 });
 
 test("late predecessor content queued during successor preparation cannot deliver or terminate the successor", async () => {
-	const f = await fixture(0, "비교표", 1);
+	const f = await fixture(0, "comparison", 1);
 	let entered = () => {};
 	let release = () => {};
 	const started = new Promise<void>((resolve) => {
@@ -392,7 +392,7 @@ test("late predecessor content queued during successor preparation cannot delive
 });
 
 test("predecessor frames after beginTurn but before the successor receipt are never adopted", async () => {
-	const f = await fixture(0, "비교표", 1);
+	const f = await fixture(0, "comparison", 1);
 	let entered = () => {};
 	let release = () => {};
 	const started = new Promise<void>((resolve) => {
@@ -419,7 +419,7 @@ test("predecessor frames after beginTurn but before the successor receipt are ne
 });
 
 test("a cross-origin tail waiter already blocked before settlement dispatches when the owner becomes an observer", async () => {
-	const f = await fixture(0, "비교표", 1);
+	const f = await fixture(0, "comparison", 1);
 	let entered = () => {};
 	let release = () => {};
 	const started = new Promise<void>((resolve) => {
@@ -463,7 +463,7 @@ for (const [tool, restart] of [
 	test(`an internal report turn that yields to an awaited ${tool} posts no resend advice and its continuation is reported once (restart=${restart}) (#993)`, async () => {
 		let yields = 0;
 		let onYield = () => {};
-		const f = await fixture(0, "최종 보고", 128, "seed", (prompt) => {
+		const f = await fixture(0, "final report", 128, "seed", (prompt) => {
 			if (!prompt.includes("[Gateway notice]") || yields > 0) return undefined;
 			yields++;
 			onYield();
@@ -500,7 +500,7 @@ test("a continuation that starts and ends before the yielded turn settles is sti
 	// The first turn has no prearmed observer. Its awaited monitor fires at once,
 	// so the runtime resumes the parent in the same burst, right behind the
 	// yielded operation's own agent_end.
-	const f = await fixture(0, "최종 보고", 128, "seed", (prompt, sessionId, host) => {
+	const f = await fixture(0, "final report", 128, "seed", (prompt, sessionId, host) => {
 		if (prompt.includes("[Gateway notice]") || yields > 0) return undefined;
 		yields++;
 		queueMicrotask(() => {
@@ -525,7 +525,7 @@ test("a continuation that starts and ends before the yielded turn settles is sti
 test("a continuation that finishes while the gateway is down is reported after restart (#993)", async () => {
 	let yields = 0;
 	let onYield = () => {};
-	const f = await fixture(0, "최종 보고", 128, "seed", (prompt) => {
+	const f = await fixture(0, "final report", 128, "seed", (prompt) => {
 		if (!prompt.includes("[Gateway notice]") || yields > 0) return undefined;
 		yields++;
 		onYield();
@@ -553,7 +553,7 @@ test("a continuation whose lifecycle a relay gap swallowed is still reported onc
 	let onYield = () => {};
 	const f = await fixture(
 		0,
-		"최종 보고",
+		"final report",
 		128,
 		"seed",
 		(prompt) => {
@@ -586,7 +586,7 @@ test("an owed continuation is not reported while the host's activity is unknown,
 	let onYield = () => {};
 	const f = await fixture(
 		0,
-		"최종 보고",
+		"final report",
 		128,
 		"seed",
 		(prompt) => {

@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { frontmatterList } from "./autolink";
 import { axisEntries, safePointer } from "./doctrine";
@@ -9,6 +9,75 @@ export interface MemoryHit {
 	score: number;
 	excerpt: string;
 }
+
+interface IndexedDocument {
+	readonly mtimeMs: number;
+	readonly size: number;
+	readonly text: string;
+	readonly lower: string;
+	readonly tags: readonly string[];
+	readonly tokenCount: number;
+	readonly termCounts: ReadonlyMap<string, number>;
+}
+
+const DOC_CACHE_LIMIT = 20_000;
+const READ_CONCURRENCY = 32;
+const docCache = new Map<string, IndexedDocument>();
+
+function rememberDoc(absPath: string, doc: IndexedDocument): void {
+	docCache.delete(absPath);
+	docCache.set(absPath, doc);
+	if (docCache.size > DOC_CACHE_LIMIT) {
+		const oldest = docCache.keys().next().value;
+		if (oldest !== undefined) docCache.delete(oldest);
+	}
+}
+
+async function loadIndexedDocument(absPath: string): Promise<IndexedDocument | undefined> {
+	try {
+		const info = await stat(absPath);
+		const cached = docCache.get(absPath);
+		if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
+			rememberDoc(absPath, cached);
+			return cached;
+		}
+		const text = await readFile(absPath, "utf8");
+		const tags = documentTags(text);
+		const base = words(text);
+		for (const tag of tags) for (let boost = 0; boost < 2; boost++) base.push(...words(tag));
+		const termCounts = new Map<string, number>();
+		for (const term of base) termCounts.set(term, (termCounts.get(term) ?? 0) + 1);
+		const indexed: IndexedDocument = {
+			mtimeMs: info.mtimeMs,
+			size: info.size,
+			text,
+			lower: text.toLowerCase(),
+			tags,
+			tokenCount: base.length,
+			termCounts,
+		};
+		rememberDoc(absPath, indexed);
+		return indexed;
+	} catch {
+		docCache.delete(absPath);
+		return undefined;
+	}
+}
+
+async function mapBounded<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+	const results = new Array<R>(items.length);
+	let cursor = 0;
+	const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+		for (;;) {
+			const idx = cursor++;
+			if (idx >= items.length) break;
+			results[idx] = await fn(items[idx]!);
+		}
+	});
+	await Promise.all(workers);
+	return results;
+}
+
 // CJK text is unsegmented/agglutinative: a whole-word tokenizer makes the
 // inflected form ("정본화를") a different term from its stem ("정본화"), so
 // Korean queries silently missed. CJK words therefore index their character
@@ -73,69 +142,56 @@ export async function searchMemory(
 	// that as `map_dangling`, which means the corpus is stale rather than corrupt.
 	// Recall must therefore degrade to the files it can actually read instead of
 	// failing the whole query on one missing document.
-	const documents = (
-		await Promise.all(
-			files.map(async (path) => {
-				try {
-					return { path, text: await readFile(join(root, path), "utf8") };
-				} catch {
-					return undefined;
-				}
-			}),
-		)
-	).filter((document): document is { path: string; text: string } => document !== undefined);
-	// Obsidian-style tags (frontmatter `tags:` and inline `#tag`) are declared
-	// topic labels, not incidental prose: their tokens are weighted 3x so a
-	// query naming a tag ranks tagged notes above ones that merely mention it.
-	const tags = documents.map((document) => documentTags(document.text));
-	const tokens = documents.map((document, index) => {
-		const base = words(document.text);
-		for (const tag of tags[index] as string[]) for (let boost = 0; boost < 2; boost++) base.push(...words(tag));
-		return base;
+	const loaded = await mapBounded(files, READ_CONCURRENCY, async (path) => {
+		const doc = await loadIndexedDocument(join(root, path));
+		return doc ? { path, doc } : undefined;
 	});
-	const averageLength = tokens.reduce((sum, document) => sum + document.length, 0) / (tokens.length || 1);
+	const documents = loaded.filter((entry): entry is { path: string; doc: IndexedDocument } => entry !== undefined);
+	if (documents.length === 0) return [];
+	let totalTokens = 0;
+	for (const { doc } of documents) totalTokens += doc.tokenCount;
+	const averageLength = totalTokens / (documents.length || 1);
+	// Only compute document frequency for the unique query terms (O(Q * D) instead of O(all_vocab)).
+	const uniqueTerms = [...new Set(terms)];
 	const documentFrequency = new Map<string, number>();
-	for (const document of tokens)
-		for (const term of new Set(document)) documentFrequency.set(term, (documentFrequency.get(term) ?? 0) + 1);
-	const scored = documents
-		.map((document, index) => {
-			const counts = new Map<string, number>();
-			for (const term of tokens[index]) counts.set(term, (counts.get(term) ?? 0) + 1);
-			const score = terms.reduce((total, term) => {
-				const frequency = counts.get(term) ?? 0;
-				if (!frequency) return total;
-				const idf = Math.log(
-					1 +
-						(documents.length - (documentFrequency.get(term) ?? 0) + 0.5) / ((documentFrequency.get(term) ?? 0) + 0.5),
-				);
-				return (
-					total +
-					idf * ((frequency * 2.2) / (frequency + 1.2 * (1 - 0.75 + (0.75 * tokens[index].length) / averageLength)))
-				);
-			}, 0);
-			const lower = document.text.toLowerCase();
-			const match =
-				terms
-					.map((term) => lower.indexOf(term))
-					.filter((at) => at >= 0)
-					.sort((a, b) => a - b)[0] ?? 0;
-			return {
-				path: document.path,
-				score,
-				excerpt: document.text.slice(Math.max(0, match - 50), Math.max(0, match - 50) + 200).replace(/\s+/g, " "),
-			};
-		})
-		.filter((hit) => hit.score > 0)
-		// Equal-scoring documents are ordered by the axis's declared retrieval
-		// priority, so operating doctrine outranks raw capture on a tie instead of
-		// whichever path happens to sort first.
-		.sort(
-			(a, b) =>
-				b.score - a.score ||
-				priority(b.path) - priority(a.path) ||
-				(mappedSet.has(b.path) ? 1 : 0) - (mappedSet.has(a.path) ? 1 : 0) ||
-				a.path.localeCompare(b.path),
-		);
+	for (const term of uniqueTerms) {
+		let df = 0;
+		for (const { doc } of documents) if (doc.termCounts.has(term)) df++;
+		documentFrequency.set(term, df);
+	}
+	const scored: MemoryHit[] = [];
+	for (const { path, doc } of documents) {
+		let score = 0;
+		for (const term of terms) {
+			const frequency = doc.termCounts.get(term) ?? 0;
+			if (!frequency) continue;
+			const df = documentFrequency.get(term) ?? 0;
+			const idf = Math.log(1 + (documents.length - df + 0.5) / (df + 0.5));
+			score += idf * ((frequency * 2.2) / (frequency + 1.2 * (1 - 0.75 + (0.75 * doc.tokenCount) / averageLength)));
+		}
+		if (score <= 0) continue;
+		let match = Number.POSITIVE_INFINITY;
+		for (const term of terms) {
+			const at = doc.lower.indexOf(term);
+			if (at >= 0 && at < match) match = at;
+		}
+		const offset = match === Number.POSITIVE_INFINITY ? 0 : match;
+		scored.push({
+			path,
+			score,
+			excerpt: doc.text.slice(Math.max(0, offset - 50), Math.max(0, offset - 50) + 200).replace(/\s+/g, " "),
+		});
+	}
+	// Equal-scoring documents are ordered by the axis's declared retrieval
+	// priority, so operating doctrine outranks raw capture on a tie instead of
+	// whichever path happens to sort first.
+	scored.sort(
+		(a, b) =>
+			b.score - a.score ||
+			priority(b.path) - priority(a.path) ||
+			(mappedSet.has(b.path) ? 1 : 0) - (mappedSet.has(a.path) ? 1 : 0) ||
+			a.path.localeCompare(b.path),
+	);
 	const cap = Math.max(0, Math.min(50, Math.floor(limit)));
 	const top = scored.slice(0, cap);
 	// Link expansion: canonical notes crosslink related people/projects/decisions,
@@ -144,7 +200,7 @@ export async function searchMemory(
 	// the query terms at all), without ever displacing a direct lexical hit.
 	if (top.length && top.length < cap) {
 		const have = new Set(top.map((hit) => hit.path));
-		const byPath = new Map(documents.map((document) => [document.path, document]));
+		const byPath = new Map(documents.map((entry) => [entry.path, entry.doc]));
 		for (const hit of [...top]) {
 			if (top.length >= cap) break;
 			const source = byPath.get(hit.path);
@@ -164,21 +220,20 @@ export async function searchMemory(
 		}
 		// Tag expansion: notes sharing a declared tag with a top hit are the same
 		// topic group (Obsidian tag groups), pulled in below link neighbours.
-		const tagsByPath = new Map(documents.map((document, index) => [document.path, tags[index] as string[]]));
 		for (const hit of [...top]) {
 			if (top.length >= cap) break;
-			const hitTags = new Set(tagsByPath.get(hit.path) ?? []);
+			const hitTags = new Set(byPath.get(hit.path)?.tags ?? []);
 			if (!hitTags.size) continue;
-			for (const document of documents) {
+			for (const { path, doc } of documents) {
 				if (top.length >= cap) break;
-				if (have.has(document.path)) continue;
-				const shared = (tagsByPath.get(document.path) ?? []).find((tag) => hitTags.has(tag));
+				if (have.has(path)) continue;
+				const shared = doc.tags.find((tag) => hitTags.has(tag));
 				if (!shared) continue;
-				have.add(document.path);
+				have.add(path);
 				top.push({
-					path: document.path,
+					path,
 					score: hit.score * 0.2,
-					excerpt: `[shared tag #${shared} with ${hit.path}] ${document.text.slice(0, 160).replace(/\s+/g, " ")}`,
+					excerpt: `[shared tag #${shared} with ${hit.path}] ${doc.text.slice(0, 160).replace(/\s+/g, " ")}`,
 				});
 			}
 		}

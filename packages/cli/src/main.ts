@@ -429,11 +429,28 @@ interface ParsedMonitorTestArgs {
 const MONITOR_TEST_USAGE = "usage: gajaeway monitors test <id> [--type T] [--payload J] [--wait[=SECONDS]]";
 const MONITOR_WAIT_ERROR = `${MONITOR_TEST_USAGE}\n--wait expects a finite non-negative integer up to 86400`;
 const MONITOR_OPERATOR_USAGE = "usage: gajaeway monitors settle <eventId>|retry <eventId>";
+const MONITOR_RESOLVE_USAGE = "usage: gajaeway monitors resolve <eventId> --evidence <text>";
 
 function parseMonitorEventOperatorArgs(args: readonly string[]): string {
 	const eventId = args[0];
 	if (args.length !== 1 || !eventId?.trim() || eventId.startsWith("--")) throw new Error(MONITOR_OPERATOR_USAGE);
 	return eventId;
+}
+
+function parseMonitorResolveArgs(args: readonly string[]): { eventId: string; evidence: string } {
+	const eventId = args[0];
+	if (!eventId?.trim() || eventId.startsWith("--")) throw new Error(MONITOR_RESOLVE_USAGE);
+	let evidence: string | undefined;
+	for (let i = 1; i < args.length; i++) {
+		const flag = args[i];
+		if (flag !== "--evidence" || evidence !== undefined) throw new Error(MONITOR_RESOLVE_USAGE);
+		const value = args[++i];
+		if (value === undefined || !value.trim() || value.startsWith("--"))
+			throw new Error(`${MONITOR_RESOLVE_USAGE}\n--evidence requires the operator's verification text`);
+		evidence = value;
+	}
+	if (evidence === undefined) throw new Error(MONITOR_RESOLVE_USAGE);
+	return { eventId, evidence };
 }
 
 function parseMonitorTestArgs(args: readonly string[]): ParsedMonitorTestArgs {
@@ -1455,6 +1472,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 				const monitorTest = command === "test" ? parseMonitorTestArgs(args) : undefined;
 				const operatorEventId =
 					command === "settle" || command === "retry" ? parseMonitorEventOperatorArgs(args) : undefined;
+				const resolution = command === "resolve" ? parseMonitorResolveArgs(args) : undefined;
 				const client = await connectGatewaySocket(parsed.socket);
 				try {
 					if (command === "add" && args[0] === "--json" && args[1]) {
@@ -1547,9 +1565,20 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 						});
 						console.log(JSON.stringify(result));
 						if (!result.done) process.exitCode = 1;
+					} else if (command === "resolve" && resolution !== undefined) {
+						if (!client.negotiatedCapabilities.includes("monitor.settlement"))
+							throw new Error(
+								"gateway does not support monitor side-effect resolution (missing capability monitor.settlement); restart it on a newer build first",
+							);
+						const result = await client.request<MonitorEventOperatorResult>("monitor.resolve", {
+							...resolution,
+							operatorToken: process.env.GAJAEWAY_PROGRESS_TOKEN ?? "",
+						});
+						console.log(JSON.stringify(result));
+						if (!result.done) process.exitCode = 1;
 					} else
 						throw new Error(
-							`usage: gajaeway monitors add --json '<MonitorSpec json>'|update <id> (--json '<partial MonitorSpec JSON>'|--schedule '<cron>' [--enabled true|false]|--enabled true|false [--schedule '<cron>'])|list [--json] [--fields ${columnNames(MONITOR_COLUMNS).join(",")}] [--limit N] [--offset N]|inspect <id>|remove <id>|settle <eventId>|retry <eventId>|test <id> [--type T] [--payload J] [--wait[=SECONDS]]`,
+							`usage: gajaeway monitors add --json '<MonitorSpec json>'|update <id> (--json '<partial MonitorSpec JSON>'|--schedule '<cron>' [--enabled true|false]|--enabled true|false [--schedule '<cron>'])|list [--json] [--fields ${columnNames(MONITOR_COLUMNS).join(",")}] [--limit N] [--offset N]|inspect <id>|remove <id>|settle <eventId>|retry <eventId>|resolve <eventId> --evidence <text>|test <id> [--type T] [--payload J] [--wait[=SECONDS]]`,
 						);
 				} finally {
 					await client.close();
@@ -1676,7 +1705,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 					break;
 				}
 				const usage =
-					'usage: gajaeway work run|start <name> [--request INBOUND_ID (start only)] [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--successor-of NAME --source-op REF --source-session ID --acknowledge-unresolved (start only; requires --repo and --base FULL_SHA; no --cwd/--resume)] "<task text>"|status <name> [--progress [--limit N] [--json]]|steer <name> <text>|retire <name>|jobs|answers list [--json] [--offset N]|answers resolve (--delivery ID|--text ANSWER) REQUEST_ID... [--json]|directive add "<text>"|directive list|directive remove <id>|queue add|list|remove|limit';
+					'usage: gajaeway work run|start <name> [--request INBOUND_ID (start only)] [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--successor-of NAME --source-op REF --source-session ID --acknowledge-unresolved (start only; requires --repo and --base FULL_SHA; no --cwd/--resume)] "<task text>"|status <name> [--progress [--limit N] [--json]]|steer <name> <text>|retire <name>|jobs|answers list [--json] [--offset N]|answers resolve (--delivery ID|--text ANSWER) REQUEST_ID... [--json]|directive add "<text>"|directive list|directive remove <id>|queue add|list|remove|limit|dispose <name> --op-ref REF --reason TEXT --evidence REF --key KEY [--dry-run]|quarantine lift <name> --reason TEXT --evidence REF --key KEY [--dry-run]';
 				if (command === "answers") {
 					const { params, json } = parseWorkAnswersArgs(args, process.env.GJC_SESSION_ID?.trim());
 					const client = await connectGatewaySocket(parsed.socket);
@@ -1722,6 +1751,53 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 								}),
 							),
 						);
+					} finally {
+						await client.close();
+					}
+					break;
+				}
+				if (command === "quarantine") {
+					const [action, name, ...flags] = args;
+					const quarantineUsage =
+						"usage: gajaeway work quarantine lift <name> --reason TEXT --evidence REF --key KEY [--dry-run] (set GAJAEWAY_PROGRESS_TOKEN as the operator)";
+					if (action !== "lift" || !name || name.startsWith("--") || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name))
+						throw new Error(quarantineUsage);
+					const values: Record<string, string> = {};
+					let dryRun = false;
+					for (let i = 0; i < flags.length; i++) {
+						const flag = flags[i];
+						if (flag === "--dry-run" && !dryRun) {
+							dryRun = true;
+							continue;
+						}
+						const value = flags[i + 1];
+						if (
+							!flag ||
+							!value ||
+							!["--reason", "--evidence", "--key"].includes(flag) ||
+							values[flag] !== undefined ||
+							!value.trim() ||
+							value.startsWith("--")
+						)
+							throw new Error(quarantineUsage);
+						values[flag] = value;
+						i++;
+					}
+					const reason = values["--reason"];
+					const evidence = values["--evidence"];
+					const key = values["--key"];
+					if (!reason || !evidence || !key) throw new Error(quarantineUsage);
+					const client = await connectGatewaySocket(parsed.socket);
+					try {
+						const result = await client.request("work.quarantine.lift", {
+							name,
+							reason,
+							evidence,
+							key,
+							dryRun,
+							operatorToken: process.env.GAJAEWAY_PROGRESS_TOKEN ?? "",
+						});
+						console.log(JSON.stringify(result, null, 2));
 					} finally {
 						await client.close();
 					}
