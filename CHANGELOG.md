@@ -3,14 +3,18 @@
 ## [0.6.0] - 2026-12-26
 
 ### Upgrade notes
-- The database schema moves from 64 to 70. Take a backup first: 0.5.x refuses a database that has been opened by 0.6.0. The GJC pin stays at 0.23.3.
+- The database schema moves from 64 to 71. Take a backup first: 0.5.x refuses a database that has been opened by 0.6.0. The GJC pin stays at 0.23.3.
 
 ### Features
 - **work**: Lift work quarantines with an audited, append-only operator record. A lift requires operator authority and proof that execution ended, and a later broker cutover quarantines the lane again (#1022)
 - **ops**: Report when each active degraded gate was first and last observed in `ops.cycle` (#867)
 - **ops**: Report the 24-hour first-attempt monitor bind failure rate in the census (#748)
 
+### Performance
+- **gateway**: Scale the store, secret guard, orchestrator, wire protocol, adapters and memory pipeline toward 1,000 concurrent users and 100,000 sessions. Schema 71 adds the covering and partial indexes this needs (#1053)
+
 ### Fixes
+- **gateway**: Close regressions found while reviewing the high-scale work before release: a cancelled capacity waiter could stall a live conversation, base64 copies of a live session token were not redacted, and a memory intent scheduled twice was committed twice (#1056)
 - **memory**: Keep the autolink sweep from blocking the gateway event loop. On a 5,600-note corpus it held the gateway at full CPU until the liveness probe restarted it (#1051)
 - **lanes**: Skip settled lane history in recovery passes instead of validating every lane ever run (#1052)
 - **memory**: Recover missing capture content and redrive quarantined memory intents (#1013)
