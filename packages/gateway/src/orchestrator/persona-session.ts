@@ -4994,7 +4994,7 @@ class OriginActor {
 			}
 			return;
 		}
-		const epoch = this.#epoch();
+		let epoch = this.#epoch();
 		const unresolved = this.#manager.database.inbox
 			.nonterminalTurns(this.originKey)
 			.find((turn) => turn.epoch === epoch);
@@ -5050,14 +5050,6 @@ class OriginActor {
 				}
 			}
 		}
-		const turnAttempt = freshTurnAttempt(this.#manager.database, this.originKey, epoch, trigger.message_id);
-		const providerRetryAttempt = providerTransportRetryAttempt(
-			this.#manager.database,
-			this.originKey,
-			epoch,
-			trigger.message_id,
-		);
-		const opRef = personaTurnOpRef(this.#manager.instanceId, this.originKey, epoch, trigger.message_id, turnAttempt);
 		if (this.#hostTerminatingSessionId !== undefined) {
 			await this.#holdForHostCapacity(trigger, epoch, this.#manager.liveHostCount());
 			return;
@@ -5099,6 +5091,23 @@ class OriginActor {
 			}
 			return;
 		}
+		// bind may replace a stored session and rotate the durable epoch. Adopt
+		// the effective binding epoch before deriving the operation identity or
+		// persisting/starting the turn, or recovery later retires this turn.
+		if (binding.epoch !== epoch) {
+			this.#manager.log(
+				`persona_dispatch_epoch_adopted origin=${this.originKey} epoch=${epoch} effectiveEpoch=${binding.epoch} session=${binding.sessionId} message=${trigger.message_id}`,
+			);
+			epoch = binding.epoch;
+		}
+		const turnAttempt = freshTurnAttempt(this.#manager.database, this.originKey, epoch, trigger.message_id);
+		const providerRetryAttempt = providerTransportRetryAttempt(
+			this.#manager.database,
+			this.originKey,
+			epoch,
+			trigger.message_id,
+		);
+		const opRef = personaTurnOpRef(this.#manager.instanceId, this.originKey, epoch, trigger.message_id, turnAttempt);
 		// A live host may already be running an autonomous run when recovery's
 		// global snapshot is still pending. Observe it before dispatch takes the
 		// origin's mailbox forward, or its end event would reach the current tail
@@ -6140,6 +6149,9 @@ class OriginActor {
 			// from the raw envelope: the normalized inspect is undefined for every
 			// session gjc >= 0.16.0 reports, which handed dead bindings to sends.
 			const state = await this.#bindingState(existing.sessionId);
+			// The broker drops a long-idle session from its index. There is nothing left to
+			// resume or to hand a credential to, so holding on to it would refuse every message.
+			if (state.disowned === true) return undefined;
 			if (state.live !== false) return binding;
 			if (state.deleted !== true && (state.workspace === undefined || state.workspace === this.#manager.repo)) {
 				try {
