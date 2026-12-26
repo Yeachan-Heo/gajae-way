@@ -17,12 +17,13 @@ import {
 	workAssert,
 	workAttemptReportId,
 } from "./groups/work";
+import { activeQuarantineSql } from "./quarantine-provenance";
 
 export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | "get"> & {
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 69;
+export const LATEST_SCHEMA_VERSION = 70;
 
 type RetainedLaneReport = NonNullable<LaneJobRecord["retainedReports"]>[number];
 
@@ -2085,6 +2086,64 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(69, new Date().toISOString());
+		});
+	}
+	if (current < 70) {
+		// Broker quarantine rows stay immutable and append-only. Operator lifts add
+		// separate provenance bound to the quarantine row's cutover and the latest
+		// broker cutover sequence at lift time, so a later cutover re-quarantines the
+		// subject instead of silently inheriting an old lift.
+		host.withTransaction(() => {
+			host.database.execute(`
+				CREATE TABLE IF NOT EXISTS broker_quarantine_lifts (
+					lift_id INTEGER PRIMARY KEY AUTOINCREMENT,
+					kind TEXT NOT NULL CHECK(kind IN ('inbound','work','monitor')),
+					subject_id TEXT NOT NULL,
+					quarantine_cutover_id TEXT NOT NULL,
+					cutover_seq INTEGER NOT NULL CHECK(cutover_seq >= 0),
+					reason TEXT NOT NULL CHECK(length(CAST(reason AS BLOB)) > 0 AND length(CAST(reason AS BLOB)) <= 2048),
+					evidence TEXT NOT NULL CHECK(length(CAST(evidence AS BLOB)) > 0 AND length(CAST(evidence AS BLOB)) <= 2048),
+					audit_key TEXT NOT NULL CHECK(length(CAST(audit_key AS BLOB)) > 0 AND length(CAST(audit_key AS BLOB)) <= 2048),
+					lifted_by TEXT NOT NULL CHECK(length(CAST(lifted_by AS BLOB)) > 0 AND length(CAST(lifted_by AS BLOB)) <= 2048),
+					lifted_at TEXT NOT NULL
+				);
+				CREATE INDEX IF NOT EXISTS broker_quarantine_lifts_subject
+					ON broker_quarantine_lifts(kind, subject_id, cutover_seq);
+				DROP TRIGGER IF EXISTS broker_quarantine_lifts_immutable_update;
+				CREATE TRIGGER broker_quarantine_lifts_immutable_update BEFORE UPDATE ON broker_quarantine_lifts
+				BEGIN SELECT RAISE(ABORT, 'immutable broker provenance'); END;
+				DROP TRIGGER IF EXISTS broker_quarantine_lifts_immutable_delete;
+				CREATE TRIGGER broker_quarantine_lifts_immutable_delete BEFORE DELETE ON broker_quarantine_lifts
+				BEGIN SELECT RAISE(ABORT, 'immutable broker provenance'); END;
+			`);
+			const tables = new Set(
+				host.database
+					.statement<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'")
+					.all()
+					.map((row) => row.name),
+			);
+			if (tables.has("broker_quarantine") && tables.has("broker_cutovers")) {
+				for (const [table, column] of [
+					["lane_jobs", "job_id"],
+					["work_attempt_runtime", "job_id"],
+				] as const) {
+					if (!tables.has(table)) continue;
+					const active = activeQuarantineSql("work", `OLD.${column}`);
+					host.database.execute(`
+						DROP TRIGGER IF EXISTS ${table}_quarantine_update;
+						CREATE TRIGGER ${table}_quarantine_update BEFORE UPDATE ON ${table}
+						WHEN EXISTS (SELECT 1 FROM broker_quarantine q WHERE ${active})
+						BEGIN SELECT RAISE(ABORT, 'broker authority: quarantined'); END;
+						DROP TRIGGER IF EXISTS ${table}_quarantine_delete;
+						CREATE TRIGGER ${table}_quarantine_delete BEFORE DELETE ON ${table}
+						WHEN EXISTS (SELECT 1 FROM broker_quarantine q WHERE ${active})
+						BEGIN SELECT RAISE(ABORT, 'broker authority: quarantined'); END;
+					`);
+				}
+			}
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(70, new Date().toISOString());
 		});
 	}
 }

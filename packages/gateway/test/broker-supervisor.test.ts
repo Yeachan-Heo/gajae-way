@@ -330,6 +330,45 @@ test("broker-unavailable CLI and relay refusals share the SLO recorder callback"
 	expect(() => value.openStream("owned-session")).toThrow("broker_unavailable");
 	expect(timestamps).toHaveLength(2);
 });
+test("create and resume send the exact journal payload on stdin, never in process arguments", async () => {
+	const calls: Array<{ cmd: string[]; stdin: Uint8Array }> = [];
+	const spawn = ((options: (typeof calls)[number]) => {
+		calls.push(options);
+		return {
+			exited: Promise.resolve(0),
+			stdout: new Blob([healthy.stdout]).stream(),
+			stderr: new Blob([]).stream(),
+			kill() {},
+		};
+	}) as unknown as SpawnFn;
+	const broker = client({ agentDir: await directory(), spawn, command: undefined });
+	const json = JSON.stringify({ cwd: "/tmp/작업", env: { GAJAEWAY_SESSION_TOKEN: "dummy" }, unsetEnv: [] });
+	await broker.start();
+	try {
+		for (const operation of ["session.create", "session.resume"]) {
+			await broker.cli([
+				"sdk",
+				"session",
+				"raw",
+				"global",
+				"--op",
+				operation,
+				"--idempotency-key",
+				"key",
+				"--json-input",
+				json,
+			]);
+			const call = calls.at(-1);
+			expect(call?.cmd).toContain("--json-input-stdin");
+			expect(call?.cmd).not.toContain("--json-input");
+			expect(call?.cmd.join(" ")).not.toContain("dummy");
+			expect(new TextDecoder().decode(call?.stdin)).toBe(json);
+		}
+	} finally {
+		await broker.stop();
+	}
+});
+
 test("symlink profile aliases share canonical authority, CLI and relay environment without config writes", async () => {
 	const root = await directory();
 	const profile = join(root, "user-agent");
@@ -1028,36 +1067,6 @@ test("every sdk session call adds JSON output and binds --agent-dir at the leaf"
 	expect(calls).toHaveLength(12);
 	expect(calls[11]).toContain('{"cwd":"/work"}');
 });
-
-for (const operation of ["session.create", "session.resume"]) {
-	test(`raw global ${operation} passes exact JSON via stdin without exposing tokens on argv`, async () => {
-		const calls: Array<{ cmd: readonly string[]; stdin: Blob }> = [];
-		const spawn = ((options: (typeof calls)[number]) => {
-			calls.push(options);
-			return {
-				exited: Promise.resolve(0),
-				stdout: new Blob([healthy.stdout]).stream(),
-				stderr: new Blob([]).stream(),
-				kill() {},
-			};
-		}) as unknown as SpawnFn;
-		const value = client({ spawn, command: undefined });
-		await value.start();
-		const token = "fixture-only-session-token";
-		const json = JSON.stringify({ cwd: "/work/테스트", env: { API_TOKEN: token } }, null, 2);
-		const prefix = ["sdk", "session", "raw", "global", "--op", operation, "--idempotency-key", "fixture-1"];
-		await value.cli([...prefix, "--json-input", json]);
-
-		expect(calls).toHaveLength(1);
-		const call = calls[0];
-		if (!call) throw new Error("Missing SDK invocation");
-		const { cmd, stdin } = call;
-		expect(cmd.join(" ")).not.toContain(token);
-		expect(cmd).toEqual([value.executable, ...prefix, "--json-input-stdin", "--json", "--agent-dir", value.agentDir]);
-		expect(stdin).toBeInstanceOf(Blob);
-		expect(new Uint8Array(await stdin.arrayBuffer())).toEqual(new TextEncoder().encode(json));
-	});
-}
 
 test("session payload values equal to --json are preserved while output mode is added", async () => {
 	let invocation: readonly string[] | undefined;
