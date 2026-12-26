@@ -467,6 +467,8 @@ export class MonitorPropagator {
 	#inFlight = new Set<string>();
 	/** Re-entrancy guard: only one reconcile sweep may run at a time in this process. */
 	#reconciling = false;
+	/** Shared active reconcile pass; concurrent callers await it instead of returning early. */
+	#reconcilePass: Promise<void> | undefined;
 	#retiredSweep: Promise<void> | undefined;
 	#retiredSweepPending = false;
 	#retiredSweepDrain = false;
@@ -995,12 +997,22 @@ export class MonitorPropagator {
 		this.reapStale();
 		this.#startRetiredSessionSweep();
 		await this.recoverPendingModelResets();
-		if (this.#reconciling) {
-			// Yield once so a caller racing the first sweep observes its claimed work
-			// rather than an artificial pre-bind microtask gap in the shared port.
-			await Bun.sleep(0);
+		if (this.#reconcilePass) {
+			// Concurrent callers join the active sweep so startup recovery only
+			// settles after its pending-row validation has completed.
+			await this.#reconcilePass;
 			return;
 		}
+		let resolvePass!: () => void;
+		let rejectPass!: (error: unknown) => void;
+		const pass = new Promise<void>((resolve, reject) => {
+			resolvePass = resolve;
+			rejectPass = reject;
+		});
+		// A rejecting pass may have no concurrent waiter; keep its rejection from
+		// firing as an unhandled rejection while still propagating to awaiters.
+		void pass.catch(() => {});
+		this.#reconcilePass = pass;
 		this.#reconciling = true;
 		try {
 			// Legacy split-state repair: a crash between ledger confirm and batch
@@ -1246,8 +1258,13 @@ export class MonitorPropagator {
 					await this.#replaying.run(true, () => this.#dispatch(eventIds));
 				}
 			}
+			resolvePass();
+		} catch (error) {
+			rejectPass(error);
+			throw error;
 		} finally {
 			this.#reconciling = false;
+			if (this.#reconcilePass === pass) this.#reconcilePass = undefined;
 		}
 	}
 
@@ -4430,6 +4447,56 @@ export class MonitorPropagator {
 		timer.unref?.();
 		return () => clearInterval(timer);
 	}
+	#monitorDeliveryLocale(eventId: string, audience: string): SupportedLocale {
+		const languageContract = parseMonitorLanguageContract(this.#database.core.metaGet(languageContractKey(eventId)));
+		return languageContract?.originKey === audience
+			? languageContract.locale
+			: this.#localization.resolveLocale(this.#database.inbox.latestHumanBody(audience));
+	}
+
+	/**
+	 * Persisted notes behind a legacy joined payload, or its lines when no
+	 * per-event notes remain. Each persisted note carries the fact association
+	 * reserved for that note so withholding can leave retained notes tracked.
+	 */
+	#pendingDeliveryNotes(
+		batchId: string,
+		text: string,
+		audience: string,
+	): Array<{
+		readonly note: string;
+		readonly facts: Array<{
+			readonly monitorId: string;
+			readonly originKey: string;
+			readonly factKey: string;
+			readonly revision: string;
+		}>;
+	}> {
+		const entries = this.#database.monitors.eventsByBatch(batchId).flatMap((row) => {
+			const note = this.#database.monitors.authoredOutput(row.event_id);
+			if (typeof note !== "string" || note.length === 0 || !text.includes(note)) return [];
+			const fact = this.#database.monitors.authoredFact(row.event_id);
+			return [
+				{
+					note,
+					facts: fact
+						? [{ monitorId: row.monitor_id, originKey: audience, factKey: fact.factKey, revision: fact.revision }]
+						: [],
+				},
+			];
+		});
+		if (entries.length > 1) {
+			return entries
+				.map((entry, index) => ({ entry, index, at: text.indexOf(entry.note) }))
+				.sort((a, b) => (a.at === b.at ? a.index - b.index : a.at - b.at))
+				.map(({ entry }) => entry);
+		}
+		return text
+			.split("\n")
+			.filter((line) => line.length > 0)
+			.map((note) => ({ note, facts: [] }));
+	}
+
 	#author(
 		eventId: string,
 		note: string,
@@ -4588,6 +4655,66 @@ export class MonitorPropagator {
 						},
 						this.#now(),
 					);
+				} else if (batchId) {
+					// A pre-upgrade crash can leave a queued delivery whose payload was
+					// written before the language guard existed. Validate every pending
+					// row regardless of whether the monitor or publication target still
+					// exists; inflight/ambiguous/terminal rows are never rewritten or
+					// duplicated.
+					for (const delivery of this.#database.outbox.pendingForTurn(batchId)) {
+						let payload: ChatMessagePayload;
+						try {
+							payload = JSON.parse(delivery.payloadJson) as ChatMessagePayload;
+						} catch {
+							continue;
+						}
+						if (typeof payload.text !== "string") continue;
+						const audience = delivery.originKey;
+						const targetLanguage = this.#monitorDeliveryLocale(eventId, audience);
+						// Legacy pre-guard batches joined per-event notes without validating
+						// each one. Check the aggregate and every persisted constituent note
+						// so a violating note cannot be diluted below the threshold.
+						const notes = this.#pendingDeliveryNotes(batchId, payload.text, audience);
+						const retainedNotes = notes.filter(({ note }) => !checkKanaGuard(note, targetLanguage));
+						const noteViolation = retainedNotes.length !== notes.length;
+						const violation = checkKanaGuard(payload.text, targetLanguage);
+						if (!violation && !noteViolation) continue;
+						const logged =
+							violation ??
+							checkKanaGuard(
+								notes.find(({ note }) => checkKanaGuard(note, targetLanguage))?.note ?? payload.text,
+								targetLanguage,
+							);
+						console.error(
+							`monitor language guard withheld note monitor=${eventRow.monitor_id} target=${audience} kana=${logged?.kanaCount ?? 0}/${logged?.letterCount ?? 0} ratio=${(logged?.kanaRatio ?? 0).toFixed(3)}`,
+						);
+						const withheldNotice = this.#localization.renderForLocale("reply.withheld.language", targetLanguage);
+						// An aggregate-only violation replaces the whole payload; a per-note
+						// violation keeps safe notes and their fact associations tracked.
+						const keptNotes = noteViolation ? retainedNotes : [];
+						const withheldText = noteViolation
+							? [...keptNotes.map(({ note }) => note), withheldNotice].join("\n")
+							: withheldNotice;
+						if (!payload.origin) {
+							// Without the persisted destination the row cannot be routed safely.
+							this.#database.outbox.expirePending(tx, delivery.deliveryId);
+							continue;
+						}
+						// Withholding must not inject the current target's mentions into a
+						// row still routed to its persisted, possibly older, origin.
+						const rewritten = withheldMonitorDelivery(
+							payload.origin,
+							payload.turnId ?? batchId,
+							delivery.deliveryId,
+							withheldText,
+						);
+						this.#database.outbox.rewritePendingPayload(
+							tx,
+							delivery.deliveryId,
+							JSON.stringify(rewritten),
+							keptNotes.flatMap(({ facts }) => facts),
+						);
+					}
 				}
 				if (regressed || recovered) this.#database.monitors.eventUpdate(tx, eventId, "authored", batchId);
 			}
@@ -5338,6 +5465,16 @@ function monitorDelivery(
 ): ChatMessagePayload {
 	const mentions = (target.mentionUserIds ?? []).map((id) => `<@${id}>`).join(" ");
 	return { turnId, origin, role: "assistant", text: mentions ? `${mentions} ${text}` : text, final: true, deliveryId };
+}
+
+/** Withholding notices never prepend mentions from a possibly retargeted audience. */
+function withheldMonitorDelivery(
+	origin: OriginRef,
+	turnId: string,
+	deliveryId: string,
+	text: string,
+): ChatMessagePayload {
+	return { turnId, origin, role: "assistant", text, final: true, deliveryId };
 }
 
 function monitorOriginForEvent(monitor: MonitorRecord, eventType: string): OriginRef {

@@ -613,6 +613,12 @@ interface Runtime {
 	readonly monitorRuntime: MonitorRuntime;
 	/** Resolves after initial monitor startup and checkpoint recovery on transports that start asynchronously. */
 	monitorStartup: Promise<void>;
+	/**
+	 * Resolves true after a complete startup reconciliation has validated queued
+	 * rows; false means validation did not complete and replay stays gated.
+	 */
+	monitorRecovery: Promise<boolean>;
+	monitorRecoverySettled: boolean;
 	readonly reconcileTimer: ReturnType<typeof setInterval>;
 	readonly deliverySweepTimer: ReturnType<typeof setInterval>;
 	readonly panelExpirySweepTimer: ReturnType<typeof setInterval>;
@@ -825,6 +831,24 @@ function disposeFailedStartup(runtime: Runtime): void {
 	runtime.monitorRuntime.cancel();
 }
 
+function beginMonitorRecovery(runtime: Runtime, reconcile: () => Promise<void>): Promise<boolean> {
+	runtime.monitorRecoverySettled = false;
+	return new Promise<boolean>((resolve) => {
+		void Promise.resolve()
+			.then(reconcile)
+			.then(
+				() => {
+					runtime.monitorRecoverySettled = true;
+					resolve(true);
+				},
+				(error: unknown) => {
+					console.error(`gateway monitor startup failed: ${diagnostic(error)}`);
+					resolve(false);
+				},
+			);
+	});
+}
+
 async function awaitMonitorStartup(runtime: Runtime, options: GatewayServerOptions): Promise<void> {
 	const deadlineMs = options.monitorStartupDeadlineMs ?? GATEWAY_STARTING_GRACE_MS;
 	const startup = (options.monitorStartup ?? (() => runtime.monitorRuntime.start()))();
@@ -859,7 +883,8 @@ export async function startUnixServer(options: GatewayServerOptions): Promise<Ga
 		throw error;
 	}
 	// Catch-up admissions must supersede stale unattempted slots before recovery dispatches them.
-	void runtime.monitors.reconcile();
+	// Hello delivery sweeps await this recovery so pending pre-upgrade rows are validated first.
+	runtime.monitorRecovery = beginMonitorRecovery(runtime, () => runtime.monitors.reconcile());
 	let stopping = false;
 	let stopPromise: Promise<void> | undefined;
 	let listener: ReturnType<typeof Bun.listen>;
@@ -993,7 +1018,7 @@ export function startStdioServer(options: GatewayServerOptions): GatewayServer {
 	const runtime = createRuntime(options);
 	void runtime.memory.initialize();
 	let monitorStartupFailed = false;
-	const monitorStartup = runtime.monitorRuntime.start().then(
+	const monitorStartup = (options.monitorStartup ?? (() => runtime.monitorRuntime.start()))().then(
 		() => {},
 		(error: unknown) => {
 			monitorStartupFailed = true;
@@ -1001,12 +1026,11 @@ export function startStdioServer(options: GatewayServerOptions): GatewayServer {
 		},
 	);
 	runtime.monitorStartup = monitorStartup;
-	void monitorStartup
-		.then(() => {
-			if (monitorStartupFailed || runtime.stopping) return;
-			return runtime.monitors.reconcile();
-		})
-		.catch((error: unknown) => console.error(`gateway monitor startup failed: ${diagnostic(error)}`));
+	runtime.monitorRecoverySettled = false;
+	runtime.monitorRecovery = monitorStartup.then(() => {
+		if (monitorStartupFailed || runtime.stopping) return false;
+		return beginMonitorRecovery(runtime, () => runtime.monitors.reconcile());
+	});
 	const pendingStdoutWrites = new Set<Promise<void>>();
 	const connection: Connection = {
 		decoder: new FrameDecoder(),
@@ -1549,7 +1573,9 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 			console.error(`cycle gate observation failed: ${diagnostic(error)}`);
 		}
 		alertSilentOrigins(runtime, originSilent);
-		void monitors.reconcile();
+		void monitors
+			.reconcile()
+			.catch((error: unknown) => console.error(`monitor reconcile failed: ${diagnostic(error)}`));
 		void memoryReconcile().catch((error: unknown) =>
 			console.error(`memory quarantine redrive failed: ${diagnostic(error)}`),
 		);
@@ -1562,7 +1588,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		try {
 			// The age TTL runs with or without an adapter: an unsettled row must reach
 			// a terminal state even while nothing is connected to retry it (#171).
-			const connected = [...connections].some((connection) => connection.negotiated);
+			const connected = runtime.monitorRecoverySettled && [...connections].some((connection) => connection.negotiated);
 			const sweep = delivery.sweep(Date.now(), false, connected);
 			for (const expired of sweep.expired) reportDeliveryExpired(runtime, options.database, expired, "age");
 			for (const payload of sweep.payloads) broadcastDelivery(runtime, payload);
@@ -1702,6 +1728,8 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		monitors,
 		monitorRuntime,
 		monitorStartup: Promise.resolve(),
+		monitorRecovery: Promise.resolve(true),
+		monitorRecoverySettled: true,
 		reconcileTimer,
 		deliverySweepTimer,
 		panelExpirySweepTimer,
@@ -2033,6 +2061,10 @@ async function handleFrame(
 			// replay for a connection that declared an adapter platform: a custom or
 			// configured adapter may legitimately share the probe's name.
 			if (connection.client?.name === "gajaeway-cli-status" && !connection.adapterDeclared) return;
+			// A pre-upgrade monitor row must be validated by startup recovery before an
+			// adapter hello can sweep and mark it inflight. If validation did not
+			// complete, leave replay gated instead of sweeping unvalidated payloads.
+			if (!(await runtime.monitorRecovery)) return;
 			const sweepStartedAt = performance.now();
 			const sweep = (() => {
 				try {

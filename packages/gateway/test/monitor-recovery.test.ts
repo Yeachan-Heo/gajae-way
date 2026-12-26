@@ -1261,12 +1261,19 @@ describe("monitor crash-boundary state machine", () => {
 		});
 		const stranded = seedEvent(db, monitor.monitorId, "batched", crypto.randomUUID());
 		const first = propagator.reconcile();
-		const second = propagator.reconcile();
-		// The second sweep must be a no-op while the first is mid-flight.
-		await second;
+		let secondSettled = false;
+		const second = propagator.reconcile().then(() => {
+			secondSettled = true;
+		});
+		for (let attempt = 0; attempt < 100 && turns === 0; attempt++) await Bun.sleep(5);
 		expect(turns).toBe(1);
+		// The second sweep must join the active pass instead of starting another
+		// or resolving before its validation work is done.
+		await Bun.sleep(20);
+		expect(secondSettled).toBe(false);
 		release?.();
-		await first;
+		await Promise.all([first, second]);
+		expect(turns).toBe(1);
 		expect(stage(db, stranded)).toBe("authored_no_delivery");
 	});
 

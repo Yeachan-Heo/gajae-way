@@ -566,6 +566,79 @@ export class OutboxGroup {
 		return this.#db.prepare("SELECT 1 FROM deliveries WHERE turn_id = ? LIMIT 1").get(turnId) != null;
 	}
 
+	/** Queued, not-yet-sent deliveries for one turn; recovery validates them before replay. */
+	pendingForTurn(turnId: string): DeliveryRow[] {
+		return (
+			this.#db
+				.prepare(
+					`SELECT ${DELIVERY_COLUMNS} FROM deliveries WHERE turn_id = ? AND state = 'pending' ORDER BY created_at, delivery_id`,
+				)
+				.all(turnId) as DeliveryDbRow[]
+		).map((row) => this.#toRow(row));
+	}
+
+	/**
+	 * Replace the payload of a queued withholding notice before it has been sent.
+	 * Inflight, ambiguous, and terminal rows are never rewritten: their content may
+	 * already have reached the adapter. Fact associations and active reservations
+	 * for withheld notes are detached in the same transaction, while associations
+	 * listed in `retainedFacts` stay bound to the safe notes still in the payload.
+	 */
+	rewritePendingPayload(
+		tx: WriteTx,
+		deliveryId: string,
+		payloadJson: string,
+		retainedFacts: readonly {
+			readonly monitorId: string;
+			readonly originKey: string;
+			readonly factKey: string;
+			readonly revision: string;
+		}[] = [],
+	): boolean {
+		const changed =
+			this.#db
+				.prepare("UPDATE deliveries SET payload_json = ? WHERE delivery_id = ? AND state = 'pending'")
+				.run(tx, payloadJson, deliveryId).changes === 1;
+		if (!changed) return false;
+		const keep = new Set(
+			retainedFacts.map(
+				(fact) => `${fact.monitorId}\u0000${fact.originKey}\u0000${fact.factKey}\u0000${fact.revision}`,
+			),
+		);
+		const associations = [
+			{
+				read: this.#db.prepare(
+					"SELECT monitor_id, origin_key, fact_key, revision FROM monitor_delivery_facts WHERE delivery_id = ?",
+				),
+				remove: this.#db.prepare(
+					"DELETE FROM monitor_delivery_facts WHERE delivery_id = ? AND monitor_id = ? AND origin_key = ? AND fact_key = ? AND revision = ?",
+				),
+			},
+			{
+				read: this.#db.prepare(
+					"SELECT monitor_id, origin_key, fact_key, revision FROM monitor_fact_reservations WHERE delivery_id = ?",
+				),
+				remove: this.#db.prepare(
+					"DELETE FROM monitor_fact_reservations WHERE delivery_id = ? AND monitor_id = ? AND origin_key = ? AND fact_key = ? AND revision = ?",
+				),
+			},
+		];
+		for (const { read, remove } of associations) {
+			const rows = read.all(deliveryId) as Array<{
+				monitor_id: string;
+				origin_key: string;
+				fact_key: string;
+				revision: string;
+			}>;
+			for (const row of rows) {
+				if (keep.has(`${row.monitor_id}\u0000${row.origin_key}\u0000${row.fact_key}\u0000${row.revision}`)) continue;
+				remove.run(tx, deliveryId, row.monitor_id, row.origin_key, row.fact_key, row.revision);
+			}
+		}
+		this.#journal.record(tx, "delivery", deliveryId, "delivery_queued");
+		return true;
+	}
+
 	terminalForTurns(turnIds: readonly string[]): Array<{ delivery_id: string; turn_id: string; state: string }> {
 		const ids = [...new Set(turnIds)];
 		if (ids.length === 0) return [];
