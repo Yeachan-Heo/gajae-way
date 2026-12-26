@@ -235,11 +235,8 @@ export function autolinkText(
 ): { text: string; added: number } {
 	if (isGeneratedFile(text)) return { text, added: 0 };
 	// Single pass over the file: protected ranges are computed ONCE and edits are
-	// collected first, then applied back-to-front so offsets stay valid. Using a
-	// lowercased substring pre-check skips compiling/running RegExp for aliases
-	// absent from this file (typically >99% of aliases on large corpora).
+	// collected first, then applied back-to-front so offsets stay valid.
 	const ranges = protectedRanges(text);
-	const lowerText = text.toLowerCase();
 	const edits: Array<{ start: number; end: number; target: string }> = [];
 	const usedTargets = new Set<string>();
 	const taken: Array<[number, number]> = [];
@@ -248,19 +245,16 @@ export function autolinkText(
 	// than the liveness probe allows, so the sweep was killed and retried forever.
 	for (const entry of candidateAliases(text, index)) {
 		if (entry.path === selfPath) continue;
-		const aliasLower = entry.alias.toLowerCase();
-		if (!lowerText.includes(aliasLower)) continue;
 		const target = relative(join(selfPath, ".."), entry.path).replaceAll("\\", "/");
 		// One link per target per file, ever: a file that already links this
 		// canonical note (by hand or by an earlier sweep) is left alone. This is
 		// what makes the sweep idempotent and keeps prose from turning blue.
 		if (usedTargets.has(target) || text.includes(`](${target})`)) continue;
-		let searchFrom = 0;
-		for (;;) {
-			const start = lowerText.indexOf(aliasLower, searchFrom);
-			if (start < 0) break;
-			const end = start + aliasLower.length;
-			searchFrom = start + 1;
+		// Match on the original text: case folding can change its length and shift every offset.
+		const pattern = new RegExp(entry.alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "giu");
+		for (const match of text.matchAll(pattern)) {
+			const start = match.index;
+			const end = start + match[0].length;
 			if (inRanges(ranges, start, end) || inRanges(taken, start, end)) continue;
 			// Boundaries: prefix-strict (no letter/digit before, so "가재" never
 			// matches inside "웨이가재"), suffix Latin-strict only — Korean particles

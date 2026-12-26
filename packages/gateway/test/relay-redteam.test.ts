@@ -597,6 +597,24 @@ test("RT10 retired capacity refuses while current attach waits for running owner
 	expect(hosts).toHaveLength(2);
 });
 
+test("RT10b an aborted capacity waiter never consumes the live waiter's wake-up", async () => {
+	const tail = new TailRunner({ repo: "/tmp", maxTailProcesses: 1, log: () => {}, stream: () => new Host() });
+	const first = await tail.attach({ sessionId: "first", brokerGeneration: 1, repo: "/tmp" });
+	cleanups.push(() => first.close());
+	first.setTurnRunning(true);
+	const live = tail.attach({ sessionId: "live", brokerGeneration: 1, repo: "/tmp" });
+	const abort = new AbortController();
+	const cancelled = tail.attach({ sessionId: "cancelled", brokerGeneration: 1, repo: "/tmp", signal: abort.signal });
+	await Bun.sleep(5);
+	abort.abort(new Error("cancelled"));
+	await expect(cancelled).rejects.toThrow("cancelled");
+	await Bun.sleep(5);
+	await first.close();
+	const second = await Promise.race([live, Bun.sleep(500).then(() => undefined)]);
+	expect(second?.sessionId).toBe("live");
+	await second?.close();
+});
+
 test("RT11 malformed and oversized stdout lines do not prevent later frames", async () => {
 	const host = new Host();
 	const speech: string[] = [];

@@ -494,6 +494,8 @@ export class TailRunner {
 					if (settled) return;
 					settled = true;
 					signal?.removeEventListener("abort", onAbort);
+					const queued = this.#waiters.indexOf(wake, this.#waiterHead);
+					if (queued !== -1) this.#waiters[queued] = undefined;
 					reject(signal?.reason);
 				};
 				this.#waiters.push(wake);

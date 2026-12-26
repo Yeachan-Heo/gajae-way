@@ -7,7 +7,11 @@ import { homeLayout } from "@gajae-gateway/home";
 import type { ChatMessagePayload, ChatProgressPayload, Frame } from "@gajae-gateway/protocol";
 import type { GatewayConfig } from "../src/config";
 import { SecretGuard, type SecretSources, secretSourcesFromEnv } from "../src/guard/secret-guard";
-import { activeSessionPrincipalTokens, sessionPrincipalToken } from "../src/orchestrator/session-principal";
+import {
+	activeSessionPrincipalTokens,
+	sessionPrincipalToken,
+	verifySessionPrincipalToken,
+} from "../src/orchestrator/session-principal";
 import { type GatewayServer, startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
 import { attachTestBrokerOwnership, sessionPortFromResponder } from "./session-port.fake";
@@ -434,6 +438,56 @@ describe("frames", () => {
 		} finally {
 			store.close();
 		}
+	});
+
+	test("the session-principal verifier redacts every encoding the window index covers", async () => {
+		const directory = tempDir("secret-guard-verifier-");
+		const store = await Store.open(join(directory, "gateway.db"));
+		try {
+			const key = "discord/channel/verifier";
+			store.transaction((tx) => store.bindings.bind(tx, key, "session-a"));
+			const token = sessionPrincipalToken(store, key, 0);
+			const g = guard({
+				sessionPrincipalVerifier: (candidate) => verifySessionPrincipalToken(store, candidate) !== undefined,
+			});
+			const forms = [token, Array.from(token).reverse().join(""), Buffer.from(token).toString("hex")];
+			for (const prefix of ["", "x", "xy"])
+				for (const encoding of ["base64", "base64url"] as const)
+					forms.push(Buffer.from(`${prefix}${token}`).toString(encoding));
+			forms.push(Buffer.from(`{"token":"${token}","한글":1}`).toString("base64"));
+			for (const form of forms) {
+				expect(g.redact(`see ${form} ok`).text).toBe("see [REDACTED:known_secret] ok");
+				expect(g.redact(`see ${form.slice(0, 40)}\n${form.slice(40)} ok`).text).toBe("see [REDACTED:known_secret] ok");
+			}
+			const stale = Buffer.from(sessionPrincipalToken(store, key, 7)).toString("base64");
+			expect(g.redact(`see ${stale} ok`).text).toBe(`see ${stale} ok`);
+		} finally {
+			store.close();
+		}
+	});
+
+	test("repeated encoded token prefixes keep redaction time bounded", () => {
+		const g = guard({ sessionPrincipalVerifier: () => false });
+		const prefix = Buffer.from("gwp1.").toString("base64").slice(0, 6);
+		const plausible = Buffer.from("gwp1.AAAAAAAA-").toString("base64").replaceAll("=", "");
+		for (const unit of [prefix, plausible]) {
+			const text = unit.repeat(Math.ceil(400_000 / unit.length));
+			const startedAt = performance.now();
+			expect(g.redact(text).text).toBe(text);
+			expect(performance.now() - startedAt).toBeLessThan(3_000);
+		}
+	});
+
+	test("a run repeating a live encoded token is redacted once, in bounded time", () => {
+		const token = `gwp1.${"A".repeat(45)}.${"B".repeat(43)}`;
+		const g = guard({ sessionPrincipalVerifier: (candidate) => candidate === token });
+		const pad = " ".repeat(3 - (token.length % 3));
+		const run = Buffer.from(token + pad)
+			.toString("base64")
+			.repeat(3_000);
+		const startedAt = performance.now();
+		expect(g.redact(`see ${run} ok`).text).toBe("see [REDACTED:known_secret] ok");
+		expect(performance.now() - startedAt).toBeLessThan(3_000);
 	});
 
 	test("closed dynamic source does not break redaction", async () => {

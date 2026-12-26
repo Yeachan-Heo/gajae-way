@@ -888,3 +888,28 @@ test("issue #1013: staged capture at a root path starting with a space is found 
 	expect(tree.split("\0")).toContain(path);
 	expect((await memoryGit(root, ["status", "--porcelain"])).trim()).toBe("");
 });
+
+test("batched closure commits an intent scheduled twice only once", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-batch-dedupe-"));
+	const store = await Store.open(join(directory, "gateway.db"));
+	try {
+		const batched = new MemoryClosureQueue(store, directory, { maxBatchSize: 64 });
+		await batched.initialize();
+		const id = batched.enqueue({
+			kind: "daily_capture",
+			originRefJson: JSON.stringify({ platform: "discord", kind: "channel", conversationId: "c1" }),
+			userText: "scheduled twice",
+			replyText: "once",
+		});
+		batched.enqueueExistingId(id);
+		await batched.drain();
+		expect(batched.failures).toBe(0);
+		expect(store.memory.get(id)).toMatchObject({ state: "receipted", attempts: 1 });
+		const daily = await memoryGit(join(directory, "memory"), ["grep", "-c", "scheduled twice", "HEAD", "--", "daily"]);
+		expect(daily.trim().split("\n")).toHaveLength(1);
+		expect(daily.trim()).toEndWith(":1");
+	} finally {
+		store.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
