@@ -5805,10 +5805,10 @@ export class WorkLaneManager {
 	async #recover(): Promise<void> {
 		this.#db.reconcileLaneReportSources();
 		this.#recoverAnswers();
-		for (const row of this.#db.work.laneJobRows()) {
+		for (const laneKey of this.#db.work.laneJobRecoveryKeys()) {
 			if (this.#stopped) return;
-			if (!row.lane_key.startsWith("work-")) continue;
-			const name = row.lane_key.slice(5);
+			if (!laneKey.startsWith("work-")) continue;
+			const name = laneKey.slice(5);
 			const effects = await this.#port.runExclusive(workSessionKey(name), async () => {
 				if (this.#stopped) return undefined;
 				let job: LaneJobRecord | undefined;
@@ -6036,14 +6036,8 @@ export class WorkLaneManager {
 			after = nextAfter;
 		}
 		if (this.#stopped) return;
-		const parents = new Set([
-			...this.#db.work.laneReportParentNames(),
-			...this.#db.work
-				.laneJobRows(true)
-				.filter((row) => row.lane_key.startsWith("work-"))
-				.map((row) => row.lane_key.slice("work-".length)),
-		]);
-		for (const parentName of parents) {
+		// Only pending, claimed and held reports need draining; every other state is final.
+		for (const parentName of this.#db.work.laneReportParentNames()) {
 			if (this.#stopped) return;
 			await this.#drainLaneReports(parentName);
 		}
