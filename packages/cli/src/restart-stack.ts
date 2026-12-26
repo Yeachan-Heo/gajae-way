@@ -1309,6 +1309,18 @@ export async function recoverRestartStack(options: RecoverRestartStackOptions): 
 	}
 }
 
+function markBrokerReplacementCommitment(receipt: RestartReceipt): void {
+	const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
+	if (brokerStep !== undefined) brokerStep.brokerRecoveryState = "recovery_required";
+}
+
+function clearBrokerReplacementCommitment(receipt: RestartReceipt): void {
+	const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
+	if (brokerStep?.brokerRecoveryState !== "recovery_required") return;
+	delete brokerStep.brokerRecoveryState;
+	delete brokerStep.brokerRecoveryReason;
+}
+
 function markBrokerRecoveryRequired(receipt: RestartReceipt, reason: string, now: () => number): void {
 	const context = receipt.detail ?? reason;
 	receipt.state = "indeterminate";
@@ -1733,6 +1745,15 @@ async function runRestartStackWithLease(
 								: `${stopCommand.join(" ")} timed out${stopOutcome.settledByJobs ? " after systemd jobs settled" : ""} without an accepted stop: ${stopOutcome.reason}`,
 						);
 					}
+					// Positive stop evidence commits broker replacement before the
+					// provisioning command's drain assertion. An accepted stop is already
+					// mutation evidence; a Darwin failed bootout confirmed only by the probe
+					// still needs a persisted recovery marker through that interval.
+					brokerReplacementProceeded = true;
+					if (!stopAccepted) {
+						markBrokerReplacementCommitment(receipt);
+						await writeReceipt(options.home, receipt);
+					}
 					// An absent launchd job permits normal provisioning, but a failed
 					// bootout is not evidence that this update stopped the broker.
 					if (!stopAccepted) brokerStopSucceeded = false;
@@ -1981,6 +2002,17 @@ async function runRestartStackWithLease(
 				(step.label === "dev.gajaeway.broker" || step.label === "dev.gajaeway.gateway")
 			)
 				replacementHalted = true;
+			if (
+				step.label === "dev.gajaeway.gateway" &&
+				step.result === "ok" &&
+				receipt.state === "running" &&
+				!receipt.steps.some(
+					(candidate) =>
+						candidate.label === "dev.gajaeway.broker" &&
+						(candidate.result !== "ok" || candidate.agentSync?.error !== undefined),
+				)
+			)
+				clearBrokerReplacementCommitment(receipt);
 			markDrainReleasePending(receipt, mutation.gatewayVerified);
 			await writeReceipt(options.home, receipt);
 		}

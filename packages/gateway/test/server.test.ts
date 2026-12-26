@@ -9956,6 +9956,102 @@ test("gateway startup inherits the exact legacy failed receipt documenting a sto
 	}
 });
 
+test.each([
+	{
+		name: "stopped-broker",
+		state: "failed",
+		brokerDetail: "broker left stopped: broker_agent_unrecoverable; run gajaeway setup --broker-agent",
+		brokerRecoveryReason: "failure was not a drain-rejection error",
+		gatewayResult: "skipped",
+	},
+	{
+		name: "started-unverified",
+		state: "stale",
+		brokerDetail: "broker start verification failed",
+		brokerRecoveryReason: "new broker was already started",
+		gatewayResult: "pending",
+	},
+] as const)("gateway startup fences a base legacy $name receipt even when drainReleased is set", async (shape) => {
+	directory = await mkdtemp(join(tmpdir(), `gajaeway-server-base-released-legacy-${shape.name}-`));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+	};
+	const restartId = `base-released-legacy-${shape.name}`;
+	const baseReceipt = {
+		id: restartId,
+		trigger: "update",
+		state: shape.state,
+		drainPrepared: true,
+		drainReleased: true,
+		platform: "darwin",
+		requestedAt: "2026-12-17T00:00:00.000Z",
+		steps: [
+			{
+				label: "dev.gajaeway.broker",
+				result: "failed",
+				detail: shape.brokerDetail,
+				brokerRecoveryState: "not_attempted",
+				brokerRecoveryReason: shape.brokerRecoveryReason,
+			},
+			{ label: "dev.gajaeway.gateway", result: shape.gatewayResult },
+		],
+	};
+	await writeFile(join(directory, "restart-stack.json"), JSON.stringify(baseReceipt), { mode: 0o600 });
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => "reply",
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	let client: Awaited<ReturnType<typeof connect>> | undefined;
+	try {
+		server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+		client = await connect(config.socketPath);
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		client.send({ v: "0.1", type: "request", id: "held", verb: "gateway.status" });
+		await client.waitForFrame("held");
+		const held = client.frames.find((frame) => frame.id === "held")?.result.readiness;
+		expect(held.ready).toBe(false);
+		expect(held.failure).toMatchObject({ code: "restart_drain_held" });
+		expect(held.failure.detail).toContain(`id=${restartId}`);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "reattach",
+			verb: "gateway.restart.prepare",
+			params: { restartId, waitMs: 0 },
+		});
+		await client.waitForFrame("reattach");
+		expect(client.frames.find((frame) => frame.id === "reattach")?.result).toEqual({ ready: true, drained: true });
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "cancel",
+			verb: "gateway.restart.cancel",
+			params: { restartId },
+		});
+		await client.waitForFrame("cancel");
+		expect(client.frames.find((frame) => frame.id === "cancel")?.result).toEqual({ cancelled: false });
+		client.send({ v: "0.1", type: "request", id: "still-held", verb: "gateway.status" });
+		await client.waitForFrame("still-held");
+		const stillHeld = client.frames.find((frame) => frame.id === "still-held")?.result.readiness;
+		expect(stillHeld.ready).toBe(false);
+		expect(stillHeld.failure).toMatchObject({ code: "restart_drain_held" });
+	} finally {
+		client?.close();
+		await server?.stop();
+		server = undefined;
+	}
+});
+
 test("gateway startup inherits the exact base failed-start broker receipt", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-base-failed-start-broker-"));
 	const config: GatewayConfig = {

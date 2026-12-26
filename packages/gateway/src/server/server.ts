@@ -872,6 +872,10 @@ function restoreCommittedRestartDrain(runtime: Runtime, restartId: string, recov
 }
 
 function parsedReceiptKeepsDrain(receipt: ReceiptRecord): boolean {
+	// A broker-recovery obligation keeps its fence even when an older release
+	// recorded drainReleased after cancelling the drain; otherwise startup could
+	// admit dispatch against an unverified broker replacement.
+	if (receiptRequiresBrokerRecoveryFence(receipt)) return true;
 	if (receipt.drainReleased === true) return false;
 	// An acknowledged owner transfer releases the original id unless a committed
 	// broker replacement still requires its recovery fence.
