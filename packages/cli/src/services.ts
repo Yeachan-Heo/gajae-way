@@ -348,6 +348,8 @@ export function systemdUnitPath(spec: ServiceSpec, unitDir: string): string {
 
 export interface RemoveStaleServicesOptions extends Pick<InstallServicesOptions, "launchAgentsDir" | "unitDir"> {
 	readonly binDir: string;
+	/** Gateway home containing adapter-<platform>.json configuration files. */
+	readonly home: string;
 	readonly platform: ServicePlatform;
 	readonly uid?: number;
 	readonly env?: NodeJS.ProcessEnv;
@@ -355,7 +357,7 @@ export interface RemoveStaleServicesOptions extends Pick<InstallServicesOptions,
 	readonly run: ServiceCommandRunner;
 }
 
-/** Stops and removes service definitions whose executable is no longer installed. */
+/** Stops and removes service definitions whose executable or adapter configuration is no longer present. */
 export async function removeStaleServices(options: RemoveStaleServicesOptions): Promise<void> {
 	const env = options.env ?? process.env;
 	const userHome = env.HOME || homedir();
@@ -366,7 +368,10 @@ export async function removeStaleServices(options: RemoveStaleServicesOptions): 
 	const expandedDefinitionDir = expandHome(definitionDir, userHome);
 	const staleDefinitions: Array<{ readonly label: string; readonly path: string; readonly unitName: string }> = [];
 	for (const spec of SERVICE_SPECS) {
-		if (await Bun.file(join(options.binDir, spec.binary)).exists()) continue;
+		const binaryInstalled = await Bun.file(join(options.binDir, spec.binary)).exists();
+		const adapterConfig = adapterConfigPath(options.home, spec.id);
+		const adapterConfigured = adapterConfig === undefined || (await Bun.file(adapterConfig).exists());
+		if (binaryInstalled && adapterConfigured) continue;
 		const path =
 			options.platform === "darwin"
 				? launchAgentPlistPath(spec, expandedDefinitionDir)
