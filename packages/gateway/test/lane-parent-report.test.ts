@@ -3093,6 +3093,84 @@ test("a tool-using reply is rewritten from the held text without replaying the t
 	expect(chatMessages(f).map((message) => message.payload.text)).toEqual(["수정 내용과 판정 결과를 확인했습니다."]);
 });
 
+test("new messages stay pending instead of steering into a rewrite-only turn", async () => {
+	const origin: OriginRef = { platform: "discord", kind: "channel", conversationId: "ko-rewrite-steer-source" };
+	const f = await fixture({
+		ownerTarget: origin,
+		channels: { "ko-rewrite-steer-source": { engagement: "open" as const, audience: "all" as const } },
+	});
+	const persona = await startPersonaTurn(f, origin, "ko-rewrite-steer-human", "한국어로 보고해 주세요.");
+	f.port.complete(persona.opRef, "修正内容と判定結果の独立確認も始めました。");
+	const rewrite = (
+		await eventually(
+			() => f.port.sends,
+			(sends) => sends.some((send) => send.text.includes("Rewrite that reply now in Korean only")),
+			"rewrite request",
+		)
+	).find((send) => send.text.includes("Rewrite that reply now in Korean only"))!;
+	const sendsBeforeSecond = f.port.sends.length;
+	const second = await f.client.request("chat.send", {
+		origin,
+		messageId: "ko-rewrite-steer-next",
+		text: "두 번째 요청도 처리해 주세요.",
+		engagement: { mentioned: true, group: true, authorId: "human-1", authorName: "Alice" },
+	});
+	expect(second.error).toBeUndefined();
+	await Bun.sleep(50);
+	expect(f.port.steers).toHaveLength(0);
+	expect(f.port.sends).toHaveLength(sendsBeforeSecond);
+	f.port.complete(rewrite.opRef, "확인했습니다.");
+	const secondSend = await eventually(
+		() => f.port.sends.at(-1),
+		(send) => f.port.sends.length > sendsBeforeSecond && send?.text.includes("두 번째 요청도 처리해 주세요.") === true,
+		"second request dispatched after the rewrite",
+	);
+	expect(secondSend!.opRef).not.toBe(rewrite.opRef);
+	expect(secondSend!.disableTools).toBeUndefined();
+	f.port.complete(secondSend!.opRef, "두 번째 요청도 확인했습니다.");
+	await eventually(
+		() => chatMessages(f),
+		(messages) => messages.some((message) => message.payload.text === "두 번째 요청도 확인했습니다."),
+		"second reply after the rewrite",
+	);
+});
+
+test("a rewrite with fewer parts keeps threading without appending rejected prose", async () => {
+	const origin: OriginRef = { platform: "slack", kind: "channel", conversationId: "C_REWRITE_TWO" };
+	const f = await fixture({
+		ownerTarget: origin,
+		channels: { "slack:C_REWRITE_TWO": { engagement: "open" as const, audience: "all" as const } },
+	});
+	const persona = await startPersonaTurn(f, origin, "1700000000.000800", "한국어로 보고해 주세요.");
+	f.port.complete(
+		persona.opRef,
+		"[REPLY:1700000000.000801] 修正内容を確認しました。\n[BREAK]\n[REPLY:1700000000.000802] 追加の確認も必要です。",
+	);
+	const rewrite = (
+		await eventually(
+			() => f.port.sends,
+			(sends) => sends.some((send) => send.text.includes("Rewrite that reply now in Korean only")),
+			"two-target rewrite request",
+		)
+	).find((send) => send.text.includes("Rewrite that reply now in Korean only"))!;
+	f.port.complete(rewrite.opRef, "수정 내용을 확인했습니다.");
+	const sourceMessages = await eventually(
+		() => chatMessages(f).filter((message) => message.payload.origin.conversationId === "C_REWRITE_TWO"),
+		(messages) => messages.some((message) => message.payload.text === "수정 내용을 확인했습니다."),
+		"rewritten reply with preserved threading",
+	);
+	const corrected = sourceMessages.filter((message) => message.payload.text === "수정 내용을 확인했습니다.");
+	expect(corrected).toHaveLength(1);
+	expect(corrected[0]!.payload.replyToMessageId).toBe("1700000000.000801");
+	expect(
+		sourceMessages.some(
+			(message) =>
+				String(message.payload.text ?? "").includes("追加の確認も必要です。") ||
+				message.payload.text === KO_CATALOG["reply.withheld.language"],
+		),
+	).toBe(false);
+});
+
 test("a rewrite that still violates the language guard delivers the held answer with a localized note", async () => {
 	const origin: OriginRef = { platform: "discord", kind: "channel", conversationId: "ko-rewrite-fallback-source" };
 	const f = await fixture({

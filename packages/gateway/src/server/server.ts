@@ -4702,20 +4702,13 @@ function mergeHeldReactions(text: string, reactions: ReadonlySet<string>): strin
 	return body ? `${combined.join(" ")} ${body}` : combined.join(" ");
 }
 
-interface HeldReplyTargetRecord {
-	readonly target: string;
-	readonly body: string;
-}
-
-function heldReplyTargetsFromText(text: string): HeldReplyTargetRecord[] {
-	const records: HeldReplyTargetRecord[] = [];
+function heldReplyTargetsFromText(text: string): string[] {
+	const targets: string[] = [];
 	for (const part of text.split(/\n\s*\[BREAK\]\s*\n?/)) {
 		const match = part.match(/\[REPLY:([^\]\s]+)\]/);
-		if (!match?.[1]) continue;
-		const body = part.replace(/\s*\[REPLY:[^\]\s]+\]\s*/g, " ").trim();
-		records.push({ target: match[1], body });
+		if (match?.[1]) targets.push(match[1]);
 	}
-	return records;
+	return targets;
 }
 
 function prefixReplyTarget(part: string, target: string): string {
@@ -4725,22 +4718,18 @@ function prefixReplyTarget(part: string, target: string): string {
 	return `${reactionPrefix}[REPLY:${target}]${body ? ` ${body}` : ""}`;
 }
 
-function applyHeldReplyTargets(text: string, targets: readonly HeldReplyTargetRecord[]): string {
+function applyHeldReplyTargets(text: string, targets: readonly string[]): string {
 	if (targets.length === 0) return text;
 	// An explicit terminal reply target always wins over a target remembered from
 	// a held part; only a reply without one inherits the held threading.
 	if (/\[REPLY:[^\]\s]+\]/.test(text)) return text;
 	const parts = text.split(/\n\s*\[BREAK\]\s*\n?/);
-	const routed = parts.map((part, index) => {
-		const record = targets[index];
-		return record ? prefixReplyTarget(part, record.target) : part;
-	});
-	for (let index = parts.length; index < targets.length; index++) {
-		const record = targets[index];
-		if (!record?.body) continue;
-		routed.push(prefixReplyTarget(record.body, record.target));
-	}
-	return routed.join("\n[BREAK]\n");
+	// Route only parts that exist. Never append a held part's original body here:
+	// it may be rejected prose a language-guard rewrite replaced, and re-adding it
+	// would fail the final guard.
+	return parts
+		.map((part, index) => (targets[index] ? prefixReplyTarget(part, targets[index]!) : part))
+		.join("\n[BREAK]\n");
 }
 
 async function createInboundTurnLifecycle(
@@ -5420,39 +5409,35 @@ async function createInboundTurnLifecycle(
 		if (list.length === 0) options.database.core.metaDelete(metaKey);
 		else options.database.core.metaSet(metaKey, JSON.stringify(list));
 	};
-	const readHeldReplyTargets = (metaKey = heldReplyTargetsMetaKey): Map<string, HeldReplyTargetRecord> => {
-		const records = new Map<string, HeldReplyTargetRecord>();
+	const readHeldReplyTargets = (metaKey = heldReplyTargetsMetaKey): Set<string> => {
+		const targets = new Set<string>();
 		const raw = options.database.core.metaGet(metaKey);
-		if (!raw) return records;
+		if (!raw) return targets;
 		try {
 			const parsed = JSON.parse(raw) as unknown;
-			if (!Array.isArray(parsed)) return records;
+			if (!Array.isArray(parsed)) return targets;
 			for (const entry of parsed) {
 				if (typeof entry === "string" && entry) {
-					records.set(entry, { target: entry, body: "" });
+					targets.add(entry);
 					continue;
 				}
 				if (!entry || typeof entry !== "object") continue;
-				const { target, body } = entry as { target?: unknown; body?: unknown };
-				if (typeof target !== "string" || !target || typeof body !== "string") continue;
-				records.set(target, { target, body });
+				const { target } = entry as { target?: unknown };
+				if (typeof target === "string" && target) targets.add(target);
 			}
 		} catch {
-			return records;
+			return targets;
 		}
-		return records;
+		return targets;
 	};
 	const heldFiles = new Set<string>(readMetaList(heldFilesMetaKey));
 	const heldNativeMedia = new Set<string>(readMetaList(heldMediaMetaKey));
 	const heldReplyTargets = readHeldReplyTargets();
 	const heldReactions = new Set<string>(readMetaList(heldReactionsMetaKey));
-	const writeHeldReplyTargets = (metaKey = heldReplyTargetsMetaKey) => {
-		if (heldReplyTargets.size === 0) options.database.core.metaDelete(metaKey);
-		else options.database.core.metaSet(metaKey, JSON.stringify([...heldReplyTargets.values()]));
-	};
+	const writeHeldReplyTargets = (metaKey = heldReplyTargetsMetaKey) => writeMetaList(metaKey, heldReplyTargets);
 	const writeHeldReactions = () => writeMetaList(heldReactionsMetaKey, heldReactions);
 	const applyHeldProtocol = (text: string): string =>
-		applyHeldReplyTargets(mergeHeldReactions(text, heldReactions), [...heldReplyTargets.values()]);
+		applyHeldReplyTargets(mergeHeldReactions(text, heldReactions), [...heldReplyTargets]);
 	const clearHeldProtocol = () => {
 		if (heldReplyTargets.size > 0) {
 			heldReplyTargets.clear();
@@ -5857,11 +5842,9 @@ async function createInboundTurnLifecycle(
 				replyTarget = undefined;
 			}
 			const replyTo = replyTarget || inboundThreadRoot;
-			if (source === "held" && replyTarget) {
-				if (!heldReplyTargets.has(replyTarget)) {
-					heldReplyTargets.set(replyTarget, { target: replyTarget, body });
-					writeHeldReplyTargets();
-				}
+			if (source === "held" && replyTarget && !heldReplyTargets.has(replyTarget)) {
+				heldReplyTargets.add(replyTarget);
+				writeHeldReplyTargets();
 			}
 			planned.push({ body, ...(replyTo ? { replyTo } : {}), ...(refusedPost ? { refusedPost: true } : {}) });
 		}
@@ -6675,16 +6658,12 @@ async function createInboundTurnLifecycle(
 
 			const targetReplyTargetsMetaKey = `held-reply-targets:${nextOpRef}`;
 			const sourceReplyTargets = readHeldReplyTargets(heldReplyTargetsMetaKey);
-			for (const record of heldReplyTargets.values()) {
-				if (!sourceReplyTargets.has(record.target)) sourceReplyTargets.set(record.target, record);
-			}
-			for (const record of heldReplyTargetsFromText(rejectedLocal)) {
-				if (!sourceReplyTargets.has(record.target)) sourceReplyTargets.set(record.target, record);
-			}
+			for (const target of heldReplyTargets) sourceReplyTargets.add(target);
+			for (const target of heldReplyTargetsFromText(rejectedLocal)) sourceReplyTargets.add(target);
 			if (sourceReplyTargets.size > 0) {
 				const targetReplyTargets = readHeldReplyTargets(targetReplyTargetsMetaKey);
-				for (const [recordKey, record] of sourceReplyTargets) targetReplyTargets.set(recordKey, record);
-				options.database.core.metaSet(targetReplyTargetsMetaKey, JSON.stringify([...targetReplyTargets.values()]));
+				for (const target of sourceReplyTargets) targetReplyTargets.add(target);
+				writeMetaList(targetReplyTargetsMetaKey, targetReplyTargets);
 			}
 			options.database.core.metaDelete(heldReplyTargetsMetaKey);
 

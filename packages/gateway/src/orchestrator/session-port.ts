@@ -2688,7 +2688,12 @@ export class BrokerSessionPort implements SessionPort {
 
 	async #isolateTools(input: { sessionId: string; repo: string; relay?: TailHandle }): Promise<void> {
 		const key = toolIsolationMetaKey(input.sessionId);
-		if (this.#database.core.metaGet(key) !== undefined) return;
+		if (this.#database.core.metaGet(key) !== undefined) {
+			// A saved snapshot can survive a crash between recording it and the host
+			// receiving the disable request. Reapply isolation before every rewrite send.
+			await this.#setActiveToolNames({ ...input, names: [] });
+			return;
+		}
 		const names = await this.#listActiveToolNames(input);
 		this.#database.core.metaSet(key, JSON.stringify(names));
 		try {

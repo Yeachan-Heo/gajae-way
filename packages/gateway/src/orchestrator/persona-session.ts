@@ -5959,6 +5959,9 @@ class OriginActor {
 		// can start a fresh trigger turn. This ensures mentions and other new messages
 		// always get a reply, not silently absorbed into a dead op (fix for #405).
 		if (this.#holdSweeps.has(current.turn.opRef)) return;
+		// A rewrite-only turn carries only the held reply and forbids tools; new work
+		// stays pending until it finishes instead of being consumed as its steer.
+		if (current.lifecycle.rewriteOnly) return;
 		// Steers whose transport tore before an answer are resolved first, on
 		// the same clientRef, before any new row is issued behind them.
 		for (const held of this.#manager.database.inbox.steersHeld(current.turn.opRef))

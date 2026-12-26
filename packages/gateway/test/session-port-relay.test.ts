@@ -259,6 +259,40 @@ test("a rewrite-only send snapshots active tools, clears them before turn.prompt
 	await f.handle.close();
 });
 
+test("a recovered rewrite snapshot reapplies tool isolation before turn.prompt", async () => {
+	const f = await fixture({
+		mode: "answer",
+		relayReply: (request) => {
+			if (request.operation === "tools.active.set") return { ok: true, result: { changed: true } };
+			if (request.operation === "turn.prompt")
+				return { ok: true, result: { accepted: true, clientRef: request.input.clientRef } };
+			throw new Error(`unexpected relay operation ${request.operation}`);
+		},
+		cliReply: () => {
+			throw new Error("CLI must not run");
+		},
+	});
+	database!.core.metaSet("tool-isolation:sdk-1", JSON.stringify(["read", "bash"]));
+	await f.port.send({
+		sessionId: "sdk-1",
+		repo: f.repo,
+		text: "recovered rewrite only",
+		opRef: "gw-recovered-rewrite-tools",
+		relay: f.handle,
+		disableTools: true,
+	});
+	expect(f.relay.requests.map((request) => request.operation)).toEqual(["tools.active.set", "turn.prompt"]);
+	expect(f.relay.requests[0]).toMatchObject({ operation: "tools.active.set", input: { names: [] } });
+	expect(JSON.parse(database!.core.metaGet("tool-isolation:sdk-1") ?? "null")).toEqual(["read", "bash"]);
+	await f.port.restoreTools({ sessionId: "sdk-1", repo: f.repo, relay: f.handle });
+	expect(f.relay.requests.at(-1)).toMatchObject({
+		operation: "tools.active.set",
+		input: { names: ["read", "bash"] },
+	});
+	expect(database!.core.metaGet("tool-isolation:sdk-1")).toBeUndefined();
+	await f.handle.close();
+});
+
 test("transcript.list pages over the relay with the host's continuationCursor as the top-level cursor", async () => {
 	const f = await fixture({
 		mode: "answer",
