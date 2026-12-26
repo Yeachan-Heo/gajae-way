@@ -432,6 +432,17 @@ export interface SessionPort {
 	ensureSessionPrincipal?(input: { sessionId: string; repo: string; originKey: string; epoch: number }): Promise<void>;
 	send(input: SessionSendInput): Promise<SendReceipt>;
 	steer(input: SessionSteerInput): Promise<void>;
+	/**
+	 * Aborts the session's active turn and its owned work through the broker's
+	 * operator terminal abort route, which gjc honors across connections.
+	 * `aborted` is true only when gjc acknowledged `turn: "stopped"`; `ownedWork`
+	 * carries gjc's owned-work disposition (which may be `uncertain` or absent).
+	 * Root-turn settlement alone is not proof that owned work stopped: callers
+	 * that need quiescence must require `ownedWork: "stopped"`. A definitive
+	 * no-effect reply resolves `aborted: false`; an uncertain outcome throws:
+	 * the abort may or may not have landed.
+	 */
+	abortTurn(input: SessionAbortInput): Promise<SessionAbortOutcome>;
 	setModel(input: {
 		sessionId: string;
 		repo: string;
@@ -579,6 +590,16 @@ export interface SessionSendInput {
 	readonly onRebuildOmitted?: () => void;
 	readonly model?: GjcModelSelection;
 	readonly codingRegister?: boolean;
+	/**
+	 * Ask gjc to hold this turn open while jobs launched with `await: true` run, and
+	 * to feed their results back into the same turn (gjc `turn.prompt` input
+	 * `holdAwaitedJobs: true`). Without it gjc ends the turn at the launch and
+	 * delivers the results in a later run. Work lanes set it so the attempt ends
+	 * with the model's final reply; persona turns leave it unset. The port only
+	 * sends the field when the session runtime also accepts the conditional
+	 * terminal abort needed to release an over-limit hold safely.
+	 */
+	readonly holdAwaitedJobs?: boolean;
 	/** How long a `busy` refusal is retried before it surfaces as a failure. */
 	readonly busyWaitMs?: number;
 	/** Absolute deadline (epoch ms) after which no prompt may be accepted, including after busy re-arms. */
@@ -608,6 +629,39 @@ export interface SessionSteerInput {
 	readonly relay?: TailHandle;
 	/** Durable local fence invoked synchronously after attachment/readiness and before the steer write. */
 	readonly beforeWrite?: () => void;
+}
+
+export interface SessionAbortInput {
+	readonly sessionId: string;
+	readonly repo: string;
+	/** The open attempt's operation ref; scopes the terminal-abort idempotency key. */
+	readonly opRef: string;
+	/**
+	 * Attempt-local abort sequence. Retries of an uncertain/thrown abort keep the
+	 * sequence so gjc replays that outcome; it advances after a definitive
+	 * no-effect reply or a resumed hold so a later abort reaches gjc fresh.
+	 */
+	readonly abortSeq: number;
+	/** Host turn identity the conditional abort must match at effect admission. */
+	readonly expectedTurnId: string;
+	/**
+	 * Monotonic awaited-jobs hold generation the conditional abort must match.
+	 * A resume advances the generation, so an in-flight abort must return no
+	 * effect instead of stopping the resumed root turn.
+	 */
+	readonly expectedHoldGeneration: number;
+}
+
+export interface SessionAbortOutcome {
+	readonly aborted: boolean;
+	/** gjc's owned-work disposition for an acknowledged terminal abort. */
+	readonly ownedWork?: string;
+	/**
+	 * True when the runtime rejected the conditional abort fields before any
+	 * effect. Callers must never retry without the condition; they keep failing
+	 * closed for an operator instead of sending an unconditional abort.
+	 */
+	readonly conditionalUnsupported?: boolean;
 }
 
 export interface WorkerOutputInput {
@@ -859,6 +913,13 @@ export interface BrokerSessionPortOptions {
 	readonly gjcVersion?: () => string | undefined;
 	/** Called after a host is launched or resumed with the current principal credential. */
 	readonly onSessionPrincipalDelivered?: () => void;
+	/**
+	 * Whether the live gjc runtime accepts the conditional terminal turn.abort
+	 * fields. Boot derives this from the detected runtime version; without a
+	 * provider the port withholds `holdAwaitedJobs` rather than create a hold it
+	 * cannot safely release.
+	 */
+	readonly conditionalAbortSupported?: () => boolean;
 }
 
 const DEFAULT_REQUEST_WAIT_MS = 30 * 60_000;
@@ -978,6 +1039,7 @@ export class BrokerSessionPort implements SessionPort {
 	readonly #signaledHosts = new Map<string, SignaledHost>();
 	readonly #authority: BrokerAuthority;
 	readonly #onSessionPrincipalDelivered?: () => void;
+	readonly #conditionalAbortSupported: () => boolean;
 	/** Broker generation whose GJC rejected the exit receipt operations as unknown. */
 	#exitReceiptsUnsupportedGeneration: number | undefined;
 
@@ -986,6 +1048,7 @@ export class BrokerSessionPort implements SessionPort {
 		this.#database = options.database;
 		this.#authority = { ...options.authority };
 		this.#onSessionPrincipalDelivered = options.onSessionPrincipalDelivered;
+		this.#conditionalAbortSupported = options.conditionalAbortSupported ?? (() => false);
 		this.#database.bindings.assertAuthority(this.#authority);
 		const run: CliRunner = async (args, commandOptions) => {
 			this.#database.bindings.assertAuthority(this.#authority);
@@ -2193,6 +2256,8 @@ export class BrokerSessionPort implements SessionPort {
 		// intents reconcile the same clientRef and never resend on unknown.
 		// The hash covers every field that shapes the turn, so an op ref reused
 		// with the same text but another preamble or model is a different prompt.
+		// `holdAwaitedJobs` is a fixed property of the calling path (work lane), not
+		// part of the prompt, so a replayed intent still matches across an upgrade.
 		const promptIdentity = input.images?.length
 			? [input.text, input.systemPreamble ?? null, input.model ?? null, input.images]
 			: [input.text, input.systemPreamble ?? null, input.model ?? null];
@@ -2268,6 +2333,11 @@ export class BrokerSessionPort implements SessionPort {
 				throw error;
 			}
 		}
+		const holdAwaitedJobs = input.holdAwaitedJobs === true && this.#conditionalAbortSupported();
+		if (input.holdAwaitedJobs === true && !holdAwaitedJobs)
+			console.error(
+				`session_hold_awaited_jobs_withheld session=${input.sessionId} reason=conditional_abort_unsupported`,
+			);
 		// The prompt is submitted on the session's resident relay so that the
 		// connection OWNS the turn: the host streams the turn's content only to
 		// the connection that submitted it. A caller without a relay gets one
@@ -2336,6 +2406,7 @@ export class BrokerSessionPort implements SessionPort {
 							text,
 							clientRef: input.opRef,
 							...(input.images?.length ? { images: input.images } : {}),
+							...(holdAwaitedJobs ? { holdAwaitedJobs: true } : {}),
 						},
 						{
 							beforeWrite: () => {
@@ -2515,6 +2586,76 @@ export class BrokerSessionPort implements SessionPort {
 		}
 		if (!isSteerAccepted(body))
 			throw new GjcCliError("gjc sdk turn.steer acceptance unavailable", 0, "", { code: "receipt_identity_mismatch" });
+	}
+
+	async abortTurn(input: SessionAbortInput): Promise<SessionAbortOutcome> {
+		if (inSweep()) return await sweepControl(() => this.abortTurn(input));
+		this.#assertOwned(input);
+		assertControlAllowed("turn.abort", { operatorApproval: true });
+		// gjc's relay `turn.abort` in turn mode is owner-only; a reconnecting
+		// relay is a different connection and gets `no_active_turn`. The broker
+		// operator route injects the host's abort capability and overrides
+		// connection ownership, so this abort lands after a relay reopen or
+		// gateway recovery. The operator CLI requires --confirm. Scope `owned`
+		// stops the awaited jobs too; scope `turn` would leave them running and
+		// gjc could start a successor turn after this attempt has settled.
+		// `turn: "stopped"` proves only the root turn stopped; the returned
+		// `ownedWork` disposition (`stopped` vs `uncertain`) is the settlement
+		// proof and belongs to the work-lane acknowledgement decision.
+		//
+		// The request also carries the expected turn and hold generation for the
+		// host-side atomic conditional abort contract (gajae-code issue #8740).
+		// Pinned gjc 0.23.3's C04 terminal turn.abort accepts only
+		// mode/scope/operator, so it rejects this conditional request before any
+		// effect. That specific refusal is returned as `conditionalUnsupported`;
+		// callers must never retry with an unconditional abort.
+		//
+		// gjc durably records the outcome under the idempotency key, so the key
+		// includes the caller's abort sequence: uncertain retries keep the same
+		// sequence to replay, while a definitive no-effect reply or resumed hold
+		// advances it so the next abort is a fresh gjc request.
+		const key = `gw-held-wait-abort-${createHash("sha256")
+			.update(`${input.sessionId}\u0000${input.opRef}\u0000${input.abortSeq}`)
+			.digest("hex")}`;
+		let result: unknown;
+		try {
+			result = parseEnvelope<unknown>(
+				await this.#cli(
+					[
+						"sdk",
+						"session",
+						"raw",
+						"control",
+						input.sessionId,
+						"--op",
+						"turn.abort",
+						"--json-input",
+						JSON.stringify({
+							mode: "terminal",
+							scope: "owned",
+							operator: true,
+							expectedTurnId: input.expectedTurnId,
+							expectedHoldGeneration: input.expectedHoldGeneration,
+						}),
+						"--confirm",
+						"--idempotency-key",
+						key,
+					],
+					{ timeoutMs: 30_000 },
+				),
+				"turn.abort",
+			);
+		} catch (error) {
+			if (isConditionalAbortUnsupportedError(error)) return { aborted: false, conditionalUnsupported: true };
+			throw error;
+		}
+		const body = workerRecord(result);
+		if (body?.ok !== true || typeof body.turn !== "string")
+			throw new GjcCliError("gjc sdk turn.abort receipt unavailable", 0, "", { code: "receipt_identity_mismatch" });
+		const ownedWork = typeof body.ownedWork === "string" ? body.ownedWork : undefined;
+		if (body.turn === "stopped") return { aborted: true, ...(ownedWork === undefined ? {} : { ownedWork }) };
+		if (["no_active_turn", "no_effect", "no_store"].includes(body.turn)) return { aborted: false };
+		throw new GjcCliError("gjc sdk turn.abort outcome uncertain", 0, "", { code: "abort_uncertain" });
 	}
 
 	async setModel(input: {
@@ -3777,6 +3918,18 @@ function sdkErrorCode(error: unknown): string | undefined {
 function stableErrorCode(value: unknown): string | undefined {
 	if (typeof value !== "string" || !/^[a-z0-9_.-]{1,64}$/i.test(value)) return undefined;
 	return value;
+}
+
+function isConditionalAbortUnsupportedError(error: unknown): boolean {
+	const details = recordOf(error instanceof GjcCliError ? error.details : undefined);
+	const candidates = [
+		details?.message,
+		error instanceof GjcCliError ? error.stderr : undefined,
+		error instanceof Error ? error.message : undefined,
+	];
+	return candidates.some(
+		(candidate) => typeof candidate === "string" && /Unknown turn\.abort terminal field/i.test(candidate),
+	);
 }
 
 /**

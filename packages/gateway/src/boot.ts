@@ -17,6 +17,7 @@ import {
 	readPinnedGjcVersion,
 	waitForBroker,
 } from "./orchestrator/broker";
+import { gjcSupportsConditionalTerminalAbort } from "./orchestrator/gjc-contract";
 import { linkOpenEscalatedHoldNotices } from "./orchestrator/persona-session";
 import { sanitizeDiagnostic } from "./orchestrator/rebind";
 import { BrokerSessionPort } from "./orchestrator/session-port";
@@ -213,6 +214,7 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 				authority,
 				brokerGeneration: () => supervisor.generation,
 				gjcVersion: () => supervisor.gjcVersion,
+				conditionalAbortSupported: () => gjcSupportsConditionalTerminalAbort(supervisor.gjcVersion),
 			});
 			const close = async (reason?: string) => {
 				try {

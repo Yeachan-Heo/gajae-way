@@ -285,6 +285,8 @@ for (const [work, field] of [
 	[{ maxLanes: 10_001 }, "work.maxLanes"],
 	[{ maxLanes: 1.5 }, "work.maxLanes"],
 	[{ idleRetireMs: 1_000 }, "work.idleRetireMs"],
+	[{ heldWaitLimitMs: 1_000 }, "work.heldWaitLimitMs"],
+	[{ heldWaitLimitMs: 1.5 }, "work.heldWaitLimitMs"],
 	[{ foo: 1 }, "work"],
 ] as const) {
 	test(`rejects invalid work configuration ${JSON.stringify(work)}`, () => {

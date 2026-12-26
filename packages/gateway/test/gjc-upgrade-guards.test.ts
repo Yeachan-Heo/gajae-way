@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { CliRunner } from "@gajae-gateway/subsession";
 import {
 	gjcMaySupportSessionExitReceipts,
+	gjcSupportsConditionalTerminalAbort,
 	isSessionGoneCode,
 	isVerifiedGjcVersion,
 } from "../src/orchestrator/gjc-contract";
@@ -40,6 +41,15 @@ test("the verified gjc range is inclusive of every patch of the ceiling minor an
 	expect(isVerifiedGjcVersion("0.24.0")).toBe(false);
 	expect(isVerifiedGjcVersion("1.0.0")).toBe(false);
 	expect(isVerifiedGjcVersion("not a version")).toBe(false);
+});
+
+test("conditional terminal abort is enabled only for a gjc runtime that validates both fields", () => {
+	expect(gjcSupportsConditionalTerminalAbort(undefined)).toBe(false);
+	expect(gjcSupportsConditionalTerminalAbort("0.23.3")).toBe(false);
+	expect(gjcSupportsConditionalTerminalAbort("0.23.4")).toBe(false);
+	expect(gjcSupportsConditionalTerminalAbort("0.23.5")).toBe(true);
+	expect(gjcSupportsConditionalTerminalAbort("0.24.0")).toBe(true);
+	expect(gjcSupportsConditionalTerminalAbort("not a version")).toBe(false);
 });
 
 test("every gjc spelling of a dropped session is one session-gone code", () => {

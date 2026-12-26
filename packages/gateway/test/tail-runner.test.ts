@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import {
+	decodeStreamFrame,
 	isUnwrittenRelayRequest,
 	MAX_RELAY_REQUEST_FRAME_BYTES,
 	RelayClosedError,
@@ -94,6 +95,37 @@ test("request frames enforce the UTF-8 byte limit before writing and keep the re
 		relay.streams[0]!.written.filter((frame) => frame.type === "control_request").map((frame) => frame.id),
 	).toEqual(["gw-0-1", "gw-0-2"]);
 	await handle.close();
+});
+
+test("decodes real gjc awaited-jobs notice frames from the relay stream", () => {
+	for (const source of ["awaited-jobs-wait", "awaited-jobs-resume"] as const) {
+		const frame = {
+			type: "event",
+			kind: "notice",
+			commandId: "cmd-1",
+			turnId: "turn-1",
+			payload: {
+				event_type: "notice",
+				event: {
+					type: "notice",
+					level: "info",
+					message: source === "awaited-jobs-wait" ? "Waiting for awaited jobs." : "Awaited job wait released.",
+					source,
+				},
+			},
+		};
+		expect(decodeStreamFrame(frame)).toEqual([
+			{
+				kind: "notice",
+				rawKind: "notice",
+				commandId: "cmd-1",
+				turnId: "turn-1",
+				payload: { source },
+				steerEcho: false,
+				idle: false,
+			},
+		]);
+	}
 });
 
 test("passive observer attach uses only free capacity and never evicts an existing handle", async () => {
