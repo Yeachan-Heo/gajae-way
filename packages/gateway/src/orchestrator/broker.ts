@@ -917,11 +917,27 @@ export class GlobalGjcClient {
 				throw new GjcCliOutputLimitError(maxStdoutBytes);
 			return result;
 		}
+		// GJC rejects secret-bearing JSON on argv. Keep the journaled request
+		// byte-identical for retries, but send create/resume credentials via stdin.
+		const cmd = [this.executable, ...args];
+		let stdin: "ignore" | Uint8Array = "ignore";
+		if (
+			args[2] === "raw" &&
+			args[3] === "global" &&
+			args[4] === "--op" &&
+			(args[5] === "session.create" || args[5] === "session.resume")
+		) {
+			const index = cmd.indexOf("--json-input");
+			if (index !== -1) {
+				const [, json] = cmd.splice(index, 2, "--json-input-stdin");
+				stdin = new TextEncoder().encode(json);
+			}
+		}
 		const child = this.#spawn({
-			cmd: [this.executable, ...args],
+			cmd,
 			cwd: this.#cwd,
 			env: this.#env,
-			stdin: "ignore",
+			stdin,
 			stdout: "pipe",
 			stderr: "pipe",
 		});

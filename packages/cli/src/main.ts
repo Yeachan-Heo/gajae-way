@@ -1724,7 +1724,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 					break;
 				}
 				const usage =
-					'usage: gajaeway work run|start <name> [--request INBOUND_ID (start only)] [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--successor-of NAME --source-op REF --source-session ID --acknowledge-unresolved (start only; requires --repo and --base FULL_SHA; no --cwd/--resume)] "<task text>"|status <name> [--progress [--limit N] [--json]]|steer <name> <text>|retire <name>|jobs|answers list [--json] [--offset N]|answers resolve (--delivery ID|--text ANSWER) REQUEST_ID... [--json]|directive add "<text>"|directive list|directive remove <id>|queue add|list|remove|limit';
+					'usage: gajaeway work run|start <name> [--request INBOUND_ID (start only)] [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--successor-of NAME --source-op REF --source-session ID --acknowledge-unresolved (start only; requires --repo and --base FULL_SHA; no --cwd/--resume)] "<task text>"|status <name> [--progress [--limit N] [--json]]|steer <name> <text>|retire <name>|jobs|answers list [--json] [--offset N]|answers resolve (--delivery ID|--text ANSWER) REQUEST_ID... [--json]|directive add "<text>"|directive list|directive remove <id>|queue add|list|remove|limit|dispose <name> --op-ref REF --reason TEXT --evidence REF --key KEY [--dry-run]|quarantine lift <name> --reason TEXT --evidence REF --key KEY [--dry-run]';
 				if (command === "answers") {
 					const { params, json } = parseWorkAnswersArgs(args, process.env.GJC_SESSION_ID?.trim());
 					const client = await connectGatewaySocket(parsed.socket);
@@ -1770,6 +1770,53 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 								}),
 							),
 						);
+					} finally {
+						await client.close();
+					}
+					break;
+				}
+				if (command === "quarantine") {
+					const [action, name, ...flags] = args;
+					const quarantineUsage =
+						"usage: gajaeway work quarantine lift <name> --reason TEXT --evidence REF --key KEY [--dry-run] (set GAJAEWAY_PROGRESS_TOKEN as the operator)";
+					if (action !== "lift" || !name || name.startsWith("--") || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name))
+						throw new Error(quarantineUsage);
+					const values: Record<string, string> = {};
+					let dryRun = false;
+					for (let i = 0; i < flags.length; i++) {
+						const flag = flags[i];
+						if (flag === "--dry-run" && !dryRun) {
+							dryRun = true;
+							continue;
+						}
+						const value = flags[i + 1];
+						if (
+							!flag ||
+							!value ||
+							!["--reason", "--evidence", "--key"].includes(flag) ||
+							values[flag] !== undefined ||
+							!value.trim() ||
+							value.startsWith("--")
+						)
+							throw new Error(quarantineUsage);
+						values[flag] = value;
+						i++;
+					}
+					const reason = values["--reason"];
+					const evidence = values["--evidence"];
+					const key = values["--key"];
+					if (!reason || !evidence || !key) throw new Error(quarantineUsage);
+					const client = await connectGatewaySocket(parsed.socket);
+					try {
+						const result = await client.request("work.quarantine.lift", {
+							name,
+							reason,
+							evidence,
+							key,
+							dryRun,
+							operatorToken: process.env.GAJAEWAY_PROGRESS_TOKEN ?? "",
+						});
+						console.log(JSON.stringify(result, null, 2));
 					} finally {
 						await client.close();
 					}

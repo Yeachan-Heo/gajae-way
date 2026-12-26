@@ -4,6 +4,7 @@ import { type OriginRef, parseOriginKey } from "@gajae-gateway/protocol";
 import { parseLaneJobRecord } from "@gajae-gateway/subsession";
 import type { GroupDb, StoreCore } from "../core";
 import { BrokerAuthorityError } from "../errors";
+import { activeQuarantineSql } from "../quarantine-provenance";
 import type { WriteTx } from "../tx";
 
 export interface BrokerAuthority {
@@ -21,6 +22,47 @@ export interface OwnedBrokerBinding {
 
 export type BrokerQuarantineKind = "inbound" | "work" | "monitor";
 export type GjcModelSelection = string | { readonly preset: string };
+
+export interface BrokerQuarantineLift {
+	readonly liftId: number;
+	readonly kind: BrokerQuarantineKind;
+	readonly subjectId: string;
+	readonly quarantineCutoverId: string;
+	readonly cutoverSeq: number;
+	readonly reason: string;
+	readonly evidence: string;
+	readonly key: string;
+	readonly actor: string;
+	readonly at: string;
+}
+
+interface BrokerQuarantineLiftDbRow {
+	readonly lift_id: number;
+	readonly kind: BrokerQuarantineKind;
+	readonly subject_id: string;
+	readonly quarantine_cutover_id: string;
+	readonly cutover_seq: number;
+	readonly reason: string;
+	readonly evidence: string;
+	readonly audit_key: string;
+	readonly lifted_by: string;
+	readonly lifted_at: string;
+}
+
+function brokerQuarantineLift(row: BrokerQuarantineLiftDbRow): BrokerQuarantineLift {
+	return {
+		liftId: row.lift_id,
+		kind: row.kind,
+		subjectId: row.subject_id,
+		quarantineCutoverId: row.quarantine_cutover_id,
+		cutoverSeq: row.cutover_seq,
+		reason: row.reason,
+		evidence: row.evidence,
+		key: row.audit_key,
+		actor: row.lifted_by,
+		at: row.lifted_at,
+	};
+}
 
 export interface ConversationModelRecord {
 	readonly selection: GjcModelSelection;
@@ -480,7 +522,7 @@ export class BindingsGroup {
 					WHERE bound_session_id IS NOT NULL AND state = 'pending'
 					AND message_id NOT IN (SELECT subject_id FROM broker_quarantine WHERE kind = 'inbound')
 					UNION SELECT session_id FROM work_attempt_runtime WHERE settled_at IS NULL
-					AND job_id NOT IN (SELECT subject_id FROM broker_quarantine WHERE kind = 'work')
+					AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE ${activeQuarantineSql("work", "work_attempt_runtime.job_id")})
 				)`)
 			.all() as Array<{ id: string }>;
 		return new Set(rows.map((row) => row.id));
@@ -621,7 +663,86 @@ export class BindingsGroup {
 	}
 
 	isQuarantined(kind: BrokerQuarantineKind, id: string): boolean {
-		return this.#db.prepare("SELECT 1 FROM broker_quarantine WHERE kind = ? AND subject_id = ?").get(kind, id) !== null;
+		return (
+			this.#db.prepare(`SELECT 1 FROM broker_quarantine q WHERE ${activeQuarantineSql(kind, "?")}`).get(id) !== null
+		);
+	}
+
+	quarantineRow(kind: BrokerQuarantineKind, id: string): { readonly cutoverId: string } | undefined {
+		const row = this.#db
+			.prepare("SELECT cutover_id FROM broker_quarantine WHERE kind = ? AND subject_id = ?")
+			.get(kind, id) as { cutover_id: string } | null;
+		return row ? { cutoverId: row.cutover_id } : undefined;
+	}
+
+	latestCutoverSeq(): number {
+		return (
+			(
+				this.#db.prepare("SELECT COALESCE(MAX(rowid), 0) AS seq FROM broker_cutovers").get() as {
+					seq: number;
+				} | null
+			)?.seq ?? 0
+		);
+	}
+
+	activeQuarantineLift(kind: BrokerQuarantineKind, id: string): BrokerQuarantineLift | undefined {
+		const row = this.#db
+			.prepare(
+				`SELECT l.lift_id, l.kind, l.subject_id, l.quarantine_cutover_id, l.cutover_seq,
+					l.reason, l.evidence, l.audit_key, l.lifted_by, l.lifted_at
+				FROM broker_quarantine_lifts l
+				JOIN broker_quarantine q
+					ON q.kind = l.kind AND q.subject_id = l.subject_id AND q.cutover_id = l.quarantine_cutover_id
+				WHERE l.kind = ? AND l.subject_id = ?
+					AND l.cutover_seq >= (SELECT COALESCE(MAX(c.rowid), 0) FROM broker_cutovers c)
+				ORDER BY l.lift_id DESC LIMIT 1`,
+			)
+			.get(kind, id) as BrokerQuarantineLiftDbRow | null;
+		return row ? brokerQuarantineLift(row) : undefined;
+	}
+
+	recordQuarantineLift(
+		tx: WriteTx,
+		input: {
+			readonly kind: BrokerQuarantineKind;
+			readonly subjectId: string;
+			readonly quarantineCutoverId: string;
+			readonly cutoverSeq: number;
+			readonly reason: string;
+			readonly evidence: string;
+			readonly key: string;
+			readonly actor: string;
+			readonly at: string;
+		},
+	): BrokerQuarantineLift {
+		const result = this.#db
+			.prepare(
+				"INSERT INTO broker_quarantine_lifts(kind, subject_id, quarantine_cutover_id, cutover_seq, reason, evidence, audit_key, lifted_by, lifted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+			)
+			.run(
+				tx,
+				input.kind,
+				input.subjectId,
+				input.quarantineCutoverId,
+				input.cutoverSeq,
+				input.reason,
+				input.evidence,
+				input.key,
+				input.actor,
+				input.at,
+			);
+		return {
+			liftId: Number(result.lastInsertRowid),
+			kind: input.kind,
+			subjectId: input.subjectId,
+			quarantineCutoverId: input.quarantineCutoverId,
+			cutoverSeq: input.cutoverSeq,
+			reason: input.reason,
+			evidence: input.evidence,
+			key: input.key,
+			actor: input.actor,
+			at: input.at,
+		};
 	}
 
 	quarantineInvalidWork(tx: WriteTx, jobId: string): void {
@@ -691,7 +812,7 @@ export class BindingsGroup {
 		// Queue identities share the work quarantine but never the lanejob- namespace.
 		const pendingQueue = this.#db
 			.prepare(
-				"SELECT 'queue:' || id AS subject FROM work_queue WHERE state = 'queued' AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'work' AND q.subject_id = 'queue:' || work_queue.id)",
+				`SELECT 'queue:' || id AS subject FROM work_queue WHERE state = 'queued' AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE ${activeQuarantineSql("work", "'queue:' || work_queue.id")})`,
 			)
 			.all() as Array<{ subject: string }>;
 		let openWork = pendingQueue.length;
@@ -712,7 +833,7 @@ export class BindingsGroup {
 			(
 				this.#db
 					.prepare(
-						"SELECT COUNT(*) AS n FROM work_attempt_runtime WHERE settled_at IS NULL AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'work' AND q.subject_id = work_attempt_runtime.job_id)",
+						`SELECT COUNT(*) AS n FROM work_attempt_runtime WHERE settled_at IS NULL AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE ${activeQuarantineSql("work", "work_attempt_runtime.job_id")})`,
 					)
 					.get() as { n: number } | null
 			)?.n ?? 0;
@@ -1081,8 +1202,8 @@ export class BindingsGroup {
 							AND owner.epoch = json_extract(runtime.record_json, '$.epoch')
 							AND owner.repo = json_extract(runtime.record_json, '$.cwd')
 							AND NOT EXISTS (
-								SELECT 1 FROM broker_quarantine quarantine
-								WHERE quarantine.kind = 'work' AND quarantine.subject_id = runtime.job_id
+								SELECT 1 FROM broker_quarantine q
+								WHERE ${activeQuarantineSql("work", "runtime.job_id")}
 							)
 					)
 				)) OR (state = 'pending' AND operation IN ('session.close', 'session.close_if_idle') AND created_at < ?)`,
@@ -1101,6 +1222,15 @@ export class BindingsGroup {
 			)
 			.get(brokerAuthorityKey(authority), operation, scope) as BrokerOperationRow | null;
 		return row ? brokerOperationRecord(row) : undefined;
+	}
+
+	/** Any authority's durable intent for this operation/scope, including pre-cutover authority. */
+	hasPendingBrokerOperation(operation: BrokerOperationKind, scope: string): boolean {
+		return (
+			this.#db
+				.prepare("SELECT 1 FROM broker_operations WHERE operation = ? AND scope = ? AND state = 'pending' LIMIT 1")
+				.get(operation, scope) !== null
+		);
 	}
 
 	/** Observation only (#688): whether any authority holds a durable `busy` refusal for this prompt op-ref. */

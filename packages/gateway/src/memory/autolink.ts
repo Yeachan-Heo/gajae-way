@@ -38,6 +38,8 @@ export interface AutolinkReport {
 }
 
 const MIN_ALIAS_LENGTH = 3;
+/** Longest stretch of scanning between two yields to the gateway event loop. */
+const YIELD_AFTER_MS = 25;
 
 /** Frontmatter block at the very top of a note, if any. */
 function frontmatterEnd(text: string): number {
@@ -130,6 +132,60 @@ export async function buildAliasIndex(
 		.sort((a, b) => b.alias.length - a.alias.length || a.alias.localeCompare(b.alias));
 }
 
+/**
+ * Case fold at least as coarse as the `iu` matching below, so a folded lookup can
+ * only over-select aliases, never miss one.
+ */
+function fold(text: string): string {
+	return text.toLowerCase().toUpperCase().toLowerCase().replaceAll("ς", "σ");
+}
+
+/** Character trie over folded aliases; `positions` are the index entries ending at this node. */
+interface AliasTrie {
+	readonly next: Map<number, AliasTrie>;
+	readonly positions: number[];
+}
+
+/** One trie per alias index, reused for every file of a sweep. */
+const aliasTries = new WeakMap<readonly AliasEntry[], AliasTrie>();
+
+function aliasTrie(index: readonly AliasEntry[]): AliasTrie {
+	let root = aliasTries.get(index);
+	if (root) return root;
+	root = { next: new Map(), positions: [] };
+	for (let position = 0; position < index.length; position++) {
+		const alias = fold((index[position] as AliasEntry).alias);
+		let node = root;
+		for (let at = 0; at < alias.length; at++) {
+			const code = alias.charCodeAt(at);
+			let child = node.next.get(code);
+			if (!child) {
+				child = { next: new Map(), positions: [] };
+				node.next.set(code, child);
+			}
+			node = child;
+		}
+		node.positions.push(position);
+	}
+	aliasTries.set(index, root);
+	return root;
+}
+
+/** Aliases occurring anywhere in `text`, in index order: one pass over the text, not one per alias. */
+function candidateAliases(text: string, index: readonly AliasEntry[]): AliasEntry[] {
+	const root = aliasTrie(index);
+	const folded = fold(text);
+	const found = new Set<number>();
+	for (let start = 0; start < folded.length; start++) {
+		let node = root.next.get(folded.charCodeAt(start));
+		for (let at = start + 1; node; at++) {
+			for (const position of node.positions) found.add(position);
+			node = at < folded.length ? node.next.get(folded.charCodeAt(at)) : undefined;
+		}
+	}
+	return [...found].sort((a, b) => a - b).map((position) => index[position] as AliasEntry);
+}
+
 /** Ranges of `text` that must never be rewritten. */
 function protectedRanges(text: string): Array<[number, number]> {
 	const ranges: Array<[number, number]> = [];
@@ -186,7 +242,10 @@ export function autolinkText(
 	const ranges = protectedRanges(text);
 	const edits: Array<{ start: number; end: number; target: string }> = [];
 	const taken: Array<[number, number]> = [];
-	for (const entry of index) {
+	// Most aliases never occur in a given file. Trying a path, a link lookup and a
+	// regex for every one of them kept a 7,000-note sweep at 100% CPU for longer
+	// than the liveness probe allows, so the sweep was killed and retried forever.
+	for (const entry of candidateAliases(text, index)) {
 		if (entry.path === selfPath) continue;
 		const target = relative(join(selfPath, ".."), entry.path).replaceAll("\\", "/");
 		// One link per target per file, ever: a file that already links this
@@ -241,6 +300,7 @@ export async function autolinkCorpus(root: string, closure?: MemoryClosureQueue)
 	const modifiedFiles: { path: string; rewritten: string; added: number }[] = [];
 
 	// Detect changes (fast path, outside lock)
+	let sliceStartedAt = performance.now();
 	for (let position = 0; position < writableFiles.length; position++) {
 		const path = writableFiles[position] as string;
 		const text = texts.get(path);
@@ -250,7 +310,10 @@ export async function autolinkCorpus(root: string, closure?: MemoryClosureQueue)
 			modifiedFiles.push({ path, rewritten, added });
 			linksAdded += added;
 		}
-		if (position % 20 === 19) await Bun.sleep(0);
+		if (performance.now() - sliceStartedAt >= YIELD_AFTER_MS) {
+			await Bun.sleep(0);
+			sliceStartedAt = performance.now();
+		}
 	}
 
 	if (modifiedFiles.length === 0)
