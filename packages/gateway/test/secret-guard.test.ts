@@ -466,6 +466,18 @@ describe("frames", () => {
 		}
 	});
 
+	test("repeated encoded token prefixes keep redaction time bounded", () => {
+		const g = guard({ sessionPrincipalVerifier: () => false });
+		const prefix = Buffer.from("gwp1.").toString("base64").slice(0, 6);
+		const plausible = Buffer.from("gwp1.AAAAAAAA-").toString("base64").replaceAll("=", "");
+		for (const unit of [prefix, plausible]) {
+			const text = unit.repeat(Math.ceil(400_000 / unit.length));
+			const startedAt = performance.now();
+			expect(g.redact(text).text).toBe(text);
+			expect(performance.now() - startedAt).toBeLessThan(3_000);
+		}
+	});
+
 	test("closed dynamic source does not break redaction", async () => {
 		const directory = tempDir("secret-guard-closed-dynamic-");
 		const store = await Store.open(join(directory, "gateway.db"));

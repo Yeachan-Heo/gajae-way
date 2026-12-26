@@ -38,6 +38,9 @@ const MAX_EXPANDED_DYNAMIC_VALUES = 512;
 const GWP1_TOKEN_RE = /gwp1\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{43}/g;
 const GWP1_REVERSED_RE = /[A-Za-z0-9_-]{43}\.[A-Za-z0-9_-]{8,}\.1pwg/g;
 const GWP1_HEX_RE = /677770312e(?:[0-9a-f]{2}){52,}/gi;
+const GWP1_START_RE = /^gwp1\.[A-Za-z0-9_-]{8}/;
+/** Base64 length of the longest token the verifier accepts (4,096 characters) at any alignment. */
+const MAX_GWP1_BASE64_CHARS = Math.ceil(((4_096 + 2) * 8) / 6);
 /**
  * How the fixed `gwp1.` token prefix reads in base64 at each byte alignment. `marker` holds the
  * characters no neighbouring byte can change; `lead` restores the alignment before decoding.
@@ -666,10 +669,15 @@ export class SecretGuard {
 		}
 		for (const { shift, lead, marker } of GWP1_BASE64_FORMS) {
 			for (let at = normalized.indexOf(marker); at !== -1; at = normalized.indexOf(marker, at + 1)) {
-				const run = /^[A-Za-z0-9+/_-]*/.exec(normalized.slice(at))?.[0] ?? "";
-				const decoded = Buffer.from(lead + run, "base64")
-					.subarray(shift)
-					.toString("latin1");
+				// Bounded work per marker: text that merely repeats markers must stay linear.
+				const decode = (length: number) => {
+					const run = /^[A-Za-z0-9+/_-]*/.exec(normalized.slice(at, at + length))?.[0] ?? "";
+					return Buffer.from(lead + run, "base64")
+						.subarray(shift)
+						.toString("latin1");
+				};
+				if (!GWP1_START_RE.test(decode(24))) continue;
+				const decoded = decode(MAX_GWP1_BASE64_CHARS);
 				const token = decoded.match(GWP1_TOKEN_RE)?.[0];
 				if (!token || !decoded.startsWith(token) || !this.#verifyLiveSessionToken(token)) continue;
 				add(at, Math.ceil(((shift + token.length) * 8) / 6) - lead.length, true);
