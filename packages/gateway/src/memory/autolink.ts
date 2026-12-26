@@ -235,27 +235,32 @@ export function autolinkText(
 ): { text: string; added: number } {
 	if (isGeneratedFile(text)) return { text, added: 0 };
 	// Single pass over the file: protected ranges are computed ONCE and edits are
-	// collected first, then applied back-to-front so offsets stay valid. The
-	// original per-alias rescan was O(aliases x text) and blocked the gateway
-	// event loop for minutes on a 2,400-file corpus (live gaebal-gajae incident:
-	// 90%+ CPU, status/audit timeouts while the sweep ran).
+	// collected first, then applied back-to-front so offsets stay valid. Using a
+	// lowercased substring pre-check skips compiling/running RegExp for aliases
+	// absent from this file (typically >99% of aliases on large corpora).
 	const ranges = protectedRanges(text);
+	const lowerText = text.toLowerCase();
 	const edits: Array<{ start: number; end: number; target: string }> = [];
+	const usedTargets = new Set<string>();
 	const taken: Array<[number, number]> = [];
 	// Most aliases never occur in a given file. Trying a path, a link lookup and a
 	// regex for every one of them kept a 7,000-note sweep at 100% CPU for longer
 	// than the liveness probe allows, so the sweep was killed and retried forever.
 	for (const entry of candidateAliases(text, index)) {
 		if (entry.path === selfPath) continue;
+		const aliasLower = entry.alias.toLowerCase();
+		if (!lowerText.includes(aliasLower)) continue;
 		const target = relative(join(selfPath, ".."), entry.path).replaceAll("\\", "/");
 		// One link per target per file, ever: a file that already links this
 		// canonical note (by hand or by an earlier sweep) is left alone. This is
 		// what makes the sweep idempotent and keeps prose from turning blue.
-		if (text.includes(`](${target})`) || edits.some((edit) => edit.target === target)) continue;
-		const pattern = new RegExp(entry.alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "giu");
-		for (const match of text.matchAll(pattern)) {
-			const start = match.index;
-			const end = start + match[0].length;
+		if (usedTargets.has(target) || text.includes(`](${target})`)) continue;
+		let searchFrom = 0;
+		for (;;) {
+			const start = lowerText.indexOf(aliasLower, searchFrom);
+			if (start < 0) break;
+			const end = start + aliasLower.length;
+			searchFrom = start + 1;
 			if (inRanges(ranges, start, end) || inRanges(taken, start, end)) continue;
 			// Boundaries: prefix-strict (no letter/digit before, so "가재" never
 			// matches inside "웨이가재"), suffix Latin-strict only — Korean particles
@@ -265,6 +270,7 @@ export function autolinkText(
 			const after = text[end] ?? " ";
 			if (/[\p{L}\p{N}_]/u.test(before) || /[A-Za-z0-9_]/.test(after)) continue;
 			edits.push({ start, end, target });
+			usedTargets.add(target);
 			taken.push([start, end]);
 			break; // first occurrence per alias per file
 		}
@@ -345,8 +351,7 @@ export async function autolinkCorpus(root: string, closure?: MemoryClosureQueue)
 		for (const { path, rewritten } of modifiedFiles) await writeFile(join(root, path), rewritten);
 		await regenerateMap(root, registry);
 		const writer = closure.getWriter(root);
-		for (const { path } of modifiedFiles) await writer.stageFiles(path);
-		await writer.stageFiles("MEMORY.md");
+		await writer.stageFiles(...modifiedFiles.map((item) => item.path), "MEMORY.md");
 		return writer.commit(`Memory autolink sweep: ${linksAdded} links in ${filesChanged} files`);
 	});
 

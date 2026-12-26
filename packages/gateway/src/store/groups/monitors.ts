@@ -2431,11 +2431,21 @@ ORDER BY monitor_failures.rowid DESC LIMIT ?`,
 	}
 
 	failures(eventIds: readonly string[]): Map<string, MonitorFailureRow> {
+		const ids = [...new Set(eventIds)];
 		const rows = new Map<string, MonitorFailureRow>();
-		for (const eventId of eventIds) {
-			const row = this.failure(eventId);
-			if (row) rows.set(eventId, row);
-		}
+		if (ids.length === 0) return rows;
+		const matched = this.#db
+			.prepare(
+				`SELECT event_id, code, detail, failed_at, protocol_reason, response_byte_length, response_entry_count, session_id, op_ref
+				 FROM (
+					SELECT event_id, code, detail, failed_at, protocol_reason, response_byte_length, response_entry_count, session_id, op_ref,
+						ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY rowid DESC) AS rn
+					FROM monitor_failures
+					WHERE event_id IN (SELECT value FROM json_each(?))
+				 ) WHERE rn = 1`,
+			)
+			.all(JSON.stringify(ids)) as MonitorFailureRow[];
+		for (const row of matched) rows.set(row.event_id, row);
 		return rows;
 	}
 

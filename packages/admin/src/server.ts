@@ -169,8 +169,14 @@ export function createAdminApp(options: AdminServerOptions): AdminApp {
 				(latestSnapshot.epoch === connectionEpoch && latestSnapshot.state.gateway.reachable)),
 	});
 
+	let pushScheduled = false;
 	const pushSnapshot = (): void => {
-		void stream.reconcile();
+		if (pushScheduled || stream.clientCount === 0) return;
+		pushScheduled = true;
+		queueMicrotask(() => {
+			pushScheduled = false;
+			void stream.reconcile();
+		});
 	};
 
 	const unsubscribe = options.events?.((event, payload) => {

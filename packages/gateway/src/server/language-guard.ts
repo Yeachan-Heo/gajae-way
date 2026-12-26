@@ -170,6 +170,30 @@ function stripCodeStringsAndComments(code: string): string {
 		.replace(/\/\/[^\n]*/g, " ");
 }
 
+/** Linear-time check for a JSON/JS primitive array literal without catastrophic regex backtracking. */
+function isLiteralArray(trimmed: string): boolean {
+	const inner = trimmed.slice(1, -1).trim();
+	if (!inner) return true;
+	const parts = inner.split(",");
+	for (let i = 0; i < parts.length; i++) {
+		const item = parts[i]!.trim();
+		if (!item) {
+			// Allow a single trailing comma (matching the prior grammar).
+			if (i === parts.length - 1) continue;
+			return false;
+		}
+		if (item === "true" || item === "false" || item === "null") continue;
+		if (/^-?\d+(?:\.\d+)?$/.test(item)) continue;
+		if (
+			(item.startsWith('"') && item.endsWith('"') && item.length >= 2) ||
+			(item.startsWith("'") && item.endsWith("'") && item.length >= 2)
+		)
+			continue;
+		return false;
+	}
+	return true;
+}
+
 /**
  * Executable syntax, not ordinary prose punctuation: a fenced or inline English
  * sentence with parentheses/brackets is natural language and must still be
@@ -189,12 +213,8 @@ function hasExecutableCodeSyntax(code: string): boolean {
 	if (/\b[A-Za-z_$][\w$]*\s*=\s*(?![=\s])/.test(syntax)) return true;
 	if (/\breturn\b[^;\n]*;/.test(syntax)) return true;
 	if (/<\/?[A-Za-z][^>\n]*>/.test(syntax)) return true;
-	if (
-		/^\s*\[(?:[\s\n]*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|-?\d+(?:\.\d+)?|true|false|null)[\s\n]*,?)*[\s\n]*\]\s*$/.test(
-			syntax,
-		)
-	)
-		return true;
+	const trimmed = syntax.trim();
+	if (trimmed.startsWith("[") && trimmed.endsWith("]") && isLiteralArray(trimmed)) return true;
 	for (const match of syntax.matchAll(/\b[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\(([^()\n]*)\)/g)) {
 		const args = match[1] ?? "";
 		// "answer(see notes)" is a parenthetical in prose, not a call expression.
