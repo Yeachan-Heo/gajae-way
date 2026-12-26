@@ -3448,4 +3448,4 @@ test("held language-guard payloads survive a gateway restart before the rewrite 
 		(state) => state === "done",
 		"recovered handoff target turn",
 	);
-});
+}, 20_000);

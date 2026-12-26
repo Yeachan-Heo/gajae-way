@@ -49,6 +49,7 @@ export function testOnlyBrokerDependencies(
 	const relays = new Set<Relay>();
 	const reverseReplies = new Map<string, (frame: Record<string, unknown>) => void>();
 	const jobs = new Map<string, number>();
+	const activeTools = new Map<string, string[]>();
 	const jobsUnavailable = new Set<string>();
 	const activityUnavailable = new Set<string>();
 	const activeRuns = new Set<string>();
@@ -200,7 +201,7 @@ export function testOnlyBrokerDependencies(
 			return;
 		}
 		if (frame.type === "control_request") {
-			const input = (frame.input ?? {}) as { text?: unknown; clientRef?: unknown };
+			const input = (frame.input ?? {}) as { text?: unknown; clientRef?: unknown; names?: unknown };
 			if (frame.operation === "turn.prompt") {
 				const opRef = typeof input.clientRef === "string" ? input.clientRef : "";
 				if (!opRef || typeof input.text !== "string")
@@ -235,6 +236,13 @@ export function testOnlyBrokerDependencies(
 					ok: true,
 					result: { accepted: true, status: "accepted", clientRef: input.clientRef },
 				});
+			if (frame.operation === "tools.active.set") {
+				activeTools.set(
+					relay.sessionId,
+					Array.isArray(input.names) ? input.names.filter((name): name is string => typeof name === "string") : [],
+				);
+				return emit(relay, { type: "control_response", id, ok: true, result: { changed: true } });
+			}
 			return emit(relay, { type: "control_response", id, ok: false, error: { code: "unsupported_operation" } });
 		}
 		if (frame.type === "query_request") {
@@ -243,6 +251,13 @@ export function testOnlyBrokerDependencies(
 				const opRef = typeof input.clientRef === "string" ? input.clientRef : undefined;
 				return emit(relay, { type: "query_response", id, ok: true, result: turnResultOf(opRef, relay.sessionId) });
 			}
+			if (frame.query === "tools.list")
+				return emit(relay, {
+					type: "query_response",
+					id,
+					ok: true,
+					page: { items: activeTools.get(relay.sessionId) ?? ["read", "bash", "edit", "write"], complete: true },
+				});
 			return emit(relay, { type: "query_response", id, ok: false, error: { code: "unsupported_query" } });
 		}
 	};
@@ -364,6 +379,27 @@ export function testOnlyBrokerDependencies(
 							]
 						: [],
 			});
+		}
+		if (args.includes("tools.list")) {
+			const sessionId = args[args.indexOf("query") + 1] ?? "";
+			return {
+				exitCode: 0,
+				stdout: JSON.stringify({
+					type: "query_response",
+					ok: true,
+					page: { items: activeTools.get(sessionId) ?? ["read", "bash", "edit", "write"], complete: true },
+				}),
+				stderr: "",
+			};
+		}
+		if (args.includes("tools.active.set")) {
+			const sessionId = args[args.indexOf("control") + 1] ?? "";
+			const input = JSON.parse(argument(args, "--json-input") ?? "{}") as { names?: unknown };
+			activeTools.set(
+				sessionId,
+				Array.isArray(input.names) ? input.names.filter((name): name is string => typeof name === "string") : [],
+			);
+			return success({ changed: true });
 		}
 		if (args.includes("session.exit_receipt")) return success({ receipt: null });
 		if (args.includes("session.acknowledge_exit_receipt")) return success({ acknowledged: true });
