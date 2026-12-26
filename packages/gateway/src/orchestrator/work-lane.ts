@@ -60,6 +60,12 @@ import type { GjcModelSelection, WorkCommonsConfig } from "../config";
 import { buildDeliveryPayload } from "../delivery/delivery";
 import { withMainThreadOperation } from "../main-thread-activity";
 import { verifyOperatorToken } from "../operator-auth";
+import {
+	monitorRepoFollowupTokens,
+	normalizeRepositoryIdentity,
+	repositoryIdentitiesMatch,
+	repositoryTokenMatchesIdentity,
+} from "../repository-identity";
 import { BrokerAuthorityError, type Store } from "../store";
 import { ANSWER_CHECK_MS } from "../store/groups/answers";
 import {
@@ -1183,6 +1189,64 @@ export class WorkLaneManager {
 	#latestRuntime(name: string): WorkAttemptRuntime | undefined {
 		const opRef = this.#job(name)?.attempts.at(-1)?.opRef;
 		return opRef ? this.#db.work.workAttemptGet(opRef) : undefined;
+	}
+	#rawJob(name: string): LaneJobRecord | undefined {
+		const json = this.#db.work.laneJobJson(laneJobIdentity(name).jobId);
+		if (json === undefined) return undefined;
+		try {
+			return parseLaneJobRecord(json);
+		} catch {
+			return undefined;
+		}
+	}
+	#authorizeWorkOperator(callerSessionId: string | undefined, name: string, job = this.#rawJob(name)): string {
+		if (callerSessionId === undefined) return "local-operator";
+		const caller = this.#db.bindings.originForSessionId(callerSessionId);
+		if (!caller || caller.startsWith(WORK_SESSION_PREFIX))
+			throw new ProtocolError("unauthorized", "work.dispose requires the owning conversation or operator");
+		const attempt = job?.attempts.at(-1);
+		let runtime: WorkAttemptRuntime | undefined;
+		if (attempt?.opRef) {
+			try {
+				runtime = this.#db.work.workAttemptGet(attempt.opRef);
+			} catch {
+				/* Corrupt history falls through to the conversation/operator check. */
+			}
+		}
+		const owner = runtime ? runtimeAuthorizationOwner(runtime) : null;
+		const ownerKey = owner?.kind === "persona" ? owner.originKey : owner?.rootOriginKey;
+		const configuredOwner = this.#options.ownerTarget?.();
+		const configuredOwnerKey = configuredOwner ? originKey(configuredOwner) : undefined;
+		if (caller === ownerKey || caller === configuredOwnerKey) return caller;
+		if (this.#monitorCanOperateLane(caller, job)) return caller;
+		throw new ProtocolError("unauthorized", "work.dispose requires the owning conversation or operator");
+	}
+	#monitorCanOperateLane(caller: string, job: LaneJobRecord | undefined): boolean {
+		let monitorOrigin: OriginRef;
+		try {
+			monitorOrigin = parseOriginKey(caller);
+		} catch {
+			return false;
+		}
+		if (monitorOrigin.platform !== "monitor" || !monitorOrigin.parentId) return false;
+		const monitor = this.#db.monitors.row(monitorOrigin.parentId);
+		if (!monitor) return false;
+		const scope = monitorRepoScope(monitor.name, monitor.event_types_json, monitor.canonical_repository);
+		// The caller's event-type session must itself carry a repo-followup token
+		// that agrees with the validated monitor scope; a contradictory sibling
+		// event session cannot inherit the monitor's canonical repository.
+		if (scope?.identity !== undefined) {
+			const callerTokens = monitorRepoFollowupTokens("", [monitorOrigin.conversationId]);
+			if (callerTokens.length !== 1 || !repositoryTokenMatchesIdentity(callerTokens[0]!, scope.identity)) return false;
+		}
+		const repository = job?.lane.repository?.trim();
+		// A shared publication target is delivery scope, not repo ownership, and a
+		// cwd path or lane name cannot prove repository identity: a repository-less
+		// lane has no durable identity to compare, so a repo-followup monitor can
+		// never dispose it. Only an owning conversation or local operator can.
+		if (!repository || !scope?.identity) return false;
+		const identity = normalizeRepositoryIdentity(repository);
+		return identity !== undefined && repositoryIdentitiesMatch(identity, scope.identity);
 	}
 	#successorProvenance(name: string): WorkAttemptRuntime["successorOf"] {
 		return this.#db.work.workAttemptLinkedByLane(laneJobIdentity(name).laneKey, "successorOf")?.successorOf;
@@ -3064,21 +3128,7 @@ export class WorkLaneManager {
 		this.#live();
 		return this.#port.runExclusive(workSessionKey(name), async () => {
 			this.#live();
-			const authorize = () => {
-				if (input.callerSessionId === undefined) return "local-operator";
-				const caller = this.#db.bindings.originForSessionId(input.callerSessionId as string);
-				const runtime = this.#latestRuntime(name);
-				const owner = runtime && runtimeAuthorizationOwner(runtime);
-				const configuredOwner = this.#options.ownerTarget?.();
-				if (
-					!caller ||
-					caller.startsWith(WORK_SESSION_PREFIX) ||
-					(caller !== (owner?.kind === "persona" ? owner.originKey : owner?.rootOriginKey) &&
-						caller !== (configuredOwner ? originKey(configuredOwner) : undefined))
-				)
-					throw new ProtocolError("unauthorized", "work.dispose requires the owning conversation or operator");
-				return caller;
-			};
+			const authorize = () => this.#authorizeWorkOperator(input.callerSessionId as string | undefined, name);
 			const actor = authorize();
 			const validate = () => {
 				const job = this.#job(name, true)!;
@@ -3112,18 +3162,58 @@ export class WorkLaneManager {
 			let job = validate();
 			if (!job.disposition) {
 				const attempt = job.attempts.at(-1)!;
+				const monitorCaller = isMonitorOriginKey(actor);
+				// hostExited() proves only the broker's selected host row for one session.
+				// A same-session resume creates a newer incarnation, so a monitor's
+				// disposal proof must independently cover every earlier unresolved
+				// attempt: without a correlated terminal receipt we cannot prove that
+				// attempt's detached host exited.
+				if (monitorCaller) {
+					for (const prior of job.attempts.slice(0, -1)) {
+						if (prior.endState !== undefined && !UNPROVEN_ATTEMPT_END_STATES.has(prior.endState)) continue;
+						let terminalReceipt = false;
+						try {
+							const result = await this.#port.status({
+								sessionId: prior.sessionId,
+								repo: job.lane.worktreePath,
+								opRef: prior.opRef,
+							});
+							const correlated =
+								result.operationRef === prior.opRef &&
+								(result.status.clientRef === undefined || result.status.clientRef === prior.opRef);
+							terminalReceipt = correlated && hasTerminalReceipt(result.status);
+						} catch {
+							/* Absence of terminal proof rejects monitor disposal below. */
+						}
+						if (!terminalReceipt) throw new ProtocolError("invalid_params", "dispose execution end unproven");
+					}
+				}
 				let terminal = false;
+				let operationLive = false;
 				try {
 					const result = await this.#port.status({ sessionId: attempt.sessionId, repo: job.lane.worktreePath, opRef });
-					terminal =
+					const correlated =
 						result.operationRef === opRef &&
-						(result.status.clientRef === undefined || result.status.clientRef === opRef) &&
-						hasTerminalReceipt(result.status);
+						(result.status.clientRef === undefined || result.status.clientRef === opRef);
+					terminal = correlated && hasTerminalReceipt(result.status);
+					operationLive = correlated && (result.status.status === "accepted" || result.status.status === "in_flight");
 				} catch {
 					/* Liveness must independently prove absence below. */
 				}
 				if (!terminal) {
 					const live = await this.#port.liveness?.({ sessionId: attempt.sessionId, repo: job.lane.worktreePath });
+					const genuinelyLive = operationLive || live?.live === true;
+					if (genuinelyLive) throw new ProtocolError("invalid_params", "dispose execution end unproven");
+					const hostExited = async (): Promise<boolean> => {
+						try {
+							return (
+								(await this.#port.hostExited?.({ sessionId: attempt.sessionId, repo: job.lane.worktreePath })) === true
+							);
+						} catch (error) {
+							if (error instanceof BrokerAuthorityError) throw error;
+							return false;
+						}
+					};
 					// A broker-deleted session record proves absence too: a deleted row cannot
 					// carry a live process. Without this, dispose can never settle the unbound
 					// historical lanes it exists for once their session is gone (#1022).
@@ -3134,7 +3224,12 @@ export class WorkLaneManager {
 						!live.disowned &&
 						live.unprovenDead !== true &&
 						(live.live === false || (live.live === undefined && live.deleted === true));
-					if (!proven) throw new ProtocolError("invalid_params", "dispose execution end unproven");
+					// A repo-followup monitor's newly authorized disposal must not treat
+					// broker live:false as worker-host exit proof: the broker can report
+					// live:false while the OS process is still alive. Require OS-PID
+					// host-exit evidence when no correlated terminal receipt exists.
+					const processExited = monitorCaller ? await hostExited() : proven || (await hostExited());
+					if (!processExited) throw new ProtocolError("invalid_params", "dispose execution end unproven");
 				}
 			}
 			// No await between revalidation and the journaled write; rollback covers both state and audit.
@@ -6479,6 +6574,60 @@ function directiveText(
 
 function invalid(field: string): never {
 	throw new ProtocolError("invalid_params", "invalid work parameters", { reasonCode: "invalid_work_params", field });
+}
+/** A repo-followup monitor's configured scope. A bare basename is not a full repository identity. */
+type MonitorRepoScope = {
+	/** The configured token with any `.git` suffix and trailing separators removed, case preserved. */
+	readonly token: string;
+	/** Canonical repository identity (host-normalized, provider-case remote path, case-preserved local literal) verified against the repo-followup token. */
+	readonly identity?: string;
+};
+
+function monitorTopLevelEventTypes(eventTypesJson: string): string[] {
+	try {
+		const parsed = JSON.parse(eventTypesJson) as unknown;
+		return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : [];
+	} catch {
+		/* An unparseable event list cannot contribute a repository scope. */
+		return [];
+	}
+}
+
+function monitorRepoScope(
+	name: string,
+	eventTypesJson: string,
+	canonicalRepository: string | null | undefined,
+): MonitorRepoScope | undefined {
+	const token = monitorRepoFollowupTokens(name, monitorTopLevelEventTypes(eventTypesJson))[0];
+	if (!token) return undefined;
+	if (canonicalRepository !== null && canonicalRepository !== undefined) {
+		const identity = normalizeRepositoryIdentity(canonicalRepository);
+		if (identity === undefined) return undefined;
+		const tokens = monitorRepoFollowupTokens(name, monitorTopLevelEventTypes(eventTypesJson));
+		if (!tokens.every((candidate) => repositoryTokenMatchesIdentity(candidate, identity))) return undefined;
+		return { token, identity };
+	}
+	return { token };
+}
+
+/** Only a monitor with a validated canonical repository scope can authorize lane disposal. */
+export function monitorHasRepositoryDisposalAuthority(monitor: {
+	readonly name: string;
+	readonly eventTypes: readonly string[];
+	readonly canonicalRepository?: string | null;
+}): boolean {
+	return (
+		monitorRepoScope(monitor.name, JSON.stringify(monitor.eventTypes), monitor.canonicalRepository)?.identity !==
+		undefined
+	);
+}
+
+function isMonitorOriginKey(value: string): boolean {
+	try {
+		return parseOriginKey(value).platform === "monitor";
+	} catch {
+		return false;
+	}
 }
 function parseName(params: unknown): string {
 	const name = (params as { name?: unknown } | null)?.name;

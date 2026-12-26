@@ -28,6 +28,8 @@ export const CAPABILITIES = [
 	"monitor.change-only",
 	/** Explicit monitor publication modes and targets (publication). */
 	"monitor.publication",
+	/** Direct local-operator-bound canonical repository identity on repo-followup monitor creation (canonicalRepository). Requires a server-verified operator credential on hello. */
+	"monitor.canonical-repository",
 	/** Evidence-backed operator resolution of a held monitor side-effect settlement. */
 	"monitor.settlement",
 	/** work.retire preserves unlanded worktrees and managed repositories before rotating a lane binding. */
@@ -58,6 +60,13 @@ export interface HelloPayload {
 	 * adapters and operator connections do not present one.
 	 */
 	readonly sessionToken?: string;
+	/**
+	 * Local-operator credential verified against `GAJAEWAY_PROGRESS_TOKEN_SHA256`.
+	 * Present only on an operator's own CLI connection; missing or invalid never
+	 * grants operator authority, and authority is never inferred from omission of
+	 * `sessionToken` or `adapter`.
+	 */
+	readonly operatorToken?: string;
 	/**
 	 * Platform user ids the ADAPTER resolved as owners of its own application,
 	 * reported only by an authenticated adapter connection and accepted only for

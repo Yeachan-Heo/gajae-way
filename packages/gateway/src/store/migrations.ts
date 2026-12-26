@@ -23,7 +23,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 71;
+export const LATEST_SCHEMA_VERSION = 72;
 
 type RetainedLaneReport = NonNullable<LaneJobRecord["retainedReports"]>[number];
 
@@ -2299,6 +2299,24 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(71, new Date().toISOString());
+		});
+	}
+	if (current < 72) {
+		// Optional canonical owner/repo identity binding a repo-followup monitor
+		// to one full repository instead of its basename slug. Null legacy rows
+		// cannot authorize lanes that persist a repository.
+		host.withTransaction(() => {
+			const columns = new Set(
+				host.database
+					.statement<{ name: string }>("PRAGMA table_info(monitors)")
+					.all()
+					.map((row) => row.name),
+			);
+			if (columns.size > 0 && !columns.has("canonical_repository"))
+				host.database.execute("ALTER TABLE monitors ADD COLUMN canonical_repository TEXT");
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(72, new Date().toISOString());
 		});
 	}
 }

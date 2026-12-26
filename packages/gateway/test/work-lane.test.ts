@@ -7,7 +7,13 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 import { pathToFileURL } from "node:url";
-import { type ChatMessagePayload, type OriginRef, originKey, ProtocolError } from "@gajae-gateway/protocol";
+import {
+	type ChatMessagePayload,
+	monitorSessionOrigin,
+	type OriginRef,
+	originKey,
+	ProtocolError,
+} from "@gajae-gateway/protocol";
 import {
 	appendAttempt,
 	type CliRunner,
@@ -15,6 +21,7 @@ import {
 	createLaneJobRecord,
 	GjcCliError,
 	LANE_JOB_SCHEMA_VERSION,
+	type LaneJobRecord,
 	OpRefRejectedError,
 	parseLaneJobRecord,
 } from "@gajae-gateway/subsession";
@@ -69,7 +76,7 @@ import {
 	type WorkLaneManagerOptions,
 } from "../src/orchestrator/work-lane";
 import { BrokerAuthorityError, Store } from "../src/store";
-import { WorkAttemptStateError, workAttemptReportId } from "../src/store/groups/work";
+import { WorkAttemptStateError, workAttemptDeliveryId, workAttemptReportId } from "../src/store/groups/work";
 import { hangingStatusRepo, hookPid, pidAlive, untilGone } from "./fixtures/git-hang";
 import {
 	createOwnedSessionFixture,
@@ -2301,44 +2308,165 @@ test("#934 dispose during prepared wake send fences at pre-write and preserves n
 	expect(f.port.sendAttempts).toHaveLength(sendAttempts);
 });
 
-async function disposableFixture(broker = false) {
-	const f = await fixture();
+async function disposableFixture(
+	broker = false,
+	options: {
+		name?: string;
+		worktreeMissing?: boolean;
+		worktreePath?: string;
+		repository?: string;
+		repositoryPath?: string;
+		owner?: OriginRef;
+		fixtureOptions?: Partial<WorkLaneManagerOptions>;
+	} = {},
+) {
+	const f = await fixture(options.fixtureOptions);
+	const name = options.name ?? "dispose";
+	const worktreePath =
+		options.worktreePath ?? (options.worktreeMissing ? join(f.directory, "deleted-worktree") : f.directory);
 	f.port.liveness = async () => ({ live: false, disowned: false });
 	if (broker) initializeTestBrokerAuthority(f.db, join(f.directory, "agent"));
 	const opRef = `op-${crypto.randomUUID()}`;
 	const sessionId = crypto.randomUUID();
-	const record = closeAttempt({
-		record: appendAttempt(
-			createLaneJobRecord({
-				jobId: laneJobIdentity("dispose").jobId,
-				branch: "work/dispose",
-				worktreePath: f.directory,
-			}),
-			{ opRef, sessionId, startedAt: new Date().toISOString() },
-		),
-		opRef,
-		endState: "terminal_uncertain",
-		endedAt: new Date().toISOString(),
+	const baseRecord = createLaneJobRecord({
+		jobId: laneJobIdentity(name).jobId,
+		branch: `work/${name}`,
+		worktreePath,
+		...(options.repository === undefined ? {} : { repository: options.repository }),
+		...(options.repositoryPath === undefined ? {} : { repositoryPath: options.repositoryPath }),
 	});
-	f.db.transaction((tx) => {
-		if (!broker) f.db.bindings.bind(tx, workSessionKey("dispose"), "");
-		f.db.work.putLaneJob(tx, {
-			...record,
-			state: "awaiting_operator",
-			laneKey: laneJobIdentity("dispose").laneKey,
-			json: JSON.stringify({ ...record, state: "awaiting_operator" }),
+	const startedAt = new Date().toISOString();
+	let record: LaneJobRecord;
+	if (options.owner) {
+		const openRecord = appendAttempt(baseRecord, { opRef, sessionId, startedAt });
+		const runtime = {
+			opRef,
+			jobId: openRecord.jobId,
+			laneKey: laneJobIdentity(name).laneKey,
+			sessionKey: workSessionKey(name),
+			sessionId,
+			epoch: 0,
+			cwd: worktreePath,
+			startedAt,
+			mode: "historical" as const,
+			sendPhase: "uncertain" as const,
+			sendEvidence: null,
+			terminal: null,
+			output: {
+				disposition: "pending" as const,
+				reads: 0,
+				nextReadAt: null,
+				excerpt: null,
+				proof: null,
+				knownSilence: null,
+			},
+			parent: null,
+			authorizationOwner: { kind: "persona" as const, originKey: originKey(options.owner) },
+			reportId: workAttemptReportId(f.db.instanceId, openRecord.jobId, opRef),
+			wakeReportId: null,
+			noticeHash: null,
+			deliveryId: workAttemptDeliveryId(f.db.instanceId, openRecord.jobId, opRef),
+			decision: "undecided" as const,
+			settledAt: null,
+			version: 0,
+		};
+		f.db.transaction((tx) => {
+			if (!broker) f.db.bindings.bind(tx, workSessionKey(name), "");
+			f.db.work.putLaneJob(tx, {
+				...openRecord,
+				laneKey: laneJobIdentity(name).laneKey,
+				json: JSON.stringify(openRecord),
+			});
+			f.db.work.workAttemptPrepare(tx, runtime, openRecord, true);
 		});
-	});
+		const endedAt = new Date().toISOString();
+		record = closeAttempt({ record: openRecord, opRef, endState: "terminal_uncertain", endedAt });
+		const awaiting = { ...record, state: "awaiting_operator" as const };
+		f.db.transaction((tx) => {
+			f.db.work.workAttemptSettle(
+				tx,
+				opRef,
+				0,
+				awaiting,
+				{
+					decision: "no_target",
+					settledAt: endedAt,
+					terminal: { kind: "local", observedAt: endedAt, reasonCode: "host_lost" },
+					output: {
+						disposition: "unavailable",
+						reads: 0,
+						nextReadAt: null,
+						excerpt: null,
+						proof: null,
+						knownSilence: null,
+					},
+				},
+				undefined,
+				{},
+			);
+		});
+	} else {
+		record = closeAttempt({
+			record: appendAttempt(baseRecord, { opRef, sessionId, startedAt }),
+			opRef,
+			endState: "terminal_uncertain",
+			endedAt: new Date().toISOString(),
+		});
+		f.db.transaction((tx) => {
+			if (!broker) f.db.bindings.bind(tx, workSessionKey(name), "");
+			f.db.work.putLaneJob(tx, {
+				...record,
+				state: "awaiting_operator",
+				laneKey: laneJobIdentity(name).laneKey,
+				json: JSON.stringify({ ...record, state: "awaiting_operator" }),
+			});
+		});
+	}
 	return {
 		...f,
+		sessionId,
 		params: {
-			name: "dispose",
+			name,
 			opRef,
 			reason: "Superseded by verified successor",
 			evidence: "https://example.test/decision/1",
 			key: "decision-1",
 		},
 	};
+}
+function createMonitorFixture(
+	f: Awaited<ReturnType<typeof fixture>>,
+	input: {
+		id: string;
+		name: string;
+		eventType: string;
+		channelId: string;
+		target?: OriginRef;
+		canonicalRepository?: string;
+	},
+): { origin: OriginRef; sessionId: string } {
+	f.db.transaction((tx) =>
+		f.db.monitors.create(tx, {
+			id: input.id,
+			name: input.name,
+			triggerJson: JSON.stringify({ kind: "cron", schedule: "0 * * * *", timezone: "UTC" }),
+			eventTypesJson: JSON.stringify([input.eventType]),
+			burstPolicy: "coalesce",
+			overlap: "queue",
+			channelTargetJson: JSON.stringify({
+				origin: input.target ?? { platform: "discord", kind: "channel", conversationId: input.channelId },
+			}),
+			enabled: true,
+			instruction: null,
+			modelJson: null,
+			serviceTier: null,
+			procedureFilesJson: null,
+			canonicalRepository: input.canonicalRepository ?? null,
+		}),
+	);
+	const monitorOrigin = monitorSessionOrigin(input.id, input.eventType);
+	const { sessionId } = bindPrincipal(f, originKey(monitorOrigin));
+	return { origin: monitorOrigin, sessionId };
 }
 
 test("#937 disposed lanes and rootless reports permit resolution only, preserving both audits", async () => {
@@ -2580,6 +2708,1151 @@ test("dispose rejects quarantined ownership", async () => {
 	f.db.transaction((tx) => f.db.bindings.quarantineInvalidWork(tx, laneJobIdentity("dispose").jobId));
 	await expect(f.manager.dispose(f.params)).rejects.toThrow();
 	expect(f.job("dispose").state).toBe("awaiting_operator");
+});
+
+test("dispose refuses terminal_uncertain unbound lane whose worktree is gone when liveness is unavailable", async () => {
+	const f = await disposableFixture(false, { name: "ch-release", worktreeMissing: true });
+	f.port.liveness = async () => ({ live: undefined, disowned: true });
+	const status = await f.manager.status({ name: "ch-release" });
+	expect(status).toMatchObject({ sessionId: "", attempt: { endState: "terminal_uncertain" } });
+	await expect(f.manager.dispose(f.params)).rejects.toThrow("unproven");
+	expect(f.job("ch-release").state).toBe("awaiting_operator");
+});
+
+test("dispose still refuses genuinely live terminal_uncertain attempt with missing worktree", async () => {
+	const f = await disposableFixture(false, { name: "ch-release", worktreeMissing: true });
+	f.port.liveness = async () => ({ live: true, disowned: false });
+	await expect(f.manager.dispose(f.params)).rejects.toThrow("unproven");
+	expect(f.job("ch-release").state).toBe("awaiting_operator");
+});
+
+test("dispose accepts terminal_uncertain lane whose worktree is gone when process exit is proven", async () => {
+	const f = await disposableFixture(false, { name: "ch-release", worktreeMissing: true });
+	f.port.liveness = async () => ({ live: false, disowned: false });
+	const result = await f.manager.dispose(f.params);
+	expect(result.disposition).toMatchObject({ actor: "local-operator", opRef: f.params.opRef });
+	expect(f.job("ch-release").state).toBe("disposed");
+});
+
+test("dispose accepts terminal_uncertain lane whose worktree is gone with a correlated terminal receipt", async () => {
+	const f = await disposableFixture(false, { name: "ch-release", worktreeMissing: true });
+	f.port.liveness = async () => ({ live: undefined, disowned: true });
+	f.port.status = async (input) => ({
+		operationRef: input.opRef,
+		status: {
+			status: "terminal_ok",
+			receiptState: "present",
+			clientRef: input.opRef,
+			outcome: { reason: "end_turn" },
+		},
+		summaryCompleted: true,
+	});
+	const result = await f.manager.dispose(f.params);
+	expect(result.disposition.opRef).toBe(f.params.opRef);
+	expect(f.job("ch-release").state).toBe("disposed");
+});
+
+test("unscoped repo monitor cannot dispose a repository-less lane matching its name", async () => {
+	const f = await disposableFixture(false, {
+		name: "clawhip-release",
+		fixtureOptions: { ownerTarget: () => origin },
+	});
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "work-results",
+		target: origin,
+	});
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId })).rejects.toThrow("owning");
+	expect(f.job("clawhip-release").state).toBe("awaiting_operator");
+});
+
+test("dispose denies a legacy NULL-canonical monitor for a same-basename repository under another owner", async () => {
+	const f = await disposableFixture(false, {
+		name: "clawhip-release",
+		repository: "https://github.com/other-owner/clawhip.git",
+	});
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+	});
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId })).rejects.toThrow("owning");
+	expect(f.job("clawhip-release").state).toBe("awaiting_operator");
+});
+
+test("dispose denies a legacy NULL-canonical monitor even for a matching basename", async () => {
+	const f = await disposableFixture(false, { name: "clawhip-release", repository: "acme/clawhip" });
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+	});
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId })).rejects.toThrow("owning");
+	expect(f.job("clawhip-release").state).toBe("awaiting_operator");
+});
+
+test("dispose lets a repo monitor act on an exact canonical repository identity without a name match", async () => {
+	const f = await disposableFixture(false, {
+		name: "release",
+		repository: "https://github.com/acme/clawhip.git",
+	});
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "acme/clawhip",
+	});
+	f.port.setHostExited(f.sessionId, true);
+	const result = await f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId });
+	expect(result.disposition.actor).toBe(originKey(monitor.origin));
+	expect(f.job("release").state).toBe("disposed");
+});
+
+test("repo monitor disposal requires host-exit or correlated terminal receipt rather than broker live:false", async () => {
+	const f = await disposableFixture(false, {
+		name: "release",
+		repository: "https://github.com/acme/clawhip.git",
+	});
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "acme/clawhip",
+	});
+	f.port.liveness = async () => ({ live: false, disowned: false });
+	f.port.setHostExited(f.sessionId, false);
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId })).rejects.toThrow("unproven");
+	expect(f.job("release").state).toBe("awaiting_operator");
+
+	f.port.status = async (input) => ({
+		operationRef: input.opRef,
+		status: {
+			status: "terminal_ok",
+			receiptState: "present",
+			clientRef: input.opRef,
+			outcome: { reason: "end_turn" },
+		},
+		summaryCompleted: true,
+	});
+	const result = await f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId });
+	expect(result.disposition.actor).toBe(originKey(monitor.origin));
+	expect(f.job("release").state).toBe("disposed");
+});
+
+test("dispose matches canonical monitor identity against SCP and local-path repository forms", async () => {
+	const scp = await disposableFixture(false, {
+		name: "release",
+		repository: "git@github.com:Acme/Clawhip.git",
+	});
+	const scpMonitor = createMonitorFixture(scp, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "https://github.com/acme/clawhip.git",
+	});
+	scp.port.setHostExited(scp.sessionId, true);
+	const scpResult = await scp.manager.dispose({ ...scp.params, callerSessionId: scpMonitor.sessionId });
+	expect(scpResult.disposition.actor).toBe(originKey(scpMonitor.origin));
+	expect(scp.job("release").state).toBe("disposed");
+
+	const local = await disposableFixture(false, {
+		name: "release",
+		repository: "/srv/repositories/Acme/Clawhip",
+	});
+	const localMonitor = createMonitorFixture(local, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "/srv/repositories/Acme/Clawhip",
+	});
+	local.port.setHostExited(local.sessionId, true);
+	const localResult = await local.manager.dispose({ ...local.params, callerSessionId: localMonitor.sessionId });
+	expect(localResult.disposition.actor).toBe(originKey(localMonitor.origin));
+	expect(local.job("release").state).toBe("disposed");
+});
+
+test("dispose keeps case-distinct local repository paths separate", async () => {
+	const upper = await disposableFixture(false, {
+		name: "release",
+		repository: "/srv/repositories/Acme/Clawhip",
+	});
+	const lowerMonitor = createMonitorFixture(upper, {
+		id: "monitor-lower",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "/srv/repositories/acme/clawhip",
+	});
+	await expect(upper.manager.dispose({ ...upper.params, callerSessionId: lowerMonitor.sessionId })).rejects.toThrow(
+		"owning",
+	);
+	expect(upper.job("release").state).toBe("awaiting_operator");
+
+	const reverse = await disposableFixture(false, {
+		name: "release",
+		repository: "/srv/repositories/acme/clawhip",
+	});
+	const upperMonitor = createMonitorFixture(reverse, {
+		id: "monitor-upper",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "/srv/repositories/Acme/Clawhip",
+	});
+	await expect(reverse.manager.dispose({ ...reverse.params, callerSessionId: upperMonitor.sessionId })).rejects.toThrow(
+		"owning",
+	);
+	expect(reverse.job("release").state).toBe("awaiting_operator");
+});
+
+test.skipIf(process.platform === "win32")(
+	"dispose keeps POSIX paths with literal backslashes distinct from slash-separated paths",
+	async () => {
+		const backslashLane = await disposableFixture(false, {
+			name: "release",
+			repository: "/srv/acme\\repo",
+			owner: origin,
+			fixtureOptions: { ownerTarget: () => origin },
+		});
+		const slashMonitor = createMonitorFixture(backslashLane, {
+			id: "monitor-slash-repo",
+			name: "repo-followup-repo",
+			eventType: "repo-followup.repo.hourly",
+			channelId: "clawhip-channel",
+			canonicalRepository: "/srv/acme/repo",
+		});
+		backslashLane.port.setHostExited(backslashLane.sessionId, true);
+		await expect(
+			backslashLane.manager.dispose({ ...backslashLane.params, callerSessionId: slashMonitor.sessionId }),
+		).rejects.toThrow("owning");
+		expect(backslashLane.job("release").state).toBe("awaiting_operator");
+
+		const slashLane = await disposableFixture(false, {
+			name: "release",
+			repository: "/srv/acme/sub/repo",
+			owner: origin,
+			fixtureOptions: { ownerTarget: () => origin },
+		});
+		const backslashMonitor = createMonitorFixture(slashLane, {
+			id: "monitor-backslash-repo",
+			name: "repo-followup-repo",
+			eventType: "repo-followup.repo.hourly",
+			channelId: "clawhip-channel",
+			canonicalRepository: "/srv/acme\\sub/repo",
+		});
+		slashLane.port.setHostExited(slashLane.sessionId, true);
+		await expect(
+			slashLane.manager.dispose({ ...slashLane.params, callerSessionId: backslashMonitor.sessionId }),
+		).rejects.toThrow("owning");
+		expect(slashLane.job("release").state).toBe("awaiting_operator");
+	},
+);
+
+test("dispose allows a repository-backed one-segment absolute local repository path", async () => {
+	const f = await disposableFixture(false, {
+		name: "release",
+		repository: "/repo",
+		owner: origin,
+		fixtureOptions: { ownerTarget: () => origin },
+	});
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-root-repo",
+		name: "repo-followup-repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "repo-channel",
+		canonicalRepository: "/repo",
+	});
+	f.port.setHostExited(f.sessionId, true);
+	const result = await f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId });
+	expect(result.disposition.actor).toBe(originKey(monitor.origin));
+	expect(f.job("release").state).toBe("disposed");
+});
+
+test.skipIf(process.platform === "win32")(
+	"local repository identities resolve dot segments for monitor and lane comparison",
+	async () => {
+		const laneAlias = await disposableFixture(false, {
+			name: "release",
+			repository: "/srv/repos/Acme/extra/../Clawhip",
+		});
+		const resolvedMonitor = createMonitorFixture(laneAlias, {
+			id: "monitor-clawhip-resolved",
+			name: "repo-followup-clawhip",
+			eventType: "repo-followup.clawhip.hourly",
+			channelId: "clawhip-channel",
+			canonicalRepository: "/srv/repos/Acme/Clawhip",
+		});
+		laneAlias.port.setHostExited(laneAlias.sessionId, true);
+		const first = await laneAlias.manager.dispose({ ...laneAlias.params, callerSessionId: resolvedMonitor.sessionId });
+		expect(first.disposition.actor).toBe(originKey(resolvedMonitor.origin));
+		expect(laneAlias.job("release").state).toBe("disposed");
+
+		const monitorAlias = await disposableFixture(false, {
+			name: "release",
+			repository: "/srv/repos/Acme/Clawhip",
+		});
+		const aliasMonitor = createMonitorFixture(monitorAlias, {
+			id: "monitor-clawhip-alias",
+			name: "repo-followup-clawhip",
+			eventType: "repo-followup.clawhip.hourly",
+			channelId: "clawhip-channel",
+			canonicalRepository: "/srv/repos/Acme/extra/../Clawhip",
+		});
+		monitorAlias.port.setHostExited(monitorAlias.sessionId, true);
+		const second = await monitorAlias.manager.dispose({
+			...monitorAlias.params,
+			callerSessionId: aliasMonitor.sessionId,
+		});
+		expect(second.disposition.actor).toBe(originKey(aliasMonitor.origin));
+		expect(monitorAlias.job("release").state).toBe("disposed");
+	},
+);
+
+test("dispose keeps local .git and non-.git repository paths distinct", async () => {
+	const f = await disposableFixture(false, {
+		name: "release",
+		repository: "/srv/repositories/Acme/Clawhip.git",
+	});
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "/srv/repositories/Acme/Clawhip",
+	});
+	f.port.setHostExited(f.sessionId, true);
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId })).rejects.toThrow("owning");
+	expect(f.job("release").state).toBe("awaiting_operator");
+});
+
+test("hosted repo monitor cannot dispose a repo-less lane by cwd suffix", async () => {
+	const f = await disposableFixture(false, {
+		name: "release",
+		worktreePath: join("/srv", "acme", "clawhip"),
+		owner: origin,
+		fixtureOptions: { ownerTarget: () => origin },
+	});
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "work-results",
+		target: origin,
+		canonicalRepository: "https://github.com/acme/clawhip.git",
+	});
+	f.port.setHostExited(f.sessionId, true);
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId })).rejects.toThrow("owning");
+	expect(f.job("release").state).toBe("awaiting_operator");
+});
+
+test("hostless repo monitor cannot dispose an unrelated repository-less cwd lane by path suffix", async () => {
+	const f = await disposableFixture(false, {
+		name: "release",
+		worktreePath: join("/srv", "other", "acme", "repo"),
+		owner: origin,
+		fixtureOptions: { ownerTarget: () => origin },
+	});
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-acme-repo",
+		name: "repo-followup-repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "work-results",
+		target: origin,
+		canonicalRepository: "acme/repo",
+	});
+	f.port.setHostExited(f.sessionId, true);
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId })).rejects.toThrow("owning");
+	expect(f.job("release").state).toBe("awaiting_operator");
+});
+
+test("dispose keeps case-distinct remote paths on case-sensitive hosts separate", async () => {
+	const f = await disposableFixture(false, {
+		name: "release",
+		repository: "https://forge.example/Acme/Repo.git",
+	});
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-repo",
+		name: "repo-followup-repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "repo-channel",
+		canonicalRepository: "https://forge.example/acme/repo.git",
+	});
+	f.port.setHostExited(f.sessionId, true);
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId })).rejects.toThrow("owning");
+	expect(f.job("release").state).toBe("awaiting_operator");
+});
+
+test("dispose does not alias raw SCP Remote: repository with a hosted github monitor", async () => {
+	const f = await disposableFixture(false, {
+		name: "release",
+		repository: "Remote:/acme/repo",
+	});
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-repo",
+		name: "repo-followup-repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "repo-channel",
+		canonicalRepository: "https://github.com/acme/repo.git",
+	});
+	f.port.setHostExited(f.sessionId, true);
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId })).rejects.toThrow("owning");
+	expect(f.job("release").state).toBe("awaiting_operator");
+});
+
+test("dispose separates nested repository namespaces that share the same final two segments", async () => {
+	const denied = await disposableFixture(false, {
+		name: "release",
+		repository: "https://host/group-a/team/repo.git",
+	});
+	const wrong = createMonitorFixture(denied, {
+		id: "monitor-wrong",
+		name: "repo-followup-repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "https://host/group-b/team/repo.git",
+	});
+	await expect(denied.manager.dispose({ ...denied.params, callerSessionId: wrong.sessionId })).rejects.toThrow(
+		"owning",
+	);
+	expect(denied.job("release").state).toBe("awaiting_operator");
+
+	const reverse = await disposableFixture(false, {
+		name: "release",
+		repository: "https://host/group-b/team/repo.git",
+	});
+	const wrongReverse = createMonitorFixture(reverse, {
+		id: "monitor-wrong-reverse",
+		name: "repo-followup-repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "https://host/group-a/team/repo.git",
+	});
+	await expect(reverse.manager.dispose({ ...reverse.params, callerSessionId: wrongReverse.sessionId })).rejects.toThrow(
+		"owning",
+	);
+	expect(reverse.job("release").state).toBe("awaiting_operator");
+
+	const allowed = await disposableFixture(false, {
+		name: "release",
+		repository: "https://host/group-a/team/repo.git",
+	});
+	const match = createMonitorFixture(allowed, {
+		id: "monitor-match",
+		name: "repo-followup-repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "https://host/group-a/team/repo.git",
+	});
+	allowed.port.setHostExited(allowed.sessionId, true);
+	const result = await allowed.manager.dispose({ ...allowed.params, callerSessionId: match.sessionId });
+	expect(result.disposition.actor).toBe(originKey(match.origin));
+	expect(allowed.job("release").state).toBe("disposed");
+
+	const bare = await disposableFixture(false, {
+		name: "release",
+		repository: "group-a/team/repo",
+	});
+	const bareMatch = createMonitorFixture(bare, {
+		id: "monitor-bare-match",
+		name: "repo-followup-repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "https://host/group-a/team/repo.git",
+	});
+	bare.port.setHostExited(bare.sessionId, true);
+	const bareResult = await bare.manager.dispose({ ...bare.params, callerSessionId: bareMatch.sessionId });
+	expect(bareResult.disposition.actor).toBe(originKey(bareMatch.origin));
+	expect(bare.job("release").state).toBe("disposed");
+});
+
+test("dispose denies a repo monitor for the same basename under another owner", async () => {
+	const f = await disposableFixture(false, {
+		name: "clawhip-release",
+		repository: "https://github.com/other-owner/clawhip.git",
+	});
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "acme/clawhip",
+	});
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId })).rejects.toThrow("owning");
+	expect(f.job("clawhip-release").state).toBe("awaiting_operator");
+});
+
+test("dispose denies a legacy repo monitor when the persisted owner contradicts an observed identity", async () => {
+	const f = await disposableFixture(false, {
+		name: "clawhip-release",
+		repository: "https://github.com/other-owner/clawhip.git",
+	});
+	// Another monitor has already bound this basename slug to acme/clawhip.
+	createMonitorFixture(f, {
+		id: "monitor-clawhip-canonical",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "acme/clawhip",
+	});
+	const legacy = createMonitorFixture(f, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+	});
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: legacy.sessionId })).rejects.toThrow("owning");
+	expect(f.job("clawhip-release").state).toBe("awaiting_operator");
+});
+
+test("dispose denies a repo monitor that only shares the lane owner's publication target", async () => {
+	const sharedOwner: OriginRef = { platform: "discord", kind: "channel", conversationId: "shared-publication-target" };
+	const f = await fixture({ ownerTarget: () => sharedOwner });
+	await started(f, "repo-release", sharedOwner);
+	f.setOwnerTarget(undefined);
+	const job = f.job("repo-release");
+	const attempt = job.attempts.at(-1);
+	if (!attempt) throw new Error("started attempt missing");
+	const record = closeAttempt({
+		record: job,
+		opRef: attempt.opRef,
+		endState: "terminal_uncertain",
+		endedAt: new Date().toISOString(),
+	});
+	f.db.transaction((tx) => {
+		f.db.bindings.bind(tx, workSessionKey("repo-release"), "");
+		f.db.work.putLaneJob(tx, {
+			...record,
+			laneKey: laneJobIdentity("repo-release").laneKey,
+			json: JSON.stringify(record),
+		});
+	});
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "shared-publication-target",
+	});
+	await expect(
+		f.manager.dispose({
+			name: "repo-release",
+			opRef: attempt.opRef,
+			reason: "reviewed",
+			evidence: "decision",
+			key: "shared-target-decision",
+			callerSessionId: monitor.sessionId,
+		}),
+	).rejects.toThrow("owning");
+	expect(f.job("repo-release").state).toBe("awaiting_operator");
+});
+
+test("repo monitor local repository identity keeps case-sensitive comparison", async () => {
+	const fixtureOptions = { ownerTarget: () => origin };
+	const denied = await disposableFixture(false, {
+		name: "release",
+		repository: join("/tmp", "gajaeway-local-path", "Clawhip"),
+		fixtureOptions,
+	});
+	const monitor = createMonitorFixture(denied, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "work-results",
+		target: origin,
+		canonicalRepository: join("/tmp", "gajaeway-local-path", "clawhip"),
+	});
+	await expect(denied.manager.dispose({ ...denied.params, callerSessionId: monitor.sessionId })).rejects.toThrow(
+		"owning",
+	);
+	expect(denied.job("release").state).toBe("awaiting_operator");
+
+	const allowed = await disposableFixture(false, {
+		name: "release",
+		repository: join("/tmp", "gajaeway-local-path", "clawhip"),
+		owner: origin,
+		fixtureOptions,
+	});
+	const exact = createMonitorFixture(allowed, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "work-results",
+		target: origin,
+		canonicalRepository: join("/tmp", "gajaeway-local-path", "clawhip"),
+	});
+	allowed.port.setHostExited(allowed.sessionId, true);
+	const result = await allowed.manager.dispose({ ...allowed.params, callerSessionId: exact.sessionId });
+	expect(result.disposition.actor).toBe(originKey(exact.origin));
+	expect(allowed.job("release").state).toBe("disposed");
+});
+
+test("dispose denies a repo monitor when the lane persists a different repository despite a matching name", async () => {
+	const f = await disposableFixture(false, { name: "clawhip-release", repository: "org/other" });
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+	});
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId })).rejects.toThrow("owning");
+	expect(f.job("clawhip-release").state).toBe("awaiting_operator");
+});
+
+test("repo monitor cannot dispose a configured-owner lane whose persisted repository mismatches", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	await started(f, "ch-release", origin);
+	const job = f.job("ch-release");
+	const updated = { ...job, lane: { ...job.lane, repository: "org/other" } };
+	f.db.transaction((tx) =>
+		f.db.work.putLaneJob(tx, {
+			...updated,
+			laneKey: laneJobIdentity("ch-release").laneKey,
+			json: JSON.stringify(updated),
+		}),
+	);
+	const attempt = job.attempts.at(-1);
+	if (!attempt) throw new Error("started attempt missing");
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+	});
+	await expect(
+		f.manager.dispose({
+			name: "ch-release",
+			opRef: attempt.opRef,
+			reason: "reviewed",
+			evidence: "decision",
+			key: "monitor-decision",
+			callerSessionId: monitor.sessionId,
+		}),
+	).rejects.toThrow("owning");
+});
+
+test("repo monitor cannot dispose a configured-owner task lane started without a repository", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	await started(f, "task-without-repo", origin);
+	const attempt = f.job("task-without-repo").attempts.at(-1);
+	if (!attempt) throw new Error("started attempt missing");
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-other",
+		name: "repo-followup-other",
+		eventType: "repo-followup.other.hourly",
+		channelId: "other-channel",
+		target: origin,
+		canonicalRepository: "acme/other",
+	});
+	await expect(
+		f.manager.dispose({
+			name: "task-without-repo",
+			opRef: attempt.opRef,
+			reason: "reviewed",
+			evidence: "decision",
+			key: "monitor-decision",
+			callerSessionId: monitor.sessionId,
+		}),
+	).rejects.toThrow("owning");
+});
+
+test("dispose denies a non-repo-followup monitor that declares another repository", async () => {
+	const f = await disposableFixture(false, { name: "clawhip-release", repository: "acme/clawhip" });
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-plain",
+		name: "plain-monitor",
+		eventType: "task.done.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "acme/clawhip",
+	});
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId })).rejects.toThrow("owning");
+	expect(f.job("clawhip-release").state).toBe("awaiting_operator");
+});
+
+test("dispose denies a repo monitor whose canonical identity disagrees with its repo-followup token", async () => {
+	const f = await disposableFixture(false, { name: "clawhip-release", repository: "acme/clawhip" });
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "acme/other",
+	});
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId })).rejects.toThrow("owning");
+	expect(f.job("clawhip-release").state).toBe("awaiting_operator");
+});
+
+test("dispose still rejects a monitor for an unrelated repo lane", async () => {
+	const f = await disposableFixture(false, { name: "other-release" });
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+	});
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId })).rejects.toThrow("owning");
+	expect(f.job("other-release").state).toBe("awaiting_operator");
+});
+
+test("unscoped repo monitor cannot dispose a configured owner's repository-less legacy ch- lane", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	await started(f, "ch-release", origin);
+	const attempt = f.job("ch-release").attempts.at(-1);
+	if (!attempt) throw new Error("started attempt missing");
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-ch-release",
+		name: "repo-followup-ch-release",
+		eventType: "repo-followup.ch-release.hourly",
+		channelId: "clawhip-channel",
+	});
+	await expect(
+		f.manager.dispose({
+			name: "ch-release",
+			opRef: attempt.opRef,
+			reason: "reviewed",
+			evidence: "decision",
+			key: "monitor-decision",
+			callerSessionId: monitor.sessionId,
+		}),
+	).rejects.toThrow("owning");
+});
+
+test("configured-owner legacy ch- lane is denied to an unrelated repo-followup monitor token", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	await started(f, "ch-release", origin);
+	const attempt = f.job("ch-release").attempts.at(-1);
+	if (!attempt) throw new Error("started attempt missing");
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-other",
+		name: "repo-followup-other",
+		eventType: "repo-followup.other.hourly",
+		channelId: "clawhip-channel",
+		target: origin,
+	});
+	await expect(
+		f.manager.dispose({
+			name: "ch-release",
+			opRef: attempt.opRef,
+			reason: "reviewed",
+			evidence: "decision",
+			key: "monitor-decision",
+			callerSessionId: monitor.sessionId,
+		}),
+	).rejects.toThrow("owning");
+	expect(f.job("ch-release").state).not.toBe("disposed");
+});
+
+test("repo monitor cannot dispose a repository-less lane whose recorded owner differs from the configured owner", async () => {
+	const configuredOwner: OriginRef = {
+		platform: "discord",
+		kind: "dm",
+		conversationId: "configured-owner",
+		peerId: "configured",
+	};
+	const recordedOwner: OriginRef = {
+		platform: "discord",
+		kind: "dm",
+		conversationId: "recorded-owner",
+		peerId: "recorded",
+	};
+	const f = await fixture();
+	await started(f, "release", recordedOwner);
+	f.setOwnerTarget(configuredOwner);
+	const attempt = f.job("release").attempts.at(-1);
+	if (!attempt) throw new Error("started attempt missing");
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-release",
+		name: "repo-followup-release",
+		eventType: "repo-followup.release.hourly",
+		channelId: "release-channel",
+		target: configuredOwner,
+	});
+	await expect(
+		f.manager.dispose({
+			name: "release",
+			opRef: attempt.opRef,
+			reason: "reviewed",
+			evidence: "decision",
+			key: "monitor-decision",
+			callerSessionId: monitor.sessionId,
+		}),
+	).rejects.toThrow("owning");
+	expect(f.job("release").state).not.toBe("disposed");
+});
+
+test("repo monitor full owner/repo token matches a repository-backed lane identity", async () => {
+	const f = await disposableFixture(false, {
+		name: "release",
+		repository: "acme/repo",
+		worktreePath: join("/srv", "acme", "repo"),
+		owner: origin,
+		fixtureOptions: { ownerTarget: () => origin },
+	});
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-acme-repo",
+		name: "repo-followup-acme/repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "work-results",
+		target: origin,
+		canonicalRepository: "acme/repo",
+	});
+	f.port.setHostExited(f.sessionId, true);
+	const result = await f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId });
+	expect(result.disposition.actor).toBe(originKey(monitor.origin));
+	expect(f.job("release").state).toBe("disposed");
+});
+
+test("repo monitor contradictory event token cannot dispose the monitor's canonical lane", async () => {
+	const f = await disposableFixture(false, {
+		name: "release",
+		repository: "https://github.com/acme/clawhip.git",
+	});
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-contradictory",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.other.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "https://github.com/acme/clawhip.git",
+	});
+	f.port.setHostExited(f.sessionId, true);
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId })).rejects.toThrow("owning");
+	expect(f.job("release").state).toBe("awaiting_operator");
+});
+
+test("repo monitor disposal verifies the caller event token agrees with its canonical scope", async () => {
+	const f = await disposableFixture(false, {
+		name: "release",
+		repository: "https://github.com/acme/clawhip.git",
+	});
+	createMonitorFixture(f, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "https://github.com/acme/clawhip.git",
+	});
+	const otherOrigin = monitorSessionOrigin("monitor-clawhip", "repo-followup.other.hourly");
+	const { sessionId: otherSessionId } = bindPrincipal(f, originKey(otherOrigin));
+	f.port.setHostExited(f.sessionId, true);
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: otherSessionId })).rejects.toThrow("owning");
+	expect(f.job("release").state).toBe("awaiting_operator");
+});
+
+test("repo monitor cannot dispose a recovered historical lane with unknown owner provenance", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	const name = "release";
+	const { jobId, laneKey } = laneJobIdentity(name);
+	const sessionId = crypto.randomUUID();
+	const opRef = "old-open-attempt";
+	const repositoryPath = join(f.directory, "acme", "repo");
+	f.db.transaction((tx) => f.db.bindings.bind(tx, workSessionKey(name), sessionId));
+	f.port.setSessionState(sessionId, { repo: f.directory, live: false });
+	const job = appendAttempt(
+		createLaneJobRecord({ jobId, branch: "work/release", worktreePath: f.directory, repositoryPath }),
+		{ opRef, sessionId, startedAt: new Date().toISOString() },
+	);
+	f.db.transaction((tx) => f.db.work.putLaneJob(tx, { ...job, laneKey, json: JSON.stringify(job) }));
+	await f.manager.recover();
+	await until(() => f.db.work.workAttemptGet(opRef)?.settledAt != null);
+	expect(f.db.work.workAttemptGet(opRef)).toMatchObject({ mode: "historical", parent: null });
+	expect(f.db.work.workAttemptGet(opRef)?.authorizationOwner).toBeUndefined();
+	const recovered = parseLaneJobRecord(f.db.work.laneJobJson(jobId)!);
+	const awaiting = { ...recovered, state: "awaiting_operator" as const };
+	f.db.transaction((tx) => {
+		f.db.bindings.bind(tx, workSessionKey(name), "");
+		f.db.work.putLaneJob(tx, { ...awaiting, laneKey, json: JSON.stringify(awaiting) });
+	});
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-repo",
+		name: "repo-followup-repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "work-results",
+		target: origin,
+		canonicalRepository: repositoryPath,
+	});
+	f.port.setHostExited(sessionId, true);
+	await expect(
+		f.manager.dispose({
+			name,
+			opRef,
+			reason: "reviewed",
+			evidence: "decision",
+			key: "historical-owner-missing",
+			callerSessionId: monitor.sessionId,
+		}),
+	).rejects.toThrow("owning");
+	expect(f.job(name).state).toBe("awaiting_operator");
+});
+
+test("repo monitor lane-name prefix cannot authorize a repository-less lane or override persisted path evidence", async () => {
+	const denied = await disposableFixture(false, {
+		name: "repo-release",
+		worktreePath: join("/srv", "group-b", "team", "repo"),
+		fixtureOptions: { ownerTarget: () => origin },
+	});
+	const monitor = createMonitorFixture(denied, {
+		id: "monitor-group-a-repo",
+		name: "repo-followup-repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "work-results",
+		target: origin,
+		canonicalRepository: "group-a/team/repo",
+	});
+	denied.port.setHostExited(denied.sessionId, true);
+	await expect(denied.manager.dispose({ ...denied.params, callerSessionId: monitor.sessionId })).rejects.toThrow(
+		"owning",
+	);
+	expect(denied.job("repo-release").state).toBe("awaiting_operator");
+
+	const pathOnly = await disposableFixture(false, {
+		name: "group-a-release",
+		worktreePath: join("/srv", "group-a", "team", "repo"),
+		owner: origin,
+		fixtureOptions: { ownerTarget: () => origin },
+	});
+	const pathOnlyMonitor = createMonitorFixture(pathOnly, {
+		id: "monitor-group-a-repo-path",
+		name: "repo-followup-repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "work-results",
+		target: origin,
+		canonicalRepository: "group-a/team/repo",
+	});
+	pathOnly.port.setHostExited(pathOnly.sessionId, true);
+	await expect(
+		pathOnly.manager.dispose({ ...pathOnly.params, callerSessionId: pathOnlyMonitor.sessionId }),
+	).rejects.toThrow("owning");
+	expect(pathOnly.job("group-a-release").state).toBe("awaiting_operator");
+
+	const allowed = await disposableFixture(false, {
+		name: "group-a-release",
+		repository: "group-a/team/repo",
+		worktreePath: join("/srv", "group-a", "team", "repo"),
+		owner: origin,
+		fixtureOptions: { ownerTarget: () => origin },
+	});
+	const matching = createMonitorFixture(allowed, {
+		id: "monitor-group-a-repo",
+		name: "repo-followup-repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "work-results",
+		target: origin,
+		canonicalRepository: "group-a/team/repo",
+	});
+	allowed.port.setHostExited(allowed.sessionId, true);
+	const result = await allowed.manager.dispose({ ...allowed.params, callerSessionId: matching.sessionId });
+	expect(result.disposition.actor).toBe(originKey(matching.origin));
+	expect(allowed.job("group-a-release").state).toBe("disposed");
+});
+
+test("repo monitor disposal rejects an earlier same-session unresolved attempt after resume", async () => {
+	const f = await disposableFixture(false, {
+		name: "release",
+		repository: "https://github.com/acme/clawhip.git",
+	});
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "acme/clawhip",
+	});
+	const job = f.job("release");
+	const first = job.attempts[0]!;
+	const second = {
+		opRef: `op-${crypto.randomUUID()}`,
+		sessionId: first.sessionId,
+		startedAt: new Date().toISOString(),
+	};
+	const advanced = closeAttempt({
+		record: appendAttempt(job, second),
+		opRef: second.opRef,
+		endState: "terminal_uncertain",
+		endedAt: new Date().toISOString(),
+	});
+	f.db.transaction((tx) =>
+		f.db.work.putLaneJob(tx, {
+			...advanced,
+			laneKey: laneJobIdentity("release").laneKey,
+			json: JSON.stringify(advanced),
+		}),
+	);
+	const params = { ...f.params, opRef: second.opRef };
+	f.port.setHostExited(f.sessionId, true);
+	// The latest attempt has a correlated terminal receipt, but the earlier
+	// same-session attempt's detached host incarnation is still unproven.
+	f.port.status = async (input) =>
+		input.opRef === second.opRef
+			? {
+					operationRef: input.opRef,
+					status: {
+						status: "terminal_ok",
+						receiptState: "present",
+						clientRef: input.opRef,
+						outcome: { reason: "end_turn" },
+					},
+					summaryCompleted: true,
+				}
+			: { operationRef: input.opRef, status: { status: "in_flight" }, summaryCompleted: false };
+	await expect(f.manager.dispose({ ...params, callerSessionId: monitor.sessionId })).rejects.toThrow("unproven");
+	expect(f.job("release").state).toBe("awaiting_operator");
+	f.port.status = async (input) => ({
+		operationRef: input.opRef,
+		status: {
+			status: "terminal_ok",
+			receiptState: "present",
+			clientRef: input.opRef,
+			outcome: { reason: "end_turn" },
+		},
+		summaryCompleted: true,
+	});
+	const result = await f.manager.dispose({ ...params, callerSessionId: monitor.sessionId });
+	expect(result.disposition.actor).toBe(originKey(monitor.origin));
+	expect(f.job("release").state).toBe("disposed");
+});
+
+test("dispose separates file-URL case and local versus remote repository identities", async () => {
+	const fileDenied = await disposableFixture(false, {
+		name: "release",
+		repository: "file:///srv/Acme/repo.git",
+	});
+	const lowerMonitor = createMonitorFixture(fileDenied, {
+		id: "monitor-file-lower",
+		name: "repo-followup-repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "repo-channel",
+		canonicalRepository: "file:///srv/acme/repo.git",
+	});
+	fileDenied.port.setHostExited(fileDenied.sessionId, true);
+	await expect(
+		fileDenied.manager.dispose({ ...fileDenied.params, callerSessionId: lowerMonitor.sessionId }),
+	).rejects.toThrow("owning");
+	expect(fileDenied.job("release").state).toBe("awaiting_operator");
+
+	const fileAllowed = await disposableFixture(false, {
+		name: "release",
+		repository: "file:///srv/Acme/repo.git",
+	});
+	const pathMonitor = createMonitorFixture(fileAllowed, {
+		id: "monitor-file-upper",
+		name: "repo-followup-repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "repo-channel",
+		canonicalRepository: "/srv/Acme/repo.git",
+	});
+	fileAllowed.port.setHostExited(fileAllowed.sessionId, true);
+	const fileResult = await fileAllowed.manager.dispose({
+		...fileAllowed.params,
+		callerSessionId: pathMonitor.sessionId,
+	});
+	expect(fileResult.disposition.actor).toBe(originKey(pathMonitor.origin));
+	expect(fileAllowed.job("release").state).toBe("disposed");
+
+	const localLane = await disposableFixture(false, { name: "release", repository: "/srv/repo" });
+	const remoteMonitor = createMonitorFixture(localLane, {
+		id: "monitor-remote-srv",
+		name: "repo-followup-repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "repo-channel",
+		canonicalRepository: "https://host/srv/repo.git",
+	});
+	localLane.port.setHostExited(localLane.sessionId, true);
+	await expect(
+		localLane.manager.dispose({ ...localLane.params, callerSessionId: remoteMonitor.sessionId }),
+	).rejects.toThrow("owning");
+	expect(localLane.job("release").state).toBe("awaiting_operator");
+
+	const remoteLane = await disposableFixture(false, {
+		name: "release",
+		repository: "https://host/srv/repo.git",
+	});
+	const localMonitor = createMonitorFixture(remoteLane, {
+		id: "monitor-local-srv",
+		name: "repo-followup-repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "repo-channel",
+		canonicalRepository: "/srv/repo",
+	});
+	remoteLane.port.setHostExited(remoteLane.sessionId, true);
+	await expect(
+		remoteLane.manager.dispose({ ...remoteLane.params, callerSessionId: localMonitor.sessionId }),
+	).rejects.toThrow("owning");
+	expect(remoteLane.job("release").state).toBe("awaiting_operator");
+});
+
+test("unscoped repo monitor cannot dispose a configured owner's repository-less legacy clawhip- lane", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	await started(f, "clawhip-release", origin);
+	const attempt = f.job("clawhip-release").attempts.at(-1);
+	if (!attempt) throw new Error("started attempt missing");
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+	});
+	await expect(
+		f.manager.dispose({
+			name: "clawhip-release",
+			opRef: attempt.opRef,
+			reason: "reviewed",
+			evidence: "decision",
+			key: "monitor-decision",
+			callerSessionId: monitor.sessionId,
+		}),
+	).rejects.toThrow("owning");
+});
+
+test("unrelated non-repo-followup monitor cannot dispose a configured-owner legacy ch- lane", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	await started(f, "ch-release", origin);
+	const attempt = f.job("ch-release").attempts.at(-1);
+	if (!attempt) throw new Error("started attempt missing");
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-plain",
+		name: "plain-monitor",
+		eventType: "task.done.hourly",
+		channelId: "clawhip-channel",
+	});
+	await expect(
+		f.manager.dispose({
+			name: "ch-release",
+			opRef: attempt.opRef,
+			reason: "reviewed",
+			evidence: "decision",
+			key: "monitor-decision",
+			callerSessionId: monitor.sessionId,
+		}),
+	).rejects.toThrow("owning");
+});
+
+test("unrelated non-repo-followup monitor cannot dispose a configured-owner legacy clawhip- lane", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	await started(f, "clawhip-release", origin);
+	const attempt = f.job("clawhip-release").attempts.at(-1);
+	if (!attempt) throw new Error("started attempt missing");
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-plain",
+		name: "plain-monitor",
+		eventType: "task.done.hourly",
+		channelId: "clawhip-channel",
+	});
+	await expect(
+		f.manager.dispose({
+			name: "clawhip-release",
+			opRef: attempt.opRef,
+			reason: "reviewed",
+			evidence: "decision",
+			key: "monitor-decision",
+			callerSessionId: monitor.sessionId,
+		}),
+	).rejects.toThrow("owning");
 });
 
 test("work quarantine lift records append-only provenance and unblocks status, retire and jobs", async () => {
