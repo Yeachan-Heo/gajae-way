@@ -31,6 +31,7 @@ import {
 type EventHandler = (payload: unknown, frame: Frame) => void;
 /** Held pre-subscription events per event name; a delivery replay is bounded by the ledger anyway. */
 const UNDELIVERED_EVENT_LIMIT = 1_000;
+const STDIO_TEXT_ENCODER = new TextEncoder();
 
 export interface StdioTransport {
 	readable: ReadableStream<Uint8Array> | AsyncIterable<Uint8Array>;
@@ -235,23 +236,27 @@ export class GajaewayClient {
 
 	static async connectStdio(transport: StdioTransport, options?: GajaewayClientOptions): Promise<GajaewayClient> {
 		const client = new GajaewayClient(undefined, options);
+		const writable = transport.writable;
+		const streamWriter = "getWriter" in writable ? writable.getWriter() : undefined;
+		let writeTail: Promise<void> = Promise.resolve();
 		client.#transport = {
 			write: (frame) => {
 				const data = encodeFrame(frame);
-				return (async () => {
-					const writable = transport.writable;
-					if ("getWriter" in writable) {
-						const writer = writable.getWriter();
-						try {
-							await writer.write(new TextEncoder().encode(data));
-						} finally {
-							writer.releaseLock();
-						}
-					} else await writable.write(data);
-				})();
+				const next = writeTail.then(async () => {
+					if (streamWriter) await streamWriter.write(STDIO_TEXT_ENCODER.encode(data));
+					else await (writable as { write(chunk: string): unknown }).write(data);
+				});
+				writeTail = next.catch(() => {});
+				return next;
 			},
 			close: () => {
-				if ("getWriter" in transport.writable) transport.writable.getWriter().releaseLock();
+				if (streamWriter) {
+					try {
+						streamWriter.releaseLock();
+					} catch {
+						// Already released or closed.
+					}
+				}
 			},
 		};
 		void client.#readStdio(transport.readable);
@@ -275,7 +280,10 @@ export class GajaewayClient {
 	 * first subscriber, bounded so a client that never subscribes cannot grow
 	 * without limit.
 	 */
-	readonly #undelivered = new Map<string, Array<{ payload: unknown; frame: Frame }>>();
+	readonly #undelivered = new Map<
+		string,
+		{ items: Array<{ payload: unknown; frame: Frame } | undefined>; head: number; size: number }
+	>();
 	#negotiated?: Promise<void>;
 	/** Capabilities advertised by the gateway in the negotiated hello; empty before connect. */
 	negotiatedCapabilities: readonly string[] = [];
@@ -323,9 +331,15 @@ export class GajaewayClient {
 		const held = this.#undelivered.get(event);
 		if (held) {
 			this.#undelivered.delete(event);
-			for (const entry of held) handler(entry.payload, entry.frame);
+			for (let i = held.head; i < held.items.length; i++) {
+				const entry = held.items[i];
+				if (entry) handler(entry.payload, entry.frame);
+			}
 		}
-		return () => handlers.delete(handler);
+		return () => {
+			handlers.delete(handler);
+			if (handlers.size === 0) this.#events.delete(event);
+		};
 	}
 
 	/** Subscribe to the terminal transport disconnect; this is not a protocol event. */
@@ -532,10 +546,21 @@ export class GajaewayClient {
 			// Internal negotiation signals are awaited by a subscriber that is
 			// installed before the hello is written; only protocol events are held.
 			if (event.startsWith("__")) return;
-			const held = this.#undelivered.get(event) ?? [];
-			held.push({ payload, frame });
-			if (held.length > UNDELIVERED_EVENT_LIMIT) held.shift();
-			this.#undelivered.set(event, held);
+			let held = this.#undelivered.get(event);
+			if (!held) {
+				held = { items: [], head: 0, size: 0 };
+				this.#undelivered.set(event, held);
+			}
+			held.items.push({ payload, frame });
+			held.size++;
+			if (held.size > UNDELIVERED_EVENT_LIMIT) {
+				held.items[held.head++] = undefined;
+				held.size--;
+				if (held.head >= UNDELIVERED_EVENT_LIMIT) {
+					held.items = held.items.slice(held.head);
+					held.head = 0;
+				}
+			}
 			return;
 		}
 		for (const handler of handlers) handler(payload, frame);

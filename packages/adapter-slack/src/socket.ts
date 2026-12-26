@@ -95,6 +95,7 @@ export class SlackSocketMode {
 	private connectedAt: number | undefined;
 	private lastEventAt: number | undefined;
 	private readonly seen = new Map<string, string | undefined>();
+	private readonly seenByEventId = new Map<string, string>();
 	private readonly pendingActions = new Map<string, Promise<void>>();
 	private retryTimer?: ReturnType<typeof setTimeout>;
 	private readonly factory: (url: string) => WebSocketLike;
@@ -305,9 +306,21 @@ export class SlackSocketMode {
 	}
 
 	private rememberEnvelope(id: string, eventId?: string): void {
+		const prevEventId = this.seen.get(id);
+		if (prevEventId !== undefined && this.seenByEventId.get(prevEventId) === id) {
+			this.seenByEventId.delete(prevEventId);
+		}
 		this.seen.delete(id);
 		this.seen.set(id, eventId);
-		while (this.seen.size > 1024) this.seen.delete(this.seen.keys().next().value as string);
+		if (eventId !== undefined) this.seenByEventId.set(eventId, id);
+		while (this.seen.size > 1024) {
+			const oldestId = this.seen.keys().next().value as string;
+			const oldestEventId = this.seen.get(oldestId);
+			this.seen.delete(oldestId);
+			if (oldestEventId !== undefined && this.seenByEventId.get(oldestEventId) === oldestId) {
+				this.seenByEventId.delete(oldestEventId);
+			}
+		}
 	}
 
 	private async receive(socket: WebSocketLike, data: unknown, retire: (reason: string) => void): Promise<void> {
@@ -371,14 +384,13 @@ export class SlackSocketMode {
 			const eventId =
 				frame.type === "events_api" && typeof payload?.event_id === "string" ? payload.event_id : undefined;
 			let duplicate = this.seen.has(frame.envelope_id);
-			// Keep 1024 envelopes, not 512 events with two separately counted identity keys.
+			// Keep 1024 envelopes, not 512 events with two separately counted identity keys (O(1) via reverse index).
 			if (eventId !== undefined) {
-				for (const [id, seenEventId] of this.seen) {
-					if (seenEventId !== eventId) continue;
+				const priorEnvelopeId = this.seenByEventId.get(eventId);
+				if (priorEnvelopeId !== undefined) {
 					duplicate = true;
-					this.seen.delete(id);
-					this.seen.set(id, seenEventId);
-					break;
+					this.seen.delete(priorEnvelopeId);
+					this.seen.set(priorEnvelopeId, eventId);
 				}
 			}
 			this.rememberEnvelope(frame.envelope_id, eventId);

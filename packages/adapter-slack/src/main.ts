@@ -1247,7 +1247,7 @@ export async function startSlackAdapter(
 		...(auth.bot_id ? { botId: auth.bot_id } : {}),
 		...(auth.team ? { teamName: auth.team } : {}),
 	};
-	const directory = new SlackDirectory(api);
+	const directory = new SlackDirectory(api, 10_000);
 	/**
 	 * Every path that hands a human message to the gateway (live, edit, recovery, slash
 	 * command) states the author's trust, so the gateway's guest policy cannot be skipped
@@ -1352,6 +1352,7 @@ export async function startSlackAdapter(
 	// set, otherwise a disk fault silently strands a watermark or a known DM.
 	let cursorSaves: Promise<void> = Promise.resolve();
 	let dirty = false;
+	let cursorSaveInFlight = false;
 	const ensureCursors = (): Promise<RecoveryCursorState | undefined> => {
 		if (cursors) return Promise.resolve(cursors);
 		cursorLoad ??= loadRecoveryCursors(cursorPath)
@@ -1371,12 +1372,28 @@ export async function startSlackAdapter(
 	const persist = (next: RecoveryCursorState): void => {
 		cursors = next;
 		dirty = true;
+		if (cursorSaveInFlight) return;
+		cursorSaveInFlight = true;
 		cursorSaves = cursorSaves
 			.then(async () => {
-				await saveRecoveryCursors(cursorPath, next);
-				if (cursors === next) dirty = false;
+				try {
+					while (dirty) {
+						const snapshot = cursors;
+						if (!snapshot) {
+							dirty = false;
+							break;
+						}
+						await saveRecoveryCursors(cursorPath, snapshot);
+						if (cursors === snapshot) dirty = false;
+					}
+				} finally {
+					cursorSaveInFlight = false;
+				}
 			})
-			.catch((error: unknown) => log.error(`Slack recovery cursor persist failed: ${errorText(error)}`));
+			.catch((error: unknown) => {
+				cursorSaveInFlight = false;
+				log.error(`Slack recovery cursor persist failed: ${errorText(error)}`);
+			});
 	};
 	/** Applies a mutation to the CURRENT state after the load settled, never to a stale snapshot. */
 	const mutate = async (change: (state: RecoveryCursorState) => RecoveryCursorState): Promise<void> => {

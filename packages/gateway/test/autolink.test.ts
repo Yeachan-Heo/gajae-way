@@ -136,3 +136,11 @@ test("autolinkText cost does not scale with aliases absent from the file", () =>
 	for (let note = 0; note < 200; note++) expect(autolinkText(text, `ops/note-${note}.md`, index).added).toBe(1);
 	expect(performance.now() - startedAt).toBeLessThan(3_000);
 });
+
+test("autolinkText keeps offsets when lowercasing changes the text length", () => {
+	const index = [{ alias: "alice", path: "people/alice.md" }];
+	expect(autolinkText("İİİİİİ Alice. Bob!!", "ops/note.md", index)).toEqual({
+		text: "İİİİİİ [Alice](../people/alice.md). Bob!!",
+		added: 1,
+	});
+});

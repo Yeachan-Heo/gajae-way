@@ -35,18 +35,47 @@ export class ImagePreparationBudgetError extends Error {
 	}
 }
 
+export interface ImagePreparationBudgetOptions {
+	readonly maxConcurrent?: number;
+	readonly maxPerMinute?: number;
+}
+
+function positiveIntEnv(name: string, fallback: number): number {
+	const raw = process.env[name];
+	if (!raw) return fallback;
+	const parsed = Number(raw);
+	return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
 /** Share one instance across an adapter's live and recovery ingress, never one per origin. */
 export class ImagePreparationBudget {
 	#active = 0;
 	#starts: number[] = [];
+	#startsHead = 0;
+	readonly #maxConcurrent: number;
+	readonly #maxPerMinute: number;
 
-	constructor(private readonly now: () => number = () => performance.now()) {}
+	constructor(
+		private readonly now: () => number = () => performance.now(),
+		options: ImagePreparationBudgetOptions = {},
+	) {
+		this.#maxConcurrent = options.maxConcurrent ?? positiveIntEnv("GAJAEWAY_IMAGE_MAX_CONCURRENT", 2);
+		this.#maxPerMinute = options.maxPerMinute ?? positiveIntEnv("GAJAEWAY_IMAGE_MAX_PER_MINUTE", 8);
+	}
 
 	/** No queue: admission precedes retrieval, and the slot covers all downloads and decoding. */
 	async run<T>(work: () => Promise<T>): Promise<T> {
 		const now = this.now();
-		this.#starts = this.#starts.filter((start) => now - start < 60_000);
-		if (this.#active >= 2 || this.#starts.length >= 8) throw new ImagePreparationBudgetError();
+		while (this.#startsHead < this.#starts.length && now - this.#starts[this.#startsHead]! >= 60_000) {
+			this.#startsHead++;
+		}
+		if (this.#startsHead > 64 && this.#startsHead * 2 >= this.#starts.length) {
+			this.#starts = this.#starts.slice(this.#startsHead);
+			this.#startsHead = 0;
+		}
+		const recentStarts = this.#starts.length - this.#startsHead;
+		if (this.#active >= this.#maxConcurrent || recentStarts >= this.#maxPerMinute)
+			throw new ImagePreparationBudgetError();
 		this.#starts.push(now);
 		this.#active += 1;
 		try {
@@ -215,23 +244,21 @@ async function encodeWithinBudget(
 	const longestEdge = Math.max(originalDimensions.width, originalDimensions.height);
 	let edge = Math.min(MAX_IMAGE_EDGE, longestEdge);
 	let attempts = 0;
+	// Resize progressively in-place instead of cloning the full up-to-64 MiB source bitmap on every scale step.
+	decoded.background = 0xffffffff;
 
 	while (edge >= 1 && attempts < MAX_ENCODE_ATTEMPTS) {
-		const candidate = decoded.clone();
-		// Jimp composites alpha against this background when encoding JPEG.
-		candidate.background = 0xffffffff;
 		const scale = edge / longestEdge;
-		if (scale < 1) {
-			candidate.resize({
-				w: Math.max(1, Math.round(originalDimensions.width * scale)),
-				h: Math.max(1, Math.round(originalDimensions.height * scale)),
-			});
+		const targetW = Math.max(1, Math.round(originalDimensions.width * scale));
+		const targetH = Math.max(1, Math.round(originalDimensions.height * scale));
+		if (scale < 1 && (decoded.bitmap.width !== targetW || decoded.bitmap.height !== targetH)) {
+			decoded.resize({ w: targetW, h: targetH });
 		}
 
 		for (const quality of PREPARE_QUALITIES) {
 			if (attempts >= MAX_ENCODE_ATTEMPTS) break;
 			attempts += 1;
-			const encoded = await candidate.getBuffer(JPEG_MIME_TYPE, { quality });
+			const encoded = await decoded.getBuffer(JPEG_MIME_TYPE, { quality });
 			if (encoded.length <= byteBudget) return encoded;
 		}
 		edge = Math.floor(edge * 0.75);

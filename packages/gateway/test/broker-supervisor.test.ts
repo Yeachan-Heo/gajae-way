@@ -793,11 +793,11 @@ test("a saturated CLI pool times out only the queued call and never marks the br
 	await expect(value.cli(["sdk", "session", "list"], { timeoutMs: 500 })).resolves.toEqual(healthy);
 });
 
-test("the CLI pool is sized from maxPoolSize within [4, 16]", async () => {
+test("the CLI pool is sized from maxPoolSize within [4, 256]", async () => {
 	for (const [requested, expected] of [
 		[1, 4],
 		[8, 8],
-		[128, 16],
+		[16, 16],
 	] as const) {
 		let active = 0;
 		let maximum = 0;
@@ -823,6 +823,7 @@ test("the CLI pool is sized from maxPoolSize within [4, 16]", async () => {
 		}
 		await Promise.all(commands);
 	}
+	expect(client({ maxPoolSize: 512 }).maxPoolSize).toBe(256);
 });
 
 test("a live sessions reload grows the CLI pool and admits queued commands at once", async () => {
