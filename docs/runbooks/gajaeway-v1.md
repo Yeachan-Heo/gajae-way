@@ -45,11 +45,16 @@ The CLI does not start the daemon: `gajaeway daemon run` prints the launcher com
   "watcherRoots": ["/absolute/path"],
   "scriptRoot": "/absolute/path",
   "monitorContextFailureRollThreshold": 2,
-  "monitorCatchUp": { "maxSlots": 24, "maxAgeMs": 86400000 }
+  "monitorCatchUp": { "maxSlots": 24, "maxAgeMs": 86400000 },
+  "threadSummonMirror": { "channels": { "parent-channel-id": { "summonerAuthorIds": ["summoner-author-id"] } } }
 }
 ```
 
+The bare `channel-id` and `parent-channel-id` keys in the example above are Discord-specific. Non-Discord platforms require platform-qualified keys in both `channels` and `threadSummonMirror.channels`; for example, a Slack parent uses `"channels": { "slack:C123": { "engagement": "open" } }` and `"threadSummonMirror": { "channels": { "slack:C123": { "summonerAuthorIds": ["summoner-author-id"] } } }`.
+
 Use schema version 1 only. Each credential is a file reference, never an inline secret or environment fallback; a credential file may be referenced by exactly one configured credential. Create secret files with restrictive ownership and mode, keep them outside version control, and rotate by replacing the file and restarting the service.
+
+`threadSummonMirror` (unset or an empty `channels` map by default, reloadable) opts specific parent channels into automatic thread-root summon mirroring: `channels.<parent channel key>.summonerAuthorIds` (the same key lookup as `channels`, so bare ids are Discord-only and Slack uses `slack:<parent-id>` in both maps) is a non-empty list of author ids whose thread-root summon (a turn whose trigger message ID is exactly its thread's own ID — the Discord message that opened the thread, never a later reply inside it) has its finished terminal answer copied once to that parent channel root, through the same cross-post ledger, redaction, and allowed-channel gate (the parent must also be a configured entry under `channels`) as an explicit `[POST:]`. An answer that already posts to that same parent explicitly is not mirrored again, and the mirror's ledger id is keyed on the thread and the target root only, so a retry, a redelivery after restart, or a regenerated answer for the same summon can never post it twice.
 
 `model` accepts either a GJC model selector string such as `"openai/gpt-5.2"` or a preset object such as `{ "preset": "codex-medium" }`. The gateway applies it through the persistent session's authenticated `model.set` control; presets resolve through the private `gjc.agentDir` profile, including its `models.yml` when present.
 
