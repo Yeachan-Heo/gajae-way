@@ -1547,6 +1547,26 @@ export class WorkGroup {
 		}>;
 	}
 
+	/**
+	 * Lanes a recovery pass may have to act on: an open attempt, an interrupted
+	 * completion re-steer, or a hold that never got an attempt. Settled lanes are
+	 * kept forever, so a pass must not load and validate every one of them.
+	 */
+	laneJobRecoveryKeys(): string[] {
+		return (
+			this.#db
+				.prepare(
+					`SELECT lane_key FROM lane_jobs WHERE json_valid(record_json)
+					 AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'work' AND q.subject_id = lane_jobs.job_id)
+					 AND (json_extract(record_json, '$.completionCheck.pendingResteer') IS NOT NULL
+						OR (state = 'awaiting_operator' AND json_array_length(record_json, '$.attempts') = 0)
+						OR EXISTS (SELECT 1 FROM json_each(record_json, '$.attempts') attempt WHERE json_type(record_json, attempt.fullkey || '.endedAt') IS NULL))
+					 ORDER BY updated_at DESC, job_id DESC`,
+				)
+				.all() as Array<{ lane_key: string }>
+		).map((row) => row.lane_key);
+	}
+
 	laneJobRows(includeQuarantined = false): Array<{
 		job_id: string;
 		lane_key: string;
