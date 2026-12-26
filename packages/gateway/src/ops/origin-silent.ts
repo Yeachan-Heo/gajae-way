@@ -51,8 +51,9 @@ export function findSilentOrigins(
 			pendingLaneReports: number;
 		}
 	>();
+	const muteCache = new Map<string, boolean>();
 	for (const row of database.inbox.unansweredMessages(cutoff)) {
-		if (inMutedThread(database, row)) continue;
+		if (inMutedThread(database, row, muteCache)) continue;
 		const entry = byOrigin.get(row.origin_key);
 		if (entry) entry.unanswered += 1;
 		else
@@ -108,6 +109,7 @@ export function findSilentOrigins(
 function inMutedThread(
 	database: Store,
 	row: { readonly origin_key: string; readonly origin_ref_json: string; readonly engagement_json: string | null },
+	cache?: Map<string, boolean>,
 ): boolean {
 	let origin: OriginRef;
 	let engagement: EngagementContext | undefined;
@@ -119,7 +121,12 @@ function inMutedThread(
 		return false;
 	}
 	const key = threadMuteKey(origin, row.origin_key, engagement);
-	return key !== undefined && database.inbox.isThreadMuted(key);
+	if (key === undefined) return false;
+	const cached = cache?.get(key);
+	if (cached !== undefined) return cached;
+	const muted = database.inbox.isThreadMuted(key);
+	cache?.set(key, muted);
+	return muted;
 }
 
 /** The nonterminal trigger owning the origin's current epoch, and why it is not moving. */

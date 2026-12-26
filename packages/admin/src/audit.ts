@@ -7,7 +7,7 @@
  * renders it directly under the mutation form.
  */
 
-import { appendFile, mkdir, readFile } from "node:fs/promises";
+import { appendFile, mkdir, open } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { AuditEntry } from "./gate";
 
@@ -17,14 +17,18 @@ export type AuditLog = {
 	tail(limit: number): Promise<readonly AuditEntry[]>;
 };
 
+const MEMORY_AUDIT_CAP = 10_000;
+const AUDIT_TAIL_CHUNK_BYTES = 64 * 1024;
+
 /** In-memory log for tests and for a deployment that deliberately keeps no file. */
 export function memoryAuditLog(): AuditLog {
 	const entries: AuditEntry[] = [];
 	return {
 		append: async (entry) => {
 			entries.push(entry);
+			if (entries.length > MEMORY_AUDIT_CAP) entries.splice(0, entries.length - MEMORY_AUDIT_CAP);
 		},
-		tail: async (limit) => entries.slice(-limit).reverse(),
+		tail: async (limit) => (limit <= 0 ? [] : entries.slice(-limit).reverse()),
 	};
 }
 
@@ -52,22 +56,49 @@ export function jsonlAuditLog(path: string): AuditLog {
 			await writes;
 		},
 		tail: async (limit) => {
-			let text: string;
+			if (limit <= 0) return [];
+			let handle: Awaited<ReturnType<typeof open>>;
 			try {
-				text = await readFile(path, "utf8");
+				handle = await open(path, "r");
 			} catch {
 				return [];
 			}
-			const entries: AuditEntry[] = [];
-			for (const line of text.split("\n")) {
-				if (line.trim().length === 0) continue;
-				try {
-					entries.push(JSON.parse(line) as AuditEntry);
-				} catch {
-					// A truncated tail line is not a reason to hide the audit trail.
+			try {
+				const info = await handle.stat();
+				if (info.size === 0) return [];
+				const newestFirst: AuditEntry[] = [];
+				let position = info.size;
+				let carry = "";
+				const chunk = Buffer.allocUnsafe(Math.min(AUDIT_TAIL_CHUNK_BYTES, info.size));
+				while (position > 0 && newestFirst.length < limit) {
+					const readSize = Math.min(chunk.length, position);
+					position -= readSize;
+					const { bytesRead } = await handle.read(chunk, 0, readSize, position);
+					if (bytesRead <= 0) break;
+					const combined = chunk.subarray(0, bytesRead).toString("utf8") + carry;
+					const lines = combined.split("\n");
+					carry = position > 0 ? (lines.shift() ?? "") : "";
+					for (let i = lines.length - 1; i >= 0 && newestFirst.length < limit; i--) {
+						const line = lines[i]!.trim();
+						if (line.length === 0) continue;
+						try {
+							newestFirst.push(JSON.parse(line) as AuditEntry);
+						} catch {
+							// A truncated tail line is not a reason to hide the audit trail.
+						}
+					}
 				}
+				if (carry.trim().length > 0 && newestFirst.length < limit) {
+					try {
+						newestFirst.push(JSON.parse(carry.trim()) as AuditEntry);
+					} catch {
+						// Ignore malformed leading fragment.
+					}
+				}
+				return newestFirst;
+			} finally {
+				await handle.close();
 			}
-			return entries.slice(-limit).reverse();
 		},
 	};
 }

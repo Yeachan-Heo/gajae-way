@@ -21,7 +21,13 @@ import {
 	WORK_JOBS_DEFAULT_LIMIT,
 	WORK_JOBS_MAX_LIMIT,
 } from "@gajae-gateway/protocol";
-import { createLaneJobRecord, MAX_STALLED_CONTINUATIONS, parseLaneJobRecord } from "@gajae-gateway/subsession";
+import {
+	appendAttempt,
+	closeAttempt,
+	createLaneJobRecord,
+	MAX_STALLED_CONTINUATIONS,
+	parseLaneJobRecord,
+} from "@gajae-gateway/subsession";
 import {
 	launchRestartStack,
 	readRestartReceipt,
@@ -8637,6 +8643,85 @@ test("socket work.reports authenticates hosted session principal from the connec
 		{ error: { code: "unauthorized" } },
 	);
 	authenticated.close();
+	f.client.close();
+});
+
+test("socket work.quarantine.lift rejects hosted session principals and accepts only the local operator", async () => {
+	const f = await workSocketFixture();
+	f.port.liveness = async () => ({ live: false, disowned: false });
+	const operatorToken = "9a".repeat(32);
+	const previousVerifier = process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+	process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = createHash("sha256").update(operatorToken).digest("hex");
+	try {
+		const name = "lift-socket";
+		const identity = laneJobIdentity(name);
+		const opRef = `op-${crypto.randomUUID()}`;
+		const closed = closeAttempt({
+			record: appendAttempt(
+				createLaneJobRecord({ jobId: identity.jobId, branch: "work/lift-socket", worktreePath: directory }),
+				{ opRef, sessionId: crypto.randomUUID(), startedAt: new Date().toISOString() },
+			),
+			opRef,
+			endState: "terminal_uncertain",
+			endedAt: new Date().toISOString(),
+		});
+		const record = { ...closed, state: "awaiting_operator" as const };
+		f.database.transaction((tx) => {
+			f.database.work.putLaneJob(tx, {
+				...record,
+				laneKey: identity.laneKey,
+				json: JSON.stringify(record),
+			});
+			f.database.bindings.quarantineInvalidWork(tx, identity.jobId);
+		});
+		const params = {
+			name,
+			reason: "historical lane settled",
+			evidence: "https://example.test/review/socket-lift",
+			key: "lift-socket-1",
+			operatorToken,
+		};
+		let sequence = 0;
+		const request = async (client: Awaited<ReturnType<typeof connect>>, value: Record<string, unknown>) => {
+			const id = `lift-${sequence++}`;
+			client.send({ v: "0.1", type: "request", id, verb: "work.quarantine.lift", params: value });
+			await waitFrame(client.frames, id);
+			return client.frames.find((frame) => frame.id === id);
+		};
+		// A hosted session connection authenticates a principal on hello; its lift is
+		// refused even with a valid operator token and an omitted callerSessionId.
+		const ownerKey = originKey({ platform: "discord", kind: "dm", conversationId: "lift-owner", peerId: "owner" });
+		await f.port.bind({ originKey: ownerKey, epoch: 0, repo: directory });
+		const hosted = await connect(f.config.socketPath);
+		hosted.send({
+			v: "0.1",
+			type: "hello",
+			payload: { supportedVersions: ["0.1"], sessionToken: sessionPrincipalToken(f.database, ownerKey, 0) },
+		});
+		await waitFor(hosted.frames, 1);
+		const hostedLift = await request(hosted, params);
+		expect(hostedLift.error.code).toBe("unauthorized");
+		expect(f.database.bindings.isQuarantined("work", identity.jobId)).toBe(true);
+		const hostedWithoutToken = await request(hosted, { ...params, operatorToken: undefined });
+		expect(hostedWithoutToken.error.code).toBe("unauthorized");
+		// The local operator connection (no principal) still needs the credential.
+		const missingToken = await request(f.client, { ...params, operatorToken: undefined });
+		expect(missingToken.error.code).toBe("unauthorized");
+		expect(f.database.bindings.isQuarantined("work", identity.jobId)).toBe(true);
+		const accepted = await request(f.client, params);
+		expect(accepted.error).toBeUndefined();
+		expect(accepted.result).toMatchObject({
+			jobId: identity.jobId,
+			eligible: true,
+			dryRun: false,
+			lift: { actor: "local-operator", key: params.key, reason: params.reason, evidence: params.evidence },
+		});
+		expect(f.database.bindings.isQuarantined("work", identity.jobId)).toBe(false);
+		hosted.close();
+	} finally {
+		if (previousVerifier === undefined) delete process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+		else process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = previousVerifier;
+	}
 	f.client.close();
 });
 

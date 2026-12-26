@@ -407,14 +407,16 @@ test("a fresh authoring failure in a mixed batch preserves recovered pending del
 		});
 		for (let attempt = 0; attempt < 400; attempt++) {
 			if (
-				database.monitors.eventGet(freshId)?.stage === "failed" &&
+				database.monitors.eventGet(freshId)?.stage === "failed_no_retry" &&
 				database.monitors.eventLiveLeaseOwner(freshId) === undefined
 			)
 				break;
 			await Bun.sleep(5);
 		}
 		expect(prompts.map((events) => events.map((event) => event.eventId))).toEqual([[freshId]]);
-		expect(database.monitors.eventGet(freshId)?.stage).toBe("failed");
+		// The off-contract response is held: a clean events-axis scan is not proof
+		// that this turn left no effect on another axis.
+		expect(database.monitors.eventGet(freshId)?.stage).toBe("failed_no_retry");
 		expect(database.monitors.eventLiveLeaseOwner(freshId)).toBeUndefined();
 		expect(delivered).toHaveLength(1);
 		expect(delivered[0]?.text).toBe(answer);
@@ -1102,6 +1104,163 @@ test("a throwing claim-time recovery callback releases every batch lease and pre
 		await pipeline.reconcile();
 		await pipeline.reconcile();
 		expect(prompts).toEqual([[freshId]]);
+	} finally {
+		pipeline?.dispose();
+		await pipeline?.drain();
+		database.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("reconcile retires the saved pointer left by a crash after authored output persisted", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-pointer-crash-"));
+	const database = await Store.open(join(directory, "gateway.db"));
+	let pipeline: MonitorPropagator | undefined;
+	try {
+		const storedAnswer = "Rollback finished: replica restored from snapshot 7.";
+		const registry = new MonitorRegistry(database);
+		const monitor = registry.add({
+			name: "pointer-crash-watch",
+			trigger: { kind: "cron", schedule: "*/5 * * * *" },
+			eventTypes: ["rollback.changed"],
+			burstPolicy: "serialize",
+			channelTarget: { origin: target },
+			reportTo: target,
+		});
+		const eventId = crypto.randomUUID();
+		const pointerKey = `monitor_authoring_turn:${eventId}`;
+		const pointer = JSON.stringify({
+			sessionId: "monitor-session",
+			opRef: "gw-m-crash-before-pointer-cleanup",
+			eventIds: [eventId],
+		});
+		const now = Date.now();
+		// Crash window: authored output persisted, but the batch pointer cleanup
+		// did not run before the process died.
+		database.transaction((tx) => {
+			database.monitors.eventCreate(tx, {
+				eventId,
+				monitorId: monitor.monitorId,
+				eventType: "rollback.changed",
+				payloadJson: JSON.stringify({ run: 1 }),
+				firedAt: new Date(now).toISOString(),
+			});
+			database.monitors.eventUpdate(tx, eventId, "authored");
+			database.monitors.authoredOutputCreate(tx, eventId, storedAnswer);
+			database.core.metaSet(pointerKey, pointer);
+		});
+		const prompts: string[] = [];
+		const delivered: ChatMessagePayload[] = [];
+		const notifications: string[] = [];
+		pipeline = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort: sessionPortFromScript({
+				bind: async () => ({ sessionId: "monitor-session" }),
+				respond: async (_sessionId, text) => {
+					prompts.push(text);
+					return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "[SILENT]" })));
+				},
+			}),
+			memory: { enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+			deliver: (payload) => delivered.push(payload),
+			notifyInbound: async (key) => {
+				notifications.push(key);
+			},
+		});
+		expect(database.core.metaGet(pointerKey)).toBe(pointer);
+		expect(database.monitors.authoredOutput(eventId)).toBe(storedAnswer);
+
+		await pipeline.reconcile();
+
+		expect(database.core.metaGet(pointerKey)).toBeUndefined();
+		expect(database.monitors.authoredOutput(eventId)).toBe(storedAnswer);
+		expect(prompts).toHaveLength(0);
+		expect(delivered.map((payload) => payload.text)).toEqual([storedAnswer]);
+		expect(notifications).toEqual([originKey(target)]);
+		expect(database.monitors.eventGet(eventId)?.stage).toBe("authored");
+	} finally {
+		pipeline?.dispose();
+		await pipeline?.drain();
+		database.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("stored-output recovery retires only the recovered event's pointer and preserves unfinished batch members", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-pointer-batch-"));
+	const database = await Store.open(join(directory, "gateway.db"));
+	let pipeline: MonitorPropagator | undefined;
+	try {
+		const storedAnswer = "Rollback finished: replica restored from snapshot 7.";
+		const registry = new MonitorRegistry(database);
+		const monitor = registry.add({
+			name: "pointer-batch-watch",
+			trigger: { kind: "cron", schedule: "*/5 * * * *" },
+			eventTypes: ["rollback.changed"],
+			burstPolicy: "serialize",
+			channelTarget: { origin: target },
+		});
+		const recoveredId = crypto.randomUUID();
+		const unfinishedId = crypto.randomUUID();
+		const sharedPointer = JSON.stringify({
+			sessionId: "monitor-session",
+			opRef: "gw-m-shared-batch",
+			eventIds: [recoveredId, unfinishedId],
+		});
+		const now = Date.now();
+		const leaseId = `lease-${crypto.randomUUID()}`;
+		database.transaction((tx) => {
+			database.monitors.eventCreate(tx, {
+				eventId: recoveredId,
+				monitorId: monitor.monitorId,
+				eventType: "rollback.changed",
+				payloadJson: JSON.stringify({ run: 1 }),
+				firedAt: new Date(now - 1_000).toISOString(),
+			});
+			database.monitors.eventUpdate(tx, recoveredId, "authored");
+			database.monitors.authoredOutputCreate(tx, recoveredId, storedAnswer);
+			database.core.metaSet(`monitor_authoring_turn:${recoveredId}`, sharedPointer);
+
+			// The sibling in the same captured batch never persisted output and is
+			// still owned by an unfinished dispatch.
+			database.monitors.eventCreate(tx, {
+				eventId: unfinishedId,
+				monitorId: monitor.monitorId,
+				eventType: "rollback.changed",
+				payloadJson: JSON.stringify({ run: 2 }),
+				firedAt: new Date(now).toISOString(),
+			});
+			database.monitors.eventUpdate(tx, unfinishedId, "dispatched");
+			database.monitors.eventAcquireLease(tx, unfinishedId, "live-dispatch", leaseId, 60_000);
+			database.core.metaSet(`monitor_authoring_turn:${unfinishedId}`, sharedPointer);
+		});
+		const prompts: string[] = [];
+		pipeline = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort: sessionPortFromScript({
+				bind: async () => ({ sessionId: "monitor-session" }),
+				respond: async (_sessionId, text) => {
+					prompts.push(text);
+					return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "[SILENT]" })));
+				},
+			}),
+			memory: { enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+			deliver: () => {},
+		});
+
+		await pipeline.reconcile();
+
+		expect(database.core.metaGet(`monitor_authoring_turn:${recoveredId}`)).toBeUndefined();
+		expect(database.core.metaGet(`monitor_authoring_turn:${unfinishedId}`)).toBe(sharedPointer);
+		expect(database.monitors.authoredOutput(recoveredId)).toBe(storedAnswer);
+		expect(database.monitors.authoredOutput(unfinishedId)).toBeUndefined();
+		expect(prompts).toHaveLength(0);
 	} finally {
 		pipeline?.dispose();
 		await pipeline?.drain();

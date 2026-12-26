@@ -864,6 +864,46 @@ export interface MonitorEventRecovery {
 	readonly dispatchAttempts: number;
 }
 
+/**
+ * Operator resolution of a held protocol-failure settlement. The events axis is
+ * only one tool surface, so a clean scan is not proof on its own: the operator
+ * must record the evidence that the authoring turn left no committed effect on
+ * any axis before the event becomes retryable.
+ */
+export interface MonitorEventSettlementResolution {
+	readonly evidence: string;
+	/** The rescan backing this resolution walked the whole events axis without a match. */
+	readonly scan: "complete";
+	readonly resolvedAt: string;
+}
+
+/**
+ * Durable settlement state for a protocol-invalid authoring response. A turn
+ * that already committed its authored event file is terminal and must never be
+ * re-authored blindly; `idempotencyKey` is the stable key for its side effects.
+ */
+export interface MonitorEventSettlement {
+	/**
+	 * Every non-committed outcome is held terminally without replay. A complete
+	 * events-axis scan cannot prove that the turn wrote nothing to another axis
+	 * (tasks, ops), so `side_effects_unverified` is not permission to retry;
+	 * `side_effect_scan_incomplete` could not even prove the events axis clean.
+	 */
+	readonly outcome: "committed_envelope_unreadable" | "side_effects_unverified" | "side_effect_scan_incomplete";
+	readonly committed: boolean;
+	readonly idempotencyKey: string;
+	readonly eventFile?: string;
+	readonly protocolReason: ProtocolFailureReason;
+	readonly detectedAt: string;
+	/** Present only after an operator resolved the hold with evidence; permits retry. */
+	readonly resolution?: MonitorEventSettlementResolution;
+}
+
+/** Public settlement projection: operator-supplied free-form evidence never leaves the gateway. */
+export type MonitorEventSettlementPublic = Omit<MonitorEventSettlement, "resolution"> & {
+	readonly resolution?: Omit<MonitorEventSettlementResolution, "evidence">;
+};
+
 export interface MonitorTestParams {
 	readonly monitorId: string;
 	readonly eventType?: string;
@@ -894,6 +934,8 @@ export interface MonitorEventRecord {
 	/** Procedure file versions the authoring turn was given; present once authored with declared procedure files. */
 	readonly procedure?: readonly MonitorProcedureVersion[];
 	readonly recovery?: MonitorEventRecovery;
+	/** Explicit disposition when a protocol-invalid response followed committed side effects. */
+	readonly settlement?: MonitorEventSettlementPublic;
 }
 
 /** Result of an operator action on one monitor event. */
@@ -1022,6 +1064,11 @@ export type WorkStartResult =
 			readonly jobId: string;
 			readonly state: string;
 			readonly reason: string;
+			/**
+			 * Stable machine code for a hold a caller may retry after its cause clears
+			 * (`helper_jobs_live`, `helper_jobs_unknown`); absent for operator holds.
+			 */
+			readonly reasonCode?: string;
 	  };
 
 export interface WorkQueueAddParams {
@@ -1294,6 +1341,35 @@ export interface WorkDisposeResult {
 	readonly disposition: WorkDisposition;
 }
 
+export interface WorkQuarantineLiftParams {
+	readonly name: string;
+	readonly reason: string;
+	readonly evidence: string;
+	readonly key: string;
+	readonly dryRun?: boolean;
+	/** Operator credential; session callers are rejected even when it is valid. */
+	readonly operatorToken: string;
+}
+
+export interface WorkQuarantineLift {
+	readonly liftId: number;
+	readonly subjectId: string;
+	readonly quarantineCutoverId: string;
+	readonly cutoverSeq: number;
+	readonly actor: string;
+	readonly reason: string;
+	readonly evidence: string;
+	readonly key: string;
+	readonly at: string;
+}
+
+export interface WorkQuarantineLiftResult {
+	readonly jobId: string;
+	readonly eligible: true;
+	readonly dryRun: boolean;
+	readonly lift: WorkQuarantineLift;
+}
+
 /**
  * Retirement closes the worker's gjc session and clears the gateway binding,
  * so the next `work.run` for that name creates a fresh session. A lane with an
@@ -1336,7 +1412,13 @@ export interface LaneCapacityDetail {
  * op identities.
  */
 export type WorkRunResult =
-	| { readonly held: true; readonly jobId: string; readonly state: string; readonly reason: string }
+	| {
+			readonly held: true;
+			readonly jobId: string;
+			readonly state: string;
+			readonly reason: string;
+			readonly reasonCode?: string;
+	  }
 	| {
 			readonly held: false;
 			readonly text: string;
@@ -1997,6 +2079,10 @@ export interface VerbCatalogV01 {
 		params: { readonly eventId: string };
 		result: MonitorEventOperatorResult;
 	};
+	"monitor.resolve": {
+		params: { readonly eventId: string; readonly evidence: string; readonly operatorToken?: string };
+		result: MonitorEventOperatorResult;
+	};
 	"monitor.remove": { params: { readonly monitorId: string }; result: { readonly removed: true } };
 	"ops.backup": {
 		params: { readonly path: string };
@@ -2044,6 +2130,7 @@ export interface VerbCatalogV01 {
 	"work.jobs": { params: WorkJobsParams | undefined; result: WorkJobsResult };
 	"work.retire": { params: WorkRetireParams; result: WorkRetireResult };
 	"work.dispose": { params: WorkDisposeParams; result: WorkDisposeResult };
+	"work.quarantine.lift": { params: WorkQuarantineLiftParams; result: WorkQuarantineLiftResult };
 	"work.directive": { params: WorkDirectiveParams; result: WorkDirectiveResult };
 	"chat.react": { params: ChatReactParams; result: ChatReactResult };
 	"engagement.reaction": { params: EngagementReactionParams; result: EngagementReactionResult };
@@ -2092,6 +2179,7 @@ export const VERBS_V01 = [
 	"monitor.test",
 	"monitor.settle",
 	"monitor.retry",
+	"monitor.resolve",
 	"monitor.remove",
 	"ops.backup",
 	"ops.redeliver",
@@ -2112,6 +2200,7 @@ export const VERBS_V01 = [
 	"work.jobs",
 	"work.retire",
 	"work.dispose",
+	"work.quarantine.lift",
 	"work.directive",
 	"chat.react",
 	"engagement.reaction",

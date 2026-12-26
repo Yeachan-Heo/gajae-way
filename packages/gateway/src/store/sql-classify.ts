@@ -5,41 +5,60 @@ interface Token {
 	readonly kind: "word" | "identifier" | "string" | "punctuation";
 }
 
-function isIdentifierStart(char: string): boolean {
-	return /[A-Za-z_$]/.test(char) || char.charCodeAt(0) > 127;
+const CLASSIFY_CACHE_LIMIT = 4096;
+const classifyCache = new Map<string, SqlClassification | null>();
+
+function isWhitespace(code: number): boolean {
+	return code === 32 || code === 9 || code === 10 || code === 13 || code === 12 || code === 11;
 }
 
-function isIdentifierPart(char: string): boolean {
-	return /[A-Za-z0-9_$]/.test(char) || char.charCodeAt(0) > 127;
+function isIdentifierStart(code: number): boolean {
+	return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95 || code === 36 || code > 127;
+}
+
+function isIdentifierPart(code: number): boolean {
+	return (
+		(code >= 65 && code <= 90) ||
+		(code >= 97 && code <= 122) ||
+		(code >= 48 && code <= 57) ||
+		code === 95 ||
+		code === 36 ||
+		code > 127
+	);
 }
 
 function tokenize(sql: string): Token[] | undefined {
 	const tokens: Token[] = [];
-	for (let index = 0; index < sql.length; ) {
-		const char = sql[index]!;
-		if (/\s/.test(char)) {
+	const len = sql.length;
+	for (let index = 0; index < len; ) {
+		const code = sql.charCodeAt(index);
+		if (isWhitespace(code)) {
 			index++;
 			continue;
 		}
-		if (char === "-" && sql[index + 1] === "-") {
+		if (code === 45 && sql.charCodeAt(index + 1) === 45) {
 			index += 2;
-			while (index < sql.length && sql[index] !== "\n" && sql[index] !== "\r") index++;
+			while (index < len) {
+				const c = sql.charCodeAt(index);
+				if (c === 10 || c === 13) break;
+				index++;
+			}
 			continue;
 		}
-		if (char === "/" && sql[index + 1] === "*") {
+		if (code === 47 && sql.charCodeAt(index + 1) === 42) {
 			const end = sql.indexOf("*/", index + 2);
 			if (end === -1) return undefined;
 			index = end + 2;
 			continue;
 		}
-		if (char === "'" || char === '"' || char === "`") {
-			const quote = char;
+		if (code === 39 || code === 34 || code === 96) {
+			const quote = sql[index]!;
 			let segmentStart = ++index;
 			let value = "";
 			let closed = false;
-			while (index < sql.length) {
-				if (sql[index] === quote) {
-					if (sql[index + 1] === quote) {
+			while (index < len) {
+				if (sql.charCodeAt(index) === code) {
+					if (sql.charCodeAt(index + 1) === code) {
 						value += sql.slice(segmentStart, index) + quote;
 						index += 2;
 						segmentStart = index;
@@ -53,23 +72,23 @@ function tokenize(sql: string): Token[] | undefined {
 				index++;
 			}
 			if (!closed) return undefined;
-			tokens.push({ value, kind: quote === "'" ? "string" : "identifier" });
+			tokens.push({ value, kind: code === 39 ? "string" : "identifier" });
 			continue;
 		}
-		if (char === "[") {
+		if (code === 91) {
 			const end = sql.indexOf("]", index + 1);
 			if (end === -1) return undefined;
 			tokens.push({ value: sql.slice(index + 1, end), kind: "identifier" });
 			index = end + 1;
 			continue;
 		}
-		if (isIdentifierStart(char)) {
+		if (isIdentifierStart(code)) {
 			const start = index++;
-			while (index < sql.length && isIdentifierPart(sql[index]!)) index++;
+			while (index < len && isIdentifierPart(sql.charCodeAt(index))) index++;
 			tokens.push({ value: sql.slice(start, index), kind: "word" });
 			continue;
 		}
-		tokens.push({ value: char, kind: "punctuation" });
+		tokens.push({ value: sql[index]!, kind: "punctuation" });
 		index++;
 	}
 	return tokens;
@@ -133,11 +152,28 @@ function targetTable(tokens: readonly Token[], start: number): { table: string; 
 
 /** Classifies only the D3 single-statement SQL subset; undefined means fail closed. */
 export function classifySql(sql: string): SqlClassification | undefined {
+	const cached = classifyCache.get(sql);
+	if (cached !== undefined) return cached ?? undefined;
+	const result = classifySqlUncached(sql);
+	if (classifyCache.size >= CLASSIFY_CACHE_LIMIT) {
+		const oldest = classifyCache.keys().next().value;
+		if (oldest !== undefined) classifyCache.delete(oldest);
+	}
+	classifyCache.set(sql, result ?? null);
+	return result;
+}
+
+function classifySqlUncached(sql: string): SqlClassification | undefined {
 	const tokens = tokenize(sql);
 	if (!tokens || tokens.length === 0) return undefined;
-	const semicolons = tokens.flatMap((token, index) => (token.value === ";" ? [index] : []));
-	if (semicolons.length > 1 || (semicolons.length === 1 && semicolons[0] !== tokens.length - 1)) return undefined;
-	if (semicolons.length === 1) tokens.pop();
+	let semicolonIndex = -1;
+	for (let i = 0; i < tokens.length; i++) {
+		if (tokens[i]!.value === ";") {
+			if (semicolonIndex !== -1 || i !== tokens.length - 1) return undefined;
+			semicolonIndex = i;
+		}
+	}
+	if (semicolonIndex !== -1) tokens.pop();
 	if (tokens.length === 0) return undefined;
 	let parentheses = 0;
 	for (const token of tokens) {

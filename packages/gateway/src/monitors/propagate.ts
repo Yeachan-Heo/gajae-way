@@ -1,4 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { readdir, readFile, realpath, stat } from "node:fs/promises";
+import { join } from "node:path";
 import {
 	CATCH_ALL_EVENT_ORIGIN,
 	type ChatMessagePayload,
@@ -7,6 +9,7 @@ import {
 	type MonitorChannelTarget,
 	type MonitorEventOperatorResult,
 	type MonitorEventRecord,
+	type MonitorEventSettlement,
 	type MonitorRecord,
 	monitorSessionOrigin,
 	type OriginRef,
@@ -27,6 +30,7 @@ import type { DeliveryService } from "../delivery/delivery";
 import { FUNCTIONAL_READINESS_FAILURE_THRESHOLD, FUNCTIONAL_READINESS_WINDOW_MS } from "../functional-readiness";
 import type { MemoryClosureQueue } from "../memory/closure";
 import { oversizedMemoryFiles } from "../memory/debloat";
+import { loadRegistry } from "../memory/registry";
 import { isBrokerUnavailable, isCliQueueTimeout } from "../orchestrator/broker";
 import { sanitizeDiagnostic, sanitizeDiagnosticDetail } from "../orchestrator/rebind";
 import {
@@ -49,6 +53,8 @@ import {
 	RelayHelloError,
 	RelayRefusedError,
 } from "../orchestrator/tail-runner";
+import { checkKanaGuard, conversationLanguageInstruction } from "../server/language-guard";
+import { LocalizationResolver, type SupportedLocale } from "../server/localization";
 import { BrokerAuthorityError, type Store } from "../store";
 import { isBrokerPromptBusyRefusal } from "../store/groups/bindings";
 import {
@@ -159,11 +165,13 @@ export function buildMonitorAuthoringPrompt(input: {
 	readonly guidance?: string;
 	readonly procedure?: string;
 	readonly digest?: string;
+	readonly languageInstruction?: string;
 	readonly events: readonly { readonly eventId: string; readonly eventType: string; readonly payload: unknown }[];
 	readonly changeOnlyPolicy?: boolean;
 }): string {
 	const lines = [MONITOR_AUTHORING_HEADER];
 	if (input.guidance) lines.push(`Task: ${input.guidance}`);
+	if (input.languageInstruction) lines.push(input.languageInstruction);
 	if (input.procedure) lines.push(input.procedure);
 	if (input.digest) lines.push(input.digest);
 	lines.push(MONITOR_AUTHORING_REPORT_RULE);
@@ -193,6 +201,17 @@ type DispatchFailureCode =
 	// because only this class is evidence that compaction did not happen.
 	| "authoring_context_exhausted"
 	| "authoring_response_invalid"
+	// The protocol response was unreadable, but the turn already committed its
+	// authored side-effect evidence (event file). Terminal and never re-authored.
+	| "authoring_response_invalid_committed"
+	// The protocol response was unreadable and the events axis was clean, but that
+	// scan covers one tool surface only: an effect committed to another axis is
+	// not disproven. Held terminally without replay until an operator resolves it.
+	| "authoring_response_invalid_side_effects_unverified"
+	// The protocol response was unreadable, but the turn's committed side-effect
+	// evidence could not be ruled out (an incomplete committed-file scan).
+	// Held terminally without replay.
+	| "authoring_response_invalid_scan_incomplete"
 	// Executor-class: the aside collection worker hit its 300s cap. Its own code
 	// so it can never be read as, or aggregated with, context exhaustion.
 	| "aside_timeout"
@@ -443,7 +462,10 @@ export class MonitorPropagator {
 	readonly #now: () => number;
 	readonly #acquireLease: (eventId: string, owner: string, leaseId: string, ttlMs: number, now: number) => boolean;
 	readonly #fencedUpdate: (tx: WriteTx, eventId: string, leaseId: string, batchId: string, now: number) => boolean;
-	#batches = new Map<string, { eventIds: string[]; timer: ReturnType<typeof setTimeout> }>();
+	#batches = new Map<
+		string,
+		{ eventIds: string[]; seenPayloads?: Set<string>; timer: ReturnType<typeof setTimeout> }
+	>();
 	/** Event ids this process is dispatching right now, so reconcile never double-runs them. */
 	#inFlight = new Set<string>();
 	/** Re-entrancy guard: only one reconcile sweep may run at a time in this process. */
@@ -463,6 +485,7 @@ export class MonitorPropagator {
 	readonly #memoryDebloat: { readonly root: string; readonly thresholdBytes: number } | undefined;
 	#model: GjcModelSelection | undefined;
 	readonly #serviceTier: GjcServiceTier | undefined;
+	readonly #localization: LocalizationResolver;
 	readonly #appliedModels = new Map<string, string>();
 	readonly #appliedServiceTiers = new Map<string, GjcServiceTier>();
 	/**
@@ -513,6 +536,8 @@ export class MonitorPropagator {
 		/** Model/preset and request tier applied to dedicated monitor authoring sessions. */
 		model?: GjcModelSelection;
 		serviceTier?: GjcServiceTier;
+		/** Resolves report-to conversation language for authoring prompt directives. */
+		localizationResolver?: LocalizationResolver;
 		/** Injectable clock for deterministic lease expiry/renewal in tests. */
 		now?: () => number;
 		/**
@@ -545,6 +570,7 @@ export class MonitorPropagator {
 		this.#sweep = options.sweep ?? new SweepLimiter();
 		this.#model = options.model;
 		this.#serviceTier = options.serviceTier;
+		this.#localization = options.localizationResolver ?? new LocalizationResolver("en");
 		this.#registry = options.registry;
 		this.#sessionPort = options.sessionPort;
 		this.#memory = options.memory;
@@ -838,16 +864,25 @@ export class MonitorPropagator {
 		if (previous) {
 			if (monitor.burstPolicy === "drop") previous.eventIds.splice(0, previous.eventIds.length, eventId);
 			else if (monitor.burstPolicy === "dedupe") {
-				const seen = previous.eventIds.some(
-					(id) => this.#database.monitors.eventGet(id)?.payload_json === JSON.stringify(payload ?? null),
-				);
-				if (!seen) previous.eventIds.push(eventId);
-				else this.#database.transaction((tx) => this.#database.monitors.eventUpdate(tx, eventId, "batched", "deduped"));
+				const serialized = JSON.stringify(payload ?? null);
+				if (!previous.seenPayloads) {
+					previous.seenPayloads = new Set<string>();
+					for (const id of previous.eventIds) {
+						const raw = this.#database.monitors.eventGet(id)?.payload_json;
+						if (raw !== undefined) previous.seenPayloads.add(raw);
+					}
+				}
+				if (!previous.seenPayloads.has(serialized)) {
+					previous.seenPayloads.add(serialized);
+					previous.eventIds.push(eventId);
+				} else
+					this.#database.transaction((tx) => this.#database.monitors.eventUpdate(tx, eventId, "batched", "deduped"));
 			} else previous.eventIds.push(eventId);
 			return eventId;
 		}
 		const batch = {
 			eventIds: [eventId],
+			...(monitor.burstPolicy === "dedupe" ? { seenPayloads: new Set([JSON.stringify(payload ?? null)]) } : {}),
 			timer: setTimeout(() => {
 				this.#batches.delete(key);
 				void this.#dispatchBurst(batch.eventIds).catch((error: unknown) =>
@@ -1018,6 +1053,12 @@ export class MonitorPropagator {
 			// Startup catch-up is already admitted but still inside its burst window.
 			// Leave these events to their timer instead of replaying them as singletons.
 			for (const batch of this.#batches.values()) for (const id of batch.eventIds) resumedAuthoringEvents.add(id);
+			// Terminal legacy rows are skipped by eventsOpen(); classify any retained protocol
+			// failure history before an operator retry can reopen them.
+			for (const terminal of this.#database.monitors.terminalProtocolFailureEvents()) {
+				if (this.#closing) break;
+				await this.#settleLegacyProtocolFailure(terminal);
+			}
 			for (const candidate of this.#database.monitors.eventsOpen()) {
 				if (resumedAuthoringEvents.has(candidate.event_id)) continue;
 				const loaded = this.#database.monitors.eventGet(candidate.event_id);
@@ -1064,6 +1105,11 @@ export class MonitorPropagator {
 					// process must not re-author concurrently. Only unclaimed events
 					// are reclaimed here (the dispatcher acquires its own lease).
 					if (this.#database.monitors.eventLiveLeaseOwner(row.event_id, this.#now())) continue;
+					// A row left by a crash or by base-version dispatch after its authoring
+					// pointer was retired has no settlement. Settle it on the committed-event
+					// evidence, or hold it: a clean events-axis scan is not proof that the
+					// turn left no effect on another tool surface.
+					if (await this.#settleLegacyProtocolFailure(row)) continue;
 					const legacyCompensated =
 						row.stage === "failed" &&
 						// Legacy (pre-#998) gateway_shutdown rows consumed dispatch attempts without
@@ -1278,6 +1324,29 @@ export class MonitorPropagator {
 		}
 		void this.reconcile().catch(() => console.error(`monitor retry reconcile failed: event ${eventId}`));
 		return { eventId, done: true, previousStage: result.previousStage };
+	}
+
+	/**
+	 * Resolve a held protocol-failure settlement after the operator verified that
+	 * the authoring turn left no committed effect. The events axis is re-scanned
+	 * now: a match or an incomplete scan keeps the hold. Only a complete, clean
+	 * rescan plus recorded operator evidence permits the normal retry path.
+	 */
+	async resolve(eventId: string, evidence: string): Promise<MonitorEventOperatorResult> {
+		if (!evidence.trim()) return { eventId, done: false, reason: "evidence_required" };
+		if (evidence.trim().length > 1000) return { eventId, done: false, reason: "evidence_too_long" };
+		const settlement = this.#database.monitors.eventSettlement(eventId);
+		if (!settlement) return { eventId, done: false, reason: "no_settlement" };
+		if (settlement.committed) return { eventId, done: false, reason: "side_effects_committed" };
+		if (settlement.resolution) return { eventId, done: false, reason: "already_resolved" };
+		const scan = await findCommittedMonitorEventFiles(this.#repo, [eventId]);
+		if (scan.matches.has(eventId)) return { eventId, done: false, reason: "side_effects_committed" };
+		if (!scan.complete) return { eventId, done: false, reason: "side_effect_scan_incomplete" };
+		const resolved = this.#database.transaction((tx) =>
+			this.#database.monitors.eventOperatorResolve(tx, eventId, evidence, this.#now()),
+		);
+		if (!resolved.resolved) return { eventId, done: false, reason: resolved.reason };
+		return this.retry(eventId);
 	}
 
 	/** Reap stale open events while retaining any #508 authoring-turn pointer for recovery. */
@@ -1534,6 +1603,80 @@ export class MonitorPropagator {
 	}
 
 	/**
+	 * Settle a protocol-invalid event whose authoring pointer was already retired
+	 * before committed evidence was classified (a base-version row after upgrade,
+	 * or an intermediate head that retired the pointer at the fence). A recorded
+	 * protocol failure (including retained history masked by a later failure) is
+	 * terminal even when the events axis is clean, because an unmatched id is NEVER
+	 * proof that no effect landed on another axis; both non-committed outcomes hold
+	 * the row until an operator resolves it. A pointerless legacy `dispatched` row
+	 * without an event file is held the same way: the base retired the pointer before
+	 * recording a protocol failure, so absence cannot prove replay is safe.
+	 * Returns true when settled here.
+	 */
+	async #settleLegacyProtocolFailure(row: MonitorEventDbRow): Promise<boolean> {
+		if (this.#database.monitors.eventSettlement(row.event_id) !== undefined) return false;
+		if (this.#database.core.metaGet(authoringTurnKey(row.event_id)) !== undefined) return false;
+		const failure = this.#database.monitors.failure(row.event_id);
+		const protocolFailureReason = this.#database.monitors.protocolFailureReason(row.event_id);
+		const recordedProtocolFailure =
+			protocolFailureReason !== undefined ||
+			this.#database.monitors.legacyProtocolHistoryMayBePruned(row.event_id) ||
+			((row.stage === "failed" || row.stage === "failed_no_retry") && failure?.code === "authoring_response_invalid");
+		const legacyDispatched = row.stage === "dispatched";
+		if (!recordedProtocolFailure && !legacyDispatched) return false;
+		if (!["failed", "failed_no_retry", "dispatched"].includes(row.stage)) return false;
+		const scan = await findCommittedMonitorEventFiles(this.#repo, [row.event_id]);
+		const eventFile = scan.matches.get(row.event_id);
+		const settlement: MonitorEventSettlement = {
+			outcome: eventFile
+				? "committed_envelope_unreadable"
+				: scan.complete
+					? "side_effects_unverified"
+					: "side_effect_scan_incomplete",
+			committed: eventFile !== undefined,
+			idempotencyKey: `monitor-event:${row.event_id}`,
+			...(eventFile ? { eventFile } : {}),
+			protocolReason: (protocolFailureReason ??
+				failure?.protocol_reason ??
+				"protocol_off_contract") as MonitorEventSettlement["protocolReason"],
+			detectedAt: new Date(this.#now()).toISOString(),
+		};
+		const code: DispatchFailureCode = eventFile
+			? "authoring_response_invalid_committed"
+			: scan.complete
+				? "authoring_response_invalid_side_effects_unverified"
+				: "authoring_response_invalid_scan_incomplete";
+		const detail = eventFile
+			? `dispatch failed (${code}): committed_side_effects eventFile=${eventFile} idempotencyKey=${settlement.idempotencyKey}`
+			: `dispatch failed (${code}): ${settlement.outcome} idempotencyKey=${settlement.idempotencyKey}`;
+		const settled = this.#database.transaction((tx) => {
+			const current = this.#database.monitors.eventGet(row.event_id);
+			if (
+				!current ||
+				!["dispatched", "failed", "failed_no_retry"].includes(current.stage) ||
+				this.#database.monitors.eventSettlement(row.event_id) !== undefined ||
+				this.#database.core.metaGet(authoringTurnKey(row.event_id)) !== undefined ||
+				this.#database.monitors.authoredOutput(row.event_id) !== undefined ||
+				this.#database.monitors.eventLiveLeaseOwner(row.event_id, this.#now())
+			)
+				return undefined;
+			if (current.stage === "failed_no_retry") {
+				this.#database.monitors.failureRecord(tx, row.event_id, code, detail);
+				this.#database.monitors.eventSettlementSet(row.event_id, settlement);
+				return current;
+			}
+			if (!this.#database.monitors.eventTerminalFail(tx, row.event_id, code, detail)) return undefined;
+			this.#database.monitors.eventSettlementSet(row.event_id, settlement);
+			return current;
+		});
+		if (!settled) return false;
+		this.#emitStage(settled, "failed_no_retry");
+		this.deliveryExpired([row.event_id]);
+		return true;
+	}
+
+	/**
 	 * `batched` is a live stage: a dispatch that is still awaiting its authoring turn sits there
 	 * for minutes. It is also where an event is stranded forever if the process dies mid-dispatch,
 	 * and reconcile used to skip it, so a restart during canonicalization silently killed that run
@@ -1543,6 +1686,10 @@ export class MonitorPropagator {
 	 */
 	#recoverable(row: { stage: string; event_id: string }): boolean {
 		if ((TERMINAL_STAGES as readonly string[]).includes(row.stage)) return false;
+		// A committed or unresolved side-effect settlement is held at any stage;
+		// only an evidence-backed operator resolution makes the row retryable.
+		const settlement = this.#database.monitors.eventSettlement(row.event_id);
+		if (settlement !== undefined && settlement.resolution === undefined) return false;
 		if (!RECONCILABLE_STAGES.includes(row.stage as never) && row.stage !== "authored_no_delivery") return false;
 		if (row.stage === "authored_no_delivery") return false;
 		if (row.stage === "batched" || row.stage === "admitted") return !this.#inFlight.has(row.event_id);
@@ -1794,6 +1941,8 @@ export class MonitorPropagator {
 			// session is still the live one.
 			let boundSessionId: string | undefined;
 			let boundSessionEpoch: number | undefined;
+			let dispatchLanguage: SupportedLocale | undefined;
+			let dispatchLanguageOrigin: string | undefined;
 			let dispatchPhase = "bind";
 			let dispatchOperation: string | undefined;
 			let dispatchOperationArgs: Record<string, unknown> | undefined;
@@ -1847,6 +1996,9 @@ export class MonitorPropagator {
 					}
 				};
 				let opRef: string | undefined;
+				// Raw pointer written for this attempt. The failure path needs it to
+				// retire the pointer only after a protocol-failure settlement is durable.
+				let authoringTurn: string | undefined;
 				const flushReadinessFailure = () => {
 					if (!readinessFailure) return;
 					this.#recordReadinessFailure({
@@ -2214,8 +2366,21 @@ export class MonitorPropagator {
 								this.#database.monitors.eventFencedSetProcedure(tx, row.event_id, leaseId, versionsJson, now());
 						});
 					}
+					// A published note is judged by its publication audience, not by an
+					// independently pinned internal reportTo conversation. Only a monitor
+					// with no external publication falls back to reportTo for language.
+					const publicationTarget = resolvePublicationTarget(monitor, this.#ownerTarget)?.origin;
+					const languageTarget = publicationTarget ?? monitor.reportTo;
+					const languageSample = languageTarget
+						? this.#database.inbox.latestHumanBody(originKey(languageTarget))
+						: undefined;
+					const sampledLanguage = languageTarget ? this.#localization.resolveLocale(languageSample) : undefined;
+					dispatchLanguage = sampledLanguage;
+					dispatchLanguageOrigin = languageTarget ? originKey(languageTarget) : undefined;
+					const languageInstruction = sampledLanguage ? conversationLanguageInstruction(sampledLanguage) : undefined;
 					const prompt = buildMonitorAuthoringPrompt({
 						guidance,
+						languageInstruction,
 						procedure: procedure.prompt,
 						digest,
 						changeOnlyPolicy: monitor.changeOnlyPolicy,
@@ -2232,6 +2397,17 @@ export class MonitorPropagator {
 					// the turn it started may still be running. Reuse its op-ref on retry.
 					const authoringEventIds = resumeTurn?.eventIds ?? claimed.map((row) => row.event_id);
 					const reusedOpRef = resumeTurn?.opRef ?? (await this.#reusableAuthoringTurn(authoringEventIds, sessionId));
+					if (reusedOpRef !== undefined) {
+						const storedLanguage = claimed
+							.map((row) =>
+								parseMonitorLanguageContract(this.#database.core.metaGet(languageContractKey(row.event_id))),
+							)
+							.find((contract) => contract !== undefined);
+						if (storedLanguage) {
+							dispatchLanguage = storedLanguage.locale;
+							dispatchLanguageOrigin = storedLanguage.originKey;
+						}
+					}
 					opRef = reusedOpRef ?? `gw-m-${batchId.replaceAll("-", "")}`;
 					// #742: Check if we should hold the pointer instead of overwriting it with a fresh opRef
 					let shouldThrowOutputPending = false;
@@ -2409,6 +2585,7 @@ export class MonitorPropagator {
 							: {}),
 					};
 					const pendingTurn = JSON.stringify(turn);
+					authoringTurn = pendingTurn;
 					this.#database.transaction((tx) => {
 						for (const row of claimed) {
 							const priorRaw = this.#database.core.metaGet(authoringTurnKey(row.event_id));
@@ -2421,6 +2598,18 @@ export class MonitorPropagator {
 								this.#forgetAuthoringTurn(tx, [row.event_id], priorRaw);
 							}
 							this.#database.core.metaSet(authoringTurnKey(row.event_id), pendingTurn);
+							if (
+								dispatchLanguage !== undefined &&
+								(reusedOpRef === undefined ||
+									this.#database.core.metaGet(languageContractKey(row.event_id)) === undefined)
+							)
+								this.#database.core.metaSet(
+									languageContractKey(row.event_id),
+									JSON.stringify({
+										locale: dispatchLanguage,
+										...(dispatchLanguageOrigin ? { originKey: dispatchLanguageOrigin } : {}),
+									}),
+								);
 						}
 					});
 					dispatchPhase = "request";
@@ -2531,33 +2720,37 @@ export class MonitorPropagator {
 					// Every stage write carries its live-lease check in the same UPDATE, so
 					// a stolen lease cannot be exploited (TOCTOU-free). `fenced` = rows
 					// whose write landed.
-					// The whole batch fences and retires its authoring pointers in ONE
-					// transaction. Per-row transactions let a crash mid-batch commit the
-					// fence and pointer retirement for some events but not others; recovery
+					// The whole batch fences in ONE transaction. Per-row transactions let a
+					// crash mid-batch commit the fence for some events but not others; recovery
 					// then sees a pointer that no longer covers the batch, rejects it, and
 					// re-authors work that already ran (duplicate monitor side effects).
-					// A stale attempt that loses the fenced transition is not included, so
-					// it can never erase a successor's reused pointer (#743).
-					// On empty response, the pointers are retired here, before the throw
-					// below, so the same answer is not re-harvested on the next attempt.
-					const fenced = this.#database.transaction((tx) => {
-						const rows = claimed.filter((row) =>
+					// The authoring pointer stays durable until the response has been
+					// classified: if the process dies after this fence but before a protocol
+					// failure is settled, recovery reuses the completed turn instead of
+					// issuing a fresh request after committed side effects. A stale attempt
+					// that loses the fenced transition is not included, so it can never erase
+					// a successor's reused pointer (#743).
+					const fenced = this.#database.transaction((tx) =>
+						claimed.filter((row) =>
 							this.#database.monitors.eventFencedUpdate(tx, row.event_id, leaseId, "dispatched", batchId),
-						);
-						if (rows.length)
+						),
+					);
+					if (!fenced.length) return;
+					// An empty answer carries no authoring result, so retire the pointer for
+					// rows this attempt still owns before throwing; otherwise recovery would
+					// re-harvest the same empty answer on every attempt (#743).
+					if (!response.trim()) {
+						this.#database.transaction((tx) =>
 							this.#forgetAuthoringTurn(
 								tx,
-								rows.map((row) => row.event_id),
-								pendingTurn,
-							);
-						return rows;
-					});
-					if (!fenced.length) return;
-					// Check for empty response after retiring pointer for rows we still own.
-					// If we don't own the lease, we never reach this code (#743).
-					if (!response.trim()) throw new Error("authoring response is empty");
-					protocolValidationActive = true;
+								fenced.map((row) => row.event_id),
+								authoringTurn,
+							),
+						);
+						throw new Error("authoring response is empty");
+					}
 					for (const row of fenced) this.#emitStage(row, "dispatched");
+					protocolValidationActive = true;
 					const authored = parseAuthoredArray(response) as Array<{
 						eventId?: unknown;
 						note?: unknown;
@@ -2666,6 +2859,17 @@ export class MonitorPropagator {
 								stage: "authored",
 							});
 						}
+					// The response is validated and every fenced row has persisted output (or
+					// was recovered from stored output), so the saved operation is no longer
+					// needed for recovery. Retiring it here, after the authoring writes rather
+					// than before validation, keeps a crash from re-authoring completed work.
+					this.#database.transaction((tx) =>
+						this.#forgetAuthoringTurn(
+							tx,
+							fenced.map((row) => row.event_id),
+							authoringTurn,
+						),
+					);
 					dispatchPhase = "delivery";
 					// Resolve the external publication target based on the monitor's publication mode.
 					// publication: "none" -> no external delivery (but internal reportTo still fires)
@@ -2777,13 +2981,26 @@ export class MonitorPropagator {
 						const audience = originKey(origin);
 						const suppressed = new Set<string>();
 						const preparedAt = this.#now();
+						const targetLanguage =
+							dispatchLanguage !== undefined && dispatchLanguageOrigin === audience
+								? dispatchLanguage
+								: this.#localization.resolveLocale(this.#database.inbox.latestHumanBody(audience));
 						const payload = this.#database.transaction((tx) => {
 							for (const { event_id: eventId } of fenced) {
 								this.#database.core.assertNotQuarantined("monitor", eventId);
 								if (this.#database.monitors.eventLiveLeaseOwner(eventId, preparedAt) !== leaseId) return;
 							}
-							const notes: string[] = [];
+							const safeNotes: string[] = [];
+							let withheldNotes = 0;
 							for (const { eventId, note } of validDeliveryEntries) {
+								const violation = checkKanaGuard(note, targetLanguage);
+								if (violation) {
+									withheldNotes++;
+									console.error(
+										`monitor language guard withheld note monitor=${monitor.monitorId} target=${audience} kana=${violation.kanaCount}/${violation.letterCount} ratio=${violation.kanaRatio.toFixed(3)}`,
+									);
+									continue;
+								}
 								const fact = facts.get(eventId);
 								if (
 									!fact ||
@@ -2796,15 +3013,18 @@ export class MonitorPropagator {
 										fact.revision,
 									)
 								) {
-									notes.push(note);
+									safeNotes.push(note);
 								} else if (
 									this.#database.monitors.eventFencedUpdate(tx, eventId, leaseId, "authored_no_delivery", batchId)
 								) {
 									suppressed.add(eventId);
 								}
 							}
-							if (!notes.length) return;
-							const message = monitorDelivery(target, origin, batchId, deliveryId, notes.join("\n"));
+							if (withheldNotes > 0) {
+								safeNotes.push(this.#localization.renderForLocale("reply.withheld.language", targetLanguage));
+							}
+							if (!safeNotes.length) return;
+							const message = monitorDelivery(target, origin, batchId, deliveryId, safeNotes.join("\n"));
 							const admitted = this.#database.outbox.enqueue(
 								tx,
 								{
@@ -2848,12 +3068,13 @@ export class MonitorPropagator {
 				} catch (error) {
 					// Public-safe structured evidence only: a stable phase code and event ids.
 					// The raw error body can carry secrets and is never persisted or logged.
-					const failureClass =
-						error instanceof LastAssistantUnreadableError ||
-						error instanceof AuthoringResultUnavailableError ||
-						error instanceof TranscriptIncompleteError ||
-						sessionRequestStep(error) === "last_assistant" ||
-						(isRelayTransportFailure(error) && sessionRequestStep(error) === undefined)
+					const failureClass: AuthoringFailureClass = protocolValidationActive
+						? "protocol"
+						: error instanceof LastAssistantUnreadableError ||
+								error instanceof AuthoringResultUnavailableError ||
+								error instanceof TranscriptIncompleteError ||
+								sessionRequestStep(error) === "last_assistant" ||
+								(isRelayTransportFailure(error) && sessionRequestStep(error) === undefined)
 							? "executor"
 							: classifyAuthoringFailure(error);
 					const protocolFailure =
@@ -2868,34 +3089,94 @@ export class MonitorPropagator {
 							: undefined;
 					const code: DispatchFailureCode = failureCode(error, failureClass, dispatchPhase);
 					const cliDiagnostic = cliFailureDiagnostic(error);
+					const settlements = new Map<string, MonitorEventSettlement>();
+					if (protocolFailure) {
+						const committedFiles = await findCommittedMonitorEventFiles(
+							this.#repo,
+							leased.filter((row) => !recovered.has(row.event_id)).map((row) => row.event_id),
+						);
+						for (const row of leased) {
+							if (recovered.has(row.event_id)) continue;
+							const eventFile = committedFiles.matches.get(row.event_id);
+							// A clean events-axis scan is not proof that the turn wrote nothing: the
+							// authoring prompt directs tool work first, and a write to another axis
+							// (tasks, ops) would be missed here. Only an event file proves a commit;
+							// everything else stays held until an operator resolves it.
+							const outcome: MonitorEventSettlement["outcome"] = eventFile
+								? "committed_envelope_unreadable"
+								: committedFiles.complete
+									? "side_effects_unverified"
+									: "side_effect_scan_incomplete";
+							settlements.set(row.event_id, {
+								outcome,
+								committed: eventFile !== undefined,
+								idempotencyKey: `monitor-event:${row.event_id}`,
+								...(eventFile ? { eventFile } : {}),
+								protocolReason: protocolFailure.protocolFailure.reason,
+								detectedAt: new Date().toISOString(),
+							});
+						}
+					}
 					let transitionedFailure = false;
+					let committedAny = false;
+					let scanIncompleteAny = false;
+					let unverifiedAny = false;
 					this.#database.transaction((tx) => {
 						for (const row of leased) {
 							if (recovered.has(row.event_id)) continue;
 							const bindAttempt = dispatchPhase === "bind" ? bindAttemptCounts?.get(row.event_id) : undefined;
 							const dispatchAttempt = row.dispatch_attempts + 1;
 							const attempt = bindAttempt ?? dispatchAttempt;
+							const settlement = settlements.get(row.event_id);
+							const committed = settlement?.committed === true;
+							const scanIncomplete = settlement?.outcome === "side_effect_scan_incomplete";
+							const unverified = settlement !== undefined && !committed && !scanIncomplete;
+							// Every protocol-invalid response is held: an events-axis scan covers one
+							// tool surface, so none of these outcomes authorizes replay.
+							const held = settlement !== undefined;
+							const rowCode: DispatchFailureCode = committed
+								? "authoring_response_invalid_committed"
+								: scanIncomplete
+									? "authoring_response_invalid_scan_incomplete"
+									: unverified
+										? "authoring_response_invalid_side_effects_unverified"
+										: code;
 							const failed = this.#database.monitors.eventFencedFail(
 								tx,
 								row.event_id,
 								leaseId,
 								batchId,
-								code,
-								`dispatch phase failed (${code}): ${failureDetail(error)} ${JSON.stringify({
-									phase: dispatchPhase,
-									...cliDiagnostic,
-									operation: cliDiagnostic.operation ?? dispatchOperation,
-									...(cliDiagnostic.operation && cliDiagnostic.operation !== dispatchOperation
-										? { dispatch_operation: dispatchOperation }
-										: {}),
-									...(Object.keys(cliDiagnostic).length === 0 ? { operation_args: dispatchOperationArgs } : {}),
-									sessionId: boundSessionId ?? null,
-									origin: sessionOriginKey,
-									attempt,
-									...(dispatchPhase === "bind" ? { dispatch_attempt: dispatchAttempt } : {}),
-								})}`,
+								rowCode,
+								`dispatch phase failed (${rowCode}): ${failureDetail(error)}${committed && settlement ? ` committed_side_effects eventFile=${settlement.eventFile} idempotencyKey=${settlement.idempotencyKey}` : ""}${scanIncomplete && settlement ? ` side_effect_scan_incomplete idempotencyKey=${settlement.idempotencyKey}` : ""}${unverified && settlement ? ` side_effects_unverified (the events-axis scan cannot prove another axis is clean) idempotencyKey=${settlement.idempotencyKey}` : ""} ${JSON.stringify(
+									{
+										phase: dispatchPhase,
+										...cliDiagnostic,
+										operation: cliDiagnostic.operation ?? dispatchOperation,
+										...(cliDiagnostic.operation && cliDiagnostic.operation !== dispatchOperation
+											? { dispatch_operation: dispatchOperation }
+											: {}),
+										...(Object.keys(cliDiagnostic).length === 0 ? { operation_args: dispatchOperationArgs } : {}),
+										sessionId: boundSessionId ?? null,
+										origin: sessionOriginKey,
+										attempt,
+										...(dispatchPhase === "bind" ? { dispatch_attempt: dispatchAttempt } : {}),
+										...(committed && settlement
+											? {
+													committed_side_effects: true,
+													event_file: settlement.eventFile,
+													idempotency_key: settlement.idempotencyKey,
+												}
+											: {}),
+										...(scanIncomplete && settlement
+											? { side_effect_scan_incomplete: true, idempotency_key: settlement.idempotencyKey }
+											: {}),
+										...(unverified && settlement
+											? { side_effects_unverified: true, idempotency_key: settlement.idempotencyKey }
+											: {}),
+									},
+								)}`,
 								now(),
-								false,
+								held,
 								{
 									...(protocolFailure ?? {}),
 									sessionId: boundSessionId,
@@ -2903,23 +3184,41 @@ export class MonitorPropagator {
 								},
 							);
 							if (failed) {
+								// The settlement write and pointer retirement share this transaction:
+								// recovery never sees one without the other.
+								if (settlement) {
+									this.#database.monitors.eventSettlementSet(row.event_id, settlement);
+									this.#forgetAuthoringTurn(tx, [row.event_id], authoringTurn);
+								}
+								if (committed) committedAny = true;
+								if (scanIncomplete) scanIncompleteAny = true;
+								if (unverified) unverifiedAny = true;
 								transitionedFailure = true;
-								this.#emitStage(row, "failed");
+								this.#emitStage(row, held ? "failed_no_retry" : "failed");
 							}
 						}
 					});
+					const reportedCode: DispatchFailureCode = committedAny
+						? "authoring_response_invalid_committed"
+						: scanIncompleteAny
+							? "authoring_response_invalid_scan_incomplete"
+							: unverifiedAny
+								? "authoring_response_invalid_side_effects_unverified"
+								: code;
 					// Track consecutive first-attempt bind failures per monitor origin (#748)
 					if (
 						transitionedFailure &&
-						code === "session_bind_failed" &&
+						reportedCode === "session_bind_failed" &&
 						claimed.some((row) => bindAttemptCounts?.get(row.event_id) === 1) &&
 						!firstAttemptBindFailureRecorded
 					)
 						recordFirstAttemptBindFailure();
 					if (transitionedFailure && !readinessFailure)
-						readinessFailure = { code, detail: `monitor dispatch failed during ${dispatchPhase}` };
+						readinessFailure = { code: reportedCode, detail: `monitor dispatch failed during ${dispatchPhase}` };
 					flushReadinessFailure();
-					console.error(`monitor dispatch failed (${code}): events ${claimed.map((row) => row.event_id).join(",")}`);
+					console.error(
+						`monitor dispatch failed (${reportedCode}): events ${claimed.map((row) => row.event_id).join(",")}`,
+					);
 					await this.#recordAuthoringFailure({
 						sessionOriginKey,
 						failureClass,
@@ -4133,10 +4432,10 @@ export class MonitorPropagator {
 	#startLeaseHeartbeat(eventIds: string[], leaseId: string, ttlMs: number): () => void {
 		const timer = setInterval(
 			() => {
-				for (const eventId of eventIds)
-					this.#database.transaction((tx) =>
-						this.#database.monitors.eventRenewLease(tx, eventId, leaseId, ttlMs, this.#now()),
-					);
+				const now = this.#now();
+				this.#database.transaction((tx) => {
+					for (const eventId of eventIds) this.#database.monitors.eventRenewLease(tx, eventId, leaseId, ttlMs, now);
+				});
 			},
 			Math.max(1000, Math.floor(ttlMs / 3)),
 		);
@@ -4188,6 +4487,12 @@ export class MonitorPropagator {
 				// settles immediately for silence or report-only delivery.
 				const storedOutput = this.#database.monitors.authoredOutput(eventId);
 				if (storedOutput === undefined) return false;
+				// The stored output is authoritative and immutable, so this event no
+				// longer needs its authoring-turn pointer for recovery. Retire only this
+				// event's captured pointer; unfinished batch siblings keep theirs (and
+				// any shared busy-refusal proof) until they recover.
+				const savedPointer = this.#database.core.metaGet(authoringTurnKey(eventId));
+				if (savedPointer !== undefined) this.#forgetAuthoringTurn(tx, [eventId], savedPointer);
 				if (!this.#database.memory.coversEvent(eventId)) {
 					this.#database.memory.createIntent(tx, {
 						id: intentId,
@@ -4252,13 +4557,30 @@ export class MonitorPropagator {
 					// cannot settle siblings still missing their delivery.
 					batchId = crypto.randomUUID();
 					const deliveryId = crypto.randomUUID();
-					if (
+					const audience = originKey(target.origin);
+					const languageContract = parseMonitorLanguageContract(
+						this.#database.core.metaGet(languageContractKey(eventId)),
+					);
+					// A persisted locale belongs to the publication origin it was authored for.
+					// After retargeting, validate the stored output against the current target locale.
+					const targetLanguage =
+						languageContract?.originKey === audience
+							? languageContract.locale
+							: this.#localization.resolveLocale(this.#database.inbox.latestHumanBody(audience));
+					const violation = checkKanaGuard(storedOutput, targetLanguage);
+					let deliveredOutput = storedOutput;
+					if (violation) {
+						console.error(
+							`monitor language guard withheld note monitor=${monitor.monitorId} target=${audience} kana=${violation.kanaCount}/${violation.letterCount} ratio=${violation.kanaRatio.toFixed(3)}`,
+						);
+						deliveredOutput = this.#localization.renderForLocale("reply.withheld.language", targetLanguage);
+					} else if (
 						storedFact &&
 						!this.#database.outbox.reserveMonitorFact(
 							tx,
 							deliveryId,
 							monitor.monitorId,
-							originKey(target.origin),
+							audience,
 							storedFact.factKey,
 							storedFact.revision,
 						)
@@ -4267,13 +4589,13 @@ export class MonitorPropagator {
 						this.#database.monitors.eventUpdate(tx, eventId, terminalStage);
 						return false;
 					}
-					recovered = monitorDelivery(target, target.origin, batchId, deliveryId, storedOutput);
+					recovered = monitorDelivery(target, target.origin, batchId, deliveryId, deliveredOutput);
 					this.#database.outbox.enqueue(
 						tx,
 						{
 							deliveryId,
 							turnId: batchId,
-							originKey: originKey(target.origin),
+							originKey: audience,
 							payloadJson: JSON.stringify(recovered),
 						},
 						this.#now(),
@@ -4655,6 +4977,172 @@ function isSessionHostUnavailable(error: unknown): boolean {
  * while the posts were up). Accept the whole reply as JSON, a fenced block, or
  * the last top-level [...] array in the text; anything else is still invalid.
  */
+const COMMITTED_EVENT_FILE_SCAN_MAX_FILES = 4_000;
+const COMMITTED_EVENT_FILE_SCAN_MAX_BYTES = 4 * 1024 * 1024;
+const COMMITTED_EVENT_FILE_MAX_BYTES = 512 * 1024;
+
+/**
+ * Outcome of the committed-event-file scan. `complete: false` means the scan
+ * stopped (file/byte limit, unreadable directory or file) before it could
+ * prove absence, so an unmatched event is unknown, never "no side effect".
+ */
+export interface CommittedMonitorEventFileScan {
+	readonly matches: ReadonlyMap<string, string>;
+	readonly complete: boolean;
+}
+
+/** A path that no longer exists holds no committed event file, so absence stays proven. */
+function isMissingPath(error: unknown): boolean {
+	const code = (error as NodeJS.ErrnoException | undefined)?.code;
+	return code === "ENOENT" || code === "ENOTDIR";
+}
+
+/**
+ * Finds evidence under the workspace event axis that an authoring turn already
+ * committed its outcome for any of these events. The axis root comes from the
+ * memory registry, so a deployment that re-roots the built-in `events` axis is
+ * scanned where it actually writes. A filename match requires the full event
+ * id; an 8-character prefix is only a candidate (two UUIDs can share one) and
+ * is held as ambiguous unless file content corroborates the full id. Directory
+ * symlinks beneath the axis are followed the way memory traversal follows them,
+ * with resolved-path bookkeeping so a link cycle cannot loop. Bounded so an
+ * unreadable or huge memory corpus cannot stall failure settlement; a bounded
+ * scan that could not finish reports `complete: false` instead of an empty map
+ * that would read as proof of no committed side effect.
+ */
+export async function findCommittedMonitorEventFiles(
+	repo: string,
+	eventIds: readonly string[],
+): Promise<CommittedMonitorEventFileScan> {
+	const matches = new Map<string, string>();
+	const targets = eventIds
+		.filter((eventId) => eventId.length > 0)
+		.map((eventId) => ({ eventId, id: eventId.toLowerCase(), prefix: eventId.slice(0, 8).toLowerCase() }));
+	if (!targets.length) return { matches, complete: true };
+	const unmatched = () => targets.filter((target) => !matches.has(target.eventId));
+	let files = 0;
+	let bytes = 0;
+	let incomplete = false;
+	// The built-in `events` axis can be re-rooted by `memory/axes.json`; scanning
+	// the default path would then prove nothing. A registry that cannot be read
+	// or resolved leaves absence unproven.
+	let eventsAxisRoot: string;
+	try {
+		const registry = await loadRegistry(join(repo, "memory"));
+		const eventsAxis = registry.byId("events");
+		if (!eventsAxis) return { matches, complete: false };
+		eventsAxisRoot = eventsAxis.root;
+	} catch {
+		return { matches, complete: false };
+	}
+	const pending = [`memory/${eventsAxisRoot}`];
+	// Prefix-only filenames are candidates, never proof: two distinct UUIDs can
+	// share the first eight characters, so an older event's file must not settle
+	// the current one as committed. Content scanning is the corroboration.
+	const prefixCandidates = new Set<string>();
+	// Keyed by resolved path, not the logical one: a directory symlink is walked
+	// like a real directory (memory traversal follows them too), and a link cycle
+	// stops at the directory already scanned instead of recursing forever.
+	const visited = new Set<string>();
+	scan: while (pending.length > 0) {
+		if (unmatched().length === 0) break;
+		if (files >= COMMITTED_EVENT_FILE_SCAN_MAX_FILES || bytes >= COMMITTED_EVENT_FILE_SCAN_MAX_BYTES) {
+			incomplete = true;
+			break;
+		}
+		const relativeDir = pending.pop();
+		if (!relativeDir) break;
+		const absoluteDir = join(repo, ...relativeDir.split("/"));
+		let canonicalDir: string;
+		try {
+			canonicalDir = await realpath(absoluteDir);
+		} catch (resolveError) {
+			// A vanished path holds no committed event file, so absence stays proven.
+			if (!isMissingPath(resolveError)) incomplete = true;
+			continue;
+		}
+		if (visited.has(canonicalDir)) continue;
+		visited.add(canonicalDir);
+		const entries = await readdir(absoluteDir, { withFileTypes: true }).catch((error: unknown) => {
+			if (!isMissingPath(error)) incomplete = true;
+			return undefined;
+		});
+		if (!entries) continue;
+		for (const entry of entries) {
+			if (files >= COMMITTED_EVENT_FILE_SCAN_MAX_FILES) {
+				incomplete = true;
+				break scan;
+			}
+			files++;
+			const relative = `${relativeDir}/${entry.name}`;
+			const absolute = join(absoluteDir, entry.name);
+			// `Dirent` reports a symlink as neither file nor directory, so resolve
+			// its target instead of silently skipping whatever the link holds.
+			let directoryEntry = entry.isDirectory();
+			let fileEntry = entry.isFile();
+			if (!directoryEntry && !fileEntry && entry.isSymbolicLink()) {
+				try {
+					const target = await stat(absolute);
+					directoryEntry = target.isDirectory();
+					fileEntry = target.isFile();
+				} catch (linkError) {
+					// A broken link holds nothing to walk into or scan. Any other failure
+					// means the link's contents stay unproven.
+					if (!isMissingPath(linkError)) incomplete = true;
+					continue;
+				}
+			}
+			if (directoryEntry) {
+				pending.push(relative);
+				continue;
+			}
+			if (!fileEntry) continue;
+			const lowerName = entry.name.toLowerCase();
+			for (const target of unmatched()) {
+				if (lowerName.includes(target.id)) matches.set(target.eventId, relative);
+				else if (target.prefix.length === 8 && lowerName.includes(target.prefix) && lowerName.includes("event"))
+					prefixCandidates.add(target.eventId);
+			}
+			if (unmatched().length === 0) break scan;
+			let size = 0;
+			try {
+				size = (await stat(absolute)).size;
+			} catch (statError) {
+				// Without a size the content cannot be searched for a generic filename.
+				if (!isMissingPath(statError)) incomplete = true;
+				continue;
+			}
+			if (size > COMMITTED_EVENT_FILE_MAX_BYTES) {
+				incomplete = true;
+				continue;
+			}
+			if (bytes + size > COMMITTED_EVENT_FILE_SCAN_MAX_BYTES) {
+				// Scanning on for name matches is fine, but this file's content, and
+				// any later content, stays unsearched.
+				incomplete = true;
+				continue;
+			}
+			try {
+				const text = await readFile(absolute, "utf8");
+				bytes += size;
+				const lowerText = text.toLowerCase();
+				for (const target of unmatched()) {
+					if (lowerText.includes(target.id)) matches.set(target.eventId, relative);
+				}
+			} catch (readError) {
+				// Unreadable files are not evidence of committed output, but they are
+				// also not evidence that the turn wrote nothing.
+				if (!isMissingPath(readError)) incomplete = true;
+			}
+		}
+	}
+	// A prefix candidate that no content corroborated is ambiguous. Treat it as
+	// an incomplete scan so the event is held instead of terminally settled or
+	// re-authored on the strength of another event's filename.
+	for (const eventId of prefixCandidates) if (!matches.has(eventId)) incomplete = true;
+	return { matches, complete: unmatched().length === 0 || !incomplete };
+}
+
 export function parseAuthoredArray(response: string): unknown {
 	const text = response.trim();
 	const attempts: string[] = [text];
@@ -4710,6 +5198,27 @@ const AUTHORING_RECOVERY_CURSOR = "monitor_authoring_recovery_cursor";
 /** Durable pointer from an event to the authoring turn its last dispatch started (#187). */
 function authoringTurnKey(eventId: string): string {
 	return `monitor_authoring_turn:${eventId}`;
+}
+
+function languageContractKey(eventId: string): string {
+	return `monitor_language_contract:${eventId}`;
+}
+
+function parseMonitorLanguageContract(
+	raw: string | undefined,
+): { readonly locale: SupportedLocale; readonly originKey?: string } | undefined {
+	if (raw === undefined) return undefined;
+	try {
+		const parsed: unknown = JSON.parse(raw);
+		if (typeof parsed !== "object" || parsed === null) return undefined;
+		const record = parsed as { locale?: unknown; originKey?: unknown };
+		const locale = record.locale;
+		if (locale !== "en" && locale !== "ko") return undefined;
+		if (record.originKey !== undefined && typeof record.originKey !== "string") return undefined;
+		return { locale, ...(record.originKey === undefined ? {} : { originKey: record.originKey }) };
+	} catch {
+		return undefined;
+	}
 }
 
 function monitorRollHandoffKey(sessionOriginKey: string): string {

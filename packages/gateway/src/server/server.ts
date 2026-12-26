@@ -25,6 +25,8 @@ import {
 	MAX_FRAME_BYTES,
 	type MonitorEventOperatorResult,
 	type MonitorEventRecord,
+	type MonitorEventSettlement,
+	type MonitorEventSettlementPublic,
 	type MonitorRecord,
 	type MonitorScheduleProjection,
 	negotiate,
@@ -103,6 +105,7 @@ import { MONITOR_REPORT_MESSAGE_ID_PREFIX, MonitorPropagator } from "../monitors
 import { MonitorRegistry } from "../monitors/registry";
 import { MonitorRuntime } from "../monitors/runtime";
 import { DEFAULT_CRON_CATCH_UP, nextCronFire } from "../monitors/triggers/cron";
+import { verifyOperatorToken } from "../operator-auth";
 import { backupDatabase, integrityDatabase } from "../ops/backup";
 import { cycleResponse, RuntimeCycleProjector } from "../ops/cycle";
 import { OriginSilentAlerter } from "../ops/origin-silent";
@@ -171,6 +174,7 @@ import {
 	buildHandoffDigest,
 	extendHandoffChain,
 	extractRoutingBlocks,
+	extractRoutingSegments,
 	extractWakeLines,
 	extractWatchLines,
 	type HandoffProvenance,
@@ -186,6 +190,7 @@ import {
 	renderWatchedInputTurn,
 	renderWatchFailure,
 	renderWatchRegistered,
+	replaceLocalReplyText,
 	resolveHandoffTarget,
 	WATCH_REASON_MAX_LENGTH,
 	type WakeLine,
@@ -196,7 +201,13 @@ import {
 } from "./handoff";
 import { skipWhileInFlight } from "./in-flight";
 import { InterimSpeechGate } from "./interim-speech";
-import { isLegacyTerminalFallbackNotice } from "./localization";
+import {
+	checkKanaGuard,
+	conversationLanguageInstruction,
+	languageRewriteDirectiveMetaKey,
+	routedLanguageInstruction,
+} from "./language-guard";
+import { isLegacyTerminalFallbackNotice, type SupportedLocale } from "./localization";
 import {
 	applyModelCommand,
 	commitModelChange,
@@ -265,6 +276,8 @@ function updatedAgentsMdSection(snapshot: AgentsMdSnapshot): string {
 interface Connection {
 	readonly decoder: FrameDecoder;
 	negotiated: boolean;
+	/** Monotonic order in which successful hello negotiation was accepted. */
+	negotiationSequence?: number;
 	adapterDeclared?: boolean;
 	/**
 	 * Chat platform the adapter declared on hello. Used to route ledger replays
@@ -293,6 +306,8 @@ interface Connection {
 	 */
 	platformMedia?: { readonly platform: string; readonly directories: readonly string[] };
 	write(frame: Frame): void;
+	/** Optional pre-encoded write fast path for multi-connection broadcasts (already redacted + NDJSON encoded). */
+	writePreEncoded?(bytes: Uint8Array): void;
 	close(): void;
 	settle(): Promise<void>;
 }
@@ -588,6 +603,8 @@ interface Runtime {
 	/** Owner restart currently waiting to take over a cancelled stack drain. */
 	pendingOwnerRestartId?: string;
 	readonly connections: Set<Connection>;
+	/** Monotonic counter assigned as each connection completes hello negotiation. */
+	connectionNegotiationSequence: number;
 	readonly memory: MemoryClosureQueue;
 	/** Tracked memory operations (autolink, audit) keyed by opRef. */
 	readonly memoryOps: Map<string, MemoryOpStatus>;
@@ -1120,6 +1137,7 @@ export async function startUnixServer(options: GatewayServerOptions): Promise<Ga
 					decoder: new FrameDecoder(),
 					negotiated: false,
 					write: (frame) => writer.write(runtime.secretGuard.guardFrame(frame)),
+					writePreEncoded: (bytes) => writer.writeEncoded(bytes),
 					close: () => writer.close(),
 					settle: () => writer.settled(),
 				};
@@ -1621,6 +1639,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		contextFailureRollThreshold: options.config.monitorContextFailureRollThreshold,
 		model: options.config.model,
 		serviceTier: options.config.serviceTier,
+		localizationResolver: personaSessions.localizationResolver,
 		repo: workspace,
 		memoryDebloat: {
 			root: memoryRoot(options.config.home),
@@ -1718,6 +1737,12 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		},
 		() => console.info("reconcile_sweep_skipped subsystem=lane reason=in_flight"),
 	);
+	const memoryReconcile = skipWhileInFlight(
+		async () => {
+			await memory.redriveQuarantined();
+		},
+		() => console.info("reconcile_sweep_skipped subsystem=memory reason=in_flight"),
+	);
 	const reconcileTimer = setInterval(() => {
 		try {
 			const persistenceError = runtime.cycle.observeGateEpisodes();
@@ -1728,6 +1753,9 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		}
 		alertSilentOrigins(runtime, originSilent);
 		void monitors.reconcile();
+		void memoryReconcile().catch((error: unknown) =>
+			console.error(`memory quarantine redrive failed: ${diagnostic(error)}`),
+		);
 		void personaReconcile().catch((error: unknown) =>
 			console.error(`persona recovery sweep failed: ${diagnostic(error)}`),
 		);
@@ -1871,6 +1899,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		readiness,
 		providerModels,
 		connections,
+		connectionNegotiationSequence: 0,
 		memory,
 		registry,
 		monitors,
@@ -2163,6 +2192,7 @@ async function handleFrame(
 					capabilities: result.capabilities,
 				});
 			connection.negotiated = true;
+			connection.negotiationSequence = ++runtime.connectionNegotiationSequence;
 			const principal = verifySessionPrincipalToken(options.database, hello.sessionToken);
 			if (principal) connection.sessionPrincipal = principal;
 			const info = hello.clientInfo;
@@ -2272,6 +2302,14 @@ function localCronFireTime(at: Date, timezone: string): string {
 		return value;
 	};
 	return `${part("year")}-${part("month")}-${part("day")} ${part("hour")}:${part("minute")}:${part("second")}`;
+}
+
+function monitorSettlementProjection(settlement: MonitorEventSettlement): MonitorEventSettlementPublic {
+	const { resolution, ...base } = settlement;
+	return {
+		...base,
+		...(resolution ? { resolution: { scan: resolution.scan, resolvedAt: resolution.resolvedAt } } : {}),
+	};
 }
 
 function scheduleProjection(monitor: MonitorRecord, now: Date): MonitorScheduleProjection {
@@ -2787,6 +2825,11 @@ async function handleRequest(
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
 		}
+		case "work.quarantine.lift": {
+			const result = await runtime.work.quarantineLift(request.params, connection.sessionPrincipal);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
 		case "work.directive": {
 			const result = await runtime.work.directive(request.params);
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
@@ -3079,10 +3122,25 @@ async function handleRequest(
 				: undefined;
 			const query = typeof params.query === "string" ? params.query.toLowerCase().split(/\s+/).filter(Boolean) : [];
 			const limit = Math.min(10, Math.max(0, typeof params.limit === "number" ? Math.floor(params.limit) : 10));
-			const rows = options.database.inbox
-				.recallRows()
-				.filter((r) => r.origin_key !== requesting)
-				.map((r) => ({ ...r, score: query.length ? query.filter((t) => r.text.toLowerCase().includes(t)).length : 0 }));
+			if (limit === 0) {
+				connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result: { snippets: [] } });
+				return;
+			}
+			// Bound recall scan so 100k sessions * 20 snippets (2M rows) cannot OOM on a single recall query.
+			const scanLimit = query.length === 0 ? limit : 5_000;
+			const rawRows = options.database.inbox.recallRows({
+				...(requesting === undefined ? {} : { excludeOriginKey: requesting }),
+				limit: scanLimit,
+			});
+			const rows =
+				query.length === 0
+					? rawRows.map((r) => ({ ...r, score: 0 }))
+					: rawRows.map((r) => {
+							const lower = r.text.toLowerCase();
+							let score = 0;
+							for (const term of query) if (lower.includes(term)) score++;
+							return { ...r, score };
+						});
 			rows.sort((a, b) => b.score - a.score || b.at.localeCompare(a.at));
 			const snippets = rows
 				.slice(0, limit)
@@ -3251,6 +3309,7 @@ async function handleRequest(
 			if (!monitor) throw new ProtocolError("invalid_params", "unknown monitorId");
 			const recentEvents = options.database.monitors.eventRows(monitorId, "newest", true, 100).map((row) => {
 				const recovery = options.database.monitors.eventRecovery(row.event_id);
+				const settlement = options.database.monitors.eventSettlement(row.event_id);
 				return {
 					eventId: row.event_id,
 					monitorId: row.monitor_id,
@@ -3258,6 +3317,7 @@ async function handleRequest(
 					firedAt: row.fired_at,
 					stage: row.stage,
 					...(recovery ? { recovery } : {}),
+					...(settlement ? { settlement: monitorSettlementProjection(settlement) } : {}),
 					...(row.procedure_json ? { procedure: JSON.parse(row.procedure_json) } : {}),
 					...(row.skipped_by ? { skippedBy: row.skipped_by } : {}),
 					...(options.database.bindings.isQuarantined("monitor", row.event_id)
@@ -3321,6 +3381,25 @@ async function handleRequest(
 				throw new ProtocolError("invalid_params", `${request.verb} requires a non-empty eventId`);
 			const result: MonitorEventOperatorResult =
 				request.verb === "monitor.settle" ? runtime.monitors.settle(eventId) : runtime.monitors.retry(eventId);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
+		case "monitor.resolve": {
+			const params = request.params as { eventId?: unknown; evidence?: unknown; operatorToken?: unknown } | undefined;
+			if (!verifyOperatorToken(params?.operatorToken))
+				throw new ProtocolError("unauthorized", "monitor.resolve requires a valid operator token");
+			if (connection.adapterDeclared || connection.sessionPrincipal !== undefined)
+				throw new ProtocolError(
+					"unauthorized",
+					"monitor.resolve requires operator authority and is not available to adapter or hosted persona session connections",
+				);
+			const eventId = params?.eventId;
+			if (typeof eventId !== "string" || eventId.trim().length === 0)
+				throw new ProtocolError("invalid_params", "monitor.resolve requires a non-empty eventId");
+			const evidence = params?.evidence;
+			if (typeof evidence !== "string" || evidence.trim().length === 0)
+				throw new ProtocolError("invalid_params", "monitor.resolve requires non-empty evidence");
+			const result: MonitorEventOperatorResult = await runtime.monitors.resolve(eventId, evidence);
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
 		}
@@ -3505,6 +3584,7 @@ async function handleRequest(
 					originKey: originKey(origin),
 					authorId,
 					...(actor ? { authorName: actor } : {}),
+					authorIsBot: reactorIsBot,
 					body:
 						params.action === "add"
 							? `[reaction] reacted ${emoji} to message ${targetMessageId}`
@@ -4318,6 +4398,7 @@ async function sendChat(
 					originKey: key,
 					authorId: typeof engagement?.authorId === "string" ? engagement.authorId : undefined,
 					authorName: typeof engagement?.authorName === "string" ? engagement.authorName : undefined,
+					authorIsBot: authorIsBot,
 					body: userText,
 					...(receivedAt ? { receivedAt } : {}),
 				}),
@@ -4726,6 +4807,8 @@ async function createInboundTurnLifecycle(
 	const turnId = context?.turnId ?? crypto.randomUUID();
 	const voiceTurn = context?.voice === true;
 	const key = row.origin_key;
+	const conversationLanguage = runtime.personaSessions.conversationLocale(key);
+	const internalLanguageLine = conversationLanguageInstruction(conversationLanguage);
 	const origin = validateOriginRef(JSON.parse(row.origin_ref_json) as typeof LOOPBACK_ORIGIN);
 	const userText = row.body;
 	const promptImages = row.images_json === null ? [] : validatePromptImages(JSON.parse(row.images_json) as unknown);
@@ -4771,8 +4854,12 @@ async function createInboundTurnLifecycle(
 	const agentsMdBaselinePending = input.sentContextIds === undefined && (!hasAgentsMdBaseline || agentsMdChanged);
 	const agentsMdSection = agentsMdChanged ? updatedAgentsMdSection(agentsMdSnapshot) : undefined;
 	const internalTriggerText = () =>
-		row.message_id.startsWith("agent-run/") ? userText : laneReportTriggerText(userText);
-	let turnText = laneReport ? internalTriggerText() : userText;
+		`${row.message_id.startsWith("agent-run/") ? userText : laneReportTriggerText(userText)}\n\n${internalLanguageLine}`;
+	let turnText = laneReport
+		? internalTriggerText()
+		: incomingHandoff !== undefined
+			? `${userText}\n\n${internalLanguageLine}`
+			: userText;
 	let contextMessageIds: readonly string[] = [];
 	let contextOmissionRevision = 0;
 	if (nonLoopback && input.sentContextIds !== undefined) {
@@ -4899,11 +4986,28 @@ async function createInboundTurnLifecycle(
 						: ""
 			}`,
 		);
-		turnText = `${header}${laneReport ? internalTriggerText() : `${speaker ? `${composeTurnHeader({ speaker, place, authorId: engagement?.authorId, messageId: row.message_id, engagement })}\n` : ""}${userText}`}`;
+		const triggerBody = incomingHandoff !== undefined ? `${userText}\n\n${internalLanguageLine}` : userText;
+		turnText = `${header}${laneReport ? internalTriggerText() : `${speaker ? `${composeTurnHeader({ speaker, place, authorId: engagement?.authorId, messageId: row.message_id, engagement })}\n` : ""}${triggerBody}`}`;
 	}
 	if (promptImages.length > 0) {
 		turnText += `\n\n[Current message: ${promptImages.length} native image(s) attached, resized/JPEG-compressed for model input; fine detail may be lost. Images mentioned only in earlier messages are not attached.]`;
 	}
+	if (nonLoopback && isChatPlatform(origin.platform)) {
+		const ownerDm =
+			origin.kind === "dm" &&
+			((runtime.config.ownerTarget !== undefined && originKey(runtime.config.ownerTarget.origin) === key) ||
+				(typeof engagement?.authorId === "string" &&
+					ownerIdMatches(engagement.authorId, runtime.config, connection, origin.platform)));
+		turnText += `\n\n${routedDestinationLanguageInstruction(
+			origin,
+			key,
+			runtime.config,
+			(targetKey) => runtime.personaSessions.conversationLocale(targetKey),
+			ownerDm,
+		)}`;
+	}
+	const languageRewriteDirective = options.database.core.metaGet(languageRewriteDirectiveMetaKey(key, row.message_id));
+	if (languageRewriteDirective) turnText = `${languageRewriteDirective}\n\n${turnText}`;
 
 	// The bootstrap reads MEMORY.md as-is, and startup fires memory initialization
 	// without awaiting it. An index-policy upgrade (an axis moving from `recent` to
@@ -4942,6 +5046,7 @@ async function createInboundTurnLifecycle(
 	const deliveredParts: string[] = [];
 	/** Ledger ids of every text part and reaction this turn put on the wire, in order. */
 	const deliveredIds: string[] = [];
+	const inboundThreadRoot = inboundReplyThreadRoot(row, origin);
 	// A matching legacy notice is a replay unless its receipt expired or was swept.
 	const firstTerminalId = deterministicTerminalDeliveryId(key, input.turn.triggerMessageId, 0);
 	const firstTerminalRow = runtime.delivery.get(firstTerminalId);
@@ -5045,16 +5150,43 @@ async function createInboundTurnLifecycle(
 				}),
 		at: row.received_at,
 	});
-	const handOff = async (handoff: HandoffReply) => {
+	const handOff = async (handoff: HandoffReply, heldRecords: readonly HandoffReply[] = []) => {
+		// A lane-report turn carries the internal report as its trigger body, so
+		// notices addressed to this conversation resolve their language from the
+		// source conversation's latest human message instead.
+		const sourceHumanText = options.database.inbox.latestHumanBody(key);
 		const relay = planRelay(handoff.target);
 		if (!relay.ok) {
 			console.error(
 				`gateway handoff refused origin=${key} target=${safeDiagnosticField(handoff.target)}: ${relay.reason}`,
 			);
 			deliverTerminalLine(
-				renderHandoffFailure(handoff.target, relay.reason, runtime.personaSessions.localizationResolver, userText),
+				renderHandoffFailure(
+					handoff.target,
+					relay.reason,
+					runtime.personaSessions.localizationResolver,
+					sourceHumanText,
+				),
 				deliveredParts.length,
 			);
+			releaseHeldHandoffs(heldRecords);
+			return;
+		}
+		const handoffViolation = checkKanaGuard(handoff.note, runtime.personaSessions.conversationLocale(relay.originKey));
+		if (handoffViolation) {
+			console.error(
+				`gateway language guard withheld handoff origin=${key} target=${relay.originKey} kana=${handoffViolation.kanaCount}/${handoffViolation.letterCount} ratio=${handoffViolation.kanaRatio.toFixed(3)}`,
+			);
+			const resolver = runtime.personaSessions.localizationResolver;
+			const reason = resolver.renderForLocale(
+				"handoff.reason.language_mismatch",
+				resolver.resolveLocale(sourceHumanText),
+			);
+			deliverTerminalLine(
+				renderHandoffFailure(handoff.target, reason, resolver, sourceHumanText),
+				deliveredParts.length,
+			);
+			releaseHeldHandoffs(heldRecords);
 			return;
 		}
 		const provenance = relayProvenance(relay.chain);
@@ -5069,15 +5201,25 @@ async function createInboundTurnLifecycle(
 		);
 		// No author identity on the relayed row: nobody in the target conversation
 		// sent it, so it must not read (or authorise) as the requester speaking there.
-		const accepted = options.database.transaction((tx) =>
-			options.database.inbox.enqueue(tx, {
+		// A carried handoff leaves durable storage only inside the transaction that
+		// commits its target row, so a crash before enqueue can be replayed while
+		// the deterministic id still blocks duplicates after commit.
+		let remainingHeld: HandoffReply[] | undefined;
+		const accepted = options.database.transaction((tx) => {
+			const written = options.database.inbox.enqueue(tx, {
 				messageId: handoffMessageId(key, relaySourceMessageId, relay.originKey),
 				originKey: relay.originKey,
 				originRefJson: JSON.stringify(relay.origin),
 				body: redactPromptContext(renderHandoffTurn({ provenance, sourcePlace: place, note: handoff.note, digest })),
 				engagementJson: JSON.stringify({ mentioned: false, group: relay.origin.kind !== "dm", handoff: provenance }),
-			}),
-		);
+			});
+			if (heldRecords.length > 0) {
+				remainingHeld = withoutHeldHandoffs(heldRecords);
+				persistHeldHandoffs(remainingHeld);
+			}
+			return written;
+		});
+		if (remainingHeld !== undefined) heldHandoffs.splice(0, heldHandoffs.length, ...remainingHeld);
 		if (accepted) {
 			console.error(`gateway handoff enqueued origin=${key} target=${relay.originKey} chain=${relay.chain.length}`);
 			// Not awaited: the target actor runs its own turn under its own serialization.
@@ -5086,7 +5228,7 @@ async function createInboundTurnLifecycle(
 				.catch((error) => console.error(`gateway handoff dispatch deferred to recovery: ${diagnostic(error)}`));
 		}
 		deliverTerminalLine(
-			renderHandoffPointer(handoff.target, runtime.personaSessions.localizationResolver, userText),
+			renderHandoffPointer(handoff.target, runtime.personaSessions.localizationResolver, sourceHumanText),
 			deliveredParts.length,
 		);
 	};
@@ -5095,18 +5237,31 @@ async function createInboundTurnLifecycle(
 	 * conversation are one hop: the source message may enqueue one row there, so
 	 * their notes travel together instead of the later ones being dropped.
 	 */
-	const handOffAll = async (handoffs: readonly HandoffReply[]) => {
+	const handOffGroupKey = (target: string): string => {
+		const resolved = resolveHandoffTarget(target, runtime.config);
+		return resolved.ok ? resolved.originKey : `unresolved:${target}`;
+	};
+	const handOffAll = async (handoffs: readonly HandoffReply[], heldRecords: readonly HandoffReply[] = []) => {
 		const merged = new Map<string, HandoffReply>();
 		for (const handoff of handoffs) {
-			const resolved = resolveHandoffTarget(handoff.target, runtime.config);
-			const id = resolved.ok ? resolved.originKey : `unresolved:${handoff.target}`;
+			const id = handOffGroupKey(handoff.target);
 			const prior = merged.get(id);
-			merged.set(
-				id,
-				prior ? { target: prior.target, note: [prior.note, handoff.note].filter(Boolean).join("\n\n") } : handoff,
-			);
+			if (!prior) {
+				merged.set(id, handoff);
+				continue;
+			}
+			const notes = [prior.note, handoff.note].filter(Boolean);
+			const unique = notes.filter((note, at) => notes.indexOf(note) === at);
+			merged.set(id, { target: prior.target, note: unique.join("\n\n") });
 		}
-		for (const handoff of merged.values()) await handOff(handoff);
+		const heldByGroup = new Map<string, HandoffReply[]>();
+		for (const record of heldRecords) {
+			const id = handOffGroupKey(record.target);
+			const list = heldByGroup.get(id);
+			if (list) list.push(record);
+			else heldByGroup.set(id, [record]);
+		}
+		for (const [id, handoff] of merged) await handOff(handoff, heldByGroup.get(id) ?? []);
 	};
 	/**
 	 * A `[WAKE:<origin>] <summary>` line (#442): the target conversation's session
@@ -5269,6 +5424,7 @@ async function createInboundTurnLifecycle(
 	const heldMediaMetaKey = `held-media:${input.turn.opRef}`;
 	const heldPostsMetaKey = `held-posts:${input.turn.opRef}`;
 	const heldLocalMetaKey = `held-local:${input.turn.opRef}`;
+	const heldHandoffsMetaKey = `held-handoffs:${input.turn.opRef}`;
 	const readMetaList = (metaKey: string): string[] => {
 		const raw = options.database.core.metaGet(metaKey);
 		if (!raw) return [];
@@ -5286,9 +5442,9 @@ async function createInboundTurnLifecycle(
 	};
 	const heldFiles = new Set<string>(readMetaList(heldFilesMetaKey));
 	const heldNativeMedia = new Set<string>(readMetaList(heldMediaMetaKey));
-	const readHeldPosts = (): Map<string, HeldPostRecord> => {
+	const readHeldPosts = (metaKey = heldPostsMetaKey): Map<string, HeldPostRecord> => {
 		const records = new Map<string, HeldPostRecord>();
-		const raw = options.database.core.metaGet(heldPostsMetaKey);
+		const raw = options.database.core.metaGet(metaKey);
 		if (!raw) return records;
 		try {
 			const parsed = JSON.parse(raw) as unknown;
@@ -5314,9 +5470,9 @@ async function createInboundTurnLifecycle(
 		if (heldPosts.size === 0) options.database.core.metaDelete(heldPostsMetaKey);
 		else options.database.core.metaSet(heldPostsMetaKey, JSON.stringify([...heldPosts.values()]));
 	};
-	const readHeldLocal = (): Map<string, HeldLocalRecord> => {
+	const readHeldLocal = (metaKey = heldLocalMetaKey): Map<string, HeldLocalRecord> => {
 		const records = new Map<string, HeldLocalRecord>();
-		const raw = options.database.core.metaGet(heldLocalMetaKey);
+		const raw = options.database.core.metaGet(metaKey);
 		if (!raw) return records;
 		try {
 			const parsed = JSON.parse(raw) as unknown;
@@ -5340,6 +5496,58 @@ async function createInboundTurnLifecycle(
 	const writeHeldLocal = () => {
 		if (heldLocal.size === 0) options.database.core.metaDelete(heldLocalMetaKey);
 		else options.database.core.metaSet(heldLocalMetaKey, JSON.stringify([...heldLocal.values()]));
+	};
+	const readHeldHandoffs = (metaKey = heldHandoffsMetaKey): HandoffReply[] => {
+		const raw = options.database.core.metaGet(metaKey);
+		if (!raw) return [];
+		try {
+			const parsed = JSON.parse(raw) as unknown;
+			if (!Array.isArray(parsed)) return [];
+			const records: HandoffReply[] = [];
+			for (const entry of parsed) {
+				if (!entry || typeof entry !== "object") continue;
+				const { target, note } = entry as { target?: unknown; note?: unknown };
+				if (typeof target !== "string" || !target || typeof note !== "string") continue;
+				records.push({ target, note });
+			}
+			return records;
+		} catch {
+			return [];
+		}
+	};
+	const heldHandoffs = readHeldHandoffs();
+	/** Records are durable until their carrying turn delivers them; filtering is pure. */
+	const withoutHeldHandoffs = (removed: readonly HandoffReply[]): HandoffReply[] =>
+		heldHandoffs.filter(
+			(record) => !removed.some((candidate) => candidate.target === record.target && candidate.note === record.note),
+		);
+	const persistHeldHandoffs = (records: readonly HandoffReply[]) => {
+		if (records.length === 0) options.database.core.metaDelete(heldHandoffsMetaKey);
+		else options.database.core.metaSet(heldHandoffsMetaKey, JSON.stringify(records));
+	};
+	const releaseHeldHandoffs = (records: readonly HandoffReply[]) => {
+		if (records.length === 0) return;
+		let remaining: HandoffReply[] = heldHandoffs;
+		options.database.transaction(() => {
+			remaining = withoutHeldHandoffs(records);
+			persistHeldHandoffs(remaining);
+		});
+		heldHandoffs.splice(0, heldHandoffs.length, ...remaining);
+	};
+	const mergeHandoffRecord = (records: HandoffReply[], incoming: HandoffReply) => {
+		const index = records.findIndex((record) => record.target === incoming.target);
+		if (index < 0) {
+			records.push(incoming);
+			return;
+		}
+		const existing = records[index];
+		if (!existing) {
+			records.push(incoming);
+			return;
+		}
+		const notes = [existing.note, incoming.note].filter(Boolean);
+		const unique = notes.filter((note, at) => notes.indexOf(note) === at);
+		records[index] = { target: existing.target, note: unique.join("\n\n") };
 	};
 	/**
 	 * Uploads the reply's MEDIA:<path> attachments into the same place its text
@@ -5384,6 +5592,33 @@ async function createInboundTurnLifecycle(
 			broadcastDelivery(runtime, payload);
 		}
 	};
+	const languageBlockedPost = (body: string, post: NonNullable<PlannedPart["post"]>): boolean => {
+		const violation = checkKanaGuard(body, runtime.personaSessions.conversationLocale(post.key));
+		if (!violation) return false;
+		console.error(
+			`gateway language guard withheld post origin=${key} target=${post.key} kana=${violation.kanaCount}/${violation.letterCount} ratio=${violation.kanaRatio.toFixed(3)}`,
+		);
+		return true;
+	};
+	/** One localized source notice per turn for language-blocked posts; the deterministic id survives replay. */
+	const deliverBlockedPostNotice = (final: boolean): boolean => {
+		const notice = runtime.personaSessions.renderConversationNotice("post.withheld.language", undefined, key);
+		if (deliveredParts.includes(notice)) return true;
+		const noticeId = `gw-lw-${createHash("sha256")
+			.update(JSON.stringify([key, input.turn.triggerMessageId, "post-language-withheld"]))
+			.digest("hex")
+			.slice(0, 32)}`;
+		const payload = runtime.delivery.prepare(turnId, origin, notice, inboundThreadRoot, noticeId, final, key);
+		if (!payload) {
+			const existingRow = runtime.delivery.get(noticeId);
+			return deliveryIsUsable(existingRow?.state) && deliveryPayloadText(existingRow) === notice;
+		}
+		deliveredParts.push(notice);
+		deliveredIds.push(payload.deliveryId as string);
+		assistantDeliveryStarted = true;
+		broadcastDelivery(runtime, payload);
+		return true;
+	};
 	/**
 	 * `held` is mid-work text the speech gate suppressed: its reactions still
 	 * apply and its [POST:] parts and files are held for the turn's end, but none
@@ -5394,7 +5629,6 @@ async function createInboundTurnLifecycle(
 		source: "interim" | "terminal" | "held",
 	): Promise<boolean | "held"> => {
 		if (!nonLoopback) return true;
-		const inboundThreadRoot = inboundReplyThreadRoot(row, origin);
 		// A terminal reply with no visible text (reaction-only, directive-only) must
 		// still flush files held during the turn.
 		const flushHeldFilesAtTurnEnd = async () => {
@@ -5407,7 +5641,8 @@ async function createInboundTurnLifecycle(
 		// here and leave only with the final answer, after this conversation's own
 		// parts; post blocks come back as ordinary [POST:] parts.
 		const routed = extractRoutingBlocks(rawMessage);
-		const handoffsAfterDelivery = source === "terminal" ? routed.handoffs : [];
+		const carriedHeldHandoffs = source === "terminal" ? heldHandoffs.slice() : [];
+		const handoffsAfterDelivery = source === "terminal" ? [...routed.handoffs, ...carriedHeldHandoffs] : [];
 		let message = routed.text;
 		if (source === "terminal" && !platformSupportsFiles(origin.platform) && heldNativeMedia.size > 0) {
 			const parsed = parseFileReply(message);
@@ -5420,7 +5655,7 @@ async function createInboundTurnLifecycle(
 		}
 		if (!message) {
 			await flushHeldFilesAtTurnEnd();
-			await handOffAll(handoffsAfterDelivery);
+			await handOffAll(handoffsAfterDelivery, carriedHeldHandoffs);
 			return true;
 		}
 		const reactionReply = parseReactionReply(message);
@@ -5428,7 +5663,7 @@ async function createInboundTurnLifecycle(
 			message = reactionReply.body;
 			if (!message) {
 				await flushHeldFilesAtTurnEnd();
-				await handOffAll(handoffsAfterDelivery);
+				await handOffAll(handoffsAfterDelivery, carriedHeldHandoffs);
 				return true;
 			}
 		} else if (reactionReply) {
@@ -5504,7 +5739,7 @@ async function createInboundTurnLifecycle(
 			message = reactionReply.body;
 			if (!message) {
 				await flushHeldFilesAtTurnEnd();
-				await handOffAll(handoffsAfterDelivery);
+				await handOffAll(handoffsAfterDelivery, carriedHeldHandoffs);
 				return true;
 			}
 		}
@@ -5542,8 +5777,8 @@ async function createInboundTurnLifecycle(
 						(part): part is string => part !== undefined,
 					)
 				: spokenParts;
-
-		const planned: PlannedPart[] = [];
+		// Explicit [REPLY:…] always wins over the trigger's default thread.
+		let planned: PlannedPart[] = [];
 		for (const rawPart of parts) {
 			if (planned.length >= maxTurnParts) break;
 			// Cross-room post: a part opening with [POST:<target>] (block-form posts
@@ -5602,6 +5837,51 @@ async function createInboundTurnLifecycle(
 			}
 			const replyTo = replyTarget || inboundThreadRoot;
 			planned.push({ body, ...(replyTo ? { replyTo } : {}), ...(refusedPost ? { refusedPost: true } : {}) });
+		}
+		// Destination language policy withholds the payload of any [POST:] that does
+		// not match the destination conversation. Terminal post-only/mixed answers
+		// still get a source-side notice and are never counted as satisfied; an
+		// interim blocked post notifies the source immediately so a silent or
+		// omitted terminal reply cannot drop it without notice.
+		const blockedPostSteps = new Set<PlannedPart>();
+		for (const step of planned) {
+			if (step.post && languageBlockedPost(step.body, step.post)) blockedPostSteps.add(step);
+		}
+		if (blockedPostSteps.size > 0) planned = planned.filter((step) => !blockedPostSteps.has(step));
+		// Language enforcement runs after routing resolution: the source locale applies only
+		// to locally delivered prose, never to a successful cross-room payload.
+		let localLanguageWithheld = false;
+		let interimLanguageWithheld = false;
+		const sourceLocale = runtime.personaSessions.conversationLocale(key);
+		const localLanguageText = planned
+			.filter((step) => step.post === undefined)
+			.map((step) => step.body)
+			.join("\n\n");
+		const localLanguageViolation = checkKanaGuard(localLanguageText, sourceLocale);
+		if (localLanguageViolation) {
+			localLanguageWithheld = true;
+			console.error(
+				`gateway language guard withheld ${source} reply origin=${key} turn=${turnId} kana=${localLanguageViolation.kanaCount}/${localLanguageViolation.letterCount} ratio=${localLanguageViolation.kanaRatio.toFixed(3)}`,
+			);
+			if (source === "terminal") {
+				const notice = runtime.personaSessions.renderConversationNotice("reply.withheld.language", undefined, key);
+				let placed = false;
+				planned = planned.flatMap((step) => {
+					if (step.post !== undefined) return [step];
+					if (placed) return [];
+					placed = true;
+					return [{ body: notice, ...(inboundThreadRoot ? { replyTo: inboundThreadRoot } : {}) }];
+				});
+				if (!placed) planned.unshift({ body: notice, ...(inboundThreadRoot ? { replyTo: inboundThreadRoot } : {}) });
+			} else {
+				interimLanguageWithheld = true;
+				planned = planned.filter((step) => step.post !== undefined);
+			}
+		}
+		if (source === "terminal" && blockedPostSteps.size > 0 && !localLanguageWithheld) {
+			const notice = runtime.personaSessions.renderConversationNotice("post.withheld.language", undefined, key);
+			if (!deliveredParts.includes(notice))
+				planned.push({ body: notice, ...(inboundThreadRoot ? { replyTo: inboundThreadRoot } : {}) });
 		}
 		const local = planned.filter((step) => step.post === undefined);
 		const spoken = spokenReply(
@@ -5713,15 +5993,18 @@ async function createInboundTurnLifecycle(
 			const isLast = step === local.at(-1);
 			broadcastDelivery(runtime, isLast && spoken !== "" ? { ...payload, voiceText: spoken } : payload);
 		}
-		if (fileReply && source !== "held")
+		if ((source === "interim" || (source === "held" && local.length === 0)) && blockedPostSteps.size > 0)
+			deliverBlockedPostNotice(false);
+		if (fileReply && source !== "held" && !localLanguageWithheld)
 			await deliverFiles(fileReply.paths, planned.at(-1)?.replyTo ?? inboundThreadRoot);
 		if (source === "terminal") {
 			await deliverFiles([...heldFiles], planned.at(-1)?.replyTo ?? inboundThreadRoot);
 			heldFiles.clear();
 			writeMetaList(heldFilesMetaKey, []);
 		}
-		await handOffAll(handoffsAfterDelivery);
+		await handOffAll(handoffsAfterDelivery, carriedHeldHandoffs);
 		if (source === "held") return local.length > 0 || (fileReply?.paths.length ?? 0) > 0 ? "held" : false;
+		if (interimLanguageWithheld) return false;
 		return source !== "terminal" || !terminalDeliveryPlanned || terminalDeliverySatisfied;
 	};
 	/**
@@ -5769,8 +6052,13 @@ async function createInboundTurnLifecycle(
 		if (source !== "terminal" || !nonLoopback) return delivered;
 		for (const line of watchOutput.watches) watch(line);
 		for (const line of wakeOutput.wakes) wake(line);
+		let blockedHeldPostNoticeAdmitted = true;
 		for (const [postKey, held] of heldPosts) {
 			if (terminalPosts.has(postKey)) continue;
+			if (languageBlockedPost(held.body, held.post)) {
+				if (!deliverBlockedPostNotice(true)) blockedHeldPostNoticeAdmitted = false;
+				continue;
+			}
 			postElsewhere(
 				held.body,
 				held.post,
@@ -5805,7 +6093,7 @@ async function createInboundTurnLifecycle(
 			heldNativeMedia.clear();
 			writeMetaList(heldMediaMetaKey, []);
 		}
-		return delivered;
+		return delivered && blockedHeldPostNoticeAdmitted;
 	};
 
 	const startedAt = Date.now();
@@ -5849,8 +6137,7 @@ async function createInboundTurnLifecycle(
 			...(activity ? { activity } : {}),
 			...(final ? { final: true } : {}),
 		};
-		for (const recipient of runtime.connections)
-			if (recipient.negotiated) recipient.write({ v: PROFILE_VERSION, type: "event", event: "chat.progress", payload });
+		broadcastFrame(runtime, { v: PROFILE_VERSION, type: "event", event: "chat.progress", payload });
 	};
 	// Counters come only from the live tail (onFrame): tool_activity frames and
 	// finalized assistant text. gjc 0.16.0's stream carries no token counters,
@@ -6029,20 +6316,35 @@ async function createInboundTurnLifecycle(
 		runtime.readiness.recordSuccess("turn");
 		let threw = false;
 		try {
+			const languageViolation = checkKanaGuard(
+				extractRoutingSegments(text).local,
+				runtime.personaSessions.conversationLocale(key),
+			);
+			let finalText = text;
+			if (languageViolation) {
+				console.error(
+					`gateway language guard withheld terminal reply origin=${key} turn=${turnId} kana=${languageViolation.kanaCount}/${languageViolation.letterCount} ratio=${languageViolation.kanaRatio.toFixed(3)}`,
+				);
+				finalText = replaceLocalReplyText(
+					text,
+					runtime.personaSessions.renderConversationNotice("reply.withheld.language", undefined, key),
+				);
+			}
 			// A reconnect must not replay a superseded notice after the answer.
 			// Keep slot zero intact: the adapter may already have seen its id.
-			if (terminalPartOffset === 1 && firstTerminalRow && !isLegacyTerminalFallbackNotice(text)) {
+			if (terminalPartOffset === 1 && firstTerminalRow && !isLegacyTerminalFallbackNotice(finalText)) {
 				options.database.transaction((tx) => options.database.outbox.expireSuperseded(tx, firstTerminalId));
 			}
-			const replyText = deliveredParts.length > 0 ? deliveredParts.join("\n") : text;
-			applyShutup(text);
+			const replyText = deliveredParts.length > 0 ? deliveredParts.join("\n") : finalText;
+			applyShutup(finalText);
 			if (
 				deliveredParts.length === 0 &&
 				heldPosts.size === 0 &&
 				heldFiles.size === 0 &&
 				heldLocal.size === 0 &&
 				heldNativeMedia.size === 0 &&
-				isSilentOutput(text)
+				heldHandoffs.length === 0 &&
+				isSilentOutput(finalText)
 			) {
 				commitFinishedTurn(replyText);
 				return true;
@@ -6061,13 +6363,13 @@ async function createInboundTurnLifecycle(
 						type: "event",
 						event: "chat.message",
 						...(context ? { id: context.requestId } : {}),
-						payload: { turnId, origin, role: "assistant", text, final: true },
+						payload: { turnId, origin, role: "assistant", text: finalText, final: true },
 					});
 				runtime.memory.enqueue({
 					kind: "daily_capture",
 					originRefJson: JSON.stringify(origin),
 					userText,
-					replyText: text,
+					replyText: finalText,
 				});
 				return true;
 			}
@@ -6079,11 +6381,11 @@ async function createInboundTurnLifecycle(
 			// answer for the same trigger finds every slot unowned and posts. The
 			// former "same text → skip" shortcut left that hole whenever the
 			// finalized frame arrived on the tail before onTerminal.
-			const delivered = await deliverAssistantText(text, "terminal");
+			const delivered = await deliverAssistantText(finalText, "terminal");
 			// Terminal delivery records the final answer in deliveredParts after a
 			// steer reply already did; commit and remember the combined reply so
 			// recall and daily memory do not keep only the steer exchange.
-			const finalReplyText = deliveredParts.length > 0 ? deliveredParts.join("\n") : text;
+			const finalReplyText = deliveredParts.length > 0 ? deliveredParts.join("\n") : finalText;
 			commitFinishedTurn(finalReplyText);
 			if (deliveredParts.length === 0) {
 				if (reactionTokensSeen)
@@ -6091,7 +6393,7 @@ async function createInboundTurnLifecycle(
 						kind: "daily_capture",
 						originRefJson: JSON.stringify(origin),
 						userText: capturedUser,
-						replyText: text,
+						replyText: finalText,
 					});
 				return delivered === true;
 			}
@@ -6260,6 +6562,82 @@ async function createInboundTurnLifecycle(
 		// under a new lifecycle. Without the final tick the 10s heartbeat kept
 		// the adapter's "working…" status alive for hours (live: 286m, 2026-09-05).
 		onRetired: endProgress,
+		onRewriteRequeue: ({ nextOpRef, rejectedReply }) => {
+			const rejected = rejectedReply === undefined ? undefined : extractRoutingSegments(rejectedReply);
+			const rejectedPosts = new Map<string, HeldPostRecord>();
+			for (const postText of rejected?.posts ?? []) {
+				const match = postText.match(POST_TOKEN);
+				if (!match) continue;
+				const body = postText.slice(match[0].length).trim();
+				if (!body) continue;
+				const resolved = resolvePostTarget(match[1] ?? "", origin, runtime.config);
+				if (!resolved.ok) continue;
+				const entryKey = `${resolved.key}\n${body}`;
+				if (!rejectedPosts.has(entryKey))
+					rejectedPosts.set(entryKey, { body, post: { origin: resolved.target, key: resolved.key } });
+			}
+			const targetPostsMetaKey = `held-posts:${nextOpRef}`;
+			const targetPosts = readHeldPosts(targetPostsMetaKey);
+			const sourcePosts = readHeldPosts(heldPostsMetaKey);
+			for (const [entryKey, value] of heldPosts) if (!sourcePosts.has(entryKey)) sourcePosts.set(entryKey, value);
+			for (const [entryKey, value] of rejectedPosts) if (!sourcePosts.has(entryKey)) sourcePosts.set(entryKey, value);
+			if (sourcePosts.size > 0) {
+				for (const [entryKey, value] of sourcePosts) if (!targetPosts.has(entryKey)) targetPosts.set(entryKey, value);
+				options.database.core.metaSet(targetPostsMetaKey, JSON.stringify([...targetPosts.values()]));
+			}
+			options.database.core.metaDelete(heldPostsMetaKey);
+
+			const targetFilesMetaKey = `held-files:${nextOpRef}`;
+			const sourceFiles = new Set<string>(readMetaList(heldFilesMetaKey));
+			for (const path of heldFiles) sourceFiles.add(path);
+			if (sourceFiles.size > 0) {
+				const targetFiles = new Set<string>(readMetaList(targetFilesMetaKey));
+				for (const path of sourceFiles) targetFiles.add(path);
+				writeMetaList(targetFilesMetaKey, targetFiles);
+			}
+			writeMetaList(heldFilesMetaKey, []);
+
+			const targetMediaMetaKey = `held-media:${nextOpRef}`;
+			const sourceMedia = new Set<string>(readMetaList(heldMediaMetaKey));
+			for (const path of heldNativeMedia) sourceMedia.add(path);
+			if (sourceMedia.size > 0) {
+				const targetMedia = new Set<string>(readMetaList(targetMediaMetaKey));
+				for (const path of sourceMedia) targetMedia.add(path);
+				writeMetaList(targetMediaMetaKey, targetMedia);
+			}
+			writeMetaList(heldMediaMetaKey, []);
+
+			const targetLocalMetaKey = `held-local:${nextOpRef}`;
+			const sourceLocal = readHeldLocal(heldLocalMetaKey);
+			for (const [entryKey, value] of heldLocal) if (!sourceLocal.has(entryKey)) sourceLocal.set(entryKey, value);
+			if (sourceLocal.size > 0) {
+				const targetLocal = readHeldLocal(targetLocalMetaKey);
+				for (const [entryKey, value] of sourceLocal) if (!targetLocal.has(entryKey)) targetLocal.set(entryKey, value);
+				if (targetLocal.size > 0)
+					options.database.core.metaSet(targetLocalMetaKey, JSON.stringify([...targetLocal.values()]));
+			}
+			options.database.core.metaDelete(heldLocalMetaKey);
+
+			const targetHandoffsMetaKey = `held-handoffs:${nextOpRef}`;
+			const targetHandoffs = readHeldHandoffs(targetHandoffsMetaKey);
+			for (const handoff of heldHandoffs) mergeHandoffRecord(targetHandoffs, handoff);
+			for (const handoff of rejected?.handoffs ?? []) mergeHandoffRecord(targetHandoffs, handoff);
+			if (targetHandoffs.length > 0)
+				options.database.core.metaSet(targetHandoffsMetaKey, JSON.stringify(targetHandoffs));
+			else options.database.core.metaDelete(targetHandoffsMetaKey);
+			options.database.core.metaDelete(heldHandoffsMetaKey);
+
+			// The lifecycle's in-memory mirrors stay intact until the transfer
+			// transaction commits, so a rollback cannot orphan held output still
+			// awaiting terminal delivery.
+			return () => {
+				heldPosts.clear();
+				heldFiles.clear();
+				heldNativeMedia.clear();
+				heldLocal.clear();
+				heldHandoffs.length = 0;
+			};
+		},
 		onReleased: endProgress,
 		onStall: ({ elapsedMs }) =>
 			console.error(`gateway persona turn stalled (${turnId}) after ${elapsedMs}ms; reconciling status.`),
@@ -6413,12 +6791,19 @@ export function spokenReply(parts: readonly string[], voiceTurn: boolean): strin
 /** Linked answers enter flight only when handed to their destination adapter. */
 function broadcastDelivery(runtime: Runtime, payload: ChatMessagePayload): void {
 	if (runtime.outbox.isRequesterAnswer(payload.deliveryId as string)) {
-		const recipient = [...runtime.connections].find(
-			(connection) =>
-				connection.negotiated &&
-				connection.adapterDeclared === true &&
-				connection.adapterPlatform === payload.origin.platform,
-		);
+		// Prefer the most recently negotiated matching adapter: a stale connection that has
+		// not finished closing must not capture an answer that only the live adapter can post.
+		let recipient: Connection | undefined;
+		for (const connection of runtime.connections) {
+			if (
+				!connection.negotiated ||
+				connection.adapterDeclared !== true ||
+				connection.adapterPlatform !== payload.origin.platform
+			)
+				continue;
+			if (!recipient || (connection.negotiationSequence ?? 0) > (recipient.negotiationSequence ?? 0))
+				recipient = connection;
+		}
 		if (!recipient) return;
 		if (payload.deliveryId) runtime.requesterAnswerDestinations.set(payload.deliveryId, recipient);
 		runtime.delivery.markInflight(payload.deliveryId as string);
@@ -6426,8 +6811,34 @@ function broadcastDelivery(runtime: Runtime, payload: ChatMessagePayload): void 
 		return;
 	}
 	runtime.delivery.markInflight(payload.deliveryId as string);
-	for (const recipient of runtime.connections)
-		if (recipient.negotiated) recipient.write({ v: PROFILE_VERSION, type: "event", event: "chat.message", payload });
+	broadcastFrame(runtime, { v: PROFILE_VERSION, type: "event", event: "chat.message", payload });
+}
+
+/** Redacts and encodes once per broadcast instead of repeating SecretGuard + JSON.stringify per connection. */
+function broadcastFrame(runtime: Runtime, frame: Frame): void {
+	let negotiatedCount = 0;
+	let single: Connection | undefined;
+	for (const recipient of runtime.connections) {
+		if (!recipient.negotiated) continue;
+		negotiatedCount++;
+		if (negotiatedCount === 1) single = recipient;
+	}
+	if (negotiatedCount === 0) return;
+	if (negotiatedCount === 1 && single) {
+		single.write(frame);
+		return;
+	}
+	const guarded = runtime.secretGuard.guardFrame(frame);
+	let encoded: Uint8Array | undefined;
+	for (const recipient of runtime.connections) {
+		if (!recipient.negotiated) continue;
+		if (recipient.writePreEncoded) {
+			encoded ??= Buffer.from(encodeFrame(guarded), "utf8");
+			recipient.writePreEncoded(encoded);
+		} else {
+			recipient.write(guarded);
+		}
+	}
 }
 
 /**
@@ -6528,8 +6939,7 @@ function acknowledgeSteer(runtime: Runtime, steered: InboundMessageRow, turnId: 
 
 /** Fans a committed monitor-event stage transition out to every negotiated adapter. */
 function broadcastMonitorEvent(runtime: Runtime, payload: MonitorEventRecord): void {
-	for (const recipient of runtime.connections)
-		if (recipient.negotiated) recipient.write({ v: PROFILE_VERSION, type: "event", event: "monitor.event", payload });
+	broadcastFrame(runtime, { v: PROFILE_VERSION, type: "event", event: "monitor.event", payload });
 }
 
 /** Owner DM per `origin_silent` incident and when it clears (#688); each DM is queued with its incident transition. */
@@ -6552,7 +6962,7 @@ function alertSilentOrigins(runtime: Runtime, alerter: OriginSilentAlerter): voi
 function reportDeliveryExpired(
 	runtime: Runtime,
 	database: Store,
-	expired: Pick<ExpiredDeliveryRow, "deliveryId" | "originKey" | "attempts">,
+	expired: Pick<ExpiredDeliveryRow, "deliveryId" | "originKey" | "attempts"> & { readonly ackTimeout?: boolean },
 	reason: string,
 	readinessFailureRecorded = false,
 ): void {
@@ -6603,7 +7013,11 @@ function reportDeliveryExpired(
 	const ownerTarget = runtime.config.ownerTarget?.origin;
 	if (!ownerTarget) return;
 	const noticeId = deterministicDeliveryExpiredNoticeId(expired.deliveryId);
-	const notice = `[delivery lost] ${sanitizeDiagnostic(expired.originKey).slice(0, 160)} 응답 전달이 ${attempts}회 실패해 만료됐습니다. 재전송: gajaeway ops redeliver ${deliveryId}`;
+	const originLabel = sanitizeDiagnostic(expired.originKey).slice(0, 160);
+	const notice =
+		expired.ackTimeout === true
+			? `[delivery unconfirmed] ${originLabel}: ACK timeout before receipt; the answer may already be visible. Verify receipt before redelivery: gajaeway ops redeliver ${deliveryId}`
+			: `[delivery lost] ${originLabel} 응답 전달이 ${attempts}회 실패해 만료됐습니다. 재전송: gajaeway ops redeliver ${deliveryId}`;
 	const payload = runtime.delivery.prepare(noticeId, ownerTarget, notice, undefined, noticeId);
 	if (payload) broadcastDelivery(runtime, payload);
 }
@@ -6782,6 +7196,66 @@ function adapterMediaDirectoriesFor(runtime: Runtime, platform: string): readonl
 	}
 	return [...directories];
 }
+const ROUTED_LANGUAGE_DESTINATIONS_MAX = 20;
+
+/**
+ * Destination-language context for cross-room [POST:] and [HANDOFF:] authoring.
+ * The source turn's language directive describes this conversation; without
+ * naming known cross-language destinations the model authors routed content in
+ * the source language and the destination guard withholds it.
+ */
+function routedDestinationLanguageInstruction(
+	origin: OriginRef,
+	key: string,
+	config: GatewayConfig,
+	localeFor: (originKey: string) => SupportedLocale,
+	ownerDm: boolean,
+): string {
+	const sourceLocale = localeFor(key);
+	const groupVisible = origin.kind !== "dm" && origin.kind !== "loopback" && origin.threadVisibility !== "private";
+	// Non-owner DMs and private threads are not owner-classified: omit canonical
+	// configured channel IDs and live destination locale classifications.
+	if (!groupVisible && !ownerDm) return routedLanguageInstruction([]);
+	const destinations = new Map<string, { readonly labels: Set<string>; readonly locale: SupportedLocale }>();
+	const add = (target: OriginRef, label: string | undefined, explicit: boolean) => {
+		if (!isChatPlatform(target.platform)) return;
+		const targetKey = originKey(target);
+		if (targetKey === key) return;
+		const privateInGroup = groupVisible && (target.kind === "dm" || target.threadVisibility === "private");
+		// A private owner target is implicit config, not an authorized handoff target:
+		// never expose it to a group-visible prompt. An explicitly aliased private
+		// target stays addressable by alias without revealing its canonical key.
+		if (privateInGroup && !explicit) return;
+		const visibleLabel = label && label !== targetKey ? label : undefined;
+		// Group-visible prompts may name only a safe alias, never canonical channel
+		// IDs or locale classes for unaliased configured destinations.
+		if (groupVisible && !visibleLabel) return;
+		const existing = destinations.get(targetKey) ?? { labels: new Set<string>(), locale: localeFor(targetKey) };
+		if (visibleLabel) existing.labels.add(visibleLabel);
+		if (!groupVisible && (!privateInGroup || !label)) existing.labels.add(targetKey);
+		destinations.set(targetKey, existing);
+	};
+	for (const [alias, target] of Object.entries(config.handoffTargets ?? {})) add(target, alias, true);
+	for (const channelKey of Object.keys(config.channels ?? {})) {
+		const namespaced = channelKey.match(/^([a-z]+):(.+)$/);
+		const platform = namespaced?.[1] ?? "discord";
+		const conversationId = namespaced?.[2] ?? channelKey;
+		if ((platform !== "discord" && platform !== "slack" && platform !== "telegram") || !conversationId) continue;
+		try {
+			add(parseOriginKey(`${platform}/channel/${conversationId}`), undefined, true);
+		} catch {
+			// Ignore a config spelling that is not a canonical channel origin.
+		}
+	}
+	if (config.ownerTarget) add(config.ownerTarget.origin, undefined, false);
+	const crossLanguage = [...destinations.entries()]
+		.filter(([, entry]) => entry.locale !== sourceLocale)
+		.sort(([left], [right]) => left.localeCompare(right))
+		.slice(0, ROUTED_LANGUAGE_DESTINATIONS_MAX)
+		.map(([, entry]) => ({ label: [...entry.labels].join(" / "), locale: entry.locale }));
+	return routedLanguageInstruction(crossLanguage);
+}
+
 /**
  * Session-context grounding (live finding: without it the persona could not
  * tell which conversation it was in and imported other origins' memory as if

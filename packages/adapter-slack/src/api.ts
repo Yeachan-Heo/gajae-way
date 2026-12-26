@@ -240,8 +240,14 @@ export class SlackWebApi {
 		// (live, 2026-09-17: "Slack recovery incomplete … invalid_arguments" on loop).
 		const encoding = responseUrl || !SLACK_FORM_ENCODED_METHODS.has(method) ? "json" : "form";
 		let response: Response | undefined;
+		let parsedBody: unknown;
+		let hasParsedBody = false;
+		let parseError: unknown;
 		let retryAfterMs = 0;
 		for (let attempt = 0; ; attempt++) {
+			parsedBody = undefined;
+			hasParsedBody = false;
+			parseError = undefined;
 			try {
 				response = await abortable(signal, () =>
 					this.fetcher(responseUrl ? method : `https://slack.com/api/${method}`, {
@@ -260,13 +266,22 @@ export class SlackWebApi {
 				// Other fetch errors are treated as network failures
 				throw err;
 			}
-			// A 429, or a 200 whose body says `ratelimited`, both mean "slow down".
-			// Honour Retry-After (seconds), bounded, then give up as ambiguous. Never a
-			// definitive refusal: Slack did not judge the payload.
-			const currentResponse = response;
-			const limited =
-				response.status === 429 ||
-				(response.ok && (await abortable(signal, () => bodySaysRateLimited(currentResponse))));
+			// Parse JSON ONCE instead of calling response.clone().json() + response.json().
+			let limited = response.status === 429;
+			if (!limited && response.ok && !responseUrl) {
+				const currentResponse = response;
+				try {
+					parsedBody = await abortable(signal, () => currentResponse.json());
+					hasParsedBody = true;
+					limited = isObject(parsedBody) && parsedBody.ok === false && parsedBody.error === "ratelimited";
+				} catch (error) {
+					if (signal?.aborted || (error instanceof Error && error.name === "AbortError")) throw error;
+					parseError = error;
+				}
+			} else if (!limited && response.ok && responseUrl) {
+				const currentResponse = response;
+				limited = await abortable(signal, () => bodySaysRateLimited(currentResponse));
+			}
 			if (!limited) break;
 			const header = Number(response.headers.get("retry-after"));
 			retryAfterMs = Math.min(
@@ -284,11 +299,17 @@ export class SlackWebApi {
 		// An unreadable or truncated body cannot prove Slack rejected the write.
 		// Structured errors retain their status and code for ambiguity classification.
 		let body: unknown;
-		try {
-			const currentResponse = response;
-			body = await abortable(signal, () => currentResponse.json());
-		} catch (error) {
-			throw new SlackUnreadableResponseError(response.status, error);
+		if (hasParsedBody) {
+			body = parsedBody;
+		} else if (parseError !== undefined) {
+			throw new SlackUnreadableResponseError(response.status, parseError);
+		} else {
+			try {
+				const currentResponse = response;
+				body = await abortable(signal, () => currentResponse.json());
+			} catch (error) {
+				throw new SlackUnreadableResponseError(response.status, error);
+			}
 		}
 		if (isObject(body) && body.ok === false) {
 			throw new SlackApiError(response.status, typeof body.error === "string" ? body.error : `http_${response.status}`);
