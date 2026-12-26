@@ -3202,6 +3202,7 @@ test("a language-guard rewrite preserves held files, POST, HANDOFF, reply target
 	).find((send) => send.text.includes("Rewrite that reply now in Korean only"))!;
 	expect(rewrite.text).toContain("修正内容と判定結果の独立確認も始めました。");
 	expect(rewrite.text).not.toContain("한국어로 보고해 주세요.");
+	expect(rewrite.disableTools).toBe(true);
 	f.port.complete(rewrite.opRef, "수정 내용과 판정 결과를 확인했습니다.");
 	const sourceMessages = await eventually(
 		() => chatMessages(f).filter((message) => message.payload.origin.conversationId === "C_CARRY_SOURCE"),
@@ -3216,6 +3217,11 @@ test("a language-guard rewrite preserves held files, POST, HANDOFF, reply target
 	);
 	expect(finalText).toHaveLength(1);
 	expect(finalText[0]!.payload.replyToMessageId).toBe("1700000000.000001");
+	await eventually(
+		() => f.port.toolRestores,
+		(restores) => restores.some((restore) => restore.sessionId === rewrite.sessionId),
+		"rewrite tool isolation was not restored",
+	);
 	expect(sourceMessages.filter((message) => message.payload.file !== undefined)).toHaveLength(1);
 	expect(
 		sourceMessages.filter(
@@ -3252,6 +3258,40 @@ test("a language-guard rewrite preserves held files, POST, HANDOFF, reply target
 		(state) => state === "done",
 		"handoff target turn",
 	);
+});
+
+test("a silent language-guard rewrite still flushes the held reaction", async () => {
+	const origin: OriginRef = { platform: "slack", kind: "channel", conversationId: "C_SILENT_SOURCE" };
+	const f = await fixture({
+		ownerTarget: origin,
+		channels: {
+			"slack:C_SILENT_SOURCE": { engagement: "open" as const, audience: "all" as const },
+		},
+	});
+	const persona = await startPersonaTurn(f, origin, "1700000000.000700", "한국어로 보고해 주세요.");
+	f.port.emitTool(persona.sessionId, { toolName: "bash" });
+	f.port.emitToolEnd(persona.sessionId, "bash");
+	await Bun.sleep(10);
+	f.port.complete(persona.opRef, "[REACT:👍]\n修正内容と判定結果の独立確認も始めました。");
+	const rewrite = (
+		await eventually(
+			() => f.port.sends,
+			(sends) => sends.some((send) => send.text.includes("Rewrite that reply now in Korean only")),
+			"rewrite request",
+		)
+	).find((send) => send.text.includes("Rewrite that reply now in Korean only"))!;
+	f.port.complete(rewrite.opRef, "[SILENT]");
+	const sourceMessages = await eventually(
+		() => chatMessages(f).filter((message) => message.payload.origin.conversationId === "C_SILENT_SOURCE"),
+		(messages) => messages.some((message) => message.payload.reaction?.emoji === "👍"),
+		"held reaction after silent rewrite",
+	);
+	expect(sourceMessages.filter((message) => message.payload.reaction?.emoji === "👍")).toHaveLength(1);
+	expect(
+		sourceMessages.filter(
+			(message) => message.payload.reaction === undefined && typeof message.payload.text === "string",
+		),
+	).toHaveLength(0);
 });
 
 test("held language-guard payloads survive a gateway restart before the rewrite finishes", async () => {

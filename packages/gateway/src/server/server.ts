@@ -4702,16 +4702,45 @@ function mergeHeldReactions(text: string, reactions: ReadonlySet<string>): strin
 	return body ? `${combined.join(" ")} ${body}` : combined.join(" ");
 }
 
-function mergeHeldReplyTargets(text: string, targets: ReadonlySet<string>): string {
-	if (targets.size === 0) return text;
-	const existing = new Set([...text.matchAll(/\[REPLY:([^\]\s]+)\]/g)].map((match) => match[1]));
-	const missing = [...targets].filter((target) => !existing.has(target));
-	if (missing.length === 0) return text;
-	const leading = leadingReactionTokens(text);
-	const reactionPrefix = text.slice(0, text.length - leading.rest.length);
+interface HeldReplyTargetRecord {
+	readonly target: string;
+	readonly body: string;
+}
+
+function heldReplyTargetsFromText(text: string): HeldReplyTargetRecord[] {
+	const records: HeldReplyTargetRecord[] = [];
+	for (const part of text.split(/\n\s*\[BREAK\]\s*\n?/)) {
+		const match = part.match(/\[REPLY:([^\]\s]+)\]/);
+		if (!match?.[1]) continue;
+		const body = part.replace(/\s*\[REPLY:[^\]\s]+\]\s*/g, " ").trim();
+		records.push({ target: match[1], body });
+	}
+	return records;
+}
+
+function prefixReplyTarget(part: string, target: string): string {
+	const leading = leadingReactionTokens(part);
+	const reactionPrefix = part.slice(0, part.length - leading.rest.length);
 	const body = leading.rest.replace(/^\s+/, "");
-	const tokens = missing.map((target) => `[REPLY:${target}]`).join(" ");
-	return `${reactionPrefix}${tokens}${body ? ` ${body}` : ""}`;
+	return `${reactionPrefix}[REPLY:${target}]${body ? ` ${body}` : ""}`;
+}
+
+function applyHeldReplyTargets(text: string, targets: readonly HeldReplyTargetRecord[]): string {
+	if (targets.length === 0) return text;
+	// An explicit terminal reply target always wins over a target remembered from
+	// a held part; only a reply without one inherits the held threading.
+	if (/\[REPLY:[^\]\s]+\]/.test(text)) return text;
+	const parts = text.split(/\n\s*\[BREAK\]\s*\n?/);
+	const routed = parts.map((part, index) => {
+		const record = targets[index];
+		return record ? prefixReplyTarget(part, record.target) : part;
+	});
+	for (let index = parts.length; index < targets.length; index++) {
+		const record = targets[index];
+		if (!record?.body) continue;
+		routed.push(prefixReplyTarget(record.body, record.target));
+	}
+	return routed.join("\n[BREAK]\n");
 }
 
 async function createInboundTurnLifecycle(
@@ -5391,14 +5420,39 @@ async function createInboundTurnLifecycle(
 		if (list.length === 0) options.database.core.metaDelete(metaKey);
 		else options.database.core.metaSet(metaKey, JSON.stringify(list));
 	};
+	const readHeldReplyTargets = (metaKey = heldReplyTargetsMetaKey): Map<string, HeldReplyTargetRecord> => {
+		const records = new Map<string, HeldReplyTargetRecord>();
+		const raw = options.database.core.metaGet(metaKey);
+		if (!raw) return records;
+		try {
+			const parsed = JSON.parse(raw) as unknown;
+			if (!Array.isArray(parsed)) return records;
+			for (const entry of parsed) {
+				if (typeof entry === "string" && entry) {
+					records.set(entry, { target: entry, body: "" });
+					continue;
+				}
+				if (!entry || typeof entry !== "object") continue;
+				const { target, body } = entry as { target?: unknown; body?: unknown };
+				if (typeof target !== "string" || !target || typeof body !== "string") continue;
+				records.set(target, { target, body });
+			}
+		} catch {
+			return records;
+		}
+		return records;
+	};
 	const heldFiles = new Set<string>(readMetaList(heldFilesMetaKey));
 	const heldNativeMedia = new Set<string>(readMetaList(heldMediaMetaKey));
-	const heldReplyTargets = new Set<string>(readMetaList(heldReplyTargetsMetaKey));
+	const heldReplyTargets = readHeldReplyTargets();
 	const heldReactions = new Set<string>(readMetaList(heldReactionsMetaKey));
-	const writeHeldReplyTargets = () => writeMetaList(heldReplyTargetsMetaKey, heldReplyTargets);
+	const writeHeldReplyTargets = (metaKey = heldReplyTargetsMetaKey) => {
+		if (heldReplyTargets.size === 0) options.database.core.metaDelete(metaKey);
+		else options.database.core.metaSet(metaKey, JSON.stringify([...heldReplyTargets.values()]));
+	};
 	const writeHeldReactions = () => writeMetaList(heldReactionsMetaKey, heldReactions);
 	const applyHeldProtocol = (text: string): string =>
-		mergeHeldReplyTargets(mergeHeldReactions(text, heldReactions), heldReplyTargets);
+		applyHeldReplyTargets(mergeHeldReactions(text, heldReactions), [...heldReplyTargets.values()]);
 	const clearHeldProtocol = () => {
 		if (heldReplyTargets.size > 0) {
 			heldReplyTargets.clear();
@@ -5587,9 +5641,9 @@ async function createInboundTurnLifecycle(
 		return true;
 	};
 	/**
-	 * `held` is mid-work text the speech gate suppressed: its reactions, [POST:]
-	 * parts, files and reply targets are held for the turn's end, but none of its
-	 * text or files reach this conversation before then.
+	 * `held` is mid-work text the speech gate suppressed: its reactions apply
+	 * immediately, while its [POST:] parts, files and reply targets are held for the
+	 * turn's end and none of its text or files reach this conversation before then.
 	 */
 	const deliverTurnText = async (
 		rawMessage: string,
@@ -5626,21 +5680,7 @@ async function createInboundTurnLifecycle(
 			return true;
 		}
 		const reactionReply = parseReactionReply(message);
-		if (reactionReply && source === "held") {
-			let changed = false;
-			for (const token of leadingReactionTokens(message).tokens) {
-				if (heldReactions.has(token)) continue;
-				heldReactions.add(token);
-				changed = true;
-			}
-			if (changed) writeHeldReactions();
-			message = reactionReply.body;
-			if (!message) {
-				await flushHeldFilesAtTurnEnd();
-				await handOffAll(handoffsAfterDelivery, carriedHeldHandoffs);
-				return true;
-			}
-		} else if (reactionReply && reactionsClaimedFor.has(rawMessage)) {
+		if (reactionReply && reactionsClaimedFor.has(rawMessage)) {
 			message = reactionReply.body;
 			if (!message) {
 				await flushHeldFilesAtTurnEnd();
@@ -5817,9 +5857,11 @@ async function createInboundTurnLifecycle(
 				replyTarget = undefined;
 			}
 			const replyTo = replyTarget || inboundThreadRoot;
-			if (source === "held" && replyTarget && !heldReplyTargets.has(replyTarget)) {
-				heldReplyTargets.add(replyTarget);
-				writeHeldReplyTargets();
+			if (source === "held" && replyTarget) {
+				if (!heldReplyTargets.has(replyTarget)) {
+					heldReplyTargets.set(replyTarget, { target: replyTarget, body });
+					writeHeldReplyTargets();
+				}
 			}
 			planned.push({ body, ...(replyTo ? { replyTo } : {}), ...(refusedPost ? { refusedPost: true } : {}) });
 		}
@@ -6332,6 +6374,8 @@ async function createInboundTurnLifecycle(
 				heldLocal.size === 0 &&
 				heldNativeMedia.size === 0 &&
 				heldHandoffs.length === 0 &&
+				heldReactions.size === 0 &&
+				heldReplyTargets.size === 0 &&
 				isSilentOutput(finalText)
 			) {
 				commitFinishedTurn(replyText);
@@ -6403,6 +6447,7 @@ async function createInboundTurnLifecycle(
 			try {
 				if (!threw) closeTerminalLink(nonLoopback ? (alreadyPosted ? "no_delivery" : "silent") : "loopback");
 			} finally {
+				await restoreRewriteToolIsolation();
 				endProgress();
 			}
 		}
@@ -6497,6 +6542,7 @@ async function createInboundTurnLifecycle(
 			// claims the slot, but visible interim output before the failure does.
 			closeTerminalLink(nonLoopback ? "turn_failed" : "loopback");
 		} finally {
+			await restoreRewriteToolIsolation();
 			endProgress();
 		}
 	};
@@ -6517,8 +6563,21 @@ async function createInboundTurnLifecycle(
 		runtime.botAudienceTurns.releaseUnansweredAdmission(key, input.turn.triggerMessageId);
 	};
 
+	const restoreRewriteToolIsolation = async () => {
+		if (!isLanguageRewrite) return;
+		try {
+			await options.sessionPort.restoreTools?.({
+				sessionId: input.sessionId,
+				repo: runtime.workspace,
+			});
+		} catch (error) {
+			console.error(`gateway rewrite tool restore failed origin=${key} turn=${turnId}: ${diagnostic(error)}`);
+		}
+	};
+
 	return {
 		text: turnText,
+		...(isLanguageRewrite ? { rewriteOnly: true } : {}),
 		...(promptImages.length > 0 ? { images: promptImages } : {}),
 		systemPreamble,
 		...(bootstrap?.text ? { sessionBootstrap: bootstrap.text } : {}),
@@ -6556,7 +6615,10 @@ async function createInboundTurnLifecycle(
 		// `/new` retire fences the answer, a release re-dispatches the trigger
 		// under a new lifecycle. Without the final tick the 10s heartbeat kept
 		// the adapter's "working…" status alive for hours (live: 286m, 2026-09-05).
-		onRetired: endProgress,
+		onRetired: async () => {
+			await restoreRewriteToolIsolation();
+			endProgress();
+		},
 		onRewriteRequeue: ({ nextOpRef, rejectedReply }) => {
 			const rejected = rejectedReply === undefined ? undefined : extractRoutingSegments(rejectedReply);
 			const rejectedLocal = rejected?.local ?? "";
@@ -6612,17 +6674,19 @@ async function createInboundTurnLifecycle(
 			writeMetaList(heldMediaMetaKey, []);
 
 			const targetReplyTargetsMetaKey = `held-reply-targets:${nextOpRef}`;
-			const sourceReplyTargets = new Set<string>(readMetaList(heldReplyTargetsMetaKey));
-			for (const target of heldReplyTargets) sourceReplyTargets.add(target);
-			for (const match of rejectedLocal.matchAll(/\[REPLY:([^\]\s]+)\]/g)) {
-				if (match[1]) sourceReplyTargets.add(match[1]);
+			const sourceReplyTargets = readHeldReplyTargets(heldReplyTargetsMetaKey);
+			for (const record of heldReplyTargets.values()) {
+				if (!sourceReplyTargets.has(record.target)) sourceReplyTargets.set(record.target, record);
+			}
+			for (const record of heldReplyTargetsFromText(rejectedLocal)) {
+				if (!sourceReplyTargets.has(record.target)) sourceReplyTargets.set(record.target, record);
 			}
 			if (sourceReplyTargets.size > 0) {
-				const targetReplyTargets = new Set<string>(readMetaList(targetReplyTargetsMetaKey));
-				for (const target of sourceReplyTargets) targetReplyTargets.add(target);
-				writeMetaList(targetReplyTargetsMetaKey, targetReplyTargets);
+				const targetReplyTargets = readHeldReplyTargets(targetReplyTargetsMetaKey);
+				for (const [recordKey, record] of sourceReplyTargets) targetReplyTargets.set(recordKey, record);
+				options.database.core.metaSet(targetReplyTargetsMetaKey, JSON.stringify([...targetReplyTargets.values()]));
 			}
-			writeMetaList(heldReplyTargetsMetaKey, []);
+			options.database.core.metaDelete(heldReplyTargetsMetaKey);
 
 			const targetReactionsMetaKey = `held-reactions:${nextOpRef}`;
 			const sourceReactions = new Set<string>(readMetaList(heldReactionsMetaKey));
@@ -6670,7 +6734,10 @@ async function createInboundTurnLifecycle(
 				heldReactions.clear();
 			};
 		},
-		onReleased: endProgress,
+		onReleased: async () => {
+			await restoreRewriteToolIsolation();
+			endProgress();
+		},
 		onStall: ({ elapsedMs }) =>
 			console.error(`gateway persona turn stalled (${turnId}) after ${elapsedMs}ms; reconciling status.`),
 	};

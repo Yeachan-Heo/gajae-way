@@ -1380,6 +1380,8 @@ export const PERSONA_RESTART_DRAIN_MAX_WAIT_MS = 300_000;
  */
 export interface PersonaTurnLifecycle {
 	readonly text: string;
+	/** The turn only rewrites a held reply; host tools must stay isolated for it. */
+	readonly rewriteOnly?: boolean;
 	/** Image inputs associated with the trigger; image rows cannot be consumed as text-only steers. */
 	readonly images?: readonly PromptImage[];
 	/**
@@ -5434,6 +5436,7 @@ class OriginActor {
 				sessionId: binding.sessionId,
 				repo: this.#manager.repo,
 				text: lifecycle.text,
+				...(lifecycle.rewriteOnly ? { disableTools: true } : {}),
 				...(lifecycle.images ? { images: lifecycle.images } : {}),
 				opRef,
 				relay: tail,

@@ -444,6 +444,8 @@ export interface SessionPort {
 		tier: GjcServiceTier;
 		relay?: TailHandle;
 	}): Promise<{ readonly changed: boolean }>;
+	/** Restores host tools after a rewrite-only turn used `disableTools`. */
+	restoreTools?(input: { sessionId: string; repo: string; relay?: TailHandle }): Promise<void>;
 	status(input: {
 		sessionId: string;
 		repo: string;
@@ -569,6 +571,8 @@ export interface SessionSendInput {
 	readonly sessionId: string;
 	readonly repo: string;
 	readonly text: string;
+	/** Rewrite-only turn: no host tool may execute while it runs. */
+	readonly disableTools?: boolean;
 	readonly images?: readonly PromptImage[];
 	readonly opRef: string;
 	/** Trusted bootstrap/policy material attached to this exact turn. */
@@ -814,7 +818,11 @@ export type SessionContractMessage =
 	| "thinking.set succeeded without a changed receipt"
 	| "service_tier.set succeeded without a changed receipt"
 	| "session request completed without a result"
-	| "session exit receipt acknowledgement was not confirmed";
+	| "session exit receipt acknowledgement was not confirmed"
+	| "tools.list returned no tool list"
+	| "tools.list page was incomplete without a cursor"
+	| "tools.list did not complete within the page bound"
+	| "tools.active.set succeeded without a changed receipt";
 
 export class SessionContractError extends Error {
 	constructor(message: SessionContractMessage) {
@@ -2185,6 +2193,19 @@ export class BrokerSessionPort implements SessionPort {
 		if (input.text.trim().length === 0) throw new OpRefError("prompt text must not be empty");
 		if (input.sendDeadlineAtMs !== undefined && this.#now() >= input.sendDeadlineAtMs)
 			throw new PromptSubmissionDeadlineExpiredError();
+		if (input.disableTools) {
+			await this.#isolateTools({
+				sessionId: input.sessionId,
+				repo: input.repo,
+				...(input.relay ? { relay: input.relay } : {}),
+			});
+		} else {
+			await this.#restoreToolsIfNeeded({
+				sessionId: input.sessionId,
+				repo: input.repo,
+				...(input.relay ? { relay: input.relay } : {}),
+			});
+		}
 		const text = renderPrompt(input.systemPreamble, input.text);
 		// `turn.prompt` is not idempotent at the broker (a reused clientRef is
 		// refused), so the gateway journals it: intent before the relay call,
@@ -2589,6 +2610,109 @@ export class BrokerSessionPort implements SessionPort {
 				throw new SessionContractError("service_tier.set succeeded without a changed receipt");
 			return { changed: result.changed };
 		});
+	}
+
+	async restoreTools(input: { sessionId: string; repo: string; relay?: TailHandle }): Promise<void> {
+		if (inSweep()) return await sweepControl(() => this.restoreTools(input));
+		this.#assertOwned(input);
+		await this.#restoreToolsIfNeeded(input);
+	}
+
+	async #listActiveToolNames(input: {
+		sessionId: string;
+		repo: string;
+		relay?: TailHandle;
+	}): Promise<readonly string[]> {
+		return await this.#overRelay(input, "tools.list", async (sdk) => {
+			const names: string[] = [];
+			let cursor: string | undefined;
+			for (let pages = 1; pages <= 50; pages++) {
+				const envelope = JSON.parse(
+					(await sdk("query", "tools.list", undefined, cursor ? { cursor } : undefined)).stdout,
+				) as {
+					ok?: unknown;
+					result?: unknown;
+					page?: { items?: unknown; complete?: unknown; continuationCursor?: unknown };
+					error?: { code?: unknown; message?: unknown };
+				};
+				if (envelope.ok !== true)
+					throw new GjcCliError(
+						`gjc tools.list failed: ${typeof envelope.error?.message === "string" ? envelope.error.message : "unknown error"}`,
+						0,
+						"",
+						{ code: typeof envelope.error?.code === "string" ? envelope.error.code : undefined },
+					);
+				const items = Array.isArray(envelope.page?.items)
+					? envelope.page.items
+					: Array.isArray(envelope.result)
+						? envelope.result
+						: undefined;
+				if (!items) throw new SessionContractError("tools.list returned no tool list");
+				for (const item of items) {
+					if (typeof item === "string" && item) {
+						names.push(item);
+						continue;
+					}
+					if (!item || typeof item !== "object") continue;
+					const record = item as { name?: unknown; id?: unknown };
+					if (typeof record.name === "string" && record.name) names.push(record.name);
+				}
+				if (envelope.page?.complete === false) {
+					const next = envelope.page.continuationCursor;
+					if (typeof next !== "string" || !next)
+						throw new SessionContractError("tools.list page was incomplete without a cursor");
+					cursor = next;
+					continue;
+				}
+				return names;
+			}
+			throw new SessionContractError("tools.list did not complete within the page bound");
+		});
+	}
+
+	async #setActiveToolNames(input: {
+		sessionId: string;
+		repo: string;
+		names: readonly string[];
+		relay?: TailHandle;
+	}): Promise<void> {
+		await this.#overRelay(input, "tools.active.set", async (sdk) => {
+			const result = parseEnvelope<{ changed?: unknown } | undefined>(
+				await sdk("control", "tools.active.set", { names: [...input.names] }),
+				"tools.active.set",
+			);
+			if (typeof result?.changed !== "boolean")
+				throw new SessionContractError("tools.active.set succeeded without a changed receipt");
+		});
+	}
+
+	async #isolateTools(input: { sessionId: string; repo: string; relay?: TailHandle }): Promise<void> {
+		const key = toolIsolationMetaKey(input.sessionId);
+		if (this.#database.core.metaGet(key) !== undefined) return;
+		const names = await this.#listActiveToolNames(input);
+		this.#database.core.metaSet(key, JSON.stringify(names));
+		try {
+			await this.#setActiveToolNames({ ...input, names: [] });
+		} catch (error) {
+			this.#database.core.metaDelete(key);
+			throw error;
+		}
+	}
+
+	async #restoreToolsIfNeeded(input: { sessionId: string; repo: string; relay?: TailHandle }): Promise<void> {
+		const key = toolIsolationMetaKey(input.sessionId);
+		const raw = this.#database.core.metaGet(key);
+		if (raw === undefined) return;
+		let names: string[] | undefined;
+		try {
+			const parsed = JSON.parse(raw) as unknown;
+			if (Array.isArray(parsed)) names = parsed.filter((name): name is string => typeof name === "string");
+		} catch {
+			names = undefined;
+		}
+		if (names === undefined) names = [...(await this.#listActiveToolNames(input))];
+		await this.#setActiveToolNames({ ...input, names });
+		this.#database.core.metaDelete(key);
 	}
 
 	async status(input: {
@@ -3977,6 +4101,11 @@ export class ModelPartiallyAppliedError extends GjcCliError {
  */
 export function sessionResumeKey(sessionId: string, epoch: number, hostIncarnation: string | undefined): string {
 	return `gw-resume-${sessionId}-${epoch}-${hostIncarnation ?? "nohost"}`;
+}
+
+/** Durable active-tool snapshot taken while a rewrite-only turn has tools disabled. */
+function toolIsolationMetaKey(sessionId: string): string {
+	return `tool-isolation:${sessionId}`;
 }
 
 /** One in-flight create per origin and epoch: repository/model are request data, not operation identity. */

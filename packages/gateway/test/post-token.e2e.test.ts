@@ -467,6 +467,50 @@ test("a refused mid-work POST body is delivered at the terminal", async () => {
 	expect(rows(HERE).some((row) => JSON.parse(row.payload_json).text === "거부된 중간 보고")).toBe(true);
 });
 
+test("multiple held reply targets stay paired with their own delivery parts", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const client = await startGateway(port);
+	const send = await startTurn(port, client, "m1");
+	const firstTarget = testIdToSnowflake("m1");
+	const secondTarget = testIdToSnowflake("m2");
+	port.emitTool(send.sessionId, { toolName: "read" });
+	port.emitToolEnd(send.sessionId, "read");
+	port.emitAssistant(
+		send.sessionId,
+		`[REPLY:${firstTarget}] 중간 하나\n[BREAK]\n[REPLY:${secondTarget}] 중간 둘`,
+		"mid-held-targets",
+		send.opRef,
+	);
+	await Bun.sleep(100);
+	expect(messages(client)).toHaveLength(0);
+	port.complete(send.opRef, "최종 하나\n[BREAK]\n최종 둘");
+	await eventually(
+		() => messages(client).filter((frame) => frame.payload.replyToMessageId !== undefined).length === 2,
+		"both held reply targets were not routed through their own parts",
+	);
+	expect(messages(client).map((frame) => [frame.payload.text, frame.payload.replyToMessageId])).toEqual([
+		["최종 하나", firstTarget],
+		["최종 둘", secondTarget],
+	]);
+});
+
+test("an explicit terminal reply target wins over a held reply target", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const client = await startGateway(port);
+	const send = await startTurn(port, client, "n1");
+	const heldTarget = testIdToSnowflake("n1");
+	const terminalTarget = testIdToSnowflake("n2");
+	port.emitTool(send.sessionId, { toolName: "read" });
+	port.emitToolEnd(send.sessionId, "read");
+	port.emitAssistant(send.sessionId, `[REPLY:${heldTarget}] 중간 답`, "mid-explicit-target", send.opRef);
+	await Bun.sleep(100);
+	port.complete(send.opRef, `[REPLY:${terminalTarget}] 최종 답변`);
+	await eventually(() => messages(client).length === 1, "explicitly targeted answer was not delivered");
+	const [message] = messages(client);
+	expect(message.payload.text).toBe("최종 답변");
+	expect(message.payload.replyToMessageId).toBe(terminalTarget);
+});
+
 test("a unique held mid-work POST omitted by the recovered terminal is posted once after restart", async () => {
 	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
 	const bind = port.bind.bind(port);

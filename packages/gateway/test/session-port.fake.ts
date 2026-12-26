@@ -152,6 +152,7 @@ export class ScriptedSessionPort implements SessionPort {
 	readonly inspections: Array<{ sessionId: string; repo: string }> = [];
 	readonly models: Array<{ sessionId: string; repo: string; selection: GjcModelSelection }> = [];
 	readonly serviceTiers: Array<{ sessionId: string; repo: string; tier: GjcServiceTier }> = [];
+	readonly toolRestores: Array<{ sessionId: string; repo: string }> = [];
 	readonly closes: Array<{ sessionId: string; repo: string; ifIdle?: boolean }> = [];
 	readonly principalChecks: Array<{ sessionId: string; repo: string; originKey: string; epoch: number }> = [];
 	/** Injects a principal readiness failure for the next check. */
@@ -479,6 +480,10 @@ export class ScriptedSessionPort implements SessionPort {
 		if (relay) this.relayedRequests.push("setServiceTier");
 		this.serviceTiers.push(input);
 		return { changed: true };
+	}
+
+	async restoreTools(input: { sessionId: string; repo: string }): Promise<void> {
+		this.toolRestores.push({ sessionId: input.sessionId, repo: input.repo });
 	}
 
 	/** When set, status omits startedAt (older gjc reports), exercising the batch acceptedAt floor. */
