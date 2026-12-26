@@ -691,6 +691,7 @@ export class SecretGuard {
 		const { normalized, positions, lengths, offsets, count } = normalizeWithPositions(text);
 		if (count < 50) return [];
 		const spans: Span[] = [];
+		const encodedRuns: Array<{ start: number; end: number }> = [];
 		for (const range of this.#liveTokenRanges(normalized)) {
 			// Map UTF-16 offset in `normalized` back to original `text` bounds via binary search on `offsets`.
 			const startIdx = findOffsetIndex(offsets, count, range.start);
@@ -699,9 +700,12 @@ export class SecretGuard {
 			let start = positions[startIdx]!;
 			let end = positions[endIdx]! + lengths[endIdx]!;
 			if (range.encoded) {
+				// Expand each run once: a run holding many live tokens is already covered whole.
+				if (encodedRuns.some((run) => start >= run.start && end <= run.end)) continue;
 				// Edge characters also carry neighbouring bytes, so take the whole encoded run.
 				while (start > 0 && /[A-Za-z0-9+/_-]/.test(text[start - 1]!)) start--;
 				while (end < text.length && /[A-Za-z0-9+/_=-]/.test(text[end]!)) end++;
+				encodedRuns.unshift({ start, end });
 			}
 			spans.push({ start, end, kind: "known_secret" });
 		}

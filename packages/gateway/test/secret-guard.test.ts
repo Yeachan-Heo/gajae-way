@@ -478,6 +478,18 @@ describe("frames", () => {
 		}
 	});
 
+	test("a run repeating a live encoded token is redacted once, in bounded time", () => {
+		const token = `gwp1.${"A".repeat(45)}.${"B".repeat(43)}`;
+		const g = guard({ sessionPrincipalVerifier: (candidate) => candidate === token });
+		const pad = " ".repeat(3 - (token.length % 3));
+		const run = Buffer.from(token + pad)
+			.toString("base64")
+			.repeat(3_000);
+		const startedAt = performance.now();
+		expect(g.redact(`see ${run} ok`).text).toBe("see [REDACTED:known_secret] ok");
+		expect(performance.now() - startedAt).toBeLessThan(3_000);
+	});
+
 	test("closed dynamic source does not break redaction", async () => {
 		const directory = tempDir("secret-guard-closed-dynamic-");
 		const store = await Store.open(join(directory, "gateway.db"));
