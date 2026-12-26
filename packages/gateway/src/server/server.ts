@@ -4562,6 +4562,42 @@ function deliveryIsUsable(state: string | undefined): boolean {
 	return state === "pending" || state === "inflight" || state === "failed_ambiguous" || state === "confirmed";
 }
 
+/** Raw leading reaction tokens for preserving a held reply's reactions exactly once. */
+function leadingReactionTokens(text: string): { readonly tokens: string[]; readonly rest: string } {
+	let rest = text;
+	const tokens: string[] = [];
+	for (;;) {
+		const match = rest.match(/^\s*(\[(?:REACT|UNREACT):[^\]\n]*\])/);
+		if (!match?.[1]) break;
+		tokens.push(match[1]);
+		rest = rest.slice(match[0].length);
+	}
+	return { tokens, rest };
+}
+
+function mergeHeldReactions(text: string, reactions: ReadonlySet<string>): string {
+	if (reactions.size === 0) return text;
+	const existing = leadingReactionTokens(text);
+	const existingSet = new Set(existing.tokens);
+	const missing = [...reactions].filter((token) => !existingSet.has(token));
+	if (missing.length === 0) return text;
+	const combined = [...missing, ...existing.tokens];
+	const body = existing.rest.replace(/^\s+/, "");
+	return body ? `${combined.join(" ")} ${body}` : combined.join(" ");
+}
+
+function mergeHeldReplyTargets(text: string, targets: ReadonlySet<string>): string {
+	if (targets.size === 0) return text;
+	const existing = new Set([...text.matchAll(/\[REPLY:([^\]\s]+)\]/g)].map((match) => match[1]));
+	const missing = [...targets].filter((target) => !existing.has(target));
+	if (missing.length === 0) return text;
+	const leading = leadingReactionTokens(text);
+	const reactionPrefix = text.slice(0, text.length - leading.rest.length);
+	const body = leading.rest.replace(/^\s+/, "");
+	const tokens = missing.map((target) => `[REPLY:${target}]`).join(" ");
+	return `${reactionPrefix}${tokens}${body ? ` ${body}` : ""}`;
+}
+
 async function createInboundTurnLifecycle(
 	input: PersonaTurnStartInput,
 	options: GatewayServerOptions,
@@ -4581,11 +4617,15 @@ async function createInboundTurnLifecycle(
 	const turnId = context?.turnId ?? crypto.randomUUID();
 	const voiceTurn = context?.voice === true;
 	const key = row.origin_key;
+	const heldContextMetaKey = `held-context:${input.turn.opRef}`;
+	const languageRewriteDirective = options.database.core.metaGet(languageRewriteDirectiveMetaKey(key, row.message_id));
+	const isLanguageRewrite = languageRewriteDirective !== undefined;
 	const conversationLanguage = runtime.personaSessions.conversationLocale(key);
 	const internalLanguageLine = conversationLanguageInstruction(conversationLanguage);
 	const origin = validateOriginRef(JSON.parse(row.origin_ref_json) as typeof LOOPBACK_ORIGIN);
 	const userText = row.body;
-	const promptImages = row.images_json === null ? [] : validatePromptImages(JSON.parse(row.images_json) as unknown);
+	const promptImages =
+		isLanguageRewrite || row.images_json === null ? [] : validatePromptImages(JSON.parse(row.images_json) as unknown);
 	const nonLoopback = origin.platform !== "loopback";
 	const redactPromptContext = (text: string): string => redactContextText(runtime.secretGuard, text, "prompt_context");
 	const engagement = row.engagement_json
@@ -4629,14 +4669,34 @@ async function createInboundTurnLifecycle(
 	const agentsMdSection = agentsMdChanged ? updatedAgentsMdSection(agentsMdSnapshot) : undefined;
 	const internalTriggerText = () =>
 		`${row.message_id.startsWith("agent-run/") ? userText : laneReportTriggerText(userText)}\n\n${internalLanguageLine}`;
-	let turnText = laneReport
-		? internalTriggerText()
-		: incomingHandoff !== undefined
-			? `${userText}\n\n${internalLanguageLine}`
-			: userText;
+	let turnText = isLanguageRewrite
+		? redactPromptContext(languageRewriteDirective!)
+		: laneReport
+			? internalTriggerText()
+			: incomingHandoff !== undefined
+				? `${userText}\n\n${internalLanguageLine}`
+				: userText;
 	let contextMessageIds: readonly string[] = [];
 	let contextOmissionRevision = 0;
-	if (nonLoopback && input.sentContextIds !== undefined) {
+	if (isLanguageRewrite) {
+		// The rewrite turn receives only the held reply and rewrite instruction. It must
+		// not replay the original trigger, but the original attempt's context window
+		// is still committed when the rewrite finishes so the next turn does not see
+		// those messages as unread again.
+		const persistedContext = options.database.core.metaGet(heldContextMetaKey);
+		if (persistedContext) {
+			try {
+				const parsed = JSON.parse(persistedContext) as { messageIds?: unknown; omissionRevision?: unknown };
+				if (Array.isArray(parsed?.messageIds))
+					contextMessageIds = parsed.messageIds.filter((id): id is string => typeof id === "string");
+				if (typeof parsed?.omissionRevision === "number" && Number.isSafeInteger(parsed.omissionRevision))
+					contextOmissionRevision = parsed.omissionRevision;
+			} catch {
+				contextMessageIds = [];
+				contextOmissionRevision = -1;
+			}
+		}
+	} else if (nonLoopback && input.sentContextIds !== undefined) {
 		// Settling a turn that was already sent: it owns exactly what its prompt
 		// claimed. Preparing a window now would expire/truncate rows and hand it
 		// unread context it never saw (#686). No omission revision is committed.
@@ -4763,10 +4823,10 @@ async function createInboundTurnLifecycle(
 		const triggerBody = incomingHandoff !== undefined ? `${userText}\n\n${internalLanguageLine}` : userText;
 		turnText = `${header}${laneReport ? internalTriggerText() : `${speaker ? `${composeTurnHeader({ speaker, place, authorId: engagement?.authorId, messageId: row.message_id, engagement })}\n` : ""}${triggerBody}`}`;
 	}
-	if (promptImages.length > 0) {
+	if (!isLanguageRewrite && promptImages.length > 0) {
 		turnText += `\n\n[Current message: ${promptImages.length} native image(s) attached, resized/JPEG-compressed for model input; fine detail may be lost. Images mentioned only in earlier messages are not attached.]`;
 	}
-	if (nonLoopback && isChatPlatform(origin.platform)) {
+	if (!isLanguageRewrite && nonLoopback && isChatPlatform(origin.platform)) {
 		const ownerDm =
 			origin.kind === "dm" &&
 			((runtime.config.ownerTarget !== undefined && originKey(runtime.config.ownerTarget.origin) === key) ||
@@ -4780,8 +4840,6 @@ async function createInboundTurnLifecycle(
 			ownerDm,
 		)}`;
 	}
-	const languageRewriteDirective = options.database.core.metaGet(languageRewriteDirectiveMetaKey(key, row.message_id));
-	if (languageRewriteDirective) turnText = `${languageRewriteDirective}\n\n${turnText}`;
 
 	// The bootstrap reads MEMORY.md as-is, and startup fires memory initialization
 	// without awaiting it. An index-policy upgrade (an axis moving from `recent` to
@@ -4852,6 +4910,7 @@ async function createInboundTurnLifecycle(
 	};
 	let assistantDeliveryStarted = false;
 	let reactionTokensSeen = false;
+	let allowTerminalLanguageFallback = false;
 	const maxTurnParts = 10;
 	// Mid-work speech gate (issue #71/#914): delivers mid-work assistant text only
 	// when it responds to a human steer echoed in frame.steerEcho.
@@ -5199,6 +5258,8 @@ async function createInboundTurnLifecycle(
 	const heldPostsMetaKey = `held-posts:${input.turn.opRef}`;
 	const heldLocalMetaKey = `held-local:${input.turn.opRef}`;
 	const heldHandoffsMetaKey = `held-handoffs:${input.turn.opRef}`;
+	const heldReplyTargetsMetaKey = `held-reply-targets:${input.turn.opRef}`;
+	const heldReactionsMetaKey = `held-reactions:${input.turn.opRef}`;
 	const readMetaList = (metaKey: string): string[] => {
 		const raw = options.database.core.metaGet(metaKey);
 		if (!raw) return [];
@@ -5216,6 +5277,22 @@ async function createInboundTurnLifecycle(
 	};
 	const heldFiles = new Set<string>(readMetaList(heldFilesMetaKey));
 	const heldNativeMedia = new Set<string>(readMetaList(heldMediaMetaKey));
+	const heldReplyTargets = new Set<string>(readMetaList(heldReplyTargetsMetaKey));
+	const heldReactions = new Set<string>(readMetaList(heldReactionsMetaKey));
+	const writeHeldReplyTargets = () => writeMetaList(heldReplyTargetsMetaKey, heldReplyTargets);
+	const writeHeldReactions = () => writeMetaList(heldReactionsMetaKey, heldReactions);
+	const applyHeldProtocol = (text: string): string =>
+		mergeHeldReplyTargets(mergeHeldReactions(text, heldReactions), heldReplyTargets);
+	const clearHeldProtocol = () => {
+		if (heldReplyTargets.size > 0) {
+			heldReplyTargets.clear();
+			writeHeldReplyTargets();
+		}
+		if (heldReactions.size > 0) {
+			heldReactions.clear();
+			writeHeldReactions();
+		}
+	};
 	const readHeldPosts = (metaKey = heldPostsMetaKey): Map<string, HeldPostRecord> => {
 		const records = new Map<string, HeldPostRecord>();
 		const raw = options.database.core.metaGet(metaKey);
@@ -5394,9 +5471,9 @@ async function createInboundTurnLifecycle(
 		return true;
 	};
 	/**
-	 * `held` is mid-work text the speech gate suppressed: its reactions still
-	 * apply and its [POST:] parts and files are held for the turn's end, but none
-	 * of its text or files reach this conversation before then.
+	 * `held` is mid-work text the speech gate suppressed: its reactions, [POST:]
+	 * parts, files and reply targets are held for the turn's end, but none of its
+	 * text or files reach this conversation before then.
 	 */
 	const deliverTurnText = async (
 		rawMessage: string,
@@ -5433,7 +5510,21 @@ async function createInboundTurnLifecycle(
 			return true;
 		}
 		const reactionReply = parseReactionReply(message);
-		if (reactionReply && reactionsClaimedFor.has(rawMessage)) {
+		if (reactionReply && source === "held") {
+			let changed = false;
+			for (const token of leadingReactionTokens(message).tokens) {
+				if (heldReactions.has(token)) continue;
+				heldReactions.add(token);
+				changed = true;
+			}
+			if (changed) writeHeldReactions();
+			message = reactionReply.body;
+			if (!message) {
+				await flushHeldFilesAtTurnEnd();
+				await handOffAll(handoffsAfterDelivery, carriedHeldHandoffs);
+				return true;
+			}
+		} else if (reactionReply && reactionsClaimedFor.has(rawMessage)) {
 			message = reactionReply.body;
 			if (!message) {
 				await flushHeldFilesAtTurnEnd();
@@ -5610,6 +5701,10 @@ async function createInboundTurnLifecycle(
 				replyTarget = undefined;
 			}
 			const replyTo = replyTarget || inboundThreadRoot;
+			if (source === "held" && replyTarget && !heldReplyTargets.has(replyTarget)) {
+				heldReplyTargets.add(replyTarget);
+				writeHeldReplyTargets();
+			}
 			planned.push({ body, ...(replyTo ? { replyTo } : {}), ...(refusedPost ? { refusedPost: true } : {}) });
 		}
 		// Destination language policy withholds the payload of any [POST:] that does
@@ -5632,7 +5727,7 @@ async function createInboundTurnLifecycle(
 			.map((step) => step.body)
 			.join("\n\n");
 		const localLanguageViolation = checkKanaGuard(localLanguageText, sourceLocale);
-		if (localLanguageViolation) {
+		if (localLanguageViolation && !(source === "terminal" && allowTerminalLanguageFallback)) {
 			localLanguageWithheld = true;
 			console.error(
 				`gateway language guard withheld ${source} reply origin=${key} turn=${turnId} kana=${localLanguageViolation.kanaCount}/${localLanguageViolation.letterCount} ratio=${localLanguageViolation.kanaRatio.toFixed(3)}`,
@@ -6047,6 +6142,7 @@ async function createInboundTurnLifecycle(
 	const commitFinishedTurn = (replyText: string | undefined) =>
 		options.database.transaction((tx) => {
 			if (nonLoopback) options.database.inbox.contextCommitWindow(tx, key, contextMessageIds, contextOmissionRevision);
+			options.database.core.metaDelete(heldContextMetaKey);
 			if (agentsMdBaselinePending)
 				options.database.bindings.recordSessionAgentsBaseline(tx, key, input.epoch, agentsMdSnapshot.digest);
 			if (bootstrap)
@@ -6086,21 +6182,23 @@ async function createInboundTurnLifecycle(
 			endProgress();
 		}
 	};
-	const onTerminal = async ({ text, alreadyPosted }: PersonaTerminalInput): Promise<boolean> => {
+	const onTerminal = async ({ text, alreadyPosted, languageFallback }: PersonaTerminalInput): Promise<boolean> => {
 		runtime.readiness.recordSuccess("turn");
 		let threw = false;
 		try {
+			allowTerminalLanguageFallback = languageFallback === true;
+			const heldText = applyHeldProtocol(text);
 			const languageViolation = checkKanaGuard(
-				extractRoutingSegments(text).local,
+				extractRoutingSegments(heldText).local,
 				runtime.personaSessions.conversationLocale(key),
 			);
-			let finalText = text;
-			if (languageViolation) {
+			let finalText = heldText;
+			if (languageViolation && !allowTerminalLanguageFallback) {
 				console.error(
 					`gateway language guard withheld terminal reply origin=${key} turn=${turnId} kana=${languageViolation.kanaCount}/${languageViolation.letterCount} ratio=${languageViolation.kanaRatio.toFixed(3)}`,
 				);
 				finalText = replaceLocalReplyText(
-					text,
+					heldText,
 					runtime.personaSessions.renderConversationNotice("reply.withheld.language", undefined, key),
 				);
 			}
@@ -6121,16 +6219,19 @@ async function createInboundTurnLifecycle(
 				isSilentOutput(finalText)
 			) {
 				commitFinishedTurn(replyText);
+				clearHeldProtocol();
 				return true;
 			}
 			// Recovered from the transcript after it already reached the room under
 			// another turn: recorded above, never posted a second time.
 			if (alreadyPosted) {
 				commitFinishedTurn(replyText);
+				clearHeldProtocol();
 				return true;
 			}
 			if (!nonLoopback) {
 				commitFinishedTurn(replyText);
+				clearHeldProtocol();
 				if (connection)
 					connection.write({
 						v: PROFILE_VERSION,
@@ -6161,6 +6262,7 @@ async function createInboundTurnLifecycle(
 			// recall and daily memory do not keep only the steer exchange.
 			const finalReplyText = deliveredParts.length > 0 ? deliveredParts.join("\n") : finalText;
 			commitFinishedTurn(finalReplyText);
+			if (delivered === true) clearHeldProtocol();
 			if (deliveredParts.length === 0) {
 				if (reactionTokensSeen)
 					runtime.memory.enqueue({
@@ -6222,7 +6324,7 @@ async function createInboundTurnLifecycle(
 		}
 	};
 
-	const onFailure = async ({ error, recoveredText, forceFailureNotice }: PersonaFailureInput) => {
+	const onFailure = async ({ error, recoveredText, forceFailureNotice, languageFallback }: PersonaFailureInput) => {
 		runtime.readiness.recordFailure({
 			category: "turn",
 			code: "turn_failed",
@@ -6232,14 +6334,17 @@ async function createInboundTurnLifecycle(
 		try {
 			const failureNotice = formatFailureNotice(error);
 			console.error(failureNotice);
+			allowTerminalLanguageFallback = languageFallback === true;
+			const recoveredFinal = recoveredText === undefined ? undefined : applyHeldProtocol(recoveredText);
 			// Nothing answered this turn: a later `/new` must carry its messages (#409).
 			if (nonLoopback && !recoveredText && !assistantDeliveryStarted)
 				options.database.core.metaSet(`turn-failed:${key}:${input.turn.opRef}`, new Date().toISOString());
 			// The turn wrote its answer before it failed (#210): deliver it through
 			// the ordinary terminal slot. It then counts as a visible reply, and the
 			// failure stays in the operator log instead of replacing the answer.
-			if (recoveredText) applyShutup(recoveredText);
-			if (nonLoopback && recoveredText) await deliverAssistantText(recoveredText, "terminal");
+			if (recoveredFinal) applyShutup(recoveredFinal);
+			if (nonLoopback && recoveredFinal) await deliverAssistantText(recoveredFinal, "terminal");
+			if (assistantDeliveryStarted) clearHeldProtocol();
 			if (nonLoopback && assistantDeliveryStarted)
 				options.database.transaction((tx) =>
 					options.database.inbox.contextCommitWindow(tx, key, contextMessageIds, contextOmissionRevision),
@@ -6338,6 +6443,13 @@ async function createInboundTurnLifecycle(
 		onRetired: endProgress,
 		onRewriteRequeue: ({ nextOpRef, rejectedReply }) => {
 			const rejected = rejectedReply === undefined ? undefined : extractRoutingSegments(rejectedReply);
+			const rejectedLocal = rejected?.local ?? "";
+			const rejectedFiles = rejectedLocal ? (parseFileReply(rejectedLocal)?.paths ?? []) : [];
+			options.database.core.metaSet(
+				`held-context:${nextOpRef}`,
+				JSON.stringify({ messageIds: contextMessageIds, omissionRevision: contextOmissionRevision }),
+			);
+			options.database.core.metaDelete(heldContextMetaKey);
 			const rejectedPosts = new Map<string, HeldPostRecord>();
 			for (const postText of rejected?.posts ?? []) {
 				const match = postText.match(POST_TOKEN);
@@ -6364,6 +6476,7 @@ async function createInboundTurnLifecycle(
 			const targetFilesMetaKey = `held-files:${nextOpRef}`;
 			const sourceFiles = new Set<string>(readMetaList(heldFilesMetaKey));
 			for (const path of heldFiles) sourceFiles.add(path);
+			if (platformSupportsFiles(origin.platform)) for (const path of rejectedFiles) sourceFiles.add(path);
 			if (sourceFiles.size > 0) {
 				const targetFiles = new Set<string>(readMetaList(targetFilesMetaKey));
 				for (const path of sourceFiles) targetFiles.add(path);
@@ -6374,12 +6487,39 @@ async function createInboundTurnLifecycle(
 			const targetMediaMetaKey = `held-media:${nextOpRef}`;
 			const sourceMedia = new Set<string>(readMetaList(heldMediaMetaKey));
 			for (const path of heldNativeMedia) sourceMedia.add(path);
+			if (!platformSupportsFiles(origin.platform)) for (const path of rejectedFiles) sourceMedia.add(path);
 			if (sourceMedia.size > 0) {
 				const targetMedia = new Set<string>(readMetaList(targetMediaMetaKey));
 				for (const path of sourceMedia) targetMedia.add(path);
 				writeMetaList(targetMediaMetaKey, targetMedia);
 			}
 			writeMetaList(heldMediaMetaKey, []);
+
+			const targetReplyTargetsMetaKey = `held-reply-targets:${nextOpRef}`;
+			const sourceReplyTargets = new Set<string>(readMetaList(heldReplyTargetsMetaKey));
+			for (const target of heldReplyTargets) sourceReplyTargets.add(target);
+			for (const match of rejectedLocal.matchAll(/\[REPLY:([^\]\s]+)\]/g)) {
+				if (match[1]) sourceReplyTargets.add(match[1]);
+			}
+			if (sourceReplyTargets.size > 0) {
+				const targetReplyTargets = new Set<string>(readMetaList(targetReplyTargetsMetaKey));
+				for (const target of sourceReplyTargets) targetReplyTargets.add(target);
+				writeMetaList(targetReplyTargetsMetaKey, targetReplyTargets);
+			}
+			writeMetaList(heldReplyTargetsMetaKey, []);
+
+			const targetReactionsMetaKey = `held-reactions:${nextOpRef}`;
+			const sourceReactions = new Set<string>(readMetaList(heldReactionsMetaKey));
+			for (const token of heldReactions) sourceReactions.add(token);
+			if (rejectedLocal && parseReactionReply(rejectedLocal)) {
+				for (const token of leadingReactionTokens(rejectedLocal).tokens) sourceReactions.add(token);
+			}
+			if (sourceReactions.size > 0) {
+				const targetReactions = new Set<string>(readMetaList(targetReactionsMetaKey));
+				for (const token of sourceReactions) targetReactions.add(token);
+				writeMetaList(targetReactionsMetaKey, targetReactions);
+			}
+			writeMetaList(heldReactionsMetaKey, []);
 
 			const targetLocalMetaKey = `held-local:${nextOpRef}`;
 			const sourceLocal = readHeldLocal(heldLocalMetaKey);
@@ -6410,6 +6550,8 @@ async function createInboundTurnLifecycle(
 				heldNativeMedia.clear();
 				heldLocal.clear();
 				heldHandoffs.length = 0;
+				heldReplyTargets.clear();
+				heldReactions.clear();
 			};
 		},
 		onReleased: endProgress,

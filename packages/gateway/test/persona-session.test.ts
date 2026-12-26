@@ -4746,6 +4746,54 @@ test("a late watch reads the transcript before posting the final lost notice", a
 	expect(holds).toEqual([`${TERMINAL_TEXT_PENDING}:m-1`]);
 });
 
+test("a late violating answer is delivered with a localized note instead of only a notice", async () => {
+	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	const clocks: { offsetMs: number } = { offsetMs: 0 };
+	const logs: string[] = [];
+	const terminal: string[] = [];
+	const holds: string[] = [];
+	await harness(
+		port,
+		{
+			terminal: (text) => {
+				terminal.push(text);
+				return true;
+			},
+		},
+		(line) => logs.push(line),
+		{
+			now: () => Date.now() + clocks.offsetMs,
+			onBindHold: ({ reason, trigger }) => {
+				holds.push(`${reason}:${trigger.message_id}`);
+			},
+		},
+	);
+	enqueue("m-1", "한국어 질문입니다");
+	await manager!.notifyInbound(KEY);
+	await eventually(() => port.sends.length === 1, "turn did not start");
+	const first = port.sends[0]!;
+	port.pending.add(first.opRef);
+	port.seedOperation(first.opRef, first.sessionId, "terminal_ok", "");
+	port.setActivity(first.sessionId, "idle");
+	await manager!.tick(KEY);
+	await eventually(() => database!.core.metaGet(`terminal_text_miss:${first.opRef}`) !== undefined, "no first miss");
+	clocks.offsetMs = 2 * MINUTE;
+	await manager!.tick(KEY);
+	await eventually(() => database!.inbox.turnRow(first.opRef)?.turn_state === "done", "turn did not settle");
+	const late = "修正内容と判定結果の独立確認も始めました。";
+	port.pending.delete(first.opRef);
+	port.seedOperation(first.opRef, first.sessionId, "terminal_ok", late);
+	clocks.offsetMs += 2 * MINUTE;
+	await manager!.recover();
+	expect(terminal).toHaveLength(1);
+	expect(terminal[0]).toContain(late);
+	expect(terminal[0]).toContain(KO_CATALOG["reply.language_rewrite_failed"]);
+	expect(
+		logs.some((line) => line.startsWith("language_guard_fallback") && line.includes("reason=trigger_not_pending")),
+	).toBe(true);
+	expect(holds).toEqual([`${TERMINAL_TEXT_PENDING}:m-1`]);
+});
+
 test("a late watch does not deliver a newer turn's transcript answer as the settled turn's", async () => {
 	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
 	const { clock, logs, terminal, holds, first } = await settledPendingTurn(port);
@@ -9772,7 +9820,7 @@ test("language guard holds a Japanese lane-report reply and requests one Korean 
 	expect(database!.core.metaGet(languageRewriteDirectiveMetaKey(KEY, "lane-report"))).toBeUndefined();
 });
 
-test("language guard withholds a still-Japanese rewrite with a visible Korean notice", async () => {
+test("language guard delivers the held answer with a Korean note when the rewrite still violates", async () => {
 	const port = new ScriptedSessionPort();
 	const delivered: string[] = [];
 	await harness(port, {
@@ -9784,18 +9832,20 @@ test("language guard withholds a still-Japanese rewrite with a visible Korean no
 	enqueue("ko-fallback", "한국어로 답해 주세요.");
 	await manager!.notifyInbound(KEY);
 	await eventually(() => port.sends.length === 1, "first turn did not start");
-	port.complete(port.sends[0]!.opRef, "修正内容と判定結果の独立確認も始めました。");
+	const held = "修正内容と判定結果の独立確認も始めました。";
+	port.complete(port.sends[0]!.opRef, held);
 	await manager!.tick(KEY);
 	await eventually(() => port.sends.length === 2, "rewrite was not requested");
 	port.complete(port.sends[1]!.opRef, "確認はまだ終わっていません。");
 	await manager!.tick(KEY);
-	await eventually(() => delivered.length === 1, "fallback notice was not delivered");
+	await eventually(() => delivered.length === 1, "fallback answer was not delivered");
 	expect(port.sends).toHaveLength(2);
-	expect(delivered[0]).toBe(KO_CATALOG["reply.withheld.language"]);
-	expect(delivered[0]).not.toContain("確認");
+	expect(delivered[0]).toContain(held);
+	expect(delivered[0]).toContain(KO_CATALOG["reply.language_rewrite_failed"]);
+	expect(delivered[0]).not.toContain("確認はまだ終わっていません。");
 });
 
-test("language guard does not rewrite a turn that already used tools", async () => {
+test("language guard rewrites a reply from a turn that already used tools", async () => {
 	const port = new ScriptedSessionPort();
 	const delivered: string[] = [];
 	await harness(port, {
@@ -9813,9 +9863,12 @@ test("language guard does not rewrite a turn that already used tools", async () 
 	await Bun.sleep(10);
 	port.complete(send.opRef, "修正内容と判定結果の独立確認も始めました。");
 	await manager!.tick(KEY);
-	await eventually(() => delivered.length === 1, "fallback notice was not delivered");
-	expect(port.sends).toHaveLength(1);
-	expect(delivered[0]).toBe(KO_CATALOG["reply.withheld.language"]);
+	await eventually(() => port.sends.length === 2, "rewrite was not requested");
+	port.complete(port.sends[1]!.opRef, "수정 내용과 판정 결과를 확인했습니다.");
+	await manager!.tick(KEY);
+	await eventually(() => delivered.length === 1, "rewritten answer was not delivered");
+	expect(port.sends).toHaveLength(2);
+	expect(delivered[0]).toBe("수정 내용과 판정 결과를 확인했습니다.");
 });
 
 test("language guard withholds instead of requeuing after relay loss hides tool evidence", async () => {
@@ -9854,7 +9907,7 @@ test("language guard withholds instead of requeuing after relay loss hides tool 
 	expect(logs.some((line) => line.includes("language_guard_violation") && line.includes("action=withhold"))).toBe(true);
 });
 
-test("withheld notice follows the latest human message language instead of the older trigger", async () => {
+test("language guard fallback follows the latest human message language instead of the older trigger", async () => {
 	const port = new ScriptedSessionPort();
 	const delivered: string[] = [];
 	await harness(port, {
@@ -9869,12 +9922,14 @@ test("withheld notice follows the latest human message language instead of the o
 	enqueue("ko-steer", "한국어로 답해 주세요.");
 	await manager!.notifyInbound(KEY);
 	await eventually(() => port.steers.length === 1, "Korean steer was not delivered");
-	port.complete(port.sends[0]!.opRef, "修正内容と判定結果の独立確認も始めました。");
+	const held = "修正内容と判定結果の独立確認も始めました。";
+	port.complete(port.sends[0]!.opRef, held);
 	await manager!.tick(KEY);
 	await eventually(() => port.sends.length === 2, "rewrite was not requested");
 	port.complete(port.sends[1]!.opRef, "確認はまだ終わっていません。");
 	await manager!.tick(KEY);
-	await eventually(() => delivered.length === 1, "fallback notice was not delivered");
+	await eventually(() => delivered.length === 1, "fallback answer was not delivered");
 	expect(port.sends).toHaveLength(2);
-	expect(delivered[0]).toBe(KO_CATALOG["reply.withheld.language"]);
+	expect(delivered[0]).toContain(held);
+	expect(delivered[0]).toContain(KO_CATALOG["reply.language_rewrite_failed"]);
 });

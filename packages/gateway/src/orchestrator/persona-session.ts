@@ -32,6 +32,7 @@ import {
 	conversationLanguageInstruction,
 	languageGuardRetryMetaKey,
 	languageRewriteDirectiveMetaKey,
+	languageRewriteHeldMetaKey,
 	languageRewritePrompt,
 	MAX_LANGUAGE_REWRITE_ATTEMPTS,
 } from "../server/language-guard";
@@ -1203,6 +1204,7 @@ export function completeInboundTurn(
 		clearSubmissionRetryMeta(store, trigger.origin_key, trigger.message_id);
 		store.core.metaDelete(languageGuardRetryMetaKey(trigger.origin_key, trigger.message_id));
 		store.core.metaDelete(languageRewriteDirectiveMetaKey(trigger.origin_key, trigger.message_id));
+		store.core.metaDelete(languageRewriteHeldMetaKey(trigger.origin_key, trigger.message_id));
 	}
 	if (changed === 1) store.core.metaDelete(terminalTextMissKey(opRef));
 	if (changed === 1) store.core.metaDelete(toolBoundaryEndKey(opRef));
@@ -1492,6 +1494,11 @@ export interface PersonaTerminalInput extends PersonaTurnIdentity {
 	 * another turn's delivery): record it and settle presentation, never post it again.
 	 */
 	readonly alreadyPosted?: boolean;
+	/**
+	 * The language guard could not rewrite the reply and deliberately delivers the
+	 * held answer with a localized note; the delivery pass must not replace it.
+	 */
+	readonly languageFallback?: boolean;
 }
 
 export interface PersonaFailureInput extends PersonaTurnIdentity {
@@ -1505,6 +1512,8 @@ export interface PersonaFailureInput extends PersonaTurnIdentity {
 	 * turn that produced it.
 	 */
 	readonly recoveredText?: string;
+	/** The recovered answer is a language-guard fallback that must be delivered verbatim with its note. */
+	readonly languageFallback?: boolean;
 }
 
 export interface PersonaTurnSettledInput extends PersonaTurnIdentity {
@@ -4163,15 +4172,16 @@ class OriginActor {
 				trigger,
 				sentContextIds: database.inbox.sentContextIds(opRef),
 			});
-			const lateText = this.#guardTerminalTextWithoutRewrite(found.text, `opRef=${opRef} reason=late_terminal_text`);
+			const late = this.#guardTerminalTextWithoutRewrite(found.text, `opRef=${opRef} reason=late_terminal_text`);
 			this.#expirePendingTerminalNotice(trigger.message_id);
 			const delivered = await lifecycle.onTerminal?.({
 				originKey: this.originKey,
 				epoch: turn.epoch,
 				sessionId,
 				turn,
-				text: lateText,
+				text: late.text,
 				status: found.report,
+				...(late.languageFallback ? { languageFallback: true } : {}),
 			});
 			if (delivered === false) {
 				const probes = current.probes + 1;
@@ -7939,29 +7949,66 @@ class OriginActor {
 		);
 	}
 
-	/** Replaces a violating late/recovered local reply with a visible notice, preserving routed payloads. */
-	#guardTerminalTextWithoutRewrite(text: string, context: string): string {
-		const localText = extractRoutingSegments(text).local;
-		const violation = checkKanaGuard(localText, this.#manager.conversationLocale(this.originKey));
-		if (!violation) return text;
+	/** Durable held reply from the first attempt, if the guard already held it for a rewrite. */
+	#heldLanguageReply(triggerMessageId: string): string | undefined {
+		const raw = this.#manager.database.core.metaGet(languageRewriteHeldMetaKey(this.originKey, triggerMessageId));
+		if (raw === undefined) return undefined;
+		try {
+			const parsed = JSON.parse(raw) as { text?: unknown };
+			return typeof parsed?.text === "string" ? parsed.text : undefined;
+		} catch {
+			return undefined;
+		}
+	}
+
+	/** Delivers the held answer plus a short localized note rather than dropping it. */
+	#languageGuardFallbackText(heldText: string): string {
+		const localText = extractRoutingSegments(heldText).local;
+		const note = this.#manager.renderConversationNotice("reply.language_rewrite_failed", undefined, this.originKey);
+		return replaceLocalReplyText(heldText, `${localText}\n\n${note}`);
+	}
+
+	/** A rewrite turn that ended in failure still delivers the original held answer with its note. */
+	#heldLanguageReplyForRewriteFailure(bound: BoundTurn): string | undefined {
+		const raw = this.#manager.database.core.metaGet(
+			languageGuardRetryMetaKey(this.originKey, bound.turn.triggerMessageId),
+		);
+		const attempts = Number.parseInt(raw ?? "0", 10);
+		if (!Number.isFinite(attempts) || attempts <= 0) return undefined;
+		const held = this.#heldLanguageReply(bound.turn.triggerMessageId);
+		if (held === undefined) return undefined;
 		this.#manager.log(
-			`language_guard_withheld origin=${this.originKey} ${context} kana=${violation.kanaCount}/${violation.letterCount} ratio=${violation.kanaRatio.toFixed(3)} reason=rewrite_unavailable`,
+			`language_guard_fallback origin=${this.originKey} opRef=${bound.turn.opRef} action=fallback reason=rewrite_failed`,
 			"warn",
 		);
-		const notice = this.#manager.renderConversationNotice("reply.withheld.language", undefined, this.originKey);
-		return replaceLocalReplyText(text, notice);
+		return this.#languageGuardFallbackText(held);
+	}
+
+	/** Replaces a violating late reply with the held answer plus a localized note, preserving routed payloads. */
+	#guardTerminalTextWithoutRewrite(
+		text: string,
+		context: string,
+	): { readonly text: string; readonly languageFallback: boolean } {
+		const localText = extractRoutingSegments(text).local;
+		const violation = checkKanaGuard(localText, this.#manager.conversationLocale(this.originKey));
+		if (!violation) return { text, languageFallback: false };
+		this.#manager.log(
+			`language_guard_fallback origin=${this.originKey} ${context} kana=${violation.kanaCount}/${violation.letterCount} ratio=${violation.kanaRatio.toFixed(3)} action=fallback reason=trigger_not_pending`,
+			"warn",
+		);
+		return { text: this.#languageGuardFallbackText(text), languageFallback: true };
 	}
 
 	/**
-	 * Pre-send language guard for a turn's final answer: hold a Japanese reply in a
-	 * Korean conversation and requeue the same trigger once with a Korean rewrite
-	 * directive; only after that rewrite still violates, withhold it with a visible
-	 * localized notice rather than dropping the answer silently.
+	 * Pre-send language guard for a turn's final answer: hold a violating reply and
+	 * requeue the same trigger once as a rewrite-only turn that receives the held
+	 * text (never the original trigger); if the rewrite fails or still violates,
+	 * deliver the held answer with a short localized note.
 	 */
 	async #guardTerminalLanguage(
 		bound: BoundTurn,
 		text: string,
-	): Promise<{ readonly requeued: boolean; readonly text: string }> {
+	): Promise<{ readonly requeued: boolean; readonly text: string; readonly languageFallback?: boolean }> {
 		const locale = this.#manager.conversationLocale(this.originKey);
 		const localText = extractRoutingSegments(text).local;
 		const violation = checkKanaGuard(localText, locale);
@@ -7970,21 +8017,23 @@ class OriginActor {
 		const retryKey = languageGuardRetryMetaKey(this.originKey, bound.turn.triggerMessageId);
 		const attemptsRaw = Number.parseInt(this.#manager.database.core.metaGet(retryKey) ?? "0", 10);
 		const attempts = Number.isFinite(attemptsRaw) && attemptsRaw > 0 ? attemptsRaw : 0;
-		const canRewrite =
-			!bound.retired &&
-			this.#current === bound &&
-			!bound.hadToolActivity &&
-			!bound.permissionRequestObserved &&
-			!bound.openTool &&
-			!bound.tailEvidenceUnavailable &&
-			attempts < MAX_LANGUAGE_REWRITE_ATTEMPTS &&
-			trigger?.state === "pending";
+		const blockers: string[] = [];
+		if (bound.retired) blockers.push("retired");
+		if (this.#current !== bound) blockers.push("not_current");
+		if (bound.permissionRequestObserved) blockers.push("permission_request_observed");
+		if (bound.openTool) blockers.push("open_tool");
+		if (bound.tailEvidenceUnavailable) blockers.push("tail_evidence_unavailable");
+		if (attempts >= MAX_LANGUAGE_REWRITE_ATTEMPTS) blockers.push("rewrite_attempts_exhausted");
+		if (trigger?.state !== "pending") blockers.push("trigger_not_pending");
+		const canRewrite = blockers.length === 0;
+		const fallback = attempts > 0;
 		this.#manager.log(
-			`language_guard_violation origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} kana=${violation.kanaCount}/${violation.letterCount} ratio=${violation.kanaRatio.toFixed(3)} action=${canRewrite ? "rewrite" : "withhold"}`,
+			`language_guard_violation origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} kana=${violation.kanaCount}/${violation.letterCount} ratio=${violation.kanaRatio.toFixed(3)} action=${canRewrite ? "rewrite" : fallback ? "fallback" : "withhold"} reason=${canRewrite ? "none" : blockers.join("+")}`,
 			"warn",
 		);
 		if (canRewrite) {
 			const directiveKey = languageRewriteDirectiveMetaKey(this.originKey, bound.turn.triggerMessageId);
+			const heldKey = languageRewriteHeldMetaKey(this.originKey, bound.turn.triggerMessageId);
 			this.#holdSweeps.delete(bound.turn.opRef);
 			bound.tail?.setTurnRunning(false);
 			this.#flushStaleOutput(bound, "language_guard");
@@ -8001,7 +8050,8 @@ class OriginActor {
 			try {
 				this.#manager.database.transaction((tx) => {
 					this.#manager.database.core.metaSet(retryKey, String(attempts + 1));
-					this.#manager.database.core.metaSet(directiveKey, languageRewritePrompt(locale));
+					this.#manager.database.core.metaSet(directiveKey, languageRewritePrompt(locale, localText));
+					this.#manager.database.core.metaSet(heldKey, JSON.stringify({ text, locale }));
 					const attempt = retryInboundTurn(this.#manager.database, tx, bound.turn.opRef, { provenance: "other" });
 					const nextOpRef = personaTurnOpRef(
 						this.#manager.instanceId,
@@ -8032,6 +8082,14 @@ class OriginActor {
 				this.#scheduleDispatchRetry(0);
 				return { requeued: true, text };
 			}
+			// The rewrite requeue failed: keep the held answer with a note instead of
+			// dropping it behind a notice.
+			const held = this.#heldLanguageReply(bound.turn.triggerMessageId) ?? text;
+			return { requeued: false, text: this.#languageGuardFallbackText(held), languageFallback: true };
+		}
+		if (fallback) {
+			const held = this.#heldLanguageReply(bound.turn.triggerMessageId) ?? text;
+			return { requeued: false, text: this.#languageGuardFallbackText(held), languageFallback: true };
 		}
 		const notice = this.#manager.renderConversationNotice("reply.withheld.language", undefined, this.originKey);
 		return {
@@ -8365,17 +8423,24 @@ class OriginActor {
 						}
 					}
 				}
+				let languageFallback = false;
 				if (text !== undefined && !localizedSystemNotice) {
 					const guarded = await this.#guardTerminalLanguage(bound, text);
 					if (guarded.requeued) return;
 					text = guarded.text;
+					languageFallback = guarded.languageFallback === true;
 				}
 				if (text !== undefined && bound.lifecycle.onTerminal) {
 					// A recovered callback may still be awaiting files or handoffs. Never
 					// let the sweep use an earlier attempt's seal during that interval.
 					this.#manager.database.core.metaDelete(terminalPlanKey(bound.turn.opRef));
 					this.#expirePendingTerminalNotice(bound.turn.triggerMessageId);
-					await bound.lifecycle.onTerminal({ ...bound, text, status: report });
+					await bound.lifecycle.onTerminal({
+						...bound,
+						text,
+						status: report,
+						...(languageFallback ? { languageFallback: true } : {}),
+					});
 					sealTerminalPlan(this.#manager.database, bound.turn.opRef);
 				}
 			} else if (!bound.retired || bound.answerWanted) {
@@ -8436,10 +8501,19 @@ class OriginActor {
 					(bound.stallHostTerminated ? stalledAnswer(this.#manager.database, owner) : undefined) ??
 					(await this.#recoverFailedTurnAnswer(bound));
 				if (!this.#stillTracked(bound)) return;
+				let languageFallback = false;
+				if (recoveredText === undefined) {
+					const held = this.#heldLanguageReplyForRewriteFailure(bound);
+					if (held !== undefined) {
+						recoveredText = held;
+						languageFallback = true;
+					}
+				}
 				if (recoveredText !== undefined) {
 					const guarded = await this.#guardTerminalLanguage(bound, recoveredText);
 					if (guarded.requeued) return;
 					recoveredText = guarded.text;
+					languageFallback = languageFallback || guarded.languageFallback === true;
 				}
 				if (bound.lifecycle.onFailure) {
 					// A recovered answer is delivered through the terminal slot like
@@ -8451,6 +8525,7 @@ class OriginActor {
 						error: terminalError(report, openTool, failedTurnEvidence),
 						status: report,
 						...(recoveredText ? { recoveredText } : {}),
+						...(languageFallback ? { languageFallback: true } : {}),
 					});
 					sealTerminalPlan(this.#manager.database, bound.turn.opRef);
 				}

@@ -14,7 +14,7 @@ import { maybeCreateThreadOnMention, settleDiscordDelivery, UnnamedThreads } fro
 import { discordMessageOrigin } from "../../adapter-discord/src/origin";
 import type { GatewayConfig } from "../src/config";
 import { handoffMessageId } from "../src/server/handoff";
-import { EN_CATALOG } from "../src/server/localization";
+import { EN_CATALOG, KO_CATALOG } from "../src/server/localization";
 import { type GatewayServer, startUnixServer, sweepIdleSessions } from "../src/server/server";
 import { Store } from "../src/store";
 import { resolveLaneReportOrigin, workAttemptDeliveryId } from "../src/store/groups/work";
@@ -114,6 +114,7 @@ async function fixture(
 		readonly allowNested?: boolean;
 		readonly channels?: GatewayConfig["channels"];
 		readonly handoffTargets?: GatewayConfig["handoffTargets"];
+		readonly personaNow?: () => number;
 	} = {},
 ) {
 	const home = await mkdtemp(join(tmpdir(), "lane-parent-report-"));
@@ -144,7 +145,13 @@ async function fixture(
 		},
 	});
 	attachTestBrokerOwnership(database, port, join(home, "agent"));
-	const server = await startUnixServer({ config, database, sessionPort: port, onStop: () => database.close() });
+	const server = await startUnixServer({
+		config,
+		database,
+		sessionPort: port,
+		...(options.personaNow ? { personaNow: options.personaNow } : {}),
+		onStop: () => database.close(),
+	});
 	const client = await connect(config.socketPath);
 	const current = { home, server, database, port, client, config };
 	fixtures.push(current);
@@ -1377,8 +1384,9 @@ test("withholding a local reply keeps its valid handoff", async () => {
 		"target language seed turn",
 	);
 	const persona = await startPersonaTurn(f, origin, "ko-withhold-human", "한국어로 작업해 주세요.");
+	// An open tool protects the turn from requeueing: the guard must withhold the
+	// local reply while still preserving its valid routed handoff.
 	f.port.emitTool(persona.sessionId, { toolName: "bash" });
-	f.port.emitToolEnd(persona.sessionId, "bash");
 	await Bun.sleep(10);
 	f.port.complete(
 		persona.opRef,
@@ -3051,4 +3059,353 @@ test("#924 processed silent Slack lane report keeps channel session origin align
 	);
 	expect(rotated).toContain(key);
 	expect(resets).toContainEqual({ key, originRefJson: JSON.stringify(origin) });
+});
+
+test("a tool-using reply is rewritten from the held text without replaying the trigger", async () => {
+	const origin: OriginRef = { platform: "discord", kind: "channel", conversationId: "ko-tool-rewrite-source" };
+	const f = await fixture({
+		ownerTarget: origin,
+		channels: { "ko-tool-rewrite-source": { engagement: "open" as const, audience: "all" as const } },
+	});
+	const trigger = "한국어로 작업하고 결과를 알려 주세요.";
+	const persona = await startPersonaTurn(f, origin, "ko-tool-rewrite-human", trigger);
+	f.port.emitTool(persona.sessionId, { toolName: "bash" });
+	f.port.emitToolEnd(persona.sessionId, "bash");
+	await Bun.sleep(10);
+	const heldReply = "修正内容と判定結果の独立確認も始めました。";
+	f.port.complete(persona.opRef, heldReply);
+	const rewrite = (
+		await eventually(
+			() => f.port.sends,
+			(sends) => sends.some((send) => send.text.includes("Rewrite that reply now in Korean only")),
+			"rewrite request for tool-using turn",
+		)
+	).find((send) => send.text.includes("Rewrite that reply now in Korean only"))!;
+	expect(rewrite.text).toContain(heldReply);
+	expect(rewrite.text).not.toContain(trigger);
+	expect(rewrite.text).toContain("Conversation language: Korean (ko)");
+	f.port.complete(rewrite.opRef, "수정 내용과 판정 결과를 확인했습니다.");
+	await eventually(
+		() => chatMessages(f),
+		(messages) => messages.some((message) => message.payload.text === "수정 내용과 판정 결과를 확인했습니다."),
+		"rewritten Korean reply after tool use",
+	);
+	expect(chatMessages(f).map((message) => message.payload.text)).toEqual(["수정 내용과 판정 결과를 확인했습니다."]);
+});
+
+test("a rewrite that still violates the language guard delivers the held answer with a localized note", async () => {
+	const origin: OriginRef = { platform: "discord", kind: "channel", conversationId: "ko-rewrite-fallback-source" };
+	const f = await fixture({
+		ownerTarget: origin,
+		channels: { "ko-rewrite-fallback-source": { engagement: "open" as const, audience: "all" as const } },
+	});
+	const held = "修正内容と判定結果の独立確認も始めました。";
+	const persona = await startPersonaTurn(f, origin, "ko-rewrite-fallback-human", "한국어로 보고해 주세요.");
+	f.port.complete(persona.opRef, held);
+	const rewrite = (
+		await eventually(
+			() => f.port.sends,
+			(sends) => sends.some((send) => send.text.includes("Rewrite that reply now in Korean only")),
+			"rewrite request",
+		)
+	).find((send) => send.text.includes("Rewrite that reply now in Korean only"))!;
+	f.port.complete(rewrite.opRef, "確認はまだ終わっていません。");
+	const messages = await eventually(
+		() => chatMessages(f).filter((message) => message.payload.origin.conversationId === "ko-rewrite-fallback-source"),
+		(items) => items.some((message) => typeof message.payload.text === "string"),
+		"held answer with localized fallback note",
+	);
+	const text = messages.find((message) => typeof message.payload.text === "string")!.payload.text as string;
+	expect(text).toContain(held);
+	expect(text).toContain(KO_CATALOG["reply.language_rewrite_failed"]);
+	expect(text).not.toContain("確認はまだ終わっていません。");
+	expect(messages.filter((message) => message.payload.text === held)).toHaveLength(0);
+	expect(f.port.sends.filter((send) => send.text.includes("Rewrite that reply now in Korean only"))).toHaveLength(1);
+});
+
+test("a failed rewrite turn delivers the held answer with a localized note", async () => {
+	const origin: OriginRef = { platform: "discord", kind: "channel", conversationId: "ko-rewrite-error-source" };
+	const f = await fixture({
+		ownerTarget: origin,
+		channels: { "ko-rewrite-error-source": { engagement: "open" as const, audience: "all" as const } },
+	});
+	const held = "修正内容と判定結果の独立確認も始めました。";
+	const persona = await startPersonaTurn(f, origin, "ko-rewrite-error-human", "한국어로 보고해 주세요.");
+	f.port.complete(persona.opRef, held);
+	const rewrite = (
+		await eventually(
+			() => f.port.sends,
+			(sends) => sends.some((send) => send.text.includes("Rewrite that reply now in Korean only")),
+			"rewrite request",
+		)
+	).find((send) => send.text.includes("Rewrite that reply now in Korean only"))!;
+	f.port.fail(rewrite.opRef, "scripted rewrite failure", { code: "invalid_input" });
+	const messages = await eventually(
+		() => chatMessages(f).filter((message) => message.payload.origin.conversationId === "ko-rewrite-error-source"),
+		(items) => items.some((message) => typeof message.payload.text === "string"),
+		"held answer after failed rewrite",
+	);
+	const text = messages.find((message) => typeof message.payload.text === "string")!.payload.text as string;
+	expect(text).toContain(held);
+	expect(text).toContain(KO_CATALOG["reply.language_rewrite_failed"]);
+});
+
+test("a language-guard rewrite preserves held files, POST, HANDOFF, reply target and reaction exactly once", async () => {
+	const origin: OriginRef = { platform: "slack", kind: "channel", conversationId: "C_CARRY_SOURCE" };
+	const postTarget: OriginRef = { platform: "slack", kind: "channel", conversationId: "C_CARRY_POST" };
+	const handoffTarget: OriginRef = { platform: "slack", kind: "channel", conversationId: "C_CARRY_HANDOFF" };
+	const f = await fixture({
+		ownerTarget: origin,
+		channels: {
+			"slack:C_CARRY_SOURCE": { engagement: "open" as const, audience: "all" as const },
+			"slack:C_CARRY_POST": { engagement: "open" as const, audience: "all" as const },
+			"slack:C_CARRY_HANDOFF": { engagement: "open" as const, audience: "all" as const },
+		},
+	});
+	await mkdir(join(f.home, "workspace"), { recursive: true });
+	const attachment = join(f.home, "workspace", "carry-report.txt");
+	await writeFile(attachment, "report");
+	for (const [targetOrigin, messageId] of [
+		[postTarget, "1700000000.000200"],
+		[handoffTarget, "1700000000.000300"],
+	] as const) {
+		const seed = await startPersonaTurn(f, targetOrigin, messageId, "한국어로 부탁해요.");
+		f.port.complete(seed.opRef, "[SILENT]");
+		await eventually(
+			() => f.database.inbox.turnRow(seed.opRef)?.turn_state,
+			(state) => state === "done",
+			"target language seed turn",
+		);
+	}
+	const persona = await startPersonaTurn(f, origin, "1700000000.000100", "한국어로 보고해 주세요.");
+	f.port.emitTool(persona.sessionId, { toolName: "bash" });
+	f.port.emitToolEnd(persona.sessionId, "bash");
+	await Bun.sleep(10);
+	const held = [
+		"[REACT:👍]",
+		"[REPLY:1700000000.000001]",
+		"修正内容と判定結果の独立確認も始めました。",
+		"",
+		`MEDIA:${attachment}`,
+		"",
+		`[POST:${originKey(postTarget)}] 중간에만 쓴 보고 [POSTDONE]`,
+		"",
+		`[HANDOFF:${originKey(handoffTarget)}] 한국어로 넘길 작업입니다. [HANDOFFDONE]`,
+	].join("\n");
+	f.port.complete(persona.opRef, held);
+	const rewrite = (
+		await eventually(
+			() => f.port.sends,
+			(sends) => sends.some((send) => send.text.includes("Rewrite that reply now in Korean only")),
+			"rewrite request",
+		)
+	).find((send) => send.text.includes("Rewrite that reply now in Korean only"))!;
+	expect(rewrite.text).toContain("修正内容と判定結果の独立確認も始めました。");
+	expect(rewrite.text).not.toContain("한국어로 보고해 주세요.");
+	f.port.complete(rewrite.opRef, "수정 내용과 판정 결과를 확인했습니다.");
+	const sourceMessages = await eventually(
+		() => chatMessages(f).filter((message) => message.payload.origin.conversationId === "C_CARRY_SOURCE"),
+		(messages) =>
+			messages.some((message) => message.payload.text === "수정 내용과 판정 결과를 확인했습니다.") &&
+			messages.some((message) => message.payload.file !== undefined) &&
+			messages.some((message) => message.payload.reaction !== undefined),
+		"carried source deliveries",
+	);
+	const finalText = sourceMessages.filter(
+		(message) => message.payload.text === "수정 내용과 판정 결과를 확인했습니다.",
+	);
+	expect(finalText).toHaveLength(1);
+	expect(finalText[0]!.payload.replyToMessageId).toBe("1700000000.000001");
+	expect(sourceMessages.filter((message) => message.payload.file !== undefined)).toHaveLength(1);
+	expect(
+		sourceMessages.filter(
+			(message) => message.payload.reaction !== undefined && message.payload.reaction.emoji === "👍",
+		),
+	).toHaveLength(1);
+	const postMessages = await eventually(
+		() => chatMessages(f).filter((message) => message.payload.origin.conversationId === "C_CARRY_POST"),
+		(messages) => messages.some((message) => message.payload.text === "중간에만 쓴 보고"),
+		"carried POST delivery",
+	);
+	expect(postMessages.filter((message) => message.payload.text === "중간에만 쓴 보고")).toHaveLength(1);
+	const handoffSend = (
+		await eventually(
+			() => f.port.sends,
+			(sends) =>
+				sends.some(
+					(send) =>
+						send.text.includes("[Handoff note from the source session]") &&
+						send.text.includes("한국어로 넘길 작업입니다."),
+				),
+			"carried HANDOFF send",
+		)
+	).find((send) => send.text.includes("[Handoff note from the source session]"))!;
+	expect(
+		f.port.sends.filter(
+			(send) =>
+				send.text.includes("[Handoff note from the source session]") && send.text.includes("한국어로 넘길 작업입니다."),
+		),
+	).toHaveLength(1);
+	f.port.complete(handoffSend.opRef, "[SILENT]");
+	await eventually(
+		() => f.database.inbox.turnRow(handoffSend.opRef)?.turn_state,
+		(state) => state === "done",
+		"handoff target turn",
+	);
+});
+
+test("held language-guard payloads survive a gateway restart before the rewrite finishes", async () => {
+	const origin: OriginRef = { platform: "slack", kind: "channel", conversationId: "C_RESTART_SOURCE" };
+	const postTarget: OriginRef = { platform: "slack", kind: "channel", conversationId: "C_RESTART_POST" };
+	const handoffTarget: OriginRef = { platform: "slack", kind: "channel", conversationId: "C_RESTART_HANDOFF" };
+	let fastForward = false;
+	let fastForwardOffset = 0;
+	const f = await fixture({
+		ownerTarget: origin,
+		channels: {
+			"slack:C_RESTART_SOURCE": { engagement: "open" as const, audience: "all" as const },
+			"slack:C_RESTART_POST": { engagement: "open" as const, audience: "all" as const },
+			"slack:C_RESTART_HANDOFF": { engagement: "open" as const, audience: "all" as const },
+		},
+		personaNow: () => {
+			if (fastForward) fastForwardOffset += 5_000;
+			return Date.now() + fastForwardOffset;
+		},
+	});
+	await mkdir(join(f.home, "workspace"), { recursive: true });
+	const attachment = join(f.home, "workspace", "restart-report.txt");
+	await writeFile(attachment, "report");
+	for (const [targetOrigin, messageId] of [
+		[postTarget, "1700000000.000500"],
+		[handoffTarget, "1700000000.000600"],
+	] as const) {
+		const seed = await startPersonaTurn(f, targetOrigin, messageId, "한국어로 부탁해요.");
+		f.port.complete(seed.opRef, "[SILENT]");
+		await eventually(
+			() => f.database.inbox.turnRow(seed.opRef)?.turn_state,
+			(state) => state === "done",
+			"target language seed turn",
+		);
+	}
+	const persona = await startPersonaTurn(f, origin, "1700000000.000400", "한국어로 보고해 주세요.");
+	f.port.emitTool(persona.sessionId, { toolName: "bash" });
+	f.port.emitToolEnd(persona.sessionId, "bash");
+	await Bun.sleep(10);
+	f.port.complete(
+		persona.opRef,
+		[
+			"[REACT:👍]",
+			"[REPLY:1700000000.000401]",
+			"修正内容と判定結果の独立確認も始めました。",
+			"",
+			`MEDIA:${attachment}`,
+			"",
+			`[POST:${originKey(postTarget)}] 중간에만 쓴 보고 [POSTDONE]`,
+			"",
+			`[HANDOFF:${originKey(handoffTarget)}] 한국어로 넘길 작업입니다. [HANDOFFDONE]`,
+		].join("\n"),
+	);
+	const rewrite = (
+		await eventually(
+			() => f.port.sends,
+			(sends) => sends.some((send) => send.text.includes("Rewrite that reply now in Korean only")),
+			"rewrite request",
+		)
+	).find((send) => send.text.includes("Rewrite that reply now in Korean only"))!;
+
+	fastForward = true;
+	f.client.close();
+	await f.server.stop();
+	const reopened = await Store.open(join(f.home, "gateway.db"));
+	const sourceSession = reopened.bindings.getSessionRecord(originKey(origin));
+	if (!sourceSession) throw new Error("source session binding missing after restart");
+	const restartedPort = new ScriptedSessionPort({
+		onBind: (input) => {
+			const known = reopened.bindings.getSessionRecord(input.originKey);
+			return known?.epoch === input.epoch && known.sessionId ? known.sessionId : crypto.randomUUID();
+		},
+	});
+	for (const target of [origin, postTarget, handoffTarget]) {
+		const known = reopened.bindings.getSessionRecord(originKey(target));
+		if (known) restartedPort.setSessionState(known.sessionId, { live: true, repo: join(f.home, "workspace") });
+	}
+	restartedPort.seedOperation(
+		rewrite.opRef,
+		sourceSession.sessionId,
+		"terminal_ok",
+		"수정 내용과 판정 결과를 확인했습니다.",
+	);
+	attachTestBrokerOwnership(reopened, restartedPort, join(f.home, "agent"));
+	const restartedServer = await startUnixServer({
+		config: f.config,
+		database: reopened,
+		sessionPort: restartedPort,
+		onStop: () => reopened.close(),
+	});
+	const restartedClient = await connect(f.config.socketPath);
+	await Bun.sleep(10);
+	const oldIndex = fixtures.indexOf(f);
+	if (oldIndex >= 0) fixtures.splice(oldIndex, 1);
+	const restartedFixture = {
+		home: f.home,
+		server: restartedServer,
+		database: reopened,
+		port: restartedPort,
+		client: restartedClient,
+		config: f.config,
+	};
+	fixtures.push(restartedFixture);
+	const restartedMessages = () =>
+		restartedClient.frames.filter((frame) => frame.type === "event" && frame.event === "chat.message") as Array<{
+			payload: {
+				origin: OriginRef;
+				text?: string;
+				replyToMessageId?: string;
+				file?: unknown;
+				reaction?: { emoji?: string };
+			};
+		}>;
+	const sourceMessages = await eventually(
+		() => restartedMessages().filter((message) => message.payload.origin.conversationId === "C_RESTART_SOURCE"),
+		(messages) =>
+			messages.some((message) => message.payload.text === "수정 내용과 판정 결과를 확인했습니다.") &&
+			messages.some((message) => message.payload.file !== undefined) &&
+			messages.some((message) => message.payload.reaction !== undefined),
+		"recovered carried source deliveries",
+	);
+	const finalText = sourceMessages.filter(
+		(message) => message.payload.text === "수정 내용과 판정 결과를 확인했습니다.",
+	);
+	expect(finalText).toHaveLength(1);
+	expect(finalText[0]!.payload.replyToMessageId).toBe("1700000000.000401");
+	expect(sourceMessages.filter((message) => message.payload.file !== undefined)).toHaveLength(1);
+	expect(
+		sourceMessages.filter(
+			(message) => message.payload.reaction !== undefined && message.payload.reaction.emoji === "👍",
+		),
+	).toHaveLength(1);
+	const postMessages = await eventually(
+		() => restartedMessages().filter((message) => message.payload.origin.conversationId === "C_RESTART_POST"),
+		(messages) => messages.some((message) => message.payload.text === "중간에만 쓴 보고"),
+		"recovered carried POST",
+	);
+	expect(postMessages.filter((message) => message.payload.text === "중간에만 쓴 보고")).toHaveLength(1);
+	const handoffSend = (
+		await eventually(
+			() => restartedPort.sends,
+			(sends) =>
+				sends.some(
+					(send) =>
+						send.text.includes("[Handoff note from the source session]") &&
+						send.text.includes("한국어로 넘길 작업입니다."),
+				),
+			"recovered carried HANDOFF",
+		)
+	).find((send) => send.text.includes("[Handoff note from the source session]"))!;
+	restartedPort.complete(handoffSend.opRef, "[SILENT]");
+	await eventually(
+		() => reopened.inbox.turnRow(handoffSend.opRef)?.turn_state,
+		(state) => state === "done",
+		"recovered handoff target turn",
+	);
 });

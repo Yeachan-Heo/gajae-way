@@ -98,6 +98,8 @@ export const EN_CATALOG: MessageCatalog = {
 	"handoff.reason.language_mismatch": "the handoff note did not match the destination conversation language",
 	"reply.withheld.language":
 		"[Language guard] A reply was withheld because it was not written in the conversation language. Please ask again if you still need it.",
+	"reply.language_rewrite_failed":
+		"[Language guard] This reply could not be rewritten in the conversation language, so it is shown as originally written.",
 	"post.withheld.language":
 		"[Language guard] A post to another conversation was withheld because it was not written in the destination conversation's language. Please ask again if you still need it.",
 };
@@ -133,6 +135,7 @@ export const KO_CATALOG: MessageCatalog = {
 	"handoff.reason.language_mismatch": "핸드오프 메모가 대상 대화의 언어와 일치하지 않습니다",
 	"reply.withheld.language":
 		"[언어 가드] 응답이 대화 언어(한국어)로 작성되지 않아 전송을 보류했습니다. 필요하면 다시 요청해 주세요.",
+	"reply.language_rewrite_failed": "[언어 가드] 이 응답을 대화 언어로 다시 쓰지 못해 원문 그대로 표시합니다.",
 	"post.withheld.language":
 		"[언어 가드] 다른 대화로 보내려던 게시물이 대상 대화의 언어(한국어)로 작성되지 않아 전송을 보류했습니다. 필요하면 다시 요청해 주세요.",
 };
