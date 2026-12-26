@@ -3443,9 +3443,10 @@ test("held language-guard payloads survive a gateway restart before the rewrite 
 			return known?.epoch === input.epoch && known.sessionId ? known.sessionId : crypto.randomUUID();
 		},
 	});
+	const workspace = await realpath(join(f.home, "workspace"));
 	for (const target of [origin, postTarget, handoffTarget]) {
 		const known = reopened.bindings.getSessionRecord(originKey(target));
-		if (known) restartedPort.setSessionState(known.sessionId, { live: true, repo: join(f.home, "workspace") });
+		if (known) restartedPort.setSessionState(known.sessionId, { live: true, repo: workspace });
 	}
 	restartedPort.seedOperation(
 		rewrite.opRef,
