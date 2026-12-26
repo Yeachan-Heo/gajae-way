@@ -2,7 +2,7 @@ import { chmod, mkdir, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { acquireLease, clearGatewayStoppingMarker, homeLayout, type Lease, LeaseHeldError } from "@gajae-gateway/home";
 
-import { type ConfigOverrides, DEFAULT_SESSIONS_MAX_LIVE_HOSTS, loadConfig } from "./config";
+import { type ConfigOverrides, DEFAULT_SESSIONS_MAX_LIVE_HOSTS, DEFAULT_WORK_MAX_LANES, loadConfig } from "./config";
 import { DeliveryService } from "./delivery/delivery";
 import { SecretGuard, secretSourcesFromEnv } from "./guard/secret-guard";
 import { seedDefaultMonitors } from "./monitors/defaults";
@@ -21,7 +21,7 @@ import { gjcSupportsConditionalTerminalAbort } from "./orchestrator/gjc-contract
 import { linkOpenEscalatedHoldNotices } from "./orchestrator/persona-session";
 import { sanitizeDiagnostic } from "./orchestrator/rebind";
 import { BrokerSessionPort } from "./orchestrator/session-port";
-import { activeSessionPrincipalTokens } from "./orchestrator/session-principal";
+import { verifySessionPrincipalToken } from "./orchestrator/session-principal";
 import { TailRunner } from "./orchestrator/tail-runner";
 import { PersonaLoader } from "./persona/persona";
 import { recordGatewayStart, recordGatewayStop } from "./restart-history";
@@ -192,16 +192,19 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 			const startedAt = processStartedAt;
 			await waitForBroker("start", () => client.start(), options.brokerWait);
 			const supervisor = broker;
+			const maxLiveHosts = config.sessions?.maxLiveHosts ?? DEFAULT_SESSIONS_MAX_LIVE_HOSTS;
+			const maxWorkLanes = config.work?.maxLanes ?? DEFAULT_WORK_MAX_LANES;
 			const tailRunner = new TailRunner({
 				// One resident `gjc sdk serve --stdio` relay per session: commands go
 				// down it, the turn's own content comes back up it. No polling.
 				stream: (sessionId) => supervisor.openStream(sessionId),
 				repo: personaWorkspace,
+				maxTailProcesses: Math.max(64, maxLiveHosts + maxWorkLanes + 64),
 				stallTimeoutMs: config.stallTimeoutMs,
 			});
 			const secretGuard = new SecretGuard({
 				...secretSourcesFromEnv(process.env, broker.agentDir, config.home),
-				dynamicValues: () => activeSessionPrincipalTokens(database),
+				sessionPrincipalVerifier: (candidate) => verifySessionPrincipalToken(database, candidate) !== undefined,
 			});
 			const sessionPort = new BrokerSessionPort({
 				gatewayHome: config.home,
@@ -211,7 +214,6 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 				authority,
 				brokerGeneration: () => supervisor.generation,
 				gjcVersion: () => supervisor.gjcVersion,
-				onSessionPrincipalDelivered: () => secretGuard.refreshSecrets(),
 				conditionalAbortSupported: () => gjcSupportsConditionalTerminalAbort(supervisor.gjcVersion),
 			});
 			const close = async (reason?: string) => {

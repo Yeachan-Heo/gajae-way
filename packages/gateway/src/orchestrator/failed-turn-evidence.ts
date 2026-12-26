@@ -37,6 +37,18 @@ type Entry = { id: string; parentId: string | null; time: number; message?: Row;
 const MAX_BYTES = 16 * 1024 * 1024;
 const MAX_LINES = 100_000;
 const MAX_LINE_BYTES = 1024 * 1024;
+const MAX_TRANSCRIPT_SCAN_FILES = 1_000_000;
+const TRANSCRIPT_PATH_CACHE_LIMIT = 10_000;
+const transcriptPathCache = new Map<string, string>();
+
+function rememberTranscriptPath(cacheKey: string, path: string): void {
+	transcriptPathCache.delete(cacheKey);
+	transcriptPathCache.set(cacheKey, path);
+	if (transcriptPathCache.size > TRANSCRIPT_PATH_CACHE_LIMIT) {
+		const oldest = transcriptPathCache.keys().next().value;
+		if (oldest !== undefined) transcriptPathCache.delete(oldest);
+	}
+}
 
 function record(value: unknown): Row | undefined {
 	return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Row) : undefined;
@@ -124,9 +136,24 @@ export async function locateSavedTranscript(
 		const root = await realpath(agentDir);
 		const sessions = join(root, "sessions");
 		if ((await lstat(sessions)).isSymbolicLink() || (await realpath(sessions)) !== sessions) return undefined;
+		const cacheKey = `${root}\0${sessionId}`;
+		const cached = transcriptPathCache.get(cacheKey);
+		if (cached && cached.startsWith(`${sessions}/`)) {
+			try {
+				const st = await lstat(cached);
+				if (st.isFile() && !st.isSymbolicLink() && (await realpath(cached)) === cached) {
+					rememberTranscriptPath(cacheKey, cached);
+					return cached;
+				}
+			} catch {
+				// Cached path vanished or moved; fall through to scan.
+			}
+			transcriptPathCache.delete(cacheKey);
+		}
+		const suffix = `_${sessionId}.jsonl`;
 		const candidates: string[] = [];
 		const buckets = await readdir(sessions, { withFileTypes: true });
-		if (buckets.length > MAX_LINES) return undefined;
+		if (buckets.length > MAX_TRANSCRIPT_SCAN_FILES) return undefined;
 		let scanned = 0;
 		for (const bucket of buckets) {
 			if (bucket.isSymbolicLink()) return undefined;
@@ -135,16 +162,18 @@ export async function locateSavedTranscript(
 			if ((await realpath(directory)) !== directory) return undefined;
 			const files = await readdir(directory, { withFileTypes: true });
 			scanned += files.length;
-			if (scanned > MAX_LINES) return undefined;
+			if (scanned > MAX_TRANSCRIPT_SCAN_FILES) return undefined;
 			for (const file of files) {
-				if (!file.name.endsWith(`_${sessionId}.jsonl`)) continue;
+				if (!file.name.endsWith(suffix)) continue;
 				if (!file.isFile() || file.isSymbolicLink()) return undefined;
 				candidates.push(join(directory, file.name));
 			}
 		}
 		if (candidates.length !== 1) return undefined;
 		const path = candidates[0]!;
-		return (await realpath(path)) === path ? path : undefined;
+		if ((await realpath(path)) !== path) return undefined;
+		rememberTranscriptPath(cacheKey, path);
+		return path;
 	} catch {
 		return undefined;
 	}

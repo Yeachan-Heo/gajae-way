@@ -101,6 +101,8 @@ test("migrate backs up and upgrades schema 64 while preserving recorded authorit
 			[67],
 			[68],
 			[69],
+			[70],
+			[71],
 		]);
 	} finally {
 		raw.close();

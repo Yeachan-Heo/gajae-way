@@ -282,7 +282,7 @@ test("work.allowNested is a boolean restart-required policy and defaults disable
 
 for (const [work, field] of [
 	[{ maxLanes: 0 }, "work.maxLanes"],
-	[{ maxLanes: 257 }, "work.maxLanes"],
+	[{ maxLanes: 10_001 }, "work.maxLanes"],
 	[{ maxLanes: 1.5 }, "work.maxLanes"],
 	[{ idleRetireMs: 1_000 }, "work.idleRetireMs"],
 	[{ heldWaitLimitMs: 1_000 }, "work.heldWaitLimitMs"],
@@ -463,7 +463,7 @@ test("sessions host limits parse, omit absent fields, and reload live", async ()
 
 for (const [sessions, field] of [
 	[{ maxLiveHosts: 0 }, "sessions.maxLiveHosts"],
-	[{ maxLiveHosts: 257 }, "sessions.maxLiveHosts"],
+	[{ maxLiveHosts: 100_001 }, "sessions.maxLiveHosts"],
 	[{ maxLiveHosts: 2.5 }, "sessions.maxLiveHosts"],
 	[{ maxLiveHosts: "8" }, "sessions.maxLiveHosts"],
 	[{ idleRetireMs: 1_000 }, "sessions.idleRetireMs"],

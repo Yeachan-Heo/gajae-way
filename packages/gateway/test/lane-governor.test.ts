@@ -343,10 +343,10 @@ test("only operator retirement deletes a repo-bound lane worktree; the sweep kee
 		database = await Store.open(":memory:");
 		const port = new ScriptedSessionPort();
 		const governor = new LaneGovernor({ database, sessionPort: port, idleRetireMs: 60_000, now: () => NOW });
-		const lane = async (name: string) => {
+		const lane = async (name: string, unpushed = true) => {
 			const worktreePath = join(root, name);
 			git(repo, "worktree", "add", "-q", "-b", `work/${name}`, worktreePath);
-			git(worktreePath, "commit", "-q", "--allow-empty", "-m", "unpushed work");
+			if (unpushed) git(worktreePath, "commit", "-q", "--allow-empty", "-m", "unpushed work");
 			const record = createLaneJobRecord({
 				jobId: laneJobIdentity(name).jobId,
 				branch: `work/${name}`,
