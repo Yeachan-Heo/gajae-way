@@ -7032,6 +7032,47 @@ test("가8: a deleted saved session is never resumed", async () => {
 	expect(database!.inbox.pendingOldest(KEY)).toMatchObject({ message_id: "after-idle", turn_state: null });
 });
 
+test("a stored session the broker no longer indexes is replaced instead of refusing every message", async () => {
+	class ForgottenSessionPort extends IdleClosedHostPort {
+		forgotten = false;
+		override async liveness(input: { sessionId: string; repo: string }) {
+			if (this.forgotten && this.closed.has(input.sessionId)) return { live: undefined, disowned: true };
+			return await super.liveness(input);
+		}
+		override async ensureSessionPrincipal(input: Parameters<ScriptedSessionPort["ensureSessionPrincipal"]>[0]) {
+			await super.ensureSessionPrincipal(input);
+			if (this.forgotten && this.closed.has(input.sessionId))
+				throw new Error(`cannot refresh session ${input.sessionId}: saved authority is unavailable`);
+		}
+	}
+	const port = new ForgottenSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	const terminal: string[] = [];
+	await harness(port, { terminal: (text) => terminal.push(text) });
+	enqueue("before-idle", "earlier conversation");
+	await manager!.notifyInbound(KEY);
+	await eventually(() => port.sends.length === 1, "first turn did not start");
+	const first = port.sends[0]!;
+	port.complete(first.opRef, "earlier answer");
+	await eventually(() => terminal.length === 1, "first turn did not finish");
+	port.closed.add(first.sessionId);
+	port.forgotten = true;
+	for (const tail of port.tailsOf(first.sessionId)) await tail.close();
+	// BrokerSessionPort.bind rotates the epoch when the broker disowns the stored session.
+	const bind = port.bind;
+	port.bind = async (input) => {
+		const epoch = database!.transaction((tx) => database!.bindings.rotateEpoch(tx, input.originKey));
+		return await bind({ ...input, epoch });
+	};
+
+	enqueue("weeks-later", "아직 있어?");
+	await manager!.notifyInbound(KEY).catch(() => undefined);
+	await eventually(() => port.sends.length === 2, "message to a forgotten session was not sent");
+	expect(port.sends[1]).toMatchObject({ sessionId: "session-e1", text: "아직 있어?" });
+	expect(port.resumeCalls).toBe(0);
+	port.complete(port.sends[1]!.opRef, "네");
+	await eventually(() => terminal.length === 2, "replacement turn did not deliver");
+});
+
 test("가8: a deleted closed binding is not resumed before the send either", async () => {
 	const { port } = await idleClosedHarness();
 	port.deleted = true;

@@ -6140,6 +6140,9 @@ class OriginActor {
 			// from the raw envelope: the normalized inspect is undefined for every
 			// session gjc >= 0.16.0 reports, which handed dead bindings to sends.
 			const state = await this.#bindingState(existing.sessionId);
+			// The broker drops a long-idle session from its index. There is nothing left to
+			// resume or to hand a credential to, so holding on to it would refuse every message.
+			if (state.disowned === true) return undefined;
 			if (state.live !== false) return binding;
 			if (state.deleted !== true && (state.workspace === undefined || state.workspace === this.#manager.repo)) {
 				try {
