@@ -880,6 +880,59 @@ describe("service installation", () => {
 		}
 	});
 
+	test("services install skips pinned gjc installation only for the agy engine", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-services-agy-"));
+		const saved = { HOME: process.env.HOME, GAJAEWAY_HOME: process.env.GAJAEWAY_HOME };
+		const originalLog = console.log;
+		const previousExitCode = process.exitCode;
+		try {
+			process.env.HOME = home;
+			process.env.GAJAEWAY_HOME = home;
+			console.log = () => {};
+			await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+			const binDir = join(home, "bin");
+			await mkdir(binDir);
+			for (const spec of serviceSpecs()) await writeFile(join(binDir, spec.binary), "stub");
+			const writes: string[] = [];
+			let gjcInstalls = 0;
+			await main(
+				[
+					"services",
+					"repair",
+					"--bin-dir",
+					binDir,
+					"--platform",
+					"darwin",
+					"--launch-agents-dir",
+					join(home, "LaunchAgents"),
+				],
+				{
+					services: {
+						loginPathRunner: async () => "/usr/bin",
+						writeFile: async (path) => {
+							writes.push(path);
+						},
+						gjcInstallRunner: async () => {
+							gjcInstalls++;
+							return { exitCode: 1, stdout: "", stderr: "gjc install must be skipped" };
+						},
+					},
+				},
+			);
+			process.exitCode = previousExitCode;
+			expect(gjcInstalls).toBe(0);
+			expect(writes).toHaveLength(serviceSpecs().length);
+			expect(await readlink(join(home, "gjc", "current")).catch(() => undefined)).toBeUndefined();
+		} finally {
+			console.log = originalLog;
+			process.exitCode = previousExitCode;
+			for (const [key, value] of Object.entries(saved))
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
 	test("services repair installs the --bin-dir manifest's pin and refuses while an update holds the lease", async () => {
 		const home = await mkdtemp(join(tmpdir(), "gajaeway-services-target-pin-"));
 		const saved = { HOME: process.env.HOME, GAJAEWAY_HOME: process.env.GAJAEWAY_HOME };

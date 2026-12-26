@@ -1,5 +1,5 @@
 import { constants, type Stats } from "node:fs";
-import { access, lstat, readFile, realpath } from "node:fs/promises";
+import { access, lstat, mkdir, readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { acquireLease, homeLayout, type Lease, LeaseHeldError } from "@gajae-gateway/home";
@@ -13,6 +13,13 @@ import {
 import { assertAgentDirectory, BrokerAgentError, recoverProvision } from "./broker-agent/provision";
 import { watchBrokerLiveness } from "./broker-watchdog";
 import type { GatewayConfig } from "./config";
+import {
+	compareSemver,
+	MIN_AGY_VERSION,
+	parseAgyServerStatus,
+	parseAgyVersion,
+	resolveAgyExecutable,
+} from "./orchestrator/agy-client";
 import { GJC_ATTACH_ONLY_ENV, readPinnedGjcVersion } from "./orchestrator/broker";
 
 const BROKER_ENV_FILE = "broker.env";
@@ -31,6 +38,9 @@ export async function runBrokerHost(config: GatewayConfig): Promise<number> {
 		return 1;
 	}
 	try {
+		if (config.engine === "agy") {
+			return await runAgyBrokerHost(config);
+		}
 		const layout = homeLayout(config.home);
 		const agentDir = resolve(config.gjc.agentDir);
 		await assertAgentDirectory(agentDir);
@@ -158,6 +168,195 @@ async function readBrokerEnvironment(path: string): Promise<Record<string, strin
 	return result;
 }
 
+async function runAgyBrokerHost(config: GatewayConfig): Promise<number> {
+	const agyConfig = config.agy ?? { stateDir: homeLayout(config.home).agyStateDir };
+	if (agyConfig.attachExternalServer === true || (agyConfig.serverMode ?? "attached") === "embedded") {
+		throw new Error(
+			`broker host is not used with agy serverMode=${agyConfig.serverMode ?? "attached"}${agyConfig.attachExternalServer === true ? " attachExternalServer=true" : ""}`,
+		);
+	}
+	const stateDir = resolve(agyConfig.stateDir);
+	await mkdir(stateDir, { recursive: true, mode: 0o700 });
+	const exe = resolveAgyExecutable(agyConfig.executable);
+	await access(exe, constants.X_OK);
+	const env: NodeJS.ProcessEnv = {
+		...process.env,
+		HOME: process.env.HOME ?? homedir(),
+		PATH: process.env.PATH ?? "",
+		LANG: process.env.LANG ?? "C",
+		GAJAEWAY_HOME: resolve(config.home),
+	};
+	const version = await versionOf(exe, env, config.home);
+	if (!version || compareSemver(version, MIN_AGY_VERSION) < 0) {
+		throw new Error(`broker_host_agy_version_mismatch running=${version ?? "unknown"} required>=${MIN_AGY_VERSION}`);
+	}
+	const addDirArgs: string[] = [];
+	const memoryDir = join(resolve(config.home), "memory");
+	await mkdir(memoryDir, { recursive: true, mode: 0o700 });
+	addDirArgs.push("--add-dir", memoryDir);
+	for (const dir of agyConfig.addDirs ?? []) {
+		addDirArgs.push("--add-dir", dir);
+	}
+	const agyArgs = [exe, ...addDirArgs, "server", "run"];
+	return await runForegroundBroker(
+		exe,
+		stateDir,
+		env,
+		config.home,
+		{
+			watchdog: (childPid, signal) => watchAgyServerLiveness(exe, env, config.home, childPid, signal),
+		},
+		agyArgs,
+	);
+}
+
+/** Upper bound for one `agy server status` probe; a wedged server must not stall the watchdog counter. */
+export const AGY_STATUS_PROBE_TIMEOUT_MS = 15_000;
+/** How long a timed-out or aborted status probe gets to exit on SIGTERM before SIGKILL. */
+export const AGY_STATUS_PROBE_REAP_MS = 2_000;
+
+/** Test seams; production uses the constants above. */
+export type AgyServerLivenessOptions = {
+	readonly intervalMs?: number;
+	readonly startupGraceMs?: number;
+	readonly maxConsecutiveFailures?: number;
+	readonly probeTimeoutMs?: number;
+	readonly probeReapMs?: number;
+};
+
+type AgyStatusProbe =
+	| { readonly state: "answered"; readonly exitCode: number; readonly stdout: string; readonly stderr: string }
+	| { readonly state: "timeout" }
+	| { readonly state: "aborted" };
+
+/**
+ * Runs one `agy server status` probe under a hard deadline. A server that stops
+ * answering cannot leave this promise pending: the deadline or an abort kills
+ * and reaps the probe, handing control back to the failure counter.
+ */
+async function probeAgyServerStatus(
+	exe: string,
+	env: NodeJS.ProcessEnv,
+	cwd: string,
+	timeoutMs: number,
+	reapMs: number,
+	signal: AbortSignal,
+): Promise<AgyStatusProbe> {
+	const child = Bun.spawn([exe, "server", "status"], {
+		cwd,
+		env,
+		stdin: "ignore",
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const answered = Promise.all([
+		child.exited.then(
+			(exitCode) => exitCode,
+			() => -1,
+		),
+		new Response(child.stdout).text().catch(() => ""),
+		new Response(child.stderr).text().catch(() => ""),
+	]).then(([exitCode, stdout, stderr]) => ({ exitCode, stdout, stderr }));
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let interrupt: (state: "timeout" | "aborted") => void = () => {};
+	const interrupted = new Promise<"timeout" | "aborted">((resolve) => {
+		interrupt = resolve;
+		timer = setTimeout(() => resolve("timeout"), timeoutMs);
+	});
+	const onAbort = () => interrupt("aborted");
+	if (signal.aborted) onAbort();
+	else signal.addEventListener("abort", onAbort, { once: true });
+	try {
+		const outcome = await Promise.race([answered, interrupted]);
+		if (typeof outcome === "string") {
+			await terminateStatusProbe(child, reapMs);
+			return { state: outcome };
+		}
+		return { state: "answered", ...outcome };
+	} finally {
+		if (timer !== undefined) clearTimeout(timer);
+		signal.removeEventListener("abort", onAbort);
+	}
+}
+
+async function terminateStatusProbe(child: Bun.Subprocess, reapMs: number): Promise<void> {
+	const exited = child.exited.then(
+		() => true,
+		() => true,
+	);
+	for (const signal of ["SIGTERM", "SIGKILL"] as const) {
+		try {
+			child.kill(signal);
+		} catch {
+			// Already exited; the bounded wait below observes it.
+		}
+		if (await exitWithin(exited, reapMs)) return;
+	}
+	console.error(`agy_server_status_probe_reap_failed pid=${child.pid}`);
+}
+
+async function exitWithin(exited: Promise<boolean>, timeoutMs: number): Promise<boolean> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const deadline = new Promise<boolean>((resolve) => {
+		timer = setTimeout(() => resolve(false), timeoutMs);
+	});
+	try {
+		return await Promise.race([exited, deadline]);
+	} finally {
+		if (timer !== undefined) clearTimeout(timer);
+	}
+}
+
+export async function watchAgyServerLiveness(
+	exe: string,
+	env: NodeJS.ProcessEnv,
+	cwd: string,
+	childPid: number,
+	signal: AbortSignal,
+	options: AgyServerLivenessOptions = {},
+): Promise<string | undefined> {
+	const startupGraceMs = options.startupGraceMs ?? 30_000;
+	const intervalMs = options.intervalMs ?? 10_000;
+	const maxConsecutiveFailures = options.maxConsecutiveFailures ?? 3;
+	const probeTimeoutMs = options.probeTimeoutMs ?? AGY_STATUS_PROBE_TIMEOUT_MS;
+	const probeReapMs = options.probeReapMs ?? AGY_STATUS_PROBE_REAP_MS;
+	const startedAt = Date.now();
+	let failures = 0;
+
+	while (!signal.aborted) {
+		await Bun.sleep(intervalMs);
+		if (signal.aborted) return undefined;
+		if (Date.now() - startedAt < startupGraceMs) continue;
+		try {
+			const probe = await probeAgyServerStatus(exe, env, cwd, probeTimeoutMs, probeReapMs, signal);
+			// Abort owns the probe's fate: it has already been killed and reaped.
+			if (probe.state === "aborted") return undefined;
+			if (probe.state === "timeout") {
+				failures += 1;
+				if (failures >= maxConsecutiveFailures) {
+					return `agy_server_status_timeout pid=${childPid} consecutive=${failures} probeTimeoutMs=${probeTimeoutMs}`;
+				}
+				continue;
+			}
+			const status = parseAgyServerStatus(probe.exitCode, probe.stdout, probe.stderr);
+			if (status.active) {
+				failures = 0;
+				continue;
+			}
+			failures += 1;
+			if (failures >= maxConsecutiveFailures) {
+				return `agy_server_inactive pid=${childPid} consecutive=${failures}`;
+			}
+		} catch (error) {
+			failures += 1;
+			if (failures >= maxConsecutiveFailures) {
+				return `agy_server_probe_error pid=${childPid} detail=${error instanceof Error ? error.message : String(error)}`;
+			}
+		}
+	}
+	return undefined;
+}
+
 async function versionOf(exe: string, env: NodeJS.ProcessEnv, cwd: string): Promise<string | undefined> {
 	const child = Bun.spawn([exe, "--version"], { cwd, env, stdout: "pipe", stderr: "pipe" });
 	const [exitCode, stdout, stderr] = await Promise.all([
@@ -166,7 +365,7 @@ async function versionOf(exe: string, env: NodeJS.ProcessEnv, cwd: string): Prom
 		new Response(child.stderr).text(),
 	]);
 	if (exitCode !== 0) return undefined;
-	return (stdout || stderr).match(/\b(\d+\.\d+\.\d+)\b/)?.[1];
+	return parseAgyVersion(stdout || stderr);
 }
 
 /** How long the broker process group gets to stop on SIGTERM before the host escalates to SIGKILL. Under TimeoutStopSec=30s. */

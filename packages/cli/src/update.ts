@@ -21,6 +21,7 @@ import { launchRestartStack } from "./restart-stack";
 import {
 	type InstallServicesOptions,
 	installServices,
+	readServiceEngineConfig,
 	type ServicePlatform,
 	serviceSpecs,
 	systemdUnitName,
@@ -292,6 +293,7 @@ async function installUpdatedServices(options: {
 	readonly deps: UpdateDeps;
 }): Promise<boolean> {
 	const { home, binDir, platform, noRestart, deps } = options;
+	const engineConfig = await readServiceEngineConfig(home);
 	const brokerProvisioned = await exists(homeLayout(home).brokerProvisionManifest);
 	const env: NodeJS.ProcessEnv = { ...(deps.env ?? process.env), GAJAEWAY_HOME: home };
 	const run = deps.serviceRunner ?? defaultUpdateCommandRunner;
@@ -305,6 +307,7 @@ async function installUpdatedServices(options: {
 		env,
 		configuredAdaptersOnly: true,
 		compareAndWrite: true,
+		run,
 		...deps.serviceOptions,
 	});
 	if (platform === "linux") {
@@ -313,7 +316,7 @@ async function installUpdatedServices(options: {
 			const enableUnits: string[] = [];
 			for (const spec of serviceSpecs()) {
 				if (!(await exists(join(binDir, spec.binary)))) continue;
-				if (spec.id === "broker" && !brokerProvisioned) continue;
+				if (spec.id === "broker" && (engineConfig.skipBrokerUnit || !brokerProvisioned)) continue;
 				if (
 					spec.id.startsWith("adapter-") &&
 					!(await Bun.file(join(home, `adapter-${spec.id.slice(8)}.json`)).exists())
@@ -324,7 +327,7 @@ async function installUpdatedServices(options: {
 			if (enableUnits.length > 0) await execute(["systemctl", "--user", "enable", ...enableUnits]);
 		}
 	}
-	return !brokerProvisioned;
+	return engineConfig.skipBrokerUnit ? false : !brokerProvisioned;
 }
 export async function runUpdate(options: RunUpdateOptions): Promise<UpdateResult> {
 	const deps = options.deps ?? {};
@@ -381,12 +384,16 @@ export async function runUpdate(options: RunUpdateOptions): Promise<UpdateResult
 				throw new Error(`release tarball is missing core binaries: ${missingCore.join(", ")}`);
 			await assertStagedBinariesUsable(staged, toInstall);
 
-			const gjcVersion = await readPinnedGjcVersion(join(staged.dir, "package.json"));
-			await installPinnedGjcWithoutFlip({
-				home: options.home,
-				version: gjcVersion,
-				...(deps.gjcInstallRunner === undefined ? {} : { runner: deps.gjcInstallRunner }),
-			});
+			const engineConfig = await readServiceEngineConfig(options.home);
+			const gjcVersion =
+				engineConfig.engine === "agy" ? undefined : await readPinnedGjcVersion(join(staged.dir, "package.json"));
+			if (gjcVersion !== undefined) {
+				await installPinnedGjcWithoutFlip({
+					home: options.home,
+					version: gjcVersion,
+					...(deps.gjcInstallRunner === undefined ? {} : { runner: deps.gjcInstallRunner }),
+				});
+			}
 
 			const stamp = new Date((deps.now ?? Date.now)()).toISOString().replace(/[-:]/g, "").slice(0, 15);
 			const backupDir = join(binDir, `backup-${current}-${stamp}Z`);
@@ -428,13 +435,16 @@ export async function runUpdate(options: RunUpdateOptions): Promise<UpdateResult
 	})();
 
 	if (options.args.noRestart) {
-		// When not restarting, flip the pin immediately since restart-stack won't do it
-		try {
-			await flipGjcPin({ home: options.home, version: installed.gjcVersion });
-		} catch (error) {
-			console.error(
-				`warning: gjc pin flip failed: ${error instanceof Error ? error.message : String(error)}; run 'gajaeway ops restart-stack' to retry`,
-			);
+		// When not restarting, flip the pin immediately since restart-stack won't do it.
+		// The agy engine does not install or launch gjc, so there is no pin to flip.
+		if (installed.gjcVersion !== undefined) {
+			try {
+				await flipGjcPin({ home: options.home, version: installed.gjcVersion });
+			} catch (error) {
+				console.error(
+					`warning: gjc pin flip failed: ${error instanceof Error ? error.message : String(error)}; run 'gajaeway ops restart-stack' to retry`,
+				);
+			}
 		}
 		return {
 			current,

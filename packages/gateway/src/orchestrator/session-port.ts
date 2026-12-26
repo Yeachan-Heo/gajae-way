@@ -71,9 +71,9 @@ const THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhi
 type RequestObservation = <T>(work: () => Promise<T>, mode?: "dispatch") => Promise<T>;
 const observeWithoutDeadline: RequestObservation = (work) => work();
 
-class PromptSubmissionDeadlineExpiredError extends GjcCliError {
-	constructor() {
-		super("gjc sdk turn.prompt submission deadline expired", 0, "", {
+export class PromptSubmissionDeadlineExpiredError extends GjcCliError {
+	constructor(runtime = "gjc sdk") {
+		super(`${runtime} turn.prompt submission deadline expired`, 0, "", {
 			code: "submission_deadline_expired",
 			refused: true,
 		});
@@ -3691,7 +3691,7 @@ const HOST_SIGTERM_ESCALATION_GRACE_MS = 1_000;
 const HOST_SIGKILL_GRACE_MS = 1_000;
 const HOST_EXIT_POLL_MS = 100;
 
-type ProcessCommandInspection =
+export type ProcessCommandInspection =
 	| { readonly outcome: "live"; readonly command: string; readonly identity: string; readonly context: string }
 	| { readonly outcome: "gone" }
 	| { readonly outcome: "unreadable"; readonly reason: string };
@@ -3720,7 +3720,7 @@ async function waitForProcessExit(
  * no-match, or a zombie without live threads: it runs nothing, and its pid
  * cannot be reused until its parent reaps it.
  */
-async function processCommand(pid: number): Promise<ProcessCommandInspection> {
+export async function processCommand(pid: number): Promise<ProcessCommandInspection> {
 	try {
 		const proc = Bun.spawn(["ps", "-o", "pid=,ppid=,pgid=,stat=,lstart=,command=", "-p", String(pid)], {
 			stdout: "pipe",

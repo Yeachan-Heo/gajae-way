@@ -1,9 +1,10 @@
 import { chmod, lstat, mkdir, realpath } from "node:fs/promises";
 import { hostname } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { homeLayout } from "@gajae-gateway/home";
 import type { GatewayConfig } from "../config";
 import { assertNoRestoreJournal, withGatewayLease } from "../offline";
+import { loadGjcProfiles } from "../orchestrator/agy-profiles";
 import { Store } from "../store";
 import type { StoreCore } from "../store/core";
 import type { BrokerAuthority } from "../store/groups/bindings";
@@ -43,12 +44,17 @@ export async function runCutover(input: {
 		return await withGatewayLease(config.home, async () => {
 			await assertNoRestoreJournal(config.home);
 			const targetPath = await realpath(agentDir);
-			if (!config.gjc?.agentDir || targetPath !== config.gjc.agentDir) {
-				throw new Error("cutover_config_mismatch: --agent-dir must resolve to config.gjc.agentDir");
+			const engine = config.engine ?? "gjc";
+			const expectedDir =
+				engine === "agy" ? (config.agy?.stateDir ?? homeLayout(config.home).agyStateDir) : config.gjc?.agentDir;
+			const expectedLabel = engine === "agy" ? "config.agy.stateDir" : "config.gjc.agentDir";
+			const expectedPath = expectedDir ? await realpath(expectedDir).catch(() => resolve(expectedDir)) : undefined;
+			if (!expectedPath || targetPath !== expectedPath) {
+				throw new Error(`cutover_config_mismatch: --agent-dir must resolve to ${expectedLabel}`);
 			}
 			const targetAuthority: BrokerAuthority = {
 				canonicalAgentDir: targetPath,
-				identity: `gjc:${targetPath}`,
+				identity: `${engine}:${targetPath}`,
 			};
 			const database = await Store.openAdministrative(homeLayout(config.home).db);
 			try {
@@ -108,6 +114,21 @@ export async function runCutover(input: {
 						2,
 					),
 				);
+				// A conversation override is a preset id resolved against the target
+				// engine's own catalog. A previous engine can have stored a selector that
+				// only it can resolve; a fresh GJC authority must never read that selector
+				// as a profile id, so clear exactly those rows in the cutover
+				// transaction instead of failing every later turn with invalid_model.
+				const invalidModelOverrides: string[] = [];
+				if (engine === "gjc") {
+					const profiles = await loadGjcProfiles(targetPath);
+					for (const override of database.bindings.modelOverrides()) {
+						if (typeof override.selection === "string") continue;
+						if (!profiles.has(override.selection.preset)) invalidModelOverrides.push(override.originKey);
+					}
+				}
+				if (invalidModelOverrides.length > 0)
+					console.info(`cutover_model_overrides_invalidated count=${invalidModelOverrides.length}`);
 				const at = new Date().toISOString();
 				const evidence = {
 					host: hostname(),
@@ -116,6 +137,7 @@ export async function runCutover(input: {
 					sha256: backup.sha256,
 					census,
 					openWorkExport,
+					modelOverrides: { invalidated: invalidModelOverrides.length, origins: invalidModelOverrides },
 				};
 				const snapshotId = database.transaction((tx) =>
 					database.bindings.cutoverBrokerAuthority(tx, {
@@ -123,6 +145,7 @@ export async function runCutover(input: {
 						targetAuthority,
 						evidence: JSON.stringify(evidence),
 						disposition: "quarantine",
+						invalidateModelOverrides: invalidModelOverrides,
 					}),
 				);
 				const receipt: CutoverReceipt = {

@@ -1778,6 +1778,32 @@ test("manual restart bootstraps a provisioned LaunchAgent that was never loaded"
 	}
 });
 
+test("agy restart restarts the broker without a gjc provisioning manifest or broker-agent provision", async () => {
+	const { home, cleanup } = await tempHome();
+	const binDir = join(home, "bin");
+	await mkdir(binDir);
+	await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }), "utf8");
+	await rm(join(home, "broker", "provision", "manifest.json"));
+	const host = await fakeHost({ home });
+	try {
+		const receipt = await runRestartStack({
+			...host.options,
+			id: "agy-unprovisioned-broker",
+			trigger: "update",
+			binDir,
+		});
+
+		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
+		expect(receipt.state).toBe("ok");
+		expect(brokerStep?.result).toBe("ok");
+		expect(host.ran).toContain("dev.gajaeway.broker");
+		expect(host.ran).not.toContain("provision");
+	} finally {
+		await host.close();
+		await cleanup();
+	}
+});
+
 test("manual restart does not bootstrap the broker before it is provisioned", async () => {
 	const { home, cleanup } = await tempHome();
 	const commands: string[][] = [];
@@ -2360,6 +2386,40 @@ test("manual restart fails if pinned version is not installed", async () => {
 			expect(step.result).toBe("skipped");
 		}
 	} finally {
+		await cleanup();
+	}
+});
+
+test("manual restart on the agy engine bypasses gjc pin validation and flipping", async () => {
+	const { home, cleanup } = await tempHome();
+	const binDir = join(home, "bin");
+	await mkdir(binDir);
+	await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }), "utf8");
+
+	const gjcPrefix = join(home, "gjc");
+	await mkdir(gjcPrefix);
+	const oldVersion = "0.19.0";
+	const missingVersion = "0.21.0";
+	await mkdir(join(gjcPrefix, oldVersion, "bin"), { recursive: true });
+	await writeFile(join(gjcPrefix, oldVersion, "bin", "gjc"), `gjc ${oldVersion}`);
+	const currentLink = join(gjcPrefix, "current");
+	await symlink(oldVersion, currentLink, "dir");
+	await writeFile(join(binDir, "package.json"), JSON.stringify({ gjc: { version: missingVersion } }));
+
+	const host = await fakeHost({ home });
+	try {
+		const receipt = await runRestartStack({
+			...host.options,
+			id: "manual-restart-agy",
+			binDir,
+			gjcVersionToPinAfterBrokerRestart: missingVersion,
+		});
+
+		expect(receipt.state).toBe("ok");
+		expect(receipt.steps.every((step) => step.result === "ok")).toBe(true);
+		expect(await readlink(currentLink)).toBe(oldVersion);
+	} finally {
+		await host.close();
 		await cleanup();
 	}
 });
@@ -4143,6 +4203,28 @@ test("supervisorArgv escapes the gateway cgroup on systemd without bootout", () 
 	expect(linux.slice(-worker.length)).toEqual(worker);
 	expect([...linux, ...worker]).not.toContain("bootout");
 });
+
+for (const mode of [{ agy: { serverMode: "embedded" as const } }, { agy: { attachExternalServer: true } }]) {
+	test(`restart-stack skips the broker in agy mode ${JSON.stringify(mode.agy)}`, async () => {
+		const { home, cleanup } = await tempHome();
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy", ...mode }), "utf8");
+		const host = await fakeHost({ home });
+		try {
+			const receipt = await runRestartStack({
+				...host.options,
+				id: `agy-skip-broker-${Object.keys(mode.agy)[0]}`,
+				trigger: "manual",
+			});
+			expect(receipt.state).toBe("ok");
+			expect(receipt.steps.some((step) => step.label === "dev.gajaeway.broker")).toBe(false);
+			expect(host.ran).not.toContain("dev.gajaeway.broker");
+			expect(host.ran).toContain("dev.gajaeway.gateway");
+		} finally {
+			await host.close();
+			await cleanup();
+		}
+	});
+}
 
 test("post-restart cycle settle waits for a blocked first read to clear and reports settled", async () => {
 	const startMs = Date.parse("2026-12-22T10:00:00.000Z");

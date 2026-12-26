@@ -21,7 +21,7 @@ import {
 	validateOriginRef,
 } from "@gajae-gateway/protocol";
 import { type BrokerAgentDrift, readBrokerAgentDrift } from "../broker-agent/drift";
-import { DEFAULT_WORK_MAX_LANES } from "../config";
+import { DEFAULT_WORK_MAX_LANES, type GatewayEngine } from "../config";
 import { isBrokerIndexLockBlocked, readBrokerExitRecordSync } from "../orchestrator/broker-liveness";
 import { isVerifiedGjcVersion } from "../orchestrator/gjc-contract";
 import { WORK_LANE_PREFIX } from "../orchestrator/lane-governor";
@@ -305,6 +305,7 @@ export function cycleResponse(id: string, cycle: OpsCycleResult) {
 export class RuntimeCycleProjector {
 	readonly #database: Store;
 	readonly #memory: { readonly queueDepth: number };
+	readonly #engine: GatewayEngine;
 	readonly #maxLanes: number;
 	readonly #agentDir: string | undefined;
 	readonly #memoryRoot: string | undefined;
@@ -317,6 +318,7 @@ export class RuntimeCycleProjector {
 		database: Store,
 		memory: { readonly queueDepth: number },
 		options: {
+			readonly engine?: GatewayEngine;
 			readonly maxLanes?: number;
 			readonly agentDir?: string;
 			readonly home?: string;
@@ -328,6 +330,7 @@ export class RuntimeCycleProjector {
 	) {
 		this.#database = database;
 		this.#memory = memory;
+		this.#engine = options.engine ?? "gjc";
 		this.#maxLanes = options.maxLanes ?? DEFAULT_WORK_MAX_LANES;
 		this.#agentDir = options.agentDir;
 		this.#home = options.home;
@@ -432,6 +435,9 @@ export class RuntimeCycleProjector {
 					this.#database.outbox.unsettledByOrigin(nowMs).map((r) => [r.origin_key, { n: r.n, oldestMs: r.oldest_ms }]),
 				);
 		const memory = this.#database.memory.intentCounts();
+		// A present index.lock while the closure queue is actively running belongs to
+		// the gateway's own git command, not a stale lock blocking closure.
+		const memoryGitIndexLock = this.#memory.queueDepth > 0 ? null : observeMemoryGitIndexLock(this.#memoryRoot, nowMs);
 		const monitors = this.#database.monitors.eventStageCounts();
 		const monitorFailures = gatesOnly
 			? []
@@ -458,7 +464,7 @@ export class RuntimeCycleProjector {
 			unknownDeliveryStates: unknownDeliveries,
 			unsettledByOrigin: unsettled,
 			memoryIntents: new Map(memory.map((r) => [r.state, r.n])),
-			memoryGitIndexLock: observeMemoryGitIndexLock(this.#memoryRoot, nowMs),
+			memoryGitIndexLock,
 			monitorStages: new Map(monitors.map((r) => [r.stage, r.n])),
 			monitorFailures,
 			monitorAuthoringLost: this.#database.monitors.authoringLossStreaks(
@@ -485,12 +491,13 @@ export class RuntimeCycleProjector {
 			latestCutoverAt,
 			addressedSinceCutover: this.#addressedSinceCutover(latestCutoverAt),
 			agentDisk: this.#agentDir === undefined ? null : observeAgentDisk(this.#agentDir),
-			gjcVersion: this.#gjcVersion(),
+			gjcVersion: this.#engine === "gjc" ? this.#gjcVersion() : undefined,
 			monitorTerminalStreak: this.#database.monitors.consecutiveTerminalFailures(),
 			brokerRespawnChurn: this.#brokerRespawnChurn(),
-			brokerExitRecord: this.#agentDir === undefined ? undefined : readBrokerExitRecordSync(this.#agentDir),
+			brokerExitRecord:
+				this.#engine === "gjc" && this.#agentDir !== undefined ? readBrokerExitRecordSync(this.#agentDir) : undefined,
 			brokerAgent:
-				this.#home === undefined || this.#agentDir === undefined
+				this.#engine !== "gjc" || this.#home === undefined || this.#agentDir === undefined
 					? null
 					: readBrokerAgentDrift({ home: this.#home, agentDir: this.#agentDir }),
 			slo: gatesOnly

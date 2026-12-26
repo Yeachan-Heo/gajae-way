@@ -10,6 +10,8 @@ import { MonitorRegistry } from "./monitors/registry";
 import { assertNoRestoreJournal } from "./offline";
 import { reapLeftoverWorkers } from "./ops/process-reaper";
 import { SloRecorder } from "./ops/slo";
+import { AgyClient, resolveAgyExecutable } from "./orchestrator/agy-client";
+import { AgySessionPort, inspectAgyModelOverrides } from "./orchestrator/agy-session-port";
 import {
 	type BrokerWaitOptions,
 	GlobalGjcClient,
@@ -19,7 +21,8 @@ import {
 } from "./orchestrator/broker";
 import { linkOpenEscalatedHoldNotices } from "./orchestrator/persona-session";
 import { sanitizeDiagnostic } from "./orchestrator/rebind";
-import { BrokerSessionPort } from "./orchestrator/session-port";
+import type { RuntimeBrokerClient } from "./orchestrator/runtime-client";
+import { BrokerSessionPort, type SessionPort } from "./orchestrator/session-port";
 import { verifySessionPrincipalToken } from "./orchestrator/session-principal";
 import { TailRunner } from "./orchestrator/tail-runner";
 import { PersonaLoader } from "./persona/persona";
@@ -61,7 +64,7 @@ export async function resolvePersonaWorkspace(home: string): Promise<string> {
 
 export interface BootedGateway extends GatewayServer {
 	/** The shared-broker client, so the daemon can report its outage state. */
-	readonly broker: GlobalGjcClient;
+	readonly broker: RuntimeBrokerClient;
 }
 
 export async function bootGateway(options: BootGatewayOptions = {}): Promise<BootedGateway> {
@@ -120,44 +123,85 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 		await assertNoRestoreJournal(config.home);
 
 		const layout = homeLayout(config.home);
-		let executable = options.broker?.executable;
-		if (executable === undefined) {
-			const path = layout.gjcExecutable();
-			try {
-				executable = await realpath(path);
-			} catch (error) {
-				throw new Error(`Pinned gjc executable cannot be resolved at ${path}: ${diagnostic(error)}`, { cause: error });
-			}
-		}
-		// Reap orphaned worker processes from previous boot epochs before accepting new work.
-		// This prevents stale relay processes from accumulating and blocking resources.
-		const reapResult = await reapLeftoverWorkers(config.home, {
-			gjcExecutable: executable,
-			gjcPrefix: options.broker?.executable === undefined ? layout.gjcPrefix : undefined,
-			brokerAgentDir: config.gjc.agentDir,
-		});
-		if (reapResult.found > 0) {
-			console.info(`process_reaper found=${reapResult.found} killed=${reapResult.killed} failed=${reapResult.failed}`);
-		}
 		const personaWorkspace = await resolvePersonaWorkspace(config.home);
-		const pinnedVersion = readPinnedGjcVersion();
 		let sloRecorder: SloRecorder | undefined;
-		const broker = new GlobalGjcClient({
-			...options.broker,
-			executable,
-			cwd: personaWorkspace,
-			agentDir: config.gjc.agentDir,
-			pinnedVersion,
-			// The effective host cap (persona default when unset), so the CLI pool
-			// is never smaller than the session hosts it serves.
-			maxPoolSize: config.sessions?.maxLiveHosts ?? DEFAULT_SESSIONS_MAX_LIVE_HOSTS,
-			onUnavailable: (at) => {
-				sloRecorder?.note("broker_unavailable", at);
-				options.broker?.onUnavailable?.(at);
-			},
-		});
+		let broker: RuntimeBrokerClient;
+		let gjcBroker: GlobalGjcClient | undefined;
+		let agyClient: AgyClient | undefined;
+
+		const engine = config.engine ?? "gjc";
+		const agyConfig = config.agy ?? { stateDir: layout.agyStateDir };
+		if (engine === "agy") {
+			await mkdir(agyConfig.stateDir, { recursive: true, mode: 0o700 });
+			const executable = options.broker?.executable ?? resolveAgyExecutable(agyConfig.executable);
+			agyClient = new AgyClient({
+				executable,
+				stateDir: agyConfig.stateDir,
+				gatewayHome: config.home,
+				cwd: personaWorkspace,
+				serverMode: agyConfig.serverMode,
+				spawn: options.broker?.spawn,
+				healthIntervalMs: options.broker?.healthIntervalMs,
+				healthProbeTimeoutMs: options.broker?.healthProbeTimeoutMs,
+				readinessAttempts: options.broker?.readinessAttempts,
+				readinessDelayMs: options.broker?.readinessDelayMs,
+				reconnectBackoff: options.broker?.reconnectBackoff,
+				liveOutageLimitMs: options.broker?.liveOutageLimitMs,
+				onLiveOutageExceeded: options.broker?.onLiveOutageExceeded,
+				log: options.broker?.log,
+				maxPoolSize: config.sessions?.maxLiveHosts ?? DEFAULT_SESSIONS_MAX_LIVE_HOSTS,
+				onUnavailable: (at) => {
+					sloRecorder?.note("broker_unavailable", at);
+					options.broker?.onUnavailable?.(at);
+				},
+			});
+			broker = agyClient;
+		} else {
+			let executable = options.broker?.executable;
+			if (executable === undefined) {
+				const path = layout.gjcExecutable();
+				try {
+					executable = await realpath(path);
+				} catch (error) {
+					throw new Error(`Pinned gjc executable cannot be resolved at ${path}: ${diagnostic(error)}`, {
+						cause: error,
+					});
+				}
+			}
+			// Reap orphaned worker processes from previous boot epochs before accepting new work.
+			// This prevents stale relay processes from accumulating and blocking resources.
+			const reapResult = await reapLeftoverWorkers(config.home, {
+				gjcExecutable: executable,
+				gjcPrefix: options.broker?.executable === undefined ? layout.gjcPrefix : undefined,
+				brokerAgentDir: config.gjc.agentDir,
+			});
+			if (reapResult.found > 0) {
+				console.info(
+					`process_reaper found=${reapResult.found} killed=${reapResult.killed} failed=${reapResult.failed}`,
+				);
+			}
+			const pinnedVersion = readPinnedGjcVersion();
+			gjcBroker = new GlobalGjcClient({
+				...options.broker,
+				executable,
+				cwd: personaWorkspace,
+				agentDir: config.gjc.agentDir,
+				pinnedVersion,
+				// The effective host cap (persona default when unset), so the CLI pool
+				// is never smaller than the session hosts it serves.
+				maxPoolSize: config.sessions?.maxLiveHosts ?? DEFAULT_SESSIONS_MAX_LIVE_HOSTS,
+				onUnavailable: (at) => {
+					sloRecorder?.note("broker_unavailable", at);
+					options.broker?.onUnavailable?.(at);
+				},
+			});
+			broker = gjcBroker;
+		}
+
+		const authority = { canonicalAgentDir: broker.agentDir, identity: `${engine}:${broker.agentDir}` };
 		const database = await Store.open(config.dbPath, {
 			canonicalAgentDir: broker.agentDir,
+			authority,
 			backupsDir: layout.backupsDir,
 			journalMode: config.sqlite?.journalMode,
 		});
@@ -165,9 +209,15 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 		sloRecorder = slo;
 		try {
 			database.replayJournal();
-			const authority = { canonicalAgentDir: broker.agentDir, identity: `gjc:${broker.agentDir}` }; // Note: broker.agentDir has been canonicalized by GlobalGjcClient
 			// Authority already checked in Store.open(); this assertion confirms immutability.
 			database.bindings.assertAuthority(authority);
+			if (agyClient) {
+				const inspected = await inspectAgyModelOverrides(database, config.gjc.agentDir, (line) => console.warn(line));
+				if (inspected.incompatible > 0)
+					console.info(
+						`agy_model_overrides checked=${inspected.checked} incompatible=${inspected.incompatible} action=preserved`,
+					);
+			}
 			// F92-C-P1-005: the Stage 0 floor is a boot gate, never an offline config check.
 			const client = broker;
 			await waitForBroker("preflight", () => client.preflight(), options.brokerWait);
@@ -193,27 +243,46 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 			const supervisor = broker;
 			const maxLiveHosts = config.sessions?.maxLiveHosts ?? DEFAULT_SESSIONS_MAX_LIVE_HOSTS;
 			const maxWorkLanes = config.work?.maxLanes ?? DEFAULT_WORK_MAX_LANES;
-			const tailRunner = new TailRunner({
-				// One resident `gjc sdk serve --stdio` relay per session: commands go
-				// down it, the turn's own content comes back up it. No polling.
-				stream: (sessionId) => supervisor.openStream(sessionId),
-				repo: personaWorkspace,
-				maxTailProcesses: Math.max(64, maxLiveHosts + maxWorkLanes + 64),
-				stallTimeoutMs: config.stallTimeoutMs,
-			});
 			const secretGuard = new SecretGuard({
 				...secretSourcesFromEnv(process.env, broker.agentDir, config.home),
 				sessionPrincipalVerifier: (candidate) => verifySessionPrincipalToken(database, candidate) !== undefined,
 			});
-			const sessionPort = new BrokerSessionPort({
-				gatewayHome: config.home,
-				database,
-				cli: broker.cli,
-				tailRunner,
-				authority,
-				brokerGeneration: () => supervisor.generation,
-				gjcVersion: () => supervisor.gjcVersion,
-			});
+			let sessionPort: SessionPort;
+			if (agyClient) {
+				sessionPort = new AgySessionPort({
+					gatewayHome: config.home,
+					workspace: personaWorkspace,
+					database,
+					client: agyClient,
+					config: agyConfig,
+					gjcAgentDir: config.gjc.agentDir,
+					authority,
+					stallTimeoutMs: config.stallTimeoutMs,
+					onSessionPrincipalDelivered: () => secretGuard.refreshSecrets(),
+				});
+			} else if (gjcBroker) {
+				const gjc = gjcBroker;
+				const tailRunner = new TailRunner({
+					// One resident `gjc sdk serve --stdio` relay per session: commands go
+					// down it, the turn's own content comes back up it. No polling.
+					stream: (sessionId) => gjc.openStream(sessionId),
+					repo: personaWorkspace,
+					maxTailProcesses: Math.max(64, maxLiveHosts + maxWorkLanes + 64),
+					stallTimeoutMs: config.stallTimeoutMs,
+				});
+				sessionPort = new BrokerSessionPort({
+					gatewayHome: config.home,
+					database,
+					cli: gjc.cli,
+					tailRunner,
+					authority,
+					brokerGeneration: () => gjc.generation,
+					gjcVersion: () => gjc.gjcVersion,
+					onSessionPrincipalDelivered: () => secretGuard.refreshSecrets(),
+				});
+			} else {
+				throw new Error("gateway boot missing broker client");
+			}
 			const close = async (reason?: string) => {
 				try {
 					if (restartRecorded) {

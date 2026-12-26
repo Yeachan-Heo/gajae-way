@@ -10,6 +10,7 @@ import {
 	GATEWAY_UNIT,
 	installPinnedGjcForServices,
 	installServices,
+	restartOrder,
 	restartStackCommands,
 	servicePinManifest,
 	serviceSpecs,
@@ -82,6 +83,36 @@ test("a linux install writes one bound systemd user unit per service", async () 
 				expect(unit).toContain("TimeoutStopSec=60s");
 			}
 		}
+	} finally {
+		await cleanup();
+	}
+});
+
+test("a linux agy install with the attached server keeps the broker unit without the gjc provisioning gate", async () => {
+	const { home, cleanup } = await configuredHome();
+	const binDir = join(home, "bin");
+	const written = new Map<string, string>();
+	try {
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }), "utf8");
+		await mkdir(binDir);
+		for (const spec of serviceSpecs()) await writeFile(join(binDir, spec.binary), "stub");
+		const paths = await installServices({
+			binDir,
+			platform: "linux",
+			unitDir: join(home, "units"),
+			env: { HOME: home, GAJAEWAY_HOME: home },
+			loginPathRunner: () => "/usr/bin:/bin",
+			writeFile: (path, contents) => {
+				written.set(path, contents);
+			},
+		});
+		const brokerPath = join(home, "units", BROKER_UNIT);
+		expect(paths).toContain(brokerPath);
+		expect(written.get(brokerPath)).not.toContain("ConditionPathExists=");
+		// The gateway still wants/orders the broker unit on agy installs.
+		const gateway = written.get(join(home, "units", GATEWAY_UNIT)) ?? "";
+		expect(gateway).toContain(`Wants=${BROKER_UNIT}`);
+		expect(gateway).toContain(`After=${BROKER_UNIT}`);
 	} finally {
 		await cleanup();
 	}
@@ -405,4 +436,97 @@ test("service repair fails closed when a bin dir other than this checkout has no
 		await rm(binDir, { recursive: true, force: true });
 		await rm(home, { recursive: true, force: true });
 	}
+});
+
+test("an embedded or external-server agy install removes a stale linux broker unit and drops gateway dependency", async () => {
+	const { home, cleanup } = await configuredHome();
+	const binDir = join(home, "bin");
+	const unitDir = join(home, "units");
+	const written = new Map<string, string>();
+	const commands: string[][] = [];
+	try {
+		await writeFile(
+			join(home, "config.json"),
+			JSON.stringify({ schemaVersion: 1, engine: "agy", agy: { serverMode: "embedded" } }),
+			"utf8",
+		);
+		await mkdir(binDir);
+		await mkdir(unitDir);
+		for (const spec of serviceSpecs()) await writeFile(join(binDir, spec.binary), "stub");
+		const brokerPath = join(unitDir, BROKER_UNIT);
+		await writeFile(brokerPath, "[Service]\n", "utf8");
+		const paths = await installServices({
+			binDir,
+			platform: "linux",
+			unitDir,
+			env: { HOME: home, GAJAEWAY_HOME: home },
+			loginPathRunner: () => "/usr/bin:/bin",
+			writeFile: (path, contents) => {
+				written.set(path, contents);
+			},
+			run: async (command) => {
+				commands.push([...command]);
+				return 0;
+			},
+		});
+		expect(paths).not.toContain(brokerPath);
+		expect(await Bun.file(brokerPath).exists()).toBe(false);
+		expect(commands).toContainEqual(["systemctl", "--user", "disable", "--now", BROKER_UNIT]);
+		expect(commands).toContainEqual(["systemctl", "--user", "daemon-reload"]);
+		const gateway = written.get(join(unitDir, GATEWAY_UNIT)) ?? "";
+		expect(gateway).not.toContain(`Wants=${BROKER_UNIT}`);
+		expect(gateway).not.toContain(`After=${BROKER_UNIT}`);
+	} finally {
+		await cleanup();
+	}
+});
+
+test("an external-server agy install unloads and removes a stale darwin broker launch agent", async () => {
+	const { home, cleanup } = await configuredHome();
+	const binDir = join(home, "bin");
+	const agentsDir = join(home, "agents");
+	const written = new Map<string, string>();
+	const commands: string[][] = [];
+	try {
+		await writeFile(
+			join(home, "config.json"),
+			JSON.stringify({ schemaVersion: 1, engine: "agy", agy: { attachExternalServer: true } }),
+			"utf8",
+		);
+		await mkdir(binDir);
+		await mkdir(agentsDir);
+		for (const spec of serviceSpecs()) await writeFile(join(binDir, spec.binary), "stub");
+		const brokerPath = join(agentsDir, "dev.gajaeway.broker.plist");
+		await writeFile(brokerPath, "<plist/>", "utf8");
+		const paths = await installServices({
+			binDir,
+			platform: "darwin",
+			launchAgentsDir: agentsDir,
+			uid: 501,
+			env: { HOME: home, GAJAEWAY_HOME: home, SHELL: "/bin/sh" },
+			loginPathRunner: () => "/usr/bin:/bin",
+			writeFile: (path, contents) => {
+				written.set(path, contents);
+			},
+			run: async (command) => {
+				commands.push([...command]);
+				return 0;
+			},
+		});
+		expect(paths).not.toContain(brokerPath);
+		expect(await Bun.file(brokerPath).exists()).toBe(false);
+		expect(commands).toEqual([
+			["launchctl", "print", "gui/501/dev.gajaeway.broker"],
+			["launchctl", "bootout", "gui/501/dev.gajaeway.broker"],
+		]);
+	} finally {
+		await cleanup();
+	}
+});
+
+test("restart commands and order omit the broker for embedded/external agy server modes", () => {
+	expect(restartStackCommands("linux", undefined, { skipBrokerUnit: true })).toEqual([
+		["systemctl", "--user", "restart", GATEWAY_UNIT],
+	]);
+	expect(restartOrder("darwin", { skipBrokerUnit: true }).map((spec) => spec.id)).not.toContain("broker");
 });

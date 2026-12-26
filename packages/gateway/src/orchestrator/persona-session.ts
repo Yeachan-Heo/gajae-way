@@ -10062,7 +10062,7 @@ function isStructuredModelNotFoundFailure(error: unknown): boolean {
  */
 function isNonTransientPresetFailure(error: unknown): boolean {
 	const code = sdkStatusErrorCode(error);
-	return code === "invalid_preset" || code === "invalid_input" || code === "internal";
+	return code === "invalid_preset" || code === "invalid_model" || code === "invalid_input" || code === "internal";
 }
 
 /** Keeps raw platform identifiers in SQLite and derives a safe, fixed-length SDK client reference. */

@@ -83,6 +83,7 @@ import {
 	installPinnedGjcForServices,
 	installServices,
 	launchAgentBootstrapCommand,
+	readServiceEngineConfig,
 	type ServicePlatform,
 	servicePinManifest,
 	serviceUsage,
@@ -310,7 +311,10 @@ export async function restartGatewayService(options: RestartGatewayServiceOption
 }
 
 export interface MainOptions {
-	readonly services?: Pick<InstallServicesOptions, "loginPathRunner" | "writeFile"> & {
+	readonly services?: Pick<
+		InstallServicesOptions,
+		"loginPathRunner" | "writeFile" | "run" | "uid" | "reloadSystemd"
+	> & {
 		gjcInstallRunner?: GjcInstallRunner;
 	};
 	/** Test seams for `setup`: the platform fetch and the prompter. */
@@ -2181,12 +2185,19 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 					throw error;
 				});
 				try {
-					const gjcVersion = await installPinnedGjcForServices({
-						home,
-						manifestPath: servicePinManifest(service.binDir),
-						...(options.services?.gjcInstallRunner === undefined ? {} : { runner: options.services.gjcInstallRunner }),
-					});
-					console.log(`installed pinned gjc ${gjcVersion}`);
+					const engineConfig = await readServiceEngineConfig(home);
+					if (engineConfig.engine === "agy") {
+						console.log("configured engine is agy; skipping pinned gjc install");
+					} else {
+						const gjcVersion = await installPinnedGjcForServices({
+							home,
+							manifestPath: servicePinManifest(service.binDir),
+							...(options.services?.gjcInstallRunner === undefined
+								? {}
+								: { runner: options.services.gjcInstallRunner }),
+						});
+						console.log(`installed pinned gjc ${gjcVersion}`);
+					}
 					const written = await installServices({
 						binDir: service.binDir,
 						...(service.launchAgentsDir === undefined ? {} : { launchAgentsDir: service.launchAgentsDir }),

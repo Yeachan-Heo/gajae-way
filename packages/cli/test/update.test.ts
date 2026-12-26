@@ -936,6 +936,82 @@ describe("runUpdate", () => {
 			await rm(home, { recursive: true, force: true });
 		}
 	});
+
+	test("an agy update skips gjc installation and pin flipping when restarting is skipped", async () => {
+		const dir = await binDirWith("0.1.1", ["gajaeway", "gajaeway-gateway"]);
+		const home = await homeWithConfig();
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }), "utf8");
+		let gjcRunnerCalls = 0;
+		try {
+			const result = await runUpdate({
+				args: { check: false, force: false, noRestart: true, binDir: dir },
+				home,
+				deps: {
+					fetchLatestRelease: async () => release("v0.2.0", [DARWIN_ASSET]),
+					downloadAsset: noBytes,
+					extractTarball: async (_tarball, intoDir) => {
+						await writeFile(join(intoDir, "package.json"), JSON.stringify({ name: "gajaeway-release" }), "utf8");
+						for (const name of CORE_BINARIES) await stagedBinary(intoDir, name, `staged-${name}`);
+					},
+					gjcInstallRunner: async () => {
+						gjcRunnerCalls++;
+						throw new Error("agy must not invoke bun install for gjc");
+					},
+					serviceOptions: serviceOptions(home),
+					platform: "darwin",
+					arch: "arm64",
+				},
+			});
+			expect(result.installed).toEqual(["gajaeway", "gajaeway-gateway"]);
+			expect(result.restartSkipped).toBe(true);
+			expect(gjcRunnerCalls).toBe(0);
+			await expect(stat(homeLayout(home).gjcPrefix)).rejects.toMatchObject({ code: "ENOENT" });
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("an agy update queues the restart without a gjc pin version", async () => {
+		const dir = await binDirWith("0.1.1", ["gajaeway", "gajaeway-gateway"]);
+		const home = await homeWithConfig();
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }), "utf8");
+		let gjcRunnerCalls = 0;
+		let receivedGjcVersion: string | undefined = "unset";
+		try {
+			const result = await runUpdate({
+				args: { check: false, force: false, noRestart: false, binDir: dir },
+				home,
+				deps: {
+					fetchLatestRelease: async () => release("v0.2.0", [DARWIN_ASSET]),
+					downloadAsset: noBytes,
+					extractTarball: async (_tarball, intoDir) => {
+						await writeFile(join(intoDir, "package.json"), JSON.stringify({ name: "gajaeway-release" }), "utf8");
+						for (const name of CORE_BINARIES) await stagedBinary(intoDir, name, `staged-${name}`);
+					},
+					gjcInstallRunner: async () => {
+						gjcRunnerCalls++;
+						throw new Error("agy must not invoke bun install for gjc");
+					},
+					serviceOptions: serviceOptions(home),
+					queueRestart: async (_home: string, _binDir: string, _trigger: string, gjcVersion?: string) => {
+						receivedGjcVersion = gjcVersion;
+						return { receiptId: "r-agy", supervisorPid: 42 };
+					},
+					platform: "darwin",
+					arch: "arm64",
+				},
+			});
+			expect(result.installed).toEqual(["gajaeway", "gajaeway-gateway"]);
+			expect(result.restartQueued).toBe("r-agy");
+			expect(gjcRunnerCalls).toBe(0);
+			expect(receivedGjcVersion).toBeUndefined();
+			await expect(stat(homeLayout(home).gjcPrefix)).rejects.toMatchObject({ code: "ENOENT" });
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+			await rm(home, { recursive: true, force: true });
+		}
+	});
 });
 
 describe("update dispatch through main", () => {
@@ -1037,6 +1113,53 @@ describe("update dispatch through main", () => {
 			await holder.release();
 			await rm(dir, { recursive: true, force: true });
 			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	test("an agy embedded update removes a stale broker unit and never enables it", async () => {
+		const dir = await mkdtemp(join(tmpdir(), "gajaeway-update-agy-bin-"));
+		for (const name of ["gajaeway", "gajaeway-gateway"]) await writeFile(join(dir, name), `old-${name}`);
+		await writeFile(join(dir, ".gajaeway-release"), "0.1.1\n");
+		const home = await homeWithConfig();
+		const unitDir = join(home, "units");
+		const serviceCommands: string[][] = [];
+		try {
+			await mkdir(unitDir, { recursive: true });
+			await writeFile(join(unitDir, "gajaeway-broker.service"), "stale broker unit", "utf8");
+			await mkdir(join(home, "broker", "provision"), { recursive: true });
+			await writeFile(join(home, "broker", "provision", "manifest.json"), "{}", "utf8");
+			await writeFile(
+				join(home, "config.json"),
+				JSON.stringify({ schemaVersion: 1, engine: "agy", agy: { serverMode: "embedded" } }),
+				"utf8",
+			);
+			const result = await runUpdate({
+				args: { check: false, force: false, noRestart: false, binDir: dir },
+				home,
+				deps: {
+					fetchLatestRelease: async () => release("v0.2.0", [releaseAssetName("linux", "arm64")]),
+					downloadAsset: noBytes,
+					extractTarball: extractorFor(CORE_BINARIES.map((name) => ({ name, marker: `staged-${name}` }))),
+					serviceOptions: serviceOptions(home),
+					serviceRunner: async (command) => {
+						serviceCommands.push([...command]);
+						return 0;
+					},
+					queueRestart: async () => ({ receiptId: "r-agy-embedded", supervisorPid: 42 }),
+					platform: "linux",
+					arch: "arm64",
+				},
+			});
+			expect(result.restartQueued).toBe("r-agy-embedded");
+			expect(result.brokerNotEnabled).toBe(false);
+			await expect(stat(join(unitDir, "gajaeway-broker.service"))).rejects.toMatchObject({ code: "ENOENT" });
+			expect(serviceCommands).toContainEqual(["systemctl", "--user", "disable", "--now", "gajaeway-broker.service"]);
+			const enables = serviceCommands.filter((command) => command[2] === "enable");
+			expect(enables).toHaveLength(1);
+			expect(enables[0]).toEqual(["systemctl", "--user", "enable", "gajaeway-gateway.service"]);
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+			await rm(home, { recursive: true, force: true });
 		}
 	});
 });

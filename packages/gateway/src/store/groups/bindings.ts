@@ -579,14 +579,10 @@ export class BindingsGroup {
 		this.setAuthority(tx, authority);
 	}
 
-	assertInitialAuthority(tx: WriteTx, canonicalAgentDir: string, populated: () => boolean): void {
-		if (
-			!isAbsolute(canonicalAgentDir) ||
-			normalize(canonicalAgentDir) !== canonicalAgentDir ||
-			canonicalAgentDir.includes("\0")
-		)
-			throw new BrokerAuthorityError("invalid_authority");
-		const expected: BrokerAuthority = { canonicalAgentDir, identity: `gjc:${canonicalAgentDir}` };
+	assertInitialAuthority(tx: WriteTx, target: string | BrokerAuthority, populated: () => boolean): void {
+		const expected: BrokerAuthority =
+			typeof target === "string" ? { canonicalAgentDir: target, identity: `gjc:${target}` } : target;
+		brokerAuthorityKey(expected);
 		const current = this.brokerAuthority();
 		if (current !== null) {
 			if (brokerAuthorityKey(current) !== brokerAuthorityKey(expected))
@@ -796,6 +792,13 @@ export class BindingsGroup {
 			readonly targetAuthority: BrokerAuthority;
 			readonly evidence: string;
 			readonly disposition?: "quarantine";
+			/**
+			 * Per-conversation model overrides the target engine cannot consume. They
+			 * are cleared in the same transaction as the authority change, so a fresh
+			 * authority can never read a previous engine's selector as its own profile
+			 * or model id. An override valid for both engines is left untouched.
+			 */
+			readonly invalidateModelOverrides?: readonly string[];
 		},
 	): string {
 		const target = brokerAuthorityKey(input.targetAuthority);
@@ -924,6 +927,7 @@ export class BindingsGroup {
 			"INSERT INTO broker_retired_sessions(session_id, cutover_id) VALUES (?, ?) ON CONFLICT(session_id) DO NOTHING",
 		);
 		for (const sessionId of retired) retire.run(tx, sessionId, id);
+		for (const originKey of input.invalidateModelOverrides ?? []) this.modelClear(tx, originKey);
 		this.#db.prepare("UPDATE sessions SET epoch = epoch + 1, gjc_session_id = '', turn_count = 0").run(tx);
 		this.setAuthority(tx, input.targetAuthority);
 		return id;
@@ -943,6 +947,35 @@ export class BindingsGroup {
 		const parsed = parseModelSelection(selection);
 		if (!parsed) return undefined;
 		return { selection: parsed, ...(row.set_by === null ? {} : { setBy: row.set_by }), updatedAt: row.updated_at };
+	}
+
+	modelOverrides(): Array<{ readonly originKey: string } & ConversationModelRecord> {
+		const rows = this.#db
+			.prepare("SELECT origin_key, selection_json, set_by, updated_at FROM conversation_model ORDER BY origin_key")
+			.all() as Array<{
+			origin_key: string;
+			selection_json: string;
+			set_by: string | null;
+			updated_at: string;
+		}>;
+		const overrides: Array<{ readonly originKey: string } & ConversationModelRecord> = [];
+		for (const row of rows) {
+			let selection: unknown;
+			try {
+				selection = JSON.parse(row.selection_json);
+			} catch {
+				continue;
+			}
+			const parsed = parseModelSelection(selection);
+			if (!parsed) continue;
+			overrides.push({
+				originKey: row.origin_key,
+				selection: parsed,
+				...(row.set_by === null ? {} : { setBy: row.set_by }),
+				updatedAt: row.updated_at,
+			});
+		}
+		return overrides;
 	}
 
 	modelSet(tx: WriteTx, originKey: string, selection: GjcModelSelection, setBy?: string): void {

@@ -400,4 +400,42 @@ describe("foreground broker host", () => {
 		expect(await runBrokerHost(await configFor(f))).toBe(0);
 		expect(await readFile(fake.argsPath, "utf8")).toContain("sdk\nbroker\nrun\n");
 	});
+	test("agy broker host refuses embedded and external-server modes", async () => {
+		const f = await fixture();
+		const originalError = console.error;
+		const errors: string[] = [];
+		console.error = (...args: unknown[]) => {
+			errors.push(args.map(String).join(" "));
+		};
+		try {
+			await writeFile(
+				join(f.home, "config.json"),
+				JSON.stringify({
+					schemaVersion: 1,
+					engine: "agy",
+					agy: { stateDir: join(f.home, "agy"), serverMode: "embedded" },
+				}),
+				"utf8",
+			);
+			expect(await runBrokerHost(await configFor(f))).toBe(1);
+			expect(errors.some((line) => line.includes("broker_host_refused") && line.includes("serverMode=embedded"))).toBe(
+				true,
+			);
+
+			errors.length = 0;
+			await writeFile(
+				join(f.home, "config.json"),
+				JSON.stringify({
+					schemaVersion: 1,
+					engine: "agy",
+					agy: { stateDir: join(f.home, "agy"), attachExternalServer: true },
+				}),
+				"utf8",
+			);
+			expect(await runBrokerHost(await configFor(f))).toBe(1);
+			expect(errors.some((line) => line.includes("attachExternalServer=true"))).toBe(true);
+		} finally {
+			console.error = originalError;
+		}
+	});
 });

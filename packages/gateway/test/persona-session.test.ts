@@ -9438,7 +9438,7 @@ test("preset transient model.set failures still retry instead of terminating imm
 	);
 });
 
-for (const errorCode of ["invalid_preset", "internal"] as const) {
+for (const errorCode of ["invalid_preset", "invalid_model", "internal"] as const) {
 	test(`preset model failure with ${errorCode} code ends after MAX_PRESET_FAILURE_ATTEMPTS with one notice`, async () => {
 		const preset = { preset: `preset-${errorCode}` };
 		class PresetFailurePort extends ScriptedSessionPort {

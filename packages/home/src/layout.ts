@@ -27,6 +27,8 @@ export interface HomeLayout {
 	readonly leasesDir: string;
 	lease(name: LeaseName): string;
 	readonly brokerAgentDir: string;
+	readonly agyStateDir: string;
+	readonly agyTempDir: string;
 	readonly brokerProvisionDir: string;
 	readonly brokerProvisionManifest: string;
 	readonly backupsDir: string;
@@ -51,6 +53,8 @@ export function homeLayout(home: string): HomeLayout {
 		leasesDir,
 		lease: (name) => join(leasesDir, name),
 		brokerAgentDir: join(brokerDir, "agent"),
+		agyStateDir: join(brokerDir, "agy"),
+		agyTempDir: join(home, "tmp", "agy"),
 		brokerProvisionDir,
 		brokerProvisionManifest: join(brokerProvisionDir, "manifest.json"),
 		backupsDir: join(home, "backups"),

@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
-import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { acquireLease, homeLayout } from "@gajae-gateway/home";
@@ -160,6 +160,44 @@ test("a corrupt record is exported as invalid before settlement refuses it", asy
 	}
 });
 
+test("agy cutover accepts a symlinked configured stateDir by comparing canonical paths", async () => {
+	const root = await mkdtemp(join(tmpdir(), "gajaeway-cutover-agy-"));
+	homes.push(root);
+	const home = join(root, "home");
+	const oldState = join(root, "old-state");
+	const targetState = join(root, "target-state");
+	const linkedState = join(root, "linked-state");
+	await Promise.all([mkdir(home), mkdir(oldState), mkdir(targetState)]);
+	await symlink(targetState, linkedState);
+	await writeFile(
+		join(home, "config.json"),
+		JSON.stringify({ schemaVersion: 1, engine: "agy", agy: { stateDir: linkedState } }),
+	);
+	const config = await loadConfig({ home });
+	const layout = homeLayout(home);
+	const database = await Store.open(layout.db, { canonicalAgentDir: await realpath(oldState) });
+	database.close();
+	const log = console.log;
+	const error = console.error;
+	console.log = () => {};
+	console.error = () => {};
+	try {
+		expect(await runCutover({ config, agentDir: targetState })).toBe(0);
+	} finally {
+		console.log = log;
+		console.error = error;
+	}
+	const current = await Store.openReadonly(layout.db);
+	try {
+		expect(current.bindings.authority).toEqual({
+			canonicalAgentDir: await realpath(targetState),
+			identity: `agy:${await realpath(targetState)}`,
+		});
+	} finally {
+		current.close();
+	}
+});
+
 test("administrative cutover refuses a non-latest schema without migrating it", async () => {
 	const f = await fixture();
 	const raw = new Database(f.layout.db);
@@ -173,5 +211,40 @@ test("administrative cutover refuses a non-latest schema without migrating it", 
 		expect(readonly.schemaVersion).toBe(43);
 	} finally {
 		readonly.close();
+	}
+});
+
+test("a fresh GJC authority never consumes an AGY selector as a profile id", async () => {
+	const f = await fixture();
+	await writeFile(
+		join(f.targetAgent, "models.yml"),
+		["profiles:", "  sol-balanced:", "    model_mapping: { default: 'openai-codex/gpt-6-luna:high' }"].join("\n"),
+	);
+	const writable = await Store.open(f.layout.db, { canonicalAgentDir: await realpath(f.oldAgent) });
+	writable.transaction((tx) => {
+		// The AGY selector an earlier build wrote back after resolving `agy-balanced`.
+		writable.bindings.modelSet(tx, "discord:channel:agy-selector", { preset: "gemini-4-pro:high" }, "agy-migration");
+		// A profile the target GJC catalog can resolve, and an explicit selector.
+		writable.bindings.modelSet(tx, "discord:channel:gjc-profile", { preset: "sol-balanced" }, "owner");
+		writable.bindings.modelSet(tx, "discord:channel:gjc-selector", "openai/gpt-6-luna", "owner");
+	});
+	writable.close();
+	const log = console.log;
+	const info = console.info;
+	console.log = () => {};
+	console.info = () => {};
+	try {
+		expect(await runCutover({ config: f.config, agentDir: f.targetAgent })).toBe(0);
+	} finally {
+		console.log = log;
+		console.info = info;
+	}
+	const current = await Store.openReadonly(f.layout.db);
+	try {
+		expect(current.bindings.modelGet("discord:channel:agy-selector")).toBeUndefined();
+		expect(current.bindings.modelGet("discord:channel:gjc-profile")?.selection).toEqual({ preset: "sol-balanced" });
+		expect(current.bindings.modelGet("discord:channel:gjc-selector")?.selection).toBe("openai/gpt-6-luna");
+	} finally {
+		current.close();
 	}
 });
