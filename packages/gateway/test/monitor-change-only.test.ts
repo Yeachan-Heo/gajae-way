@@ -2,10 +2,11 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { OriginRef } from "@gajae-gateway/protocol";
+import { type OriginRef, originKey } from "@gajae-gateway/protocol";
 import type { GatewayConfig } from "../src/config";
 import { MONITOR_AUTHORING_HEADER } from "../src/monitors/propagate";
 import { MonitorRegistry } from "../src/monitors/registry";
+import { KO_CATALOG } from "../src/server/localization";
 import { type GatewayServer, startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
 import { attachTestBrokerOwnership, sessionPortFromResponder } from "./session-port.fake";
@@ -349,7 +350,8 @@ for (const [label, invalid] of [
 		const [eventId] = await ctx.submit({ ...fact("42"), ...invalid });
 		if (!eventId) throw new Error("expected an observation");
 		expect(ctx.deliveries()).toHaveLength(0);
-		expect(ctx.db.monitors.eventGet(eventId)?.stage).toBe("failed");
+		// Off-contract metadata is a protocol-invalid response: held, never replayed.
+		expect(ctx.db.monitors.eventGet(eventId)?.stage).toBe("failed_no_retry");
 		expect(ctx.db.monitors.failure(eventId)).toBeDefined();
 		expect(ctx.db.monitors.authoredOutput(eventId)).toBeUndefined();
 		expect(ctx.db.monitors.authoredFact(eventId)).toBeUndefined();
@@ -388,4 +390,78 @@ test("startup recovery reserves a persisted fact, then confirmation suppresses a
 	if (!repeat) throw new Error("expected a repeat observation");
 	expect(ctx.db.monitors.eventGet(repeat)?.stage).toBe("authored_no_delivery");
 	expect(ctx.deliveries()).toHaveLength(1);
+});
+
+test("a language-withheld change-only note does not consume its fact revision", async () => {
+	const ctx = await setupTestGateway(undefined, (db) => {
+		db.transaction((tx) =>
+			db.inbox.enqueue(tx, {
+				messageId: "ko-human",
+				originKey: originKey(target),
+				originRefJson: JSON.stringify(target),
+				body: "한국어로 결과를 보고해 주세요.",
+			}),
+		);
+	});
+	const withheld = { ...fact("42"), note: "修正内容と判定結果の独立確認も始めました。" };
+	const [withheldEventId] = await ctx.submit(withheld);
+	expect(ctx.deliveries()).toHaveLength(1);
+	const [notice] = ctx.deliveries();
+	if (!notice) throw new Error("expected a notice delivery");
+	expect(JSON.parse(notice.payload_json).text).toBe(KO_CATALOG["reply.withheld.language"]);
+	await ctx.confirm(notice.delivery_id);
+	expect(ctx.db.monitors.eventGet(withheldEventId!)?.stage).toBe("delivered");
+	const safe = { ...fact("42"), note: "수정 내용과 판정 결과를 확인했습니다." };
+	const [safeEventId] = await ctx.submit(safe);
+	expect(ctx.deliveries()).toHaveLength(2);
+	const success = ctx.deliveries().find((row) => row.delivery_id !== notice.delivery_id);
+	if (!success) throw new Error("expected the same fact to deliver after a safe note");
+	expect(JSON.parse(success.payload_json).text).toBe(safe.note);
+	await ctx.confirm(success.delivery_id);
+	expect(ctx.db.monitors.eventGet(safeEventId!)?.stage).toBe("delivered");
+});
+
+test("stored-output recovery withholds a violating fact without consuming its revision", async () => {
+	const entry = fact("42");
+	const note = "修正内容と判定結果の独立確認も始めました。";
+	let seededEventId = "";
+	const ctx = await setupTestGateway(undefined, (db, monitor) => {
+		seededEventId = crypto.randomUUID();
+		db.transaction((tx) => {
+			db.inbox.enqueue(tx, {
+				messageId: "ko-recovery-human",
+				originKey: originKey(target),
+				originRefJson: JSON.stringify(target),
+				body: "한국어로 결과를 보고해 주세요.",
+			});
+			db.monitors.eventCreate(tx, {
+				eventId: seededEventId,
+				monitorId: monitor.monitorId,
+				eventType: "status.changed",
+				payloadJson: JSON.stringify({ ...entry, note }),
+				firedAt: new Date().toISOString(),
+			});
+			expect(
+				db.monitors.authorFenced(tx, seededEventId, "", note, false, Date.now(), {
+					factKey: entry.factKey,
+					revision: entry.revision,
+				}),
+			).toBe(true);
+		});
+	});
+	const recovered = await waitFor(() => ctx.deliveries()[0], "recovered delivery");
+	expect(JSON.parse(recovered.payload_json).text).toBe(KO_CATALOG["reply.withheld.language"]);
+	expect(ctx.db.monitors.authoredFact(seededEventId)).toEqual({
+		factKey: entry.factKey,
+		revision: entry.revision,
+	});
+	await ctx.confirm(recovered.delivery_id);
+	const safe = { ...fact("42"), note: "수정 내용과 판정 결과를 확인했습니다." };
+	const [safeEventId] = await ctx.submit(safe);
+	expect(ctx.deliveries()).toHaveLength(2);
+	const success = ctx.deliveries().find((row) => row.delivery_id !== recovered.delivery_id);
+	if (!success) throw new Error("expected the withheld fact revision to remain deliverable");
+	expect(JSON.parse(success.payload_json).text).toBe(safe.note);
+	await ctx.confirm(success.delivery_id);
+	expect(ctx.db.monitors.eventGet(safeEventId!)?.stage).toBe("delivered");
 });

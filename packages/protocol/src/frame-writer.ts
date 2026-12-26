@@ -11,8 +11,8 @@ export interface OrderedFrameWriterOptions {
 	readonly maxQueuedBytes?: number;
 }
 
-const DEFAULT_MAX_QUEUED_FRAMES = 256;
-const DEFAULT_MAX_QUEUED_BYTES = 4 * 1024 * 1024;
+const DEFAULT_MAX_QUEUED_FRAMES = 8_192;
+const DEFAULT_MAX_QUEUED_BYTES = 32 * 1024 * 1024;
 
 /**
  * Serializes complete protocol frames onto a byte-oriented stream.
@@ -23,7 +23,11 @@ const DEFAULT_MAX_QUEUED_BYTES = 4 * 1024 * 1024;
  */
 export class OrderedFrameWriter {
 	#closed = false;
-	#tail: Promise<void> = Promise.resolve();
+	#pumping = false;
+	#queue: Array<Uint8Array | undefined> = [];
+	#head = 0;
+	#settledPromise: Promise<void> = Promise.resolve();
+	#settledResolve: (() => void) | undefined;
 	#resume: (() => void) | undefined;
 	#queuedFrames = 0;
 	#queuedBytes = 0;
@@ -41,7 +45,12 @@ export class OrderedFrameWriter {
 
 	write(frame: Frame): void {
 		if (this.#closed) return;
-		const bytes = Buffer.from(encodeFrame(frame), "utf8");
+		this.writeEncoded(Buffer.from(encodeFrame(frame), "utf8"));
+	}
+
+	/** Enqueues already-encoded NDJSON frame bytes (avoids redundant serialization on broadcasts). */
+	writeEncoded(bytes: Uint8Array): void {
+		if (this.#closed) return;
 		if (
 			!Number.isInteger(this.#maxQueuedFrames) ||
 			this.#maxQueuedFrames < 1 ||
@@ -55,17 +64,17 @@ export class OrderedFrameWriter {
 		}
 		this.#queuedFrames++;
 		this.#queuedBytes += bytes.byteLength;
-		const operation = this.#tail.then(async () => {
-			try {
-				await this.#flush(bytes);
-			} finally {
-				this.#queuedFrames--;
-				this.#queuedBytes -= bytes.byteLength;
-			}
-		});
-		this.#tail = operation.catch((error: unknown) => {
-			this.fail(error);
-		});
+		this.#queue.push(bytes);
+		if (!this.#pumping) {
+			this.#pumping = true;
+			this.#settledPromise = new Promise<void>((resolve) => {
+				this.#settledResolve = resolve;
+			});
+			// Defer to a microtask so callers see the same async scheduling semantics as prior Promise-chained writes.
+			queueMicrotask(() => {
+				void this.#pump();
+			});
+		}
 	}
 
 	drain(): void {
@@ -77,6 +86,10 @@ export class OrderedFrameWriter {
 	fail(error: unknown): void {
 		if (this.#closed) return;
 		this.#closed = true;
+		this.#queue.length = 0;
+		this.#head = 0;
+		this.#queuedFrames = 0;
+		this.#queuedBytes = 0;
 		const resume = this.#resume;
 		this.#resume = undefined;
 		resume?.();
@@ -96,6 +109,10 @@ export class OrderedFrameWriter {
 	close(): void {
 		if (this.#closed) return;
 		this.#closed = true;
+		this.#queue.length = 0;
+		this.#head = 0;
+		this.#queuedFrames = 0;
+		this.#queuedBytes = 0;
 		const resume = this.#resume;
 		this.#resume = undefined;
 		resume?.();
@@ -111,7 +128,40 @@ export class OrderedFrameWriter {
 	}
 
 	async settled(): Promise<void> {
-		await this.#tail;
+		await this.#settledPromise;
+	}
+
+	async #pump(): Promise<void> {
+		try {
+			while (!this.#closed && this.#head < this.#queue.length) {
+				const bytes = this.#queue[this.#head];
+				this.#queue[this.#head++] = undefined;
+				if (this.#head > 64 && this.#head * 2 >= this.#queue.length) {
+					this.#queue = this.#queue.slice(this.#head);
+					this.#head = 0;
+				}
+				if (!bytes) continue;
+				try {
+					await this.#flush(bytes);
+				} finally {
+					if (!this.#closed) {
+						this.#queuedFrames--;
+						this.#queuedBytes -= bytes.byteLength;
+					}
+				}
+			}
+		} catch (error: unknown) {
+			this.fail(error);
+		} finally {
+			if (this.#head >= this.#queue.length) {
+				this.#queue.length = 0;
+				this.#head = 0;
+			}
+			this.#pumping = false;
+			const resolve = this.#settledResolve;
+			this.#settledResolve = undefined;
+			resolve?.();
+		}
 	}
 
 	async #flush(bytes: Uint8Array): Promise<void> {

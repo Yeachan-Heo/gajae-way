@@ -3,6 +3,7 @@ import { lstatSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
 import { parseLaneJobRecord } from "@gajae-gateway/subsession";
+import { withMainThreadOperation } from "../main-thread-activity";
 import { isSqliteJournalMode, SQLITE_JOURNAL_MODES, type SqliteJournalMode } from "../sqlite-journal";
 import { BrokerAuthorityError, DatabaseStartupError } from "./errors";
 import { BindingsGroup } from "./groups/bindings";
@@ -50,6 +51,7 @@ const AUTHORITY_CENSUS_TABLES = [
 	"conversation_context",
 	"lane_jobs",
 	"monitor_failures",
+	"monitor_first_attempt_bind_observations",
 	"monitor_slots",
 	"dispatch_leases",
 	"conversation_context_state",
@@ -69,10 +71,17 @@ const AUTHORITY_CENSUS_TABLES = [
 	"broker_operations",
 ] as const;
 
+const HIGH_SCALE_SQLITE_PRAGMAS =
+	"PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL; PRAGMA journal_size_limit = 67108864; PRAGMA cache_size = -65536; PRAGMA temp_store = MEMORY; PRAGMA mmap_size = 268435456; PRAGMA wal_autocheckpoint = 4000; PRAGMA analysis_limit = 1000;";
+const READONLY_SQLITE_PRAGMAS =
+	"PRAGMA busy_timeout = 5000; PRAGMA cache_size = -65536; PRAGMA temp_store = MEMORY; PRAGMA mmap_size = 268435456;";
+const GROUP_STATEMENT_CACHE_LIMIT = 512;
+
 export class StoreCore {
 	readonly #database: Database;
 	readonly #backupsDir: string | undefined;
 	readonly #work: WorkGroup;
+	readonly #groupDbs = new Map<OwnerGroup, GroupDb>();
 	#serial = 0;
 	#active: WriteTx | undefined;
 
@@ -97,13 +106,15 @@ export class StoreCore {
 				throw new Error(
 					`SQLite journal_mode is ${actualJournalMode ?? "unknown"}, expected ${journalMode.toLowerCase()}`,
 				);
-			database.exec("PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL; PRAGMA journal_size_limit = 67108864;");
+			database.exec(HIGH_SCALE_SQLITE_PRAGMAS);
 			database.exec(
 				"CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL); CREATE TABLE IF NOT EXISTS broker_authority (singleton INTEGER PRIMARY KEY CHECK(singleton = 1), authority_key TEXT NOT NULL);",
 			);
 			if (options.canonicalAgentDir !== undefined) core.assertInitialAuthority(options.canonicalAgentDir);
-			core.migrate();
-			core.integrityCheck();
+			withMainThreadOperation("sqlite.migrate", () => core.migrate());
+			const quickDetail = core.quickCheckDetail();
+			if (quickDetail !== "ok")
+				throw new DatabaseStartupError("integrity_check_failed", `SQLite quick_check failed: ${quickDetail}`);
 			core.enableAutoVacuum();
 			return core;
 		} catch (error) {
@@ -113,7 +124,13 @@ export class StoreCore {
 	}
 
 	static async openReadonly(path: string): Promise<StoreCore> {
-		return new StoreCore(new Database(path, { readonly: true }));
+		const database = new Database(path, { readonly: true });
+		try {
+			database.exec(READONLY_SQLITE_PRAGMAS);
+		} catch {
+			// Best-effort read pragmas; readonly connections may reject pragmas on locked/special paths.
+		}
+		return new StoreCore(database);
 	}
 
 	static async openAdministrative(path: string): Promise<StoreCore> {
@@ -123,7 +140,7 @@ export class StoreCore {
 		const database = new Database(path);
 		const core = new StoreCore(database);
 		try {
-			database.exec("PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL; PRAGMA journal_size_limit = 67108864;");
+			database.exec(HIGH_SCALE_SQLITE_PRAGMAS);
 			if (core.schemaVersion !== LATEST_SCHEMA_VERSION)
 				throw new DatabaseStartupError(
 					"schema_mismatch",
@@ -209,40 +226,50 @@ export class StoreCore {
 	}
 
 	groupDb(group: OwnerGroup): GroupDb {
+		const existing = this.#groupDbs.get(group);
+		if (existing) return existing;
+		const statements = new Map<string, GroupStatement>();
 		const prepare = (sql: string): GroupStatement => {
+			const cached = statements.get(sql);
+			if (cached) return cached;
 			const classification = classifySql(sql);
 			if (!classification) throw new StoreOwnershipError({ reason: "unclassified" });
 			if (classification.kind === "write" && TABLE_OWNER[classification.table as keyof typeof TABLE_OWNER] !== group)
 				throw new StoreOwnershipError({ reason: "not_owner", group, table: classification.table });
 			const statement = this.#database.query(sql);
-			const assertWritable = () => {
-				if (classification.kind === "write") throw new StoreTransactionError("inactive_tx");
-			};
-			const runWithTx = (tx: WriteTx, params: Parameters<RawStatement["run"]>) => {
-				this.assertActive(tx);
-				return statement.run(...params);
-			};
-			return {
-				all: (...params) => {
-					assertWritable();
+			const isWrite = classification.kind === "write";
+			const wrapped = {
+				all: (...params: Parameters<RawStatement["all"]>) => {
+					if (isWrite) throw new StoreTransactionError("inactive_tx");
 					return statement.all(...params);
 				},
-				allWithWrite: (tx, ...params) => {
+				allWithWrite: (tx: WriteTx, ...params: Parameters<RawStatement["all"]>) => {
 					this.assertActive(tx);
 					return statement.all(...params);
 				},
-				get: (...params) => {
-					assertWritable();
+				get: (...params: Parameters<RawStatement["get"]>) => {
+					if (isWrite) throw new StoreTransactionError("inactive_tx");
 					return statement.get(...params);
 				},
-				getWithWrite: (tx, ...params) => {
+				getWithWrite: (tx: WriteTx, ...params: Parameters<RawStatement["get"]>) => {
 					this.assertActive(tx);
 					return statement.get(...params);
 				},
-				run: (tx, ...params) => runWithTx(tx, params),
+				run: (tx: WriteTx, ...params: Parameters<RawStatement["run"]>) => {
+					this.assertActive(tx);
+					return statement.run(...params);
+				},
 			} as GroupStatement;
+			if (statements.size >= GROUP_STATEMENT_CACHE_LIMIT) {
+				const oldest = statements.keys().next().value;
+				if (oldest !== undefined) statements.delete(oldest);
+			}
+			statements.set(sql, wrapped);
+			return wrapped;
 		};
-		return Object.freeze({ prepare, query: prepare });
+		const db = Object.freeze({ prepare, query: prepare });
+		this.#groupDbs.set(group, db);
+		return db;
 	}
 
 	metaGet(key: string): string | undefined {
@@ -279,13 +306,17 @@ export class StoreCore {
 	}
 
 	writeBackup(path: string): void {
-		this.#database.query("VACUUM INTO ?").run(path);
+		withMainThreadOperation("sqlite.vacuum_into", () => {
+			this.#database.query("VACUUM INTO ?").run(path);
+		});
 	}
 
 	integrityCheckDetail(): string {
-		return (
-			this.#database.query<{ integrity_check: string }, []>("PRAGMA integrity_check").get()?.integrity_check ??
-			"unknown"
+		return withMainThreadOperation(
+			"sqlite.integrity_check",
+			() =>
+				this.#database.query<{ integrity_check: string }, []>("PRAGMA integrity_check").get()?.integrity_check ??
+				"unknown",
 		);
 	}
 
@@ -296,8 +327,10 @@ export class StoreCore {
 	}
 
 	quickCheckDetail(): string {
-		const rows = this.#database.query<{ quick_check: string }, []>("PRAGMA quick_check").all();
-		return rows.length === 0 ? "unknown" : rows.map((row) => row.quick_check).join("; ");
+		return withMainThreadOperation("sqlite.quick_check", () => {
+			const rows = this.#database.query<{ quick_check: string }, []>("PRAGMA quick_check").all();
+			return rows.length === 0 ? "unknown" : rows.map((row) => row.quick_check).join("; ");
+		});
 	}
 
 	tableHasRows(table: OwnedTable): boolean {
@@ -310,18 +343,20 @@ export class StoreCore {
 	}
 
 	tableRowCounts(): Readonly<Record<string, number>> {
-		const tables = this.#database
-			.query<{ name: string }, []>(
-				"SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
-			)
-			.all();
-		const counts: Record<string, number> = {};
-		for (const { name } of tables) {
-			const identifier = `"${name.replaceAll('"', '""')}"`;
-			counts[name] =
-				this.#database.query<{ count: number }, []>(`SELECT COUNT(*) AS count FROM ${identifier}`).get()?.count ?? 0;
-		}
-		return counts;
+		return withMainThreadOperation("sqlite.table_row_counts", () => {
+			const tables = this.#database
+				.query<{ name: string }, []>(
+					"SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+				)
+				.all();
+			const counts: Record<string, number> = {};
+			for (const { name } of tables) {
+				const identifier = `"${name.replaceAll('"', '""')}"`;
+				counts[name] =
+					this.#database.query<{ count: number }, []>(`SELECT COUNT(*) AS count FROM ${identifier}`).get()?.count ?? 0;
+			}
+			return counts;
+		});
 	}
 
 	getPageCount(): number {
@@ -347,7 +382,9 @@ export class StoreCore {
 
 		try {
 			// Converting an existing file requires VACUUM after changing the pragma.
-			this.#database.exec("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;");
+			withMainThreadOperation("sqlite.auto_vacuum_conversion", () =>
+				this.#database.exec("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;"),
+			);
 			const mode = this.#database.query<{ auto_vacuum: number }, []>("PRAGMA auto_vacuum").get()?.auto_vacuum;
 			if (mode !== 2) throw new Error(`unexpected auto_vacuum mode: ${mode ?? "unknown"}`);
 			if (pagesBefore > 1) {
@@ -367,22 +404,26 @@ export class StoreCore {
 	}
 
 	maintain(): void {
-		this.#database.exec("PRAGMA wal_checkpoint(PASSIVE); PRAGMA optimize;");
+		withMainThreadOperation("sqlite.maintain", () => {
+			this.#database.exec("PRAGMA wal_checkpoint(PASSIVE); PRAGMA optimize;");
 
-		const pageCount = this.getPageCount();
-		const freelistCount = this.getFreelistCount();
+			const pageCount = this.getPageCount();
+			const freelistCount = this.getFreelistCount();
 
-		if (pageCount > 0 && freelistCount / pageCount > 0.25) {
-			const pagesBeforeVacuum = freelistCount;
-			// Run incremental_vacuum with bounded N (e.g. 4096 pages)
-			this.#database.exec("PRAGMA incremental_vacuum(4096);");
-			const pagesAfterVacuum = this.getFreelistCount();
-			const freedPages = pagesBeforeVacuum - pagesAfterVacuum;
+			if (pageCount > 0 && freelistCount / pageCount > 0.25) {
+				const pagesBeforeVacuum = freelistCount;
+				// Run incremental_vacuum with bounded N (e.g. 4096 pages)
+				withMainThreadOperation("sqlite.incremental_vacuum", () =>
+					this.#database.exec("PRAGMA incremental_vacuum(4096);"),
+				);
+				const pagesAfterVacuum = this.getFreelistCount();
+				const freedPages = pagesBeforeVacuum - pagesAfterVacuum;
 
-			if (freedPages > 0) {
-				console.info(JSON.stringify({ store_incremental_vacuum: { freed_pages: freedPages } }));
+				if (freedPages > 0) {
+					console.info(JSON.stringify({ store_incremental_vacuum: { freed_pages: freedPages } }));
+				}
 			}
-		}
+		});
 	}
 
 	collectOpenWork(scope: OpenWorkScope) {

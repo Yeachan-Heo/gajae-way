@@ -472,6 +472,11 @@ interface TelegramChunkProgress {
  */
 export class TelegramDeliveryProgress {
 	readonly #entries = new Map<string, TelegramChunkProgress>();
+	readonly #limit: number;
+
+	constructor(limit = TELEGRAM_PROGRESS_LIMIT) {
+		this.#limit = limit;
+	}
 
 	get(deliveryId: string): TelegramChunkProgress | undefined {
 		return this.#entries.get(deliveryId);
@@ -484,7 +489,7 @@ export class TelegramDeliveryProgress {
 		// so they are evicted last.
 		for (const evictUnresolved of [false, true])
 			for (const [id, oldest] of this.#entries) {
-				if (this.#entries.size <= TELEGRAM_PROGRESS_LIMIT) return;
+				if (this.#entries.size <= this.#limit) return;
 				if (evictUnresolved || oldest.sent === oldest.chunks.length) this.#entries.delete(id);
 			}
 	}
@@ -977,7 +982,7 @@ export class TelegramAdapter {
 			stored = await this.attachments.save(attachment, String(message.chat.id), message.message_id);
 			if (!("path" in stored) && stored.retryable) throw new TelegramAttachmentRetryableError();
 		}
-		const commandText = attachment ? content : normalizeTelegramControlCommand(content, this.botUsername);
+		const commandText = normalizeTelegramControlCommand(content, this.botUsername);
 		const body = describeInboundBody(commandText, attachment, stored, images !== undefined);
 		try {
 			await gateway.request("chat.send", {
@@ -1227,7 +1232,7 @@ export class ReconnectingGateway implements GatewayClientLike {
 	readonly #deliveryOrder = new TelegramDeliveryOrder();
 	// Shared across reconnects so a retry replayed on a new connection resumes
 	// after the chunks this process already posted.
-	readonly #deliveryProgress = new TelegramDeliveryProgress();
+	readonly #deliveryProgress = new TelegramDeliveryProgress(4_096);
 	#handlers = new Set<(message: ChatMessagePayload) => void>();
 
 	constructor(

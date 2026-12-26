@@ -1,8 +1,8 @@
 import { chmod, mkdir, realpath } from "node:fs/promises";
 import { join } from "node:path";
-import { acquireLease, homeLayout, type Lease, LeaseHeldError } from "@gajae-gateway/home";
+import { acquireLease, clearGatewayStoppingMarker, homeLayout, type Lease, LeaseHeldError } from "@gajae-gateway/home";
 
-import { type ConfigOverrides, DEFAULT_SESSIONS_MAX_LIVE_HOSTS, loadConfig } from "./config";
+import { type ConfigOverrides, DEFAULT_SESSIONS_MAX_LIVE_HOSTS, DEFAULT_WORK_MAX_LANES, loadConfig } from "./config";
 import { DeliveryService } from "./delivery/delivery";
 import { SecretGuard, secretSourcesFromEnv } from "./guard/secret-guard";
 import { seedDefaultMonitors } from "./monitors/defaults";
@@ -20,9 +20,10 @@ import {
 import { linkOpenEscalatedHoldNotices } from "./orchestrator/persona-session";
 import { sanitizeDiagnostic } from "./orchestrator/rebind";
 import { BrokerSessionPort } from "./orchestrator/session-port";
-import { activeSessionPrincipalTokens } from "./orchestrator/session-principal";
+import { verifySessionPrincipalToken } from "./orchestrator/session-principal";
 import { TailRunner } from "./orchestrator/tail-runner";
 import { PersonaLoader } from "./persona/persona";
+import { recordGatewayStart, recordGatewayStop } from "./restart-history";
 import { type GatewayServer, startStdioServer, startUnixServer } from "./server/server";
 import { Store } from "./store";
 
@@ -99,6 +100,23 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 		}
 	};
 	try {
+		// A previous process that died mid-stop may have left a stopping marker; this
+		// boot owns the gateway lease now, so it must not be read as the new stop.
+		await clearGatewayStoppingMarker(config.home);
+	} catch (error) {
+		console.warn(`gateway stopping marker cleanup failed: ${diagnostic(error)}`);
+	}
+	const processStartedAt = new Date(Date.now() - process.uptime() * 1000).toISOString();
+	let restartRecorded = false;
+	try {
+		// Record the generation before fallible post-lease startup gates so an early
+		// boot failure still appears in restart history as a closed boot_failure row.
+		try {
+			recordGatewayStart(config.home, { pid: process.pid, startedAt: processStartedAt });
+			restartRecorded = true;
+		} catch (error) {
+			console.warn(`gateway restart history could not record start: ${diagnostic(error)}`);
+		}
 		await assertNoRestoreJournal(config.home);
 
 		const layout = homeLayout(config.home);
@@ -170,19 +188,22 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 			// gateway reports a start inside that window. Measured on jip-gajae
 			// 2026-09-30: every restart-stack flagged the co-started Discord adapter
 			// `staleGeneration` (adapter 10:44:15.235, boot line 10:44:15.918).
-			const startedAt = new Date(Date.now() - process.uptime() * 1000).toISOString();
+			const startedAt = processStartedAt;
 			await waitForBroker("start", () => client.start(), options.brokerWait);
 			const supervisor = broker;
+			const maxLiveHosts = config.sessions?.maxLiveHosts ?? DEFAULT_SESSIONS_MAX_LIVE_HOSTS;
+			const maxWorkLanes = config.work?.maxLanes ?? DEFAULT_WORK_MAX_LANES;
 			const tailRunner = new TailRunner({
 				// One resident `gjc sdk serve --stdio` relay per session: commands go
 				// down it, the turn's own content comes back up it. No polling.
 				stream: (sessionId) => supervisor.openStream(sessionId),
 				repo: personaWorkspace,
+				maxTailProcesses: Math.max(64, maxLiveHosts + maxWorkLanes + 64),
 				stallTimeoutMs: config.stallTimeoutMs,
 			});
 			const secretGuard = new SecretGuard({
 				...secretSourcesFromEnv(process.env, broker.agentDir, config.home),
-				dynamicValues: () => activeSessionPrincipalTokens(database),
+				sessionPrincipalVerifier: (candidate) => verifySessionPrincipalToken(database, candidate) !== undefined,
 			});
 			const sessionPort = new BrokerSessionPort({
 				gatewayHome: config.home,
@@ -191,16 +212,35 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 				tailRunner,
 				authority,
 				brokerGeneration: () => supervisor.generation,
-				onSessionPrincipalDelivered: () => secretGuard.refreshSecrets(),
+				gjcVersion: () => supervisor.gjcVersion,
 			});
-			const close = async () => {
+			const close = async (reason?: string) => {
 				try {
+					if (restartRecorded) {
+						try {
+							recordGatewayStop(config.home, {
+								pid: process.pid,
+								exitCause: exitCauseForStopReason(reason),
+								stopReason: reason ?? "shutdown",
+							});
+						} catch (error) {
+							console.warn(`gateway restart history could not record stop: ${diagnostic(error)}`);
+						}
+					}
 					await slo.stop();
 				} finally {
 					try {
 						database.close();
 					} finally {
-						await releaseLeases();
+						try {
+							await releaseLeases();
+						} finally {
+							try {
+								await clearGatewayStoppingMarker(config.home);
+							} catch (error) {
+								console.warn(`gateway stopping marker cleanup failed: ${diagnostic(error)}`);
+							}
+						}
 					}
 				}
 			};
@@ -216,6 +256,7 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 						slo,
 						startedAt,
 						onStop: close,
+						leaseToken: gatewayLease.token,
 						overrides: options.overrides,
 						workspace: personaWorkspace,
 					})
@@ -229,6 +270,7 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 						slo,
 						startedAt,
 						onStop: close,
+						leaseToken: gatewayLease.token,
 						overrides: options.overrides,
 						workspace: personaWorkspace,
 					});
@@ -245,9 +287,27 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 			throw error;
 		}
 	} catch (error) {
+		if (restartRecorded) {
+			try {
+				recordGatewayStop(config.home, {
+					pid: process.pid,
+					exitCause: "boot_failure",
+					stopReason: diagnostic(error),
+				});
+			} catch (historyError) {
+				console.warn(`gateway restart history could not record boot failure: ${diagnostic(historyError)}`);
+			}
+		}
 		await releaseLeases();
 		throw error;
 	}
+}
+
+function exitCauseForStopReason(reason: string | undefined) {
+	if (reason === "broker unreachable") return "broker_unreachable" as const;
+	if (reason === "signal received") return "signal" as const;
+	if (reason?.startsWith("owner /restart")) return "owner_restart" as const;
+	return "shutdown" as const;
 }
 
 function diagnostic(error: unknown): string {

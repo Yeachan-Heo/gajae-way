@@ -38,6 +38,8 @@ export interface AutolinkReport {
 }
 
 const MIN_ALIAS_LENGTH = 3;
+/** Longest stretch of scanning between two yields to the gateway event loop. */
+const YIELD_AFTER_MS = 25;
 
 /** Frontmatter block at the very top of a note, if any. */
 function frontmatterEnd(text: string): number {
@@ -130,6 +132,60 @@ export async function buildAliasIndex(
 		.sort((a, b) => b.alias.length - a.alias.length || a.alias.localeCompare(b.alias));
 }
 
+/**
+ * Case fold at least as coarse as the `iu` matching below, so a folded lookup can
+ * only over-select aliases, never miss one.
+ */
+function fold(text: string): string {
+	return text.toLowerCase().toUpperCase().toLowerCase().replaceAll("ς", "σ");
+}
+
+/** Character trie over folded aliases; `positions` are the index entries ending at this node. */
+interface AliasTrie {
+	readonly next: Map<number, AliasTrie>;
+	readonly positions: number[];
+}
+
+/** One trie per alias index, reused for every file of a sweep. */
+const aliasTries = new WeakMap<readonly AliasEntry[], AliasTrie>();
+
+function aliasTrie(index: readonly AliasEntry[]): AliasTrie {
+	let root = aliasTries.get(index);
+	if (root) return root;
+	root = { next: new Map(), positions: [] };
+	for (let position = 0; position < index.length; position++) {
+		const alias = fold((index[position] as AliasEntry).alias);
+		let node = root;
+		for (let at = 0; at < alias.length; at++) {
+			const code = alias.charCodeAt(at);
+			let child = node.next.get(code);
+			if (!child) {
+				child = { next: new Map(), positions: [] };
+				node.next.set(code, child);
+			}
+			node = child;
+		}
+		node.positions.push(position);
+	}
+	aliasTries.set(index, root);
+	return root;
+}
+
+/** Aliases occurring anywhere in `text`, in index order: one pass over the text, not one per alias. */
+function candidateAliases(text: string, index: readonly AliasEntry[]): AliasEntry[] {
+	const root = aliasTrie(index);
+	const folded = fold(text);
+	const found = new Set<number>();
+	for (let start = 0; start < folded.length; start++) {
+		let node = root.next.get(folded.charCodeAt(start));
+		for (let at = start + 1; node; at++) {
+			for (const position of node.positions) found.add(position);
+			node = at < folded.length ? node.next.get(folded.charCodeAt(at)) : undefined;
+		}
+	}
+	return [...found].sort((a, b) => a - b).map((position) => index[position] as AliasEntry);
+}
+
 /** Ranges of `text` that must never be rewritten. */
 function protectedRanges(text: string): Array<[number, number]> {
 	const ranges: Array<[number, number]> = [];
@@ -179,20 +235,22 @@ export function autolinkText(
 ): { text: string; added: number } {
 	if (isGeneratedFile(text)) return { text, added: 0 };
 	// Single pass over the file: protected ranges are computed ONCE and edits are
-	// collected first, then applied back-to-front so offsets stay valid. The
-	// original per-alias rescan was O(aliases x text) and blocked the gateway
-	// event loop for minutes on a 2,400-file corpus (live gaebal-gajae incident:
-	// 90%+ CPU, status/audit timeouts while the sweep ran).
+	// collected first, then applied back-to-front so offsets stay valid.
 	const ranges = protectedRanges(text);
 	const edits: Array<{ start: number; end: number; target: string }> = [];
+	const usedTargets = new Set<string>();
 	const taken: Array<[number, number]> = [];
-	for (const entry of index) {
+	// Most aliases never occur in a given file. Trying a path, a link lookup and a
+	// regex for every one of them kept a 7,000-note sweep at 100% CPU for longer
+	// than the liveness probe allows, so the sweep was killed and retried forever.
+	for (const entry of candidateAliases(text, index)) {
 		if (entry.path === selfPath) continue;
 		const target = relative(join(selfPath, ".."), entry.path).replaceAll("\\", "/");
 		// One link per target per file, ever: a file that already links this
 		// canonical note (by hand or by an earlier sweep) is left alone. This is
 		// what makes the sweep idempotent and keeps prose from turning blue.
-		if (text.includes(`](${target})`) || edits.some((edit) => edit.target === target)) continue;
+		if (usedTargets.has(target) || text.includes(`](${target})`)) continue;
+		// Match on the original text: case folding can change its length and shift every offset.
 		const pattern = new RegExp(entry.alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "giu");
 		for (const match of text.matchAll(pattern)) {
 			const start = match.index;
@@ -206,6 +264,7 @@ export function autolinkText(
 			const after = text[end] ?? " ";
 			if (/[\p{L}\p{N}_]/u.test(before) || /[A-Za-z0-9_]/.test(after)) continue;
 			edits.push({ start, end, target });
+			usedTargets.add(target);
 			taken.push([start, end]);
 			break; // first occurrence per alias per file
 		}
@@ -241,6 +300,7 @@ export async function autolinkCorpus(root: string, closure?: MemoryClosureQueue)
 	const modifiedFiles: { path: string; rewritten: string; added: number }[] = [];
 
 	// Detect changes (fast path, outside lock)
+	let sliceStartedAt = performance.now();
 	for (let position = 0; position < writableFiles.length; position++) {
 		const path = writableFiles[position] as string;
 		const text = texts.get(path);
@@ -250,7 +310,10 @@ export async function autolinkCorpus(root: string, closure?: MemoryClosureQueue)
 			modifiedFiles.push({ path, rewritten, added });
 			linksAdded += added;
 		}
-		if (position % 20 === 19) await Bun.sleep(0);
+		if (performance.now() - sliceStartedAt >= YIELD_AFTER_MS) {
+			await Bun.sleep(0);
+			sliceStartedAt = performance.now();
+		}
 	}
 
 	if (modifiedFiles.length === 0)
@@ -282,8 +345,7 @@ export async function autolinkCorpus(root: string, closure?: MemoryClosureQueue)
 		for (const { path, rewritten } of modifiedFiles) await writeFile(join(root, path), rewritten);
 		await regenerateMap(root, registry);
 		const writer = closure.getWriter(root);
-		for (const { path } of modifiedFiles) await writer.stageFiles(path);
-		await writer.stageFiles("MEMORY.md");
+		await writer.stageFiles(...modifiedFiles.map((item) => item.path), "MEMORY.md");
 		return writer.commit(`Memory autolink sweep: ${linksAdded} links in ${filesChanged} files`);
 	});
 

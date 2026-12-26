@@ -48,6 +48,12 @@ class CountingReadPort extends ScriptedSessionPort {
 	sweepOnlyDelay = false;
 	inFlight = 0;
 	peak = 0;
+	/** Sweep-scope reads in flight; the shared read slot bound is what `sweepPeak` measures. */
+	sweepInFlight = 0;
+	/** Peak concurrent sweep-scope reads. Interactive reads run outside the slot by design, so `peak` is not that bound. */
+	sweepPeak = 0;
+	/** Holds every sweep-scope read before it starts, so a measurement can pin the sweep mid-flight. */
+	sweepGate?: Promise<void>;
 	readonly reads: string[] = [];
 	readonly scopes: string[] = [];
 
@@ -57,13 +63,18 @@ class CountingReadPort extends ScriptedSessionPort {
 		const run = async () => {
 			this.reads.push(`${kind}:${sessionId}`);
 			this.inFlight++;
-
+			if (sweep) {
+				this.sweepInFlight++;
+				this.sweepPeak = Math.max(this.sweepPeak, this.sweepInFlight);
+			}
 			this.peak = Math.max(this.peak, this.inFlight);
 			try {
+				if (sweep && this.sweepGate) await this.sweepGate;
 				if (this.delayMs > 0 && (sweep || !this.sweepOnlyDelay)) await Bun.sleep(this.delayMs);
 				return await read();
 			} finally {
 				this.inFlight--;
+				if (sweep) this.sweepInFlight--;
 			}
 		};
 		return sweep ? await sweep.read(run) : await run();
@@ -124,6 +135,7 @@ class CountingReadPort extends ScriptedSessionPort {
 		this.reads.length = 0;
 		this.scopes.length = 0;
 		this.peak = 0;
+		this.sweepPeak = 0;
 	}
 }
 
@@ -1876,17 +1888,29 @@ test("automatic reset retains sweep scope only for retired-host reads", async ()
 
 test("a message for an origin the sweep has not reached is admitted without waiting for the sweep", async () => {
 	const port = new CountingReadPort();
-	const origins = await restartWithRunningTurns(port, 4);
-	port.delayMs = 20;
+	await restartWithRunningTurns(port, 4);
+	// Pin the sweep on its first read: admission must not queue behind it.
+	const gate = Promise.withResolvers<void>();
+	port.sweepGate = gate.promise;
 	const sweeping = manager!.recover();
+	await eventually(() => port.sweepInFlight === 1, "the sweep did not start a read");
 	const fresh = sweepOrigin(99);
 	enqueueAt(fresh, "fresh-message", "answer me now");
 	await manager!.notifyInbound(fresh.key);
 	expect(port.sends.some((send) => send.text === "answer me now")).toBe(true);
-	// The sweep is still working through the restarted origins when the reply was sent.
-	expect(port.reads.length).toBeLessThan(origins.length * 4);
+	// The sweep still holds its first read: the reply was admitted without it.
+	expect(port.sweepInFlight).toBe(1);
+	// The dispatch host-persistence read is interactive work. If it took the sweep
+	// read slot it would queue behind the pinned sweep, and admission would wait
+	// for a sweep this origin does not need.
+	const freshSession = port.sends.find((send) => send.text === "answer me now")!.sessionId;
+	const freshScopes = port.scopes.filter((scope) => scope.includes(`:${freshSession}:`));
+	expect(freshScopes.length).toBeGreaterThan(0);
+	expect(freshScopes.every((scope) => scope.endsWith(":interactive"))).toBe(true);
+	gate.resolve();
 	await sweeping;
-	expect(port.peak).toBe(1);
+	// The sweep's own reads stay serialized behind the shared slot.
+	expect(port.sweepPeak).toBe(1);
 });
 
 test("a busy origin is deferred: no read, no apply, its late closure is a no-op, and the next sweep visits it", async () => {

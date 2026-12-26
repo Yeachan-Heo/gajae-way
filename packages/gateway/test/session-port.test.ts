@@ -2063,7 +2063,7 @@ test("fetchAssistantSince follows transcript continuation pages and returns the 
 	}
 });
 
-test("fetchAssistantSince with preferSpoken skips a trailing silent row for the last spoken answer", async () => {
+test("fetchAssistantSince with preferSpoken skips a trailing silent row and honors the turn's upper bound", async () => {
 	const home = await mkdtemp(join(tmpdir(), "gajaeway-session-port-spoken-"));
 	const database = await Store.open(join(home, "gateway.db"));
 	const authority = initializeTestBrokerAuthority(database, join(home, "agent"));
@@ -2109,6 +2109,63 @@ test("fetchAssistantSince with preferSpoken skips a trailing silent row for the 
 		// Only silent rows since the floor: the silent row is still reported, never an older turn's answer.
 		items = [row(-60_000, "before the turn"), row(1_000, "[SILENT]")];
 		expect((await port.fetchAssistantSince({ ...target, preferSpoken: true }))?.text).toBe("[SILENT]");
+		// A later turn's answer after terminalAt must not be attributed to this turn.
+		items = [row(1_000, "the real answer"), row(8_000, "a newer turn's answer")];
+		expect((await port.fetchAssistantSince({ ...target, notAfterMs: floor + 5_000, preferSpoken: true }))?.text).toBe(
+			"the real answer",
+		);
+		items = [row(8_000, "a newer turn's answer")];
+		expect(await port.fetchAssistantSince({ ...target, notAfterMs: floor + 5_000 })).toBeUndefined();
+	} finally {
+		database.close();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("fetchAssistantSince strictLowerBound excludes an earlier turn's row inside the skew tolerance", async () => {
+	const home = await mkdtemp(join(tmpdir(), "gajaeway-session-port-strict-"));
+	const database = await Store.open(join(home, "gateway.db"));
+	const authority = initializeTestBrokerAuthority(database, join(home, "agent"));
+	const floor = Date.now();
+	let items: Array<{ role: string; ts: string; body: string }> = [];
+	const run: CliRunner = async (args) => {
+		if (!args.includes("transcript.list")) throw new Error(`unexpected command ${args.join(" ")}`);
+		return { exitCode: 0, stdout: JSON.stringify({ page: { items, complete: true } }), stderr: "" };
+	};
+	const port = new BrokerSessionPort({
+		authority,
+		database,
+		cli: run,
+		tailRunner: new TailRunner({ stream: noRelay, repo: join(home, "workspace"), stallTimeoutMs: 1_000 }),
+	});
+	const row = (offsetMs: number, body: string) => ({
+		role: "assistant",
+		ts: new Date(floor + offsetMs).toISOString(),
+		body,
+	});
+	try {
+		await createOwnedSessionFixture(database, authority, {
+			sessionId: "11111111-2222-3333-4444-555555555555",
+			repo: join(home, "workspace"),
+			originKey: "work/strict",
+			epoch: 0,
+		});
+		const target = {
+			sessionId: "11111111-2222-3333-4444-555555555555",
+			repo: join(home, "workspace"),
+			notBeforeMs: floor,
+		};
+		items = [row(-1_000, "previous turn's answer"), row(1_000, "[SILENT]")];
+		// The default floor still tolerates TURN_FLOOR_SKEW_MS of clock skew.
+		expect((await port.fetchAssistantSince({ ...target, preferSpoken: true }))?.text).toBe("previous turn's answer");
+		// Strict attribution drops the earlier answer instead of preferring it over the silent row.
+		expect((await port.fetchAssistantSince({ ...target, preferSpoken: true, strictLowerBound: true }))?.text).toBe(
+			"[SILENT]",
+		);
+		items = [row(-1_000, "previous turn's answer")];
+		expect(await port.fetchAssistantSince({ ...target, strictLowerBound: true })).toBeUndefined();
+		items = [row(0, "answer at the floor")];
+		expect((await port.fetchAssistantSince({ ...target, strictLowerBound: true }))?.text).toBe("answer at the floor");
 	} finally {
 		database.close();
 		await rm(home, { recursive: true, force: true });
@@ -4259,4 +4316,165 @@ test("brokerPortFixture resolves close authority for bind cleanup requests", asy
 
 	await expect(port.bind(input)).resolves.toMatchObject({ sessionId: nextSessionId, epoch: 1 });
 	expect(closeInputs).toContainEqual({ sessionId: oldSessionId, ...fakeCloseAuthority(oldSessionId) });
+});
+
+test("BrokerSessionPort queries and acknowledges a durable session exit receipt by exact identity", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-exit-receipt-"));
+	database = await Store.open(join(home, "gateway.db"));
+	const authority = initializeTestBrokerAuthority(database, join(home, "agent"));
+	const repo = join(home, "workspace");
+	await createOwnedSessionFixture(database, authority, {
+		sessionId: "exit-session",
+		repo,
+		originKey: "exit-origin",
+		epoch: 0,
+	});
+	const calls: string[][] = [];
+	// The GJC #8620 producer emits version, receiptId, sessionId, identity,
+	// reason, endedAt and indexSeq with no `source` field.
+	let receiptBody: unknown = {
+		version: 1,
+		receiptId: "receipt-1",
+		sessionId: "exit-session",
+		endpointGeneration: 1,
+		pid: 4242,
+		hostIncarnation: "linux:4242",
+		reason: "host_unregistered",
+		endedAt: 1_766_000_000_000,
+		indexSeq: 7,
+	};
+	const run: CliRunner = async (args) => {
+		calls.push([...args]);
+		if (args.includes("session.exit_receipt"))
+			return {
+				exitCode: 0,
+				stdout: JSON.stringify({ ok: true, result: { receipt: receiptBody } }),
+				stderr: "",
+			};
+		if (args.includes("session.acknowledge_exit_receipt"))
+			return {
+				exitCode: 0,
+				stdout: JSON.stringify({ ok: true, result: { acknowledged: true } }),
+				stderr: "",
+			};
+		throw new Error(`unexpected command ${args.join(" ")}`);
+	};
+	const port = new BrokerSessionPort({
+		database,
+		authority,
+		cli: run,
+		gjcVersion: () => "0.23.5",
+		tailRunner: new TailRunner({ stream: noRelay, repo }),
+	});
+	const target = { sessionId: "exit-session", repo };
+
+	const receipt = await port.exitReceipt({ ...target, hostIncarnation: "linux:4242" });
+	expect(receipt).toMatchObject({
+		receiptId: "receipt-1",
+		sessionId: "exit-session",
+		hostIncarnation: "linux:4242",
+		reason: "host_unregistered",
+	});
+	const query = calls.find((args) => args.includes("session.exit_receipt"));
+	expect(query).toEqual(expect.arrayContaining(["raw", "global", "--op", "session.exit_receipt", "--json-input"]));
+	expect(JSON.parse(query![query!.indexOf("--json-input") + 1]!)).toEqual({
+		sessionId: "exit-session",
+		hostIncarnation: "linux:4242",
+	});
+
+	await port.acknowledgeExitReceipt({ ...target, receiptId: "receipt-1" });
+	const ack = calls.find((args) => args.includes("session.acknowledge_exit_receipt"));
+	expect(ack).toEqual(
+		expect.arrayContaining(["raw", "global", "--op", "session.acknowledge_exit_receipt", "--json-input"]),
+	);
+	expect(JSON.parse(ack![ack!.indexOf("--json-input") + 1]!)).toEqual({
+		sessionId: "exit-session",
+		receiptId: "receipt-1",
+	});
+
+	// A malformed or mismatched receipt is not durable exit evidence.
+	receiptBody = { ...(receiptBody as Record<string, unknown>), version: 2 };
+	await expect(port.exitReceipt(target)).resolves.toBeUndefined();
+	receiptBody = { ...(receiptBody as Record<string, unknown>), version: 1, sessionId: "another-session" };
+	await expect(port.exitReceipt(target)).resolves.toBeUndefined();
+});
+
+test("BrokerSessionPort skips exit-receipt operations on the pinned GJC 0.23.3 runtime (#970)", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-exit-receipt-pinned-"));
+	database = await Store.open(join(home, "gateway.db"));
+	const authority = initializeTestBrokerAuthority(database, join(home, "agent"));
+	const repo = join(home, "workspace");
+	await createOwnedSessionFixture(database, authority, {
+		sessionId: "exit-session",
+		repo,
+		originKey: "exit-origin",
+		epoch: 0,
+	});
+	const calls: string[][] = [];
+	const run: CliRunner = async (args) => {
+		calls.push([...args]);
+		throw new Error(`unexpected command ${args.join(" ")}`);
+	};
+	const port = new BrokerSessionPort({
+		database,
+		authority,
+		cli: run,
+		gjcVersion: () => "0.23.3",
+		tailRunner: new TailRunner({ stream: noRelay, repo }),
+	});
+	const target = { sessionId: "exit-session", repo };
+
+	await expect(port.exitReceipt({ ...target, hostIncarnation: "linux:4242" })).resolves.toBeUndefined();
+	await expect(port.acknowledgeExitReceipt({ ...target, receiptId: "receipt-1" })).resolves.toBeUndefined();
+	expect(calls).toHaveLength(0);
+});
+
+test("BrokerSessionPort caches an unsupported exit-receipt operation per broker generation (#970)", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-exit-receipt-unsupported-"));
+	database = await Store.open(join(home, "gateway.db"));
+	const authority = initializeTestBrokerAuthority(database, join(home, "agent"));
+	const repo = join(home, "workspace");
+	await createOwnedSessionFixture(database, authority, {
+		sessionId: "exit-session",
+		repo,
+		originKey: "exit-origin",
+		epoch: 0,
+	});
+	let generation = 0;
+	const calls: string[][] = [];
+	const run: CliRunner = async (args) => {
+		calls.push([...args]);
+		// What pinned GJC renders without --json when the raw global operation is unknown.
+		return {
+			exitCode: 2,
+			stdout: "",
+			stderr: [
+				'COMMAND ["sdk","session","raw","global"]',
+				'ERROR {"code":"usage","category":"usage","message":"The command arguments are invalid.","retryability":"no","outcomeCertainty":"not-applied","references":[],"nextSteps":[]}',
+				'DIAGNOSTICS [{"code":"sdk_unknown_operation","message":"The SDK operation is unknown to this runtime."}]',
+				"COMPLETE true",
+			].join("\n"),
+		};
+	};
+	const port = new BrokerSessionPort({
+		database,
+		authority,
+		cli: run,
+		brokerGeneration: () => generation,
+		gjcVersion: () => "0.23.5",
+		tailRunner: new TailRunner({ stream: noRelay, repo }),
+	});
+	const target = { sessionId: "exit-session", repo };
+
+	await expect(port.exitReceipt({ ...target, hostIncarnation: "linux:4242" })).resolves.toBeUndefined();
+	expect(calls).toHaveLength(1);
+	await expect(port.exitReceipt({ ...target, hostIncarnation: "linux:4242" })).resolves.toBeUndefined();
+	await expect(port.acknowledgeExitReceipt({ ...target, receiptId: "receipt-1" })).resolves.toBeUndefined();
+	expect(calls).toHaveLength(1);
+
+	generation = 1;
+	await expect(port.exitReceipt({ ...target, hostIncarnation: "linux:4242" })).resolves.toBeUndefined();
+	expect(calls).toHaveLength(2);
+	await expect(port.exitReceipt({ ...target, hostIncarnation: "linux:4242" })).resolves.toBeUndefined();
+	expect(calls).toHaveLength(2);
 });

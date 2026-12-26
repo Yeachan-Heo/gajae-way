@@ -55,19 +55,35 @@ async function readOne(
 		const info = await stat(target);
 		if (!info.isFile()) return { version: { path, status: "unreadable" } };
 		const handle = await open(target, "r");
-		let bytes: Buffer;
+		const hasher = new Bun.CryptoHasher("sha256");
+		let totalBytes = 0;
+		const chunks: Buffer[] = [];
+		let tooLarge = info.size > MONITOR_PROCEDURE_MAX_BYTES;
 		try {
-			bytes = await handle.readFile();
+			const buf = Buffer.allocUnsafe(64 * 1024);
+			for (;;) {
+				const { bytesRead } = await handle.read(buf, 0, buf.length, null);
+				if (bytesRead === 0) break;
+				const slice = buf.subarray(0, bytesRead);
+				hasher.update(slice);
+				totalBytes += bytesRead;
+				if (totalBytes > MONITOR_PROCEDURE_MAX_BYTES) {
+					tooLarge = true;
+					chunks.length = 0;
+				} else if (!tooLarge) {
+					chunks.push(Buffer.from(slice));
+				}
+			}
 		} finally {
 			await handle.close();
 		}
 		const version = {
 			path,
-			sha256: new Bun.CryptoHasher("sha256").update(bytes).digest("hex"),
+			sha256: hasher.digest("hex"),
 			mtime: info.mtime.toISOString(),
 		};
-		if (bytes.byteLength > MONITOR_PROCEDURE_MAX_BYTES) return { version: { ...version, status: "too_large" } };
-		return { version: { ...version, status: "ok" }, body: bytes.toString("utf8") };
+		if (tooLarge || totalBytes > MONITOR_PROCEDURE_MAX_BYTES) return { version: { ...version, status: "too_large" } };
+		return { version: { ...version, status: "ok" }, body: Buffer.concat(chunks, totalBytes).toString("utf8") };
 	} catch {
 		return { version: { path, status: "unreadable" } };
 	}

@@ -63,12 +63,47 @@ export interface AdapterOwnersResult {
 	readonly ownerIds?: readonly string[];
 }
 
+/**
+ * Maximum pre-listener startup window after acquiring the gateway lease. Covers
+ * the two bounded broker waits (10 minutes each) plus boot overhead while still
+ * bounding a stalled pre-bind startup: status probes fail past it and the
+ * daemon boot watchdog exits for a supervisor restart.
+ */
+export const GATEWAY_STARTING_GRACE_MS = 25 * 60_000;
+
+export type GatewayRestartExitCause =
+	| "running"
+	| "shutdown"
+	| "owner_restart"
+	| "signal"
+	| "broker_unreachable"
+	| "boot_failure"
+	| "event_loop_stalled"
+	| "uncaught_exception"
+	| "unhandled_rejection"
+	| "unexpected_exit"
+	| "unclean_exit";
+
+/** One gateway process generation in the durable restart history. */
+export interface GatewayRestartRecord {
+	readonly bootId: string;
+	readonly pid: number;
+	readonly startedAt: string;
+	readonly stoppedAt: string | null;
+	readonly exitCause: GatewayRestartExitCause;
+	readonly stopReason: string | null;
+}
+
 export interface GatewayStatusResult {
 	readonly profileVersion: string;
 	readonly capabilities: readonly string[];
 	readonly pid: number;
 	readonly startedAt: string;
 	readonly schemaVersion: number;
+	/** Present on a CLI fallback while the gateway lease is held but the socket is not accepting. */
+	readonly lifecycle?: "starting" | "stopping";
+	/** Most recent gateway process generations, newest last. */
+	readonly restartHistory?: readonly GatewayRestartRecord[];
 	/** Functional health when reported; older gateways may omit this additive field. */
 	readonly readiness?: GatewayReadinessResult;
 	/** Session census (grows in later phases). */
@@ -700,7 +735,14 @@ export interface MonitorCoverageState {
 }
 
 export interface MonitorSpec {
-	/** Explicit payload.coverage intervals are continuously owed until verified. */
+	/**
+	 * Explicit payload.coverage intervals are owed until verified, except that
+	 * reconciling a terminal authored_no_delivery result with a blank or
+	 * `[SILENT]` note waives that interval as routine success: it creates no gap,
+	 * removes the pending entry (including pre-upgrade pending entries), cannot
+	 * close existing gaps, and leaves no inspection or removal obligation.
+	 * Already materialized gaps remain obligations until resolved.
+	 */
 	readonly continuousCoverage?: boolean;
 	readonly name: string;
 	readonly trigger: TriggerSpec;
@@ -822,6 +864,46 @@ export interface MonitorEventRecovery {
 	readonly dispatchAttempts: number;
 }
 
+/**
+ * Operator resolution of a held protocol-failure settlement. The events axis is
+ * only one tool surface, so a clean scan is not proof on its own: the operator
+ * must record the evidence that the authoring turn left no committed effect on
+ * any axis before the event becomes retryable.
+ */
+export interface MonitorEventSettlementResolution {
+	readonly evidence: string;
+	/** The rescan backing this resolution walked the whole events axis without a match. */
+	readonly scan: "complete";
+	readonly resolvedAt: string;
+}
+
+/**
+ * Durable settlement state for a protocol-invalid authoring response. A turn
+ * that already committed its authored event file is terminal and must never be
+ * re-authored blindly; `idempotencyKey` is the stable key for its side effects.
+ */
+export interface MonitorEventSettlement {
+	/**
+	 * Every non-committed outcome is held terminally without replay. A complete
+	 * events-axis scan cannot prove that the turn wrote nothing to another axis
+	 * (tasks, ops), so `side_effects_unverified` is not permission to retry;
+	 * `side_effect_scan_incomplete` could not even prove the events axis clean.
+	 */
+	readonly outcome: "committed_envelope_unreadable" | "side_effects_unverified" | "side_effect_scan_incomplete";
+	readonly committed: boolean;
+	readonly idempotencyKey: string;
+	readonly eventFile?: string;
+	readonly protocolReason: ProtocolFailureReason;
+	readonly detectedAt: string;
+	/** Present only after an operator resolved the hold with evidence; permits retry. */
+	readonly resolution?: MonitorEventSettlementResolution;
+}
+
+/** Public settlement projection: operator-supplied free-form evidence never leaves the gateway. */
+export type MonitorEventSettlementPublic = Omit<MonitorEventSettlement, "resolution"> & {
+	readonly resolution?: Omit<MonitorEventSettlementResolution, "evidence">;
+};
+
 export interface MonitorTestParams {
 	readonly monitorId: string;
 	readonly eventType?: string;
@@ -852,6 +934,8 @@ export interface MonitorEventRecord {
 	/** Procedure file versions the authoring turn was given; present once authored with declared procedure files. */
 	readonly procedure?: readonly MonitorProcedureVersion[];
 	readonly recovery?: MonitorEventRecovery;
+	/** Explicit disposition when a protocol-invalid response followed committed side effects. */
+	readonly settlement?: MonitorEventSettlementPublic;
 }
 
 /** Result of an operator action on one monitor event. */
@@ -980,6 +1064,11 @@ export type WorkStartResult =
 			readonly jobId: string;
 			readonly state: string;
 			readonly reason: string;
+			/**
+			 * Stable machine code for a hold a caller may retry after its cause clears
+			 * (`helper_jobs_live`, `helper_jobs_unknown`); absent for operator holds.
+			 */
+			readonly reasonCode?: string;
 	  };
 
 export interface WorkQueueAddParams {
@@ -1323,7 +1412,13 @@ export interface LaneCapacityDetail {
  * op identities.
  */
 export type WorkRunResult =
-	| { readonly held: true; readonly jobId: string; readonly state: string; readonly reason: string }
+	| {
+			readonly held: true;
+			readonly jobId: string;
+			readonly state: string;
+			readonly reason: string;
+			readonly reasonCode?: string;
+	  }
 	| {
 			readonly held: false;
 			readonly text: string;
@@ -1697,6 +1792,30 @@ export interface OpsHoldsResult {
 	readonly nextOffset?: number;
 }
 
+/**
+ * Sampled observation of one currently-active fail-closed gate. Gates are
+ * evaluated only at cycle snapshot instants (periodic reconcile sweeps and
+ * on-demand ops.cycle reads), so a gate may clear and reactivate between
+ * observations without being recorded. This record reports the age of the
+ * sampled observed-active run, never a proven continuous degraded duration.
+ */
+export interface CycleGateObservation {
+	readonly gate: CycleGateReason;
+	/**
+	 * ISO-8601 timestamp of the earliest sample in the current observed-active
+	 * run (persisted across restarts within the observation-gap bound).
+	 */
+	readonly observedSince: string;
+	/**
+	 * Elapsed milliseconds from `observedSince` to `generatedAt`. This is the
+	 * age of the sampled run, not a continuous duration of degradation; 0 when
+	 * first observed in this snapshot.
+	 */
+	readonly sampledAgeMs: number;
+	/** Always "sampled": gate continuity between observations is unproven. */
+	readonly basis: "sampled";
+}
+
 export interface OpsCycleResult {
 	/** Aggregate runtime phase; "degraded" is emitted whenever gates is non-empty. */
 	readonly phase: CyclePhase;
@@ -1705,6 +1824,19 @@ export interface OpsCycleResult {
 	 * settlement states surface as gates, never as healthy silence.
 	 */
 	readonly gates: readonly CycleGateReason[];
+	/**
+	 * Sampled first-observed age for each active gate, in the same order as
+	 * `gates`. Reports the observed-active span only; an unobserved clear and
+	 * reactivation between samples is not observable and is never asserted away.
+	 * Omitted by gateways that predate this diagnostic, so consumers must handle
+	 * an absent field.
+	 */
+	readonly gateObservations?: readonly CycleGateObservation[];
+	/**
+	 * Bounded diagnostic when persisting `gateObservations` timestamps failed; the
+	 * computed cycle result is still returned. Absent on healthy writes.
+	 */
+	readonly gateObservationPersistenceError?: string;
 	readonly generatedAt: string;
 	/** Gateway instance id that produced this snapshot (provenance). */
 	readonly instanceId: string;
@@ -1943,6 +2075,10 @@ export interface VerbCatalogV01 {
 		params: { readonly eventId: string };
 		result: MonitorEventOperatorResult;
 	};
+	"monitor.resolve": {
+		params: { readonly eventId: string; readonly evidence: string; readonly operatorToken?: string };
+		result: MonitorEventOperatorResult;
+	};
 	"monitor.remove": { params: { readonly monitorId: string }; result: { readonly removed: true } };
 	"ops.backup": {
 		params: { readonly path: string };
@@ -2038,6 +2174,7 @@ export const VERBS_V01 = [
 	"monitor.test",
 	"monitor.settle",
 	"monitor.retry",
+	"monitor.resolve",
 	"monitor.remove",
 	"ops.backup",
 	"ops.redeliver",

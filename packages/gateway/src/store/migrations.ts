@@ -23,7 +23,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 65;
+export const LATEST_SCHEMA_VERSION = 71;
 
 type RetainedLaneReport = NonNullable<LaneJobRecord["retainedReports"]>[number];
 
@@ -304,6 +304,164 @@ function monitorRetryProvenanceBackfillNeeded(host: MigrationHost): boolean {
 		!host.database.statement("SELECT 1 FROM meta WHERE key = 'monitor_retry_budget_upgrade_v1'").get() &&
 		Boolean(host.database.statement("SELECT 1 FROM monitor_slots LIMIT 1").get())
 	);
+}
+
+/**
+ * Retry-budget provenance schema; idempotent so databases upgrading through v64
+ * (including schema-62 and schema-63 sources, and partially applied schemas)
+ * get the same columns and legacy failure attribution as databases that ran v61.
+ */
+function ensureMonitorRetryBudgetSchema(host: MigrationHost): void {
+	const tables = new Set(
+		host.database
+			.statement<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'")
+			.all()
+			.map((row) => row.name),
+	);
+	if (
+		tables.has("meta") &&
+		tables.has("monitor_slots") &&
+		tables.has("monitor_events") &&
+		monitorRetryProvenanceBackfillNeeded(host)
+	)
+		backfillMonitorRetryProvenance(host);
+	const columns = tables.has("monitor_events")
+		? new Set(
+				host.database
+					.statement<{ name: string }>("PRAGMA table_info(monitor_events)")
+					.all()
+					.map((row) => row.name),
+			)
+		: new Set<string>();
+	// Operator retry starts a fresh dispatch budget. Track its generation on the
+	// event and stamp each failure row with the generation it consumed, so
+	// upgrade compensation never attributes a pre-retry shutdown row to the
+	// current budget. Legacy failure rows keep NULL (unknown provenance) unless
+	// the initial budget is established by the absence of operator-retry
+	// provenance, or a timestamped operator-retry marker provably precedes the
+	// shutdown row (strictly later `failed_at`). Ties and invalid timestamps
+	// stay ambiguous and uncredited.
+	if (tables.has("monitor_events") && !columns.has("retry_budget_generation"))
+		host.database.execute("ALTER TABLE monitor_events ADD COLUMN retry_budget_generation INTEGER NOT NULL DEFAULT 0");
+	const failureColumns = tables.has("monitor_failures")
+		? new Set(
+				host.database
+					.statement<{ name: string }>("PRAGMA table_info(monitor_failures)")
+					.all()
+					.map((row) => row.name),
+			)
+		: new Set<string>();
+	if (tables.has("monitor_failures") && !failureColumns.has("retry_budget_generation"))
+		host.database.execute("ALTER TABLE monitor_failures ADD COLUMN retry_budget_generation INTEGER");
+	if (failureColumns.has("code") && tables.has("monitor_events") && tables.has("meta")) {
+		host.database.execute(`
+			UPDATE monitor_failures
+			SET retry_budget_generation = 0
+			WHERE retry_budget_generation IS NULL
+				AND code = 'gateway_shutdown'
+				AND EXISTS (
+					SELECT 1 FROM monitor_events e
+					WHERE e.event_id = monitor_failures.event_id
+						AND e.retry_budget_generation = 0
+						AND (
+							NOT EXISTS (
+								SELECT 1 FROM meta m WHERE m.key = 'monitor_operator_retry:' || e.event_id
+							)
+							OR EXISTS (
+								SELECT 1 FROM meta m
+								WHERE m.key = 'monitor_operator_retry:' || e.event_id
+									AND unixepoch(m.value, 'subsec') IS NOT NULL
+									AND unixepoch(monitor_failures.failed_at, 'subsec') IS NOT NULL
+									AND unixepoch(monitor_failures.failed_at, 'subsec') > unixepoch(m.value, 'subsec')
+							)
+						)
+				)
+		`);
+	}
+}
+
+/** Detect whether a schema-64/65 database still lacks required retry-budget effects. */
+function monitorRetryBudgetSchemaNeedsRepair(host: MigrationHost): boolean {
+	const tables = new Set(
+		host.database
+			.statement<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'")
+			.all()
+			.map((row) => row.name),
+	);
+	let eventColumns: Set<string> | undefined;
+	if (tables.has("monitor_events")) {
+		eventColumns = new Set(
+			host.database
+				.statement<{ name: string }>("PRAGMA table_info(monitor_events)")
+				.all()
+				.map((row) => row.name),
+		);
+		if (!eventColumns.has("retry_budget_generation")) return true;
+	}
+	let failureColumns: Set<string> | undefined;
+	if (tables.has("monitor_failures")) {
+		failureColumns = new Set(
+			host.database
+				.statement<{ name: string }>("PRAGMA table_info(monitor_failures)")
+				.all()
+				.map((row) => row.name),
+		);
+		if (!failureColumns.has("retry_budget_generation")) return true;
+	}
+	if (
+		tables.has("meta") &&
+		tables.has("monitor_slots") &&
+		tables.has("monitor_events") &&
+		monitorRetryProvenanceBackfillNeeded(host)
+	)
+		return true;
+	if (
+		tables.has("monitor_events") &&
+		tables.has("monitor_failures") &&
+		tables.has("meta") &&
+		eventColumns?.has("retry_budget_generation") &&
+		failureColumns?.has("code")
+	) {
+		const eligible = host.database
+			.statement(
+				`SELECT 1 FROM monitor_failures
+				WHERE retry_budget_generation IS NULL
+					AND code = 'gateway_shutdown'
+					AND EXISTS (
+						SELECT 1 FROM monitor_events e
+						WHERE e.event_id = monitor_failures.event_id
+							AND e.retry_budget_generation = 0
+							AND (
+								NOT EXISTS (
+									SELECT 1 FROM meta m WHERE m.key = 'monitor_operator_retry:' || e.event_id
+								)
+								OR EXISTS (
+									SELECT 1 FROM meta m
+									WHERE m.key = 'monitor_operator_retry:' || e.event_id
+										AND unixepoch(m.value, 'subsec') IS NOT NULL
+										AND unixepoch(monitor_failures.failed_at, 'subsec') IS NOT NULL
+										AND unixepoch(monitor_failures.failed_at, 'subsec') > unixepoch(m.value, 'subsec')
+								)
+							)
+					)
+				LIMIT 1`,
+			)
+			.get();
+		if (eligible) return true;
+	}
+	return false;
+}
+
+/** Durable event-linked first-attempt bind observations; schema 66 applied_at marks coverage start. */
+function ensureMonitorFirstAttemptBindObservations(host: MigrationHost): void {
+	host.database.execute(`
+		CREATE TABLE IF NOT EXISTS monitor_first_attempt_bind_observations (
+			event_id TEXT PRIMARY KEY,
+			observed_at TEXT NOT NULL,
+			operation TEXT NOT NULL,
+			cli_subcommand TEXT NOT NULL
+		);
+	`);
 }
 
 /** Late-answer recall dedupe schema; idempotent so the merged v55 collision heals too. */
@@ -1700,7 +1858,15 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 				.run(60, new Date().toISOString());
 		});
 	}
-	// 58 and 61 are reserved by other schema changes; no synthetic marker rows.
+	if (current < 61) {
+		host.withTransaction(() => {
+			ensureMonitorRetryBudgetSchema(host);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(61, new Date().toISOString());
+		});
+	}
+	// 58 is reserved by another schema change; no synthetic marker rows.
 	if (current < 62) {
 		// Requester-answer obligations and authored delivery provenance. Never infer
 		// authorship from the destination or backfill old receipts. Databases at dev
@@ -1746,16 +1912,39 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 		});
 	}
 	if (current < 64) {
+		// Retry-budget provenance as schema 64 (#999); databases already at schema
+		// 63 never entered the v61 block, so the retry-budget columns and legacy
+		// failure attribution must be applied here. The migration is idempotent
+		// for databases that already ran v61 or v63. Databases advancing past 64
+		// must apply it before later migrations can stamp the high-water mark.
+		host.withTransaction(() => {
+			ensureMonitorRetryBudgetSchema(host);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(64, new Date().toISOString());
+		});
+	} else if (current >= 64 && monitorRetryBudgetSchemaNeedsRepair(host)) {
+		// Repair databases already stamped 64/65 by branches that advanced past
+		// the reserved v64 migration.
+		host.withTransaction(() => ensureMonitorRetryBudgetSchema(host));
+	}
+	if (current < 65) {
+		// Schema-64 databases can come from two paths: dev schema 64 already ran the
+		// retry-budget migration, but released v0.5.6 recorded schema 64 with the
+		// reaction cleanup and `/monitor` cutover instead and never ran v61. Re-apply
+		// the idempotent retry-budget schema here so v0.5.6 databases gain the monitor
+		// retry-budget columns and legacy failure attribution while dev schema-64
+		// databases replay it as a no-op.
 		// Pre-fix reaction rows persisted only author id/name, never whether the reactor
 		// was a bot. They are unclassifiable, so retire pending legacy reaction rows
 		// before unread selection; only post-migration human reactions enter context.
 		// The base reaction producer used the synthetic `reaction/...` message-id
 		// namespace; never match ordinary message text that merely starts `[reaction]`.
-		// The `/monitor` command also lands at schema 64. Its cutover timestamp is this
-		// migration's applied_at; older Slack messages may have been swept by a
-		// pre-/monitor binary without a durable identity marker and must not replay as
-		// fresh monitor mutations.
+		// The `/monitor` command cutover timestamp is this migration's applied_at; older
+		// Slack messages may have been swept by a pre-/monitor binary without a durable
+		// identity marker and must not replay as fresh monitor mutations.
 		host.withTransaction(() => {
+			ensureMonitorRetryBudgetSchema(host);
 			const hasContext = Boolean(
 				host.database
 					.statement("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'conversation_context'")
@@ -1769,10 +1958,137 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 					.run(new Date().toISOString());
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
-				.run(64, new Date().toISOString());
+				.run(65, new Date().toISOString());
 		});
 	}
-	if (current < 65) {
+	if (current < 66) {
+		// Durable event-linked first-attempt bind observations at schema 66 for
+		// databases already at dev schema 65 (reaction cleanup / /monitor cutover),
+		// fresh installs, and older upgrades. Its applied_at is the census coverage start.
+		host.withTransaction(() => {
+			ensureMonitorFirstAttemptBindObservations(host);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(66, new Date().toISOString());
+		});
+	}
+	if (current < 67) {
+		// A released v0.5.6 schema-64 database opened once by the base build can
+		// commit schema 65 without the retry-budget columns: the base migration 65
+		// did not call the repair. Re-apply the idempotent retry-budget schema for
+		// every database already stamped 65 or 66 before monitor consumers run.
+		host.withTransaction(() => {
+			ensureMonitorRetryBudgetSchema(host);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(67, new Date().toISOString());
+		});
+	}
+	if (current < 68) {
+		// Context rows carry explicit human/bot provenance so a context-only thread
+		// root authored by another bot cannot set the conversation locale. Backfill
+		// only trustworthy provenance from matching platform inbound rows; legacy
+		// rows without a classified inbound row stay NULL and are ignored as
+		// human-language evidence, falling back to the configured/default locale.
+		host.withTransaction(() => {
+			const hasContext = Boolean(
+				host.database
+					.statement("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'conversation_context'")
+					.get(),
+			);
+			if (hasContext) {
+				const columns = host.database.statement<{ name: string }>("PRAGMA table_info(conversation_context)").all();
+				if (!columns.some(({ name }) => name === "author_is_bot"))
+					host.database.execute("ALTER TABLE conversation_context ADD COLUMN author_is_bot INTEGER");
+				const hasInbound = Boolean(
+					host.database
+						.statement("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'inbound_messages'")
+						.get(),
+				);
+				if (hasInbound)
+					host.database.execute(`
+						UPDATE conversation_context
+						SET author_is_bot = CASE
+							WHEN EXISTS (
+								SELECT 1 FROM inbound_messages i
+								WHERE i.message_id = conversation_context.message_id
+									AND i.origin_key = conversation_context.origin_key
+									AND i.source = 'platform'
+									AND json_extract(i.engagement_json, '$.handoff') IS NULL
+									AND json_extract(i.engagement_json, '$.authorIsBot') = 1
+							) THEN 1
+							ELSE 0
+						END
+						WHERE author_is_bot IS NULL
+							AND EXISTS (
+								SELECT 1 FROM inbound_messages i
+								WHERE i.message_id = conversation_context.message_id
+									AND i.origin_key = conversation_context.origin_key
+									AND i.source = 'platform'
+									AND json_extract(i.engagement_json, '$.handoff') IS NULL
+							)
+					`);
+			}
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(68, new Date().toISOString());
+		});
+	}
+	if (current < 69) {
+		// Persist the adapter handoff fence so a confirmed replacement can distinguish a delivery
+		// that was never handed off (safe to supersede) from one that expired after handoff
+		// (ambiguous, possibly already visible in the channel).
+		host.withTransaction(() => {
+			const columns = new Set(
+				host.database
+					.statement<{ name: string }>("PRAGMA table_info(deliveries)")
+					.all()
+					.map((row) => row.name),
+			);
+			if (columns.size > 0 && !columns.has("handed_off")) {
+				host.database.execute("ALTER TABLE deliveries ADD COLUMN handed_off INTEGER NOT NULL DEFAULT 0");
+				const hasJournal =
+					host.database
+						.statement<{ name: string }>(
+							"SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'work_journal'",
+						)
+						.all().length > 0;
+				if (columns.has("state") && columns.has("attempts") && hasJournal) {
+					// Conservative backfill: any pre-fence row that left pending or was attempted may
+					// already be visible in the channel. Requeue resets state and attempts, so inspect
+					// every journal snapshot; without durable proof it never left pending, fail closed.
+					host.database.execute(`
+						UPDATE deliveries SET handed_off = 1
+						WHERE handed_off = 0 AND (
+							state <> 'pending' OR attempts > 0
+							OR NOT EXISTS (
+								SELECT 1 FROM work_journal j
+								WHERE j.entity = 'delivery' AND j.entity_key = deliveries.delivery_id
+									AND j.event_type = 'delivery_queued'
+							)
+							OR EXISTS (
+								SELECT 1 FROM work_journal j
+								WHERE j.entity = 'delivery' AND j.entity_key = deliveries.delivery_id
+									AND (
+										j.row_json IS NULL
+										OR COALESCE(json_extract(j.row_json, '$.handed_off'), 0) = 1
+										OR COALESCE(json_extract(j.row_json, '$.state'), 'pending') <> 'pending'
+										OR COALESCE(json_extract(j.row_json, '$.attempts'), 0) > 0
+									)
+							)
+						)
+					`);
+				} else if (columns.size > 0) {
+					// Synthetic or history-less tables cannot prove a delivery was never handed off.
+					host.database.execute("UPDATE deliveries SET handed_off = 1");
+				}
+			}
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(69, new Date().toISOString());
+		});
+	}
+	if (current < 70) {
 		// Broker quarantine rows stay immutable and append-only. Operator lifts add
 		// separate provenance bound to the quarantine row's cutover and the latest
 		// broker cutover sequence at lift time, so a later cutover re-quarantines the
@@ -1827,7 +2143,162 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			}
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
-				.run(65, new Date().toISOString());
+				.run(70, new Date().toISOString());
+		});
+	}
+	if (current < 71) {
+		// Schema 71 adds high-scale covering and partial indexes across sessions, inbox,
+		// outbox, context, work lanes, monitors, broker operations, and memory intents so
+		// 100k-session and 1k-concurrent-user workloads stay O(log N) instead of full-scanning.
+		host.withTransaction(() => {
+			const tables = new Set(
+				host.database
+					.statement<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'")
+					.all()
+					.map((row) => row.name),
+			);
+			const columnsByTable = new Map<string, Set<string>>();
+			const tableColumns = (table: string): Set<string> => {
+				let cols = columnsByTable.get(table);
+				if (!cols) {
+					cols = new Set(
+						host.database
+							.statement<{ name: string }>(`PRAGMA table_info(${table})`)
+							.all()
+							.map((row) => row.name),
+					);
+					columnsByTable.set(table, cols);
+				}
+				return cols;
+			};
+			const createIndex = (table: string, requiredColumns: readonly string[], sql: string) => {
+				if (!tables.has(table)) return;
+				const cols = tableColumns(table);
+				if (requiredColumns.every((column) => cols.has(column))) host.database.execute(sql);
+			};
+			createIndex(
+				"inbound_messages",
+				["turn_op_ref", "state"],
+				"CREATE INDEX IF NOT EXISTS inbound_messages_op_ref ON inbound_messages(turn_op_ref, state) WHERE turn_op_ref IS NOT NULL;",
+			);
+			createIndex(
+				"inbound_messages",
+				["state", "received_at", "origin_key"],
+				"CREATE INDEX IF NOT EXISTS inbound_messages_open ON inbound_messages(state, received_at, origin_key) WHERE state <> 'done';",
+			);
+			createIndex(
+				"inbound_messages",
+				["origin_key", "received_at"],
+				"CREATE INDEX IF NOT EXISTS inbound_messages_origin_received ON inbound_messages(origin_key, received_at DESC);",
+			);
+			createIndex(
+				"inbound_messages",
+				["dispatched_at", "turn_role", "turn_state"],
+				"CREATE INDEX IF NOT EXISTS inbound_messages_dispatched ON inbound_messages(dispatched_at) WHERE turn_role = 'trigger' AND turn_state = 'done';",
+			);
+			createIndex(
+				"deliveries",
+				["origin_key", "state", "created_at"],
+				"CREATE INDEX IF NOT EXISTS deliveries_origin_state_created ON deliveries(origin_key, state, created_at);",
+			);
+			createIndex(
+				"deliveries",
+				["created_at"],
+				"CREATE INDEX IF NOT EXISTS deliveries_created_at ON deliveries(created_at);",
+			);
+			createIndex(
+				"deliveries",
+				["state", "updated_at"],
+				"CREATE INDEX IF NOT EXISTS deliveries_open ON deliveries(state, updated_at) WHERE state NOT IN ('confirmed', 'expired');",
+			);
+			createIndex(
+				"monitor_delivery_facts",
+				["monitor_id"],
+				"CREATE INDEX IF NOT EXISTS monitor_delivery_facts_monitor ON monitor_delivery_facts(monitor_id);",
+			);
+			createIndex(
+				"conversation_context",
+				["received_at", "consumed_at"],
+				"CREATE INDEX IF NOT EXISTS conversation_context_consumed_retention ON conversation_context(received_at) WHERE consumed_at IS NOT NULL;",
+			);
+			createIndex(
+				"conversation_context",
+				["origin_key", "received_at"],
+				"CREATE INDEX IF NOT EXISTS conversation_context_origin_received ON conversation_context(origin_key, received_at DESC);",
+			);
+			createIndex(
+				"recall_snippets",
+				["origin_key", "id"],
+				"CREATE INDEX IF NOT EXISTS recall_snippets_origin_id ON recall_snippets(origin_key, id DESC);",
+			);
+			createIndex(
+				"sessions",
+				["gjc_session_id"],
+				"CREATE INDEX IF NOT EXISTS sessions_gjc_session_id ON sessions(gjc_session_id);",
+			);
+			createIndex(
+				"sessions",
+				["created_at", "origin_key"],
+				"CREATE INDEX IF NOT EXISTS sessions_created_origin ON sessions(created_at, origin_key);",
+			);
+			createIndex(
+				"broker_operations",
+				["operation", "operation_ref"],
+				"CREATE INDEX IF NOT EXISTS broker_operations_op_ref ON broker_operations(operation, operation_ref);",
+			);
+			createIndex(
+				"work_attempt_runtime",
+				["op_ref", "settled_at"],
+				"CREATE INDEX IF NOT EXISTS work_attempt_open_op_ref ON work_attempt_runtime(op_ref) WHERE settled_at IS NULL;",
+			);
+			createIndex(
+				"lane_jobs",
+				["state", "updated_at", "job_id"],
+				"CREATE INDEX IF NOT EXISTS lane_jobs_state_updated ON lane_jobs(state, updated_at DESC, job_id DESC);",
+			);
+			createIndex(
+				"lane_reports",
+				["parent_name", "state", "created_at"],
+				"CREATE INDEX IF NOT EXISTS lane_reports_open_parent ON lane_reports(parent_name, state, created_at) WHERE state IN ('pending', 'claimed', 'held');",
+			);
+			createIndex(
+				"lane_reports",
+				["child_name", "state"],
+				"CREATE INDEX IF NOT EXISTS lane_reports_child ON lane_reports(child_name, state);",
+			);
+			createIndex(
+				"work_queue",
+				["conversation_origin_key", "created_at"],
+				"CREATE INDEX IF NOT EXISTS work_queue_conv_created ON work_queue(conversation_origin_key, created_at);",
+			);
+			createIndex(
+				"monitor_events",
+				["updated_at", "event_id", "stage"],
+				"CREATE INDEX IF NOT EXISTS monitor_events_open_updated ON monitor_events(updated_at, event_id) WHERE stage IN ('admitted', 'batched', 'dispatched', 'failed');",
+			);
+			createIndex(
+				"monitor_events",
+				["fired_at", "event_id"],
+				"CREATE INDEX IF NOT EXISTS monitor_events_fired ON monitor_events(fired_at DESC, event_id DESC);",
+			);
+			createIndex(
+				"monitor_events",
+				["skipped_by"],
+				"CREATE INDEX IF NOT EXISTS monitor_events_skipped_by ON monitor_events(skipped_by) WHERE skipped_by IS NOT NULL;",
+			);
+			createIndex(
+				"monitor_failures",
+				["code", "failed_at", "id"],
+				"CREATE INDEX IF NOT EXISTS monitor_failures_code_failed ON monitor_failures(code, failed_at, id);",
+			);
+			createIndex(
+				"memory_intents",
+				["state", "created_at"],
+				"CREATE INDEX IF NOT EXISTS memory_intents_state_created ON memory_intents(state, created_at);",
+			);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(71, new Date().toISOString());
 		});
 	}
 }

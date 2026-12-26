@@ -7,7 +7,7 @@ const UNEDITABLE_CODES = new Set(["message_not_found", "cant_update_message"]);
 /** Backstop only: entries close on the terminal delivery or the final progress tick. */
 export const LIVE_REPLY_TTL_MS = 30 * 60_000;
 /** Bound on tracked turns; the least recently touched is evicted, like the edit outbox. */
-export const LIVE_REPLY_MAX_ENTRIES = 64;
+export const LIVE_REPLY_MAX_ENTRIES = 2_048;
 
 /** One ledger delivery, in first-seen order, with its applied state. */
 type Part = {

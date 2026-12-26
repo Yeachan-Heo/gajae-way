@@ -1,5 +1,10 @@
 import { createHash } from "node:crypto";
-import { isChatPlatform, type OpsCycleResult } from "@gajae-gateway/protocol";
+import {
+	originKey as formatOriginKey,
+	isChatPlatform,
+	type OpsCycleResult,
+	parseOriginKey,
+} from "@gajae-gateway/protocol";
 import type { GroupDb, StoreCore } from "../core";
 import { BrokerAuthorityError } from "../errors";
 import type { WriteTx } from "../tx";
@@ -110,6 +115,7 @@ export interface ConversationContextRow {
 	readonly author_name: string | null;
 	readonly body: string;
 	readonly received_at: string;
+	readonly author_is_bot?: number | null;
 }
 
 export interface ConversationContextDiagnostics {
@@ -164,12 +170,12 @@ export class InboxGroup {
 	}
 
 	/**
-	 * Migration 64 lands the `/monitor` command. A pre-/monitor binary swept
+	 * Migration 65 lands the `/monitor` command cutover. A pre-/monitor binary swept
 	 * completed Slack rows without a durable identity marker, so messages older than
 	 * the history retention window at that migration are legacy chat, not commands.
 	 */
 	slackMonitorCommandLegacyCutoffMs(): number | undefined {
-		const appliedAt = this.#core.schemaMigrationAppliedAt(64);
+		const appliedAt = this.#core.schemaMigrationAppliedAt(65);
 		if (appliedAt === undefined) return undefined;
 		const migratedAtMs = Date.parse(appliedAt);
 		return Number.isFinite(migratedAtMs) ? migratedAtMs - HISTORY_RETENTION_MS : undefined;
@@ -498,7 +504,7 @@ export class InboxGroup {
 		return this.#db
 			.prepare(`SELECT ${INBOUND_COLUMNS} FROM inbound_messages
 			WHERE state = 'pending' AND turn_role = 'trigger' AND turn_state IN ('bound', 'accepted')
-			AND turn_epoch IS NOT NULL AND turn_op_ref IS NOT NULL AND received_at <= ?
+			AND turn_epoch IS NOT NULL AND +turn_op_ref IS NOT NULL AND received_at <= ?
 			AND ${REPLAYABLE_INBOUND}
 			ORDER BY (received_at, message_id) <= (json_extract(?, '$[0]'), json_extract(?, '$[1]')),
 				received_at, message_id LIMIT 100`)
@@ -886,7 +892,7 @@ export class InboxGroup {
 	steersHeldAfterTerminal(originKey: string): readonly InboundMessageRow[] {
 		return this.#db
 			.prepare(
-				`SELECT ${INBOUND_COLUMNS} FROM inbound_messages WHERE origin_key = ? AND turn_role = 'steer' AND state = 'pending' AND turn_state = 'bound' AND ${REPLAYABLE_INBOUND} AND turn_op_ref IN (SELECT turn_op_ref FROM inbound_messages WHERE turn_role = 'trigger' AND turn_state = 'done') ORDER BY received_at, rowid`,
+				`SELECT ${INBOUND_COLUMNS} FROM inbound_messages WHERE origin_key = ? AND turn_role = 'steer' AND state = 'pending' AND turn_state = 'bound' AND ${REPLAYABLE_INBOUND} AND EXISTS (SELECT 1 FROM inbound_messages t WHERE t.turn_op_ref = inbound_messages.turn_op_ref AND t.turn_role = 'trigger' AND t.turn_state = 'done') ORDER BY received_at, rowid`,
 			)
 			.all(originKey) as InboundMessageRow[];
 	}
@@ -927,18 +933,148 @@ export class InboxGroup {
 			.all(opRef) as InboundMessageRow[];
 	}
 
-	/** Delayed notices need human language even after the triggering turn has settled. */
+	/**
+	 * Delayed notices and language policy need the latest human language even after
+	 * the triggering turn has settled. Declined platform messages live only in
+	 * conversation_context, so the newest positively human message is selected across
+	 * both ledgers; legacy rows with unknown provenance are never human evidence.
+	 * A thread with no thread-local human message falls back to its human root
+	 * stored on the parent channel context (Slack threads, Discord message-started
+	 * threads, and Telegram topic/reply-chain roots).
+	 */
 	latestHumanBody(originKey: string): string | undefined {
 		const row = this.#db
 			.prepare(
-				`SELECT body FROM inbound_messages
-				WHERE origin_key = ? AND source = 'platform'
-					AND COALESCE(json_extract(engagement_json, '$.authorIsBot'), 0) <> 1
-					AND ${REPLAYABLE_INBOUND}
-				ORDER BY received_at DESC, rowid DESC LIMIT 1`,
+				`SELECT body FROM (
+					SELECT COALESCE((
+						SELECT c.body FROM conversation_context c
+						WHERE c.origin_key = inbound_messages.origin_key
+							AND c.message_id = inbound_messages.message_id
+							AND c.author_is_bot = 0
+					), body) AS body, received_at, 0 AS source_rank, rowid AS source_order
+					FROM inbound_messages
+					WHERE origin_key = ? AND source = 'platform'
+						AND COALESCE(json_extract(engagement_json, '$.authorIsBot'), 0) <> 1
+						AND json_extract(engagement_json, '$.handoff') IS NULL
+						AND ${REPLAYABLE_INBOUND}
+					UNION ALL
+					SELECT body, received_at, 1 AS source_rank, context_row_id AS source_order
+					FROM conversation_context
+					WHERE origin_key = ?
+						AND author_is_bot = 0
+						AND author_id IS NOT NULL AND trim(author_id) <> '' AND trim(author_id) <> 'you'
+						AND (
+							author_name IS NULL
+							OR (trim(author_name) <> 'you' AND trim(author_name) NOT LIKE 'you (%')
+						)
+						AND message_id NOT LIKE 'reaction/%'
+						AND message_id NOT LIKE 'callback/%'
+						AND message_id NOT LIKE 'panel/%'
+						AND message_id NOT LIKE 'post/%'
+						AND NOT EXISTS (
+							SELECT 1 FROM inbound_messages i
+							WHERE i.message_id = conversation_context.message_id
+								AND i.origin_key = conversation_context.origin_key
+								AND i.source = 'platform'
+								AND (
+									json_extract(i.engagement_json, '$.authorIsBot') = 1
+									OR json_extract(i.engagement_json, '$.handoff') IS NOT NULL
+								)
+						)
+				)
+				ORDER BY received_at DESC, source_rank ASC, source_order DESC
+				LIMIT 1`,
 			)
-			.get(originKey) as { body: string } | null;
-		return row?.body;
+			.get(originKey, originKey) as { body: string } | null;
+		if (row) return row.body;
+		return this.#parentStoredThreadRootHumanBody(originKey);
+	}
+
+	#parentStoredThreadRootHumanBody(threadOriginKey: string): string | undefined {
+		let thread: ReturnType<typeof parseOriginKey>;
+		try {
+			thread = parseOriginKey(threadOriginKey);
+		} catch {
+			return undefined;
+		}
+		if (!thread.parentId) return undefined;
+		let rootMessageIds: string[];
+		if (thread.platform === "slack") {
+			if (thread.kind !== "thread") return undefined;
+			rootMessageIds = [thread.conversationId];
+			const slackId = /^([^:]+):(.+)$/.exec(thread.conversationId);
+			if (slackId?.[1] === thread.parentId && slackId[2]) rootMessageIds.push(slackId[2]);
+		} else if (thread.platform === "discord") {
+			if (thread.kind !== "thread") return undefined;
+			// A Discord thread id equals the starter message id that lives on the parent.
+			rootMessageIds = [thread.conversationId];
+		} else if (thread.platform === "telegram") {
+			if (thread.kind !== "topic" && thread.kind !== "thread") return undefined;
+			// A Telegram topic `<chat>.<thread>` (or reply-chain thread) is rooted at `telegramInboundMessageId` `<chat>:<thread>`.
+			const rootMessageId = thread.conversationId.replace(".", ":");
+			rootMessageIds =
+				rootMessageId === thread.conversationId ? [rootMessageId] : [rootMessageId, thread.conversationId];
+		} else return undefined;
+		const parentKey = formatOriginKey({
+			platform: thread.platform,
+			kind: "channel",
+			conversationId: thread.parentId,
+		});
+		for (const candidate of rootMessageIds) {
+			// A Discord forum starter or Telegram forum-topic root lands directly on
+			// the thread/topic origin instead of the parent channel.
+			const threadContext = this.contextRowByMessage(threadOriginKey, candidate);
+			if (threadContext) return this.#humanParentContextBody(threadContext);
+			const threadAliased = this.lookupMessageIdAlias(candidate, threadOriginKey);
+			if (threadAliased) {
+				const threadAliasedContext = this.contextRowByMessage(threadOriginKey, threadAliased);
+				if (threadAliasedContext) return this.#humanParentContextBody(threadAliasedContext);
+			}
+			const parentRow = this.#db
+				.prepare(
+					`SELECT body, source, engagement_json FROM inbound_messages
+					WHERE origin_key = ? AND message_id = ? AND ${REPLAYABLE_INBOUND}
+					LIMIT 1`,
+				)
+				.get(parentKey, candidate) as { body: string; source: string; engagement_json: string | null } | null;
+			if (parentRow) {
+				if (parentRow.source !== "platform") return undefined;
+				let engagement: { authorIsBot?: unknown; handoff?: unknown } | undefined;
+				try {
+					engagement = parentRow.engagement_json
+						? (JSON.parse(parentRow.engagement_json) as { authorIsBot?: unknown; handoff?: unknown })
+						: undefined;
+				} catch {
+					return undefined;
+				}
+				if (engagement?.authorIsBot === true || engagement?.handoff !== undefined) return undefined;
+				return parentRow.body;
+			}
+			const context = this.contextRowByMessage(parentKey, candidate);
+			if (context) return this.#humanParentContextBody(context);
+			const aliased = this.lookupMessageIdAlias(candidate, parentKey);
+			if (aliased) {
+				const aliasedContext = this.contextRowByMessage(parentKey, aliased);
+				if (aliasedContext) return this.#humanParentContextBody(aliasedContext);
+			}
+		}
+		return undefined;
+	}
+
+	/**
+	 * A root context row counts as human only with positive human provenance (0).
+	 * Explicit bot rows and legacy rows whose authorship is unknown (NULL) are
+	 * rejected, and gateway deliveries ("you") are never human evidence. Migration
+	 * 68 backfills provenance from matching inbound rows; unmatched legacy rows
+	 * stay NULL and fall back to the configured/default locale.
+	 */
+	#humanParentContextBody(row: ConversationContextRow): string | undefined {
+		if (row.author_is_bot !== 0) return undefined;
+		const authorId = row.author_id?.trim();
+		if (!authorId || authorId === "you") return undefined;
+		const authorName = row.author_name?.trim();
+		if (authorName === "you" || authorName?.startsWith("you (")) return undefined;
+		return row.body;
 	}
 
 	nonterminalTurns(originKey: string, epoch?: number): readonly InboundTurn[] {
@@ -1142,13 +1278,12 @@ export class InboxGroup {
 	cancelableLaneReportIds(messageIds: readonly string[]): readonly string[] {
 		const ids = [...new Set(messageIds)];
 		if (ids.length === 0) return [];
-		const placeholders = ids.map(() => "?").join(", ");
 		return (
 			this.#db
 				.prepare(
-					`SELECT message_id FROM inbound_messages WHERE message_id IN (${placeholders}) AND source = 'lane_report' AND state = 'pending' AND (turn_state IS NULL OR (turn_state = 'bound' AND send_attempted_at IS NULL))`,
+					"SELECT message_id FROM inbound_messages WHERE message_id IN (SELECT value FROM json_each(?)) AND source = 'lane_report' AND state = 'pending' AND (turn_state IS NULL OR (turn_state = 'bound' AND send_attempted_at IS NULL))",
 				)
-				.all(...ids) as Array<{ message_id: string }>
+				.all(JSON.stringify(ids)) as Array<{ message_id: string }>
 		).map((row) => row.message_id);
 	}
 
@@ -1162,12 +1297,11 @@ export class InboxGroup {
 	cancelPendingLaneReports(tx: WriteTx, messageIds: readonly string[]): number {
 		const ids = [...new Set(messageIds)];
 		if (ids.length === 0) return 0;
-		const placeholders = ids.map(() => "?").join(", ");
 		return this.#db
 			.prepare(
-				`UPDATE inbound_messages SET state = 'done', turn_state = CASE WHEN turn_state = 'bound' THEN 'done' ELSE turn_state END WHERE message_id IN (${placeholders}) AND source = 'lane_report' AND state = 'pending' AND (turn_state IS NULL OR (turn_state = 'bound' AND send_attempted_at IS NULL))`,
+				"UPDATE inbound_messages SET state = 'done', turn_state = CASE WHEN turn_state = 'bound' THEN 'done' ELSE turn_state END WHERE message_id IN (SELECT value FROM json_each(?)) AND source = 'lane_report' AND state = 'pending' AND (turn_state IS NULL OR (turn_state = 'bound' AND send_attempted_at IS NULL))",
 			)
-			.run(tx, ...ids).changes;
+			.run(tx, JSON.stringify(ids)).changes;
 	}
 
 	/** Retains history/dedupe and a no-delivery receipt without inventing a dispatched turn. */
@@ -1258,6 +1392,7 @@ export class InboxGroup {
 			readonly originKey: string;
 			readonly authorId?: string;
 			readonly authorName?: string;
+			readonly authorIsBot?: boolean;
 			readonly body: string;
 			readonly receivedAt?: string;
 		},
@@ -1265,8 +1400,8 @@ export class InboxGroup {
 		this.#db
 			.prepare(
 				// Adapter redelivery records context before inbox deduplication.
-				`INSERT INTO conversation_context (message_id, origin_key, author_id, author_name, body, received_at)
-				SELECT ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (
+				`INSERT INTO conversation_context (message_id, origin_key, author_id, author_name, author_is_bot, body, received_at)
+				SELECT ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (
 					SELECT 1 FROM inbound_messages WHERE message_id = ? AND state = 'done'
 					AND CASE WHEN json_valid(terminal_delivery_id) THEN json_extract(terminal_delivery_id, '$.none') END = 'operator_cancelled'
 				) ON CONFLICT(message_id) DO NOTHING`,
@@ -1277,6 +1412,7 @@ export class InboxGroup {
 				row.originKey,
 				row.authorId ?? null,
 				row.authorName ?? null,
+				row.authorIsBot === undefined ? null : row.authorIsBot ? 1 : 0,
 				row.body,
 				row.receivedAt ?? new Date().toISOString(),
 				row.messageId,
@@ -1294,13 +1430,14 @@ export class InboxGroup {
 			readonly originKey: string;
 			readonly authorId?: string;
 			readonly authorName?: string;
+			readonly authorIsBot?: boolean;
 			readonly body: string;
 			readonly receivedAt?: string;
 		},
 	): void {
 		this.#db
 			.prepare(
-				"INSERT INTO conversation_context (message_id, origin_key, author_id, author_name, body, received_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(message_id) DO UPDATE SET body = excluded.body",
+				"INSERT INTO conversation_context (message_id, origin_key, author_id, author_name, author_is_bot, body, received_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(message_id) DO UPDATE SET body = excluded.body",
 			)
 			.run(
 				tx,
@@ -1308,6 +1445,7 @@ export class InboxGroup {
 				row.originKey,
 				row.authorId ?? null,
 				row.authorName ?? null,
+				row.authorIsBot === undefined ? null : row.authorIsBot ? 1 : 0,
 				row.body,
 				row.receivedAt ?? new Date().toISOString(),
 			);
@@ -1545,9 +1683,13 @@ export class InboxGroup {
 					.get(originKey) as { row_id: number } | null
 			)?.row_id ?? 0;
 		const carriedIds = this.#unansweredTailRowIds(originKey, floorAt, failedOps);
-		const keep = carriedIds.length > 0 ? ` AND rowid NOT IN (${carriedIds.map(() => "?").join(",")})` : "";
-		const expireWhere = `origin_key = ? AND consumed_at IS NULL AND (received_at < ? OR rowid <= ?)${keep}`;
-		const expireParams = [originKey, floorAt, maxRowId, ...carriedIds];
+		const carriedJson = carriedIds.length > 0 ? JSON.stringify(carriedIds) : null;
+		const expireWhere =
+			carriedJson !== null
+				? "origin_key = ? AND consumed_at IS NULL AND (received_at < ? OR rowid <= ?) AND rowid NOT IN (SELECT value FROM json_each(?))"
+				: "origin_key = ? AND consumed_at IS NULL AND (received_at < ? OR rowid <= ?)";
+		const expireParams: (string | number)[] =
+			carriedJson !== null ? [originKey, floorAt, maxRowId, carriedJson] : [originKey, floorAt, maxRowId];
 		const expired = this.#contextAggregate(tx, expireWhere, expireParams);
 		if (expired.count > 0)
 			this.#db
@@ -1558,10 +1700,8 @@ export class InboxGroup {
 		let stateFloorRowId = maxRowId;
 		if (oldestCarried !== undefined) {
 			this.#db
-				.prepare(
-					`UPDATE conversation_context SET consumed_at = NULL WHERE rowid IN (${carriedIds.map(() => "?").join(",")})`,
-				)
-				.run(tx, ...carriedIds);
+				.prepare("UPDATE conversation_context SET consumed_at = NULL WHERE rowid IN (SELECT value FROM json_each(?))")
+				.run(tx, carriedJson);
 			stateFloorAt =
 				(
 					this.#db.prepare("SELECT received_at FROM conversation_context WHERE rowid = ?").get(oldestCarried) as {
@@ -1635,10 +1775,46 @@ export class InboxGroup {
 	}
 
 	contextDiagnosticsByOrigin(): Map<string, ConversationContextDiagnostics> {
+		const unreadByOrigin = new Map<string, number>();
+		const unreadRows = this.#db
+			.prepare(
+				"SELECT origin_key, COUNT(*) AS n FROM conversation_context WHERE consumed_at IS NULL GROUP BY origin_key",
+			)
+			.all() as Array<{ origin_key: string; n: number }>;
+		for (const row of unreadRows) unreadByOrigin.set(row.origin_key, row.n);
+		const stateByOrigin = new Map<
+			string,
+			{ expired: number; truncated: number; oldest: string | null; newest: string | null; floor: string | null }
+		>();
+		const stateRows = this.#db
+			.prepare(
+				"SELECT origin_key, expired_count AS expired, truncated_count AS truncated, omitted_oldest_at AS oldest, omitted_newest_at AS newest, floor_at AS floor FROM conversation_context_state",
+			)
+			.all() as Array<{
+			origin_key: string;
+			expired: number;
+			truncated: number;
+			oldest: string | null;
+			newest: string | null;
+			floor: string | null;
+		}>;
+		for (const row of stateRows) stateByOrigin.set(row.origin_key, row);
 		const origins = this.#db
 			.prepare("SELECT origin_key FROM conversation_context UNION SELECT origin_key FROM conversation_context_state")
 			.all() as Array<{ origin_key: string }>;
-		return new Map(origins.map((row) => [row.origin_key, this.contextDiagnostics(row.origin_key)]));
+		const result = new Map<string, ConversationContextDiagnostics>();
+		for (const { origin_key } of origins) {
+			const state = stateByOrigin.get(origin_key);
+			result.set(origin_key, {
+				unread: unreadByOrigin.get(origin_key) ?? 0,
+				expired: state?.expired ?? 0,
+				truncated: state?.truncated ?? 0,
+				omittedOldestAt: state?.oldest ?? null,
+				omittedNewestAt: state?.newest ?? null,
+				floorAt: state?.floor ?? null,
+			});
+		}
+		return result;
 	}
 
 	contextConsume(tx: WriteTx, messageIds: readonly string[]): void {
@@ -1711,7 +1887,7 @@ export class InboxGroup {
 		return (
 			this.#db
 				.prepare(
-					"SELECT 1 FROM inbound_messages i JOIN broker_quarantine q ON q.kind = 'inbound' AND q.subject_id = i.message_id WHERE i.turn_op_ref = ? LIMIT 1",
+					"SELECT 1 FROM inbound_messages i WHERE i.turn_op_ref = ? AND EXISTS (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'inbound' AND q.subject_id = i.message_id) LIMIT 1",
 				)
 				.get(opRef) !== null
 		);
@@ -1720,9 +1896,9 @@ export class InboxGroup {
 	sweep(tx: WriteTx, cutoffs: { historyCutoff: string; batch: number }): number {
 		const deleted = this.#db
 			.prepare(
-				`DELETE FROM inbound_messages WHERE rowid IN (SELECT rowid FROM inbound_messages WHERE state = 'done' AND (CASE WHEN json_valid(terminal_delivery_id) THEN CASE WHEN json_extract(terminal_delivery_id, '$.none') = 'operator_cancelled' THEN COALESCE(json_extract(terminal_delivery_id, '$.cancelledAt'), received_at) ELSE received_at END ELSE received_at END) < ? AND ${REPLAYABLE_INBOUND} AND NOT EXISTS (SELECT 1 FROM requester_answers a WHERE a.request_id = inbound_messages.message_id AND a.state = 'open') AND NOT EXISTS (SELECT 1 FROM inbound_messages s WHERE s.turn_op_ref = inbound_messages.turn_op_ref AND s.state <> 'done') AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = ${ESCALATION_NOTICE_KEY_SQL}) AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = 'terminal-text-late:' || inbound_messages.origin_key || '#' || inbound_messages.turn_op_ref) LIMIT ?) RETURNING message_id, origin_key, source, origin_ref_json`,
+				`DELETE FROM inbound_messages WHERE rowid IN (SELECT rowid FROM inbound_messages WHERE state = 'done' AND received_at < ? AND (CASE WHEN json_valid(terminal_delivery_id) THEN CASE WHEN json_extract(terminal_delivery_id, '$.none') = 'operator_cancelled' THEN COALESCE(json_extract(terminal_delivery_id, '$.cancelledAt'), received_at) ELSE received_at END ELSE received_at END) < ? AND ${REPLAYABLE_INBOUND} AND NOT EXISTS (SELECT 1 FROM requester_answers a WHERE a.request_id = inbound_messages.message_id AND a.state = 'open') AND NOT EXISTS (SELECT 1 FROM inbound_messages s WHERE s.turn_op_ref = inbound_messages.turn_op_ref AND s.state <> 'done') AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = ${ESCALATION_NOTICE_KEY_SQL}) AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = 'terminal-text-late:' || inbound_messages.origin_key || '#' || inbound_messages.turn_op_ref) LIMIT ?) RETURNING message_id, origin_key, source, origin_ref_json`,
 			)
-			.allWithWrite(tx, cutoffs.historyCutoff, cutoffs.batch) as {
+			.allWithWrite(tx, cutoffs.historyCutoff, cutoffs.historyCutoff, cutoffs.batch) as {
 			message_id: string;
 			origin_key: string;
 			source: string;
@@ -1767,7 +1943,31 @@ export class InboxGroup {
 			.run(tx, originKey, originKey);
 	}
 
-	recallRows(): Array<{ origin_key: string; origin_ref_json: string; text: string; at: string }> {
+	recallRows(options?: {
+		readonly excludeOriginKey?: string;
+		readonly limit?: number;
+	}): Array<{ origin_key: string; origin_ref_json: string; text: string; at: string }> {
+		const exclude = options?.excludeOriginKey;
+		const limit = options?.limit;
+		if (exclude !== undefined && limit !== undefined) {
+			return this.#db
+				.prepare(
+					"SELECT origin_key, origin_ref_json, text, at FROM recall_snippets WHERE origin_key <> ? ORDER BY id DESC LIMIT ?",
+				)
+				.all(exclude, limit) as Array<{ origin_key: string; origin_ref_json: string; text: string; at: string }>;
+		}
+		if (limit !== undefined) {
+			return this.#db
+				.prepare("SELECT origin_key, origin_ref_json, text, at FROM recall_snippets ORDER BY id DESC LIMIT ?")
+				.all(limit) as Array<{ origin_key: string; origin_ref_json: string; text: string; at: string }>;
+		}
+		if (exclude !== undefined) {
+			return this.#db
+				.prepare(
+					"SELECT origin_key, origin_ref_json, text, at FROM recall_snippets WHERE origin_key <> ? ORDER BY id DESC",
+				)
+				.all(exclude) as Array<{ origin_key: string; origin_ref_json: string; text: string; at: string }>;
+		}
 		return this.#db
 			.prepare("SELECT origin_key, origin_ref_json, text, at FROM recall_snippets ORDER BY id DESC")
 			.all() as Array<{ origin_key: string; origin_ref_json: string; text: string; at: string }>;
@@ -1780,7 +1980,7 @@ export class InboxGroup {
 	contextRowByMessage(originKey: string, messageId: string): ConversationContextRow | undefined {
 		const row = this.#db
 			.prepare(
-				"SELECT message_id, author_id, author_name, body, received_at FROM conversation_context WHERE origin_key = ? AND message_id = ?",
+				"SELECT message_id, author_id, author_name, author_is_bot, body, received_at FROM conversation_context WHERE origin_key = ? AND message_id = ?",
 			)
 			.get(originKey, messageId) as ConversationContextRow | null;
 		return row ?? undefined;
@@ -1837,9 +2037,9 @@ export class InboxGroup {
 		if (carryOps.length === 0) return [];
 		return this.#db
 			.prepare(
-				`SELECT c.rowid AS row_id FROM conversation_context c WHERE c.origin_key = ? AND c.received_at >= ? AND c.received_at < ? AND c.message_id IN (SELECT message_id FROM inbound_messages WHERE origin_key = ? AND turn_op_ref IN (${carryOps.map(() => "?").join(",")})) ORDER BY c.rowid`,
+				"SELECT c.rowid AS row_id FROM conversation_context c WHERE c.origin_key = ? AND c.received_at >= ? AND c.received_at < ? AND c.message_id IN (SELECT message_id FROM inbound_messages WHERE origin_key = ? AND turn_op_ref IN (SELECT value FROM json_each(?))) ORDER BY c.rowid",
 			)
-			.all(originKey, relevanceCutoff, floorAt, originKey, ...carryOps)
+			.all(originKey, relevanceCutoff, floorAt, originKey, JSON.stringify(carryOps))
 			.map((value) => (value as { row_id: number }).row_id);
 	}
 
@@ -1946,7 +2146,9 @@ export class InboxGroup {
 					)
 					AND NOT EXISTS (
 						SELECT 1 FROM deliveries d
-						WHERE d.origin_key = a.origin_key AND 'post/' || d.delivery_id = a.alias_target
+						WHERE a.alias_target LIKE 'post/%'
+							AND d.delivery_id = substr(a.alias_target, 6)
+							AND d.origin_key = a.origin_key
 					)
 					LIMIT ?
 				)`,

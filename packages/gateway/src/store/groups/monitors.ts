@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import {
 	isSilentOutput,
 	type MonitorEventRecovery,
+	type MonitorEventSettlement,
+	type MonitorEventSettlementResolution,
 	type MonitorProtocolFailureRecord,
 	PROTOCOL_FAILURE_REASONS,
 	type ProtocolFailureReason,
@@ -33,6 +35,44 @@ export class WebhookIdempotencyConflict extends Error {
 
 function receiptKey(scope: "webhook" | "callback" | "native", monitorId: string, key: string): string {
 	return `monitor_${scope}_receipt:${JSON.stringify([monitorId, key])}`;
+}
+
+function monitorEventSettlementKey(eventId: string): string {
+	return `monitor_event_settlement:${eventId}`;
+}
+
+const MONITOR_FAILURE_HISTORY_LIMIT = 20;
+
+function monitorProtocolFailureKey(eventId: string): string {
+	return `monitor_protocol_failure:${eventId}`;
+}
+
+interface MonitorProtocolFailureProvenance extends MonitorProtocolFailureRecord {
+	readonly responseEntryCount: number | null;
+}
+
+function parseProtocolFailureProvenance(value: unknown): MonitorProtocolFailureProvenance | undefined {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+	const fields = value as Record<string, unknown>;
+	if (
+		typeof fields.reason !== "string" ||
+		!(PROTOCOL_FAILURE_REASONS as readonly string[]).includes(fields.reason) ||
+		typeof fields.failedAt !== "string" ||
+		!Number.isFinite(Date.parse(fields.failedAt)) ||
+		!Number.isSafeInteger(fields.responseByteLength) ||
+		(fields.responseByteLength as number) < 0 ||
+		(fields.responseEntryCount !== null &&
+			(!Number.isSafeInteger(fields.responseEntryCount) ||
+				(fields.responseEntryCount as number) < 0 ||
+				(fields.responseEntryCount as number) > (fields.responseByteLength as number)))
+	)
+		return undefined;
+	return {
+		reason: fields.reason as ProtocolFailureReason,
+		failedAt: fields.failedAt,
+		responseByteLength: fields.responseByteLength as number,
+		responseEntryCount: fields.responseEntryCount as number | null,
+	};
 }
 
 // Canonicalize parsed JSON, including nested objects, without changing array order.
@@ -98,6 +138,147 @@ export interface RecentMonitorFailureRow {
 	readonly code: string;
 	readonly detail: string;
 	readonly failed_at: string;
+}
+
+/** 24-hour first-attempt monitor bind failure summary for census/ops reporting. */
+export interface MonitorFirstAttemptBindSummary {
+	readonly totalEvents: number;
+	readonly firstAttemptFailures: number;
+	readonly byOperation: Readonly<Record<string, number>>;
+	readonly byCliSubcommand: Readonly<Record<string, number>>;
+	readonly coverageStart: string | null;
+	/** True when candidate failure/observation scans hit the bounded row budget. */
+	readonly truncated: boolean;
+}
+
+const MONITOR_FAILURE_DETAIL_LIMIT = 500;
+const MONITOR_FAILURE_CLASSIFICATION_KEYS = [
+	"phase",
+	"attempt",
+	"dispatch_attempt",
+	"operation",
+	"cliSubcommand",
+] as const;
+const MONITOR_FAILURE_CLASSIFICATION_KEY_SET = new Set<string>(MONITOR_FAILURE_CLASSIFICATION_KEYS);
+
+interface MonitorFailureMetadataRange {
+	readonly start: number;
+	readonly end: number;
+	readonly record: Record<string, unknown>;
+}
+
+function monitorFailureMetadataRange(detail: string): MonitorFailureMetadataRange | undefined {
+	const end = detail.lastIndexOf("}");
+	if (end < 2) return undefined;
+	let start = detail.lastIndexOf("{", end);
+	while (start >= 0) {
+		try {
+			const parsed = JSON.parse(detail.slice(start, end + 1));
+			if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+				const record = parsed as Record<string, unknown>;
+				if (typeof record.phase === "string" && typeof record.attempt === "number") return { start, end, record };
+			}
+		} catch {
+			// Truncated or non-JSON detail: keep scanning for the trailing metadata object.
+		}
+		if (start === 0) break;
+		start = detail.lastIndexOf("{", start - 1);
+	}
+	return undefined;
+}
+
+function monitorFailureMetadata(detail: string): Record<string, unknown> | undefined {
+	return monitorFailureMetadataRange(detail)?.record;
+}
+
+function fitMonitorFailureMetadata(record: Record<string, unknown>, limit: number): string {
+	const copy: Record<string, unknown> = { ...record };
+	let json = JSON.stringify(copy);
+	if (json.length <= limit) return json;
+	const trimStrings = (eligible: (key: string) => boolean) => {
+		for (;;) {
+			if (json.length <= limit) return;
+			let bestKey: string | undefined;
+			let bestLength = 0;
+			for (const [key, value] of Object.entries(copy)) {
+				if (typeof value !== "string" || !eligible(key) || value.length <= bestLength) continue;
+				bestKey = key;
+				bestLength = value.length;
+			}
+			if (!bestKey || bestLength === 0) return;
+			const nextLength = Math.max(0, bestLength - Math.max(json.length - limit, 1));
+			copy[bestKey] = (copy[bestKey] as string).slice(0, nextLength);
+			json = JSON.stringify(copy);
+		}
+	};
+	// Keep the classification fields intact and trim non-classification text first.
+	trimStrings((key) => !MONITOR_FAILURE_CLASSIFICATION_KEY_SET.has(key));
+	if (json.length > limit) {
+		for (const key of Object.keys(copy)) if (!MONITOR_FAILURE_CLASSIFICATION_KEY_SET.has(key)) delete copy[key];
+		json = JSON.stringify(copy);
+	}
+	trimStrings((key) => MONITOR_FAILURE_CLASSIFICATION_KEY_SET.has(key));
+	if (json.length > limit) {
+		const minimal: Record<string, unknown> = {};
+		for (const key of MONITOR_FAILURE_CLASSIFICATION_KEYS) {
+			if (!(key in record)) continue;
+			const value = record[key];
+			if ((key === "attempt" || key === "dispatch_attempt") && typeof value === "number") minimal[key] = value;
+			else if (typeof value === "string") {
+				const overhead = JSON.stringify({ ...minimal, [key]: "" }).length;
+				minimal[key] = value.slice(0, Math.max(0, limit - overhead));
+			}
+		}
+		json = JSON.stringify(minimal);
+	}
+	return json.length <= limit ? json : json.slice(0, limit);
+}
+
+/** Preserve complete classification metadata when the 500-char detail cap trims a long prefix. */
+function truncateMonitorFailureDetail(detail: string): string {
+	if (detail.length <= MONITOR_FAILURE_DETAIL_LIMIT) return detail;
+	const range = monitorFailureMetadataRange(detail);
+	if (!range) return detail.slice(0, MONITOR_FAILURE_DETAIL_LIMIT);
+	let metadata = detail.slice(range.start, range.end + 1);
+	if (metadata.length > MONITOR_FAILURE_DETAIL_LIMIT)
+		metadata = fitMonitorFailureMetadata(range.record, MONITOR_FAILURE_DETAIL_LIMIT);
+	const prefix = detail.slice(0, range.start).trimEnd();
+	if (!prefix) return metadata;
+	const maxPrefix = MONITOR_FAILURE_DETAIL_LIMIT - metadata.length - 1;
+	return maxPrefix <= 0 ? metadata : `${prefix.slice(0, maxPrefix)} ${metadata}`;
+}
+
+function sortedCounts(counts: Record<string, number>): Record<string, number> {
+	return Object.fromEntries(Object.entries(counts).sort(([left], [right]) => left.localeCompare(right)));
+}
+
+const FIRST_ATTEMPT_BIND_SUMMARY_BATCH_SIZE = 500;
+const FIRST_ATTEMPT_BIND_SUMMARY_MAX_ROWS = 5_000;
+
+interface MonitorBindAttemptRecord {
+	readonly attempt: number;
+	readonly invoked: boolean;
+}
+
+function parseMonitorBindAttemptRecord(raw: string | undefined): MonitorBindAttemptRecord | undefined {
+	if (raw === undefined) return undefined;
+	if (raw.trimStart().startsWith("{")) {
+		try {
+			const parsed = JSON.parse(raw) as { readonly attempt?: unknown; readonly invoked?: unknown };
+			if (
+				parsed !== null &&
+				typeof parsed === "object" &&
+				typeof parsed.attempt === "number" &&
+				Number.isSafeInteger(parsed.attempt) &&
+				parsed.attempt > 0
+			)
+				return { attempt: parsed.attempt, invoked: parsed.invoked === true };
+		} catch {
+			return undefined;
+		}
+	}
+	const legacy = Number.parseInt(raw, 10);
+	return Number.isSafeInteger(legacy) && legacy > 0 ? { attempt: legacy, invoked: true } : undefined;
 }
 
 export interface MonitorFailureOptions {
@@ -192,6 +373,27 @@ const TERMINAL_MONITOR_EVENT =
 	"stage IN ('delivered','authored_no_delivery','failed_no_retry','skipped','contract_unmet')";
 const IN_FLIGHT_MONITOR_STAGES = "'admitted','batched','dispatched','failed'";
 
+/**
+ * Extract the logical dispatch attempt persisted in a failure detail evidence
+ * object. Bind-phase rows also persist their physical bind count in `attempt`
+ * (the historical field), so explicit `dispatch_attempt` wins; legacy rows
+ * without it stored the logical dispatch number in `attempt`.
+ */
+function failureDispatchAttemptFromDetail(detail: string): number | undefined {
+	let dispatchAttempt: number | undefined;
+	for (const match of detail.matchAll(/"dispatch_attempt"\s*:\s*(\d+)/g)) {
+		const parsed = Number(match[1]);
+		if (Number.isSafeInteger(parsed) && parsed > 0) dispatchAttempt = parsed;
+	}
+	if (dispatchAttempt !== undefined) return dispatchAttempt;
+	let attempt: number | undefined;
+	for (const match of detail.matchAll(/"attempt"\s*:\s*(\d+)/g)) {
+		const parsed = Number(match[1]);
+		if (Number.isSafeInteger(parsed) && parsed > 0) attempt = parsed;
+	}
+	return attempt;
+}
+
 /** Persistence for monitor definitions, event dispatch, authored output and cron slots. */
 export class MonitorsGroup {
 	readonly #core: StoreCore;
@@ -249,12 +451,10 @@ export class MonitorsGroup {
 			}
 			if (event.stage !== "delivered" && event.stage !== "authored_no_delivery") return true;
 			if (event.stage === "authored_no_delivery") {
-				// Both silence and a completed poll without a delivery target settle here.
+				// Silence and a completed poll without a delivery target are routine
+				// success, not failure, but they are not coverage evidence either.
 				const note = this.authoredOutput(entry.eventId);
-				if (!note?.trim() || isSilentOutput(note)) {
-					this.#openCoverageGap(state, entry, "unverified_output");
-					return false;
-				}
+				if (!note?.trim() || isSilentOutput(note)) return false;
 			}
 			applyCoverage(state, {
 				...entry.interval,
@@ -942,7 +1142,12 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		detail: string,
 		now = Date.now(),
 		terminal = false,
-		options?: MonitorFailureOptions & { sessionId?: string; opRef?: string },
+		options?: MonitorFailureOptions & {
+			sessionId?: string;
+			opRef?: string;
+			/** Keep an already committed `failed` transition, its diagnostic, and its consumed attempt. */
+			preserveExistingFailure?: boolean;
+		},
 	): boolean {
 		this.#core.assertNotQuarantined("monitor", eventId);
 		const changes = this.#db
@@ -950,7 +1155,7 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 				`UPDATE monitor_events SET stage = ?, batch_id = ?, updated_at = ?
 WHERE event_id = ? AND EXISTS (
 SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l.lease_id = ? AND l.expires_at > ?
-) AND stage NOT IN ('delivered','authored_no_delivery','failed_no_retry','skipped','contract_unmet')`,
+) AND stage NOT IN ('delivered','authored_no_delivery','failed_no_retry','skipped','contract_unmet')${options?.preserveExistingFailure ? " AND stage <> 'failed'" : ""}`,
 			)
 			.run(
 				tx,
@@ -964,6 +1169,50 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		if (changes === 0) return false;
 		this.failureRecord(tx, eventId, code, detail, options);
 		return true;
+	}
+
+	/**
+	 * Record a first-attempt bind failure recovered by an inline retry without failing the event.
+	 * Returns true only when durable observation evidence is confirmed under the same
+	 * timestamp used for the lease fence, or an existing observation already exists.
+	 */
+	eventFencedFirstAttemptBindObservation(
+		tx: WriteTx,
+		eventId: string,
+		leaseId: string,
+		operation: string,
+		cliSubcommand: string,
+		now = Date.now(),
+	): boolean {
+		this.#core.assertNotQuarantined("monitor", eventId);
+		const observedAt = new Date(now).toISOString();
+		const inserted =
+			this.#db
+				.prepare(
+					`INSERT OR IGNORE INTO monitor_first_attempt_bind_observations (event_id, observed_at, operation, cli_subcommand)
+SELECT ?, ?, ?, ?
+WHERE EXISTS (SELECT 1 FROM monitor_events WHERE event_id = ?)
+AND EXISTS (
+SELECT 1 FROM dispatch_leases l WHERE l.event_id = ? AND l.lease_id = ? AND l.expires_at > ?
+)`,
+				)
+				.run(
+					tx,
+					eventId,
+					observedAt,
+					operation.slice(0, 200),
+					cliSubcommand.slice(0, 200),
+					eventId,
+					eventId,
+					leaseId,
+					observedAt,
+				).changes > 0;
+		if (inserted) return true;
+		return Boolean(
+			this.#db
+				.prepare("SELECT 1 FROM monitor_first_attempt_bind_observations WHERE event_id = ?")
+				.getWithWrite(tx, eventId),
+		);
 	}
 
 	eventFencedContractUnmet(
@@ -1149,10 +1398,32 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		if (row.stage !== "failed" && row.stage !== "failed_no_retry")
 			return { retried: false, reason: `stage_${row.stage}` };
 		if (this.authoredOutput(eventId) !== undefined) return { retried: false, reason: "already_authored" };
+		const settlement = this.eventSettlement(eventId);
+		if (settlement?.committed === true) return { retried: false, reason: "side_effects_committed" };
+		// A legacy row with retained or possibly pruned protocol-failure history
+		// cannot be reset until classification persists a settlement; later bind
+		// failures may be the latest failure row without erasing the earlier
+		// protocol-invalid authoring response.
+		if (
+			settlement === undefined &&
+			(this.protocolFailureReason(eventId) !== undefined || this.legacyProtocolHistoryMayBePruned(eventId))
+		)
+			return { retried: false, reason: "protocol_failure_unsettled" };
+		// The events axis is one tool surface; a clean or incomplete scan is not
+		// proof that the turn wrote nothing elsewhere. Only an operator resolution
+		// records the evidence required to replay this event.
+		if (settlement !== undefined && settlement.resolution === undefined)
+			return {
+				retried: false,
+				reason:
+					settlement.outcome === "side_effect_scan_incomplete"
+						? "side_effect_scan_incomplete"
+						: "side_effects_unverified",
+			};
 		const nowIso = new Date(now).toISOString();
 		const changed = this.#db
 			.prepare(
-				"UPDATE monitor_events SET stage = 'failed', dispatch_attempts = 0, updated_at = ? WHERE event_id = ? AND stage IN ('failed','failed_no_retry') AND NOT EXISTS (SELECT 1 FROM authored_outputs a WHERE a.event_id = monitor_events.event_id) AND NOT EXISTS (SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l.expires_at > ?)",
+				"UPDATE monitor_events SET stage = 'failed', dispatch_attempts = 0, retry_budget_generation = retry_budget_generation + 1, updated_at = ? WHERE event_id = ? AND stage IN ('failed','failed_no_retry') AND NOT EXISTS (SELECT 1 FROM authored_outputs a WHERE a.event_id = monitor_events.event_id) AND NOT EXISTS (SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l.expires_at > ?)",
 			)
 			.run(tx, nowIso, eventId, nowIso).changes;
 		if (changed === 0) {
@@ -1164,6 +1435,47 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		this.#core.metaSet(`monitor_operator_retry:${eventId}`, nowIso);
 		if (row.stage === "failed_no_retry") this.#restoreCoveragePending(eventId);
 		return { retried: true, previousStage: row.stage };
+	}
+
+	/**
+	 * Record the operator's evidence that a held protocol-failure settlement left
+	 * no committed effect, permitting the normal retry path. The caller must have
+	 * just re-scanned the events axis and proven that scan complete and clean: a
+	 * match or an incomplete scan keeps the hold, because an events-axis miss is
+	 * not proof that an effectful tool call elsewhere wrote nothing.
+	 */
+	eventOperatorResolve(
+		tx: WriteTx,
+		eventId: string,
+		evidence: string,
+		now = Date.now(),
+	): { resolved: true; previousStage: string } | { resolved: false; reason: string } {
+		const row = this.eventGet(eventId);
+		if (!row) return { resolved: false, reason: "unknown_event" };
+		if (row.stage !== "failed" && row.stage !== "failed_no_retry")
+			return { resolved: false, reason: `stage_${row.stage}` };
+		if (this.authoredOutput(eventId) !== undefined) return { resolved: false, reason: "already_authored" };
+		const settlement = this.eventSettlement(eventId);
+		if (!settlement) return { resolved: false, reason: "no_settlement" };
+		if (settlement.committed) return { resolved: false, reason: "side_effects_committed" };
+		if (settlement.resolution) return { resolved: false, reason: "already_resolved" };
+		const trimmed = evidence.trim();
+		if (!trimmed) return { resolved: false, reason: "evidence_required" };
+		// Same bound as coverage evidence: the settlement is a durable meta row.
+		if (trimmed.length > 1000) return { resolved: false, reason: "evidence_too_long" };
+		const resolution: MonitorEventSettlementResolution = {
+			evidence: trimmed,
+			scan: "complete",
+			resolvedAt: new Date(now).toISOString(),
+		};
+		this.eventSettlementSet(eventId, { ...settlement, resolution });
+		this.failureRecord(
+			tx,
+			eventId,
+			"operator_resolved_side_effects",
+			`operator resolved held side-effect settlement idempotencyKey=${settlement.idempotencyKey} scan=complete`,
+		);
+		return { resolved: true, previousStage: row.stage };
 	}
 
 	/**
@@ -1223,6 +1535,196 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			.prepare("UPDATE monitor_events SET dispatch_attempts = dispatch_attempts + 1, updated_at = ? WHERE event_id = ?")
 			.run(tx, new Date().toISOString(), eventId);
 		return this.eventDispatchAttempts(eventId);
+	}
+
+	/**
+	 * Reserve the next physical-bind attempt count, independent of the retry-budget counter.
+	 * A stale `reserved` record belongs to a crash before the bind call; discard it so the
+	 * first physical bind after restart keeps attempt 1. Call eventMarkBindAttemptInvoked
+	 * at the bind call boundary to distinguish a committed reservation from an invocation.
+	 */
+	eventRecordBindAttempt(eventId: string): number {
+		const key = `monitor_bind_attempts:${eventId}`;
+		const current = parseMonitorBindAttemptRecord(this.#core.metaGet(key));
+		const committed =
+			current === undefined
+				? this.#priorBindFailureCount(eventId)
+				: current.invoked
+					? current.attempt
+					: Math.max(0, current.attempt - 1);
+		const next = committed + 1;
+		this.#core.metaSet(key, JSON.stringify({ attempt: next, invoked: false } satisfies MonitorBindAttemptRecord));
+		return next;
+	}
+
+	/**
+	 * Legacy (pre-v66) events have no bind-attempt metadata. A prior persisted bind
+	 * failure proves an earlier physical bind occurred, so a replay must not be
+	 * assigned the first physical bind attempt.
+	 */
+	#priorBindFailureCount(eventId: string): number {
+		const rows = this.#db
+			.prepare("SELECT code, detail FROM monitor_failures WHERE event_id = ?")
+			.all(eventId) as Array<{ code: string; detail: string }>;
+		let failures = 0;
+		for (const row of rows) {
+			if (row.code === "session_bind_failed" || monitorFailureMetadata(row.detail)?.phase === "bind") failures++;
+		}
+		return failures;
+	}
+
+	/** Mark the reserved bind attempt as physically invoked before calling the session port. */
+	eventMarkBindAttemptInvoked(eventId: string): void {
+		const key = `monitor_bind_attempts:${eventId}`;
+		const current = parseMonitorBindAttemptRecord(this.#core.metaGet(key));
+		if (current === undefined || current.invoked) return;
+		this.#core.metaSet(
+			key,
+			JSON.stringify({ attempt: current.attempt, invoked: true } satisfies MonitorBindAttemptRecord),
+		);
+	}
+
+	/**
+	 * Own shutdown is not an authoring failure; return the attempt and mark its
+	 * failure row as refunded. Callers must only invoke this when the fenced
+	 * shutdown failure won the transition (`eventFencedFail` returned true).
+	 */
+	eventRefundShutdownAttempt(tx: WriteTx, eventId: string): void {
+		this.#db
+			.prepare(
+				"UPDATE monitor_events SET dispatch_attempts = CASE WHEN dispatch_attempts > 0 THEN dispatch_attempts - 1 ELSE 0 END WHERE event_id = ?",
+			)
+			.run(tx, eventId);
+		const latest = this.#db
+			.prepare(
+				"SELECT id FROM monitor_failures WHERE event_id = ? AND code = 'gateway_shutdown' ORDER BY id DESC LIMIT 1",
+			)
+			.get(eventId) as { id: number } | undefined;
+		if (!latest) return;
+		const refunded = this.#shutdownRefundedRowids(eventId);
+		refunded.add(latest.id);
+		this.#writeShutdownRefundedRowids(eventId, refunded);
+	}
+
+	/**
+	 * Pre-#998 gateway_shutdown rows persisted a failed event without refunding the
+	 * dispatch attempt. Refund only unmarked shutdown rows attributable to the
+	 * event's current retry budget before retry-cap terminalization; pointer-bearing
+	 * rows keep their saved-operation checks. Legacy rows without a stored
+	 * generation belong to the initial budget only when no operator retry marker
+	 * exists; rows after an operator retry remain ambiguous and are never refunded.
+	 * A shutdown row is also skipped when a normal failure already consumed the same
+	 * dispatch attempt (the base shutdown-during-compaction duplicate): persisted
+	 * attempt evidence must establish a distinct interrupted attempt, and ambiguous
+	 * histories keep the consumed attempt and normal-failure backoff. Each row is
+	 * compensated once.
+	 */
+	eventCompensateLegacyShutdownAttempt(tx: WriteTx, eventId: string): boolean {
+		if (this.#core.metaGet(`monitor_authoring_turn:${eventId}`) !== undefined) return false;
+		const refunded = this.#shutdownRefundedRowids(eventId);
+		const row = this.#db
+			.prepare("SELECT stage, dispatch_attempts, retry_budget_generation FROM monitor_events WHERE event_id = ?")
+			.get(eventId) as { stage: string; dispatch_attempts: number; retry_budget_generation: number } | undefined;
+		if (row?.stage !== "failed") return false;
+		const operatorRetryAt = this.#core.metaGet(`monitor_operator_retry:${eventId}`);
+		const initialBudgetEstablished = row.retry_budget_generation === 0 && operatorRetryAt === undefined;
+		const failureRows = this.#db
+			.prepare(
+				"SELECT id, code, detail, failed_at, retry_budget_generation FROM monitor_failures WHERE event_id = ? ORDER BY id ASC",
+			)
+			.all(eventId) as Array<{
+			id: number;
+			code: string;
+			detail: string;
+			failed_at: string;
+			retry_budget_generation: number | null;
+		}>;
+		const shutdownInBudget = (failure: { retry_budget_generation: number | null }) =>
+			failure.retry_budget_generation === null
+				? initialBudgetEstablished
+				: failure.retry_budget_generation === row.retry_budget_generation;
+		// A legacy normal row has NULL provenance. Attribute it to the initial
+		// budget, or to a timestamped post-retry budget when its failure follows
+		// the operator retry marker (mirroring the migration's strict ordering).
+		const normalInBudget = (failure: { failed_at: string; retry_budget_generation: number | null }) => {
+			if (failure.retry_budget_generation !== null)
+				return failure.retry_budget_generation === row.retry_budget_generation;
+			if (initialBudgetEstablished) return true;
+			if (row.retry_budget_generation !== 0 || operatorRetryAt === undefined) return false;
+			const failedMs = Date.parse(failure.failed_at);
+			const retryMs = Date.parse(operatorRetryAt);
+			return !Number.isFinite(failedMs) || !Number.isFinite(retryMs) || failedMs > retryMs;
+		};
+		const pending = failureRows.filter(
+			(failure) => failure.code === "gateway_shutdown" && !refunded.has(failure.id) && shutdownInBudget(failure),
+		);
+		if (pending.length === 0) return false;
+		const normalRows = failureRows.filter((failure) => failure.code !== "gateway_shutdown" && normalInBudget(failure));
+		const normalAttempts = new Set<number>();
+		let ambiguousNormal = false;
+		for (const failure of normalRows) {
+			const attempt = failureDispatchAttemptFromDetail(failure.detail);
+			if (attempt === undefined) ambiguousNormal = true;
+			else normalAttempts.add(attempt);
+		}
+		const eligible: number[] = [];
+		const claimedAttempts = new Set<number>();
+		for (const failure of pending) {
+			const attempt = failureDispatchAttemptFromDetail(failure.detail);
+			if (normalRows.length > 0) {
+				// A normal failure exists in this budget: only persisted attempt
+				// evidence can prove this shutdown belongs to a distinct interrupted
+				// attempt. Same-attempt and ambiguous histories remain consumed.
+				if (ambiguousNormal || attempt === undefined) continue;
+				if (normalAttempts.has(attempt) || claimedAttempts.has(attempt)) continue;
+				claimedAttempts.add(attempt);
+				eligible.push(failure.id);
+				continue;
+			}
+			if (attempt !== undefined) {
+				if (claimedAttempts.has(attempt)) continue;
+				claimedAttempts.add(attempt);
+			}
+			eligible.push(failure.id);
+		}
+		if (eligible.length === 0) return false;
+		const refundRows = eligible.slice(0, row.dispatch_attempts);
+		const refund = refundRows.length;
+		if (refund === 0) return false;
+		const changed = this.#db
+			.prepare(
+				"UPDATE monitor_events SET dispatch_attempts = dispatch_attempts - ? WHERE event_id = ? AND stage = 'failed' AND dispatch_attempts >= ?",
+			)
+			.run(tx, refund, eventId, refund).changes;
+		if (changed === 0) return false;
+		for (const failureId of refundRows) refunded.add(failureId);
+		this.#writeShutdownRefundedRowids(eventId, refunded);
+		return true;
+	}
+
+	#shutdownRefundedRowids(eventId: string): Set<number> {
+		const raw = this.#core.metaGet(`monitor_legacy_shutdown_refund:${eventId}`);
+		const refunded = new Set<number>();
+		if (raw === undefined || raw === "") return refunded;
+		for (const part of raw.split(",")) {
+			const rowid = Number(part.trim());
+			if (Number.isSafeInteger(rowid) && rowid > 0) refunded.add(rowid);
+		}
+		return refunded;
+	}
+
+	#writeShutdownRefundedRowids(eventId: string, refunded: Set<number>): void {
+		const key = `monitor_legacy_shutdown_refund:${eventId}`;
+		const existing = new Set(
+			(
+				this.#db.prepare("SELECT id FROM monitor_failures WHERE event_id = ?").all(eventId) as Array<{
+					id: number;
+				}>
+			).map((failure) => failure.id),
+		);
+		const kept = [...refunded].filter((failureId) => existing.has(failureId)).sort((a, b) => a - b);
+		if (kept.length === 0) this.#core.metaDelete(key);
+		else this.#core.metaSet(key, kept.join(","));
 	}
 
 	eventDispatchAttempts(eventId: string): number {
@@ -1349,6 +1851,62 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			.all() as MonitorEventDbRow[];
 	}
 
+	protocolProvenance(eventId: string): MonitorProtocolFailureProvenance | undefined {
+		const raw = this.#core.metaGet(monitorProtocolFailureKey(eventId));
+		if (raw === undefined) return undefined;
+		try {
+			return parseProtocolFailureProvenance(JSON.parse(raw));
+		} catch {
+			return undefined;
+		}
+	}
+
+	/**
+	 * Latest protocol-failure reason from durable provenance or retained diagnostic
+	 * history. Provenance survives failure-history pruning.
+	 */
+	protocolFailureReason(eventId: string): string | undefined {
+		const durable = this.protocolProvenance(eventId);
+		if (durable !== undefined) return durable.reason;
+		const row = this.#db
+			.prepare(
+				"SELECT protocol_reason FROM monitor_failures WHERE event_id = ? AND protocol_reason IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+			)
+			.get(eventId) as { protocol_reason?: string | null } | null;
+		return typeof row?.protocol_reason === "string" ? row.protocol_reason : undefined;
+	}
+
+	/**
+	 * A base-era event can have had its only protocol-failure row pruned from the
+	 * bounded failure history before durable provenance existed. Once the history
+	 * reaches the retention bound without provenance, absence is no longer proof
+	 * that replay is safe.
+	 */
+	legacyProtocolHistoryMayBePruned(eventId: string): boolean {
+		if (this.eventSettlement(eventId) !== undefined) return false;
+		if (this.protocolProvenance(eventId) !== undefined) return false;
+		if (this.protocolFailureReason(eventId) !== undefined) return false;
+		const row = this.#db.prepare("SELECT COUNT(*) AS count FROM monitor_failures WHERE event_id = ?").get(eventId) as {
+			count: number;
+		} | null;
+		return (row?.count ?? 0) >= MONITOR_FAILURE_HISTORY_LIMIT;
+	}
+
+	/** Terminal rows that still carry retained or possibly pruned protocol-failure provenance. */
+	terminalProtocolFailureEvents(): MonitorEventDbRow[] {
+		const rows = this.#db
+			.prepare(
+				`SELECT * FROM monitor_events WHERE stage = 'failed_no_retry' AND ${REPLAYABLE_MONITOR}
+				ORDER BY fired_at, rowid`,
+			)
+			.all() as MonitorEventDbRow[];
+		return rows.filter(
+			(row) =>
+				this.eventSettlement(row.event_id) === undefined &&
+				(this.protocolFailureReason(row.event_id) !== undefined || this.legacyProtocolHistoryMayBePruned(row.event_id)),
+		);
+	}
+
 	/**
 	 * One monitor's events that are waiting for a dispatcher: admitted, or failed
 	 * and due for another attempt. Batched and dispatched events have a turn in
@@ -1454,6 +2012,255 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		);
 	}
 
+	eventSettlement(eventId: string): MonitorEventSettlement | undefined {
+		const raw = this.#core.metaGet(monitorEventSettlementKey(eventId));
+		if (raw === undefined) return undefined;
+		try {
+			const value = JSON.parse(raw) as Record<string, unknown>;
+			if (!value || typeof value !== "object" || typeof value.committed !== "boolean") return undefined;
+			const rawOutcome = value.outcome;
+			const outcome = value.committed
+				? "committed_envelope_unreadable"
+				: rawOutcome === "side_effect_scan_incomplete"
+					? "side_effect_scan_incomplete"
+					: "side_effects_unverified";
+			// The intermediate head persisted `no_committed_side_effect` for a clean
+			// events-axis scan. That value never proved cross-axis absence, so it is
+			// read back as the held outcome instead of silently dropping the guard.
+			if (rawOutcome !== outcome && !(value.committed === false && rawOutcome === "no_committed_side_effect"))
+				return undefined;
+			if (typeof value.idempotencyKey !== "string" || !value.idempotencyKey) return undefined;
+			if (value.committed && (typeof value.eventFile !== "string" || !value.eventFile)) return undefined;
+			if (
+				typeof value.protocolReason !== "string" ||
+				!(PROTOCOL_FAILURE_REASONS as readonly string[]).includes(value.protocolReason)
+			)
+				return undefined;
+			if (typeof value.detectedAt !== "string" || !Number.isFinite(Date.parse(value.detectedAt))) return undefined;
+			let resolution: MonitorEventSettlementResolution | undefined;
+			if (value.resolution !== undefined) {
+				if (typeof value.resolution !== "object" || value.resolution === null) return undefined;
+				const fields = value.resolution as Record<string, unknown>;
+				if (typeof fields.evidence !== "string" || !fields.evidence.trim()) return undefined;
+				if (fields.scan !== "complete") return undefined;
+				if (typeof fields.resolvedAt !== "string" || !Number.isFinite(Date.parse(fields.resolvedAt))) return undefined;
+				resolution = { evidence: fields.evidence, scan: "complete", resolvedAt: fields.resolvedAt };
+			}
+			return {
+				outcome,
+				committed: value.committed,
+				idempotencyKey: value.idempotencyKey,
+				...(typeof value.eventFile === "string" ? { eventFile: value.eventFile } : {}),
+				protocolReason: value.protocolReason as ProtocolFailureReason,
+				detectedAt: value.detectedAt,
+				...(resolution === undefined ? {} : { resolution }),
+			};
+		} catch {
+			return undefined;
+		}
+	}
+
+	eventSettlementSet(eventId: string, settlement: MonitorEventSettlement): void {
+		this.#core.metaSet(monitorEventSettlementKey(eventId), JSON.stringify(settlement));
+	}
+
+	firstAttemptBindSummary(windowStart: string, windowEnd: string): MonitorFirstAttemptBindSummary {
+		const coverageRow = this.#db
+			.prepare("SELECT applied_at FROM schema_migrations WHERE version = 66 ORDER BY applied_at DESC LIMIT 1")
+			.get() as { applied_at: string } | null;
+		const coverageStart =
+			coverageRow && Number.isFinite(Date.parse(coverageRow.applied_at)) ? coverageRow.applied_at : null;
+		if (coverageStart === null)
+			return {
+				totalEvents: 0,
+				firstAttemptFailures: 0,
+				byOperation: {},
+				byCliSubcommand: {},
+				coverageStart: null,
+				truncated: false,
+			};
+		// Events fired before durable observation coverage started have no reliable
+		// recovered-first-attempt record, so exclude them from both numerator and
+		// denominator instead of understating the failure rate.
+		const effectiveWindowStart = coverageStart > windowStart ? coverageStart : windowStart;
+		const totalEvents =
+			(
+				this.#db
+					.prepare(
+						"SELECT COUNT(*) AS count FROM monitor_events WHERE fired_at >= ? AND fired_at < ? AND stage <> 'skipped'",
+					)
+					.get(effectiveWindowStart, windowEnd) as { count: number } | null
+			)?.count ?? 0;
+		const failureRows = this.#db.prepare(
+			`SELECT f.event_id AS event_id, f.detail AS detail, f.failed_at AS failed_at, f.rowid AS row_id
+FROM monitor_failures f
+JOIN monitor_events e ON e.event_id = f.event_id
+WHERE e.fired_at >= ? AND e.fired_at < ? AND e.stage <> 'skipped' AND f.code = 'session_bind_failed'
+ORDER BY f.failed_at DESC, f.rowid DESC, f.event_id DESC LIMIT ?`,
+		);
+		const nextFailureRows = this.#db.prepare(
+			`SELECT f.event_id AS event_id, f.detail AS detail, f.failed_at AS failed_at, f.rowid AS row_id
+FROM monitor_failures f
+JOIN monitor_events e ON e.event_id = f.event_id
+WHERE e.fired_at >= ? AND e.fired_at < ? AND e.stage <> 'skipped' AND f.code = 'session_bind_failed'
+	AND (f.failed_at < ? OR (f.failed_at = ? AND (f.rowid < ? OR (f.rowid = ? AND f.event_id < ?))))
+ORDER BY f.failed_at DESC, f.rowid DESC, f.event_id DESC LIMIT ?`,
+		);
+		const failedEvents = new Set<string>();
+		const byOperation: Record<string, number> = {};
+		const byCliSubcommand: Record<string, number> = {};
+		const recordFailure = (eventId: string, operation: unknown, cliSubcommand: unknown) => {
+			if (failedEvents.has(eventId)) return;
+			failedEvents.add(eventId);
+			const operationKey = typeof operation === "string" && operation ? operation : "unknown";
+			const subcommandKey = typeof cliSubcommand === "string" && cliSubcommand ? cliSubcommand : "unknown";
+			byOperation[operationKey] = (byOperation[operationKey] ?? 0) + 1;
+			byCliSubcommand[subcommandKey] = (byCliSubcommand[subcommandKey] ?? 0) + 1;
+		};
+		// Candidate failure and observation rows share one bounded scan budget so census
+		// stays bounded even when the 24-hour cohort is large.
+		let remainingRows = FIRST_ATTEMPT_BIND_SUMMARY_MAX_ROWS;
+		let truncated = false;
+		let lastFailure: { failedAt: string; rowId: number; eventId: string } | undefined;
+		const fetchFailureRows = (limit: number) =>
+			(lastFailure === undefined
+				? failureRows.all(effectiveWindowStart, windowEnd, limit)
+				: nextFailureRows.all(
+						effectiveWindowStart,
+						windowEnd,
+						lastFailure.failedAt,
+						lastFailure.failedAt,
+						lastFailure.rowId,
+						lastFailure.rowId,
+						lastFailure.eventId,
+						limit,
+					)) as Array<{ event_id: string; detail: string; failed_at: string; row_id: number }>;
+		for (;;) {
+			if (remainingRows <= 0) {
+				if (fetchFailureRows(1).length > 0) truncated = true;
+				break;
+			}
+			const limit = Math.min(FIRST_ATTEMPT_BIND_SUMMARY_BATCH_SIZE, remainingRows);
+			const rows = fetchFailureRows(limit);
+			remainingRows -= rows.length;
+			for (const row of rows) {
+				if (failedEvents.has(row.event_id)) continue;
+				const metadata = monitorFailureMetadata(row.detail);
+				if (metadata?.phase !== "bind" || metadata.attempt !== 1) continue;
+				recordFailure(row.event_id, metadata.operation, metadata.cliSubcommand);
+			}
+			if (rows.length < limit) break;
+			const last = rows[rows.length - 1];
+			if (!last) break;
+			lastFailure = { failedAt: last.failed_at, rowId: last.row_id, eventId: last.event_id };
+		}
+		try {
+			const observationQuery = this.#db.prepare(
+				`SELECT o.event_id AS event_id, o.operation AS operation, o.cli_subcommand AS cli_subcommand
+FROM monitor_first_attempt_bind_observations o
+JOIN monitor_events e ON e.event_id = o.event_id
+WHERE e.fired_at >= ? AND e.fired_at < ? AND e.stage <> 'skipped'
+ORDER BY o.event_id LIMIT ?`,
+			);
+			const nextObservationQuery = this.#db.prepare(
+				`SELECT o.event_id AS event_id, o.operation AS operation, o.cli_subcommand AS cli_subcommand
+FROM monitor_first_attempt_bind_observations o
+JOIN monitor_events e ON e.event_id = o.event_id
+WHERE e.fired_at >= ? AND e.fired_at < ? AND e.stage <> 'skipped' AND o.event_id > ?
+ORDER BY o.event_id LIMIT ?`,
+			);
+			let lastObservationEventId: string | undefined;
+			const fetchObservationRows = (limit: number) =>
+				(lastObservationEventId === undefined
+					? observationQuery.all(effectiveWindowStart, windowEnd, limit)
+					: nextObservationQuery.all(effectiveWindowStart, windowEnd, lastObservationEventId, limit)) as Array<{
+					event_id: string;
+					operation: string;
+					cli_subcommand: string;
+				}>;
+			for (;;) {
+				if (remainingRows <= 0) {
+					if (fetchObservationRows(1).length > 0) truncated = true;
+					break;
+				}
+				const limit = Math.min(FIRST_ATTEMPT_BIND_SUMMARY_BATCH_SIZE, remainingRows);
+				const rows = fetchObservationRows(limit);
+				remainingRows -= rows.length;
+				for (const row of rows) recordFailure(row.event_id, row.operation, row.cli_subcommand);
+				if (rows.length < limit) break;
+				const last = rows[rows.length - 1];
+				if (!last) break;
+				lastObservationEventId = last.event_id;
+			}
+		} catch (error) {
+			// Pre-v66 read-only databases have no observation table yet.
+			if (!(error as Error).message.includes("no such table: monitor_first_attempt_bind_observations")) throw error;
+		}
+		return {
+			totalEvents,
+			firstAttemptFailures: failedEvents.size,
+			byOperation: sortedCounts(byOperation),
+			byCliSubcommand: sortedCounts(byCliSubcommand),
+			coverageStart,
+			truncated,
+		};
+	}
+
+	/**
+	 * Failure code governing #179 retry backoff. A legacy gateway_shutdown row
+	 * appended after a normal failure in the same dispatch attempt is duplicate
+	 * evidence of that attempt, so it must not waive the normal failure's backoff.
+	 * Known attempt provenance establishes a distinct shutdown attempt; ambiguous
+	 * histories conservatively keep the normal failure diagnostic for backoff.
+	 */
+	failureBackoffCode(eventId: string): string | undefined {
+		const event = this.#db
+			.prepare("SELECT retry_budget_generation FROM monitor_events WHERE event_id = ?")
+			.get(eventId) as { retry_budget_generation: number } | null;
+		const rows = this.#db
+			.prepare(
+				"SELECT id, code, detail, failed_at, retry_budget_generation FROM monitor_failures WHERE event_id = ? ORDER BY id ASC",
+			)
+			.all(eventId) as Array<{
+			id: number;
+			code: string;
+			detail: string;
+			failed_at: string;
+			retry_budget_generation: number | null;
+		}>;
+		const latest = rows.at(-1);
+		if (!latest) return undefined;
+		if (latest.code !== "gateway_shutdown") return latest.code;
+		const rowGeneration = event?.retry_budget_generation ?? 0;
+		const operatorRetryAt = this.#core.metaGet(`monitor_operator_retry:${eventId}`);
+		const initialBudgetEstablished = rowGeneration === 0 && operatorRetryAt === undefined;
+		const inBudget = (failure: { failed_at: string; retry_budget_generation: number | null }) => {
+			if (failure.retry_budget_generation !== null) return failure.retry_budget_generation === rowGeneration;
+			if (initialBudgetEstablished) return true;
+			if (rowGeneration !== 0 || operatorRetryAt === undefined) return false;
+			const failedMs = Date.parse(failure.failed_at);
+			const retryMs = Date.parse(operatorRetryAt);
+			return !Number.isFinite(failedMs) || !Number.isFinite(retryMs) || failedMs > retryMs;
+		};
+		const normalRows = rows.slice(0, -1).filter((failure) => failure.code !== "gateway_shutdown" && inBudget(failure));
+		if (normalRows.length === 0) return latest.code;
+		const shutdownAttempt = failureDispatchAttemptFromDetail(latest.detail);
+		if (shutdownAttempt !== undefined) {
+			const sameAttempt = normalRows.filter(
+				(failure) => failureDispatchAttemptFromDetail(failure.detail) === shutdownAttempt,
+			);
+			if (sameAttempt.length > 0) return sameAttempt.at(-1)?.code;
+		}
+		// Ambiguous histories keep normal-failure backoff instead of treating the
+		// trailing shutdown row as an independent exempt interruption.
+		if (
+			shutdownAttempt === undefined ||
+			normalRows.some((failure) => failureDispatchAttemptFromDetail(failure.detail) === undefined)
+		)
+			return normalRows.at(-1)?.code;
+		return latest.code;
+	}
+
 	recentFailures(limit: number): RecentMonitorFailureRow[] {
 		if (!Number.isSafeInteger(limit) || limit < 0 || limit > 100)
 			throw new Error("monitor failure limit must be 0..100");
@@ -1490,25 +2297,71 @@ ORDER BY monitor_failures.rowid DESC LIMIT ?`,
 				throw new Error("invalid monitor protocol response entry count");
 		}
 		const failedAt = new Date().toISOString();
+		const event = this.#db
+			.prepare("SELECT retry_budget_generation FROM monitor_events WHERE event_id = ?")
+			.get(eventId) as { retry_budget_generation: number } | null;
 		this.#db
 			.prepare(
-				"INSERT INTO monitor_failures (event_id, code, detail, failed_at, protocol_reason, response_byte_length, response_entry_count, session_id, op_ref) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+				"INSERT INTO monitor_failures (event_id, code, detail, failed_at, protocol_reason, response_byte_length, response_entry_count, session_id, op_ref, retry_budget_generation) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 			)
 			.run(
 				tx,
 				eventId,
 				code,
-				detail.slice(0, 500),
+				truncateMonitorFailureDetail(detail),
 				failedAt,
 				protocolFailure?.reason ?? null,
 				protocolFailure?.responseByteLength ?? null,
 				protocolFailure?.responseEntryCount ?? null,
 				options?.sessionId ?? null,
 				options?.opRef ?? null,
+				event?.retry_budget_generation ?? null,
 			);
+		// Persist protocol-failure provenance independently of the bounded failure
+		// history so pruning can never erase the hold that blocks unsafe replay.
+		if (
+			protocolFailure &&
+			parseProtocolFailureProvenance({
+				reason: protocolFailure.reason,
+				failedAt,
+				responseByteLength: protocolFailure.responseByteLength,
+				responseEntryCount: protocolFailure.responseEntryCount,
+			}) !== undefined
+		)
+			this.#core.metaSet(
+				monitorProtocolFailureKey(eventId),
+				JSON.stringify({
+					reason: protocolFailure.reason,
+					failedAt,
+					responseByteLength: protocolFailure.responseByteLength,
+					responseEntryCount: protocolFailure.responseEntryCount,
+				}),
+			);
+		else if (this.protocolProvenance(eventId) === undefined) {
+			// Backfill legacy retained history before this insertion can prune it.
+			const legacy = this.#db
+				.prepare(
+					"SELECT protocol_reason, failed_at, response_byte_length, response_entry_count FROM monitor_failures WHERE event_id = ? AND protocol_reason IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+				)
+				.get(eventId) as {
+				protocol_reason: string | null;
+				failed_at: string;
+				response_byte_length: number | null;
+				response_entry_count: number | null;
+			} | null;
+			const provenance = legacy
+				? parseProtocolFailureProvenance({
+						reason: legacy.protocol_reason,
+						failedAt: legacy.failed_at,
+						responseByteLength: legacy.response_byte_length,
+						responseEntryCount: legacy.response_entry_count,
+					})
+				: undefined;
+			if (provenance !== undefined) this.#core.metaSet(monitorProtocolFailureKey(eventId), JSON.stringify(provenance));
+		}
 		this.#db
 			.prepare(
-				"DELETE FROM monitor_failures WHERE event_id = ? AND rowid NOT IN (SELECT rowid FROM monitor_failures WHERE event_id = ? ORDER BY rowid DESC LIMIT 20)",
+				`DELETE FROM monitor_failures WHERE event_id = ? AND rowid NOT IN (SELECT rowid FROM monitor_failures WHERE event_id = ? ORDER BY rowid DESC LIMIT ${MONITOR_FAILURE_HISTORY_LIMIT})`,
 			)
 			.run(tx, eventId, eventId);
 	}
@@ -1547,6 +2400,18 @@ ORDER BY monitor_failures.rowid DESC LIMIT ?`,
 				responseEntryCount: row.response_entry_count,
 			});
 		}
+		const durable = this.protocolProvenance(eventId);
+		if (
+			durable !== undefined &&
+			!protocolFailures.some(
+				(record) =>
+					record.reason === durable.reason &&
+					record.failedAt === durable.failedAt &&
+					record.responseByteLength === durable.responseByteLength &&
+					record.responseEntryCount === durable.responseEntryCount,
+			)
+		)
+			protocolFailures.push(durable);
 		const first = protocolFailures[0];
 		if (!first) return undefined;
 		const deliveredAt = event.stage === "delivered" ? event.updated_at : null;
@@ -1566,11 +2431,21 @@ ORDER BY monitor_failures.rowid DESC LIMIT ?`,
 	}
 
 	failures(eventIds: readonly string[]): Map<string, MonitorFailureRow> {
+		const ids = [...new Set(eventIds)];
 		const rows = new Map<string, MonitorFailureRow>();
-		for (const eventId of eventIds) {
-			const row = this.failure(eventId);
-			if (row) rows.set(eventId, row);
-		}
+		if (ids.length === 0) return rows;
+		const matched = this.#db
+			.prepare(
+				`SELECT event_id, code, detail, failed_at, protocol_reason, response_byte_length, response_entry_count, session_id, op_ref
+				 FROM (
+					SELECT event_id, code, detail, failed_at, protocol_reason, response_byte_length, response_entry_count, session_id, op_ref,
+						ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY rowid DESC) AS rn
+					FROM monitor_failures
+					WHERE event_id IN (SELECT value FROM json_each(?))
+				 ) WHERE rn = 1`,
+			)
+			.all(JSON.stringify(ids)) as MonitorFailureRow[];
+		for (const row of matched) rows.set(row.event_id, row);
 		return rows;
 	}
 
@@ -1649,11 +2524,17 @@ ORDER BY monitor_failures.rowid DESC LIMIT ?`,
 		for (const { event_id } of events) {
 			this.#db.prepare("DELETE FROM authored_outputs WHERE event_id = ?").run(tx, event_id);
 			this.#db.prepare("DELETE FROM monitor_failures WHERE event_id = ?").run(tx, event_id);
+			this.#db.prepare("DELETE FROM monitor_first_attempt_bind_observations WHERE event_id = ?").run(tx, event_id);
 			this.#db.prepare("DELETE FROM dispatch_leases WHERE event_id = ?").run(tx, event_id);
 			this.#db.prepare("DELETE FROM monitor_events WHERE event_id = ?").run(tx, event_id);
 			// A pointer outliving its event can never be recovered or matched again.
 			this.#core.metaDelete(`monitor_authoring_turn:${event_id}`);
+			this.#core.metaDelete(`monitor_language_contract:${event_id}`);
+			this.#core.metaDelete(`monitor_legacy_shutdown_refund:${event_id}`);
 			this.#core.metaDelete(`monitor_operator_retry:${event_id}`);
+			this.#core.metaDelete(`monitor_bind_attempts:${event_id}`);
+			this.#core.metaDelete(monitorEventSettlementKey(event_id));
+			this.#core.metaDelete(monitorProtocolFailureKey(event_id));
 		}
 		const slots = this.#db
 			.prepare(

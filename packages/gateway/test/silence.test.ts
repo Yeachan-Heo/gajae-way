@@ -34,8 +34,14 @@ async function connect(socketPath: string): Promise<{ send(value: unknown): void
 	return { send: (value) => socket.write(`${JSON.stringify(value)}\n`), frames, close: () => socket.end() };
 }
 
-async function settle(): Promise<void> {
-	for (let attempt = 0; attempt < 60; attempt++) await Bun.sleep(5);
+async function eventually<T>(read: () => T, accept: (value: T) => boolean, label: string): Promise<T> {
+	const deadline = Date.now() + 10_000;
+	while (true) {
+		const value = read();
+		if (accept(value)) return value;
+		if (Date.now() >= deadline) throw new Error(`timed out waiting for ${label}`);
+		await Bun.sleep(5);
+	}
 }
 
 /** An open channel: the adapter promotes human messages here, so every one reaches a turn. */
@@ -60,7 +66,11 @@ async function openChannelGateway(reply: string): Promise<{ frames: any[]; datab
 	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
 	const client = await connect(config.socketPath);
 	client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
-	for (let attempt = 0; attempt < 60 && client.frames.length < 1; attempt++) await Bun.sleep(5);
+	await eventually(
+		() => client.frames,
+		(frames) => frames.some((frame) => frame.type === "negotiated"),
+		"socket negotiation",
+	);
 	client.send({
 		v: "0.1",
 		type: "request",
@@ -68,12 +78,29 @@ async function openChannelGateway(reply: string): Promise<{ frames: any[]; datab
 		verb: "chat.send",
 		params: {
 			origin: { platform: "discord", kind: "channel", conversationId: "chan-1" },
-			text: "people chatting about lunch",
+			text: "점심은 뭐 먹을까요?",
 			messageId: "m1",
 			engagement: { mentioned: true, group: true, authorId: "human-1" },
 		},
 	});
-	await settle();
+	await eventually(
+		() => client.frames,
+		(frames) => frames.some((frame) => frame.type === "response" && frame.id === "c1"),
+		"chat.send response",
+	);
+	await eventually(
+		() => database.inbox.pendingCount("discord/channel/chan-1"),
+		(count) => count === 0,
+		"turn settlement",
+	);
+	// A later response on the same connection proves every frame the turn wrote
+	// before its inbound row was closed has already been parsed by the client.
+	client.send({ v: "0.1", type: "request", id: "sync", verb: "gateway.status" });
+	await eventually(
+		() => client.frames,
+		(frames) => frames.some((frame) => frame.type === "response" && frame.id === "sync"),
+		"frame drain",
+	);
 	return { frames: client.frames, database };
 }
 

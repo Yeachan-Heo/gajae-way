@@ -324,6 +324,23 @@ export function launchAgentPlistPath(spec: ServiceSpec, launchAgentsDir: string)
 	return join(launchAgentsDir, `dev.gajaeway.${spec.id}.plist`);
 }
 
+export interface LaunchAgentBootstrapOptions {
+	readonly label: string;
+	readonly uid?: number;
+	readonly env?: NodeJS.ProcessEnv;
+	readonly launchAgentsDir?: string;
+}
+
+/** launchctl bootstrap command for an installed but unloaded LaunchAgent plist. */
+export function launchAgentBootstrapCommand(options: LaunchAgentBootstrapOptions): readonly string[] {
+	const target = options.uid ?? process.getuid?.() ?? 0;
+	const userHome = options.env?.HOME || homedir();
+	const agentsDir = options.launchAgentsDir ?? join(userHome, "Library", "LaunchAgents");
+	const spec = SERVICE_SPECS.find((candidate) => candidate.label === options.label);
+	if (spec === undefined) throw new Error(`unknown service label: ${options.label}`);
+	return ["launchctl", "bootstrap", `gui/${target}`, launchAgentPlistPath(spec, agentsDir)];
+}
+
 /** Gets the path where a service's systemd unit file is stored on linux. */
 export function systemdUnitPath(spec: ServiceSpec, unitDir: string): string {
 	return join(unitDir, systemdUnitName(spec));

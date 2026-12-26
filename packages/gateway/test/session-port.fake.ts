@@ -16,6 +16,8 @@ import type {
 	SessionBindInput,
 	SessionBinding,
 	SessionCompactionResult,
+	SessionExitReceipt,
+	SessionExitReceiptFilter,
 	SessionLiveness,
 	SessionPort,
 	SessionRequestInput,
@@ -301,6 +303,64 @@ export class ScriptedSessionPort implements SessionPort {
 
 	readonly #hostIncarnations = new Map<string, string>();
 
+	readonly #exitReceipts: SessionExitReceipt[] = [];
+	readonly acknowledgedExitReceipts: string[] = [];
+
+	/** Seeds a durable broker exit receipt for a session host incarnation. */
+	setExitReceipt(sessionId: string, patch: Partial<SessionExitReceipt> = {}): SessionExitReceipt {
+		const receipt: SessionExitReceipt = {
+			version: 1,
+			receiptId: patch.receiptId ?? `receipt-${sessionId}-${this.#exitReceipts.length + 1}`,
+			sessionId,
+			endpointGeneration: patch.endpointGeneration ?? 1,
+			pid: patch.pid ?? 1001,
+			...(patch.hostIncarnation === undefined ? {} : { hostIncarnation: patch.hostIncarnation }),
+			...(patch.processIncarnation === undefined ? {} : { processIncarnation: patch.processIncarnation }),
+			...(patch.endpointIncarnation === undefined ? {} : { endpointIncarnation: patch.endpointIncarnation }),
+			...(patch.locator === undefined ? {} : { locator: patch.locator }),
+			...(patch.endpointMtimeMs === undefined ? {} : { endpointMtimeMs: patch.endpointMtimeMs }),
+			...(patch.endpointFileId === undefined ? {} : { endpointFileId: patch.endpointFileId }),
+			...(patch.lifecycleRequestId === undefined ? {} : { lifecycleRequestId: patch.lifecycleRequestId }),
+			reason: patch.reason ?? "host_unregistered",
+			endedAt: patch.endedAt ?? Date.now(),
+			...(patch.indexSeq === undefined ? {} : { indexSeq: patch.indexSeq }),
+			...(patch.acknowledgedAt === undefined ? {} : { acknowledgedAt: patch.acknowledgedAt }),
+		};
+		this.#exitReceipts.push(receipt);
+		return receipt;
+	}
+
+	clearExitReceipts(): void {
+		this.#exitReceipts.length = 0;
+		this.acknowledgedExitReceipts.length = 0;
+	}
+
+	async exitReceipt(input: SessionExitReceiptFilter): Promise<SessionExitReceipt | undefined> {
+		const matches = this.#exitReceipts.filter((receipt) => {
+			if (receipt.sessionId !== input.sessionId) return false;
+			if (this.acknowledgedExitReceipts.includes(receipt.receiptId)) return false;
+			if (input.receiptId !== undefined && receipt.receiptId !== input.receiptId) return false;
+			if (input.endpointGeneration !== undefined && receipt.endpointGeneration !== input.endpointGeneration)
+				return false;
+			if (input.pid !== undefined && receipt.pid !== input.pid) return false;
+			if (input.hostIncarnation !== undefined && receipt.hostIncarnation !== input.hostIncarnation) return false;
+			if (input.processIncarnation !== undefined && receipt.processIncarnation !== input.processIncarnation)
+				return false;
+			if (input.endpointIncarnation !== undefined && receipt.endpointIncarnation !== input.endpointIncarnation)
+				return false;
+			return true;
+		});
+		return matches[matches.length - 1];
+	}
+
+	async acknowledgeExitReceipt(input: { sessionId: string; repo: string; receiptId: string }): Promise<void> {
+		const receipt = this.#exitReceipts.find(
+			(candidate) => candidate.sessionId === input.sessionId && candidate.receiptId === input.receiptId,
+		);
+		if (receipt && !this.acknowledgedExitReceipts.includes(receipt.receiptId))
+			this.acknowledgedExitReceipts.push(receipt.receiptId);
+	}
+
 	/** The host process identity `session inspect` reports; a revived host gets a new one. */
 	setHostIncarnation(sessionId: string, hostIncarnation: string): void {
 		this.#hostIncarnations.set(sessionId, hostIncarnation);
@@ -576,11 +636,22 @@ export class ScriptedSessionPort implements SessionPort {
 		this.#assistantRows.set(sessionId, rows);
 	}
 
-	/** Same turn-floor rule as the broker port: only an assistant row produced at/after `notBeforeMs` counts. */
-	async fetchAssistantSince(input: { sessionId: string; repo: string; notBeforeMs: number; preferSpoken?: boolean }) {
+	/** Same turn-interval rule as the broker port: an assistant row must fall between `notBeforeMs` and `notAfterMs`. */
+	async fetchAssistantSince(input: {
+		sessionId: string;
+		repo: string;
+		notBeforeMs: number;
+		notAfterMs?: number;
+		preferSpoken?: boolean;
+		strictLowerBound?: boolean;
+	}) {
 		const rows = this.#assistantRows.get(input.sessionId);
 		if (rows) {
-			const eligible = rows.filter((row) => row.at + 2_000 >= input.notBeforeMs);
+			const eligible = rows.filter(
+				(row) =>
+					(input.strictLowerBound ? row.at >= input.notBeforeMs : row.at + 2_000 >= input.notBeforeMs) &&
+					(input.notAfterMs === undefined || row.at <= input.notAfterMs),
+			);
 			const chosen =
 				(input.preferSpoken ? eligible.filter((row) => !isSilentReply(row.text)).at(-1) : undefined) ?? eligible.at(-1);
 			return chosen ? { text: chosen.text, pages: 1, complete: true, stopReason: chosen.stopReason } : undefined;
@@ -588,7 +659,14 @@ export class ScriptedSessionPort implements SessionPort {
 		const operation = [...this.#operations.values()]
 			.reverse()
 			.find((entry) => entry.sessionId === input.sessionId && entry.state === "terminal_ok");
-		if (!operation || operation.terminalAt === undefined || operation.terminalAt + 2_000 < input.notBeforeMs)
+		if (
+			!operation ||
+			operation.terminalAt === undefined ||
+			(input.strictLowerBound
+				? operation.terminalAt < input.notBeforeMs
+				: operation.terminalAt + 2_000 < input.notBeforeMs) ||
+			(input.notAfterMs !== undefined && operation.terminalAt > input.notAfterMs)
+		)
 			return undefined;
 		return { text: operation.text, pages: 1, complete: true };
 	}

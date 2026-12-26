@@ -437,7 +437,7 @@ test("several handoffs, posts and local text parse from one reply", async () => 
 		[KEY_B]: () => "B here",
 		[KEY_C]: () => "C here",
 	});
-	say(client, A, "m1", "start");
+	say(client, A, "m1", "시작");
 	await settle();
 	expect(turns.map((turn) => turn.originKey).sort()).toEqual([KEY_A, KEY_B, KEY_C]);
 	expect(turns.find((turn) => turn.originKey === KEY_B)?.text).toContain("relay stall triage");
@@ -453,9 +453,9 @@ test("several handoffs, posts and local text parse from one reply", async () => 
 	const local = delivered(client, "chan-a").filter((text) => text !== "👀");
 	expect(local[0]).toBe("로컬 답변입니다.");
 	expect(local[1]).toBe("두번째 파트");
-	expect(local.slice(2).join("\n")).toContain("Moved to gajae-way-dev");
-	expect(local.slice(2).join("\n")).toContain("Moved to ops");
-	expect(local.slice(2).join("\n")).toContain("Handoff to nowhere failed");
+	expect(local.slice(2).join("\n")).toContain("gajae-way-dev로 이동됨");
+	expect(local.slice(2).join("\n")).toContain("ops로 이동됨");
+	expect(local.slice(2).join("\n")).toContain("nowhere로의 핸드오프 실패");
 	expect(local.join("\n")).not.toContain("HANDOFF");
 });
 
@@ -561,6 +561,26 @@ test("a wake delivers an internal information-only turn to the target; the sourc
 	expect(JSON.stringify(wakeAudit)).not.toContain("relay stall fixed in chan-a");
 });
 
+test("internal wake turns carry the conversation language directive without replacing the human language", async () => {
+	const { client, database, turns } = await gateway({
+		[KEY_A]: () => "Fixed the relay here.\n[WAKE:gajae-way-dev] relay stall fixed in chan-a, no action needed",
+		[KEY_B]: () => "[SILENT]",
+	});
+	say(client, B, "ko-human", "한국어로 답해 주세요.");
+	await settle();
+	expect(database.inbox.latestHumanBody(KEY_B)).toBe("한국어로 답해 주세요.");
+	say(client, A, "m1", "relay status?");
+	await settle();
+	for (let attempt = 0; attempt < 200; attempt++) {
+		if (turns.some((turn) => turn.originKey === KEY_B && turn.text.includes("INTERNAL WAKE"))) break;
+		await Bun.sleep(5);
+	}
+	const woken = turns.find((turn) => turn.originKey === KEY_B && turn.text.includes("INTERNAL WAKE"))?.text ?? "";
+	expect(woken).toContain("INTERNAL WAKE - information only");
+	expect(woken).toContain("Conversation language: Korean (ko)");
+	expect(database.inbox.latestHumanBody(KEY_B)).toBe("한국어로 답해 주세요.");
+});
+
 test("a wake that would exceed the hop limit is refused and reported in the source", async () => {
 	const D = { platform: "discord", kind: "channel", conversationId: "chan-d" } as const;
 	const { client, turns } = await gateway({
@@ -655,14 +675,14 @@ test("a watched human message wakes its waiting session without copying message 
 
 test("repeating a pending watch keeps the original watch and sends no failure notice", async () => {
 	const { client, database } = await gateway({
-		[KEY_A]: () => "계속 기다리겠습니다.\n[WATCH:gajae-way-dev] 30m waiting for the credential delivery",
+		[KEY_A]: () => "계속 기다리겠습니다.\n[WATCH:gajae-way-dev] 30m 자격 증명 전달을 기다리는 중",
 	});
-	say(client, A, "watch-first", "Please wait for the DM credential.");
+	say(client, A, "watch-first", "DM 자격 증명을 기다려 주세요.");
 	await settle();
 	const [original] = database.inbox.watchRows();
 	expect(original?.state).toBe("pending");
 
-	say(client, A, "watch-again", "Keep waiting for it.");
+	say(client, A, "watch-again", "계속 기다려 주세요.");
 	await settle();
 	const text = delivered(client, "chan-a").join("\n");
 	expect(text).not.toContain("failed");

@@ -32,6 +32,8 @@ async function withRunningTurn(
 		echoSteer(id?: string, index?: number): Promise<TailFrame>;
 		finish(text: string): Promise<void>;
 		messages(conversationId?: string): string[];
+		recall(): string[];
+		dailyCaptures(): string[];
 		notifications(): number;
 		decisions(): unknown[];
 	}) => Promise<void>,
@@ -180,6 +182,12 @@ async function withRunningTurn(
 				);
 			},
 			messages,
+			recall: () => database.inbox.recallRows().map((row) => row.text),
+			dailyCaptures: () =>
+				database.memory
+					.rows()
+					.filter((row) => row.kind === "daily_capture")
+					.map((row) => (JSON.parse(row.payload_json) as { replyText?: string }).replyText ?? ""),
 			notifications: () => notify.mock.calls.length,
 			decisions: () => admit.mock.results.map((result) => result.value),
 		});
@@ -221,6 +229,28 @@ test("real tail: an injected human steer unlocks its assistant answer", async ()
 		);
 		await h.finish("Done.");
 		expect(h.messages()).toEqual(["The fix preserves the write order.", "Done."]);
+	});
+});
+
+test("real tail: terminal recall and daily memory include the final answer after a steer reply", async () => {
+	await withRunningTurn(async (h) => {
+		await h.steer();
+		await h.echoSteer();
+		await h.message("assistant", "steer-answer", "The fix preserves the write order.");
+		await eventually(
+			() => h.messages().includes("The fix preserves the write order."),
+			"steer answer was not delivered before turn end",
+		);
+		await h.finish("Done.");
+		await eventually(() => h.recall().some((entry) => entry.includes("Done.")), "recall omitted the terminal answer");
+		await eventually(
+			() => h.dailyCaptures().some((entry) => entry.includes("Done.")),
+			"daily memory omitted the terminal answer",
+		);
+		expect(h.recall().at(0)).toContain("The fix preserves the write order.");
+		expect(h.recall().at(0)).toContain("Done.");
+		expect(h.dailyCaptures().at(0)).toContain("The fix preserves the write order.");
+		expect(h.dailyCaptures().at(0)).toContain("Done.");
 	});
 });
 

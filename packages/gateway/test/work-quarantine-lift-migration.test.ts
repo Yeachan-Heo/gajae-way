@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { runMigrations } from "../src/store/migrations";
 
-test("schema 65 applies cleanly to 19 historical quarantined work lanes", () => {
+test("schema 70 applies cleanly to 19 historical quarantined work lanes", () => {
 	const db = new Database(":memory:");
 	try {
 		db.exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
@@ -93,7 +93,16 @@ test("schema 65 applies cleanly to 19 historical quarantined work lanes", () => 
 			withTransaction: (run) => db.transaction(run)(),
 			assertNotQuarantined: () => {},
 		});
-		expect(db.query("SELECT version FROM schema_migrations ORDER BY version").values()).toEqual([[64], [65]]);
+		expect(db.query("SELECT version FROM schema_migrations ORDER BY version").values()).toEqual([
+			[64],
+			[65],
+			[66],
+			[67],
+			[68],
+			[69],
+			[70],
+			[71],
+		]);
 		expect(db.query("SELECT kind, subject_id, cutover_id FROM broker_quarantine ORDER BY subject_id").all()).toEqual(
 			before,
 		);

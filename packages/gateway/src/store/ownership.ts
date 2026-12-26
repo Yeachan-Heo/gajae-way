@@ -46,6 +46,7 @@ export const TABLE_OWNER = {
 	monitor_events: "monitors",
 	authored_outputs: "monitors",
 	monitor_failures: "monitors",
+	monitor_first_attempt_bind_observations: "monitors",
 	monitor_slots: "monitors",
 	dispatch_leases: "monitors",
 	memory_intents: "memory",

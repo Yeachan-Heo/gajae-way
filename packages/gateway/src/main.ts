@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { exitOnLeaseHeld, LeaseError, LeaseHeldError } from "@gajae-gateway/home";
-
 import { installStructuredLogging } from "@gajae-gateway/log";
+import { GATEWAY_STARTING_GRACE_MS } from "@gajae-gateway/protocol";
 import { type BootedGateway, bootGateway } from "./boot";
 import { runBrokerAgentCommand } from "./broker-agent/command";
 import { runBrokerHost } from "./broker-host";
@@ -9,12 +9,14 @@ import { gatewayHome, loadConfig } from "./config";
 import { checkConfigFile, configCheckExitCode, defaultConfigPath, renderConfigCheck } from "./config-check";
 import { DEFAULT_EXIT_WRITER, installExitReporter } from "./exit-report";
 import { SecretGuard, secretSourcesFromEnv } from "./guard/secret-guard";
-import { installLivenessWatchdog } from "./liveness-watchdog";
+import { installLivenessWatchdog, installStartupWatchdog } from "./liveness-watchdog";
 import { assertNoRestoreJournal } from "./offline";
 import { runCensus } from "./ops/census";
 import { runCutover } from "./ops/cutover";
+import { runMigrate } from "./ops/migrate";
 import { runRestore } from "./ops/restore";
 import { sanitizeDiagnostic } from "./orchestrator/rebind";
+import { gatewayPendingExitMarkerPath, recordGatewayStop } from "./restart-history";
 
 /**
  * Hard ceiling on an ordered stop. Below the 40s gateway `TimeoutStopSec` the service
@@ -97,6 +99,22 @@ if (command === "config" && args[0] === "check") {
 			process.exitCode = 1;
 		}
 	}
+} else if (command === "migrate") {
+	if (args.length !== 0) {
+		console.error("usage: gajaeway-gateway migrate");
+		process.exitCode = 2;
+	} else {
+		try {
+			process.exitCode = await runMigrate(await loadConfig());
+		} catch (error) {
+			console.error(
+				error instanceof LeaseHeldError
+					? error.message
+					: sanitizeDiagnostic(error instanceof Error ? error.message : String(error)),
+			);
+			process.exitCode = 1;
+		}
+	}
 } else if (command === "restore") {
 	const abort = args.includes("--abort");
 	const backup = args.filter((arg) => arg !== "--abort");
@@ -123,7 +141,25 @@ if (command === "config" && args[0] === "check") {
 	// during boot never reaches a later installer. Each exit path below reports
 	// exactly one cause, written synchronously so the last line survives the
 	// process (#182).
-	const reporter = installExitReporter();
+	const reporter = installExitReporter({
+		onReport: (cause, detail) => {
+			// Ordered stops (signal, broker outage, /restart, shutdown) are recorded by
+			// boot's close path with the final stop reason. Crashes and unexplained exits
+			// never reach it, so persist their class here for restart history (#998).
+			if (
+				cause !== "uncaught_exception" &&
+				cause !== "unhandled_rejection" &&
+				cause !== "unexpected_exit" &&
+				cause !== "event_loop_stalled" &&
+				cause !== "boot_failure"
+			)
+				return;
+			const raw = typeof detail === "string" ? detail : detail instanceof Error ? detail.message : null;
+			// Match the exit-report path: never persist a raw fatal message that may carry a credential.
+			const stopReason = raw === null ? null : sanitizeDiagnostic(raw) || null;
+			recordGatewayStop(gatewayHome(), { pid: process.pid, exitCause: cause, stopReason });
+		},
+	});
 	// A live broker this process cannot reach is a gateway-side fault that only a
 	// restart has ever cleared (#246): exit non-zero and let the service manager
 	// bring up a fresh process instead of claiming health while serving nothing.
@@ -141,14 +177,31 @@ if (command === "config" && args[0] === "check") {
 		setTimeout(exit, SHUTDOWN_DEADLINE_MS);
 		void booted.stop("broker unreachable").then(exit, exit);
 	};
+	let cancelStartupWatchdog: (() => void) | undefined;
 	try {
+		// A boot that never reaches the listener still holds the lease; bound it end to end
+		// so the process exits for the supervisor instead of looking healthy as `starting` forever.
+		cancelStartupWatchdog = installStartupWatchdog({
+			onTimeout: () => {
+				reporter.report(
+					"boot_failure",
+					`gateway startup exceeded ${GATEWAY_STARTING_GRACE_MS}ms; exiting for supervisor restart`,
+					1,
+				);
+				disposeLogging();
+				process.exit(1);
+			},
+			exitMarkerPath: gatewayPendingExitMarkerPath(gatewayHome()),
+		});
 		const server = await bootGateway({
 			stdio,
 			broker: { onLiveOutageExceeded },
 		});
+		cancelStartupWatchdog();
+		cancelStartupWatchdog = undefined;
 		booted = server;
 		// A wedged main thread never exits on its own, so Restart=always never fires (#615).
-		installLivenessWatchdog();
+		installLivenessWatchdog({ exitMarkerPath: gatewayPendingExitMarkerPath(gatewayHome()) });
 		const shutdown = (signal: NodeJS.Signals) => {
 			reporter.report("signal", signal, 0);
 			// The stop is bounded and the exit explicit (#225): relays, session hosts
@@ -178,6 +231,8 @@ if (command === "config" && args[0] === "check") {
 		process.once("SIGINT", () => shutdown("SIGINT"));
 		process.once("SIGTERM", () => shutdown("SIGTERM"));
 	} catch (error) {
+		cancelStartupWatchdog?.();
+		cancelStartupWatchdog = undefined;
 		if (error instanceof LeaseHeldError) exitOnLeaseHeld(error);
 		const detail =
 			error instanceof LeaseError
@@ -189,7 +244,7 @@ if (command === "config" && args[0] === "check") {
 	}
 } else {
 	console.error(
-		"usage: gajaeway-gateway daemon [--stdio] | broker | broker-agent ... | cutover --agent-dir <dir> | census | restore <backup> [--abort] | config check [path] | redact < text",
+		"usage: gajaeway-gateway daemon [--stdio] | broker | broker-agent ... | cutover --agent-dir <dir> | census | migrate | restore <backup> [--abort] | config check [path] | redact < text",
 	);
 	process.exitCode = 2;
 }

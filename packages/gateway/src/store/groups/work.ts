@@ -1548,6 +1548,26 @@ export class WorkGroup {
 		}>;
 	}
 
+	/**
+	 * Lanes a recovery pass may have to act on: an open attempt, an interrupted
+	 * completion re-steer, or a hold that never got an attempt. Settled lanes are
+	 * kept forever, so a pass must not load and validate every one of them.
+	 */
+	laneJobRecoveryKeys(): string[] {
+		return (
+			this.#db
+				.prepare(
+					`SELECT lane_key FROM lane_jobs WHERE json_valid(record_json)
+					 AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE ${activeQuarantineSql("work", "lane_jobs.job_id")})
+					 AND (json_extract(record_json, '$.completionCheck.pendingResteer') IS NOT NULL
+						OR (state = 'awaiting_operator' AND json_array_length(record_json, '$.attempts') = 0)
+						OR EXISTS (SELECT 1 FROM json_each(record_json, '$.attempts') attempt WHERE json_type(record_json, attempt.fullkey || '.endedAt') IS NULL))
+					 ORDER BY updated_at DESC, job_id DESC`,
+				)
+				.all() as Array<{ lane_key: string }>
+		).map((row) => row.lane_key);
+	}
+
 	laneJobRows(includeQuarantined = false): Array<{
 		job_id: string;
 		lane_key: string;
@@ -1617,7 +1637,8 @@ export class WorkGroup {
 			.prepare(
 				`DELETE FROM lane_reports WHERE rowid IN (
 					SELECT r.rowid FROM lane_reports r
-					WHERE r.updated_at < ?
+					WHERE r.state IN ('consumed','fallback','undeliverable')
+					AND r.updated_at < ?
 					AND (
 						r.state IN ('consumed','fallback')
 						OR (
@@ -1793,11 +1814,12 @@ export class WorkGroup {
 	cancelableLaneReportIds(reportIds: readonly string[]): readonly string[] {
 		const ids = [...new Set(reportIds)];
 		if (ids.length === 0) return [];
-		const placeholders = ids.map(() => "?").join(", ");
 		return (
 			this.#db
-				.prepare(`SELECT report_id FROM lane_reports WHERE report_id IN (${placeholders}) AND state = 'pending'`)
-				.all(...ids) as Array<{ report_id: string }>
+				.prepare(
+					"SELECT report_id FROM lane_reports WHERE report_id IN (SELECT value FROM json_each(?)) AND state = 'pending'",
+				)
+				.all(JSON.stringify(ids)) as Array<{ report_id: string }>
 		).map((row) => row.report_id);
 	}
 

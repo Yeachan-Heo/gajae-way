@@ -180,7 +180,9 @@ export class BindingsGroup {
 	/** Every persisted monitor/eventtype session origin owned by one monitor, including removed event types. */
 	monitorSessionOrigins(monitorId: string): OriginRef[] {
 		const rows = this.#db
-			.prepare("SELECT origin_key FROM sessions WHERE origin_key LIKE 'monitor/eventtype/%'")
+			.prepare(
+				"SELECT origin_key FROM sessions WHERE origin_key >= 'monitor/eventtype/' AND origin_key < 'monitor/eventtype0'",
+			)
 			.all() as Array<{ origin_key: string }>;
 		const origins: OriginRef[] = [];
 		for (const row of rows) {
@@ -485,7 +487,7 @@ export class BindingsGroup {
 	workLaneRows(): Array<{ origin_key: string; gjc_session_id: string; last_activity_at: string | null }> {
 		return this.#db
 			.prepare(
-				"SELECT origin_key, gjc_session_id, last_activity_at FROM sessions WHERE origin_key LIKE 'work/task/%' AND gjc_session_id <> '' ORDER BY last_activity_at",
+				"SELECT origin_key, gjc_session_id, last_activity_at FROM sessions WHERE origin_key >= 'work/task/' AND origin_key < 'work/task0' AND gjc_session_id <> '' ORDER BY last_activity_at",
 			)
 			.all() as Array<{ origin_key: string; gjc_session_id: string; last_activity_at: string | null }>;
 	}

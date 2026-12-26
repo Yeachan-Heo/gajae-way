@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,6 +9,7 @@ import { GjcCliError } from "@gajae-gateway/subsession";
 import { DeliveryService } from "../src/delivery/delivery";
 import { MemoryClosureQueue } from "../src/memory/closure";
 import { initializeMemory } from "../src/memory/doctrine";
+import type { CompactionPort } from "../src/monitors/compaction";
 import { failureDetail, MonitorPropagator } from "../src/monitors/propagate";
 import { MonitorRegistry } from "../src/monitors/registry";
 import { MonitorRuntime } from "../src/monitors/runtime";
@@ -58,6 +60,7 @@ async function harness(
 		ownerTarget?: { origin: { platform: "loopback"; kind: "loopback"; conversationId: "loopback" } };
 		now?: () => number;
 		sweep?: SweepLimiter;
+		compaction?: CompactionPort;
 	} = {},
 ) {
 	home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-"));
@@ -81,6 +84,7 @@ async function harness(
 		...(options.ownerTarget ? { ownerTarget: options.ownerTarget } : {}),
 		...(options.now ? { now: options.now } : {}),
 		...(options.sweep ? { sweep: options.sweep } : {}),
+		...(options.compaction ? { compaction: options.compaction } : {}),
 	});
 	propagators.push(propagator);
 	return { propagator, monitor, database, registry, sessionPort };
@@ -486,17 +490,27 @@ describe("monitor crash-boundary state machine", () => {
 		expect(turns).toBe(1);
 	});
 
-	test("dispatched-stranded rows are reclaimed by reconcile", async () => {
+	test("dispatched-stranded rows without a retained authoring pointer are held for operator resolution", async () => {
 		const {
 			propagator,
 			monitor,
 			database: db,
+			sessionPort,
 		} = await harness(async (_id, text) =>
 			JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "recovered" }))),
 		);
 		const stranded = seedEvent(db, monitor.monitorId, "dispatched", crypto.randomUUID());
 		await propagator.reconcile();
-		expect(stage(db, stranded)).toBe("authored_no_delivery");
+		expect(stage(db, stranded)).toBe("failed_no_retry");
+		expect(db.monitors.eventSettlement(stranded)).toMatchObject({
+			outcome: "side_effects_unverified",
+			committed: false,
+			protocolReason: "protocol_off_contract",
+		});
+		expect(sessionPort.sendAttempts).toHaveLength(0);
+		await propagator.reconcile();
+		expect(stage(db, stranded)).toBe("failed_no_retry");
+		expect(sessionPort.sendAttempts).toHaveLength(0);
 	});
 
 	test("legacy origin-invalid event types terminalize without invoking the session port", async () => {
@@ -1045,10 +1059,18 @@ describe("monitor crash-boundary state machine", () => {
 			{ ownerTarget: { origin: { platform: "loopback", kind: "loopback", conversationId: "loopback" } } },
 		);
 		const eventId = propagator.submit(monitor.monitorId, "memory.canonicalize", { at: "now" });
-		for (let attempt = 0; attempt < 100 && stage(db, eventId) !== "failed"; attempt++) await Bun.sleep(10);
-		expect(stage(db, eventId)).toBe("failed");
+		for (let attempt = 0; attempt < 100 && stage(db, eventId) !== "failed_no_retry"; attempt++) await Bun.sleep(10);
+		// A clean events-axis scan cannot prove the invalid turn wrote nothing on
+		// another axis, so reconcile must not re-author it on its own.
+		expect(stage(db, eventId)).toBe("failed_no_retry");
 		await propagator.reconcile();
+		expect(turns).toBe(1);
+		await expect(
+			propagator.resolve(eventId, "verified the turn transcript and every axis: no committed effect"),
+		).resolves.toEqual({ eventId, done: true, previousStage: "failed_no_retry" });
+		for (let attempt = 0; attempt < 100 && stage(db, eventId) !== "authored"; attempt++) await Bun.sleep(10);
 		expect(stage(db, eventId)).toBe("authored");
+		expect(turns).toBe(2);
 		const event = db.monitors.eventRows().find((row) => row.event_id === eventId);
 		const delivery = db.outbox.rows().find((row) => row.turn_id === event?.batch_id);
 		expect(delivery).toBeDefined();
@@ -1076,7 +1098,7 @@ describe("monitor crash-boundary state machine", () => {
 		const hostileResponse = '[{"eventId":"ghp_attacker_event_id","note":"https://secret.example/token"}]';
 		const { propagator, monitor, database: db } = await harness(async () => hostileResponse);
 		const eventId = propagator.submit(monitor.monitorId, "memory.canonicalize", { at: "now" });
-		for (let attempt = 0; attempt < 100 && stage(db, eventId) !== "failed"; attempt++) await Bun.sleep(10);
+		for (let attempt = 0; attempt < 100 && stage(db, eventId) !== "failed_no_retry"; attempt++) await Bun.sleep(10);
 
 		const failure = db.monitors.failure(eventId);
 		const durable = `${failure?.detail ?? ""} ${JSON.stringify(db.monitors.eventRecovery(eventId))}`;
@@ -1316,6 +1338,9 @@ describe("monitor crash-boundary state machine", () => {
 		// The lease is released immediately: the next boot need not wait for the
 		// 10-minute TTL before reclaiming the event.
 		expect(db.monitors.eventLiveLeaseOwner(eventId)).toBeUndefined();
+		// Own shutdown is not an authoring failure: the claimed attempt is refunded
+		// so repeated supervisor restarts cannot exhaust the event's retry budget.
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(0);
 		// The orphaned turn finishing after the stop is fenced out: no authored
 		// output and no stage change from the dead attempt. However, the authoring-turn
 		// pointer is kept so a restart can check the saved turn's status (#743).
@@ -1343,6 +1368,635 @@ describe("monitor crash-boundary state machine", () => {
 		await next.reconcile();
 		expect(stage(db, eventId)).toBe("authored_no_delivery");
 		expect(db.monitors.authoredOutput(eventId)).toBe("recovered");
+	});
+
+	test("repeated shutdown drains refund dispatch attempts so the retry budget is not exhausted (#998)", async () => {
+		let release: (() => void) | undefined;
+		let park = true;
+		let turns = 0;
+		const responder: SessionPortResponder = async (_id, text) => {
+			turns++;
+			if (park) {
+				await new Promise<void>((resolve) => {
+					release = resolve;
+				});
+			}
+			return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "recovered" })));
+		};
+		const { propagator, monitor, database: db, registry } = await harness(responder);
+		const eventId = seedEvent(db, monitor.monitorId, "admitted");
+		let current = propagator;
+		for (let boot = 0; boot < MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS; boot++) {
+			park = true;
+			turns = 0;
+			const reconcile = current.reconcile();
+			for (let attempt = 0; attempt < 200 && turns === 0; attempt++) await Bun.sleep(5);
+			expect(turns).toBe(1);
+			await current.drain(100);
+			expect(stage(db, eventId)).toBe("failed");
+			expect(db.monitors.failure(eventId)?.code).toBe("gateway_shutdown");
+			expect(db.monitors.eventDispatchAttempts(eventId)).toBe(0);
+			release?.();
+			await reconcile;
+			// The next boot must be able to reclaim the event immediately without
+			// being held back by a shutdown failure that was never its fault.
+			const next = new MonitorPropagator({
+				database: db,
+				registry,
+				sessionPort: fakeSessionPort(responder),
+				memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+				delivery: new DeliveryService(db),
+				emit: () => {},
+			});
+			propagators.push(next);
+			current = next;
+		}
+		// One more boot after MAX attempts still has budget to author normally.
+		park = false;
+		await current.reconcile();
+		expect(stage(db, eventId)).toBe("authored_no_delivery");
+		expect(db.monitors.authoredOutput(eventId)).toBe("recovered");
+	});
+
+	test("shutdown during authoring-failure handling preserves the committed failure and consumed attempt (#999)", async () => {
+		let compactionEntered: (() => void) | undefined;
+		const entered = new Promise<void>((resolve) => {
+			compactionEntered = resolve;
+		});
+		let releaseCompaction: (() => void) | undefined;
+		const compactionGate = new Promise<void>((resolve) => {
+			releaseCompaction = resolve;
+		});
+		const {
+			propagator,
+			monitor,
+			database: db,
+		} = await harness(
+			async () => {
+				throw new Error("session send failed: context_too_large");
+			},
+			{
+				compaction: {
+					run: async () => {
+						compactionEntered?.();
+						await compactionGate;
+						return { status: "unavailable" };
+					},
+				},
+			},
+		);
+		const eventId = seedEvent(db, monitor.monitorId, "admitted");
+		const reconcile = propagator.reconcile();
+		await entered;
+		expect(stage(db, eventId)).toBe("failed");
+		expect(db.monitors.failure(eventId)?.code).toBe("authoring_context_exhausted");
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(1);
+		await propagator.drain(50);
+		expect(stage(db, eventId)).toBe("failed");
+		expect(db.monitors.failure(eventId)?.code).toBe("authoring_context_exhausted");
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(1);
+		expect(
+			db.monitors
+				.recentFailures(10)
+				.filter((failure) => failure.event_id === eventId)
+				.map((failure) => failure.code),
+		).toEqual(["authoring_context_exhausted"]);
+		releaseCompaction?.();
+		await reconcile;
+		expect(db.monitors.failure(eventId)?.code).toBe("authoring_context_exhausted");
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(1);
+	});
+
+	test("bind physical attempt identity does not mask a later refunded shutdown as duplicate evidence (#748)", async () => {
+		let turns = 0;
+		const {
+			propagator,
+			monitor,
+			database: db,
+		} = await harness(async (_id, text) => {
+			turns++;
+			return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "recovered" })));
+		});
+		const eventId = seedEvent(db, monitor.monitorId, "failed");
+		db.transaction((tx) => {
+			db.monitors.eventIncrementAttempts(tx, eventId);
+			db.monitors.failureRecord(
+				tx,
+				eventId,
+				"session_bind_failed",
+				`dispatch phase failed (session_bind_failed): bind failed ${JSON.stringify({
+					phase: "bind",
+					sessionId: null,
+					origin: `monitor/eventtype/memory.canonicalize/parent=${monitor.monitorId}`,
+					attempt: 3,
+					dispatch_attempt: 2,
+				})}`,
+			);
+			db.monitors.eventIncrementAttempts(tx, eventId);
+			db.monitors.failureRecord(
+				tx,
+				eventId,
+				"gateway_shutdown",
+				`dispatch interrupted by gateway shutdown (gateway_shutdown): in flight ${JSON.stringify({
+					phase: "request",
+					sessionId: "s1",
+					origin: `monitor/eventtype/memory.canonicalize/parent=${monitor.monitorId}`,
+					attempt: 3,
+					dispatch_attempt: 3,
+					stoppedAt: new Date().toISOString(),
+				})}`,
+			);
+			db.monitors.eventRefundShutdownAttempt(tx, eventId);
+		});
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(1);
+		expect(db.monitors.failureBackoffCode(eventId)).toBe("gateway_shutdown");
+		await propagator.reconcile();
+		expect(turns).toBe(1);
+		expect(stage(db, eventId)).toBe("authored_no_delivery");
+	});
+
+	test("base-shaped legacy shutdown duplicate preserves the normal failure attempt and backoff (#999)", async () => {
+		let turns = 0;
+		const {
+			propagator,
+			monitor,
+			database: db,
+		} = await harness(async (_id, text) => {
+			turns++;
+			return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "recovered" })));
+		});
+		const eventId = seedEvent(db, monitor.monitorId, "failed");
+		db.transaction((tx) => {
+			db.monitors.eventIncrementAttempts(tx, eventId);
+			db.monitors.failureRecord(
+				tx,
+				eventId,
+				"authoring_context_exhausted",
+				`dispatch phase failed (authoring_context_exhausted): empty authoring response ${JSON.stringify({
+					phase: "request",
+					sessionId: "s1",
+					origin: `monitor/eventtype/memory.canonicalize/parent=${monitor.monitorId}`,
+					attempt: 1,
+				})}`,
+			);
+			db.monitors.failureRecord(
+				tx,
+				eventId,
+				"gateway_shutdown",
+				`dispatch interrupted by gateway shutdown (gateway_shutdown): compaction in flight ${JSON.stringify({
+					phase: "compaction",
+					sessionId: "s1",
+					origin: `monitor/eventtype/memory.canonicalize/parent=${monitor.monitorId}`,
+					attempt: 1,
+					stoppedAt: new Date().toISOString(),
+				})}`,
+			);
+		});
+		expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBeUndefined();
+		expect(db.transaction((tx) => db.monitors.eventCompensateLegacyShutdownAttempt(tx, eventId))).toBe(false);
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(1);
+		await propagator.reconcile();
+		expect(turns).toBe(0);
+		expect(stage(db, eventId)).toBe("failed");
+	});
+
+	test("base-shaped legacy shutdown duplicate cannot bypass the retry cap (#999)", async () => {
+		let turns = 0;
+		const {
+			propagator,
+			monitor,
+			database: db,
+		} = await harness(async (_id, text) => {
+			turns++;
+			return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "recovered" })));
+		});
+		const eventId = seedEvent(db, monitor.monitorId, "failed");
+		const attempts = MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS;
+		db.transaction((tx) => {
+			for (let attempt = 0; attempt < attempts; attempt++) db.monitors.eventIncrementAttempts(tx, eventId);
+			db.monitors.failureRecord(
+				tx,
+				eventId,
+				"authoring_context_exhausted",
+				`dispatch phase failed (authoring_context_exhausted): empty authoring response ${JSON.stringify({
+					phase: "request",
+					attempt: attempts,
+				})}`,
+			);
+			db.monitors.failureRecord(
+				tx,
+				eventId,
+				"gateway_shutdown",
+				`dispatch interrupted by gateway shutdown (gateway_shutdown): compaction in flight ${JSON.stringify({
+					phase: "compaction",
+					attempt: attempts,
+					stoppedAt: new Date().toISOString(),
+				})}`,
+			);
+		});
+		expect(db.transaction((tx) => db.monitors.eventCompensateLegacyShutdownAttempt(tx, eventId))).toBe(false);
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(attempts);
+		await propagator.reconcile();
+		expect(turns).toBe(0);
+		expect(stage(db, eventId)).toBe("failed_no_retry");
+	});
+
+	test("upgrade compensates a legacy capped gateway_shutdown row without a saved pointer (#998)", async () => {
+		let turns = 0;
+		const {
+			propagator,
+			monitor,
+			database: db,
+		} = await harness(async (_id, text) => {
+			turns++;
+			return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "recovered" })));
+		});
+		const eventId = seedEvent(db, monitor.monitorId, "failed");
+		db.transaction((tx) => {
+			for (let attempt = 0; attempt < MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS; attempt++) {
+				db.monitors.eventIncrementAttempts(tx, eventId);
+			}
+			db.monitors.failureRecord(
+				tx,
+				eventId,
+				"gateway_shutdown",
+				"dispatch interrupted by gateway shutdown (gateway_shutdown): legacy stop",
+			);
+		});
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS);
+		expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBeUndefined();
+		await propagator.reconcile();
+		expect(turns).toBe(1);
+		expect(stage(db, eventId)).toBe("authored_no_delivery");
+		expect(db.monitors.authoredOutput(eventId)).toBe("recovered");
+	});
+
+	test("upgrade compensates every legacy shutdown row when a newer non-shutdown failure is latest (#999)", async () => {
+		const { monitor, database: db, registry } = await harness(async () => "[]");
+		const eventId = seedEvent(db, monitor.monitorId, "failed");
+		db.transaction((tx) => {
+			for (let attempt = 0; attempt < MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS; attempt++) {
+				db.monitors.eventIncrementAttempts(tx, eventId);
+			}
+			for (let shutdown = 0; shutdown < MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS - 1; shutdown++) {
+				db.monitors.failureRecord(
+					tx,
+					eventId,
+					"gateway_shutdown",
+					`legacy shutdown ${shutdown} ${JSON.stringify({ attempt: shutdown + 1 })}`,
+				);
+			}
+			db.monitors.failureRecord(
+				tx,
+				eventId,
+				"session_bind_failed",
+				`newer bind failure ${JSON.stringify({ attempt: MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS })}`,
+			);
+		});
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS);
+		let turns = 0;
+		const next = new MonitorPropagator({
+			database: db,
+			registry,
+			sessionPort: fakeSessionPort(async (_id, text) => {
+				turns++;
+				return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "recovered" })));
+			}),
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(db),
+			emit: () => {},
+			now: () => Date.now() + MONITOR_EVENT_RETRY_BACKOFF_MS[1] + 1,
+		});
+		propagators.push(next);
+		await next.reconcile();
+		expect(turns).toBe(1);
+		expect(stage(db, eventId)).toBe("authored_no_delivery");
+		expect(db.monitors.authoredOutput(eventId)).toBe("recovered");
+	});
+
+	test("legacy shutdown compensation refunds every unmarked shutdown row once (#999)", async () => {
+		const { monitor, database: db } = await harness(async () => "[]");
+		const eventId = seedEvent(db, monitor.monitorId, "failed");
+		db.transaction((tx) => {
+			for (let attempt = 0; attempt < MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS; attempt++) {
+				db.monitors.eventIncrementAttempts(tx, eventId);
+			}
+			for (let shutdown = 0; shutdown < 3; shutdown++) {
+				db.monitors.failureRecord(
+					tx,
+					eventId,
+					"gateway_shutdown",
+					`legacy shutdown ${shutdown} ${JSON.stringify({ attempt: shutdown + 1 })}`,
+				);
+			}
+			db.monitors.failureRecord(
+				tx,
+				eventId,
+				"session_bind_failed",
+				`newer bind failure ${JSON.stringify({ attempt: 4 })}`,
+			);
+		});
+		expect(db.transaction((tx) => db.monitors.eventCompensateLegacyShutdownAttempt(tx, eventId))).toBe(true);
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS - 3);
+		expect(db.transaction((tx) => db.monitors.eventCompensateLegacyShutdownAttempt(tx, eventId))).toBe(false);
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS - 3);
+	});
+
+	test("schema-57 upgrade compensates a capped pointerless shutdown failure with the initial retry budget (#999)", async () => {
+		let turns = 0;
+		const responder: SessionPortResponder = async (_id, text) => {
+			turns++;
+			return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "recovered" })));
+		};
+		const { propagator, monitor, database: db } = await harness(async () => "[]");
+		const eventId = seedEvent(db, monitor.monitorId, "failed");
+		db.transaction((tx) => {
+			for (let attempt = 0; attempt < MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS; attempt++) {
+				db.monitors.eventIncrementAttempts(tx, eventId);
+			}
+			db.monitors.failureRecord(tx, eventId, "gateway_shutdown", "legacy shutdown interruption");
+		});
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS);
+		expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBeUndefined();
+		expect(db.core.metaGet(`monitor_operator_retry:${eventId}`)).toBeUndefined();
+		await propagator.drain();
+		db.close();
+		database = undefined;
+		// Simulate a schema-57 base: shutdown rows persisted before retry-budget
+		// generations existed and without any operator retry provenance.
+		const legacy = new Database(join(home, "gateway.db"));
+		try {
+			legacy.exec(`
+				ALTER TABLE monitor_events DROP COLUMN retry_budget_generation;
+				ALTER TABLE monitor_failures DROP COLUMN retry_budget_generation;
+				DELETE FROM schema_migrations WHERE version > 57;
+			`);
+		} finally {
+			legacy.close();
+		}
+		database = await Store.open(join(home, "gateway.db"));
+		const upgraded = database;
+		const sessionPort = fakeSessionPort(responder);
+		const next = new MonitorPropagator({
+			database: upgraded,
+			registry: new MonitorRegistry(upgraded),
+			sessionPort,
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(upgraded),
+			emit: () => {},
+		});
+		propagators.push(next);
+		await next.reconcile();
+		expect(turns).toBe(1);
+		expect(stage(upgraded, eventId)).toBe("authored_no_delivery");
+		expect(upgraded.monitors.authoredOutput(eventId)).toBe("recovered");
+	});
+
+	test("schema-57 upgrade credits post-retry pointerless shutdown failures at the cap (#999)", async () => {
+		let turns = 0;
+		const responder: SessionPortResponder = async (_id, text) => {
+			turns++;
+			return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "recovered" })));
+		};
+		const { propagator, monitor, database: db } = await harness(async () => "[]");
+		const eventId = seedEvent(db, monitor.monitorId, "failed");
+		db.transaction((tx) => {
+			for (let attempt = 0; attempt < MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS; attempt++)
+				db.monitors.eventIncrementAttempts(tx, eventId);
+			for (let shutdown = 0; shutdown < MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS; shutdown++)
+				db.monitors.failureRecord(tx, eventId, "gateway_shutdown", `legacy post-retry shutdown ${shutdown}`);
+			db.core.metaSet(`monitor_operator_retry:${eventId}`, "2026-01-01T00:00:00.000Z");
+		});
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS);
+		expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBeUndefined();
+		await propagator.drain();
+		db.close();
+		database = undefined;
+		const legacy = new Database(join(home, "gateway.db"));
+		try {
+			legacy.exec(`
+				ALTER TABLE monitor_events DROP COLUMN retry_budget_generation;
+				ALTER TABLE monitor_failures DROP COLUMN retry_budget_generation;
+				DELETE FROM schema_migrations WHERE version > 57;
+			`);
+			legacy
+				.query("UPDATE monitor_failures SET failed_at = ? WHERE event_id = ?")
+				.run("2026-01-01T00:00:01.000Z", eventId);
+		} finally {
+			legacy.close();
+		}
+		database = await Store.open(join(home, "gateway.db"));
+		const upgraded = database;
+		const migrated = new Database(join(home, "gateway.db"), { readonly: true });
+		try {
+			const generations = migrated
+				.query<{ retry_budget_generation: number | null }, [string]>(
+					"SELECT retry_budget_generation FROM monitor_failures WHERE event_id = ?",
+				)
+				.all(eventId);
+			expect(generations).toHaveLength(MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS);
+			expect(generations.every((row) => row.retry_budget_generation === 0)).toBe(true);
+		} finally {
+			migrated.close();
+		}
+		const next = new MonitorPropagator({
+			database: upgraded,
+			registry: new MonitorRegistry(upgraded),
+			sessionPort: fakeSessionPort(responder),
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(upgraded),
+			emit: () => {},
+		});
+		propagators.push(next);
+		await next.reconcile();
+		expect(turns).toBe(1);
+		expect(stage(upgraded, eventId)).toBe("authored_no_delivery");
+		expect(upgraded.monitors.authoredOutput(eventId)).toBe("recovered");
+	});
+
+	test("schema-57 upgrade leaves tied and invalid post-marker shutdown timestamps uncredited (#999)", async () => {
+		const { propagator, monitor, database: db } = await harness(async () => "[]");
+		const eventId = seedEvent(db, monitor.monitorId, "failed");
+		const retryAt = "2026-01-01T00:00:00.000Z";
+		db.transaction((tx) => {
+			db.monitors.eventIncrementAttempts(tx, eventId);
+			db.monitors.failureRecord(tx, eventId, "gateway_shutdown", "tied marker time");
+			db.monitors.eventIncrementAttempts(tx, eventId);
+			db.monitors.failureRecord(tx, eventId, "gateway_shutdown", "invalid timestamp");
+			db.core.metaSet(`monitor_operator_retry:${eventId}`, retryAt);
+		});
+		await propagator.drain();
+		db.close();
+		database = undefined;
+		const legacy = new Database(join(home, "gateway.db"));
+		try {
+			legacy.exec(`
+				ALTER TABLE monitor_events DROP COLUMN retry_budget_generation;
+				ALTER TABLE monitor_failures DROP COLUMN retry_budget_generation;
+				DELETE FROM schema_migrations WHERE version > 57;
+			`);
+			legacy
+				.query("UPDATE monitor_failures SET failed_at = ? WHERE event_id = ? AND detail = ?")
+				.run(retryAt, eventId, "tied marker time");
+			legacy
+				.query("UPDATE monitor_failures SET failed_at = ? WHERE event_id = ? AND detail = ?")
+				.run("not-a-timestamp", eventId, "invalid timestamp");
+		} finally {
+			legacy.close();
+		}
+		database = await Store.open(join(home, "gateway.db"));
+		const upgraded = database;
+		const migrated = new Database(join(home, "gateway.db"), { readonly: true });
+		try {
+			const generations = migrated
+				.query<{ retry_budget_generation: number | null }, [string]>(
+					"SELECT retry_budget_generation FROM monitor_failures WHERE event_id = ? ORDER BY id",
+				)
+				.all(eventId);
+			expect(generations.map((row) => row.retry_budget_generation)).toEqual([null, null]);
+		} finally {
+			migrated.close();
+		}
+		expect(upgraded.transaction((tx) => upgraded.monitors.eventCompensateLegacyShutdownAttempt(tx, eventId))).toBe(
+			false,
+		);
+		expect(upgraded.monitors.eventDispatchAttempts(eventId)).toBe(2);
+	});
+
+	test("upgrade compensation ignores ambiguous pre-provenance rows after a base operator retry (#999)", async () => {
+		const { monitor, database: db } = await harness(async () => "[]");
+		const eventId = seedEvent(db, monitor.monitorId, "failed");
+		db.transaction((tx) => {
+			db.monitors.eventIncrementAttempts(tx, eventId);
+			db.monitors.failureRecord(tx, eventId, "gateway_shutdown", "shutdown before retry");
+		});
+		db.transaction((tx) => {
+			expect(db.monitors.eventOperatorRetry(tx, eventId)).toMatchObject({ retried: true });
+		});
+		db.transaction((tx) => {
+			db.monitors.eventIncrementAttempts(tx, eventId);
+			db.monitors.failureRecord(
+				tx,
+				eventId,
+				"session_bind_failed",
+				`failure after retry ${JSON.stringify({ attempt: 1 })}`,
+			);
+		});
+		// Rewrite the rows as schema-54 state: operator retry left the pre-retry
+		// shutdown row in place without any generation provenance.
+		const raw = new Database(join(home, "gateway.db"));
+		try {
+			raw
+				.query("UPDATE monitor_events SET dispatch_attempts = 1, retry_budget_generation = 0 WHERE event_id = ?")
+				.run(eventId);
+			raw.query("UPDATE monitor_failures SET retry_budget_generation = NULL WHERE event_id = ?").run(eventId);
+		} finally {
+			raw.close();
+		}
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(1);
+		expect(db.transaction((tx) => db.monitors.eventCompensateLegacyShutdownAttempt(tx, eventId))).toBe(false);
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(1);
+	});
+
+	test("shutdown compensation refunds only rows from the current retry budget generation (#999)", async () => {
+		const { monitor, database: db } = await harness(async () => "[]");
+		const eventId = seedEvent(db, monitor.monitorId, "failed");
+		db.transaction((tx) => {
+			db.monitors.eventIncrementAttempts(tx, eventId);
+			db.monitors.failureRecord(tx, eventId, "gateway_shutdown", "shutdown before retry");
+		});
+		db.transaction((tx) => {
+			expect(db.monitors.eventOperatorRetry(tx, eventId)).toMatchObject({ retried: true });
+		});
+		db.transaction((tx) => {
+			db.monitors.eventIncrementAttempts(tx, eventId);
+			db.monitors.failureRecord(
+				tx,
+				eventId,
+				"session_bind_failed",
+				`failure after retry ${JSON.stringify({ attempt: 1 })}`,
+			);
+		});
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(1);
+		expect(db.transaction((tx) => db.monitors.eventCompensateLegacyShutdownAttempt(tx, eventId))).toBe(false);
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(1);
+
+		db.transaction((tx) => {
+			db.monitors.eventIncrementAttempts(tx, eventId);
+			db.monitors.failureRecord(
+				tx,
+				eventId,
+				"gateway_shutdown",
+				`shutdown after retry ${JSON.stringify({ attempt: 2 })}`,
+			);
+		});
+		expect(db.transaction((tx) => db.monitors.eventCompensateLegacyShutdownAttempt(tx, eventId))).toBe(true);
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(1);
+		expect(db.transaction((tx) => db.monitors.eventCompensateLegacyShutdownAttempt(tx, eventId))).toBe(false);
+	});
+
+	test("new shutdown refunds are marked so legacy compensation does not refund them twice (#999)", async () => {
+		const { monitor, database: db } = await harness(async () => "[]");
+		const eventId = seedEvent(db, monitor.monitorId, "failed");
+		db.transaction((tx) => {
+			for (let attempt = 0; attempt < MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS; attempt++) {
+				db.monitors.eventIncrementAttempts(tx, eventId);
+			}
+			db.monitors.failureRecord(tx, eventId, "gateway_shutdown", `legacy shutdown 1 ${JSON.stringify({ attempt: 1 })}`);
+			db.monitors.failureRecord(tx, eventId, "gateway_shutdown", `legacy shutdown 2 ${JSON.stringify({ attempt: 2 })}`);
+			db.monitors.failureRecord(tx, eventId, "gateway_shutdown", `current shutdown ${JSON.stringify({ attempt: 3 })}`);
+			db.monitors.eventRefundShutdownAttempt(tx, eventId);
+		});
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS - 1);
+		expect(db.transaction((tx) => db.monitors.eventCompensateLegacyShutdownAttempt(tx, eventId))).toBe(true);
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS - 3);
+		expect(db.transaction((tx) => db.monitors.eventCompensateLegacyShutdownAttempt(tx, eventId))).toBe(false);
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS - 3);
+	});
+
+	test("legacy capped gateway_shutdown compensation is idempotent per failure row (#998)", async () => {
+		const { monitor, database: db } = await harness(async () => "[]");
+		const eventId = seedEvent(db, monitor.monitorId, "failed");
+		db.transaction((tx) => {
+			for (let attempt = 0; attempt < MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS; attempt++) {
+				db.monitors.eventIncrementAttempts(tx, eventId);
+			}
+			db.monitors.failureRecord(tx, eventId, "gateway_shutdown", "legacy shutdown interruption");
+		});
+		expect(db.transaction((tx) => db.monitors.eventCompensateLegacyShutdownAttempt(tx, eventId))).toBe(true);
+		expect(db.transaction((tx) => db.monitors.eventCompensateLegacyShutdownAttempt(tx, eventId))).toBe(false);
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS - 1);
+	});
+
+	test("a capped gateway_shutdown row with a saved operation keeps saved-operation recovery (#998)", async () => {
+		let turns = 0;
+		const {
+			propagator,
+			monitor,
+			database: db,
+			sessionPort,
+		} = await harness(async () => {
+			turns++;
+			throw new Error("saved operation must be harvested, not resent");
+		});
+		const eventId = seedEvent(db, monitor.monitorId, "failed");
+		const opRef = "legacy-saved-authoring-turn";
+		db.transaction((tx) => {
+			for (let attempt = 0; attempt < MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS; attempt++) {
+				db.monitors.eventIncrementAttempts(tx, eventId);
+			}
+			db.monitors.failureRecord(tx, eventId, "gateway_shutdown", "legacy shutdown interruption");
+			db.core.metaSet(
+				`monitor_authoring_turn:${eventId}`,
+				JSON.stringify({ sessionId: "s1", opRef, eventIds: [eventId] }),
+			);
+		});
+		sessionPort.seedOperation(opRef, "s1", "terminal_ok", JSON.stringify([{ eventId, note: "recovered" }]));
+		await propagator.reconcile();
+		expect(turns).toBe(0);
+		expect(stage(db, eventId)).toBe("authored_no_delivery");
+		expect(db.monitors.authoredOutput(eventId)).toBe("recovered");
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS);
 	});
 
 	test("a late response after shutdown drain keeps the authoring-turn pointer for recovery (#743)", async () => {
@@ -2969,7 +3623,7 @@ describe("#702: an exhausted event held on an unresolvable authoring turn", () =
 		expect(sessionPort.sendAttempts).toHaveLength(0);
 	});
 
-	test("pre-v12 pointerless manual event stays blocking after its matching scheduled event is pruned", async () => {
+	test("pre-v12 pointerless manual event holds ambiguous replay after its matching scheduled event is pruned", async () => {
 		home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-910-cross-version-"));
 		database = await Store.open(join(home, "gateway.db"));
 		const db = database;
@@ -3033,26 +3687,15 @@ describe("#702: an exhausted event held on an unresolvable authoring turn", () =
 		});
 		propagators.push(propagator);
 		await propagator.reconcile();
-		expect(stage(db, manualEventId)).toBe("failed");
-		const pointerRaw = db.core.metaGet(`monitor_authoring_turn:${manualEventId}`);
-		expect(pointerRaw).toBeDefined();
-		const pointer = pointerRaw === undefined ? undefined : (JSON.parse(pointerRaw) as { manualCron?: boolean });
-		expect(pointer?.manualCron).toBe(true);
-		const sendsBefore = sessionPort.sendAttempts.length;
-		sessionPort.status = async (input) => ({
-			operationRef: input.opRef,
-			status: { status: "unknown" },
-			summaryCompleted: false,
+		expect(stage(db, manualEventId)).toBe("failed_no_retry");
+		expect(db.monitors.eventSettlement(manualEventId)).toMatchObject({
+			outcome: "side_effects_unverified",
+			committed: false,
+			protocolReason: "protocol_off_contract",
 		});
+		const sendsBefore = sessionPort.sendAttempts.length;
 		await propagator.reconcile();
-		expect(stage(db, manualEventId)).toBe("failed");
-		expect(db.monitors.eventGet(manualEventId)?.dispatch_attempts).toBe(2);
-		expect(db.core.metaGet(`monitor_authoring_turn:${manualEventId}`)).toBe(pointerRaw);
-		expect(db.monitors.failure(manualEventId)?.code).not.toBe("authoring_turn_unresolved");
-		expect(sessionPort.sendAttempts).toHaveLength(sendsBefore);
-		const blocked = propagator.submit(monitorId, "other.tick", { probe: true });
-		expect(db.monitors.eventGet(blocked)?.stage).toBe("skipped");
-		expect(db.monitors.eventGet(blocked)?.skipped_by).toBe(manualEventId);
+		expect(stage(db, manualEventId)).toBe("failed_no_retry");
 		expect(sessionPort.sendAttempts).toHaveLength(sendsBefore);
 	});
 
@@ -4611,4 +5254,120 @@ describe("#827: a raw failed report without a receipt is not a proven failure", 
 		expect(stage(db, held)).toBe("failed");
 		expect(db.monitors.failure(held)?.code).toBe("authoring_result_unreadable");
 	});
+});
+
+test("monitor.inspect hides resolution evidence and monitor.resolve requires positive operator auth", async () => {
+	const { database: db, monitor, sessionPort, propagator } = await harness(async () => "[]");
+	const resolvedEvent = seedEvent(db, monitor.monitorId, "failed_no_retry");
+	const unresolvedEvent = seedEvent(db, monitor.monitorId, "failed_no_retry");
+	const firstEvidence = "TOP-SECRET-RESOLUTION-NOTE-ONE";
+	const secondEvidence = "TOP-SECRET-RESOLUTION-NOTE-TWO";
+	const settlement = {
+		outcome: "side_effects_unverified" as const,
+		committed: false,
+		idempotencyKey: "monitor-event:test",
+		protocolReason: "protocol_unparseable_json" as const,
+		detectedAt: new Date().toISOString(),
+	};
+	db.transaction((tx) => {
+		db.monitors.eventSettlementSet(resolvedEvent, {
+			...settlement,
+			idempotencyKey: `monitor-event:${resolvedEvent}`,
+		});
+		expect(db.monitors.eventOperatorResolve(tx, resolvedEvent, firstEvidence).resolved).toBe(true);
+		db.monitors.eventSettlementSet(unresolvedEvent, {
+			...settlement,
+			idempotencyKey: `monitor-event:${unresolvedEvent}`,
+		});
+	});
+	expect(db.monitors.failure(resolvedEvent)?.detail).not.toContain(firstEvidence);
+	const socketPath = join(home, "operator-auth.sock");
+	const server = await startUnixServer({
+		config: {
+			schemaVersion: 1,
+			home,
+			gjc: { agentDir: join(home, "agent") },
+			configPath: join(home, "config.json"),
+			socketPath,
+			dbPath: join(home, "gateway.db"),
+			logVerbosity: "info",
+		},
+		database: db,
+		sessionPort,
+		onStop: () => {},
+	});
+	let socket: Awaited<ReturnType<typeof Bun.connect>> | undefined;
+	const validToken = "a".repeat(64);
+	const invalidToken = "b".repeat(64);
+	const previousVerifier = process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+	process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = createHash("sha256").update(validToken).digest("hex");
+	try {
+		const frames: Array<Record<string, unknown>> = [];
+		let buffered = "";
+		const connected = await Bun.connect({
+			unix: socketPath,
+			socket: {
+				data(_socket, data) {
+					buffered += Buffer.from(data).toString();
+					const lines = buffered.split("\n");
+					buffered = lines.pop() ?? "";
+					for (const line of lines) if (line) frames.push(JSON.parse(line));
+				},
+			},
+		});
+		socket = connected;
+		const request = async (id: string, verb: string, params?: Record<string, unknown>) => {
+			connected.write(
+				`${JSON.stringify({ v: "0.1", type: "request", id, verb, ...(params === undefined ? {} : { params }) })}\n`,
+			);
+			for (let attempt = 0; attempt < 400; attempt++) {
+				const frame = frames.find((entry) => entry.id === id);
+				if (frame) return frame;
+				await Bun.sleep(5);
+			}
+			throw new Error(`no ${verb} response for ${id}`);
+		};
+		connected.write(`${JSON.stringify({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } })}\n`);
+		const inspected = await request("inspect", "monitor.inspect", { monitorId: monitor.monitorId });
+		expect(inspected.type).toBe("response");
+		expect(JSON.stringify(inspected)).not.toContain(firstEvidence);
+		const inspectedRows = (inspected.result as { recentEvents: Array<Record<string, unknown>> }).recentEvents;
+		const resolvedRow = inspectedRows.find((row) => row.eventId === resolvedEvent);
+		expect(resolvedRow?.settlement).toMatchObject({
+			resolution: { scan: "complete", resolvedAt: expect.any(String) },
+		});
+		expect(
+			(resolvedRow?.settlement as { resolution?: Record<string, unknown> } | undefined)?.resolution,
+		).not.toHaveProperty("evidence");
+
+		const missingToken = await request("resolve-missing", "monitor.resolve", {
+			eventId: unresolvedEvent,
+			evidence: secondEvidence,
+		});
+		expect(missingToken).toMatchObject({ type: "error", error: { code: "unauthorized" } });
+		const invalidTokenFrame = await request("resolve-invalid", "monitor.resolve", {
+			eventId: unresolvedEvent,
+			evidence: secondEvidence,
+			operatorToken: invalidToken,
+		});
+		expect(invalidTokenFrame).toMatchObject({ type: "error", error: { code: "unauthorized" } });
+		const resolved = await request("resolve-valid", "monitor.resolve", {
+			eventId: unresolvedEvent,
+			evidence: secondEvidence,
+			operatorToken: validToken,
+		});
+		expect(resolved).toMatchObject({
+			type: "response",
+			result: { eventId: unresolvedEvent, done: true, previousStage: "failed_no_retry" },
+		});
+		expect(db.monitors.failure(unresolvedEvent)?.detail).not.toContain(secondEvidence);
+		const inspectedAfter = await request("inspect-after", "monitor.inspect", { monitorId: monitor.monitorId });
+		expect(JSON.stringify(inspectedAfter)).not.toContain(secondEvidence);
+		await propagator.reconcile();
+	} finally {
+		if (previousVerifier === undefined) delete process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+		else process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = previousVerifier;
+		await server.stop();
+		socket?.end();
+	}
 });

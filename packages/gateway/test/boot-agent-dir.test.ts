@@ -6,6 +6,7 @@ import { homeLayout } from "@gajae-gateway/home";
 import type { CliRunner } from "@gajae-gateway/subsession";
 import { bootGateway } from "../src/boot";
 import { loadConfig, parseConfigFile } from "../src/config";
+import { readGatewayRestartHistory } from "../src/restart-history";
 import { Store } from "../src/store";
 
 const directories: string[] = [];
@@ -62,6 +63,10 @@ test("boot refuses a restore journal before opening the database", async () => {
 		code: "restore_incomplete",
 	});
 	expect(await Bun.file(join(home, "gateway.db")).exists()).toBe(false);
+	const history = readGatewayRestartHistory(home);
+	expect(history).toHaveLength(1);
+	expect(history[0]).toMatchObject({ pid: process.pid, exitCause: "boot_failure" });
+	expect(history[0]?.stopReason).toContain("restore_incomplete");
 });
 
 test("boot reports a missing pinned gjc executable instead of searching PATH", async () => {

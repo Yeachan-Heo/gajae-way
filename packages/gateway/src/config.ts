@@ -77,7 +77,8 @@ export interface WorkCommonsConfig {
 export const DEFAULT_SESSIONS_MAX_LIVE_HOSTS = 8;
 /** A persona host idle for this long is ended by the sweep; its session resumes with history on the next turn. */
 export const DEFAULT_SESSIONS_IDLE_RETIRE_MS = 6 * 60 * 60_000;
-const SESSIONS_MAX_LIVE_HOSTS_MAX = 256;
+const SESSIONS_MAX_LIVE_HOSTS_MAX = 100_000;
+const WORK_MAX_LANES_MAX = 10_000;
 const SESSIONS_IDLE_RESET_MIN_MS = 60_000;
 const SESSIONS_IDLE_RESET_MAX_MS = 30 * 24 * 60 * 60_000;
 /**
@@ -718,9 +719,11 @@ function parseWork(value: unknown): WorkLaneConfig {
 		);
 	if (
 		input.maxLanes !== undefined &&
-		(!Number.isInteger(input.maxLanes) || (input.maxLanes as number) < 1 || (input.maxLanes as number) > 256)
+		(!Number.isInteger(input.maxLanes) ||
+			(input.maxLanes as number) < 1 ||
+			(input.maxLanes as number) > WORK_MAX_LANES_MAX)
 	)
-		throw new ConfigError("config_invalid", "work.maxLanes must be an integer between 1 and 256");
+		throw new ConfigError("config_invalid", `work.maxLanes must be an integer between 1 and ${WORK_MAX_LANES_MAX}`);
 	if (
 		input.idleRetireMs !== undefined &&
 		(!Number.isInteger(input.idleRetireMs) ||
@@ -945,6 +948,15 @@ function parseSqliteConfig(value: unknown): { readonly journalMode?: SqliteJourn
 	return { journalMode: normalized };
 }
 
+/**
+ * Schema-v1 configs accepted a relative socketPath and the daemon bound it from
+ * its own working directory. Resolve that legacy form with the same semantics
+ * before enforcing the absolute-path invariant.
+ */
+function migrateSocketPath(value: string): string {
+	return isAbsolute(value) ? value : resolve(process.cwd(), value);
+}
+
 export function parseConfigFile(value: unknown): GatewayConfigFile {
 	const input = requireObject(value, "config");
 	if (Object.hasOwn(input, "interimSpeech")) {
@@ -973,12 +985,14 @@ export function parseConfigFile(value: unknown): GatewayConfigFile {
 	const serviceTier = parseServiceTier(input.serviceTier);
 	const runtime = parseRuntimeConfig(input.runtime);
 	const sqlite = parseSqliteConfig(input.sqlite);
+	const rawSocketPath = optionalString(input.socketPath, "socketPath");
+	const socketPath = rawSocketPath === undefined ? undefined : migrateSocketPath(rawSocketPath);
+	if (socketPath !== undefined && !isAbsolute(socketPath))
+		throw new ConfigError("config_invalid", "socketPath must be an absolute path");
 	return {
 		schemaVersion: CONFIG_SCHEMA_VERSION,
 		...(logVerbosity ? { logVerbosity: logVerbosity as GatewayConfigFile["logVerbosity"] } : {}),
-		...(optionalString(input.socketPath, "socketPath")
-			? { socketPath: optionalString(input.socketPath, "socketPath") }
-			: {}),
+		...(socketPath ? { socketPath } : {}),
 		...(optionalString(input.dbPath, "dbPath") ? { dbPath: optionalString(input.dbPath, "dbPath") } : {}),
 		...(parseCredentials(input.credentials) ? { credentials: parseCredentials(input.credentials) } : {}),
 		...(parseChannels(input.channels) ? { channels: parseChannels(input.channels) } : {}),
@@ -1070,12 +1084,15 @@ export async function loadConfig(
 		}
 	}
 	const overrides = options.overrides ?? {};
+	const overrideSocketPath = overrides.socketPath === undefined ? undefined : migrateSocketPath(overrides.socketPath);
+	const socketPath = overrideSocketPath ?? fileConfig.socketPath ?? join(home, "gateway.sock");
+	if (!isAbsolute(socketPath)) throw new ConfigError("config_invalid", "socketPath must be an absolute path");
 	return {
 		...fileConfig,
 		gjc: { ...fileConfig.gjc, agentDir: fileConfig.gjc?.agentDir ?? homeLayout(home).brokerAgentDir },
 		home,
 		configPath,
-		socketPath: overrides.socketPath ?? fileConfig.socketPath ?? join(home, "gateway.sock"),
+		socketPath,
 		dbPath: overrides.dbPath ?? fileConfig.dbPath ?? join(home, "gateway.db"),
 		logVerbosity: overrides.logVerbosity ?? fileConfig.logVerbosity ?? "info",
 		stallTimeoutMs: fileConfig.stallTimeoutMs ?? 120_000,

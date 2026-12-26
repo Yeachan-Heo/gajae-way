@@ -369,8 +369,11 @@ test("only operator retirement deletes a repo-bound lane worktree; the sweep kee
 		expect(await governor.sweep()).toBe(1);
 		expect(existsSync(swept)).toBe(true);
 
-		// The lane commit must not be unlanded: cleanup refuses to delete unpushed work.
-		const operator = await lane("operator", false);
+		const operator = await lane("operator");
+		// The lane's commit is already saved on another branch, so operator retirement
+		// may delete the worktree deterministically even when its commit differs from
+		// any other lane's empty commit by timestamp.
+		git(repo, "branch", "saved-operator", "work/operator");
 		expect(await governor.retire("operator", "operator")).toMatchObject({ retired: true });
 		expect(existsSync(operator)).toBe(false);
 	} finally {

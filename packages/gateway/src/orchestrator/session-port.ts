@@ -45,7 +45,7 @@ import {
 	readFailedTransportCause,
 	readFailedTurnEvidence,
 } from "./failed-turn-evidence";
-import { isSessionGoneCode } from "./gjc-contract";
+import { gjcMaySupportSessionExitReceipts, isSessionGoneCode } from "./gjc-contract";
 import {
 	MAX_SNAPSHOT_BYTES,
 	OBSERVER_SNAPSHOT_TIMEOUT_MS,
@@ -131,6 +131,205 @@ export interface SessionLiveness {
 	readonly unprovenDead?: true;
 }
 
+/** Durable broker proof that one exact session host incarnation ended. */
+export type SessionExitReceiptReason =
+	| "host_unregistered"
+	| "process_exited"
+	| "detached_idle"
+	| "session_closed"
+	| "session_deleted";
+
+export interface SessionExitReceipt {
+	readonly version: 1;
+	readonly receiptId: string;
+	readonly sessionId: string;
+	readonly endpointGeneration: number;
+	readonly pid: number;
+	readonly hostIncarnation?: string;
+	readonly processIncarnation?: string;
+	readonly endpointIncarnation?: string;
+	readonly locator?: { readonly cwd?: string; readonly stateRoot?: string } & Record<string, unknown>;
+	readonly endpointMtimeMs?: number;
+	readonly endpointFileId?: string;
+	readonly lifecycleRequestId?: string;
+	readonly reason: SessionExitReceiptReason;
+	readonly endedAt: number;
+	readonly indexSeq?: number;
+	readonly acknowledgedAt?: number;
+}
+
+export interface SessionExitReceiptFilter {
+	readonly sessionId: string;
+	readonly repo: string;
+	readonly receiptId?: string;
+	readonly endpointGeneration?: number;
+	readonly pid?: number;
+	readonly hostIncarnation?: string;
+	readonly processIncarnation?: string;
+	readonly endpointIncarnation?: string;
+	readonly stateRoot?: string;
+}
+
+const SESSION_EXIT_RECEIPT_REASONS: ReadonlySet<string> = new Set([
+	"host_unregistered",
+	"process_exited",
+	"detached_idle",
+	"session_closed",
+	"session_deleted",
+]);
+
+function optionalReceiptString(value: unknown): string | undefined {
+	if (typeof value !== "string" || value.length === 0 || value.length > 512) return undefined;
+	for (let index = 0; index < value.length; index++) {
+		const code = value.charCodeAt(index);
+		if (code <= 0x1f || code === 0x7f) return undefined;
+	}
+	return value;
+}
+
+/** Refuses malformed, mismatched or non-durable receipt envelopes. */
+export function parseSessionExitReceipt(value: unknown, expectedSessionId: string): SessionExitReceipt | undefined {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+	const receipt = value as Record<string, unknown>;
+	if (receipt.version !== 1) return undefined;
+	const receiptId = optionalReceiptString(receipt.receiptId);
+	if (receiptId === undefined || receipt.sessionId !== expectedSessionId) return undefined;
+	if (
+		typeof receipt.endpointGeneration !== "number" ||
+		!Number.isSafeInteger(receipt.endpointGeneration) ||
+		receipt.endpointGeneration < 0
+	)
+		return undefined;
+	if (typeof receipt.pid !== "number" || !Number.isSafeInteger(receipt.pid) || receipt.pid < 0) return undefined;
+	if (typeof receipt.reason !== "string" || !SESSION_EXIT_RECEIPT_REASONS.has(receipt.reason)) return undefined;
+	if (typeof receipt.endedAt !== "number" || !Number.isFinite(receipt.endedAt) || receipt.endedAt < 0) return undefined;
+	const hostIncarnation = optionalReceiptString(receipt.hostIncarnation);
+	const processIncarnation = optionalReceiptString(receipt.processIncarnation);
+	const endpointIncarnation = optionalReceiptString(receipt.endpointIncarnation);
+	if (receipt.hostIncarnation !== undefined && hostIncarnation === undefined) return undefined;
+	if (receipt.processIncarnation !== undefined && processIncarnation === undefined) return undefined;
+	if (receipt.endpointIncarnation !== undefined && endpointIncarnation === undefined) return undefined;
+	let locator: ({ readonly cwd?: string; readonly stateRoot?: string } & Record<string, unknown>) | undefined;
+	if (receipt.locator !== undefined) {
+		if (typeof receipt.locator !== "object" || receipt.locator === null || Array.isArray(receipt.locator))
+			return undefined;
+		locator = receipt.locator as { readonly cwd?: string; readonly stateRoot?: string } & Record<string, unknown>;
+	}
+	const endpointMtimeMs =
+		typeof receipt.endpointMtimeMs === "number" && Number.isFinite(receipt.endpointMtimeMs)
+			? receipt.endpointMtimeMs
+			: undefined;
+	if (receipt.endpointMtimeMs !== undefined && endpointMtimeMs === undefined) return undefined;
+	const endpointFileId = optionalReceiptString(receipt.endpointFileId);
+	const lifecycleRequestId = optionalReceiptString(receipt.lifecycleRequestId);
+	if (receipt.endpointFileId !== undefined && endpointFileId === undefined) return undefined;
+	if (receipt.lifecycleRequestId !== undefined && lifecycleRequestId === undefined) return undefined;
+	const indexSeq =
+		typeof receipt.indexSeq === "number" && Number.isSafeInteger(receipt.indexSeq) ? receipt.indexSeq : undefined;
+	if (receipt.indexSeq !== undefined && indexSeq === undefined) return undefined;
+	const acknowledgedAt =
+		typeof receipt.acknowledgedAt === "number" && Number.isFinite(receipt.acknowledgedAt)
+			? receipt.acknowledgedAt
+			: undefined;
+	if (receipt.acknowledgedAt !== undefined && acknowledgedAt === undefined) return undefined;
+	return {
+		version: 1,
+		receiptId,
+		sessionId: expectedSessionId,
+		endpointGeneration: receipt.endpointGeneration,
+		pid: receipt.pid,
+		...(hostIncarnation === undefined ? {} : { hostIncarnation }),
+		...(processIncarnation === undefined ? {} : { processIncarnation }),
+		...(endpointIncarnation === undefined ? {} : { endpointIncarnation }),
+		...(locator === undefined ? {} : { locator }),
+		...(endpointMtimeMs === undefined ? {} : { endpointMtimeMs }),
+		...(endpointFileId === undefined ? {} : { endpointFileId }),
+		...(lifecycleRequestId === undefined ? {} : { lifecycleRequestId }),
+		reason: receipt.reason as SessionExitReceiptReason,
+		endedAt: receipt.endedAt,
+		...(indexSeq === undefined ? {} : { indexSeq }),
+		...(acknowledgedAt === undefined ? {} : { acknowledgedAt }),
+	};
+}
+
+const UNSUPPORTED_OPERATION_CODES: ReadonlySet<string> = new Set([
+	"unknown_operation",
+	"unsupported_operation",
+	"not_supported",
+]);
+const UNKNOWN_OPERATION_DIAGNOSTIC = "sdk_unknown_operation";
+
+/**
+ * GJC renders public command failures as a JSON envelope on stdout with
+ * --json, or as COMMAND/ERROR/DIAGNOSTICS text on stderr without it. Unknown
+ * global operations surface as kind `usage` plus the fixed
+ * `sdk_unknown_operation` diagnostic, while direct broker replies use an
+ * unsupported-operation code.
+ */
+function publicFailureSaysUnsupported(value: unknown): boolean {
+	if (Array.isArray(value)) {
+		return value.some((entry) => {
+			const record = recordOf(entry);
+			if (!record) return false;
+			return (
+				record.code === UNKNOWN_OPERATION_DIAGNOSTIC ||
+				(typeof record.code === "string" && UNSUPPORTED_OPERATION_CODES.has(record.code))
+			);
+		});
+	}
+	const record = recordOf(value);
+	if (!record) return false;
+	const code = record.code;
+	if (typeof code === "string" && UNSUPPORTED_OPERATION_CODES.has(code)) return true;
+	const diagnostics = Array.isArray(record.diagnostics) ? record.diagnostics : [];
+	return diagnostics.some((entry) => {
+		const diagnostic = recordOf(entry);
+		return (
+			diagnostic?.code === UNKNOWN_OPERATION_DIAGNOSTIC ||
+			(typeof diagnostic?.code === "string" && UNSUPPORTED_OPERATION_CODES.has(diagnostic.code))
+		);
+	});
+}
+
+function publicFailureTextSaysUnsupported(text: string): boolean {
+	const trimmed = text.trim();
+	if (!trimmed) return false;
+	try {
+		const parsed: unknown = JSON.parse(trimmed);
+		const envelope = recordOf(parsed);
+		if (publicFailureSaysUnsupported(envelope) || publicFailureSaysUnsupported(envelope?.error)) return true;
+	} catch {
+		// Not a JSON envelope; fall through to the text command-error format.
+	}
+	for (const line of text.split(/\r?\n/)) {
+		const value = line.trimStart();
+		const boundary = value.startsWith("ERROR ")
+			? "ERROR "
+			: value.startsWith("DIAGNOSTICS ")
+				? "DIAGNOSTICS "
+				: undefined;
+		if (!boundary) continue;
+		try {
+			const parsed: unknown = JSON.parse(value.slice(boundary.length));
+			if (publicFailureSaysUnsupported(parsed)) return true;
+		} catch {
+			// Ignore malformed diagnostics; a real failure remains a normal operation error.
+		}
+	}
+	return false;
+}
+
+function isUnsupportedOperationResult(result: CliResult): boolean {
+	return publicFailureTextSaysUnsupported(result.stdout) || publicFailureTextSaysUnsupported(result.stderr);
+}
+
+function isUnsupportedOperationFailure(error: unknown): boolean {
+	if (!(error instanceof GjcCliError)) return false;
+	const code = sdkErrorCode(error);
+	if (code !== undefined && UNSUPPORTED_OPERATION_CODES.has(code)) return true;
+	return publicFailureTextSaysUnsupported(error.stderr);
+}
+
 /**
  * The parts of a reply the delivery path would post: split on `[BREAK]`,
  * `[REPLY:id]` markers stripped, and every part that is or carries a silence
@@ -167,6 +366,15 @@ export interface SessionPort {
 	availableTailSlots?(): number;
 	/** `queueTimeoutMs` gives the probe its own wait for a command slot. A timed-out probe reads as unknown. */
 	liveness?(input: { sessionId: string; repo: string; queueTimeoutMs?: number }): Promise<SessionLiveness>;
+	/**
+	 * Durable broker proof that an exact session host incarnation ended, surviving
+	 * a broker or client restart. Undefined when no matching receipt exists or the
+	 * broker does not support exit receipts. A receipt is evidence only after the
+	 * caller matches its session and host incarnation to the turn it wants to settle.
+	 */
+	exitReceipt?(input: SessionExitReceiptFilter): Promise<SessionExitReceipt | undefined>;
+	/** Acknowledges one exact receipt so later queries exclude it; idempotent. */
+	acknowledgeExitReceipt?(input: { sessionId: string; repo: string; receiptId: string }): Promise<void>;
 	/**
 	 * Read-only: true only when a successful (exit 0) broker inspect envelope names this session,
 	 * is not flagged `ambiguous` (competing unresolved authority roots), carries a
@@ -247,21 +455,27 @@ export interface SessionPort {
 	fetchWorkerOutput(input: WorkerOutputInput): Promise<WorkerOutputResult>;
 	fetchLastAssistant(input: { sessionId: string; repo: string; relay?: TailHandle }): Promise<LastAssistantResult>;
 	/**
-	 * Last assistant row NOT older than `notBeforeMs`. Callers pass the op's
-	 * reported startedAt when present, otherwise the turn's `dispatched_at`
-	 * (stamped at bind, before the send, and cleared on requeue). Turn-scoped
-	 * by wall clock, independent of gjc ring
-	 * coordinates (gajae-code#5200); undefined when the newest row predates
-	 * the turn. With `preferSpoken`, the last row that is not a silent reply
+	 * Last assistant row inside the turn interval: not older than
+	 * `notBeforeMs` and, when provided, not newer than `notAfterMs`. Callers
+	 * pass the op's reported startedAt/terminalAt when present, otherwise the
+	 * turn's `dispatched_at` (stamped at bind, before the send, and cleared on
+	 * requeue). Bounds are turn-scoped by wall clock, independent of gjc ring
+	 * coordinates (gajae-code#5200); undefined when no row falls in the
+	 * interval. With `preferSpoken`, the last row that is not a silent reply
 	 * wins over a later silent one (a trailing `[SILENT]` after a real answer);
-	 * a silent row is returned only when no spoken row qualifies.
+	 * a silent row is returned only when no spoken row qualifies. The default
+	 * lower bound tolerates TURN_FLOOR_SKEW_MS of clock skew; callers attributing
+	 * a row to a specific turn from host-stamped bounds pass `strictLowerBound`
+	 * to exclude earlier-row answers stamped just before the floor.
 	 */
 	fetchAssistantSince?(input: {
 		sessionId: string;
 		repo: string;
 		notBeforeMs: number;
+		notAfterMs?: number;
 		relay?: TailHandle;
 		preferSpoken?: boolean;
+		strictLowerBound?: boolean;
 	}): Promise<LastAssistantResult | undefined>;
 	attachTail(input: TailAttachInput): Promise<TailHandle>;
 	runCompaction(input: SessionCompactionInput): Promise<SessionCompactionResult>;
@@ -599,7 +813,8 @@ export type SessionContractMessage =
 	| "model.set succeeded without a changed receipt"
 	| "thinking.set succeeded without a changed receipt"
 	| "service_tier.set succeeded without a changed receipt"
-	| "session request completed without a result";
+	| "session request completed without a result"
+	| "session exit receipt acknowledgement was not confirmed";
 
 export class SessionContractError extends Error {
 	constructor(message: SessionContractMessage) {
@@ -640,6 +855,8 @@ export interface BrokerSessionPortOptions {
 	readonly sleep?: (ms: number) => Promise<void>;
 	/** Broker incarnation counter; a sweep read that straddles a change is rejected as unknown. */
 	readonly brokerGeneration?: () => number;
+	/** GJC runtime version read by the broker client; used to skip operations known to predate a release. */
+	readonly gjcVersion?: () => string | undefined;
 	/** Called after a host is launched or resumed with the current principal credential. */
 	readonly onSessionPrincipalDelivered?: () => void;
 }
@@ -753,12 +970,16 @@ export class BrokerSessionPort implements SessionPort {
 	readonly #tailRunner: TailRunner;
 	readonly #now: () => number;
 	readonly #sleep: (ms: number) => Promise<void>;
+	readonly #brokerGeneration: () => number;
+	readonly #gjcVersion?: () => string | undefined;
 	readonly #chains = new Map<string, Promise<void>>();
 	readonly #bindings = new Map<string, Promise<SessionBinding>>();
 	readonly #retiredCreateReconciliations = new Map<string, Promise<void>>();
 	readonly #signaledHosts = new Map<string, SignaledHost>();
 	readonly #authority: BrokerAuthority;
 	readonly #onSessionPrincipalDelivered?: () => void;
+	/** Broker generation whose GJC rejected the exit receipt operations as unknown. */
+	#exitReceiptsUnsupportedGeneration: number | undefined;
 
 	constructor(options: BrokerSessionPortOptions) {
 		this.#gatewayHome = options.gatewayHome;
@@ -774,7 +995,9 @@ export class BrokerSessionPort implements SessionPort {
 			// failed transport to a definitive rejection merely because stdout is JSON.
 			return args.includes("turn.steer") ? result : normalizeSdkEnvelopeFailure(result);
 		};
-		const generation = options.brokerGeneration ?? (() => 0);
+		this.#brokerGeneration = options.brokerGeneration ?? (() => 0);
+		const generation = this.#brokerGeneration;
+		this.#gjcVersion = options.gjcVersion;
 		// Inside a sweep unit every CLI call is a read (control operations leave the
 		// sweep scope): it runs at background priority, one at a time process-wide,
 		// with a 10s default bound, and a read that straddles a broker replacement
@@ -1405,6 +1628,79 @@ export class BrokerSessionPort implements SessionPort {
 			if (error instanceof BrokerAuthorityError) throw error;
 			return { live: undefined, disowned: isSessionGoneCode(sdkErrorCode(error)) };
 		}
+	}
+
+	async exitReceipt(input: SessionExitReceiptFilter): Promise<SessionExitReceipt | undefined> {
+		this.#assertOwned(input);
+		if (!this.#exitReceiptsSupported()) return undefined;
+		const { repo: _repo, ...filter } = input;
+		const command = [
+			"sdk",
+			"session",
+			"raw",
+			"global",
+			"--op",
+			"session.exit_receipt",
+			"--json-input",
+			JSON.stringify(filter),
+		];
+		let result: CliResult;
+		try {
+			result = await this.#cli(command, { timeoutMs: 10_000 });
+		} catch (error) {
+			if (isUnsupportedOperationFailure(error)) {
+				this.#markExitReceiptsUnsupported();
+				return undefined;
+			}
+			throw error;
+		}
+		if (isUnsupportedOperationResult(result)) {
+			this.#markExitReceiptsUnsupported();
+			return undefined;
+		}
+		const parsed = parseEnvelope<{ receipt?: unknown }>(result, "session.exit_receipt");
+		return parseSessionExitReceipt(parsed?.receipt, input.sessionId);
+	}
+
+	async acknowledgeExitReceipt(input: { sessionId: string; repo: string; receiptId: string }): Promise<void> {
+		this.#assertOwned(input);
+		if (!this.#exitReceiptsSupported()) return;
+		const command = [
+			"sdk",
+			"session",
+			"raw",
+			"global",
+			"--op",
+			"session.acknowledge_exit_receipt",
+			"--json-input",
+			JSON.stringify({ sessionId: input.sessionId, receiptId: input.receiptId }),
+		];
+		let result: CliResult;
+		try {
+			result = await this.#cli(command, { timeoutMs: 10_000 });
+		} catch (error) {
+			if (isUnsupportedOperationFailure(error)) {
+				this.#markExitReceiptsUnsupported();
+				return;
+			}
+			throw error;
+		}
+		if (isUnsupportedOperationResult(result)) {
+			this.#markExitReceiptsUnsupported();
+			return;
+		}
+		const parsed = parseEnvelope<{ acknowledged?: unknown }>(result, "session.acknowledge_exit_receipt");
+		if (parsed?.acknowledged !== true)
+			throw new SessionContractError("session exit receipt acknowledgement was not confirmed");
+	}
+
+	#exitReceiptsSupported(): boolean {
+		if (!gjcMaySupportSessionExitReceipts(this.#gjcVersion?.())) return false;
+		return this.#exitReceiptsUnsupportedGeneration !== this.#brokerGeneration();
+	}
+
+	#markExitReceiptsUnsupported(): void {
+		this.#exitReceiptsUnsupportedGeneration = this.#brokerGeneration();
 	}
 
 	/** Raw probe for recovery paths that must preserve broker-unavailable errors. */
@@ -2572,15 +2868,17 @@ export class BrokerSessionPort implements SessionPort {
 		sessionId: string;
 		repo: string;
 		notBeforeMs: number;
+		notAfterMs?: number;
 		relay?: TailHandle;
 		preferSpoken?: boolean;
+		strictLowerBound?: boolean;
 	}): Promise<LastAssistantResult | undefined> {
 		this.#assertOwned(input);
 		return await this.#overRelay(input, "transcript.list", async (sdk) => await this.#assistantSince(input, sdk));
 	}
 
 	async #assistantSince(
-		input: { notBeforeMs: number; preferSpoken?: boolean },
+		input: { notBeforeMs: number; notAfterMs?: number; preferSpoken?: boolean; strictLowerBound?: boolean },
 		sdk: SdkTransport,
 	): Promise<LastAssistantResult | undefined> {
 		let cursor: string | undefined;
@@ -2611,7 +2909,9 @@ export class BrokerSessionPort implements SessionPort {
 			for (const row of page.items) {
 				if (row.role !== "assistant") continue;
 				const at = typeof row.ts === "string" ? Date.parse(row.ts) : Number.NaN;
-				if (!Number.isFinite(at) || at + 2_000 < input.notBeforeMs) continue;
+				if (!Number.isFinite(at) || (input.strictLowerBound ? at < input.notBeforeMs : at + 2_000 < input.notBeforeMs))
+					continue;
+				if (input.notAfterMs !== undefined && at > input.notAfterMs) continue;
 				latest = row;
 				const text = rowText(row);
 				if (text.trim() && !isSilentReply(text)) latestSpoken = row;
