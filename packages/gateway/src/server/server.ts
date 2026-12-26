@@ -317,6 +317,8 @@ interface Connection {
 	 */
 	platformMedia?: { readonly platform: string; readonly directories: readonly string[] };
 	write(frame: Frame): void;
+	/** Optional pre-encoded write fast path for multi-connection broadcasts (already redacted + NDJSON encoded). */
+	writePreEncoded?(bytes: Uint8Array): void;
 	close(): void;
 	settle(): Promise<void>;
 }
@@ -946,6 +948,7 @@ export async function startUnixServer(options: GatewayServerOptions): Promise<Ga
 					decoder: new FrameDecoder(),
 					negotiated: false,
 					write: (frame) => writer.write(runtime.secretGuard.guardFrame(frame)),
+					writePreEncoded: (bytes) => writer.writeEncoded(bytes),
 					close: () => writer.close(),
 					settle: () => writer.settled(),
 				};
@@ -2964,10 +2967,25 @@ async function handleRequest(
 				: undefined;
 			const query = typeof params.query === "string" ? params.query.toLowerCase().split(/\s+/).filter(Boolean) : [];
 			const limit = Math.min(10, Math.max(0, typeof params.limit === "number" ? Math.floor(params.limit) : 10));
-			const rows = options.database.inbox
-				.recallRows()
-				.filter((r) => r.origin_key !== requesting)
-				.map((r) => ({ ...r, score: query.length ? query.filter((t) => r.text.toLowerCase().includes(t)).length : 0 }));
+			if (limit === 0) {
+				connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result: { snippets: [] } });
+				return;
+			}
+			// Bound recall scan so 100k sessions * 20 snippets (2M rows) cannot OOM on a single recall query.
+			const scanLimit = query.length === 0 ? limit : 5_000;
+			const rawRows = options.database.inbox.recallRows({
+				...(requesting === undefined ? {} : { excludeOriginKey: requesting }),
+				limit: scanLimit,
+			});
+			const rows =
+				query.length === 0
+					? rawRows.map((r) => ({ ...r, score: 0 }))
+					: rawRows.map((r) => {
+							const lower = r.text.toLowerCase();
+							let score = 0;
+							for (const term of query) if (lower.includes(term)) score++;
+							return { ...r, score };
+						});
 			rows.sort((a, b) => b.score - a.score || b.at.localeCompare(a.at));
 			const snippets = rows
 				.slice(0, limit)
@@ -6009,8 +6027,7 @@ async function createInboundTurnLifecycle(
 			...(activity ? { activity } : {}),
 			...(final ? { final: true } : {}),
 		};
-		for (const recipient of runtime.connections)
-			if (recipient.negotiated) recipient.write({ v: PROFILE_VERSION, type: "event", event: "chat.progress", payload });
+		broadcastFrame(runtime, { v: PROFILE_VERSION, type: "event", event: "chat.progress", payload });
 	};
 	// Counters come only from the live tail (onFrame): tool_activity frames and
 	// finalized assistant text. gjc 0.16.0's stream carries no token counters,
@@ -6684,8 +6701,34 @@ function broadcastDelivery(runtime: Runtime, payload: ChatMessagePayload): void 
 		return;
 	}
 	runtime.delivery.markInflight(payload.deliveryId as string);
-	for (const recipient of runtime.connections)
-		if (recipient.negotiated) recipient.write({ v: PROFILE_VERSION, type: "event", event: "chat.message", payload });
+	broadcastFrame(runtime, { v: PROFILE_VERSION, type: "event", event: "chat.message", payload });
+}
+
+/** Redacts and encodes once per broadcast instead of repeating SecretGuard + JSON.stringify per connection. */
+function broadcastFrame(runtime: Runtime, frame: Frame): void {
+	let negotiatedCount = 0;
+	let single: Connection | undefined;
+	for (const recipient of runtime.connections) {
+		if (!recipient.negotiated) continue;
+		negotiatedCount++;
+		if (negotiatedCount === 1) single = recipient;
+	}
+	if (negotiatedCount === 0) return;
+	if (negotiatedCount === 1 && single) {
+		single.write(frame);
+		return;
+	}
+	const guarded = runtime.secretGuard.guardFrame(frame);
+	let encoded: Uint8Array | undefined;
+	for (const recipient of runtime.connections) {
+		if (!recipient.negotiated) continue;
+		if (recipient.writePreEncoded) {
+			encoded ??= Buffer.from(encodeFrame(guarded), "utf8");
+			recipient.writePreEncoded(encoded);
+		} else {
+			recipient.write(guarded);
+		}
+	}
 }
 
 /**
@@ -6786,8 +6829,7 @@ function acknowledgeSteer(runtime: Runtime, steered: InboundMessageRow, turnId: 
 
 /** Fans a committed monitor-event stage transition out to every negotiated adapter. */
 function broadcastMonitorEvent(runtime: Runtime, payload: MonitorEventRecord): void {
-	for (const recipient of runtime.connections)
-		if (recipient.negotiated) recipient.write({ v: PROFILE_VERSION, type: "event", event: "monitor.event", payload });
+	broadcastFrame(runtime, { v: PROFILE_VERSION, type: "event", event: "monitor.event", payload });
 }
 
 /** Owner DM per `origin_silent` incident and when it clears (#688); each DM is queued with its incident transition. */

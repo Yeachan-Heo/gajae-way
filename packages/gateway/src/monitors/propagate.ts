@@ -462,7 +462,10 @@ export class MonitorPropagator {
 	readonly #now: () => number;
 	readonly #acquireLease: (eventId: string, owner: string, leaseId: string, ttlMs: number, now: number) => boolean;
 	readonly #fencedUpdate: (tx: WriteTx, eventId: string, leaseId: string, batchId: string, now: number) => boolean;
-	#batches = new Map<string, { eventIds: string[]; timer: ReturnType<typeof setTimeout> }>();
+	#batches = new Map<
+		string,
+		{ eventIds: string[]; seenPayloads?: Set<string>; timer: ReturnType<typeof setTimeout> }
+	>();
 	/** Event ids this process is dispatching right now, so reconcile never double-runs them. */
 	#inFlight = new Set<string>();
 	/** Re-entrancy guard: only one reconcile sweep may run at a time in this process. */
@@ -861,16 +864,25 @@ export class MonitorPropagator {
 		if (previous) {
 			if (monitor.burstPolicy === "drop") previous.eventIds.splice(0, previous.eventIds.length, eventId);
 			else if (monitor.burstPolicy === "dedupe") {
-				const seen = previous.eventIds.some(
-					(id) => this.#database.monitors.eventGet(id)?.payload_json === JSON.stringify(payload ?? null),
-				);
-				if (!seen) previous.eventIds.push(eventId);
-				else this.#database.transaction((tx) => this.#database.monitors.eventUpdate(tx, eventId, "batched", "deduped"));
+				const serialized = JSON.stringify(payload ?? null);
+				if (!previous.seenPayloads) {
+					previous.seenPayloads = new Set<string>();
+					for (const id of previous.eventIds) {
+						const raw = this.#database.monitors.eventGet(id)?.payload_json;
+						if (raw !== undefined) previous.seenPayloads.add(raw);
+					}
+				}
+				if (!previous.seenPayloads.has(serialized)) {
+					previous.seenPayloads.add(serialized);
+					previous.eventIds.push(eventId);
+				} else
+					this.#database.transaction((tx) => this.#database.monitors.eventUpdate(tx, eventId, "batched", "deduped"));
 			} else previous.eventIds.push(eventId);
 			return eventId;
 		}
 		const batch = {
 			eventIds: [eventId],
+			...(monitor.burstPolicy === "dedupe" ? { seenPayloads: new Set([JSON.stringify(payload ?? null)]) } : {}),
 			timer: setTimeout(() => {
 				this.#batches.delete(key);
 				void this.#dispatchBurst(batch.eventIds).catch((error: unknown) =>
@@ -4420,10 +4432,10 @@ export class MonitorPropagator {
 	#startLeaseHeartbeat(eventIds: string[], leaseId: string, ttlMs: number): () => void {
 		const timer = setInterval(
 			() => {
-				for (const eventId of eventIds)
-					this.#database.transaction((tx) =>
-						this.#database.monitors.eventRenewLease(tx, eventId, leaseId, ttlMs, this.#now()),
-					);
+				const now = this.#now();
+				this.#database.transaction((tx) => {
+					for (const eventId of eventIds) this.#database.monitors.eventRenewLease(tx, eventId, leaseId, ttlMs, now);
+				});
 			},
 			Math.max(1000, Math.floor(ttlMs / 3)),
 		);

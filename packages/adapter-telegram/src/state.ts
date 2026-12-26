@@ -22,12 +22,17 @@ export interface TelegramUpdateRejection {
 	readonly code: "invalid_params" | "unauthorized";
 }
 
+const MAX_TELEGRAM_ROUTES = 100_000;
+const MAX_TELEGRAM_TOPICS = 50_000;
+
 /** Durable data Telegram cannot resolve again through its Bot API after restart. */
 export class TelegramAdapterState {
 	#updateId: number | undefined;
 	#lastRejection: TelegramUpdateRejection | undefined;
 	#topics = new Map<string, { parentId: string; messageThreadId: number }>();
 	#routes = new Map<string, TelegramReplyRoute>();
+	#saveQueue: Promise<void> = Promise.resolve();
+	#savePending = false;
 
 	private constructor(readonly path: string) {}
 
@@ -120,13 +125,39 @@ export class TelegramAdapterState {
 			chatId: origin.parentId ?? origin.conversationId,
 			...(messageThreadId === undefined ? {} : { messageThreadId }),
 		};
-		this.#routes.set(originKey(origin), route);
+		const key = originKey(origin);
+		const existingRoute = this.#routes.get(key);
+		let changed =
+			!existingRoute ||
+			existingRoute.chatId !== route.chatId ||
+			existingRoute.messageThreadId !== route.messageThreadId;
+		this.#routes.delete(key);
+		this.#routes.set(key, route);
+		while (this.#routes.size > MAX_TELEGRAM_ROUTES) {
+			const oldest = this.#routes.keys().next().value;
+			if (oldest === undefined) break;
+			this.#routes.delete(oldest);
+		}
 		if (origin.kind === "topic") {
 			if (messageThreadId === undefined || !origin.parentId)
 				throw new Error(`Telegram topic ${origin.conversationId} lacks reply routing data`);
+			const existingTopic = this.#topics.get(origin.conversationId);
+			if (
+				!existingTopic ||
+				existingTopic.parentId !== origin.parentId ||
+				existingTopic.messageThreadId !== messageThreadId
+			) {
+				changed = true;
+			}
+			this.#topics.delete(origin.conversationId);
 			this.#topics.set(origin.conversationId, { parentId: origin.parentId, messageThreadId });
+			while (this.#topics.size > MAX_TELEGRAM_TOPICS) {
+				const oldest = this.#topics.keys().next().value;
+				if (oldest === undefined) break;
+				this.#topics.delete(oldest);
+			}
 		}
-		await this.save();
+		if (changed) await this.save();
 	}
 
 	routeFor(origin: OriginRef): TelegramReplyRoute | undefined {
@@ -138,15 +169,24 @@ export class TelegramAdapterState {
 	}
 
 	async save(): Promise<void> {
-		await mkdir(dirname(this.path), { recursive: true });
-		const payload: PersistedState = {
-			...(this.#updateId === undefined ? {} : { updateId: this.#updateId }),
-			...(this.#lastRejection === undefined ? {} : { lastRejection: this.#lastRejection }),
-			topics: Object.fromEntries(this.#topics),
-			routes: Object.fromEntries(this.#routes),
-		};
-		const temporary = `${this.path}.${process.pid}.${crypto.randomUUID()}.tmp`;
-		await writeFile(temporary, `${JSON.stringify(payload)}\n`, { mode: 0o600 });
-		await rename(temporary, this.path);
+		if (this.#savePending) {
+			await this.#saveQueue;
+		}
+		this.#savePending = true;
+		const run = this.#saveQueue.then(async () => {
+			this.#savePending = false;
+			await mkdir(dirname(this.path), { recursive: true });
+			const payload: PersistedState = {
+				...(this.#updateId === undefined ? {} : { updateId: this.#updateId }),
+				...(this.#lastRejection === undefined ? {} : { lastRejection: this.#lastRejection }),
+				topics: Object.fromEntries(this.#topics),
+				routes: Object.fromEntries(this.#routes),
+			};
+			const temporary = `${this.path}.${process.pid}.${crypto.randomUUID()}.tmp`;
+			await writeFile(temporary, `${JSON.stringify(payload)}\n`, { mode: 0o600 });
+			await rename(temporary, this.path);
+		});
+		this.#saveQueue = run.catch(() => {});
+		await run;
 	}
 }
