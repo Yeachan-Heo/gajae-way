@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { basename, dirname, join } from "node:path";
 import { acquireLease, exitOnLeaseHeld, type Lease, LeaseHeldError } from "@gajae-gateway/home";
@@ -2050,6 +2051,14 @@ function isRenderedImageControlCommandBody(text: string): boolean {
 	return caption !== text && isImageControlCommandBody(caption);
 }
 
+/** Internal signal that the active recovery pass must yield before a client-epoch rewind. */
+class RecoveryPassUnwind extends Error {
+	constructor() {
+		super("recovery pass yielded for client reconciliation");
+		this.name = "RecoveryPassUnwind";
+	}
+}
+
 export class ReconnectingGateway {
 	#client: GajaewayClient | undefined;
 	#reconnecting = false;
@@ -2101,6 +2110,10 @@ export class ReconnectingGateway {
 	#cursorSaves: Promise<void> = Promise.resolve();
 	#cursorSaveFault = false;
 	#recovering = false;
+	#activeRecoveryPass: object | undefined;
+	#recoveryDone: Promise<void> | undefined;
+	#recoveryDoneRelease: (() => void) | undefined;
+	readonly #recoveryContext = new AsyncLocalStorage<object>();
 	#retryTimer: ReturnType<typeof setTimeout> | undefined;
 	#retryAttempt = 0;
 	readonly #unreadableRecoveryTargets = new Map<string, number>();
@@ -3110,6 +3123,10 @@ export class ReconnectingGateway {
 		const generation = this.#imageGeneration;
 		const promise: Promise<ImageOutcome> = work()
 			.catch((error: unknown) => {
+				if (error instanceof RecoveryPassUnwind) {
+					if (this.#imageOwners.get(id) === owner) this.#imageOwners.delete(id);
+					throw error;
+				}
 				console.error(
 					`Discord image owner failed message=${id}: ${summarizeRecoveryFailure(error)}; retrying with backoff.`,
 				);
@@ -3642,219 +3659,262 @@ export class ReconnectingGateway {
 			return;
 		}
 		this.#recovering = true;
-		// A pass counts as complete only when every non-quarantined target finished cleanly.
-		// Permission-dead targets are still probed on reconnect, but stop driving a 60s error loop.
-		let completed = false;
-		// Reclamation needs a pass that read every target; retry scheduling only needs
-		// the history read to finish, so a persistently undiscoverable parent cannot
-		// drive a full pass every 60s forever.
-		let reclaimSafe = true;
-		const blocked = new Set<string>();
-		try {
-			let pendingImages: readonly PendingImage[] | undefined;
+		const recoveryPass = {};
+		this.#activeRecoveryPass = recoveryPass;
+		this.#recoveryDone = new Promise<void>((resolve) => {
+			this.#recoveryDoneRelease = resolve;
+		});
+		await this.#recoveryContext.run(recoveryPass, async () => {
+			// A pass counts as complete only when every non-quarantined target finished cleanly.
+			// Permission-dead targets are still probed on reconnect, but stop driving a 60s error loop.
+			let completed = false;
+			let interrupted = false;
+			// Reclamation needs a pass that read every target; retry scheduling only needs
+			// the history read to finish, so a persistently undiscoverable parent cannot
+			// drive a full pass every 60s forever.
+			let reclaimSafe = true;
+			const blocked = new Set<string>();
 			try {
-				pendingImages = await this.#imageOutbox.load();
-			} catch {
-				console.error(
-					"Discord image outbox unavailable; image recovery is paused. History probing continues, but dispatch waits for readable ordering evidence so recovered text cannot overtake a restored image.",
-				);
-			}
-			// Load the cursor state before replay so an above-horizon intent can wait
-			// for the sorted history pass instead of overtaking older missed text. A
-			// failed load leaves it undefined and still replays every durable intent.
-			await this.ensureCursors();
-			if (!(await this.reconcileGatewayRestore(true))) return;
-			// Restore reconciliation may replace completed DMs with durable replay
-			// intents, including DMs exceeding the bounded known-DM cursor set.
-			if (pendingImages) pendingImages = await this.#imageOutbox.load();
-			// The durable image consumer is independent of history recovery: an exact
-			// persisted request needs neither the cursor nor a history read, and a live
-			// image was admitted ahead of history in the first place.
-			await this.replayDurableImages(pendingImages);
-			if (!this.#cursors) {
-				console.error(
-					`Discord recovery refused: cursor store ${this.recoveryCursorPath} is unusable (${this.#cursorFault ?? "unknown error"}); durable image intents were replayed, retrying history with backoff.`,
-				);
-				return;
-			}
-			const now = Date.now();
-			const pruned = pruneKnownDms(this.#cursors, now);
-			if (pruned !== this.#cursors) this.persist(pruned);
-			// Outbox rows repair a cursor store that was broken when the image landed.
-			// Only rows that still need delivery qualify: a completed or terminal row
-			// is historical evidence, and stamping it with `now` would promote an old,
-			// never-configured DM into the bounded retention set and evict a genuinely
-			// recent DM that still needs history recovery. Record each remaining row's
-			// own observation time, oldest first, so retention order matches recency.
-			const observed = new Map<string, number>();
-			for (const entry of pendingImages ?? []) {
-				// A restore already queued this DM as an exact replay target; remembering it
-				// here would assign it the newest retention slot and evict a live DM.
-				if (entry.restored || !entry.dm || entry.completed || entry.terminal || this.#cursors.knownDms[entry.channelId])
-					continue;
-				const at = entry.createdAt ?? entry.failureAt ?? snowflakeTimestamp(entry.messageId);
-				if (at <= 0 || now - at >= RECOVERY_KNOWN_DM_TTL_MS) continue;
-				observed.set(entry.channelId, Math.max(observed.get(entry.channelId) ?? 0, at));
-			}
-			let withDms: RecoveryCursorState = this.#cursors;
-			for (const [channelId, at] of [...observed].sort((a, b) => a[1] - b[1]))
-				withDms = rememberKnownDm(withDms, channelId, at);
-			withDms = pruneKnownDms(withDms, now);
-			if (withDms !== this.#cursors) {
-				this.#cursors = withDms;
-				this.persist(withDms);
-			}
-			const configuredIds = Object.keys(this.config.channels ?? {});
-			const queue = [
-				...configuredIds,
-				...Object.keys(this.#cursors.knownDms),
-				...(this.#cursors.restoredContextDms ?? []),
-				...(pendingImages ?? []).filter((entry) => !entry.completed).map((entry) => entry.channelId),
-			];
-			const seen = new Set<string>();
-			this.#recoverableIds = new Set(queue);
-			let incomplete = pendingImages === undefined;
-			for (let index = 0; index < queue.length; index++) {
-				const conversationId = queue[index] as string;
-				if (seen.has(conversationId)) continue;
-				seen.add(conversationId);
+				let pendingImages: readonly PendingImage[] | undefined;
 				try {
-					const result = await this.recoverChannel(conversationId, botUser, configuredIds.includes(conversationId));
-					if (result.incomplete) {
+					pendingImages = await this.#imageOutbox.load();
+				} catch {
+					console.error(
+						"Discord image outbox unavailable; image recovery is paused. History probing continues, but dispatch waits for readable ordering evidence so recovered text cannot overtake a restored image.",
+					);
+				}
+				// Load the cursor state before replay so an above-horizon intent can wait
+				// for the sorted history pass instead of overtaking older missed text. A
+				// failed load leaves it undefined and still replays every durable intent.
+				await this.ensureCursors();
+				if (!(await this.reconcileGatewayRestore(true))) return;
+				// Restore reconciliation may replace completed DMs with durable replay
+				// intents, including DMs exceeding the bounded known-DM cursor set.
+				if (pendingImages) pendingImages = await this.#imageOutbox.load();
+				// The durable image consumer is independent of history recovery: an exact
+				// persisted request needs neither the cursor nor a history read, and a live
+				// image was admitted ahead of history in the first place.
+				await this.replayDurableImages(pendingImages);
+				if (!this.#cursors) {
+					console.error(
+						`Discord recovery refused: cursor store ${this.recoveryCursorPath} is unusable (${this.#cursorFault ?? "unknown error"}); durable image intents were replayed, retrying history with backoff.`,
+					);
+					return;
+				}
+				const now = Date.now();
+				const pruned = pruneKnownDms(this.#cursors, now);
+				if (pruned !== this.#cursors) this.persist(pruned);
+				// Outbox rows repair a cursor store that was broken when the image landed.
+				// Only rows that still need delivery qualify: a completed or terminal row
+				// is historical evidence, and stamping it with `now` would promote an old,
+				// never-configured DM into the bounded retention set and evict a genuinely
+				// recent DM that still needs history recovery. Record each remaining row's
+				// own observation time, oldest first, so retention order matches recency.
+				const observed = new Map<string, number>();
+				for (const entry of pendingImages ?? []) {
+					// A restore already queued this DM as an exact replay target; remembering it
+					// here would assign it the newest retention slot and evict a live DM.
+					if (
+						entry.restored ||
+						!entry.dm ||
+						entry.completed ||
+						entry.terminal ||
+						this.#cursors.knownDms[entry.channelId]
+					)
+						continue;
+					const at = entry.createdAt ?? entry.failureAt ?? snowflakeTimestamp(entry.messageId);
+					if (at <= 0 || now - at >= RECOVERY_KNOWN_DM_TTL_MS) continue;
+					observed.set(entry.channelId, Math.max(observed.get(entry.channelId) ?? 0, at));
+				}
+				let withDms: RecoveryCursorState = this.#cursors;
+				for (const [channelId, at] of [...observed].sort((a, b) => a[1] - b[1]))
+					withDms = rememberKnownDm(withDms, channelId, at);
+				withDms = pruneKnownDms(withDms, now);
+				if (withDms !== this.#cursors) {
+					this.#cursors = withDms;
+					this.persist(withDms);
+				}
+				const configuredIds = Object.keys(this.config.channels ?? {});
+				const queue = [
+					...configuredIds,
+					...Object.keys(this.#cursors.knownDms),
+					...(this.#cursors.restoredContextDms ?? []),
+					...(pendingImages ?? []).filter((entry) => !entry.completed).map((entry) => entry.channelId),
+				];
+				const seen = new Set<string>();
+				this.#recoverableIds = new Set(queue);
+				let incomplete = pendingImages === undefined;
+				for (let index = 0; index < queue.length; index++) {
+					const conversationId = queue[index] as string;
+					if (seen.has(conversationId)) continue;
+					seen.add(conversationId);
+					try {
+						const result = await this.recoverChannel(conversationId, botUser, configuredIds.includes(conversationId));
+						if (result.incomplete) {
+							incomplete = true;
+							blocked.add(conversationId);
+						}
+						if (result.discoveryComplete) this.#partialDiscovery.delete(conversationId);
+						else {
+							reclaimSafe = false;
+							if (this.notePartialDiscovery(conversationId)) incomplete = true;
+						}
+						if (this.#unreadableRecoveryTargets.has(conversationId)) blocked.add(conversationId);
+						// Discovery can lag the restore by multiple passes or a restart. Seed only
+						// missing cursors, before pending images and history choose their horizon.
+						if (result.threadIds.length && this.#cursors.restoredThreadParents?.includes(conversationId)) {
+							const recoveredThrough = { ...this.#cursors.recoveredThrough };
+							const floor = snowflakeFromTimestamp(now - IMAGE_REPLAY_RETENTION_MS);
+							let changed = false;
+							for (const id of result.threadIds) {
+								if (recoveredThrough[id] || this.#cursors.quarantined[id]) continue;
+								recoveredThrough[id] = floor;
+								changed = true;
+							}
+							if (changed) this.persist({ ...this.#cursors, recoveredThrough });
+						}
+						for (const threadId of result.threadIds) {
+							if (seen.has(threadId)) continue;
+							this.#recoverableIds.add(threadId);
+							queue.push(threadId);
+						}
+					} catch (error) {
+						if (error instanceof RecoveryPassUnwind) throw error;
+						console.error(
+							`Discord recovery aborted for conversation ${conversationId}: ${error instanceof Error ? error.message : String(error)}`,
+						);
 						incomplete = true;
 						blocked.add(conversationId);
 					}
-					if (result.discoveryComplete) this.#partialDiscovery.delete(conversationId);
-					else {
-						reclaimSafe = false;
-						if (this.notePartialDiscovery(conversationId)) incomplete = true;
-					}
-					if (this.#unreadableRecoveryTargets.has(conversationId)) blocked.add(conversationId);
-					// Discovery can lag the restore by multiple passes or a restart. Seed only
-					// missing cursors, before pending images and history choose their horizon.
-					if (result.threadIds.length && this.#cursors.restoredThreadParents?.includes(conversationId)) {
-						const recoveredThrough = { ...this.#cursors.recoveredThrough };
-						const floor = snowflakeFromTimestamp(now - IMAGE_REPLAY_RETENTION_MS);
-						let changed = false;
-						for (const id of result.threadIds) {
-							if (recoveredThrough[id] || this.#cursors.quarantined[id]) continue;
-							recoveredThrough[id] = floor;
-							changed = true;
-						}
-						if (changed) this.persist({ ...this.#cursors, recoveredThrough });
-					}
-					for (const threadId of result.threadIds) {
-						if (seen.has(threadId)) continue;
-						this.#recoverableIds.add(threadId);
-						queue.push(threadId);
-					}
-				} catch (error) {
-					console.error(
-						`Discord recovery aborted for conversation ${conversationId}: ${error instanceof Error ? error.message : String(error)}`,
-					);
-					incomplete = true;
-					blocked.add(conversationId);
 				}
-			}
-			const remaining = new Map<string, PendingImage[]>();
-			for (const entry of pendingImages ?? []) {
-				if (entry.completed) continue;
-				const rows = remaining.get(entry.channelId);
-				if (rows) rows.push(entry);
-				else remaining.set(entry.channelId, [entry]);
-			}
-			for (const rows of remaining.values()) {
-				rows.sort((a, b) => compareSnowflakeIds(a.messageId, b.messageId));
-				// This direct retry after the history walk is another independent replay;
-				// it must honor the same predecessor hold so a newer send cannot overtake
-				// an older unavailable intent that the walk just failed to resolve.
-				let held = false;
-				for (const entry of rows) {
+				const remaining = new Map<string, PendingImage[]>();
+				for (const entry of pendingImages ?? []) {
 					if (entry.completed) continue;
-					if (entry.terminal && entry.request) {
-						this.cleanupImageState(entry.messageId);
-						await this.#imageOutbox.put({
-							messageId: entry.messageId,
-							channelId: entry.channelId,
-							completed: true,
-							completedAt: Date.now(),
-							...(entry.dm ? { dm: true } : {}),
-						});
-						continue;
-					}
-					if (entry.terminal) {
-						if (!entry.audited) await this.recordTerminalImage(entry, "image intent was previously rejected");
-						continue;
-					}
-					if (held) {
-						incomplete = true;
-						continue;
-					}
-					// A request above the horizon waits for a later history pass when its
-					// channel was truncated or held; sending here would overtake older text.
-					if (entry.request && blocked.has(entry.channelId)) {
-						const watermark =
-							this.#cursors.recoveredThrough[entry.channelId] ?? this.#cursors.quarantined[entry.channelId]?.watermark;
-						if (watermark !== undefined && snowflakeIsAfter(entry.messageId, watermark)) {
-							// Defer behind history, but keep the same 24h clock: a channel that
-							// never converges must dead-letter instead of re-walking forever.
-							const failed = await this.noteImageFailure(entry);
-							if (isImageIntentExpired(failed))
-								await this.terminateImage(failed, "image intent unresolved for 24 hours");
-							else incomplete = true;
+					const rows = remaining.get(entry.channelId);
+					if (rows) rows.push(entry);
+					else remaining.set(entry.channelId, [entry]);
+				}
+				for (const rows of remaining.values()) {
+					rows.sort((a, b) => compareSnowflakeIds(a.messageId, b.messageId));
+					// This direct retry after the history walk is another independent replay;
+					// it must honor the same predecessor hold so a newer send cannot overtake
+					// an older unavailable intent that the walk just failed to resolve.
+					let held = false;
+					for (const entry of rows) {
+						if (entry.completed) continue;
+						if (entry.terminal && entry.request) {
+							this.cleanupImageState(entry.messageId);
+							await this.#imageOutbox.put({
+								messageId: entry.messageId,
+								channelId: entry.channelId,
+								completed: true,
+								completedAt: Date.now(),
+								...(entry.dm ? { dm: true } : {}),
+							});
 							continue;
 						}
+						if (entry.terminal) {
+							if (!entry.audited) await this.recordTerminalImage(entry, "image intent was previously rejected");
+							continue;
+						}
+						if (held) {
+							incomplete = true;
+							continue;
+						}
+						// A request above the horizon waits for a later history pass when its
+						// channel was truncated or held; sending here would overtake older text.
+						if (entry.request && blocked.has(entry.channelId)) {
+							const watermark =
+								this.#cursors.recoveredThrough[entry.channelId] ??
+								this.#cursors.quarantined[entry.channelId]?.watermark;
+							if (watermark !== undefined && snowflakeIsAfter(entry.messageId, watermark)) {
+								// Defer behind history, but keep the same 24h clock: a channel that
+								// never converges must dead-letter instead of re-walking forever.
+								const failed = await this.noteImageFailure(entry);
+								if (isImageIntentExpired(failed))
+									await this.terminateImage(failed, "image intent unresolved for 24 hours");
+								else incomplete = true;
+								continue;
+							}
+						}
+						// Attempt directly even when the conversation's history is unreadable:
+						// a permanent message/channel error must reach its terminal diagnosis, and a
+						// persisted request re-reads only its own source each attempt so a deleted or
+						// replaced attachment is detected without a full history walk.
+						if ((await this.retryPendingImage(entry)) !== "unavailable") continue;
+						incomplete = true;
+						const latest = await this.#imageOutbox.get(entry.messageId).catch(() => undefined);
+						if (latest?.deferred === true) continue;
+						if (latest?.completed || (latest?.terminal && latest.audited)) continue;
+						held = true;
 					}
-					// Attempt directly even when the conversation's history is unreadable:
-					// a permanent message/channel error must reach its terminal diagnosis, and a
-					// persisted request re-reads only its own source each attempt so a deleted or
-					// replaced attachment is detected without a full history walk.
-					if ((await this.retryPendingImage(entry)) !== "unavailable") continue;
-					incomplete = true;
-					const latest = await this.#imageOutbox.get(entry.messageId).catch(() => undefined);
-					if (latest?.deferred === true) continue;
-					if (latest?.completed || (latest?.terminal && latest.audited)) continue;
-					held = true;
+				}
+				const remainingContextDms = this.#cursors.restoredContextDms?.filter((id) => blocked.has(id));
+				const { restoredContextDms: _settledContextDms, ...cursorBase } = this.#cursors;
+				const nextCursors = remainingContextDms?.length
+					? { ...cursorBase, restoredContextDms: remainingContextDms }
+					: cursorBase;
+				this.persist(retainRecoveryCursors(nextCursors, this.#recoverableIds));
+				completed = !incomplete;
+			} catch (error) {
+				if (error instanceof RecoveryPassUnwind) {
+					interrupted = true;
+				} else {
+					console.error(
+						`Discord recovery pass failed: ${error instanceof Error ? error.message : String(error)}; retrying with backoff.`,
+					);
+				}
+			} finally {
+				this.#recovering = false;
+				this.#activeRecoveryPass = undefined;
+				if (this.clientReconciliationPending()) {
+					const reconciliation = (async () => {
+						// A status check started while the pass held the latch returned without
+						// reconciling the new epoch. Let it settle, then run the real check now
+						// that the pass has unwound and a rewind can no longer land mid-pass.
+						if (this.#restoreCheck) await this.#restoreCheck.catch(() => {});
+						if (!this.clientReconciliationPending()) return true;
+						return this.reconcileGatewayRestore();
+					})();
+					if (interrupted) {
+						void reconciliation
+							.then((reconciled) => {
+								if (reconciled && !this.#recovering) void this.recoverMissedMessages();
+							})
+							.catch(() => {});
+					} else {
+						void reconciliation.catch(() => {});
+					}
+				}
+				const releaseRecoveryDone = this.#recoveryDoneRelease;
+				this.#recoveryDone = undefined;
+				this.#recoveryDoneRelease = undefined;
+				releaseRecoveryDone?.();
+				// Image retries defer only for their own conversation: an unrelated
+				// unreadable channel must not starve a healthy repaired intent.
+				this.#blockedRecoveryChannels.clear();
+				for (const channelId of blocked) this.#blockedRecoveryChannels.add(channelId);
+				if (completed) this.cancelRecoveryRetry();
+				else this.scheduleRecoveryRetry();
+				// A resolved pass means its progress is on disk. Persists stay fire-and-forget
+				// during the pass, then the pass joins the chain before reporting completion.
+				await this.cursorsFlushed;
+				// Compact only below the watermark that is now durable. Otherwise a crash
+				// could restore an older watermark after the terminal evidence is gone,
+				// resurrecting a rejected intent on the next rewalk.
+				if (!this.#cursorSaveFault) {
+					await this.compactTerminalImages();
+					// Age, not reachability, is what licenses this reclamation, so it runs on
+					// every resolved pass even when another target kept the pass incomplete.
+					await this.reclaimAgedCompletedImages();
+					// Only a pass that read every target can decide a channel is unreachable:
+					// a failed thread discovery would otherwise hide live targets for good.
+					// `completed` also excludes a thrown or incomplete pass; durable reachability
+					// is the safety property and these gates are extra caution.
+					if (completed && reclaimSafe) await this.reclaimUnreachableCompletedImages();
 				}
 			}
-			const remainingContextDms = this.#cursors.restoredContextDms?.filter((id) => blocked.has(id));
-			const { restoredContextDms: _settledContextDms, ...cursorBase } = this.#cursors;
-			const nextCursors = remainingContextDms?.length
-				? { ...cursorBase, restoredContextDms: remainingContextDms }
-				: cursorBase;
-			this.persist(retainRecoveryCursors(nextCursors, this.#recoverableIds));
-			completed = !incomplete;
-		} catch (error) {
-			console.error(
-				`Discord recovery pass failed: ${error instanceof Error ? error.message : String(error)}; retrying with backoff.`,
-			);
-		} finally {
-			this.#recovering = false;
-			if (this.clientReconciliationPending()) void this.reconcileGatewayRestore().catch(() => {});
-			// Image retries defer only for their own conversation: an unrelated
-			// unreadable channel must not starve a healthy repaired intent.
-			this.#blockedRecoveryChannels.clear();
-			for (const channelId of blocked) this.#blockedRecoveryChannels.add(channelId);
-			if (completed) this.cancelRecoveryRetry();
-			else this.scheduleRecoveryRetry();
-			// A resolved pass means its progress is on disk. Persists stay fire-and-forget
-			// during the pass, then the pass joins the chain before reporting completion.
-			await this.cursorsFlushed;
-			// Compact only below the watermark that is now durable. Otherwise a crash
-			// could restore an older watermark after the terminal evidence is gone,
-			// resurrecting a rejected intent on the next rewalk.
-			if (!this.#cursorSaveFault) {
-				await this.compactTerminalImages();
-				// Age, not reachability, is what licenses this reclamation, so it runs on
-				// every resolved pass even when another target kept the pass incomplete.
-				await this.reclaimAgedCompletedImages();
-				// Only a pass that read every target can decide a channel is unreachable:
-				// a failed thread discovery would otherwise hide live targets for good.
-				// `completed` also excludes a thrown or incomplete pass; durable reachability
-				// is the safety property and these gates are extra caution.
-				if (completed && reclaimSafe) await this.reclaimUnreachableCompletedImages();
-			}
-		}
+		});
 	}
 
 	/** Resolves once every cursor write queued so far has hit the cursor store. */
@@ -4370,6 +4430,14 @@ export class ReconnectingGateway {
 	 * replay intent; treating it as resolved evidence would let newer work reach
 	 * the gateway first and invert restored/live order.
 	 */
+	private inActiveRecoveryPass(): boolean {
+		return (
+			this.#recovering &&
+			this.#activeRecoveryPass !== undefined &&
+			this.#recoveryContext.getStore() === this.#activeRecoveryPass
+		);
+	}
+
 	private async awaitRestoreReconciliation(): Promise<void> {
 		for (;;) {
 			if (this.#restorePending) {
@@ -4381,6 +4449,17 @@ export class ReconnectingGateway {
 				continue;
 			}
 			if (this.clientReconciliationPending()) {
+				if (this.#recovering) {
+					// The guarded status check returns without marking a new client epoch
+					// reconciled while a pass owns the latch. The pass must unwind first so
+					// the epoch can reconcile without rewinding mid-pass; other callers wait
+					// for that unwind instead of waiting on a reconciliation that cannot run.
+					if (this.inActiveRecoveryPass()) throw new RecoveryPassUnwind();
+					if (this.#recoveryDone) {
+						await this.#recoveryDone;
+						continue;
+					}
+				}
 				// A newly installed client must reconcile its database identity before an
 				// existing owner (or a fresh image) may dispatch through it.
 				const reconciled = this.awaitClientReconciled();
@@ -4879,7 +4958,7 @@ export class ReconnectingGateway {
 				return shared.verdict === "unavailable" ? shared : { verdict: "duplicate" };
 			} catch (error) {
 				if (this.#pendingPrepared.get(messageId) === pendingPrepared) this.#pendingPrepared.delete(messageId);
-				if (!retryFailedPreparation) throw error;
+				if (error instanceof RecoveryPassUnwind || !retryFailedPreparation) throw error;
 				return this.requestPrepared(messageId, send);
 			}
 		}

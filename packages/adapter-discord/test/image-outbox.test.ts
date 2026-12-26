@@ -449,6 +449,100 @@ describe("ImageOutbox", () => {
 		expect((await outbox.load()).filter((entry) => entry.declined === true)).toHaveLength(300);
 	});
 
+	test("declined-fence projection reserves reachable guild origin metadata", async () => {
+		const at = Date.now() - 60_000;
+		const limit = 512 * 1024;
+		const origin = {
+			platform: "discord" as const,
+			kind: "thread" as const,
+			conversationId: "thread-origin-projection",
+			parentId: "parent-origin-projection",
+			threadVisibility: "public" as const,
+		};
+		const admittedId = recentSnowflake(20_000, at);
+		const projected = (withOrigin: boolean) =>
+			Buffer.byteLength(
+				JSON.stringify({
+					messageId: admittedId,
+					channelId: "guild",
+					completed: true,
+					completedAt: Date.now(),
+					declined: true,
+					...(withOrigin ? { origin } : {}),
+				}),
+				"utf8",
+			);
+		const row: PendingImage = {
+			messageId: recentSnowflake(1, at),
+			channelId: "guild",
+			completed: true,
+			completedAt: Date.now(),
+			declined: true,
+			sourceText: "",
+		};
+		const target = limit - projected(false) - 4;
+		const padding = target - Buffer.byteLength(JSON.stringify(row), "utf8");
+		await writeFile(path, JSON.stringify([{ ...row, sourceText: "x".repeat(padding) }]));
+		const outbox = new ImageOutbox(path);
+		// The origin-less projection would fit in the remaining four bytes, but the
+		// final declined tombstone must reserve the reachable guild origin too.
+		await expect(outbox.put({ messageId: admittedId, channelId: "guild", origin })).rejects.toBeInstanceOf(
+			ImageOutboxCapacityError,
+		);
+	});
+
+	test("declined completion compacts origin instead of bypassing the byte budget", async () => {
+		const at = Date.now() - 60_000;
+		const limit = 512 * 1024;
+		const origin = {
+			platform: "discord" as const,
+			kind: "thread" as const,
+			conversationId: "thread-origin-completion",
+			parentId: "parent-origin-completion",
+			threadVisibility: "public" as const,
+		};
+		const id = recentSnowflake(20_000, at);
+		const minimal = Buffer.byteLength(
+			JSON.stringify({
+				messageId: id,
+				channelId: "guild",
+				completed: true,
+				completedAt: Date.now(),
+				declined: true,
+			}),
+			"utf8",
+		);
+		const row: PendingImage = {
+			messageId: recentSnowflake(1, at),
+			channelId: "guild",
+			completed: true,
+			completedAt: Date.now(),
+			declined: true,
+			sourceText: "",
+		};
+		const target = limit - minimal - 4;
+		const padding = target - Buffer.byteLength(JSON.stringify(row), "utf8");
+		await writeFile(path, JSON.stringify([{ ...row, sourceText: "x".repeat(padding) }]));
+		const outbox = new ImageOutbox(path);
+		await outbox.put({ messageId: id, channelId: "guild" });
+		await outbox.put({
+			messageId: id,
+			channelId: "guild",
+			completed: true,
+			completedAt: Date.now(),
+			declined: true,
+			origin,
+		});
+		const loaded = await outbox.load();
+		const completed = loaded.find((entry) => entry.messageId === id);
+		expect(completed).toMatchObject({ completed: true, declined: true });
+		expect(completed?.origin).toBeUndefined();
+		const bytes = loaded
+			.filter((entry) => entry.completed && entry.declined)
+			.reduce((total, entry) => total + Buffer.byteLength(JSON.stringify(entry), "utf8"), 0);
+		expect(bytes).toBeLessThanOrEqual(limit);
+	});
+
 	test("declined fences are scoped per channel so one channel cannot deny another", async () => {
 		const at = Date.now() - 60_000;
 		const declined = Array.from({ length: 2_000 }, (_, index) => ({

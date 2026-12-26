@@ -6012,6 +6012,97 @@ test("live image dispatch rechecks a predecessor requeued during preparation", a
 	}
 }, 25_000);
 
+test("an active recovery pass unwinds and reconciles a newly installed client epoch", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-client-epoch-pass-"));
+	const cleanupTimers = trackTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "dm-client-epoch-pass";
+	const now = Date.now();
+	const imageId = snowflakeFromTimestamp(now - 120_000);
+	const watermark = snowflakeFromTimestamp(now - 60_000);
+	const statusStarted = deferred();
+	const statusRelease = deferred();
+	const oldRequests: Array<{ verb: string; params: any }> = [];
+	const newRequests: Array<{ verb: string; params: any }> = [];
+	let newStatusCalls = 0;
+	try {
+		await saveRecoveryCursors(cursorPath, {
+			...emptyCursors(),
+			gatewayDbIdentity: "old-db",
+			recoveredThrough: { [channelId]: watermark },
+			knownDms: { [channelId]: { lastSeenAt: new Date(now).toISOString(), seq: 1 } },
+			sequence: 1,
+		});
+		await writeFile(
+			outboxPath,
+			JSON.stringify([
+				{
+					messageId: imageId,
+					channelId,
+					dm: true,
+					request: imageRequest(imageId, channelId),
+				},
+			]),
+		);
+		const adapter = gateway(
+			cursorPath,
+			async () => ({
+				isDMBased: () => true,
+				messages: {
+					fetch: async (query: unknown) => {
+						const single = singleFetchId(query);
+						if (single !== undefined) return single === imageId ? dmMessage(imageId, channelId, true) : undefined;
+						const after = historyAfter(query);
+						return after === undefined || BigInt(after) < BigInt(imageId) ? [dmMessage(imageId, channelId, true)] : [];
+					},
+				},
+			}),
+			oldRequests,
+			{},
+			async (verb) => {
+				if (verb === "gateway.status") {
+					statusStarted.release();
+					await statusRelease.promise;
+					return { database: { identity: "old-db" } };
+				}
+				return { engaged: false, turnId: null };
+			},
+		);
+		const pass = adapter.recoverMissedMessages();
+		await bounded(statusStarted.promise);
+		// A reconnect installs a new client while the pass owns the recovery latch.
+		// The guarded status check cannot reconcile it until the pass unwinds.
+		adapter.adoptClient({
+			request: async (verb: string, params: unknown) => {
+				if (verb === "gateway.status") {
+					newStatusCalls++;
+					return { database: { identity: "new-db" } };
+				}
+				newRequests.push({ verb, params });
+				if (verb !== "chat.send") return { engaged: false, turnId: null };
+				const messageId = (params as { messageId: string }).messageId;
+				return { engaged: true, turnId: `turn-${messageId}` };
+			},
+		} as never);
+		// The reconnect-triggered pass observes the active latch, arms a retry, and
+		// returns instead of taking ownership away from the pass that must unwind.
+		await bounded(adapter.recoverMissedMessages());
+		statusRelease.release();
+		await bounded(pass);
+		await eventually(() =>
+			newRequests.some((entry) => entry.verb === "chat.send" && entry.params.messageId === imageId),
+		);
+		expect(newStatusCalls).toBeGreaterThan(0);
+		expect(oldRequests.filter((entry) => entry.verb === "chat.send")).toEqual([]);
+		expect((await loadRecoveryCursors(cursorPath)).gatewayDbIdentity).toBe("new-db");
+	} finally {
+		statusRelease.release();
+		cleanupTimers();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 20_000);
+
 test("old image owner waits for a newly installed client's identity reconciliation", async () => {
 	const home = await mkdtemp(join(tmpdir(), "discord-image-client-epoch-"));
 	const cleanupTimers = trackTimers();

@@ -170,6 +170,19 @@ async function readEntries(path: string): Promise<{ entries: PendingImage[]; dro
  * channel share is reported separately so one channel's fences cannot consume
  * another channel's admission budget.
  */
+function reachableGuildOrigin(entry: PendingImage): OriginRef | undefined {
+	if (entry.origin !== undefined) return entry.origin;
+	const origin = entry.request?.origin;
+	return isRecord(origin) ? (origin as unknown as OriginRef) : undefined;
+}
+
+function compactDeclinedFence(entry: PendingImage): PendingImage {
+	// Keep the durable dedupe fence and its DM/repairability flags; drop optional
+	// presence evidence that would push the stored tombstone over its byte budget.
+	const { origin: _origin, sourceIdentity: _sourceIdentity, sourceText: _sourceText, ...compact } = entry;
+	return compact;
+}
+
 function declinedFenceUsage(
 	entries: readonly PendingImage[],
 	channelId: string,
@@ -189,13 +202,18 @@ function declinedFenceUsage(
 			bytes = Buffer.byteLength(JSON.stringify(entry), "utf8");
 		} else {
 			if (entry.terminal) continue;
+			const origin = entry.dm ? undefined : reachableGuildOrigin(entry);
 			const projected: PendingImage = {
 				messageId: entry.messageId,
 				channelId: entry.channelId,
 				completed: true,
 				completedAt: now,
 				declined: true,
-				...(entry.dm ? { ...imageReplayEvidence({ ...entry, origin: undefined }), dm: true } : {}),
+				...(entry.dm
+					? { ...imageReplayEvidence({ ...entry, origin: undefined }), dm: true }
+					: origin !== undefined
+						? { origin }
+						: {}),
 			};
 			bytes = Buffer.byteLength(JSON.stringify(projected), "utf8");
 		}
@@ -386,7 +404,7 @@ export class ImageOutbox {
 			else entries[index] = entry;
 			// Enforce the journal bounds on the write path too: a long-lived session
 			// must not grow until the next recovery load.
-			const pruned = pruneEntries(entries);
+			let pruned = pruneEntries(entries);
 			if (!entry.completed && !entry.terminal) {
 				// Parked rows keep their own bound. Re-marking an already parked row is a
 				// retry, not a new occupant, so only a row entering the pool is counted.
@@ -442,6 +460,15 @@ export class ImageOutbox {
 						declined.total.bytes > MAX_DECLINED_BYTES
 					)
 						throw new ImageOutboxCapacityError();
+				}
+			}
+			if (existing !== undefined && entry.completed === true && entry.declined === true) {
+				const usage = declinedFenceUsage(pruned, entry.channelId);
+				if (usage.channel.bytes > MAX_DECLINED_BYTES_PER_CHANNEL || usage.total.bytes > MAX_DECLINED_BYTES) {
+					// Completion can carry origin metadata resolved after admission. Keep the
+					// fence but compact optional evidence rather than bypassing the byte budget.
+					entries[index] = compactDeclinedFence(entry);
+					pruned = pruneEntries(entries);
 				}
 			}
 			await writeEntries(this.#path, pruned);
