@@ -77,7 +77,8 @@ export interface WorkCommonsConfig {
 export const DEFAULT_SESSIONS_MAX_LIVE_HOSTS = 8;
 /** A persona host idle for this long is ended by the sweep; its session resumes with history on the next turn. */
 export const DEFAULT_SESSIONS_IDLE_RETIRE_MS = 6 * 60 * 60_000;
-const SESSIONS_MAX_LIVE_HOSTS_MAX = 256;
+const SESSIONS_MAX_LIVE_HOSTS_MAX = 100_000;
+const WORK_MAX_LANES_MAX = 10_000;
 const SESSIONS_IDLE_RESET_MIN_MS = 60_000;
 const SESSIONS_IDLE_RESET_MAX_MS = 30 * 24 * 60 * 60_000;
 /**
@@ -737,9 +738,11 @@ function parseWork(value: unknown): WorkLaneConfig {
 		);
 	if (
 		input.maxLanes !== undefined &&
-		(!Number.isInteger(input.maxLanes) || (input.maxLanes as number) < 1 || (input.maxLanes as number) > 256)
+		(!Number.isInteger(input.maxLanes) ||
+			(input.maxLanes as number) < 1 ||
+			(input.maxLanes as number) > WORK_MAX_LANES_MAX)
 	)
-		throw new ConfigError("config_invalid", "work.maxLanes must be an integer between 1 and 256");
+		throw new ConfigError("config_invalid", `work.maxLanes must be an integer between 1 and ${WORK_MAX_LANES_MAX}`);
 	if (
 		input.idleRetireMs !== undefined &&
 		(!Number.isInteger(input.idleRetireMs) ||

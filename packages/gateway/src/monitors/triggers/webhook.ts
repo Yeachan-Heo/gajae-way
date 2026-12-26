@@ -53,10 +53,11 @@ export function startWebhook(options: {
 				}
 			}
 			let payload: unknown;
+			const decodedBody = WEBHOOK_DECODER.decode(body);
 			try {
-				payload = JSON.parse(new TextDecoder().decode(body));
+				payload = JSON.parse(decodedBody);
 			} catch {
-				payload = new TextDecoder().decode(body);
+				payload = decodedBody;
 			}
 			try {
 				const eventId = options.submit(monitor.monitorId, monitor.eventType, payload, key ?? undefined);
@@ -72,6 +73,9 @@ export function startWebhook(options: {
 		},
 	});
 }
+const WEBHOOK_DECODER = new TextDecoder();
+const MAX_NONCES = 100_000;
+
 function authenticated(
 	request: Request,
 	body: Uint8Array,
@@ -82,7 +86,8 @@ function authenticated(
 		return equal(request.headers.get("authorization")?.replace(/^Bearer /, "") ?? "", auth.secret);
 	const timestamp = Number(request.headers.get("x-gajaeway-timestamp"));
 	const nonce = request.headers.get("x-gajaeway-nonce") ?? "";
-	if (!Number.isFinite(timestamp) || !nonce || Math.abs(Date.now() / 1000 - timestamp) > 300 || nonces.has(nonce))
+	const now = Date.now();
+	if (!Number.isFinite(timestamp) || !nonce || Math.abs(now / 1000 - timestamp) > 300 || nonces.has(nonce))
 		return false;
 	const signature = request.headers.get("x-gajaeway-signature") ?? "";
 	const key = request.headers.get("idempotency-key");
@@ -92,8 +97,13 @@ function authenticated(
 		.update(body)
 		.digest("hex");
 	if (!equal(signature, expected)) return false;
-	nonces.set(nonce, Date.now());
-	for (const [key, at] of nonces) if (Date.now() - at > 300_000) nonces.delete(key);
+	// Map preserves insertion order, so expired nonces sit strictly at the head: O(1) amortized eviction.
+	const cutoff = now - 300_000;
+	for (const [oldKey, at] of nonces) {
+		if (at >= cutoff && nonces.size < MAX_NONCES) break;
+		nonces.delete(oldKey);
+	}
+	nonces.set(nonce, now);
 	return true;
 }
 function equal(a: string, b: string): boolean {

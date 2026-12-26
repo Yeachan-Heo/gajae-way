@@ -684,6 +684,8 @@ export function formatFailureChatNotice(error: unknown): string {
  * The consecutive budget is durable across gateway restarts so a restart cannot
  * act as an unauthorized cap reset; only a proven-good turn or `/new` restores it.
  */
+const REBIND_CACHE_LIMIT = 10_000;
+
 export class SessionRebinder {
 	readonly #store: RebindStore;
 	readonly #cap: number;
@@ -707,10 +709,21 @@ export class SessionRebinder {
 	#durable(originKey: string, used: number, lifetime: number): void {
 		this.#store.core.metaSet(`rebind_budget:${originKey}`, JSON.stringify({ used, lifetime }));
 	}
+	#evictIfNeeded(): void {
+		if (this.#hydrated.size <= REBIND_CACHE_LIMIT) return;
+		const oldest = this.#hydrated.values().next().value;
+		if (oldest !== undefined) {
+			this.#hydrated.delete(oldest);
+			this.#used.delete(oldest);
+			this.#lifetime.delete(oldest);
+			this.#corrupt.delete(oldest);
+		}
+	}
 
 	#countersFor(originKey: string): { used: number; lifetime: number } {
 		if (!this.#hydrated.has(originKey)) {
 			this.#hydrated.add(originKey);
+			this.#evictIfNeeded();
 			try {
 				// Absence (`undefined`) is the only clean "no counter yet" state: an
 				// EMPTY or malformed stored value is corruption, not absence, and must
@@ -785,9 +798,10 @@ export class SessionRebinder {
 		// Hydrate FIRST (so a restart inherits the durable lifetime), then lift the
 		// corruption hold — /new is the explicit operator rewrite of a corrupt
 		// counter, and must not re-read the value it is about to replace.
-		const { lifetime } = this.#countersFor(originKey);
+		const counters = this.#countersFor(originKey);
+		const wasCorrupt = this.#corrupt.delete(originKey);
 		this.#used.delete(originKey);
-		this.#corrupt.delete(originKey);
-		this.#durable(originKey, 0, lifetime);
+		if (counters.used === 0 && !wasCorrupt) return;
+		this.#durable(originKey, 0, counters.lifetime);
 	}
 }

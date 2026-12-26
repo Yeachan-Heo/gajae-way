@@ -4614,16 +4614,33 @@ export class ReconnectingGateway {
 		if (next !== current) this.persist(next);
 	}
 
-	/** Serialized, fire-and-forget cursor-store write; a failed persist only widens the gap. */
+	#cursorSaveDirty = false;
+	#cursorSaveInFlight = false;
+
+	/** Coalesced, serialized cursor-store write; concurrent updates flush only the latest snapshot instead of queuing one fsync per message. */
 	private persist(next: RecoveryCursorState): void {
 		this.#cursors = next;
+		this.#cursorSaveDirty = true;
+		if (this.#cursorSaveInFlight) return;
+		this.#cursorSaveInFlight = true;
 		this.#cursorSaves = this.#cursorSaves
 			.then(async () => {
-				await saveRecoveryCursors(this.recoveryCursorPath, next);
-				this.#cursorSaveFault = false;
+				try {
+					while (this.#cursorSaveDirty) {
+						this.#cursorSaveDirty = false;
+						const snapshot = this.#cursors;
+						if (snapshot) {
+							await saveRecoveryCursors(this.recoveryCursorPath, snapshot);
+							this.#cursorSaveFault = false;
+						}
+					}
+				} finally {
+					this.#cursorSaveInFlight = false;
+				}
 			})
 			.catch((error: unknown) => {
 				this.#cursorSaveFault = true;
+				this.#cursorSaveInFlight = false;
 				console.error(
 					`Discord recovery cursor persist failed: ${error instanceof Error ? error.message : String(error)}`,
 				);
