@@ -1637,7 +1637,8 @@ export class WorkGroup {
 			.prepare(
 				`DELETE FROM lane_reports WHERE rowid IN (
 					SELECT r.rowid FROM lane_reports r
-					WHERE r.updated_at < ?
+					WHERE r.state IN ('consumed','fallback','undeliverable')
+					AND r.updated_at < ?
 					AND (
 						r.state IN ('consumed','fallback')
 						OR (
@@ -1813,11 +1814,12 @@ export class WorkGroup {
 	cancelableLaneReportIds(reportIds: readonly string[]): readonly string[] {
 		const ids = [...new Set(reportIds)];
 		if (ids.length === 0) return [];
-		const placeholders = ids.map(() => "?").join(", ");
 		return (
 			this.#db
-				.prepare(`SELECT report_id FROM lane_reports WHERE report_id IN (${placeholders}) AND state = 'pending'`)
-				.all(...ids) as Array<{ report_id: string }>
+				.prepare(
+					"SELECT report_id FROM lane_reports WHERE report_id IN (SELECT value FROM json_each(?)) AND state = 'pending'",
+				)
+				.all(JSON.stringify(ids)) as Array<{ report_id: string }>
 		).map((row) => row.report_id);
 	}
 

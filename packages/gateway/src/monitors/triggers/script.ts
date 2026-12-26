@@ -40,9 +40,9 @@ export async function startScript(
 				child.kill();
 			}, 30_000);
 			try {
-				const [output, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
 				const limit = 64 * 1024;
-				if (!stopped) fire(output.slice(0, limit), !expired && code === 0 && output.length <= limit);
+				const [captured, code] = await Promise.all([readBoundedStdout(child.stdout, limit), child.exited]);
+				if (!stopped) fire(captured.text, !expired && code === 0 && !captured.truncated);
 			} finally {
 				clearTimeout(timer);
 			}
@@ -60,4 +60,40 @@ export async function startScript(
 		stopped = true;
 		clearInterval(timer);
 	};
+}
+
+/** Reads at most `limit` characters from a stream, cancelling early so runaway scripts never OOM the gateway. */
+async function readBoundedStdout(
+	stream: ReadableStream<Uint8Array> | null | undefined,
+	limit: number,
+): Promise<{ readonly text: string; readonly truncated: boolean }> {
+	if (!stream) return { text: "", truncated: false };
+	const reader = stream.getReader();
+	const decoder = new TextDecoder();
+	let text = "";
+	let truncated = false;
+	try {
+		for (;;) {
+			const { value, done } = await reader.read();
+			if (done) break;
+			if (!value || value.byteLength === 0) continue;
+			text += decoder.decode(value, { stream: true });
+			if (text.length > limit) {
+				text = text.slice(0, limit);
+				truncated = true;
+				await reader.cancel().catch(() => {});
+				break;
+			}
+		}
+		if (!truncated) {
+			text += decoder.decode();
+			if (text.length > limit) {
+				text = text.slice(0, limit);
+				truncated = true;
+			}
+		}
+	} finally {
+		reader.releaseLock();
+	}
+	return { text, truncated };
 }
