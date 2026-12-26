@@ -344,7 +344,12 @@ liveTest(
 			await activeClient.preflight();
 			await activeClient.start();
 			const key = `create-${randomUUID()}`;
-			const createInput = { cwd: repo, readinessTimeoutMs: 60_000 };
+			const createInput = {
+				cwd: repo,
+				readinessTimeoutMs: 60_000,
+				env: { GAJAEWAY_SESSION_TOKEN: "dummy-e2e-session-token" },
+				unsetEnv: [],
+			};
 			const created = await lifecycle("session.create", key, createInput);
 			sessionId = created.sessionId;
 			expect(typeof sessionId).toBe("string");
@@ -377,10 +382,9 @@ liveTest(
 			expect(
 				(
 					await lifecycle("session.resume", `resume-${randomUUID()}`, {
+						...createInput,
 						sessionId,
 						sessionPath,
-						cwd: repo,
-						readinessTimeoutMs: 60_000,
 					})
 				).sessionId,
 			).toBe(sessionId);
