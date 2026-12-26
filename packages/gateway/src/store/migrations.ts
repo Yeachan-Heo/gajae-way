@@ -17,12 +17,13 @@ import {
 	workAssert,
 	workAttemptReportId,
 } from "./groups/work";
+import { activeQuarantineSql } from "./quarantine-provenance";
 
 export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | "get"> & {
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 69;
+export const LATEST_SCHEMA_VERSION = 71;
 
 type RetainedLaneReport = NonNullable<LaneJobRecord["retainedReports"]>[number];
 
@@ -2085,6 +2086,219 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(69, new Date().toISOString());
+		});
+	}
+	if (current < 70) {
+		// Broker quarantine rows stay immutable and append-only. Operator lifts add
+		// separate provenance bound to the quarantine row's cutover and the latest
+		// broker cutover sequence at lift time, so a later cutover re-quarantines the
+		// subject instead of silently inheriting an old lift.
+		host.withTransaction(() => {
+			host.database.execute(`
+				CREATE TABLE IF NOT EXISTS broker_quarantine_lifts (
+					lift_id INTEGER PRIMARY KEY AUTOINCREMENT,
+					kind TEXT NOT NULL CHECK(kind IN ('inbound','work','monitor')),
+					subject_id TEXT NOT NULL,
+					quarantine_cutover_id TEXT NOT NULL,
+					cutover_seq INTEGER NOT NULL CHECK(cutover_seq >= 0),
+					reason TEXT NOT NULL CHECK(length(CAST(reason AS BLOB)) > 0 AND length(CAST(reason AS BLOB)) <= 2048),
+					evidence TEXT NOT NULL CHECK(length(CAST(evidence AS BLOB)) > 0 AND length(CAST(evidence AS BLOB)) <= 2048),
+					audit_key TEXT NOT NULL CHECK(length(CAST(audit_key AS BLOB)) > 0 AND length(CAST(audit_key AS BLOB)) <= 2048),
+					lifted_by TEXT NOT NULL CHECK(length(CAST(lifted_by AS BLOB)) > 0 AND length(CAST(lifted_by AS BLOB)) <= 2048),
+					lifted_at TEXT NOT NULL
+				);
+				CREATE INDEX IF NOT EXISTS broker_quarantine_lifts_subject
+					ON broker_quarantine_lifts(kind, subject_id, cutover_seq);
+				DROP TRIGGER IF EXISTS broker_quarantine_lifts_immutable_update;
+				CREATE TRIGGER broker_quarantine_lifts_immutable_update BEFORE UPDATE ON broker_quarantine_lifts
+				BEGIN SELECT RAISE(ABORT, 'immutable broker provenance'); END;
+				DROP TRIGGER IF EXISTS broker_quarantine_lifts_immutable_delete;
+				CREATE TRIGGER broker_quarantine_lifts_immutable_delete BEFORE DELETE ON broker_quarantine_lifts
+				BEGIN SELECT RAISE(ABORT, 'immutable broker provenance'); END;
+			`);
+			const tables = new Set(
+				host.database
+					.statement<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'")
+					.all()
+					.map((row) => row.name),
+			);
+			if (tables.has("broker_quarantine") && tables.has("broker_cutovers")) {
+				for (const [table, column] of [
+					["lane_jobs", "job_id"],
+					["work_attempt_runtime", "job_id"],
+				] as const) {
+					if (!tables.has(table)) continue;
+					const active = activeQuarantineSql("work", `OLD.${column}`);
+					host.database.execute(`
+						DROP TRIGGER IF EXISTS ${table}_quarantine_update;
+						CREATE TRIGGER ${table}_quarantine_update BEFORE UPDATE ON ${table}
+						WHEN EXISTS (SELECT 1 FROM broker_quarantine q WHERE ${active})
+						BEGIN SELECT RAISE(ABORT, 'broker authority: quarantined'); END;
+						DROP TRIGGER IF EXISTS ${table}_quarantine_delete;
+						CREATE TRIGGER ${table}_quarantine_delete BEFORE DELETE ON ${table}
+						WHEN EXISTS (SELECT 1 FROM broker_quarantine q WHERE ${active})
+						BEGIN SELECT RAISE(ABORT, 'broker authority: quarantined'); END;
+					`);
+				}
+			}
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(70, new Date().toISOString());
+		});
+	}
+	if (current < 71) {
+		// Schema 71 adds high-scale covering and partial indexes across sessions, inbox,
+		// outbox, context, work lanes, monitors, broker operations, and memory intents so
+		// 100k-session and 1k-concurrent-user workloads stay O(log N) instead of full-scanning.
+		host.withTransaction(() => {
+			const tables = new Set(
+				host.database
+					.statement<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'")
+					.all()
+					.map((row) => row.name),
+			);
+			const columnsByTable = new Map<string, Set<string>>();
+			const tableColumns = (table: string): Set<string> => {
+				let cols = columnsByTable.get(table);
+				if (!cols) {
+					cols = new Set(
+						host.database
+							.statement<{ name: string }>(`PRAGMA table_info(${table})`)
+							.all()
+							.map((row) => row.name),
+					);
+					columnsByTable.set(table, cols);
+				}
+				return cols;
+			};
+			const createIndex = (table: string, requiredColumns: readonly string[], sql: string) => {
+				if (!tables.has(table)) return;
+				const cols = tableColumns(table);
+				if (requiredColumns.every((column) => cols.has(column))) host.database.execute(sql);
+			};
+			createIndex(
+				"inbound_messages",
+				["turn_op_ref", "state"],
+				"CREATE INDEX IF NOT EXISTS inbound_messages_op_ref ON inbound_messages(turn_op_ref, state) WHERE turn_op_ref IS NOT NULL;",
+			);
+			createIndex(
+				"inbound_messages",
+				["state", "received_at", "origin_key"],
+				"CREATE INDEX IF NOT EXISTS inbound_messages_open ON inbound_messages(state, received_at, origin_key) WHERE state <> 'done';",
+			);
+			createIndex(
+				"inbound_messages",
+				["origin_key", "received_at"],
+				"CREATE INDEX IF NOT EXISTS inbound_messages_origin_received ON inbound_messages(origin_key, received_at DESC);",
+			);
+			createIndex(
+				"inbound_messages",
+				["dispatched_at", "turn_role", "turn_state"],
+				"CREATE INDEX IF NOT EXISTS inbound_messages_dispatched ON inbound_messages(dispatched_at) WHERE turn_role = 'trigger' AND turn_state = 'done';",
+			);
+			createIndex(
+				"deliveries",
+				["origin_key", "state", "created_at"],
+				"CREATE INDEX IF NOT EXISTS deliveries_origin_state_created ON deliveries(origin_key, state, created_at);",
+			);
+			createIndex(
+				"deliveries",
+				["created_at"],
+				"CREATE INDEX IF NOT EXISTS deliveries_created_at ON deliveries(created_at);",
+			);
+			createIndex(
+				"deliveries",
+				["state", "updated_at"],
+				"CREATE INDEX IF NOT EXISTS deliveries_open ON deliveries(state, updated_at) WHERE state NOT IN ('confirmed', 'expired');",
+			);
+			createIndex(
+				"monitor_delivery_facts",
+				["monitor_id"],
+				"CREATE INDEX IF NOT EXISTS monitor_delivery_facts_monitor ON monitor_delivery_facts(monitor_id);",
+			);
+			createIndex(
+				"conversation_context",
+				["received_at", "consumed_at"],
+				"CREATE INDEX IF NOT EXISTS conversation_context_consumed_retention ON conversation_context(received_at) WHERE consumed_at IS NOT NULL;",
+			);
+			createIndex(
+				"conversation_context",
+				["origin_key", "received_at"],
+				"CREATE INDEX IF NOT EXISTS conversation_context_origin_received ON conversation_context(origin_key, received_at DESC);",
+			);
+			createIndex(
+				"recall_snippets",
+				["origin_key", "id"],
+				"CREATE INDEX IF NOT EXISTS recall_snippets_origin_id ON recall_snippets(origin_key, id DESC);",
+			);
+			createIndex(
+				"sessions",
+				["gjc_session_id"],
+				"CREATE INDEX IF NOT EXISTS sessions_gjc_session_id ON sessions(gjc_session_id);",
+			);
+			createIndex(
+				"sessions",
+				["created_at", "origin_key"],
+				"CREATE INDEX IF NOT EXISTS sessions_created_origin ON sessions(created_at, origin_key);",
+			);
+			createIndex(
+				"broker_operations",
+				["operation", "operation_ref"],
+				"CREATE INDEX IF NOT EXISTS broker_operations_op_ref ON broker_operations(operation, operation_ref);",
+			);
+			createIndex(
+				"work_attempt_runtime",
+				["op_ref", "settled_at"],
+				"CREATE INDEX IF NOT EXISTS work_attempt_open_op_ref ON work_attempt_runtime(op_ref) WHERE settled_at IS NULL;",
+			);
+			createIndex(
+				"lane_jobs",
+				["state", "updated_at", "job_id"],
+				"CREATE INDEX IF NOT EXISTS lane_jobs_state_updated ON lane_jobs(state, updated_at DESC, job_id DESC);",
+			);
+			createIndex(
+				"lane_reports",
+				["parent_name", "state", "created_at"],
+				"CREATE INDEX IF NOT EXISTS lane_reports_open_parent ON lane_reports(parent_name, state, created_at) WHERE state IN ('pending', 'claimed', 'held');",
+			);
+			createIndex(
+				"lane_reports",
+				["child_name", "state"],
+				"CREATE INDEX IF NOT EXISTS lane_reports_child ON lane_reports(child_name, state);",
+			);
+			createIndex(
+				"work_queue",
+				["conversation_origin_key", "created_at"],
+				"CREATE INDEX IF NOT EXISTS work_queue_conv_created ON work_queue(conversation_origin_key, created_at);",
+			);
+			createIndex(
+				"monitor_events",
+				["updated_at", "event_id", "stage"],
+				"CREATE INDEX IF NOT EXISTS monitor_events_open_updated ON monitor_events(updated_at, event_id) WHERE stage IN ('admitted', 'batched', 'dispatched', 'failed');",
+			);
+			createIndex(
+				"monitor_events",
+				["fired_at", "event_id"],
+				"CREATE INDEX IF NOT EXISTS monitor_events_fired ON monitor_events(fired_at DESC, event_id DESC);",
+			);
+			createIndex(
+				"monitor_events",
+				["skipped_by"],
+				"CREATE INDEX IF NOT EXISTS monitor_events_skipped_by ON monitor_events(skipped_by) WHERE skipped_by IS NOT NULL;",
+			);
+			createIndex(
+				"monitor_failures",
+				["code", "failed_at", "id"],
+				"CREATE INDEX IF NOT EXISTS monitor_failures_code_failed ON monitor_failures(code, failed_at, id);",
+			);
+			createIndex(
+				"memory_intents",
+				["state", "created_at"],
+				"CREATE INDEX IF NOT EXISTS memory_intents_state_created ON memory_intents(state, created_at);",
+			);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(71, new Date().toISOString());
 		});
 	}
 }

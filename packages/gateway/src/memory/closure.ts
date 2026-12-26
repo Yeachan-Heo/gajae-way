@@ -95,11 +95,22 @@ export type RecoveryReport = {
 	quarantined: number;
 };
 
+function resolveMemoryBatchSize(requested?: number): number {
+	if (requested !== undefined) return Math.max(1, Math.min(256, Math.floor(requested)));
+	const raw = process.env.GAJAEWAY_MEMORY_BATCH_SIZE;
+	if (!raw) return 1;
+	const parsed = Number(raw);
+	return Number.isSafeInteger(parsed) && parsed >= 1 ? Math.min(256, parsed) : 1;
+}
+
 export class MemoryClosureQueue {
 	readonly #database: Store;
 	readonly #home: string;
+	readonly #maxBatchSize: number;
 	#tail: Promise<void> = Promise.resolve();
 	#depth = 0;
+	readonly #pendingLive: Array<{ readonly id: string; readonly attemptsAtSchedule: number }> = [];
+	#liveFlushScheduled = false;
 	/** Intents whose processing failed in this process and were left for boot recovery. */
 	failures = 0;
 	#initializing: Promise<RecoveryReport> | undefined;
@@ -107,10 +118,11 @@ export class MemoryClosureQueue {
 	/** Test hook: invoked after appendDaily, before commit (for #341 regression test). */
 	readonly #afterWrite?: () => Promise<void>;
 
-	constructor(database: Store, home: string, options?: { afterWrite?: () => Promise<void> }) {
+	constructor(database: Store, home: string, options?: { afterWrite?: () => Promise<void>; maxBatchSize?: number }) {
 		this.#database = database;
 		this.#home = home;
 		this.#afterWrite = options?.afterWrite;
+		this.#maxBatchSize = resolveMemoryBatchSize(options?.maxBatchSize);
 	}
 
 	get queueDepth(): number {
@@ -202,21 +214,154 @@ export class MemoryClosureQueue {
 	/** Worker failures stay contained and retain non-terminal DB state for a later retry. */
 	#schedule(id: string): void {
 		const attemptsAtSchedule = this.#database.memory.get(id)?.attempts ?? 0;
+		// Preserve one-commit-per-intent ordering unless multi-intent batching is enabled (and no hooks/faults).
+		if (this.#maxBatchSize <= 1 || this.#afterWrite || process.env.GAJAEWAY_FAULT_MEMORY) {
+			void this.enqueueWork(async () => {
+				try {
+					await this.#ensureInitialized();
+					const intent = this.#database.memory.get(id);
+					if (
+						intent &&
+						intent.attempts === attemptsAtSchedule &&
+						intent.state !== "receipted" &&
+						intent.state !== "quarantined"
+					)
+						await this.#process(intent);
+				} catch (error) {
+					this.failures++;
+					const reason = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+					console.error(`memory intent ${id} failed; left for boot recovery: ${reason}`);
+				}
+			});
+			return;
+		}
+		this.#pendingLive.push({ id, attemptsAtSchedule });
+		if (this.#liveFlushScheduled) return;
+		this.#liveFlushScheduled = true;
 		void this.enqueueWork(async () => {
-			try {
-				await this.#ensureInitialized();
-				const intent = this.#database.memory.get(id);
-				if (
-					intent &&
-					intent.attempts === attemptsAtSchedule &&
-					intent.state !== "receipted" &&
-					intent.state !== "quarantined"
-				)
-					await this.#process(intent);
-			} catch (error) {
-				this.failures++;
-				const reason = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
-				console.error(`memory intent ${id} failed; left for boot recovery: ${reason}`);
+			await this.#flushPendingLive();
+		});
+	}
+
+	async #flushPendingLive(): Promise<void> {
+		try {
+			await this.#ensureInitialized();
+			while (this.#pendingLive.length > 0) {
+				const batch = this.#pendingLive.splice(0, this.#maxBatchSize);
+				const eligible: Intent[] = [];
+				for (const item of batch) {
+					const intent = this.#database.memory.get(item.id);
+					if (
+						intent &&
+						intent.attempts === item.attemptsAtSchedule &&
+						intent.state !== "receipted" &&
+						intent.state !== "quarantined"
+					) {
+						eligible.push(intent);
+					}
+				}
+				if (eligible.length === 0) continue;
+				if (eligible.length === 1) {
+					const intent = eligible[0]!;
+					try {
+						await this.#process(intent);
+					} catch (error) {
+						this.failures++;
+						const reason = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+						console.error(`memory intent ${intent.id} failed; left for boot recovery: ${reason}`);
+					}
+					continue;
+				}
+				// Batch-process queued live intents into ONE map check + ONE git add + ONE git commit.
+				const freshQueued = eligible.filter((intent) => intent.state === "queued" && intent.attempts === 0);
+				if (freshQueued.length === eligible.length) {
+					try {
+						await this.#processBatch(freshQueued);
+						continue;
+					} catch {
+						// Fall back to individual processing so any bad/locked intent is isolated cleanly.
+					}
+				}
+				for (const intent of eligible) {
+					const latest = this.#database.memory.get(intent.id);
+					if (!latest || latest.state === "receipted" || latest.state === "quarantined") continue;
+					try {
+						await this.#process(latest);
+					} catch (error) {
+						this.failures++;
+						const reason = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+						console.error(`memory intent ${intent.id} failed; left for boot recovery: ${reason}`);
+					}
+				}
+			}
+		} catch (error) {
+			this.failures++;
+			const reason = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+			console.error(`memory closure batch failed; left for boot recovery: ${reason}`);
+		} finally {
+			this.#liveFlushScheduled = false;
+			if (this.#pendingLive.length > 0) {
+				this.#liveFlushScheduled = true;
+				void this.enqueueWork(async () => {
+					await this.#flushPendingLive();
+				});
+			}
+		}
+	}
+
+	async #processBatch(intents: readonly Intent[]): Promise<void> {
+		const root = await initializeMemory(this.#home);
+		const parsed = intents.map((intent) => ({ intent, mutation: this.#parse(intent) }));
+		this.#database.transaction((tx) => {
+			for (const { intent } of parsed) this.#database.memory.beginAttempt(tx, intent.id);
+		});
+		const paths = new Set<string>();
+		for (let i = 0; i < parsed.length; i++) {
+			const { intent, mutation } = parsed[i]!;
+			const rel = await appendDaily(
+				root,
+				mutation.originRefJson,
+				mutation.userText,
+				mutation.replyText,
+				intent.id,
+				intent.created_at,
+				{ skipMapRegen: i < parsed.length - 1 },
+			);
+			paths.add(rel);
+		}
+		this.#database.transaction((tx) => {
+			for (const { intent } of parsed) this.#database.memory.update(tx, intent.id, "written");
+		});
+		await memoryGit(root, ["add", "--all", "."]);
+		const trailers = parsed.map(({ intent }) => `Gajaeway-Mutation-Id: ${intent.id}`).join("\n");
+		const writer = this.getWriter(root);
+		const commitSha = await writer.commit(`Memory mutation batch (${parsed.length})`, trailers);
+		if (!commitSha) throw new Error("memory batch commit produced no commit");
+		// Verify every intent's capture is present in the committed tree before receipting.
+		const cachedFiles = new Map<string, string>();
+		for (const rel of paths) {
+			cachedFiles.set(rel, await memoryGit(root, ["show", `${commitSha}:${rel}`]));
+		}
+		for (const { intent, mutation } of parsed) {
+			let found = false;
+			for (const content of cachedFiles.values()) {
+				if (captureEntryMatches(content, intent.id, mutation)) {
+					found = true;
+					break;
+				}
+			}
+			if (!found) {
+				const ok = await this.#hasCommittedIntentContent(root, commitSha, intent.id, mutation);
+				if (!ok) {
+					const reference = await this.#contentReference(root, intent);
+					throw new MemoryContentNotFoundError(intent.id, reference, this.#intentAgeMs(intent));
+				}
+			}
+		}
+		this.#database.transaction((tx) => {
+			for (const { intent } of parsed) {
+				this.#database.memory.update(tx, intent.id, "committed");
+				this.#database.memory.update(tx, intent.id, "receipted");
 			}
 		});
 	}
@@ -238,6 +383,7 @@ export class MemoryClosureQueue {
 	}
 
 	async #process(intent: Intent): Promise<void> {
+		const isFreshQueued = intent.state === "queued" && intent.attempts === 0 && !this.#afterWrite;
 		this.#database.transaction((tx) => this.#database.memory.beginAttempt(tx, intent.id));
 		const root = await initializeMemory(this.#home);
 		const mutation = this.#parse(intent);
@@ -268,7 +414,7 @@ export class MemoryClosureQueue {
 		// capture. Such a trailer is not evidence of closure, so recovery falls through
 		// to the persisted payload snapshot instead of quarantining the intent forever.
 		// A valid historical trailer keeps the no-rematerialization path below.
-		const candidate = await this.#commitFor(root, intent.id);
+		const candidate = await this.#commitFor(root, intent.id, isFreshQueued ? 1 : undefined);
 		const existing =
 			candidate !== undefined && (await this.#hasCommittedIntentContent(root, candidate, intent.id, mutation))
 				? candidate
@@ -556,9 +702,16 @@ export class MemoryClosureQueue {
 		return value;
 	}
 
-	async #commitFor(root: string, id: string): Promise<string | undefined> {
+	async #commitFor(root: string, id: string, maxCount?: number): Promise<string | undefined> {
 		try {
-			const output = await memoryGit(root, ["log", "--format=%H", "--grep", `Gajaeway-Mutation-Id: ${id}`]);
+			const args = [
+				"log",
+				...(maxCount !== undefined ? ["-n", String(maxCount)] : []),
+				"--format=%H",
+				"--grep",
+				`Gajaeway-Mutation-Id: ${id}`,
+			];
+			const output = await memoryGit(root, args);
 			return output.split("\n").find(Boolean);
 		} catch (error) {
 			if (error instanceof Error && error.message.includes("does not have any commits")) return undefined;

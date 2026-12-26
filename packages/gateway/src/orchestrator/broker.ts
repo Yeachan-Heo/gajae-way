@@ -475,7 +475,7 @@ export function parseListModelsOutput(stdout: string): string[] {
 
 /** A client of the broker host's pinned GJC runtime; it does not own broker lifecycle. */
 const MIN_CLI_POOL = 4;
-const MAX_CLI_POOL = 16;
+const MAX_CLI_POOL = 256;
 
 /** The local CLI pool stayed full for the whole call budget; the broker was never asked. */
 export class GjcCommandQueueTimeoutError extends Error {
@@ -922,11 +922,27 @@ export class GlobalGjcClient implements RuntimeBrokerClient {
 				throw new GjcCliOutputLimitError(maxStdoutBytes);
 			return result;
 		}
+		// GJC rejects secret-bearing JSON on argv. Keep the journaled request
+		// byte-identical for retries, but send create/resume credentials via stdin.
+		const cmd = [this.executable, ...args];
+		let stdin: "ignore" | Uint8Array = "ignore";
+		if (
+			args[2] === "raw" &&
+			args[3] === "global" &&
+			args[4] === "--op" &&
+			(args[5] === "session.create" || args[5] === "session.resume")
+		) {
+			const index = cmd.indexOf("--json-input");
+			if (index !== -1) {
+				const [, json] = cmd.splice(index, 2, "--json-input-stdin");
+				stdin = new TextEncoder().encode(json);
+			}
+		}
 		const child = this.#spawn({
-			cmd: [this.executable, ...args],
+			cmd,
 			cwd: this.#cwd,
 			env: this.#env,
-			stdin: "ignore",
+			stdin,
 			stdout: "pipe",
 			stderr: "pipe",
 		});
@@ -1200,7 +1216,8 @@ export class GlobalGjcClient implements RuntimeBrokerClient {
 		this.#relays.add(close);
 		void child.exited.then(close, close);
 		const lines = (async function* () {
-			const queue: Array<string | null> = [];
+			const queue: Array<string | null | undefined> = [];
+			let head = 0;
 			let wake: (() => void) | undefined;
 			const push = (line: string | null) => {
 				queue.push(line);
@@ -1222,12 +1239,14 @@ export class GlobalGjcClient implements RuntimeBrokerClient {
 						const { value, done } = await reader.read();
 						if (done) break;
 						buffer += decoder.decode(value, { stream: true });
-						let newline = buffer.indexOf("\n");
+						let start = 0;
+						let newline = buffer.indexOf("\n", start);
 						while (newline >= 0) {
-							push(buffer.slice(0, newline));
-							buffer = buffer.slice(newline + 1);
-							newline = buffer.indexOf("\n");
+							push(buffer.slice(start, newline));
+							start = newline + 1;
+							newline = buffer.indexOf("\n", start);
 						}
+						if (start > 0) buffer = start === buffer.length ? "" : buffer.slice(start);
 					}
 					buffer += decoder.decode();
 					if (buffer) push(buffer);
@@ -1240,8 +1259,13 @@ export class GlobalGjcClient implements RuntimeBrokerClient {
 			for (const stream of streams) void pump(stream).catch(() => push(null));
 			try {
 				for (;;) {
-					if (queue.length === 0) await new Promise<void>((resolve) => (wake = resolve));
-					const line = queue.shift();
+					if (head >= queue.length) await new Promise<void>((resolve) => (wake = resolve));
+					const line = queue[head];
+					queue[head++] = undefined;
+					if (head > 64 && head * 2 >= queue.length) {
+						queue.splice(0, head);
+						head = 0;
+					}
 					if (line === null || line === undefined) {
 						if (line === null) break;
 						continue;

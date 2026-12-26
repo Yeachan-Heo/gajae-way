@@ -2212,6 +2212,36 @@ test("liveness carries the host's activity {state, at} from session inspect, and
 	expect(await port.liveness(target)).toEqual({ live: false, disowned: false });
 });
 
+test("liveness forwards the deleted marker only for an exclusive non-ambiguous row (#1022)", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-session-port-deleted-"));
+	database = await Store.open(join(home, "gateway.db"));
+	const authority = initializeTestBrokerAuthority(database!, join(home, "agent"));
+	const repo = join(home, "workspace");
+	await createOwnedSessionFixture(database!, authority, { sessionId: "owned", originKey: "origin", epoch: 0, repo });
+	let session: Record<string, unknown> = {};
+	const run: CliRunner = async (args) => {
+		if (!args.includes("inspect")) throw new Error(`unexpected command ${args.join(" ")}`);
+		return { exitCode: 0, stdout: JSON.stringify({ ok: true, result: { session } }), stderr: "" };
+	};
+	const port = new BrokerSessionPort({
+		database: database!,
+		authority,
+		cli: run,
+		tailRunner: new TailRunner({ stream: noRelay, repo }),
+	});
+	const target = { sessionId: "owned", repo };
+	session = { sessionId: "owned", live: false, deleted: true };
+	expect(await port.liveness(target)).toEqual({ live: false, disowned: false, deleted: true });
+	// An ambiguous row that claims deleted proves nothing about this session's hosts.
+	session = { sessionId: "owned", ambiguous: true, live: false, deleted: true };
+	expect(await port.liveness(target)).toEqual({ live: undefined, disowned: false, unprovenDead: true });
+	// A mismatched row is not this session at all, deleted marker included.
+	session = { sessionId: "other", live: false, deleted: true };
+	expect(await port.liveness(target)).toEqual({ live: undefined, disowned: false, unprovenDead: true });
+	session = { sessionId: "other", deleted: true };
+	expect(await port.liveness(target)).toEqual({ live: undefined, disowned: false });
+});
+
 test("close uses the global lifecycle route: the per-session control route prohibits session.close for the daemon CLI", async () => {
 	home = await mkdtemp(join(tmpdir(), "gajaeway-session-port-"));
 	database = await Store.open(join(home, "gateway.db"));

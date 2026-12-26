@@ -1742,6 +1742,8 @@ export class PersonaSessionManager {
 	readonly #log: (line: string, level?: LogLevel) => void;
 	readonly #localizationResolver: LocalizationResolver;
 	readonly #actors = new Map<string, OriginActor>();
+	/** Actors currently waiting on host capacity (avoids scanning all 100k actors on hostFreed). */
+	readonly #heldActors = new Set<OriginActor>();
 	/** Host slots claimed by bind attempts that have not yet become live actors. */
 	readonly #hostAdmissionReservations = new Map<OriginActor, "free" | "replacement">();
 	/** At most one reserved admission may concurrently retire an idle host to make room. */
@@ -2085,12 +2087,21 @@ export class PersonaSessionManager {
 		if (wakeWaiter) this.hostFreed();
 	}
 
+	/** Track or untrack an actor waiting for a host capacity slot. */
+	markActorHostHeld(actor: OriginActor, held: boolean): void {
+		if (held) this.#heldActors.add(actor);
+		else this.#heldActors.delete(actor);
+	}
+
 	/** A host slot opened: wake the longest-waiting capacity hold, if any. */
 	hostFreed(): void {
 		if (this.#stopped) return;
 		let oldest: OriginActor | undefined;
-		for (const actor of this.#actors.values()) {
-			if (actor.hostHeldSince === undefined) continue;
+		for (const actor of this.#heldActors) {
+			if (actor.hostHeldSince === undefined) {
+				this.#heldActors.delete(actor);
+				continue;
+			}
 			if (oldest === undefined || actor.hostHeldSince < (oldest.hostHeldSince ?? Number.POSITIVE_INFINITY))
 				oldest = actor;
 		}
@@ -2216,6 +2227,8 @@ export class PersonaSessionManager {
 
 	async #recoverOrigins(): Promise<void> {
 		if (!this.#checkedLegacyNotices) this.#adoptRecentNotices();
+		// Run global lane-report reconciliation once per recovery pass instead of once per origin.
+		this.#database.reconcileLaneReportSources();
 		const origins = new Set<string>([
 			...escalationNoticeOrigins(this.#database),
 			...compactionNoticeOrigins(this.#database),
@@ -2285,7 +2298,7 @@ export class PersonaSessionManager {
 		let recoveryFailure: { readonly error: unknown } | undefined;
 		try {
 			await this.#sweepActors("recover", candidates, async (actor) => {
-				await actor.recover();
+				await actor.recover(true);
 				await actor.reconcile();
 				// Admission is ordinary mailbox work and must proceed even if another origin fails.
 				await sweepControl(async () => await actor.admit());
@@ -2394,15 +2407,19 @@ export class PersonaSessionManager {
 		if (this.#stopped) return;
 		this.beginDrain();
 		const deadline = this.#now() + Math.max(0, timeoutMs);
+		let pendingActors = [...this.#actors.values()];
 		for (;;) {
-			const unresolved = await Promise.all(
-				[...this.#actors.values()].map((actor) => actor.enqueue(async () => await actor.drain())),
+			const unresolvedFlags = await Promise.all(
+				pendingActors.map((actor) => actor.enqueue(async () => await actor.drain())),
 			);
-			if (!unresolved.some(Boolean)) return;
+			const nextPending: OriginActor[] = [];
+			for (let i = 0; i < pendingActors.length; i++) {
+				if (unresolvedFlags[i]) nextPending.push(pendingActors[i]!);
+			}
+			if (nextPending.length === 0) return;
+			pendingActors = nextPending;
 			if (this.#now() >= deadline) {
-				await Promise.all(
-					[...this.#actors.values()].map((actor) => actor.enqueue(async () => await actor.logShutdownHold())),
-				);
+				await Promise.all(pendingActors.map((actor) => actor.enqueue(async () => await actor.logShutdownHold())));
 				return;
 			}
 			await Bun.sleep(10);
@@ -2496,9 +2513,16 @@ export class PersonaSessionManager {
 		this.#lastDrainBlockers = [];
 		this.#log(`persona_restart_drain_started id=${restartId} waitMs=${waitMs}`);
 		if (firstEntry) this.#observeRestartDrain("start", () => this.#onRestartDrainStarted?.(restartId));
+		let activeActors = [...this.#actors.values()];
+		let knownActorCount = this.#actors.size;
 		for (;;) {
 			if (this.#stopped || this.#restartDrainId !== restartId) return "stopped";
-			const actors = [...this.#actors.values()];
+			// If new actors appeared while draining, include them in the next pass.
+			if (this.#actors.size !== knownActorCount) {
+				activeActors = [...this.#actors.values()];
+				knownActorCount = this.#actors.size;
+			}
+			const actors = activeActors;
 			const snapshots: { blocker?: GatewayHoldReport }[] = actors.map(() => ({}));
 			const checks = Promise.all(
 				actors.map((actor, index) => actor.enqueue(() => actor.hasUnsettledTurns(deadline, snapshots[index]!))),
@@ -2518,10 +2542,17 @@ export class PersonaSessionManager {
 				if (timer !== undefined) clearTimeout(timer);
 			}
 			if (this.#stopped || this.#restartDrainId !== restartId) return "stopped";
-			if (unsettled !== timedOut && !unsettled.some(Boolean)) {
-				this.#restartDrainDrained = true;
-				this.#log(`persona_restart_drain_ready id=${restartId}`);
-				return "drained";
+			if (unsettled !== timedOut) {
+				const stillUnsettled: OriginActor[] = [];
+				for (let i = 0; i < actors.length; i++) {
+					if (unsettled[i]) stillUnsettled.push(actors[i]!);
+				}
+				if (stillUnsettled.length === 0) {
+					this.#restartDrainDrained = true;
+					this.#log(`persona_restart_drain_ready id=${restartId}`);
+					return "drained";
+				}
+				activeActors = stillUnsettled;
 			}
 			if (unsettled === timedOut || Date.now() >= deadline) {
 				this.#lastDrainBlockers = snapshots.flatMap(({ blocker }) => (blocker ? [blocker] : []));
@@ -3105,6 +3136,7 @@ class OriginActor {
 	releaseHostHold(): boolean {
 		if (this.#hostHeldSince === undefined || this.#stopped || this.#manager.stopped) return false;
 		this.#hostHeldSince = undefined;
+		this.#manager.markActorHostHeld(this, false);
 		if (this.#dispatchRetry) {
 			this.#manager.cancel(this.#dispatchRetry);
 			this.#graceTimers.delete(this.#dispatchRetry);
@@ -3121,6 +3153,7 @@ class OriginActor {
 			"warn",
 		);
 		this.#hostHeldSince ??= this.#manager.now();
+		this.#manager.markActorHostHeld(this, true);
 		if (this.#lastBindHoldReason !== "host_capacity") {
 			this.#lastBindHoldReason = "host_capacity";
 			const notice = this.#manager.renderLocalizedNotice(
@@ -3565,9 +3598,9 @@ class OriginActor {
 		for (const retired of [...this.#retired.values()]) await this.#reconcileBound(retired);
 	}
 
-	async recover(): Promise<void> {
+	async recover(sourcesAlreadyReconciled = false): Promise<void> {
 		this.#recoveryScanned = true;
-		this.#manager.database.reconcileLaneReportSources();
+		if (!sourcesAlreadyReconciled) this.#manager.database.reconcileLaneReportSources();
 		await this.#replayPendingAutonomousCompletion();
 		await this.#emitEscalationNotices();
 		await this.#emitCompactionNotices();
@@ -7690,6 +7723,8 @@ class OriginActor {
 				const key = `${sessionId}:${frame.eventId}`;
 				if (!this.#deliveredEvents.has(key)) {
 					this.#deliveredEvents.add(key);
+					if (this.#deliveredEvents.size > 512)
+						this.#deliveredEvents.delete(this.#deliveredEvents.values().next().value!);
 					await this.#manager.emitAssistant({
 						originKey: this.originKey,
 						sessionId,
