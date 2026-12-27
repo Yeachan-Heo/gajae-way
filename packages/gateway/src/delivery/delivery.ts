@@ -15,9 +15,14 @@ export { ACK_TIMEOUT_MS, classifyDeliveryError } from "../store/groups/outbox";
 
 const DELIVERY_FRESHNESS_MS = 24 * 60 * 60 * 1_000;
 
-/** Deterministic cross-post delivery ids: deterministicPostDeliveryId / deterministicHeldPostDeliveryId. */
+/**
+ * Deterministic cross-post delivery ids: deterministicPostDeliveryId /
+ * deterministicHeldPostDeliveryId / deterministicSummonMirrorDeliveryId (the
+ * auto-mirrored thread-root summon answer is a cross-post too, through this
+ * same preparePost path).
+ */
 export function isPostDeliveryId(deliveryId: string): boolean {
-	return deliveryId.startsWith("gw-po-") || deliveryId.startsWith("gw-ph-");
+	return deliveryId.startsWith("gw-po-") || deliveryId.startsWith("gw-ph-") || deliveryId.startsWith("gw-sm-");
 }
 
 const REPAIRED_POST_AUTHOR = "you (posted here from another conversation)";

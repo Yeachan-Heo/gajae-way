@@ -40,6 +40,7 @@ import {
 	type InboundTurn,
 	type InboxReconciliationReceipt,
 	inboxReconciliationKey,
+	SUMMON_MIRROR_CLAIM_KEY,
 	type TerminalUnlinkedReason,
 	terminalDeliveryIds,
 } from "../store/groups/inbox";
@@ -1138,12 +1139,16 @@ function sealedTerminalPlan(store: Store, row: InboundMessageRow, ids: readonly 
 		return false;
 	try {
 		const claims: unknown = JSON.parse(row.terminal_delivery_id);
+		if (!claims || typeof claims !== "object" || Array.isArray(claims)) return false;
+		const entries = Object.entries(claims);
+		const numeric = entries.filter(([key]) => /^\d+$/.test(key));
+		const auxiliary = entries.filter(([key]) => !/^\d+$/.test(key));
 		if (
-			!claims ||
-			typeof claims !== "object" ||
-			Array.isArray(claims) ||
-			Object.keys(claims).length !== ids.length ||
+			numeric.length !== ids.length ||
 			new Set(ids).size !== ids.length ||
+			auxiliary.some(
+				([key, value]) => key !== SUMMON_MIRROR_CLAIM_KEY || typeof value !== "string" || value.length === 0,
+			) ||
 			!ids.every((_, index) => Object.hasOwn(claims, index))
 		)
 			return false;
@@ -1498,6 +1503,11 @@ export interface PersonaTerminalInput extends PersonaTurnIdentity {
 	 * another turn's delivery): record it and settle presentation, never post it again.
 	 */
 	readonly alreadyPosted?: boolean;
+	/**
+	 * The trigger's existing terminal claim map matched a sealed plan before this
+	 * recovery callback cleared the marker for sweep safety.
+	 */
+	readonly priorTerminalPlanSealed?: boolean;
 }
 
 export interface PersonaFailureInput extends PersonaTurnIdentity {
@@ -1511,6 +1521,8 @@ export interface PersonaFailureInput extends PersonaTurnIdentity {
 	 * turn that produced it.
 	 */
 	readonly recoveredText?: string;
+	/** The trigger's existing terminal claim map matched a sealed plan before recovery cleared it. */
+	readonly priorTerminalPlanSealed?: boolean;
 }
 
 export interface PersonaTurnSettledInput extends PersonaTurnIdentity {
@@ -8318,9 +8330,19 @@ class OriginActor {
 				if (text !== undefined && bound.lifecycle.onTerminal) {
 					// A recovered callback may still be awaiting files or handoffs. Never
 					// let the sweep use an earlier attempt's seal during that interval.
+					const priorTrigger = this.#manager.database.inbox.turnRow(bound.turn.opRef);
+					const priorTerminalPlanSealed =
+						priorTrigger?.terminal_delivery_id !== null &&
+						priorTrigger?.terminal_delivery_id !== undefined &&
+						terminalPlanMatches(this.#manager.database, bound.turn.opRef, priorTrigger.terminal_delivery_id);
 					this.#manager.database.core.metaDelete(terminalPlanKey(bound.turn.opRef));
 					this.#expirePendingTerminalNotice(bound.turn.triggerMessageId);
-					await bound.lifecycle.onTerminal({ ...bound, text, status: report });
+					await bound.lifecycle.onTerminal({
+						...bound,
+						text,
+						status: report,
+						...(priorTerminalPlanSealed ? { priorTerminalPlanSealed: true } : {}),
+					});
 					sealTerminalPlan(this.#manager.database, bound.turn.opRef);
 				}
 			} else if (!bound.retired || bound.answerWanted) {
@@ -8384,6 +8406,11 @@ class OriginActor {
 				if (bound.lifecycle.onFailure) {
 					// A recovered answer is delivered through the terminal slot like
 					// onTerminal's plan; seal it before completing the trigger (#951).
+					const priorTrigger = this.#manager.database.inbox.turnRow(bound.turn.opRef);
+					const priorTerminalPlanSealed =
+						priorTrigger?.terminal_delivery_id !== null &&
+						priorTrigger?.terminal_delivery_id !== undefined &&
+						terminalPlanMatches(this.#manager.database, bound.turn.opRef, priorTrigger.terminal_delivery_id);
 					this.#manager.database.core.metaDelete(terminalPlanKey(bound.turn.opRef));
 					this.#expirePendingTerminalNotice(bound.turn.triggerMessageId);
 					await bound.lifecycle.onFailure({
@@ -8391,6 +8418,7 @@ class OriginActor {
 						error: terminalError(report, openTool, failedTurnEvidence),
 						status: report,
 						...(recoveredText ? { recoveredText } : {}),
+						...(priorTerminalPlanSealed ? { priorTerminalPlanSealed: true } : {}),
 					});
 					sealTerminalPlan(this.#manager.database, bound.turn.opRef);
 				}

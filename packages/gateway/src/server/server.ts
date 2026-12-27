@@ -73,7 +73,7 @@ import {
 	type ReloadResult,
 	reloadConfig,
 } from "../config";
-import { ACK_TIMEOUT_MS, DeliveryService, isPostDeliveryId } from "../delivery/delivery";
+import { ACK_TIMEOUT_MS, buildDeliveryPayload, DeliveryService, isPostDeliveryId } from "../delivery/delivery";
 import { ReactionBudget } from "../delivery/reaction-budget";
 import { type KevShadowInput, kevShadowEnabled, recordKevShadow } from "../engagement/kev-shadow";
 import {
@@ -108,7 +108,7 @@ import { DEFAULT_CRON_CATCH_UP, nextCronFire } from "../monitors/triggers/cron";
 import { verifyOperatorToken } from "../operator-auth";
 import { backupDatabase, integrityDatabase } from "../ops/backup";
 import { cycleResponse, RuntimeCycleProjector } from "../ops/cycle";
-import { OriginSilentAlerter } from "../ops/origin-silent";
+import { type LegacyTerminalMirrorDelivery, OriginSilentAlerter } from "../ops/origin-silent";
 import { DEFAULT_SLO_DAYS, evaluateSlo, type SloRecorder } from "../ops/slo";
 import type { GlobalGjcClient } from "../orchestrator/broker";
 import { commandCompletionCheck } from "../orchestrator/completion-check";
@@ -130,6 +130,7 @@ import {
 	type PersonaTurnStartInput,
 	TERMINAL_TEXT_LOST,
 	TERMINAL_TEXT_PENDING,
+	terminalPlanMatches,
 	UNRESOLVED_HOLD_ESCALATED,
 } from "../orchestrator/persona-session";
 import {
@@ -150,6 +151,7 @@ import {
 	deterministicHeldPostDeliveryId,
 	deterministicInterimDeliveryId,
 	deterministicPostDeliveryId,
+	deterministicSummonMirrorDeliveryId,
 	deterministicTerminalDeliveryId,
 } from "../orchestrator/tail-runner";
 import {
@@ -168,6 +170,7 @@ import {
 	type ConversationContextRow,
 	editedOriginalId,
 	type InboundMessageRow,
+	SUMMON_MIRROR_CLAIM_KEY,
 	type TerminalUnlinkedReason,
 	terminalDeliveryIds,
 } from "../store/groups/inbox";
@@ -207,7 +210,7 @@ import {
 } from "./handoff";
 import { skipWhileInFlight } from "./in-flight";
 import { InterimSpeechGate } from "./interim-speech";
-import { isLegacyTerminalFallbackNotice, type SupportedLocale } from "./localization";
+import { isLanguageWithheldNotice, isLegacyTerminalFallbackNotice, type SupportedLocale } from "./localization";
 import {
 	applyModelCommand,
 	commitModelChange,
@@ -1522,6 +1525,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 	});
 	const originSilent = new OriginSilentAlerter(options.database, () => runtime.config.ownerTarget?.origin, {
 		ownsTurn: (originKey, opRef) => personaSessions.ownsTurn(originKey, opRef),
+		ensureLegacyTerminalMirror: (tx, trigger) => ensureLegacySummonMirrorInTx(tx, options.database, trigger, runtime),
 	});
 	// Each chain runs at most once at a time: a sweep still in flight when the
 	// next tick fires is not started a second time (the slow sweep is the load).
@@ -4671,6 +4675,146 @@ function deliveryIsUsable(state: string | undefined): boolean {
 	return state === "pending" || state === "inflight" || state === "failed_ambiguous" || state === "confirmed";
 }
 
+/** Parse a trigger's terminal delivery claim map, ignoring non-string values. */
+function terminalClaimMap(raw: string | null): Record<string, string> | undefined {
+	if (!raw) return undefined;
+	try {
+		const parsed: unknown = JSON.parse(raw);
+		if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
+		const claims: Record<string, string> = {};
+		for (const [key, value] of Object.entries(parsed)) {
+			if (typeof value === "string" && value.length > 0) claims[key] = value;
+		}
+		return claims;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Builds the automatic summon mirror for a legacy numeric terminal plan: a
+ * trigger sealed by a version before thread summon mirroring (or a base crash
+ * that left a sealed, confirmed plan and no mirror claim). The mirror body
+ * comes from the persisted local delivery text under the same target,
+ * explicit-post, and deterministic-id rules as a live terminal reply; fallback
+ * and legacy language-withheld notices are never used as the answer. An
+ * unsealed, partial claim map is rejected so active recovery can mirror the
+ * complete recovered answer instead of publishing a stale fragment. Runs
+ * inside the caller's transaction.
+ */
+function ensureLegacySummonMirrorInTx(
+	tx: WriteTx,
+	database: Store,
+	trigger: InboundMessageRow,
+	runtime: Runtime,
+	options: { readonly turnId?: string; readonly priorTerminalPlanSealed?: boolean } = {},
+): LegacyTerminalMirrorDelivery | undefined {
+	const opRef = trigger.turn_op_ref;
+	if (!opRef || !trigger.terminal_delivery_id) return undefined;
+	// Active recovery clears the seal marker before its callback for sweep
+	// safety, so it passes the captured pre-callback result. Sweep callers check
+	// the marker still present in the store.
+	const sealedPlan =
+		options.priorTerminalPlanSealed ?? terminalPlanMatches(database, opRef, trigger.terminal_delivery_id);
+	if (!sealedPlan) return undefined;
+	const claims = terminalClaimMap(trigger.terminal_delivery_id);
+	if (!claims || Object.hasOwn(claims, SUMMON_MIRROR_CLAIM_KEY)) return undefined;
+	if (Object.keys(claims).some((key) => !/^\d+$/.test(key))) return undefined;
+	const numeric = Object.entries(claims).sort(([left], [right]) => Number(left) - Number(right));
+	if (numeric.length === 0) return undefined;
+	if (numeric.some(([key], index) => key !== String(index))) return undefined;
+	let origin: OriginRef;
+	try {
+		origin = validateOriginRef(JSON.parse(trigger.origin_ref_json) as OriginRef);
+	} catch {
+		return undefined;
+	}
+	let engagement: { authorId?: string; channelLabel?: string; serverLabel?: string } | undefined;
+	if (trigger.engagement_json) {
+		try {
+			engagement = JSON.parse(trigger.engagement_json) as typeof engagement;
+		} catch {
+			return undefined;
+		}
+	}
+	const mirror = resolveSummonMirrorTarget(origin, trigger.message_id, engagement?.authorId, runtime.config);
+	if (!mirror) return undefined;
+	let explicitPost = false;
+	const localTexts: string[] = [];
+	for (const [, deliveryId] of numeric) {
+		const row = database.outbox.get(deliveryId);
+		if (!row || row.state !== "confirmed") return undefined;
+		if (row.originKey === mirror.key) {
+			explicitPost = true;
+			continue;
+		}
+		if (row.originKey !== trigger.origin_key) continue;
+		const text = deliveryPayloadText(row);
+		if (typeof text !== "string" || text.length === 0) continue;
+		if (isLegacyTerminalFallbackNotice(text) || isLanguageWithheldNotice(text)) continue;
+		localTexts.push(text);
+	}
+	if (explicitPost) return undefined;
+	const mirrorBody = localTexts.join("\n\n");
+	if (!mirrorBody) return undefined;
+	const mirrorId = deterministicSummonMirrorDeliveryId(trigger.origin_key, mirror.key);
+	database.inbox.linkSummonMirror(tx, opRef, mirrorId);
+	if (database.outbox.get(mirrorId)) return undefined;
+	const turnId = options.turnId ?? crypto.randomUUID();
+	const payload = buildDeliveryPayload(turnId, mirror.target, mirrorBody, mirrorId, undefined, false);
+	if (!payload) return undefined;
+	const place =
+		[engagement?.channelLabel, engagement?.serverLabel].filter(Boolean).join(" | ") ||
+		`${origin.platform} ${origin.kind} ${origin.conversationId}`;
+	if (
+		!database.outbox.create(tx, {
+			deliveryId: mirrorId,
+			turnId,
+			originKey: mirror.key,
+			payloadJson: JSON.stringify(payload),
+		})
+	)
+		return undefined;
+	database.inbox.contextRecord(tx, {
+		messageId: `post/${mirrorId}`,
+		originKey: mirror.key,
+		authorName: `you (posted here from ${place})`,
+		body: redactContextText(runtime.secretGuard, mirrorBody, "delivery_context"),
+	});
+	const memoryIntentId = crypto.randomUUID();
+	database.memory.createIntent(tx, {
+		id: memoryIntentId,
+		kind: "daily_capture",
+		payloadJson: JSON.stringify({
+			kind: "daily_capture",
+			originRefJson: JSON.stringify(mirror.target),
+			userText: `(posted here from ${place})`,
+			replyText: mirrorBody,
+		}),
+	});
+	console.error(
+		`gateway summon mirror restored origin=${trigger.origin_key} target=${mirror.key} delivery=${mirrorId}`,
+	);
+	return { payload, memoryIntentId };
+}
+
+/** Creates and broadcasts a legacy terminal plan's summon mirror in its own transaction. */
+function restoreLegacySummonMirror(
+	options: GatewayServerOptions,
+	runtime: Runtime,
+	trigger: InboundMessageRow,
+	extra: { readonly turnId?: string; readonly priorTerminalPlanSealed?: boolean } = {},
+): ChatMessagePayload | undefined {
+	let delivery: LegacyTerminalMirrorDelivery | undefined;
+	options.database.transaction((tx) => {
+		delivery = ensureLegacySummonMirrorInTx(tx, options.database, trigger, runtime, extra);
+	});
+	if (!delivery) return undefined;
+	if (delivery.memoryIntentId) runtime.memory.enqueueExistingId(delivery.memoryIntentId);
+	broadcastDelivery(runtime, delivery.payload);
+	return delivery.payload;
+}
+
 async function createInboundTurnLifecycle(
 	input: PersonaTurnStartInput,
 	options: GatewayServerOptions,
@@ -5449,6 +5593,7 @@ async function createInboundTurnLifecycle(
 	const deliverTurnText = async (
 		rawMessage: string,
 		source: "interim" | "terminal" | "held",
+		priorTerminalPlanSealed = false,
 	): Promise<boolean | "held"> => {
 		if (!nonLoopback) return true;
 		// A terminal reply with no visible text (reaction-only, directive-only) must
@@ -5669,11 +5814,53 @@ async function createInboundTurnLifecycle(
 			const replyTo = replyTarget || inboundThreadRoot;
 			planned.push({ body, ...(replyTo ? { replyTo } : {}), ...(refusedPost ? { refusedPost: true } : {}) });
 		}
+		const explicitPostKeys = new Set(planned.flatMap((step) => (step.post ? [step.post.key] : [])));
 		const local = planned.filter((step) => step.post === undefined);
 		const spoken = spokenReply(
 			local.map((step) => step.body),
 			voiceTurn,
 		);
+		// Automatic thread-root summon mirror (#townhall): a finished answer to the
+		// summon that opened this thread is copied to its parent channel root, once,
+		// unless the answer already carries its own [POST:]/[SEND:] to that same
+		// root (checked by target key, so any spelling the model used still counts)
+		// or has nothing local to say ([SILENT], reaction-only, an empty answer, or a
+		// terminal fallback notice reporting that the result text was unrecoverable).
+		if (source === "terminal") {
+			// A legacy sealed plan may carry confirmed local terminal deliveries
+			// without a mirror claim (a base-version crash, or actor recovery that
+			// could only surface an unrecoverable-text notice). Restore its mirror
+			// from the persisted local text before the trigger can settle.
+			const currentTrigger = options.database.inbox.turnRow(input.turn.opRef) ?? row;
+			const restoredMirror = restoreLegacySummonMirror(options, runtime, currentTrigger, {
+				turnId,
+				priorTerminalPlanSealed,
+			});
+			if (!restoredMirror) {
+				const mirror = resolveSummonMirrorTarget(
+					origin,
+					input.turn.triggerMessageId,
+					engagement?.authorId,
+					runtime.config,
+				);
+				if (mirror && !explicitPostKeys.has(mirror.key)) {
+					const mirrorBody = local
+						.map((step) => step.body)
+						.filter(
+							(body) => body.length > 0 && !isLegacyTerminalFallbackNotice(body) && !isLanguageWithheldNotice(body),
+						)
+						.join("\n\n");
+					const mirrorPost = { origin: mirror.target, key: mirror.key };
+					if (mirrorBody) {
+						const mirrorId = deterministicSummonMirrorDeliveryId(key, mirror.key);
+						options.database.transaction((tx) =>
+							options.database.inbox.linkSummonMirror(tx, input.turn.opRef, mirrorId),
+						);
+						postElsewhere(mirrorBody, mirrorPost, mirrorId);
+					}
+				}
+			}
+		}
 		if (
 			canReplayNotice &&
 			source === "terminal" &&
@@ -5826,12 +6013,13 @@ async function createInboundTurnLifecycle(
 	const deliverAssistantText = async (
 		rawMessage: string,
 		source: "interim" | "terminal" | "held",
+		priorTerminalPlanSealed = false,
 	): Promise<boolean | "held"> => {
 		// Cross-session directives never reach this conversation; only final replies
 		// register watches or enqueue wakes.
 		const wakeOutput = extractWakeLines(rawMessage);
 		const watchOutput = extractWatchLines(wakeOutput.text);
-		const delivered = await deliverTurnText(watchOutput.text, source);
+		const delivered = await deliverTurnText(watchOutput.text, source, priorTerminalPlanSealed);
 		if (source !== "terminal" || !nonLoopback) return delivered;
 		for (const line of watchOutput.watches) watch(line);
 		for (const line of wakeOutput.wakes) wake(line);
@@ -6090,7 +6278,11 @@ async function createInboundTurnLifecycle(
 			endProgress();
 		}
 	};
-	const onTerminal = async ({ text, alreadyPosted }: PersonaTerminalInput): Promise<boolean> => {
+	const onTerminal = async ({
+		text,
+		alreadyPosted,
+		priorTerminalPlanSealed,
+	}: PersonaTerminalInput): Promise<boolean> => {
 		runtime.readiness.recordSuccess("turn");
 		let threw = false;
 		try {
@@ -6145,7 +6337,7 @@ async function createInboundTurnLifecycle(
 			// answer for the same trigger finds every slot unowned and posts. The
 			// former "same text → skip" shortcut left that hole whenever the
 			// finalized frame arrived on the tail before onTerminal.
-			const delivered = await deliverAssistantText(text, "terminal");
+			const delivered = await deliverAssistantText(text, "terminal", priorTerminalPlanSealed === true);
 			// Terminal delivery records the final answer in deliveredParts after a
 			// steer reply already did; commit and remember the combined reply so
 			// recall and daily memory do not keep only the steer exchange.
@@ -6212,7 +6404,12 @@ async function createInboundTurnLifecycle(
 		}
 	};
 
-	const onFailure = async ({ error, recoveredText, forceFailureNotice }: PersonaFailureInput) => {
+	const onFailure = async ({
+		error,
+		recoveredText,
+		forceFailureNotice,
+		priorTerminalPlanSealed,
+	}: PersonaFailureInput) => {
 		runtime.readiness.recordFailure({
 			category: "turn",
 			code: "turn_failed",
@@ -6229,7 +6426,8 @@ async function createInboundTurnLifecycle(
 			// the ordinary terminal slot. It then counts as a visible reply, and the
 			// failure stays in the operator log instead of replacing the answer.
 			if (recoveredText) applyShutup(recoveredText);
-			if (nonLoopback && recoveredText) await deliverAssistantText(recoveredText, "terminal");
+			if (nonLoopback && recoveredText)
+				await deliverAssistantText(recoveredText, "terminal", priorTerminalPlanSealed === true);
 			if (nonLoopback && assistantDeliveryStarted)
 				options.database.transaction((tx) =>
 					options.database.inbox.contextCommitWindow(tx, key, contextMessageIds, contextOmissionRevision),
@@ -6637,7 +6835,10 @@ function broadcastMonitorEvent(runtime: Runtime, payload: MonitorEventRecord): v
 function alertSilentOrigins(runtime: Runtime, alerter: OriginSilentAlerter): void {
 	let transitions: ReturnType<OriginSilentAlerter["sweep"]>;
 	try {
-		transitions = alerter.sweep(Date.now());
+		transitions = alerter.sweep(Date.now(), (delivery) => {
+			if (delivery.memoryIntentId) runtime.memory.enqueueExistingId(delivery.memoryIntentId);
+			broadcastDelivery(runtime, delivery.payload);
+		});
 	} catch (error) {
 		console.error(`origin silent sweep failed: ${diagnostic(error)}`);
 		return;
@@ -6852,6 +7053,44 @@ function resolveSpelledPost(target: OriginRef, origin: OriginRef, config: Gatewa
 export function resolvePostTarget(raw: string, origin: OriginRef, config: GatewayConfig): PostTargetResolution {
 	const spelled = spelledConversation(raw, origin, config);
 	return spelled ? resolveSpelledPost(spelled.target, origin, config) : { ok: false, reason: "invalid_origin_key" };
+}
+
+export interface SummonMirrorTarget {
+	readonly target: OriginRef;
+	readonly key: string;
+}
+
+/**
+ * The parent-channel mirror target for a thread-root summon turn, or undefined
+ * when mirroring does not apply. Requires, in order: a thread origin with a
+ * parent; the trigger message id spelling exactly the thread's own id (the
+ * the summon that opened the thread, never a follow-up turn in it); an opt-in
+ * `threadSummonMirror.channels` entry for that parent naming the summoner's
+ * author id (`platform:id` first, with a bare-id fallback only on Discord, same
+ * lookup as `channels`); and the same allowed-channel gate an explicit [POST:]
+ * target must pass (`resolveChannelPolicy`), so an unconfigured channel refuses
+ * a mirror exactly as it refuses a model-written post. Discord forum and media
+ * parents are thread-only and cannot receive an ordinary channel message, so
+ * they are refused before any mirror delivery is enqueued.
+ */
+export function resolveSummonMirrorTarget(
+	origin: OriginRef,
+	triggerMessageId: string,
+	summonerAuthorId: string | undefined,
+	config: GatewayConfig,
+): SummonMirrorTarget | undefined {
+	if (origin.kind !== "thread" || !origin.parentId || triggerMessageId !== origin.conversationId) return undefined;
+	if (origin.platform === "discord" && (origin.threadParentType === "forum" || origin.threadParentType === "media"))
+		return undefined;
+	if (!summonerAuthorId) return undefined;
+	const channels = config.threadSummonMirror?.channels;
+	const mirrorPolicy =
+		channels?.[`${origin.platform}:${origin.parentId}`] ??
+		(origin.platform === "discord" ? channels?.[origin.parentId] : undefined);
+	if (!mirrorPolicy?.summonerAuthorIds.includes(summonerAuthorId)) return undefined;
+	const target: OriginRef = { platform: origin.platform, kind: "channel", conversationId: origin.parentId };
+	if (!resolveChannelPolicy(target, config)) return undefined;
+	return { target, key: originKey(target) };
 }
 
 /**

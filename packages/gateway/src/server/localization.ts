@@ -148,6 +148,24 @@ export function isLegacyTerminalFallbackNotice(text: string | undefined | null):
 	return typeof text === "string" && TERMINAL_FALLBACK_NOTICE_TEXTS.has(text);
 }
 
+/**
+ * Gateway-authored language-withholding notices persisted by versions before
+ * the outbound language guard was removed (#1061). Detection exists only so
+ * upgrade recovery never mirrors an old notice as a summon answer; current
+ * versions never render these notices.
+ */
+const LEGACY_LANGUAGE_WITHHELD_NOTICE_TEXTS: ReadonlySet<string> = new Set([
+	"[Language guard] A reply was withheld because it was not written in the conversation language. Please ask again if you still need it.",
+	"[Language guard] A post to another conversation was withheld because it was not written in the destination conversation's language. Please ask again if you still need it.",
+	"[언어 가드] 응답이 대화 언어(한국어)로 작성되지 않아 전송을 보류했습니다. 필요하면 다시 요청해 주세요.",
+	"[언어 가드] 다른 대화로 보내려던 게시물이 대상 대화의 언어(한국어)로 작성되지 않아 전송을 보류했습니다. 필요하면 다시 요청해 주세요.",
+]);
+
+/** True when the text is a legacy language-withholding notice from an older gateway version. */
+export function isLanguageWithheldNotice(text: string | undefined | null): boolean {
+	return typeof text === "string" && LEGACY_LANGUAGE_WITHHELD_NOTICE_TEXTS.has(text);
+}
+
 /** Get a catalog for the given locale, with English as fallback. */
 function getCatalog(locale: SupportedLocale | undefined): MessageCatalog {
 	if (locale === "ko") return KO_CATALOG;
