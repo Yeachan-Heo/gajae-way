@@ -264,9 +264,9 @@ export class DeliveryService {
 	}
 
 	/** Applies the age TTL, then returns replay candidates under the ledger retry and ACK policy. */
-	sweep(now = Date.now(), onConnect = false, redeliver = true): DeliverySweep {
+	sweep(now = Date.now(), onConnect = false, redeliver = true, accept?: (row: DeliveryRow) => boolean): DeliverySweep {
 		const expired = this.expireStale(DELIVERY_FRESHNESS_MS, now);
-		return { payloads: redeliver ? this.#redeliveries(now, onConnect) : [], expired };
+		return { payloads: redeliver ? this.#redeliveries(now, onConnect, accept) : [], expired };
 	}
 	requeue(deliveryId?: string, since?: string): DeliveryRequeue {
 		if ((deliveryId === undefined) === (since === undefined))
@@ -297,8 +297,8 @@ export class DeliveryService {
 	status() {
 		return this.counts();
 	}
-	#redeliveries(now = Date.now(), ignoreBackoff = false): ChatMessagePayload[] {
-		const rows = this.listUndelivered(DELIVERY_FRESHNESS_MS, now, ignoreBackoff);
+	#redeliveries(now = Date.now(), ignoreBackoff = false, accept?: (row: DeliveryRow) => boolean): ChatMessagePayload[] {
+		const rows = this.listUndelivered(DELIVERY_FRESHNESS_MS, now, ignoreBackoff).filter(accept ?? (() => true));
 		if (rows.some((row) => isPostDeliveryId(row.deliveryId))) {
 			this.#store.transaction((tx) => {
 				for (const row of rows) this.#repairPostContext(tx, row);

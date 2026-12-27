@@ -1287,6 +1287,167 @@ test("startup hello delivery sweep waits for monitor recovery validation", async
 	}
 });
 
+test("unrelated pending reply replays and survives expiry while monitor recovery is delayed", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-unrelated-reply-race-"));
+	const database = await Store.open(join(directory, "gateway.db"));
+	let server: Awaited<ReturnType<typeof startUnixServer>> | undefined;
+	let client: Awaited<ReturnType<typeof connectSocket>> | undefined;
+	const originalReconcile = MonitorPropagator.prototype.reconcile;
+	const gate = Promise.withResolvers<void>();
+	let recoveryEntered = false;
+	const reconcileSpy = spyOn(MonitorPropagator.prototype, "reconcile").mockImplementation(async function (
+		this: MonitorPropagator,
+	) {
+		if (!recoveryEntered) {
+			recoveryEntered = true;
+			await gate.promise;
+		}
+		return originalReconcile.call(this);
+	});
+	const target = { platform: "discord", kind: "channel", conversationId: "unrelated-reply-race-room" } as const;
+	const monitorDeliveryId = crypto.randomUUID();
+	const monitorBatchId = crypto.randomUUID();
+	const ordinaryDeliveryId = crypto.randomUUID();
+	const ordinaryTurnId = crypto.randomUUID();
+	const ordinaryReply = "Ordinary reply must not wait for monitor recovery.";
+	try {
+		const registry = new MonitorRegistry(database);
+		const monitor = registry.add({
+			name: "unrelated-reply-race",
+			trigger: { kind: "cron", schedule: "*/5 * * * *" },
+			eventTypes: ["deploy.blocked"],
+			reportTo: target,
+			publication: { kind: "target", target: { origin: target } },
+		});
+		const eventId = crypto.randomUUID();
+		const note = "요약을 한국어로 전달했습니다.";
+		database.transaction((tx) => {
+			database.monitors.eventCreate(tx, {
+				eventId,
+				monitorId: monitor.monitorId,
+				eventType: "deploy.blocked",
+				payloadJson: "{}",
+				firedAt: new Date().toISOString(),
+			});
+			expect(database.monitors.authorFenced(tx, eventId, "", note, false)).toBe(true);
+			database.core.metaSet(
+				`monitor_language_contract:${eventId}`,
+				JSON.stringify({ locale: "en", originKey: originKey(target) }),
+			);
+			database.monitors.eventUpdate(tx, eventId, "authored", monitorBatchId);
+			expect(
+				database.outbox.enqueue(tx, {
+					deliveryId: monitorDeliveryId,
+					turnId: monitorBatchId,
+					originKey: originKey(target),
+					payloadJson: JSON.stringify({
+						turnId: monitorBatchId,
+						origin: target,
+						role: "assistant",
+						text: note,
+						final: true,
+						deliveryId: monitorDeliveryId,
+					} satisfies ChatMessagePayload),
+				}),
+			).toBe(true);
+		});
+		const socketPath = join(directory, "gateway.sock");
+		server = await startUnixServer({
+			config: {
+				schemaVersion: 1,
+				home: directory,
+				gjc: { agentDir: join(directory, "agent") },
+				configPath: join(directory, "config.json"),
+				socketPath,
+				dbPath: join(directory, "gateway.db"),
+				logVerbosity: "info",
+			},
+			database,
+			sessionPort: sessionPortFromScript({
+				bind: async () => ({ sessionId: "unrelated-reply-race-session" }),
+				respond: async () => "[]",
+			}),
+			onStop: () => {},
+			monitorStartup: async () => {},
+			deliverySweepIntervalMs: 25,
+			reconcileIntervalMs: 60_000,
+		});
+		await waitForCondition(() => recoveryEntered);
+		const staleAt = new Date(Date.now() - (24 * 60 * 60_000 - 1_000)).toISOString();
+		database.transaction((tx) => {
+			expect(
+				database.outbox.enqueue(tx, {
+					deliveryId: ordinaryDeliveryId,
+					turnId: ordinaryTurnId,
+					originKey: originKey(target),
+					payloadJson: JSON.stringify({
+						turnId: ordinaryTurnId,
+						origin: target,
+						role: "assistant",
+						text: ordinaryReply,
+						final: true,
+						deliveryId: ordinaryDeliveryId,
+					} satisfies ChatMessagePayload),
+				}),
+			).toBe(true);
+			database.core
+				.groupDb("outbox")
+				.prepare("UPDATE deliveries SET created_at = ? WHERE delivery_id = ?")
+				.run(tx, staleAt, ordinaryDeliveryId);
+		});
+		client = await connectSocket(socketPath);
+		client.send({
+			v: "0.1",
+			type: "hello",
+			payload: { supportedVersions: ["0.1"], adapter: { platform: "discord" } },
+		});
+		await waitForCondition(() => client!.frames.some((frame) => frame.type === "negotiated"));
+		await waitForCondition(() =>
+			client!.frames.some(
+				(frame) =>
+					frame.type === "event" && frame.event === "chat.message" && frame.payload?.deliveryId === ordinaryDeliveryId,
+			),
+		);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "confirm-ordinary",
+			verb: "delivery.confirm",
+			params: { deliveryId: ordinaryDeliveryId },
+		});
+		await waitForCondition(() => client!.frames.some((frame) => frame.id === "confirm-ordinary"));
+		// Cross the 24-hour freshness limit while monitor recovery is still blocked.
+		await Bun.sleep(1_200);
+		expect(database.outbox.get(ordinaryDeliveryId)?.state).toBe("confirmed");
+		expect(
+			client.frames.some(
+				(frame) =>
+					frame.type === "event" && frame.event === "chat.message" && frame.payload?.deliveryId === monitorDeliveryId,
+			),
+		).toBe(false);
+		expect(database.outbox.get(monitorDeliveryId)?.state).toBe("pending");
+		gate.resolve();
+		await waitForCondition(() =>
+			client!.frames.some(
+				(frame) =>
+					frame.type === "event" && frame.event === "chat.message" && frame.payload?.deliveryId === monitorDeliveryId,
+			),
+		);
+		const monitorMessage = client.frames.find(
+			(frame) =>
+				frame.type === "event" && frame.event === "chat.message" && frame.payload?.deliveryId === monitorDeliveryId,
+		);
+		expect(monitorMessage?.payload?.text).toBe(EN_CATALOG["reply.withheld.language"]);
+	} finally {
+		gate.resolve();
+		reconcileSpy.mockRestore();
+		client?.socket.end();
+		await server?.stop();
+		database.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 test("a concurrent reconcile caller waits for the active pass to validate pending deliveries", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-reconcile-overlap-"));
 	try {

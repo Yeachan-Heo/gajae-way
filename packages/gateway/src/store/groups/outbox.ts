@@ -102,6 +102,39 @@ export interface UnsettledDeliveryRow {
 const DELIVERY_COLUMNS =
 	"delivery_id, turn_id, origin_key, payload_json, coordinator_origin_key, state, attempts, created_at, updated_at, last_error";
 
+export type MonitorRecoveryDeliveryClass = "monitor" | "unrelated" | "unclassified";
+
+export interface MonitorDeliveryLinkage {
+	readonly turnIds: ReadonlySet<string>;
+	readonly deliveryIds: ReadonlySet<string>;
+}
+
+/**
+ * Classify a delivery row against durable monitor-batch ownership. Monitor rows
+ * and rows that cannot be safely classified stay gated while startup monitor
+ * recovery is unresolved; only rows established as unrelated may replay.
+ */
+export function classifyDeliveryForMonitorRecovery(
+	row: DeliveryRow,
+	linkage: MonitorDeliveryLinkage,
+): MonitorRecoveryDeliveryClass {
+	if (linkage.turnIds.has(row.turnId) || linkage.deliveryIds.has(row.deliveryId)) return "monitor";
+	if (!row.turnId.trim()) return "unclassified";
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(row.payloadJson);
+	} catch {
+		return "unclassified";
+	}
+	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return "unclassified";
+	const payload = parsed as { readonly turnId?: unknown; readonly origin?: unknown };
+	if (payload.turnId !== row.turnId) return "unclassified";
+	if (typeof payload.origin === "object" && payload.origin !== null && !Array.isArray(payload.origin)) {
+		if ((payload.origin as { readonly platform?: unknown }).platform === "monitor") return "monitor";
+	}
+	return "unrelated";
+}
+
 /** Persistence and retry policy for the durable delivery outbox. */
 export class OutboxGroup {
 	readonly #db: GroupDb;
@@ -546,6 +579,42 @@ export class OutboxGroup {
 
 	hasForTurn(turnId: string): boolean {
 		return this.#db.prepare("SELECT 1 FROM deliveries WHERE turn_id = ? LIMIT 1").get(turnId) != null;
+	}
+
+	/**
+	 * Durable turn and delivery identities owned by monitor batches. Used to keep
+	 * unvalidated monitor payloads gated during startup recovery without holding
+	 * ordinary deliveries. Unreadable legacy rows remain conservatively held.
+	 */
+	monitorDeliveryLinkage(): MonitorDeliveryLinkage {
+		const turnIds = new Set<string>();
+		for (const row of this.#db
+			.prepare("SELECT DISTINCT batch_id FROM monitor_events WHERE batch_id IS NOT NULL AND batch_id <> ''")
+			.all() as Array<{ batch_id: string }>)
+			turnIds.add(row.batch_id);
+		for (const row of this.#db
+			.prepare("SELECT value FROM meta WHERE key GLOB 'monitor_authoring_turn:*'")
+			.all() as Array<{ value: string }>) {
+			try {
+				const pointer = JSON.parse(row.value) as {
+					readonly opRef?: unknown;
+					readonly sessionId?: unknown;
+					readonly eventIds?: unknown;
+				};
+				if (typeof pointer.opRef === "string" && pointer.opRef) turnIds.add(pointer.opRef);
+				if (typeof pointer.sessionId === "string" && pointer.sessionId) turnIds.add(pointer.sessionId);
+				if (Array.isArray(pointer.eventIds))
+					for (const eventId of pointer.eventIds) if (typeof eventId === "string" && eventId) turnIds.add(eventId);
+			} catch {
+				// Malformed pointers are ignored here; unknown rows stay held as unclassified.
+			}
+		}
+		const deliveryIds = new Set<string>();
+		for (const row of this.#db
+			.prepare("SELECT delivery_id FROM monitor_delivery_facts UNION SELECT delivery_id FROM monitor_fact_reservations")
+			.all() as Array<{ delivery_id: string }>)
+			deliveryIds.add(row.delivery_id);
+		return { turnIds, deliveryIds };
 	}
 
 	/** Queued, not-yet-sent deliveries for one turn; recovery validates them before replay. */

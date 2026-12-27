@@ -162,7 +162,7 @@ import {
 	terminalDeliveryIds,
 } from "../store/groups/inbox";
 import type { MonitorEventStage } from "../store/groups/monitors";
-import type { DeliveryRow, ExpiredDeliveryRow } from "../store/groups/outbox";
+import { classifyDeliveryForMonitorRecovery, type DeliveryRow, type ExpiredDeliveryRow } from "../store/groups/outbox";
 import { CoverageInputError, coveragePage } from "../store/monitor-coverage";
 import type { WriteTx } from "../store/tx";
 import { deriveActivity } from "./activity";
@@ -854,16 +854,23 @@ function beginMonitorRecovery(runtime: Runtime, reconcile: () => Promise<void>):
 	return recovery;
 }
 
+function monitorRecoveryReplayFilter(runtime: Runtime, database: Store): ((row: DeliveryRow) => boolean) | undefined {
+	if (runtime.monitorRecoverySettled) return undefined;
+	const linkage = database.outbox.monitorDeliveryLinkage();
+	return (row) => classifyDeliveryForMonitorRecovery(row, linkage) === "unrelated";
+}
+
 function replayDeliveries(
 	runtime: Runtime,
 	database: Store,
 	connections: readonly Connection[],
 	phase: "hello.delivery_sweep" | "monitor_recovery.delivery_sweep",
+	accept?: (row: DeliveryRow) => boolean,
 ): void {
 	const sweepStartedAt = performance.now();
 	const sweep = (() => {
 		try {
-			return runtime.delivery.sweep(Date.now(), true);
+			return runtime.delivery.sweep(Date.now(), true, true, accept);
 		} finally {
 			reportSlowHandler(phase, sweepStartedAt);
 		}
@@ -931,8 +938,11 @@ export async function startUnixServer(options: GatewayServerOptions): Promise<Ga
 		throw error;
 	}
 	// Catch-up admissions must supersede stale unattempted slots before recovery dispatches them.
-	// Hello delivery sweeps await this recovery so pending pre-upgrade rows are validated first.
+	// Unvalidated monitor rows stay gated until recovery settles; unrelated rows may replay.
 	runtime.monitorRecovery = beginMonitorRecovery(runtime, () => runtime.monitors.reconcile());
+	void runtime.monitorRecovery.then((settled) => {
+		if (settled) replayDeliveriesForConnectedAdapters(runtime, options.database);
+	});
 	let stopping = false;
 	let stopPromise: Promise<void> | undefined;
 	let listener: ReturnType<typeof Bun.listen>;
@@ -1082,6 +1092,9 @@ export function startStdioServer(options: GatewayServerOptions): GatewayServer {
 			return false;
 		}
 		return beginMonitorRecovery(runtime, () => runtime.monitors.reconcile());
+	});
+	void runtime.monitorRecovery.then((settled) => {
+		if (settled) replayDeliveriesForConnectedAdapters(runtime, options.database);
 	});
 	const pendingStdoutWrites = new Set<Promise<void>>();
 	const connection: Connection = {
@@ -1646,8 +1659,9 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		try {
 			// The age TTL runs with or without an adapter: an unsettled row must reach
 			// a terminal state even while nothing is connected to retry it (#171).
-			const connected = runtime.monitorRecoverySettled && [...connections].some((connection) => connection.negotiated);
-			const sweep = delivery.sweep(Date.now(), false, connected);
+			const connected = [...connections].some((connection) => connection.negotiated);
+			const replayFilter = connected ? monitorRecoveryReplayFilter(runtime, options.database) : undefined;
+			const sweep = delivery.sweep(Date.now(), false, connected, replayFilter);
 			for (const expired of sweep.expired) reportDeliveryExpired(runtime, options.database, expired, "age");
 			for (const payload of sweep.payloads) broadcastDelivery(runtime, payload);
 		} catch (error) {
@@ -2122,13 +2136,19 @@ async function handleFrame(
 			// configured adapter may legitimately share the probe's name.
 			if (connection.client?.name === "gajaeway-cli-status" && !connection.adapterDeclared) return;
 			// A pre-upgrade monitor row must be validated by startup recovery before an
-			// adapter hello can sweep and mark it inflight. If validation did not
-			// complete, leave replay gated instead of sweeping unvalidated payloads.
-			if (!(await runtime.monitorRecovery)) return;
+			// adapter hello can sweep and mark it inflight. Rows established as
+			// unrelated to monitor batches may replay immediately; monitor and
+			// unclassified rows stay gated until recovery settles.
 			// Only replay deliveries for the platform this connection verified on
 			// hello. Untyped and mismatched connections must not receive another
 			// platform's delivery or refresh its ACK/retry clock.
-			replayDeliveries(runtime, options.database, [connection], "hello.delivery_sweep");
+			replayDeliveries(
+				runtime,
+				options.database,
+				[connection],
+				"hello.delivery_sweep",
+				monitorRecoveryReplayFilter(runtime, options.database),
+			);
 			return;
 		}
 		if (frame.type === "request") {
@@ -2571,12 +2591,21 @@ async function handleRequest(
 				throw new ProtocolError("invalid_params", "deliveryId must be a non-empty string");
 			const since = hasSince ? parseReceivedAt(params.since) : undefined;
 			// Manual redelivery must not bypass pending-payload validation: while
-			// startup recovery is unresolved or failed, leave queued rows untouched.
-			if (!(await runtime.monitorRecovery))
-				throw new ProtocolError(
-					"verb_failed",
-					"monitor recovery has not validated pending deliveries; redelivery is gated",
-				);
+			// startup recovery is unresolved or failed, leave queued monitor or
+			// unclassified rows untouched. Unrelated rows may be requeued immediately.
+			if (!runtime.monitorRecoverySettled) {
+				const target = hasDeliveryId ? runtime.delivery.get(params.deliveryId as string) : undefined;
+				const gated =
+					target === undefined
+						? !hasDeliveryId
+						: classifyDeliveryForMonitorRecovery(target, options.database.outbox.monitorDeliveryLinkage()) !==
+							"unrelated";
+				if (gated && !(await runtime.monitorRecovery))
+					throw new ProtocolError(
+						"verb_failed",
+						"monitor recovery has not validated pending deliveries; redelivery is gated",
+					);
+			}
 			const result = runtime.delivery.requeue(hasDeliveryId ? (params.deliveryId as string) : undefined, since);
 			if (hasDeliveryId && result.requeued.length === 0 && !runtime.delivery.get(params.deliveryId as string))
 				throw new ProtocolError("invalid_params", "unknown deliveryId");
