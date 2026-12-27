@@ -4869,10 +4869,11 @@ async function createInboundTurnLifecycle(
 		const historyLines = historyEntries
 			.filter((entry) => !excludedHistoryIds.has(entry.messageId))
 			.filter((entry) => Date.parse(entry.receivedAt) >= historyCutoff)
-			.sort(
-				(left, right) =>
-					left.receivedAt.localeCompare(right.receivedAt) || left.messageId.localeCompare(right.messageId),
-			)
+			.sort((left, right) => {
+				const byTime = Date.parse(left.receivedAt) - Date.parse(right.receivedAt);
+				if (byTime !== 0) return byTime;
+				return left.messageId < right.messageId ? -1 : left.messageId > right.messageId ? 1 : 0;
+			})
 			.slice(-CONVERSATION_DIFF_MAX_ROWS)
 			.map((entry) => {
 				const escapedBody = escapeUntrustedContentDelimiters(
