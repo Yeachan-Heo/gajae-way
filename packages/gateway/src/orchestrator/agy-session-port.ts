@@ -584,6 +584,8 @@ export class AgySessionPort implements SessionPort {
 	readonly #maxPersistedTerminalOperations: number;
 	readonly #persistedTerminalOperationTtlMs: number;
 	readonly #pendingStarts = new Set<string>();
+	/** Sessions reserved by send() while asynchronous preparation has not yet accepted. */
+	readonly #preparingSends = new Map<string, symbol>();
 	/** Cancels accepted launches that are still waiting for a CLI pool slot. */
 	readonly #pendingLaunches = new Map<string, AbortController>();
 	readonly #producerFences = new Map<string, ProducerFence>();
@@ -841,17 +843,35 @@ export class AgySessionPort implements SessionPort {
 			input.sendDeadlineAtMs ?? Number.POSITIVE_INFINITY,
 			observation?.deadlineAtMs ?? Number.POSITIVE_INFINITY,
 		);
+		const reservation = Symbol("agy-send-preparation");
 		for (;;) {
 			if (this.#sessionProducerFence(input.sessionId)) {
 				await this.#settleProducerFences(input.sessionId);
 			}
+			rejectExpired();
+			// A concurrent send with the same opRef may have accepted while we waited.
+			const accepted = this.#operations.get(opKey);
+			if (accepted) {
+				return {
+					sessionId: accepted.sessionId,
+					operationRef: accepted.opRef,
+					commandId: accepted.commandId,
+					turnId: accepted.turnId,
+					acceptedAt: new Date(accepted.acceptedAt).toISOString(),
+					taskKey: accepted.opRef,
+				};
+			}
 			if (
 				!this.#activeTurns.has(input.sessionId) &&
 				!this.#pendingStarts.has(input.sessionId) &&
-				!this.#sessionProducerFence(input.sessionId)
-			)
+				!this.#sessionProducerFence(input.sessionId) &&
+				!this.#preparingSends.has(input.sessionId)
+			) {
+				// Reserve the session before the first asynchronous preparation step so
+				// overlapping sends cannot both pass the busy check and launch a turn.
+				this.#preparingSends.set(input.sessionId, reservation);
 				break;
-			rejectExpired();
+			}
 			if (this.#now() >= busyDeadline) {
 				throw new GjcCliError("agy session is busy with an active turn", 1, "", {
 					code: "busy",
@@ -860,135 +880,140 @@ export class AgySessionPort implements SessionPort {
 			}
 			await this.#sleep(Math.min(BUSY_POLL_MS, Math.max(10, busyDeadline - this.#now())));
 		}
-		rejectExpired();
 
-		const turnEnv = this.#buildTurnEnv(owned.originKey, owned.epoch);
-		const transport = this.#config.transport ?? "per-turn";
-		const inputModel = input.model === undefined ? undefined : await this.#validatedSelection(input.model);
-		const rawSelection = inputModel ?? this.#getSessionModel(input.sessionId);
-		const selection = rawSelection === undefined ? undefined : await this.#validatedSelection(rawSelection);
-		if (selection !== undefined && (inputModel !== undefined || !Bun.deepEquals(selection, rawSelection))) {
-			this.#setSessionModel(input.sessionId, selection);
-		}
-
-		// Stage inbound images (if any) before invoking beforeWrite so any fs error fails cleanly pre-submission.
-		const staged = await this.#stageImages(input.opRef, input.images);
-		const promptText = composeAgyPrompt(input, staged.paths);
-		if (transport === "persistent" && staged.dir !== undefined) {
-			// Image turns need `--add-dir`, which the resident stream-json worker cannot
-			// take. Retire the idle worker before the per-turn fallback: a resident
-			// worker holds its CLI pool slot for its whole lifetime, so leaving it
-			// resident would queue the fallback behind this session's own worker.
-			await this.#closePersistentWorker(input.sessionId);
-		}
-
-		const acceptedAt = this.#now();
-		const commandId = `agy-cmd-${randomUUID()}`;
-		const turnId = `agy-turn-${randomUUID()}`;
-		const { model, effort } = resolveAgyModelAndEffort(selection, this.#config.effort);
-		let producerToken: string = randomUUID();
-		let producerPid: number | undefined;
-		if (transport === "persistent" && staged.dir === undefined) {
-			const worker = this.#persistentWorkers.get(input.sessionId);
-			if (worker && !worker.closed && worker.modelKey === `${model ?? ""}:${effort ?? ""}`) {
-				producerToken = worker.producerToken;
-				producerPid = worker.child.pid;
-			}
-		}
-		let resolveCompletion!: () => void;
-		const completion = new Promise<void>((res) => {
-			resolveCompletion = res;
-		});
-		const record: AgyOperationRecord = {
-			sessionId: input.sessionId,
-			repo,
-			opRef: input.opRef,
-			commandId,
-			turnId,
-			acceptedAt,
-			startedAt: acceptedAt,
-			lastActivityAt: acceptedAt,
-			...(producerPid === undefined ? {} : { pid: producerPid }),
-			producerToken,
-			status: "in_flight",
-			submitted: false,
-			completion,
-			resolveCompletion,
-		};
-		let intentPersisted = false;
 		try {
-			// Recheck after asynchronous staging, immediately before the acceptance/write fence.
-			rejectExpired();
-			// Durably record the operation intent BEFORE crossing the caller's
-			// send-attempt boundary. A restart can then reconcile this op, and a
-			// persistence failure fails closed without invoking beforeWrite.
-			this.#persistOp(record);
-			intentPersisted = true;
-			// Durable pre-write fence required by PersonaSessionManager & MonitorPropagator.
-			input.beforeWrite?.();
-		} catch (error) {
-			if (intentPersisted) {
-				try {
-					this.#database.core.metaDelete(agyOperationMetaKey(input.sessionId, input.opRef));
-				} catch {
-					/* the store is already failing; recovery still sees submitted=false */
+			const turnEnv = this.#buildTurnEnv(owned.originKey, owned.epoch);
+			const transport = this.#config.transport ?? "per-turn";
+			const inputModel = input.model === undefined ? undefined : await this.#validatedSelection(input.model);
+			const rawSelection = inputModel ?? this.#getSessionModel(input.sessionId);
+			const selection = rawSelection === undefined ? undefined : await this.#validatedSelection(rawSelection);
+			if (selection !== undefined && (inputModel !== undefined || !Bun.deepEquals(selection, rawSelection))) {
+				this.#setSessionModel(input.sessionId, selection);
+			}
+
+			// Stage inbound images (if any) before invoking beforeWrite so any fs error fails cleanly pre-submission.
+			const staged = await this.#stageImages(input.opRef, input.images);
+			const promptText = composeAgyPrompt(input, staged.paths);
+			if (transport === "persistent" && staged.dir !== undefined) {
+				// Image turns need `--add-dir`, which the resident stream-json worker cannot
+				// take. Retire the idle worker before the per-turn fallback: a resident
+				// worker holds its CLI pool slot for its whole lifetime, so leaving it
+				// resident would queue the fallback behind this session's own worker.
+				await this.#closePersistentWorker(input.sessionId);
+			}
+
+			const acceptedAt = this.#now();
+			const commandId = `agy-cmd-${randomUUID()}`;
+			const turnId = `agy-turn-${randomUUID()}`;
+			const { model, effort } = resolveAgyModelAndEffort(selection, this.#config.effort);
+			let producerToken: string = randomUUID();
+			let producerPid: number | undefined;
+			if (transport === "persistent" && staged.dir === undefined) {
+				const worker = this.#persistentWorkers.get(input.sessionId);
+				if (worker && !worker.closed && worker.modelKey === `${model ?? ""}:${effort ?? ""}`) {
+					producerToken = worker.producerToken;
+					producerPid = worker.child.pid;
 				}
 			}
-			if (staged.dir) await rm(staged.dir, { recursive: true, force: true }).catch(() => {});
-			throw error;
-		}
-		this.#operations.set(opKey, record);
-		let sessionOps = this.#sessionOperations.get(input.sessionId);
-		if (!sessionOps) {
-			sessionOps = [];
-			this.#sessionOperations.set(input.sessionId, sessionOps);
-		}
-		sessionOps.push(record);
-
-		const agyConversationId = this.#getAgyConversationId(input.sessionId);
-		this.#pendingStarts.add(input.sessionId);
-		const launch = new AbortController();
-		this.#pendingLaunches.set(input.sessionId, launch);
-
-		// Yield one microtask so callers finish recording `turnAccept` and `tail.correlate`
-		// before fast or cached streams emit `agent_start` / `agent_end`.
-		queueMicrotask(() => {
-			if (transport === "persistent" && staged.dir === undefined) {
-				void this.#runPersistentTurn(
-					record,
-					promptText,
-					repo,
-					agyConversationId,
-					model,
-					effort,
-					turnEnv,
-					input.relay,
-					launch,
-				);
-			} else {
-				void this.#runPerTurn(
-					record,
-					promptText,
-					repo,
-					agyConversationId,
-					model,
-					effort,
-					staged.dir,
-					turnEnv,
-					input.relay,
-					launch,
-				);
+			let resolveCompletion!: () => void;
+			const completion = new Promise<void>((res) => {
+				resolveCompletion = res;
+			});
+			const record: AgyOperationRecord = {
+				sessionId: input.sessionId,
+				repo,
+				opRef: input.opRef,
+				commandId,
+				turnId,
+				acceptedAt,
+				startedAt: acceptedAt,
+				lastActivityAt: acceptedAt,
+				...(producerPid === undefined ? {} : { pid: producerPid }),
+				producerToken,
+				status: "in_flight",
+				submitted: false,
+				completion,
+				resolveCompletion,
+			};
+			let intentPersisted = false;
+			try {
+				// Recheck after asynchronous staging, immediately before the acceptance/write fence.
+				rejectExpired();
+				// Durably record the operation intent BEFORE crossing the caller's
+				// send-attempt boundary. A restart can then reconcile this op, and a
+				// persistence failure fails closed without invoking beforeWrite.
+				this.#persistOp(record);
+				intentPersisted = true;
+				// Durable pre-write fence required by PersonaSessionManager & MonitorPropagator.
+				input.beforeWrite?.();
+			} catch (error) {
+				if (intentPersisted) {
+					try {
+						this.#database.core.metaDelete(agyOperationMetaKey(input.sessionId, input.opRef));
+					} catch {
+						/* the store is already failing; recovery still sees submitted=false */
+					}
+				}
+				if (staged.dir) await rm(staged.dir, { recursive: true, force: true }).catch(() => {});
+				throw error;
 			}
-		});
+			this.#operations.set(opKey, record);
+			let sessionOps = this.#sessionOperations.get(input.sessionId);
+			if (!sessionOps) {
+				sessionOps = [];
+				this.#sessionOperations.set(input.sessionId, sessionOps);
+			}
+			sessionOps.push(record);
 
-		return {
-			sessionId: input.sessionId,
-			operationRef: input.opRef,
-			commandId,
-			turnId,
-			acceptedAt: new Date(acceptedAt).toISOString(),
-			taskKey: input.opRef,
-		};
+			const agyConversationId = this.#getAgyConversationId(input.sessionId);
+			this.#pendingStarts.add(input.sessionId);
+			const launch = new AbortController();
+			this.#pendingLaunches.set(input.sessionId, launch);
+
+			// Yield one microtask so callers finish recording `turnAccept` and `tail.correlate`
+			// before fast or cached streams emit `agent_start` / `agent_end`.
+			queueMicrotask(() => {
+				if (transport === "persistent" && staged.dir === undefined) {
+					void this.#runPersistentTurn(
+						record,
+						promptText,
+						repo,
+						agyConversationId,
+						model,
+						effort,
+						turnEnv,
+						input.relay,
+						launch,
+					);
+				} else {
+					void this.#runPerTurn(
+						record,
+						promptText,
+						repo,
+						agyConversationId,
+						model,
+						effort,
+						staged.dir,
+						turnEnv,
+						input.relay,
+						launch,
+					);
+				}
+			});
+
+			return {
+				sessionId: input.sessionId,
+				operationRef: input.opRef,
+				commandId,
+				turnId,
+				acceptedAt: new Date(acceptedAt).toISOString(),
+				taskKey: input.opRef,
+			};
+		} finally {
+			if (this.#preparingSends.get(input.sessionId) === reservation) {
+				this.#preparingSends.delete(input.sessionId);
+			}
+		}
 	}
 
 	async steer(input: SessionSteerInput): Promise<void> {

@@ -3490,6 +3490,171 @@ describe("AgySessionPort", () => {
 		}
 	});
 
+	test("overlapping sends with the same opRef accept and run one turn", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-concurrent-op-"));
+		const workspace = join(home, "workspace");
+		const invocations: FakeTurnInvocation[] = [];
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+			spawn: makeFakeAgySpawn(invocations, () => ({ reply: "ok" })),
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store = await Store.open(join(home, "gateway.db"), { authority });
+		try {
+			const port = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+				sleep: async () => {},
+			});
+			const binding = await port.bind({ originKey: "slack/dm/CONCURRENT-OP", epoch: 1, repo: workspace });
+			const input = {
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "only once",
+				opRef: "gw-concurrent-op-1",
+			};
+			const [first, second] = await Promise.all([port.send(input), port.send(input)]);
+			expect(second.commandId).toBe(first.commandId);
+			expect(second.turnId).toBe(first.turnId);
+			const deadline = Date.now() + 1_000;
+			let status = await port.status({ sessionId: binding.sessionId, repo: workspace, opRef: input.opRef });
+			while (status.status.status === "in_flight" && Date.now() < deadline) {
+				await Bun.sleep(1);
+				status = await port.status({ sessionId: binding.sessionId, repo: workspace, opRef: input.opRef });
+			}
+			expect(status.status.status).toBe("terminal_ok");
+			expect(invocations).toHaveLength(1);
+			expect(invocations[0]?.stdinLines.filter((line) => line.includes("only once"))).toHaveLength(1);
+			await client.stop();
+		} finally {
+			store.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("overlapping sends with different opRefs do not start competing turns", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-concurrent-refs-"));
+		const workspace = join(home, "workspace");
+		const fake = makeSilentAgySpawn();
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+			spawn: fake.spawn,
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store = await Store.open(join(home, "gateway.db"), { authority });
+		try {
+			const port = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+			});
+			const binding = await port.bind({ originKey: "slack/dm/CONCURRENT-REFS", epoch: 1, repo: workspace });
+			const results = await Promise.allSettled([
+				port.send({
+					sessionId: binding.sessionId,
+					repo: workspace,
+					text: "first",
+					opRef: "gw-concurrent-a",
+					busyWaitMs: 50,
+				}),
+				port.send({
+					sessionId: binding.sessionId,
+					repo: workspace,
+					text: "second",
+					opRef: "gw-concurrent-b",
+					busyWaitMs: 50,
+				}),
+			]);
+			const fulfilled = results.filter((result) => result.status === "fulfilled");
+			const rejected = results.filter((result) => result.status === "rejected");
+			expect(fulfilled).toHaveLength(1);
+			expect(rejected).toHaveLength(1);
+			const reason = (rejected[0] as PromiseRejectedResult).reason;
+			expect(reason).toBeInstanceOf(GjcCliError);
+			expect((reason as GjcCliError).details).toEqual({ code: "busy", refused: true });
+			expect(fake.invocations).toHaveLength(1);
+			fake.releases[0]?.("done");
+			await client.stop();
+		} finally {
+			store.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("releases the session reservation after a pre-acceptance preparation failure", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-prep-retry-"));
+		const workspace = join(home, "workspace");
+		const invocations: FakeTurnInvocation[] = [];
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+			spawn: makeFakeAgySpawn(invocations, () => ({ reply: "recovered" })),
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store = await Store.open(join(home, "gateway.db"), { authority });
+		try {
+			const port = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+			});
+			const binding = await port.bind({ originKey: "slack/dm/PREP-RETRY", epoch: 1, repo: workspace });
+			const turnDir = join(homeLayout(home).agyTempDir, "gw-prep-fail-1");
+			await mkdir(homeLayout(home).agyTempDir, { recursive: true });
+			await Bun.write(turnDir, "not a directory");
+			const images = [{ mimeType: "image/jpeg" as const, data: Buffer.from("fake-jpg").toString("base64") }];
+			await expect(
+				port.send({
+					sessionId: binding.sessionId,
+					repo: workspace,
+					text: "first attempt",
+					opRef: "gw-prep-fail-1",
+					images,
+				}),
+			).rejects.toThrow();
+			expect(invocations).toHaveLength(0);
+			await rm(turnDir, { force: true });
+			await port.send({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "retry after failure",
+				opRef: "gw-prep-fail-1",
+				images,
+			});
+			const deadline = Date.now() + 1_000;
+			let status = await port.status({ sessionId: binding.sessionId, repo: workspace, opRef: "gw-prep-fail-1" });
+			while (status.status.status === "in_flight" && Date.now() < deadline) {
+				await Bun.sleep(1);
+				status = await port.status({ sessionId: binding.sessionId, repo: workspace, opRef: "gw-prep-fail-1" });
+			}
+			expect(status.status.status).toBe("terminal_ok");
+			expect(invocations).toHaveLength(1);
+			expect(invocations[0]?.stdinLines.some((line) => line.includes("retry after failure"))).toBe(true);
+			await client.stop();
+		} finally {
+			store.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
 	test("persists the agy operation intent before beforeWrite and fails closed on persistence errors", async () => {
 		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-intent-order-"));
 		const workspace = join(home, "workspace");
