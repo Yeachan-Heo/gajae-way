@@ -53,8 +53,8 @@ import {
 	RelayHelloError,
 	RelayRefusedError,
 } from "../orchestrator/tail-runner";
-import { checkKanaGuard, conversationLanguageInstruction } from "../server/language-guard";
-import { LocalizationResolver, type SupportedLocale } from "../server/localization";
+import { conversationLanguageInstruction } from "../server/conversation-language";
+import { LocalizationResolver } from "../server/localization";
 import { BrokerAuthorityError, type Store } from "../store";
 import { isBrokerPromptBusyRefusal } from "../store/groups/bindings";
 import {
@@ -1941,8 +1941,6 @@ export class MonitorPropagator {
 			// session is still the live one.
 			let boundSessionId: string | undefined;
 			let boundSessionEpoch: number | undefined;
-			let dispatchLanguage: SupportedLocale | undefined;
-			let dispatchLanguageOrigin: string | undefined;
 			let dispatchPhase = "bind";
 			let dispatchOperation: string | undefined;
 			let dispatchOperationArgs: Record<string, unknown> | undefined;
@@ -2366,7 +2364,7 @@ export class MonitorPropagator {
 								this.#database.monitors.eventFencedSetProcedure(tx, row.event_id, leaseId, versionsJson, now());
 						});
 					}
-					// A published note is judged by its publication audience, not by an
+					// A published note is written for its publication audience, not for an
 					// independently pinned internal reportTo conversation. Only a monitor
 					// with no external publication falls back to reportTo for language.
 					const publicationTarget = resolvePublicationTarget(monitor, this.#ownerTarget)?.origin;
@@ -2375,8 +2373,6 @@ export class MonitorPropagator {
 						? this.#database.inbox.latestHumanBody(originKey(languageTarget))
 						: undefined;
 					const sampledLanguage = languageTarget ? this.#localization.resolveLocale(languageSample) : undefined;
-					dispatchLanguage = sampledLanguage;
-					dispatchLanguageOrigin = languageTarget ? originKey(languageTarget) : undefined;
 					const languageInstruction = sampledLanguage ? conversationLanguageInstruction(sampledLanguage) : undefined;
 					const prompt = buildMonitorAuthoringPrompt({
 						guidance,
@@ -2397,17 +2393,6 @@ export class MonitorPropagator {
 					// the turn it started may still be running. Reuse its op-ref on retry.
 					const authoringEventIds = resumeTurn?.eventIds ?? claimed.map((row) => row.event_id);
 					const reusedOpRef = resumeTurn?.opRef ?? (await this.#reusableAuthoringTurn(authoringEventIds, sessionId));
-					if (reusedOpRef !== undefined) {
-						const storedLanguage = claimed
-							.map((row) =>
-								parseMonitorLanguageContract(this.#database.core.metaGet(languageContractKey(row.event_id))),
-							)
-							.find((contract) => contract !== undefined);
-						if (storedLanguage) {
-							dispatchLanguage = storedLanguage.locale;
-							dispatchLanguageOrigin = storedLanguage.originKey;
-						}
-					}
 					opRef = reusedOpRef ?? `gw-m-${batchId.replaceAll("-", "")}`;
 					// #742: Check if we should hold the pointer instead of overwriting it with a fresh opRef
 					let shouldThrowOutputPending = false;
@@ -2590,18 +2575,6 @@ export class MonitorPropagator {
 								this.#forgetAuthoringTurn(tx, [row.event_id], priorRaw);
 							}
 							this.#database.core.metaSet(authoringTurnKey(row.event_id), pendingTurn);
-							if (
-								dispatchLanguage !== undefined &&
-								(reusedOpRef === undefined ||
-									this.#database.core.metaGet(languageContractKey(row.event_id)) === undefined)
-							)
-								this.#database.core.metaSet(
-									languageContractKey(row.event_id),
-									JSON.stringify({
-										locale: dispatchLanguage,
-										...(dispatchLanguageOrigin ? { originKey: dispatchLanguageOrigin } : {}),
-									}),
-								);
 						}
 					});
 					dispatchPhase = "request";
@@ -2973,26 +2946,13 @@ export class MonitorPropagator {
 						const audience = originKey(origin);
 						const suppressed = new Set<string>();
 						const preparedAt = this.#now();
-						const targetLanguage =
-							dispatchLanguage !== undefined && dispatchLanguageOrigin === audience
-								? dispatchLanguage
-								: this.#localization.resolveLocale(this.#database.inbox.latestHumanBody(audience));
 						const payload = this.#database.transaction((tx) => {
 							for (const { event_id: eventId } of fenced) {
 								this.#database.core.assertNotQuarantined("monitor", eventId);
 								if (this.#database.monitors.eventLiveLeaseOwner(eventId, preparedAt) !== leaseId) return;
 							}
 							const safeNotes: string[] = [];
-							let withheldNotes = 0;
 							for (const { eventId, note } of validDeliveryEntries) {
-								const violation = checkKanaGuard(note, targetLanguage);
-								if (violation) {
-									withheldNotes++;
-									console.error(
-										`monitor language guard withheld note monitor=${monitor.monitorId} target=${audience} kana=${violation.kanaCount}/${violation.letterCount} ratio=${violation.kanaRatio.toFixed(3)}`,
-									);
-									continue;
-								}
 								const fact = facts.get(eventId);
 								if (
 									!fact ||
@@ -3011,9 +2971,6 @@ export class MonitorPropagator {
 								) {
 									suppressed.add(eventId);
 								}
-							}
-							if (withheldNotes > 0) {
-								safeNotes.push(this.#localization.renderForLocale("reply.withheld.language", targetLanguage));
 							}
 							if (!safeNotes.length) return;
 							const message = monitorDelivery(target, origin, batchId, deliveryId, safeNotes.join("\n"));
@@ -4665,23 +4622,7 @@ export class MonitorPropagator {
 					batchId = crypto.randomUUID();
 					const deliveryId = crypto.randomUUID();
 					const audience = originKey(target.origin);
-					const languageContract = parseMonitorLanguageContract(
-						this.#database.core.metaGet(languageContractKey(eventId)),
-					);
-					// A persisted locale belongs to the publication origin it was authored for.
-					// After retargeting, validate the stored output against the current target locale.
-					const targetLanguage =
-						languageContract?.originKey === audience
-							? languageContract.locale
-							: this.#localization.resolveLocale(this.#database.inbox.latestHumanBody(audience));
-					const violation = checkKanaGuard(storedOutput, targetLanguage);
-					let deliveredOutput = storedOutput;
-					if (violation) {
-						console.error(
-							`monitor language guard withheld note monitor=${monitor.monitorId} target=${audience} kana=${violation.kanaCount}/${violation.letterCount} ratio=${violation.kanaRatio.toFixed(3)}`,
-						);
-						deliveredOutput = this.#localization.renderForLocale("reply.withheld.language", targetLanguage);
-					} else if (
+					if (
 						storedFact &&
 						!this.#database.outbox.reserveMonitorFact(
 							tx,
@@ -4696,7 +4637,7 @@ export class MonitorPropagator {
 						this.#database.monitors.eventUpdate(tx, eventId, terminalStage);
 						return false;
 					}
-					recovered = monitorDelivery(target, target.origin, batchId, deliveryId, deliveredOutput);
+					recovered = monitorDelivery(target, target.origin, batchId, deliveryId, storedOutput);
 					this.#database.outbox.enqueue(
 						tx,
 						{
@@ -5336,27 +5277,6 @@ const AUTHORING_RECOVERY_CURSOR = "monitor_authoring_recovery_cursor";
 /** Durable pointer from an event to the authoring turn its last dispatch started (#187). */
 function authoringTurnKey(eventId: string): string {
 	return `monitor_authoring_turn:${eventId}`;
-}
-
-function languageContractKey(eventId: string): string {
-	return `monitor_language_contract:${eventId}`;
-}
-
-function parseMonitorLanguageContract(
-	raw: string | undefined,
-): { readonly locale: SupportedLocale; readonly originKey?: string } | undefined {
-	if (raw === undefined) return undefined;
-	try {
-		const parsed: unknown = JSON.parse(raw);
-		if (typeof parsed !== "object" || parsed === null) return undefined;
-		const record = parsed as { locale?: unknown; originKey?: unknown };
-		const locale = record.locale;
-		if (locale !== "en" && locale !== "ko") return undefined;
-		if (record.originKey !== undefined && typeof record.originKey !== "string") return undefined;
-		return { locale, ...(record.originKey === undefined ? {} : { originKey: record.originKey }) };
-	} catch {
-		return undefined;
-	}
 }
 
 function monitorRollHandoffKey(sessionOriginKey: string): string {
