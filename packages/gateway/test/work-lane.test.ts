@@ -4797,6 +4797,139 @@ test("a crash after held-wait abort acknowledgement preserves held_wait_exceeded
 	expect(f.notices[0]?.text).toContain("held_wait_exceeded");
 });
 
+test("recovery replays a held-wait abort intent that lost its outcome and preserves proof of stopped owned work", async () => {
+	const abortEntered = deferred<void>();
+	const releaseAbort = deferred<void>();
+	let opRef = "";
+	let cancelledTerminal = false;
+	const f = await fixture(
+		{ heldWaitLimitMs: 30, pollMs: 5 },
+		{
+			onSend: (input, port) => {
+				opRef = input.opRef;
+				port.emitNotice(input.sessionId, "awaited-jobs-wait", input.opRef);
+				return new Promise<void>(() => {});
+			},
+			onAbort: async (input) => {
+				// The broker applies the abort effect before the gateway stores its outcome.
+				cancelledTerminal = true;
+				abortEntered.resolve();
+				await releaseAbort.promise;
+				return { aborted: true, ownedWork: "stopped" };
+			},
+		},
+	);
+	const originalStatus = f.port.status.bind(f.port);
+	f.port.status = async (input) => {
+		if (cancelledTerminal && input.opRef === opRef)
+			return {
+				operationRef: input.opRef,
+				status: {
+					status: "terminal_ok",
+					clientRef: input.opRef,
+					commandId: `command-${input.opRef}`,
+					turnId: `turn-${input.opRef}`,
+					receiptState: "present",
+					outcome: { reason: "cancelled" },
+					startedAt: Date.now() - 1_000,
+					terminalAt: Date.now(),
+				},
+				summaryCompleted: true,
+			};
+		return originalStatus(input);
+	};
+	const result = await started(f, "a", origin);
+	await abortEntered.promise;
+	expect(f.db.work.workAttemptGet(result.opRef)?.heldWaitAbort?.outcome).toBeUndefined();
+	const restarting = f.restart();
+	await Bun.sleep(0);
+	releaseAbort.resolve();
+	await restarting;
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	// Recovery replayed the saved idempotency request (same abortSeq), proved owned
+	// work stopped, and relabelled the cancelled terminal instead of attempt_ended.
+	expect(f.port.aborts.filter((abort) => abort.abortSeq === 0)).toHaveLength(2);
+	expect(runtime.heldWaitAbort?.outcome).toBe("acknowledged");
+	expect(runtime.terminal?.reasonCode).toBe("held_wait_exceeded");
+	expect(f.job().attempts[0]?.endState).toBe("attempt_ended");
+	expect(f.notices).toHaveLength(1);
+	expect(f.notices[0]?.text).toContain("held_wait_exceeded");
+});
+
+test("an unresolved recovered held-wait abort fails closed and does not wake a parent sharing the checkout", async () => {
+	const abortEntered = deferred<void>();
+	const releaseAbort = deferred<void>();
+	let opRef = "";
+	let cancelledTerminal = false;
+	const f = await fixture(
+		{ allowNested: () => true, heldWaitLimitMs: 30, pollMs: 5, ownerTarget: () => origin },
+		{
+			onSend: (input, port) => {
+				if (input.opRef.startsWith("gw-work-child-")) {
+					opRef = input.opRef;
+					port.emitNotice(input.sessionId, "awaited-jobs-wait", input.opRef);
+					return new Promise<void>(() => {});
+				}
+			},
+			onAbort: async () => {
+				cancelledTerminal = true;
+				abortEntered.resolve();
+				await releaseAbort.promise;
+				return { aborted: true, ownedWork: "uncertain" };
+			},
+		},
+	);
+	const originalStatus = f.port.status.bind(f.port);
+	f.port.status = async (input) => {
+		if (cancelledTerminal && input.opRef === opRef)
+			return {
+				operationRef: input.opRef,
+				status: {
+					status: "terminal_ok",
+					clientRef: input.opRef,
+					commandId: `command-${input.opRef}`,
+					turnId: `turn-${input.opRef}`,
+					receiptState: "present",
+					outcome: { reason: "cancelled" },
+					startedAt: Date.now() - 1_000,
+					terminalAt: Date.now(),
+				},
+				summaryCompleted: true,
+			};
+		return originalStatus(input);
+	};
+	const parent = await f.manager.start({ name: "parent", text: "parent work", cwd: f.directory });
+	if (!parent.started) throw new Error("parent did not start");
+	f.port.complete(parent.opRef, "parent idle");
+	await until(() => f.db.work.workAttemptGet(parent.opRef)?.settledAt !== null);
+	const child = await f.manager.start({
+		name: "child",
+		text: "child work",
+		cwd: f.directory,
+		callerSessionId: parent.sessionId,
+	});
+	if (!child.started) throw new Error("child did not start");
+	await abortEntered.promise;
+	expect(f.db.work.workAttemptGet(child.opRef)?.heldWaitAbort?.outcome).toBeUndefined();
+	const restarting = f.restart();
+	await Bun.sleep(0);
+	releaseAbort.resolve();
+	await restarting;
+	await until(() => f.db.work.workAttemptGet(child.opRef)?.settledAt !== null);
+	const runtime = f.db.work.workAttemptGet(child.opRef)!;
+	expect(f.port.aborts.filter((abort) => abort.abortSeq === 0)).toHaveLength(2);
+	expect(runtime.heldWaitAbort?.outcome).toBeUndefined();
+	expect(runtime.terminal?.reasonCode).toBe("terminal_uncertain");
+	expect(f.job("child").state).toBe("awaiting_operator");
+	expect(f.job("child").attempts[0]?.endState).toBe("terminal_uncertain");
+	await Bun.sleep(50);
+	// The parent shares the checkout and stays idle; no report wake/steer may start it.
+	expect(f.job("parent").attempts).toHaveLength(1);
+	expect(f.port.sends.some((send) => send.opRef.includes("-lr-"))).toBe(false);
+	expect(f.port.steers).toHaveLength(0);
+});
+
 test("a held-wait failure without an acknowledged abort is not relabeled", async () => {
 	let opRef = "";
 	const f = await fixture(

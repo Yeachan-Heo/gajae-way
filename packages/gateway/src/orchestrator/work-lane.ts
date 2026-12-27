@@ -516,6 +516,12 @@ interface Observer {
 	/** gjc acknowledged `turn.abort` with `turn: "stopped"` and `ownedWork: "stopped"`. */
 	heldAbortAcknowledged?: boolean;
 	/**
+	 * Recovery found a durable held-wait abort intent whose outcome was never
+	 * persisted. It is unresolved until the saved idempotency request replays
+	 * with proof that owned work stopped; until then the lane fails closed.
+	 */
+	heldAbortUnresolved?: boolean;
+	/**
 	 * The abort stopped the turn but could not prove owned work terminated
 	 * (`ownedWork` was uncertain or absent). The lane is held for the operator
 	 * instead of settling as a continuable `attempt_ended`.
@@ -1277,6 +1283,18 @@ export class WorkLaneManager {
 		}
 		if (owner === null) return true;
 		return this.#laneOwnerMatchesCurrent(row.parent_name, owner);
+	}
+	#laneReportSourceHeldAbortUnresolved(row: LaneReportRow): boolean {
+		const direct = this.#attemptByOpRef(row.child_op_ref);
+		if (direct) return direct.heldWaitAbort !== undefined && direct.heldWaitAbort.outcome === undefined;
+		try {
+			const job = this.#job(row.child_name);
+			const event = job?.holdEvents?.find((entry) => entry.id === row.report_id);
+			const source = this.#attemptByOpRef(event?.opRef ?? job?.attempts.at(-1)?.opRef ?? null);
+			return source?.heldWaitAbort !== undefined && source.heldWaitAbort.outcome === undefined;
+		} catch {
+			return false;
+		}
 	}
 	#laneReportBlockedReason(row: LaneReportRow): "source_disposed" | "owner_mismatch" | undefined {
 		if (this.#db.work.laneReportChildDisposed(row.child_name)) return "source_disposed";
@@ -3776,6 +3794,7 @@ export class WorkLaneManager {
 			binding: binding ? { sessionId: binding.sessionId, epoch: binding.epoch } : undefined,
 			...(runtime.turnEndObservedAt ? { turnEndObservedAt: runtime.turnEndObservedAt } : {}),
 			...(heldWatchLost ? { heldWatchLost: true } : {}),
+			...(heldAbort && heldAbort.outcome === undefined ? { heldAbortUnresolved: true } : {}),
 			...(heldAbort?.outcome === "acknowledged" ? { heldAbortAcknowledged: true } : {}),
 			...(heldAbort?.outcome === "owned_uncertain" ? { heldAbortOwnedUnproven: true } : {}),
 			...(heldAbort?.outcome === "stale" ? { heldAbortStale: true } : {}),
@@ -3974,6 +3993,54 @@ export class WorkLaneManager {
 		if (!current || current.settledAt !== null) return false;
 		return this.#updateAttempt(opRef, current.version, { heldWaitAbort: intent }) !== undefined;
 	}
+	/**
+	 * Replays a recovered held-wait abort under the same saved idempotency key.
+	 * Only proof that owned work stopped resolves the missing outcome; anything
+	 * else (declined, unsupported, uncertain, transport failure) stays fail-closed.
+	 */
+	async #reconcileRecoveredHeldAbort(observer: Observer, runtime: WorkAttemptRuntime): Promise<void> {
+		const intent = runtime.heldWaitAbort;
+		if (!observer.heldAbortUnresolved || !intent || intent.outcome !== undefined || observer.heldAbortInFlight) return;
+		observer.heldAbortInFlight = true;
+		let outcome: Awaited<ReturnType<SessionPort["abortTurn"]>> | undefined;
+		let failure: unknown;
+		try {
+			outcome = await this.#port.abortTurn({
+				sessionId: runtime.sessionId,
+				repo: runtime.cwd,
+				opRef: runtime.opRef,
+				abortSeq: intent.abortSeq,
+				expectedTurnId: intent.expectedTurnId,
+				expectedHoldGeneration: intent.holdGeneration,
+			});
+		} catch (error) {
+			failure = error;
+		} finally {
+			observer.heldAbortInFlight = false;
+		}
+		if (!this.#writeCurrent(observer)) return;
+		if (outcome?.aborted === true && !outcome.conditionalUnsupported && outcome.ownedWork === "stopped") {
+			if (!this.#recordHeldWaitAbortOutcome(observer, "acknowledged")) return;
+			observer.heldAbortUnresolved = false;
+			observer.heldAbortAcknowledged = true;
+			observer.heldAbortFailures = 0;
+			console.error(
+				`work_held_wait_abort_reconciled opRef=${runtime.opRef} abortSeq=${intent.abortSeq} ownedWork=stopped`,
+			);
+			return;
+		}
+		observer.heldAbortFailures = (observer.heldAbortFailures ?? 0) + 1;
+		const reason = outcome
+			? outcome.conditionalUnsupported
+				? "conditional_unsupported"
+				: !outcome.aborted
+					? "no_effect"
+					: `ownedWork=${outcome.ownedWork ?? "unknown"}`
+			: failureReason(failure);
+		console.error(
+			`work_held_wait_abort_recovery_unresolved opRef=${runtime.opRef} abortSeq=${intent.abortSeq} reason=${reason}`,
+		);
+	}
 	#recordHeldWaitAbortOutcome(observer: Observer, outcome: NonNullable<WorkAttemptHeldWaitAbort["outcome"]>): boolean {
 		const current = this.#db.work.workAttemptGet(observer.runtime.opRef);
 		const intent = current?.heldWaitAbort;
@@ -3993,6 +4060,10 @@ export class WorkLaneManager {
 	}
 	/** Maps a broker terminal under a proven/failed held-wait abort; a completed reply still wins. */
 	#heldWaitTerminal(observer: Observer, terminal: WorkAttemptTerminalEvidence): WorkAttemptTerminalEvidence {
+		if (observer.heldAbortUnresolved)
+			return terminal.kind === "local" && terminal.reasonCode === "terminal_uncertain"
+				? terminal
+				: { kind: "local", observedAt: this.#at(), reasonCode: "terminal_uncertain" };
 		if (terminal.kind === "broker" && terminal.reasonCode === "end_turn") return terminal;
 		if (observer.heldAbortAcknowledged)
 			return terminal.kind === "local" && terminal.reasonCode === "held_wait_exceeded"
@@ -4839,8 +4910,9 @@ export class WorkLaneManager {
 			// limit violation, and an unproven or stale abort must never end this
 			// attempt as a continuable attempt_ended, even if a broker terminal was
 			// already persisted before the abort settled.
-			const reason =
-				observer.heldAbortAcknowledged && rawReason !== "end_turn"
+			const reason = observer.heldAbortUnresolved
+				? "terminal_uncertain"
+				: observer.heldAbortAcknowledged && rawReason !== "end_turn"
 					? "held_wait_exceeded"
 					: (observer.heldAbortOwnedUnproven || observer.heldAbortStale) && rawReason !== "end_turn"
 						? "terminal_uncertain"
@@ -5790,6 +5862,10 @@ export class WorkLaneManager {
 			let unavailable = this.#db.bindings.isQuarantined("work", laneJobIdentity(parentName).jobId);
 			for (let row of this.#db.work.laneReportsByParent(parentName)) {
 				if (this.#stopped) return;
+				// A held-abort recovery whose outcome was lost cannot prove the child's
+				// owned work stopped. Keep its reports parked so a parent sharing the
+				// checkout is not steered or woken until the abort is reconciled.
+				if (this.#laneReportSourceHeldAbortUnresolved(row)) continue;
 				// The observer holds a lane outside this session lock, so an awaited steer above may
 				// have parked the parent. Re-read the durable job before admitting the next report.
 				if (!unavailable) {
@@ -6500,7 +6576,8 @@ export class WorkLaneManager {
 			const lastValid = rows.at(-1)?.opRef ?? after;
 			const nextAfter = invalidAfter > lastValid ? invalidAfter : lastValid;
 			if (!rows.length && nextAfter === after) break;
-			for (const runtime of rows) {
+			for (const rowRuntime of rows) {
+				let runtime = rowRuntime;
 				const prior = this.#observers.get(runtime.opRef);
 				if (prior && this.#writeCurrent(prior)) continue;
 				if (prior) {
@@ -6510,6 +6587,18 @@ export class WorkLaneManager {
 				}
 				if (this.#stopped) return;
 				const observer = this.#register(runtime, true);
+				if (observer.heldAbortUnresolved) {
+					await this.#reconcileRecoveredHeldAbort(observer, runtime);
+					if (!this.#current(observer)) continue;
+					runtime = this.#db.work.workAttemptGet(runtime.opRef) ?? runtime;
+					if (observer.heldAbortUnresolved) {
+						this.#holdOpenExecution(
+							observer,
+							"held-wait abort outcome unresolved; owned work termination is unproven until reconciled",
+						);
+					}
+					if (runtime.settledAt !== null) continue;
+				}
 				if (runtime.terminal) {
 					this.#schedule(observer, 0);
 					continue;
