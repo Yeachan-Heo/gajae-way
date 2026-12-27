@@ -4,10 +4,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { OriginRef } from "@gajae-gateway/protocol";
 import type { GatewayConfig } from "../src/config";
-import { deterministicSummonMirrorDeliveryId } from "../src/orchestrator/tail-runner";
+import { sealTerminalPlan } from "../src/orchestrator/persona-session";
+import { deterministicSummonMirrorDeliveryId, deterministicTerminalDeliveryId } from "../src/orchestrator/tail-runner";
 import { languageGuardRetryMetaKey } from "../src/server/language-guard";
 import { EN_CATALOG, isLegacyTerminalFallbackNotice } from "../src/server/localization";
-import { type GatewayServer, resolveSummonMirrorTarget, startUnixServer } from "../src/server/server";
+import {
+	type GatewayServer,
+	type GatewayServerOptions,
+	resolveSummonMirrorTarget,
+	startUnixServer,
+} from "../src/server/server";
 import { Store } from "../src/store";
 import { attachTestBrokerOwnership, ScriptedSessionPort } from "./session-port.fake";
 
@@ -82,12 +88,19 @@ async function startGateway(
 	port: ScriptedSessionPort,
 	mirrorChannels?: GatewayConfig["threadSummonMirror"],
 	channelPolicies?: GatewayConfig["channels"],
+	extraOptions: Partial<Pick<GatewayServerOptions, "reconcileIntervalMs" | "deliverySweepIntervalMs">> = {},
 ) {
 	if (!directory) directory = await mkdtemp(join(tmpdir(), "gajaeway-summon-mirror-"));
 	const config = gatewayConfig(mirrorChannels, channelPolicies);
 	database = await Store.open(config.dbPath);
 	attachTestBrokerOwnership(database, port, join(directory, "agent"));
-	server = await startUnixServer({ config, database, sessionPort: port, onStop: () => database?.close() });
+	server = await startUnixServer({
+		config,
+		database,
+		sessionPort: port,
+		onStop: () => database?.close(),
+		...extraOptions,
+	});
 	const client = await connect(config.socketPath);
 	client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"], adapter: { platform: "discord" } } });
 	for (let attempt = 0; attempt < 60 && client.frames.length < 1; attempt++) await Bun.sleep(5);
@@ -704,4 +717,108 @@ test("a mirror sent but not confirmed before a restart IS resent once, flagged a
 	expect(parentSends(client2)[0]!.payload.redelivered).toBe(true);
 	expect(parentSends(client2)[0]!.payload.duplicateWarning).toBe(true);
 	expect(rows(PARENT_KEY)).toHaveLength(1);
+}, 20_000);
+
+// --- Legacy sealed numeric terminal plans (pre-mirror base crash / upgrade recovery) ---
+
+test("actor recovery of a legacy sealed numeric plan mirrors the persisted local terminal answer, not the unrecoverable fallback notice", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const bind = port.bind.bind(port);
+	const resume = port.resume.bind(port);
+	const client = await startGateway(port, mirrorConfig);
+	const send = await startSummonTurn(port, client);
+	const dbPath = join(directory, "gateway.db");
+	await server!.stop();
+	server = undefined;
+	database = undefined;
+	const localId = deterministicTerminalDeliveryId(THREAD_KEY, THREAD_ID, 0);
+	const seeded = await Store.open(dbPath);
+	try {
+		seeded.transaction((tx) => {
+			seeded.inbox.claimTerminal(tx, send.opRef, 0, localId);
+			seeded.outbox.create(tx, {
+				deliveryId: localId,
+				turnId: send.opRef,
+				originKey: THREAD_KEY,
+				payloadJson: JSON.stringify({ text: "복구된 원래 답변" }),
+			});
+			seeded.outbox.confirm(tx, localId);
+			sealTerminalPlan(seeded, send.opRef);
+			seeded.core.metaSet(`terminal_text_miss:${send.opRef}`, String(Date.now() - 120_000));
+		});
+	} finally {
+		seeded.close();
+	}
+	port.seedOperation(send.opRef, send.sessionId, "terminal_ok", "");
+	port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable", definitiveLoss: true });
+	port.bind = bind;
+	port.resume = resume;
+	await startGateway(port, mirrorConfig);
+	await eventually(
+		() => database!.inbox.nonterminalTurns(THREAD_KEY).length === 0,
+		"recovered summon turn never completed",
+		2_000,
+	);
+	const parentRows = rows(PARENT_KEY);
+	expect(parentRows).toHaveLength(1);
+	expect(parentRows[0]!.delivery_id).toBe(deterministicSummonMirrorDeliveryId(THREAD_KEY, PARENT_KEY));
+	const mirroredText = JSON.parse(parentRows[0]!.payload_json).text as string;
+	expect(mirroredText).toBe("복구된 원래 답변");
+	expect(isLegacyTerminalFallbackNotice(mirroredText)).toBe(false);
+	expect(JSON.parse(database!.inbox.turnRow(send.opRef)?.terminal_delivery_id ?? "null")).toMatchObject({
+		0: localId,
+		"summon-mirror": deterministicSummonMirrorDeliveryId(THREAD_KEY, PARENT_KEY),
+	});
+}, 20_000);
+
+test("stale reconciliation of a legacy sealed numeric plan creates the summon mirror from persisted local text before completing the trigger", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const bind = port.bind.bind(port);
+	const resume = port.resume.bind(port);
+	const client = await startGateway(port, mirrorConfig);
+	const send = await startSummonTurn(port, client);
+	const dbPath = join(directory, "gateway.db");
+	await server!.stop();
+	server = undefined;
+	database = undefined;
+	const localId = deterministicTerminalDeliveryId(THREAD_KEY, THREAD_ID, 0);
+	const seeded = await Store.open(dbPath);
+	try {
+		seeded.transaction((tx) => {
+			seeded.inbox.claimTerminal(tx, send.opRef, 0, localId);
+			seeded.outbox.create(tx, {
+				deliveryId: localId,
+				turnId: send.opRef,
+				originKey: THREAD_KEY,
+				payloadJson: JSON.stringify({ text: "기존에 전달된 답변" }),
+			});
+			seeded.outbox.confirm(tx, localId);
+			sealTerminalPlan(seeded, send.opRef);
+			seeded.core
+				.groupDb("inbox")
+				.prepare("UPDATE inbound_messages SET received_at = ? WHERE turn_op_ref = ? AND turn_role = 'trigger'")
+				.run(tx, new Date(Date.now() - 20 * 60_000).toISOString(), send.opRef);
+		});
+	} finally {
+		seeded.close();
+	}
+	// The actor cannot inspect the old operation, so only stale reconciliation can
+	// settle the sealed plan.
+	port.forgetOperation(send.opRef);
+	port.bind = bind;
+	port.resume = resume;
+	await startGateway(port, mirrorConfig, undefined, { reconcileIntervalMs: 20, deliverySweepIntervalMs: 20 });
+	await eventually(
+		() => database!.inbox.turnRow(send.opRef)?.state === "done",
+		"stale reconciliation did not complete the legacy plan",
+		2_000,
+	);
+	const parentRows = rows(PARENT_KEY);
+	expect(parentRows).toHaveLength(1);
+	expect(parentRows[0]!.delivery_id).toBe(deterministicSummonMirrorDeliveryId(THREAD_KEY, PARENT_KEY));
+	expect(JSON.parse(parentRows[0]!.payload_json).text).toBe("기존에 전달된 답변");
+	expect(JSON.parse(database!.inbox.turnRow(send.opRef)?.terminal_delivery_id ?? "null")).toMatchObject({
+		0: localId,
+		"summon-mirror": deterministicSummonMirrorDeliveryId(THREAD_KEY, PARENT_KEY),
+	});
 }, 20_000);
