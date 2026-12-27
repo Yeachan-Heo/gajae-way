@@ -13,6 +13,8 @@ import {
 import { maybeCreateThreadOnMention, settleDiscordDelivery, UnnamedThreads } from "../../adapter-discord/src/main";
 import { discordMessageOrigin } from "../../adapter-discord/src/origin";
 import type { GatewayConfig } from "../src/config";
+import { personaTurnOpRef, retryInboundTurn } from "../src/orchestrator/persona-session";
+import { handoffMessageId } from "../src/server/handoff";
 import { type GatewayServer, startUnixServer, sweepIdleSessions } from "../src/server/server";
 import { Store } from "../src/store";
 import { resolveLaneReportOrigin } from "../src/store/groups/work";
@@ -373,6 +375,98 @@ test("Korean reply hands off an English note to an English destination without a
 		() => f.database.inbox.turnRow(targetSend.opRef)?.turn_state,
 		(state) => state === "done",
 		"handoff target turn",
+	);
+});
+
+test("a persisted pre-upgrade HANDOFF replays after restart when the retry omits it, without loss or duplicates", async () => {
+	const origin: OriginRef = { platform: "discord", kind: "channel", conversationId: "pre-upgrade-handoff-source" };
+	const target: OriginRef = { platform: "discord", kind: "channel", conversationId: "pre-upgrade-handoff-target" };
+	const f = await fixture({
+		ownerTarget: origin,
+		channels: { "pre-upgrade-handoff-source": { engagement: "open" as const, audience: "all" as const } },
+	});
+	const sourceKey = originKey(origin);
+	const targetKey = originKey(target);
+	const messageId = "pre-upgrade-handoff-human";
+	const note = "한국어로 넘길 작업입니다.";
+	f.client.close();
+	await f.server.stop();
+	const reopened = await Store.open(join(f.home, "gateway.db"));
+	const restartedPort = new ScriptedSessionPort({
+		onBind: (input) => {
+			const known = reopened.bindings.getSessionRecord(input.originKey);
+			return known?.epoch === input.epoch && known.sessionId ? known.sessionId : crypto.randomUUID();
+		},
+	});
+	attachTestBrokerOwnership(reopened, restartedPort, join(f.home, "agent"));
+	// Emulate the pre-upgrade language-guard rewrite transaction: requeue the
+	// trigger for its retry opRef and persist the rejected HANDOFF there.
+	const retryOpRef = reopened.transaction((tx) => {
+		reopened.inbox.enqueue(tx, {
+			messageId,
+			originKey: sourceKey,
+			originRefJson: JSON.stringify(origin),
+			body: "한국어로 작업을 넘겨 주세요.",
+			engagementJson: JSON.stringify({ mentioned: true, group: false, authorId: "human-1", authorName: "Alice" }),
+		});
+		const initialOpRef = personaTurnOpRef(reopened.instanceId, sourceKey, 0, messageId, 0);
+		reopened.inbox.bindTurn(tx, {
+			messageId,
+			originKey: sourceKey,
+			epoch: 0,
+			opRef: initialOpRef,
+			sessionId: "pre-upgrade-session",
+		});
+		const attempt = retryInboundTurn(reopened, tx, initialOpRef, { provenance: "other" });
+		const next = personaTurnOpRef(reopened.instanceId, sourceKey, 0, messageId, attempt);
+		reopened.core.metaSet(`held-handoffs:${next}`, JSON.stringify([{ target: targetKey, note }]));
+		return next;
+	});
+	const heldKey = `held-handoffs:${retryOpRef}`;
+	const restartedServer = await startUnixServer({
+		config: f.config,
+		database: reopened,
+		sessionPort: restartedPort,
+		onStop: () => reopened.close(),
+	});
+	const restartedClient = await connect(f.config.socketPath);
+	await Bun.sleep(10);
+	const oldIndex = fixtures.indexOf(f);
+	if (oldIndex >= 0) fixtures.splice(oldIndex, 1);
+	fixtures.push({
+		home: f.home,
+		server: restartedServer,
+		database: reopened,
+		port: restartedPort,
+		client: restartedClient,
+		config: f.config,
+	});
+
+	await eventually(
+		() => restartedPort.sends,
+		(sends) => sends.some((send) => send.opRef === retryOpRef),
+		"recovered retry send",
+	);
+	restartedPort.complete(retryOpRef, "수정 내용을 확인했습니다.");
+	const handoffSend = (
+		await eventually(
+			() => restartedPort.sends,
+			(sends) =>
+				sends.some((send) => send.text.includes("[Handoff note from the source session]") && send.text.includes(note)),
+			"recovered carried handoff send",
+		)
+	).find((send) => send.text.includes("[Handoff note from the source session]"))!;
+	const handoffId = handoffMessageId(sourceKey, messageId, targetKey);
+	expect(reopened.inbox.messageRow(handoffId, targetKey)).toBeDefined();
+	expect(reopened.core.metaGet(heldKey)).toBeUndefined();
+	expect(
+		restartedPort.sends.filter((send) => send.text.includes("[Handoff note from the source session]")),
+	).toHaveLength(1);
+	restartedPort.complete(handoffSend.opRef, "[SILENT]");
+	await eventually(
+		() => reopened.inbox.turnRow(handoffSend.opRef)?.turn_state,
+		(state) => state === "done",
+		"recovered handoff target turn",
 	);
 });
 

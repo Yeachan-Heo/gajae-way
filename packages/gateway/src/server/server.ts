@@ -5031,7 +5031,7 @@ async function createInboundTurnLifecycle(
 				}),
 		at: row.received_at,
 	});
-	const handOff = async (handoff: HandoffReply) => {
+	const handOff = async (handoff: HandoffReply, heldRecords: readonly HandoffReply[] = []) => {
 		// A lane-report turn carries the internal report as its trigger body, so
 		// notices addressed to this conversation resolve their language from the
 		// source conversation's latest human message instead.
@@ -5050,6 +5050,7 @@ async function createInboundTurnLifecycle(
 				),
 				deliveredParts.length,
 			);
+			releaseHeldHandoffs(heldRecords);
 			return;
 		}
 		const provenance = relayProvenance(relay.chain);
@@ -5064,15 +5065,25 @@ async function createInboundTurnLifecycle(
 		);
 		// No author identity on the relayed row: nobody in the target conversation
 		// sent it, so it must not read (or authorise) as the requester speaking there.
-		const accepted = options.database.transaction((tx) =>
-			options.database.inbox.enqueue(tx, {
+		// A carried handoff leaves durable storage only inside the transaction that
+		// commits its target row, so a crash before enqueue can be replayed while
+		// the deterministic id still blocks duplicates after commit.
+		let remainingHeld: HandoffReply[] | undefined;
+		const accepted = options.database.transaction((tx) => {
+			const written = options.database.inbox.enqueue(tx, {
 				messageId: handoffMessageId(key, relaySourceMessageId, relay.originKey),
 				originKey: relay.originKey,
 				originRefJson: JSON.stringify(relay.origin),
 				body: redactPromptContext(renderHandoffTurn({ provenance, sourcePlace: place, note: handoff.note, digest })),
 				engagementJson: JSON.stringify({ mentioned: false, group: relay.origin.kind !== "dm", handoff: provenance }),
-			}),
-		);
+			});
+			if (heldRecords.length > 0) {
+				remainingHeld = withoutHeldHandoffs(heldRecords);
+				persistHeldHandoffs(remainingHeld);
+			}
+			return written;
+		});
+		if (remainingHeld !== undefined) heldHandoffs.splice(0, heldHandoffs.length, ...remainingHeld);
 		if (accepted) {
 			console.error(`gateway handoff enqueued origin=${key} target=${relay.originKey} chain=${relay.chain.length}`);
 			// Not awaited: the target actor runs its own turn under its own serialization.
@@ -5094,7 +5105,7 @@ async function createInboundTurnLifecycle(
 		const resolved = resolveHandoffTarget(target, runtime.config);
 		return resolved.ok ? resolved.originKey : `unresolved:${target}`;
 	};
-	const handOffAll = async (handoffs: readonly HandoffReply[]) => {
+	const handOffAll = async (handoffs: readonly HandoffReply[], heldRecords: readonly HandoffReply[] = []) => {
 		const merged = new Map<string, HandoffReply>();
 		for (const handoff of handoffs) {
 			const id = handOffGroupKey(handoff.target);
@@ -5107,7 +5118,14 @@ async function createInboundTurnLifecycle(
 			const unique = notes.filter((note, at) => notes.indexOf(note) === at);
 			merged.set(id, { target: prior.target, note: unique.join("\n\n") });
 		}
-		for (const handoff of merged.values()) await handOff(handoff);
+		const heldByGroup = new Map<string, HandoffReply[]>();
+		for (const record of heldRecords) {
+			const id = handOffGroupKey(record.target);
+			const list = heldByGroup.get(id);
+			if (list) list.push(record);
+			else heldByGroup.set(id, [record]);
+		}
+		for (const [id, handoff] of merged) await handOff(handoff, heldByGroup.get(id) ?? []);
 	};
 	/**
 	 * A `[WAKE:<origin>] <summary>` line (#442): the target conversation's session
@@ -5270,6 +5288,7 @@ async function createInboundTurnLifecycle(
 	const heldMediaMetaKey = `held-media:${input.turn.opRef}`;
 	const heldPostsMetaKey = `held-posts:${input.turn.opRef}`;
 	const heldLocalMetaKey = `held-local:${input.turn.opRef}`;
+	const heldHandoffsMetaKey = `held-handoffs:${input.turn.opRef}`;
 	const readMetaList = (metaKey: string): string[] => {
 		const raw = options.database.core.metaGet(metaKey);
 		if (!raw) return [];
@@ -5342,6 +5361,43 @@ async function createInboundTurnLifecycle(
 		if (heldLocal.size === 0) options.database.core.metaDelete(heldLocalMetaKey);
 		else options.database.core.metaSet(heldLocalMetaKey, JSON.stringify([...heldLocal.values()]));
 	};
+	const readHeldHandoffs = (metaKey = heldHandoffsMetaKey): HandoffReply[] => {
+		const raw = options.database.core.metaGet(metaKey);
+		if (!raw) return [];
+		try {
+			const parsed = JSON.parse(raw) as unknown;
+			if (!Array.isArray(parsed)) return [];
+			const records: HandoffReply[] = [];
+			for (const entry of parsed) {
+				if (!entry || typeof entry !== "object") continue;
+				const { target, note } = entry as { target?: unknown; note?: unknown };
+				if (typeof target !== "string" || !target || typeof note !== "string") continue;
+				records.push({ target, note });
+			}
+			return records;
+		} catch {
+			return [];
+		}
+	};
+	const heldHandoffs = readHeldHandoffs();
+	/** Records are durable until their carrying turn delivers them; filtering is pure. */
+	const withoutHeldHandoffs = (removed: readonly HandoffReply[]): HandoffReply[] =>
+		heldHandoffs.filter(
+			(record) => !removed.some((candidate) => candidate.target === record.target && candidate.note === record.note),
+		);
+	const persistHeldHandoffs = (records: readonly HandoffReply[]) => {
+		if (records.length === 0) options.database.core.metaDelete(heldHandoffsMetaKey);
+		else options.database.core.metaSet(heldHandoffsMetaKey, JSON.stringify(records));
+	};
+	const releaseHeldHandoffs = (records: readonly HandoffReply[]) => {
+		if (records.length === 0) return;
+		let remaining: HandoffReply[] = heldHandoffs;
+		options.database.transaction(() => {
+			remaining = withoutHeldHandoffs(records);
+			persistHeldHandoffs(remaining);
+		});
+		heldHandoffs.splice(0, heldHandoffs.length, ...remaining);
+	};
 	/**
 	 * Uploads the reply's MEDIA:<path> attachments into the same place its text
 	 * went. Each file is its own ledger delivery under a deterministic id; a file
@@ -5407,7 +5463,8 @@ async function createInboundTurnLifecycle(
 		// here and leave only with the final answer, after this conversation's own
 		// parts; post blocks come back as ordinary [POST:] parts.
 		const routed = extractRoutingBlocks(rawMessage);
-		const handoffsAfterDelivery = source === "terminal" ? routed.handoffs : [];
+		const carriedHeldHandoffs = source === "terminal" ? heldHandoffs.slice() : [];
+		const handoffsAfterDelivery = source === "terminal" ? [...routed.handoffs, ...carriedHeldHandoffs] : [];
 		let message = routed.text;
 		if (source === "terminal" && !platformSupportsFiles(origin.platform) && heldNativeMedia.size > 0) {
 			const parsed = parseFileReply(message);
@@ -5420,7 +5477,7 @@ async function createInboundTurnLifecycle(
 		}
 		if (!message) {
 			await flushHeldFilesAtTurnEnd();
-			await handOffAll(handoffsAfterDelivery);
+			await handOffAll(handoffsAfterDelivery, carriedHeldHandoffs);
 			return true;
 		}
 		const reactionReply = parseReactionReply(message);
@@ -5428,7 +5485,7 @@ async function createInboundTurnLifecycle(
 			message = reactionReply.body;
 			if (!message) {
 				await flushHeldFilesAtTurnEnd();
-				await handOffAll(handoffsAfterDelivery);
+				await handOffAll(handoffsAfterDelivery, carriedHeldHandoffs);
 				return true;
 			}
 		} else if (reactionReply) {
@@ -5504,7 +5561,7 @@ async function createInboundTurnLifecycle(
 			message = reactionReply.body;
 			if (!message) {
 				await flushHeldFilesAtTurnEnd();
-				await handOffAll(handoffsAfterDelivery);
+				await handOffAll(handoffsAfterDelivery, carriedHeldHandoffs);
 				return true;
 			}
 		}
@@ -5729,7 +5786,7 @@ async function createInboundTurnLifecycle(
 			heldFiles.clear();
 			writeMetaList(heldFilesMetaKey, []);
 		}
-		await handOffAll(handoffsAfterDelivery);
+		await handOffAll(handoffsAfterDelivery, carriedHeldHandoffs);
 		if (source === "held") return local.length > 0 || (fileReply?.paths.length ?? 0) > 0 ? "held" : false;
 		return source !== "terminal" || !terminalDeliveryPlanned || terminalDeliverySatisfied;
 	};
@@ -6050,6 +6107,7 @@ async function createInboundTurnLifecycle(
 				heldFiles.size === 0 &&
 				heldLocal.size === 0 &&
 				heldNativeMedia.size === 0 &&
+				heldHandoffs.length === 0 &&
 				isSilentOutput(text)
 			) {
 				commitFinishedTurn(replyText);
