@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { ImagePreparationBudget } from "@gajae-gateway/images";
 import type { ChatMessagePayload, ChatProgressPayload } from "@gajae-gateway/protocol";
 import { PRESENCE_MIN_SWAP_MS } from "@gajae-gateway/protocol";
+import { DiscordAPIError, DiscordjsError, DiscordjsErrorCodes, RESTJSONErrorCodes } from "discord.js";
 import { createDiscordImagePreparer } from "../src/attachments";
 import { DiscordAdapterStartupError, loadDiscordAdapterConfig } from "../src/config";
 import {
@@ -3012,6 +3013,133 @@ test("a bare mention opens a fallback-named thread, renamed once from the first 
 	await nameThreadFromMessage(inThread("디코 플랫 대화 옵션") as any, origin, unnamed);
 	await nameThreadFromMessage(inThread("그리고 하나 더") as any, origin, unnamed);
 	expect(renamed).toEqual(["디코 플랫 대화 옵션"]);
+});
+
+test("a mention that loses the thread race to API 160004 joins the existing thread by message id", async () => {
+	const started: string[] = [];
+	const message = threadingMessage("<@111> answer this", started);
+	message.startThread = async () => {
+		throw new DiscordAPIError(
+			{ code: RESTJSONErrorCodes.ThreadAlreadyCreatedForMessage, message: "Thread already created" },
+			RESTJSONErrorCodes.ThreadAlreadyCreatedForMessage,
+			400,
+			"POST",
+			"/channels/channel-1/messages/msg-1/threads",
+			{},
+		);
+	};
+	const engagement = engagementForMessage(message as any, { id: "111" });
+	const origin = await maybeCreateThreadOnMention(
+		message as any,
+		engagement,
+		discordMessageOrigin(message as any),
+		undefined,
+		new UnnamedThreads(),
+	);
+	expect(origin).toEqual({
+		platform: "discord",
+		kind: "thread",
+		conversationId: "msg-1",
+		parentId: "channel-1",
+		threadVisibility: "public",
+	});
+});
+
+test("a mention that hits discord.js MessageExistingThread joins the existing thread by message id", async () => {
+	const started: string[] = [];
+	const message = threadingMessage("<@111> answer this", started);
+	const existing = new (DiscordjsError as unknown as new (code: DiscordjsErrorCodes) => DiscordjsError)(
+		DiscordjsErrorCodes.MessageExistingThread,
+	);
+	message.startThread = async () => {
+		throw existing;
+	};
+	const engagement = engagementForMessage(message as any, { id: "111" });
+	const origin = await maybeCreateThreadOnMention(
+		message as any,
+		engagement,
+		discordMessageOrigin(message as any),
+		undefined,
+		new UnnamedThreads(),
+	);
+	expect(origin).toEqual({
+		platform: "discord",
+		kind: "thread",
+		conversationId: "msg-1",
+		parentId: "channel-1",
+		threadVisibility: "public",
+	});
+});
+
+test("a permission error creating a thread still falls back to the channel origin", async () => {
+	const started: string[] = [];
+	const message = threadingMessage("<@111> answer this", started);
+	message.startThread = async () => {
+		throw new DiscordAPIError(
+			{ code: 50_013, message: "Missing Permissions" },
+			50_013,
+			403,
+			"POST",
+			"/channels/channel-1/messages/msg-1/threads",
+			{},
+		);
+	};
+	const engagement = engagementForMessage(message as any, { id: "111" });
+	const errors: string[] = [];
+	const originalError = console.error;
+	console.error = (...parts: unknown[]) => {
+		errors.push(parts.map(String).join(" "));
+	};
+	try {
+		const origin = await maybeCreateThreadOnMention(
+			message as any,
+			engagement,
+			discordMessageOrigin(message as any),
+			undefined,
+			new UnnamedThreads(),
+		);
+		expect(origin).toEqual({ platform: "discord", kind: "channel", conversationId: "channel-1" });
+	} finally {
+		console.error = originalError;
+	}
+	expect(errors).toEqual([
+		"Discord thread creation failed for message msg-1 in channel channel-1: Missing Permissions",
+	]);
+});
+
+test("a thread joined after losing the creation race is never renamed by the adapter", async () => {
+	const renamed: string[] = [];
+	const started: string[] = [];
+	const message = threadingMessage("<@111>", started);
+	message.startThread = async () => {
+		throw new DiscordAPIError(
+			{ code: RESTJSONErrorCodes.ThreadAlreadyCreatedForMessage, message: "Thread already created" },
+			RESTJSONErrorCodes.ThreadAlreadyCreatedForMessage,
+			400,
+			"POST",
+			"/channels/channel-1/messages/msg-1/threads",
+			{},
+		);
+	};
+	const unnamed = new UnnamedThreads();
+	const engagement = engagementForMessage(message as any, { id: "111" });
+	const origin = await maybeCreateThreadOnMention(
+		message as any,
+		engagement,
+		discordMessageOrigin(message as any),
+		undefined,
+		unnamed,
+	);
+	expect(origin.kind).toBe("thread");
+	await nameThreadFromMessage(
+		{
+			content: "another bot owns this title",
+			channel: { setName: async (name: string) => void renamed.push(name) },
+		} as any,
+		origin,
+		unnamed,
+	);
+	expect(renamed).toEqual([]);
 });
 
 test("threads the adapter did not open are never renamed", async () => {

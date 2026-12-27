@@ -20,7 +20,16 @@ import {
 } from "@gajae-gateway/protocol";
 import { GajaewayClient } from "@gajae-gateway/sdk";
 import { type TranscriptResult, withTranscript } from "@gajae-gateway/voice";
-import { AttachmentBuilder, Client, GatewayIntentBits, MessageFlags, Partials } from "discord.js";
+import {
+	AttachmentBuilder,
+	Client,
+	DiscordjsError,
+	DiscordjsErrorCodes,
+	GatewayIntentBits,
+	MessageFlags,
+	Partials,
+	RESTJSONErrorCodes,
+} from "discord.js";
 import pkg from "../package.json";
 import {
 	type AttachmentCarrier,
@@ -407,6 +416,7 @@ export async function maybeCreateThreadOnMention(
 	policy: DiscordChannelPolicy | undefined,
 	unnamed: UnnamedThreads,
 	defaultThreadOnMention = true,
+	onJoinedThread?: (threadOrigin: OriginRef) => Promise<void> | void,
 ): Promise<OriginRef> {
 	// Only thread channel mentions: not DMs, not already in a thread, and bot must be mentioned.
 	if (origin.kind !== "channel" || !engagement.mentioned) return origin;
@@ -416,8 +426,8 @@ export async function maybeCreateThreadOnMention(
 	};
 	if (typeof carrier.startThread !== "function") return origin;
 
+	const name = deriveThreadName(message.content);
 	try {
-		const name = deriveThreadName(message.content);
 		// discord.js: startThread() creates a thread on this message.
 		const thread = await carrier.startThread({
 			name: name ?? THREAD_NAME_FALLBACK,
@@ -433,12 +443,42 @@ export async function maybeCreateThreadOnMention(
 			threadVisibility: "public",
 		};
 	} catch (error) {
+		if (isExistingThreadCreationError(error)) {
+			// A thread started from a message has the same ID as that message, and another
+			// bot may own its name: join it without adding it to the rename set.
+			const threadOrigin: OriginRef = {
+				platform: "discord",
+				kind: "thread",
+				conversationId: message.id,
+				parentId: origin.conversationId,
+				threadVisibility: "public",
+			};
+			await onJoinedThread?.(threadOrigin);
+			return threadOrigin;
+		}
 		// Thread creation failed (permissions, rate limits, etc.); continue with channel origin.
 		console.error(
 			`Discord thread creation failed for message ${message.id} in channel ${origin.conversationId}: ${error instanceof Error ? error.message : String(error)}`,
 		);
 		return origin;
 	}
+}
+
+class DiscordThreadContextBackfillError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "DiscordThreadContextBackfillError";
+	}
+}
+
+/** Discord's two "this message already has a thread" signals: local throw or API rejection. */
+function isExistingThreadCreationError(error: unknown): boolean {
+	if (typeof error !== "object" || error === null || !("code" in error)) return false;
+	const code = (error as { readonly code?: unknown }).code;
+	return (
+		code === RESTJSONErrorCodes.ThreadAlreadyCreatedForMessage ||
+		(error instanceof DiscordjsError && code === DiscordjsErrorCodes.MessageExistingThread)
+	);
 }
 
 export const THREAD_NAME_FALLBACK = "Discussion";
@@ -1554,10 +1594,16 @@ export async function startDiscordAdapter(config: LoadedDiscordAdapterConfig): P
 					},
 					true,
 				);
-			} catch {
-				// The shared helper sanitizes its failure; omit its details here as a
-				// final guard against a signed CDN URL reaching logs. No text fallback.
-				console.error(`Discord image preparation failed message=${message.id}; no chat.send was issued.`);
+			} catch (error) {
+				if (error instanceof DiscordThreadContextBackfillError) {
+					console.error(
+						`Discord thread context backfill failed message=${message.id}: ${error.message}; left for recovery.`,
+					);
+				} else {
+					// The shared helper sanitizes its failure; omit its details here as a
+					// final guard against a signed CDN URL reaching logs. No text fallback.
+					console.error(`Discord image preparation failed message=${message.id}; no chat.send was issued.`);
+				}
 			}
 		});
 	});
@@ -2247,16 +2293,23 @@ export class ReconnectingGateway {
 							return this.requestRecovered(message.id, replyOrigin, text, engagement, preparedImages?.images);
 						});
 					} catch (error) {
-						imageFailure =
-							error instanceof DiscordImagePreparationError ? error : new DiscordImagePreparationError("retryable");
-						console.error(
-							`Discord recovery image preparation ${imageFailure.disposition} failure message=${message.id}; no text-only send will be attempted.`,
-						);
-						result = {
-							verdict: "unavailable",
-							failure: imageFailure.disposition === "terminal" ? "terminal-message" : "retryable",
-							summary: imageFailure.disposition === "terminal" ? "image input rejected" : "image download failed",
-						};
+						if (error instanceof DiscordThreadContextBackfillError) {
+							console.error(
+								`Discord recovery thread context backfill failed message=${message.id}: ${error.message}; retrying.`,
+							);
+							result = { verdict: "unavailable", failure: "retryable", summary: error.message };
+						} else {
+							imageFailure =
+								error instanceof DiscordImagePreparationError ? error : new DiscordImagePreparationError("retryable");
+							console.error(
+								`Discord recovery image preparation ${imageFailure.disposition} failure message=${message.id}; no text-only send will be attempted.`,
+							);
+							result = {
+								verdict: "unavailable",
+								failure: imageFailure.disposition === "terminal" ? "terminal-message" : "retryable",
+								summary: imageFailure.disposition === "terminal" ? "image input rejected" : "image download failed",
+							};
+						}
 					}
 					if (result.verdict !== "unavailable") {
 						this.forgetAttempts(message.id);
@@ -2725,6 +2778,7 @@ export class ReconnectingGateway {
 				this.config.channels?.[origin.conversationId],
 				this.#unnamedThreads,
 				this.config.threadOnMention,
+				(threadOrigin) => this.backfillJoinedThreadContext(threadOrigin, message),
 			);
 		})();
 		this.#threadOrigins.set(message.id, preparation);
@@ -2736,6 +2790,78 @@ export class ReconnectingGateway {
 		} catch (error) {
 			if (this.#threadOrigins.get(message.id) === preparation) this.#threadOrigins.delete(message.id);
 			throw error;
+		}
+	}
+
+	/**
+	 * Records the replies already in a thread this adapter joined after losing a
+	 * thread-creation race. They go through the normal chat.send ledger as
+	 * context-only rows, so the first turn in the thread sees them and can stay
+	 * silent when another bot already answered, but they never open turns of
+	 * their own.
+	 */
+	private async backfillJoinedThreadContext(threadOrigin: OriginRef, trigger: DiscordInboundMessage): Promise<void> {
+		let fetched: unknown;
+		try {
+			fetched = await this.discord.channels.fetch(threadOrigin.conversationId);
+		} catch (error) {
+			console.error(
+				`Discord joined thread ${threadOrigin.conversationId} context fetch failed: ${error instanceof Error ? error.message : String(error)}`,
+			);
+			return;
+		}
+		if (!isRecoverableChannel(fetched)) {
+			console.error(
+				`Discord joined thread ${threadOrigin.conversationId} history is unreadable; answering without thread context.`,
+			);
+			return;
+		}
+		const botUser = this.getBotUser();
+		let sendFailed = false;
+		const outcome = await recoverConversation(fetched, {
+			// Every reply in a message-started thread was created after its starter,
+			// whose id is the thread id, so this walks the whole thread up to the page bound.
+			cursor: threadOrigin.conversationId,
+			nowMs: Date.now(),
+			skipEmptyContent: false,
+			deliver: async (existing) => {
+				// The thread id is the parent trigger message id; the gateway already shows
+				// it as the thread root. Only replies are context for the first turn.
+				if (existing.id === threadOrigin.conversationId || existing.id === trigger.id) return "skip";
+				const engagement = decideInbound(existing, botUser, this.config.channels);
+				if (!engagement) return "skip";
+				const text = describeInboundBody(existing);
+				if (text === "") return "skip";
+				const receivedAt =
+					typeof existing.createdTimestamp === "number" ? new Date(existing.createdTimestamp).toISOString() : undefined;
+				const sent = await this.requestInboundResult(
+					existing.id,
+					threadOrigin,
+					text,
+					{ ...engagement, contextOnly: true },
+					receivedAt,
+				);
+				if (sent.verdict === "acked") return "acked";
+				if (sent.verdict === "duplicate") return "duplicate";
+				sendFailed = true;
+				return "unavailable";
+			},
+		});
+		if (outcome.fetchError) {
+			console.error(
+				`Discord joined thread ${threadOrigin.conversationId} context backfill could not read history: ${outcome.fetchError}`,
+			);
+			return;
+		}
+		if (outcome.truncated) {
+			console.error(
+				`Discord joined thread ${threadOrigin.conversationId} context backfill hit the ${RECOVERY_MAX_PAGES}-page bound; newest replies may be missing from the first turn.`,
+			);
+		}
+		if (sendFailed) {
+			throw new DiscordThreadContextBackfillError(
+				`Discord joined thread ${threadOrigin.conversationId} context backfill failed`,
+			);
 		}
 	}
 
