@@ -9057,6 +9057,12 @@ test("#1037 resumed execution after a failed lifecycle end invalidates execution
 	};
 	f.port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable" });
 	f.port.hostTurnRunning.set(result.sessionId, true);
+	const turnRunning = f.port.turnRunning.bind(f.port);
+	let runningProbes = 0;
+	f.port.turnRunning = async (input) => {
+		runningProbes++;
+		return turnRunning(input);
+	};
 	f.port.fail(result.opRef, "Agent run failed after execution started.", {
 		code: "cancelled",
 		outcome: {
@@ -9067,7 +9073,11 @@ test("#1037 resumed execution after a failed lifecycle end invalidates execution
 			provenance: "agent_failed",
 		},
 	});
-	await until(() => f.db.work.workAttemptGet(result.opRef)?.turnEndObservedAt !== undefined);
+	// Wait for the reconcile tick to revalidate against running evidence before
+	// resuming activity, independent of timer ordering.
+	await until(() => runningProbes > 0 || f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
+	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
+	expect(f.db.work.workAttemptGet(result.opRef)?.turnEndObservedAt).toBeUndefined();
 	await until(() => f.port.tailsOf(result.sessionId).some((candidate) => candidate.opRef === result.opRef));
 	const tail = f.port.tailsOf(result.sessionId).find((candidate) => candidate.opRef === result.opRef)!;
 	// The session starts executing again after the failed lifecycle end.
@@ -9277,6 +9287,204 @@ test("#1037 broker-generation recovery revalidates persisted proof after observe
 		await Bun.sleep(10);
 	}
 	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).not.toBeNull();
+	expect(f.job().attempts[0]?.endState).toBe("failed");
+	expect(f.notices).toHaveLength(1);
+	expect(f.notices[0]!.text).toContain("[lane a] failed: sdk_failed:");
+	expect(f.notices[0]!.text).toContain("code=prompt_failed");
+});
+
+test("#1037 idle session after a failed lifecycle end settles failed once", async () => {
+	let now = Date.now();
+	const f = await fixture({ now: () => now });
+	const result = await started(f, "a", origin);
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	const startedAt = Date.parse(runtime.startedAt);
+	const status = f.port.status.bind(f.port);
+	f.port.status = async (input) => {
+		const report = await status(input);
+		if (report.operationRef === result.opRef && report.status.status === "failed")
+			return {
+				...report,
+				status: {
+					...report.status,
+					clientRef: result.opRef,
+					commandId: `command-${result.opRef}`,
+					turnId: `turn-${result.opRef}`,
+					startedAt,
+					terminalAt: startedAt + 1,
+					receiptState: "missing" as const,
+				},
+			};
+		return report;
+	};
+	f.port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable" });
+	f.port.hostTurnRunning.set(result.sessionId, false);
+	f.port.fail(result.opRef, "Agent run failed after execution started.", {
+		code: "cancelled",
+		outcome: {
+			kind: "failed",
+			code: "prompt_failed",
+			phase: "post_start",
+			category: "agent_runtime",
+			provenance: "agent_failed",
+		},
+	});
+	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+		now += 10_000;
+		await Bun.sleep(10);
+	}
+	const settled = f.db.work.workAttemptGet(result.opRef);
+	expect(settled?.settledAt).not.toBeNull();
+	expect(settled?.terminal?.status?.receiptState).toBe("missing");
+	expect(f.job().attempts[0]?.endState).toBe("failed");
+	expect(f.notices).toHaveLength(1);
+	expect(f.notices[0]!.text).toContain("[lane a] failed: sdk_failed:");
+	expect(f.notices[0]!.text).toContain("code=prompt_failed");
+});
+
+test("#1037 a resumed session that completes after a failed lifecycle end is settled and reported once", async () => {
+	let now = Date.now();
+	const f = await fixture({ now: () => now });
+	const result = await started(f, "a", origin);
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	const startedAt = Date.parse(runtime.startedAt);
+	let completed = false;
+	f.port.status = async (input) => {
+		if (!completed) {
+			return {
+				operationRef: input.opRef,
+				summaryCompleted: true,
+				status: {
+					status: "failed",
+					clientRef: input.opRef,
+					commandId: `command-${input.opRef}`,
+					turnId: `turn-${input.opRef}`,
+					startedAt,
+					terminalAt: startedAt + 1,
+					receiptState: "missing" as const,
+					error: { code: "cancelled" as const },
+					outcome: {
+						kind: "failed" as const,
+						code: "prompt_failed" as const,
+						phase: "post_start" as const,
+						category: "agent_runtime" as const,
+						provenance: "agent_failed" as const,
+					},
+				},
+			};
+		}
+		return {
+			operationRef: input.opRef,
+			summaryCompleted: true,
+			status: {
+				status: "terminal_ok",
+				clientRef: input.opRef,
+				commandId: `command-${input.opRef}`,
+				turnId: `turn-${input.opRef}`,
+				startedAt,
+				terminalAt: startedAt + 2,
+				receiptState: "present" as const,
+				outcome: { reason: "end_turn" as const },
+			},
+		};
+	};
+	f.port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable" });
+	f.port.hostTurnRunning.set(result.sessionId, true);
+	const turnRunning = f.port.turnRunning.bind(f.port);
+	let probes = 0;
+	f.port.turnRunning = async (input) => {
+		probes++;
+		return turnRunning(input);
+	};
+	f.port.fail(result.opRef, "Agent run failed after execution started.", {
+		code: "cancelled",
+		outcome: {
+			kind: "failed",
+			code: "prompt_failed",
+			phase: "post_start",
+			category: "agent_runtime",
+			provenance: "agent_failed",
+		},
+	});
+	await until(() => probes > 0 || f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
+	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
+	expect(f.db.work.workAttemptGet(result.opRef)?.turnEndObservedAt).toBeUndefined();
+	// The session keeps running and later completes the resumed execution.
+	completed = true;
+	f.port.hostTurnRunning.set(result.sessionId, false);
+	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+		now += 10_000;
+		await Bun.sleep(10);
+	}
+	const settled = f.db.work.workAttemptGet(result.opRef);
+	expect(settled?.settledAt).not.toBeNull();
+	expect(settled?.terminal?.reasonCode).toBe("end_turn");
+	expect(f.job().attempts[0]?.endState).toBe("completed");
+	expect(f.notices).toHaveLength(1);
+	expect(f.notices[0]!.text).toContain("[lane a] completed:");
+	await f.restart();
+	expect(f.notices).toHaveLength(1);
+	expect(f.port.sends).toHaveLength(1);
+});
+
+test("#1037 host death after a failed lifecycle end settles the attempt once", async () => {
+	let now = Date.now();
+	const f = await fixture({ now: () => now, hostLostGraceMs: 0 });
+	const result = await started(f, "a", origin);
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	const startedAt = Date.parse(runtime.startedAt);
+	f.port.status = async (input) => ({
+		operationRef: input.opRef,
+		summaryCompleted: true,
+		status: {
+			status: "failed",
+			clientRef: input.opRef,
+			commandId: `command-${input.opRef}`,
+			turnId: `turn-${input.opRef}`,
+			startedAt,
+			terminalAt: startedAt + 1,
+			receiptState: "missing",
+			error: { code: "cancelled" },
+			outcome: {
+				kind: "failed",
+				code: "prompt_failed",
+				phase: "post_start",
+				category: "agent_runtime",
+				provenance: "agent_failed",
+			},
+		},
+	});
+	f.port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable" });
+	f.port.hostTurnRunning.set(result.sessionId, true);
+	const turnRunning = f.port.turnRunning.bind(f.port);
+	let probes = 0;
+	f.port.turnRunning = async (input) => {
+		probes++;
+		return turnRunning(input);
+	};
+	f.port.fail(result.opRef, "Agent run failed after execution started.", {
+		code: "cancelled",
+		outcome: {
+			kind: "failed",
+			code: "prompt_failed",
+			phase: "post_start",
+			category: "agent_runtime",
+			provenance: "agent_failed",
+		},
+	});
+	await until(() => probes > 0 || f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
+	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
+	expect(f.db.work.workAttemptGet(result.opRef)?.turnEndObservedAt).toBeUndefined();
+	// The session host dies while it was still reported running.
+	f.port.hostTurnRunning.delete(result.sessionId);
+	f.port.setSessionState(result.sessionId, { live: false });
+	f.port.liveness = async () => ({ live: false, disowned: false });
+	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+		now += 10_000;
+		await Bun.sleep(10);
+	}
+	const settled = f.db.work.workAttemptGet(result.opRef);
+	expect(settled?.settledAt).not.toBeNull();
 	expect(f.job().attempts[0]?.endState).toBe("failed");
 	expect(f.notices).toHaveLength(1);
 	expect(f.notices[0]!.text).toContain("[lane a] failed: sdk_failed:");
@@ -10661,6 +10869,7 @@ test("broker deadline without receipt requires execution-end proof; caller timeo
 	f.port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable" });
 	await until(() => queries > 1);
 	expect(f.db.work.workAttemptOpen()).toHaveLength(1);
+	f.port.hostTurnRunning.set(result.sessionId, false);
 	f.port.emitTurnEnd(result.sessionId, result.opRef, "agent_failed");
 	await until(() => f.db.work.workAttemptOpen().length === 0);
 	expect(f.job().attempts[0]?.endState).toBe("attempt_ended");

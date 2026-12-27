@@ -557,6 +557,8 @@ interface Observer {
 	heldEscalated?: boolean;
 	/** A persisted proof loaded for a new observer still needs live execution revalidation before it can settle. */
 	turnEndUnverified?: boolean;
+	/** A live failed-lifecycle end still needs fresh running/idle evidence before settling an unresolved receipt. */
+	turnEndLifecycleUnverified?: boolean;
 	/** Earliest next directive reconciliation retry while delivery remains unconfirmed. */
 	directiveRetryAt?: number;
 	/** First of an unbroken run of host-gone verdicts; any other observation resets it. */
@@ -4520,7 +4522,9 @@ export class WorkLaneManager {
 						(frame.kind === "agent_end" || frame.kind === "agent_failed") &&
 						(frame.commandId !== undefined || frame.turnId !== undefined)
 					) {
+						const observedEnd = observer.turnEndObservedAt === undefined;
 						observer.turnEndObservedAt ??= this.#at();
+						if (observedEnd && frame.kind === "agent_failed") observer.turnEndLifecycleUnverified = true;
 						const current = this.#db.work.workAttemptGet(runtime.opRef);
 						if (current && current.settledAt === null && current.turnEndObservedAt === undefined)
 							this.#updateAttempt(current.opRef, current.version, {
@@ -4674,10 +4678,79 @@ export class WorkLaneManager {
 	#invalidateExecutionEndProof(observer: Observer): void {
 		observer.turnEndObservedAt = undefined;
 		observer.turnEndUnverified = false;
+		observer.turnEndLifecycleUnverified = false;
 		if (!this.#writeCurrent(observer)) return;
 		const current = this.#db.work.workAttemptGet(observer.runtime.opRef);
 		if (current && current.settledAt === null && current.turnEndObservedAt !== undefined)
 			this.#updateAttempt(current.opRef, current.version, { turnEndObservedAt: undefined });
+	}
+	/**
+	 * A failed lifecycle end observed live is not execution-end proof while the
+	 * session still reports running. Require fresh idle or dead-host evidence
+	 * before an unresolved terminal receipt may settle.
+	 */
+	async #revalidateLiveExecutionEnd(
+		observer: Observer,
+		runtime: WorkAttemptRuntime,
+	): Promise<"valid" | "invalidated" | "pending"> {
+		this.#attach(observer);
+		const activityVersion = observer.activityVersion;
+		const tail = observer.attaching ? undefined : observer.tail;
+		const connectionEpoch = tail?.connectionEpoch;
+		if (!tail || connectionEpoch === undefined || observer.attaching) return "pending";
+		const unchanged = () =>
+			this.#writeCurrent(observer) &&
+			observer.activityVersion === activityVersion &&
+			observer.tail === tail &&
+			observer.attaching === undefined &&
+			tail.connectionEpoch === connectionEpoch;
+		const hostDead = async (): Promise<"valid" | "invalidated" | "pending"> => {
+			let live: SessionLiveness | undefined;
+			try {
+				live = await this.#port.liveness?.({ sessionId: runtime.sessionId, repo: runtime.cwd });
+			} catch (error) {
+				if (error instanceof BrokerAuthorityError) throw error;
+			}
+			if (!unchanged()) return "pending";
+			if (live?.live === false && !live.disowned) return "valid";
+			this.#invalidateExecutionEndProof(observer);
+			return "invalidated";
+		};
+		let running: boolean | undefined;
+		if (this.#port.turnRunning) {
+			try {
+				running = await this.#port.turnRunning({ sessionId: runtime.sessionId, repo: runtime.cwd, relay: tail });
+			} catch (error) {
+				if (error instanceof BrokerAuthorityError) throw error;
+			}
+		}
+		if (!unchanged()) return "pending";
+		if (running === true) {
+			this.#invalidateExecutionEndProof(observer);
+			return "invalidated";
+		}
+		if (running === false) {
+			let status: PromptStatusBody;
+			try {
+				status = await this.#query(runtime, tail);
+			} catch (error) {
+				if (error instanceof BrokerAuthorityError) throw error;
+				return await hostDead();
+			}
+			if (!unchanged()) return "pending";
+			const terminal = terminalEvidence(status, this.#at());
+			if (!terminal) {
+				if (status.status === "unknown") return "pending";
+				this.#invalidateExecutionEndProof(observer);
+				return "invalidated";
+			}
+			if (!unresolvedTerminalReceipt(terminal)) {
+				this.#invalidateExecutionEndProof(observer);
+				return "invalidated";
+			}
+			return "valid";
+		}
+		return await hostDead();
 	}
 	/**
 	 * A proof persisted before this manager started can be contradicted by
@@ -4749,6 +4822,7 @@ export class WorkLaneManager {
 		if (!this.#writeCurrent(observer)) return;
 		let runtime = this.#db.work.workAttemptGet(observer.runtime.opRef)!;
 		if (runtime.settledAt) return;
+		const activityVersion = observer.activityVersion;
 		if (observer.turnEndUnverified) {
 			// A terminal with its receipt or a local verdict does not consume the
 			// persisted proof; only an unresolved receipt still needs live evidence.
@@ -4761,6 +4835,18 @@ export class WorkLaneManager {
 				if (runtime.settledAt) return;
 				if (revalidated !== "valid") return;
 				observer.turnEndUnverified = false;
+			}
+		}
+		if (observer.turnEndLifecycleUnverified) {
+			if (runtime.terminal !== null && !unresolvedTerminalReceipt(runtime.terminal)) {
+				observer.turnEndLifecycleUnverified = false;
+			} else {
+				const revalidated = await this.#revalidateLiveExecutionEnd(observer, runtime);
+				if (!this.#writeCurrent(observer)) return;
+				runtime = this.#db.work.workAttemptGet(observer.runtime.opRef) ?? runtime;
+				if (runtime.settledAt) return;
+				if (revalidated !== "valid") return;
+				observer.turnEndLifecycleUnverified = false;
 			}
 		}
 		if (runtime.terminal) {
@@ -4795,7 +4881,6 @@ export class WorkLaneManager {
 		// A saved SDK terminal is still incomplete without execution-end proof.
 		// Recovery must refresh it through the same fenced path as a fresh status.
 		if (!runtime.terminal || unresolvedReceipt) {
-			const activityVersion = observer.activityVersion;
 			let status: PromptStatusBody | undefined;
 			try {
 				status = await this.#query(runtime, observer.tail);
@@ -4819,6 +4904,7 @@ export class WorkLaneManager {
 				if (this.#now() - observer.goneSince < (this.#options.hostLostGraceMs ?? HOST_LOST_GRACE_MS)) return;
 			}
 			if (!this.#writeCurrent(observer)) return;
+			if (status && observer.activityVersion !== activityVersion) return;
 			if (status?.turnId) observer.heldTurnId = status.turnId;
 			if (status?.status === "unknown") {
 				observer.receiptDeadSince = undefined;
@@ -4889,7 +4975,10 @@ export class WorkLaneManager {
 					observer.receiptDeadSince = undefined;
 					return;
 				}
-				if (hostDeathProved && terminal?.kind === "broker") observer.turnEndObservedAt ??= this.#at();
+				if (hostDeathProved && terminal?.kind === "broker") {
+					observer.turnEndObservedAt ??= this.#at();
+					observer.turnEndLifecycleUnverified = false;
+				}
 				if (idle === true) {
 					if (
 						!proofTail ||
@@ -4900,6 +4989,7 @@ export class WorkLaneManager {
 					)
 						return;
 					observer.turnEndObservedAt ??= this.#at();
+					observer.turnEndLifecycleUnverified = false;
 					observer.tail?.setTurnRunning(false);
 				}
 			} else observer.receiptDeadSince = undefined;
@@ -4907,7 +4997,10 @@ export class WorkLaneManager {
 			// Keep saved terminal evidence immutable until output proves a late
 			// receipt. A refreshed terminal receipt or confirmed host death can
 			// release retrieval, but cannot rewrite the original outcome by itself.
-			if (unresolvedReceipt && !unresolvedTerminalReceipt(terminal)) observer.turnEndObservedAt ??= this.#at();
+			if (unresolvedReceipt && !unresolvedTerminalReceipt(terminal)) {
+				observer.turnEndObservedAt ??= this.#at();
+				observer.turnEndLifecycleUnverified = false;
+			}
 			const turnEndObservedAt = runtime.turnEndObservedAt ?? observer.turnEndObservedAt;
 			const patchParts: Array<Partial<WorkAttemptPatch>> = [];
 			if (hostDeathProved && terminal?.kind === "broker" && !runtime.terminal)
