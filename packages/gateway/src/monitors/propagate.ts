@@ -4260,7 +4260,7 @@ export class MonitorPropagator {
 				},
 			];
 		});
-		if (entries.length > 1) {
+		if (entries.length > 0) {
 			return entries
 				.map((entry, index) => ({ entry, index, at: text.indexOf(entry.note) }))
 				.sort((a, b) => (a.at === b.at ? a.index - b.index : a.at - b.at))

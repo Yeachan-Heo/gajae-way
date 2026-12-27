@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -60,6 +60,43 @@ function runtimeFeedbackEventContext(date: string) {
 		payload: { at: `${date}T11:00:00.000Z` },
 		firedAt: `${date}T11:00:00.000Z`,
 	};
+}
+
+type TestSocketFrame = {
+	readonly type?: string;
+	readonly id?: string;
+	readonly event?: string;
+	readonly payload?: Record<string, unknown>;
+	readonly result?: { readonly requeued?: readonly string[] };
+	readonly error?: { readonly code?: string; readonly message?: string };
+};
+
+async function connectSocket(socketPath: string) {
+	const frames: TestSocketFrame[] = [];
+	let buffered = "";
+	const socket = await Bun.connect({
+		unix: socketPath,
+		socket: {
+			data(_socket, data) {
+				buffered += Buffer.from(data).toString();
+				const lines = buffered.split("\n");
+				buffered = lines.pop() ?? "";
+				for (const line of lines) if (line) frames.push(JSON.parse(line) as TestSocketFrame);
+			},
+		},
+	});
+	return {
+		socket,
+		frames,
+		send(value: unknown): void {
+			socket.write(`${JSON.stringify(value)}\n`);
+		},
+	};
+}
+
+async function waitForCondition(check: () => boolean, attempts = 600): Promise<void> {
+	for (let attempt = 0; attempt < attempts && !check(); attempt++) await Bun.sleep(5);
+	expect(check()).toBe(true);
 }
 
 /** Real registry + generic SessionPort harness honoring the JSON authoring contract. */
@@ -1487,6 +1524,370 @@ test("stdio monitor startup failure keeps pending delivery replay gated", async 
 		process.stdout.write = originalWrite;
 		await server?.stop();
 		database.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("ops.redeliver waits for monitor recovery before requeueing a pending pre-upgrade payload", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-redeliver-gate-"));
+	const database = await Store.open(join(directory, "gateway.db"));
+	let server: Awaited<ReturnType<typeof startUnixServer>> | undefined;
+	let client: Awaited<ReturnType<typeof connectSocket>> | undefined;
+	const originalReconcile = MonitorPropagator.prototype.reconcile;
+	const gate = Promise.withResolvers<void>();
+	let recoveryEntered = false;
+	const reconcileSpy = spyOn(MonitorPropagator.prototype, "reconcile").mockImplementation(async function (
+		this: MonitorPropagator,
+	) {
+		if (!recoveryEntered) {
+			recoveryEntered = true;
+			await gate.promise;
+		}
+		return originalReconcile.call(this);
+	});
+	try {
+		const registry = new MonitorRegistry(database);
+		const target = { platform: "discord", kind: "channel", conversationId: "redeliver-gate-room" } as const;
+		const monitor = registry.add({
+			name: "redeliver-gate",
+			trigger: { kind: "cron", schedule: "*/5 * * * *" },
+			eventTypes: ["deploy.blocked"],
+			reportTo: target,
+			publication: { kind: "target", target: { origin: target } },
+		});
+		const eventId = crypto.randomUUID();
+		const batchId = crypto.randomUUID();
+		const deliveryId = crypto.randomUUID();
+		const note = "요약을 한국어로 전달했습니다.";
+		database.transaction((tx) => {
+			database.monitors.eventCreate(tx, {
+				eventId,
+				monitorId: monitor.monitorId,
+				eventType: "deploy.blocked",
+				payloadJson: "{}",
+				firedAt: new Date().toISOString(),
+			});
+			expect(database.monitors.authorFenced(tx, eventId, "", note, false)).toBe(true);
+			database.core.metaSet(
+				`monitor_language_contract:${eventId}`,
+				JSON.stringify({ locale: "en", originKey: originKey(target) }),
+			);
+			database.monitors.eventUpdate(tx, eventId, "authored", batchId);
+			expect(
+				database.outbox.enqueue(tx, {
+					deliveryId,
+					turnId: batchId,
+					originKey: originKey(target),
+					payloadJson: JSON.stringify({
+						turnId: batchId,
+						origin: target,
+						role: "assistant",
+						text: note,
+						final: true,
+						deliveryId,
+					} satisfies ChatMessagePayload),
+				}),
+			).toBe(true);
+		});
+		const socketPath = join(directory, "gateway.sock");
+		server = await startUnixServer({
+			config: {
+				schemaVersion: 1,
+				home: directory,
+				gjc: { agentDir: join(directory, "agent") },
+				configPath: join(directory, "config.json"),
+				socketPath,
+				dbPath: join(directory, "gateway.db"),
+				logVerbosity: "info",
+			},
+			database,
+			sessionPort: sessionPortFromScript({
+				bind: async () => ({ sessionId: "redeliver-gate-session" }),
+				respond: async () => "[]",
+			}),
+			onStop: () => {},
+			monitorStartup: async () => {},
+		});
+		await waitForCondition(() => recoveryEntered);
+		client = await connectSocket(socketPath);
+		client.send({
+			v: "0.1",
+			type: "hello",
+			payload: { supportedVersions: ["0.1"], adapter: { platform: "discord" } },
+		});
+		await waitForCondition(() => client!.frames.some((frame) => frame.type === "negotiated"));
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "redeliver-gated",
+			verb: "ops.redeliver",
+			params: { deliveryId },
+		});
+		await Bun.sleep(80);
+		expect(client.frames.some((frame) => frame.id === "redeliver-gated")).toBe(false);
+		expect(client.frames.some((frame) => frame.type === "event" && frame.event === "chat.message")).toBe(false);
+		expect(database.outbox.rows()[0]).toMatchObject({ delivery_id: deliveryId, state: "pending" });
+		expect(JSON.parse(database.outbox.rows()[0]?.payload_json ?? "{}").text).toBe(note);
+		gate.resolve();
+		await waitForCondition(() => client!.frames.some((frame) => frame.id === "redeliver-gated"));
+		await waitForCondition(() =>
+			client!.frames.some((frame) => frame.type === "event" && frame.event === "chat.message"),
+		);
+		const messages = client.frames.filter((frame) => frame.type === "event" && frame.event === "chat.message");
+		expect(messages.every((frame) => frame.payload?.deliveryId === deliveryId)).toBe(true);
+		expect(messages.every((frame) => frame.payload?.text === EN_CATALOG["reply.withheld.language"])).toBe(true);
+		expect(JSON.parse(database.outbox.rows()[0]?.payload_json ?? "{}").text).toBe(
+			EN_CATALOG["reply.withheld.language"],
+		);
+	} finally {
+		gate.resolve();
+		reconcileSpy.mockRestore();
+		client?.socket.end();
+		await server?.stop();
+		database.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("a later successful reconciliation reopens the monitor replay gate for connected and new adapters", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-recovery-reopen-"));
+	const database = await Store.open(join(directory, "gateway.db"));
+	let server: Awaited<ReturnType<typeof startUnixServer>> | undefined;
+	let firstClient: Awaited<ReturnType<typeof connectSocket>> | undefined;
+	let secondClient: Awaited<ReturnType<typeof connectSocket>> | undefined;
+	let allowSuccess = false;
+	const originalReconcile = MonitorPropagator.prototype.reconcile;
+	const reconcileSpy = spyOn(MonitorPropagator.prototype, "reconcile").mockImplementation(async function (
+		this: MonitorPropagator,
+	) {
+		if (!allowSuccess) throw new Error("transient startup recovery failure");
+		return originalReconcile.call(this);
+	});
+	try {
+		const registry = new MonitorRegistry(database);
+		const target = { platform: "discord", kind: "channel", conversationId: "reopen-room" } as const;
+		const monitor = registry.add({
+			name: "reopen",
+			trigger: { kind: "cron", schedule: "*/5 * * * *" },
+			eventTypes: ["deploy.blocked"],
+			reportTo: target,
+			publication: { kind: "target", target: { origin: target } },
+		});
+		const eventId = crypto.randomUUID();
+		const batchId = crypto.randomUUID();
+		const deliveryId = crypto.randomUUID();
+		const note = "요약을 한국어로 전달했습니다.";
+		database.transaction((tx) => {
+			database.monitors.eventCreate(tx, {
+				eventId,
+				monitorId: monitor.monitorId,
+				eventType: "deploy.blocked",
+				payloadJson: "{}",
+				firedAt: new Date().toISOString(),
+			});
+			expect(database.monitors.authorFenced(tx, eventId, "", note, false)).toBe(true);
+			database.core.metaSet(
+				`monitor_language_contract:${eventId}`,
+				JSON.stringify({ locale: "en", originKey: originKey(target) }),
+			);
+			database.monitors.eventUpdate(tx, eventId, "authored", batchId);
+			expect(
+				database.outbox.enqueue(tx, {
+					deliveryId,
+					turnId: batchId,
+					originKey: originKey(target),
+					payloadJson: JSON.stringify({
+						turnId: batchId,
+						origin: target,
+						role: "assistant",
+						text: note,
+						final: true,
+						deliveryId,
+					} satisfies ChatMessagePayload),
+				}),
+			).toBe(true);
+		});
+		const socketPath = join(directory, "gateway.sock");
+		server = await startUnixServer({
+			config: {
+				schemaVersion: 1,
+				home: directory,
+				gjc: { agentDir: join(directory, "agent") },
+				configPath: join(directory, "config.json"),
+				socketPath,
+				dbPath: join(directory, "gateway.db"),
+				logVerbosity: "info",
+			},
+			database,
+			sessionPort: sessionPortFromScript({
+				bind: async () => ({ sessionId: "reopen-session" }),
+				respond: async () => "[]",
+			}),
+			onStop: () => {},
+			monitorStartup: async () => {},
+			reconcileIntervalMs: 50,
+		});
+		await Bun.sleep(30);
+		firstClient = await connectSocket(socketPath);
+		firstClient.send({
+			v: "0.1",
+			type: "hello",
+			payload: { supportedVersions: ["0.1"], adapter: { platform: "discord" } },
+		});
+		await waitForCondition(() => firstClient!.frames.some((frame) => frame.type === "negotiated"));
+		await Bun.sleep(30);
+		expect(firstClient.frames.some((frame) => frame.type === "event" && frame.event === "chat.message")).toBe(false);
+		firstClient.send({
+			v: "0.1",
+			type: "request",
+			id: "redeliver-failed",
+			verb: "ops.redeliver",
+			params: { deliveryId },
+		});
+		await waitForCondition(() => firstClient!.frames.some((frame) => frame.id === "redeliver-failed"));
+		expect(firstClient.frames.find((frame) => frame.id === "redeliver-failed")?.error?.code).toBe("verb_failed");
+		expect(firstClient.frames.some((frame) => frame.type === "event" && frame.event === "chat.message")).toBe(false);
+		expect(database.outbox.rows()[0]).toMatchObject({ delivery_id: deliveryId, state: "pending" });
+		expect(JSON.parse(database.outbox.rows()[0]?.payload_json ?? "{}").text).toBe(note);
+		allowSuccess = true;
+		await waitForCondition(
+			() => JSON.parse(database.outbox.rows()[0]?.payload_json ?? "{}").text === EN_CATALOG["reply.withheld.language"],
+		);
+		await waitForCondition(() =>
+			firstClient!.frames.some((frame) => frame.type === "event" && frame.event === "chat.message"),
+		);
+		const firstMessages = firstClient.frames.filter(
+			(frame) => frame.type === "event" && frame.event === "chat.message",
+		);
+		expect(firstMessages.every((frame) => frame.payload?.text === EN_CATALOG["reply.withheld.language"])).toBe(true);
+		secondClient = await connectSocket(socketPath);
+		secondClient.send({
+			v: "0.1",
+			type: "hello",
+			payload: { supportedVersions: ["0.1"], adapter: { platform: "discord" } },
+		});
+		await waitForCondition(() => secondClient!.frames.some((frame) => frame.type === "negotiated"));
+		await waitForCondition(() =>
+			secondClient!.frames.some((frame) => frame.type === "event" && frame.event === "chat.message"),
+		);
+		expect(
+			secondClient.frames.find((frame) => frame.type === "event" && frame.event === "chat.message")?.payload,
+		).toMatchObject({ deliveryId, text: EN_CATALOG["reply.withheld.language"] });
+	} finally {
+		allowSuccess = true;
+		reconcileSpy.mockRestore();
+		firstClient?.socket.end();
+		secondClient?.socket.end();
+		await server?.stop();
+		database.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("pending recovery preserves a single multiline persisted note and its fact reservation", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-pending-single-multiline-"));
+	try {
+		const database = await Store.open(join(directory, "gateway.db"));
+		const registry = new MonitorRegistry(database);
+		const target = { platform: "discord", kind: "channel", conversationId: "single-multiline-room" } as const;
+		database.transaction((tx) =>
+			database.inbox.enqueue(tx, {
+				messageId: "ko-human",
+				originKey: originKey(target),
+				originRefJson: JSON.stringify(target),
+				body: "한국어로 결과를 보고해 주세요.",
+			}),
+		);
+		const monitor = registry.add({
+			name: "pending-single-multiline",
+			trigger: { kind: "cron", schedule: "*/5 * * * *" },
+			eventTypes: ["changes"],
+			changeOnlyPolicy: true,
+			reportTo: target,
+			publication: { kind: "target", target: { origin: target } },
+		});
+		const eventId = crypto.randomUUID();
+		const batchId = crypto.randomUUID();
+		const deliveryId = crypto.randomUUID();
+		const safe = "배포 검증이 통과되어 변경 사항이 모두 정상적으로 반영되었습니다. ".repeat(5).trim();
+		const violatingLine = "これは日本語の要約です。";
+		const note = `${safe}\n${violatingLine}`;
+		database.transaction((tx) => {
+			database.monitors.eventCreate(tx, {
+				eventId,
+				monitorId: monitor.monitorId,
+				eventType: "changes",
+				payloadJson: "{}",
+				firedAt: new Date().toISOString(),
+			});
+			expect(
+				database.monitors.authorFenced(tx, eventId, "", note, false, Date.now(), {
+					factKey: "deploy",
+					revision: "v1",
+				}),
+			).toBe(true);
+			database.core.metaSet(
+				`monitor_language_contract:${eventId}`,
+				JSON.stringify({ locale: "ko", originKey: originKey(target) }),
+			);
+			database.monitors.eventUpdate(tx, eventId, "authored", batchId);
+			expect(
+				database.outbox.reserveMonitorFact(tx, deliveryId, monitor.monitorId, originKey(target), "deploy", "v1"),
+			).toBe(true);
+			expect(
+				database.outbox.enqueue(tx, {
+					deliveryId,
+					turnId: batchId,
+					originKey: originKey(target),
+					payloadJson: JSON.stringify({
+						turnId: batchId,
+						origin: target,
+						role: "assistant",
+						text: note,
+						final: true,
+						deliveryId,
+					} satisfies ChatMessagePayload),
+				}),
+			).toBe(true);
+		});
+		const delivery = new DeliveryService(database);
+		const pipeline = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort: new ScriptedSessionPort(),
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery,
+			emit: () => {},
+		});
+		await pipeline.reconcile();
+		expect(database.outbox.rows()[0]).toMatchObject({ delivery_id: deliveryId, state: "pending" });
+		expect(JSON.parse(database.outbox.rows()[0]?.payload_json ?? "{}").text).toBe(note);
+		const reserveFresh = () =>
+			database.transaction((tx) => {
+				const laterDeliveryId = crypto.randomUUID();
+				const reserved = database.outbox.reserveMonitorFact(
+					tx,
+					laterDeliveryId,
+					monitor.monitorId,
+					originKey(target),
+					"deploy",
+					"v1",
+				);
+				if (reserved)
+					database.outbox.enqueue(tx, {
+						deliveryId: laterDeliveryId,
+						turnId: laterDeliveryId,
+						originKey: originKey(target),
+						payloadJson: "{}",
+					});
+				return reserved;
+			});
+		expect(reserveFresh()).toBe(false);
+		database.transaction((tx) => expect(database.outbox.confirm(tx, deliveryId)).toBe("transitioned"));
+		expect(reserveFresh()).toBe(false);
+		await pipeline.drain();
+		database.close();
+	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}
 });

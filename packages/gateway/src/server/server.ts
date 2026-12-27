@@ -607,11 +607,13 @@ interface Runtime {
 	/** Resolves after initial monitor startup and checkpoint recovery on transports that start asynchronously. */
 	monitorStartup: Promise<void>;
 	/**
-	 * Resolves true after a complete startup reconciliation has validated queued
-	 * rows; false means validation did not complete and replay stays gated.
+	 * Resolves true after a complete reconciliation has validated queued rows;
+	 * false means validation did not complete and replay stays gated until a
+	 * later pass succeeds and replaces this promise.
 	 */
 	monitorRecovery: Promise<boolean>;
 	monitorRecoverySettled: boolean;
+	monitorRecoveryInFlight: boolean;
 	readonly reconcileTimer: ReturnType<typeof setInterval>;
 	readonly deliverySweepTimer: ReturnType<typeof setInterval>;
 	readonly panelExpirySweepTimer: ReturnType<typeof setInterval>;
@@ -824,22 +826,75 @@ function disposeFailedStartup(runtime: Runtime): void {
 	runtime.monitorRuntime.cancel();
 }
 
+function markMonitorRecoverySettled(runtime: Runtime): void {
+	runtime.monitorRecoverySettled = true;
+	runtime.monitorRecoveryInFlight = false;
+	runtime.monitorRecovery = Promise.resolve(true);
+}
+
 function beginMonitorRecovery(runtime: Runtime, reconcile: () => Promise<void>): Promise<boolean> {
 	runtime.monitorRecoverySettled = false;
-	return new Promise<boolean>((resolve) => {
+	runtime.monitorRecoveryInFlight = true;
+	const recovery = new Promise<boolean>((resolve) => {
 		void Promise.resolve()
 			.then(reconcile)
 			.then(
 				() => {
-					runtime.monitorRecoverySettled = true;
+					markMonitorRecoverySettled(runtime);
 					resolve(true);
 				},
 				(error: unknown) => {
+					runtime.monitorRecoveryInFlight = false;
 					console.error(`gateway monitor startup failed: ${diagnostic(error)}`);
 					resolve(false);
 				},
 			);
 	});
+	runtime.monitorRecovery = recovery;
+	return recovery;
+}
+
+function replayDeliveries(
+	runtime: Runtime,
+	database: Store,
+	connections: readonly Connection[],
+	phase: "hello.delivery_sweep" | "monitor_recovery.delivery_sweep",
+): void {
+	const sweepStartedAt = performance.now();
+	const sweep = (() => {
+		try {
+			return runtime.delivery.sweep(Date.now(), true);
+		} finally {
+			reportSlowHandler(phase, sweepStartedAt);
+		}
+	})();
+	for (const expired of sweep.expired) reportDeliveryExpired(runtime, database, expired, "age");
+	for (const payload of sweep.payloads) {
+		const matching = connections.filter(
+			(connection) =>
+				connection.negotiated &&
+				connection.adapterPlatform !== undefined &&
+				payload.origin.platform === connection.adapterPlatform,
+		);
+		if (matching.length === 0) continue;
+		const requesterAnswer = payload.deliveryId ? runtime.outbox.isRequesterAnswer(payload.deliveryId) : false;
+		const recipients = requesterAnswer ? matching.slice(0, 1) : matching;
+		if (payload.deliveryId) {
+			if (requesterAnswer) runtime.requesterAnswerDestinations.set(payload.deliveryId, recipients[0] as Connection);
+			runtime.delivery.markInflight(payload.deliveryId);
+		}
+		for (const recipient of recipients)
+			recipient.write({ v: PROFILE_VERSION, type: "event", event: "chat.message", payload });
+	}
+}
+
+function replayDeliveriesForConnectedAdapters(runtime: Runtime, database: Store): void {
+	const connections = [...runtime.connections].filter(
+		(connection) =>
+			connection.negotiated && !(connection.client?.name === "gajaeway-cli-status" && !connection.adapterDeclared),
+	);
+	if (connections.length === 0) return;
+	replayDeliveries(runtime, database, connections, "monitor_recovery.delivery_sweep");
 }
 
 async function awaitMonitorStartup(runtime: Runtime, options: GatewayServerOptions): Promise<void> {
@@ -1020,8 +1075,12 @@ export function startStdioServer(options: GatewayServerOptions): GatewayServer {
 	);
 	runtime.monitorStartup = monitorStartup;
 	runtime.monitorRecoverySettled = false;
+	runtime.monitorRecoveryInFlight = true;
 	runtime.monitorRecovery = monitorStartup.then(() => {
-		if (monitorStartupFailed || runtime.stopping) return false;
+		if (monitorStartupFailed || runtime.stopping) {
+			runtime.monitorRecoveryInFlight = false;
+			return false;
+		}
 		return beginMonitorRecovery(runtime, () => runtime.monitors.reconcile());
 	});
 	const pendingStdoutWrites = new Set<Promise<void>>();
@@ -1568,6 +1627,12 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		alertSilentOrigins(runtime, originSilent);
 		void monitors
 			.reconcile()
+			.then(() => {
+				if (runtime.monitorRecoveryInFlight) return;
+				const reopened = !runtime.monitorRecoverySettled;
+				markMonitorRecoverySettled(runtime);
+				if (reopened) replayDeliveriesForConnectedAdapters(runtime, options.database);
+			})
 			.catch((error: unknown) => console.error(`monitor reconcile failed: ${diagnostic(error)}`));
 		void memoryReconcile().catch((error: unknown) =>
 			console.error(`memory quarantine redrive failed: ${diagnostic(error)}`),
@@ -1722,6 +1787,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		monitorStartup: Promise.resolve(),
 		monitorRecovery: Promise.resolve(true),
 		monitorRecoverySettled: true,
+		monitorRecoveryInFlight: false,
 		reconcileTimer,
 		deliverySweepTimer,
 		panelExpirySweepTimer,
@@ -1970,7 +2036,10 @@ function confirmAndSettleMonitorDelivery(
 	});
 }
 
-function reportSlowHandler(phase: "hello" | "hello.delivery_sweep" | "gateway.status", startedAt: number): void {
+function reportSlowHandler(
+	phase: "hello" | "hello.delivery_sweep" | "monitor_recovery.delivery_sweep" | "gateway.status",
+	startedAt: number,
+): void {
 	const elapsedMs = performance.now() - startedAt;
 	if (elapsedMs > 1_000) console.warn(`gateway slow handler: phase=${phase} elapsedMs=${elapsedMs.toFixed(1)}`);
 }
@@ -2056,30 +2125,10 @@ async function handleFrame(
 			// adapter hello can sweep and mark it inflight. If validation did not
 			// complete, leave replay gated instead of sweeping unvalidated payloads.
 			if (!(await runtime.monitorRecovery)) return;
-			const sweepStartedAt = performance.now();
-			const sweep = (() => {
-				try {
-					return runtime.delivery.sweep(Date.now(), true);
-				} finally {
-					reportSlowHandler("hello.delivery_sweep", sweepStartedAt);
-				}
-			})();
-			for (const expired of sweep.expired) reportDeliveryExpired(runtime, options.database, expired, "age");
-			for (const payload of sweep.payloads) {
-				// Only replay deliveries for the platform this connection verified on
-				// hello. Untyped and mismatched connections must not receive another
-				// platform's delivery or refresh its ACK/retry clock.
-				if (connection.adapterPlatform === undefined || payload.origin.platform !== connection.adapterPlatform)
-					continue;
-				// Refresh the ledger before writing: restart.prepare must treat this
-				// replayed reply as actively in flight until confirmed or ACK timeout.
-				if (payload.deliveryId) {
-					if (runtime.outbox.isRequesterAnswer(payload.deliveryId))
-						runtime.requesterAnswerDestinations.set(payload.deliveryId, connection);
-					runtime.delivery.markInflight(payload.deliveryId);
-				}
-				connection.write({ v: PROFILE_VERSION, type: "event", event: "chat.message", payload });
-			}
+			// Only replay deliveries for the platform this connection verified on
+			// hello. Untyped and mismatched connections must not receive another
+			// platform's delivery or refresh its ACK/retry clock.
+			replayDeliveries(runtime, options.database, [connection], "hello.delivery_sweep");
 			return;
 		}
 		if (frame.type === "request") {
@@ -2521,6 +2570,13 @@ async function handleRequest(
 			if (hasDeliveryId && (typeof params.deliveryId !== "string" || !params.deliveryId))
 				throw new ProtocolError("invalid_params", "deliveryId must be a non-empty string");
 			const since = hasSince ? parseReceivedAt(params.since) : undefined;
+			// Manual redelivery must not bypass pending-payload validation: while
+			// startup recovery is unresolved or failed, leave queued rows untouched.
+			if (!(await runtime.monitorRecovery))
+				throw new ProtocolError(
+					"verb_failed",
+					"monitor recovery has not validated pending deliveries; redelivery is gated",
+				);
 			const result = runtime.delivery.requeue(hasDeliveryId ? (params.deliveryId as string) : undefined, since);
 			if (hasDeliveryId && result.requeued.length === 0 && !runtime.delivery.get(params.deliveryId as string))
 				throw new ProtocolError("invalid_params", "unknown deliveryId");
