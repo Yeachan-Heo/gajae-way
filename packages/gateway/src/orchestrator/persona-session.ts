@@ -8000,8 +8000,11 @@ class OriginActor {
 		return appendLocalReplyNote(heldText, note);
 	}
 
-	/** A rewrite turn that ended in failure still delivers the original held answer with its note. */
-	#heldLanguageReplyForRewriteFailure(bound: BoundTurn): string | undefined {
+	/** A rewrite turn that failed or completed without recoverable text still delivers the original held answer with its note. */
+	#heldLanguageReplyForRewrite(
+		bound: BoundTurn,
+		reason: "rewrite_failed" | "rewrite_text_unrecoverable",
+	): string | undefined {
 		const raw = this.#manager.database.core.metaGet(
 			languageGuardRetryMetaKey(this.originKey, bound.turn.triggerMessageId),
 		);
@@ -8010,7 +8013,7 @@ class OriginActor {
 		const held = this.#heldLanguageReply(bound.turn.triggerMessageId);
 		if (held === undefined) return undefined;
 		this.#manager.log(
-			`language_guard_fallback origin=${this.originKey} opRef=${bound.turn.opRef} action=fallback reason=rewrite_failed`,
+			`language_guard_fallback origin=${this.originKey} opRef=${bound.turn.opRef} action=fallback reason=${reason}`,
 			"warn",
 		);
 		return this.#languageGuardFallbackText(held);
@@ -8301,6 +8304,7 @@ class OriginActor {
 					typeof startedAt === "number" && Number.isFinite(startedAt) ? startedAt : bound.dispatchedAtMs;
 				const port = this.#manager.port;
 				let localizedSystemNotice = false;
+				let languageFallback = false;
 				let text = bound.tailTerminalObserved ? bound.lastAssistantText : undefined;
 				if (text === undefined && notBeforeMs !== undefined) {
 					const epoch = this.#epoch();
@@ -8408,25 +8412,13 @@ class OriginActor {
 						this.#scheduleStatusRecheck(bound);
 						return;
 					}
-					if (
+					const latePending =
 						bound.terminalTextPending === true &&
 						notBeforeMs !== undefined &&
-						this.#manager.canDeliverLate(this.originKey)
-					) {
-						// The result may still be saved: the trigger settles now so the origin
-						// is not held, and the recovery sweep keeps probing until the late
-						// deadline. Persist the watch with the trigger settlement before
-						// queuing its pending notice; a crash in between leaves a recoverable
-						// watch that retries the notice or delivers the answer on restart.
-						lateWatch = {
-							since: bound.terminalTextFirstMissAtMs,
-							probes: 0,
-							nextProbeAt: now + TERMINAL_TEXT_LATE_PROBE_MIN_MS,
-							noticed: false,
-						};
-						await bound.lifecycle.onAnswerPending?.(bound);
-					} else {
-						const recovered = await this.#recoverTerminalTextFromTranscript({
+						this.#manager.canDeliverLate(this.originKey);
+					let recovered: string | undefined;
+					if (!latePending) {
+						recovered = await this.#recoverTerminalTextFromTranscript({
 							sessionId: bound.sessionId,
 							opRef: bound.turn.opRef,
 							epoch: bound.epoch,
@@ -8435,8 +8427,30 @@ class OriginActor {
 							relay: this.#liveRelay(bound).relay,
 						});
 						if (!this.#stillTracked(bound) || this.#quarantinedTurn(bound.turn.opRef)) return;
-						if (recovered !== undefined) {
-							text = recovered;
+					}
+					if (recovered !== undefined) {
+						text = recovered;
+					} else {
+						// A rewrite-only turn that completed without recoverable assistant text still
+						// owns the held answer: deliver it with the fallback note instead of asking
+						// for work that already happened to be repeated.
+						const held = this.#heldLanguageReplyForRewrite(bound, "rewrite_text_unrecoverable");
+						if (held !== undefined) {
+							text = held;
+							languageFallback = true;
+						} else if (latePending) {
+							// The result may still be saved: the trigger settles now so the origin
+							// is not held, and the recovery sweep keeps probing until the late
+							// deadline. Persist the watch with the trigger settlement before
+							// queuing its pending notice; a crash in between leaves a recoverable
+							// watch that retries the notice or delivers the answer on restart.
+							lateWatch = {
+								since: bound.terminalTextFirstMissAtMs,
+								probes: 0,
+								nextProbeAt: now + TERMINAL_TEXT_LATE_PROBE_MIN_MS,
+								noticed: false,
+							};
+							await bound.lifecycle.onAnswerPending?.(bound);
 						} else {
 							const requested = this.#humanRequestInTurn(bound.turn.opRef);
 							this.#manager.log(
@@ -8458,12 +8472,11 @@ class OriginActor {
 						}
 					}
 				}
-				let languageFallback = false;
 				if (text !== undefined && !localizedSystemNotice) {
 					const guarded = await this.#guardTerminalLanguage(bound, text);
 					if (guarded.requeued) return;
 					text = guarded.text;
-					languageFallback = guarded.languageFallback === true;
+					languageFallback = languageFallback || guarded.languageFallback === true;
 				}
 				if (text !== undefined && bound.lifecycle.onTerminal) {
 					// A recovered callback may still be awaiting files or handoffs. Never
@@ -8538,7 +8551,7 @@ class OriginActor {
 				if (!this.#stillTracked(bound)) return;
 				let languageFallback = false;
 				if (recoveredText === undefined) {
-					const held = this.#heldLanguageReplyForRewriteFailure(bound);
+					const held = this.#heldLanguageReplyForRewrite(bound, "rewrite_failed");
 					if (held !== undefined) {
 						recoveredText = held;
 						languageFallback = true;

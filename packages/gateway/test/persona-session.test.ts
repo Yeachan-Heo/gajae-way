@@ -46,7 +46,11 @@ import {
 	type TailHandle,
 	TailRunner,
 } from "../src/orchestrator/tail-runner";
-import { languageGuardRetryMetaKey, languageRewriteDirectiveMetaKey } from "../src/server/language-guard";
+import {
+	languageGuardRetryMetaKey,
+	languageRewriteDirectiveMetaKey,
+	languageRewriteHeldMetaKey,
+} from "../src/server/language-guard";
 import { KO_CATALOG } from "../src/server/localization";
 import { BrokerAuthorityError, Store } from "../src/store";
 import { BROKER_PROMPT_BUSY_REFUSAL } from "../src/store/groups/bindings";
@@ -9906,6 +9910,61 @@ test("language guard withholds instead of requeuing after relay loss hides tool 
 	expect(delivered[0]).toBe(KO_CATALOG["reply.withheld.language"]);
 	expect(logs.some((line) => line.includes("language_guard_violation") && line.includes("action=withhold"))).toBe(true);
 });
+
+for (const latePending of [false, true])
+	test(`language guard delivers the held answer when a rewrite completes without recoverable text (latePending=${latePending})`, async () => {
+		const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+		const clock = { offsetMs: 0 };
+		const delivered: string[] = [];
+		const logs: string[] = [];
+		await harness(
+			port,
+			{
+				terminal: (text) => {
+					delivered.push(text);
+					return true;
+				},
+			},
+			(line) => logs.push(line),
+			{ now: () => Date.now() + clock.offsetMs },
+		);
+		enqueue("ko-rewrite-unrecoverable", "한국어로 작업해 주세요.");
+		await manager!.notifyInbound(KEY);
+		await eventually(() => port.sends.length === 1, "initial turn did not start");
+		const held = "修正内容と判定結果の独立確認も始めました。";
+		port.complete(port.sends[0]!.opRef, held);
+		await manager!.tick(KEY);
+		await eventually(() => port.sends.length === 2, "rewrite was not requested");
+		const rewrite = port.sends[1]!;
+		if (latePending) port.pending.add(rewrite.opRef);
+		else
+			port.fetchWorkerOutput = async () => ({
+				status: "unavailable",
+				code: "output_unavailable",
+				definitiveLoss: true,
+			});
+		port.seedOperation(rewrite.opRef, rewrite.sessionId, "terminal_ok", "");
+		port.setActivity(rewrite.sessionId, "idle");
+		await manager!.tick(KEY);
+		await eventually(
+			() => logs.some((line) => line.includes("reason=no_assistant_text_for_terminal") && line.includes(rewrite.opRef)),
+			"rewrite terminal_ok without text was not held",
+		);
+		clock.offsetMs = 10 * MINUTE;
+		await manager!.tick(KEY);
+		await eventually(() => delivered.length === 1, "held answer was not delivered");
+		expect(delivered[0]).toContain(held);
+		expect(delivered[0]).toContain(KO_CATALOG["reply.language_rewrite_failed"]);
+		expect(delivered[0]).not.toContain("Send the request again");
+		expect(lateWatch(rewrite.opRef)).toBeUndefined();
+		expect(database!.inbox.turnRow(rewrite.opRef)?.turn_state).toBe("done");
+		expect(database!.core.metaGet(languageRewriteHeldMetaKey(KEY, "ko-rewrite-unrecoverable"))).toBeUndefined();
+		expect(
+			logs.some(
+				(line) => line.startsWith("language_guard_fallback") && line.includes("reason=rewrite_text_unrecoverable"),
+			),
+		).toBe(true);
+	});
 
 test("language guard fallback follows the latest human message language instead of the older trigger", async () => {
 	const port = new ScriptedSessionPort();
