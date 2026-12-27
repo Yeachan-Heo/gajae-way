@@ -2456,16 +2456,11 @@ export class WorkLaneManager {
 						"the live-helper no-duplicate-work warning cannot fit within the relay frame alongside the accepted task text; split or shorten the task instead of starting silently",
 				};
 		}
-		const resumedParents = input.resume
-			? [
-					...new Set(
-						initialJob.attempts.flatMap((attempt) => {
-							const source = this.#attemptByOpRef(attempt.opRef);
-							return source?.parent?.kind === "lane" ? [source.parent.name] : [];
-						}),
-					),
-				]
-			: [];
+		// Only the latest attempt can still hold an unresolved wait abort: any later
+		// attempt resolves earlier sources. Read that one attempt to stay within the
+		// bounded provenance budget for long histories.
+		const resumedSource = input.resume ? this.#attemptByOpRef(initialJob.attempts.at(-1)?.opRef ?? null) : undefined;
+		const resumedParents = resumedSource?.parent?.kind === "lane" ? [resumedSource.parent.name] : [];
 		job = appendAttempt(initialJob, { opRef, sessionId: binding.sessionId, startedAt: runtime.startedAt });
 		if (context.checksRetry && job.awaitingChecks) job = recordChecksRetry(job, this.#at());
 		if (job.completionCheck?.pendingResteer)
