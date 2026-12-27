@@ -58,8 +58,15 @@ import {
 } from "@gajae-gateway/subsession";
 import { DEFAULT_WORK_HELD_WAIT_LIMIT_MS, type GjcModelSelection, type WorkCommonsConfig } from "../config";
 import { buildDeliveryPayload } from "../delivery/delivery";
+import { probeLaneGitHubAuth } from "../guard/gh-guard";
 import { withMainThreadOperation } from "../main-thread-activity";
 import { verifyOperatorToken } from "../operator-auth";
+import {
+	monitorRepoFollowupTokens,
+	normalizeRepositoryIdentity,
+	repositoryIdentitiesMatch,
+	repositoryTokenMatchesIdentity,
+} from "../repository-identity";
 import { BrokerAuthorityError, type Store } from "../store";
 import { ANSWER_CHECK_MS } from "../store/groups/answers";
 import {
@@ -548,6 +555,8 @@ interface Observer {
 	heldWatchLost?: boolean;
 	/** An operator escalation for an unenforceable held-wait limit was recorded. */
 	heldEscalated?: boolean;
+	/** A persisted proof loaded for a new observer still needs live execution revalidation before it can settle. */
+	turnEndUnverified?: boolean;
 	/** Earliest next directive reconciliation retry while delivery remains unconfirmed. */
 	directiveRetryAt?: number;
 	/** First of an unbroken run of host-gone verdicts; any other observation resets it. */
@@ -1241,6 +1250,64 @@ export class WorkLaneManager {
 	#latestRuntime(name: string): WorkAttemptRuntime | undefined {
 		const opRef = this.#job(name)?.attempts.at(-1)?.opRef;
 		return opRef ? this.#db.work.workAttemptGet(opRef) : undefined;
+	}
+	#rawJob(name: string): LaneJobRecord | undefined {
+		const json = this.#db.work.laneJobJson(laneJobIdentity(name).jobId);
+		if (json === undefined) return undefined;
+		try {
+			return parseLaneJobRecord(json);
+		} catch {
+			return undefined;
+		}
+	}
+	#authorizeWorkOperator(callerSessionId: string | undefined, name: string, job = this.#rawJob(name)): string {
+		if (callerSessionId === undefined) return "local-operator";
+		const caller = this.#db.bindings.originForSessionId(callerSessionId);
+		if (!caller || caller.startsWith(WORK_SESSION_PREFIX))
+			throw new ProtocolError("unauthorized", "work.dispose requires the owning conversation or operator");
+		const attempt = job?.attempts.at(-1);
+		let runtime: WorkAttemptRuntime | undefined;
+		if (attempt?.opRef) {
+			try {
+				runtime = this.#db.work.workAttemptGet(attempt.opRef);
+			} catch {
+				/* Corrupt history falls through to the conversation/operator check. */
+			}
+		}
+		const owner = runtime ? runtimeAuthorizationOwner(runtime) : null;
+		const ownerKey = owner?.kind === "persona" ? owner.originKey : owner?.rootOriginKey;
+		const configuredOwner = this.#options.ownerTarget?.();
+		const configuredOwnerKey = configuredOwner ? originKey(configuredOwner) : undefined;
+		if (caller === ownerKey || caller === configuredOwnerKey) return caller;
+		if (this.#monitorCanOperateLane(caller, job)) return caller;
+		throw new ProtocolError("unauthorized", "work.dispose requires the owning conversation or operator");
+	}
+	#monitorCanOperateLane(caller: string, job: LaneJobRecord | undefined): boolean {
+		let monitorOrigin: OriginRef;
+		try {
+			monitorOrigin = parseOriginKey(caller);
+		} catch {
+			return false;
+		}
+		if (monitorOrigin.platform !== "monitor" || !monitorOrigin.parentId) return false;
+		const monitor = this.#db.monitors.row(monitorOrigin.parentId);
+		if (!monitor) return false;
+		const scope = monitorRepoScope(monitor.name, monitor.event_types_json, monitor.canonical_repository);
+		// The caller's event-type session must itself carry a repo-followup token
+		// that agrees with the validated monitor scope; a contradictory sibling
+		// event session cannot inherit the monitor's canonical repository.
+		if (scope?.identity !== undefined) {
+			const callerTokens = monitorRepoFollowupTokens("", [monitorOrigin.conversationId]);
+			if (callerTokens.length !== 1 || !repositoryTokenMatchesIdentity(callerTokens[0]!, scope.identity)) return false;
+		}
+		const repository = job?.lane.repository?.trim();
+		// A shared publication target is delivery scope, not repo ownership, and a
+		// cwd path or lane name cannot prove repository identity: a repository-less
+		// lane has no durable identity to compare, so a repo-followup monitor can
+		// never dispose it. Only an owning conversation or local operator can.
+		if (!repository || !scope?.identity) return false;
+		const identity = normalizeRepositoryIdentity(repository);
+		return identity !== undefined && repositoryIdentitiesMatch(identity, scope.identity);
 	}
 	#successorProvenance(name: string): WorkAttemptRuntime["successorOf"] {
 		return this.#db.work.workAttemptLinkedByLane(laneJobIdentity(name).laneKey, "successorOf")?.successorOf;
@@ -3139,21 +3206,7 @@ export class WorkLaneManager {
 		this.#live();
 		return this.#port.runExclusive(workSessionKey(name), async () => {
 			this.#live();
-			const authorize = () => {
-				if (input.callerSessionId === undefined) return "local-operator";
-				const caller = this.#db.bindings.originForSessionId(input.callerSessionId as string);
-				const runtime = this.#latestRuntime(name);
-				const owner = runtime && runtimeAuthorizationOwner(runtime);
-				const configuredOwner = this.#options.ownerTarget?.();
-				if (
-					!caller ||
-					caller.startsWith(WORK_SESSION_PREFIX) ||
-					(caller !== (owner?.kind === "persona" ? owner.originKey : owner?.rootOriginKey) &&
-						caller !== (configuredOwner ? originKey(configuredOwner) : undefined))
-				)
-					throw new ProtocolError("unauthorized", "work.dispose requires the owning conversation or operator");
-				return caller;
-			};
+			const authorize = () => this.#authorizeWorkOperator(input.callerSessionId as string | undefined, name);
 			const actor = authorize();
 			const validate = () => {
 				const job = this.#job(name, true)!;
@@ -3187,18 +3240,58 @@ export class WorkLaneManager {
 			let job = validate();
 			if (!job.disposition) {
 				const attempt = job.attempts.at(-1)!;
+				const monitorCaller = isMonitorOriginKey(actor);
+				// hostExited() proves only the broker's selected host row for one session.
+				// A same-session resume creates a newer incarnation, so a monitor's
+				// disposal proof must independently cover every earlier unresolved
+				// attempt: without a correlated terminal receipt we cannot prove that
+				// attempt's detached host exited.
+				if (monitorCaller) {
+					for (const prior of job.attempts.slice(0, -1)) {
+						if (prior.endState !== undefined && !UNPROVEN_ATTEMPT_END_STATES.has(prior.endState)) continue;
+						let terminalReceipt = false;
+						try {
+							const result = await this.#port.status({
+								sessionId: prior.sessionId,
+								repo: job.lane.worktreePath,
+								opRef: prior.opRef,
+							});
+							const correlated =
+								result.operationRef === prior.opRef &&
+								(result.status.clientRef === undefined || result.status.clientRef === prior.opRef);
+							terminalReceipt = correlated && hasTerminalReceipt(result.status);
+						} catch {
+							/* Absence of terminal proof rejects monitor disposal below. */
+						}
+						if (!terminalReceipt) throw new ProtocolError("invalid_params", "dispose execution end unproven");
+					}
+				}
 				let terminal = false;
+				let operationLive = false;
 				try {
 					const result = await this.#port.status({ sessionId: attempt.sessionId, repo: job.lane.worktreePath, opRef });
-					terminal =
+					const correlated =
 						result.operationRef === opRef &&
-						(result.status.clientRef === undefined || result.status.clientRef === opRef) &&
-						hasTerminalReceipt(result.status);
+						(result.status.clientRef === undefined || result.status.clientRef === opRef);
+					terminal = correlated && hasTerminalReceipt(result.status);
+					operationLive = correlated && (result.status.status === "accepted" || result.status.status === "in_flight");
 				} catch {
 					/* Liveness must independently prove absence below. */
 				}
 				if (!terminal) {
 					const live = await this.#port.liveness?.({ sessionId: attempt.sessionId, repo: job.lane.worktreePath });
+					const genuinelyLive = operationLive || live?.live === true;
+					if (genuinelyLive) throw new ProtocolError("invalid_params", "dispose execution end unproven");
+					const hostExited = async (): Promise<boolean> => {
+						try {
+							return (
+								(await this.#port.hostExited?.({ sessionId: attempt.sessionId, repo: job.lane.worktreePath })) === true
+							);
+						} catch (error) {
+							if (error instanceof BrokerAuthorityError) throw error;
+							return false;
+						}
+					};
 					// A broker-deleted session record proves absence too: a deleted row cannot
 					// carry a live process. Without this, dispose can never settle the unbound
 					// historical lanes it exists for once their session is gone (#1022).
@@ -3209,7 +3302,12 @@ export class WorkLaneManager {
 						!live.disowned &&
 						live.unprovenDead !== true &&
 						(live.live === false || (live.live === undefined && live.deleted === true));
-					if (!proven) throw new ProtocolError("invalid_params", "dispose execution end unproven");
+					// A repo-followup monitor's newly authorized disposal must not treat
+					// broker live:false as worker-host exit proof: the broker can report
+					// live:false while the OS process is still alive. Require OS-PID
+					// host-exit evidence when no correlated terminal receipt exists.
+					const processExited = monitorCaller ? await hostExited() : proven || (await hostExited());
+					if (!processExited) throw new ProtocolError("invalid_params", "dispose execution end unproven");
 				}
 			}
 			// No await between revalidation and the journaled write; rollback covers both state and audit.
@@ -3247,8 +3345,44 @@ export class WorkLaneManager {
 			});
 		});
 	}
-	async status(params: unknown): Promise<WorkStatusResult> {
+	async status(params: unknown, principal?: SessionPrincipal): Promise<WorkStatusResult> {
 		const name = parseName(params);
+		const input = params as Record<string, unknown>;
+		if (input.githubAuth !== undefined && typeof input.githubAuth !== "boolean") invalid("githubAuth");
+		if (input.githubAuth === true) {
+			// A lane's login state is only visible to its bound owner or the local operator.
+			const authorize = () => {
+				if (principal) {
+					this.#requireCurrentSessionPrincipal(principal);
+					const runtime = this.#latestRuntime(name);
+					const owner = runtime && runtimeAuthorizationOwner(runtime);
+					const caller = principal.originKey;
+					if (
+						!owner ||
+						(owner.kind === "persona"
+							? owner.originKey !== caller
+							: workSessionKey(owner.name) !== caller || !this.#laneOwnerMatchesCurrent(owner.name, owner))
+					)
+						throw new ProtocolError("unauthorized", "GitHub auth status requires the lane owner");
+				} else if (!verifyOperatorToken(input.operatorToken)) {
+					throw new ProtocolError("unauthorized", "GitHub auth status requires the lane owner or operator");
+				}
+			};
+			authorize();
+			this.#job(name, true);
+			const githubAuth = await probeLaneGitHubAuth(this.#options.gajaewayHome, name);
+			authorize();
+			const job = this.#job(name, true)!;
+			return {
+				jobId: job.jobId,
+				state: job.state,
+				sessionId: this.#db.bindings.getSessionRecord(workSessionKey(name))?.sessionId ?? "",
+				lastActivityAt: null,
+				attempt: null,
+				op: null,
+				githubAuth,
+			};
+		}
 		const admission = this.#job(name) ? undefined : this.#admissions.get(name);
 		if (admission)
 			return {
@@ -3787,6 +3921,13 @@ export class WorkLaneManager {
 		const binding = this.#db.bindings.getSessionRecord(runtime.sessionKey);
 		const heldAbort = runtime.heldWaitAbort;
 		const heldTurnId = heldAbort?.expectedTurnId ?? runtime.terminal?.status?.turnId;
+		// A persisted proof must be revalidated by every new observer when the
+		// terminal is absent or still lacks its receipt. This includes recovery that
+		// discovers the unresolved terminal after registration and replacement
+		// observers created after a broker-generation detach.
+		const unverifiedPersistedProof =
+			runtime.turnEndObservedAt !== undefined &&
+			(runtime.terminal === null || unresolvedTerminalReceipt(runtime.terminal));
 		const observer: Observer = {
 			runtime,
 			generation: this.#options.brokerGeneration?.() ?? 0,
@@ -3800,6 +3941,7 @@ export class WorkLaneManager {
 			...(heldAbort?.outcome === "stale" ? { heldAbortStale: true } : {}),
 			...(heldAbort ? { heldAbortSeq: heldAbort.abortSeq } : {}),
 			...(heldTurnId ? { heldTurnId } : {}),
+			...(unverifiedPersistedProof ? { turnEndUnverified: true } : {}),
 		};
 		this.#observers.set(runtime.opRef, observer);
 		return observer;
@@ -4279,17 +4421,21 @@ export class WorkLaneManager {
 				observer.receiptDeadSince = undefined;
 				observer.goneSince = undefined;
 			};
+			const invalidateExecutionEnd = () => {
+				invalidateActivity();
+				this.#invalidateExecutionEndProof(observer);
+			};
 			const tail = await this.#port.attachTail({
 				sessionId: runtime.sessionId,
 				brokerGeneration: observer.generation,
 				repo: runtime.cwd,
 				signal: observer.abort.signal,
 				originKey: runtime.sessionKey,
-				onTurnActivity: invalidateActivity,
+				onTurnActivity: invalidateExecutionEnd,
 				onObserverLifecycle: (kind) => {
 					// A native run can start without SDK correlation or content. It
 					// invalidates end proof, but cannot supply an attempt's receipt.
-					if (kind === "agent_start") invalidateActivity();
+					if (kind === "agent_start") invalidateExecutionEnd();
 				},
 				onRelayLost: () => {
 					invalidateActivity();
@@ -4303,7 +4449,7 @@ export class WorkLaneManager {
 				// Observed session content after reconnect is execution evidence too:
 				// it must invalidate a pending idle/host-dead proof, not only touch last=.
 				onSessionActivity: () => {
-					invalidateActivity();
+					invalidateExecutionEnd();
 					if (this.#writeCurrent(observer)) this.#touch(observer);
 				},
 				onFrame: (frame) => {
@@ -4470,6 +4616,68 @@ export class WorkLaneManager {
 		}
 		return true;
 	}
+	#invalidateExecutionEndProof(observer: Observer): void {
+		observer.turnEndObservedAt = undefined;
+		observer.turnEndUnverified = false;
+		if (!this.#writeCurrent(observer)) return;
+		const current = this.#db.work.workAttemptGet(observer.runtime.opRef);
+		if (current && current.settledAt === null && current.turnEndObservedAt !== undefined)
+			this.#updateAttempt(current.opRef, current.version, { turnEndObservedAt: undefined });
+	}
+	/**
+	 * A proof persisted before this manager started can be contradicted by
+	 * execution that resumed while the gateway was down. Require current live
+	 * evidence (correlated idle or dead host) before allowing it to settle.
+	 */
+	async #revalidatePersistedExecutionEnd(
+		observer: Observer,
+		runtime: WorkAttemptRuntime,
+	): Promise<"valid" | "invalidated" | "pending"> {
+		this.#attach(observer);
+		const activityVersion = observer.activityVersion;
+		const tail = observer.attaching ? undefined : observer.tail;
+		if (!tail || tail.connectionEpoch === undefined || observer.attaching) return "pending";
+		let status: PromptStatusBody;
+		try {
+			status = await this.#query(runtime, tail);
+		} catch {
+			return "pending";
+		}
+		if (!this.#writeCurrent(observer) || observer.activityVersion !== activityVersion) return "pending";
+		const terminal = terminalEvidence(status, this.#at());
+		if (!terminal) {
+			if (status.status === "unknown") return "pending";
+			this.#invalidateExecutionEndProof(observer);
+			return "invalidated";
+		}
+		if (!unresolvedTerminalReceipt(terminal)) {
+			// Fresh receipt-bearing status must go through normal reconciliation.
+			this.#invalidateExecutionEndProof(observer);
+			return "invalidated";
+		}
+		let idle: boolean | undefined;
+		try {
+			idle = await this.#observeIdleTurnEnd(observer, runtime, status);
+		} catch (error) {
+			if (error instanceof BrokerAuthorityError) throw error;
+			return "pending";
+		}
+		if (idle === true) return "valid";
+		if (idle === false) {
+			this.#invalidateExecutionEndProof(observer);
+			return "invalidated";
+		}
+		let live: SessionLiveness | undefined;
+		try {
+			live = await this.#port.liveness?.({ sessionId: runtime.sessionId, repo: runtime.cwd });
+		} catch (error) {
+			if (error instanceof BrokerAuthorityError) throw error;
+		}
+		if (!this.#writeCurrent(observer) || observer.activityVersion !== activityVersion) return "pending";
+		if (live?.live === false && !live.disowned) return "valid";
+		this.#invalidateExecutionEndProof(observer);
+		return "invalidated";
+	}
 	#holdOpenExecution(observer: Observer, reason = "execution end unproven; no replay or same-checkout takeover"): void {
 		if (!this.#writeCurrent(observer)) return;
 		const name = observer.runtime.sessionKey.slice("work/task/".length);
@@ -4486,6 +4694,20 @@ export class WorkLaneManager {
 		if (!this.#writeCurrent(observer)) return;
 		let runtime = this.#db.work.workAttemptGet(observer.runtime.opRef)!;
 		if (runtime.settledAt) return;
+		if (observer.turnEndUnverified) {
+			// A terminal with its receipt or a local verdict does not consume the
+			// persisted proof; only an unresolved receipt still needs live evidence.
+			if (runtime.terminal !== null && !unresolvedTerminalReceipt(runtime.terminal)) {
+				observer.turnEndUnverified = false;
+			} else {
+				const revalidated = await this.#revalidatePersistedExecutionEnd(observer, runtime);
+				if (!this.#writeCurrent(observer)) return;
+				runtime = this.#db.work.workAttemptGet(observer.runtime.opRef) ?? runtime;
+				if (runtime.settledAt) return;
+				if (revalidated !== "valid") return;
+				observer.turnEndUnverified = false;
+			}
+		}
 		if (runtime.terminal) {
 			const relabeled = this.#heldWaitTerminal(observer, runtime.terminal);
 			if (relabeled !== runtime.terminal) {
@@ -6961,6 +7183,60 @@ function directiveText(
 
 function invalid(field: string): never {
 	throw new ProtocolError("invalid_params", "invalid work parameters", { reasonCode: "invalid_work_params", field });
+}
+/** A repo-followup monitor's configured scope. A bare basename is not a full repository identity. */
+type MonitorRepoScope = {
+	/** The configured token with any `.git` suffix and trailing separators removed, case preserved. */
+	readonly token: string;
+	/** Canonical repository identity (host-normalized, provider-case remote path, case-preserved local literal) verified against the repo-followup token. */
+	readonly identity?: string;
+};
+
+function monitorTopLevelEventTypes(eventTypesJson: string): string[] {
+	try {
+		const parsed = JSON.parse(eventTypesJson) as unknown;
+		return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : [];
+	} catch {
+		/* An unparseable event list cannot contribute a repository scope. */
+		return [];
+	}
+}
+
+function monitorRepoScope(
+	name: string,
+	eventTypesJson: string,
+	canonicalRepository: string | null | undefined,
+): MonitorRepoScope | undefined {
+	const token = monitorRepoFollowupTokens(name, monitorTopLevelEventTypes(eventTypesJson))[0];
+	if (!token) return undefined;
+	if (canonicalRepository !== null && canonicalRepository !== undefined) {
+		const identity = normalizeRepositoryIdentity(canonicalRepository);
+		if (identity === undefined) return undefined;
+		const tokens = monitorRepoFollowupTokens(name, monitorTopLevelEventTypes(eventTypesJson));
+		if (!tokens.every((candidate) => repositoryTokenMatchesIdentity(candidate, identity))) return undefined;
+		return { token, identity };
+	}
+	return { token };
+}
+
+/** Only a monitor with a validated canonical repository scope can authorize lane disposal. */
+export function monitorHasRepositoryDisposalAuthority(monitor: {
+	readonly name: string;
+	readonly eventTypes: readonly string[];
+	readonly canonicalRepository?: string | null;
+}): boolean {
+	return (
+		monitorRepoScope(monitor.name, JSON.stringify(monitor.eventTypes), monitor.canonicalRepository)?.identity !==
+		undefined
+	);
+}
+
+function isMonitorOriginKey(value: string): boolean {
+	try {
+		return parseOriginKey(value).platform === "monitor";
+	} catch {
+		return false;
+	}
 }
 function parseName(params: unknown): string {
 	const name = (params as { name?: unknown } | null)?.name;

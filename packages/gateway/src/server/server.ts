@@ -152,9 +152,16 @@ import {
 	deterministicPostDeliveryId,
 	deterministicTerminalDeliveryId,
 } from "../orchestrator/tail-runner";
-import { getServiceDirectory, laneLastCommits, utf8Prefix, WorkLaneManager } from "../orchestrator/work-lane";
+import {
+	getServiceDirectory,
+	laneLastCommits,
+	monitorHasRepositoryDisposalAuthority,
+	utf8Prefix,
+	WorkLaneManager,
+} from "../orchestrator/work-lane";
 import { buildSessionBootstrap } from "../persona/bootstrap";
 import { PersonaLoader } from "../persona/persona";
+import { monitorRepoFollowupTokens } from "../repository-identity";
 import { readGatewayRestartHistory } from "../restart-history";
 import type { Store } from "../store";
 import {
@@ -289,6 +296,10 @@ interface Connection {
 	client?: { readonly name: string; readonly startedAt?: string; readonly connectedAt: string };
 	/** Authenticated conversation session identity from the hello session token, when valid. */
 	sessionPrincipal?: SessionPrincipal;
+	/** Whether hello presented a session token, even if it was stale or invalid. */
+	sessionTokenDeclared?: boolean;
+	/** Whether hello presented a valid gateway-configured local-operator credential. */
+	operatorAuthenticated?: boolean;
 	/**
 	 * Platform user ids the ADAPTER resolved as owners of its own application
 	 * (issue #862), recorded at negotiation together with the platform they
@@ -1985,6 +1996,8 @@ async function handleFrame(
 				throw new ProtocolError("malformed_frame", "hello requires supportedVersions string array");
 			if (hello.sessionToken !== undefined && typeof hello.sessionToken !== "string")
 				throw new ProtocolError("malformed_frame", "hello sessionToken must be a string");
+			if (hello.operatorToken !== undefined && typeof hello.operatorToken !== "string")
+				throw new ProtocolError("malformed_frame", "hello operatorToken must be a string");
 			const result = negotiate(hello);
 			if (!result.ok)
 				throw new ProtocolError(result.code, result.detail, {
@@ -1992,6 +2005,8 @@ async function handleFrame(
 					capabilities: result.capabilities,
 				});
 			connection.negotiated = true;
+			connection.sessionTokenDeclared = hello.sessionToken !== undefined;
+			connection.operatorAuthenticated = verifyOperatorToken(hello.operatorToken);
 			connection.negotiationSequence = ++runtime.connectionNegotiationSequence;
 			const principal = verifySessionPrincipalToken(options.database, hello.sessionToken);
 			if (principal) connection.sessionPrincipal = principal;
@@ -2121,6 +2136,54 @@ function scheduleProjection(monitor: MonitorRecord, now: Date): MonitorScheduleP
 		effectiveTimezone: timezone,
 		nextFireAt: next ? { local: localCronFireTime(next, timezone), utc: next.toISOString() } : null,
 	};
+}
+
+function monitorForReader(monitor: MonitorRecord, operatorAuthority: boolean): MonitorRecord {
+	if (
+		operatorAuthority ||
+		monitor.canonicalRepository === undefined ||
+		!monitor.canonicalRepository.startsWith(":local:")
+	)
+		return monitor;
+	const { canonicalRepository: _redacted, ...redacted } = monitor;
+	return redacted;
+}
+
+function monitorOperatorAuthority(connection: Connection, database: Store, runtime: Runtime): boolean {
+	const principal = connection.sessionPrincipal;
+	if (principal === undefined && connection.sessionTokenDeclared === true) return false;
+	if (principal !== undefined) {
+		const current = database.bindings.getSessionRecord(principal.originKey);
+		if (
+			!current ||
+			!current.sessionId ||
+			current.sessionId !== principal.sessionId ||
+			current.epoch !== principal.epoch
+		)
+			return false;
+		const owner = runtime.config.ownerTarget?.origin;
+		return owner !== undefined && principal.originKey === originKey(owner);
+	}
+	// A connection without a session principal receives operator authority only
+	// from a server-verified operator credential on hello. Neither an omitted
+	// session token nor an omitted adapter declaration proves local-operator
+	// identity: a hosted session process can open a token-less connection.
+	if (connection.adapterDeclared === true) return false;
+	return connection.operatorAuthenticated === true;
+}
+
+function monitorRepoFollowupParams(name: unknown, eventTypes: unknown): boolean {
+	const specName = typeof name === "string" ? name : "";
+	const types = Array.isArray(eventTypes) ? eventTypes.filter((item): item is string => typeof item === "string") : [];
+	return monitorRepoFollowupTokens(specName, types).length > 0;
+}
+
+function assertMonitorOperatorAuthority(connection: Connection, database: Store, runtime: Runtime, verb: string): void {
+	if (
+		(connection.sessionPrincipal !== undefined || connection.sessionTokenDeclared === true) &&
+		!monitorOperatorAuthority(connection, database, runtime)
+	)
+		throw new ProtocolError("unauthorized", `${verb} requires the owner operator`);
 }
 
 async function handleRequest(
@@ -2537,7 +2600,7 @@ async function handleRequest(
 					: request.verb === "work.run"
 						? await runtime.work.run(request.params, connection, undefined, connection.sessionPrincipal)
 						: request.verb === "work.status"
-							? await runtime.work.status(request.params)
+							? await runtime.work.status(request.params, connection.sessionPrincipal)
 							: await runtime.work.steer(request.params);
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
@@ -3016,14 +3079,40 @@ async function handleRequest(
 		}
 		case "monitor.add": {
 			await runtime.monitorStartup;
-			const params = request.params as { continuousCoverage?: unknown } | undefined;
+			assertMonitorOperatorAuthority(connection, options.database, runtime, "monitor.add");
+			const params = request.params as
+				| {
+						name?: unknown;
+						eventTypes?: unknown;
+						continuousCoverage?: unknown;
+						canonicalRepository?: unknown;
+				  }
+				| undefined;
 			if (connection.adapterDeclared && params?.continuousCoverage === true)
 				throw new ProtocolError(
 					"unauthorized",
 					"monitor.add with continuousCoverage is not available to adapter connections",
 				);
+			const operatorAuthority = monitorOperatorAuthority(connection, options.database, runtime);
+			// Repository binding is stricter than ordinary operator verbs: a hosted
+			// session principal (even the configured owner's session) can never bind
+			// canonicalRepository; only a server-verified direct local operator can.
+			const sessionPrincipal = connection.sessionPrincipal !== undefined || connection.sessionTokenDeclared === true;
+			const canonicalAuthority = operatorAuthority && !sessionPrincipal;
+			if (!operatorAuthority && monitorRepoFollowupParams(params?.name, params?.eventTypes))
+				throw new ProtocolError("unauthorized", "repo-followup monitor.add requires operator authority");
+			if (
+				!canonicalAuthority &&
+				params !== null &&
+				typeof params === "object" &&
+				Object.hasOwn(params, "canonicalRepository") &&
+				params.canonicalRepository !== undefined
+			)
+				throw new ProtocolError("unauthorized", "monitor canonicalRepository requires direct local operator authority");
 			try {
-				const monitor = runtime.registry.add(request.params as never);
+				const monitor = runtime.registry.add(request.params as never, {
+					canonicalRepositoryAuthority: canonicalAuthority,
+				});
 				connection.write({
 					v: PROFILE_VERSION,
 					type: "response",
@@ -3038,12 +3127,20 @@ async function handleRequest(
 		}
 		case "monitor.update": {
 			await runtime.monitorStartup;
+			assertMonitorOperatorAuthority(connection, options.database, runtime, "monitor.update");
 			const params = request.params as
-				| { monitorId?: unknown; trigger?: unknown; schedule?: unknown; continuousCoverage?: unknown }
+				| {
+						monitorId?: unknown;
+						name?: unknown;
+						eventTypes?: unknown;
+						trigger?: unknown;
+						schedule?: unknown;
+						continuousCoverage?: unknown;
+				  }
 				| undefined;
+			const has = (key: string) => params !== null && params !== undefined && Object.hasOwn(params, key);
+			const target = typeof params?.monitorId === "string" ? runtime.registry.get(params.monitorId) : undefined;
 			if (connection.adapterDeclared) {
-				const target = typeof params?.monitorId === "string" ? runtime.registry.get(params.monitorId) : undefined;
-				const has = (key: string) => params !== null && params !== undefined && Object.hasOwn(params, key);
 				const mutatesContinuous =
 					target?.continuousCoverage === true && (has("continuousCoverage") || has("trigger") || has("schedule"));
 				if (params?.continuousCoverage === true || mutatesContinuous)
@@ -3052,6 +3149,15 @@ async function handleRequest(
 						"monitor.update enabling continuous coverage or altering a continuous-coverage trigger is not available to adapter connections",
 					);
 			}
+			const canonicalAuthority = monitorOperatorAuthority(connection, options.database, runtime);
+			const prospectiveName = has("name") ? params?.name : target?.name;
+			const prospectiveEventTypes = has("eventTypes") ? params?.eventTypes : target?.eventTypes;
+			if (
+				!canonicalAuthority &&
+				(monitorRepoFollowupParams(target?.name, target?.eventTypes) ||
+					monitorRepoFollowupParams(prospectiveName, prospectiveEventTypes))
+			)
+				throw new ProtocolError("unauthorized", "repo-followup monitor.update requires operator authority");
 			try {
 				const monitor = runtime.registry.update(request.params as never);
 				if (!monitor) throw new Error("unknown monitorId");
@@ -3070,7 +3176,8 @@ async function handleRequest(
 		}
 		case "monitor.list": {
 			const now = new Date();
-			const monitors = runtime.registry.list();
+			const operatorAuthority = monitorOperatorAuthority(connection, options.database, runtime);
+			const monitors = runtime.registry.list().map((monitor) => monitorForReader(monitor, operatorAuthority));
 			const schedules = Object.fromEntries(
 				monitors.map((monitor) => [monitor.monitorId, scheduleProjection(monitor, now)] as const),
 			);
@@ -3090,6 +3197,7 @@ async function handleRequest(
 			if (typeof monitorId !== "string") throw new ProtocolError("invalid_params", "unknown monitorId");
 			const monitor = runtime.registry.get(monitorId);
 			if (!monitor) throw new ProtocolError("invalid_params", "unknown monitorId");
+			const operatorAuthority = monitorOperatorAuthority(connection, options.database, runtime);
 			const recentEvents = options.database.monitors.eventRows(monitorId, "newest", true, 100).map((row) => {
 				const recovery = options.database.monitors.eventRecovery(row.event_id);
 				const settlement = options.database.monitors.eventSettlement(row.event_id);
@@ -3114,7 +3222,7 @@ async function handleRequest(
 				type: "response",
 				id: request.id,
 				result: {
-					monitor,
+					monitor: monitorForReader(monitor, operatorAuthority),
 					schedule: scheduleProjection(monitor, new Date()),
 					recentEvents,
 					coverage: coveragePage(options.database.monitors.coverage(monitorId), offset),
@@ -3147,6 +3255,14 @@ async function handleRequest(
 				throw new ProtocolError(
 					"unauthorized",
 					"monitor.test is not available to adapter connections for continuous-coverage monitors",
+				);
+			if (
+				monitorHasRepositoryDisposalAuthority(monitor) &&
+				!monitorOperatorAuthority(connection, options.database, runtime)
+			)
+				throw new ProtocolError(
+					"unauthorized",
+					"monitor.test for a repository-disposal monitor requires the owner operator",
 				);
 			const eventId = runtime.monitors.submit(
 				params.monitorId,
@@ -5593,7 +5709,16 @@ async function createInboundTurnLifecycle(
 				// [REPLY:<channel>] is a post; as a message id it would land here while
 				// the persona believes it spoke in that channel.
 				const conversation = replyTargetConversation(replyTarget, origin, runtime.config);
-				if (conversation) {
+				if (
+					origin.platform === "discord" &&
+					origin.kind === "thread" &&
+					(replyTarget === origin.parentId ||
+						(conversation?.ok && conversation.target.conversationId === origin.parentId))
+				) {
+					// Models sometimes mistake the parent channel for the thread root.
+					// A reply to it belongs to the triggering message in this thread.
+					replyTarget = undefined;
+				} else if (conversation) {
 					if (conversation.ok) post = { origin: conversation.target, key: conversation.key };
 					else refused(replyTarget, conversation.reason);
 					replyTarget = undefined;
@@ -6432,8 +6557,11 @@ async function createInboundTurnLifecycle(
  * turn into a quoted reply nobody asked for.
  */
 function inboundReplyThreadRoot(row: InboundMessageRow, origin: OriginRef): string | undefined {
-	if (row.source === "lane_report" || origin.platform !== "slack") return undefined;
+	if (row.source === "lane_report") return undefined;
 	const messageId = editedOriginalId(row.message_id) ?? row.message_id;
+	if (origin.platform === "discord" && origin.kind === "thread")
+		return isDiscordSnowflake(messageId) ? messageId : undefined;
+	if (origin.platform !== "slack") return undefined;
 	if (origin.kind === "channel") return isSlackMessageId(messageId) ? messageId : undefined;
 	if (origin.kind !== "dm" || !row.engagement_json) return undefined;
 	const replyTo = (JSON.parse(row.engagement_json) as { replyTo?: { messageId?: unknown } }).replyTo?.messageId;
@@ -7075,7 +7203,7 @@ export function currentConversationNotice(origin: OriginRef, adapterMediaDirecto
 		// thread (live, slack DM, 2026-09-17).
 		...(isChatPlatform(origin.platform)
 			? [
-					"Threaded replies: start a reply part with [REPLY:<message id>] to answer that specific message; the token is routing metadata and never appears in the delivered text. Message ids are in each incoming message header (msg:<id>). When the message you are answering is itself inside a thread, target the thread's parent message id so your answer lands in that thread instead of the conversation root. To say something in another channel, use a post block (below), not a reply token.",
+					`Threaded replies: start a reply part with [REPLY:<message id>] to answer that specific message; the token is routing metadata and never appears in the delivered text. Message ids are in each incoming message header (msg:<id>).${origin.platform === "slack" ? " When the message you are answering is itself inside a thread, target the thread's parent message id so your answer lands in that thread instead of the conversation root." : origin.platform === "discord" ? " In a Discord thread, use the incoming message id, never the parent channel id." : ""} To say something in another channel, use a post block (below), not a reply token.`,
 					`Posting to another room: wrap what that channel should read as [POST:<origin key>] the text to post [POSTDONE] (for example [POST:${origin.platform}/channel/<channel id>] ... [POSTDONE]); [SEND:<target>] ... [SENDDONE] means the same. Blocks may sit anywhere in a reply and one reply may carry several; text outside them is delivered here as usual, and the tokens never appear in the delivered text. The target may also be written as a configured handoff alias, ${origin.platform}:<channel id>, or <#channel id>. Only ${origin.platform} channels configured in the gateway are allowed - never a DM or a thread, never another platform - and a refused target is posted here with the token removed. A post is sent once, when your answer is final, and a reply-threading token inside it is ignored. In Discord and Slack text, a channel link is <#channel id>.`,
 				]
 			: []),
@@ -7111,6 +7239,7 @@ export function currentConversationNotice(origin: OriginRef, adapterMediaDirecto
 		// A conversation turn is the owner's line to the persona; it must not be
 		// spent waiting. Waits are backgrounded or handed to a lane that reports to its parent.
 		"## Staying responsive while you work",
+		"When asked whether a work lane has GitHub authentication, use `gajaeway work status <lane-name> --github-auth` for the lane you own. Read its githubAuth field: authenticated, unauthenticated, or unavailable. Never inspect or request tokens. If the check is denied or unavailable, say so; do not infer lane authentication from the host login.",
 		...(isChatPlatform(origin.platform)
 			? [
 					'When delegating an explicit human request that requires a final answer, use `gajaeway work start <name> --request <msg:id from this conversation> ...`. Do not use --request for routine background work. The gateway retains that answer obligation independently of worker completion and inbox steers. Inspect `gajaeway work answers list --json`. Recover the existing result or a concise blocker; never paste raw worker output. Send the final response with `gajaeway work answers resolve --text "<concise answer or blocker>" <request-id>...`: it atomically links the delivery and can explicitly answer multiple requests in this conversation. Then do not repeat the same answer in your terminal reply. For an answer already sent, use `resolve --delivery <verified delivery-id> <request-id>...` instead. Delivery confirmation, not a steering acknowledgement or unrelated reply, closes the obligation. Ambiguous delivery must be reconciled, not resent.',
