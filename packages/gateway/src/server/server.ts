@@ -6527,6 +6527,11 @@ async function createInboundTurnLifecycle(
 		}
 	};
 	const onSettled = async ({ terminalDeliveryId }: PersonaTurnSettledInput) => {
+		// A /new or unresolved-hold retire skips terminal callbacks for a rewrite
+		// turn while its host operation can still run. Its tool isolation stays
+		// in place until the trigger settles here, after the operation reached a
+		// terminal state or its host was confirmed stopped.
+		await restoreRewriteToolIsolation();
 		if (runtime.inbound.get(row.message_id) === context) runtime.inbound.delete(row.message_id);
 		if (nonLoopback) trackRestartTerminalDelivery(runtime, terminalDeliveryId);
 		if (engagement?.authorIsBot !== true) return;
@@ -6543,13 +6548,15 @@ async function createInboundTurnLifecycle(
 		runtime.botAudienceTurns.releaseUnansweredAdmission(key, input.turn.triggerMessageId);
 	};
 
+	let rewriteToolsReleased = false;
 	const restoreRewriteToolIsolation = async () => {
-		if (!isLanguageRewrite) return;
+		if (!isLanguageRewrite || rewriteToolsReleased) return;
 		try {
 			await options.sessionPort.restoreTools?.({
 				sessionId: input.sessionId,
 				repo: runtime.workspace,
 			});
+			rewriteToolsReleased = true;
 		} catch (error) {
 			console.error(`gateway rewrite tool restore failed origin=${key} turn=${turnId}: ${diagnostic(error)}`);
 		}
@@ -6596,7 +6603,6 @@ async function createInboundTurnLifecycle(
 		// under a new lifecycle. Without the final tick the 10s heartbeat kept
 		// the adapter's "working…" status alive for hours (live: 286m, 2026-09-05).
 		onRetired: async () => {
-			await restoreRewriteToolIsolation();
 			endProgress();
 		},
 		onRewriteRequeue: ({ nextOpRef, rejectedReply }) => {

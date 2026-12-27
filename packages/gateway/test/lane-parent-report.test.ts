@@ -3140,6 +3140,48 @@ test("new messages stay pending instead of steering into a rewrite-only turn", a
 	);
 });
 
+test("a /new during a rewrite keeps tools isolated until the retired operation terminates", async () => {
+	const origin: OriginRef = { platform: "discord", kind: "channel", conversationId: "ko-rewrite-new-source" };
+	const f = await fixture({
+		ownerTarget: origin,
+		channels: { "ko-rewrite-new-source": { engagement: "open" as const, audience: "all" as const } },
+	});
+	const persona = await startPersonaTurn(f, origin, "ko-rewrite-new-human", "한국어로 보고해 주세요.");
+	f.port.complete(persona.opRef, "修正内容と判定結果の独立確認も始めました。");
+	const rewrite = (
+		await eventually(
+			() => f.port.sends,
+			(sends) => sends.some((send) => send.text.includes("Rewrite that reply now in Korean only")),
+			"rewrite request",
+		)
+	).find((send) => send.text.includes("Rewrite that reply now in Korean only"))!;
+	expect(rewrite.disableTools).toBe(true);
+	const reset = await f.client.request("chat.send", {
+		origin,
+		messageId: "ko-rewrite-new-reset",
+		text: "/new",
+		engagement: { mentioned: true, group: true, authorId: "human-1", authorName: "Alice" },
+	});
+	expect(reset.error).toBeUndefined();
+	// The retired turn reconciles status while the host operation is still in flight;
+	// its rewrite-only tool isolation must stay in place until that operation ends.
+	await eventually(
+		() => f.port.statusReads,
+		(reads) => reads.some((read) => read.opRef === rewrite.opRef),
+		"retired rewrite status reconciliation",
+	);
+	expect(f.port.toolRestores).toEqual([]);
+	await Bun.sleep(50);
+	expect(f.port.toolRestores).toEqual([]);
+	f.port.complete(rewrite.opRef, "확인했습니다.");
+	const restores = await eventually(
+		() => f.port.toolRestores,
+		(items) => items.some((restore) => restore.sessionId === rewrite.sessionId),
+		"retired rewrite tool isolation release",
+	);
+	expect(restores.filter((restore) => restore.sessionId === rewrite.sessionId)).toHaveLength(1);
+});
+
 test("a rewrite with fewer parts keeps threading without appending rejected prose", async () => {
 	const origin: OriginRef = { platform: "slack", kind: "channel", conversationId: "C_REWRITE_TWO" };
 	const f = await fixture({
