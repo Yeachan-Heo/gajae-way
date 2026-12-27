@@ -252,6 +252,52 @@ export function extractRoutingSegments(text: string): {
 	};
 }
 
+/**
+ * Rewrites each local reply part in order while leaving routed payloads in
+ * place. Routed `[POST:]`/`[SEND:]` blocks are not local parts and must not
+ * consume a local positional target; handoffs stay routed for delivery.
+ */
+export function mapLocalReplyParts(
+	text: string,
+	transform: (part: string, index: number) => string,
+): { readonly text: string; readonly changed: boolean } {
+	const parsed = parseRoutingReply(text);
+	if (!parsed) {
+		let index = 0;
+		let changed = false;
+		const parts = text.split(/\n\s*\[BREAK\]\s*\n?/).map((part) => {
+			const next = transform(part, index++);
+			if (next !== part) changed = true;
+			return next;
+		});
+		return { text: changed ? parts.join("\n[BREAK]\n") : text, changed };
+	}
+	const output: string[] = [];
+	let index = 0;
+	let changed = false;
+	for (const part of parsed.parts) {
+		if ("post" in part) {
+			output.push(part.post);
+			continue;
+		}
+		const locals = splitLocalParts(tidy(part.local));
+		if (locals.length === 0) continue;
+		const mapped = locals.map((local) => {
+			const next = transform(local, index++);
+			if (next !== local) changed = true;
+			return next;
+		});
+		output.push(mapped.join("\n[BREAK]\n"));
+	}
+	for (const handoff of parsed.handoffs)
+		output.push(
+			handoff.note
+				? `[HANDOFF:${handoff.target}] ${handoff.note} [HANDOFFDONE]`
+				: `[HANDOFF:${handoff.target}] [HANDOFFDONE]`,
+		);
+	return { text: changed ? output.join("\n[BREAK]\n") : text, changed };
+}
+
 function withLocalReplacement(parsed: ParsedRoutingReply, replacement: string): string {
 	const posts = parsed.parts.flatMap((part) => ("post" in part ? [part.post] : []));
 	const handoffs = parsed.handoffs.map(({ target, note }) =>

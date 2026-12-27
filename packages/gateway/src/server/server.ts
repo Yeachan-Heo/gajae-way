@@ -187,6 +187,7 @@ import {
 	type HandoffProvenance,
 	type HandoffReply,
 	handoffMessageId,
+	mapLocalReplyParts,
 	parseWatchTtl,
 	readHandoffProvenance,
 	renderHandoffFailure,
@@ -4720,20 +4721,18 @@ function prefixReplyTarget(part: string, target: string): string {
 
 function applyHeldReplyTargets(text: string, targets: readonly HeldReplyTarget[]): string {
 	if (!targets.some(Boolean)) return text;
-	const parts = text.split(/\n\s*\[BREAK\]\s*\n?/);
-	let prefixed = false;
+	// Held targets are positional over local reply parts only. Routed posts are
+	// not local parts, so they neither receive a target nor consume its index.
 	// An explicit reply target in a part always wins over the held target for
 	// that position; a part without one inherits it. Never append a held part's
 	// original body here: it may be rejected prose a language-guard rewrite
 	// replaced, and re-adding it would fail the final guard.
-	const routed = parts.map((part, index) => {
+	return mapLocalReplyParts(text, (part, index) => {
 		if (/\[REPLY:[^\]\s]+\]/.test(part)) return part;
 		const target = targets[index];
 		if (!target) return part;
-		prefixed = true;
 		return prefixReplyTarget(part, target);
-	});
-	return prefixed ? routed.join("\n[BREAK]\n") : text;
+	}).text;
 }
 
 async function createInboundTurnLifecycle(

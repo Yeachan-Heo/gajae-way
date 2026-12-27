@@ -494,6 +494,26 @@ test("multiple held reply targets stay paired with their own delivery parts", as
 	]);
 });
 
+test("a held reply target skips a leading POST block and lands on the local answer", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const client = await startGateway(port);
+	const send = await startTurn(port, client, "p2");
+	const heldTarget = testIdToSnowflake("p2");
+	port.emitTool(send.sessionId, { toolName: "read" });
+	port.emitToolEnd(send.sessionId, "read");
+	port.emitAssistant(send.sessionId, `[REPLY:${heldTarget}] 중간 답`, "mid-held-before-post", send.opRef);
+	await Bun.sleep(100);
+	expect(messages(client)).toHaveLength(0);
+	port.complete(send.opRef, `[POST:${REPORT}] 최종 보고\n[BREAK]\n최종 답변`);
+	await eventually(() => messages(client).length === 2, "post and local answer were not delivered");
+	const post = messages(client).find((frame) => frame.payload.origin.conversationId === "report-room");
+	const local = messages(client).find((frame) => frame.payload.origin.conversationId === "chan-1");
+	expect(post?.payload.text).toBe("최종 보고");
+	expect(post?.payload.replyToMessageId).toBeUndefined();
+	expect(local?.payload.text).toBe("최종 답변");
+	expect(local?.payload.replyToMessageId).toBe(heldTarget);
+});
+
 test("an explicit terminal reply target wins over a held reply target", async () => {
 	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
 	const client = await startGateway(port);
