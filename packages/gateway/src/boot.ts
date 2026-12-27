@@ -19,6 +19,7 @@ import {
 	readPinnedGjcVersion,
 	waitForBroker,
 } from "./orchestrator/broker";
+import { gjcSupportsConditionalTerminalAbort } from "./orchestrator/gjc-contract";
 import { linkOpenEscalatedHoldNotices } from "./orchestrator/persona-session";
 import { sanitizeDiagnostic } from "./orchestrator/rebind";
 import type { RuntimeBrokerClient } from "./orchestrator/runtime-client";
@@ -278,6 +279,7 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 					authority,
 					brokerGeneration: () => gjc.generation,
 					gjcVersion: () => gjc.gjcVersion,
+					conditionalAbortSupported: () => gjcSupportsConditionalTerminalAbort(gjc.gjcVersion),
 					onSessionPrincipalDelivered: () => secretGuard.refreshSecrets(),
 				});
 			} else {

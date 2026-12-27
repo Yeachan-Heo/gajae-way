@@ -36,6 +36,8 @@ import {
 	PromptSubmissionDeadlineExpiredError,
 	processCommand,
 	type RunningHostJob,
+	type SessionAbortInput,
+	type SessionAbortOutcome,
 	type SessionBindInput,
 	type SessionBinding,
 	type SessionCompactionInput,
@@ -1020,6 +1022,18 @@ export class AgySessionPort implements SessionPort {
 			code: "steer_refused",
 			refused: true,
 		});
+	}
+
+	async abortTurn(input: SessionAbortInput): Promise<SessionAbortOutcome> {
+		this.#database.bindings.assertAuthority(this.#authority);
+		await this.#awaitRecovery();
+		const repo = resolve(input.repo || this.#workspace);
+		this.#database.bindings.assertOwnedSession(input.sessionId, repo, this.#authority);
+		// AGY exposes no cross-connection operator turn abort and cannot prove
+		// owned-work termination under the conditional terminal abort contract.
+		// Refuse before any effect instead of falling back to an unconditional
+		// process kill.
+		return { aborted: false, conditionalUnsupported: true };
 	}
 
 	async setModel(input: {
