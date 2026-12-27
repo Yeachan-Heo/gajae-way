@@ -4492,7 +4492,7 @@ test("BrokerSessionPort queries and acknowledges a durable session exit receipt 
 	await expect(port.exitReceipt(target)).resolves.toBeUndefined();
 });
 
-test("BrokerSessionPort skips exit-receipt operations on the pinned GJC 0.23.3 runtime (#970)", async () => {
+test("BrokerSessionPort skips exit-receipt operations on a GJC runtime that predates them (#970)", async () => {
 	home = await mkdtemp(join(tmpdir(), "gajaeway-exit-receipt-pinned-"));
 	database = await Store.open(join(home, "gateway.db"));
 	const authority = initializeTestBrokerAuthority(database, join(home, "agent"));

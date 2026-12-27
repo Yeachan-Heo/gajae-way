@@ -152,6 +152,15 @@ describe("origin normalization", () => {
 		expect(() => validateOriginRef({ ...publicThread, threadVisibility: "unknown" } as never)).toThrow(
 			/invalid Discord thread visibility/,
 		);
+		const forumThread = { ...publicThread, threadParentType: "forum" } as const;
+		expect(validateOriginRef(forumThread)).toEqual(forumThread);
+		expect(originKey(forumThread)).toBe(originKey(publicThread));
+		expect(() => validateOriginRef({ ...publicThread, platform: "slack", threadParentType: "forum" } as never)).toThrow(
+			/Discord thread origins/,
+		);
+		expect(() => validateOriginRef({ ...publicThread, threadParentType: "voice" } as never)).toThrow(
+			/invalid Discord thread parent type/,
+		);
 	});
 
 	test("dm requires peerId; channel forbids it", () => {

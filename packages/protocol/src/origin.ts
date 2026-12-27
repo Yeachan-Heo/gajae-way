@@ -30,6 +30,8 @@ export function describeChatPlatforms(): string {
 
 export const ORIGIN_KINDS = ["dm", "channel", "thread", "topic", "loopback", "eventtype", "task"] as const;
 export type OriginKind = (typeof ORIGIN_KINDS)[number];
+export const DISCORD_THREAD_PARENT_TYPES = ["text", "announcement", "forum", "media"] as const;
+export type DiscordThreadParentType = (typeof DISCORD_THREAD_PARENT_TYPES)[number];
 
 export interface OriginRef {
 	readonly platform: OriginPlatform;
@@ -40,6 +42,8 @@ export interface OriginRef {
 	readonly parentId?: string;
 	/** Discord thread access metadata; absent when the adapter cannot determine visibility. */
 	readonly threadVisibility?: "public" | "private";
+	/** Discord thread parent channel type when known; absent when the adapter cannot determine it. */
+	readonly threadParentType?: DiscordThreadParentType;
 	/** Present for DM origins: the platform-scoped peer id. */
 	readonly peerId?: string;
 }
@@ -83,6 +87,12 @@ export function validateOriginRef(ref: OriginRef): OriginRef {
 			throw new OriginRefError("threadVisibility is only valid for Discord thread origins");
 		if (ref.threadVisibility !== "public" && ref.threadVisibility !== "private")
 			throw new OriginRefError(`invalid Discord thread visibility: ${String(ref.threadVisibility)}`);
+	}
+	if (ref.threadParentType !== undefined) {
+		if (ref.platform !== "discord" || ref.kind !== "thread")
+			throw new OriginRefError("threadParentType is only valid for Discord thread origins");
+		if (!DISCORD_THREAD_PARENT_TYPES.includes(ref.threadParentType))
+			throw new OriginRefError(`invalid Discord thread parent type: ${String(ref.threadParentType)}`);
 	}
 	if (ref.kind === "dm") {
 		if (!ref.peerId) throw new OriginRefError("dm origin requires peerId");
