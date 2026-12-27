@@ -148,6 +148,8 @@ const TYPING_REFRESH_MS = 7_000;
 const TYPING_MAX_MS = 330_000;
 /** Bound on the in-process exactly-once thread lifecycle cache. */
 const THREAD_ORIGIN_CACHE_LIMIT = 10_000;
+/** Byte budget for retained joined-thread history snapshots; count alone cannot bound memory. */
+export const JOINED_THREAD_HISTORY_CACHE_MAX_BYTES = 8 * MAX_FRAME_BYTES;
 const REQUIRED_INTENTS = [
 	GatewayIntentBits.Guilds,
 	GatewayIntentBits.GuildMessages,
@@ -303,6 +305,58 @@ export class LruSet {
 		this.#values.set(value, undefined);
 		if (this.#values.size > this.limit) this.#values.delete(this.#values.keys().next().value as string);
 		return true;
+	}
+}
+
+/**
+ * Bounded by both entry count and encoded UTF-8 bytes. Snapshots are
+ * acknowledged by one trigger each, so an acknowledged/duplicate send releases
+ * its snapshot; retryable failures keep it for the recovery retry.
+ */
+export class JoinedThreadHistoryCache {
+	readonly #entries = new Map<string, { readonly entries: readonly ChatHistoryEntry[]; readonly bytes: number }>();
+	#bytes = 0;
+
+	constructor(
+		readonly limit = THREAD_ORIGIN_CACHE_LIMIT,
+		readonly maxBytes = JOINED_THREAD_HISTORY_CACHE_MAX_BYTES,
+	) {}
+
+	get(messageId: string): readonly ChatHistoryEntry[] | undefined {
+		return this.#entries.get(messageId)?.entries;
+	}
+
+	set(messageId: string, entries: readonly ChatHistoryEntry[]): boolean {
+		if (entries.length === 0) {
+			this.delete(messageId);
+			return false;
+		}
+		const bytes = Buffer.byteLength(JSON.stringify(entries), "utf8");
+		this.delete(messageId);
+		if (bytes > this.maxBytes) return false;
+		while (this.#entries.size >= this.limit || this.#bytes + bytes > this.maxBytes) {
+			const oldest = this.#entries.keys().next().value as string | undefined;
+			if (oldest === undefined) break;
+			this.delete(oldest);
+		}
+		this.#entries.set(messageId, { entries, bytes });
+		this.#bytes += bytes;
+		return true;
+	}
+
+	delete(messageId: string): void {
+		const existing = this.#entries.get(messageId);
+		if (!existing) return;
+		this.#entries.delete(messageId);
+		this.#bytes -= existing.bytes;
+	}
+
+	get size(): number {
+		return this.#entries.size;
+	}
+
+	get bytes(): number {
+		return this.#bytes;
 	}
 }
 
@@ -1522,6 +1576,79 @@ export async function resolveApplicationOwnerIds(
 	return ids.size > 0 ? [...ids] : undefined;
 }
 
+/**
+ * Builds the messageCreate listener. Exported so the live root/child ingress
+ * barrier can be exercised end to end without a Discord gateway connection.
+ */
+export function createDiscordMessageCreateHandler(
+	gateway: ReconnectingGateway,
+	options: {
+		readonly getBotUser: () => unknown;
+		readonly channels: LoadedDiscordAdapterConfig["channels"];
+		readonly voice: LoadedDiscordAdapterConfig["voice"];
+		readonly prepareImages: typeof prepareDiscordImages;
+		readonly ingress?: OrderedIngress;
+	},
+): (message: DiscordInboundMessage) => void {
+	const ingress = options.ingress ?? new OrderedIngress();
+	return (message) => {
+		const engagement = decideInbound(message, options.getBotUser(), options.channels);
+		if (!engagement) return;
+		// Attachments are rendered into the body: a voice message or an uncaptioned
+		// image has no content at all, and the gateway rejects empty text, so
+		// forwarding content alone dropped the message without a trace.
+		const rendered = describeInboundBody(message);
+		if (rendered === "") return;
+		const initialOrigin = discordMessageOrigin(message);
+		const messageChannelId = initialOrigin.conversationId;
+		const messageId = message.id as string;
+		// A channel mention can open or join a thread whose id is this message id.
+		// Register the barrier before any await so a concurrent reply in that thread
+		// cannot overtake this root trigger while image prep or history fetch runs.
+		const threadRoot = initialOrigin.kind === "channel" && engagement.mentioned;
+		if (threadRoot) gateway.registerThreadRoot(messageId);
+		const receivedAt =
+			typeof message.createdTimestamp === "number" ? new Date(message.createdTimestamp).toISOString() : undefined;
+		ingress.run(initialOrigin.conversationId, async () => {
+			try {
+				await gateway.requestPrepared(
+					messageId,
+					async () => {
+						const preparedImages = await options.prepareImages(message);
+						// Do not create a thread for an image that cannot be sent.
+						// Auto-create thread on mention in channel (Hermes-like contract).
+						const origin = await gateway.prepareThreadOrigin(message, engagement, initialOrigin);
+						// A voice message carries no text at all, so without a transcript the
+						// history shows a url and nothing about what was said. Doing this in the
+						// runtime rather than the persona is a standing owner instruction.
+						const body = withTranscript(rendered, await transcribeIfVoice(message, options.voice));
+						// The modality of the question decides the modality of the answer: a
+						// spoken message is answered in voice and text both, without the
+						// persona having to ask for it.
+						const spoken = firstVoiceMessage(message) !== undefined;
+						return gateway.requestInboundResult(
+							messageId,
+							origin,
+							body,
+							engagement,
+							receivedAt,
+							spoken,
+							messageChannelId,
+							preparedImages.images,
+						);
+					},
+					true,
+				);
+			} catch {
+				if (threadRoot) gateway.abandonThreadRoot(messageId);
+				// The shared helper sanitizes its failure; omit its details here as a
+				// final guard against a signed CDN URL reaching logs. No text fallback.
+				console.error(`Discord image preparation failed message=${message.id}; no chat.send was issued.`);
+			}
+		});
+	};
+}
+
 export async function startDiscordAdapter(config: LoadedDiscordAdapterConfig): Promise<void> {
 	const prepareImages = createDiscordImagePreparer(new ImagePreparationBudget());
 	const discord = new Client({
@@ -1560,55 +1687,16 @@ export async function startDiscordAdapter(config: LoadedDiscordAdapterConfig): P
 	// The gateway serializes turns per origin, but it serializes them in arrival
 	// order, so the ordering has to be preserved here, before it hands them over.
 	const ingress = new OrderedIngress();
-	discord.on("messageCreate", (message) => {
-		const engagement = decideInbound(message, discord.user, config.channels);
-		if (!engagement) return;
-		// Attachments are rendered into the body: a voice message or an uncaptioned
-		// image has no content at all, and the gateway rejects empty text, so
-		// forwarding content alone dropped the message without a trace.
-		const rendered = describeInboundBody(message);
-		if (rendered === "") return;
-		const initialOrigin = discordMessageOrigin(message);
-		const messageChannelId = initialOrigin.conversationId;
-		const receivedAt =
-			typeof message.createdTimestamp === "number" ? new Date(message.createdTimestamp).toISOString() : undefined;
-		ingress.run(initialOrigin.conversationId, async () => {
-			try {
-				await gateway.requestPrepared(
-					message.id as string,
-					async () => {
-						const preparedImages = await prepareImages(message);
-						// Do not create a thread for an image that cannot be sent.
-						// Auto-create thread on mention in channel (Hermes-like contract).
-						const origin = await gateway.prepareThreadOrigin(message, engagement, initialOrigin);
-						// A voice message carries no text at all, so without a transcript the
-						// history shows a url and nothing about what was said. Doing this in the
-						// runtime rather than the persona is a standing owner instruction.
-						const body = withTranscript(rendered, await transcribeIfVoice(message, config.voice));
-						// The modality of the question decides the modality of the answer: a
-						// spoken message is answered in voice and text both, without the
-						// persona having to ask for it.
-						const spoken = firstVoiceMessage(message) !== undefined;
-						return gateway.requestInboundResult(
-							message.id as string,
-							origin,
-							body,
-							engagement,
-							receivedAt,
-							spoken,
-							messageChannelId,
-							preparedImages.images,
-						);
-					},
-					true,
-				);
-			} catch {
-				// The shared helper sanitizes its failure; omit its details here as a
-				// final guard against a signed CDN URL reaching logs. No text fallback.
-				console.error(`Discord image preparation failed message=${message.id}; no chat.send was issued.`);
-			}
-		});
-	});
+	discord.on(
+		"messageCreate",
+		createDiscordMessageCreateHandler(gateway, {
+			getBotUser: () => discord.user,
+			channels: config.channels,
+			voice: config.voice,
+			prepareImages,
+			ingress,
+		}),
+	);
 	// An edit is an update of a message the persona may already have read, not a
 	// new message: it goes out as chat.edit and reaches the session as a
 	// [MESSAGE POINTER] update. Partial (uncached) messages carry no author or
@@ -1932,6 +2020,14 @@ export type RecoveredSendResult =
 			readonly notSent?: boolean;
 	  };
 
+interface ThreadRootBarrier {
+	readonly ownerMessageId: string;
+	readonly aliases: Set<string>;
+	readonly promise: Promise<void>;
+	readonly resolve: () => void;
+	settled: boolean;
+}
+
 export class ReconnectingGateway {
 	#client: GajaewayClient | undefined;
 	#reconnecting = false;
@@ -1944,7 +2040,9 @@ export class ReconnectingGateway {
 	/** Exactly-once thread create/rename result per inbound id across live and recovery. */
 	readonly #threadOrigins = new Map<string, Promise<OriginRef>>();
 	/** Read-only joined-thread history snapshot attached to the trigger's own chat.send. */
-	readonly #joinedThreadHistory = new Map<string, readonly ChatHistoryEntry[]>();
+	readonly #joinedThreadHistory: JoinedThreadHistoryCache;
+	/** Shared barriers keyed by root message id (and joined thread id); child sends wait for durable root acceptance. */
+	readonly #threadRootBarriers = new Map<string, ThreadRootBarrier>();
 	readonly #unnamedThreads = new UnnamedThreads();
 	#cursors: RecoveryCursorState | undefined;
 	#cursorLoads: Promise<void> | undefined;
@@ -1973,9 +2071,72 @@ export class ReconnectingGateway {
 		readonly speech?: DiscordSpeechPorts,
 		readonly downAlarm?: GatewayDownAlarm,
 		readonly prepareImages: typeof prepareDiscordImages = prepareDiscordImages,
+		joinedThreadHistoryMaxBytes: number = JOINED_THREAD_HISTORY_CACHE_MAX_BYTES,
 	) {
 		this.#client = initialClient;
+		this.#joinedThreadHistory = new JoinedThreadHistoryCache(THREAD_ORIGIN_CACHE_LIMIT, joinedThreadHistoryMaxBytes);
 		void this.ensureCursors();
+	}
+
+	/**
+	 * Registers the barrier for a channel message that can open or join a thread.
+	 * The thread's id is the Discord starter message id, so replies in that thread
+	 * wait here until this root trigger's chat.send is durably accepted.
+	 */
+	registerThreadRoot(messageId: string): void {
+		if (this.#threadRootBarriers.has(messageId)) return;
+		let resolvePromise!: () => void;
+		const promise = new Promise<void>((resolve) => {
+			resolvePromise = resolve;
+		});
+		const aliases = new Set<string>([messageId]);
+		const barrier: ThreadRootBarrier = {
+			ownerMessageId: messageId,
+			aliases,
+			promise,
+			settled: false,
+			resolve: () => {
+				if (barrier.settled) return;
+				barrier.settled = true;
+				for (const alias of barrier.aliases) {
+					if (this.#threadRootBarriers.get(alias) === barrier) this.#threadRootBarriers.delete(alias);
+				}
+				resolvePromise();
+			},
+		};
+		this.#threadRootBarriers.set(messageId, barrier);
+		while (this.#threadRootBarriers.size > THREAD_ORIGIN_CACHE_LIMIT) {
+			const oldest = this.#threadRootBarriers.keys().next().value as string | undefined;
+			if (oldest === undefined) break;
+			this.#threadRootBarriers.get(oldest)?.resolve();
+		}
+	}
+
+	/** Releases a root barrier whose trigger was dropped and will never be accepted. */
+	abandonThreadRoot(messageId: string): void {
+		this.#threadRootBarriers.get(messageId)?.resolve();
+	}
+
+	/** Diagnostic view of retained joined-thread history snapshots. */
+	joinedThreadHistoryUsage(): { readonly entries: number; readonly bytes: number } {
+		return { entries: this.#joinedThreadHistory.size, bytes: this.#joinedThreadHistory.bytes };
+	}
+
+	#acceptThreadRoot(messageId: string): void {
+		this.#threadRootBarriers.get(messageId)?.resolve();
+	}
+
+	#addThreadRootAlias(threadId: string, ownerMessageId: string): void {
+		const barrier = this.#threadRootBarriers.get(ownerMessageId);
+		if (!barrier || barrier.settled) return;
+		barrier.aliases.add(threadId);
+		this.#threadRootBarriers.set(threadId, barrier);
+	}
+
+	#rootBarrierFor(origin: OriginRef, messageId: string): ThreadRootBarrier | undefined {
+		if (origin.kind !== "thread") return undefined;
+		const barrier = this.#threadRootBarriers.get(origin.conversationId);
+		return barrier && barrier.ownerMessageId !== messageId ? barrier : undefined;
 	}
 
 	/**
@@ -2333,6 +2494,7 @@ export class ReconnectingGateway {
 						at: new Date().toISOString(),
 						summary: "image input rejected",
 					});
+					this.abandonThreadRoot(message.id);
 					this.forgetAttempts(message.id);
 					console.error(
 						`Discord recovery rejected image message ${message.id} in channel ${channelId} after ${attempts} terminal preparation failures; dead-lettered without chat.send.`,
@@ -2371,6 +2533,7 @@ export class ReconnectingGateway {
 					at: new Date().toISOString(),
 					summary: ledger?.summary ?? "terminal rejection",
 				});
+				this.abandonThreadRoot(message.id);
 				this.forgetAttempts(message.id);
 			},
 		});
@@ -2766,17 +2929,21 @@ export class ReconnectingGateway {
 	): Promise<OriginRef> {
 		const existing = this.#threadOrigins.get(message.id);
 		if (existing) return existing;
+		if (origin.kind === "channel") this.registerThreadRoot(message.id);
 		const preparation = (async () => {
 			void nameThreadFromMessage(message, origin, this.#unnamedThreads);
-			return maybeCreateThreadOnMention(
+			const threadOrigin = await maybeCreateThreadOnMention(
 				message,
 				engagement,
 				origin,
 				this.config.channels?.[origin.conversationId],
 				this.#unnamedThreads,
 				this.config.threadOnMention,
-				(threadOrigin) => this.captureJoinedThreadHistory(threadOrigin, message),
+				(joinedOrigin) => this.captureJoinedThreadHistory(joinedOrigin, message),
 			);
+			if (threadOrigin.kind === "thread" && threadOrigin.conversationId !== message.id)
+				this.#addThreadRootAlias(threadOrigin.conversationId, message.id);
+			return threadOrigin;
 		})();
 		this.#threadOrigins.set(message.id, preparation);
 		if (this.#threadOrigins.size > THREAD_ORIGIN_CACHE_LIMIT) {
@@ -2786,6 +2953,7 @@ export class ReconnectingGateway {
 			return await preparation;
 		} catch (error) {
 			if (this.#threadOrigins.get(message.id) === preparation) this.#threadOrigins.delete(message.id);
+			if (origin.kind === "channel") this.abandonThreadRoot(message.id);
 			throw error;
 		}
 	}
@@ -2803,8 +2971,6 @@ export class ReconnectingGateway {
 			const entries = await this.readJoinedThreadHistory(threadOrigin, trigger);
 			if (entries.length === 0) return;
 			this.#joinedThreadHistory.set(trigger.id, entries);
-			if (this.#joinedThreadHistory.size > THREAD_ORIGIN_CACHE_LIMIT)
-				this.#joinedThreadHistory.delete(this.#joinedThreadHistory.keys().next().value as string);
 		} catch (error) {
 			console.error(
 				`Discord joined thread ${threadOrigin.conversationId} history snapshot unavailable: ${error instanceof Error ? error.message : String(error)}; sending trigger without thread history.`,
@@ -2894,7 +3060,10 @@ export class ReconnectingGateway {
 		if (pendingPrepared) {
 			try {
 				const shared = await pendingPrepared;
-				return shared.verdict === "unavailable" ? shared : { verdict: "duplicate" };
+				if (shared.verdict === "unavailable") return shared;
+				this.#acceptThreadRoot(messageId);
+				this.#joinedThreadHistory.delete(messageId);
+				return { verdict: "duplicate" };
 			} catch (error) {
 				if (this.#pendingPrepared.get(messageId) === pendingPrepared) this.#pendingPrepared.delete(messageId);
 				if (!retryFailedPreparation) throw error;
@@ -2905,20 +3074,30 @@ export class ReconnectingGateway {
 		if (pendingSend) {
 			try {
 				const shared = await pendingSend;
-				return shared === "unavailable"
-					? { verdict: "unavailable", failure: "write-path-unknown", summary: "joined an in-flight send" }
-					: { verdict: "duplicate" };
+				if (shared === "unavailable")
+					return { verdict: "unavailable", failure: "write-path-unknown", summary: "joined an in-flight send" };
+				this.#acceptThreadRoot(messageId);
+				this.#joinedThreadHistory.delete(messageId);
+				return { verdict: "duplicate" };
 			} catch (error) {
 				if (!retryFailedPreparation) throw error;
 				return this.requestPrepared(messageId, send);
 			}
 		}
-		if (this.#inbound.acked(messageId) || this.#cursors?.acknowledged[messageId] !== undefined)
+		if (this.#inbound.acked(messageId) || this.#cursors?.acknowledged[messageId] !== undefined) {
+			this.#acceptThreadRoot(messageId);
+			this.#joinedThreadHistory.delete(messageId);
 			return { verdict: "duplicate" };
+		}
 		const attempt = send();
 		this.#pendingPrepared.set(messageId, attempt);
 		try {
-			return await attempt;
+			const result = await attempt;
+			if (result.verdict !== "unavailable") {
+				this.#acceptThreadRoot(messageId);
+				this.#joinedThreadHistory.delete(messageId);
+			}
+			return result;
 		} finally {
 			if (this.#pendingPrepared.get(messageId) === attempt) this.#pendingPrepared.delete(messageId);
 		}
@@ -2977,6 +3156,8 @@ export class ReconnectingGateway {
 		images?: readonly PromptImage[],
 	): Promise<RecoveredSendResult> {
 		await this.ensureCursors();
+		const rootBarrier = this.#rootBarrierFor(origin, messageId);
+		if (rootBarrier) await rootBarrier.promise;
 		if (origin.platform === "discord" && origin.kind === "dm") {
 			if (this.#cursors) this.persist(rememberKnownDm(this.#cursors, origin.conversationId, Date.now()));
 		}
@@ -3039,6 +3220,10 @@ export class ReconnectingGateway {
 				return "unavailable";
 			}
 		});
+		if (verdict !== "unavailable") {
+			this.#acceptThreadRoot(messageId);
+			this.#joinedThreadHistory.delete(messageId);
+		}
 		if (verdict === "duplicate" || (verdict === "acked" && !own)) return { verdict: "duplicate" };
 		if (verdict === "acked") {
 			this.markAcknowledged(messageId);
@@ -3069,6 +3254,12 @@ export class ReconnectingGateway {
 		images?: readonly PromptImage[],
 	): Promise<RecoveredSendResult> {
 		await this.ensureCursors();
+		const rootBarrier = this.#rootBarrierFor(origin, messageId);
+		if (rootBarrier) {
+			// Recovery processes the parent channel before discovered threads; if
+			// the root is still unaccepted, hold this child for a later pass.
+			return { verdict: "unavailable", failure: "retryable", summary: "waiting for thread root acceptance" };
+		}
 		let failure: RecoveryFailureClass | undefined;
 		let summary: string | undefined;
 		let response: { engaged?: boolean; turnId?: string | null } | undefined;
@@ -3105,13 +3296,19 @@ export class ReconnectingGateway {
 		});
 		if (verdict === "acked") {
 			this.markAcknowledged(messageId);
+			this.#acceptThreadRoot(messageId);
+			this.#joinedThreadHistory.delete(messageId);
 			return {
 				verdict,
 				...(response?.engaged ? { engaged: true } : {}),
 				...(response?.turnId !== undefined ? { turnId: response.turnId } : {}),
 			};
 		}
-		if (verdict === "duplicate") return { verdict };
+		if (verdict === "duplicate") {
+			this.#acceptThreadRoot(messageId);
+			this.#joinedThreadHistory.delete(messageId);
+			return { verdict };
+		}
 		return {
 			verdict,
 			failure: failure ?? "write-path-unknown",

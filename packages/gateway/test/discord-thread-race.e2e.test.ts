@@ -2,14 +2,14 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { decideInbound, ReconnectingGateway } from "../../adapter-discord/src/main";
+import { createDiscordMessageCreateHandler, decideInbound, ReconnectingGateway } from "../../adapter-discord/src/main";
 import { discordMessageOrigin } from "../../adapter-discord/src/origin";
 import { snowflakeFromTimestamp } from "../../adapter-discord/src/recovery";
 import { GajaewayClient } from "../../sdk/src/index";
 import type { GatewayConfig } from "../src/config";
 import { type GatewayServer, startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
-import { attachTestBrokerOwnership, sessionPortFromResponder } from "./session-port.fake";
+import { attachTestBrokerOwnership, sessionPortFromResponder, sessionPortFromScript } from "./session-port.fake";
 
 let directory = "";
 let server: GatewayServer | undefined;
@@ -138,6 +138,141 @@ test("losing the Discord thread-creation race puts existing thread replies in th
 	expect(turns[0]).toContain(replyText);
 	await Bun.sleep(50);
 	expect(turns).toHaveLength(1);
+});
+
+test("a concurrent child messageCreate waits for the root trigger's durable acceptance", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-discord-thread-race-concurrent-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		channels: { "channel-1": { engagement: "open" } },
+		dmPolicy: "open",
+	};
+	const database = await Store.open(config.dbPath);
+	const turns: string[] = [];
+	const steers: string[] = [];
+	const sessionPort = sessionPortFromScript({
+		bind: async (originKey, epoch) => `session-${originKey}-${epoch}`,
+		respond: async (_sessionId, text) => {
+			turns.push(text);
+			return "acknowledged";
+		},
+		onSteer: (input) => {
+			steers.push(input.text);
+		},
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	client = await GajaewayClient.connectSocket(config.socketPath);
+
+	const bot = { id: "bot-9" };
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const mentionId = snowflakeFromTimestamp(now - 30_000);
+	const triggerContent = `<@${bot.id}> what is the thread about?`;
+	const mentionContent = `<@${bot.id}> and one more detail`;
+	const mention = {
+		id: mentionId,
+		content: mentionContent,
+		author: { id: "human-1", username: "alice" },
+		channel: { id: triggerId, type: 11, parentId: "channel-1" },
+		mentions: { has: (user: unknown) => user === bot },
+		createdTimestamp: now - 30_000,
+	};
+	let historyFetchStarted!: () => void;
+	const fetchStarted = new Promise<void>((resolve) => {
+		historyFetchStarted = resolve;
+	});
+	let releaseHistory!: () => void;
+	const historyGate = new Promise<void>((resolve) => {
+		releaseHistory = resolve;
+	});
+	const threadChannel = {
+		id: triggerId,
+		type: 11,
+		parentId: "channel-1",
+		messages: {
+			async fetch(options: { after?: string; limit: number }) {
+				if (options.after === undefined) {
+					historyFetchStarted();
+					await historyGate;
+				}
+				return [mention];
+			},
+		},
+	};
+	const trigger = {
+		id: triggerId,
+		content: triggerContent,
+		author: { id: "human-1", username: "alice" },
+		channel: { id: "channel-1", type: 0, name: "general" },
+		guild: { name: "guild" },
+		mentions: { has: (user: unknown) => user === bot },
+		createdTimestamp: now - 60_001,
+		startThread: async () => {
+			throw Object.assign(new Error("Thread already created"), { code: 160004 });
+		},
+	};
+	const discord = {
+		channels: {
+			fetch: async (id: string) => (id === triggerId ? threadChannel : undefined),
+		},
+	};
+	adapter = new ReconnectingGateway(
+		"socket",
+		discord as never,
+		{
+			tokenFile: "token",
+			token: "redacted",
+			configPath: "config",
+			channels: { "channel-1": { engagement: "open" } },
+		} as never,
+		undefined,
+		undefined,
+		join(directory, "recovery-cursor.json"),
+		() => bot,
+		client,
+		async () => {},
+	);
+	const handler = createDiscordMessageCreateHandler(adapter, {
+		getBotUser: () => bot,
+		channels: { "channel-1": { engagement: "open" } },
+		voice: undefined,
+		prepareImages: async () => ({ images: [] }),
+	});
+	let historyReleased = false;
+	const releaseHistoryOnce = () => {
+		if (historyReleased) return;
+		historyReleased = true;
+		releaseHistory();
+	};
+	try {
+		handler(trigger);
+		await fetchStarted;
+		handler(mention);
+		await Bun.sleep(50);
+		expect(turns).toHaveLength(0);
+		expect(steers).toHaveLength(0);
+		releaseHistoryOnce();
+		for (let attempt = 0; attempt < 400 && turns.length < 1; attempt++) await Bun.sleep(10);
+		expect(turns.length).toBeGreaterThanOrEqual(1);
+		// The root trigger is the first admitted turn and carries the child reply in
+		// its joined-thread history; the child lands afterward as a steer or a later turn.
+		expect(turns[0]).toContain(triggerContent);
+		expect(turns[0]).toContain(mentionContent);
+		for (let attempt = 0; attempt < 400 && steers.length === 0 && turns.length < 2; attempt++) await Bun.sleep(10);
+		const childText = steers[0] ?? turns[1];
+		expect(childText).toContain(mentionContent);
+		expect(turns[0]).toContain(triggerContent);
+		await Bun.sleep(50);
+	} finally {
+		releaseHistoryOnce();
+	}
 });
 
 test("a thread mention missed during restart opens its own turn alongside the joined-thread snapshot", async () => {

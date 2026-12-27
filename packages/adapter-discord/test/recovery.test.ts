@@ -10,7 +10,15 @@ import {
 	type prepareDiscordImages,
 } from "../src/attachments";
 import type { DiscordInboundMessage } from "../src/main";
-import { decideInbound, describeMessageEdit, LruSet, monitorFailureDecision, ReconnectingGateway } from "../src/main";
+import {
+	createDiscordMessageCreateHandler,
+	decideInbound,
+	describeMessageEdit,
+	JoinedThreadHistoryCache,
+	LruSet,
+	monitorFailureDecision,
+	ReconnectingGateway,
+} from "../src/main";
 import {
 	classifyRecoveryFailure,
 	loadRecoveryCursors,
@@ -566,6 +574,7 @@ function gatewayWithDiscord(
 	channels: Record<string, Record<string, never>> = { "channel-1": {} },
 	getBotUser: () => unknown = () => bot,
 	prepareImages?: typeof prepareDiscordImages,
+	joinedThreadHistoryMaxBytes?: number,
 ): ReconnectingGateway {
 	const gateway = new ReconnectingGateway(
 		"socket",
@@ -580,6 +589,7 @@ function gatewayWithDiscord(
 		undefined,
 		undefined,
 		prepareImages,
+		joinedThreadHistoryMaxBytes,
 	);
 	gateways.push(gateway);
 	return gateway;
@@ -593,6 +603,7 @@ function wiredGateway(
 	channels: Record<string, Record<string, never>> = { "channel-1": {} },
 	getBotUser: () => unknown = () => bot,
 	prepareImages?: typeof prepareDiscordImages,
+	joinedThreadHistoryMaxBytes?: number,
 ): ReconnectingGateway {
 	return gatewayWithDiscord(
 		{ channels: { fetch: async () => channel } },
@@ -601,6 +612,7 @@ function wiredGateway(
 		channels,
 		getBotUser,
 		prepareImages,
+		joinedThreadHistoryMaxBytes,
 	);
 }
 
@@ -1920,7 +1932,7 @@ test("a live mention in a channel absent from config still answers when joined-t
 	expect(requests.filter((params) => params.messageId === triggerId)).toHaveLength(1);
 });
 
-test("a live thread reply overlapping the joined-thread snapshot keeps its own turn", async () => {
+test("a live thread reply overlapping the joined-thread snapshot waits until the root trigger is accepted", async () => {
 	const cursorPath = join(home, "joined-thread-overlap", "recovery-cursor.json");
 	const now = Date.now();
 	const triggerId = snowflakeFromTimestamp(now - 60_000);
@@ -1951,6 +1963,14 @@ test("a live thread reply overlapping the joined-thread snapshot keeps its own t
 	const gate = new Promise<void>((resolve) => {
 		release = resolve;
 	});
+	let rootSendStarted!: () => void;
+	const rootStarted = new Promise<void>((resolve) => {
+		rootSendStarted = resolve;
+	});
+	let releaseRootAck!: () => void;
+	const rootAck = new Promise<void>((resolve) => {
+		releaseRootAck = resolve;
+	});
 	const originalFetch = thread.messages.fetch;
 	let held = false;
 	thread.messages.fetch = async (options) => {
@@ -1967,6 +1987,10 @@ test("a live thread reply overlapping the joined-thread snapshot keeps its own t
 		{
 			request: async (verb, params) => {
 				requests.push({ verb, params });
+				if (verb === "chat.send" && (params as ChatSendParamsLite).messageId === triggerId) {
+					rootSendStarted();
+					await rootAck;
+				}
 				return { engaged: true, turnId: "turn-1" };
 			},
 		},
@@ -1978,11 +2002,26 @@ test("a live thread reply overlapping the joined-thread snapshot keeps its own t
 	try {
 		const snapshot = gateway.prepareThreadOrigin(trigger, triggerEngagement, channelOrigin);
 		await started;
-		const live = await gateway.requestInboundResult(mentionId, threadOrigin, mention.content, mentionEngagement);
-		expect(live).toMatchObject({ verdict: "acked", engaged: true });
+		const live = gateway.requestInboundResult(mentionId, threadOrigin, mention.content, mentionEngagement);
+		await settle();
+		expect(
+			requests.filter(
+				(request) => request.verb === "chat.send" && (request.params as ChatSendParamsLite).messageId === mentionId,
+			),
+		).toHaveLength(0);
 		release();
 		const origin = await snapshot;
-		await gateway.requestInboundResult(triggerId, origin, trigger.content, triggerEngagement);
+		const rootSend = gateway.requestInboundResult(triggerId, origin, trigger.content, triggerEngagement);
+		await rootStarted;
+		// The root has reached chat.send but is not acknowledged yet: the child still waits.
+		expect(
+			requests.filter(
+				(request) => request.verb === "chat.send" && (request.params as ChatSendParamsLite).messageId === mentionId,
+			),
+		).toHaveLength(0);
+		releaseRootAck();
+		expect(await rootSend).toMatchObject({ verdict: "acked", engaged: true });
+		expect(await live).toMatchObject({ verdict: "acked", engaged: true });
 		const mentionSends = requests.filter(
 			(request) => request.verb === "chat.send" && (request.params as ChatSendParamsLite).messageId === mentionId,
 		);
@@ -1995,8 +2034,244 @@ test("a live thread reply overlapping the joined-thread snapshot keeps its own t
 		expect((triggerSends[0]?.params as ChatSendParamsLite).history?.map((entry) => entry.messageId)).toEqual([
 			mentionId,
 		]);
+		const sendOrder = requests
+			.filter((request) => request.verb === "chat.send")
+			.map((request) => (request.params as ChatSendParamsLite).messageId);
+		expect(sendOrder).toEqual([triggerId, mentionId]);
 	} finally {
 		release();
+		releaseRootAck();
+	}
+});
+
+test("joined-thread history cache enforces count and byte budgets and releases entries", () => {
+	const entry = (id: string, size: number) => ({
+		messageId: id,
+		body: "x".repeat(size),
+		receivedAt: "2026-01-01T00:00:00.000Z",
+	});
+	const one = [entry("1", 40)];
+	const two = [entry("2", 40)];
+	const three = [entry("3", 40)];
+	const oneBytes = Buffer.byteLength(JSON.stringify(one), "utf8");
+	const twoBytes = Buffer.byteLength(JSON.stringify(two), "utf8");
+	const threeBytes = Buffer.byteLength(JSON.stringify(three), "utf8");
+	const cache = new JoinedThreadHistoryCache(2, oneBytes + twoBytes);
+	expect(cache.set("a", one)).toBe(true);
+	expect(cache.set("b", two)).toBe(true);
+	expect(cache.bytes).toBe(oneBytes + twoBytes);
+	// Byte budget evicts the oldest entry before retaining the third snapshot.
+	expect(cache.set("c", three)).toBe(true);
+	expect(cache.get("a")).toBeUndefined();
+	expect(cache.get("b")).toEqual(two);
+	expect(cache.get("c")).toEqual(three);
+	expect(cache.size).toBe(2);
+	expect(cache.bytes).toBe(twoBytes + threeBytes);
+	// A single snapshot beyond the whole budget is refused before retention.
+	const huge = [entry("huge", (oneBytes + twoBytes) * 2)];
+	expect(cache.set("huge", huge)).toBe(false);
+	expect(cache.get("huge")).toBeUndefined();
+	expect(cache.size).toBe(2);
+	// Replacing an entry charges only the new bytes, and delete frees them.
+	const replacement = [entry("1", 10)];
+	const replacementBytes = Buffer.byteLength(JSON.stringify(replacement), "utf8");
+	expect(cache.set("b", replacement)).toBe(true);
+	expect(cache.size).toBe(2);
+	expect(cache.bytes).toBe(threeBytes + replacementBytes);
+	cache.delete("c");
+	expect(cache.bytes).toBe(replacementBytes);
+	// Count bound evicts independently of bytes.
+	const countBound = new JoinedThreadHistoryCache(1, oneBytes * 10);
+	expect(countBound.set("a", one)).toBe(true);
+	expect(countBound.set("b", two)).toBe(true);
+	expect(countBound.get("a")).toBeUndefined();
+	expect(countBound.size).toBe(1);
+});
+
+test("joined-thread history snapshots release on ack and duplicate but survive retryable failure", async () => {
+	const cursorPath = join(home, "joined-thread-cache-release", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const replyId = snowflakeFromTimestamp(now - 30_000);
+	const trigger = joinRaceTrigger(triggerId);
+	const reply = Object.assign(nonEngagingReply(replyId, "existing reply", triggerId), {
+		createdTimestamp: now - 30_000,
+	});
+	const thread = Object.assign(fakeChannel([reply]), { id: triggerId, parentId: "channel-1" });
+	const requests: ChatSendParamsLite[] = [];
+	let fail = true;
+	const client = {
+		request: async (verb: string, params?: unknown) => {
+			if (verb !== "chat.send") return {};
+			if (fail) throw new Error("gateway down");
+			requests.push(params as ChatSendParamsLite);
+			return { engaged: true, turnId: "turn-1" };
+		},
+	};
+	const gateway = gatewayWithDiscord(
+		{ channels: { fetch: async (id: string) => (id === triggerId ? thread : undefined) } },
+		client,
+		cursorPath,
+	);
+	const engagement = decideInbound(trigger, bot, undefined);
+	if (!engagement) throw new Error("expected mention engagement");
+	const origin = await gateway.prepareThreadOrigin(trigger, engagement, channelOrigin);
+	const retained = gateway.joinedThreadHistoryUsage();
+	expect(retained.entries).toBe(1);
+	expect(retained.bytes).toBeGreaterThan(0);
+	const unavailable = await gateway.requestInboundResult(triggerId, origin, trigger.content, engagement);
+	expect(unavailable).toMatchObject({ verdict: "unavailable" });
+	// Retryable state keeps the snapshot for recovery.
+	expect(gateway.joinedThreadHistoryUsage()).toEqual(retained);
+	gateway.adoptClient(client as never);
+	fail = false;
+	const recovered = await gateway.requestRecovered(triggerId, origin, trigger.content, engagement);
+	expect(recovered).toMatchObject({ verdict: "acked" });
+	expect(requests[0]?.history?.map((entry) => entry.messageId)).toEqual([replyId]);
+	expect(gateway.joinedThreadHistoryUsage()).toEqual({ entries: 0, bytes: 0 });
+	await gateway.cursorsFlushed;
+
+	// A durably acknowledged message whose snapshot is captured again by a restarted
+	// adapter is released by the duplicate early-return too.
+	let duplicateSends = 0;
+	const restarted = gatewayWithDiscord(
+		{ channels: { fetch: async (id: string) => (id === triggerId ? thread : undefined) } },
+		{
+			request: async () => {
+				duplicateSends++;
+				return { engaged: true, turnId: "turn-duplicate" };
+			},
+		},
+		cursorPath,
+	);
+	await restarted.prepareThreadOrigin(trigger, engagement, channelOrigin);
+	expect(restarted.joinedThreadHistoryUsage().entries).toBe(1);
+	const duplicate = await restarted.requestPrepared(triggerId, async () => {
+		duplicateSends++;
+		return { verdict: "acked" };
+	});
+	expect(duplicate).toEqual({ verdict: "duplicate" });
+	expect(duplicateSends).toBe(0);
+	expect(restarted.joinedThreadHistoryUsage()).toEqual({ entries: 0, bytes: 0 });
+});
+
+test("joined-thread history over the byte budget is dropped before the trigger send", async () => {
+	const cursorPath = join(home, "joined-thread-cache-budget", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const replyId = snowflakeFromTimestamp(now - 30_000);
+	const trigger = joinRaceTrigger(triggerId);
+	const reply = Object.assign(nonEngagingReply(replyId, "z".repeat(400), triggerId), {
+		createdTimestamp: now - 30_000,
+	});
+	const thread = Object.assign(fakeChannel([reply]), { id: triggerId, parentId: "channel-1" });
+	const requests: ChatSendParamsLite[] = [];
+	const gateway = wiredGateway(
+		thread,
+		{
+			request: async (verb, params) => {
+				if (verb === "chat.send") requests.push(params as ChatSendParamsLite);
+				return { engaged: true, turnId: "turn-1" };
+			},
+		},
+		cursorPath,
+		{ "channel-1": {} },
+		() => bot,
+		undefined,
+		128,
+	);
+	const engagement = decideInbound(trigger, bot, undefined);
+	if (!engagement) throw new Error("expected mention engagement");
+	const origin = await gateway.prepareThreadOrigin(trigger, engagement, channelOrigin);
+	expect(gateway.joinedThreadHistoryUsage()).toEqual({ entries: 0, bytes: 0 });
+	const sent = await gateway.requestInboundResult(triggerId, origin, trigger.content, engagement);
+	expect(sent).toMatchObject({ verdict: "acked" });
+	expect(requests).toHaveLength(1);
+	expect(requests[0]?.history).toBeUndefined();
+});
+
+test("a concurrent child messageCreate in a joined thread waits for the root trigger acceptance", async () => {
+	const cursorPath = join(home, "message-create-thread-barrier", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const mentionId = snowflakeFromTimestamp(now - 30_000);
+	const trigger = Object.assign(joinRaceTrigger(triggerId), { createdTimestamp: now - 60_001 });
+	const mention = Object.assign(
+		message(mentionId, {
+			content: `ping <@${bot.id}> again`,
+			author: { id: "human-1" },
+			channel: { id: triggerId, type: 11, parentId: "channel-1" } as never,
+			mentions: { has: (user: unknown) => user === bot },
+		}),
+		{ createdTimestamp: now - 30_000 },
+	);
+	const thread = Object.assign(fakeChannel([mention]), { id: triggerId, parentId: "channel-1" });
+	let fetchedStarted!: () => void;
+	const fetchStarted = new Promise<void>((resolve) => {
+		fetchedStarted = resolve;
+	});
+	let releaseFetch!: () => void;
+	const fetchGate = new Promise<void>((resolve) => {
+		releaseFetch = resolve;
+	});
+	const originalFetch = thread.messages.fetch;
+	let held = false;
+	thread.messages.fetch = async (options) => {
+		if (!held) {
+			held = true;
+			fetchedStarted();
+			await fetchGate;
+		}
+		return originalFetch(options);
+	};
+	let rootStarted!: () => void;
+	const rootStart = new Promise<void>((resolve) => {
+		rootStarted = resolve;
+	});
+	let releaseRootAck!: () => void;
+	const rootAck = new Promise<void>((resolve) => {
+		releaseRootAck = resolve;
+	});
+	const requests: ChatSendParamsLite[] = [];
+	const client = {
+		request: async (verb: string, params?: unknown) => {
+			if (verb !== "chat.send") return {};
+			requests.push(params as ChatSendParamsLite);
+			if ((params as ChatSendParamsLite).messageId === triggerId) {
+				rootStarted();
+				await rootAck;
+			}
+			return { engaged: true, turnId: "turn-1" };
+		},
+	};
+	const gateway = gatewayWithDiscord(
+		{ channels: { fetch: async (id: string) => (id === triggerId ? thread : undefined) } },
+		client,
+		cursorPath,
+	);
+	const handler = createDiscordMessageCreateHandler(gateway, {
+		getBotUser: () => bot,
+		channels: { "channel-1": {} },
+		voice: undefined,
+		prepareImages: async () => ({ images: [] }),
+	});
+	try {
+		handler(trigger);
+		await fetchStarted;
+		handler(mention);
+		await settle();
+		expect(requests).toHaveLength(0);
+		releaseFetch();
+		await rootStart;
+		// Root reached chat.send but has not been acknowledged yet: child stays behind it.
+		expect(requests.map((params) => params.messageId)).toEqual([triggerId]);
+		releaseRootAck();
+		for (let attempt = 0; attempt < 200 && requests.length < 2; attempt++) await Bun.sleep(5);
+		expect(requests.map((params) => params.messageId)).toEqual([triggerId, mentionId]);
+		expect(requests[0]?.history?.map((entry) => entry.messageId)).toEqual([mentionId]);
+	} finally {
+		releaseFetch();
+		releaseRootAck();
 	}
 });
 
