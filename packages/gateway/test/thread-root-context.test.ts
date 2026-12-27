@@ -540,7 +540,9 @@ async function connect(socketPath: string): Promise<{
 		},
 		frames,
 		close: () => {
-			socket.end();
+			// Terminate instead of half-closing: a lingering writable side can leave
+			// server.stop waiting on an unsent drain for the full settle timeout.
+			socket.terminate();
 		},
 	};
 }
