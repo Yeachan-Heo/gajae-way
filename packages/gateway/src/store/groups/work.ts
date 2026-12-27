@@ -121,6 +121,21 @@ export interface WorkAttemptTerminalEvidence {
 	readonly status?: PromptStatusBody;
 }
 
+/**
+ * Durable held-wait abort intent and acknowledgement. The expected turn and
+ * hold generation bind the operator abort so a resume cannot be stopped by an
+ * in-flight request; the outcome reconciles `held_wait_exceeded` (or the
+ * fail-closed `terminal_uncertain` hold) across gateway crashes.
+ */
+export interface WorkAttemptHeldWaitAbort {
+	readonly expectedTurnId: string;
+	readonly holdGeneration: number;
+	readonly abortSeq: number;
+	readonly attemptedAt: string;
+	readonly outcome?: "acknowledged" | "owned_uncertain" | "stale";
+	readonly acknowledgedAt?: string;
+}
+
 /** Classified SDK tokens only: never persist provider messages or diagnostics. */
 export const WORK_OUTCOME_TOKENS = {
 	kind: ["stopped", "success", "failure", "failed", "cancelled", "completed"],
@@ -211,6 +226,7 @@ export interface WorkAttemptRuntime {
 	readonly sendEvidence: { readonly source: "receipt" | "status"; readonly observedAt: string } | null;
 	/** Turn-end proof from lifecycle or live idle reconciliation; a missing receipt alone is not proof. */
 	readonly turnEndObservedAt?: string;
+	readonly heldWaitAbort?: WorkAttemptHeldWaitAbort;
 	readonly terminal: WorkAttemptTerminalEvidence | null;
 	readonly output: WorkAttemptOutput;
 	readonly parent: WorkParent | null;
@@ -225,7 +241,10 @@ export interface WorkAttemptRuntime {
 }
 
 export type WorkAttemptPatch = Partial<
-	Pick<WorkAttemptRuntime, "sendPhase" | "sendEvidence" | "turnEndObservedAt" | "terminal" | "output" | "successor">
+	Pick<
+		WorkAttemptRuntime,
+		"sendPhase" | "sendEvidence" | "turnEndObservedAt" | "heldWaitAbort" | "terminal" | "output" | "successor"
+	>
 >;
 export interface WorkAttemptSettlement extends WorkAttemptPatch {
 	readonly decision: WorkAttemptRequestedDecision;
@@ -384,6 +403,7 @@ const WORK_REASON_CODES = new Set([
 	"recovery_indeterminate",
 	"output_unavailable",
 	"operator_abandoned",
+	"held_wait_exceeded",
 ]);
 
 export function workAssert(condition: unknown, assertion = "work attempt payload validation"): asserts condition {
@@ -512,6 +532,16 @@ export function validateWorkRuntime(value: WorkAttemptRuntime, instanceId: strin
 	}
 	workAssert(value.sendPhase !== "accepted" || value.sendEvidence !== null);
 	workAssert(value.turnEndObservedAt === undefined || workTime(value.turnEndObservedAt));
+	if (value.heldWaitAbort !== undefined) {
+		const abort = value.heldWaitAbort;
+		workAssert(abort && typeof abort === "object" && !Array.isArray(abort));
+		workAssert(typeof abort.expectedTurnId === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(abort.expectedTurnId));
+		workAssert(Number.isSafeInteger(abort.holdGeneration) && abort.holdGeneration >= 0);
+		workAssert(Number.isSafeInteger(abort.abortSeq) && abort.abortSeq >= 0);
+		workAssert(workTime(abort.attemptedAt));
+		workAssert(abort.outcome === undefined || ["acknowledged", "owned_uncertain", "stale"].includes(abort.outcome));
+		workAssert(abort.outcome === "acknowledged" ? workTime(abort.acknowledgedAt) : abort.acknowledgedAt === undefined);
+	}
 	if (value.terminal !== null) {
 		const terminal = value.terminal;
 		workAssert(["broker", "local"].includes(terminal.kind) && workTime(terminal.observedAt));
@@ -987,6 +1017,7 @@ export class WorkGroup {
 			"sendPhase",
 			"sendEvidence",
 			"turnEndObservedAt",
+			"heldWaitAbort",
 			"terminal",
 			"output",
 			"successor",
@@ -1343,7 +1374,15 @@ export class WorkGroup {
 	}
 
 	#workPatched(current: WorkAttemptRuntime, patch: WorkAttemptPatch): WorkAttemptRuntime {
-		const allowed = new Set(["sendPhase", "sendEvidence", "turnEndObservedAt", "terminal", "output", "successor"]);
+		const allowed = new Set([
+			"sendPhase",
+			"sendEvidence",
+			"turnEndObservedAt",
+			"heldWaitAbort",
+			"terminal",
+			"output",
+			"successor",
+		]);
 		workAssert(Object.keys(patch).every((key) => allowed.has(key)));
 		const next = { ...current, ...patch, version: current.version + 1 };
 		validateWorkRuntime(next, this.instanceId);

@@ -1504,6 +1504,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		ownerTarget: () => runtime.config.ownerTarget?.origin,
 		brokerGeneration: () => options.broker?.generation ?? 0,
 		allowNested: () => runtime.config.work?.allowNested === true,
+		heldWaitLimitMs: options.config.work?.heldWaitLimitMs,
 		commons: options.config.work?.commons,
 		personaHold: (originKey) => personaSessions.admissionHold(originKey),
 		notifyPersona: (originKey) => {
