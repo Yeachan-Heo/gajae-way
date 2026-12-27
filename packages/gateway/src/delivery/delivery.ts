@@ -64,6 +64,19 @@ export function buildDeliveryPayload(
 	};
 }
 
+export interface PostDailyCapture {
+	readonly id: string;
+	readonly originRefJson: string;
+	readonly userText: string;
+	readonly replyText: string;
+}
+
+export interface PreparedPost {
+	readonly payload: ChatMessagePayload;
+	readonly memoryIntentId: string;
+	readonly created: boolean;
+}
+
 export class DeliveryService {
 	readonly #store: Store;
 	readonly #redactContext: (text: string) => string;
@@ -136,10 +149,12 @@ export class DeliveryService {
 	}
 
 	/**
-	 * A cross-post ([POST:]) ledger row and its `post/<deliveryId>` context row are
-	 * committed atomically: a crash between them must not leave a recovered
-	 * delivery that acquires a thread-root alias with no context row to resolve.
-	 * Re-preparing an existing id still repairs a missing context row idempotently.
+	 * A cross-post ([POST:]) ledger row, its `post/<deliveryId>` context row, and
+	 * its daily-capture memory intent are committed atomically: a crash cannot
+	 * leave a recovered delivery whose context or memory capture is missing.
+	 * Re-preparing an existing id repairs a missing context row and creates a
+	 * missing intent idempotently, returning the existing intent id so the caller
+	 * can schedule it.
 	 */
 	preparePost(
 		turnId: string,
@@ -147,26 +162,59 @@ export class DeliveryService {
 		text: string,
 		deliveryId: string,
 		authorName: string,
-	): ChatMessagePayload | undefined {
+		dailyCapture: PostDailyCapture,
+	): PreparedPost | undefined {
 		const payload = buildDeliveryPayload(turnId, origin, text, deliveryId, undefined, false);
 		if (!payload) return undefined;
-		const contextBody = this.#redactContext(text);
+		const targetKey = originKey(origin);
 		const created = this.#store.transaction((tx) => {
 			const inserted = this.#store.outbox.create(tx, {
 				deliveryId,
 				turnId,
-				originKey: originKey(origin),
+				originKey: targetKey,
 				payloadJson: JSON.stringify(payload),
 			});
+			// A retry can carry a regenerated answer, but the ledger's first-write
+			// payload is the content that was actually posted. Restore a missing
+			// context row or daily capture from that persisted delivery instead of
+			// the retry body.
+			const persistedText = inserted ? undefined : this.#persistedPostText(deliveryId, targetKey);
+			const effectiveText = persistedText ?? text;
 			this.#store.inbox.contextRecord(tx, {
 				messageId: `post/${deliveryId}`,
-				originKey: originKey(origin),
+				originKey: targetKey,
 				authorName,
-				body: contextBody,
+				body: this.#redactContext(effectiveText),
 			});
+			if (!this.#store.memory.get(dailyCapture.id)) {
+				this.#store.memory.createIntent(tx, {
+					id: dailyCapture.id,
+					kind: "daily_capture",
+					payloadJson: JSON.stringify({
+						kind: "daily_capture",
+						originRefJson: dailyCapture.originRefJson,
+						userText: dailyCapture.userText,
+						replyText: persistedText ?? dailyCapture.replyText,
+					}),
+				});
+			}
 			return inserted;
 		});
-		return created ? payload : undefined;
+		return { payload, memoryIntentId: dailyCapture.id, created };
+	}
+
+	#persistedPostText(deliveryId: string, targetKey: string): string | undefined {
+		const row = this.#store.outbox.get(deliveryId);
+		if (row) {
+			try {
+				const text = (JSON.parse(row.payloadJson) as { text?: unknown }).text;
+				if (typeof text === "string" && text.length > 0) return text;
+			} catch {
+				// Fall back to the first-write context row below.
+			}
+		}
+		const context = this.#store.inbox.contextRowByMessage(row?.originKey ?? targetKey, `post/${deliveryId}`);
+		return context && context.body.length > 0 ? context.body : undefined;
 	}
 
 	#repairPostContext(tx: WriteTx, row: DeliveryRow): void {

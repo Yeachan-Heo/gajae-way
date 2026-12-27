@@ -1,11 +1,17 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { OriginRef } from "@gajae-gateway/protocol";
 import type { GatewayConfig } from "../src/config";
+import { DeliveryService } from "../src/delivery/delivery";
+import { MemoryClosureQueue } from "../src/memory/closure";
 import { sealTerminalPlan } from "../src/orchestrator/persona-session";
-import { deterministicSummonMirrorDeliveryId, deterministicTerminalDeliveryId } from "../src/orchestrator/tail-runner";
+import {
+	deterministicPostMemoryIntentId,
+	deterministicSummonMirrorDeliveryId,
+	deterministicTerminalDeliveryId,
+} from "../src/orchestrator/tail-runner";
 import { isLegacyTerminalFallbackNotice } from "../src/server/localization";
 import {
 	type GatewayServer,
@@ -112,7 +118,7 @@ function sendThreadMessage(
 	messageId: string,
 	text: string,
 	authorId = SUMMON_AUTHOR,
-	threadParentType?: OriginRef["threadParentType"],
+	threadParentType: OriginRef["threadParentType"] = "text",
 ): void {
 	client.send({
 		v: "0.1",
@@ -125,7 +131,7 @@ function sendThreadMessage(
 				kind: "thread",
 				conversationId: THREAD_ID,
 				parentId: PARENT,
-				...(threadParentType ? { threadParentType } : {}),
+				threadParentType,
 			},
 			text,
 			messageId,
@@ -190,7 +196,13 @@ const mirrorConfig: GatewayConfig["threadSummonMirror"] = {
 // --- Requirement 3: only the exact thread-root summon qualifies ---
 
 test("resolveSummonMirrorTarget: thread-root summon with an allowlisted author and a configured parent resolves", () => {
-	const origin: OriginRef = { platform: "discord", kind: "thread", conversationId: THREAD_ID, parentId: PARENT };
+	const origin: OriginRef = {
+		platform: "discord",
+		kind: "thread",
+		conversationId: THREAD_ID,
+		parentId: PARENT,
+		threadParentType: "text",
+	};
 	const config = { channels, threadSummonMirror: mirrorConfig } as GatewayConfig;
 	expect(resolveSummonMirrorTarget(origin, THREAD_ID, SUMMON_AUTHOR, config)).toEqual({
 		target: { platform: "discord", kind: "channel", conversationId: PARENT },
@@ -239,6 +251,9 @@ test("resolveSummonMirrorTarget: Discord forum/media parents are refused while t
 			resolveSummonMirrorTarget({ ...origin, threadParentType: parentType }, THREAD_ID, SUMMON_AUTHOR, config),
 		).toBeUndefined();
 	}
+	// Persisted origins from before threadParentType existed (or adapters that
+	// cannot determine the parent type) fail closed rather than risk a forum/media send.
+	expect(resolveSummonMirrorTarget(origin, THREAD_ID, SUMMON_AUTHOR, config)).toBeUndefined();
 	for (const parentType of ["text", "announcement"] as const) {
 		expect(
 			resolveSummonMirrorTarget({ ...origin, threadParentType: parentType }, THREAD_ID, SUMMON_AUTHOR, config),
@@ -266,7 +281,13 @@ test("resolveSummonMirrorTarget: platform-qualified mirror keys resolve for Slac
 		key: "slack/channel/C123",
 	});
 
-	const discordOrigin: OriginRef = { platform: "discord", kind: "thread", conversationId: THREAD_ID, parentId: PARENT };
+	const discordOrigin: OriginRef = {
+		platform: "discord",
+		kind: "thread",
+		conversationId: THREAD_ID,
+		parentId: PARENT,
+		threadParentType: "text",
+	};
 	const discordChannels: GatewayConfig["channels"] = { [`discord:${PARENT}`]: { engagement: "open" } };
 	const discordMirror: GatewayConfig["threadSummonMirror"] = {
 		channels: { [`discord:${PARENT}`]: { summonerAuthorIds: [SUMMON_AUTHOR] } },
@@ -294,7 +315,13 @@ test("resolveSummonMirrorTarget: bare mirror keys fall back only on Discord", ()
 		resolveSummonMirrorTarget(slackOrigin, slackOrigin.conversationId, SUMMON_AUTHOR, slackConfig),
 	).toBeUndefined();
 
-	const discordOrigin: OriginRef = { platform: "discord", kind: "thread", conversationId: THREAD_ID, parentId: PARENT };
+	const discordOrigin: OriginRef = {
+		platform: "discord",
+		kind: "thread",
+		conversationId: THREAD_ID,
+		parentId: PARENT,
+		threadParentType: "text",
+	};
 	const discordConfig = {
 		channels,
 		threadSummonMirror: mirrorConfig,
@@ -306,7 +333,13 @@ test("resolveSummonMirrorTarget: bare mirror keys fall back only on Discord", ()
 });
 
 test("resolveSummonMirrorTarget: platform-qualified mirror key wins over a bare Discord fallback", () => {
-	const origin: OriginRef = { platform: "discord", kind: "thread", conversationId: THREAD_ID, parentId: PARENT };
+	const origin: OriginRef = {
+		platform: "discord",
+		kind: "thread",
+		conversationId: THREAD_ID,
+		parentId: PARENT,
+		threadParentType: "text",
+	};
 	const precedenceMirror: GatewayConfig["threadSummonMirror"] = {
 		channels: {
 			[`discord:${PARENT}`]: { summonerAuthorIds: [OTHER_AUTHOR] },
@@ -568,6 +601,164 @@ test("the summon-mirror delivery id is keyed ONLY on (thread, target root): iden
 	}
 });
 
+test("preparePost commits the outbox row, context, and daily-capture intent atomically and a retry repairs a missing intent", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "gajaeway-summon-mirror-atomic-"));
+	try {
+		const store = await Store.open(join(dir, "gateway.db"));
+		try {
+			const delivery = new DeliveryService(store);
+			const origin: OriginRef = { platform: "discord", kind: "channel", conversationId: PARENT };
+			const deliveryId = "gw-sm-atomic-post";
+			const intentId = deterministicPostMemoryIntentId(deliveryId);
+			const capture = {
+				id: intentId,
+				originRefJson: JSON.stringify(origin),
+				userText: "posted here",
+				replyText: "atomic mirror answer",
+			};
+			const first = delivery.preparePost("turn-1", origin, capture.replyText, deliveryId, "you (posted here)", capture);
+			expect(first).toMatchObject({ created: true, memoryIntentId: intentId });
+			expect(store.outbox.get(deliveryId)).toBeDefined();
+			expect(store.inbox.contextRowByMessage(PARENT_KEY, `post/${deliveryId}`)?.body).toBe(capture.replyText);
+			expect(store.memory.get(intentId)).toBeDefined();
+
+			const retry = delivery.preparePost("turn-2", origin, capture.replyText, deliveryId, "you (posted here)", capture);
+			expect(retry).toMatchObject({ created: false, memoryIntentId: intentId });
+			expect(store.memory.rows().filter((row) => row.id === intentId)).toHaveLength(1);
+
+			// Pre-fix crash window: the deterministic delivery row and its context
+			// survived, but the memory intent was never created.
+			const crashedId = "gw-sm-atomic-crashed";
+			const crashedIntentId = deterministicPostMemoryIntentId(crashedId);
+			store.transaction((tx) => {
+				store.outbox.create(tx, {
+					deliveryId: crashedId,
+					turnId: "crashed-turn",
+					originKey: PARENT_KEY,
+					payloadJson: JSON.stringify({
+						turnId: "crashed-turn",
+						origin,
+						role: "assistant",
+						text: "recovered mirror answer",
+						final: false,
+						deliveryId: crashedId,
+					}),
+				});
+				store.inbox.contextRecord(tx, {
+					messageId: `post/${crashedId}`,
+					originKey: PARENT_KEY,
+					authorName: "you (posted here)",
+					body: "recovered mirror answer",
+				});
+			});
+			expect(store.memory.get(crashedIntentId)).toBeUndefined();
+			const recovered = delivery.preparePost(
+				"turn-3",
+				origin,
+				"recovered mirror answer",
+				crashedId,
+				"you (posted here)",
+				{
+					id: crashedIntentId,
+					originRefJson: JSON.stringify(origin),
+					userText: "posted here",
+					replyText: "recovered mirror answer",
+				},
+			);
+			expect(recovered).toMatchObject({ created: false, memoryIntentId: crashedIntentId });
+			expect(store.memory.get(crashedIntentId)).toBeDefined();
+			expect(store.outbox.rows().filter((row) => row.delivery_id === crashedId)).toHaveLength(1);
+		} finally {
+			store.close();
+		}
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("a pre-fix post delivery with only an outbox row recovers its daily capture from the persisted delivery text, not a regenerated retry body", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "gajaeway-summon-mirror-recover-capture-"));
+	try {
+		const store = await Store.open(join(dir, "gateway.db"));
+		try {
+			const delivery = new DeliveryService(store);
+			const origin: OriginRef = { platform: "discord", kind: "channel", conversationId: PARENT };
+			const deliveryId = "gw-sm-recover-capture";
+			const intentId = deterministicPostMemoryIntentId(deliveryId);
+			const postedText = "실제로 게시된 첫 번째 답변";
+			store.transaction((tx) => {
+				store.outbox.create(tx, {
+					deliveryId,
+					turnId: "pre-fix-turn",
+					originKey: PARENT_KEY,
+					payloadJson: JSON.stringify({
+						turnId: "pre-fix-turn",
+						origin,
+						role: "assistant",
+						text: postedText,
+						final: false,
+						deliveryId,
+					}),
+				});
+				store.inbox.contextRecord(tx, {
+					messageId: `post/${deliveryId}`,
+					originKey: PARENT_KEY,
+					authorName: "you (posted here)",
+					body: postedText,
+				});
+			});
+			expect(store.memory.get(intentId)).toBeUndefined();
+
+			const retryText = "재시도에서 다시 생성된 다른 답변";
+			const recovered = delivery.preparePost("retry-turn", origin, retryText, deliveryId, "you (posted here)", {
+				id: intentId,
+				originRefJson: JSON.stringify(origin),
+				userText: "posted here",
+				replyText: retryText,
+			});
+			expect(recovered).toMatchObject({ created: false, memoryIntentId: intentId });
+
+			const deliveryRows = store.outbox.rows().filter((row) => row.delivery_id === deliveryId);
+			expect(deliveryRows).toHaveLength(1);
+			expect(JSON.parse(deliveryRows[0]!.payload_json).text).toBe(postedText);
+			expect(store.inbox.contextRowByMessage(PARENT_KEY, `post/${deliveryId}`)?.body).toBe(postedText);
+			const intent = store.memory.get(intentId);
+			expect(intent).toBeDefined();
+			expect(JSON.parse(intent!.payload_json)).toMatchObject({
+				kind: "daily_capture",
+				originRefJson: JSON.stringify(origin),
+				replyText: postedText,
+			});
+
+			delivery.preparePost("retry-turn-2", origin, "세 번째 답변", deliveryId, "you (posted here)", {
+				id: intentId,
+				originRefJson: JSON.stringify(origin),
+				userText: "posted here",
+				replyText: "세 번째 답변",
+			});
+			expect(store.memory.rows().filter((row) => row.id === intentId)).toHaveLength(1);
+
+			const queue = new MemoryClosureQueue(store, dir);
+			await queue.initialize();
+			queue.enqueueExistingId(intentId);
+			await queue.drain();
+			expect(queue.failures).toBe(0);
+			const memoryFiles = (await readdir(join(dir, "memory"), { recursive: true })).filter((name) =>
+				name.endsWith(".md"),
+			);
+			const contents = await Promise.all(memoryFiles.map((name) => readFile(join(dir, "memory", name), "utf8")));
+			const dailyEntries = contents.filter((content) => content.includes(`- intent-id: ${intentId}`));
+			expect(dailyEntries).toHaveLength(1);
+			expect(dailyEntries[0]).toContain(`- reply: ${postedText}`);
+			expect(dailyEntries[0]).not.toContain(retryText);
+		} finally {
+			store.close();
+		}
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+}, 20_000);
+
 test("a pending thread-root summon mirror delivers exactly once after a gateway restart, from a reopened database", async () => {
 	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
 	const bind = port.bind.bind(port);
@@ -792,6 +983,67 @@ test("a mirror sent but not confirmed before a restart IS resent once, flagged a
 	expect(rows(PARENT_KEY)).toHaveLength(1);
 }, 20_000);
 
+test("a crash after the mirror's outbox row and context commit but before its daily-capture intent recovers the capture on retry", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const bind = port.bind.bind(port);
+	const resume = port.resume.bind(port);
+	const client = await startGateway(port, mirrorConfig);
+	const send = await startSummonTurn(port, client);
+	const dbPath = join(directory, "gateway.db");
+	const finalText = "충돌 창 이후 복구된 거울 답변";
+	await server!.stop();
+	server = undefined;
+	database = undefined;
+	const mirrorId = deterministicSummonMirrorDeliveryId(THREAD_KEY, PARENT_KEY);
+	const mirrorOrigin: OriginRef = { platform: "discord", kind: "channel", conversationId: PARENT };
+	const seeded = await Store.open(dbPath);
+	try {
+		seeded.transaction((tx) => {
+			seeded.outbox.create(tx, {
+				deliveryId: mirrorId,
+				turnId: "crashed-mirror-turn",
+				originKey: PARENT_KEY,
+				payloadJson: JSON.stringify({
+					turnId: "crashed-mirror-turn",
+					origin: mirrorOrigin,
+					role: "assistant",
+					text: finalText,
+					final: false,
+					deliveryId: mirrorId,
+				}),
+			});
+			seeded.inbox.contextRecord(tx, {
+				messageId: `post/${mirrorId}`,
+				originKey: PARENT_KEY,
+				authorName: `you (posted here from discord thread ${THREAD_ID})`,
+				body: finalText,
+			});
+		});
+		expect(seeded.memory.get(deterministicPostMemoryIntentId(mirrorId))).toBeUndefined();
+	} finally {
+		seeded.close();
+	}
+	port.seedOperation(send.opRef, send.sessionId, "terminal_ok", finalText);
+	port.bind = bind;
+	port.resume = resume;
+	await startGateway(port, mirrorConfig);
+	await eventually(
+		() => database!.inbox.nonterminalTurns(THREAD_KEY).length === 0,
+		"recovered summon turn never completed",
+		2_000,
+	);
+	const intentId = deterministicPostMemoryIntentId(mirrorId);
+	const intent = database!.memory.get(intentId);
+	expect(intent).toBeDefined();
+	expect(JSON.parse(intent!.payload_json)).toMatchObject({
+		kind: "daily_capture",
+		originRefJson: JSON.stringify(mirrorOrigin),
+		replyText: finalText,
+	});
+	expect(rows(PARENT_KEY)).toHaveLength(1);
+	expect(database!.inbox.contextRowByMessage(PARENT_KEY, `post/${mirrorId}`)?.body).toBe(finalText);
+}, 20_000);
+
 // --- Legacy sealed numeric terminal plans (pre-mirror base crash / upgrade recovery) ---
 
 test("actor recovery of a legacy sealed numeric plan mirrors the persisted local terminal answer, not the unrecoverable fallback notice", async () => {
@@ -938,4 +1190,71 @@ test("stale reconciliation of a legacy sealed numeric plan creates the summon mi
 		0: localId,
 		"summon-mirror": deterministicSummonMirrorDeliveryId(THREAD_KEY, PARENT_KEY),
 	});
+}, 20_000);
+
+test("a base-format forum/media Discord origin without threadParentType fails closed during legacy mirror recovery", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const bind = port.bind.bind(port);
+	const resume = port.resume.bind(port);
+	const client = await startGateway(port, mirrorConfig);
+	const send = await startSummonTurn(port, client);
+	const dbPath = join(directory, "gateway.db");
+	await server!.stop();
+	server = undefined;
+	database = undefined;
+	const localId = deterministicTerminalDeliveryId(THREAD_KEY, THREAD_ID, 0);
+	const mirrorId = deterministicSummonMirrorDeliveryId(THREAD_KEY, PARENT_KEY);
+	// Base-format origin persisted before #1035: parentId and threadVisibility
+	// exist, but the parent-channel type is absent even though the real parent is
+	// a forum/media channel. Legacy recovery must fail closed, not enqueue an
+	// ordinary channel delivery Discord rejects.
+	const baseFormatOrigin = JSON.stringify({
+		platform: "discord",
+		kind: "thread",
+		conversationId: THREAD_ID,
+		parentId: PARENT,
+		threadVisibility: "public",
+	});
+	const seeded = await Store.open(dbPath);
+	try {
+		seeded.transaction((tx) => {
+			seeded.core
+				.groupDb("inbox")
+				.prepare("UPDATE inbound_messages SET origin_ref_json = ? WHERE turn_op_ref = ? AND turn_role = 'trigger'")
+				.run(tx, baseFormatOrigin, send.opRef);
+			seeded.inbox.claimTerminal(tx, send.opRef, 0, localId);
+			seeded.outbox.create(tx, {
+				deliveryId: localId,
+				turnId: send.opRef,
+				originKey: THREAD_KEY,
+				payloadJson: JSON.stringify({ text: "기존에 전달된 답변" }),
+			});
+			seeded.outbox.confirm(tx, localId);
+			sealTerminalPlan(seeded, send.opRef);
+			seeded.core
+				.groupDb("inbox")
+				.prepare("UPDATE inbound_messages SET received_at = ? WHERE turn_op_ref = ? AND turn_role = 'trigger'")
+				.run(tx, new Date(Date.now() - 20 * 60_000).toISOString(), send.opRef);
+		});
+	} finally {
+		seeded.close();
+	}
+	port.forgetOperation(send.opRef);
+	port.bind = bind;
+	port.resume = resume;
+	const restartedClient = await startGateway(port, mirrorConfig, undefined, {
+		reconcileIntervalMs: 20,
+		deliverySweepIntervalMs: 20,
+	});
+	await eventually(
+		() => database!.inbox.turnRow(send.opRef)?.state === "done",
+		"stale reconciliation did not complete the legacy plan",
+		2_000,
+	);
+	expect(rows(PARENT_KEY)).toHaveLength(0);
+	expect(database!.inbox.contextRowByMessage(PARENT_KEY, `post/${mirrorId}`)).toBeUndefined();
+	expect(parentSends(restartedClient)).toHaveLength(0);
+	const claims = JSON.parse(database!.inbox.turnRow(send.opRef)?.terminal_delivery_id ?? "null");
+	expect(claims).toMatchObject({ 0: localId });
+	expect(claims).not.toHaveProperty("summon-mirror");
 }, 20_000);
