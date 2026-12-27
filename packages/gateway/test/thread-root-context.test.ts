@@ -522,7 +522,29 @@ async function connect(socketPath: string): Promise<{
 }> {
 	const frames: Frame[] = [];
 	let buffered = "";
-	const socket = await Bun.connect({
+	const pending: Buffer[] = [];
+	let pendingOffset = 0;
+	let socket: Awaited<ReturnType<typeof Bun.connect>> | undefined;
+	const flush = (): void => {
+		if (!socket) return;
+		while (pending.length > 0) {
+			const head = pending[0] as Buffer;
+			const chunk = pendingOffset === 0 ? head : head.subarray(pendingOffset);
+			const written = socket.write(chunk);
+			if (written < 0) {
+				pending.length = 0;
+				pendingOffset = 0;
+				return;
+			}
+			if (written === 0) return;
+			pendingOffset += written;
+			if (pendingOffset >= head.byteLength) {
+				pending.shift();
+				pendingOffset = 0;
+			}
+		}
+	};
+	socket = await Bun.connect({
 		unix: socketPath,
 		socket: {
 			data(_socket, data) {
@@ -531,18 +553,23 @@ async function connect(socketPath: string): Promise<{
 				buffered = lines.pop() ?? "";
 				for (const line of lines) if (line) frames.push(JSON.parse(line));
 			},
+			drain() {
+				flush();
+			},
 		},
 	});
 
 	return {
 		send: (payload: unknown) => {
-			socket.write(JSON.stringify(payload) + "\n");
+			// A large chat.send (e.g. 65 history rows) can exceed the socket write
+			// buffer and be partially accepted; write the remainder on drain instead
+			// of silently dropping the frame and hanging the test until timeout.
+			pending.push(Buffer.from(`${JSON.stringify(payload)}\n`, "utf8"));
+			flush();
 		},
 		frames,
 		close: () => {
-			// Terminate instead of half-closing: a lingering writable side can leave
-			// server.stop waiting on an unsent drain for the full settle timeout.
-			socket.terminate();
+			socket?.end();
 		},
 	};
 }
