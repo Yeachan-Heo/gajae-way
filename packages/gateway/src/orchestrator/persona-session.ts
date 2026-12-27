@@ -8051,7 +8051,8 @@ class OriginActor {
 		text: string,
 	): Promise<{ readonly requeued: boolean; readonly text: string; readonly languageFallback?: boolean }> {
 		const locale = this.#manager.conversationLocale(this.originKey);
-		const localText = extractRoutingSegments(text).local;
+		const segments = extractRoutingSegments(text);
+		const localText = segments.local;
 		const violation = checkKanaGuard(localText, locale);
 		if (!violation) return { requeued: false, text };
 		const trigger = this.#manager.database.inbox.turnRow(bound.turn.opRef);
@@ -8103,7 +8104,10 @@ class OriginActor {
 						bound.turn.triggerMessageId,
 						attempt,
 					);
-					this.#manager.database.core.metaSet(directiveKey, languageRewritePrompt(locale, localText));
+					this.#manager.database.core.metaSet(
+						directiveKey,
+						languageRewritePrompt(locale, segments.localParts.join("\n[BREAK]\n")),
+					);
 					const cleanup = bound.lifecycle.onRewriteRequeue?.({
 						...bound,
 						nextOpRef,
