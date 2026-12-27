@@ -34,6 +34,7 @@ export interface InboundMessageRow {
 	readonly body: string;
 	readonly engagement_json: string | null;
 	readonly images_json: string | null;
+	readonly history_json: string | null;
 	readonly state: "pending" | "processing" | "done";
 	readonly received_at: string;
 	readonly turn_role: InboundTurnRole | null;
@@ -149,7 +150,7 @@ const REPLAYABLE_INBOUND =
 const ESCALATION_NOTICE_KEY_SQL =
 	"'escalation-notice:' || inbound_messages.origin_key || '#' || inbound_messages.turn_op_ref";
 const INBOUND_COLUMNS =
-	"message_id, source, origin_key, origin_ref_json, body, engagement_json, images_json, state, received_at, turn_role, turn_epoch, turn_state, turn_op_ref, bound_session_id, dispatched_at, terminal_delivery_id";
+	"message_id, source, origin_key, origin_ref_json, body, engagement_json, images_json, history_json, state, received_at, turn_role, turn_epoch, turn_state, turn_op_ref, bound_session_id, dispatched_at, terminal_delivery_id";
 
 /** Persistence for inbound queueing, turn lifecycle, conversation context, and recall. */
 export class InboxGroup {
@@ -298,6 +299,7 @@ export class InboxGroup {
 			readonly body: string;
 			readonly engagementJson?: string | null;
 			readonly imagesJson?: string | null;
+			readonly historyJson?: string | null;
 			readonly receivedAt?: string;
 			readonly source?: "platform" | "lane_report";
 		},
@@ -320,10 +322,23 @@ export class InboxGroup {
 		}
 		if (source === "lane_report" && imagesJson !== null)
 			throw new Error("lane report inbound rows cannot carry images");
+		let historyJson = row.historyJson ?? null;
+		if (historyJson !== null) {
+			let history: unknown;
+			try {
+				history = JSON.parse(historyJson);
+			} catch {
+				throw new Error("inbound historyJson must be valid JSON");
+			}
+			if (!Array.isArray(history)) throw new Error("inbound historyJson must contain a JSON array");
+			if (history.length === 0) historyJson = null;
+		}
+		if (source === "lane_report" && historyJson !== null)
+			throw new Error("lane report inbound rows cannot carry a history snapshot");
 		return (
 			this.#db
 				.prepare(
-					"INSERT INTO inbound_messages (message_id, source, origin_key, origin_ref_json, body, engagement_json, images_json, state, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?) ON CONFLICT(message_id) DO NOTHING",
+					"INSERT INTO inbound_messages (message_id, source, origin_key, origin_ref_json, body, engagement_json, images_json, history_json, state, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?) ON CONFLICT(message_id) DO NOTHING",
 				)
 				.run(
 					tx,
@@ -334,6 +349,7 @@ export class InboxGroup {
 					row.body,
 					row.engagementJson ?? null,
 					imagesJson,
+					historyJson,
 					receivedAt,
 				).changes > 0
 		);

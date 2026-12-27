@@ -262,11 +262,26 @@ export interface ChatPreflightResult {
 	readonly engaged: boolean;
 }
 
+/** One earlier message attached to a trigger as read-only reference history. */
+export interface ChatHistoryEntry {
+	/** Platform message id; unchanged so normal delivery still handles the message. */
+	readonly messageId: string;
+	readonly authorId?: string;
+	readonly authorName?: string;
+	readonly authorIsBot?: boolean;
+	/** Existing text body (attachment descriptions included; image bytes excluded). */
+	readonly body: string;
+	/** Platform event time as an ISO timestamp. */
+	readonly receivedAt: string;
+}
+
 export interface ChatSendParams {
 	readonly origin: OriginRef;
 	readonly text: string;
 	/** Prepared, bounded JPEG images attached to the prompt. */
 	readonly images?: readonly PromptImage[];
+	/** Read-only history of earlier messages in a thread this trigger joined. */
+	readonly history?: readonly ChatHistoryEntry[];
 	/** Stable platform message id for idempotent live/backfill ingestion. */
 	readonly messageId?: string;
 	/** Discord backfill may acknowledge a completed message despite changed image bytes. */

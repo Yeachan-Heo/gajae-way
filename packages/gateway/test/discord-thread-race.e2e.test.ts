@@ -140,7 +140,7 @@ test("losing the Discord thread-creation race puts existing thread replies in th
 	expect(turns).toHaveLength(1);
 });
 
-test("a thread mention missed during restart opens its own turn after joined-thread backfill", async () => {
+test("a thread mention missed during restart opens its own turn alongside the joined-thread snapshot", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-discord-thread-race-mention-"));
 	const config: GatewayConfig = {
 		schemaVersion: 1,
@@ -276,8 +276,127 @@ test("a thread mention missed during restart opens its own turn after joined-thr
 	expect(turns[0]).toContain(helperText);
 	expect(turns[0]).toContain(laterHelperText);
 	expect(turns[0]?.indexOf(helperText)).toBeLessThan(turns[0]?.indexOf(laterHelperText) ?? -1);
-	expect(turns[0]).not.toContain(mentionText);
+	expect(turns[0]).toContain(mentionText);
 	expect(turns[1]).toContain(mentionText);
+	await Bun.sleep(50);
+	expect(turns).toHaveLength(2);
+});
+
+test("an unmentioned human follow-up in a mention-open thread gets its own turn after restart recovery", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-discord-thread-race-followup-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		channels: { "channel-1": { engagement: "mention-open" } },
+		dmPolicy: "open",
+	};
+	const database = await Store.open(config.dbPath);
+	const turns: string[] = [];
+	const sessionPort = sessionPortFromResponder({
+		bind: async (originKey, epoch) => `session-${originKey}-${epoch}`,
+		respond: async (_sessionId, text) => {
+			turns.push(text);
+			return "acknowledged";
+		},
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	client = await GajaewayClient.connectSocket(config.socketPath);
+
+	const bot = { id: "bot-9" };
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 120_000);
+	const followUpId = snowflakeFromTimestamp(now - 60_000);
+	const followUpText = "a human follow up without any mention";
+	const followUp = {
+		id: followUpId,
+		content: followUpText,
+		author: { id: "human-1", username: "alice" },
+		channel: { id: triggerId, type: 11, parentId: "channel-1" },
+		mentions: { has: () => false },
+		createdTimestamp: now - 60_000,
+	};
+	const threadChannel = {
+		id: triggerId,
+		type: 11,
+		parentId: "channel-1",
+		messages: {
+			async fetch(options: { after?: string; limit: number }) {
+				const after = options.after ?? "0";
+				return BigInt(followUpId) > BigInt(after) ? [followUp] : [];
+			},
+		},
+	};
+	const trigger = {
+		id: triggerId,
+		content: `<@${bot.id}> what is the build status?`,
+		author: { id: "human-1", username: "alice" },
+		channel: { id: "channel-1", type: 0, name: "general" },
+		guild: { name: "guild" },
+		mentions: { has: (user: unknown) => user === bot },
+		createdTimestamp: now - 120_001,
+		startThread: async () => {
+			throw Object.assign(new Error("Thread already created"), { code: 160004 });
+		},
+	};
+	const parentChannel = {
+		id: "channel-1",
+		type: 0,
+		messages: {
+			async fetch(options: { after?: string; limit: number }) {
+				const after = options.after ?? "0";
+				return BigInt(triggerId) > BigInt(after) ? [trigger] : [];
+			},
+		},
+		threads: {
+			fetchActive: async () => ({ threads: [threadChannel] }),
+			fetchArchived: async () => ({ threads: [], hasMore: false }),
+		},
+	};
+	let threadFetches = 0;
+	const discord = {
+		channels: {
+			fetch: async (id: string) => {
+				if (id === "channel-1") return parentChannel;
+				if (id === triggerId) {
+					// The first fetch is the parent trigger's history snapshot; the second is
+					// the thread recovery pass, which runs after the trigger turn settles.
+					if (threadFetches++ > 0) {
+						for (let attempt = 0; attempt < 400 && turns.length < 1; attempt++) await Bun.sleep(5);
+						await Bun.sleep(200);
+					}
+					return threadChannel;
+				}
+				return undefined;
+			},
+		},
+	};
+	adapter = new ReconnectingGateway(
+		"socket",
+		discord as never,
+		{
+			tokenFile: "token",
+			token: "redacted",
+			configPath: "config",
+			channels: { "channel-1": { engagement: "mention-open" } },
+		} as never,
+		undefined,
+		undefined,
+		join(directory, "recovery-cursor.json"),
+		() => bot,
+		client,
+		async () => {},
+	);
+	await adapter.recoverMissedMessages();
+	for (let attempt = 0; attempt < 400 && turns.length < 2; attempt++) await Bun.sleep(10);
+	expect(turns).toHaveLength(2);
+	expect(turns[0]).toContain("what is the build status?");
+	expect(turns[1]).toContain(followUpText);
 	await Bun.sleep(50);
 	expect(turns).toHaveLength(2);
 });

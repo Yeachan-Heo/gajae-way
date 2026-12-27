@@ -3,6 +3,7 @@ export {
 	type AdapterOwnersResult,
 	type AgentDiskView,
 	type BurstPolicyKind,
+	type ChatHistoryEntry,
 	type ChatMessagePayload,
 	type ChatProgressActivity,
 	type ChatProgressPayload,
