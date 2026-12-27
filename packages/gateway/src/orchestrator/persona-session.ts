@@ -35,6 +35,7 @@ import {
 	languageRewriteHeldMetaKey,
 	languageRewritePrompt,
 	MAX_LANGUAGE_REWRITE_ATTEMPTS,
+	transferHeldRewriteState,
 } from "../server/language-guard";
 import {
 	EN_CATALOG,
@@ -1216,7 +1217,7 @@ export function retryInboundTurn(
 	store: Store,
 	tx: WriteTx,
 	opRef: string,
-	options: { readonly provenance?: "submission" | "other" } = {},
+	options: { readonly provenance?: "submission" | "other"; readonly nextEpoch?: number } = {},
 ): number {
 	store.core.assertActive(tx);
 	const trigger = store.inbox.turnRow(opRef);
@@ -1249,6 +1250,21 @@ export function retryInboundTurn(
 	if (changed > 0) store.core.metaDelete(pendingExitReceiptAckKey(opRef));
 	// The requeued turn gets a fresh opRef, so nothing else would clear this one's outage evidence.
 	if (changed > 0) store.core.metaDelete(relayUnavailableTrackerKey(opRef));
+	if (
+		changed > 0 &&
+		store.core.metaGet(languageRewriteDirectiveMetaKey(trigger.origin_key, trigger.message_id)) !== undefined
+	) {
+		// A rewrite-only turn's held context and protocol records belong to the
+		// retrying lifecycle, not the abandoned op-ref.
+		const nextOpRef = personaTurnOpRef(
+			store.instanceId,
+			trigger.origin_key,
+			options.nextEpoch ?? trigger.turn_epoch,
+			trigger.message_id,
+			attempt,
+		);
+		transferHeldRewriteState(store, opRef, nextOpRef);
+	}
 	return attempt;
 }
 
@@ -4858,9 +4874,13 @@ class OriginActor {
 				if (triggerId !== undefined)
 					this.#manager.database.core.metaSet(compactionNoticeKey(this.originKey, opRef), triggerId);
 			}
+			const nextEpoch = sessionGone ? this.#manager.database.bindings.rotateEpoch(tx, this.originKey) : undefined;
 			return {
-				attempt: retryInboundTurn(this.#manager.database, tx, opRef, { provenance: "other" }),
-				nextEpoch: sessionGone ? this.#manager.database.bindings.rotateEpoch(tx, this.originKey) : undefined,
+				attempt: retryInboundTurn(this.#manager.database, tx, opRef, {
+					provenance: "other",
+					...(nextEpoch === undefined ? {} : { nextEpoch }),
+				}),
+				nextEpoch,
 			};
 		});
 		if (escalated) {
@@ -5398,8 +5418,11 @@ class OriginActor {
 			await tail.close();
 			const sessionGone = sdkStatusErrorCode(error) === "session_unavailable";
 			const { attempt, nextEpoch } = this.#manager.database.transaction((tx) => {
-				const attempt = retryInboundTurn(this.#manager.database, tx, opRef, { provenance: "other" });
 				const nextEpoch = sessionGone ? this.#manager.database.bindings.rotateEpoch(tx, this.originKey) : undefined;
+				const attempt = retryInboundTurn(this.#manager.database, tx, opRef, {
+					provenance: "other",
+					...(nextEpoch === undefined ? {} : { nextEpoch }),
+				});
 				return { attempt, nextEpoch };
 			});
 			this.#current = undefined;
@@ -8056,8 +8079,10 @@ class OriginActor {
 			try {
 				this.#manager.database.transaction((tx) => {
 					this.#manager.database.core.metaSet(retryKey, String(attempts + 1));
-					this.#manager.database.core.metaSet(directiveKey, languageRewritePrompt(locale, localText));
 					this.#manager.database.core.metaSet(heldKey, JSON.stringify({ text, locale }));
+					// Write the rewrite directive after the retry requeue: retryInboundTurn transfers
+					// held records itself once the directive marks the turn as a rewrite retry,
+					// while this initial handoff is performed by onRewriteRequeue below.
 					const attempt = retryInboundTurn(this.#manager.database, tx, bound.turn.opRef, { provenance: "other" });
 					const nextOpRef = personaTurnOpRef(
 						this.#manager.instanceId,
@@ -8066,6 +8091,7 @@ class OriginActor {
 						bound.turn.triggerMessageId,
 						attempt,
 					);
+					this.#manager.database.core.metaSet(directiveKey, languageRewritePrompt(locale, localText));
 					const cleanup = bound.lifecycle.onRewriteRequeue?.({
 						...bound,
 						nextOpRef,

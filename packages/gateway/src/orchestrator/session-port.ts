@@ -2696,12 +2696,10 @@ export class BrokerSessionPort implements SessionPort {
 		}
 		const names = await this.#listActiveToolNames(input);
 		this.#database.core.metaSet(key, JSON.stringify(names));
-		try {
-			await this.#setActiveToolNames({ ...input, names: [] });
-		} catch (error) {
-			this.#database.core.metaDelete(key);
-			throw error;
-		}
+		// Keep the snapshot when disabling tools fails: the host may have applied
+		// the empty set before the response was lost, so the snapshot is the only
+		// record both restoreTools and later normal sends can recover the tools from.
+		await this.#setActiveToolNames({ ...input, names: [] });
 	}
 
 	async #restoreToolsIfNeeded(input: { sessionId: string; repo: string; relay?: TailHandle }): Promise<void> {

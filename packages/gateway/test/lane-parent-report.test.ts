@@ -38,8 +38,13 @@ afterEach(async () => {
 	}
 });
 
-async function eventually<T>(read: () => T | Promise<T>, accept: (value: T) => boolean, label: string): Promise<T> {
-	for (let attempt = 0; attempt < 600; attempt++) {
+async function eventually<T>(
+	read: () => T | Promise<T>,
+	accept: (value: T) => boolean,
+	label: string,
+	attempts = 600,
+): Promise<T> {
+	for (let attempt = 0; attempt < attempts; attempt++) {
 		const value = await read();
 		if (accept(value)) return value;
 		await Bun.sleep(5);
@@ -3528,3 +3533,149 @@ test("held language-guard payloads survive a gateway restart before the rewrite 
 		"recovered handoff target turn",
 	);
 }, 20_000);
+
+test("a rewrite retried after an attach failure keeps its held context and reply protocol", async () => {
+	const origin: OriginRef = { platform: "slack", kind: "channel", conversationId: "C_REWRITE_RETRY" };
+	const f = await fixture({
+		ownerTarget: origin,
+		channels: { "slack:C_REWRITE_RETRY": { engagement: "open" as const, audience: "all" as const } },
+	});
+	const priorMessageId = "1700000000.000910";
+	f.database.transaction((tx) =>
+		f.database.inbox.enqueue(tx, {
+			messageId: priorMessageId,
+			originKey: originKey(origin),
+			originRefJson: JSON.stringify(origin),
+			body: "이전 대화 맥락입니다.",
+		}),
+	);
+	const originalAttach = f.port.attachTail.bind(f.port);
+	let rewriteAttachFailures = 0;
+	f.port.attachTail = async (input) => {
+		if (
+			rewriteAttachFailures === 0 &&
+			f.database.core.metaKeysInRange("held-context:", "held-context:\uffff").length > 0
+		) {
+			rewriteAttachFailures += 1;
+			throw new Error("scripted rewrite attach failure");
+		}
+		return await originalAttach(input);
+	};
+	const persona = await startPersonaTurn(f, origin, "1700000000.000911", "한국어로 보고해 주세요.");
+	f.port.complete(persona.opRef, `[REACT:👍]\n[REPLY:${priorMessageId}] 修正内容と判定結果を独立に確認しました。`);
+	const rewrite = (
+		await eventually(
+			() => f.port.sends,
+			(sends) => sends.some((send) => send.text.includes("Rewrite that reply now in Korean only")),
+			"retried rewrite send",
+			2000,
+		)
+	).find((send) => send.text.includes("Rewrite that reply now in Korean only"))!;
+	expect(rewriteAttachFailures).toBe(1);
+	expect(f.database.core.metaKeysInRange("held-context:", "held-context:\uffff")).toEqual([
+		`held-context:${rewrite.opRef}`,
+	]);
+	expect(f.database.core.metaGet(`held-context:${rewrite.opRef}`)).toBeDefined();
+	f.port.complete(rewrite.opRef, "수정 내용과 판정 결과를 확인했습니다.");
+	const messages = await eventually(
+		() => chatMessages(f).filter((message) => message.payload.origin.conversationId === "C_REWRITE_RETRY"),
+		(items) =>
+			items.some((message) => message.payload.text === "수정 내용과 판정 결과를 확인했습니다.") &&
+			items.some((message) => message.payload.reaction?.emoji === "👍"),
+		"retried rewrite deliveries",
+	);
+	const finalMessage = messages.find((message) => message.payload.text === "수정 내용과 판정 결과를 확인했습니다.")!;
+	expect(finalMessage.payload.replyToMessageId).toBe(priorMessageId);
+	expect(messages.filter((message) => message.payload.reaction?.emoji === "👍")).toHaveLength(1);
+	await eventually(
+		() => f.database.inbox.turnRow(rewrite.opRef)?.turn_state,
+		(state) => state === "done",
+		"retried rewrite turn settled",
+	);
+	expect(f.database.inbox.contextDiagnostics(originKey(origin)).unread).toBe(0);
+}, 10_000);
+
+test("a rewrite preserves repeated and untargeted reply-target positions across break parts", async () => {
+	const origin: OriginRef = { platform: "slack", kind: "channel", conversationId: "C_REWRITE_TARGET_POSITIONS" };
+	const f = await fixture({
+		ownerTarget: origin,
+		channels: { "slack:C_REWRITE_TARGET_POSITIONS": { engagement: "open" as const, audience: "all" as const } },
+	});
+	const triggerId = "1700000000.000920";
+	const targetA = "1700000000.000921";
+	const targetB = "1700000000.000922";
+	const persona = await startPersonaTurn(f, origin, triggerId, "한국어로 보고해 주세요.");
+	f.port.complete(
+		persona.opRef,
+		[
+			"修正内容と判定結果を独立に確認しました。",
+			`[REPLY:${targetA}] 追加の確認も必要になります。`,
+			`[REPLY:${targetA}] 別の確認も必要になります。`,
+			`[REPLY:${targetB}] 最後にまとめます。`,
+		].join("\n[BREAK]\n"),
+	);
+	const rewrite = (
+		await eventually(
+			() => f.port.sends,
+			(sends) => sends.some((send) => send.text.includes("Rewrite that reply now in Korean only")),
+			"positional-target rewrite request",
+		)
+	).find((send) => send.text.includes("Rewrite that reply now in Korean only"))!;
+	const rewrittenParts = [
+		"수정 내용과 판정 결과를 확인했습니다.",
+		"추가 확인도 필요합니다.",
+		"별도 확인도 필요합니다.",
+		"마지막으로 정리합니다.",
+	];
+	f.port.complete(rewrite.opRef, rewrittenParts.join("\n[BREAK]\n"));
+	const messages = await eventually(
+		() => chatMessages(f).filter((message) => message.payload.origin.conversationId === "C_REWRITE_TARGET_POSITIONS"),
+		(items) =>
+			items.filter((message) => message.payload.reaction === undefined && typeof message.payload.text === "string")
+				.length === rewrittenParts.length,
+		"rewritten parts with positional targets",
+	);
+	const delivered = messages.filter(
+		(message) => message.payload.reaction === undefined && typeof message.payload.text === "string",
+	);
+	expect(delivered.map((message) => message.payload.text)).toEqual(rewrittenParts);
+	expect(delivered.map((message) => message.payload.replyToMessageId)).toEqual([undefined, targetA, targetA, targetB]);
+});
+
+test("a rewrite keeps explicit reply targets per part while filling untargeted parts from held targets", async () => {
+	const origin: OriginRef = { platform: "slack", kind: "channel", conversationId: "C_REWRITE_EXPLICIT_TARGET" };
+	const f = await fixture({
+		ownerTarget: origin,
+		channels: { "slack:C_REWRITE_EXPLICIT_TARGET": { engagement: "open" as const, audience: "all" as const } },
+	});
+	const targetA = "1700000000.000931";
+	const targetB = "1700000000.000932";
+	const persona = await startPersonaTurn(f, origin, "1700000000.000930", "한국어로 보고해 주세요.");
+	f.port.complete(
+		persona.opRef,
+		[`[REPLY:${targetA}] 修正内容と判定結果を確認しました。`, `[REPLY:${targetB}] 追加の確認も必要になります。`].join(
+			"\n[BREAK]\n",
+		),
+	);
+	const rewrite = (
+		await eventually(
+			() => f.port.sends,
+			(sends) => sends.some((send) => send.text.includes("Rewrite that reply now in Korean only")),
+			"explicit-target rewrite request",
+		)
+	).find((send) => send.text.includes("Rewrite that reply now in Korean only"))!;
+	f.port.complete(
+		rewrite.opRef,
+		[`[REPLY:${targetA}] 수정 내용과 판정 결과를 확인했습니다.`, "추가 확인도 필요합니다."].join("\n[BREAK]\n"),
+	);
+	const messages = await eventually(
+		() => chatMessages(f).filter((message) => message.payload.origin.conversationId === "C_REWRITE_EXPLICIT_TARGET"),
+		(items) => items.filter((message) => typeof message.payload.text === "string").length === 2,
+		"rewritten parts with explicit and inherited targets",
+	);
+	expect(messages.map((message) => message.payload.text)).toEqual([
+		"수정 내용과 판정 결과를 확인했습니다.",
+		"추가 확인도 필요합니다.",
+	]);
+	expect(messages.map((message) => message.payload.replyToMessageId)).toEqual([targetA, targetB]);
+});

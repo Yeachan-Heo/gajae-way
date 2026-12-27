@@ -293,6 +293,50 @@ test("a recovered rewrite snapshot reapplies tool isolation before turn.prompt",
 	await f.handle.close();
 });
 
+test("a failed tool disable keeps the snapshot so restoration can recover the tools", async () => {
+	// The host may apply the empty tool set before the reply is lost. Even when
+	// both the relay and its CLI fallback fail, the saved snapshot is the only
+	// way a later restore or normal send can recover the original tools.
+	let disableFailures = 1;
+	const f = await fixture({
+		mode: "tear",
+		relayReply: () => ({ ok: true, result: { changed: true } }),
+		cliReply: (args) => {
+			if (args.includes("tools.list")) return page({ items: ["read", "bash"], complete: true });
+			if (args.includes("tools.active.set")) {
+				if (disableFailures > 0) {
+					disableFailures -= 1;
+					return { exitCode: 1, stdout: "", stderr: "response lost after apply" };
+				}
+				return ok({ changed: true });
+			}
+			throw new Error(`unexpected CLI operation ${args.join(" ")}`);
+		},
+	});
+	await expect(
+		f.port.send({
+			sessionId: "sdk-1",
+			repo: f.repo,
+			text: "rewrite only",
+			opRef: "gw-failed-tool-disable",
+			relay: f.handle,
+			disableTools: true,
+		}),
+	).rejects.toThrow();
+	expect(JSON.parse(database!.core.metaGet("tool-isolation:sdk-1") ?? "null")).toEqual(["read", "bash"]);
+	await f.port.restoreTools({ sessionId: "sdk-1", repo: f.repo, relay: f.handle });
+	expect(f.cli.at(-1)).toEqual(
+		expect.arrayContaining([
+			"control",
+			"tools.active.set",
+			"--json-input",
+			JSON.stringify({ names: ["read", "bash"] }),
+		]),
+	);
+	expect(database!.core.metaGet("tool-isolation:sdk-1")).toBeUndefined();
+	await f.handle.close();
+});
+
 test("transcript.list pages over the relay with the host's continuationCursor as the top-level cursor", async () => {
 	const f = await fixture({
 		mode: "answer",

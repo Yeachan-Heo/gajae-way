@@ -1,3 +1,4 @@
+import type { Store } from "../store";
 import type { SupportedLocale } from "./localization";
 
 /** Kana (hiragana/katakana) beyond this share of prose letters in a Korean reply is a language violation. */
@@ -396,4 +397,195 @@ export function languageRewriteDirectiveMetaKey(originKey: string, triggerMessag
 /** Durable record of the held reply that a rewrite turn must deliver or replace. */
 export function languageRewriteHeldMetaKey(originKey: string, triggerMessageId: string): string {
 	return `language-guard:held:${originKey}:${triggerMessageId}`;
+}
+
+export interface HeldTurnMetaKeys {
+	readonly context: string;
+	readonly posts: string;
+	readonly files: string;
+	readonly media: string;
+	readonly local: string;
+	readonly handoffs: string;
+	readonly replyTargets: string;
+	readonly reactions: string;
+}
+
+/** Meta keys holding a turn's buffered protocol output until its terminal delivery. */
+export function heldTurnMetaKeys(opRef: string): HeldTurnMetaKeys {
+	return {
+		context: `held-context:${opRef}`,
+		posts: `held-posts:${opRef}`,
+		files: `held-files:${opRef}`,
+		media: `held-media:${opRef}`,
+		local: `held-local:${opRef}`,
+		handoffs: `held-handoffs:${opRef}`,
+		replyTargets: `held-reply-targets:${opRef}`,
+		reactions: `held-reactions:${opRef}`,
+	};
+}
+
+/** One held reply part's thread target; null preserves an untargeted part's position. */
+export type HeldReplyTarget = string | null;
+
+export function normalizeHeldReplyTargets(sequence: readonly HeldReplyTarget[]): HeldReplyTarget[] {
+	let end = sequence.length;
+	while (end > 0 && !sequence[end - 1]) end--;
+	return sequence.slice(0, end).map((target) => (typeof target === "string" && target ? target : null));
+}
+
+export function parseStoredHeldReplyTargets(raw: string | undefined): HeldReplyTarget[] {
+	if (raw === undefined) return [];
+	try {
+		const parsed = JSON.parse(raw) as unknown;
+		if (!Array.isArray(parsed)) return [];
+		return normalizeHeldReplyTargets(
+			parsed.map((entry): HeldReplyTarget => {
+				if (typeof entry === "string") return entry || null;
+				if (!entry || typeof entry !== "object") return null;
+				const { target } = entry as { target?: unknown };
+				return typeof target === "string" && target ? target : null;
+			}),
+		);
+	} catch {
+		return [];
+	}
+}
+
+/** Per-part positional merge: a primary target wins, with fallback filling its untargeted positions. */
+export function mergeHeldReplyTargets(
+	primary: readonly HeldReplyTarget[],
+	fallback: readonly HeldReplyTarget[],
+): HeldReplyTarget[] {
+	const length = Math.max(primary.length, fallback.length);
+	const merged: HeldReplyTarget[] = [];
+	for (let index = 0; index < length; index++) merged.push(primary[index] ?? fallback[index] ?? null);
+	return normalizeHeldReplyTargets(merged);
+}
+
+function parseMetaArray(raw: string | undefined): unknown[] {
+	if (raw === undefined) return [];
+	try {
+		const parsed = JSON.parse(raw) as unknown;
+		return Array.isArray(parsed) ? parsed : [];
+	} catch {
+		return [];
+	}
+}
+
+function moveHeldList(store: Store, fromKey: string, toKey: string): void {
+	const raw = store.core.metaGet(fromKey);
+	if (raw === undefined) return;
+	const targetRaw = store.core.metaGet(toKey);
+	if (targetRaw === undefined) {
+		store.core.metaSet(toKey, raw);
+		store.core.metaDelete(fromKey);
+		return;
+	}
+	const merged = new Set<string>();
+	for (const entry of parseMetaArray(targetRaw)) if (typeof entry === "string" && entry) merged.add(entry);
+	for (const entry of parseMetaArray(raw)) if (typeof entry === "string" && entry) merged.add(entry);
+	if (merged.size > 0) store.core.metaSet(toKey, JSON.stringify([...merged]));
+	else store.core.metaDelete(toKey);
+	store.core.metaDelete(fromKey);
+}
+
+function moveHeldRecords(
+	store: Store,
+	fromKey: string,
+	toKey: string,
+	recordKey: (entry: unknown) => string | undefined,
+): void {
+	const raw = store.core.metaGet(fromKey);
+	if (raw === undefined) return;
+	const targetRaw = store.core.metaGet(toKey);
+	if (targetRaw === undefined) {
+		store.core.metaSet(toKey, raw);
+		store.core.metaDelete(fromKey);
+		return;
+	}
+	const merged = new Map<string, unknown>();
+	for (const entry of parseMetaArray(targetRaw)) {
+		const key = recordKey(entry);
+		if (key !== undefined && !merged.has(key)) merged.set(key, entry);
+	}
+	for (const entry of parseMetaArray(raw)) {
+		const key = recordKey(entry);
+		if (key !== undefined && !merged.has(key)) merged.set(key, entry);
+	}
+	if (merged.size > 0) store.core.metaSet(toKey, JSON.stringify([...merged.values()]));
+	else store.core.metaDelete(toKey);
+	store.core.metaDelete(fromKey);
+}
+
+function moveHeldHandoffs(store: Store, fromKey: string, toKey: string): void {
+	const raw = store.core.metaGet(fromKey);
+	if (raw === undefined) return;
+	const targetRaw = store.core.metaGet(toKey);
+	if (targetRaw === undefined) {
+		store.core.metaSet(toKey, raw);
+		store.core.metaDelete(fromKey);
+		return;
+	}
+	const merged = new Map<string, { target: string; note: string }>();
+	const add = (entry: unknown) => {
+		if (!entry || typeof entry !== "object") return;
+		const { target, note } = entry as { target?: unknown; note?: unknown };
+		if (typeof target !== "string" || !target || typeof note !== "string") return;
+		const existing = merged.get(target);
+		if (!existing) {
+			merged.set(target, { target, note });
+			return;
+		}
+		const notes = [existing.note, note].filter(Boolean);
+		const unique = notes.filter((value, index) => notes.indexOf(value) === index);
+		merged.set(target, { target, note: unique.join("\n\n") });
+	};
+	for (const entry of parseMetaArray(targetRaw)) add(entry);
+	for (const entry of parseMetaArray(raw)) add(entry);
+	if (merged.size > 0) store.core.metaSet(toKey, JSON.stringify([...merged.values()]));
+	else store.core.metaDelete(toKey);
+	store.core.metaDelete(fromKey);
+}
+
+/**
+ * Carry a rewrite turn's held context and protocol records to the fresh op-ref
+ * created by an ordinary pre-send retry, so the retry does not lose output the
+ * original turn held for the rewrite.
+ */
+export function transferHeldRewriteState(store: Store, oldOpRef: string, nextOpRef: string): void {
+	if (oldOpRef === nextOpRef) return;
+	const from = heldTurnMetaKeys(oldOpRef);
+	const to = heldTurnMetaKeys(nextOpRef);
+	const context = store.core.metaGet(from.context);
+	if (context !== undefined) {
+		store.core.metaSet(to.context, context);
+		store.core.metaDelete(from.context);
+	}
+	moveHeldList(store, from.files, to.files);
+	moveHeldList(store, from.media, to.media);
+	moveHeldList(store, from.reactions, to.reactions);
+	moveHeldRecords(store, from.posts, to.posts, (entry) => {
+		if (!entry || typeof entry !== "object") return undefined;
+		const { body, post } = entry as { body?: unknown; post?: unknown };
+		if (typeof body !== "string" || !body || !post || typeof post !== "object") return undefined;
+		const { key } = post as { key?: unknown };
+		return typeof key === "string" ? `${key}\n${body}` : undefined;
+	});
+	moveHeldRecords(store, from.local, to.local, (entry) => {
+		if (!entry || typeof entry !== "object") return undefined;
+		const { body, replyTo } = entry as { body?: unknown; replyTo?: unknown };
+		if (typeof body !== "string" || !body) return undefined;
+		return `${typeof replyTo === "string" ? replyTo : ""}\n${body}`;
+	});
+	moveHeldHandoffs(store, from.handoffs, to.handoffs);
+	const replyTargetsRaw = store.core.metaGet(from.replyTargets);
+	if (replyTargetsRaw !== undefined) {
+		const merged = mergeHeldReplyTargets(
+			parseStoredHeldReplyTargets(replyTargetsRaw),
+			parseStoredHeldReplyTargets(store.core.metaGet(to.replyTargets)),
+		);
+		if (merged.length > 0) store.core.metaSet(to.replyTargets, JSON.stringify(merged));
+		else store.core.metaDelete(to.replyTargets);
+		store.core.metaDelete(from.replyTargets);
+	}
 }
