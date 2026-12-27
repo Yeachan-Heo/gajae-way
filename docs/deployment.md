@@ -250,6 +250,14 @@ identity there for authenticated PR operations. The owning conversation keeps
 its normal environment. Drain pre-upgrade live lanes first: an already running
 host cannot acquire a new environment by reconnecting to the gateway.
 
+The owning conversation can check a lane with
+`gajaeway work status <name> --github-auth`. The `githubAuth` field is
+`authenticated`, `unauthenticated`, or `unavailable`. This probes the existing
+lane wrapper against github.com; it never returns CLI output or credentials.
+An authenticated local operator may use the same command with the existing
+`GAJAEWAY_PROGRESS_TOKEN`. A successful login does not establish repository
+write permission.
+
 The gateway puts `gh` and `git` wrappers first on the lane's `PATH` to reject
 PR merges, auto-merge requests and pushes to `main` or `dev`. Use explicit
 feature destinations such as `git push origin HEAD:refs/heads/my-feature`.

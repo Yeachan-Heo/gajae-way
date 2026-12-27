@@ -133,6 +133,77 @@ function bindPrincipal(
 	};
 }
 
+test("GitHub lane auth status is scoped to the current owner", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	const owner = bindPrincipal(f, originKey(origin));
+	const other = bindPrincipal(f, "discord/dm/other/peer=other");
+	const result = await f.manager.start(
+		{ name: "auth-lane", text: "work", cwd: f.directory, callerSessionId: owner.sessionId },
+		owner.principal,
+	);
+	expect(result.started).toBe(true);
+	const hash = createHash("sha256").update("auth-lane").digest("hex");
+	const bin = join(f.gajaewayHome, "lane-gh", hash, "bin");
+	await mkdir(bin, { recursive: true });
+	await writeFile(join(bin, "gh"), "#!/bin/sh\necho octocat\n", { mode: 0o700 });
+	await expect(f.manager.status({ name: "auth-lane", githubAuth: true })).rejects.toMatchObject({
+		code: "unauthorized",
+	});
+	await expect(f.manager.status({ name: "auth-lane", githubAuth: true }, other.principal)).rejects.toMatchObject({
+		code: "unauthorized",
+	});
+	expect(await f.manager.status({ name: "auth-lane", githubAuth: true }, owner.principal)).toMatchObject({
+		githubAuth: "authenticated",
+	});
+	await expect(
+		f.manager.status({ name: "auth-lane", githubAuth: true }, { ...owner.principal, epoch: -1 }),
+	).rejects.toMatchObject({ code: "unauthorized" });
+});
+
+test("GitHub auth probes reject nested lanes after the parent is resumed by another owner", async () => {
+	const bob: OriginRef = { platform: "discord", kind: "dm", conversationId: "bob-results", peerId: "bob" };
+	let currentOwner = origin;
+	const f = await fixture({ allowNested: () => true, ownerTarget: () => currentOwner, pollMs: 1 });
+	for (const target of [origin, bob])
+		f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(target), crypto.randomUUID()));
+	const parent = await f.manager.start({ name: "parent", text: "parent work", cwd: f.directory });
+	if (!parent.started) throw new Error("parent did not start");
+	const child = await f.manager.start({
+		name: "child",
+		text: "child work",
+		cwd: f.directory,
+		callerSessionId: parent.sessionId,
+	});
+	if (!child.started) throw new Error("child did not start");
+	const principal = () => {
+		const key = workSessionKey("parent");
+		const binding = f.db.bindings.getSessionRecord(key)!;
+		return { originKey: key, sessionId: binding.sessionId, epoch: binding.epoch };
+	};
+	const bin = join(f.gajaewayHome, "lane-gh", createHash("sha256").update("child").digest("hex"), "bin");
+	await mkdir(bin, { recursive: true });
+	await writeFile(join(bin, "gh"), "#!/bin/sh\necho octocat\n", { mode: 0o700 });
+	expect(await f.manager.status({ name: "child", githubAuth: true }, principal())).toMatchObject({
+		githubAuth: "authenticated",
+	});
+	f.port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable" });
+	f.port.fail(parent.opRef, "parent failed", { code: "sdk_failed" });
+	await until(
+		() => f.job("parent").state === "awaiting_operator" && f.db.work.workAttemptGet(parent.opRef)?.settledAt != null,
+	);
+	currentOwner = bob;
+	const resumed = await f.manager.start({
+		name: "parent",
+		text: "resume parent",
+		cwd: f.job("parent").lane.worktreePath,
+		resume: true,
+	});
+	if (!resumed.started) throw new Error("parent did not resume");
+	await expect(f.manager.status({ name: "child", githubAuth: true }, principal())).rejects.toMatchObject({
+		code: "unauthorized",
+	});
+}, 30_000);
+
 test("#937 retains missing-owner hold across restart and admits once only to restored owner", async () => {
 	const f = await fixture({ pollMs: 1, ownerTarget: () => origin });
 	await started(f);
