@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CliRunner } from "@gajae-gateway/subsession";
@@ -52,6 +52,15 @@ test("conditional terminal abort is enabled only for a gjc runtime that validate
 	expect(gjcSupportsConditionalTerminalAbort("0.23.5")).toBe(true);
 	expect(gjcSupportsConditionalTerminalAbort("0.24.0")).toBe(true);
 	expect(gjcSupportsConditionalTerminalAbort("not a version")).toBe(false);
+});
+
+test("the shipped gateway gjc pin satisfies the conditional held-abort capability gate", async () => {
+	const manifest = JSON.parse(await readFile(join(import.meta.dir, "..", "package.json"), "utf8")) as {
+		gjc?: { version?: string };
+	};
+	const pin = manifest.gjc?.version;
+	expect(pin).toBeDefined();
+	expect(gjcSupportsConditionalTerminalAbort(pin)).toBe(true);
 });
 
 test("every gjc spelling of a dropped session is one session-gone code", () => {

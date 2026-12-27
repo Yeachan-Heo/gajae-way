@@ -6274,6 +6274,183 @@ test("an unresolved recovered held-wait abort fails closed and does not wake a p
 	expect(f.port.steers).toHaveLength(0);
 });
 
+test("a nested report from an owned_uncertain held-wait source stays parked until the operator resumes the lane", async () => {
+	const f = await fixture(
+		{ allowNested: () => true, heldWaitLimitMs: 30, pollMs: 5, ownerTarget: () => origin },
+		{
+			onSend: (input, port) => {
+				if (input.opRef.startsWith("gw-work-child-") && input.text === "child work") {
+					port.emitNotice(input.sessionId, "awaited-jobs-wait", input.opRef);
+					return new Promise<void>(() => {});
+				}
+			},
+			onAbort: (input, port) => {
+				port.fail(input.opRef, "cancelled", { code: "cancelled" });
+				return { aborted: true, ownedWork: "uncertain" };
+			},
+		},
+	);
+	const parent = await f.manager.start({ name: "parent", text: "parent work", cwd: f.directory });
+	if (!parent.started) throw new Error("parent did not start");
+	f.port.complete(parent.opRef, "parent idle");
+	await until(() => f.db.work.workAttemptGet(parent.opRef)?.settledAt !== null);
+	const child = await f.manager.start({
+		name: "child",
+		text: "child work",
+		cwd: f.directory,
+		callerSessionId: parent.sessionId,
+	});
+	if (!child.started) throw new Error("child did not start");
+	await until(() => f.job("child").state === "awaiting_operator");
+	await Bun.sleep(50);
+	expect(f.db.work.workAttemptGet(child.opRef)?.heldWaitAbort?.outcome).toBe("owned_uncertain");
+	const parkedReports = f.db.work.laneReportsByParent("parent");
+	expect(parkedReports.length).toBeGreaterThanOrEqual(1);
+	expect(parkedReports.every((row) => row.state === "pending")).toBe(true);
+	// The parent shares the checkout and ended normally, so only the report fence
+	// keeps its wake/steer parked while the child's owned work is unproven.
+	expect(f.job("parent").attempts).toHaveLength(1);
+	expect(f.port.sends.some((send) => send.opRef.includes("-lr-"))).toBe(false);
+	expect(f.port.steers).toHaveLength(0);
+	// An explicit operator resume reconciles the source lane and releases the report.
+	const resumed = await f.manager.start({
+		name: "child",
+		text: "resume child",
+		cwd: f.directory,
+		callerSessionId: parent.sessionId,
+		resume: true,
+	});
+	expect(resumed.started).toBe(true);
+	await until(() => f.port.sends.some((send) => send.opRef.includes("-lr-")));
+	const wake = f.port.sends.find((send) => send.opRef.includes("-lr-"))!;
+	f.port.complete(wake.opRef, "parent resumed by report");
+});
+
+test("a nested report from a stale held-wait abort source stays parked before parent wake or steer", async () => {
+	const abortEntered = deferred<void>();
+	const releaseAbort = deferred<void>();
+	const f = await fixture(
+		{ allowNested: () => true, heldWaitLimitMs: 30, pollMs: 5, ownerTarget: () => origin },
+		{
+			onSend: (input, port) => {
+				if (input.opRef.startsWith("gw-work-child-")) {
+					port.emitNotice(input.sessionId, "awaited-jobs-wait", input.opRef);
+					return new Promise<void>(() => {});
+				}
+			},
+			onAbort: async (input, port) => {
+				abortEntered.resolve();
+				await releaseAbort.promise;
+				port.fail(input.opRef, "cancelled", { code: "cancelled" });
+				return { aborted: true, ownedWork: "stopped" };
+			},
+		},
+	);
+	const parent = await f.manager.start({ name: "parent", text: "parent work", cwd: f.directory });
+	if (!parent.started) throw new Error("parent did not start");
+	f.port.complete(parent.opRef, "parent idle");
+	await until(() => f.db.work.workAttemptGet(parent.opRef)?.settledAt !== null);
+	const child = await f.manager.start({
+		name: "child",
+		text: "child work",
+		cwd: f.directory,
+		callerSessionId: parent.sessionId,
+	});
+	if (!child.started) throw new Error("child did not start");
+	await abortEntered.promise;
+	f.port.emitNotice(child.sessionId, "awaited-jobs-resume", child.opRef);
+	await Bun.sleep(10);
+	releaseAbort.resolve();
+	await until(() => f.job("child").state === "awaiting_operator");
+	await Bun.sleep(50);
+	expect(f.db.work.workAttemptGet(child.opRef)?.heldWaitAbort?.outcome).toBe("stale");
+	const parkedReports = f.db.work.laneReportsByParent("parent");
+	expect(parkedReports.length).toBeGreaterThanOrEqual(1);
+	expect(parkedReports.every((row) => row.state === "pending")).toBe(true);
+	expect(f.job("parent").attempts).toHaveLength(1);
+	expect(f.port.sends.some((send) => send.opRef.includes("-lr-"))).toBe(false);
+	expect(f.port.steers).toHaveLength(0);
+});
+
+test("a live uncertain held-wait abort does not settle a non-end_turn terminal before replay proves owned work stopped", async () => {
+	const replayEntered = deferred<void>();
+	const releaseReplay = deferred<void>();
+	let abortCalls = 0;
+	let cancelledTerminal = false;
+	let childOpRef = "";
+	const f = await fixture(
+		{ allowNested: () => true, heldWaitLimitMs: 30, pollMs: 5, ownerTarget: () => origin },
+		{
+			onSend: (input, port) => {
+				if (input.opRef.startsWith("gw-work-child-")) {
+					childOpRef = input.opRef;
+					port.emitNotice(input.sessionId, "awaited-jobs-wait", input.opRef);
+					return new Promise<void>(() => {});
+				}
+			},
+			onAbort: async (input, port) => {
+				abortCalls++;
+				if (abortCalls === 1) {
+					// The broker applied the abort effect, then the reply was lost.
+					cancelledTerminal = true;
+					port.fail(input.opRef, "cancelled", { code: "cancelled" });
+					throw new Error("abort transport failed");
+				}
+				replayEntered.resolve();
+				await releaseReplay.promise;
+				return { aborted: true, ownedWork: "stopped" };
+			},
+		},
+	);
+	const originalStatus = f.port.status.bind(f.port);
+	f.port.status = async (input) => {
+		if (cancelledTerminal && input.opRef === childOpRef)
+			return {
+				operationRef: input.opRef,
+				status: {
+					status: "terminal_ok",
+					clientRef: input.opRef,
+					commandId: `command-${input.opRef}`,
+					turnId: `turn-${input.opRef}`,
+					receiptState: "present",
+					outcome: { reason: "cancelled" },
+					startedAt: Date.now() - 1_000,
+					terminalAt: Date.now(),
+				},
+				summaryCompleted: true,
+			};
+		return originalStatus(input);
+	};
+	const parent = await f.manager.start({ name: "parent", text: "parent work", cwd: f.directory });
+	if (!parent.started) throw new Error("parent did not start");
+	f.port.complete(parent.opRef, "parent idle");
+	await until(() => f.db.work.workAttemptGet(parent.opRef)?.settledAt !== null);
+	const child = await f.manager.start({
+		name: "child",
+		text: "child work",
+		cwd: f.directory,
+		callerSessionId: parent.sessionId,
+	});
+	if (!child.started) throw new Error("child did not start");
+	await replayEntered.promise;
+	// The cancelled terminal arrived while the replay is still pending: the
+	// attempt stays open and no report reaches the parent yet.
+	await Bun.sleep(30);
+	expect(f.db.work.workAttemptGet(child.opRef)?.settledAt).toBeNull();
+	expect(f.job("child").attempts[0]?.endedAt).toBeUndefined();
+	expect(f.port.sends.some((send) => send.opRef.includes("-lr-"))).toBe(false);
+	expect(f.port.steers).toHaveLength(0);
+	releaseReplay.resolve();
+	await until(() => f.db.work.workAttemptGet(child.opRef)?.settledAt !== null);
+	const runtime = f.db.work.workAttemptGet(child.opRef)!;
+	expect(runtime.heldWaitAbort?.outcome).toBe("acknowledged");
+	expect(runtime.terminal?.reasonCode).toBe("held_wait_exceeded");
+	// Replay proved owned work stopped, so the report is admitted and wakes the parent.
+	await until(() => f.port.sends.some((send) => send.opRef.includes("-lr-")));
+	const wake = f.port.sends.find((send) => send.opRef.includes("-lr-"))!;
+	f.port.complete(wake.opRef, "parent resumed by report");
+});
+
 test("a held-wait failure without an acknowledged abort is not relabeled", async () => {
 	let opRef = "";
 	const f = await fixture(
