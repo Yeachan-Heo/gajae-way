@@ -1606,7 +1606,7 @@ export function createDiscordMessageCreateHandler(
 		// Register the barrier before any await so a concurrent reply in that thread
 		// cannot overtake this root trigger while image prep or history fetch runs.
 		const threadRoot = initialOrigin.kind === "channel" && engagement.mentioned;
-		if (threadRoot) gateway.registerThreadRoot(messageId);
+		if (threadRoot) gateway.registerThreadRoot(messageId, initialOrigin.conversationId);
 		const receivedAt =
 			typeof message.createdTimestamp === "number" ? new Date(message.createdTimestamp).toISOString() : undefined;
 		ingress.run(initialOrigin.conversationId, async () => {
@@ -2022,6 +2022,8 @@ export type RecoveredSendResult =
 
 interface ThreadRootBarrier {
 	readonly ownerMessageId: string;
+	/** Channel that holds the root trigger; recovery only revisits configured channels and remembered DMs. */
+	readonly channelId?: string;
 	readonly aliases: Set<string>;
 	readonly promise: Promise<void>;
 	readonly resolve: () => void;
@@ -2083,7 +2085,7 @@ export class ReconnectingGateway {
 	 * The thread's id is the Discord starter message id, so replies in that thread
 	 * wait here until this root trigger's chat.send is durably accepted.
 	 */
-	registerThreadRoot(messageId: string): void {
+	registerThreadRoot(messageId: string, channelId?: string): void {
 		if (this.#threadRootBarriers.has(messageId)) return;
 		let resolvePromise!: () => void;
 		const promise = new Promise<void>((resolve) => {
@@ -2092,6 +2094,7 @@ export class ReconnectingGateway {
 		const aliases = new Set<string>([messageId]);
 		const barrier: ThreadRootBarrier = {
 			ownerMessageId: messageId,
+			...(channelId !== undefined ? { channelId } : {}),
 			aliases,
 			promise,
 			settled: false,
@@ -2115,6 +2118,24 @@ export class ReconnectingGateway {
 	/** Releases a root barrier whose trigger was dropped and will never be accepted. */
 	abandonThreadRoot(messageId: string): void {
 		this.#threadRootBarriers.get(messageId)?.resolve();
+	}
+
+	/** True when a later recovery pass will re-visit this conversation. */
+	#recoveryWillVisit(conversationId: string): boolean {
+		if (Object.prototype.hasOwnProperty.call(this.config.channels ?? {}, conversationId)) return true;
+		return Object.prototype.hasOwnProperty.call(this.#cursors?.knownDms ?? {}, conversationId);
+	}
+
+	/**
+	 * A failed root trigger stays held only while a recovery pass can still retry
+	 * it. Outside configured recovery targets no later pass can resolve the
+	 * barrier, so release it rather than stalling the thread's children forever.
+	 */
+	#releaseUnrecoverableThreadRoot(messageId: string): void {
+		const barrier = this.#threadRootBarriers.get(messageId);
+		if (!barrier || barrier.settled) return;
+		if (barrier.channelId !== undefined && this.#recoveryWillVisit(barrier.channelId)) return;
+		barrier.resolve();
 	}
 
 	/** Diagnostic view of retained joined-thread history snapshots. */
@@ -2929,7 +2950,7 @@ export class ReconnectingGateway {
 	): Promise<OriginRef> {
 		const existing = this.#threadOrigins.get(message.id);
 		if (existing) return existing;
-		if (origin.kind === "channel") this.registerThreadRoot(message.id);
+		if (origin.kind === "channel") this.registerThreadRoot(message.id, origin.conversationId);
 		const preparation = (async () => {
 			void nameThreadFromMessage(message, origin, this.#unnamedThreads);
 			const threadOrigin = await maybeCreateThreadOnMention(
@@ -3096,6 +3117,8 @@ export class ReconnectingGateway {
 			if (result.verdict !== "unavailable") {
 				this.#acceptThreadRoot(messageId);
 				this.#joinedThreadHistory.delete(messageId);
+			} else {
+				this.#releaseUnrecoverableThreadRoot(messageId);
 			}
 			return result;
 		} finally {
@@ -3223,6 +3246,8 @@ export class ReconnectingGateway {
 		if (verdict !== "unavailable") {
 			this.#acceptThreadRoot(messageId);
 			this.#joinedThreadHistory.delete(messageId);
+		} else {
+			this.#releaseUnrecoverableThreadRoot(messageId);
 		}
 		if (verdict === "duplicate" || (verdict === "acked" && !own)) return { verdict: "duplicate" };
 		if (verdict === "acked") {
