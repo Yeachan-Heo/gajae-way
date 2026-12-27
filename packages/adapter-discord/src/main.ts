@@ -2129,13 +2129,39 @@ export class ReconnectingGateway {
 	/**
 	 * A failed root trigger stays held only while a recovery pass can still retry
 	 * it. Outside configured recovery targets no later pass can resolve the
-	 * barrier, so release it rather than stalling the thread's children forever.
+	 * barrier, and a terminal-message failure cannot be retried to acceptance,
+	 * so release it rather than stalling the thread's children forever.
 	 */
-	#releaseUnrecoverableThreadRoot(messageId: string): void {
+	#releaseUnrecoverableThreadRoot(messageId: string, failure?: RecoveryFailureClass): void {
 		const barrier = this.#threadRootBarriers.get(messageId);
 		if (!barrier || barrier.settled) return;
-		if (barrier.channelId !== undefined && this.#recoveryWillVisit(barrier.channelId)) return;
+		if (failure !== "terminal-message" && barrier.channelId !== undefined && this.#recoveryWillVisit(barrier.channelId))
+			return;
 		barrier.resolve();
+	}
+
+	/** Distinct unresolved barriers owned by messages in `channelId`. */
+	#threadRootBarriersForChannel(channelId: string): ThreadRootBarrier[] {
+		const barriers = new Set<ThreadRootBarrier>();
+		for (const barrier of this.#threadRootBarriers.values()) {
+			if (barrier.channelId === channelId) barriers.add(barrier);
+		}
+		return [...barriers];
+	}
+
+	/**
+	 * Releases barriers that a completed recovery scan proved it will never
+	 * retry: the root message was deleted, skipped, or otherwise absent from the
+	 * scanned history. A send still in flight is left to its own completion or
+	 * failure path so the normal root-before-child ordering is preserved.
+	 */
+	#releasePassedThreadRoots(barriers: Iterable<ThreadRootBarrier>): void {
+		for (const barrier of barriers) {
+			if (barrier.settled) continue;
+			const owner = barrier.ownerMessageId;
+			if (this.#pendingPrepared.has(owner) || this.#inbound.pending(owner) !== undefined) continue;
+			barrier.resolve();
+		}
 	}
 
 	/** Diagnostic view of retained joined-thread history snapshots. */
@@ -2411,6 +2437,7 @@ export class ReconnectingGateway {
 		botUser: unknown,
 		discoverThreads: boolean,
 	): Promise<{ readonly incomplete: boolean; readonly threadIds: readonly string[] }> {
+		const channelRootBarriers = this.#threadRootBarriersForChannel(channelId);
 		let fetched: unknown;
 		try {
 			fetched = await this.discord.channels.fetch(channelId);
@@ -2421,6 +2448,7 @@ export class ReconnectingGateway {
 				);
 				return { incomplete: true, threadIds: [] };
 			}
+			this.#releasePassedThreadRoots(channelRootBarriers);
 			return {
 				incomplete: this.noteUnreadableRecoveryTarget(
 					channelId,
@@ -2430,6 +2458,7 @@ export class ReconnectingGateway {
 			};
 		}
 		if (!isRecoverableChannel(fetched)) {
+			this.#releasePassedThreadRoots(channelRootBarriers);
 			return {
 				incomplete: this.noteUnreadableRecoveryTarget(channelId, "deleted, no access, or not a text channel"),
 				threadIds: [],
@@ -2531,6 +2560,7 @@ export class ReconnectingGateway {
 				// recoverConversation still refuses to commit it until a later message lands,
 				// so a contract regression that fails every message discards nothing.
 				if (failure === "terminal-message" && terminalAttempts >= RECOVERY_MAX_ATTEMPTS) {
+					this.abandonThreadRoot(message.id);
 					console.error(
 						`Discord recovery proposes discarding message ${message.id} in channel ${channelId} after ${terminalAttempts} terminal message failures (${summary}); held until a later message proves the write path works.`,
 					);
@@ -2573,8 +2603,10 @@ export class ReconnectingGateway {
 			// A conversation the bot cannot read must not drive the 60s pass loop forever:
 			// quarantine it under the same bound the channel-fetch path uses, so healthy
 			// conversations can complete and the dead one is probed again on reconnect.
-			if (outcome.fetchErrorPermanent)
+			if (outcome.fetchErrorPermanent) {
+				this.#releasePassedThreadRoots(channelRootBarriers);
 				return { incomplete: this.noteUnreadableRecoveryTarget(channelId, outcome.fetchError), threadIds };
+			}
 			console.error(
 				`Discord recovery could not read history for channel ${channelId}: ${outcome.fetchError}; other channels continue, retrying with backoff.`,
 			);
@@ -2609,6 +2641,10 @@ export class ReconnectingGateway {
 		// quarantines an unreadable conversation has to survive a pass whose fetch or history
 		// read failed, or the bound would never be reached.
 		this.clearUnreadableRecoveryTarget(channelId);
+		// This pass read the channel end to end and will not revisit any root message it
+		// did not see (deleted, skipped, or outside the fetched history). Unresolved
+		// barriers from before the pass can no longer be accepted by recovery, so release them.
+		this.#releasePassedThreadRoots(channelRootBarriers);
 		return { incomplete: false, threadIds };
 	}
 
@@ -3118,7 +3154,7 @@ export class ReconnectingGateway {
 				this.#acceptThreadRoot(messageId);
 				this.#joinedThreadHistory.delete(messageId);
 			} else {
-				this.#releaseUnrecoverableThreadRoot(messageId);
+				this.#releaseUnrecoverableThreadRoot(messageId, result.failure);
 			}
 			return result;
 		} finally {
@@ -3247,7 +3283,7 @@ export class ReconnectingGateway {
 			this.#acceptThreadRoot(messageId);
 			this.#joinedThreadHistory.delete(messageId);
 		} else {
-			this.#releaseUnrecoverableThreadRoot(messageId);
+			this.#releaseUnrecoverableThreadRoot(messageId, failure);
 		}
 		if (verdict === "duplicate" || (verdict === "acked" && !own)) return { verdict: "duplicate" };
 		if (verdict === "acked") {
@@ -3334,6 +3370,7 @@ export class ReconnectingGateway {
 			this.#joinedThreadHistory.delete(messageId);
 			return { verdict };
 		}
+		this.#releaseUnrecoverableThreadRoot(messageId, failure);
 		return {
 			verdict,
 			failure: failure ?? "write-path-unknown",

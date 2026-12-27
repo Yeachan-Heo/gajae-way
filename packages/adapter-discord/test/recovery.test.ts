@@ -2413,6 +2413,93 @@ test("a recoverable root send failure keeps the barrier until recovery accepts t
 	}
 });
 
+test("a deleted root message releases its barrier so live and recovered thread replies proceed", async () => {
+	const cursorPath = join(home, "message-create-thread-barrier-deleted-root", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const liveReplyId = snowflakeFromTimestamp(now - 30_000);
+	const recoveredReplyId = snowflakeFromTimestamp(now - 20_000);
+	const trigger = Object.assign(joinRaceTrigger(triggerId), { createdTimestamp: now - 60_001 });
+	const liveReply = Object.assign(
+		message(liveReplyId, {
+			content: `ping <@${bot.id}> live`,
+			author: { id: "human-1" },
+			channel: { id: triggerId, type: 11, parentId: "channel-1" } as never,
+			mentions: { has: (user: unknown) => user === bot },
+		}),
+		{ createdTimestamp: now - 30_000 },
+	);
+	const recoveredReply = Object.assign(
+		message(recoveredReplyId, {
+			content: `ping <@${bot.id}> recovered`,
+			author: { id: "human-1" },
+			channel: { id: triggerId, type: 11, parentId: "channel-1" } as never,
+			mentions: { has: (user: unknown) => user === bot },
+		}),
+		{ createdTimestamp: now - 20_000 },
+	);
+	// The user deleted the starter message before recovery: the parent history
+	// no longer contains the root, while the thread and its replies still exist.
+	const thread = Object.assign(fakeChannel([recoveredReply]), { id: triggerId, parentId: "channel-1" });
+	const parent = Object.assign(fakeChannel([]), {
+		threads: {
+			fetchActive: async () => ({ threads: [thread] }),
+			fetchArchived: async () => ({ threads: [], hasMore: false }),
+		},
+	});
+	let rootAttempted!: () => void;
+	const rootSendAttempted = new Promise<void>((resolve) => {
+		rootAttempted = resolve;
+	});
+	const delivered: string[] = [];
+	const client = {
+		request: async (verb: string, params?: unknown) => {
+			if (verb !== "chat.send") return {};
+			const id = (params as ChatSendParamsLite).messageId as string;
+			if (id === triggerId) {
+				rootAttempted();
+				throw new Error("gateway down");
+			}
+			delivered.push(id);
+			return { engaged: true, turnId: "turn-1" };
+		},
+	};
+	const gateway = gatewayWithDiscord(
+		{
+			channels: {
+				fetch: async (id: string) => {
+					if (id === "channel-1") return parent;
+					return id === triggerId ? thread : undefined;
+				},
+			},
+		},
+		client,
+		cursorPath,
+	);
+	const handler = createDiscordMessageCreateHandler(gateway, {
+		getBotUser: () => bot,
+		channels: { "channel-1": {} },
+		voice: undefined,
+		prepareImages: async () => ({ images: [] }),
+	});
+	const originalError = console.error;
+	console.error = () => {};
+	try {
+		handler(trigger);
+		await rootSendAttempted;
+		await settle(20);
+		gateway.adoptClient(client as never);
+		handler(liveReply);
+		await settle(30);
+		expect(delivered).toEqual([]);
+		await gateway.recoverMissedMessages();
+		for (let attempt = 0; attempt < 200 && delivered.length < 2; attempt++) await Bun.sleep(5);
+		expect(delivered.sort()).toEqual([liveReplyId, recoveredReplyId].sort());
+	} finally {
+		console.error = originalError;
+	}
+});
+
 for (const withImages of [false, true]) {
 	test(`oversized Korean joined-thread history keeps the newest fitting entries${withImages ? " with prepared images" : ""}`, async () => {
 		const cursorPath = join(home, `joined-thread-oversized-${withImages ? "images" : "text"}`, "recovery-cursor.json");
