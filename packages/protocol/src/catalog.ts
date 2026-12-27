@@ -1166,10 +1166,13 @@ export interface PromptStatusBody {
 
 export interface WorkStatusParams {
 	readonly name: string;
+	readonly githubAuth?: boolean;
+	readonly operatorToken?: string;
 }
 
 /** Read-only durable snapshot plus a matching-binding live operation query. */
 export interface WorkStatusResult {
+	readonly githubAuth?: "authenticated" | "unauthenticated" | "unavailable";
 	readonly disposition?: WorkDisposition;
 	readonly jobId: string;
 	readonly state: string;

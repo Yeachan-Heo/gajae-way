@@ -2599,7 +2599,7 @@ async function handleRequest(
 					: request.verb === "work.run"
 						? await runtime.work.run(request.params, connection, undefined, connection.sessionPrincipal)
 						: request.verb === "work.status"
-							? await runtime.work.status(request.params)
+							? await runtime.work.status(request.params, connection.sessionPrincipal)
 							: await runtime.work.steer(request.params);
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
@@ -5708,7 +5708,16 @@ async function createInboundTurnLifecycle(
 				// [REPLY:<channel>] is a post; as a message id it would land here while
 				// the persona believes it spoke in that channel.
 				const conversation = replyTargetConversation(replyTarget, origin, runtime.config);
-				if (conversation) {
+				if (
+					origin.platform === "discord" &&
+					origin.kind === "thread" &&
+					(replyTarget === origin.parentId ||
+						(conversation?.ok && conversation.target.conversationId === origin.parentId))
+				) {
+					// Models sometimes mistake the parent channel for the thread root.
+					// A reply to it belongs to the triggering message in this thread.
+					replyTarget = undefined;
+				} else if (conversation) {
 					if (conversation.ok) post = { origin: conversation.target, key: conversation.key };
 					else refused(replyTarget, conversation.reason);
 					replyTarget = undefined;
@@ -6547,8 +6556,11 @@ async function createInboundTurnLifecycle(
  * turn into a quoted reply nobody asked for.
  */
 function inboundReplyThreadRoot(row: InboundMessageRow, origin: OriginRef): string | undefined {
-	if (row.source === "lane_report" || origin.platform !== "slack") return undefined;
+	if (row.source === "lane_report") return undefined;
 	const messageId = editedOriginalId(row.message_id) ?? row.message_id;
+	if (origin.platform === "discord" && origin.kind === "thread")
+		return isDiscordSnowflake(messageId) ? messageId : undefined;
+	if (origin.platform !== "slack") return undefined;
 	if (origin.kind === "channel") return isSlackMessageId(messageId) ? messageId : undefined;
 	if (origin.kind !== "dm" || !row.engagement_json) return undefined;
 	const replyTo = (JSON.parse(row.engagement_json) as { replyTo?: { messageId?: unknown } }).replyTo?.messageId;
@@ -7190,7 +7202,7 @@ export function currentConversationNotice(origin: OriginRef, adapterMediaDirecto
 		// thread (live, slack DM, 2026-09-17).
 		...(isChatPlatform(origin.platform)
 			? [
-					"Threaded replies: start a reply part with [REPLY:<message id>] to answer that specific message; the token is routing metadata and never appears in the delivered text. Message ids are in each incoming message header (msg:<id>). When the message you are answering is itself inside a thread, target the thread's parent message id so your answer lands in that thread instead of the conversation root. To say something in another channel, use a post block (below), not a reply token.",
+					"Threaded replies: start a reply part with [REPLY:<message id>] to answer that specific message; the token is routing metadata and never appears in the delivered text. Message ids are in each incoming message header (msg:<id>). In a Discord thread, use the incoming message id, never the parent channel id. To say something in another channel, use a post block (below), not a reply token.",
 					`Posting to another room: wrap what that channel should read as [POST:<origin key>] the text to post [POSTDONE] (for example [POST:${origin.platform}/channel/<channel id>] ... [POSTDONE]); [SEND:<target>] ... [SENDDONE] means the same. Blocks may sit anywhere in a reply and one reply may carry several; text outside them is delivered here as usual, and the tokens never appear in the delivered text. The target may also be written as a configured handoff alias, ${origin.platform}:<channel id>, or <#channel id>. Only ${origin.platform} channels configured in the gateway are allowed - never a DM or a thread, never another platform - and a refused target is posted here with the token removed. A post is sent once, when your answer is final, and a reply-threading token inside it is ignored. In Discord and Slack text, a channel link is <#channel id>.`,
 				]
 			: []),
@@ -7226,6 +7238,7 @@ export function currentConversationNotice(origin: OriginRef, adapterMediaDirecto
 		// A conversation turn is the owner's line to the persona; it must not be
 		// spent waiting. Waits are backgrounded or handed to a lane that reports to its parent.
 		"## Staying responsive while you work",
+		"When asked whether a work lane has GitHub authentication, use `gajaeway work status <lane-name> --github-auth` for the lane you own. Read its githubAuth field: authenticated, unauthenticated, or unavailable. Never inspect or request tokens. If the check is denied or unavailable, say so; do not infer lane authentication from the host login.",
 		...(isChatPlatform(origin.platform)
 			? [
 					'When delegating an explicit human request that requires a final answer, use `gajaeway work start <name> --request <msg:id from this conversation> ...`. Do not use --request for routine background work. The gateway retains that answer obligation independently of worker completion and inbox steers. Inspect `gajaeway work answers list --json`. Recover the existing result or a concise blocker; never paste raw worker output. Send the final response with `gajaeway work answers resolve --text "<concise answer or blocker>" <request-id>...`: it atomically links the delivery and can explicitly answer multiple requests in this conversation. Then do not repeat the same answer in your terminal reply. For an answer already sent, use `resolve --delivery <verified delivery-id> <request-id>...` instead. Delivery confirmation, not a steering acknowledgement or unrelated reply, closes the obligation. Ambiguous delivery must be reconciled, not resent.',

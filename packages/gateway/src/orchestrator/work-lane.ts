@@ -58,6 +58,7 @@ import {
 } from "@gajae-gateway/subsession";
 import type { GjcModelSelection, WorkCommonsConfig } from "../config";
 import { buildDeliveryPayload } from "../delivery/delivery";
+import { probeLaneGitHubAuth } from "../guard/gh-guard";
 import { withMainThreadOperation } from "../main-thread-activity";
 import { verifyOperatorToken } from "../operator-auth";
 import {
@@ -3267,8 +3268,39 @@ export class WorkLaneManager {
 			});
 		});
 	}
-	async status(params: unknown): Promise<WorkStatusResult> {
+	async status(params: unknown, principal?: SessionPrincipal): Promise<WorkStatusResult> {
 		const name = parseName(params);
+		const input = params as Record<string, unknown>;
+		if (input.githubAuth !== undefined && typeof input.githubAuth !== "boolean") invalid("githubAuth");
+		if (input.githubAuth === true) {
+			// A lane's login state is only visible to its bound owner or the local operator.
+			const authorize = () => {
+				if (principal) {
+					this.#requireCurrentSessionPrincipal(principal);
+					const runtime = this.#latestRuntime(name);
+					const owner = runtime && runtimeAuthorizationOwner(runtime);
+					const caller = principal.originKey;
+					if (!owner || (owner.kind === "persona" ? owner.originKey !== caller : workSessionKey(owner.name) !== caller))
+						throw new ProtocolError("unauthorized", "GitHub auth status requires the lane owner");
+				} else if (!verifyOperatorToken(input.operatorToken)) {
+					throw new ProtocolError("unauthorized", "GitHub auth status requires the lane owner or operator");
+				}
+			};
+			authorize();
+			this.#job(name, true);
+			const githubAuth = await probeLaneGitHubAuth(this.#options.gajaewayHome, name);
+			authorize();
+			const job = this.#job(name, true)!;
+			return {
+				jobId: job.jobId,
+				state: job.state,
+				sessionId: this.#db.bindings.getSessionRecord(workSessionKey(name))?.sessionId ?? "",
+				lastActivityAt: null,
+				attempt: null,
+				op: null,
+				githubAuth,
+			};
+		}
 		const admission = this.#job(name) ? undefined : this.#admissions.get(name);
 		if (admission)
 			return {

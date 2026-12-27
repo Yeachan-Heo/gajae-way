@@ -133,6 +133,33 @@ function bindPrincipal(
 	};
 }
 
+test("GitHub lane auth status is scoped to the current owner", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	const owner = bindPrincipal(f, originKey(origin));
+	const other = bindPrincipal(f, "discord/dm/other/peer=other");
+	const result = await f.manager.start(
+		{ name: "auth-lane", text: "work", cwd: f.directory, callerSessionId: owner.sessionId },
+		owner.principal,
+	);
+	expect(result.started).toBe(true);
+	const hash = createHash("sha256").update("auth-lane").digest("hex");
+	const bin = join(f.gajaewayHome, "lane-gh", hash, "bin");
+	await mkdir(bin, { recursive: true });
+	await writeFile(join(bin, "gh"), "#!/bin/sh\necho octocat\n", { mode: 0o700 });
+	await expect(f.manager.status({ name: "auth-lane", githubAuth: true })).rejects.toMatchObject({
+		code: "unauthorized",
+	});
+	await expect(f.manager.status({ name: "auth-lane", githubAuth: true }, other.principal)).rejects.toMatchObject({
+		code: "unauthorized",
+	});
+	expect(await f.manager.status({ name: "auth-lane", githubAuth: true }, owner.principal)).toMatchObject({
+		githubAuth: "authenticated",
+	});
+	await expect(
+		f.manager.status({ name: "auth-lane", githubAuth: true }, { ...owner.principal, epoch: -1 }),
+	).rejects.toMatchObject({ code: "unauthorized" });
+});
+
 test("#937 retains missing-owner hold across restart and admits once only to restored owner", async () => {
 	const f = await fixture({ pollMs: 1, ownerTarget: () => origin });
 	await started(f);
