@@ -263,14 +263,22 @@ export function mapLocalReplyParts(
 ): { readonly text: string; readonly changed: boolean } {
 	const parsed = parseRoutingReply(text);
 	if (!parsed) {
+		// Assign local-part indexes with the same trimmed non-empty filtering the
+		// delivery path uses, so an empty part around [BREAK] never consumes a
+		// positional reply target. Keep the original boundaries around each part.
+		const segments = text.split(/(\n\s*\[BREAK\]\s*\n?)/);
 		let index = 0;
 		let changed = false;
-		const parts = text.split(/\n\s*\[BREAK\]\s*\n?/).map((part) => {
-			const next = transform(part, index++);
-			if (next !== part) changed = true;
+		const parts = segments.map((part, position) => {
+			if (position % 2 === 1) return part;
+			const trimmed = part.trim();
+			if (!trimmed) return part;
+			const next = transform(trimmed, index++);
+			if (next === trimmed) return part;
+			changed = true;
 			return next;
 		});
-		return { text: changed ? parts.join("\n[BREAK]\n") : text, changed };
+		return { text: changed ? parts.join("") : text, changed };
 	}
 	const output: string[] = [];
 	let index = 0;

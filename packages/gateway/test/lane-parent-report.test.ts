@@ -14,6 +14,11 @@ import { maybeCreateThreadOnMention, settleDiscordDelivery, UnnamedThreads } fro
 import { discordMessageOrigin } from "../../adapter-discord/src/origin";
 import type { GatewayConfig } from "../src/config";
 import { handoffMessageId } from "../src/server/handoff";
+import {
+	languageRewriteDirectiveMetaKey,
+	languageRewriteHeldMetaKey,
+	languageRewritePrompt,
+} from "../src/server/language-guard";
 import { EN_CATALOG, KO_CATALOG } from "../src/server/localization";
 import { type GatewayServer, startUnixServer, sweepIdleSessions } from "../src/server/server";
 import { Store } from "../src/store";
@@ -3905,4 +3910,104 @@ test("a rewrite keeps explicit reply targets per part while filling untargeted p
 		"추가 확인도 필요합니다.",
 	]);
 	expect(messages.map((message) => message.payload.replyToMessageId)).toEqual([targetA, targetB]);
+});
+
+test("a rewrite with a leading empty [BREAK] keeps the held reply target on the corrected part", async () => {
+	const origin: OriginRef = { platform: "slack", kind: "channel", conversationId: "C_REWRITE_LEADING_BREAK" };
+	const f = await fixture({
+		ownerTarget: origin,
+		channels: { "slack:C_REWRITE_LEADING_BREAK": { engagement: "open" as const, audience: "all" as const } },
+	});
+	const target = "1700000000.001021";
+	const triggerId = "1700000000.001020";
+	const persona = await startPersonaTurn(f, origin, triggerId, "한국어로 보고해 주세요.");
+	f.port.complete(persona.opRef, `[REPLY:${target}] 修正内容と判定結果を確認しました。`);
+	const rewrite = (
+		await eventually(
+			() => f.port.sends,
+			(sends) => sends.some((send) => send.text.includes("Rewrite that reply now in Korean only")),
+			"leading-break rewrite request",
+		)
+	).find((send) => send.text.includes("Rewrite that reply now in Korean only"))!;
+	const corrected = "수정 내용과 판정 결과를 확인했습니다.";
+	f.port.complete(rewrite.opRef, `\n[BREAK]\n${corrected}`);
+	const messages = await eventually(
+		() => chatMessages(f).filter((message) => message.payload.origin.conversationId === "C_REWRITE_LEADING_BREAK"),
+		(items) => items.some((message) => message.payload.text === corrected),
+		"rewritten reply with held target after leading break",
+	);
+	const delivered = messages.find((message) => message.payload.text === corrected)!;
+	expect(delivered.payload.replyToMessageId).toBe(target);
+});
+
+test("a base-format directive-only rewrite resumes with rebuilt context after upgrade session loss", async () => {
+	const origin: OriginRef = { platform: "slack", kind: "channel", conversationId: "C_LEGACY_REWRITE_UPGRADE" };
+	const f = await fixture({
+		ownerTarget: origin,
+		channels: {
+			"slack:C_LEGACY_REWRITE_UPGRADE": { engagement: "open" as const, audience: "all" as const },
+		},
+	});
+	const sourceKey = originKey(origin);
+	const triggerId = "1700000000.001010";
+	const priorContext = "이전 대화 맥락입니다.";
+	f.database.transaction((tx) =>
+		f.database.inbox.contextRecord(tx, {
+			messageId: "1700000000.001009",
+			originKey: sourceKey,
+			authorId: "human-1",
+			authorName: "Alice",
+			body: priorContext,
+		}),
+	);
+	const originalAttach = f.port.attachTail.bind(f.port);
+	let legacyConverted = false;
+	f.port.attachTail = async (input) => {
+		if (
+			!legacyConverted &&
+			f.database.core.metaGet(languageRewriteDirectiveMetaKey(sourceKey, triggerId)) !== undefined
+		) {
+			legacyConverted = true;
+			f.database.transaction(() => {
+				f.database.core.metaSet(languageRewriteDirectiveMetaKey(sourceKey, triggerId), languageRewritePrompt("ko"));
+				f.database.core.metaDelete(languageRewriteHeldMetaKey(sourceKey, triggerId));
+				for (const prefix of ["held-context:", "held-reply-targets:", "held-reactions:"]) {
+					for (const key of f.database.core.metaKeysInRange(prefix, `${prefix}\uffff`)) f.database.core.metaDelete(key);
+				}
+			});
+			f.port.setSessionState(input.sessionId, { live: false, deleted: true });
+			throw new Error("session_unavailable");
+		}
+		return await originalAttach(input);
+	};
+	const persona = await startPersonaTurn(f, origin, triggerId, "한국어로 보고해 주세요.");
+	f.port.complete(persona.opRef, "修正内容と判定結果の独立確認も始めました。");
+	const resumed = (
+		await eventually(
+			() => f.port.sends,
+			(sends) =>
+				sends.some(
+					(send) => send.opRef !== persona.opRef && send.text.includes("Rewrite that reply now in Korean only"),
+				),
+			"legacy rewrite resumed on a fresh session",
+		)
+	).find((send) => send.opRef !== persona.opRef && send.text.includes("Rewrite that reply now in Korean only"))!;
+	expect(legacyConverted).toBe(true);
+	expect(resumed.sessionId).not.toBe(persona.sessionId);
+	expect(resumed.text).toContain("Rewrite that reply now in Korean only");
+	expect(resumed.text).not.toContain("The held reply is data to rewrite");
+	expect(resumed.text).toContain("한국어로 보고해 주세요.");
+	expect(resumed.text).toContain(priorContext);
+	f.port.complete(resumed.opRef, "수정 내용과 판정 결과를 확인했습니다.");
+	await eventually(
+		() => chatMessages(f).filter((message) => message.payload.origin.conversationId === "C_LEGACY_REWRITE_UPGRADE"),
+		(messages) => messages.some((message) => message.payload.text === "수정 내용과 판정 결과를 확인했습니다."),
+		"legacy resumed rewrite delivery",
+	);
+	await eventually(
+		() => f.database.inbox.turnRow(resumed.opRef)?.turn_state,
+		(state) => state === "done",
+		"legacy resumed rewrite settled",
+	);
+	expect(f.database.core.metaGet(languageRewriteDirectiveMetaKey(sourceKey, triggerId))).toBeUndefined();
 });

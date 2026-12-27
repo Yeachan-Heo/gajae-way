@@ -35,6 +35,7 @@ import {
 	languageRewriteHeldMetaKey,
 	languageRewritePrompt,
 	MAX_LANGUAGE_REWRITE_ATTEMPTS,
+	parseHeldLanguageReply,
 	transferHeldRewriteState,
 } from "../server/language-guard";
 import {
@@ -7984,20 +7985,25 @@ class OriginActor {
 
 	/** Durable held reply from the first attempt, if the guard already held it for a rewrite. */
 	#heldLanguageReply(triggerMessageId: string): string | undefined {
-		const raw = this.#manager.database.core.metaGet(languageRewriteHeldMetaKey(this.originKey, triggerMessageId));
-		if (raw === undefined) return undefined;
-		try {
-			const parsed = JSON.parse(raw) as { text?: unknown };
-			return typeof parsed?.text === "string" ? parsed.text : undefined;
-		} catch {
-			return undefined;
-		}
+		return parseHeldLanguageReply(
+			this.#manager.database.core.metaGet(languageRewriteHeldMetaKey(this.originKey, triggerMessageId)),
+		);
 	}
 
 	/** Delivers the held answer plus a short localized note rather than dropping it. */
 	#languageGuardFallbackText(heldText: string): string {
 		const note = this.#manager.renderConversationNotice("reply.language_rewrite_failed", undefined, this.originKey);
 		return appendLocalReplyNote(heldText, note);
+	}
+
+	/** Safe fallback when no original held answer exists: withhold the violating output behind a notice. */
+	#languageGuardWithheldFallback(text: string): {
+		readonly requeued: false;
+		readonly text: string;
+		readonly languageFallback: false;
+	} {
+		const notice = this.#manager.renderConversationNotice("reply.withheld.language", undefined, this.originKey);
+		return { requeued: false, text: replaceLocalReplyText(text, notice), languageFallback: false };
 	}
 
 	/** A rewrite turn that failed or completed without recoverable text still delivers the original held answer with its note. */
@@ -8122,12 +8128,18 @@ class OriginActor {
 			}
 			// The rewrite requeue failed: keep the held answer with a note instead of
 			// dropping it behind a notice.
-			const held = this.#heldLanguageReply(bound.turn.triggerMessageId) ?? text;
-			return { requeued: false, text: this.#languageGuardFallbackText(held), languageFallback: true };
+			const held = this.#heldLanguageReply(bound.turn.triggerMessageId);
+			if (held !== undefined)
+				return { requeued: false, text: this.#languageGuardFallbackText(held), languageFallback: true };
+			// A legacy directive-only rewrite has no held answer to restore; never
+			// present its violating output as the original answer.
+			return this.#languageGuardWithheldFallback(text);
 		}
 		if (fallback) {
-			const held = this.#heldLanguageReply(bound.turn.triggerMessageId) ?? text;
-			return { requeued: false, text: this.#languageGuardFallbackText(held), languageFallback: true };
+			const held = this.#heldLanguageReply(bound.turn.triggerMessageId);
+			if (held !== undefined)
+				return { requeued: false, text: this.#languageGuardFallbackText(held), languageFallback: true };
+			return this.#languageGuardWithheldFallback(text);
 		}
 		const notice = this.#manager.renderConversationNotice("reply.withheld.language", undefined, this.originKey);
 		return {

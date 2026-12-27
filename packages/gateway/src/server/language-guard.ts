@@ -399,6 +399,17 @@ export function languageRewriteHeldMetaKey(originKey: string, triggerMessageId: 
 	return `language-guard:held:${originKey}:${triggerMessageId}`;
 }
 
+/** Returns the held reply text from a durable rewrite-held record, if valid. */
+export function parseHeldLanguageReply(raw: string | undefined): string | undefined {
+	if (raw === undefined) return undefined;
+	try {
+		const parsed = JSON.parse(raw) as { text?: unknown };
+		return typeof parsed?.text === "string" ? parsed.text : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 export interface HeldTurnMetaKeys {
 	readonly context: string;
 	readonly posts: string;

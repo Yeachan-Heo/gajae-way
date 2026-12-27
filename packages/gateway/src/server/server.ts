@@ -215,8 +215,10 @@ import {
 	type HeldReplyTarget,
 	heldTurnMetaKeys,
 	languageRewriteDirectiveMetaKey,
+	languageRewriteHeldMetaKey,
 	mergeHeldReplyTargets,
 	normalizeHeldReplyTargets,
+	parseHeldLanguageReply,
 	parseStoredHeldReplyTargets,
 	routedLanguageInstruction,
 } from "./language-guard";
@@ -4757,7 +4759,14 @@ async function createInboundTurnLifecycle(
 	const heldTurnKeys = heldTurnMetaKeys(input.turn.opRef);
 	const heldContextMetaKey = heldTurnKeys.context;
 	const languageRewriteDirective = options.database.core.metaGet(languageRewriteDirectiveMetaKey(key, row.message_id));
-	const isLanguageRewrite = languageRewriteDirective !== undefined;
+	const languageRewriteHeld = options.database.core.metaGet(languageRewriteHeldMetaKey(key, row.message_id));
+	// A base-version rewrite persisted only the directive. Without a durable held
+	// reply it is not a rewrite-only turn: resume it as a normal turn with the
+	// directive prepended so a fresh session rebuilds its context from the inbox.
+	const isLanguageRewrite =
+		languageRewriteDirective !== undefined && parseHeldLanguageReply(languageRewriteHeld) !== undefined;
+	const legacyLanguageRewriteDirective =
+		languageRewriteDirective !== undefined && !isLanguageRewrite ? languageRewriteDirective : undefined;
 	const conversationLanguage = runtime.personaSessions.conversationLocale(key);
 	const internalLanguageLine = conversationLanguageInstruction(conversationLanguage);
 	const origin = validateOriginRef(JSON.parse(row.origin_ref_json) as typeof LOOPBACK_ORIGIN);
@@ -4977,6 +4986,9 @@ async function createInboundTurnLifecycle(
 			(targetKey) => runtime.personaSessions.conversationLocale(targetKey),
 			ownerDm,
 		)}`;
+	}
+	if (legacyLanguageRewriteDirective !== undefined) {
+		turnText = `${redactPromptContext(legacyLanguageRewriteDirective)}\n\n${turnText}`;
 	}
 
 	// The bootstrap reads MEMORY.md as-is, and startup fires memory initialization

@@ -50,6 +50,7 @@ import {
 	languageGuardRetryMetaKey,
 	languageRewriteDirectiveMetaKey,
 	languageRewriteHeldMetaKey,
+	languageRewritePrompt,
 } from "../src/server/language-guard";
 import { KO_CATALOG } from "../src/server/localization";
 import { BrokerAuthorityError, Store } from "../src/store";
@@ -9991,4 +9992,38 @@ test("language guard fallback follows the latest human message language instead 
 	expect(port.sends).toHaveLength(2);
 	expect(delivered[0]).toContain(held);
 	expect(delivered[0]).toContain(KO_CATALOG["reply.language_rewrite_failed"]);
+});
+
+test("language guard withholds a violating rewrite when no held answer exists", async () => {
+	const port = new ScriptedSessionPort();
+	const delivered: string[] = [];
+	await harness(port, {
+		terminal: (text) => {
+			delivered.push(text);
+			return true;
+		},
+	});
+	enqueue("ko-legacy-human", "안녕하세요. 한국어로 답해 주세요.");
+	await manager!.notifyInbound(KEY);
+	await eventually(() => port.sends.length === 1, "initial human turn did not start");
+	port.complete(port.sends[0]!.opRef, "알겠습니다. 진행하겠습니다.");
+	await manager!.tick(KEY);
+	await eventually(() => delivered.length === 1, "human turn did not settle");
+
+	enqueue("ko-legacy-rewrite", "한국어로 작업해 주세요.");
+	await manager!.notifyInbound(KEY);
+	await eventually(() => port.sends.length === 2, "legacy rewrite turn did not start");
+	const legacy = port.sends[1]!;
+	// A base-version pending rewrite left only the directive and retry count, no held reply.
+	database!.transaction(() => {
+		database!.core.metaSet(languageGuardRetryMetaKey(KEY, "ko-legacy-rewrite"), "1");
+		database!.core.metaSet(languageRewriteDirectiveMetaKey(KEY, "ko-legacy-rewrite"), languageRewritePrompt("ko"));
+	});
+	const violating = "確認はまだ終わっていません。";
+	port.complete(legacy.opRef, violating);
+	await manager!.tick(KEY);
+	await eventually(() => delivered.length === 2, "safe fallback was not delivered");
+	expect(delivered[1]).toBe(KO_CATALOG["reply.withheld.language"]);
+	expect(delivered[1]).not.toContain(violating);
+	expect(delivered[1]).not.toContain(KO_CATALOG["reply.language_rewrite_failed"]);
 });
