@@ -1,10 +1,11 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { OriginRef } from "@gajae-gateway/protocol";
 import type { GatewayConfig } from "../src/config";
 import { DeliveryService } from "../src/delivery/delivery";
+import { MemoryClosureQueue } from "../src/memory/closure";
 import { sealTerminalPlan } from "../src/orchestrator/persona-session";
 import {
 	deterministicPostMemoryIntentId,
@@ -674,6 +675,89 @@ test("preparePost commits the outbox row, context, and daily-capture intent atom
 		await rm(dir, { recursive: true, force: true });
 	}
 });
+
+test("a pre-fix post delivery with only an outbox row recovers its daily capture from the persisted delivery text, not a regenerated retry body", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "gajaeway-summon-mirror-recover-capture-"));
+	try {
+		const store = await Store.open(join(dir, "gateway.db"));
+		try {
+			const delivery = new DeliveryService(store);
+			const origin: OriginRef = { platform: "discord", kind: "channel", conversationId: PARENT };
+			const deliveryId = "gw-sm-recover-capture";
+			const intentId = deterministicPostMemoryIntentId(deliveryId);
+			const postedText = "실제로 게시된 첫 번째 답변";
+			store.transaction((tx) => {
+				store.outbox.create(tx, {
+					deliveryId,
+					turnId: "pre-fix-turn",
+					originKey: PARENT_KEY,
+					payloadJson: JSON.stringify({
+						turnId: "pre-fix-turn",
+						origin,
+						role: "assistant",
+						text: postedText,
+						final: false,
+						deliveryId,
+					}),
+				});
+				store.inbox.contextRecord(tx, {
+					messageId: `post/${deliveryId}`,
+					originKey: PARENT_KEY,
+					authorName: "you (posted here)",
+					body: postedText,
+				});
+			});
+			expect(store.memory.get(intentId)).toBeUndefined();
+
+			const retryText = "재시도에서 다시 생성된 다른 답변";
+			const recovered = delivery.preparePost("retry-turn", origin, retryText, deliveryId, "you (posted here)", {
+				id: intentId,
+				originRefJson: JSON.stringify(origin),
+				userText: "posted here",
+				replyText: retryText,
+			});
+			expect(recovered).toMatchObject({ created: false, memoryIntentId: intentId });
+
+			const deliveryRows = store.outbox.rows().filter((row) => row.delivery_id === deliveryId);
+			expect(deliveryRows).toHaveLength(1);
+			expect(JSON.parse(deliveryRows[0]!.payload_json).text).toBe(postedText);
+			expect(store.inbox.contextRowByMessage(PARENT_KEY, `post/${deliveryId}`)?.body).toBe(postedText);
+			const intent = store.memory.get(intentId);
+			expect(intent).toBeDefined();
+			expect(JSON.parse(intent!.payload_json)).toMatchObject({
+				kind: "daily_capture",
+				originRefJson: JSON.stringify(origin),
+				replyText: postedText,
+			});
+
+			delivery.preparePost("retry-turn-2", origin, "세 번째 답변", deliveryId, "you (posted here)", {
+				id: intentId,
+				originRefJson: JSON.stringify(origin),
+				userText: "posted here",
+				replyText: "세 번째 답변",
+			});
+			expect(store.memory.rows().filter((row) => row.id === intentId)).toHaveLength(1);
+
+			const queue = new MemoryClosureQueue(store, dir);
+			await queue.initialize();
+			queue.enqueueExistingId(intentId);
+			await queue.drain();
+			expect(queue.failures).toBe(0);
+			const memoryFiles = (await readdir(join(dir, "memory"), { recursive: true })).filter((name) =>
+				name.endsWith(".md"),
+			);
+			const contents = await Promise.all(memoryFiles.map((name) => readFile(join(dir, "memory", name), "utf8")));
+			const dailyEntries = contents.filter((content) => content.includes(`- intent-id: ${intentId}`));
+			expect(dailyEntries).toHaveLength(1);
+			expect(dailyEntries[0]).toContain(`- reply: ${postedText}`);
+			expect(dailyEntries[0]).not.toContain(retryText);
+		} finally {
+			store.close();
+		}
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+}, 20_000);
 
 test("a pending thread-root summon mirror delivers exactly once after a gateway restart, from a reopened database", async () => {
 	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
