@@ -26,7 +26,7 @@ import {
 	type GjcServiceTier,
 	type SessionHostConfig,
 } from "../config";
-import { extractRoutingSegments, replaceLocalReplyText } from "../server/handoff";
+import { appendLocalReplyNote, extractRoutingSegments, replaceLocalReplyText } from "../server/handoff";
 import {
 	checkKanaGuard,
 	conversationLanguageInstruction,
@@ -7996,9 +7996,8 @@ class OriginActor {
 
 	/** Delivers the held answer plus a short localized note rather than dropping it. */
 	#languageGuardFallbackText(heldText: string): string {
-		const localText = extractRoutingSegments(heldText).local;
 		const note = this.#manager.renderConversationNotice("reply.language_rewrite_failed", undefined, this.originKey);
-		return replaceLocalReplyText(heldText, `${localText}\n\n${note}`);
+		return appendLocalReplyNote(heldText, note);
 	}
 
 	/** A rewrite turn that ended in failure still delivers the original held answer with its note. */

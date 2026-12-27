@@ -240,15 +240,34 @@ export function extractRoutingSegments(text: string): {
 	};
 }
 
-/** Replaces only the local prose, keeping every routed post and handoff payload intact. */
-export function replaceLocalReplyText(text: string, replacement: string): string {
-	const parsed = parseRoutingReply(text);
-	if (!parsed) return replacement;
+function withLocalReplacement(parsed: ParsedRoutingReply, replacement: string): string {
 	const posts = parsed.parts.flatMap((part) => ("post" in part ? [part.post] : []));
 	const handoffs = parsed.handoffs.map(({ target, note }) =>
 		note ? `[HANDOFF:${target}] ${note} [HANDOFFDONE]` : `[HANDOFF:${target}] [HANDOFFDONE]`,
 	);
 	return [replacement, ...posts, ...handoffs].join("\n\n");
+}
+
+/** Replaces only the local prose, keeping every routed post and handoff payload intact. */
+export function replaceLocalReplyText(text: string, replacement: string): string {
+	const parsed = parseRoutingReply(text);
+	if (!parsed) return replacement;
+	return withLocalReplacement(parsed, replacement);
+}
+
+/**
+ * Appends a note to the last local reply part while keeping every original
+ * local part boundary, so each part retains its own `[REPLY:...]` threading.
+ * Routed post and handoff payloads are preserved after the local parts.
+ */
+export function appendLocalReplyNote(text: string, note: string): string {
+	const parsed = parseRoutingReply(text);
+	if (!parsed) return `${text}\n\n${note}`;
+	const locals = parsed.parts
+		.flatMap((part) => ("local" in part ? [tidy(part.local)] : []))
+		.filter((part) => part.length > 0);
+	const replacement = locals.length > 0 ? `${locals.join("\n[BREAK]\n")}\n\n${note}` : note;
+	return withLocalReplacement(parsed, replacement);
 }
 
 export interface WakeLine {
