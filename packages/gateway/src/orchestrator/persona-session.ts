@@ -48,6 +48,7 @@ import {
 	type InboundTurn,
 	type InboxReconciliationReceipt,
 	inboxReconciliationKey,
+	SUMMON_MIRROR_CLAIM_KEY,
 	type TerminalUnlinkedReason,
 	terminalDeliveryIds,
 } from "../store/groups/inbox";
@@ -1114,12 +1115,16 @@ function sealedTerminalPlan(store: Store, row: InboundMessageRow, ids: readonly 
 		return false;
 	try {
 		const claims: unknown = JSON.parse(row.terminal_delivery_id);
+		if (!claims || typeof claims !== "object" || Array.isArray(claims)) return false;
+		const entries = Object.entries(claims);
+		const numeric = entries.filter(([key]) => /^\d+$/.test(key));
+		const auxiliary = entries.filter(([key]) => !/^\d+$/.test(key));
 		if (
-			!claims ||
-			typeof claims !== "object" ||
-			Array.isArray(claims) ||
-			Object.keys(claims).length !== ids.length ||
+			numeric.length !== ids.length ||
 			new Set(ids).size !== ids.length ||
+			auxiliary.some(
+				([key, value]) => key !== SUMMON_MIRROR_CLAIM_KEY || typeof value !== "string" || value.length === 0,
+			) ||
 			!ids.every((_, index) => Object.hasOwn(claims, index))
 		)
 			return false;
