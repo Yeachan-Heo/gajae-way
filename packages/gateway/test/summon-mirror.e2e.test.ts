@@ -6,8 +6,7 @@ import type { OriginRef } from "@gajae-gateway/protocol";
 import type { GatewayConfig } from "../src/config";
 import { sealTerminalPlan } from "../src/orchestrator/persona-session";
 import { deterministicSummonMirrorDeliveryId, deterministicTerminalDeliveryId } from "../src/orchestrator/tail-runner";
-import { languageGuardRetryMetaKey } from "../src/server/language-guard";
-import { EN_CATALOG, isLegacyTerminalFallbackNotice } from "../src/server/localization";
+import { isLegacyTerminalFallbackNotice } from "../src/server/localization";
 import {
 	type GatewayServer,
 	type GatewayServerOptions,
@@ -373,11 +372,11 @@ test("an unrecoverable-result fallback notice is delivered to the thread but not
 	expect(parentSends(client)).toHaveLength(0);
 });
 
-test("an automatic mirror is withheld when the parent destination locale rejects the thread answer", async () => {
+test("an automatic mirror is not withheld when the parent destination locale differs from the thread answer", async () => {
 	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
 	const client = await startGateway(port, mirrorConfig);
 	// English trigger -> thread locale en; the parent has no human message, so
-	// the configured default locale ko governs the parent destination.
+	// the configured default locale ko differs. No language guard applies (#1061).
 	sendThreadMessage(client, "summon-en", THREAD_ID, "What is the status?", SUMMON_AUTHOR);
 	await eventually(() => port.sends.length >= 1, "summon turn was not sent");
 	const send = port.sends.at(-1)!;
@@ -385,11 +384,12 @@ test("an automatic mirror is withheld when the parent destination locale rejects
 	await eventually(() => database!.inbox.nonterminalTurns(THREAD_KEY).length === 0, "summon turn never settled");
 	const threadTexts = rows(THREAD_KEY).map((row) => JSON.parse(row.payload_json).text as string);
 	expect(threadTexts).toContain("The status is ready.");
-	expect(rows(PARENT_KEY)).toHaveLength(0);
-	expect(parentSends(client)).toHaveLength(0);
+	expect(rows(PARENT_KEY)).toHaveLength(1);
+	expect(JSON.parse(rows(PARENT_KEY)[0]!.payload_json).text).toBe("The status is ready.");
+	await eventually(() => parentSends(client).length === 1, "mirror was not sent to the parent root");
 });
 
-test("a blocked explicit post to the same parent still suppresses the mirror, and the source notice is not mirrored", async () => {
+test("an explicit post to the same parent suppresses the mirror regardless of language", async () => {
 	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
 	const client = await startGateway(port, mirrorConfig);
 	seedHumanContext("parent-human-1", PARENT_KEY, "Hello there.");
@@ -400,12 +400,12 @@ test("a blocked explicit post to the same parent still suppresses the mirror, an
 	await eventually(() => database!.inbox.nonterminalTurns(THREAD_KEY).length === 0, "summon turn never settled");
 	const threadTexts = rows(THREAD_KEY).map((row) => JSON.parse(row.payload_json).text as string);
 	expect(threadTexts).toContain("The local answer is ready.");
-	expect(threadTexts).toContain(EN_CATALOG["post.withheld.language"]);
-	expect(rows(PARENT_KEY)).toHaveLength(0);
-	expect(parentSends(client)).toHaveLength(0);
+	expect(rows(PARENT_KEY)).toHaveLength(1);
+	expect(JSON.parse(rows(PARENT_KEY)[0]!.payload_json).text).toBe("이것은 한국어 게시물입니다.");
+	expect(parentSends(client)).toHaveLength(1);
 });
 
-test("a source-side post-withheld notice is excluded from the mirrored body", async () => {
+test("a post to another destination is delivered there without contaminating the mirrored body", async () => {
 	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
 	const client = await startGateway(port, mirrorConfig, { ...channels, [OTHER]: { engagement: "open" } });
 	seedHumanContext("parent-human-1", PARENT_KEY, "Hello there.");
@@ -415,26 +415,60 @@ test("a source-side post-withheld notice is excluded from the mirrored body", as
 	port.complete(send.opRef, `The local answer is ready.\n[BREAK]\n[POST:${OTHER_KEY}] これは日本語の投稿です。`);
 	await eventually(() => database!.inbox.nonterminalTurns(THREAD_KEY).length === 0, "summon turn never settled");
 	const threadTexts = rows(THREAD_KEY).map((row) => JSON.parse(row.payload_json).text as string);
-	expect(threadTexts).toContain(EN_CATALOG["post.withheld.language"]);
+	expect(threadTexts).toContain("The local answer is ready.");
+	expect(rows(OTHER_KEY).map((row) => JSON.parse(row.payload_json).text)).toEqual(["これは日本語の投稿です。"]);
 	expect(rows(PARENT_KEY)).toHaveLength(1);
 	expect(JSON.parse(rows(PARENT_KEY)[0]!.payload_json).text).toBe("The local answer is ready.");
 });
 
-test("a source-side language-withheld reply notice is never mirrored", async () => {
+test("upgrade recovery does not mirror a persisted legacy language-withheld notice", async () => {
 	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const bind = port.bind.bind(port);
+	const resume = port.resume.bind(port);
 	const client = await startGateway(port, mirrorConfig);
-	seedHumanContext("parent-human-1", PARENT_KEY, "Hello there.");
-	sendThreadMessage(client, "summon-en", THREAD_ID, "Give me the status.", SUMMON_AUTHOR);
-	await eventually(() => port.sends.length >= 1, "summon turn was not sent");
-	const send = port.sends.at(-1)!;
-	database!.core.metaSet(languageGuardRetryMetaKey(THREAD_KEY, THREAD_ID), "1");
-	port.complete(send.opRef, "한국어로만 쓴 답변입니다.");
-	await eventually(() => database!.inbox.nonterminalTurns(THREAD_KEY).length === 0, "summon turn never settled");
-	const threadTexts = rows(THREAD_KEY).map((row) => JSON.parse(row.payload_json).text as string);
-	expect(threadTexts).toContain(EN_CATALOG["reply.withheld.language"]);
+	const send = await startSummonTurn(port, client);
+	const dbPath = join(directory, "gateway.db");
+	await server!.stop();
+	server = undefined;
+	database = undefined;
+	const localId = deterministicTerminalDeliveryId(THREAD_KEY, THREAD_ID, 0);
+	const legacyNotice =
+		"[Language guard] A reply was withheld because it was not written in the conversation language. Please ask again if you still need it.";
+	const seeded = await Store.open(dbPath);
+	try {
+		seeded.transaction((tx) => {
+			seeded.inbox.claimTerminal(tx, send.opRef, 0, localId);
+			seeded.outbox.create(tx, {
+				deliveryId: localId,
+				turnId: send.opRef,
+				originKey: THREAD_KEY,
+				payloadJson: JSON.stringify({ text: legacyNotice }),
+			});
+			seeded.outbox.confirm(tx, localId);
+			sealTerminalPlan(seeded, send.opRef);
+			seeded.core
+				.groupDb("inbox")
+				.prepare("UPDATE inbound_messages SET received_at = ? WHERE turn_op_ref = ? AND turn_role = 'trigger'")
+				.run(tx, new Date(Date.now() - 20 * 60_000).toISOString(), send.opRef);
+		});
+	} finally {
+		seeded.close();
+	}
+	port.forgetOperation(send.opRef);
+	port.bind = bind;
+	port.resume = resume;
+	const restartedClient = await startGateway(port, mirrorConfig, undefined, {
+		reconcileIntervalMs: 20,
+		deliverySweepIntervalMs: 20,
+	});
+	await eventually(
+		() => database!.inbox.turnRow(send.opRef)?.state === "done",
+		"stale reconciliation did not complete the legacy plan",
+		2_000,
+	);
 	expect(rows(PARENT_KEY)).toHaveLength(0);
-	expect(parentSends(client)).toHaveLength(0);
-});
+	expect(parentSends(restartedClient)).toHaveLength(0);
+}, 20_000);
 
 // --- Requirement 2: an explicit [POST:]/[SEND:] to the same parent is never mirrored again ---
 

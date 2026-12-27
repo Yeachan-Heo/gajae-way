@@ -57,18 +57,41 @@ function outcomeOf(message: ChatMessagePayload): TrackedTurn["outcome"] {
 	return isSilenceToken(message.text) ? "silent" : "replied";
 }
 
+/** Hard cap on tracked turns so 100k sessions without an SSE client never leak memory. */
+const MAX_TRACKED_TURNS = 5_000;
+
 export class TurnTracker {
 	readonly #turns = new Map<string, TrackedTurn>();
 	readonly #now: () => number;
+	#lastAutoPruneAt = 0;
 
 	constructor(now: () => number = Date.now) {
 		this.#now = now;
+	}
+
+	#maybeBound(at: number): void {
+		if (this.#turns.size > 256 && at - this.#lastAutoPruneAt >= 30_000) {
+			this.#lastAutoPruneAt = at;
+			this.prune();
+		}
+		if (this.#turns.size > MAX_TRACKED_TURNS) {
+			for (const [id, turn] of this.#turns) {
+				if (this.#turns.size <= MAX_TRACKED_TURNS) break;
+				if (turn.finishedAt !== undefined) this.#turns.delete(id);
+			}
+			while (this.#turns.size > MAX_TRACKED_TURNS) {
+				const oldest = this.#turns.keys().next().value;
+				if (oldest === undefined) break;
+				this.#turns.delete(oldest);
+			}
+		}
 	}
 
 	/** Ingest a progress heartbeat. Returns true when the panel needs repainting. */
 	progress(payload: ChatProgressPayload): boolean {
 		const at = this.#now();
 		const existing = this.#turns.get(payload.turnId);
+		this.#turns.delete(payload.turnId);
 		this.#turns.set(payload.turnId, {
 			turnId: payload.turnId,
 			origin: payload.origin,
@@ -84,6 +107,7 @@ export class TurnTracker {
 					: {}),
 			observed: true,
 		});
+		this.#maybeBound(at);
 		return true;
 	}
 
@@ -92,6 +116,7 @@ export class TurnTracker {
 		if (!message.final) return false;
 		const at = this.#now();
 		const existing = this.#turns.get(message.turnId);
+		this.#turns.delete(message.turnId);
 		this.#turns.set(message.turnId, {
 			turnId: message.turnId,
 			origin: message.origin,
@@ -106,6 +131,7 @@ export class TurnTracker {
 			outcome: outcomeOf(message),
 			...(message.deliveryId === undefined ? {} : { deliveryId: message.deliveryId }),
 		});
+		this.#maybeBound(at);
 		return true;
 	}
 

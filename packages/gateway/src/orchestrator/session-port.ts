@@ -118,12 +118,17 @@ export interface SessionLiveness {
 	readonly live: boolean | undefined;
 	readonly disowned: boolean;
 	readonly activity?: SessionActivity;
-	/** The broker still holds the saved session but marks it deleted. */
+	/** The broker still holds the saved session but marks it deleted. Only forwarded for an exclusive row. */
 	readonly deleted?: boolean;
 	/** The broker's canonical `locator.cwd`. */
 	readonly workspace?: string;
 	/** The (last) host process identity; a closed session keeps its dead host's. */
 	readonly hostIncarnation?: string;
+	/**
+	 * A dead inspect row that is not exclusive to this session proves nothing:
+	 * retirement ignores it and cold-create readiness keeps polling it.
+	 */
+	readonly unprovenDead?: true;
 }
 
 /** Durable broker proof that one exact session host incarnation ended. */
@@ -326,13 +331,6 @@ function isUnsupportedOperationFailure(error: unknown): boolean {
 }
 
 /**
- * `#readLiveness` adds `unprovenDead` for a dead row that is not exclusive to
- * this session. Retirement ignores such a row, and cold-create readiness keeps
- * polling it, because it is no proof the created session is dead.
- */
-type InspectedLiveness = SessionLiveness & { readonly unprovenDead?: true };
-
-/**
  * The parts of a reply the delivery path would post: split on `[BREAK]`,
  * `[REPLY:id]` markers stripped, and every part that is or carries a silence
  * token dropped whole.
@@ -375,8 +373,12 @@ export interface SessionPort {
 	 * caller matches its session and host incarnation to the turn it wants to settle.
 	 */
 	exitReceipt?(input: SessionExitReceiptFilter): Promise<SessionExitReceipt | undefined>;
-	/** Acknowledges one exact receipt so later queries exclude it; idempotent. */
-	acknowledgeExitReceipt?(input: { sessionId: string; repo: string; receiptId: string }): Promise<void>;
+	/**
+	 * Acknowledges one exact receipt so later queries exclude it; idempotent.
+	 * Resolves true only when the broker confirmed the acknowledgement, false when
+	 * the runtime or broker does not support exit-receipt acknowledgements.
+	 */
+	acknowledgeExitReceipt?(input: { sessionId: string; repo: string; receiptId: string }): Promise<boolean>;
 	/**
 	 * Read-only: true only when a successful (exit 0) broker inspect envelope names this session,
 	 * is not flagged `ambiguous` (competing unresolved authority roots), carries a
@@ -1664,9 +1666,9 @@ export class BrokerSessionPort implements SessionPort {
 		return parseSessionExitReceipt(parsed?.receipt, input.sessionId);
 	}
 
-	async acknowledgeExitReceipt(input: { sessionId: string; repo: string; receiptId: string }): Promise<void> {
+	async acknowledgeExitReceipt(input: { sessionId: string; repo: string; receiptId: string }): Promise<boolean> {
 		this.#assertOwned(input);
-		if (!this.#exitReceiptsSupported()) return;
+		if (!this.#exitReceiptsSupported()) return false;
 		const command = [
 			"sdk",
 			"session",
@@ -1683,17 +1685,18 @@ export class BrokerSessionPort implements SessionPort {
 		} catch (error) {
 			if (isUnsupportedOperationFailure(error)) {
 				this.#markExitReceiptsUnsupported();
-				return;
+				return false;
 			}
 			throw error;
 		}
 		if (isUnsupportedOperationResult(result)) {
 			this.#markExitReceiptsUnsupported();
-			return;
+			return false;
 		}
 		const parsed = parseEnvelope<{ acknowledged?: unknown }>(result, "session.acknowledge_exit_receipt");
 		if (parsed?.acknowledged !== true)
 			throw new SessionContractError("session exit receipt acknowledgement was not confirmed");
+		return true;
 	}
 
 	#exitReceiptsSupported(): boolean {
@@ -1706,7 +1709,7 @@ export class BrokerSessionPort implements SessionPort {
 	}
 
 	/** Raw probe for recovery paths that must preserve broker-unavailable errors. */
-	async #readLiveness(input: { sessionId: string; repo: string; queueTimeoutMs?: number }): Promise<InspectedLiveness> {
+	async #readLiveness(input: { sessionId: string; repo: string; queueTimeoutMs?: number }): Promise<SessionLiveness> {
 		this.#assertOwned(input);
 		const result = await this.#cli(["sdk", "session", "inspect", input.sessionId], {
 			timeoutMs: 10_000,
@@ -1739,6 +1742,8 @@ export class BrokerSessionPort implements SessionPort {
 			throw new GjcCliUnavailableError("session inspect did not provide a successful envelope");
 		const session = envelope.result?.session;
 		// A dead row is proof only when it is exclusive to this session, as in #inspectHost.
+		// The deleted marker is the same proof and carries the same fence: an ambiguous
+		// or mismatched row says nothing about this session's other hosts.
 		const exclusive = session?.sessionId === input.sessionId && session.ambiguous !== true;
 		const unprovenDead = session?.live === false && !exclusive;
 		const live = unprovenDead ? undefined : session?.live;
@@ -1750,7 +1755,7 @@ export class BrokerSessionPort implements SessionPort {
 			live: typeof live === "boolean" ? live : undefined,
 			disowned: false,
 			...(unprovenDead ? { unprovenDead: true as const } : {}),
-			...(session?.deleted === true ? { deleted: true } : {}),
+			...(session?.deleted === true && exclusive ? { deleted: true } : {}),
 			...(typeof workspace === "string" ? { workspace } : {}),
 			...(typeof host === "string" && /^[A-Za-z0-9:._-]{1,128}$/.test(host) ? { hostIncarnation: host } : {}),
 			...(typeof state === "string" && typeof at === "number" && Number.isFinite(at) && at > 0

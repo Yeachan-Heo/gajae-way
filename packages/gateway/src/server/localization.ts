@@ -4,7 +4,7 @@
  * appropriate locale, falling back to the configured default.
  */
 
-import { stripNonProse, stripNonProseForLocale } from "./language-guard";
+import { stripNonProse, stripNonProseForLocale } from "./conversation-language";
 
 /** Supported locale codes. */
 export type SupportedLocale = "en" | "ko";
@@ -95,11 +95,6 @@ export const EN_CATALOG: MessageCatalog = {
 		"Moved to {targetLabel}: this work belongs to that conversation, and the follow-up continues there.",
 	"handoff.failure":
 		"Handoff to {target} failed: {reason}. Nothing was sent there; the work stays in this conversation.",
-	"handoff.reason.language_mismatch": "the handoff note did not match the destination conversation language",
-	"reply.withheld.language":
-		"[Language guard] A reply was withheld because it was not written in the conversation language. Please ask again if you still need it.",
-	"post.withheld.language":
-		"[Language guard] A post to another conversation was withheld because it was not written in the destination conversation's language. Please ask again if you still need it.",
 };
 
 /** Korean message catalog. */
@@ -130,11 +125,6 @@ export const KO_CATALOG: MessageCatalog = {
 	"handoff.pointer": "{targetLabel}로 이동됨: 이 작업은 해당 대화에 속하고 후속 작업은 그곳에서 계속됩니다.",
 	"handoff.failure":
 		"{target}로의 핸드오프 실패: {reason}. 아무것도 그곳으로 전송되지 않았고 작업은 이 대화에서 유지됩니다.",
-	"handoff.reason.language_mismatch": "핸드오프 메모가 대상 대화의 언어와 일치하지 않습니다",
-	"reply.withheld.language":
-		"[언어 가드] 응답이 대화 언어(한국어)로 작성되지 않아 전송을 보류했습니다. 필요하면 다시 요청해 주세요.",
-	"post.withheld.language":
-		"[언어 가드] 다른 대화로 보내려던 게시물이 대상 대화의 언어(한국어)로 작성되지 않아 전송을 보류했습니다. 필요하면 다시 요청해 주세요.",
 };
 
 /**
@@ -158,18 +148,22 @@ export function isLegacyTerminalFallbackNotice(text: string | undefined | null):
 	return typeof text === "string" && TERMINAL_FALLBACK_NOTICE_TEXTS.has(text);
 }
 
-/** Gateway-authored language-withholding notices, never mirrored as persona content. */
-export const LANGUAGE_WITHHELD_NOTICE_MESSAGE_IDS = ["reply.withheld.language", "post.withheld.language"] as const;
+/**
+ * Gateway-authored language-withholding notices persisted by versions before
+ * the outbound language guard was removed (#1061). Detection exists only so
+ * upgrade recovery never mirrors an old notice as a summon answer; current
+ * versions never render these notices.
+ */
+const LEGACY_LANGUAGE_WITHHELD_NOTICE_TEXTS: ReadonlySet<string> = new Set([
+	"[Language guard] A reply was withheld because it was not written in the conversation language. Please ask again if you still need it.",
+	"[Language guard] A post to another conversation was withheld because it was not written in the destination conversation's language. Please ask again if you still need it.",
+	"[언어 가드] 응답이 대화 언어(한국어)로 작성되지 않아 전송을 보류했습니다. 필요하면 다시 요청해 주세요.",
+	"[언어 가드] 다른 대화로 보내려던 게시물이 대상 대화의 언어(한국어)로 작성되지 않아 전송을 보류했습니다. 필요하면 다시 요청해 주세요.",
+]);
 
-const LANGUAGE_WITHHELD_NOTICE_TEXTS: ReadonlySet<string> = new Set(
-	[EN_CATALOG, KO_CATALOG]
-		.flatMap((catalog) => LANGUAGE_WITHHELD_NOTICE_MESSAGE_IDS.map((messageId) => catalog[messageId]))
-		.filter((text): text is string => typeof text === "string"),
-);
-
-/** True when the rendered text is any supported locale's language-withholding notice. */
+/** True when the text is a legacy language-withholding notice from an older gateway version. */
 export function isLanguageWithheldNotice(text: string | undefined | null): boolean {
-	return typeof text === "string" && LANGUAGE_WITHHELD_NOTICE_TEXTS.has(text);
+	return typeof text === "string" && LEGACY_LANGUAGE_WITHHELD_NOTICE_TEXTS.has(text);
 }
 
 /** Get a catalog for the given locale, with English as fallback. */

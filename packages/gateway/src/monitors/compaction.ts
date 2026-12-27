@@ -148,6 +148,8 @@ const CONTEXT_FAILURE_MARKERS = [
 const PROTOCOL_FAILURE_MARKERS = [
 	"authoring response is not an array",
 	"authoring response entry missing",
+	"authoring response factkey is invalid",
+	"authoring response revision is invalid",
 	"authoring response contains unknown event",
 	"authoring response duplicates event",
 	"authoring response omits event",
@@ -318,7 +320,12 @@ export type SessionRollReason =
 	// (`phase=submission`): a session wedged on a prior run fails every later
 	// prompt identically, so it earns the same one-shot roll as an unavailable
 	// host. See `isWedgedSubmissionError` in propagate.ts.
-	| "session_submission_wedged";
+	| "session_submission_wedged"
+	// A turn failed with a trusted runtime-owned terminal diagnostic that
+	// condemns the bound session for monitor authoring
+	// (`managed_append_identity_mismatch`). Rolling replaces the session instead
+	// of retrying forever (issue #1026). Cancellation and provider codes never roll.
+	| "session_terminal_rebindable";
 
 const ROLL_REASON_BY_STATUS: Partial<Record<NativeCompactionStatus, SessionRollReason>> = {
 	unavailable: "context_failures_native_compaction_unavailable",

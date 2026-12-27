@@ -353,12 +353,14 @@ export class ScriptedSessionPort implements SessionPort {
 		return matches[matches.length - 1];
 	}
 
-	async acknowledgeExitReceipt(input: { sessionId: string; repo: string; receiptId: string }): Promise<void> {
+	async acknowledgeExitReceipt(input: { sessionId: string; repo: string; receiptId: string }): Promise<boolean> {
 		const receipt = this.#exitReceipts.find(
 			(candidate) => candidate.sessionId === input.sessionId && candidate.receiptId === input.receiptId,
 		);
-		if (receipt && !this.acknowledgedExitReceipts.includes(receipt.receiptId))
+		if (!receipt) return false;
+		if (!this.acknowledgedExitReceipts.includes(receipt.receiptId))
 			this.acknowledgedExitReceipts.push(receipt.receiptId);
+		return true;
 	}
 
 	/** The host process identity `session inspect` reports; a revived host gets a new one. */

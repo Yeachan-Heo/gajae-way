@@ -23,14 +23,14 @@ export const MIN_GJC_VERSION = "0.18.9";
  * still runs, but `ops cycle` gates on `gjc_unverified_version` until the
  * contract test passes on it and this constant is raised.
  */
-export const VERIFIED_GJC_THROUGH = "0.23";
+export const VERIFIED_GJC_THROUGH = "0.24";
 
 /**
  * First GJC release that may carry the durable session exit receipt global
  * operations (`exit_receipt` and `acknowledge_exit_receipt`, gajae-code#8620).
- * No release through 0.23.4 includes them, including the
- * pinned 0.23.3; newer runtimes are still probed once per broker generation
- * because GJC advertises no global-operation capability list.
+ * No release through 0.23.4 includes them. Newer runtimes, including the pinned
+ * 0.24.1, are still probed once per broker generation because GJC advertises no
+ * global-operation capability list.
  */
 export const SESSION_EXIT_RECEIPT_MIN_GJC_VERSION = "0.23.5";
 

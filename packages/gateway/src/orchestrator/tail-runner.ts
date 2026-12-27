@@ -325,7 +325,10 @@ export class TailRunner {
 	readonly #sleep: (ms: number) => Promise<void>;
 	readonly #log: (line: string, level?: LogLevel) => void;
 	readonly #handles = new Set<ManagedTailHandle>();
-	readonly #waiters: Array<() => void> = [];
+	readonly #heartbeatHandles = new Set<ManagedTailHandle>();
+	#sharedHeartbeatTimer: ReturnType<typeof setInterval> | undefined;
+	readonly #waiters: Array<(() => void) | undefined> = [];
+	#waiterHead = 0;
 	#reservedSlots = 0;
 	#lastSaturationAlertAt: number | undefined;
 
@@ -461,11 +464,16 @@ export class TailRunner {
 				this.#logSaturation();
 				throw new TailCapacityError();
 			}
-			const evictable = [...this.#handles]
-				.filter((handle) => !handle.running)
-				.sort(
-					(left, right) => (left.idleSince ?? Number.POSITIVE_INFINITY) - (right.idleSince ?? Number.POSITIVE_INFINITY),
-				)[0];
+			let evictable: ManagedTailHandle | undefined;
+			let oldestIdle = Number.POSITIVE_INFINITY;
+			for (const handle of this.#handles) {
+				if (handle.running) continue;
+				const idleSince = handle.idleSince ?? Number.POSITIVE_INFINITY;
+				if (evictable === undefined || idleSince < oldestIdle) {
+					evictable = handle;
+					oldestIdle = idleSince;
+				}
+			}
 			if (evictable) {
 				await evictable.close();
 				signal?.throwIfAborted();
@@ -475,14 +483,19 @@ export class TailRunner {
 			if (priority !== "current") throw new TailCapacityError();
 			signal?.throwIfAborted();
 			await new Promise<void>((resolve, reject) => {
+				let settled = false;
 				const wake = () => {
+					if (settled) return;
+					settled = true;
 					signal?.removeEventListener("abort", onAbort);
 					resolve();
 				};
 				const onAbort = () => {
-					const index = this.#waiters.indexOf(wake);
-					if (index !== -1) this.#waiters.splice(index, 1);
+					if (settled) return;
+					settled = true;
 					signal?.removeEventListener("abort", onAbort);
+					const queued = this.#waiters.indexOf(wake, this.#waiterHead);
+					if (queued !== -1) this.#waiters[queued] = undefined;
 					reject(signal?.reason);
 				};
 				this.#waiters.push(wake);
@@ -495,13 +508,51 @@ export class TailRunner {
 		this.#reservedSlots++;
 	}
 
+	#wakeNextWaiter(): void {
+		while (this.#waiterHead < this.#waiters.length) {
+			const wake = this.#waiters[this.#waiterHead];
+			this.#waiters[this.#waiterHead++] = undefined;
+			if (this.#waiterHead > 64 && this.#waiterHead * 2 >= this.#waiters.length) {
+				this.#waiters.splice(0, this.#waiterHead);
+				this.#waiterHead = 0;
+			}
+			if (wake) {
+				wake();
+				return;
+			}
+		}
+		if (this.#waiterHead > 0) {
+			this.#waiters.length = 0;
+			this.#waiterHead = 0;
+		}
+	}
+
 	notifyEvictable(): void {
-		this.#waiters.shift()?.();
+		this.#wakeNextWaiter();
+	}
+
+	registerHeartbeat(handle: ManagedTailHandle): void {
+		this.#heartbeatHandles.add(handle);
+		if (this.#sharedHeartbeatTimer) return;
+		this.#sharedHeartbeatTimer = setInterval(() => {
+			const now = this.#now();
+			for (const candidate of this.#heartbeatHandles) candidate.tickHeartbeat(now);
+		}, 3000);
+		this.#sharedHeartbeatTimer.unref?.();
+	}
+
+	unregisterHeartbeat(handle: ManagedTailHandle): void {
+		this.#heartbeatHandles.delete(handle);
+		if (this.#heartbeatHandles.size === 0 && this.#sharedHeartbeatTimer) {
+			clearInterval(this.#sharedHeartbeatTimer);
+			this.#sharedHeartbeatTimer = undefined;
+		}
 	}
 
 	release(handle: ManagedTailHandle): void {
 		this.#handles.delete(handle);
-		this.#waiters.shift()?.();
+		this.unregisterHeartbeat(handle);
+		this.#wakeNextWaiter();
 	}
 
 	#logSaturation(): void {
@@ -558,8 +609,6 @@ class ManagedTailHandle implements TailHandle {
 	#providerLeases = new Map<string, string>();
 	/** Map of leaseId -> expiresAt for tracking lease expiry */
 	#leaseExpiryTimes = new Map<string, number>();
-	/** Timer for provider heartbeats to keep leases alive */
-	#heartbeatTimer: ReturnType<typeof setInterval> | undefined;
 
 	constructor(runner: TailRunner, input: TailAttachInput) {
 		this.#runner = runner;
@@ -601,8 +650,16 @@ class ManagedTailHandle implements TailHandle {
 
 	beginTurn(opRef: string, correlation: TurnCorrelation = {}): void {
 		if (this.#opRef !== opRef) {
-			if (this.#correlation.commandId) this.#previousCommandIds.add(this.#correlation.commandId);
-			if (this.#correlation.turnId) this.#previousTurnIds.add(this.#correlation.turnId);
+			if (this.#correlation.commandId) {
+				this.#previousCommandIds.add(this.#correlation.commandId);
+				if (this.#previousCommandIds.size > 256)
+					this.#previousCommandIds.delete(this.#previousCommandIds.values().next().value!);
+			}
+			if (this.#correlation.turnId) {
+				this.#previousTurnIds.add(this.#correlation.turnId);
+				if (this.#previousTurnIds.size > 256)
+					this.#previousTurnIds.delete(this.#previousTurnIds.values().next().value!);
+			}
 		}
 		this.#opRef = opRef;
 		this.#correlation = { ...correlation };
@@ -1148,46 +1205,40 @@ class ManagedTailHandle implements TailHandle {
 	}
 
 	#startHeartbeat(): void {
-		if (this.#heartbeatTimer) return;
-		// Send heartbeat every 3 seconds (before the 5s SDK heartbeat interval)
-		const HEARTBEAT_INTERVAL_MS = 3000;
-		this.#heartbeatTimer = setInterval(() => {
-			if (this.#closed || !this.#stream) {
-				if (this.#heartbeatTimer) {
-					clearInterval(this.#heartbeatTimer);
-					this.#heartbeatTimer = undefined;
-				}
-				return;
-			}
-			const now = this.#runner.now();
-			// Send heartbeat for each active lease that is not expired
-			for (const [leaseId, expiresAt] of this.#leaseExpiryTimes.entries()) {
-				if (expiresAt <= now) {
-					// Lease is expired, remove it
-					this.#leaseExpiryTimes.delete(leaseId);
-					for (const [cap, lid] of this.#providerLeases.entries()) {
-						if (lid === leaseId) {
-							this.#providerLeases.delete(cap);
-						}
-					}
-					continue;
-				}
-				// Send heartbeat if lease will expire in less than 2 seconds
-				if (expiresAt - now < 2000) {
-					try {
-						this.#stream?.write(
-							JSON.stringify({
-								type: "provider_heartbeat",
-								leaseId,
-							}),
-						);
-					} catch (_error) {
-						// Stream write failed; will be handled by stream error handlers
+		this.#runner.registerHeartbeat(this);
+	}
+
+	tickHeartbeat(now: number): void {
+		if (this.#closed || !this.#stream) {
+			this.#runner.unregisterHeartbeat(this);
+			return;
+		}
+		// Send heartbeat for each active lease that is not expired
+		for (const [leaseId, expiresAt] of this.#leaseExpiryTimes.entries()) {
+			if (expiresAt <= now) {
+				// Lease is expired, remove it
+				this.#leaseExpiryTimes.delete(leaseId);
+				for (const [cap, lid] of this.#providerLeases.entries()) {
+					if (lid === leaseId) {
+						this.#providerLeases.delete(cap);
 					}
 				}
+				continue;
 			}
-		}, HEARTBEAT_INTERVAL_MS);
-		this.#heartbeatTimer.unref?.();
+			// Send heartbeat if lease will expire in less than 2 seconds
+			if (expiresAt - now < 2000) {
+				try {
+					this.#stream?.write(
+						JSON.stringify({
+							type: "provider_heartbeat",
+							leaseId,
+						}),
+					);
+				} catch (_error) {
+					// Stream write failed; will be handled by stream error handlers
+				}
+			}
+		}
 	}
 
 	#handleLeaseState(frame: Record<string, unknown>): void {
@@ -1246,11 +1297,7 @@ class ManagedTailHandle implements TailHandle {
 		if (this.#closed) return;
 		this.#closed = true;
 		this.#input.onClosed?.();
-		// Clear heartbeat timer
-		if (this.#heartbeatTimer) {
-			clearInterval(this.#heartbeatTimer);
-			this.#heartbeatTimer = undefined;
-		}
+		this.#runner.unregisterHeartbeat(this);
 		// Release all active leases
 		await this.#releaseAllLeases();
 		this.#stream?.close();

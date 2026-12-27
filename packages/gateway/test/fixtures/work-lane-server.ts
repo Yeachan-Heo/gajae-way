@@ -182,8 +182,19 @@ class PersistentPort extends ScriptedSessionPort {
 				}
 			: { ...report, status };
 	}
-	async turnRunning() {
+	override async turnRunning() {
 		return true;
+	}
+	/**
+	 * The fixture host keeps its sessions on disk across a gateway restart and runs
+	 * no background jobs, so `runtime.jobs.list` answers rather than failing as an
+	 * unreadable host.
+	 */
+	override async runningJobs(input: { readonly sessionId: string; readonly repo: string }) {
+		this.record("runningJobs", input);
+		const jobs = this.hostJobs.get(input.sessionId);
+		if (jobs instanceof Error) throw jobs;
+		return jobs ?? [];
 	}
 	override async liveness(input: Parameters<ScriptedSessionPort["liveness"]>[0]) {
 		this.record("liveness", input);

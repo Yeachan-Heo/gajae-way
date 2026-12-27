@@ -732,6 +732,16 @@ describe("awaiting_checks cycle (#481)", () => {
 		expect(decision.reason).toMatch(/checks are still pending/);
 	});
 
+	test("a re-steer counted after its attempt started keeps the checks cycle", () => {
+		const parked = awaiting();
+		const running = appendAttempt(parked, attempt({ opRef: "gw-lanejob-02" }));
+		expect(running.state).toBe("running");
+		const counted = recordChecksRetry(running, NOW.toISOString());
+		expect(counted.state).toBe("running");
+		expect(counted.awaitingChecks?.retries).toBe(1);
+		expect(counted.awaitingChecks?.since).toBe(parked.awaitingChecks?.since);
+	});
+
 	test("an awaiting_checks record without its cycle, or with a corrupt one, fails closed", () => {
 		const { awaitingChecks: _, ...missing } = awaiting();
 		expect(() => parseLaneJobRecord(JSON.stringify(missing))).toThrow(/awaitingChecks/);

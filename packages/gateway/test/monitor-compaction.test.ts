@@ -1981,6 +1981,8 @@ test("authoring failures split across exactly three axes, and only context evide
 		"JSON Parse error: Unexpected identifier",
 		"authoring response omits event abc",
 		"authoring response duplicates event abc",
+		"authoring response factKey is invalid",
+		"authoring response revision is invalid",
 	])
 		expect(classifyAuthoringFailure(new Error(message))).toBe("protocol");
 	for (const message of [
@@ -4476,9 +4478,10 @@ test("a protocol-class failure names the violated rule and rolls only after its 
 		expect(state.lastProtocolReason).toBe("protocol_unparseable_json");
 		eventIds.push(await pipeline.submitAwaitable(monitor.monitorId, "bad.tick", { tick: 2 }));
 		// Every attempt is still reported as a contract failure, and context-class
-		// machinery is never engaged.
+		// machinery is never engaged. A clean events axis is not proof that no other
+		// axis was written, so the protocol failure is held as unverified.
 		for (const eventId of eventIds) {
-			expect(database.monitors.failure(eventId)?.code).toBe("authoring_response_invalid");
+			expect(database.monitors.failure(eventId)?.code).toBe("authoring_response_invalid_side_effects_unverified");
 		}
 		expect(compaction.calls).toHaveLength(0);
 		expect(turns.some((turn) => turn.prompt.includes("Context compaction"))).toBe(false);

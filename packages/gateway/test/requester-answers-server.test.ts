@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -22,7 +23,7 @@ afterEach(async () => {
 async function adapter(
 	socketPath: string,
 	platform: "slack" | "discord",
-	options: { readonly diagnosticNameOnly?: boolean } = {},
+	options: { readonly diagnosticNameOnly?: boolean; readonly deferHello?: boolean } = {},
 ) {
 	const frames: any[] = [];
 	let buffered = "";
@@ -60,18 +61,21 @@ async function adapter(
 			},
 		},
 	});
-	socket.write(
-		`${JSON.stringify({
-			v: "0.1",
-			type: "hello",
-			payload: {
-				supportedVersions: ["0.1"],
-				clientInfo: { name: `adapter-${platform}` },
-				...(options.diagnosticNameOnly ? {} : { adapter: { platform } }),
-			},
-		})}\n`,
-	);
-	await eventually(() => frames.some((frame) => frame.type === "negotiated"), Boolean, "adapter negotiation");
+	const negotiate = async () => {
+		socket.write(
+			`${JSON.stringify({
+				v: "0.1",
+				type: "hello",
+				payload: {
+					supportedVersions: ["0.1"],
+					clientInfo: { name: `adapter-${platform}` },
+					...(options.diagnosticNameOnly ? {} : { adapter: { platform } }),
+				},
+			})}\n`,
+		);
+		await eventually(() => frames.some((frame) => frame.type === "negotiated"), Boolean, "adapter negotiation");
+	};
+	if (!options.deferHello) await negotiate();
 	async function request(verb: string, params?: unknown): Promise<any> {
 		const id = `adapter-request-${++nextId}`;
 		const response = new Promise<any>((resolve) => {
@@ -87,10 +91,12 @@ async function adapter(
 		socket.write(`${JSON.stringify({ v: "0.1", type: "request", id, verb, params })}\n`);
 		return await response;
 	}
-	return { frames, request, close: () => socket.end(), closed };
+	return { frames, request, negotiate, close: () => socket.end(), closed };
 }
 
-async function answerServerFixture(options: { readonly deliverySweepIntervalMs?: number } = {}) {
+async function answerServerFixture(
+	options: { readonly deliverySweepIntervalMs?: number; readonly ownerTarget?: GatewayConfig["ownerTarget"] } = {},
+) {
 	home = await mkdtemp(join(tmpdir(), "requester-answer-server-"));
 	const workspace = join(home, "workspace");
 	await mkdir(workspace);
@@ -103,6 +109,7 @@ async function answerServerFixture(options: { readonly deliverySweepIntervalMs?:
 		dbPath: join(home, "gateway.db"),
 		logVerbosity: "info",
 		dmPolicy: "open",
+		...(options.ownerTarget === undefined ? {} : { ownerTarget: options.ownerTarget }),
 	};
 	const db = await Store.open(config.dbPath);
 	const port = attachTestBrokerOwnership(
@@ -447,6 +454,267 @@ test("requester answer delivery redacts an echoed session-principal bearer", asy
 		expect(output.payload.text).not.toContain(token);
 		expect(JSON.stringify(destination.frames)).not.toContain(token);
 		expect(db.outbox.get(id)?.state).toBe("inflight");
+	} finally {
+		destination.close();
+		client.close();
+	}
+}, 30_000);
+
+test("a confirmed normal reply supersedes a pending unattempted requester-answer delivery", async () => {
+	const f = await answerServerFixture();
+	const { config, db, workspace, key, requestId, callerSessionId, token } = f;
+	const client = await wire(config.socketPath, { sessionToken: token });
+	try {
+		const start = await client.request("work.start", {
+			name: "review",
+			text: "Review",
+			cwd: workspace,
+			requestId,
+			callerSessionId,
+		});
+		expect(start.error).toBeUndefined();
+		// No matching adapter is connected: the linked answer stays queued, which is the only
+		// state that proves no adapter could have posted it.
+		const answer = await client.request("work.answers", {
+			action: "resolve",
+			requestIds: [requestId],
+			callerSessionId,
+			text: "Answer that was never handed off",
+		});
+		expect(answer.error).toBeUndefined();
+		const queuedId = answer.result.answers[0].deliveryId;
+		expect(db.outbox.get(queuedId)?.state).toBe("pending");
+		const terminalId = "gw-t-confirmed";
+		const threadOrigin = {
+			platform: "slack" as const,
+			kind: "thread" as const,
+			conversationId: requestId,
+			parentId: "C123456",
+		};
+		db.transaction((tx) => {
+			db.outbox.enqueue(tx, {
+				deliveryId: terminalId,
+				turnId: terminalId,
+				originKey: originKey(threadOrigin),
+				coordinatorOriginKey: key,
+				payloadJson: JSON.stringify({
+					origin: threadOrigin,
+					text: "Answer that was never handed off",
+					turnId: terminalId,
+					deliveryId: terminalId,
+				}),
+			});
+			db.outbox.confirm(tx, terminalId);
+		});
+		const resolved = await client.request("work.answers", {
+			action: "resolve",
+			requestIds: [requestId],
+			deliveryId: terminalId,
+			callerSessionId,
+		});
+		expect(resolved.error).toBeUndefined();
+		expect(db.answers.get(requestId)).toMatchObject({ state: "delivered", deliveryId: terminalId });
+		expect(db.outbox.get(queuedId)?.state).toBe("expired");
+	} finally {
+		client.close();
+	}
+}, 30_000);
+
+test("a confirmed normal reply does not supersede a handed-off requester-answer delivery", async () => {
+	const f = await answerServerFixture();
+	const { config, db, workspace, key, requestId, callerSessionId, token } = f;
+	const client = await wire(config.socketPath, { sessionToken: token });
+	const destination = await adapter(config.socketPath, "slack");
+	try {
+		const start = await client.request("work.start", {
+			name: "review",
+			text: "Review",
+			cwd: workspace,
+			requestId,
+			callerSessionId,
+		});
+		expect(start.error).toBeUndefined();
+		const answer = await client.request("work.answers", {
+			action: "resolve",
+			requestIds: [requestId],
+			callerSessionId,
+			text: "Answer handed to the adapter",
+		});
+		expect(answer.error).toBeUndefined();
+		const inflightId = answer.result.answers[0].deliveryId;
+		await eventually(
+			() =>
+				destination.frames.some((frame) => frame.event === "chat.message" && frame.payload.deliveryId === inflightId),
+			Boolean,
+			"requester answer dispatch",
+		);
+		expect(db.outbox.get(inflightId)).toMatchObject({ state: "inflight", attempts: 0 });
+		const terminalId = "gw-t-confirmed";
+		const threadOrigin = {
+			platform: "slack" as const,
+			kind: "thread" as const,
+			conversationId: requestId,
+			parentId: "C123456",
+		};
+		db.transaction((tx) => {
+			db.outbox.enqueue(tx, {
+				deliveryId: terminalId,
+				turnId: terminalId,
+				originKey: originKey(threadOrigin),
+				coordinatorOriginKey: key,
+				payloadJson: JSON.stringify({
+					origin: threadOrigin,
+					text: "Answer handed to the adapter",
+					turnId: terminalId,
+					deliveryId: terminalId,
+				}),
+			});
+			db.outbox.confirm(tx, terminalId);
+		});
+		const resolved = await client.request("work.answers", {
+			action: "resolve",
+			requestIds: [requestId],
+			deliveryId: terminalId,
+			callerSessionId,
+		});
+		expect(resolved.error?.code).toBe("invalid_params");
+		expect(resolved.error?.message).toContain("already has a correlated delivery");
+		expect(db.outbox.get(inflightId)?.state).toBe("inflight");
+		expect(db.answers.get(requestId)).toMatchObject({ state: "open", deliveryId: inflightId });
+	} finally {
+		destination.close();
+		client.close();
+	}
+}, 30_000);
+
+test("requester answer dispatch prefers the newest matching adapter connection", async () => {
+	const f = await answerServerFixture();
+	const { config, workspace, requestId, callerSessionId, token } = f;
+	const client = await wire(config.socketPath, { sessionToken: token });
+	const stale = await adapter(config.socketPath, "slack");
+	const live = await adapter(config.socketPath, "slack");
+	try {
+		const start = await client.request("work.start", {
+			name: "review",
+			text: "Review",
+			cwd: workspace,
+			requestId,
+			callerSessionId,
+		});
+		expect(start.error).toBeUndefined();
+		const answer = await client.request("work.answers", {
+			action: "resolve",
+			requestIds: [requestId],
+			callerSessionId,
+			text: "Answer for the live adapter",
+		});
+		expect(answer.error).toBeUndefined();
+		const id = answer.result.answers[0].deliveryId;
+		await eventually(
+			() => live.frames.some((frame) => frame.event === "chat.message" && frame.payload.deliveryId === id),
+			Boolean,
+			"newest adapter requester answer dispatch",
+		);
+		expect(stale.frames.some((frame) => frame.event === "chat.message" && frame.payload.deliveryId === id)).toBe(false);
+	} finally {
+		stale.close();
+		live.close();
+		client.close();
+	}
+}, 30_000);
+
+test("requester answer dispatch prefers negotiation order over socket-open order", async () => {
+	const f = await answerServerFixture();
+	const { config, workspace, requestId, callerSessionId, token } = f;
+	const client = await wire(config.socketPath, { sessionToken: token });
+	// A opens first but negotiates last; B negotiates in between. The answer must
+	// follow hello order, not connection insertion order.
+	const openedFirst = await adapter(config.socketPath, "slack", { deferHello: true });
+	await Bun.sleep(10);
+	const negotiatedFirst = await adapter(config.socketPath, "slack");
+	await openedFirst.negotiate();
+	try {
+		const start = await client.request("work.start", {
+			name: "review",
+			text: "Review",
+			cwd: workspace,
+			requestId,
+			callerSessionId,
+		});
+		expect(start.error).toBeUndefined();
+		const answer = await client.request("work.answers", {
+			action: "resolve",
+			requestIds: [requestId],
+			callerSessionId,
+			text: "Answer for the last negotiated adapter",
+		});
+		expect(answer.error).toBeUndefined();
+		const id = answer.result.answers[0].deliveryId;
+		await eventually(
+			() => openedFirst.frames.some((frame) => frame.event === "chat.message" && frame.payload.deliveryId === id),
+			Boolean,
+			"latest negotiated adapter requester answer dispatch",
+		);
+		expect(
+			negotiatedFirst.frames.some((frame) => frame.event === "chat.message" && frame.payload.deliveryId === id),
+		).toBe(false);
+	} finally {
+		openedFirst.close();
+		negotiatedFirst.close();
+		client.close();
+	}
+}, 30_000);
+
+test("ACK-timeout expiry owner notice asks to verify receipt before redelivery", async () => {
+	const ownerTarget = {
+		origin: { platform: "discord" as const, kind: "dm" as const, conversationId: "owner", peerId: "owner" },
+	};
+	const f = await answerServerFixture({ deliverySweepIntervalMs: 20, ownerTarget });
+	const { config, db, workspace, requestId, callerSessionId, token } = f;
+	const client = await wire(config.socketPath, { sessionToken: token });
+	const destination = await adapter(config.socketPath, "slack");
+	try {
+		const start = await client.request("work.start", {
+			name: "review",
+			text: "Review",
+			cwd: workspace,
+			requestId,
+			callerSessionId,
+		});
+		expect(start.error).toBeUndefined();
+		const answer = await client.request("work.answers", {
+			action: "resolve",
+			requestIds: [requestId],
+			callerSessionId,
+			text: "Answer handed to the adapter",
+		});
+		expect(answer.error).toBeUndefined();
+		const id = answer.result.answers[0].deliveryId as string;
+		await eventually(
+			() => destination.frames.some((frame) => frame.event === "chat.message" && frame.payload.deliveryId === id),
+			Boolean,
+			"requester answer dispatch",
+		);
+		expect(db.outbox.get(id)).toMatchObject({ state: "inflight", attempts: 0 });
+		const raw = new Database(config.dbPath);
+		try {
+			raw
+				.query("UPDATE deliveries SET updated_at = ? WHERE delivery_id = ?")
+				.run(new Date(Date.now() - 120_000).toISOString(), id);
+		} finally {
+			raw.close();
+		}
+		const notice = await eventually(
+			() => db.outbox.rows().find((row) => row.delivery_id.startsWith("gw-x-")),
+			Boolean,
+			"ACK-timeout owner notice",
+		);
+		if (!notice) throw new Error("missing ACK-timeout owner notice");
+		const payload = JSON.parse(notice.payload_json) as { text: string };
+		expect(payload.text).toContain("ACK timeout");
+		expect(payload.text).toContain("may already be visible");
+		expect(payload.text.toLowerCase()).toContain("verify receipt before redelivery");
+		expect(payload.text).not.toContain("실패");
 	} finally {
 		destination.close();
 		client.close();

@@ -53,6 +53,7 @@ export interface DiscordReactionChannelLike {
 export class GuildEmojiResolver {
 	/** `guildId|name` -> `name:id`, or undefined for a cached miss. */
 	readonly #resolved = new Map<string, string | undefined>();
+	static readonly #MAX_ENTRIES = 10_000;
 
 	/**
 	 * Returns the `name:id` identifier when this guild owns a custom emoji with
@@ -64,6 +65,10 @@ export class GuildEmojiResolver {
 		const key = `${guild.id}|${name}`;
 		if (this.#resolved.has(key)) return this.#resolved.get(key) ?? unicode;
 		const identifier = findGuildEmoji(guild, name);
+		if (this.#resolved.size >= GuildEmojiResolver.#MAX_ENTRIES) {
+			const oldest = this.#resolved.keys().next().value;
+			if (oldest !== undefined) this.#resolved.delete(oldest);
+		}
 		this.#resolved.set(key, identifier);
 		return identifier ?? unicode;
 	}
@@ -136,13 +141,16 @@ export class ReactionRateLimiter {
 
 	async #space(channelId: string): Promise<void> {
 		const now = this.now();
-		// Drop channels whose spacing has already elapsed: without this the map keeps one
-		// entry per channel that ever received a reaction, for the adapter's lifetime.
-		for (const [channel, deadline] of this.#nextAt) if (deadline <= now) this.#nextAt.delete(channel);
+		// Drop expired channels from the head in amortized O(1) (entries are re-inserted on update).
+		for (const [channel, deadline] of this.#nextAt) {
+			if (deadline > now) break;
+			this.#nextAt.delete(channel);
+		}
 		const earliest = this.#nextAt.get(channelId) ?? 0;
 		const wait = earliest - now;
 		// Reserve this channel's slot before awaiting, so concurrent reactions on the
 		// same channel queue behind each other instead of all reading the same slot.
+		this.#nextAt.delete(channelId);
 		this.#nextAt.set(channelId, Math.max(now, earliest) + this.minSpacingMs);
 		if (wait > 0) await this.sleep(wait);
 	}

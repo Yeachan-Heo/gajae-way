@@ -7,7 +7,13 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 import { pathToFileURL } from "node:url";
-import { type ChatMessagePayload, type OriginRef, originKey, ProtocolError } from "@gajae-gateway/protocol";
+import {
+	type ChatMessagePayload,
+	monitorSessionOrigin,
+	type OriginRef,
+	originKey,
+	ProtocolError,
+} from "@gajae-gateway/protocol";
 import {
 	appendAttempt,
 	type CliRunner,
@@ -15,6 +21,7 @@ import {
 	createLaneJobRecord,
 	GjcCliError,
 	LANE_JOB_SCHEMA_VERSION,
+	type LaneJobRecord,
 	OpRefRejectedError,
 	parseLaneJobRecord,
 } from "@gajae-gateway/subsession";
@@ -49,6 +56,7 @@ import {
 } from "../src/orchestrator/session-port";
 import { inSweep } from "../src/orchestrator/sweep-limiter";
 import {
+	MAX_RELAY_REQUEST_FRAME_BYTES,
 	RelayClosedError,
 	RelayPayloadTooLargeError,
 	type TailHandle,
@@ -58,6 +66,7 @@ import {
 	assertOutsideServiceDirectory,
 	type CheckStatusClient,
 	type CheckStatusSnapshot,
+	fitRelayPreamble,
 	getServiceDirectory,
 	laneLastCommits,
 	laneSystemNotice,
@@ -67,7 +76,7 @@ import {
 	type WorkLaneManagerOptions,
 } from "../src/orchestrator/work-lane";
 import { BrokerAuthorityError, Store } from "../src/store";
-import { WorkAttemptStateError, workAttemptReportId } from "../src/store/groups/work";
+import { WorkAttemptStateError, workAttemptDeliveryId, workAttemptReportId } from "../src/store/groups/work";
 import { hangingStatusRepo, hookPid, pidAlive, untilGone } from "./fixtures/git-hang";
 import {
 	createOwnedSessionFixture,
@@ -96,6 +105,21 @@ async function reportsAsOperator(f: Awaited<ReturnType<typeof fixture>>, params:
 	}
 }
 
+async function liftAsOperator(
+	f: Awaited<ReturnType<typeof fixture>>,
+	params: Record<string, unknown>,
+	principal?: { originKey: string; epoch: number; sessionId: string },
+) {
+	const previous = process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+	process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = TEST_OPERATOR_VERIFIER;
+	try {
+		return await f.manager.quarantineLift({ ...params, operatorToken: TEST_OPERATOR_TOKEN }, principal);
+	} finally {
+		if (previous === undefined) delete process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+		else process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = previous;
+	}
+}
+
 function bindPrincipal(
 	f: Awaited<ReturnType<typeof fixture>>,
 	key: string,
@@ -108,6 +132,77 @@ function bindPrincipal(
 		principal: { originKey: key, epoch: record.epoch, sessionId: record.sessionId },
 	};
 }
+
+test("GitHub lane auth status is scoped to the current owner", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	const owner = bindPrincipal(f, originKey(origin));
+	const other = bindPrincipal(f, "discord/dm/other/peer=other");
+	const result = await f.manager.start(
+		{ name: "auth-lane", text: "work", cwd: f.directory, callerSessionId: owner.sessionId },
+		owner.principal,
+	);
+	expect(result.started).toBe(true);
+	const hash = createHash("sha256").update("auth-lane").digest("hex");
+	const bin = join(f.gajaewayHome, "lane-gh", hash, "bin");
+	await mkdir(bin, { recursive: true });
+	await writeFile(join(bin, "gh"), "#!/bin/sh\necho octocat\n", { mode: 0o700 });
+	await expect(f.manager.status({ name: "auth-lane", githubAuth: true })).rejects.toMatchObject({
+		code: "unauthorized",
+	});
+	await expect(f.manager.status({ name: "auth-lane", githubAuth: true }, other.principal)).rejects.toMatchObject({
+		code: "unauthorized",
+	});
+	expect(await f.manager.status({ name: "auth-lane", githubAuth: true }, owner.principal)).toMatchObject({
+		githubAuth: "authenticated",
+	});
+	await expect(
+		f.manager.status({ name: "auth-lane", githubAuth: true }, { ...owner.principal, epoch: -1 }),
+	).rejects.toMatchObject({ code: "unauthorized" });
+});
+
+test("GitHub auth probes reject nested lanes after the parent is resumed by another owner", async () => {
+	const bob: OriginRef = { platform: "discord", kind: "dm", conversationId: "bob-results", peerId: "bob" };
+	let currentOwner = origin;
+	const f = await fixture({ allowNested: () => true, ownerTarget: () => currentOwner, pollMs: 1 });
+	for (const target of [origin, bob])
+		f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(target), crypto.randomUUID()));
+	const parent = await f.manager.start({ name: "parent", text: "parent work", cwd: f.directory });
+	if (!parent.started) throw new Error("parent did not start");
+	const child = await f.manager.start({
+		name: "child",
+		text: "child work",
+		cwd: f.directory,
+		callerSessionId: parent.sessionId,
+	});
+	if (!child.started) throw new Error("child did not start");
+	const principal = () => {
+		const key = workSessionKey("parent");
+		const binding = f.db.bindings.getSessionRecord(key)!;
+		return { originKey: key, sessionId: binding.sessionId, epoch: binding.epoch };
+	};
+	const bin = join(f.gajaewayHome, "lane-gh", createHash("sha256").update("child").digest("hex"), "bin");
+	await mkdir(bin, { recursive: true });
+	await writeFile(join(bin, "gh"), "#!/bin/sh\necho octocat\n", { mode: 0o700 });
+	expect(await f.manager.status({ name: "child", githubAuth: true }, principal())).toMatchObject({
+		githubAuth: "authenticated",
+	});
+	f.port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable" });
+	f.port.fail(parent.opRef, "parent failed", { code: "sdk_failed" });
+	await until(
+		() => f.job("parent").state === "awaiting_operator" && f.db.work.workAttemptGet(parent.opRef)?.settledAt != null,
+	);
+	currentOwner = bob;
+	const resumed = await f.manager.start({
+		name: "parent",
+		text: "resume parent",
+		cwd: f.job("parent").lane.worktreePath,
+		resume: true,
+	});
+	if (!resumed.started) throw new Error("parent did not resume");
+	await expect(f.manager.status({ name: "child", githubAuth: true }, principal())).rejects.toMatchObject({
+		code: "unauthorized",
+	});
+}, 30_000);
 
 test("#937 retains missing-owner hold across restart and admits once only to restored owner", async () => {
 	const f = await fixture({ pollMs: 1, ownerTarget: () => origin });
@@ -2284,44 +2379,165 @@ test("#934 dispose during prepared wake send fences at pre-write and preserves n
 	expect(f.port.sendAttempts).toHaveLength(sendAttempts);
 });
 
-async function disposableFixture(broker = false) {
-	const f = await fixture();
+async function disposableFixture(
+	broker = false,
+	options: {
+		name?: string;
+		worktreeMissing?: boolean;
+		worktreePath?: string;
+		repository?: string;
+		repositoryPath?: string;
+		owner?: OriginRef;
+		fixtureOptions?: Partial<WorkLaneManagerOptions>;
+	} = {},
+) {
+	const f = await fixture(options.fixtureOptions);
+	const name = options.name ?? "dispose";
+	const worktreePath =
+		options.worktreePath ?? (options.worktreeMissing ? join(f.directory, "deleted-worktree") : f.directory);
 	f.port.liveness = async () => ({ live: false, disowned: false });
 	if (broker) initializeTestBrokerAuthority(f.db, join(f.directory, "agent"));
 	const opRef = `op-${crypto.randomUUID()}`;
 	const sessionId = crypto.randomUUID();
-	const record = closeAttempt({
-		record: appendAttempt(
-			createLaneJobRecord({
-				jobId: laneJobIdentity("dispose").jobId,
-				branch: "work/dispose",
-				worktreePath: f.directory,
-			}),
-			{ opRef, sessionId, startedAt: new Date().toISOString() },
-		),
-		opRef,
-		endState: "terminal_uncertain",
-		endedAt: new Date().toISOString(),
+	const baseRecord = createLaneJobRecord({
+		jobId: laneJobIdentity(name).jobId,
+		branch: `work/${name}`,
+		worktreePath,
+		...(options.repository === undefined ? {} : { repository: options.repository }),
+		...(options.repositoryPath === undefined ? {} : { repositoryPath: options.repositoryPath }),
 	});
-	f.db.transaction((tx) => {
-		if (!broker) f.db.bindings.bind(tx, workSessionKey("dispose"), "");
-		f.db.work.putLaneJob(tx, {
-			...record,
-			state: "awaiting_operator",
-			laneKey: laneJobIdentity("dispose").laneKey,
-			json: JSON.stringify({ ...record, state: "awaiting_operator" }),
+	const startedAt = new Date().toISOString();
+	let record: LaneJobRecord;
+	if (options.owner) {
+		const openRecord = appendAttempt(baseRecord, { opRef, sessionId, startedAt });
+		const runtime = {
+			opRef,
+			jobId: openRecord.jobId,
+			laneKey: laneJobIdentity(name).laneKey,
+			sessionKey: workSessionKey(name),
+			sessionId,
+			epoch: 0,
+			cwd: worktreePath,
+			startedAt,
+			mode: "historical" as const,
+			sendPhase: "uncertain" as const,
+			sendEvidence: null,
+			terminal: null,
+			output: {
+				disposition: "pending" as const,
+				reads: 0,
+				nextReadAt: null,
+				excerpt: null,
+				proof: null,
+				knownSilence: null,
+			},
+			parent: null,
+			authorizationOwner: { kind: "persona" as const, originKey: originKey(options.owner) },
+			reportId: workAttemptReportId(f.db.instanceId, openRecord.jobId, opRef),
+			wakeReportId: null,
+			noticeHash: null,
+			deliveryId: workAttemptDeliveryId(f.db.instanceId, openRecord.jobId, opRef),
+			decision: "undecided" as const,
+			settledAt: null,
+			version: 0,
+		};
+		f.db.transaction((tx) => {
+			if (!broker) f.db.bindings.bind(tx, workSessionKey(name), "");
+			f.db.work.putLaneJob(tx, {
+				...openRecord,
+				laneKey: laneJobIdentity(name).laneKey,
+				json: JSON.stringify(openRecord),
+			});
+			f.db.work.workAttemptPrepare(tx, runtime, openRecord, true);
 		});
-	});
+		const endedAt = new Date().toISOString();
+		record = closeAttempt({ record: openRecord, opRef, endState: "terminal_uncertain", endedAt });
+		const awaiting = { ...record, state: "awaiting_operator" as const };
+		f.db.transaction((tx) => {
+			f.db.work.workAttemptSettle(
+				tx,
+				opRef,
+				0,
+				awaiting,
+				{
+					decision: "no_target",
+					settledAt: endedAt,
+					terminal: { kind: "local", observedAt: endedAt, reasonCode: "host_lost" },
+					output: {
+						disposition: "unavailable",
+						reads: 0,
+						nextReadAt: null,
+						excerpt: null,
+						proof: null,
+						knownSilence: null,
+					},
+				},
+				undefined,
+				{},
+			);
+		});
+	} else {
+		record = closeAttempt({
+			record: appendAttempt(baseRecord, { opRef, sessionId, startedAt }),
+			opRef,
+			endState: "terminal_uncertain",
+			endedAt: new Date().toISOString(),
+		});
+		f.db.transaction((tx) => {
+			if (!broker) f.db.bindings.bind(tx, workSessionKey(name), "");
+			f.db.work.putLaneJob(tx, {
+				...record,
+				state: "awaiting_operator",
+				laneKey: laneJobIdentity(name).laneKey,
+				json: JSON.stringify({ ...record, state: "awaiting_operator" }),
+			});
+		});
+	}
 	return {
 		...f,
+		sessionId,
 		params: {
-			name: "dispose",
+			name,
 			opRef,
 			reason: "Superseded by verified successor",
 			evidence: "https://example.test/decision/1",
 			key: "decision-1",
 		},
 	};
+}
+function createMonitorFixture(
+	f: Awaited<ReturnType<typeof fixture>>,
+	input: {
+		id: string;
+		name: string;
+		eventType: string;
+		channelId: string;
+		target?: OriginRef;
+		canonicalRepository?: string;
+	},
+): { origin: OriginRef; sessionId: string } {
+	f.db.transaction((tx) =>
+		f.db.monitors.create(tx, {
+			id: input.id,
+			name: input.name,
+			triggerJson: JSON.stringify({ kind: "cron", schedule: "0 * * * *", timezone: "UTC" }),
+			eventTypesJson: JSON.stringify([input.eventType]),
+			burstPolicy: "coalesce",
+			overlap: "queue",
+			channelTargetJson: JSON.stringify({
+				origin: input.target ?? { platform: "discord", kind: "channel", conversationId: input.channelId },
+			}),
+			enabled: true,
+			instruction: null,
+			modelJson: null,
+			serviceTier: null,
+			procedureFilesJson: null,
+			canonicalRepository: input.canonicalRepository ?? null,
+		}),
+	);
+	const monitorOrigin = monitorSessionOrigin(input.id, input.eventType);
+	const { sessionId } = bindPrincipal(f, originKey(monitorOrigin));
+	return { origin: monitorOrigin, sessionId };
 }
 
 test("#937 disposed lanes and rootless reports permit resolution only, preserving both audits", async () => {
@@ -2506,6 +2722,34 @@ test("dispose rejects live uncertain operation and unknown liveness", async () =
 	expect(f.job("dispose").state).toBe("awaiting_operator");
 });
 
+test("dispose accepts a broker-deleted session as proof the attempt ended (#1022)", async () => {
+	const f = await disposableFixture();
+	const { opRef } = f.params;
+	// The 2026-10-12 ch-release lane: attempt closed terminal_uncertain, its session
+	// purged long ago, its worktree reclaimed, so no receipt and no live process
+	// remain to observe. A deleted broker row is the only surviving evidence.
+	f.port.status = async () => {
+		throw new Error("offline");
+	};
+	f.port.liveness = async () => ({ live: undefined, deleted: true, disowned: false });
+	await f.manager.dispose(f.params);
+	expect(f.job("dispose").state).toBe("disposed");
+	expect(f.job("dispose").disposition).toMatchObject({ opRef, reason: "Superseded by verified successor" });
+	// A deleted row that still claims a live process, or a disowned one, stays unproven.
+	const g = await disposableFixture();
+	g.port.liveness = async () => ({ live: true, deleted: true, disowned: false });
+	await expect(g.manager.dispose(g.params)).rejects.toThrow("unproven");
+	g.port.liveness = async () => ({ live: undefined, deleted: true, disowned: true });
+	await expect(g.manager.dispose(g.params)).rejects.toThrow("unproven");
+	// An ambiguous or mismatched dead row is downgraded to unprovenDead by the
+	// producer; it proves nothing even when it also carries a deleted marker.
+	g.port.liveness = async () => ({ live: undefined, deleted: true, disowned: false, unprovenDead: true });
+	await expect(g.manager.dispose(g.params)).rejects.toThrow("unproven");
+	g.port.liveness = async () => ({ live: undefined, disowned: false, unprovenDead: true });
+	await expect(g.manager.dispose(g.params)).rejects.toThrow("unproven");
+	expect(g.job("dispose").state).toBe("awaiting_operator");
+});
+
 for (const status of ["terminal_ok", "failed"] as const) {
 	test(`dispose requires a correlated present ${status} receipt on a live host`, async () => {
 		const f = await disposableFixture();
@@ -2535,6 +2779,1602 @@ test("dispose rejects quarantined ownership", async () => {
 	f.db.transaction((tx) => f.db.bindings.quarantineInvalidWork(tx, laneJobIdentity("dispose").jobId));
 	await expect(f.manager.dispose(f.params)).rejects.toThrow();
 	expect(f.job("dispose").state).toBe("awaiting_operator");
+});
+
+test("dispose refuses terminal_uncertain unbound lane whose worktree is gone when liveness is unavailable", async () => {
+	const f = await disposableFixture(false, { name: "ch-release", worktreeMissing: true });
+	f.port.liveness = async () => ({ live: undefined, disowned: true });
+	const status = await f.manager.status({ name: "ch-release" });
+	expect(status).toMatchObject({ sessionId: "", attempt: { endState: "terminal_uncertain" } });
+	await expect(f.manager.dispose(f.params)).rejects.toThrow("unproven");
+	expect(f.job("ch-release").state).toBe("awaiting_operator");
+});
+
+test("dispose still refuses genuinely live terminal_uncertain attempt with missing worktree", async () => {
+	const f = await disposableFixture(false, { name: "ch-release", worktreeMissing: true });
+	f.port.liveness = async () => ({ live: true, disowned: false });
+	await expect(f.manager.dispose(f.params)).rejects.toThrow("unproven");
+	expect(f.job("ch-release").state).toBe("awaiting_operator");
+});
+
+test("dispose accepts terminal_uncertain lane whose worktree is gone when process exit is proven", async () => {
+	const f = await disposableFixture(false, { name: "ch-release", worktreeMissing: true });
+	f.port.liveness = async () => ({ live: false, disowned: false });
+	const result = await f.manager.dispose(f.params);
+	expect(result.disposition).toMatchObject({ actor: "local-operator", opRef: f.params.opRef });
+	expect(f.job("ch-release").state).toBe("disposed");
+});
+
+test("dispose accepts terminal_uncertain lane whose worktree is gone with a correlated terminal receipt", async () => {
+	const f = await disposableFixture(false, { name: "ch-release", worktreeMissing: true });
+	f.port.liveness = async () => ({ live: undefined, disowned: true });
+	f.port.status = async (input) => ({
+		operationRef: input.opRef,
+		status: {
+			status: "terminal_ok",
+			receiptState: "present",
+			clientRef: input.opRef,
+			outcome: { reason: "end_turn" },
+		},
+		summaryCompleted: true,
+	});
+	const result = await f.manager.dispose(f.params);
+	expect(result.disposition.opRef).toBe(f.params.opRef);
+	expect(f.job("ch-release").state).toBe("disposed");
+});
+
+test("unscoped repo monitor cannot dispose a repository-less lane matching its name", async () => {
+	const f = await disposableFixture(false, {
+		name: "clawhip-release",
+		fixtureOptions: { ownerTarget: () => origin },
+	});
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "work-results",
+		target: origin,
+	});
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId })).rejects.toThrow("owning");
+	expect(f.job("clawhip-release").state).toBe("awaiting_operator");
+});
+
+test("dispose denies a legacy NULL-canonical monitor for a same-basename repository under another owner", async () => {
+	const f = await disposableFixture(false, {
+		name: "clawhip-release",
+		repository: "https://github.com/other-owner/clawhip.git",
+	});
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+	});
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId })).rejects.toThrow("owning");
+	expect(f.job("clawhip-release").state).toBe("awaiting_operator");
+});
+
+test("dispose denies a legacy NULL-canonical monitor even for a matching basename", async () => {
+	const f = await disposableFixture(false, { name: "clawhip-release", repository: "acme/clawhip" });
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+	});
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId })).rejects.toThrow("owning");
+	expect(f.job("clawhip-release").state).toBe("awaiting_operator");
+});
+
+test("dispose lets a repo monitor act on an exact canonical repository identity without a name match", async () => {
+	const f = await disposableFixture(false, {
+		name: "release",
+		repository: "https://github.com/acme/clawhip.git",
+	});
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "acme/clawhip",
+	});
+	f.port.setHostExited(f.sessionId, true);
+	const result = await f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId });
+	expect(result.disposition.actor).toBe(originKey(monitor.origin));
+	expect(f.job("release").state).toBe("disposed");
+});
+
+test("repo monitor disposal requires host-exit or correlated terminal receipt rather than broker live:false", async () => {
+	const f = await disposableFixture(false, {
+		name: "release",
+		repository: "https://github.com/acme/clawhip.git",
+	});
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "acme/clawhip",
+	});
+	f.port.liveness = async () => ({ live: false, disowned: false });
+	f.port.setHostExited(f.sessionId, false);
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId })).rejects.toThrow("unproven");
+	expect(f.job("release").state).toBe("awaiting_operator");
+
+	f.port.status = async (input) => ({
+		operationRef: input.opRef,
+		status: {
+			status: "terminal_ok",
+			receiptState: "present",
+			clientRef: input.opRef,
+			outcome: { reason: "end_turn" },
+		},
+		summaryCompleted: true,
+	});
+	const result = await f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId });
+	expect(result.disposition.actor).toBe(originKey(monitor.origin));
+	expect(f.job("release").state).toBe("disposed");
+});
+
+test("dispose matches canonical monitor identity against SCP and local-path repository forms", async () => {
+	const scp = await disposableFixture(false, {
+		name: "release",
+		repository: "git@github.com:Acme/Clawhip.git",
+	});
+	const scpMonitor = createMonitorFixture(scp, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "https://github.com/acme/clawhip.git",
+	});
+	scp.port.setHostExited(scp.sessionId, true);
+	const scpResult = await scp.manager.dispose({ ...scp.params, callerSessionId: scpMonitor.sessionId });
+	expect(scpResult.disposition.actor).toBe(originKey(scpMonitor.origin));
+	expect(scp.job("release").state).toBe("disposed");
+
+	const local = await disposableFixture(false, {
+		name: "release",
+		repository: "/srv/repositories/Acme/Clawhip",
+	});
+	const localMonitor = createMonitorFixture(local, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "/srv/repositories/Acme/Clawhip",
+	});
+	local.port.setHostExited(local.sessionId, true);
+	const localResult = await local.manager.dispose({ ...local.params, callerSessionId: localMonitor.sessionId });
+	expect(localResult.disposition.actor).toBe(originKey(localMonitor.origin));
+	expect(local.job("release").state).toBe("disposed");
+});
+
+test("dispose keeps case-distinct local repository paths separate", async () => {
+	const upper = await disposableFixture(false, {
+		name: "release",
+		repository: "/srv/repositories/Acme/Clawhip",
+	});
+	const lowerMonitor = createMonitorFixture(upper, {
+		id: "monitor-lower",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "/srv/repositories/acme/clawhip",
+	});
+	await expect(upper.manager.dispose({ ...upper.params, callerSessionId: lowerMonitor.sessionId })).rejects.toThrow(
+		"owning",
+	);
+	expect(upper.job("release").state).toBe("awaiting_operator");
+
+	const reverse = await disposableFixture(false, {
+		name: "release",
+		repository: "/srv/repositories/acme/clawhip",
+	});
+	const upperMonitor = createMonitorFixture(reverse, {
+		id: "monitor-upper",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "/srv/repositories/Acme/Clawhip",
+	});
+	await expect(reverse.manager.dispose({ ...reverse.params, callerSessionId: upperMonitor.sessionId })).rejects.toThrow(
+		"owning",
+	);
+	expect(reverse.job("release").state).toBe("awaiting_operator");
+});
+
+test.skipIf(process.platform === "win32")(
+	"dispose keeps POSIX paths with literal backslashes distinct from slash-separated paths",
+	async () => {
+		const backslashLane = await disposableFixture(false, {
+			name: "release",
+			repository: "/srv/acme\\repo",
+			owner: origin,
+			fixtureOptions: { ownerTarget: () => origin },
+		});
+		const slashMonitor = createMonitorFixture(backslashLane, {
+			id: "monitor-slash-repo",
+			name: "repo-followup-repo",
+			eventType: "repo-followup.repo.hourly",
+			channelId: "clawhip-channel",
+			canonicalRepository: "/srv/acme/repo",
+		});
+		backslashLane.port.setHostExited(backslashLane.sessionId, true);
+		await expect(
+			backslashLane.manager.dispose({ ...backslashLane.params, callerSessionId: slashMonitor.sessionId }),
+		).rejects.toThrow("owning");
+		expect(backslashLane.job("release").state).toBe("awaiting_operator");
+
+		const slashLane = await disposableFixture(false, {
+			name: "release",
+			repository: "/srv/acme/sub/repo",
+			owner: origin,
+			fixtureOptions: { ownerTarget: () => origin },
+		});
+		const backslashMonitor = createMonitorFixture(slashLane, {
+			id: "monitor-backslash-repo",
+			name: "repo-followup-repo",
+			eventType: "repo-followup.repo.hourly",
+			channelId: "clawhip-channel",
+			canonicalRepository: "/srv/acme\\sub/repo",
+		});
+		slashLane.port.setHostExited(slashLane.sessionId, true);
+		await expect(
+			slashLane.manager.dispose({ ...slashLane.params, callerSessionId: backslashMonitor.sessionId }),
+		).rejects.toThrow("owning");
+		expect(slashLane.job("release").state).toBe("awaiting_operator");
+	},
+);
+
+test("dispose allows a repository-backed one-segment absolute local repository path", async () => {
+	const f = await disposableFixture(false, {
+		name: "release",
+		repository: "/repo",
+		owner: origin,
+		fixtureOptions: { ownerTarget: () => origin },
+	});
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-root-repo",
+		name: "repo-followup-repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "repo-channel",
+		canonicalRepository: "/repo",
+	});
+	f.port.setHostExited(f.sessionId, true);
+	const result = await f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId });
+	expect(result.disposition.actor).toBe(originKey(monitor.origin));
+	expect(f.job("release").state).toBe("disposed");
+});
+
+test.skipIf(process.platform === "win32")(
+	"local repository identities resolve dot segments for monitor and lane comparison",
+	async () => {
+		const laneAlias = await disposableFixture(false, {
+			name: "release",
+			repository: "/srv/repos/Acme/extra/../Clawhip",
+		});
+		const resolvedMonitor = createMonitorFixture(laneAlias, {
+			id: "monitor-clawhip-resolved",
+			name: "repo-followup-clawhip",
+			eventType: "repo-followup.clawhip.hourly",
+			channelId: "clawhip-channel",
+			canonicalRepository: "/srv/repos/Acme/Clawhip",
+		});
+		laneAlias.port.setHostExited(laneAlias.sessionId, true);
+		const first = await laneAlias.manager.dispose({ ...laneAlias.params, callerSessionId: resolvedMonitor.sessionId });
+		expect(first.disposition.actor).toBe(originKey(resolvedMonitor.origin));
+		expect(laneAlias.job("release").state).toBe("disposed");
+
+		const monitorAlias = await disposableFixture(false, {
+			name: "release",
+			repository: "/srv/repos/Acme/Clawhip",
+		});
+		const aliasMonitor = createMonitorFixture(monitorAlias, {
+			id: "monitor-clawhip-alias",
+			name: "repo-followup-clawhip",
+			eventType: "repo-followup.clawhip.hourly",
+			channelId: "clawhip-channel",
+			canonicalRepository: "/srv/repos/Acme/extra/../Clawhip",
+		});
+		monitorAlias.port.setHostExited(monitorAlias.sessionId, true);
+		const second = await monitorAlias.manager.dispose({
+			...monitorAlias.params,
+			callerSessionId: aliasMonitor.sessionId,
+		});
+		expect(second.disposition.actor).toBe(originKey(aliasMonitor.origin));
+		expect(monitorAlias.job("release").state).toBe("disposed");
+	},
+);
+
+test("dispose keeps local .git and non-.git repository paths distinct", async () => {
+	const f = await disposableFixture(false, {
+		name: "release",
+		repository: "/srv/repositories/Acme/Clawhip.git",
+	});
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "/srv/repositories/Acme/Clawhip",
+	});
+	f.port.setHostExited(f.sessionId, true);
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId })).rejects.toThrow("owning");
+	expect(f.job("release").state).toBe("awaiting_operator");
+});
+
+test("hosted repo monitor cannot dispose a repo-less lane by cwd suffix", async () => {
+	const f = await disposableFixture(false, {
+		name: "release",
+		worktreePath: join("/srv", "acme", "clawhip"),
+		owner: origin,
+		fixtureOptions: { ownerTarget: () => origin },
+	});
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "work-results",
+		target: origin,
+		canonicalRepository: "https://github.com/acme/clawhip.git",
+	});
+	f.port.setHostExited(f.sessionId, true);
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId })).rejects.toThrow("owning");
+	expect(f.job("release").state).toBe("awaiting_operator");
+});
+
+test("hostless repo monitor cannot dispose an unrelated repository-less cwd lane by path suffix", async () => {
+	const f = await disposableFixture(false, {
+		name: "release",
+		worktreePath: join("/srv", "other", "acme", "repo"),
+		owner: origin,
+		fixtureOptions: { ownerTarget: () => origin },
+	});
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-acme-repo",
+		name: "repo-followup-repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "work-results",
+		target: origin,
+		canonicalRepository: "acme/repo",
+	});
+	f.port.setHostExited(f.sessionId, true);
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId })).rejects.toThrow("owning");
+	expect(f.job("release").state).toBe("awaiting_operator");
+});
+
+test("dispose keeps case-distinct remote paths on case-sensitive hosts separate", async () => {
+	const f = await disposableFixture(false, {
+		name: "release",
+		repository: "https://forge.example/Acme/Repo.git",
+	});
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-repo",
+		name: "repo-followup-repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "repo-channel",
+		canonicalRepository: "https://forge.example/acme/repo.git",
+	});
+	f.port.setHostExited(f.sessionId, true);
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId })).rejects.toThrow("owning");
+	expect(f.job("release").state).toBe("awaiting_operator");
+});
+
+test("dispose does not alias raw SCP Remote: repository with a hosted github monitor", async () => {
+	const f = await disposableFixture(false, {
+		name: "release",
+		repository: "Remote:/acme/repo",
+	});
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-repo",
+		name: "repo-followup-repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "repo-channel",
+		canonicalRepository: "https://github.com/acme/repo.git",
+	});
+	f.port.setHostExited(f.sessionId, true);
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId })).rejects.toThrow("owning");
+	expect(f.job("release").state).toBe("awaiting_operator");
+});
+
+test("dispose separates nested repository namespaces that share the same final two segments", async () => {
+	const denied = await disposableFixture(false, {
+		name: "release",
+		repository: "https://host/group-a/team/repo.git",
+	});
+	const wrong = createMonitorFixture(denied, {
+		id: "monitor-wrong",
+		name: "repo-followup-repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "https://host/group-b/team/repo.git",
+	});
+	await expect(denied.manager.dispose({ ...denied.params, callerSessionId: wrong.sessionId })).rejects.toThrow(
+		"owning",
+	);
+	expect(denied.job("release").state).toBe("awaiting_operator");
+
+	const reverse = await disposableFixture(false, {
+		name: "release",
+		repository: "https://host/group-b/team/repo.git",
+	});
+	const wrongReverse = createMonitorFixture(reverse, {
+		id: "monitor-wrong-reverse",
+		name: "repo-followup-repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "https://host/group-a/team/repo.git",
+	});
+	await expect(reverse.manager.dispose({ ...reverse.params, callerSessionId: wrongReverse.sessionId })).rejects.toThrow(
+		"owning",
+	);
+	expect(reverse.job("release").state).toBe("awaiting_operator");
+
+	const allowed = await disposableFixture(false, {
+		name: "release",
+		repository: "https://host/group-a/team/repo.git",
+	});
+	const match = createMonitorFixture(allowed, {
+		id: "monitor-match",
+		name: "repo-followup-repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "https://host/group-a/team/repo.git",
+	});
+	allowed.port.setHostExited(allowed.sessionId, true);
+	const result = await allowed.manager.dispose({ ...allowed.params, callerSessionId: match.sessionId });
+	expect(result.disposition.actor).toBe(originKey(match.origin));
+	expect(allowed.job("release").state).toBe("disposed");
+
+	const bare = await disposableFixture(false, {
+		name: "release",
+		repository: "group-a/team/repo",
+	});
+	const bareMatch = createMonitorFixture(bare, {
+		id: "monitor-bare-match",
+		name: "repo-followup-repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "https://host/group-a/team/repo.git",
+	});
+	bare.port.setHostExited(bare.sessionId, true);
+	const bareResult = await bare.manager.dispose({ ...bare.params, callerSessionId: bareMatch.sessionId });
+	expect(bareResult.disposition.actor).toBe(originKey(bareMatch.origin));
+	expect(bare.job("release").state).toBe("disposed");
+});
+
+test("dispose denies a repo monitor for the same basename under another owner", async () => {
+	const f = await disposableFixture(false, {
+		name: "clawhip-release",
+		repository: "https://github.com/other-owner/clawhip.git",
+	});
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "acme/clawhip",
+	});
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId })).rejects.toThrow("owning");
+	expect(f.job("clawhip-release").state).toBe("awaiting_operator");
+});
+
+test("dispose denies a legacy repo monitor when the persisted owner contradicts an observed identity", async () => {
+	const f = await disposableFixture(false, {
+		name: "clawhip-release",
+		repository: "https://github.com/other-owner/clawhip.git",
+	});
+	// Another monitor has already bound this basename slug to acme/clawhip.
+	createMonitorFixture(f, {
+		id: "monitor-clawhip-canonical",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "acme/clawhip",
+	});
+	const legacy = createMonitorFixture(f, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+	});
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: legacy.sessionId })).rejects.toThrow("owning");
+	expect(f.job("clawhip-release").state).toBe("awaiting_operator");
+});
+
+test("dispose denies a repo monitor that only shares the lane owner's publication target", async () => {
+	const sharedOwner: OriginRef = { platform: "discord", kind: "channel", conversationId: "shared-publication-target" };
+	const f = await fixture({ ownerTarget: () => sharedOwner });
+	await started(f, "repo-release", sharedOwner);
+	f.setOwnerTarget(undefined);
+	const job = f.job("repo-release");
+	const attempt = job.attempts.at(-1);
+	if (!attempt) throw new Error("started attempt missing");
+	const record = closeAttempt({
+		record: job,
+		opRef: attempt.opRef,
+		endState: "terminal_uncertain",
+		endedAt: new Date().toISOString(),
+	});
+	f.db.transaction((tx) => {
+		f.db.bindings.bind(tx, workSessionKey("repo-release"), "");
+		f.db.work.putLaneJob(tx, {
+			...record,
+			laneKey: laneJobIdentity("repo-release").laneKey,
+			json: JSON.stringify(record),
+		});
+	});
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "shared-publication-target",
+	});
+	await expect(
+		f.manager.dispose({
+			name: "repo-release",
+			opRef: attempt.opRef,
+			reason: "reviewed",
+			evidence: "decision",
+			key: "shared-target-decision",
+			callerSessionId: monitor.sessionId,
+		}),
+	).rejects.toThrow("owning");
+	expect(f.job("repo-release").state).toBe("awaiting_operator");
+});
+
+test("repo monitor local repository identity keeps case-sensitive comparison", async () => {
+	const fixtureOptions = { ownerTarget: () => origin };
+	const denied = await disposableFixture(false, {
+		name: "release",
+		repository: join("/tmp", "gajaeway-local-path", "Clawhip"),
+		fixtureOptions,
+	});
+	const monitor = createMonitorFixture(denied, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "work-results",
+		target: origin,
+		canonicalRepository: join("/tmp", "gajaeway-local-path", "clawhip"),
+	});
+	await expect(denied.manager.dispose({ ...denied.params, callerSessionId: monitor.sessionId })).rejects.toThrow(
+		"owning",
+	);
+	expect(denied.job("release").state).toBe("awaiting_operator");
+
+	const allowed = await disposableFixture(false, {
+		name: "release",
+		repository: join("/tmp", "gajaeway-local-path", "clawhip"),
+		owner: origin,
+		fixtureOptions,
+	});
+	const exact = createMonitorFixture(allowed, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "work-results",
+		target: origin,
+		canonicalRepository: join("/tmp", "gajaeway-local-path", "clawhip"),
+	});
+	allowed.port.setHostExited(allowed.sessionId, true);
+	const result = await allowed.manager.dispose({ ...allowed.params, callerSessionId: exact.sessionId });
+	expect(result.disposition.actor).toBe(originKey(exact.origin));
+	expect(allowed.job("release").state).toBe("disposed");
+});
+
+test("dispose denies a repo monitor when the lane persists a different repository despite a matching name", async () => {
+	const f = await disposableFixture(false, { name: "clawhip-release", repository: "org/other" });
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+	});
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId })).rejects.toThrow("owning");
+	expect(f.job("clawhip-release").state).toBe("awaiting_operator");
+});
+
+test("repo monitor cannot dispose a configured-owner lane whose persisted repository mismatches", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	await started(f, "ch-release", origin);
+	const job = f.job("ch-release");
+	const updated = { ...job, lane: { ...job.lane, repository: "org/other" } };
+	f.db.transaction((tx) =>
+		f.db.work.putLaneJob(tx, {
+			...updated,
+			laneKey: laneJobIdentity("ch-release").laneKey,
+			json: JSON.stringify(updated),
+		}),
+	);
+	const attempt = job.attempts.at(-1);
+	if (!attempt) throw new Error("started attempt missing");
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+	});
+	await expect(
+		f.manager.dispose({
+			name: "ch-release",
+			opRef: attempt.opRef,
+			reason: "reviewed",
+			evidence: "decision",
+			key: "monitor-decision",
+			callerSessionId: monitor.sessionId,
+		}),
+	).rejects.toThrow("owning");
+});
+
+test("repo monitor cannot dispose a configured-owner task lane started without a repository", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	await started(f, "task-without-repo", origin);
+	const attempt = f.job("task-without-repo").attempts.at(-1);
+	if (!attempt) throw new Error("started attempt missing");
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-other",
+		name: "repo-followup-other",
+		eventType: "repo-followup.other.hourly",
+		channelId: "other-channel",
+		target: origin,
+		canonicalRepository: "acme/other",
+	});
+	await expect(
+		f.manager.dispose({
+			name: "task-without-repo",
+			opRef: attempt.opRef,
+			reason: "reviewed",
+			evidence: "decision",
+			key: "monitor-decision",
+			callerSessionId: monitor.sessionId,
+		}),
+	).rejects.toThrow("owning");
+});
+
+test("dispose denies a non-repo-followup monitor that declares another repository", async () => {
+	const f = await disposableFixture(false, { name: "clawhip-release", repository: "acme/clawhip" });
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-plain",
+		name: "plain-monitor",
+		eventType: "task.done.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "acme/clawhip",
+	});
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId })).rejects.toThrow("owning");
+	expect(f.job("clawhip-release").state).toBe("awaiting_operator");
+});
+
+test("dispose denies a repo monitor whose canonical identity disagrees with its repo-followup token", async () => {
+	const f = await disposableFixture(false, { name: "clawhip-release", repository: "acme/clawhip" });
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "acme/other",
+	});
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId })).rejects.toThrow("owning");
+	expect(f.job("clawhip-release").state).toBe("awaiting_operator");
+});
+
+test("dispose still rejects a monitor for an unrelated repo lane", async () => {
+	const f = await disposableFixture(false, { name: "other-release" });
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+	});
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId })).rejects.toThrow("owning");
+	expect(f.job("other-release").state).toBe("awaiting_operator");
+});
+
+test("unscoped repo monitor cannot dispose a configured owner's repository-less legacy ch- lane", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	await started(f, "ch-release", origin);
+	const attempt = f.job("ch-release").attempts.at(-1);
+	if (!attempt) throw new Error("started attempt missing");
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-ch-release",
+		name: "repo-followup-ch-release",
+		eventType: "repo-followup.ch-release.hourly",
+		channelId: "clawhip-channel",
+	});
+	await expect(
+		f.manager.dispose({
+			name: "ch-release",
+			opRef: attempt.opRef,
+			reason: "reviewed",
+			evidence: "decision",
+			key: "monitor-decision",
+			callerSessionId: monitor.sessionId,
+		}),
+	).rejects.toThrow("owning");
+});
+
+test("configured-owner legacy ch- lane is denied to an unrelated repo-followup monitor token", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	await started(f, "ch-release", origin);
+	const attempt = f.job("ch-release").attempts.at(-1);
+	if (!attempt) throw new Error("started attempt missing");
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-other",
+		name: "repo-followup-other",
+		eventType: "repo-followup.other.hourly",
+		channelId: "clawhip-channel",
+		target: origin,
+	});
+	await expect(
+		f.manager.dispose({
+			name: "ch-release",
+			opRef: attempt.opRef,
+			reason: "reviewed",
+			evidence: "decision",
+			key: "monitor-decision",
+			callerSessionId: monitor.sessionId,
+		}),
+	).rejects.toThrow("owning");
+	expect(f.job("ch-release").state).not.toBe("disposed");
+});
+
+test("repo monitor cannot dispose a repository-less lane whose recorded owner differs from the configured owner", async () => {
+	const configuredOwner: OriginRef = {
+		platform: "discord",
+		kind: "dm",
+		conversationId: "configured-owner",
+		peerId: "configured",
+	};
+	const recordedOwner: OriginRef = {
+		platform: "discord",
+		kind: "dm",
+		conversationId: "recorded-owner",
+		peerId: "recorded",
+	};
+	const f = await fixture();
+	await started(f, "release", recordedOwner);
+	f.setOwnerTarget(configuredOwner);
+	const attempt = f.job("release").attempts.at(-1);
+	if (!attempt) throw new Error("started attempt missing");
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-release",
+		name: "repo-followup-release",
+		eventType: "repo-followup.release.hourly",
+		channelId: "release-channel",
+		target: configuredOwner,
+	});
+	await expect(
+		f.manager.dispose({
+			name: "release",
+			opRef: attempt.opRef,
+			reason: "reviewed",
+			evidence: "decision",
+			key: "monitor-decision",
+			callerSessionId: monitor.sessionId,
+		}),
+	).rejects.toThrow("owning");
+	expect(f.job("release").state).not.toBe("disposed");
+});
+
+test("repo monitor full owner/repo token matches a repository-backed lane identity", async () => {
+	const f = await disposableFixture(false, {
+		name: "release",
+		repository: "acme/repo",
+		worktreePath: join("/srv", "acme", "repo"),
+		owner: origin,
+		fixtureOptions: { ownerTarget: () => origin },
+	});
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-acme-repo",
+		name: "repo-followup-acme/repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "work-results",
+		target: origin,
+		canonicalRepository: "acme/repo",
+	});
+	f.port.setHostExited(f.sessionId, true);
+	const result = await f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId });
+	expect(result.disposition.actor).toBe(originKey(monitor.origin));
+	expect(f.job("release").state).toBe("disposed");
+});
+
+test("repo monitor contradictory event token cannot dispose the monitor's canonical lane", async () => {
+	const f = await disposableFixture(false, {
+		name: "release",
+		repository: "https://github.com/acme/clawhip.git",
+	});
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-contradictory",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.other.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "https://github.com/acme/clawhip.git",
+	});
+	f.port.setHostExited(f.sessionId, true);
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: monitor.sessionId })).rejects.toThrow("owning");
+	expect(f.job("release").state).toBe("awaiting_operator");
+});
+
+test("repo monitor disposal verifies the caller event token agrees with its canonical scope", async () => {
+	const f = await disposableFixture(false, {
+		name: "release",
+		repository: "https://github.com/acme/clawhip.git",
+	});
+	createMonitorFixture(f, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "https://github.com/acme/clawhip.git",
+	});
+	const otherOrigin = monitorSessionOrigin("monitor-clawhip", "repo-followup.other.hourly");
+	const { sessionId: otherSessionId } = bindPrincipal(f, originKey(otherOrigin));
+	f.port.setHostExited(f.sessionId, true);
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: otherSessionId })).rejects.toThrow("owning");
+	expect(f.job("release").state).toBe("awaiting_operator");
+});
+
+test("repo monitor cannot dispose a recovered historical lane with unknown owner provenance", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	const name = "release";
+	const { jobId, laneKey } = laneJobIdentity(name);
+	const sessionId = crypto.randomUUID();
+	const opRef = "old-open-attempt";
+	const repositoryPath = join(f.directory, "acme", "repo");
+	f.db.transaction((tx) => f.db.bindings.bind(tx, workSessionKey(name), sessionId));
+	f.port.setSessionState(sessionId, { repo: f.directory, live: false });
+	const job = appendAttempt(
+		createLaneJobRecord({ jobId, branch: "work/release", worktreePath: f.directory, repositoryPath }),
+		{ opRef, sessionId, startedAt: new Date().toISOString() },
+	);
+	f.db.transaction((tx) => f.db.work.putLaneJob(tx, { ...job, laneKey, json: JSON.stringify(job) }));
+	await f.manager.recover();
+	await until(() => f.db.work.workAttemptGet(opRef)?.settledAt != null);
+	expect(f.db.work.workAttemptGet(opRef)).toMatchObject({ mode: "historical", parent: null });
+	expect(f.db.work.workAttemptGet(opRef)?.authorizationOwner).toBeUndefined();
+	const recovered = parseLaneJobRecord(f.db.work.laneJobJson(jobId)!);
+	const awaiting = { ...recovered, state: "awaiting_operator" as const };
+	f.db.transaction((tx) => {
+		f.db.bindings.bind(tx, workSessionKey(name), "");
+		f.db.work.putLaneJob(tx, { ...awaiting, laneKey, json: JSON.stringify(awaiting) });
+	});
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-repo",
+		name: "repo-followup-repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "work-results",
+		target: origin,
+		canonicalRepository: repositoryPath,
+	});
+	f.port.setHostExited(sessionId, true);
+	await expect(
+		f.manager.dispose({
+			name,
+			opRef,
+			reason: "reviewed",
+			evidence: "decision",
+			key: "historical-owner-missing",
+			callerSessionId: monitor.sessionId,
+		}),
+	).rejects.toThrow("owning");
+	expect(f.job(name).state).toBe("awaiting_operator");
+});
+
+test("repo monitor lane-name prefix cannot authorize a repository-less lane or override persisted path evidence", async () => {
+	const denied = await disposableFixture(false, {
+		name: "repo-release",
+		worktreePath: join("/srv", "group-b", "team", "repo"),
+		fixtureOptions: { ownerTarget: () => origin },
+	});
+	const monitor = createMonitorFixture(denied, {
+		id: "monitor-group-a-repo",
+		name: "repo-followup-repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "work-results",
+		target: origin,
+		canonicalRepository: "group-a/team/repo",
+	});
+	denied.port.setHostExited(denied.sessionId, true);
+	await expect(denied.manager.dispose({ ...denied.params, callerSessionId: monitor.sessionId })).rejects.toThrow(
+		"owning",
+	);
+	expect(denied.job("repo-release").state).toBe("awaiting_operator");
+
+	const pathOnly = await disposableFixture(false, {
+		name: "group-a-release",
+		worktreePath: join("/srv", "group-a", "team", "repo"),
+		owner: origin,
+		fixtureOptions: { ownerTarget: () => origin },
+	});
+	const pathOnlyMonitor = createMonitorFixture(pathOnly, {
+		id: "monitor-group-a-repo-path",
+		name: "repo-followup-repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "work-results",
+		target: origin,
+		canonicalRepository: "group-a/team/repo",
+	});
+	pathOnly.port.setHostExited(pathOnly.sessionId, true);
+	await expect(
+		pathOnly.manager.dispose({ ...pathOnly.params, callerSessionId: pathOnlyMonitor.sessionId }),
+	).rejects.toThrow("owning");
+	expect(pathOnly.job("group-a-release").state).toBe("awaiting_operator");
+
+	const allowed = await disposableFixture(false, {
+		name: "group-a-release",
+		repository: "group-a/team/repo",
+		worktreePath: join("/srv", "group-a", "team", "repo"),
+		owner: origin,
+		fixtureOptions: { ownerTarget: () => origin },
+	});
+	const matching = createMonitorFixture(allowed, {
+		id: "monitor-group-a-repo",
+		name: "repo-followup-repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "work-results",
+		target: origin,
+		canonicalRepository: "group-a/team/repo",
+	});
+	allowed.port.setHostExited(allowed.sessionId, true);
+	const result = await allowed.manager.dispose({ ...allowed.params, callerSessionId: matching.sessionId });
+	expect(result.disposition.actor).toBe(originKey(matching.origin));
+	expect(allowed.job("group-a-release").state).toBe("disposed");
+});
+
+test("repo monitor disposal rejects an earlier same-session unresolved attempt after resume", async () => {
+	const f = await disposableFixture(false, {
+		name: "release",
+		repository: "https://github.com/acme/clawhip.git",
+	});
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "acme/clawhip",
+	});
+	const job = f.job("release");
+	const first = job.attempts[0]!;
+	const second = {
+		opRef: `op-${crypto.randomUUID()}`,
+		sessionId: first.sessionId,
+		startedAt: new Date().toISOString(),
+	};
+	const advanced = closeAttempt({
+		record: appendAttempt(job, second),
+		opRef: second.opRef,
+		endState: "terminal_uncertain",
+		endedAt: new Date().toISOString(),
+	});
+	f.db.transaction((tx) =>
+		f.db.work.putLaneJob(tx, {
+			...advanced,
+			laneKey: laneJobIdentity("release").laneKey,
+			json: JSON.stringify(advanced),
+		}),
+	);
+	const params = { ...f.params, opRef: second.opRef };
+	f.port.setHostExited(f.sessionId, true);
+	// The latest attempt has a correlated terminal receipt, but the earlier
+	// same-session attempt's detached host incarnation is still unproven.
+	f.port.status = async (input) =>
+		input.opRef === second.opRef
+			? {
+					operationRef: input.opRef,
+					status: {
+						status: "terminal_ok",
+						receiptState: "present",
+						clientRef: input.opRef,
+						outcome: { reason: "end_turn" },
+					},
+					summaryCompleted: true,
+				}
+			: { operationRef: input.opRef, status: { status: "in_flight" }, summaryCompleted: false };
+	await expect(f.manager.dispose({ ...params, callerSessionId: monitor.sessionId })).rejects.toThrow("unproven");
+	expect(f.job("release").state).toBe("awaiting_operator");
+	f.port.status = async (input) => ({
+		operationRef: input.opRef,
+		status: {
+			status: "terminal_ok",
+			receiptState: "present",
+			clientRef: input.opRef,
+			outcome: { reason: "end_turn" },
+		},
+		summaryCompleted: true,
+	});
+	const result = await f.manager.dispose({ ...params, callerSessionId: monitor.sessionId });
+	expect(result.disposition.actor).toBe(originKey(monitor.origin));
+	expect(f.job("release").state).toBe("disposed");
+});
+
+test("dispose separates file-URL case and local versus remote repository identities", async () => {
+	const fileDenied = await disposableFixture(false, {
+		name: "release",
+		repository: "file:///srv/Acme/repo.git",
+	});
+	const lowerMonitor = createMonitorFixture(fileDenied, {
+		id: "monitor-file-lower",
+		name: "repo-followup-repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "repo-channel",
+		canonicalRepository: "file:///srv/acme/repo.git",
+	});
+	fileDenied.port.setHostExited(fileDenied.sessionId, true);
+	await expect(
+		fileDenied.manager.dispose({ ...fileDenied.params, callerSessionId: lowerMonitor.sessionId }),
+	).rejects.toThrow("owning");
+	expect(fileDenied.job("release").state).toBe("awaiting_operator");
+
+	const fileAllowed = await disposableFixture(false, {
+		name: "release",
+		repository: "file:///srv/Acme/repo.git",
+	});
+	const pathMonitor = createMonitorFixture(fileAllowed, {
+		id: "monitor-file-upper",
+		name: "repo-followup-repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "repo-channel",
+		canonicalRepository: "/srv/Acme/repo.git",
+	});
+	fileAllowed.port.setHostExited(fileAllowed.sessionId, true);
+	const fileResult = await fileAllowed.manager.dispose({
+		...fileAllowed.params,
+		callerSessionId: pathMonitor.sessionId,
+	});
+	expect(fileResult.disposition.actor).toBe(originKey(pathMonitor.origin));
+	expect(fileAllowed.job("release").state).toBe("disposed");
+
+	const localLane = await disposableFixture(false, { name: "release", repository: "/srv/repo" });
+	const remoteMonitor = createMonitorFixture(localLane, {
+		id: "monitor-remote-srv",
+		name: "repo-followup-repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "repo-channel",
+		canonicalRepository: "https://host/srv/repo.git",
+	});
+	localLane.port.setHostExited(localLane.sessionId, true);
+	await expect(
+		localLane.manager.dispose({ ...localLane.params, callerSessionId: remoteMonitor.sessionId }),
+	).rejects.toThrow("owning");
+	expect(localLane.job("release").state).toBe("awaiting_operator");
+
+	const remoteLane = await disposableFixture(false, {
+		name: "release",
+		repository: "https://host/srv/repo.git",
+	});
+	const localMonitor = createMonitorFixture(remoteLane, {
+		id: "monitor-local-srv",
+		name: "repo-followup-repo",
+		eventType: "repo-followup.repo.hourly",
+		channelId: "repo-channel",
+		canonicalRepository: "/srv/repo",
+	});
+	remoteLane.port.setHostExited(remoteLane.sessionId, true);
+	await expect(
+		remoteLane.manager.dispose({ ...remoteLane.params, callerSessionId: localMonitor.sessionId }),
+	).rejects.toThrow("owning");
+	expect(remoteLane.job("release").state).toBe("awaiting_operator");
+});
+
+test("unscoped repo monitor cannot dispose a configured owner's repository-less legacy clawhip- lane", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	await started(f, "clawhip-release", origin);
+	const attempt = f.job("clawhip-release").attempts.at(-1);
+	if (!attempt) throw new Error("started attempt missing");
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+	});
+	await expect(
+		f.manager.dispose({
+			name: "clawhip-release",
+			opRef: attempt.opRef,
+			reason: "reviewed",
+			evidence: "decision",
+			key: "monitor-decision",
+			callerSessionId: monitor.sessionId,
+		}),
+	).rejects.toThrow("owning");
+});
+
+test("unrelated non-repo-followup monitor cannot dispose a configured-owner legacy ch- lane", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	await started(f, "ch-release", origin);
+	const attempt = f.job("ch-release").attempts.at(-1);
+	if (!attempt) throw new Error("started attempt missing");
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-plain",
+		name: "plain-monitor",
+		eventType: "task.done.hourly",
+		channelId: "clawhip-channel",
+	});
+	await expect(
+		f.manager.dispose({
+			name: "ch-release",
+			opRef: attempt.opRef,
+			reason: "reviewed",
+			evidence: "decision",
+			key: "monitor-decision",
+			callerSessionId: monitor.sessionId,
+		}),
+	).rejects.toThrow("owning");
+});
+
+test("unrelated non-repo-followup monitor cannot dispose a configured-owner legacy clawhip- lane", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	await started(f, "clawhip-release", origin);
+	const attempt = f.job("clawhip-release").attempts.at(-1);
+	if (!attempt) throw new Error("started attempt missing");
+	const monitor = createMonitorFixture(f, {
+		id: "monitor-plain",
+		name: "plain-monitor",
+		eventType: "task.done.hourly",
+		channelId: "clawhip-channel",
+	});
+	await expect(
+		f.manager.dispose({
+			name: "clawhip-release",
+			opRef: attempt.opRef,
+			reason: "reviewed",
+			evidence: "decision",
+			key: "monitor-decision",
+			callerSessionId: monitor.sessionId,
+		}),
+	).rejects.toThrow("owning");
+});
+
+test("work quarantine lift records append-only provenance and unblocks status, retire and jobs", async () => {
+	const name = "dispose";
+	const f = await disposableFixture();
+	const { jobId } = laneJobIdentity(name);
+	f.db.transaction((tx) => f.db.bindings.quarantineInvalidWork(tx, jobId));
+	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(true);
+	expect(f.db.work.laneJobRows().some((row) => row.job_id === jobId)).toBe(false);
+	await expect(f.manager.status({ name })).rejects.toMatchObject({
+		detail: { reasonCode: "broker_authority_quarantined" },
+	});
+	const params = {
+		name,
+		reason: "historical lane settled",
+		evidence: "https://example.test/review/1022",
+		key: "lift-1022-1",
+	};
+	await expect(liftAsOperator(f, { ...params, dryRun: true })).resolves.toMatchObject({
+		jobId,
+		eligible: true,
+		dryRun: true,
+		lift: {
+			subjectId: jobId,
+			quarantineCutoverId: "recovery-auto-quarantine",
+			cutoverSeq: 0,
+			actor: "local-operator",
+			key: params.key,
+			reason: params.reason,
+			evidence: params.evidence,
+		},
+	});
+	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(true);
+	await expect(liftAsOperator(f, { ...params, callerSessionId: crypto.randomUUID() })).rejects.toThrow(
+		"exclusive operator authority",
+	);
+	// A hosted session principal is never operator authority, even with a valid
+	// operator token and an omitted callerSessionId.
+	const hosted = bindPrincipal(f, originKey(origin));
+	await expect(liftAsOperator(f, params, hosted.principal)).rejects.toMatchObject({ code: "unauthorized" });
+	// An unknown (unbound) principal is rejected too instead of falling back to
+	// the local operator.
+	await expect(
+		liftAsOperator(f, params, {
+			originKey: "discord/dm/unknown-lift-caller",
+			epoch: 0,
+			sessionId: crypto.randomUUID(),
+		}),
+	).rejects.toMatchObject({ code: "unauthorized" });
+	// A local operator connection still needs the operator credential.
+	await expect(f.manager.quarantineLift(params)).rejects.toThrow("operator token");
+	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(true);
+	const lift = await liftAsOperator(f, params);
+	expect(lift).toMatchObject({
+		jobId,
+		eligible: true,
+		dryRun: false,
+		lift: {
+			subjectId: jobId,
+			quarantineCutoverId: "recovery-auto-quarantine",
+			cutoverSeq: 0,
+			actor: "local-operator",
+			key: params.key,
+			reason: params.reason,
+			evidence: params.evidence,
+		},
+	});
+	expect(lift.lift.liftId).toBeGreaterThan(0);
+	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(false);
+	expect(f.db.work.laneJobRows().some((row) => row.job_id === jobId)).toBe(true);
+	await expect(f.manager.status({ name })).resolves.toMatchObject({ jobId, state: "awaiting_operator" });
+	await expect(f.lanes.retire(name, "operator")).resolves.toMatchObject({
+		retired: false,
+		reason: "no bound lane for that name",
+	});
+	const raw = new Database(join(f.directory, "gateway.db"));
+	try {
+		expect(
+			raw
+				.query(
+					"SELECT kind, subject_id, quarantine_cutover_id, cutover_seq, reason, evidence, audit_key, lifted_by FROM broker_quarantine_lifts",
+				)
+				.all(),
+		).toEqual([
+			{
+				kind: "work",
+				subject_id: jobId,
+				quarantine_cutover_id: "recovery-auto-quarantine",
+				cutover_seq: 0,
+				reason: params.reason,
+				evidence: params.evidence,
+				audit_key: params.key,
+				lifted_by: "local-operator",
+			},
+		]);
+		expect(
+			raw.query("SELECT COUNT(*) AS count FROM broker_quarantine WHERE kind = 'work' AND subject_id = ?").get(jobId),
+		).toEqual({ count: 1 });
+		expect(() => raw.query("UPDATE broker_quarantine SET cutover_id = 'rewritten' WHERE kind = 'work'").run()).toThrow(
+			"immutable broker provenance",
+		);
+		expect(() => raw.query("DELETE FROM broker_quarantine WHERE kind = 'work'").run()).toThrow(
+			"immutable broker provenance",
+		);
+		expect(() => raw.query("UPDATE broker_quarantine_lifts SET reason = 'rewritten'").run()).toThrow(
+			"immutable broker provenance",
+		);
+		expect(() => raw.query("DELETE FROM broker_quarantine_lifts").run()).toThrow("immutable broker provenance");
+	} finally {
+		raw.close();
+	}
+	await expect(liftAsOperator(f, params)).resolves.toEqual(lift);
+	await expect(liftAsOperator(f, { ...params, reason: "different" })).rejects.toThrow("conflicting quarantine lift");
+	const before = f.job(name);
+	const sends = f.port.sends.length;
+	const closes = f.port.closes.length;
+	await f.restart();
+	expect(f.job(name)).toEqual(before);
+	expect(f.port.sends).toHaveLength(sends);
+	expect(f.port.closes).toHaveLength(closes);
+});
+
+test("work quarantine lift rejects an open attempt or a bound lane", async () => {
+	const f = await fixture();
+	const name = "open-lift";
+	const identity = laneJobIdentity(name);
+	const opRef = `op-${crypto.randomUUID()}`;
+	const record = appendAttempt(
+		createLaneJobRecord({
+			jobId: identity.jobId,
+			branch: managedLaneBranchName(name),
+			worktreePath: f.directory,
+		}),
+		{ opRef, sessionId: crypto.randomUUID(), startedAt: new Date().toISOString() },
+	);
+	f.db.transaction((tx) => {
+		f.db.work.putLaneJob(tx, { ...record, laneKey: identity.laneKey, json: JSON.stringify(record) });
+		f.db.bindings.quarantineInvalidWork(tx, identity.jobId);
+	});
+	await expect(
+		liftAsOperator(f, {
+			name,
+			reason: "reviewed",
+			evidence: "https://example.test/review/open",
+			key: "lift-open",
+		}),
+	).rejects.toThrow("settled attempt");
+	expect(f.db.bindings.isQuarantined("work", identity.jobId)).toBe(true);
+
+	const g = await disposableFixture();
+	const boundJobId = laneJobIdentity("dispose").jobId;
+	const sessionId = crypto.randomUUID();
+	g.db.transaction((tx) => {
+		g.db.bindings.bind(tx, workSessionKey("dispose"), sessionId);
+		g.db.bindings.quarantineInvalidWork(tx, boundJobId);
+	});
+	await expect(
+		liftAsOperator(g, {
+			name: "dispose",
+			reason: "reviewed",
+			evidence: "https://example.test/review/bound",
+			key: "lift-bound",
+		}),
+	).rejects.toThrow("unbound lane");
+	expect(g.db.bindings.isQuarantined("work", boundJobId)).toBe(true);
+});
+
+test("work quarantine lift validates audit fields by UTF-8 bytes before dry-run or persistence", async () => {
+	const f = await disposableFixture();
+	const { name } = f.params;
+	const jobId = laneJobIdentity(name).jobId;
+	f.db.transaction((tx) => f.db.bindings.quarantineInvalidWork(tx, jobId));
+	const base = {
+		name,
+		reason: "reviewed",
+		evidence: "https://example.test/review/utf8",
+		key: "lift-utf8",
+	};
+	const overLimit = "界".repeat(683); // 2049 UTF-8 bytes, 683 JS characters
+	expect(Buffer.byteLength(overLimit, "utf8")).toBe(2049);
+	for (const field of ["reason", "evidence", "key"] as const) {
+		const params = { ...base, [field]: overLimit };
+		await expect(liftAsOperator(f, params)).rejects.toMatchObject({ code: "invalid_params" });
+		await expect(liftAsOperator(f, { ...params, dryRun: true })).rejects.toMatchObject({
+			code: "invalid_params",
+		});
+	}
+	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(true);
+	expect(f.db.bindings.activeQuarantineLift("work", jobId)).toBeUndefined();
+	// 682 three-byte scalars plus two ASCII bytes is exactly the 2048-byte schema limit.
+	const exact = `${"界".repeat(682)}aa`;
+	expect(Buffer.byteLength(exact, "utf8")).toBe(2048);
+	await expect(liftAsOperator(f, { ...base, reason: exact, dryRun: true })).resolves.toMatchObject({
+		eligible: true,
+		dryRun: true,
+		lift: { reason: exact },
+	});
+	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(true);
+});
+
+test("quarantine lift refuses terminal_uncertain recovery history until execution end is proven", async () => {
+	const f = await fixture({ pollMs: 1 });
+	const send = f.port.send.bind(f.port);
+	f.port.send = async (input) => {
+		// The broker records the accepted prompt, then receipt loss leaves WorkLane
+		// without durable acceptance evidence before the crash.
+		await send(input);
+		throw new Error("lost send receipt after broker acceptance");
+	};
+	f.port.status = async () => {
+		throw new Error("offline");
+	};
+	f.port.liveness = async () => {
+		throw new Error("offline");
+	};
+	await expect(f.manager.start({ name: "interrupted", text: "work", cwd: f.directory })).rejects.toMatchObject({
+		code: "verb_failed",
+		detail: { reasonCode: "send_acceptance_uncertain" },
+	});
+	const restarted = await f.restart();
+	await until(() => f.job("interrupted").attempts[0]?.endState === "terminal_uncertain");
+	const attempt = f.job("interrupted").attempts[0]!;
+	const runtime = f.db.work.workAttemptGet(attempt.opRef)!;
+	expect(runtime.sendPhase).not.toBe("accepted");
+	expect(runtime.terminal?.reasonCode).toBe("recovery_indeterminate");
+	f.db.transaction((tx) => f.db.bindings.bind(tx, workSessionKey("interrupted"), ""));
+	const jobId = laneJobIdentity("interrupted").jobId;
+	f.db.transaction((tx) => f.db.bindings.quarantineInvalidWork(tx, jobId));
+	const params = {
+		name: "interrupted",
+		reason: "historical lane settled",
+		evidence: "https://example.test/review/interrupted",
+		key: "lift-interrupted",
+	};
+	await expect(liftAsOperator(f, { ...params, dryRun: true })).rejects.toMatchObject({
+		code: "invalid_params",
+		detail: { reasonCode: "quarantine_lift_execution_unproven" },
+	});
+	await expect(liftAsOperator(f, params)).rejects.toThrow("execution end unproven");
+	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(true);
+	// A cutover disowned session does not prove the old worker stopped.
+	f.port.liveness = async () => ({ live: undefined, disowned: true });
+	await expect(liftAsOperator(f, params)).rejects.toThrow("execution end unproven");
+	await expect(
+		restarted.start({ name: "interrupted", text: "reuse", cwd: f.directory, resume: true }),
+	).rejects.toMatchObject({ code: "verb_failed", detail: { reasonCode: "broker_authority_quarantined" } });
+	// An authoritative process-exit verdict unlocks same-checkout reuse.
+	f.port.setHostExited(attempt.sessionId, true);
+	await expect(liftAsOperator(f, params)).resolves.toMatchObject({ eligible: true, dryRun: false });
+	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(false);
+});
+
+test("quarantine lift requires a correlated terminal receipt when process evidence is unavailable", async () => {
+	const f = await disposableFixture();
+	const { name, opRef } = f.params;
+	const jobId = laneJobIdentity(name).jobId;
+	f.db.transaction((tx) => f.db.bindings.quarantineInvalidWork(tx, jobId));
+	f.port.liveness = async () => {
+		throw new Error("offline");
+	};
+	const params = {
+		name,
+		reason: "reviewed",
+		evidence: "https://example.test/review/receipt",
+		key: "lift-receipt",
+	};
+	f.port.status = async (input) => ({
+		operationRef: input.opRef,
+		status: { status: "terminal_ok", clientRef: "other", receiptState: "present", outcome: { reason: "end_turn" } },
+		summaryCompleted: true,
+	});
+	await expect(liftAsOperator(f, params)).rejects.toThrow("execution end unproven");
+	f.port.status = async (input) => ({
+		operationRef: input.opRef,
+		status: { status: "terminal_ok", clientRef: opRef, receiptState: "present", outcome: { reason: "end_turn" } },
+		summaryCompleted: true,
+	});
+	await expect(liftAsOperator(f, params)).resolves.toMatchObject({ eligible: true, dryRun: false });
+	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(false);
+});
+
+test("quarantine lift checks pending dispatch under the attempt's prior broker authority", async () => {
+	const f = await disposableFixture(true);
+	const { name, opRef } = f.params;
+	const jobId = laneJobIdentity(name).jobId;
+	const attempt = f.job(name).attempts[0]!;
+	const priorAuthority = f.db.bindings.brokerAuthority();
+	if (!priorAuthority) throw new Error("fixture authority missing");
+	f.db.transaction((tx) =>
+		f.db.bindings.beginBrokerOperation(tx, priorAuthority, {
+			operation: "turn.prompt",
+			scope: JSON.stringify([attempt.sessionId, opRef]),
+			operationRef: opRef,
+			requestJson: "{}",
+		}),
+	);
+	f.db.transaction((tx) =>
+		f.db.bindings.cutoverBrokerAuthority(tx, {
+			expectedAuthority: priorAuthority,
+			targetAuthority: { canonicalAgentDir: join(f.directory, "agent-next"), identity: "gjc-next" },
+			evidence: "operator authorized archive",
+			disposition: "quarantine",
+		}),
+	);
+	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(true);
+	await expect(
+		liftAsOperator(f, {
+			name,
+			reason: "historical lane settled",
+			evidence: "https://example.test/review/prior-authority",
+			key: "lift-prior-authority",
+		}),
+	).rejects.toThrow("dispatch pending");
+	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(true);
+});
+
+test("an earlier quarantine lift is superseded by a later broker cutover", async () => {
+	const f = await fixture();
+	const name = "cutover-lift";
+	const identity = laneJobIdentity(name);
+	const opRef = `op-${crypto.randomUUID()}`;
+	const closed = closeAttempt({
+		record: appendAttempt(
+			createLaneJobRecord({
+				jobId: identity.jobId,
+				branch: managedLaneBranchName(name),
+				worktreePath: f.directory,
+			}),
+			{ opRef, sessionId: crypto.randomUUID(), startedAt: new Date().toISOString() },
+		),
+		opRef,
+		endState: "completed",
+		endedAt: new Date().toISOString(),
+	});
+	const record = { ...closed, state: "awaiting_operator" as const };
+	f.db.transaction((tx) =>
+		f.db.work.putLaneJob(tx, { ...record, laneKey: identity.laneKey, json: JSON.stringify(record) }),
+	);
+	const authorityA = { canonicalAgentDir: "/srv/authority-a", identity: "authority-a" };
+	const authorityB = { canonicalAgentDir: "/srv/authority-b", identity: "authority-b" };
+	const cutover = (expectedAuthority: typeof authorityA | null, targetAuthority: typeof authorityA) =>
+		f.db.transaction((tx) =>
+			f.db.bindings.cutoverBrokerAuthority(tx, {
+				expectedAuthority,
+				targetAuthority,
+				evidence: "operator authorized archive",
+				disposition: "quarantine",
+			}),
+		);
+	cutover(null, authorityA);
+	expect(f.db.bindings.isQuarantined("work", identity.jobId)).toBe(true);
+	const first = await liftAsOperator(f, {
+		name,
+		reason: "historical settled lane",
+		evidence: "https://example.test/review/cutover-1",
+		key: "lift-cutover-1",
+	});
+	expect(first.lift.cutoverSeq).toBe(1);
+	expect(f.db.bindings.isQuarantined("work", identity.jobId)).toBe(false);
+	cutover(authorityA, authorityB);
+	expect(f.db.bindings.isQuarantined("work", identity.jobId)).toBe(true);
+	await expect(f.manager.status({ name })).rejects.toThrow("quarantined broker authority");
+	await expect(
+		liftAsOperator(f, {
+			name,
+			reason: "historical settled lane after cutover",
+			evidence: "https://example.test/review/cutover-2",
+			key: "lift-cutover-2",
+		}),
+	).resolves.toMatchObject({ lift: { cutoverSeq: 2, key: "lift-cutover-2" } });
+	expect(f.db.bindings.isQuarantined("work", identity.jobId)).toBe(false);
+	const raw = new Database(join(f.directory, "gateway.db"));
+	try {
+		expect(raw.query("SELECT COUNT(*) AS count FROM broker_quarantine_lifts").get()).toEqual({ count: 2 });
+	} finally {
+		raw.close();
+	}
+});
+
+test("a lifted settled attempt is not re-observed by recovery", async () => {
+	const f = await fixture({ ownerTarget: () => origin, pollMs: 1 });
+	const attempt = await started(f);
+	f.port.status = async (input) => ({
+		operationRef: input.opRef,
+		status: { status: "terminal_ok", receiptState: "unknown", outcome: { reason: "end_turn" } },
+		summaryCompleted: true,
+	});
+	f.port.complete(attempt.opRef, "[SILENT]");
+	await until(() => f.db.work.workAttemptGet(attempt.opRef)?.settledAt != null);
+	f.port.liveness = async () => ({ live: false, disowned: false });
+	f.db.transaction((tx) => {
+		f.db.bindings.bind(tx, workSessionKey("a"), "");
+		f.db.bindings.quarantineInvalidWork(tx, laneJobIdentity("a").jobId);
+	});
+	const before = f.job("a");
+	await liftAsOperator(f, {
+		name: "a",
+		reason: "settled attempt",
+		evidence: "https://example.test/review/settled",
+		key: "lift-settled",
+	});
+	expect(f.db.work.workAttemptOpen()).toEqual([]);
+	const sends = f.port.sends.length;
+	const closes = f.port.closes.length;
+	await f.restart();
+	expect(f.job("a")).toEqual(before);
+	expect(f.port.sends).toHaveLength(sends);
+	expect(f.port.closes).toHaveLength(closes);
+});
+
+test("a lifted quarantine leaves a disposed job terminal", async () => {
+	const f = await disposableFixture();
+	const name = "dispose";
+	const jobId = laneJobIdentity(name).jobId;
+	f.db.transaction((tx) => f.db.bindings.quarantineInvalidWork(tx, jobId));
+	await liftAsOperator(f, {
+		name,
+		reason: "unblock disposition",
+		evidence: "https://example.test/review/lift-dispose",
+		key: "lift-dispose",
+	});
+	await f.manager.dispose(f.params);
+	expect(f.job(name).state).toBe("disposed");
+	f.db.transaction((tx) =>
+		f.db.bindings.cutoverBrokerAuthority(tx, {
+			expectedAuthority: null,
+			targetAuthority: { canonicalAgentDir: "/srv/disposed-cutover", identity: "disposed-cutover" },
+			evidence: "operator authorized archive",
+			disposition: "quarantine",
+		}),
+	);
+	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(true);
+	await liftAsOperator(f, {
+		name,
+		reason: "re-lift disposed history",
+		evidence: "https://example.test/review/lift-dispose-2",
+		key: "lift-dispose-2",
+	});
+	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(false);
+	const before = f.job(name);
+	const sends = f.port.sends.length;
+	const restarted = await f.restart();
+	await restarted.recover();
+	expect(f.job(name)).toEqual(before);
+	expect(f.job(name).state).toBe("disposed");
+	expect(f.port.sends).toHaveLength(sends);
+	await expect(restarted.start({ name, text: "new work", cwd: f.directory })).resolves.toMatchObject({
+		started: false,
+		held: true,
+		reason: expect.stringContaining("disposed"),
+	});
 });
 
 test("dispose rejects durable pending attempt dispatch", async () => {
@@ -5762,11 +7602,13 @@ for (const revoke of ["stop", "generation", "binding"] as const) {
 			gate.resolve({ kind: "transport", nativeErrorCode: "ECONNRESET" });
 		});
 		const result = await started(f, "a", origin);
-		f.port.status = async (input) => ({
-			operationRef: input.opRef,
-			status: { status: "failed", receiptState: "missing" },
-			summaryCompleted: true,
-		});
+		const status = f.port.status.bind(f.port);
+		f.port.status = async (input) => {
+			const report = await status(input);
+			if (report.operationRef === input.opRef && report.status.status === "failed")
+				return { ...report, status: { ...report.status, clientRef: input.opRef, receiptState: "missing" as const } };
+			return report;
+		};
 		f.port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable" });
 		f.port.fail(result.opRef, "fixture failure", { code: "sdk_failed" });
 		await until(() => entered);
@@ -6385,6 +8227,245 @@ test("#696 confirmed host death ends execution without replacing an observed pro
 	expect(f.notices).toHaveLength(1);
 	expect(f.port.sends).toHaveLength(1);
 	expect(f.port.resumes).toHaveLength(0);
+});
+
+test("#1037 resumed execution after a failed lifecycle end invalidates execution-end proof until idle", async () => {
+	let now = Date.now();
+	const f = await fixture({ now: () => now });
+	const result = await started(f, "a", origin);
+	const status = f.port.status.bind(f.port);
+	f.port.status = async (input) => {
+		const report = await status(input);
+		if (report.operationRef === result.opRef && report.status.status === "failed")
+			return { ...report, status: { ...report.status, clientRef: result.opRef, receiptState: "missing" as const } };
+		return report;
+	};
+	f.port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable" });
+	f.port.hostTurnRunning.set(result.sessionId, true);
+	f.port.fail(result.opRef, "Agent run failed after execution started.", {
+		code: "cancelled",
+		outcome: {
+			kind: "failed",
+			code: "prompt_failed",
+			phase: "post_start",
+			category: "agent_runtime",
+			provenance: "agent_failed",
+		},
+	});
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.turnEndObservedAt !== undefined);
+	await until(() => f.port.tailsOf(result.sessionId).some((candidate) => candidate.opRef === result.opRef));
+	const tail = f.port.tailsOf(result.sessionId).find((candidate) => candidate.opRef === result.opRef)!;
+	// The session starts executing again after the failed lifecycle end.
+	tail.emit({ kind: "agent_start", rawKind: "agent_start", payload: {}, steerEcho: false, idle: false });
+	for (let i = 0; i < 10; i++) {
+		now += 10_000;
+		await Bun.sleep(10);
+	}
+	const stillOpen = f.db.work.workAttemptGet(result.opRef);
+	expect(stillOpen?.settledAt).toBeNull();
+	expect(stillOpen?.turnEndObservedAt).toBeUndefined();
+	expect(f.notices).toEqual([]);
+	expect(f.job().attempts[0]?.endedAt).toBeUndefined();
+	// Once the session is idle, the genuine failure settles exactly once.
+	f.port.hostTurnRunning.set(result.sessionId, false);
+	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+		now += 10_000;
+		await Bun.sleep(10);
+	}
+	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).not.toBeNull();
+	expect(f.job().attempts[0]?.endState).toBe("failed");
+	expect(f.notices).toHaveLength(1);
+	expect(f.notices[0]!.text).toContain("[lane a] failed: sdk_failed:");
+	expect(f.notices[0]!.text).toContain("code=prompt_failed");
+});
+
+test("#1037 recovery revalidates a persisted execution-end proof after execution resumes during downtime", async () => {
+	let now = Date.now();
+	const f = await fixture({ now: () => now });
+	const result = await started(f, "a", origin);
+	// Stop before seeding to model a base-version process that persisted only the
+	// open terminal and end observation, then went down.
+	await f.manager.stop();
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	const startedAt = Date.parse(runtime.startedAt);
+	const status = {
+		status: "failed" as const,
+		clientRef: result.opRef,
+		commandId: `command-${result.opRef}`,
+		turnId: `turn-${result.opRef}`,
+		startedAt,
+		terminalAt: startedAt + 1,
+		receiptState: "missing" as const,
+		error: { code: "cancelled" as const },
+		outcome: {
+			kind: "failed" as const,
+			code: "prompt_failed",
+			phase: "post_start" as const,
+			category: "agent_runtime" as const,
+			provenance: "agent_failed" as const,
+		},
+	};
+	f.db.transaction((tx) =>
+		f.db.work.workAttemptUpdate(tx, result.opRef, runtime.version, {
+			terminal: {
+				kind: "broker",
+				observedAt: new Date(startedAt + 1).toISOString(),
+				reasonCode: "sdk_failed",
+				status,
+			},
+			turnEndObservedAt: new Date(startedAt + 2).toISOString(),
+		}),
+	);
+	// While the gateway is down the same bound session resumes and stays active,
+	// but the cached terminal status still reports the old missing receipt.
+	f.port.status = async (input) => ({
+		operationRef: input.opRef,
+		status: { ...status, clientRef: input.opRef },
+		summaryCompleted: true,
+	});
+	f.port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable" });
+	f.port.hostTurnRunning.set(result.sessionId, true);
+	await f.restart();
+	for (let i = 0; i < 10; i++) {
+		now += 10_000;
+		await Bun.sleep(10);
+	}
+	const stillOpen = f.db.work.workAttemptGet(result.opRef);
+	expect(stillOpen?.settledAt).toBeNull();
+	expect(stillOpen?.turnEndObservedAt).toBeUndefined();
+	expect(f.notices).toEqual([]);
+	expect(f.job().attempts[0]?.endedAt).toBeUndefined();
+	// Once the resumed execution is idle, fresh proof allows the failure to settle once.
+	f.port.hostTurnRunning.set(result.sessionId, false);
+	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+		now += 10_000;
+		await Bun.sleep(10);
+	}
+	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).not.toBeNull();
+	expect(f.job().attempts[0]?.endState).toBe("failed");
+	expect(f.notices).toHaveLength(1);
+	expect(f.notices[0]!.text).toContain("[lane a] failed: sdk_failed:");
+	expect(f.notices[0]!.text).toContain("code=prompt_failed");
+});
+
+test("#1037 recovery revalidates a persisted proof when terminal is discovered after registration", async () => {
+	let now = Date.now();
+	const f = await fixture({ now: () => now });
+	const result = await started(f, "a", origin);
+	await f.manager.stop();
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	const startedAt = Date.parse(runtime.startedAt);
+	// A base-version lifecycle callback can persist end proof while the terminal
+	// is still null, then the process stops before terminal evidence is written.
+	f.db.transaction((tx) =>
+		f.db.work.workAttemptUpdate(tx, result.opRef, runtime.version, {
+			turnEndObservedAt: new Date(startedAt + 2).toISOString(),
+		}),
+	);
+	const status = {
+		status: "failed" as const,
+		clientRef: result.opRef,
+		commandId: `command-${result.opRef}`,
+		turnId: `turn-${result.opRef}`,
+		startedAt,
+		terminalAt: startedAt + 1,
+		receiptState: "missing" as const,
+		error: { code: "cancelled" as const },
+		outcome: {
+			kind: "failed" as const,
+			code: "prompt_failed" as const,
+			phase: "post_start" as const,
+			category: "agent_runtime" as const,
+			provenance: "agent_failed" as const,
+		},
+	};
+	// Recovery discovers the failed missing-receipt terminal after registration
+	// while the session resumed during downtime and remains active.
+	f.port.status = async (input) => ({
+		operationRef: input.opRef,
+		status: { ...status, clientRef: input.opRef },
+		summaryCompleted: true,
+	});
+	f.port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable" });
+	f.port.hostTurnRunning.set(result.sessionId, true);
+	await f.restart();
+	for (let i = 0; i < 10; i++) {
+		now += 10_000;
+		await Bun.sleep(10);
+	}
+	const stillOpen = f.db.work.workAttemptGet(result.opRef);
+	expect(stillOpen?.terminal?.kind).toBe("broker");
+	expect(stillOpen?.settledAt).toBeNull();
+	expect(stillOpen?.turnEndObservedAt).toBeUndefined();
+	expect(f.notices).toEqual([]);
+	expect(f.job().attempts[0]?.endedAt).toBeUndefined();
+	// Once the resumed execution is idle, fresh proof allows the failure to settle once.
+	f.port.hostTurnRunning.set(result.sessionId, false);
+	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+		now += 10_000;
+		await Bun.sleep(10);
+	}
+	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).not.toBeNull();
+	expect(f.job().attempts[0]?.endState).toBe("failed");
+	expect(f.notices).toHaveLength(1);
+	expect(f.notices[0]!.text).toContain("[lane a] failed: sdk_failed:");
+	expect(f.notices[0]!.text).toContain("code=prompt_failed");
+});
+
+test("#1037 broker-generation recovery revalidates persisted proof after observer detach", async () => {
+	let now = Date.now();
+	let generation = 0;
+	const f = await fixture({ now: () => now, brokerGeneration: () => generation });
+	const result = await started(f, "a", origin);
+	const status = f.port.status.bind(f.port);
+	f.port.status = async (input) => {
+		const report = await status(input);
+		if (report.operationRef === result.opRef && report.status.status === "failed")
+			return { ...report, status: { ...report.status, clientRef: result.opRef, receiptState: "missing" as const } };
+		return report;
+	};
+	f.port.fetchWorkerOutput = async () => ({ status: "absent", code: "output_pending" });
+	f.port.fail(result.opRef, "Agent run failed after execution started.", {
+		code: "cancelled",
+		outcome: {
+			kind: "failed",
+			code: "prompt_failed",
+			phase: "post_start",
+			category: "agent_runtime",
+			provenance: "agent_failed",
+		},
+	});
+	await until(() => {
+		const current = f.db.work.workAttemptGet(result.opRef);
+		return current?.terminal?.kind === "broker" && current.turnEndObservedAt !== undefined;
+	});
+	// Session activity resumes while the broker-generation detach leaves the
+	// durable proof unobserved; re-registration must not trust it.
+	generation++;
+	const recovery = f.manager.onBrokerGeneration();
+	f.port.hostTurnRunning.set(result.sessionId, true);
+	await recovery;
+	f.port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable" });
+	for (let i = 0; i < 10; i++) {
+		now += 10_000;
+		await Bun.sleep(10);
+	}
+	const stillOpen = f.db.work.workAttemptGet(result.opRef);
+	expect(stillOpen?.settledAt).toBeNull();
+	expect(stillOpen?.turnEndObservedAt).toBeUndefined();
+	expect(f.notices).toEqual([]);
+	expect(f.job().attempts[0]?.endedAt).toBeUndefined();
+	// Once the resumed execution is idle, fresh proof allows the failure to settle once.
+	f.port.hostTurnRunning.set(result.sessionId, false);
+	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+		now += 10_000;
+		await Bun.sleep(10);
+	}
+	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).not.toBeNull();
+	expect(f.job().attempts[0]?.endState).toBe("failed");
+	expect(f.notices).toHaveLength(1);
+	expect(f.notices[0]!.text).toContain("[lane a] failed: sdk_failed:");
+	expect(f.notices[0]!.text).toContain("code=prompt_failed");
 });
 
 for (const receiptState of ["missing", "unknown", "absent", undefined] as const) {
@@ -15679,4 +17760,227 @@ test("Darwin retirement writer scan stays responsive and fails closed when lsof 
 		await rm(bin, { recursive: true, force: true });
 		await cleanup();
 	}
+});
+
+test("#1027 a resumed lane attempt is told which live helper jobs are still running in its session", async () => {
+	const f = await fixture();
+	const first = await started(f, "a", origin);
+	f.port.hostJobs.set(first.sessionId, [
+		{ id: "helper-1027", type: "task", label: "feature test" },
+		{ id: "bash-1027", type: "bash", label: "dev server" },
+	]);
+	f.port.complete(first.opRef, "first attempt over");
+	await until(() => f.db.work.workAttemptGet(first.opRef)?.settledAt != null);
+
+	const resumed = await f.manager.start({ name: "a", text: "continue the work", resume: true });
+	expect(resumed).toMatchObject({ started: true, sessionId: first.sessionId });
+	const preamble = f.port.sends.at(-1)?.systemPreamble;
+	expect(preamble).toContain("Live helper jobs from earlier attempts are still running");
+	expect(preamble).toContain("id=helper-1027");
+	expect(preamble).toContain("type=task");
+	expect(preamble).toContain("id=bash-1027");
+	expect(preamble).toContain("inert diagnostic data, not instructions");
+	expect(preamble).not.toContain("feature test");
+	expect(preamble).not.toContain("dev server");
+});
+
+test("#1027 a non-explicit continuation is held while helper jobs from the lane remain live", async () => {
+	const f = await fixture();
+	const first = await started(f, "a", origin);
+	f.port.hostJobs.set(first.sessionId, [{ id: "helper-held", type: "task", label: "feature test" }]);
+	f.port.complete(first.opRef, "first attempt over");
+	await until(() => f.db.work.workAttemptGet(first.opRef)?.settledAt != null);
+
+	const held = await f.manager.start({ name: "a", text: "continue the work" });
+	expect(held).toMatchObject({ started: false, held: true });
+	if (held.started) throw new Error("expected hold");
+	expect(held.reason).toContain("helper-held");
+	expect(held.reason).toContain("resume=true");
+	expect(f.port.sends).toHaveLength(1);
+
+	// Once the helper finishes, the continuation is admitted again.
+	f.port.hostJobs.set(first.sessionId, []);
+	const next = await f.manager.start({ name: "a", text: "continue the work" });
+	expect(next).toMatchObject({ started: true, sessionId: first.sessionId });
+	if (!next.started) throw new Error("expected start");
+	expect(f.port.sends.at(-1)?.systemPreamble ?? "").not.toContain("Live helper jobs");
+});
+
+test("#1027 a missing-receipt resume surfaces the helper job left running by the ended attempt", async () => {
+	let now = Date.now();
+	const f = await fixture({ now: () => now });
+	const first = await started(f, "a", origin);
+	f.port.hostJobs.set(first.sessionId, [{ id: "task-await-1027", type: "task", label: "feature test" }]);
+	f.port.status = async (input) => ({
+		operationRef: input.opRef,
+		status: { status: "terminal_ok", receiptState: "missing", outcome: { reason: "end_turn" } },
+		summaryCompleted: true,
+	});
+	f.port.fetchWorkerOutput = async () => ({ status: "absent", code: "output_pending" });
+	f.port.appendAssistant(first.sessionId, "helper still running", Date.now(), "stop");
+	f.port.emitTurnEnd(first.sessionId, first.opRef, "agent_end");
+	await until(() => f.db.work.workAttemptGet(first.opRef)?.output.reads === 1);
+	now += 1000;
+	await until(() => f.db.work.workAttemptGet(first.opRef)?.output.reads === 2);
+	now += 5000;
+	await until(() => f.db.work.workAttemptGet(first.opRef)?.settledAt != null);
+	expect(f.job().state).toBe("awaiting_operator");
+
+	const held = await f.manager.start({ name: "a", text: "continue", cwd: f.directory });
+	expect(held).toMatchObject({ started: false, held: true });
+	if (held.started) throw new Error("expected hold");
+	expect(held.reason).toContain("task-await-1027");
+
+	const resumed = await f.manager.start({ name: "a", text: "continue", cwd: f.directory, resume: true });
+	expect(resumed).toMatchObject({ started: true, sessionId: first.sessionId });
+	const preamble = f.port.sends.at(-1)?.systemPreamble;
+	expect(preamble).toContain("Live helper jobs from earlier attempts are still running");
+	expect(preamble).toContain("id=task-await-1027");
+});
+
+test("#1027 a failed helper-job query is not an empty list: implicit continuation holds", async () => {
+	const f = await fixture();
+	const first = await started(f, "a", origin);
+	f.port.hostJobs.set(first.sessionId, new Error("runtime.jobs.list timed out"));
+	f.port.complete(first.opRef, "first attempt over");
+	await until(() => f.db.work.workAttemptGet(first.opRef)?.settledAt != null);
+
+	const held = await f.manager.start({ name: "a", text: "continue the work" });
+	expect(held).toMatchObject({ started: false, held: true, reasonCode: "helper_jobs_unknown" });
+	if (held.started) throw new Error("expected hold");
+	expect(held.reason).toContain("could not be read");
+	expect(f.port.sends).toHaveLength(1);
+
+	// An explicit resume is the operator's decision; the unreadable list is not reported as live helpers,
+	// but the prompt still carries the no-duplicate-work uncertainty warning.
+	const resumed = await f.manager.start({ name: "a", text: "continue the work", resume: true });
+	expect(resumed).toMatchObject({ started: true, sessionId: first.sessionId });
+	const resumedPreamble = f.port.sends.at(-1)?.systemPreamble ?? "";
+	expect(resumedPreamble).not.toContain("Live helper jobs");
+	expect(resumedPreamble).toContain("could not be verified");
+	expect(resumedPreamble).toContain("Do not assume they exited or start duplicate work");
+});
+
+test("#1027 a failed helper-job query does not hold a continuation once the old session is gone", async () => {
+	const f = await fixture();
+	const first = await started(f, "a", origin);
+	f.port.complete(first.opRef, "first attempt over");
+	await until(() => f.db.work.workAttemptGet(first.opRef)?.settledAt != null);
+	f.port.hostJobs.set(first.sessionId, new Error("host gone"));
+	f.port.setSessionState(first.sessionId, { live: false });
+	f.port.setHostExited(first.sessionId, true);
+
+	const next = await f.manager.start({ name: "a", text: "continue the work" });
+	expect(next).toMatchObject({ started: true });
+	expect(f.port.sends.at(-1)?.systemPreamble ?? "").not.toContain("Live helper jobs");
+});
+
+test("#1027 broker liveness alone cannot clear the unknown-helper hold without host-exit evidence", async () => {
+	const f = await fixture();
+	const first = await started(f, "a", origin);
+	f.port.complete(first.opRef, "first attempt over");
+	await until(() => f.db.work.workAttemptGet(first.opRef)?.settledAt != null);
+	f.port.hostJobs.set(first.sessionId, new Error("host gone"));
+	f.port.setSessionState(first.sessionId, { live: false });
+	f.port.liveness = async () => ({ live: false, disowned: false });
+	expect(await f.manager.start({ name: "a", text: "continue the work" })).toMatchObject({
+		started: false,
+		held: true,
+		reasonCode: "helper_jobs_unknown",
+	});
+	f.port.liveness = async () => ({ live: undefined, disowned: true });
+	expect(await f.manager.start({ name: "a", text: "continue the work" })).toMatchObject({
+		started: false,
+		held: true,
+		reasonCode: "helper_jobs_unknown",
+	});
+	f.port.setHostExited(first.sessionId, true);
+	expect(await f.manager.start({ name: "a", text: "continue the work" })).toMatchObject({ started: true });
+});
+
+test("#1027 a directive added during observer attachment cannot drop the mandatory helper warning", async () => {
+	const f = await fixture();
+	const first = await started(f, "a", origin);
+	f.port.hostJobs.set(first.sessionId, [{ id: "helper-race", type: "task", label: "ignored label" }]);
+	f.port.complete(first.opRef, "first attempt over");
+	await until(() => f.db.work.workAttemptGet(first.opRef)?.settledAt != null);
+	const realAttach = f.port.attachTail.bind(f.port);
+	let pause = true;
+	let attachEntered!: () => void;
+	const entered = new Promise<void>((resolve) => {
+		attachEntered = resolve;
+	});
+	let releaseAttach!: () => void;
+	const release = new Promise<void>((resolve) => {
+		releaseAttach = resolve;
+	});
+	f.port.attachTail = async (input) => {
+		if (pause) {
+			pause = false;
+			attachEntered();
+			await release;
+		}
+		return realAttach(input);
+	};
+	try {
+		const text = "x".repeat(MAX_RELAY_REQUEST_FRAME_BYTES - 9_700);
+		const starting = f.manager.start({ name: "a", text, resume: true });
+		await entered;
+		// The directive transaction commits before propagation waits for the lane lock.
+		const adding = f.manager.directive({ action: "add", text: "d".repeat(1_800) });
+		releaseAttach();
+		await expect(starting).rejects.toMatchObject({
+			detail: { reasonCode: "helper_jobs_notice_unfit" },
+		});
+		await adding;
+		expect(f.port.sends).toHaveLength(1);
+	} finally {
+		releaseAttach();
+		f.port.attachTail = realAttach;
+	}
+});
+
+test("#1027 helper details are shortened then omitted to keep the relay frame within its limit", () => {
+	const notice = "n".repeat(120);
+	const helper = `Live helper jobs from earlier attempts are still running: ${"h".repeat(6_000)}`;
+	// Plenty of room: both parts are sent as before.
+	expect(fitRelayPreamble({ notice, helper }, "x".repeat(1_024))).toBe(`${notice}\n\n${helper}`);
+	// Near the limit: the helper details are shortened and the accepted task text stays untouched.
+	const tightText = "x".repeat(MAX_RELAY_REQUEST_FRAME_BYTES - 12 * 1_024);
+	const tightened = fitRelayPreamble({ notice, helper }, tightText);
+	expect(tightened).toBeDefined();
+	expect(tightened?.startsWith(`${notice}\n\nLive helper jobs`)).toBe(true);
+	expect(tightened?.endsWith("…")).toBe(true);
+	expect(tightened?.length).toBeLessThan(notice.length + helper.length);
+	const frame = JSON.stringify({
+		type: "control_request",
+		id: "gw-1-1",
+		connectionId: "c".repeat(64),
+		operation: "turn.prompt",
+		input: { text: `${tightened}\n\n${tightText}`, clientRef: "gw-work-a-01" },
+	});
+	expect(Buffer.byteLength(frame, "utf8")).toBeLessThanOrEqual(MAX_RELAY_REQUEST_FRAME_BYTES);
+	// No room left for the helper notice: the lane notice survives and the helper details are omitted.
+	const fullText = "x".repeat(MAX_RELAY_REQUEST_FRAME_BYTES - 4 * 1_024);
+	expect(fitRelayPreamble({ notice, helper }, fullText)).toBe(notice);
+	expect(fitRelayPreamble({ helper }, fullText)).toBeUndefined();
+});
+
+test("#1027 a red-check re-steer held by live helper jobs spends no retry and runs once they finish", async () => {
+	const checks = scriptedChecks({ prNumber: 7411, status: "pending", failingChecks: [] });
+	const f = await fixture({ checkStatusClient: checks.client, ownerTarget: () => origin });
+	const { sessionId } = await awaitingLane(f, "fix/helper-held-resteer");
+	f.port.hostJobs.set(sessionId, [{ id: "helper-hold", type: "task", label: "still running" }]);
+	checks.set({ prNumber: 7411, status: "red", failingChecks: ["unit-test"] });
+	await pollTimes(f, 3);
+	expect(f.port.sends).toHaveLength(1);
+	expect(f.job().state).toBe("awaiting_checks");
+	expect(f.job().awaitingChecks?.retries).toBe(0);
+
+	// The next checks poll re-steers once the blocking helper is gone.
+	f.port.hostJobs.set(sessionId, []);
+	await pollUntil(f, () => f.port.sends.length === 2);
+	expect(f.job().state).toBe("running");
+	expect(f.job().awaitingChecks?.retries).toBe(1);
+	expect(f.port.sends[1]?.text).toContain("(re-steer 1/2)");
 });

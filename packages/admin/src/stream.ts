@@ -20,9 +20,12 @@ export const RETRY_MS = 3_000;
 export const RETRY_DEGRADED_MS = 15_000;
 
 type Client = {
-	readonly write: (chunk: string) => void;
+	readonly write: (chunk: Uint8Array) => void;
 	readonly close: () => void;
 };
+
+const SSE_ENCODER = new TextEncoder();
+const KEEPALIVE_BYTES = SSE_ENCODER.encode(": keepalive\n\n");
 
 export type StreamHubOptions = {
 	/** Full state for a client that just connected or reconnected. */
@@ -36,6 +39,8 @@ export class StreamHub {
 	readonly #options: StreamHubOptions;
 	#keepalive: ReturnType<typeof setInterval> | undefined;
 	#id = 0;
+	#reconciling: Promise<void> | undefined;
+	#reconcilePending = false;
 
 	constructor(options: StreamHubOptions) {
 		this.#options = options;
@@ -47,7 +52,6 @@ export class StreamHub {
 
 	/** Open one SSE response. The initial payload is always a full snapshot. */
 	connect(): Response {
-		const encoder = new TextEncoder();
 		let client: Client | undefined;
 
 		const body = new ReadableStream<Uint8Array>({
@@ -56,8 +60,10 @@ export class StreamHub {
 				client = {
 					write: (chunk) => {
 						if (!open) return;
+						// Drop frame for severely backpressured slow clients instead of accumulating unbounded RAM.
+						if (controller.desiredSize !== null && controller.desiredSize <= -64) return;
 						try {
-							controller.enqueue(encoder.encode(chunk));
+							controller.enqueue(chunk);
 						} catch {
 							open = false;
 							if (client) this.#clients.delete(client);
@@ -77,7 +83,7 @@ export class StreamHub {
 				this.#startKeepalive();
 
 				const retry = this.#options.gatewayReachable() ? RETRY_MS : RETRY_DEGRADED_MS;
-				client.write(`retry: ${retry}\n\n`);
+				client.write(SSE_ENCODER.encode(`retry: ${retry}\n\n`));
 				client.write(this.#frame("snapshot", await this.#options.snapshot()));
 			},
 			cancel: () => {
@@ -102,10 +108,24 @@ export class StreamHub {
 		for (const client of this.#clients) client.write(frame);
 	}
 
-	/** Push a freshly recomputed snapshot to everyone: the reconciliation backstop. */
+	/** Push a freshly recomputed snapshot to everyone: single-flight coalesced so event bursts never stampede RPCs. */
 	async reconcile(): Promise<void> {
 		if (this.#clients.size === 0) return;
-		this.broadcast("snapshot", await this.#options.snapshot());
+		if (this.#reconciling) {
+			this.#reconcilePending = true;
+			await this.#reconciling;
+			return;
+		}
+		this.#reconciling = (async () => {
+			do {
+				this.#reconcilePending = false;
+				if (this.#clients.size === 0) break;
+				this.broadcast("snapshot", await this.#options.snapshot());
+			} while (this.#reconcilePending && this.#clients.size > 0);
+		})().finally(() => {
+			this.#reconciling = undefined;
+		});
+		await this.#reconciling;
 	}
 
 	close(): void {
@@ -115,15 +135,15 @@ export class StreamHub {
 		this.#keepalive = undefined;
 	}
 
-	#frame(event: string, data: unknown): string {
+	#frame(event: string, data: unknown): Uint8Array {
 		this.#id += 1;
-		return `id: ${this.#id}\nevent: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+		return SSE_ENCODER.encode(`id: ${this.#id}\nevent: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 	}
 
 	#startKeepalive(): void {
 		if (this.#keepalive) return;
 		this.#keepalive = setInterval(() => {
-			for (const client of this.#clients) client.write(": keepalive\n\n");
+			for (const client of this.#clients) client.write(KEEPALIVE_BYTES);
 		}, KEEPALIVE_MS);
 		this.#keepalive.unref?.();
 	}

@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
+import { withMainThreadOperation } from "../main-thread-activity";
 
 /** Providers that use rotating OAuth refresh tokens and should not be copied to the broker agent. */
 const ROTATING_OAUTH_PROVIDERS = new Set(["anthropic", "gitlab-duo", "openai-codex"]);
@@ -8,7 +9,7 @@ const ROTATING_OAUTH_PROVIDERS = new Set(["anthropic", "gitlab-duo", "openai-cod
 // definition without IF NOT EXISTS, leading whitespace, or the trailing semicolon, so the
 // exact stored SQL is matched byte-for-byte, including every literal and whitespace character.
 const CANONICAL_AUTH_TRIGGER_NAME = "retire_oauth_rejected_refresh_attempt_on_complete";
-const CANONICAL_AUTH_TRIGGER_SQL = `CREATE TRIGGER retire_oauth_rejected_refresh_attempt_on_complete
+const AUTH_TRIGGER_SQL = `CREATE TRIGGER retire_oauth_rejected_refresh_attempt_on_complete
 \t\t\tAFTER UPDATE OF data ON auth_credentials
 \t\t\tWHEN NEW.credential_type = 'oauth'
 \t\t\t\tAND EXISTS (
@@ -33,6 +34,12 @@ const CANONICAL_AUTH_TRIGGER_SQL = `CREATE TRIGGER retire_oauth_rejected_refresh
 \t\t\t\t\t\tSELECT token_fingerprint FROM oauth_refresh_leases WHERE credential_id = NEW.id
 \t\t\t\t\t);
 \t\t\tEND`;
+// GJC 0.24 creates the same trigger with its body indented one level deeper. A database keeps
+// the text it was created with, so both exact definitions are canonical.
+const CANONICAL_AUTH_TRIGGER_SQL: ReadonlySet<unknown> = new Set([
+	AUTH_TRIGGER_SQL,
+	AUTH_TRIGGER_SQL.replaceAll("\n", "\n\t"),
+]);
 
 export class AgentDatabaseError extends Error {
 	readonly code = "agent_database_invalid";
@@ -48,7 +55,7 @@ export function snapshotAgentDb(source: string, destination: string): void {
 	const sourceDb = new Database(source, { readonly: true });
 	try {
 		const quotedDestination = destination.replaceAll("'", "''");
-		sourceDb.exec(`VACUUM INTO '${quotedDestination}'`);
+		withMainThreadOperation("sqlite.vacuum_into", () => sourceDb.exec(`VACUUM INTO '${quotedDestination}'`));
 	} finally {
 		sourceDb.close();
 	}
@@ -64,7 +71,7 @@ export function snapshotAgentDbWithoutRotatingCredentials(source: string, destin
 	const sourceDb = new Database(source, { readonly: true });
 	try {
 		const quotedDestination = destination.replaceAll("'", "''");
-		sourceDb.exec(`VACUUM INTO '${quotedDestination}'`);
+		withMainThreadOperation("sqlite.vacuum_into", () => sourceDb.exec(`VACUUM INTO '${quotedDestination}'`));
 	} finally {
 		sourceDb.close();
 	}
@@ -115,7 +122,7 @@ function assertSupportedAuthCredentialTriggers(database: Database): void {
 		.query("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND lower(tbl_name) = 'auth_credentials'")
 		.all() as Array<{ name: unknown; sql: unknown }>;
 	for (const trigger of triggers) {
-		if (trigger.name !== CANONICAL_AUTH_TRIGGER_NAME || trigger.sql !== CANONICAL_AUTH_TRIGGER_SQL)
+		if (trigger.name !== CANONICAL_AUTH_TRIGGER_NAME || !CANONICAL_AUTH_TRIGGER_SQL.has(trigger.sql))
 			throw new AgentDatabaseError(
 				`agent.db auth_credentials trigger is not the verified canonical definition name=${String(trigger.name ?? "")}`,
 			);

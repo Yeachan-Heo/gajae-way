@@ -158,4 +158,45 @@ describe("lane_jobs store (migration v10)", () => {
 			database.close();
 		}
 	});
+
+	test("recovery keys leave settled lanes out and keep every actionable one", async () => {
+		const database = await openDatabase();
+		try {
+			const lane = (id: string) =>
+				createLaneJobRecord({
+					jobId: `lanejob-${id}`,
+					branch: `feat/${id}`,
+					worktreePath: `/wt/${id}`,
+					sessionId: SESSION,
+					baselineSha: "0".repeat(40),
+					now: () => new Date(NOW),
+				});
+			const put = (id: string, state: string, patch: object) =>
+				database.transaction((tx) =>
+					database.work.putLaneJob(tx, {
+						jobId: `lanejob-${id}`,
+						laneKey: `work-${id}`,
+						state,
+						lane: lane(id).lane,
+						createdAt: NOW,
+						updatedAt: NOW,
+						json: JSON.stringify({ ...lane(id), state, ...patch }),
+					}),
+				);
+			const open = { opRef: "gw-open", sessionId: SESSION, startedAt: NOW };
+			const ended = { ...open, opRef: "gw-ended", endedAt: NOW, endState: "attempt_ended" };
+			put("settled", "attempt_ended", { attempts: [ended] });
+			put("held", "awaiting_operator", { attempts: [ended] });
+			put("open", "running", { attempts: [ended, open] });
+			put("unbound", "awaiting_operator", { attempts: [] });
+			put("resteer", "awaiting_checks", { attempts: [ended], completionCheck: { pendingResteer: { prompt: "x" } } });
+			put("damaged", "running", { attempts: ["not an attempt"] });
+
+			const keys = database.work.laneJobRecoveryKeys();
+			for (const key of ["work-open", "work-unbound", "work-resteer"]) expect(keys).toContain(key);
+			for (const key of ["work-settled", "work-held"]) expect(keys).not.toContain(key);
+		} finally {
+			database.close();
+		}
+	});
 });

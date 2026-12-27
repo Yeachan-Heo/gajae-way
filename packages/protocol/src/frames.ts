@@ -65,9 +65,12 @@ export type Frame = HelloFrame | NegotiatedFrame | RequestFrame | ResponseFrame 
 
 const FRAME_TYPES: readonly string[] = ["hello", "negotiated", "request", "response", "event", "error"];
 
+const SAFE_UTF16_FRAME_LEN = Math.floor(MAX_FRAME_BYTES / 3);
+const SAFE_UTF16_BUFFER_LEN = Math.floor((MAX_FRAME_BYTES * 2) / 3);
+
 export function encodeFrame(frame: Frame): string {
 	const line = JSON.stringify(frame);
-	if (Buffer.byteLength(line, "utf8") > MAX_FRAME_BYTES) {
+	if (line.length > SAFE_UTF16_FRAME_LEN && Buffer.byteLength(line, "utf8") > MAX_FRAME_BYTES) {
 		throw new ProtocolError("payload_too_large", `frame exceeds ${MAX_FRAME_BYTES} bytes`);
 	}
 	return `${line}\n`;
@@ -75,7 +78,7 @@ export function encodeFrame(frame: Frame): string {
 
 /** Decode one NDJSON line into a Frame; throws typed ProtocolError on garbage. */
 export function decodeFrame(line: string): Frame {
-	if (Buffer.byteLength(line, "utf8") > MAX_FRAME_BYTES) {
+	if (line.length > SAFE_UTF16_FRAME_LEN && Buffer.byteLength(line, "utf8") > MAX_FRAME_BYTES) {
 		throw new ProtocolError("payload_too_large", `frame exceeds ${MAX_FRAME_BYTES} bytes`);
 	}
 	let parsed: unknown;
@@ -99,7 +102,7 @@ export function decodeFrame(line: string): Frame {
 			if (typeof obj.id !== "string" || typeof obj.verb !== "string") {
 				throw new ProtocolError("malformed_frame", "request frame requires string id and verb");
 			}
-			if (Buffer.byteLength(obj.id, "utf8") > MAX_REQUEST_ID_BYTES) {
+			if (obj.id.length * 3 > MAX_REQUEST_ID_BYTES && Buffer.byteLength(obj.id, "utf8") > MAX_REQUEST_ID_BYTES) {
 				throw new ProtocolError("invalid_params", `request id exceeds ${MAX_REQUEST_ID_BYTES} bytes`);
 			}
 			break;
@@ -132,20 +135,28 @@ export class FrameDecoder {
 	#buffer = "";
 
 	feed(chunk: string): Frame[] {
-		this.#buffer += chunk;
-		if (Buffer.byteLength(this.#buffer, "utf8") > MAX_FRAME_BYTES * 2) {
+		this.#buffer = this.#buffer.length === 0 ? chunk : this.#buffer + chunk;
+		if (this.#buffer.length > SAFE_UTF16_BUFFER_LEN && Buffer.byteLength(this.#buffer, "utf8") > MAX_FRAME_BYTES * 2) {
 			this.#buffer = "";
 			throw new ProtocolError("payload_too_large", "stream buffer exceeded frame budget");
 		}
 		const frames: Frame[] = [];
-		let idx: number;
-		// biome-ignore lint/suspicious/noAssignInExpressions: standard splitter loop
-		while ((idx = this.#buffer.indexOf("\n")) >= 0) {
-			const line = this.#buffer.slice(0, idx).trim();
-			this.#buffer = this.#buffer.slice(idx + 1);
-			if (line.length === 0) continue;
-			frames.push(decodeFrame(line));
+		let start = 0;
+		let idx = this.#buffer.indexOf("\n", start);
+		while (idx >= 0) {
+			const line = this.#buffer.slice(start, idx).trim();
+			start = idx + 1;
+			if (line.length > 0) {
+				try {
+					frames.push(decodeFrame(line));
+				} catch (error) {
+					this.#buffer = start >= this.#buffer.length ? "" : this.#buffer.slice(start);
+					throw error;
+				}
+			}
+			idx = this.#buffer.indexOf("\n", start);
 		}
+		if (start > 0) this.#buffer = start >= this.#buffer.length ? "" : this.#buffer.slice(start);
 		return frames;
 	}
 }

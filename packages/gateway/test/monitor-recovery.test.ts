@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -489,17 +490,27 @@ describe("monitor crash-boundary state machine", () => {
 		expect(turns).toBe(1);
 	});
 
-	test("dispatched-stranded rows are reclaimed by reconcile", async () => {
+	test("dispatched-stranded rows without a retained authoring pointer are held for operator resolution", async () => {
 		const {
 			propagator,
 			monitor,
 			database: db,
+			sessionPort,
 		} = await harness(async (_id, text) =>
 			JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "recovered" }))),
 		);
 		const stranded = seedEvent(db, monitor.monitorId, "dispatched", crypto.randomUUID());
 		await propagator.reconcile();
-		expect(stage(db, stranded)).toBe("authored_no_delivery");
+		expect(stage(db, stranded)).toBe("failed_no_retry");
+		expect(db.monitors.eventSettlement(stranded)).toMatchObject({
+			outcome: "side_effects_unverified",
+			committed: false,
+			protocolReason: "protocol_off_contract",
+		});
+		expect(sessionPort.sendAttempts).toHaveLength(0);
+		await propagator.reconcile();
+		expect(stage(db, stranded)).toBe("failed_no_retry");
+		expect(sessionPort.sendAttempts).toHaveLength(0);
 	});
 
 	test("legacy origin-invalid event types terminalize without invoking the session port", async () => {
@@ -1048,10 +1059,18 @@ describe("monitor crash-boundary state machine", () => {
 			{ ownerTarget: { origin: { platform: "loopback", kind: "loopback", conversationId: "loopback" } } },
 		);
 		const eventId = propagator.submit(monitor.monitorId, "memory.canonicalize", { at: "now" });
-		for (let attempt = 0; attempt < 100 && stage(db, eventId) !== "failed"; attempt++) await Bun.sleep(10);
-		expect(stage(db, eventId)).toBe("failed");
+		for (let attempt = 0; attempt < 100 && stage(db, eventId) !== "failed_no_retry"; attempt++) await Bun.sleep(10);
+		// A clean events-axis scan cannot prove the invalid turn wrote nothing on
+		// another axis, so reconcile must not re-author it on its own.
+		expect(stage(db, eventId)).toBe("failed_no_retry");
 		await propagator.reconcile();
+		expect(turns).toBe(1);
+		await expect(
+			propagator.resolve(eventId, "verified the turn transcript and every axis: no committed effect"),
+		).resolves.toEqual({ eventId, done: true, previousStage: "failed_no_retry" });
+		for (let attempt = 0; attempt < 100 && stage(db, eventId) !== "authored"; attempt++) await Bun.sleep(10);
 		expect(stage(db, eventId)).toBe("authored");
+		expect(turns).toBe(2);
 		const event = db.monitors.eventRows().find((row) => row.event_id === eventId);
 		const delivery = db.outbox.rows().find((row) => row.turn_id === event?.batch_id);
 		expect(delivery).toBeDefined();
@@ -1079,7 +1098,7 @@ describe("monitor crash-boundary state machine", () => {
 		const hostileResponse = '[{"eventId":"ghp_attacker_event_id","note":"https://secret.example/token"}]';
 		const { propagator, monitor, database: db } = await harness(async () => hostileResponse);
 		const eventId = propagator.submit(monitor.monitorId, "memory.canonicalize", { at: "now" });
-		for (let attempt = 0; attempt < 100 && stage(db, eventId) !== "failed"; attempt++) await Bun.sleep(10);
+		for (let attempt = 0; attempt < 100 && stage(db, eventId) !== "failed_no_retry"; attempt++) await Bun.sleep(10);
 
 		const failure = db.monitors.failure(eventId);
 		const durable = `${failure?.detail ?? ""} ${JSON.stringify(db.monitors.eventRecovery(eventId))}`;
@@ -3604,7 +3623,7 @@ describe("#702: an exhausted event held on an unresolvable authoring turn", () =
 		expect(sessionPort.sendAttempts).toHaveLength(0);
 	});
 
-	test("pre-v12 pointerless manual event stays blocking after its matching scheduled event is pruned", async () => {
+	test("pre-v12 pointerless manual event holds ambiguous replay after its matching scheduled event is pruned", async () => {
 		home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-910-cross-version-"));
 		database = await Store.open(join(home, "gateway.db"));
 		const db = database;
@@ -3668,26 +3687,15 @@ describe("#702: an exhausted event held on an unresolvable authoring turn", () =
 		});
 		propagators.push(propagator);
 		await propagator.reconcile();
-		expect(stage(db, manualEventId)).toBe("failed");
-		const pointerRaw = db.core.metaGet(`monitor_authoring_turn:${manualEventId}`);
-		expect(pointerRaw).toBeDefined();
-		const pointer = pointerRaw === undefined ? undefined : (JSON.parse(pointerRaw) as { manualCron?: boolean });
-		expect(pointer?.manualCron).toBe(true);
-		const sendsBefore = sessionPort.sendAttempts.length;
-		sessionPort.status = async (input) => ({
-			operationRef: input.opRef,
-			status: { status: "unknown" },
-			summaryCompleted: false,
+		expect(stage(db, manualEventId)).toBe("failed_no_retry");
+		expect(db.monitors.eventSettlement(manualEventId)).toMatchObject({
+			outcome: "side_effects_unverified",
+			committed: false,
+			protocolReason: "protocol_off_contract",
 		});
+		const sendsBefore = sessionPort.sendAttempts.length;
 		await propagator.reconcile();
-		expect(stage(db, manualEventId)).toBe("failed");
-		expect(db.monitors.eventGet(manualEventId)?.dispatch_attempts).toBe(2);
-		expect(db.core.metaGet(`monitor_authoring_turn:${manualEventId}`)).toBe(pointerRaw);
-		expect(db.monitors.failure(manualEventId)?.code).not.toBe("authoring_turn_unresolved");
-		expect(sessionPort.sendAttempts).toHaveLength(sendsBefore);
-		const blocked = propagator.submit(monitorId, "other.tick", { probe: true });
-		expect(db.monitors.eventGet(blocked)?.stage).toBe("skipped");
-		expect(db.monitors.eventGet(blocked)?.skipped_by).toBe(manualEventId);
+		expect(stage(db, manualEventId)).toBe("failed_no_retry");
 		expect(sessionPort.sendAttempts).toHaveLength(sendsBefore);
 	});
 
@@ -5246,4 +5254,120 @@ describe("#827: a raw failed report without a receipt is not a proven failure", 
 		expect(stage(db, held)).toBe("failed");
 		expect(db.monitors.failure(held)?.code).toBe("authoring_result_unreadable");
 	});
+});
+
+test("monitor.inspect hides resolution evidence and monitor.resolve requires positive operator auth", async () => {
+	const { database: db, monitor, sessionPort, propagator } = await harness(async () => "[]");
+	const resolvedEvent = seedEvent(db, monitor.monitorId, "failed_no_retry");
+	const unresolvedEvent = seedEvent(db, monitor.monitorId, "failed_no_retry");
+	const firstEvidence = "TOP-SECRET-RESOLUTION-NOTE-ONE";
+	const secondEvidence = "TOP-SECRET-RESOLUTION-NOTE-TWO";
+	const settlement = {
+		outcome: "side_effects_unverified" as const,
+		committed: false,
+		idempotencyKey: "monitor-event:test",
+		protocolReason: "protocol_unparseable_json" as const,
+		detectedAt: new Date().toISOString(),
+	};
+	db.transaction((tx) => {
+		db.monitors.eventSettlementSet(resolvedEvent, {
+			...settlement,
+			idempotencyKey: `monitor-event:${resolvedEvent}`,
+		});
+		expect(db.monitors.eventOperatorResolve(tx, resolvedEvent, firstEvidence).resolved).toBe(true);
+		db.monitors.eventSettlementSet(unresolvedEvent, {
+			...settlement,
+			idempotencyKey: `monitor-event:${unresolvedEvent}`,
+		});
+	});
+	expect(db.monitors.failure(resolvedEvent)?.detail).not.toContain(firstEvidence);
+	const socketPath = join(home, "operator-auth.sock");
+	const server = await startUnixServer({
+		config: {
+			schemaVersion: 1,
+			home,
+			gjc: { agentDir: join(home, "agent") },
+			configPath: join(home, "config.json"),
+			socketPath,
+			dbPath: join(home, "gateway.db"),
+			logVerbosity: "info",
+		},
+		database: db,
+		sessionPort,
+		onStop: () => {},
+	});
+	let socket: Awaited<ReturnType<typeof Bun.connect>> | undefined;
+	const validToken = "a".repeat(64);
+	const invalidToken = "b".repeat(64);
+	const previousVerifier = process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+	process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = createHash("sha256").update(validToken).digest("hex");
+	try {
+		const frames: Array<Record<string, unknown>> = [];
+		let buffered = "";
+		const connected = await Bun.connect({
+			unix: socketPath,
+			socket: {
+				data(_socket, data) {
+					buffered += Buffer.from(data).toString();
+					const lines = buffered.split("\n");
+					buffered = lines.pop() ?? "";
+					for (const line of lines) if (line) frames.push(JSON.parse(line));
+				},
+			},
+		});
+		socket = connected;
+		const request = async (id: string, verb: string, params?: Record<string, unknown>) => {
+			connected.write(
+				`${JSON.stringify({ v: "0.1", type: "request", id, verb, ...(params === undefined ? {} : { params }) })}\n`,
+			);
+			for (let attempt = 0; attempt < 400; attempt++) {
+				const frame = frames.find((entry) => entry.id === id);
+				if (frame) return frame;
+				await Bun.sleep(5);
+			}
+			throw new Error(`no ${verb} response for ${id}`);
+		};
+		connected.write(`${JSON.stringify({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } })}\n`);
+		const inspected = await request("inspect", "monitor.inspect", { monitorId: monitor.monitorId });
+		expect(inspected.type).toBe("response");
+		expect(JSON.stringify(inspected)).not.toContain(firstEvidence);
+		const inspectedRows = (inspected.result as { recentEvents: Array<Record<string, unknown>> }).recentEvents;
+		const resolvedRow = inspectedRows.find((row) => row.eventId === resolvedEvent);
+		expect(resolvedRow?.settlement).toMatchObject({
+			resolution: { scan: "complete", resolvedAt: expect.any(String) },
+		});
+		expect(
+			(resolvedRow?.settlement as { resolution?: Record<string, unknown> } | undefined)?.resolution,
+		).not.toHaveProperty("evidence");
+
+		const missingToken = await request("resolve-missing", "monitor.resolve", {
+			eventId: unresolvedEvent,
+			evidence: secondEvidence,
+		});
+		expect(missingToken).toMatchObject({ type: "error", error: { code: "unauthorized" } });
+		const invalidTokenFrame = await request("resolve-invalid", "monitor.resolve", {
+			eventId: unresolvedEvent,
+			evidence: secondEvidence,
+			operatorToken: invalidToken,
+		});
+		expect(invalidTokenFrame).toMatchObject({ type: "error", error: { code: "unauthorized" } });
+		const resolved = await request("resolve-valid", "monitor.resolve", {
+			eventId: unresolvedEvent,
+			evidence: secondEvidence,
+			operatorToken: validToken,
+		});
+		expect(resolved).toMatchObject({
+			type: "response",
+			result: { eventId: unresolvedEvent, done: true, previousStage: "failed_no_retry" },
+		});
+		expect(db.monitors.failure(unresolvedEvent)?.detail).not.toContain(secondEvidence);
+		const inspectedAfter = await request("inspect-after", "monitor.inspect", { monitorId: monitor.monitorId });
+		expect(JSON.stringify(inspectedAfter)).not.toContain(secondEvidence);
+		await propagator.reconcile();
+	} finally {
+		if (previousVerifier === undefined) delete process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+		else process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = previousVerifier;
+		await server.stop();
+		socket?.end();
+	}
 });

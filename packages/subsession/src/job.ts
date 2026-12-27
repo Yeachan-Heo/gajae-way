@@ -1073,10 +1073,10 @@ export function transitionToAwaitingChecks(input: AwaitingChecksInput): LaneJobR
 	});
 }
 
-/** Counts one re-steer on red checks; the record stays in its checks cycle. */
+/** Counts one re-steer on the checks cycle; the cycle survives into the started attempt. */
 export function recordChecksRetry(record: LaneJobRecord, at: string): LaneJobRecord {
-	if (record.state !== "awaiting_checks" || !record.awaitingChecks) {
-		throw new LaneJobError(`${record.jobId} is not awaiting checks`);
+	if (!record.awaitingChecks) {
+		throw new LaneJobError(`${record.jobId} has no awaiting checks cycle`);
 	}
 	return Object.freeze({
 		...record,
