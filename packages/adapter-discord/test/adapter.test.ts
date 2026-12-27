@@ -231,6 +231,24 @@ test("maps guild channels, threads, and DMs to canonical Discord origins", () =>
 		conversationId: "dm-1",
 		peerId: "author-1",
 	});
+	expect(
+		discordMessageOrigin({
+			author,
+			channel: { id: "forum-thread", parentId: "forum-1", parent: { type: 15 }, type: 11 },
+		}),
+	).toMatchObject({ kind: "thread", parentId: "forum-1", threadParentType: "forum" });
+	expect(
+		discordMessageOrigin({
+			author,
+			channel: { id: "media-thread", parentId: "media-1", parent: { type: 16 }, type: 11 },
+		}),
+	).toMatchObject({ kind: "thread", parentId: "media-1", threadParentType: "media" });
+	expect(
+		discordMessageOrigin({
+			author,
+			channel: { id: "announcement-thread", parentId: "news-1", parent: { type: 5 }, type: 10 },
+		}),
+	).toMatchObject({ kind: "thread", parentId: "news-1", threadParentType: "announcement" });
 });
 
 test("derives engagement from Discord mentions and recognizes DMs as non-group", () => {

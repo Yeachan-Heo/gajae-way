@@ -207,6 +207,8 @@ export interface GatewayConfigFile {
 	 * Opt-in mirroring of an agent's thread-root summon answer to its parent channel
 	 * root (round scoring reads only the root; summons arrive in a thread). Unset or
 	 * an empty `channels` map means off: no answer is ever mirrored by default.
+	 * Supported parents accept ordinary channel messages (Slack channels and
+	 * Discord text/announcement channels); Discord forum/media parents are refused.
 	 */
 	readonly threadSummonMirror?: ThreadSummonMirrorConfig;
 }

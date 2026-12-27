@@ -112,6 +112,7 @@ function sendThreadMessage(
 	messageId: string,
 	text: string,
 	authorId = SUMMON_AUTHOR,
+	threadParentType?: OriginRef["threadParentType"],
 ): void {
 	client.send({
 		v: "0.1",
@@ -119,7 +120,13 @@ function sendThreadMessage(
 		id: requestId,
 		verb: "chat.send",
 		params: {
-			origin: { platform: "discord", kind: "thread", conversationId: THREAD_ID, parentId: PARENT },
+			origin: {
+				platform: "discord",
+				kind: "thread",
+				conversationId: THREAD_ID,
+				parentId: PARENT,
+				...(threadParentType ? { threadParentType } : {}),
+			},
 			text,
 			messageId,
 			engagement: { mentioned: false, group: true, authorId },
@@ -224,6 +231,24 @@ test("resolveSummonMirrorTarget: a parent configured for mirroring but not an al
 	expect(resolveSummonMirrorTarget(origin, THREAD_ID, SUMMON_AUTHOR, config)).toBeUndefined();
 });
 
+test("resolveSummonMirrorTarget: Discord forum/media parents are refused while text/announcement parents stay supported", () => {
+	const origin: OriginRef = { platform: "discord", kind: "thread", conversationId: THREAD_ID, parentId: PARENT };
+	const config = { channels, threadSummonMirror: mirrorConfig } as GatewayConfig;
+	for (const parentType of ["forum", "media"] as const) {
+		expect(
+			resolveSummonMirrorTarget({ ...origin, threadParentType: parentType }, THREAD_ID, SUMMON_AUTHOR, config),
+		).toBeUndefined();
+	}
+	for (const parentType of ["text", "announcement"] as const) {
+		expect(
+			resolveSummonMirrorTarget({ ...origin, threadParentType: parentType }, THREAD_ID, SUMMON_AUTHOR, config),
+		).toEqual({
+			target: { platform: "discord", kind: "channel", conversationId: PARENT },
+			key: PARENT_KEY,
+		});
+	}
+});
+
 test("resolveSummonMirrorTarget: platform-qualified mirror keys resolve for Slack and Discord", () => {
 	const slackOrigin: OriginRef = {
 		platform: "slack",
@@ -297,6 +322,20 @@ test("resolveSummonMirrorTarget: platform-qualified mirror key wins over a bare 
 });
 
 // --- End to end: the mirror actually ships, once, through the ordinary ledger ---
+
+for (const parentType of ["forum", "media"] as const) {
+	test(`a Discord ${parentType} parent is rejected before any mirror delivery is enqueued`, async () => {
+		const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+		const client = await startGateway(port, mirrorConfig);
+		sendThreadMessage(client, `${parentType}-summon`, THREAD_ID, "무슨 일이야?", SUMMON_AUTHOR, parentType);
+		await eventually(() => port.sends.length >= 1, "summon turn was not sent");
+		const send = port.sends.at(-1)!;
+		port.complete(send.opRef, "부모가 스레드 전용이라 미러링되지 않는 답변");
+		await eventually(() => database!.inbox.nonterminalTurns(THREAD_KEY).length === 0, "summon turn never settled");
+		expect(rows(PARENT_KEY)).toHaveLength(0);
+		expect(parentSends(client)).toHaveLength(0);
+	});
+}
 
 test("a thread-root summon's finished answer is mirrored to the parent channel root, control tokens stripped", async () => {
 	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
@@ -803,6 +842,50 @@ test("actor recovery of a legacy sealed numeric plan mirrors the persisted local
 		0: localId,
 		"summon-mirror": deterministicSummonMirrorDeliveryId(THREAD_KEY, PARENT_KEY),
 	});
+}, 20_000);
+
+test("active recovery of an unsealed partial legacy terminal map mirrors the complete recovered answer, not the stale fragment", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const bind = port.bind.bind(port);
+	const resume = port.resume.bind(port);
+	const client = await startGateway(port, mirrorConfig);
+	const send = await startSummonTurn(port, client);
+	const dbPath = join(directory, "gateway.db");
+	await server!.stop();
+	server = undefined;
+	database = undefined;
+	const localId = deterministicTerminalDeliveryId(THREAD_KEY, THREAD_ID, 0);
+	const seeded = await Store.open(dbPath);
+	try {
+		// A base crash persisted one local numeric claim and its confirmed row
+		// without later parts or a sealed plan. It must not be restored as the
+		// answer while active recovery has the complete answer.
+		seeded.transaction((tx) => {
+			seeded.inbox.claimTerminal(tx, send.opRef, 0, localId);
+			seeded.outbox.create(tx, {
+				deliveryId: localId,
+				turnId: send.opRef,
+				originKey: THREAD_KEY,
+				payloadJson: JSON.stringify({ text: "조각난 이전 답변" }),
+			});
+			seeded.outbox.confirm(tx, localId);
+		});
+	} finally {
+		seeded.close();
+	}
+	port.seedOperation(send.opRef, send.sessionId, "terminal_ok", "완성된 복구 답변");
+	port.bind = bind;
+	port.resume = resume;
+	await startGateway(port, mirrorConfig);
+	await eventually(
+		() => database!.inbox.nonterminalTurns(THREAD_KEY).length === 0,
+		"recovered summon turn never completed",
+		2_000,
+	);
+	const parentRows = rows(PARENT_KEY);
+	expect(parentRows).toHaveLength(1);
+	expect(parentRows[0]!.delivery_id).toBe(deterministicSummonMirrorDeliveryId(THREAD_KEY, PARENT_KEY));
+	expect(JSON.parse(parentRows[0]!.payload_json).text).toBe("완성된 복구 답변");
 }, 20_000);
 
 test("stale reconciliation of a legacy sealed numeric plan creates the summon mirror from persisted local text before completing the trigger", async () => {
