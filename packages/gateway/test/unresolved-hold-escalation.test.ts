@@ -17,7 +17,7 @@ import {
 	UNRESOLVED_HOLD_ESCALATED,
 } from "../src/orchestrator/persona-session";
 import { RelayClosedError, RelayRequestTimeoutError } from "../src/orchestrator/tail-runner";
-import { Store } from "../src/store";
+import { BrokerAuthorityError, Store } from "../src/store";
 import { ScriptedSessionPort, type ScriptedTailHandle } from "./session-port.fake";
 
 let home = "";
@@ -228,7 +228,7 @@ test("a matching exit-receipt acknowledgement is persisted on bounded escalation
 	let failAck = true;
 	f.port.acknowledgeExitReceipt = async (input) => {
 		if (failAck) throw new Error("ack transport failed");
-		await acknowledge(input);
+		return await acknowledge(input);
 	};
 	await f.manager.stop();
 	const restarted = f.startManager();
@@ -249,6 +249,182 @@ test("a matching exit-receipt acknowledgement is persisted on bounded escalation
 		expect(f.db.core.metaGet(ackKey)).toBeUndefined();
 	} finally {
 		await retried.stop();
+	}
+});
+
+test("an unconfirmed exit-receipt acknowledgement survives terminal completion and is retried once (#1043)", async () => {
+	const f = await heldOrigin("terminal-ack-survives", { heldForMs: 11 * MINUTE, live: false });
+	const receipt = f.port.setExitReceipt(f.binding.sessionId, {
+		hostIncarnation: "linux:1001",
+		reason: "process_exited",
+	});
+	const ackKey = `session-exit-receipt-ack:${f.heldOpRef}`;
+	const acknowledge = f.port.acknowledgeExitReceipt.bind(f.port);
+	let failAck = true;
+	let successfulAcks = 0;
+	f.port.acknowledgeExitReceipt = async (input) => {
+		if (failAck) throw new Error("ack transport failed");
+		const acknowledged = await acknowledge(input);
+		if (acknowledged) successfulAcks++;
+		return acknowledged;
+	};
+	await f.manager.stop();
+	const first = f.startManager();
+	try {
+		await first.recover();
+		await until(() => f.port.sends.length === 1);
+		expect(f.db.core.metaGet(ackKey)).toBeDefined();
+		// The held turn settles terminally while its acknowledgement still fails.
+		f.port.setSessionState(f.binding.sessionId, { live: true });
+		f.port.seedAcceptedSend({ sessionId: f.binding.sessionId, repo: "", text: "", opRef: f.heldOpRef });
+		f.port.complete(f.heldOpRef, "late answer");
+		await first.reconcile(f.originKey);
+		await until(() => f.db.inbox.turnRow(f.heldOpRef)?.turn_state === "done");
+		expect(f.db.core.metaGet(ackKey)).toBeDefined();
+		expect(f.port.acknowledgedExitReceipts).not.toContain(receipt.receiptId);
+		expect(successfulAcks).toBe(0);
+		failAck = false;
+		await first.reconcile(f.originKey);
+		await until(() => f.port.acknowledgedExitReceipts.includes(receipt.receiptId));
+		expect(f.db.core.metaGet(ackKey)).toBeUndefined();
+		expect(successfulAcks).toBe(1);
+	} finally {
+		await first.stop();
+	}
+	const restarted = f.startManager();
+	try {
+		await restarted.recover();
+		await restarted.reconcile(f.originKey);
+		expect(successfulAcks).toBe(1);
+		expect(f.db.core.metaGet(ackKey)).toBeUndefined();
+	} finally {
+		await restarted.stop();
+	}
+});
+
+test("an unsupported exit-receipt acknowledgement preserves the durable retry marker (#1043)", async () => {
+	const f = await heldOrigin("terminal-ack-unsupported", { heldForMs: 11 * MINUTE, live: false });
+	const receipt = f.port.setExitReceipt(f.binding.sessionId, {
+		hostIncarnation: "linux:1001",
+		reason: "process_exited",
+	});
+	const ackKey = `session-exit-receipt-ack:${f.heldOpRef}`;
+	// A pinned older GJC runtime or broker without exit-receipt support resolves
+	// false without sending an acknowledgement.
+	let supported = false;
+	const acknowledge = f.port.acknowledgeExitReceipt.bind(f.port);
+	f.port.acknowledgeExitReceipt = async (input) => (supported ? await acknowledge(input) : false);
+	await f.manager.stop();
+	const unsupported = f.startManager();
+	try {
+		await unsupported.recover();
+		await until(() => f.port.sends.length === 1);
+		expect(f.db.core.metaGet(ackKey)).toBeDefined();
+		await unsupported.reconcile(f.originKey);
+		expect(f.db.core.metaGet(ackKey)).toBeDefined();
+		expect(f.port.acknowledgedExitReceipts).not.toContain(receipt.receiptId);
+	} finally {
+		await unsupported.stop();
+	}
+	supported = true;
+	const capable = f.startManager();
+	try {
+		await capable.recover();
+		await until(() => f.port.acknowledgedExitReceipts.includes(receipt.receiptId));
+		expect(f.db.core.metaGet(ackKey)).toBeUndefined();
+	} finally {
+		await capable.stop();
+	}
+});
+
+test("a stale exit-receipt ack marker retired by cutover does not abort origin recovery (#1043)", async () => {
+	const f = await heldOrigin("terminal-ack-cutover", { heldForMs: 11 * MINUTE, live: false });
+	const receipt = f.port.setExitReceipt(f.binding.sessionId, {
+		hostIncarnation: "linux:1001",
+		reason: "process_exited",
+	});
+	const ackKey = `session-exit-receipt-ack:${f.heldOpRef}`;
+	f.port.acknowledgeExitReceipt = async () => {
+		throw new Error("ack transport failed");
+	};
+	await f.manager.stop();
+	const first = f.startManager();
+	try {
+		await first.recover();
+		await until(() => f.port.sends.length === 1);
+		expect(f.db.core.metaGet(ackKey)).toBeDefined();
+	} finally {
+		await first.stop();
+	}
+	f.db.transaction((tx) =>
+		f.db.bindings.cutoverBrokerAuthority(tx, {
+			expectedAuthority: f.db.bindings.authority,
+			targetAuthority: { canonicalAgentDir: join(home, "next-agent"), identity: "next-owner" },
+			evidence: "test stale exit-receipt marker retirement",
+			disposition: "quarantine",
+		}),
+	);
+	expect(f.db.bindings.isRetiredSession(f.binding.sessionId)).toBe(true);
+	let ackAttempts = 0;
+	f.port.acknowledgeExitReceipt = async () => {
+		ackAttempts++;
+		throw new BrokerAuthorityError("unowned_session");
+	};
+	const restarted = f.startManager();
+	try {
+		await restarted.recover();
+		await restarted.reconcile(f.originKey);
+		expect(f.db.core.metaGet(ackKey)).toBeUndefined();
+		expect(f.port.acknowledgedExitReceipts).not.toContain(receipt.receiptId);
+		expect(ackAttempts).toBe(0);
+		expect(
+			f.logs.some(
+				(line) =>
+					line.startsWith("session_exit_receipt_ack_retired") && line.includes("reason=cutover_retired_session"),
+			),
+		).toBe(true);
+	} finally {
+		await restarted.stop();
+	}
+});
+
+test("an unowned-session acknowledgement retires its stale marker and reconcile continues (#1043)", async () => {
+	const f = await heldOrigin("terminal-ack-unowned", { heldForMs: 11 * MINUTE, live: false });
+	f.port.setExitReceipt(f.binding.sessionId, {
+		hostIncarnation: "linux:1001",
+		reason: "process_exited",
+	});
+	const ackKey = `session-exit-receipt-ack:${f.heldOpRef}`;
+	f.port.acknowledgeExitReceipt = async () => {
+		throw new Error("ack transport failed");
+	};
+	await f.manager.stop();
+	const first = f.startManager();
+	try {
+		await first.recover();
+		await until(() => f.port.sends.length === 1);
+		expect(f.db.core.metaGet(ackKey)).toBeDefined();
+	} finally {
+		await first.stop();
+	}
+	let ackAttempts = 0;
+	f.port.acknowledgeExitReceipt = async () => {
+		ackAttempts++;
+		throw new BrokerAuthorityError("unowned_session");
+	};
+	const restarted = f.startManager();
+	try {
+		await restarted.recover();
+		await restarted.reconcile(f.originKey);
+		expect(f.db.core.metaGet(ackKey)).toBeUndefined();
+		expect(ackAttempts).toBeGreaterThan(0);
+		expect(
+			f.logs.some(
+				(line) => line.startsWith("session_exit_receipt_ack_retired") && line.includes("reason=unowned_session"),
+			),
+		).toBe(true);
+	} finally {
+		await restarted.stop();
 	}
 });
 
