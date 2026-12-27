@@ -77,6 +77,7 @@ import {
 	type RecoveryCursorState,
 	type RecoveryDeadLetter,
 	type RecoveryDeadLetterDigest,
+	type RecoveryDelivery,
 	type RecoveryFailureClass,
 	RecoveryGate,
 	recordAcknowledged,
@@ -1596,9 +1597,7 @@ export async function startDiscordAdapter(config: LoadedDiscordAdapterConfig): P
 				);
 			} catch (error) {
 				if (error instanceof DiscordThreadContextBackfillError) {
-					console.error(
-						`Discord thread context backfill failed message=${message.id}: ${error.message}; left for recovery.`,
-					);
+					void gateway.recoverAfterLiveBackfillFailure(message.id as string, error);
 				} else {
 					// The shared helper sanitizes its failure; omit its details here as a
 					// final guard against a signed CDN URL reaching logs. No text fallback.
@@ -1949,6 +1948,7 @@ export class ReconnectingGateway {
 	#recovering = false;
 	#retryTimer: ReturnType<typeof setTimeout> | undefined;
 	#retryAttempt = 0;
+	#recoveryRetryRequested = false;
 	readonly #unreadableRecoveryTargets = new Map<string, number>();
 	#recoverableIds = new Set<string>();
 	#appOwnerIds: readonly string[] | undefined;
@@ -2131,6 +2131,7 @@ export class ReconnectingGateway {
 			return;
 		}
 		this.#recovering = true;
+		this.#recoveryRetryRequested = false;
 		// A pass counts as complete only when every non-quarantined target finished cleanly.
 		// Permission-dead targets are still probed on reconnect, but stop driving a 60s error loop.
 		let completed = false;
@@ -2180,7 +2181,9 @@ export class ReconnectingGateway {
 			);
 		} finally {
 			this.#recovering = false;
-			if (completed) this.cancelRecoveryRetry();
+			const retryRequested = this.#recoveryRetryRequested;
+			this.#recoveryRetryRequested = false;
+			if (completed && !retryRequested) this.cancelRecoveryRetry();
 			else this.scheduleRecoveryRetry();
 			// A resolved pass means its progress is on disk. Persists stay fire-and-forget
 			// during the pass, then the pass joins the chain before reporting completion.
@@ -2217,6 +2220,109 @@ export class ReconnectingGateway {
 		this.#retryAttempt = 0;
 		if (this.#retryTimer) clearTimeout(this.#retryTimer);
 		this.#retryTimer = undefined;
+	}
+
+	/**
+	 * Runs one message through the recovery attempt budget, terminal accounting and
+	 * dead-lettering shared by normal recovery and joined-thread context backfill.
+	 */
+	private async deliverWithRecoveryBudget(
+		message: DiscordInboundMessage,
+		conversationId: string,
+		label: string,
+		attempt: () => Promise<RecoveredSendResult>,
+		terminalLocalImage: () => boolean,
+		onImageFailure: (failure: DiscordImagePreparationError) => void,
+		holdTerminalDiscard = true,
+	): Promise<RecoveryDelivery> {
+		let failure: RecoveryFailureClass = "write-path-unknown";
+		let summary = "unclassified chat.send failure";
+		for (let attemptNumber = 1; attemptNumber <= RECOVERY_MAX_ATTEMPTS; attemptNumber++) {
+			let result: RecoveredSendResult;
+			try {
+				result = await attempt();
+			} catch (error) {
+				if (error instanceof DiscordThreadContextBackfillError) {
+					console.error(`${label} thread context backfill failed message=${message.id}: ${error.message}; retrying.`);
+					result = { verdict: "unavailable", failure: "retryable", summary: error.message };
+				} else {
+					const imageFailure =
+						error instanceof DiscordImagePreparationError ? error : new DiscordImagePreparationError("retryable");
+					onImageFailure(imageFailure);
+					console.error(
+						`${label} image preparation ${imageFailure.disposition} failure message=${message.id}; no text-only send will be attempted.`,
+					);
+					result = {
+						verdict: "unavailable",
+						failure: imageFailure.disposition === "terminal" ? "terminal-message" : "retryable",
+						summary: imageFailure.disposition === "terminal" ? "image input rejected" : "image download failed",
+					};
+				}
+			}
+			if (result.verdict !== "unavailable") {
+				this.forgetAttempts(message.id);
+				return result.verdict;
+			}
+			failure = result.failure;
+			summary = result.summary;
+			// Cross-pass accounting: a message alternating terminal and transient
+			// failures still converges on its budget instead of blocking its channel.
+			this.noteAttempt(message.id, conversationId, failure, summary);
+			if (attemptNumber < RECOVERY_MAX_ATTEMPTS)
+				await this.sleep(RECOVERY_ATTEMPT_BACKOFF_MS * 2 ** (attemptNumber - 1));
+		}
+		if (terminalLocalImage() && (this.#cursors?.attempts[message.id]?.terminalAttempts ?? 0) >= RECOVERY_MAX_ATTEMPTS) {
+			this.flushCursors();
+			const attempts = this.#cursors?.attempts[message.id]?.terminalAttempts ?? RECOVERY_MAX_ATTEMPTS;
+			this.deadLetter({
+				messageId: message.id,
+				conversationId,
+				classification: "terminal-message",
+				attempts,
+				at: new Date().toISOString(),
+				summary: "image input rejected",
+			});
+			this.forgetAttempts(message.id);
+			console.error(
+				`${label} rejected image message ${message.id} in channel ${conversationId} after ${attempts} terminal preparation failures; dead-lettered without chat.send.`,
+			);
+			// Unlike a gateway terminal rejection, no later successful send is
+			// needed to prove the write path: local image validation is decisive.
+			return "skip";
+		}
+		this.flushCursors();
+		const terminalAttempts = this.#cursors?.attempts[message.id]?.terminalAttempts ?? 0;
+		// Out of per-pass budget. A discard is only *proposed* here, and only with
+		// per-payload evidence (terminal classification) sustained across passes.
+		// recoverConversation still refuses to commit it until a later message lands,
+		// so a contract regression that fails every message discards nothing.
+		if (failure === "terminal-message" && terminalAttempts >= RECOVERY_MAX_ATTEMPTS) {
+			if (holdTerminalDiscard) {
+				console.error(
+					`${label} proposes discarding message ${message.id} in channel ${conversationId} after ${terminalAttempts} terminal message failures (${summary}); held until a later message proves the write path works.`,
+				);
+				return "discard-candidate";
+			}
+			// Joined-thread context is optional and never advances the recovery cursor, so
+			// there is no persistent watermark to protect: dead-letter and keep going.
+			this.deadLetter({
+				messageId: message.id,
+				conversationId,
+				classification: "terminal-message",
+				attempts: terminalAttempts,
+				at: new Date().toISOString(),
+				summary,
+			});
+			this.forgetAttempts(message.id);
+			console.error(
+				`${label} rejected message ${message.id} in channel ${conversationId} after ${terminalAttempts} terminal message failures (${summary}); dead-lettered and continuing.`,
+			);
+			return "skip";
+		}
+		console.error(
+			`${label} holding message ${message.id} in channel ${conversationId} after ${RECOVERY_MAX_ATTEMPTS} failed chat.send attempts (${failure}: ${summary}); cursor stays behind it and the pass retries with backoff.`,
+		);
+		return "unavailable";
 	}
 
 	/** Recovers one conversation and discovers child threads when this is a configured parent. */
@@ -2272,12 +2378,12 @@ export class ReconnectingGateway {
 				let imageFailure: DiscordImagePreparationError | undefined;
 				let preparationDone = false;
 				const origin = discordMessageOrigin(message);
-				let failure: RecoveryFailureClass = "write-path-unknown";
-				let summary = "unclassified chat.send failure";
-				for (let attempt = 1; attempt <= RECOVERY_MAX_ATTEMPTS; attempt++) {
-					let result: RecoveredSendResult;
-					try {
-						result = await this.requestPrepared(message.id, async () => {
+				return this.deliverWithRecoveryBudget(
+					message,
+					channelId,
+					"Discord recovery",
+					() =>
+						this.requestPrepared(message.id, async () => {
 							if (!preparationDone && imageFailure?.disposition !== "terminal") {
 								preparedImages = await this.prepareImages(message);
 								imageFailure = undefined;
@@ -2291,75 +2397,12 @@ export class ReconnectingGateway {
 								};
 							const replyOrigin = await this.prepareThreadOrigin(message, engagement, origin);
 							return this.requestRecovered(message.id, replyOrigin, text, engagement, preparedImages?.images);
-						});
-					} catch (error) {
-						if (error instanceof DiscordThreadContextBackfillError) {
-							console.error(
-								`Discord recovery thread context backfill failed message=${message.id}: ${error.message}; retrying.`,
-							);
-							result = { verdict: "unavailable", failure: "retryable", summary: error.message };
-						} else {
-							imageFailure =
-								error instanceof DiscordImagePreparationError ? error : new DiscordImagePreparationError("retryable");
-							console.error(
-								`Discord recovery image preparation ${imageFailure.disposition} failure message=${message.id}; no text-only send will be attempted.`,
-							);
-							result = {
-								verdict: "unavailable",
-								failure: imageFailure.disposition === "terminal" ? "terminal-message" : "retryable",
-								summary: imageFailure.disposition === "terminal" ? "image input rejected" : "image download failed",
-							};
-						}
-					}
-					if (result.verdict !== "unavailable") {
-						this.forgetAttempts(message.id);
-						return result.verdict;
-					}
-					failure = result.failure;
-					summary = result.summary;
-					// Cross-pass accounting: a message alternating terminal and transient
-					// failures still converges on its budget instead of blocking its channel.
-					this.noteAttempt(message.id, channelId, failure, summary);
-					if (attempt < RECOVERY_MAX_ATTEMPTS) await this.sleep(RECOVERY_ATTEMPT_BACKOFF_MS * 2 ** (attempt - 1));
-				}
-				if (
-					imageFailure?.disposition === "terminal" &&
-					(this.#cursors?.attempts[message.id]?.terminalAttempts ?? 0) >= RECOVERY_MAX_ATTEMPTS
-				) {
-					this.flushCursors();
-					const attempts = this.#cursors?.attempts[message.id]?.terminalAttempts ?? RECOVERY_MAX_ATTEMPTS;
-					this.deadLetter({
-						messageId: message.id,
-						conversationId: channelId,
-						classification: "terminal-message",
-						attempts,
-						at: new Date().toISOString(),
-						summary: "image input rejected",
-					});
-					this.forgetAttempts(message.id);
-					console.error(
-						`Discord recovery rejected image message ${message.id} in channel ${channelId} after ${attempts} terminal preparation failures; dead-lettered without chat.send.`,
-					);
-					// Unlike a gateway terminal rejection, no later successful send is
-					// needed to prove the write path: local image validation is decisive.
-					return "skip";
-				}
-				this.flushCursors();
-				const terminalAttempts = this.#cursors?.attempts[message.id]?.terminalAttempts ?? 0;
-				// Out of per-pass budget. A discard is only *proposed* here, and only with
-				// per-payload evidence (terminal classification) sustained across passes.
-				// recoverConversation still refuses to commit it until a later message lands,
-				// so a contract regression that fails every message discards nothing.
-				if (failure === "terminal-message" && terminalAttempts >= RECOVERY_MAX_ATTEMPTS) {
-					console.error(
-						`Discord recovery proposes discarding message ${message.id} in channel ${channelId} after ${terminalAttempts} terminal message failures (${summary}); held until a later message proves the write path works.`,
-					);
-					return "discard-candidate";
-				}
-				console.error(
-					`Discord recovery holding message ${message.id} in channel ${channelId} after ${RECOVERY_MAX_ATTEMPTS} failed chat.send attempts (${failure}: ${summary}); cursor stays behind it and the pass retries with backoff.`,
+						}),
+					() => imageFailure?.disposition === "terminal",
+					(failure) => {
+						imageFailure = failure;
+					},
 				);
-				return "unavailable";
 			},
 			onDiscard: (message) => {
 				const ledger = this.#cursors?.attempts[message.id];
@@ -2456,8 +2499,20 @@ export class ReconnectingGateway {
 			console.log(`Discord recovery re-admitted conversation ${conversationId} after history became readable.`);
 	}
 
+	/**
+	 * Live ingress hands a retryable joined-thread backfill failure here so the same
+	 * process schedules recovery instead of waiting for a reconnect.
+	 */
+	async recoverAfterLiveBackfillFailure(messageId: string, error: unknown): Promise<void> {
+		console.error(
+			`Discord thread context backfill failed message=${messageId}: ${error instanceof Error ? error.message : String(error)}; left for recovery.`,
+		);
+		await this.recoverMissedMessages();
+	}
+
 	/** Re-runs recovery after a backoff so a paused or truncated gap keeps draining. */
 	private scheduleRecoveryRetry(): void {
+		if (this.#recovering) this.#recoveryRetryRequested = true;
 		if (this.#retryTimer) return;
 		const delay = Math.min(RECOVERY_RETRY_MAX_MS, RECOVERY_RETRY_BASE_MS * 2 ** Math.min(this.#retryAttempt++, 6));
 		console.log(`Discord recovery retrying in ${delay}ms.`);
@@ -2802,12 +2857,19 @@ export class ReconnectingGateway {
 	 * sees them and can stay silent when another bot already answered.
 	 */
 	private async backfillJoinedThreadContext(threadOrigin: OriginRef, trigger: DiscordInboundMessage): Promise<void> {
+		await this.ensureCursors();
 		let fetched: unknown;
 		try {
 			fetched = await this.discord.channels.fetch(threadOrigin.conversationId);
 		} catch (error) {
+			const detail = error instanceof Error ? error.message : String(error);
+			if (!isPermanentDiscordUnreadable(error)) {
+				throw new DiscordThreadContextBackfillError(
+					`Discord joined thread ${threadOrigin.conversationId} context backfill failed: context fetch failed: ${detail}`,
+				);
+			}
 			console.error(
-				`Discord joined thread ${threadOrigin.conversationId} context fetch failed: ${error instanceof Error ? error.message : String(error)}`,
+				`Discord joined thread ${threadOrigin.conversationId} context fetch failed: ${detail}; answering without thread context.`,
 			);
 			return;
 		}
@@ -2865,39 +2927,58 @@ export class ReconnectingGateway {
 					return "unavailable";
 				}
 				if (decision.engaged) return "skip";
-				let sent: RecoveredSendResult;
-				try {
-					sent = await this.requestPrepared(existing.id, async () => {
-						const prepared = await this.prepareImages(existing);
-						return this.requestInboundResult(
-							existing.id,
-							threadOrigin,
-							text,
-							{ ...engagement, contextOnly: true },
-							receivedAt,
-							undefined,
-							undefined,
-							prepared.images,
-						);
-					});
-				} catch (error) {
-					console.error(
-						`Discord joined thread ${threadOrigin.conversationId} context backfill preparation failed for message ${existing.id}: ${error instanceof Error ? error.message : String(error)}; no text-only context send was attempted.`,
-					);
-					sendFailed = true;
-					return "unavailable";
-				}
-				if (sent.verdict === "acked") return "acked";
-				if (sent.verdict === "duplicate") return "duplicate";
-				sendFailed = true;
-				return "unavailable";
+				let preparedImages: { readonly images: PromptImage[] } | undefined;
+				let imageFailure: DiscordImagePreparationError | undefined;
+				let preparationDone = false;
+				const verdict = await this.deliverWithRecoveryBudget(
+					existing,
+					threadOrigin.conversationId,
+					`Discord joined thread ${threadOrigin.conversationId} context backfill`,
+					() =>
+						this.requestPrepared(existing.id, async () => {
+							if (!preparationDone && imageFailure?.disposition !== "terminal") {
+								preparedImages = await this.prepareImages(existing);
+								imageFailure = undefined;
+								preparationDone = true;
+							}
+							if (imageFailure)
+								return {
+									verdict: "unavailable",
+									failure: imageFailure.disposition === "terminal" ? "terminal-message" : "retryable",
+									summary: imageFailure.disposition === "terminal" ? "image input rejected" : "image download failed",
+								};
+							return this.requestInboundResult(
+								existing.id,
+								threadOrigin,
+								text,
+								{ ...engagement, contextOnly: true },
+								receivedAt,
+								undefined,
+								undefined,
+								preparedImages?.images,
+								{ suppressReconnectOnTerminal: true },
+							);
+						}),
+					() => imageFailure?.disposition === "terminal",
+					(failure) => {
+						imageFailure = failure;
+					},
+					false,
+				);
+				if (verdict === "unavailable") sendFailed = true;
+				return verdict;
 			},
 		});
 		if (outcome.fetchError) {
-			console.error(
-				`Discord joined thread ${threadOrigin.conversationId} context backfill could not read history: ${outcome.fetchError}`,
+			if (outcome.fetchErrorPermanent) {
+				console.error(
+					`Discord joined thread ${threadOrigin.conversationId} context backfill could not read history: ${outcome.fetchError}; answering without thread context.`,
+				);
+				return;
+			}
+			throw new DiscordThreadContextBackfillError(
+				`Discord joined thread ${threadOrigin.conversationId} context backfill failed: could not read history: ${outcome.fetchError}`,
 			);
-			return;
 		}
 		if (outcome.truncated) {
 			console.error(
@@ -3009,6 +3090,7 @@ export class ReconnectingGateway {
 		 */
 		messageChannelId?: string,
 		images?: readonly PromptImage[],
+		options?: { readonly suppressReconnectOnTerminal?: boolean },
 	): Promise<RecoveredSendResult> {
 		await this.ensureCursors();
 		if (origin.platform === "discord" && origin.kind === "dm") {
@@ -3059,9 +3141,9 @@ export class ReconnectingGateway {
 				console.error(
 					`Discord chat.send failed message=${messageId} channel=${origin.conversationId}: ${summarizeRecoveryFailure(error)}; left for recovery.`,
 				);
-				this.scheduleReconnect();
 				failure = classifyRecoveryFailure(error);
 				summary = summarizeRecoveryFailure(error);
+				if (!(options?.suppressReconnectOnTerminal && failure === "terminal-message")) this.scheduleReconnect();
 				return "unavailable";
 			}
 		});

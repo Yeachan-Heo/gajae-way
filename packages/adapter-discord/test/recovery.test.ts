@@ -554,9 +554,9 @@ afterEach(() => {
 	for (const gateway of gateways.splice(0)) gateway.cancelRecoveryRetry();
 });
 
-/** Fake gateway client + one fake Discord channel behind a real ReconnectingGateway. */
-function wiredGateway(
-	channel: RecoverableChannel,
+/** Fake gateway client + custom Discord channel fetch behind a real ReconnectingGateway. */
+function gatewayWithDiscord(
+	discord: { channels: { fetch: (id: string) => Promise<unknown> } },
 	client: { request: (verb: string, params?: unknown) => Promise<unknown> },
 	cursorPath: string,
 	channels: Record<string, Record<string, never>> = { "channel-1": {} },
@@ -565,7 +565,7 @@ function wiredGateway(
 ): ReconnectingGateway {
 	const gateway = new ReconnectingGateway(
 		"socket",
-		{ channels: { fetch: async () => channel } },
+		discord as never,
 		{ tokenFile: "token", token: "redacted", configPath: "config", channels } as never,
 		undefined,
 		undefined,
@@ -579,6 +579,48 @@ function wiredGateway(
 	);
 	gateways.push(gateway);
 	return gateway;
+}
+
+/** Fake gateway client + one fake Discord channel behind a real ReconnectingGateway. */
+function wiredGateway(
+	channel: RecoverableChannel,
+	client: { request: (verb: string, params?: unknown) => Promise<unknown> },
+	cursorPath: string,
+	channels: Record<string, Record<string, never>> = { "channel-1": {} },
+	getBotUser: () => unknown = () => bot,
+	prepareImages?: typeof prepareDiscordImages,
+): ReconnectingGateway {
+	return gatewayWithDiscord(
+		{ channels: { fetch: async () => channel } },
+		client,
+		cursorPath,
+		channels,
+		getBotUser,
+		prepareImages,
+	);
+}
+
+function joinRaceTrigger(id: string, content = `<@${bot.id}> check the thread`) {
+	const trigger = message(id, { content });
+	(trigger as unknown as { startThread: () => Promise<{ id: string }> }).startThread = async () => {
+		throw Object.assign(new Error("Thread already created"), { code: 160004 });
+	};
+	return trigger;
+}
+
+function nonEngagingReply(
+	id: string,
+	content: string,
+	triggerId: string,
+	overrides: Partial<DiscordInboundMessage> = {},
+): DiscordInboundMessage {
+	return message(id, {
+		content,
+		author: { id: "helper-bot", bot: true },
+		channel: { id: triggerId, type: 11, parentId: "channel-1" } as never,
+		mentions: { has: () => false },
+		...overrides,
+	});
 }
 
 /**
@@ -1619,6 +1661,424 @@ test("a live thread reply overlapping joined-thread backfill keeps its own turn"
 	} finally {
 		release();
 	}
+});
+
+test("joined-thread backfill rejects a transient thread fetch retryably and succeeds on retry", async () => {
+	const cursorPath = join(home, "joined-thread-transient-fetch", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const replyId = snowflakeFromTimestamp(now - 30_000);
+	const trigger = joinRaceTrigger(triggerId);
+	const reply = nonEngagingReply(replyId, "helper reply", triggerId);
+	const thread = Object.assign(fakeChannel([reply]), { id: triggerId, parentId: "channel-1" });
+	let threadFetches = 0;
+	const discord = {
+		channels: {
+			fetch: async (id: string) => {
+				if (id !== triggerId) throw new Error(`unexpected channel ${id}`);
+				threadFetches++;
+				if (threadFetches === 1) throw Object.assign(new Error("HTTP 503"), { status: 503 });
+				return thread;
+			},
+		},
+	};
+	const sends: Array<Record<string, unknown>> = [];
+	const gateway = gatewayWithDiscord(
+		discord,
+		{
+			request: async (verb, params) => {
+				if (verb === "chat.send") sends.push(params as Record<string, unknown>);
+				if (verb === "chat.preflight") return { engaged: false };
+				return { engaged: false };
+			},
+		},
+		cursorPath,
+	);
+	const engagement = decideInbound(trigger, bot, undefined);
+	if (!engagement) throw new Error("expected mention engagement");
+	await expect(gateway.prepareThreadOrigin(trigger, engagement, channelOrigin)).rejects.toThrow(
+		"context backfill failed",
+	);
+	expect(sends).toEqual([]);
+	const origin = await gateway.prepareThreadOrigin(trigger, engagement, channelOrigin);
+	expect(origin).toMatchObject({ kind: "thread", conversationId: triggerId, parentId: "channel-1" });
+	expect(threadFetches).toBe(2);
+	expect(sends).toHaveLength(1);
+	expect(sends[0]).toMatchObject({ messageId: replyId, engagement: { contextOnly: true } });
+});
+
+test("joined-thread backfill rejects a transient history-page failure retryably and succeeds on retry", async () => {
+	const cursorPath = join(home, "joined-thread-transient-history", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const replyId = snowflakeFromTimestamp(now - 30_000);
+	const trigger = joinRaceTrigger(triggerId);
+	const reply = nonEngagingReply(replyId, "helper reply", triggerId);
+	const thread = Object.assign(fakeChannel([reply]), { id: triggerId, parentId: "channel-1" });
+	let historyFetches = 0;
+	const originalFetch = thread.messages.fetch;
+	thread.messages.fetch = async (options) => {
+		historyFetches++;
+		if (historyFetches === 1) throw Object.assign(new Error("HTTP 503"), { status: 503 });
+		return originalFetch(options);
+	};
+	const sends: Array<Record<string, unknown>> = [];
+	const gateway = wiredGateway(
+		thread,
+		{
+			request: async (verb, params) => {
+				if (verb === "chat.send") sends.push(params as Record<string, unknown>);
+				if (verb === "chat.preflight") return { engaged: false };
+				return { engaged: false };
+			},
+		},
+		cursorPath,
+	);
+	const engagement = decideInbound(trigger, bot, undefined);
+	if (!engagement) throw new Error("expected mention engagement");
+	await expect(gateway.prepareThreadOrigin(trigger, engagement, channelOrigin)).rejects.toThrow(
+		"context backfill failed",
+	);
+	expect(sends).toEqual([]);
+	const origin = await gateway.prepareThreadOrigin(trigger, engagement, channelOrigin);
+	expect(origin).toMatchObject({ kind: "thread", conversationId: triggerId, parentId: "channel-1" });
+	expect(historyFetches).toBe(2);
+	expect(sends).toHaveLength(1);
+	expect(sends[0]).toMatchObject({ messageId: replyId, engagement: { contextOnly: true } });
+});
+
+test("joined-thread backfill answers without context when the thread fetch is permanently unreadable", async () => {
+	const cursorPath = join(home, "joined-thread-permanent-fetch", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const trigger = joinRaceTrigger(triggerId);
+	const logs: string[] = [];
+	const originalError = console.error;
+	console.error = (...parts: unknown[]) => void logs.push(parts.map(String).join(" "));
+	try {
+		const sends: unknown[] = [];
+		const gateway = gatewayWithDiscord(
+			{
+				channels: {
+					fetch: async () => {
+						throw Object.assign(new Error("Missing Access"), { code: 50_013, status: 403 });
+					},
+				},
+			},
+			{
+				request: async (verb, params) => {
+					if (verb === "chat.send") sends.push(params);
+					return { engaged: false };
+				},
+			},
+			cursorPath,
+		);
+		const engagement = decideInbound(trigger, bot, undefined);
+		if (!engagement) throw new Error("expected mention engagement");
+		const origin = await gateway.prepareThreadOrigin(trigger, engagement, channelOrigin);
+		expect(origin).toMatchObject({ kind: "thread", conversationId: triggerId });
+		expect(sends).toEqual([]);
+		expect(logs.some((line) => line.includes("context fetch failed") && line.includes("Missing Access"))).toBe(true);
+	} finally {
+		console.error = originalError;
+	}
+});
+
+test("joined-thread backfill answers without context when thread history is permanently unreadable", async () => {
+	const cursorPath = join(home, "joined-thread-permanent-history", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const trigger = joinRaceTrigger(triggerId);
+	const thread = Object.assign(fakeChannel([]), { id: triggerId, parentId: "channel-1" });
+	thread.messages.fetch = async () => {
+		throw Object.assign(new Error("Missing Access"), { code: 50_013, status: 403 });
+	};
+	const logs: string[] = [];
+	const originalError = console.error;
+	console.error = (...parts: unknown[]) => void logs.push(parts.map(String).join(" "));
+	try {
+		const sends: unknown[] = [];
+		const gateway = wiredGateway(
+			thread,
+			{
+				request: async (verb, params) => {
+					if (verb === "chat.send") sends.push(params);
+					return { engaged: false };
+				},
+			},
+			cursorPath,
+		);
+		const engagement = decideInbound(trigger, bot, undefined);
+		if (!engagement) throw new Error("expected mention engagement");
+		const origin = await gateway.prepareThreadOrigin(trigger, engagement, channelOrigin);
+		expect(origin).toMatchObject({ kind: "thread", conversationId: triggerId });
+		expect(sends).toEqual([]);
+		expect(logs.some((line) => line.includes("could not read history") && line.includes("Missing Access"))).toBe(true);
+	} finally {
+		console.error = originalError;
+	}
+});
+
+test("joined-thread backfill dead-letters a terminal image reply and still sends later replies and the trigger", async () => {
+	const cursorPath = join(home, "joined-thread-terminal-image", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const imageId = snowflakeFromTimestamp(now - 45_000);
+	const validId = snowflakeFromTimestamp(now - 30_000);
+	const trigger = joinRaceTrigger(triggerId);
+	const imageReply = nonEngagingReply(imageId, "see attached", triggerId, {
+		attachments: [{ name: "photo.png", contentType: "image/png", url: "https://cdn.discordapp.com/photo" }],
+	});
+	const validReply = nonEngagingReply(validId, "valid follow-up", triggerId);
+	const thread = Object.assign(fakeChannel([imageReply, validReply]), { id: triggerId, parentId: "channel-1" });
+	const sends: Array<Record<string, unknown>> = [];
+	const prepareImages: typeof prepareDiscordImages = async (inbound) => {
+		if (String((inbound as { id?: string }).id) === imageId)
+			throw new DiscordImagePreparationError("terminal", "Discord messages support at most 4 images.");
+		return { images: [] };
+	};
+	const gateway = wiredGateway(
+		thread,
+		{
+			request: async (verb, params) => {
+				if (verb === "chat.preflight") return { engaged: false };
+				if (verb === "chat.send") sends.push(params as Record<string, unknown>);
+				return { engaged: false };
+			},
+		},
+		cursorPath,
+		undefined,
+		() => bot,
+		prepareImages,
+	);
+	const engagement = decideInbound(trigger, bot, undefined);
+	if (!engagement) throw new Error("expected mention engagement");
+	const origin = await gateway.prepareThreadOrigin(trigger, engagement, channelOrigin);
+	expect(origin).toMatchObject({ kind: "thread", conversationId: triggerId });
+	expect(sends).toHaveLength(1);
+	expect(sends[0]).toMatchObject({ messageId: validId, engagement: { contextOnly: true } });
+	const triggerSent = await gateway.requestInboundResult(
+		trigger.id,
+		origin,
+		trigger.content,
+		engagement,
+		undefined,
+		undefined,
+		"channel-1",
+	);
+	expect(triggerSent.verdict).toBe("acked");
+	expect(sends.map((params) => params.messageId)).toEqual([validId, triggerId]);
+	expect(sends.some((params) => params.messageId === imageId)).toBe(false);
+	expect(gateway.deadLetters).toEqual([
+		expect.objectContaining({
+			messageId: imageId,
+			conversationId: triggerId,
+			classification: "terminal-message",
+			summary: "image input rejected",
+		}),
+	]);
+});
+
+test("joined-thread backfill dead-letters a terminal context-only send and still sends later replies and the trigger", async () => {
+	const cursorPath = join(home, "joined-thread-terminal-send", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const terminalId = snowflakeFromTimestamp(now - 45_000);
+	const validId = snowflakeFromTimestamp(now - 30_000);
+	const trigger = joinRaceTrigger(triggerId);
+	const terminalReply = nonEngagingReply(terminalId, "too large for the gateway", triggerId);
+	const validReply = nonEngagingReply(validId, "valid follow-up", triggerId);
+	const thread = Object.assign(fakeChannel([terminalReply, validReply]), {
+		id: triggerId,
+		parentId: "channel-1",
+	});
+	const terminalAttempts: string[] = [];
+	const sends: Array<Record<string, unknown>> = [];
+	const gateway = wiredGateway(
+		thread,
+		{
+			request: async (verb, params) => {
+				if (verb === "chat.preflight") return { engaged: false };
+				if (verb === "chat.send") {
+					const payload = params as { messageId?: string; engagement?: { contextOnly?: boolean } };
+					if (payload.messageId === terminalId) {
+						terminalAttempts.push(terminalId);
+						throw Object.assign(new Error("message too long"), { code: "payload_too_large" });
+					}
+					sends.push(params as Record<string, unknown>);
+					return { engaged: payload.engagement?.contextOnly !== true, turnId: "turn-1" };
+				}
+				return {};
+			},
+		},
+		cursorPath,
+	);
+	const engagement = decideInbound(trigger, bot, undefined);
+	if (!engagement) throw new Error("expected mention engagement");
+	const origin = await gateway.prepareThreadOrigin(trigger, engagement, channelOrigin);
+	expect(origin).toMatchObject({ kind: "thread", conversationId: triggerId });
+	expect(terminalAttempts).toHaveLength(RECOVERY_MAX_ATTEMPTS);
+	expect(sends.map((params) => params.messageId)).toEqual([validId]);
+	const triggerSent = await gateway.requestInboundResult(
+		trigger.id,
+		origin,
+		trigger.content,
+		engagement,
+		undefined,
+		undefined,
+		"channel-1",
+	);
+	expect(triggerSent.verdict).toBe("acked");
+	expect(sends.map((params) => params.messageId)).toEqual([validId, triggerId]);
+	expect(gateway.deadLetters).toEqual([
+		expect.objectContaining({
+			messageId: terminalId,
+			conversationId: triggerId,
+			classification: "terminal-message",
+		}),
+	]);
+});
+
+test("joined-thread backfill still sends the trigger when the only thread reply is terminally rejected", async () => {
+	const cursorPath = join(home, "joined-thread-terminal-only", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const terminalId = snowflakeFromTimestamp(now - 30_000);
+	const trigger = joinRaceTrigger(triggerId);
+	const terminalReply = nonEngagingReply(terminalId, "too large for the gateway", triggerId);
+	const thread = Object.assign(fakeChannel([terminalReply]), { id: triggerId, parentId: "channel-1" });
+	const sends: Array<Record<string, unknown>> = [];
+	const gateway = wiredGateway(
+		thread,
+		{
+			request: async (verb, params) => {
+				if (verb === "chat.preflight") return { engaged: false };
+				if (verb === "chat.send") {
+					const payload = params as { messageId?: string };
+					if (payload.messageId === terminalId)
+						throw Object.assign(new Error("message too long"), { code: "payload_too_large" });
+					sends.push(params as Record<string, unknown>);
+					return { engaged: true, turnId: "turn-1" };
+				}
+				return {};
+			},
+		},
+		cursorPath,
+	);
+	const engagement = decideInbound(trigger, bot, undefined);
+	if (!engagement) throw new Error("expected mention engagement");
+	const origin = await gateway.prepareThreadOrigin(trigger, engagement, channelOrigin);
+	expect(origin).toMatchObject({ kind: "thread", conversationId: triggerId });
+	const triggerSent = await gateway.requestInboundResult(
+		trigger.id,
+		origin,
+		trigger.content,
+		engagement,
+		undefined,
+		undefined,
+		"channel-1",
+	);
+	expect(triggerSent.verdict).toBe("acked");
+	expect(sends.map((params) => params.messageId)).toEqual([triggerId]);
+	expect(gateway.deadLetters).toEqual([
+		expect.objectContaining({
+			messageId: terminalId,
+			conversationId: triggerId,
+			classification: "terminal-message",
+			attempts: RECOVERY_MAX_ATTEMPTS,
+		}),
+	]);
+});
+
+test("a live mention whose joined-thread backfill fails transiently schedules a recovery retry and answers once", async () => {
+	const cursorPath = join(home, "joined-thread-live-retry", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const replyId = snowflakeFromTimestamp(now - 30_000);
+	const trigger = message(triggerId, { content: `<@${bot.id}> check the thread` });
+	(trigger as unknown as { startThread: () => Promise<{ id: string }> }).startThread = async () => {
+		throw Object.assign(new Error("Thread already created"), { code: 160004 });
+	};
+	const reply = nonEngagingReply(replyId, "helper reply", triggerId);
+	const thread = Object.assign(fakeChannel([reply]), { id: triggerId, parentId: "channel-1" });
+	const parent = Object.assign(fakeChannel([trigger]), { id: "channel-1", type: 0 });
+	let failingThreadFetches = 1 + RECOVERY_MAX_ATTEMPTS;
+	const discord = {
+		channels: {
+			fetch: async (id: string) => {
+				if (id === "channel-1") return parent;
+				if (id === triggerId) {
+					if (failingThreadFetches > 0) {
+						failingThreadFetches--;
+						throw Object.assign(new Error("HTTP 503"), { status: 503 });
+					}
+					return thread;
+				}
+				return undefined;
+			},
+		},
+	};
+	const sends: Array<Record<string, unknown>> = [];
+	const request = async (verb: string, params?: unknown) => {
+		if (verb === "gateway.status") return {};
+		if (verb === "chat.preflight") return { engaged: false };
+		if (verb === "chat.send") {
+			const payload = params as { messageId?: string; engagement?: { contextOnly?: boolean } };
+			sends.push(params as Record<string, unknown>);
+			return { engaged: payload.engagement?.contextOnly !== true, turnId: "turn-1" };
+		}
+		return {};
+	};
+	const prepareImages = async () => ({ images: [] });
+	const gateway = gatewayWithDiscord(discord, { request }, cursorPath, undefined, () => bot, prepareImages);
+	const engagement = decideInbound(trigger, bot, undefined);
+	if (!engagement) throw new Error("expected mention engagement");
+	let liveFailure: unknown;
+	try {
+		await gateway.requestPrepared(
+			trigger.id,
+			async () => {
+				const prepared = await prepareImages();
+				const origin = await gateway.prepareThreadOrigin(trigger, engagement, channelOrigin);
+				return gateway.requestInboundResult(
+					trigger.id,
+					origin,
+					trigger.content,
+					engagement,
+					undefined,
+					undefined,
+					"channel-1",
+					prepared.images,
+				);
+			},
+			true,
+		);
+	} catch (error) {
+		liveFailure = error;
+	}
+	expect(String(liveFailure)).toContain("context backfill failed");
+	expect(sends).toEqual([]);
+	await gateway.recoverAfterLiveBackfillFailure(trigger.id, liveFailure);
+	expect(sends).toEqual([]);
+	expect(gateway.recoveryRetryPending).toBe(true);
+	for (let attempt = 0; attempt < 300 && !sends.some((params) => params.messageId === triggerId); attempt++)
+		await Bun.sleep(10);
+	const triggerSends = sends.filter((params) => params.messageId === triggerId);
+	expect(triggerSends).toHaveLength(1);
+	expect(triggerSends[0]).toMatchObject({
+		origin: {
+			platform: "discord",
+			kind: "thread",
+			conversationId: triggerId,
+			parentId: "channel-1",
+			threadVisibility: "public",
+		},
+	});
+	expect(sends.find((params) => params.messageId === replyId)).toMatchObject({
+		engagement: { contextOnly: true },
+	});
+	await Bun.sleep(100);
+	expect(sends.filter((params) => params.messageId === triggerId)).toHaveLength(1);
 });
 
 test("thread rename runs once when live and recovery share the same message id", async () => {
