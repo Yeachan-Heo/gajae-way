@@ -8,11 +8,16 @@ import {
 	type ChatHistoryEntry,
 	type ChatMessagePayload,
 	type ChatProgressPayload,
+	type ChatSendParams,
 	type EngagementContext,
+	encodeFrame,
+	MAX_FRAME_BYTES,
 	type OriginRef,
 	PRESENCE_ALL_MARKERS,
+	PROFILE_VERSION,
 	type PresenceState,
 	type PromptImage,
+	ProtocolError,
 	presenceInitial,
 	presenceMarkersFor,
 	presenceTransition,
@@ -72,13 +77,13 @@ import {
 	RECOVERY_ATTEMPT_BACKOFF_MS,
 	RECOVERY_MAX_ATTEMPTS,
 	RECOVERY_MAX_PAGES,
+	RECOVERY_PAGE_LIMIT,
 	RECOVERY_RETRY_BASE_MS,
 	RECOVERY_RETRY_MAX_MS,
 	type RecoverableChannel,
 	type RecoveryCursorState,
 	type RecoveryDeadLetter,
 	type RecoveryDeadLetterDigest,
-	type RecoveryDelivery,
 	type RecoveryFailureClass,
 	RecoveryGate,
 	recordAcknowledged,
@@ -1597,14 +1602,10 @@ export async function startDiscordAdapter(config: LoadedDiscordAdapterConfig): P
 					},
 					true,
 				);
-			} catch (error) {
-				if (error instanceof DiscordImagePreparationError) {
-					// The shared helper sanitizes its failure; omit its details here as a
-					// final guard against a signed CDN URL reaching logs. No text fallback.
-					console.error(`Discord image preparation failed message=${message.id}; no chat.send was issued.`);
-				} else {
-					console.error(`Discord inbound preparation failed message=${message.id}; no chat.send was issued.`);
-				}
+			} catch {
+				// The shared helper sanitizes its failure; omit its details here as a
+				// final guard against a signed CDN URL reaching logs. No text fallback.
+				console.error(`Discord image preparation failed message=${message.id}; no chat.send was issued.`);
 			}
 		});
 	});
@@ -1952,7 +1953,6 @@ export class ReconnectingGateway {
 	#recovering = false;
 	#retryTimer: ReturnType<typeof setTimeout> | undefined;
 	#retryAttempt = 0;
-	#recoveryRetryRequested = false;
 	readonly #unreadableRecoveryTargets = new Map<string, number>();
 	#recoverableIds = new Set<string>();
 	#appOwnerIds: readonly string[] | undefined;
@@ -2135,7 +2135,6 @@ export class ReconnectingGateway {
 			return;
 		}
 		this.#recovering = true;
-		this.#recoveryRetryRequested = false;
 		// A pass counts as complete only when every non-quarantined target finished cleanly.
 		// Permission-dead targets are still probed on reconnect, but stop driving a 60s error loop.
 		let completed = false;
@@ -2185,9 +2184,7 @@ export class ReconnectingGateway {
 			);
 		} finally {
 			this.#recovering = false;
-			const retryRequested = this.#recoveryRetryRequested;
-			this.#recoveryRetryRequested = false;
-			if (completed && !retryRequested) this.cancelRecoveryRetry();
+			if (completed) this.cancelRecoveryRetry();
 			else this.scheduleRecoveryRetry();
 			// A resolved pass means its progress is on disk. Persists stay fire-and-forget
 			// during the pass, then the pass joins the chain before reporting completion.
@@ -2458,7 +2455,6 @@ export class ReconnectingGateway {
 
 	/** Re-runs recovery after a backoff so a paused or truncated gap keeps draining. */
 	private scheduleRecoveryRetry(): void {
-		if (this.#recovering) this.#recoveryRetryRequested = true;
 		if (this.#retryTimer) return;
 		const delay = Math.min(RECOVERY_RETRY_MAX_MS, RECOVERY_RETRY_BASE_MS * 2 ** Math.min(this.#retryAttempt++, 6));
 		console.log(`Discord recovery retrying in ${delay}ms.`);
@@ -2828,56 +2824,53 @@ export class ReconnectingGateway {
 		};
 		for (let attempt = 1; attempt <= RECOVERY_MAX_ATTEMPTS; attempt++) {
 			let fetched: unknown;
+			let page: unknown;
 			try {
 				fetched = await this.discord.channels.fetch(threadOrigin.conversationId);
+				if (!isRecoverableChannel(fetched)) return fallback("deleted, no access, or not a text channel");
+				// One bounded page of the newest messages, like Discord's REST default direction.
+				page = await fetched.messages.fetch({ limit: RECOVERY_PAGE_LIMIT });
 			} catch (error) {
 				const detail = error instanceof Error ? error.message : String(error);
-				if (isPermanentDiscordUnreadable(error)) return fallback(detail);
-				if (attempt === RECOVERY_MAX_ATTEMPTS) return fallback(detail);
+				if (isPermanentDiscordUnreadable(error) || attempt === RECOVERY_MAX_ATTEMPTS) return fallback(detail);
 				await this.sleep(RECOVERY_ATTEMPT_BACKOFF_MS * 2 ** (attempt - 1));
 				continue;
 			}
-			if (!isRecoverableChannel(fetched)) return fallback("deleted, no access, or not a text channel");
 			const botUser = this.getBotUser();
 			const entries: ChatHistoryEntry[] = [];
-			const outcome = await recoverConversation(fetched, {
-				// Every reply in a message-started thread was created after its starter,
-				// whose id is the thread id, so this walks the whole thread up to the page bound.
-				cursor: threadOrigin.conversationId,
-				nowMs: Date.now(),
-				skipEmptyContent: false,
-				deliver: async (existing) => {
-					// The thread id is the parent trigger message id; the gateway already shows
-					// it as the thread root. Only replies are history for the first turn.
-					if (existing.id === threadOrigin.conversationId || existing.id === trigger.id) return "skip";
-					const engagement = decideInbound(existing, botUser, this.config.channels);
-					if (!engagement) return "skip";
-					const text = describeInboundBody(existing);
-					if (text === "") return "skip";
-					const receivedAt =
-						typeof existing.createdTimestamp === "number"
-							? new Date(existing.createdTimestamp).toISOString()
-							: new Date().toISOString();
-					entries.push({
-						messageId: existing.id,
-						...(engagement.authorId ? { authorId: engagement.authorId } : {}),
-						...(engagement.authorName ? { authorName: engagement.authorName } : {}),
-						...(engagement.authorIsBot ? { authorIsBot: true } : {}),
-						body: text,
-						receivedAt,
-					});
-					return "skip";
-				},
-			});
-			if (outcome.fetchError) {
-				if (outcome.fetchErrorPermanent || attempt === RECOVERY_MAX_ATTEMPTS) return fallback(outcome.fetchError);
-				await this.sleep(RECOVERY_ATTEMPT_BACKOFF_MS * 2 ** (attempt - 1));
-				continue;
-			}
-			if (outcome.truncated) {
-				console.error(
-					`Discord joined thread ${threadOrigin.conversationId} history snapshot hit the ${RECOVERY_MAX_PAGES}-page bound; newest replies may be missing from the first turn.`,
-				);
+			const replies = collectionValues(page)
+				.filter((value): value is { readonly id: string } => {
+					const id = (value as { readonly id?: unknown } | null)?.id;
+					return typeof id === "string" && /^\d+$/.test(id);
+				})
+				.sort((left, right) => {
+					const leftId = BigInt(left.id);
+					const rightId = BigInt(right.id);
+					return leftId < rightId ? -1 : leftId > rightId ? 1 : 0;
+				})
+				.slice(-RECOVERY_PAGE_LIMIT);
+			for (const value of replies) {
+				const existing = value as DiscordInboundMessage;
+				if (typeof existing?.id !== "string") continue;
+				// The thread id is the parent trigger message id; the gateway already shows
+				// it as the thread root. Only replies are history for the first turn.
+				if (existing.id === threadOrigin.conversationId || existing.id === trigger.id) continue;
+				const engagement = decideInbound(existing, botUser, this.config.channels);
+				if (!engagement) continue;
+				const text = describeInboundBody(existing);
+				if (text === "") continue;
+				const receivedAt =
+					typeof existing.createdTimestamp === "number"
+						? new Date(existing.createdTimestamp).toISOString()
+						: new Date().toISOString();
+				entries.push({
+					messageId: existing.id,
+					...(engagement.authorId ? { authorId: engagement.authorId } : {}),
+					...(engagement.authorName ? { authorName: engagement.authorName } : {}),
+					...(engagement.authorIsBot ? { authorIsBot: true } : {}),
+					body: text,
+					receivedAt,
+				});
 			}
 			return entries;
 		}
@@ -3007,16 +3000,22 @@ export class ReconnectingGateway {
 			try {
 				// The gateway acknowledges engagement before running the turn, so typing starts only for
 				// turns that will actually produce a reply and never outlives the delivery that clears it.
-				result = await client.request<{ engaged?: boolean; turnId?: string | null }>("chat.send", {
-					origin,
-					text,
-					engagement,
-					messageId,
-					...(receivedAt ? { receivedAt } : {}),
-					...(voice ? { voice: true } : {}),
-					...(images?.length ? { images } : {}),
-					...(history?.length ? { history } : {}),
-				});
+				result = await client.request<{ engaged?: boolean; turnId?: string | null }>(
+					"chat.send",
+					boundedChatHistory(
+						{
+							origin,
+							text,
+							engagement,
+							messageId,
+							...(receivedAt ? { receivedAt } : {}),
+							...(voice ? { voice: true } : {}),
+							...(images?.length ? { images } : {}),
+						},
+						history,
+						`Discord chat.send message=${messageId} channel=${origin.conversationId}`,
+					),
+				);
 				// No recovery-watermark write here on purpose: a live message is no evidence that
 				// the older messages behind it were ever backfilled (issue #33).
 				// The gateway's engagement decision is authoritative: every turn it admits
@@ -3082,15 +3081,21 @@ export class ReconnectingGateway {
 				return "unavailable";
 			}
 			try {
-				response = await client.request<{ engaged?: boolean; turnId?: string | null }>("chat.send", {
-					origin,
-					text,
-					engagement,
-					messageId,
-					recovery: true,
-					...(images?.length ? { images } : {}),
-					...(history?.length ? { history } : {}),
-				});
+				response = await client.request<{ engaged?: boolean; turnId?: string | null }>(
+					"chat.send",
+					boundedChatHistory(
+						{
+							origin,
+							text,
+							engagement,
+							messageId,
+							recovery: true,
+							...(images?.length ? { images } : {}),
+						},
+						history,
+						`Discord chat.send message=${messageId} channel=${origin.conversationId}`,
+					),
+				);
 				return "acked";
 			} catch (error) {
 				failure = classifyRecoveryFailure(error);
@@ -3185,6 +3190,53 @@ interface RecoveryThreadManagerLike {
 		readonly type: "public" | "private";
 		readonly limit: number;
 	}): Promise<{ readonly threads: unknown; readonly hasMore?: boolean }>;
+}
+
+const CHAT_SEND_PROBE_ID = "0000000000";
+
+/**
+ * Attaches joined-thread history only when the complete encoded chat.send request
+ * fits in one protocol frame. Oldest entries are dropped until the newest suffix
+ * fits; when none fits the trigger is sent without history and the omission is logged.
+ */
+function boundedChatHistory(
+	base: Omit<ChatSendParams, "history">,
+	history: readonly ChatHistoryEntry[] | undefined,
+	label: string,
+): ChatSendParams {
+	if (!history?.length) return { ...base };
+	const withHistory = (entries: readonly ChatHistoryEntry[]): ChatSendParams =>
+		entries.length > 0 ? { ...base, history: entries } : { ...base };
+	const fits = (entries: readonly ChatHistoryEntry[]): boolean => {
+		try {
+			encodeFrame({
+				v: PROFILE_VERSION,
+				type: "request",
+				id: CHAT_SEND_PROBE_ID,
+				verb: "chat.send",
+				params: withHistory(entries),
+			});
+			return true;
+		} catch (error) {
+			if (error instanceof ProtocolError && error.code === "payload_too_large") return false;
+			throw error;
+		}
+	};
+	if (fits(history)) return withHistory(history);
+	let low = 0;
+	let high = history.length - 1;
+	while (low < high) {
+		const mid = Math.ceil((low + high) / 2);
+		if (fits(history.slice(-mid))) low = mid;
+		else high = mid - 1;
+	}
+	if (low === 0) {
+		console.error(
+			`${label}: joined-thread history does not fit one ${MAX_FRAME_BYTES}-byte frame; sending trigger without history.`,
+		);
+		return withHistory([]);
+	}
+	return withHistory(history.slice(-low));
 }
 
 function collectionValues(value: unknown): unknown[] {

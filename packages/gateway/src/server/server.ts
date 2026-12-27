@@ -244,8 +244,8 @@ const PERSISTED_RESTART_DRAIN_BOOT_TIMEOUT_MS = 30_000;
 /** Thread history shown to a freshly started session: everything (humans, bots, self) in the last 24h, capped. */
 const RECENT_HISTORY_WINDOW_MS = 24 * 60 * 60_000;
 const RECENT_HISTORY_MAX = 300;
-/** Upper bound on one adapter-supplied history snapshot accepted by chat.send. */
-const MAX_CHAT_HISTORY_ENTRIES = 500;
+/** Upper bound on one adapter-supplied history snapshot accepted by chat.send (one Discord history page). */
+const MAX_CHAT_HISTORY_ENTRIES = 100;
 // 16 turns is where the shadow's separation stopped improving (help on answer-me
 // messages: 0.465 context-free, 0.574 at 3, 0.668 at 8, 0.729 at 16) and it costs
 // ~1.4k tokens / ~520 ms on the local judge, which nothing waits for.

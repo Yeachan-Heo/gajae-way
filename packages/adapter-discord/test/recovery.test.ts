@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ImagePreparationBudget } from "@gajae-gateway/images";
+import { encodeFrame, MAX_FRAME_BYTES, PROFILE_VERSION } from "@gajae-gateway/protocol";
 import {
 	createDiscordImagePreparer,
 	DiscordImagePreparationError,
@@ -68,7 +69,10 @@ function message(id: string, overrides: Partial<DiscordInboundMessage> = {}): Di
 	} as DiscordInboundMessage;
 }
 
-/** Fake Discord channel: paginates forward from `after`, ascending by id, like the REST API. */
+/**
+ * Fake Discord channel: forward-paginates from `after` (ascending) for recovery,
+ * and returns the newest page (descending, like the REST API) when no cursor is given.
+ */
 function fakeChannel(
 	all: DiscordInboundMessage[],
 ): RecoverableChannel & { fetches: Array<{ after?: string; limit: number }> } {
@@ -78,11 +82,11 @@ function fakeChannel(
 		messages: {
 			async fetch(options) {
 				fetches.push(options);
-				const after = options.after ?? "0";
-				return all
-					.filter((m) => BigInt(m.id) > BigInt(after))
-					.sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : 1))
-					.slice(0, options.limit);
+				const ascending = [...all].sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : 1));
+				if (options.after !== undefined) {
+					return ascending.filter((m) => BigInt(m.id) > BigInt(options.after as string)).slice(0, options.limit);
+				}
+				return ascending.slice(-options.limit).reverse();
 			},
 		},
 	};
@@ -1506,6 +1510,31 @@ type ChatSendParamsLite = {
 	readonly images?: readonly unknown[];
 };
 
+function framedChatSend(params: unknown): string {
+	return encodeFrame({ v: PROFILE_VERSION, type: "request", id: "0", verb: "chat.send", params });
+}
+
+/** Fake SDK client that enforces the real frame limit before acknowledging a send. */
+function framedGateway(
+	channel: RecoverableChannel,
+	cursorPath: string,
+): { readonly gateway: ReconnectingGateway; readonly attempts: ChatSendParamsLite[] } {
+	const attempts: ChatSendParamsLite[] = [];
+	const gateway = wiredGateway(
+		channel,
+		{
+			request: async (verb, params) => {
+				if (verb !== "chat.send") return {};
+				attempts.push(params as ChatSendParamsLite);
+				framedChatSend(params);
+				return { engaged: true, turnId: "turn-1" };
+			},
+		},
+		cursorPath,
+	);
+	return { gateway, attempts };
+}
+
 test("joined-thread history snapshot attaches existing replies to the trigger without acking them", async () => {
 	const cursorPath = join(home, "joined-thread-snapshot", "recovery-cursor.json");
 	const now = Date.now();
@@ -1969,6 +1998,114 @@ test("a live thread reply overlapping the joined-thread snapshot keeps its own t
 	} finally {
 		release();
 	}
+});
+
+for (const withImages of [false, true]) {
+	test(`oversized Korean joined-thread history keeps the newest fitting entries${withImages ? " with prepared images" : ""}`, async () => {
+		const cursorPath = join(home, `joined-thread-oversized-${withImages ? "images" : "text"}`, "recovery-cursor.json");
+		const now = Date.now();
+		const triggerId = snowflakeFromTimestamp(now - 200_000);
+		const trigger = joinRaceTrigger(triggerId);
+		const body = "가".repeat(4_000);
+		const replies = Array.from({ length: 200 }, (_, index) => {
+			const at = now - 100_000 + index;
+			return Object.assign(nonEngagingReply(snowflakeFromTimestamp(at), `${body}${index}`, triggerId), {
+				createdTimestamp: at,
+			});
+		});
+		const thread = Object.assign(fakeChannel(replies), { id: triggerId, parentId: "channel-1" });
+		const { gateway, attempts } = framedGateway(thread, cursorPath);
+		const engagement = decideInbound(trigger, bot, undefined);
+		if (!engagement) throw new Error("expected mention engagement");
+		const origin = await gateway.prepareThreadOrigin(trigger, engagement, channelOrigin);
+		const images = withImages ? [{ data: "A".repeat(150_000), mimeType: "image/jpeg" as const }] : undefined;
+		const sent = await gateway.requestInboundResult(
+			triggerId,
+			origin,
+			trigger.content,
+			engagement,
+			undefined,
+			undefined,
+			undefined,
+			images,
+		);
+		expect(sent.verdict).toBe("acked");
+		expect(attempts).toHaveLength(1);
+		const params = attempts[0] as ChatSendParamsLite & Record<string, unknown>;
+		expect(params.messageId).toBe(triggerId);
+		if (withImages) expect(params.images).toEqual(images);
+		else expect(params.images).toBeUndefined();
+		const history = params.history ?? [];
+		const allIds = replies.map((reply) => reply.id).sort((a, b) => (BigInt(a) < BigInt(b) ? -1 : 1));
+		expect(history.length).toBeGreaterThan(0);
+		expect(history.length).toBeLessThan(RECOVERY_PAGE_LIMIT);
+		expect(history.map((entry) => entry.messageId)).toEqual(allIds.slice(-history.length));
+		expect(() => framedChatSend(params)).not.toThrow();
+		const olderIndex = allIds.length - history.length - 1;
+		const olderBody = replies[olderIndex]?.content ?? "";
+		const olderEntry = {
+			messageId: allIds[olderIndex] as string,
+			authorId: "helper-bot",
+			authorIsBot: true,
+			body: olderBody,
+			receivedAt: new Date(now - 100_000 + olderIndex).toISOString(),
+		};
+		expect(Buffer.byteLength(framedChatSend(params), "utf8")).toBeLessThanOrEqual(MAX_FRAME_BYTES + 1);
+		expect(() => framedChatSend({ ...params, history: [olderEntry, ...history] })).toThrow();
+	});
+}
+
+test("a thread longer than the page bound puts the newest replies in the snapshot in order", async () => {
+	const cursorPath = join(home, "joined-thread-newest-page", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 700_000);
+	const trigger = joinRaceTrigger(triggerId);
+	const replies = Array.from({ length: 550 }, (_, index) => {
+		const at = now - 600_000 + index;
+		return Object.assign(nonEngagingReply(snowflakeFromTimestamp(at), `reply ${index}`, triggerId), {
+			createdTimestamp: at,
+		});
+	});
+	const thread = Object.assign(fakeChannel(replies), { id: triggerId, parentId: "channel-1" });
+	const { gateway, attempts } = framedGateway(thread, cursorPath);
+	const engagement = decideInbound(trigger, bot, undefined);
+	if (!engagement) throw new Error("expected mention engagement");
+	const origin = await gateway.prepareThreadOrigin(trigger, engagement, channelOrigin);
+	const sent = await gateway.requestInboundResult(triggerId, origin, trigger.content, engagement);
+	expect(sent.verdict).toBe("acked");
+	expect(attempts).toHaveLength(1);
+	const history = attempts[0]?.history ?? [];
+	expect(history.map((entry) => entry.messageId)).toEqual(replies.slice(-RECOVERY_PAGE_LIMIT).map((reply) => reply.id));
+});
+
+test("a trigger that leaves no room for joined-thread history is still sent without it", async () => {
+	const cursorPath = join(home, "joined-thread-no-room", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 200_000);
+	const triggerText = `<@${bot.id}> ${"가".repeat(200_000)}`;
+	const trigger = joinRaceTrigger(triggerId, triggerText);
+	const reply = Object.assign(
+		nonEngagingReply(snowflakeFromTimestamp(now - 100_000), "나".repeat(200_000), triggerId),
+		{ createdTimestamp: now - 100_000 },
+	);
+	const thread = Object.assign(fakeChannel([reply]), { id: triggerId, parentId: "channel-1" });
+	const { gateway, attempts } = framedGateway(thread, cursorPath);
+	const engagement = decideInbound(trigger, bot, undefined);
+	if (!engagement) throw new Error("expected mention engagement");
+	const errors: string[] = [];
+	const originalError = console.error;
+	console.error = (...args: unknown[]) => void errors.push(args.map(String).join(" "));
+	try {
+		const origin = await gateway.prepareThreadOrigin(trigger, engagement, channelOrigin);
+		const sent = await gateway.requestInboundResult(triggerId, origin, trigger.content, engagement);
+		expect(sent.verdict).toBe("acked");
+	} finally {
+		console.error = originalError;
+	}
+	expect(attempts).toHaveLength(1);
+	expect(attempts[0]?.messageId).toBe(triggerId);
+	expect(attempts[0]?.history).toBeUndefined();
+	expect(errors.some((line) => line.includes("sending trigger without history"))).toBe(true);
 });
 
 test("thread rename runs once when live and recovery share the same message id", async () => {
