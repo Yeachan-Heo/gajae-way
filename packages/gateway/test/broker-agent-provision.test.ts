@@ -1679,13 +1679,20 @@ describe("broker agent allowlist provisioning", () => {
 		expect(drift.entries.find((entry) => entry.name === "agent.db")?.state).toBe("in_sync");
 	});
 
-	test("canonical GJC trigger is preserved and remains functional across re-provisioning", async () => {
+	test.each([
+		["GJC 0.23", UPSTREAM_CANONICAL_TRIGGER_DDL, CANONICAL_TRIGGER_STORED_SQL],
+		[
+			"GJC 0.24",
+			UPSTREAM_CANONICAL_TRIGGER_DDL.replaceAll("\n", "\n\t"),
+			CANONICAL_TRIGGER_STORED_SQL.replaceAll("\n", "\n\t"),
+		],
+	])("canonical %s trigger is preserved and remains functional across re-provisioning", async (_release, ddl, storedSql) => {
 		const f = await fixture();
 		const sourcePath = join(f.source, "agent.db");
 		const sourceDb = new Database(sourcePath);
 		try {
 			installGjcAuthSchema(sourceDb, {
-				triggers: [UPSTREAM_CANONICAL_TRIGGER_DDL],
+				triggers: [ddl],
 				credentials: [
 					{ id: 1, provider: "github", credentialType: "api_key", data: "operator-github-key" },
 					{
@@ -1713,7 +1720,7 @@ describe("broker agent allowlist provisioning", () => {
 		});
 		expect(await fileDigest(sourcePath)).toBe(sourceDigest);
 		expect(credentialTriggers(brokerPath)).toEqual([
-			{ name: "retire_oauth_rejected_refresh_attempt_on_complete", sql: CANONICAL_TRIGGER_STORED_SQL },
+			{ name: "retire_oauth_rejected_refresh_attempt_on_complete", sql: storedSql },
 		]);
 
 		// Simulate a broker-owned login, then re-provision so the broker row is merged into a fresh copy.
@@ -1735,7 +1742,7 @@ describe("broker agent allowlist provisioning", () => {
 			},
 		]);
 		expect(credentialTriggers(brokerPath)).toEqual([
-			{ name: "retire_oauth_rejected_refresh_attempt_on_complete", sql: CANONICAL_TRIGGER_STORED_SQL },
+			{ name: "retire_oauth_rejected_refresh_attempt_on_complete", sql: storedSql },
 		]);
 
 		const exercised = new Database(brokerPath);
