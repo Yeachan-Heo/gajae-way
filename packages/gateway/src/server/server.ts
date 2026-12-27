@@ -151,6 +151,7 @@ import {
 	deterministicHeldPostDeliveryId,
 	deterministicInterimDeliveryId,
 	deterministicPostDeliveryId,
+	deterministicPostMemoryIntentId,
 	deterministicSummonMirrorDeliveryId,
 	deterministicTerminalDeliveryId,
 } from "../orchestrator/tail-runner";
@@ -5985,25 +5986,29 @@ async function createInboundTurnLifecycle(
 	 * status that belongs to a turn running in the target room.
 	 */
 	const postElsewhere = (body: string, post: NonNullable<PlannedPart["post"]>, deliveryId: string) => {
-		const payload = runtime.delivery.preparePost(
+		const prepared = runtime.delivery.preparePost(
 			crypto.randomUUID(),
 			post.origin,
 			body,
 			deliveryId,
 			`you (posted here from ${place})`,
+			{
+				id: deterministicPostMemoryIntentId(deliveryId),
+				originRefJson: JSON.stringify(post.origin),
+				userText: `(posted here from ${place})`,
+				replyText: body,
+			},
 		);
-		if (!payload) return;
-		runtime.memory.enqueue({
-			kind: "daily_capture",
-			originRefJson: JSON.stringify(post.origin),
-			userText: `(posted here from ${place})`,
-			replyText: body,
-		});
+		if (!prepared) return;
+		// The outbox row, context row, and memory intent committed together above;
+		// schedule the durable intent and fan out only after that transaction.
+		runtime.memory.enqueueExistingId(prepared.memoryIntentId);
+		if (!prepared.created) return;
 		console.error(`gateway post origin=${key} target=${post.key} delivery=${deliveryId}`);
 		deliveredParts.push(`[posted to ${post.key}] ${body}`);
 		deliveredIds.push(deliveryId);
 		assistantDeliveryStarted = true;
-		broadcastDelivery(runtime, payload);
+		broadcastDelivery(runtime, prepared.payload);
 	};
 	/**
 	 * The turn's text passes: mid-work speech holds its [POST:] parts; the
@@ -7071,7 +7076,9 @@ export interface SummonMirrorTarget {
  * target must pass (`resolveChannelPolicy`), so an unconfigured channel refuses
  * a mirror exactly as it refuses a model-written post. Discord forum and media
  * parents are thread-only and cannot receive an ordinary channel message, so
- * they are refused before any mirror delivery is enqueued.
+ * they are refused before any mirror delivery is enqueued; a Discord thread
+ * whose parent type is unknown (including base-format persisted origins) fails
+ * closed for the same reason.
  */
 export function resolveSummonMirrorTarget(
 	origin: OriginRef,
@@ -7080,7 +7087,11 @@ export function resolveSummonMirrorTarget(
 	config: GatewayConfig,
 ): SummonMirrorTarget | undefined {
 	if (origin.kind !== "thread" || !origin.parentId || triggerMessageId !== origin.conversationId) return undefined;
-	if (origin.platform === "discord" && (origin.threadParentType === "forum" || origin.threadParentType === "media"))
+	// Discord forum/media parents cannot receive an ordinary channel message. A
+	// persisted origin from before threadParentType existed (or one whose parent
+	// type the adapter could not determine) is unknown, so fail closed instead of
+	// enqueueing a delivery Discord will reject.
+	if (origin.platform === "discord" && origin.threadParentType !== "text" && origin.threadParentType !== "announcement")
 		return undefined;
 	if (!summonerAuthorId) return undefined;
 	const channels = config.threadSummonMirror?.channels;
