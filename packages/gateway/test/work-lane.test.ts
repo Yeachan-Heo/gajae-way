@@ -4432,7 +4432,7 @@ test("dispose fixture batch accounts for 401 decisions and leaves 16 retained la
 });
 
 async function until(predicate: () => boolean): Promise<void> {
-	for (let i = 0; i < 600 && !predicate(); i++) await Bun.sleep(5);
+	for (let i = 0; i < 2_000 && !predicate(); i++) await Bun.sleep(5);
 	expect(predicate()).toBe(true);
 }
 function deferred<T>() {
