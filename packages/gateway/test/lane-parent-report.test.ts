@@ -3290,6 +3290,60 @@ test("a failed rewrite fallback keeps each local reply part and its reply target
 	expect(f.port.sends.filter((send) => send.text.includes("Rewrite that reply now in Korean only"))).toHaveLength(1);
 });
 
+test("a successful rewrite keeps each local reply target around a POST", async () => {
+	const origin: OriginRef = { platform: "slack", kind: "channel", conversationId: "C_REWRITE_SUCCESS_PARTS_SOURCE" };
+	const postTarget: OriginRef = { platform: "slack", kind: "channel", conversationId: "C_REWRITE_SUCCESS_PARTS_POST" };
+	const f = await fixture({
+		ownerTarget: origin,
+		channels: {
+			"slack:C_REWRITE_SUCCESS_PARTS_SOURCE": { engagement: "open" as const, audience: "all" as const },
+			"slack:C_REWRITE_SUCCESS_PARTS_POST": { engagement: "open" as const, audience: "all" as const },
+		},
+	});
+	f.database.transaction((tx) =>
+		f.database.inbox.enqueue(tx, {
+			messageId: "1700000000.000990",
+			originKey: originKey(postTarget),
+			originRefJson: JSON.stringify(postTarget),
+			body: "한국어로 부탁해요.",
+		}),
+	);
+	const persona = await startPersonaTurn(f, origin, "1700000000.000980", "한국어로 보고해 주세요.");
+	f.port.complete(
+		persona.opRef,
+		[
+			"[REPLY:1700000000.000981] 修正内容を確認しました。",
+			`[POST:${originKey(postTarget)}] 중간 보고입니다. [POSTDONE]`,
+			"[REPLY:1700000000.000982] 追加の確認も必要です。",
+		].join("\n[BREAK]\n"),
+	);
+	const rewrite = (
+		await eventually(
+			() => f.port.sends,
+			(sends) => sends.some((send) => send.text.includes("Rewrite that reply now in Korean only")),
+			"rewrite request",
+		)
+	).find((send) => send.text.includes("Rewrite that reply now in Korean only"))!;
+	const rewrittenParts = ["수정 내용을 확인했습니다.", "추가 확인도 필요합니다."];
+	f.port.complete(rewrite.opRef, rewrittenParts.join("\n[BREAK]\n"));
+	const sourceMessages = await eventually(
+		() =>
+			chatMessages(f).filter((message) => message.payload.origin.conversationId === "C_REWRITE_SUCCESS_PARTS_SOURCE"),
+		(messages) => messages.filter((message) => typeof message.payload.text === "string").length >= 2,
+		"both rewritten local replies",
+	);
+	const local = sourceMessages.filter((message) => typeof message.payload.text === "string");
+	expect(local).toHaveLength(2);
+	expect(local.map((message) => message.payload.text)).toEqual(rewrittenParts);
+	expect(local.map((message) => message.payload.replyToMessageId)).toEqual(["1700000000.000981", "1700000000.000982"]);
+	await eventually(
+		() => chatMessages(f).filter((message) => message.payload.origin.conversationId === "C_REWRITE_SUCCESS_PARTS_POST"),
+		(messages) => messages.some((message) => message.payload.text === "중간 보고입니다."),
+		"POST delivery from successful rewrite",
+	);
+	expect(f.port.sends.filter((send) => send.text.includes("Rewrite that reply now in Korean only"))).toHaveLength(1);
+});
+
 test("a language-guard rewrite preserves held files, POST, HANDOFF, reply target and reaction exactly once", async () => {
 	const origin: OriginRef = { platform: "slack", kind: "channel", conversationId: "C_CARRY_SOURCE" };
 	const postTarget: OriginRef = { platform: "slack", kind: "channel", conversationId: "C_CARRY_POST" };

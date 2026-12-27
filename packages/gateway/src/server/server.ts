@@ -4707,10 +4707,8 @@ function mergeHeldReactions(text: string, reactions: ReadonlySet<string>): strin
 	return body ? `${combined.join(" ")} ${body}` : combined.join(" ");
 }
 
-function heldReplyTargetsFromText(text: string): HeldReplyTarget[] {
-	return normalizeHeldReplyTargets(
-		text.split(/\n\s*\[BREAK\]\s*\n?/).map((part) => part.match(/\[REPLY:([^\]\s]+)\]/)?.[1] ?? null),
-	);
+function heldReplyTargetsFromParts(parts: readonly string[]): HeldReplyTarget[] {
+	return normalizeHeldReplyTargets(parts.map((part) => part.match(/\[REPLY:([^\]\s]+)\]/)?.[1] ?? null));
 }
 
 function prefixReplyTarget(part: string, target: string): string {
@@ -6662,7 +6660,10 @@ async function createInboundTurnLifecycle(
 			// sequence (including repeated and untargeted positions), with held
 			// frame targets filling only positions it leaves untargeted.
 			const inheritedTargets = mergeHeldReplyTargets(heldReplyTargets, readHeldReplyTargets(heldReplyTargetsMetaKey));
-			const sourceReplyTargets = mergeHeldReplyTargets(heldReplyTargetsFromText(rejectedLocal), inheritedTargets);
+			const sourceReplyTargets = mergeHeldReplyTargets(
+				heldReplyTargetsFromParts(rejected?.localParts ?? []),
+				inheritedTargets,
+			);
 			const targetReplyTargets = mergeHeldReplyTargets(
 				sourceReplyTargets,
 				readHeldReplyTargets(targetReplyTargetsMetaKey),

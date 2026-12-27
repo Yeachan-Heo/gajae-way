@@ -217,9 +217,19 @@ export function extractRoutingBlocks(text: string): RoutedReply {
 	};
 }
 
+/** Splits local prose on its reply-part boundaries, dropping empty pieces. */
+function splitLocalParts(text: string): string[] {
+	return text
+		.split(/\n\s*\[BREAK\]\s*\n?/)
+		.map((part) => part.trim())
+		.filter((part) => part.length > 0);
+}
+
 /** Local prose and routed payloads separately, for guards that must not read routed text as local prose. */
 export function extractRoutingSegments(text: string): {
 	readonly local: string;
+	/** Local reply parts in order, with their original `[BREAK]` boundaries intact. */
+	readonly localParts: readonly string[];
 	readonly posts: readonly string[];
 	readonly handoffs: readonly HandoffReply[];
 } {
@@ -227,14 +237,16 @@ export function extractRoutingSegments(text: string): {
 	if (!parsed)
 		return {
 			local: text,
+			localParts: splitLocalParts(text),
 			posts: [],
 			handoffs: [],
 		};
+	const locals = parsed.parts
+		.flatMap((part) => ("local" in part ? [tidy(part.local)] : []))
+		.filter((part) => part.length > 0);
 	return {
-		local: parsed.parts
-			.map((part) => ("local" in part ? tidy(part.local) : ""))
-			.filter((part) => part.length > 0)
-			.join("\n\n"),
+		local: locals.join("\n\n"),
+		localParts: locals.flatMap(splitLocalParts),
 		posts: parsed.parts.flatMap((part) => ("post" in part ? [part.post] : [])),
 		handoffs: parsed.handoffs,
 	};
