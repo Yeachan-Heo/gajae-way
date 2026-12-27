@@ -1798,7 +1798,7 @@ describe("usage exits the process instead of blocking", () => {
 		const result = await run([]);
 		expect(result.code).toBe(USAGE_EXIT_CODE);
 		expect(result.stderr).toContain(CLI_USAGE);
-		expect(result.stderr).toContain("work status <name> [--progress [--limit N] [--json]]");
+		expect(result.stderr).toContain("work status <name> [--github-auth | --progress [--limit N] [--json]]");
 		expect(result.stderr).toContain("ops cycle [--limit N] [--offset N] [--wait SECONDS]");
 		expect(result.stderr).toContain("[--owner ID] [--discord-app-id ID]");
 		expect(result.stdout).toBe("");
@@ -2290,6 +2290,30 @@ describe("work operator commands", () => {
 		expect(output.closed).toBe(true);
 	});
 
+	test("GitHub auth status rejects old or invalid gateway responses", async () => {
+		for (const result of [{ state: "running" }, { githubAuth: "unknown" }, null]) {
+			const output = await run(["status", "fix", "--github-auth"], result);
+			expect(output.lines).toEqual([]);
+			expect(output.errors).toEqual([
+				"gateway did not return GitHub auth status; update and restart the gateway first",
+			]);
+			expect(output.exitCode).toBe(1);
+			expect(output.closed).toBe(true);
+		}
+		for (const githubAuth of ["authenticated", "unauthenticated", "unavailable"]) {
+			const result = { state: "running", githubAuth };
+			const output = await run(["status", "fix", "--github-auth"], result);
+			expect(output.lines).toEqual([JSON.stringify(result)]);
+			expect(output.errors).toEqual([]);
+			expect(output.requests).toEqual([
+				{
+					verb: "work.status",
+					params: { name: "fix", githubAuth: true, operatorToken: process.env.GAJAEWAY_PROGRESS_TOKEN ?? "" },
+				},
+			]);
+		}
+	});
+
 	const progressResult: WorkProgressResult = {
 		name: "fix",
 		jobId: "job-1",
@@ -2422,7 +2446,7 @@ describe("work operator commands", () => {
 			const output = await run(args, progressResult);
 			expect(output.connections).toBe(0);
 			expect(output.requests).toEqual([]);
-			expect(output.errors.join(" ")).toContain("status <name> [--progress [--limit N] [--json]]");
+			expect(output.errors.join(" ")).toContain("status <name> [--github-auth | --progress [--limit N] [--json]]");
 		});
 
 	test("work dispose passes explicit decision identity and dry-run without retire", async () => {

@@ -1936,16 +1936,18 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 							} else for (const line of renderWorkProgress(result)) console.log(line);
 						} else if (command === "status") {
 							try {
-								console.log(
-									JSON.stringify(
-										await client.request<WorkStatusResult>("work.status", {
-											name,
-											...(githubAuth
-												? { githubAuth: true, operatorToken: process.env.GAJAEWAY_PROGRESS_TOKEN ?? "" }
-												: {}),
-										}),
-									),
-								);
+								const result = await client.request<WorkStatusResult>("work.status", {
+									name,
+									...(githubAuth ? { githubAuth: true, operatorToken: process.env.GAJAEWAY_PROGRESS_TOKEN ?? "" } : {}),
+								});
+								if (
+									githubAuth &&
+									result?.githubAuth !== "authenticated" &&
+									result?.githubAuth !== "unauthenticated" &&
+									result?.githubAuth !== "unavailable"
+								)
+									throw new Error("gateway did not return GitHub auth status; update and restart the gateway first");
+								console.log(JSON.stringify(result));
 							} catch (error) {
 								if (
 									error instanceof ProtocolError &&

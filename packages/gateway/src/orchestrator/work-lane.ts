@@ -3280,7 +3280,12 @@ export class WorkLaneManager {
 					const runtime = this.#latestRuntime(name);
 					const owner = runtime && runtimeAuthorizationOwner(runtime);
 					const caller = principal.originKey;
-					if (!owner || (owner.kind === "persona" ? owner.originKey !== caller : workSessionKey(owner.name) !== caller))
+					if (
+						!owner ||
+						(owner.kind === "persona"
+							? owner.originKey !== caller
+							: workSessionKey(owner.name) !== caller || !this.#laneOwnerMatchesCurrent(owner.name, owner))
+					)
 						throw new ProtocolError("unauthorized", "GitHub auth status requires the lane owner");
 				} else if (!verifyOperatorToken(input.operatorToken)) {
 					throw new ProtocolError("unauthorized", "GitHub auth status requires the lane owner or operator");
