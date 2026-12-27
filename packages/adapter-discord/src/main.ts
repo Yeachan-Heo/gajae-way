@@ -2795,10 +2795,11 @@ export class ReconnectingGateway {
 
 	/**
 	 * Records the replies already in a thread this adapter joined after losing a
-	 * thread-creation race. They go through the normal chat.send ledger as
-	 * context-only rows, so the first turn in the thread sees them and can stay
-	 * silent when another bot already answered, but they never open turns of
-	 * their own.
+	 * thread-creation race. Replies that normal engagement rules would turn into
+	 * their own turn are left to live or recovery delivery so each gets exactly
+	 * one turn. The rest go through the normal chat.send ledger as context-only
+	 * rows, with image preparation preserved, so the first turn in the thread
+	 * sees them and can stay silent when another bot already answered.
 	 */
 	private async backfillJoinedThreadContext(threadOrigin: OriginRef, trigger: DiscordInboundMessage): Promise<void> {
 		let fetched: unknown;
@@ -2834,13 +2835,58 @@ export class ReconnectingGateway {
 				if (text === "") return "skip";
 				const receivedAt =
 					typeof existing.createdTimestamp === "number" ? new Date(existing.createdTimestamp).toISOString() : undefined;
-				const sent = await this.requestInboundResult(
-					existing.id,
-					threadOrigin,
-					text,
-					{ ...engagement, contextOnly: true },
-					receivedAt,
-				);
+				// A reply normal engagement rules would turn into its own turn must be
+				// left to live or recovery delivery; acknowledging it here as context
+				// would dedupe away that turn. Ask the gateway's authoritative decision
+				// instead of re-implementing channel/thread/owner policy in the adapter.
+				const client = this.#client;
+				if (!client) {
+					sendFailed = true;
+					return "unavailable";
+				}
+				let decision: { readonly engaged?: boolean };
+				try {
+					decision = await client.request<{ readonly engaged?: boolean }>("chat.preflight", {
+						origin: threadOrigin,
+						engagement,
+					});
+				} catch (error) {
+					console.error(
+						`Discord joined thread ${threadOrigin.conversationId} context backfill engagement check failed for message ${existing.id}: ${error instanceof Error ? error.message : String(error)}`,
+					);
+					sendFailed = true;
+					return "unavailable";
+				}
+				if (typeof decision?.engaged !== "boolean") {
+					console.error(
+						`Discord joined thread ${threadOrigin.conversationId} context backfill engagement check returned no decision for message ${existing.id}`,
+					);
+					sendFailed = true;
+					return "unavailable";
+				}
+				if (decision.engaged) return "skip";
+				let sent: RecoveredSendResult;
+				try {
+					sent = await this.requestPrepared(existing.id, async () => {
+						const prepared = await this.prepareImages(existing);
+						return this.requestInboundResult(
+							existing.id,
+							threadOrigin,
+							text,
+							{ ...engagement, contextOnly: true },
+							receivedAt,
+							undefined,
+							undefined,
+							prepared.images,
+						);
+					});
+				} catch (error) {
+					console.error(
+						`Discord joined thread ${threadOrigin.conversationId} context backfill preparation failed for message ${existing.id}: ${error instanceof Error ? error.message : String(error)}; no text-only context send was attempted.`,
+					);
+					sendFailed = true;
+					return "unavailable";
+				}
 				if (sent.verdict === "acked") return "acked";
 				if (sent.verdict === "duplicate") return "duplicate";
 				sendFailed = true;

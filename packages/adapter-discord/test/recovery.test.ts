@@ -1448,6 +1448,179 @@ test("recovery-first mention still creates one thread while a live duplicate ski
 	}
 });
 
+test("joined-thread backfill prepares image replies instead of acknowledging them as text only", async () => {
+	const cursorPath = join(home, "joined-thread-image", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const imageId = snowflakeFromTimestamp(now - 30_000);
+	const trigger = message(triggerId, { content: `<@${bot.id}> look at the thread` });
+	(trigger as unknown as { startThread: () => Promise<{ id: string }> }).startThread = async () => {
+		throw Object.assign(new Error("Thread already created"), { code: 160004 });
+	};
+	const imageReply = message(imageId, {
+		content: "see attached",
+		author: { id: "helper-bot", bot: true },
+		channel: { id: triggerId, type: 11, parentId: "channel-1" } as never,
+		mentions: { has: () => false },
+		attachments: [{ name: "photo.png", contentType: "image/png", url: "https://cdn.discordapp.com/photo" }],
+	});
+	const thread = Object.assign(fakeChannel([imageReply]), { id: triggerId, parentId: "channel-1" });
+	const requests: Array<{ verb: string; params?: unknown }> = [];
+	const prepares: string[] = [];
+	const prepareImages: typeof prepareDiscordImages = async (inbound) => {
+		prepares.push(String((inbound as { id?: string }).id));
+		return { images: [{ data: "AQ==", mimeType: "image/jpeg" }] };
+	};
+	const gateway = wiredGateway(
+		thread,
+		{
+			request: async (verb, params) => {
+				requests.push({ verb, params });
+				return { engaged: false };
+			},
+		},
+		cursorPath,
+		undefined,
+		() => bot,
+		prepareImages,
+	);
+	const engagement = decideInbound(trigger, bot, undefined);
+	if (!engagement) throw new Error("expected mention engagement");
+	const origin = await gateway.prepareThreadOrigin(trigger, engagement, channelOrigin);
+	expect(origin.kind).toBe("thread");
+	expect(prepares).toEqual([imageId]);
+	const send = requests.find((request) => request.verb === "chat.send");
+	expect(send?.params).toMatchObject({
+		messageId: imageId,
+		images: [{ data: "AQ==", mimeType: "image/jpeg" }],
+		engagement: { contextOnly: true },
+	});
+});
+
+test("joined-thread backfill retries an image reply whose preparation fails instead of acking it text only", async () => {
+	const cursorPath = join(home, "joined-thread-image-fail", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const imageId = snowflakeFromTimestamp(now - 30_000);
+	const trigger = message(triggerId, { content: `<@${bot.id}> look at the thread` });
+	(trigger as unknown as { startThread: () => Promise<{ id: string }> }).startThread = async () => {
+		throw Object.assign(new Error("Thread already created"), { code: 160004 });
+	};
+	const imageReply = message(imageId, {
+		content: "see attached",
+		author: { id: "helper-bot", bot: true },
+		channel: { id: triggerId, type: 11, parentId: "channel-1" } as never,
+		mentions: { has: () => false },
+		attachments: [{ name: "photo.png", contentType: "image/png", url: "https://cdn.discordapp.com/photo" }],
+	});
+	const thread = Object.assign(fakeChannel([imageReply]), { id: triggerId, parentId: "channel-1" });
+	const sends: unknown[] = [];
+	let fail = true;
+	const prepareImages: typeof prepareDiscordImages = async () => {
+		if (fail) throw new DiscordImagePreparationError("retryable");
+		return { images: [{ data: "AQ==", mimeType: "image/jpeg" }] };
+	};
+	const gateway = wiredGateway(
+		thread,
+		{
+			request: async (verb, params) => {
+				if (verb === "chat.send") sends.push(params);
+				return { engaged: false };
+			},
+		},
+		cursorPath,
+		undefined,
+		() => bot,
+		prepareImages,
+	);
+	const engagement = decideInbound(trigger, bot, undefined);
+	if (!engagement) throw new Error("expected mention engagement");
+	await expect(gateway.prepareThreadOrigin(trigger, engagement, channelOrigin)).rejects.toThrow(
+		"context backfill failed",
+	);
+	expect(sends).toEqual([]);
+	fail = false;
+	const origin = await gateway.prepareThreadOrigin(trigger, engagement, channelOrigin);
+	expect(origin.kind).toBe("thread");
+	expect(sends).toHaveLength(1);
+	expect(sends[0]).toMatchObject({
+		messageId: imageId,
+		images: [{ data: "AQ==", mimeType: "image/jpeg" }],
+	});
+});
+
+test("a live thread reply overlapping joined-thread backfill keeps its own turn", async () => {
+	const cursorPath = join(home, "joined-thread-overlap", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const mentionId = snowflakeFromTimestamp(now - 30_000);
+	const trigger = message(triggerId, { content: `<@${bot.id}> start the thread` });
+	(trigger as unknown as { startThread: () => Promise<{ id: string }> }).startThread = async () => {
+		throw Object.assign(new Error("Thread already created"), { code: 160004 });
+	};
+	const mention = message(mentionId, {
+		content: `ping <@${bot.id}> again`,
+		author: { id: "human-1" },
+		channel: { id: triggerId, type: 11, parentId: "channel-1" } as never,
+		mentions: { has: (user: unknown) => user === bot },
+	});
+	const thread = Object.assign(fakeChannel([mention]), { id: triggerId, parentId: "channel-1" });
+	const threadOrigin = {
+		platform: "discord",
+		kind: "thread",
+		conversationId: triggerId,
+		parentId: "channel-1",
+		threadVisibility: "public",
+	} as const;
+	let backfillStarted!: () => void;
+	const started = new Promise<void>((resolve) => {
+		backfillStarted = resolve;
+	});
+	let release!: () => void;
+	const gate = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	let holdFirstRequest = true;
+	const requests: Array<{ verb: string; params?: unknown }> = [];
+	const gateway = wiredGateway(
+		thread,
+		{
+			request: async (verb, params) => {
+				requests.push({ verb, params });
+				if (holdFirstRequest) {
+					holdFirstRequest = false;
+					backfillStarted();
+					await gate;
+				}
+				if (verb === "chat.preflight")
+					return { engaged: (params as { engagement?: { mentioned?: boolean } }).engagement?.mentioned === true };
+				const contextOnly = (params as { engagement?: { contextOnly?: boolean } }).engagement?.contextOnly === true;
+				return { engaged: !contextOnly, turnId: contextOnly ? null : "turn-1" };
+			},
+		},
+		cursorPath,
+	);
+	const triggerEngagement = decideInbound(trigger, bot, undefined);
+	const mentionEngagement = decideInbound(mention, bot, undefined);
+	if (!triggerEngagement || !mentionEngagement) throw new Error("expected engagement");
+	try {
+		const backfill = gateway.prepareThreadOrigin(trigger, triggerEngagement, channelOrigin);
+		await started;
+		const live = gateway.requestInboundResult(mentionId, threadOrigin, mention.content, mentionEngagement);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		release();
+		const [, liveResult] = await Promise.all([backfill, live]);
+		const sends = requests.filter(
+			(request) => request.verb === "chat.send" && (request.params as { messageId?: string })?.messageId === mentionId,
+		);
+		expect(sends).toHaveLength(1);
+		expect((sends[0]?.params as { engagement?: { contextOnly?: boolean } })?.engagement?.contextOnly).not.toBe(true);
+		expect(liveResult).toMatchObject({ verdict: "acked", engaged: true });
+	} finally {
+		release();
+	}
+});
+
 test("thread rename runs once when live and recovery share the same message id", async () => {
 	const cursorPath = join(home, "thread-rename-once", "recovery-cursor.json");
 	const gateway = wiredGateway(fakeChannel([]), { request: async () => ({ engaged: false }) }, cursorPath);
