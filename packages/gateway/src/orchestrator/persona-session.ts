@@ -1255,13 +1255,17 @@ export function retryInboundTurn(
 		store.core.metaGet(languageRewriteDirectiveMetaKey(trigger.origin_key, trigger.message_id)) !== undefined
 	) {
 		// A rewrite-only turn's held context and protocol records belong to the
-		// retrying lifecycle, not the abandoned op-ref.
+		// retrying lifecycle, not the abandoned op-ref. The retry computes its
+		// op-ref from the destination epoch's own fresh-turn counter, which on an
+		// epoch rotation is distinct from the incremented source-epoch attempt.
+		const nextEpoch = options.nextEpoch ?? trigger.turn_epoch;
+		const nextAttempt = freshTurnAttempt(store, trigger.origin_key, nextEpoch, trigger.message_id);
 		const nextOpRef = personaTurnOpRef(
 			store.instanceId,
 			trigger.origin_key,
-			options.nextEpoch ?? trigger.turn_epoch,
+			nextEpoch,
 			trigger.message_id,
-			attempt,
+			nextAttempt,
 		);
 		transferHeldRewriteState(store, opRef, nextOpRef);
 	}

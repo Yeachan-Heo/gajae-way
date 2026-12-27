@@ -3595,6 +3595,80 @@ test("a rewrite retried after an attach failure keeps its held context and reply
 	expect(f.database.inbox.contextDiagnostics(originKey(origin)).unread).toBe(0);
 }, 10_000);
 
+test("an epoch-rotating rewrite retry carries held state to the fresh epoch's retry op-ref", async () => {
+	const origin: OriginRef = { platform: "slack", kind: "channel", conversationId: "C_REWRITE_EPOCH_RETRY" };
+	const f = await fixture({
+		ownerTarget: origin,
+		channels: {
+			"slack:C_REWRITE_EPOCH_RETRY": { engagement: "open" as const, audience: "all" as const },
+		},
+	});
+	await mkdir(join(f.home, "workspace"), { recursive: true });
+	const attachment = join(f.home, "workspace", "rewrite-epoch-report.txt");
+	await writeFile(attachment, "report");
+	const priorMessageId = "1700000000.000940";
+	f.database.transaction((tx) =>
+		f.database.inbox.enqueue(tx, {
+			messageId: priorMessageId,
+			originKey: originKey(origin),
+			originRefJson: JSON.stringify(origin),
+			body: "이전 대화 맥락입니다.",
+		}),
+	);
+	const originalAttach = f.port.attachTail.bind(f.port);
+	let rewriteAttachFailures = 0;
+	f.port.attachTail = async (input) => {
+		if (
+			rewriteAttachFailures === 0 &&
+			f.database.core.metaKeysInRange("held-context:", "held-context:\uffff").length > 0
+		) {
+			rewriteAttachFailures += 1;
+			f.port.setSessionState(input.sessionId, { live: false });
+			throw new Error("host hello did not arrive");
+		}
+		return await originalAttach(input);
+	};
+	const persona = await startPersonaTurn(f, origin, "1700000000.000941", "한국어로 보고해 주세요.");
+	f.port.complete(
+		persona.opRef,
+		`[REACT:👍]\n[REPLY:${priorMessageId}] 修正内容と判定結果を独立に確認しました。\nMEDIA:${attachment}`,
+	);
+	const rewrite = (
+		await eventually(
+			() => f.port.sends,
+			(sends) => sends.some((send) => send.text.includes("Rewrite that reply now in Korean only")),
+			"rewrite send on the rotated epoch",
+			2000,
+		)
+	).find((send) => send.text.includes("Rewrite that reply now in Korean only"))!;
+	expect(rewriteAttachFailures).toBe(1);
+	expect(rewrite.sessionId).not.toBe(persona.sessionId);
+	expect(f.database.bindings.getSessionRecord(originKey(origin))?.epoch).toBe(1);
+	expect(JSON.parse(f.database.core.metaGet(`held-files:${rewrite.opRef}`) ?? "[]")).toEqual([attachment]);
+	expect(JSON.parse(f.database.core.metaGet(`held-reactions:${rewrite.opRef}`) ?? "[]")).toEqual(["[REACT:👍]"]);
+	expect(JSON.parse(f.database.core.metaGet(`held-reply-targets:${rewrite.opRef}`) ?? "[]")).toEqual([priorMessageId]);
+	expect(f.database.core.metaGet(`held-context:${rewrite.opRef}`)).toBeDefined();
+	f.port.complete(rewrite.opRef, "수정 내용과 판정 결과를 확인했습니다.");
+	const messages = await eventually(
+		() => chatMessages(f).filter((message) => message.payload.origin.conversationId === "C_REWRITE_EPOCH_RETRY"),
+		(items) =>
+			items.some((message) => message.payload.text === "수정 내용과 판정 결과를 확인했습니다.") &&
+			items.some((message) => message.payload.reaction?.emoji === "👍") &&
+			items.some((message) => message.payload.file !== undefined),
+		"rotated-epoch rewrite deliveries",
+	);
+	const finalMessage = messages.find((message) => message.payload.text === "수정 내용과 판정 결과를 확인했습니다.")!;
+	expect(finalMessage.payload.replyToMessageId).toBe(priorMessageId);
+	expect(messages.filter((message) => message.payload.reaction?.emoji === "👍")).toHaveLength(1);
+	expect(messages.filter((message) => message.payload.file !== undefined)).toHaveLength(1);
+	await eventually(
+		() => f.database.inbox.turnRow(rewrite.opRef)?.turn_state,
+		(state) => state === "done",
+		"rotated-epoch rewrite turn settled",
+	);
+	expect(f.database.inbox.contextDiagnostics(originKey(origin)).unread).toBe(0);
+}, 10_000);
+
 test("a rewrite preserves repeated and untargeted reply-target positions across break parts", async () => {
 	const origin: OriginRef = { platform: "slack", kind: "channel", conversationId: "C_REWRITE_TARGET_POSITIONS" };
 	const f = await fixture({
