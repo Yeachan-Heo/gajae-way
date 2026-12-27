@@ -694,7 +694,7 @@ export class MonitorRegistry {
 			this.#database.core.metaDelete(monitorCanonicalRepositoryProvenanceMetaKey(monitorId));
 			this.#database.core.metaDelete(monitorPendingSessionResetKey(monitorId));
 			// Roll intents expire with the monitor; retired hosts remain owned until safely closed.
-			for (const prefix of ["monitor_context_budget_arm:", "monitor_roll_handoff:"]) {
+			for (const prefix of ["monitor_context_budget_arm:", "monitor_roll_handoff:", "monitor_terminal_rebind_arm:"]) {
 				for (const key of this.#database.core.metaKeysInRange(prefix, `${prefix}\uffff`)) {
 					try {
 						const originKey = key.slice(prefix.length);
