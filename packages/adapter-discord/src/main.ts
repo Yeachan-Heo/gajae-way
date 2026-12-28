@@ -139,6 +139,17 @@ export function monitorFailureDecision(
 ): { action: "retry"; strikes: number } | { action: "reconnect" } {
 	return strikes + 1 >= MONITOR_STRIKES ? { action: "reconnect" } : { action: "retry", strikes: strikes + 1 };
 }
+
+/** A gateway application-level refusal proves the link is up; only link failures reconnect. */
+function isGatewayApplicationRejection(error: unknown): boolean {
+	return (
+		error instanceof ProtocolError &&
+		(error.code === "verb_failed" ||
+			error.code === "invalid_params" ||
+			error.code === "unauthorized" ||
+			error.code === "action_execution_disabled")
+	);
+}
 const DISCORD_MESSAGE_LIMIT = 2_000;
 const DISCORD_DUPLICATE_WARNING = "[recovered - may be a duplicate]";
 const DISCORD_DUPLICATE_WARNING_PREFIX = `${DISCORD_DUPLICATE_WARNING} `;
@@ -3442,7 +3453,9 @@ export class ReconnectingGateway {
 				);
 				failure = classifyRecoveryFailure(error);
 				summary = summarizeRecoveryFailure(error);
-				this.scheduleReconnect();
+				// A typed gateway rejection proves the link answered; reconnecting would
+				// drop this live client and queue every retry behind a needless backoff.
+				if (!isGatewayApplicationRejection(error)) this.scheduleReconnect();
 				return "unavailable";
 			}
 		});

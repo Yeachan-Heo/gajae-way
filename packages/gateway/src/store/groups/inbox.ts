@@ -46,6 +46,12 @@ export interface InboundMessageRow {
 	readonly terminal_delivery_id: string | null;
 }
 
+/** Claim fences on one inbound row used to decide whether a cross-origin retry may move it. */
+export interface InboundAdmissionRow extends InboundMessageRow {
+	readonly send_attempted_at: string | null;
+	readonly send_context_json: string | null;
+}
+
 /** The original platform message an edit row (`edit:<id>:<hash>`) carries new text for. */
 export function editedOriginalId(inboundMessageId: string): string | undefined {
 	return /^edit:(.+):[0-9a-f]{16}$/.exec(inboundMessageId)?.[1];
@@ -198,6 +204,63 @@ export class InboxGroup {
 				)
 				.get(messageId, originKey) !== null
 		);
+	}
+
+	/** One inbound row by global message id, including the claim fences a retry must respect. */
+	admissionMessage(messageId: string): InboundAdmissionRow | undefined {
+		const row = this.#db
+			.prepare(
+				`SELECT ${INBOUND_COLUMNS}, send_attempted_at, send_context_json FROM inbound_messages WHERE message_id = ?`,
+			)
+			.get(messageId) as InboundAdmissionRow | null;
+		return row ?? undefined;
+	}
+
+	/**
+	 * Moves a pending, never-bound platform row and its conversation-context entry
+	 * from the parent-channel origin that first accepted it to the thread-root
+	 * origin a retry resolved to. Every claim fence is in the WHERE clause so a row
+	 * that started dispatching is never moved underneath its actor; the caller
+	 * retries those rows instead of reconciling them.
+	 */
+	reconcilePendingThreadRoot(
+		tx: WriteTx,
+		input: {
+			readonly messageId: string;
+			readonly fromOriginKey: string;
+			readonly toOriginKey: string;
+			readonly toOriginRefJson: string;
+			readonly body: string;
+			readonly engagementJson: string | null;
+			readonly imagesJson: string | null;
+			readonly historyJson: string | null;
+		},
+	): boolean {
+		const changed = this.#db
+			.prepare(
+				`UPDATE inbound_messages
+				 SET origin_key = ?, origin_ref_json = ?, body = ?, engagement_json = ?, images_json = ?, history_json = COALESCE(?, history_json)
+				 WHERE message_id = ? AND origin_key = ? AND source = 'platform' AND state = 'pending'
+				   AND turn_role IS NULL AND turn_epoch IS NULL AND turn_state IS NULL AND turn_op_ref IS NULL
+				   AND bound_session_id IS NULL AND dispatched_at IS NULL AND send_attempted_at IS NULL
+				   AND send_context_json IS NULL AND terminal_delivery_id IS NULL`,
+			)
+			.run(
+				tx,
+				input.toOriginKey,
+				input.toOriginRefJson,
+				input.body,
+				input.engagementJson,
+				input.imagesJson,
+				input.historyJson,
+				input.messageId,
+				input.fromOriginKey,
+			).changes;
+		if (changed !== 1) return false;
+		this.#db
+			.prepare("UPDATE conversation_context SET origin_key = ?, body = ? WHERE message_id = ? AND origin_key = ?")
+			.run(tx, input.toOriginKey, input.body, input.messageId, input.fromOriginKey);
+		return true;
 	}
 
 	originTriggeredTurn(originKey: string): boolean {

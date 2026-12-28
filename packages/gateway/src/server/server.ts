@@ -170,6 +170,7 @@ import {
 	CONVERSATION_DIFF_MAX_ROWS,
 	type ConversationContextRow,
 	editedOriginalId,
+	type InboundAdmissionRow,
 	type InboundMessageRow,
 	type TerminalUnlinkedReason,
 	terminalDeliveryIds,
@@ -3768,6 +3769,23 @@ function chatEngagement(
 	return { muteKey, mutedThread, muteAddressed, threadFollowUpForEngagement, engagementDecision };
 }
 
+/** Whether a retry may move a parent-channel root row into its own thread origin. */
+function isParentChannelThreadRootMove(existing: InboundAdmissionRow, origin: OriginRef, messageId: string): boolean {
+	if (existing.source !== "platform" || origin.kind !== "thread" || !origin.parentId) return false;
+	let previous: OriginRef;
+	try {
+		previous = parseOriginKey(existing.origin_key);
+	} catch {
+		return false;
+	}
+	return (
+		previous.platform === origin.platform &&
+		previous.kind === "channel" &&
+		origin.parentId === previous.conversationId &&
+		origin.conversationId === messageId
+	);
+}
+
 async function sendChat(
 	connection: Connection,
 	request: RequestFrame,
@@ -3843,6 +3861,17 @@ async function sendChat(
 				options.database.inbox.discordLegacyStarterParent(id) === origin.conversationId)
 		)
 			return true;
+		// A parent-channel root swept before a later retry resolved its thread
+		// identity is the same already-completed message, not a foreign conflict.
+		if (origin.platform === "discord" && origin.kind === "thread" && origin.parentId && origin.conversationId === id) {
+			try {
+				const swept = parseOriginKey(sweptOrigin);
+				if (swept.platform === "discord" && swept.kind === "channel" && swept.conversationId === origin.parentId)
+					return true;
+			} catch {
+				// Malformed marker: fall through to the cross-origin conflict.
+			}
+		}
 		throw new ProtocolError("invalid_params", "messageId was already accepted in another origin");
 	};
 	const threadFollowUp = origin.kind === "thread" && threadFollowUpEngaged(origin, key, options.database.inbox);
@@ -4390,7 +4419,67 @@ async function sendChat(
 		options.database.transaction((tx) => {
 			// A sweep can run while the speech gate is awaited.
 			if (origin.platform === "discord" && duplicate(messageId))
-				return { accepted: false, imageConflict: false, watchWakeOrigins: [], memoryIntentIds: [] };
+				return {
+					accepted: false,
+					imageConflict: false,
+					crossOriginInFlight: false,
+					watchWakeOrigins: [],
+					memoryIntentIds: [],
+				};
+			const existingRow = options.database.inbox.admissionMessage(messageId);
+			if (existingRow && existingRow.origin_key !== key) {
+				// The same platform message was already accepted under another origin.
+				// A terminal row already ran (or failed) once, so acknowledge it as a
+				// duplicate; a never-bound pending parent-channel root can safely move
+				// to its thread identity before dispatch. Anything that may already be
+				// dispatching stays put and is rejected retryably so a thread child keeps
+				// waiting for the root instead of racing ahead of it.
+				if (existingRow.state === "done")
+					return {
+						accepted: false,
+						imageConflict: false,
+						crossOriginInFlight: false,
+						watchWakeOrigins: [],
+						memoryIntentIds: [],
+					};
+				const rootMove = isParentChannelThreadRootMove(existingRow, origin, messageId);
+				if (!rootMove || (existingRow.images_json ?? null) !== expectedImagesJson)
+					return {
+						accepted: false,
+						imageConflict: rootMove && (existingRow.images_json ?? null) !== expectedImagesJson,
+						crossOriginInFlight: !rootMove,
+						watchWakeOrigins: [],
+						memoryIntentIds: [],
+					};
+				const reconciled = options.database.inbox.reconcilePendingThreadRoot(tx, {
+					messageId,
+					fromOriginKey: existingRow.origin_key,
+					toOriginKey: key,
+					toOriginRefJson: JSON.stringify(origin),
+					body: userText,
+					engagementJson: params.engagement
+						? JSON.stringify(speechGated ? { ...params.engagement, speechGated: true } : params.engagement)
+						: null,
+					imagesJson: expectedImagesJson,
+					historyJson: historyJson ?? null,
+				});
+				if (!reconciled)
+					return {
+						accepted: false,
+						imageConflict: false,
+						crossOriginInFlight: true,
+						watchWakeOrigins: [],
+						memoryIntentIds: [],
+					};
+				if (muteKey !== undefined && muteAddressed) options.database.inbox.unmuteThread(tx, muteKey);
+				return {
+					accepted: true,
+					imageConflict: false,
+					crossOriginInFlight: false,
+					watchWakeOrigins: [],
+					memoryIntentIds: [],
+				};
+			}
 			const accepted = options.database.inbox.enqueue(tx, {
 				messageId,
 				originKey: key,
@@ -4413,12 +4502,19 @@ async function sendChat(
 					accepted,
 					imageConflict:
 						existingImagesJson === undefined ? promptImages.length > 0 : existingImagesJson !== expectedImagesJson,
+					crossOriginInFlight: false,
 					watchWakeOrigins: [] as string[],
 					memoryIntentIds: [] as string[],
 				};
 			}
 			if (!nonLoopback || authorIsBot)
-				return { accepted, imageConflict: false, watchWakeOrigins: [] as string[], memoryIntentIds: [] as string[] };
+				return {
+					accepted,
+					imageConflict: false,
+					crossOriginInFlight: false,
+					watchWakeOrigins: [],
+					memoryIntentIds: [],
+				};
 
 			const matchedAt = new Date().toISOString();
 			const sourceAt = receivedAt ?? matchedAt;
@@ -4480,11 +4576,16 @@ async function sendChat(
 				watchWakeOrigins.push(watch.watcher_origin_key);
 				memoryIntentIds.push(intentId);
 			}
-			return { accepted, imageConflict: false, watchWakeOrigins, memoryIntentIds };
+			return { accepted, imageConflict: false, crossOriginInFlight: false, watchWakeOrigins, memoryIntentIds };
 		}),
 	);
 	if (admission.imageConflict)
 		throw new ProtocolError("invalid_params", "messageId was already accepted with different image content");
+	if (admission.crossOriginInFlight)
+		throw new ProtocolError(
+			"verb_failed",
+			"messageId is pending or processing in another origin; temporarily unavailable, retry later",
+		);
 	if (!admission.accepted) {
 		// Duplicate message id: already accepted once, so acknowledge without dispatching.
 		connection.write({

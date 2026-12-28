@@ -1,7 +1,9 @@
+import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { originKey } from "@gajae-gateway/protocol";
 import { createDiscordMessageCreateHandler, decideInbound, ReconnectingGateway } from "../../adapter-discord/src/main";
 import { discordMessageOrigin } from "../../adapter-discord/src/origin";
 import { snowflakeFromTimestamp } from "../../adapter-discord/src/recovery";
@@ -275,6 +277,352 @@ test("a concurrent child messageCreate waits for the root trigger's durable acce
 	}
 });
 
+test("a pending parent-origin root is reconciled to the joined thread with history before its child", async () => {
+	const {
+		database,
+		client: threadClient,
+		turns,
+		steers,
+	} = await openThreadRaceGateway("gajaeway-discord-root-reconcile-");
+	const bot = { id: "bot-9" };
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const replyId = snowflakeFromTimestamp(now - 30_000);
+	const childId = snowflakeFromTimestamp(now - 15_000);
+	const replyText = "The helper bot already answered: the build is green.";
+	const triggerContent = `<@${bot.id}> what is the build status?`;
+	const childContent = `<@${bot.id}> and one more detail`;
+	seedParentChannelRoot(database, triggerId, triggerContent, now - 60_000);
+
+	const fixture = makeDiscordThreadRetry({
+		directory,
+		client: threadClient,
+		bot,
+		now,
+		triggerId,
+		triggerContent,
+		reply: { id: replyId, content: replyText },
+	});
+	adapter = fixture.adapter;
+	const threadOrigin = await adapter.prepareThreadOrigin(
+		fixture.trigger as never,
+		fixture.engagement,
+		fixture.channelOrigin,
+	);
+	const child = childThreadMessage(bot, now, triggerId, childId, childContent);
+	const childPromise = adapter.requestInboundResult(
+		childId,
+		threadOrigin,
+		childContent,
+		child.engagement,
+		new Date(now - 15_000).toISOString(),
+	);
+	const rootSent = await adapter.requestInboundResult(
+		triggerId,
+		threadOrigin,
+		triggerContent,
+		fixture.engagement,
+		new Date(now - 60_000).toISOString(),
+	);
+	const childSent = await childPromise;
+	if (rootSent.verdict !== "acked") throw new Error("expected acked root");
+	expect(rootSent.turnId).toEqual(expect.any(String));
+	expect(childSent.verdict).toBe("acked");
+
+	for (let attempt = 0; attempt < 400 && turns.length === 0; attempt++) await Bun.sleep(10);
+	expect(turns[0]).toContain(triggerContent);
+	expect(turns[0]).toContain(replyText);
+	for (let attempt = 0; attempt < 400 && !childObserved(turns, steers, childContent); attempt++) await Bun.sleep(10);
+	expect(childObserved(turns, steers, childContent)).toBe(true);
+
+	const threadKey = originKey(threadOrigin);
+	const moved = database.inbox.messageRow(triggerId, threadKey);
+	expect(moved?.origin_key).toBe(threadKey);
+	expect(moved?.history_json).toContain(replyText);
+	expect(database.inbox.messageRow(triggerId, "discord/channel/channel-1")).toBeUndefined();
+	expect(database.inbox.contextRowByMessage(threadKey, triggerId)).toBeDefined();
+	expect(database.inbox.contextRowByMessage("discord/channel/channel-1", triggerId)).toBeUndefined();
+});
+
+test("a processing parent-origin root holds its thread child until it reaches a terminal state", async () => {
+	const {
+		config,
+		database,
+		client: threadClient,
+		turns,
+	} = await openThreadRaceGateway("gajaeway-discord-root-processing-");
+	const bot = { id: "bot-9" };
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const childId = snowflakeFromTimestamp(now - 15_000);
+	const triggerContent = `<@${bot.id}> what is the build status?`;
+	const childContent = `<@${bot.id}> and one more detail`;
+	seedParentChannelRoot(database, triggerId, triggerContent, now - 60_000);
+	setInboundState(config.dbPath, triggerId, "processing");
+
+	const fixture = makeDiscordThreadRetry({
+		directory,
+		client: threadClient,
+		bot,
+		now,
+		triggerId,
+		triggerContent,
+	});
+	adapter = fixture.adapter;
+	const threadOrigin = await adapter.prepareThreadOrigin(
+		fixture.trigger as never,
+		fixture.engagement,
+		fixture.channelOrigin,
+	);
+	const child = childThreadMessage(bot, now, triggerId, childId, childContent);
+	const childPromise = adapter.requestInboundResult(
+		childId,
+		threadOrigin,
+		childContent,
+		child.engagement,
+		new Date(now - 15_000).toISOString(),
+	);
+	const attempt = await adapter.requestInboundResult(
+		triggerId,
+		threadOrigin,
+		triggerContent,
+		fixture.engagement,
+		new Date(now - 60_000).toISOString(),
+	);
+	expect(attempt.verdict).toBe("unavailable");
+	if (attempt.verdict !== "unavailable") throw new Error("expected unavailable");
+	expect(attempt.failure).toBe("retryable");
+	await Bun.sleep(50);
+	expect(turns).toHaveLength(0);
+	expect(database.inbox.messageExists(childId)).toBe(false);
+
+	setInboundState(config.dbPath, triggerId, "done");
+	const released = await adapter.requestInboundResult(
+		triggerId,
+		threadOrigin,
+		triggerContent,
+		fixture.engagement,
+		new Date(now - 60_000).toISOString(),
+	);
+	if (released.verdict !== "acked") throw new Error("expected acked release");
+	expect(released.turnId).toBeNull();
+	const childSent = await childPromise;
+	expect(childSent.verdict).toBe("acked");
+	for (let attempt = 0; attempt < 400 && turns.length === 0; attempt++) await Bun.sleep(10);
+	expect(turns).toHaveLength(1);
+	expect(turns[0]).toContain(childContent);
+	expect(database.inbox.messageRow(triggerId, "discord/channel/channel-1")?.state).toBe("done");
+	expect(database.inbox.messageRow(triggerId, originKey(threadOrigin))).toBeUndefined();
+});
+
+test("a terminal parent-origin root releases its thread child without re-running the root", async () => {
+	const {
+		config,
+		database,
+		client: threadClient,
+		turns,
+	} = await openThreadRaceGateway("gajaeway-discord-root-terminal-");
+	const bot = { id: "bot-9" };
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const childId = snowflakeFromTimestamp(now - 15_000);
+	const triggerContent = `<@${bot.id}> what is the build status?`;
+	const childContent = `<@${bot.id}> and one more detail`;
+	seedParentChannelRoot(database, triggerId, triggerContent, now - 60_000);
+	setInboundState(config.dbPath, triggerId, "done");
+
+	const fixture = makeDiscordThreadRetry({
+		directory,
+		client: threadClient,
+		bot,
+		now,
+		triggerId,
+		triggerContent,
+	});
+	adapter = fixture.adapter;
+	const threadOrigin = await adapter.prepareThreadOrigin(
+		fixture.trigger as never,
+		fixture.engagement,
+		fixture.channelOrigin,
+	);
+	const child = childThreadMessage(bot, now, triggerId, childId, childContent);
+	const childPromise = adapter.requestInboundResult(
+		childId,
+		threadOrigin,
+		childContent,
+		child.engagement,
+		new Date(now - 15_000).toISOString(),
+	);
+	await Bun.sleep(30);
+	expect(turns).toHaveLength(0);
+	const duplicate = await adapter.requestInboundResult(
+		triggerId,
+		threadOrigin,
+		triggerContent,
+		fixture.engagement,
+		new Date(now - 60_000).toISOString(),
+	);
+	if (duplicate.verdict !== "acked") throw new Error("expected acked duplicate");
+	expect(duplicate.turnId).toBeNull();
+	const childSent = await childPromise;
+	expect(childSent.verdict).toBe("acked");
+	for (let attempt = 0; attempt < 400 && !turns.some((text) => text.includes(childContent)); attempt++)
+		await Bun.sleep(10);
+	expect(turns).toHaveLength(1);
+	expect(turns[0]).toContain(childContent);
+	expect(database.inbox.messageRow(triggerId, "discord/channel/channel-1")?.state).toBe("done");
+	expect(database.inbox.messageRow(triggerId, originKey(threadOrigin))).toBeUndefined();
+});
+
+test("a swept parent-origin root releases its thread child instead of blocking on a missing row", async () => {
+	const { database, client: threadClient, turns } = await openThreadRaceGateway("gajaeway-discord-root-swept-");
+	const bot = { id: "bot-9" };
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const childId = snowflakeFromTimestamp(now - 15_000);
+	const triggerContent = `<@${bot.id}> what is the build status?`;
+	const childContent = `<@${bot.id}> and one more detail`;
+	database.core.metaSet(`discord-swept:${triggerId}`, "discord/channel/channel-1");
+
+	const fixture = makeDiscordThreadRetry({
+		directory,
+		client: threadClient,
+		bot,
+		now,
+		triggerId,
+		triggerContent,
+	});
+	adapter = fixture.adapter;
+	const threadOrigin = await adapter.prepareThreadOrigin(
+		fixture.trigger as never,
+		fixture.engagement,
+		fixture.channelOrigin,
+	);
+	const child = childThreadMessage(bot, now, triggerId, childId, childContent);
+	const childPromise = adapter.requestInboundResult(
+		childId,
+		threadOrigin,
+		childContent,
+		child.engagement,
+		new Date(now - 15_000).toISOString(),
+	);
+	await Bun.sleep(30);
+	const duplicate = await adapter.requestInboundResult(
+		triggerId,
+		threadOrigin,
+		triggerContent,
+		fixture.engagement,
+		new Date(now - 60_000).toISOString(),
+	);
+	if (duplicate.verdict !== "acked") throw new Error("expected acked duplicate");
+	expect(duplicate.turnId).toBeNull();
+	const childSent = await childPromise;
+	expect(childSent.verdict).toBe("acked");
+	for (let attempt = 0; attempt < 400 && !turns.some((text) => text.includes(childContent)); attempt++)
+		await Bun.sleep(10);
+	expect(turns).toHaveLength(1);
+	expect(turns[0]).toContain(childContent);
+	expect(database.inbox.messageExists(triggerId)).toBe(false);
+});
+
+test("a pending parent-origin root persisted across gateway restart reconciles before its child", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-discord-root-restart-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		channels: { "channel-1": { engagement: "open" } },
+		dmPolicy: "open",
+	};
+	const bot = { id: "bot-9" };
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const replyId = snowflakeFromTimestamp(now - 30_000);
+	const childId = snowflakeFromTimestamp(now - 15_000);
+	const replyText = "The helper bot already answered: the build is green.";
+	const triggerContent = `<@${bot.id}> what is the build status?`;
+	const childContent = `<@${bot.id}> and one more detail`;
+
+	const first = await Store.open(config.dbPath);
+	attachTestBrokerOwnership(
+		first,
+		sessionPortFromResponder({
+			bind: async (key, epoch) => `session-${key}-${epoch}`,
+			respond: async () => "acknowledged",
+		}),
+		join(directory, "agent"),
+	);
+	seedParentChannelRoot(first, triggerId, triggerContent, now - 60_000);
+	first.close();
+
+	const database = await Store.open(config.dbPath);
+	const turns: string[] = [];
+	const steers: string[] = [];
+	const sessionPort = sessionPortFromScript({
+		bind: async (key, epoch) => {
+			if (key === "discord/channel/channel-1") throw new Error("simulated parent-channel bind failure");
+			return `session-${key}-${epoch}`;
+		},
+		respond: async (_sessionId, text) => {
+			turns.push(text);
+			return "acknowledged";
+		},
+		onSteer: (input) => {
+			steers.push(input.text);
+		},
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	client = await GajaewayClient.connectSocket(config.socketPath);
+
+	const fixture = makeDiscordThreadRetry({
+		directory,
+		client,
+		bot,
+		now,
+		triggerId,
+		triggerContent,
+		reply: { id: replyId, content: replyText },
+	});
+	adapter = fixture.adapter;
+	const threadOrigin = await adapter.prepareThreadOrigin(
+		fixture.trigger as never,
+		fixture.engagement,
+		fixture.channelOrigin,
+	);
+	const child = childThreadMessage(bot, now, triggerId, childId, childContent);
+	const childPromise = adapter.requestInboundResult(
+		childId,
+		threadOrigin,
+		childContent,
+		child.engagement,
+		new Date(now - 15_000).toISOString(),
+	);
+	const rootSent = await adapter.requestInboundResult(
+		triggerId,
+		threadOrigin,
+		triggerContent,
+		fixture.engagement,
+		new Date(now - 60_000).toISOString(),
+	);
+	const childSent = await childPromise;
+	if (rootSent.verdict !== "acked") throw new Error("expected acked root");
+	expect(rootSent.turnId).toEqual(expect.any(String));
+	expect(childSent.verdict).toBe("acked");
+	for (let attempt = 0; attempt < 400 && turns.length === 0; attempt++) await Bun.sleep(10);
+	expect(turns[0]).toContain(triggerContent);
+	expect(turns[0]).toContain(replyText);
+	for (let attempt = 0; attempt < 400 && !childObserved(turns, steers, childContent); attempt++) await Bun.sleep(10);
+	expect(childObserved(turns, steers, childContent)).toBe(true);
+	const threadKey = originKey(threadOrigin);
+	expect(database.inbox.messageRow(triggerId, threadKey)?.history_json).toContain(replyText);
+	expect(database.inbox.messageRow(triggerId, "discord/channel/channel-1")).toBeUndefined();
+});
+
 test("a thread mention missed during restart opens its own turn alongside the joined-thread snapshot", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-discord-thread-race-mention-"));
 	const config: GatewayConfig = {
@@ -535,3 +883,180 @@ test("an unmentioned human follow-up in a mention-open thread gets its own turn 
 	await Bun.sleep(50);
 	expect(turns).toHaveLength(2);
 });
+
+async function openThreadRaceGateway(
+	label: string,
+	options?: { readonly bind?: (originKey: string, epoch: number) => string | Promise<string> },
+): Promise<{
+	readonly config: GatewayConfig;
+	readonly database: Store;
+	readonly client: GajaewayClient;
+	readonly turns: string[];
+	readonly steers: string[];
+}> {
+	directory = await mkdtemp(join(tmpdir(), label));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		channels: { "channel-1": { engagement: "open" } },
+		dmPolicy: "open",
+	};
+	const database = await Store.open(config.dbPath);
+	const turns: string[] = [];
+	const steers: string[] = [];
+	const sessionPort = sessionPortFromScript({
+		bind: async (key, epoch) => options?.bind?.(key, epoch) ?? `session-${key}-${epoch}`,
+		respond: async (_sessionId, text) => {
+			turns.push(text);
+			return "acknowledged";
+		},
+		onSteer: (input) => {
+			steers.push(input.text);
+		},
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	const connectedClient = await GajaewayClient.connectSocket(config.socketPath);
+	client = connectedClient;
+	return { config, database, client: connectedClient, turns, steers };
+}
+
+function seedParentChannelRoot(database: Store, messageId: string, body: string, atMs: number): void {
+	const parentOrigin = { platform: "discord" as const, kind: "channel" as const, conversationId: "channel-1" };
+	const parentKey = "discord/channel/channel-1";
+	const receivedAt = new Date(atMs).toISOString();
+	database.transaction((tx) => {
+		database.inbox.contextRecord(tx, {
+			messageId,
+			originKey: parentKey,
+			authorId: "human-1",
+			authorName: "alice",
+			authorIsBot: false,
+			body,
+			receivedAt,
+		});
+		database.inbox.enqueue(tx, {
+			messageId,
+			originKey: parentKey,
+			originRefJson: JSON.stringify(parentOrigin),
+			body,
+			engagementJson: JSON.stringify({ mentioned: true, group: true, authorId: "human-1", authorName: "alice" }),
+			receivedAt,
+		});
+	});
+}
+
+function setInboundState(dbPath: string, messageId: string, state: "pending" | "processing" | "done"): void {
+	const raw = new Database(dbPath);
+	try {
+		raw.exec("PRAGMA busy_timeout = 5000");
+		raw.query("UPDATE inbound_messages SET state = ? WHERE message_id = ?").run(state, messageId);
+	} finally {
+		raw.close();
+	}
+}
+
+function makeDiscordThreadRetry(options: {
+	readonly directory: string;
+	readonly client: GajaewayClient;
+	readonly bot: { readonly id: string };
+	readonly now: number;
+	readonly triggerId: string;
+	readonly triggerContent: string;
+	readonly reply?: { readonly id: string; readonly content: string };
+}) {
+	const replyMessage = options.reply
+		? {
+				id: options.reply.id,
+				content: options.reply.content,
+				author: { id: "helper-bot", bot: true, username: "helper" },
+				channel: { id: options.triggerId, type: 11, parentId: "channel-1" },
+				mentions: { has: () => false },
+				createdTimestamp: options.now - 30_000,
+			}
+		: undefined;
+	const threadChannel = {
+		id: options.triggerId,
+		type: 11,
+		parentId: "channel-1",
+		messages: {
+			async fetch(fetchOptions: { after?: string; limit: number }) {
+				if (!replyMessage) return [];
+				const after = fetchOptions.after ?? "0";
+				return BigInt(replyMessage.id) > BigInt(after) ? [replyMessage] : [];
+			},
+		},
+	};
+	const trigger = {
+		id: options.triggerId,
+		content: options.triggerContent,
+		author: { id: "human-1", username: "alice" },
+		channel: { id: "channel-1", type: 0, name: "general" },
+		guild: { name: "guild" },
+		mentions: { has: (user: unknown) => user === options.bot },
+		createdTimestamp: options.now - 60_001,
+		startThread: async () => {
+			throw Object.assign(new Error("Thread already created"), { code: 160004 });
+		},
+	};
+	const discord = {
+		channels: {
+			fetch: async (id: string) => (id === options.triggerId ? threadChannel : undefined),
+		},
+	};
+	const adapter = new ReconnectingGateway(
+		"socket",
+		discord as never,
+		{
+			tokenFile: "token",
+			token: "redacted",
+			configPath: "config",
+			channels: { "channel-1": { engagement: "open" } },
+		} as never,
+		undefined,
+		undefined,
+		join(options.directory, "recovery-cursor.json"),
+		() => options.bot,
+		options.client,
+		async () => {},
+	);
+	const engagement = decideInbound(trigger as never, options.bot, undefined);
+	if (!engagement) throw new Error("expected trigger engagement");
+	return {
+		adapter,
+		trigger,
+		engagement,
+		channelOrigin: discordMessageOrigin(trigger as never),
+	};
+}
+
+function childThreadMessage(
+	bot: { readonly id: string },
+	now: number,
+	triggerId: string,
+	childId: string,
+	content: string,
+) {
+	const message = {
+		id: childId,
+		content,
+		author: { id: "human-1", username: "alice" },
+		channel: { id: triggerId, type: 11, parentId: "channel-1" },
+		mentions: { has: (user: unknown) => user === bot },
+		createdTimestamp: now - 15_000,
+	};
+	const engagement = decideInbound(message as never, bot, undefined);
+	if (!engagement) throw new Error("expected child engagement");
+	return { message, engagement };
+}
+
+function childObserved(turns: readonly string[], steers: readonly string[], childContent: string): boolean {
+	return (
+		steers.some((text) => text.includes(childContent)) || turns.slice(1).some((text) => text.includes(childContent))
+	);
+}
