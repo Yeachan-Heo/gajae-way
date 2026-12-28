@@ -1,6 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { Buffer } from "node:buffer";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -117,6 +117,7 @@ function gateway(
 	prepareImpl?: () => Promise<{ images: Array<{ data: string; mimeType: "image/jpeg" }>; notice: string }>,
 	withClient = true,
 	socketPath = "unused-socket",
+	sleepImpl: (ms: number) => Promise<void> = async () => {},
 ) {
 	return new ReconnectingGateway(
 		socketPath,
@@ -135,7 +136,7 @@ function gateway(
 					},
 				} as never)
 			: undefined,
-		async () => {},
+		sleepImpl,
 		undefined,
 		undefined,
 		prepareImpl ?? (async () => ({ images: [image], notice: "" })),
@@ -998,6 +999,184 @@ test("a truncated backfill does not let an above-horizon image overtake history"
 		await rm(home, { recursive: true, force: true });
 	}
 }, 12_000);
+
+test("a late old-client image ACK after restore reconciliation cannot suppress replay", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-restore-late-ack-"));
+	const held = holdRetryTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const channelId = "restore-late-ack-dm";
+	const now = Date.now();
+	const id = snowflakeFromTimestamp(now - 60_000);
+	const message = dmMessage(id, channelId, true);
+	const requests: Array<{ verb: string; params: any }> = [];
+	const sendEntered = deferred();
+	const sendRelease = deferred();
+	let identity = "old-db";
+	let firstSend = true;
+	try {
+		await saveRecoveryCursors(cursorPath, {
+			...emptyCursors(),
+			gatewayDbIdentity: "old-db",
+		});
+		const adapter = gateway(
+			cursorPath,
+			async () => ({
+				isDMBased: () => true,
+				messages: {
+					fetch: async (query: unknown) => {
+						const single = singleFetchId(query);
+						if (single !== undefined) return single === id ? message : undefined;
+						const after = historyAfter(query);
+						return after && BigInt(after) < BigInt(id) ? [message] : [];
+					},
+				},
+			}),
+			requests,
+			{},
+			async (verb, params) => {
+				if (verb === "gateway.status") return { database: { identity } };
+				if (verb !== "chat.send") return { engaged: false, turnId: null };
+				const messageId = (params as { messageId: string }).messageId;
+				if (messageId === id && firstSend) {
+					firstSend = false;
+					sendEntered.release();
+					await sendRelease.promise;
+				}
+				return { engaged: true, turnId: `turn-${messageId}` };
+			},
+			async () => ({ images: [image], notice: "" }),
+		);
+		const engagement = decideInbound(message as never, bot, {});
+		expect(engagement).toBeDefined();
+		const live = adapter.processImage(message as never, engagement!);
+		await bounded(sendEntered.promise);
+		// A database replacement is reconciled while the old client's chat.send is
+		// still in flight. Its late response must not write the old ACK into the cursor.
+		identity = "new-db";
+		await bounded(adapter.recoverMissedMessages());
+		await adapter.cursorsFlushed;
+		expect((await loadRecoveryCursors(cursorPath)).gatewayDbIdentity).toBe("new-db");
+		sendRelease.release();
+		expect(await bounded(live)).toBe("unavailable");
+		await adapter.cursorsFlushed;
+		expect((await loadRecoveryCursors(cursorPath)).acknowledged[id]).toBeUndefined();
+		// Replaying against the restored gateway must still send the image.
+		await bounded(adapter.recoverMissedMessages());
+		await adapter.cursorsFlushed;
+		expect(requests.filter((entry) => entry.verb === "chat.send").map((entry) => entry.params.messageId)).toEqual([
+			id,
+			id,
+		]);
+	} finally {
+		sendRelease.release();
+		held.cleanup();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 20_000);
+
+test("live dispatch is held while recovery cursor state is unavailable", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-cursor-unavailable-"));
+	const held = holdRetryTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	await mkdir(join(home, "cursor-dir"), { recursive: true });
+	await symlink(join(home, "cursor-dir"), cursorPath);
+	const channelId = "dm-cursor-unavailable";
+	const now = Date.now();
+	const olderId = snowflakeFromTimestamp(now - 120_000);
+	const newerId = snowflakeFromTimestamp(now - 20_000);
+	const watermark = snowflakeFromTimestamp(now - 90_000);
+	const olderMessage = dmMessage(olderId, channelId, true);
+	const requests: Array<{ verb: string; params: any }> = [];
+	const events: string[] = [];
+	try {
+		await writeFile(
+			outboxPath,
+			JSON.stringify([{ messageId: olderId, channelId, completed: true, completedAt: now - 60_000, dm: true }]),
+		);
+		const adapter = gateway(
+			cursorPath,
+			async () => ({
+				isDMBased: () => true,
+				messages: {
+					fetch: async (query: unknown) => {
+						const single = singleFetchId(query);
+						if (single !== undefined) return single === olderId ? olderMessage : undefined;
+						const after = historyAfter(query);
+						return after && BigInt(after) < BigInt(olderId) ? [olderMessage] : [];
+					},
+				},
+			}),
+			requests,
+			{},
+			undefined,
+			async () => ({ images: [image], notice: "" }),
+			false,
+			"unused-socket",
+			(ms) => delay(Math.min(ms, 5)),
+		);
+		adapter.adoptClient({
+			request: async (verb: string, params: unknown) => {
+				if (verb === "gateway.status") return { database: { identity: "new-db" } };
+				requests.push({ verb, params });
+				if (verb !== "chat.send") return { engaged: false, turnId: null };
+				const messageId = (params as { messageId: string }).messageId;
+				events.push(`send:${messageId}`);
+				return { engaged: true, turnId: `turn-${messageId}` };
+			},
+			onChatMessage: () => () => {},
+		} as never);
+		await eventually(() => adapter.cursorFault?.includes("EISDIR") === true);
+		let resolved = false;
+		const barrier = adapter.awaitImagePredecessors(newerId, channelId).then(() => {
+			resolved = true;
+			events.push("barrier");
+		});
+		await delay(200);
+		// The missing cursor may be followed by a database replacement; live dispatch
+		// must wait for the cursor load and identity reconciliation to succeed.
+		expect(resolved).toBe(false);
+		expect(requests).toEqual([]);
+		// Repair the cursor store atomically with the old baseline; the new identity is
+		// reconciled and the prior completed image becomes a restored replay intent.
+		const repairedCursor = join(home, "repaired-cursor.json");
+		await saveRecoveryCursors(repairedCursor, {
+			...emptyCursors(),
+			gatewayDbIdentity: "old-db",
+			recoveredThrough: { [channelId]: watermark },
+			knownDms: { [channelId]: { lastSeenAt: new Date(now).toISOString(), seq: 1 } },
+			sequence: 1,
+		});
+		await rename(repairedCursor, cursorPath);
+		await bounded(
+			(async () => {
+				for (;;) {
+					const state = await loadRecoveryCursors(cursorPath).catch(() => undefined);
+					if (state?.gatewayDbIdentity === "new-db") return;
+					await delay(10);
+				}
+			})(),
+		);
+		// The barrier's own predecessor nudge is above the restored history horizon; let it
+		// defer first so the history pass below owns the replay without a live owner collision.
+		await bounded(
+			(async () => {
+				for (;;) {
+					const rows = JSON.parse(await readFile(outboxPath, "utf8")) as PendingImage[];
+					if (rows.find((entry) => entry.messageId === olderId)?.failureAt !== undefined) return;
+					await delay(10);
+				}
+			})(),
+		);
+		await bounded(adapter.recoverMissedMessages());
+		await bounded(barrier);
+		expect(events.indexOf(`send:${olderId}`)).toBeGreaterThan(-1);
+		expect(events.indexOf(`send:${olderId}`)).toBeLessThan(events.indexOf("barrier"));
+	} finally {
+		held.cleanup();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 20_000);
 
 test("a first-time channel uses the bootstrap floor before independent image replay", async () => {
 	const home = await mkdtemp(join(tmpdir(), "discord-image-order-bootstrap-"));

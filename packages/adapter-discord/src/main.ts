@@ -3300,8 +3300,21 @@ export class ReconnectingGateway {
 				}
 				const client = this.#client;
 				if (!client) return this.deferMissingImageClient(confirmed);
+				const requestGeneration = this.#imageGeneration;
+				const requestClientEpoch = this.#clientEpoch;
 				try {
 					const response = await client.request<{ engaged?: boolean; turnId?: string | null }>("chat.send", request);
+					// A restore or newly installed client can reconcile while this request is in
+					// flight and clear/replace the cursor this response was authorized against.
+					// A late old-generation ACK must not repopulate the reconciled cursor or arm
+					// presence; leave the image retryable so the restored gateway receives it.
+					if (
+						this.#imageGeneration !== requestGeneration ||
+						this.#client !== client ||
+						this.#clientEpoch !== requestClientEpoch ||
+						this.#restorePending
+					)
+						return "unavailable";
 					// Presence belongs to a message this process admitted as live and whose
 					// acknowledgement opened a fresh turn. The persisted `live:true` marker is not
 					// eligibility (a restart or restore replay must stay silent), and a duplicate
@@ -4371,7 +4384,12 @@ export class ReconnectingGateway {
 	}
 
 	private clientReconciliationPending(): boolean {
-		return this.#client !== undefined && this.#cursors !== undefined && this.#reconciledClientEpoch < this.#clientEpoch;
+		if (this.#client === undefined) return false;
+		// Unavailable cursor state is not proof that a database restore has already
+		// been reconciled. The active recovery pass still replays persisted exact
+		// requests before its cursor fail-fast; every ordering-sensitive live path waits.
+		if (this.#cursors === undefined) return !this.inActiveRecoveryPass();
+		return this.#reconciledClientEpoch < this.#clientEpoch;
 	}
 
 	private wakeClientReconcileWaiters(): void {
@@ -4439,6 +4457,7 @@ export class ReconnectingGateway {
 	}
 
 	private async awaitRestoreReconciliation(): Promise<void> {
+		let cursorLoadAttempt = 0;
 		for (;;) {
 			if (this.#restorePending) {
 				await this.#restorePending;
@@ -4447,6 +4466,21 @@ export class ReconnectingGateway {
 			if (this.#restoreCheck) {
 				await this.#restoreCheck.catch(() => {});
 				continue;
+			}
+			if (this.#client !== undefined && this.#cursors === undefined && !this.inActiveRecoveryPass()) {
+				await this.ensureCursors();
+				if (this.#cursors === undefined) {
+					this.scheduleRecoveryRetry();
+					const backoff = Math.min(
+						RECOVERY_RETRY_MAX_MS,
+						RECOVERY_ATTEMPT_BACKOFF_MS * 2 ** Math.min(cursorLoadAttempt++, 6),
+					);
+					console.error(
+						`Discord ordering could not load recovery cursors${this.#cursorFault ? ` (${this.#cursorFault})` : ""}; holding live dispatch for ${backoff}ms before retrying the load.`,
+					);
+					await this.sleep(backoff);
+					continue;
+				}
 			}
 			if (this.clientReconciliationPending()) {
 				if (this.#recovering) {
