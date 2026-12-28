@@ -1590,17 +1590,22 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		);
 	}
 
+	/** Return the dispatch attempt of a try that provably sent nothing. */
+	eventRefundAttempt(tx: WriteTx, eventId: string): void {
+		this.#db
+			.prepare(
+				"UPDATE monitor_events SET dispatch_attempts = CASE WHEN dispatch_attempts > 0 THEN dispatch_attempts - 1 ELSE 0 END WHERE event_id = ?",
+			)
+			.run(tx, eventId);
+	}
+
 	/**
 	 * Own shutdown is not an authoring failure; return the attempt and mark its
 	 * failure row as refunded. Callers must only invoke this when the fenced
 	 * shutdown failure won the transition (`eventFencedFail` returned true).
 	 */
 	eventRefundShutdownAttempt(tx: WriteTx, eventId: string): void {
-		this.#db
-			.prepare(
-				"UPDATE monitor_events SET dispatch_attempts = CASE WHEN dispatch_attempts > 0 THEN dispatch_attempts - 1 ELSE 0 END WHERE event_id = ?",
-			)
-			.run(tx, eventId);
+		this.eventRefundAttempt(tx, eventId);
 		const latest = this.#db
 			.prepare(
 				"SELECT id FROM monitor_failures WHERE event_id = ? AND code = 'gateway_shutdown' ORDER BY id DESC LIMIT 1",
