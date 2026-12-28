@@ -123,10 +123,16 @@ export interface ModelChoice {
 	readonly kind: "preset" | "selector";
 }
 
+export interface ModelChoiceOptions {
+	/** Keep only profiles the active engine can resolve. */
+	readonly includeProfile?: (name: string, definition: unknown) => boolean;
+}
+
 export async function listModelChoiceOptions(
 	agentDir: string | undefined,
 	configModel: GjcModelSelection | undefined,
 	providerModels: readonly string[] = [],
+	options: ModelChoiceOptions = {},
 ): Promise<ModelChoice[]> {
 	const namedKinds = new Map<string, ModelChoice["kind"]>();
 	if (configModel) {
@@ -138,7 +144,11 @@ export async function listModelChoiceOptions(
 			const parsed = Bun.YAML.parse(await Bun.file(join(agentDir, "models.yml")).text()) as unknown;
 			const profiles = (parsed as { profiles?: unknown } | null)?.profiles;
 			if (profiles && typeof profiles === "object" && !Array.isArray(profiles))
-				for (const name of Object.keys(profiles)) if (!namedKinds.has(name)) namedKinds.set(name, "preset");
+				for (const [name, definition] of Object.entries(profiles)) {
+					if (namedKinds.has(name)) continue;
+					if (options.includeProfile && !options.includeProfile(name, definition)) continue;
+					namedKinds.set(name, "preset");
+				}
 		} catch {
 			// Fail soft: no catalog means no suggestions, never a broken command.
 		}
@@ -157,8 +167,9 @@ export async function listModelChoices(
 	agentDir: string | undefined,
 	configModel: GjcModelSelection | undefined,
 	providerModels: readonly string[] = [],
+	options: ModelChoiceOptions = {},
 ): Promise<string[]> {
-	return (await listModelChoiceOptions(agentDir, configModel, providerModels)).map((choice) => choice.value);
+	return (await listModelChoiceOptions(agentDir, configModel, providerModels, options)).map((choice) => choice.value);
 }
 
 /** Renders a selection the way the owner typed it. */
@@ -198,6 +209,7 @@ export function applyModelCommand(
 	store: ModelOverrideStore,
 	configModel: GjcModelSelection | undefined,
 	setBy?: string,
+	engine: "gjc" | "agy" = "gjc",
 ): ModelCommandOutcome {
 	const rest = text.slice("/model".length).trim();
 	const [head = "", ...tail] = rest.split(/\s+/).filter((part) => part !== "");
@@ -205,7 +217,7 @@ export function applyModelCommand(
 		const override = store.bindings.modelGet(originKey)?.selection;
 		if (override) return `🦞 model: **${describeSelection(override)}** (this conversation)`;
 		if (configModel) return `🦞 model: **${describeSelection(configModel)}** (gateway default)`;
-		return "🦞 model: **gjc default** (no gateway setting, no conversation override)";
+		return `🦞 model: **${engine} default** (no gateway setting, no conversation override)`;
 	};
 
 	if (rest === "" || head === "show") return { text: showEffective() };

@@ -2,7 +2,7 @@ import { expect, spyOn, test } from "bun:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runForegroundBroker } from "../src/broker-host";
+import { runForegroundBroker, watchAgyServerLiveness } from "../src/broker-host";
 import { watchBrokerLiveness } from "../src/broker-watchdog";
 
 /** A fake clock whose sleep advances time instead of waiting. */
@@ -32,6 +32,43 @@ async function waitForFile(path: string, timeoutMs = 1_000): Promise<boolean> {
 		await Bun.sleep(5);
 	}
 	return await Bun.file(path).exists();
+}
+
+function pidAlive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+async function waitForPidGone(pid: number, timeoutMs = 2_000): Promise<boolean> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (!pidAlive(pid)) return true;
+		await Bun.sleep(5);
+	}
+	return !pidAlive(pid);
+}
+
+/**
+ * Writes a fake `agy` whose `server status` probe never answers and records the
+ * probe pid, so tests can prove the watchdog killed and reaped it.
+ */
+async function hangingAgyProbe(): Promise<{
+	readonly directory: string;
+	readonly exe: string;
+	readonly env: NodeJS.ProcessEnv;
+	readonly pidPath: string;
+}> {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-agy-status-probe-"));
+	const exe = join(directory, "agy");
+	const pidPath = join(directory, "probe.pid");
+	await writeFile(exe, ["#!/bin/sh", `printf '%s\\n' "$$" > "$AGY_TEST_PID_FILE"`, "exec sleep 60", ""].join("\n"), {
+		mode: 0o700,
+	});
+	return { directory, exe, env: { PATH: process.env.PATH ?? "", AGY_TEST_PID_FILE: pidPath }, pidPath };
 }
 
 test("trips once every probe has failed for the unresponsive window", async () => {
@@ -362,3 +399,84 @@ test("a broker that exits on its own keeps its exit code and stops the watchdog"
 	expect(code).toBe(3);
 	expect(aborted).toBe(true);
 });
+
+test("a hanging agy server status probe is bounded, reaped, and trips the watchdog", async () => {
+	const { directory, exe, env, pidPath } = await hangingAgyProbe();
+	const lines: string[] = [];
+	const error = spyOn(console, "error").mockImplementation((line) => lines.push(String(line)));
+	try {
+		const started = Date.now();
+		const reason = await watchAgyServerLiveness(exe, env, directory, 4242, new AbortController().signal, {
+			startupGraceMs: 0,
+			intervalMs: 10,
+			probeTimeoutMs: 150,
+			probeReapMs: 500,
+		});
+		expect(reason).toMatch(/^agy_server_status_timeout pid=4242 consecutive=3 probeTimeoutMs=150$/);
+		// Each probe is bounded by its deadline, so three hangs trip the watchdog quickly
+		// instead of parking on a wedged server forever.
+		expect(Date.now() - started).toBeLessThan(5_000);
+		const probePid = Number((await readFile(pidPath, "utf8")).trim());
+		expect(Number.isSafeInteger(probePid)).toBe(true);
+		expect(await waitForPidGone(probePid)).toBe(true);
+		expect(lines.some((line) => line.startsWith("agy_server_status_probe_reap_failed"))).toBe(false);
+	} finally {
+		error.mockRestore();
+		await rm(directory, { recursive: true, force: true });
+	}
+}, 10_000);
+
+test("a wedged agy status probe restarts the broker instead of stalling the watchdog", async () => {
+	const { directory, exe, env } = await hangingAgyProbe();
+	const lines: string[] = [];
+	const error = spyOn(console, "error").mockImplementation((line) => lines.push(String(line)));
+	const log = spyOn(console, "log").mockImplementation(() => {});
+	try {
+		const started = Date.now();
+		const code = await runForegroundBroker(
+			exe,
+			"/unused",
+			env,
+			directory,
+			{
+				watchdog: (childPid, signal) =>
+					watchAgyServerLiveness(exe, env, directory, childPid, signal, {
+						startupGraceMs: 0,
+						intervalMs: 10,
+						probeTimeoutMs: 150,
+						probeReapMs: 500,
+					}),
+				stopGraceMs: 2_000,
+			},
+			["/bin/sh", "-c", "exec sleep 60"],
+		);
+		expect(code).toBe(1);
+		expect(Date.now() - started).toBeLessThan(8_000);
+		expect(lines.some((line) => line.startsWith("broker_host_unresponsive agy_server_status_timeout"))).toBe(true);
+	} finally {
+		error.mockRestore();
+		log.mockRestore();
+		await rm(directory, { recursive: true, force: true });
+	}
+}, 15_000);
+
+test("aborting the watchdog kills and reaps an in-flight agy status probe", async () => {
+	const { directory, exe, env, pidPath } = await hangingAgyProbe();
+	const abort = new AbortController();
+	try {
+		const watching = watchAgyServerLiveness(exe, env, directory, 7, abort.signal, {
+			startupGraceMs: 0,
+			intervalMs: 0,
+			probeTimeoutMs: 30_000,
+			probeReapMs: 500,
+		});
+		expect(await waitForFile(pidPath)).toBe(true);
+		const probePid = Number((await readFile(pidPath, "utf8")).trim());
+		expect(Number.isSafeInteger(probePid)).toBe(true);
+		abort.abort();
+		expect(await watching).toBeUndefined();
+		expect(await waitForPidGone(probePid)).toBe(true);
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+}, 10_000);

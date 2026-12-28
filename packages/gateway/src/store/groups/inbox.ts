@@ -81,6 +81,8 @@ export type WatchRegistration =
 
 export type TerminalUnlinkedReason = "silent" | "loopback" | "turn_failed" | "retired" | "no_delivery";
 
+export const SUMMON_MIRROR_CLAIM_KEY = "summon-mirror";
+
 export function terminalDeliveryIds(json: string | null): string[] {
 	if (!json) return [];
 	try {
@@ -827,6 +829,36 @@ export class InboxGroup {
 			.prepare("UPDATE inbound_messages SET terminal_delivery_id = ? WHERE turn_op_ref = ? AND turn_role = 'trigger'")
 			.run(tx, JSON.stringify(claims), opRef);
 		return deliveryId;
+	}
+
+	/**
+	 * Link the automatic summon-mirror delivery to the source trigger's terminal
+	 * claim under an auxiliary key (ignored by terminalDeliveryIds) so outbox
+	 * pruning keeps the confirmed mirror receipt while the trigger is still
+	 * recoverable. Sealed terminal-plan validation accepts this auxiliary key
+	 * alongside the numeric terminal part slots.
+	 */
+	linkSummonMirror(tx: WriteTx, opRef: string, deliveryId: string): void {
+		this.#assertNotQuarantinedByOpRef(opRef);
+		const row = this.#db
+			.prepare("SELECT terminal_delivery_id FROM inbound_messages WHERE turn_op_ref = ? AND turn_role = 'trigger'")
+			.get(opRef) as { terminal_delivery_id: string | null } | null;
+		if (!row) throw new Error(`turn ${opRef} has no trigger`);
+		let claims: Record<string, string> = {};
+		if (row.terminal_delivery_id) {
+			try {
+				const parsed: unknown = JSON.parse(row.terminal_delivery_id);
+				if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed))
+					claims = parsed as Record<string, string>;
+			} catch {
+				claims = {};
+			}
+		}
+		if (claims[SUMMON_MIRROR_CLAIM_KEY] === deliveryId) return;
+		claims[SUMMON_MIRROR_CLAIM_KEY] = deliveryId;
+		this.#db
+			.prepare("UPDATE inbound_messages SET terminal_delivery_id = ? WHERE turn_op_ref = ? AND turn_role = 'trigger'")
+			.run(tx, JSON.stringify(claims), opRef);
 	}
 
 	markUnlinked(tx: WriteTx, opRef: string, reason: TerminalUnlinkedReason): void {
