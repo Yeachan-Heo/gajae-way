@@ -3,6 +3,7 @@ import { access, lstat, mkdir, readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { acquireLease, homeLayout, type Lease, LeaseHeldError } from "@gajae-gateway/home";
+import { type AgyProbeOutcome, verifyAgyExecutable } from "@gajae-gateway/protocol";
 import { assertAgentDb, assertNoSharedRotatingOAuthCredentials } from "./broker-agent/agent-db";
 import {
 	BROKER_ENV_PROTECTED_KEYS,
@@ -13,13 +14,7 @@ import {
 import { assertAgentDirectory, BrokerAgentError, recoverProvision } from "./broker-agent/provision";
 import { watchBrokerLiveness } from "./broker-watchdog";
 import type { GatewayConfig } from "./config";
-import {
-	compareSemver,
-	MIN_AGY_VERSION,
-	parseAgyServerStatus,
-	parseAgyVersion,
-	resolveAgyExecutable,
-} from "./orchestrator/agy-client";
+import { MIN_AGY_VERSION, parseAgyServerStatus, resolveAgyExecutable } from "./orchestrator/agy-client";
 import { GJC_ATTACH_ONLY_ENV, readPinnedGjcVersion } from "./orchestrator/broker";
 
 const BROKER_ENV_FILE = "broker.env";
@@ -186,9 +181,14 @@ async function runAgyBrokerHost(config: GatewayConfig): Promise<number> {
 		LANG: process.env.LANG ?? "C",
 		GAJAEWAY_HOME: resolve(config.home),
 	};
-	const version = await versionOf(exe, env, config.home, parseAgyVersion);
-	if (!version || compareSemver(version, MIN_AGY_VERSION) < 0) {
-		throw new Error(`broker_host_agy_version_mismatch running=${version ?? "unknown"} required>=${MIN_AGY_VERSION}`);
+	const verification = await verifyAgyExecutable(
+		(args, timeoutMs) => probeAgyExecutableCommand(exe, args, env, config.home, timeoutMs),
+		{ timeoutMs: AGY_EXECUTABLE_PROBE_TIMEOUT_MS },
+	);
+	if (!verification.ok) {
+		throw new Error(
+			`broker_host_agy_version_mismatch running=${verification.version ?? "unknown"} required>=${MIN_AGY_VERSION} detail=${verification.error}`,
+		);
 	}
 	const addDirArgs: string[] = [];
 	const memoryDir = join(resolve(config.home), "memory");
@@ -208,6 +208,54 @@ async function runAgyBrokerHost(config: GatewayConfig): Promise<number> {
 		},
 		agyArgs,
 	);
+}
+
+/** Upper bound for one `agy --version`/`--help` executable check. */
+export const AGY_EXECUTABLE_PROBE_TIMEOUT_MS = 5_000;
+/** How long a timed-out executable probe gets to exit on SIGTERM before SIGKILL. */
+const AGY_EXECUTABLE_PROBE_REAP_MS = 2_000;
+
+async function probeAgyExecutableCommand(
+	exe: string,
+	args: readonly string[],
+	env: NodeJS.ProcessEnv,
+	cwd: string,
+	timeoutMs: number,
+): Promise<AgyProbeOutcome> {
+	let child: Bun.Subprocess<"ignore", "pipe", "pipe">;
+	try {
+		child = Bun.spawn([exe, ...args], {
+			cwd,
+			env,
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+	} catch (error) {
+		return { state: "error", detail: error instanceof Error ? error.message : String(error) };
+	}
+	const answered = Promise.all([
+		child.exited.then(
+			(exitCode) => exitCode,
+			() => -1,
+		),
+		new Response(child.stdout).text().catch(() => ""),
+		new Response(child.stderr).text().catch(() => ""),
+	]).then(([exitCode, stdout, stderr]) => ({ exitCode, stdout, stderr }));
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const timedOut = new Promise<"timeout">((resolve) => {
+		timer = setTimeout(() => resolve("timeout"), timeoutMs);
+	});
+	try {
+		const outcome = await Promise.race([answered, timedOut]);
+		if (outcome === "timeout") {
+			await terminateStatusProbe(child, AGY_EXECUTABLE_PROBE_REAP_MS);
+			return { state: "timeout" };
+		}
+		return { state: "answered", ...outcome };
+	} finally {
+		if (timer !== undefined) clearTimeout(timer);
+	}
 }
 
 /** Upper bound for one `agy server status` probe; a wedged server must not stall the watchdog counter. */

@@ -545,6 +545,58 @@ describe("setup writing", () => {
 		});
 	});
 
+	test("setup --engine agy accepts a version-only executable confirmed by AGY help", async () => {
+		await withHome(async (home) => {
+			await mkdir(home, { recursive: true });
+			const bareAgy = join(home, "bare-agy");
+			await writeFile(
+				bareAgy,
+				`#!/bin/sh
+if [ "$1" = "--version" ]; then printf '1.6.1\\n'; exit 0; fi
+if [ "$1" = "--help" ]; then printf 'Usage of agy:\\n  --input-format  Input format for print mode (text, stream-json)\\n  --output-format  Output format for print mode (text, json, stream-json)\\n' >&2; exit 0; fi
+exit 0
+`,
+			);
+			await chmod(bareAgy, 0o755);
+			await runSetup(["--from-env", "--engine", "agy", "--adapters", "discord"], {
+				home,
+				env: { ...fullEnv, AGY_EXECUTABLE: bareAgy },
+				fetch: fakePlatform().fetch,
+				log: () => {},
+			});
+			const config = JSON.parse(await readFile(join(home, "config.json"), "utf8"));
+			expect(config.engine).toBe("agy");
+			expect(config.agy?.executable).toBe(bareAgy);
+		});
+	});
+
+	test("setup --engine agy rejects a version-only unrelated executable", async () => {
+		await withHome(async (home) => {
+			await mkdir(home, { recursive: true });
+			const configPath = join(home, "config.json");
+			const existing = { schemaVersion: 1, engine: "gjc" };
+			await writeFile(configPath, JSON.stringify(existing));
+			const unrelated = join(home, "version-only-tool");
+			await writeFile(
+				unrelated,
+				'#!/bin/sh\nif [ "$1" = "--version" ]; then printf \'1.6.1\\n\'; exit 0; fi\nif [ "$1" = "--help" ]; then printf \'Usage: unrelated tool\\n\'; exit 0; fi\nexit 0\n',
+			);
+			await chmod(unrelated, 0o755);
+			const error = await runSetup(["--from-env", "--engine", "agy", "--adapters", "discord"], {
+				home,
+				env: { ...fullEnv, AGY_EXECUTABLE: unrelated },
+				fetch: fakePlatform().fetch,
+				log: () => {},
+			}).catch((caught: Error) => caught);
+			expect(error).toBeInstanceOf(SetupError);
+			const message = (error as Error).message;
+			expect(message).toContain('cannot configure engine "agy"');
+			expect(message).toContain("not an agy executable");
+			expect(JSON.parse(await readFile(configPath, "utf8"))).toEqual(existing);
+			expect(await allFiles(home)).toEqual([configPath, unrelated]);
+		});
+	});
+
 	test("setup --engine agy rejects unrelated executables that only report a high semver", async () => {
 		await withHome(async (home) => {
 			await mkdir(home, { recursive: true });

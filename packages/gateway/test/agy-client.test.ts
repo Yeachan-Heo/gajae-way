@@ -42,12 +42,12 @@ function makeFakeSpawn(
 }
 
 describe("AgyClient", () => {
-	test("parseAgyVersion accepts AGY-specific responses and rejects unrelated output", () => {
+	test("parseAgyVersion accepts named and bare responses and rejects unrelated output", () => {
 		expect(parseAgyVersion("agy 1.6.1\n")).toBe("1.6.1");
 		expect(parseAgyVersion("agy version 1.6.0-beta")).toBe("1.6.0-beta");
 		expect(parseAgyVersion("agy version 1.6.0-beta.2+build.7")).toBe("1.6.0-beta.2+build.7");
 		expect(parseAgyVersion("Antigravity CLI version 1.6.2")).toBe("1.6.2");
-		expect(parseAgyVersion("1.6.1\n")).toBeUndefined();
+		expect(parseAgyVersion("1.6.1\n")).toBe("1.6.1");
 		expect(parseAgyVersion("git version 2.99.0\n")).toBeUndefined();
 		expect(parseAgyVersion("bun 1.99.0\n")).toBeUndefined();
 		expect(compareSemver("1.6.1", "1.6.0")).toBeGreaterThan(0);
@@ -385,7 +385,7 @@ describe("AgyClient", () => {
 	});
 
 	test("preflight rejects agy < 1.6.0 as permanent error (not broker_unavailable)", async () => {
-		for (const version of ["agy 1.5.2\n", "agy 1.6.0-beta\n"]) {
+		for (const version of ["agy 1.5.2\n", "agy 1.6.0-beta\n", "1.5.2\n"]) {
 			const client = new AgyClient({
 				executable: "/usr/local/bin/agy",
 				stateDir: "/tmp/agy-state-old",
@@ -400,6 +400,46 @@ describe("AgyClient", () => {
 				expect((error as Error).message).toContain("requires agy >= 1.6.0");
 				expect((error as Error).message).toContain(version.replace(/^agy /, "").trim());
 			}
+		}
+	});
+
+	test("preflight accepts named and AGY-help-confirmed bare versions and rejects unrelated bare versions", async () => {
+		const agyHelp =
+			"Usage of agy:\n  --input-format  text or stream-json\n  --output-format  text, json, or stream-json\n";
+		for (const version of ["agy 1.6.1\n", "1.6.1\n"]) {
+			const calls: string[] = [];
+			const client = new AgyClient({
+				executable: "/usr/local/bin/agy",
+				stateDir: "/tmp/agy-state-confirm",
+				serverMode: "embedded",
+				spawn: makeFakeSpawn((cmd) => {
+					calls.push(cmd.slice(1).join(" "));
+					if (cmd[1] === "--version") return { exitCode: 0, stdout: version };
+					if (cmd[1] === "--help") return { exitCode: 0, stdout: agyHelp };
+					return { exitCode: 1, stderr: "unexpected" };
+				}),
+			});
+			await client.preflight();
+			expect(client.runtimeVersion).toBe("1.6.1");
+			expect(calls).toEqual(version.startsWith("agy ") ? ["--version"] : ["--version", "--help"]);
+		}
+
+		const unrelated = new AgyClient({
+			executable: "/usr/local/bin/not-agy",
+			stateDir: "/tmp/agy-state-unrelated",
+			serverMode: "embedded",
+			spawn: makeFakeSpawn((cmd) => {
+				if (cmd[1] === "--version") return { exitCode: 0, stdout: "1.6.1\n" };
+				if (cmd[1] === "--help") return { exitCode: 0, stdout: "Usage: unrelated-tool\n  --version  print version\n" };
+				return { exitCode: 1, stderr: "unexpected" };
+			}),
+		});
+		try {
+			await unrelated.preflight();
+			throw new Error("expected bare version-only executable to be rejected");
+		} catch (error) {
+			expect(isBrokerUnavailable(error)).toBe(false);
+			expect((error as Error).message).toContain("agy runtime preflight failed: invalid version response");
 		}
 	});
 });

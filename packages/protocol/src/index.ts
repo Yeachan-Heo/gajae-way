@@ -1,9 +1,16 @@
 export {
+	type AgyProbeOutcome,
+	type AgyProbeRunner,
+	type AgyVerificationResult,
 	type AgyVersionCheck,
 	checkAgyVersion,
 	compareSemver,
 	MIN_AGY_VERSION,
+	type ParsedAgyVersionResponse,
+	parseAgyHelpIdentity,
 	parseAgyVersion,
+	parseAgyVersionResponse,
+	verifyAgyExecutable,
 } from "./agy";
 export {
 	type AdapterOwnersParams,

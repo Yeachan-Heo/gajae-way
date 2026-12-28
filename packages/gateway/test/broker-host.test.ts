@@ -438,4 +438,36 @@ describe("foreground broker host", () => {
 			console.error = originalError;
 		}
 	});
+
+	test("agy broker host rejects a version-only executable that fails AGY help identity", async () => {
+		const f = await fixture();
+		const exe = join(f.root, "version-only-tool");
+		await writeFile(
+			exe,
+			'#!/bin/sh\nif [ "$1" = "--version" ]; then printf \'1.6.1\\n\'; exit 0; fi\nif [ "$1" = "--help" ]; then printf \'Usage: unrelated tool\\n\'; exit 0; fi\nexit 0\n',
+		);
+		await chmod(exe, 0o755);
+		await writeFile(
+			join(f.home, "config.json"),
+			JSON.stringify({
+				schemaVersion: 1,
+				engine: "agy",
+				agy: { executable: exe, stateDir: join(f.home, "agy"), serverMode: "attached" },
+			}),
+			"utf8",
+		);
+		const originalError = console.error;
+		const errors: string[] = [];
+		console.error = (...args: unknown[]) => {
+			errors.push(args.map(String).join(" "));
+		};
+		try {
+			expect(await runBrokerHost(await configFor(f))).toBe(1);
+			expect(errors.some((line) => line.includes("broker_host_agy_version_mismatch") && line.includes("detail="))).toBe(
+				true,
+			);
+		} finally {
+			console.error = originalError;
+		}
+	});
 });

@@ -1,7 +1,7 @@
 import { accessSync, existsSync, constants as fsConstants, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
-import { checkAgyVersion, compareSemver, MIN_AGY_VERSION, parseAgyVersion } from "@gajae-gateway/protocol";
+import { compareSemver, MIN_AGY_VERSION, parseAgyVersion, verifyAgyExecutable } from "@gajae-gateway/protocol";
 import type { AgyServerMode } from "../config";
 import { parseAgyModelsOutput } from "./agy-stream";
 import {
@@ -355,12 +355,20 @@ export class AgyClient implements RuntimeBrokerClient {
 	}
 
 	async preflight(): Promise<void> {
-		const versionResult = await this.runCommand(["--version"], { timeoutMs: this.#timeout });
-		const versionCheck = checkAgyVersion(versionResult.exitCode, versionResult.stdout, versionResult.stderr);
-		if (!versionCheck.ok) {
-			throw new Error(`agy runtime preflight failed: ${versionCheck.error}`);
+		const verification = await verifyAgyExecutable(
+			async (args, timeoutMs) => {
+				const result = await this.runCommand(args, { timeoutMs });
+				if (result.exitCode === 124 && result.stderr.includes(`agy command timed out after ${timeoutMs}ms`)) {
+					return { state: "timeout" };
+				}
+				return { state: "answered", exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr };
+			},
+			{ timeoutMs: this.#timeout },
+		);
+		if (!verification.ok) {
+			throw new Error(`agy runtime preflight failed: ${verification.error}`);
 		}
-		this.#version = versionCheck.version;
+		this.#version = verification.version;
 
 		if (this.serverMode === "attached") {
 			const status = await this.probeServerStatus();

@@ -4,7 +4,7 @@ import { access, chmod, mkdir, readFile, realpath, rename, rm, stat, writeFile }
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { homeLayout } from "@gajae-gateway/home";
-import { checkAgyVersion, MIN_AGY_VERSION } from "@gajae-gateway/protocol";
+import { type AgyProbeOutcome, MIN_AGY_VERSION, verifyAgyExecutable } from "@gajae-gateway/protocol";
 import { printDiscordBotReady, printDiscordSetupGuide } from "./discord-setup";
 
 /**
@@ -524,16 +524,21 @@ function assertTrustedAgySetupEnvironment(env: NodeJS.ProcessEnv): void {
 	}
 }
 
-const SETUP_AGY_VERSION_TIMEOUT_MS = 2_000;
+const SETUP_AGY_PROBE_TIMEOUT_MS = 2_000;
 
 /**
- * Bounded `agy --version` check using the same exit-code/version rules as the
- * gateway's runtime preflight so setup never persists a config boot will reject.
+ * Bounded probe for one AGY command. Setup runs this only after
+ * `assertTrustedAgySetupEnvironment` has passed.
  */
-async function agySetupVersionError(path: string, env: NodeJS.ProcessEnv): Promise<string | undefined> {
+async function probeAgySetupCommand(
+	path: string,
+	args: readonly string[],
+	env: NodeJS.ProcessEnv,
+	timeoutMs: number,
+): Promise<AgyProbeOutcome> {
 	let child: ReturnType<typeof Bun.spawn>;
 	try {
-		child = Bun.spawn([path, "--version"], {
+		child = Bun.spawn([path, ...args], {
 			cwd: env.PWD,
 			env,
 			stdin: "ignore",
@@ -542,8 +547,7 @@ async function agySetupVersionError(path: string, env: NodeJS.ProcessEnv): Promi
 			detached: true,
 		});
 	} catch (error) {
-		const detail = error instanceof Error ? error.message : String(error);
-		return `cannot configure engine "agy": could not run ${path} --version (${detail}); install Antigravity CLI (>= ${MIN_AGY_VERSION}) or fix config.agy.executable, then rerun setup`;
+		return { state: "error", detail: error instanceof Error ? error.message : String(error) };
 	}
 	const killChild = () => {
 		try {
@@ -563,7 +567,7 @@ async function agySetupVersionError(path: string, env: NodeJS.ProcessEnv): Promi
 			timer = setTimeout(() => {
 				killChild();
 				resolve("timeout");
-			}, SETUP_AGY_VERSION_TIMEOUT_MS);
+			}, timeoutMs);
 			timer.unref?.();
 		});
 		const result = await Promise.race([
@@ -577,21 +581,35 @@ async function agySetupVersionError(path: string, env: NodeJS.ProcessEnv): Promi
 			})(),
 			timeout,
 		]);
-		if (result === "timeout") {
-			return `cannot configure engine "agy": ${path} --version timed out after ${SETUP_AGY_VERSION_TIMEOUT_MS}ms; install Antigravity CLI (>= ${MIN_AGY_VERSION}) or fix config.agy.executable, then rerun setup`;
-		}
-		const check = checkAgyVersion(result.exitCode, result.stdout, result.stderr);
-		if (check.ok) return undefined;
-		if (check.error === "invalid version response") {
-			return `cannot configure engine "agy": ${path} is not an agy executable (--version exited ${result.exitCode} without a valid agy version); install Antigravity CLI (>= ${MIN_AGY_VERSION}) or fix config.agy.executable, then rerun setup`;
-		}
-		return `cannot configure engine "agy": ${path} ${check.error}; upgrade Antigravity CLI (>= ${MIN_AGY_VERSION}), set AGY_EXECUTABLE, or fix config.agy.executable, then rerun setup`;
+		if (result === "timeout") return { state: "timeout" };
+		return { state: "answered", exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr };
 	} catch (error) {
-		const detail = error instanceof Error ? error.message : String(error);
-		return `cannot configure engine "agy": could not verify ${path} --version (${detail}); install Antigravity CLI (>= ${MIN_AGY_VERSION}) or fix config.agy.executable, then rerun setup`;
+		killChild();
+		return { state: "error", detail: error instanceof Error ? error.message : String(error) };
 	} finally {
 		if (timer !== undefined) clearTimeout(timer);
 	}
+}
+
+/**
+ * Bounded AGY executable check using the same parser and identity confirmation
+ * as the gateway's runtime preflight so setup never persists a config boot will reject.
+ */
+async function agySetupVersionError(path: string, env: NodeJS.ProcessEnv): Promise<string | undefined> {
+	const result = await verifyAgyExecutable((args, timeoutMs) => probeAgySetupCommand(path, args, env, timeoutMs), {
+		timeoutMs: SETUP_AGY_PROBE_TIMEOUT_MS,
+	});
+	if (result.ok) return undefined;
+	if (result.reason === "timeout") {
+		return `cannot configure engine "agy": ${path} ${result.probe} timed out after ${SETUP_AGY_PROBE_TIMEOUT_MS}ms; install Antigravity CLI (>= ${MIN_AGY_VERSION}) or fix config.agy.executable, then rerun setup`;
+	}
+	if (result.reason === "error") {
+		return `cannot configure engine "agy": ${path} ${result.error}; install Antigravity CLI (>= ${MIN_AGY_VERSION}) or fix config.agy.executable, then rerun setup`;
+	}
+	if (result.reason === "below-minimum") {
+		return `cannot configure engine "agy": ${path} ${result.error}; upgrade Antigravity CLI (>= ${MIN_AGY_VERSION}), set AGY_EXECUTABLE, or fix config.agy.executable, then rerun setup`;
+	}
+	return `cannot configure engine "agy": ${path} is not an agy executable (${result.probe} exited without a valid agy version); install Antigravity CLI (>= ${MIN_AGY_VERSION}) or fix config.agy.executable, then rerun setup`;
 }
 
 /** Result of resolving the AGY executable setup must persist for managed services. */
