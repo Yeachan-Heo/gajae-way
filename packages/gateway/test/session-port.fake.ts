@@ -613,6 +613,7 @@ export class ScriptedSessionPort implements SessionPort {
 						? {
 								status: "failed",
 								...startedAt,
+								clientRef: input.opRef,
 								commandId: operation.commandId,
 								turnId: operation.turnId,
 								terminalAt: operation.terminalAt,

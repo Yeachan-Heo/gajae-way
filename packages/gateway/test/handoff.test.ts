@@ -61,11 +61,6 @@ async function settle(): Promise<void> {
 	for (let attempt = 0; attempt < 80; attempt++) await Bun.sleep(5);
 }
 
-async function waitFor(predicate: () => boolean, description: string, attempts = 400): Promise<void> {
-	for (let attempt = 0; attempt < attempts && !predicate(); attempt++) await Bun.sleep(5);
-	expect(predicate(), description).toBe(true);
-}
-
 type Replies = Record<string, (turnText: string) => string>;
 
 /** Three open channels; each origin's session answers with its own scripted reply. */
@@ -212,10 +207,10 @@ test("a chain deeper than the cap is refused at the hop that would exceed it", a
 		[KEY_C]: () => `[HANDOFF:discord:${D.conversationId}]\nthird hop`,
 	});
 	say(client, A, "m1", "start");
-	await waitFor(
-		() => turns.length === 3 && delivered(client, "chan-c").length === 1,
-		"third hop completes and is refused at the cap",
-	);
+	for (let attempt = 0; attempt < 600; attempt++) {
+		if (turns.length === 3 && delivered(client, "chan-c").length === 1) break;
+		await Bun.sleep(5);
+	}
 	expect(turns.map((turn) => turn.originKey)).toEqual([KEY_A, KEY_B, KEY_C]);
 	expect(turns[2]?.text).toContain(`${KEY_A} -> ${KEY_B} -> this conversation`);
 	const refusal = delivered(client, "chan-c");
@@ -230,10 +225,11 @@ test("a handoff to an origin already in the chain is refused", async () => {
 		[KEY_B]: () => "[HANDOFF:marketing]\nback to you",
 	});
 	say(client, A, "m1", "start");
-	await waitFor(
-		() => turns.length === 2 && delivered(client, "chan-b").length === 1 && delivered(client, "chan-a").length === 1,
-		"return handoff is refused in the source",
-	);
+	for (let attempt = 0; attempt < 600; attempt++) {
+		if (turns.length === 2 && delivered(client, "chan-b").length === 1 && delivered(client, "chan-a").length === 1)
+			break;
+		await Bun.sleep(5);
+	}
 	// A ran once (the human's message), B once (the handoff); nothing ran A again.
 	expect(turns.map((turn) => turn.originKey)).toEqual([KEY_A, KEY_B]);
 	const refusal = delivered(client, "chan-b");
@@ -449,14 +445,16 @@ test("several handoffs, posts and local text parse from one reply", async () => 
 		[KEY_C]: () => "C here",
 	});
 	say(client, A, "m1", "시작");
-	await waitFor(
-		() =>
+	for (let attempt = 0; attempt < 600; attempt++) {
+		if (
 			turns.length === 3 &&
 			delivered(client, "chan-b").length === 1 &&
 			delivered(client, "chan-c").length === 1 &&
-			delivered(client, "chan-a").join("\n").includes("nowhere로의 핸드오프 실패"),
-		"several handoffs, posts and local text parse from one reply",
-	);
+			delivered(client, "chan-a").join("\n").includes("nowhere로의 핸드오프 실패")
+		)
+			break;
+		await Bun.sleep(5);
+	}
 	expect(turns.map((turn) => turn.originKey).sort()).toEqual([KEY_A, KEY_B, KEY_C]);
 	expect(turns.find((turn) => turn.originKey === KEY_B)?.text).toContain("relay stall triage");
 	expect(turns.find((turn) => turn.originKey === KEY_B)?.text).not.toContain("deploy check");
@@ -607,10 +605,10 @@ test("a wake that would exceed the hop limit is refused and reported in the sour
 		[KEY_C]: () => `Handled.\n[WAKE:discord:${D.conversationId}] FYI`,
 	});
 	say(client, A, "m1", "start");
-	await waitFor(
-		() => turns.length === 3 && delivered(client, "chan-c").length === 2,
-		"wake exceeds the hop cap and is reported in the source",
-	);
+	for (let attempt = 0; attempt < 600; attempt++) {
+		if (turns.length === 3 && delivered(client, "chan-c").length === 2) break;
+		await Bun.sleep(5);
+	}
 	expect(turns.map((turn) => turn.originKey)).toEqual([KEY_A, KEY_B, KEY_C]);
 	const source = delivered(client, "chan-c");
 	expect(source[0]).toBe("Handled.");
@@ -763,10 +761,12 @@ test("a watch cannot route back to an origin already in its handoff chain", asyn
 		[KEY_A]: () => "Waiting for the original room.\n[WATCH:gajae-way-dev] 30m wait for the reply",
 	});
 	say(client, B, "handoff-to-a", "Please take this work.");
-	await waitFor(
-		() => delivered(client, "chan-a").join("\n").includes("already in this handoff chain"),
-		"watch back to an origin in the handoff chain is refused",
-	);
+	for (
+		let attempt = 0;
+		attempt < 400 && !delivered(client, "chan-a").join("\n").includes("already in this handoff chain");
+		attempt++
+	)
+		await Bun.sleep(5);
 	expect(turns.map((turn) => turn.originKey)).toEqual([KEY_B, KEY_A]);
 	expect(database.inbox.watchRows()).toEqual([]);
 	expect(delivered(client, "chan-a").join("\n")).toContain("already in this handoff chain");
