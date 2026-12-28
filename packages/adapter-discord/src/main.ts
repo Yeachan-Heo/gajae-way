@@ -2509,21 +2509,26 @@ export class ReconnectingGateway {
 				for (let attempt = 1; attempt <= RECOVERY_MAX_ATTEMPTS; attempt++) {
 					let result: RecoveredSendResult;
 					try {
-						result = await this.requestPrepared(message.id, async () => {
-							if (!preparationDone && imageFailure?.disposition !== "terminal") {
-								preparedImages = await this.prepareImages(message);
-								imageFailure = undefined;
-								preparationDone = true;
-							}
-							if (imageFailure)
-								return {
-									verdict: "unavailable",
-									failure: imageFailure.disposition === "terminal" ? "terminal-message" : "retryable",
-									summary: imageFailure.disposition === "terminal" ? "image input rejected" : "image download failed",
-								};
-							const replyOrigin = await this.prepareThreadOrigin(message, engagement, origin);
-							return this.requestRecovered(message.id, replyOrigin, text, engagement, preparedImages?.images);
-						});
+						result = await this.requestPrepared(
+							message.id,
+							async () => {
+								if (!preparationDone && imageFailure?.disposition !== "terminal") {
+									preparedImages = await this.prepareImages(message);
+									imageFailure = undefined;
+									preparationDone = true;
+								}
+								if (imageFailure)
+									return {
+										verdict: "unavailable",
+										failure: imageFailure.disposition === "terminal" ? "terminal-message" : "retryable",
+										summary: imageFailure.disposition === "terminal" ? "image input rejected" : "image download failed",
+									};
+								const replyOrigin = await this.prepareThreadOrigin(message, engagement, origin);
+								return this.requestRecovered(message.id, replyOrigin, text, engagement, preparedImages?.images);
+							},
+							false,
+							origin,
+						);
 					} catch (error) {
 						imageFailure =
 							error instanceof DiscordImagePreparationError ? error : new DiscordImagePreparationError("retryable");
@@ -3126,8 +3131,17 @@ export class ReconnectingGateway {
 		messageId: string,
 		send: () => Promise<RecoveredSendResult>,
 		retryFailedPreparation = false,
+		recoveryOrigin?: OriginRef,
 	): Promise<RecoveredSendResult> {
 		await this.ensureCursors();
+		if (recoveryOrigin) {
+			// Recovery processes the parent channel before discovered threads; never join a
+			// live child whose preparation is blocked on the root barrier, or the pass would
+			// wait for a root acceptance that can only happen on a later pass.
+			const rootBarrier = this.#rootBarrierFor(recoveryOrigin, messageId);
+			if (rootBarrier)
+				return { verdict: "unavailable", failure: "retryable", summary: "waiting for thread root acceptance" };
+		}
 		const pendingPrepared = this.#pendingPrepared.get(messageId);
 		if (pendingPrepared) {
 			try {
@@ -3139,7 +3153,7 @@ export class ReconnectingGateway {
 			} catch (error) {
 				if (this.#pendingPrepared.get(messageId) === pendingPrepared) this.#pendingPrepared.delete(messageId);
 				if (!retryFailedPreparation) throw error;
-				return this.requestPrepared(messageId, send);
+				return this.requestPrepared(messageId, send, false, recoveryOrigin);
 			}
 		}
 		const pendingSend = this.#inbound.pending(messageId);
@@ -3153,7 +3167,7 @@ export class ReconnectingGateway {
 				return { verdict: "duplicate" };
 			} catch (error) {
 				if (!retryFailedPreparation) throw error;
-				return this.requestPrepared(messageId, send);
+				return this.requestPrepared(messageId, send, false, recoveryOrigin);
 			}
 		}
 		if (this.#inbound.acked(messageId) || this.#cursors?.acknowledged[messageId] !== undefined) {

@@ -2659,6 +2659,102 @@ test("an unreadable history scan keeps the root barrier so a live child still wa
 	}
 });
 
+test("recovery does not join a live child blocked on a root barrier when parent history is unreadable", async () => {
+	const cursorPath = join(home, "message-create-thread-barrier-blocked-live-child", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const childId = snowflakeFromTimestamp(now - 30_000);
+	const trigger = Object.assign(joinRaceTrigger(triggerId), { createdTimestamp: now - 60_001 });
+	const child = Object.assign(
+		message(childId, {
+			content: `ping <@${bot.id}> child`,
+			author: { id: "human-1" },
+			channel: { id: triggerId, type: 11, parentId: "channel-1" } as never,
+			mentions: { has: (user: unknown) => user === bot },
+		}),
+		{ createdTimestamp: now - 30_000 },
+	);
+	const thread = Object.assign(fakeChannel([child]), { id: triggerId, parentId: "channel-1" });
+	const parent = Object.assign(fakeChannel([trigger]), {
+		threads: {
+			fetchActive: async () => ({ threads: [thread] }),
+			fetchArchived: async () => ({ threads: [], hasMore: false }),
+		},
+	});
+	let parentHistoryReadable = false;
+	const originalParentFetch = parent.messages.fetch;
+	parent.messages.fetch = async (options) => {
+		if (!parentHistoryReadable) throw new Error("temporary history outage");
+		return originalParentFetch(options);
+	};
+	let rootAttempted!: () => void;
+	const rootSendAttempted = new Promise<void>((resolve) => {
+		rootAttempted = resolve;
+	});
+	let rootFails = true;
+	const delivered: string[] = [];
+	const client = {
+		request: async (verb: string, params?: unknown) => {
+			if (verb !== "chat.send") return {};
+			const id = (params as ChatSendParamsLite).messageId as string;
+			if (id === triggerId && rootFails) {
+				rootAttempted();
+				throw new Error("gateway down");
+			}
+			delivered.push(id);
+			return { engaged: true, turnId: "turn-1" };
+		},
+	};
+	const gateway = gatewayWithDiscord(
+		{
+			channels: {
+				fetch: async (id: string) => {
+					if (id === "channel-1") return parent;
+					return id === triggerId ? thread : undefined;
+				},
+			},
+		},
+		client,
+		cursorPath,
+	);
+	const handler = createDiscordMessageCreateHandler(gateway, {
+		getBotUser: () => bot,
+		channels: { "channel-1": {} },
+		voice: undefined,
+		prepareImages: async () => ({ images: [] }),
+	});
+	const originalError = console.error;
+	const originalWarn = console.warn;
+	console.error = () => {};
+	console.warn = () => {};
+	try {
+		handler(trigger);
+		await rootSendAttempted;
+		await settle(20);
+		gateway.adoptClient(client as never);
+		handler(child);
+		await settle(30);
+		expect(delivered).toEqual([]);
+		// While the parent history is unreadable, recovery discovers the thread but
+		// the live child is blocked on the root barrier; the pass must still finish.
+		const outcome = await Promise.race([
+			gateway.recoverMissedMessages().then(() => "completed" as const),
+			Bun.sleep(1_000).then(() => "stalled" as const),
+		]);
+		expect(outcome).toBe("completed");
+		gateway.cancelRecoveryRetry();
+		expect(delivered).toEqual([]);
+		parentHistoryReadable = true;
+		rootFails = false;
+		await gateway.recoverMissedMessages();
+		for (let attempt = 0; attempt < 200 && delivered.length < 2; attempt++) await Bun.sleep(5);
+		expect(delivered).toEqual([triggerId, childId]);
+	} finally {
+		console.error = originalError;
+		console.warn = originalWarn;
+	}
+});
+
 test("recovery registers the root barrier before awaiting image preparation", async () => {
 	const cursorPath = join(home, "message-create-thread-barrier-recovery-prep", "recovery-cursor.json");
 	const now = Date.now();
