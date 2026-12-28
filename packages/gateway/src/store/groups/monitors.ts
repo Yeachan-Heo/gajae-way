@@ -737,6 +737,12 @@ export class MonitorsGroup {
 		);
 	}
 
+	clearModel(tx: WriteTx, monitorId: string): boolean {
+		return (
+			this.#db.prepare("UPDATE monitors SET model_json = NULL WHERE monitor_id = ?").run(tx, monitorId).changes > 0
+		);
+	}
+
 	delete(tx: WriteTx, id: string): boolean {
 		this.reconcileCoverage(tx, id);
 		const state = this.coverage(id);
