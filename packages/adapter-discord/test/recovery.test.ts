@@ -2573,6 +2573,160 @@ test("a retryable image preparation failure keeps the root barrier until recover
 	}
 });
 
+test("a live retryable image preparation failure schedules recovery without a direct pass call", async () => {
+	const cursorPath = join(home, "message-create-thread-barrier-retryable-prep-automatic", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const childId = snowflakeFromTimestamp(now - 30_000);
+	const trigger = Object.assign(joinRaceTrigger(triggerId), { createdTimestamp: now - 60_001 });
+	const child = Object.assign(
+		message(childId, {
+			content: `ping <@${bot.id}> child`,
+			author: { id: "human-1" },
+			channel: { id: triggerId, type: 11, parentId: "channel-1" } as never,
+			mentions: { has: (user: unknown) => user === bot },
+		}),
+		{ createdTimestamp: now - 30_000 },
+	);
+	const thread = Object.assign(fakeChannel([]), { id: triggerId, parentId: "channel-1" });
+	const parentMessages: DiscordInboundMessage[] = [];
+	const parent = fakeChannel(parentMessages);
+	let liveRootPrepareAttempted!: () => void;
+	const liveRootPrepare = new Promise<void>((resolve) => {
+		liveRootPrepareAttempted = resolve;
+	});
+	let failRootPreparation = true;
+	const delivered: string[] = [];
+	const client = {
+		request: async (verb: string, params?: unknown) => {
+			if (verb !== "chat.send") return {};
+			delivered.push((params as ChatSendParamsLite).messageId as string);
+			return { engaged: true, turnId: "turn-1" };
+		},
+	};
+	const gateway = gatewayWithDiscord(
+		{
+			channels: {
+				fetch: async (id: string) => {
+					if (id === "channel-1") return parent;
+					return id === triggerId ? thread : undefined;
+				},
+			},
+		},
+		client,
+		cursorPath,
+	);
+	const handler = createDiscordMessageCreateHandler(gateway, {
+		getBotUser: () => bot,
+		channels: { "channel-1": {} },
+		voice: undefined,
+		prepareImages: async () => {
+			if (failRootPreparation) {
+				failRootPreparation = false;
+				liveRootPrepareAttempted();
+				throw new DiscordImagePreparationError("retryable");
+			}
+			return { images: [] };
+		},
+	});
+	const originalError = console.error;
+	console.error = () => {};
+	try {
+		// Startup recovery has already completed and left no retry armed.
+		await gateway.recoverMissedMessages();
+		expect(gateway.recoveryRetryPending).toBe(false);
+		parentMessages.push(trigger);
+		handler(trigger);
+		await liveRootPrepare;
+		await settle(20);
+		// The retained barrier itself must arm recovery; failed preparation does not reconnect.
+		expect(gateway.recoveryRetryPending).toBe(true);
+		handler(child);
+		await settle(30);
+		expect(delivered).toEqual([]);
+		// No direct recoverMissedMessages(): the armed backoff naturally advances the barrier.
+		for (let attempt = 0; attempt < 400 && delivered.length < 2; attempt++) await Bun.sleep(5);
+		expect(delivered).toEqual([triggerId, childId]);
+		expect(gateway.recoveryRetryPending).toBe(false);
+	} finally {
+		console.error = originalError;
+	}
+});
+
+test("retained barrier recovery scheduling is deduplicated and backs off across failures", async () => {
+	const cursorPath = join(home, "message-create-thread-barrier-retry-backoff", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const trigger = Object.assign(joinRaceTrigger(triggerId), { createdTimestamp: now - 60_001 });
+	const thread = Object.assign(fakeChannel([]), { id: triggerId, parentId: "channel-1" });
+	const parentMessages: DiscordInboundMessage[] = [];
+	const parent = fakeChannel(parentMessages);
+	let liveRootPrepareAttempted!: () => void;
+	const liveRootPrepare = new Promise<void>((resolve) => {
+		liveRootPrepareAttempted = resolve;
+	});
+	let failedOnce = false;
+	const failPrepareImages: typeof prepareDiscordImages = async () => {
+		if (!failedOnce) {
+			failedOnce = true;
+			liveRootPrepareAttempted();
+		}
+		throw new DiscordImagePreparationError("retryable");
+	};
+	const gateway = gatewayWithDiscord(
+		{
+			channels: {
+				fetch: async (id: string) => {
+					if (id === "channel-1") return parent;
+					return id === triggerId ? thread : undefined;
+				},
+			},
+		},
+		{ request: async () => ({}) },
+		cursorPath,
+		undefined,
+		undefined,
+		failPrepareImages,
+	);
+	const handler = createDiscordMessageCreateHandler(gateway, {
+		getBotUser: () => bot,
+		channels: { "channel-1": {} },
+		voice: undefined,
+		prepareImages: failPrepareImages,
+	});
+	const originalError = console.error;
+	const originalLog = console.log;
+	const retryLogs: string[] = [];
+	console.error = () => {};
+	console.log = (...args: unknown[]) => {
+		const line = args.map(String).join(" ");
+		if (line.includes("Discord recovery retrying in")) retryLogs.push(line);
+	};
+	try {
+		await gateway.recoverMissedMessages();
+		expect(gateway.recoveryRetryPending).toBe(false);
+		parentMessages.push(trigger);
+		handler(trigger);
+		await liveRootPrepare;
+		await settle(20);
+		expect(retryLogs).toHaveLength(1);
+		expect(retryLogs[0]).toContain("1000ms");
+		// Repeated failures while the timer is armed must not schedule a duplicate.
+		gateway.threadRootFailed(triggerId, "retryable");
+		gateway.threadRootFailed(triggerId, "retryable");
+		expect(retryLogs).toHaveLength(1);
+		// The failed automatic pass arms a longer, bounded backoff.
+		for (let attempt = 0; attempt < 500 && retryLogs.length < 2; attempt++) await Bun.sleep(5);
+		expect(retryLogs).toHaveLength(2);
+		expect(retryLogs[1]).toContain("2000ms");
+		expect(gateway.recoveryRetryPending).toBe(true);
+	} finally {
+		gateway.cancelRecoveryRetry();
+		console.log = originalLog;
+		console.error = originalError;
+	}
+});
+
 test("an unreadable history scan keeps the root barrier so a live child still waits", async () => {
 	const cursorPath = join(home, "message-create-thread-barrier-unreadable-history", "recovery-cursor.json");
 	const now = Date.now();

@@ -2161,9 +2161,29 @@ export class ReconnectingGateway {
 	#releaseUnrecoverableThreadRoot(messageId: string, failure?: RecoveryFailureClass): void {
 		const barrier = this.#threadRootBarriers.get(messageId);
 		if (!barrier || barrier.settled) return;
-		if (failure !== "terminal-message" && barrier.channelId !== undefined && this.#recoveryWillVisit(barrier.channelId))
+		if (
+			failure !== "terminal-message" &&
+			barrier.channelId !== undefined &&
+			this.#recoveryWillVisit(barrier.channelId)
+		) {
+			// Retaining the barrier promises a later recovery pass will reach the root.
+			// Preparation failures have no reconnect trigger, so arm one here; the
+			// scheduler dedupes timers and backs off repeated failures.
+			this.scheduleRecoveryRetry();
 			return;
+		}
 		barrier.resolve();
+	}
+
+	/** True while an unresolved barrier still waits on a target recovery can retry. */
+	#hasRetainedRecoverableThreadRoot(): boolean {
+		for (const barrier of this.#threadRootBarriers.values()) {
+			if (barrier.settled) continue;
+			const owner = barrier.ownerMessageId;
+			if (this.#pendingPrepared.has(owner) || this.#inbound.pending(owner) !== undefined) continue;
+			if (barrier.channelId !== undefined && this.#recoveryWillVisit(barrier.channelId)) return true;
+		}
+		return false;
 	}
 
 	/** Distinct unresolved barriers owned by messages in `channelId`. */
@@ -2442,7 +2462,9 @@ export class ReconnectingGateway {
 			);
 		} finally {
 			this.#recovering = false;
-			if (completed) this.cancelRecoveryRetry();
+			// A completed pass must not cancel the retry armed for a root barrier retained
+			// while the pass was running (for example by a live preparation failure).
+			if (completed && !this.#hasRetainedRecoverableThreadRoot()) this.cancelRecoveryRetry();
 			else this.scheduleRecoveryRetry();
 			// A resolved pass means its progress is on disk. Persists stay fire-and-forget
 			// during the pass, then the pass joins the chain before reporting completion.
