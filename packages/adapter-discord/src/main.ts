@@ -1639,8 +1639,14 @@ export function createDiscordMessageCreateHandler(
 					},
 					true,
 				);
-			} catch {
-				if (threadRoot) gateway.abandonThreadRoot(messageId);
+			} catch (error) {
+				if (threadRoot)
+					gateway.threadRootFailed(
+						messageId,
+						error instanceof DiscordImagePreparationError && error.disposition === "terminal"
+							? "terminal-message"
+							: "retryable",
+					);
 				// The shared helper sanitizes its failure; omit its details here as a
 				// final guard against a signed CDN URL reaching logs. No text fallback.
 				console.error(`Discord image preparation failed message=${message.id}; no chat.send was issued.`);
@@ -2120,6 +2126,15 @@ export class ReconnectingGateway {
 		this.#threadRootBarriers.get(messageId)?.resolve();
 	}
 
+	/**
+	 * Records a failed root trigger. Retryable failures stay held while a later
+	 * recovery pass can still retry them; terminal outcomes and unrecoverable
+	 * channels release waiting children.
+	 */
+	threadRootFailed(messageId: string, failure?: RecoveryFailureClass): void {
+		this.#releaseUnrecoverableThreadRoot(messageId, failure);
+	}
+
 	/** True when a later recovery pass will re-visit this conversation. */
 	#recoveryWillVisit(conversationId: string): boolean {
 		if (Object.prototype.hasOwnProperty.call(this.config.channels ?? {}, conversationId)) return true;
@@ -2448,7 +2463,6 @@ export class ReconnectingGateway {
 				);
 				return { incomplete: true, threadIds: [] };
 			}
-			this.#releasePassedThreadRoots(channelRootBarriers);
 			return {
 				incomplete: this.noteUnreadableRecoveryTarget(
 					channelId,
@@ -2458,7 +2472,6 @@ export class ReconnectingGateway {
 			};
 		}
 		if (!isRecoverableChannel(fetched)) {
-			this.#releasePassedThreadRoots(channelRootBarriers);
 			return {
 				incomplete: this.noteUnreadableRecoveryTarget(channelId, "deleted, no access, or not a text channel"),
 				threadIds: [],
@@ -2487,6 +2500,10 @@ export class ReconnectingGateway {
 				let imageFailure: DiscordImagePreparationError | undefined;
 				let preparationDone = false;
 				const origin = discordMessageOrigin(message);
+				// Register before the first preparation await so a live reply in the
+				// thread cannot overtake a root that recovery is retrying.
+				if (origin.kind === "channel" && engagement.mentioned)
+					this.registerThreadRoot(message.id, origin.conversationId);
 				let failure: RecoveryFailureClass = "write-path-unknown";
 				let summary = "unclassified chat.send failure";
 				for (let attempt = 1; attempt <= RECOVERY_MAX_ATTEMPTS; attempt++) {
@@ -2603,10 +2620,8 @@ export class ReconnectingGateway {
 			// A conversation the bot cannot read must not drive the 60s pass loop forever:
 			// quarantine it under the same bound the channel-fetch path uses, so healthy
 			// conversations can complete and the dead one is probed again on reconnect.
-			if (outcome.fetchErrorPermanent) {
-				this.#releasePassedThreadRoots(channelRootBarriers);
+			if (outcome.fetchErrorPermanent)
 				return { incomplete: this.noteUnreadableRecoveryTarget(channelId, outcome.fetchError), threadIds };
-			}
 			console.error(
 				`Discord recovery could not read history for channel ${channelId}: ${outcome.fetchError}; other channels continue, retrying with backoff.`,
 			);
@@ -3010,7 +3025,7 @@ export class ReconnectingGateway {
 			return await preparation;
 		} catch (error) {
 			if (this.#threadOrigins.get(message.id) === preparation) this.#threadOrigins.delete(message.id);
-			if (origin.kind === "channel") this.abandonThreadRoot(message.id);
+			if (origin.kind === "channel") this.#releaseUnrecoverableThreadRoot(message.id);
 			throw error;
 		}
 	}
