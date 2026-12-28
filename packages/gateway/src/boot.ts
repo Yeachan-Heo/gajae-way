@@ -257,7 +257,10 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 			const maxLiveHosts = config.sessions?.maxLiveHosts ?? DEFAULT_SESSIONS_MAX_LIVE_HOSTS;
 			const maxWorkLanes = config.work?.maxLanes ?? DEFAULT_WORK_MAX_LANES;
 			const secretGuard = new SecretGuard({
-				...secretSourcesFromEnv(process.env, broker.agentDir, config.home),
+				// SecretGuard's GJC database source stays tied to the configured GJC agent
+				// directory independently of broker authority (an AGY broker's agentDir is
+				// its stateDir, not the GJC agentDir holding credentials).
+				...secretSourcesFromEnv(process.env, config.gjc.agentDir, config.home),
 				sessionPrincipalVerifier: (candidate) => verifySessionPrincipalToken(database, candidate) !== undefined,
 			});
 			let sessionPort: SessionPort;

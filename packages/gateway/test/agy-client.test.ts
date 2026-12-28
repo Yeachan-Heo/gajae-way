@@ -42,10 +42,14 @@ function makeFakeSpawn(
 }
 
 describe("AgyClient", () => {
-	test("parseAgyVersion and compareSemver preserve and order prereleases", () => {
-		expect(parseAgyVersion("1.6.1\n")).toBe("1.6.1");
+	test("parseAgyVersion accepts AGY-specific responses and rejects unrelated output", () => {
+		expect(parseAgyVersion("agy 1.6.1\n")).toBe("1.6.1");
 		expect(parseAgyVersion("agy version 1.6.0-beta")).toBe("1.6.0-beta");
 		expect(parseAgyVersion("agy version 1.6.0-beta.2+build.7")).toBe("1.6.0-beta.2+build.7");
+		expect(parseAgyVersion("Antigravity CLI version 1.6.2")).toBe("1.6.2");
+		expect(parseAgyVersion("1.6.1\n")).toBeUndefined();
+		expect(parseAgyVersion("git version 2.99.0\n")).toBeUndefined();
+		expect(parseAgyVersion("bun 1.99.0\n")).toBeUndefined();
 		expect(compareSemver("1.6.1", "1.6.0")).toBeGreaterThan(0);
 		expect(compareSemver("1.5.9", "1.6.0")).toBeLessThan(0);
 		expect(compareSemver("1.6.0", "1.6.0")).toBe(0);
@@ -261,7 +265,7 @@ describe("AgyClient", () => {
 			stateDir: "/tmp/agy-state-test",
 			serverMode: "attached",
 			spawn: makeFakeSpawn((cmd) => {
-				if (cmd[1] === "--version") return { exitCode: 0, stdout: "1.6.1\n" };
+				if (cmd[1] === "--version") return { exitCode: 0, stdout: "agy 1.6.1\n" };
 				if (cmd[1] === "server" && cmd[2] === "status") {
 					return serverActive
 						? { exitCode: 0, stdout: "Status: running\nPID: 9001\n" }
@@ -313,7 +317,7 @@ describe("AgyClient", () => {
 			liveOutageLimitMs: 25,
 			onLiveOutageExceeded: (detail) => outageHandlerCalls.push(detail),
 			spawn: makeFakeSpawn((cmd) => {
-				if (cmd[1] === "--version") return { exitCode: 0, stdout: "1.6.1\n" };
+				if (cmd[1] === "--version") return { exitCode: 0, stdout: "agy 1.6.1\n" };
 				if (cmd[1] === "server" && cmd[2] === "status") {
 					return serverActive
 						? { exitCode: 0, stdout: "Status: running\nPID: 9001\n" }
@@ -381,7 +385,7 @@ describe("AgyClient", () => {
 	});
 
 	test("preflight rejects agy < 1.6.0 as permanent error (not broker_unavailable)", async () => {
-		for (const version of ["1.5.2\n", "1.6.0-beta\n"]) {
+		for (const version of ["agy 1.5.2\n", "agy 1.6.0-beta\n"]) {
 			const client = new AgyClient({
 				executable: "/usr/local/bin/agy",
 				stateDir: "/tmp/agy-state-old",
@@ -394,7 +398,7 @@ describe("AgyClient", () => {
 			} catch (error) {
 				expect(isBrokerUnavailable(error)).toBe(false);
 				expect((error as Error).message).toContain("requires agy >= 1.6.0");
-				expect((error as Error).message).toContain(version.trim());
+				expect((error as Error).message).toContain(version.replace(/^agy /, "").trim());
 			}
 		}
 	});

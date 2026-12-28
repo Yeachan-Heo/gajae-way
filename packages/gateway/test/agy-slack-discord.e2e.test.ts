@@ -18,7 +18,7 @@ import { join } from "node:path";
 
 const args = process.argv.slice(2);
 if (args[0] === "--version") {
-  console.log("1.6.1");
+  console.log("agy 1.6.1");
   process.exit(0);
 }
 if (args[0] === "server" && args[1] === "status") {

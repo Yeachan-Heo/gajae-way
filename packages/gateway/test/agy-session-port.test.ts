@@ -50,7 +50,7 @@ function makeFakeAgySpawn(
 	let nextConv = 1;
 	return ((cmd: readonly string[], opts?: { cwd?: string }) => {
 		if (cmd[1] === "--version") {
-			return simpleProc(0, "1.6.1\n");
+			return simpleProc(0, "agy 1.6.1\n");
 		}
 		if (cmd[1] === "server" && cmd[2] === "status") {
 			return simpleProc(0, "Status: running\nPID: 7777\n");
@@ -230,7 +230,7 @@ function makeSilentAgySpawn() {
 	let nextConv = 1;
 	const encoder = new TextEncoder();
 	const spawn = ((cmd: readonly string[], opts?: { cwd?: string; env?: Record<string, string> }) => {
-		if (cmd[1] === "--version") return simpleProc(0, "1.6.1\n");
+		if (cmd[1] === "--version") return simpleProc(0, "agy 1.6.1\n");
 		if (cmd[1] === "server" && cmd[2] === "status") return simpleProc(0, "Status: running\nPID: 7777\n");
 		const convFlagIdx = cmd.indexOf("--conversation");
 		const existingConv = convFlagIdx >= 0 ? cmd[convFlagIdx + 1] : undefined;
@@ -578,7 +578,7 @@ describe("AgySessionPort", () => {
 		const observed: Array<{ readonly prompt: string; readonly path: string; readonly release: () => void }> = [];
 		const encoder = new TextEncoder();
 		const spawn = ((cmd: readonly string[]) => {
-			if (cmd[1] === "--version") return simpleProc(0, "1.6.1\n");
+			if (cmd[1] === "--version") return simpleProc(0, "agy 1.6.1\n");
 			if (cmd[1] === "server" && cmd[2] === "status") return simpleProc(0, "Status: running\nPID: 7777\n");
 			let stdoutCtrl!: ReadableStreamDefaultController<Uint8Array>;
 			const stdout = new ReadableStream<Uint8Array>({
@@ -730,7 +730,7 @@ describe("AgySessionPort", () => {
 		let unconfirmedSpawned = 0;
 		let releaseUnconfirmed: (() => void) | undefined;
 		const spawn = ((cmd: readonly string[], mode: "escalates" | "unconfirmed") => {
-			if (cmd[1] === "--version") return simpleProc(0, "1.6.1\n");
+			if (cmd[1] === "--version") return simpleProc(0, "agy 1.6.1\n");
 			if (cmd[1] === "server" && cmd[2] === "status") return simpleProc(0, "Status: running\nPID: 7777\n");
 			let stdoutCtrl!: ReadableStreamDefaultController<Uint8Array>;
 			const stdout = new ReadableStream<Uint8Array>({
@@ -859,7 +859,7 @@ describe("AgySessionPort", () => {
 		const invocations: FakeTurnInvocation[] = [];
 		const finishTurns: Array<() => void> = [];
 		const spawn = ((cmd: readonly string[], opts?: { cwd?: string }) => {
-			if (cmd[1] === "--version") return simpleProc(0, "1.6.1\n");
+			if (cmd[1] === "--version") return simpleProc(0, "agy 1.6.1\n");
 			const record: FakeTurnInvocation = { cmd, stdinLines: [], cwd: opts?.cwd ?? "" };
 			invocations.push(record);
 			let stdoutCtrl!: ReadableStreamDefaultController<Uint8Array>;
@@ -1050,7 +1050,7 @@ describe("AgySessionPort", () => {
 			});
 		};
 		const spawn = ((cmd: readonly string[], opts?: { cwd?: string; env?: Record<string, string> }) => {
-			if (cmd[1] === "--version") return simpleProc(0, "1.6.1\n");
+			if (cmd[1] === "--version") return simpleProc(0, "agy 1.6.1\n");
 			const record: FakeTurnInvocation = { cmd, stdinLines: [], cwd: opts?.cwd ?? "", env: opts?.env };
 			invocations.push(record);
 			const stdout = new ReadableStream<Uint8Array>({
@@ -1202,7 +1202,7 @@ describe("AgySessionPort", () => {
 		const stateDir = join(home, "broker", "agy");
 		const workspace = join(home, "workspace");
 		const spawn = ((cmd: readonly string[]) => {
-			if (cmd[1] === "--version") return simpleProc(0, "1.6.1\n");
+			if (cmd[1] === "--version") return simpleProc(0, "agy 1.6.1\n");
 			if (cmd[1] === "server" && cmd[2] === "status") return simpleProc(0, "Status: running\nPID: 7777\n");
 			if (cmd.includes("--input-format")) throw new Error("spawn agy ENOENT");
 			return simpleProc(1, "");
@@ -1951,7 +1951,7 @@ describe("AgySessionPort", () => {
 		});
 		let spawned = 0;
 		const spawn = ((cmd: readonly string[]) => {
-			if (cmd[1] === "--version") return simpleProc(0, "1.6.1\n");
+			if (cmd[1] === "--version") return simpleProc(0, "agy 1.6.1\n");
 			if (cmd[1] === "server" && cmd[2] === "status") return simpleProc(0, "Status: running\nPID: 7777\n");
 			spawned += 1;
 			let stdoutController!: ReadableStreamDefaultController<Uint8Array>;
@@ -2360,7 +2360,7 @@ describe("AgySessionPort", () => {
 		});
 		const encoder = new TextEncoder();
 		const spawn = ((cmd: readonly string[], opts?: { cwd?: string }) => {
-			if (cmd[1] === "--version") return simpleProc(0, "1.6.1\n");
+			if (cmd[1] === "--version") return simpleProc(0, "agy 1.6.1\n");
 			if (cmd[1] === "server" && cmd[2] === "status") return simpleProc(0, "Status: running\nPID: 7777\n");
 			const record: FakeTurnInvocation = { cmd, stdinLines: [], cwd: opts?.cwd ?? "" };
 			invocations.push(record);
@@ -4108,7 +4108,7 @@ describe("AgySessionPort", () => {
 		const invocations: FakeTurnInvocation[] = [];
 		const finishTurns: Array<() => void> = [];
 		const spawn = ((cmd: readonly string[], opts?: { cwd?: string }) => {
-			if (cmd[1] === "--version") return simpleProc(0, "1.6.1\n");
+			if (cmd[1] === "--version") return simpleProc(0, "agy 1.6.1\n");
 			if (cmd[1] === "server" && cmd[2] === "status") return simpleProc(0, "Status: running\nPID: 7777\n");
 			const record: FakeTurnInvocation = { cmd, stdinLines: [], cwd: opts?.cwd ?? "" };
 			invocations.push(record);

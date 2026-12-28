@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -11,7 +12,7 @@ import { checkConfigFile, renderConfigCheck } from "../src/config-check";
 import { MonitorRegistry } from "../src/monitors/registry";
 import { Store } from "../src/store";
 
-async function writeFakeAgyBinary(dir: string, logFile: string): Promise<string> {
+async function writeFakeAgyBinary(dir: string, logFile: string, replySuffix = ""): Promise<string> {
 	const binPath = join(dir, "fake-agy");
 	const script = `#!/usr/bin/env bun
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -19,7 +20,7 @@ import { join } from "node:path";
 
 const args = process.argv.slice(2);
 if (args[0] === "--version") {
-  console.log("1.6.1");
+  console.log("agy 1.6.1");
   process.exit(0);
 }
 if (args[0] === "server" && args[1] === "status") {
@@ -49,7 +50,7 @@ appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ args, convId, conten
 
 console.log(JSON.stringify({ event: "init", conversation_id: convId, init: { model: "gemini-4-neon-high", cwd: process.cwd() } }));
 console.log(JSON.stringify({ event: "step_update", step_update: { conversation_id: convId, step_index: 0, state: "DONE", step_type: "user_input" } }));
-const reply = "AGY_REPLY[" + convId + "] " + content.slice(-40).replace(/\\s+/g, " ").trim();
+const reply = "AGY_REPLY[" + convId + "] " + content.slice(-40).replace(/\\s+/g, " ").trim() + ${JSON.stringify(replySuffix ? ` ${replySuffix}` : "")};
 console.log(JSON.stringify({ event: "step_update", step_update: { conversation_id: convId, step_index: 1, state: "DONE", step_type: "agent_response", text_delta: reply } }));
 console.log(JSON.stringify({ event: "result", result: { conversation_id: convId, status: "SUCCESS", response: reply, duration_seconds: 0.05, num_turns: 1, usage: { input_tokens: 50, output_tokens: 15, total_tokens: 65 } } }));
 `;
@@ -483,6 +484,83 @@ describe("agy engine end-to-end", () => {
 			expect(reply).toContain("agy-balanced");
 			expect(reply).not.toContain("gjc-only");
 			expect(reply).not.toContain("broker-state-profile");
+		} finally {
+			await client?.close().catch(() => {});
+			await gateway.stop("test complete");
+			await rm(home, { recursive: true, force: true });
+		}
+	}, 20_000);
+
+	test("AGY boot keeps SecretGuard redacting credentials from the configured GJC agent.db", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-e2e-secret-"));
+		const binDir = join(home, "bin");
+		const stateDir = join(home, "agy-state");
+		const agentDir = join(home, "gjc-agent");
+		await mkdir(binDir, { recursive: true });
+		await mkdir(stateDir, { recursive: true });
+		await mkdir(agentDir, { recursive: true });
+		const credentialToken = "Qm4Zp7Xc2Vn9Lk5Rt8Hb3Yw6Jf1Sd0Ga";
+		const credentialDb = new Database(join(agentDir, "agent.db"));
+		try {
+			credentialDb.run(
+				"CREATE TABLE auth_credentials (id INTEGER PRIMARY KEY, provider TEXT, credential_type TEXT, data TEXT)",
+			);
+			credentialDb
+				.query("INSERT INTO auth_credentials (provider, credential_type, data) VALUES (?, ?, ?)")
+				.run(
+					"anthropic",
+					"oauth",
+					JSON.stringify({ access: "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6", refresh: credentialToken }),
+				);
+		} finally {
+			credentialDb.close();
+		}
+		const logFile = join(home, "agy-calls.jsonl");
+		const fakeAgy = await writeFakeAgyBinary(binDir, logFile, credentialToken);
+		const socketPath = join(home, "gateway.sock");
+		await writeFile(
+			join(home, "config.json"),
+			JSON.stringify({
+				schemaVersion: 1,
+				engine: "agy",
+				socketPath,
+				dmPolicy: "open",
+				memory: { seedDefaultMonitors: false },
+				gjc: { agentDir },
+				channels: { "slack:C-SECRET": { engagement: "open" } },
+				agy: {
+					executable: fakeAgy,
+					stateDir,
+					serverMode: "attached",
+					sandbox: true,
+					mode: "auto",
+					dangerouslySkipPermissions: true,
+				},
+			}),
+		);
+		const gateway = await bootGateway({ home });
+		const messages: string[] = [];
+		let client: GajaewayClient | undefined;
+		try {
+			expect(gateway.broker.engine).toBe("agy");
+			client = await GajaewayClient.connectSocket(socketPath, { clientName: "agy-secret-e2e-test" });
+			client.onChatMessage((message) => messages.push(message.text));
+			await client.request("chat.send", {
+				messageId: "secret-1",
+				origin: { platform: "slack", kind: "channel", conversationId: "C-SECRET" },
+				text: "hello secret guard",
+				engagement: {
+					mentioned: true,
+					explicitMention: true,
+					group: true,
+					authorId: "U-SECRET",
+					authorName: "Secret Tester",
+				},
+			});
+			await waitUntil(() => messages.some((text) => text.includes("AGY_REPLY")));
+			const reply = messages.find((text) => text.includes("AGY_REPLY")) ?? "";
+			expect(reply).toContain("[REDACTED:known_secret]");
+			expect(reply).not.toContain(credentialToken);
 		} finally {
 			await client?.close().catch(() => {});
 			await gateway.stop("test complete");

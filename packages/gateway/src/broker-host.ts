@@ -84,7 +84,7 @@ export async function runBrokerHost(config: GatewayConfig): Promise<number> {
 			// Sessions run `gajaeway` from their shells; without this they resolve the default home.
 			GAJAEWAY_HOME: resolve(config.home),
 		};
-		const version = await versionOf(exe, env, config.home);
+		const version = await versionOf(exe, env, config.home, parseGjcVersion);
 		// The release beside the running binary owns the pin (see pinnedGjcCandidatePaths), so
 		// the host and `gajaeway services install` resolve the same version for this install.
 		const pinned = readPinnedGjcVersion();
@@ -186,7 +186,7 @@ async function runAgyBrokerHost(config: GatewayConfig): Promise<number> {
 		LANG: process.env.LANG ?? "C",
 		GAJAEWAY_HOME: resolve(config.home),
 	};
-	const version = await versionOf(exe, env, config.home);
+	const version = await versionOf(exe, env, config.home, parseAgyVersion);
 	if (!version || compareSemver(version, MIN_AGY_VERSION) < 0) {
 		throw new Error(`broker_host_agy_version_mismatch running=${version ?? "unknown"} required>=${MIN_AGY_VERSION}`);
 	}
@@ -357,7 +357,16 @@ export async function watchAgyServerLiveness(
 	return undefined;
 }
 
-async function versionOf(exe: string, env: NodeJS.ProcessEnv, cwd: string): Promise<string | undefined> {
+function parseGjcVersion(output: string): string | undefined {
+	return output.match(/\b(\d+\.\d+\.\d+)\b/)?.[1];
+}
+
+async function versionOf(
+	exe: string,
+	env: NodeJS.ProcessEnv,
+	cwd: string,
+	parse: (output: string) => string | undefined,
+): Promise<string | undefined> {
 	const child = Bun.spawn([exe, "--version"], { cwd, env, stdout: "pipe", stderr: "pipe" });
 	const [exitCode, stdout, stderr] = await Promise.all([
 		child.exited,
@@ -365,7 +374,7 @@ async function versionOf(exe: string, env: NodeJS.ProcessEnv, cwd: string): Prom
 		new Response(child.stderr).text(),
 	]);
 	if (exitCode !== 0) return undefined;
-	return parseAgyVersion(stdout || stderr);
+	return parse(stdout || stderr);
 }
 
 /** How long the broker process group gets to stop on SIGTERM before the host escalates to SIGKILL. Under TimeoutStopSec=30s. */

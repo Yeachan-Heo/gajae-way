@@ -39,7 +39,7 @@ describe("agy submission retry", () => {
 			await mkdir(workspace, { recursive: true });
 			let spawnAttempts = 0;
 			const spawn = ((cmd: readonly string[]) => {
-				if (cmd[1] === "--version") return simpleProc(0, "1.6.1\n");
+				if (cmd[1] === "--version") return simpleProc(0, "agy 1.6.1\n");
 				if (cmd[1] === "server" && cmd[2] === "status") return simpleProc(0, "Status: running\nPID: 7777\n");
 				spawnAttempts += 1;
 				throw new Error("spawn agy ENOENT");

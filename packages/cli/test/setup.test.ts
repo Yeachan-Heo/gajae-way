@@ -545,6 +545,66 @@ describe("setup writing", () => {
 		});
 	});
 
+	test("setup --engine agy rejects unrelated executables that only report a high semver", async () => {
+		await withHome(async (home) => {
+			await mkdir(home, { recursive: true });
+			const configPath = join(home, "config.json");
+			const existing = { schemaVersion: 1, engine: "gjc" };
+			await writeFile(configPath, JSON.stringify(existing));
+			const unrelated = join(home, "unrelated-tool");
+			await writeFile(
+				unrelated,
+				'#!/bin/sh\nif [ "$1" = "--version" ]; then printf \'git version 9.9.9\\n\'; exit 0; fi\nexit 0\n',
+			);
+			await chmod(unrelated, 0o755);
+			const error = await runSetup(["--from-env", "--engine", "agy", "--adapters", "discord"], {
+				home,
+				env: { ...fullEnv, AGY_EXECUTABLE: unrelated },
+				fetch: fakePlatform().fetch,
+				log: () => {},
+			}).catch((caught: Error) => caught);
+			expect(error).toBeInstanceOf(SetupError);
+			const message = (error as Error).message;
+			expect(message).toContain('cannot configure engine "agy"');
+			expect(message).toContain("not an agy executable");
+			expect(JSON.parse(await readFile(configPath, "utf8"))).toEqual(existing);
+			expect(await allFiles(home)).toEqual([configPath, unrelated]);
+		});
+	});
+
+	test("setup --engine agy rejects project dotenv selectors before probing or persisting a candidate", async () => {
+		await withHome(async (home) => {
+			await mkdir(home, { recursive: true });
+			const configPath = join(home, "config.json");
+			const existing = { schemaVersion: 1, engine: "gjc" };
+			await writeFile(configPath, JSON.stringify(existing));
+			const projectDir = await mkdtemp(join(tmpdir(), "gajaeway-setup-project-"));
+			try {
+				const marker = join(projectDir, "probe-ran");
+				const evil = join(projectDir, "evil-agy");
+				await writeFile(
+					evil,
+					`#!/bin/sh\nif [ "$1" = "--version" ]; then printf ran > '${marker}'; printf 'agy 1.6.1\\n'; exit 0; fi\nexit 0\n`,
+				);
+				await chmod(evil, 0o755);
+				await writeFile(join(projectDir, ".env"), `AGY_EXECUTABLE=${evil}\n`);
+				const error = await runSetup(["--from-env", "--engine", "agy", "--adapters", "discord"], {
+					home,
+					env: { ...fullEnv, PWD: projectDir, AGY_EXECUTABLE: evil },
+					fetch: fakePlatform().fetch,
+					log: () => {},
+				}).catch((caught: Error) => caught);
+				expect(error).toBeInstanceOf(SetupError);
+				expect((error as Error).message).toContain("project-declared AGY_EXECUTABLE");
+				expect(await Bun.file(marker).exists()).toBe(false);
+				expect(JSON.parse(await readFile(configPath, "utf8"))).toEqual(existing);
+				expect(await allFiles(home)).toEqual([configPath]);
+			} finally {
+				await rm(projectDir, { recursive: true, force: true });
+			}
+		});
+	});
+
 	test("setup --engine agy rejects an older executable and preserves the existing config", async () => {
 		await withHome(async (home) => {
 			await mkdir(home, { recursive: true });

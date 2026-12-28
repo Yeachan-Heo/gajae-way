@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { constants as fsConstants } from "node:fs";
+import { constants as fsConstants, readFileSync } from "node:fs";
 import { access, chmod, mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
@@ -483,6 +483,47 @@ async function agyExecutableFile(path: string): Promise<string | undefined> {
 	}
 }
 
+const SETUP_PROJECT_ENV_FILES = [
+	".env",
+	".env.local",
+	".env.development",
+	".env.production",
+	".env.test",
+	".env.development.local",
+	".env.production.local",
+	".env.test.local",
+];
+const SETUP_AGY_SELECTOR_ENV = new Set(["AGY_EXECUTABLE", "HOME", "USERPROFILE", "PATH"]);
+
+/**
+ * Fail closed when a project dotenv could feed the executable selector, before
+ * setup consults AGY_EXECUTABLE/PATH or probes any candidate. Mirrors the
+ * runtime resolution guard so setup never executes a project-selected binary.
+ */
+function assertTrustedAgySetupEnvironment(env: NodeJS.ProcessEnv): void {
+	const roots = new Set<string>([process.cwd()]);
+	if (env.PWD) roots.add(env.PWD);
+	for (const root of roots) {
+		for (const file of SETUP_PROJECT_ENV_FILES) {
+			let text: string;
+			try {
+				text = readFileSync(join(root, file), "utf8");
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+				throw error;
+			}
+			for (const match of text.matchAll(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/gm)) {
+				const name = match[1];
+				if (name === undefined) continue;
+				const key = process.platform === "win32" ? name.toUpperCase() : name;
+				if (SETUP_AGY_SELECTOR_ENV.has(key) && env[key] !== undefined) {
+					throw new Error(`Cannot trust project-declared ${key}; launch from a clean service directory`);
+				}
+			}
+		}
+	}
+}
+
 const SETUP_AGY_VERSION_TIMEOUT_MS = 2_000;
 
 /**
@@ -572,6 +613,12 @@ async function resolveAgySetupExecutable(
 	existingConfig: Record<string, unknown> | undefined,
 	env: NodeJS.ProcessEnv,
 ): Promise<AgySetupExecutableResolution> {
+	try {
+		assertTrustedAgySetupEnvironment(env);
+	} catch (error) {
+		const detail = error instanceof Error ? error.message : String(error);
+		return { error: `cannot configure engine "agy": ${detail}` };
+	}
 	const agy = asSetupRecord(existingConfig?.agy);
 	const rawConfigured = typeof agy?.executable === "string" ? agy.executable : "";
 	const configured = rawConfigured.trim();

@@ -1,10 +1,21 @@
 /** Minimum agy CLI version that supports `agy server`, `--server`, and `stream-json`. */
 export const MIN_AGY_VERSION = "1.6.0";
 
+/**
+ * AGY identifies itself before reporting its version (`agy <version>`,
+ * `agy version <version>`, `Antigravity CLI <version>`, etc.). Anchoring on a
+ * line that starts with the product name rejects unrelated executables whose
+ * `--version` output merely contains a high semver somewhere.
+ */
+const AGY_VERSION_LINE_RE =
+	/^\s*(?:agy|antigravity)(?:[\s-]+cli)?(?:[\s:-]+version)?[\s:/=-]+v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)\s*$/i;
+
 export function parseAgyVersion(output: string): string | undefined {
-	return output.match(
-		/\b(\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)\b/,
-	)?.[1];
+	for (const line of output.split(/\r?\n/)) {
+		const match = AGY_VERSION_LINE_RE.exec(line);
+		if (match?.[1] !== undefined) return match[1];
+	}
+	return undefined;
 }
 
 interface ParsedSemver {
