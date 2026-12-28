@@ -22,17 +22,77 @@ export const ATTACHMENT_SCOPE_NOTICE =
  * and loses the handle.
  *
  * Attachment names are untrusted message metadata: a name may contain closing
- * brackets, newlines, separators, or URLs. Redaction therefore follows the
- * whole rendered description to its closing line instead of trusting the first
- * bracket, and strips URLs wherever they appear inside it.
+ * brackets, newlines, separators, or URLs. Adapters escape those structural
+ * characters when rendering, so the real closing bracket ends the description
+ * and any prose after it survives; legacy unescaped records fall back to the
+ * metadata tail and fail closed so URLs never leak. URLs are stripped wherever
+ * they appear inside the description.
  */
 const ATTACHMENT_KIND = "image|video|audio|file|voice message";
 const ATTACHMENT_START = new RegExp(`\\[(${ATTACHMENT_KIND})(?= · |\\])`);
 const ATTACHMENT_LINE_START = new RegExp(`^\\s*\\[(?:${ATTACHMENT_KIND})(?: · |\\])`);
 const ATTACHMENT_SIZE = /\b\d+(?:\.\d+)?\s?(?:B|KB|MB|GB)\b/;
 
-function endsWithClosingBracket(text: string): boolean {
-	return text.replace(/\r$/, "").trimEnd().endsWith("]");
+function findLineEnd(text: string, start: number): number {
+	const newline = text.indexOf("\n", start);
+	return newline < 0 ? text.length : newline;
+}
+
+function nextLineStart(text: string, lineEnd: number): number {
+	return lineEnd < text.length ? lineEnd + 1 : text.length;
+}
+
+function findUnescapedClosingBracket(text: string, from: number, end: number): number {
+	for (let index = from; index < end; index++) {
+		const character = text[index];
+		if (character === "\\") {
+			index++;
+			continue;
+		}
+		if (character === "]") return index;
+	}
+	return -1;
+}
+
+function startsLegacyContinuation(text: string, closing: number, lineEnd: number): boolean {
+	if (closing + 1 >= lineEnd) return false;
+	const next = text[closing + 1];
+	return next !== undefined && !/\s/.test(next);
+}
+
+function looksLikeLegacyMetadataContinuation(between: string): boolean {
+	if (ATTACHMENT_START.test(between)) return false;
+	return between.includes(" · ") || /https?:\/\//i.test(between);
+}
+
+/**
+ * Legacy history has no escape markers. A closing bracket inside a filename
+ * can therefore be followed by the rest of the metadata (` · size · url]`) or,
+ * when the filename has multiple brackets, another bracket before it. Walk to
+ * the later closing bracket that still has metadata evidence between it and
+ * the candidate, and never mistake a following `[kind · ...]` marker for part
+ * of the current description. When the line keeps going after an internal
+ * bracket with no closing bracket left, treat the rest of the line as metadata
+ * so a url cannot leak.
+ */
+function resolveClosingBracketOnLine(text: string, lineEnd: number, from: number): number {
+	let closing = findUnescapedClosingBracket(text, from, lineEnd);
+	if (closing < 0) return -1;
+	for (;;) {
+		const immediate = startsLegacyContinuation(text, closing, lineEnd);
+		let next = findUnescapedClosingBracket(text, closing + 1, lineEnd);
+		let extended = false;
+		while (next >= 0) {
+			const between = text.slice(closing + 1, next);
+			if (immediate || looksLikeLegacyMetadataContinuation(between)) {
+				closing = next;
+				extended = true;
+				break;
+			}
+			next = findUnescapedClosingBracket(text, next + 1, lineEnd);
+		}
+		if (!extended) return immediate ? lineEnd : closing;
+	}
 }
 
 /**
@@ -42,15 +102,19 @@ function endsWithClosingBracket(text: string): boolean {
  * block without mistaking a following prose/transcript line for metadata.
  */
 function looksLikeAttachmentTail(line: string): boolean {
-	const trimmed = line.replace(/\r$/, "").trimEnd();
-	if (!trimmed.endsWith("]") || !line.includes(" · ")) return false;
-	return (
+	if (!line.includes(" · ") && !/^\s*https?:\/\//i.test(line)) return false;
+	const evidence =
 		/https?:\/\//i.test(line) ||
 		ATTACHMENT_SIZE.test(line) ||
 		/(?:^|\s)\//.test(line) ||
 		line.includes("past attachment;") ||
-		line.includes("not downloaded:")
-	);
+		line.includes("not downloaded:");
+	return evidence && findUnescapedClosingBracket(line, 0, line.length) >= 0;
+}
+
+interface ContinuationSpan {
+	readonly closing: number;
+	readonly lineEnd: number;
 }
 
 /**
@@ -59,44 +123,61 @@ function looksLikeAttachmentTail(line: string): boolean {
  * attachment block; anything in between is still part of the untrusted
  * description and must be redacted.
  */
-function findContinuationEnd(lines: readonly string[], endLineIndex: number): number {
-	for (let index = endLineIndex + 1; index < lines.length; index++) {
-		const candidate = lines[index] as string;
-		if (ATTACHMENT_LINE_START.test(candidate)) return endLineIndex;
-		if (looksLikeAttachmentTail(candidate)) return index;
+function findContinuationClosing(text: string, afterLineEnd: number): ContinuationSpan | undefined {
+	let start = nextLineStart(text, afterLineEnd);
+	while (start < text.length) {
+		const lineEnd = findLineEnd(text, start);
+		const line = text.slice(start, lineEnd);
+		if (ATTACHMENT_LINE_START.test(line)) return undefined;
+		if (looksLikeAttachmentTail(line)) {
+			const closing = resolveClosingBracketOnLine(text, lineEnd, start);
+			if (closing >= 0) return { closing, lineEnd };
+		}
+		start = nextLineStart(text, lineEnd);
 	}
-	return endLineIndex;
+	return undefined;
 }
 
 export function redactHistoricalAttachments(body: string): string {
-	const lines = body.split("\n");
 	const output: string[] = [];
-	for (let index = 0; index < lines.length; index++) {
-		const line = lines[index] as string;
-		const start = line.match(ATTACHMENT_START);
-		if (!start || start.index === undefined) {
-			output.push(line);
+	let cursor = 0;
+	while (cursor < body.length) {
+		const match = body.slice(cursor).match(ATTACHMENT_START);
+		if (!match || match.index === undefined) {
+			output.push(body.slice(cursor));
+			break;
+		}
+		const markerStart = cursor + match.index;
+		const kind = match[1] as string;
+		const kindEnd = markerStart + 1 + kind.length;
+		const lineStart = markerStart === 0 ? 0 : body.lastIndexOf("\n", markerStart - 1) + 1;
+		const lineEnd = findLineEnd(body, markerStart);
+		const prefix = body.slice(lineStart, markerStart);
+		const bare = body[kindEnd] === "]";
+		if (bare && prefix.trim() !== "") {
+			// A bare bracketed kind inside a sentence is prose, not an attachment line.
+			const end = kindEnd + 1;
+			output.push(body.slice(cursor, end));
+			cursor = end;
 			continue;
 		}
-		const kind = start[1] as string;
-		const markerStart = start.index;
-		let endLineIndex = index;
-		let block = line.slice(markerStart);
-		while (!endsWithClosingBracket(block) && endLineIndex + 1 < lines.length) {
-			endLineIndex++;
-			block += `\n${lines[endLineIndex]}`;
+		output.push(body.slice(cursor, markerStart));
+		const sameLine = resolveClosingBracketOnLine(body, lineEnd, kindEnd);
+		let closingOffset = sameLine >= 0 && sameLine < lineEnd ? sameLine : -1;
+		let spanLineEnd = lineEnd;
+		const continuation = findContinuationClosing(body, lineEnd);
+		if (continuation) {
+			closingOffset = continuation.closing;
+			spanLineEnd = continuation.lineEnd;
+		} else if (sameLine === lineEnd) {
+			closingOffset = lineEnd;
 		}
-		if (endsWithClosingBracket(block)) {
-			const continued = findContinuationEnd(lines, endLineIndex);
-			for (let next = endLineIndex + 1; next <= continued; next++) block += `\n${lines[next]}`;
-			endLineIndex = continued;
-		}
-		const closing = block.lastIndexOf("]");
-		if (closing < 0) {
-			output.push(line);
+		if (closingOffset < 0) {
+			output.push(body.slice(markerStart, lineEnd));
+			cursor = lineEnd;
 			continue;
 		}
-		const details = block.slice(1 + kind.length, closing);
+		const details = body.slice(kindEnd, closingOffset);
 		const metadata = details
 			.split(" · ")
 			.map((part) => part.replace(/https?:\/\/\S+/gi, "").trim())
@@ -108,9 +189,8 @@ export function redactHistoricalAttachments(body: string): string {
 					!part.startsWith("past attachment;"),
 			);
 		const redacted = `[${[kind, ...metadata, "past attachment; not part of this message, do not fetch"].join(" · ")}]`;
-		const suffix = block.slice(closing + 1);
-		output.push(`${line.slice(0, markerStart)}${redacted}${suffix}`);
-		index = endLineIndex;
+		output.push(redacted);
+		cursor = closingOffset === spanLineEnd ? spanLineEnd : closingOffset + 1;
 	}
-	return output.join("\n");
+	return output.join("");
 }

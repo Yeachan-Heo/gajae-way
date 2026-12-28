@@ -1,3 +1,4 @@
+export { escapeAttachmentField } from "./attachments";
 export {
 	type AdapterOwnersParams,
 	type AdapterOwnersResult,

@@ -116,3 +116,87 @@ test("malformed attachment names are redacted across Slack, Telegram and voice f
 		expect(redactHistoricalAttachments(redacted)).toBe(redacted);
 	}
 });
+
+const PAST_ATTACHMENT = "past attachment; not part of this message, do not fetch";
+
+test("closed attachment markers keep their trailing prose and later lines across formats", () => {
+	const cases = [
+		[
+			"Use [image] for the icon; docs: https://example.com/spec\n[image · shot.png · 12 KB · https://cdn.discordapp.com/attachments/1/2/shot.png?ex=secret]",
+			"Use [image] for the icon; docs: https://example.com/spec\n[image · shot.png · 12 KB · past attachment; not part of this message, do not fetch]",
+		],
+		[
+			`[image · shot.png · id F0C8P71RK54 · 120 KB · https://files.slack.com/files-pri/T1-F0C8P71RK54/shot.png] for the icon; docs: https://example.com/spec\n[file · notes.pdf · id F0C8P71RK55 · 12 KB · https://files.slack.com/files-pri/T1-F0C8P71RK55/notes.pdf]`,
+			`[image · shot.png · id F0C8P71RK54 · 120 KB · ${PAST_ATTACHMENT}] for the icon; docs: https://example.com/spec\n[file · notes.pdf · id F0C8P71RK55 · 12 KB · ${PAST_ATTACHMENT}]`,
+		],
+		[
+			`[file · report.pdf · 12 KB · /h/attachments/report.pdf] for the docs: https://example.com/spec\n[image · shot.png · 122.1 KB · /h/attachments/shot.jpg]`,
+			`[file · report.pdf · 12 KB · ${PAST_ATTACHMENT}] for the docs: https://example.com/spec\n[image · shot.png · 122.1 KB · ${PAST_ATTACHMENT}]`,
+		],
+		[
+			`[voice message · 4.2s · 12 KB · https://cdn.discordapp.com/a.ogg?ex=secret] for the meeting; docs: https://example.com/spec\n[transcription unavailable · provider_error]`,
+			`[voice message · 4.2s · 12 KB · ${PAST_ATTACHMENT}] for the meeting; docs: https://example.com/spec\n[transcription unavailable · provider_error]`,
+		],
+	];
+	for (const [body, expected] of cases) {
+		const redacted = redactHistoricalAttachments(body);
+		expect(redacted).toBe(expected);
+		expect(redacted).toContain("docs: https://example.com/spec");
+		expect(redacted).not.toContain("ex=secret");
+		expect(redactHistoricalAttachments(redacted)).toBe(redacted);
+	}
+});
+
+test("malformed attachment names hide urls without swallowing text after the marker", () => {
+	const cases = [
+		[
+			`Use [image · report].pdf · 12 KB · https://cdn.discordapp.com/attachments/1/2/report.pdf?ex=secret] for the spec; docs: https://example.com/spec\n[file · notes.txt · 12 KB · https://cdn.discordapp.com/attachments/1/2/notes.txt?ex=secret2]`,
+			`Use [image · report].pdf · 12 KB · ${PAST_ATTACHMENT}] for the spec; docs: https://example.com/spec\n[file · notes.txt · 12 KB · ${PAST_ATTACHMENT}]`,
+		],
+		[
+			`Use [image · shot].png · id F0C8P71RK54 · 120 KB · https://files.slack.com/files-pri/T1-F0C8P71RK54/shot.png?token=secret] docs: https://example.com/spec\n[voice message · 4.3s · id F0CLIP0001 · 70.1 KB · https://files.slack.com/files-pri/T1-F0CLIP0001/clip.webm?token=secret]`,
+			`Use [image · shot].png · id F0C8P71RK54 · 120 KB · ${PAST_ATTACHMENT}] docs: https://example.com/spec\n[voice message · 4.3s · id F0CLIP0001 · 70.1 KB · ${PAST_ATTACHMENT}]`,
+		],
+		[
+			`Use [file · report].pdf · 12 KB · /h/attachments/report].pdf] docs: https://example.com/spec\n[image · photo.png · 12 KB · /h/photo.png]`,
+			`Use [file · report].pdf · 12 KB · ${PAST_ATTACHMENT}] docs: https://example.com/spec\n[image · photo.png · 12 KB · ${PAST_ATTACHMENT}]`,
+		],
+		[
+			`[voice message · 4.2s\nmalicious · https://cdn.discordapp.com/a.ogg?ex=secret] for the meeting; docs: https://example.com/spec\n[no speech · 노크 소리]`,
+			`[voice message · 4.2s\nmalicious · ${PAST_ATTACHMENT}] for the meeting; docs: https://example.com/spec\n[no speech · 노크 소리]`,
+		],
+	];
+	for (const [body, expected] of cases) {
+		const redacted = redactHistoricalAttachments(body);
+		expect(redacted).toBe(expected);
+		expect(redacted).toContain("docs: https://example.com/spec");
+		expect(redacted).not.toContain("secret");
+		expect(redactHistoricalAttachments(redacted)).toBe(redacted);
+	}
+});
+
+test("escaped attachment metadata keeps escaped boundary characters inside the marker", () => {
+	const body = `[image · report\\].pdf\\nhttps://evil.example/tracker.png?pixel=1 · 12 KB · https://cdn.discordapp.com/attachments/1/2/report.pdf?ex=secret] for docs: https://example.com/spec\nnext line`;
+	const redacted = redactHistoricalAttachments(body);
+	expect(redacted).toBe(
+		`[image · report\\].pdf\\n · 12 KB · ${PAST_ATTACHMENT}] for docs: https://example.com/spec\nnext line`,
+	);
+	expect(redacted).not.toContain("evil.example");
+	expect(redacted).not.toContain("ex=secret");
+	expect(redacted).toContain("next line");
+	expect(redactHistoricalAttachments(redacted)).toBe(redacted);
+});
+
+test("legacy attachment names with brackets, newlines, and urls never expose the url", () => {
+	for (const body of [
+		"[file · report] https://evil.example/tracker.png?pixel=1] for docs: https://example.com/spec\nnext line",
+		"[file · line\nhttps://evil.example/tracker.png?pixel=1] for docs: https://example.com/spec\nnext line",
+	]) {
+		const redacted = redactHistoricalAttachments(body);
+		expect(redacted).not.toContain("evil.example");
+		expect(redacted).not.toContain("pixel=1");
+		expect(redacted).toContain("for docs: https://example.com/spec");
+		expect(redacted).toContain("next line");
+		expect(redactHistoricalAttachments(redacted)).toBe(redacted);
+	}
+});
