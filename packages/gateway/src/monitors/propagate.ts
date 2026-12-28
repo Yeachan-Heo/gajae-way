@@ -534,11 +534,15 @@ export class MonitorPropagator {
 	readonly #appliedModels = new Map<string, string>();
 	readonly #appliedServiceTiers = new Map<string, GjcServiceTier>();
 	/**
-	 * Per-session-origin safety-net state (issue #68). Process-local on purpose:
-	 * it is evidence about the CURRENT live session, and a restart mints a fresh
-	 * bind anyway, so persisting it would only carry a stale verdict forward.
+	 * Per-session-origin safety-net state (issue #68). Mostly process-local, but
+	 * stalled-busy progress evidence is persisted and revalidated against the
+	 * live session/epoch and progress fingerprint on startup before being carried
+	 * forward; every other counter remains process-local evidence about the
+	 * current live session.
 	 */
 	readonly #safety = new Map<string, MonitorSessionSafetyState>();
+	/** Process-local restore guard: each persisted stalled evidence is revalidated once. */
+	readonly #stalledBusyEvidenceRestores = new Map<string, Promise<void>>();
 	/** Track origins with monitor_bind_degradation so we only clear when ALL are resolved (#748). */
 	readonly #degradedBindOrigins = new Map<
 		string,
@@ -736,6 +740,7 @@ export class MonitorPropagator {
 		state.protocolFailures = 0;
 		state.busyFailures = 0;
 		state.stalledBusyEvidence = undefined;
+		this.#persistStalledBusyEvidence(key, undefined);
 		state.priorRunBusyFailures = 0;
 		state.turns = 0;
 		console.info(`monitor session recreated for ${key} (monitor ${monitorId}): reason=${reason}`);
@@ -1052,6 +1057,7 @@ export class MonitorPropagator {
 		this.reconcileCoverage();
 		this.reapStale();
 		this.#startRetiredSessionSweep();
+		await this.#restorePersistedStalledBusyEvidence();
 		await this.recoverPendingModelResets();
 		if (this.#reconciling) {
 			// Yield once so a caller racing the first sweep observes its claimed work
@@ -2054,6 +2060,7 @@ export class MonitorPropagator {
 				// waiting behind the origin lock.
 				if (this.#database.core.metaGet(monitorPendingSessionResetKey(monitor.monitorId)) !== undefined)
 					this.#rotateMonitorSessionLocked(sessionOrigin, monitor.monitorId, "model_default_changed");
+				await this.#ensureStalledBusyEvidenceRestored(sessionOriginKey);
 				// The pre-claim stage records prior dispatch. Reconcile spends retry
 				// budget even for admitted rows that have never reached a session.
 				const replayedBatch = claimed.some((row) => row.stage !== "admitted");
@@ -2593,11 +2600,14 @@ export class MonitorPropagator {
 										// Exception: pre-send explicit failure rolls invalidate old session context and allow fresh authoring.
 										// A restored roll reason starts as undefined and cannot authorize forgetting.
 										const lastRoll = this.#safetyState(sessionOriginKey).lastRoll;
-										if (isExplicitFailureRoll(lastRoll)) {
+										const stalledRollNeedsProof =
+											lastRoll === "session_busy_stalled" &&
+											!this.#durableNoSendEvidenceForTurnEvent(row.event_id, prior);
+										if (isExplicitFailureRoll(lastRoll) && !stalledRollNeedsProof) {
 											// Explicit failure roll: old context is invalid, forget the pointer
 											eventIdsToForget.push(row.event_id);
 										} else {
-											// Size roll or other reasons: hold pointer
+											// Size roll, stalled roll without no-send proof, or other reasons: hold pointer
 											throw new AuthoringResultUnavailableError("output_pending");
 										}
 									} else {
@@ -2618,9 +2628,14 @@ export class MonitorPropagator {
 									// unreadable still keeps origin/dev's failure-roll fresh-authoring path.
 									if (error instanceof AuthoringResultUnavailableError && heldUnresolvedStatus) throw error;
 									// Unreadable status in old session after an in-process explicit failure roll:
-									// forget the pointer (#742/#738). A restored roll reason cannot authorize it.
+									// forget the pointer (#742/#738). A restored roll reason cannot authorize it,
+									// and a session_busy_stalled roll holds unresolved/unreadable operations
+									// unless correlated durable no-send evidence proves they were never sent.
 									const lastRoll = this.#safetyState(sessionOriginKey).lastRoll;
-									if (isExplicitFailureRoll(lastRoll)) {
+									const stalledRollNeedsProof =
+										lastRoll === "session_busy_stalled" &&
+										!this.#durableNoSendEvidenceForTurnEvent(row.event_id, prior);
+									if (isExplicitFailureRoll(lastRoll) && !stalledRollNeedsProof) {
 										// Explicit failure roll: forget the old pointer
 										eventIdsToForget.push(row.event_id);
 									} else {
@@ -2700,6 +2715,7 @@ export class MonitorPropagator {
 						// stalled and any previous stalled-busy evidence is stale.
 						const safety = this.#safety.get(sessionOriginKey);
 						if (safety) safety.stalledBusyEvidence = undefined;
+						this.#persistStalledBusyEvidence(sessionOriginKey, undefined);
 					}
 					protocolResponseByteLength = Buffer.byteLength(response, "utf8");
 					dispatchPhase = "validate";
@@ -3532,6 +3548,14 @@ export class MonitorPropagator {
 		);
 	}
 
+	/** Correlated durable no-send evidence for this event and exact old operation. */
+	#durableNoSendEvidenceForTurnEvent(eventId: string, turn: AuthoringTurnPointer): boolean {
+		return (
+			isDurableNoSendFailureForOperation(this.#database.monitors.failure(eventId), turn.sessionId, turn.opRef) ||
+			this.#batchNeverSent(turn)
+		);
+	}
+
 	/** Exact authority-scoped no-send evidence for this session and prompt. */
 	#promptBusyRefused(turn: AuthoringTurnPointer): boolean {
 		const authority = this.#database.bindings.brokerAuthority();
@@ -3579,7 +3603,7 @@ export class MonitorPropagator {
 		const state = this.#safetyState(sessionOriginKey);
 		const liveEpoch = this.#database.bindings.getSessionRecord(sessionOriginKey)?.epoch ?? 0;
 		if (state.stalledBusyEvidence && state.stalledBusyEvidence.epoch !== liveEpoch)
-			state.stalledBusyEvidence = undefined;
+			this.#setStalledBusyEvidence(sessionOriginKey, undefined);
 		return { ...state };
 	}
 
@@ -3614,6 +3638,98 @@ export class MonitorPropagator {
 			}
 		}
 	}
+	/** Persist or clear the stalled-busy evidence keyed to one monitor session origin. */
+	#persistStalledBusyEvidence(sessionOriginKey: string, evidence: StalledBusyEvidence | undefined): void {
+		const key = monitorStalledBusyEvidenceKey(sessionOriginKey);
+		try {
+			if (evidence === undefined) this.#database.core.metaDelete(key);
+			else this.#database.core.metaSet(key, JSON.stringify(evidence));
+		} catch (error) {
+			console.error(`failed to persist stalled busy evidence for ${sessionOriginKey}:`, error);
+		}
+	}
+
+	#setStalledBusyEvidence(sessionOriginKey: string, evidence: StalledBusyEvidence | undefined): void {
+		this.#safetyState(sessionOriginKey).stalledBusyEvidence = evidence;
+		this.#persistStalledBusyEvidence(sessionOriginKey, evidence);
+	}
+
+	#ensureStalledBusyEvidenceRestored(sessionOriginKey: string): Promise<void> {
+		const existing = this.#stalledBusyEvidenceRestores.get(sessionOriginKey);
+		if (existing) return existing;
+		const pending = this.#restoreStalledBusyEvidence(sessionOriginKey).catch((error: unknown) => {
+			console.error(`failed to restore stalled busy evidence for ${sessionOriginKey}:`, error);
+			try {
+				this.#database.core.metaDelete(monitorStalledBusyEvidenceKey(sessionOriginKey));
+			} catch {}
+		});
+		this.#stalledBusyEvidenceRestores.set(sessionOriginKey, pending);
+		return pending;
+	}
+
+	async #restorePersistedStalledBusyEvidence(): Promise<void> {
+		const keys = this.#database.core.metaKeysInRange(
+			STALLED_BUSY_EVIDENCE_PREFIX,
+			`${STALLED_BUSY_EVIDENCE_PREFIX}\uffff`,
+		);
+		for (const key of keys)
+			await this.#ensureStalledBusyEvidenceRestored(key.slice(STALLED_BUSY_EVIDENCE_PREFIX.length));
+	}
+
+	/**
+	 * Revalidate persisted stalled evidence at startup. Elapsed time may only carry
+	 * forward when the live binding still names the same session/epoch and the
+	 * port's current progress fingerprint matches the persisted one; otherwise reset.
+	 */
+	async #restoreStalledBusyEvidence(sessionOriginKey: string): Promise<void> {
+		const key = monitorStalledBusyEvidenceKey(sessionOriginKey);
+		const raw = this.#database.core.metaGet(key);
+		if (raw === undefined) return;
+		const discard = () => {
+			try {
+				this.#database.transaction(() => {
+					if (this.#database.core.metaGet(key) === raw) this.#database.core.metaDelete(key);
+				});
+			} catch (error) {
+				console.error(`failed to discard stalled busy evidence for ${sessionOriginKey}:`, error);
+			}
+		};
+		const persisted = parseStalledBusyEvidence(raw);
+		const binding = this.#database.bindings.getSessionRecord(sessionOriginKey);
+		if (
+			!persisted ||
+			!binding?.sessionId ||
+			binding.sessionId !== persisted.sessionId ||
+			binding.epoch !== persisted.epoch
+		) {
+			discard();
+			return;
+		}
+		let current: string | undefined;
+		try {
+			current = await this.#sessionPort.busyProgress?.({
+				sessionId: persisted.sessionId,
+				repo: this.#repo,
+			});
+		} catch {
+			current = undefined;
+		}
+		const live = this.#database.bindings.getSessionRecord(sessionOriginKey);
+		if (
+			current === undefined ||
+			current.trim() !== persisted.progress ||
+			!live?.sessionId ||
+			live.sessionId !== persisted.sessionId ||
+			live.epoch !== persisted.epoch
+		) {
+			discard();
+			return;
+		}
+		const state = this.#safetyState(sessionOriginKey);
+		if (state.stalledBusyEvidence === undefined && this.#database.core.metaGet(key) === raw)
+			state.stalledBusyEvidence = persisted;
+	}
+
 	#safetyState(sessionOriginKey: string): MonitorSessionSafetyState {
 		const existing = this.#safety.get(sessionOriginKey);
 		if (existing) return existing;
@@ -3990,7 +4106,7 @@ export class MonitorPropagator {
 		const liveBinding = !replayed && currentEpoch;
 		const priorRunBusyFailure = isPriorRunBusyTerminalFailure(error);
 		if (state.stalledBusyEvidence && state.stalledBusyEvidence.epoch !== liveEpoch)
-			state.stalledBusyEvidence = undefined;
+			this.#setStalledBusyEvidence(sessionOriginKey, undefined);
 		if (currentEpoch && !priorRunBusyFailure) state.priorRunBusyFailures = 0;
 		if (error instanceof SessionBusyStalledError) {
 			// The bounded wait found the host busy and its progress evidence unchanged.
@@ -4002,7 +4118,7 @@ export class MonitorPropagator {
 			const progress = error.evidence.trim();
 			if (!progress) {
 				// Missing/unreadable status is not positive stall evidence.
-				state.stalledBusyEvidence = undefined;
+				this.#setStalledBusyEvidence(sessionOriginKey, undefined);
 				console.error(
 					`monitor session busy stalled for ${sessionOriginKey} (monitor ${monitor.monitorId}): evidence=missing (not stall evidence) session=${sessionId} replayed=${replayed}`,
 				);
@@ -4020,14 +4136,14 @@ export class MonitorPropagator {
 				// Progress, a different session/operation snapshot, or a fresh epoch
 				// clears the previous evidence instead of accumulating it.
 				const protectedUntil = currentWindow !== undefined && observedAt < currentWindow ? currentWindow : undefined;
-				state.stalledBusyEvidence = {
+				this.#setStalledBusyEvidence(sessionOriginKey, {
 					sessionId,
 					epoch: liveEpoch,
 					progress,
 					protectedUntil,
 					since: observedAt,
 					refusals: 1,
-				};
+				});
 				console.error(
 					`monitor session busy stalled for ${sessionOriginKey} (monitor ${monitor.monitorId}): stalled_refusals=1 progress=changed protected=${protectedUntil !== undefined} replayed=${replayed} (not executor/busy evidence)`,
 				);
@@ -4053,7 +4169,7 @@ export class MonitorPropagator {
 				protectedUntil,
 				refusals: existing.refusals + 1,
 			};
-			state.stalledBusyEvidence = nextEvidence;
+			this.#setStalledBusyEvidence(sessionOriginKey, nextEvidence);
 			console.error(
 				`monitor session busy stalled for ${sessionOriginKey} (monitor ${monitor.monitorId}): stalled_refusals=${nextEvidence.refusals} progress=unchanged protected_until=${protectedUntil ?? "none"} replayed=${replayed} (not executor/busy evidence)`,
 			);
@@ -4073,7 +4189,7 @@ export class MonitorPropagator {
 		}
 		// Any other non-stalled failure is progress or admission evidence: clear the
 		// stalled streak for the current epoch before the ordinary classifiers run.
-		if (currentEpoch && state.stalledBusyEvidence) state.stalledBusyEvidence = undefined;
+		if (currentEpoch && state.stalledBusyEvidence) this.#setStalledBusyEvidence(sessionOriginKey, undefined);
 		if (isSessionBusy(error)) {
 			// A busy refusal is not evidence about context or contract: the prompt
 			// was never accepted. It IS evidence that the session is wedged on a turn
@@ -4645,6 +4761,7 @@ export class MonitorPropagator {
 			this.#database.core.metaSet(handoffKey, JSON.stringify({ epoch, reason }));
 			this.#database.core.metaDelete(monitorTerminalRebindArmKey(sessionOriginKey));
 			this.#database.core.metaDelete(armKey);
+			this.#database.core.metaDelete(monitorStalledBusyEvidenceKey(sessionOriginKey));
 		});
 		// A stalled session is still holding its wedged turn; nothing will prompt
 		// it again now that the origin is bound to a new epoch, so end its host
@@ -4672,6 +4789,7 @@ export class MonitorPropagator {
 		state.protocolFailures = 0;
 		state.busyFailures = 0;
 		state.stalledBusyEvidence = undefined;
+		this.#persistStalledBusyEvidence(sessionOriginKey, undefined);
 		state.priorRunBusyFailures = 0;
 		// Rotation alone is not evidence that the next bind will succeed.
 		state.turns = 0;
@@ -5488,6 +5606,7 @@ const AUTHORING_TURN_UNRESOLVED = "authoring_turn_unresolved";
  * of holding every later candidate behind the first slow status read.
  */
 const AUTHORING_RECOVERY_CURSOR = "monitor_authoring_recovery_cursor";
+const STALLED_BUSY_EVIDENCE_PREFIX = "monitor_stalled_busy:";
 
 /** Durable pointer from an event to the authoring turn its last dispatch started (#187). */
 function authoringTurnKey(eventId: string): string {
@@ -5504,6 +5623,10 @@ function monitorTerminalRebindArmKey(sessionOriginKey: string): string {
 
 function monitorContextBudgetArmKey(sessionOriginKey: string): string {
 	return `monitor_context_budget_arm:${sessionOriginKey}`;
+}
+
+function monitorStalledBusyEvidenceKey(sessionOriginKey: string): string {
+	return `${STALLED_BUSY_EVIDENCE_PREFIX}${sessionOriginKey}`;
 }
 
 interface RetiredSession {
@@ -5562,6 +5685,34 @@ function parseContextBudgetArm(raw: string): { epoch: number; tokens: number } |
 		if (typeof epoch !== "number" || !Number.isSafeInteger(epoch) || epoch < 0) return undefined;
 		if (typeof tokens !== "number" || !Number.isFinite(tokens) || tokens < 0) return undefined;
 		return { epoch, tokens };
+	} catch {
+		return undefined;
+	}
+}
+
+function parseStalledBusyEvidence(raw: string): StalledBusyEvidence | undefined {
+	try {
+		const value: unknown = JSON.parse(raw);
+		if (!value || typeof value !== "object") return undefined;
+		const { sessionId, epoch, progress, protectedUntil, since, refusals } = value as Record<string, unknown>;
+		if (typeof sessionId !== "string" || !sessionId) return undefined;
+		if (typeof epoch !== "number" || !Number.isSafeInteger(epoch) || epoch < 0) return undefined;
+		if (typeof progress !== "string" || !progress.trim()) return undefined;
+		if (
+			protectedUntil !== undefined &&
+			(typeof protectedUntil !== "number" || !Number.isFinite(protectedUntil) || protectedUntil < 0)
+		)
+			return undefined;
+		if (typeof since !== "number" || !Number.isFinite(since) || since < 0) return undefined;
+		if (typeof refusals !== "number" || !Number.isSafeInteger(refusals) || refusals < 1) return undefined;
+		return {
+			sessionId,
+			epoch,
+			progress,
+			protectedUntil: protectedUntil as number | undefined,
+			since,
+			refusals,
+		};
 	} catch {
 		return undefined;
 	}
