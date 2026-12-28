@@ -1211,6 +1211,90 @@ test("a permission-denied thread lookup falls back to the parent channel", async
 	expect(requests).toEqual([{ verb: "delivery.confirm", params: { deliveryId: "delivery-1" } }]);
 });
 
+test("a permission-denied legacy or private thread lookup never falls back to the parent channel", async () => {
+	const origins: Array<ChatMessagePayload["origin"]> = [
+		{ platform: "discord", kind: "thread", conversationId: "thread-1", parentId: "channel-1" },
+		{
+			platform: "discord",
+			kind: "thread",
+			conversationId: "thread-1",
+			parentId: "channel-1",
+			threadVisibility: "private",
+		},
+	];
+	for (const origin of origins) {
+		const requests: Array<{ verb: string; params: unknown }> = [];
+		const fetched: string[] = [];
+		const sent: unknown[] = [];
+		const discord: DiscordClientLike = {
+			channels: {
+				fetch: async (id: string) => {
+					fetched.push(id);
+					if (id === "thread-1") throw Object.assign(new Error("Missing Access"), { code: 50001 });
+					return { send: async (payload: unknown) => void sent.push(payload) };
+				},
+			},
+		};
+		const original = console.error;
+		console.error = () => {};
+		try {
+			await settleDiscordDelivery(mockGateway(requests), discord, { ...delivery("private reply"), origin });
+		} finally {
+			console.error = original;
+		}
+		expect(fetched).toEqual(["thread-1"]);
+		expect(sent).toEqual([]);
+		expect(requests).toEqual([
+			{ verb: "delivery.fail", params: { deliveryId: "delivery-1", reason: "Missing Access", ambiguous: false } },
+		]);
+	}
+});
+
+test("a permission-denied legacy or private thread send never falls back to the parent channel", async () => {
+	const origins: Array<ChatMessagePayload["origin"]> = [
+		{ platform: "discord", kind: "thread", conversationId: "thread-1", parentId: "channel-1" },
+		{
+			platform: "discord",
+			kind: "thread",
+			conversationId: "thread-1",
+			parentId: "channel-1",
+			threadVisibility: "private",
+		},
+	];
+	for (const origin of origins) {
+		const requests: Array<{ verb: string; params: unknown }> = [];
+		const fetched: string[] = [];
+		const sent: Array<[string, unknown]> = [];
+		const thread = {
+			send: async () => Promise.reject(Object.assign(new Error("Missing Permissions"), { code: 50013 })),
+		};
+		const discord: DiscordClientLike = {
+			channels: {
+				fetch: async (id: string) => {
+					fetched.push(id);
+					return id === "thread-1" ? thread : { send: async (payload: unknown) => void sent.push([id, payload]) };
+				},
+			},
+		};
+		const original = console.error;
+		console.error = () => {};
+		try {
+			await settleDiscordDelivery(mockGateway(requests), discord, {
+				...delivery("private reply"),
+				origin,
+				replyToMessageId: "message-in-thread",
+			});
+		} finally {
+			console.error = original;
+		}
+		expect(fetched).toEqual(["thread-1"]);
+		expect(sent).toEqual([]);
+		expect(requests).toEqual([
+			{ verb: "delivery.fail", params: { deliveryId: "delivery-1", reason: "Missing Permissions", ambiguous: false } },
+		]);
+	}
+});
+
 test("an ambiguous thread send failure does not fall back to the parent channel", async () => {
 	const requests: Array<{ verb: string; params: unknown }> = [];
 	const sent: Array<[string, unknown]> = [];

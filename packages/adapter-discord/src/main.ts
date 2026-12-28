@@ -1231,7 +1231,7 @@ export async function settleDiscordDelivery(
 		};
 		const parentId =
 			message.origin.kind === "thread" &&
-			message.origin.threadVisibility !== "private" &&
+			message.origin.threadVisibility === "public" &&
 			typeof message.origin.parentId === "string" &&
 			message.origin.parentId.length > 0
 				? message.origin.parentId
@@ -1399,8 +1399,9 @@ async function fetchTextChannel(discord: DiscordClientLike, id: string): Promise
  * happen. The failure stays visible through the ledger (pending, then expired
  * with the owner's lost-delivery notice and `ops redeliver`), readiness and the
  * logs. Synthetic handoff/work ids are not Discord threads at all, so their
- * parent channel is their real destination; explicitly private ones never
- * fall back into a broader channel.
+ * parent channel is their real destination; only origins explicitly proven
+ * public fall back into a broader channel — private and legacy unclassified
+ * ones never do.
  */
 async function resolveDeliveryChannel(
 	discord: DiscordClientLike,
@@ -1414,7 +1415,7 @@ async function resolveDeliveryChannel(
 		if (origin.kind !== "thread" || !origin.parentId) throw error;
 		if (
 			!isSyntheticDiscordThreadId(origin.conversationId) &&
-			origin.threadVisibility !== "private" &&
+			origin.threadVisibility === "public" &&
 			isDiscordPermissionDeniedError(error)
 		) {
 			const parent = await fetchTextChannel(discord, origin.parentId);
