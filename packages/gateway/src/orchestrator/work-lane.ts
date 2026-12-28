@@ -7108,7 +7108,13 @@ export class WorkLaneManager {
 					// rejection: only the port's durable non-admission proof may end it.
 					const rejected = await this.#port.runExclusive(runtime.sessionKey, async () => {
 						const latest = this.#db.work.workAttemptGet(runtime.opRef);
-						if (!this.#writeCurrent(observer) || !latest || latest.terminal || hasAcceptanceEvidence(latest))
+						if (
+							!this.#writeCurrent(observer) ||
+							!latest ||
+							latest.terminal ||
+							hasAcceptanceEvidence(latest) ||
+							latest.turnEndObservedAt !== undefined
+						)
 							return false;
 						try {
 							if (
@@ -7230,6 +7236,13 @@ export class WorkLaneManager {
 					}
 				}
 				if (this.#writeCurrent(observer)) {
+					if (observer.turnEndUnverified) {
+						// A terminal-null persisted end proof must pass the shared execution-end
+						// revalidation (running evidence and continuous host-gone grace) before
+						// any local host-loss terminal is written or the hold can clear.
+						this.#schedule(observer, 0);
+						continue;
+					}
 					// The router itself answered session_unavailable for the operation
 					// and inspect agrees: the host died with the attempt open.
 					const hostLost = isSessionUnavailable(statusError) && (live.disowned || live.live === false);

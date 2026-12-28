@@ -10154,6 +10154,133 @@ test("#1068 recovered persisted proof with live:false and turnRunning:true stays
 	expect(f.job().attempts[0]?.endState).toBe("failed");
 });
 
+test("#1068 terminal-null persisted proof with live:false and turnRunning:true stays open", async () => {
+	let now = Date.now();
+	const f = await fixture({ now: () => now, hostLostGraceMs: 1000 });
+	const result = await started(f, "a", origin);
+	await f.manager.stop();
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	const startedAt = Date.parse(runtime.startedAt);
+	f.db.transaction((tx) =>
+		f.db.work.workAttemptUpdate(tx, result.opRef, runtime.version, {
+			turnEndObservedAt: new Date(startedAt + 2).toISOString(),
+		}),
+	);
+	f.port.status = async () => {
+		throw sessionUnavailable();
+	};
+	f.port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable" });
+	let probes = 0;
+	f.port.turnRunning = async () => {
+		probes++;
+		return true;
+	};
+	f.port.liveness = async () => ({ live: false, disowned: false });
+	await f.restart();
+	await until(() => probes > 0 || f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
+	for (let i = 0; i < 10; i++) {
+		now += 5_000;
+		await Bun.sleep(10);
+	}
+	const held = f.db.work.workAttemptGet(result.opRef);
+	expect(held?.settledAt).toBeNull();
+	expect(held?.terminal).toBeNull();
+	expect(held?.turnEndObservedAt).toBeDefined();
+	expect(f.job().state).toBe("awaiting_operator");
+	expect(await f.manager.status({ name: "a" })).toMatchObject({ recoveryHold: "execution_end_unproven" });
+	expect(f.notices).toEqual([]);
+	expect(f.job().attempts[0]?.endedAt).toBeUndefined();
+});
+
+test("#1068 terminal-null persisted proof with live:false does not settle before host-gone grace", async () => {
+	let now = Date.now();
+	const f = await fixture({ now: () => now, hostLostGraceMs: 1000 });
+	const result = await started(f, "a", origin);
+	await f.manager.stop();
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	const startedAt = Date.parse(runtime.startedAt);
+	f.db.transaction((tx) =>
+		f.db.work.workAttemptUpdate(tx, result.opRef, runtime.version, {
+			turnEndObservedAt: new Date(startedAt + 2).toISOString(),
+		}),
+	);
+	f.port.status = async () => {
+		throw sessionUnavailable();
+	};
+	f.port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable" });
+	f.port.turnRunning = async () => false;
+	let inspections = 0;
+	f.port.liveness = async () => {
+		inspections++;
+		return { live: false, disowned: false };
+	};
+	await f.restart();
+	await until(() => f.job().state === "awaiting_operator" || f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
+	const prior = inspections;
+	now += 999;
+	await until(() => inspections > prior);
+	const held = f.db.work.workAttemptGet(result.opRef);
+	expect(held?.settledAt).toBeNull();
+	expect(held?.terminal).toBeNull();
+	expect(held?.turnEndObservedAt).toBeDefined();
+	expect(f.notices).toEqual([]);
+});
+
+test("#1068 terminal-null persisted proof with live:false settles after continuous host-gone grace", async () => {
+	let now = Date.now();
+	const f = await fixture({ now: () => now, hostLostGraceMs: 1000 });
+	const result = await started(f, "a", origin);
+	await f.manager.stop();
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	const startedAt = Date.parse(runtime.startedAt);
+	f.db.transaction((tx) =>
+		f.db.work.workAttemptUpdate(tx, result.opRef, runtime.version, {
+			turnEndObservedAt: new Date(startedAt + 2).toISOString(),
+		}),
+	);
+	f.port.status = async () => {
+		throw sessionUnavailable();
+	};
+	f.port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable" });
+	let running = false;
+	let probes = 0;
+	f.port.turnRunning = async () => {
+		probes++;
+		return running;
+	};
+	f.port.liveness = async () => ({ live: false, disowned: false });
+	await f.restart();
+	await until(() => f.job().state === "awaiting_operator" || f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
+	// Running evidence breaks the continuous host-gone grace window, so the
+	// elapsed time must restart before settlement.
+	now += 500;
+	let prior = probes;
+	running = true;
+	await until(() => probes > prior);
+	await Bun.sleep(10);
+	running = false;
+	prior = probes;
+	await until(() => probes > prior);
+	await Bun.sleep(10);
+	now += 999;
+	prior = probes;
+	await until(() => probes > prior);
+	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
+	now += 1;
+	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+		now += 1_000;
+		await Bun.sleep(10);
+	}
+	const settled = f.db.work.workAttemptGet(result.opRef);
+	expect(settled?.settledAt).not.toBeNull();
+	expect(settled?.turnEndObservedAt).toBeDefined();
+	expect(settled?.terminal?.reasonCode).toBe("host_lost");
+	expect(f.job().attempts[0]?.endState).toBe("attempt_ended");
+	expect(f.job().attempts[0]?.errorCode).toBe("host_lost");
+	expect(f.notices).toHaveLength(1);
+	expect(f.notices[0]!.text).toContain("host_lost");
+});
+
 for (const [label, shape] of [
 	["live", { live: true, disowned: false }],
 	["unknown", { live: undefined, disowned: false }],
