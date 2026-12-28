@@ -73,7 +73,7 @@ export function redactHistoricalAttachments(body: string): string {
 	const output: string[] = [];
 	for (let index = 0; index < lines.length; index++) {
 		const line = lines[index] as string;
-		const start = ATTACHMENT_START.exec(line);
+		const start = line.match(ATTACHMENT_START);
 		if (!start || start.index === undefined) {
 			output.push(line);
 			continue;
