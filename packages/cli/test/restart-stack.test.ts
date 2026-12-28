@@ -6600,6 +6600,83 @@ test("launcher, worker, and recovery preserve a base failed-start broker receipt
 });
 
 test.each([
+	{
+		name: "failed-start",
+		state: "failed",
+		result: "failed",
+		exitStatus: 5,
+		detail: "launchctl bootstrap gui/501 dev.gajaeway.broker exited with status 5",
+	},
+	{
+		name: "unverified-start",
+		state: "stale",
+		result: "stale",
+		exitStatus: 0,
+		detail: "no lease owner after restart",
+	},
+] as const)("launcher, worker, and recovery preserve a base failed-stop uncleared broker $name receipt until full-stack recovery", async (shape) => {
+	const { home, cleanup } = await tempHome();
+	const host = await fakeHost({ home });
+	const fixture: RestartReceipt = {
+		id: `base-not-stopped-${shape.name}`,
+		trigger: "update",
+		state: shape.state,
+		drainPrepared: true,
+		platform: "darwin",
+		requestedAt: "2026-12-17T00:00:00.000Z",
+		steps: [
+			{
+				label: "dev.gajaeway.broker",
+				result: shape.result,
+				command: ["launchctl", "bootstrap", "gui/501", join(home, "agents", "dev.gajaeway.broker.plist")],
+				exitStatus: shape.exitStatus,
+				detail: shape.detail,
+				agentSync: {
+					command: [
+						join(BIN_DIR, "gajaeway-gateway"),
+						"broker-agent",
+						"provision",
+						"--mode",
+						"update",
+						"--lease-wait-ms",
+						"35000",
+					],
+					exitStatus: 0,
+				},
+				brokerRecoveryState: "not_attempted",
+				brokerRecoveryReason: "broker was not successfully stopped",
+			},
+			{ label: "dev.gajaeway.gateway", result: "skipped" },
+		],
+	};
+	try {
+		await writeFile(restartReceiptPath(home), `${JSON.stringify(fixture, null, 2)}\n`, { mode: 0o600 });
+		await expect(launchRestartStack({ home, platform: "darwin", worker: ["/bin/true"] })).rejects.toThrow(
+			"full-stack broker recovery is required before another restart",
+		);
+		await expect(runRestartStack({ ...host.options, id: "must-not-replace-not-stopped-broker" })).rejects.toThrow(
+			"full-stack broker recovery is required before another restart",
+		);
+		expect(await readRestartReceipt(home)).toEqual(fixture);
+		const gatewayLease = await acquireLease(home, "gateway");
+		try {
+			await expect(recoverRestartStack({ home, confirmServiceManagerSettled: true })).rejects.toThrow(
+				"full-stack broker recovery requires stopping the unverified gateway",
+			);
+			expect(await readRestartReceipt(home)).toEqual(fixture);
+		} finally {
+			await gatewayLease.release();
+		}
+		const recovered = await recoverRestartStack({ home, confirmServiceManagerSettled: true });
+		expect(recovered.state).toBe("failed");
+		expect(recovered.steps.find((step) => step.label === "dev.gajaeway.broker")?.brokerRecoveryState).toBeUndefined();
+	} finally {
+		await host.close();
+		await cleanup();
+	}
+});
+
+test.each([
 	{ state: "failed", result: "failed" },
 	{ state: "stale", result: "stale" },
 ] as const)("launcher and worker preserve a base started-unverified broker $state receipt until full-stack recovery", async ({

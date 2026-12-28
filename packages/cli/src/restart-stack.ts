@@ -1135,12 +1135,31 @@ export interface RecoverRestartStackOptions {
 }
 
 function legacyStoppedBrokerFailure(receipt: RestartReceipt, brokerStep: RestartStep | undefined): boolean {
-	if (receipt.state !== "failed" || brokerStep === undefined || brokerStep.result !== "failed") return false;
+	if (brokerStep === undefined) return false;
+	if (receipt.state !== "failed" && receipt.state !== "stale") return false;
+	if (brokerStep.result !== "failed" && brokerStep.result !== "stale") return false;
 	if (brokerStep.brokerRecoveryState !== "not_attempted") return false;
 	// Base producers recorded a successful broker stop followed by a failed start
 	// (or another non-drain-rejection failure) under this reason; the broker is
 	// still stopped and must be recovered before dispatch resumes.
-	if (brokerStep.brokerRecoveryReason === "failure was not a drain-rejection error") return true;
+	if (
+		receipt.state === "failed" &&
+		brokerStep.result === "failed" &&
+		brokerStep.brokerRecoveryReason === "failure was not a drain-rejection error"
+	)
+		return true;
+	// Base producers also recorded an unproven Darwin bootout under not_attempted
+	// after successful provisioning or an attempted start/verification; retain the
+	// fence only when persisted evidence shows that replacement work began.
+	if (brokerStep.brokerRecoveryReason === "broker was not successfully stopped") {
+		if (brokerStep.result === "stale") return true;
+		if (brokerStep.agentSync?.exitStatus === 0) return true;
+		if (
+			brokerStep.command !== undefined &&
+			(brokerStep.agentSync !== undefined || typeof brokerStep.exitStatus === "number")
+		)
+			return true;
+	}
 	const detail = `${brokerStep.detail ?? ""}\n${receipt.detail ?? ""}`;
 	return detail.includes("broker left stopped") || brokerStep.agentSync?.error === "broker_agent_unrecoverable";
 }

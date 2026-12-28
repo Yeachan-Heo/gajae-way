@@ -723,18 +723,38 @@ function receiptCommittedBrokerReplacement(
 
 /** Base receipts could record a stopped broker as a terminal failed step with recovery not attempted. */
 function legacyStoppedBrokerFailure(receipt: ReceiptRecord, brokerStep: ReceiptRecord | undefined): boolean {
-	if (receipt.state !== "failed" || brokerStep === undefined) return false;
-	if (brokerStep.result !== "failed" || brokerStep.brokerRecoveryState !== "not_attempted") return false;
+	if (brokerStep === undefined) return false;
+	if (receipt.state !== "failed" && receipt.state !== "stale") return false;
+	if (brokerStep.result !== "failed" && brokerStep.result !== "stale") return false;
+	if (brokerStep.brokerRecoveryState !== "not_attempted") return false;
 	// Base producers recorded a successful broker stop followed by a failed start
 	// (or another non-drain-rejection failure) under this reason; the broker is
 	// still stopped and must be recovered before dispatch resumes.
-	if (brokerStep.brokerRecoveryReason === "failure was not a drain-rejection error") return true;
-	const detail = `${typeof brokerStep.detail === "string" ? brokerStep.detail : ""}\n${typeof receipt.detail === "string" ? receipt.detail : ""}`;
+	if (
+		receipt.state === "failed" &&
+		brokerStep.result === "failed" &&
+		brokerStep.brokerRecoveryReason === "failure was not a drain-rejection error"
+	)
+		return true;
 	const agentSync = brokerStep.agentSync;
-	const agentSyncError =
-		typeof agentSync === "object" && agentSync !== null && !Array.isArray(agentSync)
-			? (agentSync as ReceiptRecord).error
-			: undefined;
+	const hasAgentSync = typeof agentSync === "object" && agentSync !== null && !Array.isArray(agentSync);
+	const agentSyncRecord = hasAgentSync ? (agentSync as ReceiptRecord) : undefined;
+	// Base producers also recorded an unproven Darwin bootout under not_attempted
+	// after successful provisioning or an attempted start/verification; retain the
+	// fence only when persisted evidence shows that replacement work began.
+	if (brokerStep.brokerRecoveryReason === "broker was not successfully stopped") {
+		const command = brokerStep.command;
+		const hasCommand =
+			(typeof command === "string" && command.length > 0) || (Array.isArray(command) && command.length > 0);
+		if (
+			brokerStep.result === "stale" ||
+			agentSyncRecord?.exitStatus === 0 ||
+			(hasCommand && (hasAgentSync || typeof brokerStep.exitStatus === "number"))
+		)
+			return true;
+	}
+	const detail = `${typeof brokerStep.detail === "string" ? brokerStep.detail : ""}\n${typeof receipt.detail === "string" ? receipt.detail : ""}`;
+	const agentSyncError = agentSyncRecord?.error;
 	return detail.includes("broker left stopped") || agentSyncError === "broker_agent_unrecoverable";
 }
 
