@@ -4534,7 +4534,14 @@ export class WorkLaneManager {
 					) {
 						const observedEnd = observer.turnEndObservedAt === undefined;
 						observer.turnEndObservedAt ??= this.#at();
-						if (observedEnd && frame.kind === "agent_failed") observer.turnEndLifecycleUnverified = true;
+						if (frame.kind === "agent_failed") {
+							if (observedEnd) observer.turnEndLifecycleUnverified = true;
+						} else {
+							// A matching agent_end independently proves execution ended; clear
+							// live failed-lifecycle and recovered persisted-proof revalidation.
+							observer.turnEndLifecycleUnverified = false;
+							observer.turnEndUnverified = false;
+						}
 						const current = this.#db.work.workAttemptGet(runtime.opRef);
 						if (current && current.settledAt === null && current.turnEndObservedAt === undefined)
 							this.#updateAttempt(current.opRef, current.version, {
@@ -5184,9 +5191,16 @@ export class WorkLaneManager {
 					const call = this.#runCalls.get(runtime.opRef);
 					if (call) call.text = result.text;
 				} else if (result.status === "unavailable") {
+					// `unavailable` ends retrieval immediately, so count this real attempt:
+					// transcript fallback requires a recorded read after a held fetch.
 					runtime =
 						this.#updateAttempt(runtime.opRef, runtime.version, {
-							output: { ...runtime.output, disposition: "unavailable", nextReadAt: null },
+							output: {
+								...runtime.output,
+								reads: holdOutputBudget ? Math.min(3, runtime.output.reads + 1) : runtime.output.reads,
+								disposition: "unavailable",
+								nextReadAt: null,
+							},
 						}) ?? runtime;
 				} else if (holdOutputBudget || reads < 3) return;
 				else {

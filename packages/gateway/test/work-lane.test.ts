@@ -10670,6 +10670,207 @@ for (const path of sharedDecisionPaths) {
 	});
 }
 
+test("#1068 a matching agent_end clears failed-lifecycle revalidation and settles with unavailable turnRunning", async () => {
+	let now = Date.now();
+	const f = await fixture({ now: () => now });
+	const result = await started(f, "a", origin);
+	await until(() => f.port.tailsOf(result.sessionId).some((tail) => tail.opRef === result.opRef));
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	const startedAt = Date.parse(runtime.startedAt);
+	const failedStatus = {
+		status: "failed" as const,
+		clientRef: result.opRef,
+		commandId: `command-${result.opRef}`,
+		turnId: `turn-${result.opRef}`,
+		startedAt,
+		terminalAt: startedAt + 1,
+		receiptState: "missing" as const,
+		error: { code: "cancelled" },
+		outcome: {
+			kind: "failed" as const,
+			code: "prompt_failed" as const,
+			phase: "post_start" as const,
+			category: "agent_runtime" as const,
+			provenance: "agent_failed" as const,
+		},
+	};
+	f.port.status = async (input) => ({ operationRef: input.opRef, summaryCompleted: true, status: failedStatus });
+	f.port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable" });
+	Object.assign(f.port, { turnRunning: async () => undefined });
+	f.port.liveness = async () => ({ live: true, disowned: false });
+	f.port.emitTurnEnd(result.sessionId, result.opRef, "agent_failed");
+	await until(
+		() =>
+			f.job().state === "awaiting_operator" && f.db.work.workAttemptGet(result.opRef)?.turnEndObservedAt !== undefined,
+	);
+	for (let i = 0; i < 8; i++) await Bun.sleep(10);
+	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
+	expect(await f.manager.status({ name: "a" })).toMatchObject({ recoveryHold: "execution_end_unproven" });
+	f.port.emitTurnEnd(result.sessionId, result.opRef, "agent_end");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
+	expect(f.job().attempts[0]?.endState).toBe("failed");
+	expect(await f.manager.status({ name: "a" })).not.toHaveProperty("recoveryHold");
+});
+
+test("#1068 a mismatching or previous-turn agent_end does not clear failed-lifecycle revalidation", async () => {
+	let now = Date.now();
+	const f = await fixture({ now: () => now });
+	const result = await started(f, "a", origin);
+	await until(() => f.port.tailsOf(result.sessionId).some((tail) => tail.opRef === result.opRef));
+	const tail = f.port.tailsOf(result.sessionId).find((candidate) => candidate.opRef === result.opRef)!;
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	const startedAt = Date.parse(runtime.startedAt);
+	const failedStatus = {
+		status: "failed" as const,
+		clientRef: result.opRef,
+		commandId: `command-${result.opRef}`,
+		turnId: `turn-${result.opRef}`,
+		startedAt,
+		terminalAt: startedAt + 1,
+		receiptState: "missing" as const,
+		error: { code: "cancelled" },
+		outcome: {
+			kind: "failed" as const,
+			code: "prompt_failed" as const,
+			phase: "post_start" as const,
+			category: "agent_runtime" as const,
+			provenance: "agent_failed" as const,
+		},
+	};
+	f.port.status = async (input) => ({ operationRef: input.opRef, summaryCompleted: true, status: failedStatus });
+	f.port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable" });
+	Object.assign(f.port, { turnRunning: async () => undefined });
+	f.port.liveness = async () => ({ live: true, disowned: false });
+	f.port.emitTurnEnd(result.sessionId, result.opRef, "agent_failed");
+	await until(
+		() =>
+			f.job().state === "awaiting_operator" && f.db.work.workAttemptGet(result.opRef)?.turnEndObservedAt !== undefined,
+	);
+	for (const frame of [
+		{ commandId: "command-other-turn", turnId: "turn-other-turn" },
+		{ commandId: `command-previous-${result.opRef}`, turnId: `turn-previous-${result.opRef}` },
+		{},
+	] as const) {
+		tail.emit({
+			kind: "agent_end",
+			rawKind: "agent_end",
+			...frame,
+			payload: { outcome: { reason: "end_turn" } },
+			steerEcho: false,
+			idle: true,
+		});
+	}
+	for (let i = 0; i < 10; i++) {
+		now += 1_000;
+		await Bun.sleep(10);
+	}
+	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
+	expect(await f.manager.status({ name: "a" })).toMatchObject({ recoveryHold: "execution_end_unproven" });
+});
+
+test("#1068 a matching agent_end after restart clears persisted failed-lifecycle revalidation", async () => {
+	let now = Date.now();
+	const f = await fixture({ now: () => now });
+	const result = await started(f, "a", origin);
+	await until(() => f.port.tailsOf(result.sessionId).some((tail) => tail.opRef === result.opRef));
+	const originalTail = f.port.tailsOf(result.sessionId).find((candidate) => candidate.opRef === result.opRef)!;
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	const startedAt = Date.parse(runtime.startedAt);
+	const failedStatus = {
+		status: "failed" as const,
+		clientRef: result.opRef,
+		commandId: `command-${result.opRef}`,
+		turnId: `turn-${result.opRef}`,
+		startedAt,
+		terminalAt: startedAt + 1,
+		receiptState: "missing" as const,
+		error: { code: "cancelled" },
+		outcome: {
+			kind: "failed" as const,
+			code: "prompt_failed" as const,
+			phase: "post_start" as const,
+			category: "agent_runtime" as const,
+			provenance: "agent_failed" as const,
+		},
+	};
+	f.port.status = async (input) => ({ operationRef: input.opRef, summaryCompleted: true, status: failedStatus });
+	f.port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable" });
+	Object.assign(f.port, { turnRunning: async () => undefined });
+	f.port.liveness = async () => ({ live: true, disowned: false });
+	f.port.emitTurnEnd(result.sessionId, result.opRef, "agent_failed");
+	await until(
+		() =>
+			f.job().state === "awaiting_operator" && f.db.work.workAttemptGet(result.opRef)?.turnEndObservedAt !== undefined,
+	);
+	await f.restart();
+	await until(() => {
+		const current = f.port.tailsOf(result.sessionId).find((tail) => tail.opRef === result.opRef);
+		return current !== undefined && current !== originalTail;
+	});
+	await until(() => f.job().state === "awaiting_operator");
+	for (let i = 0; i < 8; i++) await Bun.sleep(10);
+	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
+	expect(await f.manager.status({ name: "a" })).toMatchObject({ recoveryHold: "execution_end_unproven" });
+	f.port.emitTurnEnd(result.sessionId, result.opRef, "agent_end");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
+	expect(f.job().attempts[0]?.endState).toBe("failed");
+});
+
+test("#1037 held output budget still enables transcript fallback after an unavailable fetch", async () => {
+	let now = Date.now();
+	const f = await fixture({ now: () => now });
+	const result = await started(f, "a", origin);
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	const startedAt = Date.parse(runtime.startedAt);
+	const status = {
+		status: "terminal_ok" as const,
+		receiptState: "missing" as const,
+		clientRef: result.opRef,
+		commandId: `command-${result.opRef}`,
+		turnId: `turn-${result.opRef}`,
+		startedAt,
+		terminalAt: startedAt + 1,
+		outcome: { reason: "end_turn" },
+	};
+	f.port.appendAssistant(result.sessionId, "transcript recovered after held loss", now, "stop");
+	f.port.status = async (input) => ({ operationRef: input.opRef, summaryCompleted: true, status });
+	let fetchReads = 0;
+	f.port.fetchWorkerOutput = async () => {
+		fetchReads++;
+		return { status: "unavailable", code: "output_unavailable" };
+	};
+	let running: boolean | undefined;
+	Object.assign(f.port, { turnRunning: async () => running });
+	f.port.liveness = async () => ({ live: true, disowned: false });
+	await f.manager.stop();
+	const current = f.db.work.workAttemptGet(result.opRef)!;
+	f.db.transaction((tx) =>
+		f.db.work.workAttemptUpdate(tx, result.opRef, current.version, {
+			terminal: {
+				kind: "broker",
+				observedAt: new Date(startedAt + 1).toISOString(),
+				reasonCode: "terminal_missing_receipt",
+				status,
+			},
+			turnEndObservedAt: new Date(startedAt + 2).toISOString(),
+		}),
+	);
+	await f.restart();
+	await until(() => fetchReads >= 1 && f.db.work.workAttemptGet(result.opRef)?.output.disposition === "unavailable");
+	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
+	running = false;
+	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+		now += 10_000;
+		await Bun.sleep(10);
+	}
+	const settled = f.db.work.workAttemptGet(result.opRef);
+	expect(settled?.settledAt).not.toBeNull();
+	expect(settled?.output.excerpt).toBe("transcript recovered after held loss");
+	expect(f.notices.map((notice) => notice.text)).toEqual([
+		"[lane a] attempt_ended: terminal_missing_receipt: transcript recovered after held loss",
+	]);
+});
+
 for (const receiptState of ["missing", "unknown", "absent", undefined] as const) {
 	for (const reason of ["end_turn", undefined] as const) {
 		test(`#696 failed ${receiptState} receipt reconciles a proven late ${reason} body across recovery`, async () => {
