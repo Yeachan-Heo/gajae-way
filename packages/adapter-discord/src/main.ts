@@ -682,6 +682,25 @@ export function deliveryFailureIsAmbiguous(error: unknown): boolean {
 }
 
 /**
+ * Discord's definitive permission refusals: missing access (50001) or missing
+ * permissions (50013), including an explicit 403. These happen before Discord
+ * accepts the message, so retrying in a channel the bot can post to cannot
+ * duplicate anything; unknown/transient failures are deliberately excluded.
+ */
+function isDiscordPermissionDeniedError(error: unknown): boolean {
+	if (typeof error !== "object" || error === null) return false;
+	const candidate = error as { readonly code?: unknown; readonly status?: unknown; readonly httpStatus?: unknown };
+	return (
+		candidate.code === 50_013 ||
+		candidate.code === "50013" ||
+		candidate.code === 50_001 ||
+		candidate.code === "50001" ||
+		candidate.status === 403 ||
+		candidate.httpStatus === 403
+	);
+}
+
+/**
  * Keeps Discord's "is typing…" hint alive from the moment an engaged turn is accepted until its
  * reply is delivered. One run per conversation; a failed pulse stops that run rather than retrying,
  * because the typing hint is cosmetic and must never compete with delivery.
@@ -1110,7 +1129,10 @@ export async function settleDiscordDelivery(
 	let resolved = false;
 	let firstMessageId: string | undefined;
 	try {
-		const { channel, notice } = await resolveDeliveryChannel(discord, message.origin, deliveryId);
+		const resolvedChannel = await resolveDeliveryChannel(discord, message.origin, deliveryId);
+		let channel = resolvedChannel.channel;
+		const notice = resolvedChannel.notice;
+		let onParent = resolvedChannel.onParent === true;
 		resolved = true;
 		const parsed = parseDiscordMedia(message.text);
 		const mediaResult = await loadDiscordMedia(parsed.paths, mediaDirectories);
@@ -1135,25 +1157,33 @@ export async function settleDiscordDelivery(
 		const warningStandalone =
 			warningPrefix !== undefined && !inlineWarning && !(files.length > 0 && chunks.length === 0);
 		// Reply-threading applies to the first content part only. A reply reference points into the thread, so
-		// it is dropped on parent fallback (notice).
-		const reference = message.replyToMessageId && !notice ? message.replyToMessageId : undefined;
-		try {
+		// it is dropped on parent fallback (notice or permission-denied fallback).
+		let dispatched = false;
+		const postParts = async (
+			target: DiscordTextChannelLike,
+			targetNotice: string | undefined,
+			postToParent: boolean,
+		): Promise<void> => {
+			const reference =
+				message.replyToMessageId && !targetNotice && !postToParent ? message.replyToMessageId : undefined;
 			if (warningStandalone) {
-				const warningMessage = await channel.send({
+				const warningMessage = await target.send({
 					content: DISCORD_DUPLICATE_WARNING,
 					nonce: discordDeliveryNonce(deliveryId, "warning"),
 					enforceNonce: true,
 				});
 				firstMessageId = discordMessageId(warningMessage);
+				dispatched = true;
 			}
 			if (files.length > 0 && chunks.length === 0) {
 				firstMessageId = await sendFirstDiscordPart(
-					channel,
+					target,
 					{ files, content: warningPrefix ? DISCORD_DUPLICATE_WARNING : "" },
 					reference,
 					discordDeliveryNonce(deliveryId, 0),
 				);
 				sentParts++;
+				dispatched = true;
 			} else {
 				for (let index = 0; index < chunks.length; index++) {
 					const baseChunk = chunks[index] as string;
@@ -1161,14 +1191,36 @@ export async function settleDiscordDelivery(
 					const nonce = discordDeliveryNonce(deliveryId, index);
 					if (index === 0)
 						firstMessageId = await sendFirstDiscordPart(
-							channel,
+							target,
 							files.length > 0 ? { content: chunk, files } : { content: chunk },
 							reference,
 							nonce,
 						);
-					else await channel.send({ content: chunk, nonce, enforceNonce: true });
+					else await target.send({ content: chunk, nonce, enforceNonce: true });
 					sentParts++;
+					dispatched = true;
 				}
+			}
+		};
+		const parentId =
+			message.origin.kind === "thread" &&
+			message.origin.threadVisibility !== "private" &&
+			typeof message.origin.parentId === "string" &&
+			message.origin.parentId.length > 0
+				? message.origin.parentId
+				: undefined;
+		try {
+			try {
+				await postParts(channel, notice, onParent);
+			} catch (error) {
+				if (dispatched || onParent || parentId === undefined || !isDiscordPermissionDeniedError(error)) throw error;
+				const parent = await fetchTextChannel(discord, parentId);
+				console.error(
+					`Discord delivery ${deliveryId}: thread ${message.origin.conversationId} send refused for missing permission; delivered to parent channel ${parentId} instead.`,
+				);
+				channel = parent;
+				onParent = true;
+				await postParts(channel, undefined, true);
 			}
 		} finally {
 			if (!message.final) typing?.refresh(message.origin.conversationId);
@@ -1327,12 +1379,24 @@ async function resolveDeliveryChannel(
 	discord: DiscordClientLike,
 	origin: ChatMessagePayload["origin"],
 	deliveryId: string,
-): Promise<{ readonly channel: DiscordTextChannelLike; readonly notice?: string }> {
+): Promise<{ readonly channel: DiscordTextChannelLike; readonly notice?: string; readonly onParent?: boolean }> {
 	let channel: DiscordTextChannelLike;
 	try {
 		channel = await fetchTextChannel(discord, origin.conversationId);
 	} catch (error) {
-		if (origin.kind !== "thread" || !origin.parentId || !isChannelNotFoundError(error)) throw error;
+		if (origin.kind !== "thread" || !origin.parentId) throw error;
+		if (
+			!isSyntheticDiscordThreadId(origin.conversationId) &&
+			origin.threadVisibility !== "private" &&
+			isDiscordPermissionDeniedError(error)
+		) {
+			const parent = await fetchTextChannel(discord, origin.parentId);
+			console.error(
+				`Discord delivery ${deliveryId}: thread ${origin.conversationId} inaccessible for missing permission; delivered to parent channel ${origin.parentId} instead.`,
+			);
+			return { channel: parent, onParent: true };
+		}
+		if (!isChannelNotFoundError(error)) throw error;
 		if (!isSyntheticDiscordThreadId(origin.conversationId)) {
 			if (origin.threadVisibility !== "public") throw error;
 			throw new DeliveryDestinationError("thread_missing", error);
@@ -1345,6 +1409,7 @@ async function resolveDeliveryChannel(
 		return {
 			channel: parent,
 			notice: `[synthetic thread ${origin.conversationId} does not exist; posting here instead]`,
+			onParent: true,
 		};
 	}
 	if (origin.kind !== "thread" || !origin.parentId || !isArchivedThread(channel)) return { channel };
