@@ -84,6 +84,7 @@ import {
 	MONITOR_DIGEST_MAX_NOTES,
 	MONITOR_PRIOR_RUN_BUSY_FAILURE_ROLL_THRESHOLD,
 	MONITOR_PROTOCOL_FAILURE_ROLL_THRESHOLD,
+	MONITOR_STALLED_BUSY_REPLACEMENT_EVIDENCE_MS,
 	type MonitorDigestNote,
 	type NativeCompactionStatus,
 	type SessionRollReason,
@@ -158,6 +159,9 @@ export const MONITOR_AUTHORING_REPORT_RULE =
 /** Scheduled monitors only: a turn that waits for outside work blocks its own next slots. */
 export const MONITOR_AUTHORING_NO_WAIT_RULE =
 	"This monitor runs on a schedule, and its next run cannot start until this turn ends. Do not wait or poll for CI, reviews, releases or work lanes to finish: check each once, report what is still pending, and let the next run pick it up.";
+/** Manual runs keep the same no-wait rule without claiming a scheduled slot is blocked. */
+export const MONITOR_AUTHORING_MANUAL_NO_WAIT_RULE =
+	"This is a manual run, not a scheduled slot. Do not wait or poll for CI, reviews, releases or work lanes to finish: check each once, report what is still pending, and let a later run pick it up.";
 
 /**
  * The authoring turn prompt. Execution comes first and the JSON report last:
@@ -174,6 +178,7 @@ export function buildMonitorAuthoringPrompt(input: {
 	readonly events: readonly { readonly eventId: string; readonly eventType: string; readonly payload: unknown }[];
 	readonly changeOnlyPolicy?: boolean;
 	readonly scheduled?: boolean;
+	readonly manual?: boolean;
 }): string {
 	const lines = [MONITOR_AUTHORING_HEADER];
 	if (input.guidance) lines.push(`Task: ${input.guidance}`);
@@ -181,6 +186,7 @@ export function buildMonitorAuthoringPrompt(input: {
 	if (input.procedure) lines.push(input.procedure);
 	if (input.digest) lines.push(input.digest);
 	if (input.scheduled) lines.push(MONITOR_AUTHORING_NO_WAIT_RULE);
+	else if (input.manual) lines.push(MONITOR_AUTHORING_MANUAL_NO_WAIT_RULE);
 	lines.push(MONITOR_AUTHORING_REPORT_RULE);
 	if (input.changeOnlyPolicy) {
 		const msg1 = "Include optional `factKey` and `revision` fields for stable facts. ";
@@ -203,6 +209,10 @@ type DispatchFailureCode =
 	// The runtime still had a turn running on the authoring session after the
 	// bounded busy wait. Nothing was sent; the event is replayed as-is.
 	| "session_busy"
+	// The host answered busy and its activity/transcript progress evidence stayed
+	// unchanged through the whole stall wait. Nothing was sent; unlike an ordinary
+	// busy refusal this is not backoff-exempt and does not feed the busy threshold.
+	| "session_busy_stalled"
 	// Context-class authoring failure: empty response, context-length rejection
 	// or a zero-token completion. Distinct from `authoring_response_invalid`
 	// because only this class is evidence that compaction did not happen.
@@ -249,12 +259,18 @@ type DispatchFailureCode =
 
 /**
  * Failures that say nothing about the dispatch path, so the #179 retry backoff
- * does not apply: `session_busy` and the classified prior-run-busy terminal
- * failure sent nothing (and the roll moves the next attempt to a fresh session),
- * while `gateway_shutdown` was this process's own stop (#225: the next boot
- * re-dispatches at once). `gateway_shutdown` also refunds its dispatch attempt
- * in `#interruptClaims`, so repeated supervisor restarts cannot exhaust the
- * retry budget for monitor work that never failed on its own (#998).
+ * does not apply: ordinary `session_busy` and the classified prior-run-busy
+ * terminal failure sent nothing (and the roll moves the next attempt to a fresh
+ * session), while `gateway_shutdown` was this process's own stop (#225: the next
+ * boot re-dispatches at once). `gateway_shutdown` also refunds its dispatch
+ * attempt in `#interruptClaims`, so repeated supervisor restarts cannot exhaust
+ * the retry budget for monitor work that never failed on its own (#998).
+ * `session_busy_stalled` is deliberately absent globally: each stalled attempt already
+ * spent its bounded no-progress wait, and without a protected scheduled slot
+ * (manual, shared-batch, operator-reset or past-window work) an immediate retry
+ * only burns the budget against the same wedged host. The single-slot protected
+ * window uses the shared helper below to bypass backoff and refund the attempt
+ * together.
  */
 const BACKOFF_EXEMPT_FAILURES: ReadonlySet<string> = new Set<DispatchFailureCode>([
 	"session_busy",
@@ -345,6 +361,25 @@ export interface MonitorDispatchFailure {
 }
 
 /**
+ * Consecutive stalled busy refusals evidenced by the SessionPort progress probe.
+ * The same session/epoch must refuse with an unchanged readable activity and
+ * transcript fingerprint for at least one hour and past the slot's protected
+ * retry window before a replacement is armed. Any change clears this record.
+ * Refusals without a protected window leave an existing record untouched.
+ */
+export interface StalledBusyEvidence {
+	readonly sessionId: string;
+	readonly epoch: number;
+	/** Port-generated positive evidence: unchanged activity stamp and transcript metadata. */
+	readonly progress: string;
+	/** End of the earliest protected scheduled-slot retry window, when one applies. */
+	readonly protectedUntil: number | undefined;
+	/** When this exact fingerprint was first observed. */
+	readonly since: number;
+	readonly refusals: number;
+}
+
+/**
  * Observable safety-net state for one monitor session origin (issue #68).
  *
  * `turns` is recorded but never a roll trigger — it exists so an operator can
@@ -391,10 +426,13 @@ export interface MonitorSessionSafetyState {
 	lastProtocolReason: ProtocolFailureReason | undefined;
 	/**
 	 * Consecutive `session_busy` dispatch failures in this epoch: the runtime
-	 * never went idle for a whole bounded busy wait. Reset by any other outcome.
-	 * A streak is a stalled session, and the only remedy is a new one (#263).
+	 * never went idle for a whole bounded busy wait. Reset by any other outcome
+	 * except a stalled wait, which preserves this streak. A streak is a stalled
+	 * session, and the only remedy is a new one (#263).
 	 */
 	busyFailures: number;
+	/** Own evidence for stalled busy waits, not counted in `busyFailures` or executor failures. */
+	stalledBusyEvidence: StalledBusyEvidence | undefined;
 	/**
 	 * Session id captured when a busy roll was armed: the host to end at the
 	 * roll boundary. Taken from the bind, not the sessions row, because a
@@ -697,6 +735,7 @@ export class MonitorPropagator {
 		state.orphanedExecutorFailures = 0;
 		state.protocolFailures = 0;
 		state.busyFailures = 0;
+		state.stalledBusyEvidence = undefined;
 		state.priorRunBusyFailures = 0;
 		state.turns = 0;
 		console.info(`monitor session recreated for ${key} (monitor ${monitorId}): reason=${reason}`);
@@ -1250,10 +1289,28 @@ export class MonitorPropagator {
 						}
 						continue;
 					}
+					const failureBackoff = this.#database.monitors.failureBackoffCode(row.event_id) ?? "";
+					let protectedStalledRetry = false;
+					if (
+						row.stage === "failed" &&
+						failureBackoff === "session_busy_stalled" &&
+						this.#now() - Date.parse(row.updated_at) < (MONITOR_EVENT_RETRY_BACKOFF_MS[row.dispatch_attempts] ?? 0)
+					) {
+						const rawPointer = this.#database.core.metaGet(authoringTurnKey(row.event_id));
+						const pointer = rawPointer === undefined ? undefined : parseAuthoringTurnPointer(rawPointer);
+						const batchSize = pointer
+							? pointer.eventIds.length
+							: row.batch_id
+								? this.#database.monitors.eventsByBatch(row.batch_id).length
+								: 1;
+						const protectedUntil = this.#stalledBusyProtectedUntil(row, batchSize);
+						protectedStalledRetry = protectedUntil !== undefined && this.#now() < protectedUntil;
+					}
 					if (
 						row.stage === "failed" &&
 						this.#now() - Date.parse(row.updated_at) < (MONITOR_EVENT_RETRY_BACKOFF_MS[row.dispatch_attempts] ?? 0) &&
-						!BACKOFF_EXEMPT_FAILURES.has(this.#database.monitors.failureBackoffCode(row.event_id) ?? "")
+						!BACKOFF_EXEMPT_FAILURES.has(failureBackoff) &&
+						!protectedStalledRetry
 					)
 						continue;
 					const eventIds = this.#savedBatch(row, resumedAuthoringEvents) ?? [row.event_id];
@@ -1268,6 +1325,26 @@ export class MonitorPropagator {
 		} finally {
 			this.#reconciling = false;
 		}
+	}
+
+	/**
+	 * One protected-window calculation shared by the stalled-busy attempt refund
+	 * and the backoff exemption. Only a single linked scheduled slot without a
+	 * manual-cron pointer, shared batch or operator reset has this window.
+	 */
+	#stalledBusyProtectedUntil(row: MonitorEventDbRow, batchSize: number): number | undefined {
+		if (batchSize !== 1) return undefined;
+		const slot = this.#database.monitors.scheduledRetrySlot(row);
+		if (!slot) return undefined;
+		const raw = this.#database.core.metaGet(authoringTurnKey(row.event_id));
+		const turn = raw === undefined ? undefined : parseAuthoringTurnPointer(raw);
+		if (turn && (turn.manualCron === true || turn.eventIds.length !== 1 || turn.eventIds[0] !== row.event_id))
+			return undefined;
+		const monitor = this.#registry.get(row.monitor_id);
+		if (!monitor || monitor.trigger.kind !== "cron") return undefined;
+		const period = cronPeriodMs(monitor, slot);
+		if (!period) return undefined;
+		return Date.parse(slot) + Math.min(period, MONITOR_EVENT_MAX_OPEN_AGE_MS);
 	}
 
 	// Do not split shared turns, expire manual events on a cron monitor, infer
@@ -1388,7 +1465,9 @@ export class MonitorPropagator {
 		try {
 			report = await this.#authoringStatus({ sessionId: turn.sessionId, repo: this.#repo, opRef: turn.opRef });
 		} catch {
-			// An unreadable status is not proof that the turn stopped running.
+			// An exact durable busy refusal proves the prompt was never admitted even
+			// when the status read itself fails. Every other unreadable status holds.
+			if (this.#promptBusyRefused(turn)) return { kind: "terminal", raw };
 			return { kind: "hold", reason: "unresolved" };
 		}
 		const state = report.status?.status;
@@ -1530,6 +1609,9 @@ export class MonitorPropagator {
 			try {
 				report = await this.#authoringStatus({ sessionId: turn.sessionId, repo: this.#repo, opRef: turn.opRef });
 			} catch {
+				if (this.#promptBusyRefused(turn)) {
+					this.#database.transaction((tx) => this.#forgetAuthoringTurn(tx, turn.eventIds, raw));
+				}
 				continue;
 			}
 			const state = report.status?.status;
@@ -2389,7 +2471,8 @@ export class MonitorPropagator {
 						procedure: procedure.prompt,
 						digest,
 						changeOnlyPolicy: monitor.changeOnlyPolicy,
-						scheduled: monitor.trigger.kind === "cron",
+						scheduled: monitor.trigger.kind === "cron" && slot !== undefined,
+						manual: monitor.trigger.kind === "cron" && slot === undefined,
 						events: await Promise.all(
 							claimed.map(async (row) => ({
 								eventId: row.event_id,
@@ -2413,12 +2496,7 @@ export class MonitorPropagator {
 							const prior = priorRaw === undefined ? undefined : parseAuthoringTurnPointer(priorRaw);
 							if (prior && prior.sessionId === sessionId && prior.opRef !== opRef) {
 								// Check if we have positive evidence the prior opRef was never admitted
-								const brokerOp = this.#database.bindings.brokerOperation(
-									authority,
-									"turn.prompt",
-									JSON.stringify([sessionId, prior.opRef]),
-								);
-								if (!isBrokerPromptBusyRefusal(brokerOp)) {
+								if (!this.#promptBusyRefused(prior)) {
 									// No positive never-admitted evidence: check actual status.
 									// A proven failure permits fresh authoring; every unresolved end holds
 									// the pointer instead of resending a prompt (#742, #827).
@@ -2428,7 +2506,6 @@ export class MonitorPropagator {
 											repo: this.#repo,
 											opRef: prior.opRef,
 										});
-										const state = report.status?.status;
 										if (isResolvedFailure(report.status)) {
 											// A proven failure or an ended attempt permits fresh authoring
 										} else {
@@ -2438,6 +2515,8 @@ export class MonitorPropagator {
 											const failure = this.#database.monitors.failure(row.event_id);
 											if (isDurableNoSendFailureForOperation(failure, prior.sessionId, prior.opRef)) {
 												// Durable failure: permit fresh authoring
+											} else if (this.#promptBusyRefused(prior)) {
+												// Exact durable busy refusal arrived concurrently: never admitted.
 											} else {
 												// Unknown status, throwing, or other states: hold the pointer (#742)
 												shouldThrowOutputPending = true;
@@ -2445,6 +2524,7 @@ export class MonitorPropagator {
 											}
 										}
 									} catch {
+										if (this.#promptBusyRefused(prior)) continue;
 										// Unable to check status: hold the pointer instead
 										shouldThrowOutputPending = true;
 										break;
@@ -2467,16 +2547,7 @@ export class MonitorPropagator {
 								// Binding moved after this pointer was created. A durable busy refusal for
 								// the exact old op proves it was never admitted, so it needs no status read
 								// from the old session, which may be unreachable after a roll.
-								if (
-									authority !== null &&
-									isBrokerPromptBusyRefusal(
-										this.#database.bindings.brokerOperation(
-											authority,
-											"turn.prompt",
-											JSON.stringify([prior.sessionId, prior.opRef]),
-										),
-									)
-								) {
+								if (this.#promptBusyRefused(prior)) {
 									eventIdsToForget.push(row.event_id);
 									continue;
 								}
@@ -2504,7 +2575,10 @@ export class MonitorPropagator {
 											? !completedAuthoringTurn(report.status)
 											: state === "failed" && !resolvedFailure;
 									if (state === "accepted" || state === "in_flight") {
-										// Old turn still running: hold this dispatch, keep the pointer.
+										// Old turn still running: hold this dispatch, keep the pointer,
+										// even after an explicit failure roll (the old session may still
+										// finish this very event on a successor).
+										heldUnresolvedStatus = true;
 										throw new AuthoringResultUnavailableError("output_pending");
 									}
 									if (state === "terminal_ok") {
@@ -2531,6 +2605,10 @@ export class MonitorPropagator {
 										throw new AuthoringResultUnavailableError("output_pending");
 									}
 								} catch (error) {
+									if (this.#promptBusyRefused(prior)) {
+										eventIdsToForget.push(row.event_id);
+										continue;
+									}
 									// A terminal-but-unaccounted report is never overridden by a failure
 									// roll: a missing/unknown receipt, or a terminal turn that did not
 									// complete, says nothing about whether the turn was sent or produced
@@ -2617,6 +2695,12 @@ export class MonitorPropagator {
 						requestResult !== undefined
 							? await this.#responseFromTurn(requestResult, turn, claimed)
 							: await this.#harvestAuthoringTurn(requestInput, turn, claimed, pendingTurn);
+					if (boundSessionEpoch !== undefined) {
+						// Successful admission is a recovery boundary: the session is not
+						// stalled and any previous stalled-busy evidence is stale.
+						const safety = this.#safety.get(sessionOriginKey);
+						if (safety) safety.stalledBusyEvidence = undefined;
+					}
 					protocolResponseByteLength = Buffer.byteLength(response, "utf8");
 					dispatchPhase = "validate";
 					// The authoring turn is now part of the session transcript whatever its
@@ -3047,6 +3131,10 @@ export class MonitorPropagator {
 								}
 							: undefined;
 					const code: DispatchFailureCode = failureCode(error, failureClass, dispatchPhase);
+					const stalledProtectedUntil =
+						error instanceof SessionBusyStalledError && leased.length === 1 && leased[0]
+							? this.#stalledBusyProtectedUntil(leased[0], leased.length)
+							: undefined;
 					const cliDiagnostic = cliFailureDiagnostic(error);
 					const terminalRebind = terminalRebindCause(error);
 					const terminalSessionCurrent =
@@ -3172,14 +3260,12 @@ export class MonitorPropagator {
 							);
 							if (failed) {
 								// The session was busy with other work and nothing was sent, so the
-								// slot keeps its retry budget until the next one is due. After that
-								// the budget applies again, which bounds a session that never frees.
-								// Manual events, shared batches and operator resets keep the ordinary rules.
-								if (error instanceof SessionBusyStalledError && leased.length === 1) {
-									const slot = this.#database.monitors.scheduledRetrySlot(row);
-									const period = slot && cronPeriodMs(monitor, slot);
-									if (slot && period && now() < Date.parse(slot) + Math.min(period, MONITOR_EVENT_MAX_OPEN_AGE_MS))
-										this.#database.monitors.eventRefundAttempt(tx, row.event_id);
+								// single scheduled slot keeps its retry budget until the next one is
+								// due. After that the budget applies again (and replacement needs
+								// unchanged progress evidence through that protected window). Manual
+								// events, shared batches and operator resets keep the ordinary rules.
+								if (stalledProtectedUntil !== undefined && now() < stalledProtectedUntil) {
+									this.#database.monitors.eventRefundAttempt(tx, row.event_id);
 								}
 								// The settlement write and pointer retirement share this transaction:
 								// recovery never sees one without the other.
@@ -3237,6 +3323,7 @@ export class MonitorPropagator {
 						boundEpoch: boundSessionEpoch,
 						replayed: replayedBatch,
 						monitor,
+						stalledProtectedUntil,
 					});
 				} finally {
 					clearTimeout(periodAlarm);
@@ -3315,6 +3402,10 @@ export class MonitorPropagator {
 			try {
 				return await this.#authoringStatus({ sessionId: turn.sessionId, repo: this.#repo, opRef: turn.opRef });
 			} catch {
+				if (this.#promptBusyRefused(turn)) {
+					this.#database.transaction((tx) => this.#forgetAuthoringTurn(tx, turn.eventIds, pendingTurn));
+					throw new AuthoringResultUnavailableError("output_unavailable");
+				}
 				// An unreadable status says nothing about the operation: the pointer stays.
 				throw new AuthoringResultUnavailableError("transport_error");
 			}
@@ -3374,6 +3465,10 @@ export class MonitorPropagator {
 			try {
 				report = await this.#authoringStatus({ sessionId: prior.sessionId, repo: this.#repo, opRef: prior.opRef });
 			} catch {
+				if (this.#promptBusyRefused(prior)) {
+					forget();
+					return undefined;
+				}
 				throw new AuthoringResultUnavailableError("transport_error");
 			}
 			if (report.status.status !== "terminal_ok") throw new AuthoringResultUnavailableError("output_pending");
@@ -3418,6 +3513,10 @@ export class MonitorPropagator {
 			return undefined;
 		} catch (error) {
 			if (error instanceof AuthoringResultUnavailableError) throw error;
+			if (this.#promptBusyRefused(prior)) {
+				forget();
+				return undefined;
+			}
 			// Unreadable status is not evidence of a live turn. Hold on throwing status.
 		}
 		return undefined;
@@ -3477,7 +3576,11 @@ export class MonitorPropagator {
 	}
 	/** Read-only safety-net evidence for one session origin (ops/tests). */
 	sessionSafetyState(sessionOriginKey: string): MonitorSessionSafetyState {
-		return { ...this.#safetyState(sessionOriginKey) };
+		const state = this.#safetyState(sessionOriginKey);
+		const liveEpoch = this.#database.bindings.getSessionRecord(sessionOriginKey)?.epoch ?? 0;
+		if (state.stalledBusyEvidence && state.stalledBusyEvidence.epoch !== liveEpoch)
+			state.stalledBusyEvidence = undefined;
+		return { ...state };
 	}
 
 	/** Recheck failures that arrived before the adapter confirmed recovery. */
@@ -3534,6 +3637,7 @@ export class MonitorPropagator {
 			protocolFailures: 0,
 			lastProtocolReason: undefined,
 			busyFailures: 0,
+			stalledBusyEvidence: undefined,
 			stalledSessionId: armingTerminalRebind,
 			priorRunBusyFailures: 0,
 			nativeCompaction: undefined,
@@ -3875,16 +3979,101 @@ export class MonitorPropagator {
 		boundEpoch: number | undefined;
 		replayed: boolean;
 		monitor: MonitorRecord;
+		/** Absolute end of this single scheduled slot's protected retry window, when one applies. */
+		stalledProtectedUntil?: number;
 	}): Promise<void> {
 		const { sessionOriginKey, failureClass, error, sessionId, boundEpoch, replayed, monitor } = input;
 		if (!this.#registry.get(monitor.monitorId)) return;
 		const state = this.#safetyState(sessionOriginKey);
-		const currentEpoch =
-			boundEpoch !== undefined &&
-			boundEpoch === (this.#database.bindings.getSessionRecord(sessionOriginKey)?.epoch ?? 0);
+		const liveEpoch = this.#database.bindings.getSessionRecord(sessionOriginKey)?.epoch ?? 0;
+		const currentEpoch = boundEpoch !== undefined && boundEpoch === liveEpoch;
 		const liveBinding = !replayed && currentEpoch;
 		const priorRunBusyFailure = isPriorRunBusyTerminalFailure(error);
+		if (state.stalledBusyEvidence && state.stalledBusyEvidence.epoch !== liveEpoch)
+			state.stalledBusyEvidence = undefined;
 		if (currentEpoch && !priorRunBusyFailure) state.priorRunBusyFailures = 0;
+		if (error instanceof SessionBusyStalledError) {
+			// The bounded wait found the host busy and its progress evidence unchanged.
+			// That is neither an executor failure nor a second ordinary busy refusal:
+			// keep `busyFailures` untouched and track positive no-progress evidence on
+			// its own. Replacement needs the same session/epoch and unchanged progress
+			// through the single scheduled slot's protected retry window.
+			if (!currentEpoch || sessionId === undefined) return;
+			const progress = error.evidence.trim();
+			if (!progress) {
+				// Missing/unreadable status is not positive stall evidence.
+				state.stalledBusyEvidence = undefined;
+				console.error(
+					`monitor session busy stalled for ${sessionOriginKey} (monitor ${monitor.monitorId}): evidence=missing (not stall evidence) session=${sessionId} replayed=${replayed}`,
+				);
+				return;
+			}
+			const observedAt = this.#now();
+			const existing = state.stalledBusyEvidence;
+			const sameEvidence =
+				existing !== undefined &&
+				existing.sessionId === sessionId &&
+				existing.epoch === liveEpoch &&
+				existing.progress === progress;
+			const currentWindow = input.stalledProtectedUntil;
+			if (!sameEvidence) {
+				// Progress, a different session/operation snapshot, or a fresh epoch
+				// clears the previous evidence instead of accumulating it.
+				const protectedUntil = currentWindow !== undefined && observedAt < currentWindow ? currentWindow : undefined;
+				state.stalledBusyEvidence = {
+					sessionId,
+					epoch: liveEpoch,
+					progress,
+					protectedUntil,
+					since: observedAt,
+					refusals: 1,
+				};
+				console.error(
+					`monitor session busy stalled for ${sessionOriginKey} (monitor ${monitor.monitorId}): stalled_refusals=1 progress=changed protected=${protectedUntil !== undefined} replayed=${replayed} (not executor/busy evidence)`,
+				);
+				return;
+			}
+			if (currentWindow === undefined) {
+				// Manual runs, shared batches, operator resets and other non-slot
+				// refusals must preserve the existing evidence window untouched and
+				// cannot arm replacement on their own.
+				console.error(
+					`monitor session busy stalled for ${sessionOriginKey} (monitor ${monitor.monitorId}): stalled_refusals=${existing.refusals} progress=unchanged protected_until=${existing.protectedUntil ?? "none"} no_window=true replayed=${replayed} (not executor/busy evidence)`,
+				);
+				return;
+			}
+			const protectedUntil =
+				existing.protectedUntil !== undefined
+					? Math.min(existing.protectedUntil, currentWindow)
+					: observedAt < currentWindow
+						? currentWindow
+						: undefined;
+			const nextEvidence: StalledBusyEvidence = {
+				...existing,
+				protectedUntil,
+				refusals: existing.refusals + 1,
+			};
+			state.stalledBusyEvidence = nextEvidence;
+			console.error(
+				`monitor session busy stalled for ${sessionOriginKey} (monitor ${monitor.monitorId}): stalled_refusals=${nextEvidence.refusals} progress=unchanged protected_until=${protectedUntil ?? "none"} replayed=${replayed} (not executor/busy evidence)`,
+			);
+			if (
+				protectedUntil !== undefined &&
+				observedAt >= protectedUntil &&
+				observedAt - nextEvidence.since >= MONITOR_STALLED_BUSY_REPLACEMENT_EVIDENCE_MS &&
+				(!state.pendingRoll || state.pendingRoll === "context_budget")
+			) {
+				state.pendingRoll = "session_busy_stalled";
+				state.stalledSessionId = sessionId;
+				console.error(
+					`monitor session safety net armed for ${sessionOriginKey} (monitor ${monitor.monitorId}): reason=session_busy_stalled stalled_refusals=${nextEvidence.refusals} session=${sessionId} turns=${state.turns}`,
+				);
+			}
+			return;
+		}
+		// Any other non-stalled failure is progress or admission evidence: clear the
+		// stalled streak for the current epoch before the ordinary classifiers run.
+		if (currentEpoch && state.stalledBusyEvidence) state.stalledBusyEvidence = undefined;
 		if (isSessionBusy(error)) {
 			// A busy refusal is not evidence about context or contract: the prompt
 			// was never accepted. It IS evidence that the session is wedged on a turn
@@ -4482,6 +4671,7 @@ export class MonitorPropagator {
 		state.orphanedExecutorFailures = 0;
 		state.protocolFailures = 0;
 		state.busyFailures = 0;
+		state.stalledBusyEvidence = undefined;
 		state.priorRunBusyFailures = 0;
 		// Rotation alone is not evidence that the next bind will succeed.
 		state.turns = 0;
@@ -4884,6 +5074,7 @@ function isDurableNoSendFailureForOperation(
 	if (!failure) return false;
 	if (
 		failure.code !== "session_busy" &&
+		failure.code !== "session_busy_stalled" &&
 		failure.code !== "session_submission_wedged" &&
 		failure.code !== "session_host_unavailable"
 	)
@@ -4938,7 +5129,11 @@ function failureCode(error: unknown, failureClass: AuthoringFailureClass, phase:
 	if (isAsideTimeoutFailure(error)) return "aside_timeout";
 	// The session port waited for the runtime to go idle and it never did.
 	// Nothing was sent, so the event replays cleanly on the next reconcile.
-	if (isSessionBusy(error) || error instanceof SessionBusyStalledError) return "session_busy";
+	if (isSessionBusy(error)) return "session_busy";
+	// The busy wait ended on unchanged activity/transcript progress evidence.
+	// Nothing was sent; its own code keeps it out of the busy instinct threshold
+	// and out of the backoff-exempt ordinary busy path.
+	if (error instanceof SessionBusyStalledError) return "session_busy_stalled";
 	// Some SDK prompt-terminal failures arrive wrapped in an ordinary Error,
 	// losing the top-level GjcCliError class while preserving the terminal code
 	// in `cause`. Keep these on the authoring-failure path instead of collapsing

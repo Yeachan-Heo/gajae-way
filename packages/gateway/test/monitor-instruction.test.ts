@@ -8,7 +8,7 @@ import { isAuthoredEchoSuspected } from "../src/monitors/compaction";
 import {
 	buildMonitorAuthoringPrompt,
 	MONITOR_AUTHORING_HEADER,
-	MONITOR_AUTHORING_NO_WAIT_RULE,
+	MONITOR_AUTHORING_MANUAL_NO_WAIT_RULE,
 	MONITOR_AUTHORING_REPORT_RULE,
 	MonitorPropagator,
 } from "../src/monitors/propagate";
@@ -106,6 +106,39 @@ test("the authoring prompt orders execution before the report, with literal word
 	);
 	expect(lines).toHaveLength(4);
 	expect(prompt).not.toContain("Author monitor events");
+});
+
+test("manual runs of a cron monitor keep the no-wait rule without the scheduled-run wording", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-manual-nowait-"));
+	let closeDatabase: (() => void) | undefined;
+	try {
+		const { database, registry, pipeline, prompts } = await harness(directory);
+		closeDatabase = () => database.close();
+		const monitor = registry.add({
+			name: "manual-cron",
+			trigger: { kind: "cron", schedule: "*/5 * * * *" },
+			eventTypes: ["manual.tick"],
+			burstPolicy: "serialize",
+		});
+		pipeline.submit(monitor.monitorId, "manual.tick", {});
+		await Bun.sleep(250);
+		expect(prompts).toHaveLength(1);
+		const [prompt] = prompts;
+		expect(prompt).toBeDefined();
+		if (!prompt) throw new Error("missing manual cron prompt");
+		expect(prompt).toContain("Do not wait or poll for CI, reviews, releases or work lanes to finish");
+		expect(prompt).not.toContain("runs on a schedule");
+		expect(prompt).not.toContain("next run cannot start");
+	} finally {
+		closeDatabase?.();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("scheduled cron runs keep the scheduled no-wait wording", () => {
+	const events = [{ eventId: "e-1", eventType: "tick", payload: {} }];
+	const prompt = buildMonitorAuthoringPrompt({ events, scheduled: true });
+	expect(prompt).toContain("runs on a schedule, and its next run cannot start until this turn ends");
 });
 
 test("monitor authoring prompt carries the report conversation language", async () => {
@@ -351,7 +384,7 @@ test("a monitor's instruction reaches the authoring prompt and survives a store 
 		// header and before the report rule and JSON-array response contract (#369).
 		expect(
 			prompt.startsWith(
-				`${MONITOR_AUTHORING_HEADER}\nTask: ${instruction}\n${MONITOR_AUTHORING_NO_WAIT_RULE}\n${MONITOR_AUTHORING_REPORT_RULE}\nRespond ONLY with a JSON array`,
+				`${MONITOR_AUTHORING_HEADER}\nTask: ${instruction}\n${MONITOR_AUTHORING_MANUAL_NO_WAIT_RULE}\n${MONITOR_AUTHORING_REPORT_RULE}\nRespond ONLY with a JSON array`,
 			),
 		).toBe(true);
 		expect(prompt).toContain('{"eventId","note"}');
@@ -380,7 +413,7 @@ test("a monitor without an instruction gets no task segment", async () => {
 		// task segment at all.
 		expect(
 			prompts[0]!.startsWith(
-				`${MONITOR_AUTHORING_HEADER}\n${MONITOR_AUTHORING_NO_WAIT_RULE}\n${MONITOR_AUTHORING_REPORT_RULE}\nRespond ONLY with a JSON array`,
+				`${MONITOR_AUTHORING_HEADER}\n${MONITOR_AUTHORING_MANUAL_NO_WAIT_RULE}\n${MONITOR_AUTHORING_REPORT_RULE}\nRespond ONLY with a JSON array`,
 			),
 		).toBe(true);
 		database.close();
