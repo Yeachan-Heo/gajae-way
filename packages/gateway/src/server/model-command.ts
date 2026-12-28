@@ -225,12 +225,15 @@ export function applyModelCommand(
 	if (head === "clear" || head === "reset" || head === "default") {
 		const existing = store.bindings.modelGet(originKey)?.selection;
 		if (!existing) return { text: `no conversation override to clear. ${showEffective()}` };
-		if (!configModel)
+		if (!configModel && engine !== "agy")
 			return {
 				text: "cannot live-clear this override because no gateway default model is configured. Set a gateway model or choose an explicit model instead.",
 			};
+		const next = configModel
+			? `🦞 model: **${describeSelection(configModel)}** (gateway default)`
+			: `🦞 model: **${engine} default** (no gateway setting)`;
 		return {
-			text: `🦞 cleared this conversation's override. 🦞 model: **${describeSelection(configModel)}** (gateway default) The model applies from the next turn on this same session.`,
+			text: `🦞 cleared this conversation's override. ${next} The model applies from the next turn on this same session.`,
 			rebind: { kind: "clear" },
 		};
 	}

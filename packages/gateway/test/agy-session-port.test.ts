@@ -1397,6 +1397,172 @@ describe("AgySessionPort", () => {
 		}
 	});
 
+	test("failed idle persistent-worker retirement does not store the rejected model change", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-persist-model-retire-fail-"));
+		const workspace = join(home, "workspace");
+		const invocations: FakeTurnInvocation[] = [];
+		const baseSpawn = makeFakeAgySpawn(invocations, (prompt) => ({ reply: `reply:${prompt}` })) as unknown as (
+			cmd: readonly string[],
+			opts?: { readonly cwd?: string },
+		) => {
+			readonly pid: number;
+			readonly stdout: ReadableStream<Uint8Array>;
+			readonly stderr: ReadableStream<Uint8Array>;
+			readonly stdin: {
+				write(chunk: string | Uint8Array): void;
+				flush(): Promise<void>;
+				end(): Promise<void>;
+			};
+			readonly exited: Promise<number>;
+			readonly kill: (signal: string) => void;
+		};
+		const killSignals: string[] = [];
+		let releaseFirstExit: ((code: number) => void) | undefined;
+		let wrappedFirst = false;
+		const spawn = ((cmd: readonly string[], opts?: { readonly cwd?: string }) => {
+			const child = baseSpawn(cmd, opts);
+			if (cmd[1] !== "--input-format" || wrappedFirst) return child;
+			wrappedFirst = true;
+			let resolveExit!: (code: number) => void;
+			const exited = new Promise<number>((resolve) => {
+				resolveExit = resolve;
+			});
+			releaseFirstExit = (code) => resolveExit(code);
+			return {
+				...child,
+				exited,
+				stdin: { ...child.stdin, end: async () => {} },
+				kill(signal: string) {
+					killSignals.push(signal);
+				},
+			};
+		}) as unknown as SpawnFn;
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+			serverMode: "attached",
+			spawn,
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store = await Store.open(join(home, "gateway.db"), { authority });
+		try {
+			const port = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store,
+				client,
+				config: { serverMode: "attached", transport: "persistent" },
+				authority,
+			});
+			const binding = await port.bind({ originKey: "slack/dm/MODEL-RETIRE-FAIL", epoch: 1, repo: workspace });
+			const first = await port.request({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "Turn one",
+				opRef: "gw-model-retire-fail-1",
+			});
+			expect(first.assistant.text).toBe("reply:Turn one");
+			expect(invocations).toHaveLength(1);
+
+			const error = await port
+				.setModel({
+					sessionId: binding.sessionId,
+					repo: workspace,
+					selection: "claude-opus-5-5:high",
+				})
+				.then(
+					() => undefined,
+					(caught: unknown) => caught,
+				);
+			releaseFirstExit?.(137);
+			expect(error).toBeInstanceOf(GjcCliError);
+			expect((error as GjcCliError).details).toMatchObject({ code: "termination_unconfirmed", pid: 8888 });
+			expect(killSignals).toEqual(["SIGTERM", "SIGKILL"]);
+			expect(store.core.metaGet(`agy_model:${binding.sessionId}`)).toBeUndefined();
+			const deadline = Date.now() + 2_000;
+			while (await port.turnRunning({ sessionId: binding.sessionId, repo: workspace })) {
+				if (Date.now() > deadline) throw new Error("unconfirmed worker fence did not clear");
+				await Bun.sleep(1);
+			}
+
+			const second = await port.request({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "Turn two",
+				opRef: "gw-model-retire-fail-2",
+			});
+			expect(second.assistant.text).toBe("reply:Turn two");
+			expect(invocations).toHaveLength(2);
+			expect(invocations[1]?.cmd).not.toContain("--model");
+			await port.close({ sessionId: binding.sessionId, repo: workspace });
+			await client.stop();
+		} finally {
+			releaseFirstExit?.(137);
+			store.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	}, 15_000);
+
+	test("clearModel retires the idle persistent worker and omits --model on the next turn", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-persist-model-clear-"));
+		const workspace = join(home, "workspace");
+		const invocations: FakeTurnInvocation[] = [];
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+			serverMode: "attached",
+			spawn: makeFakeAgySpawn(invocations, (prompt) => ({ reply: `reply:${prompt}` })),
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store = await Store.open(join(home, "gateway.db"), { authority });
+		try {
+			const port = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store,
+				client,
+				config: { serverMode: "attached", transport: "persistent" },
+				authority,
+			});
+			const binding = await port.bind({ originKey: "slack/dm/MODEL-CLEAR", epoch: 1, repo: workspace });
+			await port.setModel({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				selection: "claude-opus-5-5:high",
+			});
+			const first = await port.request({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "Turn one",
+				opRef: "gw-model-clear-1",
+			});
+			expect(first.assistant.text).toBe("reply:Turn one");
+			expect(invocations[0]?.cmd).toContain("--model");
+			const cleared = await port.clearModel({ sessionId: binding.sessionId, repo: workspace });
+			expect(cleared.changed).toBe(true);
+			expect(store.core.metaGet(`agy_model:${binding.sessionId}`)).toBeUndefined();
+			const second = await port.request({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "Turn two",
+				opRef: "gw-model-clear-2",
+			});
+			expect(second.assistant.text).toBe("reply:Turn two");
+			expect(invocations).toHaveLength(2);
+			expect(invocations[1]?.cmd).not.toContain("--model");
+			expect((await port.clearModel({ sessionId: binding.sessionId, repo: workspace })).changed).toBe(false);
+			await port.close({ sessionId: binding.sessionId, repo: workspace });
+			await client.stop();
+		} finally {
+			store.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
 	test("model switch recycles an idle persistent worker immediately", async () => {
 		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-persist-model-idle-"));
 		const workspace = join(home, "workspace");

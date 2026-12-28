@@ -1106,29 +1106,50 @@ export class AgySessionPort implements SessionPort {
 		const selection = await this.#validatedSelection(input.selection);
 		const previous = this.#getSessionModel(input.sessionId);
 		const changed = !Bun.deepEquals(previous, selection);
-		this.#setSessionModel(input.sessionId, selection);
-		if (changed) {
-			// Persistent workers bind `--model` at launch. Recycle idle workers now;
-			// defer recycling a busy worker until its active turn finishes so the
-			// current turn is not aborted and the next turn uses the new model.
-			const worker = this.#persistentWorkers.get(input.sessionId);
-			if (worker && !worker.closed && worker.activeTurn !== undefined) {
-				const { model, effort } = resolveAgyModelAndEffort(selection, this.#config.effort);
-				worker.recycleAfterTurn = worker.modelKey !== `${model ?? ""}:${effort ?? ""}`;
-			} else {
-				const retired = await this.#closePersistentWorker(input.sessionId);
-				if (!retired) {
-					const pid = worker?.child.pid;
-					throw new GjcCliError(
-						`agy persistent process${pid === undefined ? "" : ` ${pid}`} did not exit after termination`,
-						1,
-						"",
-						{ code: "termination_unconfirmed", ...(pid === undefined ? {} : { pid }) },
-					);
-				}
-			}
-		}
+		if (changed) await this.#applySessionModel(input.sessionId, selection);
 		return { changed };
+	}
+
+	async clearModel(input: {
+		sessionId: string;
+		repo: string;
+		relay?: TailHandle;
+	}): Promise<{ readonly changed: boolean }> {
+		await this.#awaitRecovery();
+		const repo = resolve(input.repo || this.#workspace);
+		this.#database.bindings.assertOwnedSession(input.sessionId, repo, this.#authority);
+		const changed = this.#getSessionModel(input.sessionId) !== undefined;
+		if (changed) await this.#applySessionModel(input.sessionId, undefined);
+		return { changed };
+	}
+
+	/**
+	 * Stores or clears the session model binding. Busy persistent workers keep
+	 * running and recycle after the active turn; an idle worker must be retired
+	 * (including confirmation of its exit) before the metadata changes so a
+	 * failed switch cannot leave a rejected selection behind.
+	 */
+	async #applySessionModel(sessionId: string, selection: GjcModelSelection | undefined): Promise<void> {
+		const worker = this.#persistentWorkers.get(sessionId);
+		if (worker && !worker.closed && worker.activeTurn !== undefined) {
+			if (selection === undefined) this.#deleteSessionModel(sessionId);
+			else this.#setSessionModel(sessionId, selection);
+			const { model, effort } = resolveAgyModelAndEffort(selection, this.#config.effort);
+			worker.recycleAfterTurn = worker.modelKey !== `${model ?? ""}:${effort ?? ""}`;
+			return;
+		}
+		const retired = await this.#closePersistentWorker(sessionId);
+		if (!retired) {
+			const pid = worker?.child.pid;
+			throw new GjcCliError(
+				`agy persistent process${pid === undefined ? "" : ` ${pid}`} did not exit after termination`,
+				1,
+				"",
+				{ code: "termination_unconfirmed", ...(pid === undefined ? {} : { pid }) },
+			);
+		}
+		if (selection === undefined) this.#deleteSessionModel(sessionId);
+		else this.#setSessionModel(sessionId, selection);
 	}
 
 	async setServiceTier(input: {
@@ -1576,6 +1597,10 @@ export class AgySessionPort implements SessionPort {
 
 	#setSessionModel(sessionId: string, selection: GjcModelSelection): void {
 		this.#database.core.metaSet(agyModelMetaKey(sessionId), JSON.stringify(selection));
+	}
+
+	#deleteSessionModel(sessionId: string): void {
+		this.#database.core.metaDelete(agyModelMetaKey(sessionId));
 	}
 
 	#persistOp(record: AgyOperationRecord, options: { readonly bestEffort?: boolean } = {}): void {
