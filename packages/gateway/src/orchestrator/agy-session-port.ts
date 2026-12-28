@@ -146,6 +146,8 @@ interface AgyOperationRecord {
 	producerToken?: string;
 	status: "accepted" | "in_flight" | "terminal_ok" | "failed";
 	submitted: boolean;
+	/** True while an unconfirmed live child keeps this operation's producer fenced. */
+	terminationUnconfirmed?: boolean;
 	terminalAt?: number;
 	replyText?: string;
 	stopReason?: string;
@@ -174,6 +176,7 @@ interface PersistedAgyOperation {
 	readonly errorMessage?: string;
 	readonly errorPhase?: string;
 	readonly contextUsage?: SessionContextUsage;
+	readonly terminationUnconfirmed?: boolean;
 }
 
 interface AgyTurnEnvironment {
@@ -215,12 +218,22 @@ interface PersistentWorker {
 
 interface ProducerFence {
 	readonly key: string;
+	/** Persisted `agy_op:` meta key; absent for a runtime-only worker fence. */
+	readonly metaKey?: string;
 	readonly sessionId: string;
-	readonly opRef: string;
+	readonly opRef?: string;
 	readonly pid: number;
 	readonly startedAt: number;
+	readonly producerToken?: string;
+	/** Live child handle whose `exited` promise confirms its own exit. */
+	readonly child?: AgySpawnedProcess;
+	childExited?: boolean;
 	identity?: string;
 	command?: string;
+}
+
+function persistedOperationNeedsProducerFence(record: PersistedAgyOperation): boolean {
+	return record.status === "accepted" || record.status === "in_flight" || record.terminationUnconfirmed === true;
 }
 
 const DEFAULT_STALL_TIMEOUT_MS = 120_000;
@@ -583,6 +596,7 @@ export class AgySessionPort implements SessionPort {
 	readonly #processControl: AgyProcessControl;
 	readonly #log?: (line: string) => void;
 	readonly #recovery: Promise<void>;
+	readonly #hasInjectedProcessControl: boolean;
 	readonly #chains = new Map<string, Promise<void>>();
 	readonly #operations = new Map<string, AgyOperationRecord>();
 	readonly #sessionOperations = new Map<string, AgyOperationRecord[]>();
@@ -632,6 +646,7 @@ export class AgySessionPort implements SessionPort {
 		this.#sleep = options.sleep ?? ((ms) => new Promise((done) => setTimeout(done, ms)));
 		this.#onSessionPrincipalDelivered = options.onSessionPrincipalDelivered;
 		this.#processControl = options.processControl ?? defaultAgyProcessControl;
+		this.#hasInjectedProcessControl = options.processControl !== undefined;
 		this.#log = options.log;
 		this.#database.bindings.assertAuthority(this.#authority);
 		this.#client.setIdleSlotReclaimer(() => this.#reclaimIdlePersistentWorker());
@@ -906,7 +921,18 @@ export class AgySessionPort implements SessionPort {
 				// take. Retire the idle worker before the per-turn fallback: a resident
 				// worker holds its CLI pool slot for its whole lifetime, so leaving it
 				// resident would queue the fallback behind this session's own worker.
-				await this.#closePersistentWorker(input.sessionId);
+				const worker = this.#persistentWorkers.get(input.sessionId);
+				const retired = await this.#closePersistentWorker(input.sessionId);
+				if (!retired) {
+					if (staged.dir) await rm(staged.dir, { recursive: true, force: true }).catch(() => {});
+					const pid = worker?.child.pid;
+					throw new GjcCliError(
+						`agy persistent process${pid === undefined ? "" : ` ${pid}`} did not exit after termination`,
+						1,
+						"",
+						{ code: "termination_unconfirmed", ...(pid === undefined ? {} : { pid }) },
+					);
+				}
 			}
 
 			const acceptedAt = this.#now();
@@ -1090,7 +1116,16 @@ export class AgySessionPort implements SessionPort {
 				const { model, effort } = resolveAgyModelAndEffort(selection, this.#config.effort);
 				worker.recycleAfterTurn = worker.modelKey !== `${model ?? ""}:${effort ?? ""}`;
 			} else {
-				await this.#closePersistentWorker(input.sessionId);
+				const retired = await this.#closePersistentWorker(input.sessionId);
+				if (!retired) {
+					const pid = worker?.child.pid;
+					throw new GjcCliError(
+						`agy persistent process${pid === undefined ? "" : ` ${pid}`} did not exit after termination`,
+						1,
+						"",
+						{ code: "termination_unconfirmed", ...(pid === undefined ? {} : { pid }) },
+					);
+				}
 			}
 		}
 		return { changed };
@@ -1425,7 +1460,17 @@ export class AgySessionPort implements SessionPort {
 				});
 			}
 		}
-		await this.#closePersistentWorker(input.sessionId);
+		const worker = this.#persistentWorkers.get(input.sessionId);
+		const workerConfirmed = await this.#closePersistentWorker(input.sessionId);
+		if (!workerConfirmed) {
+			const pid = worker?.child.pid;
+			throw new GjcCliError(
+				`agy persistent process${pid === undefined ? "" : ` ${pid}`} did not exit after termination`,
+				1,
+				"",
+				{ code: "termination_unconfirmed", ...(pid === undefined ? {} : { pid }) },
+			);
+		}
 		const handles = this.#tails.get(input.sessionId);
 		if (handles) {
 			for (const handle of [...handles]) await handle.close();
@@ -1484,7 +1529,16 @@ export class AgySessionPort implements SessionPort {
 			),
 			this.#sleep(1_000).then(() => false),
 		]);
-		return killed ? { outcome: "terminated", pid } : { outcome: "terminating", pid };
+		if (killed) return { outcome: "terminated", pid };
+		if (worker && worker.child === target) {
+			worker.closed = true;
+			if (this.#persistentWorkers.get(worker.sessionId) === worker) {
+				this.#persistentWorkers.delete(worker.sessionId);
+			}
+			if (worker.activeTurn) this.#markUnconfirmedProducer(worker.activeTurn.op, worker.child);
+			else this.#armRuntimeChildFence(worker.sessionId, worker.child, worker.producerToken);
+		}
+		return { outcome: "terminating", pid };
 	}
 
 	/** Exposes the mapped native Agy conversation ID for diagnostics and tests. */
@@ -1525,8 +1579,11 @@ export class AgySessionPort implements SessionPort {
 	}
 
 	#persistOp(record: AgyOperationRecord, options: { readonly bestEffort?: boolean } = {}): void {
+		const unconfirmed = record.terminationUnconfirmed === true;
+		const persistedStatus = unconfirmed && record.status !== "terminal_ok" ? "in_flight" : record.status;
+		const persistedTerminal = persistedStatus === "terminal_ok" || persistedStatus === "failed";
 		const payload: PersistedAgyOperation = {
-			status: record.status,
+			status: persistedStatus,
 			submitted: record.submitted,
 			commandId: record.commandId,
 			turnId: record.turnId,
@@ -1535,13 +1592,14 @@ export class AgySessionPort implements SessionPort {
 			repo: record.repo,
 			...(record.pid === undefined ? {} : { pid: record.pid }),
 			...(record.producerToken === undefined ? {} : { producerToken: record.producerToken }),
-			...(record.terminalAt === undefined ? {} : { terminalAt: record.terminalAt }),
-			...(record.replyText === undefined ? {} : { replyText: record.replyText }),
-			...(record.stopReason === undefined ? {} : { stopReason: record.stopReason }),
-			...(record.errorCode === undefined ? {} : { errorCode: record.errorCode }),
-			...(record.errorMessage === undefined ? {} : { errorMessage: record.errorMessage }),
-			...(record.errorPhase === undefined ? {} : { errorPhase: record.errorPhase }),
-			...(record.contextUsage === undefined ? {} : { contextUsage: record.contextUsage }),
+			...(persistedTerminal && record.terminalAt !== undefined ? { terminalAt: record.terminalAt } : {}),
+			...(persistedTerminal && record.replyText !== undefined ? { replyText: record.replyText } : {}),
+			...(persistedTerminal && record.stopReason !== undefined ? { stopReason: record.stopReason } : {}),
+			...(persistedTerminal && record.errorCode !== undefined ? { errorCode: record.errorCode } : {}),
+			...(persistedTerminal && record.errorMessage !== undefined ? { errorMessage: record.errorMessage } : {}),
+			...(persistedTerminal && record.errorPhase !== undefined ? { errorPhase: record.errorPhase } : {}),
+			...(persistedTerminal && record.contextUsage !== undefined ? { contextUsage: record.contextUsage } : {}),
+			...(unconfirmed && record.status === "terminal_ok" ? { terminationUnconfirmed: true } : {}),
 		};
 		try {
 			this.#database.core.metaSet(agyOperationMetaKey(record.sessionId, record.opRef), JSON.stringify(payload));
@@ -1549,7 +1607,7 @@ export class AgySessionPort implements SessionPort {
 			if (!options.bestEffort) throw error;
 			/* store may already be closed during shutdown */
 		}
-		if (record.status === "terminal_ok" || record.status === "failed") {
+		if ((record.status === "terminal_ok" || record.status === "failed") && !unconfirmed) {
 			this.#trackTerminalOperation(record);
 			this.#prunePersistedTerminalOperations(agyOperationMetaKey(record.sessionId, record.opRef));
 		}
@@ -1592,6 +1650,7 @@ export class AgySessionPort implements SessionPort {
 			if (raw === undefined) continue;
 			const operation = parsePersistedAgyOperation(raw);
 			if (!operation || (operation.status !== "terminal_ok" && operation.status !== "failed")) continue;
+			if (operation.terminationUnconfirmed === true) continue;
 			const identity = persistedOperationIdentity(key);
 			if (!identity) continue;
 			const entry: PersistedTerminalEntry = {
@@ -1717,6 +1776,7 @@ export class AgySessionPort implements SessionPort {
 
 	#trackTerminalOperation(record: AgyOperationRecord): void {
 		const opKey = `${record.sessionId}:${record.opRef}`;
+		if (record.terminationUnconfirmed === true) return;
 		if (!this.#operations.has(opKey) || this.#terminalOperations.has(opKey)) return;
 		this.#terminalOperations.add(opKey);
 		this.#trimTerminalOperations();
@@ -1735,6 +1795,7 @@ export class AgySessionPort implements SessionPort {
 		const record = this.#operations.get(opKey);
 		if (!record) return;
 		if (record.status !== "terminal_ok" && record.status !== "failed") return;
+		if (record.terminationUnconfirmed === true) return;
 		this.#operations.delete(opKey);
 		const history = this.#sessionOperations.get(record.sessionId);
 		if (!history) return;
@@ -1748,7 +1809,7 @@ export class AgySessionPort implements SessionPort {
 		if (!history) return;
 		const remaining: AgyOperationRecord[] = [];
 		for (const record of history) {
-			if (record.status === "terminal_ok" || record.status === "failed") {
+			if ((record.status === "terminal_ok" || record.status === "failed") && record.terminationUnconfirmed !== true) {
 				const opKey = `${record.sessionId}:${record.opRef}`;
 				this.#terminalOperations.delete(opKey);
 				this.#operations.delete(opKey);
@@ -1800,8 +1861,9 @@ export class AgySessionPort implements SessionPort {
 			const raw = core.metaGet(key);
 			if (raw === undefined) continue;
 			const record = parsePersistedAgyOperation(raw);
-			if (!record || (record.status !== "accepted" && record.status !== "in_flight")) continue;
-			if (record.submitted === false) {
+			if (!record || !persistedOperationNeedsProducerFence(record)) continue;
+			const flaggedTerminal = record.terminationUnconfirmed === true;
+			if (!flaggedTerminal && record.submitted === false && record.pid === undefined) {
 				this.#writeInterrupted(key, record, {
 					code: "agy_not_submitted",
 					message: "agy operation was not submitted before gateway restart",
@@ -1810,27 +1872,33 @@ export class AgySessionPort implements SessionPort {
 				continue;
 			}
 			if (record.pid === undefined) {
-				this.#writeInterrupted(key, record);
+				if (flaggedTerminal) this.#clearPersistedUnconfirmedFlag(key, record);
+				else this.#writeInterrupted(key, record);
 				continue;
 			}
 			const identity = persistedOperationIdentity(key);
 			if (!identity) {
-				this.#writeInterrupted(key, record);
+				if (flaggedTerminal) this.#clearPersistedUnconfirmedFlag(key, record);
+				else this.#writeInterrupted(key, record);
 				continue;
 			}
 			const fence: ProducerFence = {
 				key,
+				metaKey: key,
 				sessionId: identity.sessionId,
 				opRef: identity.opRef,
 				pid: record.pid,
 				startedAt: record.startedAt,
+				...(record.producerToken === undefined ? {} : { producerToken: record.producerToken }),
 			};
 			const outcome = await this.#fenceProducer(record, fence);
 			if (outcome === "unresolved") {
 				this.#producerFences.set(key, fence);
 				unresolvedOpRefs.add(identity.opRef);
+			} else if (flaggedTerminal) {
+				this.#clearPersistedUnconfirmedFlag(key, record);
 			} else {
-				this.#writeInterrupted(key, record);
+				this.#interruptResolvedRecord(key, record);
 			}
 		}
 		this.#prunePersistedTerminalOperations();
@@ -1858,16 +1926,42 @@ export class AgySessionPort implements SessionPort {
 	}
 
 	async #settleProducerFence(key: string, fence: ProducerFence): Promise<"terminated" | "gone" | "unresolved"> {
-		const raw = this.#database.core.metaGet(key);
-		const record = raw === undefined ? undefined : parsePersistedAgyOperation(raw);
-		if (!record || (record.status !== "accepted" && record.status !== "in_flight")) {
-			this.#producerFences.delete(key);
+		if (fence.metaKey === undefined) {
+			if (fence.child && fence.childExited === true) {
+				this.#completeProducerFenceResolution(key, fence);
+				return "terminated";
+			}
+			if (fence.child && !this.#hasInjectedProcessControl) return "unresolved";
+			const pseudo: PersistedAgyOperation = {
+				status: "in_flight",
+				submitted: true,
+				commandId: "",
+				turnId: "",
+				acceptedAt: fence.startedAt,
+				startedAt: fence.startedAt,
+				pid: fence.pid,
+				...(fence.producerToken === undefined ? {} : { producerToken: fence.producerToken }),
+			};
+			const outcome = await this.#fenceProducer(pseudo, fence);
+			if (outcome === "unresolved") return "unresolved";
+			this.#completeProducerFenceResolution(key, fence);
+			return outcome;
+		}
+		const record = this.#readPersistedOperationAtKey(fence.metaKey);
+		if (!record || !persistedOperationNeedsProducerFence(record)) {
+			if (this.#producerFences.get(key) === fence) this.#producerFences.delete(key);
 			return "gone";
+		}
+		if (fence.child) {
+			if (fence.childExited === true) {
+				this.#completeProducerFenceResolution(key, fence, record);
+				return "terminated";
+			}
+			if (!this.#hasInjectedProcessControl) return "unresolved";
 		}
 		const outcome = await this.#fenceProducer(record, fence);
 		if (outcome === "unresolved") return "unresolved";
-		this.#writeInterrupted(key, record);
-		this.#producerFences.delete(key);
+		this.#completeProducerFenceResolution(key, fence, record);
 		return outcome;
 	}
 
@@ -1877,6 +1971,111 @@ export class AgySessionPort implements SessionPort {
 			if (sessionId !== undefined && fence.sessionId !== sessionId) continue;
 			await this.#settleProducerFence(key, fence);
 		}
+	}
+
+	#readPersistedOperationAtKey(key: string): PersistedAgyOperation | undefined {
+		let raw: string | undefined;
+		try {
+			raw = this.#database.core.metaGet(key);
+		} catch {
+			return undefined;
+		}
+		return raw === undefined ? undefined : parsePersistedAgyOperation(raw);
+	}
+
+	#clearPersistedUnconfirmedFlag(key: string, record: PersistedAgyOperation): void {
+		const rest: Record<string, unknown> = { ...record };
+		delete rest.terminationUnconfirmed;
+		try {
+			this.#database.core.metaSet(key, JSON.stringify(rest));
+		} catch {
+			/* store may already be closed during shutdown */
+		}
+	}
+
+	#interruptResolvedRecord(key: string, record: PersistedAgyOperation): void {
+		if (record.submitted === false) {
+			this.#writeInterrupted(key, record, {
+				code: "agy_not_submitted",
+				message: "agy operation was not submitted before gateway restart",
+				phase: "submission",
+			});
+			return;
+		}
+		this.#writeInterrupted(key, record);
+	}
+
+	#completeProducerFenceResolution(key: string, fence: ProducerFence, persistedRecord?: PersistedAgyOperation): void {
+		if (fence.metaKey === undefined) {
+			if (this.#producerFences.get(key) === fence) this.#producerFences.delete(key);
+			return;
+		}
+		const inventoryKey = fence.opRef === undefined ? undefined : `${fence.sessionId}:${fence.opRef}`;
+		const inMemory = inventoryKey === undefined ? undefined : this.#operations.get(inventoryKey);
+		const record = persistedRecord ?? this.#readPersistedOperationAtKey(fence.metaKey);
+		if (inMemory) {
+			inMemory.terminationUnconfirmed = false;
+			if (inMemory.status === "terminal_ok" || inMemory.status === "failed") {
+				this.#persistOp(inMemory, { bestEffort: true });
+			} else if (record) {
+				this.#interruptResolvedRecord(fence.metaKey, record);
+			}
+		} else if (record?.terminationUnconfirmed === true) {
+			this.#clearPersistedUnconfirmedFlag(fence.metaKey, record);
+		} else if (record) {
+			this.#interruptResolvedRecord(fence.metaKey, record);
+		}
+		if (this.#producerFences.get(key) === fence) this.#producerFences.delete(key);
+	}
+
+	#markUnconfirmedProducer(record: AgyOperationRecord, child: AgySpawnedProcess): void {
+		if (record.pid === undefined) record.pid = child.pid;
+		record.terminationUnconfirmed = true;
+		this.#persistOp(record, { bestEffort: true });
+		this.#armUnconfirmedProducerFence(record, child);
+	}
+
+	#armUnconfirmedProducerFence(record: AgyOperationRecord, child: AgySpawnedProcess): void {
+		const metaKey = agyOperationMetaKey(record.sessionId, record.opRef);
+		const existing = this.#producerFences.get(metaKey);
+		if (existing?.child === child) return;
+		const fence: ProducerFence = {
+			key: metaKey,
+			metaKey,
+			sessionId: record.sessionId,
+			opRef: record.opRef,
+			pid: child.pid,
+			startedAt: record.startedAt,
+			...(record.producerToken === undefined ? {} : { producerToken: record.producerToken }),
+			child,
+			childExited: false,
+		};
+		this.#producerFences.set(metaKey, fence);
+		const resolve = () => this.#resolveLiveChildFence(metaKey, fence);
+		void child.exited.then(resolve, resolve);
+	}
+
+	#armRuntimeChildFence(sessionId: string, child: AgySpawnedProcess, producerToken?: string): void {
+		const key = `agy_process:${sessionId}:${child.pid}:${randomUUID()}`;
+		const fence: ProducerFence = {
+			key,
+			sessionId,
+			pid: child.pid,
+			startedAt: this.#now(),
+			...(producerToken === undefined ? {} : { producerToken }),
+			child,
+			childExited: false,
+		};
+		this.#producerFences.set(key, fence);
+		const resolve = () => this.#resolveLiveChildFence(key, fence);
+		void child.exited.then(resolve, resolve);
+	}
+
+	#resolveLiveChildFence(key: string, fence: ProducerFence): void {
+		if (this.#producerFences.get(key) !== fence) return;
+		fence.childExited = true;
+		const persisted = fence.metaKey === undefined ? undefined : this.#readPersistedOperationAtKey(fence.metaKey);
+		this.#completeProducerFenceResolution(key, fence, persisted);
 	}
 
 	#sessionProducerFence(sessionId: string): ProducerFence | undefined {
@@ -2262,7 +2461,8 @@ export class AgySessionPort implements SessionPort {
 		}
 
 		if (launch.signal.aborted) {
-			await this.#terminatePerTurnChild(child);
+			const confirmed = await this.#terminatePerTurnChild(child);
+			if (!confirmed) this.#markUnconfirmedProducer(record, child);
 			await this.#finishCancelledLaunch(record, translator, conversationId, relay, launch, stagedDir);
 			return;
 		}
@@ -2275,7 +2475,8 @@ export class AgySessionPort implements SessionPort {
 		try {
 			this.#persistOp(record);
 		} catch (error) {
-			await this.#terminatePerTurnChild(child);
+			const confirmed = await this.#terminatePerTurnChild(child);
+			if (!confirmed) this.#markUnconfirmedProducer(record, child);
 			await this.#failPreSubmissionPersist(record, translator, conversationId, relay, launch, error, stagedDir);
 			return;
 		}
@@ -2403,8 +2604,9 @@ export class AgySessionPort implements SessionPort {
 					this.#emitToTails(record.sessionId, relay, frame);
 				}
 			}
-			// Keep the active-turn fence armed until the child's exit is confirmed.
-			await this.#terminatePerTurnChild(child);
+			// Keep the session fenced until the child's exit is confirmed.
+			const confirmed = await this.#terminatePerTurnChild(child);
+			if (!confirmed) this.#markUnconfirmedProducer(record, child);
 		} finally {
 			this.#pendingStarts.delete(record.sessionId);
 			this.#clearPendingLaunch(record.sessionId, launch);
@@ -2475,7 +2677,30 @@ export class AgySessionPort implements SessionPort {
 		}
 		let worker = this.#persistentWorkers.get(record.sessionId);
 		if (worker && (worker.closed || worker.modelKey !== modelKey)) {
-			await this.#closePersistentWorker(record.sessionId);
+			const retired = await this.#closePersistentWorker(record.sessionId);
+			if (!retired) {
+				this.#clearPendingLaunch(record.sessionId, launch);
+				this.#pendingStarts.delete(record.sessionId);
+				record.status = "failed";
+				record.submitted = false;
+				record.terminalAt = this.#now();
+				record.errorCode = "agy_worker_retire_unconfirmed";
+				record.errorMessage = "previous agy persistent worker did not exit after termination";
+				for (const frame of translator.push({
+					event: "result",
+					conversationId: conversationId ?? "",
+					status: "ERROR",
+					response: "",
+					error: record.errorMessage,
+					finishedReason: record.errorCode,
+				})) {
+					this.#emitToTails(record.sessionId, relay, frame);
+				}
+				this.#persistOp(record, { bestEffort: true });
+				await this.#drainTails(record.sessionId, relay);
+				record.resolveCompletion();
+				return;
+			}
 			worker = undefined;
 		}
 		if (!worker && launch.signal.aborted) {
@@ -2525,7 +2750,8 @@ export class AgySessionPort implements SessionPort {
 				return;
 			}
 			if (launch.signal.aborted) {
-				await this.#terminatePerTurnChild(child);
+				const confirmed = await this.#terminatePerTurnChild(child);
+				if (!confirmed) this.#markUnconfirmedProducer(record, child);
 				await this.#finishCancelledLaunch(record, translator, conversationId, relay, launch);
 				return;
 			}
@@ -2549,7 +2775,7 @@ export class AgySessionPort implements SessionPort {
 		try {
 			this.#persistOp(record);
 		} catch (error) {
-			if (spawnedWorker) await this.#terminatePersistentWorker(worker);
+			if (spawnedWorker) await this.#terminatePersistentWorker(worker, record);
 			await this.#failPreSubmissionPersist(record, translator, conversationId, relay, launch, error);
 			return;
 		}
@@ -2612,21 +2838,21 @@ export class AgySessionPort implements SessionPort {
 			}
 			// A failed write/flush may have partially delivered the prompt while the
 			// worker is still alive. Detach the turn so late output cannot be
-			// attributed to it, then retire the worker and confirm its exit before
-			// the finally block releases the session's busy fence.
+			// attributed to it, then retire the worker and retain a session fence
+			// until its exit is confirmed.
 			if (worker.activeTurn?.op === record) worker.activeTurn = undefined;
-			await this.#terminatePersistentWorker(worker);
+			await this.#terminatePersistentWorker(worker, record);
 		} finally {
 			this.#pendingStarts.delete(record.sessionId);
 			this.#clearPendingLaunch(record.sessionId, launch);
 			worker.lastUsedAt = this.#now();
 			if (worker.recycleAfterTurn && !worker.closed) {
 				if (worker.activeTurn?.op === record) worker.activeTurn = undefined;
-				await this.#closePersistentWorker(record.sessionId);
+				await this.#closePersistentWorker(record.sessionId, record);
 			} else if (!worker.closed && worker.activeTurn === undefined && this.#client.hasQueuedWaiters) {
 				// A turn is already queued for a pool slot. Retire this now-idle
 				// worker so its resident slot releases and the waiter can start.
-				await this.#closePersistentWorker(record.sessionId);
+				await this.#closePersistentWorker(record.sessionId, record);
 			}
 			if (this.#activeTurns.get(record.sessionId) === active) {
 				this.#activeTurns.delete(record.sessionId);
@@ -2663,9 +2889,9 @@ export class AgySessionPort implements SessionPort {
 				/* stream errors fall through to worker cleanup */
 			} finally {
 				// stdout EOF/error does not guarantee the subprocess exited; retire the worker
-				// and confirm its exit before releasing the active turn's busy fence.
+				// and retain the session fence until its exit is confirmed.
 				const conversationId = this.#getAgyConversationId(worker.sessionId) ?? "";
-				await this.#terminatePersistentWorker(worker);
+				await this.#terminatePersistentWorker(worker, worker.activeTurn?.op);
 				const turn = worker.activeTurn;
 				if (turn && !turn.sawResult) {
 					turn.op.status = "failed";
@@ -2742,17 +2968,27 @@ export class AgySessionPort implements SessionPort {
 			if (candidate === undefined || worker.lastUsedAt < candidate.lastUsedAt) candidate = worker;
 		}
 		if (candidate === undefined) return false;
-		await this.#closePersistentWorker(candidate.sessionId);
-		return true;
+		return await this.#closePersistentWorker(candidate.sessionId);
 	}
 
-	async #closePersistentWorker(sessionId: string): Promise<void> {
+	async #closePersistentWorker(sessionId: string, ownerOp?: AgyOperationRecord): Promise<boolean> {
 		const worker = this.#persistentWorkers.get(sessionId);
-		if (!worker) return;
-		await this.#terminatePersistentWorker(worker);
+		if (!worker) return true;
+		return await this.#terminatePersistentWorker(worker, ownerOp);
 	}
 
-	async #terminatePersistentWorker(worker: PersistentWorker): Promise<void> {
+	#matchingWorkerOperation(worker: PersistentWorker): AgyOperationRecord | undefined {
+		const history = this.#sessionOperations.get(worker.sessionId);
+		if (!history) return undefined;
+		for (let i = history.length - 1; i >= 0; i--) {
+			const op = history[i];
+			if (!op || op.producerToken !== worker.producerToken) continue;
+			if (op.status === "terminal_ok" || op.status === "in_flight" || op.status === "accepted") return op;
+		}
+		return undefined;
+	}
+
+	async #terminatePersistentWorker(worker: PersistentWorker, ownerOp?: AgyOperationRecord): Promise<boolean> {
 		worker.closed = true;
 		try {
 			if (worker.child.stdin && typeof worker.child.stdin !== "number") {
@@ -2761,10 +2997,16 @@ export class AgySessionPort implements SessionPort {
 		} catch {
 			/* ignore */
 		}
-		await this.#terminatePerTurnChild(worker.child);
+		const confirmed = await this.#terminatePerTurnChild(worker.child);
 		if (this.#persistentWorkers.get(worker.sessionId) === worker) {
 			this.#persistentWorkers.delete(worker.sessionId);
 		}
+		if (!confirmed) {
+			const op = ownerOp ?? worker.activeTurn?.op ?? this.#matchingWorkerOperation(worker);
+			if (op) this.#markUnconfirmedProducer(op, worker.child);
+			else this.#armRuntimeChildFence(worker.sessionId, worker.child, worker.producerToken);
+		}
+		return confirmed;
 	}
 
 	#handleStreamLine(

@@ -1,4 +1,11 @@
 export {
+	type AgyVersionCheck,
+	checkAgyVersion,
+	compareSemver,
+	MIN_AGY_VERSION,
+	parseAgyVersion,
+} from "./agy";
+export {
 	type AdapterOwnersParams,
 	type AdapterOwnersResult,
 	type AgentDiskView,

@@ -4,6 +4,7 @@ import { access, chmod, mkdir, readFile, realpath, rename, rm, stat, writeFile }
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { homeLayout } from "@gajae-gateway/home";
+import { checkAgyVersion, MIN_AGY_VERSION } from "@gajae-gateway/protocol";
 import { printDiscordBotReady, printDiscordSetupGuide } from "./discord-setup";
 
 /**
@@ -482,6 +483,76 @@ async function agyExecutableFile(path: string): Promise<string | undefined> {
 	}
 }
 
+const SETUP_AGY_VERSION_TIMEOUT_MS = 2_000;
+
+/**
+ * Bounded `agy --version` check using the same exit-code/version rules as the
+ * gateway's runtime preflight so setup never persists a config boot will reject.
+ */
+async function agySetupVersionError(path: string, env: NodeJS.ProcessEnv): Promise<string | undefined> {
+	let child: ReturnType<typeof Bun.spawn>;
+	try {
+		child = Bun.spawn([path, "--version"], {
+			cwd: env.PWD,
+			env,
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "pipe",
+			detached: true,
+		});
+	} catch (error) {
+		const detail = error instanceof Error ? error.message : String(error);
+		return `cannot configure engine "agy": could not run ${path} --version (${detail}); install Antigravity CLI (>= ${MIN_AGY_VERSION}) or fix config.agy.executable, then rerun setup`;
+	}
+	const killChild = () => {
+		try {
+			process.kill(-child.pid, "SIGKILL");
+		} catch {
+			/* not a group leader or already exited */
+		}
+		try {
+			child.kill("SIGKILL");
+		} catch {
+			/* already exited */
+		}
+	};
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		const timeout = new Promise<"timeout">((resolve) => {
+			timer = setTimeout(() => {
+				killChild();
+				resolve("timeout");
+			}, SETUP_AGY_VERSION_TIMEOUT_MS);
+			timer.unref?.();
+		});
+		const result = await Promise.race([
+			(async () => {
+				const [stdout, stderr, exitCode] = await Promise.all([
+					child.stdout instanceof ReadableStream ? new Response(child.stdout).text() : Promise.resolve(""),
+					child.stderr instanceof ReadableStream ? new Response(child.stderr).text() : Promise.resolve(""),
+					child.exited,
+				]);
+				return { stdout, stderr, exitCode };
+			})(),
+			timeout,
+		]);
+		if (result === "timeout") {
+			return `cannot configure engine "agy": ${path} --version timed out after ${SETUP_AGY_VERSION_TIMEOUT_MS}ms; install Antigravity CLI (>= ${MIN_AGY_VERSION}) or fix config.agy.executable, then rerun setup`;
+		}
+		const check = checkAgyVersion(result.exitCode, result.stdout, result.stderr);
+		if (check.ok) return undefined;
+		if (check.error === "invalid version response") {
+			return `cannot configure engine "agy": ${path} is not an agy executable (--version exited ${result.exitCode} without a valid agy version); install Antigravity CLI (>= ${MIN_AGY_VERSION}) or fix config.agy.executable, then rerun setup`;
+		}
+		return `cannot configure engine "agy": ${path} ${check.error}; upgrade Antigravity CLI (>= ${MIN_AGY_VERSION}), set AGY_EXECUTABLE, or fix config.agy.executable, then rerun setup`;
+	} catch (error) {
+		const detail = error instanceof Error ? error.message : String(error);
+		return `cannot configure engine "agy": could not verify ${path} --version (${detail}); install Antigravity CLI (>= ${MIN_AGY_VERSION}) or fix config.agy.executable, then rerun setup`;
+	} finally {
+		if (timer !== undefined) clearTimeout(timer);
+	}
+}
+
 /** Result of resolving the AGY executable setup must persist for managed services. */
 interface AgySetupExecutableResolution {
 	readonly error?: string;
@@ -502,7 +573,8 @@ async function resolveAgySetupExecutable(
 	env: NodeJS.ProcessEnv,
 ): Promise<AgySetupExecutableResolution> {
 	const agy = asSetupRecord(existingConfig?.agy);
-	const configured = typeof agy?.executable === "string" ? agy.executable.trim() : "";
+	const rawConfigured = typeof agy?.executable === "string" ? agy.executable : "";
+	const configured = rawConfigured.trim();
 	if (configured) {
 		if (!isAbsolute(configured))
 			return {
@@ -510,22 +582,34 @@ async function resolveAgySetupExecutable(
 			};
 		if (!(await agyExecutableFile(configured)))
 			return {
-				error: `cannot configure engine "agy": config.agy.executable is not an executable agy file: ${configured}; install Antigravity CLI (>= 1.6.0) or fix the path, then rerun setup`,
+				error: `cannot configure engine "agy": config.agy.executable is not an executable agy file: ${configured}; install Antigravity CLI (>= ${MIN_AGY_VERSION}) or fix the path, then rerun setup`,
 			};
-		return { executable: configured };
+		const versionError = await agySetupVersionError(configured, env);
+		if (versionError !== undefined) return { error: versionError };
+		return {
+			executable: configured,
+			...(configured === rawConfigured ? {} : { persist: true }),
+		};
 	}
+	const explicit = env.AGY_EXECUTABLE;
 	const candidates: string[] = [];
-	if (env.AGY_EXECUTABLE) candidates.push(env.AGY_EXECUTABLE);
+	if (explicit) candidates.push(explicit);
 	const fromPath = env.PATH !== undefined ? Bun.which("agy", { PATH: env.PATH }) : Bun.which("agy");
 	if (fromPath) candidates.push(fromPath);
 	const home = env.HOME || homedir();
 	candidates.push(join(home, ".local", "bin", "agy"), "/usr/local/bin/agy", "/opt/homebrew/bin/agy");
+	let versionError: string | undefined;
 	for (const candidate of candidates) {
 		const resolved = await agyExecutableFile(candidate);
-		if (resolved) return { executable: resolved, persist: true };
+		if (!resolved) continue;
+		const candidateVersionError = await agySetupVersionError(resolved, env);
+		if (candidateVersionError === undefined) return { executable: resolved, persist: true };
+		if (explicit !== undefined && candidate === explicit) return { error: candidateVersionError };
+		versionError ??= candidateVersionError;
 	}
+	if (versionError !== undefined) return { error: versionError };
 	return {
-		error: `cannot configure engine "agy": no agy executable is available in this environment (the stock Compose image installs GJC only and does not wire an AGY server); install Antigravity CLI (>= 1.6.0), set AGY_EXECUTABLE, or set config.agy.executable, then rerun setup`,
+		error: `cannot configure engine "agy": no agy executable is available in this environment (the stock Compose image installs GJC only and does not wire an AGY server); install Antigravity CLI (>= ${MIN_AGY_VERSION}), set AGY_EXECUTABLE, or set config.agy.executable, then rerun setup`,
 	};
 }
 

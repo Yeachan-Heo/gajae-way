@@ -1579,6 +1579,492 @@ describe("AgySessionPort", () => {
 		}
 	});
 
+	test("keeps the session fenced after an unconfirmed per-turn error until child exit is confirmed", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-unconfirmed-per-turn-"));
+		const workspace = join(home, "workspace");
+		const normalInvocations: FakeTurnInvocation[] = [];
+		const normalSpawn = makeFakeAgySpawn(normalInvocations, (prompt) => ({ reply: `recovered: ${prompt}` }));
+		let firstTurnSpawned = false;
+		const killSignals: string[] = [];
+		let resolveFirstExit!: (code: number) => void;
+		const firstExit = new Promise<number>((resolve) => {
+			resolveFirstExit = resolve;
+		});
+		const spawn = ((cmd: readonly string[], opts?: { cwd?: string; env?: Record<string, string> }) => {
+			if (cmd.includes("--input-format") && !firstTurnSpawned) {
+				firstTurnSpawned = true;
+				let stdoutController!: ReadableStreamDefaultController<Uint8Array>;
+				const stdout = new ReadableStream<Uint8Array>({
+					start(controller) {
+						stdoutController = controller;
+					},
+				});
+				const stderr = new ReadableStream<Uint8Array>({
+					start(controller) {
+						controller.close();
+					},
+				});
+				return {
+					pid: 7791,
+					stdout,
+					stderr,
+					stdin: {
+						write() {},
+						async flush() {},
+						async end() {
+							stdoutController.error(new Error("stdout read failed"));
+						},
+					},
+					exited: firstExit,
+					kill(signal?: string) {
+						killSignals.push(signal ?? "default");
+					},
+				};
+			}
+			return (normalSpawn as unknown as (cmd: readonly string[], opts?: unknown) => unknown)(cmd, opts);
+		}) as unknown as SpawnFn;
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+			spawn,
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store = await Store.open(join(home, "gateway.db"), { authority });
+		try {
+			const port = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+			});
+			const binding = await port.bind({ originKey: "slack/dm/UNCONFIRMED-PER-TURN", epoch: 1, repo: workspace });
+			await port.send({ sessionId: binding.sessionId, repo: workspace, text: "first turn", opRef: "gw-unconf-per-1" });
+			const deadline = Date.now() + 1_000;
+			let report = await port.status({ sessionId: binding.sessionId, repo: workspace, opRef: "gw-unconf-per-1" });
+			while (report.status.status !== "failed" && Date.now() < deadline) {
+				await Bun.sleep(1);
+				report = await port.status({ sessionId: binding.sessionId, repo: workspace, opRef: "gw-unconf-per-1" });
+			}
+			expect(report.status.status).toBe("failed");
+			expect(report.status.error?.code).toBe("agy_stream_error");
+			expect(killSignals).toContain("SIGTERM");
+			await Bun.sleep(3_300);
+			const persistedRaw = store.core.metaGet(`agy_op:${binding.sessionId}:gw-unconf-per-1`);
+			expect(persistedRaw).toBeDefined();
+			expect(JSON.parse(persistedRaw ?? "{}").status).toBe("in_flight");
+
+			const refused = await port
+				.send({
+					sessionId: binding.sessionId,
+					repo: workspace,
+					text: "replacement too early",
+					opRef: "gw-unconf-per-2",
+					busyWaitMs: 1,
+				})
+				.catch((error: unknown) => error);
+			expect(refused).toBeInstanceOf(GjcCliError);
+			expect((refused as GjcCliError).details).toEqual({ code: "busy", refused: true });
+			expect(normalInvocations).toHaveLength(0);
+
+			resolveFirstExit(143);
+			const settledDeadline = Date.now() + 2_000;
+			let persisted: { status?: string; errorCode?: string } = {};
+			while (Date.now() < settledDeadline) {
+				persisted = JSON.parse(store.core.metaGet(`agy_op:${binding.sessionId}:gw-unconf-per-1`) ?? "{}");
+				if (persisted.status === "failed") break;
+				await Bun.sleep(5);
+			}
+			expect(persisted.status).toBe("failed");
+			expect(persisted.errorCode).toBe("agy_stream_error");
+
+			const recovered = await port.request({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "replacement",
+				opRef: "gw-unconf-per-2",
+				maxWaitMs: 1_000,
+			});
+			expect(recovered.status.status.status).toBe("terminal_ok");
+			expect(recovered.assistant.text).toBe("recovered: replacement");
+			expect(normalInvocations).toHaveLength(1);
+			await client.stop();
+		} finally {
+			resolveFirstExit(143);
+			store.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	}, 15_000);
+
+	test("startup reconciliation fences an unconfirmed error producer instead of skipping a finalized op", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-unconfirmed-restart-"));
+		const workspace = join(home, "workspace");
+		const dbPath = join(home, "gateway.db");
+		const normalInvocations: FakeTurnInvocation[] = [];
+		const normalSpawn = makeFakeAgySpawn(normalInvocations, (prompt) => ({ reply: `recovered: ${prompt}` }));
+		let firstTurnSpawned = false;
+		let firstTurnEnv: Record<string, string> | undefined;
+		const firstExit = new Promise<number>(() => {});
+		const spawn = ((cmd: readonly string[], opts?: { cwd?: string; env?: Record<string, string> }) => {
+			if (cmd.includes("--input-format") && !firstTurnSpawned) {
+				firstTurnSpawned = true;
+				firstTurnEnv = opts?.env;
+				let stdoutController!: ReadableStreamDefaultController<Uint8Array>;
+				const stdout = new ReadableStream<Uint8Array>({
+					start(controller) {
+						stdoutController = controller;
+					},
+				});
+				const stderr = new ReadableStream<Uint8Array>({
+					start(controller) {
+						controller.close();
+					},
+				});
+				return {
+					pid: 7793,
+					stdout,
+					stderr,
+					stdin: {
+						write() {},
+						async flush() {},
+						async end() {
+							stdoutController.error(new Error("stdout read failed"));
+						},
+					},
+					exited: firstExit,
+					kill() {},
+				};
+			}
+			return (normalSpawn as unknown as (cmd: readonly string[], opts?: unknown) => unknown)(cmd, opts);
+		}) as unknown as SpawnFn;
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+			spawn,
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store1 = await Store.open(dbPath, { authority });
+		let store1Closed = false;
+		let store2: Store | undefined;
+		try {
+			const port1 = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store1,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+			});
+			const binding = await port1.bind({ originKey: "slack/dm/UNCONFIRMED-RESTART", epoch: 1, repo: workspace });
+			await port1.send({ sessionId: binding.sessionId, repo: workspace, text: "first turn", opRef: "gw-unconf-r-1" });
+			const deadline = Date.now() + 1_000;
+			let report = await port1.status({ sessionId: binding.sessionId, repo: workspace, opRef: "gw-unconf-r-1" });
+			while (report.status.status !== "failed" && Date.now() < deadline) {
+				await Bun.sleep(1);
+				report = await port1.status({ sessionId: binding.sessionId, repo: workspace, opRef: "gw-unconf-r-1" });
+			}
+			expect(report.status.status).toBe("failed");
+			await Bun.sleep(3_300);
+			const persistedRaw = store1.core.metaGet(`agy_op:${binding.sessionId}:gw-unconf-r-1`);
+			expect(persistedRaw).toBeDefined();
+			expect(JSON.parse(persistedRaw ?? "{}").status).toBe("in_flight");
+			const token = firstTurnEnv?.GAJAEWAY_AGY_PRODUCER_TOKEN;
+			expect(token).toBeDefined();
+			store1.close();
+			store1Closed = true;
+
+			const producer: FakeProducerState = {
+				identity: "7793:start",
+				command: "/usr/local/bin/agy --input-format stream-json --output-format stream-json",
+				env: new Map([["GAJAEWAY_AGY_PRODUCER_TOKEN", token ?? ""]]),
+				live: true,
+			};
+			const producers = new Map<number, FakeProducerState>([[7793, producer]]);
+			const { control, signals } = makeProcessControl(producers);
+			store2 = await Store.open(dbPath, { authority });
+			const port2 = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store2,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+				processControl: control,
+			});
+			const recoveredReport = await port2.status({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				opRef: "gw-unconf-r-1",
+			});
+			expect(signals.map((signal) => signal.signal)).toContain("SIGTERM");
+			expect(producer.live).toBe(false);
+			expect(recoveredReport.status.status).toBe("failed");
+			expect(recoveredReport.status.error?.code).toBe("agy_interrupted");
+
+			const recovered = await port2.request({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "replacement",
+				opRef: "gw-unconf-r-2",
+				maxWaitMs: 1_000,
+			});
+			expect(recovered.status.status.status).toBe("terminal_ok");
+			expect(recovered.assistant.text).toBe("recovered: replacement");
+			expect(normalInvocations).toHaveLength(1);
+		} finally {
+			if (!store1Closed) store1.close();
+			store2?.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	}, 15_000);
+
+	test("keeps the session fenced after an unconfirmed persistent worker error", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-unconfirmed-persistent-"));
+		const workspace = join(home, "workspace");
+		const normalInvocations: FakeTurnInvocation[] = [];
+		const normalSpawn = makeFakeAgySpawn(normalInvocations, (prompt) => ({ reply: `recovered: ${prompt}` }));
+		let firstTurnSpawned = false;
+		const killSignals: string[] = [];
+		let resolveFirstExit!: (code: number) => void;
+		const firstExit = new Promise<number>((resolve) => {
+			resolveFirstExit = resolve;
+		});
+		const spawn = ((cmd: readonly string[], opts?: { cwd?: string; env?: Record<string, string> }) => {
+			if (cmd.includes("--input-format") && !firstTurnSpawned) {
+				firstTurnSpawned = true;
+				let stdoutController!: ReadableStreamDefaultController<Uint8Array>;
+				const stdout = new ReadableStream<Uint8Array>({
+					start(controller) {
+						stdoutController = controller;
+					},
+				});
+				const stderr = new ReadableStream<Uint8Array>({
+					start(controller) {
+						controller.close();
+					},
+				});
+				return {
+					pid: 7794,
+					stdout,
+					stderr,
+					stdin: {
+						write() {
+							stdoutController.error(new Error("persistent stdout failed"));
+						},
+						async flush() {},
+						async end() {},
+					},
+					exited: firstExit,
+					kill(signal?: string) {
+						killSignals.push(signal ?? "default");
+					},
+				};
+			}
+			return (normalSpawn as unknown as (cmd: readonly string[], opts?: unknown) => unknown)(cmd, opts);
+		}) as unknown as SpawnFn;
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+			spawn,
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store = await Store.open(join(home, "gateway.db"), { authority });
+		try {
+			const port = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store,
+				client,
+				config: { serverMode: "attached", sandbox: true, transport: "persistent" },
+				authority,
+			});
+			const binding = await port.bind({ originKey: "slack/dm/UNCONFIRMED-PERSIST", epoch: 1, repo: workspace });
+			await port.send({ sessionId: binding.sessionId, repo: workspace, text: "first turn", opRef: "gw-unconf-p-1" });
+			const deadline = Date.now() + 5_000;
+			let report = await port.status({ sessionId: binding.sessionId, repo: workspace, opRef: "gw-unconf-p-1" });
+			while (report.status.status !== "failed" && Date.now() < deadline) {
+				await Bun.sleep(5);
+				report = await port.status({ sessionId: binding.sessionId, repo: workspace, opRef: "gw-unconf-p-1" });
+			}
+			expect(report.status.status).toBe("failed");
+			expect(report.status.error?.code).toBe("agy_worker_exited");
+			expect(killSignals).toContain("SIGTERM");
+			await Bun.sleep(200);
+			const persistedRaw = store.core.metaGet(`agy_op:${binding.sessionId}:gw-unconf-p-1`);
+			expect(persistedRaw).toBeDefined();
+			expect(JSON.parse(persistedRaw ?? "{}").status).toBe("in_flight");
+			const refused = await port
+				.send({
+					sessionId: binding.sessionId,
+					repo: workspace,
+					text: "replacement too early",
+					opRef: "gw-unconf-p-2",
+					busyWaitMs: 1,
+				})
+				.catch((error: unknown) => error);
+			expect(refused).toBeInstanceOf(GjcCliError);
+			expect((refused as GjcCliError).details).toEqual({ code: "busy", refused: true });
+			expect(normalInvocations).toHaveLength(0);
+
+			resolveFirstExit(143);
+			const settledDeadline = Date.now() + 2_000;
+			let persisted: { status?: string; errorCode?: string } = {};
+			while (Date.now() < settledDeadline) {
+				persisted = JSON.parse(store.core.metaGet(`agy_op:${binding.sessionId}:gw-unconf-p-1`) ?? "{}");
+				if (persisted.status === "failed") break;
+				await Bun.sleep(5);
+			}
+			expect(persisted.status).toBe("failed");
+			expect(persisted.errorCode).toBe("agy_worker_exited");
+			const recovered = await port.request({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "replacement",
+				opRef: "gw-unconf-p-2",
+				maxWaitMs: 1_000,
+			});
+			expect(recovered.status.status.status).toBe("terminal_ok");
+			expect(recovered.assistant.text).toBe("recovered: replacement");
+			expect(normalInvocations).toHaveLength(1);
+			await client.stop();
+		} finally {
+			resolveFirstExit(143);
+			store.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	}, 15_000);
+
+	test("close rejects an unconfirmed persistent worker exit and keeps the session fenced until exit", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-close-persistent-"));
+		const workspace = join(home, "workspace");
+		const killSignals: string[] = [];
+		let resolveExit!: (code: number) => void;
+		const exited = new Promise<number>((resolve) => {
+			resolveExit = resolve;
+		});
+		let spawned = 0;
+		const spawn = ((cmd: readonly string[]) => {
+			if (cmd[1] === "--version") return simpleProc(0, "1.6.1\n");
+			if (cmd[1] === "server" && cmd[2] === "status") return simpleProc(0, "Status: running\nPID: 7777\n");
+			spawned += 1;
+			let stdoutController!: ReadableStreamDefaultController<Uint8Array>;
+			const stdout = new ReadableStream<Uint8Array>({
+				start(controller) {
+					stdoutController = controller;
+				},
+			});
+			const stderr = new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.close();
+				},
+			});
+			return {
+				pid: 7795,
+				stdout,
+				stderr,
+				stdin: {
+					write() {
+						stdoutController.enqueue(
+							new TextEncoder().encode(
+								`${JSON.stringify({
+									event: "result",
+									result: {
+										conversation_id: "agy-conv-7795",
+										status: "SUCCESS",
+										response: "idle done",
+										duration_seconds: 0.1,
+										num_turns: 1,
+										usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+									},
+								})}\n`,
+							),
+						);
+					},
+					async flush() {},
+					async end() {},
+				},
+				exited,
+				kill(signal?: string) {
+					killSignals.push(signal ?? "default");
+				},
+			};
+		}) as unknown as SpawnFn;
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+			spawn,
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store = await Store.open(join(home, "gateway.db"), { authority });
+		try {
+			const port = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store,
+				client,
+				config: { serverMode: "attached", sandbox: true, transport: "persistent" },
+				authority,
+			});
+			const binding = await port.bind({ originKey: "slack/dm/CLOSE-PERSISTENT", epoch: 1, repo: workspace });
+			await port.send({ sessionId: binding.sessionId, repo: workspace, text: "turn", opRef: "gw-close-p-1" });
+			const deadline = Date.now() + 1_000;
+			let report = await port.status({ sessionId: binding.sessionId, repo: workspace, opRef: "gw-close-p-1" });
+			while (report.status.status !== "terminal_ok" && Date.now() < deadline) {
+				await Bun.sleep(5);
+				report = await port.status({ sessionId: binding.sessionId, repo: workspace, opRef: "gw-close-p-1" });
+			}
+			expect(report.status.status).toBe("terminal_ok");
+			expect(spawned).toBe(1);
+			const closeError = await port
+				.close({ sessionId: binding.sessionId, repo: workspace })
+				.catch((error: unknown) => error);
+			expect(closeError).toBeInstanceOf(GjcCliError);
+			expect((closeError as GjcCliError).details).toMatchObject({ code: "termination_unconfirmed", pid: 7795 });
+			expect(killSignals).toEqual(["SIGTERM", "SIGKILL"]);
+			const persistedRaw = store.core.metaGet(`agy_op:${binding.sessionId}:gw-close-p-1`);
+			expect(JSON.parse(persistedRaw ?? "{}")).toMatchObject({
+				status: "terminal_ok",
+				terminationUnconfirmed: true,
+			});
+			const refused = await port
+				.send({
+					sessionId: binding.sessionId,
+					repo: workspace,
+					text: "replacement too early",
+					opRef: "gw-close-p-2",
+					busyWaitMs: 1,
+				})
+				.catch((error: unknown) => error);
+			expect(refused).toBeInstanceOf(GjcCliError);
+			expect((refused as GjcCliError).details).toEqual({ code: "busy", refused: true });
+
+			resolveExit(143);
+			const settledDeadline = Date.now() + 1_000;
+			let persisted: { status?: string; terminationUnconfirmed?: boolean } = {};
+			while (Date.now() < settledDeadline) {
+				persisted = JSON.parse(store.core.metaGet(`agy_op:${binding.sessionId}:gw-close-p-1`) ?? "{}");
+				if (persisted.terminationUnconfirmed === undefined) break;
+				await Bun.sleep(5);
+			}
+			expect(persisted.status).toBe("terminal_ok");
+			expect(persisted.terminationUnconfirmed).toBeUndefined();
+			await port.close({ sessionId: binding.sessionId, repo: workspace });
+		} finally {
+			resolveExit(143);
+			store.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	}, 15_000);
+
 	test("persistent worker retires and confirms child exit before releasing an active turn", async () => {
 		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-persist-exit-fence-"));
 		const workspace = join(home, "workspace");

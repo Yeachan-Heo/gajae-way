@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -134,8 +134,23 @@ const fullEnv = {
 	[SETUP_ENV.telegramToken]: TELEGRAM_TOKEN,
 };
 
-/** An executable that satisfies setup's AGY bootability check without running it. */
-const agyEnv = { ...fullEnv, AGY_EXECUTABLE: process.execPath };
+const AGY_VERSION_SCRIPT = `#!/bin/sh\nif [ "$1" = "--version" ]; then printf 'agy 1.6.1\\n'; exit 0; fi\nexit 0\n`;
+
+let agyFixtureRoot = "";
+let agyExecutable = "";
+let agyEnv: Record<string, string>;
+
+beforeAll(async () => {
+	agyFixtureRoot = await mkdtemp(join(tmpdir(), "gajaeway-setup-agy-"));
+	agyExecutable = join(agyFixtureRoot, "agy");
+	await writeFile(agyExecutable, AGY_VERSION_SCRIPT);
+	await chmod(agyExecutable, 0o755);
+	agyEnv = { ...fullEnv, AGY_EXECUTABLE: agyExecutable };
+});
+
+afterAll(async () => {
+	if (agyFixtureRoot) await rm(agyFixtureRoot, { recursive: true, force: true });
+});
 
 describe("setup arguments", () => {
 	test("tokens are refused as arguments, and the value is never echoed", () => {
@@ -478,7 +493,7 @@ describe("setup writing", () => {
 			});
 			const config = JSON.parse(await readFile(join(home, "config.json"), "utf8"));
 			expect(config.engine).toBe("agy");
-			expect(config.agy?.executable).toBe(process.execPath);
+			expect(config.agy?.executable).toBe(agyExecutable);
 		});
 	});
 
@@ -487,7 +502,7 @@ describe("setup writing", () => {
 			const bin = join(home, "custom-bin");
 			const agy = join(bin, "agy");
 			await mkdir(bin, { recursive: true });
-			await writeFile(agy, "#!/bin/sh\nexit 0\n");
+			await writeFile(agy, AGY_VERSION_SCRIPT);
 			await chmod(agy, 0o755);
 			await runSetup(["--from-env", "--engine", "agy", "--adapters", "discord"], {
 				home,
@@ -500,13 +515,116 @@ describe("setup writing", () => {
 		});
 	});
 
+	test("setup --engine agy rejects a non-agy executable and preserves the existing config", async () => {
+		await withHome(async (home) => {
+			await mkdir(home, { recursive: true });
+			const configPath = join(home, "config.json");
+			const existing = { schemaVersion: 1, engine: "gjc" };
+			await writeFile(configPath, JSON.stringify(existing));
+			const notAgy = join(home, "not-agy");
+			await writeFile(
+				notAgy,
+				'#!/bin/sh\nif [ "$1" = "--version" ]; then printf \'not a version\\n\'; exit 0; fi\nexit 0\n',
+			);
+			await chmod(notAgy, 0o755);
+			const error = await runSetup(["--from-env", "--engine", "agy", "--adapters", "discord"], {
+				home,
+				env: { ...fullEnv, AGY_EXECUTABLE: notAgy },
+				fetch: fakePlatform().fetch,
+				log: () => {},
+			}).catch((caught: Error) => caught);
+			expect(error).toBeInstanceOf(SetupError);
+			const message = (error as Error).message;
+			expect(message).toContain('cannot configure engine "agy"');
+			expect(message).toContain("not an agy executable");
+			expect(JSON.parse(await readFile(configPath, "utf8"))).toEqual(existing);
+			expect(await allFiles(home)).toEqual([configPath, notAgy]);
+		});
+	});
+
+	test("setup --engine agy rejects an older executable and preserves the existing config", async () => {
+		await withHome(async (home) => {
+			await mkdir(home, { recursive: true });
+			const configPath = join(home, "config.json");
+			const existing = { schemaVersion: 1, engine: "gjc" };
+			await writeFile(configPath, JSON.stringify(existing));
+			const oldAgy = join(home, "old-agy");
+			await writeFile(
+				oldAgy,
+				'#!/bin/sh\nif [ "$1" = "--version" ]; then printf \'agy 1.5.2\\n\'; exit 0; fi\nexit 0\n',
+			);
+			await chmod(oldAgy, 0o755);
+			const error = await runSetup(["--from-env", "--engine", "agy", "--adapters", "discord"], {
+				home,
+				env: { ...fullEnv, AGY_EXECUTABLE: oldAgy },
+				fetch: fakePlatform().fetch,
+				log: () => {},
+			}).catch((caught: Error) => caught);
+			expect(error).toBeInstanceOf(SetupError);
+			const message = (error as Error).message;
+			expect(message).toContain('cannot configure engine "agy"');
+			expect(message).toContain("requires agy >= 1.6.0");
+			expect(message).toContain("1.5.2");
+			expect(JSON.parse(await readFile(configPath, "utf8"))).toEqual(existing);
+			expect(await allFiles(home)).toEqual([configPath, oldAgy]);
+		});
+	});
+
+	test("setup --engine agy bounds a hanging version probe and preserves the existing config", async () => {
+		await withHome(async (home) => {
+			await mkdir(home, { recursive: true });
+			const configPath = join(home, "config.json");
+			const existing = { schemaVersion: 1, engine: "gjc" };
+			await writeFile(configPath, JSON.stringify(existing));
+			const hanging = join(home, "hanging-agy");
+			await writeFile(hanging, "#!/bin/sh\nexec sleep 30\n");
+			await chmod(hanging, 0o755);
+			const started = Date.now();
+			const error = await runSetup(["--from-env", "--engine", "agy", "--adapters", "discord"], {
+				home,
+				env: { ...fullEnv, AGY_EXECUTABLE: hanging },
+				fetch: fakePlatform().fetch,
+				log: () => {},
+			}).catch((caught: Error) => caught);
+			expect(Date.now() - started).toBeLessThan(4_000);
+			expect(error).toBeInstanceOf(SetupError);
+			const message = (error as Error).message;
+			expect(message).toContain('cannot configure engine "agy"');
+			expect(message).toContain("timed out");
+			expect(JSON.parse(await readFile(configPath, "utf8"))).toEqual(existing);
+			expect(await allFiles(home)).toEqual([configPath, hanging]);
+		});
+	}, 5_000);
+
+	test("setup --engine agy normalizes a whitespace-padded configured executable", async () => {
+		await withHome(async (home) => {
+			const bin = join(home, "configured-bin");
+			const configured = join(bin, "agy");
+			await mkdir(bin, { recursive: true });
+			await writeFile(configured, AGY_VERSION_SCRIPT);
+			await chmod(configured, 0o755);
+			await writeFile(
+				join(home, "config.json"),
+				JSON.stringify({ schemaVersion: 1, engine: "agy", agy: { executable: ` ${configured} ` } }),
+			);
+			await runSetup(["--from-env", "--engine", "agy", "--adapters", "discord"], {
+				home,
+				env: agyEnv,
+				fetch: fakePlatform().fetch,
+				log: () => {},
+			});
+			const config = JSON.parse(await readFile(join(home, "config.json"), "utf8"));
+			expect(config.agy?.executable).toBe(configured);
+		});
+	});
+
 	test("setup --engine agy never overwrites an existing config.agy.executable", async () => {
 		await withHome(async (home) => {
 			const bin = join(home, "configured-bin");
 			const configured = join(bin, "agy");
 			const stateDir = join(home, "agy-state");
 			await mkdir(bin, { recursive: true });
-			await writeFile(configured, "#!/bin/sh\nexit 0\n");
+			await writeFile(configured, AGY_VERSION_SCRIPT);
 			await chmod(configured, 0o755);
 			await writeFile(
 				join(home, "config.json"),
