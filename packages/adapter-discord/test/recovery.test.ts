@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ImagePreparationBudget } from "@gajae-gateway/images";
-import { encodeFrame, MAX_FRAME_BYTES, PROFILE_VERSION } from "@gajae-gateway/protocol";
+import { encodeFrame, MAX_FRAME_BYTES, PROFILE_VERSION, ProtocolError } from "@gajae-gateway/protocol";
 import {
 	createDiscordImagePreparer,
 	DiscordImagePreparationError,
@@ -2724,6 +2724,202 @@ test("retained barrier recovery scheduling is deduplicated and backs off across 
 		gateway.cancelRecoveryRetry();
 		console.log = originalLog;
 		console.error = originalError;
+	}
+});
+
+test("a live DM retryable gateway rejection schedules recovery and is delivered automatically after startup recovery", async () => {
+	const cursorPath = join(home, "live-dm-rejection-auto-recovery", "recovery-cursor.json");
+	const dmId = snowflakeFromTimestamp(Date.now());
+	const dm = message(dmId, {
+		content: `ping <@${bot.id}> dm`,
+		author: { id: "human-dm" },
+		channel: { id: "dm-1", type: 1 } as never,
+		guild: undefined,
+	});
+	const dmMessages: DiscordInboundMessage[] = [];
+	const dmChannel = Object.assign(fakeChannel(dmMessages), { id: "dm-1" });
+	let firstAttemptFailed!: () => void;
+	const failed = new Promise<void>((resolve) => {
+		firstAttemptFailed = resolve;
+	});
+	let fail = true;
+	const delivered: string[] = [];
+	const client = {
+		request: async (verb: string, params?: unknown) => {
+			if (verb !== "chat.send") return {};
+			const id = (params as ChatSendParamsLite).messageId as string;
+			if (fail) {
+				fail = false;
+				firstAttemptFailed();
+				throw new ProtocolError("verb_failed", "gateway request failed");
+			}
+			delivered.push(id);
+			return { engaged: true, turnId: "turn-1" };
+		},
+	};
+	const gateway = gatewayWithDiscord(
+		{ channels: { fetch: async (id: string) => (id === "dm-1" ? dmChannel : undefined) } },
+		client,
+		cursorPath,
+		{},
+		() => bot,
+		async () => ({ images: [] }),
+	);
+	const handler = createDiscordMessageCreateHandler(gateway, {
+		getBotUser: () => bot,
+		channels: {},
+		voice: undefined,
+		prepareImages: async () => ({ images: [] }),
+	});
+	const originalError = console.error;
+	console.error = () => {};
+	try {
+		await gateway.recoverMissedMessages();
+		expect(gateway.recoveryRetryPending).toBe(false);
+		dmMessages.push(dm);
+		handler(dm);
+		await failed;
+		await settle(20);
+		// The connection stays up and recovery is armed for the non-root DM failure.
+		expect(gateway.gatewayAvailable()).toBe(true);
+		expect(gateway.recoveryRetryPending).toBe(true);
+		for (let attempt = 0; attempt < 600 && delivered.length < 1; attempt++) await Bun.sleep(5);
+		expect(delivered).toEqual([dmId]);
+		expect(gateway.recoveryRetryPending).toBe(false);
+		await settle(50);
+		expect(delivered).toEqual([dmId]);
+	} finally {
+		console.error = originalError;
+	}
+});
+
+test("a live thread reply retryable gateway rejection schedules recovery and is delivered automatically after startup recovery", async () => {
+	const cursorPath = join(home, "live-thread-reply-rejection-auto-recovery", "recovery-cursor.json");
+	const now = Date.now();
+	const threadId = snowflakeFromTimestamp(now - 60_000);
+	const replyId = snowflakeFromTimestamp(now - 30_000);
+	const reply = message(replyId, {
+		content: `ping <@${bot.id}> reply`,
+		author: { id: "human-1" },
+		channel: { id: threadId, type: 11, parentId: "channel-1" } as never,
+		mentions: { has: (user: unknown) => user === bot },
+	});
+	const threadMessages: DiscordInboundMessage[] = [];
+	const thread = Object.assign(fakeChannel(threadMessages), { id: threadId, parentId: "channel-1" });
+	const parent = Object.assign(fakeChannel([]), {
+		threads: {
+			fetchActive: async () => ({ threads: [thread] }),
+			fetchArchived: async () => ({ threads: [], hasMore: false }),
+		},
+	});
+	let firstAttemptFailed!: () => void;
+	const failed = new Promise<void>((resolve) => {
+		firstAttemptFailed = resolve;
+	});
+	let fail = true;
+	const delivered: string[] = [];
+	const client = {
+		request: async (verb: string, params?: unknown) => {
+			if (verb !== "chat.send") return {};
+			const id = (params as ChatSendParamsLite).messageId as string;
+			if (fail) {
+				fail = false;
+				firstAttemptFailed();
+				throw new ProtocolError("verb_failed", "gateway request failed");
+			}
+			delivered.push(id);
+			return { engaged: true, turnId: "turn-1" };
+		},
+	};
+	const gateway = gatewayWithDiscord(
+		{
+			channels: {
+				fetch: async (id: string) => {
+					if (id === "channel-1") return parent;
+					return id === threadId ? thread : undefined;
+				},
+			},
+		},
+		client,
+		cursorPath,
+		{ "channel-1": {} },
+		() => bot,
+		async () => ({ images: [] }),
+	);
+	const handler = createDiscordMessageCreateHandler(gateway, {
+		getBotUser: () => bot,
+		channels: { "channel-1": {} },
+		voice: undefined,
+		prepareImages: async () => ({ images: [] }),
+	});
+	const originalError = console.error;
+	console.error = () => {};
+	try {
+		await gateway.recoverMissedMessages();
+		expect(gateway.recoveryRetryPending).toBe(false);
+		threadMessages.push(reply);
+		handler(reply);
+		await failed;
+		await settle(20);
+		// The connection stays up and recovery is armed for the non-root thread reply.
+		expect(gateway.gatewayAvailable()).toBe(true);
+		expect(gateway.recoveryRetryPending).toBe(true);
+		for (let attempt = 0; attempt < 600 && delivered.length < 1; attempt++) await Bun.sleep(5);
+		expect(delivered).toEqual([replyId]);
+		expect(gateway.recoveryRetryPending).toBe(false);
+		await settle(50);
+		expect(delivered).toEqual([replyId]);
+	} finally {
+		console.error = originalError;
+	}
+});
+
+test("live chat.send timeout reconnects while permanent gateway rejections do not arm recovery", async () => {
+	const originalError = console.error;
+	const originalLog = console.log;
+	console.error = () => {};
+	console.log = () => {};
+	try {
+		const timeoutGateway = wiredGateway(
+			fakeChannel([]),
+			{
+				request: async (verb: string) => {
+					if (verb === "chat.send")
+						throw new ProtocolError("verb_failed", "request timed out after 30000ms (chat.send)");
+					return {};
+				},
+			},
+			join(home, "live-chat-send-timeout", "recovery-cursor.json"),
+		);
+		await timeoutGateway.requestInbound("9001", channelOrigin, `<@${bot.id}> hi`, {
+			mentioned: true,
+			group: true,
+			authorId: "human-1",
+		} as never);
+		expect(timeoutGateway.gatewayAvailable()).toBe(false);
+		expect(timeoutGateway.recoveryRetryPending).toBe(false);
+		for (const code of ["invalid_params", "unauthorized", "action_execution_disabled"] as const) {
+			const gateway = wiredGateway(
+				fakeChannel([]),
+				{
+					request: async (verb: string) => {
+						if (verb === "chat.send") throw new ProtocolError(code, "rejected");
+						return {};
+					},
+				},
+				join(home, `live-chat-send-rejected-${code}`, "recovery-cursor.json"),
+			);
+			await gateway.requestInbound("9002", channelOrigin, `<@${bot.id}> hi`, {
+				mentioned: true,
+				group: true,
+				authorId: "human-1",
+			} as never);
+			expect(gateway.gatewayAvailable()).toBe(true);
+			expect(gateway.recoveryRetryPending).toBe(false);
+		}
+	} finally {
+		console.error = originalError;
+		console.log = originalLog;
 	}
 });
 

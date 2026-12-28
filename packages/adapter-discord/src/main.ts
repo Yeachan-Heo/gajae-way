@@ -140,14 +140,30 @@ export function monitorFailureDecision(
 	return strikes + 1 >= MONITOR_STRIKES ? { action: "reconnect" } : { action: "retry", strikes: strikes + 1 };
 }
 
+/** The SDK reports a local request timeout as verb_failed with this exact message shape. */
+const GATEWAY_REQUEST_TIMEOUT = /^request timed out after \d+ms(?: \([^)]+\))?$/;
+
+/** A local SDK request timeout may mean the link is wedged even though no error frame arrived. */
+function isGatewayRequestTimeout(error: unknown): boolean {
+	return error instanceof ProtocolError && error.code === "verb_failed" && GATEWAY_REQUEST_TIMEOUT.test(error.message);
+}
+
 /** A gateway application-level refusal proves the link is up; only link failures reconnect. */
 function isGatewayApplicationRejection(error: unknown): boolean {
 	return (
 		error instanceof ProtocolError &&
-		(error.code === "verb_failed" ||
+		((error.code === "verb_failed" && !isGatewayRequestTimeout(error)) ||
 			error.code === "invalid_params" ||
 			error.code === "unauthorized" ||
 			error.code === "action_execution_disabled")
+	);
+}
+
+/** Refusals that will fail identically on every retry; never arm recovery for them. */
+function isNonRetryableGatewayRejection(error: unknown): boolean {
+	return (
+		error instanceof ProtocolError &&
+		(error.code === "invalid_params" || error.code === "unauthorized" || error.code === "action_execution_disabled")
 	);
 }
 const DISCORD_MESSAGE_LIMIT = 2_000;
@@ -2135,6 +2151,7 @@ export class ReconnectingGateway {
 	#recovering = false;
 	#retryTimer: ReturnType<typeof setTimeout> | undefined;
 	#retryAttempt = 0;
+	#retryRequestedDuringPass = false;
 	readonly #unreadableRecoveryTargets = new Map<string, number>();
 	/**
 	 * Targets that exhausted their unreadable retry budget. They are only probed
@@ -2224,8 +2241,8 @@ export class ReconnectingGateway {
 	 */
 	#recoveryWillVisit(conversationId: string): boolean {
 		if (this.#quarantinedRecoveryTargets.has(conversationId)) return false;
-		if (Object.prototype.hasOwnProperty.call(this.config.channels ?? {}, conversationId)) return true;
-		return Object.prototype.hasOwnProperty.call(this.#cursors?.knownDms ?? {}, conversationId);
+		if (Object.hasOwn(this.config.channels ?? {}, conversationId)) return true;
+		return Object.hasOwn(this.#cursors?.knownDms ?? {}, conversationId);
 	}
 
 	/**
@@ -2489,6 +2506,7 @@ export class ReconnectingGateway {
 			return;
 		}
 		this.#recovering = true;
+		this.#retryRequestedDuringPass = false;
 		// A pass counts as complete only when every non-quarantined target finished cleanly.
 		// Permission-dead targets are still probed on reconnect, but stop driving a 60s error loop.
 		let completed = false;
@@ -2538,9 +2556,12 @@ export class ReconnectingGateway {
 			);
 		} finally {
 			this.#recovering = false;
-			// A completed pass must not cancel the retry armed for a root barrier retained
-			// while the pass was running (for example by a live preparation failure).
-			if (completed && !this.#hasRetainedRecoverableThreadRoot()) this.cancelRecoveryRetry();
+			const retryRequestedDuringPass = this.#retryRequestedDuringPass;
+			this.#retryRequestedDuringPass = false;
+			// A completed pass must not cancel a retry armed while the pass was running
+			// (a retained root barrier or a live non-root send failure).
+			if (completed && !retryRequestedDuringPass && !this.#hasRetainedRecoverableThreadRoot())
+				this.cancelRecoveryRetry();
 			else this.scheduleRecoveryRetry();
 			// A resolved pass means its progress is on disk. Persists stay fire-and-forget
 			// during the pass, then the pass joins the chain before reporting completion.
@@ -2836,6 +2857,7 @@ export class ReconnectingGateway {
 
 	/** Re-runs recovery after a backoff so a paused or truncated gap keeps draining. */
 	private scheduleRecoveryRetry(): void {
+		if (this.#recovering) this.#retryRequestedDuringPass = true;
 		if (this.#retryTimer) return;
 		const delay = Math.min(RECOVERY_RETRY_MAX_MS, RECOVERY_RETRY_BASE_MS * 2 ** Math.min(this.#retryAttempt++, 6));
 		console.log(`Discord recovery retrying in ${delay}ms.`);
@@ -3403,6 +3425,7 @@ export class ReconnectingGateway {
 		let notSent = false;
 		let failure: RecoveryFailureClass = "write-path-unknown";
 		let summary = "unclassified chat.send failure";
+		let retryableFailure = true;
 		const history = this.#joinedThreadHistory.get(messageId);
 		const verdict = await this.#inbound.join(messageId, async () => {
 			own = true;
@@ -3453,17 +3476,27 @@ export class ReconnectingGateway {
 				);
 				failure = classifyRecoveryFailure(error);
 				summary = summarizeRecoveryFailure(error);
+				retryableFailure = failure !== "terminal-message" && !isNonRetryableGatewayRejection(error);
 				// A typed gateway rejection proves the link answered; reconnecting would
 				// drop this live client and queue every retry behind a needless backoff.
-				if (!isGatewayApplicationRejection(error)) this.scheduleReconnect();
+				// A local request timeout is different: the link may be wedged, so reconnect.
+				if (isGatewayRequestTimeout(error) || !isGatewayApplicationRejection(error)) {
+					this.scheduleReconnect();
+				} else if (retryableFailure) {
+					// Keep the live link but arm the bounded recovery loop, so a transient
+					// non-root DM or thread reply failure is retried without an unrelated reconnect.
+					this.scheduleRecoveryRetry();
+				}
 				return "unavailable";
 			}
 		});
 		if (verdict !== "unavailable") {
 			this.#acceptThreadRoot(messageId);
 			this.#joinedThreadHistory.delete(messageId);
-		} else {
+		} else if (retryableFailure) {
 			this.#releaseUnrecoverableThreadRoot(messageId, failure);
+		} else {
+			this.abandonThreadRoot(messageId);
 		}
 		if (verdict === "duplicate" || (verdict === "acked" && !own)) return { verdict: "duplicate" };
 		if (verdict === "acked") {
