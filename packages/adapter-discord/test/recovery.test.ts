@@ -2695,34 +2695,28 @@ test("retained barrier recovery scheduling is deduplicated and backs off across 
 		prepareImages: failPrepareImages,
 	});
 	const originalError = console.error;
-	const originalLog = console.log;
-	const retryLogs: string[] = [];
 	console.error = () => {};
-	console.log = (...args: unknown[]) => {
-		const line = args.map(String).join(" ");
-		if (line.includes("Discord recovery retrying in")) retryLogs.push(line);
-	};
 	try {
 		await gateway.recoverMissedMessages();
 		expect(gateway.recoveryRetryPending).toBe(false);
+		expect(gateway.recoveryRetryDelayMs).toBeUndefined();
 		parentMessages.push(trigger);
 		handler(trigger);
 		await liveRootPrepare;
 		await settle(20);
-		expect(retryLogs).toHaveLength(1);
-		expect(retryLogs[0]).toContain("1000ms");
+		expect(gateway.recoveryRetryPending).toBe(true);
+		expect(gateway.recoveryRetryDelayMs).toBe(1000);
 		// Repeated failures while the timer is armed must not schedule a duplicate.
 		gateway.threadRootFailed(triggerId, "retryable");
 		gateway.threadRootFailed(triggerId, "retryable");
-		expect(retryLogs).toHaveLength(1);
+		expect(gateway.recoveryRetryPending).toBe(true);
+		expect(gateway.recoveryRetryDelayMs).toBe(1000);
 		// The failed automatic pass arms a longer, bounded backoff.
-		for (let attempt = 0; attempt < 500 && retryLogs.length < 2; attempt++) await Bun.sleep(5);
-		expect(retryLogs).toHaveLength(2);
-		expect(retryLogs[1]).toContain("2000ms");
+		for (let attempt = 0; attempt < 500 && gateway.recoveryRetryDelayMs !== 2000; attempt++) await Bun.sleep(5);
+		expect(gateway.recoveryRetryDelayMs).toBe(2000);
 		expect(gateway.recoveryRetryPending).toBe(true);
 	} finally {
 		gateway.cancelRecoveryRetry();
-		console.log = originalLog;
 		console.error = originalError;
 	}
 });

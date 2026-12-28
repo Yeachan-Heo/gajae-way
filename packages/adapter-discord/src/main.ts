@@ -2151,6 +2151,7 @@ export class ReconnectingGateway {
 	#cursorSaves: Promise<void> = Promise.resolve();
 	#recovering = false;
 	#retryTimer: ReturnType<typeof setTimeout> | undefined;
+	#retryDelayMs: number | undefined;
 	#retryAttempt = 0;
 	#retryRequestedDuringPass = false;
 	readonly #unreadableRecoveryTargets = new Map<string, number>();
@@ -2595,10 +2596,16 @@ export class ReconnectingGateway {
 		return this.#retryTimer !== undefined;
 	}
 
+	/** Delay of the armed recovery retry timer, if there is one. */
+	get recoveryRetryDelayMs(): number | undefined {
+		return this.#retryDelayMs;
+	}
+
 	cancelRecoveryRetry(): void {
 		this.#retryAttempt = 0;
 		if (this.#retryTimer) clearTimeout(this.#retryTimer);
 		this.#retryTimer = undefined;
+		this.#retryDelayMs = undefined;
 	}
 
 	/** Recovers one conversation and discovers child threads when this is a configured parent. */
@@ -2862,8 +2869,10 @@ export class ReconnectingGateway {
 		if (this.#retryTimer) return;
 		const delay = Math.min(RECOVERY_RETRY_MAX_MS, RECOVERY_RETRY_BASE_MS * 2 ** Math.min(this.#retryAttempt++, 6));
 		console.log(`Discord recovery retrying in ${delay}ms.`);
+		this.#retryDelayMs = delay;
 		const timer = setTimeout(() => {
 			this.#retryTimer = undefined;
+			this.#retryDelayMs = undefined;
 			void this.recoverMissedMessages();
 		}, delay);
 		timer.unref?.();
