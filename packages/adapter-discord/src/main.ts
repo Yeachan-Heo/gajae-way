@@ -13,6 +13,7 @@ import {
 	encodeFrame,
 	MAX_FRAME_BYTES,
 	type OriginRef,
+	originKey,
 	PRESENCE_ALL_MARKERS,
 	PROFILE_VERSION,
 	type PresenceState,
@@ -2958,12 +2959,19 @@ export class ReconnectingGateway {
 	/**
 	 * Records a gateway-acknowledged message id durably so restart recovery can skip its
 	 * preparation. This is separate from the recovery watermark: a live ack is not evidence
-	 * that the older messages behind it were backfilled.
+	 * that the older messages behind it were backfilled. The accepted origin is stored so
+	 * upgrade recovery can tell a legacy origin-less ACK from a confirmed thread-origin one.
 	 */
-	private markAcknowledged(messageId: string): void {
+	private markAcknowledged(messageId: string, origin: OriginRef): void {
 		const current = this.#cursors;
 		if (!current) return;
-		const next = recordAcknowledged(current, messageId);
+		let acceptedOrigin: string | undefined;
+		try {
+			acceptedOrigin = originKey(origin);
+		} catch {
+			// A malformed origin cannot name the accepted gateway key; leave it legacy.
+		}
+		const next = recordAcknowledged(current, messageId, acceptedOrigin);
 		if (next !== current) this.persist(next);
 	}
 
@@ -3351,7 +3359,15 @@ export class ReconnectingGateway {
 				return this.requestPrepared(messageId, send, false, recoveryOrigin);
 			}
 		}
-		if (this.#inbound.acked(messageId) || this.#cursors?.acknowledged[messageId] !== undefined) {
+		const savedAck = this.#cursors?.acknowledged[messageId];
+		// Legacy cursor files recorded only the message id, without the origin that
+		// accepted it. For a thread root, accepting the barrier on that record alone
+		// can leave the base gateway's pending row in the parent channel while the
+		// thread child races ahead; run the send so chat.send can reconcile or move
+		// that pending root (or confirm a terminal row as a duplicate) first.
+		const legacyRootAck =
+			savedAck !== undefined && savedAck.originKey === undefined && this.#threadRootBarriers.has(messageId);
+		if (this.#inbound.acked(messageId) || (savedAck !== undefined && !legacyRootAck)) {
 			this.#acceptThreadRoot(messageId);
 			this.#joinedThreadHistory.delete(messageId);
 			return { verdict: "duplicate" };
@@ -3510,7 +3526,7 @@ export class ReconnectingGateway {
 		}
 		if (verdict === "duplicate" || (verdict === "acked" && !own)) return { verdict: "duplicate" };
 		if (verdict === "acked") {
-			this.markAcknowledged(messageId);
+			this.markAcknowledged(messageId, origin);
 			return {
 				verdict,
 				...(result?.engaged !== undefined ? { engaged: result.engaged } : {}),
@@ -3579,7 +3595,7 @@ export class ReconnectingGateway {
 			}
 		});
 		if (verdict === "acked") {
-			this.markAcknowledged(messageId);
+			this.markAcknowledged(messageId, origin);
 			this.#acceptThreadRoot(messageId);
 			this.#joinedThreadHistory.delete(messageId);
 			return {
