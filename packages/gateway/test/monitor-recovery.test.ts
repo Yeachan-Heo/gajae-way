@@ -3290,6 +3290,29 @@ describe("#702: an exhausted event held on an unresolvable authoring turn", () =
 		sessionPort.request = request;
 	});
 
+	test("a manual event refused by a busy session spends its ordinary retry budget", async () => {
+		const { db, monitorId, eventId, sessionPort, propagator, now, advance } = await hourlyPendingTurn();
+		advance(-30 * 60_000);
+		const manual = crypto.randomUUID();
+		db.transaction((tx) => {
+			db.monitors.eventUpdate(tx, eventId, "failed_no_retry");
+			db.monitors.eventCreate(tx, {
+				eventId: manual,
+				monitorId,
+				eventType: "hourly.tick",
+				payloadJson: "{}",
+				firedAt: new Date(now() - 60_000).toISOString(),
+			});
+			db.monitors.eventUpdate(tx, manual, "failed");
+			db.monitors.failureRecord(tx, manual, "session_busy", "busy");
+		});
+		sessionPort.request = async (input) => {
+			throw new SessionBusyStalledError(input.sessionId, input.opRef, 300_000, "unchanged");
+		};
+		for (let round = 0; round < MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS + 1; round++) await propagator.reconcile();
+		expect(stage(db, manual)).toBe("failed_no_retry");
+	});
+
 	test("a busy-refused prompt with unknown status is retried at the next slot, not left unresolved", async () => {
 		const { db, eventId, opRef, sessionPort, propagator } = await hourlyPendingTurn();
 		sessionPort.forgetOperation(opRef);

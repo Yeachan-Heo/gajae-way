@@ -3174,9 +3174,11 @@ export class MonitorPropagator {
 								// The session was busy with other work and nothing was sent, so the
 								// slot keeps its retry budget until the next one is due. After that
 								// the budget applies again, which bounds a session that never frees.
-								if (error instanceof SessionBusyStalledError) {
-									const period = cronPeriodMs(monitor, row.fired_at);
-									if (period !== undefined && now() < Date.parse(row.fired_at) + period)
+								// Manual events, shared batches and operator resets keep the ordinary rules.
+								if (error instanceof SessionBusyStalledError && leased.length === 1) {
+									const slot = this.#database.monitors.scheduledRetrySlot(row);
+									const period = slot && cronPeriodMs(monitor, slot);
+									if (slot && period && now() < Date.parse(slot) + Math.min(period, MONITOR_EVENT_MAX_OPEN_AGE_MS))
 										this.#database.monitors.eventRefundAttempt(tx, row.event_id);
 								}
 								// The settlement write and pointer retirement share this transaction:
