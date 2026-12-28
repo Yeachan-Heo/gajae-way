@@ -209,6 +209,7 @@ export function applyModelCommand(
 	store: ModelOverrideStore,
 	configModel: GjcModelSelection | undefined,
 	setBy?: string,
+	engine: "gjc" | "agy" = "gjc",
 ): ModelCommandOutcome {
 	const rest = text.slice("/model".length).trim();
 	const [head = "", ...tail] = rest.split(/\s+/).filter((part) => part !== "");
@@ -216,7 +217,7 @@ export function applyModelCommand(
 		const override = store.bindings.modelGet(originKey)?.selection;
 		if (override) return `🦞 model: **${describeSelection(override)}** (this conversation)`;
 		if (configModel) return `🦞 model: **${describeSelection(configModel)}** (gateway default)`;
-		return "🦞 model: **gjc default** (no gateway setting, no conversation override)";
+		return `🦞 model: **${engine} default** (no gateway setting, no conversation override)`;
 	};
 
 	if (rest === "" || head === "show") return { text: showEffective() };

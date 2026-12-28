@@ -1116,6 +1116,46 @@ describe("update dispatch through main", () => {
 		}
 	});
 
+	test("an agy attached update enables the broker without the GJC provisioning manifest", async () => {
+		const dir = await mkdtemp(join(tmpdir(), "gajaeway-update-agy-attached-bin-"));
+		for (const name of ["gajaeway", "gajaeway-gateway"]) await writeFile(join(dir, name), `old-${name}`);
+		await writeFile(join(dir, ".gajaeway-release"), "0.1.1\n");
+		const home = await homeWithConfig();
+		const unitDir = join(home, "units");
+		const serviceCommands: string[][] = [];
+		try {
+			await mkdir(unitDir, { recursive: true });
+			await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }), "utf8");
+			const result = await runUpdate({
+				args: { check: false, force: false, noRestart: false, binDir: dir },
+				home,
+				deps: {
+					fetchLatestRelease: async () => release("v0.2.0", [releaseAssetName("linux", "arm64")]),
+					downloadAsset: noBytes,
+					extractTarball: extractorFor(CORE_BINARIES.map((name) => ({ name, marker: `staged-${name}` }))),
+					serviceOptions: serviceOptions(home),
+					serviceRunner: async (command) => {
+						serviceCommands.push([...command]);
+						return 0;
+					},
+					queueRestart: async () => ({ receiptId: "r-agy-attached", supervisorPid: 42 }),
+					platform: "linux",
+					arch: "arm64",
+				},
+			});
+			expect(result.restartQueued).toBe("r-agy-attached");
+			expect(result.brokerNotEnabled).toBe(false);
+			expect(renderUpdate(result)).not.toContain("setup --broker-agent");
+			const enables = serviceCommands.filter((command) => command[2] === "enable");
+			expect(enables).toEqual([
+				["systemctl", "--user", "enable", "gajaeway-broker.service", "gajaeway-gateway.service"],
+			]);
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
 	test("an agy embedded update removes a stale broker unit and never enables it", async () => {
 		const dir = await mkdtemp(join(tmpdir(), "gajaeway-update-agy-bin-"));
 		for (const name of ["gajaeway", "gajaeway-gateway"]) await writeFile(join(dir, name), `old-${name}`);

@@ -3876,7 +3876,15 @@ async function sendChat(
 		// makes the adapter replay this same message forever, holding every
 		// message queued behind it.
 		const replyText = await runtime.personaSessions.runModelCommand(key, async (apply) => {
-			const outcome = applyModelCommand(userText, key, origin, options.database, runtime.config.model);
+			const outcome = applyModelCommand(
+				userText,
+				key,
+				origin,
+				options.database,
+				runtime.config.model,
+				undefined,
+				runtime.config.engine ?? "gjc",
+			);
 			const change = outcome.rebind;
 			if (!change) return outcome.text;
 			if (change.kind === "set" && runtime.config.engine === "agy") {

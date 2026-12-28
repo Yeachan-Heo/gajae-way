@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { acquireLease, homeLayout } from "@gajae-gateway/home";
 import { loadConfig } from "../src/config";
+import { MonitorRegistry } from "../src/monitors/registry";
 import { runCutover } from "../src/ops/cutover";
 import { LATEST_SCHEMA_VERSION, Store } from "../src/store";
 import { StoreCore } from "../src/store/core";
@@ -283,6 +284,63 @@ test("a fresh GJC authority never consumes an AGY selector as a profile id", asy
 		expect(current.bindings.modelGet("discord:channel:agy-selector")).toBeUndefined();
 		expect(current.bindings.modelGet("discord:channel:gjc-profile")?.selection).toEqual({ preset: "sol-balanced" });
 		expect(current.bindings.modelGet("discord:channel:gjc-selector")?.selection).toBe("openai/gpt-6-luna");
+	} finally {
+		current.close();
+	}
+});
+
+test("GJC cutover invalidates AGY-only direct selectors and preserves GJC-compatible ones", async () => {
+	const f = await fixture();
+	await writeFile(
+		join(f.targetAgent, "models.yml"),
+		["profiles:", "  sol-balanced:", "    model_mapping: { default: 'openai-codex/gpt-6-luna:high' }"].join("\n"),
+	);
+	const writable = await Store.open(f.layout.db, { canonicalAgentDir: await realpath(f.oldAgent) });
+	const registry = new MonitorRegistry(writable, { engine: "gjc", agentDir: f.targetAgent });
+	const spec = {
+		name: "monitor",
+		trigger: { kind: "cron", schedule: "0 9 * * *" },
+		eventTypes: ["tick"],
+		enabled: false,
+	} as const;
+	const bareMonitor = registry.add({ ...spec, name: "agy-bare-monitor", model: "gemini-4-pro:high" });
+	const prefixedMonitor = registry.add({
+		...spec,
+		name: "agy-prefixed-monitor",
+		model: "google-antigravity/gemini-4-pro:high",
+	});
+	const compatibleMonitor = registry.add({
+		...spec,
+		name: "gjc-monitor",
+		model: "openai/gpt-6-luna:high",
+	});
+	writable.transaction((tx) => {
+		writable.bindings.modelSet(tx, "discord:channel:agy-bare", "gemini-4-pro:high", "owner");
+		writable.bindings.modelSet(tx, "discord:channel:agy-prefixed", "google-antigravity/gemini-4-pro:high", "owner");
+		writable.bindings.modelSet(tx, "discord:channel:gjc-direct", "openai/gpt-6-luna:high", "owner");
+		writable.bindings.modelSet(tx, "discord:channel:gjc-profile", { preset: "sol-balanced" }, "owner");
+	});
+	writable.close();
+	const log = console.log;
+	const info = console.info;
+	console.log = () => {};
+	console.info = () => {};
+	try {
+		expect(await runCutover({ config: f.config, agentDir: f.targetAgent })).toBe(0);
+	} finally {
+		console.log = log;
+		console.info = info;
+	}
+	const current = await Store.openReadonly(f.layout.db);
+	try {
+		expect(current.bindings.modelGet("discord:channel:agy-bare")).toBeUndefined();
+		expect(current.bindings.modelGet("discord:channel:agy-prefixed")).toBeUndefined();
+		expect(current.bindings.modelGet("discord:channel:gjc-direct")?.selection).toBe("openai/gpt-6-luna:high");
+		expect(current.bindings.modelGet("discord:channel:gjc-profile")?.selection).toEqual({ preset: "sol-balanced" });
+		const rows = new Map(current.monitors.rows().map((row) => [row.monitor_id, row.model_json]));
+		expect(rows.get(bareMonitor.monitorId)).toBeNull();
+		expect(rows.get(prefixedMonitor.monitorId)).toBeNull();
+		expect(rows.get(compatibleMonitor.monitorId)).toBe(JSON.stringify("openai/gpt-6-luna:high"));
 	} finally {
 		current.close();
 	}

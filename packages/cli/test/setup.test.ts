@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { main } from "../src/main";
@@ -465,6 +465,61 @@ describe("setup writing", () => {
 			expect(message).toContain("agy executable");
 			expect(JSON.parse(await readFile(configPath, "utf8"))).toEqual(existing);
 			expect(await allFiles(home)).toEqual([configPath]);
+		});
+	});
+
+	test("setup --engine agy persists a validated AGY_EXECUTABLE for managed services", async () => {
+		await withHome(async (home) => {
+			await runSetup(["--from-env", "--engine", "agy", "--adapters", "discord"], {
+				home,
+				env: agyEnv,
+				fetch: fakePlatform().fetch,
+				log: () => {},
+			});
+			const config = JSON.parse(await readFile(join(home, "config.json"), "utf8"));
+			expect(config.engine).toBe("agy");
+			expect(config.agy?.executable).toBe(process.execPath);
+		});
+	});
+
+	test("setup --engine agy persists a PATH-resolved executable outside the managed service PATH", async () => {
+		await withHome(async (home) => {
+			const bin = join(home, "custom-bin");
+			const agy = join(bin, "agy");
+			await mkdir(bin, { recursive: true });
+			await writeFile(agy, "#!/bin/sh\nexit 0\n");
+			await chmod(agy, 0o755);
+			await runSetup(["--from-env", "--engine", "agy", "--adapters", "discord"], {
+				home,
+				env: { ...fullEnv, HOME: join(home, "empty-home"), PATH: bin },
+				fetch: fakePlatform().fetch,
+				log: () => {},
+			});
+			const config = JSON.parse(await readFile(join(home, "config.json"), "utf8"));
+			expect(config.agy?.executable).toBe(agy);
+		});
+	});
+
+	test("setup --engine agy never overwrites an existing config.agy.executable", async () => {
+		await withHome(async (home) => {
+			const bin = join(home, "configured-bin");
+			const configured = join(bin, "agy");
+			const stateDir = join(home, "agy-state");
+			await mkdir(bin, { recursive: true });
+			await writeFile(configured, "#!/bin/sh\nexit 0\n");
+			await chmod(configured, 0o755);
+			await writeFile(
+				join(home, "config.json"),
+				JSON.stringify({ schemaVersion: 1, engine: "agy", agy: { executable: configured, stateDir } }),
+			);
+			await runSetup(["--from-env", "--engine", "agy", "--adapters", "discord"], {
+				home,
+				env: agyEnv,
+				fetch: fakePlatform().fetch,
+				log: () => {},
+			});
+			const config = JSON.parse(await readFile(join(home, "config.json"), "utf8"));
+			expect(config.agy).toEqual({ executable: configured, stateDir });
 		});
 	});
 

@@ -482,23 +482,37 @@ async function agyExecutableFile(path: string): Promise<string | undefined> {
 	}
 }
 
+/** Result of resolving the AGY executable setup must persist for managed services. */
+interface AgySetupExecutableResolution {
+	readonly error?: string;
+	readonly executable?: string;
+	/** True when setup resolved an executable itself and must write it to config.agy.executable. */
+	readonly persist?: boolean;
+}
+
 /**
- * Refuses to persist engine=agy when boot could not resolve an AGY executable.
- * The stock Compose image installs GJC only, so setup must fail there with a
- * clear error instead of writing a configuration that cannot start.
+ * Resolves the AGY executable boot will use. An existing configured path is
+ * validated and preserved; otherwise the first executable candidate found
+ * (environment, PATH, standard user locations) is returned so setup can persist
+ * it for LaunchAgent/systemd services, which receive only GAJAEWAY_HOME and
+ * their own PATH.
  */
-async function agySetupExecutableError(
+async function resolveAgySetupExecutable(
 	existingConfig: Record<string, unknown> | undefined,
 	env: NodeJS.ProcessEnv,
-): Promise<string | undefined> {
+): Promise<AgySetupExecutableResolution> {
 	const agy = asSetupRecord(existingConfig?.agy);
 	const configured = typeof agy?.executable === "string" ? agy.executable.trim() : "";
 	if (configured) {
 		if (!isAbsolute(configured))
-			return `cannot configure engine "agy": config.agy.executable must be an absolute path to the agy executable; fix ${configured}, then rerun setup`;
+			return {
+				error: `cannot configure engine "agy": config.agy.executable must be an absolute path to the agy executable; fix ${configured}, then rerun setup`,
+			};
 		if (!(await agyExecutableFile(configured)))
-			return `cannot configure engine "agy": config.agy.executable is not an executable agy file: ${configured}; install Antigravity CLI (>= 1.6.0) or fix the path, then rerun setup`;
-		return undefined;
+			return {
+				error: `cannot configure engine "agy": config.agy.executable is not an executable agy file: ${configured}; install Antigravity CLI (>= 1.6.0) or fix the path, then rerun setup`,
+			};
+		return { executable: configured };
 	}
 	const candidates: string[] = [];
 	if (env.AGY_EXECUTABLE) candidates.push(env.AGY_EXECUTABLE);
@@ -507,9 +521,12 @@ async function agySetupExecutableError(
 	const home = env.HOME || homedir();
 	candidates.push(join(home, ".local", "bin", "agy"), "/usr/local/bin/agy", "/opt/homebrew/bin/agy");
 	for (const candidate of candidates) {
-		if (await agyExecutableFile(candidate)) return undefined;
+		const resolved = await agyExecutableFile(candidate);
+		if (resolved) return { executable: resolved, persist: true };
 	}
-	return `cannot configure engine "agy": no agy executable is available in this environment (the stock Compose image installs GJC only and does not wire an AGY server); install Antigravity CLI (>= 1.6.0), set AGY_EXECUTABLE, or set config.agy.executable, then rerun setup`;
+	return {
+		error: `cannot configure engine "agy": no agy executable is available in this environment (the stock Compose image installs GJC only and does not wire an AGY server); install Antigravity CLI (>= 1.6.0), set AGY_EXECUTABLE, or set config.agy.executable, then rerun setup`,
+	};
 }
 
 /**
@@ -596,9 +613,11 @@ export async function applySetup(options: ApplySetupOptions): Promise<AppliedSet
 			);
 		}
 	}
+	let agyExecutableToPersist: string | undefined;
 	if (mergedEngine === "agy") {
-		const executableError = await agySetupExecutableError(existingConfig, options.env ?? process.env);
-		if (executableError !== undefined) throw new SetupError(executableError);
+		const executable = await resolveAgySetupExecutable(existingConfig, options.env ?? process.env);
+		if (executable.error !== undefined) throw new SetupError(executable.error);
+		if (executable.persist) agyExecutableToPersist = executable.executable;
 	}
 	const existingAdapters = new Map<SetupPlatform, Record<string, unknown> | undefined>();
 	for (const platform of SETUP_PLATFORMS)
@@ -664,9 +683,13 @@ export async function applySetup(options: ApplySetupOptions): Promise<AppliedSet
 			? (base.ownerTarget as Record<string, unknown>)
 			: undefined;
 	const ownerTarget = existingOwnerTarget ?? undefined;
+	const existingAgy = asSetupRecord(base.agy);
+	const agy =
+		agyExecutableToPersist === undefined ? undefined : { ...(existingAgy ?? {}), executable: agyExecutableToPersist };
 	const config = {
 		...base,
 		...(options.engine ? { engine: options.engine } : {}),
+		...(agy ? { agy } : {}),
 		credentials: { ...previousCredentials, ...credentials },
 		...(owners.length > 0 ? { mentionAllowlist: owners } : {}),
 		...(ownerTarget ? { ownerTarget } : {}),

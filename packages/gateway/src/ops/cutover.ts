@@ -8,6 +8,7 @@ import { loadGjcProfiles } from "../orchestrator/agy-profiles";
 import { Store } from "../store";
 import type { StoreCore } from "../store/core";
 import type { BrokerAuthority } from "../store/groups/bindings";
+import { parseModelSelection } from "../store/groups/bindings";
 import { writeBackup } from "./backup";
 import { writeOpenWorkExport } from "./open-work-export";
 export interface CutoverReceipt {
@@ -24,6 +25,33 @@ export interface CutoverReceipt {
 
 function diagnostic(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
+}
+
+const GJC_THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+const AGY_PROVIDER_PREFIX = "google-antigravity/";
+
+/**
+ * Whether a direct string selection satisfies the GJC selector contract:
+ * `provider/model` with an optional known `:thinking` suffix. AGY-only bare
+ * model ids and AGY provider-prefixed ids are not GJC-resolvable.
+ */
+function gjcSelectorCompatible(selection: string): boolean {
+	const trimmed = selection.trim();
+	if (!trimmed || trimmed !== selection || /\s/.test(trimmed)) return false;
+	if (trimmed.startsWith(AGY_PROVIDER_PREFIX)) return false;
+	let base = trimmed;
+	const at = base.lastIndexOf(":");
+	if (at > 0 && GJC_THINKING_LEVELS.has(base.slice(at + 1))) base = base.slice(0, at);
+	const parts = base.split("/");
+	return parts.length >= 2 && parts.every((part) => part.length > 0);
+}
+
+function gjcSelectionCompatible(
+	selection: ReturnType<typeof parseModelSelection>,
+	profiles: ReadonlyMap<string, unknown>,
+): boolean {
+	if (selection === undefined) return false;
+	return typeof selection === "string" ? gjcSelectorCompatible(selection) : profiles.has(selection.preset);
 }
 
 async function prepareBackupsDir(home: string): Promise<string> {
@@ -114,21 +142,35 @@ export async function runCutover(input: {
 						2,
 					),
 				);
-				// A conversation override is a preset id resolved against the target
-				// engine's own catalog. A previous engine can have stored a selector that
-				// only it can resolve; a fresh GJC authority must never read that selector
-				// as a profile id, so clear exactly those rows in the cutover
-				// transaction instead of failing every later turn with invalid_model.
+				// A conversation or monitor override must be resolvable by the target
+				// engine, not the one that stored it. A previous AGY engine can leave a
+				// bare or provider-prefixed string that only AGY resolves; a fresh GJC
+				// authority must never consume it as a profile id or provider selector,
+				// so clear exactly the incompatible rows in the cutover transaction
+				// instead of failing every later turn with invalid_model/model_not_found.
 				const invalidModelOverrides: string[] = [];
+				const invalidMonitorModels: string[] = [];
 				if (engine === "gjc") {
 					const profiles = await loadGjcProfiles(targetPath);
 					for (const override of database.bindings.modelOverrides()) {
-						if (typeof override.selection === "string") continue;
-						if (!profiles.has(override.selection.preset)) invalidModelOverrides.push(override.originKey);
+						if (!gjcSelectionCompatible(override.selection, profiles)) invalidModelOverrides.push(override.originKey);
+					}
+					for (const row of database.monitors.rows()) {
+						if (row.model_json === null) continue;
+						let parsed: unknown;
+						try {
+							parsed = JSON.parse(row.model_json);
+						} catch {
+							parsed = undefined;
+						}
+						if (!gjcSelectionCompatible(parseModelSelection(parsed), profiles))
+							invalidMonitorModels.push(row.monitor_id);
 					}
 				}
 				if (invalidModelOverrides.length > 0)
 					console.info(`cutover_model_overrides_invalidated count=${invalidModelOverrides.length}`);
+				if (invalidMonitorModels.length > 0)
+					console.info(`cutover_monitor_models_invalidated count=${invalidMonitorModels.length}`);
 				const at = new Date().toISOString();
 				const evidence = {
 					host: hostname(),
@@ -138,16 +180,19 @@ export async function runCutover(input: {
 					census,
 					openWorkExport,
 					modelOverrides: { invalidated: invalidModelOverrides.length, origins: invalidModelOverrides },
+					monitorModels: { invalidated: invalidMonitorModels.length, monitors: invalidMonitorModels },
 				};
-				const snapshotId = database.transaction((tx) =>
-					database.bindings.cutoverBrokerAuthority(tx, {
+				const snapshotId = database.transaction((tx) => {
+					const id = database.bindings.cutoverBrokerAuthority(tx, {
 						expectedAuthority: recordedAuthority,
 						targetAuthority,
 						evidence: JSON.stringify(evidence),
 						disposition: "quarantine",
 						invalidateModelOverrides: invalidModelOverrides,
-					}),
-				);
+					});
+					for (const monitorId of invalidMonitorModels) database.monitors.clearModel(tx, monitorId);
+					return id;
+				});
 				const receipt: CutoverReceipt = {
 					snapshotId,
 					oldAuthority: recordedAuthority,

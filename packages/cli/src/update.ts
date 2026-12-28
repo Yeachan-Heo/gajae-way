@@ -316,7 +316,11 @@ async function installUpdatedServices(options: {
 			const enableUnits: string[] = [];
 			for (const spec of serviceSpecs()) {
 				if (!(await exists(join(binDir, spec.binary)))) continue;
-				if (spec.id === "broker" && (engineConfig.skipBrokerUnit || !brokerProvisioned)) continue;
+				if (
+					spec.id === "broker" &&
+					(engineConfig.skipBrokerUnit || (engineConfig.engine === "gjc" && !brokerProvisioned))
+				)
+					continue;
 				if (
 					spec.id.startsWith("adapter-") &&
 					!(await Bun.file(join(home, `adapter-${spec.id.slice(8)}.json`)).exists())
@@ -327,7 +331,7 @@ async function installUpdatedServices(options: {
 			if (enableUnits.length > 0) await execute(["systemctl", "--user", "enable", ...enableUnits]);
 		}
 	}
-	return engineConfig.skipBrokerUnit ? false : !brokerProvisioned;
+	return engineConfig.skipBrokerUnit || engineConfig.engine === "agy" ? false : !brokerProvisioned;
 }
 export async function runUpdate(options: RunUpdateOptions): Promise<UpdateResult> {
 	const deps = options.deps ?? {};
