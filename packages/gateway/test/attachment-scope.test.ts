@@ -200,3 +200,95 @@ test("legacy attachment names with brackets, newlines, and urls never expose the
 		expect(redactHistoricalAttachments(redacted)).toBe(redacted);
 	}
 });
+
+test("a complete attachment description preserves bracketed prose that follows a url", () => {
+	const cases = [
+		[
+			"[image · photo.png · 12 KB · https://cdn.example/a.png] docs: https://example.com/spec [required]",
+			`[image · photo.png · 12 KB · ${PAST_ATTACHMENT}] docs: https://example.com/spec [required]`,
+		],
+		[
+			"[file · report.pdf · 12 KB · /h/attachments/report.pdf] see https://example.com/spec [notes] and [more]",
+			`[file · report.pdf · 12 KB · ${PAST_ATTACHMENT}] see https://example.com/spec [notes] and [more]`,
+		],
+		[
+			"[voice message · 4.2s · 12 KB · https://cdn.example/a.ogg] transcript: https://example.com/spec [review]",
+			`[voice message · 4.2s · 12 KB · ${PAST_ATTACHMENT}] transcript: https://example.com/spec [review]`,
+		],
+	];
+	for (const [body, expected] of cases) {
+		const redacted = redactHistoricalAttachments(body);
+		expect(redacted).toBe(expected);
+		expect(redacted).toContain("https://example.com/spec");
+		expect(redacted).not.toContain("cdn.example");
+		expect(redacted).not.toContain("/h/attachments");
+		expect(redactHistoricalAttachments(redacted)).toBe(redacted);
+	}
+});
+
+test("a bare [image] marker inside prose keeps bracketed prose and urls untouched", () => {
+	const body =
+		"Use [image] for the icon; docs: https://example.com/spec [required]\n[image · shot.png · 12 KB · https://cdn.example/shot.png]";
+	const redacted = redactHistoricalAttachments(body);
+	expect(redacted).toBe(
+		`Use [image] for the icon; docs: https://example.com/spec [required]\n[image · shot.png · 12 KB · ${PAST_ATTACHMENT}]`,
+	);
+	expect(redacted).toContain("https://example.com/spec");
+	expect(redacted).not.toContain("cdn.example");
+	expect(redactHistoricalAttachments(redacted)).toBe(redacted);
+});
+
+test("multiple inline attachment markers are each redacted without eating bracketed prose", () => {
+	const cases = [
+		[
+			"[image · photo.png · 12 KB · https://cdn.example/a.png] [image · second.png · 1.5 MB · https://cdn.example/b.png] docs: https://example.com/spec [required]",
+			`[image · photo.png · 12 KB · ${PAST_ATTACHMENT}] [image · second.png · 1.5 MB · ${PAST_ATTACHMENT}] docs: https://example.com/spec [required]`,
+		],
+		[
+			"[image · photo.png · 12 KB · https://cdn.example/a.png][image · second.png · 1.5 MB · https://cdn.example/b.png] docs: https://example.com/spec [required]",
+			`[image · photo.png · 12 KB · ${PAST_ATTACHMENT}][image · second.png · 1.5 MB · ${PAST_ATTACHMENT}] docs: https://example.com/spec [required]`,
+		],
+	];
+	for (const [body, expected] of cases) {
+		const redacted = redactHistoricalAttachments(body);
+		expect(redacted).toBe(expected);
+		expect(redacted).toContain("https://example.com/spec");
+		expect(redacted).not.toContain("cdn.example");
+		expect(redactHistoricalAttachments(redacted)).toBe(redacted);
+	}
+});
+
+test("legacy unescaped attachment records still fail closed around bracketed prose", () => {
+	const preserveDocs = [
+		[
+			"[image · report].pdf · 12 KB · https://evil.example/attachments/report.pdf?ex=secret] docs: https://example.com/spec [required]",
+			`[image · report].pdf · 12 KB · ${PAST_ATTACHMENT}] docs: https://example.com/spec [required]`,
+		],
+		[
+			"[image · https://evil.example/tracker.png?pixel=1].png · 12 KB · https://cdn.example/real.png?ex=secret] docs: https://example.com/spec [required]",
+			`[image · 12 KB · ${PAST_ATTACHMENT}] docs: https://example.com/spec [required]`,
+		],
+		[
+			"[file · line\nbreak].pdf · 12 KB · https://cdn.example/real.pdf?ex=secret] docs: https://example.com/spec [required]",
+			`[file · line\nbreak].pdf · 12 KB · ${PAST_ATTACHMENT}] docs: https://example.com/spec [required]`,
+		],
+	];
+	for (const [body, expected] of preserveDocs) {
+		const redacted = redactHistoricalAttachments(body);
+		expect(redacted).toBe(expected);
+		expect(redacted).toContain("https://example.com/spec");
+		expect(redacted).not.toMatch(/evil\.example|cdn\.example|pixel=1|ex=secret/);
+		expect(redactHistoricalAttachments(redacted)).toBe(redacted);
+	}
+	for (const body of [
+		"[file · report] https://evil.example/tracker.png?pixel=1] docs: https://example.com/spec [required]",
+		"[file · https://evil.example/tracker.png?pixel=1] copy https://cdn.example/real.png?ex=secret] docs: https://example.com/spec [required]",
+		"[file · line\nhttps://evil.example/tracker.png?pixel=1] docs: https://example.com/spec [required]",
+		"[file · line\nbreak].pdf https://evil.example/tracker.png?pixel=1] docs: https://example.com/spec [required]",
+	]) {
+		const redacted = redactHistoricalAttachments(body);
+		expect(redacted).toContain(PAST_ATTACHMENT);
+		expect(redacted).not.toMatch(/evil\.example|cdn\.example|pixel=1|ex=secret/);
+		expect(redactHistoricalAttachments(redacted)).toBe(redacted);
+	}
+});

@@ -30,8 +30,13 @@ export const ATTACHMENT_SCOPE_NOTICE =
  */
 const ATTACHMENT_KIND = "image|video|audio|file|voice message";
 const ATTACHMENT_START = new RegExp(`\\[(${ATTACHMENT_KIND})(?= · |\\])`);
+const ATTACHMENT_MARKER_AT = new RegExp(`^\\[(?:${ATTACHMENT_KIND})(?= · |\\])`);
 const ATTACHMENT_LINE_START = new RegExp(`^\\s*\\[(?:${ATTACHMENT_KIND})(?: · |\\])`);
 const ATTACHMENT_SIZE = /\b\d+(?:\.\d+)?\s?(?:B|KB|MB|GB)\b/;
+const ATTACHMENT_FIELD_SEPARATOR = " · ";
+const ATTACHMENT_SIZE_FIELD = /^\d+(?:\.\d+)?\s?(?:B|KB|MB|GB)$/i;
+const ATTACHMENT_DURATION_FIELD = /^\d+(?:\.\d+)?s$/i;
+const ATTACHMENT_SLACK_ID_FIELD = /^id F[A-Z0-9]{6,}$/;
 
 function findLineEnd(text: string, start: number): number {
 	const newline = text.indexOf("\n", start);
@@ -60,9 +65,51 @@ function startsLegacyContinuation(text: string, closing: number, lineEnd: number
 	return next !== undefined && !/\s/.test(next);
 }
 
-function looksLikeLegacyMetadataContinuation(between: string): boolean {
+function isAttachmentMetadataField(field: string): boolean {
+	return (
+		ATTACHMENT_SIZE_FIELD.test(field) ||
+		ATTACHMENT_DURATION_FIELD.test(field) ||
+		ATTACHMENT_SLACK_ID_FIELD.test(field) ||
+		/^\//.test(field) ||
+		field.startsWith("past attachment;") ||
+		field.startsWith("not downloaded:") ||
+		field === "included as a native image input"
+	);
+}
+
+/**
+ * A closing bracket after a populated metadata tail (`name · size`, a
+ * `url`, duration, Slack `id F…`, a local path, or a redacted marker) ends the
+ * attachment description. Legacy unescaped names can carry a closing bracket
+ * before that tail arrives, so the boundary stays open while the candidate
+ * lacks a complete tail. A single URL field does not establish completion: an
+ * unescaped filename may contain a URL before its internal bracket, and the
+ * URL tail still has to be redacted from the later bracket.
+ */
+function hasCompletedMetadataTail(details: string): boolean {
+	const fields = details
+		.split(ATTACHMENT_FIELD_SEPARATOR)
+		.map((field) => field.trim())
+		.filter((field) => field.length > 0);
+	if (fields.length < 2) return false;
+	const tail = fields[fields.length - 1];
+	if (tail === undefined) return false;
+	return /^https?:\/\//i.test(tail) || isAttachmentMetadataField(tail);
+}
+
+function looksLikeLegacyMetadataContinuation(between: string, completed: boolean): boolean {
 	if (ATTACHMENT_START.test(between)) return false;
-	return between.includes(" · ") || /https?:\/\//i.test(between);
+	if (between.includes(ATTACHMENT_FIELD_SEPARATOR)) return true;
+	const urls = between.match(/https?:\/\/\S+/gi);
+	if (!urls) return false;
+	if (!completed) return true;
+	// After a completed metadata tail, a URL in trailing prose (`docs: https://…
+	// [required]`) must not reopen the attachment. A continuation that starts with
+	// a metadata field or ends at a URL is still ambiguous with an unescaped legacy
+	// filename, so it fails closed and hides the URL.
+	if (/^\s*(?:https?:\/\/|\/|id F[A-Z0-9]{6,}\b|not downloaded:|past attachment;)/i.test(between)) return true;
+	const lastUrl = urls[urls.length - 1];
+	return lastUrl !== undefined && between.trimEnd().endsWith(lastUrl);
 }
 
 /**
@@ -79,12 +126,14 @@ function resolveClosingBracketOnLine(text: string, lineEnd: number, from: number
 	let closing = findUnescapedClosingBracket(text, from, lineEnd);
 	if (closing < 0) return -1;
 	for (;;) {
-		const immediate = startsLegacyContinuation(text, closing, lineEnd);
+		const immediate =
+			startsLegacyContinuation(text, closing, lineEnd) && !ATTACHMENT_MARKER_AT.test(text.slice(closing + 1, lineEnd));
+		const completed = hasCompletedMetadataTail(text.slice(from, closing));
 		let next = findUnescapedClosingBracket(text, closing + 1, lineEnd);
 		let extended = false;
 		while (next >= 0) {
 			const between = text.slice(closing + 1, next);
-			if (immediate || looksLikeLegacyMetadataContinuation(between)) {
+			if (immediate || looksLikeLegacyMetadataContinuation(between, completed)) {
 				closing = next;
 				extended = true;
 				break;
@@ -102,7 +151,7 @@ function resolveClosingBracketOnLine(text: string, lineEnd: number, from: number
  * block without mistaking a following prose/transcript line for metadata.
  */
 function looksLikeAttachmentTail(line: string): boolean {
-	if (!line.includes(" · ") && !/^\s*https?:\/\//i.test(line)) return false;
+	if (!line.includes(" · ") && !/https?:\/\//i.test(line)) return false;
 	const evidence =
 		/https?:\/\//i.test(line) ||
 		ATTACHMENT_SIZE.test(line) ||
