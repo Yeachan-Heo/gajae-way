@@ -2659,6 +2659,212 @@ test("an unreadable history scan keeps the root barrier so a live child still wa
 	}
 });
 
+test("quarantining an unreadable parent releases root barriers and preserves late-root duplicates", async () => {
+	const cursorPath = join(home, "message-create-thread-barrier-quarantined-parent", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const childId = snowflakeFromTimestamp(now - 30_000);
+	const followupId = snowflakeFromTimestamp(now - 20_000);
+	const lateChildId = snowflakeFromTimestamp(now - 5_000);
+	const trigger = Object.assign(joinRaceTrigger(triggerId), { createdTimestamp: now - 60_001 });
+	const threadMessage = (id: string, content: string, timestamp: number) =>
+		Object.assign(
+			message(id, {
+				content,
+				author: { id: "human-1" },
+				channel: { id: triggerId, type: 11, parentId: "channel-1" } as never,
+				mentions: { has: (user: unknown) => user === bot },
+			}),
+			{ createdTimestamp: timestamp },
+		);
+	const child = threadMessage(childId, `ping <@${bot.id}> child`, now - 30_000);
+	const followup = threadMessage(followupId, `ping <@${bot.id}> follow-up`, now - 20_000);
+	const lateChild = threadMessage(lateChildId, `ping <@${bot.id}> late child`, now - 5_000);
+	const thread = Object.assign(fakeChannel([child, followup, lateChild]), { id: triggerId, parentId: "channel-1" });
+	const forbidden = Object.assign(new Error("Missing Access"), { code: 50_001 });
+	let parentHistoryReadable = false;
+	let threadsDiscoverable = false;
+	const parent = fakeChannel([trigger]);
+	const originalParentFetch = parent.messages.fetch;
+	parent.messages.fetch = async (options) => {
+		if (!parentHistoryReadable) throw forbidden;
+		return originalParentFetch(options);
+	};
+	Object.defineProperty(parent, "threads", {
+		configurable: true,
+		get: () =>
+			threadsDiscoverable
+				? {
+						fetchActive: async () => ({ threads: [thread] }),
+						fetchArchived: async () => ({ threads: [], hasMore: false }),
+					}
+				: undefined,
+	});
+	let rootAttempted!: () => void;
+	const rootSendAttempted = new Promise<void>((resolve) => {
+		rootAttempted = resolve;
+	});
+	let rootFails = true;
+	const delivered: string[] = [];
+	const client = {
+		request: async (verb: string, params?: unknown) => {
+			if (verb !== "chat.send") return {};
+			const id = (params as ChatSendParamsLite).messageId as string;
+			if (id === triggerId && rootFails) {
+				rootAttempted();
+				throw new Error("gateway down");
+			}
+			delivered.push(id);
+			return { engaged: true, turnId: "turn-1" };
+		},
+	};
+	const gateway = gatewayWithDiscord(
+		{
+			channels: {
+				fetch: async (id: string) => {
+					if (id === "channel-1") return parent;
+					return id === triggerId ? thread : undefined;
+				},
+			},
+		},
+		client,
+		cursorPath,
+	);
+	const handler = createDiscordMessageCreateHandler(gateway, {
+		getBotUser: () => bot,
+		channels: { "channel-1": {} },
+		voice: undefined,
+		prepareImages: async () => ({ images: [] }),
+	});
+	const originalError = console.error;
+	const originalWarn = console.warn;
+	console.error = () => {};
+	console.warn = () => {};
+	try {
+		handler(trigger);
+		await rootSendAttempted;
+		await settle(20);
+		gateway.adoptClient(client as never);
+		handler(child);
+		handler(followup);
+		await settle(30);
+		// Before the quarantine threshold, the unreadable parent still visits recovery:
+		// the live child and the message queued behind it stay behind the root barrier.
+		expect(delivered).toEqual([]);
+		await gateway.recoverMissedMessages();
+		gateway.cancelRecoveryRetry();
+		await gateway.recoverMissedMessages();
+		gateway.cancelRecoveryRetry();
+		await settle(20);
+		expect(delivered).toEqual([]);
+		// The third unreadable pass quarantines the target. Recovery has given up on
+		// retrying it, so the barrier must release and OrderedIngress must drain.
+		await gateway.recoverMissedMessages();
+		gateway.cancelRecoveryRetry();
+		for (let attempt = 0; attempt < 200 && delivered.length < 2; attempt++) await Bun.sleep(5);
+		expect(delivered).toEqual([childId, followupId]);
+		// New live messages in the quarantined channel's thread also proceed.
+		handler(lateChild);
+		for (let attempt = 0; attempt < 200 && delivered.length < 3; attempt++) await Bun.sleep(5);
+		expect(delivered).toEqual([childId, followupId, lateChildId]);
+		// Once the parent is readable again, the late root is delivered exactly once
+		// after the replies that already went out, and recovery does not resend them.
+		parentHistoryReadable = true;
+		rootFails = false;
+		threadsDiscoverable = true;
+		await gateway.recoverMissedMessages();
+		gateway.cancelRecoveryRetry();
+		await settle(30);
+		expect(delivered).toEqual([childId, followupId, lateChildId, triggerId]);
+		await gateway.recoverMissedMessages();
+		gateway.cancelRecoveryRetry();
+		await settle(30);
+		expect(delivered).toEqual([childId, followupId, lateChildId, triggerId]);
+	} finally {
+		console.error = originalError;
+		console.warn = originalWarn;
+	}
+});
+
+test("an already quarantined channel releases a new root failure's barrier", async () => {
+	const cursorPath = join(home, "message-create-thread-barrier-already-quarantined", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 30_000);
+	const replyId = snowflakeFromTimestamp(now - 10_000);
+	const trigger = Object.assign(joinRaceTrigger(triggerId), { createdTimestamp: now - 30_001 });
+	const reply = Object.assign(
+		message(replyId, {
+			content: `ping <@${bot.id}> reply`,
+			author: { id: "human-1" },
+			channel: { id: triggerId, type: 11, parentId: "channel-1" } as never,
+			mentions: { has: (user: unknown) => user === bot },
+		}),
+		{ createdTimestamp: now - 10_000 },
+	);
+	const thread = Object.assign(fakeChannel([]), { id: triggerId, parentId: "channel-1" });
+	const forbidden = Object.assign(new Error("Missing Access"), { code: 50_001 });
+	const parent = fakeChannel([]);
+	parent.messages.fetch = async () => {
+		throw forbidden;
+	};
+	let rootAttempted!: () => void;
+	const rootSendAttempted = new Promise<void>((resolve) => {
+		rootAttempted = resolve;
+	});
+	const delivered: string[] = [];
+	const client = {
+		request: async (verb: string, params?: unknown) => {
+			if (verb !== "chat.send") return {};
+			const id = (params as ChatSendParamsLite).messageId as string;
+			if (id === triggerId) {
+				rootAttempted();
+				throw new Error("gateway down");
+			}
+			delivered.push(id);
+			return { engaged: true, turnId: "turn-1" };
+		},
+	};
+	const gateway = gatewayWithDiscord(
+		{
+			channels: {
+				fetch: async (id: string) => {
+					if (id === "channel-1") return parent;
+					return id === triggerId ? thread : undefined;
+				},
+			},
+		},
+		client,
+		cursorPath,
+	);
+	const handler = createDiscordMessageCreateHandler(gateway, {
+		getBotUser: () => bot,
+		channels: { "channel-1": {} },
+		voice: undefined,
+		prepareImages: async () => ({ images: [] }),
+	});
+	const originalError = console.error;
+	const originalWarn = console.warn;
+	console.error = () => {};
+	console.warn = () => {};
+	try {
+		for (let pass = 0; pass < 3; pass++) {
+			await gateway.recoverMissedMessages();
+			gateway.cancelRecoveryRetry();
+		}
+		expect(gateway.recoveryRetryPending).toBe(false);
+		handler(trigger);
+		await rootSendAttempted;
+		await settle(20);
+		gateway.adoptClient(client as never);
+		handler(reply);
+		for (let attempt = 0; attempt < 200 && delivered.length < 1; attempt++) await Bun.sleep(5);
+		expect(delivered).toEqual([replyId]);
+	} finally {
+		console.error = originalError;
+		console.warn = originalWarn;
+	}
+});
+
 test("recovery does not join a live child blocked on a root barrier when parent history is unreadable", async () => {
 	const cursorPath = join(home, "message-create-thread-barrier-blocked-live-child", "recovery-cursor.json");
 	const now = Date.now();

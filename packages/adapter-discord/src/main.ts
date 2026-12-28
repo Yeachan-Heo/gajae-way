@@ -2060,6 +2060,12 @@ export class ReconnectingGateway {
 	#retryTimer: ReturnType<typeof setTimeout> | undefined;
 	#retryAttempt = 0;
 	readonly #unreadableRecoveryTargets = new Map<string, number>();
+	/**
+	 * Targets that exhausted their unreadable retry budget. They are only probed
+	 * again on reconnect, so no scheduled recovery pass will resolve their root
+	 * barriers; a readable probe lifts this before any retryable send can fail.
+	 */
+	readonly #quarantinedRecoveryTargets = new Set<string>();
 	#recoverableIds = new Set<string>();
 	#appOwnerIds: readonly string[] | undefined;
 	/** Set once a gateway connection has been established at least once. */
@@ -2135,17 +2141,22 @@ export class ReconnectingGateway {
 		this.#releaseUnrecoverableThreadRoot(messageId, failure);
 	}
 
-	/** True when a later recovery pass will re-visit this conversation. */
+	/**
+	 * True when a later recovery pass will re-visit this conversation. A target
+	 * quarantined after its unreadable retry budget is only probed on reconnect,
+	 * so no scheduled pass will accept its root while it stays quarantined.
+	 */
 	#recoveryWillVisit(conversationId: string): boolean {
+		if (this.#quarantinedRecoveryTargets.has(conversationId)) return false;
 		if (Object.prototype.hasOwnProperty.call(this.config.channels ?? {}, conversationId)) return true;
 		return Object.prototype.hasOwnProperty.call(this.#cursors?.knownDms ?? {}, conversationId);
 	}
 
 	/**
 	 * A failed root trigger stays held only while a recovery pass can still retry
-	 * it. Outside configured recovery targets no later pass can resolve the
-	 * barrier, and a terminal-message failure cannot be retried to acceptance,
-	 * so release it rather than stalling the thread's children forever.
+	 * it. Outside configured recovery targets, in quarantined targets, or on a
+	 * terminal-message failure no later pass can resolve the barrier, so release
+	 * it rather than stalling the thread's children forever.
 	 */
 	#releaseUnrecoverableThreadRoot(messageId: string, failure?: RecoveryFailureClass): void {
 		const barrier = this.#threadRootBarriers.get(messageId);
@@ -2172,6 +2183,30 @@ export class ReconnectingGateway {
 	 */
 	#releasePassedThreadRoots(barriers: Iterable<ThreadRootBarrier>): void {
 		for (const barrier of barriers) {
+			if (barrier.settled) continue;
+			const owner = barrier.ownerMessageId;
+			if (this.#pendingPrepared.has(owner) || this.#inbound.pending(owner) !== undefined) continue;
+			barrier.resolve();
+		}
+	}
+
+	/**
+	 * Releases unresolved root barriers owned by a target that just exhausted
+	 * its unreadable retry budget. Quarantine is the terminal result of this
+	 * recovery window: the scheduled retry loop stops, so keeping the barrier
+	 * would stall live thread replies and everything behind them in
+	 * OrderedIngress until a reconnect. A send already in flight keeps its
+	 * barrier until it settles; success accepts the root and failure releases it
+	 * immediately because #recoveryWillVisit now sees the target quarantined.
+	 *
+	 * Releasing forfeits root-before-child ordering only for replies that
+	 * proceed during quarantine. If a later reconnect makes the target readable
+	 * and recovery delivers the root late, the root registers a fresh barrier
+	 * for subsequent replies, while replies already acknowledged are skipped by
+	 * recovery and chat.send still dedupes every id exactly once.
+	 */
+	#releaseQuarantinedThreadRoots(channelId: string): void {
+		for (const barrier of this.#threadRootBarriersForChannel(channelId)) {
 			if (barrier.settled) continue;
 			const owner = barrier.ownerMessageId;
 			if (this.#pendingPrepared.has(owner) || this.#inbound.pending(owner) !== undefined) continue;
@@ -2477,6 +2512,10 @@ export class ReconnectingGateway {
 				threadIds: [],
 			};
 		}
+		// A readable target re-opens barrier retention for this pass: retryable
+		// root failures must stay held while recovery retries them, and a later
+		// permanent read failure re-quarantines the target and releases them.
+		this.#quarantinedRecoveryTargets.delete(channelId);
 		const threadIds = discoverThreads ? await discoverRecoveryThreadIds(fetched, channelId, Date.now()) : [];
 
 		const cursors = this.#cursors;
@@ -2677,15 +2716,19 @@ export class ReconnectingGateway {
 			);
 			return true;
 		}
+		const newlyQuarantined = !this.#quarantinedRecoveryTargets.has(conversationId);
+		this.#quarantinedRecoveryTargets.add(conversationId);
 		if (attempts === RECOVERY_UNREADABLE_QUARANTINE_ATTEMPTS) {
 			console.warn(
 				`Discord recovery quarantined unreadable conversation ${conversationId} after ${attempts} attempts (${reason}); its watermark is retained and other conversations may complete. It will be probed again on reconnect.`,
 			);
 		}
+		if (newlyQuarantined) this.#releaseQuarantinedThreadRoots(conversationId);
 		return false;
 	}
 
 	private clearUnreadableRecoveryTarget(conversationId: string): void {
+		this.#quarantinedRecoveryTargets.delete(conversationId);
 		const attempts = this.#unreadableRecoveryTargets.get(conversationId);
 		if (attempts === undefined) return;
 		this.#unreadableRecoveryTargets.delete(conversationId);
@@ -3004,9 +3047,17 @@ export class ReconnectingGateway {
 		engagement: EngagementContext,
 		origin: OriginRef,
 	): Promise<OriginRef> {
-		const existing = this.#threadOrigins.get(message.id);
-		if (existing) return existing;
 		if (origin.kind === "channel") this.registerThreadRoot(message.id, origin.conversationId);
+		const existing = this.#threadOrigins.get(message.id);
+		if (existing) {
+			const threadOrigin = await existing;
+			// A barrier released by quarantine is gone from the map; a late
+			// recovery of the same trigger reuses this cached origin, so restore
+			// the alias for any live reply in an already-existing thread.
+			if (threadOrigin.kind === "thread" && threadOrigin.conversationId !== message.id)
+				this.#addThreadRootAlias(threadOrigin.conversationId, message.id);
+			return threadOrigin;
+		}
 		const preparation = (async () => {
 			void nameThreadFromMessage(message, origin, this.#unnamedThreads);
 			const threadOrigin = await maybeCreateThreadOnMention(
