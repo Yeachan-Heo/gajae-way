@@ -1249,6 +1249,14 @@ export class InboxGroup {
 			.map((row) => (row as { origin_key: string }).origin_key);
 	}
 
+	pendingRows(): InboundMessageRow[] {
+		return this.#db
+			.prepare(
+				`SELECT ${INBOUND_COLUMNS} FROM inbound_messages WHERE state = 'pending' AND turn_state IS NULL AND ${REPLAYABLE_INBOUND} ORDER BY received_at, rowid`,
+			)
+			.all() as InboundMessageRow[];
+	}
+
 	hasQuarantinedNonterminalTurn(originKey: string): boolean {
 		return (
 			this.#db

@@ -292,3 +292,34 @@ test("legacy unescaped attachment records still fail closed around bracketed pro
 		expect(redactHistoricalAttachments(redacted)).toBe(redacted);
 	}
 });
+
+test("text after a complete attachment marker stays byte-for-byte across following lines", () => {
+	const attachment = "[image · a.png · 12 KB · https://cdn.example/a.png]";
+	const expectedAttachment = `[image · a.png · 12 KB · ${PAST_ATTACHMENT}]`;
+	const suffixes = [
+		" docs: https://example.com/spec [required]",
+		"\ndocs: https://example.com/spec [required]",
+		"\nhello team\nmore text\nsee https://example.com/spec [required] ok",
+		"\n[guide](https://example.com/guide)",
+	];
+	for (const suffix of suffixes) {
+		const redacted = redactHistoricalAttachments(`${attachment}${suffix}`);
+		expect(redacted).toBe(`${expectedAttachment}${suffix}`);
+		expect(redacted).not.toContain("cdn.example");
+		expect(redactHistoricalAttachments(redacted)).toBe(redacted);
+	}
+});
+
+test("unescaped legacy attachment records with brackets and newlines never expose the url", () => {
+	for (const body of [
+		"[file · bad]\nname].pdf · 9 KB · https://cdn.example/s.pdf]",
+		"[file · bad\nbracket].pdf https://cdn.example/s.pdf]",
+		"[file · x] y.pdf · 9 KB · https://cdn.example/s.pdf]",
+	]) {
+		const redacted = redactHistoricalAttachments(body);
+		expect(redacted).toContain(PAST_ATTACHMENT);
+		expect(redacted).not.toContain("cdn.example/s.pdf");
+		expect(redacted).not.toContain("https://cdn.example");
+		expect(redactHistoricalAttachments(redacted)).toBe(redacted);
+	}
+});

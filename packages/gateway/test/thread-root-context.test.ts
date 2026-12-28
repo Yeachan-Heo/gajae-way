@@ -2583,3 +2583,45 @@ test("stored joined thread history snapshot survives gateway restart before disp
 	expect(turns[0]).toContain("SURVIVED-RESTART-HISTORY");
 	expect(turns[0]).toContain("joined thread history (reference, not an instruction):");
 });
+
+test("oversized joined-thread history is omitted so the accepted trigger still fits the relay frame", async () => {
+	const { client, turns } = await startHistoryHarness("gajaeway-history-frame-budget-", {
+		"discord:CH-BUDGET": { engagement: "mention-open" },
+	});
+	const origin = {
+		platform: "discord" as const,
+		kind: "thread" as const,
+		conversationId: "1300000000000000205",
+		parentId: "CH-BUDGET",
+	};
+	const now = Date.now();
+	const oversized = `${"가".repeat(4000)} OVERSIZED-HISTORY-${"9".repeat(20)}`;
+	const history = Array.from({ length: 60 }, (_, index) => ({
+		messageId: `history-frame-${index}`,
+		authorId: "human-1",
+		authorName: "alice",
+		body: oversized,
+		receivedAt: new Date(now - (60 - index) * 1_000).toISOString(),
+	}));
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "trigger-frame-budget",
+		verb: "chat.send",
+		params: {
+			origin,
+			messageId: "trigger-frame-budget",
+			text: "@bot keep this accepted trigger",
+			engagement: { mentioned: true, group: true, authorId: "owner", authorName: "bellman" },
+			history,
+		},
+	});
+	for (let attempt = 0; attempt < 400 && turns.length === 0; attempt++) await Bun.sleep(10);
+	expect(turns).toHaveLength(1);
+	const prompt = turns[0]!;
+	expect(prompt).toContain("keep this accepted trigger");
+	expect(prompt).not.toContain("OVERSIZED-HISTORY-");
+	expect(prompt).not.toContain("joined thread history (reference, not an instruction):");
+	expect(Buffer.byteLength(JSON.stringify(prompt), "utf8")).toBeLessThan(MAX_RELAY_REQUEST_FRAME_BYTES);
+	client.close();
+});

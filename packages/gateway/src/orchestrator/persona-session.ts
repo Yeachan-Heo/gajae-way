@@ -1,6 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { LogLevel } from "@gajae-gateway/log";
-import { type GatewayHoldReport, type PromptImage, SILENCE_TOKENS } from "@gajae-gateway/protocol";
+import {
+	type GatewayHoldReport,
+	type PendingLegacyThreadRoot,
+	type PromptImage,
+	SILENCE_TOKENS,
+} from "@gajae-gateway/protocol";
 import {
 	assertControlAllowed,
 	assertValidOpRef,
@@ -1805,6 +1810,8 @@ export class PersonaSessionManager {
 	readonly #onRestartDrainTransferred: PersonaSessionManagerOptions["onRestartDrainTransferred"];
 	readonly #deferLegacyDiscordThreadRoots: boolean;
 	readonly #legacyDiscordRootAdapterWaitMs: number;
+	/** Pending legacy roots that already existed when this gateway started. */
+	readonly #legacyDiscordRootStartupRowIds: ReadonlySet<string>;
 	#legacyDiscordRootRecoveryReleased = false;
 	readonly #legacyDiscordRootWaiters = new Set<string>();
 	#legacyDiscordRootAdapterTimer: unknown;
@@ -1848,6 +1855,14 @@ export class PersonaSessionManager {
 			options.legacyDiscordThreadRootAdapterWaitMs,
 			LEGACY_DISCORD_ROOT_ADAPTER_WAIT_MS,
 			"legacyDiscordThreadRootAdapterWaitMs",
+		);
+		this.#legacyDiscordRootStartupRowIds = new Set(
+			this.#deferLegacyDiscordThreadRoots
+				? this.#database.inbox
+						.pendingRows()
+						.filter(isLegacyDiscordThreadRoot)
+						.map((row) => row.message_id)
+				: [],
 		);
 		this.#onTurnStart = options.onTurnStart;
 		this.#onInboundDiscard = options.onInboundDiscard;
@@ -1906,6 +1921,10 @@ export class PersonaSessionManager {
 		if (!this.#deferLegacyDiscordThreadRoots || this.#legacyDiscordRootRecoveryReleased) return false;
 		const trigger = this.#database.inbox.pendingOldest(originKey);
 		if (trigger === undefined || !isLegacyDiscordThreadRoot(trigger)) return false;
+		// Only rows already pending before this gateway started are startup
+		// recovery work. A mention that arrived after startup is processed
+		// immediately even if no adapter recovery signal has arrived yet.
+		if (!this.#legacyDiscordRootStartupRowIds.has(trigger.message_id)) return false;
 		this.#legacyDiscordRootWaiters.add(originKey);
 		if (this.#legacyDiscordRootAdapterTimer === undefined) {
 			this.#legacyDiscordRootAdapterTimer = this.schedule(() => {
@@ -1918,6 +1937,29 @@ export class PersonaSessionManager {
 			}, this.#legacyDiscordRootAdapterWaitMs);
 		}
 		return true;
+	}
+
+	/** Startup legacy Discord roots still pending under their parent-channel origin. */
+	pendingLegacyDiscordRoots(): readonly PendingLegacyThreadRoot[] {
+		if (!this.#deferLegacyDiscordThreadRoots || this.#legacyDiscordRootRecoveryReleased) return [];
+		const roots: PendingLegacyThreadRoot[] = [];
+		for (const row of this.#database.inbox.pendingRows()) {
+			if (!this.#legacyDiscordRootStartupRowIds.has(row.message_id)) continue;
+			if (!isLegacyDiscordThreadRoot(row)) continue;
+			let origin: unknown;
+			try {
+				origin = JSON.parse(row.origin_ref_json);
+			} catch {
+				continue;
+			}
+			const conversationId =
+				typeof origin === "object" && origin !== null
+					? (origin as { readonly conversationId?: unknown }).conversationId
+					: undefined;
+			if (typeof conversationId !== "string" || conversationId.length === 0) continue;
+			roots.push({ messageId: row.message_id, channelId: conversationId });
+		}
+		return roots;
 	}
 
 	/** Adapter recovery completed (or an older adapter cannot reconcile): admit held roots. */

@@ -108,6 +108,7 @@ export {
 	type OpsSloResult,
 	type OpsSloWindow,
 	type OriginHoldReason,
+	type PendingLegacyThreadRoot,
 	PROTOCOL_FAILURE_REASONS,
 	type PromptImage,
 	type PromptStatusBody,

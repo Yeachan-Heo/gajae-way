@@ -86,15 +86,25 @@ function isAttachmentMetadataField(field: string): boolean {
  * unescaped filename may contain a URL before its internal bracket, and the
  * URL tail still has to be redacted from the later bracket.
  */
-function hasCompletedMetadataTail(details: string): boolean {
+function metadataTailField(details: string): string | undefined {
 	const fields = details
 		.split(ATTACHMENT_FIELD_SEPARATOR)
 		.map((field) => field.trim())
 		.filter((field) => field.length > 0);
-	if (fields.length < 2) return false;
-	const tail = fields[fields.length - 1];
+	if (fields.length < 2) return undefined;
+	return fields[fields.length - 1];
+}
+
+function hasCompletedMetadataTail(details: string): boolean {
+	const tail = metadataTailField(details);
 	if (tail === undefined) return false;
 	return /^https?:\/\//i.test(tail) || isAttachmentMetadataField(tail);
+}
+
+/** A URL tail or already-redacted marker definitively ends the description. */
+function hasDefinitiveMetadataEnd(details: string): boolean {
+	const tail = metadataTailField(details);
+	return tail !== undefined && (/^https?:\/\//i.test(tail) || tail.startsWith("past attachment;"));
 }
 
 function looksLikeLegacyMetadataContinuation(between: string, completed: boolean): boolean {
@@ -151,14 +161,22 @@ function resolveClosingBracketOnLine(text: string, lineEnd: number, from: number
  * block without mistaking a following prose/transcript line for metadata.
  */
 function looksLikeAttachmentTail(line: string): boolean {
-	if (!line.includes(" · ") && !/https?:\/\//i.test(line)) return false;
-	const evidence =
-		/https?:\/\//i.test(line) ||
-		ATTACHMENT_SIZE.test(line) ||
-		/(?:^|\s)\//.test(line) ||
-		line.includes("past attachment;") ||
-		line.includes("not downloaded:");
-	return evidence && findUnescapedClosingBracket(line, 0, line.length) >= 0;
+	if (findUnescapedClosingBracket(line, 0, line.length) < 0) return false;
+	const url = /https?:\/\//i.test(line);
+	if (line.includes(ATTACHMENT_FIELD_SEPARATOR)) {
+		return (
+			url ||
+			ATTACHMENT_SIZE.test(line) ||
+			/(?:^|\s)\//.test(line) ||
+			line.includes("past attachment;") ||
+			line.includes("not downloaded:")
+		);
+	}
+	// A newline inside an unescaped legacy filename can leave its metadata tail
+	// on the next line without a separator (`https://…]` or `name].pdf https://…]`).
+	// Treat only those URL shapes as a tail; ordinary prose lines that merely
+	// mention a URL must not extend a complete attachment marker.
+	return /^\s*https?:\/\//i.test(line) || /https?:\/\/[^\s\]]+\]/.test(line);
 }
 
 interface ContinuationSpan {
@@ -212,14 +230,18 @@ export function redactHistoricalAttachments(body: string): string {
 		}
 		output.push(body.slice(cursor, markerStart));
 		const sameLine = resolveClosingBracketOnLine(body, lineEnd, kindEnd);
+		const sameLineDefinitive =
+			sameLine >= 0 && sameLine < lineEnd && hasDefinitiveMetadataEnd(body.slice(kindEnd, sameLine));
 		let closingOffset = sameLine >= 0 && sameLine < lineEnd ? sameLine : -1;
 		let spanLineEnd = lineEnd;
-		const continuation = findContinuationClosing(body, lineEnd);
-		if (continuation) {
-			closingOffset = continuation.closing;
-			spanLineEnd = continuation.lineEnd;
-		} else if (sameLine === lineEnd) {
-			closingOffset = lineEnd;
+		if (!sameLineDefinitive) {
+			const continuation = findContinuationClosing(body, lineEnd);
+			if (continuation) {
+				closingOffset = continuation.closing;
+				spanLineEnd = continuation.lineEnd;
+			} else if (sameLine === lineEnd) {
+				closingOffset = lineEnd;
+			}
 		}
 		if (closingOffset < 0) {
 			output.push(body.slice(markerStart, lineEnd));

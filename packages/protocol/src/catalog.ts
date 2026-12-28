@@ -75,8 +75,20 @@ export interface AdapterRecoveryParams {
 	readonly complete: boolean;
 }
 
+/** A startup-held legacy Discord parent-channel root still awaiting thread reconciliation. */
+export interface PendingLegacyThreadRoot {
+	readonly messageId: string;
+	readonly channelId: string;
+}
+
 export interface AdapterRecoveryResult {
 	readonly recorded: true;
+	/**
+	 * Startup legacy roots still pending under their parent-channel origin.
+	 * Returned to a coordinating Discord adapter (normally on complete: false)
+	 * so recovery can reconcile roots the persisted watermark already skipped.
+	 */
+	readonly pendingThreadRoots?: readonly PendingLegacyThreadRoot[];
 }
 
 /**

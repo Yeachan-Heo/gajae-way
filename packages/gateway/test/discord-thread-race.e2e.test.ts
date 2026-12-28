@@ -797,6 +797,88 @@ test("a persisted origin-less adapter ACK reconciles a pending parent-origin roo
 	expect(database.inbox.messageRow(triggerId, "discord/channel/channel-1")).toBeUndefined();
 });
 
+test("startup recovery reconciles a pending legacy root that the persisted watermark already skipped", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-discord-watermark-legacy-root-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		channels: { "channel-1": { engagement: "open" } },
+		dmPolicy: "open",
+	};
+	const bot = { id: "bot-9" };
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 120_000);
+	const triggerContent = `<@${bot.id}> what is the build status?`;
+
+	const seeded = await Store.open(config.dbPath);
+	attachTestBrokerOwnership(
+		seeded,
+		sessionPortFromResponder({
+			bind: async (key, epoch) => `session-${key}-${epoch}`,
+			respond: async () => "acknowledged",
+		}),
+		join(directory, "agent"),
+	);
+	seedParentChannelRoot(seeded, triggerId, triggerContent, now - 120_000);
+	seeded.close();
+	// The persisted Discord watermark is at/past the root id, so the normal
+	// after-watermark scan cannot see this still-pending parent-origin root.
+	await writeFile(
+		join(directory, "recovery-cursor.json"),
+		JSON.stringify({
+			recoveredThrough: { "channel-1": triggerId },
+			quarantined: {},
+			knownDms: {},
+			attempts: {},
+			acknowledged: { [triggerId]: 1 },
+			deadLetters: [],
+			deadLetterDigest: {},
+			sequence: 1,
+		}),
+	);
+
+	const database = await Store.open(config.dbPath);
+	const turns: string[] = [];
+	const parentRootTurns: string[] = [];
+	const sessionPort = sessionPortFromScript({
+		bind: async (key, epoch) => `session-${key}-${epoch}`,
+		respond: async (sessionId, text) => {
+			turns.push(text);
+			if (sessionId === "session-discord/channel/channel-1-0") parentRootTurns.push(text);
+			return "acknowledged";
+		},
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	client = await GajaewayClient.connectSocket(config.socketPath, {
+		adapterPlatform: "discord",
+		adapterThreadRootReconciliation: true,
+	});
+	const fixture = makeDiscordRecoveryFixture({
+		directory,
+		client,
+		bot,
+		now,
+		triggerId,
+		triggerContent,
+		replies: [],
+	});
+	adapter = fixture.adapter;
+	await adapter.recoverMissedMessages();
+	for (let attempt = 0; attempt < 400 && turns.length === 0; attempt++) await Bun.sleep(10);
+	expect(turns).toHaveLength(1);
+	expect(turns[0]).toContain(triggerContent);
+	expect(parentRootTurns).toEqual([]);
+	const threadKey = originKey(fixture.threadOrigin);
+	expect(database.inbox.messageRow(triggerId, threadKey)).toBeDefined();
+	expect(database.inbox.messageRow(triggerId, "discord/channel/channel-1")).toBeUndefined();
+});
+
 test("gateway startup holds a legacy parent-origin root until Discord recovery reconciles its thread", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-discord-legacy-ack-deferred-"));
 	const config: GatewayConfig = {
@@ -955,6 +1037,54 @@ test("a Discord recovery completion releases a legacy parent-origin root that st
 	expect(turns).toHaveLength(1);
 	expect(turns[0]).toContain(triggerContent);
 	expect(database.inbox.messageRow(triggerId, "discord/channel/channel-1")?.state).toBe("done");
+});
+
+test("a new Discord channel mention after startup dispatches without waiting for adapter recovery", async () => {
+	const f = await openThreadRaceGateway("gajaeway-discord-new-mention-immediate-");
+	const now = Date.now();
+	const messageId = snowflakeFromTimestamp(now - 10_000);
+	const content = "fresh channel mention after startup";
+	await f.client.request("chat.send", {
+		origin: { platform: "discord", kind: "channel", conversationId: "channel-1" },
+		text: content,
+		messageId,
+		receivedAt: new Date(now).toISOString(),
+		engagement: { mentioned: true, group: true, authorId: "human-1" },
+	});
+	for (let attempt = 0; attempt < 400 && f.turns.length === 0; attempt++) await Bun.sleep(10);
+	expect(f.turns).toHaveLength(1);
+	expect(f.turns[0]).toContain(content);
+});
+
+test("a startup legacy root and a new mention on the same origin keep order until recovery releases both", async () => {
+	const now = Date.now();
+	const rootId = snowflakeFromTimestamp(now - 120_000);
+	const newId = snowflakeFromTimestamp(now - 10_000);
+	const rootContent = "startup legacy parent-channel root";
+	const newContent = "new mention after startup";
+	const f = await openThreadRaceGateway("gajaeway-discord-legacy-new-mixed-", {
+		seed: (database) => seedParentChannelRoot(database, rootId, rootContent, now - 120_000),
+	});
+	await f.client.request("chat.send", {
+		origin: { platform: "discord", kind: "channel", conversationId: "channel-1" },
+		text: newContent,
+		messageId: newId,
+		receivedAt: new Date(now).toISOString(),
+		engagement: { mentioned: true, group: true, authorId: "human-1" },
+	});
+	await Bun.sleep(100);
+	expect(f.turns).toEqual([]);
+	expect(f.database.inbox.messageRow(rootId, "discord/channel/channel-1")?.state).toBe("pending");
+	expect(f.database.inbox.messageRow(newId, "discord/channel/channel-1")?.state).toBe("pending");
+	await f.client.request("gateway.adapterRecovery", { platform: "discord", complete: true });
+	for (
+		let attempt = 0;
+		attempt < 400 && !(f.turns.length > 0 && [...f.turns, ...f.steers].some((text) => text.includes(newContent)));
+		attempt++
+	)
+		await Bun.sleep(10);
+	expect(f.turns[0]).toContain(rootContent);
+	expect([...f.turns, ...f.steers].some((text) => text.includes(newContent))).toBe(true);
 });
 
 test("a thread mention missed during restart opens its own turn alongside the joined-thread snapshot", async () => {
@@ -1226,7 +1356,10 @@ test("an unmentioned human follow-up in a mention-open thread gets its own turn 
 
 async function openThreadRaceGateway(
 	label: string,
-	options?: { readonly bind?: (originKey: string, epoch: number) => string | Promise<string> },
+	options?: {
+		readonly bind?: (originKey: string, epoch: number) => string | Promise<string>;
+		readonly seed?: (database: Store) => void;
+	},
 ): Promise<{
 	readonly config: GatewayConfig;
 	readonly database: Store;
@@ -1260,6 +1393,7 @@ async function openThreadRaceGateway(
 		},
 	});
 	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	options?.seed?.(database);
 	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
 	const connectedClient = await GajaewayClient.connectSocket(config.socketPath, {
 		adapterPlatform: "discord",
