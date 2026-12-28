@@ -7172,8 +7172,9 @@ export class WorkLaneManager {
 				}
 				if (
 					this.#binding(runtime) &&
+					statusError !== undefined &&
 					!isSessionUnavailable(statusError) &&
-					(live.disowned || (live.live === false && statusError !== undefined))
+					(live.disowned || live.live === false)
 				) {
 					// A non-session status error contradicts inspect verdicts, and
 					// disowned metadata only proves host loss with session_unavailable.
