@@ -7,6 +7,8 @@ import { validatePromptImages } from "@gajae-gateway/images";
 import {
 	type AdapterOwnersParams,
 	type AdapterOwnersResult,
+	type AdapterRecoveryParams,
+	type AdapterRecoveryResult,
 	CAPABILITIES,
 	type ChatHistoryEntry,
 	type ChatMessagePayload,
@@ -297,6 +299,8 @@ interface Connection {
 	 * Delivery destination declared by this adapter, independently of owner metadata.
 	 */
 	adapterPlatform?: string;
+	/** The Discord adapter declared it coordinates legacy thread-root recovery via gateway.adapterRecovery. */
+	adapterThreadRootReconciliation?: boolean;
 	/** Reported client identity and process generation, recorded at negotiation. */
 	client?: { readonly name: string; readonly startedAt?: string; readonly connectedAt: string };
 	/** Authenticated conversation session identity from the hello session token, when valid. */
@@ -1315,6 +1319,9 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		sweep,
 		instanceId: options.database.instanceId,
 		repo: workspace,
+		// Hold eligible legacy Discord channel-mention roots admitted by startup
+		// recovery until a recovery-capable adapter resolves their thread origin.
+		deferLegacyDiscordThreadRoots: true,
 		brokerAgentDir: options.broker?.agentDir,
 		sessionModel: options.config.model,
 		stallTimeoutMs: options.config.stallTimeoutMs,
@@ -2029,8 +2036,15 @@ async function handleFrame(
 			// they are authority only for this adapter's own platform.
 			const reportedAdapter = hello.adapter;
 			connection.adapterDeclared = reportedAdapter !== undefined;
-			if (reportedAdapter && isChatPlatform(reportedAdapter.platform as OriginPlatform))
+			if (reportedAdapter && isChatPlatform(reportedAdapter.platform as OriginPlatform)) {
 				connection.adapterPlatform = reportedAdapter.platform;
+				connection.adapterThreadRootReconciliation = reportedAdapter.threadRootReconciliation === true;
+				// An older Discord adapter cannot reconcile a parent-origin root into
+				// its existing thread; release any startup hold instead of waiting
+				// for a recovery-completion signal it will never send.
+				if (reportedAdapter.platform === "discord" && !connection.adapterThreadRootReconciliation)
+					void runtime.personaSessions.releaseLegacyDiscordRootAdmissions();
+			}
 			const ownerIds = reportedAdapter?.ownerIds;
 			if (reportedAdapter && Array.isArray(ownerIds) && isChatPlatform(reportedAdapter.platform as OriginPlatform))
 				connection.platformOwnerPlatform = reportedAdapter.platform;
@@ -2292,6 +2306,29 @@ async function handleRequest(
 					? `adapter owner set updated platform=${platform} count=${ownerIds.length}`
 					: `adapter owner set cleared platform=${platform}`,
 			);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
+		case "gateway.adapterRecovery": {
+			const params = request.params as AdapterRecoveryParams | undefined;
+			if (
+				typeof params?.platform !== "string" ||
+				typeof params.complete !== "boolean" ||
+				!isChatPlatform(params.platform as OriginPlatform)
+			)
+				throw new ProtocolError("invalid_params", "gateway.adapterRecovery requires a platform and complete boolean");
+			if (connection.adapterPlatform !== params.platform)
+				throw new ProtocolError(
+					"invalid_params",
+					"gateway.adapterRecovery platform must match the platform this connection declared on hello",
+				);
+			if (params.platform === "discord" && params.complete)
+				void runtime.personaSessions
+					.releaseLegacyDiscordRootAdmissions()
+					.catch((error: unknown) =>
+						console.error(`legacy Discord root admission release failed: ${diagnostic(error)}`),
+					);
+			const result: AdapterRecoveryResult = { recorded: true };
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
 		}
@@ -4472,7 +4509,16 @@ async function sendChat(
 				// to its thread identity before dispatch. Anything that may already be
 				// dispatching stays put and is rejected retryably so a thread child keeps
 				// waiting for the root instead of racing ahead of it.
-				if (existingRow.state === "done")
+				if (existingRow.state === "done") {
+					// A terminal parent-origin root is not re-dispatched, but the
+					// retried root's joined-thread snapshot is still new reference
+					// context for a child that arrives before thread backfill.
+					if (historyJson !== undefined && isParentChannelThreadRootMove(existingRow, origin, messageId))
+						options.database.inbox.retainTerminalThreadRootHistory(tx, {
+							messageId,
+							originKey: existingRow.origin_key,
+							historyJson,
+						});
 					return {
 						accepted: false,
 						imageConflict: false,
@@ -4480,6 +4526,7 @@ async function sendChat(
 						watchWakeOrigins: [],
 						memoryIntentIds: [],
 					};
+				}
 				const rootMove = isParentChannelThreadRootMove(existingRow, origin, messageId);
 				if (!rootMove || (existingRow.images_json ?? null) !== expectedImagesJson)
 					return {
@@ -5061,6 +5108,7 @@ async function createInboundTurnLifecycle(
 		// Include thread root on first turn in a thread or topic
 		let threadRootLine: string | undefined;
 		let threadRootMessageId: string | undefined;
+		let terminalThreadRootHistory: readonly ChatHistoryEntry[] = [];
 		if (
 			(origin.kind === "thread" || origin.kind === "topic") &&
 			origin.parentId &&
@@ -5078,6 +5126,9 @@ async function createInboundTurnLifecycle(
 					? origin.conversationId.replace(".", ":")
 					: origin.conversationId;
 			const parentKey = originKey({ platform: origin.platform, kind: "channel", conversationId: origin.parentId });
+			const terminalParentRoot = options.database.inbox.messageRow(rootMessageId, parentKey);
+			if (terminalParentRoot?.source === "platform" && terminalParentRoot.state === "done")
+				terminalThreadRootHistory = readStoredChatHistory(terminalParentRoot);
 			let rootRow =
 				options.database.inbox.contextRowByMessage(key, rootMessageId) ??
 				options.database.inbox.contextRowByMessage(parentKey, rootMessageId);
@@ -5139,7 +5190,8 @@ async function createInboundTurnLifecycle(
 			.map(
 				(entry) => `- [${entry.at}] ${entry.author}: ${clipContextBody(redactHistoricalAttachments(entry.body), 500)}`,
 			);
-		const historyEntries = readStoredChatHistory(row);
+		const storedHistory = readStoredChatHistory(row);
+		const historyEntries = storedHistory.length > 0 ? storedHistory : terminalThreadRootHistory;
 		const excludedHistoryIds = new Set<string>([row.message_id]);
 		for (const id of inWindowIds) excludedHistoryIds.add(id);
 		if (threadRootMessageId !== undefined) excludedHistoryIds.add(threadRootMessageId);

@@ -265,6 +265,25 @@ export class InboxGroup {
 		return true;
 	}
 
+	/**
+	 * Preserves a joined-thread history snapshot supplied by a retrying root whose
+	 * terminal row already ran under the parent-channel origin. The root is not
+	 * redisplayed; the first turn in the joined thread reads it as reference context.
+	 */
+	retainTerminalThreadRootHistory(
+		tx: WriteTx,
+		input: { readonly messageId: string; readonly originKey: string; readonly historyJson: string },
+	): boolean {
+		return (
+			this.#db
+				.prepare(
+					`UPDATE inbound_messages SET history_json = ?
+					 WHERE message_id = ? AND origin_key = ? AND source = 'platform' AND state = 'done'`,
+				)
+				.run(tx, input.historyJson, input.messageId, input.originKey).changes === 1
+		);
+	}
+
 	originTriggeredTurn(originKey: string): boolean {
 		return (
 			this.#db

@@ -64,6 +64,22 @@ export interface AdapterOwnersResult {
 }
 
 /**
+ * `gateway.adapterRecovery`: an authenticated adapter reports the end of a
+ * recovery pass so the gateway can admit legacy Discord parent-channel roots
+ * after thread-origin reconciliation had its chance. The platform must match
+ * the connection's declared platform. `complete: false` records progress
+ * without releasing the hold.
+ */
+export interface AdapterRecoveryParams {
+	readonly platform: string;
+	readonly complete: boolean;
+}
+
+export interface AdapterRecoveryResult {
+	readonly recorded: true;
+}
+
+/**
  * Maximum pre-listener startup window after acquiring the gateway lease. Covers
  * the two bounded broker waits (10 minutes each) plus boot overhead while still
  * bounding a stalled pre-bind startup: status probes fail past it and the
@@ -2065,6 +2081,7 @@ export interface VerbCatalogV01 {
 	 * (revocation; lookup failures resolve undefined, never a stale set).
 	 */
 	"gateway.adapterOwners": { params: AdapterOwnersParams; result: AdapterOwnersResult };
+	"gateway.adapterRecovery": { params: AdapterRecoveryParams; result: AdapterRecoveryResult };
 	"gateway.reloadConfig": { params: undefined; result: ConfigReloadResult };
 	"chat.send": { params: ChatSendParams; result: ChatSendResult };
 	"chat.preflight": { params: ChatPreflightParams; result: ChatPreflightResult };
@@ -2199,6 +2216,7 @@ export const VERBS_V01 = [
 	"gateway.restart.terminalDeliveries",
 	"gateway.restart.cancel",
 	"gateway.adapterOwners",
+	"gateway.adapterRecovery",
 	"chat.send",
 	"chat.preflight",
 	"chat.edit",

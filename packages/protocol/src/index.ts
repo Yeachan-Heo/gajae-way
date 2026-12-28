@@ -16,6 +16,8 @@ export { escapeAttachmentField } from "./attachments";
 export {
 	type AdapterOwnersParams,
 	type AdapterOwnersResult,
+	type AdapterRecoveryParams,
+	type AdapterRecoveryResult,
 	type AgentDiskView,
 	type BurstPolicyKind,
 	type ChatHistoryEntry,

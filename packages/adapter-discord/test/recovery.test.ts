@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ImagePreparationBudget } from "@gajae-gateway/images";
-import { encodeFrame, MAX_FRAME_BYTES, PROFILE_VERSION, ProtocolError } from "@gajae-gateway/protocol";
+import { encodeFrame, MAX_FRAME_BYTES, originKey, PROFILE_VERSION, ProtocolError } from "@gajae-gateway/protocol";
 import {
 	createDiscordImagePreparer,
 	DiscordImagePreparationError,
@@ -1517,6 +1517,7 @@ type ChatHistoryEntryLite = {
 
 type ChatSendParamsLite = {
 	readonly messageId?: string;
+	readonly origin?: unknown;
 	readonly engagement?: { readonly contextOnly?: boolean; readonly mentioned?: boolean };
 	readonly history?: readonly ChatHistoryEntryLite[];
 	readonly images?: readonly unknown[];
@@ -2153,6 +2154,106 @@ test("joined-thread history snapshots release on ack and duplicate but survive r
 	expect(duplicate).toEqual({ verdict: "duplicate" });
 	expect(duplicateSends).toBe(0);
 	expect(restarted.joinedThreadHistoryUsage()).toEqual({ entries: 0, bytes: 0 });
+});
+
+test("a parent-origin ACK does not skip a root barrier whose recovery resolves the joined thread", async () => {
+	const cursorPath = join(home, "parent-ack-thread-destination", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const replyId = snowflakeFromTimestamp(now - 30_000);
+	const trigger = joinRaceTrigger(triggerId);
+	const reply = Object.assign(nonEngagingReply(replyId, "existing reply", triggerId), {
+		createdTimestamp: now - 30_000,
+	});
+	const thread = Object.assign(fakeChannel([reply]), { id: triggerId, parentId: "channel-1" });
+	const requests: ChatSendParamsLite[] = [];
+	const client = {
+		request: async (verb: string, params?: unknown) => {
+			if (verb !== "chat.send") return {};
+			requests.push(params as ChatSendParamsLite);
+			return { engaged: true, turnId: "turn-reconciled" };
+		},
+	};
+	const saved: RecoveryCursorState = {
+		...cursorState({}),
+		sequence: 1,
+		acknowledged: { [triggerId]: { seq: 1, originKey: originKey(channelOrigin) } },
+	};
+	await saveRecoveryCursors(cursorPath, saved);
+	const gateway = gatewayWithDiscord(
+		{ channels: { fetch: async (id: string) => (id === triggerId ? thread : undefined) } },
+		client,
+		cursorPath,
+	);
+	const engagement = decideInbound(trigger, bot, undefined);
+	if (!engagement) throw new Error("expected mention engagement");
+	const origin = await gateway.prepareThreadOrigin(trigger, engagement, channelOrigin);
+	let sends = 0;
+	const result = await gateway.requestPrepared(
+		triggerId,
+		async () => {
+			sends++;
+			return gateway.requestRecovered(triggerId, origin, trigger.content, engagement);
+		},
+		false,
+		undefined,
+		async () => origin,
+	);
+	expect(result).toMatchObject({ verdict: "acked" });
+	expect(sends).toBe(1);
+	expect(requests).toHaveLength(1);
+	expect(requests[0]?.origin).toMatchObject({ platform: "discord", kind: "thread", conversationId: triggerId });
+	expect(requests[0]?.history?.map((entry) => entry.messageId)).toEqual([replyId]);
+	expect(gateway.joinedThreadHistoryUsage()).toEqual({ entries: 0, bytes: 0 });
+});
+
+test("an older gateway cannot acknowledge a thread-root retry without the reconcile capability", async () => {
+	const cursorPath = join(home, "old-gateway-root-reconcile", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const replyId = snowflakeFromTimestamp(now - 30_000);
+	const trigger = joinRaceTrigger(triggerId);
+	const reply = Object.assign(nonEngagingReply(replyId, "existing reply", triggerId), {
+		createdTimestamp: now - 30_000,
+	});
+	const thread = Object.assign(fakeChannel([reply]), { id: triggerId, parentId: "channel-1" });
+	const requests: ChatSendParamsLite[] = [];
+	const client = {
+		negotiatedCapabilities: [],
+		request: async (verb: string, params?: unknown) => {
+			if (verb === "chat.send") requests.push(params as ChatSendParamsLite);
+			return { engaged: true, turnId: "must-not-run" };
+		},
+	};
+	const saved: RecoveryCursorState = {
+		...cursorState({}),
+		sequence: 1,
+		acknowledged: { [triggerId]: { seq: 1, originKey: originKey(channelOrigin) } },
+	};
+	await saveRecoveryCursors(cursorPath, saved);
+	const gateway = gatewayWithDiscord(
+		{ channels: { fetch: async (id: string) => (id === triggerId ? thread : undefined) } },
+		client,
+		cursorPath,
+	);
+	const engagement = decideInbound(trigger, bot, undefined);
+	if (!engagement) throw new Error("expected mention engagement");
+	const origin = await gateway.prepareThreadOrigin(trigger, engagement, channelOrigin);
+	let sends = 0;
+	const result = await gateway.requestPrepared(
+		triggerId,
+		async () => {
+			sends++;
+			return gateway.requestRecovered(triggerId, origin, trigger.content, engagement);
+		},
+		false,
+		undefined,
+		async () => origin,
+	);
+	expect(result).toMatchObject({ verdict: "unavailable", failure: "retryable" });
+	expect(sends).toBe(0);
+	expect(requests).toEqual([]);
+	expect(gateway.joinedThreadHistoryUsage().entries).toBe(1);
 });
 
 test("joined-thread history over the byte budget is dropped before the trigger send", async () => {

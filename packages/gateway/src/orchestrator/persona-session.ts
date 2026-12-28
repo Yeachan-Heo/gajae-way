@@ -86,6 +86,49 @@ import {
 } from "./tail-runner";
 
 export const DEFAULT_STALL_TIMEOUT_MS = 120_000;
+/** Bound on waiting for a Discord adapter's startup recovery before admitting legacy roots anyway. */
+const LEGACY_DISCORD_ROOT_ADAPTER_WAIT_MS = 30_000;
+
+/**
+ * A base-version Discord adapter could queue a channel mention under the parent
+ * channel even though its thread existed. Only numeric Discord snowflakes can
+ * be thread starters, and only an unbound pending mention root is eligible for
+ * startup reconciliation coordination.
+ */
+function isLegacyDiscordThreadRoot(row: InboundMessageRow): boolean {
+	if (row.source !== "platform" || row.state !== "pending") return false;
+	if (
+		row.turn_role !== null ||
+		row.turn_epoch !== null ||
+		row.turn_state !== null ||
+		row.turn_op_ref !== null ||
+		row.bound_session_id !== null ||
+		row.dispatched_at !== null
+	)
+		return false;
+	if (!/^\d+$/.test(row.message_id)) return false;
+	let origin: unknown;
+	try {
+		origin = JSON.parse(row.origin_ref_json);
+	} catch {
+		return false;
+	}
+	if (typeof origin !== "object" || origin === null) return false;
+	const parsedOrigin = origin as { readonly platform?: unknown; readonly kind?: unknown };
+	if (parsedOrigin.platform !== "discord" || parsedOrigin.kind !== "channel") return false;
+	if (row.engagement_json === null) return false;
+	let engagement: unknown;
+	try {
+		engagement = JSON.parse(row.engagement_json);
+	} catch {
+		return false;
+	}
+	return (
+		typeof engagement === "object" &&
+		engagement !== null &&
+		(engagement as { readonly mentioned?: unknown }).mentioned === true
+	);
+}
 
 /**
  * What gjc answered a `/model` selection. Only `applied` is recorded. `refused`
@@ -1712,6 +1755,9 @@ export interface PersonaSessionManagerOptions {
 	}) => void | Promise<void>;
 	/** Default locale for gateway system notices. */
 	readonly defaultLocale?: SupportedLocale;
+	/** Gateway runtime enables adapter coordination for legacy Discord thread roots. */
+	readonly deferLegacyDiscordThreadRoots?: boolean;
+	readonly legacyDiscordThreadRootAdapterWaitMs?: number;
 	readonly log?: (line: string, level?: LogLevel) => void;
 }
 
@@ -1757,6 +1803,11 @@ export class PersonaSessionManager {
 	readonly #onRestartDrainStarted: PersonaSessionManagerOptions["onRestartDrainStarted"];
 	readonly #onRestartDrainCancelled: PersonaSessionManagerOptions["onRestartDrainCancelled"];
 	readonly #onRestartDrainTransferred: PersonaSessionManagerOptions["onRestartDrainTransferred"];
+	readonly #deferLegacyDiscordThreadRoots: boolean;
+	readonly #legacyDiscordRootAdapterWaitMs: number;
+	#legacyDiscordRootRecoveryReleased = false;
+	readonly #legacyDiscordRootWaiters = new Set<string>();
+	#legacyDiscordRootAdapterTimer: unknown;
 	readonly #log: (line: string, level?: LogLevel) => void;
 	readonly #localizationResolver: LocalizationResolver;
 	readonly #actors = new Map<string, OriginActor>();
@@ -1792,6 +1843,12 @@ export class PersonaSessionManager {
 			options.clearTimeout ?? ((timer: unknown) => clearTimeout(timer as ReturnType<typeof setTimeout>));
 		this.#sweep = options.sweep ?? new SweepLimiter();
 		this.#submissionRetryDelayMs = options.submissionRetryDelayMs ?? SUBMISSION_RETRY_DELAY_MS;
+		this.#deferLegacyDiscordThreadRoots = options.deferLegacyDiscordThreadRoots === true;
+		this.#legacyDiscordRootAdapterWaitMs = positiveInteger(
+			options.legacyDiscordThreadRootAdapterWaitMs,
+			LEGACY_DISCORD_ROOT_ADAPTER_WAIT_MS,
+			"legacyDiscordThreadRootAdapterWaitMs",
+		);
 		this.#onTurnStart = options.onTurnStart;
 		this.#onInboundDiscard = options.onInboundDiscard;
 		this.#onAssistantText = options.onAssistantText;
@@ -1838,6 +1895,49 @@ export class PersonaSessionManager {
 		} catch (error) {
 			this.#log(`persona restart drain ${event} observer failed: ${safeDiagnostic(error)}`, "error");
 		}
+	}
+
+	/**
+	 * Startup recovery holds an eligible legacy Discord parent-channel root until
+	 * the adapter's recovery pass had a chance to submit its thread origin. The
+	 * actor mailbox remains unbound, so the no-move-after-bind fence is intact.
+	 */
+	deferLegacyDiscordRootAdmission(originKey: string): boolean {
+		if (!this.#deferLegacyDiscordThreadRoots || this.#legacyDiscordRootRecoveryReleased) return false;
+		const trigger = this.#database.inbox.pendingOldest(originKey);
+		if (trigger === undefined || !isLegacyDiscordThreadRoot(trigger)) return false;
+		this.#legacyDiscordRootWaiters.add(originKey);
+		if (this.#legacyDiscordRootAdapterTimer === undefined) {
+			this.#legacyDiscordRootAdapterTimer = this.schedule(() => {
+				this.#legacyDiscordRootAdapterTimer = undefined;
+				this.#log(
+					`legacy_discord_thread_root_adapter_wait_expired origins=${this.#legacyDiscordRootWaiters.size}`,
+					"warn",
+				);
+				void this.releaseLegacyDiscordRootAdmissions();
+			}, this.#legacyDiscordRootAdapterWaitMs);
+		}
+		return true;
+	}
+
+	/** Adapter recovery completed (or an older adapter cannot reconcile): admit held roots. */
+	async releaseLegacyDiscordRootAdmissions(): Promise<void> {
+		if (!this.#deferLegacyDiscordThreadRoots) return;
+		this.#legacyDiscordRootRecoveryReleased = true;
+		if (this.#legacyDiscordRootAdapterTimer !== undefined) {
+			this.cancel(this.#legacyDiscordRootAdapterTimer);
+			this.#legacyDiscordRootAdapterTimer = undefined;
+		}
+		const waiters = [...this.#legacyDiscordRootWaiters];
+		this.#legacyDiscordRootWaiters.clear();
+		if (waiters.length === 0 || this.#stopped) return;
+		await Promise.all(
+			waiters.map(async (originKey) => {
+				const actor = this.#actors.get(originKey);
+				if (!actor) return;
+				await actor.enqueue(async () => await actor.admit());
+			}),
+		);
 	}
 
 	/** Call only after inboundEnqueue's durable acceptance boundary. */
@@ -2409,6 +2509,10 @@ export class PersonaSessionManager {
 
 	async stop(): Promise<void> {
 		this.#stopped = true;
+		if (this.#legacyDiscordRootAdapterTimer !== undefined) {
+			this.cancel(this.#legacyDiscordRootAdapterTimer);
+			this.#legacyDiscordRootAdapterTimer = undefined;
+		}
 		await Promise.all([...this.#actors.values()].map((actor) => actor.stop()));
 	}
 
@@ -3441,6 +3545,7 @@ class OriginActor {
 	 */
 	async admit(): Promise<void> {
 		if (this.#manager.draining || this.#manager.restartDrainActive) return;
+		if (this.#manager.deferLegacyDiscordRootAdmission(this.originKey)) return;
 		if (!this.#recoveryScanned) await this.recover();
 		if (this.#state === "turn-running") {
 			await this.#steerPending();
@@ -5050,6 +5155,7 @@ class OriginActor {
 			this.#dispatchRetry
 		)
 			return;
+		if (this.#manager.deferLegacyDiscordRootAdmission(this.originKey)) return;
 		if (this.#modelRefusalPaused) {
 			const pending = this.#manager.database.inbox.pendingOldest(this.originKey);
 			if (pending) {

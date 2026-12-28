@@ -19,6 +19,7 @@ import {
 	type PresenceState,
 	type PromptImage,
 	ProtocolError,
+	parseOriginKey,
 	presenceInitial,
 	presenceMarkersFor,
 	presenceTransition,
@@ -118,6 +119,8 @@ export function createReactionPorts(): DiscordReactionPorts {
 
 /** Gateway liveness probe cadence; three consecutive failures reconnect. */
 const MONITOR_INTERVAL_MS = 30_000;
+/** Gateway capability required before a Discord thread-root retry may replace an accepted parent-origin ACK. */
+const THREAD_ROOT_RECONCILE_CAPABILITY = "chat.thread-root-reconcile" as const;
 const MONITOR_RETRY_MS = 5_000;
 const MONITOR_STRIKES = 3;
 /** Working-status without a progress tick for this long is stale (gateway ticks every 15s). */
@@ -1732,6 +1735,8 @@ export function createDiscordMessageCreateHandler(
 						);
 					},
 					true,
+					undefined,
+					() => gateway.prepareThreadOrigin(message, engagement, initialOrigin),
 				);
 			} catch (error) {
 				if (threadRoot)
@@ -2339,6 +2344,32 @@ export class ReconnectingGateway {
 		this.#threadRootBarriers.get(messageId)?.resolve();
 	}
 
+	#ownsThreadRootBarrier(messageId: string): boolean {
+		const barrier = this.#threadRootBarriers.get(messageId);
+		return barrier !== undefined && barrier.ownerMessageId === messageId;
+	}
+
+	#isThreadOriginKey(key: string | undefined): boolean {
+		if (key === undefined) return false;
+		try {
+			return parseOriginKey(key).kind === "thread";
+		} catch {
+			return false;
+		}
+	}
+
+	/**
+	 * Older gateways dedupe a thread-origin retry globally against a pending parent
+	 * row and ACK it without moving the row. A root-barrier send may only rely on
+	 * thread reconciliation when the negotiated gateway advertises the capability.
+	 * Unit fakes without negotiation metadata are treated as capable.
+	 */
+	#gatewaySupportsThreadRootReconciliation(client: GajaewayClient | undefined = this.#client): boolean {
+		const capabilities = (client as { readonly negotiatedCapabilities?: readonly string[] } | undefined)
+			?.negotiatedCapabilities;
+		return capabilities === undefined || capabilities.includes(THREAD_ROOT_RECONCILE_CAPABILITY);
+	}
+
 	#addThreadRootAlias(threadId: string, ownerMessageId: string): void {
 		const barrier = this.#threadRootBarriers.get(ownerMessageId);
 		if (!barrier || barrier.settled) return;
@@ -2449,7 +2480,10 @@ export class ReconnectingGateway {
 			const options = {
 				clientName: "adapter-discord",
 				adapterPlatform: "discord",
-				requiredCapabilities: ["chat.images"],
+				requiredCapabilities: ["chat.images", THREAD_ROOT_RECONCILE_CAPABILITY],
+				// The gateway holds eligible legacy parent-origin thread roots until a
+				// Discord adapter completes a recovery pass that can reconcile them.
+				adapterThreadRootReconciliation: true,
 				...(this.#appOwnerIds ? { adapterOwnerIds: this.#appOwnerIds } : {}),
 				// The adapter uploads MEDIA: files itself (#731); the gateway cannot see
 				// mediaDirectories, so report them on every hello to enable the hint.
@@ -2569,6 +2603,22 @@ export class ReconnectingGateway {
 			// A resolved pass means its progress is on disk. Persists stay fire-and-forget
 			// during the pass, then the pass joins the chain before reporting completion.
 			await this.cursorsFlushed;
+			if (completed) await this.#reportRecoveryComplete();
+		}
+	}
+
+	/** Announces a completed recovery pass so the gateway can admit deferred legacy Discord roots. */
+	async #reportRecoveryComplete(): Promise<void> {
+		const client = this.#client;
+		if (!client) return;
+		const capabilities = (client as { readonly negotiatedCapabilities?: readonly string[] }).negotiatedCapabilities;
+		if (!capabilities?.includes(THREAD_ROOT_RECONCILE_CAPABILITY)) return;
+		try {
+			await client.request("gateway.adapterRecovery", { platform: "discord", complete: true });
+		} catch (error) {
+			console.error(
+				`Discord adapter recovery completion report failed: ${error instanceof Error ? error.message : String(error)}`,
+			);
 		}
 	}
 
@@ -2695,6 +2745,7 @@ export class ReconnectingGateway {
 							},
 							false,
 							origin,
+							() => this.prepareThreadOrigin(message, engagement, origin),
 						);
 					} catch (error) {
 						imageFailure =
@@ -3321,6 +3372,7 @@ export class ReconnectingGateway {
 		send: () => Promise<RecoveredSendResult>,
 		retryFailedPreparation = false,
 		recoveryOrigin?: OriginRef,
+		resolveDestination?: () => Promise<OriginRef>,
 	): Promise<RecoveredSendResult> {
 		await this.ensureCursors();
 		if (recoveryOrigin) {
@@ -3342,7 +3394,7 @@ export class ReconnectingGateway {
 			} catch (error) {
 				if (this.#pendingPrepared.get(messageId) === pendingPrepared) this.#pendingPrepared.delete(messageId);
 				if (!retryFailedPreparation) throw error;
-				return this.requestPrepared(messageId, send, false, recoveryOrigin);
+				return this.requestPrepared(messageId, send, false, recoveryOrigin, resolveDestination);
 			}
 		}
 		const pendingSend = this.#inbound.pending(messageId);
@@ -3356,18 +3408,53 @@ export class ReconnectingGateway {
 				return { verdict: "duplicate" };
 			} catch (error) {
 				if (!retryFailedPreparation) throw error;
-				return this.requestPrepared(messageId, send, false, recoveryOrigin);
+				return this.requestPrepared(messageId, send, false, recoveryOrigin, resolveDestination);
 			}
 		}
 		const savedAck = this.#cursors?.acknowledged[messageId];
-		// Legacy cursor files recorded only the message id, without the origin that
-		// accepted it. For a thread root, accepting the barrier on that record alone
-		// can leave the base gateway's pending row in the parent channel while the
-		// thread child races ahead; run the send so chat.send can reconcile or move
-		// that pending root (or confirm a terminal row as a duplicate) first.
-		const legacyRootAck =
-			savedAck !== undefined && savedAck.originKey === undefined && this.#threadRootBarriers.has(messageId);
-		if (this.#inbound.acked(messageId) || (savedAck !== undefined && !legacyRootAck)) {
+		const rootOwner = this.#ownsThreadRootBarrier(messageId);
+		// Legacy cursor files recorded only the message id; an origin-bearing ACK under
+		// the parent channel does not prove the root was ever reconciled to its thread.
+		// Resolve the current destination before trusting any root-barrier ACK shortcut:
+		// only an ACK for the destination (or a confirmed thread-origin ACK) may skip.
+		let resolvedDestinationKey: string | undefined;
+		let resolvedDestinationIsThread = false;
+		if (rootOwner && savedAck !== undefined && resolveDestination) {
+			try {
+				const destination = await resolveDestination();
+				resolvedDestinationKey = originKey(destination);
+				resolvedDestinationIsThread = destination.kind === "thread";
+			} catch {
+				// The send path retries preparation and reports the failure with its
+				// proper image/preparation classification.
+			}
+		}
+		const savedAckIsThreadOrigin = this.#isThreadOriginKey(savedAck?.originKey);
+		const rootAckSkip =
+			rootOwner &&
+			savedAck !== undefined &&
+			savedAck.originKey !== undefined &&
+			(savedAckIsThreadOrigin ||
+				(savedAck.originKey !== undefined &&
+					resolvedDestinationKey !== undefined &&
+					savedAck.originKey === resolvedDestinationKey));
+		const rootRequiresReconciliation =
+			rootOwner && (savedAck === undefined || savedAck.originKey === undefined || rootAckSkip === false);
+		if (
+			rootRequiresReconciliation &&
+			resolvedDestinationIsThread &&
+			this.#client &&
+			!this.#gatewaySupportsThreadRootReconciliation(this.#client)
+		) {
+			const unavailable: RecoveredSendResult = {
+				verdict: "unavailable",
+				failure: "retryable",
+				summary: "gateway does not support Discord thread-root reconciliation",
+			};
+			this.#releaseUnrecoverableThreadRoot(messageId, unavailable.failure);
+			return unavailable;
+		}
+		if ((!rootOwner && (this.#inbound.acked(messageId) || savedAck !== undefined)) || rootAckSkip) {
 			this.#acceptThreadRoot(messageId);
 			this.#joinedThreadHistory.delete(messageId);
 			return { verdict: "duplicate" };
@@ -3443,6 +3530,20 @@ export class ReconnectingGateway {
 		await this.ensureCursors();
 		const rootBarrier = this.#rootBarrierFor(origin, messageId);
 		if (rootBarrier) await rootBarrier.promise;
+		if (
+			origin.kind === "thread" &&
+			this.#ownsThreadRootBarrier(messageId) &&
+			this.#client &&
+			!this.#gatewaySupportsThreadRootReconciliation(this.#client)
+		) {
+			const unavailable: RecoveredSendResult = {
+				verdict: "unavailable",
+				failure: "retryable",
+				summary: "gateway does not support Discord thread-root reconciliation",
+			};
+			this.#releaseUnrecoverableThreadRoot(messageId, unavailable.failure);
+			return unavailable;
+		}
 		if (origin.platform === "discord" && origin.kind === "dm") {
 			if (this.#cursors) this.persist(rememberKnownDm(this.#cursors, origin.conversationId, Date.now()));
 		}
@@ -3559,6 +3660,20 @@ export class ReconnectingGateway {
 			// Recovery processes the parent channel before discovered threads; if
 			// the root is still unaccepted, hold this child for a later pass.
 			return { verdict: "unavailable", failure: "retryable", summary: "waiting for thread root acceptance" };
+		}
+		if (
+			origin.kind === "thread" &&
+			this.#ownsThreadRootBarrier(messageId) &&
+			this.#client &&
+			!this.#gatewaySupportsThreadRootReconciliation(this.#client)
+		) {
+			const unavailable: RecoveredSendResult = {
+				verdict: "unavailable",
+				failure: "retryable",
+				summary: "gateway does not support Discord thread-root reconciliation",
+			};
+			this.#releaseUnrecoverableThreadRoot(messageId, unavailable.failure);
+			return unavailable;
 		}
 		let failure: RecoveryFailureClass | undefined;
 		let summary: string | undefined;
