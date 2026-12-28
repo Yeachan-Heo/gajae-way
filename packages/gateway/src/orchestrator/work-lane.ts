@@ -4685,6 +4685,30 @@ export class WorkLaneManager {
 			this.#updateAttempt(current.opRef, current.version, { turnEndObservedAt: undefined });
 	}
 	/**
+	 * A host death verdict only proves execution ended after it persists across
+	 * the router re-indexing grace window. Absence of inspect evidence is not a
+	 * dead verdict, and it resets any prior run so grace must start over.
+	 */
+	async #hostDeadAfterGrace(
+		observer: Observer,
+		runtime: { sessionId: string; cwd: string },
+		unchanged: () => boolean,
+	): Promise<boolean | undefined> {
+		let live: SessionLiveness | undefined;
+		try {
+			live = await this.#port.liveness?.({ sessionId: runtime.sessionId, repo: runtime.cwd });
+		} catch (error) {
+			if (error instanceof BrokerAuthorityError) throw error;
+		}
+		if (!unchanged()) return undefined;
+		if (live?.live !== false || live.disowned) {
+			observer.goneSince = undefined;
+			return false;
+		}
+		observer.goneSince ??= this.#now();
+		return this.#now() - observer.goneSince >= (this.#options.hostLostGraceMs ?? HOST_LOST_GRACE_MS);
+	}
+	/**
 	 * A failed lifecycle end observed live is not execution-end proof while the
 	 * session still reports running. Require fresh idle or dead-host evidence
 	 * before an unresolved terminal receipt may settle.
@@ -4697,39 +4721,45 @@ export class WorkLaneManager {
 		const activityVersion = observer.activityVersion;
 		const tail = observer.attaching ? undefined : observer.tail;
 		const connectionEpoch = tail?.connectionEpoch;
-		if (!tail || connectionEpoch === undefined || observer.attaching) return "pending";
-		const unchanged = () =>
-			this.#writeCurrent(observer) &&
-			observer.activityVersion === activityVersion &&
+		const unchanged = () => this.#writeCurrent(observer) && observer.activityVersion === activityVersion;
+		const tailUnchanged = () =>
+			unchanged() &&
+			tail !== undefined &&
+			connectionEpoch !== undefined &&
 			observer.tail === tail &&
 			observer.attaching === undefined &&
 			tail.connectionEpoch === connectionEpoch;
 		const hostDead = async (): Promise<"valid" | "invalidated" | "pending"> => {
-			let live: SessionLiveness | undefined;
-			try {
-				live = await this.#port.liveness?.({ sessionId: runtime.sessionId, repo: runtime.cwd });
-			} catch (error) {
-				if (error instanceof BrokerAuthorityError) throw error;
-			}
-			if (!unchanged()) return "pending";
-			if (live?.live === false && !live.disowned) return "valid";
-			this.#invalidateExecutionEndProof(observer);
-			return "invalidated";
+			const dead = await this.#hostDeadAfterGrace(observer, runtime, unchanged);
+			if (dead === undefined) return "pending";
+			return dead ? "valid" : "pending";
 		};
 		let running: boolean | undefined;
 		if (this.#port.turnRunning) {
 			try {
-				running = await this.#port.turnRunning({ sessionId: runtime.sessionId, repo: runtime.cwd, relay: tail });
+				running = await this.#port.turnRunning({
+					sessionId: runtime.sessionId,
+					repo: runtime.cwd,
+					...(tail && connectionEpoch !== undefined ? { relay: tail } : {}),
+				});
 			} catch (error) {
 				if (error instanceof BrokerAuthorityError) throw error;
 			}
 		}
 		if (!unchanged()) return "pending";
 		if (running === true) {
+			observer.goneSince = undefined;
 			this.#invalidateExecutionEndProof(observer);
 			return "invalidated";
 		}
-		if (running === false) {
+		if (
+			running === false &&
+			tail &&
+			connectionEpoch !== undefined &&
+			observer.tail === tail &&
+			observer.attaching === undefined &&
+			tail.connectionEpoch === connectionEpoch
+		) {
 			let status: PromptStatusBody;
 			try {
 				status = await this.#query(runtime, tail);
@@ -4737,17 +4767,26 @@ export class WorkLaneManager {
 				if (error instanceof BrokerAuthorityError) throw error;
 				return await hostDead();
 			}
-			if (!unchanged()) return "pending";
+			if (!tailUnchanged()) {
+				observer.goneSince = undefined;
+				return "pending";
+			}
 			const terminal = terminalEvidence(status, this.#at());
 			if (!terminal) {
-				if (status.status === "unknown") return "pending";
+				if (status.status === "unknown") {
+					observer.goneSince = undefined;
+					return "pending";
+				}
+				observer.goneSince = undefined;
 				this.#invalidateExecutionEndProof(observer);
 				return "invalidated";
 			}
 			if (!unresolvedTerminalReceipt(terminal)) {
+				observer.goneSince = undefined;
 				this.#invalidateExecutionEndProof(observer);
 				return "invalidated";
 			}
+			observer.goneSince = undefined;
 			return "valid";
 		}
 		return await hostDead();
@@ -4764,22 +4803,34 @@ export class WorkLaneManager {
 		this.#attach(observer);
 		const activityVersion = observer.activityVersion;
 		const tail = observer.attaching ? undefined : observer.tail;
-		if (!tail || tail.connectionEpoch === undefined || observer.attaching) return "pending";
+		const connectionEpoch = tail?.connectionEpoch;
+		const unchanged = () => this.#writeCurrent(observer) && observer.activityVersion === activityVersion;
+		const hostDead = async (): Promise<"valid" | "invalidated" | "pending"> => {
+			const dead = await this.#hostDeadAfterGrace(observer, runtime, unchanged);
+			if (dead === undefined) return "pending";
+			return dead ? "valid" : "pending";
+		};
+		if (!tail || connectionEpoch === undefined || observer.attaching) return await hostDead();
 		let status: PromptStatusBody;
 		try {
 			status = await this.#query(runtime, tail);
 		} catch {
-			return "pending";
+			return await hostDead();
 		}
-		if (!this.#writeCurrent(observer) || observer.activityVersion !== activityVersion) return "pending";
+		if (!unchanged()) return "pending";
 		const terminal = terminalEvidence(status, this.#at());
 		if (!terminal) {
-			if (status.status === "unknown") return "pending";
+			if (status.status === "unknown") {
+				observer.goneSince = undefined;
+				return "pending";
+			}
+			observer.goneSince = undefined;
 			this.#invalidateExecutionEndProof(observer);
 			return "invalidated";
 		}
 		if (!unresolvedTerminalReceipt(terminal)) {
 			// Fresh receipt-bearing status must go through normal reconciliation.
+			observer.goneSince = undefined;
 			this.#invalidateExecutionEndProof(observer);
 			return "invalidated";
 		}
@@ -4788,23 +4839,18 @@ export class WorkLaneManager {
 			idle = await this.#observeIdleTurnEnd(observer, runtime, status);
 		} catch (error) {
 			if (error instanceof BrokerAuthorityError) throw error;
-			return "pending";
+			return await hostDead();
 		}
-		if (idle === true) return "valid";
+		if (idle === true) {
+			observer.goneSince = undefined;
+			return "valid";
+		}
 		if (idle === false) {
+			observer.goneSince = undefined;
 			this.#invalidateExecutionEndProof(observer);
 			return "invalidated";
 		}
-		let live: SessionLiveness | undefined;
-		try {
-			live = await this.#port.liveness?.({ sessionId: runtime.sessionId, repo: runtime.cwd });
-		} catch (error) {
-			if (error instanceof BrokerAuthorityError) throw error;
-		}
-		if (!this.#writeCurrent(observer) || observer.activityVersion !== activityVersion) return "pending";
-		if (live?.live === false && !live.disowned) return "valid";
-		this.#invalidateExecutionEndProof(observer);
-		return "invalidated";
+		return await hostDead();
 	}
 	#holdOpenExecution(observer: Observer, reason = "execution end unproven; no replay or same-checkout takeover"): void {
 		if (!this.#writeCurrent(observer)) return;
@@ -4823,6 +4869,7 @@ export class WorkLaneManager {
 		let runtime = this.#db.work.workAttemptGet(observer.runtime.opRef)!;
 		if (runtime.settledAt) return;
 		const activityVersion = observer.activityVersion;
+		let revalidationPending = false;
 		if (observer.turnEndUnverified) {
 			// A terminal with its receipt or a local verdict does not consume the
 			// persisted proof; only an unresolved receipt still needs live evidence.
@@ -4833,11 +4880,12 @@ export class WorkLaneManager {
 				if (!this.#writeCurrent(observer)) return;
 				runtime = this.#db.work.workAttemptGet(observer.runtime.opRef) ?? runtime;
 				if (runtime.settledAt) return;
-				if (revalidated !== "valid") return;
-				observer.turnEndUnverified = false;
+				if (revalidated === "invalidated") return;
+				if (revalidated === "pending") revalidationPending = true;
+				else observer.turnEndUnverified = false;
 			}
 		}
-		if (observer.turnEndLifecycleUnverified) {
+		if (!revalidationPending && observer.turnEndLifecycleUnverified) {
 			if (runtime.terminal !== null && !unresolvedTerminalReceipt(runtime.terminal)) {
 				observer.turnEndLifecycleUnverified = false;
 			} else {
@@ -4845,8 +4893,9 @@ export class WorkLaneManager {
 				if (!this.#writeCurrent(observer)) return;
 				runtime = this.#db.work.workAttemptGet(observer.runtime.opRef) ?? runtime;
 				if (runtime.settledAt) return;
-				if (revalidated !== "valid") return;
-				observer.turnEndLifecycleUnverified = false;
+				if (revalidated === "invalidated") return;
+				if (revalidated === "pending") revalidationPending = true;
+				else observer.turnEndLifecycleUnverified = false;
 			}
 		}
 		if (runtime.terminal) {
@@ -4876,6 +4925,10 @@ export class WorkLaneManager {
 			if (runtime.settledAt) return;
 		}
 		this.#escalateHeldWait(observer, runtime);
+		if (revalidationPending) {
+			this.#holdOpenExecution(observer);
+			return;
+		}
 		const unresolvedReceipt = unresolvedTerminalReceipt(runtime.terminal) && runtime.turnEndObservedAt === undefined;
 		if (!runtime.terminal || unresolvedReceipt) this.#attach(observer);
 		// A saved SDK terminal is still incomplete without execution-end proof.

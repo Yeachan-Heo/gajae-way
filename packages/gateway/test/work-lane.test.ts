@@ -9491,6 +9491,273 @@ test("#1037 host death after a failed lifecycle end settles the attempt once", a
 	expect(f.notices[0]!.text).toContain("code=prompt_failed");
 });
 
+test("#1037 host death after a failed lifecycle end settles without a relay tail", async () => {
+	let now = Date.now();
+	const f = await fixture({ now: () => now, hostLostGraceMs: 0 });
+	const result = await started(f, "a", origin);
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	const startedAt = Date.parse(runtime.startedAt);
+	f.port.status = async (input) => ({
+		operationRef: input.opRef,
+		summaryCompleted: true,
+		status: {
+			status: "failed",
+			clientRef: input.opRef,
+			commandId: `command-${input.opRef}`,
+			turnId: `turn-${input.opRef}`,
+			startedAt,
+			terminalAt: startedAt + 1,
+			receiptState: "missing",
+			error: { code: "cancelled" },
+			outcome: {
+				kind: "failed",
+				code: "prompt_failed",
+				phase: "post_start",
+				category: "agent_runtime",
+				provenance: "agent_failed",
+			},
+		},
+	});
+	f.port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable" });
+	await until(() => f.port.tailsOf(result.sessionId).some((candidate) => candidate.opRef === result.opRef));
+	const tail = f.port.tailsOf(result.sessionId).find((candidate) => candidate.opRef === result.opRef)!;
+	tail.disconnect();
+	f.port.liveness = async () => ({ live: false, disowned: false });
+	f.port.fail(result.opRef, "Agent run failed after execution started.", {
+		code: "cancelled",
+		outcome: {
+			kind: "failed",
+			code: "prompt_failed",
+			phase: "post_start",
+			category: "agent_runtime",
+			provenance: "agent_failed",
+		},
+	});
+	for (let i = 0; i < 50 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+		now += 10_000;
+		await Bun.sleep(10);
+	}
+	const settled = f.db.work.workAttemptGet(result.opRef);
+	expect(settled?.settledAt).not.toBeNull();
+	expect(settled?.turnEndObservedAt).toBeDefined();
+	expect(f.job().attempts[0]?.endState).toBe("failed");
+	expect(f.notices).toHaveLength(1);
+	expect(f.notices[0]!.text).toContain("[lane a] failed: sdk_failed:");
+	expect(f.notices[0]!.text).toContain("code=prompt_failed");
+});
+
+test("#1037 host death after a failed lifecycle end settles when the tail closes during revalidation", async () => {
+	let now = Date.now();
+	const f = await fixture({ now: () => now, hostLostGraceMs: 0 });
+	const result = await started(f, "a", origin);
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	const startedAt = Date.parse(runtime.startedAt);
+	f.port.status = async (input) => ({
+		operationRef: input.opRef,
+		summaryCompleted: true,
+		status: {
+			status: "failed",
+			clientRef: input.opRef,
+			commandId: `command-${input.opRef}`,
+			turnId: `turn-${input.opRef}`,
+			startedAt,
+			terminalAt: startedAt + 1,
+			receiptState: "missing",
+			error: { code: "cancelled" },
+			outcome: {
+				kind: "failed",
+				code: "prompt_failed",
+				phase: "post_start",
+				category: "agent_runtime",
+				provenance: "agent_failed",
+			},
+		},
+	});
+	f.port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable" });
+	Object.assign(f.port, { turnRunning: async () => undefined });
+	const release = deferred<void>();
+	let entered = false;
+	f.port.liveness = async () => {
+		if (!entered) {
+			entered = true;
+			await release.promise;
+		}
+		return { live: false, disowned: false };
+	};
+	await until(() => f.port.tailsOf(result.sessionId).some((candidate) => candidate.opRef === result.opRef));
+	const tail = f.port.tailsOf(result.sessionId).find((candidate) => candidate.opRef === result.opRef)!;
+	f.port.fail(result.opRef, "Agent run failed after execution started.", {
+		code: "cancelled",
+		outcome: {
+			kind: "failed",
+			code: "prompt_failed",
+			phase: "post_start",
+			category: "agent_runtime",
+			provenance: "agent_failed",
+		},
+	});
+	await until(() => entered);
+	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
+	await tail.close();
+	release.resolve();
+	for (let i = 0; i < 50 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+		now += 10_000;
+		await Bun.sleep(10);
+	}
+	const settled = f.db.work.workAttemptGet(result.opRef);
+	expect(settled?.settledAt).not.toBeNull();
+	expect(settled?.turnEndObservedAt).toBeDefined();
+	expect(f.job().attempts[0]?.endState).toBe("failed");
+	expect(f.notices).toHaveLength(1);
+	expect(f.notices[0]!.text).toContain("[lane a] failed: sdk_failed:");
+	expect(f.notices[0]!.text).toContain("code=prompt_failed");
+});
+
+for (const variant of ["throwing", "omitted"] as const) {
+	test(`#1037 unavailable turnRunning (${variant}) keeps failed proof and settles once when idle`, async () => {
+		let now = Date.now();
+		const f = await fixture({ now: () => now });
+		const result = await started(f, "a", origin);
+		const runtime = f.db.work.workAttemptGet(result.opRef)!;
+		const startedAt = Date.parse(runtime.startedAt);
+		f.port.status = async (input) => ({
+			operationRef: input.opRef,
+			summaryCompleted: true,
+			status: {
+				status: "failed",
+				clientRef: input.opRef,
+				commandId: `command-${input.opRef}`,
+				turnId: `turn-${input.opRef}`,
+				startedAt,
+				terminalAt: startedAt + 1,
+				receiptState: "missing",
+				error: { code: "cancelled" },
+				outcome: {
+					kind: "failed",
+					code: "prompt_failed",
+					phase: "post_start",
+					category: "agent_runtime",
+					provenance: "agent_failed",
+				},
+			},
+		});
+		f.port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable" });
+		if (variant === "throwing") {
+			f.port.turnRunning = async () => {
+				throw new Error("context probe unavailable");
+			};
+			f.port.liveness = async () => ({ live: true, disowned: false });
+		} else {
+			Object.assign(f.port, { turnRunning: undefined });
+			f.port.liveness = async () => ({ live: undefined, disowned: false });
+		}
+		f.port.fail(result.opRef, "Agent run failed after execution started.", {
+			code: "cancelled",
+			outcome: {
+				kind: "failed",
+				code: "prompt_failed",
+				phase: "post_start",
+				category: "agent_runtime",
+				provenance: "agent_failed",
+			},
+		});
+		for (let i = 0; i < 30; i++) {
+			now += 10_000;
+			await Bun.sleep(10);
+		}
+		expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
+		expect(f.db.work.workAttemptGet(result.opRef)?.turnEndObservedAt).toBeDefined();
+		expect(f.job().state).toBe("awaiting_operator");
+		expect(f.notices).toEqual([]);
+		expect(f.job().attempts[0]?.endedAt).toBeUndefined();
+		f.port.turnRunning = async () => false;
+		for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+			now += 10_000;
+			await Bun.sleep(10);
+		}
+		const settled = f.db.work.workAttemptGet(result.opRef);
+		expect(settled?.settledAt).not.toBeNull();
+		expect(f.job().attempts[0]?.endState).toBe("failed");
+		expect(f.notices).toHaveLength(1);
+		expect(f.notices[0]!.text).toContain("[lane a] failed: sdk_failed:");
+		expect(f.notices[0]!.text).toContain("code=prompt_failed");
+	});
+}
+
+test("#1037 host death after a failed lifecycle end requires the dead verdict to persist for hostLostGraceMs", async () => {
+	let now = Date.now();
+	const f = await fixture({ now: () => now });
+	const result = await started(f, "a", origin);
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	const startedAt = Date.parse(runtime.startedAt);
+	f.port.status = async (input) => ({
+		operationRef: input.opRef,
+		summaryCompleted: true,
+		status: {
+			status: "failed",
+			clientRef: input.opRef,
+			commandId: `command-${input.opRef}`,
+			turnId: `turn-${input.opRef}`,
+			startedAt,
+			terminalAt: startedAt + 1,
+			receiptState: "missing",
+			error: { code: "cancelled" },
+			outcome: {
+				kind: "failed",
+				code: "prompt_failed",
+				phase: "post_start",
+				category: "agent_runtime",
+				provenance: "agent_failed",
+			},
+		},
+	});
+	f.port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable" });
+	Object.assign(f.port, { turnRunning: async () => undefined });
+	let live: boolean | undefined = false;
+	let inspections = 0;
+	f.port.liveness = async () => {
+		inspections++;
+		return { live, disowned: false };
+	};
+	f.port.fail(result.opRef, "Agent run failed after execution started.", {
+		code: "cancelled",
+		outcome: {
+			kind: "failed",
+			code: "prompt_failed",
+			phase: "post_start",
+			category: "agent_runtime",
+			provenance: "agent_failed",
+		},
+	});
+	await until(() => inspections >= 1);
+	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
+	expect(f.db.work.workAttemptGet(result.opRef)?.turnEndObservedAt).toBeDefined();
+	expect(f.job().state).toBe("awaiting_operator");
+	now += 29_999;
+	let prior = inspections;
+	await until(() => inspections > prior);
+	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
+	// A live observation breaks the continuous-death proof and restarts grace.
+	live = true;
+	prior = inspections;
+	await until(() => inspections > prior);
+	live = false;
+	prior = inspections;
+	await until(() => inspections > prior);
+	now += 29_999;
+	prior = inspections;
+	await until(() => inspections > prior);
+	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
+	now += 1;
+	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) await Bun.sleep(10);
+	const settled = f.db.work.workAttemptGet(result.opRef);
+	expect(settled?.settledAt).not.toBeNull();
+	expect(f.job().attempts[0]?.endState).toBe("failed");
+	expect(f.notices).toHaveLength(1);
+	expect(f.notices[0]!.text).toContain("[lane a] failed: sdk_failed:");
+	expect(f.notices[0]!.text).toContain("code=prompt_failed");
+});
+
 for (const receiptState of ["missing", "unknown", "absent", undefined] as const) {
 	for (const reason of ["end_turn", undefined] as const) {
 		test(`#696 failed ${receiptState} receipt reconciles a proven late ${reason} body across recovery`, async () => {
@@ -9895,6 +10162,12 @@ for (const endEvidence of ["idle", "dead", "receipt", "cancelled"] as const) {
 		if (!receipt) {
 			await f.restart();
 			now += 1000;
+			if (endEvidence === "dead") {
+				const before = inspections;
+				await until(() => inspections > before);
+				expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
+				now += 1000;
+			}
 			await until(() => f.db.work.workAttemptGet(result.opRef)?.output.reads === 2);
 			now += 5000;
 		}
