@@ -156,6 +156,12 @@ export class ScriptedSessionPort implements SessionPort {
 	readonly serviceTiers: Array<{ sessionId: string; repo: string; tier: GjcServiceTier }> = [];
 	readonly closes: Array<{ sessionId: string; repo: string; ifIdle?: boolean }> = [];
 	readonly principalChecks: Array<{ sessionId: string; repo: string; originKey: string; epoch: number }> = [];
+	/** Live progress fingerprint returned to startup stalled-evidence revalidation. */
+	busyProgressSample?: (input: {
+		sessionId: string;
+		repo: string;
+		opRef?: string;
+	}) => string | undefined | Promise<string | undefined>;
 	/** Injects a principal readiness failure for the next check. */
 	principalCheckFailure?: (input: {
 		sessionId: string;
@@ -585,6 +591,10 @@ export class ScriptedSessionPort implements SessionPort {
 
 	async failedTransportCause(input: { sessionId: string; repo: string; startedAtMs: number; terminalAtMs: number }) {
 		return this.failedTransportCauseMap.get(input.sessionId);
+	}
+
+	async busyProgress(input: { sessionId: string; repo: string; opRef?: string }): Promise<string | undefined> {
+		return await this.busyProgressSample?.(input);
 	}
 
 	async status(input: { sessionId: string; repo: string; opRef: string; relay?: unknown }): Promise<StatusReport> {

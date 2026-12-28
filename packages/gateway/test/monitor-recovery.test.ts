@@ -5612,16 +5612,20 @@ async function stalledSessionHarness(options: { schedule?: string } = {}) {
 	const sessionKey = originKey(origin);
 	const slotMs = (Math.floor(Date.now() / periodMs) + 1) * periodMs;
 	let clock = slotMs + 60_000;
-	const propagator = new MonitorPropagator({
-		database: db,
-		registry,
-		sessionPort,
-		memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
-		delivery: new DeliveryService(db),
-		emit: () => {},
-		now: () => clock,
-	});
-	propagators.push(propagator);
+	const createPropagator = (): MonitorPropagator => {
+		const created = new MonitorPropagator({
+			database: db,
+			registry,
+			sessionPort,
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(db),
+			emit: () => {},
+			now: () => clock,
+		});
+		propagators.push(created);
+		return created;
+	};
+	const propagator = createPropagator();
 	const baseRequest = sessionPort.request.bind(sessionPort);
 	type RequestInput = Parameters<typeof baseRequest>[0];
 	const refuseBusy = (input: RequestInput): void => {
@@ -5690,6 +5694,7 @@ async function stalledSessionHarness(options: { schedule?: string } = {}) {
 		slotMs,
 		sessionPort,
 		propagator,
+		createPropagator,
 		prompts,
 		baseRequest,
 		refuseBusy,
@@ -6161,6 +6166,192 @@ describe("stalled busy session replacement", () => {
 		expect(f.countReport(oldEventId)).toBe(0);
 		expect(f.countReport(stalledEvent)).toBe(1);
 		expect(f.prompts.filter((turn) => turn.text.includes(stalledEvent))).toHaveLength(1);
+	});
+
+	for (const mode of ["unknown", "unreadable"] as const) {
+		test(`a session_busy_stalled roll holds an old pointer when status is ${mode}`, async () => {
+			const f = await stalledSessionHarness();
+			const { db, monitor, sessionPort, propagator } = f;
+			sessionPort.request = async (input) => {
+				if (input.sessionId === "stalled-session-e0") {
+					f.refuseBusy(input);
+					throw new SessionBusyStalledError(input.sessionId, input.opRef, 300_000, evidence);
+				}
+				return await f.baseRequest(input);
+			};
+			const stalledEvent = f.slotEventAt();
+			await propagator.reconcile();
+			f.align(stalledEvent, f.now());
+			f.advance(60 * 60_000);
+			await propagator.reconcile();
+			expect(propagator.sessionSafetyState(f.sessionKey).pendingRoll).toBe("session_busy_stalled");
+			const attempts = db.monitors.eventGet(stalledEvent)?.dispatch_attempts ?? 0;
+			f.align(stalledEvent, f.now());
+			f.advance((MONITOR_EVENT_RETRY_BACKOFF_MS[attempts] ?? 0) + 60_000);
+			await propagator.reconcile();
+			expect(db.bindings.getSessionRecord(f.sessionKey)?.epoch).toBe(1);
+			expect(propagator.sessionSafetyState(f.sessionKey).lastRoll).toBe("session_busy_stalled");
+
+			const oldEventId = crypto.randomUUID();
+			createEvent(db, {
+				eventId: oldEventId,
+				monitorId: monitor.monitorId,
+				eventType: "stalled.tick",
+				payloadJson: "{}",
+				firedAt: new Date(f.now()).toISOString(),
+			});
+			const oldOpRef = `old-${mode}-op`;
+			const oldPointer = JSON.stringify({ sessionId: "stalled-session-e0", opRef: oldOpRef, eventIds: [oldEventId] });
+			db.core.metaSet(`monitor_authoring_turn:${oldEventId}`, oldPointer);
+			if (mode === "unreadable") {
+				sessionPort.status = async () => {
+					throw new Error("status read failed");
+				};
+			}
+			const promptsBefore = f.prompts.length;
+			const sendsBefore = sessionPort.sendAttempts.length;
+			await propagator.reconcile();
+			expect(f.prompts.slice(promptsBefore)).toEqual([]);
+			expect(sessionPort.sendAttempts.slice(sendsBefore)).toEqual([]);
+			expect(db.core.metaGet(`monitor_authoring_turn:${oldEventId}`)).toBe(oldPointer);
+			expect(f.countReport(oldEventId)).toBe(0);
+			expect(db.monitors.failure(oldEventId)?.code).toBe("authoring_result_unreadable");
+		});
+	}
+
+	test("a session_busy_stalled roll retires an old pointer with correlated durable no-send evidence", async () => {
+		const f = await stalledSessionHarness();
+		const { db, monitor, sessionPort, propagator } = f;
+		sessionPort.request = async (input) => {
+			if (input.sessionId === "stalled-session-e0") {
+				f.refuseBusy(input);
+				throw new SessionBusyStalledError(input.sessionId, input.opRef, 300_000, evidence);
+			}
+			return await f.baseRequest(input);
+		};
+		const stalledEvent = f.slotEventAt();
+		await propagator.reconcile();
+		f.align(stalledEvent, f.now());
+		f.advance(60 * 60_000);
+		await propagator.reconcile();
+		const attempts = db.monitors.eventGet(stalledEvent)?.dispatch_attempts ?? 0;
+		f.align(stalledEvent, f.now());
+		f.advance((MONITOR_EVENT_RETRY_BACKOFF_MS[attempts] ?? 0) + 60_000);
+		await propagator.reconcile();
+		expect(db.bindings.getSessionRecord(f.sessionKey)?.epoch).toBe(1);
+
+		const oldEventId = crypto.randomUUID();
+		createEvent(db, {
+			eventId: oldEventId,
+			monitorId: monitor.monitorId,
+			eventType: "stalled.tick",
+			payloadJson: "{}",
+			firedAt: new Date(f.now()).toISOString(),
+		});
+		const oldOpRef = "old-no-send-op";
+		db.core.metaSet(
+			`monitor_authoring_turn:${oldEventId}`,
+			JSON.stringify({ sessionId: "stalled-session-e0", opRef: oldOpRef, eventIds: [oldEventId] }),
+		);
+		db.transaction((tx) =>
+			db.monitors.failureRecord(tx, oldEventId, "session_busy_stalled", "stalled", {
+				sessionId: "stalled-session-e0",
+				opRef: oldOpRef,
+			}),
+		);
+		const promptsBefore = f.prompts.length;
+		await propagator.reconcile();
+		expect(f.prompts.slice(promptsBefore)).toHaveLength(1);
+		expect(f.prompts.at(-1)?.sessionId).toBe("stalled-session-e1");
+		expect(f.countReport(oldEventId)).toBe(1);
+	});
+
+	test("repeated restarts carry stalled elapsed evidence after revalidating the live fingerprint", async () => {
+		const f = await stalledSessionHarness();
+		const { db, sessionPort } = f;
+		sessionPort.busyProgressSample = async () => evidence;
+		sessionPort.request = async (input) => {
+			if (input.sessionId === "stalled-session-e0") {
+				f.refuseBusy(input);
+				throw new SessionBusyStalledError(input.sessionId, input.opRef, 300_000, evidence);
+			}
+			return await f.baseRequest(input);
+		};
+		const eventId = f.slotEventAt();
+		await f.propagator.reconcile();
+		const first = f.propagator.sessionSafetyState(f.sessionKey).stalledBusyEvidence;
+		expect(first).toMatchObject({ epoch: 0, sessionId: "stalled-session-e0", progress: evidence, refusals: 1 });
+		expect(first?.since).toBe(f.now());
+		f.advance(30 * 60_000);
+		f.align(eventId, f.now());
+		const second = f.createPropagator();
+		await second.reconcile();
+		let state = second.sessionSafetyState(f.sessionKey);
+		expect(state.stalledBusyEvidence).toMatchObject({
+			epoch: 0,
+			progress: evidence,
+			since: first?.since,
+			refusals: 2,
+		});
+		expect(state.pendingRoll).toBeUndefined();
+		expect(db.bindings.getSessionRecord(f.sessionKey)?.epoch).toBe(0);
+		f.advance(31 * 60_000);
+		f.align(eventId, f.now());
+		const third = f.createPropagator();
+		await third.reconcile();
+		state = third.sessionSafetyState(f.sessionKey);
+		expect(state.pendingRoll).toBe("session_busy_stalled");
+		expect(state.stalledBusyEvidence).toMatchObject({ since: first?.since, refusals: 3 });
+	});
+
+	test("a restart resets stalled evidence when the revalidated progress fingerprint changed", async () => {
+		const f = await stalledSessionHarness();
+		const { sessionPort } = f;
+		let progress = evidence;
+		let liveProgress: string | undefined = evidence;
+		sessionPort.busyProgressSample = async () => liveProgress;
+		sessionPort.request = async (input) => {
+			if (input.sessionId === "stalled-session-e0") {
+				f.refuseBusy(input);
+				throw new SessionBusyStalledError(input.sessionId, input.opRef, 300_000, progress);
+			}
+			return await f.baseRequest(input);
+		};
+		const eventId = f.slotEventAt();
+		await f.propagator.reconcile();
+		expect(f.propagator.sessionSafetyState(f.sessionKey).stalledBusyEvidence?.progress).toBe(evidence);
+		progress = "activity=active@2000 transcript=20@2000";
+		liveProgress = progress;
+		f.advance(30 * 60_000);
+		f.align(eventId, f.now());
+		const second = f.createPropagator();
+		await second.reconcile();
+		const state = second.sessionSafetyState(f.sessionKey);
+		expect(state.stalledBusyEvidence).toMatchObject({ progress, since: f.now(), refusals: 1 });
+		expect(state.pendingRoll).toBeUndefined();
+	});
+
+	test("a restart resets stalled evidence when the bound session epoch changed", async () => {
+		const f = await stalledSessionHarness();
+		const { db, sessionPort } = f;
+		sessionPort.busyProgressSample = async () => evidence;
+		sessionPort.request = async (input) => {
+			if (input.sessionId === "stalled-session-e0") {
+				f.refuseBusy(input);
+				throw new SessionBusyStalledError(input.sessionId, input.opRef, 300_000, evidence);
+			}
+			return await f.baseRequest(input);
+		};
+		const eventId = f.slotEventAt();
+		await f.propagator.reconcile();
+		expect(f.propagator.sessionSafetyState(f.sessionKey).stalledBusyEvidence).toBeDefined();
+		db.transaction((tx) => db.bindings.rotateEpoch(tx, f.sessionKey, JSON.stringify(f.origin)));
+		f.advance(30 * 60_000);
+		f.align(eventId, f.now());
+		const second = f.createPropagator();
+		await second.reconcile();
+		expect(second.sessionSafetyState(f.sessionKey).stalledBusyEvidence).toBeUndefined();
+		expect(f.countReport(eventId)).toBe(1);
 	});
 });
 

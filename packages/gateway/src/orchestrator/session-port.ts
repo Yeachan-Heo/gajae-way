@@ -360,6 +360,8 @@ export interface SessionPort {
 	/** True when the pending create has outlived the session-create readiness budget. */
 	pendingSessionCreateExceededReadiness?(input: { readonly originKey: string; readonly epoch: number }): boolean;
 	inspect(input: { sessionId: string; repo: string }): Promise<BrokerSession | undefined>;
+	/** Current fingerprint of a host's activity/transcript progress, undefined when unreadable. */
+	busyProgress?(input: { sessionId: string; repo: string; opRef?: string }): Promise<string | undefined>;
 	/** Per-sweep discovery hint only. Missing/unknown entries require exact reads. */
 	observerSnapshot?(): Promise<ObserverSnapshot | undefined>;
 	/** Free tail slots available without evicting or waiting; undefined means unknown/unbounded. */
@@ -2498,10 +2500,14 @@ export class BrokerSessionPort implements SessionPort {
 	 * the sample is undefined, so a stall is never concluded from partial
 	 * evidence (a quiet long call may move only the part that could not be read).
 	 */
-	async #busyProgress(input: { sessionId: string; repo: string; opRef: string }): Promise<string | undefined> {
+	async busyProgress(input: { sessionId: string; repo: string; opRef?: string }): Promise<string | undefined> {
+		return await this.#busyProgress(input);
+	}
+
+	async #busyProgress(input: { sessionId: string; repo: string; opRef?: string }): Promise<string | undefined> {
 		const unavailable = (source: string, detail: string): undefined => {
 			console.warn(
-				`session_busy_probe_unavailable session=${input.sessionId} opRef=${input.opRef} source=${source} detail=${sanitizeDiagnostic(detail)}`,
+				`session_busy_probe_unavailable session=${input.sessionId} opRef=${input.opRef ?? "startup"} source=${source} detail=${sanitizeDiagnostic(detail)}`,
 			);
 			return undefined;
 		};

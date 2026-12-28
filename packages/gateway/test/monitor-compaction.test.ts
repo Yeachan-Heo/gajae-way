@@ -2631,14 +2631,24 @@ for (const reason of [
 			expect(database.core.metaKeysInRange("monitor_retired_session:", "monitor_retired_session;")).toEqual([]);
 			expect(database.core.metaGet(`monitor_context_budget_arm:${sessionKey}`)).toBeUndefined();
 			expect(database.core.metaGet(pointerKey)).toBe(pointer);
-			// Untagged failure-roll pointers keep origin/dev's fresh-authoring path.
 			const sends = sessionPort.sends.length;
 			expect(pipeline.retry(eventA).done).toBe(true);
 			await pipeline.reconcile();
 			for (let i = 0; i < 100 && database.monitors.authoredOutput(eventA) === undefined; i++) await Bun.sleep(1);
-			expect(database.monitors.authoredOutput(eventA)).toBe(`note for ${eventA}`);
-			expect(sessionPort.sends.slice(sends).filter((input) => input.text.includes(eventA))).toHaveLength(1);
-			expect(sessionPort.sends.filter((input) => input.opRef === saved.opRef)).toHaveLength(1);
+			if (reason === "session_busy_stalled") {
+				// A stalled roll holds an unresolved old pointer without correlated no-send proof.
+				expect(database.core.metaGet(pointerKey)).toBe(pointer);
+				expect(database.monitors.authoredOutput(eventA)).toBeUndefined();
+				expect(database.monitors.eventGet(eventA)?.stage).toBe("failed");
+				expect(database.monitors.failure(eventA)?.code).toBe("authoring_result_unreadable");
+				expect(database.monitors.failure(eventA)?.detail).toContain('"code":"output_pending"');
+				expect(sessionPort.sends.slice(sends).filter((input) => input.text.includes(eventA))).toHaveLength(0);
+			} else {
+				// Untagged failure-roll pointers keep origin/dev's fresh-authoring path.
+				expect(database.monitors.authoredOutput(eventA)).toBe(`note for ${eventA}`);
+				expect(sessionPort.sends.slice(sends).filter((input) => input.text.includes(eventA))).toHaveLength(1);
+				expect(sessionPort.sends.filter((input) => input.opRef === saved.opRef)).toHaveLength(1);
+			}
 			expect(turns.at(-1)?.sessionId).toBe("event-session-e1");
 			database.close();
 		} finally {
