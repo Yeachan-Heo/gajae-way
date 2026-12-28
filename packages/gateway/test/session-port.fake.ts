@@ -1237,6 +1237,7 @@ export class ScriptedTailHandle implements TailHandle {
 	#flush: Promise<void> = Promise.resolve();
 	#opRef: string | undefined;
 	#correlation: TurnCorrelation = {};
+	#authoritativeCorrelation = false;
 	readonly #previousCommandIds = new Set<string>();
 	readonly #previousTurnIds = new Set<string>();
 	#running = false;
@@ -1283,10 +1284,12 @@ export class ScriptedTailHandle implements TailHandle {
 		}
 		this.#opRef = opRef;
 		this.#correlation = { ...correlation };
+		this.#authoritativeCorrelation = correlation.commandId !== undefined || correlation.turnId !== undefined;
 	}
 
 	correlate(opRef: string, correlation: TurnCorrelation): void {
 		if (this.#opRef !== opRef) return;
+		if (correlation.commandId !== undefined || correlation.turnId !== undefined) this.#authoritativeCorrelation = true;
 		this.#correlation = { ...this.#correlation, ...correlation };
 	}
 
@@ -1325,6 +1328,7 @@ export class ScriptedTailHandle implements TailHandle {
 				)
 			)
 				return;
+			if (!this.#authoritativeCorrelation) frame = { ...frame, correlationProvisional: true };
 		} else if (!frame.idle) return;
 		if (!frame.idle) this.#input.onTurnActivity?.();
 		this.#flush = this.#flush.then(async () => {

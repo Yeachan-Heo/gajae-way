@@ -118,6 +118,7 @@ import {
 	RelayClosedError,
 	RelayPayloadTooLargeError,
 	type TailHandle,
+	type TurnCorrelation,
 } from "./tail-runner";
 import { readTranscriptTail } from "./transcript-tail";
 
@@ -565,6 +566,8 @@ interface Observer {
 	heldEscalated?: boolean;
 	/** A persisted proof loaded for a new observer still needs live execution revalidation before it can settle. */
 	turnEndUnverified?: boolean;
+	/** Recovered observer whose persisted end proof may only clear with authoritative turn correlation. */
+	recoveredEndProof?: boolean;
 	/** A live failed-lifecycle end still needs fresh running/idle evidence before settling an unresolved receipt. */
 	turnEndLifecycleUnverified?: boolean;
 	/** Output retries while proof is pending preserved the durable budget; clear its hold schedule once proof resolves. */
@@ -3983,7 +3986,7 @@ export class WorkLaneManager {
 			...(heldAbort?.outcome === "stale" ? { heldAbortStale: true } : {}),
 			...(heldAbort ? { heldAbortSeq: heldAbort.abortSeq } : {}),
 			...(heldTurnId ? { heldTurnId } : {}),
-			...(unverifiedPersistedProof ? { turnEndUnverified: true } : {}),
+			...(unverifiedPersistedProof ? { turnEndUnverified: true, recoveredEndProof: true } : {}),
 		};
 		this.#observers.set(runtime.opRef, observer);
 		return observer;
@@ -4539,8 +4542,12 @@ export class WorkLaneManager {
 						} else {
 							// A matching agent_end independently proves execution ended; clear
 							// live failed-lifecycle and recovered persisted-proof revalidation.
-							observer.turnEndLifecycleUnverified = false;
-							observer.turnEndUnverified = false;
+							// A recovered observer cannot clear either hold from a frame
+							// delivered under provisional adoption of a foreign broadcast.
+							if (!observer.recoveredEndProof || !frame.correlationProvisional) {
+								observer.turnEndLifecycleUnverified = false;
+								observer.turnEndUnverified = false;
+							}
 						}
 						const current = this.#db.work.workAttemptGet(runtime.opRef);
 						if (current && current.settledAt === null && current.turnEndObservedAt === undefined)
@@ -4563,9 +4570,21 @@ export class WorkLaneManager {
 			await tail.ready;
 			if (observer.heldWatchEpoch === undefined && tail.connectionEpoch !== undefined)
 				observer.heldWatchEpoch = tail.connectionEpoch;
-			if (this.#writeCurrent(observer) && this.#db.work.workAttemptGet(runtime.opRef)?.settledAt === null) {
-				tail.beginTurn(runtime.opRef);
-				tail.setTurnRunning(observer.turnEndObservedAt === undefined);
+			if (this.#writeCurrent(observer)) {
+				const current = this.#db.work.workAttemptGet(runtime.opRef);
+				if (current?.settledAt === null) {
+					// Seed the recovered tail from authoritative persisted status
+					// correlation before accepting end frames. When no identity is
+					// available the observer keeps its proof hold until revalidation.
+					const status = current.terminal?.status;
+					const turnId = status?.turnId ?? current.heldWaitAbort?.expectedTurnId;
+					const correlation: TurnCorrelation = {
+						...(status?.commandId !== undefined ? { commandId: status.commandId } : {}),
+						...(turnId !== undefined ? { turnId } : {}),
+					};
+					tail.beginTurn(runtime.opRef, correlation);
+					tail.setTurnRunning(observer.turnEndObservedAt === undefined);
+				}
 			}
 		})()
 			.catch(async () => {
@@ -4627,9 +4646,10 @@ export class WorkLaneManager {
 		if (!unchanged()) return undefined;
 		const running = await this.#probeTurnRunning(observer, runtime);
 		if (!unchanged()) return undefined;
-		// Disowned liveness alone is rejection metadata; positive running evidence
-		// blocks settlement and restarts the continuous host-gone grace window.
-		if (live?.disowned && running === true) {
+		// Positive running evidence blocks settlement and restarts the continuous
+		// host-gone grace window for every liveness shape, including inspect-confirmed
+		// dead hosts whose session still reports streaming or queued turns.
+		if (running === true) {
 			observer.goneSince = undefined;
 			return "pending";
 		}

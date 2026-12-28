@@ -9786,7 +9786,7 @@ test("#1037 disowned host after a failed lifecycle end settles host_lost once af
 	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
 	expect(f.db.work.workAttemptGet(result.opRef)?.turnEndObservedAt).toBeDefined();
 	now += 59_999;
-	let prior = inspections;
+	const prior = inspections;
 	await until(() => inspections > prior);
 	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
 	now += 1;
@@ -9892,7 +9892,7 @@ test("#1037 disowned liveness must persist across grace and breaks on live evide
 	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
 	liveMode = "live";
 	now += 120_000;
-	let prior = inspections;
+	const prior = inspections;
 	await until(() => inspections > prior);
 	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
 	for (let i = 0; i < 10; i++) {
@@ -10077,6 +10077,82 @@ for (const [label, shape, settles] of revalidationLivenessShapes) {
 		}
 	});
 }
+
+test("#1068 recovered persisted proof with live:false and turnRunning:true stays pending beyond host-gone grace", async () => {
+	let now = Date.now();
+	const f = await fixture({ now: () => now, hostLostGraceMs: 1000 });
+	const result = await started(f, "a", origin);
+	await until(() => f.port.tailsOf(result.sessionId).some((tail) => tail.opRef === result.opRef));
+	const originalTail = f.port.tailsOf(result.sessionId).find((tail) => tail.opRef === result.opRef);
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	const startedAt = Date.parse(runtime.startedAt);
+	const failedStatus = {
+		status: "failed" as const,
+		clientRef: result.opRef,
+		commandId: `command-${result.opRef}`,
+		turnId: `turn-${result.opRef}`,
+		startedAt,
+		terminalAt: startedAt + 1,
+		receiptState: "missing" as const,
+		error: { code: "cancelled" },
+		outcome: {
+			kind: "failed" as const,
+			code: "prompt_failed" as const,
+			phase: "post_start" as const,
+			category: "agent_runtime" as const,
+			provenance: "agent_failed" as const,
+		},
+	};
+	await f.manager.stop();
+	const stopped = f.db.work.workAttemptGet(result.opRef)!;
+	f.db.transaction((tx) =>
+		f.db.work.workAttemptUpdate(tx, result.opRef, stopped.version, {
+			terminal: {
+				kind: "broker",
+				observedAt: new Date(startedAt + 1).toISOString(),
+				reasonCode: "sdk_failed",
+				status: failedStatus,
+			},
+			turnEndObservedAt: new Date(startedAt + 2).toISOString(),
+		}),
+	);
+	f.port.status = async () => {
+		throw sessionUnavailable();
+	};
+	f.port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable" });
+	Object.assign(f.port, { turnRunning: async () => true });
+	f.port.liveness = async () => ({ live: false, disowned: false });
+	await f.restart();
+	await until(() => {
+		const current = f.port.tailsOf(result.sessionId).find((tail) => tail.opRef === result.opRef);
+		return current !== undefined && current !== originalTail;
+	});
+	const recoveredTail = f.port
+		.tailsOf(result.sessionId)
+		.find((tail) => tail.opRef === result.opRef && tail !== originalTail)!;
+	// Tail and status are both unavailable while inspect reports live:false and the
+	// fresh turn-running probe keeps proving the session still active.
+	recoveredTail.disconnect();
+	for (let i = 0; i < 10; i++) {
+		now += 5_000;
+		await Bun.sleep(10);
+	}
+	const held = f.db.work.workAttemptGet(result.opRef);
+	expect(held?.settledAt).toBeNull();
+	expect(held?.turnEndObservedAt).toBeDefined();
+	expect(f.job().state).toBe("awaiting_operator");
+	expect(await f.manager.status({ name: "a" })).toMatchObject({ recoveryHold: "execution_end_unproven" });
+	expect(f.notices).toEqual([]);
+	// Positive process-death evidence only resolves the conflict once running
+	// evidence is gone and the continuous grace window elapses.
+	Object.assign(f.port, { turnRunning: async () => false });
+	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+		now += 5_000;
+		await Bun.sleep(10);
+	}
+	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).not.toBeNull();
+	expect(f.job().attempts[0]?.endState).toBe("failed");
+});
 
 for (const [label, shape] of [
 	["live", { live: true, disowned: false }],
@@ -10473,8 +10549,8 @@ function sharedDecisionSettles(
 		return livenessKind === "dead";
 	}
 	if (livenessKind === "live" || livenessKind === "unknown") return false;
-	if (livenessKind === "dead") return true;
-	return turnRunning !== true;
+	if (livenessKind === "dead" || livenessKind === "disowned") return turnRunning !== true;
+	return false;
 }
 
 for (const path of sharedDecisionPaths) {
@@ -10671,7 +10747,7 @@ for (const path of sharedDecisionPaths) {
 }
 
 test("#1068 a matching agent_end clears failed-lifecycle revalidation and settles with unavailable turnRunning", async () => {
-	let now = Date.now();
+	const now = Date.now();
 	const f = await fixture({ now: () => now });
 	const result = await started(f, "a", origin);
 	await until(() => f.port.tailsOf(result.sessionId).some((tail) => tail.opRef === result.opRef));
@@ -10769,7 +10845,7 @@ test("#1068 a mismatching or previous-turn agent_end does not clear failed-lifec
 });
 
 test("#1068 a matching agent_end after restart clears persisted failed-lifecycle revalidation", async () => {
-	let now = Date.now();
+	const now = Date.now();
 	const f = await fixture({ now: () => now });
 	const result = await started(f, "a", origin);
 	await until(() => f.port.tailsOf(result.sessionId).some((tail) => tail.opRef === result.opRef));
@@ -10815,6 +10891,115 @@ test("#1068 a matching agent_end after restart clears persisted failed-lifecycle
 	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
 	expect(f.job().attempts[0]?.endState).toBe("failed");
 });
+
+for (const persistedCorrelation of [true, false] as const) {
+	test(`#1068 foreign correlated agent_end after restart cannot clear persisted proof before status correlation (persistedCorrelation=${persistedCorrelation})`, async () => {
+		let now = Date.now();
+		const f = await fixture({ now: () => now });
+		const result = await started(f, "a", origin);
+		await until(() => f.port.tailsOf(result.sessionId).some((tail) => tail.opRef === result.opRef));
+		const originalTail = f.port.tailsOf(result.sessionId).find((tail) => tail.opRef === result.opRef);
+		const runtime = f.db.work.workAttemptGet(result.opRef)!;
+		const startedAt = Date.parse(runtime.startedAt);
+		const failedStatus = {
+			status: "failed" as const,
+			clientRef: result.opRef,
+			...(persistedCorrelation ? { commandId: `command-${result.opRef}`, turnId: `turn-${result.opRef}` } : {}),
+			startedAt,
+			terminalAt: startedAt + 1,
+			receiptState: "missing" as const,
+			error: { code: "cancelled" },
+			outcome: {
+				kind: "failed" as const,
+				code: "prompt_failed" as const,
+				phase: "post_start" as const,
+				category: "agent_runtime" as const,
+				provenance: "agent_failed" as const,
+			},
+		};
+		await f.manager.stop();
+		const stopped = f.db.work.workAttemptGet(result.opRef)!;
+		f.db.transaction((tx) =>
+			f.db.work.workAttemptUpdate(tx, result.opRef, stopped.version, {
+				terminal: {
+					kind: "broker",
+					observedAt: new Date(startedAt + 1).toISOString(),
+					reasonCode: "sdk_failed",
+					status: failedStatus,
+				},
+				turnEndObservedAt: new Date(startedAt + 2).toISOString(),
+			}),
+		);
+		let statusReadable = false;
+		let statusCalls = 0;
+		f.port.status = async (input) => {
+			statusCalls++;
+			if (!statusReadable) throw sessionUnavailable();
+			return {
+				operationRef: input.opRef,
+				summaryCompleted: true,
+				status: {
+					...failedStatus,
+					clientRef: input.opRef,
+					commandId: `command-${result.opRef}`,
+					turnId: `turn-${result.opRef}`,
+				},
+			};
+		};
+		f.port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable" });
+		Object.assign(f.port, { turnRunning: async () => undefined });
+		f.port.liveness = async () => ({ live: true, disowned: false });
+		await f.restart();
+		await until(() => {
+			const current = f.port.tailsOf(result.sessionId).find((tail) => tail.opRef === result.opRef);
+			return current !== undefined && current !== originalTail;
+		});
+		const recoveredTail = f.port
+			.tailsOf(result.sessionId)
+			.find((tail) => tail.opRef === result.opRef && tail !== originalTail)!;
+		// Status correlation is still unavailable; a different turn's correlated end
+		// reaches the recovered tail before its own identity is established.
+		const foreignEnd = {
+			kind: "agent_end" as const,
+			rawKind: "agent_end",
+			commandId: "command-foreign-turn",
+			turnId: "turn-foreign-turn",
+			payload: { outcome: { reason: "end_turn" } },
+			steerEcho: false,
+			idle: true,
+		};
+		recoveredTail.emit(foreignEnd);
+		for (let i = 0; i < 10; i++) {
+			now += 1_000;
+			await Bun.sleep(10);
+		}
+		const held = f.db.work.workAttemptGet(result.opRef);
+		expect(statusCalls).toBeGreaterThan(0);
+		expect(held?.settledAt).toBeNull();
+		expect(held?.turnEndObservedAt).toBeDefined();
+		expect(f.job().state).toBe("awaiting_operator");
+		expect(await f.manager.status({ name: "a" })).toMatchObject({ recoveryHold: "execution_end_unproven" });
+		expect(f.notices).toEqual([]);
+		// Once status names this attempt's own correlation, a matching end proves it.
+		statusReadable = true;
+		for (let i = 0; i < 10; i++) {
+			now += 1_000;
+			await Bun.sleep(10);
+		}
+		recoveredTail.emit({
+			kind: "agent_end",
+			rawKind: "agent_end",
+			commandId: `command-${result.opRef}`,
+			turnId: `turn-${result.opRef}`,
+			payload: { outcome: { reason: "end_turn" } },
+			steerEcho: false,
+			idle: true,
+		});
+		await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
+		expect(f.job().attempts[0]?.endState).toBe("failed");
+		expect(f.notices).toHaveLength(1);
+	});
+}
 
 test("#1037 held output budget still enables transcript fallback after an unavailable fetch", async () => {
 	let now = Date.now();
@@ -13654,6 +13839,7 @@ test("#308 a native start between probes resets accumulated host-loss grace", as
 		inspections++;
 		return { live: false, disowned: false };
 	};
+	f.port.setSessionState(result.sessionId, { live: false });
 	await until(() => inspections >= 2 && nativeStart !== undefined);
 	now += 99;
 	let prior = inspections;
@@ -13701,7 +13887,8 @@ for (const stage of ["status", "inspect"] as const) {
 			const relay = scriptedRelay(() => ({ ok: true, result: {} }));
 			const runner = new TailRunner({ stream: relay.spawn, repo: f.directory });
 			f.port.attachTail = (input) => runner.attach(input);
-			Object.assign(f.port, { turnRunning: async () => true });
+			let turnRunning = true;
+			Object.assign(f.port, { turnRunning: async () => turnRunning });
 			let unavailable = false;
 			let block = false;
 			let entered = false;
@@ -13756,6 +13943,7 @@ for (const stage of ["status", "inspect"] as const) {
 				now += 1000;
 				block = false;
 				holdNextStatus = false;
+				turnRunning = false;
 				let prior = inspections;
 				releaseFresh.resolve();
 				await until(() => inspections > prior + 1 || f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
