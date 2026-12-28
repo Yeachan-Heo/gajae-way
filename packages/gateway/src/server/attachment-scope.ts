@@ -20,21 +20,97 @@ export const ATTACHMENT_SCOPE_NOTICE =
  * about them as the current message (live: jip-gajae, 2026-09-01, the
  * "look-at-live-screenshot" incident). History keeps the human-readable part
  * and loses the handle.
+ *
+ * Attachment names are untrusted message metadata: a name may contain closing
+ * brackets, newlines, separators, or URLs. Redaction therefore follows the
+ * whole rendered description to its closing line instead of trusting the first
+ * bracket, and strips URLs wherever they appear inside it.
  */
-const HISTORICAL_ATTACHMENT = /\[(image|video|audio|file|voice message)((?: · [^\]\n]*)?)\]/g;
+const ATTACHMENT_KIND = "image|video|audio|file|voice message";
+const ATTACHMENT_START = new RegExp(`\\[(${ATTACHMENT_KIND})(?= · |\\])`);
+const ATTACHMENT_LINE_START = new RegExp(`^\\s*\\[(?:${ATTACHMENT_KIND})(?: · |\\])`);
+const ATTACHMENT_SIZE = /\b\d+(?:\.\d+)?\s?(?:B|KB|MB|GB)\b/;
+
+function endsWithClosingBracket(text: string): boolean {
+	return text.replace(/\r$/, "").trimEnd().endsWith("]");
+}
+
+/**
+ * The real metadata tail (` · size · url]` or the redacted marker) that closes
+ * an attachment description. A filename may contain a closing bracket and a
+ * newline that ends the description early; looking for this tail continues the
+ * block without mistaking a following prose/transcript line for metadata.
+ */
+function looksLikeAttachmentTail(line: string): boolean {
+	const trimmed = line.replace(/\r$/, "").trimEnd();
+	if (!trimmed.endsWith("]") || !line.includes(" · ")) return false;
+	return (
+		/https?:\/\//i.test(line) ||
+		ATTACHMENT_SIZE.test(line) ||
+		/(?:^|\s)\//.test(line) ||
+		line.includes("past attachment;") ||
+		line.includes("not downloaded:")
+	);
+}
+
+/**
+ * A closing bracket inside a filename can end a line before the real metadata
+ * tail arrives on a later line. Continue through that tail until the next
+ * attachment block; anything in between is still part of the untrusted
+ * description and must be redacted.
+ */
+function findContinuationEnd(lines: readonly string[], endLineIndex: number): number {
+	for (let index = endLineIndex + 1; index < lines.length; index++) {
+		const candidate = lines[index] as string;
+		if (ATTACHMENT_LINE_START.test(candidate)) return endLineIndex;
+		if (looksLikeAttachmentTail(candidate)) return index;
+	}
+	return endLineIndex;
+}
 
 export function redactHistoricalAttachments(body: string): string {
-	return body.replaceAll(HISTORICAL_ATTACHMENT, (_match, kind: string, details: string) => {
+	const lines = body.split("\n");
+	const output: string[] = [];
+	for (let index = 0; index < lines.length; index++) {
+		const line = lines[index] as string;
+		const start = ATTACHMENT_START.exec(line);
+		if (!start || start.index === undefined) {
+			output.push(line);
+			continue;
+		}
+		const kind = start[1] as string;
+		const markerStart = start.index;
+		let endLineIndex = index;
+		let block = line.slice(markerStart);
+		while (!endsWithClosingBracket(block) && endLineIndex + 1 < lines.length) {
+			endLineIndex++;
+			block += `\n${lines[endLineIndex]}`;
+		}
+		if (endsWithClosingBracket(block)) {
+			const continued = findContinuationEnd(lines, endLineIndex);
+			for (let next = endLineIndex + 1; next <= continued; next++) block += `\n${lines[next]}`;
+			endLineIndex = continued;
+		}
+		const closing = block.lastIndexOf("]");
+		if (closing < 0) {
+			output.push(line);
+			continue;
+		}
+		const details = block.slice(1 + kind.length, closing);
 		const metadata = details
 			.split(" · ")
+			.map((part) => part.replace(/https?:\/\/\S+/gi, "").trim())
 			.filter(
 				(part) =>
 					part.length > 0 &&
-					!/^https?:\/\//i.test(part) &&
 					!part.startsWith("/") &&
 					part !== "included as a native image input" &&
 					!part.startsWith("past attachment;"),
 			);
-		return `[${[kind, ...metadata, "past attachment; not part of this message, do not fetch"].join(" · ")}]`;
-	});
+		const redacted = `[${[kind, ...metadata, "past attachment; not part of this message, do not fetch"].join(" · ")}]`;
+		const suffix = block.slice(closing + 1);
+		output.push(`${line.slice(0, markerStart)}${redacted}${suffix}`);
+		index = endLineIndex;
+	}
+	return output.join("\n");
 }

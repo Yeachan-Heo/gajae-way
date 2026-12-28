@@ -52,3 +52,67 @@ test("native image descriptions without URLs are marked as historical and remain
 		expect(redactHistoricalAttachments(historical)).toBe(historical);
 	}
 });
+
+test("a closing bracket in an attachment filename cannot leave its url in history", () => {
+	const body =
+		"look\n[image · report].pdf · 12 KB · https://cdn.discordapp.com/attachments/1/2/report.pdf?ex=secret&is=token]";
+	const redacted = redactHistoricalAttachments(body);
+	expect(redacted).toBe(
+		"look\n[image · report].pdf · 12 KB · past attachment; not part of this message, do not fetch]",
+	);
+	expect(redacted).not.toContain("https://");
+	expect(redacted).not.toContain("ex=secret");
+	expect(redactHistoricalAttachments(redacted)).toBe(redacted);
+});
+
+test("a newline in an attachment filename cannot escape historical url redaction", () => {
+	const body =
+		"[file · line\nbreak.pdf · 12 KB · https://files.slack.com/files-pri/T1-F0CLIP0001/line.pdf?token=secret]";
+	const redacted = redactHistoricalAttachments(body);
+	expect(redacted).toBe("[file · line\nbreak.pdf · 12 KB · past attachment; not part of this message, do not fetch]");
+	expect(redacted).not.toContain("https://");
+	expect(redacted).not.toContain("token=secret");
+	expect(redactHistoricalAttachments(redacted)).toBe(redacted);
+});
+
+test("a newline after a closing-bracket filename still redacts its metadata tail", () => {
+	const body = "[file · report]\nsecret.pdf · 12 KB · https://cdn.discordapp.com/attachments/1/2/secret.pdf?ex=secret]";
+	const redacted = redactHistoricalAttachments(body);
+	expect(redacted).not.toContain("https://");
+	expect(redacted).not.toContain("ex=secret");
+	expect(redacted).toContain("past attachment; not part of this message, do not fetch");
+	expect(redactHistoricalAttachments(redacted)).toBe(redacted);
+});
+
+test("urls inside attachment filenames are removed with the historical attachment url", () => {
+	const body =
+		"[image · https://evil.example/tracker.png?pixel=1 · 12 KB · https://cdn.discordapp.com/attachments/1/2/real.png?ex=secret]";
+	const redacted = redactHistoricalAttachments(body);
+	expect(redacted).toBe("[image · 12 KB · past attachment; not part of this message, do not fetch]");
+	expect(redacted).not.toContain("http");
+	expect(redacted).not.toContain("pixel=1");
+	expect(redacted).not.toContain("ex=secret");
+});
+
+test("malformed attachment names are redacted across Slack, Telegram and voice formats", () => {
+	const cases = [
+		[
+			"[image · shot].png · id F0C8P71RK54 · 120 KB · https://files.slack.com/files-pri/T1-F0C8P71RK54/shot.png]",
+			"[image · shot].png · id F0C8P71RK54 · 120 KB · past attachment; not part of this message, do not fetch]",
+		],
+		[
+			"[file · report].pdf · 12 KB · /h/attachments/report].pdf]",
+			"[file · report].pdf · 12 KB · past attachment; not part of this message, do not fetch]",
+		],
+		[
+			"[voice message · 4.2s\nmalicious · https://cdn.discordapp.com/a.ogg?ex=secret]",
+			"[voice message · 4.2s\nmalicious · past attachment; not part of this message, do not fetch]",
+		],
+	];
+	for (const [body, expected] of cases) {
+		const redacted = redactHistoricalAttachments(body);
+		expect(redacted).toBe(expected);
+		expect(redacted).not.toContain("https://");
+		expect(redactHistoricalAttachments(redacted)).toBe(redacted);
+	}
+});
