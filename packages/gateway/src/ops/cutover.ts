@@ -56,7 +56,7 @@ export async function runCutover(input: {
 				canonicalAgentDir: targetPath,
 				identity: `${engine}:${targetPath}`,
 			};
-			const database = await Store.openAdministrative(homeLayout(config.home).db);
+			const database = await Store.openAdministrative(config.dbPath);
 			try {
 				const recordedAuthority = database.bindings.authority;
 				if (

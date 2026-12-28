@@ -134,6 +134,9 @@ const fullEnv = {
 	[SETUP_ENV.telegramToken]: TELEGRAM_TOKEN,
 };
 
+/** An executable that satisfies setup's AGY bootability check without running it. */
+const agyEnv = { ...fullEnv, AGY_EXECUTABLE: process.execPath };
+
 describe("setup arguments", () => {
 	test("tokens are refused as arguments, and the value is never echoed", () => {
 		for (const flag of ["--discord-token", "--slack-bot-token=xoxb-abc", "--token"]) {
@@ -371,7 +374,7 @@ describe("setup writing", () => {
 			await writeFile(configPath, JSON.stringify({ ...existing, serviceTier: "auto" }));
 			await runSetup(["--from-env", "--engine", "agy", "--adapters", "discord"], {
 				home,
-				env: fullEnv,
+				env: agyEnv,
 				fetch: fakePlatform().fetch,
 				log: () => {},
 			});
@@ -433,13 +436,35 @@ describe("setup writing", () => {
 			await writeFile(configPath, JSON.stringify({ ...withProfiles, model: { preset: "agy-balanced" } }));
 			await runSetup(["--from-env", "--engine", "agy", "--adapters", "discord"], {
 				home,
-				env: fullEnv,
+				env: agyEnv,
 				fetch: fakePlatform().fetch,
 				log: () => {},
 			});
 			const updated = JSON.parse(await readFile(configPath, "utf8"));
 			expect(updated.engine).toBe("agy");
 			expect(updated.model).toEqual({ preset: "agy-balanced" });
+		});
+	});
+
+	test("setup --engine agy refuses to persist an unbootable config when no agy executable is available", async () => {
+		await withHome(async (home) => {
+			const emptyHome = join(home, "empty-home");
+			await Promise.all([mkdir(home, { recursive: true }), mkdir(emptyHome, { recursive: true })]);
+			const configPath = join(home, "config.json");
+			const existing = { schemaVersion: 1, engine: "gjc" };
+			await writeFile(configPath, JSON.stringify(existing));
+			const error = await runSetup(["--from-env", "--engine", "agy", "--adapters", "discord"], {
+				home,
+				env: { ...fullEnv, PATH: "", HOME: emptyHome },
+				fetch: fakePlatform().fetch,
+				log: () => {},
+			}).catch((caught: Error) => caught);
+			expect(error).toBeInstanceOf(SetupError);
+			const message = (error as Error).message;
+			expect(message).toContain('cannot configure engine "agy"');
+			expect(message).toContain("agy executable");
+			expect(JSON.parse(await readFile(configPath, "utf8"))).toEqual(existing);
+			expect(await allFiles(home)).toEqual([configPath]);
 		});
 	});
 

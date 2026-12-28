@@ -1415,14 +1415,16 @@ export class AgySessionPort implements SessionPort {
 		if ((active !== undefined || starting) && input.ifIdle) {
 			throw new GjcCliError("agy session is busy", 1, "", { code: "busy", refused: true });
 		}
+		this.#pendingLaunches.get(input.sessionId)?.abort();
 		if (active) {
-			try {
-				active.child.kill("SIGTERM");
-			} catch {
-				/* already exited */
+			const confirmed = await this.#terminatePerTurnChild(active.child);
+			if (!confirmed) {
+				throw new GjcCliError(`agy per-turn process ${active.child.pid} did not exit after termination`, 1, "", {
+					code: "termination_unconfirmed",
+					pid: active.child.pid,
+				});
 			}
 		}
-		this.#pendingLaunches.get(input.sessionId)?.abort();
 		await this.#closePersistentWorker(input.sessionId);
 		const handles = this.#tails.get(input.sessionId);
 		if (handles) {
@@ -1848,7 +1850,9 @@ export class AgySessionPort implements SessionPort {
 			return;
 		}
 		for (const name of entries) {
-			if (keepOpRefs.has(name)) continue;
+			const separator = name.indexOf("~");
+			const opRef = separator > 0 ? name.slice(0, separator) : name;
+			if (keepOpRefs.has(opRef)) continue;
 			await rm(join(baseDir, name), { recursive: true, force: true }).catch(() => {});
 		}
 	}
@@ -2055,7 +2059,7 @@ export class AgySessionPort implements SessionPort {
 		images?: readonly PromptImage[],
 	): Promise<{ readonly dir?: string; readonly paths: readonly string[] }> {
 		if (!images || images.length === 0) return { paths: [] };
-		const turnDir = join(this.#agyTempBaseDir(), opRef);
+		const turnDir = join(this.#agyTempBaseDir(), `${opRef}~${randomUUID()}`);
 		await mkdir(turnDir, { recursive: true, mode: 0o700 });
 		try {
 			const paths: string[] = [];
@@ -2415,27 +2419,37 @@ export class AgySessionPort implements SessionPort {
 		}
 	}
 
-	async #terminatePerTurnChild(child: AgySpawnedProcess): Promise<void> {
+	async #terminatePerTurnChild(child: AgySpawnedProcess): Promise<boolean> {
+		const TIMED_OUT = Symbol("timed-out");
+		const waitForExit = async (timeoutMs: number): Promise<boolean> => {
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			try {
+				const outcome = await Promise.race([
+					child.exited,
+					new Promise<typeof TIMED_OUT>((resolve) => {
+						timer = setTimeout(() => resolve(TIMED_OUT), timeoutMs);
+						timer.unref?.();
+					}),
+				]);
+				return outcome !== TIMED_OUT;
+			} catch {
+				return true;
+			} finally {
+				if (timer !== undefined) clearTimeout(timer);
+			}
+		};
 		try {
 			child.kill("SIGTERM");
 		} catch {
 			/* already exited */
 		}
-		const killTimer = setTimeout(() => {
-			try {
-				child.kill("SIGKILL");
-			} catch {
-				/* already exited */
-			}
-		}, PRODUCER_TERM_GRACE_MS);
-		killTimer.unref?.();
+		if (await waitForExit(PRODUCER_TERM_GRACE_MS)) return true;
 		try {
-			await child.exited;
+			child.kill("SIGKILL");
 		} catch {
-			/* a rejected exit promise still settles the child handle */
-		} finally {
-			clearTimeout(killTimer);
+			/* already exited */
 		}
+		return await waitForExit(PRODUCER_KILL_GRACE_MS);
 	}
 
 	async #runPersistentTurn(
@@ -2650,6 +2664,7 @@ export class AgySessionPort implements SessionPort {
 			} finally {
 				// stdout EOF/error does not guarantee the subprocess exited; retire the worker
 				// and confirm its exit before releasing the active turn's busy fence.
+				const conversationId = this.#getAgyConversationId(worker.sessionId) ?? "";
 				await this.#terminatePersistentWorker(worker);
 				const turn = worker.activeTurn;
 				if (turn && !turn.sawResult) {
@@ -2659,7 +2674,7 @@ export class AgySessionPort implements SessionPort {
 					turn.op.errorMessage = "persistent agy worker exited before turn result";
 					for (const frame of turn.translator.push({
 						event: "result",
-						conversationId: this.#getAgyConversationId(worker.sessionId) ?? "",
+						conversationId,
 						status: "ERROR",
 						response: "",
 						error: turn.op.errorMessage,

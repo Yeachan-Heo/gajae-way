@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { chmod, mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { constants as fsConstants } from "node:fs";
+import { access, chmod, mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { homeLayout } from "@gajae-gateway/home";
 import { printDiscordBotReady, printDiscordSetupGuide } from "./discord-setup";
 
@@ -468,6 +470,48 @@ function resolveSetupGjcProfileToAgy(definition: unknown): string | undefined {
 	return undefined;
 }
 
+async function agyExecutableFile(path: string): Promise<string | undefined> {
+	if (!path || !isAbsolute(path)) return undefined;
+	try {
+		const info = await stat(path);
+		if (!info.isFile()) return undefined;
+		await access(path, fsConstants.X_OK);
+		return path;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Refuses to persist engine=agy when boot could not resolve an AGY executable.
+ * The stock Compose image installs GJC only, so setup must fail there with a
+ * clear error instead of writing a configuration that cannot start.
+ */
+async function agySetupExecutableError(
+	existingConfig: Record<string, unknown> | undefined,
+	env: NodeJS.ProcessEnv,
+): Promise<string | undefined> {
+	const agy = asSetupRecord(existingConfig?.agy);
+	const configured = typeof agy?.executable === "string" ? agy.executable.trim() : "";
+	if (configured) {
+		if (!isAbsolute(configured))
+			return `cannot configure engine "agy": config.agy.executable must be an absolute path to the agy executable; fix ${configured}, then rerun setup`;
+		if (!(await agyExecutableFile(configured)))
+			return `cannot configure engine "agy": config.agy.executable is not an executable agy file: ${configured}; install Antigravity CLI (>= 1.6.0) or fix the path, then rerun setup`;
+		return undefined;
+	}
+	const candidates: string[] = [];
+	if (env.AGY_EXECUTABLE) candidates.push(env.AGY_EXECUTABLE);
+	const fromPath = env.PATH !== undefined ? Bun.which("agy", { PATH: env.PATH }) : Bun.which("agy");
+	if (fromPath) candidates.push(fromPath);
+	const home = env.HOME || homedir();
+	candidates.push(join(home, ".local", "bin", "agy"), "/usr/local/bin/agy", "/opt/homebrew/bin/agy");
+	for (const candidate of candidates) {
+		if (await agyExecutableFile(candidate)) return undefined;
+	}
+	return `cannot configure engine "agy": no agy executable is available in this environment (the stock Compose image installs GJC only and does not wire an AGY server); install Antigravity CLI (>= 1.6.0), set AGY_EXECUTABLE, or set config.agy.executable, then rerun setup`;
+}
+
 /**
  * Validates the model a setup engine switch would preserve against the same
  * AGY ingress rules the gateway applies at boot. Rejects an incompatible GJC
@@ -501,6 +545,7 @@ export interface ApplySetupOptions {
 	readonly tokens: SetupTokens;
 	readonly owners: readonly string[];
 	readonly engine?: SetupEngine;
+	readonly env?: NodeJS.ProcessEnv;
 	/**
 	 * Retained so a call site can hand setup the ids it resolved (#862), but
 	 * deliberately unused for authorization: membership- or lookup-derived ids
@@ -550,6 +595,10 @@ export async function applySetup(options: ApplySetupOptions): Promise<AppliedSet
 				`cannot configure engine "agy" with model ${JSON.stringify(existingConfig.model)}: ${modelError}; replace model in ${configPath} with an agy-compatible selector or remove it, then rerun setup`,
 			);
 		}
+	}
+	if (mergedEngine === "agy") {
+		const executableError = await agySetupExecutableError(existingConfig, options.env ?? process.env);
+		if (executableError !== undefined) throw new SetupError(executableError);
 	}
 	const existingAdapters = new Map<SetupPlatform, Record<string, unknown> | undefined>();
 	for (const platform of SETUP_PLATFORMS)
@@ -851,6 +900,7 @@ export async function runSetup(args: readonly string[], options: RunSetupOptions
 			tokens,
 			owners,
 			...(parsed.engine ? { engine: parsed.engine } : {}),
+			...(options.env ? { env: options.env } : {}),
 			...(discordIdentity?.ownerIds ? { appOwnerIds: discordIdentity.ownerIds } : {}),
 		});
 		for (const path of applied.written) log(`wrote ${path}`);

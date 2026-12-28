@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { homeLayout } from "@gajae-gateway/home";
@@ -15,6 +15,14 @@ import type { SpawnFn } from "../src/orchestrator/broker";
 import { SessionRequestTimeoutError, SessionTerminalError } from "../src/orchestrator/session-port";
 import type { TailFrame } from "../src/orchestrator/tail-runner";
 import { Store } from "../src/store";
+
+function stagedEntriesFor(home: string, opRef: string): string[] {
+	try {
+		return readdirSync(homeLayout(home).agyTempDir).filter((entry) => entry.startsWith(`${opRef}~`));
+	} catch {
+		return [];
+	}
+}
 
 interface FakeTurnInvocation {
 	readonly cmd: readonly string[];
@@ -563,6 +571,286 @@ describe("AgySessionPort", () => {
 			await rm(home, { recursive: true, force: true });
 		}
 	});
+
+	test("concurrent sends sharing an opRef across sessions use distinct staging dirs and clean only their own", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-img-isolation-"));
+		const workspace = join(home, "workspace");
+		const observed: Array<{ readonly prompt: string; readonly path: string; readonly release: () => void }> = [];
+		const encoder = new TextEncoder();
+		const spawn = ((cmd: readonly string[]) => {
+			if (cmd[1] === "--version") return simpleProc(0, "1.6.1\n");
+			if (cmd[1] === "server" && cmd[2] === "status") return simpleProc(0, "Status: running\nPID: 7777\n");
+			let stdoutCtrl!: ReadableStreamDefaultController<Uint8Array>;
+			const stdout = new ReadableStream<Uint8Array>({
+				start(controller) {
+					stdoutCtrl = controller;
+				},
+			});
+			const stderr = new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.close();
+				},
+			});
+			let resolveExit!: (code: number) => void;
+			const exited = new Promise<number>((resolve) => {
+				resolveExit = resolve;
+			});
+			let finished = false;
+			const finish = () => {
+				if (finished) return;
+				finished = true;
+				try {
+					stdoutCtrl.enqueue(
+						encoder.encode(
+							`${JSON.stringify({
+								event: "result",
+								result: {
+									conversation_id: "agy-isolation-conv",
+									status: "SUCCESS",
+									response: "done",
+									finished_reason: "end_turn",
+								},
+							})}\n`,
+						),
+					);
+				} catch {}
+				try {
+					stdoutCtrl.close();
+				} catch {}
+				resolveExit(0);
+			};
+			let buffer = "";
+			const processLine = (line: string) => {
+				const trimmed = line.trim();
+				if (!trimmed) return;
+				const parsed = JSON.parse(trimmed) as { message?: { content?: string } };
+				const prompt = parsed.message?.content ?? "";
+				const match = prompt.match(/- (\/[^\n]+\.jpg)/);
+				if (!match?.[1]) return;
+				observed.push({ prompt, path: match[1], release: finish });
+			};
+			const stdin = {
+				write(chunk: string | Uint8Array) {
+					buffer += typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk);
+					let nl = buffer.indexOf("\n");
+					while (nl >= 0) {
+						processLine(buffer.slice(0, nl));
+						buffer = buffer.slice(nl + 1);
+						nl = buffer.indexOf("\n");
+					}
+				},
+				async flush() {},
+				async end() {
+					if (buffer.trim()) processLine(buffer);
+					buffer = "";
+				},
+			};
+			return { pid: 9100, stdout, stderr, stdin, exited, kill: finish };
+		}) as unknown as SpawnFn;
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+			serverMode: "embedded",
+			spawn,
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store = await Store.open(join(home, "gateway.db"), { authority });
+		try {
+			const port = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store,
+				client,
+				config: { serverMode: "embedded", sandbox: false },
+				authority,
+			});
+			const first = await port.bind({ originKey: "slack/dm/ISOLATE-A", epoch: 1, repo: workspace });
+			const second = await port.bind({ originKey: "slack/dm/ISOLATE-B", epoch: 1, repo: workspace });
+			const imagesFor = (marker: string) => [
+				{ mimeType: "image/jpeg" as const, data: Buffer.from(marker, "utf8").toString("base64") },
+			];
+			await Promise.all([
+				port.send({
+					sessionId: first.sessionId,
+					repo: workspace,
+					text: "prompt-a",
+					opRef: "shared-op-ref",
+					images: imagesFor("image-a"),
+				}),
+				port.send({
+					sessionId: second.sessionId,
+					repo: workspace,
+					text: "prompt-b",
+					opRef: "shared-op-ref",
+					images: imagesFor("image-b"),
+				}),
+			]);
+			const deadline = Date.now() + 2_000;
+			while (observed.length < 2 && Date.now() < deadline) await Bun.sleep(1);
+			expect(observed).toHaveLength(2);
+			const firstObserved = observed.find((entry) => entry.prompt.includes("prompt-a"));
+			const secondObserved = observed.find((entry) => entry.prompt.includes("prompt-b"));
+			expect(firstObserved).toBeDefined();
+			expect(secondObserved).toBeDefined();
+			if (!firstObserved || !secondObserved) return;
+			expect(firstObserved.path).not.toBe(secondObserved.path);
+			const firstDir = firstObserved.path.slice(0, firstObserved.path.lastIndexOf("/"));
+			const secondDir = secondObserved.path.slice(0, secondObserved.path.lastIndexOf("/"));
+			expect(firstDir).not.toBe(secondDir);
+			expect(readFileSync(firstObserved.path, "utf8")).toBe("image-a");
+			expect(readFileSync(secondObserved.path, "utf8")).toBe("image-b");
+
+			firstObserved.release();
+			const firstDoneDeadline = Date.now() + 2_000;
+			while (existsSync(firstDir) && Date.now() < firstDoneDeadline) await Bun.sleep(1);
+			expect(existsSync(firstDir)).toBe(false);
+			expect(existsSync(secondDir)).toBe(true);
+			expect(readFileSync(secondObserved.path, "utf8")).toBe("image-b");
+
+			secondObserved.release();
+			const secondDoneDeadline = Date.now() + 2_000;
+			while (existsSync(secondDir) && Date.now() < secondDoneDeadline) await Bun.sleep(1);
+			expect(existsSync(secondDir)).toBe(false);
+			await port.close({ sessionId: first.sessionId, repo: workspace });
+			await port.close({ sessionId: second.sessionId, repo: workspace });
+		} finally {
+			store.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("close awaits a terminated per-turn child and rejects when exit cannot be confirmed", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-close-wait-"));
+		const workspace = join(home, "workspace");
+		const killSignals: string[] = [];
+		let exited = false;
+		let spawned = 0;
+		let unconfirmedSpawned = 0;
+		let releaseUnconfirmed: (() => void) | undefined;
+		const spawn = ((cmd: readonly string[], mode: "escalates" | "unconfirmed") => {
+			if (cmd[1] === "--version") return simpleProc(0, "1.6.1\n");
+			if (cmd[1] === "server" && cmd[2] === "status") return simpleProc(0, "Status: running\nPID: 7777\n");
+			let stdoutCtrl!: ReadableStreamDefaultController<Uint8Array>;
+			const stdout = new ReadableStream<Uint8Array>({
+				start(controller) {
+					stdoutCtrl = controller;
+				},
+			});
+			const stderr = new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.close();
+				},
+			});
+			let resolveExit!: (code: number) => void;
+			const exitedPromise = new Promise<number>((resolve) => {
+				resolveExit = resolve;
+			});
+			const forceExit = () => {
+				try {
+					stdoutCtrl.close();
+				} catch {}
+				resolveExit(137);
+			};
+			const stdin = {
+				write(_chunk: string | Uint8Array) {},
+				async flush() {},
+				async end() {},
+			};
+			const child = {
+				pid: 9300,
+				stdout,
+				stderr,
+				stdin,
+				exited: exitedPromise,
+				kill(signal: string) {
+					killSignals.push(signal);
+					if (signal === "SIGKILL" && mode === "escalates") {
+						exited = true;
+						forceExit();
+					}
+				},
+			};
+			if (mode === "escalates") spawned++;
+			else {
+				unconfirmedSpawned++;
+				releaseUnconfirmed = forceExit;
+			}
+			return child;
+		}) as unknown as (cmd: readonly string[], mode: "escalates" | "unconfirmed") => ReturnType<typeof simpleProc>;
+		const makeClient = (mode: "escalates" | "unconfirmed") =>
+			new AgyClient({
+				executable: "/usr/local/bin/agy",
+				stateDir: join(home, "broker", "agy"),
+				gatewayHome: home,
+				cwd: workspace,
+				serverMode: "embedded",
+				spawn: ((cmd: readonly string[]) => spawn(cmd, mode)) as unknown as SpawnFn,
+			});
+		try {
+			const client = makeClient("escalates");
+			const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+			const store = await Store.open(join(home, "gateway.db"), { authority });
+			try {
+				const port = new AgySessionPort({
+					gatewayHome: home,
+					workspace,
+					database: store,
+					client,
+					config: { serverMode: "embedded", sandbox: false },
+					authority,
+				});
+				const binding = await port.bind({ originKey: "slack/dm/CLOSE-WAIT", epoch: 1, repo: workspace });
+				await port.send({ sessionId: binding.sessionId, repo: workspace, text: "wait", opRef: "gw-close-wait-1" });
+				const deadline = Date.now() + 1_000;
+				while (spawned === 0 && Date.now() < deadline) await Bun.sleep(1);
+				expect(spawned).toBe(1);
+				await port.close({ sessionId: binding.sessionId, repo: workspace });
+				expect(killSignals).toEqual(["SIGTERM", "SIGKILL"]);
+				expect(exited).toBe(true);
+				while (await port.turnRunning({ sessionId: binding.sessionId, repo: workspace })) await Bun.sleep(1);
+			} finally {
+				store.close();
+			}
+
+			killSignals.length = 0;
+			exited = false;
+			const unconfirmedClient = makeClient("unconfirmed");
+			const unconfirmedAuthority = {
+				canonicalAgentDir: unconfirmedClient.agentDir,
+				identity: `agy:${unconfirmedClient.agentDir}`,
+			};
+			const unconfirmedStore = await Store.open(join(home, "gateway2.db"), { authority: unconfirmedAuthority });
+			try {
+				const port = new AgySessionPort({
+					gatewayHome: home,
+					workspace,
+					database: unconfirmedStore,
+					client: unconfirmedClient,
+					config: { serverMode: "embedded", sandbox: false },
+					authority: unconfirmedAuthority,
+				});
+				const binding = await port.bind({ originKey: "slack/dm/CLOSE-STUCK", epoch: 1, repo: workspace });
+				await port.send({ sessionId: binding.sessionId, repo: workspace, text: "stuck", opRef: "gw-close-stuck-1" });
+				const deadline = Date.now() + 1_000;
+				while (unconfirmedSpawned === 0 && Date.now() < deadline) await Bun.sleep(1);
+				expect(unconfirmedSpawned).toBe(1);
+				const error = await port
+					.close({ sessionId: binding.sessionId, repo: workspace })
+					.catch((caught: unknown) => caught);
+				expect(error).toBeInstanceOf(GjcCliError);
+				expect((error as GjcCliError).details).toMatchObject({ code: "termination_unconfirmed", pid: 9300 });
+				expect(killSignals).toEqual(["SIGTERM", "SIGKILL"]);
+				releaseUnconfirmed?.();
+				while (await port.turnRunning({ sessionId: binding.sessionId, repo: workspace })) await Bun.sleep(1);
+			} finally {
+				unconfirmedStore.close();
+			}
+		} finally {
+			await rm(home, { recursive: true, force: true });
+		}
+	}, 15_000);
 
 	test("per-turn steer refuses definitively while a turn is active and keeps text out of later prompts", async () => {
 		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-steer-"));
@@ -1930,7 +2218,7 @@ describe("AgySessionPort", () => {
 			expect((error as GjcCliError).details).toMatchObject({ code: "submission_deadline_expired", refused: true });
 			expect(beforeWrite).toBe(0);
 			expect(fake.invocations).toHaveLength(0);
-			expect(existsSync(join(homeLayout(home).agyTempDir, "gw-expired-stage"))).toBe(false);
+			expect(stagedEntriesFor(home, "gw-expired-stage")).toEqual([]);
 			const status = await port.status({ sessionId: binding.sessionId, repo: workspace, opRef: "gw-expired-stage" });
 			expect(status.status.status).toBe("unknown");
 			await client.stop();
@@ -2225,7 +2513,7 @@ describe("AgySessionPort", () => {
 				.catch((error: unknown) => error);
 			expect(failure).toBeInstanceOf(SessionRequestTimeoutError);
 			expect(fake.invocations).toHaveLength(0);
-			expect(existsSync(join(homeLayout(home).agyTempDir, "gw-req-stage-1"))).toBe(false);
+			expect(stagedEntriesFor(home, "gw-req-stage-1")).toEqual([]);
 			const status = await port.status({
 				sessionId: binding.sessionId,
 				repo: workspace,
@@ -3105,8 +3393,10 @@ describe("AgySessionPort", () => {
 			const binding = await port.bind({ originKey: "slack/dm/STAGE-CLEANUP", epoch: 1, repo: workspace });
 			expect(existsSync(orphanDir)).toBe(false);
 
-			const partialDir = join(homeLayout(home).agyTempDir, "gw-stage-partial");
-			await mkdir(join(partialDir, "image-2.jpg"), { recursive: true });
+			const tempBase = homeLayout(home).agyTempDir;
+			await mkdir(join(home, "tmp"), { recursive: true });
+			await rm(tempBase, { recursive: true, force: true });
+			await writeFile(tempBase, "not a directory");
 			const error = await port
 				.send({
 					sessionId: binding.sessionId,
@@ -3120,7 +3410,7 @@ describe("AgySessionPort", () => {
 				})
 				.catch((caught: unknown) => caught);
 			expect(error).toBeInstanceOf(Error);
-			expect(existsSync(partialDir)).toBe(false);
+			expect(stagedEntriesFor(home, "gw-stage-partial")).toEqual([]);
 		} finally {
 			store.close();
 			await rm(home, { recursive: true, force: true });
@@ -3618,9 +3908,10 @@ describe("AgySessionPort", () => {
 				authority,
 			});
 			const binding = await port.bind({ originKey: "slack/dm/PREP-RETRY", epoch: 1, repo: workspace });
-			const turnDir = join(homeLayout(home).agyTempDir, "gw-prep-fail-1");
-			await mkdir(homeLayout(home).agyTempDir, { recursive: true });
-			await Bun.write(turnDir, "not a directory");
+			const tempBase = homeLayout(home).agyTempDir;
+			await mkdir(join(home, "tmp"), { recursive: true });
+			await rm(tempBase, { recursive: true, force: true });
+			await writeFile(tempBase, "not a directory");
 			const images = [{ mimeType: "image/jpeg" as const, data: Buffer.from("fake-jpg").toString("base64") }];
 			await expect(
 				port.send({
@@ -3632,7 +3923,7 @@ describe("AgySessionPort", () => {
 				}),
 			).rejects.toThrow();
 			expect(invocations).toHaveLength(0);
-			await rm(turnDir, { force: true });
+			await rm(tempBase, { force: true });
 			await port.send({
 				sessionId: binding.sessionId,
 				repo: workspace,

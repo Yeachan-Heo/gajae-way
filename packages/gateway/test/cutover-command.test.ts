@@ -198,6 +198,45 @@ test("agy cutover accepts a symlinked configured stateDir by comparing canonical
 	}
 });
 
+test("agy cutover updates the configured non-default dbPath instead of the home-default database", async () => {
+	const root = await mkdtemp(join(tmpdir(), "gajaeway-cutover-agy-dbpath-"));
+	homes.push(root);
+	const home = join(root, "home");
+	const oldState = join(root, "old-state");
+	const targetState = join(root, "target-state");
+	const customDbPath = join(root, "state", "custom-gateway.db");
+	await Promise.all([mkdir(home), mkdir(oldState), mkdir(targetState), mkdir(join(root, "state"))]);
+	await writeFile(
+		join(home, "config.json"),
+		JSON.stringify({ schemaVersion: 1, engine: "agy", dbPath: customDbPath, agy: { stateDir: targetState } }),
+	);
+	const config = await loadConfig({ home });
+	expect(config.dbPath).toBe(customDbPath);
+	const layout = homeLayout(home);
+	const database = await Store.open(customDbPath, { canonicalAgentDir: await realpath(oldState) });
+	database.close();
+	const log = console.log;
+	const error = console.error;
+	console.log = () => {};
+	console.error = () => {};
+	try {
+		expect(await runCutover({ config, agentDir: targetState })).toBe(0);
+	} finally {
+		console.log = log;
+		console.error = error;
+	}
+	expect(await Bun.file(layout.db).exists()).toBe(false);
+	const current = await Store.openReadonly(customDbPath);
+	try {
+		expect(current.bindings.authority).toEqual({
+			canonicalAgentDir: await realpath(targetState),
+			identity: `agy:${await realpath(targetState)}`,
+		});
+	} finally {
+		current.close();
+	}
+});
+
 test("administrative cutover refuses a non-latest schema without migrating it", async () => {
 	const f = await fixture();
 	const raw = new Database(f.layout.db);
