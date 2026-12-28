@@ -26,15 +26,7 @@ import {
 	type GjcServiceTier,
 	type SessionHostConfig,
 } from "../config";
-import { extractRoutingSegments, replaceLocalReplyText } from "../server/handoff";
-import {
-	checkKanaGuard,
-	conversationLanguageInstruction,
-	languageGuardRetryMetaKey,
-	languageRewriteDirectiveMetaKey,
-	languageRewritePrompt,
-	MAX_LANGUAGE_REWRITE_ATTEMPTS,
-} from "../server/language-guard";
+import { conversationLanguageInstruction } from "../server/conversation-language";
 import {
 	EN_CATALOG,
 	isLegacyTerminalFallbackNotice,
@@ -48,6 +40,7 @@ import {
 	type InboundTurn,
 	type InboxReconciliationReceipt,
 	inboxReconciliationKey,
+	SUMMON_MIRROR_CLAIM_KEY,
 	type TerminalUnlinkedReason,
 	terminalDeliveryIds,
 } from "../store/groups/inbox";
@@ -784,10 +777,13 @@ function turnHostIncarnationKey(opRef: string): string {
 interface PendingExitReceiptAck {
 	readonly sessionId: string;
 	readonly receiptId: string;
+	readonly originKey?: string;
 }
 
+const PENDING_EXIT_RECEIPT_ACK_PREFIX = "session-exit-receipt-ack:";
+
 function pendingExitReceiptAckKey(opRef: string): string {
-	return `session-exit-receipt-ack:${opRef}`;
+	return `${PENDING_EXIT_RECEIPT_ACK_PREFIX}${opRef}`;
 }
 
 function parsePendingExitReceiptAck(value: string | undefined): PendingExitReceiptAck | undefined {
@@ -798,10 +794,35 @@ function parsePendingExitReceiptAck(value: string | undefined): PendingExitRecei
 			return undefined;
 		if (typeof record.receiptId !== "string" || record.receiptId.length === 0 || record.receiptId.length > 512)
 			return undefined;
-		return { sessionId: record.sessionId, receiptId: record.receiptId };
+		if (
+			record.originKey !== undefined &&
+			(typeof record.originKey !== "string" || record.originKey.length === 0 || record.originKey.length > 1024)
+		)
+			return undefined;
+		return {
+			sessionId: record.sessionId,
+			receiptId: record.receiptId,
+			...(record.originKey === undefined ? {} : { originKey: record.originKey }),
+		};
 	} catch {
 		return undefined;
 	}
+}
+
+/** Origins still owing a broker exit-receipt acknowledgement, including settled turns. */
+function pendingExitReceiptAckOrigins(store: Store): string[] {
+	const origins: string[] = [];
+	for (const key of store.core.metaKeysInRange(
+		PENDING_EXIT_RECEIPT_ACK_PREFIX,
+		`${PENDING_EXIT_RECEIPT_ACK_PREFIX}\uffff`,
+	)) {
+		const opRef = key.slice(PENDING_EXIT_RECEIPT_ACK_PREFIX.length);
+		const pending = parsePendingExitReceiptAck(store.core.metaGet(key));
+		if (!pending) continue;
+		const originKey = pending.originKey ?? store.inbox.turnRow(opRef)?.origin_key;
+		if (originKey !== undefined) origins.push(originKey);
+	}
+	return origins;
 }
 
 /**
@@ -1118,12 +1139,16 @@ function sealedTerminalPlan(store: Store, row: InboundMessageRow, ids: readonly 
 		return false;
 	try {
 		const claims: unknown = JSON.parse(row.terminal_delivery_id);
+		if (!claims || typeof claims !== "object" || Array.isArray(claims)) return false;
+		const entries = Object.entries(claims);
+		const numeric = entries.filter(([key]) => /^\d+$/.test(key));
+		const auxiliary = entries.filter(([key]) => !/^\d+$/.test(key));
 		if (
-			!claims ||
-			typeof claims !== "object" ||
-			Array.isArray(claims) ||
-			Object.keys(claims).length !== ids.length ||
+			numeric.length !== ids.length ||
 			new Set(ids).size !== ids.length ||
+			auxiliary.some(
+				([key, value]) => key !== SUMMON_MIRROR_CLAIM_KEY || typeof value !== "string" || value.length === 0,
+			) ||
 			!ids.every((_, index) => Object.hasOwn(claims, index))
 		)
 			return false;
@@ -1179,7 +1204,6 @@ export function completeInboundTurn(
 	if (changed === 1 && trigger) resolveHeldReconciliation(store, tx, trigger, opRef);
 	if (changed === 1) store.core.metaDelete(terminalPlanKey(opRef));
 	if (changed === 1) store.core.metaDelete(turnHostIncarnationKey(opRef));
-	if (changed === 1) store.core.metaDelete(pendingExitReceiptAckKey(opRef));
 	if (changed === 1 && prompt) store.bindings.abandonBrokerPromptBusyRefusal(tx, prompt);
 	if (changed === 1 && consumeExit) store.core.metaDelete(stalledExitProofKey(opRef));
 	if (changed === 1) store.core.metaDelete(stalledAnswerKey(opRef));
@@ -1201,8 +1225,6 @@ export function completeInboundTurn(
 	}
 	if (trigger && (changed === 1 || store.inbox.turnRow(opRef)?.state === "done")) {
 		clearSubmissionRetryMeta(store, trigger.origin_key, trigger.message_id);
-		store.core.metaDelete(languageGuardRetryMetaKey(trigger.origin_key, trigger.message_id));
-		store.core.metaDelete(languageRewriteDirectiveMetaKey(trigger.origin_key, trigger.message_id));
 	}
 	if (changed === 1) store.core.metaDelete(terminalTextMissKey(opRef));
 	if (changed === 1) store.core.metaDelete(toolBoundaryEndKey(opRef));
@@ -1244,7 +1266,6 @@ export function retryInboundTurn(
 	if (changed > 0) store.core.metaDelete(stalledAnswerKey(opRef));
 	if (changed > 0) store.core.metaDelete(heldOutputKey(opRef));
 	if (changed > 0) store.core.metaDelete(turnHostIncarnationKey(opRef));
-	if (changed > 0) store.core.metaDelete(pendingExitReceiptAckKey(opRef));
 	// The requeued turn gets a fresh opRef, so nothing else would clear this one's outage evidence.
 	if (changed > 0) store.core.metaDelete(relayUnavailableTrackerKey(opRef));
 	return attempt;
@@ -1439,16 +1460,6 @@ export interface PersonaTurnLifecycle {
 	onSettled?(input: PersonaTurnSettledInput): void | Promise<void>;
 	onRetired?(input: PersonaTurnIdentity): void | Promise<void>;
 	/**
-	 * A language-guard rewrite requeued this trigger under a fresh opRef. Turn-end
-	 * obligations held for the aborted attempt (held cross-room POSTs, handoffs,
-	 * files, native media and refused local output) belong to the retrying lifecycle
-	 * and must be carried to `nextOpRef`. Returns an optional cleanup that runs
-	 * only after the requeue transaction commits.
-	 */
-	onRewriteRequeue?(
-		input: PersonaTurnIdentity & { readonly nextOpRef: string; readonly rejectedReply?: string },
-	): void | (() => void);
-	/**
 	 * The turn was dropped WITHOUT a terminal: its send provably never landed
 	 * (or its session is provably dead) and the trigger went back to plain
 	 * pending for a fresh dispatch. Nothing will ever call onTerminal/onFailure
@@ -1492,6 +1503,11 @@ export interface PersonaTerminalInput extends PersonaTurnIdentity {
 	 * another turn's delivery): record it and settle presentation, never post it again.
 	 */
 	readonly alreadyPosted?: boolean;
+	/**
+	 * The trigger's existing terminal claim map matched a sealed plan before this
+	 * recovery callback cleared the marker for sweep safety.
+	 */
+	readonly priorTerminalPlanSealed?: boolean;
 }
 
 export interface PersonaFailureInput extends PersonaTurnIdentity {
@@ -1505,6 +1521,8 @@ export interface PersonaFailureInput extends PersonaTurnIdentity {
 	 * turn that produced it.
 	 */
 	readonly recoveredText?: string;
+	/** The trigger's existing terminal claim map matched a sealed plan before recovery cleared it. */
+	readonly priorTerminalPlanSealed?: boolean;
 }
 
 export interface PersonaTurnSettledInput extends PersonaTurnIdentity {
@@ -2231,6 +2249,7 @@ export class PersonaSessionManager {
 		this.#database.reconcileLaneReportSources();
 		const origins = new Set<string>([
 			...escalationNoticeOrigins(this.#database),
+			...pendingExitReceiptAckOrigins(this.#database),
 			...compactionNoticeOrigins(this.#database),
 			...terminalTextLateOrigins(this.#database),
 			...this.#database.inbox.nonterminalOrigins(),
@@ -2767,7 +2786,7 @@ export class PersonaSessionManager {
 		}
 	}
 
-	/** Render a notice with the same latest-human locale used by the conversation language guard. */
+	/** Render a notice with the same latest-human locale used for prompt language guidance. */
 	renderConversationNotice(messageId: string, vars: Record<string, string> | undefined, originKey: string): string {
 		try {
 			return this.#localizationResolver.render(messageId, vars, this.database.inbox.latestHumanBody(originKey));
@@ -3594,6 +3613,7 @@ class OriginActor {
 	}
 
 	async reconcile(): Promise<void> {
+		await this.#retryPendingExitReceiptAcks();
 		if (this.#current) await this.#reconcileBound(this.#current);
 		for (const retired of [...this.#retired.values()]) await this.#reconcileBound(retired);
 	}
@@ -3890,7 +3910,11 @@ class OriginActor {
 			if (exitReceipt)
 				database.core.metaSet(
 					pendingExitReceiptAckKey(turn.opRef),
-					JSON.stringify({ sessionId: exitReceipt.sessionId, receiptId: exitReceipt.receiptId }),
+					JSON.stringify({
+						sessionId: exitReceipt.sessionId,
+						receiptId: exitReceipt.receiptId,
+						originKey: this.originKey,
+					}),
 				);
 			// A lost ACK can leave a confirmed producer bound. Persist its evidence
 			// before adoption: the endpoint may never answer another probe.
@@ -4163,14 +4187,13 @@ class OriginActor {
 				trigger,
 				sentContextIds: database.inbox.sentContextIds(opRef),
 			});
-			const lateText = this.#guardTerminalTextWithoutRewrite(found.text, `opRef=${opRef} reason=late_terminal_text`);
 			this.#expirePendingTerminalNotice(trigger.message_id);
 			const delivered = await lifecycle.onTerminal?.({
 				originKey: this.originKey,
 				epoch: turn.epoch,
 				sessionId,
 				turn,
-				text: lateText,
+				text: found.text,
 				status: found.report,
 			});
 			if (delivered === false) {
@@ -4682,6 +4705,25 @@ class OriginActor {
 		});
 	}
 
+	/** Retries durable acknowledgements left by settled or requeued turns. */
+	async #retryPendingExitReceiptAcks(): Promise<void> {
+		const database = this.#manager.database;
+		for (const key of database.core.metaKeysInRange(
+			PENDING_EXIT_RECEIPT_ACK_PREFIX,
+			`${PENDING_EXIT_RECEIPT_ACK_PREFIX}\uffff`,
+		)) {
+			if (this.#stopped || this.#manager.stopped) return;
+			const opRef = key.slice(PENDING_EXIT_RECEIPT_ACK_PREFIX.length);
+			const pending = parsePendingExitReceiptAck(database.core.metaGet(key));
+			if (!pending) continue;
+			const owner = pending.originKey ?? database.inbox.turnRow(opRef)?.origin_key;
+			if (owner !== this.originKey) continue;
+			if (this.#current?.turn.opRef === opRef) continue;
+			if ([...this.#retired.values()].some((bound) => bound.turn.opRef === opRef)) continue;
+			await this.#acknowledgePendingExitReceipt(opRef, pending);
+		}
+	}
+
 	async #retryPendingExitReceiptAck(turn: InboundTurn): Promise<void> {
 		const pending = parsePendingExitReceiptAck(
 			this.#manager.database.core.metaGet(pendingExitReceiptAckKey(turn.opRef)),
@@ -4690,21 +4732,44 @@ class OriginActor {
 		await this.#acknowledgePendingExitReceipt(turn.opRef, pending);
 	}
 
+	#retirePendingExitReceiptAck(opRef: string, pending: PendingExitReceiptAck, reason: string): void {
+		this.#clearPendingExitReceiptAck(opRef, pending.receiptId);
+		this.#manager.log(
+			`session_exit_receipt_ack_retired origin=${this.originKey} session=${pending.sessionId} receipt=${pending.receiptId} reason=${reason}`,
+			"warn",
+		);
+	}
+
 	async #acknowledgePendingExitReceipt(opRef: string, pending: PendingExitReceiptAck): Promise<void> {
-		const port = this.#manager.port;
-		if (!port.acknowledgeExitReceipt) {
-			this.#clearPendingExitReceiptAck(opRef, pending.receiptId);
+		const database = this.#manager.database;
+		// A quarantine cutover retires every session it resets. The broker cannot
+		// acknowledge an old-authority session under the new authority, so retire
+		// its stale marker without recording a false acknowledgement.
+		if (database.bindings.isRetiredSession(pending.sessionId)) {
+			this.#retirePendingExitReceiptAck(opRef, pending, "cutover_retired_session");
 			return;
 		}
+		const port = this.#manager.port;
+		// No port support means no confirmed acknowledgement; keep the marker so a
+		// later capable runtime can retry it.
+		if (!port.acknowledgeExitReceipt) return;
 		try {
-			await port.acknowledgeExitReceipt({
+			const acknowledged = await port.acknowledgeExitReceipt({
 				sessionId: pending.sessionId,
 				repo: this.#manager.repo,
 				receiptId: pending.receiptId,
 			});
-			this.#clearPendingExitReceiptAck(opRef, pending.receiptId);
+			if (acknowledged) this.#clearPendingExitReceiptAck(opRef, pending.receiptId);
 		} catch (error) {
-			if (error instanceof BrokerAuthorityError) throw error;
+			if (error instanceof BrokerAuthorityError) {
+				// Isolation per marker: an unowned session cannot be acknowledged under
+				// the current authority, and must not abort its origin's reconciliation.
+				if (error.code === "unowned_session") {
+					this.#retirePendingExitReceiptAck(opRef, pending, "unowned_session");
+					return;
+				}
+				throw error;
+			}
 			this.#manager.log(
 				`session_exit_receipt_ack_failed origin=${this.originKey} session=${pending.sessionId} receipt=${pending.receiptId} detail=${safeDiagnostic(error)}`,
 				"warn",
@@ -4994,7 +5059,7 @@ class OriginActor {
 			}
 			return;
 		}
-		const epoch = this.#epoch();
+		let epoch = this.#epoch();
 		const unresolved = this.#manager.database.inbox
 			.nonterminalTurns(this.originKey)
 			.find((turn) => turn.epoch === epoch);
@@ -5050,14 +5115,6 @@ class OriginActor {
 				}
 			}
 		}
-		const turnAttempt = freshTurnAttempt(this.#manager.database, this.originKey, epoch, trigger.message_id);
-		const providerRetryAttempt = providerTransportRetryAttempt(
-			this.#manager.database,
-			this.originKey,
-			epoch,
-			trigger.message_id,
-		);
-		const opRef = personaTurnOpRef(this.#manager.instanceId, this.originKey, epoch, trigger.message_id, turnAttempt);
 		if (this.#hostTerminatingSessionId !== undefined) {
 			await this.#holdForHostCapacity(trigger, epoch, this.#manager.liveHostCount());
 			return;
@@ -5099,6 +5156,23 @@ class OriginActor {
 			}
 			return;
 		}
+		// bind may replace a stored session and rotate the durable epoch. Adopt
+		// the effective binding epoch before deriving the operation identity or
+		// persisting/starting the turn, or recovery later retires this turn.
+		if (binding.epoch !== epoch) {
+			this.#manager.log(
+				`persona_dispatch_epoch_adopted origin=${this.originKey} epoch=${epoch} effectiveEpoch=${binding.epoch} session=${binding.sessionId} message=${trigger.message_id}`,
+			);
+			epoch = binding.epoch;
+		}
+		const turnAttempt = freshTurnAttempt(this.#manager.database, this.originKey, epoch, trigger.message_id);
+		const providerRetryAttempt = providerTransportRetryAttempt(
+			this.#manager.database,
+			this.originKey,
+			epoch,
+			trigger.message_id,
+		);
+		const opRef = personaTurnOpRef(this.#manager.instanceId, this.originKey, epoch, trigger.message_id, turnAttempt);
 		// A live host may already be running an autonomous run when recovery's
 		// global snapshot is still pending. Observe it before dispatch takes the
 		// origin's mailbox forward, or its end event would reach the current tail
@@ -6140,6 +6214,9 @@ class OriginActor {
 			// from the raw envelope: the normalized inspect is undefined for every
 			// session gjc >= 0.16.0 reports, which handed dead bindings to sends.
 			const state = await this.#bindingState(existing.sessionId);
+			// The broker drops a long-idle session from its index. There is nothing left to
+			// resume or to hand a credential to, so holding on to it would refuse every message.
+			if (state.disowned === true) return undefined;
 			if (state.live !== false) return binding;
 			if (state.deleted !== true && (state.workspace === undefined || state.workspace === this.#manager.repo)) {
 				try {
@@ -7927,107 +8004,6 @@ class OriginActor {
 		);
 	}
 
-	/** Replaces a violating late/recovered local reply with a visible notice, preserving routed payloads. */
-	#guardTerminalTextWithoutRewrite(text: string, context: string): string {
-		const localText = extractRoutingSegments(text).local;
-		const violation = checkKanaGuard(localText, this.#manager.conversationLocale(this.originKey));
-		if (!violation) return text;
-		this.#manager.log(
-			`language_guard_withheld origin=${this.originKey} ${context} kana=${violation.kanaCount}/${violation.letterCount} ratio=${violation.kanaRatio.toFixed(3)} reason=rewrite_unavailable`,
-			"warn",
-		);
-		const notice = this.#manager.renderConversationNotice("reply.withheld.language", undefined, this.originKey);
-		return replaceLocalReplyText(text, notice);
-	}
-
-	/**
-	 * Pre-send language guard for a turn's final answer: hold a Japanese reply in a
-	 * Korean conversation and requeue the same trigger once with a Korean rewrite
-	 * directive; only after that rewrite still violates, withhold it with a visible
-	 * localized notice rather than dropping the answer silently.
-	 */
-	async #guardTerminalLanguage(
-		bound: BoundTurn,
-		text: string,
-	): Promise<{ readonly requeued: boolean; readonly text: string }> {
-		const locale = this.#manager.conversationLocale(this.originKey);
-		const localText = extractRoutingSegments(text).local;
-		const violation = checkKanaGuard(localText, locale);
-		if (!violation) return { requeued: false, text };
-		const trigger = this.#manager.database.inbox.turnRow(bound.turn.opRef);
-		const retryKey = languageGuardRetryMetaKey(this.originKey, bound.turn.triggerMessageId);
-		const attemptsRaw = Number.parseInt(this.#manager.database.core.metaGet(retryKey) ?? "0", 10);
-		const attempts = Number.isFinite(attemptsRaw) && attemptsRaw > 0 ? attemptsRaw : 0;
-		const canRewrite =
-			!bound.retired &&
-			this.#current === bound &&
-			!bound.hadToolActivity &&
-			!bound.permissionRequestObserved &&
-			!bound.openTool &&
-			!bound.tailEvidenceUnavailable &&
-			attempts < MAX_LANGUAGE_REWRITE_ATTEMPTS &&
-			trigger?.state === "pending";
-		this.#manager.log(
-			`language_guard_violation origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} kana=${violation.kanaCount}/${violation.letterCount} ratio=${violation.kanaRatio.toFixed(3)} action=${canRewrite ? "rewrite" : "withhold"}`,
-			"warn",
-		);
-		if (canRewrite) {
-			const directiveKey = languageRewriteDirectiveMetaKey(this.originKey, bound.turn.triggerMessageId);
-			this.#holdSweeps.delete(bound.turn.opRef);
-			bound.tail?.setTurnRunning(false);
-			this.#flushStaleOutput(bound, "language_guard");
-			try {
-				await bound.tail?.close();
-			} catch (error) {
-				this.#manager.log(
-					`language_guard_tail_close_failed origin=${this.originKey} opRef=${bound.turn.opRef} detail=${safeDiagnostic(error)}`,
-					"warn",
-				);
-			}
-			let requeued = false;
-			let afterRewriteCommit: (() => void) | undefined;
-			try {
-				this.#manager.database.transaction((tx) => {
-					this.#manager.database.core.metaSet(retryKey, String(attempts + 1));
-					this.#manager.database.core.metaSet(directiveKey, languageRewritePrompt(locale));
-					const attempt = retryInboundTurn(this.#manager.database, tx, bound.turn.opRef, { provenance: "other" });
-					const nextOpRef = personaTurnOpRef(
-						this.#manager.instanceId,
-						this.originKey,
-						this.#epoch(),
-						bound.turn.triggerMessageId,
-						attempt,
-					);
-					const cleanup = bound.lifecycle.onRewriteRequeue?.({
-						...bound,
-						nextOpRef,
-						rejectedReply: text,
-					});
-					afterRewriteCommit = typeof cleanup === "function" ? cleanup : undefined;
-				});
-				requeued = true;
-			} catch (error) {
-				this.#manager.log(
-					`language_guard_rewrite_failed origin=${this.originKey} opRef=${bound.turn.opRef} detail=${safeDiagnostic(error)}`,
-					"error",
-				);
-			}
-			if (requeued) {
-				afterRewriteCommit?.();
-				this.#current = undefined;
-				this.#state = "idle";
-				await this.#notifyReleased(bound);
-				this.#scheduleDispatchRetry(0);
-				return { requeued: true, text };
-			}
-		}
-		const notice = this.#manager.renderConversationNotice("reply.withheld.language", undefined, this.originKey);
-		return {
-			requeued: false,
-			text: replaceLocalReplyText(text, notice),
-		};
-	}
-
 	async #reconcileBound(bound: BoundTurn, knownReport?: StatusReport): Promise<void> {
 		if (this.#stopped || this.#manager.stopped) return;
 		if (this.#quarantinedTurn(bound.turn.opRef)) return;
@@ -8195,7 +8171,6 @@ class OriginActor {
 				const notBeforeMs =
 					typeof startedAt === "number" && Number.isFinite(startedAt) ? startedAt : bound.dispatchedAtMs;
 				const port = this.#manager.port;
-				let localizedSystemNotice = false;
 				let text = bound.tailTerminalObserved ? bound.lastAssistantText : undefined;
 				if (text === undefined && notBeforeMs !== undefined) {
 					const epoch = this.#epoch();
@@ -8349,21 +8324,25 @@ class OriginActor {
 								triggerRow ?? undefined,
 								this.originKey,
 							);
-							localizedSystemNotice = true;
 						}
 					}
-				}
-				if (text !== undefined && !localizedSystemNotice) {
-					const guarded = await this.#guardTerminalLanguage(bound, text);
-					if (guarded.requeued) return;
-					text = guarded.text;
 				}
 				if (text !== undefined && bound.lifecycle.onTerminal) {
 					// A recovered callback may still be awaiting files or handoffs. Never
 					// let the sweep use an earlier attempt's seal during that interval.
+					const priorTrigger = this.#manager.database.inbox.turnRow(bound.turn.opRef);
+					const priorTerminalPlanSealed =
+						priorTrigger?.terminal_delivery_id !== null &&
+						priorTrigger?.terminal_delivery_id !== undefined &&
+						terminalPlanMatches(this.#manager.database, bound.turn.opRef, priorTrigger.terminal_delivery_id);
 					this.#manager.database.core.metaDelete(terminalPlanKey(bound.turn.opRef));
 					this.#expirePendingTerminalNotice(bound.turn.triggerMessageId);
-					await bound.lifecycle.onTerminal({ ...bound, text, status: report });
+					await bound.lifecycle.onTerminal({
+						...bound,
+						text,
+						status: report,
+						...(priorTerminalPlanSealed ? { priorTerminalPlanSealed: true } : {}),
+					});
 					sealTerminalPlan(this.#manager.database, bound.turn.opRef);
 				}
 			} else if (!bound.retired || bound.answerWanted) {
@@ -8420,18 +8399,18 @@ class OriginActor {
 					epoch: bound.epoch,
 					repo: this.#manager.repo,
 				};
-				let recoveredText =
+				const recoveredText =
 					(bound.stallHostTerminated ? stalledAnswer(this.#manager.database, owner) : undefined) ??
 					(await this.#recoverFailedTurnAnswer(bound));
 				if (!this.#stillTracked(bound)) return;
-				if (recoveredText !== undefined) {
-					const guarded = await this.#guardTerminalLanguage(bound, recoveredText);
-					if (guarded.requeued) return;
-					recoveredText = guarded.text;
-				}
 				if (bound.lifecycle.onFailure) {
 					// A recovered answer is delivered through the terminal slot like
 					// onTerminal's plan; seal it before completing the trigger (#951).
+					const priorTrigger = this.#manager.database.inbox.turnRow(bound.turn.opRef);
+					const priorTerminalPlanSealed =
+						priorTrigger?.terminal_delivery_id !== null &&
+						priorTrigger?.terminal_delivery_id !== undefined &&
+						terminalPlanMatches(this.#manager.database, bound.turn.opRef, priorTrigger.terminal_delivery_id);
 					this.#manager.database.core.metaDelete(terminalPlanKey(bound.turn.opRef));
 					this.#expirePendingTerminalNotice(bound.turn.triggerMessageId);
 					await bound.lifecycle.onFailure({
@@ -8439,6 +8418,7 @@ class OriginActor {
 						error: terminalError(report, openTool, failedTurnEvidence),
 						status: report,
 						...(recoveredText ? { recoveredText } : {}),
+						...(priorTerminalPlanSealed ? { priorTerminalPlanSealed: true } : {}),
 					});
 					sealTerminalPlan(this.#manager.database, bound.turn.opRef);
 				}
@@ -10062,7 +10042,7 @@ function isStructuredModelNotFoundFailure(error: unknown): boolean {
  */
 function isNonTransientPresetFailure(error: unknown): boolean {
 	const code = sdkStatusErrorCode(error);
-	return code === "invalid_preset" || code === "invalid_input" || code === "internal";
+	return code === "invalid_preset" || code === "invalid_model" || code === "invalid_input" || code === "internal";
 }
 
 /** Keeps raw platform identifiers in SQLite and derives a safe, fixed-length SDK client reference. */

@@ -68,16 +68,25 @@ export function jsonlAuditLog(path: string): AuditLog {
 				if (info.size === 0) return [];
 				const newestFirst: AuditEntry[] = [];
 				let position = info.size;
-				let carry = "";
+				let carry: Buffer = Buffer.alloc(0);
 				const chunk = Buffer.allocUnsafe(Math.min(AUDIT_TAIL_CHUNK_BYTES, info.size));
 				while (position > 0 && newestFirst.length < limit) {
 					const readSize = Math.min(chunk.length, position);
 					position -= readSize;
 					const { bytesRead } = await handle.read(chunk, 0, readSize, position);
 					if (bytesRead <= 0) break;
-					const combined = chunk.subarray(0, bytesRead).toString("utf8") + carry;
-					const lines = combined.split("\n");
-					carry = position > 0 ? (lines.shift() ?? "") : "";
+					// Split on newline bytes first: a chunk edge can fall inside a UTF-8 character.
+					const combined = Buffer.concat([chunk.subarray(0, bytesRead), carry]);
+					const firstBreak = combined.indexOf(0x0a);
+					if (position > 0 && firstBreak === -1) {
+						carry = combined;
+						continue;
+					}
+					carry = position > 0 ? combined.subarray(0, firstBreak) : Buffer.alloc(0);
+					const lines = combined
+						.subarray(position > 0 ? firstBreak + 1 : 0)
+						.toString("utf8")
+						.split("\n");
 					for (let i = lines.length - 1; i >= 0 && newestFirst.length < limit; i--) {
 						const line = lines[i]!.trim();
 						if (line.length === 0) continue;
@@ -86,13 +95,6 @@ export function jsonlAuditLog(path: string): AuditLog {
 						} catch {
 							// A truncated tail line is not a reason to hide the audit trail.
 						}
-					}
-				}
-				if (carry.trim().length > 0 && newestFirst.length < limit) {
-					try {
-						newestFirst.push(JSON.parse(carry.trim()) as AuditEntry);
-					} catch {
-						// Ignore malformed leading fragment.
 					}
 				}
 				return newestFirst;

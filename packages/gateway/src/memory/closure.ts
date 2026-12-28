@@ -249,7 +249,11 @@ export class MemoryClosureQueue {
 			while (this.#pendingLive.length > 0) {
 				const batch = this.#pendingLive.splice(0, this.#maxBatchSize);
 				const eligible: Intent[] = [];
+				const batchIds = new Set<string>();
 				for (const item of batch) {
+					// The same intent may be scheduled more than once before this flush.
+					if (batchIds.has(item.id)) continue;
+					batchIds.add(item.id);
 					const intent = this.#database.memory.get(item.id);
 					if (
 						intent &&

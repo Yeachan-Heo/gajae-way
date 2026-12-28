@@ -16,6 +16,7 @@ import {
 	RuntimeConfigError,
 	validateOriginRef,
 } from "@gajae-gateway/protocol";
+import { validateAgyModelSelection } from "./orchestrator/agy-profiles";
 import { isSqliteJournalMode, SQLITE_JOURNAL_MODES, type SqliteJournalMode } from "./sqlite-journal";
 
 export type { RuntimeConfig } from "@gajae-gateway/protocol";
@@ -26,6 +27,48 @@ export interface CredentialFileReference {
 }
 
 export type GjcModelSelection = string | { readonly preset: string };
+export type GatewayEngine = "gjc" | "agy";
+export type AgyServerMode = "attached" | "embedded";
+export type AgyExecutionMode = "accept-edits" | "auto" | "plan";
+export type AgyEffortLevel = "none" | "low" | "medium" | "high" | "xhigh" | "max";
+export type AgyTransportMode = "per-turn" | "persistent";
+
+export const GATEWAY_ENGINES: readonly GatewayEngine[] = ["gjc", "agy"];
+export const AGY_SERVER_MODES: readonly AgyServerMode[] = ["attached", "embedded"];
+export const AGY_EXECUTION_MODES: readonly AgyExecutionMode[] = ["accept-edits", "auto", "plan"];
+export const AGY_EFFORT_LEVELS: readonly AgyEffortLevel[] = ["none", "low", "medium", "high", "xhigh", "max"];
+export const AGY_TRANSPORT_MODES: readonly AgyTransportMode[] = ["per-turn", "persistent"];
+
+export interface AgyEngineConfig {
+	/** Absolute path to the agy binary; auto-resolved from AGY_EXECUTABLE or PATH when omitted. */
+	readonly executable?: string;
+	/** "attached" uses `agy --server` against the detached shared server; "embedded" uses `--no-server`. Default: "attached". */
+	readonly serverMode?: AgyServerMode;
+	/** Turn transport: per-turn stream-json (default) or persistent bidirectional stream-json worker. */
+	readonly transport?: AgyTransportMode;
+	/** Run agy inside its OS terminal sandbox (`--sandbox`). Default: true. */
+	readonly sandbox?: boolean;
+	/** Agent execution mode passed via `--mode`. Default: "auto". */
+	readonly mode?: AgyExecutionMode;
+	/** Auto-approve tool permissions in headless mode (`--dangerously-skip-permissions`). Default: false. */
+	readonly dangerouslySkipPermissions?: boolean;
+	/** Default reasoning effort passed via `--effort`. */
+	readonly effort?: AgyEffortLevel;
+	/** Extra absolute workspace directories exposed via repeatable `--add-dir`. */
+	readonly addDirs?: readonly string[];
+	/** Optional session-only JSON settings file path passed via `--settings`. */
+	readonly settingsFile?: string;
+	/** Canonical state directory anchoring SQLite broker authority; defaults to `<home>/broker/agy`. */
+	readonly stateDir?: string;
+	/** Disable slash command and skill expansion in print mode (`--disable-slash-commands`). Default: false. */
+	readonly disableSlashCommands?: boolean;
+	/** Attach to an externally managed `agy server` rather than requiring `gajaeway-gateway broker`. Default: false. */
+	readonly attachExternalServer?: boolean;
+}
+
+export interface ResolvedAgyEngineConfig extends AgyEngineConfig {
+	readonly stateDir: string;
+}
 
 /** Upper bound on concurrently bound `work.run` lanes; more are refused with `lane_capacity`. */
 export const DEFAULT_WORK_MAX_LANES = 4;
@@ -33,6 +76,14 @@ export const DEFAULT_WORK_MAX_LANES = 4;
 export const DEFAULT_WORK_IDLE_RETIRE_MS = 6 * 60 * 60_000;
 const WORK_IDLE_RETIRE_MIN_MS = 60_000;
 const WORK_IDLE_RETIRE_MAX_MS = 7 * 24 * 60 * 60_000;
+/**
+ * How long a worker lane attempt may stay in a held awaited-jobs wait before the
+ * gateway aborts it. Matches gjc's default `sdk.promptMaxRuntimeMs` (6h), which
+ * the hold pauses; a held turn gets one more such window before it is failed.
+ */
+export const DEFAULT_WORK_HELD_WAIT_LIMIT_MS = 6 * 60 * 60_000;
+const WORK_HELD_WAIT_LIMIT_MIN_MS = 60_000;
+const WORK_HELD_WAIT_LIMIT_MAX_MS = 7 * 24 * 60 * 60_000;
 /** Wall-clock bound for one completion-check command. */
 export const DEFAULT_COMPLETION_CHECK_TIMEOUT_MS = 30_000;
 const COMPLETION_CHECK_TIMEOUT_MIN_MS = 1_000;
@@ -55,6 +106,7 @@ export interface WorkCompletionCheckConfig {
 export interface WorkLaneConfig {
 	readonly maxLanes?: number;
 	readonly idleRetireMs?: number;
+	readonly heldWaitLimitMs?: number;
 	readonly allowNested?: boolean;
 	readonly commons?: WorkCommonsConfig;
 	readonly completionCheck?: WorkCompletionCheckConfig;
@@ -137,6 +189,20 @@ const GJC_SERVICE_TIERS: readonly GjcServiceTier[] = [
 	"claude-only",
 ];
 
+/**
+ * AGY has no processing-tier control: a turn runs at the model's default
+ * processing tier and the CLI exposes no equivalent of GJC's `service_tier.set`.
+ * These values ask for nothing beyond that default, so the agy engine accepts
+ * them as no-ops. Every other tier would be silently dropped, which is why the
+ * config parser rejects it instead.
+ */
+export const AGY_SERVICE_TIERS: readonly GjcServiceTier[] = ["none", "auto", "default"];
+
+/** True when `tier` would actually take effect on `engine`, or requests no tier change. */
+export function isServiceTierSupportedByEngine(engine: GatewayEngine, tier: GjcServiceTier | undefined): boolean {
+	return tier === undefined || engine !== "agy" || AGY_SERVICE_TIERS.includes(tier);
+}
+
 export interface GatewayConfigFile {
 	readonly schemaVersion: typeof CONFIG_SCHEMA_VERSION;
 	readonly logVerbosity?: "debug" | "info" | "warn" | "error";
@@ -193,8 +259,12 @@ export interface GatewayConfigFile {
 	readonly handoffTargets?: Readonly<Record<string, OriginRef>>;
 	/** Memory-maintenance settings. */
 	readonly memory?: MemoryConfig;
+	/** Runtime engine backing persona, monitor, and work sessions; defaults to `"gjc"`. */
+	readonly engine?: GatewayEngine;
 	/** Optional absolute path override for the broker agent directory. */
 	readonly gjc?: { readonly agentDir?: string } | undefined;
+	/** Configuration for the Antigravity CLI (`agy`) engine when `engine` is `"agy"`. */
+	readonly agy?: AgyEngineConfig | undefined;
 	/** SQLite journal mode; defaults to WAL. */
 	readonly sqlite?: { readonly journalMode?: SqliteJournalMode };
 	/** Chat notices around a stack restart; on unless `enabled` is false. */
@@ -203,6 +273,24 @@ export interface GatewayConfigFile {
 	readonly locale?: "en" | "ko";
 	/** Platform-specific policies. */
 	readonly slack?: SlackGatewayPolicy;
+	/**
+	 * Opt-in mirroring of an agent's thread-root summon answer to its parent channel
+	 * root (round scoring reads only the root; summons arrive in a thread). Unset or
+	 * an empty `channels` map means off: no answer is ever mirrored by default.
+	 * Supported parents accept ordinary channel messages (Slack channels and
+	 * Discord text/announcement channels); Discord forum/media parents are refused.
+	 */
+	readonly threadSummonMirror?: ThreadSummonMirrorConfig;
+}
+
+export interface ThreadSummonMirrorChannelConfig {
+	/** Platform-scoped author ids whose thread-root summon qualifies for mirroring; empty/absent matches nobody. */
+	readonly summonerAuthorIds: readonly string[];
+}
+
+export interface ThreadSummonMirrorConfig {
+	/** Keyed by parent channel conversation id (legacy bare id on Discord, or `platform:id`), same lookup as `channels`. */
+	readonly channels: Readonly<Record<string, ThreadSummonMirrorChannelConfig>>;
 }
 
 export interface SlackGatewayPolicy {
@@ -272,7 +360,9 @@ export interface BotAudienceConfig {
 }
 
 export interface GatewayConfig extends GatewayConfigFile {
+	readonly engine?: GatewayEngine;
 	readonly gjc: { readonly agentDir: string };
+	readonly agy?: ResolvedAgyEngineConfig;
 	readonly home: string;
 	readonly configPath: string;
 	readonly socketPath: string;
@@ -484,6 +574,37 @@ function parseChannels(value: unknown): Readonly<Record<string, ChannelPolicy>> 
 		};
 	}
 	return channels;
+}
+
+function parseThreadSummonMirror(value: unknown): ThreadSummonMirrorConfig | undefined {
+	if (value === undefined) return undefined;
+	const input = requireObject(value, "threadSummonMirror");
+	const known = ["channels"] as const;
+	if (Object.keys(input).some((key) => !known.includes(key as (typeof known)[number])))
+		throw new ConfigError("config_invalid", "threadSummonMirror contains an unknown field");
+	const channelsInput =
+		input.channels === undefined ? {} : requireObject(input.channels, "threadSummonMirror.channels");
+	const channels: Record<string, ThreadSummonMirrorChannelConfig> = {};
+	for (const [conversationId, channel] of Object.entries(channelsInput)) {
+		const item = requireObject(channel, `threadSummonMirror.channels.${conversationId}`);
+		const knownChannelFields = ["summonerAuthorIds"] as const;
+		if (Object.keys(item).some((key) => !knownChannelFields.includes(key as (typeof knownChannelFields)[number])))
+			throw new ConfigError(
+				"config_invalid",
+				`threadSummonMirror.channels.${conversationId} contains an unknown field`,
+			);
+		const summonerAuthorIds = parseStringArray(
+			item.summonerAuthorIds,
+			`threadSummonMirror.channels.${conversationId}.summonerAuthorIds`,
+		);
+		if (summonerAuthorIds.length === 0)
+			throw new ConfigError(
+				"config_invalid",
+				`threadSummonMirror.channels.${conversationId}.summonerAuthorIds must be a non-empty array`,
+			);
+		channels[conversationId] = { summonerAuthorIds };
+	}
+	return { channels };
 }
 
 /** Turn budgets are whole positive counts; 0 would mean "never admit", which `audience` already expresses. */
@@ -727,6 +848,7 @@ function parseWork(value: unknown): WorkLaneConfig {
 			(key) =>
 				key !== "maxLanes" &&
 				key !== "idleRetireMs" &&
+				key !== "heldWaitLimitMs" &&
 				key !== "allowNested" &&
 				key !== "commons" &&
 				key !== "completionCheck",
@@ -734,7 +856,7 @@ function parseWork(value: unknown): WorkLaneConfig {
 	)
 		throw new ConfigError(
 			"config_invalid",
-			"work may only contain maxLanes, idleRetireMs, allowNested, commons, and completionCheck",
+			"work may only contain maxLanes, idleRetireMs, heldWaitLimitMs, allowNested, commons, and completionCheck",
 		);
 	if (
 		input.maxLanes !== undefined &&
@@ -755,10 +877,21 @@ function parseWork(value: unknown): WorkLaneConfig {
 		);
 	if (input.allowNested !== undefined && typeof input.allowNested !== "boolean")
 		throw new ConfigError("config_invalid", "work.allowNested must be a boolean");
+	if (
+		input.heldWaitLimitMs !== undefined &&
+		(!Number.isInteger(input.heldWaitLimitMs) ||
+			(input.heldWaitLimitMs as number) < WORK_HELD_WAIT_LIMIT_MIN_MS ||
+			(input.heldWaitLimitMs as number) > WORK_HELD_WAIT_LIMIT_MAX_MS)
+	)
+		throw new ConfigError(
+			"config_invalid",
+			`work.heldWaitLimitMs must be an integer between ${WORK_HELD_WAIT_LIMIT_MIN_MS} and ${WORK_HELD_WAIT_LIMIT_MAX_MS}`,
+		);
 	const commons = parseWorkCommons(input.commons);
 	return {
 		...(input.maxLanes === undefined ? {} : { maxLanes: input.maxLanes as number }),
 		...(input.idleRetireMs === undefined ? {} : { idleRetireMs: input.idleRetireMs as number }),
+		...(input.heldWaitLimitMs === undefined ? {} : { heldWaitLimitMs: input.heldWaitLimitMs as number }),
 		...(input.allowNested === undefined ? {} : { allowNested: input.allowNested as boolean }),
 		...(commons === undefined ? {} : { commons }),
 		...(input.completionCheck === undefined ? {} : { completionCheck: parseCompletionCheck(input.completionCheck) }),
@@ -937,6 +1070,13 @@ function parseSlackConfig(value: unknown): SlackGatewayPolicy {
 	};
 }
 
+function parseEngine(value: unknown): GatewayEngine | undefined {
+	if (value === undefined) return undefined;
+	if (typeof value !== "string" || !GATEWAY_ENGINES.includes(value as GatewayEngine))
+		throw new ConfigError("config_invalid", `engine must be one of ${GATEWAY_ENGINES.join(", ")}`);
+	return value as GatewayEngine;
+}
+
 function parseGjcConfig(value: unknown): { readonly agentDir?: string } | undefined {
 	if (value === undefined) return undefined;
 	const input = requireObject(value, "gjc");
@@ -949,6 +1089,74 @@ function parseGjcConfig(value: unknown): { readonly agentDir?: string } | undefi
 		return agentDir ? { agentDir } : undefined;
 	}
 	return undefined;
+}
+
+function parseAgyConfig(value: unknown): AgyEngineConfig | undefined {
+	if (value === undefined) return undefined;
+	const section = "agy";
+	const input = requireObject(value, section);
+	const allowed = [
+		"executable",
+		"serverMode",
+		"transport",
+		"sandbox",
+		"mode",
+		"dangerouslySkipPermissions",
+		"effort",
+		"addDirs",
+		"settingsFile",
+		"stateDir",
+		"disableSlashCommands",
+		"attachExternalServer",
+	] as const;
+	if (Object.keys(input).some((key) => !allowed.includes(key as (typeof allowed)[number])))
+		throw new ConfigError("config_invalid", `${section} contains an unknown field`);
+	const executable = optionalString(input.executable, `${section} executable`);
+	if (executable !== undefined && !isAbsolute(executable))
+		throw new ConfigError("config_invalid", `${section} executable must be an absolute path`);
+	const serverMode = optionalString(input.serverMode, `${section} serverMode`);
+	if (serverMode !== undefined && !AGY_SERVER_MODES.includes(serverMode as AgyServerMode))
+		throw new ConfigError("config_invalid", `${section} serverMode must be one of ${AGY_SERVER_MODES.join(", ")}`);
+	const transport = optionalString(input.transport, `${section} transport`);
+	if (transport !== undefined && !AGY_TRANSPORT_MODES.includes(transport as AgyTransportMode))
+		throw new ConfigError("config_invalid", `${section} transport must be one of ${AGY_TRANSPORT_MODES.join(", ")}`);
+	if (input.sandbox !== undefined && typeof input.sandbox !== "boolean")
+		throw new ConfigError("config_invalid", `${section} sandbox must be a boolean`);
+	const mode = optionalString(input.mode, `${section} mode`);
+	if (mode !== undefined && !AGY_EXECUTION_MODES.includes(mode as AgyExecutionMode))
+		throw new ConfigError("config_invalid", `${section} mode must be one of ${AGY_EXECUTION_MODES.join(", ")}`);
+	if (input.dangerouslySkipPermissions !== undefined && typeof input.dangerouslySkipPermissions !== "boolean")
+		throw new ConfigError("config_invalid", `${section} dangerouslySkipPermissions must be a boolean`);
+	const effort = optionalString(input.effort, `${section} effort`);
+	if (effort !== undefined && !AGY_EFFORT_LEVELS.includes(effort as AgyEffortLevel))
+		throw new ConfigError("config_invalid", `${section} effort must be one of ${AGY_EFFORT_LEVELS.join(", ")}`);
+	const addDirs = input.addDirs === undefined ? undefined : parseAbsolutePaths(input.addDirs, `${section} addDirs`);
+	const settingsFile = optionalString(input.settingsFile, `${section} settingsFile`);
+	if (settingsFile !== undefined && !isAbsolute(settingsFile))
+		throw new ConfigError("config_invalid", `${section} settingsFile must be an absolute path`);
+	const stateDir = optionalString(input.stateDir, `${section} stateDir`);
+	if (stateDir !== undefined && !isAbsolute(stateDir))
+		throw new ConfigError("config_invalid", `${section} stateDir must be an absolute path`);
+	if (input.disableSlashCommands !== undefined && typeof input.disableSlashCommands !== "boolean")
+		throw new ConfigError("config_invalid", `${section} disableSlashCommands must be a boolean`);
+	if (input.attachExternalServer !== undefined && typeof input.attachExternalServer !== "boolean")
+		throw new ConfigError("config_invalid", `${section} attachExternalServer must be a boolean`);
+	return {
+		...(executable === undefined ? {} : { executable }),
+		...(serverMode === undefined ? {} : { serverMode: serverMode as AgyServerMode }),
+		...(transport === undefined ? {} : { transport: transport as AgyTransportMode }),
+		...(input.sandbox === undefined ? {} : { sandbox: input.sandbox }),
+		...(mode === undefined ? {} : { mode: mode as AgyExecutionMode }),
+		...(input.dangerouslySkipPermissions === undefined
+			? {}
+			: { dangerouslySkipPermissions: input.dangerouslySkipPermissions }),
+		...(effort === undefined ? {} : { effort: effort as AgyEffortLevel }),
+		...(addDirs === undefined ? {} : { addDirs }),
+		...(settingsFile === undefined ? {} : { settingsFile }),
+		...(stateDir === undefined ? {} : { stateDir }),
+		...(input.disableSlashCommands === undefined ? {} : { disableSlashCommands: input.disableSlashCommands }),
+		...(input.attachExternalServer === undefined ? {} : { attachExternalServer: input.attachExternalServer }),
+	};
 }
 
 function parseSqliteConfig(value: unknown): { readonly journalMode?: SqliteJournalMode } | undefined {
@@ -1000,8 +1208,15 @@ export function parseConfigFile(value: unknown): GatewayConfigFile {
 			"turnTimeoutMs was removed with persistent SDK sessions; use stallTimeoutMs for tail-silence detection (the terminal cutoff uses a separate fixed deadline)",
 		);
 	}
+	const engine = parseEngine(input.engine);
+	const agy = parseAgyConfig(input.agy);
 	const model = parseModel(input.model);
 	const serviceTier = parseServiceTier(input.serviceTier);
+	if (engine === "agy" && !isServiceTierSupportedByEngine(engine, serviceTier))
+		throw new ConfigError(
+			"config_invalid",
+			`serviceTier "${serviceTier}" is not supported by the agy engine: agy has no processing-tier control, so only ${AGY_SERVICE_TIERS.join(", ")} are accepted; remove serviceTier or use one of those`,
+		);
 	const runtime = parseRuntimeConfig(input.runtime);
 	const sqlite = parseSqliteConfig(input.sqlite);
 	const rawSocketPath = optionalString(input.socketPath, "socketPath");
@@ -1045,9 +1260,14 @@ export function parseConfigFile(value: unknown): GatewayConfigFile {
 				}),
 		...(input.monitorCatchUp === undefined ? {} : { monitorCatchUp: parseMonitorCatchUp(input.monitorCatchUp) }),
 		...(input.memory === undefined ? {} : { memory: parseMemory(input.memory) }),
+		...(engine === undefined ? {} : { engine }),
 		...(parseGjcConfig(input.gjc) ? { gjc: parseGjcConfig(input.gjc) } : {}),
+		...(agy === undefined ? {} : { agy }),
 		...(input.locale === undefined ? {} : { locale: parseLocale(input.locale) }),
 		...(input.slack === undefined ? {} : { slack: parseSlackConfig(input.slack) }),
+		...(input.threadSummonMirror === undefined
+			? {}
+			: { threadSummonMirror: parseThreadSummonMirror(input.threadSummonMirror) }),
 	};
 }
 
@@ -1104,12 +1324,15 @@ export async function loadConfig(
 	}
 	const overrides = options.overrides ?? {};
 	const overrideDbPath = parseDbPath(overrides.dbPath, "dbPath");
+	const layout = homeLayout(home);
 	const overrideSocketPath = overrides.socketPath === undefined ? undefined : migrateSocketPath(overrides.socketPath);
 	const socketPath = overrideSocketPath ?? fileConfig.socketPath ?? join(home, "gateway.sock");
 	if (!isAbsolute(socketPath)) throw new ConfigError("config_invalid", "socketPath must be an absolute path");
-	return {
+	const config: GatewayConfig = {
 		...fileConfig,
-		gjc: { ...fileConfig.gjc, agentDir: fileConfig.gjc?.agentDir ?? homeLayout(home).brokerAgentDir },
+		engine: fileConfig.engine ?? "gjc",
+		gjc: { ...fileConfig.gjc, agentDir: fileConfig.gjc?.agentDir ?? layout.brokerAgentDir },
+		agy: { ...fileConfig.agy, stateDir: fileConfig.agy?.stateDir ?? layout.agyStateDir },
 		home,
 		configPath,
 		socketPath,
@@ -1117,6 +1340,12 @@ export async function loadConfig(
 		logVerbosity: overrides.logVerbosity ?? fileConfig.logVerbosity ?? "info",
 		stallTimeoutMs: fileConfig.stallTimeoutMs ?? 120_000,
 	};
+	if (config.engine === "agy" && config.model !== undefined) {
+		const validation = await validateAgyModelSelection(config.model, config.gjc.agentDir);
+		if (!validation.ok) throw new ConfigError("config_invalid", validation.error);
+		return { ...config, model: validation.selection };
+	}
+	return config;
 }
 
 /**
@@ -1138,17 +1367,24 @@ export async function reloadConfig(current: GatewayConfig, overrides: ConfigOver
 	}
 	// The SDK cannot reset a live session to an unspecified GJC default.
 	const modelRemoval = current.model !== undefined && candidate.model === undefined;
+	// Loading for a different candidate engine normalizes `model` for that engine
+	// (for example resolving a GJC profile preset into an AGY selector). The
+	// running engine is restart-required, so publishing that selection live would
+	// hand a selection normalized for the other engine to the active session port.
+	const modelDeferredForEngine =
+		(candidate.engine ?? "gjc") !== (current.engine ?? "gjc") && !Bun.deepEquals(candidate.model, current.model);
+	const modelRestartRequired = modelRemoval || modelDeferredForEngine;
 	const changed = RELOADABLE_FIELDS.filter(
-		(field) => !(field === "model" && modelRemoval) && !Bun.deepEquals(candidate[field], current[field]),
+		(field) => !(field === "model" && modelRestartRequired) && !Bun.deepEquals(candidate[field], current[field]),
 	);
 	const restartRequired: string[] = RESTART_REQUIRED_FIELDS.filter(
 		(field) => !Bun.deepEquals(candidate[field], current[field]),
 	);
-	if (modelRemoval) restartRequired.push("model");
+	if (modelRestartRequired) restartRequired.push("model");
 	const ignored = UNCONSUMED_FIELDS.filter((field) => !Bun.deepEquals(candidate[field], current[field]));
 	const next: Record<string, unknown> = { ...current };
 	for (const field of RELOADABLE_FIELDS) {
-		if (field === "model" && modelRemoval) continue;
+		if (field === "model" && modelRestartRequired) continue;
 		if (candidate[field] === undefined) delete next[field];
 		else next[field] = candidate[field];
 	}
@@ -1161,9 +1397,10 @@ export async function reloadConfig(current: GatewayConfig, overrides: ConfigOver
  * resolved per inbound message), `stallTimeoutMs` (tail liveness alarms) and
  * `sessions` (persona host cap, host retirement, and idle session reset, applied
  * to the next bind and sweep), `model` (applied to inherited sessions at their
- * next turn), and `restartNotice` (read when the next restart drain starts or
- * closes). Removing a configured model requires restart because GJC has no
- * live reset to its unspecified default.
+ * next turn), `restartNotice` (read when the next restart drain starts or
+ * closes), and `threadSummonMirror` (read per terminal reply to decide whether
+ * to mirror a thread-root summon answer). Removing a configured model requires
+ * restart because GJC has no live reset to its unspecified default.
  */
 export const RELOADABLE_FIELDS = [
 	"mentionAllowlist",
@@ -1177,6 +1414,7 @@ export const RELOADABLE_FIELDS = [
 	"restartNotice",
 	"locale",
 	"slack",
+	"threadSummonMirror",
 ] as const;
 
 /** Fields bound to live startup resources and therefore changeable only by restart. */
@@ -1195,7 +1433,9 @@ export const RESTART_REQUIRED_FIELDS = [
 	"monitorCatchUp",
 	"memory",
 	"work",
+	"engine",
 	"gjc",
+	"agy",
 	"sqlite",
 ] as const;
 

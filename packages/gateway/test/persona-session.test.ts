@@ -46,7 +46,6 @@ import {
 	type TailHandle,
 	TailRunner,
 } from "../src/orchestrator/tail-runner";
-import { languageGuardRetryMetaKey, languageRewriteDirectiveMetaKey } from "../src/server/language-guard";
 import { KO_CATALOG } from "../src/server/localization";
 import { BrokerAuthorityError, Store } from "../src/store";
 import { BROKER_PROMPT_BUSY_REFUSAL } from "../src/store/groups/bindings";
@@ -6944,6 +6943,20 @@ class IdleClosedHostPort extends ScriptedSessionPort {
 	}
 }
 
+/** A closed host the broker has also dropped from its index (disowned). */
+class ForgottenSessionPort extends IdleClosedHostPort {
+	forgotten = false;
+	override async liveness(input: { sessionId: string; repo: string }) {
+		if (this.forgotten && this.closed.has(input.sessionId)) return { live: undefined, disowned: true };
+		return await super.liveness(input);
+	}
+	override async ensureSessionPrincipal(input: Parameters<ScriptedSessionPort["ensureSessionPrincipal"]>[0]) {
+		await super.ensureSessionPrincipal(input);
+		if (this.forgotten && this.closed.has(input.sessionId))
+			throw new Error(`cannot refresh session ${input.sessionId}: saved authority is unavailable`);
+	}
+}
+
 async function idleClosedHarness() {
 	const port = new IdleClosedHostPort({ onBind: (input) => `session-e${input.epoch}` });
 	const logs: string[] = [];
@@ -7030,6 +7043,103 @@ test("가8: a deleted saved session is never resumed", async () => {
 	// No prompt was sent (#675): the trigger is back to plain pending, never bound forever.
 	expect(database!.inbox.turnRow(opRef)).toBeUndefined();
 	expect(database!.inbox.pendingOldest(KEY)).toMatchObject({ message_id: "after-idle", turn_state: null });
+});
+
+test("a stored session the broker no longer indexes is replaced instead of refusing every message", async () => {
+	const port = new ForgottenSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	const terminal: string[] = [];
+	await harness(port, { terminal: (text) => terminal.push(text) });
+	enqueue("before-idle", "earlier conversation");
+	await manager!.notifyInbound(KEY);
+	await eventually(() => port.sends.length === 1, "first turn did not start");
+	const first = port.sends[0]!;
+	port.complete(first.opRef, "earlier answer");
+	await eventually(() => terminal.length === 1, "first turn did not finish");
+	port.closed.add(first.sessionId);
+	port.forgotten = true;
+	for (const tail of port.tailsOf(first.sessionId)) await tail.close();
+	// BrokerSessionPort.bind rotates the epoch when the broker disowns the stored session.
+	const bind = port.bind;
+	port.bind = async (input) => {
+		const epoch = database!.transaction((tx) => database!.bindings.rotateEpoch(tx, input.originKey));
+		return await bind({ ...input, epoch });
+	};
+
+	enqueue("weeks-later", "아직 있어?");
+	await manager!.notifyInbound(KEY).catch(() => undefined);
+	await eventually(() => port.sends.length === 2, "message to a forgotten session was not sent");
+	const replacement = port.sends[1]!;
+	expect(replacement).toMatchObject({ sessionId: "session-e1", text: "아직 있어?" });
+	expect(port.resumeCalls).toBe(0);
+	const effectiveEpoch = database!.bindings.getSessionRecord(KEY)?.epoch;
+	expect(effectiveEpoch).toBe(1);
+	expect(database!.inbox.turnRow(replacement.opRef)).toMatchObject({
+		turn_epoch: effectiveEpoch,
+		bound_session_id: replacement.sessionId,
+	});
+	port.complete(replacement.opRef, "네");
+	await eventually(() => terminal.length === 2, "replacement turn did not deliver");
+});
+
+test("a disowned-session replacement persists the rotated epoch and survives restart recovery", async () => {
+	const port = new ForgottenSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	const terminal: string[] = [];
+	await harness(port, { terminal: (text) => terminal.push(text) });
+	enqueue("before-idle", "earlier conversation");
+	await manager!.notifyInbound(KEY);
+	await eventually(() => port.sends.length === 1, "first turn did not start");
+	const first = port.sends[0]!;
+	port.complete(first.opRef, "earlier answer");
+	await eventually(() => terminal.length === 1, "first turn did not finish");
+	port.closed.add(first.sessionId);
+	port.forgotten = true;
+	for (const tail of port.tailsOf(first.sessionId)) await tail.close();
+	// BrokerSessionPort.bind rotates the epoch when the broker disowns the stored session.
+	const bind = port.bind;
+	port.bind = async (input) => {
+		const epoch = database!.transaction((tx) => database!.bindings.rotateEpoch(tx, input.originKey));
+		return await bind({ ...input, epoch });
+	};
+
+	enqueue("weeks-later", "아직 있어?");
+	await manager!.notifyInbound(KEY).catch(() => undefined);
+	await eventually(() => port.sends.length === 2, "message to a forgotten session was not sent");
+	const replacement = port.sends[1]!;
+	const replacementEpoch = database!.bindings.getSessionRecord(KEY)?.epoch;
+	expect(replacement).toMatchObject({ sessionId: "session-e1", text: "아직 있어?" });
+	expect(replacementEpoch).toBe(1);
+	await eventually(
+		() => database!.inbox.turnRow(replacement.opRef)?.turn_state === "accepted",
+		"replacement turn was not accepted before restart",
+	);
+	expect(database!.inbox.turnRow(replacement.opRef)).toMatchObject({
+		turn_epoch: replacementEpoch,
+		bound_session_id: replacement.sessionId,
+	});
+	await manager!.stop();
+
+	const recoveredTerminal: string[] = [];
+	manager = new PersonaSessionManager({
+		database: database!,
+		port,
+		instanceId: "instance-test",
+		repo: join(home, "workspace"),
+		onTurnStart: ({ trigger }) => ({
+			text: trigger.body,
+			onTerminal: ({ text }) => {
+				recoveredTerminal.push(text);
+			},
+		}),
+	});
+	await manager.recover();
+	port.complete(replacement.opRef, "재시작 후에도 답한다");
+	await manager.tick(KEY);
+	await eventually(
+		() => recoveredTerminal.length === 1,
+		"recovered replacement turn did not deliver its terminal answer",
+	);
+	expect(recoveredTerminal).toEqual(["재시작 후에도 답한다"]);
+	expect(database!.inbox.turnRow(replacement.opRef)).toMatchObject({ state: "done", turn_state: "done" });
 });
 
 test("가8: a deleted closed binding is not resumed before the send either", async () => {
@@ -9438,7 +9548,7 @@ test("preset transient model.set failures still retry instead of terminating imm
 	);
 });
 
-for (const errorCode of ["invalid_preset", "internal"] as const) {
+for (const errorCode of ["invalid_preset", "invalid_model", "internal"] as const) {
 	test(`preset model failure with ${errorCode} code ends after MAX_PRESET_FAILURE_ATTEMPTS with one notice`, async () => {
 		const preset = { preset: `preset-${errorCode}` };
 		class PresetFailurePort extends ScriptedSessionPort {
@@ -9617,153 +9727,4 @@ test("a recovered legacy active turn holds steering until its principal can be r
 	await eventually(() => port.sends.length === 2, "follow-up was not dispatched after principal refresh");
 	expect(port.steers).toHaveLength(0);
 	expect(port.sends[1]!.text).toContain("follow up while active");
-});
-
-test("language guard holds a Japanese lane-report reply and requests one Korean rewrite", async () => {
-	const port = new ScriptedSessionPort();
-	const delivered: string[] = [];
-	await harness(port, {
-		terminal: (text) => {
-			delivered.push(text);
-			return true;
-		},
-	});
-	enqueue("ko-human", "안녕하세요. 작업 시작해 주세요.");
-	await manager!.notifyInbound(KEY);
-	await eventually(() => port.sends.length === 1, "initial human turn did not start");
-	const humanSend = port.sends[0]!;
-	port.complete(humanSend.opRef, "알겠습니다. 진행하겠습니다.");
-	await manager!.tick(KEY);
-	await eventually(
-		() => database!.inbox.turnRow(humanSend.opRef)?.turn_state === "done" && delivered.length === 1,
-		"human turn did not settle",
-	);
-
-	enqueue("lane-report", "[lane child] completed: result", "lane_report");
-	await manager!.notifyInbound(KEY);
-	await eventually(() => port.sends.length === 2, "lane report turn did not start");
-	const reportSend = port.sends[1]!;
-	port.complete(reportSend.opRef, "修正内容と判定結果の独立確認も始めました。目安は5〜10分です。");
-	await manager!.tick(KEY);
-	await eventually(() => port.sends.length === 3, "rewrite was not requested for the Japanese lane-report reply");
-	expect(delivered).toEqual(["알겠습니다. 진행하겠습니다."]);
-	expect(database!.core.metaGet(languageRewriteDirectiveMetaKey(KEY, "lane-report"))).toContain(
-		"Rewrite that reply now in Korean only",
-	);
-	expect(database!.core.metaGet(languageGuardRetryMetaKey(KEY, "lane-report"))).toBe("1");
-
-	const rewriteSend = port.sends[2]!;
-	port.complete(rewriteSend.opRef, "수정 내용과 판정 결과를 확인했고, 5~10분 정도 걸립니다.");
-	await manager!.tick(KEY);
-	await eventually(() => delivered.length === 2, "rewritten Korean reply was not delivered");
-	expect(delivered[1]).toContain("수정 내용");
-	expect(database!.core.metaGet(languageGuardRetryMetaKey(KEY, "lane-report"))).toBeUndefined();
-	expect(database!.core.metaGet(languageRewriteDirectiveMetaKey(KEY, "lane-report"))).toBeUndefined();
-});
-
-test("language guard withholds a still-Japanese rewrite with a visible Korean notice", async () => {
-	const port = new ScriptedSessionPort();
-	const delivered: string[] = [];
-	await harness(port, {
-		terminal: (text) => {
-			delivered.push(text);
-			return true;
-		},
-	});
-	enqueue("ko-fallback", "한국어로 답해 주세요.");
-	await manager!.notifyInbound(KEY);
-	await eventually(() => port.sends.length === 1, "first turn did not start");
-	port.complete(port.sends[0]!.opRef, "修正内容と判定結果の独立確認も始めました。");
-	await manager!.tick(KEY);
-	await eventually(() => port.sends.length === 2, "rewrite was not requested");
-	port.complete(port.sends[1]!.opRef, "確認はまだ終わっていません。");
-	await manager!.tick(KEY);
-	await eventually(() => delivered.length === 1, "fallback notice was not delivered");
-	expect(port.sends).toHaveLength(2);
-	expect(delivered[0]).toBe(KO_CATALOG["reply.withheld.language"]);
-	expect(delivered[0]).not.toContain("確認");
-});
-
-test("language guard does not rewrite a turn that already used tools", async () => {
-	const port = new ScriptedSessionPort();
-	const delivered: string[] = [];
-	await harness(port, {
-		terminal: (text) => {
-			delivered.push(text);
-			return true;
-		},
-	});
-	enqueue("ko-tool", "한국어로 작업해 주세요.");
-	await manager!.notifyInbound(KEY);
-	await eventually(() => port.sends.length === 1, "first turn did not start");
-	const send = port.sends[0]!;
-	port.emitTool(send.sessionId, { toolName: "bash" });
-	port.emitToolEnd(send.sessionId, "bash");
-	await Bun.sleep(10);
-	port.complete(send.opRef, "修正内容と判定結果の独立確認も始めました。");
-	await manager!.tick(KEY);
-	await eventually(() => delivered.length === 1, "fallback notice was not delivered");
-	expect(port.sends).toHaveLength(1);
-	expect(delivered[0]).toBe(KO_CATALOG["reply.withheld.language"]);
-});
-
-test("language guard withholds instead of requeuing after relay loss hides tool evidence", async () => {
-	const port = new ScriptedSessionPort();
-	const delivered: string[] = [];
-	const logs: string[] = [];
-	await harness(
-		port,
-		{
-			terminal: (text) => {
-				delivered.push(text);
-				return true;
-			},
-		},
-		(line) => logs.push(line),
-	);
-	enqueue("ko-relay-lost-tool", "한국어로 작업해 주세요.");
-	await manager!.notifyInbound(KEY);
-	await eventually(() => port.sends.length === 1, "first turn did not start");
-	const send = port.sends[0]!;
-	// The relay drops before any tool_execution_start reaches the gateway. The host
-	// still executes an external tool after the loss; no tool evidence reaches the
-	// tail, so only tailEvidenceUnavailable records that the evidence is gone.
-	port.loseRelay(send.opRef);
-	await eventually(
-		() => logs.some((line) => line.includes("reason=relay_lost_mid_turn")),
-		"relay loss was not observed",
-	);
-	for (const tail of port.tailsOf(send.sessionId)) await tail.close();
-	port.emitTool(send.sessionId, { toolName: "bash" });
-	port.seedOperation(send.opRef, send.sessionId, "terminal_ok", "修正内容と判定結果の独立確認も始めました。");
-	await manager!.tick(KEY);
-	await eventually(() => delivered.length === 1, "withheld notice was not delivered");
-	expect(port.sends).toHaveLength(1);
-	expect(delivered[0]).toBe(KO_CATALOG["reply.withheld.language"]);
-	expect(logs.some((line) => line.includes("language_guard_violation") && line.includes("action=withhold"))).toBe(true);
-});
-
-test("withheld notice follows the latest human message language instead of the older trigger", async () => {
-	const port = new ScriptedSessionPort();
-	const delivered: string[] = [];
-	await harness(port, {
-		terminal: (text) => {
-			delivered.push(text);
-			return true;
-		},
-	});
-	enqueue("en-trigger", "Please check the result.");
-	await manager!.notifyInbound(KEY);
-	await eventually(() => port.sends.length === 1, "first turn did not start");
-	enqueue("ko-steer", "한국어로 답해 주세요.");
-	await manager!.notifyInbound(KEY);
-	await eventually(() => port.steers.length === 1, "Korean steer was not delivered");
-	port.complete(port.sends[0]!.opRef, "修正内容と判定結果の独立確認も始めました。");
-	await manager!.tick(KEY);
-	await eventually(() => port.sends.length === 2, "rewrite was not requested");
-	port.complete(port.sends[1]!.opRef, "確認はまだ終わっていません。");
-	await manager!.tick(KEY);
-	await eventually(() => delivered.length === 1, "fallback notice was not delivered");
-	expect(port.sends).toHaveLength(2);
-	expect(delivered[0]).toBe(KO_CATALOG["reply.withheld.language"]);
 });

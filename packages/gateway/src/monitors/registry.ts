@@ -16,6 +16,20 @@ import {
 	type TriggerSpec,
 	validateOriginRef,
 } from "@gajae-gateway/protocol";
+import {
+	AGY_SERVICE_TIERS,
+	type GatewayEngine,
+	type GjcModelSelection,
+	type GjcServiceTier,
+	isServiceTierSupportedByEngine,
+} from "../config";
+import { validateAgyModelSelectionSync } from "../orchestrator/agy-profiles";
+import { sanitizeDiagnostic } from "../orchestrator/rebind";
+import {
+	monitorRepoFollowupTokens,
+	normalizeRepositoryIdentity,
+	repositoryTokenMatchesIdentity,
+} from "../repository-identity";
 import type { Store } from "../store";
 import type { MonitorCronState } from "../store/groups/monitors";
 import { coverageEnabledKey, coverageInterval } from "../store/monitor-coverage";
@@ -188,6 +202,8 @@ function watcherCheckpointEligibility(source: string): WatcherCheckpointEligibil
 	}
 }
 const monitorReportToProvenanceMetaKey = (monitorId: string) => `monitor_report_to_provenance:${monitorId}`;
+const monitorCanonicalRepositoryProvenanceMetaKey = (monitorId: string) =>
+	`monitor_canonical_repository_provenance:${monitorId}`;
 
 type ReportToProvenance = "follow" | "null";
 
@@ -252,13 +268,37 @@ function legacyPublication(target: MonitorSpec["channelTarget"]): MonitorPublica
 
 export class MonitorRegistry {
 	readonly #database: Store;
-	constructor(database: Store) {
+	readonly #engine: GatewayEngine;
+	readonly #agentDir: string | undefined;
+	constructor(database: Store, options: { readonly engine?: GatewayEngine; readonly agentDir?: string } = {}) {
 		this.#database = database;
+		this.#engine = options.engine ?? "gjc";
+		this.#agentDir = options.agentDir;
 	}
-	add(spec: MonitorSpec): MonitorRecord {
+	#validateEngineOverrides(spec: MonitorSpec): void {
+		if (this.#engine !== "agy") return;
+		if (!isServiceTierSupportedByEngine(this.#engine, spec.serviceTier))
+			throw new Error(
+				`monitor serviceTier "${spec.serviceTier}" is not supported by the agy engine; only ${AGY_SERVICE_TIERS.join(", ")} are accepted`,
+			);
+		if (spec.model !== undefined) {
+			const validation = validateAgyModelSelectionSync(spec.model as GjcModelSelection, this.#agentDir);
+			if (!validation.ok) throw new Error(`monitor model is not supported by the agy engine: ${validation.error}`);
+		}
+	}
+	add(
+		spec: MonitorSpec,
+		options: {
+			/** Only an explicit server-derived operator authority grants canonical repository scope. */
+			readonly canonicalRepositoryAuthority?: boolean;
+		} = {},
+	): MonitorRecord {
+		if (options.canonicalRepositoryAuthority !== true && spec.canonicalRepository !== undefined)
+			throw new Error("monitor canonicalRepository requires operator authority");
 		const createdAt = new Date().toISOString();
 		const normalizedTrigger = normalizeWatcherTrigger(spec.trigger);
 		validateSpec(normalizedTrigger === spec.trigger ? spec : { ...spec, trigger: normalizedTrigger });
+		this.#validateEngineOverrides(spec);
 		if (normalizedTrigger.kind === "cron") {
 			validateCronSchedule(normalizedTrigger.schedule, normalizedTrigger.timezone);
 			validateCronCheckpointReachability(normalizedTrigger, createdAt);
@@ -270,6 +310,10 @@ export class MonitorRegistry {
 					? { ...normalizedTrigger, timezone: normalizedTrigger.timezone ?? localTimezone() }
 					: normalizedTrigger;
 		const instruction = spec.instruction?.trim() || undefined;
+		const canonicalRepository =
+			spec.canonicalRepository === undefined ? undefined : normalizeRepositoryIdentity(spec.canonicalRepository);
+		if (spec.canonicalRepository !== undefined && canonicalRepository === undefined)
+			throw new Error("monitor canonicalRepository must identify a canonical repository identity");
 		const procedureFiles = spec.procedureFiles?.length ? spec.procedureFiles.map((file) => file.trim()) : undefined;
 		const reportTo = spec.reportTo !== undefined ? spec.reportTo : defaultReportTo(spec.channelTarget);
 		const publication = spec.publication ?? legacyPublication(spec.channelTarget);
@@ -282,6 +326,7 @@ export class MonitorRegistry {
 			enabled: spec.enabled ?? true,
 			changeOnlyPolicy: spec.changeOnlyPolicy ?? false,
 			instruction,
+			canonicalRepository,
 			procedureFiles,
 			reportTo,
 			publication,
@@ -291,6 +336,8 @@ export class MonitorRegistry {
 		const persistedCreatedAt = this.#database.transaction((tx) => {
 			const reportToKey = monitorReportToMetaKey(record.monitorId);
 			const provenanceKey = monitorReportToProvenanceMetaKey(record.monitorId);
+			const canonicalProvenanceKey = monitorCanonicalRepositoryProvenanceMetaKey(record.monitorId);
+			if (canonicalRepository !== undefined) this.#database.core.metaSet(canonicalProvenanceKey, "operator");
 			if (record.continuousCoverage) this.#database.core.metaSet(coverageEnabledKey(record.monitorId), "true");
 			const insertedAt = this.#database.monitors.create(tx, {
 				id: record.monitorId,
@@ -308,6 +355,7 @@ export class MonitorRegistry {
 				procedureFilesJson: procedureFiles ? JSON.stringify(procedureFiles) : null,
 				publicationJson,
 				changeOnlyPolicy: record.changeOnlyPolicy,
+				canonicalRepository: canonicalRepository ?? null,
 			});
 			if (spec.reportTo !== undefined) {
 				this.#database.core.metaSet(reportToKey, JSON.stringify(spec.reportTo));
@@ -443,6 +491,10 @@ export class MonitorRegistry {
 		if (!params || typeof params !== "object" || typeof params.monitorId !== "string" || !params.monitorId)
 			throw new Error("monitorId is required");
 		const { monitorId, schedule, ...patch } = params;
+		if (Object.hasOwn(patch, "canonicalRepository"))
+			throw new Error(
+				"monitor canonicalRepository is immutable for an existing monitor; create a new monitor ID to bind or change repository scope",
+			);
 		for (const field of Object.keys(patch))
 			if (!MONITOR_UPDATE_FIELDS.has(field)) throw new Error(`unknown monitor update field: ${field}`);
 		if (schedule !== undefined && typeof schedule !== "string") throw new Error("monitor schedule must be a string");
@@ -478,6 +530,7 @@ export class MonitorRegistry {
 			const instruction = Object.hasOwn(patch, "instruction")
 				? patch.instruction?.trim() || undefined
 				: current.instruction;
+			const canonicalRepository = current.canonicalRepository;
 			if (patch.procedureFiles !== undefined) validateProcedureFiles(patch.procedureFiles);
 			const procedureFiles = Object.hasOwn(patch, "procedureFiles")
 				? patch.procedureFiles?.length
@@ -522,12 +575,14 @@ export class MonitorRegistry {
 				...routing,
 				trigger,
 				instruction,
+				canonicalRepository,
 				procedureFiles,
 				contextRollTokens,
 				reportTo,
 			};
 			if (typeof updated.enabled !== "boolean") throw new Error("monitor enabled must be a boolean");
 			validateSpec(updated);
+			this.#validateEngineOverrides(updated);
 			// Never persist the inferred mode as an explicit publication on unrelated edits.
 			const publicationJson =
 				patch.publication !== undefined
@@ -615,11 +670,14 @@ export class MonitorRegistry {
 				procedureFilesJson: procedureFiles ? JSON.stringify(procedureFiles) : null,
 				publicationJson,
 				changeOnlyPolicy: updated.changeOnlyPolicy,
+				canonicalRepository: canonicalRepository ?? null,
 			});
 			if (!persisted) return undefined;
 			const coverageKey = coverageEnabledKey(current.monitorId);
 			if (updated.continuousCoverage) this.#database.core.metaSet(coverageKey, "true");
 			else this.#database.core.metaDelete(coverageKey);
+			const canonicalProvenanceKey = monitorCanonicalRepositoryProvenanceMetaKey(current.monitorId);
+			if (canonicalRepository === undefined) this.#database.core.metaDelete(canonicalProvenanceKey);
 			if (binding !== undefined) {
 				if (binding.raw === null) this.#database.core.metaDelete(reportToKey);
 				else this.#database.core.metaSet(reportToKey, binding.raw);
@@ -659,9 +717,10 @@ export class MonitorRegistry {
 			this.#database.core.metaDelete(monitorWatcherMetaKey(monitorId));
 			this.#database.core.metaDelete(monitorCoverageSourcesMetaKey(monitorId));
 			this.#database.core.metaDelete(monitorReportToProvenanceMetaKey(monitorId));
+			this.#database.core.metaDelete(monitorCanonicalRepositoryProvenanceMetaKey(monitorId));
 			this.#database.core.metaDelete(monitorPendingSessionResetKey(monitorId));
 			// Roll intents expire with the monitor; retired hosts remain owned until safely closed.
-			for (const prefix of ["monitor_context_budget_arm:", "monitor_roll_handoff:"]) {
+			for (const prefix of ["monitor_context_budget_arm:", "monitor_roll_handoff:", "monitor_terminal_rebind_arm:"]) {
 				for (const key of this.#database.core.metaKeysInRange(prefix, `${prefix}\uffff`)) {
 					try {
 						const originKey = key.slice(prefix.length);
@@ -803,6 +862,82 @@ export class MonitorRegistry {
 	}
 }
 
+/** Validates persisted monitor overrides for AGY cutover and clears ones the
+ * active engine cannot serve. Monitor records, unlike conversation overrides,
+ * are engine-local assignments; leaving an incompatible model or serviceTier in
+ * place fails every dispatch before authoring starts. */
+export function reconcileAgyMonitorOverrides(
+	database: Store,
+	agentDir: string | undefined,
+	log?: (line: string) => void,
+): { readonly checked: number; readonly clearedTiers: number; readonly clearedModels: number } {
+	let checked = 0;
+	let clearedTiers = 0;
+	let clearedModels = 0;
+	for (const row of database.monitors.rows()) {
+		checked += 1;
+		let nextServiceTier = row.service_tier;
+		let nextModelJson = row.model_json;
+		if (row.service_tier !== null && !isServiceTierSupportedByEngine("agy", row.service_tier as GjcServiceTier)) {
+			nextServiceTier = null;
+			clearedTiers += 1;
+			log?.(
+				`agy_monitor_override_cleared monitor=${row.monitor_id} field=serviceTier reason=${sanitizeDiagnostic(row.service_tier)}`,
+			);
+		}
+		if (row.model_json !== null) {
+			let selection: GjcModelSelection | undefined;
+			try {
+				const parsed: unknown = JSON.parse(row.model_json);
+				if (typeof parsed === "string" && parsed.trim() !== "") selection = parsed;
+				else if (
+					parsed !== null &&
+					typeof parsed === "object" &&
+					!Array.isArray(parsed) &&
+					Object.keys(parsed).length === 1 &&
+					typeof (parsed as { preset?: unknown }).preset === "string" &&
+					(parsed as { preset: string }).preset.trim() !== ""
+				)
+					selection = parsed as GjcModelSelection;
+			} catch {
+				selection = undefined;
+			}
+			const validation =
+				selection === undefined
+					? { ok: false as const, error: "monitor model is not a valid selection" }
+					: validateAgyModelSelectionSync(selection, agentDir);
+			if (!validation.ok) {
+				nextModelJson = null;
+				clearedModels += 1;
+				log?.(
+					`agy_monitor_override_cleared monitor=${row.monitor_id} field=model reason=${sanitizeDiagnostic(validation.error)}`,
+				);
+			}
+		}
+		if (nextServiceTier === row.service_tier && nextModelJson === row.model_json) continue;
+		database.transaction((tx) => {
+			database.monitors.update(tx, {
+				id: row.monitor_id,
+				name: row.name,
+				triggerJson: row.trigger_json,
+				eventTypesJson: row.event_types_json,
+				burstPolicy: row.burst_policy,
+				channelTargetJson: row.channel_target_json,
+				enabled: row.enabled === 1,
+				instruction: row.instruction,
+				modelJson: nextModelJson,
+				serviceTier: nextServiceTier,
+				procedureFilesJson: row.procedure_files_json,
+				contextRollTokens: row.context_roll_tokens,
+				publicationJson: row.publication_json,
+				changeOnlyPolicy: row.change_only_policy === 1,
+				canonicalRepository: row.canonical_repository,
+			});
+		});
+	}
+	return { checked, clearedTiers, clearedModels };
+}
+
 function rowToRecord(
 	row: ReturnType<Store["monitors"]["rows"]>[number],
 	reportToJson?: string,
@@ -838,6 +973,7 @@ function rowToRecord(
 					: parseReportToBinding(reportToJson),
 		publication: row.publication_json === null ? legacyPublication(channelTarget) : JSON.parse(row.publication_json),
 		changeOnlyPolicy: Boolean(row.change_only_policy),
+		canonicalRepository: row.canonical_repository ?? undefined,
 		createdAt: row.created_at,
 	};
 	validateSpec(record, { checkCoverageCheckpoints });
@@ -955,6 +1091,18 @@ export function validateSpec(spec: MonitorSpec, options: { checkCoverageCheckpoi
 		throw new Error("monitor contextRollTokens is invalid");
 	if (spec.changeOnlyPolicy !== undefined && typeof spec.changeOnlyPolicy !== "boolean")
 		throw new Error("monitor changeOnlyPolicy must be a boolean");
+	if (spec.canonicalRepository !== undefined) {
+		if (typeof spec.canonicalRepository !== "string")
+			throw new Error("monitor canonicalRepository must identify a canonical repository identity");
+		const identity = normalizeRepositoryIdentity(spec.canonicalRepository);
+		if (identity === undefined)
+			throw new Error("monitor canonicalRepository must identify a canonical repository identity");
+		const tokens = monitorRepoFollowupTokens(spec.name, Array.isArray(spec.eventTypes) ? spec.eventTypes : []);
+		if (tokens.length === 0)
+			throw new Error("monitor canonicalRepository requires a repo-followup monitor name or event type");
+		if (!tokens.every((token) => repositoryTokenMatchesIdentity(token, identity)))
+			throw new Error("monitor canonicalRepository must agree with every repo-followup token");
+	}
 	if (spec.instruction !== undefined) {
 		if (typeof spec.instruction !== "string") throw new Error("monitor instruction must be a string");
 		if (spec.instruction.length > MONITOR_INSTRUCTION_MAX_LENGTH)

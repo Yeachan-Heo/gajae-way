@@ -7,7 +7,7 @@ import { inspectSession, listSessions, parseEnvelope } from "@gajae-gateway/subs
 import { GlobalGjcClient, type SpawnFn } from "../src/orchestrator/broker";
 import { locateSavedTranscript } from "../src/orchestrator/failed-turn-evidence";
 import { isSessionGoneCode, isVerifiedGjcVersion, VERIFIED_GJC_THROUGH } from "../src/orchestrator/gjc-contract";
-import { parseRunningJobs } from "../src/orchestrator/session-port";
+import { parseRunningJobs, parseSessionExitReceipt } from "../src/orchestrator/session-port";
 import { TailRunner } from "../src/orchestrator/tail-runner";
 import { type LiveBroker, superviseLiveBroker } from "./live-broker";
 
@@ -377,6 +377,26 @@ liveTest(
 			expect(status.status).toEqual({ status: "unknown", receiptState: "unknown" });
 			await close();
 			expect(await inspect()).toMatchObject({ sessionId, live: false });
+			// The first release with durable exit receipts is past the 0.23 pin, so this is
+			// the only check of the gateway's parser against receipts a real broker wrote.
+			const receiptCall = async (operation: string, input: Record<string, unknown>) =>
+				parseEnvelope<{ receipt?: unknown; acknowledged?: boolean }>(
+					await activeClient.cli(
+						["sdk", "session", "raw", "global", "--op", operation, "--json-input", JSON.stringify(input)],
+						{ timeoutMs: 30_000 },
+					),
+					operation,
+				);
+			const exited = { sessionId, hostIncarnation: originalHost.hostIncarnation };
+			const receipt = parseSessionExitReceipt((await receiptCall("session.exit_receipt", exited)).receipt, sessionId);
+			expect(receipt).toMatchObject(exited);
+			expect(
+				(await receiptCall("session.acknowledge_exit_receipt", { sessionId, receiptId: receipt!.receiptId }))
+					.acknowledged,
+			).toBe(true);
+			expect(
+				parseSessionExitReceipt((await receiptCall("session.exit_receipt", exited)).receipt, sessionId),
+			).toBeUndefined();
 			const sessionPath = await locateSavedTranscript(agentDir, sessionId);
 			expect(typeof sessionPath).toBe("string");
 			expect(

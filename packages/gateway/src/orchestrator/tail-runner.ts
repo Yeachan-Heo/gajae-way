@@ -46,6 +46,7 @@ export type TailEventKind =
 	| "tool_execution_end"
 	| "activity"
 	| "progress"
+	| "notice"
 	| "unknown";
 
 /**
@@ -81,6 +82,12 @@ export interface TailFrame {
 	/** Host correlation, present on every frame the host attributes to a turn. */
 	readonly commandId?: string;
 	readonly turnId?: string;
+	/**
+	 * True when the correlation came only from provisional first-frame adoption
+	 * rather than an authoritative seed or correlate. Provisional adoption cannot
+	 * independently prove a recovered operation's execution ended.
+	 */
+	readonly correlationProvisional?: boolean;
 	/** Stable host identity of the underlying message/tool call, when it carries one. */
 	readonly eventId?: string;
 	readonly payload: Record<string, unknown>;
@@ -494,6 +501,8 @@ export class TailRunner {
 					if (settled) return;
 					settled = true;
 					signal?.removeEventListener("abort", onAbort);
+					const queued = this.#waiters.indexOf(wake, this.#waiterHead);
+					if (queued !== -1) this.#waiters[queued] = undefined;
 					reject(signal?.reason);
 				};
 				this.#waiters.push(wake);
@@ -599,6 +608,7 @@ class ManagedTailHandle implements TailHandle {
 	#deliveries: Promise<void> = Promise.resolve();
 	#opRef: string | undefined;
 	#correlation: TurnCorrelation = {};
+	#authoritativeCorrelation = false;
 	readonly #previousCommandIds = new Set<string>();
 	readonly #previousTurnIds = new Set<string>();
 	#droppedForeign = 0;
@@ -661,6 +671,7 @@ class ManagedTailHandle implements TailHandle {
 		}
 		this.#opRef = opRef;
 		this.#correlation = { ...correlation };
+		this.#authoritativeCorrelation = correlation.commandId !== undefined || correlation.turnId !== undefined;
 		this.#droppedForeign = 0;
 		// Register providers only on the turn-owning relay, and only once per relay
 		if (this.#stream && this.#stream !== this.#streamWithRegisteredProviders) {
@@ -670,6 +681,7 @@ class ManagedTailHandle implements TailHandle {
 
 	correlate(opRef: string, correlation: TurnCorrelation): void {
 		if (this.#opRef !== opRef) return;
+		if (correlation.commandId !== undefined || correlation.turnId !== undefined) this.#authoritativeCorrelation = true;
 		this.#correlation = {
 			...(this.#correlation.commandId ? { commandId: this.#correlation.commandId } : {}),
 			...(this.#correlation.turnId ? { turnId: this.#correlation.turnId } : {}),
@@ -1121,6 +1133,8 @@ class ManagedTailHandle implements TailHandle {
 					"warn",
 				);
 			return;
+		} else if (!this.#authoritativeCorrelation) {
+			frame = { ...frame, correlationProvisional: true };
 		}
 		// Only the turn's own activity moves the stall clock: hello, request
 		// replies, unrelated notifications and uncorrelated lifecycle/idle
@@ -1416,6 +1430,18 @@ function decodeEvent(kind: string, event: Record<string, unknown>, correlation: 
 			idle: false,
 		};
 	}
+	// gjc streams only its awaited-jobs hold notices (`awaited-jobs-wait`,
+	// `awaited-jobs-resume`) as turn content; the source names the transition.
+	if (kind === "notice") {
+		return {
+			kind: "notice",
+			rawKind: kind,
+			...correlation,
+			payload: typeof event.source === "string" ? { source: event.source } : {},
+			steerEcho: false,
+			idle: false,
+		};
+	}
 	// message_update (streaming deltas): known progress, no semantics. Anything
 	// else is a frame this gateway does not understand and must be diagnosed.
 	return {
@@ -1525,4 +1551,26 @@ export function deterministicHeldPostDeliveryId(
 export function deterministicHeldLocalDeliveryId(originKey: string, triggerMessageId: string, text: string): string {
 	const digest = createHash("sha256").update(`${originKey}|${triggerMessageId}|held-local|`).update(text).digest("hex");
 	return `gw-hl-${digest.slice(0, 32)}`;
+}
+
+/**
+ * Identity of a thread-root summon's mirrored copy posted to its parent channel
+ * root (auto-mirror, never a model-written [POST:]): keyed ONLY on the summon
+ * thread's origin and the target root, never on trigger message, part index, or
+ * text. A restart redelivery, a definitive-failure retry, and every follow-up
+ * turn in the same thread hash to this one row, so the ledger's ordinary
+ * idempotent INSERT OR IGNORE (OutboxGroup#create) keeps it to exactly one post
+ * for the lifetime of that (thread, target) pair.
+ */
+export function deterministicSummonMirrorDeliveryId(originKey: string, targetOriginKey: string): string {
+	return `gw-sm-${createHash("sha256").update(`${originKey}|${targetOriginKey}|summon-mirror`).digest("hex").slice(0, 32)}`;
+}
+
+/**
+ * Identity of a cross-post delivery's daily-capture memory intent, committed
+ * atomically alongside its outbox row and context. A retry of the same delivery
+ * id resolves this same intent and schedules it instead of duplicating it.
+ */
+export function deterministicPostMemoryIntentId(deliveryId: string): string {
+	return `post-daily-capture:${deliveryId}`;
 }
