@@ -120,7 +120,10 @@ async function withHome<T>(run: (home: string) => Promise<T>): Promise<T> {
 
 async function allFiles(dir: string): Promise<string[]> {
 	const entries = await readdir(dir, { recursive: true, withFileTypes: true }).catch(() => []);
-	return entries.filter((entry) => entry.isFile()).map((entry) => join(entry.parentPath, entry.name));
+	return entries
+		.filter((entry) => entry.isFile())
+		.map((entry) => join(entry.parentPath, entry.name))
+		.sort();
 }
 
 function expectNoSecret(text: string): void {
