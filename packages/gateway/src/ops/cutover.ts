@@ -63,6 +63,29 @@ async function prepareBackupsDir(home: string): Promise<string> {
 	return path;
 }
 
+/**
+ * Materializes a fresh AGY state directory without weakening canonical-path
+ * matching: an existing symlink is followed only if its canonical target is a
+ * directory, and a dangling or non-directory target is rejected.
+ */
+async function prepareAgyStateDir(path: string): Promise<string> {
+	let info: Awaited<ReturnType<typeof lstat>>;
+	try {
+		info = await lstat(path);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		await mkdir(path, { recursive: true, mode: 0o700 });
+		info = await lstat(path);
+	}
+	if (info.isSymbolicLink()) {
+		const canonical = await realpath(path);
+		if (!(await lstat(canonical)).isDirectory()) throw new Error(`agy_state_dir_invalid path=${path}`);
+		return canonical;
+	}
+	if (!info.isDirectory()) throw new Error(`agy_state_dir_invalid path=${path}`);
+	return await realpath(path);
+}
+
 export async function runCutover(input: {
 	readonly config: GatewayConfig;
 	readonly agentDir: string;
@@ -71,12 +94,16 @@ export async function runCutover(input: {
 	try {
 		return await withGatewayLease(config.home, async () => {
 			await assertNoRestoreJournal(config.home);
-			const targetPath = await realpath(agentDir);
 			const engine = config.engine ?? "gjc";
 			const expectedDir =
 				engine === "agy" ? (config.agy?.stateDir ?? homeLayout(config.home).agyStateDir) : config.gjc?.agentDir;
 			const expectedLabel = engine === "agy" ? "config.agy.stateDir" : "config.gjc.agentDir";
-			const expectedPath = expectedDir ? await realpath(expectedDir).catch(() => resolve(expectedDir)) : undefined;
+			const expectedPath = expectedDir
+				? engine === "agy"
+					? await prepareAgyStateDir(expectedDir)
+					: await realpath(expectedDir).catch(() => resolve(expectedDir))
+				: undefined;
+			const targetPath = await realpath(agentDir);
 			if (!expectedPath || targetPath !== expectedPath) {
 				throw new Error(`cutover_config_mismatch: --agent-dir must resolve to ${expectedLabel}`);
 			}

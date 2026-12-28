@@ -97,8 +97,12 @@ export const DEFAULT_STALL_TIMEOUT_MS = 120_000;
 export type ModelApplyResult =
 	| { readonly kind: "applied" }
 	| { readonly kind: "refused" | "partial" | "unbound" | "unavailable"; readonly code: string };
-/** Applies a selection to the origin's live session and runs `commit` once gjc accepted it. */
-export type ModelApply = (selection: GjcModelSelection, commit: () => void) => Promise<ModelApplyResult>;
+/**
+ * Applies a selection to the origin's live session and runs `commit` once the
+ * session accepted it. `undefined` clears the session model binding so the
+ * engine's native default applies.
+ */
+export type ModelApply = (selection: GjcModelSelection | undefined, commit: () => void) => Promise<ModelApplyResult>;
 /** Graceful shutdown gives accepted persona turns time to finish before their relays close. */
 const PERSONA_SHUTDOWN_DRAIN_MS = 15_000;
 /** Maximum silence after a tail stall before a still-nonterminal operation is cut off. */
@@ -3523,8 +3527,11 @@ class OriginActor {
 	 * live model drops the applied cache so the next turn re-applies the stored
 	 * or default selection.
 	 */
-	async applyModel(selection: GjcModelSelection, commit: () => void): Promise<ModelApplyResult> {
-		const selectionLabel = sanitizeDiagnosticDetail(describeModel(selection), 120);
+	async applyModel(selection: GjcModelSelection | undefined, commit: () => void): Promise<ModelApplyResult> {
+		const selectionLabel = sanitizeDiagnosticDetail(
+			selection === undefined ? "engine-default" : describeModel(selection),
+			120,
+		);
 		let binding: SessionBinding;
 		try {
 			binding = await this.#ensureSession(this.#epoch());
@@ -3540,11 +3547,25 @@ class OriginActor {
 		this.#touchHost(binding.sessionId);
 		let receipt: { readonly changed: boolean };
 		try {
-			receipt = await this.#manager.port.setModel({
-				sessionId: binding.sessionId,
-				repo: this.#manager.repo,
-				selection,
-			});
+			if (selection === undefined) {
+				const clearModel = this.#manager.port.clearModel;
+				if (!clearModel)
+					throw new GjcCliError("session port cannot clear the model selection to an unspecified default", 0, "", {
+						code: "model_clear_unsupported",
+						outcomeCertainty: "not-applied",
+						retryability: "no",
+					});
+				receipt = await clearModel.call(this.#manager.port, {
+					sessionId: binding.sessionId,
+					repo: this.#manager.repo,
+				});
+			} else {
+				receipt = await this.#manager.port.setModel({
+					sessionId: binding.sessionId,
+					repo: this.#manager.repo,
+					selection,
+				});
+			}
 		} catch (error) {
 			const outcome = this.#modelControlFailure(error, binding, selectionLabel);
 			if (outcome) return outcome;
@@ -3556,9 +3577,10 @@ class OriginActor {
 			this.#appliedModel.delete(binding.sessionId);
 			throw error;
 		}
-		this.#appliedModel.set(binding.sessionId, selectIdentity(selection));
+		if (selection === undefined) this.#appliedModel.delete(binding.sessionId);
+		else this.#appliedModel.set(binding.sessionId, selectIdentity(selection));
 		this.#manager.log(
-			`persona_model origin=${this.originKey} epoch=${binding.epoch} session=${binding.sessionId} effective=${describeModel(selection)} changed=${receipt.changed} source=/model`,
+			`persona_model origin=${this.originKey} epoch=${binding.epoch} session=${binding.sessionId} effective=${selection === undefined ? "engine-default" : describeModel(selection)} changed=${receipt.changed} source=/model`,
 		);
 		// The change is recorded; resuming a refused turn is that turn's own
 		// work, queued behind this command so its failure is never reported as a

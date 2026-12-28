@@ -455,6 +455,12 @@ export interface SessionPort {
 		selection: GjcModelSelection;
 		relay?: TailHandle;
 	}): Promise<{ readonly changed: boolean }>;
+	/**
+	 * Removes the session's model binding so later turns omit engine model
+	 * selection and use the engine's native default. Ports that cannot restore
+	 * an unspecified default omit this method.
+	 */
+	clearModel?(input: { sessionId: string; repo: string; relay?: TailHandle }): Promise<{ readonly changed: boolean }>;
 	setServiceTier(input: {
 		sessionId: string;
 		repo: string;

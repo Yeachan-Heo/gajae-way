@@ -3899,7 +3899,8 @@ async function sendChat(
 				}
 			}
 			const selection = change.kind === "set" ? change.selection : runtime.config.model;
-			if (!selection) throw new Error("/model clear produced a rebind without a configured gateway default");
+			if (!selection && !(change.kind === "clear" && runtime.config.engine === "agy"))
+				throw new Error("/model clear produced a rebind without a configured gateway default");
 			const applied = await apply(selection, () => commitModelChange(options.database, key, change));
 			return applied.kind === "applied" ? outcome.text : modelChangeRefusedText(change, applied);
 		});
