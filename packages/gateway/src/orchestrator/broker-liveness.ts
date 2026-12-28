@@ -244,12 +244,15 @@ function parseBrokerExitRecord(raw: string): BrokerExitRecord | undefined {
 	}
 }
 
-/** Reads the broker exit record from the GJC agent directory. */
-async function readBrokerExitRecord(agentDir: string): Promise<BrokerExitRecord | undefined> {
+/** Reads the first broker exit record associated with the observed liveness verdict. */
+async function readBrokerExitRecord(
+	agentDir: string,
+	verdict: BrokerLivenessVerdict | undefined,
+): Promise<BrokerExitRecord | undefined> {
 	for (const path of brokerExitRecordPaths(agentDir)) {
 		try {
 			const record = parseBrokerExitRecord(await readFile(path, "utf8"));
-			if (record) return record;
+			if (relevantBrokerExitRecord(record, verdict)) return record;
 		} catch {
 			// Try next path
 		}
@@ -290,6 +293,16 @@ function describeBrokerExit(record: BrokerExitRecord | undefined): string | unde
 		details.push(`blockingLockPath=${record.blockingLockPath}`);
 	if (record.detail && typeof record.detail === "string") details.push(`detail=${record.detail}`);
 	return details.join(" ");
+}
+
+/** Keeps an exit diagnostic only when it can be associated with the observed broker. */
+function relevantBrokerExitRecord(
+	record: BrokerExitRecord | undefined,
+	verdict: BrokerLivenessVerdict | undefined,
+): BrokerExitRecord | undefined {
+	if (!record || !verdict) return undefined;
+	if (verdict.state === "absent") return record;
+	return record.pid === verdict.pid ? record : undefined;
 }
 
 /** Detects broker_index_lock_blocked from exit record. */
@@ -440,7 +453,7 @@ export async function describeBindHold(
 	agentDir?: string,
 ): Promise<BindHoldDescription> {
 	const failures = `${attempts} consecutive bind failures: ${detail}`;
-	const exitRecord = agentDir ? await readBrokerExitRecord(agentDir) : undefined;
+	const exitRecord = agentDir ? await readBrokerExitRecord(agentDir, verdict) : undefined;
 	const brokerExitReason = describeBrokerExit(exitRecord);
 	const exitCause = isBrokerIndexLockBlocked(exitRecord) ? "broker index lock blocked; " : "";
 	const exitDetails = brokerExitReason ? ` (${exitCause}broker exit: ${brokerExitReason})` : "";

@@ -20,8 +20,61 @@ const REPORT = "discord/channel/report-room";
 const channels: GatewayConfig["channels"] = {
 	"chan-1": { engagement: "open" },
 	"report-room": { engagement: "open" },
+	"154470000000000001": { engagement: "open" },
 	"slack:C9": { engagement: "open" },
 };
+
+test.each(["plain", "parent-reply", "explicit-post"] as const)("Discord thread routing: %s", async (mode) => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const client = await startGateway(port);
+	const parent = "154470000000000001";
+	const thread = "154470000000000002";
+	const trigger = testIdToSnowflake("d1");
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "thread",
+		verb: "chat.send",
+		params: {
+			origin: { platform: "discord", kind: "thread", conversationId: thread, parentId: parent },
+			text: "check GitHub login",
+			messageId: trigger,
+			engagement: { mentioned: true, group: true, authorId: "human-1" },
+		},
+	});
+	await eventually(() => port.sends.length > 0, "thread turn was not sent");
+	const text =
+		mode === "parent-reply"
+			? `[REPLY:${parent}] Checked`
+			: mode === "explicit-post"
+				? `[POST:discord/channel/${parent}] 작업 완료 [POSTDONE]`
+				: "Checked";
+	port.complete(port.sends.at(-1)!.opRef, text);
+	await eventually(() => messages(client).length > 0, "reply was not delivered");
+	const payload = messages(client)[0].payload;
+	if (mode === "explicit-post") {
+		expect(payload.origin).toMatchObject({ kind: "channel", conversationId: parent });
+	} else {
+		expect(payload.origin).toMatchObject({ kind: "thread", conversationId: thread, parentId: parent });
+		expect(payload.replyToMessageId).toBe(trigger);
+	}
+	client.close();
+});
+
+test("GitHub auth status denies an unauthenticated caller before looking up a lane", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const client = await startGateway(port);
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "auth",
+		verb: "work.status",
+		params: { name: "foreign", githubAuth: true },
+	});
+	await eventually(() => client.frames.some((frame) => frame.id === "auth"), "status response missing");
+	expect(client.frames.find((frame) => frame.id === "auth")).toMatchObject({ error: { code: "unauthorized" } });
+	client.close();
+});
 
 let directory = "";
 let server: GatewayServer | undefined;

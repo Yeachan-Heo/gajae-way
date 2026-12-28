@@ -90,6 +90,12 @@ describe("/model show", () => {
 		const out = applyModelCommand("/model", "k", CHANNEL, store(), undefined);
 		expect(out.text).toContain("gjc default");
 	});
+
+	test("reports agy's own default when agy is active and nothing is configured", () => {
+		const out = applyModelCommand("/model", "k", CHANNEL, store(), undefined, undefined, "agy");
+		expect(out.text).toContain("agy default");
+		expect(out.text).not.toContain("gjc default");
+	});
 });
 
 describe("/model set", () => {
