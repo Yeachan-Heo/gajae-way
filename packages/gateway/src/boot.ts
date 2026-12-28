@@ -6,7 +6,7 @@ import { type ConfigOverrides, DEFAULT_SESSIONS_MAX_LIVE_HOSTS, DEFAULT_WORK_MAX
 import { DeliveryService } from "./delivery/delivery";
 import { SecretGuard, secretSourcesFromEnv } from "./guard/secret-guard";
 import { seedDefaultMonitors } from "./monitors/defaults";
-import { MonitorRegistry } from "./monitors/registry";
+import { MonitorRegistry, reconcileAgyMonitorOverrides } from "./monitors/registry";
 import { assertNoRestoreJournal } from "./offline";
 import { reapLeftoverWorkers } from "./ops/process-reaper";
 import { SloRecorder } from "./ops/slo";
@@ -218,6 +218,11 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 					console.info(
 						`agy_model_overrides checked=${inspected.checked} incompatible=${inspected.incompatible} action=preserved`,
 					);
+				const reconciled = reconcileAgyMonitorOverrides(database, config.gjc.agentDir, (line) => console.warn(line));
+				if (reconciled.clearedTiers > 0 || reconciled.clearedModels > 0)
+					console.info(
+						`agy_monitor_overrides checked=${reconciled.checked} clearedTiers=${reconciled.clearedTiers} clearedModels=${reconciled.clearedModels} action=cleared`,
+					);
 			}
 			// F92-C-P1-005: the Stage 0 floor is a boot gate, never an offline config check.
 			const client = broker;
@@ -226,7 +231,14 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 			await persona.ensureWorkspace();
 			// Opt-out skips seeding before the runtime starts, without consuming seed
 			// flags or changing existing monitors. Unset preserves the seed-once default.
-			if (config.memory?.seedDefaultMonitors !== false) seedDefaultMonitors(new MonitorRegistry(database), database);
+			if (config.memory?.seedDefaultMonitors !== false)
+				seedDefaultMonitors(
+					new MonitorRegistry(database, {
+						engine: config.engine ?? "gjc",
+						agentDir: config.gjc.agentDir,
+					}),
+					database,
+				);
 			const ledger = new DeliveryService(database);
 			// Holds escalated by an older gateway have no retention link yet; link
 			// them before the first prune, or a confirmed notice near the cutoff is

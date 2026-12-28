@@ -1347,17 +1347,24 @@ export async function reloadConfig(current: GatewayConfig, overrides: ConfigOver
 	}
 	// The SDK cannot reset a live session to an unspecified GJC default.
 	const modelRemoval = current.model !== undefined && candidate.model === undefined;
+	// Loading for a different candidate engine normalizes `model` for that engine
+	// (for example resolving a GJC profile preset into an AGY selector). The
+	// running engine is restart-required, so publishing that selection live would
+	// hand a selection normalized for the other engine to the active session port.
+	const modelDeferredForEngine =
+		(candidate.engine ?? "gjc") !== (current.engine ?? "gjc") && !Bun.deepEquals(candidate.model, current.model);
+	const modelRestartRequired = modelRemoval || modelDeferredForEngine;
 	const changed = RELOADABLE_FIELDS.filter(
-		(field) => !(field === "model" && modelRemoval) && !Bun.deepEquals(candidate[field], current[field]),
+		(field) => !(field === "model" && modelRestartRequired) && !Bun.deepEquals(candidate[field], current[field]),
 	);
 	const restartRequired: string[] = RESTART_REQUIRED_FIELDS.filter(
 		(field) => !Bun.deepEquals(candidate[field], current[field]),
 	);
-	if (modelRemoval) restartRequired.push("model");
+	if (modelRestartRequired) restartRequired.push("model");
 	const ignored = UNCONSUMED_FIELDS.filter((field) => !Bun.deepEquals(candidate[field], current[field]));
 	const next: Record<string, unknown> = { ...current };
 	for (const field of RELOADABLE_FIELDS) {
-		if (field === "model" && modelRemoval) continue;
+		if (field === "model" && modelRestartRequired) continue;
 		if (candidate[field] === undefined) delete next[field];
 		else next[field] = candidate[field];
 	}

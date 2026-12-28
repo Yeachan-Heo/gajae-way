@@ -102,7 +102,7 @@ import { initializeMemory, memoryRoot } from "../memory/doctrine";
 import { searchMemory } from "../memory/retrieve";
 import { validateMemory } from "../memory/validator";
 import { MONITOR_REPORT_MESSAGE_ID_PREFIX, MonitorPropagator } from "../monitors/propagate";
-import { MonitorRegistry } from "../monitors/registry";
+import { MonitorRegistry, reconcileAgyMonitorOverrides } from "../monitors/registry";
 import { MonitorRuntime } from "../monitors/runtime";
 import { DEFAULT_CRON_CATCH_UP, nextCronFire } from "../monitors/triggers/cron";
 import { verifyOperatorToken } from "../operator-auth";
@@ -1267,7 +1267,9 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		redactContextText(secretGuard, text, "delivery_context"),
 	);
 	const botAudienceTurns = new BotAudienceTurnGuard(options.database.core);
-	const registry = new MonitorRegistry(options.database);
+	const engine = options.config.engine ?? "gjc";
+	if (engine === "agy") reconcileAgyMonitorOverrides(options.database, options.config.gjc.agentDir);
+	const registry = new MonitorRegistry(options.database, { engine, agentDir: options.config.gjc.agentDir });
 	const memory = new MemoryClosureQueue(options.database, options.config.home);
 	const readiness = new FunctionalReadiness();
 	const broker = options.broker;

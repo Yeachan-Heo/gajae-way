@@ -53,6 +53,11 @@ describe("agy profiles", () => {
 			});
 			expect(await validateAgyModelSelection("openai/gpt-6-luna", agentDir)).toMatchObject({ ok: false });
 			expect(await validateAgyModelSelection("z-ai/glm-5.3", agentDir)).toMatchObject({ ok: false });
+			expect(await validateAgyModelSelection({ preset: "openai/gpt-6-luna" }, agentDir)).toMatchObject({
+				ok: false,
+				error: expect.stringContaining("targets another provider"),
+			});
+			expect(await validateAgyModelSelection({ preset: "z-ai/glm-5.3" }, agentDir)).toMatchObject({ ok: false });
 			expect(await validateAgyModelSelection("google-antigravity/gemini-4-pro:high", agentDir)).toEqual({
 				ok: true,
 				selection: "google-antigravity/gemini-4-pro:high",
@@ -102,6 +107,9 @@ describe("agy profiles", () => {
 			expect(config.model).toEqual({ preset: "gemini-4-pro:high" });
 
 			await writeConfig("openai/gpt-6-luna");
+			await expect(loadConfig({ home })).rejects.toThrow("targets another provider");
+
+			await writeConfig({ preset: "openai/gpt-6-luna" });
 			await expect(loadConfig({ home })).rejects.toThrow("targets another provider");
 
 			await writeConfig("gemini-4-neon-high");

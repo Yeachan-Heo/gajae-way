@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ConfigError, loadConfig, parseConfigFile, reloadConfig } from "../src/config";
@@ -625,6 +625,47 @@ test("concurrent reloads serialize stale reads and keep the latest default model
 		"the inherited session did not receive the latest configured default model",
 	);
 	expect(port.models.at(-1)?.selection).toBe("provider/model-v2");
+});
+
+test("engine-switch reload defers an AGY-normalized model until restart", async () => {
+	const root = await home();
+	const agentDir = join(root, "agent");
+	await mkdir(agentDir, { recursive: true });
+	await Bun.write(
+		join(agentDir, "models.yml"),
+		["profiles:", "  agy-balanced:", "    model_mapping: { default: 'google-antigravity/gemini-4-pro:high' }"].join(
+			"\n",
+		),
+	);
+	const configPath = join(root, "config.json");
+	await Bun.write(
+		configPath,
+		JSON.stringify({
+			schemaVersion: 1,
+			engine: "gjc",
+			gjc: { agentDir },
+			model: { preset: "agy-balanced" },
+			mentionAllowlist: ["owner"],
+		}),
+	);
+	const current = await loadConfig({ home: root });
+	await Bun.write(
+		configPath,
+		JSON.stringify({
+			schemaVersion: 1,
+			engine: "agy",
+			gjc: { agentDir },
+			model: { preset: "agy-balanced" },
+			mentionAllowlist: ["owner", "newcomer"],
+		}),
+	);
+	const result = await reloadConfig(current);
+	expect(result.ok).toBe(true);
+	if (!result.ok) return;
+	expect(result.changed).toEqual(["mentionAllowlist"]);
+	expect(result.restartRequired).toEqual(expect.arrayContaining(["engine", "model"]));
+	expect(result.config.engine).toBe("gjc");
+	expect(result.config.model).toEqual({ preset: "agy-balanced" });
 });
 
 test("agy config rejects service tiers it cannot apply", () => {

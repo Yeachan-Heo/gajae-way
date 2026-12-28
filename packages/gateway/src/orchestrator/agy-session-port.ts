@@ -20,6 +20,7 @@ import {
 	isServiceTierSupportedByEngine,
 } from "../config";
 import { installLaneGuard } from "../guard/gh-guard";
+import { reconcileAgyMonitorOverrides } from "../monitors/registry";
 import type { Store } from "../store";
 import type { BrokerAuthority } from "../store/groups/bindings";
 import type { AgyClient, AgySpawnedProcess } from "./agy-client";
@@ -230,6 +231,12 @@ const DEFAULT_REQUEST_POLL_MS = 100;
 const DEFAULT_BUSY_WAIT_MS = 10 * 60_000;
 const BUSY_POLL_MS = 250;
 const AGY_PRODUCER_TOKEN_ENV = "GAJAEWAY_AGY_PRODUCER_TOKEN";
+/**
+ * Confirmed pre-child AGY spawn failures. Unlike GJC's poisoned-idempotency-key
+ * `spawn_failed`, this is a retryable submission failure: the code is deliberately
+ * not in REBINDABLE_ERROR_CODES so PersonaSession uses its bounded retry budget.
+ */
+const AGY_SPAWN_FAILED_CODE = "agy_spawn_failed";
 const PRODUCER_TERM_GRACE_MS = 2_000;
 const PRODUCER_KILL_GRACE_MS = 1_000;
 const PRODUCER_EXIT_POLL_MS = 25;
@@ -1783,6 +1790,7 @@ export class AgySessionPort implements SessionPort {
 
 	async #reconcileInterruptedOperations(): Promise<void> {
 		await inspectAgyModelOverrides(this.#database, this.#gjcAgentDir, this.#log);
+		reconcileAgyMonitorOverrides(this.#database, this.#gjcAgentDir, this.#log);
 		const core = this.#database.core;
 		const keys = [...core.metaKeysInRange("agy_op:", "agy_op;")];
 		const unresolvedOpRefs = new Set<string>();
@@ -2227,8 +2235,10 @@ export class AgySessionPort implements SessionPort {
 			this.#clearPendingLaunch(record.sessionId, launch);
 			this.#pendingStarts.delete(record.sessionId);
 			record.status = "failed";
+			record.submitted = false;
 			record.terminalAt = this.#now();
-			record.errorCode = "spawn_failed";
+			record.errorCode = AGY_SPAWN_FAILED_CODE;
+			record.errorPhase = "submission";
 			record.errorMessage =
 				sanitizeDiagnostic(error instanceof Error ? error.message : String(error)) || "spawn failed";
 			this.#persistOp(record, { bestEffort: true });
@@ -2238,7 +2248,7 @@ export class AgySessionPort implements SessionPort {
 				status: "ERROR",
 				response: "",
 				error: record.errorMessage,
-				finishedReason: "spawn_failed",
+				finishedReason: record.errorCode,
 			})) {
 				this.#emitToTails(record.sessionId, relay, frame);
 			}
@@ -2479,8 +2489,10 @@ export class AgySessionPort implements SessionPort {
 				this.#clearPendingLaunch(record.sessionId, launch);
 				this.#pendingStarts.delete(record.sessionId);
 				record.status = "failed";
+				record.submitted = false;
 				record.terminalAt = this.#now();
-				record.errorCode = "spawn_failed";
+				record.errorCode = AGY_SPAWN_FAILED_CODE;
+				record.errorPhase = "submission";
 				record.errorMessage =
 					sanitizeDiagnostic(error instanceof Error ? error.message : String(error)) || "spawn failed";
 				for (const frame of translator.push({
@@ -2489,7 +2501,7 @@ export class AgySessionPort implements SessionPort {
 					status: "ERROR",
 					response: "",
 					error: record.errorMessage,
-					finishedReason: "spawn_failed",
+					finishedReason: record.errorCode,
 				})) {
 					this.#emitToTails(record.sessionId, relay, frame);
 				}

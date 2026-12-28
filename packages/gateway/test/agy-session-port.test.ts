@@ -965,7 +965,8 @@ describe("AgySessionPort", () => {
 			expect(caught).toBeInstanceOf(SessionTerminalError);
 			const report = (caught as SessionTerminalError).status;
 			expect(report.status.status).toBe("failed");
-			expect(report.status.error?.code).toBe("spawn_failed");
+			expect(report.status.error?.code).toBe("agy_spawn_failed");
+			expect(report.status.outcome?.phase).toBe("submission");
 			expect(report.status.error?.message).toContain("spawn agy ENOENT");
 			expect(frames.some((frame) => frame.kind === "agent_start")).toBe(true);
 			expect(frames.some((frame) => frame.kind === "agent_failed")).toBe(true);

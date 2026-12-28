@@ -489,6 +489,66 @@ describe("agy engine end-to-end", () => {
 			await rm(home, { recursive: true, force: true });
 		}
 	}, 20_000);
+
+	test("AGY cutover clears persisted monitor overrides the engine cannot serve", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-e2e-monitor-cutover-"));
+		const binDir = join(home, "bin");
+		const stateDir = join(home, "agy-state");
+		await mkdir(binDir, { recursive: true });
+		await mkdir(stateDir, { recursive: true });
+		const fakeAgy = await writeFakeAgyBinary(binDir, join(home, "agy-calls.jsonl"));
+		const socketPath = join(home, "gateway.sock");
+		await writeFile(
+			join(home, "config.json"),
+			JSON.stringify({
+				schemaVersion: 1,
+				engine: "agy",
+				socketPath,
+				dmPolicy: "open",
+				memory: { seedDefaultMonitors: false },
+				agy: {
+					executable: fakeAgy,
+					stateDir,
+					serverMode: "attached",
+					sandbox: true,
+					mode: "auto",
+					dangerouslySkipPermissions: true,
+				},
+			}),
+		);
+		const realStateDir = await realpath(stateDir);
+		const authority = { canonicalAgentDir: realStateDir, identity: `agy:${realStateDir}` };
+		const seedStore = await Store.open(join(home, "gateway.db"), { authority });
+		let monitorId = "";
+		try {
+			monitorId = new MonitorRegistry(seedStore).add({
+				name: "legacy-monitor",
+				trigger: { kind: "cron", schedule: "0 9 * * *" },
+				eventTypes: ["digest.legacy"],
+				model: "openai/gpt-6-luna",
+				serviceTier: "priority",
+				enabled: false,
+			}).monitorId;
+		} finally {
+			seedStore.close();
+		}
+
+		const gateway = await bootGateway({ home });
+		try {
+			expect(gateway.broker.engine).toBe("agy");
+		} finally {
+			await gateway.stop("test complete");
+		}
+		const check = await Store.openReadonly(join(home, "gateway.db"));
+		try {
+			const row = check.monitors.row(monitorId);
+			expect(row?.model_json).toBeNull();
+			expect(row?.service_tier).toBeNull();
+		} finally {
+			check.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	}, 20_000);
 });
 
 async function waitUntil(predicate: () => boolean, timeoutMs = 10_000): Promise<void> {

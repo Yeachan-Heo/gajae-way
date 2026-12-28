@@ -17,6 +17,15 @@ import {
 	validateOriginRef,
 } from "@gajae-gateway/protocol";
 import {
+	AGY_SERVICE_TIERS,
+	type GatewayEngine,
+	type GjcModelSelection,
+	type GjcServiceTier,
+	isServiceTierSupportedByEngine,
+} from "../config";
+import { validateAgyModelSelectionSync } from "../orchestrator/agy-profiles";
+import { sanitizeDiagnostic } from "../orchestrator/rebind";
+import {
 	monitorRepoFollowupTokens,
 	normalizeRepositoryIdentity,
 	repositoryTokenMatchesIdentity,
@@ -259,8 +268,23 @@ function legacyPublication(target: MonitorSpec["channelTarget"]): MonitorPublica
 
 export class MonitorRegistry {
 	readonly #database: Store;
-	constructor(database: Store) {
+	readonly #engine: GatewayEngine;
+	readonly #agentDir: string | undefined;
+	constructor(database: Store, options: { readonly engine?: GatewayEngine; readonly agentDir?: string } = {}) {
 		this.#database = database;
+		this.#engine = options.engine ?? "gjc";
+		this.#agentDir = options.agentDir;
+	}
+	#validateEngineOverrides(spec: MonitorSpec): void {
+		if (this.#engine !== "agy") return;
+		if (!isServiceTierSupportedByEngine(this.#engine, spec.serviceTier))
+			throw new Error(
+				`monitor serviceTier "${spec.serviceTier}" is not supported by the agy engine; only ${AGY_SERVICE_TIERS.join(", ")} are accepted`,
+			);
+		if (spec.model !== undefined) {
+			const validation = validateAgyModelSelectionSync(spec.model as GjcModelSelection, this.#agentDir);
+			if (!validation.ok) throw new Error(`monitor model is not supported by the agy engine: ${validation.error}`);
+		}
 	}
 	add(
 		spec: MonitorSpec,
@@ -274,6 +298,7 @@ export class MonitorRegistry {
 		const createdAt = new Date().toISOString();
 		const normalizedTrigger = normalizeWatcherTrigger(spec.trigger);
 		validateSpec(normalizedTrigger === spec.trigger ? spec : { ...spec, trigger: normalizedTrigger });
+		this.#validateEngineOverrides(spec);
 		if (normalizedTrigger.kind === "cron") {
 			validateCronSchedule(normalizedTrigger.schedule, normalizedTrigger.timezone);
 			validateCronCheckpointReachability(normalizedTrigger, createdAt);
@@ -557,6 +582,7 @@ export class MonitorRegistry {
 			};
 			if (typeof updated.enabled !== "boolean") throw new Error("monitor enabled must be a boolean");
 			validateSpec(updated);
+			this.#validateEngineOverrides(updated);
 			// Never persist the inferred mode as an explicit publication on unrelated edits.
 			const publicationJson =
 				patch.publication !== undefined
@@ -834,6 +860,82 @@ export class MonitorRegistry {
 			return state;
 		});
 	}
+}
+
+/** Validates persisted monitor overrides for AGY cutover and clears ones the
+ * active engine cannot serve. Monitor records, unlike conversation overrides,
+ * are engine-local assignments; leaving an incompatible model or serviceTier in
+ * place fails every dispatch before authoring starts. */
+export function reconcileAgyMonitorOverrides(
+	database: Store,
+	agentDir: string | undefined,
+	log?: (line: string) => void,
+): { readonly checked: number; readonly clearedTiers: number; readonly clearedModels: number } {
+	let checked = 0;
+	let clearedTiers = 0;
+	let clearedModels = 0;
+	for (const row of database.monitors.rows()) {
+		checked += 1;
+		let nextServiceTier = row.service_tier;
+		let nextModelJson = row.model_json;
+		if (row.service_tier !== null && !isServiceTierSupportedByEngine("agy", row.service_tier as GjcServiceTier)) {
+			nextServiceTier = null;
+			clearedTiers += 1;
+			log?.(
+				`agy_monitor_override_cleared monitor=${row.monitor_id} field=serviceTier reason=${sanitizeDiagnostic(row.service_tier)}`,
+			);
+		}
+		if (row.model_json !== null) {
+			let selection: GjcModelSelection | undefined;
+			try {
+				const parsed: unknown = JSON.parse(row.model_json);
+				if (typeof parsed === "string" && parsed.trim() !== "") selection = parsed;
+				else if (
+					parsed !== null &&
+					typeof parsed === "object" &&
+					!Array.isArray(parsed) &&
+					Object.keys(parsed).length === 1 &&
+					typeof (parsed as { preset?: unknown }).preset === "string" &&
+					(parsed as { preset: string }).preset.trim() !== ""
+				)
+					selection = parsed as GjcModelSelection;
+			} catch {
+				selection = undefined;
+			}
+			const validation =
+				selection === undefined
+					? { ok: false as const, error: "monitor model is not a valid selection" }
+					: validateAgyModelSelectionSync(selection, agentDir);
+			if (!validation.ok) {
+				nextModelJson = null;
+				clearedModels += 1;
+				log?.(
+					`agy_monitor_override_cleared monitor=${row.monitor_id} field=model reason=${sanitizeDiagnostic(validation.error)}`,
+				);
+			}
+		}
+		if (nextServiceTier === row.service_tier && nextModelJson === row.model_json) continue;
+		database.transaction((tx) => {
+			database.monitors.update(tx, {
+				id: row.monitor_id,
+				name: row.name,
+				triggerJson: row.trigger_json,
+				eventTypesJson: row.event_types_json,
+				burstPolicy: row.burst_policy,
+				channelTargetJson: row.channel_target_json,
+				enabled: row.enabled === 1,
+				instruction: row.instruction,
+				modelJson: nextModelJson,
+				serviceTier: nextServiceTier,
+				procedureFilesJson: row.procedure_files_json,
+				contextRollTokens: row.context_roll_tokens,
+				publicationJson: row.publication_json,
+				changeOnlyPolicy: row.change_only_policy === 1,
+				canonicalRepository: row.canonical_repository,
+			});
+		});
+	}
+	return { checked, clearedTiers, clearedModels };
 }
 
 function rowToRecord(

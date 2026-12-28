@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 export type AgyModelSelection = string | { readonly preset: string };
@@ -39,11 +40,11 @@ function defaultSelectors(value: unknown): string[] {
  * Loads the GJC profile definitions from `<agentDir>/models.yml`. Missing or
  * unreadable files yield an empty catalog so AGY literal model IDs keep working.
  */
-export async function loadGjcProfiles(agentDir: string | undefined): Promise<Map<string, unknown>> {
+function loadGjcProfilesSync(agentDir: string | undefined): Map<string, unknown> {
 	const profiles = new Map<string, unknown>();
 	if (!agentDir) return profiles;
 	try {
-		const parsed = Bun.YAML.parse(await Bun.file(join(agentDir, "models.yml")).text()) as unknown;
+		const parsed = Bun.YAML.parse(readFileSync(join(agentDir, "models.yml"), "utf8")) as unknown;
 		const map = asRecord(asRecord(parsed)?.profiles);
 		if (!map) return profiles;
 		for (const [name, definition] of Object.entries(map)) profiles.set(name, definition);
@@ -51,6 +52,10 @@ export async function loadGjcProfiles(agentDir: string | undefined): Promise<Map
 		// Missing or malformed models.yml: there are no GJC profiles to resolve.
 	}
 	return profiles;
+}
+
+export async function loadGjcProfiles(agentDir: string | undefined): Promise<Map<string, unknown>> {
+	return loadGjcProfilesSync(agentDir);
 }
 
 /**
@@ -112,18 +117,20 @@ function validateAgyStringSelection(raw: string): AgySelectionValidation {
 }
 
 /**
- * Validates a model selection at AGY ingress (config load and `/model set`).
- * GJC profile presets are resolved into AGY model selections; unknown presets
- * remain literal AGY catalog IDs when they match the model id grammar.
+ * Validates a model selection at AGY ingress (config load, `/model set`, and
+ * monitor registry writes). GJC profile presets are resolved into AGY model
+ * selections first; unknown presets are validated with the same provider-aware
+ * rules as string selectors so `{preset: "openai/gpt-6-luna"}` cannot bypass
+ * the non-AGY provider rejection.
  */
-export async function validateAgyModelSelection(
+export function validateAgyModelSelectionSync(
 	selection: AgyModelSelection,
 	agentDir: string | undefined,
-): Promise<AgySelectionValidation> {
+): AgySelectionValidation {
 	if (typeof selection === "string") return validateAgyStringSelection(selection);
 	const preset = selection.preset.trim();
 	if (!preset) return { ok: false, error: "model preset must not be empty" };
-	const profiles = await loadGjcProfiles(agentDir);
+	const profiles = loadGjcProfilesSync(agentDir);
 	if (profiles.has(preset)) {
 		const resolved = resolveGjcProfileToAgy(profiles.get(preset));
 		if (!resolved.ok) {
@@ -131,8 +138,14 @@ export async function validateAgyModelSelection(
 		}
 		return { ok: true, selection: { preset: resolved.selection } };
 	}
-	if (!AGY_MODEL_ID_RE.test(preset)) {
-		return { ok: false, error: `model "${preset}" is not a valid agy model id or known GJC profile` };
-	}
+	const validated = validateAgyStringSelection(preset);
+	if (!validated.ok) return validated;
 	return { ok: true, selection };
+}
+
+export async function validateAgyModelSelection(
+	selection: AgyModelSelection,
+	agentDir: string | undefined,
+): Promise<AgySelectionValidation> {
+	return validateAgyModelSelectionSync(selection, agentDir);
 }

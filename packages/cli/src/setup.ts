@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { chmod, mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
+import { homeLayout } from "@gajae-gateway/home";
 import { printDiscordBotReady, printDiscordSetupGuide } from "./discord-setup";
 
 /**
@@ -26,6 +27,10 @@ export type SetupEngine = (typeof SETUP_ENGINES)[number];
  * is rejected by the gateway config parser, so setup must refuse to persist it.
  */
 const AGY_SERVICE_TIERS = ["none", "auto", "default"] as const;
+const AGY_PROVIDER_PREFIX = "google-antigravity/";
+const AGY_THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+/** Matches the AGY model id grammar accepted by the gateway config loader. */
+const AGY_MODEL_ID_RE = /^[a-z0-9][a-z0-9._:/-]{1,127}$/i;
 
 /** Environment variables `--from-env` reads. Tokens have no flag spelling on purpose. */
 export const SETUP_ENV = {
@@ -412,6 +417,85 @@ async function readJsonObject(path: string): Promise<Record<string, unknown> | u
 	return parsed as Record<string, unknown>;
 }
 
+function agyStringSelectionError(raw: string): string | undefined {
+	const trimmed = raw.trim();
+	if (!trimmed) return "model selector must not be empty";
+	let model = trimmed;
+	if (model.startsWith(AGY_PROVIDER_PREFIX)) model = model.slice(AGY_PROVIDER_PREFIX.length).trim();
+	if (!model) return `model selector "${trimmed}" is missing an agy model id after ${AGY_PROVIDER_PREFIX}`;
+	if (model.includes("/"))
+		return `model selector "${trimmed}" targets another provider; the agy engine only accepts bare agy model ids or ${AGY_PROVIDER_PREFIX}<model>`;
+	let bare = model;
+	const at = bare.lastIndexOf(":");
+	if (at > 0 && AGY_THINKING_LEVELS.has(bare.slice(at + 1))) bare = bare.slice(0, at);
+	if (!AGY_MODEL_ID_RE.test(bare)) return `model "${trimmed}" is not a valid agy model id`;
+	return undefined;
+}
+
+function asSetupRecord(value: unknown): Record<string, unknown> | undefined {
+	return value !== null && typeof value === "object" && !Array.isArray(value)
+		? (value as Record<string, unknown>)
+		: undefined;
+}
+
+function resolveSetupGjcProfileToAgy(definition: unknown): string | undefined {
+	const mapping = asSetupRecord(asSetupRecord(definition)?.model_mapping);
+	const rawDefaults = mapping?.default;
+	const selectors: string[] = [];
+	const add = (candidate: unknown) => {
+		if (typeof candidate !== "string") return;
+		for (const part of candidate.split(",")) {
+			const selector = part.trim();
+			if (selector) selectors.push(selector);
+		}
+	};
+	if (Array.isArray(rawDefaults)) for (const item of rawDefaults) add(item);
+	else add(rawDefaults);
+	for (const selector of selectors) {
+		if (!selector.startsWith(AGY_PROVIDER_PREFIX)) continue;
+		const bare = selector.slice(AGY_PROVIDER_PREFIX.length).trim();
+		if (!bare) continue;
+		let model = bare;
+		const at = bare.lastIndexOf(":");
+		let thinking: string | undefined;
+		if (at > 0 && AGY_THINKING_LEVELS.has(bare.slice(at + 1))) {
+			model = bare.slice(0, at);
+			thinking = bare.slice(at + 1);
+		}
+		if (!AGY_MODEL_ID_RE.test(model)) continue;
+		return thinking ? `${model}:${thinking}` : model;
+	}
+	return undefined;
+}
+
+/**
+ * Validates the model a setup engine switch would preserve against the same
+ * AGY ingress rules the gateway applies at boot. Rejects an incompatible GJC
+ * selector before any file is modified instead of leaving an unbootable config.
+ */
+async function agySetupModelError(model: unknown, agentDir: string): Promise<string | undefined> {
+	if (typeof model === "string") return agyStringSelectionError(model);
+	const record = asSetupRecord(model);
+	if (!record || Object.keys(record).length !== 1 || typeof record.preset !== "string" || record.preset.trim() === "")
+		return "model must be a non-empty selector string or contain only preset";
+	const preset = record.preset.trim();
+	let profiles = new Map<string, unknown>();
+	try {
+		const parsed = Bun.YAML.parse(await readFile(join(agentDir, "models.yml"), "utf8")) as unknown;
+		const map = asSetupRecord(asSetupRecord(parsed)?.profiles);
+		if (map) profiles = new Map(Object.entries(map));
+	} catch {
+		// Missing or malformed models.yml: there are no GJC profiles to resolve.
+	}
+	if (profiles.has(preset)) {
+		const resolved = resolveSetupGjcProfileToAgy(profiles.get(preset));
+		if (resolved === undefined)
+			return `GJC profile "${preset}" is not supported by the agy engine (profile default model selector is not an agy model)`;
+		return undefined;
+	}
+	return agyStringSelectionError(preset);
+}
+
 export interface ApplySetupOptions {
 	readonly home: string;
 	readonly tokens: SetupTokens;
@@ -453,6 +537,19 @@ export async function applySetup(options: ApplySetupOptions): Promise<AppliedSet
 		throw new SetupError(
 			`cannot configure engine "agy" with serviceTier ${JSON.stringify(existingServiceTier)}: the agy engine has no processing-tier control and only accepts ${AGY_SERVICE_TIERS.join(", ")}; remove serviceTier or set it to one of those in ${configPath}, then rerun setup`,
 		);
+	}
+	if (mergedEngine === "agy" && existingConfig?.model !== undefined) {
+		const existingGjc = asSetupRecord(existingConfig.gjc);
+		const agentDir =
+			typeof existingGjc?.agentDir === "string" && existingGjc.agentDir.trim() !== ""
+				? existingGjc.agentDir
+				: homeLayout(home).brokerAgentDir;
+		const modelError = await agySetupModelError(existingConfig.model, agentDir);
+		if (modelError !== undefined) {
+			throw new SetupError(
+				`cannot configure engine "agy" with model ${JSON.stringify(existingConfig.model)}: ${modelError}; replace model in ${configPath} with an agy-compatible selector or remove it, then rerun setup`,
+			);
+		}
 	}
 	const existingAdapters = new Map<SetupPlatform, Record<string, unknown> | undefined>();
 	for (const platform of SETUP_PLATFORMS)

@@ -381,6 +381,68 @@ describe("setup writing", () => {
 		});
 	});
 
+	test("setup --engine agy refuses to preserve a model the gateway rejects at boot", async () => {
+		await withHome(async (home) => {
+			await mkdir(home, { recursive: true });
+			const configPath = join(home, "config.json");
+			const existing = { schemaVersion: 1, engine: "gjc", model: "openai/gpt-6-luna" };
+			await writeFile(configPath, JSON.stringify(existing));
+			const error = await runSetup(["--from-env", "--engine", "agy", "--adapters", "discord"], {
+				home,
+				env: fullEnv,
+				fetch: fakePlatform().fetch,
+				log: () => {},
+			}).catch((e: Error) => e);
+			expect(error).toBeInstanceOf(SetupError);
+			const message = (error as Error).message;
+			expect(message).toContain('cannot configure engine "agy"');
+			expect(message).toContain('model "openai/gpt-6-luna"');
+			expect(message).toContain("targets another provider");
+			expect(JSON.parse(await readFile(configPath, "utf8"))).toEqual(existing);
+			expect(await allFiles(home)).toEqual([configPath]);
+
+			const agentDir = join(home, "gjc-agent");
+			await mkdir(agentDir, { recursive: true });
+			await writeFile(
+				join(agentDir, "models.yml"),
+				[
+					"profiles:",
+					"  agy-balanced:",
+					"    model_mapping: { default: 'google-antigravity/gemini-4-pro:high' }",
+					"  gjc-only:",
+					"    model_mapping: { default: 'openai-codex/gpt-6-luna:high' }",
+				].join("\n"),
+			);
+			const withProfiles = {
+				schemaVersion: 1,
+				engine: "gjc",
+				gjc: { agentDir },
+				model: { preset: "gjc-only" },
+			};
+			await writeFile(configPath, JSON.stringify(withProfiles));
+			const profileError = await runSetup(["--from-env", "--engine", "agy", "--adapters", "discord"], {
+				home,
+				env: fullEnv,
+				fetch: fakePlatform().fetch,
+				log: () => {},
+			}).catch((e: Error) => e);
+			expect(profileError).toBeInstanceOf(SetupError);
+			expect((profileError as Error).message).toContain('GJC profile "gjc-only" is not supported by the agy engine');
+			expect(JSON.parse(await readFile(configPath, "utf8"))).toEqual(withProfiles);
+
+			await writeFile(configPath, JSON.stringify({ ...withProfiles, model: { preset: "agy-balanced" } }));
+			await runSetup(["--from-env", "--engine", "agy", "--adapters", "discord"], {
+				home,
+				env: fullEnv,
+				fetch: fakePlatform().fetch,
+				log: () => {},
+			});
+			const updated = JSON.parse(await readFile(configPath, "utf8"));
+			expect(updated.engine).toBe("agy");
+			expect(updated.model).toEqual({ preset: "agy-balanced" });
+		});
+	});
+
 	test("the Discord application owner is allowlisted when no owner is named", async () => {
 		await withHome(async (home) => {
 			await runSetup(["--from-env", "--adapters", "discord"], {
