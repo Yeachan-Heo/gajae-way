@@ -118,6 +118,7 @@ import {
 	RelayClosedError,
 	RelayPayloadTooLargeError,
 	type TailHandle,
+	type TurnCorrelation,
 } from "./tail-runner";
 import { readTranscriptTail } from "./transcript-tail";
 
@@ -488,6 +489,14 @@ function successorRequestFingerprint(input: WorkInput): string {
 function hasDefinitiveTerminal(runtime: WorkAttemptRuntime): boolean {
 	return runtime.terminal !== null && !unresolvedTerminalReceipt(runtime.terminal);
 }
+/** Lifecycle observation alone is not execution-end proof until live evidence verifies it. */
+function verifiedExecutionEnd(runtime: WorkAttemptRuntime | undefined, observer: Observer | undefined): boolean {
+	if (!runtime) return false;
+	if (hasTerminalReceipt(runtime.terminal?.status)) return true;
+	if (runtime.turnEndObservedAt === undefined) return false;
+	if (observer) return !observer.turnEndUnverified && !observer.turnEndLifecycleUnverified;
+	return runtime.terminal !== null && !unresolvedTerminalReceipt(runtime.terminal);
+}
 interface Observer {
 	readonly runtime: WorkAttemptRuntime;
 	readonly generation: number;
@@ -557,6 +566,12 @@ interface Observer {
 	heldEscalated?: boolean;
 	/** A persisted proof loaded for a new observer still needs live execution revalidation before it can settle. */
 	turnEndUnverified?: boolean;
+	/** Recovered observer whose persisted end proof may only clear with authoritative turn correlation. */
+	recoveredEndProof?: boolean;
+	/** A live failed-lifecycle end still needs fresh running/idle evidence before settling an unresolved receipt. */
+	turnEndLifecycleUnverified?: boolean;
+	/** Output retries while proof is pending preserved the durable budget; clear its hold schedule once proof resolves. */
+	heldOutputBudget?: boolean;
 	/** Earliest next directive reconciliation retry while delivery remains unconfirmed. */
 	directiveRetryAt?: number;
 	/** First of an unbroken run of host-gone verdicts; any other observation resets it. */
@@ -3477,7 +3492,7 @@ export class WorkLaneManager {
 			...(provenance ? { successorOf: provenance } : {}),
 			...(successor ? { successor } : {}),
 			...(!attempt?.endedAt &&
-			!runtime?.turnEndObservedAt &&
+			!verifiedExecutionEnd(runtime, attempt ? this.#observers.get(attempt.opRef) : undefined) &&
 			(runtime?.successor || op?.receiptState === "missing" || job.state === "awaiting_operator")
 				? { recoveryHold: "execution_end_unproven" as const }
 				: {}),
@@ -3971,7 +3986,7 @@ export class WorkLaneManager {
 			...(heldAbort?.outcome === "stale" ? { heldAbortStale: true } : {}),
 			...(heldAbort ? { heldAbortSeq: heldAbort.abortSeq } : {}),
 			...(heldTurnId ? { heldTurnId } : {}),
-			...(unverifiedPersistedProof ? { turnEndUnverified: true } : {}),
+			...(unverifiedPersistedProof ? { turnEndUnverified: true, recoveredEndProof: true } : {}),
 		};
 		this.#observers.set(runtime.opRef, observer);
 		return observer;
@@ -4520,7 +4535,20 @@ export class WorkLaneManager {
 						(frame.kind === "agent_end" || frame.kind === "agent_failed") &&
 						(frame.commandId !== undefined || frame.turnId !== undefined)
 					) {
+						const observedEnd = observer.turnEndObservedAt === undefined;
 						observer.turnEndObservedAt ??= this.#at();
+						if (frame.kind === "agent_failed") {
+							if (observedEnd) observer.turnEndLifecycleUnverified = true;
+						} else {
+							// A matching agent_end independently proves execution ended; clear
+							// live failed-lifecycle and recovered persisted-proof revalidation.
+							// A recovered observer cannot clear either hold from a frame
+							// delivered under provisional adoption of a foreign broadcast.
+							if (!observer.recoveredEndProof || !frame.correlationProvisional) {
+								observer.turnEndLifecycleUnverified = false;
+								observer.turnEndUnverified = false;
+							}
+						}
 						const current = this.#db.work.workAttemptGet(runtime.opRef);
 						if (current && current.settledAt === null && current.turnEndObservedAt === undefined)
 							this.#updateAttempt(current.opRef, current.version, {
@@ -4542,9 +4570,21 @@ export class WorkLaneManager {
 			await tail.ready;
 			if (observer.heldWatchEpoch === undefined && tail.connectionEpoch !== undefined)
 				observer.heldWatchEpoch = tail.connectionEpoch;
-			if (this.#writeCurrent(observer) && this.#db.work.workAttemptGet(runtime.opRef)?.settledAt === null) {
-				tail.beginTurn(runtime.opRef);
-				tail.setTurnRunning(observer.turnEndObservedAt === undefined);
+			if (this.#writeCurrent(observer)) {
+				const current = this.#db.work.workAttemptGet(runtime.opRef);
+				if (current?.settledAt === null) {
+					// Seed the recovered tail from authoritative persisted status
+					// correlation before accepting end frames. When no identity is
+					// available the observer keeps its proof hold until revalidation.
+					const status = current.terminal?.status;
+					const turnId = status?.turnId ?? current.heldWaitAbort?.expectedTurnId;
+					const correlation: TurnCorrelation = {
+						...(status?.commandId !== undefined ? { commandId: status.commandId } : {}),
+						...(turnId !== undefined ? { turnId } : {}),
+					};
+					tail.beginTurn(runtime.opRef, correlation);
+					tail.setTurnRunning(observer.turnEndObservedAt === undefined);
+				}
 			}
 		})()
 			.catch(async () => {
@@ -4574,18 +4614,84 @@ export class WorkLaneManager {
 		}
 	}
 	/**
-	 * Positive evidence that the attempt's host is gone: the SDK router already
-	 * answered `session_unavailable` for the operation, and an independent
-	 * inspect confirms the id is disowned or not live. Broker unavailability
-	 * yields neither and never settles an attempt.
+	 * Single host-gone rule and shared grace clock for status reconciliation and
+	 * execution-end revalidation. Positive evidence is the operation status
+	 * answering `session_unavailable` for a session the broker independently
+	 * reports dead or disowned, or an inspect-confirmed dead host when no status
+	 * error contradicts it. Disowned is rejection metadata and only counts when
+	 * status itself reported session_unavailable. Unknown or failed probes prove
+	 * nothing, and unavailable turn-running evidence is neither running nor idle.
+	 * Positive running evidence blocks disowned host-gone settlement and restarts
+	 * grace. The verdict must persist across the router re-indexing grace window;
+	 * any other observation restarts grace.
 	 */
-	async #hostGone(runtime: { sessionId: string; cwd: string }, statusError: unknown): Promise<boolean> {
-		if (!isSessionUnavailable(statusError) || !this.#port.liveness) return false;
+	async #hostGoneAfterGrace(
+		observer: Observer,
+		runtime: { sessionId: string; cwd: string },
+		unchanged: () => boolean,
+		statusError?: unknown,
+		probeStatus?: () => Promise<unknown>,
+	): Promise<"gone" | "pending" | "not_gone" | undefined> {
+		if (statusError !== undefined && !isSessionUnavailable(statusError)) {
+			if (!unchanged()) return undefined;
+			observer.goneSince = undefined;
+			return "not_gone";
+		}
+		let live: SessionLiveness | undefined;
 		try {
-			const live = await this.#port.liveness({ sessionId: runtime.sessionId, repo: runtime.cwd });
-			return live.disowned || live.live === false;
-		} catch {
-			return false;
+			live = await this.#port.liveness?.({ sessionId: runtime.sessionId, repo: runtime.cwd });
+		} catch (error) {
+			if (error instanceof BrokerAuthorityError) throw error;
+		}
+		if (!unchanged()) return undefined;
+		const running = await this.#probeTurnRunning(observer, runtime);
+		if (!unchanged()) return undefined;
+		// Positive running evidence blocks settlement and restarts the continuous
+		// host-gone grace window for every liveness shape, including inspect-confirmed
+		// dead hosts whose session still reports streaming or queued turns.
+		if (running === true) {
+			observer.goneSince = undefined;
+			return "pending";
+		}
+		let error = statusError;
+		if (live?.disowned && error === undefined && probeStatus) {
+			try {
+				await probeStatus();
+			} catch (probed) {
+				if (probed instanceof BrokerAuthorityError) throw probed;
+				error = probed;
+			}
+			if (!unchanged()) return undefined;
+		}
+		const gone =
+			live !== undefined &&
+			(live.disowned
+				? isSessionUnavailable(error)
+				: live.live === false && (error === undefined || isSessionUnavailable(error)));
+		if (!gone) {
+			observer.goneSince = undefined;
+			return "not_gone";
+		}
+		observer.goneSince ??= this.#now();
+		return this.#now() - observer.goneSince >= (this.#options.hostLostGraceMs ?? HOST_LOST_GRACE_MS)
+			? "gone"
+			: "pending";
+	}
+	async #probeTurnRunning(
+		observer: Observer,
+		runtime: { sessionId: string; cwd: string },
+	): Promise<boolean | undefined> {
+		if (!this.#port.turnRunning) return undefined;
+		const tail = observer.attaching ? undefined : observer.tail;
+		try {
+			return await this.#port.turnRunning({
+				sessionId: runtime.sessionId,
+				repo: runtime.cwd,
+				...(tail && tail.connectionEpoch !== undefined ? { relay: tail } : {}),
+			});
+		} catch (error) {
+			if (error instanceof BrokerAuthorityError) throw error;
+			return undefined;
 		}
 	}
 	/**
@@ -4611,11 +4717,7 @@ export class WorkLaneManager {
 		const connectionEpoch = tail?.connectionEpoch;
 		if (tail && connectionEpoch !== undefined)
 			tail.correlate(runtime.opRef, { commandId: status.commandId, turnId: status.turnId });
-		const running = await this.#port.turnRunning({
-			sessionId: runtime.sessionId,
-			repo: runtime.cwd,
-			...(tail && connectionEpoch !== undefined ? { relay: tail } : {}),
-		});
+		const running = await this.#probeTurnRunning(observer, runtime);
 		if (!this.#writeCurrent(observer) || observer.activityVersion !== activityVersion || running === true) return false;
 		if (running === undefined) return undefined;
 		// A CLI idle snapshot cannot prove end across an unobserved attachment gap.
@@ -4674,39 +4776,66 @@ export class WorkLaneManager {
 	#invalidateExecutionEndProof(observer: Observer): void {
 		observer.turnEndObservedAt = undefined;
 		observer.turnEndUnverified = false;
+		observer.turnEndLifecycleUnverified = false;
 		if (!this.#writeCurrent(observer)) return;
 		const current = this.#db.work.workAttemptGet(observer.runtime.opRef);
 		if (current && current.settledAt === null && current.turnEndObservedAt !== undefined)
 			this.#updateAttempt(current.opRef, current.version, { turnEndObservedAt: undefined });
 	}
 	/**
-	 * A proof persisted before this manager started can be contradicted by
-	 * execution that resumed while the gateway was down. Require current live
-	 * evidence (correlated idle or dead host) before allowing it to settle.
+	 * Shared execution-end proof for live failed-lifecycle evidence, persisted
+	 * end observations, and the status-error/host-gone path. A fresh
+	 * receipt-bearing or nonterminal status goes through normal reconciliation;
+	 * an unresolved receipt is proven only by correlated idle evidence or the
+	 * shared sustained host-gone proof.
 	 */
-	async #revalidatePersistedExecutionEnd(
+	async #revalidateExecutionEnd(
 		observer: Observer,
 		runtime: WorkAttemptRuntime,
 	): Promise<"valid" | "invalidated" | "pending"> {
 		this.#attach(observer);
 		const activityVersion = observer.activityVersion;
 		const tail = observer.attaching ? undefined : observer.tail;
-		if (!tail || tail.connectionEpoch === undefined || observer.attaching) return "pending";
+		const connectionEpoch = tail?.connectionEpoch;
+		const unchanged = () => this.#writeCurrent(observer) && observer.activityVersion === activityVersion;
+		const tailUnchanged = () =>
+			unchanged() &&
+			tail !== undefined &&
+			connectionEpoch !== undefined &&
+			observer.tail === tail &&
+			observer.attaching === undefined &&
+			tail.connectionEpoch === connectionEpoch;
+		const probeHostStatus = () => this.#query(runtime, tailUnchanged() ? tail : undefined);
+		const hostDead = async (
+			statusError?: unknown,
+			probeStatus?: () => Promise<unknown>,
+		): Promise<"valid" | "invalidated" | "pending"> => {
+			const verdict = await this.#hostGoneAfterGrace(observer, runtime, unchanged, statusError, probeStatus);
+			if (verdict === undefined) return "pending";
+			return verdict === "gone" ? "valid" : "pending";
+		};
+		if (!tail || connectionEpoch === undefined || observer.attaching) return await hostDead(undefined, probeHostStatus);
 		let status: PromptStatusBody;
 		try {
 			status = await this.#query(runtime, tail);
-		} catch {
-			return "pending";
+		} catch (error) {
+			if (error instanceof BrokerAuthorityError) throw error;
+			return await hostDead(error);
 		}
-		if (!this.#writeCurrent(observer) || observer.activityVersion !== activityVersion) return "pending";
+		if (!unchanged()) return "pending";
 		const terminal = terminalEvidence(status, this.#at());
 		if (!terminal) {
-			if (status.status === "unknown") return "pending";
+			if (status.status === "unknown") {
+				observer.goneSince = undefined;
+				return "pending";
+			}
+			observer.goneSince = undefined;
 			this.#invalidateExecutionEndProof(observer);
 			return "invalidated";
 		}
 		if (!unresolvedTerminalReceipt(terminal)) {
 			// Fresh receipt-bearing status must go through normal reconciliation.
+			observer.goneSince = undefined;
 			this.#invalidateExecutionEndProof(observer);
 			return "invalidated";
 		}
@@ -4715,23 +4844,18 @@ export class WorkLaneManager {
 			idle = await this.#observeIdleTurnEnd(observer, runtime, status);
 		} catch (error) {
 			if (error instanceof BrokerAuthorityError) throw error;
-			return "pending";
+			return await hostDead(error);
 		}
-		if (idle === true) return "valid";
+		if (idle === true) {
+			observer.goneSince = undefined;
+			return "valid";
+		}
 		if (idle === false) {
+			observer.goneSince = undefined;
 			this.#invalidateExecutionEndProof(observer);
 			return "invalidated";
 		}
-		let live: SessionLiveness | undefined;
-		try {
-			live = await this.#port.liveness?.({ sessionId: runtime.sessionId, repo: runtime.cwd });
-		} catch (error) {
-			if (error instanceof BrokerAuthorityError) throw error;
-		}
-		if (!this.#writeCurrent(observer) || observer.activityVersion !== activityVersion) return "pending";
-		if (live?.live === false && !live.disowned) return "valid";
-		this.#invalidateExecutionEndProof(observer);
-		return "invalidated";
+		return await hostDead(undefined, probeHostStatus);
 	}
 	#holdOpenExecution(observer: Observer, reason = "execution end unproven; no replay or same-checkout takeover"): void {
 		if (!this.#writeCurrent(observer)) return;
@@ -4749,18 +4873,34 @@ export class WorkLaneManager {
 		if (!this.#writeCurrent(observer)) return;
 		let runtime = this.#db.work.workAttemptGet(observer.runtime.opRef)!;
 		if (runtime.settledAt) return;
+		const activityVersion = observer.activityVersion;
+		let revalidationPending = false;
 		if (observer.turnEndUnverified) {
 			// A terminal with its receipt or a local verdict does not consume the
 			// persisted proof; only an unresolved receipt still needs live evidence.
 			if (runtime.terminal !== null && !unresolvedTerminalReceipt(runtime.terminal)) {
 				observer.turnEndUnverified = false;
 			} else {
-				const revalidated = await this.#revalidatePersistedExecutionEnd(observer, runtime);
+				const revalidated = await this.#revalidateExecutionEnd(observer, runtime);
 				if (!this.#writeCurrent(observer)) return;
 				runtime = this.#db.work.workAttemptGet(observer.runtime.opRef) ?? runtime;
 				if (runtime.settledAt) return;
-				if (revalidated !== "valid") return;
-				observer.turnEndUnverified = false;
+				if (revalidated === "invalidated") return;
+				if (revalidated === "pending") revalidationPending = true;
+				else observer.turnEndUnverified = false;
+			}
+		}
+		if (!revalidationPending && observer.turnEndLifecycleUnverified) {
+			if (runtime.terminal !== null && !unresolvedTerminalReceipt(runtime.terminal)) {
+				observer.turnEndLifecycleUnverified = false;
+			} else {
+				const revalidated = await this.#revalidateExecutionEnd(observer, runtime);
+				if (!this.#writeCurrent(observer)) return;
+				runtime = this.#db.work.workAttemptGet(observer.runtime.opRef) ?? runtime;
+				if (runtime.settledAt) return;
+				if (revalidated === "invalidated") return;
+				if (revalidated === "pending") revalidationPending = true;
+				else observer.turnEndLifecycleUnverified = false;
 			}
 		}
 		if (runtime.terminal) {
@@ -4790,35 +4930,43 @@ export class WorkLaneManager {
 			if (runtime.settledAt) return;
 		}
 		this.#escalateHeldWait(observer, runtime);
+		let proofPending = revalidationPending;
+		if (proofPending) this.#holdOpenExecution(observer);
 		const unresolvedReceipt = unresolvedTerminalReceipt(runtime.terminal) && runtime.turnEndObservedAt === undefined;
-		if (!runtime.terminal || unresolvedReceipt) this.#attach(observer);
+		if (!runtime.terminal || unresolvedReceipt || proofPending) this.#attach(observer);
 		// A saved SDK terminal is still incomplete without execution-end proof.
 		// Recovery must refresh it through the same fenced path as a fresh status.
-		if (!runtime.terminal || unresolvedReceipt) {
-			const activityVersion = observer.activityVersion;
+		// While end-proof revalidation is pending, keep refreshing status and
+		// receipts, but gate settlement on the proof rather than the observation.
+		if (!runtime.terminal || unresolvedReceipt || proofPending) {
 			let status: PromptStatusBody | undefined;
 			try {
 				status = await this.#query(runtime, observer.tail);
-				observer.goneSince = undefined;
+				if (!proofPending) observer.goneSince = undefined;
 			} catch (error) {
 				observer.receiptDeadSince = undefined;
-				const hostGone = await this.#hostGone(runtime, error);
+				const verdict = await this.#hostGoneAfterGrace(
+					observer,
+					runtime,
+					() => this.#writeCurrent(observer) && observer.activityVersion === activityVersion,
+					error,
+				);
 				// Both status and inspect must belong to one uninterrupted activity
 				// epoch. A start during either await cannot seed post-start grace.
 				if (!this.#writeCurrent(observer) || observer.activityVersion !== activityVersion) {
 					observer.goneSince = undefined;
 					return;
 				}
-				if (!hostGone) {
+				if (verdict === "not_gone" || verdict === undefined) {
 					observer.goneSince = undefined;
 					throw error;
 				}
 				// A router that is still re-indexing hosts (e.g. just restarted) may
 				// briefly disown a live one: require the verdict to persist.
-				observer.goneSince ??= this.#now();
-				if (this.#now() - observer.goneSince < (this.#options.hostLostGraceMs ?? HOST_LOST_GRACE_MS)) return;
+				if (verdict === "pending") return;
 			}
 			if (!this.#writeCurrent(observer)) return;
+			if (status && observer.activityVersion !== activityVersion) return;
 			if (status?.turnId) observer.heldTurnId = status.turnId;
 			if (status?.status === "unknown") {
 				observer.receiptDeadSince = undefined;
@@ -4889,7 +5037,10 @@ export class WorkLaneManager {
 					observer.receiptDeadSince = undefined;
 					return;
 				}
-				if (hostDeathProved && terminal?.kind === "broker") observer.turnEndObservedAt ??= this.#at();
+				if (hostDeathProved && terminal?.kind === "broker") {
+					observer.turnEndObservedAt ??= this.#at();
+					observer.turnEndLifecycleUnverified = false;
+				}
 				if (idle === true) {
 					if (
 						!proofTail ||
@@ -4900,14 +5051,18 @@ export class WorkLaneManager {
 					)
 						return;
 					observer.turnEndObservedAt ??= this.#at();
+					observer.turnEndLifecycleUnverified = false;
 					observer.tail?.setTurnRunning(false);
 				}
 			} else observer.receiptDeadSince = undefined;
 			if (!this.#writeCurrent(observer)) return;
-			// Keep saved terminal evidence immutable until output proves a late
-			// receipt. A refreshed terminal receipt or confirmed host death can
-			// release retrieval, but cannot rewrite the original outcome by itself.
-			if (unresolvedReceipt && !unresolvedTerminalReceipt(terminal)) observer.turnEndObservedAt ??= this.#at();
+			// Keep saved terminal evidence immutable while its receipt is unresolved;
+			// a refreshed receipt-bearing status can prove a terminal that was not yet
+			// saved, or output proof may reconcile an existing unresolved one.
+			if (unresolvedReceipt && !unresolvedTerminalReceipt(terminal)) {
+				observer.turnEndObservedAt ??= this.#at();
+				observer.turnEndLifecycleUnverified = false;
+			}
 			const turnEndObservedAt = runtime.turnEndObservedAt ?? observer.turnEndObservedAt;
 			const patchParts: Array<Partial<WorkAttemptPatch>> = [];
 			if (hostDeathProved && terminal?.kind === "broker" && !runtime.terminal)
@@ -4928,6 +5083,11 @@ export class WorkLaneManager {
 			runtime =
 				(Object.keys(patch).length > 0 ? this.#updateAttempt(runtime.opRef, runtime.version, patch) : undefined) ??
 				runtime;
+			if (proofPending && runtime.terminal !== null && !unresolvedTerminalReceipt(runtime.terminal)) {
+				observer.turnEndUnverified = false;
+				observer.turnEndLifecycleUnverified = false;
+				proofPending = false;
+			}
 			if (
 				status &&
 				provesAcceptance(status) &&
@@ -4962,19 +5122,35 @@ export class WorkLaneManager {
 			runtime = silent;
 		}
 		if (runtime.output.disposition === "pending") {
+			if (!proofPending && observer.heldOutputBudget) {
+				observer.heldOutputBudget = false;
+				runtime =
+					this.#updateAttempt(runtime.opRef, runtime.version, {
+						output: { ...runtime.output, nextReadAt: null },
+					}) ?? runtime;
+			}
 			if (runtime.output.nextReadAt && this.#now() < Date.parse(runtime.output.nextReadAt)) return;
-			if (runtime.output.reads >= 3 || runtime.terminal?.kind === "local") {
+			// Keep refreshing eligible output while execution-end proof is pending
+			// without consuming the post-execution retry budget; a later idle/host-gone
+			// proof must still get its full retrieval window for the final body.
+			const holdOutputBudget = proofPending && runtime.terminal?.kind !== "local";
+			if (holdOutputBudget) observer.heldOutputBudget = true;
+			if (!holdOutputBudget && (runtime.output.reads >= 3 || runtime.terminal?.kind === "local")) {
 				runtime =
 					this.#updateAttempt(runtime.opRef, runtime.version, {
 						output: { ...runtime.output, disposition: "unavailable", nextReadAt: null },
 					}) ?? runtime;
 			} else {
-				const reads = runtime.output.reads + 1;
+				const reads = holdOutputBudget ? runtime.output.reads : runtime.output.reads + 1;
 				const claimed = this.#updateAttempt(runtime.opRef, runtime.version, {
 					output: {
 						...runtime.output,
 						reads,
-						nextReadAt: reads === 3 ? null : new Date(this.#now() + (reads === 1 ? 1000 : 5000)).toISOString(),
+						nextReadAt: holdOutputBudget
+							? new Date(this.#now() + 1000).toISOString()
+							: reads === 3
+								? null
+								: new Date(this.#now() + (reads === 1 ? 1000 : 5000)).toISOString(),
 					},
 				});
 				if (!claimed) return;
@@ -5034,15 +5210,33 @@ export class WorkLaneManager {
 					runtime = updated;
 					const call = this.#runCalls.get(runtime.opRef);
 					if (call) call.text = result.text;
-				} else if (result.status === "unavailable" || reads >= 3) {
+				} else if (result.status === "unavailable") {
+					// `unavailable` ends retrieval immediately, so count this real attempt:
+					// transcript fallback requires a recorded read after a held fetch.
+					runtime =
+						this.#updateAttempt(runtime.opRef, runtime.version, {
+							output: {
+								...runtime.output,
+								reads: holdOutputBudget ? Math.min(3, runtime.output.reads + 1) : runtime.output.reads,
+								disposition: "unavailable",
+								nextReadAt: null,
+							},
+						}) ?? runtime;
+				} else if (holdOutputBudget || reads < 3) return;
+				else {
 					runtime =
 						this.#updateAttempt(runtime.opRef, runtime.version, {
 							output: { ...runtime.output, disposition: "unavailable", nextReadAt: null },
 						}) ?? runtime;
-				} else return;
+				}
 			}
 		}
-		if (runtime.output.disposition !== "pending") await this.#settle(observer, runtime);
+		if (proofPending && runtime.terminal !== null && !unresolvedTerminalReceipt(runtime.terminal)) {
+			observer.turnEndUnverified = false;
+			observer.turnEndLifecycleUnverified = false;
+			proofPending = false;
+		}
+		if (!proofPending && runtime.output.disposition !== "pending") await this.#settle(observer, runtime);
 	}
 	/**
 	 * Runs the configured completion check for a completed `work.start` attempt.
@@ -5927,14 +6121,13 @@ export class WorkLaneManager {
 			.update(JSON.stringify([last?.opRef ?? null, job.state, sequence]))
 			.digest("hex")}`;
 		const id = existing?.id ?? privateReportId ?? workAttemptReportId(this.#db.instanceId, job.jobId, reportRef);
-		const execution =
-			runtime?.turnEndObservedAt || hasTerminalReceipt(runtime?.terminal?.status)
-				? ("ended" as const)
-				: runtime?.terminal?.reasonCode === "send_rejected" &&
-						runtime.terminal.refusalCode === "busy" &&
-						!hasAcceptanceEvidence(runtime)
-					? ("not_admitted" as const)
-					: ("unproven" as const);
+		const execution = verifiedExecutionEnd(runtime, runtime ? this.#observers.get(runtime.opRef) : undefined)
+			? ("ended" as const)
+			: runtime?.terminal?.reasonCode === "send_rejected" &&
+					runtime.terminal.refusalCode === "busy" &&
+					!hasAcceptanceEvidence(runtime)
+				? ("not_admitted" as const)
+				: ("unproven" as const);
 		const observationActive = last !== undefined && last.endedAt === undefined;
 		const reason = utf8Prefix(
 			sanitizeDiagnostic(holdReason ?? job.escalations.at(-1) ?? `lane entered ${job.state}`),
@@ -6915,7 +7108,13 @@ export class WorkLaneManager {
 					// rejection: only the port's durable non-admission proof may end it.
 					const rejected = await this.#port.runExclusive(runtime.sessionKey, async () => {
 						const latest = this.#db.work.workAttemptGet(runtime.opRef);
-						if (!this.#writeCurrent(observer) || !latest || latest.terminal || hasAcceptanceEvidence(latest))
+						if (
+							!this.#writeCurrent(observer) ||
+							!latest ||
+							latest.terminal ||
+							hasAcceptanceEvidence(latest) ||
+							latest.turnEndObservedAt !== undefined
+						)
 							return false;
 						try {
 							if (
@@ -7011,7 +7210,39 @@ export class WorkLaneManager {
 					this.#schedule(observer, 0);
 					continue;
 				}
+				if (
+					this.#binding(runtime) &&
+					statusError !== undefined &&
+					!isSessionUnavailable(statusError) &&
+					(live.disowned || live.live === false)
+				) {
+					// A non-session status error contradicts inspect verdicts, and
+					// disowned metadata only proves host loss with session_unavailable.
+					this.#holdOpenExecution(observer);
+					this.#attach(observer);
+					await this.#reconcileDirectivesForAttempt(runtime, acceptedEvidence);
+					this.#schedule(observer, 0);
+					continue;
+				}
+				if (this.#binding(runtime) && live.disowned && isSessionUnavailable(statusError)) {
+					const running = await this.#probeTurnRunning(observer, runtime);
+					if (!this.#current(observer)) continue;
+					if (running === true) {
+						this.#holdOpenExecution(observer);
+						this.#attach(observer);
+						await this.#reconcileDirectivesForAttempt(runtime, acceptedEvidence);
+						this.#schedule(observer, 0);
+						continue;
+					}
+				}
 				if (this.#writeCurrent(observer)) {
+					if (observer.turnEndUnverified) {
+						// A terminal-null persisted end proof must pass the shared execution-end
+						// revalidation (running evidence and continuous host-gone grace) before
+						// any local host-loss terminal is written or the hold can clear.
+						this.#schedule(observer, 0);
+						continue;
+					}
 					// The router itself answered session_unavailable for the operation
 					// and inspect agrees: the host died with the attempt open.
 					const hostLost = isSessionUnavailable(statusError) && (live.disowned || live.live === false);

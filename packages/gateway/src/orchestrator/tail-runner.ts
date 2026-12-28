@@ -82,6 +82,12 @@ export interface TailFrame {
 	/** Host correlation, present on every frame the host attributes to a turn. */
 	readonly commandId?: string;
 	readonly turnId?: string;
+	/**
+	 * True when the correlation came only from provisional first-frame adoption
+	 * rather than an authoritative seed or correlate. Provisional adoption cannot
+	 * independently prove a recovered operation's execution ended.
+	 */
+	readonly correlationProvisional?: boolean;
 	/** Stable host identity of the underlying message/tool call, when it carries one. */
 	readonly eventId?: string;
 	readonly payload: Record<string, unknown>;
@@ -602,6 +608,7 @@ class ManagedTailHandle implements TailHandle {
 	#deliveries: Promise<void> = Promise.resolve();
 	#opRef: string | undefined;
 	#correlation: TurnCorrelation = {};
+	#authoritativeCorrelation = false;
 	readonly #previousCommandIds = new Set<string>();
 	readonly #previousTurnIds = new Set<string>();
 	#droppedForeign = 0;
@@ -664,6 +671,7 @@ class ManagedTailHandle implements TailHandle {
 		}
 		this.#opRef = opRef;
 		this.#correlation = { ...correlation };
+		this.#authoritativeCorrelation = correlation.commandId !== undefined || correlation.turnId !== undefined;
 		this.#droppedForeign = 0;
 		// Register providers only on the turn-owning relay, and only once per relay
 		if (this.#stream && this.#stream !== this.#streamWithRegisteredProviders) {
@@ -673,6 +681,7 @@ class ManagedTailHandle implements TailHandle {
 
 	correlate(opRef: string, correlation: TurnCorrelation): void {
 		if (this.#opRef !== opRef) return;
+		if (correlation.commandId !== undefined || correlation.turnId !== undefined) this.#authoritativeCorrelation = true;
 		this.#correlation = {
 			...(this.#correlation.commandId ? { commandId: this.#correlation.commandId } : {}),
 			...(this.#correlation.turnId ? { turnId: this.#correlation.turnId } : {}),
@@ -1124,6 +1133,8 @@ class ManagedTailHandle implements TailHandle {
 					"warn",
 				);
 			return;
+		} else if (!this.#authoritativeCorrelation) {
+			frame = { ...frame, correlationProvisional: true };
 		}
 		// Only the turn's own activity moves the stall clock: hello, request
 		// replies, unrelated notifications and uncorrelated lifecycle/idle
