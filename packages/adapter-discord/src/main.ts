@@ -2558,19 +2558,23 @@ export class ReconnectingGateway {
 			}
 			const pruned = pruneKnownDms(this.#cursors, Date.now());
 			if (pruned !== this.#cursors) this.persist(pruned);
-			const pendingRootsByChannel = await this.#pendingLegacyRoots();
+			const pendingRootQuery = await this.#pendingLegacyRoots();
+			// An unanswered query proves nothing about held roots: the pass still
+			// recovers every channel but must not report completion, which would
+			// release the gateway's hold without reconciling them.
+			let incomplete = pendingRootQuery === undefined;
+			const pendingRootsByChannel = pendingRootQuery ?? new Map<string, string[]>();
 			const configuredIds = Object.keys(this.config.channels ?? {});
 			const queue = [...configuredIds, ...Object.keys(this.#cursors.knownDms)];
 			for (const channelId of pendingRootsByChannel.keys()) {
 				if (!queue.includes(channelId)) queue.push(channelId);
 			}
 			if (queue.length === 0) {
-				completed = true;
+				completed = !incomplete;
 				return;
 			}
 			const seen = new Set<string>();
 			this.#recoverableIds = new Set(queue);
-			let incomplete = false;
 			for (let index = 0; index < queue.length; index++) {
 				const conversationId = queue[index] as string;
 				if (seen.has(conversationId)) continue;
@@ -2636,8 +2640,9 @@ export class ReconnectingGateway {
 	 * Asks the gateway for startup-held legacy Discord roots that are still
 	 * pending under their parent-channel origin. This is a read-only progress
 	 * report (`complete: false`) and does not release the gateway's admission hold.
+	 * Returns undefined when the query failed, so held roots stay unknown.
 	 */
-	async #pendingLegacyRoots(): Promise<Map<string, string[]>> {
+	async #pendingLegacyRoots(): Promise<Map<string, string[]> | undefined> {
 		const byChannel = new Map<string, string[]>();
 		const client = this.#client;
 		if (!client) return byChannel;
@@ -2665,8 +2670,9 @@ export class ReconnectingGateway {
 			}
 		} catch (error) {
 			console.error(
-				`Discord pending legacy root query failed: ${error instanceof Error ? error.message : String(error)}`,
+				`Discord pending legacy root query failed: ${error instanceof Error ? error.message : String(error)}; keeping admission held for retry.`,
 			);
+			return undefined;
 		}
 		return byChannel;
 	}
