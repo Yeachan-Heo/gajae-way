@@ -38,6 +38,7 @@ import {
 	isSessionUnavailable,
 	LastAssistantUnreadableError,
 	type SessionBinding,
+	SessionBusyStalledError,
 	type SessionPort,
 	SessionReadinessTimeoutError,
 	type SessionRequestResult,
@@ -154,6 +155,10 @@ export const MONITOR_AUTHORING_HEADER =
 export const MONITOR_AUTHORING_REPORT_RULE =
 	"Report only after the work is done. Each note states what you actually did and found: commands run, files changed, commits, links, results. A note that restates the task instead of reporting results is rejected and not delivered. Keep the entire JSON response under 16 KiB (UTF-8), including all events. Summarize long results and link to details.";
 
+/** Scheduled monitors only: a turn that waits for outside work blocks its own next slots. */
+export const MONITOR_AUTHORING_NO_WAIT_RULE =
+	"This monitor runs on a schedule, and its next run cannot start until this turn ends. Do not wait or poll for CI, reviews, releases or work lanes to finish: check each once, report what is still pending, and let the next run pick it up.";
+
 /**
  * The authoring turn prompt. Execution comes first and the JSON report last:
  * when the response format led ("Author monitor events ... Respond ONLY with
@@ -168,12 +173,14 @@ export function buildMonitorAuthoringPrompt(input: {
 	readonly languageInstruction?: string;
 	readonly events: readonly { readonly eventId: string; readonly eventType: string; readonly payload: unknown }[];
 	readonly changeOnlyPolicy?: boolean;
+	readonly scheduled?: boolean;
 }): string {
 	const lines = [MONITOR_AUTHORING_HEADER];
 	if (input.guidance) lines.push(`Task: ${input.guidance}`);
 	if (input.languageInstruction) lines.push(input.languageInstruction);
 	if (input.procedure) lines.push(input.procedure);
 	if (input.digest) lines.push(input.digest);
+	if (input.scheduled) lines.push(MONITOR_AUTHORING_NO_WAIT_RULE);
 	lines.push(MONITOR_AUTHORING_REPORT_RULE);
 	if (input.changeOnlyPolicy) {
 		const msg1 = "Include optional `factKey` and `revision` fields for stable facts. ";
@@ -1404,7 +1411,9 @@ export class MonitorPropagator {
 			// are explicit evidence the operation was never sent. Forget the pointer and recover.
 			// HOWEVER: verify the failure belongs to this pointer's operation (#742).
 			const failure = this.#database.monitors.failure(row.event_id);
-			if (isDurableNoSendFailureForOperation(failure, turn.sessionId, turn.opRef)) {
+			// An exact busy refusal is the same proof: a prompt that was never admitted
+			// has no operation, so its status can only ever read `unknown`.
+			if (isDurableNoSendFailureForOperation(failure, turn.sessionId, turn.opRef) || this.#promptBusyRefused(turn)) {
 				return { kind: "terminal", raw };
 			}
 			return { kind: "hold", reason: "unresolved" };
@@ -2380,6 +2389,7 @@ export class MonitorPropagator {
 						procedure: procedure.prompt,
 						digest,
 						changeOnlyPolicy: monitor.changeOnlyPolicy,
+						scheduled: monitor.trigger.kind === "cron",
 						events: await Promise.all(
 							claimed.map(async (row) => ({
 								eventId: row.event_id,
@@ -3161,6 +3171,16 @@ export class MonitorPropagator {
 								},
 							);
 							if (failed) {
+								// The session was busy with other work and nothing was sent, so the
+								// slot keeps its retry budget until the next one is due. After that
+								// the budget applies again, which bounds a session that never frees.
+								// Manual events, shared batches and operator resets keep the ordinary rules.
+								if (error instanceof SessionBusyStalledError && leased.length === 1) {
+									const slot = this.#database.monitors.scheduledRetrySlot(row);
+									const period = slot && cronPeriodMs(monitor, slot);
+									if (slot && period && now() < Date.parse(slot) + Math.min(period, MONITOR_EVENT_MAX_OPEN_AGE_MS))
+										this.#database.monitors.eventRefundAttempt(tx, row.event_id);
+								}
 								// The settlement write and pointer retirement share this transaction:
 								// recovery never sees one without the other.
 								if (settlement) {
@@ -4918,7 +4938,7 @@ function failureCode(error: unknown, failureClass: AuthoringFailureClass, phase:
 	if (isAsideTimeoutFailure(error)) return "aside_timeout";
 	// The session port waited for the runtime to go idle and it never did.
 	// Nothing was sent, so the event replays cleanly on the next reconcile.
-	if (isSessionBusy(error)) return "session_busy";
+	if (isSessionBusy(error) || error instanceof SessionBusyStalledError) return "session_busy";
 	// Some SDK prompt-terminal failures arrive wrapped in an ordinary Error,
 	// losing the top-level GjcCliError class while preserving the terminal code
 	// in `cause`. Keep these on the authoring-failure path instead of collapsing

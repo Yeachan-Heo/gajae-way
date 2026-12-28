@@ -8,6 +8,7 @@ import { isAuthoredEchoSuspected } from "../src/monitors/compaction";
 import {
 	buildMonitorAuthoringPrompt,
 	MONITOR_AUTHORING_HEADER,
+	MONITOR_AUTHORING_NO_WAIT_RULE,
 	MONITOR_AUTHORING_REPORT_RULE,
 	MonitorPropagator,
 } from "../src/monitors/propagate";
@@ -350,7 +351,7 @@ test("a monitor's instruction reaches the authoring prompt and survives a store 
 		// header and before the report rule and JSON-array response contract (#369).
 		expect(
 			prompt.startsWith(
-				`${MONITOR_AUTHORING_HEADER}\nTask: ${instruction}\n${MONITOR_AUTHORING_REPORT_RULE}\nRespond ONLY with a JSON array`,
+				`${MONITOR_AUTHORING_HEADER}\nTask: ${instruction}\n${MONITOR_AUTHORING_NO_WAIT_RULE}\n${MONITOR_AUTHORING_REPORT_RULE}\nRespond ONLY with a JSON array`,
 			),
 		).toBe(true);
 		expect(prompt).toContain('{"eventId","note"}');
@@ -379,7 +380,7 @@ test("a monitor without an instruction gets no task segment", async () => {
 		// task segment at all.
 		expect(
 			prompts[0]!.startsWith(
-				`${MONITOR_AUTHORING_HEADER}\n${MONITOR_AUTHORING_REPORT_RULE}\nRespond ONLY with a JSON array`,
+				`${MONITOR_AUTHORING_HEADER}\n${MONITOR_AUTHORING_NO_WAIT_RULE}\n${MONITOR_AUTHORING_REPORT_RULE}\nRespond ONLY with a JSON array`,
 			),
 		).toBe(true);
 		database.close();

@@ -23,6 +23,7 @@ import {
 import { GjcRuntimeError } from "../src/orchestrator/rebind";
 import {
 	ModelNotSelectedError,
+	SessionBusyStalledError,
 	SessionRequestTimeoutError,
 	SessionTerminalError,
 } from "../src/orchestrator/session-port";
@@ -30,6 +31,7 @@ import { currentSweep, inSweep, SweepLimiter } from "../src/orchestrator/sweep-l
 import { RelayHelloError, RelayRefusedError } from "../src/orchestrator/tail-runner";
 import { startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
+import { BROKER_PROMPT_BUSY_REFUSAL } from "../src/store/groups/bindings";
 import {
 	MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS,
 	MONITOR_EVENT_MAX_OPEN_AGE_MS,
@@ -3264,6 +3266,80 @@ describe("#702: an exhausted event held on an unresolvable authoring turn", () =
 			now: () => clock,
 		};
 	}
+
+	test("a slot refused by a busy session keeps its retry budget and reports once the session frees", async () => {
+		const { db, eventId, sessionPort, propagator, advance } = await hourlyPendingTurn();
+		advance(-30 * 60_000);
+		db.core.metaDelete(`monitor_authoring_turn:${eventId}`);
+		db.transaction((tx) => db.monitors.failureRecord(tx, eventId, "session_busy", "busy"));
+		const request = sessionPort.request.bind(sessionPort);
+		let refusals = 0;
+		sessionPort.request = async (input) => {
+			refusals++;
+			throw new SessionBusyStalledError(input.sessionId, input.opRef, 300_000, "unchanged");
+		};
+		for (let round = 0; round < MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS + 1; round++) await propagator.reconcile();
+		expect(refusals).toBe(MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS + 1);
+		expect(stage(db, eventId)).toBe("failed");
+		expect(db.monitors.failure(eventId)?.code).toBe("session_busy");
+
+		// Past the next slot the budget applies again, so a session that never frees is given up.
+		advance(60 * 60_000);
+		for (let round = 0; round < MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS + 1; round++) await propagator.reconcile();
+		expect(stage(db, eventId)).toBe("failed_no_retry");
+		sessionPort.request = request;
+	});
+
+	test("a manual event refused by a busy session spends its ordinary retry budget", async () => {
+		const { db, monitorId, eventId, sessionPort, propagator, now, advance } = await hourlyPendingTurn();
+		advance(-30 * 60_000);
+		const manual = crypto.randomUUID();
+		db.transaction((tx) => {
+			db.monitors.eventUpdate(tx, eventId, "failed_no_retry");
+			db.monitors.eventCreate(tx, {
+				eventId: manual,
+				monitorId,
+				eventType: "hourly.tick",
+				payloadJson: "{}",
+				firedAt: new Date(now() - 60_000).toISOString(),
+			});
+			db.monitors.eventUpdate(tx, manual, "failed");
+			db.monitors.failureRecord(tx, manual, "session_busy", "busy");
+		});
+		sessionPort.request = async (input) => {
+			throw new SessionBusyStalledError(input.sessionId, input.opRef, 300_000, "unchanged");
+		};
+		for (let round = 0; round < MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS + 1; round++) await propagator.reconcile();
+		expect(stage(db, manual)).toBe("failed_no_retry");
+	});
+
+	test("a busy-refused prompt with unknown status is retried at the next slot, not left unresolved", async () => {
+		const { db, eventId, opRef, sessionPort, propagator } = await hourlyPendingTurn();
+		sessionPort.forgetOperation(opRef);
+		const authority = db.bindings.brokerAuthority()!;
+		const scope = JSON.stringify(["s1", opRef]);
+		db.transaction((tx) => {
+			db.bindings.beginBrokerOperation(tx, authority, {
+				operation: "turn.prompt",
+				scope,
+				operationRef: opRef,
+				requestJson: JSON.stringify({ sessionId: "s1", opRef }),
+			});
+			db.bindings.completeBrokerOperation(
+				tx,
+				authority,
+				"turn.prompt",
+				scope,
+				opRef,
+				JSON.stringify(BROKER_PROMPT_BUSY_REFUSAL),
+			);
+			db.monitors.failureRecord(tx, eventId, "session_busy", "busy");
+		});
+		await propagator.reconcile();
+		expect(db.monitors.failure(eventId)?.code).not.toBe("authoring_turn_unresolved");
+		expect(sessionPort.sendAttempts).toHaveLength(1);
+		expect(sessionPort.sendAttempts[0]!.opRef).not.toBe(opRef);
+	});
 
 	test("#910: hourly pending retries stop at the next slot but a late result is still harvested", async () => {
 		const { db, eventId, opRef, pointer, sessionPort, propagator } = await hourlyPendingTurn();

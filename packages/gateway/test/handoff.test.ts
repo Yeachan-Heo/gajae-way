@@ -213,7 +213,7 @@ test("a chain deeper than the cap is refused at the hop that would exceed it", a
 	});
 	say(client, A, "m1", "start");
 	await waitFor(
-		() => turns.length >= 3 && delivered(client, "chan-c").length >= 1,
+		() => turns.length === 3 && delivered(client, "chan-c").length === 1,
 		"third hop completes and is refused at the cap",
 	);
 	expect(turns.map((turn) => turn.originKey)).toEqual([KEY_A, KEY_B, KEY_C]);
@@ -231,7 +231,7 @@ test("a handoff to an origin already in the chain is refused", async () => {
 	});
 	say(client, A, "m1", "start");
 	await waitFor(
-		() => turns.length >= 2 && delivered(client, "chan-b").length >= 1,
+		() => turns.length === 2 && delivered(client, "chan-b").length === 1 && delivered(client, "chan-a").length === 1,
 		"return handoff is refused in the source",
 	);
 	// A ran once (the human's message), B once (the handoff); nothing ran A again.
@@ -449,7 +449,14 @@ test("several handoffs, posts and local text parse from one reply", async () => 
 		[KEY_C]: () => "C here",
 	});
 	say(client, A, "m1", "시작");
-	await settle();
+	await waitFor(
+		() =>
+			turns.length === 3 &&
+			delivered(client, "chan-b").length === 1 &&
+			delivered(client, "chan-c").length === 1 &&
+			delivered(client, "chan-a").join("\n").includes("nowhere로의 핸드오프 실패"),
+		"several handoffs, posts and local text parse from one reply",
+	);
 	expect(turns.map((turn) => turn.originKey).sort()).toEqual([KEY_A, KEY_B, KEY_C]);
 	expect(turns.find((turn) => turn.originKey === KEY_B)?.text).toContain("relay stall triage");
 	expect(turns.find((turn) => turn.originKey === KEY_B)?.text).not.toContain("deploy check");
@@ -601,7 +608,7 @@ test("a wake that would exceed the hop limit is refused and reported in the sour
 	});
 	say(client, A, "m1", "start");
 	await waitFor(
-		() => turns.length >= 3 && delivered(client, "chan-c").length >= 2,
+		() => turns.length === 3 && delivered(client, "chan-c").length === 2,
 		"wake exceeds the hop cap and is reported in the source",
 	);
 	expect(turns.map((turn) => turn.originKey)).toEqual([KEY_A, KEY_B, KEY_C]);
