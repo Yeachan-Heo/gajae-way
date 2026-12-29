@@ -562,9 +562,17 @@ export async function runSpawn(args: readonly string[], options: RunSpawnOptions
 		for (const [filePath, content] of plannedFiles) {
 			const isPlanFile = filePath.endsWith("spawn-plan.json");
 			if (!parsed.force && !isPlanFile && (await exists(filePath))) {
-				// Preserve existing customized persona files unless --force is explicitly passed
-				const existing = await readFile(filePath, "utf8").catch(() => "");
-				if (existing.trim().length > 0) {
+				// Preserve existing customized persona files unless --force is explicitly passed.
+				// If reading fails for any reason other than ENOENT (e.g. EACCES), skip rather than overwriting.
+				let shouldSkip = true;
+				try {
+					const existing = await readFile(filePath, "utf8");
+					shouldSkip = existing.trim().length > 0;
+				} catch (err) {
+					const code = (err as NodeJS.ErrnoException | undefined)?.code;
+					shouldSkip = code !== "ENOENT";
+				}
+				if (shouldSkip) {
 					skipped.push(filePath);
 					continue;
 				}

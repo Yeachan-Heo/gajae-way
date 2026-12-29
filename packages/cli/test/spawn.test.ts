@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SetupError } from "../src/setup";
@@ -126,5 +126,31 @@ describe("gajaeway spawn", () => {
 		});
 		expect(forced.skipped).toEqual([]);
 		expect(await readFile(join(home, "workspace/SOUL.md"), "utf8")).toContain("새가재");
+	});
+
+	test("preserves existing persona files when reading them fails without --force", async () => {
+		const workspaceRoot = await mkdtemp(join(tmpdir(), "gajaeway-spawn-repos-perm-"));
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-spawn-home-perm-"));
+		tempDirs.push(workspaceRoot, home);
+
+		const workspaceDir = join(home, "workspace");
+		const soulPath = join(workspaceDir, "SOUL.md");
+		await mkdir(workspaceDir, { recursive: true });
+		await writeFile(soulPath, "# Protected Custom Soul\n", "utf8");
+		await chmod(soulPath, 0o000);
+
+		const runCommand = async () => ({ exitCode: 1, stdout: "" });
+		try {
+			const res = await runSpawn(["--scan-dir", workspaceRoot, "--name", "가재"], {
+				home,
+				runCommand,
+				log: () => {},
+			});
+			expect(res.skipped).toContain(soulPath);
+			expect(res.written).not.toContain(soulPath);
+		} finally {
+			await chmod(soulPath, 0o600);
+		}
+		expect(await readFile(soulPath, "utf8")).toBe("# Protected Custom Soul\n");
 	});
 });
