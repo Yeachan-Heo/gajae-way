@@ -480,6 +480,209 @@ describe("gajaeway up", () => {
 		]);
 	});
 
+	test("retries only the missing adapter on a healthy gateway without spawning broker or daemon and preserves tracked PIDs", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-adapter-retry-"));
+		const binDir = await mkdtemp(join(tmpdir(), "gajaeway-up-adapter-retry-bin-"));
+		tempDirs.push(home, binDir);
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		await mkdir(join(home, "workspace"), { recursive: true });
+		await writeFile(join(home, "workspace", "SOUL.md"), "# Existing\n");
+		await writeFile(join(home, "adapter-discord.json"), JSON.stringify({ token: "d" }));
+		await writeFile(join(home, "adapter-slack.json"), JSON.stringify({ botToken: "xoxb-1" }));
+		for (const name of ["gajaeway-gateway", "gajaeway-discord", "gajaeway-slack"]) {
+			await writeFile(join(binDir, name), "#!/bin/sh\n", { mode: 0o755 });
+		}
+
+		let nextPid = 62_000;
+		let probeCount = 0;
+		await expect(
+			runUp(["--bin-dir", binDir], {
+				home,
+				brokerSettleMs: 0,
+				pollIntervalMs: 1,
+				sleep: async () => {},
+				log: () => {},
+				probeGateway: async () => ++probeCount >= 2,
+				readProcessStartIdentity: (pid) => `seam:${pid}`,
+				spawnDetached: (spec) => {
+					if (spec.cmd.includes("gajaeway-slack")) throw new Error("ENOENT: adapter-spawn-failed");
+					return ++nextPid;
+				},
+			}),
+		).rejects.toThrow("ENOENT: adapter-spawn-failed");
+
+		const beforeRetry = JSON.parse(await readFile(join(home, "up-pids.json"), "utf8")) as {
+			processes: Array<{ role: string; pid: number; startIdentity?: string }>;
+		};
+		expect(beforeRetry.processes.map((p) => [p.role, p.pid, p.startIdentity])).toEqual([
+			["broker", 62_001, "seam:62001"],
+			["daemon", 62_002, "seam:62002"],
+			["adapter-discord", 62_003, "seam:62003"],
+		]);
+
+		const retrySpawned: UpSpawnSpec[] = [];
+		const logs: string[] = [];
+		const retry = await runUp(["--bin-dir", binDir], {
+			home,
+			brokerSettleMs: 0,
+			pollIntervalMs: 1,
+			sleep: async () => {},
+			log: (line) => logs.push(line),
+			probeGateway: async () => true,
+			readConnectedClients: async () => ["adapter-discord"],
+			readProcessStartIdentity: (pid) => `seam:${pid}`,
+			verifyProcess: () => true,
+			spawnDetached: (spec) => {
+				retrySpawned.push(spec);
+				return ++nextPid;
+			},
+		});
+
+		expect(retry.alreadyRunning).toBe(true);
+		expect(retrySpawned.map((s) => [s.cmd, ...s.args])).toEqual([[join(binDir, "gajaeway-slack")]]);
+		const afterRetry = JSON.parse(await readFile(join(home, "up-pids.json"), "utf8")) as {
+			processes: Array<{ role: string; pid: number; startIdentity?: string }>;
+		};
+		expect(afterRetry.processes.map((p) => [p.role, p.pid, p.startIdentity])).toEqual([
+			["broker", 62_001, "seam:62001"],
+			["daemon", 62_002, "seam:62002"],
+			["adapter-discord", 62_003, "seam:62003"],
+			["adapter-slack", 62_004, "seam:62004"],
+		]);
+		const retryLog = logs.join("\n");
+		expect(retryLog).toContain("Running adapters: discord");
+		expect(retryLog).toContain("Started adapters: slack");
+		for (const spec of retrySpawned) {
+			expect(spec.args).not.toEqual(["broker"]);
+			expect(spec.args).not.toEqual(["daemon"]);
+		}
+	});
+
+	test("spawns nothing on a healthy gateway when all enabled adapters are tracked and running", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-all-adapters-"));
+		tempDirs.push(home);
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		await mkdir(join(home, "workspace"), { recursive: true });
+		await writeFile(join(home, "workspace", "SOUL.md"), "# Existing\n");
+		await writeFile(join(home, "adapter-discord.json"), JSON.stringify({ token: "d" }));
+		await writeFile(join(home, "adapter-slack.json"), JSON.stringify({ botToken: "xoxb-1" }));
+		await writeFile(
+			join(home, "up-pids.json"),
+			JSON.stringify({
+				processes: [
+					{
+						role: "broker",
+						pid: 63_001,
+						cmd: "gajaeway-gateway",
+						startedAt: "2026-12-30T00:00:00Z",
+						startIdentity: "seam:broker",
+					},
+					{
+						role: "daemon",
+						pid: 63_002,
+						cmd: "gajaeway-gateway",
+						startedAt: "2026-12-30T00:00:00Z",
+						startIdentity: "seam:daemon",
+					},
+					{
+						role: "adapter-discord",
+						pid: 63_003,
+						cmd: "gajaeway-discord",
+						startedAt: "2026-12-30T00:00:00Z",
+						startIdentity: "seam:discord",
+					},
+					{
+						role: "adapter-slack",
+						pid: 63_004,
+						cmd: "gajaeway-slack",
+						startedAt: "2026-12-30T00:00:00Z",
+						startIdentity: "seam:slack",
+					},
+				],
+			}),
+		);
+
+		const spawned: UpSpawnSpec[] = [];
+		let connectedClientReads = 0;
+		const logs: string[] = [];
+		const res = await runUp([], {
+			home,
+			log: (line) => logs.push(line),
+			probeGateway: async () => true,
+			verifyProcess: () => true,
+			readConnectedClients: async () => {
+				connectedClientReads++;
+				return [];
+			},
+			spawnDetached: (spec) => {
+				spawned.push(spec);
+				return 63_999;
+			},
+		});
+
+		expect(res.alreadyRunning).toBe(true);
+		expect(spawned).toEqual([]);
+		expect(connectedClientReads).toBe(0);
+		const log = logs.join("\n");
+		expect(log).toContain("Running adapters: discord, slack");
+		expect(log).not.toContain("Could not confirm running adapter");
+	});
+
+	test("spawns nothing for an untracked adapter already connected according to gateway.status", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-connected-adapter-"));
+		tempDirs.push(home);
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		await mkdir(join(home, "workspace"), { recursive: true });
+		await writeFile(join(home, "workspace", "SOUL.md"), "# Existing\n");
+		await writeFile(join(home, "adapter-slack.json"), JSON.stringify({ botToken: "xoxb-1" }));
+
+		const spawned: UpSpawnSpec[] = [];
+		const logs: string[] = [];
+		const res = await runUp([], {
+			home,
+			log: (line) => logs.push(line),
+			probeGateway: async () => true,
+			readConnectedClients: async () => ["adapter-slack"],
+			spawnDetached: (spec) => {
+				spawned.push(spec);
+				return 64_001;
+			},
+		});
+
+		expect(res.alreadyRunning).toBe(true);
+		expect(spawned).toEqual([]);
+		const log = logs.join("\n");
+		expect(log).toContain("Running adapters: slack");
+		expect(log).not.toContain("Could not confirm running adapter");
+	});
+
+	test("does not spawn an unconfirmed adapter when connected-client evidence is unavailable", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-unconfirmed-adapter-"));
+		tempDirs.push(home);
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		await mkdir(join(home, "workspace"), { recursive: true });
+		await writeFile(join(home, "workspace", "SOUL.md"), "# Existing\n");
+		await writeFile(join(home, "adapter-slack.json"), JSON.stringify({ botToken: "xoxb-1" }));
+
+		const spawned: UpSpawnSpec[] = [];
+		const logs: string[] = [];
+		const res = await runUp([], {
+			home,
+			log: (line) => logs.push(line),
+			probeGateway: async () => true,
+			readConnectedClients: async () => undefined,
+			spawnDetached: (spec) => {
+				spawned.push(spec);
+				return 65_001;
+			},
+		});
+
+		expect(res.alreadyRunning).toBe(true);
+		expect(spawned).toEqual([]);
+		const log = logs.join("\n");
+		expect(log).toContain("Could not confirm running adapter(s): slack; not started.");
+	});
+
 	test("records an OS process start identity when launching tracked processes", async () => {
 		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-launch-identity-"));
 		tempDirs.push(home);

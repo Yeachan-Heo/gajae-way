@@ -63,6 +63,8 @@ export interface UpOptions extends Omit<RunSetupOptions, "home"> {
 	readonly runSpawnFn?: (args: readonly string[], options: RunSpawnOptions) => Promise<unknown>;
 	/** Test seam for probing whether the gateway daemon socket is ready. */
 	readonly probeGateway?: (socketPath: string) => Promise<boolean>;
+	/** Test seam for reading connected client names from `gateway.status` (undefined = evidence unavailable). */
+	readonly readConnectedClients?: (socketPath: string) => Promise<readonly string[] | undefined>;
 	/** Test seam for spawning detached background processes; returns the child PID when known. */
 	readonly spawnDetached?: (spec: UpSpawnSpec) => Promise<number | undefined> | number | undefined;
 	/** Test seam for reading an OS process start identity (used to detect PID reuse). */
@@ -287,6 +289,35 @@ async function defaultProbeGateway(socketPath: string): Promise<boolean> {
 		}
 	} catch {
 		return false;
+	}
+}
+
+/**
+ * Reads the connected client names reported by `gateway.status`. Returns `undefined`
+ * when the status response is unavailable or omits a well-formed `clients` census,
+ * so callers never mistake missing evidence for "no adapter is running".
+ */
+async function defaultReadConnectedClients(socketPath: string): Promise<readonly string[] | undefined> {
+	try {
+		const client = await GajaewayClient.connectSocket(socketPath, {
+			requestTimeoutMs: 2_000,
+			negotiationTimeoutMs: 2_000,
+		});
+		try {
+			const status = await client.status();
+			const clients = status.clients;
+			if (!Array.isArray(clients)) return undefined;
+			const names: string[] = [];
+			for (const entry of clients) {
+				if (typeof entry?.name !== "string" || entry.name.length === 0) return undefined;
+				names.push(entry.name);
+			}
+			return names;
+		} finally {
+			await client.close();
+		}
+	} catch {
+		return undefined;
 	}
 }
 
@@ -575,6 +606,7 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 	const cwd = options.cwd ?? process.cwd();
 	const sleep = options.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
 	const probeGateway = options.probeGateway ?? defaultProbeGateway;
+	const readConnectedClients = options.readConnectedClients ?? defaultReadConnectedClients;
 	const spawnDetached = options.spawnDetached ?? defaultSpawnDetached;
 	const readStartIdentity = options.readProcessStartIdentity ?? readProcessStartIdentity;
 	const verifyProcess =
@@ -640,9 +672,111 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 		pollIntervalMs: options.lockPollIntervalMs,
 	});
 	try {
-		if (await probeGateway(socket)) {
+		let logsDirReady = false;
+		const ensureLogsDir = async (): Promise<void> => {
+			if (logsDirReady) return;
+			await mkdir(logsDir, { recursive: true, mode: 0o700 });
+			await chmod(logsDir, 0o700);
+			logsDirReady = true;
+		};
+
+		const childEnv: NodeJS.ProcessEnv = { ...env, GAJAEWAY_HOME: options.home };
+		const existingTracked = await readTrackedPids(options.home);
+		const aliveByRole = new Map<string, TrackedUpProcess>();
+		let discardedStale = false;
+		for (const prev of existingTracked) {
+			if (await verifyProcess(prev)) {
+				aliveByRole.set(prev.role, prev);
+			} else {
+				discardedStale = true;
+			}
+		}
+
+		const gatewayHealthy = await probeGateway(socket);
+		// On a healthy gateway, preserve every existing PID record; only verified records
+		// count as running adapters. The restart path reconciles stale entries.
+		const trackedByRole: Map<string, TrackedUpProcess> = gatewayHealthy
+			? new Map(existingTracked.map((prev) => [prev.role, prev]))
+			: new Map(aliveByRole);
+		if (!gatewayHealthy && discardedStale) {
+			await persistTrackedPids(options.home, [...trackedByRole.values()]);
+		}
+
+		const recordTracked = async (role: string, pid: number, cmd: string): Promise<void> => {
+			const startIdentity = await readStartIdentity(pid);
+			const entry: TrackedUpProcess = {
+				role,
+				pid,
+				cmd,
+				startedAt: new Date().toISOString(),
+				...(startIdentity !== undefined ? { startIdentity } : {}),
+			};
+			trackedByRole.set(role, entry);
+			aliveByRole.set(role, entry);
+			await persistTrackedPids(options.home, [...trackedByRole.values()]);
+		};
+
+		const launchAdapter = async (adapter: string): Promise<boolean> => {
+			const role = `adapter-${adapter}`;
+			if (aliveByRole.has(role)) return true;
+			await ensureLogsDir();
+			const adapterBin = await resolveGajaewayBinary(`gajaeway-${adapter}`, {
+				binDir,
+				env,
+				execPath: options.execPath,
+				cwd,
+			});
+			const adapterPid = await spawnDetached({
+				cmd: adapterBin,
+				args: [],
+				env: childEnv,
+				logPath: join(logsDir, `adapter-${adapter}.log`),
+				cwd,
+			});
+			if (adapterPid === undefined) return false;
+			await recordTracked(role, adapterPid, adapterBin);
+			return true;
+		};
+
+		if (gatewayHealthy) {
 			log("✓ gajae-way is already running.");
-			if (adapters.length > 0) log(`✓ Enabled adapters: ${adapters.join(", ")}`);
+			const runningAdapters: string[] = [];
+			const startedAdapters: string[] = [];
+			const unconfirmedAdapters: string[] = [];
+			let connectedClients: readonly string[] | undefined;
+			let statusLoaded = false;
+			for (const adapter of adapters) {
+				const role = `adapter-${adapter}`;
+				if (aliveByRole.has(role)) {
+					runningAdapters.push(adapter);
+					continue;
+				}
+				if (!statusLoaded) {
+					statusLoaded = true;
+					try {
+						connectedClients = await readConnectedClients(socket);
+					} catch {
+						connectedClients = undefined;
+					}
+				}
+				// Without a well-formed connected-client census we cannot tell an externally
+				// started adapter from a missing one, so refuse to risk a duplicate process.
+				if (connectedClients === undefined) {
+					unconfirmedAdapters.push(adapter);
+					continue;
+				}
+				if (connectedClients.includes(role)) {
+					runningAdapters.push(adapter);
+					continue;
+				}
+				if (await launchAdapter(adapter)) startedAdapters.push(adapter);
+				else unconfirmedAdapters.push(adapter);
+			}
+			if (runningAdapters.length > 0) log(`✓ Running adapters: ${runningAdapters.join(", ")}`);
+			if (startedAdapters.length > 0) log(`✓ Started adapters: ${startedAdapters.join(", ")}`);
+			if (unconfirmedAdapters.length > 0) {
+				log(`⚠ Could not confirm running adapter(s): ${unconfirmedAdapters.join(", ")}; not started.`);
+			}
 			log("\nNext:");
 			log("  • Mention your employee in Slack, Discord, or Telegram");
 			log("  • Check status: gajaeway status");
@@ -651,37 +785,10 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 			return { alreadyRunning: true, ranSetup, ranSpawn, adapters, logsDir, gatewayBinary };
 		}
 
-		await mkdir(logsDir, { recursive: true, mode: 0o700 });
-		await chmod(logsDir, 0o700);
+		await ensureLogsDir();
 
-		const childEnv: NodeJS.ProcessEnv = { ...env, GAJAEWAY_HOME: options.home };
 		// Reconcile any surviving detached processes (e.g. broker/adapters still alive after a daemon crash)
 		// so restarting the stack never drops ownership or spawns duplicates of already-running roles.
-		const trackedByRole = new Map<string, TrackedUpProcess>();
-		let discardedStale = false;
-		for (const prev of await readTrackedPids(options.home)) {
-			if (await verifyProcess(prev)) {
-				trackedByRole.set(prev.role, prev);
-			} else {
-				discardedStale = true;
-			}
-		}
-		if (discardedStale) {
-			await persistTrackedPids(options.home, [...trackedByRole.values()]);
-		}
-
-		const recordTracked = async (role: string, pid: number, cmd: string): Promise<void> => {
-			const startIdentity = await readStartIdentity(pid);
-			trackedByRole.set(role, {
-				role,
-				pid,
-				cmd,
-				startedAt: new Date().toISOString(),
-				...(startIdentity !== undefined ? { startIdentity } : {}),
-			});
-			await persistTrackedPids(options.home, [...trackedByRole.values()]);
-		};
-
 		log("Starting broker, gateway daemon, and adapters...");
 		if (!trackedByRole.has("broker")) {
 			const brokerPid = await spawnDetached({
@@ -728,24 +835,7 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 		}
 
 		for (const adapter of adapters) {
-			const role = `adapter-${adapter}`;
-			if (trackedByRole.has(role)) continue;
-			const adapterBin = await resolveGajaewayBinary(`gajaeway-${adapter}`, {
-				binDir,
-				env,
-				execPath: options.execPath,
-				cwd,
-			});
-			const adapterPid = await spawnDetached({
-				cmd: adapterBin,
-				args: [],
-				env: childEnv,
-				logPath: join(logsDir, `adapter-${adapter}.log`),
-				cwd,
-			});
-			if (adapterPid !== undefined) {
-				await recordTracked(role, adapterPid, adapterBin);
-			}
+			await launchAdapter(adapter);
 		}
 		if (trackedByRole.size > 0) {
 			await persistTrackedPids(options.home, [...trackedByRole.values()]);
