@@ -2178,13 +2178,13 @@ describe("durable cron slot catch-up (#157)", () => {
 	const noted = async (_id: string, text: string) =>
 		JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "note" })));
 
-	async function cronMonitor(schedule: string, createdAt: Date) {
+	async function cronMonitor(schedule: string, createdAt: Date, burstPolicy: "coalesce" | "dedupe" = "coalesce") {
 		const fixture = await harness(noted);
 		const monitor = fixture.registry.add({
 			name: `cron ${schedule}`,
 			trigger: { kind: "cron", schedule },
 			eventTypes: ["memory.canonicalize"],
-			burstPolicy: "dedupe",
+			burstPolicy,
 			enabled: true,
 		});
 		backdateMonitor(fixture.database, monitor.monitorId, createdAt);
@@ -2392,6 +2392,32 @@ describe("durable cron slot catch-up (#157)", () => {
 			[at(11), at(12), at(13)].map((slot) => slot.toISOString()),
 		);
 		expect(fixture.database.monitors.slotExists(fixture.monitor.monitorId, at(10).toISOString())).toBe(false);
+	});
+
+	test("dedupe monitors coalesce boot catch-up to the newest slot and record the skipped summary", async () => {
+		const fixture = await cronMonitor("0 * * * *", at(10, 15), "dedupe");
+		const errors: string[] = [];
+		const originalError = console.error;
+		console.error = (...values: unknown[]) => errors.push(values.map(String).join(" "));
+		try {
+			await incarnation(fixture, at(13, 5));
+		} finally {
+			console.error = originalError;
+		}
+		expect(admitted(fixture.database, fixture.monitor.monitorId)).toEqual([at(13).toISOString()]);
+		expect(fixture.registry.cronState(fixture.monitor.monitorId)).toEqual({
+			cursor: at(12).toISOString(),
+			skippedTotal: 2,
+			lastSkip: {
+				count: 2,
+				oldest: at(11).toISOString(),
+				newest: at(12).toISOString(),
+				recordedAt: at(13, 5).toISOString(),
+			},
+		});
+		expect(
+			errors.some((line) => line.startsWith(`monitor_slots_skipped monitor=${fixture.monitor.monitorId} count=2`)),
+		).toBe(true);
 	});
 
 	test("age/count skips advance a durable cursor and are exposed without recounting", async () => {

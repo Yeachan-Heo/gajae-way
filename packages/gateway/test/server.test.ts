@@ -1736,6 +1736,74 @@ test("the sweep expires a stale unsettled row and alerts once even with no adapt
 	}
 });
 
+test("stale failed_ambiguous age expirations suppress the owner DM burst while fresh expirations still notify", async () => {
+	const logs: string[] = [];
+	const originalError = console.error;
+	console.error = (...values: unknown[]) => logs.push(values.map(String).join(" "));
+	const ownerTarget = {
+		origin: { platform: "discord" as const, kind: "dm" as const, conversationId: "owner", peerId: "owner" },
+	};
+	try {
+		const { client, config, database } = await startDeliveryServer({ ownerTarget, deliverySweepIntervalMs: 20 });
+		const ledger = new DeliveryService(database);
+		const deliveryOriginKey = "discord/dm/stale/peer=owner";
+		const staleIds: string[] = [];
+		for (let index = 0; index < 7; index++) {
+			const deliveryId = `stale-ambiguous-${index}`;
+			staleIds.push(deliveryId);
+			ledger.createPending({
+				deliveryId,
+				turnId: `turn-${deliveryId}`,
+				originKey: deliveryOriginKey,
+				payloadJson: "{}",
+			});
+			ledger.fail(deliveryId, true, "send unknown");
+		}
+		const freshId = "recent-ambiguous";
+		ledger.createPending({
+			deliveryId: freshId,
+			turnId: `turn-${freshId}`,
+			originKey: deliveryOriginKey,
+			payloadJson: "{}",
+		});
+		ledger.fail(freshId, true, "send unknown");
+		const oldAt = new Date(Date.now() - 103 * 24 * 60 * 60_000).toISOString();
+		const freshAt = new Date(Date.now() - 25 * 60 * 60_000).toISOString();
+		const raw = new Database(config.dbPath);
+		raw
+			.query("UPDATE deliveries SET created_at = ?, updated_at = ? WHERE delivery_id LIKE 'stale-ambiguous-%'")
+			.run(oldAt, oldAt);
+		raw
+			.query("UPDATE deliveries SET created_at = ?, updated_at = ? WHERE delivery_id = ?")
+			.run(freshAt, freshAt, freshId);
+		raw.close();
+		for (let attempt = 0; attempt < 400 && ledger.get(freshId)?.state !== "expired"; attempt++) await Bun.sleep(5);
+		expect(ledger.get(freshId)?.state).toBe("expired");
+		for (const id of staleIds) expect(ledger.get(id)?.state).toBe("expired");
+		for (
+			let attempt = 0;
+			attempt < 400 &&
+			!client.frames.some(
+				(frame) => frame.event === "chat.message" && String(frame.payload?.text ?? "").includes(freshId),
+			);
+			attempt++
+		)
+			await Bun.sleep(5);
+		await Bun.sleep(100);
+		const notices = client.frames.filter(
+			(frame) => frame.event === "chat.message" && String(frame.payload?.text ?? "").includes("[delivery lost]"),
+		);
+		expect(notices).toHaveLength(1);
+		expect(notices[0]?.payload.text).toContain(`gajaeway ops redeliver ${freshId}`);
+		for (const id of staleIds) expect(notices[0]?.payload.text).not.toContain(id);
+		for (const line of logs.filter((entry) => entry.startsWith("delivery_expired deliveryId=stale-ambiguous-")))
+			expect(line).toContain("stale=true owner_notice=suppressed");
+		client.close();
+	} finally {
+		console.error = originalError;
+	}
+});
+
 test("ops.redeliver requeues expired rows by id or since and immediately publishes them", async () => {
 	const { client, database } = await startDeliveryServer();
 	const ledger = new DeliveryService(database);
