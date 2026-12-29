@@ -2588,9 +2588,13 @@ test("unengaged guild images cannot exhaust declined-fence admission for an auth
 			completed?: boolean;
 			declined?: boolean;
 		}>;
-		expect(rows.filter((entry) => entry.declined === true)).toHaveLength(2_000);
+		// Each first-seen preflight decline adds its own durable restore fence,
+		// but none of them enters unresolved admission or blocks the authorized image.
+		expect(rows.filter((entry) => entry.declined === true)).toHaveLength(2_004);
 		expect(rows.find((entry) => entry.messageId === authorized.id)).toMatchObject({ completed: true });
-		expect(rows.filter((entry) => entry.messageId === unengaged[0]?.id)).toEqual([]);
+		expect(rows.filter((entry) => entry.messageId === unengaged[0]?.id)).toEqual([
+			expect.objectContaining({ completed: true, declined: true }),
+		]);
 	} finally {
 		cleanupTimers();
 		await rm(home, { recursive: true, force: true });
@@ -2640,7 +2644,16 @@ test("a preflight-declined image records context without preparing and retries a
 		expect(await readFile(outboxPath, "utf8")).toBe("[]\n");
 		expect(await bounded(adapter.processImage(message as never, engagement!))).toBe("acked");
 		expect(preparations).toBe(0);
-		expect(await readFile(outboxPath, "utf8")).toBe("[]\n");
+		expect(JSON.parse(await readFile(outboxPath, "utf8"))).toEqual([
+			{
+				messageId: id,
+				channelId,
+				completed: true,
+				completedAt: expect.any(Number),
+				declined: true,
+				origin: { platform: "discord", kind: "channel", conversationId: channelId },
+			},
+		]);
 		const sends = requests.filter((entry) => entry.verb === "chat.send");
 		expect(sends).toHaveLength(2);
 		for (const send of sends) {
@@ -2654,6 +2667,180 @@ test("a preflight-declined image records context without preparing and retries a
 		}
 		await adapter.cursorsFlushed;
 	} finally {
+		held.cleanup();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 12_000);
+
+test("a first-seen preflight-declined image keeps its fence across restore when policy changes", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-preflight-fence-restore-"));
+	const cleanupTimers = trackTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "declined-fence-channel";
+	const now = Date.now();
+	const id = snowflakeFromTimestamp(now - 60_000);
+	const watermark = snowflakeFromTimestamp(now - 90_000);
+	const message = {
+		id,
+		content: "look at this",
+		author: { id: "human", username: "human", bot: false },
+		channel: { id: channelId, name: "general", isDMBased: () => false },
+		mentions: { has: () => false },
+		attachments: [{ name: "photo.png", contentType: "image/png", url: "https://cdn.discordapp.com/photo.png" }],
+	};
+	const requests: Array<{ verb: string; params: any }> = [];
+	let policyEngages = false;
+	let dbIdentity = "old-db";
+	let preparations = 0;
+	try {
+		await writeFile(outboxPath, "[]\n");
+		await saveRecoveryCursors(cursorPath, {
+			...emptyCursors(),
+			gatewayDbIdentity: "old-db",
+			recoveredThrough: { [channelId]: watermark },
+		});
+		const adapter = gateway(
+			cursorPath,
+			async () => ({
+				messages: {
+					fetch: async (query: unknown) => {
+						const single = singleFetchId(query);
+						if (single !== undefined) return single === id ? message : undefined;
+						const after = historyAfter(query);
+						return after === undefined || BigInt(after) < BigInt(id) ? [message] : [];
+					},
+				},
+			}),
+			requests,
+			{ [channelId]: { engagement: "open" } },
+			async (verb) => {
+				if (verb === "gateway.status") return { database: { identity: dbIdentity } };
+				if (verb !== "chat.send") return { engaged: false, turnId: null };
+				return policyEngages ? { engaged: true, turnId: "turn-restored" } : { engaged: false, turnId: null };
+			},
+			async () => {
+				preparations++;
+				return { images: [image], notice: "" };
+			},
+			true,
+			"unused-socket",
+			async () => {},
+			async () => ({ engaged: policyEngages }),
+		);
+		const engagement = decideInbound(message as never, bot, {});
+		expect(engagement).toBeDefined();
+		expect(await bounded(adapter.processImage(message as never, engagement!))).toBe("acked");
+		expect(preparations).toBe(0);
+		const fence = {
+			messageId: id,
+			channelId,
+			completed: true,
+			completedAt: expect.any(Number),
+			declined: true,
+			origin: { platform: "discord", kind: "channel", conversationId: channelId },
+		};
+		expect(JSON.parse(await readFile(outboxPath, "utf8"))).toEqual([fence]);
+		const initialSends = requests.filter((entry) => entry.verb === "chat.send");
+		expect(initialSends).toHaveLength(1);
+		expect(initialSends[0]?.params).toMatchObject({ messageId: id, engagement: { contextOnly: true } });
+		expect(initialSends[0]?.params.images).toBeUndefined();
+
+		// Simulate a gateway database restore and a later policy change that now engages.
+		dbIdentity = "new-db";
+		policyEngages = true;
+		await bounded(adapter.recoverMissedMessages());
+		await adapter.cursorsFlushed;
+		expect(preparations).toBe(0);
+		const sends = requests.filter((entry) => entry.verb === "chat.send");
+		expect(
+			sends.filter((entry) => entry.params.images !== undefined || entry.params.engagement?.contextOnly !== true),
+		).toEqual([]);
+		expect(sends.length).toBeGreaterThanOrEqual(2);
+		expect(sends.every((entry) => entry.params.messageId === id)).toBe(true);
+		expect(JSON.parse(await readFile(outboxPath, "utf8"))).toEqual([fence]);
+	} finally {
+		cleanupTimers();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 15_000);
+
+test("a first-seen preflight-declined image is not acknowledged until its fence is durable", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-preflight-fence-failure-"));
+	const held = holdRetryTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "declined-fence-dm";
+	const id = snowflakeFromTimestamp(Date.now() - 60_000);
+	const message = dmMessage(id, channelId, true);
+	const requests: Array<{ verb: string; params: any }> = [];
+	let preparations = 0;
+	const originalPut = ImageOutbox.prototype.put;
+	let failures = 1;
+	const putSpy = spyOn(ImageOutbox.prototype, "put").mockImplementation(async function (
+		this: ImageOutbox,
+		entry: PendingImage,
+	) {
+		if (entry.messageId === id && entry.completed === true && entry.declined === true && failures > 0) {
+			failures--;
+			throw Object.assign(new Error("EIO: declined fence write"), { code: "EIO" });
+		}
+		return originalPut.call(this, entry);
+	});
+	try {
+		await writeFile(outboxPath, "[]\n");
+		const adapter = gateway(
+			cursorPath,
+			async () => ({ messages: { fetch: async () => [] } }),
+			requests,
+			{},
+			async (verb) => {
+				if (verb === "gateway.status") return { database: { identity: "test-db" } };
+				return { engaged: false, turnId: null };
+			},
+			async () => {
+				preparations++;
+				return { images: [image], notice: "" };
+			},
+			true,
+			"unused-socket",
+			async () => {},
+			async () => ({ engaged: false }),
+		);
+		const engagement = decideInbound(message as never, bot, {});
+		expect(engagement).toBeDefined();
+		expect(await bounded(adapter.processImage(message as never, engagement!))).toBe("unavailable");
+		expect(failures).toBe(0);
+		expect(preparations).toBe(0);
+		expect(JSON.parse(await readFile(outboxPath, "utf8"))).toEqual([]);
+		const firstSends = requests.filter((entry) => entry.verb === "chat.send");
+		expect(firstSends).toHaveLength(1);
+		expect(firstSends[0]?.params).toMatchObject({ messageId: id, engagement: { contextOnly: true } });
+		expect(firstSends[0]?.params.images).toBeUndefined();
+
+		// Retrying re-records context idempotently and persists the fence before acking.
+		expect(await bounded(adapter.processImage(message as never, engagement!))).toBe("acked");
+		expect(preparations).toBe(0);
+		expect(JSON.parse(await readFile(outboxPath, "utf8"))).toEqual([
+			{
+				messageId: id,
+				channelId,
+				completed: true,
+				completedAt: expect.any(Number),
+				declined: true,
+				dm: true,
+				sourceIdentity: imageSourceIdentity(message),
+				sourceText: "describe this",
+			},
+		]);
+		const sends = requests.filter((entry) => entry.verb === "chat.send");
+		expect(sends).toHaveLength(2);
+		for (const send of sends) {
+			expect(send.params).toMatchObject({ messageId: id, engagement: { contextOnly: true } });
+			expect(send.params.images).toBeUndefined();
+		}
+	} finally {
+		putSpy.mockRestore();
 		held.cleanup();
 		await rm(home, { recursive: true, force: true });
 	}

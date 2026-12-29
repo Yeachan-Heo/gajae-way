@@ -3230,7 +3230,8 @@ export class ReconnectingGateway {
 				await this.ensureCursors();
 				await this.rememberInboundDm(sourceOrigin);
 				await this.cursorsFlushed;
-				const recorded = await this.recordDeclinedImageContext(message, entry?.origin ?? sourceOrigin, engagement);
+				const declinedOrigin = entry?.origin ?? sourceOrigin;
+				const recorded = await this.recordDeclinedImageContext(message, declinedOrigin, engagement);
 				if (!recorded) {
 					// Bounded like any other image send (definitive refusals, then 24 hours);
 					// otherwise it would hold later messages and the recovery cursor forever.
@@ -3245,16 +3246,29 @@ export class ReconnectingGateway {
 					if (entry && !entry.completed && !entry.terminal) return this.deferImageFailure(entry);
 					return "unavailable";
 				}
-				if (entry && !entry.completed && !entry.terminal) {
-					try {
-						await this.#imageOutbox.remove(message.id);
-					} catch (error) {
-						console.error(
-							`Discord image preflight-declined cleanup failed message=${message.id}: ${error instanceof Error ? error.message : String(error)}; retrying without preparing.`,
-						);
-						return this.deferImageFailure(entry);
-					}
-				}
+				// A context-only row cannot dedupe a replayed image: a gateway database
+				// restore can drop it, and a later policy change would replay this message as
+				// new image work. Persist the declined fence before acknowledging, using the
+				// reclaimable tombstone design so invalidation keeps it across a restore and
+				// recovery repairs context only. First-seen declines never enter unresolved
+				// admission, so unengaged traffic still cannot consume authorized capacity.
+				const dm = entry?.dm === true || sourceOrigin.kind === "dm";
+				const evidence = entry ?? {
+					messageId: message.id,
+					channelId,
+					sourceIdentity: imageSourceIdentity(message),
+					sourceText: typeof message.content === "string" ? message.content : "",
+				};
+				await this.#imageOutbox.put({
+					messageId: message.id,
+					channelId,
+					completed: true,
+					completedAt: Date.now(),
+					declined: true,
+					...(dm
+						? { ...imageReplayEvidence({ ...evidence, origin: undefined }), dm: true }
+						: { origin: declinedOrigin }),
+				});
 			} catch (error) {
 				console.error(
 					`Discord image preflight-declined handling failed message=${message.id}: ${error instanceof Error ? error.message : String(error)}; retrying without preparing.`,
