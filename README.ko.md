@@ -108,12 +108,13 @@ bun run build   # dist/ 아래 6개 단독 실행 바이너리 생성
 <details open>
 <summary><strong>선택 A: Antigravity CLI (<code>agy</code> ≥ 1.6.0)</strong></summary>
 
-`agy` 설치 및 로그인(`agy models`)을 확인한 뒤, `gajaeway setup`으로 Slack·Discord·Telegram 자격 증명을 설정하고 `$GAJAEWAY_HOME/config.json`에 `"engine": "agy"`를 추가합니다.
+`agy` 설치 및 로그인(`agy models`)을 확인한 뒤, `gajaeway setup --engine agy --open` (Slack 1클릭 App Manifest 자동 오픈) 또는 호스티드 릴레이 OAuth(`gajaeway connect slack --engine agy --relay-url <URL>`)로 연결합니다.
 
 ```sh
 export GAJAEWAY_HOME="$HOME/.gajaeway"
-./dist/gajaeway setup
-# $GAJAEWAY_HOME/config.json에 "engine": "agy" (및 원하는 "model") 설정
+./dist/gajaeway setup --engine agy --open
+# 또는 포털 방문 없는 1클릭 OAuth 로그인 (호스티드 릴레이 사용 시):
+# ./dist/gajaeway connect slack --engine agy --relay-url https://<your-relay>
 ./dist/gajaeway-gateway config check
 ```
 

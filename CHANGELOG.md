@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.7.0] - 2026-12-29
+
+### Upgrade notes
+- The database schema moves from 71 to 72 (adds nullable `monitors.canonical_repository`). Take a backup before upgrading.
+- The GJC runtime pin moves from 0.23.3 to 0.24.1. Existing deployments can also cut over to the new Antigravity CLI (`agy` ≥ 1.6.0) backend without losing memory, monitors, or channel bindings via `gajaeway-gateway cutover --agent-dir <agyStateDir>`.
+
+### Features
+- **gateway**: Add pluggable Antigravity CLI (`agy` ≥ 1.6.0) runtime engine (`engine: "gjc" | "agy"`) with attached/detached server modes, per-turn stream-json transport, live `/model` switching, broker authority cutover, and full Slack/Discord/Telegram parity (#1009, #1073)
+- **onboarding**: Add 1-click Slack App Manifest setup (`gajaeway setup --slack-manifest [--open]`), browser opener helper, and hosted OAuth + WebSocket relay (`gajaeway connect slack|discord`, private `@gajae-gateway/relay`, and `adapter-slack` relay transport) (#1076)
+- **docs**: Reposition `README.md` and `README.ko.md` around *Agent to Employee* — work-first team agent, plain-Markdown memory, and portable runtime backends (#1074)
+- **gateway**: Add opt-in, duplicate-safe automatic mirroring of a thread-root summon's finished answer to its parent channel root (`threadSummonMirror`), through the ordinary cross-post ledger
+
+### Fixes
+- **monitors**: Harden stalled-session recovery across restarts, stop losing slots behind busy sessions, and replace stuck busy sessions on unchanged progress (#1069, #1071, #1072)
+- **gateway**: Unify execution-end proof revalidation, route terminal-null persisted end proofs through revalidation, and match broker exit diagnostics to PID (#1068, #1070)
+
 ## [0.6.0] - 2026-12-27
 
 ### Upgrade notes

@@ -108,12 +108,13 @@ bun run build   # compiles gateway, adapters, admin, and CLI into dist/
 <details open>
 <summary><strong>Option A: Antigravity CLI (<code>agy</code> ≥ 1.6.0)</strong></summary>
 
-Ensure `agy` is installed and authenticated (`agy models`), run `gajaeway setup` to configure Slack, Discord, or Telegram credentials, then set `"engine": "agy"` (and an optional `"model"`, e.g. `"gemini-4-neon-high"`) in `$GAJAEWAY_HOME/config.json`:
+Ensure `agy` is installed and authenticated (`agy models`), run `gajaeway setup` (with 1-click Slack App Manifest via `--slack-manifest --open`, or zero-portal OAuth via `gajaeway connect slack --relay-url <URL>`), then set `"engine": "agy"` (and an optional `"model"`, e.g. `"gemini-4-neon-high"`) in `$GAJAEWAY_HOME/config.json`:
 
 ```sh
 export GAJAEWAY_HOME="$HOME/.gajaeway"
-./dist/gajaeway setup
-# Edit $GAJAEWAY_HOME/config.json to set "engine": "agy"
+./dist/gajaeway setup --engine agy --open
+# Or zero-portal OAuth login against a hosted gajae-way relay:
+# ./dist/gajaeway connect slack --engine agy --relay-url https://<your-relay>
 ./dist/gajaeway-gateway config check
 ```
 
