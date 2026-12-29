@@ -70,7 +70,7 @@ Antigravity CLI(`agy` ≥ 1.6.0) 로그인(`agy models`)만 되어 있으면 `ga
 
 </details>
 
-> **참고:** 기본 `dmPolicy`는 `allowlist`이므로 설정 시 본인 사용자 ID를 넣어야 DM이 허용됩니다. 상태 확인은 `gajaeway status`, 로컬 테스트는 `gajaeway chat`, 종료는 `gajaeway shutdown`입니다. Discord(**Message Content Intent**) 및 Telegram 설정은 [배포 가이드](docs/deployment.md)를 참고하세요.
+> **참고:** 기본 `dmPolicy`는 `allowlist`이므로 설정 시 본인 사용자 ID를 넣어야 DM이 허용됩니다. 상태 확인은 `gajaeway status`, 로컬 테스트는 `gajaeway chat`, 스택 종료는 `gajaeway down`입니다. Discord(**Message Content Intent**) 및 Telegram 설정은 [배포 가이드](docs/deployment.md)를 참고하세요.
 
 ---
 

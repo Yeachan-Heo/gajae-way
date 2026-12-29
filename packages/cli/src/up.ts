@@ -1,5 +1,6 @@
+import { randomUUID } from "node:crypto";
 import { openSync } from "node:fs";
-import { access, chmod, constants as fsConstants, mkdir } from "node:fs/promises";
+import { access, chmod, constants as fsConstants, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { GajaewayClient } from "@gajae-gateway/sdk";
 import { enabledAdapters, type RunSetupOptions, runSetup, SETUP_ENGINES, type SetupEngine, SetupError } from "./setup";
@@ -31,6 +32,13 @@ export interface UpSpawnSpec {
 	readonly cwd: string;
 }
 
+export interface TrackedUpProcess {
+	readonly role: string;
+	readonly pid: number;
+	readonly cmd: string;
+	readonly startedAt: string;
+}
+
 export interface UpOptions extends Omit<RunSetupOptions, "home"> {
 	readonly home: string;
 	readonly socket?: string;
@@ -52,10 +60,25 @@ export interface UpOptions extends Omit<RunSetupOptions, "home"> {
 	readonly runSpawnFn?: (args: readonly string[], options: RunSpawnOptions) => Promise<unknown>;
 	/** Test seam for probing whether the gateway daemon socket is ready. */
 	readonly probeGateway?: (socketPath: string) => Promise<boolean>;
-	/** Test seam for spawning detached background processes. */
-	readonly spawnDetached?: (spec: UpSpawnSpec) => Promise<void> | void;
+	/** Test seam for spawning detached background processes; returns the child PID when known. */
+	readonly spawnDetached?: (spec: UpSpawnSpec) => Promise<number | undefined> | number | undefined;
 	/** Test seam for sleeping. */
 	readonly sleep?: (ms: number) => Promise<void>;
+}
+
+export interface DownOptions {
+	readonly home: string;
+	readonly socket?: string;
+	readonly log?: (line: string) => void;
+	/** Test seam for sending graceful `gateway.shutdown` over the daemon socket. */
+	readonly shutdownGateway?: (socketPath: string) => Promise<boolean>;
+	/** Test seam for sending signals to tracked PIDs. */
+	readonly killPid?: (pid: number, signal: NodeJS.Signals) => void;
+}
+
+export interface DownResult {
+	readonly daemonStopped: boolean;
+	readonly stoppedPids: readonly TrackedUpProcess[];
 }
 
 export interface UpResult {
@@ -222,7 +245,7 @@ async function defaultProbeGateway(socketPath: string): Promise<boolean> {
 	}
 }
 
-function defaultSpawnDetached(spec: UpSpawnSpec): void {
+function defaultSpawnDetached(spec: UpSpawnSpec): number | undefined {
 	const logFd = openSync(spec.logPath, "a", 0o600);
 	const child = Bun.spawn([spec.cmd, ...spec.args], {
 		cwd: spec.cwd,
@@ -233,6 +256,54 @@ function defaultSpawnDetached(spec: UpSpawnSpec): void {
 		detached: true,
 	});
 	child.unref();
+	return typeof child.pid === "number" && child.pid > 0 ? child.pid : undefined;
+}
+
+const UP_PIDS_FILENAME = "up-pids.json";
+
+async function writeTrackedPids(home: string, processes: readonly TrackedUpProcess[]): Promise<void> {
+	const target = join(home, UP_PIDS_FILENAME);
+	const tmp = join(home, `.${UP_PIDS_FILENAME}.tmp-${randomUUID()}`);
+	await writeFile(tmp, `${JSON.stringify({ processes }, null, "\t")}\n`, { mode: 0o600 });
+	await chmod(tmp, 0o600);
+	await rename(tmp, target);
+}
+
+async function readTrackedPids(home: string): Promise<TrackedUpProcess[]> {
+	try {
+		const raw = await readFile(join(home, UP_PIDS_FILENAME), "utf8");
+		const parsed = JSON.parse(raw) as { processes?: unknown };
+		if (!Array.isArray(parsed.processes)) return [];
+		return parsed.processes.filter(
+			(item): item is TrackedUpProcess =>
+				typeof item === "object" &&
+				item !== null &&
+				typeof (item as TrackedUpProcess).role === "string" &&
+				typeof (item as TrackedUpProcess).pid === "number" &&
+				Number.isInteger((item as TrackedUpProcess).pid) &&
+				(item as TrackedUpProcess).pid > 1 &&
+				typeof (item as TrackedUpProcess).cmd === "string",
+		);
+	} catch {
+		return [];
+	}
+}
+
+async function defaultShutdownGateway(socketPath: string): Promise<boolean> {
+	try {
+		const client = await GajaewayClient.connectSocket(socketPath, {
+			requestTimeoutMs: 5_000,
+			negotiationTimeoutMs: 2_000,
+		});
+		try {
+			await client.request("gateway.shutdown", {});
+			return true;
+		} finally {
+			await client.close();
+		}
+	} catch {
+		return false;
+	}
 }
 
 /**
@@ -317,7 +388,7 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 		log("  • Mention your employee in Slack, Discord, or Telegram");
 		log("  • Check status: gajaeway status");
 		log("  • Local chat:   gajaeway chat");
-		log("  • Stop stack:   gajaeway shutdown");
+		log("  • Stop stack:   gajaeway down");
 		return { alreadyRunning: true, ranSetup, ranSpawn, adapters, logsDir, gatewayBinary };
 	}
 
@@ -327,24 +398,33 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 	await chmod(logsDir, 0o700);
 
 	const childEnv: NodeJS.ProcessEnv = { ...env, GAJAEWAY_HOME: options.home };
+	const tracked: TrackedUpProcess[] = [];
 
 	log("Starting broker, gateway daemon, and adapters...");
-	await spawnDetached({
+	const brokerPid = await spawnDetached({
 		cmd: gatewayBinary,
 		args: ["broker"],
 		env: childEnv,
 		logPath: join(logsDir, "broker.log"),
 		cwd,
 	});
+	if (brokerPid !== undefined) {
+		tracked.push({ role: "broker", pid: brokerPid, cmd: gatewayBinary, startedAt: new Date().toISOString() });
+		await writeTrackedPids(options.home, tracked);
+	}
 	if (brokerSettleMs > 0) await sleep(brokerSettleMs);
 
-	await spawnDetached({
+	const daemonPid = await spawnDetached({
 		cmd: gatewayBinary,
 		args: ["daemon"],
 		env: childEnv,
 		logPath: join(logsDir, "daemon.log"),
 		cwd,
 	});
+	if (daemonPid !== undefined) {
+		tracked.push({ role: "daemon", pid: daemonPid, cmd: gatewayBinary, startedAt: new Date().toISOString() });
+		await writeTrackedPids(options.home, tracked);
+	}
 
 	const deadline = Date.now() + timeoutMs;
 	let ready = false;
@@ -359,7 +439,7 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 
 	if (!ready) {
 		throw new SetupError(
-			`gateway daemon did not become ready within ${timeoutMs}ms; inspect ${join(logsDir, "broker.log")} and ${join(logsDir, "daemon.log")}`,
+			`gateway daemon did not become ready within ${timeoutMs}ms; inspect ${join(logsDir, "broker.log")} and ${join(logsDir, "daemon.log")} (run \`gajaeway down\` to clean up detached processes)`,
 		);
 	}
 
@@ -370,13 +450,24 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 			execPath: options.execPath,
 			cwd,
 		});
-		await spawnDetached({
+		const adapterPid = await spawnDetached({
 			cmd: adapterBin,
 			args: [],
 			env: childEnv,
 			logPath: join(logsDir, `adapter-${adapter}.log`),
 			cwd,
 		});
+		if (adapterPid !== undefined) {
+			tracked.push({
+				role: `adapter-${adapter}`,
+				pid: adapterPid,
+				cmd: adapterBin,
+				startedAt: new Date().toISOString(),
+			});
+		}
+	}
+	if (tracked.length > 0) {
+		await writeTrackedPids(options.home, tracked);
 	}
 
 	log("\n✓ gajae-way is up!");
@@ -391,7 +482,56 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 	log("  • Mention your employee in Slack, Discord, or Telegram");
 	log("  • Check status: gajaeway status");
 	log("  • Local chat:   gajaeway chat");
-	log("  • Stop stack:   gajaeway shutdown");
+	log("  • Stop stack:   gajaeway down");
 
 	return { alreadyRunning: false, ranSetup, ranSpawn, adapters, logsDir, gatewayBinary };
+}
+
+/**
+ * `gajaeway down`: Stops the detached stack started by `gajaeway up`
+ * (graceful `gateway.shutdown` for the daemon plus SIGTERM for tracked adapters and broker).
+ */
+export async function runDown(options: DownOptions): Promise<DownResult> {
+	const log = options.log ?? ((line: string) => console.log(line));
+	const socket = options.socket ?? join(options.home, "gateway.sock");
+	const shutdownGateway = options.shutdownGateway ?? defaultShutdownGateway;
+	const killPid = options.killPid ?? ((pid: number, signal: NodeJS.Signals) => process.kill(pid, signal));
+
+	const daemonStopped = await shutdownGateway(socket);
+	const tracked = await readTrackedPids(options.home);
+	const stoppedPids: TrackedUpProcess[] = [];
+
+	// Stop adapters first, then daemon (fallback if socket already closed), then broker last.
+	const ordered = [
+		...tracked.filter((p) => p.role.startsWith("adapter-")),
+		...tracked.filter((p) => p.role === "daemon"),
+		...tracked.filter((p) => p.role === "broker"),
+	];
+
+	for (const proc of ordered) {
+		try {
+			killPid(proc.pid, "SIGTERM");
+			stoppedPids.push(proc);
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException | undefined)?.code;
+			if (code !== "ESRCH") throw error;
+		}
+	}
+
+	await rm(join(options.home, UP_PIDS_FILENAME), { force: true });
+
+	if (daemonStopped || stoppedPids.length > 0) {
+		log(
+			`✓ gajae-way stopped (${[
+				daemonStopped ? "gateway daemon" : undefined,
+				...stoppedPids.map((p) => `${p.role} pid=${p.pid}`),
+			]
+				.filter(Boolean)
+				.join(", ")}).`,
+		);
+	} else {
+		log("gajae-way does not appear to be running.");
+	}
+
+	return { daemonStopped, stoppedPids };
 }

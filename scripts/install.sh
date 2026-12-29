@@ -86,7 +86,10 @@ if [ "$INSTALLED" -eq 0 ] || [ ! -x "$BIN_DIR/gajaeway" ]; then
 	exit 1
 fi
 
-INSTALLED_VERSION="$("$BIN_DIR/gajaeway" --version 2>/dev/null || printf '%s' "$VERSION")"
+if ! INSTALLED_VERSION="$("$BIN_DIR/gajaeway" --version)"; then
+	printf 'error: installed binary %s failed verification (--version exited nonzero)\n' "$BIN_DIR/gajaeway" >&2
+	exit 1
+fi
 printf '\nInstalled gajae-way %s (%d binaries) to %s\n' "$INSTALLED_VERSION" "$INSTALLED" "$BIN_DIR"
 
 case ":${PATH:-}:" in

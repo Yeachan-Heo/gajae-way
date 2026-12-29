@@ -3,7 +3,7 @@ import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SetupError } from "../src/setup";
-import { parseUpArgs, resolveGajaewayBinary, runUp, type UpSpawnSpec } from "../src/up";
+import { parseUpArgs, resolveGajaewayBinary, runDown, runUp, type UpSpawnSpec } from "../src/up";
 
 describe("gajaeway up", () => {
 	const tempDirs: string[] = [];
@@ -113,6 +113,7 @@ describe("gajaeway up", () => {
 		const spawned: UpSpawnSpec[] = [];
 		let probeCount = 0;
 
+		let nextPid = 41_000;
 		const res = await runUp(["--engine", "agy", "--open", "--bin-dir", binDir], {
 			home,
 			brokerSettleMs: 0,
@@ -136,6 +137,7 @@ describe("gajaeway up", () => {
 			},
 			spawnDetached: (spec) => {
 				spawned.push(spec);
+				return ++nextPid;
 			},
 		});
 
@@ -151,6 +153,23 @@ describe("gajaeway up", () => {
 			[join(binDir, "gajaeway-slack")],
 		]);
 		expect(spawned[0]?.env.GAJAEWAY_HOME).toBe(home);
+
+		// Verify `gajaeway down` cleanly shuts down daemon socket AND stops tracked adapter/daemon/broker PIDs in order
+		const killed: Array<[number, NodeJS.Signals]> = [];
+		const downRes = await runDown({
+			home,
+			log: () => {},
+			shutdownGateway: async () => true,
+			killPid: (pid, sig) => {
+				killed.push([pid, sig]);
+			},
+		});
+		expect(downRes.daemonStopped).toBe(true);
+		expect(killed).toEqual([
+			[41_003, "SIGTERM"], // adapter-slack first
+			[41_002, "SIGTERM"], // daemon fallback
+			[41_001, "SIGTERM"], // broker last
+		]);
 	});
 
 	test("skips setup and spawn when already configured and reports cleanly if gateway is already running", async () => {
@@ -177,6 +196,7 @@ describe("gajaeway up", () => {
 			probeGateway: async () => true,
 			spawnDetached: (spec) => {
 				spawned.push(spec);
+				return undefined;
 			},
 		});
 
