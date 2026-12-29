@@ -26,12 +26,13 @@ import type { BrokerAuthority } from "../store/groups/bindings";
 import type { AgyClient, AgySpawnedProcess } from "./agy-client";
 import { validateAgyModelSelection } from "./agy-profiles";
 import {
+	type AgyStreamEvent,
 	AgyTurnFrameTranslator,
 	encodeAgyUserInputFrame,
 	parseAgyStreamLine,
 	resolveAgyModelAndEffort,
 } from "./agy-stream";
-import { sanitizeDiagnostic } from "./rebind";
+import { sanitizeDiagnostic, sanitizeDiagnosticDetail } from "./rebind";
 import {
 	isSilentReply,
 	PromptSubmissionDeadlineExpiredError,
@@ -155,6 +156,8 @@ interface AgyOperationRecord {
 	errorMessage?: string;
 	errorPhase?: string;
 	contextUsage?: SessionContextUsage;
+	/** Estimated content bytes for the first context sample after a compaction. */
+	turnAddedBytes?: AgyTurnAddedBytes;
 	readonly completion: Promise<void>;
 	resolveCompletion: () => void;
 }
@@ -264,6 +267,52 @@ function agyModelMetaKey(sessionId: string): string {
 
 function agyOperationMetaKey(sessionId: string, opRef: string): string {
 	return `agy_op:${sessionId}:${opRef}`;
+}
+
+function agyCompactionSamplePendingKey(sessionId: string): string {
+	return `agy_compaction_sample:${sessionId}`;
+}
+
+/**
+ * Conservative bytes-per-token ratio for a turn's added content. AGY reports
+ * token usage only with a turn result, so the first context sample after a
+ * compaction also includes the following turn's prompt, tool activity, and
+ * reply. Counting 6 UTF-8 bytes per token deliberately undercounts the ~3-4
+ * bytes/token typical of English and code (and undercounts denser CJK text), so
+ * the discount cannot turn a genuinely non-reducing compaction into an apparent
+ * reduction while still crediting ordinary turn growth.
+ */
+const AGY_TURN_TOKEN_ESTIMATE_BYTES = 6;
+
+function agyContentBytes(value: unknown): number {
+	if (value === undefined || value === null) return 0;
+	if (typeof value === "string") return Buffer.byteLength(value, "utf8");
+	try {
+		return Buffer.byteLength(JSON.stringify(value) ?? "", "utf8");
+	} catch {
+		return 0;
+	}
+}
+
+function estimateAgyTurnTokensFromBytes(bytes: number): number {
+	if (bytes <= 0) return 0;
+	return Math.max(1, Math.floor(bytes / AGY_TURN_TOKEN_ESTIMATE_BYTES));
+}
+
+interface AgyTurnAddedBytes {
+	promptBytes: number;
+	assistantTextBytes: number;
+	readonly toolParameterBytes: Map<number, number>;
+	readonly toolOutputBytes: Map<number, number>;
+}
+
+function createAgyTurnAddedBytes(promptText: string): AgyTurnAddedBytes {
+	return {
+		promptBytes: Buffer.byteLength(promptText, "utf8"),
+		assistantTextBytes: 0,
+		toolParameterBytes: new Map(),
+		toolOutputBytes: new Map(),
+	};
 }
 
 function parsePersistedAgyOperation(raw: string): PersistedAgyOperation | undefined {
@@ -971,6 +1020,8 @@ export class AgySessionPort implements SessionPort {
 				completion,
 				resolveCompletion,
 			};
+			if (this.#database.core.metaGet(agyCompactionSamplePendingKey(input.sessionId)) !== undefined)
+				record.turnAddedBytes = createAgyTurnAddedBytes(promptText);
 			let intentPersisted = false;
 			try {
 				// Recheck after asynchronous staging, immediately before the acceptance/write fence.
@@ -1076,6 +1127,8 @@ export class AgySessionPort implements SessionPort {
 			this.#steerOutcomes.set(outcomeKey, "uncertain");
 			worker.child.stdin.write(frame);
 			await worker.child.stdin.flush();
+			if (worker.activeTurn?.op.turnAddedBytes)
+				worker.activeTurn.op.turnAddedBytes.promptBytes += Buffer.byteLength(input.text, "utf8");
 			this.#steerOutcomes.set(outcomeKey, "accepted");
 			return;
 		}
@@ -1327,7 +1380,9 @@ export class AgySessionPort implements SessionPort {
 				timeoutMs: 120_000,
 				priority: "background",
 			});
-			if (result.exitCode !== 0) return { status: "failed", code: `exit_${result.exitCode}`, answered: true };
+			const detail = sanitizeDiagnosticDetail(result.stderr || result.stdout, 200);
+			if (result.exitCode !== 0)
+				return { status: "failed", code: `exit_${result.exitCode}`, ...(detail ? { detail } : {}), answered: true };
 		} catch (error) {
 			return {
 				status: "failed",
@@ -1336,7 +1391,10 @@ export class AgySessionPort implements SessionPort {
 			};
 		}
 		this.#invalidateContextUsage(input.sessionId);
-		return { status: "succeeded", answered: true };
+		// The next context sample AGY reports will be taken after the following
+		// turn has run; mark it so that turn's estimated growth is attached.
+		this.#database.core.metaSet(agyCompactionSamplePendingKey(input.sessionId), "1");
+		return { status: "succeeded", answered: true, effectUnverified: true };
 	}
 
 	checkStalls(now = this.#now()): void {
@@ -2967,6 +3025,7 @@ export class AgySessionPort implements SessionPort {
 		if (event.conversationId) this.#setAgyConversationId(worker.sessionId, event.conversationId);
 		const turn = worker.activeTurn;
 		if (!turn) return;
+		this.#trackTurnAddedBytes(turn.op, event);
 		const active = this.#activeTurns.get(worker.sessionId);
 		if (active) active.lastActivityAt = this.#now();
 		turn.lastActivityAt = this.#now();
@@ -3037,6 +3096,28 @@ export class AgySessionPort implements SessionPort {
 		return confirmed;
 	}
 
+	#trackTurnAddedBytes(record: AgyOperationRecord, event: AgyStreamEvent): void {
+		const tracker = record.turnAddedBytes;
+		if (!tracker || event.event !== "step_update") return;
+		if (event.stepType === "agent_response") {
+			if (event.textDelta !== undefined) tracker.assistantTextBytes += Buffer.byteLength(event.textDelta, "utf8");
+			return;
+		}
+		if (event.stepType !== "tool" || event.toolInfo === undefined) return;
+		const parametersBytes = agyContentBytes(event.toolInfo.parameters);
+		const outputBytes = agyContentBytes(event.toolInfo.output);
+		if (parametersBytes > 0)
+			tracker.toolParameterBytes.set(
+				event.stepIndex,
+				Math.max(tracker.toolParameterBytes.get(event.stepIndex) ?? 0, parametersBytes),
+			);
+		if (outputBytes > 0)
+			tracker.toolOutputBytes.set(
+				event.stepIndex,
+				Math.max(tracker.toolOutputBytes.get(event.stepIndex) ?? 0, outputBytes),
+			);
+	}
+
 	#handleStreamLine(
 		line: string,
 		record: AgyOperationRecord,
@@ -3049,6 +3130,7 @@ export class AgySessionPort implements SessionPort {
 	): void {
 		const event = parseAgyStreamLine(line);
 		if (!event) return;
+		this.#trackTurnAddedBytes(record, event);
 		active.lastActivityAt = this.#now();
 		record.lastActivityAt = active.lastActivityAt;
 		this.#touchActivity(record.sessionId, "running");
@@ -3075,7 +3157,22 @@ export class AgySessionPort implements SessionPort {
 	): void {
 		record.terminalAt = this.#now();
 		if (event.usage?.totalTokens !== undefined) {
-			record.contextUsage = { percent: 0, tokens: event.usage.totalTokens };
+			const pendingKey = agyCompactionSamplePendingKey(record.sessionId);
+			let turnTokensAdded: number | undefined;
+			if (this.#database.core.metaGet(pendingKey) !== undefined && record.turnAddedBytes !== undefined) {
+				const tracker = record.turnAddedBytes;
+				let bytes =
+					tracker.promptBytes + Math.max(tracker.assistantTextBytes, Buffer.byteLength(event.response ?? "", "utf8"));
+				for (const value of tracker.toolParameterBytes.values()) bytes += value;
+				for (const value of tracker.toolOutputBytes.values()) bytes += value;
+				turnTokensAdded = estimateAgyTurnTokensFromBytes(bytes);
+				this.#database.core.metaDelete(pendingKey);
+			}
+			record.contextUsage = {
+				percent: 0,
+				tokens: event.usage.totalTokens,
+				...(turnTokensAdded === undefined || turnTokensAdded === 0 ? {} : { turnTokensAdded }),
+			};
 		}
 		if (event.status === "SUCCESS") {
 			record.status = "terminal_ok";

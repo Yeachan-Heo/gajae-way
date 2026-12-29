@@ -545,6 +545,8 @@ export interface SessionCompactionResult {
 	readonly status: SessionCompactionStatus;
 	/** Stable SDK error code of a run that did not succeed, when gjc reported one. */
 	readonly code?: string;
+	/** Safe, bounded diagnostic cause reported by the backend for a failed run. */
+	readonly detail?: string;
 	/**
 	 * A `failed` run that may still be compacting on the host: gjc's request
 	 * timed out, its outcome is uncertain after send, or no gjc answer was read.
@@ -555,12 +557,25 @@ export interface SessionCompactionResult {
 	 * the run is over, and so is every ordered control queued before it.
 	 */
 	readonly answered?: boolean;
+	/**
+	 * A `succeeded` run whose backend cannot prove it actually reduced context
+	 * (for example a CLI exit 0 that may be a no-op): the actor must verify the
+	 * next context reading before treating the compaction as effective.
+	 */
+	readonly effectUnverified?: boolean;
 }
 
 /** Session context usage: percent of the model's context window and the token count it stands for. */
 export interface SessionContextUsage {
 	readonly percent: number;
 	readonly tokens: number;
+	/**
+	 * Estimated tokens added by the turn that produced this sample (its prompt,
+	 * tool activity, and reply). Backends that can only sample context after a
+	 * turn report this so compaction verification can discount the turn's own
+	 * growth instead of treating it as a non-reducing compaction.
+	 */
+	readonly turnTokensAdded?: number;
 }
 
 export interface SessionCompactionInput {
