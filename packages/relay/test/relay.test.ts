@@ -10,6 +10,7 @@ import { computeSlackSignature, signRelayToken, verifyRelayToken, verifySlackSig
 import { type RunningRelayServer, startRelayServer } from "../src/server";
 
 const SLACK_SIGNING_SECRET = "slack-signing-secret-test-value";
+const RELAY_TOKEN_SECRET = "relay-token-secret-test-value-independent";
 const SLACK_BOT_TOKEN = "xoxb-relay-test-token-1234567890";
 const SLACK_APP_TOKEN = "xapp-1-A111-3333-slack-app-secret";
 
@@ -28,6 +29,7 @@ function makeSlackRelay(extraFetch?: (url: string, init?: RequestInit) => Promis
 			clientSecret: "slack-client-secret",
 			signingSecret: SLACK_SIGNING_SECRET,
 		},
+		tokenSecret: RELAY_TOKEN_SECRET,
 		fetch:
 			extraFetch ??
 			(async (url) => {
@@ -115,15 +117,16 @@ describe("relay security", () => {
 	});
 
 	test("signs and verifies stateless HMAC relay tokens across restarts and rejects tampering", () => {
-		const token = signRelayToken({ platform: "slack", workspaceId: "T_ACME", iat: 1700000000 }, SLACK_SIGNING_SECRET);
+		const token = signRelayToken({ platform: "slack", workspaceId: "T_ACME", iat: 1700000000 }, RELAY_TOKEN_SECRET);
 		expect(token).toStartWith("gwrelay_v1.");
-		expect(verifyRelayToken(token, SLACK_SIGNING_SECRET)).toEqual({
+		expect(verifyRelayToken(token, RELAY_TOKEN_SECRET)).toEqual({
 			platform: "slack",
 			workspaceId: "T_ACME",
 			iat: 1700000000,
 		});
+		expect(verifyRelayToken(token, SLACK_SIGNING_SECRET)).toBeUndefined();
 		expect(verifyRelayToken(token, "wrong-secret")).toBeUndefined();
-		expect(verifyRelayToken(`${token}x`, SLACK_SIGNING_SECRET)).toBeUndefined();
+		expect(verifyRelayToken(`${token}x`, RELAY_TOKEN_SECRET)).toBeUndefined();
 	});
 });
 

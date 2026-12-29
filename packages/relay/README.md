@@ -8,7 +8,7 @@ Lightweight hosted OAuth + WebSocket relay that lets operators connect Slack to 
 2. The relay creates a short-lived device-code pairing session and prints a verification link plus a one-time verification code (`XXXX-XXXX`) in your terminal.
 3. You enter that code at `/v1/oauth/slack/verify`, complete Slack OAuth (**Allow**), and the relay signs a restart-safe workspace-scoped `gwrelay_v1.…` token (HMAC-SHA256) and hands the credentials once to the waiting CLI. The verification POST binds the browser to the session with an HttpOnly `SameSite=Lax` cookie; the OAuth callback exchanges the code only when that cookie matches and otherwise rejects the request without consuming state.
 4. `gajaeway-slack` connects to `/v1/connections/open` → `/v1/ws` using standard Socket Mode envelopes, while posting replies directly to Slack via its workspace `xoxb-…` bot token. Every Slack envelope is delivered to exactly one adapter connection per workspace (the most recently connected live connection), never broadcast to all connections, and only that connection's acknowledgement is accepted. A Slack webhook waits for explicit adapter `{ envelope_id }` acknowledgement before returning HTTP 200; it returns HTTP 503 when no adapter is connected, when the assigned connection disconnects before acknowledging, or when no acknowledgement arrives within the relay ACK timeout (default 2,500ms). Pending deliveries are not queued in memory or retransmitted after a 503.
-5. Because relay tokens are HMAC-signed with `GAJAEWAY_RELAY_TOKEN_SECRET` (defaulting to `GAJAEWAY_RELAY_SLACK_SIGNING_SECRET`), existing workspaces reconnect automatically across single-instance relay restarts and redeploys without re-running OAuth. Rotating the token signing secret invalidates previously issued tokens, so connected workspaces must re-run pairing (`gajaeway connect slack`) after a key change.
+5. Because relay tokens are HMAC-signed with the required, independent `GAJAEWAY_RELAY_TOKEN_SECRET`, existing workspaces reconnect automatically across single-instance relay restarts and redeploys without re-running OAuth. The relay refuses to start when `GAJAEWAY_RELAY_TOKEN_SECRET` is missing or equals `GAJAEWAY_RELAY_SLACK_SIGNING_SECRET`, so a leaked Slack webhook signing secret cannot be used to forge relay tokens. Rotating the token signing secret invalidates previously issued tokens, so connected workspaces must re-run pairing (`gajaeway connect slack`) after a key change.
 
 > **Deployment note:** Run `@gajae-gateway/relay` as a single stateful WebSocket instance (or pin each workspace's traffic to one instance). Connection tickets, WebSocket connections, pairing sessions, and in-flight webhook waits live in process memory; the relay does not support horizontal replicas.
 >
@@ -25,11 +25,14 @@ Lightweight hosted OAuth + WebSocket relay that lets operators connect Slack to 
 2. Set environment variables and run:
    ```sh
    export GAJAEWAY_RELAY_PUBLIC_URL="https://relay.example.com"
+   export GAJAEWAY_RELAY_TOKEN_SECRET="..."  # required; independent from the Slack signing secret
    export GAJAEWAY_RELAY_SLACK_CLIENT_ID="..."
    export GAJAEWAY_RELAY_SLACK_CLIENT_SECRET="..."
    export GAJAEWAY_RELAY_SLACK_SIGNING_SECRET="..."
-   # Optional dedicated token signing secret (defaults to SLACK_SIGNING_SECRET):
-   # export GAJAEWAY_RELAY_TOKEN_SECRET="..."
    bun packages/relay/src/main.ts
    ```
+
+   `GAJAEWAY_RELAY_TOKEN_SECRET` is required and must differ from `GAJAEWAY_RELAY_SLACK_SIGNING_SECRET`; startup fails otherwise. There is no fallback to the Slack signing secret.
+
+   **Rotation after exposure:** if the Slack signing secret (or the relay token secret) is exposed, rotate `GAJAEWAY_RELAY_TOKEN_SECRET` immediately and restart the relay. Previously issued relay tokens become invalid, so connected workspaces must re-pair with `gajaeway connect slack`. Rotating `GAJAEWAY_RELAY_SLACK_SIGNING_SECRET` alone does not invalidate relay tokens.
 3. Or build with the included [`Dockerfile`](Dockerfile) for Fly.io, Railway, Cloud Run, or any container host. Keep the deployment at one replica; do not put multiple relay replicas behind ordinary load balancing.

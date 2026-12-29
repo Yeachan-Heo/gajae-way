@@ -28,10 +28,11 @@ export interface RelayServerConfig {
 	/** Public HTTPS/HTTP origin exposed to Slack OAuth callbacks and CLI users. */
 	readonly publicBaseUrl?: string;
 	/**
-	 * Stable HMAC secret used to sign and verify restart-safe `gwrelay_v1.…` tokens.
-	 * Defaults to `slack.signingSecret` when omitted.
+	 * Independent HMAC secret used to sign and verify restart-safe `gwrelay_v1.…` tokens.
+	 * Required: must not reuse or equal `slack.signingSecret`, so exposing the Slack webhook
+	 * signing secret cannot be used to forge relay tokens.
 	 */
-	readonly tokenSecret?: string;
+	readonly tokenSecret: string;
 	readonly slack?: RelaySlackConfig;
 	readonly fetch?: RelayFetchLike;
 	readonly now?: () => number;
@@ -211,7 +212,17 @@ export interface RunningRelayServer {
 export function startRelayServer(config: RelayServerConfig): RunningRelayServer {
 	const fetcher = config.fetch ?? ((input, init) => fetch(input, init));
 	const now = config.now ?? Date.now;
-	const tokenSecret = config.tokenSecret?.trim() || config.slack?.signingSecret;
+	const tokenSecret = config.tokenSecret?.trim();
+	if (!tokenSecret) {
+		throw new Error(
+			"Relay token signing secret is required: set GAJAEWAY_RELAY_TOKEN_SECRET to a secret independent from the Slack signing secret.",
+		);
+	}
+	if (config.slack?.signingSecret && tokenSecret === config.slack.signingSecret) {
+		throw new Error(
+			"Relay token signing secret must be independent from the Slack signing secret: a signing-secret leak must not permit relay-token forgery.",
+		);
+	}
 
 	const ackTimeoutMs = config.ackTimeoutMs ?? DEFAULT_ACK_TIMEOUT_MS;
 
@@ -304,7 +315,12 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 		};
 	};
 
-	const browserCookieName = (secure: boolean): string => (secure ? "__Host-gwrelay_browser" : "gwrelay_browser");
+	const browserCookieName = (secure: boolean, sessionId: string): string => {
+		// Bind each pairing session to its own cookie name so concurrent flows in one
+		// browser keep both verification bindings instead of overwriting a shared cookie.
+		const sessionSuffix = createHash("sha256").update(sessionId, "utf8").digest("hex").slice(0, 24);
+		return `${secure ? "__Host-" : ""}gwrelay_browser_${sessionSuffix}`;
+	};
 
 	const server = Bun.serve<WsData>({
 		hostname: config.hostname ?? "127.0.0.1",
@@ -463,7 +479,7 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 				authorize.searchParams.set("scope", scopes);
 				authorize.searchParams.set("redirect_uri", redirectUri);
 				authorize.searchParams.set("state", oauthState);
-				const cookieName = browserCookieName(web.secure);
+				const cookieName = browserCookieName(web.secure, matched.sessionId);
 				const maxAge = Math.max(1, Math.floor((matched.expiresAt - now()) / 1000));
 				const setCookie = `${cookieName}=${browserSecret}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${
 					web.secure ? "; Secure" : ""
@@ -490,7 +506,7 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 					return htmlResponse(400, "Invalid session", "This gajae-way connect session expired or was already used.");
 				}
 				const web = webOrigin();
-				const cookieName = browserCookieName(web.secure);
+				const cookieName = browserCookieName(web.secure, session.sessionId);
 				const providedSecret = readCookie(request.headers.get("cookie"), cookieName);
 				const providedHash = providedSecret ? hashBrowserSecret(providedSecret) : undefined;
 				if (
@@ -520,11 +536,20 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 					code,
 					redirect_uri: redirectUri,
 				});
-				const exchange = await fetcher("https://slack.com/api/oauth.v2.access", {
-					method: "POST",
-					headers: { "content-type": "application/x-www-form-urlencoded" },
-					body: form.toString(),
-				});
+				let exchange: Response;
+				try {
+					exchange = await fetcher("https://slack.com/api/oauth.v2.access", {
+						method: "POST",
+						headers: { "content-type": "application/x-www-form-urlencoded" },
+						body: form.toString(),
+					});
+				} catch {
+					// OAuth state is already consumed, so transport rejection must transition
+					// the session to a terminal failure visible to the polling CLI.
+					session.status = "failed";
+					session.error = "token_exchange_failed";
+					return htmlResponse(502, "Slack OAuth failed", "Could not exchange OAuth code (token_exchange_failed).");
+				}
 				const payload = (await exchange.json().catch(() => ({}))) as Record<string, unknown>;
 				if (!exchange.ok || payload.ok !== true || typeof payload.access_token !== "string") {
 					session.status = "failed";

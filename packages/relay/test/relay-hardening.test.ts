@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SlackSocketMode, type WebSocketLike } from "../../adapter-slack/src/socket";
 import { runConnect } from "../../cli/src/connect";
-import { computeSlackSignature, signRelayToken } from "../src/security";
+import { relayConfigFromEnv } from "../src/main";
+import { computeSlackSignature, signRelayToken, verifyRelayToken } from "../src/security";
 import { type RelayServerConfig, type RunningRelayServer, startRelayServer } from "../src/server";
 
 const SLACK_SIGNING_SECRET = "slack-signing-secret-test-value";
@@ -211,8 +212,8 @@ describe("relay durability and envelope acknowledgement", () => {
 		return dir;
 	}
 
-	async function startRelay(config: RelayServerConfig = {}): Promise<RunningRelayServer> {
-		const relay = startRelayServer({
+	async function startRelay(config: Partial<RelayServerConfig> = {}): Promise<RunningRelayServer> {
+		const base: RelayServerConfig = {
 			slack: {
 				clientId: "slack-client-id",
 				clientSecret: "slack-client-secret",
@@ -220,8 +221,8 @@ describe("relay durability and envelope acknowledgement", () => {
 			},
 			tokenSecret: RELAY_TOKEN_SECRET,
 			fetch: slackOAuthFetch,
-			...config,
-		});
+		};
+		const relay = startRelayServer({ ...base, ...config });
 		runningServers.push(relay);
 		return relay;
 	}
@@ -725,7 +726,7 @@ describe("relay durability and envelope acknowledgement", () => {
 		});
 		expect(verifyRes.status).toBe(302);
 		const setCookie = verifyRes.headers.get("set-cookie") as string;
-		expect(setCookie).toContain("__Host-gwrelay_browser=");
+		expect(setCookie).toMatch(/^__Host-gwrelay_browser_[0-9a-f]{24}=/);
 		expect(setCookie).toContain("Secure");
 		expect(setCookie).toContain("HttpOnly");
 		expect(setCookie).toContain("SameSite=Lax");
@@ -844,5 +845,137 @@ describe("relay durability and envelope acknowledgement", () => {
 		const completed = await pollConnectSession(relay, session.sessionId, session.pollSecret);
 		expect(completed.status).toBe(200);
 		expect(completed.body.status).toBe("completed");
+	});
+
+	test("refuses to start without a dedicated relay token secret independent from the Slack signing secret", () => {
+		const slack = { clientId: "id", clientSecret: "secret", signingSecret: SLACK_SIGNING_SECRET };
+		expect(() => startRelayServer({ slack, fetch: slackOAuthFetch } as unknown as RelayServerConfig)).toThrow(
+			/token signing secret is required/i,
+		);
+		expect(() => startRelayServer({ slack, tokenSecret: "   ", fetch: slackOAuthFetch })).toThrow(
+			/token signing secret is required/i,
+		);
+		expect(() => startRelayServer({ slack, tokenSecret: SLACK_SIGNING_SECRET, fetch: slackOAuthFetch })).toThrow(
+			/independent/i,
+		);
+	});
+
+	test("relayConfigFromEnv requires GAJAEWAY_RELAY_TOKEN_SECRET and rejects reusing the Slack signing secret", () => {
+		const keys = [
+			"GAJAEWAY_RELAY_SLACK_CLIENT_ID",
+			"GAJAEWAY_RELAY_SLACK_CLIENT_SECRET",
+			"GAJAEWAY_RELAY_SLACK_SIGNING_SECRET",
+			"GAJAEWAY_RELAY_TOKEN_SECRET",
+		] as const;
+		const saved = new Map<string, string | undefined>(keys.map((key) => [key, process.env[key]]));
+		try {
+			for (const key of keys) delete process.env[key];
+			process.env.GAJAEWAY_RELAY_SLACK_CLIENT_ID = "id";
+			process.env.GAJAEWAY_RELAY_SLACK_CLIENT_SECRET = "secret";
+			process.env.GAJAEWAY_RELAY_SLACK_SIGNING_SECRET = SLACK_SIGNING_SECRET;
+			expect(() => relayConfigFromEnv()).toThrow(/GAJAEWAY_RELAY_TOKEN_SECRET is required/);
+
+			process.env.GAJAEWAY_RELAY_TOKEN_SECRET = SLACK_SIGNING_SECRET;
+			expect(() => relayConfigFromEnv()).toThrow(/must be different/);
+
+			process.env.GAJAEWAY_RELAY_TOKEN_SECRET = RELAY_TOKEN_SECRET;
+			const config = relayConfigFromEnv();
+			expect(config.tokenSecret).toBe(RELAY_TOKEN_SECRET);
+			expect(config.slack?.signingSecret).toBe(SLACK_SIGNING_SECRET);
+		} finally {
+			for (const key of keys) {
+				const value = saved.get(key);
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+			}
+		}
+	});
+
+	test("signs relay tokens with only the dedicated secret and rejects tokens forged with the Slack signing secret", async () => {
+		const relay = await startRelay();
+		const home = await tempDir("gajaeway-relay-token-secret-home-");
+		const token = await pairSlack(relay, home);
+		expect(verifyRelayToken(token, RELAY_TOKEN_SECRET)).toMatchObject({ platform: "slack", workspaceId: "T_ACME" });
+		expect(verifyRelayToken(token, SLACK_SIGNING_SECRET)).toBeUndefined();
+
+		const forged = signRelayToken(
+			{ platform: "slack", workspaceId: "T_ACME", iat: Math.floor(Date.now() / 1000) },
+			SLACK_SIGNING_SECRET,
+		);
+		const forgedRes = await fetch(`${relay.baseUrl}/v1/connections/open`, {
+			method: "POST",
+			headers: { authorization: `Bearer ${forged}` },
+		});
+		expect(forgedRes.status).toBe(401);
+		const legitRes = await fetch(`${relay.baseUrl}/v1/connections/open`, {
+			method: "POST",
+			headers: { authorization: `Bearer ${token}` },
+		});
+		expect(legitRes.status).toBe(200);
+	});
+
+	test("supports concurrent pairing sessions in one browser without overwriting verification cookies", async () => {
+		const relay = await startRelay();
+		const first = await createSlackSession(relay);
+		const second = await createSlackSession(relay);
+		const origin = new URL(relay.baseUrl).origin;
+		const verify1 = await submitDeviceCode(first.verificationUrl, first.userCode, origin);
+		const verify2 = await submitDeviceCode(second.verificationUrl, second.userCode, origin);
+		expect(verify1.status).toBe(302);
+		expect(verify2.status).toBe(302);
+
+		// Simulate one browser cookie jar keyed by cookie name: a shared cookie name
+		// would let the second verification overwrite the first session's binding.
+		const jar = new Map<string, string>();
+		const remember = (res: Response): string => {
+			const pair = cookiePairFromResponse(res);
+			const separator = pair.indexOf("=");
+			jar.set(pair.slice(0, separator), pair);
+			return new URL(res.headers.get("location") as string).searchParams.get("state") as string;
+		};
+		const state1 = remember(verify1);
+		const state2 = remember(verify2);
+		expect(jar.size).toBe(2);
+		const cookie = [...jar.values()].join("; ");
+
+		const cb1 = await fetch(
+			`${relay.baseUrl}/v1/oauth/slack/callback?code=oauth-code-1&state=${encodeURIComponent(state1)}`,
+			{ headers: { cookie } },
+		);
+		const cb2 = await fetch(
+			`${relay.baseUrl}/v1/oauth/slack/callback?code=oauth-code-2&state=${encodeURIComponent(state2)}`,
+			{ headers: { cookie } },
+		);
+		expect(cb1.status).toBe(200);
+		expect(cb2.status).toBe(200);
+		const poll1 = await pollConnectSession(relay, first.sessionId, first.pollSecret);
+		const poll2 = await pollConnectSession(relay, second.sessionId, second.pollSecret);
+		expect(poll1.status).toBe(200);
+		expect(poll1.body.status).toBe("completed");
+		expect(poll2.status).toBe(200);
+		expect(poll2.body.status).toBe("completed");
+	});
+
+	test("transitions the pairing session to failed when the Slack token-exchange fetch rejects", async () => {
+		const relay = await startRelay({
+			fetch: async (url) => {
+				if (url === "https://slack.com/api/oauth.v2.access") throw new Error("network down");
+				return slackOAuthFetch(url);
+			},
+		});
+		const session = await createSlackSession(relay);
+		const verifyRes = await submitDeviceCode(session.verificationUrl, session.userCode, new URL(relay.baseUrl).origin);
+		expect(verifyRes.status).toBe(302);
+		const cookie = cookiePairFromResponse(verifyRes);
+		const state = new URL(verifyRes.headers.get("location") as string).searchParams.get("state") as string;
+		const cbRes = await fetch(
+			`${relay.baseUrl}/v1/oauth/slack/callback?code=oauth-code-123&state=${encodeURIComponent(state)}`,
+			{ headers: { cookie } },
+		);
+		expect(cbRes.status).toBe(502);
+		expect(await cbRes.text()).toContain("token_exchange_failed");
+		const polled = await pollConnectSession(relay, session.sessionId, session.pollSecret);
+		expect(polled.status).toBe(200);
+		expect(polled.body).toEqual({ status: "failed", error: "token_exchange_failed" });
 	});
 });

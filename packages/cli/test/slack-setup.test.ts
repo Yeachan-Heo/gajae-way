@@ -114,6 +114,19 @@ describe("Slack 1-click app manifest", () => {
 		expect(output).toContain("xoxb-");
 		expect(output).toContain("xapp-");
 	});
+
+	test("branches the setup guide for hosted relay mode and omits Socket Mode / app-token steps", () => {
+		const lines: string[] = [];
+		const url = printSlackSetupGuide((line) => lines.push(line), { relayBaseUrl: "https://relay.example.com/" });
+		const output = lines.join("\n");
+		expect(output).toContain(url);
+		expect(output).toContain("1-Click Slack App Setup (Hosted OAuth Relay");
+		expect(output).toContain("gajaeway connect slack --relay-url https://relay.example.com");
+		expect(output).not.toContain("1-Click Slack App Setup (Socket Mode");
+		expect(output).not.toContain("connections:write");
+		expect(output).not.toContain("xapp-");
+		expect(output).not.toContain("xoxb-");
+	});
 });
 
 describe("gajaeway setup --slack-manifest and interactive guide", () => {
@@ -159,6 +172,24 @@ describe("gajaeway setup --slack-manifest and interactive guide", () => {
 			});
 			expect(opened).toHaveLength(1);
 			expect(opened[0]).toStartWith("https://api.slack.com/apps?new_app=1&manifest_json=");
+		} finally {
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("prints hosted relay guide for --slack-manifest --relay-url", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-slack-relay-guide-"));
+		try {
+			const lines: string[] = [];
+			await runSetup(["--slack-manifest", "--relay-url", "https://relay.example.com"], {
+				home,
+				log: (line) => lines.push(line),
+			});
+			const output = lines.join("\n");
+			expect(output).toContain("gajaeway connect slack --relay-url https://relay.example.com");
+			expect(output).not.toContain("connections:write");
+			expect(output).not.toContain("xapp-");
+			expect(output).not.toContain("xoxb-");
 		} finally {
 			await rm(home, { recursive: true, force: true });
 		}

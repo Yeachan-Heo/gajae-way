@@ -216,14 +216,20 @@ export function generateSlackManifestUrl(options: SlackManifestOptions = {}): st
 }
 
 /**
- * Prints concise 3-step self-hosted Slack setup guidance powered by the 1-click
- * App Manifest URL.
+ * Prints concise 3-step Slack setup guidance powered by the 1-click App
+ * Manifest URL. Branches between hosted relay (HTTP Events API + OAuth) and
+ * self-hosted Socket Mode instructions.
  */
 export function printSlackSetupGuide(log: (line: string) => void, options: SlackManifestOptions = {}): string {
 	const url = generateSlackManifestUrl(options);
+	const relayBase = options.relayBaseUrl ? normalizeBaseUrl(options.relayBaseUrl) : undefined;
 	log("");
 	log("═══════════════════════════════════════════════════════════════════════════════════");
-	log("  1-Click Slack App Setup (Socket Mode — all scopes & events pre-filled)");
+	if (relayBase) {
+		log("  1-Click Slack App Setup (Hosted OAuth Relay — HTTP Events API & OAuth pre-filled)");
+	} else {
+		log("  1-Click Slack App Setup (Socket Mode — all scopes & events pre-filled)");
+	}
 	log("═══════════════════════════════════════════════════════════════════════════════════");
 	log("");
 	log("1. Open this pre-filled Slack App Manifest link:");
@@ -231,12 +237,21 @@ export function printSlackSetupGuide(log: (line: string) => void, options: Slack
 	log("");
 	log("2. Pick your workspace → click 'Next' → click 'Create'");
 	log("");
-	log("3. Copy your two tokens:");
-	log("   • Bot Token (xoxb-…):  Install App → 'Install to Workspace' → Copy Bot User OAuth Token");
-	log("   • App Token (xapp-…):  Basic Information → 'App-Level Tokens' → Generate Token");
-	log("                          with scope 'connections:write' → Copy");
-	log("");
-	log("Tip: Want zero-portal OAuth login? Use `gajaeway connect slack` with a relay.");
+	if (relayBase) {
+		log("3. Connect the workspace through the relay (no Socket Mode or app token needed):");
+		log(`   gajaeway connect slack --relay-url ${relayBase}`);
+		log("   Complete Slack OAuth in your browser; the relay stores the workspace credentials for the CLI.");
+		log("");
+		log("This manifest disables Socket Mode and configures HTTP Events API, interactivity, slash-command,");
+		log("and OAuth callback URLs on the relay.");
+	} else {
+		log("3. Copy your two tokens:");
+		log("   • Bot Token (xoxb-…):  Install App → 'Install to Workspace' → Copy Bot User OAuth Token");
+		log("   • App Token (xapp-…):  Basic Information → 'App-Level Tokens' → Generate Token");
+		log("                          with scope 'connections:write' → Copy");
+		log("");
+		log("Tip: Want zero-portal OAuth login? Use `gajaeway connect slack` with a relay.");
+	}
 	log("");
 	log("═══════════════════════════════════════════════════════════════════════════════════");
 	log("");
