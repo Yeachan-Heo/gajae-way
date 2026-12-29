@@ -1,8 +1,15 @@
 import { randomUUID } from "node:crypto";
 import type { Server, ServerWebSocket } from "bun";
-import { constantTimeEqual, extractBearerToken, randomToken, verifySlackSignature } from "./security";
+import {
+	constantTimeEqual,
+	extractBearerToken,
+	randomToken,
+	signRelayToken,
+	verifyRelayToken,
+	verifySlackSignature,
+} from "./security";
 
-export type RelayPlatform = "slack" | "discord";
+export type RelayPlatform = "slack";
 
 export type RelayFetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -13,21 +20,19 @@ export interface RelaySlackConfig {
 	readonly scopes?: readonly string[];
 }
 
-export interface RelayDiscordConfig {
-	readonly clientId: string;
-	readonly clientSecret: string;
-	readonly permissions?: string;
-}
-
 export interface RelayServerConfig {
 	/** Host interface to bind (default: `127.0.0.1`). */
 	readonly hostname?: string;
 	/** Port to bind (`0` selects an ephemeral port). */
 	readonly port?: number;
-	/** Public HTTPS/HTTP origin exposed to Slack/Discord OAuth callbacks and CLI users. */
+	/** Public HTTPS/HTTP origin exposed to Slack OAuth callbacks and CLI users. */
 	readonly publicBaseUrl?: string;
+	/**
+	 * Stable HMAC secret used to sign and verify restart-safe `gwrelay_v1.…` tokens.
+	 * Defaults to `slack.signingSecret` when omitted.
+	 */
+	readonly tokenSecret?: string;
 	readonly slack?: RelaySlackConfig;
-	readonly discord?: RelayDiscordConfig;
 	readonly fetch?: RelayFetchLike;
 	readonly now?: () => number;
 }
@@ -42,36 +47,26 @@ export interface ClaimedSlackCredentials {
 	readonly ownerUserId?: string;
 }
 
-export interface ClaimedDiscordCredentials {
-	readonly platform: "discord";
-	readonly relayToken: string;
-	readonly guildId: string;
-	readonly ownerUserId?: string;
-	readonly ownerUsername?: string;
-}
-
-export type ClaimedRelayCredentials = ClaimedSlackCredentials | ClaimedDiscordCredentials;
-
 interface PairingSession {
 	readonly sessionId: string;
 	readonly platform: RelayPlatform;
 	readonly pollSecret: string;
 	readonly expiresAt: number;
 	status: "pending" | "completed" | "failed" | "claimed";
-	credentials?: ClaimedRelayCredentials;
+	credentials?: ClaimedSlackCredentials;
 	error?: string;
-}
-
-interface WorkspaceBinding {
-	readonly platform: RelayPlatform;
-	readonly workspaceId: string;
-	readonly relayToken: string;
 }
 
 interface WsTicket {
 	readonly ticket: string;
 	readonly platform: RelayPlatform;
 	readonly workspaceId: string;
+	readonly expiresAt: number;
+}
+
+interface PendingEnvelope {
+	readonly envelopeId: string;
+	readonly frame: string;
 	readonly expiresAt: number;
 }
 
@@ -102,9 +97,10 @@ const DEFAULT_SLACK_SCOPES = [
 	"users:read",
 ] as const;
 
-const DEFAULT_DISCORD_PERMISSIONS = String(2048 | 16384 | 33554432 | 65536 | 131072 | 8192 | 64);
 const PAIRING_TTL_MS = 10 * 60_000;
 const WS_TICKET_TTL_MS = 60_000;
+const PENDING_ENVELOPE_TTL_MS = 60_000;
+const MAX_PENDING_PER_WORKSPACE = 64;
 
 function jsonResponse(status: number, body: unknown): Response {
 	return new Response(JSON.stringify(body), {
@@ -151,17 +147,35 @@ export interface RunningRelayServer {
 export function startRelayServer(config: RelayServerConfig): RunningRelayServer {
 	const fetcher = config.fetch ?? ((input, init) => fetch(input, init));
 	const now = config.now ?? Date.now;
+	const tokenSecret = config.tokenSecret?.trim() || config.slack?.signingSecret;
 
 	const sessions = new Map<string, PairingSession>();
-	const bindingsByToken = new Map<string, WorkspaceBinding>();
 	const tickets = new Map<string, WsTicket>();
 	const sockets = new Map<string, Set<ServerWebSocket<WsData>>>();
+	const pendingEnvelopes = new Map<string, Map<string, PendingEnvelope>>();
 	const ackedEnvelopes: string[] = [];
 
 	const pruneExpired = (): void => {
 		const ts = now();
 		for (const [id, session] of sessions) if (session.expiresAt <= ts) sessions.delete(id);
 		for (const [id, ticket] of tickets) if (ticket.expiresAt <= ts) tickets.delete(id);
+		for (const [key, map] of pendingEnvelopes) {
+			for (const [envelopeId, entry] of map) if (entry.expiresAt <= ts) map.delete(envelopeId);
+			if (map.size === 0) pendingEnvelopes.delete(key);
+		}
+	};
+
+	const trackPendingEnvelope = (key: string, envelopeId: string, frame: string): void => {
+		let map = pendingEnvelopes.get(key);
+		if (!map) {
+			map = new Map();
+			pendingEnvelopes.set(key, map);
+		}
+		if (map.size >= MAX_PENDING_PER_WORKSPACE) {
+			const oldest = map.keys().next().value;
+			if (oldest !== undefined) map.delete(oldest);
+		}
+		map.set(envelopeId, { envelopeId, frame, expiresAt: now() + PENDING_ENVELOPE_TTL_MS });
 	};
 
 	const pushSlackEnvelope = (
@@ -169,15 +183,16 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 		type: string,
 		payload: unknown,
 	): { delivered: number; envelopeId: string } => {
+		const key = workspaceKey("slack", teamId);
+		const peers = sockets.get(key);
 		const envelopeId = randomUUID();
+		if (!peers || peers.size === 0) return { delivered: 0, envelopeId };
 		const frame = JSON.stringify({
 			envelope_id: envelopeId,
 			type,
 			payload,
 			accepts_response_payload: type === "slash_commands" || type === "interactive",
 		});
-		const peers = sockets.get(workspaceKey("slack", teamId));
-		if (!peers || peers.size === 0) return { delivered: 0, envelopeId };
 		let delivered = 0;
 		for (const peer of peers) {
 			try {
@@ -187,6 +202,7 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 				// Stale socket is cleaned up by close handler.
 			}
 		}
+		if (delivered > 0) trackPendingEnvelope(key, envelopeId, frame);
 		return { delivered, envelopeId };
 	};
 
@@ -210,7 +226,6 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 					ok: true,
 					platforms: {
 						slack: config.slack !== undefined,
-						discord: config.discord !== undefined,
 					},
 					connectedWorkspaces: sockets.size,
 				});
@@ -226,21 +241,21 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 				}
 				const platform =
 					typeof body === "object" && body !== null ? (body as Record<string, unknown>).platform : undefined;
-				if (platform !== "slack" && platform !== "discord") {
-					return jsonResponse(400, { error: "invalid_platform", supported: ["slack", "discord"] });
+				if (platform !== "slack") {
+					return jsonResponse(400, {
+						error: platform === "discord" ? "discord_relay_unsupported" : "invalid_platform",
+						supported: ["slack"],
+					});
 				}
-				if (platform === "slack" && !config.slack) {
+				if (!config.slack || !tokenSecret) {
 					return jsonResponse(503, { error: "slack_not_configured" });
-				}
-				if (platform === "discord" && !config.discord) {
-					return jsonResponse(503, { error: "discord_not_configured" });
 				}
 				const sessionId = randomToken("gwsess_", 18);
 				const pollSecret = randomToken("gwpoll_", 24);
 				const expiresAt = now() + PAIRING_TTL_MS;
 				sessions.set(sessionId, {
 					sessionId,
-					platform,
+					platform: "slack",
 					pollSecret,
 					expiresAt,
 					status: "pending",
@@ -248,7 +263,7 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 				return jsonResponse(201, {
 					sessionId,
 					pollSecret,
-					authorizeUrl: `${baseUrl()}/v1/oauth/${platform}/start?session=${encodeURIComponent(sessionId)}`,
+					authorizeUrl: `${baseUrl()}/v1/oauth/slack/start?session=${encodeURIComponent(sessionId)}`,
 					expiresAt: new Date(expiresAt).toISOString(),
 				});
 			}
@@ -297,7 +312,8 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 			}
 
 			if (request.method === "GET" && path === "/v1/oauth/slack/callback") {
-				if (!config.slack) return htmlResponse(503, "Slack relay unavailable", "Slack OAuth is not configured.");
+				if (!config.slack || !tokenSecret)
+					return htmlResponse(503, "Slack relay unavailable", "Slack OAuth is not configured.");
 				const state = url.searchParams.get("state");
 				const code = url.searchParams.get("code");
 				const oauthError = url.searchParams.get("error");
@@ -336,8 +352,10 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 					session.error = "missing_team_id";
 					return htmlResponse(502, "Slack OAuth incomplete", "Slack did not return a workspace team id.");
 				}
-				const relayToken = randomToken("gwrelay_", 24);
-				bindingsByToken.set(relayToken, { platform: "slack", workspaceId: teamId, relayToken });
+				const relayToken = signRelayToken(
+					{ platform: "slack", workspaceId: teamId, iat: Math.floor(now() / 1000) },
+					tokenSecret,
+				);
 				session.credentials = {
 					platform: "slack",
 					relayToken,
@@ -355,103 +373,24 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 				);
 			}
 
-			// 4. Discord OAuth start & callback
-			if (request.method === "GET" && path === "/v1/oauth/discord/start") {
-				if (!config.discord) return htmlResponse(503, "Discord relay unavailable", "Discord OAuth is not configured.");
-				const sessionId = url.searchParams.get("session");
-				const session = sessionId ? sessions.get(sessionId) : undefined;
-				if (session?.platform !== "discord" || session.status !== "pending") {
-					return htmlResponse(400, "Invalid session", "This gajae-way connect link is invalid or expired.");
-				}
-				const redirectUri = `${baseUrl()}/v1/oauth/discord/callback`;
-				const authorize = new URL("https://discord.com/oauth2/authorize");
-				authorize.searchParams.set("client_id", config.discord.clientId);
-				authorize.searchParams.set("permissions", config.discord.permissions ?? DEFAULT_DISCORD_PERMISSIONS);
-				authorize.searchParams.set("response_type", "code");
-				authorize.searchParams.set("scope", "bot applications.commands identify");
-				authorize.searchParams.set("redirect_uri", redirectUri);
-				authorize.searchParams.set("state", session.sessionId);
-				return Response.redirect(authorize.toString(), 302);
-			}
-
-			if (request.method === "GET" && path === "/v1/oauth/discord/callback") {
-				if (!config.discord) return htmlResponse(503, "Discord relay unavailable", "Discord OAuth is not configured.");
-				const state = url.searchParams.get("state");
-				const code = url.searchParams.get("code");
-				const guildId = url.searchParams.get("guild_id");
-				const oauthError = url.searchParams.get("error");
-				const session = state ? sessions.get(state) : undefined;
-				if (session?.platform !== "discord" || session.status !== "pending") {
-					return htmlResponse(400, "Invalid session", "This gajae-way connect session expired or was already used.");
-				}
-				if (oauthError || !code || !guildId) {
-					session.status = "failed";
-					session.error = oauthError ?? (!guildId ? "missing_guild_id" : "missing_code");
-					return htmlResponse(400, "Discord authorization cancelled", `Discord returned: ${session.error}`);
-				}
-				const redirectUri = `${baseUrl()}/v1/oauth/discord/callback`;
-				const form = new URLSearchParams({
-					client_id: config.discord.clientId,
-					client_secret: config.discord.clientSecret,
-					grant_type: "authorization_code",
-					code,
-					redirect_uri: redirectUri,
-				});
-				const exchange = await fetcher("https://discord.com/api/v10/oauth2/token", {
-					method: "POST",
-					headers: { "content-type": "application/x-www-form-urlencoded" },
-					body: form.toString(),
-				});
-				const tokenBody = (await exchange.json().catch(() => ({}))) as Record<string, unknown>;
-				if (!exchange.ok || typeof tokenBody.access_token !== "string") {
-					session.status = "failed";
-					session.error = typeof tokenBody.error === "string" ? tokenBody.error : `http_${exchange.status}`;
-					return htmlResponse(502, "Discord OAuth failed", `Could not exchange OAuth code (${session.error}).`);
-				}
-				let ownerUserId: string | undefined;
-				let ownerUsername: string | undefined;
-				const meResponse = await fetcher("https://discord.com/api/v10/users/@me", {
-					headers: { authorization: `Bearer ${tokenBody.access_token}` },
-				}).catch(() => undefined);
-				if (meResponse?.ok) {
-					const me = (await meResponse.json().catch(() => ({}))) as Record<string, unknown>;
-					if (typeof me.id === "string") ownerUserId = me.id;
-					if (typeof me.username === "string") ownerUsername = me.username;
-				}
-				const relayToken = randomToken("gwrelay_", 24);
-				bindingsByToken.set(relayToken, { platform: "discord", workspaceId: guildId, relayToken });
-				session.credentials = {
-					platform: "discord",
-					relayToken,
-					guildId,
-					...(ownerUserId ? { ownerUserId } : {}),
-					...(ownerUsername ? { ownerUsername } : {}),
-				};
-				session.status = "completed";
-				return htmlResponse(
-					200,
-					"Connected to gajae-way!",
-					"Discord server authorized. Return to your terminal — you can close this browser tab.",
-				);
-			}
-
-			// 5. Open a short-lived WebSocket connection ticket (Slack Socket Mode compatible)
+			// 4. Open a short-lived WebSocket connection ticket (stateless HMAC token verification)
 			if (request.method === "POST" && path === "/v1/connections/open") {
+				if (!tokenSecret) return jsonResponse(503, { ok: false, error: "relay_not_configured" });
 				const bearer = extractBearerToken(request.headers.get("authorization"));
-				const binding = bearer ? bindingsByToken.get(bearer) : undefined;
-				if (!binding) return jsonResponse(401, { ok: false, error: "invalid_relay_token" });
+				const claims = bearer ? verifyRelayToken(bearer, tokenSecret) : undefined;
+				if (!claims) return jsonResponse(401, { ok: false, error: "invalid_relay_token" });
 				const ticket = randomToken("gwticket_", 24);
 				tickets.set(ticket, {
 					ticket,
-					platform: binding.platform,
-					workspaceId: binding.workspaceId,
+					platform: claims.platform,
+					workspaceId: claims.workspaceId,
 					expiresAt: now() + WS_TICKET_TTL_MS,
 				});
 				const wsUrl = `${toWebSocketBase(baseUrl())}/v1/ws?ticket=${encodeURIComponent(ticket)}`;
 				return jsonResponse(200, { ok: true, url: wsUrl });
 			}
 
-			// 6. WebSocket upgrade
+			// 5. WebSocket upgrade
 			if (request.method === "GET" && path === "/v1/ws") {
 				const ticketId = url.searchParams.get("ticket");
 				const ticket = ticketId ? tickets.get(ticketId) : undefined;
@@ -470,7 +409,7 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 				return undefined;
 			}
 
-			// 7. Slack Events API webhook -> Socket Mode `events_api` envelope
+			// 6. Slack Events API webhook -> Socket Mode `events_api` envelope
 			if (request.method === "POST" && path === "/v1/webhooks/slack/events") {
 				if (!config.slack) return jsonResponse(503, { error: "slack_not_configured" });
 				const rawBody = await request.text();
@@ -494,10 +433,13 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 				const teamId = typeof payload.team_id === "string" ? payload.team_id : undefined;
 				if (!teamId) return jsonResponse(400, { error: "missing_team_id" });
 				const { delivered, envelopeId } = pushSlackEnvelope(teamId, "events_api", payload);
+				if (delivered === 0) {
+					return jsonResponse(503, { ok: false, error: "adapter_disconnected" });
+				}
 				return jsonResponse(200, { ok: true, delivered, envelopeId });
 			}
 
-			// 8. Slack Slash Commands & Interactive webhooks -> Socket Mode envelopes
+			// 7. Slack Slash Commands & Interactive webhooks -> Socket Mode envelopes
 			if (
 				request.method === "POST" &&
 				(path === "/v1/webhooks/slack/commands" || path === "/v1/webhooks/slack/interactive")
@@ -518,7 +460,8 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 					for (const [k, v] of form.entries()) payload[k] = v;
 					const teamId = payload.team_id;
 					if (!teamId) return jsonResponse(400, { error: "missing_team_id" });
-					pushSlackEnvelope(teamId, "slash_commands", payload);
+					const { delivered } = pushSlackEnvelope(teamId, "slash_commands", payload);
+					if (delivered === 0) return jsonResponse(503, { ok: false, error: "adapter_disconnected" });
 					return new Response("", { status: 200 });
 				}
 				const rawPayload = form.get("payload");
@@ -532,7 +475,8 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 				const team = payload.team as Record<string, unknown> | undefined;
 				const teamId = typeof team?.id === "string" ? team.id : undefined;
 				if (!teamId) return jsonResponse(400, { error: "missing_team_id" });
-				pushSlackEnvelope(teamId, "interactive", payload);
+				const { delivered } = pushSlackEnvelope(teamId, "interactive", payload);
+				if (delivered === 0) return jsonResponse(503, { ok: false, error: "adapter_disconnected" });
 				return new Response("", { status: 200 });
 			}
 
@@ -554,13 +498,31 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 						num_connections: set.size,
 					}),
 				);
+				// Replay any still-unacknowledged envelopes from before a brief reconnect
+				const pending = pendingEnvelopes.get(key);
+				if (pending) {
+					const ts = now();
+					for (const [envelopeId, entry] of pending) {
+						if (entry.expiresAt <= ts) {
+							pending.delete(envelopeId);
+							continue;
+						}
+						try {
+							ws.send(entry.frame);
+						} catch {
+							break;
+						}
+					}
+				}
 			},
-			message(_ws, message) {
+			message(ws, message) {
 				try {
 					const parsed = JSON.parse(typeof message === "string" ? message : Buffer.from(message).toString("utf8")) as {
 						envelope_id?: unknown;
 					};
 					if (typeof parsed.envelope_id === "string") {
+						const key = workspaceKey(ws.data.platform, ws.data.workspaceId);
+						pendingEnvelopes.get(key)?.delete(parsed.envelope_id);
 						ackedEnvelopes.push(parsed.envelope_id);
 						if (ackedEnvelopes.length > 500) ackedEnvelopes.shift();
 					}

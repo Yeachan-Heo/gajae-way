@@ -2070,6 +2070,14 @@ export async function startSlackAdapter(
 				const reason = typeof body.error === "string" ? body.error : `http_${response.status}`;
 				throw new Error(`Slack relay connection open failed: ${reason}`);
 			}
+			const parsedWs = new URL(body.url);
+			const relayIsHttps = new URL(config.relay.url).protocol === "https:";
+			if (relayIsHttps && parsedWs.protocol !== "wss:") {
+				throw new Error("Slack relay connection open refused plaintext ws:// downgrade for an https:// relay.");
+			}
+			if (parsedWs.protocol !== "wss:" && parsedWs.protocol !== "ws:") {
+				throw new Error(`Slack relay connection open returned invalid websocket protocol: ${parsedWs.protocol}`);
+			}
 			return { url: body.url };
 		}
 		if (!config.appToken) {

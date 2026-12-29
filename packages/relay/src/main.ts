@@ -14,12 +14,7 @@ export function relayConfigFromEnv(): RelayServerConfig {
 			? { clientId: slackClientId, clientSecret: slackClientSecret, signingSecret: slackSigningSecret }
 			: undefined;
 
-	const discordClientId = envOrUndefined("GAJAEWAY_RELAY_DISCORD_CLIENT_ID");
-	const discordClientSecret = envOrUndefined("GAJAEWAY_RELAY_DISCORD_CLIENT_SECRET");
-	const discord =
-		discordClientId && discordClientSecret
-			? { clientId: discordClientId, clientSecret: discordClientSecret }
-			: undefined;
+	const tokenSecret = envOrUndefined("GAJAEWAY_RELAY_TOKEN_SECRET") ?? slackSigningSecret;
 
 	const portRaw = envOrUndefined("PORT") ?? envOrUndefined("GAJAEWAY_RELAY_PORT") ?? "8787";
 	const port = Number.parseInt(portRaw, 10);
@@ -31,8 +26,8 @@ export function relayConfigFromEnv(): RelayServerConfig {
 		hostname: envOrUndefined("GAJAEWAY_RELAY_HOST") ?? "0.0.0.0",
 		port,
 		publicBaseUrl: envOrUndefined("GAJAEWAY_RELAY_PUBLIC_URL"),
+		...(tokenSecret ? { tokenSecret } : {}),
 		...(slack ? { slack } : {}),
-		...(discord ? { discord } : {}),
 	};
 }
 
