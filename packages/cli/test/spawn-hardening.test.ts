@@ -466,6 +466,75 @@ describe("gajaeway spawn hardening regressions", () => {
 		await waitForDead(grandchild3);
 	});
 
+	test("interrupting or exiting the CLI terminates active probe process groups", async () => {
+		const dir = await mkdtemp(join(tmpdir(), "gajaeway-spawn-probe-lifecycle-"));
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-spawn-probe-lifecycle-home-"));
+		tempDirs.push(dir, home);
+		const alive = (pid: number): boolean => {
+			try {
+				process.kill(pid, 0);
+				return true;
+			} catch {
+				return false;
+			}
+		};
+		const waitForDead = async (pid: number): Promise<void> => {
+			const deadline = Date.now() + 1_500;
+			while (Date.now() < deadline && alive(pid)) await Bun.sleep(20);
+			expect(alive(pid)).toBe(false);
+		};
+		const waitForFile = async (path: string): Promise<void> => {
+			const deadline = Date.now() + 1_500;
+			while (Date.now() < deadline) {
+				try {
+					if ((await readFile(path, "utf8")).trim()) return;
+				} catch {
+					// Not written yet.
+				}
+				await Bun.sleep(20);
+			}
+			throw new Error(`timed out waiting for ${path}`);
+		};
+		const spawnSource = JSON.stringify(join(import.meta.dir, "../src/spawn.ts"));
+		const makeScript = (mode: "signal" | "exit"): string => `
+import { existsSync } from "node:fs";
+import { runCommandCaptured } from ${spawnSource};
+const dir = process.env.TEST_DIR;
+const pidFile = dir + "/pid-${mode}";
+const gcFile = dir + "/gc-${mode}";
+const pending = runCommandCaptured(
+  ["/bin/sh", "-c", "sleep 30 & echo $! > " + gcFile + "; echo $$ > " + pidFile + "; wait"],
+  { timeoutMs: 60000, outputCapBytes: 1024 },
+);
+const timer = setInterval(() => {
+  if (!existsSync(pidFile) || !existsSync(gcFile)) return;
+  clearInterval(timer);
+  ${mode === "signal" ? 'process.kill(process.pid, "SIGTERM");' : "process.exit(0);"}
+}, 10);
+await pending;
+`;
+		for (const mode of ["signal", "exit"] as const) {
+			const child = Bun.spawn([process.execPath, "-e", makeScript(mode)], {
+				cwd: join(import.meta.dir, ".."),
+				stdin: "ignore",
+				stdout: "ignore",
+				stderr: "ignore",
+				env: { ...isolatedEnv(home), TEST_DIR: dir },
+			});
+			const pidFile = join(dir, `pid-${mode}`);
+			const gcFile = join(dir, `gc-${mode}`);
+			await waitForFile(pidFile);
+			await waitForFile(gcFile);
+			const exited = await Promise.race([child.exited.then(() => true), Bun.sleep(5_000).then(() => false)]);
+			if (!exited) child.kill("SIGKILL");
+			expect(exited).toBe(true);
+			const shellPid = Number.parseInt((await readFile(pidFile, "utf8")).trim(), 10);
+			const grandchildPid = Number.parseInt((await readFile(gcFile, "utf8")).trim(), 10);
+			await waitForDead(shellPid);
+			await waitForDead(grandchildPid);
+		}
+	});
+
 	test("preserved persona files hold no reference that resolves to a later spawn-plan.json scan", async () => {
 		const root1 = await mkdtemp(join(tmpdir(), "gajaeway-spawn-stale-root1-"));
 		const root2 = await mkdtemp(join(tmpdir(), "gajaeway-spawn-stale-root2-"));
@@ -581,6 +650,29 @@ describe("gajaeway spawn hardening regressions", () => {
 		await mkdir(submoduleGitDir, { recursive: true });
 		await writeFile(join(submoduleGitDir, "HEAD"), "ref: refs/heads/main\n");
 		await writeFile(join(submodule, ".git"), `gitdir: ${submoduleGitDir}\n`);
+
+		const unrelated = join(root, "unrelated-repo");
+		await mkdir(unrelated, { recursive: true });
+		await execGit(unrelated, ["init", "-q"]);
+		const unrelatedPointer = join(scanRoot, "unrelated-pointer");
+		await mkdir(unrelatedPointer, { recursive: true });
+		await writeFile(join(unrelatedPointer, ".git"), `gitdir: ${join(unrelated, ".git")}\n`);
+
+		const bareGitDir = join(root, "bare.git");
+		await execGit(root, ["init", "-q", "--bare", bareGitDir]);
+		const barePointer = join(scanRoot, "bare-pointer");
+		await mkdir(barePointer, { recursive: true });
+		await writeFile(join(barePointer, ".git"), `gitdir: ${bareGitDir}\n`);
+
+		const elsewhere = join(root, "elsewhere");
+		await mkdir(elsewhere, { recursive: true });
+		const mismatchGitDir = join(root, "mismatch.git");
+		await mkdir(mismatchGitDir, { recursive: true });
+		await writeFile(join(mismatchGitDir, "HEAD"), "ref: refs/heads/main\n");
+		await writeFile(join(mismatchGitDir, "config"), `[core]\n\tbare = false\n\tworktree = ${elsewhere}\n`);
+		const mismatchPointer = join(scanRoot, "mismatch-pointer");
+		await mkdir(mismatchPointer, { recursive: true });
+		await writeFile(join(mismatchPointer, ".git"), `gitdir: ${mismatchGitDir}\n`);
 
 		const res = await runSpawn(["--scan-dir", scanRoot, "--lang", "en", "--dry-run"], {
 			home,
@@ -740,25 +832,48 @@ describe("gajaeway spawn hardening regressions", () => {
 		expect((await readFile(soulPath, "utf8")).length).toBeGreaterThan(0);
 	});
 
-	test("non-force claim preserves a destination that appears between check and write", async () => {
+	test("refuses a directory persona destination under --force without modifying it or leaving temp files", async () => {
+		const root = await mkdtemp(join(tmpdir(), "gajaeway-spawn-force-dir-root-"));
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-spawn-force-dir-home-"));
+		tempDirs.push(root, home);
+		const workspace = join(home, "workspace");
+		const agentsPath = join(workspace, "AGENTS.md");
+		await mkdir(agentsPath, { recursive: true });
+		await writeFile(join(agentsPath, "keep.txt"), "keep\n");
+
+		const err = await runSpawn(["--scan-dir", root, "--lang", "en", "--force"], {
+			home,
+			env: isolatedEnv(home),
+			runCommand: successCommand({}),
+			log: () => {},
+		}).catch((caught: unknown) => caught);
+		expect(err).toBeInstanceOf(SetupError);
+		expect((err as Error).message).toContain("destination is a directory");
+		expect((await stat(agentsPath)).isDirectory()).toBe(true);
+		expect(await readFile(join(agentsPath, "keep.txt"), "utf8")).toBe("keep\n");
+		expect((await readdir(workspace)).filter((entry) => entry.includes(".tmp-"))).toEqual([]);
+	});
+
+	test("non-force claim preserves a destination that appears before the exclusive open", async () => {
 		const root = await mkdtemp(join(tmpdir(), "gajaeway-spawn-race-root-"));
 		const home = await mkdtemp(join(tmpdir(), "gajaeway-spawn-race-home-"));
 		tempDirs.push(root, home);
 		const soulPath = join(home, "workspace/SOUL.md");
 		const fsp = await import("node:fs/promises");
+		const origOpen = fsp.open;
+		const callOrigOpen = origOpen as (...args: unknown[]) => Promise<unknown>;
 		const origWriteFile = fsp.writeFile;
-		const callOrig = origWriteFile as (...args: unknown[]) => Promise<void>;
 		let injected = false;
 		mock.module("node:fs/promises", () => ({
 			...fsp,
-			writeFile: (async (...args: unknown[]) => {
-				await callOrig(...args);
-				const target = args[0];
-				if (!injected && typeof target === "string" && target.startsWith(`${soulPath}.tmp-`)) {
+			open: (async (...args: unknown[]) => {
+				const [target, flags] = args;
+				if (!injected && target === soulPath && flags === "wx") {
 					injected = true;
-					await callOrig(soulPath, "# Race Winner\n", "utf8");
+					await origWriteFile(soulPath, "# Race Winner\n", "utf8");
 				}
-			}) as typeof fsp.writeFile,
+				return callOrigOpen(...args);
+			}) as typeof fsp.open,
 		}));
 		try {
 			const res = await runSpawn(["--scan-dir", root, "--lang", "en"], {
@@ -776,15 +891,15 @@ describe("gajaeway spawn hardening regressions", () => {
 		}
 	});
 
-	test("two concurrent non-force runs leave one intact winner and no temp files", async () => {
+	test("two concurrent non-force runs leave one intact winner, report the loser as skipped, and leave no temp files", async () => {
 		const root = await mkdtemp(join(tmpdir(), "gajaeway-spawn-concurrent-root-"));
 		const home = await mkdtemp(join(tmpdir(), "gajaeway-spawn-concurrent-home-"));
 		tempDirs.push(root, home);
 		const workspace = join(home, "workspace");
 		const soulPath = join(workspace, "SOUL.md");
 		const fsp = await import("node:fs/promises");
-		const origWriteFile = fsp.writeFile;
-		const callOrig = origWriteFile as (...args: unknown[]) => Promise<void>;
+		const origOpen = fsp.open;
+		const callOrigOpen = origOpen as (...args: unknown[]) => Promise<unknown>;
 		let releaseBarrier: (() => void) | undefined;
 		const barrier = new Promise<void>((resolve) => {
 			releaseBarrier = resolve;
@@ -798,15 +913,15 @@ describe("gajaeway spawn hardening regressions", () => {
 		let arrived = 0;
 		mock.module("node:fs/promises", () => ({
 			...fsp,
-			writeFile: (async (...args: unknown[]) => {
-				await callOrig(...args);
-				const target = args[0];
-				if (typeof target === "string" && target.startsWith(`${soulPath}.tmp-`)) {
+			open: (async (...args: unknown[]) => {
+				const [target, flags] = args;
+				if (target === soulPath && flags === "wx") {
 					arrived++;
 					if (arrived === 2) releaseBarrier?.();
 					await gate;
 				}
-			}) as typeof fsp.writeFile,
+				return callOrigOpen(...args);
+			}) as typeof fsp.open,
 		}));
 		try {
 			const options = {
@@ -828,11 +943,81 @@ describe("gajaeway spawn hardening regressions", () => {
 				const path = join(workspace, name);
 				const writers = [first, second].filter((result) => result.written.includes(path));
 				expect(writers).toHaveLength(1);
+				const losers = [first, second].filter((result) => result !== writers[0]);
+				expect(losers).toHaveLength(1);
+				expect(losers[0]?.skipped).toContain(path);
 				const content = await readFile(path, "utf8");
 				expect([render(first.profile), render(second.profile)]).toContain(content);
 			}
 			const entries = await readdir(workspace);
 			expect(entries.filter((entry) => entry.includes(".tmp-"))).toEqual([]);
+		} finally {
+			mock.restore();
+		}
+	});
+
+	test("a write failure after creation leaves no partial persona file and allows a retry", async () => {
+		const root = await mkdtemp(join(tmpdir(), "gajaeway-spawn-write-fail-root-"));
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-spawn-write-fail-home-"));
+		tempDirs.push(root, home);
+		const workspace = join(home, "workspace");
+		const soulPath = join(workspace, "SOUL.md");
+		const fsp = await import("node:fs/promises");
+		const origOpen = fsp.open;
+		const callOrigOpen = origOpen as (...args: unknown[]) => Promise<unknown>;
+		let opened = false;
+		let closed = false;
+		let failNextWrite = true;
+		mock.module("node:fs/promises", () => ({
+			...fsp,
+			open: (async (...args: unknown[]) => {
+				const [target, flags] = args;
+				if (target === soulPath && flags === "wx" && failNextWrite) {
+					failNextWrite = false;
+					opened = true;
+					const real = (await callOrigOpen(...args)) as {
+						chmod: (mode: number) => Promise<void>;
+						close: () => Promise<void>;
+					};
+					return {
+						writeFile: async () => {
+							throw new Error("simulated persona write failure");
+						},
+						chmod: (mode: number) => real.chmod(mode),
+						close: async () => {
+							closed = true;
+							await real.close();
+						},
+					};
+				}
+				return callOrigOpen(...args);
+			}) as typeof fsp.open,
+		}));
+		try {
+			const err = await runSpawn(["--scan-dir", root, "--lang", "en"], {
+				home,
+				env: isolatedEnv(home),
+				runCommand: successCommand({}),
+				log: () => {},
+			}).catch((caught: unknown) => caught);
+			expect(err).toBeInstanceOf(SetupError);
+			expect((err as Error).message).toContain("cannot create ");
+			expect(opened).toBe(true);
+			expect(closed).toBe(true);
+			const entries = await readdir(workspace);
+			expect(entries).not.toContain("SOUL.md");
+			expect(entries.filter((entry) => entry.includes(".tmp-"))).toEqual([]);
+			const retry = await runSpawn(["--scan-dir", root, "--lang", "en"], {
+				home,
+				env: isolatedEnv(home),
+				runCommand: successCommand({}),
+				log: () => {},
+			});
+			expect(retry.written).toContain(soulPath);
+			const afterRetry = await readdir(workspace);
+			expect(afterRetry.filter((entry) => entry.includes(".tmp-"))).toEqual([]);
+			const soul = await readFile(soulPath, "utf8");
+			expect(soul.length).toBeGreaterThan(0);
 		} finally {
 			mock.restore();
 		}

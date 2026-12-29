@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { Dirent, Stats } from "node:fs";
-import { chmod, link, lstat, mkdir, open, opendir, rename, stat, unlink, writeFile } from "node:fs/promises";
+import type { FileHandle } from "node:fs/promises";
+import { chmod, lstat, mkdir, open, opendir, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { homeLayout } from "@gajae-gateway/home";
@@ -197,9 +198,45 @@ function escapeControlCharacters(value: string): string {
 	});
 }
 
+const liveCommandGroups = new Map<number, ReturnType<typeof Bun.spawn>>();
+
+function killTrackedGroup(pid: number, child: ReturnType<typeof Bun.spawn>): void {
+	if (process.platform !== "win32") {
+		try {
+			process.kill(-pid, "SIGKILL");
+			return;
+		} catch {
+			// Fall through to killing the direct child if the group is already gone.
+		}
+	}
+	try {
+		child.kill("SIGKILL");
+	} catch {
+		// The child may already have exited.
+	}
+}
+
+function killLiveCommandGroups(): void {
+	for (const [pid, child] of liveCommandGroups) killTrackedGroup(pid, child);
+	liveCommandGroups.clear();
+}
+
+for (const signal of (process.platform === "win32"
+	? ["SIGINT", "SIGTERM"]
+	: ["SIGINT", "SIGTERM", "SIGHUP"]) as readonly NodeJS.Signals[]) {
+	const handler = () => {
+		killLiveCommandGroups();
+		process.removeListener(signal, handler);
+		// Re-deliver the signal so the CLI exits with the conventional signal status.
+		process.kill(process.pid, signal);
+	};
+	process.on(signal, handler);
+}
+process.on("exit", killLiveCommandGroups);
+
 /**
  * Runs a child process in its own process group with a hard timeout, bounded output capture,
- * and whole-group termination on timeout, output cap, or parent exit.
+ * and whole-group termination on timeout, output cap, CLI interruption, or process exit.
  */
 export async function runCommandCaptured(
 	argv: readonly string[],
@@ -226,16 +263,13 @@ export async function runCommandCaptured(
 	let cancelReader: (() => void) | undefined;
 	let drainTimer: ReturnType<typeof setTimeout> | undefined;
 	const pid = child.pid;
+	if (pid !== undefined) liveCommandGroups.set(pid, child);
 	const killGroup = () => {
 		if (groupKilled) return;
 		groupKilled = true;
-		if (pid !== undefined && process.platform !== "win32") {
-			try {
-				process.kill(-pid, "SIGKILL");
-				return;
-			} catch {
-				// Fall through to killing the direct child if the group is already gone.
-			}
+		if (pid !== undefined) {
+			killTrackedGroup(pid, child);
+			return;
 		}
 		try {
 			child.kill("SIGKILL");
@@ -297,6 +331,7 @@ export async function runCommandCaptured(
 	const exitCode = await exitPromise;
 	clearTimeout(timer);
 	if (drainTimer) clearTimeout(drainTimer);
+	if (pid !== undefined) liveCommandGroups.delete(pid);
 	const bytes = new Uint8Array(total);
 	let offset = 0;
 	for (const chunk of chunks) {
@@ -451,6 +486,99 @@ function parseGitDirPointer(content: string): string | undefined {
 	return target;
 }
 
+const MAX_GIT_CONFIG_BYTES = 256 * 1024;
+
+interface CoreConfig {
+	readonly bare?: boolean;
+	readonly worktree?: string;
+}
+
+function stripGitConfigComment(raw: string): string {
+	let quoted = false;
+	let escaped = false;
+	for (let index = 0; index < raw.length; index++) {
+		const char = raw[index];
+		if (escaped) {
+			escaped = false;
+			continue;
+		}
+		if (char === "\\") {
+			escaped = true;
+			continue;
+		}
+		if (char === '"') {
+			quoted = !quoted;
+			continue;
+		}
+		if (!quoted && (char === "#" || char === ";")) return raw.slice(0, index);
+	}
+	return raw;
+}
+
+function unquoteGitConfigValue(raw: string): string {
+	const trimmed = raw.trim();
+	if (trimmed.length < 2 || !trimmed.startsWith('"') || !trimmed.endsWith('"')) return trimmed;
+	let result = "";
+	for (let index = 1; index < trimmed.length - 1; index++) {
+		const char = trimmed[index];
+		if (char !== "\\") {
+			result += char;
+			continue;
+		}
+		index++;
+		const next = trimmed[index];
+		if (next === undefined) break;
+		if (next === "n") result += "\n";
+		else if (next === "t") result += "\t";
+		else result += next;
+	}
+	return result;
+}
+
+function parseCoreConfig(content: string): CoreConfig {
+	let inCore = false;
+	let bare: boolean | undefined;
+	let worktree: string | undefined;
+	for (const rawLine of content.split(/\r?\n/)) {
+		const line = stripGitConfigComment(rawLine).trim();
+		if (!line) continue;
+		const section = /^\[\s*([A-Za-z0-9-]+)(?:\s+".*")?\s*\]\s*$/.exec(line);
+		if (section) {
+			inCore = section[1]?.toLowerCase() === "core";
+			continue;
+		}
+		if (!inCore) continue;
+		const assignment = /^([A-Za-z0-9-]+)\s*=\s*(.*)$/.exec(line);
+		if (!assignment) continue;
+		const key = assignment[1]?.toLowerCase();
+		const value = unquoteGitConfigValue(assignment[2] ?? "");
+		if (key === "bare") bare = /^(?:true|yes|on|1)$/i.test(value);
+		else if (key === "worktree") worktree = value;
+	}
+	return { ...(bare === undefined ? {} : { bare }), ...(worktree === undefined ? {} : { worktree }) };
+}
+
+async function isBoundSeparateGitDir(dir: string, gitDir: string): Promise<boolean> {
+	const canonicalGitDir = await realpath(gitDir);
+	// A normal checkout's `.git` directory belongs to the worktree containing it,
+	// not to a candidate that merely points at it.
+	if (basename(canonicalGitDir) === ".git") return false;
+	const content = await readBoundedFile(join(canonicalGitDir, "config"), MAX_GIT_CONFIG_BYTES);
+	if (content === undefined) return false;
+	const core = parseCoreConfig(content);
+	if (core.bare === true) return false;
+	if (core.worktree !== undefined) {
+		let canonicalWorktree: string;
+		try {
+			canonicalWorktree = await realpath(resolve(canonicalGitDir, core.worktree));
+		} catch {
+			return false;
+		}
+		if (canonicalWorktree !== (await realpath(dir))) return false;
+	}
+	return true;
+}
+
 function isSubmoduleGitDir(gitDir: string): boolean {
 	const segments = resolve(gitDir).split(/[\\/]+/);
 	return segments.some((segment, index) => segment === "modules" && segments[index - 1] === ".git");
@@ -475,7 +603,8 @@ async function isPrimaryGitRepo(dir: string): Promise<boolean> {
 		if (!targetStat.isDirectory()) return false;
 		// Linked worktrees share the main repo and have a `commondir` file in their git dir.
 		if (await exists(join(gitDir, "commondir"))) return false;
-		return await exists(join(gitDir, "HEAD"));
+		if (!(await exists(join(gitDir, "HEAD")))) return false;
+		return await isBoundSeparateGitDir(dir, gitDir);
 	} catch {
 		return false;
 	}
@@ -989,9 +1118,9 @@ async function ensureDirectoryForSpawn(path: string, label: string, recursive: b
 async function writeTempFile(path: string, content: string): Promise<string> {
 	const tmp = `${path}.tmp-${process.pid}-${randomUUID()}`;
 	try {
-		await writeFile(tmp, content, { mode: 0o600, flag: "wx" });
+		await writeFile(tmp, content, { mode: 0o600 });
 	} catch (error) {
-		if (fsErrorCode(error) !== "EEXIST") await unlink(tmp).catch(() => {});
+		await unlink(tmp).catch(() => {});
 		throw spawnFsError("write temporary file for", path, error);
 	}
 	try {
@@ -1004,19 +1133,24 @@ async function writeTempFile(path: string, content: string): Promise<string> {
 }
 
 async function claimFileIfAbsent(path: string, content: string): Promise<boolean> {
-	const tmp = await writeTempFile(path, content);
+	let handle: FileHandle;
 	try {
-		try {
-			await link(tmp, path);
-			return true;
-		} catch (error) {
-			// Any existing entry (regular, empty, symlink, directory, FIFO) is preserved
-			// without being opened; EEXIST is the atomic claim failure.
-			if (fsErrorCode(error) === "EEXIST") return false;
-			throw spawnFsError("create", path, error);
-		}
-	} finally {
-		await unlink(tmp).catch(() => {});
+		// Exclusive create: any existing entry (regular, empty, symlink, dangling link,
+		// directory, FIFO) fails with EEXIST without being opened.
+		handle = await open(path, "wx", 0o600);
+	} catch (error) {
+		if (fsErrorCode(error) === "EEXIST") return false;
+		throw spawnFsError("create", path, error);
+	}
+	try {
+		await handle.writeFile(content, "utf8");
+		await handle.chmod(0o600);
+		await handle.close();
+		return true;
+	} catch (error) {
+		await handle.close().catch(() => {});
+		await unlink(path).catch(() => {});
+		throw spawnFsError("create", path, error);
 	}
 }
 
@@ -1117,14 +1251,15 @@ export async function runSpawn(args: readonly string[], options: RunSpawnOptions
 		for (const [filePath, content] of plannedFiles) {
 			const isPlanFile = filePath.endsWith("spawn-plan.json");
 			if (parsed.force || isPlanFile) {
-				// POSIX rename replaces the destination entry itself (including a symlink,
-				// FIFO, or empty file) atomically and never writes through to a target.
+				// POSIX rename replaces the destination file entry itself (including a symlink,
+				// FIFO, or empty file) atomically and never writes through to a target. A
+				// directory destination is refused with SetupError and left untouched.
 				await replaceFileAtomically(filePath, content);
 				written.push(filePath);
 				continue;
 			}
-			// Non-force writes atomically claim a new path with link(); an existing entry
-			// of any type is preserved untouched and reported as skipped.
+			// Non-force writes seed a new path with an exclusive create; an existing
+			// entry of any type is preserved untouched and reported as skipped.
 			if (await claimFileIfAbsent(filePath, content)) written.push(filePath);
 			else skipped.push(filePath);
 		}
