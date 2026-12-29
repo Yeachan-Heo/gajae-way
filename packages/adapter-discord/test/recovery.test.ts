@@ -752,7 +752,7 @@ const gateways: ReconnectingGateway[] = [];
 
 afterEach(() => {
 	// Unref'ed retries still run while other suites are active, logging and recreating cursor files.
-	for (const gateway of gateways.splice(0)) gateway.cancelRecoveryRetry();
+	for (const gateway of gateways.splice(0)) gateway.dispose();
 });
 
 /** Fake gateway client + custom Discord channel fetch behind a real ReconnectingGateway. */

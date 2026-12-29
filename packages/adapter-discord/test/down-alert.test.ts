@@ -206,4 +206,5 @@ test("the reconnect loop drives the alarm: failed connects count as down, a retu
 	gateway.adoptClient({ request: async () => ({}), onChatMessage: () => () => {} } as never);
 	for (let waited = 0; sent.length === 1 && waited < 1000; waited += 50) await Bun.sleep(50);
 	expect(sent[1]).toBe("가재 중계 서버 돌아왔어(5분 꺼져 있었어).");
+	gateway.dispose();
 });

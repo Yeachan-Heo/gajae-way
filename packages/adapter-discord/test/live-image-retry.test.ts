@@ -176,8 +176,14 @@ test("a transient image download failure retries a live new DM without reconnect
 			return { engaged: false, turnId: null };
 		},
 	};
-	const connect = spyOn(GajaewayClient, "connectSocketWithBackoff").mockResolvedValue(transport as never);
-	const reconnect = spyOn(GajaewayClient, "connectSocket").mockResolvedValue(transport as never);
+	const connect = spyOn(GajaewayClient, "connectSocketWithBackoff").mockImplementation((async (path: string) => {
+		if (path !== join(home, "unused.sock")) throw new Error(`unexpected gateway socket ${path}`);
+		return transport as never;
+	}) as never);
+	const reconnect = spyOn(GajaewayClient, "connectSocket").mockImplementation((async (path: string) => {
+		if (path !== join(home, "unused.sock")) throw new Error(`unexpected gateway socket ${path}`);
+		return transport as never;
+	}) as never);
 	let discord: Client | undefined;
 	const message = {
 		id: snowflakeFromTimestamp(Date.now() - 60_000),
@@ -219,8 +225,9 @@ test("a transient image download failure retries a live new DM without reconnect
 		timers.push(timer);
 		return timer;
 	}) as typeof setTimeout);
+	let adapter: ReconnectingGateway | undefined;
 	try {
-		await startDiscordAdapter({
+		adapter = await startDiscordAdapter({
 			tokenFile: join(home, "unused-token"),
 			token: "offline-test-token",
 			configPath: join(home, "adapter-discord.json"),
@@ -250,6 +257,7 @@ test("a transient image download failure retries a live new DM without reconnect
 		expect(reconnect.mock.calls.filter(([path]) => path === join(home, "unused.sock"))).toHaveLength(0);
 		expect(login).toHaveBeenCalledTimes(1);
 	} finally {
+		adapter?.dispose();
 		for (const timer of timers) clearTimeout(timer);
 		timerSpy.mockRestore();
 		fetchSpy.mockRestore();
@@ -392,6 +400,7 @@ test("live image acknowledgements restore presence without declining, duplicatin
 		});
 	} finally {
 		releaseHeld?.();
+		gateway.dispose();
 		await rm(home, { recursive: true, force: true });
 	}
 }, 15_000);
@@ -404,6 +413,7 @@ test("a persisted live image replayed after restart does not restore presence", 
 	const requests: Array<{ verb: string; params: any }> = [];
 	const id = snowflakeFromTimestamp(Date.now() - 90_000);
 	const channelId = "new-dm";
+	let gateway: ReconnectingGateway | undefined;
 	try {
 		await saveRecoveryCursors(cursorPath, {
 			// The watermark is past the intent, so it is eligible for independent durable
@@ -443,7 +453,7 @@ test("a persisted live image replayed after restart does not restore presence", 
 					singleFetchId(query) === undefined ? [] : dmImageMessage(singleFetchId(query) as string),
 			},
 		};
-		const gateway = new ReconnectingGateway(
+		gateway = new ReconnectingGateway(
 			"unused-socket",
 			{ channels: { fetch: async () => channel } } as never,
 			{ token: "unused", tokenFile: "unused", configPath: "unused", channels: {} } as never,
@@ -470,6 +480,7 @@ test("a persisted live image replayed after restart does not restore presence", 
 		expect(ports.typing).toEqual([]);
 		expect(ports.armed).toEqual([]);
 	} finally {
+		gateway?.dispose();
 		await rm(home, { recursive: true, force: true });
 	}
 }, 15_000);
@@ -573,6 +584,7 @@ test("a same-process live image retry arms presence once when the timer pass tak
 		expect(ports.typing).toEqual(["thread-live"]);
 		expect(ports.armed).toHaveLength(1);
 	} finally {
+		gateway.dispose();
 		scheduled.restore();
 		passes.restore();
 		held.cleanup();
@@ -635,6 +647,7 @@ test("a duplicate gateway engagement without a turn does not arm live presence",
 		expect(ports.typing).toEqual([]);
 		expect(ports.armed).toEqual([]);
 	} finally {
+		gateway.dispose();
 		await rm(home, { recursive: true, force: true });
 	}
 }, 15_000);
@@ -760,6 +773,7 @@ test("a historical image retry keeps recovered provenance and delivers silently 
 		expect(ports.typing).toEqual([]);
 		expect(ports.armed).toEqual([]);
 	} finally {
+		gateway.dispose();
 		scheduled.restore();
 		passes.restore();
 		held.cleanup();

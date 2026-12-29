@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { describeMessageEdit, ReconnectingGateway } from "../src/main";
 
 /**
@@ -81,8 +81,14 @@ test("native image edits are rejected when an image is present before or after t
 	}
 });
 
+const adapters: ReconnectingGateway[] = [];
+
+afterEach(() => {
+	for (const adapter of adapters.splice(0)) adapter.dispose();
+});
+
 function gateway(client: { request: (verb: string, params?: unknown) => Promise<unknown> }) {
-	return new ReconnectingGateway(
+	const adapter = new ReconnectingGateway(
 		"socket",
 		{ channels: { fetch: async () => undefined } },
 		{ tokenFile: "token", token: "redacted", configPath: "config", channels: {} } as never,
@@ -93,6 +99,8 @@ function gateway(client: { request: (verb: string, params?: unknown) => Promise<
 		{ ...client, onChatMessage: () => () => {} } as never,
 		async () => {},
 	);
+	adapters.push(adapter);
+	return adapter;
 }
 
 test("sendEdit sends chat.edit, not chat.send, and is not swallowed by the message-id dedupe of the original", async () => {

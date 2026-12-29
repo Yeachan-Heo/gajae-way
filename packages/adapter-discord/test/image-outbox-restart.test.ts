@@ -1,4 +1,4 @@
-import { expect, spyOn, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -22,13 +22,19 @@ const message = {
 	],
 } as DiscordInboundMessage;
 
+const adapters: ReconnectingGateway[] = [];
+
+afterEach(() => {
+	for (const adapter of adapters.splice(0)) adapter.dispose();
+});
+
 function gateway(
 	cursorPath: string,
 	fetchChannel: (id: string) => Promise<unknown>,
 	request: (verb: string, params: unknown) => Promise<unknown>,
 	prepare: typeof prepareDiscordImages,
 ) {
-	return new ReconnectingGateway(
+	const adapter = new ReconnectingGateway(
 		"unused-socket",
 		{ channels: { fetch: fetchChannel } } as never,
 		{ tokenFile: "unused", token: "unused", configPath: "unused", channels: {} } as never,
@@ -42,6 +48,8 @@ function gateway(
 		undefined,
 		prepare,
 	);
+	adapters.push(adapter);
+	return adapter;
 }
 
 async function outbox(home: string): Promise<unknown> {

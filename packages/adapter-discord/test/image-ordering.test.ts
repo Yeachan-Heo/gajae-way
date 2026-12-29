@@ -1,4 +1,4 @@
-import { expect, spyOn, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { Buffer } from "node:buffer";
 import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -119,6 +119,12 @@ function trackTimers() {
 	};
 }
 
+const adapters: ReconnectingGateway[] = [];
+
+afterEach(() => {
+	for (const adapter of adapters.splice(0)) adapter.dispose();
+});
+
 function gateway(
 	cursorPath: string,
 	fetchChannel: (id: string) => Promise<unknown>,
@@ -131,7 +137,7 @@ function gateway(
 	sleepImpl: (ms: number) => Promise<void> = async () => {},
 	preflightImpl?: (params: unknown) => Promise<unknown> | unknown,
 ) {
-	return new ReconnectingGateway(
+	const adapter = new ReconnectingGateway(
 		socketPath,
 		{ channels: { fetch: fetchChannel } } as never,
 		{ token: "unused", tokenFile: "unused", configPath: "unused", channels } as never,
@@ -155,6 +161,8 @@ function gateway(
 		undefined,
 		prepareImpl ?? (async () => ({ images: [image], notice: "" })),
 	);
+	adapters.push(adapter);
+	return adapter;
 }
 
 /** Every delay `scheduleImageRetry`/`scheduleRecoveryRetry` can arm. */
@@ -331,8 +339,14 @@ async function startRestartedAdapter(options: {
 			return result;
 		},
 	};
-	const connect = spyOn(GajaewayClient, "connectSocketWithBackoff").mockResolvedValue(transport as never);
-	const reconnect = spyOn(GajaewayClient, "connectSocket").mockResolvedValue(transport as never);
+	const connect = spyOn(GajaewayClient, "connectSocketWithBackoff").mockImplementation((async (path: string) => {
+		if (path !== join(home, "unused.sock")) throw new Error(`unexpected gateway socket ${path}`);
+		return transport as never;
+	}) as never);
+	const reconnect = spyOn(GajaewayClient, "connectSocket").mockImplementation((async (path: string) => {
+		if (path !== join(home, "unused.sock")) throw new Error(`unexpected gateway socket ${path}`);
+		return transport as never;
+	}) as never);
 	const login = spyOn(Client.prototype, "login").mockImplementation(async function (this: Client) {
 		discord = this;
 		Object.defineProperty(this, "user", { value: { id: "bot" }, configurable: true });
@@ -350,9 +364,11 @@ async function startRestartedAdapter(options: {
 		return "offline-test-token";
 	});
 	let restored = false;
+	let adapter: ReconnectingGateway | undefined;
 	const restore = async () => {
 		if (restored) return;
 		restored = true;
+		adapter?.dispose();
 		cleanupTimers();
 		login.mockRestore();
 		reconnect.mockRestore();
@@ -362,7 +378,7 @@ async function startRestartedAdapter(options: {
 		await rm(home, { recursive: true, force: true });
 	};
 	try {
-		await startDiscordAdapter({
+		adapter = await startDiscordAdapter({
 			tokenFile: join(home, "unused-token"),
 			token: "offline-test-token",
 			configPath: join(home, "adapter-discord.json"),

@@ -1814,7 +1814,7 @@ export function createDiscordMessageCreateHandler(
 	};
 }
 
-export async function startDiscordAdapter(config: LoadedDiscordAdapterConfig): Promise<void> {
+export async function startDiscordAdapter(config: LoadedDiscordAdapterConfig): Promise<ReconnectingGateway> {
 	const prepareImages = createDiscordImagePreparer(new ImagePreparationBudget());
 	const discord = new Client({
 		intents: [...new Set([...REQUIRED_INTENTS, ...(config.intents ?? [])])],
@@ -1950,6 +1950,7 @@ export async function startDiscordAdapter(config: LoadedDiscordAdapterConfig): P
 		void gateway.refreshAppOwnerIds();
 	}, refreshInterval);
 	refreshTimer.unref?.();
+	return gateway;
 }
 
 /** Discord application-command option types used by the registration below. */
@@ -2411,6 +2412,9 @@ export class ReconnectingGateway {
 	#recoveryDoneRelease: (() => void) | undefined;
 	readonly #recoveryContext = new AsyncLocalStorage<object>();
 	#retryTimer: ReturnType<typeof setTimeout> | undefined;
+	#reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+	#monitorTimer: ReturnType<typeof setTimeout> | undefined;
+	#disposed = false;
 	#retryDelayMs: number | undefined;
 	#retryAttempt = 0;
 	#retryRequestedDuringPass = false;
@@ -3951,14 +3955,16 @@ export class ReconnectingGateway {
 	}
 
 	private scheduleImageRetry(id: string, channelId: string, retry: () => Promise<ImageOutcome>): void {
-		if (this.#imageRetries.has(id)) return;
+		if (this.#disposed || this.#imageRetries.has(id)) return;
 		const attempt = this.#imageRetryAttempts.get(id) ?? 0;
 		this.#imageRetryAttempts.set(id, attempt + 1);
 		const delay = Math.min(RECOVERY_RETRY_MAX_MS, RECOVERY_RETRY_BASE_MS * 2 ** Math.min(attempt, 6));
 		const timer = setTimeout(() => {
 			this.#imageRetries.delete(id);
+			if (this.#disposed) return;
 			void (async () => {
 				await this.recoverMissedMessages();
+				if (this.#disposed) return;
 				// Defer only while another recovery pass owns the adapter. A blocked
 				// channel is not a reason to skip the direct message fetch: that fetch is
 				// what reaches a permanent diagnosis and releases the waiter.
@@ -4422,6 +4428,7 @@ export class ReconnectingGateway {
 	}
 
 	async #connect(initial: boolean): Promise<void> {
+		if (this.#disposed) return;
 		try {
 			// Refresh app-owner membership on every RE-connect (#862, finding 3):
 			// the first connection reports the set resolved at login; later
@@ -4458,6 +4465,7 @@ export class ReconnectingGateway {
 			const client = initial
 				? await GajaewayClient.connectSocketWithBackoff(this.socketPath, options)
 				: await GajaewayClient.connectSocket(this.socketPath, options);
+			if (this.#disposed) return;
 			if (this.#client !== client) this.#resetGatewayPendingLegacyRoots();
 			this.#client = client;
 			this.#clientEpoch++;
@@ -4999,6 +5007,28 @@ export class ReconnectingGateway {
 		this.#retryDelayMs = undefined;
 	}
 
+	/**
+	 * Test seam: stop every timer this adapter armed so teardown cannot leak a
+	 * reconnect or retry into a later test's mocked transport.
+	 */
+	dispose(): void {
+		if (this.#disposed) return;
+		this.#disposed = true;
+		if (this.#reconnectTimer) clearTimeout(this.#reconnectTimer);
+		this.#reconnectTimer = undefined;
+		this.#reconnecting = false;
+		if (this.#monitorTimer) clearTimeout(this.#monitorTimer);
+		this.#monitorTimer = undefined;
+		this.cancelRecoveryRetry();
+		for (const timer of this.#imageRetries.values()) clearTimeout(timer);
+		this.#imageRetries.clear();
+		this.#imageRetryAttempts.clear();
+		this.#deliveryOff?.();
+		this.#deliveryOff = undefined;
+		this.#progressOff?.();
+		this.#progressOff = undefined;
+	}
+
 	/** One recovery delivery shared by the watermark scan and skipped legacy roots. */
 	async #deliverRecoveryMessage(
 		message: DiscordInboundMessage,
@@ -5491,6 +5521,7 @@ export class ReconnectingGateway {
 
 	/** Re-runs recovery after a backoff so a paused or truncated gap keeps draining. */
 	private scheduleRecoveryRetry(): void {
+		if (this.#disposed) return;
 		if (this.#recovering) this.#retryRequestedDuringPass = true;
 		if (this.#retryTimer) return;
 		const delay = Math.min(RECOVERY_RETRY_MAX_MS, RECOVERY_RETRY_BASE_MS * 2 ** Math.min(this.#retryAttempt++, 6));
@@ -6728,9 +6759,11 @@ export class ReconnectingGateway {
 	}
 
 	private monitor(client: GajaewayClient, strikes = 0): void {
-		setTimeout(
+		if (this.#disposed) return;
+		this.#monitorTimer = setTimeout(
 			() => {
-				if (this.#client !== client) return;
+				this.#monitorTimer = undefined;
+				if (this.#disposed || this.#client !== client) return;
 				void client.request<GatewayStatusResult>("gateway.status").then(
 					(result) => {
 						const identity = result?.database?.identity;
@@ -6757,7 +6790,7 @@ export class ReconnectingGateway {
 	}
 
 	private scheduleReconnect(): void {
-		if (this.#reconnecting) return;
+		if (this.#disposed || this.#reconnecting) return;
 		this.#reconnecting = true;
 		this.#reconnectCount++;
 		this.#client = undefined;
@@ -6768,8 +6801,10 @@ export class ReconnectingGateway {
 		const delay = Math.min(30_000, 500 * 2 ** Math.min(this.#attempt++, 6));
 		const jitter = Math.floor(Math.random() * Math.max(1, delay / 4));
 		console.log(`Discord adapter gateway reconnecting in ${delay + jitter}ms.`);
-		setTimeout(() => {
+		this.#reconnectTimer = setTimeout(() => {
+			this.#reconnectTimer = undefined;
 			this.#reconnecting = false;
+			if (this.#disposed) return;
 			void this.connect();
 		}, delay + jitter);
 	}
