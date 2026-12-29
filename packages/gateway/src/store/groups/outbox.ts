@@ -94,6 +94,8 @@ export interface ExpiredDeliveryRow {
 	readonly originKey: string;
 	readonly attempts: number;
 	readonly expiredAt: string;
+	/** Last state change before this expiry; an operator requeue counts as activity. */
+	readonly lastActivityAt?: string;
 	readonly lastError: DeliveryErrorCode | null;
 	readonly ackTimeout?: boolean;
 }
@@ -372,7 +374,7 @@ export class OutboxGroup {
 		const stale = `state IN ('pending', 'inflight', 'failed_ambiguous') AND ((created_at < ? AND (state = 'pending' OR ${UNLINKED_REQUESTER_ANSWER})) OR (${UNATTEMPTED_LINKED_REQUESTER_ANSWER_INFLIGHT} AND updated_at < ?))`;
 		const rows = this.#db
 			.prepare(
-				`SELECT delivery_id, origin_key, attempts, last_error,
+				`SELECT delivery_id, origin_key, attempts, last_error, updated_at,
 					(${UNATTEMPTED_LINKED_REQUESTER_ANSWER_INFLIGHT}) AS ack_timeout
 				 FROM deliveries WHERE ${stale}`,
 			)
@@ -381,6 +383,7 @@ export class OutboxGroup {
 			origin_key: string;
 			attempts: number;
 			last_error: string | null;
+			updated_at: string;
 			ack_timeout: number;
 		}>;
 		if (rows.length === 0) return [];
@@ -398,6 +401,7 @@ export class OutboxGroup {
 			originKey: row.origin_key,
 			attempts: row.attempts,
 			expiredAt,
+			lastActivityAt: row.updated_at,
 			lastError: row.last_error as DeliveryErrorCode | null,
 			ackTimeout: row.ack_timeout === 1,
 		}));
