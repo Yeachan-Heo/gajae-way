@@ -58,8 +58,12 @@ else
 fi
 
 TMP_DIR="$(mktemp -d)"
+STAGE_DIR=""
 cleanup() {
 	rm -rf "$TMP_DIR"
+	if [ -n "$STAGE_DIR" ]; then
+		rm -rf "$STAGE_DIR"
+	fi
 }
 trap cleanup EXIT INT TERM
 
@@ -69,16 +73,24 @@ curl -fsSL "$URL" -o "$TMP_DIR/$ARCHIVE"
 mkdir -p "$TMP_DIR/extract" "$BIN_DIR"
 tar -xzf "$TMP_DIR/$ARCHIVE" -C "$TMP_DIR/extract"
 
+# Stage beside the destination so the final move is an atomic rename on the
+# same filesystem. Overwriting an executing binary in place fails with ETXTBSY
+# on Linux. A fresh inode is staged, marked executable, then renamed over the
+# destination.
+STAGE_DIR="$(mktemp -d "$BIN_DIR/.gajaeway-install-XXXXXX")"
+
 INSTALLED=0
 for bin in gajaeway gajaeway-gateway gajaeway-slack gajaeway-discord gajaeway-telegram gajaeway-admin; do
 	if [ -f "$TMP_DIR/extract/$bin" ]; then
-		cp "$TMP_DIR/extract/$bin" "$BIN_DIR/$bin"
-		chmod 0755 "$BIN_DIR/$bin"
+		cp "$TMP_DIR/extract/$bin" "$STAGE_DIR/$bin"
+		chmod 0755 "$STAGE_DIR/$bin"
+		mv -f "$STAGE_DIR/$bin" "$BIN_DIR/$bin"
 		INSTALLED=$((INSTALLED + 1))
 	fi
 done
 if [ -f "$TMP_DIR/extract/package.json" ]; then
-	cp "$TMP_DIR/extract/package.json" "$BIN_DIR/package.json"
+	cp "$TMP_DIR/extract/package.json" "$STAGE_DIR/package.json"
+	mv -f "$STAGE_DIR/package.json" "$BIN_DIR/package.json"
 fi
 
 if [ "$INSTALLED" -eq 0 ] || [ ! -x "$BIN_DIR/gajaeway" ]; then
