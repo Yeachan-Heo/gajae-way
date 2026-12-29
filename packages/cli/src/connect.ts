@@ -34,6 +34,7 @@ export interface ParsedConnectArgs {
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 5 * 60_000;
 const DEFAULT_POLL_INTERVAL_MS = 1_500;
+const ACK_TIMEOUT_MS = 5_000;
 
 export function parseConnectArgs(args: readonly string[]): ParsedConnectArgs {
 	const [platformRaw, ...rest] = args;
@@ -233,7 +234,9 @@ export async function runConnect(args: readonly string[], options: RunConnectOpt
 			if (opened) log("Opened in your browser. Waiting for authorization...");
 		}
 
+		const sessionUrl = `${relayUrl}/v1/connect/sessions/${encodeURIComponent(created.sessionId)}`;
 		let credentials: Record<string, unknown> | undefined;
+		let lastPollError: string | undefined;
 		while (Date.now() < deadline) {
 			const remainingMs = deadline - Date.now();
 			if (remainingMs <= 0) break;
@@ -242,14 +245,17 @@ export async function runConnect(args: readonly string[], options: RunConnectOpt
 			let pollRes: Response;
 			let polled: Record<string, unknown>;
 			try {
-				pollRes = await fetcher(`${relayUrl}/v1/connect/sessions/${encodeURIComponent(created.sessionId)}`, {
+				pollRes = await fetcher(sessionUrl, {
 					headers: { authorization: `Bearer ${created.pollSecret}` },
 					signal: controller.signal,
 				});
 				polled = (await pollRes.json().catch(() => ({}))) as Record<string, unknown>;
 			} catch (err) {
 				if (controller.signal.aborted) break;
-				throw err;
+				// The relay keeps the result until it is acknowledged, so a dropped poll is retryable.
+				lastPollError = err instanceof Error ? err.message : String(err);
+				await sleep(Math.min(pollIntervalMs, Math.max(0, deadline - Date.now())));
+				continue;
 			} finally {
 				clearTimeout(abortTimer);
 			}
@@ -270,7 +276,9 @@ export async function runConnect(args: readonly string[], options: RunConnectOpt
 			await sleep(waitMs);
 		}
 		if (!credentials) {
-			throw new SetupError(`timed out waiting for ${parsed.platform} OAuth authorization`);
+			throw new SetupError(
+				`timed out waiting for ${parsed.platform} OAuth authorization${lastPollError ? ` (last connection error: ${lastPollError})` : ""}`,
+			);
 		}
 
 		const relayToken = typeof credentials.relayToken === "string" ? credentials.relayToken : undefined;
@@ -347,6 +355,14 @@ export async function runConnect(args: readonly string[], options: RunConnectOpt
 
 		await writePrivateFile(configPath, `${JSON.stringify(nextConfig, null, "\t")}\n`);
 		written.push(configPath);
+
+		// Everything is on disk: tell the relay to erase its copy. If this fails, the
+		// relay erases it when the pairing session expires.
+		await fetcher(sessionUrl, {
+			method: "DELETE",
+			headers: { authorization: `Bearer ${created.pollSecret}` },
+			signal: AbortSignal.timeout(ACK_TIMEOUT_MS),
+		}).catch(() => undefined);
 
 		log(`✓ Connected ${parsed.platform} (${workspaceId})`);
 		if (ownerUserId) log(`  Allowlisted owner user: ${ownerUserId}`);

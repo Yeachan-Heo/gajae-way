@@ -81,7 +81,7 @@ interface PairingSession {
 	/** SHA-256 hash of the HttpOnly browser cookie set by the verification POST. */
 	browserSecretHash?: string;
 	readonly expiresAt: number;
-	status: "pending" | "exchanging" | "completed" | "failed" | "claimed";
+	status: "pending" | "exchanging" | "completed" | "failed";
 	credentials?: ClaimedSlackCredentials;
 	error?: string;
 }
@@ -456,15 +456,20 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 				});
 			}
 
-			// 2. Poll and one-time claim a pairing session
+			// 2. Poll a pairing session, then delete it once the CLI has saved the credentials
 			const pollMatch = /^\/v1\/connect\/sessions\/([^/]+)$/.exec(path);
-			if (request.method === "GET" && pollMatch) {
+			if ((request.method === "GET" || request.method === "DELETE") && pollMatch) {
 				const sessionId = decodeURIComponent(pollMatch[1] as string);
 				const session = sessions.get(sessionId);
 				if (!session) return jsonResponse(404, { error: "session_not_found" });
 				const bearer = extractBearerToken(request.headers.get("authorization"));
 				if (!bearer || !constantTimeEqual(bearer, session.pollSecret)) {
 					return jsonResponse(401, { error: "unauthorized" });
+				}
+				if (request.method === "DELETE") {
+					if (session.oauthState) sessionsByOAuthState.delete(session.oauthState);
+					sessions.delete(sessionId);
+					return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
 				}
 				if (session.status === "pending" || session.status === "exchanging") {
 					return jsonResponse(200, { status: "pending" });
@@ -474,15 +479,9 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 					sessions.delete(sessionId);
 					return jsonResponse(200, { status: "failed", error: session.error ?? "oauth_failed" });
 				}
-				if (session.status === "completed" && session.credentials) {
-					const credentials = session.credentials;
-					session.status = "claimed";
-					session.credentials = undefined;
-					if (session.oauthState) sessionsByOAuthState.delete(session.oauthState);
-					sessions.delete(sessionId);
-					return jsonResponse(200, { status: "completed", credentials });
-				}
-				return jsonResponse(410, { error: "session_already_claimed" });
+				// Stays readable with the poll secret until the CLI deletes the session or it
+				// expires, so a lost response or a failed write can be retried.
+				return jsonResponse(200, { status: "completed", credentials: session.credentials });
 			}
 
 			// 3. Device-code verification page: operator manually enters the code shown in their own terminal
