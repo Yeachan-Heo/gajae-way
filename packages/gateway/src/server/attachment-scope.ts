@@ -101,12 +101,6 @@ function hasCompletedMetadataTail(details: string): boolean {
 	return /^https?:\/\//i.test(tail) || isAttachmentMetadataField(tail);
 }
 
-/** A URL tail or already-redacted marker definitively ends the description. */
-function hasDefinitiveMetadataEnd(details: string): boolean {
-	const tail = metadataTailField(details);
-	return tail !== undefined && (/^https?:\/\//i.test(tail) || tail.startsWith("past attachment;"));
-}
-
 function looksLikeLegacyMetadataContinuation(between: string, completed: boolean): boolean {
 	if (ATTACHMENT_START.test(between)) return false;
 	if (between.includes(ATTACHMENT_FIELD_SEPARATOR)) return true;
@@ -117,9 +111,7 @@ function looksLikeLegacyMetadataContinuation(between: string, completed: boolean
 	// [required]`) must not reopen the attachment. A continuation that starts with
 	// a metadata field or ends at a URL is still ambiguous with an unescaped legacy
 	// filename, so it fails closed and hides the URL.
-	if (/^\s*(?:https?:\/\/|\/|id F[A-Z0-9]{6,}\b|not downloaded:|past attachment;)/i.test(between)) return true;
-	const lastUrl = urls[urls.length - 1];
-	return lastUrl !== undefined && between.trimEnd().endsWith(lastUrl);
+	return /^\s*(?:https?:\/\/|\/|id F[A-Z0-9]{6,}\b|not downloaded:|past attachment;)/i.test(between);
 }
 
 /**
@@ -230,11 +222,11 @@ export function redactHistoricalAttachments(body: string): string {
 		}
 		output.push(body.slice(cursor, markerStart));
 		const sameLine = resolveClosingBracketOnLine(body, lineEnd, kindEnd);
-		const sameLineDefinitive =
-			sameLine >= 0 && sameLine < lineEnd && hasDefinitiveMetadataEnd(body.slice(kindEnd, sameLine));
+		const sameLineComplete =
+			sameLine >= 0 && sameLine < lineEnd && hasCompletedMetadataTail(body.slice(kindEnd, sameLine));
 		let closingOffset = sameLine >= 0 && sameLine < lineEnd ? sameLine : -1;
 		let spanLineEnd = lineEnd;
-		if (!sameLineDefinitive) {
+		if (!sameLineComplete) {
 			const continuation = findContinuationClosing(body, lineEnd);
 			if (continuation) {
 				closingOffset = continuation.closing;

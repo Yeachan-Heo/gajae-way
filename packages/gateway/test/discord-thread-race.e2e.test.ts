@@ -1576,6 +1576,592 @@ test("gateway startup holds a legacy parent-origin root until Discord recovery r
 	expect(database.inbox.messageRow(triggerId, "discord/channel/channel-1")).toBeUndefined();
 });
 
+test("a live thread child waits for pending-root discovery before the legacy root", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-discord-query-window-child-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		channels: { "channel-1": { engagement: "open" } },
+		dmPolicy: "open",
+	};
+	const bot = { id: "bot-9" };
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 120_000);
+	const childId = snowflakeFromTimestamp(now - 15_000);
+	const triggerContent = `<@${bot.id}> what is the build status?`;
+	const childContent = `<@${bot.id}> and one more detail`;
+
+	const seeded = await Store.open(config.dbPath);
+	attachTestBrokerOwnership(
+		seeded,
+		sessionPortFromResponder({
+			bind: async (key, epoch) => `session-${key}-${epoch}`,
+			respond: async () => "acknowledged",
+		}),
+		join(directory, "agent"),
+	);
+	seedParentChannelRoot(seeded, triggerId, triggerContent, now - 120_000);
+	seeded.close();
+	await writeFile(
+		join(directory, "recovery-cursor.json"),
+		JSON.stringify({
+			recoveredThrough: { "channel-1": triggerId },
+			quarantined: {},
+			knownDms: {},
+			attempts: {},
+			acknowledged: { [triggerId]: 1 },
+			deadLetters: [],
+			deadLetterDigest: {},
+			sequence: 1,
+		}),
+	);
+
+	const database = await Store.open(config.dbPath);
+	const turns: string[] = [];
+	const steers: string[] = [];
+	const sessionPort = sessionPortFromScript({
+		bind: async (key, epoch) => `session-${key}-${epoch}`,
+		respond: async (_sessionId, text) => {
+			turns.push(text);
+			return "acknowledged";
+		},
+		onSteer: (input) => {
+			steers.push(input.text);
+		},
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	client = await GajaewayClient.connectSocket(config.socketPath, {
+		adapterPlatform: "discord",
+		adapterThreadRootReconciliation: true,
+	});
+
+	let queryStarted!: () => void;
+	const queryStartedPromise = new Promise<void>((resolve) => {
+		queryStarted = resolve;
+	});
+	let releaseQuery!: () => void;
+	const queryGate = new Promise<void>((resolve) => {
+		releaseQuery = resolve;
+	});
+	const originalRequest = client.request.bind(client);
+	let gatedQuery = true;
+	client.request = (async (verb: string, params: unknown) => {
+		if (
+			verb === "gateway.adapterRecovery" &&
+			(params as { readonly complete?: unknown }).complete === false &&
+			gatedQuery
+		) {
+			gatedQuery = false;
+			queryStarted();
+			await queryGate;
+		}
+		return await originalRequest(verb as never, params as never);
+	}) as typeof client.request;
+
+	const fixture = makeDiscordRecoveryFixture({
+		directory,
+		client,
+		bot,
+		now,
+		triggerId,
+		triggerContent,
+		replies: [],
+	});
+	adapter = fixture.adapter;
+	const recovery = adapter.recoverMissedMessages();
+	await queryStartedPromise;
+
+	const child = childThreadMessage(bot, now, triggerId, childId, childContent);
+	const handler = createDiscordMessageCreateHandler(adapter, {
+		getBotUser: () => bot,
+		channels: { "channel-1": { engagement: "open" } },
+		voice: undefined,
+		prepareImages: async () => ({ images: [] }),
+	});
+	handler(child.message);
+	await Bun.sleep(150);
+	expect(turns).toEqual([]);
+	expect(steers).toEqual([]);
+	expect(database.inbox.messageRow(triggerId, "discord/channel/channel-1")?.state).toBe("pending");
+
+	releaseQuery();
+	await recovery;
+	for (
+		let attempt = 0;
+		attempt < 400 &&
+		!(turns.some((text) => text.includes(childContent)) || steers.some((text) => text.includes(childContent)));
+		attempt++
+	)
+		await Bun.sleep(10);
+	expect(turns[0]).toContain(triggerContent);
+	expect(turns.some((text) => text.includes(childContent)) || steers.some((text) => text.includes(childContent))).toBe(
+		true,
+	);
+});
+
+test("a live thread child waits during legacy root fetch until the root is reconciled", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-discord-root-fetch-window-child-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		channels: { "channel-1": { engagement: "open" } },
+		dmPolicy: "open",
+	};
+	const bot = { id: "bot-9" };
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 120_000);
+	const childId = snowflakeFromTimestamp(now - 15_000);
+	const triggerContent = `<@${bot.id}> what is the build status?`;
+	const childContent = `<@${bot.id}> and one more detail`;
+
+	const seeded = await Store.open(config.dbPath);
+	attachTestBrokerOwnership(
+		seeded,
+		sessionPortFromResponder({
+			bind: async (key, epoch) => `session-${key}-${epoch}`,
+			respond: async () => "acknowledged",
+		}),
+		join(directory, "agent"),
+	);
+	seedParentChannelRoot(seeded, triggerId, triggerContent, now - 120_000);
+	seeded.close();
+	await writeFile(
+		join(directory, "recovery-cursor.json"),
+		JSON.stringify({
+			recoveredThrough: { "channel-1": triggerId },
+			quarantined: {},
+			knownDms: {},
+			attempts: {},
+			acknowledged: { [triggerId]: 1 },
+			deadLetters: [],
+			deadLetterDigest: {},
+			sequence: 1,
+		}),
+	);
+
+	const database = await Store.open(config.dbPath);
+	const turns: string[] = [];
+	const steers: string[] = [];
+	const sessionPort = sessionPortFromScript({
+		bind: async (key, epoch) => `session-${key}-${epoch}`,
+		respond: async (_sessionId, text) => {
+			turns.push(text);
+			return "acknowledged";
+		},
+		onSteer: (input) => {
+			steers.push(input.text);
+		},
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	client = await GajaewayClient.connectSocket(config.socketPath, {
+		adapterPlatform: "discord",
+		adapterThreadRootReconciliation: true,
+	});
+
+	let fetchStarted!: () => void;
+	const fetchStartedPromise = new Promise<void>((resolve) => {
+		fetchStarted = resolve;
+	});
+	let releaseFetch!: () => void;
+	const fetchGate = new Promise<void>((resolve) => {
+		releaseFetch = resolve;
+	});
+	const fixture = makeDiscordRecoveryFixture({
+		directory,
+		client,
+		bot,
+		now,
+		triggerId,
+		triggerContent,
+		replies: [],
+		beforeParentFetch: async (fetchOptions) => {
+			if (fetchOptions === triggerId) {
+				fetchStarted();
+				await fetchGate;
+			}
+		},
+	});
+	adapter = fixture.adapter;
+	const recovery = adapter.recoverMissedMessages();
+	await fetchStartedPromise;
+
+	const child = childThreadMessage(bot, now, triggerId, childId, childContent);
+	const handler = createDiscordMessageCreateHandler(adapter, {
+		getBotUser: () => bot,
+		channels: { "channel-1": { engagement: "open" } },
+		voice: undefined,
+		prepareImages: async () => ({ images: [] }),
+	});
+	handler(child.message);
+	await Bun.sleep(150);
+	expect(turns).toEqual([]);
+	expect(steers).toEqual([]);
+
+	releaseFetch();
+	await recovery;
+	for (
+		let attempt = 0;
+		attempt < 400 &&
+		!(turns.some((text) => text.includes(childContent)) || steers.some((text) => text.includes(childContent)));
+		attempt++
+	)
+		await Bun.sleep(10);
+	expect(turns[0]).toContain(triggerContent);
+	expect(turns.some((text) => text.includes(childContent)) || steers.some((text) => text.includes(childContent))).toBe(
+		true,
+	);
+});
+
+test("a new parent-channel mention dispatches immediately while pending-root discovery is blocked", async () => {
+	const f = await openPendingLegacyRootChildScenario("gajaeway-discord-new-mention-during-discovery-");
+	let queryStarted!: () => void;
+	const queryStartedPromise = new Promise<void>((resolve) => {
+		queryStarted = resolve;
+	});
+	let releaseQuery!: () => void;
+	const queryGate = new Promise<void>((resolve) => {
+		releaseQuery = resolve;
+	});
+	const originalRequest = f.client.request.bind(f.client);
+	let gatedQuery = true;
+	f.client.request = (async (verb: string, params: unknown) => {
+		if (
+			verb === "gateway.adapterRecovery" &&
+			(params as { readonly complete?: unknown }).complete === false &&
+			gatedQuery
+		) {
+			gatedQuery = false;
+			queryStarted();
+			await queryGate;
+		}
+		return await originalRequest(verb as never, params as never);
+	}) as typeof f.client.request;
+	const fixture = f.makeFixture();
+	adapter = fixture.adapter;
+	const recovery = adapter.recoverMissedMessages();
+	await queryStartedPromise;
+	const freshId = snowflakeFromTimestamp(f.now - 10_000);
+	const freshContent = `<@${f.bot.id}> fresh channel mention`;
+	const fresh = {
+		id: freshId,
+		content: freshContent,
+		author: { id: "human-1", username: "alice" },
+		channel: { id: "channel-1", type: 0, name: "general" },
+		guild: { name: "guild" },
+		mentions: { has: (user: unknown) => user === f.bot },
+		createdTimestamp: f.now - 10_000,
+		startThread: async () => ({ id: freshId }),
+	};
+	const handler = createDiscordMessageCreateHandler(adapter, {
+		getBotUser: () => f.bot,
+		channels: { "channel-1": { engagement: "open" } },
+		voice: undefined,
+		prepareImages: async () => ({ images: [] }),
+	});
+	handler(fresh as never);
+	for (let attempt = 0; attempt < 200 && !f.turns.some((text) => text.includes(freshContent)); attempt++)
+		await Bun.sleep(10);
+	expect(f.turns.some((text) => text.includes(freshContent))).toBe(true);
+	releaseQuery();
+	await recovery;
+});
+
+test("a pending-root query failure releases a waiting live thread child", async () => {
+	const f = await openPendingLegacyRootChildScenario("gajaeway-discord-query-failure-release-");
+	let queryStarted!: () => void;
+	const queryStartedPromise = new Promise<void>((resolve) => {
+		queryStarted = resolve;
+	});
+	let releaseQuery!: () => void;
+	const queryGate = new Promise<void>((resolve) => {
+		releaseQuery = resolve;
+	});
+	const originalRequest = f.client.request.bind(f.client);
+	let gatedQuery = true;
+	f.client.request = (async (verb: string, params: unknown) => {
+		if (
+			verb === "gateway.adapterRecovery" &&
+			(params as { readonly complete?: unknown }).complete === false &&
+			gatedQuery
+		) {
+			gatedQuery = false;
+			queryStarted();
+			await queryGate;
+			throw new Error("query unavailable");
+		}
+		return await originalRequest(verb as never, params as never);
+	}) as typeof f.client.request;
+	const fixture = f.makeFixture();
+	adapter = fixture.adapter;
+	const recovery = adapter.recoverMissedMessages();
+	await queryStartedPromise;
+	const child = childThreadMessage(f.bot, f.now, f.triggerId, f.childId, f.childContent);
+	const handler = createDiscordMessageCreateHandler(adapter, {
+		getBotUser: () => f.bot,
+		channels: { "channel-1": { engagement: "open" } },
+		voice: undefined,
+		prepareImages: async () => ({ images: [] }),
+	});
+	handler(child.message);
+	await Bun.sleep(100);
+	expect(f.turns).toEqual([]);
+	releaseQuery();
+	await recovery;
+	for (
+		let attempt = 0;
+		attempt < 400 &&
+		!(f.turns.some((text) => text.includes(f.childContent)) || f.steers.some((text) => text.includes(f.childContent)));
+		attempt++
+	)
+		await Bun.sleep(10);
+	expect(
+		f.turns.some((text) => text.includes(f.childContent)) || f.steers.some((text) => text.includes(f.childContent)),
+	).toBe(true);
+	expect(f.database.inbox.messageRow(f.triggerId, "discord/channel/channel-1")?.state).toBe("pending");
+});
+
+test("a gateway link loss releases a waiting live thread child", async () => {
+	const f = await openPendingLegacyRootChildScenario("gajaeway-discord-link-loss-release-");
+	let queryStarted!: () => void;
+	const queryStartedPromise = new Promise<void>((resolve) => {
+		queryStarted = resolve;
+	});
+	let releaseQuery!: () => void;
+	const queryGate = new Promise<void>((resolve) => {
+		releaseQuery = resolve;
+	});
+	const originalRequest = f.client.request.bind(f.client);
+	let gatedQuery = true;
+	f.client.request = (async (verb: string, params: unknown) => {
+		if (
+			verb === "gateway.adapterRecovery" &&
+			(params as { readonly complete?: unknown }).complete === false &&
+			gatedQuery
+		) {
+			gatedQuery = false;
+			queryStarted();
+			await queryGate;
+		}
+		return await originalRequest(verb as never, params as never);
+	}) as typeof f.client.request;
+	const fixture = f.makeFixture();
+	adapter = fixture.adapter;
+	const recovery = adapter.recoverMissedMessages();
+	await queryStartedPromise;
+	const child = childThreadMessage(f.bot, f.now, f.triggerId, f.childId, f.childContent);
+	let settled = false;
+	const childPromise = adapter
+		.requestInboundResult(
+			f.childId,
+			fixture.threadOrigin,
+			f.childContent,
+			child.engagement,
+			new Date(f.now - 15_000).toISOString(),
+		)
+		.then((result) => {
+			settled = true;
+			return result;
+		});
+	await Bun.sleep(100);
+	expect(settled).toBe(false);
+	await f.client.close();
+	const result = await childPromise;
+	expect(settled).toBe(true);
+	expect(result.verdict).toBe("unavailable");
+	releaseQuery();
+	await recovery;
+});
+
+test("an old gateway without thread-root reconciliation does not hold a live thread child", async () => {
+	const f = await openPendingLegacyRootChildScenario("gajaeway-discord-old-gateway-child-");
+	(f.client as { negotiatedCapabilities: readonly string[] }).negotiatedCapabilities = [];
+	const originalRequest = f.client.request.bind(f.client);
+	let recoveryQueries = 0;
+	f.client.request = (async (verb: string, params: unknown) => {
+		if (verb === "gateway.adapterRecovery" && (params as { readonly complete?: unknown }).complete === false) {
+			recoveryQueries++;
+		}
+		return await originalRequest(verb as never, params as never);
+	}) as typeof f.client.request;
+	const fixture = f.makeFixture();
+	adapter = fixture.adapter;
+	const recovery = adapter.recoverMissedMessages();
+	const child = childThreadMessage(f.bot, f.now, f.triggerId, f.childId, f.childContent);
+	const handler = createDiscordMessageCreateHandler(adapter, {
+		getBotUser: () => f.bot,
+		channels: { "channel-1": { engagement: "open" } },
+		voice: undefined,
+		prepareImages: async () => ({ images: [] }),
+	});
+	handler(child.message);
+	for (
+		let attempt = 0;
+		attempt < 400 &&
+		!(f.turns.some((text) => text.includes(f.childContent)) || f.steers.some((text) => text.includes(f.childContent)));
+		attempt++
+	)
+		await Bun.sleep(10);
+	expect(
+		f.turns.some((text) => text.includes(f.childContent)) || f.steers.some((text) => text.includes(f.childContent)),
+	).toBe(true);
+	expect(recoveryQueries).toBe(0);
+	await recovery;
+});
+
+test("a deleted legacy root releases its waiting live thread child after classification", async () => {
+	const f = await openPendingLegacyRootChildScenario("gajaeway-discord-deleted-root-child-");
+	let fetchStarted!: () => void;
+	const fetchStartedPromise = new Promise<void>((resolve) => {
+		fetchStarted = resolve;
+	});
+	let releaseFetch!: () => void;
+	const fetchGate = new Promise<void>((resolve) => {
+		releaseFetch = resolve;
+	});
+	const fixture = f.makeFixture({
+		triggerDeleted: true,
+		beforeParentFetch: async (fetchOptions) => {
+			if (fetchOptions === f.triggerId) {
+				fetchStarted();
+				await fetchGate;
+			}
+		},
+	});
+	adapter = fixture.adapter;
+	const recovery = adapter.recoverMissedMessages();
+	await fetchStartedPromise;
+	const child = childThreadMessage(f.bot, f.now, f.triggerId, f.childId, f.childContent);
+	const handler = createDiscordMessageCreateHandler(adapter, {
+		getBotUser: () => f.bot,
+		channels: { "channel-1": { engagement: "open" } },
+		voice: undefined,
+		prepareImages: async () => ({ images: [] }),
+	});
+	handler(child.message);
+	await Bun.sleep(100);
+	expect(f.turns).toEqual([]);
+	expect(f.steers).toEqual([]);
+	releaseFetch();
+	await recovery;
+	for (
+		let attempt = 0;
+		attempt < 400 &&
+		!(f.turns.some((text) => text.includes(f.childContent)) || f.steers.some((text) => text.includes(f.childContent)));
+		attempt++
+	)
+		await Bun.sleep(10);
+	expect(
+		f.turns.some((text) => text.includes(f.childContent)) || f.steers.some((text) => text.includes(f.childContent)),
+	).toBe(true);
+});
+
+test("a permanently rejected legacy root releases its waiting live thread child after classification", async () => {
+	const f = await openPendingLegacyRootChildScenario("gajaeway-discord-rejected-root-child-");
+	let queryStarted!: () => void;
+	const queryStartedPromise = new Promise<void>((resolve) => {
+		queryStarted = resolve;
+	});
+	let releaseQuery!: () => void;
+	const queryGate = new Promise<void>((resolve) => {
+		releaseQuery = resolve;
+	});
+	const originalRequest = f.client.request.bind(f.client);
+	let gatedQuery = true;
+	let rejections = 0;
+	f.client.request = (async (verb: string, params: unknown) => {
+		if (
+			verb === "gateway.adapterRecovery" &&
+			(params as { readonly complete?: unknown }).complete === false &&
+			gatedQuery
+		) {
+			gatedQuery = false;
+			queryStarted();
+			await queryGate;
+		}
+		if (verb === "chat.send" && (params as { readonly messageId?: unknown }).messageId === f.triggerId) {
+			rejections++;
+			throw new ProtocolError("verb_failed", "payload too large");
+		}
+		return await originalRequest(verb as never, params as never);
+	}) as typeof f.client.request;
+	const fixture = f.makeFixture();
+	adapter = fixture.adapter;
+	const recovery = adapter.recoverMissedMessages();
+	await queryStartedPromise;
+	const child = childThreadMessage(f.bot, f.now, f.triggerId, f.childId, f.childContent);
+	const handler = createDiscordMessageCreateHandler(adapter, {
+		getBotUser: () => f.bot,
+		channels: { "channel-1": { engagement: "open" } },
+		voice: undefined,
+		prepareImages: async () => ({ images: [] }),
+	});
+	handler(child.message);
+	await Bun.sleep(100);
+	expect(f.turns).toEqual([]);
+	releaseQuery();
+	for (
+		let attempt = 0;
+		attempt < 600 &&
+		!(f.turns.some((text) => text.includes(f.childContent)) || f.steers.some((text) => text.includes(f.childContent)));
+		attempt++
+	)
+		await Bun.sleep(10);
+	await recovery;
+	expect(rejections).toBeGreaterThan(0);
+	expect(
+		f.turns.some((text) => text.includes(f.childContent)) || f.steers.some((text) => text.includes(f.childContent)),
+	).toBe(true);
+});
+
+test("a retryable root fetch failure keeps the thread child held until a later pass reconciles it", async () => {
+	const f = await openPendingLegacyRootChildScenario("gajaeway-discord-root-retry-hold-");
+	let failFetch = true;
+	const fixture = f.makeFixture({
+		beforeParentFetch: async () => {
+			if (failFetch) throw new Error("service temporarily unavailable");
+		},
+	});
+	adapter = fixture.adapter;
+	await adapter.recoverMissedMessages();
+	const child = childThreadMessage(f.bot, f.now, f.triggerId, f.childId, f.childContent);
+	const handler = createDiscordMessageCreateHandler(adapter, {
+		getBotUser: () => f.bot,
+		channels: { "channel-1": { engagement: "open" } },
+		voice: undefined,
+		prepareImages: async () => ({ images: [] }),
+	});
+	handler(child.message);
+	await Bun.sleep(150);
+	expect(f.turns).toEqual([]);
+	expect(f.steers).toEqual([]);
+	expect(f.database.inbox.messageRow(f.triggerId, "discord/channel/channel-1")?.state).toBe("pending");
+	failFetch = false;
+	await adapter.recoverMissedMessages();
+	for (
+		let attempt = 0;
+		attempt < 400 &&
+		!(f.turns.some((text) => text.includes(f.childContent)) || f.steers.some((text) => text.includes(f.childContent)));
+		attempt++
+	)
+		await Bun.sleep(10);
+	expect(f.turns[0]).toContain(f.triggerContent);
+	expect(
+		f.turns.some((text) => text.includes(f.childContent)) || f.steers.some((text) => text.includes(f.childContent)),
+	).toBe(true);
+});
+
 test("a Discord recovery completion releases a legacy parent-origin root that stayed in the channel", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-discord-legacy-root-release-"));
 	const config: GatewayConfig = {
@@ -2116,6 +2702,7 @@ function makeDiscordRecoveryFixture(options: {
 	readonly triggerCreatedAtMs?: number;
 	readonly triggerDeleted?: boolean;
 	readonly failingChannelId?: string;
+	readonly beforeParentFetch?: (fetchOptions: unknown) => Promise<void> | void;
 	readonly replies: readonly {
 		readonly id: string;
 		readonly content: string;
@@ -2163,7 +2750,8 @@ function makeDiscordRecoveryFixture(options: {
 		name: "general",
 		messages: {
 			async fetch(fetchOptions: { after?: string; limit: number }) {
-				const after = fetchOptions.after ?? "0";
+				await options.beforeParentFetch?.(fetchOptions);
+				const after = (fetchOptions as { readonly after?: string }).after ?? "0";
 				return !options.triggerDeleted && BigInt(options.triggerId) > BigInt(after) ? [trigger] : [];
 			},
 		},
@@ -2210,6 +2798,123 @@ function makeDiscordRecoveryFixture(options: {
 			parentId: "channel-1",
 			threadVisibility: "public" as const,
 		},
+	};
+}
+
+async function openPendingLegacyRootChildScenario(label: string): Promise<{
+	readonly directory: string;
+	readonly config: GatewayConfig;
+	readonly database: Store;
+	readonly client: GajaewayClient;
+	readonly bot: { readonly id: string };
+	readonly now: number;
+	readonly triggerId: string;
+	readonly childId: string;
+	readonly triggerContent: string;
+	readonly childContent: string;
+	readonly turns: string[];
+	readonly steers: string[];
+	readonly makeFixture: (overrides?: {
+		readonly triggerDeleted?: boolean;
+		readonly beforeParentFetch?: (fetchOptions: unknown) => Promise<void> | void;
+	}) => {
+		readonly adapter: ReconnectingGateway;
+		readonly threadOrigin: {
+			readonly platform: "discord";
+			readonly kind: "thread";
+			readonly conversationId: string;
+			readonly parentId: string;
+			readonly threadVisibility: "public";
+		};
+	};
+}> {
+	directory = await mkdtemp(join(tmpdir(), label));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		channels: { "channel-1": { engagement: "open" } },
+		dmPolicy: "open",
+	};
+	const bot = { id: "bot-9" };
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 120_000);
+	const childId = snowflakeFromTimestamp(now - 15_000);
+	const triggerContent = `<@${bot.id}> what is the build status?`;
+	const childContent = `<@${bot.id}> and one more detail`;
+	const seeded = await Store.open(config.dbPath);
+	attachTestBrokerOwnership(
+		seeded,
+		sessionPortFromResponder({
+			bind: async (key, epoch) => `session-${key}-${epoch}`,
+			respond: async () => "acknowledged",
+		}),
+		join(directory, "agent"),
+	);
+	seedParentChannelRoot(seeded, triggerId, triggerContent, now - 120_000);
+	seeded.close();
+	await writeFile(
+		join(directory, "recovery-cursor.json"),
+		JSON.stringify({
+			recoveredThrough: { "channel-1": triggerId },
+			quarantined: {},
+			knownDms: {},
+			attempts: {},
+			acknowledged: { [triggerId]: 1 },
+			deadLetters: [],
+			deadLetterDigest: {},
+			sequence: 1,
+		}),
+	);
+	const database = await Store.open(config.dbPath);
+	const turns: string[] = [];
+	const steers: string[] = [];
+	const sessionPort = sessionPortFromScript({
+		bind: async (key, epoch) => `session-${key}-${epoch}`,
+		respond: async (_sessionId, text) => {
+			turns.push(text);
+			return "acknowledged";
+		},
+		onSteer: (input) => {
+			steers.push(input.text);
+		},
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	client = await GajaewayClient.connectSocket(config.socketPath, {
+		adapterPlatform: "discord",
+		adapterThreadRootReconciliation: true,
+	});
+	const connected = client;
+	return {
+		directory,
+		config,
+		database,
+		client: connected,
+		bot,
+		now,
+		triggerId,
+		childId,
+		triggerContent,
+		childContent,
+		turns,
+		steers,
+		makeFixture: (overrides) =>
+			makeDiscordRecoveryFixture({
+				directory,
+				client: connected,
+				bot,
+				now,
+				triggerId,
+				triggerContent,
+				replies: [],
+				...(overrides?.triggerDeleted ? { triggerDeleted: true } : {}),
+				...(overrides?.beforeParentFetch ? { beforeParentFetch: overrides.beforeParentFetch } : {}),
+			}),
 	};
 }
 

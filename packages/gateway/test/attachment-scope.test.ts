@@ -293,6 +293,37 @@ test("legacy unescaped attachment records still fail closed around bracketed pro
 	}
 });
 
+test("url-free complete attachment descriptions preserve following prose and later links", () => {
+	const cases = [
+		[
+			"[image · photo.png · 12 KB]\nSee docs [https://example.com/spec]",
+			`[image · photo.png · 12 KB · ${PAST_ATTACHMENT}]\nSee docs [https://example.com/spec]`,
+		],
+		[
+			"[image · photo.png · 12 KB] See docs [https://example.com/spec]",
+			`[image · photo.png · 12 KB · ${PAST_ATTACHMENT}] See docs [https://example.com/spec]`,
+		],
+		[
+			"[image · photo.png · id F01234567 · 12 KB]\ndocs: https://example.com/spec [required]",
+			`[image · photo.png · id F01234567 · 12 KB · ${PAST_ATTACHMENT}]\ndocs: https://example.com/spec [required]`,
+		],
+		[
+			"[file · report.pdf · 12 KB · /h/attachments/report.pdf]\n[guide](https://example.com/guide)",
+			`[file · report.pdf · 12 KB · ${PAST_ATTACHMENT}]\n[guide](https://example.com/guide)`,
+		],
+		[
+			"[image · 12 KB · included as a native image input]\nhello team\nsee https://example.com/spec [required] ok",
+			`[image · 12 KB · ${PAST_ATTACHMENT}]\nhello team\nsee https://example.com/spec [required] ok`,
+		],
+	];
+	for (const [body, expected] of cases) {
+		const redacted = redactHistoricalAttachments(body);
+		expect(redacted).toBe(expected);
+		expect(redacted).toContain("https://example.com/");
+		expect(redactHistoricalAttachments(redacted)).toBe(redacted);
+	}
+});
+
 test("text after a complete attachment marker stays byte-for-byte across following lines", () => {
 	const attachment = "[image · a.png · 12 KB · https://cdn.example/a.png]";
 	const expectedAttachment = `[image · a.png · 12 KB · ${PAST_ATTACHMENT}]`;
