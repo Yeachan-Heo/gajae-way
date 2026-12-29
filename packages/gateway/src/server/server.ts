@@ -6540,7 +6540,7 @@ async function createInboundTurnLifecycle(
 						if (deliveredParts.length === before && !isSilentOutput(localText)) interimSpeech.restoreAdmission();
 					}
 				} else {
-					console.error(`gateway mid-work speech suppressed (${turnId}, ${decision.reason}).`);
+					console.info(`gateway mid-work speech suppressed (${turnId}, ${decision.reason}).`);
 					const heldDisposition = await deliverAssistantText(frame.assistantText, "held");
 					if (heldDisposition === "held") disposition = heldDisposition;
 				}

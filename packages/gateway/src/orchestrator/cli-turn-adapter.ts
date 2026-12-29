@@ -31,6 +31,14 @@ export interface CliTurnAdapter {
 	isTurnCommand(command: string): boolean;
 	/** Arguments that compact a conversation; absent when the CLI only compacts on its own. */
 	compactArgs?(conversationId: string): string[];
+	/**
+	 * A successful compaction run cannot prove it reduced context (for example a
+	 * CLI exit 0 that may be a no-op): the port reports `effectUnverified` and
+	 * estimates the next turn's added tokens for the actor's post-turn check.
+	 */
+	readonly verifyCompactionEffect?: boolean;
+	/** Capture a bounded, sanitized diagnostic detail from a failed compaction command's output. */
+	readonly compactionFailureDetail?: boolean;
 	/** True when the CLI refused the turn because it no longer holds the conversation it was asked to resume. */
 	isMissingConversation?(error: string, conversationId: string): boolean;
 }

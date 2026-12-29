@@ -22,7 +22,7 @@ import type { CliClient, CliSpawnedProcess } from "./cli-client";
 import { validateCliModelSelection } from "./cli-profiles";
 import { type CliStreamEvent, type CliTurnDecoder, CliTurnFrameTranslator } from "./cli-stream";
 import type { CliTurnAdapter } from "./cli-turn-adapter";
-import { sanitizeDiagnostic } from "./rebind";
+import { sanitizeDiagnostic, sanitizeDiagnosticDetail } from "./rebind";
 import {
 	isSilentReply,
 	PromptSubmissionDeadlineExpiredError,
@@ -149,6 +149,8 @@ interface CliOperationRecord {
 	errorMessage?: string;
 	errorPhase?: string;
 	contextUsage?: SessionContextUsage;
+	/** Estimated content bytes for the first context sample after a compaction. */
+	turnAddedBytes?: TurnAddedBytes;
 	readonly completion: Promise<void>;
 	resolveCompletion: () => void;
 }
@@ -246,6 +248,48 @@ const BUSY_POLL_MS = 250;
 const PRODUCER_TERM_GRACE_MS = 2_000;
 const PRODUCER_KILL_GRACE_MS = 1_000;
 const PRODUCER_EXIT_POLL_MS = 25;
+
+/**
+ * Conservative bytes-per-token ratio for a turn's added content. AGY reports
+ * token usage only with a turn result, so the first context sample after a
+ * compaction also includes the following turn's prompt, tool activity, and
+ * reply. Counting 6 UTF-8 bytes per token deliberately undercounts the ~3-4
+ * bytes/token typical of English and code (and undercounts denser CJK text), so
+ * the discount cannot turn a genuinely non-reducing compaction into an apparent
+ * reduction while still crediting ordinary turn growth.
+ */
+const COMPACTION_TURN_TOKEN_ESTIMATE_BYTES = 6;
+
+function contentBytes(value: unknown): number {
+	if (value === undefined || value === null) return 0;
+	if (typeof value === "string") return Buffer.byteLength(value, "utf8");
+	try {
+		return Buffer.byteLength(JSON.stringify(value) ?? "", "utf8");
+	} catch {
+		return 0;
+	}
+}
+
+function estimateTurnTokensFromBytes(bytes: number): number {
+	if (bytes <= 0) return 0;
+	return Math.max(1, Math.floor(bytes / COMPACTION_TURN_TOKEN_ESTIMATE_BYTES));
+}
+
+interface TurnAddedBytes {
+	promptBytes: number;
+	assistantTextBytes: number;
+	readonly toolParameterBytes: Map<number, number>;
+	readonly toolOutputBytes: Map<number, number>;
+}
+
+function createTurnAddedBytes(promptText: string): TurnAddedBytes {
+	return {
+		promptBytes: Buffer.byteLength(promptText, "utf8"),
+		assistantTextBytes: 0,
+		toolParameterBytes: new Map(),
+		toolOutputBytes: new Map(),
+	};
+}
 
 function parsePersistedCliOperation(raw: string): PersistedCliOperation | undefined {
 	try {
@@ -656,6 +700,10 @@ export class CliSessionPort implements SessionPort {
 		return `${this.#engine}_op:${sessionId}:${opRef}`;
 	}
 
+	#compactionSamplePendingKey(sessionId: string): string {
+		return `${this.#engine}_compaction_sample:${sessionId}`;
+	}
+
 	#operationMetaKeys(): string[] {
 		return this.#database.core.metaKeysInRange(`${this.#engine}_op:`, `${this.#engine}_op;`);
 	}
@@ -986,6 +1034,11 @@ export class CliSessionPort implements SessionPort {
 				completion,
 				resolveCompletion,
 			};
+			if (
+				this.#adapter.verifyCompactionEffect === true &&
+				this.#database.core.metaGet(this.#compactionSamplePendingKey(input.sessionId)) !== undefined
+			)
+				record.turnAddedBytes = createTurnAddedBytes(promptText);
 			let intentPersisted = false;
 			try {
 				// Recheck after asynchronous staging, immediately before the acceptance/write fence.
@@ -1091,6 +1144,8 @@ export class CliSessionPort implements SessionPort {
 			this.#steerOutcomes.set(outcomeKey, "uncertain");
 			worker.child.stdin.write(frame);
 			await worker.child.stdin.flush();
+			if (worker.activeTurn?.op.turnAddedBytes)
+				worker.activeTurn.op.turnAddedBytes.promptBytes += Buffer.byteLength(input.text, "utf8");
 			this.#steerOutcomes.set(outcomeKey, "accepted");
 			return;
 		}
@@ -1343,7 +1398,17 @@ export class CliSessionPort implements SessionPort {
 				timeoutMs: 120_000,
 				priority: "background",
 			});
-			if (result.exitCode !== 0) return { status: "failed", code: `exit_${result.exitCode}`, answered: true };
+			const detail =
+				this.#adapter.compactionFailureDetail === true
+					? sanitizeDiagnosticDetail(result.stderr || result.stdout, 200)
+					: "";
+			if (result.exitCode !== 0)
+				return {
+					status: "failed",
+					code: `exit_${result.exitCode}`,
+					...(detail ? { detail } : {}),
+					answered: true,
+				};
 		} catch (error) {
 			return {
 				status: "failed",
@@ -1352,6 +1417,12 @@ export class CliSessionPort implements SessionPort {
 			};
 		}
 		this.#invalidateContextUsage(input.sessionId);
+		if (this.#adapter.verifyCompactionEffect === true) {
+			// The next context sample AGY reports will be taken after the following
+			// turn has run; mark it so that turn's estimated growth is attached.
+			this.#database.core.metaSet(this.#compactionSamplePendingKey(input.sessionId), "1");
+			return { status: "succeeded", answered: true, effectUnverified: true };
+		}
 		return { status: "succeeded", answered: true };
 	}
 
@@ -2983,6 +3054,7 @@ export class CliSessionPort implements SessionPort {
 			if (event.conversationId) this.#setCliConversationId(worker.sessionId, event.conversationId);
 			const turn = worker.activeTurn;
 			if (!turn) continue;
+			this.#trackTurnAddedBytes(turn.op, event);
 			const active = this.#activeTurns.get(worker.sessionId);
 			if (active) active.lastActivityAt = this.#now();
 			turn.lastActivityAt = this.#now();
@@ -3066,6 +3138,7 @@ export class CliSessionPort implements SessionPort {
 	): void {
 		for (const decoded of decoder.push(line)) {
 			let event = decoded;
+			this.#trackTurnAddedBytes(record, event);
 			active.lastActivityAt = this.#now();
 			record.lastActivityAt = active.lastActivityAt;
 			this.#touchActivity(record.sessionId, "running");
@@ -3111,6 +3184,28 @@ export class CliSessionPort implements SessionPort {
 		return this.#code("conversation_missing");
 	}
 
+	#trackTurnAddedBytes(record: CliOperationRecord, event: CliStreamEvent): void {
+		const tracker = record.turnAddedBytes;
+		if (!tracker || event.event !== "step_update") return;
+		if (event.stepType === "agent_response") {
+			if (event.textDelta !== undefined) tracker.assistantTextBytes += Buffer.byteLength(event.textDelta, "utf8");
+			return;
+		}
+		if (event.stepType !== "tool" || event.toolInfo === undefined) return;
+		const parametersBytes = contentBytes(event.toolInfo.parameters);
+		const outputBytes = contentBytes(event.toolInfo.output);
+		if (parametersBytes > 0)
+			tracker.toolParameterBytes.set(
+				event.stepIndex,
+				Math.max(tracker.toolParameterBytes.get(event.stepIndex) ?? 0, parametersBytes),
+			);
+		if (outputBytes > 0)
+			tracker.toolOutputBytes.set(
+				event.stepIndex,
+				Math.max(tracker.toolOutputBytes.get(event.stepIndex) ?? 0, outputBytes),
+			);
+	}
+
 	#finalizeFromResult(
 		record: CliOperationRecord,
 		event: Extract<CliStreamEvent, { readonly event: "result" }>,
@@ -3118,7 +3213,24 @@ export class CliSessionPort implements SessionPort {
 	): void {
 		record.terminalAt = this.#now();
 		if (event.usage?.totalTokens !== undefined) {
-			record.contextUsage = { percent: event.usage.contextPercent ?? 0, tokens: event.usage.totalTokens };
+			let turnTokensAdded: number | undefined;
+			if (this.#adapter.verifyCompactionEffect === true) {
+				const pendingKey = this.#compactionSamplePendingKey(record.sessionId);
+				if (this.#database.core.metaGet(pendingKey) !== undefined && record.turnAddedBytes !== undefined) {
+					const tracker = record.turnAddedBytes;
+					let bytes =
+						tracker.promptBytes + Math.max(tracker.assistantTextBytes, Buffer.byteLength(event.response ?? "", "utf8"));
+					for (const value of tracker.toolParameterBytes.values()) bytes += value;
+					for (const value of tracker.toolOutputBytes.values()) bytes += value;
+					turnTokensAdded = estimateTurnTokensFromBytes(bytes);
+					this.#database.core.metaDelete(pendingKey);
+				}
+			}
+			record.contextUsage = {
+				percent: event.usage.contextPercent ?? 0,
+				tokens: event.usage.totalTokens,
+				...(turnTokensAdded === undefined || turnTokensAdded === 0 ? {} : { turnTokensAdded }),
+			};
 		}
 		if (event.status === "SUCCESS") {
 			record.status = "terminal_ok";

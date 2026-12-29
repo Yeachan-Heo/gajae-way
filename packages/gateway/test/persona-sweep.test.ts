@@ -166,7 +166,7 @@ function newManager(
 	port: ScriptedSessionPort,
 	extra: {
 		setTimeout?: (work: () => void, delayMs: number) => unknown;
-		log?: (line: string) => void;
+		log?: (line: string, level?: string) => void;
 		brokerGeneration?: () => number;
 		unresolvedHoldMs?: number;
 		hostIdleRetireMs?: number;
@@ -255,6 +255,45 @@ test("observer snapshot: one list omits idle cold reads but authorizes no lifecy
 	expect(port.sends).toHaveLength(3);
 	await manager!.recover();
 	expect(lists).toBe(2);
+});
+
+test("no-op discovery observer open/close and idle recovery sweep logs are debug", async () => {
+	const port = new CountingReadPort();
+	await restartIdlePopulation(port, 2);
+	const entries: Array<{ readonly line: string; readonly level?: string }> = [];
+	await manager!.stop();
+	manager = newManager(port, { log: (line, level) => entries.push({ line, level }) });
+	port.observerSnapshot = async () => inactiveSnapshot(port.sends.map((send) => send.sessionId));
+	await manager.recover();
+	const open = entries.find(
+		(entry) => entry.line.startsWith("agent_run_observer_open ") && entry.line.includes("reason=discovery"),
+	);
+	expect(open, "discovery observer was not armed").toBeDefined();
+	expect(open?.level).toBe("debug");
+	const closed = entries.find((entry) => entry.line.startsWith("agent_run_observer_closed "));
+	expect(closed, "discovery observer was not closed").toBeDefined();
+	expect(closed?.line).toContain("reason=discovery_");
+	expect(closed?.level).toBe("debug");
+	const sweep = entries.find((entry) => entry.line.startsWith("persona_recovery_sweep driver=recover "));
+	expect(sweep, "recovery sweep did not log").toBeDefined();
+	expect(sweep?.line).toContain("probes=0");
+	expect(sweep?.line).toContain("deferred=0");
+	expect(sweep?.level).toBe("debug");
+});
+
+test("discovery_settled observer close logs at debug", async () => {
+	const port = new CountingReadPort();
+	await restartIdlePopulation(port, 1);
+	const entries: Array<{ readonly line: string; readonly level?: string }> = [];
+	await manager!.stop();
+	manager = newManager(port, { log: (line, level) => entries.push({ line, level }) });
+	port.observerSnapshot = async () => undefined;
+	await manager.recover();
+	const closed = entries.find(
+		(entry) => entry.line.startsWith("agent_run_observer_closed ") && entry.line.includes("reason=discovery_settled"),
+	);
+	expect(closed, "discovery_settled close was not logged").toBeDefined();
+	expect(closed?.level).toBe("debug");
 });
 
 test("observer snapshot: missing IDs and unknown lists fall back to bounded exact reads", async () => {

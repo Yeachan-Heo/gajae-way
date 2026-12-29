@@ -141,7 +141,7 @@ async function harness(
 		onFrame?: (frame: TailFrame) => boolean | void;
 		contextMessageIds?: readonly string[];
 	} = {},
-	log?: (line: string) => void,
+	log?: (line: string, level?: string) => void,
 	extra: {
 		brokerGeneration?: () => number;
 		submissionRetryDelayMs?: number;
@@ -6677,6 +6677,39 @@ for (const fixture of [
 		expect(logs.some((line) => line.includes(`persona_send_ambiguous origin=${KEY} opRef=${opRef}`))).toBe(true);
 	});
 
+test("a transport without live steering queues follow-ups for the next turn without a steer attempt or error", async () => {
+	class NoLiveSteerPort extends ScriptedSessionPort {
+		readonly supportsLiveSteer = false;
+		steerAttempts = 0;
+
+		override async steer(): Promise<void> {
+			this.steerAttempts++;
+			throw steerRefused("agy live steering is unavailable for this turn");
+		}
+	}
+
+	const port = new NoLiveSteerPort();
+	const logs: Array<{ readonly line: string; readonly level?: string }> = [];
+	await harness(port, {}, (line, level) => logs.push({ line, level }));
+	enqueue("m-1", "first");
+	await manager!.notifyInbound(KEY);
+	const first = port.sends[0]!;
+	enqueue("m-2", "queued follow-up");
+	await manager!.notifyInbound(KEY);
+	for (let tick = 0; tick < 3; tick++) await manager!.tick(KEY);
+	expect(port.steerAttempts).toBe(0);
+	expect(port.steers).toHaveLength(0);
+	expect(logs.some((entry) => entry.line.startsWith("steer_failed "))).toBe(false);
+	expect(logs.some((entry) => entry.line.startsWith("steer_ambiguous "))).toBe(false);
+	expect(port.sends).toHaveLength(1);
+	expect(database!.inbox.pendingOldest(KEY)?.message_id).toBe("m-2");
+	port.complete(first.opRef, "first answer");
+	await eventually(() => port.sends.length === 2, "queued follow-up did not dispatch after terminal");
+	expect(port.sends[1]).toMatchObject({ sessionId: first.sessionId, text: "queued follow-up" });
+	port.complete(port.sends[1]!.opRef, "second answer");
+	await eventually(() => database!.inbox.pendingCount(KEY) === 0, "queued follow-up was lost or left pending");
+});
+
 test("a refused running steer waits without rotating or retrying, then sends on the same session", async () => {
 	const port = new ScriptedSessionPort({
 		onSteer: () => {
@@ -7576,11 +7609,18 @@ class ContextUsagePort extends ScriptedSessionPort {
 		});
 	}
 
+	/** Tokens scripted as added by the turn that produced the current sample. */
+	turnAddedTokens: number | undefined;
 	async contextUsage(_input?: { sessionId: string }): Promise<SessionContextUsage | undefined> {
 		const scripted = this.nextUsageReads.shift();
 		if (scripted === "throw") throw new Error("context read failed");
 		if (scripted === "undefined") return undefined;
-		return this.percent === undefined ? undefined : { percent: this.percent, tokens: this.percent * 10_000 };
+		if (this.percent === undefined) return undefined;
+		return {
+			percent: this.percent,
+			tokens: this.percent * 10_000,
+			...(this.turnAddedTokens === undefined ? {} : { turnTokensAdded: this.turnAddedTokens }),
+		};
 	}
 
 	/** Whether each compaction was sent on the session's relay. */
@@ -8154,6 +8194,177 @@ test("a compaction that gjc answered with a failure logs its code and the turn i
 			.filter((line) => line.startsWith("persona_compaction "))
 			.map((line) => line.match(/status=\w+( code=\w+)?/)?.[0]),
 	).toEqual(["status=failed code=operation_failed"]);
+});
+
+test("a non-reducing compaction is pending, then logged as a noop instead of succeeded", async () => {
+	class UnverifiedNoopPort extends ContextUsagePort {
+		override async runCompaction(input: SessionCompactionInput): Promise<SessionCompactionResult> {
+			this.compactedAfterSends.push(this.sends.length);
+			this.compactedOnRelay.push(input.relay?.sessionId === input.sessionId);
+			this.percent = undefined;
+			return { status: "succeeded", answered: true, effectUnverified: true };
+		}
+	}
+	const port = new UnverifiedNoopPort();
+	const logs: string[] = [];
+	await preambleHarness(port, { persona: () => PERSONA }, (line) => logs.push(line), FAST_RETRY);
+	port.percent = 5;
+	expect(await sendTurn(port, "first")).toBe(PERSONA);
+	port.percent = COMPACTION_PERCENT + 5;
+	expect(await sendTurn(port, "pending")).toBe(PERSONA);
+	port.percent = COMPACTION_PERCENT + 6;
+	expect(await sendTurn(port, "noop observed")).toBe(PERSONA);
+	expect(
+		logs.filter((line) => line.startsWith("persona_compaction ")).map((line) => line.match(/status=\w+/)?.[0]),
+	).toEqual(["status=pending", "status=pending"]);
+	expect(logs.some((line) => line.startsWith("persona_compaction_noop ") && line.includes("noops=1"))).toBe(true);
+	expect(logs.some((line) => line.startsWith("persona_compaction ") && line.includes("status=succeeded"))).toBe(false);
+	expect(new Set(port.sends.map((send) => send.sessionId)).size).toBe(1);
+});
+
+test("an unverified compaction stays pending until the next context reading confirms reduction", async () => {
+	class UnverifiedCompactionPort extends ContextUsagePort {
+		override async runCompaction(input: SessionCompactionInput): Promise<SessionCompactionResult> {
+			this.compactedAfterSends.push(this.sends.length);
+			this.compactedOnRelay.push(input.relay?.sessionId === input.sessionId);
+			this.percent = undefined;
+			return { status: "succeeded", answered: true, effectUnverified: true };
+		}
+	}
+	const port = new UnverifiedCompactionPort();
+	const logs: string[] = [];
+	await preambleHarness(port, { persona: () => PERSONA }, (line) => logs.push(line));
+	port.percent = 5;
+	expect(await sendTurn(port, "first")).toBe(PERSONA);
+	port.percent = COMPACTION_PERCENT;
+	expect(await sendTurn(port, "compacted pending")).toBe(PERSONA);
+	expect(logs.some((line) => line.startsWith("persona_compaction ") && line.includes("status=pending"))).toBe(true);
+	expect(logs.some((line) => line.startsWith("persona_compaction ") && line.includes("status=succeeded"))).toBe(false);
+
+	port.percent = 3;
+	expect(await sendTurn(port, "after verified")).toBeUndefined();
+	expect(
+		logs.some(
+			(line) =>
+				line.startsWith("persona_compaction_verified ") &&
+				line.includes("status=succeeded") &&
+				line.includes(`tokens_before=${PERSONA_COMPACTION_TOKENS}`) &&
+				line.includes("tokens_after=30000"),
+		),
+	).toBe(true);
+	expect(port.compactedAfterSends).toEqual([1]);
+});
+
+test("repeated unverified non-reducing compactions rotate the origin to a fresh session", async () => {
+	class UnverifiedNoopPort extends ContextUsagePort {
+		override async contextUsage(input?: { sessionId: string }): Promise<SessionContextUsage | undefined> {
+			if (input && input.sessionId !== "session-e0") return { percent: 1, tokens: 10_000 };
+			return await super.contextUsage(input);
+		}
+		override async runCompaction(input: SessionCompactionInput): Promise<SessionCompactionResult> {
+			this.compactedAfterSends.push(this.sends.length);
+			this.compactedOnRelay.push(input.relay?.sessionId === input.sessionId);
+			this.percent = undefined;
+			return { status: "succeeded", answered: true, effectUnverified: true };
+		}
+	}
+	const port = new UnverifiedNoopPort({ onBind: (input) => `session-e${input.epoch}` });
+	const logs: string[] = [];
+	await preambleHarness(port, { persona: () => PERSONA }, (line) => logs.push(line), FAST_RETRY);
+	port.percent = 5;
+	expect(await sendTurn(port, "first")).toBe(PERSONA);
+	port.percent = COMPACTION_PERCENT + 5;
+	expect(await sendTurn(port, "pending first")).toBe(PERSONA);
+	port.percent = COMPACTION_PERCENT + 6;
+	expect(await sendTurn(port, "pending second")).toBe(PERSONA);
+	port.percent = COMPACTION_PERCENT + 7;
+	expect(await sendTurn(port, "after repeated noops")).toBe(PERSONA);
+	expect(port.sends.map((send) => send.text)).toEqual([
+		"first",
+		"pending first",
+		"pending second",
+		"after repeated noops",
+	]);
+	expect(port.sends[3]).toMatchObject({ text: "after repeated noops", sessionId: "session-e1" });
+	expect(database!.bindings.getSessionRecord(KEY)).toMatchObject({ sessionId: "session-e1", epoch: 1 });
+	expect(logs.some((line) => line.startsWith("persona_compaction_noop ") && line.includes("noops=2"))).toBe(true);
+	expect(logs.some((line) => line.startsWith("persona_compaction_escalated ") && line.includes("reason=noop"))).toBe(
+		true,
+	);
+	expect(logs.some((line) => line.startsWith("persona_compaction ") && line.includes("status=succeeded"))).toBe(false);
+});
+
+test("an effective compaction followed by a turn adding at least as many tokens is verified, not a noop", async () => {
+	class UnverifiedCompactionPort extends ContextUsagePort {
+		override async runCompaction(input: SessionCompactionInput): Promise<SessionCompactionResult> {
+			this.compactedAfterSends.push(this.sends.length);
+			this.compactedOnRelay.push(input.relay?.sessionId === input.sessionId);
+			this.percent = undefined;
+			return { status: "succeeded", answered: true, effectUnverified: true };
+		}
+	}
+	const port = new UnverifiedCompactionPort({ onBind: (input) => `session-e${input.epoch}` });
+	const logs: string[] = [];
+	await preambleHarness(port, { persona: () => PERSONA }, (line) => logs.push(line), FAST_RETRY);
+	port.percent = 5;
+	expect(await sendTurn(port, "first")).toBe(PERSONA);
+
+	// Compaction #1 observes 205_000 tokens. It removes 20_000, then the turn adds
+	// 30_000 (persona/prompt plus tool activity), so the post-turn sample is
+	// 215_000 even though the compaction reduced the context.
+	port.percent = 20.5;
+	expect(await sendTurn(port, "compacted first")).toBe(PERSONA);
+	port.percent = 21.5;
+	port.turnAddedTokens = 30_000;
+	expect(await sendTurn(port, "verified first")).toBe(PERSONA);
+
+	// Compaction #2 observes 215_000 tokens, removes 20_000, and its turn adds
+	// 30_000 again -> 225_000.
+	port.percent = 22.5;
+	port.turnAddedTokens = 30_000;
+	expect(await sendTurn(port, "verified second")).toBe(PERSONA);
+
+	expect(new Set(port.sends.map((send) => send.sessionId))).toEqual(new Set(["session-e0"]));
+	expect(database!.bindings.getSessionRecord(KEY)).toMatchObject({ sessionId: "session-e0", epoch: 0 });
+	expect(logs.some((line) => line.startsWith("persona_compaction_noop "))).toBe(false);
+	expect(logs.filter((line) => line.startsWith("persona_compaction_verified ")).length).toBe(2);
+	expect(logs.some((line) => line.startsWith("persona_compaction_escalated "))).toBe(false);
+});
+
+test("repeated non-reducing compactions still rotate after two when turn growth is estimated", async () => {
+	class UnverifiedCompactionPort extends ContextUsagePort {
+		override async runCompaction(input: SessionCompactionInput): Promise<SessionCompactionResult> {
+			this.compactedAfterSends.push(this.sends.length);
+			this.compactedOnRelay.push(input.relay?.sessionId === input.sessionId);
+			this.percent = undefined;
+			return { status: "succeeded", answered: true, effectUnverified: true };
+		}
+	}
+	const port = new UnverifiedCompactionPort({ onBind: (input) => `session-e${input.epoch}` });
+	const logs: string[] = [];
+	await preambleHarness(port, { persona: () => PERSONA }, (line) => logs.push(line), FAST_RETRY);
+	port.percent = 5;
+	expect(await sendTurn(port, "first")).toBe(PERSONA);
+
+	// The compaction observes 205_000 tokens and removes none; the next turn adds
+	// 7_500 tokens, still above the pre-compaction baseline after subtracting the
+	// conservative 5_000-token turn growth estimate.
+	port.percent = 20.5;
+	expect(await sendTurn(port, "noop first")).toBe(PERSONA);
+	port.percent = 21.25;
+	port.turnAddedTokens = 5_000;
+	expect(await sendTurn(port, "noop second")).toBe(PERSONA);
+	port.percent = 22;
+	port.turnAddedTokens = 5_000;
+	expect(await sendTurn(port, "after true noops")).toBe(PERSONA);
+
+	expect(port.sends.map((send) => send.text)).toEqual(["first", "noop first", "noop second", "after true noops"]);
+	expect(port.sends[3]).toMatchObject({ text: "after true noops", sessionId: "session-e1" });
+	expect(database!.bindings.getSessionRecord(KEY)).toMatchObject({ sessionId: "session-e1", epoch: 1 });
+	expect(logs.some((line) => line.startsWith("persona_compaction_noop ") && line.includes("noops=2"))).toBe(true);
+	expect(logs.some((line) => line.startsWith("persona_compaction_escalated ") && line.includes("reason=noop"))).toBe(
+		true,
+	);
 });
 
 /** Shortens the pre-send retry backoff (2 s, 4 s, ...) so held turns retry within a test. */
