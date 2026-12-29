@@ -624,6 +624,88 @@ function joinRaceTrigger(id: string, content = `<@${bot.id}> check the thread`) 
 	return trigger;
 }
 
+function gatewayDiscoveredRootFixture(options: {
+	readonly cursorPath: string;
+	readonly channelId: string;
+	readonly rootId: string;
+	readonly childId: string;
+	readonly now: number;
+	readonly parentMessages: DiscordInboundMessage[];
+	readonly delivered: string[];
+	readonly pendingRoots?: () => ReadonlyArray<{ readonly messageId: string; readonly channelId: string }>;
+	readonly rootError?: () => Error | undefined;
+	readonly channelError?: () => Error | undefined;
+	readonly onRootAttempt?: () => void;
+}) {
+	const { channelId, rootId, childId, now, parentMessages, delivered } = options;
+	const parent = fakeChannel(parentMessages);
+	const thread = Object.assign(fakeChannel([]), { id: rootId, parentId: channelId });
+	const client = {
+		negotiatedCapabilities: ["chat.thread-root-reconcile"],
+		request: async (verb: string, params?: unknown) => {
+			if (verb === "gateway.adapterRecovery") {
+				return (params as { readonly complete?: boolean }).complete === true
+					? { recorded: true }
+					: { recorded: true, pendingThreadRoots: options.pendingRoots?.() ?? [] };
+			}
+			if (verb !== "chat.send") return {};
+			const id = (params as ChatSendParamsLite).messageId as string;
+			if (id === rootId) {
+				const failure = options.rootError?.();
+				if (failure) {
+					options.onRootAttempt?.();
+					throw failure;
+				}
+			}
+			delivered.push(id);
+			return { engaged: true, turnId: "turn-1" };
+		},
+	};
+	const gateway = gatewayWithDiscord(
+		{
+			channels: {
+				fetch: async (id: string) => {
+					if (id === channelId) {
+						const failure = options.channelError?.();
+						if (failure) throw failure;
+						return parent;
+					}
+					return id === rootId ? thread : undefined;
+				},
+			},
+		},
+		client as never,
+		options.cursorPath,
+		{ "channel-1": {} },
+		() => bot,
+	);
+	const handler = createDiscordMessageCreateHandler(gateway, {
+		getBotUser: () => bot,
+		channels: { "channel-1": {} },
+		voice: undefined,
+		prepareImages: async () => ({ images: [] }),
+	});
+	const root = Object.assign(
+		message(rootId, {
+			content: `<@${bot.id}> root`,
+			author: { id: "human-1" },
+			channel: { id: channelId, name: "hidden" } as never,
+			mentions: { has: (user: unknown) => user === bot },
+		}),
+		{ createdTimestamp: now - 60_001 },
+	);
+	const child = Object.assign(
+		message(childId, {
+			content: `ping <@${bot.id}> child`,
+			author: { id: "human-1" },
+			channel: { id: rootId, type: 11, parentId: channelId } as never,
+			mentions: { has: (user: unknown) => user === bot },
+		}),
+		{ createdTimestamp: now - 30_000 },
+	);
+	return { gateway, handler, root, child };
+}
+
 function nonEngagingReply(
 	id: string,
 	content: string,
@@ -3483,6 +3565,204 @@ test("recovery registers the root barrier before awaiting image preparation", as
 	} finally {
 		releaseRecoveryPrepare();
 		await recovery;
+		console.error = originalError;
+	}
+});
+
+test("a gateway-discovered pending root in an unconfigured channel holds its barrier until the retry delivers it", async () => {
+	const cursorPath = join(home, "gateway-root-unconfigured-retry", "recovery-cursor.json");
+	const now = Date.now();
+	const rootId = snowflakeFromTimestamp(now - 60_000);
+	const childId = snowflakeFromTimestamp(now - 30_000);
+	const parentMessages: DiscordInboundMessage[] = [];
+	const delivered: string[] = [];
+	let rootFails = true;
+	const fixture = gatewayDiscoveredRootFixture({
+		cursorPath,
+		channelId: "channel-2",
+		rootId,
+		childId,
+		now,
+		parentMessages,
+		delivered,
+		pendingRoots: () => [{ messageId: rootId, channelId: "channel-2" }],
+		rootError: () => (rootFails ? new Error("gateway temporarily unavailable") : undefined),
+	});
+	parentMessages.push(fixture.root);
+	const originalError = console.error;
+	console.error = () => {};
+	try {
+		await fixture.gateway.recoverMissedMessages();
+		fixture.gateway.cancelRecoveryRetry();
+		expect(delivered).toEqual([]);
+		fixture.handler(fixture.child);
+		await settle(30);
+		expect(delivered).toEqual([]);
+		rootFails = false;
+		await fixture.gateway.recoverMissedMessages();
+		for (let attempt = 0; attempt < 200 && delivered.length < 2; attempt++) await Bun.sleep(5);
+		expect(delivered).toEqual([rootId, childId]);
+	} finally {
+		fixture.gateway.cancelRecoveryRetry();
+		console.error = originalError;
+	}
+});
+
+test("a gateway-discovered root absent from the next complete query releases its barrier", async () => {
+	const cursorPath = join(home, "gateway-root-unconfigured-absent", "recovery-cursor.json");
+	const now = Date.now();
+	const rootId = snowflakeFromTimestamp(now - 60_000);
+	const childId = snowflakeFromTimestamp(now - 30_000);
+	const parentMessages: DiscordInboundMessage[] = [];
+	const delivered: string[] = [];
+	let reported = true;
+	const fixture = gatewayDiscoveredRootFixture({
+		cursorPath,
+		channelId: "channel-2",
+		rootId,
+		childId,
+		now,
+		parentMessages,
+		delivered,
+		pendingRoots: () => (reported ? [{ messageId: rootId, channelId: "channel-2" }] : []),
+		rootError: () => new Error("gateway temporarily unavailable"),
+	});
+	parentMessages.push(fixture.root);
+	const originalError = console.error;
+	console.error = () => {};
+	try {
+		await fixture.gateway.recoverMissedMessages();
+		fixture.gateway.cancelRecoveryRetry();
+		fixture.handler(fixture.child);
+		await settle(30);
+		expect(delivered).toEqual([]);
+		reported = false;
+		await fixture.gateway.recoverMissedMessages();
+		for (let attempt = 0; attempt < 200 && delivered.length < 1; attempt++) await Bun.sleep(5);
+		expect(delivered).toEqual([childId]);
+	} finally {
+		fixture.gateway.cancelRecoveryRetry();
+		console.error = originalError;
+	}
+});
+
+test("a gateway-discovered root in a quarantined channel does not strand a live child", async () => {
+	const cursorPath = join(home, "gateway-root-unconfigured-quarantined", "recovery-cursor.json");
+	const now = Date.now();
+	const rootId = snowflakeFromTimestamp(now - 60_000);
+	const childId = snowflakeFromTimestamp(now - 30_000);
+	const parentMessages: DiscordInboundMessage[] = [];
+	const delivered: string[] = [];
+	const forbidden = Object.assign(new Error("Missing Access"), { code: 50_001 });
+	const fixture = gatewayDiscoveredRootFixture({
+		cursorPath,
+		channelId: "channel-2",
+		rootId,
+		childId,
+		now,
+		parentMessages,
+		delivered,
+		pendingRoots: () => [{ messageId: rootId, channelId: "channel-2" }],
+		channelError: () => forbidden,
+	});
+	parentMessages.push(fixture.root);
+	const originalError = console.error;
+	const originalWarn = console.warn;
+	console.error = () => {};
+	console.warn = () => {};
+	try {
+		for (let pass = 0; pass < 4; pass++) {
+			await fixture.gateway.recoverMissedMessages();
+			fixture.gateway.cancelRecoveryRetry();
+		}
+		fixture.handler(fixture.child);
+		for (let attempt = 0; attempt < 200 && delivered.length < 1; attempt++) await Bun.sleep(5);
+		expect(delivered).toEqual([childId]);
+	} finally {
+		fixture.gateway.cancelRecoveryRetry();
+		console.error = originalError;
+		console.warn = originalWarn;
+	}
+});
+
+for (const mode of ["deleted", "terminal"] as const) {
+	test(`a gateway-discovered root in an unconfigured channel releases its barrier when the root is ${mode}`, async () => {
+		const cursorPath = join(home, `gateway-root-unconfigured-${mode}`, "recovery-cursor.json");
+		const now = Date.now();
+		const rootId = snowflakeFromTimestamp(now - 60_000);
+		const childId = snowflakeFromTimestamp(now - 30_000);
+		const parentMessages: DiscordInboundMessage[] = [];
+		const delivered: string[] = [];
+		let failure = new Error("gateway temporarily unavailable");
+		const fixture = gatewayDiscoveredRootFixture({
+			cursorPath,
+			channelId: "channel-2",
+			rootId,
+			childId,
+			now,
+			parentMessages,
+			delivered,
+			pendingRoots: () => [{ messageId: rootId, channelId: "channel-2" }],
+			rootError: () => failure,
+		});
+		parentMessages.push(fixture.root);
+		const originalError = console.error;
+		console.error = () => {};
+		try {
+			await fixture.gateway.recoverMissedMessages();
+			fixture.gateway.cancelRecoveryRetry();
+			fixture.handler(fixture.child);
+			await settle(30);
+			expect(delivered).toEqual([]);
+			if (mode === "deleted") parentMessages.length = 0;
+			else failure = new Error("payload too large");
+			await fixture.gateway.recoverMissedMessages();
+			for (let attempt = 0; attempt < 200 && delivered.length < 1; attempt++) await Bun.sleep(5);
+			expect(delivered).toEqual([childId]);
+		} finally {
+			fixture.gateway.cancelRecoveryRetry();
+			console.error = originalError;
+		}
+	});
+}
+
+test("a failed live root in an unconfigured channel not reported by the gateway releases its barrier", async () => {
+	const cursorPath = join(home, "gateway-root-unconfigured-undiscovered", "recovery-cursor.json");
+	const now = Date.now();
+	const rootId = snowflakeFromTimestamp(now - 60_000);
+	const childId = snowflakeFromTimestamp(now - 30_000);
+	const parentMessages: DiscordInboundMessage[] = [];
+	const delivered: string[] = [];
+	let rootAttempted!: () => void;
+	const rootSendAttempted = new Promise<void>((resolve) => {
+		rootAttempted = resolve;
+	});
+	const fixture = gatewayDiscoveredRootFixture({
+		cursorPath,
+		channelId: "channel-2",
+		rootId,
+		childId,
+		now,
+		parentMessages,
+		delivered,
+		pendingRoots: () => [],
+		rootError: () => new ProtocolError("verb_failed", "gateway temporarily unavailable"),
+		onRootAttempt: () => rootAttempted(),
+	});
+	parentMessages.push(fixture.root);
+	const originalError = console.error;
+	console.error = () => {};
+	try {
+		await fixture.gateway.recoverMissedMessages();
+		fixture.gateway.cancelRecoveryRetry();
+		fixture.handler(fixture.root);
+		await rootSendAttempted;
+		await settle(20);
+		fixture.handler(fixture.child);
+		for (let attempt = 0; attempt < 200 && delivered.length < 1; attempt++) await Bun.sleep(5);
+		expect(delivered).toEqual([childId]);
+	} finally {
+		fixture.gateway.cancelRecoveryRetry();
 		console.error = originalError;
 	}
 });

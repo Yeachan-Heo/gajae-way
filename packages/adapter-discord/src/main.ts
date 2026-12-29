@@ -2130,12 +2130,17 @@ export type RecoveredSendResult =
 
 interface ThreadRootBarrier {
 	readonly ownerMessageId: string;
-	/** Channel that holds the root trigger; recovery only revisits configured channels and remembered DMs. */
+	/** Channel that holds the root trigger; recovery revisits configured channels, remembered DMs, and reported roots. */
 	readonly channelId?: string;
 	readonly aliases: Set<string>;
 	readonly promise: Promise<void>;
 	readonly resolve: () => void;
 	settled: boolean;
+}
+
+interface GatewayPendingLegacyRoot {
+	readonly channelId: string;
+	readonly client: GajaewayClient;
 }
 
 interface ThreadDiscoveryHold {
@@ -2158,8 +2163,13 @@ export class ReconnectingGateway {
 	readonly #joinedThreadHistory: JoinedThreadHistoryCache;
 	/** Shared barriers keyed by root message id (and joined thread id); child sends wait for durable root acceptance. */
 	readonly #threadRootBarriers = new Map<string, ThreadRootBarrier>();
-	/** Pending legacy roots whose barrier must stay held until each root is reconciled or classified. */
-	readonly #unreconciledLegacyRootIds = new Set<string>();
+	/**
+	 * Gateway-reported pending legacy roots for the current connection, keyed by
+	 * root message id. A retained barrier consults this per-root record until the
+	 * root is reconciled or classified, disappears from a complete pending-root
+	 * query, or the connection is replaced. Failed/partial queries preserve it.
+	 */
+	readonly #gatewayPendingLegacyRoots = new Map<string, GatewayPendingLegacyRoot>();
 	/** Thread children wait here until this link's pending-root query is answered or the link drops. */
 	#threadDiscoveryHold: ThreadDiscoveryHold | undefined;
 	/** Barrier waiters woken when the gateway link drops so live children never hang. */
@@ -2230,7 +2240,7 @@ export class ReconnectingGateway {
 			resolve: () => {
 				if (barrier.settled) return;
 				barrier.settled = true;
-				this.#unreconciledLegacyRootIds.delete(barrier.ownerMessageId);
+				this.#gatewayPendingLegacyRoots.delete(barrier.ownerMessageId);
 				for (const alias of barrier.aliases) {
 					if (this.#threadRootBarriers.get(alias) === barrier) this.#threadRootBarriers.delete(alias);
 				}
@@ -2279,27 +2289,55 @@ export class ReconnectingGateway {
 		hold.release();
 	}
 
-	/** Registers barriers for discovered pending legacy roots before any root fetch can await. */
+	/**
+	 * Registers barriers for discovered pending legacy roots before any root fetch
+	 * can await. `byChannel` is always a complete query result; roots previously
+	 * reported on this link but absent from it are no longer pending, so their
+	 * records and barriers are cleaned up unless a send is in flight.
+	 */
 	#registerPendingLegacyRoots(byChannel: ReadonlyMap<string, readonly string[]>, client?: GajaewayClient): void {
-		if (client && this.#client !== client) return;
+		const current = client ?? this.#client;
+		if (!current || this.#client !== current) return;
+		const reported = new Set<string>();
 		for (const [channelId, messageIds] of byChannel) {
 			for (const messageId of messageIds) {
+				reported.add(messageId);
 				this.registerThreadRoot(messageId, channelId);
 				const barrier = this.#threadRootBarriers.get(messageId);
-				if (barrier && !barrier.settled) this.#unreconciledLegacyRootIds.add(messageId);
+				if (barrier && !barrier.settled) this.#gatewayPendingLegacyRoots.set(messageId, { channelId, client: current });
 			}
+		}
+		for (const [messageId, record] of [...this.#gatewayPendingLegacyRoots]) {
+			if (reported.has(messageId)) continue;
+			this.#gatewayPendingLegacyRoots.delete(messageId);
+			if (record.client === current) this.#releaseUnreconciledLegacyRootBarrier(messageId, current);
 		}
 	}
 
 	/** Releases a pending legacy root barrier only once the root was reconciled or classified. */
 	#settleLegacyRoot(messageId: string, client?: GajaewayClient): void {
 		if (client && this.#client !== client) return;
-		this.#unreconciledLegacyRootIds.delete(messageId);
+		this.#gatewayPendingLegacyRoots.delete(messageId);
 		const barrier = this.#threadRootBarriers.get(messageId);
 		if (barrier?.ownerMessageId === messageId) barrier.resolve();
 	}
 
+	#releaseUnreconciledLegacyRootBarrier(messageId: string, client?: GajaewayClient): void {
+		if (client && this.#client !== client) return;
+		const barrier = this.#threadRootBarriers.get(messageId);
+		if (!barrier || barrier.settled || barrier.ownerMessageId !== messageId) return;
+		if (this.#pendingPrepared.has(messageId) || this.#inbound.pending(messageId) !== undefined) return;
+		barrier.resolve();
+	}
+
+	#resetGatewayPendingLegacyRoots(): void {
+		const entries = [...this.#gatewayPendingLegacyRoots.keys()];
+		this.#gatewayPendingLegacyRoots.clear();
+		for (const messageId of entries) this.#releaseUnreconciledLegacyRootBarrier(messageId);
+	}
+
 	#notifyLinkLoss(): void {
+		this.#resetGatewayPendingLegacyRoots();
 		const hold = this.#threadDiscoveryHold;
 		if (hold) hold.release();
 		const waiters = [...this.#linkLossWaiters];
@@ -2375,6 +2413,18 @@ export class ReconnectingGateway {
 	}
 
 	/**
+	 * Per-root form of #recoveryWillVisit: outside configured/known targets, only
+	 * the gateway-reported root itself keeps its barrier (not unrelated roots in
+	 * the same channel), and only while the current link still reports it.
+	 */
+	#recoveryWillVisitRoot(messageId: string, conversationId: string): boolean {
+		if (this.#quarantinedRecoveryTargets.has(conversationId)) return false;
+		if (this.#recoveryWillVisit(conversationId)) return true;
+		const discovered = this.#gatewayPendingLegacyRoots.get(messageId);
+		return discovered !== undefined && discovered.client === this.#client && discovered.channelId === conversationId;
+	}
+
+	/**
 	 * A failed root trigger stays held only while a recovery pass can still retry
 	 * it. Outside configured recovery targets, in quarantined targets, or on a
 	 * terminal-message failure no later pass can resolve the barrier, so release
@@ -2386,7 +2436,7 @@ export class ReconnectingGateway {
 		if (
 			failure !== "terminal-message" &&
 			barrier.channelId !== undefined &&
-			this.#recoveryWillVisit(barrier.channelId)
+			this.#recoveryWillVisitRoot(barrier.ownerMessageId, barrier.channelId)
 		) {
 			// Retaining the barrier promises a later recovery pass will reach the root.
 			// Preparation failures have no reconnect trigger, so arm one here; the
@@ -2403,7 +2453,7 @@ export class ReconnectingGateway {
 			if (barrier.settled) continue;
 			const owner = barrier.ownerMessageId;
 			if (this.#pendingPrepared.has(owner) || this.#inbound.pending(owner) !== undefined) continue;
-			if (barrier.channelId !== undefined && this.#recoveryWillVisit(barrier.channelId)) return true;
+			if (barrier.channelId !== undefined && this.#recoveryWillVisitRoot(owner, barrier.channelId)) return true;
 		}
 		return false;
 	}
@@ -2428,7 +2478,7 @@ export class ReconnectingGateway {
 		for (const barrier of barriers) {
 			if (barrier.settled) continue;
 			const owner = barrier.ownerMessageId;
-			if (this.#unreconciledLegacyRootIds.has(owner)) continue;
+			if (this.#gatewayPendingLegacyRoots.has(owner)) continue;
 			if (this.#pendingPrepared.has(owner) || this.#inbound.pending(owner) !== undefined) continue;
 			barrier.resolve();
 		}
@@ -2465,7 +2515,7 @@ export class ReconnectingGateway {
 
 	#acceptThreadRoot(messageId: string): void {
 		const barrier = this.#threadRootBarriers.get(messageId);
-		if (barrier && barrier.ownerMessageId === messageId) this.#unreconciledLegacyRootIds.delete(messageId);
+		if (barrier && barrier.ownerMessageId === messageId) this.#gatewayPendingLegacyRoots.delete(messageId);
 		barrier?.resolve();
 	}
 
@@ -2571,6 +2621,7 @@ export class ReconnectingGateway {
 	/** Test seam: the link came back with this client (what connect() does after a successful socket open). */
 	adoptClient(client: GajaewayClient): void {
 		if (this.#client !== undefined && this.#client !== client) this.#notifyLinkLoss();
+		else if (this.#client !== client) this.#resetGatewayPendingLegacyRoots();
 		this.#client = client;
 		this.#attempt = 0;
 		void this.downAlarm?.up();
@@ -2622,6 +2673,7 @@ export class ReconnectingGateway {
 			const client = initial
 				? await GajaewayClient.connectSocketWithBackoff(this.socketPath, options)
 				: await GajaewayClient.connectSocket(this.socketPath, options);
+			if (this.#client !== client) this.#resetGatewayPendingLegacyRoots();
 			this.#client = client;
 			this.#everConnected = true;
 			this.#attempt = 0;
@@ -3282,14 +3334,16 @@ export class ReconnectingGateway {
 			);
 			return true;
 		}
-		const newlyQuarantined = !this.#quarantinedRecoveryTargets.has(conversationId);
 		this.#quarantinedRecoveryTargets.add(conversationId);
 		if (attempts === RECOVERY_UNREADABLE_QUARANTINE_ATTEMPTS) {
 			console.warn(
 				`Discord recovery quarantined unreadable conversation ${conversationId} after ${attempts} attempts (${reason}); its watermark is retained and other conversations may complete. It will be probed again on reconnect.`,
 			);
 		}
-		if (newlyQuarantined) this.#releaseQuarantinedThreadRoots(conversationId);
+		// No scheduled pass retries a quarantined target until reconnect, so even a
+		// barrier registered by a fresh pending-root report on an already-quarantined
+		// channel must not strand live children.
+		this.#releaseQuarantinedThreadRoots(conversationId);
 		return false;
 	}
 
