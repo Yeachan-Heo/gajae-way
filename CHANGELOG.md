@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.6.1] - 2026-12-29
+
+### Upgrade notes
+- The database schema moves from 71 to 72. Take a backup first: 0.6.0 refuses a database that has been opened by 0.6.1. The GJC pin moves from 0.23.3 to 0.24.1, so the broker must restart too, which can end work that is still running.
+
+### Features
+- **gateway**: Add opt-in, duplicate-safe automatic mirroring of a thread-root summon's finished answer to its parent channel root (`threadSummonMirror`), through the ordinary cross-post ledger (#1035, #1066)
+- **work**: Add an owner-only `work status <name> --github-auth` check of a lane's GitHub CLI identity (#1060)
+
+### Fixes
+- **gateway**: Remove the outbound language guard. It withheld ordinary English answers in Korean conversations. The model is still told which language a conversation uses, and a reply in another language is now delivered as written (#1061)
+- **gateway**: Accept the credential trigger that GJC 0.24 creates when provisioning the broker agent store (#1062)
+- **gateway**: Keep Discord replies in their thread instead of posting them to the parent channel (#1060)
+- **gateway**: Keep an unconfirmed broker exit-receipt acknowledgement and retry it after the turn has settled (#1046)
+- **gateway**: Match broker exit diagnostics to the process that exited (#1070)
+- **monitors**: Tell cron monitors not to wait for CI, reviews or lanes inside a turn, and retry a slot refused by a busy session instead of dropping it (#1069)
+- **monitors**: Replace a busy session only after at least 60 minutes without any progress (#1071)
+- **monitors**: Rebind a monitor session after a poisoned terminal failure such as `managed_append_identity_mismatch` (#1029)
+- **work**: Do not settle a lane as failed while its session is still running (#1040, #1068)
+- **work**: Keep a lane turn open until the jobs it awaits finish, with a bounded wait (#1031)
+- **work**: Require proof that the worker stopped before disposing a stuck lane, and limit repo-followup monitors to lanes of their own repository (#1024)
+
 ## [0.6.0] - 2026-12-27
 
 ### Upgrade notes
@@ -12,9 +34,6 @@
 
 ### Performance
 - **gateway**: Scale the store, secret guard, orchestrator, wire protocol, adapters and memory pipeline toward 1,000 concurrent users and 100,000 sessions. Schema 71 adds the covering and partial indexes this needs (#1053)
-
-### Features
-- **gateway**: Add opt-in, duplicate-safe automatic mirroring of a thread-root summon's finished answer to its parent channel root (`threadSummonMirror`), through the ordinary cross-post ledger
 
 ### Fixes
 - **gateway**: Answer again in conversations idle long enough for GJC to drop their session. The stored session was kept and its credential check refused every message until an operator ran `/new` (#1057)
