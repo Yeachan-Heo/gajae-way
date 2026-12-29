@@ -212,4 +212,100 @@ describe("gajaeway connect safety", () => {
 			});
 		}
 	});
+
+	test("aborts a stalled poll request at the --timeout-ms deadline", async () => {
+		await withHome(async (home) => {
+			let pollAborted = false;
+			const startedAt = Date.now();
+			await expect(
+				runConnect(["slack", "--relay-url", RELAY_URL, "--no-browser", "--timeout-ms", "1000"], {
+					home,
+					pollIntervalMs: 10,
+					log: () => {},
+					fetch: async (url, init) => {
+						if (url === `${RELAY_URL}/v1/connect/sessions`) {
+							return json(201, {
+								sessionId: "gwsess_stall",
+								pollSecret: "gwpoll_stall_secret_123456",
+								userCode: "ABCD-EFGH",
+								verificationUrl: `${RELAY_URL}/v1/oauth/slack/verify`,
+							});
+						}
+						return await new Promise<Response>((_resolve, reject) => {
+							init?.signal?.addEventListener("abort", () => {
+								pollAborted = true;
+								reject(new DOMException("Aborted", "AbortError"));
+							});
+						});
+					},
+				}),
+			).rejects.toThrow("timed out waiting for slack OAuth authorization");
+			expect(pollAborted).toBe(true);
+			expect(Date.now() - startedAt).toBeLessThan(2_500);
+		});
+	}, 10_000);
+
+	test("bounds reading a stalled poll response body by the --timeout-ms deadline", async () => {
+		await withHome(async (home) => {
+			let bodyAborted = false;
+			const startedAt = Date.now();
+			await expect(
+				runConnect(["slack", "--relay-url", RELAY_URL, "--no-browser", "--timeout-ms", "1000"], {
+					home,
+					pollIntervalMs: 10,
+					log: () => {},
+					fetch: async (url, init) => {
+						if (url === `${RELAY_URL}/v1/connect/sessions`) {
+							return json(201, {
+								sessionId: "gwsess_body_stall",
+								pollSecret: "gwpoll_body_stall_secret_123456",
+								userCode: "ABCD-EFGH",
+								verificationUrl: `${RELAY_URL}/v1/oauth/slack/verify`,
+							});
+						}
+						return new Response(
+							new ReadableStream({
+								start(controller) {
+									const signal = init?.signal;
+									if (!signal) return;
+									const abort = () => {
+										bodyAborted = true;
+										controller.error(new DOMException("Aborted", "AbortError"));
+									};
+									if (signal.aborted) abort();
+									else signal.addEventListener("abort", abort, { once: true });
+								},
+							}),
+							{ status: 200, headers: { "content-type": "application/json" } },
+						);
+					},
+				}),
+			).rejects.toThrow("timed out waiting for slack OAuth authorization");
+			expect(bodyAborted).toBe(true);
+			expect(Date.now() - startedAt).toBeLessThan(2_500);
+		});
+	}, 10_000);
+
+	test("bounds a stalled session creation request by the --timeout-ms deadline", async () => {
+		await withHome(async (home) => {
+			let createAborted = false;
+			const startedAt = Date.now();
+			await expect(
+				runConnect(["slack", "--relay-url", RELAY_URL, "--no-browser", "--timeout-ms", "1000"], {
+					home,
+					pollIntervalMs: 10,
+					log: () => {},
+					fetch: async (_url, init) =>
+						await new Promise<Response>((_resolve, reject) => {
+							init?.signal?.addEventListener("abort", () => {
+								createAborted = true;
+								reject(new DOMException("Aborted", "AbortError"));
+							});
+						}),
+				}),
+			).rejects.toThrow("timed out");
+			expect(createAborted).toBe(true);
+			expect(Date.now() - startedAt).toBeLessThan(2_500);
+		});
+	}, 10_000);
 });

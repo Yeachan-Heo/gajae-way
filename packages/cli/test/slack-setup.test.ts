@@ -58,6 +58,25 @@ describe("Slack 1-click app manifest", () => {
 		expect(manifest.features.slash_commands.map((c) => c.command)).toEqual(SLACK_SLASH_COMMANDS.map((c) => c.command));
 	});
 
+	test("rejects non-loopback plaintext http relayBaseUrl and allows loopback http", () => {
+		expect(() => buildSlackAppManifest({ relayBaseUrl: "http://relay.example.com" })).toThrow(/https:\/\//);
+		expect(() => generateSlackManifestUrl({ relayBaseUrl: "http://192.168.1.5:8787" })).toThrow(/https:\/\//);
+
+		const manifest = buildSlackAppManifest({ relayBaseUrl: "http://127.0.0.1:8787/" });
+		expect(manifest.settings.socket_mode_enabled).toBe(false);
+		expect(manifest.oauth_config.redirect_urls).toEqual(["http://127.0.0.1:8787/v1/oauth/slack/callback"]);
+		expect(manifest.settings.event_subscriptions.request_url).toBe("http://127.0.0.1:8787/v1/webhooks/slack/events");
+		expect(manifest.settings.interactivity.request_url).toBe("http://127.0.0.1:8787/v1/webhooks/slack/interactive");
+		for (const cmd of manifest.features.slash_commands) {
+			expect(cmd.url).toBe("http://127.0.0.1:8787/v1/webhooks/slack/commands");
+		}
+
+		const localhostManifest = buildSlackAppManifest({ relayBaseUrl: "http://localhost:8787" });
+		expect(localhostManifest.oauth_config.redirect_urls).toEqual(["http://localhost:8787/v1/oauth/slack/callback"]);
+		const ipv6Manifest = buildSlackAppManifest({ relayBaseUrl: "http://[::1]:8787" });
+		expect(ipv6Manifest.oauth_config.redirect_urls).toEqual(["http://[::1]:8787/v1/oauth/slack/callback"]);
+	});
+
 	test("builds hosted relay HTTP manifest when relayBaseUrl is provided", () => {
 		const manifest = buildSlackAppManifest({ relayBaseUrl: "https://relay.gajaeway.dev/" });
 		expect(manifest.settings.socket_mode_enabled).toBe(false);

@@ -785,4 +785,64 @@ describe("relay durability and envelope acknowledgement", () => {
 		expect(exchangeBody).not.toContain("<img");
 		expect(exchangeBody).toContain("&lt;img src=x onerror=&quot;alert(1)&quot;&gt;");
 	});
+
+	test("caps active pairing sessions, rejects overflow without evicting, and admits new sessions after expiry", async () => {
+		const MAX_PAIRING_SESSIONS = 1024;
+		let clock = 1_700_000_000_000;
+		const relay = await startRelay({ now: () => clock });
+		const sessions: Array<{ sessionId: string; pollSecret: string }> = [];
+		for (let i = 0; i < MAX_PAIRING_SESSIONS; i++) {
+			const session = await createSlackSession(relay);
+			sessions.push(session);
+		}
+		const overflow = await fetch(`${relay.baseUrl}/v1/connect/sessions`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ platform: "slack" }),
+		});
+		expect(overflow.status).toBe(429);
+
+		const first = sessions[0] as { sessionId: string; pollSecret: string };
+		const stillPending = await pollConnectSession(relay, first.sessionId, first.pollSecret);
+		expect(stillPending.status).toBe(200);
+		expect(stillPending.body).toEqual({ status: "pending" });
+
+		clock += 10 * 60_000 + 1;
+		const afterExpiry = await fetch(`${relay.baseUrl}/v1/connect/sessions`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ platform: "slack" }),
+		});
+		expect(afterExpiry.status).toBe(201);
+	});
+
+	test("existing pairing sessions still complete normally when the cap has been reached", async () => {
+		const MAX_PAIRING_SESSIONS = 1024;
+		const relay = await startRelay();
+		let first: Awaited<ReturnType<typeof createSlackSession>> | undefined;
+		for (let i = 0; i < MAX_PAIRING_SESSIONS; i++) {
+			const session = await createSlackSession(relay);
+			if (i === 0) first = session;
+		}
+		const overflow = await fetch(`${relay.baseUrl}/v1/connect/sessions`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ platform: "slack" }),
+		});
+		expect(overflow.status).toBe(429);
+
+		const session = first as Awaited<ReturnType<typeof createSlackSession>>;
+		const verifyRes = await submitDeviceCode(session.verificationUrl, session.userCode, new URL(relay.baseUrl).origin);
+		expect(verifyRes.status).toBe(302);
+		const cookie = cookiePairFromResponse(verifyRes);
+		const state = new URL(verifyRes.headers.get("location") as string).searchParams.get("state") as string;
+		const cbRes = await fetch(
+			`${relay.baseUrl}/v1/oauth/slack/callback?code=oauth-code-123&state=${encodeURIComponent(state)}`,
+			{ headers: { cookie } },
+		);
+		expect(cbRes.status).toBe(200);
+		const completed = await pollConnectSession(relay, session.sessionId, session.pollSecret);
+		expect(completed.status).toBe(200);
+		expect(completed.body.status).toBe("completed");
+	});
 });

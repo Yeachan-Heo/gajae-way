@@ -7,6 +7,8 @@
  * 15+ console screens.
  */
 
+import { isSafeBrowserUrl } from "./browser";
+
 export const SLACK_MANIFEST_CREATE_URL = "https://api.slack.com/apps";
 
 /** Canonical bot token scopes required by `gajaeway-slack` (matching docs/deployment.md). */
@@ -141,9 +143,8 @@ function trimName(value: string | undefined, fallback: string): string {
 
 function normalizeBaseUrl(raw: string): string {
 	const trimmed = raw.trim().replace(/\/+$/, "");
-	const parsed = new URL(trimmed);
-	if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-		throw new Error(`relayBaseUrl must use http:// or https://: ${raw}`);
+	if (!isSafeBrowserUrl(trimmed)) {
+		throw new Error(`relayBaseUrl must use https:// (plaintext http:// is permitted only for loopback hosts): ${raw}`);
 	}
 	return trimmed;
 }

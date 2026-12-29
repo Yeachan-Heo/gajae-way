@@ -177,12 +177,30 @@ export async function runConnect(args: readonly string[], options: RunConnectOpt
 
 	const secrets: string[] = [];
 	try {
-		const createRes = await fetcher(`${relayUrl}/v1/connect/sessions`, {
-			method: "POST",
-			headers: { "content-type": "application/json" },
-			body: JSON.stringify({ platform: parsed.platform }),
-		});
-		const created = (await createRes.json().catch(() => ({}))) as Record<string, unknown>;
+		const deadline = Date.now() + parsed.timeoutMs;
+		const createController = new AbortController();
+		const createAbortTimer = setTimeout(() => createController.abort(), Math.max(0, deadline - Date.now()));
+		let createRes: Response;
+		let created: Record<string, unknown>;
+		try {
+			createRes = await fetcher(`${relayUrl}/v1/connect/sessions`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ platform: parsed.platform }),
+				signal: createController.signal,
+			});
+			created = (await createRes.json().catch(() => ({}))) as Record<string, unknown>;
+		} catch (err) {
+			if (createController.signal.aborted) {
+				throw new SetupError(`timed out waiting for ${parsed.platform} OAuth authorization`);
+			}
+			throw err;
+		} finally {
+			clearTimeout(createAbortTimer);
+		}
+		if (createController.signal.aborted) {
+			throw new SetupError(`timed out waiting for ${parsed.platform} OAuth authorization`);
+		}
 		if (
 			!createRes.ok ||
 			typeof created.sessionId !== "string" ||
@@ -215,13 +233,27 @@ export async function runConnect(args: readonly string[], options: RunConnectOpt
 			if (opened) log("Opened in your browser. Waiting for authorization...");
 		}
 
-		const deadline = Date.now() + parsed.timeoutMs;
 		let credentials: Record<string, unknown> | undefined;
 		while (Date.now() < deadline) {
-			const pollRes = await fetcher(`${relayUrl}/v1/connect/sessions/${encodeURIComponent(created.sessionId)}`, {
-				headers: { authorization: `Bearer ${created.pollSecret}` },
-			});
-			const polled = (await pollRes.json().catch(() => ({}))) as Record<string, unknown>;
+			const remainingMs = deadline - Date.now();
+			if (remainingMs <= 0) break;
+			const controller = new AbortController();
+			const abortTimer = setTimeout(() => controller.abort(), remainingMs);
+			let pollRes: Response;
+			let polled: Record<string, unknown>;
+			try {
+				pollRes = await fetcher(`${relayUrl}/v1/connect/sessions/${encodeURIComponent(created.sessionId)}`, {
+					headers: { authorization: `Bearer ${created.pollSecret}` },
+					signal: controller.signal,
+				});
+				polled = (await pollRes.json().catch(() => ({}))) as Record<string, unknown>;
+			} catch (err) {
+				if (controller.signal.aborted) break;
+				throw err;
+			} finally {
+				clearTimeout(abortTimer);
+			}
+			if (controller.signal.aborted) break;
 			if (!pollRes.ok) {
 				const detail = typeof polled.error === "string" ? polled.error : `http_${pollRes.status}`;
 				throw new SetupError(`relay pairing failed (${detail})`);
@@ -233,7 +265,9 @@ export async function runConnect(args: readonly string[], options: RunConnectOpt
 				credentials = polled.credentials as Record<string, unknown>;
 				break;
 			}
-			await sleep(pollIntervalMs);
+			const waitMs = Math.min(pollIntervalMs, Math.max(0, deadline - Date.now()));
+			if (waitMs <= 0) break;
+			await sleep(waitMs);
 		}
 		if (!credentials) {
 			throw new SetupError(`timed out waiting for ${parsed.platform} OAuth authorization`);
