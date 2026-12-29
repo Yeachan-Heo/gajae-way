@@ -5,9 +5,21 @@ import { type ChannelEngagementPolicy, ENGAGEMENT_AUDIENCES, ENGAGEMENT_MODES } 
 import { MIN_SOCKET_LIVENESS_TIMEOUT_MS } from "./socket";
 import type { LoadedSlackVoiceConfig } from "./voice";
 
+export interface SlackRelayConfig {
+	/** Base URL of the hosted gajae-way relay (e.g. `https://relay.gajaeway.dev`). */
+	readonly url: string;
+	/** Path to the `0600` file holding the workspace-scoped `gwrelay_...` token. */
+	readonly tokenFile: string;
+}
+
+export interface LoadedSlackRelayConfig extends SlackRelayConfig {
+	readonly token: string;
+}
+
 export interface SlackAdapterConfig {
 	readonly botTokenFile: string;
-	readonly appTokenFile: string;
+	readonly appTokenFile?: string;
+	readonly relay?: SlackRelayConfig;
 	readonly gatewaySocket?: string;
 	readonly channels?: Readonly<Record<string, ChannelEngagementPolicy>>;
 	/**
@@ -53,9 +65,10 @@ export interface SlackVoiceConfig {
 	readonly speechTimeoutMs?: number;
 }
 
-export interface LoadedSlackAdapterConfig extends Omit<SlackAdapterConfig, "voice"> {
+export interface LoadedSlackAdapterConfig extends Omit<SlackAdapterConfig, "voice" | "relay"> {
 	readonly botToken: string;
-	readonly appToken: string;
+	readonly appToken?: string;
+	readonly relay?: LoadedSlackRelayConfig;
 	readonly configPath: string;
 	readonly voice?: LoadedSlackVoiceConfig;
 }
@@ -84,12 +97,27 @@ export async function loadSlackAdapterConfig(
 			`Unable to read Slack adapter config at ${configPath}. Create it with botTokenFile and appTokenFile credential-file paths.`,
 		);
 	}
-	for (const field of ["botTokenFile", "appTokenFile"] as const) {
-		if (!isObject(raw) || typeof raw[field] !== "string" || raw[field].trim() === "") {
-			throw new SlackAdapterStartupError(
-				`Slack adapter config at ${configPath} requires a non-empty ${field} credential-file path.`,
-			);
-		}
+	if (!isObject(raw) || typeof raw.botTokenFile !== "string" || raw.botTokenFile.trim() === "") {
+		throw new SlackAdapterStartupError(
+			`Slack adapter config at ${configPath} requires a non-empty botTokenFile credential-file path.`,
+		);
+	}
+	const hasAppToken = typeof raw.appTokenFile === "string" && raw.appTokenFile.trim() !== "";
+	const hasRelay = raw.relay !== undefined;
+	if (!hasAppToken && !hasRelay) {
+		throw new SlackAdapterStartupError(
+			`Slack adapter config at ${configPath} requires a non-empty appTokenFile credential-file path (or a relay section).`,
+		);
+	}
+	if (raw.appTokenFile !== undefined && !hasAppToken) {
+		throw new SlackAdapterStartupError(
+			`Slack adapter config at ${configPath} requires a non-empty appTokenFile credential-file path.`,
+		);
+	}
+	if (hasAppToken && hasRelay) {
+		throw new SlackAdapterStartupError(
+			`Slack adapter config at ${configPath} cannot set both appTokenFile and relay; choose direct Socket Mode or relay mode.`,
+		);
 	}
 	const config = raw as Record<string, unknown>;
 	if (config.gatewaySocket !== undefined && typeof config.gatewaySocket !== "string") {
@@ -113,18 +141,49 @@ export async function loadSlackAdapterConfig(
 		);
 	}
 	const bot = await loadToken(config.botTokenFile as string, "botTokenFile", "xoxb-", configPath);
-	const app = await loadToken(config.appTokenFile as string, "appTokenFile", "xapp-", configPath);
+	const app = hasAppToken
+		? await loadToken(config.appTokenFile as string, "appTokenFile", "xapp-", configPath)
+		: undefined;
+	const relay = hasRelay ? await loadRelayConfig(config.relay, configPath) : undefined;
 	const voice = await loadVoiceConfig(config.voice, configPath, env, warn);
-	const { voice: _rawVoice, ...rest } = config;
+	const { voice: _rawVoice, relay: _rawRelay, ...rest } = config;
 	return {
 		...rest,
 		botTokenFile: bot.path,
-		appTokenFile: app.path,
 		botToken: bot.token,
-		appToken: app.token,
+		...(app ? { appTokenFile: app.path, appToken: app.token } : {}),
+		...(relay ? { relay } : {}),
 		configPath,
 		...(voice ? { voice } : {}),
 	} as LoadedSlackAdapterConfig;
+}
+
+async function loadRelayConfig(raw: unknown, configPath: string): Promise<LoadedSlackRelayConfig> {
+	if (!isObject(raw)) {
+		throw new SlackAdapterStartupError("Slack adapter relay must be an object with url and tokenFile.");
+	}
+	if (typeof raw.url !== "string" || raw.url.trim() === "") {
+		throw new SlackAdapterStartupError("Slack adapter relay requires a non-empty url.");
+	}
+	let normalizedUrl: string;
+	try {
+		const parsed = new URL(raw.url.trim());
+		if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+			throw new Error("bad protocol");
+		}
+		normalizedUrl = parsed.toString().replace(/\/+$/, "");
+	} catch {
+		throw new SlackAdapterStartupError("Slack adapter relay url must be a valid http:// or https:// URL.");
+	}
+	if (typeof raw.tokenFile !== "string" || raw.tokenFile.trim() === "") {
+		throw new SlackAdapterStartupError("Slack adapter relay requires a non-empty tokenFile.");
+	}
+	const loaded = await loadToken(raw.tokenFile, "relay.tokenFile", "gwrelay_", configPath);
+	return {
+		url: normalizedUrl,
+		tokenFile: loaded.path,
+		token: loaded.token,
+	};
 }
 
 const SLACK_VOICE_KEY = /^[UWCDG][A-Z0-9]+$/;
