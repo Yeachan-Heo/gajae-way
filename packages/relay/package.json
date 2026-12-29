@@ -1,0 +1,10 @@
+{
+	"name": "@gajae-gateway/relay",
+	"version": "0.1.0",
+	"private": true,
+	"type": "module",
+	"description": "Lightweight hosted OAuth + WebSocket relay for 1-click gajae-way Slack and Discord onboarding",
+	"scripts": {
+		"start": "bun run src/main.ts"
+	}
+}

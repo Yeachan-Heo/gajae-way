@@ -280,6 +280,15 @@ function localPreflightRejectionKey(opRef: string): string {
 	return `${LOCAL_PREFLIGHT_REJECTION_PREFIX}${opRef}`;
 }
 
+/** A compaction that succeeded without reducing context repeated past the bound; the origin rotates. */
+class CompactionNoopError extends Error {
+	readonly escalate = true;
+	constructor(readonly attempts: number) {
+		super(`compaction did not reduce session context after ${attempts} attempts`);
+		this.name = "CompactionNoopError";
+	}
+}
+
 function localPreflightModelKey(opRef: string): string {
 	return `${LOCAL_PREFLIGHT_MODEL_PREFIX}${opRef}`;
 }
@@ -791,6 +800,51 @@ interface UnresolvedCompaction {
 	readonly attempts: number;
 	/** A barrier run was written behind the unresolved one and has no answer yet. */
 	readonly barrier: boolean;
+}
+
+/**
+ * Consecutive compactions on one session that did not reduce its context before
+ * the origin stops retrying there and moves to a fresh session.
+ */
+export const COMPACTION_NOOP_ATTEMPTS = 2;
+
+/** Durable compaction effect state for one origin's session. */
+interface CompactionEffectState {
+	readonly sessionId: string;
+	/** Consecutive confirmed non-reducing compactions on this session. */
+	readonly noops: number;
+	/** Tokens before an unverified run, cleared once the next context reading is compared. */
+	readonly pendingTokensBefore?: number;
+}
+
+function compactionEffectKey(originKey: string): string {
+	return `compaction-effect:${originKey}`;
+}
+
+function parseCompactionEffectState(value: string | undefined): CompactionEffectState | undefined {
+	if (value === undefined) return undefined;
+	try {
+		const record = JSON.parse(value) as Partial<CompactionEffectState>;
+		if (
+			record === null ||
+			typeof record !== "object" ||
+			typeof record.sessionId !== "string" ||
+			record.sessionId === "" ||
+			!Number.isSafeInteger(record.noops) ||
+			(record.noops as number) < 0 ||
+			(record.pendingTokensBefore !== undefined &&
+				(typeof record.pendingTokensBefore !== "number" ||
+					!Number.isFinite(record.pendingTokensBefore) ||
+					record.pendingTokensBefore < 0))
+		)
+			return undefined;
+		return {
+			sessionId: record.sessionId,
+			noops: record.noops as number,
+			...(record.pendingTokensBefore === undefined ? {} : { pendingTokensBefore: record.pendingTokensBefore }),
+		};
+	} catch {}
+	return undefined;
 }
 
 /** A value that is not a record (a bare session id) holds that session with nothing counted yet. */
@@ -2217,10 +2271,14 @@ export class PersonaSessionManager {
 			if (failure?.status === "rejected") throw failure.reason;
 			return results.flatMap((result) => (result.status === "fulfilled" ? [result.value] : []));
 		} finally {
-			if (actors.length > 0)
+			if (actors.length > 0) {
+				const probes = turns.reduce((sum, turn) => sum + turn.readCount, 0);
+				const handedOn = turns.filter((turn) => turn.handedOn).length;
 				this.#log(
-					`persona_recovery_sweep driver=${driver} origins=${actors.length} started=${started.length} deferred=${deferred} probes=${turns.reduce((sum, turn) => sum + turn.readCount, 0)} handed_on=${turns.filter((turn) => turn.handedOn).length} duration_ms=${this.#now() - startedAt}`,
+					`persona_recovery_sweep driver=${driver} origins=${actors.length} started=${started.length} deferred=${deferred} probes=${probes} handed_on=${handedOn} duration_ms=${this.#now() - startedAt}`,
+					probes === 0 && deferred === 0 ? "debug" : "info",
 				);
+			}
 		}
 	}
 
@@ -5189,17 +5247,21 @@ class OriginActor {
 		opRef: string,
 		error: unknown,
 	): Promise<void> {
-		// A compaction left unresolved past the bound moves the origin to a fresh
-		// session, like an escalated unresolved hold: the turn was never sent, so it
-		// goes there, and the old host and its stuck controls are ended.
-		const escalated = error instanceof CompactionUnresolvedError && error.escalate ? error : undefined;
-		const escalate = escalated !== undefined;
+		// A compaction left unresolved past the bound, or one that repeatedly
+		// succeeds without reducing context, moves the origin to a fresh session:
+		// the turn was never sent into it, so it goes there, and the old host and
+		// its stuck controls are ended.
+		const escalatedUnresolved = error instanceof CompactionUnresolvedError && error.escalate ? error : undefined;
+		const escalatedNoop = error instanceof CompactionNoopError && error.escalate ? error : undefined;
+		const escalate = escalatedUnresolved !== undefined || escalatedNoop !== undefined;
+		const attempts = escalatedUnresolved?.attempts ?? escalatedNoop?.attempts ?? 0;
 		const sessionGone = escalate || (await this.#sessionProvablyGone(sessionId, error));
 		// Read before the requeue, which unlinks the trigger from its op-ref.
-		const triggerId = escalate ? this.#manager.database.inbox.turnRow(opRef)?.message_id : undefined;
+		const triggerId = escalatedUnresolved ? this.#manager.database.inbox.turnRow(opRef)?.message_id : undefined;
 		const { attempt, nextEpoch } = this.#manager.database.transaction((tx) => {
 			if (escalate) {
 				this.#manager.database.core.metaDelete(unresolvedCompactionKey(this.originKey));
+				this.#manager.database.core.metaDelete(compactionEffectKey(this.originKey));
 				if (triggerId !== undefined)
 					this.#manager.database.core.metaSet(compactionNoticeKey(this.originKey, opRef), triggerId);
 			}
@@ -5208,14 +5270,16 @@ class OriginActor {
 				nextEpoch: sessionGone ? this.#manager.database.bindings.rotateEpoch(tx, this.originKey) : undefined,
 			};
 		});
-		if (escalated) {
+		if (escalate) {
 			this.#manager.log(
-				`persona_compaction_escalated origin=${this.originKey} epoch=${epoch} nextEpoch=${nextEpoch} opRef=${opRef} session=${sessionId} attempts=${escalated.attempts} action=fresh_session`,
+				`persona_compaction_escalated origin=${this.originKey} epoch=${epoch} nextEpoch=${nextEpoch} opRef=${opRef} session=${sessionId} attempts=${attempts}${escalatedNoop ? " reason=noop" : ""} action=fresh_session`,
 				"warn",
 			);
-			// The notice goes first: ending the host can take seconds.
-			await this.#emitCompactionNotices();
-			await this.#terminateRetiredSession(sessionId, "compaction_unresolved");
+			if (escalatedUnresolved) {
+				// The notice goes first: ending the host can take seconds.
+				await this.#emitCompactionNotices();
+			}
+			await this.#terminateRetiredSession(sessionId, escalatedNoop ? "compaction_noop" : "compaction_unresolved");
 			await this.#dispatchNext();
 			return;
 		}
@@ -5974,6 +6038,12 @@ class OriginActor {
 			const sessionId = held.bound_session_id ?? this.#manager.database.inbox.turnRow(opRef ?? "")?.bound_session_id;
 			if (!opRef || epoch === null || !sessionId) continue;
 			const clientRef = steerClientRef(this.#manager.instanceId, this.originKey, epoch, held.message_id);
+			if (this.#manager.port.supportsLiveSteer === false) {
+				this.#manager.database.transaction((tx) =>
+					this.#manager.database.inbox.steerRefused(tx, held.message_id, opRef),
+				);
+				continue;
+			}
 			try {
 				await this.#manager.port.steer({
 					sessionId,
@@ -6299,6 +6369,10 @@ class OriginActor {
 		)
 			return;
 		if (this.#deferredSteerOpRef === current.turn.opRef) return;
+		// A transport without live steering (agy per-turn) cannot inject into the
+		// running turn: leave follow-ups pending for the next turn instead of
+		// issuing a guaranteed refusal and an error log.
+		if (this.#manager.port.supportsLiveSteer === false) return;
 		// A turn in recovery_hold (operation_state_unknown or past stall threshold)
 		// must not absorb new inbound as steers; new inbound must remain pending so it
 		// can start a fresh trigger turn. This ensures mentions and other new messages
@@ -6334,6 +6408,7 @@ class OriginActor {
 	}
 
 	async #steerRow(current: BoundTurn, row: InboundMessageRow): Promise<boolean> {
+		if (this.#manager.port.supportsLiveSteer === false) return false;
 		// turn.steer is text-only; uncertain persisted image data stays queued as well.
 		if (hasPersistedImages(row.images_json)) return false;
 		if (
@@ -6988,7 +7063,10 @@ class OriginActor {
 			};
 		this.#observer.tail?.setObserving(true);
 		if (touchHost) this.#touchHost(sessionId);
-		this.#manager.log(`agent_run_observer_open origin=${this.originKey} session=${sessionId} reason=${reason}`);
+		this.#manager.log(
+			`agent_run_observer_open origin=${this.originKey} session=${sessionId} reason=${reason}`,
+			reason === "discovery" ? "debug" : "info",
+		);
 	}
 
 	async #closeObserver(reason: string): Promise<void> {
@@ -7000,6 +7078,7 @@ class OriginActor {
 		if (this.#current?.tail !== observer.tail) await observer.tail?.close();
 		this.#manager.log(
 			`agent_run_observer_closed origin=${this.originKey} session=${observer.sessionId} reason=${reason}`,
+			observer.discovery === true && !observer.active && observer.firstEndAt === undefined ? "debug" : "info",
 		);
 	}
 
@@ -8818,6 +8897,12 @@ class OriginActor {
 		// the operator - never dispatched as a new turn, never silently dropped.
 		for (const held of this.#manager.database.inbox.steersHeld(bound.turn.opRef)) {
 			const clientRef = steerClientRef(this.#manager.instanceId, this.originKey, bound.epoch, held.message_id);
+			if (this.#manager.port.supportsLiveSteer === false) {
+				this.#manager.database.transaction((tx) =>
+					this.#manager.database.inbox.steerRefused(tx, held.message_id, bound.turn.opRef),
+				);
+				continue;
+			}
 			try {
 				await this.#manager.port.steer({
 					sessionId: bound.sessionId,
@@ -8984,6 +9069,14 @@ class OriginActor {
 			held = undefined;
 		}
 		const unresolved = held !== undefined;
+		// Durable across restarts: the effect of the last compaction on this session
+		// and how many consecutive runs failed to reduce its context.
+		const effectKey = compactionEffectKey(this.originKey);
+		let effect = parseCompactionEffectState(database.core.metaGet(effectKey));
+		if (effect !== undefined && effect.sessionId !== sessionId) {
+			database.core.metaDelete(effectKey);
+			effect = undefined;
+		}
 		let usage: SessionContextUsage | undefined;
 		try {
 			usage = await this.#manager.port.contextUsage?.({ sessionId, repo: this.#manager.repo, relay: tail });
@@ -8993,6 +9086,38 @@ class OriginActor {
 				`persona_context_unreadable origin=${this.originKey} session=${sessionId} detail=${safeDiagnostic(error)}`,
 			);
 			if (!unresolved) return { compacted: false };
+		}
+		// Verify an earlier unverified run against the first readable context after
+		// it. A non-reducing run is a noop, not a success; repeated noops rotate.
+		if (effect?.pendingTokensBefore !== undefined && usage !== undefined) {
+			const tokensBefore = effect.pendingTokensBefore;
+			// Backends such as agy can only sample context at the end of a turn, so
+			// this sample already includes the turn that followed the compaction.
+			// Discount that turn's own estimated additions before comparing: an
+			// effective compaction must not be logged as a noop just because the
+			// next turn grew the context by as much or more than it removed.
+			const turnTokensAdded = usage.turnTokensAdded ?? 0;
+			const comparedTokens = usage.tokens - turnTokensAdded;
+			if (comparedTokens < tokensBefore) {
+				database.core.metaDelete(effectKey);
+				effect = undefined;
+				this.#manager.log(
+					`persona_compaction_verified origin=${this.originKey} epoch=${epoch} session=${sessionId} opRef=${opRef} tokens_before=${tokensBefore} tokens_after=${usage.tokens}${turnTokensAdded > 0 ? ` turn_tokens=${turnTokensAdded}` : ""} evidence=tokens_reduced status=succeeded`,
+				);
+			} else {
+				const noops = effect.noops + 1;
+				this.#manager.log(
+					`persona_compaction_noop origin=${this.originKey} epoch=${epoch} session=${sessionId} opRef=${opRef} tokens_before=${tokensBefore} tokens_after=${usage.tokens}${turnTokensAdded > 0 ? ` turn_tokens=${turnTokensAdded}` : ""} noops=${noops}`,
+					"warn",
+				);
+				if (noops >= COMPACTION_NOOP_ATTEMPTS) {
+					database.core.metaDelete(effectKey);
+					throw new CompactionNoopError(noops);
+				}
+				const nextEffect: CompactionEffectState = { sessionId, noops };
+				database.core.metaSet(effectKey, JSON.stringify(nextEffect));
+				effect = nextEffect;
+			}
 		}
 		const belowLine = usage !== undefined && usage.tokens < PERSONA_COMPACTION_TOKENS;
 		if (unresolved && belowLine) {
@@ -9022,14 +9147,32 @@ class OriginActor {
 			JSON.stringify(held ? { ...held, barrier: true } : { sessionId, attempts: 0, barrier: false }),
 		);
 		const startedAt = this.#manager.now();
-		const { status, code, outcomeUnknown, answered } = await this.#manager.port.runCompaction({
-			sessionId,
-			repo: this.#manager.repo,
-			originKey: this.originKey,
-			relay: tail,
-		});
+		const { status, code, detail, outcomeUnknown, answered, effectUnverified } = await this.#manager.port.runCompaction(
+			{
+				sessionId,
+				repo: this.#manager.repo,
+				originKey: this.originKey,
+				relay: tail,
+			},
+		);
+		let effectiveStatus: string = status;
+		let noops = effect?.noops ?? 0;
+		if (status === "succeeded" && usage !== undefined && effectUnverified === true) {
+			// The backend only reported exit/completion; the next context reading
+			// must prove the run actually reduced tokens before it is a success.
+			effectiveStatus = "pending";
+			const pendingEffect: CompactionEffectState = { sessionId, noops, pendingTokensBefore: usage.tokens };
+			database.core.metaSet(effectKey, JSON.stringify(pendingEffect));
+			effect = pendingEffect;
+		} else if (status === "succeeded") {
+			// A backend that reports completion (gjc compaction.run) is its own
+			// proof; clear any earlier pending/noop state for this session.
+			if (effect !== undefined) database.core.metaDelete(effectKey);
+			effect = undefined;
+			noops = 0;
+		}
 		this.#manager.log(
-			`persona_compaction origin=${this.originKey} epoch=${epoch} session=${sessionId} opRef=${opRef} tokens=${usage?.tokens ?? "unknown"} status=${status}${code ? ` code=${code}` : ""}${outcomeUnknown ? " outcome=unknown" : ""}${unresolved ? " after=unresolved" : ""} elapsedMs=${this.#manager.now() - startedAt}`,
+			`persona_compaction origin=${this.originKey} epoch=${epoch} session=${sessionId} opRef=${opRef} tokens=${usage?.tokens ?? "unknown"} status=${effectiveStatus}${code ? ` code=${code}` : ""}${detail ? ` detail=${safeDiagnostic(detail)}` : ""}${outcomeUnknown ? " outcome=unknown" : ""}${unresolved ? " after=unresolved" : ""}${effectiveStatus === "pending" ? " evidence=unverified" : ""} elapsedMs=${this.#manager.now() - startedAt}`,
 		);
 		// Behind an unresolved run, only the host dispatcher's answer to this run
 		// proves the earlier one is over (gjc orders them): a refusal before
@@ -9046,10 +9189,9 @@ class OriginActor {
 				unresolved && outcomeUnknown === true,
 				code,
 			);
-		// Answered, or a first run that never reached the host (refused before
-		// dispatch, frame never written): nothing is left compacting.
-		// For compacted results the caller releases the fence after recording intent.
-		if (status === "succeeded") return { compacted: true };
+		// The run is answered and nothing compacting remains, but an unverified
+		// backend still owes its post-run context reading; the send goes ahead.
+		if (effectiveStatus === "pending" || status === "succeeded") return { compacted: true };
 		if (unresolved) {
 			const result = await this.#contextAfterBarrier(sessionId, epoch, opRef, tail);
 			if (!result.compacted) database.core.metaDelete(unresolvedKey);
