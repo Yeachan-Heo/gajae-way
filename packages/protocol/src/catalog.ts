@@ -64,6 +64,44 @@ export interface AdapterOwnersResult {
 }
 
 /**
+ * `gateway.adapterRecovery`: an authenticated adapter reports the end of a
+ * recovery pass so the gateway can admit legacy Discord parent-channel roots
+ * after thread-origin reconciliation had its chance. The platform must match
+ * the connection's declared platform. `complete: false` records progress
+ * without releasing the hold and returns one frame-bounded page of pending
+ * roots; pass the previous result's `nextCursor` back as `cursor` until
+ * `nextCursor` is absent. A failed or replaced query page is not completion.
+ */
+export interface AdapterRecoveryParams {
+	readonly platform: string;
+	readonly complete: boolean;
+	/**
+	 * Last pending-root message id already received from the previous page.
+	 * Only valid with `complete: false` on a coordinating Discord connection.
+	 */
+	readonly cursor?: string;
+}
+
+/** A startup-held legacy Discord parent-channel root still awaiting thread reconciliation. */
+export interface PendingLegacyThreadRoot {
+	readonly messageId: string;
+	readonly channelId: string;
+}
+
+export interface AdapterRecoveryResult {
+	readonly recorded: true;
+	/**
+	 * Startup legacy roots still pending under their parent-channel origin for
+	 * this page, ordered by message id. Returned to a coordinating Discord
+	 * adapter (normally on complete: false) so recovery can reconcile roots the
+	 * persisted watermark already skipped.
+	 */
+	readonly pendingThreadRoots?: readonly PendingLegacyThreadRoot[];
+	/** Last message id in this page when more pending roots remain; `cursor` for the next query. */
+	readonly nextCursor?: string;
+}
+
+/**
  * Maximum pre-listener startup window after acquiring the gateway lease. Covers
  * the two bounded broker waits (10 minutes each) plus boot overhead while still
  * bounding a stalled pre-bind startup: status probes fail past it and the
@@ -270,11 +308,26 @@ export interface ChatPreflightResult {
 	readonly engaged: boolean;
 }
 
+/** One earlier message attached to a trigger as read-only reference history. */
+export interface ChatHistoryEntry {
+	/** Platform message id; unchanged so normal delivery still handles the message. */
+	readonly messageId: string;
+	readonly authorId?: string;
+	readonly authorName?: string;
+	readonly authorIsBot?: boolean;
+	/** Existing text body (attachment descriptions included; image bytes excluded). */
+	readonly body: string;
+	/** Platform event time as an ISO timestamp. */
+	readonly receivedAt: string;
+}
+
 export interface ChatSendParams {
 	readonly origin: OriginRef;
 	readonly text: string;
 	/** Prepared, bounded JPEG images attached to the prompt. */
 	readonly images?: readonly PromptImage[];
+	/** Read-only history of earlier messages in a thread this trigger joined. */
+	readonly history?: readonly ChatHistoryEntry[];
 	/** Stable platform message id for idempotent live/backfill ingestion. */
 	readonly messageId?: string;
 	/** Discord backfill may acknowledge a completed message despite changed image bytes. */
@@ -2058,6 +2111,7 @@ export interface VerbCatalogV01 {
 	 * (revocation; lookup failures resolve undefined, never a stale set).
 	 */
 	"gateway.adapterOwners": { params: AdapterOwnersParams; result: AdapterOwnersResult };
+	"gateway.adapterRecovery": { params: AdapterRecoveryParams; result: AdapterRecoveryResult };
 	"gateway.reloadConfig": { params: undefined; result: ConfigReloadResult };
 	"chat.send": { params: ChatSendParams; result: ChatSendResult };
 	"chat.preflight": { params: ChatPreflightParams; result: ChatPreflightResult };
@@ -2192,6 +2246,7 @@ export const VERBS_V01 = [
 	"gateway.restart.terminalDeliveries",
 	"gateway.restart.cancel",
 	"gateway.adapterOwners",
+	"gateway.adapterRecovery",
 	"chat.send",
 	"chat.preflight",
 	"chat.edit",

@@ -199,6 +199,43 @@ test("agy cutover accepts a symlinked configured stateDir by comparing canonical
 	}
 });
 
+test("agy cutover creates a fresh configured state directory before canonicalizing", async () => {
+	const root = await mkdtemp(join(tmpdir(), "gajaeway-cutover-agy-fresh-"));
+	homes.push(root);
+	const home = join(root, "home");
+	const oldState = join(root, "old-state");
+	const targetState = join(root, "broker", "agy");
+	await Promise.all([mkdir(home), mkdir(oldState)]);
+	await writeFile(
+		join(home, "config.json"),
+		JSON.stringify({ schemaVersion: 1, engine: "agy", agy: { stateDir: targetState } }),
+	);
+	const config = await loadConfig({ home });
+	const layout = homeLayout(home);
+	const database = await Store.open(layout.db, { canonicalAgentDir: await realpath(oldState) });
+	database.close();
+	const log = console.log;
+	const error = console.error;
+	console.log = () => {};
+	console.error = () => {};
+	try {
+		expect(await runCutover({ config, agentDir: targetState })).toBe(0);
+	} finally {
+		console.log = log;
+		console.error = error;
+	}
+	expect((await lstat(targetState)).isDirectory()).toBe(true);
+	const current = await Store.openReadonly(layout.db);
+	try {
+		expect(current.bindings.authority).toEqual({
+			canonicalAgentDir: await realpath(targetState),
+			identity: `agy:${await realpath(targetState)}`,
+		});
+	} finally {
+		current.close();
+	}
+});
+
 test("agy cutover updates the configured non-default dbPath instead of the home-default database", async () => {
 	const root = await mkdtemp(join(tmpdir(), "gajaeway-cutover-agy-dbpath-"));
 	homes.push(root);

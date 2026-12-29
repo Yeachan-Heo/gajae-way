@@ -3,13 +3,22 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { ImagePreparationBudget } from "@gajae-gateway/images";
+import { encodeFrame, MAX_FRAME_BYTES, originKey, PROFILE_VERSION, ProtocolError } from "@gajae-gateway/protocol";
 import {
 	createDiscordImagePreparer,
 	DiscordImagePreparationError,
 	type prepareDiscordImages,
 } from "../src/attachments";
 import type { DiscordInboundMessage } from "../src/main";
-import { decideInbound, describeMessageEdit, LruSet, monitorFailureDecision, ReconnectingGateway } from "../src/main";
+import {
+	createDiscordMessageCreateHandler,
+	decideInbound,
+	describeMessageEdit,
+	JoinedThreadHistoryCache,
+	LruSet,
+	monitorFailureDecision,
+	ReconnectingGateway,
+} from "../src/main";
 import {
 	classifyRecoveryFailure,
 	loadRecoveryCursors,
@@ -73,7 +82,10 @@ function message(id: string, overrides: Partial<DiscordInboundMessage> = {}): Di
 	} as DiscordInboundMessage;
 }
 
-/** Fake Discord channel: paginates forward from `after`, ascending by id, like the REST API. */
+/**
+ * Fake Discord channel: forward-paginates from `after` (ascending) for recovery,
+ * and returns the newest page (descending, like the REST API) when no cursor is given.
+ */
 function fakeChannel(
 	all: DiscordInboundMessage[],
 ): RecoverableChannel & { fetches: Array<{ after?: string; limit?: number; message?: string; force?: boolean }> } {
@@ -88,12 +100,11 @@ function fakeChannel(
 					if (!found) throw Object.assign(new Error("Unknown Message"), { code: 10008 });
 					return found as never;
 				}
-				const after = options.after ?? "0";
-				const limit = options.limit ?? all.length;
-				return all
-					.filter((m) => BigInt(m.id) > BigInt(after))
-					.sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : 1))
-					.slice(0, limit);
+				const ascending = [...all].sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : 1));
+				if (options.after !== undefined) {
+					return ascending.filter((m) => BigInt(m.id) > BigInt(options.after as string)).slice(0, options.limit);
+				}
+				return ascending.slice(-(options.limit ?? all.length)).reverse();
 			},
 		},
 	} as never;
@@ -744,14 +755,15 @@ afterEach(() => {
 	for (const gateway of gateways.splice(0)) gateway.cancelRecoveryRetry();
 });
 
-/** Fake gateway client + one fake Discord channel behind a real ReconnectingGateway. */
-function wiredGateway(
-	channel: RecoverableChannel,
+/** Fake gateway client + custom Discord channel fetch behind a real ReconnectingGateway. */
+function gatewayWithDiscord(
+	discord: { channels: { fetch: (id: string) => Promise<unknown> } },
 	client: { request: (verb: string, params?: unknown) => Promise<unknown> },
 	cursorPath: string,
 	channels: Record<string, Record<string, never>> = { "channel-1": {} },
 	getBotUser: () => unknown = () => bot,
 	prepareImages?: typeof prepareDiscordImages,
+	joinedThreadHistoryMaxBytes?: number,
 	statusIdentity: string | null = "test-db",
 ): ReconnectingGateway {
 	const request = async (verb: string, params?: unknown) => {
@@ -760,7 +772,7 @@ function wiredGateway(
 	};
 	const gateway = new ReconnectingGateway(
 		"socket",
-		{ channels: { fetch: async () => channel } },
+		discord as never,
 		{ tokenFile: "token", token: "redacted", configPath: "config", channels } as never,
 		undefined,
 		undefined,
@@ -771,9 +783,137 @@ function wiredGateway(
 		undefined,
 		undefined,
 		prepareImages,
+		joinedThreadHistoryMaxBytes,
 	);
 	gateways.push(gateway);
 	return gateway;
+}
+
+/** Fake gateway client + one fake Discord channel behind a real ReconnectingGateway. */
+function wiredGateway(
+	channel: RecoverableChannel,
+	client: { request: (verb: string, params?: unknown) => Promise<unknown> },
+	cursorPath: string,
+	channels: Record<string, Record<string, never>> = { "channel-1": {} },
+	getBotUser: () => unknown = () => bot,
+	prepareImages?: typeof prepareDiscordImages,
+	joinedThreadHistoryMaxBytesOrStatus?: number | null,
+): ReconnectingGateway {
+	return gatewayWithDiscord(
+		{ channels: { fetch: async () => channel } },
+		client,
+		cursorPath,
+		channels,
+		getBotUser,
+		prepareImages,
+		typeof joinedThreadHistoryMaxBytesOrStatus === "number" ? joinedThreadHistoryMaxBytesOrStatus : undefined,
+		joinedThreadHistoryMaxBytesOrStatus === null ? null : "test-db",
+	);
+}
+
+function joinRaceTrigger(id: string, content = `<@${bot.id}> check the thread`) {
+	const trigger = message(id, { content });
+	(trigger as unknown as { startThread: () => Promise<{ id: string }> }).startThread = async () => {
+		throw Object.assign(new Error("Thread already created"), { code: 160004 });
+	};
+	return trigger;
+}
+
+function gatewayDiscoveredRootFixture(options: {
+	readonly cursorPath: string;
+	readonly channelId: string;
+	readonly rootId: string;
+	readonly childId: string;
+	readonly now: number;
+	readonly parentMessages: DiscordInboundMessage[];
+	readonly delivered: string[];
+	readonly pendingRoots?: () => ReadonlyArray<{ readonly messageId: string; readonly channelId: string }>;
+	readonly rootError?: () => Error | undefined;
+	readonly channelError?: () => Error | undefined;
+	readonly onRootAttempt?: () => void;
+}) {
+	const { channelId, rootId, childId, now, parentMessages, delivered } = options;
+	const parent = fakeChannel(parentMessages);
+	const thread = Object.assign(fakeChannel([]), { id: rootId, parentId: channelId });
+	const client = {
+		negotiatedCapabilities: ["chat.thread-root-reconcile"],
+		request: async (verb: string, params?: unknown) => {
+			if (verb === "gateway.adapterRecovery") {
+				return (params as { readonly complete?: boolean }).complete === true
+					? { recorded: true }
+					: { recorded: true, pendingThreadRoots: options.pendingRoots?.() ?? [] };
+			}
+			if (verb !== "chat.send") return {};
+			const id = (params as ChatSendParamsLite).messageId as string;
+			if (id === rootId) {
+				const failure = options.rootError?.();
+				if (failure) {
+					options.onRootAttempt?.();
+					throw failure;
+				}
+			}
+			delivered.push(id);
+			return { engaged: true, turnId: "turn-1" };
+		},
+	};
+	const gateway = gatewayWithDiscord(
+		{
+			channels: {
+				fetch: async (id: string) => {
+					if (id === channelId) {
+						const failure = options.channelError?.();
+						if (failure) throw failure;
+						return parent;
+					}
+					return id === rootId ? thread : undefined;
+				},
+			},
+		},
+		client as never,
+		options.cursorPath,
+		{ "channel-1": {} },
+		() => bot,
+	);
+	const handler = createDiscordMessageCreateHandler(gateway, {
+		getBotUser: () => bot,
+		channels: { "channel-1": {} },
+		voice: undefined,
+		prepareImages: async () => ({ images: [] }),
+	});
+	const root = Object.assign(
+		message(rootId, {
+			content: `<@${bot.id}> root`,
+			author: { id: "human-1" },
+			channel: { id: channelId, name: "hidden" } as never,
+			mentions: { has: (user: unknown) => user === bot },
+		}),
+		{ createdTimestamp: now - 60_001 },
+	);
+	const child = Object.assign(
+		message(childId, {
+			content: `ping <@${bot.id}> child`,
+			author: { id: "human-1" },
+			channel: { id: rootId, type: 11, parentId: channelId } as never,
+			mentions: { has: (user: unknown) => user === bot },
+		}),
+		{ createdTimestamp: now - 30_000 },
+	);
+	return { gateway, handler, root, child };
+}
+
+function nonEngagingReply(
+	id: string,
+	content: string,
+	triggerId: string,
+	overrides: Partial<DiscordInboundMessage> = {},
+): DiscordInboundMessage {
+	return message(id, {
+		content,
+		author: { id: "helper-bot", bot: true },
+		channel: { id: triggerId, type: 11, parentId: "channel-1" } as never,
+		mentions: { has: () => false },
+		...overrides,
+	});
 }
 
 /**
@@ -1663,6 +1803,2293 @@ test("recovery-first mention still creates one thread while a live duplicate ski
 	} finally {
 		release();
 	}
+});
+
+type ChatHistoryEntryLite = {
+	readonly messageId: string;
+	readonly authorId?: string;
+	readonly authorName?: string;
+	readonly authorIsBot?: boolean;
+	readonly body: string;
+	readonly receivedAt: string;
+};
+
+type ChatSendParamsLite = {
+	readonly messageId?: string;
+	readonly origin?: unknown;
+	readonly engagement?: { readonly contextOnly?: boolean; readonly mentioned?: boolean };
+	readonly history?: readonly ChatHistoryEntryLite[];
+	readonly images?: readonly unknown[];
+};
+
+function framedChatSend(params: unknown): string {
+	return encodeFrame({ v: PROFILE_VERSION, type: "request", id: "0", verb: "chat.send", params });
+}
+
+/** Fake SDK client that enforces the real frame limit before acknowledging a send. */
+function framedGateway(
+	channel: RecoverableChannel,
+	cursorPath: string,
+): { readonly gateway: ReconnectingGateway; readonly attempts: ChatSendParamsLite[] } {
+	const attempts: ChatSendParamsLite[] = [];
+	const gateway = wiredGateway(
+		channel,
+		{
+			request: async (verb, params) => {
+				if (verb !== "chat.send") return {};
+				attempts.push(params as ChatSendParamsLite);
+				framedChatSend(params);
+				return { engaged: true, turnId: "turn-1" };
+			},
+		},
+		cursorPath,
+	);
+	return { gateway, attempts };
+}
+
+test("joined-thread history snapshot attaches existing replies to the trigger without acking them", async () => {
+	const cursorPath = join(home, "joined-thread-snapshot", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const helperId = snowflakeFromTimestamp(now - 50_000);
+	const followUpId = snowflakeFromTimestamp(now - 40_000);
+	const mentionId = snowflakeFromTimestamp(now - 30_000);
+	const trigger = joinRaceTrigger(triggerId);
+	const helperReply = Object.assign(nonEngagingReply(helperId, "helper reply", triggerId), {
+		createdTimestamp: now - 50_000,
+	});
+	const followUp = Object.assign(
+		nonEngagingReply(followUpId, "human follow up", triggerId, {
+			author: { id: "human-2", username: "bob" },
+		}),
+		{ createdTimestamp: now - 40_000 },
+	);
+	const mention = Object.assign(
+		nonEngagingReply(mentionId, `<@${bot.id}> also fix`, triggerId, {
+			author: { id: "human-1", username: "alice" },
+			mentions: { has: (user: unknown) => user === bot },
+		}),
+		{ createdTimestamp: now - 30_000 },
+	);
+	const thread = Object.assign(fakeChannel([helperReply, followUp, mention]), {
+		id: triggerId,
+		parentId: "channel-1",
+	});
+	const requests: Array<{ verb: string; params?: unknown }> = [];
+	const gateway = wiredGateway(
+		thread,
+		{
+			request: async (verb, params) => {
+				requests.push({ verb, params });
+				return { engaged: true, turnId: "turn-1" };
+			},
+		},
+		cursorPath,
+	);
+	const engagement = decideInbound(trigger, bot, undefined);
+	if (!engagement) throw new Error("expected mention engagement");
+	const origin = await gateway.prepareThreadOrigin(trigger, engagement, channelOrigin);
+	expect(origin).toMatchObject({ kind: "thread", conversationId: triggerId, parentId: "channel-1" });
+	const sent = await gateway.requestInboundResult(triggerId, origin, trigger.content, engagement);
+	expect(sent.verdict).toBe("acked");
+	// Existing replies are reference history for the trigger; none of them is
+	// preflighted or acknowledged as a context-only send.
+	expect(requests.map((request) => request.verb)).toEqual(["chat.send"]);
+	const params = requests[0]?.params as ChatSendParamsLite;
+	expect(params.messageId).toBe(triggerId);
+	expect(params.engagement?.contextOnly).not.toBe(true);
+	expect(params.history?.map((entry) => entry.messageId)).toEqual([helperId, followUpId, mentionId]);
+	expect(params.history?.[0]).toMatchObject({
+		messageId: helperId,
+		authorId: "helper-bot",
+		authorIsBot: true,
+		body: "helper reply",
+		receivedAt: new Date(now - 50_000).toISOString(),
+	});
+	expect(params.history?.[1]).toMatchObject({ messageId: followUpId, authorName: "bob", body: "human follow up" });
+});
+
+test("joined-thread history keeps image replies as text while normal delivery still sends the image", async () => {
+	const cursorPath = join(home, "joined-thread-image-history", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const imageId = snowflakeFromTimestamp(now - 30_000);
+	const trigger = joinRaceTrigger(triggerId);
+	const imageReply = Object.assign(
+		nonEngagingReply(imageId, "see attached", triggerId, {
+			author: { id: "human-2", username: "bob" },
+			attachments: [{ name: "photo.png", contentType: "image/png", url: "https://cdn.discordapp.com/photo" }],
+		}),
+		{ createdTimestamp: now - 30_000 },
+	);
+	const thread = Object.assign(fakeChannel([imageReply]), { id: triggerId, parentId: "channel-1" });
+	const snapshotRequests: Array<{ verb: string; params?: unknown }> = [];
+	const gateway = wiredGateway(
+		thread,
+		{
+			request: async (verb, params) => {
+				snapshotRequests.push({ verb, params });
+				return { engaged: true, turnId: "turn-1" };
+			},
+		},
+		cursorPath,
+	);
+	const engagement = decideInbound(trigger, bot, undefined);
+	if (!engagement) throw new Error("expected mention engagement");
+	const origin = await gateway.prepareThreadOrigin(trigger, engagement, channelOrigin);
+	await gateway.requestInboundResult(triggerId, origin, trigger.content, engagement);
+	const triggerSend = snapshotRequests.find(
+		(request) => request.verb === "chat.send" && (request.params as ChatSendParamsLite).messageId === triggerId,
+	)?.params as ChatSendParamsLite;
+	expect(triggerSend.history).toHaveLength(1);
+	expect(triggerSend.history?.[0]?.body).toContain("[image");
+	expect(triggerSend.history?.[0]?.body).toContain("photo.png");
+	expect(triggerSend.history?.[0]?.body).toContain("see attached");
+	expect((triggerSend.history?.[0] as { images?: unknown } | undefined)?.images).toBeUndefined();
+
+	// The same reply still arrives through normal thread recovery with its image attached.
+	const recoverySends: ChatSendParamsLite[] = [];
+	const recovery = gatewayWithDiscord(
+		{ channels: { fetch: async () => thread } },
+		{
+			request: async (verb, params) => {
+				if (verb === "chat.send") recoverySends.push(params as ChatSendParamsLite);
+				return { engaged: true, turnId: "turn-image" };
+			},
+		},
+		join(home, "joined-thread-image-delivery", "recovery-cursor.json"),
+		{ [triggerId]: {} },
+		() => bot,
+		async () => ({ images: [{ data: "AQ==", mimeType: "image/jpeg" as const }] }),
+	);
+	await recovery.recoverMissedMessages();
+	expect(recoverySends).toHaveLength(1);
+	expect(recoverySends[0]?.messageId).toBe(imageId);
+	expect(recoverySends[0]?.images).toEqual([{ data: "AQ==", mimeType: "image/jpeg" }]);
+	expect(recoverySends[0]?.history).toBeUndefined();
+});
+
+test("an image reply with more than four images stays in history without blocking the trigger", async () => {
+	const cursorPath = join(home, "joined-thread-many-images", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const imageId = snowflakeFromTimestamp(now - 30_000);
+	const trigger = joinRaceTrigger(triggerId);
+	const imageReply = Object.assign(
+		nonEngagingReply(imageId, "too many images", triggerId, {
+			attachments: Array.from({ length: 5 }, (_, index) => ({
+				name: `photo-${index}.png`,
+				contentType: "image/png",
+				url: `https://cdn.discordapp.com/photo-${index}`,
+			})),
+		}),
+		{ createdTimestamp: now - 30_000 },
+	);
+	const thread = Object.assign(fakeChannel([imageReply]), { id: triggerId, parentId: "channel-1" });
+	let preparedHistory = false;
+	const requests: ChatSendParamsLite[] = [];
+	const gateway = wiredGateway(
+		thread,
+		{
+			request: async (verb, params) => {
+				if (verb === "chat.send") requests.push(params as ChatSendParamsLite);
+				return { engaged: true, turnId: "turn-1" };
+			},
+		},
+		cursorPath,
+		undefined,
+		() => bot,
+		async (inbound) => {
+			if ((inbound as { id?: string }).id === imageId) preparedHistory = true;
+			return { images: [] };
+		},
+	);
+	const engagement = decideInbound(trigger, bot, undefined);
+	if (!engagement) throw new Error("expected mention engagement");
+	const origin = await gateway.prepareThreadOrigin(trigger, engagement, channelOrigin);
+	await gateway.requestInboundResult(triggerId, origin, trigger.content, engagement);
+	expect(preparedHistory).toBe(false);
+	expect(requests).toHaveLength(1);
+	expect(requests[0]?.messageId).toBe(triggerId);
+	expect(requests[0]?.history).toHaveLength(1);
+	expect(requests[0]?.history?.[0]?.body).toContain("photo-0.png");
+	expect(requests[0]?.history?.[0]?.body).toContain("photo-4.png");
+});
+
+test("a transient history fetch failure retries in-call and includes the snapshot", async () => {
+	const cursorPath = join(home, "joined-thread-transient-fetch", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const replyId = snowflakeFromTimestamp(now - 30_000);
+	const trigger = joinRaceTrigger(triggerId);
+	const reply = Object.assign(nonEngagingReply(replyId, "helper reply", triggerId), {
+		createdTimestamp: now - 30_000,
+	});
+	const thread = Object.assign(fakeChannel([reply]), { id: triggerId, parentId: "channel-1" });
+	let threadFetches = 0;
+	const discord = {
+		channels: {
+			fetch: async (id: string) => {
+				if (id !== triggerId) throw new Error(`unexpected channel ${id}`);
+				threadFetches++;
+				if (threadFetches === 1) throw Object.assign(new Error("HTTP 503"), { status: 503 });
+				return thread;
+			},
+		},
+	};
+	const requests: ChatSendParamsLite[] = [];
+	const gateway = gatewayWithDiscord(
+		discord,
+		{
+			request: async (verb, params) => {
+				if (verb === "chat.send") requests.push(params as ChatSendParamsLite);
+				return { engaged: true, turnId: "turn-1" };
+			},
+		},
+		cursorPath,
+	);
+	const engagement = decideInbound(trigger, bot, undefined);
+	if (!engagement) throw new Error("expected mention engagement");
+	const origin = await gateway.prepareThreadOrigin(trigger, engagement, channelOrigin);
+	expect(threadFetches).toBe(2);
+	await gateway.requestInboundResult(triggerId, origin, trigger.content, engagement);
+	expect(requests).toHaveLength(1);
+	expect(requests[0]?.history?.map((entry) => entry.messageId)).toEqual([replyId]);
+});
+
+test("a transient history-page failure retries in-call and includes the snapshot", async () => {
+	const cursorPath = join(home, "joined-thread-transient-history", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const replyId = snowflakeFromTimestamp(now - 30_000);
+	const trigger = joinRaceTrigger(triggerId);
+	const reply = Object.assign(nonEngagingReply(replyId, "helper reply", triggerId), {
+		createdTimestamp: now - 30_000,
+	});
+	const thread = Object.assign(fakeChannel([reply]), { id: triggerId, parentId: "channel-1" });
+	let historyFetches = 0;
+	const originalFetch = thread.messages.fetch;
+	thread.messages.fetch = async (options) => {
+		historyFetches++;
+		if (historyFetches === 1) throw Object.assign(new Error("HTTP 503"), { status: 503 });
+		return originalFetch(options);
+	};
+	const requests: ChatSendParamsLite[] = [];
+	const gateway = wiredGateway(
+		thread,
+		{
+			request: async (verb, params) => {
+				if (verb === "chat.send") requests.push(params as ChatSendParamsLite);
+				return { engaged: true, turnId: "turn-1" };
+			},
+		},
+		cursorPath,
+	);
+	const engagement = decideInbound(trigger, bot, undefined);
+	if (!engagement) throw new Error("expected mention engagement");
+	const origin = await gateway.prepareThreadOrigin(trigger, engagement, channelOrigin);
+	expect(historyFetches).toBe(2);
+	await gateway.requestInboundResult(triggerId, origin, trigger.content, engagement);
+	expect(requests).toHaveLength(1);
+	expect(requests[0]?.history?.map((entry) => entry.messageId)).toEqual([replyId]);
+});
+
+test("repeated transient history failures still answer the trigger exactly once without history", async () => {
+	const cursorPath = join(home, "joined-thread-transient-exhausted", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const trigger = joinRaceTrigger(triggerId);
+	let threadFetches = 0;
+	const discord = {
+		channels: {
+			fetch: async (id: string) => {
+				if (id !== triggerId) throw new Error(`unexpected channel ${id}`);
+				threadFetches++;
+				throw Object.assign(new Error("HTTP 503"), { status: 503 });
+			},
+		},
+	};
+	const requests: ChatSendParamsLite[] = [];
+	const gateway = gatewayWithDiscord(
+		discord,
+		{
+			request: async (verb, params) => {
+				if (verb === "chat.send") requests.push(params as ChatSendParamsLite);
+				return { engaged: true, turnId: "turn-1" };
+			},
+		},
+		cursorPath,
+	);
+	const engagement = decideInbound(trigger, bot, undefined);
+	if (!engagement) throw new Error("expected mention engagement");
+	const errors: string[] = [];
+	const originalError = console.error;
+	console.error = (...args: unknown[]) => void errors.push(args.map(String).join(" "));
+	try {
+		const origin = await gateway.prepareThreadOrigin(trigger, engagement, channelOrigin);
+		const sent = await gateway.requestInboundResult(triggerId, origin, trigger.content, engagement);
+		expect(sent.verdict).toBe("acked");
+	} finally {
+		console.error = originalError;
+	}
+	expect(threadFetches).toBe(RECOVERY_MAX_ATTEMPTS);
+	expect(requests).toHaveLength(1);
+	expect(requests[0]?.messageId).toBe(triggerId);
+	expect(requests[0]?.history).toBeUndefined();
+	expect(errors.some((line) => line.includes("history snapshot unavailable"))).toBe(true);
+	expect(errors.some((line) => line.includes("sending trigger without thread history"))).toBe(true);
+});
+
+test("permanent history read failures answer the trigger exactly once without history", async () => {
+	const cursorPath = join(home, "joined-thread-permanent-history", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const trigger = joinRaceTrigger(triggerId);
+	let threadFetches = 0;
+	const discord = {
+		channels: {
+			fetch: async (id: string) => {
+				if (id !== triggerId) throw new Error(`unexpected channel ${id}`);
+				threadFetches++;
+				throw Object.assign(new Error("Missing Access"), { code: 50_013 });
+			},
+		},
+	};
+	const requests: ChatSendParamsLite[] = [];
+	const gateway = gatewayWithDiscord(
+		discord,
+		{
+			request: async (verb, params) => {
+				if (verb === "chat.send") requests.push(params as ChatSendParamsLite);
+				return { engaged: true, turnId: "turn-1" };
+			},
+		},
+		cursorPath,
+	);
+	const engagement = decideInbound(trigger, bot, undefined);
+	if (!engagement) throw new Error("expected mention engagement");
+	const errors: string[] = [];
+	const originalError = console.error;
+	console.error = (...args: unknown[]) => void errors.push(args.map(String).join(" "));
+	try {
+		const origin = await gateway.prepareThreadOrigin(trigger, engagement, channelOrigin);
+		const sent = await gateway.requestInboundResult(triggerId, origin, trigger.content, engagement);
+		expect(sent.verdict).toBe("acked");
+	} finally {
+		console.error = originalError;
+	}
+	expect(threadFetches).toBe(1);
+	expect(requests).toHaveLength(1);
+	expect(requests[0]?.messageId).toBe(triggerId);
+	expect(requests[0]?.history).toBeUndefined();
+	expect(errors.some((line) => line.includes("history snapshot unavailable"))).toBe(true);
+});
+
+test("a live mention in a channel absent from config still answers when joined-thread history fails", async () => {
+	const cursorPath = join(home, "joined-thread-unconfigured-live", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const trigger = joinRaceTrigger(triggerId);
+	const discord = {
+		channels: {
+			fetch: async (id: string) => {
+				if (id !== triggerId) throw new Error(`unexpected channel ${id}`);
+				throw Object.assign(new Error("HTTP 503"), { status: 503 });
+			},
+		},
+	};
+	const requests: ChatSendParamsLite[] = [];
+	const gateway = gatewayWithDiscord(
+		discord,
+		{
+			request: async (verb, params) => {
+				if (verb === "chat.send") requests.push(params as ChatSendParamsLite);
+				return { engaged: true, turnId: "turn-1" };
+			},
+		},
+		cursorPath,
+		{}, // channel-1 is not configured; recovery would never revisit this trigger
+	);
+	const engagement = decideInbound(trigger, bot, undefined);
+	if (!engagement) throw new Error("expected mention engagement");
+	let failure: unknown;
+	let result: { readonly verdict: string } | undefined;
+	try {
+		result = await gateway.requestPrepared(
+			triggerId,
+			async () => {
+				const origin = await gateway.prepareThreadOrigin(trigger, engagement, channelOrigin);
+				return gateway.requestInboundResult(triggerId, origin, trigger.content, engagement);
+			},
+			true,
+		);
+	} catch (error) {
+		failure = error;
+		await gateway.recoverMissedMessages();
+	}
+	expect(failure).toBeUndefined();
+	expect(result).toMatchObject({ verdict: "acked" });
+	expect(requests.filter((params) => params.messageId === triggerId)).toHaveLength(1);
+});
+
+test("a live thread reply overlapping the joined-thread snapshot waits until the root trigger is accepted", async () => {
+	const cursorPath = join(home, "joined-thread-overlap", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const mentionId = snowflakeFromTimestamp(now - 30_000);
+	const trigger = joinRaceTrigger(triggerId);
+	const mention = Object.assign(
+		message(mentionId, {
+			content: `ping <@${bot.id}> again`,
+			author: { id: "human-1" },
+			channel: { id: triggerId, type: 11, parentId: "channel-1" } as never,
+			mentions: { has: (user: unknown) => user === bot },
+		}),
+		{ createdTimestamp: now - 30_000 },
+	);
+	const thread = Object.assign(fakeChannel([mention]), { id: triggerId, parentId: "channel-1" });
+	const threadOrigin = {
+		platform: "discord",
+		kind: "thread",
+		conversationId: triggerId,
+		parentId: "channel-1",
+		threadVisibility: "public",
+	} as const;
+	let historyFetchStarted!: () => void;
+	const started = new Promise<void>((resolve) => {
+		historyFetchStarted = resolve;
+	});
+	let release!: () => void;
+	const gate = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	let rootSendStarted!: () => void;
+	const rootStarted = new Promise<void>((resolve) => {
+		rootSendStarted = resolve;
+	});
+	let releaseRootAck!: () => void;
+	const rootAck = new Promise<void>((resolve) => {
+		releaseRootAck = resolve;
+	});
+	const originalFetch = thread.messages.fetch;
+	let held = false;
+	thread.messages.fetch = async (options) => {
+		if (!held) {
+			held = true;
+			historyFetchStarted();
+			await gate;
+		}
+		return originalFetch(options);
+	};
+	const requests: Array<{ verb: string; params?: unknown }> = [];
+	const gateway = wiredGateway(
+		thread,
+		{
+			request: async (verb, params) => {
+				requests.push({ verb, params });
+				if (verb === "chat.send" && (params as ChatSendParamsLite).messageId === triggerId) {
+					rootSendStarted();
+					await rootAck;
+				}
+				return { engaged: true, turnId: "turn-1" };
+			},
+		},
+		cursorPath,
+	);
+	const triggerEngagement = decideInbound(trigger, bot, undefined);
+	const mentionEngagement = decideInbound(mention, bot, undefined);
+	if (!triggerEngagement || !mentionEngagement) throw new Error("expected engagement");
+	try {
+		const snapshot = gateway.prepareThreadOrigin(trigger, triggerEngagement, channelOrigin);
+		await started;
+		const live = gateway.requestInboundResult(mentionId, threadOrigin, mention.content, mentionEngagement);
+		await settle();
+		expect(
+			requests.filter(
+				(request) => request.verb === "chat.send" && (request.params as ChatSendParamsLite).messageId === mentionId,
+			),
+		).toHaveLength(0);
+		release();
+		const origin = await snapshot;
+		const rootSend = gateway.requestInboundResult(triggerId, origin, trigger.content, triggerEngagement);
+		await rootStarted;
+		// The root has reached chat.send but is not acknowledged yet: the child still waits.
+		expect(
+			requests.filter(
+				(request) => request.verb === "chat.send" && (request.params as ChatSendParamsLite).messageId === mentionId,
+			),
+		).toHaveLength(0);
+		releaseRootAck();
+		expect(await rootSend).toMatchObject({ verdict: "acked", engaged: true });
+		expect(await live).toMatchObject({ verdict: "acked", engaged: true });
+		const mentionSends = requests.filter(
+			(request) => request.verb === "chat.send" && (request.params as ChatSendParamsLite).messageId === mentionId,
+		);
+		expect(mentionSends).toHaveLength(1);
+		expect((mentionSends[0]?.params as ChatSendParamsLite).engagement?.contextOnly).not.toBe(true);
+		const triggerSends = requests.filter(
+			(request) => request.verb === "chat.send" && (request.params as ChatSendParamsLite).messageId === triggerId,
+		);
+		expect(triggerSends).toHaveLength(1);
+		expect((triggerSends[0]?.params as ChatSendParamsLite).history?.map((entry) => entry.messageId)).toEqual([
+			mentionId,
+		]);
+		const sendOrder = requests
+			.filter((request) => request.verb === "chat.send")
+			.map((request) => (request.params as ChatSendParamsLite).messageId);
+		expect(sendOrder).toEqual([triggerId, mentionId]);
+	} finally {
+		release();
+		releaseRootAck();
+	}
+});
+
+test("joined-thread history cache enforces count and byte budgets and releases entries", () => {
+	const entry = (id: string, size: number) => ({
+		messageId: id,
+		body: "x".repeat(size),
+		receivedAt: "2026-01-01T00:00:00.000Z",
+	});
+	const one = [entry("1", 40)];
+	const two = [entry("2", 40)];
+	const three = [entry("3", 40)];
+	const oneBytes = Buffer.byteLength(JSON.stringify(one), "utf8");
+	const twoBytes = Buffer.byteLength(JSON.stringify(two), "utf8");
+	const threeBytes = Buffer.byteLength(JSON.stringify(three), "utf8");
+	const cache = new JoinedThreadHistoryCache(2, oneBytes + twoBytes);
+	expect(cache.set("a", one)).toBe(true);
+	expect(cache.set("b", two)).toBe(true);
+	expect(cache.bytes).toBe(oneBytes + twoBytes);
+	// Byte budget evicts the oldest entry before retaining the third snapshot.
+	expect(cache.set("c", three)).toBe(true);
+	expect(cache.get("a")).toBeUndefined();
+	expect(cache.get("b")).toEqual(two);
+	expect(cache.get("c")).toEqual(three);
+	expect(cache.size).toBe(2);
+	expect(cache.bytes).toBe(twoBytes + threeBytes);
+	// A single snapshot beyond the whole budget is refused before retention.
+	const huge = [entry("huge", (oneBytes + twoBytes) * 2)];
+	expect(cache.set("huge", huge)).toBe(false);
+	expect(cache.get("huge")).toBeUndefined();
+	expect(cache.size).toBe(2);
+	// Replacing an entry charges only the new bytes, and delete frees them.
+	const replacement = [entry("1", 10)];
+	const replacementBytes = Buffer.byteLength(JSON.stringify(replacement), "utf8");
+	expect(cache.set("b", replacement)).toBe(true);
+	expect(cache.size).toBe(2);
+	expect(cache.bytes).toBe(threeBytes + replacementBytes);
+	cache.delete("c");
+	expect(cache.bytes).toBe(replacementBytes);
+	// Count bound evicts independently of bytes.
+	const countBound = new JoinedThreadHistoryCache(1, oneBytes * 10);
+	expect(countBound.set("a", one)).toBe(true);
+	expect(countBound.set("b", two)).toBe(true);
+	expect(countBound.get("a")).toBeUndefined();
+	expect(countBound.size).toBe(1);
+});
+
+test("joined-thread history snapshots release on ack and duplicate but survive retryable failure", async () => {
+	const cursorPath = join(home, "joined-thread-cache-release", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const replyId = snowflakeFromTimestamp(now - 30_000);
+	const trigger = joinRaceTrigger(triggerId);
+	const reply = Object.assign(nonEngagingReply(replyId, "existing reply", triggerId), {
+		createdTimestamp: now - 30_000,
+	});
+	const thread = Object.assign(fakeChannel([reply]), { id: triggerId, parentId: "channel-1" });
+	const requests: ChatSendParamsLite[] = [];
+	let fail = true;
+	const client = {
+		request: async (verb: string, params?: unknown) => {
+			if (verb !== "chat.send") return {};
+			if (fail) throw new Error("gateway down");
+			requests.push(params as ChatSendParamsLite);
+			return { engaged: true, turnId: "turn-1" };
+		},
+	};
+	const gateway = gatewayWithDiscord(
+		{ channels: { fetch: async (id: string) => (id === triggerId ? thread : undefined) } },
+		client,
+		cursorPath,
+	);
+	const engagement = decideInbound(trigger, bot, undefined);
+	if (!engagement) throw new Error("expected mention engagement");
+	const origin = await gateway.prepareThreadOrigin(trigger, engagement, channelOrigin);
+	const retained = gateway.joinedThreadHistoryUsage();
+	expect(retained.entries).toBe(1);
+	expect(retained.bytes).toBeGreaterThan(0);
+	const unavailable = await gateway.requestInboundResult(triggerId, origin, trigger.content, engagement);
+	expect(unavailable).toMatchObject({ verdict: "unavailable" });
+	// Retryable state keeps the snapshot for recovery.
+	expect(gateway.joinedThreadHistoryUsage()).toEqual(retained);
+	gateway.adoptClient(client as never);
+	fail = false;
+	const recovered = await gateway.requestRecovered(triggerId, origin, trigger.content, engagement);
+	expect(recovered).toMatchObject({ verdict: "acked" });
+	expect(requests[0]?.history?.map((entry) => entry.messageId)).toEqual([replyId]);
+	expect(gateway.joinedThreadHistoryUsage()).toEqual({ entries: 0, bytes: 0 });
+	await gateway.cursorsFlushed;
+
+	// A durably acknowledged message whose snapshot is captured again by a restarted
+	// adapter is released by the duplicate early-return too.
+	let duplicateSends = 0;
+	const restarted = gatewayWithDiscord(
+		{ channels: { fetch: async (id: string) => (id === triggerId ? thread : undefined) } },
+		{
+			request: async () => {
+				duplicateSends++;
+				return { engaged: true, turnId: "turn-duplicate" };
+			},
+		},
+		cursorPath,
+	);
+	await restarted.prepareThreadOrigin(trigger, engagement, channelOrigin);
+	expect(restarted.joinedThreadHistoryUsage().entries).toBe(1);
+	const duplicate = await restarted.requestPrepared(triggerId, async () => {
+		duplicateSends++;
+		return { verdict: "acked" };
+	});
+	expect(duplicate).toEqual({ verdict: "duplicate" });
+	expect(duplicateSends).toBe(0);
+	expect(restarted.joinedThreadHistoryUsage()).toEqual({ entries: 0, bytes: 0 });
+});
+
+test("a parent-origin ACK does not skip a root barrier whose recovery resolves the joined thread", async () => {
+	const cursorPath = join(home, "parent-ack-thread-destination", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const replyId = snowflakeFromTimestamp(now - 30_000);
+	const trigger = joinRaceTrigger(triggerId);
+	const reply = Object.assign(nonEngagingReply(replyId, "existing reply", triggerId), {
+		createdTimestamp: now - 30_000,
+	});
+	const thread = Object.assign(fakeChannel([reply]), { id: triggerId, parentId: "channel-1" });
+	const requests: ChatSendParamsLite[] = [];
+	const client = {
+		request: async (verb: string, params?: unknown) => {
+			if (verb !== "chat.send") return {};
+			requests.push(params as ChatSendParamsLite);
+			return { engaged: true, turnId: "turn-reconciled" };
+		},
+	};
+	const saved: RecoveryCursorState = {
+		...cursorState({}),
+		sequence: 1,
+		acknowledged: { [triggerId]: { seq: 1, originKey: originKey(channelOrigin) } },
+	};
+	await saveRecoveryCursors(cursorPath, saved);
+	const gateway = gatewayWithDiscord(
+		{ channels: { fetch: async (id: string) => (id === triggerId ? thread : undefined) } },
+		client,
+		cursorPath,
+	);
+	const engagement = decideInbound(trigger, bot, undefined);
+	if (!engagement) throw new Error("expected mention engagement");
+	const origin = await gateway.prepareThreadOrigin(trigger, engagement, channelOrigin);
+	let sends = 0;
+	const result = await gateway.requestPrepared(
+		triggerId,
+		async () => {
+			sends++;
+			return gateway.requestRecovered(triggerId, origin, trigger.content, engagement);
+		},
+		false,
+		undefined,
+		async () => origin,
+	);
+	expect(result).toMatchObject({ verdict: "acked" });
+	expect(sends).toBe(1);
+	expect(requests).toHaveLength(1);
+	expect(requests[0]?.origin).toMatchObject({ platform: "discord", kind: "thread", conversationId: triggerId });
+	expect(requests[0]?.history?.map((entry) => entry.messageId)).toEqual([replyId]);
+	expect(gateway.joinedThreadHistoryUsage()).toEqual({ entries: 0, bytes: 0 });
+});
+
+test("an older gateway cannot acknowledge a thread-root retry without the reconcile capability", async () => {
+	const cursorPath = join(home, "old-gateway-root-reconcile", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const replyId = snowflakeFromTimestamp(now - 30_000);
+	const trigger = joinRaceTrigger(triggerId);
+	const reply = Object.assign(nonEngagingReply(replyId, "existing reply", triggerId), {
+		createdTimestamp: now - 30_000,
+	});
+	const thread = Object.assign(fakeChannel([reply]), { id: triggerId, parentId: "channel-1" });
+	const requests: ChatSendParamsLite[] = [];
+	const client = {
+		negotiatedCapabilities: [],
+		request: async (verb: string, params?: unknown) => {
+			if (verb === "chat.send") requests.push(params as ChatSendParamsLite);
+			return { engaged: true, turnId: "must-not-run" };
+		},
+	};
+	const saved: RecoveryCursorState = {
+		...cursorState({}),
+		sequence: 1,
+		acknowledged: { [triggerId]: { seq: 1, originKey: originKey(channelOrigin) } },
+	};
+	await saveRecoveryCursors(cursorPath, saved);
+	const gateway = gatewayWithDiscord(
+		{ channels: { fetch: async (id: string) => (id === triggerId ? thread : undefined) } },
+		client,
+		cursorPath,
+	);
+	const engagement = decideInbound(trigger, bot, undefined);
+	if (!engagement) throw new Error("expected mention engagement");
+	const origin = await gateway.prepareThreadOrigin(trigger, engagement, channelOrigin);
+	let sends = 0;
+	const result = await gateway.requestPrepared(
+		triggerId,
+		async () => {
+			sends++;
+			return gateway.requestRecovered(triggerId, origin, trigger.content, engagement);
+		},
+		false,
+		undefined,
+		async () => origin,
+	);
+	expect(result).toMatchObject({ verdict: "unavailable", failure: "retryable" });
+	expect(sends).toBe(0);
+	expect(requests).toEqual([]);
+	expect(gateway.joinedThreadHistoryUsage().entries).toBe(1);
+});
+
+test("joined-thread history over the byte budget is dropped before the trigger send", async () => {
+	const cursorPath = join(home, "joined-thread-cache-budget", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const replyId = snowflakeFromTimestamp(now - 30_000);
+	const trigger = joinRaceTrigger(triggerId);
+	const reply = Object.assign(nonEngagingReply(replyId, "z".repeat(400), triggerId), {
+		createdTimestamp: now - 30_000,
+	});
+	const thread = Object.assign(fakeChannel([reply]), { id: triggerId, parentId: "channel-1" });
+	const requests: ChatSendParamsLite[] = [];
+	const gateway = wiredGateway(
+		thread,
+		{
+			request: async (verb, params) => {
+				if (verb === "chat.send") requests.push(params as ChatSendParamsLite);
+				return { engaged: true, turnId: "turn-1" };
+			},
+		},
+		cursorPath,
+		{ "channel-1": {} },
+		() => bot,
+		undefined,
+		128,
+	);
+	const engagement = decideInbound(trigger, bot, undefined);
+	if (!engagement) throw new Error("expected mention engagement");
+	const origin = await gateway.prepareThreadOrigin(trigger, engagement, channelOrigin);
+	expect(gateway.joinedThreadHistoryUsage()).toEqual({ entries: 0, bytes: 0 });
+	const sent = await gateway.requestInboundResult(triggerId, origin, trigger.content, engagement);
+	expect(sent).toMatchObject({ verdict: "acked" });
+	expect(requests).toHaveLength(1);
+	expect(requests[0]?.history).toBeUndefined();
+});
+
+test("a concurrent child messageCreate in a joined thread waits for the root trigger acceptance", async () => {
+	const cursorPath = join(home, "message-create-thread-barrier", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const mentionId = snowflakeFromTimestamp(now - 30_000);
+	const trigger = Object.assign(joinRaceTrigger(triggerId), { createdTimestamp: now - 60_001 });
+	const mention = Object.assign(
+		message(mentionId, {
+			content: `ping <@${bot.id}> again`,
+			author: { id: "human-1" },
+			channel: { id: triggerId, type: 11, parentId: "channel-1" } as never,
+			mentions: { has: (user: unknown) => user === bot },
+		}),
+		{ createdTimestamp: now - 30_000 },
+	);
+	const thread = Object.assign(fakeChannel([mention]), { id: triggerId, parentId: "channel-1" });
+	let fetchedStarted!: () => void;
+	const fetchStarted = new Promise<void>((resolve) => {
+		fetchedStarted = resolve;
+	});
+	let releaseFetch!: () => void;
+	const fetchGate = new Promise<void>((resolve) => {
+		releaseFetch = resolve;
+	});
+	const originalFetch = thread.messages.fetch;
+	let held = false;
+	thread.messages.fetch = async (options) => {
+		if (!held) {
+			held = true;
+			fetchedStarted();
+			await fetchGate;
+		}
+		return originalFetch(options);
+	};
+	let rootStarted!: () => void;
+	const rootStart = new Promise<void>((resolve) => {
+		rootStarted = resolve;
+	});
+	let releaseRootAck!: () => void;
+	const rootAck = new Promise<void>((resolve) => {
+		releaseRootAck = resolve;
+	});
+	const requests: ChatSendParamsLite[] = [];
+	const client = {
+		request: async (verb: string, params?: unknown) => {
+			if (verb !== "chat.send") return {};
+			requests.push(params as ChatSendParamsLite);
+			if ((params as ChatSendParamsLite).messageId === triggerId) {
+				rootStarted();
+				await rootAck;
+			}
+			return { engaged: true, turnId: "turn-1" };
+		},
+	};
+	const gateway = gatewayWithDiscord(
+		{ channels: { fetch: async (id: string) => (id === triggerId ? thread : undefined) } },
+		client,
+		cursorPath,
+	);
+	const handler = createDiscordMessageCreateHandler(gateway, {
+		getBotUser: () => bot,
+		channels: { "channel-1": {} },
+		voice: undefined,
+		prepareImages: async () => ({ images: [] }),
+	});
+	try {
+		handler(trigger);
+		await fetchStarted;
+		handler(mention);
+		await settle();
+		expect(requests).toHaveLength(0);
+		releaseFetch();
+		await rootStart;
+		// Root reached chat.send but has not been acknowledged yet: child stays behind it.
+		expect(requests.map((params) => params.messageId)).toEqual([triggerId]);
+		releaseRootAck();
+		for (let attempt = 0; attempt < 200 && requests.length < 2; attempt++) await Bun.sleep(5);
+		expect(requests.map((params) => params.messageId)).toEqual([triggerId, mentionId]);
+		expect(requests[0]?.history?.map((entry) => entry.messageId)).toEqual([mentionId]);
+	} finally {
+		releaseFetch();
+		releaseRootAck();
+	}
+});
+
+test("an unrecoverable root send failure releases the barrier so thread replies proceed", async () => {
+	const cursorPath = join(home, "message-create-thread-barrier-unconfigured", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const mentionId = snowflakeFromTimestamp(now - 30_000);
+	const channelId = "channel-9";
+	const trigger = Object.assign(joinRaceTrigger(triggerId), {
+		channel: { id: channelId, name: "general" } as never,
+		createdTimestamp: now - 60_001,
+	});
+	const mention = Object.assign(
+		message(mentionId, {
+			content: `ping <@${bot.id}> again`,
+			author: { id: "human-1" },
+			channel: { id: triggerId, type: 11, parentId: channelId } as never,
+			mentions: { has: (user: unknown) => user === bot },
+		}),
+		{ createdTimestamp: now - 30_000 },
+	);
+	const thread = Object.assign(fakeChannel([mention]), { id: triggerId, parentId: channelId });
+	let rootAttempted!: () => void;
+	const rootSendAttempted = new Promise<void>((resolve) => {
+		rootAttempted = resolve;
+	});
+	const sends: string[] = [];
+	const client = {
+		request: async (verb: string, params?: unknown) => {
+			if (verb !== "chat.send") return {};
+			const id = (params as ChatSendParamsLite).messageId;
+			sends.push(id as string);
+			if (id === triggerId) {
+				rootAttempted();
+				throw new Error("gateway down");
+			}
+			return { engaged: true, turnId: "turn-1" };
+		},
+	};
+	const gateway = gatewayWithDiscord(
+		{ channels: { fetch: async (id: string) => (id === triggerId ? thread : undefined) } },
+		client,
+		cursorPath,
+		{}, // channel-9 is not a recovery target, so no later pass retries this root.
+	);
+	const handler = createDiscordMessageCreateHandler(gateway, {
+		getBotUser: () => bot,
+		channels: {},
+		voice: undefined,
+		prepareImages: async () => ({ images: [] }),
+	});
+	const originalError = console.error;
+	console.error = () => {};
+	try {
+		handler(trigger);
+		await rootSendAttempted;
+		await settle(20);
+		// Reconnect with a healthy gateway. The root cannot be recovered in an
+		// unconfigured channel, so the next live reply must not wait forever.
+		gateway.adoptClient(client as never);
+		handler(mention);
+		for (let attempt = 0; attempt < 200 && sends.length < 2; attempt++) await Bun.sleep(5);
+		expect(sends).toEqual([triggerId, mentionId]);
+	} finally {
+		console.error = originalError;
+	}
+});
+
+test("a recoverable root send failure keeps the barrier until recovery accepts the root", async () => {
+	const cursorPath = join(home, "message-create-thread-barrier-configured", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const mentionId = snowflakeFromTimestamp(now - 30_000);
+	const trigger = Object.assign(joinRaceTrigger(triggerId), { createdTimestamp: now - 60_001 });
+	const mention = Object.assign(
+		message(mentionId, {
+			content: `ping <@${bot.id}> again`,
+			author: { id: "human-1" },
+			channel: { id: triggerId, type: 11, parentId: "channel-1" } as never,
+			mentions: { has: (user: unknown) => user === bot },
+		}),
+		{ createdTimestamp: now - 30_000 },
+	);
+	const thread = Object.assign(fakeChannel([mention]), { id: triggerId, parentId: "channel-1" });
+	let rootAttempted!: () => void;
+	const rootSendAttempted = new Promise<void>((resolve) => {
+		rootAttempted = resolve;
+	});
+	let rootFails = true;
+	const attempts: string[] = [];
+	const delivered: string[] = [];
+	const client = {
+		request: async (verb: string, params?: unknown) => {
+			if (verb !== "chat.send") return {};
+			const id = (params as ChatSendParamsLite).messageId as string;
+			attempts.push(id);
+			if (id === triggerId && rootFails) {
+				rootAttempted();
+				throw new Error("gateway down");
+			}
+			delivered.push(id);
+			return { engaged: true, turnId: "turn-1" };
+		},
+	};
+	const gateway = gatewayWithDiscord(
+		{ channels: { fetch: async (id: string) => (id === triggerId ? thread : undefined) } },
+		client,
+		cursorPath,
+	);
+	const handler = createDiscordMessageCreateHandler(gateway, {
+		getBotUser: () => bot,
+		channels: { "channel-1": {} },
+		voice: undefined,
+		prepareImages: async () => ({ images: [] }),
+	});
+	const engagement = decideInbound(trigger, bot, undefined);
+	if (!engagement) throw new Error("expected mention engagement");
+	const originalError = console.error;
+	console.error = () => {};
+	try {
+		handler(trigger);
+		await rootSendAttempted;
+		await settle(20);
+		const threadOrigin = await gateway.prepareThreadOrigin(trigger, engagement, channelOrigin);
+		// channel-1 is configured, so recovery can retry the root; the child must stay held.
+		gateway.adoptClient(client as never);
+		handler(mention);
+		await settle(30);
+		expect(attempts).toEqual([triggerId]);
+		expect(delivered).toEqual([]);
+		rootFails = false;
+		const recovered = await gateway.requestRecovered(triggerId, threadOrigin, trigger.content, engagement);
+		expect(recovered).toMatchObject({ verdict: "acked" });
+		for (let attempt = 0; attempt < 200 && delivered.length < 2; attempt++) await Bun.sleep(5);
+		expect(delivered).toEqual([triggerId, mentionId]);
+	} finally {
+		console.error = originalError;
+	}
+});
+
+test("a deleted root message releases its barrier so live and recovered thread replies proceed", async () => {
+	const cursorPath = join(home, "message-create-thread-barrier-deleted-root", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const liveReplyId = snowflakeFromTimestamp(now - 30_000);
+	const recoveredReplyId = snowflakeFromTimestamp(now - 20_000);
+	const trigger = Object.assign(joinRaceTrigger(triggerId), { createdTimestamp: now - 60_001 });
+	const liveReply = Object.assign(
+		message(liveReplyId, {
+			content: `ping <@${bot.id}> live`,
+			author: { id: "human-1" },
+			channel: { id: triggerId, type: 11, parentId: "channel-1" } as never,
+			mentions: { has: (user: unknown) => user === bot },
+		}),
+		{ createdTimestamp: now - 30_000 },
+	);
+	const recoveredReply = Object.assign(
+		message(recoveredReplyId, {
+			content: `ping <@${bot.id}> recovered`,
+			author: { id: "human-1" },
+			channel: { id: triggerId, type: 11, parentId: "channel-1" } as never,
+			mentions: { has: (user: unknown) => user === bot },
+		}),
+		{ createdTimestamp: now - 20_000 },
+	);
+	// The user deleted the starter message before recovery: the parent history
+	// no longer contains the root, while the thread and its replies still exist.
+	const thread = Object.assign(fakeChannel([recoveredReply]), { id: triggerId, parentId: "channel-1" });
+	const parent = Object.assign(fakeChannel([]), {
+		threads: {
+			fetchActive: async () => ({ threads: [thread] }),
+			fetchArchived: async () => ({ threads: [], hasMore: false }),
+		},
+	});
+	let rootAttempted!: () => void;
+	const rootSendAttempted = new Promise<void>((resolve) => {
+		rootAttempted = resolve;
+	});
+	const delivered: string[] = [];
+	const client = {
+		request: async (verb: string, params?: unknown) => {
+			if (verb !== "chat.send") return {};
+			const id = (params as ChatSendParamsLite).messageId as string;
+			if (id === triggerId) {
+				rootAttempted();
+				throw new Error("gateway down");
+			}
+			delivered.push(id);
+			return { engaged: true, turnId: "turn-1" };
+		},
+	};
+	const gateway = gatewayWithDiscord(
+		{
+			channels: {
+				fetch: async (id: string) => {
+					if (id === "channel-1") return parent;
+					return id === triggerId ? thread : undefined;
+				},
+			},
+		},
+		client,
+		cursorPath,
+	);
+	const handler = createDiscordMessageCreateHandler(gateway, {
+		getBotUser: () => bot,
+		channels: { "channel-1": {} },
+		voice: undefined,
+		prepareImages: async () => ({ images: [] }),
+	});
+	const originalError = console.error;
+	console.error = () => {};
+	try {
+		handler(trigger);
+		await rootSendAttempted;
+		await settle(20);
+		gateway.adoptClient(client as never);
+		handler(liveReply);
+		await settle(30);
+		expect(delivered).toEqual([]);
+		await gateway.recoverMissedMessages();
+		for (let attempt = 0; attempt < 200 && delivered.length < 2; attempt++) await Bun.sleep(5);
+		expect(delivered.sort()).toEqual([liveReplyId, recoveredReplyId].sort());
+	} finally {
+		console.error = originalError;
+	}
+});
+
+test("a retryable image preparation failure keeps the root barrier until recovery accepts the root", async () => {
+	const cursorPath = join(home, "message-create-thread-barrier-retryable-prep", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const childId = snowflakeFromTimestamp(now - 30_000);
+	const trigger = Object.assign(joinRaceTrigger(triggerId), { createdTimestamp: now - 60_001 });
+	const child = Object.assign(
+		message(childId, {
+			content: `ping <@${bot.id}> child`,
+			author: { id: "human-1" },
+			channel: { id: triggerId, type: 11, parentId: "channel-1" } as never,
+			mentions: { has: (user: unknown) => user === bot },
+		}),
+		{ createdTimestamp: now - 30_000 },
+	);
+	const thread = Object.assign(fakeChannel([]), { id: triggerId, parentId: "channel-1" });
+	const parent = fakeChannel([trigger]);
+	let liveRootPrepareAttempted!: () => void;
+	const liveRootPrepare = new Promise<void>((resolve) => {
+		liveRootPrepareAttempted = resolve;
+	});
+	let failRootPreparation = true;
+	const delivered: string[] = [];
+	const client = {
+		request: async (verb: string, params?: unknown) => {
+			if (verb !== "chat.send") return {};
+			delivered.push((params as ChatSendParamsLite).messageId as string);
+			return { engaged: true, turnId: "turn-1" };
+		},
+	};
+	const gateway = gatewayWithDiscord(
+		{
+			channels: {
+				fetch: async (id: string) => {
+					if (id === "channel-1") return parent;
+					return id === triggerId ? thread : undefined;
+				},
+			},
+		},
+		client,
+		cursorPath,
+	);
+	const handler = createDiscordMessageCreateHandler(gateway, {
+		getBotUser: () => bot,
+		channels: { "channel-1": {} },
+		voice: undefined,
+		prepareImages: async () => {
+			if (failRootPreparation) {
+				failRootPreparation = false;
+				liveRootPrepareAttempted();
+				throw new DiscordImagePreparationError("retryable");
+			}
+			return { images: [] };
+		},
+	});
+	const originalError = console.error;
+	console.error = () => {};
+	try {
+		handler(trigger);
+		await liveRootPrepare;
+		await settle(20);
+		handler(child);
+		await settle(30);
+		// The root is eligible for recovery retry in channel-1: its child stays held.
+		expect(delivered).toEqual([]);
+		await gateway.recoverMissedMessages();
+		for (let attempt = 0; attempt < 200 && delivered.length < 2; attempt++) await Bun.sleep(5);
+		expect(delivered).toEqual([triggerId, childId]);
+	} finally {
+		console.error = originalError;
+	}
+});
+
+test("a live retryable image preparation failure schedules recovery without a direct pass call", async () => {
+	const cursorPath = join(home, "message-create-thread-barrier-retryable-prep-automatic", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const childId = snowflakeFromTimestamp(now - 30_000);
+	const trigger = Object.assign(joinRaceTrigger(triggerId), { createdTimestamp: now - 60_001 });
+	const child = Object.assign(
+		message(childId, {
+			content: `ping <@${bot.id}> child`,
+			author: { id: "human-1" },
+			channel: { id: triggerId, type: 11, parentId: "channel-1" } as never,
+			mentions: { has: (user: unknown) => user === bot },
+		}),
+		{ createdTimestamp: now - 30_000 },
+	);
+	const thread = Object.assign(fakeChannel([]), { id: triggerId, parentId: "channel-1" });
+	const parentMessages: DiscordInboundMessage[] = [];
+	const parent = fakeChannel(parentMessages);
+	let liveRootPrepareAttempted!: () => void;
+	const liveRootPrepare = new Promise<void>((resolve) => {
+		liveRootPrepareAttempted = resolve;
+	});
+	let failRootPreparation = true;
+	const delivered: string[] = [];
+	const client = {
+		request: async (verb: string, params?: unknown) => {
+			if (verb !== "chat.send") return {};
+			delivered.push((params as ChatSendParamsLite).messageId as string);
+			return { engaged: true, turnId: "turn-1" };
+		},
+	};
+	const gateway = gatewayWithDiscord(
+		{
+			channels: {
+				fetch: async (id: string) => {
+					if (id === "channel-1") return parent;
+					return id === triggerId ? thread : undefined;
+				},
+			},
+		},
+		client,
+		cursorPath,
+	);
+	const handler = createDiscordMessageCreateHandler(gateway, {
+		getBotUser: () => bot,
+		channels: { "channel-1": {} },
+		voice: undefined,
+		prepareImages: async () => {
+			if (failRootPreparation) {
+				failRootPreparation = false;
+				liveRootPrepareAttempted();
+				throw new DiscordImagePreparationError("retryable");
+			}
+			return { images: [] };
+		},
+	});
+	const originalError = console.error;
+	console.error = () => {};
+	try {
+		// Startup recovery has already completed and left no retry armed.
+		await gateway.recoverMissedMessages();
+		expect(gateway.recoveryRetryPending).toBe(false);
+		parentMessages.push(trigger);
+		handler(trigger);
+		await liveRootPrepare;
+		await settle(20);
+		// The retained barrier itself must arm recovery; failed preparation does not reconnect.
+		expect(gateway.recoveryRetryPending).toBe(true);
+		handler(child);
+		await settle(30);
+		expect(delivered).toEqual([]);
+		// No direct recoverMissedMessages(): the armed backoff naturally advances the barrier.
+		for (let attempt = 0; attempt < 400 && delivered.length < 2; attempt++) await Bun.sleep(5);
+		expect(delivered).toEqual([triggerId, childId]);
+		expect(gateway.recoveryRetryPending).toBe(false);
+	} finally {
+		console.error = originalError;
+	}
+});
+
+test("retained barrier recovery scheduling is deduplicated and backs off across failures", async () => {
+	const cursorPath = join(home, "message-create-thread-barrier-retry-backoff", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const trigger = Object.assign(joinRaceTrigger(triggerId), { createdTimestamp: now - 60_001 });
+	const thread = Object.assign(fakeChannel([]), { id: triggerId, parentId: "channel-1" });
+	const parentMessages: DiscordInboundMessage[] = [];
+	const parent = fakeChannel(parentMessages);
+	let liveRootPrepareAttempted!: () => void;
+	const liveRootPrepare = new Promise<void>((resolve) => {
+		liveRootPrepareAttempted = resolve;
+	});
+	let failedOnce = false;
+	const failPrepareImages: typeof prepareDiscordImages = async () => {
+		if (!failedOnce) {
+			failedOnce = true;
+			liveRootPrepareAttempted();
+		}
+		throw new DiscordImagePreparationError("retryable");
+	};
+	const gateway = gatewayWithDiscord(
+		{
+			channels: {
+				fetch: async (id: string) => {
+					if (id === "channel-1") return parent;
+					return id === triggerId ? thread : undefined;
+				},
+			},
+		},
+		{ request: async () => ({}) },
+		cursorPath,
+		undefined,
+		undefined,
+		failPrepareImages,
+	);
+	const handler = createDiscordMessageCreateHandler(gateway, {
+		getBotUser: () => bot,
+		channels: { "channel-1": {} },
+		voice: undefined,
+		prepareImages: failPrepareImages,
+	});
+	const originalError = console.error;
+	console.error = () => {};
+	try {
+		await gateway.recoverMissedMessages();
+		expect(gateway.recoveryRetryPending).toBe(false);
+		expect(gateway.recoveryRetryDelayMs).toBeUndefined();
+		parentMessages.push(trigger);
+		handler(trigger);
+		await liveRootPrepare;
+		await settle(20);
+		expect(gateway.recoveryRetryPending).toBe(true);
+		expect(gateway.recoveryRetryDelayMs).toBe(1000);
+		// Repeated failures while the timer is armed must not schedule a duplicate.
+		gateway.threadRootFailed(triggerId, "retryable");
+		gateway.threadRootFailed(triggerId, "retryable");
+		expect(gateway.recoveryRetryPending).toBe(true);
+		expect(gateway.recoveryRetryDelayMs).toBe(1000);
+		// The failed automatic pass arms a longer, bounded backoff.
+		for (let attempt = 0; attempt < 500 && gateway.recoveryRetryDelayMs !== 2000; attempt++) await Bun.sleep(5);
+		expect(gateway.recoveryRetryDelayMs).toBe(2000);
+		expect(gateway.recoveryRetryPending).toBe(true);
+	} finally {
+		gateway.cancelRecoveryRetry();
+		console.error = originalError;
+	}
+});
+
+test("a live DM retryable gateway rejection schedules recovery and is delivered automatically after startup recovery", async () => {
+	const cursorPath = join(home, "live-dm-rejection-auto-recovery", "recovery-cursor.json");
+	const dmId = snowflakeFromTimestamp(Date.now());
+	const dm = message(dmId, {
+		content: `ping <@${bot.id}> dm`,
+		author: { id: "human-dm" },
+		channel: { id: "dm-1", type: 1 } as never,
+		guild: undefined,
+	});
+	const dmMessages: DiscordInboundMessage[] = [];
+	const dmChannel = Object.assign(fakeChannel(dmMessages), { id: "dm-1" });
+	let firstAttemptFailed!: () => void;
+	const failed = new Promise<void>((resolve) => {
+		firstAttemptFailed = resolve;
+	});
+	let fail = true;
+	const delivered: string[] = [];
+	const client = {
+		request: async (verb: string, params?: unknown) => {
+			if (verb !== "chat.send") return {};
+			const id = (params as ChatSendParamsLite).messageId as string;
+			if (fail) {
+				fail = false;
+				firstAttemptFailed();
+				throw new ProtocolError("verb_failed", "gateway request failed");
+			}
+			delivered.push(id);
+			return { engaged: true, turnId: "turn-1" };
+		},
+	};
+	const gateway = gatewayWithDiscord(
+		{ channels: { fetch: async (id: string) => (id === "dm-1" ? dmChannel : undefined) } },
+		client,
+		cursorPath,
+		{},
+		() => bot,
+		async () => ({ images: [] }),
+	);
+	const handler = createDiscordMessageCreateHandler(gateway, {
+		getBotUser: () => bot,
+		channels: {},
+		voice: undefined,
+		prepareImages: async () => ({ images: [] }),
+	});
+	const originalError = console.error;
+	console.error = () => {};
+	try {
+		await gateway.recoverMissedMessages();
+		expect(gateway.recoveryRetryPending).toBe(false);
+		dmMessages.push(dm);
+		handler(dm);
+		await failed;
+		await settle(20);
+		// The connection stays up and recovery is armed for the non-root DM failure.
+		expect(gateway.gatewayAvailable()).toBe(true);
+		expect(gateway.recoveryRetryPending).toBe(true);
+		for (let attempt = 0; attempt < 600 && delivered.length < 1; attempt++) await Bun.sleep(5);
+		expect(delivered).toEqual([dmId]);
+		expect(gateway.recoveryRetryPending).toBe(false);
+		await settle(50);
+		expect(delivered).toEqual([dmId]);
+	} finally {
+		console.error = originalError;
+	}
+});
+
+test("a live thread reply retryable gateway rejection schedules recovery and is delivered automatically after startup recovery", async () => {
+	const cursorPath = join(home, "live-thread-reply-rejection-auto-recovery", "recovery-cursor.json");
+	const now = Date.now();
+	const threadId = snowflakeFromTimestamp(now - 60_000);
+	const replyId = snowflakeFromTimestamp(now - 30_000);
+	const reply = message(replyId, {
+		content: `ping <@${bot.id}> reply`,
+		author: { id: "human-1" },
+		channel: { id: threadId, type: 11, parentId: "channel-1" } as never,
+		mentions: { has: (user: unknown) => user === bot },
+	});
+	const threadMessages: DiscordInboundMessage[] = [];
+	const thread = Object.assign(fakeChannel(threadMessages), { id: threadId, parentId: "channel-1" });
+	const parent = Object.assign(fakeChannel([]), {
+		threads: {
+			fetchActive: async () => ({ threads: [thread] }),
+			fetchArchived: async () => ({ threads: [], hasMore: false }),
+		},
+	});
+	let firstAttemptFailed!: () => void;
+	const failed = new Promise<void>((resolve) => {
+		firstAttemptFailed = resolve;
+	});
+	let fail = true;
+	const delivered: string[] = [];
+	const client = {
+		request: async (verb: string, params?: unknown) => {
+			if (verb !== "chat.send") return {};
+			const id = (params as ChatSendParamsLite).messageId as string;
+			if (fail) {
+				fail = false;
+				firstAttemptFailed();
+				throw new ProtocolError("verb_failed", "gateway request failed");
+			}
+			delivered.push(id);
+			return { engaged: true, turnId: "turn-1" };
+		},
+	};
+	const gateway = gatewayWithDiscord(
+		{
+			channels: {
+				fetch: async (id: string) => {
+					if (id === "channel-1") return parent;
+					return id === threadId ? thread : undefined;
+				},
+			},
+		},
+		client,
+		cursorPath,
+		{ "channel-1": {} },
+		() => bot,
+		async () => ({ images: [] }),
+	);
+	const handler = createDiscordMessageCreateHandler(gateway, {
+		getBotUser: () => bot,
+		channels: { "channel-1": {} },
+		voice: undefined,
+		prepareImages: async () => ({ images: [] }),
+	});
+	const originalError = console.error;
+	console.error = () => {};
+	try {
+		await gateway.recoverMissedMessages();
+		expect(gateway.recoveryRetryPending).toBe(false);
+		threadMessages.push(reply);
+		handler(reply);
+		await failed;
+		await settle(20);
+		// The connection stays up and recovery is armed for the non-root thread reply.
+		expect(gateway.gatewayAvailable()).toBe(true);
+		expect(gateway.recoveryRetryPending).toBe(true);
+		for (let attempt = 0; attempt < 600 && delivered.length < 1; attempt++) await Bun.sleep(5);
+		expect(delivered).toEqual([replyId]);
+		expect(gateway.recoveryRetryPending).toBe(false);
+		await settle(50);
+		expect(delivered).toEqual([replyId]);
+	} finally {
+		console.error = originalError;
+	}
+});
+
+test("live chat.send timeout reconnects while permanent gateway rejections do not arm recovery", async () => {
+	const originalError = console.error;
+	const originalLog = console.log;
+	console.error = () => {};
+	console.log = () => {};
+	try {
+		const timeoutGateway = wiredGateway(
+			fakeChannel([]),
+			{
+				request: async (verb: string) => {
+					if (verb === "chat.send")
+						throw new ProtocolError("verb_failed", "request timed out after 30000ms (chat.send)");
+					return {};
+				},
+			},
+			join(home, "live-chat-send-timeout", "recovery-cursor.json"),
+		);
+		await timeoutGateway.requestInbound("9001", channelOrigin, `<@${bot.id}> hi`, {
+			mentioned: true,
+			group: true,
+			authorId: "human-1",
+		} as never);
+		expect(timeoutGateway.gatewayAvailable()).toBe(false);
+		expect(timeoutGateway.recoveryRetryPending).toBe(false);
+		for (const code of ["invalid_params", "unauthorized", "action_execution_disabled"] as const) {
+			const gateway = wiredGateway(
+				fakeChannel([]),
+				{
+					request: async (verb: string) => {
+						if (verb === "chat.send") throw new ProtocolError(code, "rejected");
+						return {};
+					},
+				},
+				join(home, `live-chat-send-rejected-${code}`, "recovery-cursor.json"),
+			);
+			await gateway.requestInbound("9002", channelOrigin, `<@${bot.id}> hi`, {
+				mentioned: true,
+				group: true,
+				authorId: "human-1",
+			} as never);
+			expect(gateway.gatewayAvailable()).toBe(true);
+			expect(gateway.recoveryRetryPending).toBe(false);
+		}
+	} finally {
+		console.error = originalError;
+		console.log = originalLog;
+	}
+});
+
+test("an unreadable history scan keeps the root barrier so a live child still waits", async () => {
+	const cursorPath = join(home, "message-create-thread-barrier-unreadable-history", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const childId = snowflakeFromTimestamp(now - 30_000);
+	const trigger = Object.assign(joinRaceTrigger(triggerId), { createdTimestamp: now - 60_001 });
+	const child = Object.assign(
+		message(childId, {
+			content: `ping <@${bot.id}> child`,
+			author: { id: "human-1" },
+			channel: { id: triggerId, type: 11, parentId: "channel-1" } as never,
+			mentions: { has: (user: unknown) => user === bot },
+		}),
+		{ createdTimestamp: now - 30_000 },
+	);
+	const thread = Object.assign(fakeChannel([]), { id: triggerId, parentId: "channel-1" });
+	const parent = fakeChannel([trigger]);
+	const forbidden = Object.assign(new Error("Missing Access"), { code: 50_001 });
+	let historyReadable = false;
+	const originalParentFetch = parent.messages.fetch;
+	parent.messages.fetch = async (options) => {
+		if (!historyReadable) throw forbidden;
+		return originalParentFetch(options);
+	};
+	let rootAttempted!: () => void;
+	const rootSendAttempted = new Promise<void>((resolve) => {
+		rootAttempted = resolve;
+	});
+	let rootFails = true;
+	const delivered: string[] = [];
+	const client = {
+		request: async (verb: string, params?: unknown) => {
+			if (verb !== "chat.send") return {};
+			const id = (params as ChatSendParamsLite).messageId as string;
+			if (id === triggerId && rootFails) {
+				rootAttempted();
+				throw new Error("gateway down");
+			}
+			delivered.push(id);
+			return { engaged: true, turnId: "turn-1" };
+		},
+	};
+	const gateway = gatewayWithDiscord(
+		{
+			channels: {
+				fetch: async (id: string) => {
+					if (id === "channel-1") return parent;
+					return id === triggerId ? thread : undefined;
+				},
+			},
+		},
+		client,
+		cursorPath,
+	);
+	const handler = createDiscordMessageCreateHandler(gateway, {
+		getBotUser: () => bot,
+		channels: { "channel-1": {} },
+		voice: undefined,
+		prepareImages: async () => ({ images: [] }),
+	});
+	const originalError = console.error;
+	const originalWarn = console.warn;
+	console.error = () => {};
+	console.warn = () => {};
+	try {
+		handler(trigger);
+		await rootSendAttempted;
+		await settle(20);
+		gateway.adoptClient(client as never);
+		await gateway.recoverMissedMessages();
+		gateway.cancelRecoveryRetry();
+		handler(child);
+		await settle(30);
+		// The denied history fetch did not prove the root absent: the child stays held.
+		expect(delivered).toEqual([]);
+		historyReadable = true;
+		rootFails = false;
+		await gateway.recoverMissedMessages();
+		for (let attempt = 0; attempt < 200 && delivered.length < 2; attempt++) await Bun.sleep(5);
+		expect(delivered).toEqual([triggerId, childId]);
+	} finally {
+		console.error = originalError;
+		console.warn = originalWarn;
+	}
+});
+
+test("quarantining an unreadable parent releases root barriers and preserves late-root duplicates", async () => {
+	const cursorPath = join(home, "message-create-thread-barrier-quarantined-parent", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const childId = snowflakeFromTimestamp(now - 30_000);
+	const followupId = snowflakeFromTimestamp(now - 20_000);
+	const lateChildId = snowflakeFromTimestamp(now - 5_000);
+	const trigger = Object.assign(joinRaceTrigger(triggerId), { createdTimestamp: now - 60_001 });
+	const threadMessage = (id: string, content: string, timestamp: number) =>
+		Object.assign(
+			message(id, {
+				content,
+				author: { id: "human-1" },
+				channel: { id: triggerId, type: 11, parentId: "channel-1" } as never,
+				mentions: { has: (user: unknown) => user === bot },
+			}),
+			{ createdTimestamp: timestamp },
+		);
+	const child = threadMessage(childId, `ping <@${bot.id}> child`, now - 30_000);
+	const followup = threadMessage(followupId, `ping <@${bot.id}> follow-up`, now - 20_000);
+	const lateChild = threadMessage(lateChildId, `ping <@${bot.id}> late child`, now - 5_000);
+	const thread = Object.assign(fakeChannel([child, followup, lateChild]), { id: triggerId, parentId: "channel-1" });
+	const forbidden = Object.assign(new Error("Missing Access"), { code: 50_001 });
+	let parentHistoryReadable = false;
+	let threadsDiscoverable = false;
+	const parent = fakeChannel([trigger]);
+	const originalParentFetch = parent.messages.fetch;
+	parent.messages.fetch = async (options) => {
+		if (!parentHistoryReadable) throw forbidden;
+		return originalParentFetch(options);
+	};
+	Object.defineProperty(parent, "threads", {
+		configurable: true,
+		get: () =>
+			threadsDiscoverable
+				? {
+						fetchActive: async () => ({ threads: [thread] }),
+						fetchArchived: async () => ({ threads: [], hasMore: false }),
+					}
+				: undefined,
+	});
+	let rootAttempted!: () => void;
+	const rootSendAttempted = new Promise<void>((resolve) => {
+		rootAttempted = resolve;
+	});
+	let rootFails = true;
+	const delivered: string[] = [];
+	const client = {
+		request: async (verb: string, params?: unknown) => {
+			if (verb !== "chat.send") return {};
+			const id = (params as ChatSendParamsLite).messageId as string;
+			if (id === triggerId && rootFails) {
+				rootAttempted();
+				throw new Error("gateway down");
+			}
+			delivered.push(id);
+			return { engaged: true, turnId: "turn-1" };
+		},
+	};
+	const gateway = gatewayWithDiscord(
+		{
+			channels: {
+				fetch: async (id: string) => {
+					if (id === "channel-1") return parent;
+					return id === triggerId ? thread : undefined;
+				},
+			},
+		},
+		client,
+		cursorPath,
+	);
+	const handler = createDiscordMessageCreateHandler(gateway, {
+		getBotUser: () => bot,
+		channels: { "channel-1": {} },
+		voice: undefined,
+		prepareImages: async () => ({ images: [] }),
+	});
+	const originalError = console.error;
+	const originalWarn = console.warn;
+	console.error = () => {};
+	console.warn = () => {};
+	try {
+		handler(trigger);
+		await rootSendAttempted;
+		await settle(20);
+		gateway.adoptClient(client as never);
+		handler(child);
+		handler(followup);
+		await settle(30);
+		// Before the quarantine threshold, the unreadable parent still visits recovery:
+		// the live child and the message queued behind it stay behind the root barrier.
+		expect(delivered).toEqual([]);
+		await gateway.recoverMissedMessages();
+		gateway.cancelRecoveryRetry();
+		await gateway.recoverMissedMessages();
+		gateway.cancelRecoveryRetry();
+		await settle(20);
+		expect(delivered).toEqual([]);
+		// The third unreadable pass quarantines the target. Recovery has given up on
+		// retrying it, so the barrier must release and OrderedIngress must drain.
+		await gateway.recoverMissedMessages();
+		gateway.cancelRecoveryRetry();
+		for (let attempt = 0; attempt < 200 && delivered.length < 2; attempt++) await Bun.sleep(5);
+		expect(delivered).toEqual([childId, followupId]);
+		// New live messages in the quarantined channel's thread also proceed.
+		handler(lateChild);
+		for (let attempt = 0; attempt < 200 && delivered.length < 3; attempt++) await Bun.sleep(5);
+		expect(delivered).toEqual([childId, followupId, lateChildId]);
+		// Once the parent is readable again, the late root is delivered exactly once
+		// after the replies that already went out, and recovery does not resend them.
+		parentHistoryReadable = true;
+		rootFails = false;
+		threadsDiscoverable = true;
+		await gateway.recoverMissedMessages();
+		gateway.cancelRecoveryRetry();
+		await settle(30);
+		expect(delivered).toEqual([childId, followupId, lateChildId, triggerId]);
+		await gateway.recoverMissedMessages();
+		gateway.cancelRecoveryRetry();
+		await settle(30);
+		expect(delivered).toEqual([childId, followupId, lateChildId, triggerId]);
+	} finally {
+		console.error = originalError;
+		console.warn = originalWarn;
+	}
+});
+
+test("an already quarantined channel releases a new root failure's barrier", async () => {
+	const cursorPath = join(home, "message-create-thread-barrier-already-quarantined", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 30_000);
+	const replyId = snowflakeFromTimestamp(now - 10_000);
+	const trigger = Object.assign(joinRaceTrigger(triggerId), { createdTimestamp: now - 30_001 });
+	const reply = Object.assign(
+		message(replyId, {
+			content: `ping <@${bot.id}> reply`,
+			author: { id: "human-1" },
+			channel: { id: triggerId, type: 11, parentId: "channel-1" } as never,
+			mentions: { has: (user: unknown) => user === bot },
+		}),
+		{ createdTimestamp: now - 10_000 },
+	);
+	const thread = Object.assign(fakeChannel([]), { id: triggerId, parentId: "channel-1" });
+	const forbidden = Object.assign(new Error("Missing Access"), { code: 50_001 });
+	const parent = fakeChannel([]);
+	parent.messages.fetch = async () => {
+		throw forbidden;
+	};
+	let rootAttempted!: () => void;
+	const rootSendAttempted = new Promise<void>((resolve) => {
+		rootAttempted = resolve;
+	});
+	const delivered: string[] = [];
+	const client = {
+		request: async (verb: string, params?: unknown) => {
+			if (verb !== "chat.send") return {};
+			const id = (params as ChatSendParamsLite).messageId as string;
+			if (id === triggerId) {
+				rootAttempted();
+				throw new Error("gateway down");
+			}
+			delivered.push(id);
+			return { engaged: true, turnId: "turn-1" };
+		},
+	};
+	const gateway = gatewayWithDiscord(
+		{
+			channels: {
+				fetch: async (id: string) => {
+					if (id === "channel-1") return parent;
+					return id === triggerId ? thread : undefined;
+				},
+			},
+		},
+		client,
+		cursorPath,
+	);
+	const handler = createDiscordMessageCreateHandler(gateway, {
+		getBotUser: () => bot,
+		channels: { "channel-1": {} },
+		voice: undefined,
+		prepareImages: async () => ({ images: [] }),
+	});
+	const originalError = console.error;
+	const originalWarn = console.warn;
+	console.error = () => {};
+	console.warn = () => {};
+	try {
+		for (let pass = 0; pass < 3; pass++) {
+			await gateway.recoverMissedMessages();
+			gateway.cancelRecoveryRetry();
+		}
+		expect(gateway.recoveryRetryPending).toBe(false);
+		handler(trigger);
+		await rootSendAttempted;
+		await settle(20);
+		gateway.adoptClient(client as never);
+		handler(reply);
+		for (let attempt = 0; attempt < 200 && delivered.length < 1; attempt++) await Bun.sleep(5);
+		expect(delivered).toEqual([replyId]);
+	} finally {
+		console.error = originalError;
+		console.warn = originalWarn;
+	}
+});
+
+test("recovery does not join a live child blocked on a root barrier when parent history is unreadable", async () => {
+	const cursorPath = join(home, "message-create-thread-barrier-blocked-live-child", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const childId = snowflakeFromTimestamp(now - 30_000);
+	const trigger = Object.assign(joinRaceTrigger(triggerId), { createdTimestamp: now - 60_001 });
+	const child = Object.assign(
+		message(childId, {
+			content: `ping <@${bot.id}> child`,
+			author: { id: "human-1" },
+			channel: { id: triggerId, type: 11, parentId: "channel-1" } as never,
+			mentions: { has: (user: unknown) => user === bot },
+		}),
+		{ createdTimestamp: now - 30_000 },
+	);
+	const thread = Object.assign(fakeChannel([child]), { id: triggerId, parentId: "channel-1" });
+	const parent = Object.assign(fakeChannel([trigger]), {
+		threads: {
+			fetchActive: async () => ({ threads: [thread] }),
+			fetchArchived: async () => ({ threads: [], hasMore: false }),
+		},
+	});
+	let parentHistoryReadable = false;
+	const originalParentFetch = parent.messages.fetch;
+	parent.messages.fetch = async (options) => {
+		if (!parentHistoryReadable) throw new Error("temporary history outage");
+		return originalParentFetch(options);
+	};
+	let rootAttempted!: () => void;
+	const rootSendAttempted = new Promise<void>((resolve) => {
+		rootAttempted = resolve;
+	});
+	let rootFails = true;
+	const delivered: string[] = [];
+	const client = {
+		request: async (verb: string, params?: unknown) => {
+			if (verb !== "chat.send") return {};
+			const id = (params as ChatSendParamsLite).messageId as string;
+			if (id === triggerId && rootFails) {
+				rootAttempted();
+				throw new Error("gateway down");
+			}
+			delivered.push(id);
+			return { engaged: true, turnId: "turn-1" };
+		},
+	};
+	const gateway = gatewayWithDiscord(
+		{
+			channels: {
+				fetch: async (id: string) => {
+					if (id === "channel-1") return parent;
+					return id === triggerId ? thread : undefined;
+				},
+			},
+		},
+		client,
+		cursorPath,
+	);
+	const handler = createDiscordMessageCreateHandler(gateway, {
+		getBotUser: () => bot,
+		channels: { "channel-1": {} },
+		voice: undefined,
+		prepareImages: async () => ({ images: [] }),
+	});
+	const originalError = console.error;
+	const originalWarn = console.warn;
+	console.error = () => {};
+	console.warn = () => {};
+	try {
+		handler(trigger);
+		await rootSendAttempted;
+		await settle(20);
+		gateway.adoptClient(client as never);
+		handler(child);
+		await settle(30);
+		expect(delivered).toEqual([]);
+		// While the parent history is unreadable, recovery discovers the thread but
+		// the live child is blocked on the root barrier; the pass must still finish.
+		const outcome = await Promise.race([
+			gateway.recoverMissedMessages().then(() => "completed" as const),
+			Bun.sleep(1_000).then(() => "stalled" as const),
+		]);
+		expect(outcome).toBe("completed");
+		gateway.cancelRecoveryRetry();
+		expect(delivered).toEqual([]);
+		parentHistoryReadable = true;
+		rootFails = false;
+		await gateway.recoverMissedMessages();
+		for (let attempt = 0; attempt < 200 && delivered.length < 2; attempt++) await Bun.sleep(5);
+		expect(delivered).toEqual([triggerId, childId]);
+	} finally {
+		console.error = originalError;
+		console.warn = originalWarn;
+	}
+});
+
+test("recovery registers the root barrier before awaiting image preparation", async () => {
+	const cursorPath = join(home, "message-create-thread-barrier-recovery-prep", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const childId = snowflakeFromTimestamp(now - 30_000);
+	const trigger = Object.assign(joinRaceTrigger(triggerId), { createdTimestamp: now - 60_001 });
+	const child = Object.assign(
+		message(childId, {
+			content: `ping <@${bot.id}> child`,
+			author: { id: "human-1" },
+			channel: { id: triggerId, type: 11, parentId: "channel-1" } as never,
+			mentions: { has: (user: unknown) => user === bot },
+		}),
+		{ createdTimestamp: now - 30_000 },
+	);
+	const thread = Object.assign(fakeChannel([]), { id: triggerId, parentId: "channel-1" });
+	const parent = fakeChannel([trigger]);
+	let recoveryPrepareStarted!: () => void;
+	const recoveryPrepareStart = new Promise<void>((resolve) => {
+		recoveryPrepareStarted = resolve;
+	});
+	let releaseRecoveryPrepare!: () => void;
+	const recoveryPrepareGate = new Promise<void>((resolve) => {
+		releaseRecoveryPrepare = resolve;
+	});
+	let heldRecoveryPrepare = false;
+	const delivered: string[] = [];
+	const client = {
+		request: async (verb: string, params?: unknown) => {
+			if (verb !== "chat.send") return {};
+			delivered.push((params as ChatSendParamsLite).messageId as string);
+			return { engaged: true, turnId: "turn-1" };
+		},
+	};
+	const gateway = gatewayWithDiscord(
+		{
+			channels: {
+				fetch: async (id: string) => {
+					if (id === "channel-1") return parent;
+					return id === triggerId ? thread : undefined;
+				},
+			},
+		},
+		client,
+		cursorPath,
+		{ "channel-1": {} },
+		() => bot,
+		async () => {
+			if (!heldRecoveryPrepare) {
+				heldRecoveryPrepare = true;
+				recoveryPrepareStarted();
+				await recoveryPrepareGate;
+			}
+			return { images: [] };
+		},
+	);
+	const handler = createDiscordMessageCreateHandler(gateway, {
+		getBotUser: () => bot,
+		channels: { "channel-1": {} },
+		voice: undefined,
+		prepareImages: async () => ({ images: [] }),
+	});
+	const originalError = console.error;
+	console.error = () => {};
+	const recovery = gateway.recoverMissedMessages();
+	try {
+		await recoveryPrepareStart;
+		handler(child);
+		await settle(30);
+		expect(delivered).toEqual([]);
+		releaseRecoveryPrepare();
+		await recovery;
+		for (let attempt = 0; attempt < 200 && delivered.length < 2; attempt++) await Bun.sleep(5);
+		expect(delivered).toEqual([triggerId, childId]);
+	} finally {
+		releaseRecoveryPrepare();
+		await recovery;
+		console.error = originalError;
+	}
+});
+
+test("a gateway-discovered pending root in an unconfigured channel holds its barrier until the retry delivers it", async () => {
+	const cursorPath = join(home, "gateway-root-unconfigured-retry", "recovery-cursor.json");
+	const now = Date.now();
+	const rootId = snowflakeFromTimestamp(now - 60_000);
+	const childId = snowflakeFromTimestamp(now - 30_000);
+	const parentMessages: DiscordInboundMessage[] = [];
+	const delivered: string[] = [];
+	let rootFails = true;
+	const fixture = gatewayDiscoveredRootFixture({
+		cursorPath,
+		channelId: "channel-2",
+		rootId,
+		childId,
+		now,
+		parentMessages,
+		delivered,
+		pendingRoots: () => [{ messageId: rootId, channelId: "channel-2" }],
+		rootError: () => (rootFails ? new Error("gateway temporarily unavailable") : undefined),
+	});
+	parentMessages.push(fixture.root);
+	const originalError = console.error;
+	console.error = () => {};
+	try {
+		await fixture.gateway.recoverMissedMessages();
+		fixture.gateway.cancelRecoveryRetry();
+		expect(delivered).toEqual([]);
+		fixture.handler(fixture.child);
+		await settle(30);
+		expect(delivered).toEqual([]);
+		rootFails = false;
+		await fixture.gateway.recoverMissedMessages();
+		for (let attempt = 0; attempt < 200 && delivered.length < 2; attempt++) await Bun.sleep(5);
+		expect(delivered).toEqual([rootId, childId]);
+	} finally {
+		fixture.gateway.cancelRecoveryRetry();
+		console.error = originalError;
+	}
+});
+
+test("a gateway-discovered root absent from the next complete query releases its barrier", async () => {
+	const cursorPath = join(home, "gateway-root-unconfigured-absent", "recovery-cursor.json");
+	const now = Date.now();
+	const rootId = snowflakeFromTimestamp(now - 60_000);
+	const childId = snowflakeFromTimestamp(now - 30_000);
+	const parentMessages: DiscordInboundMessage[] = [];
+	const delivered: string[] = [];
+	let reported = true;
+	const fixture = gatewayDiscoveredRootFixture({
+		cursorPath,
+		channelId: "channel-2",
+		rootId,
+		childId,
+		now,
+		parentMessages,
+		delivered,
+		pendingRoots: () => (reported ? [{ messageId: rootId, channelId: "channel-2" }] : []),
+		rootError: () => new Error("gateway temporarily unavailable"),
+	});
+	parentMessages.push(fixture.root);
+	const originalError = console.error;
+	console.error = () => {};
+	try {
+		await fixture.gateway.recoverMissedMessages();
+		fixture.gateway.cancelRecoveryRetry();
+		fixture.handler(fixture.child);
+		await settle(30);
+		expect(delivered).toEqual([]);
+		reported = false;
+		await fixture.gateway.recoverMissedMessages();
+		for (let attempt = 0; attempt < 200 && delivered.length < 1; attempt++) await Bun.sleep(5);
+		expect(delivered).toEqual([childId]);
+	} finally {
+		fixture.gateway.cancelRecoveryRetry();
+		console.error = originalError;
+	}
+});
+
+test("a gateway-discovered root in a quarantined channel does not strand a live child", async () => {
+	const cursorPath = join(home, "gateway-root-unconfigured-quarantined", "recovery-cursor.json");
+	const now = Date.now();
+	const rootId = snowflakeFromTimestamp(now - 60_000);
+	const childId = snowflakeFromTimestamp(now - 30_000);
+	const parentMessages: DiscordInboundMessage[] = [];
+	const delivered: string[] = [];
+	const forbidden = Object.assign(new Error("Missing Access"), { code: 50_001 });
+	const fixture = gatewayDiscoveredRootFixture({
+		cursorPath,
+		channelId: "channel-2",
+		rootId,
+		childId,
+		now,
+		parentMessages,
+		delivered,
+		pendingRoots: () => [{ messageId: rootId, channelId: "channel-2" }],
+		channelError: () => forbidden,
+	});
+	parentMessages.push(fixture.root);
+	const originalError = console.error;
+	const originalWarn = console.warn;
+	console.error = () => {};
+	console.warn = () => {};
+	try {
+		for (let pass = 0; pass < 4; pass++) {
+			await fixture.gateway.recoverMissedMessages();
+			fixture.gateway.cancelRecoveryRetry();
+		}
+		fixture.handler(fixture.child);
+		for (let attempt = 0; attempt < 200 && delivered.length < 1; attempt++) await Bun.sleep(5);
+		expect(delivered).toEqual([childId]);
+	} finally {
+		fixture.gateway.cancelRecoveryRetry();
+		console.error = originalError;
+		console.warn = originalWarn;
+	}
+});
+
+for (const mode of ["deleted", "terminal"] as const) {
+	test(`a gateway-discovered root in an unconfigured channel releases its barrier when the root is ${mode}`, async () => {
+		const cursorPath = join(home, `gateway-root-unconfigured-${mode}`, "recovery-cursor.json");
+		const now = Date.now();
+		const rootId = snowflakeFromTimestamp(now - 60_000);
+		const childId = snowflakeFromTimestamp(now - 30_000);
+		const parentMessages: DiscordInboundMessage[] = [];
+		const delivered: string[] = [];
+		let failure = new Error("gateway temporarily unavailable");
+		const fixture = gatewayDiscoveredRootFixture({
+			cursorPath,
+			channelId: "channel-2",
+			rootId,
+			childId,
+			now,
+			parentMessages,
+			delivered,
+			pendingRoots: () => [{ messageId: rootId, channelId: "channel-2" }],
+			rootError: () => failure,
+		});
+		parentMessages.push(fixture.root);
+		const originalError = console.error;
+		console.error = () => {};
+		try {
+			await fixture.gateway.recoverMissedMessages();
+			fixture.gateway.cancelRecoveryRetry();
+			fixture.handler(fixture.child);
+			await settle(30);
+			expect(delivered).toEqual([]);
+			if (mode === "deleted") parentMessages.length = 0;
+			else failure = new Error("payload too large");
+			await fixture.gateway.recoverMissedMessages();
+			for (let attempt = 0; attempt < 200 && delivered.length < 1; attempt++) await Bun.sleep(5);
+			expect(delivered).toEqual([childId]);
+		} finally {
+			fixture.gateway.cancelRecoveryRetry();
+			console.error = originalError;
+		}
+	});
+}
+
+test("a failed live root in an unconfigured channel not reported by the gateway releases its barrier", async () => {
+	const cursorPath = join(home, "gateway-root-unconfigured-undiscovered", "recovery-cursor.json");
+	const now = Date.now();
+	const rootId = snowflakeFromTimestamp(now - 60_000);
+	const childId = snowflakeFromTimestamp(now - 30_000);
+	const parentMessages: DiscordInboundMessage[] = [];
+	const delivered: string[] = [];
+	let rootAttempted!: () => void;
+	const rootSendAttempted = new Promise<void>((resolve) => {
+		rootAttempted = resolve;
+	});
+	const fixture = gatewayDiscoveredRootFixture({
+		cursorPath,
+		channelId: "channel-2",
+		rootId,
+		childId,
+		now,
+		parentMessages,
+		delivered,
+		pendingRoots: () => [],
+		rootError: () => new ProtocolError("verb_failed", "gateway temporarily unavailable"),
+		onRootAttempt: () => rootAttempted(),
+	});
+	parentMessages.push(fixture.root);
+	const originalError = console.error;
+	console.error = () => {};
+	try {
+		await fixture.gateway.recoverMissedMessages();
+		fixture.gateway.cancelRecoveryRetry();
+		fixture.handler(fixture.root);
+		await rootSendAttempted;
+		await settle(20);
+		fixture.handler(fixture.child);
+		for (let attempt = 0; attempt < 200 && delivered.length < 1; attempt++) await Bun.sleep(5);
+		expect(delivered).toEqual([childId]);
+	} finally {
+		fixture.gateway.cancelRecoveryRetry();
+		console.error = originalError;
+	}
+});
+
+for (const withImages of [false, true]) {
+	test(`oversized Korean joined-thread history keeps the newest fitting entries${withImages ? " with prepared images" : ""}`, async () => {
+		const cursorPath = join(home, `joined-thread-oversized-${withImages ? "images" : "text"}`, "recovery-cursor.json");
+		const now = Date.now();
+		const triggerId = snowflakeFromTimestamp(now - 200_000);
+		const trigger = joinRaceTrigger(triggerId);
+		const body = "가".repeat(4_000);
+		const replies = Array.from({ length: 200 }, (_, index) => {
+			const at = now - 100_000 + index;
+			return Object.assign(nonEngagingReply(snowflakeFromTimestamp(at), `${body}${index}`, triggerId), {
+				createdTimestamp: at,
+			});
+		});
+		const thread = Object.assign(fakeChannel(replies), { id: triggerId, parentId: "channel-1" });
+		const { gateway, attempts } = framedGateway(thread, cursorPath);
+		const engagement = decideInbound(trigger, bot, undefined);
+		if (!engagement) throw new Error("expected mention engagement");
+		const origin = await gateway.prepareThreadOrigin(trigger, engagement, channelOrigin);
+		const images = withImages ? [{ data: "A".repeat(150_000), mimeType: "image/jpeg" as const }] : undefined;
+		const sent = await gateway.requestInboundResult(
+			triggerId,
+			origin,
+			trigger.content,
+			engagement,
+			undefined,
+			undefined,
+			undefined,
+			images,
+		);
+		expect(sent.verdict).toBe("acked");
+		expect(attempts).toHaveLength(1);
+		const params = attempts[0] as ChatSendParamsLite & Record<string, unknown>;
+		expect(params.messageId).toBe(triggerId);
+		if (withImages) expect(params.images).toEqual(images);
+		else expect(params.images).toBeUndefined();
+		const history = params.history ?? [];
+		const allIds = replies.map((reply) => reply.id).sort((a, b) => (BigInt(a) < BigInt(b) ? -1 : 1));
+		expect(history.length).toBeGreaterThan(0);
+		expect(history.length).toBeLessThan(RECOVERY_PAGE_LIMIT);
+		expect(history.map((entry) => entry.messageId)).toEqual(allIds.slice(-history.length));
+		expect(() => framedChatSend(params)).not.toThrow();
+		const olderIndex = allIds.length - history.length - 1;
+		const olderBody = replies[olderIndex]?.content ?? "";
+		const olderEntry = {
+			messageId: allIds[olderIndex] as string,
+			authorId: "helper-bot",
+			authorIsBot: true,
+			body: olderBody,
+			receivedAt: new Date(now - 100_000 + olderIndex).toISOString(),
+		};
+		expect(Buffer.byteLength(framedChatSend(params), "utf8")).toBeLessThanOrEqual(MAX_FRAME_BYTES + 1);
+		expect(() => framedChatSend({ ...params, history: [olderEntry, ...history] })).toThrow();
+	});
+}
+
+test("a thread longer than the page bound puts the newest replies in the snapshot in order", async () => {
+	const cursorPath = join(home, "joined-thread-newest-page", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 700_000);
+	const trigger = joinRaceTrigger(triggerId);
+	const replies = Array.from({ length: 550 }, (_, index) => {
+		const at = now - 600_000 + index;
+		return Object.assign(nonEngagingReply(snowflakeFromTimestamp(at), `reply ${index}`, triggerId), {
+			createdTimestamp: at,
+		});
+	});
+	const thread = Object.assign(fakeChannel(replies), { id: triggerId, parentId: "channel-1" });
+	const { gateway, attempts } = framedGateway(thread, cursorPath);
+	const engagement = decideInbound(trigger, bot, undefined);
+	if (!engagement) throw new Error("expected mention engagement");
+	const origin = await gateway.prepareThreadOrigin(trigger, engagement, channelOrigin);
+	const sent = await gateway.requestInboundResult(triggerId, origin, trigger.content, engagement);
+	expect(sent.verdict).toBe("acked");
+	expect(attempts).toHaveLength(1);
+	const history = attempts[0]?.history ?? [];
+	expect(history.map((entry) => entry.messageId)).toEqual(replies.slice(-RECOVERY_PAGE_LIMIT).map((reply) => reply.id));
+});
+
+test("a trigger that leaves no room for joined-thread history is still sent without it", async () => {
+	const cursorPath = join(home, "joined-thread-no-room", "recovery-cursor.json");
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 200_000);
+	const triggerText = `<@${bot.id}> ${"가".repeat(200_000)}`;
+	const trigger = joinRaceTrigger(triggerId, triggerText);
+	const reply = Object.assign(
+		nonEngagingReply(snowflakeFromTimestamp(now - 100_000), "나".repeat(200_000), triggerId),
+		{ createdTimestamp: now - 100_000 },
+	);
+	const thread = Object.assign(fakeChannel([reply]), { id: triggerId, parentId: "channel-1" });
+	const { gateway, attempts } = framedGateway(thread, cursorPath);
+	const engagement = decideInbound(trigger, bot, undefined);
+	if (!engagement) throw new Error("expected mention engagement");
+	const errors: string[] = [];
+	const originalError = console.error;
+	console.error = (...args: unknown[]) => void errors.push(args.map(String).join(" "));
+	try {
+		const origin = await gateway.prepareThreadOrigin(trigger, engagement, channelOrigin);
+		const sent = await gateway.requestInboundResult(triggerId, origin, trigger.content, engagement);
+		expect(sent.verdict).toBe("acked");
+	} finally {
+		console.error = originalError;
+	}
+	expect(attempts).toHaveLength(1);
+	expect(attempts[0]?.messageId).toBe(triggerId);
+	expect(attempts[0]?.history).toBeUndefined();
+	expect(errors.some((line) => line.includes("sending trigger without history"))).toBe(true);
 });
 
 test("thread rename runs once when live and recovery share the same message id", async () => {
@@ -2641,7 +5068,7 @@ test("an acknowledgement-only legacy cursor rewinds and replays after database r
 	await writeFile(join(directory, "image-outbox.json"), "[]");
 	await saveRecoveryCursors(cursorPath, {
 		...cursorState({}),
-		acknowledged: { [recent]: staleAcknowledgement },
+		acknowledged: { [recent]: { seq: staleAcknowledgement } },
 		gatewayDbIdentity: undefined,
 	});
 	const channel = fakeChannel([message(recent)]);
@@ -2661,7 +5088,7 @@ test("an acknowledgement-only legacy cursor rewinds and replays after database r
 		const state = await loadRecoveryCursors(cursorPath);
 		expect(state.gatewayDbIdentity).toBe("test-db");
 		expect(sent).toContain(recent);
-		expect(state.acknowledged[recent]).toBeGreaterThan(staleAcknowledgement);
+		expect(state.acknowledged[recent]?.seq).toBeGreaterThan(staleAcknowledgement);
 	} finally {
 		cleanupTimers();
 	}
@@ -2862,4 +5289,116 @@ test("resetting acknowledged ids allows a restored database to replay them", asy
 	gate.resetAcknowledged();
 	expect(gate.acked("message-1")).toBe(false);
 	expect(await gate.join("message-1", async () => "acked")).toBe("acked");
+});
+
+test("a live image that loses the thread-creation race retries into the joined thread and releases its child barrier", async () => {
+	const cursorPath = join(home, "image-thread-race", "recovery-cursor.json");
+	const cleanupTimers = trackTimers();
+	const originalError = console.error;
+	console.error = () => {};
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const existingId = snowflakeFromTimestamp(now - 45_000);
+	const childId = snowflakeFromTimestamp(now - 30_000);
+	let startThreadCalls = 0;
+	const trigger = Object.assign(joinRaceTrigger(triggerId, `<@${bot.id}> inspect image`), {
+		createdTimestamp: now - 60_001,
+		attachments: [{ name: "photo.png", contentType: "image/png", url: "https://cdn.discordapp.com/photo.png" }],
+	});
+	const race = trigger as unknown as { startThread: () => Promise<{ id: string }> };
+	const originalStartThread = race.startThread;
+	race.startThread = async () => {
+		startThreadCalls++;
+		return originalStartThread();
+	};
+	const existingReply = message(existingId, {
+		content: `before the trigger <@${bot.id}>`,
+		author: { id: "human-1", username: "human-1", bot: false } as never,
+		channel: { id: triggerId, type: 11, parentId: "channel-1" } as never,
+		mentions: { has: (user: unknown) => user === bot },
+	});
+	const child = message(childId, {
+		content: `<@${bot.id}> follow up`,
+		author: { id: "human-1" },
+		channel: { id: triggerId, type: 11, parentId: "channel-1" } as never,
+		mentions: { has: (user: unknown) => user === bot },
+	});
+	const parent = fakeChannel([trigger]);
+	const joinedThread = Object.assign(fakeChannel([existingReply]), { id: triggerId, parentId: "channel-1" });
+	const sent: ChatSendParamsLite[] = [];
+	let rootAttempted!: () => void;
+	const rootAttemptedPromise = new Promise<void>((resolve) => {
+		rootAttempted = resolve;
+	});
+	let failFirstTriggerSend = true;
+	const client = {
+		request: async (verb: string, params?: unknown) => {
+			if (verb !== "chat.send") return {};
+			const parsed = params as ChatSendParamsLite;
+			sent.push(parsed);
+			const messageId = parsed.messageId as string;
+			if (messageId === triggerId && failFirstTriggerSend) {
+				failFirstTriggerSend = false;
+				rootAttempted();
+				throw new Error("gateway down");
+			}
+			return { engaged: true, turnId: messageId === triggerId ? "turn-root" : "turn-child" };
+		},
+	};
+	let preparations = 0;
+	const gateway = gatewayWithDiscord(
+		{
+			channels: {
+				fetch: async (id: string) => {
+					if (id === "channel-1") return parent;
+					return id === triggerId ? joinedThread : undefined;
+				},
+			},
+		},
+		client,
+		cursorPath,
+		{ "channel-1": {} },
+		() => bot,
+		async () => {
+			preparations++;
+			return { images: [{ data: "AQID", mimeType: "image/jpeg" as const }], notice: "" };
+		},
+	);
+	const handler = createDiscordMessageCreateHandler(gateway, {
+		getBotUser: () => bot,
+		channels: { "channel-1": {} },
+		voice: undefined,
+		prepareImages: async () => ({ images: [] }),
+	});
+	try {
+		handler(trigger);
+		await rootAttemptedPromise;
+		await settle(20);
+		expect(startThreadCalls).toBe(1);
+		// Reconnect after the failed root send. The joined thread origin is already
+		// durable in the image outbox, so the retry must not start a second thread.
+		gateway.adoptClient(client as never);
+		handler(child);
+		await settle(30);
+		expect(sent.map((entry) => entry.messageId)).toEqual([triggerId]);
+		await gateway.recoverMissedMessages();
+		for (let attempt = 0; attempt < 200 && sent.length < 3; attempt++) await Bun.sleep(5);
+		expect(sent.map((entry) => entry.messageId)).toEqual([triggerId, triggerId, childId]);
+		for (const rootAttempt of sent.filter((entry) => entry.messageId === triggerId)) {
+			expect(rootAttempt.origin).toMatchObject({
+				platform: "discord",
+				kind: "thread",
+				conversationId: triggerId,
+				parentId: "channel-1",
+			});
+			expect(rootAttempt.images).toHaveLength(1);
+			expect(rootAttempt.history?.map((entry) => entry.messageId)).toEqual([existingId]);
+		}
+		expect(startThreadCalls).toBe(1);
+		expect(preparations).toBe(1);
+	} finally {
+		gateway.cancelRecoveryRetry();
+		cleanupTimers();
+		console.error = originalError;
+	}
 });

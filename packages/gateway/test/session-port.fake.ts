@@ -153,6 +153,7 @@ export class ScriptedSessionPort implements SessionPort {
 	readonly resumes: Array<{ sessionId: string; repo: string; originKey: string; epoch: number }> = [];
 	readonly inspections: Array<{ sessionId: string; repo: string }> = [];
 	readonly models: Array<{ sessionId: string; repo: string; selection: GjcModelSelection }> = [];
+	readonly clearedModels: Array<{ sessionId: string; repo: string }> = [];
 	readonly serviceTiers: Array<{ sessionId: string; repo: string; tier: GjcServiceTier }> = [];
 	readonly closes: Array<{ sessionId: string; repo: string; ifIdle?: boolean }> = [];
 	readonly principalChecks: Array<{ sessionId: string; repo: string; originKey: string; epoch: number }> = [];
@@ -516,6 +517,19 @@ export class ScriptedSessionPort implements SessionPort {
 	}): Promise<{ readonly changed: boolean }> {
 		if (relay) this.relayedRequests.push("setModel");
 		this.models.push(input);
+		return { changed: true };
+	}
+
+	async clearModel({
+		relay,
+		...input
+	}: {
+		sessionId: string;
+		repo: string;
+		relay?: TailHandle;
+	}): Promise<{ readonly changed: boolean }> {
+		if (relay) this.relayedRequests.push("clearModel");
+		this.clearedModels.push(input);
 		return { changed: true };
 	}
 

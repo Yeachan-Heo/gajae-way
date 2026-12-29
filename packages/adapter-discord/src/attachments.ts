@@ -1,6 +1,6 @@
 import type { ImageFetch, ImagePreparationBudget } from "@gajae-gateway/images";
 import { downloadPromptImage, PromptImageDownloadError, preparePromptImages } from "@gajae-gateway/images";
-import type { PromptImage } from "@gajae-gateway/protocol";
+import { escapeAttachmentField, type PromptImage } from "@gajae-gateway/protocol";
 import { formatVoiceDuration } from "@gajae-gateway/voice";
 
 /**
@@ -218,7 +218,7 @@ export function describeAttachment(attachment: AttachmentLike): string {
 	} else {
 		parts.push(attachmentKind(attachment));
 		const name = nonBlank(attachment.name);
-		if (name) parts.push(name);
+		if (name) parts.push(escapeAttachmentField(name));
 	}
 	const size = formatSize(attachment.size);
 	if (size) parts.push(size);

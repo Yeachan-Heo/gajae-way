@@ -124,6 +124,8 @@ liveTest(
 			expect(kinds.at(-1)).toBe("agent_end");
 			const toolStart = frames.find((frame) => frame.rawKind === "tool_execution_start")!;
 			expect(toolStart.payload.toolName).toBe("bash");
+			// gjc also emits start and end for a call it refuses to run.
+			expect(frames.find((frame) => frame.rawKind === "tool_execution_end")?.payload.isError).toBeUndefined();
 			expect(kinds.indexOf("tool_execution_start")).toBeGreaterThan(
 				frames.findIndex((frame) => frame.assistantText?.includes("RELAY_LIVE_INTERIM")),
 			);

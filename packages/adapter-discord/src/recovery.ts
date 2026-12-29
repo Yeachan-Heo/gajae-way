@@ -74,6 +74,17 @@ export interface KnownDmConversation {
 	readonly seq: number;
 }
 
+/** One durably acknowledged message id, retaining the origin that accepted it when known. */
+export interface RecoveryAcknowledgedEntry {
+	readonly seq: number;
+	/**
+	 * Gateway origin key the acknowledged chat.send was sent under. Legacy records
+	 * persisted by older adapters carry no origin and must be reconciled with the
+	 * gateway before a thread root barrier treats them as thread-origin acceptance.
+	 */
+	readonly originKey?: string;
+}
+
 export interface RecoveryCursorState {
 	/** Highest message id a recovery pass walked past, per recoverable conversation. */
 	readonly recoveredThrough: Readonly<Record<string, string>>;
@@ -94,11 +105,12 @@ export interface RecoveryCursorState {
 	readonly attempts: Readonly<Record<string, RecoveryAttemptRecord>>;
 	/**
 	 * Message ids the gateway acknowledged live or during a recovery attempt, with their
-	 * insertion sequence. Persisted separately from recoveredThrough so a restart can skip
-	 * duplicate image preparation without claiming recovery progress it never made.
+	 * insertion sequence and accepted origin when known. Persisted separately from
+	 * recoveredThrough so a restart can skip duplicate image preparation without claiming
+	 * recovery progress it never made.
 	 * Bounded by RECOVERY_ACKNOWLEDGED_CAP, lowest `seq` pruned first.
 	 */
-	readonly acknowledged: Readonly<Record<string, number>>;
+	readonly acknowledged: Readonly<Record<string, RecoveryAcknowledgedEntry>>;
 	/** Bounded discard log, oldest pruned first (RECOVERY_DEAD_LETTER_CAP). */
 	readonly deadLetters: readonly RecoveryDeadLetter[];
 	/** Per-conversation discard aggregates; never evicted. */
@@ -219,7 +231,7 @@ export async function loadRecoveryCursors(path: string): Promise<RecoveryCursorS
 		...Object.values(quarantined).map((entry) => entry.seq),
 		...Object.values(knownDms).map((entry) => entry.seq),
 		...Object.values(attempts).map((entry) => entry.seq),
-		...Object.values(acknowledged),
+		...Object.values(acknowledged).map((entry) => entry.seq),
 	];
 	const stored = typeof record.sequence === "number" && Number.isSafeInteger(record.sequence) ? record.sequence : 0;
 	return {
@@ -326,11 +338,20 @@ export function rememberKnownDm(
 	);
 }
 
-function readAcknowledged(entries: unknown): Record<string, number> {
-	const acknowledged: Record<string, number> = {};
+function readAcknowledged(entries: unknown): Record<string, RecoveryAcknowledgedEntry> {
+	const acknowledged: Record<string, RecoveryAcknowledgedEntry> = {};
 	if (typeof entries === "object" && entries !== null && !Array.isArray(entries)) {
 		for (const [id, value] of Object.entries(entries)) {
-			if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) acknowledged[id] = value;
+			// Legacy cursor files stored only the insertion sequence; no origin was recorded.
+			if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) {
+				acknowledged[id] = { seq: value };
+				continue;
+			}
+			if (typeof value !== "object" || value === null || Array.isArray(value)) continue;
+			const entry = value as Record<string, unknown>;
+			if (typeof entry.seq !== "number" || !Number.isSafeInteger(entry.seq) || entry.seq < 0) continue;
+			const originKey = typeof entry.originKey === "string" && entry.originKey ? entry.originKey : undefined;
+			acknowledged[id] = { seq: entry.seq, ...(originKey ? { originKey } : {}) };
 		}
 	}
 	return acknowledged;
@@ -339,23 +360,35 @@ function readAcknowledged(entries: unknown): Record<string, number> {
 /**
  * Records a gateway-acknowledged message id durably so a restart can recognize it before
  * image preparation. Deliberately does not touch recoveredThrough: only a completed
- * recovery pass may advance the recovery watermark.
+ * recovery pass may advance the recovery watermark. A legacy record without an origin is
+ * upgraded in place when a later confirmation supplies the origin that accepted it.
  */
 export function recordAcknowledged(
 	state: RecoveryCursorState,
 	messageId: string,
+	originKey?: string,
 	cap = RECOVERY_ACKNOWLEDGED_CAP,
 ): RecoveryCursorState {
-	if (state.acknowledged[messageId] !== undefined) return state;
-	const sequence = state.sequence + 1;
-	const acknowledged: Record<string, number> = { ...state.acknowledged, [messageId]: sequence };
-	let overflow = Object.keys(acknowledged).length - cap;
-	if (overflow > 0) {
-		const oldest = Object.entries(acknowledged).sort((a, b) => a[1] - b[1]);
-		for (const [id] of oldest) {
-			if (overflow <= 0) break;
-			delete acknowledged[id];
-			overflow--;
+	const existing = state.acknowledged[messageId];
+	if (existing !== undefined && (originKey === undefined || existing.originKey !== undefined)) return state;
+	const isNew = existing === undefined;
+	const sequence = isNew ? state.sequence + 1 : state.sequence;
+	const acknowledged: Record<string, RecoveryAcknowledgedEntry> = {
+		...state.acknowledged,
+		[messageId]: {
+			seq: existing?.seq ?? sequence,
+			...((existing?.originKey ?? originKey) ? { originKey: existing?.originKey ?? originKey } : {}),
+		},
+	};
+	if (isNew) {
+		let overflow = Object.keys(acknowledged).length - cap;
+		if (overflow > 0) {
+			const oldest = Object.entries(acknowledged).sort((a, b) => a[1].seq - b[1].seq);
+			for (const [id] of oldest) {
+				if (overflow <= 0) break;
+				delete acknowledged[id];
+				overflow--;
+			}
 		}
 	}
 	return { ...state, acknowledged, sequence };

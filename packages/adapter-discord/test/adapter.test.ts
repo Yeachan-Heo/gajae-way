@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { ImagePreparationBudget } from "@gajae-gateway/images";
 import type { ChatMessagePayload, ChatProgressPayload } from "@gajae-gateway/protocol";
 import { PRESENCE_MIN_SWAP_MS } from "@gajae-gateway/protocol";
+import { DiscordAPIError, DiscordjsError, DiscordjsErrorCodes, RESTJSONErrorCodes } from "discord.js";
 import { createDiscordImagePreparer } from "../src/attachments";
 import { DiscordAdapterStartupError, loadDiscordAdapterConfig } from "../src/config";
 import {
@@ -1168,6 +1169,223 @@ test("an archived thread whose reopen fails transiently is a definitive lookup f
 		{
 			verb: "delivery.fail",
 			params: { deliveryId: "delivery-1", reason: "resolve_failed: fetch failed", ambiguous: false },
+		},
+	]);
+});
+
+test("a permission-denied thread send falls back to the parent channel once", async () => {
+	const requests: Array<{ verb: string; params: unknown }> = [];
+	const sent: Array<[string, unknown]> = [];
+	const thread = {
+		send: async () => Promise.reject(Object.assign(new Error("Missing Permissions"), { code: 50013 })),
+	};
+	const parent = {
+		send: async (payload: unknown) => {
+			sent.push(["channel-1", payload]);
+			return { id: "parent-message" };
+		},
+	};
+	const discord: DiscordClientLike = {
+		channels: {
+			fetch: async (id: string) => (id === "thread-1" ? thread : parent),
+		},
+	};
+	const errors: string[] = [];
+	const original = console.error;
+	console.error = (line: string) => void errors.push(line);
+	try {
+		await settleDiscordDelivery(mockGateway(requests), discord, {
+			...threadDelivery("monitor result"),
+			replyToMessageId: "message-in-thread",
+		});
+	} finally {
+		console.error = original;
+	}
+	expect(sent).toEqual([
+		["channel-1", { content: "monitor result", nonce: discordDeliveryNonce("delivery-1", 0), enforceNonce: true }],
+	]);
+	expect(requests).toEqual([
+		{ verb: "delivery.confirm", params: { deliveryId: "delivery-1", platformMessageId: "parent-message" } },
+	]);
+	expect(errors).toEqual([
+		"Discord delivery delivery-1: thread thread-1 send refused for missing permission; delivered to parent channel channel-1 instead.",
+	]);
+});
+
+test("a permission-denied thread lookup falls back to the parent channel", async () => {
+	const requests: Array<{ verb: string; params: unknown }> = [];
+	const sent: unknown[] = [];
+	const discord: DiscordClientLike = {
+		channels: {
+			fetch: async (id: string) => {
+				if (id === "thread-1") throw Object.assign(new Error("Missing Access"), { code: 50001 });
+				return { send: async (payload: unknown) => void sent.push(payload) };
+			},
+		},
+	};
+	const original = console.error;
+	console.error = () => {};
+	try {
+		await settleDiscordDelivery(mockGateway(requests), discord, threadDelivery("monitor result"));
+	} finally {
+		console.error = original;
+	}
+	expect(sent).toEqual([
+		{ content: "monitor result", nonce: discordDeliveryNonce("delivery-1", 0), enforceNonce: true },
+	]);
+	expect(requests).toEqual([{ verb: "delivery.confirm", params: { deliveryId: "delivery-1" } }]);
+});
+
+test("a permission-denied legacy or private thread lookup never falls back to the parent channel", async () => {
+	const origins: Array<ChatMessagePayload["origin"]> = [
+		{ platform: "discord", kind: "thread", conversationId: "thread-1", parentId: "channel-1" },
+		{
+			platform: "discord",
+			kind: "thread",
+			conversationId: "thread-1",
+			parentId: "channel-1",
+			threadVisibility: "private",
+		},
+	];
+	for (const origin of origins) {
+		const requests: Array<{ verb: string; params: unknown }> = [];
+		const fetched: string[] = [];
+		const sent: unknown[] = [];
+		const discord: DiscordClientLike = {
+			channels: {
+				fetch: async (id: string) => {
+					fetched.push(id);
+					if (id === "thread-1") throw Object.assign(new Error("Missing Access"), { code: 50001 });
+					return { send: async (payload: unknown) => void sent.push(payload) };
+				},
+			},
+		};
+		const original = console.error;
+		console.error = () => {};
+		try {
+			await settleDiscordDelivery(mockGateway(requests), discord, { ...delivery("private reply"), origin });
+		} finally {
+			console.error = original;
+		}
+		expect(fetched).toEqual(["thread-1"]);
+		expect(sent).toEqual([]);
+		expect(requests).toEqual([
+			{ verb: "delivery.fail", params: { deliveryId: "delivery-1", reason: "Missing Access", ambiguous: false } },
+		]);
+	}
+});
+
+test("a permission-denied legacy or private thread send never falls back to the parent channel", async () => {
+	const origins: Array<ChatMessagePayload["origin"]> = [
+		{ platform: "discord", kind: "thread", conversationId: "thread-1", parentId: "channel-1" },
+		{
+			platform: "discord",
+			kind: "thread",
+			conversationId: "thread-1",
+			parentId: "channel-1",
+			threadVisibility: "private",
+		},
+	];
+	for (const origin of origins) {
+		const requests: Array<{ verb: string; params: unknown }> = [];
+		const fetched: string[] = [];
+		const sent: Array<[string, unknown]> = [];
+		const thread = {
+			send: async () => Promise.reject(Object.assign(new Error("Missing Permissions"), { code: 50013 })),
+		};
+		const discord: DiscordClientLike = {
+			channels: {
+				fetch: async (id: string) => {
+					fetched.push(id);
+					return id === "thread-1" ? thread : { send: async (payload: unknown) => void sent.push([id, payload]) };
+				},
+			},
+		};
+		const original = console.error;
+		console.error = () => {};
+		try {
+			await settleDiscordDelivery(mockGateway(requests), discord, {
+				...delivery("private reply"),
+				origin,
+				replyToMessageId: "message-in-thread",
+			});
+		} finally {
+			console.error = original;
+		}
+		expect(fetched).toEqual(["thread-1"]);
+		expect(sent).toEqual([]);
+		expect(requests).toEqual([
+			{ verb: "delivery.fail", params: { deliveryId: "delivery-1", reason: "Missing Permissions", ambiguous: false } },
+		]);
+	}
+});
+
+test("an ambiguous thread send failure does not fall back to the parent channel", async () => {
+	const requests: Array<{ verb: string; params: unknown }> = [];
+	const sent: Array<[string, unknown]> = [];
+	const thread = {
+		send: async () => {
+			throw Object.assign(new Error("connection reset after dispatch"), { code: "ECONNRESET" });
+		},
+	};
+	const parent = {
+		send: async (payload: unknown) => void sent.push(["channel-1", payload]),
+	};
+	const discord: DiscordClientLike = {
+		channels: {
+			fetch: async (id: string) => (id === "thread-1" ? thread : parent),
+		},
+	};
+	const original = console.error;
+	console.error = () => {};
+	try {
+		await settleDiscordDelivery(mockGateway(requests), discord, threadDelivery("monitor result"));
+	} finally {
+		console.error = original;
+	}
+	expect(sent).toEqual([]);
+	expect(requests).toEqual([
+		{
+			verb: "delivery.fail",
+			params: {
+				deliveryId: "delivery-1",
+				reason: "send_unknown: connection reset after dispatch",
+				ambiguous: true,
+			},
+		},
+	]);
+});
+
+test("a permission refusal after a thread part landed is not forwarded to the parent channel", async () => {
+	const requests: Array<{ verb: string; params: unknown }> = [];
+	const sent: Array<[string, unknown]> = [];
+	const thread = {
+		send: async (payload: unknown) => {
+			sent.push(["thread-1", payload]);
+			if (sent.length === 2) throw Object.assign(new Error("Missing Permissions"), { code: 50013 });
+			return { id: "thread-message" };
+		},
+	};
+	const parent = {
+		send: async (payload: unknown) => void sent.push(["channel-1", payload]),
+	};
+	const discord: DiscordClientLike = {
+		channels: {
+			fetch: async (id: string) => (id === "thread-1" ? thread : parent),
+		},
+	};
+	const original = console.error;
+	console.error = () => {};
+	try {
+		await settleDiscordDelivery(mockGateway(requests), discord, threadDelivery("x".repeat(2_001)));
+	} finally {
+		console.error = original;
+	}
+	expect(sent.map(([target]) => target)).toEqual(["thread-1", "thread-1"]);
+	expect(requests).toEqual([
+		{
+			verb: "delivery.fail",
+			params: { deliveryId: "delivery-1", reason: "partial_send: Missing Permissions", ambiguous: true },
 		},
 	]);
 });
@@ -3037,6 +3255,133 @@ test("a bare mention opens a fallback-named thread, renamed once from the first 
 	await nameThreadFromMessage(inThread("디코 플랫 대화 옵션") as any, origin, unnamed);
 	await nameThreadFromMessage(inThread("그리고 하나 더") as any, origin, unnamed);
 	expect(renamed).toEqual(["디코 플랫 대화 옵션"]);
+});
+
+test("a mention that loses the thread race to API 160004 joins the existing thread by message id", async () => {
+	const started: string[] = [];
+	const message = threadingMessage("<@111> answer this", started);
+	message.startThread = async () => {
+		throw new DiscordAPIError(
+			{ code: RESTJSONErrorCodes.ThreadAlreadyCreatedForMessage, message: "Thread already created" },
+			RESTJSONErrorCodes.ThreadAlreadyCreatedForMessage,
+			400,
+			"POST",
+			"/channels/channel-1/messages/msg-1/threads",
+			{},
+		);
+	};
+	const engagement = engagementForMessage(message as any, { id: "111" });
+	const origin = await maybeCreateThreadOnMention(
+		message as any,
+		engagement,
+		discordMessageOrigin(message as any),
+		undefined,
+		new UnnamedThreads(),
+	);
+	expect(origin).toEqual({
+		platform: "discord",
+		kind: "thread",
+		conversationId: "msg-1",
+		parentId: "channel-1",
+		threadVisibility: "public",
+	});
+});
+
+test("a mention that hits discord.js MessageExistingThread joins the existing thread by message id", async () => {
+	const started: string[] = [];
+	const message = threadingMessage("<@111> answer this", started);
+	const existing = new (DiscordjsError as unknown as new (code: DiscordjsErrorCodes) => DiscordjsError)(
+		DiscordjsErrorCodes.MessageExistingThread,
+	);
+	message.startThread = async () => {
+		throw existing;
+	};
+	const engagement = engagementForMessage(message as any, { id: "111" });
+	const origin = await maybeCreateThreadOnMention(
+		message as any,
+		engagement,
+		discordMessageOrigin(message as any),
+		undefined,
+		new UnnamedThreads(),
+	);
+	expect(origin).toEqual({
+		platform: "discord",
+		kind: "thread",
+		conversationId: "msg-1",
+		parentId: "channel-1",
+		threadVisibility: "public",
+	});
+});
+
+test("a permission error creating a thread still falls back to the channel origin", async () => {
+	const started: string[] = [];
+	const message = threadingMessage("<@111> answer this", started);
+	message.startThread = async () => {
+		throw new DiscordAPIError(
+			{ code: 50_013, message: "Missing Permissions" },
+			50_013,
+			403,
+			"POST",
+			"/channels/channel-1/messages/msg-1/threads",
+			{},
+		);
+	};
+	const engagement = engagementForMessage(message as any, { id: "111" });
+	const errors: string[] = [];
+	const originalError = console.error;
+	console.error = (...parts: unknown[]) => {
+		errors.push(parts.map(String).join(" "));
+	};
+	try {
+		const origin = await maybeCreateThreadOnMention(
+			message as any,
+			engagement,
+			discordMessageOrigin(message as any),
+			undefined,
+			new UnnamedThreads(),
+		);
+		expect(origin).toEqual({ platform: "discord", kind: "channel", conversationId: "channel-1" });
+	} finally {
+		console.error = originalError;
+	}
+	expect(errors).toEqual([
+		"Discord thread creation failed for message msg-1 in channel channel-1: Missing Permissions",
+	]);
+});
+
+test("a thread joined after losing the creation race is never renamed by the adapter", async () => {
+	const renamed: string[] = [];
+	const started: string[] = [];
+	const message = threadingMessage("<@111>", started);
+	message.startThread = async () => {
+		throw new DiscordAPIError(
+			{ code: RESTJSONErrorCodes.ThreadAlreadyCreatedForMessage, message: "Thread already created" },
+			RESTJSONErrorCodes.ThreadAlreadyCreatedForMessage,
+			400,
+			"POST",
+			"/channels/channel-1/messages/msg-1/threads",
+			{},
+		);
+	};
+	const unnamed = new UnnamedThreads();
+	const engagement = engagementForMessage(message as any, { id: "111" });
+	const origin = await maybeCreateThreadOnMention(
+		message as any,
+		engagement,
+		discordMessageOrigin(message as any),
+		undefined,
+		unnamed,
+	);
+	expect(origin.kind).toBe("thread");
+	await nameThreadFromMessage(
+		{
+			content: "another bot owns this title",
+			channel: { setName: async (name: string) => void renamed.push(name) },
+		} as any,
+		origin,
+		unnamed,
+	);
+	expect(renamed).toEqual([]);
 });
 
 test("threads the adapter did not open are never renamed", async () => {

@@ -1,6 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { LogLevel } from "@gajae-gateway/log";
-import { type GatewayHoldReport, type PromptImage, SILENCE_TOKENS } from "@gajae-gateway/protocol";
+import {
+	type GatewayHoldReport,
+	type PendingLegacyThreadRoot,
+	type PromptImage,
+	SILENCE_TOKENS,
+} from "@gajae-gateway/protocol";
 import {
 	assertControlAllowed,
 	assertValidOpRef,
@@ -86,6 +91,68 @@ import {
 } from "./tail-runner";
 
 export const DEFAULT_STALL_TIMEOUT_MS = 120_000;
+/** Bound on waiting for a Discord adapter's startup recovery before admitting legacy roots anyway. */
+const LEGACY_DISCORD_ROOT_ADAPTER_WAIT_MS = 30_000;
+
+/**
+ * A base-version Discord adapter could queue a channel mention under the parent
+ * channel even though its thread existed. Only numeric Discord snowflakes can
+ * be thread starters, and only an unbound pending mention root is eligible for
+ * startup reconciliation coordination.
+ */
+function parseOriginObject(json: string): Record<string, unknown> | undefined {
+	try {
+		const parsed: unknown = JSON.parse(json);
+		return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+			? (parsed as Record<string, unknown>)
+			: undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function legacyDiscordThreadRootChannelId(row: InboundMessageRow): string | undefined {
+	const origin = parseOriginObject(row.origin_ref_json);
+	if (origin?.platform !== "discord" || origin.kind !== "channel") return undefined;
+	return typeof origin.conversationId === "string" && origin.conversationId.length > 0
+		? origin.conversationId
+		: undefined;
+}
+
+function isLegacyDiscordThreadRoot(row: InboundMessageRow): boolean {
+	if (row.source !== "platform" || row.state !== "pending") return false;
+	if (
+		row.turn_role !== null ||
+		row.turn_epoch !== null ||
+		row.turn_state !== null ||
+		row.turn_op_ref !== null ||
+		row.bound_session_id !== null ||
+		row.dispatched_at !== null
+	)
+		return false;
+	if (!/^\d+$/.test(row.message_id)) return false;
+	let origin: unknown;
+	try {
+		origin = JSON.parse(row.origin_ref_json);
+	} catch {
+		return false;
+	}
+	if (typeof origin !== "object" || origin === null) return false;
+	const parsedOrigin = origin as { readonly platform?: unknown; readonly kind?: unknown };
+	if (parsedOrigin.platform !== "discord" || parsedOrigin.kind !== "channel") return false;
+	if (row.engagement_json === null) return false;
+	let engagement: unknown;
+	try {
+		engagement = JSON.parse(row.engagement_json);
+	} catch {
+		return false;
+	}
+	return (
+		typeof engagement === "object" &&
+		engagement !== null &&
+		(engagement as { readonly mentioned?: unknown }).mentioned === true
+	);
+}
 
 /**
  * What gjc answered a `/model` selection. Only `applied` is recorded. `refused`
@@ -97,8 +164,12 @@ export const DEFAULT_STALL_TIMEOUT_MS = 120_000;
 export type ModelApplyResult =
 	| { readonly kind: "applied" }
 	| { readonly kind: "refused" | "partial" | "unbound" | "unavailable"; readonly code: string };
-/** Applies a selection to the origin's live session and runs `commit` once gjc accepted it. */
-export type ModelApply = (selection: GjcModelSelection, commit: () => void) => Promise<ModelApplyResult>;
+/**
+ * Applies a selection to the origin's live session and runs `commit` once the
+ * session accepted it. `undefined` clears the session model binding so the
+ * engine's native default applies.
+ */
+export type ModelApply = (selection: GjcModelSelection | undefined, commit: () => void) => Promise<ModelApplyResult>;
 /** Graceful shutdown gives accepted persona turns time to finish before their relays close. */
 const PERSONA_SHUTDOWN_DRAIN_MS = 15_000;
 /** Maximum silence after a tail stall before a still-nonterminal operation is cut off. */
@@ -1712,6 +1783,9 @@ export interface PersonaSessionManagerOptions {
 	}) => void | Promise<void>;
 	/** Default locale for gateway system notices. */
 	readonly defaultLocale?: SupportedLocale;
+	/** Gateway runtime enables adapter coordination for legacy Discord thread roots. */
+	readonly deferLegacyDiscordThreadRoots?: boolean;
+	readonly legacyDiscordThreadRootAdapterWaitMs?: number;
 	readonly log?: (line: string, level?: LogLevel) => void;
 }
 
@@ -1757,6 +1831,21 @@ export class PersonaSessionManager {
 	readonly #onRestartDrainStarted: PersonaSessionManagerOptions["onRestartDrainStarted"];
 	readonly #onRestartDrainCancelled: PersonaSessionManagerOptions["onRestartDrainCancelled"];
 	readonly #onRestartDrainTransferred: PersonaSessionManagerOptions["onRestartDrainTransferred"];
+	readonly #deferLegacyDiscordThreadRoots: boolean;
+	readonly #legacyDiscordRootAdapterWaitMs: number;
+	/** Pending legacy roots that already existed when this gateway started. */
+	readonly #legacyDiscordRootStartupRowIds: ReadonlySet<string>;
+	/** Startup legacy root message id -> its parent-channel origin key. */
+	readonly #legacyDiscordRootStartupOriginKeys: ReadonlyMap<string, string>;
+	/** Startup thread origins paired with a pending legacy root (thread id = root message id). */
+	readonly #legacyDiscordRootThreadOrigins: ReadonlyMap<
+		string,
+		{ readonly rootId: string; readonly rootOriginKey: string }
+	>;
+	#legacyDiscordRootRecoveryReleased = false;
+	readonly #legacyDiscordRootWaiters = new Set<string>();
+	#legacyDiscordRootAdapterTimer: unknown;
+	#legacyDiscordRootCapableAdapterConnected = false;
 	readonly #log: (line: string, level?: LogLevel) => void;
 	readonly #localizationResolver: LocalizationResolver;
 	readonly #actors = new Map<string, OriginActor>();
@@ -1792,6 +1881,37 @@ export class PersonaSessionManager {
 			options.clearTimeout ?? ((timer: unknown) => clearTimeout(timer as ReturnType<typeof setTimeout>));
 		this.#sweep = options.sweep ?? new SweepLimiter();
 		this.#submissionRetryDelayMs = options.submissionRetryDelayMs ?? SUBMISSION_RETRY_DELAY_MS;
+		this.#deferLegacyDiscordThreadRoots = options.deferLegacyDiscordThreadRoots === true;
+		this.#legacyDiscordRootAdapterWaitMs = positiveInteger(
+			options.legacyDiscordThreadRootAdapterWaitMs,
+			LEGACY_DISCORD_ROOT_ADAPTER_WAIT_MS,
+			"legacyDiscordThreadRootAdapterWaitMs",
+		);
+		const startupPendingRows = this.#deferLegacyDiscordThreadRoots ? this.#database.inbox.pendingRows() : [];
+		const rootById = new Map<string, { readonly originKey: string; readonly channelId: string }>();
+		for (const row of startupPendingRows) {
+			if (!isLegacyDiscordThreadRoot(row)) continue;
+			const channelId = legacyDiscordThreadRootChannelId(row);
+			if (channelId === undefined) continue;
+			rootById.set(row.message_id, { originKey: row.origin_key, channelId });
+		}
+		this.#legacyDiscordRootStartupRowIds = new Set(rootById.keys());
+		this.#legacyDiscordRootStartupOriginKeys = new Map(
+			[...rootById.entries()].map(([messageId, root]) => [messageId, root.originKey]),
+		);
+		const pairedThreadOrigins = new Map<string, { readonly rootId: string; readonly rootOriginKey: string }>();
+		for (const row of startupPendingRows) {
+			if (row.source !== "platform" || row.state !== "pending" || row.turn_state !== null) continue;
+			const origin = parseOriginObject(row.origin_ref_json);
+			if (origin?.platform !== "discord" || origin.kind !== "thread") continue;
+			const rootId = origin.conversationId;
+			const parentId = origin.parentId;
+			if (typeof rootId !== "string" || typeof parentId !== "string") continue;
+			const root = rootById.get(rootId);
+			if (root === undefined || parentId !== root.channelId) continue;
+			pairedThreadOrigins.set(row.origin_key, { rootId, rootOriginKey: root.originKey });
+		}
+		this.#legacyDiscordRootThreadOrigins = pairedThreadOrigins;
 		this.#onTurnStart = options.onTurnStart;
 		this.#onInboundDiscard = options.onInboundDiscard;
 		this.#onAssistantText = options.onAssistantText;
@@ -1838,6 +1958,154 @@ export class PersonaSessionManager {
 		} catch (error) {
 			this.#log(`persona restart drain ${event} observer failed: ${safeDiagnostic(error)}`, "error");
 		}
+	}
+
+	/**
+	 * Tracks whether a Discord adapter that negotiated thread-root reconciliation
+	 * is currently connected. A capable adapter keeps startup legacy roots held
+	 * across failed or late recovery queries; an absent or older adapter must not
+	 * stall admission forever.
+	 */
+	noteLegacyDiscordRootAdapterCapability(capable: boolean): void {
+		this.#legacyDiscordRootCapableAdapterConnected = capable;
+		if (capable) return;
+		this.#scheduleLegacyDiscordRootAdapterWait();
+	}
+
+	#scheduleLegacyDiscordRootAdapterWait(): void {
+		if (
+			this.#stopped ||
+			!this.#deferLegacyDiscordThreadRoots ||
+			this.#legacyDiscordRootRecoveryReleased ||
+			this.#legacyDiscordRootAdapterTimer !== undefined ||
+			this.#legacyDiscordRootWaiters.size === 0
+		)
+			return;
+		this.#legacyDiscordRootAdapterTimer = this.schedule(() => {
+			this.#legacyDiscordRootAdapterTimer = undefined;
+			this.#log(
+				`legacy_discord_thread_root_adapter_wait_expired origins=${this.#legacyDiscordRootWaiters.size}`,
+				"warn",
+			);
+			if (this.#legacyDiscordRootCapableAdapterConnected) {
+				this.#log(
+					`legacy_discord_thread_root_adapter_wait_held origins=${this.#legacyDiscordRootWaiters.size} reason=capable_adapter_connected`,
+					"warn",
+				);
+				return;
+			}
+			void this.releaseLegacyDiscordRootAdmissions();
+		}, this.#legacyDiscordRootAdapterWaitMs);
+	}
+
+	/**
+	 * Startup recovery holds an eligible legacy Discord parent-channel root until
+	 * the adapter's recovery pass had a chance to submit its thread origin. The
+	 * paired thread origin is held too: a child reply persisted under the thread
+	 * while the root stayed in the parent channel must not overtake the root. The
+	 * actor mailbox remains unbound, so the no-move-after-bind fence is intact.
+	 */
+	deferLegacyDiscordRootAdmission(originKey: string): boolean {
+		if (!this.#deferLegacyDiscordThreadRoots || this.#legacyDiscordRootRecoveryReleased) return false;
+		const trigger = this.#database.inbox.pendingOldest(originKey);
+		if (trigger === undefined) return false;
+		let held = isLegacyDiscordThreadRoot(trigger) && this.#legacyDiscordRootStartupRowIds.has(trigger.message_id);
+		if (!held) {
+			const relation = this.#legacyDiscordRootThreadOrigins.get(originKey);
+			if (relation !== undefined) {
+				// Release once the root moved to this thread origin (the thread starter
+				// row sorts first there) or was classified/discarded in the channel.
+				const root = this.#database.inbox.messageRow(relation.rootId, relation.rootOriginKey);
+				held = root !== undefined && isLegacyDiscordThreadRoot(root);
+			}
+		}
+		if (!held) return false;
+		// Only rows already pending before this gateway started are startup
+		// recovery work. A mention that arrived after startup is processed
+		// immediately even if no adapter recovery signal has arrived yet.
+		this.#legacyDiscordRootWaiters.add(originKey);
+		this.#scheduleLegacyDiscordRootAdapterWait();
+		return true;
+	}
+
+	/**
+	 * Startup legacy Discord roots still pending under their parent-channel origin,
+	 * ordered by message id after `cursor`. Message-id paging never skips a root
+	 * when earlier pages are processed or reconciled between queries.
+	 */
+	pendingLegacyDiscordRoots(cursor?: string): readonly PendingLegacyThreadRoot[] {
+		if (!this.#deferLegacyDiscordThreadRoots || this.#legacyDiscordRootRecoveryReleased) return [];
+		const roots: PendingLegacyThreadRoot[] = [];
+		for (const row of this.#database.inbox.pendingRows()) {
+			if (cursor !== undefined && row.message_id <= cursor) continue;
+			if (!this.#legacyDiscordRootStartupRowIds.has(row.message_id)) continue;
+			if (!isLegacyDiscordThreadRoot(row)) continue;
+			let origin: unknown;
+			try {
+				origin = JSON.parse(row.origin_ref_json);
+			} catch {
+				continue;
+			}
+			const conversationId =
+				typeof origin === "object" && origin !== null
+					? (origin as { readonly conversationId?: unknown }).conversationId
+					: undefined;
+			if (typeof conversationId !== "string" || conversationId.length === 0) continue;
+			roots.push({ messageId: row.message_id, channelId: conversationId });
+		}
+		roots.sort((left, right) => (left.messageId < right.messageId ? -1 : left.messageId > right.messageId ? 1 : 0));
+		return roots;
+	}
+
+	#wakeLegacyDiscordRootWaiters(originKeys: readonly string[]): void {
+		if (this.#stopped || originKeys.length === 0) return;
+		for (const originKey of originKeys) {
+			this.#legacyDiscordRootWaiters.delete(originKey);
+			const actor = this.#actors.get(originKey);
+			if (!actor) continue;
+			void actor
+				.enqueue(async () => await actor.admit())
+				.catch((error: unknown) =>
+					this.#log(`legacy discord thread root wake failed origin=${originKey}: ${safeDiagnostic(error)}`, "error"),
+				);
+		}
+	}
+
+	/** Re-evaluate held roots and paired children after a root was discarded. */
+	#refreshLegacyDiscordRootWaiters(messageIds: readonly string[]): void {
+		if (!this.#deferLegacyDiscordThreadRoots || this.#legacyDiscordRootRecoveryReleased) return;
+		const affected = new Set<string>();
+		for (const messageId of messageIds) {
+			const originKey = this.#legacyDiscordRootStartupOriginKeys.get(messageId);
+			if (originKey !== undefined) affected.add(originKey);
+			for (const [threadKey, relation] of this.#legacyDiscordRootThreadOrigins) {
+				if (relation.rootId === messageId) affected.add(threadKey);
+			}
+		}
+		if (affected.size === 0) return;
+		this.#wakeLegacyDiscordRootWaiters(
+			[...affected].filter((originKey) => this.#legacyDiscordRootWaiters.has(originKey)),
+		);
+	}
+
+	/** Adapter recovery completed (or an older adapter cannot reconcile): admit held roots and children. */
+	async releaseLegacyDiscordRootAdmissions(): Promise<void> {
+		if (!this.#deferLegacyDiscordThreadRoots) return;
+		this.#legacyDiscordRootRecoveryReleased = true;
+		if (this.#legacyDiscordRootAdapterTimer !== undefined) {
+			this.cancel(this.#legacyDiscordRootAdapterTimer);
+			this.#legacyDiscordRootAdapterTimer = undefined;
+		}
+		const waiters = [...this.#legacyDiscordRootWaiters];
+		this.#legacyDiscordRootWaiters.clear();
+		if (waiters.length === 0 || this.#stopped) return;
+		await Promise.all(
+			waiters.map(async (originKey) => {
+				const actor = this.#actors.get(originKey);
+				if (!actor) return;
+				await actor.enqueue(async () => await actor.admit());
+			}),
+		);
 	}
 
 	/** Call only after inboundEnqueue's durable acceptance boundary. */
@@ -2409,6 +2677,10 @@ export class PersonaSessionManager {
 
 	async stop(): Promise<void> {
 		this.#stopped = true;
+		if (this.#legacyDiscordRootAdapterTimer !== undefined) {
+			this.cancel(this.#legacyDiscordRootAdapterTimer);
+			this.#legacyDiscordRootAdapterTimer = undefined;
+		}
 		await Promise.all([...this.#actors.values()].map((actor) => actor.stop()));
 	}
 
@@ -2717,6 +2989,7 @@ export class PersonaSessionManager {
 
 	async discardInbound(messageIds: readonly string[]): Promise<void> {
 		await this.#onInboundDiscard?.(messageIds);
+		this.#refreshLegacyDiscordRootWaiters(messageIds);
 	}
 
 	async emitAssistant(
@@ -3441,6 +3714,7 @@ class OriginActor {
 	 */
 	async admit(): Promise<void> {
 		if (this.#manager.draining || this.#manager.restartDrainActive) return;
+		if (this.#manager.deferLegacyDiscordRootAdmission(this.originKey)) return;
 		if (!this.#recoveryScanned) await this.recover();
 		if (this.#state === "turn-running") {
 			await this.#steerPending();
@@ -3523,8 +3797,11 @@ class OriginActor {
 	 * live model drops the applied cache so the next turn re-applies the stored
 	 * or default selection.
 	 */
-	async applyModel(selection: GjcModelSelection, commit: () => void): Promise<ModelApplyResult> {
-		const selectionLabel = sanitizeDiagnosticDetail(describeModel(selection), 120);
+	async applyModel(selection: GjcModelSelection | undefined, commit: () => void): Promise<ModelApplyResult> {
+		const selectionLabel = sanitizeDiagnosticDetail(
+			selection === undefined ? "engine-default" : describeModel(selection),
+			120,
+		);
 		let binding: SessionBinding;
 		try {
 			binding = await this.#ensureSession(this.#epoch());
@@ -3540,11 +3817,25 @@ class OriginActor {
 		this.#touchHost(binding.sessionId);
 		let receipt: { readonly changed: boolean };
 		try {
-			receipt = await this.#manager.port.setModel({
-				sessionId: binding.sessionId,
-				repo: this.#manager.repo,
-				selection,
-			});
+			if (selection === undefined) {
+				const clearModel = this.#manager.port.clearModel;
+				if (!clearModel)
+					throw new GjcCliError("session port cannot clear the model selection to an unspecified default", 0, "", {
+						code: "model_clear_unsupported",
+						outcomeCertainty: "not-applied",
+						retryability: "no",
+					});
+				receipt = await clearModel.call(this.#manager.port, {
+					sessionId: binding.sessionId,
+					repo: this.#manager.repo,
+				});
+			} else {
+				receipt = await this.#manager.port.setModel({
+					sessionId: binding.sessionId,
+					repo: this.#manager.repo,
+					selection,
+				});
+			}
 		} catch (error) {
 			const outcome = this.#modelControlFailure(error, binding, selectionLabel);
 			if (outcome) return outcome;
@@ -3556,9 +3847,10 @@ class OriginActor {
 			this.#appliedModel.delete(binding.sessionId);
 			throw error;
 		}
-		this.#appliedModel.set(binding.sessionId, selectIdentity(selection));
+		if (selection === undefined) this.#appliedModel.delete(binding.sessionId);
+		else this.#appliedModel.set(binding.sessionId, selectIdentity(selection));
 		this.#manager.log(
-			`persona_model origin=${this.originKey} epoch=${binding.epoch} session=${binding.sessionId} effective=${describeModel(selection)} changed=${receipt.changed} source=/model`,
+			`persona_model origin=${this.originKey} epoch=${binding.epoch} session=${binding.sessionId} effective=${selection === undefined ? "engine-default" : describeModel(selection)} changed=${receipt.changed} source=/model`,
 		);
 		// The change is recorded; resuming a refused turn is that turn's own
 		// work, queued behind this command so its failure is never reported as a
@@ -5050,6 +5342,7 @@ class OriginActor {
 			this.#dispatchRetry
 		)
 			return;
+		if (this.#manager.deferLegacyDiscordRootAdmission(this.originKey)) return;
 		if (this.#modelRefusalPaused) {
 			const pending = this.#manager.database.inbox.pendingOldest(this.originKey);
 			if (pending) {
