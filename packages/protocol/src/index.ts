@@ -12,11 +12,15 @@ export {
 	parseAgyVersionResponse,
 	verifyAgyExecutable,
 } from "./agy";
+export { escapeAttachmentField } from "./attachments";
 export {
 	type AdapterOwnersParams,
 	type AdapterOwnersResult,
+	type AdapterRecoveryParams,
+	type AdapterRecoveryResult,
 	type AgentDiskView,
 	type BurstPolicyKind,
+	type ChatHistoryEntry,
 	type ChatMessagePayload,
 	type ChatProgressActivity,
 	type ChatProgressPayload,
@@ -104,6 +108,7 @@ export {
 	type OpsSloResult,
 	type OpsSloWindow,
 	type OriginHoldReason,
+	type PendingLegacyThreadRoot,
 	PROTOCOL_FAILURE_REASONS,
 	type PromptImage,
 	type PromptStatusBody,

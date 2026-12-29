@@ -34,6 +34,8 @@ export const CAPABILITIES = [
 	"monitor.settlement",
 	/** work.retire preserves unlanded worktrees and managed repositories before rotating a lane binding. */
 	"work.retire.preserve",
+	/** chat.send reconciles an existing Discord thread root across its parent-channel and thread origins, preserving joined-thread history. */
+	"chat.thread-root-reconcile",
 ] as const;
 
 export type Capability = (typeof CAPABILITIES)[number];
@@ -86,6 +88,16 @@ export interface HelloPayload {
 		readonly platform: string;
 		readonly ownerIds?: readonly string[];
 		readonly mediaDirectories?: readonly string[];
+		/**
+		 * The adapter coordinates its startup recovery with the gateway's legacy
+		 * Discord thread-root hold: it pages `gateway.adapterRecovery` through every
+		 * pending parent-channel root and sends the completion report after each
+		 * recovery pass so those roots can be admitted only after thread-origin
+		 * reconciliation was attempted. Absent/false marks an older adapter that
+		 * cannot resolve existing threads, so the gateway releases the hold
+		 * immediately.
+		 */
+		readonly threadRootReconciliation?: boolean;
 	};
 }
 

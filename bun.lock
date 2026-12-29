@@ -55,7 +55,7 @@
     },
     "packages/cli": {
       "name": "@gajae-gateway/cli",
-      "version": "0.5.7",
+      "version": "0.7.0",
       "bin": {
         "gajaeway": "./dist/main.js",
       },
@@ -119,7 +119,7 @@
     },
     "packages/protocol": {
       "name": "@gajae-gateway/protocol",
-      "version": "0.5.7",
+      "version": "0.7.0",
     },
     "packages/relay": {
       "name": "@gajae-gateway/relay",
@@ -127,7 +127,7 @@
     },
     "packages/sdk": {
       "name": "@gajae-gateway/sdk",
-      "version": "0.5.7",
+      "version": "0.7.0",
       "dependencies": {
         "@gajae-gateway/protocol": "workspace:*",
       },

@@ -805,6 +805,7 @@ describe("relay durability and envelope acknowledgement", () => {
 			body: JSON.stringify({ platform: "slack" }),
 		});
 		expect(overflow.status).toBe(429);
+		expect(await overflow.json()).toEqual({ error: "too_many_pairing_sessions" });
 
 		const first = sessions[0] as { sessionId: string; pollSecret: string };
 		const stillPending = await pollConnectSession(relay, first.sessionId, first.pollSecret);

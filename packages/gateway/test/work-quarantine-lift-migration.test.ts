@@ -103,6 +103,7 @@ test("schema 70 applies cleanly to 19 historical quarantined work lanes", () => 
 			[70],
 			[71],
 			[72],
+			[73],
 		]);
 		expect(db.query("SELECT kind, subject_id, cutover_id FROM broker_quarantine ORDER BY subject_id").all()).toEqual(
 			before,
