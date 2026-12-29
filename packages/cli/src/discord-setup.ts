@@ -22,8 +22,11 @@ export const DISCORD_BOT_SCOPES = ["bot", "applications.commands"];
  * - MENTION_EVERYONE (131072): Mention @everyone, @here
  * - MANAGE_MESSAGES (8192): Manage messages (delete, etc.)
  * - ADD_REACTIONS (64): React to messages
+ * - SEND_MESSAGES_IN_THREADS (274877906944): Send messages in threads
  */
-export const DISCORD_BOT_PERMISSIONS = 2048 | 16384 | 33554432 | 65536 | 131072 | 8192 | 64;
+export const DISCORD_BOT_PERMISSIONS = Number(
+	(1n << 11n) | (1n << 14n) | (1n << 25n) | (1n << 16n) | (1n << 17n) | (1n << 13n) | (1n << 6n) | (1n << 38n),
+);
 
 /**
  * Prints step-by-step guidance for getting a Discord bot token.

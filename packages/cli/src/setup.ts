@@ -5,7 +5,9 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { homeLayout } from "@gajae-gateway/home";
 import { type AgyProbeOutcome, MIN_AGY_VERSION, verifyAgyExecutable } from "@gajae-gateway/protocol";
+import { type BrowserOpener, openBrowserUrl } from "./browser";
 import { printDiscordBotReady, printDiscordSetupGuide } from "./discord-setup";
+import { buildSlackAppManifest, generateSlackManifestUrl, printSlackSetupGuide } from "./slack-setup";
 
 /**
  * `gajaeway setup`: guided credential setup for the platform adapters.
@@ -46,7 +48,7 @@ export const SETUP_ENV = {
 } as const;
 
 export const SETUP_USAGE =
-	"usage: gajaeway setup [--from-env] [--engine gjc|agy] [--adapters discord,slack,telegram] [--owner ID[,ID...]] [--discord-app-id ID] | setup --status | setup --broker-agent [--from DIR]";
+	"usage: gajaeway setup [--from-env] [--engine gjc|agy] [--adapters discord,slack,telegram] [--owner ID[,ID...]] [--discord-app-id ID] [--open] | setup --slack-manifest [--name NAME] [--relay-url URL] [--json] [--open] | setup --status | setup --broker-agent [--from DIR]";
 
 /** Secret file names under `$GAJAEWAY_HOME/secrets`, matching docs/deployment.md. */
 export const SECRET_FILES = {
@@ -75,8 +77,12 @@ export function redact(text: string, secrets: Iterable<string>): string {
 }
 
 export interface ParsedSetupArgs {
-	readonly mode: "setup" | "status" | "broker-agent";
+	readonly mode: "setup" | "status" | "broker-agent" | "slack-manifest";
 	readonly fromEnv: boolean;
+	readonly openBrowser?: boolean;
+	readonly json?: boolean;
+	readonly appName?: string;
+	readonly relayUrl?: string;
 	readonly engine?: SetupEngine;
 	readonly adapters?: readonly SetupPlatform[];
 	readonly owners: readonly string[];
@@ -88,6 +94,11 @@ export function parseSetupArgs(args: readonly string[]): ParsedSetupArgs {
 	let fromEnv = false;
 	let status = false;
 	let brokerAgent = false;
+	let slackManifest = false;
+	let openBrowser = false;
+	let json = false;
+	let appName: string | undefined;
+	let relayUrl: string | undefined;
 	let from: string | undefined;
 	let engine: SetupEngine | undefined;
 	let adapters: SetupPlatform[] | undefined;
@@ -98,7 +109,16 @@ export function parseSetupArgs(args: readonly string[]): ParsedSetupArgs {
 		if (flag === "--from-env") fromEnv = true;
 		else if (flag === "--status") status = true;
 		else if (flag === "--broker-agent") brokerAgent = true;
-		else if (flag === "--from") {
+		else if (flag === "--slack-manifest") slackManifest = true;
+		else if (flag === "--open") openBrowser = true;
+		else if (flag === "--json") json = true;
+		else if (flag === "--name" || flag === "--relay-url") {
+			const value = args[++i];
+			if (value === undefined || value.trim() === "" || value.startsWith("--"))
+				throw new SetupError(`${flag} expects a value\n${SETUP_USAGE}`);
+			if (flag === "--name") appName = value.trim();
+			else relayUrl = value.trim();
+		} else if (flag === "--from") {
 			const value = args[++i];
 			if (value === undefined || value.trim() === "" || value.startsWith("--"))
 				throw new SetupError(`${flag} expects a value\n${SETUP_USAGE}`);
@@ -123,17 +143,50 @@ export function parseSetupArgs(args: readonly string[]): ParsedSetupArgs {
 	}
 	if (
 		status &&
-		(fromEnv || brokerAgent || from !== undefined || engine || adapters || owners.length > 0 || discordAppId)
+		(fromEnv ||
+			brokerAgent ||
+			slackManifest ||
+			openBrowser ||
+			json ||
+			appName !== undefined ||
+			relayUrl !== undefined ||
+			from !== undefined ||
+			engine ||
+			adapters ||
+			owners.length > 0 ||
+			discordAppId)
 	)
 		throw new SetupError(`--status takes no other options\n${SETUP_USAGE}`);
-	if (brokerAgent && (fromEnv || engine || adapters || owners.length > 0 || discordAppId))
+	if (
+		brokerAgent &&
+		(fromEnv ||
+			slackManifest ||
+			openBrowser ||
+			json ||
+			appName !== undefined ||
+			relayUrl !== undefined ||
+			engine ||
+			adapters ||
+			owners.length > 0 ||
+			discordAppId)
+	)
 		throw new SetupError(
 			`--broker-agent is standalone and cannot be combined with adapter setup options\n${SETUP_USAGE}`,
 		);
+	if (slackManifest && (fromEnv || engine || adapters || owners.length > 0 || discordAppId || from !== undefined))
+		throw new SetupError(
+			`--slack-manifest is standalone and cannot be combined with adapter setup options\n${SETUP_USAGE}`,
+		);
+	if (!slackManifest && (json || appName !== undefined || relayUrl !== undefined))
+		throw new SetupError(`--json, --name, and --relay-url require --slack-manifest\n${SETUP_USAGE}`);
 	if (from !== undefined && !brokerAgent) throw new SetupError(`--from requires --broker-agent\n${SETUP_USAGE}`);
 	return {
-		mode: status ? "status" : brokerAgent ? "broker-agent" : "setup",
+		mode: status ? "status" : brokerAgent ? "broker-agent" : slackManifest ? "slack-manifest" : "setup",
 		fromEnv,
+		...(openBrowser ? { openBrowser } : {}),
+		...(json ? { json } : {}),
+		...(appName ? { appName } : {}),
+		...(relayUrl ? { relayUrl } : {}),
 		...(engine ? { engine } : {}),
 		...(adapters ? { adapters } : {}),
 		owners,
@@ -401,7 +454,7 @@ export async function writePrivateFile(path: string, contents: string): Promise<
 	}
 }
 
-async function readJsonObject(path: string): Promise<Record<string, unknown> | undefined> {
+export async function readJsonObject(path: string): Promise<Record<string, unknown> | undefined> {
 	let text: string;
 	try {
 		text = await readFile(path, "utf8");
@@ -732,13 +785,20 @@ export interface AppliedSetup {
  * leaves the other adapters and every unrelated config field untouched.
  * All inputs are read and parsed before the first write.
  */
-export async function applySetup(options: ApplySetupOptions): Promise<AppliedSetup> {
-	const { home, tokens } = options;
-	const secretsDir = join(home, "secrets");
-	const configPath = join(home, "config.json");
-	const adapterPath = (platform: SetupPlatform) => join(home, `adapter-${platform}.json`);
-	const existingConfig = await readJsonObject(configPath);
-	const mergedEngine = options.engine ?? existingConfig?.engine ?? "gjc";
+/**
+ * Validates that preserving `existingConfig` under the effective engine (`gjc` or `agy`)
+ * produces a bootable gateway configuration before any files are modified.
+ * Returns the validated `agy.executable` path when it should be persisted.
+ */
+export async function validateEngineConfigTransition(input: {
+	readonly home: string;
+	readonly configPath: string;
+	readonly existingConfig: Record<string, unknown> | undefined;
+	readonly engine?: SetupEngine;
+	readonly env?: NodeJS.ProcessEnv;
+}): Promise<{ readonly agyExecutableToPersist?: string }> {
+	const { home, configPath, existingConfig } = input;
+	const mergedEngine = input.engine ?? existingConfig?.engine ?? "gjc";
 	const existingServiceTier = existingConfig?.serviceTier;
 	if (
 		mergedEngine === "agy" &&
@@ -762,12 +822,27 @@ export async function applySetup(options: ApplySetupOptions): Promise<AppliedSet
 			);
 		}
 	}
-	let agyExecutableToPersist: string | undefined;
 	if (mergedEngine === "agy") {
-		const executable = await resolveAgySetupExecutable(existingConfig, options.env ?? process.env);
+		const executable = await resolveAgySetupExecutable(existingConfig, input.env ?? process.env);
 		if (executable.error !== undefined) throw new SetupError(executable.error);
-		if (executable.persist) agyExecutableToPersist = executable.executable;
+		if (executable.persist) return { agyExecutableToPersist: executable.executable };
 	}
+	return {};
+}
+
+export async function applySetup(options: ApplySetupOptions): Promise<AppliedSetup> {
+	const { home, tokens } = options;
+	const secretsDir = join(home, "secrets");
+	const configPath = join(home, "config.json");
+	const adapterPath = (platform: SetupPlatform) => join(home, `adapter-${platform}.json`);
+	const existingConfig = await readJsonObject(configPath);
+	const { agyExecutableToPersist } = await validateEngineConfigTransition({
+		home,
+		configPath,
+		existingConfig,
+		engine: options.engine,
+		env: options.env,
+	});
 	const existingAdapters = new Map<SetupPlatform, Record<string, unknown> | undefined>();
 	for (const platform of SETUP_PLATFORMS)
 		if (tokens[platform]) existingAdapters.set(platform, await readJsonObject(adapterPath(platform)));
@@ -804,18 +879,25 @@ export async function applySetup(options: ApplySetupOptions): Promise<AppliedSet
 	}
 	for (const [platform, references] of adapterConfigs) {
 		const path = adapterPath(platform);
-		await writePrivateFile(
-			path,
-			`${JSON.stringify({ ...existingAdapters.get(platform), ...references }, null, "\t")}\n`,
-		);
+		const existingAdapter = existingAdapters.get(platform);
+		// Switching Slack back to direct Socket Mode (appTokenFile) must remove any
+		// prior hosted relay section because the two transport modes are mutually exclusive.
+		const mergedAdapter =
+			platform === "slack" && existingAdapter
+				? (({ relay: _dropRelay, ...rest }) => ({ ...rest, ...references }))(existingAdapter)
+				: { ...existingAdapter, ...references };
+		await writePrivateFile(path, `${JSON.stringify(mergedAdapter, null, "\t")}\n`);
 		written.push(path);
 	}
 
 	const base = existingConfig ?? { schemaVersion: 1 };
-	const previousCredentials =
+	const rawPreviousCredentials =
 		typeof base.credentials === "object" && base.credentials !== null && !Array.isArray(base.credentials)
 			? (base.credentials as Record<string, unknown>)
 			: {};
+	const previousCredentials = tokens.slack
+		? (({ "slack-relay": _dropSlackRelay, ...rest }) => rest)(rawPreviousCredentials)
+		: rawPreviousCredentials;
 	const previousAllowlist = Array.isArray(base.mentionAllowlist)
 		? base.mentionAllowlist.filter((id): id is string => typeof id === "string")
 		: [];
@@ -887,6 +969,7 @@ export async function tokensFromPrompts(
 	prompter: Prompter,
 	parsed: ParsedSetupArgs,
 	log?: (line: string) => void,
+	openUrl?: BrowserOpener,
 ): Promise<{ tokens: SetupTokens; owners: string[] }> {
 	const wanted = parsed.adapters ?? [];
 	const enable = async (platform: SetupPlatform, label: string) =>
@@ -895,11 +978,15 @@ export async function tokensFromPrompts(
 	if (await enable("discord", "Discord")) {
 		const logger = log ?? (() => {});
 		printDiscordSetupGuide(logger);
+		if (parsed.openBrowser && openUrl) await openUrl("https://discord.com/developers/applications");
 		const token = await askRequiredSecret(prompter, "Paste your Discord bot token here (input hidden): ");
 		const appId = parsed.discordAppId ?? (await prompter.ask("Discord application id (optional): ")).trim();
 		tokens.discord = { token, ...(appId ? { appId } : {}) };
 	}
 	if (await enable("slack", "Slack (Socket Mode)")) {
+		const logger = log ?? (() => {});
+		const manifestUrl = printSlackSetupGuide(logger);
+		if (parsed.openBrowser && openUrl) await openUrl(manifestUrl);
 		const botToken = await askRequiredSecret(prompter, "Slack bot token xoxb-… (input hidden): ");
 		const appToken = await askRequiredSecret(prompter, "Slack app-level token xapp-… (input hidden): ");
 		tokens.slack = { botToken, appToken };
@@ -1005,14 +1092,30 @@ export interface RunSetupOptions {
 	readonly prompter?: () => Prompter;
 	readonly log?: (line: string) => void;
 	readonly runBrokerAgent?: BrokerAgentRunner;
+	readonly openUrl?: BrowserOpener;
 }
 
 /** The whole command. Returns the lines it printed so tests can assert nothing secret escaped. */
 export async function runSetup(args: readonly string[], options: RunSetupOptions): Promise<void> {
 	const log = options.log ?? ((line: string) => console.log(line));
+	const openUrl = options.openUrl ?? openBrowserUrl;
 	const parsed = parseSetupArgs(args);
 	if (parsed.mode === "status") {
 		log((await enabledAdapters(options.home)).join(","));
+		return;
+	}
+	if (parsed.mode === "slack-manifest") {
+		const manifestOptions = {
+			...(parsed.appName ? { appName: parsed.appName } : {}),
+			...(parsed.relayUrl ? { relayBaseUrl: parsed.relayUrl } : {}),
+		};
+		if (parsed.json) {
+			log(JSON.stringify(buildSlackAppManifest(manifestOptions), null, 2));
+			return;
+		}
+		const url = generateSlackManifestUrl(manifestOptions);
+		printSlackSetupGuide(log, manifestOptions);
+		if (parsed.openBrowser) await openUrl(url);
 		return;
 	}
 	if (parsed.mode === "broker-agent") {
@@ -1040,7 +1143,7 @@ export async function runSetup(args: readonly string[], options: RunSetupOptions
 	} else {
 		const prompter = (options.prompter ?? terminalPrompter)();
 		try {
-			({ tokens, owners } = await tokensFromPrompts(prompter, parsed, log));
+			({ tokens, owners } = await tokensFromPrompts(prompter, parsed, log, openUrl));
 		} finally {
 			prompter.close();
 		}
