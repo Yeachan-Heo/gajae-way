@@ -4,7 +4,7 @@
 슬랙·디스코드·텔레그램에 풀어두는 실무형(Work-first) 팀 에이전트 — 평문 마크다운 영속 메모리, 크래시에 강한 턴 엔진, 교체 가능한 에이전트 백엔드.
 
 <p align="center">
-  <img src="assets/logo-horizontal.png" alt="gajae-way" width="640">
+  <img src="assets/og-social.png" alt="gajae-way — Agent to Employee" width="760">
 </p>
 
 <p align="center">
@@ -228,4 +228,4 @@ bun run release:publish   # 빌드·패킹 후 npm publish (비-latest 태그는
 
 Copyright (C) 2026 Yeachan Heo. [GNU Affero General Public License v3.0](LICENSE) 라이선스를 따릅니다.
 
-<sub>마스코트 아트워크는 <a href="https://github.com/Yeachan-Heo/gajae-code">gajae-code</a>의 브랜딩에서 파생되었습니다 — 저작권 표시는 <a href="assets/NOTICE.md">assets/NOTICE.md</a>를 참고하세요.</sub>
+<sub>브랜드 아트워크 안내: <a href="assets/NOTICE.md">assets/NOTICE.md</a></sub>

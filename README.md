@@ -4,7 +4,7 @@
 Drop a work-first coding teammate into Slack, Discord, and Telegram — with plain-Markdown memory, crash-safe turns, and a portable agent backend.
 
 <p align="center">
-  <img src="assets/logo-horizontal.png" alt="gajae-way" width="640">
+  <img src="assets/og-social.png" alt="gajae-way — Agent to Employee" width="760">
 </p>
 
 <p align="center">
@@ -252,4 +252,4 @@ That run-scoped key is deliberate: manual dispatches on a branch that request no
 
 Copyright (C) 2026 Yeachan Heo. Licensed under the [GNU Affero General Public License v3.0](LICENSE).
 
-<sub>Mascot artwork is a derivative of <a href="https://github.com/Yeachan-Heo/gajae-code">gajae-code</a>'s branding — see <a href="assets/NOTICE.md">assets/NOTICE.md</a> for attribution.</sub>
+<sub>Brand artwork created for gajae-way — see <a href="assets/NOTICE.md">assets/NOTICE.md</a>.</sub>
