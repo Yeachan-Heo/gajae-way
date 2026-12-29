@@ -21,7 +21,12 @@ import {
 	type NativeCompactionStatus,
 	unavailableCompactionPort,
 } from "../src/monitors/compaction";
-import { MONITOR_AUTHORING_HEADER, MONITOR_AUTHORING_REPORT_RULE, MonitorPropagator } from "../src/monitors/propagate";
+import {
+	MONITOR_AUTHORING_HEADER,
+	MONITOR_AUTHORING_MANUAL_NO_WAIT_RULE,
+	MONITOR_AUTHORING_REPORT_RULE,
+	MonitorPropagator,
+} from "../src/monitors/propagate";
 import { MonitorRegistry } from "../src/monitors/registry";
 import { GjcCommandQueueTimeoutError } from "../src/orchestrator/broker";
 import {
@@ -4330,7 +4335,9 @@ test("consecutive context failures with native compaction unavailable roll, and 
 		// Pre-failure prompts carry no digest.
 		for (const turn of turns) {
 			expect(
-				turn.prompt.startsWith(`${MONITOR_AUTHORING_HEADER}\nTask: ${instruction}\n${MONITOR_AUTHORING_REPORT_RULE}\n`),
+				turn.prompt.startsWith(
+					`${MONITOR_AUTHORING_HEADER}\nTask: ${instruction}\n${MONITOR_AUTHORING_MANUAL_NO_WAIT_RULE}\n${MONITOR_AUTHORING_REPORT_RULE}\n`,
+				),
 			).toBe(true);
 			expect(turn.prompt).not.toContain("Context compaction");
 		}
@@ -4568,7 +4575,7 @@ test("a monitor with no instruction has no task segment, and rolls with a digest
 		// No task segment and no digest for an instruction-less monitor.
 		expect(
 			turns[0]!.prompt.startsWith(
-				`${MONITOR_AUTHORING_HEADER}\n${MONITOR_AUTHORING_REPORT_RULE}\nRespond ONLY with a JSON array`,
+				`${MONITOR_AUTHORING_HEADER}\n${MONITOR_AUTHORING_MANUAL_NO_WAIT_RULE}\n${MONITOR_AUTHORING_REPORT_RULE}\nRespond ONLY with a JSON array`,
 			),
 		).toBe(true);
 		empty = true;

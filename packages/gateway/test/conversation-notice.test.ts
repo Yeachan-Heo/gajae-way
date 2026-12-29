@@ -17,6 +17,17 @@ test("a chat conversation notice names the reply-threading token", () => {
 	}
 });
 
+test("thread reply guidance uses the platform's message targeting rules", () => {
+	const slackThread: OriginRef = { platform: "slack", kind: "thread", conversationId: "C1:1.000", parentId: "C1" };
+	const discordThread: OriginRef = { platform: "discord", kind: "thread", conversationId: "T1", parentId: "C1" };
+	const slack = currentConversationNotice(slackThread);
+	const discord = currentConversationNotice(discordThread);
+	expect(slack).toContain("thread's parent message id");
+	expect(slack).not.toContain("never the parent channel id");
+	expect(discord).toContain("use the incoming message id, never the parent channel id");
+	expect(discord).not.toContain("thread's parent message id");
+});
+
 // Owner request 2026-10-01: post a work-done line to another configured room.
 test("a chat conversation notice names the cross-room [POST:] token and its limits", () => {
 	const discordChannel: OriginRef = { platform: "discord", kind: "channel", conversationId: "1480171104348930221" };

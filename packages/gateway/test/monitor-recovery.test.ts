@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { monitorSessionOrigin, originKey, PROTOCOL_FAILURE_REASONS } from "@gajae-gateway/protocol";
+import { monitorSessionOrigin, type OriginRef, originKey, PROTOCOL_FAILURE_REASONS } from "@gajae-gateway/protocol";
 import { GjcCliError } from "@gajae-gateway/subsession";
 import { DeliveryService } from "../src/delivery/delivery";
 import { MemoryClosureQueue } from "../src/memory/closure";
@@ -23,6 +23,7 @@ import {
 import { GjcRuntimeError } from "../src/orchestrator/rebind";
 import {
 	ModelNotSelectedError,
+	SessionBusyStalledError,
 	SessionRequestTimeoutError,
 	SessionTerminalError,
 } from "../src/orchestrator/session-port";
@@ -30,6 +31,7 @@ import { currentSweep, inSweep, SweepLimiter } from "../src/orchestrator/sweep-l
 import { RelayHelloError, RelayRefusedError } from "../src/orchestrator/tail-runner";
 import { startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
+import { BROKER_PROMPT_BUSY_REFUSAL } from "../src/store/groups/bindings";
 import {
 	MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS,
 	MONITOR_EVENT_MAX_OPEN_AGE_MS,
@@ -123,6 +125,28 @@ function recordFailure(
 
 function createOutput(db: Store, eventId: string, output: string): void {
 	db.transaction((tx) => db.monitors.authoredOutputCreate(tx, eventId, output));
+}
+
+function recordPromptBusyRefusal(db: Store, sessionId: string, opRef: string): void {
+	const authority = db.bindings.brokerAuthority();
+	if (!authority) throw new Error("test broker authority missing");
+	const scope = JSON.stringify([sessionId, opRef]);
+	db.transaction((tx) => {
+		db.bindings.beginBrokerOperation(tx, authority, {
+			operation: "turn.prompt",
+			scope,
+			operationRef: opRef,
+			requestJson: JSON.stringify({ sessionId, opRef }),
+		});
+		db.bindings.completeBrokerOperation(
+			tx,
+			authority,
+			"turn.prompt",
+			scope,
+			opRef,
+			JSON.stringify(BROKER_PROMPT_BUSY_REFUSAL),
+		);
+	});
 }
 
 function createIntent(db: Store, row: { id: string; kind: string; payloadJson: string }): void {
@@ -3265,6 +3289,286 @@ describe("#702: an exhausted event held on an unresolvable authoring turn", () =
 		};
 	}
 
+	test("a slot refused by a busy session keeps its retry budget and reports once the session frees", async () => {
+		const f = await stalledSessionHarness();
+		const { db, monitor, sessionPort, propagator, advance } = f;
+		const eventId = f.slotEventAt(f.slotMs);
+		const evidence = "activity=active@1000 transcript=10@1000";
+		let refusals = 0;
+		sessionPort.request = async (input) => {
+			refusals++;
+			f.refuseBusy(input);
+			throw new SessionBusyStalledError(input.sessionId, input.opRef, 300_000, evidence);
+		};
+		f.align(eventId, f.now());
+		for (let round = 0; round < MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS + 1; round++) {
+			await propagator.reconcile();
+			f.align(eventId, f.now());
+		}
+		expect(refusals).toBe(MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS + 1);
+		expect(stage(db, eventId)).toBe("failed");
+		expect(db.monitors.failure(eventId)?.code).toBe("session_busy_stalled");
+		expect(db.monitors.eventGet(eventId)?.dispatch_attempts).toBe(0);
+		// The session frees: the retry now authors and reports exactly once.
+		sessionPort.request = f.baseRequest;
+		await propagator.reconcile();
+		expect(stage(db, eventId)).toBe("authored_no_delivery");
+		expect(db.monitors.authoredOutput(eventId)).toBe(`note for ${eventId}`);
+		expect(f.prompts.filter((turn) => turn.text.includes(eventId))).toHaveLength(1);
+		expect(f.countReport(eventId)).toBe(1);
+		expect(db.inbox.pendingOldest(originKey(REPORT_TARGET))?.message_id).toBe(`monitor-report:${eventId}`);
+		// A later sweep never authors or reports the event a second time.
+		advance(60_000);
+		await propagator.reconcile();
+		expect(f.prompts.filter((turn) => turn.text.includes(eventId))).toHaveLength(1);
+		expect(f.countReport(eventId)).toBe(1);
+	});
+
+	test("a manual event refused by a busy session spends its ordinary retry budget with backoff", async () => {
+		const f = await stalledSessionHarness();
+		const { db, monitor, sessionPort, propagator } = f;
+		let refusals = 0;
+		sessionPort.request = async (input) => {
+			refusals++;
+			f.refuseBusy(input);
+			throw new SessionBusyStalledError(
+				input.sessionId,
+				input.opRef,
+				300_000,
+				"activity=active@1000 transcript=10@1000",
+			);
+		};
+		const eventId = await propagator.submitAwaitable(monitor.monitorId, "stalled.tick", {});
+		expect(stage(db, eventId)).toBe("failed");
+		expect(db.monitors.failure(eventId)?.code).toBe("session_busy_stalled");
+		expect(propagator.sessionSafetyState(f.sessionKey).pendingRoll).toBeUndefined();
+		// The first retry (attempt counter starts at 0) runs on the next sweep.
+		f.align(eventId, f.now());
+		await propagator.reconcile();
+		expect(refusals).toBe(2);
+		// A later retry waits out the ordinary backoff instead of hammering the host.
+		f.align(eventId, f.now());
+		await propagator.reconcile();
+		expect(refusals).toBe(2);
+		f.advance(10 * 60_000 + 1);
+		await propagator.reconcile();
+		expect(refusals).toBe(3);
+		for (let round = 0; round < MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS + 1; round++) {
+			if (stage(db, eventId) === "failed_no_retry") break;
+			f.align(eventId, f.now());
+			const attempts = db.monitors.eventGet(eventId)?.dispatch_attempts ?? 0;
+			f.advance((MONITOR_EVENT_RETRY_BACKOFF_MS[attempts] ?? 0) + 60_000);
+			await propagator.reconcile();
+		}
+		expect(stage(db, eventId)).toBe("failed_no_retry");
+	});
+
+	for (const busyRefused of [false, true]) {
+		test(`a throwing status read ${busyRefused ? "retires" : "holds"} an exhausted authoring turn`, async () => {
+			const { db, eventId, opRef, pointer, sessionPort, propagator } = await hourlyPendingTurn();
+			for (let i = 1; i < MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS; i++)
+				db.transaction((tx) => db.monitors.eventIncrementAttempts(tx, eventId));
+			if (busyRefused) {
+				const authority = db.bindings.brokerAuthority();
+				if (!authority) throw new Error("test broker authority missing");
+				const scope = JSON.stringify(["s1", opRef]);
+				db.transaction((tx) => {
+					db.bindings.beginBrokerOperation(tx, authority, {
+						operation: "turn.prompt",
+						scope,
+						operationRef: opRef,
+						requestJson: JSON.stringify({ sessionId: "s1", opRef }),
+					});
+					db.bindings.completeBrokerOperation(
+						tx,
+						authority,
+						"turn.prompt",
+						scope,
+						opRef,
+						JSON.stringify(BROKER_PROMPT_BUSY_REFUSAL),
+					);
+				});
+			}
+			sessionPort.status = async () => {
+				throw new Error("status read unavailable");
+			};
+			await propagator.reconcile();
+			expect(stage(db, eventId)).toBe("failed_no_retry");
+			expect(sessionPort.sendAttempts).toHaveLength(0);
+			if (busyRefused) {
+				expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBeUndefined();
+				expect(db.monitors.failure(eventId)?.code).not.toBe("authoring_turn_unresolved");
+			} else {
+				expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBe(pointer);
+				expect(db.monitors.failure(eventId)?.code).toBe("authoring_turn_unresolved");
+			}
+		});
+	}
+
+	for (const busyRefused of [false, true]) {
+		test(`a throwing status read during harvest ${busyRefused ? "forgets" : "keeps"} the saved turn`, async () => {
+			const f = await stalledSessionHarness();
+			const { db, monitor, sessionPort, propagator } = f;
+			const eventId = crypto.randomUUID();
+			createEvent(db, {
+				eventId,
+				monitorId: monitor.monitorId,
+				eventType: "stalled.tick",
+				payloadJson: "{}",
+				firedAt: new Date(f.now()).toISOString(),
+			});
+			const opRef = "harvest-op";
+			const pointer = JSON.stringify({ sessionId: "stalled-session-e0", opRef, eventIds: [eventId] });
+			db.core.metaSet(`monitor_authoring_turn:${eventId}`, pointer);
+			sessionPort.seedOperation(opRef, "stalled-session-e0", "in_flight");
+			const readStatus = sessionPort.status.bind(sessionPort);
+			let statusCalls = 0;
+			sessionPort.status = async (input) => {
+				if (input.opRef === opRef) {
+					statusCalls++;
+					if (statusCalls === 1) return await readStatus(input);
+					throw new Error("status read unavailable");
+				}
+				return await readStatus(input);
+			};
+			if (busyRefused) recordPromptBusyRefusal(db, "stalled-session-e0", opRef);
+			await propagator.reconcile();
+			expect(statusCalls).toBe(2);
+			expect(sessionPort.sendAttempts).toHaveLength(0);
+			expect(stage(db, eventId)).toBe("failed");
+			expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBe(busyRefused ? undefined : pointer);
+		});
+	}
+
+	for (const busyRefused of [false, true]) {
+		test(`a throwing status read on a reusable turn ${busyRefused ? "forgets" : "holds"} the pointer`, async () => {
+			const f = await stalledSessionHarness();
+			const { db, monitor, sessionPort, propagator } = f;
+			const eventId = crypto.randomUUID();
+			createEvent(db, {
+				eventId,
+				monitorId: monitor.monitorId,
+				eventType: "stalled.tick",
+				payloadJson: "{}",
+				firedAt: new Date(f.now()).toISOString(),
+			});
+			const opRef = "reusable-op";
+			const pointer = JSON.stringify({ sessionId: "stalled-session-e0", opRef, eventIds: [eventId] });
+			db.core.metaSet(`monitor_authoring_turn:${eventId}`, pointer);
+			if (busyRefused) recordPromptBusyRefusal(db, "stalled-session-e0", opRef);
+			const readStatus = sessionPort.status.bind(sessionPort);
+			sessionPort.status = async (input) => {
+				if (input.opRef === opRef) throw new Error("status read unavailable");
+				return await readStatus(input);
+			};
+			await propagator.reconcile();
+			if (busyRefused) {
+				expect(sessionPort.sendAttempts).toHaveLength(1);
+				expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBeUndefined();
+			} else {
+				expect(sessionPort.sendAttempts).toHaveLength(0);
+				expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBe(pointer);
+			}
+		});
+	}
+
+	for (const busyRefused of [false, true]) {
+		test(`same-session saved pointer checks exact refusal before a throwing status read`, async () => {
+			const f = await stalledSessionHarness();
+			const { db, monitor, sessionPort, propagator } = f;
+			const eventId = crypto.randomUUID();
+			createEvent(db, {
+				eventId,
+				monitorId: monitor.monitorId,
+				eventType: "stalled.tick",
+				payloadJson: "{}",
+				firedAt: new Date(f.now()).toISOString(),
+			});
+			const opRef = "same-session-op";
+			const pointer = JSON.stringify({ sessionId: "stalled-session-e0", opRef, eventIds: [eventId] });
+			db.core.metaSet(`monitor_authoring_turn:${eventId}`, pointer);
+			let statusCalls = 0;
+			const readStatus = sessionPort.status.bind(sessionPort);
+			sessionPort.status = async (input) => {
+				if (input.opRef !== opRef) return await readStatus(input);
+				statusCalls++;
+				if (statusCalls === 1) return { operationRef: opRef, status: { status: "unknown" }, summaryCompleted: false };
+				throw new Error("status read unavailable");
+			};
+			if (busyRefused) recordPromptBusyRefusal(db, "stalled-session-e0", opRef);
+			await propagator.reconcile();
+			if (busyRefused) {
+				expect(statusCalls).toBe(1);
+				expect(sessionPort.sendAttempts).toHaveLength(1);
+				expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBeUndefined();
+			} else {
+				expect(statusCalls).toBe(2);
+				expect(sessionPort.sendAttempts).toHaveLength(0);
+				expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBe(pointer);
+			}
+		});
+	}
+
+	for (const busyRefused of [false, true]) {
+		test(`moved-session saved pointer checks exact refusal before a throwing status read`, async () => {
+			const f = await stalledSessionHarness();
+			const { db, monitor, sessionPort, propagator } = f;
+			const eventId = crypto.randomUUID();
+			createEvent(db, {
+				eventId,
+				monitorId: monitor.monitorId,
+				eventType: "stalled.tick",
+				payloadJson: "{}",
+				firedAt: new Date(f.now()).toISOString(),
+			});
+			const opRef = "moved-session-op";
+			const pointer = JSON.stringify({ sessionId: "old-stalled-session", opRef, eventIds: [eventId] });
+			db.core.metaSet(`monitor_authoring_turn:${eventId}`, pointer);
+			const readStatus = sessionPort.status.bind(sessionPort);
+			sessionPort.status = async (input) => {
+				if (input.opRef === opRef) throw new Error("status read unavailable");
+				return await readStatus(input);
+			};
+			if (busyRefused) recordPromptBusyRefusal(db, "old-stalled-session", opRef);
+			await propagator.reconcile();
+			if (busyRefused) {
+				expect(sessionPort.sendAttempts).toHaveLength(1);
+				expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBeUndefined();
+			} else {
+				expect(sessionPort.sendAttempts).toHaveLength(0);
+				expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBe(pointer);
+			}
+		});
+	}
+
+	test("a busy-refused prompt with unknown status is retried at the next slot, not left unresolved", async () => {
+		const { db, eventId, opRef, sessionPort, propagator } = await hourlyPendingTurn();
+		sessionPort.forgetOperation(opRef);
+		const authority = db.bindings.brokerAuthority()!;
+		const scope = JSON.stringify(["s1", opRef]);
+		db.transaction((tx) => {
+			db.bindings.beginBrokerOperation(tx, authority, {
+				operation: "turn.prompt",
+				scope,
+				operationRef: opRef,
+				requestJson: JSON.stringify({ sessionId: "s1", opRef }),
+			});
+			db.bindings.completeBrokerOperation(
+				tx,
+				authority,
+				"turn.prompt",
+				scope,
+				opRef,
+				JSON.stringify(BROKER_PROMPT_BUSY_REFUSAL),
+			);
+			db.monitors.failureRecord(tx, eventId, "session_busy", "busy");
+		});
+		await propagator.reconcile();
+		expect(db.monitors.failure(eventId)?.code).not.toBe("authoring_turn_unresolved");
+		expect(sessionPort.sendAttempts).toHaveLength(1);
+		expect(sessionPort.sendAttempts[0]!.opRef).not.toBe(opRef);
+	});
+
 	test("#910: hourly pending retries stop at the next slot but a late result is still harvested", async () => {
 		const { db, eventId, opRef, pointer, sessionPort, propagator } = await hourlyPendingTurn();
 		await propagator.reconcile();
@@ -5061,6 +5365,28 @@ describe("#827: a raw failed report without a receipt is not a proven failure", 
 		};
 	}
 
+	for (const busyRefused of [false, true]) {
+		test(`a throwing status read during late recovery ${busyRefused ? "retires" : "keeps"} the unresolved pointer`, async () => {
+			const { db, eventIds, opRef, pointer, sessionPort, propagator, advance } = await failedTurn({
+				attempts: MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS,
+				withAuthority: true,
+			});
+			const eventId = eventIds[0] as string;
+			advance(MONITOR_EVENT_MAX_OPEN_AGE_MS + 60_000);
+			await propagator.reconcile();
+			expect(stage(db, eventId)).toBe("failed_no_retry");
+			expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBe(pointer);
+			if (busyRefused) recordPromptBusyRefusal(db, "s1", opRef);
+			sessionPort.status = async () => {
+				throw new Error("status read unavailable");
+			};
+			await propagator.reconcile();
+			expect(sessionPort.sendAttempts).toHaveLength(0);
+			expect(stage(db, eventId)).toBe("failed_no_retry");
+			expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBe(busyRefused ? undefined : pointer);
+		});
+	}
+
 	for (const unproven of [
 		{ label: "a missing receipt", errorCode: undefined },
 		{ label: "a prompt deadline kill without a receipt", errorCode: "prompt_deadline_exceeded" },
@@ -5253,6 +5579,588 @@ describe("#827: a raw failed report without a receipt is not a proven failure", 
 		expect(db.core.metaGet(`monitor_authoring_turn:${held}`)).toBe(pointer);
 		expect(stage(db, held)).toBe("failed");
 		expect(db.monitors.failure(held)?.code).toBe("authoring_result_unreadable");
+	});
+});
+
+const REPORT_TARGET: OriginRef = { platform: "discord", kind: "channel", conversationId: "stalled-report" };
+
+async function stalledSessionHarness(options: { schedule?: string } = {}) {
+	const schedule = options.schedule ?? "0 * * * *";
+	const periodMs = schedule === "*/10 * * * *" ? 10 * 60_000 : 3_600_000;
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-stalled-"));
+	home = directory;
+	database = await Store.open(join(directory, "gateway.db"));
+	const db = database;
+	const prompts: Array<{ sessionId: string; text: string }> = [];
+	const sessionPort = sessionPortFromScript({
+		bind: async (_key, epoch = 0) => ({ sessionId: `stalled-session-e${epoch}` }),
+		respond: async (sessionId, text) => {
+			prompts.push({ sessionId, text });
+			return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: `note for ${eventId}` })));
+		},
+	});
+	attachTestBrokerOwnership(db, sessionPort, join(directory, "agent"));
+	const registry = new MonitorRegistry(db);
+	const monitor = registry.add({
+		name: "stalled",
+		trigger: { kind: "cron", schedule, timezone: "UTC" },
+		eventTypes: ["stalled.tick"],
+		burstPolicy: "serialize",
+		reportTo: REPORT_TARGET,
+	});
+	const origin = monitorSessionOrigin(monitor.monitorId, "stalled.tick");
+	const sessionKey = originKey(origin);
+	const slotMs = (Math.floor(Date.now() / periodMs) + 1) * periodMs;
+	let clock = slotMs + 60_000;
+	const propagator = new MonitorPropagator({
+		database: db,
+		registry,
+		sessionPort,
+		memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+		delivery: new DeliveryService(db),
+		emit: () => {},
+		now: () => clock,
+	});
+	propagators.push(propagator);
+	const baseRequest = sessionPort.request.bind(sessionPort);
+	type RequestInput = Parameters<typeof baseRequest>[0];
+	const refuseBusy = (input: RequestInput): void => {
+		const authority = db.bindings.brokerAuthority();
+		if (!authority) throw new Error("stalled fixture has no broker authority");
+		const scope = JSON.stringify([input.sessionId, input.opRef]);
+		db.transaction((tx) => {
+			db.bindings.beginBrokerOperation(tx, authority, {
+				operation: "turn.prompt",
+				scope,
+				operationRef: input.opRef,
+				requestJson: JSON.stringify({ repo: input.repo, text: input.text }),
+			});
+			db.bindings.completeBrokerOperation(
+				tx,
+				authority,
+				"turn.prompt",
+				scope,
+				input.opRef,
+				JSON.stringify({ ok: false, error: { code: "busy" } }),
+			);
+		});
+	};
+	const align = (eventId: string, at = clock): void => {
+		const raw = new Database(join(directory, "gateway.db"));
+		try {
+			raw.query("UPDATE monitor_events SET updated_at = ? WHERE event_id = ?").run(new Date(at).toISOString(), eventId);
+		} finally {
+			raw.close();
+		}
+	};
+	const slotEventAt = (at = slotMs): string => {
+		const eventId = crypto.randomUUID();
+		db.transaction((tx) => {
+			db.monitors.slotClaimWithEvent(tx, {
+				monitorId: monitor.monitorId,
+				eventId,
+				eventType: "stalled.tick",
+				payloadJson: "{}",
+				slotAt: new Date(at).toISOString(),
+			});
+		});
+		align(eventId, clock);
+		return eventId;
+	};
+	const countReport = (eventId: string): number => {
+		const raw = new Database(join(directory, "gateway.db"));
+		try {
+			return (
+				(
+					raw
+						.query("SELECT COUNT(*) AS n FROM inbound_messages WHERE message_id = ?")
+						.get(`monitor-report:${eventId}`) as { n: number } | null
+				)?.n ?? 0
+			);
+		} finally {
+			raw.close();
+		}
+	};
+	return {
+		db,
+		registry,
+		monitor,
+		origin,
+		sessionKey,
+		slotMs,
+		sessionPort,
+		propagator,
+		prompts,
+		baseRequest,
+		refuseBusy,
+		align,
+		slotEventAt,
+		countReport,
+		now: () => clock,
+		advance: (ms: number) => {
+			clock += ms;
+		},
+	};
+}
+
+describe("stalled busy session replacement", () => {
+	const evidence = "activity=active@1000 transcript=10@1000";
+
+	test("stalled busy waits keep the busy streak and never count as executor failures", async () => {
+		const f = await stalledSessionHarness();
+		const { db, monitor, sessionPort, propagator } = f;
+		const busyHandler = async (input: Parameters<typeof f.baseRequest>[0]) => {
+			f.refuseBusy(input);
+			throw new GjcCliError("gjc sdk turn.prompt reported failure", 0, "", { code: "busy" });
+		};
+		sessionPort.request = busyHandler;
+		const eventId = await propagator.submitAwaitable(monitor.monitorId, "stalled.tick", {});
+		expect(db.monitors.failure(eventId)?.code).toBe("session_busy");
+		let state = propagator.sessionSafetyState(f.sessionKey);
+		expect(state.busyFailures).toBe(1);
+		expect(state.executorFailures).toBe(0);
+		expect(state.pendingRoll).toBeUndefined();
+		f.align(eventId, f.now());
+		sessionPort.request = async (input) => {
+			f.refuseBusy(input);
+			throw new SessionBusyStalledError(input.sessionId, input.opRef, 300_000, evidence);
+		};
+		await propagator.reconcile();
+		expect(db.monitors.failure(eventId)?.code).toBe("session_busy_stalled");
+		state = propagator.sessionSafetyState(f.sessionKey);
+		// A stalled wait neither resets the busy streak nor counts as a second busy failure.
+		expect(state.busyFailures).toBe(1);
+		expect(state.executorFailures).toBe(0);
+		expect(state.contextFailures).toBe(0);
+		expect(state.protocolFailures).toBe(0);
+		expect(state.pendingRoll).toBeUndefined();
+		// One more ordinary busy refusal reaches the two-failure threshold.
+		f.align(eventId, f.now());
+		const attempts = db.monitors.eventGet(eventId)?.dispatch_attempts ?? 0;
+		f.advance((MONITOR_EVENT_RETRY_BACKOFF_MS[attempts] ?? 0) + 60_000);
+		sessionPort.request = busyHandler;
+		await propagator.reconcile();
+		state = propagator.sessionSafetyState(f.sessionKey);
+		expect(state.busyFailures).toBe(2);
+		expect(state.executorFailures).toBe(0);
+		expect(state.pendingRoll).toBe("session_busy_stalled");
+	});
+
+	test("a truly stuck session is replaced after the protected window and the next dispatch uses a fresh one", async () => {
+		const f = await stalledSessionHarness();
+		const { db, monitor, sessionPort, propagator } = f;
+		sessionPort.request = async (input) => {
+			if (input.sessionId === "stalled-session-e0") {
+				f.refuseBusy(input);
+				throw new SessionBusyStalledError(input.sessionId, input.opRef, 300_000, evidence);
+			}
+			return await f.baseRequest(input);
+		};
+		const eventId = f.slotEventAt();
+		await propagator.reconcile();
+		expect(stage(db, eventId)).toBe("failed");
+		expect(db.monitors.failure(eventId)?.code).toBe("session_busy_stalled");
+		expect(db.monitors.eventGet(eventId)?.dispatch_attempts).toBe(0);
+		let state = propagator.sessionSafetyState(f.sessionKey);
+		expect(state).toMatchObject({ busyFailures: 0, executorFailures: 0, pendingRoll: undefined });
+		expect(state.stalledBusyEvidence).toMatchObject({ epoch: 0, progress: evidence, refusals: 1 });
+		expect(db.bindings.getSessionRecord(f.sessionKey)?.epoch).toBe(0);
+		// A refusal inside the protected window cannot replace the session yet.
+		f.align(eventId, f.now());
+		f.advance(29 * 60_000);
+		await propagator.reconcile();
+		state = propagator.sessionSafetyState(f.sessionKey);
+		expect(state.pendingRoll).toBeUndefined();
+		expect(state.stalledBusyEvidence).toMatchObject({ epoch: 0, progress: evidence, refusals: 2 });
+		expect(db.monitors.eventGet(eventId)?.dispatch_attempts).toBe(0);
+		// Still unchanged past the next slot: this is the stronger stalled evidence.
+		f.align(eventId, f.now());
+		f.advance(31 * 60_000);
+		await propagator.reconcile();
+		expect(db.monitors.failure(eventId)?.code).toBe("session_busy_stalled");
+		state = propagator.sessionSafetyState(f.sessionKey);
+		expect(state).toMatchObject({ busyFailures: 0, executorFailures: 0, pendingRoll: "session_busy_stalled" });
+		expect(db.bindings.getSessionRecord(f.sessionKey)?.epoch).toBe(0);
+		const attempts = db.monitors.eventGet(eventId)?.dispatch_attempts ?? 0;
+		f.align(eventId, f.now());
+		f.advance((MONITOR_EVENT_RETRY_BACKOFF_MS[attempts] ?? 0) + 60_000);
+		await propagator.reconcile();
+		expect(db.bindings.getSessionRecord(f.sessionKey)?.epoch).toBe(1);
+		state = propagator.sessionSafetyState(f.sessionKey);
+		expect(state.lastRoll).toBe("session_busy_stalled");
+		expect(state.stalledBusyEvidence).toBeUndefined();
+		expect(stage(db, eventId)).toBe("authored_no_delivery");
+		expect(db.monitors.authoredOutput(eventId)).toBe(`note for ${eventId}`);
+		expect(f.prompts.filter((turn) => turn.text.includes(eventId))).toHaveLength(1);
+		expect(f.prompts[0]?.sessionId).toBe("stalled-session-e1");
+		// A scheduled run keeps the scheduled no-wait wording.
+		expect(f.prompts[0]?.text).toContain("runs on a schedule");
+		expect(f.countReport(eventId)).toBe(1);
+		await Bun.sleep(0);
+		expect(sessionPort.closes.map((entry) => entry.sessionId)).toContain("stalled-session-e0");
+		f.align(eventId, f.now());
+		f.advance(60_000);
+		await propagator.reconcile();
+		expect(f.prompts.filter((turn) => turn.text.includes(eventId))).toHaveLength(1);
+		expect(f.countReport(eventId)).toBe(1);
+	});
+
+	test("a slow busy session that shows progress is never replaced", async () => {
+		const f = await stalledSessionHarness();
+		const { db, sessionPort, propagator } = f;
+		let progress = 1000;
+		sessionPort.request = async (input) => {
+			f.refuseBusy(input);
+			throw new SessionBusyStalledError(
+				input.sessionId,
+				input.opRef,
+				300_000,
+				`activity=active@${progress} transcript=${progress}@${progress}`,
+			);
+		};
+		const eventId = f.slotEventAt();
+		await propagator.reconcile();
+		f.align(eventId, f.now());
+		progress = 2000;
+		f.advance(29 * 60_000);
+		await propagator.reconcile();
+		let state = propagator.sessionSafetyState(f.sessionKey);
+		expect(state.stalledBusyEvidence?.progress).toContain("active@2000");
+		expect(state.stalledBusyEvidence?.refusals).toBe(1);
+		// Progress on the retry that would otherwise cross the protected window clears
+		// the old evidence and refuses to replace the still-working session.
+		f.align(eventId, f.now());
+		progress = 3000;
+		f.advance(32 * 60_000);
+		await propagator.reconcile();
+		state = propagator.sessionSafetyState(f.sessionKey);
+		expect(state.pendingRoll).toBeUndefined();
+		expect(state.stalledBusyEvidence?.progress).toContain("active@3000");
+		expect(state.stalledBusyEvidence?.protectedUntil).toBeUndefined();
+		expect(db.bindings.getSessionRecord(f.sessionKey)?.epoch).toBe(0);
+		expect(f.prompts).toHaveLength(0);
+	});
+
+	test("a */10 monitor does not replace a quiet session before 60 minutes of unchanged evidence", async () => {
+		const f = await stalledSessionHarness({ schedule: "*/10 * * * *" });
+		const { db, sessionPort, propagator } = f;
+		sessionPort.request = async (input) => {
+			f.refuseBusy(input);
+			throw new SessionBusyStalledError(input.sessionId, input.opRef, 300_000, evidence);
+		};
+		f.slotEventAt(f.slotMs);
+		await propagator.reconcile();
+		let state = propagator.sessionSafetyState(f.sessionKey);
+		expect(state.stalledBusyEvidence).toMatchObject({ since: f.now(), refusals: 1 });
+		let previous = 0;
+		for (const minutes of [10, 20, 50]) {
+			f.advance((minutes - previous) * 60_000);
+			previous = minutes;
+			const eventId = f.slotEventAt(f.slotMs + minutes * 60_000);
+			f.align(eventId, f.now());
+			await propagator.reconcile();
+			state = propagator.sessionSafetyState(f.sessionKey);
+			expect(state.pendingRoll).toBeUndefined();
+			expect(state.lastRoll).toBeUndefined();
+			expect(db.bindings.getSessionRecord(f.sessionKey)?.epoch).toBe(0);
+		}
+		f.advance((60 - previous) * 60_000);
+		const finalEvent = f.slotEventAt(f.slotMs + 60 * 60_000);
+		f.align(finalEvent, f.now());
+		await propagator.reconcile();
+		state = propagator.sessionSafetyState(f.sessionKey);
+		expect([state.pendingRoll, state.lastRoll]).toContain("session_busy_stalled");
+	});
+
+	test("a */10 monitor does not replace a session after progress at 50 minutes", async () => {
+		const f = await stalledSessionHarness({ schedule: "*/10 * * * *" });
+		const { db, sessionPort, propagator } = f;
+		let progress = 1000;
+		sessionPort.request = async (input) => {
+			f.refuseBusy(input);
+			throw new SessionBusyStalledError(
+				input.sessionId,
+				input.opRef,
+				300_000,
+				`activity=active@${progress} transcript=${progress}@${progress}`,
+			);
+		};
+		f.slotEventAt(f.slotMs);
+		await propagator.reconcile();
+		let previous = 0;
+		for (const minutes of [10, 20]) {
+			f.advance((minutes - previous) * 60_000);
+			previous = minutes;
+			const eventId = f.slotEventAt(f.slotMs + minutes * 60_000);
+			f.align(eventId, f.now());
+			await propagator.reconcile();
+		}
+		f.advance((50 - previous) * 60_000);
+		previous = 50;
+		progress = 2000;
+		const changed = f.slotEventAt(f.slotMs + 50 * 60_000);
+		f.align(changed, f.now());
+		await propagator.reconcile();
+		let state = propagator.sessionSafetyState(f.sessionKey);
+		expect(state.stalledBusyEvidence?.progress).toContain("active@2000");
+		expect(state.stalledBusyEvidence?.since).toBe(f.now());
+		f.advance((60 - previous) * 60_000);
+		const afterChange = f.slotEventAt(f.slotMs + 60 * 60_000);
+		f.align(afterChange, f.now());
+		await propagator.reconcile();
+		state = propagator.sessionSafetyState(f.sessionKey);
+		expect(state.pendingRoll).toBeUndefined();
+		expect(db.bindings.getSessionRecord(f.sessionKey)?.epoch).toBe(0);
+	});
+
+	test("a refusal without a protected window preserves evidence and never arms by itself", async () => {
+		const f = await stalledSessionHarness();
+		const { db, monitor, sessionPort, propagator } = f;
+		sessionPort.request = async (input) => {
+			f.refuseBusy(input);
+			throw new SessionBusyStalledError(input.sessionId, input.opRef, 300_000, evidence);
+		};
+		const scheduled = f.slotEventAt(f.slotMs);
+		await propagator.reconcile();
+		const before = propagator.sessionSafetyState(f.sessionKey).stalledBusyEvidence;
+		expect(before).toMatchObject({
+			refusals: 1,
+			since: f.now(),
+			protectedUntil: f.slotMs + 60 * 60_000,
+		});
+		// An operator reset removes the scheduled protected window; its stalled
+		// refusal must preserve the existing evidence window and cannot arm alone.
+		f.advance(10 * 60_000);
+		db.core.metaSet(`monitor_operator_retry:${scheduled}`, "1");
+		f.align(scheduled, f.now());
+		await propagator.reconcile();
+		expect(propagator.sessionSafetyState(f.sessionKey).stalledBusyEvidence).toEqual(before);
+		expect(propagator.sessionSafetyState(f.sessionKey).pendingRoll).toBeUndefined();
+		db.core.metaDelete(`monitor_operator_retry:${scheduled}`);
+		f.advance(19 * 60_000);
+		const manualInside = await propagator.submitAwaitable(monitor.monitorId, "stalled.tick", {});
+		expect(db.monitors.failure(manualInside)?.code).toBe("session_busy_stalled");
+		expect(propagator.sessionSafetyState(f.sessionKey).stalledBusyEvidence).toEqual(before);
+		f.align(scheduled, f.now());
+		await propagator.reconcile();
+		let state = propagator.sessionSafetyState(f.sessionKey);
+		expect(state.stalledBusyEvidence).toMatchObject({
+			refusals: 2,
+			since: before?.since,
+			protectedUntil: before?.protectedUntil,
+		});
+		expect(state.pendingRoll).toBeUndefined();
+		f.advance(31 * 60_000);
+		const manualPast = await propagator.submitAwaitable(monitor.monitorId, "stalled.tick", {});
+		expect(db.monitors.failure(manualPast)?.code).toBe("session_busy_stalled");
+		state = propagator.sessionSafetyState(f.sessionKey);
+		expect(state.stalledBusyEvidence).toMatchObject({
+			refusals: 2,
+			since: before?.since,
+			protectedUntil: before?.protectedUntil,
+		});
+		expect(state.pendingRoll).toBeUndefined();
+		const finalEvent = f.slotEventAt(f.slotMs + 60 * 60_000);
+		f.align(finalEvent, f.now());
+		await propagator.reconcile();
+		const finalState = propagator.sessionSafetyState(f.sessionKey);
+		expect([finalState.pendingRoll, finalState.lastRoll]).toContain("session_busy_stalled");
+	});
+
+	for (const priorAttempts of [2, 3]) {
+		test(`a protected scheduled slot retries without ordinary backoff with ${priorAttempts} prior attempts`, async () => {
+			const f = await stalledSessionHarness();
+			const { db, sessionPort, propagator } = f;
+			let refusals = 0;
+			sessionPort.request = async (input) => {
+				refusals++;
+				f.refuseBusy(input);
+				throw new SessionBusyStalledError(input.sessionId, input.opRef, 300_000, evidence);
+			};
+			const eventId = f.slotEventAt(f.slotMs);
+			db.transaction((tx) => {
+				for (let attempt = 0; attempt < priorAttempts; attempt++) db.monitors.eventIncrementAttempts(tx, eventId);
+			});
+			await propagator.reconcile();
+			expect(refusals).toBe(1);
+			expect(db.monitors.eventGet(eventId)?.dispatch_attempts).toBe(priorAttempts);
+			expect(db.monitors.failure(eventId)?.code).toBe("session_busy_stalled");
+			// No time advance: the next sweep must retry inside the protected window
+			// even though the ordinary backoff for these attempts is hours.
+			await propagator.reconcile();
+			expect(refusals).toBe(2);
+			expect(db.monitors.eventGet(eventId)?.dispatch_attempts).toBe(priorAttempts);
+		});
+	}
+
+	test("session_busy_stalled keeps ordinary backoff outside single protected scheduled slots", async () => {
+		for (const variant of ["manual", "shared-batch", "operator-reset", "past-window"] as const) {
+			const f = await stalledSessionHarness();
+			const { db, monitor, sessionPort, propagator } = f;
+			let sends = 0;
+			sessionPort.request = async (input) => {
+				sends++;
+				return await f.baseRequest(input);
+			};
+			let eventId: string;
+			if (variant === "manual") {
+				eventId = crypto.randomUUID();
+				createEvent(db, {
+					eventId,
+					monitorId: monitor.monitorId,
+					eventType: "stalled.tick",
+					payloadJson: "{}",
+					firedAt: new Date(f.now()).toISOString(),
+				});
+			} else if (variant === "past-window") {
+				eventId = f.slotEventAt(f.slotMs - 2 * 3_600_000);
+			} else {
+				eventId = f.slotEventAt(f.slotMs);
+			}
+			db.transaction((tx) => {
+				db.monitors.eventUpdate(tx, eventId, "failed");
+				for (let attempt = 0; attempt < 3; attempt++) db.monitors.eventIncrementAttempts(tx, eventId);
+				db.monitors.failureRecord(tx, eventId, "session_busy_stalled", "stalled");
+			});
+			if (variant === "manual") {
+				db.core.metaSet(
+					`monitor_authoring_turn:${eventId}`,
+					JSON.stringify({
+						sessionId: "stalled-session-e0",
+						opRef: "manual-op",
+						eventIds: [eventId],
+						manualCron: true,
+					}),
+				);
+			} else if (variant === "shared-batch") {
+				db.core.metaSet(
+					`monitor_authoring_turn:${eventId}`,
+					JSON.stringify({
+						sessionId: "stalled-session-e0",
+						opRef: "shared-op",
+						eventIds: [eventId, crypto.randomUUID()],
+					}),
+				);
+			} else if (variant === "operator-reset") {
+				db.core.metaSet(`monitor_operator_retry:${eventId}`, "1");
+			}
+			f.align(eventId, f.now());
+			await propagator.reconcile();
+			expect(sends, variant).toBe(0);
+			expect(db.monitors.eventGet(eventId)?.stage, variant).toBe("failed");
+		}
+	});
+
+	test("evidence is cleared by a new epoch", async () => {
+		const f = await stalledSessionHarness();
+		const { db, sessionPort, propagator } = f;
+		sessionPort.request = async (input) => {
+			f.refuseBusy(input);
+			throw new SessionBusyStalledError(input.sessionId, input.opRef, 300_000, evidence);
+		};
+		f.slotEventAt();
+		await propagator.reconcile();
+		expect(propagator.sessionSafetyState(f.sessionKey).stalledBusyEvidence?.epoch).toBe(0);
+		db.transaction((tx) => db.bindings.rotateEpoch(tx, f.sessionKey, JSON.stringify(f.origin)));
+		expect(propagator.sessionSafetyState(f.sessionKey).stalledBusyEvidence).toBeUndefined();
+	});
+
+	test("evidence is cleared by a successful admission", async () => {
+		const f = await stalledSessionHarness();
+		const { db, sessionPort, propagator } = f;
+		sessionPort.request = async (input) => {
+			f.refuseBusy(input);
+			throw new SessionBusyStalledError(input.sessionId, input.opRef, 300_000, evidence);
+		};
+		const eventId = f.slotEventAt();
+		await propagator.reconcile();
+		expect(propagator.sessionSafetyState(f.sessionKey).stalledBusyEvidence).toBeDefined();
+		f.align(eventId, f.now());
+		sessionPort.request = f.baseRequest;
+		await propagator.reconcile();
+		expect(stage(db, eventId)).toBe("authored_no_delivery");
+		expect(propagator.sessionSafetyState(f.sessionKey).stalledBusyEvidence).toBeUndefined();
+		expect(f.countReport(eventId)).toBe(1);
+	});
+
+	test("a stale epoch error never rolls its successor", async () => {
+		const f = await stalledSessionHarness();
+		const { db, monitor, sessionPort, propagator } = f;
+		let calls = 0;
+		sessionPort.request = async (input) => {
+			f.refuseBusy(input);
+			calls++;
+			if (calls === 2) {
+				// A successor epoch was installed elsewhere while this old-epoch
+				// dispatch was in flight.
+				db.transaction((tx) => db.bindings.rotateEpoch(tx, f.sessionKey, JSON.stringify(f.origin)));
+			}
+			throw new SessionBusyStalledError(input.sessionId, input.opRef, 300_000, evidence);
+		};
+		const eventId = f.slotEventAt();
+		await propagator.reconcile();
+		expect(propagator.sessionSafetyState(f.sessionKey).stalledBusyEvidence?.epoch).toBe(0);
+		f.align(eventId, f.now());
+		f.advance(60 * 60_000);
+		await propagator.reconcile();
+		expect(f.db.bindings.getSessionRecord(f.sessionKey)?.epoch).toBe(1);
+		const state = propagator.sessionSafetyState(f.sessionKey);
+		expect(state.pendingRoll).toBeUndefined();
+		expect(state.lastRoll).toBeUndefined();
+		expect(state.stalledBusyEvidence).toBeUndefined();
+		expect(state.executorFailures).toBe(0);
+		expect(state.busyFailures).toBe(0);
+		void monitor;
+	});
+
+	test("a stalled roll ends the old host and never sends an old in-flight event to the new session", async () => {
+		const f = await stalledSessionHarness();
+		const { db, monitor, sessionPort, propagator } = f;
+		sessionPort.request = async (input) => {
+			if (input.sessionId === "stalled-session-e0") {
+				f.refuseBusy(input);
+				throw new SessionBusyStalledError(input.sessionId, input.opRef, 300_000, evidence);
+			}
+			return await f.baseRequest(input);
+		};
+		const stalledEvent = f.slotEventAt();
+		await propagator.reconcile();
+		f.align(stalledEvent, f.now());
+		f.advance(60 * 60_000);
+		await propagator.reconcile();
+		expect(propagator.sessionSafetyState(f.sessionKey).pendingRoll).toBe("session_busy_stalled");
+		const attempts = db.monitors.eventGet(stalledEvent)?.dispatch_attempts ?? 0;
+		f.align(stalledEvent, f.now());
+		f.advance((MONITOR_EVENT_RETRY_BACKOFF_MS[attempts] ?? 0) + 60_000);
+		await propagator.reconcile();
+		expect(db.bindings.getSessionRecord(f.sessionKey)?.epoch).toBe(1);
+		expect(f.countReport(stalledEvent)).toBe(1);
+		await Bun.sleep(0);
+		expect(sessionPort.closes.map((entry) => entry.sessionId)).toContain("stalled-session-e0");
+		// The old session still owns an admitted turn for another event. Rolling must
+		// not resend that event on the new session while the old operation is in flight.
+		const oldEventId = crypto.randomUUID();
+		createEvent(db, {
+			eventId: oldEventId,
+			monitorId: monitor.monitorId,
+			eventType: "stalled.tick",
+			payloadJson: "{}",
+			firedAt: new Date(f.now()).toISOString(),
+		});
+		const oldOpRef = "old-in-flight-op";
+		const oldPointer = JSON.stringify({ sessionId: "stalled-session-e0", opRef: oldOpRef, eventIds: [oldEventId] });
+		db.core.metaSet(`monitor_authoring_turn:${oldEventId}`, oldPointer);
+		sessionPort.seedOperation(oldOpRef, "stalled-session-e0", "in_flight");
+		const sendsBefore = sessionPort.sendAttempts.length;
+		const promptsBefore = f.prompts.length;
+		await propagator.reconcile();
+		expect(f.prompts.slice(promptsBefore)).toEqual([]);
+		expect(sessionPort.sendAttempts.slice(sendsBefore)).toEqual([]);
+		expect(db.core.metaGet(`monitor_authoring_turn:${oldEventId}`)).toBe(oldPointer);
+		expect(db.monitors.failure(oldEventId)?.code).toBe("authoring_result_unreadable");
+		expect(f.countReport(oldEventId)).toBe(0);
+		expect(f.countReport(stalledEvent)).toBe(1);
+		expect(f.prompts.filter((turn) => turn.text.includes(stalledEvent))).toHaveLength(1);
 	});
 });
 

@@ -263,6 +263,110 @@ test("bind hold notices explicitly identify broker index lock blocks from exit r
 	}
 });
 
+test("bind hold for a live broker does not attribute its timeout to a previous pid's exit", async () => {
+	const agentDir = await mkdtemp(join(tmpdir(), "gajaeway-broker-live-exit-"));
+	directories.push(agentDir);
+	const sdkDir = join(agentDir, "sdk");
+	await mkdir(sdkDir, { recursive: true });
+	await writeFile(
+		join(sdkDir, "broker.exit.json"),
+		JSON.stringify({ pid: 72908, writtenAt: Date.parse("2026-09-17T07:45:00.000Z"), reason: "signal" }),
+	);
+
+	const detail = "gjc sdk request failed: session.inspect timed out after 5s";
+	const hold = await describeBindHold(
+		{ state: "live", pid: 77895, heartbeatAt: Date.parse("2026-09-17T07:50:00.000Z") },
+		detail,
+		3,
+		agentDir,
+	);
+
+	expect(hold.reason).toBe("sdk_unavailable");
+	expect(hold.notice).toContain("broker daemon is live");
+	expect(hold.notice).toContain(`3 consecutive bind failures: ${detail}`);
+	expect(hold.notice).not.toContain("broker exit:");
+	expect(hold.brokerExitReason).toBeUndefined();
+});
+
+test("bind hold keeps an exit record for the wedged broker pid", async () => {
+	const agentDir = await mkdtemp(join(tmpdir(), "gajaeway-broker-matched-exit-"));
+	directories.push(agentDir);
+	const sdkDir = join(agentDir, "sdk");
+	await mkdir(sdkDir, { recursive: true });
+	await writeFile(join(sdkDir, "broker.exit.json"), JSON.stringify({ pid: 9123, reason: "signal" }));
+
+	const hold = await describeBindHold(
+		{
+			state: "wedged",
+			reason: "pid_dead",
+			pid: 9123,
+			heartbeatAt: Date.parse("2026-09-17T21:30:00.000Z"),
+		},
+		"sdk bind failed",
+		2,
+		agentDir,
+	);
+
+	expect(hold.notice).toContain("broker exit: signal");
+	expect(hold.brokerExitReason).toBe("signal");
+});
+
+test("bind hold skips a stale exit record and reads a matching startup exit record", async () => {
+	const agentDir = await mkdtemp(join(tmpdir(), "gajaeway-broker-fallback-exit-"));
+	directories.push(agentDir);
+	const sdkDir = join(agentDir, "sdk");
+	await mkdir(sdkDir, { recursive: true });
+	await writeFile(join(sdkDir, "broker.exit.json"), JSON.stringify({ pid: 7001, reason: "signal" }));
+	await writeFile(
+		join(sdkDir, "broker.startup-exit.json"),
+		JSON.stringify({ pid: 9123, writtenAt: Date.parse("2026-09-17T21:30:01.000Z"), reason: "startup-lock-blocked" }),
+	);
+
+	const hold = await describeBindHold(
+		{
+			state: "wedged",
+			reason: "pid_dead",
+			pid: 9123,
+			heartbeatAt: Date.parse("2026-09-17T21:30:00.000Z"),
+		},
+		"sdk bind failed",
+		2,
+		agentDir,
+	);
+
+	expect(hold.notice).toContain("broker index lock blocked");
+	expect(hold.notice).toContain("broker exit: startup-lock-blocked");
+});
+
+test("bind hold omits an exit record when broker liveness is unknown", async () => {
+	const agentDir = await mkdtemp(join(tmpdir(), "gajaeway-broker-unknown-exit-"));
+	directories.push(agentDir);
+	const sdkDir = join(agentDir, "sdk");
+	await mkdir(sdkDir, { recursive: true });
+	await writeFile(join(sdkDir, "broker.exit.json"), JSON.stringify({ pid: 9123, reason: "signal" }));
+
+	const detail = "gjc sdk request failed: session.inspect timed out after 5s";
+	const hold = await describeBindHold(undefined, detail, 3, agentDir);
+
+	expect(hold.notice).toContain("broker daemon liveness unknown");
+	expect(hold.notice).toContain(`3 consecutive bind failures: ${detail}`);
+	expect(hold.notice).not.toContain("broker exit:");
+});
+
+test("bind hold tolerates a malformed exit record without changing absent liveness", async () => {
+	const agentDir = await mkdtemp(join(tmpdir(), "gajaeway-broker-malformed-exit-"));
+	directories.push(agentDir);
+	const sdkDir = join(agentDir, "sdk");
+	await mkdir(sdkDir, { recursive: true });
+	await writeFile(join(sdkDir, "broker.exit.json"), "not-json");
+
+	const hold = await describeBindHold({ state: "absent" }, "sdk bind failed", 2, agentDir);
+
+	expect(hold.reason).toBe("broker_discovery_absent");
+	expect(hold.notice).toContain("broker discovery absent");
+	expect(hold.notice).not.toContain("broker exit:");
+});
+
 test("poisoned create-key rotation stops at exactly three rotations and rethrows on the fourth", async () => {
 	const home = await mkdtemp(join(tmpdir(), "gajaeway-broker-wedge-rotation-"));
 	directories.push(home);
