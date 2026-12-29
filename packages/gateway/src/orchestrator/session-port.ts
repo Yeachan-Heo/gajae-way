@@ -563,6 +563,13 @@ export interface SessionCompactionResult {
 export interface SessionContextUsage {
 	readonly percent: number;
 	readonly tokens: number;
+	/**
+	 * Estimated tokens added by the turn that produced this sample (its prompt,
+	 * tool activity, and reply). Backends that can only sample context after a
+	 * turn report this so compaction verification can discount the turn's own
+	 * growth instead of treating it as a non-reducing compaction.
+	 */
+	readonly turnTokensAdded?: number;
 }
 
 export interface SessionCompactionInput {

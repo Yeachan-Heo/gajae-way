@@ -42,6 +42,7 @@ function makeFakeAgySpawn(
 		readonly reply: string;
 		readonly error?: string;
 		readonly withTool?: boolean;
+		readonly toolOutput?: string;
 		/** Omitted `null` leaves the result without a usage field. */
 		readonly totalTokens?: number | null;
 	},
@@ -127,6 +128,15 @@ function makeFakeAgySpawn(
 						state: "DONE",
 						step_type: "tool",
 						tool_name: "view_file",
+						...(outcome.toolOutput === undefined
+							? {}
+							: {
+									tool_info: {
+										name: "view_file",
+										parameters: { Path: "/tmp/a" },
+										output: outcome.toolOutput,
+									},
+								}),
 					},
 				});
 			}
@@ -4942,6 +4952,100 @@ describe("AgySessionPort", () => {
 					originKey: "slack/dm/UNVERIFIED",
 				}),
 			).toEqual({ status: "succeeded", answered: true, effectUnverified: true });
+		} finally {
+			await client.stop();
+			store.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("a post-compaction agy context sample carries estimated turn growth once", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-compact-growth-"));
+		const workspace = join(home, "workspace");
+		const invocations: FakeTurnInvocation[] = [];
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+			spawn: makeFakeAgySpawn(invocations, (prompt) => {
+				if (prompt === "after compaction")
+					return {
+						reply: "r".repeat(60),
+						withTool: true,
+						toolOutput: "z".repeat(300),
+						totalTokens: 210_000,
+					};
+				if (prompt === "later") return { reply: "later", totalTokens: 220_000 };
+				return { reply: "first", totalTokens: 250_000 };
+			}),
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store = await Store.open(join(home, "gateway.db"), { authority });
+		try {
+			const port = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+			});
+			const binding = await port.bind({ originKey: "slack/dm/COMPACT-GROWTH", epoch: 1, repo: workspace });
+			const first = await port.request({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "before",
+				opRef: "gw-compact-growth-1",
+				sampleContext: true,
+				pollMs: 1,
+				maxWaitMs: 5_000,
+			});
+			expect(first.contextUsage).toEqual({ percent: 0, tokens: 250_000 });
+			expect(
+				await port.runCompaction({
+					sessionId: binding.sessionId,
+					repo: workspace,
+					originKey: "slack/dm/COMPACT-GROWTH",
+				}),
+			).toEqual({ status: "succeeded", answered: true, effectUnverified: true });
+
+			const second = await port.request({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "after compaction",
+				opRef: "gw-compact-growth-2",
+				sampleContext: true,
+				pollMs: 1,
+				maxWaitMs: 5_000,
+			});
+			const toolParameterBytes = Buffer.byteLength(JSON.stringify({ Path: "/tmp/a" }), "utf8");
+			const expectedTurnTokens = Math.floor(
+				(Buffer.byteLength("after compaction", "utf8") + 60 + toolParameterBytes + 300) / 6,
+			);
+			const expectedSample = { percent: 0, tokens: 210_000, turnTokensAdded: expectedTurnTokens };
+			expect(second.contextUsage).toEqual(expectedSample);
+			const tail = await port.attachTail({
+				sessionId: binding.sessionId,
+				brokerGeneration: 1,
+				repo: workspace,
+			});
+			expect(await port.contextUsage({ sessionId: binding.sessionId, repo: workspace, relay: tail })).toEqual(
+				expectedSample,
+			);
+			const persisted = JSON.parse(store.core.metaGet(`agy_op:${binding.sessionId}:gw-compact-growth-2`) ?? "{}");
+			expect(persisted.contextUsage).toEqual(expectedSample);
+
+			const third = await port.request({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "later",
+				opRef: "gw-compact-growth-3",
+				sampleContext: true,
+				pollMs: 1,
+				maxWaitMs: 5_000,
+			});
+			expect(third.contextUsage).toEqual({ percent: 0, tokens: 220_000 });
 		} finally {
 			await client.stop();
 			store.close();

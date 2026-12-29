@@ -9066,16 +9066,23 @@ class OriginActor {
 		// it. A non-reducing run is a noop, not a success; repeated noops rotate.
 		if (effect?.pendingTokensBefore !== undefined && usage !== undefined) {
 			const tokensBefore = effect.pendingTokensBefore;
-			if (usage.tokens < tokensBefore) {
+			// Backends such as agy can only sample context at the end of a turn, so
+			// this sample already includes the turn that followed the compaction.
+			// Discount that turn's own estimated additions before comparing: an
+			// effective compaction must not be logged as a noop just because the
+			// next turn grew the context by as much or more than it removed.
+			const turnTokensAdded = usage.turnTokensAdded ?? 0;
+			const comparedTokens = usage.tokens - turnTokensAdded;
+			if (comparedTokens < tokensBefore) {
 				database.core.metaDelete(effectKey);
 				effect = undefined;
 				this.#manager.log(
-					`persona_compaction_verified origin=${this.originKey} epoch=${epoch} session=${sessionId} opRef=${opRef} tokens_before=${tokensBefore} tokens_after=${usage.tokens} evidence=tokens_reduced status=succeeded`,
+					`persona_compaction_verified origin=${this.originKey} epoch=${epoch} session=${sessionId} opRef=${opRef} tokens_before=${tokensBefore} tokens_after=${usage.tokens}${turnTokensAdded > 0 ? ` turn_tokens=${turnTokensAdded}` : ""} evidence=tokens_reduced status=succeeded`,
 				);
 			} else {
 				const noops = effect.noops + 1;
 				this.#manager.log(
-					`persona_compaction_noop origin=${this.originKey} epoch=${epoch} session=${sessionId} opRef=${opRef} tokens_before=${tokensBefore} tokens_after=${usage.tokens} noops=${noops}`,
+					`persona_compaction_noop origin=${this.originKey} epoch=${epoch} session=${sessionId} opRef=${opRef} tokens_before=${tokensBefore} tokens_after=${usage.tokens}${turnTokensAdded > 0 ? ` turn_tokens=${turnTokensAdded}` : ""} noops=${noops}`,
 					"warn",
 				);
 				if (noops >= COMPACTION_NOOP_ATTEMPTS) {
