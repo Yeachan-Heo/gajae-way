@@ -1,8 +1,12 @@
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { chmod, mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import type { Server, ServerWebSocket } from "bun";
 import {
 	constantTimeEqual,
 	extractBearerToken,
+	hashRelayToken,
 	randomToken,
 	signRelayToken,
 	verifyRelayToken,
@@ -35,6 +39,21 @@ export interface RelayServerConfig {
 	readonly slack?: RelaySlackConfig;
 	readonly fetch?: RelayFetchLike;
 	readonly now?: () => number;
+	/**
+	 * Directory for the durable hashed workspace-binding registry.
+	 * Defaults to `GAJAEWAY_RELAY_DATA_DIR` when set; omit to run stateless.
+	 */
+	readonly dataDir?: string;
+	/** Explicit bindings file path; overrides `dataDir/bindings.json`. */
+	readonly bindingsFile?: string;
+	/** Maximum unacknowledged envelopes retained across all workspaces. */
+	readonly maxPendingEnvelopes?: number;
+	/** Maximum total UTF-8 bytes of unacknowledged envelopes. */
+	readonly maxPendingBytes?: number;
+	/** Retention window before an unacknowledged envelope expires. */
+	readonly pendingRetentionMs?: number;
+	/** Interval between retransmissions of unacknowledged envelopes. */
+	readonly pendingRetryIntervalMs?: number;
 }
 
 export interface ClaimedSlackCredentials {
@@ -67,7 +86,13 @@ interface WsTicket {
 interface PendingEnvelope {
 	readonly envelopeId: string;
 	readonly frame: string;
+	readonly bytes: number;
 	readonly expiresAt: number;
+}
+
+interface WorkspaceBinding {
+	readonly platform: "slack";
+	readonly workspaceId: string;
 }
 
 interface WsData {
@@ -99,8 +124,10 @@ const DEFAULT_SLACK_SCOPES = [
 
 const PAIRING_TTL_MS = 10 * 60_000;
 const WS_TICKET_TTL_MS = 60_000;
-const PENDING_ENVELOPE_TTL_MS = 60_000;
-const MAX_PENDING_PER_WORKSPACE = 64;
+const DEFAULT_PENDING_RETENTION_MS = 60_000;
+const DEFAULT_MAX_PENDING_ENVELOPES = 64;
+const DEFAULT_MAX_PENDING_BYTES = 4 * 1024 * 1024;
+const DEFAULT_PENDING_RETRY_INTERVAL_MS = 2_000;
 
 function jsonResponse(status: number, body: unknown): Response {
 	return new Response(JSON.stringify(body), {
@@ -134,6 +161,51 @@ function workspaceKey(platform: RelayPlatform, workspaceId: string): string {
 	return `${platform}:${workspaceId}`;
 }
 
+function loadBindings(path: string): Map<string, WorkspaceBinding> {
+	const bindings = new Map<string, WorkspaceBinding>();
+	let text: string;
+	try {
+		text = readFileSync(path, "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return bindings;
+		const detail = error instanceof Error ? error.message : String(error);
+		throw new Error(`relay bindings store ${path} is unreadable (${detail}); refusing to start`);
+	}
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(text);
+	} catch {
+		throw new Error(`relay bindings store ${path} is corrupt: not valid JSON; refusing to start`);
+	}
+	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+		throw new Error(`relay bindings store ${path} is corrupt: root must be a JSON object; refusing to start`);
+	}
+	const root = parsed as Record<string, unknown>;
+	if (root.version !== 1 || !Array.isArray(root.bindings)) {
+		throw new Error(
+			`relay bindings store ${path} is corrupt: expected version 1 and a bindings array; refusing to start`,
+		);
+	}
+	for (const raw of root.bindings) {
+		if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+			throw new Error(`relay bindings store ${path} is corrupt: binding entry must be an object; refusing to start`);
+		}
+		const entry = raw as Record<string, unknown>;
+		if (typeof entry.tokenHash !== "string" || !/^[0-9a-f]{64}$/.test(entry.tokenHash)) {
+			throw new Error(
+				`relay bindings store ${path} is corrupt: binding tokenHash must be a SHA-256 hex digest; refusing to start`,
+			);
+		}
+		if (entry.platform !== "slack" || typeof entry.workspaceId !== "string" || entry.workspaceId.trim() === "") {
+			throw new Error(
+				`relay bindings store ${path} is corrupt: binding needs platform slack and a non-empty workspaceId; refusing to start`,
+			);
+		}
+		bindings.set(entry.tokenHash, { platform: "slack", workspaceId: entry.workspaceId });
+	}
+	return bindings;
+}
+
 export interface RunningRelayServer {
 	readonly server: Server<WsData>;
 	readonly baseUrl: string;
@@ -142,57 +214,112 @@ export interface RunningRelayServer {
 	readonly connectedCount: () => number;
 	/** Inspect envelope IDs acknowledged by connected adapters (tests). */
 	readonly acknowledgedEnvelopes: () => readonly string[];
+	/** Inspect envelopes still awaiting adapter acknowledgement (tests). */
+	readonly pendingEnvelopeCount: () => number;
 }
 
 export function startRelayServer(config: RelayServerConfig): RunningRelayServer {
 	const fetcher = config.fetch ?? ((input, init) => fetch(input, init));
 	const now = config.now ?? Date.now;
 	const tokenSecret = config.tokenSecret?.trim() || config.slack?.signingSecret;
+	const configuredDataDir =
+		config.dataDir ??
+		(process.env.GAJAEWAY_RELAY_DATA_DIR?.trim() ? process.env.GAJAEWAY_RELAY_DATA_DIR.trim() : undefined);
+	const bindingsFile =
+		config.bindingsFile ?? (configuredDataDir ? join(configuredDataDir, "bindings.json") : undefined);
+	const bindingsByTokenHash = bindingsFile ? loadBindings(bindingsFile) : new Map<string, WorkspaceBinding>();
 
 	const sessions = new Map<string, PairingSession>();
 	const tickets = new Map<string, WsTicket>();
 	const sockets = new Map<string, Set<ServerWebSocket<WsData>>>();
 	const pendingEnvelopes = new Map<string, Map<string, PendingEnvelope>>();
 	const ackedEnvelopes: string[] = [];
+	let pendingCount = 0;
+	let pendingBytes = 0;
+	const maxPendingEnvelopes = config.maxPendingEnvelopes ?? DEFAULT_MAX_PENDING_ENVELOPES;
+	const maxPendingBytes = config.maxPendingBytes ?? DEFAULT_MAX_PENDING_BYTES;
+	const pendingRetentionMs = config.pendingRetentionMs ?? DEFAULT_PENDING_RETENTION_MS;
+	const pendingRetryIntervalMs = config.pendingRetryIntervalMs ?? DEFAULT_PENDING_RETRY_INTERVAL_MS;
+
+	let persistQueue: Promise<void> = Promise.resolve();
+	const persistBindings = (): Promise<void> => {
+		if (!bindingsFile) return Promise.resolve();
+		const next = persistQueue
+			.catch(() => undefined)
+			.then(async () => {
+				const bindings = [...bindingsByTokenHash.entries()]
+					.map(([tokenHash, binding]) => ({
+						tokenHash,
+						platform: binding.platform,
+						workspaceId: binding.workspaceId,
+					}))
+					.sort((a, b) => a.tokenHash.localeCompare(b.tokenHash));
+				await mkdir(dirname(bindingsFile), { recursive: true, mode: 0o700 });
+				const temporary = `${bindingsFile}.tmp-${process.pid}-${randomUUID()}`;
+				try {
+					await writeFile(temporary, `${JSON.stringify({ version: 1, bindings }, null, "\t")}\n`, {
+						mode: 0o600,
+					});
+					await chmod(temporary, 0o600);
+					await rename(temporary, bindingsFile);
+				} finally {
+					await rm(temporary, { force: true });
+				}
+			});
+		persistQueue = next;
+		return next;
+	};
+
+	const removePending = (key: string, envelopeId: string): void => {
+		const map = pendingEnvelopes.get(key);
+		const entry = map?.get(envelopeId);
+		if (!map || !entry) return;
+		map.delete(envelopeId);
+		pendingCount = Math.max(0, pendingCount - 1);
+		pendingBytes = Math.max(0, pendingBytes - entry.bytes);
+		if (map.size === 0) pendingEnvelopes.delete(key);
+	};
 
 	const pruneExpired = (): void => {
 		const ts = now();
 		for (const [id, session] of sessions) if (session.expiresAt <= ts) sessions.delete(id);
 		for (const [id, ticket] of tickets) if (ticket.expiresAt <= ts) tickets.delete(id);
-		for (const [key, map] of pendingEnvelopes) {
-			for (const [envelopeId, entry] of map) if (entry.expiresAt <= ts) map.delete(envelopeId);
-			if (map.size === 0) pendingEnvelopes.delete(key);
+		for (const [key, map] of [...pendingEnvelopes]) {
+			for (const [envelopeId, entry] of [...map]) if (entry.expiresAt <= ts) removePending(key, envelopeId);
 		}
 	};
 
-	const trackPendingEnvelope = (key: string, envelopeId: string, frame: string): void => {
+	const trackPendingEnvelope = (key: string, envelopeId: string, frame: string, bytes: number): void => {
 		let map = pendingEnvelopes.get(key);
 		if (!map) {
 			map = new Map();
 			pendingEnvelopes.set(key, map);
 		}
-		if (map.size >= MAX_PENDING_PER_WORKSPACE) {
-			const oldest = map.keys().next().value;
-			if (oldest !== undefined) map.delete(oldest);
-		}
-		map.set(envelopeId, { envelopeId, frame, expiresAt: now() + PENDING_ENVELOPE_TTL_MS });
+		map.set(envelopeId, { envelopeId, frame, bytes, expiresAt: now() + pendingRetentionMs });
+		pendingCount++;
+		pendingBytes += bytes;
 	};
 
 	const pushSlackEnvelope = (
 		teamId: string,
 		type: string,
 		payload: unknown,
-	): { delivered: number; envelopeId: string } => {
+	): { delivered: number; envelopeId: string; error?: string } => {
+		pruneExpired();
 		const key = workspaceKey("slack", teamId);
-		const peers = sockets.get(key);
 		const envelopeId = randomUUID();
-		if (!peers || peers.size === 0) return { delivered: 0, envelopeId };
 		const frame = JSON.stringify({
 			envelope_id: envelopeId,
 			type,
 			payload,
 			accepts_response_payload: type === "slash_commands" || type === "interactive",
 		});
+		const bytes = Buffer.byteLength(frame, "utf8");
+		const peers = sockets.get(key);
+		if (!peers || peers.size === 0) return { delivered: 0, envelopeId };
+		if (pendingCount >= maxPendingEnvelopes || bytes > maxPendingBytes - pendingBytes) {
+			return { delivered: 0, envelopeId, error: "relay_queue_full" };
+		}
 		let delivered = 0;
 		for (const peer of peers) {
 			try {
@@ -202,7 +329,7 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 				// Stale socket is cleaned up by close handler.
 			}
 		}
-		if (delivered > 0) trackPendingEnvelope(key, envelopeId, frame);
+		if (delivered > 0) trackPendingEnvelope(key, envelopeId, frame, bytes);
 		return { delivered, envelopeId };
 	};
 
@@ -356,6 +483,22 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 					{ platform: "slack", workspaceId: teamId, iat: Math.floor(now() / 1000) },
 					tokenSecret,
 				);
+				const tokenHash = hashRelayToken(relayToken);
+				if (bindingsFile) {
+					bindingsByTokenHash.set(tokenHash, { platform: "slack", workspaceId: teamId });
+					try {
+						await persistBindings();
+					} catch {
+						bindingsByTokenHash.delete(tokenHash);
+						session.status = "failed";
+						session.error = "bindings_store_failed";
+						return htmlResponse(
+							500,
+							"Relay storage unavailable",
+							"Could not persist the workspace binding. Please retry pairing.",
+						);
+					}
+				}
 				session.credentials = {
 					platform: "slack",
 					relayToken,
@@ -373,17 +516,18 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 				);
 			}
 
-			// 4. Open a short-lived WebSocket connection ticket (stateless HMAC token verification)
+			// 4. Open a short-lived WebSocket connection ticket (stateless HMAC token verification + restored binding store)
 			if (request.method === "POST" && path === "/v1/connections/open") {
-				if (!tokenSecret) return jsonResponse(503, { ok: false, error: "relay_not_configured" });
 				const bearer = extractBearerToken(request.headers.get("authorization"));
-				const claims = bearer ? verifyRelayToken(bearer, tokenSecret) : undefined;
-				if (!claims) return jsonResponse(401, { ok: false, error: "invalid_relay_token" });
+				const claims = bearer && tokenSecret ? verifyRelayToken(bearer, tokenSecret) : undefined;
+				const stored = bearer ? bindingsByTokenHash.get(hashRelayToken(bearer)) : undefined;
+				const binding = claims ?? stored;
+				if (!binding) return jsonResponse(401, { ok: false, error: "invalid_relay_token" });
 				const ticket = randomToken("gwticket_", 24);
 				tickets.set(ticket, {
 					ticket,
-					platform: claims.platform,
-					workspaceId: claims.workspaceId,
+					platform: binding.platform,
+					workspaceId: binding.workspaceId,
 					expiresAt: now() + WS_TICKET_TTL_MS,
 				});
 				const wsUrl = `${toWebSocketBase(baseUrl())}/v1/ws?ticket=${encodeURIComponent(ticket)}`;
@@ -432,9 +576,9 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 				}
 				const teamId = typeof payload.team_id === "string" ? payload.team_id : undefined;
 				if (!teamId) return jsonResponse(400, { error: "missing_team_id" });
-				const { delivered, envelopeId } = pushSlackEnvelope(teamId, "events_api", payload);
+				const { delivered, envelopeId, error } = pushSlackEnvelope(teamId, "events_api", payload);
 				if (delivered === 0) {
-					return jsonResponse(503, { ok: false, error: "adapter_disconnected" });
+					return jsonResponse(503, { ok: false, error: error ?? "adapter_disconnected" });
 				}
 				return jsonResponse(200, { ok: true, delivered, envelopeId });
 			}
@@ -460,8 +604,8 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 					for (const [k, v] of form.entries()) payload[k] = v;
 					const teamId = payload.team_id;
 					if (!teamId) return jsonResponse(400, { error: "missing_team_id" });
-					const { delivered } = pushSlackEnvelope(teamId, "slash_commands", payload);
-					if (delivered === 0) return jsonResponse(503, { ok: false, error: "adapter_disconnected" });
+					const { delivered, error } = pushSlackEnvelope(teamId, "slash_commands", payload);
+					if (delivered === 0) return jsonResponse(503, { ok: false, error: error ?? "adapter_disconnected" });
 					return new Response("", { status: 200 });
 				}
 				const rawPayload = form.get("payload");
@@ -475,8 +619,8 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 				const team = payload.team as Record<string, unknown> | undefined;
 				const teamId = typeof team?.id === "string" ? team.id : undefined;
 				if (!teamId) return jsonResponse(400, { error: "missing_team_id" });
-				const { delivered } = pushSlackEnvelope(teamId, "interactive", payload);
-				if (delivered === 0) return jsonResponse(503, { ok: false, error: "adapter_disconnected" });
+				const { delivered, error } = pushSlackEnvelope(teamId, "interactive", payload);
+				if (delivered === 0) return jsonResponse(503, { ok: false, error: error ?? "adapter_disconnected" });
 				return new Response("", { status: 200 });
 			}
 
@@ -499,14 +643,10 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 					}),
 				);
 				// Replay any still-unacknowledged envelopes from before a brief reconnect
+				pruneExpired();
 				const pending = pendingEnvelopes.get(key);
 				if (pending) {
-					const ts = now();
-					for (const [envelopeId, entry] of pending) {
-						if (entry.expiresAt <= ts) {
-							pending.delete(envelopeId);
-							continue;
-						}
+					for (const entry of [...pending.values()]) {
 						try {
 							ws.send(entry.frame);
 						} catch {
@@ -522,7 +662,7 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 					};
 					if (typeof parsed.envelope_id === "string") {
 						const key = workspaceKey(ws.data.platform, ws.data.workspaceId);
-						pendingEnvelopes.get(key)?.delete(parsed.envelope_id);
+						removePending(key, parsed.envelope_id);
 						ackedEnvelopes.push(parsed.envelope_id);
 						if (ackedEnvelopes.length > 500) ackedEnvelopes.shift();
 					}
@@ -540,12 +680,32 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 		},
 	});
 
+	const retryTimer = setInterval(() => {
+		pruneExpired();
+		for (const [key, map] of pendingEnvelopes) {
+			const peers = sockets.get(key);
+			if (!peers || peers.size === 0) continue;
+			for (const entry of map.values()) {
+				for (const peer of peers) {
+					try {
+						peer.send(entry.frame);
+					} catch {
+						// Stale socket is cleaned up by close handler.
+					}
+				}
+			}
+		}
+	}, pendingRetryIntervalMs);
+	const timerHandle = retryTimer as unknown as { unref?: () => void };
+	if (typeof timerHandle.unref === "function") timerHandle.unref();
+
 	if (!resolvedBaseUrl) resolvedBaseUrl = `http://${server.hostname}:${server.port}`;
 
 	return {
 		server,
 		baseUrl: resolvedBaseUrl,
 		stop: () => {
+			clearInterval(retryTimer);
 			server.stop(true);
 		},
 		connectedCount: () => {
@@ -554,5 +714,6 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 			return total;
 		},
 		acknowledgedEnvelopes: () => [...ackedEnvelopes],
+		pendingEnvelopeCount: () => pendingCount,
 	};
 }

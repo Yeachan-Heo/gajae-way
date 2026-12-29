@@ -1,10 +1,15 @@
-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 
 export const SLACK_SIGNATURE_MAX_AGE_SECONDS = 300;
 export const RELAY_TOKEN_PREFIX = "gwrelay_v1.";
 
 export function randomToken(prefix: string, byteLength = 24): string {
 	return `${prefix}${randomBytes(byteLength).toString("base64url")}`;
+}
+
+/** Stable SHA-256 hex digest persisted in place of the bearer token. */
+export function hashRelayToken(token: string): string {
+	return createHash("sha256").update(token).digest("hex");
 }
 
 export function constantTimeEqual(a: string, b: string): boolean {

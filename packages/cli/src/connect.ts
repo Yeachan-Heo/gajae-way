@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { chmod, mkdir, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { parseConfigFile } from "@gajae-gateway/protocol";
 import { type BrowserOpener, isSafeBrowserUrl, openBrowserUrl } from "./browser";
 import {
 	type FetchLike,
@@ -127,6 +128,15 @@ export interface ConnectResult {
 	readonly written: readonly string[];
 }
 
+function assertValidGatewayConfig(config: Record<string, unknown>, configPath: string): void {
+	try {
+		parseConfigFile(config);
+	} catch (error) {
+		const detail = error instanceof Error ? error.message : String(error);
+		throw new SetupError(`refusing to write invalid configuration to ${configPath}: ${detail}`);
+	}
+}
+
 export async function runConnect(args: readonly string[], options: RunConnectOptions): Promise<ConnectResult> {
 	const parsed = parseConnectArgs(args);
 	const env = options.env ?? process.env;
@@ -152,6 +162,12 @@ export async function runConnect(args: readonly string[], options: RunConnectOpt
 		engine: parsed.engine,
 		env,
 	});
+	const previewConfig: Record<string, unknown> = {
+		...(existingConfig ?? { schemaVersion: 1 }),
+		schemaVersion: 1,
+		...(parsed.engine ? { engine: parsed.engine } : {}),
+	};
+	assertValidGatewayConfig(previewConfig, configPath);
 
 	const fetcher = options.fetch ?? ((input, init) => fetch(input, init));
 	const openUrl = options.openUrl ?? openBrowserUrl;
@@ -219,13 +235,6 @@ export async function runConnect(args: readonly string[], options: RunConnectOpt
 		}
 		secrets.push(relayToken, botToken);
 
-		const secretsDir = join(options.home, "secrets");
-		await mkdir(options.home, { recursive: true, mode: 0o700 });
-		await chmod(options.home, 0o700);
-		await mkdir(secretsDir, { recursive: true, mode: 0o700 });
-		await chmod(secretsDir, 0o700);
-
-		const written: string[] = [];
 		const ownerUserId = typeof credentials.ownerUserId === "string" ? credentials.ownerUserId : undefined;
 		const base = existingConfig ?? { schemaVersion: 1 };
 		const rawExistingCredentials =
@@ -237,7 +246,35 @@ export async function runConnect(args: readonly string[], options: RunConnectOpt
 			? base.mentionAllowlist.filter((id): id is string => typeof id === "string")
 			: [];
 		const mergedOwners = [...new Set([...existingAllowlist, ...parsed.owners, ...(ownerUserId ? [ownerUserId] : [])])];
+		const existingAgy =
+			base.agy && typeof base.agy === "object" && !Array.isArray(base.agy)
+				? (base.agy as Record<string, unknown>)
+				: undefined;
+		const agy =
+			agyExecutableToPersist === undefined ? undefined : { ...(existingAgy ?? {}), executable: agyExecutableToPersist };
+		const nextConfig: Record<string, unknown> = {
+			...base,
+			schemaVersion: 1,
+			...(parsed.engine ? { engine: parsed.engine } : {}),
+			...(agy ? { agy } : {}),
+			credentials: {
+				...existingCredentials,
+				"slack-bot": { credentialFile: "secrets/slack-bot-token" },
+				"slack-relay": { credentialFile: "secrets/slack-relay-token" },
+			},
+			...(mergedOwners.length > 0 ? { mentionAllowlist: mergedOwners } : {}),
+		};
+		// Validate the complete prospective configuration with the real gateway
+		// parser before creating directories, credential files, or adapter config.
+		assertValidGatewayConfig(nextConfig, configPath);
 
+		const secretsDir = join(options.home, "secrets");
+		await mkdir(options.home, { recursive: true, mode: 0o700 });
+		await chmod(options.home, 0o700);
+		await mkdir(secretsDir, { recursive: true, mode: 0o700 });
+		await chmod(secretsDir, 0o700);
+
+		const written: string[] = [];
 		const botTokenPath = join(secretsDir, "slack-bot-token");
 		const relayTokenPath = join(secretsDir, "slack-relay-token");
 		await writePrivateFile(botTokenPath, `${botToken}\n`);
@@ -262,25 +299,6 @@ export async function runConnect(args: readonly string[], options: RunConnectOpt
 		);
 		written.push(adapterPath);
 
-		const existingAgy =
-			base.agy && typeof base.agy === "object" && !Array.isArray(base.agy)
-				? (base.agy as Record<string, unknown>)
-				: undefined;
-		const agy =
-			agyExecutableToPersist === undefined ? undefined : { ...(existingAgy ?? {}), executable: agyExecutableToPersist };
-
-		const nextConfig: Record<string, unknown> = {
-			...base,
-			schemaVersion: 1,
-			...(parsed.engine ? { engine: parsed.engine } : {}),
-			...(agy ? { agy } : {}),
-			credentials: {
-				...existingCredentials,
-				"slack-bot": { credentialFile: "secrets/slack-bot-token" },
-				"slack-relay": { credentialFile: "secrets/slack-relay-token" },
-			},
-			...(mergedOwners.length > 0 ? { mentionAllowlist: mergedOwners } : {}),
-		};
 		await writePrivateFile(configPath, `${JSON.stringify(nextConfig, null, "\t")}\n`);
 		written.push(configPath);
 

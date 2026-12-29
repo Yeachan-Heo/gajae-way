@@ -1,0 +1,189 @@
+import { describe, expect, test } from "bun:test";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { parseConnectArgs, runConnect } from "../src/connect";
+import { type FetchLike, SetupError } from "../src/setup";
+
+const SLACK_BOT_TOKEN = "xoxb-connect-test-bot-token";
+const SLACK_RELAY_TOKEN = "gwrelay_v1.connect-test.payload";
+const RELAY_URL = "https://relay.example.com";
+
+function json(status: number, body: unknown): Response {
+	return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+}
+
+function stubRelay(): { fetch: FetchLike; calls: () => number } {
+	let calls = 0;
+	const fetch: FetchLike = async (url) => {
+		calls++;
+		if (url === `${RELAY_URL}/v1/connect/sessions`) {
+			return json(201, {
+				sessionId: "gwsess_test",
+				pollSecret: "gwpoll_test_secret_123456",
+				authorizeUrl: `${RELAY_URL}/v1/oauth/slack/start?session=gwsess_test`,
+			});
+		}
+		if (url === `${RELAY_URL}/v1/connect/sessions/gwsess_test`) {
+			return json(200, {
+				status: "completed",
+				credentials: {
+					platform: "slack",
+					relayToken: SLACK_RELAY_TOKEN,
+					botToken: SLACK_BOT_TOKEN,
+					workspaceId: "T_ACME",
+					ownerUserId: "U_OWNER",
+				},
+			});
+		}
+		throw new Error(`unexpected fetch ${url}`);
+	};
+	return { fetch, calls: () => calls };
+}
+
+async function withHome<T>(run: (home: string) => Promise<T>): Promise<T> {
+	const root = await mkdtemp(join(tmpdir(), "gajaeway-connect-test-"));
+	const home = join(root, "home");
+	try {
+		await mkdir(home, { recursive: true });
+		return await run(home);
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+}
+
+async function allFiles(dir: string): Promise<string[]> {
+	const entries = await readdir(dir, { recursive: true, withFileTypes: true }).catch(() => []);
+	return entries
+		.filter((entry) => entry.isFile())
+		.map((entry) => join(entry.parentPath, entry.name))
+		.sort();
+}
+
+function connectOptions(home: string, fetch: FetchLike) {
+	return {
+		home,
+		fetch,
+		openUrl: async () => true,
+		log: () => {},
+		pollIntervalMs: 1,
+	};
+}
+
+describe("gajaeway connect safety", () => {
+	test("rejects Discord before pairing or writing any files", async () => {
+		expect(() => parseConnectArgs(["discord", "--relay-url", RELAY_URL])).toThrow(/not.*supported/);
+		await withHome(async (home) => {
+			let calls = 0;
+			let opened = 0;
+			const error = await runConnect(["discord", "--relay-url", RELAY_URL], {
+				home,
+				fetch: async () => {
+					calls++;
+					throw new Error("must not call the relay");
+				},
+				openUrl: async () => {
+					opened++;
+					return true;
+				},
+				log: () => {},
+			}).catch((e: unknown) => e);
+			expect(error).toBeInstanceOf(SetupError);
+			expect((error as Error).message).toContain("gajaeway setup");
+			expect(calls).toBe(0);
+			expect(opened).toBe(0);
+			expect(await allFiles(home)).toEqual([]);
+		});
+	});
+
+	test("aborts on malformed or unreadable existing config without overwriting it", async () => {
+		for (const contents of ["{ invalid json", "[]", "null"]) {
+			await withHome(async (home) => {
+				const configPath = join(home, "config.json");
+				await writeFile(configPath, contents);
+				const stub = stubRelay();
+				const error = await runConnect(["slack", "--relay-url", RELAY_URL], connectOptions(home, stub.fetch)).catch(
+					(e: unknown) => e,
+				);
+				expect(error).toBeInstanceOf(SetupError);
+				expect((error as Error).message).toMatch(/not valid JSON|must contain a JSON object/);
+				expect(await readFile(configPath, "utf8")).toBe(contents);
+				expect(stub.calls()).toBe(0);
+				expect(await allFiles(home)).toEqual([configPath]);
+			});
+		}
+
+		await withHome(async (home) => {
+			const configPath = join(home, "config.json");
+			await mkdir(configPath);
+			const stub = stubRelay();
+			const error = await runConnect(["slack", "--relay-url", RELAY_URL], connectOptions(home, stub.fetch)).catch(
+				(e: unknown) => e,
+			);
+			expect(error).toBeInstanceOf(SetupError);
+			expect((error as Error).message).toContain("cannot read");
+			expect(stub.calls()).toBe(0);
+		});
+	});
+
+	test("aborts on malformed existing Slack adapter config without overwriting it", async () => {
+		await withHome(async (home) => {
+			const adapterPath = join(home, "adapter-slack.json");
+			const contents = "{ broken adapter";
+			await writeFile(adapterPath, contents);
+			const stub = stubRelay();
+			const error = await runConnect(["slack", "--relay-url", RELAY_URL], connectOptions(home, stub.fetch)).catch(
+				(e: unknown) => e,
+			);
+			expect(error).toBeInstanceOf(SetupError);
+			expect((error as Error).message).toContain("not valid JSON");
+			expect(await readFile(adapterPath, "utf8")).toBe(contents);
+			expect(stub.calls()).toBe(0);
+			expect(await allFiles(home)).toEqual([adapterPath]);
+		});
+	});
+
+	test("validates the full prospective configuration with the real parser before writing any file", async () => {
+		const cases: Array<{ name: string; config: Record<string, unknown>; pattern: RegExp; engine?: string }> = [
+			{
+				name: "invalid preserved channel policy",
+				config: { schemaVersion: 1, engine: "gjc", channels: { C1: { unknownField: true } } },
+				pattern: /contains an unknown field/,
+			},
+			{
+				name: "invalid removed config field",
+				config: { schemaVersion: 1, engine: "gjc", turnTimeoutMs: 900_000 },
+				pattern: /turnTimeoutMs was removed/,
+			},
+			{
+				name: "serviceTier incompatible with agy",
+				config: { schemaVersion: 1, engine: "gjc", serviceTier: "priority" },
+				pattern: /serviceTier "priority"/,
+				engine: "agy",
+			},
+			{
+				name: "model selector incompatible with agy",
+				config: { schemaVersion: 1, engine: "gjc", model: "openai/gpt-6-luna" },
+				pattern: /model "openai\/gpt-6-luna"/,
+				engine: "agy",
+			},
+		];
+		for (const entry of cases) {
+			await withHome(async (home) => {
+				const configPath = join(home, "config.json");
+				const original = `\t${JSON.stringify(entry.config)}\n`;
+				await writeFile(configPath, original);
+				const stub = stubRelay();
+				const error = await runConnect(
+					["slack", "--relay-url", RELAY_URL, ...(entry.engine ? ["--engine", entry.engine] : [])],
+					connectOptions(home, stub.fetch),
+				).catch((e: unknown) => e);
+				expect(error).toBeInstanceOf(SetupError);
+				expect((error as Error).message).toMatch(entry.pattern);
+				expect(await readFile(configPath, "utf8")).toBe(original);
+				expect(stub.calls()).toBe(0);
+				expect(await allFiles(home)).toEqual([configPath]);
+			});
+		}
+	});
+});
