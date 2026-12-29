@@ -198,41 +198,100 @@ function escapeControlCharacters(value: string): string {
 	});
 }
 
-const liveCommandGroups = new Map<number, ReturnType<typeof Bun.spawn>>();
+interface ActiveCommandGroup {
+	readonly pid: number | undefined;
+	readonly child: ReturnType<typeof Bun.spawn>;
+}
 
-function killTrackedGroup(pid: number, child: ReturnType<typeof Bun.spawn>): void {
-	if (process.platform !== "win32") {
+const liveCommandGroups = new Set<ActiveCommandGroup>();
+
+function killTrackedGroup(group: ActiveCommandGroup): void {
+	if (process.platform !== "win32" && group.pid !== undefined) {
 		try {
-			process.kill(-pid, "SIGKILL");
+			process.kill(-group.pid, "SIGKILL");
 			return;
 		} catch {
 			// Fall through to killing the direct child if the group is already gone.
 		}
 	}
 	try {
-		child.kill("SIGKILL");
+		group.child.kill("SIGKILL");
 	} catch {
 		// The child may already have exited.
 	}
 }
 
 function killLiveCommandGroups(): void {
-	for (const [pid, child] of liveCommandGroups) killTrackedGroup(pid, child);
+	for (const group of liveCommandGroups) killTrackedGroup(group);
 	liveCommandGroups.clear();
 }
 
-for (const signal of (process.platform === "win32"
-	? ["SIGINT", "SIGTERM"]
-	: ["SIGINT", "SIGTERM", "SIGHUP"]) as readonly NodeJS.Signals[]) {
-	const handler = () => {
-		killLiveCommandGroups();
-		process.removeListener(signal, handler);
-		// Re-deliver the signal so the CLI exits with the conventional signal status.
-		process.kill(process.pid, signal);
-	};
-	process.on(signal, handler);
+const INTERRUPT_SIGNALS: readonly NodeJS.Signals[] =
+	process.platform === "win32" ? ["SIGINT", "SIGTERM"] : ["SIGINT", "SIGTERM", "SIGHUP"];
+const SIGNAL_EXIT_CODES: Partial<Record<NodeJS.Signals, number>> = {
+	SIGHUP: 129,
+	SIGINT: 130,
+	SIGTERM: 143,
+};
+const signalHandlers = new Map<NodeJS.Signals, () => void>();
+let interruptedSignal: NodeJS.Signals | undefined;
+let processListenersInstalled = false;
+
+function interruptedExitCode(): number {
+	return interruptedSignal ? (SIGNAL_EXIT_CODES[interruptedSignal] ?? 1) : 1;
 }
-process.on("exit", killLiveCommandGroups);
+
+function handleProcessExit(): void {
+	killLiveCommandGroups();
+	removeProcessListeners();
+}
+
+function hasOtherSignalListener(signal: NodeJS.Signals): boolean {
+	const handler = signalHandlers.get(signal);
+	return process.listeners(signal).some((listener) => listener !== handler);
+}
+
+function handleProcessSignal(signal: NodeJS.Signals): void {
+	if (interruptedSignal === undefined) interruptedSignal = signal;
+	killLiveCommandGroups();
+	const hasOtherListener = hasOtherSignalListener(signal);
+	removeProcessListeners();
+	if (!hasOtherListener) {
+		// Re-deliver the signal so the CLI exits with the conventional signal status.
+		try {
+			process.kill(process.pid, signal);
+		} catch {
+			// Signal delivery is best-effort; the process may already be exiting.
+		}
+	}
+}
+
+for (const signal of INTERRUPT_SIGNALS) {
+	signalHandlers.set(signal, () => handleProcessSignal(signal));
+}
+
+function installProcessListeners(): void {
+	if (processListenersInstalled) return;
+	processListenersInstalled = true;
+	for (const [signal, handler] of signalHandlers) {
+		process.prependListener(signal, handler);
+	}
+	process.on("exit", handleProcessExit);
+}
+
+function removeProcessListeners(): void {
+	if (!processListenersInstalled) return;
+	processListenersInstalled = false;
+	for (const [signal, handler] of signalHandlers) {
+		process.removeListener(signal, handler);
+	}
+	process.removeListener("exit", handleProcessExit);
+}
+
+function releaseCommandGroup(group: ActiveCommandGroup): void {
+	liveCommandGroups.delete(group);
+	if (liveCommandGroups.size === 0) removeProcessListeners();
+}
 
 /**
  * Runs a child process in its own process group with a hard timeout, bounded output capture,
@@ -242,8 +301,10 @@ export async function runCommandCaptured(
 	argv: readonly string[],
 	options: CapturedCommandOptions = {},
 ): Promise<CapturedCommandResult> {
+	if (interruptedSignal !== undefined) return { exitCode: interruptedExitCode(), stdout: "" };
 	const timeoutMs = options.timeoutMs ?? COMMAND_TIMEOUT_MS;
 	const outputCapBytes = options.outputCapBytes ?? COMMAND_OUTPUT_CAP_BYTES;
+	installProcessListeners();
 	let child: ReturnType<typeof Bun.spawn>;
 	try {
 		child = Bun.spawn([...argv], {
@@ -254,7 +315,16 @@ export async function runCommandCaptured(
 			detached: true,
 		} as unknown as Parameters<typeof Bun.spawn>[1]);
 	} catch {
-		return { exitCode: 127, stdout: "" };
+		if (liveCommandGroups.size === 0) removeProcessListeners();
+		return { exitCode: interruptedSignal ? interruptedExitCode() : 127, stdout: "" };
+	}
+
+	const group: ActiveCommandGroup = { pid: child.pid, child };
+	liveCommandGroups.add(group);
+	if (interruptedSignal !== undefined) {
+		killTrackedGroup(group);
+		releaseCommandGroup(group);
+		return { exitCode: interruptedExitCode(), stdout: "" };
 	}
 
 	let timedOut = false;
@@ -262,20 +332,10 @@ export async function runCommandCaptured(
 	let groupKilled = false;
 	let cancelReader: (() => void) | undefined;
 	let drainTimer: ReturnType<typeof setTimeout> | undefined;
-	const pid = child.pid;
-	if (pid !== undefined) liveCommandGroups.set(pid, child);
 	const killGroup = () => {
 		if (groupKilled) return;
 		groupKilled = true;
-		if (pid !== undefined) {
-			killTrackedGroup(pid, child);
-			return;
-		}
-		try {
-			child.kill("SIGKILL");
-		} catch {
-			// The child may already have exited.
-		}
+		killTrackedGroup(group);
 	};
 	const timer = setTimeout(() => {
 		timedOut = true;
@@ -299,49 +359,52 @@ export async function runCommandCaptured(
 	const chunks: Uint8Array[] = [];
 	let total = 0;
 	try {
-		const reader = (child.stdout as ReadableStream<Uint8Array>).getReader();
-		cancelReader = () => {
-			void reader.cancel().catch(() => {});
-		};
-		for (;;) {
-			const { done, value } = await reader.read();
-			if (done) break;
-			if (!value || value.byteLength === 0) continue;
-			if (total + value.byteLength > outputCapBytes) {
-				const remaining = outputCapBytes - total;
-				if (remaining > 0) {
-					chunks.push(value.subarray(0, remaining));
-					total += remaining;
+		try {
+			const reader = (child.stdout as ReadableStream<Uint8Array>).getReader();
+			cancelReader = () => {
+				void reader.cancel().catch(() => {});
+			};
+			for (;;) {
+				const { done, value } = await reader.read();
+				if (done) break;
+				if (!value || value.byteLength === 0) continue;
+				if (total + value.byteLength > outputCapBytes) {
+					const remaining = outputCapBytes - total;
+					if (remaining > 0) {
+						chunks.push(value.subarray(0, remaining));
+						total += remaining;
+					}
+					capped = true;
+					killGroup();
+					try {
+						await reader.cancel();
+					} catch {
+						// Stream already closed.
+					}
+					break;
 				}
-				capped = true;
-				killGroup();
-				try {
-					await reader.cancel();
-				} catch {
-					// Stream already closed.
-				}
-				break;
+				chunks.push(value);
+				total += value.byteLength;
 			}
-			chunks.push(value);
-			total += value.byteLength;
+		} catch {
+			// The stream closes when the child or process group is killed, or exits unexpectedly.
 		}
-	} catch {
-		// The stream closes when the child or process group is killed, or exits unexpectedly.
+		const exitCode = await exitPromise;
+		const bytes = new Uint8Array(total);
+		let offset = 0;
+		for (const chunk of chunks) {
+			bytes.set(chunk, offset);
+			offset += chunk.byteLength;
+		}
+		return {
+			exitCode: timedOut ? 124 : capped ? 1 : exitCode,
+			stdout: new TextDecoder().decode(bytes),
+		};
+	} finally {
+		clearTimeout(timer);
+		if (drainTimer) clearTimeout(drainTimer);
+		releaseCommandGroup(group);
 	}
-	const exitCode = await exitPromise;
-	clearTimeout(timer);
-	if (drainTimer) clearTimeout(drainTimer);
-	if (pid !== undefined) liveCommandGroups.delete(pid);
-	const bytes = new Uint8Array(total);
-	let offset = 0;
-	for (const chunk of chunks) {
-		bytes.set(chunk, offset);
-		offset += chunk.byteLength;
-	}
-	return {
-		exitCode: timedOut ? 124 : capped ? 1 : exitCode,
-		stdout: new TextDecoder().decode(bytes),
-	};
 }
 
 async function defaultRunCommand(argv: readonly string[]): Promise<CapturedCommandResult> {

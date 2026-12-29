@@ -1135,4 +1135,206 @@ console.log(JSON.stringify({ written: res.written, skipped: res.skipped }));
 		expect(caught?.message).not.toContain("\u001b");
 		expect(caught?.message).not.toContain("\nopt");
 	});
+
+	const probeScriptSource = JSON.stringify(join(import.meta.dir, "../src/spawn.ts"));
+	const assertPidDead = async (pid: number): Promise<void> => {
+		const deadline = Date.now() + 1_500;
+		while (Date.now() < deadline) {
+			try {
+				process.kill(pid, 0);
+			} catch {
+				return;
+			}
+			await Bun.sleep(20);
+		}
+		throw new Error(`pid ${pid} is still alive`);
+	};
+	const runIsolatedScript = async (
+		home: string,
+		script: string,
+	): Promise<{ timedOut: boolean; exitCode: number; signalCode: string | null; stdout: string; stderr: string }> => {
+		const child = Bun.spawn([process.execPath, "-e", script], {
+			cwd: join(import.meta.dir, ".."),
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "pipe",
+			env: isolatedEnv(home),
+		});
+		let timedOut = false;
+		const timer = setTimeout(() => {
+			timedOut = true;
+			child.kill("SIGKILL");
+		}, 8_000);
+		const exitCode = await child.exited;
+		clearTimeout(timer);
+		const [stdout, stderr] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
+		return {
+			timedOut,
+			exitCode,
+			signalCode: (child as { signalCode?: string | null }).signalCode ?? null,
+			stdout,
+			stderr,
+		};
+	};
+
+	test("importing spawn installs no process listeners", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-spawn-import-listeners-home-"));
+		tempDirs.push(home);
+		const script = `
+const signals = ["SIGINT", "SIGTERM", "SIGHUP", "exit"];
+const snap = () => Object.fromEntries(signals.map((signal) => [signal, process.listenerCount(signal)]));
+const before = snap();
+await import(${probeScriptSource});
+console.log(JSON.stringify({ before, after: snap() }));
+`;
+		const result = await runIsolatedScript(home, script);
+		expect(result.timedOut).toBe(false);
+		expect(result.stderr).toBe("");
+		expect(result.exitCode).toBe(0);
+		const parsed = JSON.parse(result.stdout.trim()) as {
+			before: Record<string, number>;
+			after: Record<string, number>;
+		};
+		expect(parsed.after).toEqual(parsed.before);
+	});
+
+	test("probe listener counts return to baseline after completion, timeout, output cap, and concurrent probes", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-spawn-probe-listeners-home-"));
+		tempDirs.push(home);
+		const script = `
+const signals = ["SIGINT", "SIGTERM", "SIGHUP", "exit"];
+const snap = () => Object.fromEntries(signals.map((signal) => [signal, process.listenerCount(signal)]));
+const baseline = snap();
+const { runCommandCaptured } = await import(${probeScriptSource});
+const report = { baseline, imported: snap(), normal: null, timedOut: null, capped: null, concurrent: {}, final: null, exitCodes: {} };
+await runCommandCaptured(["/bin/sh", "-c", "echo done"], { timeoutMs: 2_000, outputCapBytes: 1024 });
+report.normal = snap();
+const timedOut = await runCommandCaptured(["/bin/sh", "-c", "sleep 10"], { timeoutMs: 50, outputCapBytes: 1024 });
+report.timedOut = snap();
+const capped = await runCommandCaptured(["/bin/sh", "-c", "i=0; while [ $i -lt 4000 ]; do printf x; i=$((i+1)); done"], { timeoutMs: 2_000, outputCapBytes: 64 });
+report.capped = snap();
+const long = runCommandCaptured(["/bin/sh", "-c", "sleep 0.5"], { timeoutMs: 3_000, outputCapBytes: 1024 });
+const short = runCommandCaptured(["/bin/sh", "-c", "echo quick"], { timeoutMs: 3_000, outputCapBytes: 1024 });
+await short;
+report.concurrent.whileLongActive = snap();
+await long;
+report.concurrent.afterBoth = snap();
+report.final = snap();
+report.exitCodes = { timedOut: timedOut.exitCode, capped: capped.exitCode };
+console.log(JSON.stringify(report));
+`;
+		const result = await runIsolatedScript(home, script);
+		expect(result.timedOut).toBe(false);
+		expect(result.stderr).toBe("");
+		expect(result.exitCode).toBe(0);
+		const parsed = JSON.parse(result.stdout.trim()) as {
+			baseline: Record<string, number>;
+			imported: Record<string, number>;
+			normal: Record<string, number>;
+			timedOut: Record<string, number>;
+			capped: Record<string, number>;
+			concurrent: { whileLongActive: Record<string, number>; afterBoth: Record<string, number> };
+			final: Record<string, number>;
+			exitCodes: { timedOut: number; capped: number };
+		};
+		expect(parsed.imported).toEqual(parsed.baseline);
+		expect(parsed.normal).toEqual(parsed.baseline);
+		expect(parsed.timedOut).toEqual(parsed.baseline);
+		expect(parsed.capped).toEqual(parsed.baseline);
+		expect(parsed.concurrent.whileLongActive).not.toEqual(parsed.baseline);
+		expect(parsed.concurrent.afterBoth).toEqual(parsed.baseline);
+		expect(parsed.final).toEqual(parsed.baseline);
+		expect(parsed.exitCodes).toEqual({ timedOut: 124, capped: 1 });
+	});
+
+	test("a signal during a probe calls another listener once, kills the probe group, and blocks new probes", async () => {
+		const dir = await mkdtemp(join(tmpdir(), "gajaeway-spawn-other-listener-"));
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-spawn-other-listener-home-"));
+		tempDirs.push(dir, home);
+		const pidFile = join(dir, "pid");
+		const gcFile = join(dir, "gc");
+		const marker = join(dir, "after-interrupt");
+		const script = `
+import { existsSync } from "node:fs";
+const { runCommandCaptured } = await import(${probeScriptSource});
+let calls = 0;
+process.on("SIGTERM", () => {
+  calls += 1;
+});
+const before = process.listenerCount("SIGTERM");
+const pidFile = ${JSON.stringify(pidFile)};
+const gcFile = ${JSON.stringify(gcFile)};
+const marker = ${JSON.stringify(marker)};
+const pending = runCommandCaptured(
+  ["/bin/sh", "-c", "sleep 30 & echo $! > " + gcFile + "; echo $$ > " + pidFile + "; wait"],
+  { timeoutMs: 30_000, outputCapBytes: 1024 },
+);
+const timer = setInterval(() => {
+  if (!existsSync(pidFile) || !existsSync(gcFile)) return;
+  clearInterval(timer);
+  process.kill(process.pid, "SIGTERM");
+}, 10);
+const result = await pending;
+await Bun.sleep(150);
+const afterInterrupt = process.listenerCount("SIGTERM");
+const afterProbe = await runCommandCaptured(
+  ["/bin/sh", "-c", "touch " + marker + "; sleep 10"],
+  { timeoutMs: 250, outputCapBytes: 1024 },
+);
+process.removeAllListeners("SIGTERM");
+console.log(JSON.stringify({ calls, exitCode: result.exitCode, markerExists: existsSync(marker), afterProbeExitCode: afterProbe.exitCode, before, afterInterrupt }));
+`;
+		const result = await runIsolatedScript(home, script);
+		expect(result.timedOut).toBe(false);
+		expect(result.stderr).toBe("");
+		expect(result.exitCode).toBe(0);
+		const parsed = JSON.parse(result.stdout.trim()) as {
+			calls: number;
+			exitCode: number;
+			markerExists: boolean;
+			afterProbeExitCode: number;
+			before: number;
+			afterInterrupt: number;
+		};
+		expect(parsed.calls).toBe(1);
+		expect(parsed.markerExists).toBe(false);
+		expect(parsed.afterProbeExitCode).not.toBe(0);
+		expect(parsed.before).toBe(1);
+		expect(parsed.afterInterrupt).toBe(1);
+		const shellPid = Number.parseInt((await readFile(pidFile, "utf8")).trim(), 10);
+		const grandchildPid = Number.parseInt((await readFile(gcFile, "utf8")).trim(), 10);
+		await assertPidDead(shellPid);
+		await assertPidDead(grandchildPid);
+	});
+
+	test("a signal with no other listener still terminates the process and kills the probe group", async () => {
+		const dir = await mkdtemp(join(tmpdir(), "gajaeway-spawn-default-signal-"));
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-spawn-default-signal-home-"));
+		tempDirs.push(dir, home);
+		const pidFile = join(dir, "pid");
+		const gcFile = join(dir, "gc");
+		const script = `
+import { existsSync } from "node:fs";
+const { runCommandCaptured } = await import(${probeScriptSource});
+const pidFile = ${JSON.stringify(pidFile)};
+const gcFile = ${JSON.stringify(gcFile)};
+const pending = runCommandCaptured(
+  ["/bin/sh", "-c", "sleep 30 & echo $! > " + gcFile + "; echo $$ > " + pidFile + "; wait"],
+  { timeoutMs: 30_000, outputCapBytes: 1024 },
+);
+const timer = setInterval(() => {
+  if (!existsSync(pidFile) || !existsSync(gcFile)) return;
+  clearInterval(timer);
+  process.kill(process.pid, "SIGTERM");
+}, 10);
+await pending;
+`;
+		const result = await runIsolatedScript(home, script);
+		expect(result.timedOut).toBe(false);
+		expect(result.signalCode).toBe("SIGTERM");
+		const shellPid = Number.parseInt((await readFile(pidFile, "utf8")).trim(), 10);
+		const grandchildPid = Number.parseInt((await readFile(gcFile, "utf8")).trim(), 10);
+		await assertPidDead(shellPid);
+		await assertPidDead(grandchildPid);
+	});
 });
