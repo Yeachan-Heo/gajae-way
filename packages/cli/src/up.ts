@@ -1,133 +1,397 @@
-import { access } from "node:fs/promises";
-import { join } from "node:path";
+import { openSync } from "node:fs";
+import { access, chmod, constants as fsConstants, mkdir } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
 import { GajaewayClient } from "@gajae-gateway/sdk";
-import type { RunSetupOptions } from "./setup";
-import { enabledAdapters, runSetup } from "./setup";
+import { enabledAdapters, type RunSetupOptions, runSetup, SETUP_ENGINES, type SetupEngine, SetupError } from "./setup";
+import { type RunSpawnOptions, runSpawn } from "./spawn";
+
+export const UP_USAGE =
+	"usage: gajaeway up [--engine gjc|agy] [--adapters slack,discord,telegram] [--owner ID[,ID...]] [--discord-app-id ID] [--from-env] [--open] [--skip-setup] [--skip-spawn] [--name NAME] [--lang en|ko] [--bin-dir DIR] [--timeout-ms N]";
+
+export interface ParsedUpArgs {
+	readonly engine?: SetupEngine;
+	readonly adapters?: string;
+	readonly owners: readonly string[];
+	readonly discordAppId?: string;
+	readonly fromEnv: boolean;
+	readonly open: boolean;
+	readonly skipSetup: boolean;
+	readonly skipSpawn: boolean;
+	readonly employeeName?: string;
+	readonly lang?: "en" | "ko";
+	readonly binDir?: string;
+	readonly timeoutMs: number;
+}
+
+export interface UpSpawnSpec {
+	readonly cmd: string;
+	readonly args: readonly string[];
+	readonly env: NodeJS.ProcessEnv;
+	readonly logPath: string;
+	readonly cwd: string;
+}
 
 export interface UpOptions extends Omit<RunSetupOptions, "home"> {
 	readonly home: string;
 	readonly socket?: string;
-	/** Skip the setup check and assume config exists. */
+	readonly cwd?: string;
+	readonly execPath?: string;
+	/** Skip the setup check and assume config exists (can also be passed as `--skip-setup`). */
 	readonly skipSetup?: boolean;
-	/** Spawn runner for tests; defaults to Bun.spawn */
-	readonly spawn?: (cmd: string, args: string[], opts?: { cwd?: string }) => unknown;
+	/** Skip auto-running `gajaeway spawn` when `SOUL.md` is missing. */
+	readonly skipSpawn?: boolean;
+	/** Override daemon readiness poll timeout in ms (default 15,000). */
+	readonly timeoutMs?: number;
+	/** Override delay after starting broker before starting daemon (default 800ms). */
+	readonly brokerSettleMs?: number;
+	/** Override readiness probe interval (default 250ms). */
+	readonly pollIntervalMs?: number;
+	/** Test seam for running setup. */
+	readonly runSetupFn?: (args: readonly string[], options: RunSetupOptions) => Promise<void>;
+	/** Test seam for running employee spawn. */
+	readonly runSpawnFn?: (args: readonly string[], options: RunSpawnOptions) => Promise<unknown>;
+	/** Test seam for probing whether the gateway daemon socket is ready. */
+	readonly probeGateway?: (socketPath: string) => Promise<boolean>;
+	/** Test seam for spawning detached background processes. */
+	readonly spawnDetached?: (spec: UpSpawnSpec) => Promise<void> | void;
+	/** Test seam for sleeping. */
+	readonly sleep?: (ms: number) => Promise<void>;
 }
 
-/**
- * `gajaeway up`: One-command setup and start for first-time users.
- *
- * Checks for existing config.json; if missing, runs interactive setup.
- * Then starts the gateway daemon and enabled adapters in the background.
- * Reports the gateway status and how to stop it.
- */
-export async function runUp(options: UpOptions): Promise<void> {
-	const log = options.log ?? ((line: string) => console.log(line));
-	const configPath = join(options.home, "config.json");
+export interface UpResult {
+	readonly alreadyRunning: boolean;
+	readonly ranSetup: boolean;
+	readonly ranSpawn: boolean;
+	readonly adapters: readonly string[];
+	readonly logsDir: string;
+	readonly gatewayBinary: string;
+}
 
-	// Check if setup is needed
-	if (!options.skipSetup) {
-		let exists = false;
-		try {
-			await access(configPath);
-			exists = true;
-		} catch {
-			// File does not exist
-		}
+const DEFAULT_UP_TIMEOUT_MS = 15_000;
+const DEFAULT_BROKER_SETTLE_MS = 800;
+const DEFAULT_POLL_INTERVAL_MS = 250;
 
-		if (!exists) {
-			log("No configuration found. Running setup...\n");
-			try {
-				// Run setup in default (interactive) mode
-				await runSetup([], {
-					home: options.home,
-					env: options.env,
-					fetch: options.fetch,
-					prompter: options.prompter,
-					log,
-				});
-			} catch (error) {
-				const message = error instanceof Error ? error.message : String(error);
-				log(`Setup failed: ${message}`);
-				throw error;
+export function parseUpArgs(args: readonly string[]): ParsedUpArgs {
+	let engine: SetupEngine | undefined;
+	let adapters: string | undefined;
+	const owners: string[] = [];
+	let discordAppId: string | undefined;
+	let fromEnv = false;
+	let open = false;
+	let skipSetup = false;
+	let skipSpawn = false;
+	let employeeName: string | undefined;
+	let lang: "en" | "ko" | undefined;
+	let binDir: string | undefined;
+	let timeoutMs = DEFAULT_UP_TIMEOUT_MS;
+
+	for (let i = 0; i < args.length; i++) {
+		const flag = args[i] as string;
+		if (flag === "--open") {
+			open = true;
+		} else if (flag === "--from-env") {
+			fromEnv = true;
+		} else if (flag === "--skip-setup") {
+			skipSetup = true;
+		} else if (flag === "--skip-spawn") {
+			skipSpawn = true;
+		} else if (flag === "--engine") {
+			const value = args[++i]?.trim();
+			if (!value || !(SETUP_ENGINES as readonly string[]).includes(value)) {
+				throw new SetupError(`--engine expects one of ${SETUP_ENGINES.join(", ")}\n${UP_USAGE}`);
 			}
-
-			log("\n✓ Configuration saved.\n");
+			engine = value as SetupEngine;
+		} else if (flag === "--adapters") {
+			const value = args[++i]?.trim();
+			if (!value || value.startsWith("--")) throw new SetupError(`--adapters expects a value\n${UP_USAGE}`);
+			adapters = value;
+		} else if (flag === "--owner") {
+			const value = args[++i]?.trim();
+			if (!value || value.startsWith("--")) throw new SetupError(`--owner expects an ID\n${UP_USAGE}`);
+			owners.push(value);
+		} else if (flag === "--discord-app-id") {
+			const value = args[++i]?.trim();
+			if (!value || value.startsWith("--")) throw new SetupError(`--discord-app-id expects an ID\n${UP_USAGE}`);
+			discordAppId = value;
+		} else if (flag === "--name") {
+			const value = args[++i]?.trim();
+			if (!value || value.startsWith("--")) throw new SetupError(`--name expects a name\n${UP_USAGE}`);
+			employeeName = value;
+		} else if (flag === "--lang") {
+			const value = args[++i]?.trim();
+			if (value !== "en" && value !== "ko") throw new SetupError(`--lang expects en or ko\n${UP_USAGE}`);
+			lang = value;
+		} else if (flag === "--bin-dir") {
+			const value = args[++i]?.trim();
+			if (!value || value.startsWith("--")) throw new SetupError(`--bin-dir expects a directory\n${UP_USAGE}`);
+			binDir = value;
+		} else if (flag === "--timeout-ms") {
+			const raw = args[++i];
+			const parsed = raw ? Number.parseInt(raw, 10) : Number.NaN;
+			if (!Number.isFinite(parsed) || parsed < 1_000) {
+				throw new SetupError(`--timeout-ms expects an integer >= 1000\n${UP_USAGE}`);
+			}
+			timeoutMs = parsed;
+		} else {
+			throw new SetupError(`unknown up option: ${flag}\n${UP_USAGE}`);
 		}
 	}
 
-	// Check gateway status
-	const socket = options.socket ?? `${options.home}/gateway.sock`;
-	let isRunning = false;
+	return {
+		...(engine ? { engine } : {}),
+		...(adapters ? { adapters } : {}),
+		owners,
+		...(discordAppId ? { discordAppId } : {}),
+		fromEnv,
+		open,
+		skipSetup,
+		skipSpawn,
+		...(employeeName ? { employeeName } : {}),
+		...(lang ? { lang } : {}),
+		...(binDir ? { binDir } : {}),
+		timeoutMs,
+	};
+}
 
+async function isExecutableFile(filePath: string): Promise<boolean> {
 	try {
-		const client = await GajaewayClient.connectSocket(socket);
+		await access(filePath, fsConstants.X_OK);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+async function fileExists(filePath: string): Promise<boolean> {
+	try {
+		await access(filePath);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Resolves a sibling gajae-way executable in priority order:
+ * 1. Explicit `--bin-dir` or `GAJAEWAY_BIN_DIR`
+ * 2. Sibling of the currently running compiled `gajaeway` binary (`process.execPath`)
+ * 3. Local source checkout `dist/<name>`
+ * 4. Bare binary name resolved from `PATH`
+ */
+export async function resolveGajaewayBinary(
+	name: string,
+	options: {
+		readonly binDir?: string;
+		readonly env?: NodeJS.ProcessEnv;
+		readonly execPath?: string;
+		readonly cwd?: string;
+	} = {},
+): Promise<string> {
+	const candidates: string[] = [];
+	const explicitDir = options.binDir?.trim() || options.env?.GAJAEWAY_BIN_DIR?.trim();
+	if (explicitDir) candidates.push(join(resolve(explicitDir), name));
+
+	const execPath = options.execPath ?? process.execPath;
+	if (execPath && basename(execPath) === "gajaeway") {
+		candidates.push(join(dirname(execPath), name));
+	}
+
+	const cwd = options.cwd ?? process.cwd();
+	candidates.push(join(cwd, "dist", name));
+
+	for (const candidate of candidates) {
+		if (await isExecutableFile(candidate)) return candidate;
+	}
+	return name;
+}
+
+async function defaultProbeGateway(socketPath: string): Promise<boolean> {
+	try {
+		const client = await GajaewayClient.connectSocket(socketPath, {
+			requestTimeoutMs: 2_000,
+			negotiationTimeoutMs: 2_000,
+		});
 		try {
 			await client.status();
-			isRunning = true;
+			return true;
 		} finally {
 			await client.close();
 		}
 	} catch {
-		// Gateway is not running; we'll try to start it
+		return false;
+	}
+}
+
+function defaultSpawnDetached(spec: UpSpawnSpec): void {
+	const logFd = openSync(spec.logPath, "a", 0o600);
+	const child = Bun.spawn([spec.cmd, ...spec.args], {
+		cwd: spec.cwd,
+		env: spec.env,
+		stdin: "ignore",
+		stdout: logFd,
+		stderr: logFd,
+		detached: true,
+	});
+	child.unref();
+}
+
+/**
+ * `gajaeway up`: One-command onboarding and startup for first-time and returning users.
+ *
+ * 1. Runs `gajaeway setup` if `config.json` is missing (forwarding `--engine`, `--open`, etc.).
+ * 2. Runs `gajaeway spawn` if `workspace/SOUL.md` is missing so the employee starts with tailored persona files.
+ * 3. Starts `gajaeway-gateway broker`, `gajaeway-gateway daemon`, and all enabled adapters in detached mode
+ *    with logs under `$GAJAEWAY_HOME/logs/`, waiting until the gateway socket reports healthy.
+ */
+export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: UpOptions): Promise<UpResult> {
+	const cliArgs: readonly string[] = Array.isArray(args) ? args : [];
+	const options: UpOptions = Array.isArray(args) ? (maybeOptions as UpOptions) : (args as UpOptions);
+	const parsed = parseUpArgs(cliArgs);
+
+	const log = options.log ?? ((line: string) => console.log(line));
+	const env = options.env ?? process.env;
+	const cwd = options.cwd ?? process.cwd();
+	const sleep = options.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+	const probeGateway = options.probeGateway ?? defaultProbeGateway;
+	const spawnDetached = options.spawnDetached ?? defaultSpawnDetached;
+	const setupRunner = options.runSetupFn ?? runSetup;
+	const spawnRunner = options.runSpawnFn ?? runSpawn;
+
+	const skipSetup = Boolean(options.skipSetup || parsed.skipSetup);
+	const skipSpawn = Boolean(options.skipSpawn || parsed.skipSpawn);
+	const timeoutMs = options.timeoutMs ?? parsed.timeoutMs;
+	const brokerSettleMs = options.brokerSettleMs ?? DEFAULT_BROKER_SETTLE_MS;
+	const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+	const binDir = parsed.binDir ?? options.binDir;
+
+	const configPath = join(options.home, "config.json");
+	const soulPath = join(options.home, "workspace", "SOUL.md");
+	const logsDir = join(options.home, "logs");
+
+	let ranSetup = false;
+	if (!skipSetup && !(await fileExists(configPath))) {
+		log("No configuration found. Running setup...\n");
+		const setupArgs: string[] = [];
+		if (parsed.fromEnv) setupArgs.push("--from-env");
+		if (parsed.engine) setupArgs.push("--engine", parsed.engine);
+		if (parsed.adapters) setupArgs.push("--adapters", parsed.adapters);
+		for (const owner of parsed.owners) setupArgs.push("--owner", owner);
+		if (parsed.discordAppId) setupArgs.push("--discord-app-id", parsed.discordAppId);
+		if (parsed.open) setupArgs.push("--open");
+		await setupRunner(setupArgs, {
+			home: options.home,
+			env,
+			fetch: options.fetch,
+			prompter: options.prompter,
+			openUrl: options.openUrl,
+			binDir,
+			runBrokerAgent: options.runBrokerAgent,
+			log,
+		});
+		ranSetup = true;
+		log("\n✓ Configuration saved.\n");
 	}
 
-	if (isRunning) {
-		log("✓ Gateway is already running.");
-		const adapters = await enabledAdapters(options.home);
-		log(`✓ Enabled adapters: ${adapters.join(", ")}`);
-		log("\nYou can now:");
-		log("  • Send a message to your bot on Discord/Slack/Telegram");
-		log("  • View status: gajaeway ops cycle");
-		log("  • Search memory: gajaeway memory search <query>");
-		log("\nStop with: gajaeway shutdown");
-	} else {
-		// Try to start the gateway and adapters
-		log("Starting gateway and adapters...");
+	let ranSpawn = false;
+	if (!skipSpawn && !(await fileExists(soulPath))) {
+		const spawnArgs: string[] = [];
+		if (parsed.employeeName) spawnArgs.push("--name", parsed.employeeName);
+		if (parsed.lang) spawnArgs.push("--lang", parsed.lang);
+		await spawnRunner(spawnArgs, { home: options.home, env, cwd, log });
+		ranSpawn = true;
+	}
 
-		// Detect if we're in the source checkout (has dist/gajaeway-gateway)
-		// vs. running from installed binaries
-		const isSourceCheckout = await access(join(options.home, "..", "..", "dist", "gajaeway-gateway"))
-			.then(() => true)
-			.catch(() => false);
+	const gatewayBinary = await resolveGajaewayBinary("gajaeway-gateway", {
+		binDir,
+		env,
+		execPath: options.execPath,
+		cwd,
+	});
+	const socket = options.socket ?? join(options.home, "gateway.sock");
+	const adapters = await enabledAdapters(options.home);
 
-		const spawn = options.spawn ?? ((cmd: string, args: string[]) => Bun.spawn([cmd, ...args]));
+	if (await probeGateway(socket)) {
+		log("✓ gajae-way is already running.");
+		if (adapters.length > 0) log(`✓ Enabled adapters: ${adapters.join(", ")}`);
+		log("\nNext:");
+		log("  • Mention your employee in Slack, Discord, or Telegram");
+		log("  • Check status: gajaeway status");
+		log("  • Local chat:   gajaeway chat");
+		log("  • Stop stack:   gajaeway shutdown");
+		return { alreadyRunning: true, ranSetup, ranSpawn, adapters, logsDir, gatewayBinary };
+	}
 
-		try {
-			// Start gateway daemon
-			// Use bun packages/gateway/src/main.ts if in source checkout, else use binary
-			const gatewayCmd = isSourceCheckout ? "bun" : "gajaeway-gateway";
-			const gatewayArgs = isSourceCheckout ? ["packages/gateway/src/main.ts", "daemon"] : ["daemon"];
+	await mkdir(options.home, { recursive: true, mode: 0o700 });
+	await chmod(options.home, 0o700);
+	await mkdir(logsDir, { recursive: true, mode: 0o700 });
+	await chmod(logsDir, 0o700);
 
-			const gatewayProcess = spawn(gatewayCmd, gatewayArgs, { cwd: process.cwd() });
+	const childEnv: NodeJS.ProcessEnv = { ...env, GAJAEWAY_HOME: options.home };
 
-			// Give gateway a moment to start
-			await new Promise((resolve) => setTimeout(resolve, 2000));
+	log("Starting broker, gateway daemon, and adapters...");
+	await spawnDetached({
+		cmd: gatewayBinary,
+		args: ["broker"],
+		env: childEnv,
+		logPath: join(logsDir, "broker.log"),
+		cwd,
+	});
+	if (brokerSettleMs > 0) await sleep(brokerSettleMs);
 
-			// Start enabled adapters
-			const adapters = await enabledAdapters(options.home);
-			for (const adapter of adapters) {
-				const adapterCmd = isSourceCheckout ? "dist/gajaeway-" + adapter : "gajaeway-" + adapter;
-				const adapterProcess = spawn(adapterCmd, [], { cwd: process.cwd() });
-				// Don't wait for adapter; let it run in background
-			}
+	await spawnDetached({
+		cmd: gatewayBinary,
+		args: ["daemon"],
+		env: childEnv,
+		logPath: join(logsDir, "daemon.log"),
+		cwd,
+	});
 
-			log("\n✓ Gateway started.");
-			if (adapters.length > 0) {
-				log(`✓ Adapters started: ${adapters.join(", ")}`);
-			}
-
-			log("\nYou can now:");
-			log("  • Send a message to your bot on Discord/Slack/Telegram");
-			log("  • View status: gajaeway ops cycle");
-			log("  • Search memory: gajaeway memory search <query>");
-			log("\nStop with: gajaeway shutdown");
-		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			log(`Failed to start services: ${message}`);
-			log("\nAlternative: start manually in separate terminals:");
-			log("  Terminal 1: bun packages/gateway/src/main.ts daemon");
-			log("  Terminal 2: dist/gajaeway-discord");
-			throw error;
+	const deadline = Date.now() + timeoutMs;
+	let ready = false;
+	while (Date.now() <= deadline) {
+		if (await probeGateway(socket)) {
+			ready = true;
+			break;
 		}
+		if (Date.now() >= deadline) break;
+		await sleep(Math.min(pollIntervalMs, Math.max(0, deadline - Date.now())));
 	}
+
+	if (!ready) {
+		throw new SetupError(
+			`gateway daemon did not become ready within ${timeoutMs}ms; inspect ${join(logsDir, "broker.log")} and ${join(logsDir, "daemon.log")}`,
+		);
+	}
+
+	for (const adapter of adapters) {
+		const adapterBin = await resolveGajaewayBinary(`gajaeway-${adapter}`, {
+			binDir,
+			env,
+			execPath: options.execPath,
+			cwd,
+		});
+		await spawnDetached({
+			cmd: adapterBin,
+			args: [],
+			env: childEnv,
+			logPath: join(logsDir, `adapter-${adapter}.log`),
+			cwd,
+		});
+	}
+
+	log("\n✓ gajae-way is up!");
+	log(`  Home:     ${options.home}`);
+	log(`  Logs:     ${logsDir}`);
+	if (adapters.length > 0) {
+		log(`  Adapters: ${adapters.join(", ")}`);
+	} else {
+		log("  Adapters: none configured yet (run `gajaeway setup --open` to connect Slack/Discord/Telegram)");
+	}
+	log("\nNext:");
+	log("  • Mention your employee in Slack, Discord, or Telegram");
+	log("  • Check status: gajaeway status");
+	log("  • Local chat:   gajaeway chat");
+	log("  • Stop stack:   gajaeway shutdown");
+
+	return { alreadyRunning: false, ranSetup, ranSpawn, adapters, logsDir, gatewayBinary };
 }

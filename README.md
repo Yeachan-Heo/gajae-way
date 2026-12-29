@@ -22,78 +22,55 @@ You hired an intern — you wouldn't build a custom Kanban dashboard just to tal
 
 ---
 
-## 60-Second Quick Start
+## 90-Second Quick Start
 
-### 1. Download the standalone binaries (no Bun or Docker required)
-
-Pick your platform from the [latest release](https://github.com/Yeachan-Heo/gajae-way/releases/latest) (`darwin-arm64`, `linux-x64`, or `linux-arm64`):
+Two commands — no Bun, Docker, Redis, or Postgres required (macOS Apple Silicon, Linux x64/arm64):
 
 ```sh
-# macOS (Apple Silicon) — replace darwin-arm64 with linux-x64 or linux-arm64 on Linux
-mkdir -p ~/gajaeway-bin && cd ~/gajaeway-bin
-curl -fsSL https://github.com/Yeachan-Heo/gajae-way/releases/latest/download/gajaeway-darwin-arm64.tar.gz | tar -xz
+# 1. Install all 6 standalone binaries into ~/.local/bin
+curl -fsSL https://raw.githubusercontent.com/Yeachan-Heo/gajae-way/main/scripts/install.sh | sh
+
+# 2. 1-click Slack App Manifest setup + repo auto-scan (`spawn`) + start broker/daemon/adapter
+gajaeway up --engine agy --open
 ```
+
+Make sure Antigravity CLI (`agy` ≥ 1.6.0) is installed and signed in (`agy models`). `gajaeway up --engine agy --open` opens Slack's **1-click App Manifest** page, scans your local repos to draft `SOUL.md` / `USER.md` / `AGENTS.md`, starts the broker, gateway daemon, and chat adapters in the background, and waits until the stack is healthy.
 
 <details>
-<summary>Or build from source (requires Bun ≥ 1.4.0)</summary>
+<summary>Other install &amp; setup paths (manual tarball, zero-portal OAuth relay, GJC runtime, source build, 3-terminal debug)</summary>
 
-```sh
-git clone https://github.com/Yeachan-Heo/gajae-way.git
-cd gajae-way
-bun install
-bun run build   # emits all 6 standalone binaries into dist/
-```
+- **Manual release tarball:**
+  ```sh
+  mkdir -p ~/gajaeway-bin && cd ~/gajaeway-bin
+  curl -fsSL https://github.com/Yeachan-Heo/gajae-way/releases/latest/download/gajaeway-darwin-arm64.tar.gz | tar -xz
+  ```
+- **Zero-portal OAuth against a hosted relay:**
+  ```sh
+  gajaeway connect slack --engine agy --relay-url https://<your-relay>
+  gajaeway up
+  ```
+- **GJC Runtime (`gjc`):** Requires an authenticated `~/.gjc/agent` profile and source checkout (`Bun >= 1.4.0`):
+  ```sh
+  git clone https://github.com/Yeachan-Heo/gajae-way.git && cd gajae-way
+  bun install && bun run build
+  export GAJAEWAY_HOME="$HOME/.gajaeway"
+  bun -e 'import { installPinnedGjc } from "./packages/cli/src/gjc-install.ts"; const { gjc } = await Bun.file("packages/gateway/package.json").json(); await installPinnedGjc({ home: process.env.GAJAEWAY_HOME!, version: gjc.version });'
+  ./dist/gajaeway setup && ./dist/gajaeway setup --broker-agent && ./dist/gajaeway up
+  ```
+- **Install persistent OS services (`launchd` / `systemd`):**
+  ```sh
+  gajaeway services install --bin-dir "$HOME/.local/bin"
+  ```
+- **Manual 3-terminal run (debugging):**
+  ```sh
+  GAJAEWAY_HOME="$HOME/.gajaeway" gajaeway-gateway broker
+  GAJAEWAY_HOME="$HOME/.gajaeway" gajaeway-gateway daemon
+  GAJAEWAY_HOME="$HOME/.gajaeway" gajaeway-slack   # or gajaeway-discord / gajaeway-telegram
+  ```
 
 </details>
 
-### 2. Connect Slack (1-click) and choose your backend
-
-**Option A — Antigravity CLI (`agy` ≥ 1.6.0, recommended):**  
-Make sure `agy` is installed and signed in (`agy models`), then run `setup --engine agy --open`. It opens Slack's **1-click App Manifest** page and writes `$GAJAEWAY_HOME/config.json` with `"engine": "agy"` automatically:
-
-```sh
-export GAJAEWAY_HOME="$HOME/.gajaeway"
-./gajaeway setup --engine agy --open
-# Or zero-portal OAuth login against a hosted gajae-way relay:
-# ./gajaeway connect slack --engine agy --relay-url https://<your-relay>
-./gajaeway-gateway config check
-```
-
-<details>
-<summary>Option B — GJC Runtime (<code>gjc</code>)</summary>
-
-Requires an authenticated GJC profile at `~/.gjc/agent` and a source checkout to install the pinned GJC package declared in [`packages/gateway/package.json`](packages/gateway/package.json):
-
-```sh
-export GAJAEWAY_HOME="$HOME/.gajaeway"
-bun -e 'import { installPinnedGjc } from "./packages/cli/src/gjc-install.ts"; const { gjc } = await Bun.file("packages/gateway/package.json").json(); await installPinnedGjc({ home: process.env.GAJAEWAY_HOME!, version: gjc.version });'
-./dist/gajaeway setup
-./dist/gajaeway setup --broker-agent
-./dist/gajaeway-gateway config check
-```
-
-</details>
-
-> **Heads up:** Default `dmPolicy` is `allowlist` (pass your user ID during setup so DMs work). Group channels answer mentions/replies by default. See the [Deployment Guide](docs/deployment.md) for Discord (**Message Content Intent**) and Telegram steps.
-
-### 3. Start your employee
-
-Run the 3 lightweight binaries (or install `launchd` / `systemd` services with `./gajaeway services install --bin-dir "$PWD"`):
-
-```sh
-# Terminal 1: runtime broker (hosts agy server or gjc broker)
-GAJAEWAY_HOME="$HOME/.gajaeway" ./gajaeway-gateway broker
-
-# Terminal 2: durable gateway daemon
-GAJAEWAY_HOME="$HOME/.gajaeway" ./gajaeway-gateway daemon
-
-# Terminal 3: chat adapter (slack, discord, or telegram — run one or several)
-GAJAEWAY_HOME="$HOME/.gajaeway" ./gajaeway-slack
-
-# Check status or chat directly from your terminal
-GAJAEWAY_HOME="$HOME/.gajaeway" ./gajaeway status
-GAJAEWAY_HOME="$HOME/.gajaeway" ./gajaeway chat
-```
+> **Heads up:** Default `dmPolicy` is `allowlist` (pass your user ID during setup so DMs work). Group channels answer mentions/replies by default. Verify anytime with `gajaeway status`, test locally with `gajaeway chat`, or stop with `gajaeway shutdown`. See the [Deployment Guide](docs/deployment.md) for Discord (**Message Content Intent**) and Telegram steps.
 
 ---
 
