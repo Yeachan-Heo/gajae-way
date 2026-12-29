@@ -437,6 +437,12 @@ export interface SessionPort {
 	 */
 	ensureSessionPrincipal?(input: { sessionId: string; repo: string; originKey: string; epoch: number }): Promise<void>;
 	send(input: SessionSendInput): Promise<SendReceipt>;
+	/**
+	 * False when the configured engine/transport cannot inject text into an active
+	 * turn; follow-ups then stay queued for the next turn instead of attempting a
+	 * guaranteed refusal. Omitted means live steering is supported.
+	 */
+	readonly supportsLiveSteer?: boolean;
 	steer(input: SessionSteerInput): Promise<void>;
 	/**
 	 * Aborts the session's active turn and its owned work through the broker's
@@ -1037,6 +1043,7 @@ type SignaledHost = {
  * transport: it neither discovers an endpoint nor opens an authenticated socket.
  */
 export class BrokerSessionPort implements SessionPort {
+	readonly supportsLiveSteer = true;
 	readonly #gatewayHome?: string;
 	readonly #database: Store;
 	readonly #cli: CliRunner;

@@ -940,6 +940,7 @@ describe("AgySessionPort", () => {
 				config: { serverMode: "embedded" },
 				authority,
 			});
+			expect(port.supportsLiveSteer).toBe(false);
 			const binding = await port.bind({ originKey: "slack/dm/STEER", epoch: 1, repo: workspace });
 			const firstTurn = port.request({
 				sessionId: binding.sessionId,
@@ -1107,6 +1108,7 @@ describe("AgySessionPort", () => {
 				config: { serverMode: "attached", sandbox: true, transport: "persistent" },
 				authority,
 			});
+			expect(port.supportsLiveSteer).toBe(true);
 			const binding = await port.bind({ originKey: "slack/dm/PERSIST-STEER", epoch: 1, repo: workspace });
 			const turn = port.request({
 				sessionId: binding.sessionId,

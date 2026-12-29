@@ -141,7 +141,7 @@ async function harness(
 		onFrame?: (frame: TailFrame) => boolean | void;
 		contextMessageIds?: readonly string[];
 	} = {},
-	log?: (line: string) => void,
+	log?: (line: string, level?: string) => void,
 	extra: {
 		brokerGeneration?: () => number;
 		submissionRetryDelayMs?: number;
@@ -6676,6 +6676,39 @@ for (const fixture of [
 		expect(notices).toHaveLength(0);
 		expect(logs.some((line) => line.includes(`persona_send_ambiguous origin=${KEY} opRef=${opRef}`))).toBe(true);
 	});
+
+test("a transport without live steering queues follow-ups for the next turn without a steer attempt or error", async () => {
+	class NoLiveSteerPort extends ScriptedSessionPort {
+		readonly supportsLiveSteer = false;
+		steerAttempts = 0;
+
+		override async steer(): Promise<void> {
+			this.steerAttempts++;
+			throw steerRefused("agy live steering is unavailable for this turn");
+		}
+	}
+
+	const port = new NoLiveSteerPort();
+	const logs: Array<{ readonly line: string; readonly level?: string }> = [];
+	await harness(port, {}, (line, level) => logs.push({ line, level }));
+	enqueue("m-1", "first");
+	await manager!.notifyInbound(KEY);
+	const first = port.sends[0]!;
+	enqueue("m-2", "queued follow-up");
+	await manager!.notifyInbound(KEY);
+	for (let tick = 0; tick < 3; tick++) await manager!.tick(KEY);
+	expect(port.steerAttempts).toBe(0);
+	expect(port.steers).toHaveLength(0);
+	expect(logs.some((entry) => entry.line.startsWith("steer_failed "))).toBe(false);
+	expect(logs.some((entry) => entry.line.startsWith("steer_ambiguous "))).toBe(false);
+	expect(port.sends).toHaveLength(1);
+	expect(database!.inbox.pendingOldest(KEY)?.message_id).toBe("m-2");
+	port.complete(first.opRef, "first answer");
+	await eventually(() => port.sends.length === 2, "queued follow-up did not dispatch after terminal");
+	expect(port.sends[1]).toMatchObject({ sessionId: first.sessionId, text: "queued follow-up" });
+	port.complete(port.sends[1]!.opRef, "second answer");
+	await eventually(() => database!.inbox.pendingCount(KEY) === 0, "queued follow-up was lost or left pending");
+});
 
 test("a refused running steer waits without rotating or retrying, then sends on the same session", async () => {
 	const port = new ScriptedSessionPort({

@@ -20,8 +20,10 @@ export function stripControlCharacters(value: string): string {
 	return stripped;
 }
 
-export type LogLevel = "error" | "warn" | "info";
-type ConsoleMethod = LogLevel | "log";
+export type LogLevel = "error" | "warn" | "info" | "debug";
+/** Severities the structured sink persists; debug stays on the ordinary console only. */
+type SinkLevel = "error" | "warn" | "info";
+type ConsoleMethod = SinkLevel | "log";
 
 /** Synchronous filesystem seam; tests substitute an in-memory one. */
 export interface StructuredLogFileSystem {
@@ -55,7 +57,7 @@ export interface StructuredLoggingOptions {
 }
 
 interface PendingRun {
-	readonly level: LogLevel;
+	readonly level: SinkLevel;
 	readonly method: ConsoleMethod;
 	readonly message: string;
 	count: number;
@@ -181,7 +183,7 @@ export function installStructuredLogging(options: StructuredLoggingOptions): () 
 		}
 	};
 
-	const writeLine = (level: LogLevel, message: string, timestamp: string): void => {
+	const writeLine = (level: SinkLevel, message: string, timestamp: string): void => {
 		for (const line of messageLines(message)) {
 			const data = `${timestamp} ${level} ${line}\n`;
 			const bytes = Buffer.byteLength(data, "utf8");
@@ -206,7 +208,7 @@ export function installStructuredLogging(options: StructuredLoggingOptions): () 
 		}
 	};
 
-	const emit = (level: LogLevel, message: string, timestamp: string, method: ConsoleMethod = level): void => {
+	const emit = (level: SinkLevel, message: string, timestamp: string, method: ConsoleMethod = level): void => {
 		writeLine(level, message, timestamp);
 		echo(method, message, timestamp);
 	};
@@ -223,7 +225,7 @@ export function installStructuredLogging(options: StructuredLoggingOptions): () 
 		);
 	};
 
-	const receive = (level: LogLevel, method: ConsoleMethod, args: readonly unknown[]): void => {
+	const receive = (level: SinkLevel, method: ConsoleMethod, args: readonly unknown[]): void => {
 		if (disposed) {
 			originalMethods[method].apply(target, args as never);
 			return;

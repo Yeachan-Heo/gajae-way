@@ -2217,10 +2217,14 @@ export class PersonaSessionManager {
 			if (failure?.status === "rejected") throw failure.reason;
 			return results.flatMap((result) => (result.status === "fulfilled" ? [result.value] : []));
 		} finally {
-			if (actors.length > 0)
+			if (actors.length > 0) {
+				const probes = turns.reduce((sum, turn) => sum + turn.readCount, 0);
+				const handedOn = turns.filter((turn) => turn.handedOn).length;
 				this.#log(
-					`persona_recovery_sweep driver=${driver} origins=${actors.length} started=${started.length} deferred=${deferred} probes=${turns.reduce((sum, turn) => sum + turn.readCount, 0)} handed_on=${turns.filter((turn) => turn.handedOn).length} duration_ms=${this.#now() - startedAt}`,
+					`persona_recovery_sweep driver=${driver} origins=${actors.length} started=${started.length} deferred=${deferred} probes=${probes} handed_on=${handedOn} duration_ms=${this.#now() - startedAt}`,
+					probes === 0 && deferred === 0 ? "debug" : "info",
 				);
+			}
 		}
 	}
 
@@ -5974,6 +5978,12 @@ class OriginActor {
 			const sessionId = held.bound_session_id ?? this.#manager.database.inbox.turnRow(opRef ?? "")?.bound_session_id;
 			if (!opRef || epoch === null || !sessionId) continue;
 			const clientRef = steerClientRef(this.#manager.instanceId, this.originKey, epoch, held.message_id);
+			if (this.#manager.port.supportsLiveSteer === false) {
+				this.#manager.database.transaction((tx) =>
+					this.#manager.database.inbox.steerRefused(tx, held.message_id, opRef),
+				);
+				continue;
+			}
 			try {
 				await this.#manager.port.steer({
 					sessionId,
@@ -6299,6 +6309,10 @@ class OriginActor {
 		)
 			return;
 		if (this.#deferredSteerOpRef === current.turn.opRef) return;
+		// A transport without live steering (agy per-turn) cannot inject into the
+		// running turn: leave follow-ups pending for the next turn instead of
+		// issuing a guaranteed refusal and an error log.
+		if (this.#manager.port.supportsLiveSteer === false) return;
 		// A turn in recovery_hold (operation_state_unknown or past stall threshold)
 		// must not absorb new inbound as steers; new inbound must remain pending so it
 		// can start a fresh trigger turn. This ensures mentions and other new messages
@@ -6334,6 +6348,7 @@ class OriginActor {
 	}
 
 	async #steerRow(current: BoundTurn, row: InboundMessageRow): Promise<boolean> {
+		if (this.#manager.port.supportsLiveSteer === false) return false;
 		// turn.steer is text-only; uncertain persisted image data stays queued as well.
 		if (hasPersistedImages(row.images_json)) return false;
 		if (
@@ -6988,7 +7003,10 @@ class OriginActor {
 			};
 		this.#observer.tail?.setObserving(true);
 		if (touchHost) this.#touchHost(sessionId);
-		this.#manager.log(`agent_run_observer_open origin=${this.originKey} session=${sessionId} reason=${reason}`);
+		this.#manager.log(
+			`agent_run_observer_open origin=${this.originKey} session=${sessionId} reason=${reason}`,
+			reason === "discovery" ? "debug" : "info",
+		);
 	}
 
 	async #closeObserver(reason: string): Promise<void> {
@@ -7000,6 +7018,7 @@ class OriginActor {
 		if (this.#current?.tail !== observer.tail) await observer.tail?.close();
 		this.#manager.log(
 			`agent_run_observer_closed origin=${this.originKey} session=${observer.sessionId} reason=${reason}`,
+			observer.discovery === true && !observer.active && observer.firstEndAt === undefined ? "debug" : "info",
 		);
 	}
 
@@ -8818,6 +8837,12 @@ class OriginActor {
 		// the operator - never dispatched as a new turn, never silently dropped.
 		for (const held of this.#manager.database.inbox.steersHeld(bound.turn.opRef)) {
 			const clientRef = steerClientRef(this.#manager.instanceId, this.originKey, bound.epoch, held.message_id);
+			if (this.#manager.port.supportsLiveSteer === false) {
+				this.#manager.database.transaction((tx) =>
+					this.#manager.database.inbox.steerRefused(tx, held.message_id, bound.turn.opRef),
+				);
+				continue;
+			}
 			try {
 				await this.#manager.port.steer({
 					sessionId: bound.sessionId,
