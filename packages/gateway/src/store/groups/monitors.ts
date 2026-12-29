@@ -1085,6 +1085,42 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		return changed?.skipped_by ?? undefined;
 	}
 
+	/**
+	 * Supersede an unattempted persisted scheduled slot recovered after restart only
+	 * when it has no evidence of a previous dispatch or possible effect. Pointer,
+	 * lease, output, settlement, failure, attempt, and batch state all preserve the row.
+	 */
+	eventSkipAdmittedForNewerSlot(
+		tx: WriteTx,
+		eventId: string,
+		successorEventId: string,
+		now: number,
+	): string | undefined {
+		const nowIso = new Date(now).toISOString();
+		const changed = this.#db
+			.prepare(
+				`UPDATE monitor_events SET stage = 'skipped', skipped_by = ?, updated_at = ?
+				WHERE event_id = ? AND stage = 'admitted' AND dispatch_attempts = 0 AND batch_id IS NULL
+				AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'monitor_authoring_turn:' || monitor_events.event_id)
+				AND NOT EXISTS (SELECT 1 FROM authored_outputs WHERE event_id = monitor_events.event_id)
+				AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'monitor_event_settlement:' || monitor_events.event_id)
+				AND NOT EXISTS (SELECT 1 FROM monitor_failures WHERE event_id = monitor_events.event_id)
+				AND NOT EXISTS (SELECT 1 FROM dispatch_leases WHERE event_id = monitor_events.event_id)
+				AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'monitor' AND q.subject_id = monitor_events.event_id)
+				AND EXISTS (SELECT 1 FROM monitor_slots s WHERE s.event_id = monitor_events.event_id
+					AND s.monitor_id = monitor_events.monitor_id AND s.slot_at = monitor_events.fired_at)
+				AND EXISTS (SELECT 1 FROM monitor_events successor
+					WHERE successor.event_id = ? AND successor.monitor_id = monitor_events.monitor_id
+					AND successor.event_type = monitor_events.event_type AND successor.fired_at > monitor_events.fired_at
+					AND successor.stage NOT IN ('delivered','authored_no_delivery','failed_no_retry','skipped','contract_unmet'))
+				RETURNING skipped_by`,
+			)
+			.getWithWrite(tx, successorEventId, nowIso, eventId, successorEventId) as { skipped_by: string } | null;
+		// A superseded slot never runs, so its coverage obligation becomes an open gap here.
+		if (changed) this.#recordCoverageFailure(eventId, "skipped");
+		return changed?.skipped_by ?? undefined;
+	}
+
 	/** Earlier scheduled slots superseded by this event, including transitive links but not overlap skips. */
 	skippedSlotWindow(eventId: string): { oldest: string; count: number } | undefined {
 		const window = this.#db

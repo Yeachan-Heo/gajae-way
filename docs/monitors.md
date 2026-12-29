@@ -55,7 +55,7 @@ Each monitor retains up to 4,096 confirmed origin/fact pairs across all targets,
 - `queue` (default) admits it behind the predecessor. A monitor slower than its cadence then stacks up and its later reports describe old state.
 - `skip` records the fire as the terminal stage `skipped`, naming the in-flight predecessor (`skippedBy` in `monitors inspect`). It never authors, never retries, and writes no `monitor_failures` row: losing the slot is a scheduling outcome, not an error. A skipped cron slot stays claimed, so restart catch-up does not replay it. Use `skip` for watchdogs whose report is only worth reading while it is current.
 
-`burstPolicy` is separate: it only merges fires that arrive within the same 250 ms admission window. It has no effect on a fire that lands while a previous turn is still running.
+`burstPolicy` is separate: it has no effect on a fire that lands while a previous turn is still running. During ordinary burst admission it only merges fires that arrive within the same 250 ms admission window; dedupe cron catch-up is separate and admits only the newest missed scheduled slot, recording older due slots as skipped.
 
 The four trigger kinds are:
 
@@ -81,7 +81,7 @@ The scheduler evaluates absolute UTC minute slots against local wall-clock field
 { "kind": "script", "command": ["/absolute/path/to/check"], "intervalMs": 60000 }
 ```
 
-Cron slots use the trigger's configured IANA timezone and are claimed exactly once in `monitor_slots` together with their event; `firedAt` is the exact scheduled slot time. On startup and after a suspended tick, the gateway replays every due slot since that monitor's durable cursor (newest claimed or policy-skipped slot, never earlier than creation), not just the last hour and not as one coalesced event. `monitorCatchUp` limits replay to the newest `maxSlots` within `maxAgeMs`; older or over-limit slots are durably counted and logged as `monitor_slots_skipped`, and `gajaeway monitors inspect <id>` reports them under `catchUp`. See [deployment](deployment.md) for bounds and defaults.
+Cron slots use the trigger's configured IANA timezone and are claimed exactly once in `monitor_slots` together with their event; `firedAt` is the exact scheduled slot time. On startup and after a suspended tick, the gateway replays every due slot since that monitor's durable cursor (newest claimed or policy-skipped slot, never earlier than creation), not just the last hour and not as one coalesced event. `monitorCatchUp` limits replay to the newest `maxSlots` within `maxAgeMs`; `burstPolicy: dedupe` monitors coalesce catch-up to the newest admitted slot. Older, over-limit, and coalesced slots are durably counted and logged as `monitor_slots_skipped`, and `gajaeway monitors inspect <id>` reports them under `catchUp`. See [deployment](deployment.md) for bounds and defaults.
 
 For webhook monitors, the registry replaces the supplied route with a generated route token. The runtime receives it at `/hook/<token>`. Watcher roots must fall under configured `watcherRoots`; script commands must be inside configured `scriptRoot` and are checked by ActionGuard.
 

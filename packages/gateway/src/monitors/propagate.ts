@@ -1082,6 +1082,7 @@ export class MonitorPropagator {
 		}
 		this.#reconciling = true;
 		try {
+			this.#coalesceDedupeRecoverySlots();
 			// Legacy split-state repair: a crash between ledger confirm and batch
 			// settlement (pre-atomic path) can leave confirmed deliveries with
 			// authored events. Repair them deterministically on startup.
@@ -1345,6 +1346,48 @@ export class MonitorPropagator {
 			}
 		} finally {
 			this.#reconciling = false;
+		}
+	}
+
+	/**
+	 * Dedupe monitors inspect state rather than count ticks. A restart can recover
+	 * multiple unattempted scheduled slots that base admitted before its burst
+	 * timer ran; coalesce those persisted rows onto the newest open slot before
+	 * recovery dispatches any of them. Rows with pointer, lease, output, settlement,
+	 * failure, attempt, batch, or non-admitted stage evidence are preserved by the
+	 * store transition and still follow their normal recovery path.
+	 */
+	#coalesceDedupeRecoverySlots(): void {
+		const now = this.#now();
+		const buffered = new Set<string>();
+		for (const batch of this.#batches.values()) for (const eventId of batch.eventIds) buffered.add(eventId);
+		const groups = new Map<string, MonitorEventDbRow[]>();
+		for (const row of this.#database.monitors.eventsOpen()) {
+			const monitor = this.#registry.get(row.monitor_id);
+			if (monitor?.trigger.kind !== "cron" || monitor.burstPolicy !== "dedupe") continue;
+			if (!this.#database.monitors.isScheduledSlot(row)) continue;
+			const key = `${row.monitor_id}\u0000${row.event_type}`;
+			const group = groups.get(key);
+			if (group) group.push(row);
+			else groups.set(key, [row]);
+		}
+		for (const group of groups.values()) {
+			if (group.length < 2) continue;
+			const newest = group.at(-1);
+			if (!newest) continue;
+			const superseded = this.#database.transaction((tx) => {
+				const changed: string[] = [];
+				for (const row of group.slice(0, -1)) {
+					if (buffered.has(row.event_id) || this.#inFlight.has(row.event_id)) continue;
+					if (this.#database.monitors.eventSkipAdmittedForNewerSlot(tx, row.event_id, newest.event_id, now))
+						changed.push(row.event_id);
+				}
+				return changed;
+			});
+			for (const eventId of superseded) {
+				const row = this.#database.monitors.eventGet(eventId);
+				if (row) this.#emitStage(row, "skipped");
+			}
 		}
 	}
 
