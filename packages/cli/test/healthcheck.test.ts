@@ -1,7 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
+import { existsSync, readFileSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
 	acquireLease,
 	homeLayout,
@@ -503,6 +505,87 @@ test("marker-less daemon drain is recognized from a prior serving observation an
 	expect(stalled.error).toContain("gateway starting probe timed out");
 });
 
+/**
+ * Root and processes with Linux CAP_DAC_OVERRIDE bypass `chmod 000` socket
+ * permissions, so a permission-denial probe in this process would connect and
+ * time out instead of observing EACCES/EPERM.
+ */
+function canBypassSocketPermissions(): boolean {
+	if (process.getuid?.() === 0) return true;
+	if (process.platform !== "linux") return false;
+	try {
+		const status = readFileSync("/proc/self/status", "utf8");
+		const effective = /^CapEff:\s*([0-9a-fA-F]+)$/m.exec(status);
+		if (effective === null) return false;
+		// CAP_DAC_OVERRIDE (bit 1) bypasses file read/write permission checks.
+		return (BigInt(`0x${effective[1]}`) & (1n << 1n)) !== 0n;
+	} catch {
+		return false;
+	}
+}
+
+const bypassesSocketPermissions = canBypassSocketPermissions();
+
+function resolveSetpriv(): string {
+	for (const directory of (process.env.PATH ?? "").split(":")) {
+		if (!directory) continue;
+		const candidate = join(directory, "setpriv");
+		if (existsSync(candidate)) return candidate;
+	}
+	for (const candidate of ["/usr/bin/setpriv", "/bin/setpriv"]) {
+		if (existsSync(candidate)) return candidate;
+	}
+	throw new Error("privileged runner cannot drop CAP_DAC_OVERRIDE: setpriv not found");
+}
+
+/**
+ * On a runner that bypasses socket file permissions, run the child with
+ * CAP_DAC_OVERRIDE removed (still as the same user) so a `chmod 000` socket
+ * connect produces the real EACCES/EPERM instead of succeeding.
+ */
+function withDroppedDacOverride(command: readonly string[]): string[] {
+	if (!bypassesSocketPermissions) return [...command];
+	if (process.platform !== "linux")
+		throw new Error(`privileged runner on ${process.platform} cannot drop socket permission bypass`);
+	return [resolveSetpriv(), "--bounding-set=-dac_override", "--inh-caps=-all", "--ambient-caps=-all", "--", ...command];
+}
+
+async function probePermissionDeniedInDroppedProcess(
+	socketPath: string,
+	home: string,
+): Promise<{ readonly readError: string | null; readonly probe: { readonly ok: boolean; readonly error?: string } }> {
+	const moduleUrl = pathToFileURL(join(import.meta.dir, "../src/gateway-status.ts")).href;
+	const script = `
+import { readGatewayStatus, probeGatewayStatus } from ${JSON.stringify(moduleUrl)};
+const socketPath = ${JSON.stringify(socketPath)};
+const home = ${JSON.stringify(home)};
+let readError = null;
+try {
+	await readGatewayStatus(socketPath, home);
+} catch (error) {
+	readError = error instanceof Error ? error.message : String(error);
+}
+const probe = await probeGatewayStatus(socketPath, home, 100);
+console.log(JSON.stringify({ readError, probe }));
+`;
+	const child = Bun.spawn(withDroppedDacOverride([process.execPath, "-e", script]), {
+		cwd: join(import.meta.dir, "../../.."),
+		env: process.env,
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const [stdout, stderr, code] = await Promise.all([
+		new Response(child.stdout).text(),
+		new Response(child.stderr).text(),
+		child.exited,
+	]);
+	expect(code, stderr).toBe(0);
+	return JSON.parse(stdout.trim()) as {
+		readonly readError: string | null;
+		readonly probe: { readonly ok: boolean; readonly error?: string };
+	};
+}
+
 test("status probe reports a socket permission error instead of inferring stopping", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-cli-status-permission-"));
 	lease = await acquireLease(directory, "gateway");
@@ -524,10 +607,19 @@ test("status probe reports a socket permission error instead of inferring stoppi
 			observedAtMs: Date.now(),
 		});
 		await chmod(socketPath, 0o000);
-		await expect(readGatewayStatus(socketPath, directory)).rejects.toThrow(/gateway socket connect permission denied/);
-		const probe = await probeGatewayStatus(socketPath, directory, 100);
-		expect(probe.ok).toBe(false);
-		expect(probe.error).toMatch(/permission denied.*(?:EACCES|EPERM)|(?:EACCES|EPERM)/);
+		if (bypassesSocketPermissions) {
+			const result = await probePermissionDeniedInDroppedProcess(socketPath, directory);
+			expect(result.readError).toMatch(/gateway socket connect permission denied/);
+			expect(result.probe.ok).toBe(false);
+			expect(result.probe.error).toMatch(/permission denied.*(?:EACCES|EPERM)|(?:EACCES|EPERM)/);
+		} else {
+			await expect(readGatewayStatus(socketPath, directory)).rejects.toThrow(
+				/gateway socket connect permission denied/,
+			);
+			const probe = await probeGatewayStatus(socketPath, directory, 100);
+			expect(probe.ok).toBe(false);
+			expect(probe.error).toMatch(/permission denied.*(?:EACCES|EPERM)|(?:EACCES|EPERM)/);
+		}
 	} finally {
 		await chmod(socketPath, 0o600).catch(() => {});
 		listener.stop(true);
@@ -550,7 +642,7 @@ test("CLI status exits with a permission error when gateway.sock connect is deni
 	});
 	try {
 		await chmod(socketPath, 0o000);
-		const status = Bun.spawn([process.execPath, cli, "--socket", socketPath, "status"], {
+		const status = Bun.spawn(withDroppedDacOverride([process.execPath, cli, "--socket", socketPath, "status"]), {
 			cwd,
 			env,
 			stdout: "pipe",
