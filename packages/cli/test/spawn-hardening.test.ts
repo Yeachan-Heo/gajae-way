@@ -1,10 +1,17 @@
-import { afterEach, describe, expect, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { afterEach, describe, expect, mock, test } from "bun:test";
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { homeLayout } from "@gajae-gateway/home";
 import { SetupError } from "../src/setup";
-import { parseSpawnArgs, runCommandCaptured, runSpawn } from "../src/spawn";
+import {
+	parseSpawnArgs,
+	renderAgentsMarkdown,
+	renderSoulMarkdown,
+	renderUserMarkdown,
+	runCommandCaptured,
+	runSpawn,
+} from "../src/spawn";
 
 function isolatedEnv(home: string, overrides: Record<string, string | undefined> = {}): NodeJS.ProcessEnv {
 	return {
@@ -613,5 +620,334 @@ describe("gajaeway spawn hardening regressions", () => {
 			log: () => {},
 		});
 		expect(fromPath.profile.detectedRuntimes).toEqual(["agy", "claude"]);
+	});
+
+	test("writes through a symlinked workspace without changing its target directory mode", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-spawn-ws-symlink-home-"));
+		const target = await mkdtemp(join(tmpdir(), "gajaeway-spawn-ws-symlink-target-"));
+		tempDirs.push(home, target);
+		await chmod(target, 0o755);
+		const workspaceLink = join(home, "workspace");
+		await symlink(target, workspaceLink, "dir");
+
+		const res = await runSpawn(["--scan-dir", home, "--lang", "en"], {
+			home,
+			env: isolatedEnv(home),
+			runCommand: successCommand({}),
+			log: () => {},
+		});
+		expect(res.written).toHaveLength(4);
+		expect((await stat(target)).mode & 0o777).toBe(0o755);
+		expect((await lstat(workspaceLink)).isSymbolicLink()).toBe(true);
+		expect(await readFile(join(target, "SOUL.md"), "utf8")).toContain("SOUL.md");
+	});
+
+	test("does not chmod a symlinked home target and still creates a private workspace", async () => {
+		const realHome = await mkdtemp(join(tmpdir(), "gajaeway-spawn-home-symlink-target-"));
+		const linkParent = await mkdtemp(join(tmpdir(), "gajaeway-spawn-home-symlink-parent-"));
+		tempDirs.push(realHome, linkParent);
+		await chmod(realHome, 0o755);
+		const homeLink = join(linkParent, "home");
+		await symlink(realHome, homeLink, "dir");
+
+		const res = await runSpawn(["--scan-dir", linkParent, "--lang", "en"], {
+			home: homeLink,
+			env: isolatedEnv(homeLink),
+			runCommand: successCommand({}),
+			log: () => {},
+		});
+		expect(res.written).toHaveLength(4);
+		expect((await stat(realHome)).mode & 0o777).toBe(0o755);
+		expect((await stat(join(realHome, "workspace"))).mode & 0o777).toBe(0o700);
+		expect(await readFile(join(realHome, "workspace/SOUL.md"), "utf8")).toContain("SOUL.md");
+	});
+
+	test("creates a real home and workspace privately and leaves pre-existing real directories untouched", async () => {
+		const parent = await mkdtemp(join(tmpdir(), "gajaeway-spawn-real-ws-parent-"));
+		tempDirs.push(parent);
+		const createdHome = join(parent, "created-home");
+		await runSpawn(["--scan-dir", parent, "--lang", "en"], {
+			home: createdHome,
+			env: isolatedEnv(createdHome),
+			runCommand: successCommand({}),
+			log: () => {},
+		});
+		expect((await stat(createdHome)).mode & 0o777).toBe(0o700);
+		expect((await stat(join(createdHome, "workspace"))).mode & 0o777).toBe(0o700);
+
+		const existingHome = join(parent, "existing-home");
+		const existingWorkspace = join(existingHome, "workspace");
+		await mkdir(existingWorkspace, { recursive: true, mode: 0o755 });
+		await chmod(existingHome, 0o755);
+		await chmod(existingWorkspace, 0o755);
+		const res = await runSpawn(["--scan-dir", parent, "--lang", "en"], {
+			home: existingHome,
+			env: isolatedEnv(existingHome),
+			runCommand: successCommand({}),
+			log: () => {},
+		});
+		expect(res.written).toHaveLength(4);
+		expect((await stat(existingHome)).mode & 0o777).toBe(0o755);
+		expect((await stat(existingWorkspace)).mode & 0o777).toBe(0o755);
+	});
+
+	test("fails with an escaped SetupError for a dangling workspace symlink", async () => {
+		const root = await mkdtemp(join(tmpdir(), "gajaeway-spawn-dangling-root-"));
+		tempDirs.push(root);
+		const home = join(root, "home\ncontrol");
+		await mkdir(home);
+		await symlink(join(home, "missing-workspace"), join(home, "workspace"));
+
+		const err = await runSpawn(["--scan-dir", root, "--lang", "en"], {
+			home,
+			env: isolatedEnv(home),
+			runCommand: successCommand({}),
+			log: () => {},
+		}).catch((caught: unknown) => caught);
+		expect(err).toBeInstanceOf(SetupError);
+		const message = (err as Error).message;
+		expect(message).toContain("workspace symlink");
+		expect(message).toContain("points to a missing target");
+		expect(message).toContain("home\\u000acontrol");
+		expect(message).not.toContain("home\ncontrol");
+	});
+
+	test("preserves an existing empty persona file without opening or overwriting it unless --force is passed", async () => {
+		const root = await mkdtemp(join(tmpdir(), "gajaeway-spawn-empty-root-"));
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-spawn-empty-home-"));
+		tempDirs.push(root, home);
+		const soulPath = join(home, "workspace/SOUL.md");
+		await mkdir(join(home, "workspace"), { recursive: true });
+		await writeFile(soulPath, "");
+
+		const res = await runSpawn(["--scan-dir", root, "--lang", "en"], {
+			home,
+			env: isolatedEnv(home),
+			runCommand: successCommand({}),
+			log: () => {},
+		});
+		expect(res.skipped).toContain(soulPath);
+		expect(res.written).not.toContain(soulPath);
+		expect(await readFile(soulPath, "utf8")).toBe("");
+
+		const forced = await runSpawn(["--scan-dir", root, "--lang", "en", "--force"], {
+			home,
+			env: isolatedEnv(home),
+			runCommand: successCommand({}),
+			log: () => {},
+		});
+		expect(forced.written).toContain(soulPath);
+		expect((await readFile(soulPath, "utf8")).length).toBeGreaterThan(0);
+	});
+
+	test("non-force claim preserves a destination that appears between check and write", async () => {
+		const root = await mkdtemp(join(tmpdir(), "gajaeway-spawn-race-root-"));
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-spawn-race-home-"));
+		tempDirs.push(root, home);
+		const soulPath = join(home, "workspace/SOUL.md");
+		const fsp = await import("node:fs/promises");
+		const origWriteFile = fsp.writeFile;
+		const callOrig = origWriteFile as (...args: unknown[]) => Promise<void>;
+		let injected = false;
+		mock.module("node:fs/promises", () => ({
+			...fsp,
+			writeFile: (async (...args: unknown[]) => {
+				await callOrig(...args);
+				const target = args[0];
+				if (!injected && typeof target === "string" && target.startsWith(`${soulPath}.tmp-`)) {
+					injected = true;
+					await callOrig(soulPath, "# Race Winner\n", "utf8");
+				}
+			}) as typeof fsp.writeFile,
+		}));
+		try {
+			const res = await runSpawn(["--scan-dir", root, "--lang", "en"], {
+				home,
+				env: isolatedEnv(home),
+				runCommand: successCommand({}),
+				log: () => {},
+			});
+			expect(injected).toBe(true);
+			expect(res.skipped).toContain(soulPath);
+			expect(res.written).not.toContain(soulPath);
+			expect(await readFile(soulPath, "utf8")).toBe("# Race Winner\n");
+		} finally {
+			mock.restore();
+		}
+	});
+
+	test("two concurrent non-force runs leave one intact winner and no temp files", async () => {
+		const root = await mkdtemp(join(tmpdir(), "gajaeway-spawn-concurrent-root-"));
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-spawn-concurrent-home-"));
+		tempDirs.push(root, home);
+		const workspace = join(home, "workspace");
+		const soulPath = join(workspace, "SOUL.md");
+		const fsp = await import("node:fs/promises");
+		const origWriteFile = fsp.writeFile;
+		const callOrig = origWriteFile as (...args: unknown[]) => Promise<void>;
+		let releaseBarrier: (() => void) | undefined;
+		const barrier = new Promise<void>((resolve) => {
+			releaseBarrier = resolve;
+		});
+		const gate = Promise.race([
+			barrier,
+			Bun.sleep(4_000).then(() => {
+				releaseBarrier?.();
+			}),
+		]);
+		let arrived = 0;
+		mock.module("node:fs/promises", () => ({
+			...fsp,
+			writeFile: (async (...args: unknown[]) => {
+				await callOrig(...args);
+				const target = args[0];
+				if (typeof target === "string" && target.startsWith(`${soulPath}.tmp-`)) {
+					arrived++;
+					if (arrived === 2) releaseBarrier?.();
+					await gate;
+				}
+			}) as typeof fsp.writeFile,
+		}));
+		try {
+			const options = {
+				home,
+				env: isolatedEnv(home),
+				runCommand: successCommand({}),
+				log: () => {},
+			};
+			const [first, second] = await Promise.all([
+				runSpawn(["--scan-dir", root, "--name", "Alpha", "--lang", "en"], options),
+				runSpawn(["--scan-dir", root, "--name", "Beta", "--lang", "en"], options),
+			]);
+			expect(arrived).toBe(2);
+			for (const [name, render] of [
+				["SOUL.md", renderSoulMarkdown],
+				["USER.md", renderUserMarkdown],
+				["AGENTS.md", renderAgentsMarkdown],
+			] as const) {
+				const path = join(workspace, name);
+				const writers = [first, second].filter((result) => result.written.includes(path));
+				expect(writers).toHaveLength(1);
+				const content = await readFile(path, "utf8");
+				expect([render(first.profile), render(second.profile)]).toContain(content);
+			}
+			const entries = await readdir(workspace);
+			expect(entries.filter((entry) => entry.includes(".tmp-"))).toEqual([]);
+		} finally {
+			mock.restore();
+		}
+	});
+
+	test("a FIFO persona path does not hang and is preserved without --force", async () => {
+		const root = await mkdtemp(join(tmpdir(), "gajaeway-spawn-fifo-root-"));
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-spawn-fifo-home-"));
+		tempDirs.push(root, home);
+		const workspace = join(home, "workspace");
+		await mkdir(workspace, { recursive: true });
+		const soulPath = join(workspace, "SOUL.md");
+		const mkfifo = Bun.spawn(["mkfifo", soulPath], { stdin: "ignore", stdout: "ignore", stderr: "pipe" });
+		expect(await mkfifo.exited).toBe(0);
+		expect((await lstat(soulPath)).isFIFO()).toBe(true);
+
+		const script = `
+import { runSpawn } from ${JSON.stringify(join(import.meta.dir, "../src/spawn.ts"))};
+const home = process.env.TEST_HOME;
+const root = process.env.TEST_ROOT;
+const res = await runSpawn(["--scan-dir", root, "--lang", "en"], {
+  home,
+  env: process.env,
+  runCommand: async () => ({ exitCode: 1, stdout: "" }),
+  log: () => {},
+});
+console.log(JSON.stringify({ written: res.written, skipped: res.skipped }));
+`;
+		const child = Bun.spawn([process.execPath, "-e", script], {
+			cwd: join(import.meta.dir, ".."),
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "pipe",
+			env: { ...isolatedEnv(home), TEST_HOME: home, TEST_ROOT: root },
+		});
+		let timedOut = false;
+		const killTimer = setTimeout(() => {
+			timedOut = true;
+			child.kill("SIGKILL");
+		}, 3_000);
+		const exitCode = await child.exited;
+		clearTimeout(killTimer);
+		const [stdout, stderr] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
+		expect(timedOut).toBe(false);
+		expect(stderr).toBe("");
+		expect(exitCode).toBe(0);
+		const parsed = JSON.parse(stdout.trim()) as { written: string[]; skipped: string[] };
+		expect(parsed.skipped).toContain(soulPath);
+		expect(parsed.written).not.toContain(soulPath);
+		expect((await lstat(soulPath)).isFIFO()).toBe(true);
+	});
+
+	test("spawn-plan.json handles a symlink, FIFO, and directory destination safely", async () => {
+		const fsp = await import("node:fs/promises");
+		const makeEnv = async (prefix: string) => {
+			const root = await mkdtemp(join(tmpdir(), `${prefix}-root-`));
+			const home = await mkdtemp(join(tmpdir(), `${prefix}-home-`));
+			tempDirs.push(root, home);
+			await mkdir(join(home, "workspace"), { recursive: true });
+			return { root, home };
+		};
+
+		const symlinkCase = await makeEnv("gajaeway-spawn-plan-symlink");
+		const symlinkTarget = join(symlinkCase.home, "plan-target.json");
+		const symlinkPlan = join(symlinkCase.home, "workspace/spawn-plan.json");
+		await fsp.writeFile(symlinkTarget, "# untouched target\n");
+		await symlink(symlinkTarget, symlinkPlan);
+		await runSpawn(["--scan-dir", symlinkCase.root, "--lang", "en"], {
+			home: symlinkCase.home,
+			env: isolatedEnv(symlinkCase.home),
+			runCommand: successCommand({}),
+			log: () => {},
+		});
+		expect((await lstat(symlinkPlan)).isSymbolicLink()).toBe(false);
+		expect(JSON.parse(await readFile(symlinkPlan, "utf8"))).toHaveProperty("profile");
+		expect(await readFile(symlinkTarget, "utf8")).toBe("# untouched target\n");
+
+		const fifoCase = await makeEnv("gajaeway-spawn-plan-fifo");
+		const fifoPlan = join(fifoCase.home, "workspace/spawn-plan.json");
+		const mkfifo = Bun.spawn(["mkfifo", fifoPlan], { stdin: "ignore", stdout: "ignore", stderr: "pipe" });
+		expect(await mkfifo.exited).toBe(0);
+		await runSpawn(["--scan-dir", fifoCase.root, "--lang", "en"], {
+			home: fifoCase.home,
+			env: isolatedEnv(fifoCase.home),
+			runCommand: successCommand({}),
+			log: () => {},
+		});
+		expect((await lstat(fifoPlan)).isFIFO()).toBe(false);
+		expect(JSON.parse(await readFile(fifoPlan, "utf8"))).toHaveProperty("profile");
+
+		const dirCase = await makeEnv("gajaeway-spawn-plan-dir");
+		const dirPlan = join(dirCase.home, "workspace/spawn-plan.json");
+		await mkdir(dirPlan);
+		const err = await runSpawn(["--scan-dir", dirCase.root, "--lang", "en"], {
+			home: dirCase.home,
+			env: isolatedEnv(dirCase.home),
+			runCommand: successCommand({}),
+			log: () => {},
+		}).catch((caught: unknown) => caught);
+		expect(err).toBeInstanceOf(SetupError);
+		expect((err as Error).message).toContain("destination is a directory");
+		expect((await readdir(join(dirCase.home, "workspace"))).filter((entry) => entry.includes(".tmp-"))).toEqual([]);
+	});
+
+	test("escapes control characters in unknown options", () => {
+		const raw = "--bad\u001b[31m\nopt";
+		let caught: Error | undefined;
+		try {
+			parseSpawnArgs([raw]);
+		} catch (error) {
+			caught = error as Error;
+		}
+		expect(caught).toBeInstanceOf(SetupError);
+		expect(caught?.message).toContain("unknown option: --bad\\u001b[31m\\u000aopt");
+		expect(caught?.message).not.toContain("\u001b");
+		expect(caught?.message).not.toContain("\nopt");
 	});
 });
