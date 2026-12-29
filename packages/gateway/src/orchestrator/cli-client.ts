@@ -529,7 +529,7 @@ export class CliClient implements RuntimeBrokerClient {
 	 * pool. Persistent transport workers hold their pool slot for the resident
 	 * worker's lifetime, so a saturated pool would queue every probe until it
 	 * timed out and `#observe()` would report a healthy server as an outage. The
-	 * lane admits at most one extra short-lived `${this.engine} server status` process.
+	 * lane admits at most one extra short-lived server status process.
 	 */
 	async #acquireProbeLane(subcommand: string): Promise<void> {
 		while (this.#probeInFlight) {

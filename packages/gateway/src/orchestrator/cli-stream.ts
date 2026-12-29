@@ -7,6 +7,8 @@ export interface CliUsage {
 	readonly thinkingTokens?: number;
 	readonly cacheReadTokens?: number;
 	readonly totalTokens?: number;
+	/** Share of the model's context window in use, when the CLI reports the window. */
+	readonly contextPercent?: number;
 }
 
 export type CliStreamEvent =

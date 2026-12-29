@@ -50,6 +50,7 @@ export class ClaudeTurnDecoder implements CliTurnDecoder {
 	readonly #tools = new Map<string, { readonly stepIndex: number; readonly toolName: string }>();
 	#steps = 0;
 	#contextTokens: number | undefined;
+	#model: string | undefined;
 	#errorCode: string | undefined;
 	#finished = false;
 
@@ -93,6 +94,7 @@ export class ClaudeTurnDecoder implements CliTurnDecoder {
 			return [this.#progress(conversationId, "api_error")];
 		}
 		const message = asRecord(record.message);
+		this.#model = text(message?.model) ?? this.#model;
 		this.#contextTokens = contextTokens(asRecord(message?.usage)) ?? this.#contextTokens;
 		return blocks(message).map((block): CliStreamEvent => {
 			if (block.type === "text")
@@ -135,9 +137,18 @@ export class ClaudeTurnDecoder implements CliTurnDecoder {
 		});
 	}
 
+	/** The gateway resends the persona when this share drops, so it must follow the CLI's own compaction. */
+	#usage(record: Json): { readonly usage?: { readonly totalTokens: number; readonly contextPercent?: number } } {
+		const totalTokens = this.#contextTokens;
+		if (totalTokens === undefined) return {};
+		const window = asRecord(asRecord(record.modelUsage)?.[this.#model ?? ""])?.contextWindow;
+		if (typeof window !== "number" || !(window > 0)) return { usage: { totalTokens } };
+		return { usage: { totalTokens, contextPercent: Math.round((100 * totalTokens) / window) } };
+	}
+
 	#result(record: Json, conversationId: string): CliStreamEvent {
 		this.#finished = true;
-		const usage = this.#contextTokens === undefined ? {} : { usage: { totalTokens: this.#contextTokens } };
+		const usage = this.#usage(record);
 		const subtype = text(record.subtype) ?? "unknown";
 		if (subtype === "success" && record.is_error !== true)
 			return {

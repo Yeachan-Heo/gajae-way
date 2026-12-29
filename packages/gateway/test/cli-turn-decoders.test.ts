@@ -18,7 +18,12 @@ describe("claude stream", () => {
 		type: "assistant",
 		session_id,
 		parent_tool_use_id: null,
-		message: { role: "assistant", content, usage: { input_tokens: 10, cache_read_input_tokens: 90, output_tokens: 5 } },
+		message: {
+			role: "assistant",
+			model: "claude-opus-5-5",
+			content,
+			usage: { input_tokens: 10, cache_read_input_tokens: 90, output_tokens: 5 },
+		},
 		...extra,
 	});
 
@@ -36,7 +41,15 @@ describe("claude stream", () => {
 				message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu-1", is_error: true }] },
 			},
 			assistant([{ type: "text", text: "DONE" }]),
-			{ type: "result", subtype: "success", is_error: false, session_id, result: "DONE", stop_reason: "end_turn" },
+			{
+				type: "result",
+				subtype: "success",
+				is_error: false,
+				session_id,
+				result: "DONE",
+				stop_reason: "end_turn",
+				modelUsage: { "claude-haiku-4-5": { contextWindow: 10 }, "claude-opus-5-5": { contextWindow: 1000 } },
+			},
 		]);
 		expect(output.filter((frame) => frame.kind !== "progress").map((frame) => frame.kind)).toEqual([
 			"agent_start",
@@ -53,7 +66,7 @@ describe("claude stream", () => {
 		expect(output.find((frame) => frame.kind === "tool_execution_end")?.payload).toMatchObject({
 			event: { isError: true },
 		});
-		expect(output.at(-1)?.payload).toMatchObject({ usage: { totalTokens: 105 } });
+		expect(output.at(-1)?.payload).toMatchObject({ usage: { totalTokens: 105, contextPercent: 11 } });
 	});
 
 	test("an API error is a failed turn, never a delivered reply", () => {

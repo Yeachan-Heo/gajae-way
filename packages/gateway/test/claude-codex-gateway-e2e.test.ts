@@ -55,8 +55,8 @@ const reply = "REPLY[" + conversation + "]";
 const emit = (value) => console.log(JSON.stringify(value));
 if (engine === "claude") {
   emit({ type: "system", subtype: "init", session_id: conversation, model: "claude-opus-5-5" });
-  emit({ type: "assistant", session_id: conversation, parent_tool_use_id: null, message: { role: "assistant", content: [{ type: "text", text: reply }], usage: { input_tokens: 5, output_tokens: 5 } } });
-  emit({ type: "result", subtype: "success", is_error: false, session_id: conversation, result: reply, stop_reason: "end_turn" });
+  emit({ type: "assistant", session_id: conversation, parent_tool_use_id: null, message: { role: "assistant", model: "claude-opus-5-5", content: [{ type: "text", text: reply }], usage: { input_tokens: 50, output_tokens: 50 } } });
+  emit({ type: "result", subtype: "success", is_error: false, session_id: conversation, result: reply, stop_reason: "end_turn", modelUsage: { "claude-opus-5-5": { contextWindow: 1000 } } });
 } else {
   emit({ type: "thread.started", thread_id: conversation });
   emit({ type: "turn.started" });
@@ -144,6 +144,12 @@ for (const engine of ["claude", "codex"] as const) {
 					.trim()
 					.split("\n")
 					.map((line) => JSON.parse(line) as Call);
+				// A conversation the CLI still holds keeps its persona; one it lost must be given it again.
+				const persona = (text: string) =>
+					calls.find((call) => call.prompt.includes(text))?.prompt.includes("## SOUL.md");
+				expect(persona("first slack")).toBe(true);
+				expect(persona("after deletion")).toBe(true);
+				if (engine === "claude") expect(persona("second slack")).toBe(false);
 				const second = calls.find((call) => call.prompt.includes("second slack"));
 				expect(second).toMatchObject({ resumed: true, conversation: slack, token: true });
 				expect(calls.every((call) => !call.args.some((arg) => arg.includes("slack")))).toBe(true);

@@ -83,7 +83,7 @@ export interface CliProcessControl {
  * serve. The shared `conversation_model` row is deliberately not rewritten:
  * it stores the owner's selection as typed, and the engine resolves GJC profile
  * presets to its own selector only for the live session. Writing that selector back
- * used to turn a profile ID such as `${this.#engine}-balanced` into `gemini-4-pro:high`,
+ * used to turn a profile ID such as `agy-balanced` into `gemini-4-pro:high`,
  * which a later cutover to GJC would feed to `model.profile.set` as a profile ID.
  */
 export async function inspectCliModelOverrides(
@@ -635,7 +635,11 @@ export class CliSessionPort implements SessionPort {
 		this.#recovery = this.#reconcileInterruptedOperations();
 	}
 
-	/** An engine-qualified failure code, such as `agy_spawn_failed`. */
+	/**
+	 * An engine-qualified failure code, such as `agy_spawn_failed`. The prefix also
+	 * keeps `spawn_failed` out of REBINDABLE_ERROR_CODES: here it is a retryable
+	 * submission failure, not a poisoned session key.
+	 */
 	#code(name: string): string {
 		return `${this.#engine}_${name}`;
 	}
@@ -811,17 +815,12 @@ export class CliSessionPort implements SessionPort {
 		relay: TailHandle;
 	}): Promise<SessionContextUsage | undefined> {
 		await this.#awaitRecovery();
-		const history = this.#sessionOperations.get(input.sessionId);
-		if (history) {
-			for (let i = history.length - 1; i >= 0; i--) {
-				if (history[i]?.contextUsage) return history[i]?.contextUsage;
-			}
-		}
-		const persisted = this.#persistedOperationsForSession(input.sessionId);
-		for (let i = persisted.length - 1; i >= 0; i--) {
-			if (persisted[i]?.contextUsage) return persisted[i]?.contextUsage;
-		}
-		return undefined;
+		return this.#lastContextUsage(input.sessionId);
+	}
+
+	#lastContextUsage(sessionId: string): SessionContextUsage | undefined {
+		const live = this.#sessionOperations.get(sessionId)?.findLast((op) => op.contextUsage)?.contextUsage;
+		return live ?? this.#persistedOperationsForSession(sessionId).findLast((op) => op.contextUsage)?.contextUsage;
 	}
 
 	async attachTail(input: TailAttachInput): Promise<TailHandle> {
@@ -3077,7 +3076,10 @@ export class CliSessionPort implements SessionPort {
 	 * Drops a native conversation the CLI no longer holds (its own retention
 	 * deleted it), which would otherwise fail every later turn of the session. The
 	 * prompt never reached a model, so the operation settles as a submission
-	 * failure and its bounded retry starts a fresh conversation.
+	 * failure and its bounded retry starts a fresh conversation. That one holds
+	 * nothing, so a session with a known context size is reported empty: the drop
+	 * makes the retry carry the persona and bootstrap again. A session whose size
+	 * was never known stays unknown, which resends the persona by itself.
 	 */
 	#forgetMissingConversation(record: CliOperationRecord, error: string): string | undefined {
 		const conversationId = this.#getCliConversationId(record.sessionId);
@@ -3086,6 +3088,7 @@ export class CliSessionPort implements SessionPort {
 		this.#log?.(`${this.#engine}_conversation_missing session=${record.sessionId} action=start_fresh`);
 		record.submitted = false;
 		record.errorPhase = "submission";
+		if (this.#lastContextUsage(record.sessionId)) record.contextUsage = { percent: 0, tokens: 0 };
 		return this.#code("conversation_missing");
 	}
 
@@ -3096,7 +3099,7 @@ export class CliSessionPort implements SessionPort {
 	): void {
 		record.terminalAt = this.#now();
 		if (event.usage?.totalTokens !== undefined) {
-			record.contextUsage = { percent: 0, tokens: event.usage.totalTokens };
+			record.contextUsage = { percent: event.usage.contextPercent ?? 0, tokens: event.usage.totalTokens };
 		}
 		if (event.status === "SUCCESS") {
 			record.status = "terminal_ok";
