@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+### Features
+- **gateway**: Add Claude Code (`engine: "claude"`) and Codex CLI (`engine: "codex"`) as runtime engines on the same session transport as `agy`, always running with permission checks and sandboxing skipped, with conversation resume, crash recovery, `/model`, and `gajaeway setup --engine claude|codex`
+
 ## [0.7.0] - 2026-12-29
 
 ### Upgrade notes
@@ -30,7 +35,6 @@
 - **gateway**: Scale the store, secret guard, orchestrator, wire protocol, adapters and memory pipeline toward 1,000 concurrent users and 100,000 sessions. Schema 71 adds the covering and partial indexes this needs (#1053)
 
 ### Features
-- **gateway**: Add Claude Code (`engine: "claude"`) and Codex CLI (`engine: "codex"`) as runtime engines on the same session transport as `agy`, always running with permission checks and sandboxing skipped, with conversation resume, crash recovery, `/model`, and `gajaeway setup --engine claude|codex`
 - **gateway**: Add opt-in, duplicate-safe automatic mirroring of a thread-root summon's finished answer to its parent channel root (`threadSummonMirror`), through the ordinary cross-post ledger
 
 ### Fixes
