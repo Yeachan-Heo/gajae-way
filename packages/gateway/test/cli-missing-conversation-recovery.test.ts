@@ -2,16 +2,21 @@ import { describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { claudeRuntimeAdapter, claudeTurnAdapter } from "../src/orchestrator/claude-engine";
 import { CliClient } from "../src/orchestrator/cli-client";
 import { CliSessionPort } from "../src/orchestrator/cli-session-port";
-import { claudeRuntimeAdapter, claudeTurnAdapter } from "../src/orchestrator/claude-engine";
 import { codexRuntimeAdapter, codexTurnAdapter } from "../src/orchestrator/codex-engine";
 import { SessionTerminalError } from "../src/orchestrator/session-port";
 import { Store } from "../src/store";
 
 type Engine = "claude" | "codex";
 
-function fakeProcess(input: { readonly pid: number; readonly stdout?: string; readonly stderr?: string; readonly exitCode: number }) {
+function fakeProcess(input: {
+	readonly pid: number;
+	readonly stdout?: string;
+	readonly stderr?: string;
+	readonly exitCode: number;
+}) {
 	let resolveExit!: (code: number) => void;
 	const exited = new Promise<number>((resolve) => {
 		resolveExit = resolve;
@@ -71,6 +76,61 @@ function invokeEngine(engine: Engine, conversationId: string) {
 	const turnAdapter = engine === "claude" ? claudeTurnAdapter({}) : codexTurnAdapter({});
 	return { fakeSpawn, runtimeAdapter, turnAdapter };
 }
+
+test("codex no-result fatal stderr is not hidden by an earlier stdout error event", async () => {
+	const home = await mkdtemp(join(tmpdir(), "gajaeway-codex-stderr-"));
+	const workspace = join(home, "workspace");
+	const stateDir = join(home, "state");
+	const conversationId = "codex-conv-old";
+	const fatal = `Error: thread/resume: thread/resume failed: no rollout found for thread id ${conversationId} (code -32600)`;
+	await mkdir(workspace, { recursive: true });
+	await mkdir(stateDir, { recursive: true });
+	const fakeSpawn = (() =>
+		fakeProcess({
+			pid: 4244,
+			stdout: `${JSON.stringify({ type: "error", message: "Reconnecting... 2/5" })}\n`,
+			stderr: `${fatal}\n`,
+			exitCode: 1,
+		})) as unknown as typeof Bun.spawn;
+	const client = new CliClient(
+		{ executable: join(home, "fake-codex"), stateDir, gatewayHome: home, cwd: workspace, spawn: fakeSpawn },
+		codexRuntimeAdapter,
+	);
+	const authority = { canonicalAgentDir: client.agentDir, identity: `codex:${client.agentDir}` };
+	const store = await Store.open(join(home, "gateway.db"), { authority });
+	try {
+		const port = new CliSessionPort({
+			gatewayHome: home,
+			workspace,
+			database: store,
+			client,
+			adapter: codexTurnAdapter({}),
+			authority,
+		});
+		const binding = await port.bind({ originKey: "slack/dm/STDERR-CODEX", epoch: 1, repo: workspace });
+		store.core.metaSet(`codex_conv:${binding.sessionId}`, conversationId);
+		const caught = await port
+			.request({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "missing thread",
+				opRef: "gw-codex-stderr",
+				pollMs: 1,
+				maxWaitMs: 5_000,
+			})
+			.catch((error: unknown) => error);
+		expect(caught).toBeInstanceOf(SessionTerminalError);
+		const report = (caught as SessionTerminalError).status;
+		expect(report.status.error?.code).toBe("codex_conversation_missing");
+		expect(report.status.error?.message).toContain("no rollout found for thread id");
+		expect(report.status.outcome?.phase).toBe("submission");
+		expect(store.core.metaGet(`codex_conv:${binding.sessionId}`)).toBeUndefined();
+		await client.stop();
+	} finally {
+		store.close();
+		await rm(home, { recursive: true, force: true });
+	}
+});
 
 for (const engine of ["claude", "codex"] as const) {
 	describe(`${engine} missing-conversation crash recovery`, () => {

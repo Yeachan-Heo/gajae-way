@@ -2614,7 +2614,9 @@ export class CliSessionPort implements SessionPort {
 						this.#emitToTails(record.sessionId, relay, frame);
 					}
 				} else {
-					const reported = turnDecoder.lastError ?? stderrText;
+					// A trailing stdout error event can be a non-fatal reconnect warning; the
+					// process-level stderr reason explains a no-result exit and must win.
+					const reported = stderrText || turnDecoder.lastError || "";
 					const missingCode = this.#forgetMissingConversation(record, reported);
 					record.status = "failed";
 					record.terminalAt = this.#now();
@@ -3100,10 +3102,7 @@ export class CliSessionPort implements SessionPort {
 		const payload = this.#operationPayload(record, { submitted: false, errorPhase: "submission" });
 		this.#database.transaction(() => {
 			this.#database.core.metaDelete(this.#conversationMetaKey(record.sessionId));
-			this.#database.core.metaSet(
-				this.#operationMetaKey(record.sessionId, record.opRef),
-				JSON.stringify(payload),
-			);
+			this.#database.core.metaSet(this.#operationMetaKey(record.sessionId, record.opRef), JSON.stringify(payload));
 		});
 		this.#log?.(`${this.#engine}_conversation_missing session=${record.sessionId} action=start_fresh`);
 		record.submitted = false;
