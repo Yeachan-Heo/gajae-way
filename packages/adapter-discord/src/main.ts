@@ -2160,7 +2160,7 @@ export class ReconnectingGateway {
 	readonly #threadRootBarriers = new Map<string, ThreadRootBarrier>();
 	/** Pending legacy roots whose barrier must stay held until each root is reconciled or classified. */
 	readonly #unreconciledLegacyRootIds = new Set<string>();
-	/** Brief startup window while live thread children wait for pending-root discovery. */
+	/** Thread children wait here until this link's pending-root query is answered or the link drops. */
 	#threadDiscoveryHold: ThreadDiscoveryHold | undefined;
 	/** Barrier waiters woken when the gateway link drops so live children never hang. */
 	readonly #linkLossWaiters = new Set<() => void>();
@@ -2336,11 +2336,17 @@ export class ReconnectingGateway {
 		});
 	}
 
-	/** Gates live thread children until startup pending-root discovery completes. */
+	/** Whether a thread child could still overtake a legacy root the gateway has not named. */
+	#awaitsThreadDiscovery(origin: OriginRef, messageId: string): boolean {
+		return (
+			this.#threadDiscoveryHold !== undefined && origin.kind === "thread" && !this.#ownsThreadRootBarrier(messageId)
+		);
+	}
+
+	/** Gates live thread children until pending-root discovery completes. */
 	async #awaitThreadDiscoveryAdmission(origin: OriginRef, messageId: string): Promise<"settled" | "link-lost"> {
-		if (origin.kind !== "thread" || this.#ownsThreadRootBarrier(messageId)) return "settled";
 		const hold = this.#threadDiscoveryHold;
-		if (!hold) return "settled";
+		if (!hold || !this.#awaitsThreadDiscovery(origin, messageId)) return "settled";
 		return await this.#awaitGate(hold.promise, this.#client);
 	}
 
@@ -2614,7 +2620,9 @@ export class ReconnectingGateway {
 			this.#client = client;
 			this.#everConnected = true;
 			this.#attempt = 0;
-			if (!this.#recovering && this.#clientSupportsPendingLegacyRootDiscovery(client)) this.#beginThreadDiscoveryHold();
+			// A pass still running for the previous link releases only its own hold, so
+			// this one lasts until a pass has queried the new link.
+			if (this.#clientSupportsPendingLegacyRootDiscovery(client)) this.#beginThreadDiscoveryHold();
 			void this.downAlarm?.up();
 			this.#deliveryOff?.();
 			this.#deliveryOff = subscribeDiscordDeliveries(
@@ -2655,8 +2663,7 @@ export class ReconnectingGateway {
 		if (!this.#client || !botUser) {
 			// A fired retry that cannot proceed (no gateway link yet, Discord not ready) must
 			// reschedule itself, otherwise the gap waits for a reconnect that may never come.
-			const hold = this.#threadDiscoveryHold;
-			if (hold) this.#releaseThreadDiscoveryHold(hold);
+			// The discovery hold stays: link loss releases it, and the retry queries the roots.
 			this.scheduleRecoveryRetry();
 			return;
 		}
@@ -2671,6 +2678,7 @@ export class ReconnectingGateway {
 		// Held legacy roots depend only on their own channels: an unrelated channel
 		// that keeps failing must not hold them (and their conversation) forever.
 		let rootsSettled = false;
+		let discoveryUnanswered = false;
 		try {
 			await this.ensureCursors();
 			if (!this.#cursors) {
@@ -2682,8 +2690,14 @@ export class ReconnectingGateway {
 			const pruned = pruneKnownDms(this.#cursors, Date.now());
 			if (pruned !== this.#cursors) this.persist(pruned);
 			const pendingRootQuery = await this.#pendingLegacyRoots();
-			if (pendingRootQuery !== undefined) this.#registerPendingLegacyRoots(pendingRootQuery);
-			if (discoveryHold) this.#releaseThreadDiscoveryHold(discoveryHold);
+			if (pendingRootQuery !== undefined) {
+				this.#registerPendingLegacyRoots(pendingRootQuery);
+				if (discoveryHold) this.#releaseThreadDiscoveryHold(discoveryHold);
+			} else {
+				// Any thread child may belong to a root this link has not named yet, so
+				// the hold outlives the pass until a retry is answered or the link drops.
+				discoveryUnanswered = true;
+			}
 			// An unanswered query proves nothing about held roots: the pass still
 			// recovers every channel but must not report completion, which would
 			// release the gateway's hold without reconciling them.
@@ -2737,7 +2751,7 @@ export class ReconnectingGateway {
 				`Discord recovery pass failed: ${error instanceof Error ? error.message : String(error)}; retrying with backoff.`,
 			);
 		} finally {
-			if (discoveryHold) this.#releaseThreadDiscoveryHold(discoveryHold);
+			if (discoveryHold && !discoveryUnanswered) this.#releaseThreadDiscoveryHold(discoveryHold);
 			this.#recovering = false;
 			const retryRequestedDuringPass = this.#retryRequestedDuringPass;
 			this.#retryRequestedDuringPass = false;
@@ -3639,6 +3653,10 @@ export class ReconnectingGateway {
 			// Recovery processes the parent channel before discovered threads; never join a
 			// live child whose preparation is blocked on the root barrier, or the pass would
 			// wait for a root acceptance that can only happen on a later pass.
+			// The same applies to a live child held for discovery: joining it would block
+			// the pass whose retry has to answer the query.
+			if (this.#awaitsThreadDiscovery(recoveryOrigin, messageId))
+				return { verdict: "unavailable", failure: "retryable", summary: "waiting for pending legacy root discovery" };
 			const rootBarrier = this.#rootBarrierFor(recoveryOrigin, messageId);
 			if (rootBarrier)
 				return { verdict: "unavailable", failure: "retryable", summary: "waiting for thread root acceptance" };
@@ -3932,6 +3950,8 @@ export class ReconnectingGateway {
 		images?: readonly PromptImage[],
 	): Promise<RecoveredSendResult> {
 		await this.ensureCursors();
+		if (this.#awaitsThreadDiscovery(origin, messageId))
+			return { verdict: "unavailable", failure: "retryable", summary: "waiting for pending legacy root discovery" };
 		const rootBarrier = this.#rootBarrierFor(origin, messageId);
 		if (rootBarrier) {
 			// Recovery processes the parent channel before discovered threads; if

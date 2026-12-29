@@ -109,8 +109,8 @@ function looksLikeLegacyMetadataContinuation(between: string, completed: boolean
 	if (!completed) return true;
 	// After a completed metadata tail, a URL in trailing prose (`docs: https://…
 	// [required]`) must not reopen the attachment. A continuation that starts with
-	// a metadata field or ends at a URL is still ambiguous with an unescaped legacy
-	// filename, so it fails closed and hides the URL.
+	// a metadata field is still ambiguous with an unescaped legacy filename, so it
+	// fails closed and hides the URL.
 	return /^\s*(?:https?:\/\/|\/|id F[A-Z0-9]{6,}\b|not downloaded:|past attachment;)/i.test(between);
 }
 

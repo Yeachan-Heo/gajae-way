@@ -1878,7 +1878,7 @@ test("a new parent-channel mention dispatches immediately while pending-root dis
 	await recovery;
 });
 
-test("a pending-root query failure releases a waiting live thread child", async () => {
+test("a failed pending-root query keeps live and recovered thread children behind the legacy root", async () => {
 	const f = await openPendingLegacyRootChildScenario("gajaeway-discord-query-failure-release-");
 	let queryStarted!: () => void;
 	const queryStartedPromise = new Promise<void>((resolve) => {
@@ -1918,18 +1918,52 @@ test("a pending-root query failure releases a waiting live thread child", async 
 	await Bun.sleep(100);
 	expect(f.turns).toEqual([]);
 	releaseQuery();
+	// The pass goes on to recover the thread itself; it must neither deliver the
+	// child nor block on the held live copy.
 	await recovery;
-	for (
-		let attempt = 0;
-		attempt < 400 &&
-		!(f.turns.some((text) => text.includes(f.childContent)) || f.steers.some((text) => text.includes(f.childContent)));
-		attempt++
-	)
-		await Bun.sleep(10);
-	expect(
-		f.turns.some((text) => text.includes(f.childContent)) || f.steers.some((text) => text.includes(f.childContent)),
-	).toBe(true);
+	const recovered = await adapter.requestRecovered(f.childId, fixture.threadOrigin, f.childContent, child.engagement);
+	expect(recovered).toMatchObject({ verdict: "unavailable", failure: "retryable" });
+	await Bun.sleep(100);
+	expect(f.turns).toEqual([]);
 	expect(f.database.inbox.messageRow(f.triggerId, "discord/channel/channel-1")?.state).toBe("pending");
+	await adapter.recoverMissedMessages();
+	await expectRootBeforeChild(f);
+});
+
+test("a live thread child waits when recovery starts before Discord is ready", async () => {
+	const f = await openPendingLegacyRootChildScenario("gajaeway-discord-not-ready-child-");
+	const fixture = f.makeFixture();
+	adapter = fixture.adapter;
+	const originalRequest = f.client.request.bind(f.client);
+	let failQuery = true;
+	f.client.request = (async (verb: string, params: unknown) => {
+		if (
+			failQuery &&
+			verb === "gateway.adapterRecovery" &&
+			(params as { readonly complete?: unknown }).complete === false
+		) {
+			failQuery = false;
+			throw new Error("query unavailable");
+		}
+		return await originalRequest(verb as never, params as never);
+	}) as typeof f.client.request;
+	await adapter.recoverMissedMessages();
+	const ready = adapter as unknown as { getBotUser: () => unknown };
+	const getBotUser = ready.getBotUser;
+	ready.getBotUser = () => undefined;
+	await adapter.recoverMissedMessages();
+	ready.getBotUser = getBotUser;
+	const child = childThreadMessage(f.bot, f.now, f.triggerId, f.childId, f.childContent);
+	createDiscordMessageCreateHandler(adapter, {
+		getBotUser: () => f.bot,
+		channels: { "channel-1": { engagement: "open" } },
+		voice: undefined,
+		prepareImages: async () => ({ images: [] }),
+	})(child.message);
+	await Bun.sleep(100);
+	expect(f.turns).toEqual([]);
+	await adapter.recoverMissedMessages();
+	await expectRootBeforeChild(f);
 });
 
 test("a gateway link loss releases a waiting live thread child", async () => {
@@ -2799,6 +2833,13 @@ function makeDiscordRecoveryFixture(options: {
 			threadVisibility: "public" as const,
 		},
 	};
+}
+
+async function expectRootBeforeChild(f: Awaited<ReturnType<typeof openPendingLegacyRootChildScenario>>): Promise<void> {
+	const seen = () => [...f.turns, ...f.steers].some((text) => text.includes(f.childContent));
+	for (let attempt = 0; attempt < 400 && !seen(); attempt++) await Bun.sleep(10);
+	expect(seen()).toBe(true);
+	expect(f.turns[0]).toContain(f.triggerContent);
 }
 
 async function openPendingLegacyRootChildScenario(label: string): Promise<{
