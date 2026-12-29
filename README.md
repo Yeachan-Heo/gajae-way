@@ -142,6 +142,17 @@ docker compose run --rm --no-deps -T setup gajaeway setup --status
 
 It is not a ready-to-chat deployment: it has no broker service, private pinned-GJC installation, or broker-agent provisioning step. The image's `/usr/local/bin/gjc` does not replace the private executable required by the runtime. Model credentials must also be provisioned. Adapter services are profile-gated (`discord`, `slack`, `telegram`); setup writes their configuration but does not activate Compose profiles, so plain `docker compose up` starts no adapters. Use the local procedure above unless you supply the missing container orchestration.
 
+### Agent-to-Employee onboarding (`gajaeway spawn`)
+
+`gajaeway spawn` scans primary git repositories read-only and drafts persona files under `$GAJAEWAY_HOME/workspace`:
+
+```sh
+./dist/gajaeway spawn --dry-run --lang en
+./dist/gajaeway spawn --scan-dir ~/code --name Gajae
+```
+
+It never reads `.env` or secret files and never runs repository-local Git config such as `core.fsmonitor`; its Git probes are read-only with bounded time and output. At most 12 repositories are selected by most recent commit after bounded discovery, and any truncation is reported in the output and `--json` result. Repository names, paths, branches, and GitHub slugs are percent-encoded before entering trusted persona files; commit subjects are omitted. Existing persona files and symlinks (including dangling links and links to empty files) are preserved unless `--force` is passed; `--force` replaces the file entry atomically and never writes through a symlink target. Suggested monitors are suggestions only, not installed; each entry's `spec` is a `MonitorSpec` that can be passed to `gajaeway monitors add --json '<spec>'`.
+
 ## Getting a Discord Bot Token
 
 When you run `gajaeway setup` and select Discord, you'll see step-by-step guidance for getting your bot token:

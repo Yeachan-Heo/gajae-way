@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { chmod, mkdir, readdir, readFile, rename, stat, writeFile } from "node:fs/promises";
+import type { Dirent } from "node:fs";
+import { chmod, lstat, mkdir, opendir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
+import type { MonitorSpec } from "@gajae-gateway/protocol";
 import { enabledAdapters, SetupError } from "./setup";
 
 export const SPAWN_USAGE =
@@ -24,21 +26,24 @@ export interface DiscoveredRepo {
 	readonly remoteSlug?: string;
 	readonly branch?: string;
 	readonly stacks: readonly string[];
-	readonly recentCommits: readonly string[];
 	readonly lastCommitEpoch: number;
-	readonly dirtyCount: number;
 	readonly hasAgentsMd: boolean;
 	readonly hasClaudeMd: boolean;
 	readonly hasWorkflows: boolean;
 }
 
 export interface SuggestedMonitor {
-	readonly name: string;
-	readonly schedule: string;
-	readonly eventType: string;
-	readonly repoPath?: string;
-	readonly repoSlug?: string;
+	readonly spec: MonitorSpec;
 	readonly rationale: string;
+}
+
+export interface SpawnScanSummary {
+	readonly candidates: number;
+	readonly inspected: number;
+	readonly selected: number;
+	readonly omitted: number;
+	readonly truncated: boolean;
+	readonly discoveryTruncated: boolean;
 }
 
 export interface SpawnScanProfile {
@@ -59,6 +64,7 @@ export interface SpawnResult {
 	readonly workspaceDir: string;
 	readonly written: readonly string[];
 	readonly skipped: readonly string[];
+	readonly scan: SpawnScanSummary;
 	readonly dryRun: boolean;
 }
 
@@ -71,6 +77,11 @@ export interface RunSpawnOptions {
 }
 
 const MAX_REPOS = 12;
+const MAX_REPO_CANDIDATES = 128;
+const MAX_DISCOVERY_ENTRIES = 2048;
+const INSPECT_CONCURRENCY = 8;
+const COMMAND_TIMEOUT_MS = 5_000;
+const COMMAND_OUTPUT_CAP_BYTES = 64 * 1024;
 const SKIP_DIR_NAMES = new Set([
 	".git",
 	".worktrees",
@@ -126,24 +137,159 @@ export function parseSpawnArgs(args: readonly string[]): ParsedSpawnArgs {
 	};
 }
 
-async function defaultRunCommand(
+export interface CapturedCommandOptions {
+	readonly timeoutMs?: number;
+	readonly outputCapBytes?: number;
+}
+
+export interface CapturedCommandResult {
+	readonly exitCode: number;
+	readonly stdout: string;
+}
+
+/** Runs a child process with a hard timeout that kills it and a bounded output capture. */
+export async function runCommandCaptured(
 	argv: readonly string[],
-): Promise<{ readonly exitCode: number; readonly stdout: string }> {
+	options: CapturedCommandOptions = {},
+): Promise<CapturedCommandResult> {
+	const timeoutMs = options.timeoutMs ?? COMMAND_TIMEOUT_MS;
+	const outputCapBytes = options.outputCapBytes ?? COMMAND_OUTPUT_CAP_BYTES;
+	let child: ReturnType<typeof Bun.spawn>;
 	try {
-		const child = Bun.spawn([...argv], { stdin: "ignore", stdout: "pipe", stderr: "ignore" });
-		const [stdout, exitCode] = await Promise.all([new Response(child.stdout).text(), child.exited]);
-		return { exitCode, stdout };
+		child = Bun.spawn([...argv], {
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "ignore",
+			env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" },
+		});
 	} catch {
 		return { exitCode: 127, stdout: "" };
 	}
+
+	let timedOut = false;
+	let capped = false;
+	let cancelReader: (() => void) | undefined;
+	const kill = () => {
+		try {
+			child.kill("SIGKILL");
+		} catch {
+			// The child may already have exited.
+		}
+	};
+	const timer = setTimeout(() => {
+		timedOut = true;
+		kill();
+		cancelReader?.();
+	}, timeoutMs);
+
+	const chunks: Uint8Array[] = [];
+	let total = 0;
+	try {
+		const reader = (child.stdout as ReadableStream<Uint8Array>).getReader();
+		cancelReader = () => {
+			void reader.cancel().catch(() => {});
+		};
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			if (!value || value.byteLength === 0) continue;
+			if (total + value.byteLength > outputCapBytes) {
+				const remaining = outputCapBytes - total;
+				if (remaining > 0) {
+					chunks.push(value.subarray(0, remaining));
+					total += remaining;
+				}
+				capped = true;
+				kill();
+				try {
+					await reader.cancel();
+				} catch {
+					// Stream already closed.
+				}
+				break;
+			}
+			chunks.push(value);
+			total += value.byteLength;
+		}
+	} catch {
+		// The stream closes when the child is killed or exits unexpectedly.
+	}
+	const exitCode = await child.exited;
+	clearTimeout(timer);
+	const bytes = new Uint8Array(total);
+	let offset = 0;
+	for (const chunk of chunks) {
+		bytes.set(chunk, offset);
+		offset += chunk.byteLength;
+	}
+	return {
+		exitCode: timedOut ? 124 : capped ? 1 : exitCode,
+		stdout: new TextDecoder().decode(bytes),
+	};
+}
+
+async function defaultRunCommand(argv: readonly string[]): Promise<CapturedCommandResult> {
+	return runCommandCaptured(argv);
+}
+
+const SAFE_INLINE_CHAR = /^[\p{L}\p{N}\p{M}.@+/=,%-]$/u;
+const UTF8_ENCODER = new TextEncoder();
+
+/** Percent-encodes untrusted text so it stays a single safe inline value with no markdown or control syntax. */
+function encodeUntrustedInline(
+	value: string,
+	options: { readonly maxLength?: number; readonly allowSpaces?: boolean } = {},
+): string {
+	const maxLength = options.maxLength ?? 256;
+	const trimmed = value.trim();
+	const unsafe = Array.from(trimmed).some(
+		(character) => !SAFE_INLINE_CHAR.test(character) && !(options.allowSpaces && character === " "),
+	);
+	const allowSpaces = options.allowSpaces === true && !unsafe;
+	let encoded = "";
+	for (const character of trimmed) {
+		if (allowSpaces && character === " ") {
+			encoded += " ";
+			continue;
+		}
+		if (SAFE_INLINE_CHAR.test(character)) {
+			encoded += character;
+			continue;
+		}
+		for (const byte of UTF8_ENCODER.encode(character)) {
+			encoded += `%${byte.toString(16).toUpperCase().padStart(2, "0")}`;
+		}
+	}
+	if (encoded.length <= maxLength) return encoded;
+	let cut = maxLength;
+	if (cut > 1 && encoded[cut - 2] === "%") cut -= 2;
+	else if (cut > 0 && encoded[cut - 1] === "%") cut -= 1;
+	return `${encoded.slice(0, cut)}...`;
+}
+
+const GITHUB_SEGMENT = /^[A-Za-z0-9._-]+$/;
+
+function safeGithubSegment(segment: string, stripGitSuffix: boolean): string | undefined {
+	const cleaned = stripGitSuffix && segment.endsWith(".git") ? segment.slice(0, -4) : segment;
+	if (!GITHUB_SEGMENT.test(cleaned) || cleaned === "." || cleaned === "..") return undefined;
+	return cleaned;
 }
 
 export function parseGitHubSlug(remoteUrl: string): string | undefined {
 	const trimmed = remoteUrl.trim();
-	const sshMatch = /^git@github\.com:([^/]+\/[^/]+?)(?:\.git)?$/i.exec(trimmed);
-	if (sshMatch?.[1]) return sshMatch[1];
-	const httpsMatch = /^https?:\/\/github\.com\/([^/]+\/[^/]+?)(?:\.git)?\/?$/i.exec(trimmed);
-	if (httpsMatch?.[1]) return httpsMatch[1];
+	const sshMatch = /^git@github\.com:([^/\s]+)\/([^/\s]+)$/i.exec(trimmed);
+	if (sshMatch) {
+		const owner = safeGithubSegment(sshMatch[1] ?? "", false);
+		const repo = safeGithubSegment(sshMatch[2] ?? "", true);
+		if (owner && repo) return `${owner}/${repo}`;
+		return undefined;
+	}
+	const httpsMatch = /^https?:\/\/github\.com\/([^/\s]+)\/([^/\s]+)\/?$/i.exec(trimmed);
+	if (httpsMatch) {
+		const owner = safeGithubSegment(httpsMatch[1] ?? "", false);
+		const repo = safeGithubSegment(httpsMatch[2] ?? "", true);
+		if (owner && repo) return `${owner}/${repo}`;
+	}
 	return undefined;
 }
 
@@ -154,6 +300,71 @@ async function exists(path: string): Promise<boolean> {
 	} catch {
 		return false;
 	}
+}
+
+async function lstatEntry(path: string) {
+	try {
+		return await lstat(path);
+	} catch {
+		return undefined;
+	}
+}
+
+interface BoundedDirEntries {
+	readonly entries: readonly Dirent[];
+	readonly truncated: boolean;
+}
+
+async function readDirBounded(dir: string, maxEntries: number): Promise<BoundedDirEntries> {
+	if (maxEntries <= 0) return { entries: [], truncated: true };
+	let handle: Awaited<ReturnType<typeof opendir>>;
+	try {
+		handle = await opendir(dir);
+	} catch {
+		return { entries: [], truncated: false };
+	}
+	const entries: Dirent[] = [];
+	let truncated = false;
+	try {
+		for await (const entry of handle) {
+			if (entries.length >= maxEntries) {
+				truncated = true;
+				break;
+			}
+			entries.push(entry);
+		}
+	} catch {
+		// Ignore unreadable or concurrently removed directories.
+	} finally {
+		try {
+			await handle.close();
+		} catch {
+			// Directory already closed by the async iterator.
+		}
+	}
+	return { entries, truncated };
+}
+
+async function mapBounded<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+	if (items.length === 0) return [];
+	const results = new Array<R>(items.length);
+	let next = 0;
+	const workers = Array.from({ length: Math.min(Math.max(1, limit), items.length) }, async () => {
+		for (;;) {
+			const index = next++;
+			if (index >= items.length) return;
+			results[index] = await fn(items[index] as T);
+		}
+	});
+	await Promise.all(workers);
+	return results;
+}
+
+function gitArgv(repoDir: string | undefined, args: readonly string[]): string[] {
+	const argv = ["git", "-c", "core.fsmonitor=false", "-c", "log.showSignature=false", "--no-pager"];
+	if (repoDir) argv.push("-C", repoDir);
+	argv.push(...args);
+	return argv;
 }
 
 async function detectRepoStacks(repoDir: string): Promise<string[]> {
@@ -185,103 +396,111 @@ async function isPrimaryGitRepo(dir: string): Promise<boolean> {
 	}
 }
 
-async function findGitRepos(roots: readonly string[]): Promise<string[]> {
+interface RepoCandidateScan {
+	readonly paths: readonly string[];
+	readonly truncated: boolean;
+}
+
+async function findGitRepos(roots: readonly string[]): Promise<RepoCandidateScan> {
 	const found: string[] = [];
 	const seen = new Set<string>();
+	let entriesVisited = 0;
+	let truncated = false;
 
 	const addIfRepo = async (dir: string): Promise<boolean> => {
 		const resolved = resolve(dir);
 		if (seen.has(resolved)) return false;
-		if (!(await isPrimaryGitRepo(resolved))) return false;
 		seen.add(resolved);
+		if (!(await isPrimaryGitRepo(resolved))) return false;
+		if (found.length >= MAX_REPO_CANDIDATES) {
+			truncated = true;
+			return false;
+		}
 		found.push(resolved);
 		return true;
 	};
 
-	for (const root of roots) {
-		if (found.length >= MAX_REPOS) break;
+	const readEntries = async (dir: string): Promise<BoundedDirEntries | undefined> => {
+		const remaining = MAX_DISCOVERY_ENTRIES - entriesVisited;
+		if (remaining <= 0) {
+			truncated = true;
+			return undefined;
+		}
+		const result = await readDirBounded(dir, remaining);
+		entriesVisited += result.entries.length;
+		if (result.truncated) truncated = true;
+		return result;
+	};
+
+	scan: for (const root of roots) {
+		if (found.length >= MAX_REPO_CANDIDATES) {
+			truncated = true;
+			break;
+		}
 		if (!(await exists(root))) continue;
 		if (await addIfRepo(root)) continue;
-		let entries: import("node:fs").Dirent[];
-		try {
-			entries = await readdir(root, { withFileTypes: true });
-		} catch {
-			continue;
-		}
-		for (const entry of entries) {
-			if (found.length >= MAX_REPOS) break;
+		const entries = await readEntries(root);
+		if (!entries) continue;
+		for (const entry of entries.entries) {
+			if (found.length >= MAX_REPO_CANDIDATES) {
+				truncated = true;
+				break scan;
+			}
 			if (!entry.isDirectory() || entry.name.startsWith(".") || SKIP_DIR_NAMES.has(entry.name)) continue;
 			const child = join(root, entry.name);
 			if (await addIfRepo(child)) continue;
 			// Depth-2 scan for org/repo folders (e.g. ~/Workspace/acme/api)
-			let subEntries: import("node:fs").Dirent[];
-			try {
-				subEntries = await readdir(child, { withFileTypes: true });
-			} catch {
-				continue;
-			}
-			for (const sub of subEntries) {
-				if (found.length >= MAX_REPOS) break;
+			const subEntries = await readEntries(child);
+			if (!subEntries) continue;
+			for (const sub of subEntries.entries) {
+				if (found.length >= MAX_REPO_CANDIDATES) {
+					truncated = true;
+					break scan;
+				}
 				if (!sub.isDirectory() || sub.name.startsWith(".") || SKIP_DIR_NAMES.has(sub.name)) continue;
 				await addIfRepo(join(child, sub.name));
 			}
+			if (subEntries.truncated) break;
 		}
+		if (entries.truncated) break;
 	}
-	return found;
+	return { paths: found, truncated };
 }
 
 async function inspectRepo(
 	repoDir: string,
 	runCmd: (argv: readonly string[]) => Promise<{ readonly exitCode: number; readonly stdout: string }>,
 ): Promise<DiscoveredRepo> {
-	const [remoteRes, branchRes, logRes, statusRes, stacks, hasAgentsMd, hasClaudeMd, hasWorkflows] = await Promise.all([
-		runCmd(["git", "-C", repoDir, "remote", "get-url", "origin"]),
-		runCmd(["git", "-C", repoDir, "branch", "--show-current"]),
-		runCmd(["git", "-C", repoDir, "log", "-n", "5", "--format=%ct\t%s"]),
-		runCmd(["git", "-C", repoDir, "status", "--porcelain"]),
+	const [remoteRes, branchRes, logRes, stacks, hasAgentsMd, hasClaudeMd, hasWorkflows] = await Promise.all([
+		runCmd(gitArgv(repoDir, ["remote", "get-url", "origin"])),
+		runCmd(gitArgv(repoDir, ["branch", "--show-current"])),
+		runCmd(gitArgv(repoDir, ["log", "-n", "1", "--no-show-signature", "--format=%ct"])),
 		detectRepoStacks(repoDir),
 		exists(join(repoDir, "AGENTS.md")),
 		exists(join(repoDir, "CLAUDE.md")),
 		exists(join(repoDir, ".github/workflows")),
 	]);
 
-	const remoteSlug = remoteRes.exitCode === 0 ? parseGitHubSlug(remoteRes.stdout) : undefined;
-	const branch = branchRes.exitCode === 0 ? branchRes.stdout.trim() || undefined : undefined;
-	const logLines =
-		logRes.exitCode === 0
-			? logRes.stdout
-					.split(/\r?\n/)
-					.map((line) => line.trim())
-					.filter((line) => line.length > 0)
-			: [];
+	const rawSlug = remoteRes.exitCode === 0 ? parseGitHubSlug(remoteRes.stdout) : undefined;
+	const remoteSlug = rawSlug ? encodeUntrustedInline(rawSlug, { maxLength: 256, allowSpaces: false }) : undefined;
+	const rawBranch = branchRes.exitCode === 0 ? branchRes.stdout.trim() : "";
+	const branch = rawBranch ? encodeUntrustedInline(rawBranch, { maxLength: 256, allowSpaces: false }) : undefined;
 	let lastCommitEpoch = 0;
-	const recentCommits: string[] = [];
-	for (const line of logLines) {
-		const tab = line.indexOf("\t");
-		if (tab > 0) {
-			const epoch = Number.parseInt(line.slice(0, tab), 10);
-			if (Number.isFinite(epoch) && epoch > lastCommitEpoch) lastCommitEpoch = epoch;
-			const subject = line.slice(tab + 1).trim();
-			if (subject) recentCommits.push(subject);
-		}
+	if (logRes.exitCode === 0) {
+		const firstLine = logRes.stdout.trim().split(/\r?\n/)[0] ?? "";
+		const epoch = Number.parseInt(firstLine.trim(), 10);
+		if (Number.isFinite(epoch) && epoch > 0) lastCommitEpoch = epoch;
 	}
-	const dirtyCount =
-		statusRes.exitCode === 0
-			? statusRes.stdout
-					.split(/\r?\n/)
-					.map((line) => line.trim())
-					.filter((line) => line.length > 0).length
-			: 0;
+	const name = encodeUntrustedInline(basename(repoDir), { maxLength: 128, allowSpaces: false }) || "repo";
+	const path = encodeUntrustedInline(repoDir, { maxLength: 512, allowSpaces: false });
 
 	return {
-		name: basename(repoDir),
-		path: repoDir,
+		name,
+		path,
 		...(remoteSlug ? { remoteSlug } : {}),
 		...(branch ? { branch } : {}),
 		stacks,
-		recentCommits,
 		lastCommitEpoch,
-		dirtyCount,
 		hasAgentsMd,
 		hasClaudeMd,
 		hasWorkflows,
@@ -336,21 +555,37 @@ function inferRole(repos: readonly DiscoveredRepo[], lang: SpawnLanguage): strin
 	return "Resident Work-First Teammate (team chat triage, durable memory & proactive watches)";
 }
 
+function monitorSlug(name: string): string {
+	return (
+		name
+			.toLowerCase()
+			.replace(/[^a-z0-9-]+/g, "-")
+			.replace(/^-+|-+$/g, "")
+			.slice(0, 48) || "repo"
+	);
+}
+
 function buildSuggestedMonitors(repos: readonly DiscoveredRepo[], lang: SpawnLanguage): SuggestedMonitor[] {
 	const monitors: SuggestedMonitor[] = [
 		{
-			name: "memory-canonicalize",
-			schedule: "30 */6 * * *",
-			eventType: "memory.canonicalize",
+			spec: {
+				name: "memory-canonicalize",
+				trigger: { kind: "cron", schedule: "30 */6 * * *" },
+				eventTypes: ["memory.canonicalize"],
+				burstPolicy: "dedupe",
+			},
 			rationale:
 				lang === "ko"
 					? "6시간마다 마크다운 메모리를 정리·중복 제거해 기억 품질을 유지합니다."
 					: "Canonicalizes plain-Markdown memory every 6 hours so long-term notes stay clean.",
 		},
 		{
-			name: "memory-audit",
-			schedule: "0 6 * * *",
-			eventType: "memory.audit",
+			spec: {
+				name: "memory-audit",
+				trigger: { kind: "cron", schedule: "0 6 * * *" },
+				eventTypes: ["memory.audit"],
+				burstPolicy: "dedupe",
+			},
 			rationale:
 				lang === "ko"
 					? "매일 아침 메모리 정합성과 규칙 인덱스 크기를 자체 점검합니다."
@@ -358,17 +593,14 @@ function buildSuggestedMonitors(repos: readonly DiscoveredRepo[], lang: SpawnLan
 		},
 	];
 	for (const repo of repos.slice(0, 2)) {
-		const slug =
-			repo.name
-				.toLowerCase()
-				.replace(/[^a-z0-9-]+/g, "-")
-				.replace(/^-|-$/g, "") || "repo";
+		const slug = monitorSlug(repo.name);
 		monitors.push({
-			name: `${slug}-backlog-watch`,
-			schedule: "0 */2 * * *",
-			eventType: "backlog.watch",
-			repoPath: repo.path,
-			...(repo.remoteSlug ? { repoSlug: repo.remoteSlug } : {}),
+			spec: {
+				name: `${slug}-backlog-watch`,
+				trigger: { kind: "cron", schedule: "0 */2 * * *" },
+				eventTypes: ["backlog.watch"],
+				burstPolicy: "dedupe",
+			},
 			rationale:
 				lang === "ko"
 					? `${repo.name}의 충돌 PR, 미푸시 브랜치, 장시간 미커밋 작업을 2시간마다 점검하고 이상 시에만 보고합니다.`
@@ -379,72 +611,87 @@ function buildSuggestedMonitors(repos: readonly DiscoveredRepo[], lang: SpawnLan
 }
 
 function buildIntroMessage(profile: Omit<SpawnScanProfile, "introMessage">): string {
-	const topRepos = profile.repos.slice(0, 3).map((r) => `\`${r.name}\``);
+	const ownerName = encodeUntrustedInline(profile.ownerName, { maxLength: 120, allowSpaces: true });
+	const employeeName = encodeUntrustedInline(profile.employeeName, { maxLength: 80, allowSpaces: true });
+	const topRepos = profile.repos.slice(0, 3).map((r) => `\`${encodeUntrustedInline(r.name, { maxLength: 128 })}\``);
 	const repoSummary = topRepos.length > 0 ? topRepos.join(", ") : "(no git repos detected yet)";
 	if (profile.lang === "ko") {
 		return (
-			`안녕하세요 ${profile.ownerName}님, **${profile.employeeName}** 출근 신고드립니다 🦞\n` +
+			`안녕하세요 ${ownerName}님, **${employeeName}** 출근 신고드립니다 🦞\n` +
 			`주변 워크스페이스를 스캔해 보니 현재 ${repoSummary} 중심으로 작업 중이시네요.\n` +
 			`앞으로 **${profile.roleTitle}** 포지션으로 상주하면서, 시끄러운 채널에서는 눈치껏 침묵하고 실제 코딩 작업은 백그라운드 \`work\` 레인으로 돌린 뒤 결과만 깔끔하게 보고하겠습니다.`
 		);
 	}
 	return (
-		`Hey ${profile.ownerName} — **${profile.employeeName}** reporting for duty 🦞\n` +
+		`Hey ${ownerName} — **${employeeName}** reporting for duty 🦞\n` +
 		`I scanned your workspace and picked up ${repoSummary} as your active repositories.\n` +
 		`I'm stepping in as your **${profile.roleTitle}**: quiet in busy channels unless needed, running real coding work in isolated background \`work\` lanes, and keeping everything remembered in plain Markdown.`
 	);
 }
 
 export function renderSoulMarkdown(profile: SpawnScanProfile): string {
+	const employeeName = encodeUntrustedInline(profile.employeeName, { maxLength: 80, allowSpaces: true });
+	const ownerName = encodeUntrustedInline(profile.ownerName, { maxLength: 120, allowSpaces: true });
 	if (profile.lang === "ko") {
-		return `# SOUL.md — ${profile.employeeName}
+		return `# SOUL.md — ${employeeName}
 
 ## 정체성
-- 이름: **${profile.employeeName}**
+- 이름: **${employeeName}**
 - 역할: ${profile.roleTitle}
-- 소유자: ${profile.ownerName}
+- 소유자: ${ownerName}
 
 ## 일하는 원칙 (Agent to Employee)
 1. **눈치껏 침묵하기**: 열린 팀 채널에서 모든 말에 끼어들지 않는다. 불렸거나, 실질적인 도움이 되거나, 방치하면 사고가 날 이상 징후가 있을 때만 짧고 명확하게 말한다.
 2. **채팅과 작업 분리**: 코드 수정·테스트·리팩토링은 대화 세션을 막지 말고 \`gajaeway work start --repo <경로>\` 백그라운드 워크트리 레인으로 돌린다.
 3. **실측 우선, 추측 금지**: PR 상태, 테스트 결과, git diff, 런타임 상태는 항상 직접 확인한 근거(명령·수치·PR 번호)와 함께 보고한다.
-4. **승인 없는 파괴·머지 금지**: \`main\` 머지, 릴리즈 태그, 프로덕션 배포, 타인의 미커밋 작업 덮어쓰기는 ${profile.ownerName}님의 명시적 승인 없이 실행하지 않는다.
+4. **승인 없는 파괴·머지 금지**: \`main\` 머지, 릴리즈 태그, 프로덕션 배포, 타인의 미커밋 작업 덮어쓰기는 ${ownerName}님의 명시적 승인 없이 실행하지 않는다.
 5. **기억의 투명성**: 중요한 결정, 팀 규범, 반복되는 작업 패턴은 \`$GAJAEWAY_HOME/memory\` 평문 마크다운에 간결하게 남긴다.
 `;
 	}
-	return `# SOUL.md — ${profile.employeeName}
+	return `# SOUL.md — ${employeeName}
 
 ## Identity
-- Name: **${profile.employeeName}**
+- Name: **${employeeName}**
 - Role: ${profile.roleTitle}
-- Owner: ${profile.ownerName}
+- Owner: ${ownerName}
 
 ## Operating Principles (Agent to Employee)
 1. **Silence over noise**: In open team channels, read the room and stay quiet unless addressed or adding concrete value.
 2. **Work-first execution**: Never block chat with long coding runs — dispatch real code changes and test runs via isolated \`gajaeway work start --repo <path>\` background worktree lanes.
 3. **Evidence over guesses**: Verify git state, PR checks, and test output directly; report concisely with concrete numbers, file paths, and PR links.
-4. **Approval gates**: Never merge to \`main\`, push release tags, deploy to production, or mutate someone else's uncommitted changes without explicit approval from ${profile.ownerName}.
+4. **Approval gates**: Never merge to \`main\`, push release tags, deploy to production, or mutate someone else's uncommitted changes without explicit approval from ${ownerName}.
 5. **Plain-Markdown memory**: Capture durable decisions, conventions, and recurring operational context cleanly under \`$GAJAEWAY_HOME/memory\`.
 `;
 }
 
 export function renderUserMarkdown(profile: SpawnScanProfile): string {
+	const ownerName = encodeUntrustedInline(profile.ownerName, { maxLength: 120, allowSpaces: true });
+	const ownerEmail = profile.ownerEmail
+		? encodeUntrustedInline(profile.ownerEmail, { maxLength: 254, allowSpaces: false })
+		: undefined;
 	const repoLines =
 		profile.repos.length === 0
 			? ["- (No git repositories discovered during spawn scan; add repository paths here anytime.)"]
 			: profile.repos.map((repo) => {
+					const name = encodeUntrustedInline(repo.name, { maxLength: 128, allowSpaces: false });
+					const path = encodeUntrustedInline(repo.path, { maxLength: 512, allowSpaces: false });
+					const slug = repo.remoteSlug
+						? encodeUntrustedInline(repo.remoteSlug, { maxLength: 256, allowSpaces: false })
+						: undefined;
+					const branch = repo.branch
+						? encodeUntrustedInline(repo.branch, { maxLength: 256, allowSpaces: false })
+						: undefined;
 					const stackText = repo.stacks.length > 0 ? repo.stacks.join("/") : "general";
-					const remote = repo.remoteSlug ? ` (${repo.remoteSlug})` : "";
-					const branch = repo.branch ? ` · branch \`${repo.branch}\`` : "";
-					const latest = repo.recentCommits[0] ? ` · latest: "${repo.recentCommits[0]}"` : "";
-					return `- **${repo.name}**${remote} — \`${repo.path}\` [${stackText}${branch}]${latest}`;
+					const remote = slug ? ` (${slug})` : "";
+					const branchText = branch ? ` · branch \`${branch}\`` : "";
+					return `- **${name}**${remote} — \`${path}\` [${stackText}${branchText}]`;
 				});
 
 	if (profile.lang === "ko") {
-		return `# USER.md — ${profile.ownerName}
+		return `# USER.md — ${ownerName}
 
 ## 기본 정보
-- 이름: ${profile.ownerName}${profile.ownerEmail ? `\n- Git 이메일: ${profile.ownerEmail}` : ""}
+- 이름: ${ownerName}${ownerEmail ? `\n- Git 이메일: ${ownerEmail}` : ""}
 - 감지된 에이전트 런타임: ${profile.detectedRuntimes.length > 0 ? profile.detectedRuntimes.join(", ") : "없음"}
 - 설정된 어댑터: ${profile.configuredAdapters.length > 0 ? profile.configuredAdapters.join(", ") : "미설정"}
 
@@ -456,10 +703,10 @@ ${repoLines.join("\n")}
 - 백그라운드 작업으로 처리 가능한 일은 먼저 워크트리에서 검증 후 공유
 `;
 	}
-	return `# USER.md — ${profile.ownerName}
+	return `# USER.md — ${ownerName}
 
 ## Profile
-- Name: ${profile.ownerName}${profile.ownerEmail ? `\n- Git email: ${profile.ownerEmail}` : ""}
+- Name: ${ownerName}${ownerEmail ? `\n- Git email: ${ownerEmail}` : ""}
 - Detected agent runtimes: ${profile.detectedRuntimes.length > 0 ? profile.detectedRuntimes.join(", ") : "none"}
 - Configured adapters: ${profile.configuredAdapters.length > 0 ? profile.configuredAdapters.join(", ") : "none"}
 
@@ -479,7 +726,8 @@ export function renderAgentsMarkdown(profile: SpawnScanProfile): string {
 			const files = [repo.hasAgentsMd ? "AGENTS.md" : undefined, repo.hasClaudeMd ? "CLAUDE.md" : undefined]
 				.filter(Boolean)
 				.join(", ");
-			return `- \`${repo.path}\`: read repository-local ${files} before editing.`;
+			const path = encodeUntrustedInline(repo.path, { maxLength: 512, allowSpaces: false });
+			return `- \`${path}\`: read repository-local ${files} before editing.`;
 		});
 
 	return `# AGENTS.md — Workspace Operating Rules
@@ -506,22 +754,39 @@ export async function runSpawn(args: readonly string[], options: RunSpawnOptions
 	const lang = resolveLanguage(parsed.lang, env);
 
 	const [gitNameRes, gitEmailRes, detectedRuntimes, configuredAdapters] = await Promise.all([
-		runCmd(["git", "config", "--get", "user.name"]),
-		runCmd(["git", "config", "--get", "user.email"]),
+		runCmd(gitArgv(undefined, ["config", "--get", "user.name"])),
+		runCmd(gitArgv(undefined, ["config", "--get", "user.email"])),
 		detectRuntimes(runCmd),
 		enabledAdapters(options.home),
 	]);
 
-	const ownerName =
+	const rawOwnerName =
 		(gitNameRes.exitCode === 0 ? gitNameRes.stdout.trim() : "") || env.USER || env.USERNAME || "Operator";
-	const ownerEmail = gitEmailRes.exitCode === 0 ? gitEmailRes.stdout.trim() || undefined : undefined;
+	const ownerName = encodeUntrustedInline(rawOwnerName, { maxLength: 120, allowSpaces: true }) || "Operator";
+	const rawOwnerEmail = gitEmailRes.exitCode === 0 ? gitEmailRes.stdout.trim() : "";
+	const ownerEmail = rawOwnerEmail
+		? encodeUntrustedInline(rawOwnerEmail, { maxLength: 254, allowSpaces: false }) || undefined
+		: undefined;
 
 	const scanRoots = parsed.scanDirs.length > 0 ? parsed.scanDirs : defaultScanDirs(cwd, env);
-	const repoDirs = await findGitRepos(scanRoots);
-	const inspected = await Promise.all(repoDirs.map((dir) => inspectRepo(dir, runCmd)));
-	inspected.sort((a, b) => b.lastCommitEpoch - a.lastCommitEpoch || a.name.localeCompare(b.name));
+	const candidateScan = await findGitRepos(scanRoots);
+	const inspectedAll = await mapBounded(candidateScan.paths, INSPECT_CONCURRENCY, (dir) => inspectRepo(dir, runCmd));
+	inspectedAll.sort((a, b) => b.lastCommitEpoch - a.lastCommitEpoch || a.name.localeCompare(b.name));
+	const inspected = inspectedAll.slice(0, MAX_REPOS);
+	const selectionOmitted = Math.max(0, inspectedAll.length - inspected.length);
+	const scan: SpawnScanSummary = {
+		candidates: candidateScan.paths.length,
+		inspected: inspectedAll.length,
+		selected: inspected.length,
+		omitted: selectionOmitted,
+		truncated: candidateScan.truncated || selectionOmitted > 0,
+		discoveryTruncated: candidateScan.truncated,
+	};
 
-	const employeeName = parsed.employeeName ?? (lang === "ko" ? "가재사원" : "Gajae");
+	const rawEmployeeName = parsed.employeeName ?? (lang === "ko" ? "가재사원" : "Gajae");
+	const employeeName =
+		encodeUntrustedInline(rawEmployeeName, { maxLength: 80, allowSpaces: true }) ||
+		(lang === "ko" ? "가재사원" : "Gajae");
 	const roleTitle = inferRole(inspected, lang);
 	const suggestedMonitors = buildSuggestedMonitors(inspected, lang);
 	const baseProfile = {
@@ -547,7 +812,7 @@ export async function runSpawn(args: readonly string[], options: RunSpawnOptions
 		[join(workspaceDir, "AGENTS.md"), renderAgentsMarkdown(profile)],
 		[
 			join(workspaceDir, "spawn-plan.json"),
-			`${JSON.stringify({ generatedAt: new Date().toISOString(), profile }, null, "\t")}\n`,
+			`${JSON.stringify({ generatedAt: new Date().toISOString(), scan, profile }, null, "\t")}\n`,
 		],
 	];
 
@@ -561,22 +826,32 @@ export async function runSpawn(args: readonly string[], options: RunSpawnOptions
 		await chmod(workspaceDir, 0o700);
 		for (const [filePath, content] of plannedFiles) {
 			const isPlanFile = filePath.endsWith("spawn-plan.json");
-			if (!parsed.force && !isPlanFile && (await exists(filePath))) {
-				// Preserve existing customized persona files unless --force is explicitly passed.
-				// If reading fails for any reason other than ENOENT (e.g. EACCES), skip rather than overwriting.
-				let shouldSkip = true;
-				try {
-					const existing = await readFile(filePath, "utf8");
-					shouldSkip = existing.trim().length > 0;
-				} catch (err) {
-					const code = (err as NodeJS.ErrnoException | undefined)?.code;
-					shouldSkip = code !== "ENOENT";
-				}
-				if (shouldSkip) {
+			if (!parsed.force && !isPlanFile) {
+				const entry = await lstatEntry(filePath);
+				if (entry?.isSymbolicLink()) {
+					// Preserve symlinked persona files, including dangling links and links to empty targets.
 					skipped.push(filePath);
 					continue;
 				}
+				if (entry) {
+					// Preserve existing customized persona files unless --force is explicitly passed.
+					// If reading fails for any reason other than ENOENT (e.g. EACCES), skip rather than overwriting.
+					let shouldSkip = true;
+					try {
+						const existing = await readFile(filePath, "utf8");
+						shouldSkip = existing.trim().length > 0;
+					} catch (err) {
+						const code = (err as NodeJS.ErrnoException | undefined)?.code;
+						shouldSkip = code !== "ENOENT";
+					}
+					if (shouldSkip) {
+						skipped.push(filePath);
+						continue;
+					}
+				}
 			}
+			// With --force, writeAtomicFile renames a temp file over the path. POSIX rename
+			// replaces a symlink entry itself and never writes through to its target.
 			await writeAtomicFile(filePath, content);
 			written.push(filePath);
 		}
@@ -587,6 +862,7 @@ export async function runSpawn(args: readonly string[], options: RunSpawnOptions
 		workspaceDir,
 		written,
 		skipped,
+		scan,
 		dryRun: parsed.dryRun,
 	};
 
@@ -604,18 +880,21 @@ export async function runSpawn(args: readonly string[], options: RunSpawnOptions
 		`  Runtimes:  ${profile.detectedRuntimes.length > 0 ? profile.detectedRuntimes.join(", ") : "none detected"}` +
 			` · adapters: ${profile.configuredAdapters.length > 0 ? profile.configuredAdapters.join(", ") : "not yet configured"}`,
 	);
-	log(`  Repos (${profile.repos.length}):`);
+	const truncationNote = scan.truncated
+		? ` — truncated${scan.discoveryTruncated ? " during discovery" : ""}; omitted ${scan.omitted}${scan.discoveryTruncated ? "+ additional candidates" : ""}`
+		: "";
+	log(`  Repos (${profile.repos.length}${truncationNote}):`);
 	for (const repo of profile.repos.slice(0, 5)) {
 		const stack = repo.stacks.length > 0 ? ` [${repo.stacks.join("/")}]` : "";
-		const dirty = repo.dirtyCount > 0 ? ` (${repo.dirtyCount} dirty)` : "";
-		log(`    • ${repo.name}${stack}${dirty} — ${repo.path}`);
+		log(`    • ${repo.name}${stack} — ${repo.path}`);
 	}
 	if (profile.repos.length === 0) {
 		log("    • (none found — pass --scan-dir <path> to include your code folder)");
 	}
-	log(`  Suggested proactive monitors (${profile.suggestedMonitors.length}):`);
+	log(`  Suggested proactive monitors (${profile.suggestedMonitors.length}; suggestions only, not installed):`);
 	for (const monitor of profile.suggestedMonitors) {
-		log(`    • ${monitor.name} (${monitor.schedule}) — ${monitor.rationale}`);
+		const schedule = monitor.spec.trigger.kind === "cron" ? monitor.spec.trigger.schedule : monitor.spec.trigger.kind;
+		log(`    • ${monitor.spec.name} (${schedule}) — ${monitor.rationale}`);
 	}
 	if (!parsed.dryRun) {
 		for (const file of written) log(`  wrote ${file}`);

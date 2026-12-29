@@ -41,6 +41,17 @@ The `gajaeway up` command:
 - Validates tokens against each platform API
 - Reports next steps (daemon start, service installation, etc.)
 
+## Agent-to-Employee onboarding
+
+`gajaeway spawn` scans primary git repositories read-only and writes starter `SOUL.md`, `USER.md`, `AGENTS.md`, and `spawn-plan.json` under `$GAJAEWAY_HOME/workspace`:
+
+```sh
+GAJAEWAY_HOME=~/.gajaeway ./dist/gajaeway spawn --dry-run --lang en
+GAJAEWAY_HOME=~/.gajaeway ./dist/gajaeway spawn --scan-dir ~/code --name Gajae
+```
+
+It never reads `.env` or secret files and never runs repository-local Git config such as `core.fsmonitor`; Git probes are read-only with bounded time and output. At most 12 repositories are selected by most recent commit after bounded discovery, and truncation is reported. Repository names, paths, branches, and GitHub slugs are percent-encoded before entering trusted persona files; commit subjects are omitted. Existing persona files and symlinks (including dangling links and links to empty files) are preserved unless `--force` is passed; `--force` replaces the file entry atomically and never writes through a symlink target. Suggested monitors are suggestions only, not installed; each entry's `spec` is a `MonitorSpec` for `gajaeway monitors add --json '<spec>'`.
+
 ## Production unit
 
 Production runs the compiled standalone binaries. Build them on a machine with Bun:

@@ -99,6 +99,17 @@ Discord·Slack·Telegram의 정적 PNG/JPEG 첨부파일을 모델의 이미지 
 
    Telegram이나 Slack을 사용할 때는 `dist/gajaeway-telegram` 또는 `dist/gajaeway-slack`을 별도로 시작하세요.
 
+### 직원 온보딩 (`gajaeway spawn`)
+
+`gajaeway spawn`은 주요 Git 저장소를 읽기 전용으로 스캔해 `$GAJAEWAY_HOME/workspace`에 페르소나 파일 초안을 작성합니다:
+
+```sh
+./dist/gajaeway spawn --dry-run --lang ko
+./dist/gajaeway spawn --scan-dir ~/code --name 가재
+```
+
+`.env`나 비밀 파일은 읽지 않으며 `core.fsmonitor` 같은 저장소 로컬 Git 설정도 실행하지 않습니다. Git 검사는 시간과 출력이 제한된 읽기 전용 명령으로 수행합니다. 제한된 탐색 후 최대 12개 저장소를 최근 커밋 순으로 선택하며, 잘린 경우 출력과 `--json` 결과에 표시합니다. 저장소 이름·경로·브랜치·GitHub 슬러그는 신뢰되는 페르소나 파일에 쓰기 전에 퍼센트 인코딩되고 커밋 제목은 포함하지 않습니다. 기존 페르소나 파일과 심볼릭 링크(끊어진 링크와 빈 파일을 가리키는 링크 포함)는 `--force` 없이 보존됩니다; `--force`는 파일 항목을 원자적으로 교체하며 심볼릭 링크 대상에 쓰지 않습니다. 추천 모니터는 설치된 것이 아니라 제안이며, 각 항목의 `spec`은 `gajaeway monitors add --json '<spec>'`에 바로 전달한 수 있는 `MonitorSpec`입니다.
+
 ## Discord 봇 토큰 얻기
 
 `gajaeway setup`을 실행하고 Discord를 선택하면 봇 토큰을 얻기 위한 단계별 가이드가 표시됩니다:
