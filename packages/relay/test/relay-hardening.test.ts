@@ -790,7 +790,10 @@ describe("relay durability and envelope acknowledgement", () => {
 	test("caps active pairing sessions, rejects overflow without evicting, and admits new sessions after expiry", async () => {
 		const MAX_PAIRING_SESSIONS = 1024;
 		let clock = 1_700_000_000_000;
-		const relay = await startRelay({ now: () => clock });
+		const relay = await startRelay({
+			now: () => clock,
+			pairingAdmissionLimit: { maxRequestsPerSource: MAX_PAIRING_SESSIONS + 10, windowMs: 60 * 60_000 },
+		});
 		const sessions: Array<{ sessionId: string; pollSecret: string }> = [];
 		for (let i = 0; i < MAX_PAIRING_SESSIONS; i++) {
 			const session = await createSlackSession(relay);
@@ -819,7 +822,9 @@ describe("relay durability and envelope acknowledgement", () => {
 
 	test("existing pairing sessions still complete normally when the cap has been reached", async () => {
 		const MAX_PAIRING_SESSIONS = 1024;
-		const relay = await startRelay();
+		const relay = await startRelay({
+			pairingAdmissionLimit: { maxRequestsPerSource: MAX_PAIRING_SESSIONS + 10, windowMs: 60 * 60_000 },
+		});
 		let first: Awaited<ReturnType<typeof createSlackSession>> | undefined;
 		for (let i = 0; i < MAX_PAIRING_SESSIONS; i++) {
 			const session = await createSlackSession(relay);
@@ -845,6 +850,95 @@ describe("relay durability and envelope acknowledgement", () => {
 		const completed = await pollConnectSession(relay, session.sessionId, session.pollSecret);
 		expect(completed.status).toBe(200);
 		expect(completed.body.status).toBe("completed");
+	});
+
+	test("rate-limits pairing session creation per source before exhausting global pairing slots", async () => {
+		const MAX_REQUESTS_PER_SOURCE = 3;
+		const relay = await startRelay({
+			hostname: "::",
+			pairingAdmissionLimit: { maxRequestsPerSource: MAX_REQUESTS_PER_SOURCE, windowMs: 60_000 },
+		});
+		const port = relay.server.port;
+		const firstSource = `http://127.0.0.1:${port}`;
+		const secondSource = `http://[::1]:${port}`;
+		const createFrom = (base: string, headers: Record<string, string> = {}) =>
+			fetch(`${base}/v1/connect/sessions`, {
+				method: "POST",
+				headers: { "content-type": "application/json", ...headers },
+				body: JSON.stringify({ platform: "slack" }),
+			});
+
+		for (let i = 0; i < MAX_REQUESTS_PER_SOURCE; i++) {
+			expect((await createFrom(firstSource)).status).toBe(201);
+		}
+		const blocked = await createFrom(firstSource);
+		expect(blocked.status).toBe(429);
+		expect(await blocked.json()).toEqual({ error: "too_many_session_requests" });
+		expect(blocked.headers.get("retry-after")).toBeTruthy();
+
+		// Spoofable forwarding headers must not reset or escape the per-source bucket.
+		const spoofed = await createFrom(firstSource, { "x-forwarded-for": "203.0.113.9", "x-real-ip": "203.0.113.9" });
+		expect(spoofed.status).toBe(429);
+
+		// A genuinely different peer address still gets an allocation.
+		expect((await createFrom(secondSource)).status).toBe(201);
+	});
+
+	test("rejects re-verification and duplicate callbacks while the OAuth token exchange is pending", async () => {
+		let exchangeCalls = 0;
+		let resolveExchange!: (response: Response) => void;
+		const relay = await startRelay({
+			fetch: (url) => {
+				if (url !== "https://slack.com/api/oauth.v2.access") return slackOAuthFetch(url);
+				exchangeCalls += 1;
+				return new Promise<Response>((resolve) => {
+					resolveExchange = resolve;
+				});
+			},
+		});
+		const session = await createSlackSession(relay);
+		const origin = new URL(relay.baseUrl).origin;
+		const verifyRes = await submitDeviceCode(session.verificationUrl, session.userCode, origin);
+		expect(verifyRes.status).toBe(302);
+		const cookie = cookiePairFromResponse(verifyRes);
+		const state = new URL(verifyRes.headers.get("location") as string).searchParams.get("state") as string;
+
+		const firstCallback = fetch(
+			`${relay.baseUrl}/v1/oauth/slack/callback?code=oauth-code-1&state=${encodeURIComponent(state)}`,
+			{ headers: { cookie } },
+		);
+		await waitUntil(() => exchangeCalls === 1);
+
+		// While the winning callback awaits Slack, the same code cannot be re-verified and
+		// the consumed state/cookie cannot start a competing exchange.
+		const reverify = await submitDeviceCode(session.verificationUrl, session.userCode, origin);
+		expect(reverify.status).toBe(400);
+		const duplicateCallback = await fetch(
+			`${relay.baseUrl}/v1/oauth/slack/callback?code=oauth-code-2&state=${encodeURIComponent(state)}`,
+			{ headers: { cookie } },
+		);
+		expect(duplicateCallback.status).toBe(400);
+		const polledWhileExchanging = await pollConnectSession(relay, session.sessionId, session.pollSecret);
+		expect(polledWhileExchanging.status).toBe(200);
+		expect(polledWhileExchanging.body).toEqual({ status: "pending" });
+
+		resolveExchange(
+			json(200, {
+				ok: true,
+				access_token: SLACK_BOT_TOKEN,
+				bot_user_id: "U_BOT_1",
+				team: { id: "T_ACME", name: "Acme Team" },
+				authed_user: { id: "U_OWNER_1" },
+			}),
+		);
+		expect((await firstCallback).status).toBe(200);
+		expect(exchangeCalls).toBe(1);
+		const completed = await pollConnectSession(relay, session.sessionId, session.pollSecret);
+		expect(completed.status).toBe(200);
+		expect(completed.body.status).toBe("completed");
+		const credentials = completed.body.credentials as { botToken?: string; workspaceId?: string };
+		expect(credentials.botToken).toBe(SLACK_BOT_TOKEN);
+		expect(credentials.workspaceId).toBe("T_ACME");
 	});
 
 	test("refuses to start without a dedicated relay token secret independent from the Slack signing secret", () => {

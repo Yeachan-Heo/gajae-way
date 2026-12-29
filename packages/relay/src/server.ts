@@ -34,6 +34,16 @@ export interface RelayServerConfig {
 	 */
 	readonly tokenSecret: string;
 	readonly slack?: RelaySlackConfig;
+	/**
+	 * Per-source admission limit for `POST /v1/connect/sessions` keyed on the
+	 * connection's socket peer address (`X-Forwarded-For` is not trusted).
+	 * Kept separate from the global pairing-session cap so a single source cannot
+	 * allocate every pairing slot.
+	 */
+	readonly pairingAdmissionLimit?: {
+		readonly windowMs?: number;
+		readonly maxRequestsPerSource?: number;
+	};
 	readonly fetch?: RelayFetchLike;
 	readonly now?: () => number;
 	/**
@@ -64,7 +74,7 @@ interface PairingSession {
 	/** SHA-256 hash of the HttpOnly browser cookie set by the verification POST. */
 	browserSecretHash?: string;
 	readonly expiresAt: number;
-	status: "pending" | "completed" | "failed" | "claimed";
+	status: "pending" | "exchanging" | "completed" | "failed" | "claimed";
 	credentials?: ClaimedSlackCredentials;
 	error?: string;
 }
@@ -112,6 +122,8 @@ const DEFAULT_SLACK_SCOPES = [
 
 const PAIRING_TTL_MS = 10 * 60_000;
 const MAX_PAIRING_SESSIONS = 1024;
+const DEFAULT_PAIRING_ADMISSION_WINDOW_MS = PAIRING_TTL_MS;
+const DEFAULT_MAX_SESSION_REQUESTS_PER_SOURCE = 32;
 const WS_TICKET_TTL_MS = 60_000;
 const DEFAULT_ACK_TIMEOUT_MS = 2_500;
 const USER_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -149,6 +161,11 @@ function readCookie(header: string | null, name: string): string | undefined {
 
 function hashBrowserSecret(secret: string): string {
 	return createHash("sha256").update(secret, "utf8").digest("hex");
+}
+
+function normalizeClientAddress(address: string): string {
+	const lower = address.toLowerCase();
+	return lower.startsWith("::ffff:") ? lower.slice(7) : lower;
 }
 
 function isLoopbackHostname(hostname: string): boolean {
@@ -225,6 +242,15 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 	}
 
 	const ackTimeoutMs = config.ackTimeoutMs ?? DEFAULT_ACK_TIMEOUT_MS;
+	const admissionWindowMs = config.pairingAdmissionLimit?.windowMs ?? DEFAULT_PAIRING_ADMISSION_WINDOW_MS;
+	const admissionMaxRequests =
+		config.pairingAdmissionLimit?.maxRequestsPerSource ?? DEFAULT_MAX_SESSION_REQUESTS_PER_SOURCE;
+	if (!Number.isFinite(admissionWindowMs) || admissionWindowMs <= 0) {
+		throw new Error("pairingAdmissionLimit.windowMs must be a positive number");
+	}
+	if (!Number.isInteger(admissionMaxRequests) || admissionMaxRequests <= 0) {
+		throw new Error("pairingAdmissionLimit.maxRequestsPerSource must be a positive integer");
+	}
 
 	// All pairing, ticket, and WebSocket connection state is process-local: the relay
 	// supports a single stateful replica only (it does not support horizontal replicas).
@@ -234,6 +260,7 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 	const sockets = new Map<string, Map<string, ServerWebSocket<WsData>>>();
 	const inflightAcks = new Map<string, InflightAck>();
 	const ackedEnvelopes: string[] = [];
+	const admissionBySource = new Map<string, { count: number; resetsAt: number }>();
 
 	const pruneExpired = (): void => {
 		const ts = now();
@@ -244,6 +271,9 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 			}
 		}
 		for (const [id, ticket] of tickets) if (ticket.expiresAt <= ts) tickets.delete(id);
+		for (const [source, window] of admissionBySource) {
+			if (window.resetsAt <= ts) admissionBySource.delete(source);
+		}
 	};
 
 	/**
@@ -361,6 +391,26 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 				if (!config.slack || !tokenSecret) {
 					return jsonResponse(503, { error: "slack_not_configured" });
 				}
+				const requestIp = currentServer.requestIP(request)?.address;
+				const admissionSource = requestIp ? normalizeClientAddress(requestIp) : "unknown";
+				const admissionTs = now();
+				let admission = admissionBySource.get(admissionSource);
+				if (!admission || admission.resetsAt <= admissionTs) {
+					admission = { count: 0, resetsAt: admissionTs + admissionWindowMs };
+					admissionBySource.set(admissionSource, admission);
+				}
+				if (admission.count >= admissionMaxRequests) {
+					const retryAfter = Math.max(1, Math.ceil((admission.resetsAt - admissionTs) / 1000));
+					return new Response(JSON.stringify({ error: "too_many_session_requests" }), {
+						status: 429,
+						headers: {
+							"content-type": "application/json; charset=utf-8",
+							"cache-control": "no-store",
+							"retry-after": String(retryAfter),
+						},
+					});
+				}
+				admission.count += 1;
 				if (sessions.size >= MAX_PAIRING_SESSIONS) {
 					return jsonResponse(429, { error: "too_many_pairing_sessions" });
 				}
@@ -395,7 +445,9 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 				if (!bearer || !constantTimeEqual(bearer, session.pollSecret)) {
 					return jsonResponse(401, { error: "unauthorized" });
 				}
-				if (session.status === "pending") return jsonResponse(200, { status: "pending" });
+				if (session.status === "pending" || session.status === "exchanging") {
+					return jsonResponse(200, { status: "pending" });
+				}
 				if (session.status === "failed") {
 					if (session.oauthState) sessionsByOAuthState.delete(session.oauthState);
 					sessions.delete(sessionId);
@@ -529,6 +581,10 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 					session.error = oauthError ?? "missing_code";
 					return htmlResponse(400, "Slack authorization cancelled", `Slack returned: ${session.error}`);
 				}
+				// Atomically claim the session before awaiting the upstream token exchange so
+				// a concurrent callback or code re-verification cannot start a second exchange
+				// and overwrite the credentials handed to the CLI.
+				session.status = "exchanging";
 				const redirectUri = `${baseUrl()}/v1/oauth/slack/callback`;
 				const form = new URLSearchParams({
 					client_id: config.slack.clientId,
@@ -549,6 +605,9 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 					session.status = "failed";
 					session.error = "token_exchange_failed";
 					return htmlResponse(502, "Slack OAuth failed", "Could not exchange OAuth code (token_exchange_failed).");
+				}
+				if (session.status !== "exchanging") {
+					return htmlResponse(410, "Session expired", "This gajae-way connect session expired while authorizing.");
 				}
 				const payload = (await exchange.json().catch(() => ({}))) as Record<string, unknown>;
 				if (!exchange.ok || payload.ok !== true || typeof payload.access_token !== "string") {
