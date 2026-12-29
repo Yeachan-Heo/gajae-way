@@ -62,6 +62,8 @@ export interface UpOptions extends Omit<RunSetupOptions, "home"> {
 	readonly probeGateway?: (socketPath: string) => Promise<boolean>;
 	/** Test seam for spawning detached background processes; returns the child PID when known. */
 	readonly spawnDetached?: (spec: UpSpawnSpec) => Promise<number | undefined> | number | undefined;
+	/** Test seam for verifying a persisted PID still belongs to its recorded gajae-way process. */
+	readonly verifyProcess?: (proc: TrackedUpProcess) => Promise<boolean> | boolean;
 	/** Test seam for sleeping. */
 	readonly sleep?: (ms: number) => Promise<void>;
 }
@@ -72,6 +74,8 @@ export interface DownOptions {
 	readonly log?: (line: string) => void;
 	/** Test seam for sending graceful `gateway.shutdown` over the daemon socket. */
 	readonly shutdownGateway?: (socketPath: string) => Promise<boolean>;
+	/** Test seam for verifying a persisted PID still belongs to its recorded gajae-way process. */
+	readonly verifyProcess?: (proc: TrackedUpProcess) => Promise<boolean> | boolean;
 	/** Test seam for sending signals to tracked PIDs. */
 	readonly killPid?: (pid: number, signal: NodeJS.Signals) => void;
 }
@@ -289,6 +293,27 @@ async function readTrackedPids(home: string): Promise<TrackedUpProcess[]> {
 	}
 }
 
+async function defaultVerifyProcess(proc: TrackedUpProcess): Promise<boolean> {
+	try {
+		const child = Bun.spawn(["ps", "-p", String(proc.pid), "-o", "command="], {
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "ignore",
+		});
+		const [stdout, exitCode] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+		if (exitCode !== 0) return false;
+		const cmdline = stdout.trim();
+		if (cmdline.length === 0) return false;
+		const binName = basename(proc.cmd);
+		if (binName.length > 0 && !cmdline.includes(binName)) return false;
+		if (proc.role === "broker" && !/\bbroker\b/.test(cmdline)) return false;
+		if (proc.role === "daemon" && !/\bdaemon\b/.test(cmdline)) return false;
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 async function defaultShutdownGateway(socketPath: string): Promise<boolean> {
 	try {
 		const client = await GajaewayClient.connectSocket(socketPath, {
@@ -325,6 +350,7 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 	const sleep = options.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
 	const probeGateway = options.probeGateway ?? defaultProbeGateway;
 	const spawnDetached = options.spawnDetached ?? defaultSpawnDetached;
+	const verifyProcess = options.verifyProcess ?? defaultVerifyProcess;
 	const setupRunner = options.runSetupFn ?? runSetup;
 	const spawnRunner = options.runSpawnFn ?? runSpawn;
 
@@ -398,21 +424,35 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 	await chmod(logsDir, 0o700);
 
 	const childEnv: NodeJS.ProcessEnv = { ...env, GAJAEWAY_HOME: options.home };
-	const tracked: TrackedUpProcess[] = [];
+	// Reconcile any surviving detached processes (e.g. broker/adapters still alive after a daemon crash)
+	// so restarting the stack never drops ownership or spawns duplicates of already-running roles.
+	const trackedByRole = new Map<string, TrackedUpProcess>();
+	for (const prev of await readTrackedPids(options.home)) {
+		if (await verifyProcess(prev)) {
+			trackedByRole.set(prev.role, prev);
+		}
+	}
 
 	log("Starting broker, gateway daemon, and adapters...");
-	const brokerPid = await spawnDetached({
-		cmd: gatewayBinary,
-		args: ["broker"],
-		env: childEnv,
-		logPath: join(logsDir, "broker.log"),
-		cwd,
-	});
-	if (brokerPid !== undefined) {
-		tracked.push({ role: "broker", pid: brokerPid, cmd: gatewayBinary, startedAt: new Date().toISOString() });
-		await writeTrackedPids(options.home, tracked);
+	if (!trackedByRole.has("broker")) {
+		const brokerPid = await spawnDetached({
+			cmd: gatewayBinary,
+			args: ["broker"],
+			env: childEnv,
+			logPath: join(logsDir, "broker.log"),
+			cwd,
+		});
+		if (brokerPid !== undefined) {
+			trackedByRole.set("broker", {
+				role: "broker",
+				pid: brokerPid,
+				cmd: gatewayBinary,
+				startedAt: new Date().toISOString(),
+			});
+			await writeTrackedPids(options.home, [...trackedByRole.values()]);
+		}
+		if (brokerSettleMs > 0) await sleep(brokerSettleMs);
 	}
-	if (brokerSettleMs > 0) await sleep(brokerSettleMs);
 
 	const daemonPid = await spawnDetached({
 		cmd: gatewayBinary,
@@ -422,8 +462,13 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 		cwd,
 	});
 	if (daemonPid !== undefined) {
-		tracked.push({ role: "daemon", pid: daemonPid, cmd: gatewayBinary, startedAt: new Date().toISOString() });
-		await writeTrackedPids(options.home, tracked);
+		trackedByRole.set("daemon", {
+			role: "daemon",
+			pid: daemonPid,
+			cmd: gatewayBinary,
+			startedAt: new Date().toISOString(),
+		});
+		await writeTrackedPids(options.home, [...trackedByRole.values()]);
 	}
 
 	const deadline = Date.now() + timeoutMs;
@@ -444,6 +489,8 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 	}
 
 	for (const adapter of adapters) {
+		const role = `adapter-${adapter}`;
+		if (trackedByRole.has(role)) continue;
 		const adapterBin = await resolveGajaewayBinary(`gajaeway-${adapter}`, {
 			binDir,
 			env,
@@ -458,16 +505,16 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 			cwd,
 		});
 		if (adapterPid !== undefined) {
-			tracked.push({
-				role: `adapter-${adapter}`,
+			trackedByRole.set(role, {
+				role,
 				pid: adapterPid,
 				cmd: adapterBin,
 				startedAt: new Date().toISOString(),
 			});
 		}
 	}
-	if (tracked.length > 0) {
-		await writeTrackedPids(options.home, tracked);
+	if (trackedByRole.size > 0) {
+		await writeTrackedPids(options.home, [...trackedByRole.values()]);
 	}
 
 	log("\n✓ gajae-way is up!");
@@ -495,6 +542,7 @@ export async function runDown(options: DownOptions): Promise<DownResult> {
 	const log = options.log ?? ((line: string) => console.log(line));
 	const socket = options.socket ?? join(options.home, "gateway.sock");
 	const shutdownGateway = options.shutdownGateway ?? defaultShutdownGateway;
+	const verifyProcess = options.verifyProcess ?? defaultVerifyProcess;
 	const killPid = options.killPid ?? ((pid: number, signal: NodeJS.Signals) => process.kill(pid, signal));
 
 	const daemonStopped = await shutdownGateway(socket);
@@ -509,6 +557,7 @@ export async function runDown(options: DownOptions): Promise<DownResult> {
 	];
 
 	for (const proc of ordered) {
+		if (!(await verifyProcess(proc))) continue;
 		try {
 			killPid(proc.pid, "SIGTERM");
 			stoppedPids.push(proc);

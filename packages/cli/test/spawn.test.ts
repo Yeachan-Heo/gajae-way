@@ -2,7 +2,6 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { chmod, lstat, mkdir, mkdtemp, readFile, readlink, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { validateSpec } from "../../gateway/src/monitors/registry";
 import { SetupError } from "../src/setup";
 import { parseGitHubSlug, parseSpawnArgs, runCommandCaptured, runSpawn } from "../src/spawn";
 
@@ -362,7 +361,16 @@ describe("gajaeway spawn", () => {
 			expect("rationale" in suggested.spec).toBe(false);
 			expect("eventType" in suggested.spec).toBe(false);
 			expect("repoPath" in suggested.spec).toBe(false);
-			expect(() => validateSpec(suggested.spec)).not.toThrow();
+			if (suggested.spec.instruction !== undefined) {
+				expect(suggested.spec.instruction.length).toBeGreaterThan(0);
+			}
+			expect(suggested.spec.trigger).toBeDefined();
+			expect(["cron", "webhook", "watcher"]).toContain(suggested.spec.trigger.kind);
+			if (suggested.spec.trigger.kind === "cron") {
+				expect(suggested.spec.trigger.schedule.length).toBeGreaterThan(0);
+			}
+			expect(suggested.spec.eventTypes.length).toBeGreaterThan(0);
+			expect(suggested.spec.name.length).toBeGreaterThan(0);
 		}
 		expect(logs.join("\n")).toContain("not installed");
 	});

@@ -160,6 +160,7 @@ describe("gajaeway up", () => {
 			home,
 			log: () => {},
 			shutdownGateway: async () => true,
+			verifyProcess: () => true,
 			killPid: (pid, sig) => {
 				killed.push([pid, sig]);
 			},
@@ -205,5 +206,70 @@ describe("gajaeway up", () => {
 		expect(spawned).toEqual([]);
 		expect(res.alreadyRunning).toBe(true);
 		expect(res.adapters).toEqual(["discord"]);
+	});
+
+	test("preserves surviving broker/adapter PIDs across restart and refuses to signal unverified PIDs on down", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-survivor-"));
+		const binDir = await mkdtemp(join(tmpdir(), "gajaeway-up-survivor-bin-"));
+		tempDirs.push(home, binDir);
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		await mkdir(join(home, "workspace"), { recursive: true });
+		await writeFile(join(home, "workspace", "SOUL.md"), "# Existing\n");
+		await writeFile(join(home, "adapter-slack.json"), JSON.stringify({ botToken: "xoxb-1" }));
+		await writeFile(join(binDir, "gajaeway-gateway"), "#!/bin/sh\n", { mode: 0o755 });
+		await writeFile(join(binDir, "gajaeway-slack"), "#!/bin/sh\n", { mode: 0o755 });
+
+		// Pre-populate up-pids.json with a surviving broker (51001), a dead daemon (51002), and a surviving adapter (51003)
+		await writeFile(
+			join(home, "up-pids.json"),
+			JSON.stringify({
+				processes: [
+					{ role: "broker", pid: 51_001, cmd: join(binDir, "gajaeway-gateway"), startedAt: "2026-12-30T00:00:00Z" },
+					{ role: "daemon", pid: 51_002, cmd: join(binDir, "gajaeway-gateway"), startedAt: "2026-12-30T00:00:00Z" },
+					{
+						role: "adapter-slack",
+						pid: 51_003,
+						cmd: join(binDir, "gajaeway-slack"),
+						startedAt: "2026-12-30T00:00:00Z",
+					},
+				],
+			}),
+		);
+
+		const spawned: UpSpawnSpec[] = [];
+		let probeCount = 0;
+		await runUp(["--bin-dir", binDir], {
+			home,
+			brokerSettleMs: 0,
+			pollIntervalMs: 1,
+			sleep: async () => {},
+			log: () => {},
+			probeGateway: async () => ++probeCount >= 2,
+			verifyProcess: (proc) => proc.pid === 51_001 || proc.pid === 51_003,
+			spawnDetached: (spec) => {
+				spawned.push(spec);
+				return 52_002;
+			},
+		});
+
+		// Only the crashed daemon should be respawned; surviving broker & adapter are preserved
+		expect(spawned.map((s) => [s.cmd, ...s.args])).toEqual([[join(binDir, "gajaeway-gateway"), "daemon"]]);
+
+		// On `down`, simulate 51003 being reused by an unrelated process (verifyProcess returns false for 51003)
+		const killed: Array<[number, NodeJS.Signals]> = [];
+		const downRes = await runDown({
+			home,
+			log: () => {},
+			shutdownGateway: async () => true,
+			verifyProcess: (proc) => proc.pid !== 51_003,
+			killPid: (pid, sig) => {
+				killed.push([pid, sig]);
+			},
+		});
+		expect(downRes.daemonStopped).toBe(true);
+		expect(killed).toEqual([
+			[52_002, "SIGTERM"], // replacement daemon
+			[51_001, "SIGTERM"], // preserved surviving broker
+		]);
 	});
 });
