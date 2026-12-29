@@ -31,7 +31,7 @@ import {
 	parseAgyStreamLine,
 	resolveAgyModelAndEffort,
 } from "./agy-stream";
-import { sanitizeDiagnostic } from "./rebind";
+import { sanitizeDiagnostic, sanitizeDiagnosticDetail } from "./rebind";
 import {
 	isSilentReply,
 	PromptSubmissionDeadlineExpiredError,
@@ -1324,7 +1324,9 @@ export class AgySessionPort implements SessionPort {
 				timeoutMs: 120_000,
 				priority: "background",
 			});
-			if (result.exitCode !== 0) return { status: "failed", code: `exit_${result.exitCode}`, answered: true };
+			const detail = sanitizeDiagnosticDetail(result.stderr || result.stdout, 200);
+			if (result.exitCode !== 0)
+				return { status: "failed", code: `exit_${result.exitCode}`, ...(detail ? { detail } : {}), answered: true };
 		} catch (error) {
 			return {
 				status: "failed",
@@ -1333,7 +1335,7 @@ export class AgySessionPort implements SessionPort {
 			};
 		}
 		this.#invalidateContextUsage(input.sessionId);
-		return { status: "succeeded", answered: true };
+		return { status: "succeeded", answered: true, effectUnverified: true };
 	}
 
 	checkStalls(now = this.#now()): void {
