@@ -8,7 +8,7 @@
 
 ### Features
 - **gateway**: Add pluggable Antigravity CLI (`agy` ≥ 1.6.0) runtime engine (`engine: "gjc" | "agy"`) with attached/detached server modes, per-turn stream-json transport, live `/model` switching, broker authority cutover, and full Slack/Discord/Telegram parity (#1009, #1073)
-- **onboarding**: Add 1-click Slack App Manifest setup (`gajaeway setup --slack-manifest [--open]`), browser opener helper, and hosted OAuth + WebSocket relay (`gajaeway connect slack|discord`, private `@gajae-gateway/relay`, and `adapter-slack` relay transport) (#1076)
+- **onboarding**: Add 1-click Slack App Manifest setup (`gajaeway setup --slack-manifest [--open]`), browser opener helper, and hosted OAuth + WebSocket relay (`gajaeway connect slack`, private `@gajae-gateway/relay`, and `adapter-slack` relay transport) (#1076)
 - **docs**: Reposition `README.md` and `README.ko.md` around *Agent to Employee* — work-first team agent, plain-Markdown memory, and portable runtime backends (#1074)
 - **gateway**: Add opt-in, duplicate-safe automatic mirroring of a thread-root summon's finished answer to its parent channel root (`threadSummonMirror`), through the ordinary cross-post ledger
 
