@@ -1067,6 +1067,7 @@ export class MonitorPropagator {
 		}
 		this.#reconciling = true;
 		try {
+			this.#coalesceDedupeRecoverySlots();
 			// Legacy split-state repair: a crash between ledger confirm and batch
 			// settlement (pre-atomic path) can leave confirmed deliveries with
 			// authored events. Repair them deterministically on startup.
@@ -1330,6 +1331,71 @@ export class MonitorPropagator {
 			}
 		} finally {
 			this.#reconciling = false;
+		}
+	}
+
+	/**
+	 * Dedupe monitors inspect state rather than count ticks. A restart can recover
+	 * multiple unattempted scheduled slots that base admitted before its burst
+	 * timer ran; coalesce those persisted rows onto the newest scheduled slot for
+	 * that monitor and event type (open or already terminal, never a skipped slot)
+	 * before recovery dispatches any of them. Rows with pointer, lease, output,
+	 * settlement, failure, attempt, batch, or non-admitted stage evidence are
+	 * preserved by the store transition and still follow their normal recovery path.
+	 */
+	#coalesceDedupeRecoverySlots(): void {
+		const now = this.#now();
+		const buffered = new Set<string>();
+		for (const batch of this.#batches.values()) for (const eventId of batch.eventIds) buffered.add(eventId);
+		const groups = new Map<string, MonitorEventDbRow[]>();
+		for (const row of this.#database.monitors.eventsOpen()) {
+			const monitor = this.#registry.get(row.monitor_id);
+			if (monitor?.trigger.kind !== "cron" || monitor.burstPolicy !== "dedupe") continue;
+			if (!this.#database.monitors.isScheduledSlot(row)) continue;
+			const key = `${row.monitor_id}\u0000${row.event_type}`;
+			const group = groups.get(key);
+			if (group) group.push(row);
+			else groups.set(key, [row]);
+		}
+		const { skippedRows, recoveredSkips } = this.#database.transaction((tx) => {
+			const rows: MonitorEventDbRow[] = [];
+			const skips = new Map<string, { readonly monitorId: string; count: number; oldest: string; newest: string }>();
+			for (const group of groups.values()) {
+				const first = group[0];
+				if (!first) continue;
+				const newest = this.#database.monitors.newestScheduledSlot(first.monitor_id, first.event_type);
+				if (!newest) continue;
+				for (const row of group) {
+					if (row.event_id === newest.event_id) continue;
+					if (buffered.has(row.event_id) || this.#inFlight.has(row.event_id)) continue;
+					if (!this.#database.monitors.eventSkipAdmittedForNewerSlot(tx, row.event_id, newest.event_id, now)) continue;
+					const updated = this.#database.monitors.eventGet(row.event_id);
+					if (updated) rows.push(updated);
+					const skip = skips.get(row.monitor_id);
+					if (!skip)
+						skips.set(row.monitor_id, {
+							monitorId: row.monitor_id,
+							count: 1,
+							oldest: row.fired_at,
+							newest: row.fired_at,
+						});
+					else {
+						skip.count += 1;
+						if (Date.parse(row.fired_at) < Date.parse(skip.oldest)) skip.oldest = row.fired_at;
+						if (Date.parse(row.fired_at) > Date.parse(skip.newest)) skip.newest = row.fired_at;
+					}
+				}
+			}
+			const recordedAt = new Date(now).toISOString();
+			for (const [monitorId, { count, oldest, newest }] of skips)
+				this.#registry.recordCronSkipInTransaction(tx, monitorId, { count, oldest, newest }, recordedAt);
+			return { skippedRows: rows, recoveredSkips: skips };
+		});
+		for (const row of skippedRows) this.#emitStage(row, "skipped");
+		for (const [, skip] of recoveredSkips) {
+			console.error(
+				`monitor_slots_skipped monitor=${skip.monitorId} count=${skip.count} oldest=${skip.oldest} newest=${skip.newest}`,
+			);
 		}
 	}
 
