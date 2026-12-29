@@ -2365,19 +2365,16 @@ async function handleRequest(
 			if (params.platform === "discord" && connection.adapterThreadRootReconciliation && !params.complete) {
 				const remaining = runtime.personaSessions.pendingLegacyDiscordRoots(params.cursor);
 				const page: PendingLegacyThreadRoot[] = [];
-				for (let index = 0; index < remaining.length; index++) {
-					const root = remaining[index] as PendingLegacyThreadRoot;
+				const envelope: AdapterRecoveryResult = { recorded: true, pendingThreadRoots: [], nextCursor: "" };
+				const envelopeBytes = Buffer.byteLength(
+					JSON.stringify({ v: PROFILE_VERSION, type: "response", id: request.id, result: envelope }),
+				);
+				// Sized incrementally: re-serializing the page per root would stall the event loop on a large inbox.
+				let rootBytes = 0;
+				for (const root of remaining) {
+					rootBytes += Buffer.byteLength(JSON.stringify(root)) + 1;
+					if (envelopeBytes + rootBytes + Buffer.byteLength(root.messageId) > MAX_FRAME_BYTES) break;
 					page.push(root);
-					const trialResult: AdapterRecoveryResult = {
-						recorded: true,
-						pendingThreadRoots: page,
-						...(index + 1 < remaining.length ? { nextCursor: root.messageId } : {}),
-					};
-					const trialFrame = { v: PROFILE_VERSION, type: "response" as const, id: request.id, result: trialResult };
-					if (Buffer.byteLength(JSON.stringify(trialFrame)) > MAX_FRAME_BYTES) {
-						page.pop();
-						break;
-					}
 				}
 				if (remaining.length > 0 && page.length === 0)
 					throw new ProtocolError("verb_failed", "pending legacy root query cannot fit one frame");
