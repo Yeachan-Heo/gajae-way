@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -501,6 +501,74 @@ test("marker-less daemon drain is recognized from a prior serving observation an
 	const stalled = await probeGatewayStatus(socketPath, directory, 1_000);
 	expect(stalled.ok).toBe(false);
 	expect(stalled.error).toContain("gateway starting probe timed out");
+});
+
+test("status probe reports a socket permission error instead of inferring stopping", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-cli-status-permission-"));
+	lease = await acquireLease(directory, "gateway");
+	const owner = await readLeaseOwner(directory, "gateway");
+	if (!owner) throw new Error("missing lease owner");
+	const socketPath = join(directory, "gateway.sock");
+	const listener = Bun.listen({
+		unix: socketPath,
+		socket: {
+			open() {},
+			data() {},
+		},
+	});
+	try {
+		await writeGatewayServingMarker(directory, {
+			pid: owner.pid,
+			token: owner.token,
+			startedAt: owner.startedAt,
+			observedAtMs: Date.now(),
+		});
+		await chmod(socketPath, 0o000);
+		await expect(readGatewayStatus(socketPath, directory)).rejects.toThrow(/gateway socket connect permission denied/);
+		const probe = await probeGatewayStatus(socketPath, directory, 100);
+		expect(probe.ok).toBe(false);
+		expect(probe.error).toMatch(/permission denied.*(?:EACCES|EPERM)|(?:EACCES|EPERM)/);
+	} finally {
+		await chmod(socketPath, 0o600).catch(() => {});
+		listener.stop(true);
+	}
+});
+
+test("CLI status exits with a permission error when gateway.sock connect is denied", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-cli-status-permission-e2e-"));
+	lease = await acquireLease(directory, "gateway");
+	const socketPath = join(directory, "gateway.sock");
+	const cli = join(import.meta.dir, "../src/main.ts");
+	const cwd = join(import.meta.dir, "../../..");
+	const env = { ...process.env, GAJAEWAY_HOME: directory };
+	const listener = Bun.listen({
+		unix: socketPath,
+		socket: {
+			open() {},
+			data() {},
+		},
+	});
+	try {
+		await chmod(socketPath, 0o000);
+		const status = Bun.spawn([process.execPath, cli, "--socket", socketPath, "status"], {
+			cwd,
+			env,
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [stdout, stderr, code] = await Promise.all([
+			new Response(status.stdout).text(),
+			new Response(status.stderr).text(),
+			status.exited,
+		]);
+		expect(code, stderr).toBe(1);
+		expect(stdout).toBe("");
+		expect(stderr).toContain("gateway socket connect permission denied");
+		expect(stderr).toMatch(/EACCES|EPERM/);
+	} finally {
+		await chmod(socketPath, 0o600).catch(() => {});
+		listener.stop(true);
+	}
 });
 
 test("healthcheck restarts on the second consecutive failure, then applies cooldown and circuit breaker", () => {
