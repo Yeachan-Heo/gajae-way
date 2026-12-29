@@ -454,7 +454,7 @@ export async function writePrivateFile(path: string, contents: string): Promise<
 	}
 }
 
-async function readJsonObject(path: string): Promise<Record<string, unknown> | undefined> {
+export async function readJsonObject(path: string): Promise<Record<string, unknown> | undefined> {
 	let text: string;
 	try {
 		text = await readFile(path, "utf8");
@@ -785,13 +785,20 @@ export interface AppliedSetup {
  * leaves the other adapters and every unrelated config field untouched.
  * All inputs are read and parsed before the first write.
  */
-export async function applySetup(options: ApplySetupOptions): Promise<AppliedSetup> {
-	const { home, tokens } = options;
-	const secretsDir = join(home, "secrets");
-	const configPath = join(home, "config.json");
-	const adapterPath = (platform: SetupPlatform) => join(home, `adapter-${platform}.json`);
-	const existingConfig = await readJsonObject(configPath);
-	const mergedEngine = options.engine ?? existingConfig?.engine ?? "gjc";
+/**
+ * Validates that preserving `existingConfig` under the effective engine (`gjc` or `agy`)
+ * produces a bootable gateway configuration before any files are modified.
+ * Returns the validated `agy.executable` path when it should be persisted.
+ */
+export async function validateEngineConfigTransition(input: {
+	readonly home: string;
+	readonly configPath: string;
+	readonly existingConfig: Record<string, unknown> | undefined;
+	readonly engine?: SetupEngine;
+	readonly env?: NodeJS.ProcessEnv;
+}): Promise<{ readonly agyExecutableToPersist?: string }> {
+	const { home, configPath, existingConfig } = input;
+	const mergedEngine = input.engine ?? existingConfig?.engine ?? "gjc";
 	const existingServiceTier = existingConfig?.serviceTier;
 	if (
 		mergedEngine === "agy" &&
@@ -815,12 +822,27 @@ export async function applySetup(options: ApplySetupOptions): Promise<AppliedSet
 			);
 		}
 	}
-	let agyExecutableToPersist: string | undefined;
 	if (mergedEngine === "agy") {
-		const executable = await resolveAgySetupExecutable(existingConfig, options.env ?? process.env);
+		const executable = await resolveAgySetupExecutable(existingConfig, input.env ?? process.env);
 		if (executable.error !== undefined) throw new SetupError(executable.error);
-		if (executable.persist) agyExecutableToPersist = executable.executable;
+		if (executable.persist) return { agyExecutableToPersist: executable.executable };
 	}
+	return {};
+}
+
+export async function applySetup(options: ApplySetupOptions): Promise<AppliedSetup> {
+	const { home, tokens } = options;
+	const secretsDir = join(home, "secrets");
+	const configPath = join(home, "config.json");
+	const adapterPath = (platform: SetupPlatform) => join(home, `adapter-${platform}.json`);
+	const existingConfig = await readJsonObject(configPath);
+	const { agyExecutableToPersist } = await validateEngineConfigTransition({
+		home,
+		configPath,
+		existingConfig,
+		engine: options.engine,
+		env: options.env,
+	});
 	const existingAdapters = new Map<SetupPlatform, Record<string, unknown> | undefined>();
 	for (const platform of SETUP_PLATFORMS)
 		if (tokens[platform]) existingAdapters.set(platform, await readJsonObject(adapterPath(platform)));
@@ -857,18 +879,25 @@ export async function applySetup(options: ApplySetupOptions): Promise<AppliedSet
 	}
 	for (const [platform, references] of adapterConfigs) {
 		const path = adapterPath(platform);
-		await writePrivateFile(
-			path,
-			`${JSON.stringify({ ...existingAdapters.get(platform), ...references }, null, "\t")}\n`,
-		);
+		const existingAdapter = existingAdapters.get(platform);
+		// Switching Slack back to direct Socket Mode (appTokenFile) must remove any
+		// prior hosted relay section because the two transport modes are mutually exclusive.
+		const mergedAdapter =
+			platform === "slack" && existingAdapter
+				? (({ relay: _dropRelay, ...rest }) => ({ ...rest, ...references }))(existingAdapter)
+				: { ...existingAdapter, ...references };
+		await writePrivateFile(path, `${JSON.stringify(mergedAdapter, null, "\t")}\n`);
 		written.push(path);
 	}
 
 	const base = existingConfig ?? { schemaVersion: 1 };
-	const previousCredentials =
+	const rawPreviousCredentials =
 		typeof base.credentials === "object" && base.credentials !== null && !Array.isArray(base.credentials)
 			? (base.credentials as Record<string, unknown>)
 			: {};
+	const previousCredentials = tokens.slack
+		? (({ "slack-relay": _dropSlackRelay, ...rest }) => rest)(rawPreviousCredentials)
+		: rawPreviousCredentials;
 	const previousAllowlist = Array.isArray(base.mentionAllowlist)
 		? base.mentionAllowlist.filter((id): id is string => typeof id === "string")
 		: [];

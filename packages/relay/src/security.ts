@@ -1,6 +1,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 
 export const SLACK_SIGNATURE_MAX_AGE_SECONDS = 300;
+export const RELAY_TOKEN_PREFIX = "gwrelay_v1.";
 
 export function randomToken(prefix: string, byteLength = 24): string {
 	return `${prefix}${randomBytes(byteLength).toString("base64url")}`;
@@ -39,4 +40,53 @@ export function extractBearerToken(authorization: string | null): string | undef
 	if (!authorization) return undefined;
 	const match = /^Bearer\s+(\S+)$/i.exec(authorization.trim());
 	return match?.[1];
+}
+
+export interface RelayTokenClaims {
+	readonly platform: "slack";
+	readonly workspaceId: string;
+	readonly iat: number;
+}
+
+/**
+ * Signs a stateless, restart-safe relay bearer token (`gwrelay_v1.<payload>.<sig>`).
+ * Because verification depends only on `tokenSecret`, workspaces remain connected
+ * across relay restarts, redeploys, and horizontal replicas without re-running OAuth.
+ */
+export function signRelayToken(
+	claims: { readonly platform: "slack"; readonly workspaceId: string; readonly iat?: number },
+	tokenSecret: string,
+): string {
+	const payload = Buffer.from(
+		JSON.stringify({
+			p: claims.platform,
+			w: claims.workspaceId,
+			i: claims.iat ?? Math.floor(Date.now() / 1000),
+		}),
+		"utf8",
+	).toString("base64url");
+	const sig = createHmac("sha256", tokenSecret).update(`${RELAY_TOKEN_PREFIX}${payload}`, "utf8").digest("base64url");
+	return `${RELAY_TOKEN_PREFIX}${payload}.${sig}`;
+}
+
+export function verifyRelayToken(token: string, tokenSecret: string): RelayTokenClaims | undefined {
+	if (!token.startsWith(RELAY_TOKEN_PREFIX)) return undefined;
+	const body = token.slice(RELAY_TOKEN_PREFIX.length);
+	const dot = body.indexOf(".");
+	if (dot <= 0 || dot === body.length - 1 || body.indexOf(".", dot + 1) !== -1) return undefined;
+	const payload = body.slice(0, dot);
+	const sig = body.slice(dot + 1);
+	const expected = createHmac("sha256", tokenSecret)
+		.update(`${RELAY_TOKEN_PREFIX}${payload}`, "utf8")
+		.digest("base64url");
+	if (!constantTimeEqual(expected, sig)) return undefined;
+	try {
+		const decoded = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as Record<string, unknown>;
+		if (decoded.p !== "slack") return undefined;
+		if (typeof decoded.w !== "string" || decoded.w.length === 0) return undefined;
+		if (typeof decoded.i !== "number" || !Number.isFinite(decoded.i)) return undefined;
+		return { platform: "slack", workspaceId: decoded.w, iat: decoded.i };
+	} catch {
+		return undefined;
+	}
 }

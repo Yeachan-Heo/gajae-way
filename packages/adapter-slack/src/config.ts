@@ -158,6 +158,10 @@ export async function loadSlackAdapterConfig(
 	} as LoadedSlackAdapterConfig;
 }
 
+function isLoopbackHost(hostname: string): boolean {
+	return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1" || hostname === "[::1]";
+}
+
 async function loadRelayConfig(raw: unknown, configPath: string): Promise<LoadedSlackRelayConfig> {
 	if (!isObject(raw)) {
 		throw new SlackAdapterStartupError("Slack adapter relay must be an object with url and tokenFile.");
@@ -168,12 +172,17 @@ async function loadRelayConfig(raw: unknown, configPath: string): Promise<Loaded
 	let normalizedUrl: string;
 	try {
 		const parsed = new URL(raw.url.trim());
-		if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-			throw new Error("bad protocol");
+		if (parsed.protocol === "https:") {
+			normalizedUrl = parsed.toString().replace(/\/+$/, "");
+		} else if (parsed.protocol === "http:" && isLoopbackHost(parsed.hostname)) {
+			normalizedUrl = parsed.toString().replace(/\/+$/, "");
+		} else {
+			throw new Error("remote plaintext http");
 		}
-		normalizedUrl = parsed.toString().replace(/\/+$/, "");
 	} catch {
-		throw new SlackAdapterStartupError("Slack adapter relay url must be a valid http:// or https:// URL.");
+		throw new SlackAdapterStartupError(
+			"Slack adapter relay url must use https:// (http:// is permitted only for loopback hosts).",
+		);
 	}
 	if (typeof raw.tokenFile !== "string" || raw.tokenFile.trim() === "") {
 		throw new SlackAdapterStartupError("Slack adapter relay requires a non-empty tokenFile.");
