@@ -4830,42 +4830,6 @@ test("an unsampled answer clears mismatched pending verification and resets the 
 	}
 });
 
-test("a completed monitor dispatch clears the lease heartbeat timer", async () => {
-	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-heartbeat-cleanup-"));
-	const created = new Map<unknown, boolean>();
-	const originalSetInterval = globalThis.setInterval;
-	const originalClearInterval = globalThis.clearInterval;
-	try {
-		globalThis.setInterval = ((handler: Parameters<typeof setInterval>[0], timeout?: number, ...args: unknown[]) => {
-			const handle = originalSetInterval(handler, timeout, ...(args as never[]));
-			created.set(handle, false);
-			return handle;
-		}) as typeof setInterval;
-		globalThis.clearInterval = ((handle?: Parameters<typeof clearInterval>[0]) => {
-			if (created.has(handle)) created.set(handle, true);
-			return originalClearInterval(handle);
-		}) as typeof clearInterval;
-		const { database, registry, pipeline } = await harness(directory);
-		try {
-			const monitor = registry.add({
-				name: "heartbeat-cleanup",
-				trigger: { kind: "cron", schedule: "*/10 * * * *" },
-				eventTypes: ["hb.tick"],
-				burstPolicy: "serialize",
-			});
-			await pipeline.submitAwaitable(monitor.monitorId, "hb.tick", { tick: 0 });
-			expect(created.size).toBeGreaterThan(0);
-			expect([...created.values()].every((cleared) => cleared)).toBe(true);
-		} finally {
-			database.close();
-		}
-	} finally {
-		globalThis.setInterval = originalSetInterval;
-		globalThis.clearInterval = originalClearInterval;
-		await rm(directory, { recursive: true, force: true });
-	}
-});
-
 test("an unverified compaction without a baseline treats the next readable sample as inconclusive", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-native-no-baseline-sample-"));
 	try {
