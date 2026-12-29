@@ -390,14 +390,16 @@ async function persistedProducerIdentityMatches(
 	engine: CliEngine,
 	snapshot: CliProducerSnapshot,
 	record: PersistedCliOperation,
-): Promise<"match" | "mismatch" | "unreadable"> {
+): Promise<"match" | "mismatch" | "unreadable" | "unproven"> {
 	if (record.producerToken !== undefined) {
 		const env = await snapshot.env(`GAJAEWAY_${engine.toUpperCase()}_PRODUCER_TOKEN`);
 		if (env.outcome === "unreadable") return "unreadable";
 		if (env.outcome === "absent") return "mismatch";
 		return env.value === record.producerToken ? "match" : "mismatch";
 	}
-	return isPersistedProducerCommand(engine, snapshot.command) ? "match" : "mismatch";
+	// Without a token, a reused pid can belong to a CLI the user started themselves.
+	// Its command line alone never justifies a kill.
+	return isPersistedProducerCommand(engine, snapshot.command) ? "unproven" : "mismatch";
 }
 
 async function inspectVerifiedPersistedProducer(
@@ -439,6 +441,7 @@ async function fencePersistedCliProducer(
 		return { outcome: "unresolved", reason: `inspect_unreadable:${initial.reason}` };
 	const identity = await persistedProducerIdentityMatches(engine, initial.snapshot, record);
 	if (identity === "unreadable") return { outcome: "unresolved", reason: "identity_env_unreadable" };
+	if (identity === "unproven") return { outcome: "unresolved", reason: "identity_unproven" };
 	if (identity === "mismatch") return { outcome: "gone" };
 	const expected = { pid, identity: initial.snapshot.identity, command: initial.snapshot.command };
 	for (const [signal, graceMs] of [

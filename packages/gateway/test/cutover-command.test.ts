@@ -369,7 +369,7 @@ test("administrative cutover refuses a non-latest schema without migrating it", 
 	}
 });
 
-async function priorProducerFixture() {
+async function priorProducerFixture(options: { readonly recordToken: boolean } = { recordToken: true }) {
 	const root = await mkdtemp(join(tmpdir(), "gajaeway-cutover-producer-"));
 	homes.push(root);
 	const home = join(root, "home");
@@ -398,7 +398,7 @@ async function priorProducerFixture() {
 			acceptedAt: 1,
 			startedAt: 2,
 			pid: 9101,
-			producerToken: token,
+			...(options.recordToken ? { producerToken: token } : {}),
 		}),
 	);
 	database.close();
@@ -491,6 +491,25 @@ test("cutover refuses the authority switch when a prior producer cannot be stopp
 	} finally {
 		current.close();
 	}
+});
+
+test("cutover never kills a process it cannot prove is the prior producer", async () => {
+	const f = await priorProducerFixture({ recordToken: false });
+	const fake = priorProducerControl(f.token, true);
+	const before = await readSnapshot(f.layout.db);
+	const errors: string[] = [];
+	const error = console.error;
+	console.error = (...args: unknown[]) => errors.push(args.join(" "));
+	let code: number;
+	try {
+		code = await runCutover({ config: f.config, agentDir: f.targetState, processControl: fake.control });
+	} finally {
+		console.error = error;
+	}
+	expect(code).toBe(1);
+	expect(fake.signals).toEqual([]);
+	expect(errors.join("\n")).toContain("pid=9101 reason=identity_unproven");
+	expect(await readSnapshot(f.layout.db)).toEqual(before);
 });
 
 test("a fresh GJC authority never consumes an AGY selector as a profile id", async () => {
