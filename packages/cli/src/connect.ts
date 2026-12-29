@@ -252,7 +252,8 @@ export async function runConnect(args: readonly string[], options: RunConnectOpt
 				polled = (await pollRes.json().catch(() => ({}))) as Record<string, unknown>;
 			} catch (err) {
 				if (controller.signal.aborted) break;
-				// The relay keeps the result until it is acknowledged, so a dropped poll is retryable.
+				// The relay keeps the result until it is acknowledged, so a dropped poll is retryable
+				// while this run continues polling.
 				lastPollError = err instanceof Error ? err.message : String(err);
 				await sleep(Math.min(pollIntervalMs, Math.max(0, deadline - Date.now())));
 				continue;

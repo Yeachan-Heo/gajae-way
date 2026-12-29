@@ -14,6 +14,8 @@
 
 ### Fixes
 - **monitors**: Harden stalled-session recovery across restarts, stop losing slots behind busy sessions, and replace stuck busy sessions on unchanged progress (#1069, #1071, #1072)
+- **monitors**: Let a newer finished dedupe slot supersede older persisted slots, and count and log recovery-coalesced skips in the cron skipped total and summary (#1099)
+- **relay**: Correct the pairing-session retention comment to state that a failed credential write ends the run instead of being retryable (#1099)
 - **gateway**: Unify execution-end proof revalidation, route terminal-null persisted end proofs through revalidation, and match broker exit diagnostics to PID (#1068, #1070)
 
 ## [0.6.0] - 2026-12-27
