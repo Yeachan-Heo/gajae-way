@@ -37,6 +37,8 @@ export interface TrackedUpProcess {
 	readonly pid: number;
 	readonly cmd: string;
 	readonly startedAt: string;
+	/** OS-provided process start identity captured at launch (boot id + start ticks on Linux, lstart on Unix ps). */
+	readonly startIdentity?: string;
 }
 
 export interface UpOptions extends Omit<RunSetupOptions, "home"> {
@@ -62,6 +64,8 @@ export interface UpOptions extends Omit<RunSetupOptions, "home"> {
 	readonly probeGateway?: (socketPath: string) => Promise<boolean>;
 	/** Test seam for spawning detached background processes; returns the child PID when known. */
 	readonly spawnDetached?: (spec: UpSpawnSpec) => Promise<number | undefined> | number | undefined;
+	/** Test seam for reading an OS process start identity (used to detect PID reuse). */
+	readonly readProcessStartIdentity?: (pid: number) => Promise<string | undefined> | string | undefined;
 	/** Test seam for verifying a persisted PID still belongs to its recorded gajae-way process. */
 	readonly verifyProcess?: (proc: TrackedUpProcess) => Promise<boolean> | boolean;
 	/** Test seam for sleeping. */
@@ -74,6 +78,8 @@ export interface DownOptions {
 	readonly log?: (line: string) => void;
 	/** Test seam for sending graceful `gateway.shutdown` over the daemon socket. */
 	readonly shutdownGateway?: (socketPath: string) => Promise<boolean>;
+	/** Test seam for reading an OS process start identity (used to detect PID reuse). */
+	readonly readProcessStartIdentity?: (pid: number) => Promise<string | undefined> | string | undefined;
 	/** Test seam for verifying a persisted PID still belongs to its recorded gajae-way process. */
 	readonly verifyProcess?: (proc: TrackedUpProcess) => Promise<boolean> | boolean;
 	/** Test seam for sending signals to tracked PIDs. */
@@ -273,6 +279,14 @@ async function writeTrackedPids(home: string, processes: readonly TrackedUpProce
 	await rename(tmp, target);
 }
 
+async function persistTrackedPids(home: string, processes: readonly TrackedUpProcess[]): Promise<void> {
+	if (processes.length === 0) {
+		await rm(join(home, UP_PIDS_FILENAME), { force: true });
+		return;
+	}
+	await writeTrackedPids(home, processes);
+}
+
 async function readTrackedPids(home: string): Promise<TrackedUpProcess[]> {
 	try {
 		const raw = await readFile(join(home, UP_PIDS_FILENAME), "utf8");
@@ -286,14 +300,71 @@ async function readTrackedPids(home: string): Promise<TrackedUpProcess[]> {
 				typeof (item as TrackedUpProcess).pid === "number" &&
 				Number.isInteger((item as TrackedUpProcess).pid) &&
 				(item as TrackedUpProcess).pid > 1 &&
-				typeof (item as TrackedUpProcess).cmd === "string",
+				typeof (item as TrackedUpProcess).cmd === "string" &&
+				((item as TrackedUpProcess).startIdentity === undefined ||
+					typeof (item as TrackedUpProcess).startIdentity === "string"),
 		);
 	} catch {
 		return [];
 	}
 }
 
-async function defaultVerifyProcess(proc: TrackedUpProcess): Promise<boolean> {
+function parseLinuxStartTime(stat: string): string | undefined {
+	const closingParen = stat.lastIndexOf(")");
+	if (closingParen < 0) return undefined;
+	const fields = stat
+		.slice(closingParen + 1)
+		.trim()
+		.split(/\s+/);
+	return fields[19];
+}
+
+/**
+ * Reads an OS-level start identity for `pid` that changes when the PID is reused
+ * (Linux boot id + start ticks from `/proc/<pid>/stat`, or `ps lstart` elsewhere).
+ */
+async function readProcessStartIdentity(pid: number): Promise<string | undefined> {
+	if (process.platform === "linux") {
+		try {
+			const [stat, bootId] = await Promise.all([
+				readFile(`/proc/${pid}/stat`, "utf8"),
+				readFile("/proc/sys/kernel/random/boot_id", "utf8"),
+			]);
+			const startTime = parseLinuxStartTime(stat);
+			const boot = bootId.trim();
+			if (startTime !== undefined && boot.length > 0) return `linux:${boot}:${startTime}`;
+		} catch {
+			// Fall through to ps for environments without /proc.
+		}
+	}
+	try {
+		const child = Bun.spawn(["ps", "-p", String(pid), "-o", "lstart="], {
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "ignore",
+			env: { ...process.env, LC_ALL: "C" },
+		});
+		const [stdout, exitCode] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+		if (exitCode !== 0) return undefined;
+		const start = stdout.trim();
+		return start.length > 0 ? `ps:${start}` : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+async function defaultVerifyProcess(
+	proc: TrackedUpProcess,
+	readStartIdentity: (pid: number) => Promise<string | undefined> | string | undefined = readProcessStartIdentity,
+): Promise<boolean> {
+	if (!proc.startIdentity) return false;
+	let currentIdentity: string | undefined;
+	try {
+		currentIdentity = await readStartIdentity(proc.pid);
+	} catch {
+		return false;
+	}
+	if (!currentIdentity || currentIdentity !== proc.startIdentity) return false;
 	try {
 		const child = Bun.spawn(["ps", "-p", String(proc.pid), "-o", "command="], {
 			stdin: "ignore",
@@ -350,7 +421,9 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 	const sleep = options.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
 	const probeGateway = options.probeGateway ?? defaultProbeGateway;
 	const spawnDetached = options.spawnDetached ?? defaultSpawnDetached;
-	const verifyProcess = options.verifyProcess ?? defaultVerifyProcess;
+	const readStartIdentity = options.readProcessStartIdentity ?? readProcessStartIdentity;
+	const verifyProcess =
+		options.verifyProcess ?? ((proc: TrackedUpProcess) => defaultVerifyProcess(proc, readStartIdentity));
 	const setupRunner = options.runSetupFn ?? runSetup;
 	const spawnRunner = options.runSpawnFn ?? runSpawn;
 
@@ -427,11 +500,29 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 	// Reconcile any surviving detached processes (e.g. broker/adapters still alive after a daemon crash)
 	// so restarting the stack never drops ownership or spawns duplicates of already-running roles.
 	const trackedByRole = new Map<string, TrackedUpProcess>();
+	let discardedStale = false;
 	for (const prev of await readTrackedPids(options.home)) {
 		if (await verifyProcess(prev)) {
 			trackedByRole.set(prev.role, prev);
+		} else {
+			discardedStale = true;
 		}
 	}
+	if (discardedStale) {
+		await persistTrackedPids(options.home, [...trackedByRole.values()]);
+	}
+
+	const recordTracked = async (role: string, pid: number, cmd: string): Promise<void> => {
+		const startIdentity = await readStartIdentity(pid);
+		trackedByRole.set(role, {
+			role,
+			pid,
+			cmd,
+			startedAt: new Date().toISOString(),
+			...(startIdentity !== undefined ? { startIdentity } : {}),
+		});
+		await persistTrackedPids(options.home, [...trackedByRole.values()]);
+	};
 
 	log("Starting broker, gateway daemon, and adapters...");
 	if (!trackedByRole.has("broker")) {
@@ -443,13 +534,7 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 			cwd,
 		});
 		if (brokerPid !== undefined) {
-			trackedByRole.set("broker", {
-				role: "broker",
-				pid: brokerPid,
-				cmd: gatewayBinary,
-				startedAt: new Date().toISOString(),
-			});
-			await writeTrackedPids(options.home, [...trackedByRole.values()]);
+			await recordTracked("broker", brokerPid, gatewayBinary);
 		}
 		if (brokerSettleMs > 0) await sleep(brokerSettleMs);
 	}
@@ -462,13 +547,7 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 		cwd,
 	});
 	if (daemonPid !== undefined) {
-		trackedByRole.set("daemon", {
-			role: "daemon",
-			pid: daemonPid,
-			cmd: gatewayBinary,
-			startedAt: new Date().toISOString(),
-		});
-		await writeTrackedPids(options.home, [...trackedByRole.values()]);
+		await recordTracked("daemon", daemonPid, gatewayBinary);
 	}
 
 	const deadline = Date.now() + timeoutMs;
@@ -505,16 +584,11 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 			cwd,
 		});
 		if (adapterPid !== undefined) {
-			trackedByRole.set(role, {
-				role,
-				pid: adapterPid,
-				cmd: adapterBin,
-				startedAt: new Date().toISOString(),
-			});
+			await recordTracked(role, adapterPid, adapterBin);
 		}
 	}
 	if (trackedByRole.size > 0) {
-		await writeTrackedPids(options.home, [...trackedByRole.values()]);
+		await persistTrackedPids(options.home, [...trackedByRole.values()]);
 	}
 
 	log("\n✓ gajae-way is up!");
@@ -542,7 +616,9 @@ export async function runDown(options: DownOptions): Promise<DownResult> {
 	const log = options.log ?? ((line: string) => console.log(line));
 	const socket = options.socket ?? join(options.home, "gateway.sock");
 	const shutdownGateway = options.shutdownGateway ?? defaultShutdownGateway;
-	const verifyProcess = options.verifyProcess ?? defaultVerifyProcess;
+	const readStartIdentity = options.readProcessStartIdentity ?? readProcessStartIdentity;
+	const verifyProcess =
+		options.verifyProcess ?? ((proc: TrackedUpProcess) => defaultVerifyProcess(proc, readStartIdentity));
 	const killPid = options.killPid ?? ((pid: number, signal: NodeJS.Signals) => process.kill(pid, signal));
 
 	const daemonStopped = await shutdownGateway(socket);

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SetupError } from "../src/setup";
@@ -271,5 +271,156 @@ describe("gajaeway up", () => {
 			[52_002, "SIGTERM"], // replacement daemon
 			[51_001, "SIGTERM"], // preserved surviving broker
 		]);
+	});
+
+	test("persists each adapter PID before a later adapter spawn failure so down can stop earlier adapters", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-adapter-fail-"));
+		const binDir = await mkdtemp(join(tmpdir(), "gajaeway-up-adapter-fail-bin-"));
+		tempDirs.push(home, binDir);
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		await mkdir(join(home, "workspace"), { recursive: true });
+		await writeFile(join(home, "workspace", "SOUL.md"), "# Existing\n");
+		await writeFile(join(home, "adapter-discord.json"), JSON.stringify({ token: "d" }));
+		await writeFile(join(home, "adapter-slack.json"), JSON.stringify({ botToken: "xoxb-1" }));
+		for (const name of ["gajaeway-gateway", "gajaeway-discord", "gajaeway-slack"]) {
+			await writeFile(join(binDir, name), "#!/bin/sh\n", { mode: 0o755 });
+		}
+
+		let nextPid = 61_000;
+		let probeCount = 0;
+		await expect(
+			runUp(["--bin-dir", binDir], {
+				home,
+				brokerSettleMs: 0,
+				pollIntervalMs: 1,
+				sleep: async () => {},
+				log: () => {},
+				probeGateway: async () => ++probeCount >= 2,
+				readProcessStartIdentity: (pid) => `seam:${pid}`,
+				spawnDetached: (spec) => {
+					if (spec.cmd.includes("gajaeway-slack")) throw new Error("ENOENT: adapter-spawn-failed");
+					return ++nextPid;
+				},
+			}),
+		).rejects.toThrow("ENOENT: adapter-spawn-failed");
+
+		const saved = JSON.parse(await readFile(join(home, "up-pids.json"), "utf8")) as {
+			processes: Array<{ role: string; pid: number; startIdentity?: string }>;
+		};
+		expect(saved.processes.map((p) => [p.role, p.pid, p.startIdentity])).toEqual([
+			["broker", 61_001, "seam:61001"],
+			["daemon", 61_002, "seam:61002"],
+			["adapter-discord", 61_003, "seam:61003"],
+		]);
+
+		const killed: Array<[number, NodeJS.Signals]> = [];
+		const downRes = await runDown({
+			home,
+			log: () => {},
+			shutdownGateway: async () => false,
+			verifyProcess: () => true,
+			killPid: (pid, sig) => {
+				killed.push([pid, sig]);
+			},
+		});
+		expect(downRes.stoppedPids.map((p) => p.role)).toEqual(["adapter-discord", "daemon", "broker"]);
+		expect(killed).toEqual([
+			[61_003, "SIGTERM"],
+			[61_002, "SIGTERM"],
+			[61_001, "SIGTERM"],
+		]);
+	});
+
+	test("records an OS process start identity when launching tracked processes", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-launch-identity-"));
+		tempDirs.push(home);
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		await mkdir(join(home, "workspace"), { recursive: true });
+		await writeFile(join(home, "workspace", "SOUL.md"), "# Existing\n");
+		const helper = Bun.spawn(["sleep", "30"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+		try {
+			let probeCount = 0;
+			await runUp([], {
+				home,
+				brokerSettleMs: 0,
+				pollIntervalMs: 1,
+				sleep: async () => {},
+				log: () => {},
+				probeGateway: async () => ++probeCount >= 2,
+				spawnDetached: () => helper.pid,
+			});
+
+			const saved = JSON.parse(await readFile(join(home, "up-pids.json"), "utf8")) as {
+				processes: Array<{ role: string; startIdentity?: string }>;
+			};
+			expect(saved.processes.map((p) => p.role)).toEqual(["broker", "daemon"]);
+			for (const proc of saved.processes) {
+				expect(typeof proc.startIdentity).toBe("string");
+				expect(proc.startIdentity?.length).toBeGreaterThan(0);
+			}
+		} finally {
+			try {
+				process.kill(helper.pid, "SIGKILL");
+			} catch {
+				// Already exited.
+			}
+		}
+	});
+
+	test("verifies process start identity before signaling and discards stale entries", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-identity-"));
+		tempDirs.push(home);
+		const tracked = Bun.spawn(["sleep", "30"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+		const reused = Bun.spawn(["sleep", "30"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+		try {
+			await writeFile(
+				join(home, "up-pids.json"),
+				JSON.stringify({
+					processes: [
+						{
+							role: "adapter-verified",
+							pid: tracked.pid,
+							cmd: "sleep",
+							startedAt: "2026-12-30T00:00:00Z",
+							startIdentity: "seam:live",
+						},
+						{
+							role: "adapter-reused",
+							pid: reused.pid,
+							cmd: "sleep",
+							startedAt: "2026-12-30T00:00:00Z",
+							startIdentity: "seam:old",
+						},
+					],
+				}),
+			);
+
+			const liveIdentities = new Map<number, string>([
+				[tracked.pid, "seam:live"],
+				[reused.pid, "seam:live"],
+			]);
+			const killed: Array<[number, NodeJS.Signals]> = [];
+			const downRes = await runDown({
+				home,
+				log: () => {},
+				shutdownGateway: async () => false,
+				readProcessStartIdentity: (pid) => liveIdentities.get(pid),
+				killPid: (pid, sig) => {
+					killed.push([pid, sig]);
+				},
+			});
+			expect(killed).toEqual([[tracked.pid, "SIGTERM"]]);
+			expect(downRes.stoppedPids.map((p) => p.role)).toEqual(["adapter-verified"]);
+			expect(() => process.kill(reused.pid, 0)).not.toThrow();
+			await expect(readFile(join(home, "up-pids.json"))).rejects.toMatchObject({ code: "ENOENT" });
+		} finally {
+			for (const child of [tracked, reused]) {
+				try {
+					process.kill(child.pid, "SIGKILL");
+				} catch {
+					// Already exited.
+				}
+			}
+		}
 	});
 });
