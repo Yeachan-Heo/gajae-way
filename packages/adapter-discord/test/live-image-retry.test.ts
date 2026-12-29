@@ -171,6 +171,7 @@ test("a transient image download failure retries a live new DM without reconnect
 		onChatProgress: () => () => {},
 		request: async (verb: string, params: unknown) => {
 			if (verb === "gateway.status") return { database: { identity: "test-db" } };
+			if (verb === "chat.preflight") return { engaged: true };
 			sends.push({ verb, params });
 			return { engaged: false, turnId: null };
 		},
@@ -306,6 +307,7 @@ test("live image acknowledgements restore presence without declining, duplicatin
 		{
 			request: async (verb: string, params: unknown) => {
 				if (verb === "gateway.status") return { database: { identity: "test-db" } };
+				if (verb === "chat.preflight") return { engaged: true };
 				requests.push({ verb, params });
 				if (verb === "chat.send" && gate) {
 					sendStarted?.();
@@ -452,6 +454,7 @@ test("a persisted live image replayed after restart does not restore presence", 
 			{
 				request: async (verb: string, params: unknown) => {
 					if (verb === "gateway.status") return { database: { identity: "test-db" } };
+					if (verb === "chat.preflight") return { engaged: true };
 					requests.push({ verb, params });
 					return { engaged: true, turnId: "turn-1" };
 				},
@@ -525,6 +528,7 @@ test("a same-process live image retry arms presence once when the timer pass tak
 		{
 			request: async (verb: string, params: unknown) => {
 				if (verb === "gateway.status") return { database: { identity: "test-db" } };
+				if (verb === "chat.preflight") return { engaged: true };
 				if (verb !== "chat.send") return { engaged: false, turnId: null };
 				requests.push({ verb, params });
 				sent.push((params as { messageId: string }).messageId);
@@ -612,6 +616,7 @@ test("a duplicate gateway engagement without a turn does not arm live presence",
 		{
 			request: async (verb: string, params: unknown) => {
 				if (verb === "gateway.status") return { database: { identity: "test-db" } };
+				if (verb === "chat.preflight") return { engaged: true };
 				requests.push({ verb, params });
 				// The gateway already owns a turn for this delivery: no new turn was opened.
 				return { engaged: true, turnId: null };
@@ -694,6 +699,7 @@ test("a historical image retry keeps recovered provenance and delivers silently 
 		{
 			request: async (verb: string, params: unknown) => {
 				if (verb === "gateway.status") return { database: { identity: "test-db" } };
+				if (verb === "chat.preflight") return { engaged: true };
 				if (verb !== "chat.send") return { engaged: false, turnId: null };
 				requests.push({ verb, params });
 				sent.push((params as { messageId: string }).messageId);

@@ -79,6 +79,7 @@ test("a first-time DM image intent survives restart before preparation", async (
 	const request = async (verb: string, params: unknown) => {
 		// Identity polling is additive infrastructure, not a send.
 		if (verb === "gateway.status") return { database: { identity: "test-db" } };
+		if (verb === "chat.preflight") return { engaged: true };
 		sends.push({ verb, params });
 		return { engaged: false, turnId: null };
 	};
@@ -181,6 +182,7 @@ test("an ambiguous gateway ACK replays the exact persisted image request after r
 			async (verb, params) => {
 				// Identity polling is additive infrastructure, not a send.
 				if (verb === "gateway.status") return { database: { identity: "test-db" } };
+				if (verb === "chat.preflight") return { engaged: true };
 				sends.push({ verb, params });
 				throw new Error("connection lost after gateway accepted request");
 			},
@@ -211,6 +213,7 @@ test("an ambiguous gateway ACK replays the exact persisted image request after r
 			fetchChannel,
 			async (verb, params) => {
 				if (verb === "gateway.status") return { database: { identity: "test-db" } };
+				if (verb === "chat.preflight") return { engaged: true };
 				sends.push({ verb, params });
 				return { engaged: false, turnId: null };
 			},

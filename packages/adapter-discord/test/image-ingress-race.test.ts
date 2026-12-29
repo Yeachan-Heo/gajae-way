@@ -75,6 +75,7 @@ async function fixture(options: { dm?: boolean; watermarkPast?: boolean } = {}) 
 		() => bot,
 		{
 			request: async (verb: string, params: unknown) => {
+				if (verb === "chat.preflight") return { engaged: true };
 				// Identity polling is additive infrastructure, not image delivery.
 				if (verb !== "gateway.status") requests.push({ verb, params });
 				if (verb === "gateway.status") return { database: { identity: "test-db" } };
@@ -211,6 +212,7 @@ async function invalidationFixture(options: { summary: string; failTerminalWrite
 		() => bot,
 		{
 			request: async (verb: string, params: unknown) => {
+				if (verb === "chat.preflight") return { engaged: true };
 				if (verb !== "gateway.status") requests.push({ verb, params });
 				if (verb === "gateway.status") return { database: { identity: "test-db" } };
 				return { engaged: true, turnId: "turn-1" };
@@ -453,6 +455,7 @@ test("recovery holds the cursor behind an active live image owner before its dur
 		{
 			request: async (verb: string, params: unknown) => {
 				if (verb === "gateway.status") return { database: { identity: "test-db" } };
+				if (verb === "chat.preflight") return { engaged: true };
 				requests.push({ verb, params });
 				return { engaged: true, turnId: "turn-1" };
 			},

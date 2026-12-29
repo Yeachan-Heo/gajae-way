@@ -386,7 +386,7 @@ export class ImageOutbox {
 		});
 	}
 
-	async put(entry: PendingImage): Promise<void> {
+	async put(entry: PendingImage, admission: { readonly authorized?: boolean } = {}): Promise<void> {
 		return this.#serialize(async () => {
 			validateEntry(entry);
 			const entries = [...(await this.#loadEntries())];
@@ -449,15 +449,21 @@ export class ImageOutbox {
 					// admission share or grow the journal without bound.
 					const completed = pruned.filter((pending) => pending.completed && pending.declined !== true);
 					const declined = declinedFenceUsage(pruned, entry.channelId);
+					// Preflight-authorized intents never wait on declined-fence capacity:
+					// unengaged traffic must not be able to reserve the admission budget
+					// authorized images need. Final chat.send authorization is unchanged.
+					const declinedAdmissionBlocked =
+						admission.authorized !== true &&
+						(declined.channel.count > MAX_DECLINED_IMAGES_PER_CHANNEL ||
+							declined.total.count > MAX_DECLINED_IMAGES ||
+							declined.channel.bytes > MAX_DECLINED_BYTES_PER_CHANNEL ||
+							declined.total.bytes > MAX_DECLINED_BYTES);
 					if (
 						terminal.filter((pending) => pending.channelId === entry.channelId).length >=
 							MAX_TERMINAL_IMAGES_PER_CHANNEL ||
 						terminal.length >= MAX_TERMINAL_IMAGES ||
 						completed.length >= MAX_COMPLETED_IMAGES ||
-						declined.channel.count > MAX_DECLINED_IMAGES_PER_CHANNEL ||
-						declined.total.count > MAX_DECLINED_IMAGES ||
-						declined.channel.bytes > MAX_DECLINED_BYTES_PER_CHANNEL ||
-						declined.total.bytes > MAX_DECLINED_BYTES
+						declinedAdmissionBlocked
 					)
 						throw new ImageOutboxCapacityError();
 				}

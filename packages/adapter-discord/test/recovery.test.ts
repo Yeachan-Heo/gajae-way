@@ -768,6 +768,8 @@ function gatewayWithDiscord(
 ): ReconnectingGateway {
 	const request = async (verb: string, params?: unknown) => {
 		if (statusIdentity !== null && verb === "gateway.status") return { database: { identity: statusIdentity } };
+		// Engagement preflight is a read-only prerequisite probe, not a send.
+		if (verb === "chat.preflight") return { engaged: true };
 		return client.request(verb, params);
 	};
 	const gateway = new ReconnectingGateway(
@@ -5289,6 +5291,103 @@ test("resetting acknowledged ids allows a restored database to replay them", asy
 	gate.resetAcknowledged();
 	expect(gate.acked("message-1")).toBe(false);
 	expect(await gate.join("message-1", async () => "acked")).toBe("acked");
+});
+
+test("a persisted image request replays joined-thread history verbatim after restart", async () => {
+	const cursorPath = join(home, "joined-thread-image-restart", "recovery-cursor.json");
+	const cleanupTimers = trackTimers();
+	await saveRecoveryCursors(cursorPath, cursorState({}));
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const replyId = snowflakeFromTimestamp(now - 45_000);
+	const trigger = Object.assign(joinRaceTrigger(triggerId, `<@${bot.id}> inspect image`), {
+		createdTimestamp: now - 60_001,
+		attachments: [{ name: "photo.png", contentType: "image/png", url: "https://cdn.discordapp.com/photo.png" }],
+	});
+	const reply = Object.assign(
+		nonEngagingReply(replyId, "before the trigger", triggerId, {
+			author: { id: "human-2", username: "bob" },
+			createdTimestamp: now - 45_000,
+		}),
+		{ createdTimestamp: now - 45_000 },
+	);
+	const parent = fakeChannel([trigger]);
+	const joinedThread = Object.assign(fakeChannel([trigger, reply]), { id: triggerId, parentId: "channel-1" });
+	const firstSends: ChatSendParamsLite[] = [];
+	const replaySends: ChatSendParamsLite[] = [];
+	let preparations = 0;
+	const prepareImages = async () => {
+		preparations++;
+		return { images: [{ data: "AQID", mimeType: "image/jpeg" as const }], notice: "" };
+	};
+	const first = gatewayWithDiscord(
+		{
+			channels: {
+				fetch: async (id: string) => {
+					if (id === "channel-1") return parent;
+					return id === triggerId ? joinedThread : undefined;
+				},
+			},
+		},
+		{
+			request: async (verb: string, params?: unknown) => {
+				if (verb !== "chat.send") return {};
+				firstSends.push(params as ChatSendParamsLite);
+				throw new Error("connection lost before gateway acceptance");
+			},
+		},
+		cursorPath,
+		{ "channel-1": {} },
+		() => bot,
+		prepareImages,
+	);
+	try {
+		const engagement = decideInbound(trigger, bot, undefined);
+		if (!engagement) throw new Error("expected mention engagement");
+		expect(await first.processImage(trigger, engagement)).toBe("unavailable");
+		expect(preparations).toBe(1);
+		expect(firstSends).toHaveLength(1);
+		expect(firstSends[0]?.history?.map((entry) => entry.messageId)).toEqual([replyId]);
+
+		const outboxPath = join(dirname(cursorPath), "image-outbox.json");
+		const persisted = JSON.parse(await readFile(outboxPath, "utf8")) as Array<{
+			request?: { history?: ChatHistoryEntryLite[] };
+		}>;
+		const persistedHistory = persisted.find((entry) => entry.request?.history)?.request?.history;
+		expect(persistedHistory).toEqual(firstSends[0]?.history ? [...firstSends[0].history] : undefined);
+
+		const restarted = gatewayWithDiscord(
+			{
+				channels: {
+					fetch: async (id: string) => {
+						if (id === "channel-1") return parent;
+						return id === triggerId ? joinedThread : undefined;
+					},
+				},
+			},
+			{
+				request: async (verb: string, params?: unknown) => {
+					if (verb !== "chat.send") return {};
+					replaySends.push(params as ChatSendParamsLite);
+					return { engaged: true, turnId: "turn-replay" };
+				},
+			},
+			cursorPath,
+			{ "channel-1": {} },
+			() => bot,
+			async () => {
+				throw new Error("persisted requests must not be prepared again");
+			},
+		);
+		await restarted.recoverMissedMessages();
+		expect(preparations).toBe(1);
+		expect(replaySends).toHaveLength(1);
+		expect(replaySends[0]).toEqual(firstSends[0]);
+		expect(replaySends[0]?.history?.map((entry) => entry.messageId)).toEqual([replyId]);
+	} finally {
+		first.cancelRecoveryRetry();
+		cleanupTimers();
+	}
 });
 
 test("a live image that loses the thread-creation race retries into the joined thread and releases its child barrier", async () => {

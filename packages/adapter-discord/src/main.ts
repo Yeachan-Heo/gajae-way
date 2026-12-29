@@ -2208,6 +2208,21 @@ const IMAGE_INTENT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const MAX_IMAGE_ADMISSION_FAILURES = 3;
 const RESOLVED_TURN: Promise<void> = Promise.resolve();
 
+function isValidChatHistorySnapshot(value: unknown): value is readonly ChatHistoryEntry[] {
+	if (!Array.isArray(value) || value.length > RECOVERY_PAGE_LIMIT) return false;
+	return value.every((entry) => {
+		if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return false;
+		const record = entry as Record<string, unknown>;
+		if (typeof record.messageId !== "string" || record.messageId.trim() === "") return false;
+		if (typeof record.body !== "string") return false;
+		if (typeof record.receivedAt !== "string" || !Number.isFinite(Date.parse(record.receivedAt))) return false;
+		if (record.authorId !== undefined && typeof record.authorId !== "string") return false;
+		if (record.authorName !== undefined && typeof record.authorName !== "string") return false;
+		if (record.authorIsBot !== undefined && typeof record.authorIsBot !== "boolean") return false;
+		return true;
+	});
+}
+
 /**
  * Validates the minimum request shape before replay. A request that cannot be
  * dereferenced after the gateway accepted it would retry forever without ever
@@ -2227,6 +2242,7 @@ function isReplayableImageRequest(request: Readonly<Record<string, unknown>>, me
 			typeof engagement.authorId !== "string"
 		)
 			return false;
+		if (request.history !== undefined && !isValidChatHistorySnapshot(request.history)) return false;
 		const images = request.images;
 		return (
 			Array.isArray(images) &&
@@ -3055,6 +3071,27 @@ export class ReconnectingGateway {
 		return { messageId, promise, cancel };
 	}
 
+	/**
+	 * Read-only engagement authorization before admitting an image or preparing
+	 * bytes. A malformed or unavailable probe never authorizes work; `chat.send`
+	 * remains the authoritative final check when an intent is dispatched.
+	 */
+	private async preflightImageEngagement(
+		origin: OriginRef,
+		engagement: EngagementContext,
+	): Promise<"engaged" | "declined" | "unavailable"> {
+		const client = this.#client;
+		if (!client) return "unavailable";
+		try {
+			const result = await client.request<{ readonly engaged?: unknown }>("chat.preflight", { origin, engagement });
+			if (result?.engaged === true) return "engaged";
+			if (result?.engaged === false) return "declined";
+			return "unavailable";
+		} catch {
+			return "unavailable";
+		}
+	}
+
 	private async processOwnedImage(
 		message: DiscordInboundMessage,
 		engagement: EngagementContext,
@@ -3068,8 +3105,27 @@ export class ReconnectingGateway {
 		const sourceOrigin = discordMessageOrigin(message);
 		const channelId = sourceOrigin.conversationId;
 		let entry: PendingImage | undefined;
+		let preflight: "engaged" | "declined" | "unavailable" | undefined;
 		try {
 			entry = await this.#imageOutbox.get(message.id);
+			if ((!entry || !entry.request) && entry?.completed !== true && entry?.terminal !== true)
+				preflight = await this.preflightImageEngagement(sourceOrigin, engagement);
+			if (preflight === "declined") {
+				if (entry && !entry.completed && !entry.terminal) {
+					try {
+						await this.#imageOutbox.remove(message.id);
+					} catch (error) {
+						console.error(
+							`Discord image preflight-declined cleanup failed message=${message.id}: ${error instanceof Error ? error.message : String(error)}; retrying without preparing.`,
+						);
+						return this.deferImageFailure(entry);
+					}
+				}
+				this.#imageSourceFences.delete(message.id);
+				this.#acceptThreadRoot(message.id);
+				this.#joinedThreadHistory.delete(message.id);
+				return "acked";
+			}
 			if (!entry) {
 				entry = {
 					messageId: message.id,
@@ -3080,7 +3136,7 @@ export class ReconnectingGateway {
 					...(livePresence ? { live: true } : {}),
 					...(sourceOrigin.kind === "dm" ? { dm: true } : {}),
 				};
-				await this.#imageOutbox.put(entry);
+				await this.#imageOutbox.put(entry, preflight === "engaged" ? { authorized: true } : undefined);
 				// Presence eligibility is captured live-ingress provenance, not whichever
 				// `recovered` value a retry path chose to re-enter with.
 				if (livePresence) this.rememberLiveImage(entry.messageId);
@@ -3178,6 +3234,7 @@ export class ReconnectingGateway {
 		if (await this.hasUnresolvedImagePredecessor(entry)) return this.deferImageFailure(entry);
 		await turn;
 		if (entry.request) return this.sendPendingImage(entry, livePresence);
+		if (preflight === "unavailable") return this.deferImageFailure(entry);
 		let prepared: { readonly images: PromptImage[] } | undefined;
 		let imageSource = message;
 		let refreshed = false;
@@ -3298,7 +3355,7 @@ export class ReconnectingGateway {
 		);
 		const receivedAt =
 			typeof message.createdTimestamp === "number" ? new Date(message.createdTimestamp).toISOString() : undefined;
-		const request = {
+		const baseRequest = {
 			origin,
 			text: body,
 			engagement,
@@ -3307,6 +3364,15 @@ export class ReconnectingGateway {
 			...(firstVoiceMessage(message) ? { voice: true } : {}),
 			images: prepared.images,
 		};
+		// Persist the bounded joined-thread snapshot with the durable request so a
+		// restart replay sends the same contextual history the first send carried.
+		const joinedHistory = this.#joinedThreadHistory.get(message.id);
+		const fittedHistory = boundedJoinedThreadHistory(
+			baseRequest as unknown as Omit<ChatSendParams, "history">,
+			joinedHistory,
+			`Discord chat.send message=${message.id} channel=${origin.conversationId}`,
+		);
+		const request = fittedHistory?.length ? { ...baseRequest, history: fittedHistory } : baseRequest;
 		// Prepared bytes mean the intent left the parked pool: drop the marker so it is
 		// charged against the work quota from here on.
 		const { deferred: _parked, ...progressed } = entry;
@@ -3967,11 +4033,15 @@ export class ReconnectingGateway {
 				const requestGeneration = this.#imageGeneration;
 				const requestClientEpoch = this.#clientEpoch;
 				try {
-					const history = this.#joinedThreadHistory.get(entry.messageId);
+					const { history: persistedHistory, ...replayBase } = request as unknown as ChatSendParams;
+					const history =
+						persistedHistory && persistedHistory.length > 0
+							? persistedHistory
+							: this.#joinedThreadHistory.get(entry.messageId);
 					const response = await client.request<{ engaged?: boolean; turnId?: string | null }>(
 						"chat.send",
 						boundedChatHistory(
-							request as unknown as Omit<ChatSendParams, "history">,
+							replayBase,
 							history,
 							`Discord chat.send message=${entry.messageId} channel=${requestOrigin.conversationId}`,
 						),
@@ -6701,16 +6771,16 @@ async function fetchRecoveryMessageById(
 }
 
 /**
- * Attaches joined-thread history only when the complete encoded chat.send request
- * fits in one protocol frame. Oldest entries are dropped until the newest suffix
- * fits; when none fits the trigger is sent without history and the omission is logged.
+ * Chooses the newest suffix of joined-thread history that fits one protocol frame.
+ * Oldest entries are dropped until the suffix fits; when none fits it returns
+ * undefined and logs the omission once.
  */
-function boundedChatHistory(
+function boundedJoinedThreadHistory(
 	base: Omit<ChatSendParams, "history">,
 	history: readonly ChatHistoryEntry[] | undefined,
 	label: string,
-): ChatSendParams {
-	if (!history?.length) return { ...base };
+): readonly ChatHistoryEntry[] | undefined {
+	if (!history?.length) return undefined;
 	const withHistory = (entries: readonly ChatHistoryEntry[]): ChatSendParams =>
 		entries.length > 0 ? { ...base, history: entries } : { ...base };
 	const fits = (entries: readonly ChatHistoryEntry[]): boolean => {
@@ -6728,7 +6798,7 @@ function boundedChatHistory(
 			throw error;
 		}
 	};
-	if (fits(history)) return withHistory(history);
+	if (fits(history)) return history;
 	let low = 0;
 	let high = history.length - 1;
 	while (low < high) {
@@ -6740,9 +6810,22 @@ function boundedChatHistory(
 		console.error(
 			`${label}: joined-thread history does not fit one ${MAX_FRAME_BYTES}-byte frame; sending trigger without history.`,
 		);
-		return withHistory([]);
+		return undefined;
 	}
-	return withHistory(history.slice(-low));
+	return history.slice(-low);
+}
+
+/**
+ * Attaches joined-thread history only when the complete encoded chat.send request
+ * fits in one protocol frame.
+ */
+function boundedChatHistory(
+	base: Omit<ChatSendParams, "history">,
+	history: readonly ChatHistoryEntry[] | undefined,
+	label: string,
+): ChatSendParams {
+	const entries = boundedJoinedThreadHistory(base, history, label);
+	return entries?.length ? { ...base, history: entries } : { ...base };
 }
 
 function collectionValues(value: unknown): unknown[] {

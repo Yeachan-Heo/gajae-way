@@ -128,6 +128,7 @@ function gateway(
 	withClient = true,
 	socketPath = "unused-socket",
 	sleepImpl: (ms: number) => Promise<void> = async () => {},
+	preflightImpl?: (params: unknown) => Promise<unknown> | unknown,
 ) {
 	return new ReconnectingGateway(
 		socketPath,
@@ -140,6 +141,8 @@ function gateway(
 		withClient
 			? ({
 					request: async (verb: string, params: unknown) => {
+						// Read-only engagement probes are infrastructure, not sends.
+						if (verb === "chat.preflight") return preflightImpl ? await preflightImpl(params) : { engaged: true };
 						if (verb !== "gateway.status") requests.push({ verb, params });
 						if (!requestImpl && verb === "gateway.status") return { database: { identity: "test-db" } };
 						return requestImpl ? requestImpl(verb, params) : { engaged: false, turnId: null };
@@ -319,6 +322,7 @@ async function startRestartedAdapter(options: {
 		onChatProgress: () => () => {},
 		request: async (verb: string, params: unknown) => {
 			if (verb === "gateway.status") return { database: { identity: "test-db" } };
+			if (verb === "chat.preflight") return { engaged: true };
 			if (verb !== "chat.send") return { engaged: false, turnId: null };
 			const messageId = (params as { messageId: string }).messageId;
 			const result = await options.chatSend(messageId, params);
@@ -665,6 +669,7 @@ test("a terminal chat.send rejection is dead-lettered after the bounded attempt 
 			request: async (verb: string) => {
 				// The first status poll of the database identity is additive, not a send.
 				if (verb === "gateway.status") return { database: { identity: "test-db" } };
+				if (verb === "chat.preflight") return { engaged: true };
 				if (verb !== "chat.send") return {};
 				sends++;
 				throw Object.assign(new Error("frame exceeds limit"), { code: "payload_too_large" });
@@ -1128,6 +1133,7 @@ test("live dispatch is held while recovery cursor state is unavailable", async (
 		adapter.adoptClient({
 			request: async (verb: string, params: unknown) => {
 				if (verb === "gateway.status") return { database: { identity: "new-db" } };
+				if (verb === "chat.preflight") return { engaged: true };
 				requests.push({ verb, params });
 				if (verb !== "chat.send") return { engaged: false, turnId: null };
 				const messageId = (params as { messageId: string }).messageId;
@@ -1302,6 +1308,7 @@ test("a duplicate live image event is coalesced while its first send is settling
 		expect(await bounded(first)).toBe("unavailable");
 		adapter.adoptClient({
 			request: async (verb: string, params: unknown) => {
+				if (verb === "chat.preflight") return { engaged: true };
 				requests.push({ verb, params });
 				// The first status poll of the database identity is additive, not a send.
 				if (verb === "gateway.status") return { database: { identity: "test-db" } };
@@ -2473,6 +2480,93 @@ test("a declined acknowledgement survives a pre-rename completion failure on sam
 	} finally {
 		putSpy.mockRestore();
 		held.cleanup();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 12_000);
+
+test("unengaged guild images cannot exhaust declined-fence admission for an authorized image", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-preflight-fences-"));
+	const cleanupTimers = trackTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "mention-gated-channel";
+	const now = Date.now();
+	const requests: Array<{ verb: string; params: any }> = [];
+	let preparations = 0;
+	const guildMessage = (id: string, mentioned: boolean) => ({
+		id,
+		content: mentioned ? `<@${bot.id}> look` : "look",
+		author: { id: "human", username: "human", bot: false },
+		channel: { id: channelId, name: "general", isDMBased: () => false },
+		mentions: { has: (user: unknown) => mentioned && user === bot },
+		attachments: [{ name: "photo.png", contentType: "image/png", url: "https://cdn.discordapp.com/photo.png" }],
+	});
+	try {
+		// Fill the channel's declined-fence budget with persistent restore fences.
+		const fences = Array.from({ length: 2_000 }, (_, index) => ({
+			messageId: snowflakeFromTimestamp(now - 120_000 - (2_000 - index)),
+			channelId,
+			completed: true,
+			completedAt: now,
+			declined: true,
+		}));
+		await writeFile(outboxPath, JSON.stringify(fences));
+		const unengaged = Array.from({ length: 4 }, (_, index) =>
+			guildMessage(snowflakeFromTimestamp(now - 60_000 - index), false),
+		);
+		const authorized = guildMessage(snowflakeFromTimestamp(now - 30_000), true);
+		const sources = new Map<string, unknown>([...unengaged, authorized].map((entry) => [entry.id, entry]));
+		const adapter = gateway(
+			cursorPath,
+			async () => ({
+				messages: {
+					fetch: async (query: unknown) =>
+						typeof query === "string" ? sources.get(query) : sources.get((query as { message?: string }).message ?? ""),
+				},
+			}),
+			requests,
+			{ [channelId]: { engagement: "mention-open" } },
+			async (verb, params) => {
+				if (verb !== "chat.send") return { engaged: false, turnId: null };
+				const mentioned = (params as { engagement?: { mentioned?: boolean } }).engagement?.mentioned === true;
+				return { engaged: mentioned, turnId: mentioned ? "turn-authorized" : null };
+			},
+			async () => {
+				preparations++;
+				return { images: [image], notice: "" };
+			},
+			true,
+			"unused-socket",
+			async () => {},
+			async (params) => ({
+				engaged: (params as { engagement?: { mentioned?: boolean } }).engagement?.mentioned === true,
+			}),
+		);
+		for (const message of unengaged) {
+			const engagement = decideInbound(message as never, bot, {});
+			expect(engagement).toBeDefined();
+			expect(await bounded(adapter.processImage(message as never, engagement!))).toBe("acked");
+		}
+		expect(preparations).toBe(0);
+		expect(requests.filter((entry) => entry.verb === "chat.send")).toEqual([]);
+
+		const authorizedEngagement = decideInbound(authorized as never, bot, {});
+		expect(authorizedEngagement).toBeDefined();
+		expect(await bounded(adapter.processImage(authorized as never, authorizedEngagement!))).toBe("acked");
+		expect(preparations).toBe(1);
+		expect(requests.filter((entry) => entry.verb === "chat.send").map((entry) => entry.params.messageId)).toEqual([
+			authorized.id,
+		]);
+		const rows = JSON.parse(await readFile(outboxPath, "utf8")) as Array<{
+			messageId: string;
+			completed?: boolean;
+			declined?: boolean;
+		}>;
+		expect(rows.filter((entry) => entry.declined === true)).toHaveLength(2_000);
+		expect(rows.find((entry) => entry.messageId === authorized.id)).toMatchObject({ completed: true });
+		expect(rows.filter((entry) => entry.messageId === unengaged[0]?.id)).toEqual([]);
+	} finally {
+		cleanupTimers();
 		await rm(home, { recursive: true, force: true });
 	}
 }, 12_000);
@@ -6268,6 +6362,7 @@ test("an active recovery pass unwinds and reconciles a newly installed client ep
 					newStatusCalls++;
 					return { database: { identity: "new-db" } };
 				}
+				if (verb === "chat.preflight") return { engaged: true };
 				newRequests.push({ verb, params });
 				if (verb !== "chat.send") return { engaged: false, turnId: null };
 				const messageId = (params as { messageId: string }).messageId;
@@ -6372,6 +6467,7 @@ test("old image owner waits for a newly installed client's identity reconciliati
 					await statusRelease.promise;
 					return { database: { identity: "new-db" } };
 				}
+				if (verb === "chat.preflight") return { engaged: true };
 				if (verb !== "chat.send") return { engaged: false, turnId: null };
 				const messageId = (params as { messageId: string }).messageId;
 				newSends.push(messageId);
