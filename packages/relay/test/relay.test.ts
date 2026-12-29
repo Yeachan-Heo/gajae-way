@@ -13,6 +13,14 @@ const SLACK_SIGNING_SECRET = "slack-signing-secret-test-value";
 const SLACK_BOT_TOKEN = "xoxb-relay-test-token-1234567890";
 const SLACK_APP_TOKEN = "xapp-1-A111-3333-slack-app-secret";
 
+async function waitForCondition(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (!predicate()) {
+		if (Date.now() >= deadline) throw new Error("timed out waiting for condition");
+		await Bun.sleep(10);
+	}
+}
+
 function makeSlackRelay(extraFetch?: (url: string, init?: RequestInit) => Promise<Response>): RunningRelayServer {
 	return startRelayServer({
 		slack: {
@@ -253,6 +261,7 @@ describe("hosted OAuth relay + gajaeway connect end-to-end", () => {
 
 		try {
 			await socketMode.start();
+			await waitForCondition(() => socketMode.connected);
 			expect(socketMode.connected).toBe(true);
 			expect(relay2.connectedCount()).toBe(1);
 

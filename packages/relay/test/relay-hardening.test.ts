@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SlackSocketMode } from "../../adapter-slack/src/socket";
 import { runConnect } from "../../cli/src/connect";
-import { computeSlackSignature, hashRelayToken } from "../src/security";
+import { computeSlackSignature } from "../src/security";
 import { type RelayServerConfig, type RunningRelayServer, startRelayServer } from "../src/server";
 
 const SLACK_SIGNING_SECRET = "slack-signing-secret-test-value";
@@ -56,6 +56,46 @@ async function waitUntil(predicate: () => boolean, timeoutMs = 2_000): Promise<v
 	}
 }
 
+type RelayEnvelope = Record<string, unknown> & { readonly envelope_id: string };
+
+interface RelayWsClient {
+	readonly frames: Record<string, unknown>[];
+	readonly envelopes: () => RelayEnvelope[];
+	readonly sendAck: (envelopeId: string) => void;
+	readonly close: () => void;
+}
+
+async function openRelayClient(relay: RunningRelayServer, token: string): Promise<RelayWsClient> {
+	const openRes = await fetch(`${relay.baseUrl}/v1/connections/open`, {
+		method: "POST",
+		headers: { authorization: `Bearer ${token}` },
+	});
+	expect(openRes.status).toBe(200);
+	const body = (await openRes.json()) as { ok: boolean; url: string };
+	expect(body.ok).toBe(true);
+	const ws = new WebSocket(body.url);
+	const frames: Record<string, unknown>[] = [];
+	ws.addEventListener("message", (event) => {
+		try {
+			frames.push(JSON.parse(String(event.data)) as Record<string, unknown>);
+		} catch {
+			// Ignore malformed frames in test diagnostics.
+		}
+	});
+	await new Promise<void>((resolve, reject) => {
+		ws.addEventListener("open", () => resolve(), { once: true });
+		ws.addEventListener("error", () => reject(new Error("relay websocket failed to open")), { once: true });
+	});
+	const client: RelayWsClient = {
+		frames,
+		envelopes: () => frames.filter((frame): frame is RelayEnvelope => typeof frame.envelope_id === "string"),
+		sendAck: (envelopeId) => ws.send(JSON.stringify({ envelope_id: envelopeId })),
+		close: () => ws.close(),
+	};
+	await waitUntil(() => frames.some((frame) => frame.type === "hello"));
+	return client;
+}
+
 describe("relay durability and envelope acknowledgement", () => {
 	const runningServers: RunningRelayServer[] = [];
 	const tempDirs: string[] = [];
@@ -75,7 +115,6 @@ describe("relay durability and envelope acknowledgement", () => {
 	}
 
 	async function startRelay(config: RelayServerConfig = {}): Promise<RunningRelayServer> {
-		const dataDir = config.dataDir ?? (await tempDir("gajaeway-relay-hardening-state-"));
 		const relay = startRelayServer({
 			slack: {
 				clientId: "slack-client-id",
@@ -85,7 +124,6 @@ describe("relay durability and envelope acknowledgement", () => {
 			tokenSecret: RELAY_TOKEN_SECRET,
 			fetch: slackOAuthFetch,
 			...config,
-			dataDir,
 		});
 		runningServers.push(relay);
 		return relay;
@@ -111,31 +149,21 @@ describe("relay durability and envelope acknowledgement", () => {
 		return (await readFile(join(home, "secrets/slack-relay-token"), "utf8")).trim();
 	}
 
-	test("persists only hashed bindings with 0600 permissions, restores them across restart, and refuses corrupt stores", async () => {
-		const dataDir = await tempDir("gajaeway-relay-bindings-");
-		const first = await startRelay({ dataDir });
-		const home = await tempDir("gajaeway-relay-home-");
+	test("reconnects across relay restart with the same HMAC token and rejects old tokens after the signing key changes", async () => {
+		const first = await startRelay();
+		const home = await tempDir("gajaeway-relay-restart-home-");
 		const token = await pairSlack(first, home);
 		first.stop();
 		runningServers.pop();
 
-		const bindingsPath = join(dataDir, "bindings.json");
-		const text = await readFile(bindingsPath, "utf8");
-		expect(text).not.toContain(token);
-		expect(text).not.toContain("gwrelay_v1.");
-		expect((await stat(bindingsPath)).mode & 0o777).toBe(0o600);
-		const stored = JSON.parse(text) as { version: number; bindings: Array<Record<string, unknown>> };
-		expect(stored.version).toBe(1);
-		expect(stored.bindings).toHaveLength(1);
-		expect(stored.bindings[0]?.tokenHash).toBe(hashRelayToken(token));
-		expect(stored.bindings[0]?.workspaceId).toBe("T_ACME");
-
-		const restarted = await startRelay({ dataDir });
+		const restarted = await startRelay();
 		const openRes = await fetch(`${restarted.baseUrl}/v1/connections/open`, {
 			method: "POST",
 			headers: { authorization: `Bearer ${token}` },
 		});
 		expect(openRes.status).toBe(200);
+		expect(await openRes.json()).toMatchObject({ ok: true });
+
 		const rejected = await fetch(`${restarted.baseUrl}/v1/connections/open`, {
 			method: "POST",
 			headers: { authorization: "Bearer gwrelay_v1.invalid.signature" },
@@ -144,29 +172,18 @@ describe("relay durability and envelope acknowledgement", () => {
 		restarted.stop();
 		runningServers.pop();
 
-		const corrupt = "{ corrupt";
-		await writeFile(bindingsPath, corrupt, { mode: 0o600 });
-		expect(() =>
-			startRelayServer({
-				dataDir,
-				slack: { clientId: "id", clientSecret: "secret", signingSecret: SLACK_SIGNING_SECRET },
-				tokenSecret: RELAY_TOKEN_SECRET,
-			}),
-		).toThrow(/corrupt|refusing to start/);
-		expect(await readFile(bindingsPath, "utf8")).toBe(corrupt);
-
-		await writeFile(
-			bindingsPath,
-			JSON.stringify({ version: 1, bindings: [{ token, platform: "slack", workspaceId: "T_ACME" }] }),
-			{ mode: 0o600 },
-		);
-		expect(() =>
-			startRelayServer({
-				dataDir,
-				slack: { clientId: "id", clientSecret: "secret", signingSecret: SLACK_SIGNING_SECRET },
-				tokenSecret: RELAY_TOKEN_SECRET,
-			}),
-		).toThrow(/tokenHash/);
+		const rotated = startRelayServer({
+			slack: { clientId: "id", clientSecret: "secret", signingSecret: SLACK_SIGNING_SECRET },
+			tokenSecret: "rotated-relay-token-secret",
+			fetch: slackOAuthFetch,
+		});
+		runningServers.push(rotated);
+		const staleRes = await fetch(`${rotated.baseUrl}/v1/connections/open`, {
+			method: "POST",
+			headers: { authorization: `Bearer ${token}` },
+		});
+		expect(staleRes.status).toBe(401);
+		expect(await staleRes.json()).toEqual({ ok: false, error: "invalid_relay_token" });
 	});
 
 	test("retries an unacknowledged interactive envelope until the adapter acknowledges with the same envelope id", async () => {
@@ -344,6 +361,162 @@ describe("relay durability and envelope acknowledgement", () => {
 			expect(smallBytesRelay.pendingEnvelopeCount()).toBe(0);
 		} finally {
 			smallSocket.stop();
+		}
+	});
+
+	test("delivers each Slack envelope to one connection, retries only to that connection, and fails over only after it disconnects", async () => {
+		const relay = await startRelay({ pendingRetryIntervalMs: 25 });
+		const home = await tempDir("gajaeway-relay-single-home-");
+		const token = await pairSlack(relay, home);
+
+		const first = await openRelayClient(relay, token);
+		const second = await openRelayClient(relay, token);
+		let third: RelayWsClient | undefined;
+		try {
+			expect(relay.connectedCount()).toBe(2);
+
+			const eventBody = JSON.stringify({
+				type: "event_callback",
+				team_id: "T_ACME",
+				event_id: "Ev_single_1",
+				event: { type: "message", channel: "C123", user: "U_OWNER_1", text: "one copy", ts: "1700000002.000100" },
+			});
+			const eventRes = await fetch(`${relay.baseUrl}/v1/webhooks/slack/events`, {
+				method: "POST",
+				headers: slackHeaders(eventBody, "application/json"),
+				body: eventBody,
+			});
+			expect(eventRes.status).toBe(200);
+			await waitUntil(() =>
+				[first, second].some((client) => client.envelopes().some((envelope) => envelope.type === "events_api")),
+			);
+			const eventEnvelopes = [first, second].flatMap((client) =>
+				client.envelopes().filter((envelope) => envelope.type === "events_api"),
+			);
+			const eventEnvelope = eventEnvelopes[0] as RelayEnvelope;
+			expect(
+				[first, second].filter((client) =>
+					client.envelopes().some((envelope) => envelope.envelope_id === eventEnvelope.envelope_id),
+				),
+			).toHaveLength(1);
+			const eventOwner =
+				[first, second].find((client) =>
+					client.envelopes().some((envelope) => envelope.envelope_id === eventEnvelope.envelope_id),
+				) ?? first;
+			eventOwner.sendAck(eventEnvelope.envelope_id);
+			await waitUntil(
+				() => relay.pendingEnvelopeCount() === 0 && relay.acknowledgedEnvelopes().includes(eventEnvelope.envelope_id),
+			);
+
+			const commandBody = new URLSearchParams({
+				team_id: "T_ACME",
+				channel_id: "C123",
+				user_id: "U_OWNER_1",
+				command: "/model",
+				text: "one-command",
+				trigger_id: "trig-single-1",
+				response_url: "https://hooks.slack.com/commands/T/1/2",
+			}).toString();
+			const cmdRes = await fetch(`${relay.baseUrl}/v1/webhooks/slack/commands`, {
+				method: "POST",
+				headers: slackHeaders(commandBody, "application/x-www-form-urlencoded"),
+				body: commandBody,
+			});
+			expect(cmdRes.status).toBe(200);
+			await waitUntil(() =>
+				[first, second].some((client) => client.envelopes().some((envelope) => envelope.type === "slash_commands")),
+			);
+			const commandEnvelopes = [first, second].flatMap((client) =>
+				client.envelopes().filter((envelope) => envelope.type === "slash_commands"),
+			);
+			const commandEnvelope = commandEnvelopes[0] as RelayEnvelope;
+			expect(
+				[first, second].filter((client) =>
+					client.envelopes().some((envelope) => envelope.envelope_id === commandEnvelope.envelope_id),
+				),
+			).toHaveLength(1);
+			const commandOwner =
+				[first, second].find((client) =>
+					client.envelopes().some((envelope) => envelope.envelope_id === commandEnvelope.envelope_id),
+				) ?? first;
+			commandOwner.sendAck(commandEnvelope.envelope_id);
+			await waitUntil(
+				() => relay.pendingEnvelopeCount() === 0 && relay.acknowledgedEnvelopes().includes(commandEnvelope.envelope_id),
+			);
+
+			const interactiveBody = new URLSearchParams({
+				payload: JSON.stringify({
+					type: "block_actions",
+					team: { id: "T_ACME" },
+					actions: [{ action_id: "single_delivery", value: "yes" }],
+				}),
+			}).toString();
+			const interactiveRes = await fetch(`${relay.baseUrl}/v1/webhooks/slack/interactive`, {
+				method: "POST",
+				headers: slackHeaders(interactiveBody, "application/x-www-form-urlencoded"),
+				body: interactiveBody,
+			});
+			expect(interactiveRes.status).toBe(200);
+			await waitUntil(() =>
+				[first, second].some((client) => client.envelopes().some((envelope) => envelope.type === "interactive")),
+			);
+			const interactiveEnvelopes = [first, second].flatMap((client) =>
+				client.envelopes().filter((envelope) => envelope.type === "interactive"),
+			);
+			const interactiveEnvelope = interactiveEnvelopes[0] as RelayEnvelope;
+			const interactiveReceivers = [first, second].filter((client) =>
+				client.envelopes().some((envelope) => envelope.envelope_id === interactiveEnvelope.envelope_id),
+			);
+			expect(interactiveReceivers).toHaveLength(1);
+			const interactiveOwner = interactiveReceivers[0] as RelayWsClient;
+			const interactiveOther = interactiveOwner === first ? second : first;
+			expect(relay.pendingEnvelopeCount()).toBe(1);
+
+			// Retransmission must stay on the assigned connection, never the sibling.
+			const ownerCountBeforeRetry = interactiveOwner.envelopes().length;
+			const siblingCountBeforeRetry = interactiveOther.envelopes().length;
+			await waitUntil(() => interactiveOwner.envelopes().length > ownerCountBeforeRetry);
+			await Bun.sleep(40);
+			expect(interactiveOther.envelopes().length).toBe(siblingCountBeforeRetry);
+			for (const envelope of interactiveOwner.envelopes()) {
+				if (envelope.envelope_id === interactiveEnvelope.envelope_id) expect(envelope.type).toBe("interactive");
+			}
+
+			// A fresh connection must not steal the live connection's pending envelope.
+			third = await openRelayClient(relay, token);
+			await Bun.sleep(80);
+			expect(third.envelopes()).toHaveLength(0);
+			expect(interactiveOther.envelopes().length).toBe(siblingCountBeforeRetry);
+
+			// Acknowledgements from any connection other than the assignee are ignored.
+			interactiveOther.sendAck(interactiveEnvelope.envelope_id);
+			await Bun.sleep(40);
+			expect(relay.pendingEnvelopeCount()).toBe(1);
+			expect(relay.acknowledgedEnvelopes()).not.toContain(interactiveEnvelope.envelope_id);
+
+			// Once the assigned connection disconnects, the envelope fails over to exactly one survivor.
+			interactiveOwner.close();
+			await waitUntil(() => relay.connectedCount() === 2);
+			await waitUntil(() =>
+				[interactiveOther, third as RelayWsClient].some((client) =>
+					client.envelopes().some((envelope) => envelope.envelope_id === interactiveEnvelope.envelope_id),
+				),
+			);
+			await Bun.sleep(60);
+			const receivers = [interactiveOther, third as RelayWsClient].filter((client) =>
+				client.envelopes().some((envelope) => envelope.envelope_id === interactiveEnvelope.envelope_id),
+			);
+			expect(receivers).toHaveLength(1);
+			const failoverOwner = receivers[0] as RelayWsClient;
+			failoverOwner.sendAck(interactiveEnvelope.envelope_id);
+			await waitUntil(
+				() =>
+					relay.pendingEnvelopeCount() === 0 && relay.acknowledgedEnvelopes().includes(interactiveEnvelope.envelope_id),
+			);
+		} finally {
+			first.close();
+			second.close();
+			third?.close();
 		}
 	});
 

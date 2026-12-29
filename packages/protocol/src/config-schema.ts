@@ -14,11 +14,11 @@ import {
 	RuntimeConfigError,
 } from "./runtime-config";
 
-const SQLITE_JOURNAL_MODES = ["DELETE", "TRUNCATE", "PERSIST", "WAL"] as const;
+export const SQLITE_JOURNAL_MODES = ["DELETE", "TRUNCATE", "PERSIST", "WAL"] as const;
 
-type SqliteJournalMode = (typeof SQLITE_JOURNAL_MODES)[number];
+export type SqliteJournalMode = (typeof SQLITE_JOURNAL_MODES)[number];
 
-function isSqliteJournalMode(value: unknown): value is SqliteJournalMode {
+export function isSqliteJournalMode(value: unknown): value is SqliteJournalMode {
 	return typeof value === "string" && SQLITE_JOURNAL_MODES.includes(value as SqliteJournalMode);
 }
 export const CONFIG_SCHEMA_VERSION = 1;

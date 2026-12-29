@@ -1,5 +1,3 @@
-import { homedir } from "node:os";
-import { join } from "node:path";
 import { type RelayServerConfig, startRelayServer } from "./server";
 
 function envOrUndefined(name: string): string | undefined {
@@ -17,7 +15,6 @@ export function relayConfigFromEnv(): RelayServerConfig {
 			: undefined;
 
 	const tokenSecret = envOrUndefined("GAJAEWAY_RELAY_TOKEN_SECRET") ?? slackSigningSecret;
-	const dataDir = envOrUndefined("GAJAEWAY_RELAY_DATA_DIR") ?? join(homedir(), ".gajaeway-relay");
 
 	const portRaw = envOrUndefined("PORT") ?? envOrUndefined("GAJAEWAY_RELAY_PORT") ?? "8787";
 	const port = Number.parseInt(portRaw, 10);
@@ -29,7 +26,6 @@ export function relayConfigFromEnv(): RelayServerConfig {
 		hostname: envOrUndefined("GAJAEWAY_RELAY_HOST") ?? "0.0.0.0",
 		port,
 		publicBaseUrl: envOrUndefined("GAJAEWAY_RELAY_PUBLIC_URL"),
-		dataDir,
 		...(tokenSecret ? { tokenSecret } : {}),
 		...(slack ? { slack } : {}),
 	};

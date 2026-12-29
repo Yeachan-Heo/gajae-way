@@ -1,12 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { chmod, mkdir, rename, rm, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
 import type { Server, ServerWebSocket } from "bun";
 import {
 	constantTimeEqual,
 	extractBearerToken,
-	hashRelayToken,
 	randomToken,
 	signRelayToken,
 	verifyRelayToken,
@@ -39,13 +35,6 @@ export interface RelayServerConfig {
 	readonly slack?: RelaySlackConfig;
 	readonly fetch?: RelayFetchLike;
 	readonly now?: () => number;
-	/**
-	 * Directory for the durable hashed workspace-binding registry.
-	 * Defaults to `GAJAEWAY_RELAY_DATA_DIR` when set; omit to run stateless.
-	 */
-	readonly dataDir?: string;
-	/** Explicit bindings file path; overrides `dataDir/bindings.json`. */
-	readonly bindingsFile?: string;
 	/** Maximum unacknowledged envelopes retained across all workspaces. */
 	readonly maxPendingEnvelopes?: number;
 	/** Maximum total UTF-8 bytes of unacknowledged envelopes. */
@@ -88,11 +77,8 @@ interface PendingEnvelope {
 	readonly frame: string;
 	readonly bytes: number;
 	readonly expiresAt: number;
-}
-
-interface WorkspaceBinding {
-	readonly platform: "slack";
-	readonly workspaceId: string;
+	/** Connection currently responsible for this envelope; undefined while waiting for a live connection. */
+	assignedConnectionId?: string;
 }
 
 interface WsData {
@@ -161,51 +147,6 @@ function workspaceKey(platform: RelayPlatform, workspaceId: string): string {
 	return `${platform}:${workspaceId}`;
 }
 
-function loadBindings(path: string): Map<string, WorkspaceBinding> {
-	const bindings = new Map<string, WorkspaceBinding>();
-	let text: string;
-	try {
-		text = readFileSync(path, "utf8");
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return bindings;
-		const detail = error instanceof Error ? error.message : String(error);
-		throw new Error(`relay bindings store ${path} is unreadable (${detail}); refusing to start`);
-	}
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(text);
-	} catch {
-		throw new Error(`relay bindings store ${path} is corrupt: not valid JSON; refusing to start`);
-	}
-	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-		throw new Error(`relay bindings store ${path} is corrupt: root must be a JSON object; refusing to start`);
-	}
-	const root = parsed as Record<string, unknown>;
-	if (root.version !== 1 || !Array.isArray(root.bindings)) {
-		throw new Error(
-			`relay bindings store ${path} is corrupt: expected version 1 and a bindings array; refusing to start`,
-		);
-	}
-	for (const raw of root.bindings) {
-		if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
-			throw new Error(`relay bindings store ${path} is corrupt: binding entry must be an object; refusing to start`);
-		}
-		const entry = raw as Record<string, unknown>;
-		if (typeof entry.tokenHash !== "string" || !/^[0-9a-f]{64}$/.test(entry.tokenHash)) {
-			throw new Error(
-				`relay bindings store ${path} is corrupt: binding tokenHash must be a SHA-256 hex digest; refusing to start`,
-			);
-		}
-		if (entry.platform !== "slack" || typeof entry.workspaceId !== "string" || entry.workspaceId.trim() === "") {
-			throw new Error(
-				`relay bindings store ${path} is corrupt: binding needs platform slack and a non-empty workspaceId; refusing to start`,
-			);
-		}
-		bindings.set(entry.tokenHash, { platform: "slack", workspaceId: entry.workspaceId });
-	}
-	return bindings;
-}
-
 export interface RunningRelayServer {
 	readonly server: Server<WsData>;
 	readonly baseUrl: string;
@@ -222,16 +163,10 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 	const fetcher = config.fetch ?? ((input, init) => fetch(input, init));
 	const now = config.now ?? Date.now;
 	const tokenSecret = config.tokenSecret?.trim() || config.slack?.signingSecret;
-	const configuredDataDir =
-		config.dataDir ??
-		(process.env.GAJAEWAY_RELAY_DATA_DIR?.trim() ? process.env.GAJAEWAY_RELAY_DATA_DIR.trim() : undefined);
-	const bindingsFile =
-		config.bindingsFile ?? (configuredDataDir ? join(configuredDataDir, "bindings.json") : undefined);
-	const bindingsByTokenHash = bindingsFile ? loadBindings(bindingsFile) : new Map<string, WorkspaceBinding>();
 
 	const sessions = new Map<string, PairingSession>();
 	const tickets = new Map<string, WsTicket>();
-	const sockets = new Map<string, Set<ServerWebSocket<WsData>>>();
+	const sockets = new Map<string, Map<string, ServerWebSocket<WsData>>>();
 	const pendingEnvelopes = new Map<string, Map<string, PendingEnvelope>>();
 	const ackedEnvelopes: string[] = [];
 	let pendingCount = 0;
@@ -240,35 +175,6 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 	const maxPendingBytes = config.maxPendingBytes ?? DEFAULT_MAX_PENDING_BYTES;
 	const pendingRetentionMs = config.pendingRetentionMs ?? DEFAULT_PENDING_RETENTION_MS;
 	const pendingRetryIntervalMs = config.pendingRetryIntervalMs ?? DEFAULT_PENDING_RETRY_INTERVAL_MS;
-
-	let persistQueue: Promise<void> = Promise.resolve();
-	const persistBindings = (): Promise<void> => {
-		if (!bindingsFile) return Promise.resolve();
-		const next = persistQueue
-			.catch(() => undefined)
-			.then(async () => {
-				const bindings = [...bindingsByTokenHash.entries()]
-					.map(([tokenHash, binding]) => ({
-						tokenHash,
-						platform: binding.platform,
-						workspaceId: binding.workspaceId,
-					}))
-					.sort((a, b) => a.tokenHash.localeCompare(b.tokenHash));
-				await mkdir(dirname(bindingsFile), { recursive: true, mode: 0o700 });
-				const temporary = `${bindingsFile}.tmp-${process.pid}-${randomUUID()}`;
-				try {
-					await writeFile(temporary, `${JSON.stringify({ version: 1, bindings }, null, "\t")}\n`, {
-						mode: 0o600,
-					});
-					await chmod(temporary, 0o600);
-					await rename(temporary, bindingsFile);
-				} finally {
-					await rm(temporary, { force: true });
-				}
-			});
-		persistQueue = next;
-		return next;
-	};
 
 	const removePending = (key: string, envelopeId: string): void => {
 		const map = pendingEnvelopes.get(key);
@@ -289,15 +195,65 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 		}
 	};
 
-	const trackPendingEnvelope = (key: string, envelopeId: string, frame: string, bytes: number): void => {
+	const trackPendingEnvelope = (
+		key: string,
+		envelopeId: string,
+		frame: string,
+		bytes: number,
+		assignedConnectionId: string,
+	): void => {
 		let map = pendingEnvelopes.get(key);
 		if (!map) {
 			map = new Map();
 			pendingEnvelopes.set(key, map);
 		}
-		map.set(envelopeId, { envelopeId, frame, bytes, expiresAt: now() + pendingRetentionMs });
+		map.set(envelopeId, {
+			envelopeId,
+			frame,
+			bytes,
+			expiresAt: now() + pendingRetentionMs,
+			assignedConnectionId,
+		});
 		pendingCount++;
 		pendingBytes += bytes;
+	};
+
+	/**
+	 * Delivery policy: each Slack envelope is delivered to exactly one adapter
+	 * connection per workspace, never broadcast. The deterministic target is the
+	 * most recently connected live socket (Map insertion order, reversed).
+	 * Retries stay pinned to the assigned connection; failover to another live
+	 * connection happens only when the assignee is no longer connected.
+	 */
+	const sendToSinglePeer = (
+		key: string,
+		frame: string,
+		preferredConnectionId?: string,
+	): ServerWebSocket<WsData> | undefined => {
+		const peers = sockets.get(key);
+		if (!peers || peers.size === 0) return undefined;
+		if (preferredConnectionId) {
+			const preferred = peers.get(preferredConnectionId);
+			if (preferred) {
+				try {
+					preferred.send(frame);
+					return preferred;
+				} catch {
+					// Fall through only when the assigned connection can no longer accept frames.
+				}
+			}
+		}
+		const candidates = [...peers.values()].reverse();
+		for (const peer of candidates) {
+			if (peer.data.connectionId === preferredConnectionId) continue;
+			try {
+				peer.send(frame);
+				return peer;
+			} catch {
+				// Stale socket is cleaned up by close handler.
+			}
+		}
+		return undefined;
 	};
 
 	const pushSlackEnvelope = (
@@ -320,17 +276,10 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 		if (pendingCount >= maxPendingEnvelopes || bytes > maxPendingBytes - pendingBytes) {
 			return { delivered: 0, envelopeId, error: "relay_queue_full" };
 		}
-		let delivered = 0;
-		for (const peer of peers) {
-			try {
-				peer.send(frame);
-				delivered++;
-			} catch {
-				// Stale socket is cleaned up by close handler.
-			}
-		}
-		if (delivered > 0) trackPendingEnvelope(key, envelopeId, frame, bytes);
-		return { delivered, envelopeId };
+		const peer = sendToSinglePeer(key, frame);
+		if (!peer) return { delivered: 0, envelopeId };
+		trackPendingEnvelope(key, envelopeId, frame, bytes, peer.data.connectionId);
+		return { delivered: 1, envelopeId };
 	};
 
 	let resolvedBaseUrl = config.publicBaseUrl?.replace(/\/+$/, "");
@@ -483,22 +432,6 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 					{ platform: "slack", workspaceId: teamId, iat: Math.floor(now() / 1000) },
 					tokenSecret,
 				);
-				const tokenHash = hashRelayToken(relayToken);
-				if (bindingsFile) {
-					bindingsByTokenHash.set(tokenHash, { platform: "slack", workspaceId: teamId });
-					try {
-						await persistBindings();
-					} catch {
-						bindingsByTokenHash.delete(tokenHash);
-						session.status = "failed";
-						session.error = "bindings_store_failed";
-						return htmlResponse(
-							500,
-							"Relay storage unavailable",
-							"Could not persist the workspace binding. Please retry pairing.",
-						);
-					}
-				}
 				session.credentials = {
 					platform: "slack",
 					relayToken,
@@ -516,18 +449,16 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 				);
 			}
 
-			// 4. Open a short-lived WebSocket connection ticket (stateless HMAC token verification + restored binding store)
+			// 4. Open a short-lived WebSocket connection ticket (stateless HMAC token verification)
 			if (request.method === "POST" && path === "/v1/connections/open") {
 				const bearer = extractBearerToken(request.headers.get("authorization"));
 				const claims = bearer && tokenSecret ? verifyRelayToken(bearer, tokenSecret) : undefined;
-				const stored = bearer ? bindingsByTokenHash.get(hashRelayToken(bearer)) : undefined;
-				const binding = claims ?? stored;
-				if (!binding) return jsonResponse(401, { ok: false, error: "invalid_relay_token" });
+				if (!claims) return jsonResponse(401, { ok: false, error: "invalid_relay_token" });
 				const ticket = randomToken("gwticket_", 24);
 				tickets.set(ticket, {
 					ticket,
-					platform: binding.platform,
-					workspaceId: binding.workspaceId,
+					platform: claims.platform,
+					workspaceId: claims.workspaceId,
 					expiresAt: now() + WS_TICKET_TTL_MS,
 				});
 				const wsUrl = `${toWebSocketBase(baseUrl())}/v1/ws?ticket=${encodeURIComponent(ticket)}`;
@@ -629,27 +560,35 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 		websocket: {
 			open(ws) {
 				const key = workspaceKey(ws.data.platform, ws.data.workspaceId);
-				let set = sockets.get(key);
-				if (!set) {
-					set = new Set();
-					sockets.set(key, set);
+				let peers = sockets.get(key);
+				if (!peers) {
+					peers = new Map();
+					sockets.set(key, peers);
 				}
-				set.add(ws);
+				peers.set(ws.data.connectionId, ws);
 				ws.send(
 					JSON.stringify({
 						type: "hello",
 						connection_info: { app_id: "gajae-way-relay" },
-						num_connections: set.size,
+						num_connections: peers.size,
 					}),
 				);
-				// Replay any still-unacknowledged envelopes from before a brief reconnect
+				// Replay unacknowledged envelopes only when their assigned connection is gone.
+				// A newly opened sibling must not receive an envelope still owned by a live connection.
 				pruneExpired();
 				const pending = pendingEnvelopes.get(key);
 				if (pending) {
 					for (const entry of [...pending.values()]) {
+						if (entry.expiresAt <= now()) {
+							removePending(key, entry.envelopeId);
+							continue;
+						}
+						if (entry.assignedConnectionId !== undefined && peers.has(entry.assignedConnectionId)) continue;
+						entry.assignedConnectionId = ws.data.connectionId;
 						try {
 							ws.send(entry.frame);
 						} catch {
+							entry.assignedConnectionId = undefined;
 							break;
 						}
 					}
@@ -662,6 +601,9 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 					};
 					if (typeof parsed.envelope_id === "string") {
 						const key = workspaceKey(ws.data.platform, ws.data.workspaceId);
+						const entry = pendingEnvelopes.get(key)?.get(parsed.envelope_id);
+						// Only the connection currently assigned to an envelope may acknowledge it.
+						if (!entry || entry.assignedConnectionId !== ws.data.connectionId) return;
 						removePending(key, parsed.envelope_id);
 						ackedEnvelopes.push(parsed.envelope_id);
 						if (ackedEnvelopes.length > 500) ackedEnvelopes.shift();
@@ -672,10 +614,21 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 			},
 			close(ws) {
 				const key = workspaceKey(ws.data.platform, ws.data.workspaceId);
-				const set = sockets.get(key);
-				if (!set) return;
-				set.delete(ws);
-				if (set.size === 0) sockets.delete(key);
+				const peers = sockets.get(key);
+				if (!peers) return;
+				peers.delete(ws.data.connectionId);
+				if (peers.size === 0) sockets.delete(key);
+				const pending = pendingEnvelopes.get(key);
+				if (!pending) return;
+				for (const entry of pending.values()) {
+					if (entry.assignedConnectionId !== ws.data.connectionId) continue;
+					if (peers.size === 0) {
+						entry.assignedConnectionId = undefined;
+						continue;
+					}
+					const peer = sendToSinglePeer(key, entry.frame);
+					entry.assignedConnectionId = peer?.data.connectionId;
+				}
 			},
 		},
 	});
@@ -684,15 +637,17 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 		pruneExpired();
 		for (const [key, map] of pendingEnvelopes) {
 			const peers = sockets.get(key);
-			if (!peers || peers.size === 0) continue;
 			for (const entry of map.values()) {
-				for (const peer of peers) {
-					try {
-						peer.send(entry.frame);
-					} catch {
-						// Stale socket is cleaned up by close handler.
-					}
+				if (!peers || peers.size === 0) {
+					entry.assignedConnectionId = undefined;
+					continue;
 				}
+				const preferred =
+					entry.assignedConnectionId !== undefined && peers.has(entry.assignedConnectionId)
+						? entry.assignedConnectionId
+						: undefined;
+				const peer = sendToSinglePeer(key, entry.frame, preferred);
+				entry.assignedConnectionId = peer?.data.connectionId;
 			}
 		}
 	}, pendingRetryIntervalMs);
@@ -710,7 +665,7 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 		},
 		connectedCount: () => {
 			let total = 0;
-			for (const set of sockets.values()) total += set.size;
+			for (const peers of sockets.values()) total += peers.size;
 			return total;
 		},
 		acknowledgedEnvelopes: () => [...ackedEnvelopes],
