@@ -1116,6 +1116,8 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 				RETURNING skipped_by`,
 			)
 			.getWithWrite(tx, successorEventId, nowIso, eventId, successorEventId) as { skipped_by: string } | null;
+		// A superseded slot never runs, so its coverage obligation becomes an open gap here.
+		if (changed) this.#recordCoverageFailure(eventId, "skipped");
 		return changed?.skipped_by ?? undefined;
 	}
 
