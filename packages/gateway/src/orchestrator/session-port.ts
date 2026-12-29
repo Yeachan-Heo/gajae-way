@@ -563,6 +563,12 @@ export interface SessionCompactionResult {
 	 * next context reading before treating the compaction as effective.
 	 */
 	readonly effectUnverified?: boolean;
+	/**
+	 * Token count observed immediately before an unverified compaction, when the
+	 * backend can provide it. A later consumer subtracts its turn growth and
+	 * compares the resulting sample against this baseline.
+	 */
+	readonly contextTokensBefore?: number;
 }
 
 /** Session context usage: percent of the model's context window and the token count it stands for. */
@@ -576,6 +582,13 @@ export interface SessionContextUsage {
 	 * growth instead of treating it as a non-reducing compaction.
 	 */
 	readonly turnTokensAdded?: number;
+	/**
+	 * The backend could not account for all post-compaction turn growth (for
+	 * example a restart interrupted an in-flight turn before its sample).
+	 * Consumers treat the compaction comparison as inconclusive instead of
+	 * counting an unmeasured turn as a no-op.
+	 */
+	readonly turnGrowthUnmeasured?: boolean;
 }
 
 export interface SessionCompactionInput {

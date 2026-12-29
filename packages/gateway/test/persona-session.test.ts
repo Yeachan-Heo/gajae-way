@@ -7611,6 +7611,7 @@ class ContextUsagePort extends ScriptedSessionPort {
 
 	/** Tokens scripted as added by the turn that produced the current sample. */
 	turnAddedTokens: number | undefined;
+	turnGrowthUnmeasured = false;
 	async contextUsage(_input?: { sessionId: string }): Promise<SessionContextUsage | undefined> {
 		const scripted = this.nextUsageReads.shift();
 		if (scripted === "throw") throw new Error("context read failed");
@@ -7620,6 +7621,7 @@ class ContextUsagePort extends ScriptedSessionPort {
 			percent: this.percent,
 			tokens: this.percent * 10_000,
 			...(this.turnAddedTokens === undefined ? {} : { turnTokensAdded: this.turnAddedTokens }),
+			...(this.turnGrowthUnmeasured ? { turnGrowthUnmeasured: true } : {}),
 		};
 	}
 
@@ -7646,6 +7648,7 @@ async function preambleHarness(
 		bootstrap?: () => string | undefined;
 		agentsMdSection?: () => string | undefined;
 		rebuild?: () => Promise<string | undefined>;
+		released?: (identity: { readonly turn: { readonly triggerMessageId: string } }) => void;
 	},
 	log?: (line: string) => void,
 	timers?: Pick<ConstructorParameters<typeof PersonaSessionManager>[0], "setTimeout" | "clearTimeout" | "onBindHold">,
@@ -7669,6 +7672,7 @@ async function preambleHarness(
 				...(bootstrap ? { sessionBootstrap: bootstrap } : {}),
 				...(agentsMdSection ? { agentsMdSection } : {}),
 				...(lifecycle.rebuild ? { rebuildSessionBootstrap: lifecycle.rebuild } : {}),
+				...(lifecycle.released ? { onReleased: (identity) => lifecycle.released?.(identity) } : {}),
 			};
 		},
 	});
@@ -8292,6 +8296,190 @@ test("repeated unverified non-reducing compactions rotate the origin to a fresh 
 		true,
 	);
 	expect(logs.some((line) => line.startsWith("persona_compaction ") && line.includes("status=succeeded"))).toBe(false);
+});
+
+test("a second noop survives a restart between its durable intent and the rotation transaction", async () => {
+	class UnverifiedNoopPort extends ContextUsagePort {
+		override async contextUsage(input?: { sessionId: string }): Promise<SessionContextUsage | undefined> {
+			if (input && input.sessionId !== "session-e0") return { percent: 1, tokens: 10_000 };
+			return await super.contextUsage(input);
+		}
+		override async runCompaction(input: SessionCompactionInput): Promise<SessionCompactionResult> {
+			this.compactedAfterSends.push(this.sends.length);
+			this.compactedOnRelay.push(input.relay?.sessionId === input.sessionId);
+			this.percent = undefined;
+			return { status: "succeeded", answered: true, effectUnverified: true };
+		}
+	}
+	const port = new UnverifiedNoopPort({ onBind: (input) => `session-e${input.epoch}` });
+	const logs: string[] = [];
+	let armCrash = false;
+	let crashed = false;
+	await preambleHarness(
+		port,
+		{
+			persona: () => PERSONA,
+			released: (identity) => {
+				if (identity.turn.triggerMessageId === "m-second-noop") armCrash = true;
+			},
+		},
+		(line) => logs.push(line),
+		FAST_RETRY,
+	);
+	const initialStore = database!;
+	const originalTransaction = initialStore.transaction.bind(initialStore);
+	initialStore.transaction = ((operation: (tx: never) => unknown) => {
+		if (armCrash) {
+			armCrash = false;
+			crashed = true;
+			throw new Error("simulated restart before rotation commit");
+		}
+		return originalTransaction(operation as never);
+	}) as typeof initialStore.transaction;
+	port.percent = 5;
+	expect(await sendTurn(port, "first")).toBe(PERSONA);
+	port.percent = COMPACTION_PERCENT + 5;
+	expect(await sendTurn(port, "pending first")).toBe(PERSONA);
+	port.percent = COMPACTION_PERCENT + 6;
+	expect(await sendTurn(port, "pending second")).toBe(PERSONA);
+	port.percent = COMPACTION_PERCENT + 7;
+	enqueue("m-second-noop", "after repeated noops");
+	void manager!.notifyInbound(KEY).catch(() => undefined);
+	await eventually(() => crashed, "the simulated restart boundary was not reached");
+	await manager!.stop();
+	const sendsBeforeRestart = port.sends.length;
+	const intent = database!.core.metaGet(`compaction-escalation:${KEY}`);
+	expect(intent).toBeDefined();
+
+	database!.close();
+	database = await Store.open(join(home, "gateway.db"));
+	registerFixtureBindings(port);
+	manager = new PersonaSessionManager({
+		database,
+		port,
+		instanceId: "instance-test",
+		repo: join(home, "workspace"),
+		submissionRetryDelayMs: 1,
+		log: (line) => logs.push(line),
+		onTurnStart: ({ trigger }) => ({ text: trigger.body, systemPreamble: PERSONA }),
+	});
+	await manager.recover();
+	await eventually(
+		() => port.sends.length === sendsBeforeRestart + 1 && manager!.state(KEY) === "idle",
+		"the recovered actor did not rotate and send on a fresh session",
+	);
+	expect(database.core.metaGet(`compaction-escalation:${KEY}`)).toBeUndefined();
+	expect(database.core.metaGet(`compaction-effect:${KEY}`)).toBeUndefined();
+	expect(port.sends.at(-1)).toMatchObject({ text: "after repeated noops", sessionId: "session-e1" });
+	expect(database.bindings.getSessionRecord(KEY)).toMatchObject({ sessionId: "session-e1", epoch: 1 });
+	expect(
+		logs.filter((line) => line.startsWith("persona_compaction_escalated ") && line.includes("reason=noop")),
+	).toHaveLength(1);
+	const sendsAfterRecovery = port.sends.length;
+	await manager.recover();
+	await manager.tick(KEY);
+	expect(port.sends).toHaveLength(sendsAfterRecovery);
+	expect(database.bindings.getSessionRecord(KEY)).toMatchObject({ sessionId: "session-e1", epoch: 1 });
+});
+
+test("an unmeasured post-compaction turn growth makes compaction verification inconclusive, not a noop", async () => {
+	const port = new ContextUsagePort();
+	const logs: string[] = [];
+	await preambleHarness(port, { persona: () => PERSONA }, (line) => logs.push(line), FAST_RETRY);
+	port.percent = 5;
+	expect(await sendTurn(port, "first")).toBe(PERSONA);
+	port.percent = COMPACTION_PERCENT + 5;
+	port.nextCompactions.push({ status: "succeeded", answered: true, effectUnverified: true });
+	expect(await sendTurn(port, "pending verification")).toBe(PERSONA);
+	port.percent = COMPACTION_PERCENT - 1;
+	port.turnGrowthUnmeasured = true;
+	expect(await sendTurn(port, "inconclusive sample")).toBeUndefined();
+	expect(logs.some((line) => line.startsWith("persona_compaction_inconclusive "))).toBe(true);
+	expect(logs.some((line) => line.startsWith("persona_compaction_noop "))).toBe(false);
+	expect(logs.some((line) => line.startsWith("persona_compaction_verified "))).toBe(false);
+	expect(database!.core.metaGet(`compaction-effect:${KEY}`)).toBeUndefined();
+	expect(database!.core.metaGet(`compaction-escalation:${KEY}`)).toBeUndefined();
+	expect(new Set(port.sends.map((send) => send.sessionId)).size).toBe(1);
+});
+
+test("an unanswered-barrier retry with no readable baseline keeps unverified compaction inconclusive", async () => {
+	const port = new ContextUsagePort();
+	const logs: string[] = [];
+	await preambleHarness(port, { persona: () => PERSONA }, (line) => logs.push(line), FAST_RETRY);
+	port.percent = 5;
+	expect(await sendTurn(port, "first")).toBe(PERSONA);
+	const sessionId = database!.bindings.getSessionRecord(KEY)!.sessionId;
+	// The unverified run has no baseline; existing noop/escalation state must not be cleared.
+	database!.core.metaSet(`compaction-effect:${KEY}`, JSON.stringify({ sessionId, noops: 1 }));
+	const staleEscalation = JSON.stringify({ sessionId, epoch: 0, opRef: "stale-op", attempts: 2 });
+	database!.core.metaSet(`compaction-escalation:${KEY}`, staleEscalation);
+	port.nextUsageReads.push("real", "throw");
+	await heldByUnresolvedCompaction(
+		port,
+		logs,
+		"held after unverified barrier",
+		{ status: "failed", code: "timeout", outcomeUnknown: true },
+		{ status: "succeeded", answered: true, effectUnverified: true },
+	);
+	await eventually(
+		() => port.sends.length === 2 && manager!.state(KEY) === "idle",
+		"the held turn was not sent after the inconclusive barrier",
+	);
+	expect(port.sends[1]).toMatchObject({ text: "held after unverified barrier" });
+	expect(logs.some((line) => line.startsWith("persona_compaction ") && line.includes("status=succeeded"))).toBe(false);
+	expect(
+		logs.some(
+			(line) =>
+				line.startsWith("persona_compaction ") &&
+				line.includes("status=inconclusive") &&
+				line.includes("evidence=unverified_no_baseline") &&
+				line.includes("after=unresolved"),
+		),
+	).toBe(true);
+	expect(database!.core.metaGet(`compaction-unresolved:${KEY}`)).toBeUndefined();
+	const effect = JSON.parse(database!.core.metaGet(`compaction-effect:${KEY}`) ?? "null");
+	expect(effect).toMatchObject({ sessionId, noops: 1 });
+	expect(database!.core.metaGet(`compaction-escalation:${KEY}`)).toBe(staleEscalation);
+});
+
+test("a later proven compaction clears a stale compaction escalation intent", async () => {
+	const port = new ContextUsagePort();
+	await preambleHarness(port, { persona: () => PERSONA });
+	port.percent = 5;
+	expect(await sendTurn(port, "first")).toBe(PERSONA);
+	const sessionId = database!.bindings.getSessionRecord(KEY)!.sessionId;
+	database!.core.metaSet(`compaction-effect:${KEY}`, JSON.stringify({ sessionId, noops: 1 }));
+	database!.core.metaSet(
+		`compaction-escalation:${KEY}`,
+		JSON.stringify({ sessionId, epoch: 0, opRef: "stale-op", attempts: 2 }),
+	);
+	port.percent = COMPACTION_PERCENT + 5;
+	expect(await sendTurn(port, "proven compaction")).toBe(PERSONA);
+	expect(database!.core.metaGet(`compaction-effect:${KEY}`)).toBeUndefined();
+	expect(database!.core.metaGet(`compaction-escalation:${KEY}`)).toBeUndefined();
+});
+
+test("stale or malformed compaction escalation intents are discarded during recovery", async () => {
+	const port = new ContextUsagePort();
+	const logs: string[] = [];
+	await preambleHarness(port, { persona: () => PERSONA }, (line) => logs.push(line), FAST_RETRY);
+	const STALE_KEY = "loopback/loopback/stale-intent";
+	database!.core.metaSet(`compaction-escalation:${KEY}`, "{not-json");
+	database!.core.metaSet(
+		`compaction-escalation:${STALE_KEY}`,
+		JSON.stringify({ sessionId: "gone", epoch: 0, opRef: "missing-op", attempts: 2 }),
+	);
+	await manager!.recover();
+	expect(database!.core.metaGet(`compaction-escalation:${KEY}`)).toBeUndefined();
+	expect(database!.core.metaGet(`compaction-escalation:${STALE_KEY}`)).toBeUndefined();
+	expect(
+		logs.some(
+			(line) =>
+				line.startsWith("persona_compaction_escalation_discarded ") &&
+				line.includes(`origin=${STALE_KEY}`) &&
+				line.includes("opRef=missing-op"),
+		),
+	).toBe(true);
 });
 
 test("an effective compaction followed by a turn adding at least as many tokens is verified, not a noop", async () => {

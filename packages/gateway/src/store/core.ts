@@ -81,6 +81,7 @@ const GROUP_STATEMENT_CACHE_LIMIT = 512;
 export class StoreCore {
 	readonly #database: Database;
 	readonly #backupsDir: string | undefined;
+	#closed = false;
 	readonly #work: WorkGroup;
 	readonly #groupDbs = new Map<OwnerGroup, GroupDb>();
 	#serial = 0;
@@ -475,7 +476,12 @@ export class StoreCore {
 			throw new BrokerAuthorityError("quarantined");
 	}
 
+	get closed(): boolean {
+		return this.#closed;
+	}
+
 	close(): void {
+		this.#closed = true;
 		this.#database.close();
 	}
 
