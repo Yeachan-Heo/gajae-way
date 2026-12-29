@@ -117,3 +117,81 @@ test("suggested backlog.watch and maintenance monitor specs deliver repository a
 		await rm(isolated, { recursive: true, force: true });
 	}
 });
+
+test("spawn dry-run suggested monitor specs pass validateSpec", async () => {
+	const root = await mkdtemp(join(tmpdir(), "gajaeway-spawn-monitors-"));
+	const home = await mkdtemp(join(tmpdir(), "gajaeway-spawn-monitors-home-"));
+	try {
+		const repo = join(root, "demo-repo");
+		await mkdir(join(repo, ".git"), { recursive: true });
+		const runCommand = async (argv: readonly string[]) => {
+			const joined = argv.join(" ");
+			if (joined.includes("config --get")) return { exitCode: 1, stdout: "" };
+			if (argv[0] === "which") return { exitCode: 1, stdout: "" };
+			if (joined.includes("remote get-url")) return { exitCode: 0, stdout: "git@github.com:Owner/demo-repo.git\n" };
+			if (joined.includes("branch --show-current")) return { exitCode: 0, stdout: "main\n" };
+			if (joined.includes("log ")) return { exitCode: 0, stdout: "1798000000\n" };
+			return { exitCode: 1, stdout: "" };
+		};
+		const res = await runSpawn(["--scan-dir", root, "--dry-run"], {
+			home,
+			runCommand,
+			env: { ...process.env, HOME: home, GAJAEWAY_HOME: home, USER: "Owner", USERNAME: "Owner" },
+			log: () => {},
+		});
+		expect(res.profile.suggestedMonitors.length).toBeGreaterThan(0);
+		for (const suggested of res.profile.suggestedMonitors) {
+			expect(() => validateSpec(suggested.spec)).not.toThrow();
+		}
+	} finally {
+		await rm(root, { recursive: true, force: true });
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("spawn backlog.watch suggestions pass validateSpec", async () => {
+	const root = await mkdtemp(join(tmpdir(), "gajaeway-spawn-monitors-bind-"));
+	const home = await mkdtemp(join(tmpdir(), "gajaeway-spawn-monitors-bind-home-"));
+	try {
+		const firstRepo = join(root, "collision-a", "api");
+		const secondRepo = join(root, "collision-b", "api");
+		const underscore = join(root, "my_repo");
+		await mkdir(join(root, "collision-a"), { recursive: true });
+		await mkdir(join(root, "collision-b"), { recursive: true });
+		for (const repo of [firstRepo, secondRepo, underscore]) await mkdir(join(repo, ".git"), { recursive: true });
+		const remotes: Record<string, string> = {
+			[firstRepo]: "git@github.com:Owner/api.git\nmain\n1798500000",
+			[secondRepo]: "git@github.com:Other/api.git\nmain\n1798400000",
+			[underscore]: "git@github.com:Owner/my_repo.git\nmain\n1798300000",
+		};
+		const runCommand = async (argv: readonly string[]) => {
+			const joined = argv.join(" ");
+			if (joined.includes("config --global --get user.name")) return { exitCode: 0, stdout: "Owner\n" };
+			if (joined.includes("config --global --get user.email")) return { exitCode: 0, stdout: "owner@example.com\n" };
+			if (joined.includes("config --get")) return { exitCode: 1, stdout: "" };
+			if (argv[0] === "which") return { exitCode: 1, stdout: "" };
+			for (const [path, payload] of Object.entries(remotes)) {
+				if (!joined.includes(path)) continue;
+				const line = payload.split("\n");
+				if (joined.includes("remote get-url")) return { exitCode: 0, stdout: `${line[0] ?? ""}\n` };
+				if (joined.includes("branch --show-current")) return { exitCode: 0, stdout: `${line[1] ?? ""}\n` };
+				if (joined.includes("log ")) return { exitCode: 0, stdout: `${line[2] ?? "1798000000"}\n` };
+			}
+			return { exitCode: 1, stdout: "" };
+		};
+		const res = await runSpawn(["--scan-dir", root, "--lang", "en", "--dry-run"], {
+			home,
+			env: { ...process.env, HOME: home, GAJAEWAY_HOME: home, USER: "Owner", USERNAME: "Owner" },
+			runCommand,
+			log: () => {},
+		});
+		const backlog = res.profile.suggestedMonitors.filter((item) => item.spec.eventTypes.includes("backlog.watch"));
+		expect(backlog).toHaveLength(2);
+		for (const item of backlog) {
+			expect(() => validateSpec(item.spec)).not.toThrow();
+		}
+	} finally {
+		await rm(root, { recursive: true, force: true });
+		await rm(home, { recursive: true, force: true });
+	}
+});

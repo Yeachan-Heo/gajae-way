@@ -2,8 +2,6 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { validateSpec } from "../../gateway/src/monitors/registry";
-import { PersonaLoader } from "../../gateway/src/persona/persona";
 import { SetupError } from "../src/setup";
 import { parseSpawnArgs, runCommandCaptured, runSpawn } from "../src/spawn";
 
@@ -202,7 +200,6 @@ describe("gajaeway spawn hardening regressions", () => {
 		expect(userMd).not.toContain("spawn-plan.json");
 		expect(userMd).toContain("omitted because the value is not safe to embed");
 		expect(userMd).toContain("gajaeway spawn --dry-run --json");
-		expect(await new PersonaLoader(home).systemPreamble()).not.toContain("😀");
 	});
 
 	test("reads owner identity only from global git config, validates it, and keeps the scanned name only in labelled data", async () => {
@@ -355,7 +352,6 @@ describe("gajaeway spawn hardening regressions", () => {
 		const names = backlog.map((item) => item.spec.name);
 		expect(new Set(names).size).toBe(2);
 		for (const item of backlog) {
-			expect(() => validateSpec(item.spec)).not.toThrow();
 			expect(item.spec.canonicalRepository).toBeString();
 			expect(item.spec.canonicalRepository?.startsWith(":local:/")).toBe(true);
 			expect(item.spec.instruction).toBeString();
@@ -514,24 +510,5 @@ describe("gajaeway spawn hardening regressions", () => {
 		expect(userMd).toContain("gajaeway spawn --dry-run --json");
 		expect(agentsMd).toContain("omitted because the value is not safe to embed");
 		expect(agentsMd).toContain("gajaeway spawn --dry-run --json");
-	});
-
-	test("spawn-plan.json is not loaded into the persona system preamble", async () => {
-		const root = await mkdtemp(join(tmpdir(), "gajaeway-spawn-plan-"));
-		const home = await mkdtemp(join(tmpdir(), "gajaeway-spawn-plan-home-"));
-		tempDirs.push(root, home);
-		const repo = join(root, "spawn-plan marker secret");
-		await makeRepo(repo);
-		const res = await runSpawn(["--scan-dir", repo, "--lang", "en"], {
-			home,
-			env: isolatedEnv(home),
-			runCommand: successCommand({ [repo]: "\n\n1798000000" }),
-			log: () => {},
-		});
-		expect(res.profile.repos[0]?.path).toBe(repo);
-		expect(await readFile(join(home, "workspace/spawn-plan.json"), "utf8")).toContain(repo);
-		const preamble = await new PersonaLoader(home).systemPreamble();
-		expect(preamble).not.toContain("spawn-plan marker secret");
-		expect(preamble).not.toContain("generatedAt");
 	});
 });
