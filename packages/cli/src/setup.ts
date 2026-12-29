@@ -1104,9 +1104,10 @@ export interface ManagerDm {
 
 /**
  * Opens the DM between the bot and its manager, so the gateway can reach them
- * when the model cannot answer. Best effort: without it only those alerts are missing.
+ * when the model cannot answer. Best effort: each configured platform is tried,
+ * and without it only those alerts are missing.
  */
-async function openManagerDm(
+export async function openManagerDm(
 	tokens: SetupTokens,
 	owners: readonly string[],
 	fetcher: FetchLike,
@@ -1114,8 +1115,12 @@ async function openManagerDm(
 ): Promise<ManagerDm | undefined> {
 	const slackOwner = owners.find((id) => /^[UW][A-Z0-9]+$/.test(id));
 	const discordOwner = owners.find((id) => /^\d{15,20}$/.test(id));
-	try {
-		if (tokens.slack && slackOwner) {
+	const warn = (platform: string, error: unknown) =>
+		log(
+			`warning: could not open a DM with the manager on ${platform} (${error instanceof Error ? error.message : String(error)}); set ownerTarget in config.json to receive account alerts`,
+		);
+	if (tokens.slack && slackOwner) {
+		try {
 			const { body, status } = await requestJson(
 				fetcher,
 				"slack",
@@ -1133,8 +1138,12 @@ async function openManagerDm(
 			const id = (body.channel as { id?: unknown } | undefined)?.id;
 			if (body.ok !== true || typeof id !== "string") throw new Error(`slack: ${slackError(body, status)}`);
 			return { platform: "slack", kind: "dm", conversationId: id, peerId: slackOwner };
+		} catch (error) {
+			warn("slack", error);
 		}
-		if (tokens.discord && discordOwner) {
+	}
+	if (tokens.discord && discordOwner) {
+		try {
 			const { body, status } = await requestJson(
 				fetcher,
 				"discord",
@@ -1148,11 +1157,9 @@ async function openManagerDm(
 			);
 			if (typeof body.id !== "string") throw new Error(`discord: HTTP ${status}`);
 			return { platform: "discord", kind: "dm", conversationId: body.id, peerId: discordOwner };
+		} catch (error) {
+			warn("discord", error);
 		}
-	} catch (error) {
-		log(
-			`warning: could not open a DM with the manager (${error instanceof Error ? error.message : String(error)}); set ownerTarget in config.json to receive account alerts`,
-		);
 	}
 	return undefined;
 }

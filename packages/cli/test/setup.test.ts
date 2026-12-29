@@ -819,6 +819,33 @@ exit 0
 		});
 	});
 
+	test("a Slack DM failure still opens the Discord manager DM", async () => {
+		await withHome(async (home) => {
+			const lines: string[] = [];
+			const platform = fakePlatform();
+			const fetch: FetchLike = async (url, init) => {
+				if (url === "https://slack.com/api/conversations.open") return json(200, { ok: false, error: "missing_scope" });
+				if (url === "https://discord.com/api/v10/users/@me/channels") {
+					expect(new Headers(init?.headers).get("authorization")).toBe(`Bot ${DISCORD_TOKEN}`);
+					expect(JSON.parse(String(init?.body))).toEqual({ recipient_id: "1234567890123456" });
+					return json(200, { id: "D-DISCORD" });
+				}
+				return platform.fetch(url, init);
+			};
+			await runSetup(["--from-env", "--adapters", "slack,discord", "--owner", "U0ME,1234567890123456"], {
+				home,
+				env: fullEnv,
+				fetch,
+				log: (line) => lines.push(line),
+			});
+			const config = JSON.parse(await readFile(join(home, "config.json"), "utf8"));
+			expect(config.ownerTarget).toEqual({
+				origin: { platform: "discord", kind: "dm", conversationId: "D-DISCORD", peerId: "1234567890123456" },
+			});
+			expect(lines.join("\n")).toContain("missing_scope");
+		});
+	});
+
 	test("an existing ownerTarget is never replaced by the application owner", async () => {
 		await withHome(async (home) => {
 			const existing = {

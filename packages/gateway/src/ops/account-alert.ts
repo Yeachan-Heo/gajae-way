@@ -31,20 +31,30 @@ export function accountProblem(error: unknown, nowMs: number): AccountProblem | 
 	if (!(error instanceof GjcRuntimeError)) return undefined;
 	const providerCode = error.providerCode?.toLowerCase() ?? "";
 	if (error.code === "provider_auth_failed" || SIGN_IN_CODES.has(providerCode)) return { kind: "sign_in" };
-	const waitMs = error.retryAt === undefined ? 0 : Date.parse(error.retryAt) - nowMs;
-	if (
-		error.code === "provider_quota_exhausted" ||
-		LIMIT_CODES.has(providerCode) ||
-		(error.code === "provider_rate_limited" && waitMs >= LIMIT_MIN_WAIT_MS)
-	)
-		return { kind: "limit", ...(waitMs > 0 ? { retryAt: error.retryAt } : {}) };
+	const retryAtMs = error.retryAt === undefined ? undefined : Date.parse(error.retryAt);
+	const waitMs = retryAtMs === undefined ? undefined : retryAtMs - nowMs;
+	const retryAt = waitMs !== undefined && waitMs > 0 ? { retryAt: error.retryAt } : {};
+	const usageLimit = error.code === "provider_quota_exhausted" || LIMIT_CODES.has(providerCode);
+	if (error.code === "provider_rate_limited") {
+		// A known short wait resolves itself, even when the provider labels it a usage limit.
+		if (waitMs !== undefined && waitMs < LIMIT_MIN_WAIT_MS) return undefined;
+		// A bare short rate limit without a usage-limit code is about this request, not the account.
+		if (waitMs === undefined && !usageLimit) return undefined;
+		return { kind: "limit", ...retryAt };
+	}
+	if (usageLimit) return { kind: "limit", ...retryAt };
 	return undefined;
 }
 
-interface AlertState {
-	readonly kind: AccountProblem["kind"];
+type ProblemKind = AccountProblem["kind"];
+
+interface KindAlertState {
 	readonly alertedAtMs: number;
 	readonly open: boolean;
+}
+
+interface AlertState {
+	readonly kinds: Partial<Record<ProblemKind, KindAlertState>>;
 }
 
 export interface AccountAlerterOptions {
@@ -79,7 +89,8 @@ export class AccountAlerter {
 		// The owner's own conversation already got the failure notice with the same remedy.
 		if (failedOriginKey === ownerKey) return;
 		const state = this.#state();
-		if (state?.kind === problem.kind && now - state.alertedAtMs < (state.open ? REMIND_MS : REOPEN_MS)) return;
+		const prior = state?.kinds[problem.kind];
+		if (prior && now - prior.alertedAtMs < (prior.open ? REMIND_MS : REOPEN_MS)) return;
 		const locale = this.#options.locale(ownerKey);
 		const reset = problem.retryAt
 			? this.#options.render("account.limit.reset", locale, {
@@ -90,26 +101,46 @@ export class AccountAlerter {
 				})
 			: "";
 		if (!this.#options.deliver(owner, this.#options.render(`account.${problem.kind}`, locale, { reset }))) return;
-		this.#save({ kind: problem.kind, alertedAtMs: now, open: true });
+		this.#save({
+			kinds: { ...(state?.kinds ?? {}), [problem.kind]: { alertedAtMs: now, open: true } },
+		});
 		this.#log(`model_account_alerted kind=${problem.kind}`);
 	}
 
 	succeeded(): void {
 		const state = this.#state();
-		if (!state?.open) return;
-		this.#save({ ...state, open: false });
+		if (!state) return;
+		const openKinds = (Object.keys(state.kinds) as ProblemKind[]).filter((kind) => state.kinds[kind]?.open);
+		if (openKinds.length === 0) return;
+		const kinds: Partial<Record<ProblemKind, KindAlertState>> = {};
+		for (const kind of Object.keys(state.kinds) as ProblemKind[]) {
+			const value = state.kinds[kind];
+			if (value) kinds[kind] = value.open ? { ...value, open: false } : value;
+		}
+		this.#save({ kinds });
 		const owner = this.#options.owner();
 		if (owner)
 			this.#options.deliver(owner, this.#options.render("account.recovered", this.#options.locale(originKey(owner))));
-		this.#log(`model_account_recovered kind=${state.kind}`);
+		this.#log(`model_account_recovered kind=${openKinds.join(",")}`);
 	}
 
 	#state(): AlertState | undefined {
 		const raw = this.#options.database.core.metaGet(STATE_KEY);
 		if (raw === undefined) return undefined;
 		try {
-			const state = JSON.parse(raw) as AlertState;
-			return typeof state.alertedAtMs === "number" ? state : undefined;
+			const parsed = JSON.parse(raw) as { kinds?: unknown };
+			if (typeof parsed !== "object" || parsed === null || typeof parsed.kinds !== "object" || parsed.kinds === null)
+				return undefined;
+			const stored = parsed.kinds as Record<string, unknown>;
+			const kinds: Partial<Record<ProblemKind, KindAlertState>> = {};
+			for (const kind of ["sign_in", "limit"] as const) {
+				const value = stored[kind];
+				if (typeof value !== "object" || value === null) continue;
+				const record = value as Record<string, unknown>;
+				if (typeof record.alertedAtMs !== "number" || typeof record.open !== "boolean") continue;
+				kinds[kind] = { alertedAtMs: record.alertedAtMs, open: record.open };
+			}
+			return { kinds };
 		} catch {
 			return undefined;
 		}

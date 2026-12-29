@@ -69,7 +69,18 @@ test("only failures the owner has to act on count as an account problem", () => 
 	expect(kind({ code: "provider_rate_limited", retryAt: "2026-12-29T02:00:00Z" })).toBe("limit");
 	// A short wait, an overload, and a refusal pass or are about the request, not the account.
 	expect(kind({ code: "provider_rate_limited", retryAt: "2026-12-29T00:01:00Z" })).toBeUndefined();
+	expect(
+		kind({ code: "provider_rate_limited", providerCode: "usage_limit_reached", retryAt: "2026-12-29T00:01:00Z" }),
+	).toBeUndefined();
 	expect(kind({ code: "provider_rate_limited" })).toBeUndefined();
+	// A usage limit without a reset time, or one still far away, is actionable.
+	expect(kind({ code: "provider_rate_limited", providerCode: "usage_limit_reached" })).toBe("limit");
+	expect(
+		accountProblem(
+			failure({ code: "provider_rate_limited", providerCode: "usage_limit_reached", retryAt: "2026-12-29T00:15:00Z" }),
+			now,
+		),
+	).toEqual({ kind: "limit", retryAt: "2026-12-29T00:15:00Z" });
 	expect(kind({ code: "agent_error", providerCode: "overloaded_error" })).toBeUndefined();
 	expect(kind({ code: "provider_refusal" })).toBeUndefined();
 	expect(accountProblem(new Error("token_expired"), now)).toBeUndefined();
@@ -107,6 +118,40 @@ test("alternating failure and success does not flood the owner; an unresolved in
 	clock.now += 2 * 60 * MINUTE;
 	alerts.failed(SIGN_IN, "slack/channel/A");
 	expect(sent).toHaveLength(4);
+});
+
+test("alternating kinds share the repeat and reopen limits, and recovery is one message", async () => {
+	const { create, sent, clock } = await alerter();
+	const LIMIT = failure({ code: "provider_quota_exhausted" });
+	// Each genuinely different kind gets its first alert, through separate instances
+	// sharing the store so the state survives a restart.
+	create().failed(SIGN_IN, "slack/channel/A");
+	create().failed(LIMIT, "slack/channel/B");
+	expect(sent).toHaveLength(2);
+	// Alternating between them inside an open incident neither reopens nor repeats.
+	for (let round = 0; round < 5; round++) {
+		clock.now += MINUTE;
+		create().failed(SIGN_IN, "slack/channel/A");
+		create().failed(LIMIT, "slack/channel/B");
+	}
+	expect(sent).toHaveLength(2);
+	// The incident repeats once each kind is due again.
+	clock.now += 23 * 60 * MINUTE;
+	create().failed(SIGN_IN, "slack/channel/A");
+	expect(sent).toHaveLength(2);
+	clock.now += 2 * 60 * MINUTE;
+	create().failed(SIGN_IN, "slack/channel/A");
+	create().failed(LIMIT, "slack/channel/B");
+	expect(sent).toHaveLength(4);
+	// A recovery clears both kinds with one message.
+	create().succeeded();
+	expect(sent).toHaveLength(5);
+	expect(sent[4]).toContain("works again");
+	// Neither kind reopens within an hour of the last alert.
+	clock.now += 10 * MINUTE;
+	create().failed(SIGN_IN, "slack/channel/A");
+	create().failed(LIMIT, "slack/channel/B");
+	expect(sent).toHaveLength(5);
 });
 
 test("a limit names its reset time in the owner's language", async () => {

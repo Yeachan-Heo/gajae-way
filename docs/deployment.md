@@ -248,9 +248,9 @@ Continuous coverage is configured on each persisted monitor, not inferred from `
 
 ### When the AI account stops working
 
-If the model provider refuses the bot's sign-in or key, or its usage limit is reached, the gateway sends a fixed message to `ownerTarget`: once per incident, again after 24 hours while it lasts, and once when a turn succeeds again. A rate limit that resets within ten minutes is not reported. Conversations that fail also get their usual `[turn failed]` notice. Fix it with `gajaeway login` on the bot's computer. This covers the GJC engine only.
+If the model provider refuses the bot's sign-in or key, or its usage limit is reached, the gateway sends a fixed message to the configured `ownerTarget` — a DM by default, or whatever owner target was configured — once per incident, again after 24 hours while it lasts, and once when a turn succeeds again. A rate limit that resets within ten minutes is not reported. Conversations that fail also get their usual `[turn failed]` notice. Fix it with `gajaeway login` on the bot's computer. This covers the GJC engine only.
 
-On a new home, setup opens the DM with the manager (the Slack member you chose, or the Discord application owner) and saves it as `ownerTarget`. That also makes this person the one owner on every platform; see `ownerTarget` above. An existing home needs `ownerTarget` in `config.json` to receive these messages.
+On a new home, setup (`gajaeway setup` or `gajaeway up`) opens the DM with the manager (the Slack member you chose, or the Discord application owner) and saves it as `ownerTarget`. That also makes this person the one owner on every platform; see `ownerTarget` above. An existing home needs `ownerTarget` in `config.json` to receive these messages.
 
 ### Working unprompted
 
