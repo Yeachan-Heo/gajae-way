@@ -1,6 +1,7 @@
 # gajae-way
 
-**Drop a work-first coding teammate into Slack, Discord, and Telegram — with plain-Markdown memory, crash-safe turns, and a portable agent backend.**
+**Agent to Employee.**
+Drop a work-first coding teammate into Slack, Discord, and Telegram — with plain-Markdown memory, crash-safe turns, and a portable agent backend.
 
 <p align="center">
   <img src="assets/logo-horizontal.png" alt="gajae-way" width="640">
@@ -17,7 +18,7 @@
   <strong>English</strong> · <a href="README.ko.md">한국어</a>
 </p>
 
-<p align="center"><sub><em>gajae</em> (가재) means crayfish/lobster in Korean 🦞 — keep your agent's soul, memory, and team channels, and swap the AI runtime underneath anytime.</sub></p>
+<p align="center"><sub><em>gajae</em> (가재) means crayfish/lobster in Korean 🦞 — turn any coding agent into a resident employee, and swap the runtime underneath without losing their memory or desk.</sub></p>
 
 ---
 

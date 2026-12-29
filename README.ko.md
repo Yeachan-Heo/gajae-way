@@ -1,6 +1,7 @@
 # gajae-way
 
-**슬랙·디스코드·텔레그램에 풀어두는 실무형(Work-first) 코딩 팀원 — 평문 마크다운 영속 메모리, 크래시에 강한 턴 엔진, 교체 가능한 에이전트 백엔드.**
+**Agent to Employee — 코딩 에이전트를 팀원으로.**
+슬랙·디스코드·텔레그램에 풀어두는 실무형(Work-first) 팀 에이전트 — 평문 마크다운 영속 메모리, 크래시에 강한 턴 엔진, 교체 가능한 에이전트 백엔드.
 
 <p align="center">
   <img src="assets/logo-horizontal.png" alt="gajae-way" width="640">
@@ -17,7 +18,7 @@
   <a href="README.md">English</a> · <strong>한국어</strong>
 </p>
 
-<p align="center"><sub>에이전트의 영혼과 기억과 팀 대화방은 그대로 두고, 밑단 코딩 런타임만 언제든 갈아끼우세요 🦞</sub></p>
+<p align="center"><sub>어떤 코딩 에이전트든 팀의 상주 직원으로 만들고, 기억과 자리는 그대로 둔 채 밑단 런타임만 언제든 교체하세요 🦞</sub></p>
 
 ---
 
