@@ -273,6 +273,139 @@ describe("gajaeway up", () => {
 		]);
 	});
 
+	test("reuses a verified daemon while waiting for readiness instead of spawning and overwriting its PID", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-daemon-reuse-"));
+		const binDir = await mkdtemp(join(tmpdir(), "gajaeway-up-daemon-reuse-bin-"));
+		tempDirs.push(home, binDir);
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		await mkdir(join(home, "workspace"), { recursive: true });
+		await writeFile(join(home, "workspace", "SOUL.md"), "# Existing\n");
+		await writeFile(join(binDir, "gajaeway-gateway"), "#!/bin/sh\n", { mode: 0o755 });
+		await writeFile(
+			join(home, "up-pids.json"),
+			JSON.stringify({
+				processes: [
+					{
+						role: "daemon",
+						pid: 71_002,
+						cmd: join(binDir, "gajaeway-gateway"),
+						startedAt: "2026-12-30T00:00:00Z",
+						startIdentity: "seam:live-daemon",
+					},
+				],
+			}),
+		);
+
+		const spawned: UpSpawnSpec[] = [];
+		let nextPid = 71_000;
+		let probeCount = 0;
+		const res = await runUp(["--bin-dir", binDir], {
+			home,
+			brokerSettleMs: 0,
+			pollIntervalMs: 1,
+			sleep: async () => {},
+			log: () => {},
+			verifyProcess: (proc) => proc.role === "daemon" && proc.startIdentity === "seam:live-daemon",
+			probeGateway: async () => {
+				probeCount++;
+				// Initial already-running check and first retry probe fail while the daemon starts.
+				return probeCount >= 3;
+			},
+			readProcessStartIdentity: (pid) => `seam:${pid}`,
+			spawnDetached: (spec) => {
+				spawned.push(spec);
+				return ++nextPid;
+			},
+		});
+
+		expect(res.alreadyRunning).toBe(false);
+		expect(spawned.map((s) => [s.cmd, ...s.args])).toEqual([[join(binDir, "gajaeway-gateway"), "broker"]]);
+
+		const saved = JSON.parse(await readFile(join(home, "up-pids.json"), "utf8")) as {
+			processes: Array<{ role: string; pid: number; startIdentity?: string }>;
+		};
+		expect(saved.processes.find((p) => p.role === "daemon")).toMatchObject({
+			role: "daemon",
+			pid: 71_002,
+			startIdentity: "seam:live-daemon",
+		});
+		expect(saved.processes.find((p) => p.role === "broker")).toMatchObject({
+			role: "broker",
+			pid: 71_001,
+		});
+
+		const killed: Array<[number, NodeJS.Signals]> = [];
+		const downRes = await runDown({
+			home,
+			log: () => {},
+			shutdownGateway: async () => false,
+			verifyProcess: () => true,
+			killPid: (pid, sig) => {
+				killed.push([pid, sig]);
+			},
+		});
+		expect(downRes.stoppedPids.map((p) => p.role)).toEqual(["daemon", "broker"]);
+		expect(killed).toEqual([
+			[71_002, "SIGTERM"],
+			[71_001, "SIGTERM"],
+		]);
+	});
+
+	test("replaces a stale daemon entry with the newly spawned daemon PID", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-daemon-stale-"));
+		const binDir = await mkdtemp(join(tmpdir(), "gajaeway-up-daemon-stale-bin-"));
+		tempDirs.push(home, binDir);
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		await mkdir(join(home, "workspace"), { recursive: true });
+		await writeFile(join(home, "workspace", "SOUL.md"), "# Existing\n");
+		await writeFile(join(binDir, "gajaeway-gateway"), "#!/bin/sh\n", { mode: 0o755 });
+		await writeFile(
+			join(home, "up-pids.json"),
+			JSON.stringify({
+				processes: [
+					{
+						role: "daemon",
+						pid: 72_002,
+						cmd: join(binDir, "gajaeway-gateway"),
+						startedAt: "2026-12-30T00:00:00Z",
+						startIdentity: "seam:stale-daemon",
+					},
+				],
+			}),
+		);
+
+		const spawned: UpSpawnSpec[] = [];
+		let nextPid = 72_000;
+		let probeCount = 0;
+		await runUp(["--bin-dir", binDir], {
+			home,
+			brokerSettleMs: 0,
+			pollIntervalMs: 1,
+			sleep: async () => {},
+			log: () => {},
+			verifyProcess: () => false,
+			probeGateway: async () => ++probeCount >= 2,
+			readProcessStartIdentity: (pid) => `seam:${pid}`,
+			spawnDetached: (spec) => {
+				spawned.push(spec);
+				return ++nextPid;
+			},
+		});
+
+		expect(spawned.map((s) => [s.cmd, ...s.args])).toEqual([
+			[join(binDir, "gajaeway-gateway"), "broker"],
+			[join(binDir, "gajaeway-gateway"), "daemon"],
+		]);
+		const saved = JSON.parse(await readFile(join(home, "up-pids.json"), "utf8")) as {
+			processes: Array<{ role: string; pid: number; startIdentity?: string }>;
+		};
+		expect(saved.processes.find((p) => p.role === "daemon")).toMatchObject({
+			role: "daemon",
+			pid: 72_002,
+			startIdentity: "seam:72002",
+		});
+	});
+
 	test("persists each adapter PID before a later adapter spawn failure so down can stop earlier adapters", async () => {
 		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-adapter-fail-"));
 		const binDir = await mkdtemp(join(tmpdir(), "gajaeway-up-adapter-fail-bin-"));

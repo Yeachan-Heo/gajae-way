@@ -539,15 +539,17 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 		if (brokerSettleMs > 0) await sleep(brokerSettleMs);
 	}
 
-	const daemonPid = await spawnDetached({
-		cmd: gatewayBinary,
-		args: ["daemon"],
-		env: childEnv,
-		logPath: join(logsDir, "daemon.log"),
-		cwd,
-	});
-	if (daemonPid !== undefined) {
-		await recordTracked("daemon", daemonPid, gatewayBinary);
+	if (!trackedByRole.has("daemon")) {
+		const daemonPid = await spawnDetached({
+			cmd: gatewayBinary,
+			args: ["daemon"],
+			env: childEnv,
+			logPath: join(logsDir, "daemon.log"),
+			cwd,
+		});
+		if (daemonPid !== undefined) {
+			await recordTracked("daemon", daemonPid, gatewayBinary);
+		}
 	}
 
 	const deadline = Date.now() + timeoutMs;
