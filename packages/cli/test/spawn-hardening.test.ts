@@ -38,9 +38,9 @@ function successCommand(remote: Record<string, string>) {
 		for (const [path, payload] of Object.entries(remote)) {
 			if (!joined.includes(path)) continue;
 			const line = payload.split("\n");
-			if (joined.includes("remote get-url")) return { exitCode: 0, stdout: (line[0] ?? "") + "\n" };
-			if (joined.includes("branch --show-current")) return { exitCode: 0, stdout: (line[1] ?? "") + "\n" };
-			if (joined.includes("log ")) return { exitCode: 0, stdout: (line[2] ?? "1798000000") + "\n" };
+			if (joined.includes("remote get-url")) return { exitCode: 0, stdout: `${line[0] ?? ""}\n` };
+			if (joined.includes("branch --show-current")) return { exitCode: 0, stdout: `${line[1] ?? ""}\n` };
+			if (joined.includes("log ")) return { exitCode: 0, stdout: `${line[2] ?? "1798000000"}\n` };
 		}
 		return { exitCode: 1, stdout: "" };
 	};
