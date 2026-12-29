@@ -3,7 +3,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { originKey } from "@gajae-gateway/protocol";
+import { originKey, ProtocolError } from "@gajae-gateway/protocol";
 import { createDiscordMessageCreateHandler, decideInbound, ReconnectingGateway } from "../../adapter-discord/src/main";
 import { discordMessageOrigin } from "../../adapter-discord/src/origin";
 import { snowflakeFromTimestamp } from "../../adapter-discord/src/recovery";
@@ -1108,6 +1108,193 @@ test("a pending-root query unresolved past the adapter watchdog keeps the legacy
 	expect(database.inbox.messageRow(triggerId, "discord/channel/channel-1")).toBeUndefined();
 });
 
+test("an unrelated failing channel does not keep a deleted legacy root held", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-discord-unrelated-failure-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		channels: { "channel-1": { engagement: "open" } },
+		dmPolicy: "open",
+	};
+	const bot = { id: "bot-9" };
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 120_000);
+	const triggerContent = `<@${bot.id}> what is the build status?`;
+
+	const seeded = await Store.open(config.dbPath);
+	attachTestBrokerOwnership(
+		seeded,
+		sessionPortFromResponder({
+			bind: async (key, epoch) => `session-${key}-${epoch}`,
+			respond: async () => "acknowledged",
+		}),
+		join(directory, "agent"),
+	);
+	seedParentChannelRoot(seeded, triggerId, triggerContent, now - 120_000);
+	seeded.close();
+	// The persisted Discord watermark is at/past the root id, so the normal
+	// after-watermark scan cannot see this still-pending parent-origin root.
+	await writeFile(
+		join(directory, "recovery-cursor.json"),
+		JSON.stringify({
+			recoveredThrough: { "channel-1": triggerId },
+			quarantined: {},
+			knownDms: {},
+			attempts: {},
+			acknowledged: { [triggerId]: 1 },
+			deadLetters: [],
+			deadLetterDigest: {},
+			sequence: 1,
+		}),
+	);
+
+	const database = await Store.open(config.dbPath);
+	const turns: string[] = [];
+	const parentRootTurns: string[] = [];
+	const sessionPort = sessionPortFromScript({
+		bind: async (key, epoch) => `session-${key}-${epoch}`,
+		respond: async (sessionId, text) => {
+			turns.push(text);
+			if (sessionId === "session-discord/channel/channel-1-0") parentRootTurns.push(text);
+			return "acknowledged";
+		},
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({
+		config,
+		database,
+		sessionPort,
+		onStop: () => database.close(),
+		legacyDiscordThreadRootAdapterWaitMs: 300,
+	});
+	client = await GajaewayClient.connectSocket(config.socketPath, {
+		adapterPlatform: "discord",
+		adapterThreadRootReconciliation: true,
+	});
+	const fixture = makeDiscordRecoveryFixture({
+		directory,
+		client,
+		bot,
+		now,
+		triggerId,
+		triggerContent,
+		replies: [],
+		triggerDeleted: true,
+		failingChannelId: "channel-2",
+	});
+	adapter = fixture.adapter;
+	await adapter.recoverMissedMessages();
+	for (let attempt = 0; attempt < 400 && turns.length === 0; attempt++) await Bun.sleep(10);
+	expect(turns).toHaveLength(1);
+	expect(parentRootTurns).toHaveLength(1);
+	expect(turns[0]).toContain(triggerContent);
+});
+
+test("a legacy root the gateway permanently rejects is answered in its parent channel", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-discord-rejected-root-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		channels: { "channel-1": { engagement: "open" } },
+		dmPolicy: "open",
+	};
+	const bot = { id: "bot-9" };
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 120_000);
+	const triggerContent = `<@${bot.id}> what is the build status?`;
+
+	const seeded = await Store.open(config.dbPath);
+	attachTestBrokerOwnership(
+		seeded,
+		sessionPortFromResponder({
+			bind: async (key, epoch) => `session-${key}-${epoch}`,
+			respond: async () => "acknowledged",
+		}),
+		join(directory, "agent"),
+	);
+	seedParentChannelRoot(seeded, triggerId, triggerContent, now - 120_000);
+	seeded.close();
+	// The persisted Discord watermark is at/past the root id, so the normal
+	// after-watermark scan cannot see this still-pending parent-origin root.
+	await writeFile(
+		join(directory, "recovery-cursor.json"),
+		JSON.stringify({
+			recoveredThrough: { "channel-1": triggerId },
+			quarantined: {},
+			knownDms: {},
+			attempts: {},
+			// No saved ACK: a saved one would settle the root on its first rejection.
+			acknowledged: {},
+			deadLetters: [],
+			deadLetterDigest: {},
+			sequence: 1,
+		}),
+	);
+
+	const database = await Store.open(config.dbPath);
+	const turns: string[] = [];
+	const parentRootTurns: string[] = [];
+	const sessionPort = sessionPortFromScript({
+		bind: async (key, epoch) => `session-${key}-${epoch}`,
+		respond: async (sessionId, text) => {
+			turns.push(text);
+			if (sessionId === "session-discord/channel/channel-1-0") parentRootTurns.push(text);
+			return "acknowledged";
+		},
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({
+		config,
+		database,
+		sessionPort,
+		onStop: () => database.close(),
+		legacyDiscordThreadRootAdapterWaitMs: 300,
+	});
+	client = await GajaewayClient.connectSocket(config.socketPath, {
+		adapterPlatform: "discord",
+		adapterThreadRootReconciliation: true,
+	});
+	const fixture = makeDiscordRecoveryFixture({
+		directory,
+		client,
+		bot,
+		now,
+		triggerId,
+		triggerContent,
+		replies: [],
+	});
+	adapter = fixture.adapter;
+	const connected = client;
+	const request = connected.request.bind(connected);
+	let rejections = 0;
+	connected.request = (async (verb: string, params: unknown) => {
+		if (verb === "chat.send" && (params as { readonly messageId?: unknown }).messageId === triggerId) {
+			rejections++;
+			// A typed rejection keeps the link up, so only classification can end the hold.
+			throw new ProtocolError("verb_failed", "payload too large");
+		}
+		return await request(verb as never, params as never);
+	}) as typeof connected.request;
+	for (let pass = 0; pass < 3 && turns.length === 0; pass++) {
+		await adapter.recoverMissedMessages();
+		await Bun.sleep(200);
+	}
+	expect(rejections).toBeGreaterThan(0);
+	expect(turns).toHaveLength(1);
+	expect(parentRootTurns).toHaveLength(1);
+	expect(turns[0]).toContain(triggerContent);
+});
+
 test("a startup legacy root is admitted after the watchdog when no adapter connects", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-discord-no-adapter-watchdog-"));
 	const config: GatewayConfig = {
@@ -1927,6 +2114,8 @@ function makeDiscordRecoveryFixture(options: {
 	readonly triggerId: string;
 	readonly triggerContent: string;
 	readonly triggerCreatedAtMs?: number;
+	readonly triggerDeleted?: boolean;
+	readonly failingChannelId?: string;
 	readonly replies: readonly {
 		readonly id: string;
 		readonly content: string;
@@ -1975,7 +2164,7 @@ function makeDiscordRecoveryFixture(options: {
 		messages: {
 			async fetch(fetchOptions: { after?: string; limit: number }) {
 				const after = fetchOptions.after ?? "0";
-				return BigInt(options.triggerId) > BigInt(after) ? [trigger] : [];
+				return !options.triggerDeleted && BigInt(options.triggerId) > BigInt(after) ? [trigger] : [];
 			},
 		},
 		threads: {
@@ -1986,6 +2175,7 @@ function makeDiscordRecoveryFixture(options: {
 	const discord = {
 		channels: {
 			fetch: async (id: string) => {
+				if (id === options.failingChannelId) throw new Error("service temporarily unavailable");
 				if (id === "channel-1") return parentChannel;
 				if (id === options.triggerId) return threadChannel;
 				return undefined;
@@ -1999,7 +2189,10 @@ function makeDiscordRecoveryFixture(options: {
 			tokenFile: "token",
 			token: "redacted",
 			configPath: "config",
-			channels: { "channel-1": { engagement: "open" } },
+			channels: {
+				"channel-1": { engagement: "open" },
+				...(options.failingChannelId ? { [options.failingChannelId]: { engagement: "open" } } : {}),
+			},
 		} as never,
 		undefined,
 		undefined,
@@ -2050,6 +2243,7 @@ function childObserved(
 		steers.some((text) => text.includes(childContent)) ||
 		turns.slice(1).some((text) => text.includes(childContent)) ||
 		(consumed !== undefined &&
+			turns.some((text) => text.includes(childContent)) &&
 			consumed.database.inbox.messageRow(consumed.messageId, consumed.originKey)?.state === "done")
 	);
 }

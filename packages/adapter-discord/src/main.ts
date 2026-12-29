@@ -2550,6 +2550,9 @@ export class ReconnectingGateway {
 		// A pass counts as complete only when every non-quarantined target finished cleanly.
 		// Permission-dead targets are still probed on reconnect, but stop driving a 60s error loop.
 		let completed = false;
+		// Held legacy roots depend only on their own channels: an unrelated channel
+		// that keeps failing must not hold them (and their conversation) forever.
+		let rootsSettled = false;
 		try {
 			await this.ensureCursors();
 			if (!this.#cursors) {
@@ -2565,6 +2568,7 @@ export class ReconnectingGateway {
 			// recovers every channel but must not report completion, which would
 			// release the gateway's hold without reconciling them.
 			let incomplete = pendingRootQuery === undefined;
+			let rootsIncomplete = incomplete;
 			const pendingRootsByChannel = pendingRootQuery ?? new Map<string, string[]>();
 			const configuredIds = Object.keys(this.config.channels ?? {});
 			const queue = [...configuredIds, ...Object.keys(this.#cursors.knownDms)];
@@ -2588,7 +2592,10 @@ export class ReconnectingGateway {
 						configuredIds.includes(conversationId),
 						pendingRootsByChannel.get(conversationId) ?? [],
 					);
-					if (result.incomplete) incomplete = true;
+					if (result.incomplete) {
+						incomplete = true;
+						if (pendingRootsByChannel.has(conversationId)) rootsIncomplete = true;
+					}
 					for (const threadId of result.threadIds) {
 						if (seen.has(threadId)) continue;
 						this.#recoverableIds.add(threadId);
@@ -2599,10 +2606,12 @@ export class ReconnectingGateway {
 						`Discord recovery aborted for conversation ${conversationId}: ${error instanceof Error ? error.message : String(error)}`,
 					);
 					incomplete = true;
+					if (pendingRootsByChannel.has(conversationId)) rootsIncomplete = true;
 				}
 			}
 			this.persist(retainRecoveryCursors(this.#cursors, this.#recoverableIds));
 			completed = !incomplete;
+			rootsSettled = !rootsIncomplete;
 		} catch (error) {
 			console.error(
 				`Discord recovery pass failed: ${error instanceof Error ? error.message : String(error)}; retrying with backoff.`,
@@ -2619,11 +2628,11 @@ export class ReconnectingGateway {
 			// A resolved pass means its progress is on disk. Persists stay fire-and-forget
 			// during the pass, then the pass joins the chain before reporting completion.
 			await this.cursorsFlushed;
-			if (completed) await this.#reportRecoveryComplete();
+			if (completed || rootsSettled) await this.#reportRecoveryComplete();
 		}
 	}
 
-	/** Announces a completed recovery pass so the gateway can admit deferred legacy Discord roots. */
+	/** Announces that every held legacy root was reconciled or classified, so the gateway can admit the rest. */
 	async #reportRecoveryComplete(): Promise<void> {
 		const client = this.#client;
 		if (!client) return;
@@ -2830,7 +2839,9 @@ export class ReconnectingGateway {
 	 * Reconciles one startup legacy parent-channel thread root that the persisted
 	 * watermark would skip. Success (including an explicit skip/duplicate) returns
 	 * true; retryable failure keeps the gateway's admission hold by leaving the
-	 * recovery pass incomplete.
+	 * recovery pass incomplete. A root that burned its terminal-failure budget can
+	 * never move, so it is classified too: nothing is discarded, the gateway
+	 * answers its stored row under the parent channel instead of blocking it.
 	 */
 	async #reconcileLegacyRoot(
 		channel: RecoverableChannel,
@@ -2860,7 +2871,7 @@ export class ReconnectingGateway {
 			return true;
 		}
 		const verdict = await this.#deliverRecoveryMessage(message, channelId, botUser);
-		return verdict !== "unavailable" && verdict !== "discard-candidate";
+		return verdict !== "unavailable";
 	}
 
 	/** Recovers one conversation and discovers child threads when this is a configured parent. */
