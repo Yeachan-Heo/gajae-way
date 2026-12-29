@@ -9746,9 +9746,7 @@ test("#1037 host death after a failed lifecycle end requires the dead verdict to
 	await until(() => inspections > prior);
 	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
 	now += 1;
-	await untilSettled(f, result.opRef, () => {
-		now += 1_000;
-	});
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
 	const settled = f.db.work.workAttemptGet(result.opRef);
 	expect(settled?.settledAt).not.toBeNull();
 	expect(f.job().attempts[0]?.endState).toBe("failed");
@@ -10877,9 +10875,7 @@ for (const path of sharedDecisionPaths) {
 		await tick();
 		expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
 		now += 100;
-		await untilSettled(f, result.opRef, () => {
-			now += 1_000;
-		});
+		await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
 		expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).not.toBeNull();
 	});
 }
