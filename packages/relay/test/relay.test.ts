@@ -404,6 +404,44 @@ describe("hosted OAuth relay + gajaeway connect end-to-end", () => {
 		expect(updatedGatewayConfig.credentials["slack-app"]).toBeDefined();
 	});
 
+	test("caps pending pairing sessions with 429 and admits new ones after expiry", async () => {
+		let nowMs = 1_700_000_000_000;
+		const relay = startRelayServer({
+			slack: {
+				clientId: "slack-client-id",
+				clientSecret: "slack-client-secret",
+				signingSecret: SLACK_SIGNING_SECRET,
+			},
+			now: () => nowMs,
+		});
+		const create = async (): Promise<Response> =>
+			await fetch(`${relay.baseUrl}/v1/connect/sessions`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ platform: "slack" }),
+			});
+		try {
+			for (let created = 0; created < 1024; created += 64) {
+				const statuses = await Promise.all(
+					Array.from({ length: 64 }, async () => {
+						const response = await create();
+						await response.text();
+						return response.status;
+					}),
+				);
+				expect(new Set(statuses)).toEqual(new Set([201]));
+			}
+			const rejected = await create();
+			expect(rejected.status).toBe(429);
+			expect(await rejected.json()).toEqual({ error: "too_many_pairing_sessions" });
+
+			nowMs += 10 * 60_000;
+			expect((await create()).status).toBe(201);
+		} finally {
+			await relay.stop();
+		}
+	});
+
 	test("escapes OAuth callback error parameters and Slack errors in relay HTML", async () => {
 		const relay = makeSlackRelay();
 		runningServers.push(relay);

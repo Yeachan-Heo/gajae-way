@@ -110,6 +110,8 @@ const DEFAULT_SLACK_SCOPES = [
 const PAIRING_TTL_MS = 10 * 60_000;
 const WS_TICKET_TTL_MS = 60_000;
 const DEFAULT_ACK_TIMEOUT_MS = 2_500;
+/** Hard bound on concurrent unauthenticated pairing sessions; also bounds expiry scans. */
+const MAX_PAIRING_SESSIONS = 1024;
 const USER_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
 function generateUserCode(): string {
@@ -296,6 +298,9 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 				}
 				if (!config.slack || !tokenSecret) {
 					return jsonResponse(503, { error: "slack_not_configured" });
+				}
+				if (sessions.size >= MAX_PAIRING_SESSIONS) {
+					return jsonResponse(429, { error: "too_many_pairing_sessions" });
 				}
 				const sessionId = randomToken("gwsess_", 18);
 				const pollSecret = randomToken("gwpoll_", 24);
