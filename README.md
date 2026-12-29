@@ -22,78 +22,55 @@ You hired an intern — you wouldn't build a custom Kanban dashboard just to tal
 
 ---
 
-## 60-Second Quick Start
+## 90-Second Quick Start
 
-### 1. Download the standalone binaries (no Bun or Docker required)
-
-Pick your platform from the [latest release](https://github.com/Yeachan-Heo/gajae-way/releases/latest) (`darwin-arm64`, `linux-x64`, or `linux-arm64`):
+Two commands — no Bun, Docker, Redis, or Postgres required (macOS Apple Silicon, Linux x64/arm64):
 
 ```sh
-# macOS (Apple Silicon) — replace darwin-arm64 with linux-x64 or linux-arm64 on Linux
-mkdir -p ~/gajaeway-bin && cd ~/gajaeway-bin
-curl -fsSL https://github.com/Yeachan-Heo/gajae-way/releases/latest/download/gajaeway-darwin-arm64.tar.gz | tar -xz
+# 1. Install all 6 standalone binaries into ~/.local/bin
+curl -fsSL https://raw.githubusercontent.com/Yeachan-Heo/gajae-way/main/scripts/install.sh | sh
+
+# 2. 1-click Slack App Manifest setup + repo auto-scan (`spawn`) + start broker/daemon/adapter
+gajaeway up --engine agy --open
 ```
+
+Make sure Antigravity CLI (`agy` ≥ 1.6.0) is installed and signed in (`agy models`). `gajaeway up --engine agy --open` opens Slack's **1-click App Manifest** page, scans your local repos to draft `SOUL.md` / `USER.md` / `AGENTS.md`, starts the broker, gateway daemon, and chat adapters in the background, and waits until the stack is healthy.
 
 <details>
-<summary>Or build from source (requires Bun ≥ 1.4.0)</summary>
+<summary>Other install &amp; setup paths (manual tarball, zero-portal OAuth relay, GJC runtime, source build, 3-terminal debug)</summary>
 
-```sh
-git clone https://github.com/Yeachan-Heo/gajae-way.git
-cd gajae-way
-bun install
-bun run build   # emits all 6 standalone binaries into dist/
-```
+- **Manual release tarball:**
+  ```sh
+  mkdir -p ~/gajaeway-bin && cd ~/gajaeway-bin
+  curl -fsSL https://github.com/Yeachan-Heo/gajae-way/releases/latest/download/gajaeway-darwin-arm64.tar.gz | tar -xz
+  ```
+- **Zero-portal OAuth against a hosted relay:**
+  ```sh
+  gajaeway connect slack --engine agy --relay-url https://<your-relay>
+  gajaeway up
+  ```
+- **GJC Runtime (`gjc`):** Requires an authenticated `~/.gjc/agent` profile and source checkout (`Bun >= 1.4.0`):
+  ```sh
+  git clone https://github.com/Yeachan-Heo/gajae-way.git && cd gajae-way
+  bun install && bun run build
+  export GAJAEWAY_HOME="$HOME/.gajaeway"
+  bun -e 'import { installPinnedGjc } from "./packages/cli/src/gjc-install.ts"; const { gjc } = await Bun.file("packages/gateway/package.json").json(); await installPinnedGjc({ home: process.env.GAJAEWAY_HOME!, version: gjc.version });'
+  ./dist/gajaeway setup && ./dist/gajaeway setup --broker-agent && ./dist/gajaeway up
+  ```
+- **Install persistent OS services (`launchd` / `systemd`):**
+  ```sh
+  gajaeway services install --bin-dir "$HOME/.local/bin"
+  ```
+- **Manual 3-terminal run (debugging):**
+  ```sh
+  GAJAEWAY_HOME="$HOME/.gajaeway" gajaeway-gateway broker
+  GAJAEWAY_HOME="$HOME/.gajaeway" gajaeway-gateway daemon
+  GAJAEWAY_HOME="$HOME/.gajaeway" gajaeway-slack   # or gajaeway-discord / gajaeway-telegram
+  ```
 
 </details>
 
-### 2. Connect Slack (1-click) and choose your backend
-
-**Option A — Antigravity CLI (`agy` ≥ 1.6.0, recommended):**  
-Make sure `agy` is installed and signed in (`agy models`), then run `setup --engine agy --open`. It opens Slack's **1-click App Manifest** page and writes `$GAJAEWAY_HOME/config.json` with `"engine": "agy"` automatically:
-
-```sh
-export GAJAEWAY_HOME="$HOME/.gajaeway"
-./gajaeway setup --engine agy --open
-# Or zero-portal OAuth login against a hosted gajae-way relay:
-# ./gajaeway connect slack --engine agy --relay-url https://<your-relay>
-./gajaeway-gateway config check
-```
-
-<details>
-<summary>Option B — GJC Runtime (<code>gjc</code>)</summary>
-
-Requires an authenticated GJC profile at `~/.gjc/agent` and a source checkout to install the pinned GJC package declared in [`packages/gateway/package.json`](packages/gateway/package.json):
-
-```sh
-export GAJAEWAY_HOME="$HOME/.gajaeway"
-bun -e 'import { installPinnedGjc } from "./packages/cli/src/gjc-install.ts"; const { gjc } = await Bun.file("packages/gateway/package.json").json(); await installPinnedGjc({ home: process.env.GAJAEWAY_HOME!, version: gjc.version });'
-./dist/gajaeway setup
-./dist/gajaeway setup --broker-agent
-./dist/gajaeway-gateway config check
-```
-
-</details>
-
-> **Heads up:** Default `dmPolicy` is `allowlist` (pass your user ID during setup so DMs work). Group channels answer mentions/replies by default. See the [Deployment Guide](docs/deployment.md) for Discord (**Message Content Intent**) and Telegram steps.
-
-### 3. Start your employee
-
-Run the 3 lightweight binaries (or install `launchd` / `systemd` services with `./gajaeway services install --bin-dir "$PWD"`):
-
-```sh
-# Terminal 1: runtime broker (hosts agy server or gjc broker)
-GAJAEWAY_HOME="$HOME/.gajaeway" ./gajaeway-gateway broker
-
-# Terminal 2: durable gateway daemon
-GAJAEWAY_HOME="$HOME/.gajaeway" ./gajaeway-gateway daemon
-
-# Terminal 3: chat adapter (slack, discord, or telegram — run one or several)
-GAJAEWAY_HOME="$HOME/.gajaeway" ./gajaeway-slack
-
-# Check status or chat directly from your terminal
-GAJAEWAY_HOME="$HOME/.gajaeway" ./gajaeway status
-GAJAEWAY_HOME="$HOME/.gajaeway" ./gajaeway chat
-```
+> **Heads up:** Default `dmPolicy` is `allowlist` (pass your user ID during setup so DMs work). Group channels answer mentions/replies by default. Verify anytime with `gajaeway status`, test locally with `gajaeway chat`, or stop the stack with `gajaeway down`. See the [Deployment Guide](docs/deployment.md) for Discord (**Message Content Intent**) and Telegram steps.
 
 ---
 
@@ -239,14 +216,26 @@ It is not a ready-to-chat deployment: it has no broker service, private pinned-G
 
 ### Publishing packages
 
-`@gajae-gateway/protocol`, `@gajae-gateway/images`, `@gajae-gateway/sdk`, and `@gajae-gateway/cli` are npm-publishable under the `@gajae-gateway` scope. Each has a `build` step that bundles `src/` into ESM `dist/*.js` with Bun, emits `.d.ts` declarations with `tsc` (`emitDeclarationOnly`), and a `prepublishOnly` script that builds before publishing. Protocol, images, and SDK target Node; the CLI targets Bun and requires Bun at runtime. Packing must go through Bun (`bun pm pack`) so `workspace:*` dependencies are rewritten to exact published versions — see [`artifacts/ultragoal-npm-clean-install-verification.txt`](artifacts/ultragoal-npm-clean-install-verification.txt).
+`@gajae-gateway/protocol`, `@gajae-gateway/images`, `@gajae-gateway/sdk`, and `@gajae-gateway/cli` are npm-publishable under the `@gajae-gateway` scope. Each has a `build` step that bundles `src/` into ESM `dist/*.js` with Bun, emits `.d.ts` declarations with `tsc` (`emitDeclarationOnly`), and a `prepublishOnly` script that builds before publishing. Protocol, images, and SDK target Node; the CLI targets Bun and requires Bun at runtime. The published tarball includes `dist/` (resolved by `main` and the default export condition) and `src/` (resolved by the `bun` and `types` conditions; the `types` field points to source, not the generated declarations). Protocol has zero runtime dependencies; images depends on protocol, `image-size`, and `jimp`. Packing must go through Bun, not plain npm: `npm pack --dry-run` only lists a package's contents and does **not** rewrite dependencies — plain `npm pack`/`npm publish` of a package directory leaves `workspace:*` in the packed manifest, which a real npm consumer cannot resolve. `bun pm pack` rewrites each published package's `workspace:*` dependencies on protocol, images, and SDK to the exact versions being packed, producing a registry-valid manifest — the SDK install check is recorded in [`artifacts/ultragoal-npm-clean-install-verification.txt`](artifacts/ultragoal-npm-clean-install-verification.txt).
 
-`scripts/release-packages.ts` releases packages in dependency order (`protocol` → `images` → `sdk` → `cli`):
+`scripts/release-packages.ts` releases packages in dependency order (`protocol` → `images` → `sdk` → `cli`): images and SDK depend on protocol, and CLI depends on SDK.
 
 ```sh
 bun run release:dry-run   # builds each package, then `bun pm pack`s it into dist-packed/ — never touches the registry
 bun run release:publish   # builds and packs each package, then `npm publish`es that tarball (add --tag <name> for a non-latest dist-tag)
 ```
+
+Inspect `dist-packed/*.tgz` from a dry run before ever running `release:publish`. Bun takes the rewritten version from the workspace entries in `bun.lock`, which `bun install` does not refresh after a `package.json` version bump; the script refuses any tarball that pins a sibling package to a version other than the one being released, so bump those `bun.lock` entries together with the manifests. The upload itself uses the npm CLI because only npm supports trusted publishing. Each package's `publishConfig` sets public npm access for the scoped name.
+
+A rerun after a partial failure skips packages whose exact version is already on the registry and applies the dist-tag to them instead (from `--tag`, then the packed `publishConfig.tag`, then npm's configured tag), so a resumed release converges on the same tags as a clean one. It skips a tag already pointing at that version, avoids overwriting a newer observed tag, and refuses to point `latest` at a prerelease unless `--tag` names the tag explicitly.
+
+Because npm has no conditional dist-tag update, the script checks the live pointer before writes — re-reading it immediately before a non-channel tag is written — and, for `latest` and `next`, also checks the highest published version in that channel. The channel floor spans release lines: `next` follows the highest published prerelease even when published under another tag, and a channel tag below the floor is reconciled upward. `latest` uses the published version list as its floor; when a newer release already holds the tag, a fresh version is published under a scratch tag whose name is checked against the tag names read from the registry before publishing, so an operator tag already in that map is never moved or removed, and the scratch tag itself is removed only while it still points at that version. The `gajae-pending-<version>` tag names belong to the release script. A run that finds a newer stable version already published converges `latest` forward to it, and re-derives the channel tag from the published version list after writing. An explicitly promoted prerelease keeps `latest` unless a higher stable version is published or someone moves it by hand.
+
+These checks and post-write reconciliation are best-effort, not an atomic no-rollback guarantee: an interrupted or failed reconciliation may leave a tag stale until a successful retry, and a re-read is detection, not a lock, so a writer that lands between the final read and the write stays invisible. The workflow serializes one class of writers itself: every branch dispatch that requests the same `npm_tag` is grouped as `release-publish-tag-<npm_tag>`, so two such dispatches from different refs cannot interleave a read and a write on that tag. Those runs queue behind each other, and GitHub keeps only the newest pending request in that group, so a third same-tag dispatch replaces the older pending one and that request has to be dispatched again.
+
+Serialization therefore covers requested tags, not the channel tag (`latest` or `next`) that a tag push or an untagged dispatch derives from its checked-out versions. A tag push keeps its per-ref queue and never joins a requested-tag group, a dispatch without `npm_tag` gets a run-scoped group, and a dispatch run from a tag ref shares that tag's queue even when it requests one. Those runs can still interleave, so a concurrent release can move a channel tag backwards between a read and a write; they rely on the script instead, which orders writes forward-only, reconciles the channel floor after publishing, and re-observes an explicit tag immediately before its write, so a release that advanced it before that observation is never overwritten downward. Two unserialized dispatches that publish the same version can both pass the registry check, and the loser's `npm publish` fails loudly, which a rerun resumes and converges.
+
+That run-scoped key is deliberate: manual dispatches on a branch that request no `npm_tag` each run as their own release instead of sharing one queue, because GitHub keeps a single pending run per concurrency group and drops the older one, so a group keyed by branch would silently skip a distinct requested release before its publish job ever started. Release tags must be lowercase: GitHub matches concurrency group names case-insensitively, so a case-variant tag is rejected before publishing, and the publishing job serializes reruns of the same tag. A dispatched `npm_tag` must not contain whitespace or start with `-`: the publishing queue keys on the value as written, while the resolver trims surrounding spaces, an interior newline would split the step-output line, and npm reads a leading dash as an option. Those spellings are rejected before they can publish a tag from a group they do not share with the canonical spelling. A local `release:publish` follows the same rules, and the post-write re-read fails a run whose tag ends up below the channel floor (which is at least the version it wrote), or whose tag cannot be read at all.
 
 ### CI/CD
 
