@@ -383,4 +383,108 @@ describe("hosted OAuth relay + gajaeway connect end-to-end", () => {
 			await chmod(configPath, 0o600);
 		}
 	});
+
+	test("delivers each webhook envelope to only one workspace connection when multiple adapters connect", async () => {
+		const relay = makeSlackRelay();
+		runningServers.push(relay);
+
+		const relayToken = signRelayToken(
+			{ platform: "slack", workspaceId: "T_MULTI", iat: Math.floor(Date.now() / 1000) },
+			SLACK_SIGNING_SECRET,
+		);
+		const receivedA: string[] = [];
+		const receivedB: string[] = [];
+
+		const connectAdapter = (bucket: string[]) =>
+			new SlackSocketMode(
+				async (signal) => {
+					const res = await fetch(`${relay.baseUrl}/v1/connections/open`, {
+						method: "POST",
+						headers: { authorization: `Bearer ${relayToken}` },
+						signal,
+					});
+					const body = (await res.json()) as { ok: boolean; url: string };
+					expect(res.status).toBe(200);
+					return { url: body.url };
+				},
+				{
+					onEvent: (event) => {
+						bucket.push(String(event.text ?? ""));
+					},
+					onSlashCommand: () => {},
+				},
+				{ log: { log: () => {}, error: () => {} } },
+			);
+
+		const adapterA = connectAdapter(receivedA);
+		const adapterB = connectAdapter(receivedB);
+		try {
+			await adapterA.start();
+			await adapterB.start();
+			expect(relay.connectedCount()).toBe(2);
+
+			const nowTs = String(Math.floor(Date.now() / 1000));
+			const eventBody = JSON.stringify({
+				type: "event_callback",
+				team_id: "T_MULTI",
+				event_id: "Ev_Single_1",
+				event: { type: "message", channel: "C123", user: "U_OWNER_1", text: "only-once", ts: "1700000002.000100" },
+			});
+			const res = await fetch(`${relay.baseUrl}/v1/webhooks/slack/events`, {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					"x-slack-request-timestamp": nowTs,
+					"x-slack-signature": computeSlackSignature(SLACK_SIGNING_SECRET, nowTs, eventBody),
+				},
+				body: eventBody,
+			});
+			expect(res.status).toBe(200);
+
+			// Give any stray duplicate delivery a moment to surface
+			await Bun.sleep(100);
+			expect(receivedA.length + receivedB.length).toBe(1);
+			expect([...receivedA, ...receivedB]).toEqual(["only-once"]);
+		} finally {
+			adapterA.stop();
+			adapterB.stop();
+		}
+	});
+
+	test("aborts stalled connect polling requests when --timeout-ms expires", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-connect-timeout-"));
+		tempHomes.push(home);
+		let pollAborted = false;
+		const startedAt = Date.now();
+		await expect(
+			runConnect(["slack", "--relay-url", "http://127.0.0.1:9999", "--no-browser", "--timeout-ms", "1000"], {
+				home,
+				pollIntervalMs: 10,
+				log: () => {},
+				fetch: async (input, init) => {
+					const url = String(input);
+					if (url.endsWith("/v1/connect/sessions")) {
+						return new Response(
+							JSON.stringify({
+								sessionId: "sess-stall",
+								pollSecret: "secret-stall",
+								userCode: "ABCD-EFGH",
+								verificationUrl: "http://127.0.0.1:9999/v1/oauth/slack/verify?session=sess-stall",
+							}),
+							{ status: 200, headers: { "content-type": "application/json" } },
+						);
+					}
+					// Simulate a stalled poll request that never responds unless aborted
+					return await new Promise<Response>((_resolve, reject) => {
+						init?.signal?.addEventListener("abort", () => {
+							pollAborted = true;
+							reject(new DOMException("Aborted", "AbortError"));
+						});
+					});
+				},
+			}),
+		).rejects.toThrow("timed out waiting for slack OAuth authorization");
+		expect(pollAborted).toBe(true);
+		expect(Date.now() - startedAt).toBeLessThan(2_500);
+	});
 });

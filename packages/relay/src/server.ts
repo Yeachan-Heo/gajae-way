@@ -75,6 +75,7 @@ interface WsTicket {
 
 interface InflightAck {
 	readonly workspaceKey: string;
+	readonly peer: ServerWebSocket<WsData>;
 	readonly resolve: (acked: boolean) => void;
 	readonly timer: ReturnType<typeof setTimeout>;
 }
@@ -174,6 +175,7 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 	const sessionsByOAuthState = new Map<string, string>();
 	const tickets = new Map<string, WsTicket>();
 	const sockets = new Map<string, Set<ServerWebSocket<WsData>>>();
+	const deliveryCursor = new Map<string, number>();
 	const inflightAcks = new Map<string, InflightAck>();
 	const ackedEnvelopes: string[] = [];
 
@@ -210,32 +212,32 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 			accepts_response_payload: type === "slash_commands" || type === "interactive",
 		});
 
+		const peerList = [...peers];
+		const startIdx = (deliveryCursor.get(key) ?? 0) % peerList.length;
+		let assignedPeer: ServerWebSocket<WsData> | undefined;
+		for (let offset = 0; offset < peerList.length; offset++) {
+			const idx = (startIdx + offset) % peerList.length;
+			const candidate = peerList[idx] as ServerWebSocket<WsData>;
+			try {
+				candidate.send(frame);
+				assignedPeer = candidate;
+				deliveryCursor.set(key, (idx + 1) % peerList.length);
+				break;
+			} catch {
+				// Stale socket is cleaned up by close handler; try the next live peer.
+			}
+		}
+		if (!assignedPeer) {
+			return { acked: false, envelopeId };
+		}
+
 		const ackPromise = new Promise<boolean>((resolve) => {
 			const timer = setTimeout(() => {
 				inflightAcks.delete(envelopeId);
 				resolve(false);
 			}, ackTimeoutMs);
-			inflightAcks.set(envelopeId, { workspaceKey: key, resolve, timer });
+			inflightAcks.set(envelopeId, { workspaceKey: key, peer: assignedPeer, resolve, timer });
 		});
-
-		let sent = 0;
-		for (const peer of peers) {
-			try {
-				peer.send(frame);
-				sent++;
-			} catch {
-				// Stale socket is cleaned up by close handler.
-			}
-		}
-		if (sent === 0) {
-			const pending = inflightAcks.get(envelopeId);
-			if (pending) {
-				clearTimeout(pending.timer);
-				inflightAcks.delete(envelopeId);
-				pending.resolve(false);
-			}
-			return { acked: false, envelopeId };
-		}
 		const acked = await ackPromise;
 		return { acked, envelopeId };
 	};
@@ -585,7 +587,7 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 					if (typeof parsed.envelope_id === "string") {
 						const key = workspaceKey(ws.data.platform, ws.data.workspaceId);
 						const inflight = inflightAcks.get(parsed.envelope_id);
-						if (inflight && inflight.workspaceKey === key) {
+						if (inflight && inflight.workspaceKey === key && inflight.peer === ws) {
 							clearTimeout(inflight.timer);
 							inflightAcks.delete(parsed.envelope_id);
 							inflight.resolve(true);
@@ -602,15 +604,16 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 				const set = sockets.get(key);
 				if (!set) return;
 				set.delete(ws);
+				for (const [envelopeId, inflight] of inflightAcks) {
+					if (inflight.peer === ws) {
+						clearTimeout(inflight.timer);
+						inflightAcks.delete(envelopeId);
+						inflight.resolve(false);
+					}
+				}
 				if (set.size === 0) {
 					sockets.delete(key);
-					for (const [envelopeId, inflight] of inflightAcks) {
-						if (inflight.workspaceKey === key) {
-							clearTimeout(inflight.timer);
-							inflightAcks.delete(envelopeId);
-							inflight.resolve(false);
-						}
-					}
+					deliveryCursor.delete(key);
 				}
 			},
 		},
