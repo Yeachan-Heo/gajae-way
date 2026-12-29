@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { Dirent } from "node:fs";
-import { chmod, lstat, mkdir, opendir, readFile, rename, stat, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, open, opendir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
+import { homeLayout } from "@gajae-gateway/home";
 import type { MonitorSpec } from "@gajae-gateway/protocol";
 import { enabledAdapters, SetupError } from "./setup";
 
@@ -431,11 +432,58 @@ async function detectRepoStacks(repoDir: string): Promise<string[]> {
 	return stacks;
 }
 
-async function isPrimaryGitRepo(dir: string): Promise<boolean> {
+const MAX_GIT_POINTER_BYTES = 4096;
+const GIT_POINTER_PREFIX = "gitdir: ";
+
+async function readBoundedFile(path: string, maxBytes: number): Promise<string | undefined> {
+	let handle: Awaited<ReturnType<typeof open>> | undefined;
 	try {
-		// Linked git worktrees have a `.git` file pointing to the main repo; skip them
-		// so employee onboarding discovers distinct primary repositories instead of worktrees.
-		return (await stat(join(dir, ".git"))).isDirectory();
+		handle = await open(path, "r");
+		const buffer = Buffer.alloc(maxBytes + 1);
+		const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+		if (bytesRead > maxBytes) return undefined;
+		return buffer.subarray(0, bytesRead).toString("utf8");
+	} catch {
+		return undefined;
+	} finally {
+		await handle?.close().catch(() => {});
+	}
+}
+
+function parseGitDirPointer(content: string): string | undefined {
+	const newline = content.indexOf("\n");
+	const line = (newline === -1 ? content : content.slice(0, newline)).replace(/\r$/, "");
+	if (!line.startsWith(GIT_POINTER_PREFIX)) return undefined;
+	const target = line.slice(GIT_POINTER_PREFIX.length).trim();
+	if (!target || target.includes("\0")) return undefined;
+	return target;
+}
+
+function isSubmoduleGitDir(gitDir: string): boolean {
+	const segments = resolve(gitDir).split(/[\\/]+/);
+	return segments.some((segment, index) => segment === "modules" && segments[index - 1] === ".git");
+}
+
+async function isPrimaryGitRepo(dir: string): Promise<boolean> {
+	const gitPath = join(dir, ".git");
+	try {
+		const entry = await stat(gitPath);
+		if (entry.isDirectory()) return true;
+		if (!entry.isFile()) return false;
+		// Primary checkouts created with --separate-git-dir have a `.git` pointer file.
+		const content = await readBoundedFile(gitPath, MAX_GIT_POINTER_BYTES);
+		if (content === undefined) return false;
+		const target = parseGitDirPointer(content);
+		if (target === undefined) return false;
+		const gitDir = resolve(dir, target);
+		// Submodule checkouts store their git dir under the superproject's `.git/modules`.
+		// Skip them so onboarding discovers top-level primary repositories.
+		if (isSubmoduleGitDir(gitDir)) return false;
+		const targetStat = await stat(gitDir);
+		if (!targetStat.isDirectory()) return false;
+		// Linked worktrees share the main repo and have a `commondir` file in their git dir.
+		if (await exists(join(gitDir, "commondir"))) return false;
+		return await exists(join(gitDir, "HEAD"));
 	} catch {
 		return false;
 	}
@@ -551,14 +599,14 @@ async function inspectRepo(
 	};
 }
 
-async function detectRuntimes(
-	runCmd: (argv: readonly string[]) => Promise<{ readonly exitCode: number; readonly stdout: string }>,
-): Promise<string[]> {
+async function detectRuntimes(home: string, env: NodeJS.ProcessEnv): Promise<string[]> {
 	const candidates = ["agy", "gjc", "claude", "codex"] as const;
+	const managedGjc = homeLayout(home).gjcExecutable();
+	const path = env.PATH ?? "";
 	const results = await Promise.all(
 		candidates.map(async (name) => {
-			const probe = await runCmd(["which", name]);
-			return probe.exitCode === 0 && probe.stdout.trim().length > 0 ? name : undefined;
+			if (name === "gjc" && (await exists(managedGjc))) return name;
+			return Bun.which(name, { PATH: path }) ? name : undefined;
 		}),
 	);
 	return results.filter((name): name is (typeof candidates)[number] => name !== undefined);
@@ -893,7 +941,7 @@ export async function runSpawn(args: readonly string[], options: RunSpawnOptions
 	const [gitNameRes, gitEmailRes, detectedRuntimes, configuredAdapters] = await Promise.all([
 		runCmd(gitArgv(undefined, ["config", "--global", "--get", "user.name"])),
 		runCmd(gitArgv(undefined, ["config", "--global", "--get", "user.email"])),
-		detectRuntimes(runCmd),
+		detectRuntimes(options.home, env),
 		enabledAdapters(options.home),
 	]);
 

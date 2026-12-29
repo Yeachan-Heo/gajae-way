@@ -31,7 +31,6 @@ test("suggested backlog.watch and maintenance monitor specs deliver repository a
 		const runCommand = async (argv: readonly string[]) => {
 			const joined = argv.join(" ");
 			if (joined.includes("config --global --get")) return { exitCode: 1, stdout: "" };
-			if (argv[0] === "which") return { exitCode: 1, stdout: "" };
 			if (joined.includes(repo)) {
 				if (joined.includes("remote get-url")) return { exitCode: 0, stdout: "git@github.com:Owner/api.git\n" };
 				if (joined.includes("branch --show-current")) return { exitCode: 0, stdout: "main\n" };
@@ -127,7 +126,6 @@ test("spawn dry-run suggested monitor specs pass validateSpec", async () => {
 		const runCommand = async (argv: readonly string[]) => {
 			const joined = argv.join(" ");
 			if (joined.includes("config --get")) return { exitCode: 1, stdout: "" };
-			if (argv[0] === "which") return { exitCode: 1, stdout: "" };
 			if (joined.includes("remote get-url")) return { exitCode: 0, stdout: "git@github.com:Owner/demo-repo.git\n" };
 			if (joined.includes("branch --show-current")) return { exitCode: 0, stdout: "main\n" };
 			if (joined.includes("log ")) return { exitCode: 0, stdout: "1798000000\n" };
@@ -169,7 +167,6 @@ test("spawn backlog.watch suggestions pass validateSpec", async () => {
 			if (joined.includes("config --global --get user.name")) return { exitCode: 0, stdout: "Owner\n" };
 			if (joined.includes("config --global --get user.email")) return { exitCode: 0, stdout: "owner@example.com\n" };
 			if (joined.includes("config --get")) return { exitCode: 1, stdout: "" };
-			if (argv[0] === "which") return { exitCode: 1, stdout: "" };
 			for (const [path, payload] of Object.entries(remotes)) {
 				if (!joined.includes(path)) continue;
 				const line = payload.split("\n");

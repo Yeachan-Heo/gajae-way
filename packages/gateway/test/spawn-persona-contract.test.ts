@@ -25,7 +25,6 @@ function successCommand(remote: Record<string, string>) {
 		if (joined.includes("config --global --get user.name")) return { exitCode: 0, stdout: "Owner\n" };
 		if (joined.includes("config --global --get user.email")) return { exitCode: 0, stdout: "owner@example.com\n" };
 		if (joined.includes("config --get")) return { exitCode: 1, stdout: "" };
-		if (argv[0] === "which") return { exitCode: 1, stdout: "" };
 		for (const [path, payload] of Object.entries(remote)) {
 			if (!joined.includes(path)) continue;
 			const line = payload.split("\n");

@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { homeLayout } from "@gajae-gateway/home";
 import { SetupError } from "../src/setup";
 import { parseSpawnArgs, runCommandCaptured, runSpawn } from "../src/spawn";
 
@@ -20,6 +21,13 @@ async function makeRepo(dir: string): Promise<void> {
 	await mkdir(join(dir, ".git"), { recursive: true });
 }
 
+async function makeExecutable(dir: string, name: string): Promise<void> {
+	await mkdir(dir, { recursive: true });
+	const path = join(dir, name);
+	await writeFile(path, "#!/bin/sh\n");
+	await chmod(path, 0o755);
+}
+
 function first<T>(items: readonly T[]): T {
 	const item = items[0];
 	if (item === undefined) throw new Error("expected at least one item");
@@ -32,7 +40,6 @@ function successCommand(remote: Record<string, string>) {
 		if (joined.includes("config --global --get user.name")) return { exitCode: 0, stdout: "Owner\n" };
 		if (joined.includes("config --global --get user.email")) return { exitCode: 0, stdout: "owner@example.com\n" };
 		if (joined.includes("config --get")) return { exitCode: 1, stdout: "" };
-		if (argv[0] === "which") return { exitCode: 1, stdout: "" };
 		for (const [path, payload] of Object.entries(remote)) {
 			if (!joined.includes(path)) continue;
 			const line = payload.split("\n");
@@ -234,7 +241,6 @@ describe("gajaeway spawn hardening regressions", () => {
 		const seen: string[] = [];
 		const runCommand = async (argv: readonly string[]) => {
 			seen.push(argv.join(" "));
-			if (argv[0] === "which") return { exitCode: 1, stdout: "" };
 			return runGit(repo, argv.slice(1));
 		};
 		const res = await runSpawn(["--scan-dir", repo, "--lang", "en"], {
@@ -510,5 +516,102 @@ describe("gajaeway spawn hardening regressions", () => {
 		expect(userMd).toContain("gajaeway spawn --dry-run --json");
 		expect(agentsMd).toContain("omitted because the value is not safe to embed");
 		expect(agentsMd).toContain("gajaeway spawn --dry-run --json");
+	});
+
+	test("discovers separate-git-dir checkouts and skips linked worktrees, submodules, and bad pointers", async () => {
+		const root = await mkdtemp(join(tmpdir(), "gajaeway-spawn-git-shapes-"));
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-spawn-git-shapes-home-"));
+		const isolated = await mkdtemp(join(tmpdir(), "gajaeway-spawn-git-shapes-user-"));
+		tempDirs.push(root, home, isolated);
+		const scanRoot = join(root, "scan");
+		await mkdir(scanRoot, { recursive: true });
+		const gitEnv = {
+			...process.env,
+			HOME: isolated,
+			GIT_CONFIG_GLOBAL: "/dev/null",
+			GIT_CONFIG_NOSYSTEM: "1",
+			GIT_TERMINAL_PROMPT: "0",
+		};
+		const execGit = async (cwd: string, args: readonly string[]) => {
+			const child = Bun.spawn(["git", ...args], {
+				cwd,
+				stdin: "ignore",
+				stdout: "pipe",
+				stderr: "pipe",
+				env: gitEnv,
+			});
+			const [stderr, exitCode] = await Promise.all([new Response(child.stderr).text(), child.exited]);
+			if (exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${stderr}`);
+		};
+
+		const mainRepo = join(scanRoot, "main-repo");
+		await mkdir(mainRepo, { recursive: true });
+		await execGit(mainRepo, ["init", "-q"]);
+		await execGit(mainRepo, ["config", "user.name", "Test"]);
+		await execGit(mainRepo, ["config", "user.email", "test@example.com"]);
+		await execGit(mainRepo, ["config", "commit.gpgsign", "false"]);
+		await writeFile(join(mainRepo, "README.md"), "hello\n");
+		await execGit(mainRepo, ["add", "README.md"]);
+		await execGit(mainRepo, ["commit", "-q", "-m", "init"]);
+		const linkedWorktree = join(scanRoot, "linked-worktree");
+		await execGit(mainRepo, ["worktree", "add", "-q", "-b", "linked", linkedWorktree]);
+
+		const separateCheckout = join(scanRoot, "separate-checkout");
+		await execGit(root, ["init", "-q", `--separate-git-dir=${join(root, "separate.git")}`, separateCheckout]);
+
+		const dangling = join(scanRoot, "dangling-pointer");
+		await mkdir(dangling, { recursive: true });
+		await writeFile(join(dangling, ".git"), `gitdir: ${join(root, "missing-git-dir")}\n`);
+		const malformed = join(scanRoot, "malformed-pointer");
+		await mkdir(malformed, { recursive: true });
+		await writeFile(join(malformed, ".git"), "not a gitdir pointer\n");
+		const oversized = join(scanRoot, "oversized-pointer");
+		await mkdir(oversized, { recursive: true });
+		await writeFile(join(oversized, ".git"), `gitdir: ${"x".repeat(5_000)}\n`);
+		const submodule = join(scanRoot, "submodule-checkout");
+		await mkdir(submodule, { recursive: true });
+		const submoduleGitDir = join(root, "super", ".git", "modules", "sub");
+		await mkdir(submoduleGitDir, { recursive: true });
+		await writeFile(join(submoduleGitDir, "HEAD"), "ref: refs/heads/main\n");
+		await writeFile(join(submodule, ".git"), `gitdir: ${submoduleGitDir}\n`);
+
+		const res = await runSpawn(["--scan-dir", scanRoot, "--lang", "en", "--dry-run"], {
+			home,
+			env: isolatedEnv(home, { HOME: isolated, PATH: "" }),
+			runCommand: successCommand({}),
+			log: () => {},
+		});
+		expect(res.profile.repos.map((repo) => repo.name).sort()).toEqual(["main-repo", "separate-checkout"]);
+	});
+
+	test("detects managed gjc without PATH and PATH runtimes without a which binary", async () => {
+		const root = await mkdtemp(join(tmpdir(), "gajaeway-spawn-runtimes-"));
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-spawn-runtimes-home-"));
+		const pathHome = await mkdtemp(join(tmpdir(), "gajaeway-spawn-runtimes-path-home-"));
+		const binDir = await mkdtemp(join(tmpdir(), "gajaeway-spawn-runtimes-bin-"));
+		tempDirs.push(root, home, pathHome, binDir);
+
+		const managedGjc = homeLayout(home).gjcExecutable();
+		await mkdir(dirname(managedGjc), { recursive: true });
+		await writeFile(managedGjc, "#!/bin/sh\n");
+		await chmod(managedGjc, 0o755);
+		const managed = await runSpawn(["--scan-dir", root, "--lang", "en", "--dry-run"], {
+			home,
+			env: isolatedEnv(home, { PATH: "" }),
+			runCommand: successCommand({}),
+			log: () => {},
+		});
+		expect(managed.profile.detectedRuntimes).toEqual(["gjc"]);
+
+		await makeExecutable(binDir, "agy");
+		await makeExecutable(binDir, "claude");
+		expect(Bun.which("which", { PATH: binDir })).toBeNull();
+		const fromPath = await runSpawn(["--scan-dir", root, "--lang", "en", "--dry-run"], {
+			home: pathHome,
+			env: isolatedEnv(pathHome, { PATH: binDir }),
+			runCommand: successCommand({}),
+			log: () => {},
+		});
+		expect(fromPath.profile.detectedRuntimes).toEqual(["agy", "claude"]);
 	});
 });
