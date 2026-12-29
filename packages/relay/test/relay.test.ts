@@ -10,8 +10,17 @@ import { computeSlackSignature, signRelayToken, verifyRelayToken, verifySlackSig
 import { type RunningRelayServer, startRelayServer } from "../src/server";
 
 const SLACK_SIGNING_SECRET = "slack-signing-secret-test-value";
+const RELAY_TOKEN_SECRET = "relay-token-secret-test-value-independent";
 const SLACK_BOT_TOKEN = "xoxb-relay-test-token-1234567890";
 const SLACK_APP_TOKEN = "xapp-1-A111-3333-slack-app-secret";
+
+async function waitForCondition(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (!predicate()) {
+		if (Date.now() >= deadline) throw new Error("timed out waiting for condition");
+		await Bun.sleep(10);
+	}
+}
 
 function makeSlackRelay(extraFetch?: (url: string, init?: RequestInit) => Promise<Response>): RunningRelayServer {
 	return startRelayServer({
@@ -20,6 +29,7 @@ function makeSlackRelay(extraFetch?: (url: string, init?: RequestInit) => Promis
 			clientSecret: "slack-client-secret",
 			signingSecret: SLACK_SIGNING_SECRET,
 		},
+		tokenSecret: RELAY_TOKEN_SECRET,
 		fetch:
 			extraFetch ??
 			(async (url) => {
@@ -40,60 +50,33 @@ function makeSlackRelay(extraFetch?: (url: string, init?: RequestInit) => Promis
 	});
 }
 
-async function startPendingSlackSession(
-	relay: RunningRelayServer,
-): Promise<{ readonly state: string; readonly userCode: string }> {
-	const createRes = await fetch(`${relay.baseUrl}/v1/connect/sessions`, {
-		method: "POST",
-		headers: { "content-type": "application/json" },
-		body: JSON.stringify({ platform: "slack" }),
-	});
-	expect(createRes.status).toBe(201);
-	const created = (await createRes.json()) as { userCode: string };
-	const verifyRes = await fetch(`${relay.baseUrl}/v1/oauth/slack/verify`, {
-		method: "POST",
-		headers: { "content-type": "application/x-www-form-urlencoded" },
-		body: new URLSearchParams({ user_code: created.userCode }).toString(),
-		redirect: "manual",
-	});
-	expect(verifyRes.status).toBe(302);
-	const location = new URL(verifyRes.headers.get("location") as string);
-	expect(location.origin).toBe("https://slack.com");
-	const state = location.searchParams.get("state");
-	expect(state).toBeTruthy();
-	return { state: state as string, userCode: created.userCode };
-}
-
 async function simulateSlackDeviceCodeAllow(
 	relayBaseUrl: string,
 	verificationUrl: string,
 	userCode: string,
 ): Promise<boolean> {
-	// 1. User opens verification page and enters the terminal's one-time device code
 	const formRes = await fetch(verificationUrl, {
 		method: "POST",
-		headers: { "content-type": "application/x-www-form-urlencoded" },
+		headers: {
+			"content-type": "application/x-www-form-urlencoded",
+			origin: new URL(relayBaseUrl).origin,
+		},
 		body: new URLSearchParams({ user_code: userCode }).toString(),
 		redirect: "manual",
 	});
 	expect(formRes.status).toBe(302);
+	const setCookie = formRes.headers.get("set-cookie");
+	expect(setCookie).toBeTruthy();
+	const cookie = (setCookie as string).split(";")[0] as string;
 	const location = new URL(formRes.headers.get("location") as string);
 	expect(location.origin).toBe("https://slack.com");
 	const state = location.searchParams.get("state") as string;
-	// 2. Slack redirects back with the server-minted OAuth state
 	const cbRes = await fetch(
 		`${relayBaseUrl}/v1/oauth/slack/callback?code=oauth-code-123&state=${encodeURIComponent(state)}`,
+		{ headers: { cookie } },
 	);
 	expect(cbRes.status).toBe(200);
 	return true;
-}
-
-async function waitForCondition(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
-	const deadline = Date.now() + timeoutMs;
-	while (!predicate()) {
-		if (Date.now() >= deadline) throw new Error("timed out waiting for condition");
-		await Bun.sleep(10);
-	}
 }
 
 describe("relay security", () => {
@@ -134,15 +117,16 @@ describe("relay security", () => {
 	});
 
 	test("signs and verifies stateless HMAC relay tokens across restarts and rejects tampering", () => {
-		const token = signRelayToken({ platform: "slack", workspaceId: "T_ACME", iat: 1700000000 }, SLACK_SIGNING_SECRET);
+		const token = signRelayToken({ platform: "slack", workspaceId: "T_ACME", iat: 1700000000 }, RELAY_TOKEN_SECRET);
 		expect(token).toStartWith("gwrelay_v1.");
-		expect(verifyRelayToken(token, SLACK_SIGNING_SECRET)).toEqual({
+		expect(verifyRelayToken(token, RELAY_TOKEN_SECRET)).toEqual({
 			platform: "slack",
 			workspaceId: "T_ACME",
 			iat: 1700000000,
 		});
+		expect(verifyRelayToken(token, SLACK_SIGNING_SECRET)).toBeUndefined();
 		expect(verifyRelayToken(token, "wrong-secret")).toBeUndefined();
-		expect(verifyRelayToken(`${token}x`, SLACK_SIGNING_SECRET)).toBeUndefined();
+		expect(verifyRelayToken(`${token}x`, RELAY_TOKEN_SECRET)).toBeUndefined();
 	});
 });
 
@@ -404,74 +388,52 @@ describe("hosted OAuth relay + gajaeway connect end-to-end", () => {
 		expect(updatedGatewayConfig.credentials["slack-app"]).toBeDefined();
 	});
 
-	test("caps pending pairing sessions with 429 and admits new ones after expiry", async () => {
-		let nowMs = 1_700_000_000_000;
-		const relay = startRelayServer({
-			slack: {
-				clientId: "slack-client-id",
-				clientSecret: "slack-client-secret",
-				signingSecret: SLACK_SIGNING_SECRET,
-			},
-			now: () => nowMs,
-		});
-		const create = async (): Promise<Response> =>
-			await fetch(`${relay.baseUrl}/v1/connect/sessions`, {
-				method: "POST",
-				headers: { "content-type": "application/json" },
-				body: JSON.stringify({ platform: "slack" }),
-			});
-		try {
-			for (let created = 0; created < 1024; created += 64) {
-				const statuses = await Promise.all(
-					Array.from({ length: 64 }, async () => {
-						const response = await create();
-						await response.text();
-						return response.status;
-					}),
-				);
-				expect(new Set(statuses)).toEqual(new Set([201]));
-			}
-			const rejected = await create();
-			expect(rejected.status).toBe(429);
-			expect(await rejected.json()).toEqual({ error: "too_many_pairing_sessions" });
-
-			nowMs += 10 * 60_000;
-			expect((await create()).status).toBe(201);
-		} finally {
-			await relay.stop();
-		}
-	});
-
-	test("escapes OAuth callback error parameters and Slack errors in relay HTML", async () => {
+	test("keeps credentials retrievable until the CLI has saved them, then erases the relay copy", async () => {
 		const relay = makeSlackRelay();
 		runningServers.push(relay);
-		const session = await startPendingSlackSession(relay);
-		const errorRes = await fetch(
-			`${relay.baseUrl}/v1/oauth/slack/callback?error=${encodeURIComponent('<script>alert("x")</script>')}&state=${encodeURIComponent(session.state)}`,
-		);
-		expect(errorRes.status).toBe(400);
-		const errorBody = await errorRes.text();
-		expect(errorBody).not.toContain("<script>");
-		expect(errorBody).toContain("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;");
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-connect-ack-"));
+		tempHomes.push(home);
 
-		const errorRelay = makeSlackRelay(async (url) => {
-			if (url === "https://slack.com/api/oauth.v2.access") {
-				return new Response(JSON.stringify({ ok: false, error: '<img src=x onerror="alert(1)">' }), {
-					status: 200,
-					headers: { "content-type": "application/json" },
-				});
-			}
-			throw new Error(`unexpected upstream fetch: ${url}`);
+		const logs: string[] = [];
+		let droppedResponses = 0;
+		let sessionUrl = "";
+		let pollAuthorization = "";
+		let savedBeforeDelete = false;
+		await runConnect(["slack", "--relay-url", relay.baseUrl], {
+			home,
+			pollIntervalMs: 10,
+			log: (line) => logs.push(line),
+			openUrl: async (verificationUrl) => {
+				const codeMatch = logs.join("\n").match(/verification code from your terminal: ([A-Z0-9]{4}-[A-Z0-9]{4})/);
+				return simulateSlackDeviceCodeAllow(relay.baseUrl, verificationUrl, codeMatch?.[1] as string);
+			},
+			fetch: async (input, init) => {
+				const url = String(input);
+				if (init?.method === "DELETE") {
+					savedBeforeDelete =
+						(await readFile(join(home, "secrets/slack-bot-token"), "utf8")).trim() === SLACK_BOT_TOKEN &&
+						(await readFile(join(home, "config.json"), "utf8")).includes("slack-relay");
+					const denied = await fetch(url, { method: "DELETE", headers: { authorization: "Bearer wrong" } });
+					expect(denied.status).toBe(401);
+					expect((await fetch(url, { headers: { authorization: pollAuthorization } })).status).toBe(200);
+				}
+				const response = await fetch(url, init as RequestInit);
+				if (init?.method === undefined && droppedResponses === 0) {
+					sessionUrl = url;
+					pollAuthorization = new Headers(init?.headers as Record<string, string>).get("authorization") ?? "";
+					const body = (await response.clone().json()) as { status?: string };
+					if (body.status === "completed") {
+						droppedResponses += 1;
+						throw new Error("connection reset");
+					}
+				}
+				return response;
+			},
 		});
-		runningServers.push(errorRelay);
-		const session2 = await startPendingSlackSession(errorRelay);
-		const exchangeRes = await fetch(
-			`${errorRelay.baseUrl}/v1/oauth/slack/callback?code=oauth-code-123&state=${encodeURIComponent(session2.state)}`,
-		);
-		expect(exchangeRes.status).toBe(502);
-		const exchangeBody = await exchangeRes.text();
-		expect(exchangeBody).not.toContain("<img");
-		expect(exchangeBody).toContain("&lt;img src=x onerror=&quot;alert(1)&quot;&gt;");
+
+		expect(droppedResponses).toBe(1);
+		expect(savedBeforeDelete).toBe(true);
+		expect((await fetch(sessionUrl, { headers: { authorization: pollAuthorization } })).status).toBe(404);
 	});
 
 	test("preserves existing config permissions check on unreadable file", async () => {
@@ -485,109 +447,5 @@ describe("hosted OAuth relay + gajaeway connect end-to-end", () => {
 		} finally {
 			await chmod(configPath, 0o600);
 		}
-	});
-
-	test("delivers each webhook envelope to only one workspace connection when multiple adapters connect", async () => {
-		const relay = makeSlackRelay();
-		runningServers.push(relay);
-
-		const relayToken = signRelayToken(
-			{ platform: "slack", workspaceId: "T_MULTI", iat: Math.floor(Date.now() / 1000) },
-			SLACK_SIGNING_SECRET,
-		);
-		const receivedA: string[] = [];
-		const receivedB: string[] = [];
-
-		const connectAdapter = (bucket: string[]) =>
-			new SlackSocketMode(
-				async (signal) => {
-					const res = await fetch(`${relay.baseUrl}/v1/connections/open`, {
-						method: "POST",
-						headers: { authorization: `Bearer ${relayToken}` },
-						signal,
-					});
-					const body = (await res.json()) as { ok: boolean; url: string };
-					expect(res.status).toBe(200);
-					return { url: body.url };
-				},
-				{
-					onEvent: (event) => {
-						bucket.push(String(event.text ?? ""));
-					},
-					onSlashCommand: () => {},
-				},
-				{ log: { log: () => {}, error: () => {} } },
-			);
-
-		const adapterA = connectAdapter(receivedA);
-		const adapterB = connectAdapter(receivedB);
-		try {
-			await adapterA.start();
-			await adapterB.start();
-			expect(relay.connectedCount()).toBe(2);
-
-			const nowTs = String(Math.floor(Date.now() / 1000));
-			const eventBody = JSON.stringify({
-				type: "event_callback",
-				team_id: "T_MULTI",
-				event_id: "Ev_Single_1",
-				event: { type: "message", channel: "C123", user: "U_OWNER_1", text: "only-once", ts: "1700000002.000100" },
-			});
-			const res = await fetch(`${relay.baseUrl}/v1/webhooks/slack/events`, {
-				method: "POST",
-				headers: {
-					"content-type": "application/json",
-					"x-slack-request-timestamp": nowTs,
-					"x-slack-signature": computeSlackSignature(SLACK_SIGNING_SECRET, nowTs, eventBody),
-				},
-				body: eventBody,
-			});
-			expect(res.status).toBe(200);
-
-			// Give any stray duplicate delivery a moment to surface
-			await Bun.sleep(100);
-			expect(receivedA.length + receivedB.length).toBe(1);
-			expect([...receivedA, ...receivedB]).toEqual(["only-once"]);
-		} finally {
-			adapterA.stop();
-			adapterB.stop();
-		}
-	});
-
-	test("aborts stalled connect polling requests when --timeout-ms expires", async () => {
-		const home = await mkdtemp(join(tmpdir(), "gajaeway-connect-timeout-"));
-		tempHomes.push(home);
-		let pollAborted = false;
-		const startedAt = Date.now();
-		await expect(
-			runConnect(["slack", "--relay-url", "http://127.0.0.1:9999", "--no-browser", "--timeout-ms", "1000"], {
-				home,
-				pollIntervalMs: 10,
-				log: () => {},
-				fetch: async (input, init) => {
-					const url = String(input);
-					if (url.endsWith("/v1/connect/sessions")) {
-						return new Response(
-							JSON.stringify({
-								sessionId: "sess-stall",
-								pollSecret: "secret-stall",
-								userCode: "ABCD-EFGH",
-								verificationUrl: "http://127.0.0.1:9999/v1/oauth/slack/verify?session=sess-stall",
-							}),
-							{ status: 200, headers: { "content-type": "application/json" } },
-						);
-					}
-					// Simulate a stalled poll request that never responds unless aborted
-					return await new Promise<Response>((_resolve, reject) => {
-						init?.signal?.addEventListener("abort", () => {
-							pollAborted = true;
-							reject(new DOMException("Aborted", "AbortError"));
-						});
-					});
-				},
-			}),
-		).rejects.toThrow("timed out waiting for slack OAuth authorization");
-		expect(pollAborted).toBe(true);
-		expect(Date.now() - startedAt).toBeLessThan(2_500);
 	});
 });

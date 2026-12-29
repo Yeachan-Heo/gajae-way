@@ -196,6 +196,7 @@ export {
 	stripCliProviderPrefix,
 	verifyCliEngineExecutable,
 } from "./cli-engines";
+export * from "./config-schema";
 export {
 	type ChannelEngagementDecision,
 	type ChannelEngagementInput,

@@ -7226,10 +7226,17 @@ function alertSilentOrigins(runtime: Runtime, alerter: OriginSilentAlerter): voi
 	}
 }
 
+/** An age expiration idle for this long is stale history, not a fresh incident worth an owner DM. */
+const STALE_DELIVERY_EXPIRY_AGE_MS = 7 * 24 * 60 * 60 * 1_000;
+
 function reportDeliveryExpired(
 	runtime: Runtime,
 	database: Store,
-	expired: Pick<ExpiredDeliveryRow, "deliveryId" | "originKey" | "attempts"> & { readonly ackTimeout?: boolean },
+	expired: Pick<ExpiredDeliveryRow, "deliveryId" | "originKey" | "attempts"> & {
+		readonly ackTimeout?: boolean;
+		readonly expiredAt?: string;
+		readonly lastActivityAt?: string;
+	},
 	reason: string,
 	readinessFailureRecorded = false,
 ): void {
@@ -7238,8 +7245,14 @@ function reportDeliveryExpired(
 	const deliveryId = safeDiagnosticField(expired.deliveryId);
 	const origin = safeDiagnosticField(expired.originKey);
 	const attempts = Number.isSafeInteger(expired.attempts) && expired.attempts >= 0 ? expired.attempts : 0;
+	const staleSuppressed =
+		reason === "age" &&
+		expired.ackTimeout !== true &&
+		expired.expiredAt !== undefined &&
+		expired.lastActivityAt !== undefined &&
+		Date.parse(expired.expiredAt) - Date.parse(expired.lastActivityAt) > STALE_DELIVERY_EXPIRY_AGE_MS;
 	console.error(
-		`delivery_expired deliveryId=${deliveryId} origin=${origin} attempts=${attempts} reason=${safeDiagnosticField(reason)}`,
+		`delivery_expired deliveryId=${deliveryId} origin=${origin} attempts=${attempts} reason=${safeDiagnosticField(reason)}${staleSuppressed ? " stale=true owner_notice=suppressed" : ""}`,
 	);
 	// A monitor batch riding on this delivery can never be confirmed now: fail its
 	// events terminally with the delivery evidence instead of leaving them
@@ -7276,7 +7289,7 @@ function reportDeliveryExpired(
 			});
 		}
 	}
-	if (expired.deliveryId.startsWith("gw-x-")) return;
+	if (expired.deliveryId.startsWith("gw-x-") || staleSuppressed) return;
 	const ownerTarget = runtime.config.ownerTarget?.origin;
 	if (!ownerTarget) return;
 	const noticeId = deterministicDeliveryExpiredNoticeId(expired.deliveryId);

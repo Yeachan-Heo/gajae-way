@@ -14,7 +14,17 @@ export function relayConfigFromEnv(): RelayServerConfig {
 			? { clientId: slackClientId, clientSecret: slackClientSecret, signingSecret: slackSigningSecret }
 			: undefined;
 
-	const tokenSecret = envOrUndefined("GAJAEWAY_RELAY_TOKEN_SECRET") ?? slackSigningSecret;
+	const tokenSecret = envOrUndefined("GAJAEWAY_RELAY_TOKEN_SECRET");
+	if (!tokenSecret) {
+		throw new Error(
+			"GAJAEWAY_RELAY_TOKEN_SECRET is required: set a dedicated relay token signing secret independent from the Slack signing secret.",
+		);
+	}
+	if (slackSigningSecret && tokenSecret === slackSigningSecret) {
+		throw new Error(
+			"GAJAEWAY_RELAY_TOKEN_SECRET must be different from GAJAEWAY_RELAY_SLACK_SIGNING_SECRET: a signing-secret leak must not permit relay-token forgery.",
+		);
+	}
 
 	const portRaw = envOrUndefined("PORT") ?? envOrUndefined("GAJAEWAY_RELAY_PORT") ?? "8787";
 	const port = Number.parseInt(portRaw, 10);
@@ -22,11 +32,25 @@ export function relayConfigFromEnv(): RelayServerConfig {
 		throw new Error(`Invalid relay port: ${portRaw}`);
 	}
 
+	const publicBaseUrl = envOrUndefined("GAJAEWAY_RELAY_PUBLIC_URL");
+	const clientIpHeader = envOrUndefined("GAJAEWAY_RELAY_CLIENT_IP_HEADER")?.toLowerCase();
+	if (clientIpHeader !== undefined && !/^[a-z0-9-]+$/.test(clientIpHeader)) {
+		throw new Error("GAJAEWAY_RELAY_CLIENT_IP_HEADER must be an HTTP header name.");
+	}
+	// The relay does not terminate TLS, so an https:// public URL means a proxy is in front
+	// and every client would otherwise share the proxy's address and its pairing limit.
+	if (publicBaseUrl?.toLowerCase().startsWith("https://") && !clientIpHeader) {
+		throw new Error(
+			"GAJAEWAY_RELAY_CLIENT_IP_HEADER is required with an https:// GAJAEWAY_RELAY_PUBLIC_URL: name the header in which your proxy reports the client address (for example x-forwarded-for).",
+		);
+	}
+
 	return {
 		hostname: envOrUndefined("GAJAEWAY_RELAY_HOST") ?? "0.0.0.0",
 		port,
-		publicBaseUrl: envOrUndefined("GAJAEWAY_RELAY_PUBLIC_URL"),
-		...(tokenSecret ? { tokenSecret } : {}),
+		publicBaseUrl,
+		clientIpHeader,
+		tokenSecret,
 		...(slack ? { slack } : {}),
 	};
 }

@@ -37,6 +37,7 @@ import {
 	MONITOR_EVENT_MAX_OPEN_AGE_MS,
 	MONITOR_EVENT_RETRY_BACKOFF_MS,
 } from "../src/store/groups/monitors";
+import { coverageEnabledKey } from "../src/store/monitor-coverage";
 import type { SessionPortResponder } from "./session-port.fake";
 import { attachTestBrokerOwnership, sessionPortFromScript } from "./session-port.fake";
 
@@ -2178,13 +2179,13 @@ describe("durable cron slot catch-up (#157)", () => {
 	const noted = async (_id: string, text: string) =>
 		JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "note" })));
 
-	async function cronMonitor(schedule: string, createdAt: Date) {
+	async function cronMonitor(schedule: string, createdAt: Date, burstPolicy: "coalesce" | "dedupe" = "coalesce") {
 		const fixture = await harness(noted);
 		const monitor = fixture.registry.add({
 			name: `cron ${schedule}`,
 			trigger: { kind: "cron", schedule },
 			eventTypes: ["memory.canonicalize"],
-			burstPolicy: "dedupe",
+			burstPolicy,
 			enabled: true,
 		});
 		backdateMonitor(fixture.database, monitor.monitorId, createdAt);
@@ -2392,6 +2393,127 @@ describe("durable cron slot catch-up (#157)", () => {
 			[at(11), at(12), at(13)].map((slot) => slot.toISOString()),
 		);
 		expect(fixture.database.monitors.slotExists(fixture.monitor.monitorId, at(10).toISOString())).toBe(false);
+	});
+
+	test("dedupe monitors coalesce boot catch-up to the newest slot and record the skipped summary", async () => {
+		const fixture = await cronMonitor("0 * * * *", at(10, 15), "dedupe");
+		const errors: string[] = [];
+		const originalError = console.error;
+		console.error = (...values: unknown[]) => errors.push(values.map(String).join(" "));
+		try {
+			await incarnation(fixture, at(13, 5));
+		} finally {
+			console.error = originalError;
+		}
+		expect(admitted(fixture.database, fixture.monitor.monitorId)).toEqual([at(13).toISOString()]);
+		expect(fixture.registry.cronState(fixture.monitor.monitorId)).toEqual({
+			cursor: at(12).toISOString(),
+			skippedTotal: 2,
+			lastSkip: {
+				count: 2,
+				oldest: at(11).toISOString(),
+				newest: at(12).toISOString(),
+				recordedAt: at(13, 5).toISOString(),
+			},
+		});
+		expect(
+			errors.some((line) => line.startsWith(`monitor_slots_skipped monitor=${fixture.monitor.monitorId} count=2`)),
+		).toBe(true);
+	});
+
+	test("startup recovery coalesces base-admitted dedupe slots to the newest and preserves dispatched evidence", async () => {
+		const hourStart = Math.floor(Date.now() / 3_600_000) * 3_600_000;
+		const prompts: string[][] = [];
+		const {
+			database: db,
+			registry,
+			propagator,
+		} = await harness(
+			async (_id, text) => {
+				const events = eventsFromPrompt(text);
+				prompts.push(events.map(({ eventId }) => eventId));
+				return JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "recovered dedupe slot" })));
+			},
+			{ now: () => Date.now() },
+		);
+		const monitor = registry.add({
+			name: "dedupe recovery",
+			trigger: { kind: "cron", schedule: "0 * * * *" },
+			eventTypes: ["memory.canonicalize"],
+			burstPolicy: "dedupe",
+			enabled: true,
+		});
+		backdateMonitor(db, monitor.monitorId, new Date(hourStart - 3 * 3_600_000 + 15 * 60_000));
+		const seeded = [hourStart - 2 * 3_600_000, hourStart - 3_600_000, hourStart].map((slotMs) => ({
+			eventId: crypto.randomUUID(),
+			slotAt: new Date(slotMs).toISOString(),
+		}));
+		// Base admitted several due slots before their 250 ms burst timer ran.
+		db.transaction((tx) => {
+			for (const { eventId, slotAt } of seeded) {
+				expect(
+					db.monitors.slotClaimWithEvent(tx, {
+						monitorId: monitor.monitorId,
+						slotAt,
+						eventId,
+						eventType: "memory.canonicalize",
+						payloadJson: JSON.stringify({ at: slotAt }),
+					}),
+				).toEqual({ admitted: true, skippedBy: undefined });
+			}
+		});
+		const oldest = seeded[0]!;
+		const middle = seeded[1]!;
+		const newest = seeded[2]!;
+		// The oldest row has a live dispatch lease, so recovery preserves it as
+		// possible evidence of an existing dispatch instead of superseding it.
+		expect(acquireLease(db, oldest.eventId, "other-process", "evidence-lease", 60_000, Date.now())).toBe(true);
+		const runtime = new MonitorRuntime({} as never, registry, propagator, { now: () => new Date() });
+		await runtime.start();
+		await runtime.stop();
+		await propagator.reconcile();
+		expect(prompts).toEqual([[newest.eventId]]);
+		expect(
+			db.monitors.eventRows(monitor.monitorId, "oldest").map((row) => [row.event_id, row.stage, row.skipped_by]),
+		).toEqual([
+			[oldest.eventId, "admitted", null],
+			[middle.eventId, "skipped", newest.eventId],
+			[newest.eventId, "authored_no_delivery", null],
+		]);
+		expect(db.monitors.failure(middle.eventId)).toBeUndefined();
+		expect(db.monitors.skippedSlotWindow(newest.eventId)).toEqual({ oldest: middle.slotAt, count: 1 });
+	});
+
+	test("superseding a recovered slot opens its coverage gap", async () => {
+		const hourStart = Math.floor(Date.now() / 3_600_000) * 3_600_000;
+		const { database: db, monitor } = await harness(async () => "[]");
+		db.core.metaSet(coverageEnabledKey(monitor.monitorId), "true");
+		const slots = [hourStart - 3_600_000, hourStart].map((slotMs) => ({
+			eventId: crypto.randomUUID(),
+			slotAt: new Date(slotMs).toISOString(),
+			coverage: { from: new Date(slotMs - 3_600_000).toISOString(), to: new Date(slotMs).toISOString() },
+		}));
+		const older = slots[0]!;
+		const newer = slots[1]!;
+		db.transaction((tx) => {
+			for (const { eventId, slotAt, coverage } of slots)
+				db.monitors.slotClaimWithEvent(tx, {
+					monitorId: monitor.monitorId,
+					slotAt,
+					eventId,
+					eventType: "memory.canonicalize",
+					payloadJson: JSON.stringify({ at: slotAt, coverage }),
+				});
+		});
+		expect(db.monitors.coverage(monitor.monitorId).gaps).toEqual([]);
+
+		const skippedBy = db.transaction((tx) =>
+			db.monitors.eventSkipAdmittedForNewerSlot(tx, older.eventId, newer.eventId, Date.now()),
+		);
+		expect(skippedBy).toBe(newer.eventId);
+		expect(db.monitors.coverage(monitor.monitorId).gaps).toMatchObject([
+			{ eventId: older.eventId, reason: "skipped", interval: older.coverage },
+		]);
 	});
 
 	test("age/count skips advance a durable cursor and are exposed without recounting", async () => {
