@@ -41,7 +41,7 @@ function hostSleepBinary(): string {
 		if (existsSync(candidate)) return realpathSync(candidate);
 	}
 	const resolved = Bun.which("sleep");
-	if (resolved === undefined) throw new Error("sleep binary not found");
+	if (resolved === null) throw new Error("sleep binary not found");
 	return realpathSync(resolved);
 }
 
