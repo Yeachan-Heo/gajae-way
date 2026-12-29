@@ -6309,6 +6309,12 @@ test("a nested report from an owned_uncertain held-wait source stays parked unti
 	});
 	if (!child.started) throw new Error("child did not start");
 	await until(() => f.job("child").state === "awaiting_operator");
+	// Hold admission moves the job to awaiting_operator before the cancelled
+	// terminal settles the attempt; wait for settlement so the resume cannot
+	// race the still-open attempt.
+	await until(() => f.db.work.workAttemptGet(child.opRef)?.settledAt !== null);
+	// This window is not needed for the resume; it only gives a wrongly
+	// released report time to wake or steer the parent before asserting.
 	await Bun.sleep(50);
 	expect(f.db.work.workAttemptGet(child.opRef)?.heldWaitAbort?.outcome).toBe("owned_uncertain");
 	const parkedReports = f.db.work.laneReportsByParent("parent");
