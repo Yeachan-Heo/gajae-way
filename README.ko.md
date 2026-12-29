@@ -24,7 +24,7 @@
 
 대부분의 AI 챗봇은 조용한 1:1 DM에서 질문 하나에 답 하나를 기다리는 상황을 가정합니다. 실제 팀 채팅방은 다릅니다. 여러 사람이 동시에 메시지를 쏟아내고, 봇이 일하는 도중에 추가 지시가 날아오고, 실제 코딩 작업은 10분씩 걸리며, 프로세스는 답장 도중에 죽기도 합니다.
 
-**gajae-way**는 그런 실전 팀 채팅을 버티도록 설계된 상주 에이전트 런타임입니다. 이미 팀이 쓰는 Slack, Discord, Telegram에 그대로 풀어두면 여러 사람의 대화를 눈치껏 보다가, 필요할 때만 답하고, 실제 코딩 일은 격리된 백그라운드 git worktree로 돌리며, 기억은 평문 Markdown으로 쌓습니다. 그리고 특정 AI 하네스에 묶이지 않는 **교체 가능한 백엔드**(`gjc` 또는 Antigravity CLI `agy`) 위에서 동작합니다.
+**gajae-way**는 그런 실전 팀 채팅을 버티도록 설계된 상주 에이전트 런타임입니다. 이미 팀이 쓰는 Slack, Discord, Telegram에 그대로 풀어두면 여러 사람의 대화를 눈치껏 보다가, 필요할 때만 답하고, 실제 코딩 일은 백그라운드 git worktree로 돌리며(`--repo`는 관리되는 격리 worktree를 만들고 `--cwd`는 받은 체크아웃을 그대로 씁니다), 기억은 평문 Markdown으로 쌓습니다. 그리고 특정 AI 하네스에 묶이지 않는 **교체 가능한 백엔드**(`gjc` 또는 Antigravity CLI `agy`) 위에서 동작합니다.
 
 ```text
 Slack / Discord / Telegram  (다중 발화 팀 채널, 스레드, DM)
@@ -33,8 +33,8 @@ Slack / Discord / Telegram  (다중 발화 팀 채널, 스레드, DM)
 ┌────────────────────────────────────────────────────────────────────┐
 │                        gajae-way gateway                           │
 │  • SQLite 단일 턴 원장 & 크래시 복구 배송 아웃박스                 │
-│  • 방/스레드별 origin·epoch 격리, 연타 직렬화 & 침묵 판단          │
-│  • 백그라운드 코딩 워크레인 (격리된 git worktree)                  │
+│  • 대화 맥락 origin·epoch 격리, 연타 직렬화 & 침묵 판단            │
+│  • 백그라운드 코딩 워크레인 (--repo: 격리 worktree)                │
 │  • 평문 마크다운 메모리 ($GAJAEWAY_HOME/memory) + 크론 모니터      │
 └───────────────────────────────┬────────────────────────────────────┘
                                 │  교체 가능한 SessionPort + BrokerAuthority
@@ -46,12 +46,14 @@ Slack / Discord / Telegram  (다중 발화 팀 채널, 스레드, DM)
 
 ## 무엇이 다른가
 
-- **1:1 데모가 아닌, 시끄러운 팀 채팅을 전제로 한 턴 엔진.** 모든 DM·채널·스레드는 독립된 `origin`(`platform/kind/conversationId`)과 세션 epoch을 가집니다. 연타나 동시 입력이 들어와도 레이스 컨디션 없이 직렬화하고 중복 컨텍스트를 건너뛰며, 열린 채널에서도 **소음보다 침묵을 선택**할 줄 압니다.
-- **채팅을 막지 않는 Work-first 워크레인.** 대화 페르소나 세션과 실제 코딩 작업(**격리된 git worktree 기반 `work` 레인**)이 분리되어 있습니다. 작업 진행 상황은 "파일 읽는 중..." 같은 나레이션 스팸 대신 **이모지 리액션(reaction-gradient)**으로 조용히 표시합니다.
-- **`cat`과 `git diff`로 읽는 영속 메모리.** 정체성(`SOUL.md`, `USER.md`, `AGENTS.md`)과 장기 기억이 `$GAJAEWAY_HOME/memory` 아래 평문 Markdown으로 저장됩니다. 내장 **크론·이벤트 모니터**가 스스로 기억을 정제·감사하고, PR 백로그를 감시하다가 이상이 있을 때만 보고합니다.
+- **1:1 데모가 아닌, 시끄러운 팀 채팅을 전제로 한 턴 엔진.** 모든 DM·채널·스레드는 독립된 `origin`(`platform/kind/conversationId`)과 세션 epoch을 가지며, 이는 대화 맥락만 나눌 뿐 테넌트를 격리하지 않습니다(아래 경고 참고). 연타나 동시 입력이 들어와도 레이스 컨디션 없이 직렬화하고 중복 컨텍스트를 건너뛰며, 열린 채널에서도 **소음보다 침묵을 선택**할 줄 압니다.
+- **채팅을 막지 않는 Work-first 워크레인.** 대화 페르소나 세션과 실제 코딩 작업(**`work` 레인**)이 분리되어 있습니다. `gajaeway work start --repo`는 관리되는 격리 git worktree를 만들고, `--cwd`는 넘겨받은 체크아웃을 그대로 사용하므로 격리가 필요하면 이미 분리된 worktree를 넘겨야 합니다. 작업 진행 상황은 "파일 읽는 중..." 같은 나레이션 스팸 대신 **이모지 리액션(reaction-gradient)**으로 조용히 표시합니다.
+- **`cat`과 `git diff`로 읽는 영속 메모리.** 페르소나 정체성 파일(`SOUL.md`, `USER.md`, `AGENTS.md`)은 `$GAJAEWAY_HOME/workspace` 아래에, 장기 기억은 `$GAJAEWAY_HOME/memory` 아래에 평문 Markdown으로 저장됩니다. 내장 **크론·이벤트 모니터**가 스스로 기억을 정제·감사하고, PR 백로그를 감시하다가 이상이 있을 때만 보고합니다.
 - **Portable Backend (`gjc` ↔ `agy`, Claude Code · Codex 지원 예정).** 기억·채널·모니터·전송 원장은 전부 게이트웨이가 소유합니다. `gajaeway-gateway cutover` 한 번으로 밑단 코딩 런타임만 교체해도 기존 직원의 정체성과 기억이 그대로 이어집니다.
-- **기대가 아닌 원장 기반 전송 보장.** 모든 응답은 발송 전 SQLite 아웃박스에 기록됩니다. 크래시 후 전송 여부가 불확실한 메시지는 조용히 덮지 않고 *중복 경고를 명시해* 재발송합니다.
+- **기대가 아닌 원장 기반 전송 보장.** 모든 응답은 발송 전 SQLite 아웃박스에 기록됩니다. 크래시 후 전송 여부가 불확실한 메시지는 조용히 덮지 않고 *중복 경고를 명시해* 재발송하지만, 자동 재발송은 24시간 배송 신선도 창 안에서만 이뤄집니다. 더 긴 장애 후 만료된 답변은 `gateway.status`의 만료 배송 상태로 확인할 수 있고, 운영자는 `gajaeway ops redeliver`로 재대기열에 넣을 수 있습니다.
 - **인프라 스택 없는 단일 바이너리.** `bun run build`로 6개 단독 실행 바이너리를 빌드합니다. SQLite 파일 1개와 Markdown 디렉토리만으로 `launchd`/`systemd`에 바로 올릴 수 있습니다(Docker·Redis·Postgres 불필요).
+
+> **경고: 대화 격리는 테넌트 격리가 아닙니다.** `origin`은 대화 맥락만 나누며 테넌트를 격리하지 않습니다. 모든 방은 페르소나의 workspace, 메모리, 호스트 권한을 공유합니다. `mention-open`은 작성자별 허용 목록이 아니므로, 봇을 멘션하거나 답장할 수 있는 참여자 누구나 턴을 시작할 수 있습니다. 신뢰하는 참여자와만 사용하고, 신뢰 영역이 다르면 별도 배포를 운영하세요.
 
 ## 기존 에이전트들과의 차이
 
@@ -66,7 +68,7 @@ Slack / Discord / Telegram  (다중 발화 팀 채널, 스레드, DM)
 
 ## Portable Backend: 뇌만 바꾸고 에이전트는 유지하기
 
-기존에 `gjc`로 운영하던 에이전트를 **Antigravity CLI (`agy` ≥ 1.6.0)**로 옮기거나 반대로 되돌릴 때도 `SOUL.md`, `memory/`, 모니터, 채널 설정은 그대로 유지됩니다.
+기존에 `gjc`로 운영하던 에이전트를 **Antigravity CLI (`agy` ≥ 1.6.0)**로 옮기거나 반대로 되돌릴 때도 `workspace/` 정체성 파일, `memory/`, 모니터 정의, 채널 설정은 그대로 유지됩니다. 모니터 정의는 남지만, GJC로 전환할 때 GJC와 호환되지 않는 모니터 모델 설정은 지워질 수 있습니다. `cutover`는 무효화된 모니터 ID/개수를 기록하고 전환 전 백업을 만들며, 모니터의 모델 설정이 항상 보존되는 것은 아닙니다:
 
 ```json
 {
@@ -92,7 +94,7 @@ GAJAEWAY_HOME="$HOME/.gajaeway" ./dist/gajaeway-gateway cutover \
 
 `cutover`는 실행 중인 게이트웨이에서 바로 전환하는 기능이 아니라 오프라인 절차입니다. 이 명령은 게이트웨이의 배타적 lease를 획득하므로 게이트웨이가 실행 중이면 실패합니다. 따라서 전환 구간 동안 게이트웨이 서비스를 중지하고 자동 재시작을 비활성화해야 하며, `cutover`는 브로커를 중지하거나 재시작하지 않습니다. 전환이 성공한 뒤에만 브로커와 게이트웨이를 설정된 대상으로 재시작하세요. 자세한 절차는 운영자 런북의 [명시적 브로커 권한 전환](docs/runbooks/gajaeway-v1.md#explicit-broker-authority-cutover)을 따르세요.
 
-채팅방에서는 `/model <모델ID>`로 대화 도중 실시간 모델 전환도 가능합니다(`/model clear`로 기본 모델 복귀).
+채팅방에서는 `/model set <모델ID>`로 대화 도중 실시간 모델 전환도 가능합니다(`/model clear`로 기본 모델 복귀). 텍스트 명령은 `/model <선택>`, `/model show`도 받으며, Discord에서는 네이티브 슬래시 명령 `/model show`, `/model set <선택>`(선택 필수), `/model clear`를 사용합니다. `gjc`에서는 게이트웨이 기본 모델이 설정돼 있을 때만 `/model clear`가 동작하고, 없으면 재정의를 지우지 못합니다. `agy`에서는 재정의를 지우고 AGY 엔진 기본값으로 돌아갑니다.
 
 ## 빠른 시작
 
@@ -138,7 +140,7 @@ bun -e 'import { installPinnedGjc } from "./packages/cli/src/gjc-install.ts"; co
 
 </details>
 
-> 기본 `dmPolicy`는 `allowlist`이므로 허용 사용자 ID를 지정하지 않으면 DM이 거절됩니다. 그룹 채널은 기본적으로 멘션/답장 시 응답하며, 채널 정책을 `open` 또는 `mention-open`으로 열어둘 수 있습니다. Discord 봇 토큰 발급(**Message Content Intent** 활성화 포함) 및 Slack/Telegram 연동 상세는 [배포 가이드](docs/deployment.md)를 참고하세요.
+> 기본 `dmPolicy`는 `allowlist`이므로 허용 사용자 ID를 지정하지 않으면 DM이 거절됩니다. 그룹 채널은 기본적으로 멘션/답장 시 응답하며, 채널 정책을 `open` 또는 `mention-open`으로 열어둘 수 있습니다; `mention-open`은 작성자별 허용 목록이 아닙니다. Discord 봇 토큰 발급(**Message Content Intent** 활성화 포함) 및 Slack/Telegram 연동 상세는 [배포 가이드](docs/deployment.md)를 참고하세요.
 
 ### 3. 브로커 · 게이트웨이 · 어댑터 실행
 
@@ -168,7 +170,7 @@ GAJAEWAY_HOME="$HOME/.gajaeway" ./dist/gajaeway chat
 
 지원되는 채팅 기능 및 명령:
 - `/new` — 다른 방에 영향을 주지 않고 현재 방 세션만 새로 시작
-- `/model <모델ID>` — 현재 방의 모델을 실시간으로 전환
+- `/model set <모델ID>` — 현재 방의 모델을 실시간으로 전환 (텍스트 명령은 `/model <선택>`·`/model show`도 허용, Discord는 `/model show|set|clear` 슬래시 명령)
 - **작업 상태 표시(Presence)** — Discord·Slack에서 답변 대상 메시지에 이모지 리액션으로 진행 단계와 작업량을 표시합니다(Discord 기본 입력 표시기, Slack `assistant.threads.setStatus` 포함).
 - **파일 & 이미지** — 답장에 단독 줄 `MEDIA:/절대/경로`를 쓰면 허용 경로 내 로컬 파일을 네이티브 첨부로 보냅니다. Discord·Slack·Telegram의 정적 PNG/JPEG 첨부파일은 비전 모델 입력으로 자동 준비·전달됩니다(메시지당 최대 4개, 원본 20 MiB/16 MP, 변환 합계 96 KiB 제한).
 

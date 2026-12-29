@@ -24,7 +24,7 @@ Drop a work-first coding teammate into Slack, Discord, and Telegram — with pla
 
 Most chat bots assume one polite user waiting for one reply. Real team chat is messy: five people talk at once, someone fires four follow-up messages mid-turn, real coding work takes ten minutes, and processes crash mid-reply.
 
-**gajae-way** is the durable runtime built for that reality. Drop it into Slack, Discord, or Telegram where your team already works. It reads chaotic channels, knows when to stay quiet, runs real coding work in isolated background git worktrees, remembers in plain Markdown, and runs on **pluggable agent backends** (`gjc` or Antigravity CLI `agy`) without locking your agent's identity to a single harness.
+**gajae-way** is the durable runtime built for that reality. Drop it into Slack, Discord, or Telegram where your team already works. It reads chaotic channels, knows when to stay quiet, runs real coding work in background git worktrees (`--repo` creates a managed isolated worktree; `--cwd` uses your existing checkout), remembers in plain Markdown, and runs on **pluggable agent backends** (`gjc` or Antigravity CLI `agy`) without locking your agent's identity to a single harness.
 
 ```text
 Slack / Discord / Telegram  (multi-person channels, threads, DMs)
@@ -33,8 +33,8 @@ Slack / Discord / Telegram  (multi-person channels, threads, DMs)
 ┌────────────────────────────────────────────────────────────────────┐
 │                        gajae-way gateway                           │
 │  • Durable SQLite turn ledger & crash-safe delivery outbox         │
-│  • Per-room origin/epoch isolation, burst handling & silence rules │
-│  • Background coding work lanes (isolated git worktrees)           │
+│  • Conversation context isolation, burst handling & silence rules  │
+│  • Background coding work lanes (--repo: isolated worktrees)       │
 │  • Plain-Markdown memory ($GAJAEWAY_HOME/memory) + cron monitors   │
 └───────────────────────────────┬────────────────────────────────────┘
                                 │  Pluggable SessionPort + BrokerAuthority
@@ -46,12 +46,14 @@ Slack / Discord / Telegram  (multi-person channels, threads, DMs)
 
 ## Why gajae-way
 
-- **Built for busy team chat, not 1:1 demos.** Every DM, channel, and thread is an isolated `origin` (`platform/kind/conversationId`) with its own session and epoch. Rapid-fire messages are serialized without race conditions, duplicate context is skipped, and opened channels let the agent choose **silence over noise**.
-- **Work-first, never chat-blocked.** Conversational turns stay responsive while real coding tasks run in dedicated **background `work` lanes** (isolated git worktrees with durable job, attempt, and report provenance). Working status appears quietly as **reaction-gradient presence** on the message — never "Reading file..." narration spam.
-- **Memory you can `cat` and `git diff`.** Identity (`SOUL.md`, `USER.md`, `AGENTS.md`) and long-term memory live in plain Markdown under `$GAJAEWAY_HOME/memory` — no opaque vector store you have to blindly trust. Built-in **cron and event monitors** let the agent canonicalize and audit its own memory, watch PR backlogs, and speak up only when something actually needs attention.
+- **Built for busy team chat, not 1:1 demos.** Every DM, channel, and thread gets its own `origin` (`platform/kind/conversationId`) with its own session and epoch, isolating conversation context — not tenants (see the warning below). Rapid-fire messages are serialized without race conditions, duplicate context is skipped, and opened channels let the agent choose **silence over noise**.
+- **Work-first, never chat-blocked.** Conversational turns stay responsive while real coding tasks run in dedicated **background `work` lanes** with durable job, attempt, and report provenance. `gajaeway work start --repo` creates a managed isolated git worktree; `--cwd` uses the checkout you supply, so pass an already isolated worktree when isolation is needed. Working status appears quietly as **reaction-gradient presence** on the message — never "Reading file..." narration spam.
+- **Memory you can `cat` and `git diff`.** Persona identity files (`SOUL.md`, `USER.md`, `AGENTS.md`) live in plain Markdown under `$GAJAEWAY_HOME/workspace`, and long-term memory lives under `$GAJAEWAY_HOME/memory` — no opaque vector store you have to blindly trust. Built-in **cron and event monitors** let the agent canonicalize and audit its own memory, watch PR backlogs, and speak up only when something actually needs attention.
 - **Portable agent backend (`gjc` ↔ `agy`, with Claude Code & Codex planned).** Your employee's soul, memory, channels, monitors, and delivery ledger belong to the gateway — not the underlying CLI harness. Swap engines with `gajaeway-gateway cutover` and keep your resident teammate intact.
-- **Crash-safe delivery, not hoped-for webhooks.** Every reply is recorded in SQLite before it goes out. After a crash, a send whose outcome was uncertain is reissued and *visibly labeled a duplicate* instead of quietly pretending nothing happened.
+- **Crash-safe delivery, not hoped-for webhooks.** Every reply is recorded in SQLite before it goes out. After a crash, a send whose outcome was uncertain is reissued and *visibly labeled a duplicate* instead of quietly pretending nothing happened — but only within the 24-hour delivery freshness window. Rows that expire after a longer outage are reported by expired-delivery status (`gateway.status`), and an operator can requeue eligible rows with `gajaeway ops redeliver`.
 - **Single binaries, zero infra stack.** `bun run build` emits 6 standalone executables. One SQLite database, one Markdown directory, `launchd`/`systemd` — no Docker, Redis, or Postgres required.
+
+> **Warning: conversation isolation is not tenant isolation.** Origins separate conversation context, not tenants. Every room shares the persona's workspace, memory, and host authority. `mention-open` is not a per-author allowlist: any participant who can mention or reply to the bot can start a turn. Use gajae-way only with trusted participants, or run separate deployments for distinct trust domains.
 
 ## How it compares
 
@@ -66,7 +68,7 @@ Slack / Discord / Telegram  (multi-person channels, threads, DMs)
 
 ## Portable Backend: Swap the Brain, Keep the Agent
 
-Switching an existing agent from `gjc` to **Antigravity CLI (`agy` ≥ 1.6.0)** — or back — keeps its `SOUL.md`, `memory/`, monitors, and chat bindings intact:
+Switching an existing agent from `gjc` to **Antigravity CLI (`agy` ≥ 1.6.0)** — or back — keeps its `workspace/` identity files, `memory/`, monitor definitions, and chat bindings intact. Monitor definitions persist, but a cutover to GJC clears stored monitor model overrides incompatible with GJC; `cutover` records the invalidated monitor IDs/counts and creates a pre-cutover backup, so a monitor's model configuration is not always preserved:
 
 ```json
 {
@@ -92,7 +94,7 @@ GAJAEWAY_HOME="$HOME/.gajaeway" ./dist/gajaeway-gateway cutover \
 
 `cutover` is an offline procedure, not a live standalone switch: stop the gateway (and disable automatic restart) for the cutover window, because the command acquires the gateway's exclusive lease and fails while the gateway is running. It does not stop or restart the broker. Restart the broker and gateway against the configured target only after cutover succeeds. Follow [Explicit broker-authority cutover](docs/runbooks/gajaeway-v1.md#explicit-broker-authority-cutover) in the operator runbook.
 
-Switch models live in any room with `/model <model-id>` (or `/model clear` to return to the gateway default).
+Switch models live in any room with `/model set <model-id>` (or `/model clear` to return to the gateway default). Text commands also accept `/model <choice>` and `/model show`; on Discord, use the native slash commands `/model show`, `/model set <choice>` (required), and `/model clear`. Under `gjc`, `/model clear` requires a configured gateway default model to rebind and cannot clear the override without one; under `agy`, it clears the override to the AGY engine default.
 
 ## Quick Start
 
@@ -138,7 +140,7 @@ bun -e 'import { installPinnedGjc } from "./packages/cli/src/gjc-install.ts"; co
 
 </details>
 
-> The default `dmPolicy` is `allowlist`: without owner/allowlist IDs, DMs are declined. Group channels require a mention or native reply unless explicitly configured as `open` or `mention-open`. See the [Deployment Guide](docs/deployment.md) for Discord bot token steps (including **Message Content Intent**), Slack Socket Mode setup, and Telegram setup.
+> The default `dmPolicy` is `allowlist`: without owner/allowlist IDs, DMs are declined. Group channels require a mention or native reply unless explicitly configured as `open` or `mention-open`; `mention-open` is not a per-author allowlist. See the [Deployment Guide](docs/deployment.md) for Discord bot token steps (including **Message Content Intent**), Slack Socket Mode setup, and Telegram setup.
 
 ### 3. Start broker, gateway, and adapter
 
@@ -168,7 +170,7 @@ Place `SOUL.md`, `USER.md`, and `AGENTS.md` in `$GAJAEWAY_HOME/workspace`:
 
 Built-in chat behaviors & commands:
 - `/new` — start a fresh session in this room without affecting other rooms.
-- `/model <id>` — override the model for this conversation on the fly.
+- `/model set <model-id>` — override the model for this conversation on the fly (text commands also accept `/model <choice>` and `/model show`; Discord exposes native `/model show|set|clear` slash commands).
 - **Presence** — Discord and Slack show reaction-gradient presence directly on the message being answered (plus native typing on Discord and `assistant.threads.setStatus` on Slack), staying active through mid-work updates without noisy status-message edits.
 - **Files & images** — Replies can attach local files via standalone `MEDIA:/abs/path` directives (gated by workspace/allowlisted roots). Static PNG/JPEG attachments on Discord, Slack, and Telegram are prepared and forwarded as native vision model inputs (up to 4 images, 20 MiB / 16 MP source cap, 96 KiB prepared budget).
 
