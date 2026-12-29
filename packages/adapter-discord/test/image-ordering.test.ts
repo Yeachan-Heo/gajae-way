@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { ImagePreparationBudgetError } from "@gajae-gateway/images";
+import { ProtocolError } from "@gajae-gateway/protocol";
 import { GajaewayClient } from "@gajae-gateway/sdk";
 import { Client } from "discord.js";
 import { DiscordImagePreparationError, imageSourceIdentity } from "../src/attachments";
@@ -2548,15 +2549,24 @@ test("unengaged guild images cannot exhaust declined-fence admission for an auth
 			expect(await bounded(adapter.processImage(message as never, engagement!))).toBe("acked");
 		}
 		expect(preparations).toBe(0);
-		expect(requests.filter((entry) => entry.verb === "chat.send")).toEqual([]);
+		const unengagedSends = requests.filter((entry) => entry.verb === "chat.send");
+		expect(unengagedSends.map((entry) => entry.params.messageId)).toEqual(unengaged.map((entry) => entry.id));
+		for (const send of unengagedSends) {
+			expect(send.params.engagement.contextOnly).toBe(true);
+			expect(send.params.images).toBeUndefined();
+			expect(send.params.text).toContain("look");
+		}
 
 		const authorizedEngagement = decideInbound(authorized as never, bot, {});
 		expect(authorizedEngagement).toBeDefined();
 		expect(await bounded(adapter.processImage(authorized as never, authorizedEngagement!))).toBe("acked");
 		expect(preparations).toBe(1);
-		expect(requests.filter((entry) => entry.verb === "chat.send").map((entry) => entry.params.messageId)).toEqual([
-			authorized.id,
-		]);
+		expect(
+			requests
+				.filter((entry) => entry.verb === "chat.send")
+				.filter((entry) => entry.params.images !== undefined || entry.params.engagement.contextOnly !== true)
+				.map((entry) => entry.params.messageId),
+		).toEqual([authorized.id]);
 		const rows = JSON.parse(await readFile(outboxPath, "utf8")) as Array<{
 			messageId: string;
 			completed?: boolean;
@@ -2565,6 +2575,143 @@ test("unengaged guild images cannot exhaust declined-fence admission for an auth
 		expect(rows.filter((entry) => entry.declined === true)).toHaveLength(2_000);
 		expect(rows.find((entry) => entry.messageId === authorized.id)).toMatchObject({ completed: true });
 		expect(rows.filter((entry) => entry.messageId === unengaged[0]?.id)).toEqual([]);
+	} finally {
+		cleanupTimers();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 12_000);
+
+test("a preflight-declined image records context without preparing and retries after a gateway refusal", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-declined-context-retry-"));
+	const held = holdRetryTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "declined-context-channel";
+	const id = snowflakeFromTimestamp(Date.now() - 60_000);
+	const message = {
+		...dmMessage(id, channelId, true),
+		channel: { id: channelId, name: "general" },
+	};
+	const requests: Array<{ verb: string; params: any }> = [];
+	let preparations = 0;
+	try {
+		await writeFile(outboxPath, "[]\n");
+		const adapter = gateway(
+			cursorPath,
+			async () => ({ messages: { fetch: async () => [] } }),
+			requests,
+			{},
+			async (verb, params) => {
+				if (verb !== "chat.send") return { engaged: false, turnId: null };
+				const contextOnly = (params as { engagement?: { contextOnly?: boolean } }).engagement?.contextOnly === true;
+				if (contextOnly && requests.filter((entry) => entry.verb === "chat.send").length === 1)
+					throw new ProtocolError("verb_failed", "gateway temporarily unavailable");
+				return { engaged: false, turnId: null };
+			},
+			async () => {
+				preparations++;
+				return { images: [image], notice: "" };
+			},
+			true,
+			"unused-socket",
+			async () => {},
+			async () => ({ engaged: false }),
+		);
+		const engagement = decideInbound(message as never, bot, {});
+		expect(engagement).toBeDefined();
+		expect(await bounded(adapter.processImage(message as never, engagement!))).toBe("unavailable");
+		expect(preparations).toBe(0);
+		expect(await readFile(outboxPath, "utf8")).toBe("[]\n");
+		expect(await bounded(adapter.processImage(message as never, engagement!))).toBe("acked");
+		expect(preparations).toBe(0);
+		expect(await readFile(outboxPath, "utf8")).toBe("[]\n");
+		const sends = requests.filter((entry) => entry.verb === "chat.send");
+		expect(sends).toHaveLength(2);
+		for (const send of sends) {
+			expect(send.params).toMatchObject({
+				origin: { platform: "discord", kind: "channel", conversationId: channelId },
+				text: "describe this\n[image · photo.png]",
+				engagement: { mentioned: false, group: true, authorId: "human", contextOnly: true },
+				messageId: id,
+			});
+			expect(send.params.images).toBeUndefined();
+		}
+		await adapter.cursorsFlushed;
+	} finally {
+		held.cleanup();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 12_000);
+
+test("recovery keeps the cursor behind a declined image whose context record fails", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-declined-context-cursor-"));
+	const cleanupTimers = trackTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "declined-context-recovery";
+	const now = Date.now();
+	const watermark = snowflakeFromTimestamp(now - 90_000);
+	const id = snowflakeFromTimestamp(now - 60_000);
+	const message = {
+		id,
+		content: "look at this screenshot",
+		author: { id: "human", username: "human", bot: false },
+		channel: { id: channelId, name: "general", isDMBased: () => false },
+		mentions: { has: () => false },
+		attachments: [{ name: "photo.png", contentType: "image/png", url: "https://cdn.discordapp.com/photo.png" }],
+	};
+	const channel = {
+		messages: {
+			fetch: async (query: unknown) => {
+				if (singleFetchId(query) !== undefined) return message;
+				const after = historyAfter(query);
+				return !after || BigInt(after) < BigInt(id) ? [message] : [];
+			},
+		},
+	};
+	const requests: Array<{ verb: string; params: any }> = [];
+	let preparations = 0;
+	try {
+		await writeFile(outboxPath, "[]\n");
+		await saveRecoveryCursors(cursorPath, { ...emptyCursors(), recoveredThrough: { [channelId]: watermark } });
+		const adapter = gateway(
+			cursorPath,
+			async () => channel,
+			requests,
+			{ [channelId]: { engagement: "mention-open" } },
+			async (verb, params) => {
+				if (verb !== "chat.send") return { engaged: false, turnId: null };
+				const contextOnly = (params as { engagement?: { contextOnly?: boolean } }).engagement?.contextOnly === true;
+				if (contextOnly && requests.filter((entry) => entry.verb === "chat.send").length === 1)
+					throw new ProtocolError("verb_failed", "gateway temporarily unavailable");
+				return { engaged: false, turnId: null };
+			},
+			async () => {
+				preparations++;
+				return { images: [image], notice: "" };
+			},
+			true,
+			"unused-socket",
+			async () => {},
+			async () => ({ engaged: false }),
+		);
+		await bounded(adapter.recoverMissedMessages());
+		await adapter.cursorsFlushed;
+		expect(preparations).toBe(0);
+		expect((await loadRecoveryCursors(cursorPath)).recoveredThrough[channelId]).toBe(watermark);
+		expect(await readFile(outboxPath, "utf8")).toBe("[]\n");
+		await bounded(adapter.recoverMissedMessages());
+		await adapter.cursorsFlushed;
+		expect(preparations).toBe(0);
+		expect((await loadRecoveryCursors(cursorPath)).recoveredThrough[channelId]).toBe(id);
+		const sends = requests.filter((entry) => entry.verb === "chat.send");
+		expect(sends).toHaveLength(2);
+		for (const send of sends) {
+			expect(send.params.engagement.contextOnly).toBe(true);
+			expect(send.params.images).toBeUndefined();
+			expect(send.params.messageId).toBe(id);
+			expect(send.params.text).toBe("look at this screenshot\n[image · photo.png]");
+		}
 	} finally {
 		cleanupTimers();
 		await rm(home, { recursive: true, force: true });

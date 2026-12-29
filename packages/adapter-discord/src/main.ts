@@ -3092,6 +3092,54 @@ export class ReconnectingGateway {
 		}
 	}
 
+	/**
+	 * Records a preflight-declined image message in the gateway conversation-context
+	 * ledger without preparing or uploading any image bytes. Declined messages are
+	 * still context for the next engaged turn, and the context-only chat.send path
+	 * can never open a turn, so a policy change during the race cannot produce an
+	 * image-less turn. Returns false when the record must be retried.
+	 */
+	private async recordDeclinedImageContext(
+		message: DiscordInboundMessage,
+		origin: OriginRef,
+		engagement: EngagementContext,
+	): Promise<boolean> {
+		const body = describeInboundBody(message);
+		if (body === "") return true;
+		const client = this.#client;
+		if (!client) {
+			this.scheduleReconnect();
+			console.error(
+				`Discord image context chat.send deferred message=${message.id} channel=${origin.conversationId}: gateway link unavailable.`,
+			);
+			return false;
+		}
+		const receivedAt =
+			typeof message.createdTimestamp === "number" ? new Date(message.createdTimestamp).toISOString() : undefined;
+		try {
+			await client.request<{ engaged?: boolean; turnId?: string | null }>("chat.send", {
+				origin,
+				text: body,
+				engagement: { ...engagement, contextOnly: true },
+				messageId: message.id,
+				...(receivedAt ? { receivedAt } : {}),
+			});
+			return true;
+		} catch (error) {
+			const failure = classifyRecoveryFailure(error);
+			const summary = summarizeRecoveryFailure(error);
+			console.error(
+				`Discord image context chat.send failed message=${message.id} channel=${origin.conversationId}: ${summary}; left for recovery.`,
+			);
+			this.noteAttempt(message.id, origin.conversationId, failure, summary);
+			this.flushCursors();
+			// Same link-vs-application distinction as a live text chat.send: a gateway
+			// refusal proves the link is up, while transport failures reconnect.
+			if (failure !== "terminal-message" && !isGatewayApplicationRejection(error)) this.scheduleReconnect();
+			return false;
+		}
+	}
+
 	private async processOwnedImage(
 		message: DiscordInboundMessage,
 		engagement: EngagementContext,
@@ -3110,23 +3158,7 @@ export class ReconnectingGateway {
 			entry = await this.#imageOutbox.get(message.id);
 			if ((!entry || !entry.request) && entry?.completed !== true && entry?.terminal !== true)
 				preflight = await this.preflightImageEngagement(sourceOrigin, engagement);
-			if (preflight === "declined") {
-				if (entry && !entry.completed && !entry.terminal) {
-					try {
-						await this.#imageOutbox.remove(message.id);
-					} catch (error) {
-						console.error(
-							`Discord image preflight-declined cleanup failed message=${message.id}: ${error instanceof Error ? error.message : String(error)}; retrying without preparing.`,
-						);
-						return this.deferImageFailure(entry);
-					}
-				}
-				this.#imageSourceFences.delete(message.id);
-				this.#acceptThreadRoot(message.id);
-				this.#joinedThreadHistory.delete(message.id);
-				return "acked";
-			}
-			if (!entry) {
+			if (preflight !== "declined" && !entry) {
 				entry = {
 					messageId: message.id,
 					channelId,
@@ -3177,10 +3209,53 @@ export class ReconnectingGateway {
 			);
 			return "skip";
 		}
-		if (entry) {
-			this.#imageAdmissionFailures.delete(message.id);
-			this.#imageUnsent.delete(message.id);
+		if (preflight === "declined") {
+			// Unengaged images are still conversation context, never downloaded bytes or a turn.
+			// Wait for older conversation work before recording, and use the context-only path so
+			// a policy change during the race cannot open an image-less turn.
+			try {
+				await turn;
+				if (
+					await this.hasUnresolvedImagePredecessor({
+						messageId: message.id,
+						channelId,
+						origin: sourceOrigin,
+					})
+				)
+					return "unavailable";
+				await this.rememberInboundDm(sourceOrigin);
+				await this.cursorsFlushed;
+				const recorded = await this.recordDeclinedImageContext(message, entry?.origin ?? sourceOrigin, engagement);
+				if (!recorded) {
+					if (entry && !entry.completed && !entry.terminal) return this.deferImageFailure(entry);
+					return "unavailable";
+				}
+				if (entry && !entry.completed && !entry.terminal) {
+					try {
+						await this.#imageOutbox.remove(message.id);
+					} catch (error) {
+						console.error(
+							`Discord image preflight-declined cleanup failed message=${message.id}: ${error instanceof Error ? error.message : String(error)}; retrying without preparing.`,
+						);
+						return this.deferImageFailure(entry);
+					}
+				}
+			} catch (error) {
+				console.error(
+					`Discord image preflight-declined handling failed message=${message.id}: ${error instanceof Error ? error.message : String(error)}; retrying without preparing.`,
+				);
+				if (entry && !entry.completed && !entry.terminal) return this.deferImageFailure(entry);
+				return "unavailable";
+			}
+			this.forgetAttempts(message.id);
+			this.#imageSourceFences.delete(message.id);
+			this.#acceptThreadRoot(message.id);
+			this.#joinedThreadHistory.delete(message.id);
+			return "acked";
 		}
+		if (!entry) return "unavailable";
+		this.#imageAdmissionFailures.delete(message.id);
+		this.#imageUnsent.delete(message.id);
 		// The delete/edit handler may have fenced this owner while its first journal
 		// read was still in flight. Apply the fence now that the intent is durable: the
 		// terminal row stops every later replay and no bytes have been downloaded yet.
