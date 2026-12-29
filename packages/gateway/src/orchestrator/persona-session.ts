@@ -1815,6 +1815,7 @@ export class PersonaSessionManager {
 	#legacyDiscordRootRecoveryReleased = false;
 	readonly #legacyDiscordRootWaiters = new Set<string>();
 	#legacyDiscordRootAdapterTimer: unknown;
+	#legacyDiscordRootCapableAdapterConnected = false;
 	readonly #log: (line: string, level?: LogLevel) => void;
 	readonly #localizationResolver: LocalizationResolver;
 	readonly #actors = new Map<string, OriginActor>();
@@ -1913,6 +1914,44 @@ export class PersonaSessionManager {
 	}
 
 	/**
+	 * Tracks whether a Discord adapter that negotiated thread-root reconciliation
+	 * is currently connected. A capable adapter keeps startup legacy roots held
+	 * across failed or late recovery queries; an absent or older adapter must not
+	 * stall admission forever.
+	 */
+	noteLegacyDiscordRootAdapterCapability(capable: boolean): void {
+		this.#legacyDiscordRootCapableAdapterConnected = capable;
+		if (capable) return;
+		this.#scheduleLegacyDiscordRootAdapterWait();
+	}
+
+	#scheduleLegacyDiscordRootAdapterWait(): void {
+		if (
+			this.#stopped ||
+			!this.#deferLegacyDiscordThreadRoots ||
+			this.#legacyDiscordRootRecoveryReleased ||
+			this.#legacyDiscordRootAdapterTimer !== undefined ||
+			this.#legacyDiscordRootWaiters.size === 0
+		)
+			return;
+		this.#legacyDiscordRootAdapterTimer = this.schedule(() => {
+			this.#legacyDiscordRootAdapterTimer = undefined;
+			this.#log(
+				`legacy_discord_thread_root_adapter_wait_expired origins=${this.#legacyDiscordRootWaiters.size}`,
+				"warn",
+			);
+			if (this.#legacyDiscordRootCapableAdapterConnected) {
+				this.#log(
+					`legacy_discord_thread_root_adapter_wait_held origins=${this.#legacyDiscordRootWaiters.size} reason=capable_adapter_connected`,
+					"warn",
+				);
+				return;
+			}
+			void this.releaseLegacyDiscordRootAdmissions();
+		}, this.#legacyDiscordRootAdapterWaitMs);
+	}
+
+	/**
 	 * Startup recovery holds an eligible legacy Discord parent-channel root until
 	 * the adapter's recovery pass had a chance to submit its thread origin. The
 	 * actor mailbox remains unbound, so the no-move-after-bind fence is intact.
@@ -1926,16 +1965,7 @@ export class PersonaSessionManager {
 		// immediately even if no adapter recovery signal has arrived yet.
 		if (!this.#legacyDiscordRootStartupRowIds.has(trigger.message_id)) return false;
 		this.#legacyDiscordRootWaiters.add(originKey);
-		if (this.#legacyDiscordRootAdapterTimer === undefined) {
-			this.#legacyDiscordRootAdapterTimer = this.schedule(() => {
-				this.#legacyDiscordRootAdapterTimer = undefined;
-				this.#log(
-					`legacy_discord_thread_root_adapter_wait_expired origins=${this.#legacyDiscordRootWaiters.size}`,
-					"warn",
-				);
-				void this.releaseLegacyDiscordRootAdmissions();
-			}, this.#legacyDiscordRootAdapterWaitMs);
-		}
+		this.#scheduleLegacyDiscordRootAdapterWait();
 		return true;
 	}
 

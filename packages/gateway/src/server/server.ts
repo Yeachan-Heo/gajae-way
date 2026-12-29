@@ -424,6 +424,8 @@ export interface GatewayServerOptions {
 	readonly stallCheckIntervalMs?: number;
 	/** Test seam for bounded persona recovery deadlines; production uses the system clock. */
 	readonly personaNow?: () => number;
+	/** Test seam for the legacy Discord root adapter-wait watchdog; production uses the 30s default. */
+	readonly legacyDiscordThreadRootAdapterWaitMs?: number;
 	/** Test seam for periodic delivery recovery; production sweeps every 15s. */
 	readonly deliverySweepIntervalMs?: number;
 	/** Test seam for the periodic persona/lane reconciliation sweep; production runs it every 60s. */
@@ -1001,6 +1003,12 @@ export async function startUnixServer(options: GatewayServerOptions): Promise<Ga
 					if (recipient === socket.data.connection) runtime.requesterAnswerDestinations.delete(deliveryId);
 				socket.data.writer.close();
 				runtime.connections.delete(socket.data.connection);
+				runtime.personaSessions.noteLegacyDiscordRootAdapterCapability(
+					[...runtime.connections].some(
+						(candidate) =>
+							candidate.adapterPlatform === "discord" && candidate.adapterThreadRootReconciliation === true,
+					),
+				);
 			},
 			error(socket, error) {
 				runtime.work.detachWaiters(socket.data.connection);
@@ -1323,6 +1331,9 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		// Hold eligible legacy Discord channel-mention roots admitted by startup
 		// recovery until a recovery-capable adapter resolves their thread origin.
 		deferLegacyDiscordThreadRoots: true,
+		...(options.legacyDiscordThreadRootAdapterWaitMs === undefined
+			? {}
+			: { legacyDiscordThreadRootAdapterWaitMs: options.legacyDiscordThreadRootAdapterWaitMs }),
 		brokerAgentDir: options.broker?.agentDir,
 		sessionModel: options.config.model,
 		stallTimeoutMs: options.config.stallTimeoutMs,
@@ -2040,10 +2051,18 @@ async function handleFrame(
 			if (reportedAdapter && isChatPlatform(reportedAdapter.platform as OriginPlatform)) {
 				connection.adapterPlatform = reportedAdapter.platform;
 				connection.adapterThreadRootReconciliation = reportedAdapter.threadRootReconciliation === true;
+				const hasCapableDiscordAdapter = [...runtime.connections].some(
+					(candidate) => candidate.adapterPlatform === "discord" && candidate.adapterThreadRootReconciliation === true,
+				);
+				runtime.personaSessions.noteLegacyDiscordRootAdapterCapability(hasCapableDiscordAdapter);
 				// An older Discord adapter cannot reconcile a parent-origin root into
 				// its existing thread; release any startup hold instead of waiting
 				// for a recovery-completion signal it will never send.
-				if (reportedAdapter.platform === "discord" && !connection.adapterThreadRootReconciliation)
+				if (
+					reportedAdapter.platform === "discord" &&
+					!connection.adapterThreadRootReconciliation &&
+					!hasCapableDiscordAdapter
+				)
 					void runtime.personaSessions.releaseLegacyDiscordRootAdmissions();
 			}
 			const ownerIds = reportedAdapter?.ownerIds;

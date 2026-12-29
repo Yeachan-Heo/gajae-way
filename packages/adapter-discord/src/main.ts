@@ -77,6 +77,7 @@ import {
 	loadRecoveryCursors,
 	pruneKnownDms,
 	RECOVERY_ATTEMPT_BACKOFF_MS,
+	RECOVERY_BOOTSTRAP_LOOKBACK_MS,
 	RECOVERY_MAX_ATTEMPTS,
 	RECOVERY_MAX_PAGES,
 	RECOVERY_PAGE_LIMIT,
@@ -96,6 +97,7 @@ import {
 	rememberKnownDm,
 	retainRecoveryCursors,
 	saveRecoveryCursors,
+	snowflakeFromTimestamp,
 	snowflakeIsAfter,
 	summarizeRecoveryFailure,
 } from "./recovery";
@@ -2902,20 +2904,24 @@ export class ReconnectingGateway {
 		const cursors = this.#cursors;
 		// A quarantined watermark (channel previously dropped from config) counts: resuming
 		// from it beats replaying the whole bootstrap window on re-add.
-		const before = cursors?.recoveredThrough[channelId] ?? cursors?.quarantined[channelId]?.watermark;
+		const persistedBefore = cursors?.recoveredThrough[channelId] ?? cursors?.quarantined[channelId]?.watermark;
+		const nowMs = Date.now();
+		// With no saved watermark the scan starts at the bootstrap lookback cursor,
+		// so a pending legacy root older than that window is skipped exactly like
+		// one behind a persisted watermark and still needs explicit reconciliation.
+		const before = persistedBefore ?? snowflakeFromTimestamp(nowMs - RECOVERY_BOOTSTRAP_LOOKBACK_MS);
 		// A persisted watermark can sit at or past a legacy root that is still
 		// pending under the parent-channel origin (for example after an earlier
 		// adapter/gateway crash). The after-watermark scan will never replay it,
 		// so reconcile those roots explicitly before reporting recovery complete.
-		const skippedPendingRoots =
-			before === undefined ? [] : pendingRoots.filter((messageId) => !snowflakeIsAfter(messageId, before));
+		const skippedPendingRoots = pendingRoots.filter((messageId) => !snowflakeIsAfter(messageId, before));
 		let pendingRootsIncomplete = false;
 		for (const messageId of skippedPendingRoots) {
 			if (!(await this.#reconcileLegacyRoot(fetched, channelId, messageId, botUser))) pendingRootsIncomplete = true;
 		}
 		const outcome = await recoverConversation(fetched, {
 			cursor: before,
-			nowMs: Date.now(),
+			nowMs,
 			// Attachment-only image messages have empty content but still need to
 			// reach deliver so their native bytes are recovered with the turn.
 			skipEmptyContent: false,
