@@ -93,6 +93,16 @@ async function eventually(predicate: () => boolean, ms = 8_000) {
 	expect(predicate()).toBe(true);
 }
 
+async function eventuallyAsync(predicate: () => Promise<boolean>, ms = 8_000) {
+	const deadline = Date.now() + ms;
+	let settled = await predicate();
+	while (!settled && Date.now() < deadline) {
+		await delay(25);
+		settled = await predicate();
+	}
+	expect(settled).toBe(true);
+}
+
 function trackTimers() {
 	const realSetTimeout = globalThis.setTimeout;
 	const timers: ReturnType<typeof setTimeout>[] = [];
@@ -6274,6 +6284,9 @@ test("an active recovery pass unwinds and reconciles a newly installed client ep
 		);
 		expect(newStatusCalls).toBeGreaterThan(0);
 		expect(oldRequests.filter((entry) => entry.verb === "chat.send")).toEqual([]);
+		// Cursor writes are serialized and fire-and-forget, so chat.send can be observed
+		// before the reconciled identity has reached disk.
+		await eventuallyAsync(async () => (await loadRecoveryCursors(cursorPath)).gatewayDbIdentity === "new-db");
 		expect((await loadRecoveryCursors(cursorPath)).gatewayDbIdentity).toBe("new-db");
 	} finally {
 		statusRelease.release();
