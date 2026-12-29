@@ -7,15 +7,16 @@ import { installStructuredLogging } from "../src/index";
 const ISO_LINE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z (?:error|warn|info) /;
 
 function target() {
-	const echoed: Array<{ level: "error" | "warn" | "info"; args: unknown[] }> = [];
+	const echoed: Array<{ level: "error" | "warn" | "info" | "debug"; args: unknown[] }> = [];
 	return {
 		echoed,
 		console: {
 			error: (...args: unknown[]) => echoed.push({ level: "error", args }),
 			warn: (...args: unknown[]) => echoed.push({ level: "warn", args }),
 			info: (...args: unknown[]) => echoed.push({ level: "info", args }),
+			debug: (...args: unknown[]) => echoed.push({ level: "debug", args }),
 			log: (...args: unknown[]) => echoed.push({ level: "info", args }),
-		} as Pick<Console, "error" | "warn" | "info" | "log">,
+		} as Pick<Console, "error" | "warn" | "info" | "debug" | "log">,
 	};
 }
 
@@ -170,30 +171,43 @@ test("emits exactly one heartbeat line during an otherwise idle interval", async
 
 test("disposer restores every console method and an uninstalled console spy sees raw text", async () => {
 	const sink = await temporarySink();
-	const original = { error: console.error, warn: console.warn, info: console.info, log: console.log };
+	const original = {
+		error: console.error,
+		warn: console.warn,
+		info: console.info,
+		debug: console.debug,
+		log: console.log,
+	};
 	try {
 		const dispose = installStructuredLogging({ path: sink.path, heartbeatIntervalMs: 0 });
 		expect(console.error).not.toBe(original.error);
 		expect(console.warn).not.toBe(original.warn);
 		expect(console.info).not.toBe(original.info);
+		expect(console.debug).not.toBe(original.debug);
 		expect(console.log).not.toBe(original.log);
 		dispose();
 		expect(console.error).toBe(original.error);
 		expect(console.warn).toBe(original.warn);
 		expect(console.info).toBe(original.info);
+		expect(console.debug).toBe(original.debug);
 		expect(console.log).toBe(original.log);
 
 		const spy = spyOn(console, "error").mockImplementation(() => {});
+		const debugSpy = spyOn(console, "debug").mockImplementation(() => {});
 		try {
 			console.error("raw message");
+			console.debug("raw debug message");
 			expect(spy).toHaveBeenCalledWith("raw message");
+			expect(debugSpy).toHaveBeenCalledWith("raw debug message");
 		} finally {
+			debugSpy.mockRestore();
 			spy.mockRestore();
 		}
 	} finally {
 		if (console.error !== original.error) console.error = original.error;
 		if (console.warn !== original.warn) console.warn = original.warn;
 		if (console.info !== original.info) console.info = original.info;
+		if (console.debug !== original.debug) console.debug = original.debug;
 		if (console.log !== original.log) console.log = original.log;
 		await rm(sink.directory, { recursive: true, force: true });
 	}
@@ -222,6 +236,111 @@ test("stdio mode echoes info and log lines on stderr while recording them at inf
 			"warn recovery_hold opRef=op-2",
 		]);
 		expect(echoed.map(({ level }) => level)).toEqual(["error", "error", "warn"]);
+	} finally {
+		await rm(sink.directory, { recursive: true, force: true });
+	}
+});
+
+test("keeps debug output out of the file sink in non-stdio mode", async () => {
+	const sink = await temporarySink();
+	try {
+		const { console: output, echoed } = target();
+		const dispose = installStructuredLogging({
+			path: sink.path,
+			console: output,
+			heartbeatIntervalMs: 0,
+			now: () => Date.parse("2026-09-18T00:00:00.000Z"),
+		});
+		output.debug("idle sweep");
+		output.info("info line");
+		dispose();
+
+		const lines = (await readFile(sink.path, "utf8")).trimEnd().split("\n");
+		expect(lines.map((line) => line.replace(/^\S+ /, ""))).toEqual(["info info line"]);
+		expect(echoed.map(({ level }) => level)).toEqual(["debug", "info"]);
+		expect(echoed[0]?.args[0]).toBe("2026-09-18T00:00:00.000Z debug idle sweep");
+	} finally {
+		await rm(sink.directory, { recursive: true, force: true });
+	}
+});
+
+test("stdio mode routes debug output to stderr and keeps it out of the file sink", async () => {
+	const sink = await temporarySink();
+	try {
+		const { console: output, echoed } = target();
+		const dispose = installStructuredLogging({
+			path: sink.path,
+			console: output,
+			stdio: true,
+			heartbeatIntervalMs: 0,
+			now: () => Date.parse("2026-09-18T00:00:00.000Z"),
+		});
+		output.debug("sweep_origin_deferred idle");
+		output.info("info line");
+		dispose();
+
+		const lines = (await readFile(sink.path, "utf8")).trimEnd().split("\n");
+		expect(lines.map((line) => line.replace(/^\S+ /, ""))).toEqual(["info info line"]);
+		expect(echoed.map(({ level }) => level)).toEqual(["error", "error"]);
+		expect(echoed[0]?.args[0]).toBe("2026-09-18T00:00:00.000Z debug sweep_origin_deferred idle");
+	} finally {
+		await rm(sink.directory, { recursive: true, force: true });
+	}
+});
+
+test("stdio mode wraps the global console.debug so debug output never reaches stdout", async () => {
+	const sink = await temporarySink();
+	const debugSpy = spyOn(console, "debug").mockImplementation(() => {});
+	const errorSpy = spyOn(console, "error").mockImplementation(() => {});
+	const dispose = installStructuredLogging({
+		path: sink.path,
+		stdio: true,
+		heartbeatIntervalMs: 0,
+		now: () => Date.parse("2026-09-18T00:00:00.000Z"),
+	});
+	try {
+		console.debug("idle sweep");
+		dispose();
+		expect(debugSpy).not.toHaveBeenCalled();
+		expect(errorSpy).toHaveBeenCalledTimes(1);
+		expect(errorSpy.mock.calls[0]?.[0]).toBe("2026-09-18T00:00:00.000Z debug idle sweep");
+		expect(await readFile(sink.path, "utf8").catch(() => "")).not.toContain("idle sweep");
+	} finally {
+		dispose();
+		debugSpy.mockRestore();
+		errorSpy.mockRestore();
+		await rm(sink.directory, { recursive: true, force: true });
+	}
+});
+
+test("stdio mode keeps global console.debug off the process stdout stream", async () => {
+	const sink = await temporarySink();
+	try {
+		const code = `
+import { installStructuredLogging } from "./packages/log/src/index.ts";
+const dispose = installStructuredLogging({
+  path: ${JSON.stringify(sink.path)},
+  stdio: true,
+  heartbeatIntervalMs: 0,
+});
+console.debug("idle_sweep_debug_marker");
+dispose();
+`;
+		const child = Bun.spawn([process.execPath, "-e", code], {
+			cwd: join(import.meta.dir, "../../.."),
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(child.stdout).text(),
+			new Response(child.stderr).text(),
+			child.exited,
+		]);
+		expect(exitCode).toBe(0);
+		expect(stdout).not.toContain("idle_sweep_debug_marker");
+		expect(stderr).toContain("idle_sweep_debug_marker");
+		expect(await readFile(sink.path, "utf8").catch(() => "")).not.toContain("idle_sweep_debug_marker");
 	} finally {
 		await rm(sink.directory, { recursive: true, force: true });
 	}

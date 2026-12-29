@@ -583,6 +583,8 @@ class AgyTailHandle implements TailHandle {
  * turns resume full conversation context via `--conversation <id>`.
  */
 export class AgySessionPort implements SessionPort {
+	/** Only the persistent bidirectional worker accepts live steering frames. */
+	readonly supportsLiveSteer: boolean;
 	readonly #gatewayHome?: string;
 	readonly #workspace: string;
 	readonly #database: Store;
@@ -624,6 +626,7 @@ export class AgySessionPort implements SessionPort {
 		this.#database = options.database;
 		this.#client = options.client;
 		this.#config = options.config;
+		this.supportsLiveSteer = this.#config.transport === "persistent";
 		this.#authority = { ...options.authority };
 		this.#gjcAgentDir = options.gjcAgentDir;
 		this.#stallTimeoutMs = options.stallTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS;

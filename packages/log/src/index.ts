@@ -20,8 +20,10 @@ export function stripControlCharacters(value: string): string {
 	return stripped;
 }
 
-export type LogLevel = "error" | "warn" | "info";
-type ConsoleMethod = LogLevel | "log";
+export type LogLevel = "error" | "warn" | "info" | "debug";
+/** Severities the structured sink persists; debug stays on the ordinary console only. */
+type SinkLevel = "error" | "warn" | "info";
+type ConsoleMethod = SinkLevel | "debug" | "log";
 
 /** Synchronous filesystem seam; tests substitute an in-memory one. */
 export interface StructuredLogFileSystem {
@@ -50,12 +52,12 @@ export interface StructuredLoggingOptions {
 	readonly console?: Pick<Console, ConsoleMethod>;
 	readonly setInterval?: (handler: () => void, delayMs: number) => unknown;
 	readonly clearInterval?: (timer: unknown) => void;
-	/** In stdio mode, info and log messages route to stderr to preserve stdout for protocol. */
+	/** In stdio mode, info, log, and debug messages route to stderr to preserve stdout for protocol. */
 	readonly stdio?: boolean;
 }
 
 interface PendingRun {
-	readonly level: LogLevel;
+	readonly level: SinkLevel;
 	readonly method: ConsoleMethod;
 	readonly message: string;
 	count: number;
@@ -130,8 +132,15 @@ export function installStructuredLogging(options: StructuredLoggingOptions): () 
 	const originalError = target.error;
 	const originalWarn = target.warn;
 	const originalInfo = target.info;
+	const originalDebug = target.debug;
 	const originalLog = target.log;
-	const originalMethods = { error: originalError, warn: originalWarn, info: originalInfo, log: originalLog };
+	const originalMethods = {
+		error: originalError,
+		warn: originalWarn,
+		info: originalInfo,
+		debug: originalDebug,
+		log: originalLog,
+	};
 
 	const append = (data: string): void => {
 		try {
@@ -181,7 +190,7 @@ export function installStructuredLogging(options: StructuredLoggingOptions): () 
 		}
 	};
 
-	const writeLine = (level: LogLevel, message: string, timestamp: string): void => {
+	const writeLine = (level: SinkLevel, message: string, timestamp: string): void => {
 		for (const line of messageLines(message)) {
 			const data = `${timestamp} ${level} ${line}\n`;
 			const bytes = Buffer.byteLength(data, "utf8");
@@ -195,8 +204,8 @@ export function installStructuredLogging(options: StructuredLoggingOptions): () 
 			const prefixed = messageLines(message)
 				.map((line) => `${timestamp} ${method === "log" ? "info" : method} ${line}`)
 				.join("\n");
-			// In stdio mode, info and log messages route to stderr to preserve stdout for protocol.
-			if (stdio && (method === "info" || method === "log")) {
+			// In stdio mode, info, log, and debug messages route to stderr to preserve stdout for protocol.
+			if (stdio && (method === "info" || method === "log" || method === "debug")) {
 				originalError.call(target, prefixed);
 			} else {
 				originalMethods[method].call(target, prefixed);
@@ -206,7 +215,7 @@ export function installStructuredLogging(options: StructuredLoggingOptions): () 
 		}
 	};
 
-	const emit = (level: LogLevel, message: string, timestamp: string, method: ConsoleMethod = level): void => {
+	const emit = (level: SinkLevel, message: string, timestamp: string, method: ConsoleMethod = level): void => {
 		writeLine(level, message, timestamp);
 		echo(method, message, timestamp);
 	};
@@ -223,7 +232,7 @@ export function installStructuredLogging(options: StructuredLoggingOptions): () 
 		);
 	};
 
-	const receive = (level: LogLevel, method: ConsoleMethod, args: readonly unknown[]): void => {
+	const receive = (level: SinkLevel, method: ConsoleMethod, args: readonly unknown[]): void => {
 		if (disposed) {
 			originalMethods[method].apply(target, args as never);
 			return;
@@ -244,10 +253,18 @@ export function installStructuredLogging(options: StructuredLoggingOptions): () 
 	const wrappedError = (...args: unknown[]): void => receive("error", "error", args);
 	const wrappedWarn = (...args: unknown[]): void => receive("warn", "warn", args);
 	const wrappedInfo = (...args: unknown[]): void => receive("info", "info", args);
+	const wrappedDebug = (...args: unknown[]): void => {
+		if (disposed) {
+			originalDebug.apply(target, args as never);
+			return;
+		}
+		echo("debug", renderedMessage(args), new Date(now()).toISOString());
+	};
 	const wrappedLog = (...args: unknown[]): void => receive("info", "log", args);
 	target.error = wrappedError as Console["error"];
 	target.warn = wrappedWarn as Console["warn"];
 	target.info = wrappedInfo as Console["info"];
+	target.debug = wrappedDebug as Console["debug"];
 	target.log = wrappedLog as Console["log"];
 
 	let heartbeatTimer: unknown;
@@ -287,6 +304,7 @@ export function installStructuredLogging(options: StructuredLoggingOptions): () 
 		if (target.error === wrappedError) target.error = originalError;
 		if (target.warn === wrappedWarn) target.warn = originalWarn;
 		if (target.info === wrappedInfo) target.info = originalInfo;
+		if (target.debug === wrappedDebug) target.debug = originalDebug;
 		if (target.log === wrappedLog) target.log = originalLog;
 	};
 }

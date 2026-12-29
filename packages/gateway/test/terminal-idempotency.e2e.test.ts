@@ -884,3 +884,36 @@ for (const reason of ["provider_quota_exhausted", "provider_rate_limited"] as co
 		}
 	});
 }
+
+test("expected mid-work speech suppression is logged at info, not error", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const originalError = console.error;
+	const originalInfo = console.info;
+	const errors: string[] = [];
+	const infos: string[] = [];
+	console.error = (...args: unknown[]) => void errors.push(args.map(String).join(" "));
+	console.info = (...args: unknown[]) => void infos.push(args.map(String).join(" "));
+	let client: { send(value: unknown): void; close(): void } | undefined;
+	try {
+		const started = await startGateway(port);
+		client = started.client;
+		sendChannelMessage(client, "speech-log", "start the work");
+		await eventually(() => port.sends.length === 1, "persona turn was not sent");
+		const send = port.sends[0]!;
+		port.emitAssistant(send.sessionId, "Starting the work now", "work-update-log", send.opRef);
+		await eventually(
+			() => infos.some((line) => line.startsWith("gateway mid-work speech suppressed ")),
+			"mid-work speech suppression was not logged at info",
+		);
+		expect(errors.some((line) => line.startsWith("gateway mid-work speech suppressed "))).toBe(false);
+		port.complete(send.opRef, "work finished");
+		await eventually(
+			() => database!.inbox.turnRow(send.opRef)?.turn_state === "done",
+			"turn did not settle after the suppressed narration",
+		);
+	} finally {
+		client?.close();
+		console.error = originalError;
+		console.info = originalInfo;
+	}
+});
