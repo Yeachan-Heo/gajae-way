@@ -791,6 +791,34 @@ exit 0
 		});
 	});
 
+	test("a new home opens the manager's DM as ownerTarget; a refusal only warns", async () => {
+		const run = async (home: string, answer: unknown, lines: string[] = []) => {
+			const platform = fakePlatform();
+			await runSetup(["--from-env", "--adapters", "slack", "--owner", "U0ME"], {
+				home,
+				env: fullEnv,
+				fetch: async (url, init) => {
+					if (url !== "https://slack.com/api/conversations.open") return platform.fetch(url, init);
+					expect(String(init?.body)).toBe("users=U0ME");
+					return Response.json(answer);
+				},
+				log: (line) => lines.push(line),
+			});
+			return JSON.parse(await readFile(join(home, "config.json"), "utf8"));
+		};
+		await withHome(async (home) => {
+			const target = { origin: { platform: "slack", kind: "dm", conversationId: "D9", peerId: "U0ME" } };
+			expect((await run(home, { ok: true, channel: { id: "D9" } })).ownerTarget).toEqual(target);
+			// Rotating a token later must not move it.
+			expect((await run(home, { ok: true, channel: { id: "OTHER" } })).ownerTarget).toEqual(target);
+		});
+		await withHome(async (home) => {
+			const lines: string[] = [];
+			expect((await run(home, { ok: false, error: "missing_scope" }, lines)).ownerTarget).toBeUndefined();
+			expect(lines.join("\n")).toContain("missing_scope");
+		});
+	});
+
 	test("an existing ownerTarget is never replaced by the application owner", async () => {
 		await withHome(async (home) => {
 			const existing = {

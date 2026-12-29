@@ -132,7 +132,7 @@ test("a provider code under a generic runtime code earns its own remedy and ride
 		providerCode: "token_expired",
 	});
 	const expiredNotice = formatFailureChatNotice(expired);
-	expect(expiredNotice).toContain("sign in again on the gateway's source profile");
+	expect(expiredNotice).toContain("needs a new sign-in. The owner can run `gajaeway login`");
 	expect(expiredNotice).toContain(
 		"(diagnosis: agent_error [provider: token_expired]: Agent run failed after execution started.)",
 	);
@@ -147,15 +147,11 @@ test("a provider code under a generic runtime code earns its own remedy and ride
 			providerCode: "usage_limit_reached",
 		}),
 	);
-	expect(limited).toContain("usage limit has been reached. Wait until the limit resets");
-	expect(limited).toContain("switch the model or account in the gateway's source profile");
-	for (const notice of [expiredNotice, limited]) {
-		expect(notice).toContain("original source profile, stop the broker and inspect private-copy drift");
-		expect(notice).toContain("Only if overwriting those changes is acceptable");
-		expect(notice).toContain(
-			"`gajaeway setup --broker-agent --from DIR` with DIR set to that source, then restart the broker",
-		);
-	}
+	expect(limited).toContain("reached its usage limit. Wait until the limit resets");
+	expect(limited).toContain("connect another account with `gajaeway login`");
+	// A 401 the provider gave no code for earns the same remedy.
+	const refused = new GjcRuntimeError("wrapped", { code: "provider_auth_failed", message: "m" });
+	expect(formatFailureChatNotice(refused)).toContain("`gajaeway login`");
 	expect(limited).not.toContain("launcher");
 	expect(limited).not.toContain("send it again in a moment");
 	expect(limited).toContain("(diagnosis: agent_error [provider: usage_limit_reached]: Agent run failed.)");

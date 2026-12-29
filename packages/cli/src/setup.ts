@@ -716,6 +716,8 @@ async function agySetupModelError(model: unknown, agentDir: string): Promise<str
 }
 
 export interface ApplySetupOptions {
+	/** The manager's DM, opened with the new bot; an owner target that already exists wins. */
+	readonly managerDm?: ManagerDm;
 	readonly home: string;
 	readonly tokens: SetupTokens;
 	readonly owners: readonly string[];
@@ -842,7 +844,7 @@ export async function applySetup(options: ApplySetupOptions): Promise<AppliedSet
 		typeof base.ownerTarget === "object" && base.ownerTarget !== null && !Array.isArray(base.ownerTarget)
 			? (base.ownerTarget as Record<string, unknown>)
 			: undefined;
-	const ownerTarget = existingOwnerTarget ?? undefined;
+	const ownerTarget = existingOwnerTarget ?? (options.managerDm ? { origin: options.managerDm } : undefined);
 	const existingAgy = asSetupRecord(base.agy);
 	const agy =
 		agyExecutableToPersist === undefined ? undefined : { ...(existingAgy ?? {}), executable: agyExecutableToPersist };
@@ -1093,6 +1095,68 @@ export async function runSetup(args: readonly string[], options: RunSetupOptions
 	});
 }
 
+export interface ManagerDm {
+	readonly platform: "slack" | "discord";
+	readonly kind: "dm";
+	readonly conversationId: string;
+	readonly peerId: string;
+}
+
+/**
+ * Opens the DM between the bot and its manager, so the gateway can reach them
+ * when the model cannot answer. Best effort: without it only those alerts are missing.
+ */
+async function openManagerDm(
+	tokens: SetupTokens,
+	owners: readonly string[],
+	fetcher: FetchLike,
+	log: (line: string) => void,
+): Promise<ManagerDm | undefined> {
+	const slackOwner = owners.find((id) => /^[UW][A-Z0-9]+$/.test(id));
+	const discordOwner = owners.find((id) => /^\d{15,20}$/.test(id));
+	try {
+		if (tokens.slack && slackOwner) {
+			const { body, status } = await requestJson(
+				fetcher,
+				"slack",
+				"https://slack.com/api/conversations.open",
+				{
+					method: "POST",
+					headers: {
+						authorization: `Bearer ${tokens.slack.botToken}`,
+						"content-type": "application/x-www-form-urlencoded",
+					},
+					body: new URLSearchParams({ users: slackOwner }).toString(),
+				},
+				[tokens.slack.botToken],
+			);
+			const id = (body.channel as { id?: unknown } | undefined)?.id;
+			if (body.ok !== true || typeof id !== "string") throw new Error(`slack: ${slackError(body, status)}`);
+			return { platform: "slack", kind: "dm", conversationId: id, peerId: slackOwner };
+		}
+		if (tokens.discord && discordOwner) {
+			const { body, status } = await requestJson(
+				fetcher,
+				"discord",
+				"https://discord.com/api/v10/users/@me/channels",
+				{
+					method: "POST",
+					headers: { authorization: `Bot ${tokens.discord.token}`, "content-type": "application/json" },
+					body: JSON.stringify({ recipient_id: discordOwner }),
+				},
+				[tokens.discord.token],
+			);
+			if (typeof body.id !== "string") throw new Error(`discord: HTTP ${status}`);
+			return { platform: "discord", kind: "dm", conversationId: body.id, peerId: discordOwner };
+		}
+	} catch (error) {
+		log(
+			`warning: could not open a DM with the manager (${error instanceof Error ? error.message : String(error)}); set ownerTarget in config.json to receive account alerts`,
+		);
+	}
+	return undefined;
+}
+
 /** Validates the tokens, writes the configuration, and returns what each platform said about them. */
 export async function configureAdapters(
 	tokens: SetupTokens,
@@ -1125,8 +1189,14 @@ export async function configureAdapters(
 				owners.push(identity.ownerId);
 				log(`${identity.platform}: allowing DMs from the application owner ${identity.ownerId}`);
 			}
+		// Only a new home: an owner target changes who may use owner-only commands.
+		const managerDm =
+			(await readJsonObject(join(options.home, "config.json"))) === undefined
+				? await openManagerDm(tokens, owners, options.fetch ?? ((input, init) => fetch(input, init)), log)
+				: undefined;
 		const applied = await applySetup({
 			home: options.home,
+			...(managerDm ? { managerDm } : {}),
 			tokens,
 			owners,
 			...(choices.engine ? { engine: choices.engine } : {}),

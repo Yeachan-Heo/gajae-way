@@ -246,6 +246,12 @@ Continuous coverage is configured on each persisted monitor, not inferred from `
 - The chosen account's model is written to `model` in `config.json`; a model you had already chosen from the same provider is kept.
 - On a running bot the page changes only the AI account and applies it with the usual restart.
 
+### When the AI account stops working
+
+If the model provider refuses the bot's sign-in or key, or its usage limit is reached, the gateway sends a fixed message to `ownerTarget`: once per incident, again after 24 hours while it lasts, and once when a turn succeeds again. A rate limit that resets within ten minutes is not reported. Conversations that fail also get their usual `[turn failed]` notice. Fix it with `gajaeway login` on the bot's computer. This covers the GJC engine only.
+
+On a new home, setup opens the DM with the manager (the Slack member you chose, or the Discord application owner) and saves it as `ownerTarget`. That also makes this person the one owner on every platform; see `ownerTarget` above. An existing home needs `ownerTarget` in `config.json` to receive these messages.
+
 ### Working unprompted
 
 `gajaeway setup` and `gajaeway up` write this policy into a **new** home. An existing `config.json` keeps its own policy; add the fields yourself to opt in.

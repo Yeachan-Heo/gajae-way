@@ -238,7 +238,12 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 				}),
 				database,
 				[
-					...(config.memory?.seedDefaultMonitors === false ? [] : DEFAULT_MEMORY_MONITORS),
+					...(config.memory?.seedDefaultMonitors === false
+						? []
+						: // A teammate does not DM its manager a housekeeping report four times a day.
+							DEFAULT_MEMORY_MONITORS.map((spec) =>
+								config.proactive ? { ...spec, publication: { kind: "none" as const } } : spec,
+							)),
 					...(config.proactive ? [WORKDAY_MONITOR] : []),
 				],
 			);

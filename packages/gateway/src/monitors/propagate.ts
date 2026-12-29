@@ -149,6 +149,13 @@ const MAINTENANCE_GUIDANCE: Record<string, string | undefined> = {
 		"For memory.debloat events: the payload lists every memory file larger than thresholdBytes in oversized (path, bytes); an entry with limitBytes must end up under that lower limit, because new sessions load that file only below it; when oversized is empty the note is [SILENT]. Otherwise split each listed file into a routable structure under the same axis: a directory whose index.md holds only one-line pointers to topic- or date-sliced children, each under the threshold; an index.md that is itself listed is split the same way into sub-directories with their own index.md, so indexes nest instead of growing flat; preserve every original byte (move, never summarize-replace or delete), repoint every link to the moved content and keep it reachable from MEMORY.md, never hand-edit generated surfaces, then run the memory validator (gajaeway memory audit) and report each split file with its new layout plus the audit result.",
 };
 
+/** A monitor turn whose model run ended in failure. */
+export interface MonitorTurnFailure {
+	readonly error: SessionTerminalError;
+	readonly originKey: string;
+	readonly sessionId: string | undefined;
+}
+
 /** First line of every monitor authoring prompt: execute before reporting. */
 export const MONITOR_AUTHORING_HEADER =
 	"Monitor events fired. Do the work they call for now, using your tools, before you reply.";
@@ -500,6 +507,7 @@ export class MonitorPropagator {
 				readonly at: number;
 		  }) => void)
 		| undefined;
+	readonly #onAuthoringTurn: ((failure?: MonitorTurnFailure) => void) | undefined;
 	readonly #onReadinessSuccess: ((input: { readonly originKey: string; readonly at: number }) => void) | undefined;
 	readonly #onFirstAttemptBindSuccess:
 		| ((input: { readonly originKey: string; readonly at: number }) => void)
@@ -574,6 +582,8 @@ export class MonitorPropagator {
 			readonly originKey: string;
 			readonly at: number;
 		}) => void;
+		/** Observes every ended authoring turn: without an argument it completed, otherwise the model run failed. */
+		onAuthoringTurn?: (failure?: MonitorTurnFailure) => void;
 		/** Reports successful monitor dispatches that require no adapter delivery. */
 		onReadinessSuccess?: (input: { readonly originKey: string; readonly at: number }) => void;
 		/** Clears bind readiness after first-attempt recovery or retirement of the last degraded origin. */
@@ -630,6 +640,7 @@ export class MonitorPropagator {
 		this.#notifyInbound = options.notifyInbound;
 		this.#onReadinessFailure = options.onReadinessFailure;
 		this.#onReadinessSuccess = options.onReadinessSuccess;
+		this.#onAuthoringTurn = options.onAuthoringTurn;
 		this.#onFirstAttemptBindSuccess = options.onFirstAttemptBindSuccess;
 		this.#now = options.now ?? (() => Date.now());
 		this.#acquireLease =
@@ -3125,6 +3136,8 @@ export class MonitorPropagator {
 					}
 					if (settledSilent.length > 0) this.deliveryExpired(settledSilent);
 				} catch (error) {
+					if (error instanceof SessionTerminalError)
+						this.#onAuthoringTurn?.({ error, originKey: sessionOriginKey, sessionId: boundSessionId });
 					// Public-safe structured evidence only: a stable phase code and event ids.
 					// The raw error body can carry secrets and is never persisted or logged.
 					const failureClass: AuthoringFailureClass = protocolValidationActive
@@ -3386,6 +3399,7 @@ export class MonitorPropagator {
 	): Promise<string> {
 		// Only a proven relay result can bypass the same opRef-scoped read used
 		// for saved turns. Never substitute the session's last assistant (#809).
+		this.#onAuthoringTurn?.();
 		if (requestResult.workerOutput?.status === "proven") return requestResult.workerOutput.text;
 		const output = await this.#readAuthoringResult(turn, rows, requestResult.status);
 		if (output.status === "proven") return output.text;

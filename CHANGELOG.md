@@ -9,6 +9,8 @@
 - **cli**: `gajaeway up` proves that the bot's model answers before it starts any service
 - **cli**: Slack setup links to an app-creation page with the scopes, events, and slash commands prefilled
 - **gateway**: Add `proactive`, which seeds a `workday` monitor in which the persona explores its channels and finds and does work unprompted; new homes enable it together with open DMs and channels, existing homes are unchanged
+- **gateway**: Tell the owner by DM when the bot's AI account is refused or reaches its limit, and when it works again; setup of a new home saves the manager's DM as `ownerTarget`
+- **gateway**: A saved HTTP 401 is reported as `provider_auth_failed` and no longer retried; the chat remedy for account failures is now `gajaeway login`
 - **gateway**: `channels` accepts `<platform>:*` as the policy for channels without their own entry
 - **cli**: Add `gajaeway slack` and `gajaeway discord` for calling any platform API method as the bot
 - **cli**: The Slack manifest requests every scope an ordinary self-hosted bot can use, and the Discord invite requests Administrator

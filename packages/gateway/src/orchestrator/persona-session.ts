@@ -8654,10 +8654,11 @@ class OriginActor {
 					failedTurnEvidence = await this.#classifyFailedTurn(bound, report);
 					failedTurnEvidenceChecked = true;
 				}
-				// A saved 402 transcript is a billing/quota failure, not a transient
-				// transport error, and a policy refusal answers the same way every time.
+				// A saved 401 or 402 transcript is a sign-in or billing failure, not a
+				// transient transport error, and a policy refusal answers the same way every time.
 				if (
 					retryEligible &&
+					failedTurnEvidence?.reason !== "provider_auth_failed" &&
 					failedTurnEvidence?.reason !== "provider_quota_exhausted" &&
 					failedTurnEvidence?.reason !== "provider_rate_limited" &&
 					failedTurnEvidence?.reason !== "provider_refusal"
@@ -9196,6 +9197,7 @@ class OriginActor {
 			return false;
 		return (
 			report.status.outcome?.phase === "submission" &&
+			evidence?.reason !== "provider_auth_failed" &&
 			evidence?.reason !== "provider_quota_exhausted" &&
 			evidence?.reason !== "provider_rate_limited" &&
 			!bound.retired &&
@@ -9922,7 +9924,7 @@ class OriginActor {
 	/**
 	 * Exact context/request failures, a wedged prompt submission and repeated
 	 * submission failures reset only the next binding; the failed trigger is
-	 * completed, never resent. Quota, rate-limit and policy-refusal failures
+	 * completed, never resent. Sign-in, quota, rate-limit and policy-refusal failures
 	 * never reset: the session is fine, the request (or the account) is not.
 	 */
 	#resetFailedTurn(
@@ -9978,7 +9980,12 @@ class OriginActor {
 				report.status.startedAt + TURN_FLOOR_SKEW_MS < bound.dispatchedAtMs)
 		)
 			return false;
-		if (reason === "provider_quota_exhausted" || reason === "provider_rate_limited" || reason === "provider_refusal") {
+		if (
+			reason === "provider_auth_failed" ||
+			reason === "provider_quota_exhausted" ||
+			reason === "provider_rate_limited" ||
+			reason === "provider_refusal"
+		) {
 			this.#submissionFailures.delete(bound.sessionId);
 			return false;
 		}
@@ -10074,7 +10081,7 @@ function isWedgedSubmission(report: StatusReport): boolean {
  * the ENTIRE diagnosis — dropping it here made six distinct lost turns deliver
  * six identical, untriageable lines (#244).
  */
-function terminalError(
+export function terminalError(
 	status: StatusReport,
 	openTool?: { readonly name: string; readonly elapsedMs: number },
 	evidence?: FailedTurnEvidence,
@@ -10092,6 +10099,15 @@ function terminalError(
 		const message = `model provider rate limit reached${retryAt ? `; retry after ${retryAt}` : ""}`;
 		return new GjcRuntimeError(`provider_rate_limited: ${message}`, {
 			code: "provider_rate_limited",
+			...provider,
+			message,
+			...(retryAt ? { retryAt } : {}),
+		});
+	}
+	if (evidence?.reason === "provider_auth_failed") {
+		const message = "the model provider refused the bot's sign-in or API key (HTTP 401)";
+		return new GjcRuntimeError(`provider_auth_failed: ${message}`, {
+			code: "provider_auth_failed",
 			...provider,
 			message,
 		});

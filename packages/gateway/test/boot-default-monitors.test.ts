@@ -181,6 +181,12 @@ test("proactive boot seeds the workday monitor, independently of the memory defa
 	await withBoot(home, (database) => {
 		expect(new MonitorRegistry(database).list().map((monitor) => monitor.name)).toEqual(["workday"]);
 	});
+	await Bun.write(path, JSON.stringify({ schemaVersion: 1, proactive: true }));
+	await withBoot(home, (database) => {
+		const monitors = new MonitorRegistry(database).list();
+		expect(monitors).toHaveLength(DEFAULT_MEMORY_MONITORS.length + 1);
+		for (const monitor of monitors) expect(monitor.publication).toEqual({ kind: "none" });
+	});
 });
 
 for (const memory of [{ seedDefaultMonitors: "false" }, { seedDefaultMonitor: false }]) {

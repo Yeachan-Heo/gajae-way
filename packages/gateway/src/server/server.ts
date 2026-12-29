@@ -105,11 +105,12 @@ import { DEFAULT_DEBLOAT_BYTE_THRESHOLD } from "../memory/debloat";
 import { initializeMemory, memoryRoot } from "../memory/doctrine";
 import { searchMemory } from "../memory/retrieve";
 import { validateMemory } from "../memory/validator";
-import { MONITOR_REPORT_MESSAGE_ID_PREFIX, MonitorPropagator } from "../monitors/propagate";
+import { MONITOR_REPORT_MESSAGE_ID_PREFIX, MonitorPropagator, type MonitorTurnFailure } from "../monitors/propagate";
 import { MonitorRegistry, reconcileAgyMonitorOverrides } from "../monitors/registry";
 import { MonitorRuntime } from "../monitors/runtime";
 import { DEFAULT_CRON_CATCH_UP, nextCronFire } from "../monitors/triggers/cron";
 import { verifyOperatorToken } from "../operator-auth";
+import { AccountAlerter } from "../ops/account-alert";
 import { backupDatabase, integrityDatabase } from "../ops/backup";
 import { cycleResponse, RuntimeCycleProjector } from "../ops/cycle";
 import { type LegacyTerminalMirrorDelivery, OriginSilentAlerter } from "../ops/origin-silent";
@@ -134,6 +135,7 @@ import {
 	type PersonaTurnStartInput,
 	TERMINAL_TEXT_LOST,
 	TERMINAL_TEXT_PENDING,
+	terminalError,
 	terminalPlanMatches,
 	UNRESOLVED_HOLD_ESCALATED,
 } from "../orchestrator/persona-session";
@@ -618,6 +620,7 @@ interface Runtime {
 	readonly sessionPort: SessionPort;
 	readonly personaSessions: PersonaSessionManager;
 	readonly readiness: FunctionalReadiness;
+	readonly accountAlerter: AccountAlerter;
 	/** `/model set` autocomplete's cached provider models; absent without a broker. */
 	readonly providerModels?: ProviderModelCatalog;
 	/** Ordered shutdown, wired after construction; owner `/restart` uses it. */
@@ -1492,6 +1495,10 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 				at,
 			}),
 		onReadinessSuccess: () => readiness.recordSuccess("monitor_delivery"),
+		onAuthoringTurn: (failure) => {
+			if (failure) void reportMonitorAccountFailure(runtime, sessionPort, workspace, failure);
+			else noteAccount(runtime, (alerter) => alerter.succeeded());
+		},
 		onFirstAttemptBindSuccess: () => readiness.recordSuccess("monitor_bind"),
 		// AC7: the ONE production compaction seam. Native compaction runs through the
 		// broker-bound SessionPort, whose authenticated control receipt is the only
@@ -1554,6 +1561,20 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 					},
 				}
 			: {}),
+	});
+	const accountAlerter = new AccountAlerter({
+		database: options.database,
+		owner: () => runtime.config.ownerTarget?.origin,
+		locale: (key) => personaSessions.localizationResolver.resolveLocale(options.database.inbox.latestHumanBody(key)),
+		render: (messageId, locale, vars) => personaSessions.localizationResolver.renderForLocale(messageId, locale, vars),
+		deliver: (owner, text) => {
+			const payload = runtime.delivery.prepare(crypto.randomUUID(), owner, text);
+			if (payload?.deliveryId) {
+				runtime.delivery.markInflight(payload.deliveryId);
+				broadcastDelivery(runtime, payload);
+			}
+			return payload;
+		},
 	});
 	const originSilent = new OriginSilentAlerter(options.database, () => runtime.config.ownerTarget?.origin, {
 		ownsTurn: (originKey, opRef) => personaSessions.ownsTurn(originKey, opRef),
@@ -1737,6 +1758,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		sessionPort,
 		personaSessions,
 		readiness,
+		accountAlerter,
 		providerModels,
 		connections,
 		connectionNegotiationSequence: 0,
@@ -6647,6 +6669,7 @@ async function createInboundTurnLifecycle(
 		priorTerminalPlanSealed,
 	}: PersonaTerminalInput): Promise<boolean> => {
 		runtime.readiness.recordSuccess("turn");
+		noteAccount(runtime, (alerter) => alerter.succeeded());
 		let threw = false;
 		try {
 			// A reconnect must not replay a superseded notice after the answer.
@@ -6779,6 +6802,7 @@ async function createInboundTurnLifecycle(
 			detail: sanitizeDiagnosticDetail(error.message, 200) || "turn failed",
 			origin: key,
 		});
+		noteAccount(runtime, (alerter) => alerter.failed(error, key));
 		try {
 			const failureNotice = formatFailureNotice(error);
 			console.error(failureNotice);
@@ -7192,6 +7216,34 @@ function acknowledgeSteer(runtime: Runtime, steered: InboundMessageRow, turnId: 
 /** Fans a committed monitor-event stage transition out to every negotiated adapter. */
 function broadcastMonitorEvent(runtime: Runtime, payload: MonitorEventRecord): void {
 	broadcastFrame(runtime, { v: PROFILE_VERSION, type: "event", event: "monitor.event", payload });
+}
+
+/** Account alerts are a side channel: a failure here must never change how the turn itself settles. */
+function noteAccount(runtime: Runtime, note: (alerter: AccountAlerter) => void): void {
+	// The agy engine signs in through its own CLI, which `gajaeway login` cannot do.
+	if (runtime.config.engine === "agy") return;
+	try {
+		note(runtime.accountAlerter);
+	} catch (error) {
+		console.error(`model account alert failed: ${diagnostic(error)}`);
+	}
+}
+
+/** A monitor failure carries only the status; the saved transcript names a refused sign-in or limit. */
+async function reportMonitorAccountFailure(
+	runtime: Runtime,
+	port: SessionPort,
+	repo: string,
+	{ error, originKey, sessionId }: MonitorTurnFailure,
+): Promise<void> {
+	const { startedAt, terminalAt } = error.status.status;
+	const evidence =
+		sessionId !== undefined && typeof startedAt === "number" && typeof terminalAt === "number"
+			? await port
+					.failedTurnEvidence?.({ sessionId, repo, startedAtMs: startedAt, terminalAtMs: terminalAt })
+					.catch(() => undefined)
+			: undefined;
+	noteAccount(runtime, (alerter) => alerter.failed(terminalError(error.status, undefined, evidence), originKey));
 }
 
 /** Owner DM per `origin_silent` incident and when it clears (#688); each DM is queued with its incident transition. */

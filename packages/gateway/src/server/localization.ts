@@ -95,6 +95,13 @@ export const EN_CATALOG: MessageCatalog = {
 		"Moved to {targetLabel}: this work belongs to that conversation, and the follow-up continues there.",
 	"handoff.failure":
 		"Handoff to {target} failed: {reason}. Nothing was sent there; the work stays in this conversation.",
+	"account.sign_in":
+		"[AI account] My AI account's sign-in was refused, so I cannot answer or work right now. Please run `gajaeway login` on the computer I run on and connect it again.",
+	"account.limit":
+		"[AI account] My AI account has reached its usage limit, so I cannot answer or work right now.{reset} To continue sooner, connect another account with `gajaeway login` on the computer I run on.",
+	"account.limit.reset": " It should reset around {at}.",
+	"account.recovered":
+		"[AI account] My AI account works again. If I left one of your messages unanswered, please send it again.",
 };
 
 /** Korean message catalog. */
@@ -125,6 +132,12 @@ export const KO_CATALOG: MessageCatalog = {
 	"handoff.pointer": "{targetLabel}로 이동됨: 이 작업은 해당 대화에 속하고 후속 작업은 그곳에서 계속됩니다.",
 	"handoff.failure":
 		"{target}로의 핸드오프 실패: {reason}. 아무것도 그곳으로 전송되지 않았고 작업은 이 대화에서 유지됩니다.",
+	"account.sign_in":
+		"[AI 계정] 제 AI 계정 로그인이 거절되어 지금은 답하거나 일할 수 없습니다. 제가 실행 중인 컴퓨터에서 `gajaeway login`을 실행해 다시 연결해 주세요.",
+	"account.limit":
+		"[AI 계정] 제 AI 계정의 사용 한도가 차서 지금은 답하거나 일할 수 없습니다.{reset} 더 빨리 재개하려면 제가 실행 중인 컴퓨터에서 `gajaeway login`으로 다른 계정을 연결해 주세요.",
+	"account.limit.reset": " {at}쯤 풀릴 예정입니다.",
+	"account.recovered": "[AI 계정] AI 계정이 다시 작동합니다. 제가 답하지 못한 메시지가 있다면 다시 보내 주세요.",
 };
 
 /**
