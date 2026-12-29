@@ -2201,6 +2201,8 @@ export class ReconnectingGateway {
 		readonly downAlarm?: GatewayDownAlarm,
 		readonly prepareImages: typeof prepareDiscordImages = prepareDiscordImages,
 		joinedThreadHistoryMaxBytes: number = JOINED_THREAD_HISTORY_CACHE_MAX_BYTES,
+		/** Injectable only so tests can hold a cursor write open across a connection replacement. */
+		readonly saveCursors: (path: string, state: RecoveryCursorState) => Promise<void> = saveRecoveryCursors,
 	) {
 		this.#client = initialClient;
 		this.#joinedThreadHistory = new JoinedThreadHistoryCache(THREAD_ORIGIN_CACHE_LIMIT, joinedThreadHistoryMaxBytes);
@@ -2278,7 +2280,8 @@ export class ReconnectingGateway {
 	}
 
 	/** Registers barriers for discovered pending legacy roots before any root fetch can await. */
-	#registerPendingLegacyRoots(byChannel: ReadonlyMap<string, readonly string[]>): void {
+	#registerPendingLegacyRoots(byChannel: ReadonlyMap<string, readonly string[]>, client?: GajaewayClient): void {
+		if (client && this.#client !== client) return;
 		for (const [channelId, messageIds] of byChannel) {
 			for (const messageId of messageIds) {
 				this.registerThreadRoot(messageId, channelId);
@@ -2289,7 +2292,8 @@ export class ReconnectingGateway {
 	}
 
 	/** Releases a pending legacy root barrier only once the root was reconciled or classified. */
-	#settleLegacyRoot(messageId: string): void {
+	#settleLegacyRoot(messageId: string, client?: GajaewayClient): void {
+		if (client && this.#client !== client) return;
 		this.#unreconciledLegacyRootIds.delete(messageId);
 		const barrier = this.#threadRootBarriers.get(messageId);
 		if (barrier?.ownerMessageId === messageId) barrier.resolve();
@@ -2419,7 +2423,8 @@ export class ReconnectingGateway {
 	 * scanned history. A send still in flight is left to its own completion or
 	 * failure path so the normal root-before-child ordering is preserved.
 	 */
-	#releasePassedThreadRoots(barriers: Iterable<ThreadRootBarrier>): void {
+	#releasePassedThreadRoots(barriers: Iterable<ThreadRootBarrier>, client?: GajaewayClient): void {
+		if (client && this.#client !== client) return;
 		for (const barrier of barriers) {
 			if (barrier.settled) continue;
 			const owner = barrier.ownerMessageId;
@@ -2667,9 +2672,13 @@ export class ReconnectingGateway {
 			this.scheduleRecoveryRetry();
 			return;
 		}
+		// Pending-root discovery, reconciliation and completion all belong to this connection.
+		// A reconnect/restart replaces #client mid-pass, and the old pass must not speak for
+		// (or release the startup admission hold of) the replacement connection.
+		const passClient = this.#client;
 		this.#recovering = true;
 		this.#retryRequestedDuringPass = false;
-		const discoveryHold = this.#clientSupportsPendingLegacyRootDiscovery()
+		const discoveryHold = this.#clientSupportsPendingLegacyRootDiscovery(passClient)
 			? this.#beginThreadDiscoveryHold()
 			: undefined;
 		// A pass counts as complete only when every non-quarantined target finished cleanly.
@@ -2681,6 +2690,10 @@ export class ReconnectingGateway {
 		let discoveryUnanswered = false;
 		try {
 			await this.ensureCursors();
+			if (this.#client !== passClient) {
+				discoveryUnanswered = true;
+				return;
+			}
 			if (!this.#cursors) {
 				console.error(
 					`Discord recovery refused: cursor store ${this.recoveryCursorPath} is unusable (${this.#cursorFault ?? "unknown error"}); retrying with backoff.`,
@@ -2689,9 +2702,13 @@ export class ReconnectingGateway {
 			}
 			const pruned = pruneKnownDms(this.#cursors, Date.now());
 			if (pruned !== this.#cursors) this.persist(pruned);
-			const pendingRootQuery = await this.#pendingLegacyRoots();
+			const pendingRootQuery = await this.#pendingLegacyRoots(passClient);
+			if (this.#client !== passClient) {
+				discoveryUnanswered = true;
+				return;
+			}
 			if (pendingRootQuery !== undefined) {
-				this.#registerPendingLegacyRoots(pendingRootQuery);
+				this.#registerPendingLegacyRoots(pendingRootQuery, passClient);
 				if (discoveryHold) this.#releaseThreadDiscoveryHold(discoveryHold);
 			} else {
 				// Any thread child may belong to a root this link has not named yet, so
@@ -2725,7 +2742,13 @@ export class ReconnectingGateway {
 						botUser,
 						configuredIds.includes(conversationId),
 						pendingRootsByChannel.get(conversationId) ?? [],
+						passClient,
 					);
+					if (this.#client !== passClient) {
+						incomplete = true;
+						if (pendingRootsByChannel.has(conversationId)) rootsIncomplete = true;
+						break;
+					}
 					if (result.incomplete) {
 						incomplete = true;
 						if (pendingRootsByChannel.has(conversationId)) rootsIncomplete = true;
@@ -2743,6 +2766,7 @@ export class ReconnectingGateway {
 					if (pendingRootsByChannel.has(conversationId)) rootsIncomplete = true;
 				}
 			}
+			if (this.#client !== passClient) return;
 			this.persist(retainRecoveryCursors(this.#cursors, this.#recoverableIds));
 			completed = !incomplete;
 			rootsSettled = !rootsIncomplete;
@@ -2751,26 +2775,37 @@ export class ReconnectingGateway {
 				`Discord recovery pass failed: ${error instanceof Error ? error.message : String(error)}; retrying with backoff.`,
 			);
 		} finally {
-			if (discoveryHold && !discoveryUnanswered) this.#releaseThreadDiscoveryHold(discoveryHold);
+			const passClientCurrent = this.#client === passClient;
+			if (discoveryHold && !discoveryUnanswered && passClientCurrent) this.#releaseThreadDiscoveryHold(discoveryHold);
 			this.#recovering = false;
 			const retryRequestedDuringPass = this.#retryRequestedDuringPass;
 			this.#retryRequestedDuringPass = false;
 			// A completed pass must not cancel a retry armed while the pass was running
-			// (a retained root barrier or a live non-root send failure).
-			if (completed && !retryRequestedDuringPass && !this.#hasRetainedRecoverableThreadRoot())
+			// (a retained root barrier or a live non-root send failure), and a pass whose
+			// connection was replaced must never cancel the replacement connection's retry.
+			const supersededByConnection = this.#client !== undefined && !passClientCurrent;
+			if (
+				completed &&
+				!supersededByConnection &&
+				!retryRequestedDuringPass &&
+				!this.#hasRetainedRecoverableThreadRoot()
+			)
 				this.cancelRecoveryRetry();
 			else this.scheduleRecoveryRetry();
 			// A resolved pass means its progress is on disk. Persists stay fire-and-forget
 			// during the pass, then the pass joins the chain before reporting completion.
 			await this.cursorsFlushed;
-			if (completed || rootsSettled) await this.#reportRecoveryComplete();
+			const passClientStillCurrent = this.#client === passClient;
+			if ((completed || rootsSettled) && passClientStillCurrent) await this.#reportRecoveryComplete(passClient);
+			// The connection changed while the pass waited on cursor persistence: make sure
+			// the replacement connection still gets its own recovery pass.
+			if (!passClientStillCurrent && this.#client && !this.#recovering) this.scheduleRecoveryRetry();
 		}
 	}
 
 	/** Announces that every held legacy root was reconciled or classified, so the gateway can admit the rest. */
-	async #reportRecoveryComplete(): Promise<void> {
-		const client = this.#client;
-		if (!client) return;
+	async #reportRecoveryComplete(client: GajaewayClient | undefined): Promise<void> {
+		if (!client || this.#client !== client) return;
 		const capabilities = (client as { readonly negotiatedCapabilities?: readonly string[] }).negotiatedCapabilities;
 		if (!capabilities?.includes(THREAD_ROOT_RECONCILE_CAPABILITY)) return;
 		try {
@@ -2788,9 +2823,10 @@ export class ReconnectingGateway {
 	 * report (`complete: false`) and does not release the gateway's admission hold.
 	 * Returns undefined when the query failed, so held roots stay unknown.
 	 */
-	async #pendingLegacyRoots(): Promise<Map<string, string[]> | undefined> {
+	async #pendingLegacyRoots(
+		client: GajaewayClient | undefined = this.#client,
+	): Promise<Map<string, string[]> | undefined> {
 		const byChannel = new Map<string, string[]>();
-		const client = this.#client;
 		if (!client) return byChannel;
 		// The negotiated gateway capability proves this connection supports the
 		// pending-root query; lightweight unit fakes without negotiation metadata
@@ -2865,7 +2901,10 @@ export class ReconnectingGateway {
 		message: DiscordInboundMessage,
 		channelId: string,
 		botUser: unknown,
+		passClient?: GajaewayClient,
 	): Promise<RecoveryDelivery> {
+		const passCurrent = () => passClient === undefined || this.#client === passClient;
+		if (!passCurrent()) return "unavailable";
 		// Same normalization as live messageCreate: one decision, one origin shape,
 		// one gateway verb — recovery never forks engagement semantics.
 		const engagement = decideInbound(message, botUser, this.config.channels);
@@ -2882,16 +2921,29 @@ export class ReconnectingGateway {
 		let failure: RecoveryFailureClass = "write-path-unknown";
 		let summary = "unclassified chat.send failure";
 		for (let attempt = 1; attempt <= RECOVERY_MAX_ATTEMPTS; attempt++) {
+			if (!passCurrent()) return "unavailable";
 			let result: RecoveredSendResult;
 			try {
 				result = await this.requestPrepared(
 					message.id,
 					async () => {
+						if (!passCurrent())
+							return {
+								verdict: "unavailable",
+								failure: "retryable",
+								summary: "gateway connection replaced during recovery",
+							};
 						if (!preparationDone && imageFailure?.disposition !== "terminal") {
 							preparedImages = await this.prepareImages(message);
 							imageFailure = undefined;
 							preparationDone = true;
 						}
+						if (!passCurrent())
+							return {
+								verdict: "unavailable",
+								failure: "retryable",
+								summary: "gateway connection replaced during recovery",
+							};
 						if (imageFailure)
 							return {
 								verdict: "unavailable",
@@ -2899,7 +2951,13 @@ export class ReconnectingGateway {
 								summary: imageFailure.disposition === "terminal" ? "image input rejected" : "image download failed",
 							};
 						const replyOrigin = await this.prepareThreadOrigin(message, engagement, origin);
-						return this.requestRecovered(message.id, replyOrigin, text, engagement, preparedImages?.images);
+						if (!passCurrent())
+							return {
+								verdict: "unavailable",
+								failure: "retryable",
+								summary: "gateway connection replaced during recovery",
+							};
+						return this.requestRecovered(message.id, replyOrigin, text, engagement, preparedImages?.images, passClient);
 					},
 					false,
 					origin,
@@ -2921,6 +2979,7 @@ export class ReconnectingGateway {
 				this.forgetAttempts(message.id);
 				return result.verdict;
 			}
+			if (!passCurrent()) return "unavailable";
 			failure = result.failure;
 			summary = result.summary;
 			// Cross-pass accounting: a message alternating terminal and transient
@@ -2983,16 +3042,20 @@ export class ReconnectingGateway {
 		channelId: string,
 		messageId: string,
 		botUser: unknown,
+		passClient: GajaewayClient,
 	): Promise<boolean> {
+		const passCurrent = () => this.#client === passClient;
+		if (!passCurrent()) return false;
 		let message: DiscordInboundMessage | undefined;
 		try {
 			message = await fetchRecoveryMessageById(channel, messageId);
 		} catch (error) {
+			if (!passCurrent()) return false;
 			if (isPermanentDiscordUnreadable(error)) {
 				console.warn(
 					`Discord legacy thread root ${messageId} in channel ${channelId} is permanently unreadable: ${error instanceof Error ? error.message : String(error)}; classifying it as skipped.`,
 				);
-				this.#settleLegacyRoot(messageId);
+				this.#settleLegacyRoot(messageId, passClient);
 				return true;
 			}
 			console.error(
@@ -3000,16 +3063,18 @@ export class ReconnectingGateway {
 			);
 			return false;
 		}
+		if (!passCurrent()) return false;
 		if (!message) {
 			console.warn(
 				`Discord legacy thread root ${messageId} in channel ${channelId} is absent from channel history; classifying it as skipped.`,
 			);
-			this.#settleLegacyRoot(messageId);
+			this.#settleLegacyRoot(messageId, passClient);
 			return true;
 		}
-		const verdict = await this.#deliverRecoveryMessage(message, channelId, botUser);
+		const verdict = await this.#deliverRecoveryMessage(message, channelId, botUser, passClient);
 		if (verdict === "unavailable") return false;
-		this.#settleLegacyRoot(messageId);
+		if (!passCurrent()) return false;
+		this.#settleLegacyRoot(messageId, passClient);
 		return true;
 	}
 
@@ -3019,7 +3084,9 @@ export class ReconnectingGateway {
 		botUser: unknown,
 		discoverThreads: boolean,
 		pendingRoots: readonly string[] = [],
+		passClient: GajaewayClient,
 	): Promise<{ readonly incomplete: boolean; readonly threadIds: readonly string[] }> {
+		const passCurrent = () => this.#client === passClient;
 		const channelRootBarriers = this.#threadRootBarriersForChannel(channelId);
 		let fetched: unknown;
 		try {
@@ -3045,11 +3112,13 @@ export class ReconnectingGateway {
 				threadIds: [],
 			};
 		}
+		if (!passCurrent()) return { incomplete: true, threadIds: [] };
 		// A readable target re-opens barrier retention for this pass: retryable
 		// root failures must stay held while recovery retries them, and a later
 		// permanent read failure re-quarantines the target and releases them.
 		this.#quarantinedRecoveryTargets.delete(channelId);
 		const threadIds = discoverThreads ? await discoverRecoveryThreadIds(fetched, channelId, Date.now()) : [];
+		if (!passCurrent()) return { incomplete: true, threadIds };
 
 		const cursors = this.#cursors;
 		// A quarantined watermark (channel previously dropped from config) counts: resuming
@@ -3067,15 +3136,22 @@ export class ReconnectingGateway {
 		const skippedPendingRoots = pendingRoots.filter((messageId) => !snowflakeIsAfter(messageId, before));
 		let pendingRootsIncomplete = false;
 		for (const messageId of skippedPendingRoots) {
-			if (!(await this.#reconcileLegacyRoot(fetched, channelId, messageId, botUser))) pendingRootsIncomplete = true;
+			if (!passCurrent()) return { incomplete: true, threadIds };
+			if (!(await this.#reconcileLegacyRoot(fetched, channelId, messageId, botUser, passClient)))
+				pendingRootsIncomplete = true;
+			if (!passCurrent()) return { incomplete: true, threadIds };
 		}
+		if (!passCurrent()) return { incomplete: true, threadIds };
 		const outcome = await recoverConversation(fetched, {
 			cursor: before,
 			nowMs,
 			// Attachment-only image messages have empty content but still need to
 			// reach deliver so their native bytes are recovered with the turn.
 			skipEmptyContent: false,
-			deliver: (message) => this.#deliverRecoveryMessage(message, channelId, botUser),
+			deliver: (message) =>
+				passCurrent()
+					? this.#deliverRecoveryMessage(message, channelId, botUser, passClient)
+					: Promise.resolve("unavailable"),
 			onDiscard: (message) => {
 				const ledger = this.#cursors?.attempts[message.id];
 				console.error(
@@ -3093,6 +3169,7 @@ export class ReconnectingGateway {
 				this.forgetAttempts(message.id);
 			},
 		});
+		if (!passCurrent()) return { incomplete: true, threadIds };
 		// Durable progress is everything the run walked past — acked sends, known duplicates
 		// and committed discards alike. Anything narrower strands the gap behind a page bound
 		// full of skipped messages.
@@ -3149,14 +3226,15 @@ export class ReconnectingGateway {
 		this.clearUnreadableRecoveryTarget(channelId);
 		// A complete scan covered every pending root after the watermark: any that
 		// did not produce an accepted root are absent or skipped and thus classified.
+		if (!passCurrent()) return { incomplete: true, threadIds };
 		for (const rootMessageId of pendingRoots) {
 			if (skippedPendingRoots.includes(rootMessageId)) continue;
-			this.#settleLegacyRoot(rootMessageId);
+			this.#settleLegacyRoot(rootMessageId, passClient);
 		}
 		// This pass read the channel end to end and will not revisit any root message it
 		// did not see (deleted, skipped, or outside the fetched history). Unresolved
 		// barriers from before the pass can no longer be accepted by recovery, so release them.
-		this.#releasePassedThreadRoots(channelRootBarriers);
+		this.#releasePassedThreadRoots(channelRootBarriers, passClient);
 		return { incomplete: pendingRootsIncomplete, threadIds };
 	}
 
@@ -3315,7 +3393,7 @@ export class ReconnectingGateway {
 					while (this.#cursorSaveDirty) {
 						this.#cursorSaveDirty = false;
 						const snapshot = this.#cursors;
-						if (snapshot) await saveRecoveryCursors(this.recoveryCursorPath, snapshot);
+						if (snapshot) await this.saveCursors(this.recoveryCursorPath, snapshot);
 					}
 				} finally {
 					this.#cursorSaveInFlight = false;
@@ -3948,8 +4026,15 @@ export class ReconnectingGateway {
 		text: string,
 		engagement: EngagementContext,
 		images?: readonly PromptImage[],
+		expectedClient?: GajaewayClient,
 	): Promise<RecoveredSendResult> {
 		await this.ensureCursors();
+		if (expectedClient && this.#client !== expectedClient)
+			return {
+				verdict: "unavailable",
+				failure: "retryable",
+				summary: "gateway connection replaced during recovery",
+			};
 		if (this.#awaitsThreadDiscovery(origin, messageId))
 			return { verdict: "unavailable", failure: "retryable", summary: "waiting for pending legacy root discovery" };
 		const rootBarrier = this.#rootBarrierFor(origin, messageId);
@@ -3981,6 +4066,11 @@ export class ReconnectingGateway {
 			if (!client) {
 				failure = "retryable";
 				summary = "gateway link not connected";
+				return "unavailable";
+			}
+			if (expectedClient && client !== expectedClient) {
+				failure = "retryable";
+				summary = "gateway connection replaced during recovery";
 				return "unavailable";
 			}
 			try {
