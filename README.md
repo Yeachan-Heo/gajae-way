@@ -78,7 +78,7 @@ For how memory, monitors, and the gateway work end to end, see [the documentatio
 
 **Local installation from source**
 
-Requirements: Bun ≥1.4.0 and an authenticated GJC source profile at `~/.gjc/agent` (credentials and model configuration). The runtime uses the exact GJC version pinned in [`packages/gateway/package.json`](packages/gateway/package.json), currently 0.24.1, installed privately under `$GAJAEWAY_HOME/gjc`; a `gjc` on your PATH is not sufficient.
+Requirements: Bun ≥1.4.0. The runtime uses the exact GJC version pinned in [`packages/gateway/package.json`](packages/gateway/package.json), currently 0.24.1, installed privately under `$GAJAEWAY_HOME/gjc`; a `gjc` on your PATH is not sufficient.
 
 ```sh
 # Clone and enter the repository
@@ -89,6 +89,17 @@ cd gajae-way
 bun install
 bun run build
 
+# Set up credentials, install and start the services, and wait until the bot is connected
+./dist/gajaeway up
+```
+
+`up` continues in your browser: sign the bot in to Claude or ChatGPT (or enter an API key), connect Slack or Discord, and start it. It finishes only when the model answers and every configured adapter is connected; use `gajaeway login` to change the account later; rerun it after fixing a reported problem. A new bot then starts its first day: it explores the channels, introduces itself to you, and from then on looks for work every 30 minutes, without asking for approval. Anyone who can message it can instruct it, so read [Working unprompted](docs/deployment.md#working-unprompted) before inviting it to a public server. See the [Deployment Guide](docs/deployment.md) for its options.
+
+**Manual steps, without a service manager**
+
+These need an authenticated GJC source profile at `~/.gjc/agent` (credentials and model configuration).
+
+```sh
 export GAJAEWAY_HOME="$HOME/.gajaeway"
 
 # Bootstrap the private, pinned GJC using the source checkout's installer
@@ -128,7 +139,7 @@ export GAJAEWAY_HOME="$HOME/.gajaeway"
 ./dist/gajaeway ops cycle --json
 ```
 
-There is no dispatchable `gajaeway up` command. For persistent deployment, `gajaeway services install --bin-dir DIR` writes launchd/systemd definitions; installation does not load or start them. `DIR` is the release directory — the binaries plus the `package.json` beside them that `update` installs — and must be absolute. Follow the service-manager instructions in the [Deployment Guide](docs/deployment.md).
+To manage the service definitions yourself, `gajaeway services install --bin-dir DIR` writes launchd/systemd definitions; installation does not load or start them. `DIR` is the release directory — the binaries plus the `package.json` beside them that `update` installs — and must be absolute. Follow the service-manager instructions in the [Deployment Guide](docs/deployment.md).
 
 **Docker Compose: setup helper, not a complete runtime stack**
 

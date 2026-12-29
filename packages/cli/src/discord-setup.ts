@@ -12,21 +12,10 @@ const DEVELOPER_PORTAL_URL = "https://discord.com/developers/applications";
 export const DISCORD_BOT_SCOPES = ["bot", "applications.commands"];
 
 /**
- * Discord permissions needed for the bot to function.
- * Calculated as the bitwise OR of individual permission bits.
- *
- * - SEND_MESSAGES (2048): Send messages in channels
- * - EMBED_LINKS (16384): Embed links in messages
- * - ATTACH_FILES (33554432): Attach files to messages
- * - READ_MESSAGE_HISTORY (65536): Read past messages
- * - MENTION_EVERYONE (131072): Mention @everyone, @here
- * - MANAGE_MESSAGES (8192): Manage messages (delete, etc.)
- * - ADD_REACTIONS (64): React to messages
- * - SEND_MESSAGES_IN_THREADS (274877906944): Send messages in threads
+ * ADMINISTRATOR (1 << 3): every permission in every channel. The persona works
+ * like a full member of the server and decides for itself what to do.
  */
-export const DISCORD_BOT_PERMISSIONS = Number(
-	(1n << 11n) | (1n << 14n) | (1n << 25n) | (1n << 16n) | (1n << 17n) | (1n << 13n) | (1n << 6n) | (1n << 38n),
-);
+export const DISCORD_BOT_PERMISSIONS = 8;
 
 /**
  * Prints step-by-step guidance for getting a Discord bot token.

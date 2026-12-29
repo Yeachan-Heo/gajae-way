@@ -259,6 +259,8 @@ export interface GatewayConfigFile {
 	readonly handoffTargets?: Readonly<Record<string, OriginRef>>;
 	/** Memory-maintenance settings. */
 	readonly memory?: MemoryConfig;
+	/** Seed the `workday` monitor, in which the persona finds and does work unprompted. Off when unset. */
+	readonly proactive?: boolean;
 	/** Runtime engine backing persona, monitor, and work sessions; defaults to `"gjc"`. */
 	readonly engine?: GatewayEngine;
 	/** Optional absolute path override for the broker agent directory. */
@@ -1009,6 +1011,11 @@ function parseRestartNoticeMessages(value: unknown): RestartNoticeMessages {
 	return messages;
 }
 
+function parseProactive(value: unknown): boolean {
+	if (typeof value !== "boolean") throw new ConfigError("config_invalid", "proactive must be a boolean");
+	return value;
+}
+
 function parseDmPolicy(value: unknown): DmPolicy {
 	if (typeof value !== "string" || !DM_POLICIES.includes(value as DmPolicy))
 		throw new ConfigError("config_invalid", `dmPolicy must be one of ${DM_POLICIES.join(", ")}`);
@@ -1224,6 +1231,7 @@ export function parseConfigFile(value: unknown): GatewayConfigFile {
 		...(input.stallTimeoutMs === undefined ? {} : { stallTimeoutMs: parseStallTimeout(input.stallTimeoutMs) }),
 		...(model ? { model } : {}),
 		...(serviceTier ? { serviceTier } : {}),
+		...(input.proactive === undefined ? {} : { proactive: parseProactive(input.proactive) }),
 		...(input.dmPolicy === undefined ? {} : { dmPolicy: parseDmPolicy(input.dmPolicy) }),
 		...(input.ownerTarget === undefined ? {} : { ownerTarget: parseOwnerTarget(input.ownerTarget) }),
 		...(input.work === undefined ? {} : { work: parseWork(input.work) }),
@@ -1412,6 +1420,7 @@ export const RESTART_REQUIRED_FIELDS = [
 	"monitorContextFailureRollThreshold",
 	"monitorCatchUp",
 	"memory",
+	"proactive",
 	"work",
 	"engine",
 	"gjc",

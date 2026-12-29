@@ -496,6 +496,7 @@ export function resolveBotAudienceLimits(
 	};
 }
 
+/** The conversation's own entry, then its parent's, then the platform-wide `<platform>:*` entry. */
 export function resolveChannelPolicy(
 	origin: Pick<OriginRef, "platform" | "conversationId" | "parentId">,
 	config: GatewayConfig,
@@ -509,7 +510,7 @@ export function resolveChannelPolicy(
 			if (legacy) return legacy;
 		}
 	}
-	return undefined;
+	return config.channels?.[`${origin.platform}:*`];
 }
 
 function closedAuthorAuthorized(

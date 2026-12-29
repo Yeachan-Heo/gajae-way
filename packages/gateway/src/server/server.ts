@@ -7540,6 +7540,7 @@ function routedDestinationLanguageInstruction(
 		const platform = namespaced?.[1] ?? "discord";
 		const conversationId = namespaced?.[2] ?? channelKey;
 		if ((platform !== "discord" && platform !== "slack" && platform !== "telegram") || !conversationId) continue;
+		if (conversationId === "*") continue;
 		try {
 			add(parseOriginKey(`${platform}/channel/${conversationId}`), undefined, true);
 		} catch {

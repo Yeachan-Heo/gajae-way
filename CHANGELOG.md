@@ -4,8 +4,17 @@
 
 ### Features
 - **gateway**: Add opt-in, duplicate-safe automatic mirroring of a thread-root summon's finished answer to its parent channel root (`threadSummonMirror`), through the ordinary cross-post ledger
+- **cli**: Add `gajaeway up`, which runs setup, installs and starts the services, and succeeds only when every configured adapter is connected
+- **cli**: Set up a new bot in the browser: a local page signs in to Claude or ChatGPT or takes an API key, connects Slack or Discord, and starts the bot; `gajaeway login` reopens it to change the account
+- **cli**: `gajaeway up` proves that the bot's model answers before it starts any service
+- **cli**: Slack setup links to an app-creation page with the scopes, events, and slash commands prefilled
+- **gateway**: Add `proactive`, which seeds a `workday` monitor in which the persona explores its channels and finds and does work unprompted; new homes enable it together with open DMs and channels, existing homes are unchanged
+- **gateway**: `channels` accepts `<platform>:*` as the policy for channels without their own entry
+- **cli**: Add `gajaeway slack` and `gajaeway discord` for calling any platform API method as the bot
+- **cli**: The Slack manifest requests every scope an ordinary self-hosted bot can use, and the Discord invite requests Administrator
 
 ### Fixes
+- **cli**: The Discord invite requested a voice permission instead of Attach Files; setup now also rejects an application whose Message Content intent is off
 - **gateway**: Permit only the verified canonical GJC 0.23.1+ `retire_oauth_rejected_refresh_attempt_on_complete` trigger when provisioning the broker agent store, and fail closed for unknown or altered definitions (#728)
 - **gateway**: Rebind conversation sessions after trusted runtime-owned rebindable terminal failures such as `managed_append_identity_mismatch`, without replaying the failed turn or rerouting queued messages (#1026)
 

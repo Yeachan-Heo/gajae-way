@@ -5,7 +5,7 @@ import { acquireLease, clearGatewayStoppingMarker, homeLayout, type Lease, Lease
 import { type ConfigOverrides, DEFAULT_SESSIONS_MAX_LIVE_HOSTS, DEFAULT_WORK_MAX_LANES, loadConfig } from "./config";
 import { DeliveryService } from "./delivery/delivery";
 import { SecretGuard, secretSourcesFromEnv } from "./guard/secret-guard";
-import { seedDefaultMonitors } from "./monitors/defaults";
+import { DEFAULT_MEMORY_MONITORS, seedMonitors, WORKDAY_MONITOR } from "./monitors/defaults";
 import { MonitorRegistry, reconcileAgyMonitorOverrides } from "./monitors/registry";
 import { assertNoRestoreJournal } from "./offline";
 import { reapLeftoverWorkers } from "./ops/process-reaper";
@@ -231,14 +231,17 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 			await persona.ensureWorkspace();
 			// Opt-out skips seeding before the runtime starts, without consuming seed
 			// flags or changing existing monitors. Unset preserves the seed-once default.
-			if (config.memory?.seedDefaultMonitors !== false)
-				seedDefaultMonitors(
-					new MonitorRegistry(database, {
-						engine: config.engine ?? "gjc",
-						agentDir: config.gjc.agentDir,
-					}),
-					database,
-				);
+			seedMonitors(
+				new MonitorRegistry(database, {
+					engine: config.engine ?? "gjc",
+					agentDir: config.gjc.agentDir,
+				}),
+				database,
+				[
+					...(config.memory?.seedDefaultMonitors === false ? [] : DEFAULT_MEMORY_MONITORS),
+					...(config.proactive ? [WORKDAY_MONITOR] : []),
+				],
+			);
 			const ledger = new DeliveryService(database);
 			// Holds escalated by an older gateway have no retention link yet; link
 			// them before the first prune, or a confirmed notice near the cutoff is

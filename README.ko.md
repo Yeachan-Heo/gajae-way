@@ -68,7 +68,21 @@ Discord·Slack·Telegram의 정적 PNG/JPEG 첨부파일을 모델의 이미지 
 
 메모리, 모니터, 및 게이트웨이가 어떻게 끝에서 끝까지 작동하는지는 [문서](docs/)를 참고하세요.
 
-## 5단계로 시작
+## 명령 하나로 시작
+
+Bun ≥1.4.0이 필요합니다.
+
+```sh
+bun install
+bun run build
+./dist/gajaeway up
+```
+
+`up`을 실행하면 브라우저에서 이어집니다. 봇이 쓸 Claude·ChatGPT 로그인이나 API 키를 넣고 Slack이나 Discord를 연결한 뒤 시작하면 됩니다. 모델이 답하고 어댑터가 모두 연결되어야 성공으로 끝나며, 나중에 계정을 바꾸려면 `gajaeway login`을 실행하세요. 실패하면 확인할 로그를 알려 줍니다. 원인을 고친 뒤 다시 실행하면 됩니다.
+
+새로 설치한 봇은 바로 첫 출근을 합니다. 채널을 둘러보고 당신에게 DM으로 인사한 뒤, 30분마다 스스로 일을 찾아 승인 없이 처리합니다. 봇에게 말을 걸 수 있는 사람은 누구나 일을 시킬 수 있으니, 공개 서버에 초대하기 전에 [Working unprompted](docs/deployment.md#working-unprompted)를 읽으세요.
+
+## 수동으로 시작
 
 1. Bun이 있는 머신에서 독립형 프로그램을 빌드하세요:
 

@@ -1,3 +1,4 @@
+import type { MonitorSpec } from "@gajae-gateway/protocol";
 import type { Store } from "../store";
 import type { MonitorRegistry } from "./registry";
 
@@ -36,6 +37,26 @@ export const DEFAULT_MEMORY_MONITORS = [
 	},
 ];
 
+/**
+ * The persona's own working rhythm, seeded when `proactive` is on. It gets its
+ * turn and judges for itself: there is no approval step and no fixed task list.
+ * It speaks through the platform API, so its note is kept internal.
+ */
+export const WORKDAY_MONITOR: MonitorSpec = {
+	name: "workday",
+	trigger: { kind: "cron", schedule: "*/30 * * * *" },
+	eventTypes: ["workday"],
+	burstPolicy: "dedupe",
+	publication: { kind: "none" },
+	instruction: [
+		"You are a member of this team, and this is your own working time. Nobody assigned you a task: look around, decide what is worth doing, and do it. Use /skill:workplace for how to reach Slack and Discord.",
+		"If memory/ops/workday.md does not exist, this is your first day. Look through every channel you can see, join the ones that matter, and read enough history to understand the people, projects, recurring work, and customs. Write what you learned into memory. Introduce yourself to your manager by DM (the first id in mentionAllowlist in $GAJAEWAY_HOME/config.json, or the Discord application owner), say what you understood and what you will start on, and then start. Keep memory/ops/workday.md as your own notes: channels you follow and how far you have read, what you are doing, what you promised, and what you are waiting for. Link it from MEMORY.md.",
+		"On other days, read your notes, catch up on what is new, and act: answer questions nobody answered, pick up requests that were dropped, keep your promises, do the work you noticed, and follow up on what you asked for. Talk to people when that helps.",
+		"Use the judgment a good colleague would. You do not need approval to act. When you lack access to something, ask the person who can grant it, by DM, saying what you need and why; note it, carry on with other work, and check back later. Do not ask twice for what was refused.",
+		"Write to people in the language they use. When nothing needs you, do nothing and answer [SILENT].",
+	].join("\n\n"),
+};
+
 /** Former once-for-all flag: a gateway that set it seeded only the first two defaults. */
 const LEGACY_SEED_FLAG = "default_monitors_seeded";
 const LEGACY_SEEDED = new Set(["memory-canonicalize", "memory-audit"]);
@@ -46,12 +67,16 @@ const seedFlag = (name: string) => `default_monitor_seeded:${name}`;
  * (operator-created under the same name) is recorded as seeded, so removing it
  * later is final too.
  */
-export function seedDefaultMonitors(registry: MonitorRegistry, database: Store): number {
+export function seedMonitors(
+	registry: MonitorRegistry,
+	database: Store,
+	specs: readonly MonitorSpec[] = DEFAULT_MEMORY_MONITORS,
+): number {
 	const existingNames = new Set(registry.list().map((monitor) => monitor.name));
 	const legacy = database.core.metaGet(LEGACY_SEED_FLAG) !== undefined;
 	const at = new Date().toISOString();
 	let seeded = 0;
-	for (const spec of DEFAULT_MEMORY_MONITORS) {
+	for (const spec of specs) {
 		const flag = seedFlag(spec.name);
 		if (database.core.metaGet(flag)) continue;
 		if (!existingNames.has(spec.name) && !(legacy && LEGACY_SEEDED.has(spec.name))) {

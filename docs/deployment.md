@@ -25,21 +25,27 @@ Then send your bot a DM and start chatting. For details on environment variables
 If you prefer a local installation, build the binaries and use the one-command `up` workflow:
 
 ```sh
-# Requirements: Bun ≥1.4.0, gjc ≥0.16.0 on PATH
+# Requirements: Bun ≥1.4.0
 git clone https://github.com/Yeachan-Heo/gajae-way.git
 cd gajae-way
 
 bun install
 bun run build
 
-# One-command setup and status check
+# One-command setup and start
 GAJAEWAY_HOME=~/.gajaeway ./dist/gajaeway up
 ```
 
 The `gajaeway up` command:
-- Prompts for credentials if `config.json` doesn't exist
-- Validates tokens against each platform API
-- Reports next steps (daemon start, service installation, etc.)
+- Without options on a new home, continues in the browser: a local page signs the bot in to Claude or ChatGPT (or takes an API key), connects Slack or Discord, and starts the bot
+- With setup options, does the same in the terminal, for example `up --from-env --adapters slack --owner U0123456789`
+- Installs the pinned GJC and the launchd/systemd user services for the configured adapters
+- Provisions the private broker agent directory from `~/.gjc/agent` when it has not been provisioned yet, starting from an empty profile when GJC was never used here
+- Asks the bot's model for one short answer, and stops if it does not come: Claude, ChatGPT, and GitLab Duo sign-ins are never copied from your own GJC, so the bot needs its own account
+- Checks the config, starts the broker, gateway, and adapters, and waits up to two minutes for each adapter to attach to a ready gateway
+- After a new setup, starts the persona's first working session: it explores the channels, then introduces itself to its manager by DM
+
+It exits non-zero and names the log to read when anything fails to connect; rerun it after fixing the cause. It refuses to replace services that belong to a different `GAJAEWAY_HOME`, and refuses setup options while the gateway is running: use `gajaeway setup`, then `gajaeway ops restart-stack`.
 
 ## Production unit
 
@@ -230,6 +236,33 @@ A template is 1–1000 characters, may use `{name}` any number of times, and is 
 Continuous coverage is configured on each persisted monitor, not inferred from `monitorCatchUp` or process uptime. With `continuousCoverage: true`, native cron/script/watcher triggers require `trigger.coverageCheckpoints`: 1–256 `{source, from, to}` string-valued entries predeclared by a trusted local operator, with canonical UTC half-open bounds. Exact sources are the cron slot's UTC ISO timestamp, an exit-0 script's entire trimmed stdout token, or the watcher's emitted absolute path resolved from its real root (a direct child of that root; nested checkpoint paths are rejected because watching is non-recursive). Only matching notifications are admitted; their configured bounds become `payload.coverage`, and sources are deduplicated per monitor. Keep source identities and intervals immutable and never reuse a source, including across restarts or updates. Use read-only scripts and immutable, uniquely named watcher receipts; a successful check is not itself proof of a covered interval. Routine blank or `[SILENT]` success waives only its own pending interval without evidence; it never closes a gap or blocks removal. Webhook and manual admissions still require explicit `payload.coverage`. See the [shared contract and read-only script example](monitors.md#continuous-coverage-accounting) before enabling intake.
 
 `memory.seedDefaultMonitors` is an optional boolean (default `true`). Set it to `false` in `config.json` before the first boot to skip creation of the three built-in memory-maintenance monitors and their seed markers. It does not disable or remove existing monitors. Changing it requires restart; switching back to `true` or omitting it uses the normal seed-once behavior, preserving removals and disabled records. See [default memory monitors](monitors.md#default-memory-monitors).
+
+### The setup page
+
+`gajaeway up` on a new home and `gajaeway login` at any time serve a setup page on `127.0.0.1` until setup finishes. The printed link contains a one-time key: whoever has it can configure this home, so do not share it. On a remote host, forward the port with `ssh -L` as printed.
+
+- A sign-in is stored in the private broker agent directory, for the bot alone.
+- An API key is stored in `$GAJAEWAY_HOME/broker.env` (mode 0600), only after the model answered with it.
+- The chosen account's model is written to `model` in `config.json`; a model you had already chosen from the same provider is kept.
+- On a running bot the page changes only the AI account and applies it with the usual restart.
+
+### Working unprompted
+
+`gajaeway setup` and `gajaeway up` write this policy into a **new** home. An existing `config.json` keeps its own policy; add the fields yourself to opt in.
+
+```json
+{
+  "proactive": true,
+  "dmPolicy": "open",
+  "channels": { "slack:*": { "engagement": "open" }, "discord:*": { "engagement": "open" } }
+}
+```
+
+- `proactive` (default off, restart required) seeds the `workday` monitor. See [the workday monitor](monitors.md#the-workday-monitor).
+- `channels` accepts `<platform>:*` for every channel of that platform without an entry of its own. With `open`, the persona gets a turn for every human message in the channels it is in and decides whether to speak. That costs a model turn per message; `mention-open` limits it to mentions and replies.
+- `dmPolicy: "open"` lets anyone who can DM the bot instruct it. On Discord that is every member of every server it shares. The persona can run commands on this host, so on a server with people you do not trust use `allowlist` and closed channels.
+
+The persona calls any platform API method with `gajaeway slack <method> ['<JSON>']` and `gajaeway discord <HTTP method> </path> ['<JSON>']`. Both use the adapter's token without printing it. Messages sent this way bypass the gateway's delivery ledger and outbound redaction.
 
 ### Private broker runtime
 
@@ -496,16 +529,16 @@ dist/gajaeway-telegram
 
 Both token files are credential-file references (relative paths resolve against the config directory) and are validated by prefix: the bot token must start with `xoxb-`, the app-level token with `xapp-`. A wrong prefix is a startup error naming the file, never the value. `gatewaySocket` defaults to `$GAJAEWAY_HOME/gateway.sock`. The adapter's own `channels` map only promotes an `open` channel's messages to a mention before they reach the gateway; the gateway's `config.json` `channels` map, keyed `slack:<channelId>`, remains the authority for mode and audience.
 
-Create the Slack app from a manifest with:
+`gajaeway setup` and `gajaeway up` print (and, on a desktop, open) a Slack app-creation link with this manifest prefilled. To create the app by hand, use a manifest with:
 
 - Socket Mode **enabled**, and an app-level token with the `connections:write` scope (`appTokenFile`).
 - **Interactivity & Shortcuts enabled** so ask-user and approval buttons arrive as Socket Mode `interactive` / `block_actions` envelopes; no public request URL is needed in Socket Mode. Button responses retain the panel's original conversation for audit context; the gateway still authorizes responses by panel id and responder.
-- Bot token scopes: `app_mentions:read channels:history channels:read chat:write groups:history groups:read im:history im:read im:write mpim:history mpim:read reactions:read reactions:write users:read files:read files:write commands`.
+- Bot token scopes: `app_mentions:read bookmarks:read bookmarks:write calls:read calls:write canvases:read canvases:write channels:history channels:join channels:manage channels:read channels:write.invites channels:write.topic chat:write chat:write.customize chat:write.public commands conversations.connect:read conversations.connect:write dnd:read emoji:read files:read files:write groups:history groups:read groups:write groups:write.invites groups:write.topic im:history im:read im:write im:write.topic lists:read lists:write mpim:history mpim:read mpim:write mpim:write.topic pins:read pins:write reactions:read reactions:write reminders:read reminders:write remote_files:read remote_files:share remote_files:write team:read team.billing:read team.preferences:read usergroups:read usergroups:write users:read users:read.email users:write users.profile:read`.
 - `files:write` is required for outbound persona file attachments; the gateway accepts standalone `MEDIA:<absolute-path>` lines for Slack replies.
-- Event subscriptions (bot events): `message.channels message.groups message.im message.mpim reaction_added reaction_removed`.
+- Event subscriptions (bot events): `app_mention message.channels message.groups message.im message.mpim reaction_added reaction_removed`.
 - Slash commands `/new`, `/reset`, `/restart`, `/model`, and `/monitor` (any request URL; Socket Mode delivers them over the socket). Register `/model` and `/monitor` even if you never plan to type them: Slack delivers a slash command to whichever workspace app registered its name, so if this app does not register `/model` or `/monitor`, typing it anywhere — including this bot's own DM — reaches whichever other app claimed it instead.
 
-Invite the bot to every channel it should read; Slack delivers no history or events for channels the bot is not a member of.
+The bot joins public channels itself (`gajaeway slack conversations.join`) and has to be invited to private ones; Slack delivers no history or events for channels the bot is not a member of.
 
 Ordinary events and native slash commands are acknowledged before dispatch. Panel `block_actions` are acknowledged and deduplicated after the gateway accepts the response or definitively rejects it; concurrent retries share the same in-flight handoff. Unauthorized, expired, missing-panel, and invalid-option rejections are acknowledged without reconnecting a healthy gateway. Transport failures, local request timeouts, and uncertain coordinator failures stay unacknowledged so Slack can retry after a reconnect. If Slack's retry window expires, click again after reconnecting while the panel is still pending.
 
@@ -567,7 +600,7 @@ A running gateway re-reads `config.json` on `SIGHUP` (`kill -HUP <pid>`) or on t
 The reload is fail-safe and reports exactly what it did:
 
 - `changed` — fields applied live: `mentionAllowlist`, `channels`, `stallTimeoutMs`, `model`, `dmPolicy`, `botAudience`, `sessions`, `restartNotice`, `threadSummonMirror`, and `handoffTargets` (alias -> chat `OriginRef` for `[HANDOFF:<alias>] note [HANDOFFDONE]`, `[WAKE:<alias>]`, `[WATCH:<alias>]`, and as a `[POST:<alias>]` target spelling). A new default model applies to new persona sessions, existing persona sessions without a conversation override, and monitor sessions without their own model on their next turn. An inherited persona turn paused after a model refusal is retried. Removing a configured model requires restart because GJC cannot live-reset an existing session to its unspecified default. Verify the next event through the path consuming the changed policy.
-- `restartRequired` — fields bound to startup resources: `socketPath`, `dbPath`, `serviceTier`, `credentials`, `webhook`, `watcherRoots`, `scriptRoot`, `runtime`, `ownerTarget`, `monitorContextFailureRollThreshold`, `monitorCatchUp`, `work`, `gjc`, and `sqlite`, as well as removal of a configured `model`. They are reported and deliberately NOT applied; restart to pick them up.
+- `restartRequired` — fields bound to startup resources: `socketPath`, `dbPath`, `serviceTier`, `credentials`, `webhook`, `watcherRoots`, `scriptRoot`, `runtime`, `ownerTarget`, `monitorContextFailureRollThreshold`, `monitorCatchUp`, `work`, `proactive`, `gjc`, and `sqlite`, as well as removal of a configured `model`. They are reported and deliberately NOT applied; restart to pick them up.
 - `ignored` — fields you edited that no code reads at all. `logVerbosity` is currently parsed but unconsumed, so editing it has no effect and no restart would give it one.
 - On a parse or validation error, or when `config.json` is missing or unreadable, the reload fails, keeps the previous configuration untouched, and returns a diagnostic. A missing file never publishes defaults over live policy, because that would drop the mention allowlist and open a mention-gated room.
 

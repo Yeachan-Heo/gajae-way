@@ -5,7 +5,8 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { homeLayout } from "@gajae-gateway/home";
 import { type AgyProbeOutcome, MIN_AGY_VERSION, verifyAgyExecutable } from "@gajae-gateway/protocol";
-import { printDiscordBotReady, printDiscordSetupGuide } from "./discord-setup";
+import { generateDiscordInviteUrl, printDiscordBotReady, printDiscordSetupGuide } from "./discord-setup";
+import { printSlackSetupGuide, slackAppCreationUrl } from "./slack-setup";
 
 /**
  * `gajaeway setup`: guided credential setup for the platform adapters.
@@ -256,6 +257,9 @@ async function requestJson(
 	};
 }
 
+/** Application flags for the Message Content intent: verified apps carry the first, all others the second. */
+const DISCORD_MESSAGE_CONTENT_FLAGS = (1 << 18) | (1 << 19);
+
 /** Discord: the bot token must authenticate `/users/@me` as a bot and, when given, belong to the expected application. */
 export async function validateDiscord(
 	credentials: NonNullable<SetupTokens["discord"]>,
@@ -282,6 +286,11 @@ export async function validateDiscord(
 	const appId = String(app.body.id ?? "");
 	if (credentials.appId !== undefined && appId !== credentials.appId)
 		throw new SetupError(`discord: the token belongs to application ${appId}, not ${credentials.appId}`);
+	// Without this intent Discord refuses the adapter's login, so catch it before anything is written.
+	if (typeof app.body.flags === "number" && (app.body.flags & DISCORD_MESSAGE_CONTENT_FLAGS) === 0)
+		throw new SetupError(
+			`discord: MESSAGE CONTENT INTENT is off; enable it at https://discord.com/developers/applications/${appId}/bot, save, then run this again`,
+		);
 	const owner = app.body.owner as { id?: unknown } | undefined;
 	const team = app.body.team as { members?: unknown; owner_user_id?: unknown } | undefined;
 	// Accepted team members carry the app alongside the owner (discord
@@ -401,7 +410,7 @@ export async function writePrivateFile(path: string, contents: string): Promise<
 	}
 }
 
-async function readJsonObject(path: string): Promise<Record<string, unknown> | undefined> {
+export async function readJsonObject(path: string): Promise<Record<string, unknown> | undefined> {
 	let text: string;
 	try {
 		text = await readFile(path, "utf8");
@@ -722,6 +731,8 @@ export interface ApplySetupOptions {
 }
 
 export interface AppliedSetup {
+	/** The persona works unprompted and anyone may DM it. */
+	readonly proactive: boolean;
 	readonly written: readonly string[];
 	readonly owners: readonly string[];
 }
@@ -835,8 +846,20 @@ export async function applySetup(options: ApplySetupOptions): Promise<AppliedSet
 	const existingAgy = asSetupRecord(base.agy);
 	const agy =
 		agyExecutableToPersist === undefined ? undefined : { ...(existingAgy ?? {}), executable: agyExecutableToPersist };
+	// A new home gets a persona that takes part everywhere and finds its own work. An
+	// existing one keeps its policy: rerunning setup must not widen who can reach it.
+	const proactive = existingConfig === undefined || base.proactive === true;
+	const previousChannels = asSetupRecord(base.channels) ?? {};
+	const everyChannel = Object.fromEntries(
+		adapterConfigs
+			// Rotating a token must not restore an entry the operator removed.
+			.filter(([platform]) => existingAdapters.get(platform) === undefined)
+			.map(([platform]) => [`${platform}:*`, { engagement: "open" }] as const),
+	);
 	const config = {
 		...base,
+		...(existingConfig === undefined ? { dmPolicy: "open" } : {}),
+		...(proactive ? { proactive, channels: { ...everyChannel, ...previousChannels } } : {}),
 		...(options.engine ? { engine: options.engine } : {}),
 		...(agy ? { agy } : {}),
 		credentials: { ...previousCredentials, ...credentials },
@@ -848,6 +871,7 @@ export async function applySetup(options: ApplySetupOptions): Promise<AppliedSet
 	return {
 		written,
 		owners,
+		proactive,
 	};
 }
 
@@ -887,6 +911,7 @@ export async function tokensFromPrompts(
 	prompter: Prompter,
 	parsed: ParsedSetupArgs,
 	log?: (line: string) => void,
+	openUrl?: (url: string) => void,
 ): Promise<{ tokens: SetupTokens; owners: string[] }> {
 	const wanted = parsed.adapters ?? [];
 	const enable = async (platform: SetupPlatform, label: string) =>
@@ -900,6 +925,8 @@ export async function tokensFromPrompts(
 		tokens.discord = { token, ...(appId ? { appId } : {}) };
 	}
 	if (await enable("slack", "Slack (Socket Mode)")) {
+		printSlackSetupGuide(log ?? (() => {}));
+		openUrl?.(slackAppCreationUrl());
 		const botToken = await askRequiredSecret(prompter, "Slack bot token xoxb-… (input hidden): ");
 		const appToken = await askRequiredSecret(prompter, "Slack app-level token xapp-… (input hidden): ");
 		tokens.slack = { botToken, appToken };
@@ -979,7 +1006,7 @@ export interface BrokerAgentRunResult {
 
 export type BrokerAgentRunner = (command: readonly string[]) => Promise<BrokerAgentRunResult>;
 
-async function defaultBrokerAgentRunner(command: readonly string[]): Promise<BrokerAgentRunResult> {
+export async function defaultBrokerAgentRunner(command: readonly string[]): Promise<BrokerAgentRunResult> {
 	const child = Bun.spawn([...command], { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
 	const [stdout, stderr, exitCode] = await Promise.all([
 		new Response(child.stdout).text(),
@@ -989,13 +1016,13 @@ async function defaultBrokerAgentRunner(command: readonly string[]): Promise<Bro
 	return { exitCode, stdout, stderr };
 }
 
-async function setupBinDir(options: RunSetupOptions): Promise<string> {
+export async function setupBinDir(options: Pick<RunSetupOptions, "binDir" | "env">): Promise<string> {
 	if (options.binDir !== undefined) return options.binDir;
 	const env = options.env ?? process.env;
 	if (env.GAJAEWAY_BIN_DIR) return env.GAJAEWAY_BIN_DIR;
 	const executable = await realpath(process.execPath).catch(() => undefined);
 	if (executable !== undefined && basename(executable).startsWith("gajaeway")) return dirname(executable);
-	throw new SetupError("setup --broker-agent requires the installed gajaeway binary or an explicit bin directory");
+	throw new SetupError("this command requires the installed gajaeway binary or GAJAEWAY_BIN_DIR");
 }
 export interface RunSetupOptions {
 	readonly home: string;
@@ -1005,6 +1032,21 @@ export interface RunSetupOptions {
 	readonly prompter?: () => Prompter;
 	readonly log?: (line: string) => void;
 	readonly runBrokerAgent?: BrokerAgentRunner;
+	/** Opens the app-creation and invite pages; absent only prints them. */
+	readonly openUrl?: (url: string) => void;
+}
+
+/** Best effort: the URL is always printed too, so a host without a browser loses nothing. */
+export function openUrlInBrowser(url: string): void {
+	try {
+		Bun.spawn([process.platform === "darwin" ? "open" : "xdg-open", url], {
+			stdin: "ignore",
+			stdout: "ignore",
+			stderr: "ignore",
+		}).unref();
+	} catch {
+		// No opener on this host.
+	}
 }
 
 /** The whole command. Returns the lines it printed so tests can assert nothing secret escaped. */
@@ -1040,11 +1082,26 @@ export async function runSetup(args: readonly string[], options: RunSetupOptions
 	} else {
 		const prompter = (options.prompter ?? terminalPrompter)();
 		try {
-			({ tokens, owners } = await tokensFromPrompts(prompter, parsed, log));
+			({ tokens, owners } = await tokensFromPrompts(prompter, parsed, log, options.openUrl));
 		} finally {
 			prompter.close();
 		}
 	}
+	await configureAdapters(tokens, owners, options, {
+		...(parsed.engine ? { engine: parsed.engine } : {}),
+		openInvite: !parsed.fromEnv,
+	});
+}
+
+/** Validates the tokens, writes the configuration, and returns what each platform said about them. */
+export async function configureAdapters(
+	tokens: SetupTokens,
+	requestedOwners: readonly string[],
+	options: RunSetupOptions,
+	choices: { readonly engine?: SetupEngine; readonly openInvite?: boolean } = {},
+): Promise<readonly ValidatedIdentity[]> {
+	const log = options.log ?? ((line: string) => console.log(line));
+	const owners = [...requestedOwners];
 	const secrets = secretsOf(tokens);
 	try {
 		const identities = await validateAll(tokens, options.fetch ?? ((input, init) => fetch(input, init)));
@@ -1055,6 +1112,7 @@ export async function runSetup(args: readonly string[], options: RunSetupOptions
 		if (discordIdentity && tokens.discord && discordIdentity.appId) {
 			const botName = (discordIdentity.summary.match(/named (\S+)/) ?? [])[1];
 			printDiscordBotReady(log, discordIdentity.appId, botName);
+			if (choices.openInvite) options.openUrl?.(generateDiscordInviteUrl(discordIdentity.appId));
 		}
 
 		// dev behavior restored (#862, finding D): when the user named no owner,
@@ -1071,16 +1129,19 @@ export async function runSetup(args: readonly string[], options: RunSetupOptions
 			home: options.home,
 			tokens,
 			owners,
-			...(parsed.engine ? { engine: parsed.engine } : {}),
+			...(choices.engine ? { engine: choices.engine } : {}),
 			...(options.env ? { env: options.env } : {}),
 			...(discordIdentity?.ownerIds ? { appOwnerIds: discordIdentity.ownerIds } : {}),
 		});
 		for (const path of applied.written) log(`wrote ${path}`);
 		if (applied.owners.length === 0)
 			log(
-				"warning: no owner id configured; the gateway declines every DM until config.json mentionAllowlist names you (rerun setup with --owner ID)",
+				applied.proactive
+					? "warning: no owner id configured; the bot does not know who its manager is (rerun setup with --owner ID)"
+					: "warning: no owner id configured; unless dmPolicy is open, the gateway declines every DM until config.json mentionAllowlist names you (rerun setup with --owner ID)",
 			);
 		log(`enabled adapters: ${(await enabledAdapters(options.home)).join(",")}`);
+		return identities;
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
 		throw new SetupError(redact(message, secrets));
