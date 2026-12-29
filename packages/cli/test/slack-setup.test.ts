@@ -23,20 +23,24 @@ describe("browser opener helpers", () => {
 		expect(isSafeBrowserUrl("javascript:alert(1)")).toBe(false);
 	});
 
-	test("builds platform-appropriate open commands", () => {
+	test("builds platform-appropriate open commands without invoking cmd.exe on Windows", () => {
 		expect(browserOpenCommand("https://api.slack.com/apps", "darwin")).toEqual(["open", "https://api.slack.com/apps"]);
 		expect(browserOpenCommand("https://api.slack.com/apps", "linux")).toEqual([
 			"xdg-open",
 			"https://api.slack.com/apps",
 		]);
-		expect(browserOpenCommand("https://api.slack.com/apps", "win32")).toEqual([
-			"cmd",
-			"/c",
-			"start",
-			"",
-			"https://api.slack.com/apps",
-		]);
+		const queryUrl = "https://api.slack.com/apps?new_app=1&manifest_json=abc&calc=1";
+		expect(browserOpenCommand(queryUrl, "win32")).toEqual(["rundll32.exe", "url.dll,FileProtocolHandler", queryUrl]);
 		expect(browserOpenCommand("file:///tmp/x", "darwin")).toBeUndefined();
+	});
+
+	test("passes raw ampersands in HTTPS URLs to the Windows native URI handler", () => {
+		const malicious = "https://relay.example.com/oauth?code=abc&notepad=1&calc=1";
+		expect(isSafeBrowserUrl(malicious)).toBe(true);
+		const command = browserOpenCommand(malicious, "win32");
+		expect(command).toEqual(["rundll32.exe", "url.dll,FileProtocolHandler", malicious]);
+		expect(command).not.toContain("cmd");
+		expect(command).not.toContain("/c");
 	});
 });
 

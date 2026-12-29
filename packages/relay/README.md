@@ -5,10 +5,14 @@ Lightweight hosted OAuth + WebSocket relay that lets operators connect Slack to 
 ## How it works
 
 1. The CLI runs `gajaeway connect slack --relay-url https://relay.example.com`.
-2. The relay creates a short-lived pairing session and opens the Slack OAuth login screen.
-3. After one click (**Allow**), the relay exchanges the OAuth code, signs a restart-safe workspace-scoped `gwrelay_v1.…` token (HMAC-SHA256), and hands the credentials once to the waiting CLI.
-4. `gajaeway-slack` connects to `/v1/connections/open` → `/v1/ws` using standard Socket Mode envelopes, while posting replies directly to Slack via its workspace `xoxb-…` bot token. Every Slack envelope is delivered to exactly one adapter connection per workspace (the most recently connected live connection), never broadcast to all connections; retransmissions stay pinned to that assigned connection, only that connection's acknowledgement is accepted, and failover to another connection happens only after the assignee disconnects. Delivered envelopes stay queued in memory until acknowledged and are retransmitted on a timer and reconnect; count/byte/retention limits reject overflow with HTTP 503. The queue itself is process-local and not persisted across relay restarts.
-5. Because relay tokens are HMAC-signed with `GAJAEWAY_RELAY_TOKEN_SECRET` (defaulting to `GAJAEWAY_RELAY_SLACK_SIGNING_SECRET`), existing workspaces reconnect automatically across relay restarts and redeploys without re-running OAuth. Rotating the token signing secret invalidates previously issued tokens, so connected workspaces must re-run pairing (`gajaeway connect slack`) after a key change.
+2. The relay creates a short-lived device-code pairing session and prints a verification link plus a one-time verification code (`XXXX-XXXX`) in your terminal.
+3. You enter that code at `/v1/oauth/slack/verify`, complete Slack OAuth (**Allow**), and the relay signs a restart-safe workspace-scoped `gwrelay_v1.…` token (HMAC-SHA256) and hands the credentials once to the waiting CLI. The verification POST binds the browser to the session with an HttpOnly `SameSite=Lax` cookie; the OAuth callback exchanges the code only when that cookie matches and otherwise rejects the request without consuming state.
+4. `gajaeway-slack` connects to `/v1/connections/open` → `/v1/ws` using standard Socket Mode envelopes, while posting replies directly to Slack via its workspace `xoxb-…` bot token. Every Slack envelope is delivered to exactly one adapter connection per workspace (the most recently connected live connection), never broadcast to all connections, and only that connection's acknowledgement is accepted. A Slack webhook waits for explicit adapter `{ envelope_id }` acknowledgement before returning HTTP 200; it returns HTTP 503 when no adapter is connected, when the assigned connection disconnects before acknowledging, or when no acknowledgement arrives within the relay ACK timeout (default 2,500ms). Pending deliveries are not queued in memory or retransmitted after a 503.
+5. Because relay tokens are HMAC-signed with `GAJAEWAY_RELAY_TOKEN_SECRET` (defaulting to `GAJAEWAY_RELAY_SLACK_SIGNING_SECRET`), existing workspaces reconnect automatically across single-instance relay restarts and redeploys without re-running OAuth. Rotating the token signing secret invalidates previously issued tokens, so connected workspaces must re-run pairing (`gajaeway connect slack`) after a key change.
+
+> **Deployment note:** Run `@gajae-gateway/relay` as a single stateful WebSocket instance (or pin each workspace's traffic to one instance). Connection tickets, WebSocket connections, pairing sessions, and in-flight webhook waits live in process memory; the relay does not support horizontal replicas.
+
+> **Device-code risk:** The one-time code is displayed only in the operator's terminal. Never enter a code sent to you by someone else: entering another person's code in your browser and approving the Slack OAuth screen delivers the resulting workspace credentials to the terminal session that created that code. The verification page warns operators about this and the browser cookie check blocks approvals that happen outside the browser that entered the code, but it cannot protect a user who deliberately enters someone else's code.
 
 ## Deploying your own relay
 
@@ -26,4 +30,4 @@ Lightweight hosted OAuth + WebSocket relay that lets operators connect Slack to 
    # export GAJAEWAY_RELAY_TOKEN_SECRET="..."
    bun packages/relay/src/main.ts
    ```
-3. Or build with the included [`Dockerfile`](Dockerfile) for Fly.io, Railway, Cloud Run, or any container host.
+3. Or build with the included [`Dockerfile`](Dockerfile) for Fly.io, Railway, Cloud Run, or any container host. Keep the deployment at one replica; do not put multiple relay replicas behind ordinary load balancing.

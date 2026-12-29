@@ -48,14 +48,30 @@ function makeSlackRelay(extraFetch?: (url: string, init?: RequestInit) => Promis
 	});
 }
 
-async function simulateSlackBrowserAllow(relayBaseUrl: string, authorizeUrl: string): Promise<boolean> {
-	const startRes = await fetch(authorizeUrl, { redirect: "manual" });
-	expect(startRes.status).toBe(302);
-	const location = new URL(startRes.headers.get("location") as string);
+async function simulateSlackDeviceCodeAllow(
+	relayBaseUrl: string,
+	verificationUrl: string,
+	userCode: string,
+): Promise<boolean> {
+	const formRes = await fetch(verificationUrl, {
+		method: "POST",
+		headers: {
+			"content-type": "application/x-www-form-urlencoded",
+			origin: new URL(relayBaseUrl).origin,
+		},
+		body: new URLSearchParams({ user_code: userCode }).toString(),
+		redirect: "manual",
+	});
+	expect(formRes.status).toBe(302);
+	const setCookie = formRes.headers.get("set-cookie");
+	expect(setCookie).toBeTruthy();
+	const cookie = (setCookie as string).split(";")[0] as string;
+	const location = new URL(formRes.headers.get("location") as string);
 	expect(location.origin).toBe("https://slack.com");
 	const state = location.searchParams.get("state") as string;
 	const cbRes = await fetch(
 		`${relayBaseUrl}/v1/oauth/slack/callback?code=oauth-code-123&state=${encodeURIComponent(state)}`,
+		{ headers: { cookie } },
 	);
 	expect(cbRes.status).toBe(200);
 	return true;
@@ -190,7 +206,11 @@ describe("hosted OAuth relay + gajaeway connect end-to-end", () => {
 			home,
 			pollIntervalMs: 10,
 			log: (line) => logs.push(line),
-			openUrl: (authorizeUrl) => simulateSlackBrowserAllow(relay1.baseUrl, authorizeUrl),
+			openUrl: async (verificationUrl) => {
+				const codeMatch = logs.join("\n").match(/verification code from your terminal: ([A-Z0-9]{4}-[A-Z0-9]{4})/);
+				expect(codeMatch?.[1]).toBeTruthy();
+				return simulateSlackDeviceCodeAllow(relay1.baseUrl, verificationUrl, codeMatch?.[1] as string);
+			},
 		});
 
 		expect(result.platform).toBe("slack");

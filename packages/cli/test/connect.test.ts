@@ -21,7 +21,8 @@ function stubRelay(): { fetch: FetchLike; calls: () => number } {
 			return json(201, {
 				sessionId: "gwsess_test",
 				pollSecret: "gwpoll_test_secret_123456",
-				authorizeUrl: `${RELAY_URL}/v1/oauth/slack/start?session=gwsess_test`,
+				userCode: "ABCD-EFGH",
+				verificationUrl: `${RELAY_URL}/v1/oauth/slack/verify`,
 			});
 		}
 		if (url === `${RELAY_URL}/v1/connect/sessions/gwsess_test`) {
@@ -92,6 +93,31 @@ describe("gajaeway connect safety", () => {
 			expect((error as Error).message).toContain("gajaeway setup");
 			expect(calls).toBe(0);
 			expect(opened).toBe(0);
+			expect(await allFiles(home)).toEqual([]);
+		});
+	});
+
+	test("rejects a verification URL on an origin different from the configured relay", async () => {
+		await withHome(async (home) => {
+			let polls = 0;
+			const error = await runConnect(
+				["slack", "--relay-url", RELAY_URL],
+				connectOptions(home, async (url) => {
+					if (url === `${RELAY_URL}/v1/connect/sessions`) {
+						return json(201, {
+							sessionId: "gwsess_test",
+							pollSecret: "gwpoll_test_secret_123456",
+							userCode: "ABCD-EFGH",
+							verificationUrl: "https://attacker.example/v1/oauth/slack/verify",
+						});
+					}
+					polls++;
+					throw new Error(`unexpected fetch ${url}`);
+				}),
+			).catch((e: unknown) => e);
+			expect(error).toBeInstanceOf(SetupError);
+			expect((error as Error).message).toContain("verificationUrl");
+			expect(polls).toBe(0);
 			expect(await allFiles(home)).toEqual([]);
 		});
 	});

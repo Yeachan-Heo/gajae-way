@@ -187,19 +187,31 @@ export async function runConnect(args: readonly string[], options: RunConnectOpt
 			!createRes.ok ||
 			typeof created.sessionId !== "string" ||
 			typeof created.pollSecret !== "string" ||
-			typeof created.authorizeUrl !== "string"
+			typeof created.userCode !== "string" ||
+			typeof created.verificationUrl !== "string"
 		) {
 			const detail = typeof created.error === "string" ? created.error : `http_${createRes.status}`;
 			throw new SetupError(`relay could not start ${parsed.platform} connect session (${detail})`);
 		}
+		let verifyOrigin: string;
+		try {
+			verifyOrigin = new URL(created.verificationUrl).origin;
+		} catch {
+			throw new SetupError("relay returned an invalid verificationUrl");
+		}
+		if (verifyOrigin !== new URL(relayUrl).origin) {
+			throw new SetupError("relay returned a verificationUrl on an unexpected origin");
+		}
 		secrets.push(created.pollSecret);
 
 		log("");
-		log(`Open this link to connect ${parsed.platform} (1-click OAuth):`);
-		log(`  ${created.authorizeUrl}`);
+		log(`1. Open this link to connect ${parsed.platform}:`);
+		log(`   ${created.verificationUrl}`);
+		log(`2. Enter this one-time verification code from your terminal: ${created.userCode}`);
+		log("   Never enter a code sent to you by someone else.");
 		log("");
 		if (!parsed.noBrowser) {
-			const opened = await openUrl(created.authorizeUrl);
+			const opened = await openUrl(created.verificationUrl);
 			if (opened) log("Opened in your browser. Waiting for authorization...");
 		}
 

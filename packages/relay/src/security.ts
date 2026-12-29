@@ -51,7 +51,9 @@ export interface RelayTokenClaims {
 /**
  * Signs a stateless, restart-safe relay bearer token (`gwrelay_v1.<payload>.<sig>`).
  * Because verification depends only on `tokenSecret`, workspaces remain connected
- * across relay restarts, redeploys, and horizontal replicas without re-running OAuth.
+ * across single-instance relay restarts and redeploys without re-running OAuth.
+ * The relay does not support horizontal replicas: connection tickets, WebSocket
+ * connections, and pairing sessions live in one process.
  */
 export function signRelayToken(
 	claims: { readonly platform: "slack"; readonly workspaceId: string; readonly iat?: number },
