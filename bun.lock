@@ -125,10 +125,6 @@
       "name": "@gajae-gateway/relay",
       "version": "0.1.0",
     },
-    "packages/relay": {
-      "name": "@gajae-gateway/relay",
-      "version": "0.1.0",
-    },
     "packages/sdk": {
       "name": "@gajae-gateway/sdk",
       "version": "0.7.0",
