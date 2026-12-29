@@ -1,14 +1,59 @@
 # Changelog
 
-## [Unreleased]
+## [0.7.0] - 2026-12-29
+
+### Upgrade notes
+- The database schema moves from 71 to 72 (adds nullable `monitors.canonical_repository`). Take a backup before upgrading.
+- The GJC runtime pin moves from 0.23.3 to 0.24.1. Existing deployments can also cut over to the new Antigravity CLI (`agy` ≥ 1.6.0) backend without losing memory, monitors, or channel bindings via `gajaeway-gateway cutover --agent-dir <agyStateDir>`.
+
+### Features
+- **gateway**: Add pluggable Antigravity CLI (`agy` ≥ 1.6.0) runtime engine (`engine: "gjc" | "agy"`) with attached/detached server modes, per-turn stream-json transport, live `/model` switching, broker authority cutover, and full Slack/Discord/Telegram parity (#1009, #1073)
+- **onboarding**: Add 1-click Slack App Manifest setup (`gajaeway setup --slack-manifest [--open]`), browser opener helper, and hosted OAuth + WebSocket relay (`gajaeway connect slack`, private `@gajae-gateway/relay`, and `adapter-slack` relay transport) (#1076)
+- **docs**: Reposition `README.md` and `README.ko.md` around *Agent to Employee* — work-first team agent, plain-Markdown memory, and portable runtime backends (#1074)
+- **gateway**: Add opt-in, duplicate-safe automatic mirroring of a thread-root summon's finished answer to its parent channel root (`threadSummonMirror`), through the ordinary cross-post ledger
+
+### Fixes
+- **monitors**: Harden stalled-session recovery across restarts, stop losing slots behind busy sessions, and replace stuck busy sessions on unchanged progress (#1069, #1071, #1072)
+- **gateway**: Unify execution-end proof revalidation, route terminal-null persisted end proofs through revalidation, and match broker exit diagnostics to PID (#1068, #1070)
+
+## [0.6.0] - 2026-12-27
+
+### Upgrade notes
+- The database schema moves from 64 to 71. Take a backup first: 0.5.x refuses a database that has been opened by 0.6.0. The GJC pin stays at 0.23.3.
+
+### Features
+- **work**: Lift work quarantines with an audited, append-only operator record. A lift requires operator authority and proof that execution ended, and a later broker cutover quarantines the lane again (#1022)
+- **ops**: Report when each active degraded gate was first and last observed in `ops.cycle` (#867)
+- **ops**: Report the 24-hour first-attempt monitor bind failure rate in the census (#748)
+
+### Performance
+- **gateway**: Scale the store, secret guard, orchestrator, wire protocol, adapters and memory pipeline toward 1,000 concurrent users and 100,000 sessions. Schema 71 adds the covering and partial indexes this needs (#1053)
 
 ### Features
 - **gateway**: Add Claude Code (`engine: "claude"`) and Codex CLI (`engine: "codex"`) as runtime engines on the same session transport as `agy`, always running with permission checks and sandboxing skipped, with conversation resume, crash recovery, `/model`, and `gajaeway setup --engine claude|codex`
 - **gateway**: Add opt-in, duplicate-safe automatic mirroring of a thread-root summon's finished answer to its parent channel root (`threadSummonMirror`), through the ordinary cross-post ledger
 
 ### Fixes
-- **gateway**: Permit only the verified canonical GJC 0.23.1+ `retire_oauth_rejected_refresh_attempt_on_complete` trigger when provisioning the broker agent store, and fail closed for unknown or altered definitions (#728)
+- **gateway**: Answer again in conversations idle long enough for GJC to drop their session. The stored session was kept and its credential check refused every message until an operator ran `/new` (#1057)
+- **gateway**: Close regressions found while reviewing the high-scale work before release: a cancelled capacity waiter could stall a live conversation, base64 copies of a live session token were not redacted, and a memory intent scheduled twice was committed twice (#1056)
+- **memory**: Keep the autolink sweep from blocking the gateway event loop. On a 5,600-note corpus it held the gateway at full CPU until the liveness probe restarted it (#1051)
+- **lanes**: Skip settled lane history in recovery passes instead of validating every lane ever run (#1052)
+- **memory**: Recover missing capture content and redrive quarantined memory intents (#1013)
+- **gateway**: Bound healthcheck restarts, drain monitor work on shutdown, and expose restart history (#998)
+- **gateway**: Name the main-thread operation behind watchdog stalls and log event-loop lag (#1047)
+- **gateway**: Recover stuck requester-answer deliveries without repeating one that may already be visible (#1028)
+- **gateway**: Validate and acknowledge durable broker exit receipts on held turns, on GJC versions that provide them (#970)
 - **gateway**: Rebind conversation sessions after trusted runtime-owned rebindable terminal failures such as `managed_append_identity_mismatch`, without replaying the failed turn or rerouting queued messages (#1026)
+- **gateway**: Permit only the verified canonical GJC 0.23.1+ `retire_oauth_rejected_refresh_attempt_on_complete` trigger when provisioning the broker agent store, and fail closed for unknown or altered definitions (#728)
+- **gateway**: Recover result text from the session transcript before falling back to a placeholder (#924)
+- **gateway**: Carry the conversation language into internal prompts, guard replies in the wrong language, and localize handoff notices from the source conversation (#852, #1042)
+- **work**: Surface live helper jobs when a work lane resumes (#1027)
+- **work**: Accept a broker-deleted session as proof that an attempt ended when disposing a lane (#1023)
+- **monitors**: Hold protocol-invalid authoring responses until their side effects are proven (#1016)
+- **monitors**: Treat routine silent success as coverage, not failure (#938)
+- **monitors**: Apply the retry-budget schema to databases created by 0.5.6 (#1012)
+- **cli**: Wait a bounded time for post-restart cycle gates and report blocked ages (#867)
+- **discord**: Send a deterministic nonce on message creation so a retry cannot post twice (#1038)
 
 ## [0.5.7] - 2026-12-21
 

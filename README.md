@@ -1,136 +1,231 @@
 # gajae-way
 
-**Put your GJC coding agent in Discord/Slack/Telegram: it answers, remembers, and runs real coding work from chat.**
+**Agent to Employee. Do you even need a UI?**  
+You hired an intern — you wouldn't build a custom Kanban dashboard just to talk to them. Drop **gajae-way** straight into **Slack, Discord, or Telegram** with plain-Markdown memory, isolated background `git worktree` lanes, and a portable runtime (`agy`, `gjc`, with Claude Code & Codex planned).
 
 <p align="center">
-  <img src="assets/logo-horizontal.png" alt="gajae-way" width="640">
+  <img src="assets/og-social.png" alt="gajae-way — Agent to Employee" width="760">
 </p>
 
-<p align="center"><sub>Mascot artwork is a derivative of <a href="https://github.com/Yeachan-Heo/gajae-code">gajae-code</a>'s branding — see <a href="assets/NOTICE.md">assets/NOTICE.md</a> for attribution.</sub></p>
-
 <p align="center">
+  <a href="https://github.com/Yeachan-Heo/gajae-way/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/Yeachan-Heo/gajae-way?color=ea533b"></a>
   <a href="https://github.com/Yeachan-Heo/gajae-way/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Yeachan-Heo/gajae-way/actions/workflows/ci.yml/badge.svg"></a>
   <a href="LICENSE"><img alt="License: AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg"></a>
-  <img alt="Bun" src="https://img.shields.io/badge/bun-%3E%3D1.4.0-000000?logo=bun&logoColor=white">
   <img alt="Runtime" src="https://img.shields.io/badge/runtime-TypeScript-3178C6?logo=typescript&logoColor=white">
 </p>
 
-<p align="center"><strong>Your AI shouldn't live in a browser tab. It should live in your DMs.</strong></p>
+<p align="center">
+  <strong>English</strong> · <a href="README.ko.md">한국어</a>
+</p>
 
-gajae-way is a runtime that turns an AI coding agent into a *resident persona* — one that sits in your Discord, Telegram, and Slack, remembers you in plain Markdown, wakes itself up on a schedule, and keeps every conversation in its own private head. No new place to check for ordinary conversation — you just talk to it where you already talk. An optional local `gajaeway-admin` console exists for the operator, not for everyday chat.
+<p align="center"><sub><em>gajae</em> (가재) means crayfish in Korean 🦞 — zero custom UI, 100% observable in team chat, and swap the AI runtime underneath without losing a byte of memory.</sub></p>
 
-```text
-Discord / Telegram / Slack ──> gajaeway gateway ──> your persona (gjc)
-                              │
-                    Markdown memory + scheduled/event monitors
-```
+---
 
-Chat frontends are easy. What is hard is everything that happens when a real bot has to stay up for months: crashes mid-reply, two messages racing the same conversation, an agent that forgets who you are, an agent that confuses one room for another, an agent that answers a message you never sent. gajae-way is the boring, durable layer that handles those — so the persona on top can be interesting.
+## 60-Second Quick Start
 
-## Why this exists
+### 1. Download the standalone binaries (no Bun or Docker required)
 
-- **One presence, many rooms — never one blur.** Every conversation is a validated origin (`platform/kind/conversationId`) with its own session and epoch. Your DM is not your team channel. `/new` rebinds *that* conversation and leaves the others untouched. This separates conversation context, not tenants: the persona shares its workspace, memory, and host permissions across rooms.
-- **Memory you can read with `cat`.** Turns and monitor output land in `$GAJAEWAY_HOME/memory` as Markdown across a small set of canonical axes. It is your filesystem, your git history, your grep — not a vector blob you have to trust.
-- **It acts without being asked.** Cron and event monitors give the persona its own turns, so it can canonicalize memory on a schedule or audit itself each morning while you sleep.
-- **Delivery is ledgered, not hoped for.** Replies get a durable record before they go out. After a crash, a send whose outcome was uncertain is reissued and *visibly labeled a duplicate* instead of quietly pretending nothing happened.
-- **It knows when to shut up.** A `dmPolicy`-accepted DM engages without needing a mention. Group traffic is mention-gated unless you explicitly open a channel — and an opened channel still lets the persona choose silence over noise.
-- **Persona guidance and monitor checks.** Every persona turn carries non-configurable ActionGuard guidance forbidding unrecoverable commands (recursive removal of `/`, filesystem formatting, raw device writes, fork bombs) and recursive deletion of `$HOME` itself or absolute paths outside `$HOME` and `$GAJAEWAY_HOME`. It directs personas to use `work.start` instead of launching gjc sessions directly. The gateway does not intercept persona commands. It enforces these checks only on configured monitor script commands, refusing recognized session launches such as `gjc -p` and `gjc sdk session create` before spawn. It does not inspect script contents.
-- **Standalone binaries, not a stack.** `bun run build` emits compiled executables. Production hosts run those under launchd/systemd; the source checkout stays on your laptop.
-
-## What it feels like
-
-- Send a DM that your `dmPolicy` accepts (`owner-only`, `allowlist`, or `open`) and talk normally. Your bot responds in that conversation's own ongoing context.
-- In a group, it normally waits for a mention or a native reply to the bot. You can explicitly open a configured channel for normal conversation; author and audience policies still apply.
-- Send `/new` when you want a fresh start in that conversation. It confirms that a fresh session has started.
-- Discord shows reaction-gradient presence for gateway-engaged turns, including unmentioned turns in open channels, plus the platform's native typing indicator. Discord's `statusReactions` can select `static` or `off`. Slack shows reaction-gradient presence for accepted DMs and addressed group turns (including messages in an adapter-configured `open` channel), plus a native assistant status line (`<app> <status>`, via `assistant.threads.setStatus`) anchored to the reply thread root, or to the triggering message in a DM. The gradient uses phase markers, an advancing clock, and an effort digit (tool calls, falling back to output tokens) reacted directly onto the message it is answering — never a posted or edited status message. Presence stays up through mid-work messages while the turn keeps working, with stale-presence cleanup if progress stops.
-- Replies are protected by a durable delivery record. After a crash, a send whose outcome was uncertain may be reissued; when it was, it is visibly labeled as a duplicate rather than silently pretending it was not.
-- Discord replies can attach local files when the response contains a standalone `MEDIA:/absolute/path/to/file` line outside a code fence. Uploads are disabled unless `mediaDirectories` is configured in `$GAJAEWAY_HOME/adapter-discord.json`; files must resolve inside those directories. The adapter removes the directive from the visible text and sends the file natively with its caption; uploads are limited to 10 files and 25 MiB total per message.
-- Slack and Telegram replies upload files through the gateway: each standalone `MEDIA:/absolute/path` line naming a file inside the persona workspace (or a configured `outboundFileRoots` directory) becomes its own durable delivery in the same thread or forum topic as the reply, at most 5 files of 50 MiB each per reply. Telegram sends JPEG/PNG/WebP images up to 10 MB as photos and everything else (including GIFs and photos Telegram refuses) as documents.
-- Conversations and useful monitor output are captured under your own `$GAJAEWAY_HOME/memory` directory as readable Markdown, not hidden in a proprietary store.
-
-Discord, Slack, and Telegram forward static PNG/JPEG attachments as native model image inputs. Images are resized and JPEG-compressed; fine text and other detail may be lost. Each message supports up to four images, with a 20 MiB source limit per image, a 16-megapixel limit, and a 96 KiB combined prepared-image budget. Other formats such as GIF and WebP remain attachment descriptions rather than native images, with captions and sibling files preserved. Unsafe downloads are rejected. A supported PNG/JPEG preparation failure never becomes a successful text-only turn: it is recorded in sanitized adapter diagnostics without posting into a conversation whose authorization is unknown. An already-admitted prompt that exceeds the SDK frame limit receives a visible failure notice. Prepared images and platform-neutral metadata are stored with their inbound message; historical markers contain no source URL, and native image data is included only for that message's current turn. Image understanding still requires a vision-capable model. Adapters require the gateway's `chat.images` capability; an older gateway rejects new adapters, including for text traffic, so upgrade the gateway first and verify this capability before updating adapters.
-
-## Packages
-
-The Bun workspace under `packages/` is divided by responsibility:
-
-| Package | Responsibility |
-|---|---|
-| [`@gajae-gateway/protocol`](packages/protocol) | Versioned NDJSON frames, negotiation, verb/event catalogues, and canonical origins. |
-| [`@gajae-gateway/sdk`](packages/sdk) | Client for the gateway's Unix-domain socket or stdio transport. |
-| [`@gajae-gateway/cli`](packages/cli) | Owner commands over the gateway socket. |
-| `@gajae-gateway/gateway` | Daemon: configuration, SQLite state, sessions, delivery, memory, monitors, and the `gjc` boundary. |
-| `@gajae-gateway/adapter-discord` | Discord ingress and outbound delivery, including typing hints and the reaction-gradient presence. |
-| `@gajae-gateway/adapter-telegram` | Telegram ingress and outbound delivery (Markdown sent as Telegram HTML, renderer adapted from GJC with local fixes). |
-| `@gajae-gateway/adapter-slack` | Slack ingress over Socket Mode, mrkdwn and file delivery, reactions, reaction-gradient working presence, opt-in live replies, and missed-message recovery. |
-| `@gajae-gateway/admin` | Local operator web console. |
-| `@gajae-gateway/home` | Shared home layout and process ownership leases. |
-| [`@gajae-gateway/images`](packages/images) | Bounded image downloads, validation, and portable PNG/JPEG preparation. |
-| `@gajae-gateway/log` | Shared structured logging. |
-| `@gajae-gateway/subsession` | GJC session boundary. |
-| `@gajae-gateway/conformance` | Protocol conformance checks for CI/tests. |
-
-`@gajae-gateway/protocol`, `@gajae-gateway/images`, `@gajae-gateway/sdk`, and `@gajae-gateway/cli` are npm-publishable as standalone packages — see [Publishing packages](#publishing-packages) below for the release workflow. The gateway, adapters, admin console, `home`, `log`, and `subsession` remain private application packages whose runtime code is bundled into the six binaries; `@gajae-gateway/conformance` remains private and CI/test-only.
-
-For how memory, monitors, and the gateway work end to end, see [the documentation](docs/).
-
-## Quick Start
-
-**Local installation from source**
-
-Requirements: Bun ≥1.4.0 and an authenticated GJC source profile at `~/.gjc/agent` (credentials and model configuration). The runtime uses the exact GJC version pinned in [`packages/gateway/package.json`](packages/gateway/package.json), currently 0.24.1, installed privately under `$GAJAEWAY_HOME/gjc`; a `gjc` on your PATH is not sufficient.
+Pick your platform from the [latest release](https://github.com/Yeachan-Heo/gajae-way/releases/latest) (`darwin-arm64`, `linux-x64`, or `linux-arm64`):
 
 ```sh
-# Clone and enter the repository
+# macOS (Apple Silicon) — replace darwin-arm64 with linux-x64 or linux-arm64 on Linux
+mkdir -p ~/gajaeway-bin && cd ~/gajaeway-bin
+curl -fsSL https://github.com/Yeachan-Heo/gajae-way/releases/latest/download/gajaeway-darwin-arm64.tar.gz | tar -xz
+```
+
+<details>
+<summary>Or build from source (requires Bun ≥ 1.4.0)</summary>
+
+```sh
 git clone https://github.com/Yeachan-Heo/gajae-way.git
 cd gajae-way
-
-# Build the binaries
 bun install
-bun run build
+bun run build   # emits all 6 standalone binaries into dist/
+```
 
+</details>
+
+### 2. Connect Slack (1-click) and choose your backend
+
+**Option A — Antigravity CLI (`agy` ≥ 1.6.0, recommended):**  
+Make sure `agy` is installed and signed in (`agy models`), then run `setup --engine agy --open`. It opens Slack's **1-click App Manifest** page and writes `$GAJAEWAY_HOME/config.json` with `"engine": "agy"` automatically:
+
+```sh
 export GAJAEWAY_HOME="$HOME/.gajaeway"
+./gajaeway setup --engine agy --open
+# Or zero-portal OAuth login against a hosted gajae-way relay:
+# ./gajaeway connect slack --engine agy --relay-url https://<your-relay>
+./gajaeway-gateway config check
+```
 
-# Bootstrap the private, pinned GJC using the source checkout's installer
+<details>
+<summary>Option B — GJC Runtime (<code>gjc</code>)</summary>
+
+Requires an authenticated GJC profile at `~/.gjc/agent` and a source checkout to install the pinned GJC package declared in [`packages/gateway/package.json`](packages/gateway/package.json):
+
+```sh
+export GAJAEWAY_HOME="$HOME/.gajaeway"
 bun -e 'import { installPinnedGjc } from "./packages/cli/src/gjc-install.ts"; const { gjc } = await Bun.file("packages/gateway/package.json").json(); await installPinnedGjc({ home: process.env.GAJAEWAY_HOME!, version: gjc.version });'
-
-# Validate platform credentials and write configuration (does not start services)
 ./dist/gajaeway setup
-
-# Snapshot the authenticated source profile into the private broker agent directory
-# Run this before starting the broker; --from DIR selects a different source profile
 ./dist/gajaeway setup --broker-agent
-
-# Validate configuration before starting processes
 ./dist/gajaeway-gateway config check
 ```
 
-Setup asks which adapters to configure and for your platform user ID(s). The default `dmPolicy` is `allowlist`: without any owner/allowlist IDs, all DMs are declined. Discord setup can infer the application owner — for a user-owned app it allows DMs from that owner; for a Team-owned app the members are authorized at runtime by the adapter instead, refreshed every 10 minutes so removing someone from the Team revokes their access without a restart (issue #862); Slack and Telegram users should supply their own IDs. Complete each platform's app installation and permissions before chatting.
+</details>
 
-Start the broker, gateway, and each configured adapter in separate terminals, in that order. Set the same `GAJAEWAY_HOME` in every terminal and run from the checkout:
+> **Heads up:** Default `dmPolicy` is `allowlist` (pass your user ID during setup so DMs work). Group channels answer mentions/replies by default. See the [Deployment Guide](docs/deployment.md) for Discord (**Message Content Intent**) and Telegram steps.
+
+### 3. Start your employee
+
+Run the 3 lightweight binaries (or install `launchd` / `systemd` services with `./gajaeway services install --bin-dir "$PWD"`):
 
 ```sh
-# Terminal 1: keep the broker running
-export GAJAEWAY_HOME="$HOME/.gajaeway"
-./dist/gajaeway-gateway broker
+# Terminal 1: runtime broker (hosts agy server or gjc broker)
+GAJAEWAY_HOME="$HOME/.gajaeway" ./gajaeway-gateway broker
 
-# Terminal 2: keep the gateway running
-export GAJAEWAY_HOME="$HOME/.gajaeway"
-./dist/gajaeway-gateway daemon
+# Terminal 2: durable gateway daemon
+GAJAEWAY_HOME="$HOME/.gajaeway" ./gajaeway-gateway daemon
 
-# Terminal 3: choose the adapter you configured (or use another terminal for each)
-export GAJAEWAY_HOME="$HOME/.gajaeway"
-./dist/gajaeway-discord    # alternatives: ./dist/gajaeway-slack or ./dist/gajaeway-telegram
+# Terminal 3: chat adapter (slack, discord, or telegram — run one or several)
+GAJAEWAY_HOME="$HOME/.gajaeway" ./gajaeway-slack
 
-# Another terminal: inspect readiness, then test a DM from an allowed user
-export GAJAEWAY_HOME="$HOME/.gajaeway"
-./dist/gajaeway status
-./dist/gajaeway ops cycle --json
+# Check status or chat directly from your terminal
+GAJAEWAY_HOME="$HOME/.gajaeway" ./gajaeway status
+GAJAEWAY_HOME="$HOME/.gajaeway" ./gajaeway chat
 ```
 
-There is no dispatchable `gajaeway up` command. For persistent deployment, `gajaeway services install --bin-dir DIR` writes launchd/systemd definitions; installation does not load or start them. `DIR` is the release directory — the binaries plus the `package.json` beside them that `update` installs — and must be absolute. Follow the service-manager instructions in the [Deployment Guide](docs/deployment.md).
+---
 
-**Docker Compose: setup helper, not a complete runtime stack**
+## Why gajae-way
+
+Most agents are built as passive personal assistants or flashy web Kanban dashboards. Real company work happens in noisy Slack and Discord channels — where five people talk at once, real tasks take ten minutes, and processes restart mid-turn.
+
+```text
+Slack / Discord / Telegram  (team channels, threads, DMs — zero custom UI)
+            │
+            ▼
+┌────────────────────────────────────────────────────────────────────┐
+│                        gajae-way gateway                           │
+│  • Crash-safe SQLite turn ledger & delivery outbox                 │
+│  • Multi-user burst serialization & silence-over-noise rules       │
+│  • Background coding work lanes (--repo: isolated git worktrees)   │
+│  • Plain-Markdown memory ($GAJAEWAY_HOME/memory) + cron monitors   │
+└───────────────────────────────┬────────────────────────────────────┘
+                                │  Pluggable SessionPort + BrokerAuthority
+          ┌─────────────────────┼─────────────────────┐
+          ▼                     ▼                     ▼
+     GJC Runtime      Antigravity CLI (agy)    Claude Code / Codex
+   (engine: "gjc")       (engine: "agy")            (planned)
+```
+
+- **Zero custom UI — Slack & Discord native.** Message your AI teammate where dev, biz, and sales already work. Progress appears quietly as reaction-gradient presence on the message — never "Reading file..." spam.
+- **Noisy team rooms → parallel `git worktree` lanes.** Chat stays responsive while real coding tasks run in background `work` lanes (`--repo` creates a managed isolated worktree; `--cwd` uses your checkout).
+- **Memory you can `cat` and `git diff`.** Identity (`SOUL.md`, `USER.md`, `AGENTS.md`) and long-term memory (`$GAJAEWAY_HOME/memory`) are plain Markdown — 100% transparent, auditable, and zero vector-DB lock-in.
+- **Portable runtime (`gjc` ↔ `agy`; Claude Code & Codex planned).** The employee's soul, memory, channels, and cron monitors belong to the gateway, not the CLI harness underneath.
+- **Single binaries, zero infra stack.** One SQLite file, one Markdown folder, `launchd`/`systemd` — no Docker, Redis, or Postgres required.
+
+> **Security note:** Conversation `origin` isolation separates chat context, not tenants. Every room shares the persona's workspace, memory, and host authority (`mention-open` is not a per-author allowlist). Use gajae-way with trusted participants or run separate deployments per trust domain.
+
+---
+
+## How It Compares
+
+| | Personal DM bots | Web Kanban / UI agents | **gajae-way** |
+|---|---|---|---|
+| **Interface** | 1:1 personal DM | Separate web dashboard | **Team Slack, Discord & Telegram (zero custom UI)** |
+| **Noisy multi-person rooms** | Overlapping turns & reply spam | Not chat-native | **Origin-isolated turns, burst serialization & silence rules** |
+| **Background execution** | Blocks chat or bloats context | Isolated UI tasks, weak chat continuity | **Resident persona + isolated `git worktree` work lanes** |
+| **Memory & audit** | Ephemeral or opaque DB | Vendor-hosted state | **Plain Markdown (`cat` / `git diff`) + self-audit monitors** |
+| **Runtime portability** | Locked to one harness | Single-vendor SaaS | **Decoupled runtime (`agy`, `gjc`; Claude Code & Codex planned)** |
+| **Operations** | Script stack / external DBs | Hosted only | **Standalone compiled binaries + SQLite** |
+
+---
+
+## Swap the Brain, Keep the Employee
+
+Configure `agy` (or switch back to `gjc`) in `$GAJAEWAY_HOME/config.json` — your `workspace/`, `memory/`, monitors, and chat bindings stay intact:
+
+```json
+{
+  "schemaVersion": 1,
+  "engine": "agy",
+  "model": "gemini-4-neon-high",
+  "agy": {
+    "serverMode": "attached",
+    "transport": "per-turn",
+    "sandbox": true
+  }
+}
+```
+
+Switch models live in any room with `/model set <model-id>` (or `/model clear` to revert).
+
+<details>
+<summary><strong>Operator details: offline <code>cutover</code>, crash-safe delivery window &amp; <code>/model clear</code> behavior</strong></summary>
+
+- **Offline broker-authority `cutover`:** Stop the gateway (and disable auto-restart) first — `cutover` acquires the gateway's exclusive lease, creates an automatic DB backup + open-work export, and does not stop/restart the broker:
+  ```sh
+  GAJAEWAY_HOME="$HOME/.gajaeway" ./gajaeway-gateway cutover \
+    --agent-dir "$HOME/.gajaeway/broker/agy"
+  ```
+  Restart the broker and gateway after `cutover` succeeds. Cutting over to GJC clears stored monitor model overrides incompatible with GJC and records the invalidated IDs/counts. See [Explicit broker-authority cutover](docs/runbooks/gajaeway-v1.md#explicit-broker-authority-cutover).
+- **`agy.executable`:** Optional; must be an absolute path when set. When omitted, the gateway resolves `agy` from `AGY_EXECUTABLE`, `PATH`, or standard install locations.
+- **Crash-safe delivery outbox:** Every reply is recorded in SQLite before send. After a crash, uncertain sends are reissued and visibly labeled as duplicates within the 24-hour delivery freshness window; expired rows appear in `gateway.status` and can be requeued with `gajaeway ops redeliver`.
+- **`/model` commands:** Text commands accept `/model set <id>`, `/model <choice>`, `/model show`, and `/model clear`; Discord exposes native `/model show|set|clear` slash commands. Under `gjc`, `/model clear` requires a configured gateway default model; under `agy`, it resets to the AGY engine default.
+
+</details>
+
+---
+
+## Make It Yours
+
+Drop `SOUL.md`, `USER.md`, and `AGENTS.md` into `$GAJAEWAY_HOME/workspace`:
+- **`SOUL.md`** & **`USER.md`** — read on every turn to define tone, role, team norms, and when to stay quiet.
+- **`AGENTS.md`** — repository and operational rules.
+- **Built-in ActionGuard floor** — every turn forbids destructive commands (`/` recursive delete, disk format, raw device writes, fork bombs, recursive deletion outside allowed roots) and routes coding work through `work.start`.
+- **Chat commands & media** — `/new` (fresh room session), `/model set <id>`, `MEDIA:/abs/path` local file replies (allowlisted roots), and native PNG/JPEG vision input (up to 4 images, 20 MiB / 16 MP cap, 96 KiB prepared budget).
+
+---
+
+## Documentation
+
+- [Deployment Guide](docs/deployment.md) — Slack, Discord, and Telegram setup, credentials, and `launchd`/`systemd` services
+- [Memory Guide](docs/memory.md) — plain-Markdown memory axes, search, and canonicalization
+- [Monitor Guide](docs/monitors.md) — cron schedules, event triggers, and quiet-when-healthy watchers
+- [Architecture](docs/architecture.md) — NDJSON protocol, turn settlement, delivery ledger, and work lanes
+- [Operator Runbook](docs/runbooks/gajaeway-v1.md) — backups, offline restore, and broker cutover
+
+## Packages
+
+| Package | Responsibility |
+|---|---|
+| [`@gajae-gateway/protocol`](packages/protocol) | Versioned NDJSON frames, capability negotiation, and canonical origins. |
+| [`@gajae-gateway/sdk`](packages/sdk) | Client for the gateway's Unix-domain socket or stdio transport. |
+| [`@gajae-gateway/cli`](packages/cli) | Owner & operator CLI (`setup`, `connect`, `status`, `chat`, `sessions`, `monitors`, `work`, `ops`, `services`). |
+| [`@gajae-gateway/images`](packages/images) | Bounded image downloads, validation, and portable PNG/JPEG preparation. |
+| `@gajae-gateway/gateway` | Daemon: config, SQLite state, turn engine, delivery outbox, memory, monitors, work lanes, and `gjc`/`agy` backends. |
+| `@gajae-gateway/adapter-slack` | Slack Socket Mode & relay ingress, mrkdwn/file delivery, reaction-gradient presence, and missed-message recovery. |
+| `@gajae-gateway/adapter-discord` | Discord ingress/delivery, typing hints, reaction-gradient presence, and voice/media support. |
+| `@gajae-gateway/adapter-telegram` | Telegram ingress and HTML-rendered delivery with photo/document uploads. |
+| `@gajae-gateway/relay` | Optional self-hostable Slack OAuth + WebSocket relay for zero-portal `gajaeway connect slack`. |
+| `@gajae-gateway/admin` | Optional local operator web console (`gajaeway-admin serve`). |
+| `@gajae-gateway/home` · `log` · `subsession` · `conformance` | Shared home leases, structured logging, runtime boundary, and protocol conformance tests. |
+
+## Development
+
+```sh
+bun install
+bun run build      # compiles all 6 standalone binaries under dist/
+bun test packages  # runs the full package and conformance test suite
+```
+
+Production hosts run the compiled binaries under `dist/` (or GitHub Release tarballs), not the source checkout.
+
+<details>
+<summary><strong>Release engineering, Docker Compose helper, npm publishing &amp; CI/CD</strong></summary>
+
+### Docker Compose: setup helper, not a complete runtime stack
 
 The checked-in Compose file can build the image and run platform credential setup:
 
@@ -142,48 +237,11 @@ docker compose run --rm --no-deps -T setup gajaeway setup --status
 
 It is not a ready-to-chat deployment: it has no broker service, private pinned-GJC installation, or broker-agent provisioning step. The image's `/usr/local/bin/gjc` does not replace the private executable required by the runtime. Model credentials must also be provisioned. Adapter services are profile-gated (`discord`, `slack`, `telegram`); setup writes their configuration but does not activate Compose profiles, so plain `docker compose up` starts no adapters. Use the local procedure above unless you supply the missing container orchestration.
 
-## Getting a Discord Bot Token
-
-When you run `gajaeway setup` and select Discord, you'll see step-by-step guidance for getting your bot token:
-
-1. Go to [Discord Developer Portal](https://discord.com/developers/applications)
-2. Click **New Application**, name it (e.g., "My gajae-way agent")
-3. Go to **Bot** → **Add Bot**
-4. Under **TOKEN**, click **Reset Token** → **Yes, do it!**
-5. Click **Copy** to copy your bot token
-6. **Important**: Scroll down to **GATEWAY INTENTS** and enable **MESSAGE CONTENT INTENT** (lets the bot read messages, not just user names)
-7. Click **Save Changes**
-8. Paste the token when prompted
-
-After validation, you'll receive a ready-to-click **invite link** that you can share with others or click yourself to add the bot to your Discord server. The link includes the required permissions automatically.
-
-## Make it yours
-
-Put `SOUL.md`, `AGENTS.md`, and `USER.md` in `$GAJAEWAY_HOME/workspace`. `SOUL.md` and `USER.md` are read for each turn. gjc discovers `AGENTS.md` when a session starts; a later edit or deletion supersedes that project-context copy on the next turn. The workspace is also your persona's working directory. Keep the home directory private: it contains configuration, the gateway database, your workspace, and memory.
-
-- [Deployment guide](docs/deployment.md) — configuration, credentials, and service-manager setup
-- [Memory guide](docs/memory.md) — readable memory and search
-- [Monitor guide](docs/monitors.md) — scheduled and event-driven work
-- [Architecture](docs/architecture.md) — protocol and reliability details
-- [Operator runbook](docs/runbooks/gajaeway-v1.md) — recovery and troubleshooting
-
-## Development
-
-This repository is a Bun/TypeScript workspace.
-
-```sh
-bun install
-bun run build     # compiles gateway, adapters, admin, and CLI into standalone binaries under dist/
-bun test packages # runs the full package test suite
-```
-
-Production hosts run the compiled binaries, not this source checkout.
-
 ### Publishing packages
 
-`@gajae-gateway/protocol`, `@gajae-gateway/images`, `@gajae-gateway/sdk`, and `@gajae-gateway/cli` are npm-publishable under the `@gajae-gateway` scope. Each has a `build` step that bundles `src/` into ESM `dist/*.js` with Bun, emits `.d.ts` declarations with `tsc` (`emitDeclarationOnly`), and a `prepublishOnly` script that builds before publishing. Protocol, images, and SDK target Node; the CLI targets Bun and requires Bun at runtime. The published tarball includes `dist/` (resolved by `main` and the default export condition) and `src/` (resolved by the `bun` and `types` conditions; the `types` field points to source, not the generated declarations). Protocol has zero runtime dependencies; images depends on protocol, `image-size`, and `jimp`. Packing must go through Bun, not plain npm: `npm pack --dry-run` only lists a package's contents and does **not** rewrite dependencies — plain `npm pack`/`npm publish` of a package directory leaves `workspace:*` in the packed manifest, which a real npm consumer cannot resolve. `bun pm pack` rewrites each published package's `workspace:*` dependencies on protocol, images, and SDK to the exact versions being packed, producing a registry-valid manifest — the SDK install check is recorded in [`artifacts/ultragoal-npm-clean-install-verification.txt`](artifacts/ultragoal-npm-clean-install-verification.txt).
+`@gajae-gateway/protocol`, `@gajae-gateway/images`, `@gajae-gateway/sdk`, and `@gajae-gateway/cli` are npm-publishable under the `@gajae-gateway` scope. Each has a `build` step that bundles `src/` into ESM `dist/*.js` with Bun, emits `.d.ts` declarations with `tsc` (`emitDeclarationOnly`), and a `prepublishOnly` script that builds before publishing. Protocol, images, and SDK target Node; the CLI targets Bun and requires Bun at runtime. Packing must go through Bun (`bun pm pack`) so `workspace:*` dependencies are rewritten to exact published versions — see [`artifacts/ultragoal-npm-clean-install-verification.txt`](artifacts/ultragoal-npm-clean-install-verification.txt).
 
-`scripts/release-packages.ts` releases packages in dependency order (`protocol` → `images` → `sdk` → `cli`): images and SDK depend on protocol, and CLI depends on SDK.
+`scripts/release-packages.ts` releases packages in dependency order (`protocol` → `images` → `sdk` → `cli`):
 
 ```sh
 bun run release:dry-run   # builds each package, then `bun pm pack`s it into dist-packed/ — never touches the registry
@@ -204,10 +262,12 @@ That run-scoped key is deliberate: manual dispatches on a branch that request no
 
 ### CI/CD
 
-[`ci.yml`](.github/workflows/ci.yml) covers pushes and pull requests to `main`, `v*` tags, and a daily run. [`dev-ci.yml`](.github/workflows/dev-ci.yml) covers pushes to `dev` and pull requests targeting any branch except `main`, resolving stacked PRs against the current `dev` tip. Both run workflow checks, Biome, `tsc --noEmit`, `bun test packages/`, and the frozen-corpus benchmark gate across macOS arm64, Linux x64, and Linux arm64. A separate Linux x64 job validates Compose, builds its setup image, and exercises `setup --status`; it does not test a live broker-backed chat deployment. For pull requests, `dev-ci.yml` ends in a `Dev integration gate` check when the base is `dev` and an `Advisory stack snapshot` check otherwise.
+[`ci.yml`](.github/workflows/ci.yml) covers pushes and PRs to `main`, `v*` tags, and daily runs. [`dev-ci.yml`](.github/workflows/dev-ci.yml) covers `dev` and feature PRs across macOS arm64, Linux x64, and Linux arm64. [`release.yml`](.github/workflows/release.yml) runs on `v*.*.*` tag pushes (or `workflow_dispatch`), verifies all 3 platforms, publishes the 4 npm packages via OIDC trusted publishing, builds the 6 standalone binaries per platform, and publishes the GitHub Release.
 
-[`release.yml`](.github/workflows/release.yml) runs on a `v*.*.*` tag push (or manually via `workflow_dispatch`, with an optional `npm_tag` input for a non-`latest` dist-tag). Its `verify` matrix runs Biome, `tsc --noEmit`, and package tests on the same three platforms, but omits the build workflow's benchmark and Docker checks. Only on green does it publish the four packages (`@gajae-gateway/protocol`, `@gajae-gateway/images`, `@gajae-gateway/sdk`, and `@gajae-gateway/cli`) in dependency order via `bun run release:publish`, build and archive the six standalone binaries for each platform, and, for a tag ref, create a GitHub release with the archives attached and auto-generated notes (a manual dispatch on a branch publishes but creates no release). The publish job uses npm trusted publishing (OIDC), not a token: it grants `id-token: write` and installs current npm on Node 24. Each package needs a matching GitHub Actions trusted publisher on npmjs.com for repository `Yeachan-Heo/gajae-way` and workflow `release.yml`, with "Allow npm dist-tag" enabled because the release applies dist-tags over the same OIDC connection; that registry-side configuration is not created by repository code. Configure the `@gajae-gateway/images` trusted publisher before its first release. npm >= 11.5.1 can exchange the job's OIDC token for a short-lived publish credential and attach provenance. No `NPM_TOKEN` secret is used. This workflow uses GitHub-hosted runners; renaming the workflow file requires updating the trusted publisher on all four packages.
+</details>
 
 ## License
 
 Copyright (C) 2026 Yeachan Heo. Licensed under the [GNU Affero General Public License v3.0](LICENSE).
+
+<sub>Brand artwork created for gajae-way — see <a href="assets/NOTICE.md">assets/NOTICE.md</a>.</sub>
