@@ -162,12 +162,14 @@ describe("gajaeway spawn hardening regressions", () => {
 		const userMd = await readFile(join(home, "workspace/USER.md"), "utf8");
 		expect(userMd).not.toContain("foo%20bar");
 		expect(userMd).not.toContain("%2520");
-		expect(userMd).toContain("profile.repos[0].path");
+		expect(userMd).not.toContain("profile.repos[");
+		expect(userMd).toContain("omitted because the value is not safe to embed");
+		expect(userMd).toContain("gajaeway spawn --dry-run --json");
 		expect(res.profile.skippedMonitorSuggestions.length).toBe(2);
 		expect(logs.join("\n")).toContain("skipped");
 	});
 
-	test("never truncates or corrupts long paths and slugs, and omits unsafe markdown values with pointers to spawn-plan.json", async () => {
+	test("never truncates or corrupts long paths and slugs, and omits unsafe markdown values without stale pointers", async () => {
 		const root = await mkdtemp(join(tmpdir(), "gajaeway-spawn-deep-"));
 		const home = await mkdtemp(join(tmpdir(), "gajaeway-spawn-deep-home-"));
 		tempDirs.push(root, home);
@@ -196,8 +198,10 @@ describe("gajaeway spawn hardening regressions", () => {
 		expect(userMd).not.toContain("😀");
 		expect(userMd).not.toContain("%F0");
 		expect(userMd).not.toContain("...");
-		expect(userMd).toContain("profile.repos[0].path");
-		expect(userMd).toContain("profile.repos[0].remoteSlug");
+		expect(userMd).not.toContain("profile.repos[");
+		expect(userMd).not.toContain("spawn-plan.json");
+		expect(userMd).toContain("omitted because the value is not safe to embed");
+		expect(userMd).toContain("gajaeway spawn --dry-run --json");
 		expect(await new PersonaLoader(home).systemPreamble()).not.toContain("😀");
 	});
 
@@ -451,6 +455,65 @@ describe("gajaeway spawn hardening regressions", () => {
 		const grandchild3 = Number.parseInt((await readFile(gc3, "utf8")).trim(), 10);
 		await waitForDead(parent3);
 		await waitForDead(grandchild3);
+	});
+
+	test("preserved persona files hold no reference that resolves to a later spawn-plan.json scan", async () => {
+		const root1 = await mkdtemp(join(tmpdir(), "gajaeway-spawn-stale-root1-"));
+		const root2 = await mkdtemp(join(tmpdir(), "gajaeway-spawn-stale-root2-"));
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-spawn-stale-home-"));
+		tempDirs.push(root1, root2, home);
+		const badRepo = join(root1, "bad repo");
+		const otherRepo = join(root2, "other-repo");
+		await makeRepo(badRepo);
+		await writeFile(join(badRepo, "AGENTS.md"), "# rules\n");
+		await makeRepo(otherRepo);
+		await writeFile(join(otherRepo, "AGENTS.md"), "# rules\n");
+
+		const first = await runSpawn(["--scan-dir", root1, "--lang", "en"], {
+			home,
+			env: isolatedEnv(home),
+			runCommand: successCommand({ [badRepo]: "\n\n1798000000" }),
+			log: () => {},
+		});
+		expect(first.written).toContain(join(home, "workspace/SOUL.md"));
+		expect(first.written).toContain(join(home, "workspace/USER.md"));
+		expect(first.written).toContain(join(home, "workspace/AGENTS.md"));
+
+		const second = await runSpawn(["--scan-dir", root2, "--lang", "en"], {
+			home,
+			env: isolatedEnv(home),
+			runCommand: successCommand({ [otherRepo]: "\n\n1798500000" }),
+			log: () => {},
+		});
+		expect(second.profile.repos[0]?.path).toBe(otherRepo);
+		expect(second.skipped).toEqual(
+			expect.arrayContaining([
+				join(home, "workspace/SOUL.md"),
+				join(home, "workspace/USER.md"),
+				join(home, "workspace/AGENTS.md"),
+			]),
+		);
+		expect(second.written).toEqual([join(home, "workspace/spawn-plan.json")]);
+		const plan = await readFile(join(home, "workspace/spawn-plan.json"), "utf8");
+		expect(plan).toContain(otherRepo);
+		expect(plan).not.toContain(badRepo);
+
+		for (const file of ["SOUL.md", "USER.md", "AGENTS.md"]) {
+			const content = await readFile(join(home, "workspace", file), "utf8");
+			expect(content).not.toContain("spawn-plan.json");
+			expect(content).not.toContain("profile.repos[");
+			expect(content).not.toContain("profile.owner");
+			expect(content).not.toContain(otherRepo);
+			expect(content).not.toContain("other-repo");
+			expect(content).not.toContain(badRepo);
+			expect(content).not.toContain("bad repo");
+		}
+		const userMd = await readFile(join(home, "workspace/USER.md"), "utf8");
+		const agentsMd = await readFile(join(home, "workspace/AGENTS.md"), "utf8");
+		expect(userMd).toContain("omitted because the value is not safe to embed");
+		expect(userMd).toContain("gajaeway spawn --dry-run --json");
+		expect(agentsMd).toContain("omitted because the value is not safe to embed");
+		expect(agentsMd).toContain("gajaeway spawn --dry-run --json");
 	});
 
 	test("spawn-plan.json is not loaded into the persona system preamble", async () => {

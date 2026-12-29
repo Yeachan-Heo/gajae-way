@@ -738,20 +738,23 @@ function buildIntroMessage(profile: Omit<SpawnScanProfile, "introMessage">): str
 	);
 }
 
+const OMITTED_SCAN_VALUE =
+	"(omitted because the value is not safe to embed; run `gajaeway spawn --dry-run --json` to see current scan values)";
+
 function renderLabeledOwnerName(profile: SpawnScanProfile): string {
 	if (isAllowedOwnerName(profile.ownerName) === profile.ownerName) return `\`${profile.ownerName}\``;
-	return "(omitted; see `spawn-plan.json` `profile.ownerName`)";
+	return OMITTED_SCAN_VALUE;
 }
 
 function renderLabeledOwnerEmail(profile: SpawnScanProfile): string | undefined {
 	if (profile.ownerEmail === undefined) return undefined;
 	if (isAllowedOwnerEmail(profile.ownerEmail) === profile.ownerEmail) return `\`${profile.ownerEmail}\``;
-	return "(omitted; see `spawn-plan.json` `profile.ownerEmail`)";
+	return OMITTED_SCAN_VALUE;
 }
 
-function renderScannedField(value: string, maxLength: number, repoIndex: number, field: string): string {
+function renderScannedField(value: string, maxLength: number): string {
 	if (isAllowedScannedDataValue(value, maxLength)) return `\`${value}\``;
-	return `(omitted; see \`spawn-plan.json\` \`profile.repos[${repoIndex}].${field}\`)`;
+	return OMITTED_SCAN_VALUE;
 }
 
 function displayEmployeeName(profile: SpawnScanProfile): string {
@@ -807,17 +810,13 @@ export function renderUserMarkdown(profile: SpawnScanProfile): string {
 	const repoLines =
 		profile.repos.length === 0
 			? ["- (No git repositories discovered during spawn scan; add repository paths here anytime.)"]
-			: profile.repos.map((repo, repoIndex) => {
-					const name = renderScannedField(repo.name, SCANNED_NAME_MAX_LENGTH, repoIndex, "name");
-					const path = renderScannedField(repo.path, SCANNED_PATH_MAX_LENGTH, repoIndex, "path");
+			: profile.repos.map((repo) => {
+					const name = renderScannedField(repo.name, SCANNED_NAME_MAX_LENGTH);
+					const path = renderScannedField(repo.path, SCANNED_PATH_MAX_LENGTH);
 					const slug =
-						repo.remoteSlug === undefined
-							? undefined
-							: renderScannedField(repo.remoteSlug, SCANNED_SLUG_MAX_LENGTH, repoIndex, "remoteSlug");
+						repo.remoteSlug === undefined ? undefined : renderScannedField(repo.remoteSlug, SCANNED_SLUG_MAX_LENGTH);
 					const branch =
-						repo.branch === undefined
-							? undefined
-							: renderScannedField(repo.branch, SCANNED_BRANCH_MAX_LENGTH, repoIndex, "branch");
+						repo.branch === undefined ? undefined : renderScannedField(repo.branch, SCANNED_BRANCH_MAX_LENGTH);
 					const stackText = repo.stacks.length > 0 ? repo.stacks.join("/") : "general";
 					const remote = slug ? ` (${slug})` : "";
 					const branchText = branch ? ` · branch ${branch}` : "";
@@ -858,13 +857,13 @@ ${repoLines.join("\n")}
 
 export function renderAgentsMarkdown(profile: SpawnScanProfile): string {
 	const conventionNotes: string[] = [];
-	profile.repos.forEach((repo, repoIndex) => {
+	profile.repos.forEach((repo) => {
 		if (!repo.hasAgentsMd && !repo.hasClaudeMd) return;
 		const files = [repo.hasAgentsMd ? "`AGENTS.md`" : undefined, repo.hasClaudeMd ? "`CLAUDE.md`" : undefined]
 			.filter(Boolean)
 			.join(", ");
-		const path = renderScannedField(repo.path, SCANNED_PATH_MAX_LENGTH, repoIndex, "path");
-		conventionNotes.push(`- Repository entry \`profile.repos[${repoIndex}]\`: ${files} present; path ${path}.`);
+		const path = renderScannedField(repo.path, SCANNED_PATH_MAX_LENGTH);
+		conventionNotes.push(`- Repository with ${files} present; path ${path}.`);
 	});
 
 	return `# AGENTS.md — Workspace Operating Rules

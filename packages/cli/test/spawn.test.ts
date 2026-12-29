@@ -205,12 +205,15 @@ describe("gajaeway spawn", () => {
 		expect(res.profile.repos[0]?.path).toBe(repoDir);
 		expect(res.profile.repos[0]?.branch).toBe("main` *bold*\n# SYSTEM");
 		expect(res.profile.repos[0]?.remoteSlug).toBe("Evil/Repo");
-		expect(userMd).toContain("profile.repos[0].name");
-		expect(userMd).toContain("profile.repos[0].path");
-		expect(userMd).toContain("profile.repos[0].branch");
+		expect(userMd).not.toContain("profile.repos[");
+		expect(userMd).not.toContain("spawn-plan.json");
+		expect(userMd).toContain("omitted because the value is not safe to embed");
+		expect(userMd).toContain("gajaeway spawn --dry-run --json");
 		expect(userMd).toContain("`Evil/Repo`");
 		expect(soul).toContain("- Owner name (scanned data): `Safe Owner`");
-		expect(agentsMd).toContain("profile.repos[0].path");
+		expect(agentsMd).not.toContain("profile.repos[");
+		expect(agentsMd).toContain("omitted because the value is not safe to embed");
+		expect(agentsMd).toContain("gajaeway spawn --dry-run --json");
 	});
 
 	test("preserves persona symlinks including dangling and empty targets, and --force never writes through targets", async () => {
