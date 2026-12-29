@@ -84,11 +84,19 @@ export interface DownOptions {
 	readonly verifyProcess?: (proc: TrackedUpProcess) => Promise<boolean> | boolean;
 	/** Test seam for sending signals to tracked PIDs. */
 	readonly killPid?: (pid: number, signal: NodeJS.Signals) => void;
+	/** Max ms to wait for signaled processes to exit before retaining their PID records (default 30,000). */
+	readonly stopTimeoutMs?: number;
+	/** Poll interval while waiting for verified process exit (default 250ms). */
+	readonly pollIntervalMs?: number;
+	/** Test seam for sleeping while waiting for process exit. */
+	readonly sleep?: (ms: number) => Promise<void>;
 }
 
 export interface DownResult {
 	readonly daemonStopped: boolean;
 	readonly stoppedPids: readonly TrackedUpProcess[];
+	/** Signaled processes still verified alive at the bounded timeout; their PID records are retained. */
+	readonly retainedPids: readonly TrackedUpProcess[];
 }
 
 export interface UpResult {
@@ -103,6 +111,8 @@ export interface UpResult {
 const DEFAULT_UP_TIMEOUT_MS = 15_000;
 const DEFAULT_BROKER_SETTLE_MS = 800;
 const DEFAULT_POLL_INTERVAL_MS = 250;
+/** `gajaeway down` waits this long for signaled processes to exit (broker shutdown grace is 20s). */
+const DEFAULT_DOWN_STOP_TIMEOUT_MS = 30_000;
 
 export function parseUpArgs(args: readonly string[]): ParsedUpArgs {
 	let engine: SetupEngine | undefined;
@@ -353,6 +363,19 @@ async function readProcessStartIdentity(pid: number): Promise<string | undefined
 	}
 }
 
+async function isLinuxZombie(pid: number): Promise<boolean> {
+	if (process.platform !== "linux") return false;
+	try {
+		const stat = await readFile(`/proc/${pid}/stat`, "utf8");
+		const closingParen = stat.lastIndexOf(")");
+		if (closingParen < 0) return false;
+		const state = stat.slice(closingParen + 1).trimStart()[0];
+		return state === "Z";
+	} catch {
+		return false;
+	}
+}
+
 async function defaultVerifyProcess(
 	proc: TrackedUpProcess,
 	readStartIdentity: (pid: number) => Promise<string | undefined> | string | undefined = readProcessStartIdentity,
@@ -365,6 +388,8 @@ async function defaultVerifyProcess(
 		return false;
 	}
 	if (!currentIdentity || currentIdentity !== proc.startIdentity) return false;
+	// A zombie has exited and no longer holds its lease even though /proc still lists its PID.
+	if (await isLinuxZombie(proc.pid)) return false;
 	try {
 		const child = Bun.spawn(["ps", "-p", String(proc.pid), "-o", "command="], {
 			stdin: "ignore",
@@ -622,10 +647,13 @@ export async function runDown(options: DownOptions): Promise<DownResult> {
 	const verifyProcess =
 		options.verifyProcess ?? ((proc: TrackedUpProcess) => defaultVerifyProcess(proc, readStartIdentity));
 	const killPid = options.killPid ?? ((pid: number, signal: NodeJS.Signals) => process.kill(pid, signal));
+	const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+	const stopTimeoutMs = Math.max(0, options.stopTimeoutMs ?? DEFAULT_DOWN_STOP_TIMEOUT_MS);
+	const pollIntervalMs = Math.max(1, options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS);
 
 	const daemonStopped = await shutdownGateway(socket);
 	const tracked = await readTrackedPids(options.home);
-	const stoppedPids: TrackedUpProcess[] = [];
+	const signaled: TrackedUpProcess[] = [];
 
 	// Stop adapters first, then daemon (fallback if socket already closed), then broker last.
 	const ordered = [
@@ -638,27 +666,47 @@ export async function runDown(options: DownOptions): Promise<DownResult> {
 		if (!(await verifyProcess(proc))) continue;
 		try {
 			killPid(proc.pid, "SIGTERM");
-			stoppedPids.push(proc);
+			signaled.push(proc);
 		} catch (error) {
 			const code = (error as NodeJS.ErrnoException | undefined)?.code;
 			if (code !== "ESRCH") throw error;
 		}
 	}
 
-	await rm(join(options.home, UP_PIDS_FILENAME), { force: true });
-
-	if (daemonStopped || stoppedPids.length > 0) {
-		log(
-			`✓ gajae-way stopped (${[
-				daemonStopped ? "gateway daemon" : undefined,
-				...stoppedPids.map((p) => `${p.role} pid=${p.pid}`),
-			]
-				.filter(Boolean)
-				.join(", ")}).`,
-		);
-	} else {
-		log("gajae-way does not appear to be running.");
+	// Wait for verified exit before dropping PID records so a following `up` cannot race a
+	// still-running broker/daemon that holds its lease. Unverified records are stale; records
+	// still verified alive at the bounded timeout stay tracked instead of being lost.
+	const pending = new Set(signaled);
+	const deadline = Date.now() + stopTimeoutMs;
+	while (pending.size > 0) {
+		for (const proc of pending) {
+			if (!(await verifyProcess(proc))) pending.delete(proc);
+		}
+		if (pending.size === 0 || Date.now() >= deadline) break;
+		await sleep(Math.min(pollIntervalMs, Math.max(1, deadline - Date.now())));
 	}
 
-	return { daemonStopped, stoppedPids };
+	const retainedPids = signaled.filter((p) => pending.has(p));
+	const stoppedPids = signaled.filter((p) => !pending.has(p));
+	await persistTrackedPids(options.home, retainedPids);
+
+	const stopped = [
+		daemonStopped ? "gateway daemon" : undefined,
+		...stoppedPids.map((p) => `${p.role} pid=${p.pid}`),
+	].filter(Boolean);
+
+	if (retainedPids.length > 0) {
+		if (stopped.length > 0) log(`✓ partially stopped (${stopped.join(", ")}).`);
+		log(
+			`⚠ gajaeway down timed out after ${stopTimeoutMs}ms waiting for exit: ${retainedPids
+				.map((p) => `${p.role} pid=${p.pid}`)
+				.join(", ")} (PID tracking retained).`,
+		);
+	} else if (stopped.length > 0) {
+		log(`✓ gajae-way stopped (${stopped.join(", ")}).`);
+	} else {
+		log("gajaeway does not appear to be running.");
+	}
+
+	return { daemonStopped, stoppedPids, retainedPids };
 }

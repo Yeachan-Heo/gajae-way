@@ -160,7 +160,7 @@ describe("gajaeway up", () => {
 			home,
 			log: () => {},
 			shutdownGateway: async () => true,
-			verifyProcess: () => true,
+			verifyProcess: (proc) => !killed.some(([pid]) => pid === proc.pid),
 			killPid: (pid, sig) => {
 				killed.push([pid, sig]);
 			},
@@ -256,14 +256,16 @@ describe("gajaeway up", () => {
 		expect(spawned.map((s) => [s.cmd, ...s.args])).toEqual([[join(binDir, "gajaeway-gateway"), "daemon"]]);
 
 		// On `down`, simulate 51003 being reused by an unrelated process (verifyProcess returns false for 51003)
+		const alive = new Set([51_001, 52_002]);
 		const killed: Array<[number, NodeJS.Signals]> = [];
 		const downRes = await runDown({
 			home,
 			log: () => {},
 			shutdownGateway: async () => true,
-			verifyProcess: (proc) => proc.pid !== 51_003,
+			verifyProcess: (proc) => proc.pid !== 51_003 && alive.has(proc.pid),
 			killPid: (pid, sig) => {
 				killed.push([pid, sig]);
+				alive.delete(pid);
 			},
 		});
 		expect(downRes.daemonStopped).toBe(true);
@@ -339,7 +341,7 @@ describe("gajaeway up", () => {
 			home,
 			log: () => {},
 			shutdownGateway: async () => false,
-			verifyProcess: () => true,
+			verifyProcess: (proc) => !killed.some(([pid]) => pid === proc.pid),
 			killPid: (pid, sig) => {
 				killed.push([pid, sig]);
 			},
@@ -451,7 +453,7 @@ describe("gajaeway up", () => {
 			home,
 			log: () => {},
 			shutdownGateway: async () => false,
-			verifyProcess: () => true,
+			verifyProcess: (proc) => !killed.some(([pid]) => pid === proc.pid),
 			killPid: (pid, sig) => {
 				killed.push([pid, sig]);
 			},
@@ -540,7 +542,10 @@ describe("gajaeway up", () => {
 				readProcessStartIdentity: (pid) => liveIdentities.get(pid),
 				killPid: (pid, sig) => {
 					killed.push([pid, sig]);
+					process.kill(pid, sig);
 				},
+				pollIntervalMs: 5,
+				stopTimeoutMs: 5_000,
 			});
 			expect(killed).toEqual([[tracked.pid, "SIGTERM"]]);
 			expect(downRes.stoppedPids.map((p) => p.role)).toEqual(["adapter-verified"]);
@@ -555,5 +560,113 @@ describe("gajaeway up", () => {
 				}
 			}
 		}
+	});
+
+	test("down retains tracked PID records for processes that have not exited within the bounded timeout", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-down-timeout-"));
+		tempDirs.push(home);
+		await writeFile(
+			join(home, "up-pids.json"),
+			JSON.stringify({
+				processes: [
+					{
+						role: "daemon",
+						pid: 81_002,
+						cmd: "gajaeway-gateway",
+						startedAt: "2026-12-30T00:00:00Z",
+						startIdentity: "seam:daemon",
+					},
+					{
+						role: "broker",
+						pid: 81_001,
+						cmd: "gajaeway-gateway",
+						startedAt: "2026-12-30T00:00:00Z",
+						startIdentity: "seam:broker",
+					},
+				],
+			}),
+		);
+
+		const killed: Array<[number, NodeJS.Signals]> = [];
+		const downRes = await runDown({
+			home,
+			log: () => {},
+			shutdownGateway: async () => false,
+			verifyProcess: () => true, // still holding its lease after SIGTERM
+			killPid: (pid, sig) => {
+				killed.push([pid, sig]);
+			},
+			stopTimeoutMs: 5,
+			sleep: async () => {},
+		});
+
+		expect(killed).toEqual([
+			[81_002, "SIGTERM"],
+			[81_001, "SIGTERM"],
+		]);
+		expect(downRes.stoppedPids).toEqual([]);
+		expect(downRes.retainedPids.map((p) => p.role)).toEqual(["daemon", "broker"]);
+		const saved = JSON.parse(await readFile(join(home, "up-pids.json"), "utf8")) as {
+			processes: Array<{ role: string; pid: number; startIdentity?: string }>;
+		};
+		expect(saved.processes.map((p) => [p.role, p.pid, p.startIdentity])).toEqual([
+			["daemon", 81_002, "seam:daemon"],
+			["broker", 81_001, "seam:broker"],
+		]);
+	});
+
+	test("down waits for verified process exit and removes its tracked record once it exits", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-down-exit-"));
+		tempDirs.push(home);
+		await writeFile(
+			join(home, "up-pids.json"),
+			JSON.stringify({
+				processes: [
+					{
+						role: "adapter-slack",
+						pid: 82_003,
+						cmd: "gajaeway-slack",
+						startedAt: "2026-12-30T00:00:00Z",
+						startIdentity: "seam:adapter",
+					},
+					{
+						role: "broker",
+						pid: 82_001,
+						cmd: "gajaeway-gateway",
+						startedAt: "2026-12-30T00:00:00Z",
+						startIdentity: "seam:broker",
+					},
+				],
+			}),
+		);
+
+		const alive = new Set([82_003, 82_001]);
+		const killed: Array<[number, NodeJS.Signals]> = [];
+		let polls = 0;
+		const downRes = await runDown({
+			home,
+			log: () => {},
+			shutdownGateway: async () => false,
+			verifyProcess: (proc) => alive.has(proc.pid),
+			killPid: (pid, sig) => {
+				killed.push([pid, sig]);
+			},
+			stopTimeoutMs: 1_000,
+			pollIntervalMs: 10,
+			sleep: async () => {
+				polls++;
+				// Adapter exits before the first poll; broker exits on the next one.
+				if (polls === 1) alive.delete(82_003);
+				if (polls === 2) alive.delete(82_001);
+			},
+		});
+
+		expect(killed).toEqual([
+			[82_003, "SIGTERM"],
+			[82_001, "SIGTERM"],
+		]);
+		expect(downRes.stoppedPids.map((p) => p.role)).toEqual(["adapter-slack", "broker"]);
+		expect(downRes.retainedPids).toEqual([]);
+		await expect(readFile(join(home, "up-pids.json"))).rejects.toMatchObject({ code: "ENOENT" });
 	});
 });
