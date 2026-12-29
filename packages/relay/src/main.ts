@@ -32,10 +32,24 @@ export function relayConfigFromEnv(): RelayServerConfig {
 		throw new Error(`Invalid relay port: ${portRaw}`);
 	}
 
+	const publicBaseUrl = envOrUndefined("GAJAEWAY_RELAY_PUBLIC_URL");
+	const clientIpHeader = envOrUndefined("GAJAEWAY_RELAY_CLIENT_IP_HEADER")?.toLowerCase();
+	if (clientIpHeader !== undefined && !/^[a-z0-9-]+$/.test(clientIpHeader)) {
+		throw new Error("GAJAEWAY_RELAY_CLIENT_IP_HEADER must be an HTTP header name.");
+	}
+	// The relay does not terminate TLS, so an https:// public URL means a proxy is in front
+	// and every client would otherwise share the proxy's address and its pairing limit.
+	if (publicBaseUrl?.toLowerCase().startsWith("https://") && !clientIpHeader) {
+		throw new Error(
+			"GAJAEWAY_RELAY_CLIENT_IP_HEADER is required with an https:// GAJAEWAY_RELAY_PUBLIC_URL: name the header in which your proxy reports the client address (for example x-forwarded-for).",
+		);
+	}
+
 	return {
 		hostname: envOrUndefined("GAJAEWAY_RELAY_HOST") ?? "0.0.0.0",
 		port,
-		publicBaseUrl: envOrUndefined("GAJAEWAY_RELAY_PUBLIC_URL"),
+		publicBaseUrl,
+		clientIpHeader,
 		tokenSecret,
 		...(slack ? { slack } : {}),
 	};

@@ -884,6 +884,60 @@ describe("relay durability and envelope acknowledgement", () => {
 		expect((await createFrom(secondSource)).status).toBe(201);
 	});
 
+	test("limits each client behind a trusted proxy separately and ignores client-supplied entries", async () => {
+		const relay = await startRelay({
+			clientIpHeader: "x-forwarded-for",
+			pairingAdmissionLimit: { maxRequestsPerSource: 1, windowMs: 60_000 },
+		});
+		const createAs = async (forwarded?: string) =>
+			(
+				await fetch(`${relay.baseUrl}/v1/connect/sessions`, {
+					method: "POST",
+					headers: {
+						"content-type": "application/json",
+						...(forwarded === undefined ? {} : { "x-forwarded-for": forwarded }),
+					},
+					body: JSON.stringify({ platform: "slack" }),
+				})
+			).status;
+
+		expect(await createAs("203.0.113.1")).toBe(201);
+		expect(await createAs("203.0.113.1")).toBe(429);
+		expect(await createAs("203.0.113.2")).toBe(201);
+		// Only the last entry comes from the proxy; a forged first entry changes nothing.
+		expect(await createAs("198.51.100.7, 203.0.113.1")).toBe(429);
+		// One /64 is one client.
+		expect(await createAs("2001:db8:1:2::1")).toBe(201);
+		expect(await createAs("2001:db8:1:2:ffff::9")).toBe(429);
+		expect(await createAs("2001:db8:1:3::1")).toBe(201);
+		// Missing and malformed values share one limit instead of escaping it.
+		expect(await createAs()).toBe(201);
+		expect(await createAs("not-an-address")).toBe(429);
+	});
+
+	test("requires a client address header when the public URL implies a TLS proxy", () => {
+		const names = [
+			"GAJAEWAY_RELAY_TOKEN_SECRET",
+			"GAJAEWAY_RELAY_SLACK_SIGNING_SECRET",
+			"GAJAEWAY_RELAY_PUBLIC_URL",
+			"GAJAEWAY_RELAY_CLIENT_IP_HEADER",
+		];
+		const saved = names.map((name) => [name, process.env[name]] as const);
+		try {
+			for (const name of names) delete process.env[name];
+			process.env.GAJAEWAY_RELAY_TOKEN_SECRET = "relay-token-secret-for-env-test";
+			process.env.GAJAEWAY_RELAY_PUBLIC_URL = "https://relay.example.com";
+			expect(() => relayConfigFromEnv()).toThrow(/GAJAEWAY_RELAY_CLIENT_IP_HEADER is required/);
+			process.env.GAJAEWAY_RELAY_CLIENT_IP_HEADER = "X-Forwarded-For";
+			expect(relayConfigFromEnv().clientIpHeader).toBe("x-forwarded-for");
+		} finally {
+			for (const [name, value] of saved) {
+				if (value === undefined) delete process.env[name];
+				else process.env[name] = value;
+			}
+		}
+	});
+
 	test("rejects re-verification and duplicate callbacks while the OAuth token exchange is pending", async () => {
 		let exchangeCalls = 0;
 		let resolveExchange!: (response: Response) => void;

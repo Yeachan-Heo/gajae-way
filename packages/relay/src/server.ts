@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { isIP } from "node:net";
 import type { Server, ServerWebSocket } from "bun";
 import {
 	constantTimeEqual,
@@ -35,8 +36,14 @@ export interface RelayServerConfig {
 	readonly tokenSecret: string;
 	readonly slack?: RelaySlackConfig;
 	/**
+	 * Request header in which a trusted reverse proxy reports the client address, used
+	 * for the per-source pairing limit. Unset means clients connect directly and the
+	 * peer address is used.
+	 */
+	readonly clientIpHeader?: string;
+	/**
 	 * Per-source admission limit for `POST /v1/connect/sessions` keyed on the
-	 * connection's socket peer address (`X-Forwarded-For` is not trusted).
+	 * client address: `clientIpHeader` when set, otherwise the socket peer address.
 	 * Kept separate from the global pairing-session cap so a single source cannot
 	 * allocate every pairing slot.
 	 */
@@ -163,9 +170,19 @@ function hashBrowserSecret(secret: string): string {
 	return createHash("sha256").update(secret, "utf8").digest("hex");
 }
 
-function normalizeClientAddress(address: string): string {
-	const lower = address.toLowerCase();
-	return lower.startsWith("::ffff:") ? lower.slice(7) : lower;
+/** Groups an address for admission: IPv4 per address, IPv6 per /64, since one client usually controls a whole /64. */
+function admissionSourceKey(address: string): string | undefined {
+	const lower = address.trim().toLowerCase();
+	const candidate = lower.startsWith("::ffff:") && isIP(lower.slice(7)) === 4 ? lower.slice(7) : lower;
+	const family = isIP(candidate);
+	if (family === 4) return candidate;
+	if (family !== 6 || candidate.includes("%")) return undefined;
+	const [head = "", tail] = new URL(`http://[${candidate}]`).hostname.slice(1, -1).split("::");
+	const left = head === "" ? [] : head.split(":");
+	const right = tail ? tail.split(":") : [];
+	const groups =
+		tail === undefined ? left : [...left, ...Array<string>(8 - left.length - right.length).fill("0"), ...right];
+	return `${groups.slice(0, 4).join(":")}::/64`;
 }
 
 function isLoopbackHostname(hostname: string): boolean {
@@ -391,8 +408,15 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 				if (!config.slack || !tokenSecret) {
 					return jsonResponse(503, { error: "slack_not_configured" });
 				}
-				const requestIp = currentServer.requestIP(request)?.address;
-				const admissionSource = requestIp ? normalizeClientAddress(requestIp) : "unknown";
+				if (sessions.size >= MAX_PAIRING_SESSIONS) {
+					return jsonResponse(429, { error: "too_many_pairing_sessions" });
+				}
+				// A comma-separated header is read from the right: that entry was added by the
+				// trusted proxy, while anything before it may come from the client.
+				const forwarded = config.clientIpHeader
+					? request.headers.get(config.clientIpHeader)?.split(",").at(-1)
+					: currentServer.requestIP(request)?.address;
+				const admissionSource = (forwarded && admissionSourceKey(forwarded)) || "unknown";
 				const admissionTs = now();
 				let admission = admissionBySource.get(admissionSource);
 				if (!admission || admission.resetsAt <= admissionTs) {
@@ -411,9 +435,6 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 					});
 				}
 				admission.count += 1;
-				if (sessions.size >= MAX_PAIRING_SESSIONS) {
-					return jsonResponse(429, { error: "too_many_pairing_sessions" });
-				}
 				const sessionId = randomToken("gwsess_", 18);
 				const pollSecret = randomToken("gwpoll_", 24);
 				const userCode = generateUserCode();
