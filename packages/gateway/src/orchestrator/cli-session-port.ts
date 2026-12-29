@@ -603,6 +603,8 @@ class CliTailHandle implements TailHandle {
  * turns resume full conversation context.
  */
 export class CliSessionPort implements SessionPort {
+	/** Only a persistent worker accepts live steering frames; per-turn engines queue follow-ups for the next turn. */
+	readonly supportsLiveSteer: boolean;
 	readonly #gatewayHome?: string;
 	readonly #workspace: string;
 	readonly #database: Store;
@@ -648,6 +650,7 @@ export class CliSessionPort implements SessionPort {
 		this.#client = options.client;
 		this.#adapter = options.adapter;
 		this.#engine = options.adapter.engine;
+		this.supportsLiveSteer = options.adapter.transport === "persistent";
 		this.#producerTokenEnv = `GAJAEWAY_${this.#engine.toUpperCase()}_PRODUCER_TOKEN`;
 		this.#addDirs = options.addDirs ?? [];
 		this.#authority = { ...options.authority };

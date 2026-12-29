@@ -133,6 +133,36 @@ test("codex no-result fatal stderr is not hidden by an earlier stdout error even
 });
 
 for (const engine of ["claude", "codex"] as const) {
+	test(`${engine} declares that a running turn cannot be steered`, async () => {
+		const home = await mkdtemp(join(tmpdir(), `gajaeway-${engine}-steer-`));
+		const stateDir = join(home, "state");
+		await mkdir(stateDir, { recursive: true });
+		const client = new CliClient(
+			{ executable: join(home, `fake-${engine}`), stateDir, gatewayHome: home, cwd: home },
+			engine === "claude" ? claudeRuntimeAdapter : codexRuntimeAdapter,
+		);
+		const authority = { canonicalAgentDir: client.agentDir, identity: `${engine}:${client.agentDir}` };
+		const store = await Store.open(join(home, "gateway.db"), { authority });
+		try {
+			const port = new CliSessionPort({
+				gatewayHome: home,
+				workspace: home,
+				database: store,
+				client,
+				adapter: engine === "claude" ? claudeTurnAdapter({}) : codexTurnAdapter({}),
+				authority,
+			});
+			// The persona actor skips steering, and its steer_failed errors, only on an explicit false.
+			expect(port.supportsLiveSteer).toBe(false);
+			await client.stop();
+		} finally {
+			store.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+}
+
+for (const engine of ["claude", "codex"] as const) {
 	describe(`${engine} missing-conversation crash recovery`, () => {
 		test("settles the persisted operation as a submission failure after a crash between deletion and result persistence", async () => {
 			const home = await mkdtemp(join(tmpdir(), `gajaeway-${engine}-missing-crash-`));

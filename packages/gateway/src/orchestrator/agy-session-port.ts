@@ -52,12 +52,8 @@ function agyTurnAdapter(config: AgyEngineConfig, serverMode: AgyClient["serverMo
 
 /** CliSessionPort for the Antigravity CLI. */
 export class AgySessionPort extends CliSessionPort {
-	/** Only the persistent bidirectional worker accepts live steering frames. */
-	readonly supportsLiveSteer: boolean;
-
 	constructor(options: AgySessionPortOptions) {
 		const { config, ...port } = options;
 		super({ ...port, adapter: agyTurnAdapter(config, options.client.serverMode), addDirs: config.addDirs });
-		this.supportsLiveSteer = (config.transport ?? "per-turn") === "persistent";
 	}
 }
