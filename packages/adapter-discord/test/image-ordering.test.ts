@@ -2672,6 +2672,35 @@ test("a preflight-declined image records context without preparing and retries a
 	}
 }, 12_000);
 
+test("a first-seen declined fence drops optional evidence once the byte budget is full", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-first-seen-fence-budget-"));
+	try {
+		const path = join(home, "image-outbox.json");
+		const channelId = "busy-channel";
+		const origin = { platform: "discord", kind: "channel", conversationId: channelId } as const;
+		const now = Date.now();
+		const fence = (offset: number) => ({
+			messageId: snowflakeFromTimestamp(now - offset),
+			channelId,
+			completed: true,
+			completedAt: now,
+			declined: true,
+			origin,
+		});
+		const rows = Array.from({ length: 4_000 }, (_, index) => fence(60_000 + index));
+		expect(Buffer.byteLength(JSON.stringify(rows), "utf8")).toBeGreaterThan(512 * 1024);
+		await writeFile(path, JSON.stringify(rows));
+		const outbox = new ImageOutbox(path);
+		const { origin: _origin, ...compact } = fence(1_000);
+		await outbox.put(fence(1_000));
+		expect(await outbox.get(compact.messageId)).toEqual(compact);
+		expect(await outbox.get(rows[0]!.messageId)).toEqual(rows[0]);
+		expect(JSON.parse(await readFile(path, "utf8"))).toHaveLength(4_001);
+	} finally {
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
 test("a first-seen preflight-declined image keeps its fence across restore when policy changes", async () => {
 	const home = await mkdtemp(join(tmpdir(), "discord-image-preflight-fence-restore-"));
 	const cleanupTimers = trackTimers();

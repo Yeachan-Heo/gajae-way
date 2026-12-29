@@ -468,12 +468,13 @@ export class ImageOutbox {
 						throw new ImageOutboxCapacityError();
 				}
 			}
-			if (existing !== undefined && entry.completed === true && entry.declined === true) {
+			if (entry.completed === true && entry.declined === true) {
 				const usage = declinedFenceUsage(pruned, entry.channelId);
 				if (usage.channel.bytes > MAX_DECLINED_BYTES_PER_CHANNEL || usage.total.bytes > MAX_DECLINED_BYTES) {
-					// Completion can carry origin metadata resolved after admission. Keep the
-					// fence but compact optional evidence rather than bypassing the byte budget.
-					entries[index] = compactDeclinedFence(entry);
+					// Completion can carry origin metadata resolved after admission, and a
+					// first-seen preflight decline never passes admission at all. Refusing the
+					// fence would stall the channel, so keep it without its optional evidence.
+					entries[index === -1 ? entries.length - 1 : index] = compactDeclinedFence(entry);
 					pruned = pruneEntries(entries);
 				}
 			}
