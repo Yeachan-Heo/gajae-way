@@ -3189,8 +3189,8 @@ describe("spawn dispatch", () => {
 			await writeFile(join(repo, "package.json"), "{}");
 			const runCommand = async (argv: readonly string[]) => {
 				const joined = argv.join(" ");
-				if (joined.includes("config --get user.name")) return { exitCode: 0, stdout: "CLI Tester\n" };
-				if (joined.includes("config --get user.email")) return { exitCode: 0, stdout: "cli@example.com\n" };
+				if (joined.includes("config --global --get user.name")) return { exitCode: 0, stdout: "CLI Tester\n" };
+				if (joined.includes("config --global --get user.email")) return { exitCode: 0, stdout: "cli@example.com\n" };
 				if (argv[0] === "which") return { exitCode: 1, stdout: "" };
 				if (joined.includes("remote get-url")) return { exitCode: 0, stdout: "git@github.com:owner/demo-repo.git\n" };
 				if (joined.includes("branch --show-current")) return { exitCode: 0, stdout: "main\n" };
