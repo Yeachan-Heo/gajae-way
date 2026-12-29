@@ -64,6 +64,8 @@ export interface RecoveryAttemptRecord {
 	readonly attempts: number;
 	/** Subset of `attempts` classified `terminal-message`; only these can reach discard. */
 	readonly terminalAttempts: number;
+	/** Epoch ms of the first failure; absent on records written before it was tracked. */
+	readonly firstAt?: number;
 	readonly seq: number;
 	readonly summary: string;
 }
@@ -405,6 +407,7 @@ function readAttempts(entries: unknown): Record<string, RecoveryAttemptRecord> {
 				conversationId: entry.conversationId,
 				attempts: typeof entry.attempts === "number" ? entry.attempts : 0,
 				terminalAttempts: typeof entry.terminalAttempts === "number" ? entry.terminalAttempts : 0,
+				...(typeof entry.firstAt === "number" ? { firstAt: entry.firstAt } : {}),
 				seq: typeof entry.seq === "number" && Number.isSafeInteger(entry.seq) ? entry.seq : 0,
 				summary: typeof entry.summary === "string" ? entry.summary : "",
 			};
@@ -547,6 +550,7 @@ export function recordAttempt(
 			conversationId,
 			attempts: (previous?.attempts ?? 0) + 1,
 			terminalAttempts: (previous?.terminalAttempts ?? 0) + (classification === "terminal-message" ? 1 : 0),
+			firstAt: previous?.firstAt ?? Date.now(),
 			seq: previous?.seq ?? sequence,
 			summary,
 		},

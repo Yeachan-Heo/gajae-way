@@ -2643,6 +2643,63 @@ test("a preflight-declined image records context without preparing and retries a
 	}
 }, 12_000);
 
+for (const { name, error, advanceMs } of [
+	{ name: "definitively refused", error: ["payload_too_large", "too large"], advanceMs: 0 },
+	{ name: "unrecordable for 24 hours", error: ["verb_failed", "refused"], advanceMs: 25 * 60 * 60 * 1000 },
+] as const) {
+	test(`a declined image context ${name} is dead-lettered and releases later messages`, async () => {
+		const home = await mkdtemp(join(tmpdir(), "discord-image-declined-context-refused-"));
+		const held = holdRetryTimers();
+		const cursorPath = join(home, "recovery-cursor.json");
+		const outboxPath = join(home, "image-outbox.json");
+		const channelId = "declined-context-refused";
+		const id = snowflakeFromTimestamp(Date.now() - 60_000);
+		const message = { ...dmMessage(id, channelId, true), channel: { id: channelId, name: "general" } };
+		const requests: Array<{ verb: string; params: any }> = [];
+		const realNow = Date.now;
+		try {
+			await writeFile(outboxPath, "[]\n");
+			const adapter = gateway(
+				cursorPath,
+				async () => ({ messages: { fetch: async () => [] } }),
+				requests,
+				{},
+				async (verb) => {
+					if (verb === "chat.send") throw new ProtocolError(error[0], error[1]);
+					return { engaged: false, turnId: null };
+				},
+				async () => ({ images: [image], notice: "" }),
+				true,
+				"unused-socket",
+				async () => {},
+				async () => ({ engaged: false }),
+			);
+			const engagement = decideInbound(message as never, bot, {});
+			expect(engagement).toBeDefined();
+			const initial = adapter.processImage(message as never, engagement!);
+			let released = false;
+			const waiter = adapter.waitForImage(message as never, initial).then(() => {
+				released = true;
+			});
+			expect(await bounded(initial)).toBe("unavailable");
+			expect(await bounded(adapter.processImage(message as never, engagement!))).toBe("unavailable");
+			expect(released).toBe(false);
+			await adapter.cursorsFlushed;
+			expect((await loadRecoveryCursors(cursorPath)).attempts[id]?.firstAt).toBeGreaterThan(0);
+			Date.now = () => realNow() + advanceMs;
+			expect(await bounded(adapter.processImage(message as never, engagement!))).toBe("skip");
+			await bounded(waiter);
+			expect(requests.filter((entry) => entry.verb === "chat.send")).toHaveLength(3);
+			await adapter.cursorsFlushed;
+			expect(await readFile(cursorPath, "utf8")).toContain("declined image context refused");
+		} finally {
+			Date.now = realNow;
+			held.cleanup();
+			await rm(home, { recursive: true, force: true });
+		}
+	}, 12_000);
+}
+
 test("recovery keeps the cursor behind a declined image whose context record fails", async () => {
 	const home = await mkdtemp(join(tmpdir(), "discord-image-declined-context-cursor-"));
 	const cleanupTimers = trackTimers();

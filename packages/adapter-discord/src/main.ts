@@ -3223,10 +3223,21 @@ export class ReconnectingGateway {
 					})
 				)
 					return "unavailable";
+				await this.ensureCursors();
 				await this.rememberInboundDm(sourceOrigin);
 				await this.cursorsFlushed;
 				const recorded = await this.recordDeclinedImageContext(message, entry?.origin ?? sourceOrigin, engagement);
 				if (!recorded) {
+					// Bounded like any other image send (definitive refusals, then 24 hours);
+					// otherwise it would hold later messages and the recovery cursor forever.
+					const ledger = this.#cursors?.attempts[message.id];
+					const failingForMs = ledger?.firstAt === undefined ? 0 : Date.now() - ledger.firstAt;
+					if ((ledger?.terminalAttempts ?? 0) >= RECOVERY_MAX_ATTEMPTS || failingForMs >= IMAGE_INTENT_MAX_AGE_MS) {
+						const summary = `declined image context refused: ${ledger?.summary ?? "terminal rejection"}`;
+						if (entry && !entry.completed && !entry.terminal) return this.terminateImage(entry, summary, true);
+						await this.rejectImageAdmission(message.id, channelId, summary);
+						return "skip";
+					}
 					if (entry && !entry.completed && !entry.terminal) return this.deferImageFailure(entry);
 					return "unavailable";
 				}
