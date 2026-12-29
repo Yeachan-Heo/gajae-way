@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.7.1] - 2026-12-30
+
+### Features
+- **onboarding**: Add one-line standalone binary installer (`scripts/install.sh`) installing `gajaeway`, `gajaeway-gateway`, and channel adapters (`adapter-slack`, `adapter-discord`, `adapter-telegram`) from GitHub Releases (#1095)
+- **cli**: Add `gajaeway up` / `gajaeway down` single-command employee launcher & clean shutdown (auto-runs setup, scans the workspace via `gajaeway spawn`, starts broker + daemon + configured channel adapters, persists managed PIDs, and prints live readiness status) (#1095)
+- **cli**: Add `gajaeway spawn` deterministic workspace scanner that detects stack, docs, git history, and existing memory to generate an initial `MEMORY.md` employee onboarding profile (#1095)
+- **docs**: Streamline `README.md` and `README.ko.md` Quick Start around the 2-line `install.sh` + `gajaeway up` onboarding flow (#1095)
+
 ## [0.7.0] - 2026-12-29
 
 ### Upgrade notes

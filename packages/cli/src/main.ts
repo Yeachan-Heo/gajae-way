@@ -90,6 +90,8 @@ import {
 	serviceUsage,
 } from "./services";
 import { type RunSetupOptions, runSetup } from "./setup";
+import { type RunSpawnOptions, runSpawn } from "./spawn";
+import { type DownOptions, runDown, runUp, type UpOptions } from "./up";
 import { parseUpdateArgs, readPinnedGjcVersion, renderUpdate, runUpdate, type UpdateDeps } from "./update";
 import { parseWorkAnswersArgs } from "./work-answers";
 
@@ -190,10 +192,13 @@ export const COMMANDS = [
 	"update",
 	"setup",
 	"connect",
+	"spawn",
+	"up",
+	"down",
 ] as const;
 
 export const CLI_USAGE =
-	"usage: gajaeway [--version] [--socket PATH] status [--ready]|healthcheck [--dry-run] [--json] [--timeout-ms N]|shutdown|chat|daemon run|sessions list [--json] [--fields a,b,c] [--limit N] [--offset N]|sessions inspect <originKey-or-index>|memory audit|memory search <query>|monitors ... (settle <eventId>|retry <eventId>|test <id> [--type T] [--payload J] [--wait[=SECONDS]])|work run|start <name> [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--notify originKey (start only)] [--successor-of NAME --source-op REF --source-session ID --acknowledge-unresolved (start only; requires --repo and --base FULL_SHA; no --cwd/--resume)] <text>|work status <name> [--github-auth | --progress [--limit N] [--json]]|work steer <name> <text>|work retire [--force] <name>|work retire --all-dead|work jobs [--limit N] [--offset N]|ops backup <path>|ops deliveries [--since ISO] [--state S] [--limit N] [--json]|ops redeliver <deliveryId>|ops redeliver --since <iso>|ops cycle [--limit N] [--offset N] [--wait SECONDS] [--json]|ops integrity|ops restart-stack [--status|--recover --confirm-service-manager-settled]|services install|repair --bin-dir DIR [--launch-agents-dir DIR] [--unit-dir DIR] [--platform darwin|linux]|migrate [--source PATH] [--target PATH] [--dry-run]|update [--check] [--force] [--bin-dir DIR] [--no-restart]|setup [--from-env] [--adapters discord,slack,telegram] [--owner ID] [--discord-app-id ID] [--open]|setup --slack-manifest [--name NAME] [--relay-url URL] [--json] [--open]|setup --status|setup --broker-agent [--from DIR]|connect slack [--relay-url URL] [--engine gjc|agy] [--owner ID] [--no-browser] (work run waits for a response; caller timeout does not end the attempt); cron timezone is an IANA zone and defaults to the gateway host's local timezone";
+	"usage: gajaeway [--version] [--socket PATH] status [--ready]|healthcheck [--dry-run] [--json] [--timeout-ms N]|shutdown|chat|daemon run|sessions list [--json] [--fields a,b,c] [--limit N] [--offset N]|sessions inspect <originKey-or-index>|memory audit|memory search <query>|monitors ... (settle <eventId>|retry <eventId>|test <id> [--type T] [--payload J] [--wait[=SECONDS]])|work run|start <name> [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--notify originKey (start only)] [--successor-of NAME --source-op REF --source-session ID --acknowledge-unresolved (start only; requires --repo and --base FULL_SHA; no --cwd/--resume)] <text>|work status <name> [--github-auth | --progress [--limit N] [--json]]|work steer <name> <text>|work retire [--force] <name>|work retire --all-dead|work jobs [--limit N] [--offset N]|ops backup <path>|ops deliveries [--since ISO] [--state S] [--limit N] [--json]|ops redeliver <deliveryId>|ops redeliver --since <iso>|ops cycle [--limit N] [--offset N] [--wait SECONDS] [--json]|ops integrity|ops restart-stack [--status|--recover --confirm-service-manager-settled]|services install|repair --bin-dir DIR [--launch-agents-dir DIR] [--unit-dir DIR] [--platform darwin|linux]|migrate [--source PATH] [--target PATH] [--dry-run]|update [--check] [--force] [--bin-dir DIR] [--no-restart]|setup [--from-env] [--engine gjc|agy] [--adapters discord,slack,telegram] [--owner ID] [--discord-app-id ID] [--open]|setup --slack-manifest [--name NAME] [--relay-url URL] [--json] [--open]|setup --status|setup --broker-agent [--from DIR]|connect slack [--relay-url URL] [--engine gjc|agy] [--owner ID] [--no-browser]|spawn [--scan-dir DIR]... [--name NAME] [--lang en|ko] [--dry-run] [--force] [--json]|up [--engine gjc|agy] [--adapters slack,discord,telegram] [--owner ID] [--open] [--skip-setup] [--skip-spawn]|down (work run waits for a response; caller timeout does not end the attempt); cron timezone is an IANA zone and defaults to the gateway host's local timezone";
 
 /** Usage errors exit 2, as `gajaeway-gateway` does; 1 stays a runtime failure. */
 export const USAGE_EXIT_CODE = 2;
@@ -325,6 +330,12 @@ export interface MainOptions {
 	readonly setup?: Pick<RunSetupOptions, "fetch" | "prompter" | "env" | "binDir" | "runBrokerAgent" | "openUrl">;
 	/** Test seams for `connect`: the relay fetch, browser opener, and poll timing. */
 	readonly connect?: Pick<RunConnectOptions, "fetch" | "env" | "openUrl" | "sleep" | "pollIntervalMs" | "log">;
+	/** Test seams for `spawn`: workspace scanner command runner and logger. */
+	readonly spawn?: Omit<RunSpawnOptions, "home">;
+	/** Test seams for `up`: setup/spawn runners, probe, and detached process launcher. */
+	readonly up?: Omit<UpOptions, "home" | "socket">;
+	/** Test seams for `down`: gateway shutdown and PID signaler. */
+	readonly down?: Omit<DownOptions, "home" | "socket">;
 	/** Test seams for `ops restart-stack`; the real path spawns the service manager. */
 	readonly restartStack?: {
 		readonly launch?: Omit<LaunchRestartOptions, "home">;
@@ -2271,6 +2282,29 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 			case "connect": {
 				// Socket-free: connects a chat platform via hosted OAuth relay before gateway startup.
 				await runConnect(parsed.rest, { home: homeForEnvironment(process.env), ...options.connect });
+				break;
+			}
+			case "spawn": {
+				// Socket-free: scans the owner's local workspace and initializes employee files.
+				await runSpawn(parsed.rest, { home: homeForEnvironment(process.env), ...options.spawn });
+				break;
+			}
+			case "up": {
+				// One-command setup, employee spawn, and detached broker/daemon/adapter launch.
+				await runUp(parsed.rest, {
+					home: homeForEnvironment(process.env),
+					socket: parsed.socket,
+					...options.up,
+				});
+				break;
+			}
+			case "down": {
+				if (parsed.rest.length !== 0) throw new Error("usage: gajaeway down");
+				await runDown({
+					home: homeForEnvironment(process.env),
+					socket: parsed.socket,
+					...options.down,
+				});
 				break;
 			}
 			default:

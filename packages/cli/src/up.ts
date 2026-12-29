@@ -1,133 +1,662 @@
-import { access } from "node:fs/promises";
-import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { openSync } from "node:fs";
+import { access, chmod, constants as fsConstants, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
 import { GajaewayClient } from "@gajae-gateway/sdk";
-import type { RunSetupOptions } from "./setup";
-import { enabledAdapters, runSetup } from "./setup";
+import { enabledAdapters, type RunSetupOptions, runSetup, SETUP_ENGINES, type SetupEngine, SetupError } from "./setup";
+import { type RunSpawnOptions, runSpawn } from "./spawn";
+
+export const UP_USAGE =
+	"usage: gajaeway up [--engine gjc|agy] [--adapters slack,discord,telegram] [--owner ID[,ID...]] [--discord-app-id ID] [--from-env] [--open] [--skip-setup] [--skip-spawn] [--name NAME] [--lang en|ko] [--bin-dir DIR] [--timeout-ms N]";
+
+export interface ParsedUpArgs {
+	readonly engine?: SetupEngine;
+	readonly adapters?: string;
+	readonly owners: readonly string[];
+	readonly discordAppId?: string;
+	readonly fromEnv: boolean;
+	readonly open: boolean;
+	readonly skipSetup: boolean;
+	readonly skipSpawn: boolean;
+	readonly employeeName?: string;
+	readonly lang?: "en" | "ko";
+	readonly binDir?: string;
+	readonly timeoutMs: number;
+}
+
+export interface UpSpawnSpec {
+	readonly cmd: string;
+	readonly args: readonly string[];
+	readonly env: NodeJS.ProcessEnv;
+	readonly logPath: string;
+	readonly cwd: string;
+}
+
+export interface TrackedUpProcess {
+	readonly role: string;
+	readonly pid: number;
+	readonly cmd: string;
+	readonly startedAt: string;
+	/** OS-provided process start identity captured at launch (boot id + start ticks on Linux, lstart on Unix ps). */
+	readonly startIdentity?: string;
+}
 
 export interface UpOptions extends Omit<RunSetupOptions, "home"> {
 	readonly home: string;
 	readonly socket?: string;
-	/** Skip the setup check and assume config exists. */
+	readonly cwd?: string;
+	readonly execPath?: string;
+	/** Skip the setup check and assume config exists (can also be passed as `--skip-setup`). */
 	readonly skipSetup?: boolean;
-	/** Spawn runner for tests; defaults to Bun.spawn */
-	readonly spawn?: (cmd: string, args: string[], opts?: { cwd?: string }) => unknown;
+	/** Skip auto-running `gajaeway spawn` when `SOUL.md` is missing. */
+	readonly skipSpawn?: boolean;
+	/** Override daemon readiness poll timeout in ms (default 15,000). */
+	readonly timeoutMs?: number;
+	/** Override delay after starting broker before starting daemon (default 800ms). */
+	readonly brokerSettleMs?: number;
+	/** Override readiness probe interval (default 250ms). */
+	readonly pollIntervalMs?: number;
+	/** Test seam for running setup. */
+	readonly runSetupFn?: (args: readonly string[], options: RunSetupOptions) => Promise<void>;
+	/** Test seam for running employee spawn. */
+	readonly runSpawnFn?: (args: readonly string[], options: RunSpawnOptions) => Promise<unknown>;
+	/** Test seam for probing whether the gateway daemon socket is ready. */
+	readonly probeGateway?: (socketPath: string) => Promise<boolean>;
+	/** Test seam for spawning detached background processes; returns the child PID when known. */
+	readonly spawnDetached?: (spec: UpSpawnSpec) => Promise<number | undefined> | number | undefined;
+	/** Test seam for reading an OS process start identity (used to detect PID reuse). */
+	readonly readProcessStartIdentity?: (pid: number) => Promise<string | undefined> | string | undefined;
+	/** Test seam for verifying a persisted PID still belongs to its recorded gajae-way process. */
+	readonly verifyProcess?: (proc: TrackedUpProcess) => Promise<boolean> | boolean;
+	/** Test seam for sleeping. */
+	readonly sleep?: (ms: number) => Promise<void>;
 }
 
-/**
- * `gajaeway up`: One-command setup and start for first-time users.
- *
- * Checks for existing config.json; if missing, runs interactive setup.
- * Then starts the gateway daemon and enabled adapters in the background.
- * Reports the gateway status and how to stop it.
- */
-export async function runUp(options: UpOptions): Promise<void> {
-	const log = options.log ?? ((line: string) => console.log(line));
-	const configPath = join(options.home, "config.json");
+export interface DownOptions {
+	readonly home: string;
+	readonly socket?: string;
+	readonly log?: (line: string) => void;
+	/** Test seam for sending graceful `gateway.shutdown` over the daemon socket. */
+	readonly shutdownGateway?: (socketPath: string) => Promise<boolean>;
+	/** Test seam for reading an OS process start identity (used to detect PID reuse). */
+	readonly readProcessStartIdentity?: (pid: number) => Promise<string | undefined> | string | undefined;
+	/** Test seam for verifying a persisted PID still belongs to its recorded gajae-way process. */
+	readonly verifyProcess?: (proc: TrackedUpProcess) => Promise<boolean> | boolean;
+	/** Test seam for sending signals to tracked PIDs. */
+	readonly killPid?: (pid: number, signal: NodeJS.Signals) => void;
+}
 
-	// Check if setup is needed
-	if (!options.skipSetup) {
-		let exists = false;
-		try {
-			await access(configPath);
-			exists = true;
-		} catch {
-			// File does not exist
-		}
+export interface DownResult {
+	readonly daemonStopped: boolean;
+	readonly stoppedPids: readonly TrackedUpProcess[];
+}
 
-		if (!exists) {
-			log("No configuration found. Running setup...\n");
-			try {
-				// Run setup in default (interactive) mode
-				await runSetup([], {
-					home: options.home,
-					env: options.env,
-					fetch: options.fetch,
-					prompter: options.prompter,
-					log,
-				});
-			} catch (error) {
-				const message = error instanceof Error ? error.message : String(error);
-				log(`Setup failed: ${message}`);
-				throw error;
+export interface UpResult {
+	readonly alreadyRunning: boolean;
+	readonly ranSetup: boolean;
+	readonly ranSpawn: boolean;
+	readonly adapters: readonly string[];
+	readonly logsDir: string;
+	readonly gatewayBinary: string;
+}
+
+const DEFAULT_UP_TIMEOUT_MS = 15_000;
+const DEFAULT_BROKER_SETTLE_MS = 800;
+const DEFAULT_POLL_INTERVAL_MS = 250;
+
+export function parseUpArgs(args: readonly string[]): ParsedUpArgs {
+	let engine: SetupEngine | undefined;
+	let adapters: string | undefined;
+	const owners: string[] = [];
+	let discordAppId: string | undefined;
+	let fromEnv = false;
+	let open = false;
+	let skipSetup = false;
+	let skipSpawn = false;
+	let employeeName: string | undefined;
+	let lang: "en" | "ko" | undefined;
+	let binDir: string | undefined;
+	let timeoutMs = DEFAULT_UP_TIMEOUT_MS;
+
+	for (let i = 0; i < args.length; i++) {
+		const flag = args[i] as string;
+		if (flag === "--open") {
+			open = true;
+		} else if (flag === "--from-env") {
+			fromEnv = true;
+		} else if (flag === "--skip-setup") {
+			skipSetup = true;
+		} else if (flag === "--skip-spawn") {
+			skipSpawn = true;
+		} else if (flag === "--engine") {
+			const value = args[++i]?.trim();
+			if (!value || !(SETUP_ENGINES as readonly string[]).includes(value)) {
+				throw new SetupError(`--engine expects one of ${SETUP_ENGINES.join(", ")}\n${UP_USAGE}`);
 			}
-
-			log("\n✓ Configuration saved.\n");
+			engine = value as SetupEngine;
+		} else if (flag === "--adapters") {
+			const value = args[++i]?.trim();
+			if (!value || value.startsWith("--")) throw new SetupError(`--adapters expects a value\n${UP_USAGE}`);
+			adapters = value;
+		} else if (flag === "--owner") {
+			const value = args[++i]?.trim();
+			if (!value || value.startsWith("--")) throw new SetupError(`--owner expects an ID\n${UP_USAGE}`);
+			owners.push(value);
+		} else if (flag === "--discord-app-id") {
+			const value = args[++i]?.trim();
+			if (!value || value.startsWith("--")) throw new SetupError(`--discord-app-id expects an ID\n${UP_USAGE}`);
+			discordAppId = value;
+		} else if (flag === "--name") {
+			const value = args[++i]?.trim();
+			if (!value || value.startsWith("--")) throw new SetupError(`--name expects a name\n${UP_USAGE}`);
+			employeeName = value;
+		} else if (flag === "--lang") {
+			const value = args[++i]?.trim();
+			if (value !== "en" && value !== "ko") throw new SetupError(`--lang expects en or ko\n${UP_USAGE}`);
+			lang = value;
+		} else if (flag === "--bin-dir") {
+			const value = args[++i]?.trim();
+			if (!value || value.startsWith("--")) throw new SetupError(`--bin-dir expects a directory\n${UP_USAGE}`);
+			binDir = value;
+		} else if (flag === "--timeout-ms") {
+			const raw = args[++i];
+			const parsed = raw ? Number.parseInt(raw, 10) : Number.NaN;
+			if (!Number.isFinite(parsed) || parsed < 1_000) {
+				throw new SetupError(`--timeout-ms expects an integer >= 1000\n${UP_USAGE}`);
+			}
+			timeoutMs = parsed;
+		} else {
+			throw new SetupError(`unknown up option: ${flag}\n${UP_USAGE}`);
 		}
 	}
 
-	// Check gateway status
-	const socket = options.socket ?? `${options.home}/gateway.sock`;
-	let isRunning = false;
+	return {
+		...(engine ? { engine } : {}),
+		...(adapters ? { adapters } : {}),
+		owners,
+		...(discordAppId ? { discordAppId } : {}),
+		fromEnv,
+		open,
+		skipSetup,
+		skipSpawn,
+		...(employeeName ? { employeeName } : {}),
+		...(lang ? { lang } : {}),
+		...(binDir ? { binDir } : {}),
+		timeoutMs,
+	};
+}
 
+async function isExecutableFile(filePath: string): Promise<boolean> {
 	try {
-		const client = await GajaewayClient.connectSocket(socket);
+		await access(filePath, fsConstants.X_OK);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+async function fileExists(filePath: string): Promise<boolean> {
+	try {
+		await access(filePath);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Resolves a sibling gajae-way executable in priority order:
+ * 1. Explicit `--bin-dir` or `GAJAEWAY_BIN_DIR`
+ * 2. Sibling of the currently running compiled `gajaeway` binary (`process.execPath`)
+ * 3. Local source checkout `dist/<name>`
+ * 4. Bare binary name resolved from `PATH`
+ */
+export async function resolveGajaewayBinary(
+	name: string,
+	options: {
+		readonly binDir?: string;
+		readonly env?: NodeJS.ProcessEnv;
+		readonly execPath?: string;
+		readonly cwd?: string;
+	} = {},
+): Promise<string> {
+	const candidates: string[] = [];
+	const explicitDir = options.binDir?.trim() || options.env?.GAJAEWAY_BIN_DIR?.trim();
+	if (explicitDir) candidates.push(join(resolve(explicitDir), name));
+
+	const execPath = options.execPath ?? process.execPath;
+	if (execPath && basename(execPath) === "gajaeway") {
+		candidates.push(join(dirname(execPath), name));
+	}
+
+	const cwd = options.cwd ?? process.cwd();
+	candidates.push(join(cwd, "dist", name));
+
+	for (const candidate of candidates) {
+		if (await isExecutableFile(candidate)) return candidate;
+	}
+	return name;
+}
+
+async function defaultProbeGateway(socketPath: string): Promise<boolean> {
+	try {
+		const client = await GajaewayClient.connectSocket(socketPath, {
+			requestTimeoutMs: 2_000,
+			negotiationTimeoutMs: 2_000,
+		});
 		try {
 			await client.status();
-			isRunning = true;
+			return true;
 		} finally {
 			await client.close();
 		}
 	} catch {
-		// Gateway is not running; we'll try to start it
+		return false;
 	}
+}
 
-	if (isRunning) {
-		log("✓ Gateway is already running.");
-		const adapters = await enabledAdapters(options.home);
-		log(`✓ Enabled adapters: ${adapters.join(", ")}`);
-		log("\nYou can now:");
-		log("  • Send a message to your bot on Discord/Slack/Telegram");
-		log("  • View status: gajaeway ops cycle");
-		log("  • Search memory: gajaeway memory search <query>");
-		log("\nStop with: gajaeway shutdown");
-	} else {
-		// Try to start the gateway and adapters
-		log("Starting gateway and adapters...");
+function defaultSpawnDetached(spec: UpSpawnSpec): number | undefined {
+	const logFd = openSync(spec.logPath, "a", 0o600);
+	const child = Bun.spawn([spec.cmd, ...spec.args], {
+		cwd: spec.cwd,
+		env: spec.env,
+		stdin: "ignore",
+		stdout: logFd,
+		stderr: logFd,
+		detached: true,
+	});
+	child.unref();
+	return typeof child.pid === "number" && child.pid > 0 ? child.pid : undefined;
+}
 
-		// Detect if we're in the source checkout (has dist/gajaeway-gateway)
-		// vs. running from installed binaries
-		const isSourceCheckout = await access(join(options.home, "..", "..", "dist", "gajaeway-gateway"))
-			.then(() => true)
-			.catch(() => false);
+const UP_PIDS_FILENAME = "up-pids.json";
 
-		const spawn = options.spawn ?? ((cmd: string, args: string[]) => Bun.spawn([cmd, ...args]));
+async function writeTrackedPids(home: string, processes: readonly TrackedUpProcess[]): Promise<void> {
+	const target = join(home, UP_PIDS_FILENAME);
+	const tmp = join(home, `.${UP_PIDS_FILENAME}.tmp-${randomUUID()}`);
+	await writeFile(tmp, `${JSON.stringify({ processes }, null, "\t")}\n`, { mode: 0o600 });
+	await chmod(tmp, 0o600);
+	await rename(tmp, target);
+}
 
+async function persistTrackedPids(home: string, processes: readonly TrackedUpProcess[]): Promise<void> {
+	if (processes.length === 0) {
+		await rm(join(home, UP_PIDS_FILENAME), { force: true });
+		return;
+	}
+	await writeTrackedPids(home, processes);
+}
+
+async function readTrackedPids(home: string): Promise<TrackedUpProcess[]> {
+	try {
+		const raw = await readFile(join(home, UP_PIDS_FILENAME), "utf8");
+		const parsed = JSON.parse(raw) as { processes?: unknown };
+		if (!Array.isArray(parsed.processes)) return [];
+		return parsed.processes.filter(
+			(item): item is TrackedUpProcess =>
+				typeof item === "object" &&
+				item !== null &&
+				typeof (item as TrackedUpProcess).role === "string" &&
+				typeof (item as TrackedUpProcess).pid === "number" &&
+				Number.isInteger((item as TrackedUpProcess).pid) &&
+				(item as TrackedUpProcess).pid > 1 &&
+				typeof (item as TrackedUpProcess).cmd === "string" &&
+				((item as TrackedUpProcess).startIdentity === undefined ||
+					typeof (item as TrackedUpProcess).startIdentity === "string"),
+		);
+	} catch {
+		return [];
+	}
+}
+
+function parseLinuxStartTime(stat: string): string | undefined {
+	const closingParen = stat.lastIndexOf(")");
+	if (closingParen < 0) return undefined;
+	const fields = stat
+		.slice(closingParen + 1)
+		.trim()
+		.split(/\s+/);
+	return fields[19];
+}
+
+/**
+ * Reads an OS-level start identity for `pid` that changes when the PID is reused
+ * (Linux boot id + start ticks from `/proc/<pid>/stat`, or `ps lstart` elsewhere).
+ */
+async function readProcessStartIdentity(pid: number): Promise<string | undefined> {
+	if (process.platform === "linux") {
 		try {
-			// Start gateway daemon
-			// Use bun packages/gateway/src/main.ts if in source checkout, else use binary
-			const gatewayCmd = isSourceCheckout ? "bun" : "gajaeway-gateway";
-			const gatewayArgs = isSourceCheckout ? ["packages/gateway/src/main.ts", "daemon"] : ["daemon"];
-
-			const gatewayProcess = spawn(gatewayCmd, gatewayArgs, { cwd: process.cwd() });
-
-			// Give gateway a moment to start
-			await new Promise((resolve) => setTimeout(resolve, 2000));
-
-			// Start enabled adapters
-			const adapters = await enabledAdapters(options.home);
-			for (const adapter of adapters) {
-				const adapterCmd = isSourceCheckout ? "dist/gajaeway-" + adapter : "gajaeway-" + adapter;
-				const adapterProcess = spawn(adapterCmd, [], { cwd: process.cwd() });
-				// Don't wait for adapter; let it run in background
-			}
-
-			log("\n✓ Gateway started.");
-			if (adapters.length > 0) {
-				log(`✓ Adapters started: ${adapters.join(", ")}`);
-			}
-
-			log("\nYou can now:");
-			log("  • Send a message to your bot on Discord/Slack/Telegram");
-			log("  • View status: gajaeway ops cycle");
-			log("  • Search memory: gajaeway memory search <query>");
-			log("\nStop with: gajaeway shutdown");
-		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			log(`Failed to start services: ${message}`);
-			log("\nAlternative: start manually in separate terminals:");
-			log("  Terminal 1: bun packages/gateway/src/main.ts daemon");
-			log("  Terminal 2: dist/gajaeway-discord");
-			throw error;
+			const [stat, bootId] = await Promise.all([
+				readFile(`/proc/${pid}/stat`, "utf8"),
+				readFile("/proc/sys/kernel/random/boot_id", "utf8"),
+			]);
+			const startTime = parseLinuxStartTime(stat);
+			const boot = bootId.trim();
+			if (startTime !== undefined && boot.length > 0) return `linux:${boot}:${startTime}`;
+		} catch {
+			// Fall through to ps for environments without /proc.
 		}
 	}
+	try {
+		const child = Bun.spawn(["ps", "-p", String(pid), "-o", "lstart="], {
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "ignore",
+			env: { ...process.env, LC_ALL: "C" },
+		});
+		const [stdout, exitCode] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+		if (exitCode !== 0) return undefined;
+		const start = stdout.trim();
+		return start.length > 0 ? `ps:${start}` : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+async function defaultVerifyProcess(
+	proc: TrackedUpProcess,
+	readStartIdentity: (pid: number) => Promise<string | undefined> | string | undefined = readProcessStartIdentity,
+): Promise<boolean> {
+	if (!proc.startIdentity) return false;
+	let currentIdentity: string | undefined;
+	try {
+		currentIdentity = await readStartIdentity(proc.pid);
+	} catch {
+		return false;
+	}
+	if (!currentIdentity || currentIdentity !== proc.startIdentity) return false;
+	try {
+		const child = Bun.spawn(["ps", "-p", String(proc.pid), "-o", "command="], {
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "ignore",
+		});
+		const [stdout, exitCode] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+		if (exitCode !== 0) return false;
+		const cmdline = stdout.trim();
+		if (cmdline.length === 0) return false;
+		const binName = basename(proc.cmd);
+		if (binName.length > 0 && !cmdline.includes(binName)) return false;
+		if (proc.role === "broker" && !/\bbroker\b/.test(cmdline)) return false;
+		if (proc.role === "daemon" && !/\bdaemon\b/.test(cmdline)) return false;
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+async function defaultShutdownGateway(socketPath: string): Promise<boolean> {
+	try {
+		const client = await GajaewayClient.connectSocket(socketPath, {
+			requestTimeoutMs: 5_000,
+			negotiationTimeoutMs: 2_000,
+		});
+		try {
+			await client.request("gateway.shutdown", {});
+			return true;
+		} finally {
+			await client.close();
+		}
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * `gajaeway up`: One-command onboarding and startup for first-time and returning users.
+ *
+ * 1. Runs `gajaeway setup` if `config.json` is missing (forwarding `--engine`, `--open`, etc.).
+ * 2. Runs `gajaeway spawn` if `workspace/SOUL.md` is missing so the employee starts with tailored persona files.
+ * 3. Starts `gajaeway-gateway broker`, `gajaeway-gateway daemon`, and all enabled adapters in detached mode
+ *    with logs under `$GAJAEWAY_HOME/logs/`, waiting until the gateway socket reports healthy.
+ */
+export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: UpOptions): Promise<UpResult> {
+	const cliArgs: readonly string[] = Array.isArray(args) ? args : [];
+	const options: UpOptions = Array.isArray(args) ? (maybeOptions as UpOptions) : (args as UpOptions);
+	const parsed = parseUpArgs(cliArgs);
+
+	const log = options.log ?? ((line: string) => console.log(line));
+	const env = options.env ?? process.env;
+	const cwd = options.cwd ?? process.cwd();
+	const sleep = options.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+	const probeGateway = options.probeGateway ?? defaultProbeGateway;
+	const spawnDetached = options.spawnDetached ?? defaultSpawnDetached;
+	const readStartIdentity = options.readProcessStartIdentity ?? readProcessStartIdentity;
+	const verifyProcess =
+		options.verifyProcess ?? ((proc: TrackedUpProcess) => defaultVerifyProcess(proc, readStartIdentity));
+	const setupRunner = options.runSetupFn ?? runSetup;
+	const spawnRunner = options.runSpawnFn ?? runSpawn;
+
+	const skipSetup = Boolean(options.skipSetup || parsed.skipSetup);
+	const skipSpawn = Boolean(options.skipSpawn || parsed.skipSpawn);
+	const timeoutMs = options.timeoutMs ?? parsed.timeoutMs;
+	const brokerSettleMs = options.brokerSettleMs ?? DEFAULT_BROKER_SETTLE_MS;
+	const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+	const binDir = parsed.binDir ?? options.binDir;
+
+	const configPath = join(options.home, "config.json");
+	const soulPath = join(options.home, "workspace", "SOUL.md");
+	const logsDir = join(options.home, "logs");
+
+	let ranSetup = false;
+	if (!skipSetup && !(await fileExists(configPath))) {
+		log("No configuration found. Running setup...\n");
+		const setupArgs: string[] = [];
+		if (parsed.fromEnv) setupArgs.push("--from-env");
+		if (parsed.engine) setupArgs.push("--engine", parsed.engine);
+		if (parsed.adapters) setupArgs.push("--adapters", parsed.adapters);
+		for (const owner of parsed.owners) setupArgs.push("--owner", owner);
+		if (parsed.discordAppId) setupArgs.push("--discord-app-id", parsed.discordAppId);
+		if (parsed.open) setupArgs.push("--open");
+		await setupRunner(setupArgs, {
+			home: options.home,
+			env,
+			fetch: options.fetch,
+			prompter: options.prompter,
+			openUrl: options.openUrl,
+			binDir,
+			runBrokerAgent: options.runBrokerAgent,
+			log,
+		});
+		ranSetup = true;
+		log("\n✓ Configuration saved.\n");
+	}
+
+	let ranSpawn = false;
+	if (!skipSpawn && !(await fileExists(soulPath))) {
+		const spawnArgs: string[] = [];
+		if (parsed.employeeName) spawnArgs.push("--name", parsed.employeeName);
+		if (parsed.lang) spawnArgs.push("--lang", parsed.lang);
+		await spawnRunner(spawnArgs, { home: options.home, env, cwd, log });
+		ranSpawn = true;
+	}
+
+	const gatewayBinary = await resolveGajaewayBinary("gajaeway-gateway", {
+		binDir,
+		env,
+		execPath: options.execPath,
+		cwd,
+	});
+	const socket = options.socket ?? join(options.home, "gateway.sock");
+	const adapters = await enabledAdapters(options.home);
+
+	if (await probeGateway(socket)) {
+		log("✓ gajae-way is already running.");
+		if (adapters.length > 0) log(`✓ Enabled adapters: ${adapters.join(", ")}`);
+		log("\nNext:");
+		log("  • Mention your employee in Slack, Discord, or Telegram");
+		log("  • Check status: gajaeway status");
+		log("  • Local chat:   gajaeway chat");
+		log("  • Stop stack:   gajaeway down");
+		return { alreadyRunning: true, ranSetup, ranSpawn, adapters, logsDir, gatewayBinary };
+	}
+
+	await mkdir(options.home, { recursive: true, mode: 0o700 });
+	await chmod(options.home, 0o700);
+	await mkdir(logsDir, { recursive: true, mode: 0o700 });
+	await chmod(logsDir, 0o700);
+
+	const childEnv: NodeJS.ProcessEnv = { ...env, GAJAEWAY_HOME: options.home };
+	// Reconcile any surviving detached processes (e.g. broker/adapters still alive after a daemon crash)
+	// so restarting the stack never drops ownership or spawns duplicates of already-running roles.
+	const trackedByRole = new Map<string, TrackedUpProcess>();
+	let discardedStale = false;
+	for (const prev of await readTrackedPids(options.home)) {
+		if (await verifyProcess(prev)) {
+			trackedByRole.set(prev.role, prev);
+		} else {
+			discardedStale = true;
+		}
+	}
+	if (discardedStale) {
+		await persistTrackedPids(options.home, [...trackedByRole.values()]);
+	}
+
+	const recordTracked = async (role: string, pid: number, cmd: string): Promise<void> => {
+		const startIdentity = await readStartIdentity(pid);
+		trackedByRole.set(role, {
+			role,
+			pid,
+			cmd,
+			startedAt: new Date().toISOString(),
+			...(startIdentity !== undefined ? { startIdentity } : {}),
+		});
+		await persistTrackedPids(options.home, [...trackedByRole.values()]);
+	};
+
+	log("Starting broker, gateway daemon, and adapters...");
+	if (!trackedByRole.has("broker")) {
+		const brokerPid = await spawnDetached({
+			cmd: gatewayBinary,
+			args: ["broker"],
+			env: childEnv,
+			logPath: join(logsDir, "broker.log"),
+			cwd,
+		});
+		if (brokerPid !== undefined) {
+			await recordTracked("broker", brokerPid, gatewayBinary);
+		}
+		if (brokerSettleMs > 0) await sleep(brokerSettleMs);
+	}
+
+	const daemonPid = await spawnDetached({
+		cmd: gatewayBinary,
+		args: ["daemon"],
+		env: childEnv,
+		logPath: join(logsDir, "daemon.log"),
+		cwd,
+	});
+	if (daemonPid !== undefined) {
+		await recordTracked("daemon", daemonPid, gatewayBinary);
+	}
+
+	const deadline = Date.now() + timeoutMs;
+	let ready = false;
+	while (Date.now() <= deadline) {
+		if (await probeGateway(socket)) {
+			ready = true;
+			break;
+		}
+		if (Date.now() >= deadline) break;
+		await sleep(Math.min(pollIntervalMs, Math.max(0, deadline - Date.now())));
+	}
+
+	if (!ready) {
+		throw new SetupError(
+			`gateway daemon did not become ready within ${timeoutMs}ms; inspect ${join(logsDir, "broker.log")} and ${join(logsDir, "daemon.log")} (run \`gajaeway down\` to clean up detached processes)`,
+		);
+	}
+
+	for (const adapter of adapters) {
+		const role = `adapter-${adapter}`;
+		if (trackedByRole.has(role)) continue;
+		const adapterBin = await resolveGajaewayBinary(`gajaeway-${adapter}`, {
+			binDir,
+			env,
+			execPath: options.execPath,
+			cwd,
+		});
+		const adapterPid = await spawnDetached({
+			cmd: adapterBin,
+			args: [],
+			env: childEnv,
+			logPath: join(logsDir, `adapter-${adapter}.log`),
+			cwd,
+		});
+		if (adapterPid !== undefined) {
+			await recordTracked(role, adapterPid, adapterBin);
+		}
+	}
+	if (trackedByRole.size > 0) {
+		await persistTrackedPids(options.home, [...trackedByRole.values()]);
+	}
+
+	log("\n✓ gajae-way is up!");
+	log(`  Home:     ${options.home}`);
+	log(`  Logs:     ${logsDir}`);
+	if (adapters.length > 0) {
+		log(`  Adapters: ${adapters.join(", ")}`);
+	} else {
+		log("  Adapters: none configured yet (run `gajaeway setup --open` to connect Slack/Discord/Telegram)");
+	}
+	log("\nNext:");
+	log("  • Mention your employee in Slack, Discord, or Telegram");
+	log("  • Check status: gajaeway status");
+	log("  • Local chat:   gajaeway chat");
+	log("  • Stop stack:   gajaeway down");
+
+	return { alreadyRunning: false, ranSetup, ranSpawn, adapters, logsDir, gatewayBinary };
+}
+
+/**
+ * `gajaeway down`: Stops the detached stack started by `gajaeway up`
+ * (graceful `gateway.shutdown` for the daemon plus SIGTERM for tracked adapters and broker).
+ */
+export async function runDown(options: DownOptions): Promise<DownResult> {
+	const log = options.log ?? ((line: string) => console.log(line));
+	const socket = options.socket ?? join(options.home, "gateway.sock");
+	const shutdownGateway = options.shutdownGateway ?? defaultShutdownGateway;
+	const readStartIdentity = options.readProcessStartIdentity ?? readProcessStartIdentity;
+	const verifyProcess =
+		options.verifyProcess ?? ((proc: TrackedUpProcess) => defaultVerifyProcess(proc, readStartIdentity));
+	const killPid = options.killPid ?? ((pid: number, signal: NodeJS.Signals) => process.kill(pid, signal));
+
+	const daemonStopped = await shutdownGateway(socket);
+	const tracked = await readTrackedPids(options.home);
+	const stoppedPids: TrackedUpProcess[] = [];
+
+	// Stop adapters first, then daemon (fallback if socket already closed), then broker last.
+	const ordered = [
+		...tracked.filter((p) => p.role.startsWith("adapter-")),
+		...tracked.filter((p) => p.role === "daemon"),
+		...tracked.filter((p) => p.role === "broker"),
+	];
+
+	for (const proc of ordered) {
+		if (!(await verifyProcess(proc))) continue;
+		try {
+			killPid(proc.pid, "SIGTERM");
+			stoppedPids.push(proc);
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException | undefined)?.code;
+			if (code !== "ESRCH") throw error;
+		}
+	}
+
+	await rm(join(options.home, UP_PIDS_FILENAME), { force: true });
+
+	if (daemonStopped || stoppedPids.length > 0) {
+		log(
+			`✓ gajae-way stopped (${[
+				daemonStopped ? "gateway daemon" : undefined,
+				...stoppedPids.map((p) => `${p.role} pid=${p.pid}`),
+			]
+				.filter(Boolean)
+				.join(", ")}).`,
+		);
+	} else {
+		log("gajae-way does not appear to be running.");
+	}
+
+	return { daemonStopped, stoppedPids };
 }
