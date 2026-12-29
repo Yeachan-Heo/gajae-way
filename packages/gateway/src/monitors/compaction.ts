@@ -69,6 +69,13 @@ export const MONITOR_PROTOCOL_FAILURE_ROLL_THRESHOLD = 3;
 export const MONITOR_BUSY_FAILURE_ROLL_THRESHOLD = 2;
 
 /**
+ * Minimum unchanged activity/transcript evidence duration before a stalled
+ * busy session may be replaced. Short frequent slots are not enough: a quiet
+ * long-running tool call can keep the same fingerprint for minutes.
+ */
+export const MONITOR_STALLED_BUSY_REPLACEMENT_EVIDENCE_MS = 60 * 60_000;
+
+/**
  * Consecutive exact prior-run-busy terminal failures before the safety net rolls.
  * One can be a transient while a previous run settles; the second confirms a
  * session that keeps refusing every later prompt.
@@ -320,7 +327,12 @@ export type SessionRollReason =
 	// (`phase=submission`): a session wedged on a prior run fails every later
 	// prompt identically, so it earns the same one-shot roll as an unavailable
 	// host. See `isWedgedSubmissionError` in propagate.ts.
-	| "session_submission_wedged";
+	| "session_submission_wedged"
+	// A turn failed with a trusted runtime-owned terminal diagnostic that
+	// condemns the bound session for monitor authoring
+	// (`managed_append_identity_mismatch`). Rolling replaces the session instead
+	// of retrying forever (issue #1026). Cancellation and provider codes never roll.
+	| "session_terminal_rebindable";
 
 const ROLL_REASON_BY_STATUS: Partial<Record<NativeCompactionStatus, SessionRollReason>> = {
 	unavailable: "context_failures_native_compaction_unavailable",

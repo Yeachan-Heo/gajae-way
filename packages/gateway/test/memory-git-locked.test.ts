@@ -72,3 +72,39 @@ test("a stale git index lock is reported, retained, and leaves an intent retryab
 	expect(recovered.gates).not.toContain("memory_git_index_locked");
 	expect(recovered.memoryGitIndexLock).toBeNull();
 });
+
+test("an index lock held by active memory closure work does not gate", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-memory-git-lock-active-"));
+	database = await Store.open(join(home, "gateway.db"));
+	queue = new MemoryClosureQueue(database, home);
+	await queue.initialize();
+	const root = memoryRoot(home);
+	const lock = join(root, ".git", "index.lock");
+	let signalLocked!: () => void;
+	const locked = new Promise<void>((resolve) => {
+		signalLocked = resolve;
+	});
+	let release!: () => void;
+	const held = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	const work = queue.enqueueWork(async () => {
+		await mkdir(join(root, ".git"), { recursive: true });
+		await writeFile(lock, "");
+		signalLocked();
+		await held;
+		await rm(lock);
+	});
+	await locked;
+	const projector = new RuntimeCycleProjector(database, queue, { memoryRoot: root });
+	try {
+		const active = projector.project();
+		expect(active.gates).not.toContain("memory_git_index_locked");
+		expect(active.memoryGitIndexLock).toBeNull();
+	} finally {
+		release();
+		await work;
+	}
+	await queue.drain();
+	expect(projector.project().gates).not.toContain("memory_git_index_locked");
+});

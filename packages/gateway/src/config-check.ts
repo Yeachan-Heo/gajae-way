@@ -1,5 +1,8 @@
 import { readFile } from "node:fs/promises";
-import { ConfigError, gatewayHome, parseConfigFile } from "./config";
+import { dirname, resolve } from "node:path";
+import { homeLayout } from "@gajae-gateway/home";
+import { ConfigError, type GatewayEngine, gatewayHome, parseConfigFile } from "./config";
+import { validateAgyModelSelection } from "./orchestrator/agy-profiles";
 
 /**
  * Offline config validation (`gajaeway-gateway config check [path]`).
@@ -18,6 +21,7 @@ import { ConfigError, gatewayHome, parseConfigFile } from "./config";
 export interface ConfigCheckOk {
 	readonly ok: true;
 	readonly path: string;
+	readonly engine: GatewayEngine;
 	readonly channels: readonly string[];
 	readonly openChannels: readonly string[];
 	readonly mentionOpenChannels: readonly string[];
@@ -53,10 +57,16 @@ export async function checkConfigFile(path: string): Promise<ConfigCheckResult> 
 	}
 	try {
 		const config = parseConfigFile(parsed);
+		if ((config.engine ?? "gjc") === "agy" && config.model !== undefined) {
+			const agentDir = config.gjc?.agentDir ?? homeLayout(dirname(resolve(path))).brokerAgentDir;
+			const validation = await validateAgyModelSelection(config.model, agentDir);
+			if (!validation.ok) throw new ConfigError("config_invalid", validation.error);
+		}
 		const channels = Object.keys(config.channels ?? {});
 		return {
 			ok: true,
 			path,
+			engine: config.engine ?? "gjc",
 			channels,
 			openChannels: channels.filter((id) => config.channels?.[id]?.engagement === "open"),
 			mentionOpenChannels: channels.filter((id) => config.channels?.[id]?.engagement === "mention-open"),
@@ -77,6 +87,7 @@ export function renderConfigCheck(result: ConfigCheckResult): string[] {
 	return [
 		`OK ${result.path}`,
 		`  channels: ${result.channels.length} (open ${result.openChannels.length}, mention-open ${result.mentionOpenChannels.length}, closed/default ${closed})`,
+		`  engine: ${result.engine}`,
 		"  channel policy applies at gateway start only: restart, then confirm the new pid started after this file's mtime.",
 	];
 }

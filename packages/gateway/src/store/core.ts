@@ -6,7 +6,7 @@ import { parseLaneJobRecord } from "@gajae-gateway/subsession";
 import { withMainThreadOperation } from "../main-thread-activity";
 import { isSqliteJournalMode, SQLITE_JOURNAL_MODES, type SqliteJournalMode } from "../sqlite-journal";
 import { BrokerAuthorityError, DatabaseStartupError } from "./errors";
-import { BindingsGroup } from "./groups/bindings";
+import { BindingsGroup, type BrokerAuthority } from "./groups/bindings";
 import { WorkAttemptStateError, WorkGroup } from "./groups/work";
 import { LATEST_SCHEMA_VERSION, type MigrationStatement, runMigrations } from "./migrations";
 import { collectOpenWork as collectOpenWorkReport, type OpenWorkRows, type OpenWorkScope } from "./open-work";
@@ -19,6 +19,7 @@ type RawStatement = ReturnType<Database["query"]>;
 
 export interface StoreOpenOptions {
 	readonly canonicalAgentDir?: string;
+	readonly authority?: BrokerAuthority;
 	readonly backupsDir?: string;
 	readonly journalMode?: SqliteJournalMode;
 }
@@ -110,7 +111,8 @@ export class StoreCore {
 			database.exec(
 				"CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL); CREATE TABLE IF NOT EXISTS broker_authority (singleton INTEGER PRIMARY KEY CHECK(singleton = 1), authority_key TEXT NOT NULL);",
 			);
-			if (options.canonicalAgentDir !== undefined) core.assertInitialAuthority(options.canonicalAgentDir);
+			if (options.authority !== undefined) core.assertInitialAuthority(options.authority);
+			else if (options.canonicalAgentDir !== undefined) core.assertInitialAuthority(options.canonicalAgentDir);
 			withMainThreadOperation("sqlite.migrate", () => core.migrate());
 			const quickDetail = core.quickCheckDetail();
 			if (quickDetail !== "ok")
@@ -551,11 +553,9 @@ export class StoreCore {
 		return populated;
 	}
 
-	private assertInitialAuthority(canonicalAgentDir: string): void {
+	private assertInitialAuthority(expected: string | BrokerAuthority): void {
 		const bindings = new BindingsGroup(this);
-		this.transaction((tx) =>
-			bindings.assertInitialAuthority(tx, canonicalAgentDir, () => this.authorityCensusPopulated()),
-		);
+		this.transaction((tx) => bindings.assertInitialAuthority(tx, expected, () => this.authorityCensusPopulated()));
 	}
 }
 

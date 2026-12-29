@@ -1,7 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { chmod, mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { constants as fsConstants, readFileSync } from "node:fs";
+import { access, chmod, mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join } from "node:path";
+import { homeLayout } from "@gajae-gateway/home";
+import { type AgyProbeOutcome, MIN_AGY_VERSION, verifyAgyExecutable } from "@gajae-gateway/protocol";
+import { type BrowserOpener, openBrowserUrl } from "./browser";
 import { printDiscordBotReady, printDiscordSetupGuide } from "./discord-setup";
+import { buildSlackAppManifest, generateSlackManifestUrl, printSlackSetupGuide } from "./slack-setup";
 
 /**
  * `gajaeway setup`: guided credential setup for the platform adapters.
@@ -19,6 +25,17 @@ import { printDiscordBotReady, printDiscordSetupGuide } from "./discord-setup";
 
 export const SETUP_PLATFORMS = ["discord", "slack", "telegram"] as const;
 export type SetupPlatform = (typeof SETUP_PLATFORMS)[number];
+export const SETUP_ENGINES = ["gjc", "agy"] as const;
+export type SetupEngine = (typeof SETUP_ENGINES)[number];
+/**
+ * Service tiers the gateway's AGY engine accepts as no-ops. Every other tier
+ * is rejected by the gateway config parser, so setup must refuse to persist it.
+ */
+const AGY_SERVICE_TIERS = ["none", "auto", "default"] as const;
+const AGY_PROVIDER_PREFIX = "google-antigravity/";
+const AGY_THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+/** Matches the AGY model id grammar accepted by the gateway config loader. */
+const AGY_MODEL_ID_RE = /^[a-z0-9][a-z0-9._:/-]{1,127}$/i;
 
 /** Environment variables `--from-env` reads. Tokens have no flag spelling on purpose. */
 export const SETUP_ENV = {
@@ -31,7 +48,7 @@ export const SETUP_ENV = {
 } as const;
 
 export const SETUP_USAGE =
-	"usage: gajaeway setup [--from-env] [--adapters discord,slack,telegram] [--owner ID[,ID...]] [--discord-app-id ID] | setup --status | setup --broker-agent [--from DIR]";
+	"usage: gajaeway setup [--from-env] [--engine gjc|agy] [--adapters discord,slack,telegram] [--owner ID[,ID...]] [--discord-app-id ID] [--open] | setup --slack-manifest [--name NAME] [--relay-url URL] [--json] [--open] | setup --status | setup --broker-agent [--from DIR]";
 
 /** Secret file names under `$GAJAEWAY_HOME/secrets`, matching docs/deployment.md. */
 export const SECRET_FILES = {
@@ -60,8 +77,13 @@ export function redact(text: string, secrets: Iterable<string>): string {
 }
 
 export interface ParsedSetupArgs {
-	readonly mode: "setup" | "status" | "broker-agent";
+	readonly mode: "setup" | "status" | "broker-agent" | "slack-manifest";
 	readonly fromEnv: boolean;
+	readonly openBrowser?: boolean;
+	readonly json?: boolean;
+	readonly appName?: string;
+	readonly relayUrl?: string;
+	readonly engine?: SetupEngine;
 	readonly adapters?: readonly SetupPlatform[];
 	readonly owners: readonly string[];
 	readonly discordAppId?: string;
@@ -72,7 +94,13 @@ export function parseSetupArgs(args: readonly string[]): ParsedSetupArgs {
 	let fromEnv = false;
 	let status = false;
 	let brokerAgent = false;
+	let slackManifest = false;
+	let openBrowser = false;
+	let json = false;
+	let appName: string | undefined;
+	let relayUrl: string | undefined;
 	let from: string | undefined;
+	let engine: SetupEngine | undefined;
 	let adapters: SetupPlatform[] | undefined;
 	const owners: string[] = [];
 	let discordAppId: string | undefined;
@@ -81,11 +109,25 @@ export function parseSetupArgs(args: readonly string[]): ParsedSetupArgs {
 		if (flag === "--from-env") fromEnv = true;
 		else if (flag === "--status") status = true;
 		else if (flag === "--broker-agent") brokerAgent = true;
-		else if (flag === "--from") {
+		else if (flag === "--slack-manifest") slackManifest = true;
+		else if (flag === "--open") openBrowser = true;
+		else if (flag === "--json") json = true;
+		else if (flag === "--name" || flag === "--relay-url") {
+			const value = args[++i];
+			if (value === undefined || value.trim() === "" || value.startsWith("--"))
+				throw new SetupError(`${flag} expects a value\n${SETUP_USAGE}`);
+			if (flag === "--name") appName = value.trim();
+			else relayUrl = value.trim();
+		} else if (flag === "--from") {
 			const value = args[++i];
 			if (value === undefined || value.trim() === "" || value.startsWith("--"))
 				throw new SetupError(`${flag} expects a value\n${SETUP_USAGE}`);
 			from = value;
+		} else if (flag === "--engine") {
+			const value = args[++i]?.trim();
+			if (!value || !(SETUP_ENGINES as readonly string[]).includes(value))
+				throw new SetupError(`--engine expects one of ${SETUP_ENGINES.join(", ")}\n${SETUP_USAGE}`);
+			engine = value as SetupEngine;
 		} else if (flag === "--adapters" || flag === "--owner" || flag === "--discord-app-id") {
 			const value = args[++i];
 			if (value === undefined || value.trim() === "" || value.startsWith("--"))
@@ -99,16 +141,53 @@ export function parseSetupArgs(args: readonly string[]): ParsedSetupArgs {
 			);
 		} else throw new SetupError(`unknown option: ${flag.split("=")[0]}\n${SETUP_USAGE}`);
 	}
-	if (status && (fromEnv || brokerAgent || from !== undefined || adapters || owners.length > 0 || discordAppId))
+	if (
+		status &&
+		(fromEnv ||
+			brokerAgent ||
+			slackManifest ||
+			openBrowser ||
+			json ||
+			appName !== undefined ||
+			relayUrl !== undefined ||
+			from !== undefined ||
+			engine ||
+			adapters ||
+			owners.length > 0 ||
+			discordAppId)
+	)
 		throw new SetupError(`--status takes no other options\n${SETUP_USAGE}`);
-	if (brokerAgent && (fromEnv || adapters || owners.length > 0 || discordAppId))
+	if (
+		brokerAgent &&
+		(fromEnv ||
+			slackManifest ||
+			openBrowser ||
+			json ||
+			appName !== undefined ||
+			relayUrl !== undefined ||
+			engine ||
+			adapters ||
+			owners.length > 0 ||
+			discordAppId)
+	)
 		throw new SetupError(
 			`--broker-agent is standalone and cannot be combined with adapter setup options\n${SETUP_USAGE}`,
 		);
+	if (slackManifest && (fromEnv || engine || adapters || owners.length > 0 || discordAppId || from !== undefined))
+		throw new SetupError(
+			`--slack-manifest is standalone and cannot be combined with adapter setup options\n${SETUP_USAGE}`,
+		);
+	if (!slackManifest && (json || appName !== undefined || relayUrl !== undefined))
+		throw new SetupError(`--json, --name, and --relay-url require --slack-manifest\n${SETUP_USAGE}`);
 	if (from !== undefined && !brokerAgent) throw new SetupError(`--from requires --broker-agent\n${SETUP_USAGE}`);
 	return {
-		mode: status ? "status" : brokerAgent ? "broker-agent" : "setup",
+		mode: status ? "status" : brokerAgent ? "broker-agent" : slackManifest ? "slack-manifest" : "setup",
 		fromEnv,
+		...(openBrowser ? { openBrowser } : {}),
+		...(json ? { json } : {}),
+		...(appName ? { appName } : {}),
+		...(relayUrl ? { relayUrl } : {}),
+		...(engine ? { engine } : {}),
 		...(adapters ? { adapters } : {}),
 		owners,
 		...(discordAppId ? { discordAppId } : {}),
@@ -375,7 +454,7 @@ export async function writePrivateFile(path: string, contents: string): Promise<
 	}
 }
 
-async function readJsonObject(path: string): Promise<Record<string, unknown> | undefined> {
+export async function readJsonObject(path: string): Promise<Record<string, unknown> | undefined> {
 	let text: string;
 	try {
 		text = await readFile(path, "utf8");
@@ -394,10 +473,298 @@ async function readJsonObject(path: string): Promise<Record<string, unknown> | u
 	return parsed as Record<string, unknown>;
 }
 
+function agyStringSelectionError(raw: string): string | undefined {
+	const trimmed = raw.trim();
+	if (!trimmed) return "model selector must not be empty";
+	let model = trimmed;
+	if (model.startsWith(AGY_PROVIDER_PREFIX)) model = model.slice(AGY_PROVIDER_PREFIX.length).trim();
+	if (!model) return `model selector "${trimmed}" is missing an agy model id after ${AGY_PROVIDER_PREFIX}`;
+	if (model.includes("/"))
+		return `model selector "${trimmed}" targets another provider; the agy engine only accepts bare agy model ids or ${AGY_PROVIDER_PREFIX}<model>`;
+	let bare = model;
+	const at = bare.lastIndexOf(":");
+	if (at > 0 && AGY_THINKING_LEVELS.has(bare.slice(at + 1))) bare = bare.slice(0, at);
+	if (!AGY_MODEL_ID_RE.test(bare)) return `model "${trimmed}" is not a valid agy model id`;
+	return undefined;
+}
+
+function asSetupRecord(value: unknown): Record<string, unknown> | undefined {
+	return value !== null && typeof value === "object" && !Array.isArray(value)
+		? (value as Record<string, unknown>)
+		: undefined;
+}
+
+function resolveSetupGjcProfileToAgy(definition: unknown): string | undefined {
+	const mapping = asSetupRecord(asSetupRecord(definition)?.model_mapping);
+	const rawDefaults = mapping?.default;
+	const selectors: string[] = [];
+	const add = (candidate: unknown) => {
+		if (typeof candidate !== "string") return;
+		for (const part of candidate.split(",")) {
+			const selector = part.trim();
+			if (selector) selectors.push(selector);
+		}
+	};
+	if (Array.isArray(rawDefaults)) for (const item of rawDefaults) add(item);
+	else add(rawDefaults);
+	for (const selector of selectors) {
+		if (!selector.startsWith(AGY_PROVIDER_PREFIX)) continue;
+		const bare = selector.slice(AGY_PROVIDER_PREFIX.length).trim();
+		if (!bare) continue;
+		let model = bare;
+		const at = bare.lastIndexOf(":");
+		let thinking: string | undefined;
+		if (at > 0 && AGY_THINKING_LEVELS.has(bare.slice(at + 1))) {
+			model = bare.slice(0, at);
+			thinking = bare.slice(at + 1);
+		}
+		if (!AGY_MODEL_ID_RE.test(model)) continue;
+		return thinking ? `${model}:${thinking}` : model;
+	}
+	return undefined;
+}
+
+async function agyExecutableFile(path: string): Promise<string | undefined> {
+	if (!path || !isAbsolute(path)) return undefined;
+	try {
+		const info = await stat(path);
+		if (!info.isFile()) return undefined;
+		await access(path, fsConstants.X_OK);
+		return path;
+	} catch {
+		return undefined;
+	}
+}
+
+const SETUP_PROJECT_ENV_FILES = [
+	".env",
+	".env.local",
+	".env.development",
+	".env.production",
+	".env.test",
+	".env.development.local",
+	".env.production.local",
+	".env.test.local",
+];
+const SETUP_AGY_SELECTOR_ENV = new Set(["AGY_EXECUTABLE", "HOME", "USERPROFILE", "PATH"]);
+
+/**
+ * Fail closed when a project dotenv could feed the executable selector, before
+ * setup consults AGY_EXECUTABLE/PATH or probes any candidate. Mirrors the
+ * runtime resolution guard so setup never executes a project-selected binary.
+ */
+function assertTrustedAgySetupEnvironment(env: NodeJS.ProcessEnv): void {
+	const roots = new Set<string>([process.cwd()]);
+	if (env.PWD) roots.add(env.PWD);
+	for (const root of roots) {
+		for (const file of SETUP_PROJECT_ENV_FILES) {
+			let text: string;
+			try {
+				text = readFileSync(join(root, file), "utf8");
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+				throw error;
+			}
+			for (const match of text.matchAll(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/gm)) {
+				const name = match[1];
+				if (name === undefined) continue;
+				const key = process.platform === "win32" ? name.toUpperCase() : name;
+				if (SETUP_AGY_SELECTOR_ENV.has(key) && env[key] !== undefined) {
+					throw new Error(`Cannot trust project-declared ${key}; launch from a clean service directory`);
+				}
+			}
+		}
+	}
+}
+
+const SETUP_AGY_PROBE_TIMEOUT_MS = 2_000;
+
+/**
+ * Bounded probe for one AGY command. Setup runs this only after
+ * `assertTrustedAgySetupEnvironment` has passed.
+ */
+async function probeAgySetupCommand(
+	path: string,
+	args: readonly string[],
+	env: NodeJS.ProcessEnv,
+	timeoutMs: number,
+): Promise<AgyProbeOutcome> {
+	let child: ReturnType<typeof Bun.spawn>;
+	try {
+		child = Bun.spawn([path, ...args], {
+			cwd: env.PWD,
+			env,
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "pipe",
+			detached: true,
+		});
+	} catch (error) {
+		return { state: "error", detail: error instanceof Error ? error.message : String(error) };
+	}
+	const killChild = () => {
+		try {
+			process.kill(-child.pid, "SIGKILL");
+		} catch {
+			/* not a group leader or already exited */
+		}
+		try {
+			child.kill("SIGKILL");
+		} catch {
+			/* already exited */
+		}
+	};
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		const timeout = new Promise<"timeout">((resolve) => {
+			timer = setTimeout(() => {
+				killChild();
+				resolve("timeout");
+			}, timeoutMs);
+			timer.unref?.();
+		});
+		const result = await Promise.race([
+			(async () => {
+				const [stdout, stderr, exitCode] = await Promise.all([
+					child.stdout instanceof ReadableStream ? new Response(child.stdout).text() : Promise.resolve(""),
+					child.stderr instanceof ReadableStream ? new Response(child.stderr).text() : Promise.resolve(""),
+					child.exited,
+				]);
+				return { stdout, stderr, exitCode };
+			})(),
+			timeout,
+		]);
+		if (result === "timeout") return { state: "timeout" };
+		return { state: "answered", exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr };
+	} catch (error) {
+		killChild();
+		return { state: "error", detail: error instanceof Error ? error.message : String(error) };
+	} finally {
+		if (timer !== undefined) clearTimeout(timer);
+	}
+}
+
+/**
+ * Bounded AGY executable check using the same parser and identity confirmation
+ * as the gateway's runtime preflight so setup never persists a config boot will reject.
+ */
+async function agySetupVersionError(path: string, env: NodeJS.ProcessEnv): Promise<string | undefined> {
+	const result = await verifyAgyExecutable((args, timeoutMs) => probeAgySetupCommand(path, args, env, timeoutMs), {
+		timeoutMs: SETUP_AGY_PROBE_TIMEOUT_MS,
+	});
+	if (result.ok) return undefined;
+	if (result.reason === "timeout") {
+		return `cannot configure engine "agy": ${path} ${result.probe} timed out after ${SETUP_AGY_PROBE_TIMEOUT_MS}ms; install Antigravity CLI (>= ${MIN_AGY_VERSION}) or fix config.agy.executable, then rerun setup`;
+	}
+	if (result.reason === "error") {
+		return `cannot configure engine "agy": ${path} ${result.error}; install Antigravity CLI (>= ${MIN_AGY_VERSION}) or fix config.agy.executable, then rerun setup`;
+	}
+	if (result.reason === "below-minimum") {
+		return `cannot configure engine "agy": ${path} ${result.error}; upgrade Antigravity CLI (>= ${MIN_AGY_VERSION}), set AGY_EXECUTABLE, or fix config.agy.executable, then rerun setup`;
+	}
+	return `cannot configure engine "agy": ${path} is not an agy executable (${result.probe} exited without a valid agy version); install Antigravity CLI (>= ${MIN_AGY_VERSION}) or fix config.agy.executable, then rerun setup`;
+}
+
+/** Result of resolving the AGY executable setup must persist for managed services. */
+interface AgySetupExecutableResolution {
+	readonly error?: string;
+	readonly executable?: string;
+	/** True when setup resolved an executable itself and must write it to config.agy.executable. */
+	readonly persist?: boolean;
+}
+
+/**
+ * Resolves the AGY executable boot will use. An existing configured path is
+ * validated and preserved; otherwise the first executable candidate found
+ * (environment, PATH, standard user locations) is returned so setup can persist
+ * it for LaunchAgent/systemd services, which receive only GAJAEWAY_HOME and
+ * their own PATH.
+ */
+async function resolveAgySetupExecutable(
+	existingConfig: Record<string, unknown> | undefined,
+	env: NodeJS.ProcessEnv,
+): Promise<AgySetupExecutableResolution> {
+	try {
+		assertTrustedAgySetupEnvironment(env);
+	} catch (error) {
+		const detail = error instanceof Error ? error.message : String(error);
+		return { error: `cannot configure engine "agy": ${detail}` };
+	}
+	const agy = asSetupRecord(existingConfig?.agy);
+	const rawConfigured = typeof agy?.executable === "string" ? agy.executable : "";
+	const configured = rawConfigured.trim();
+	if (configured) {
+		if (!isAbsolute(configured))
+			return {
+				error: `cannot configure engine "agy": config.agy.executable must be an absolute path to the agy executable; fix ${configured}, then rerun setup`,
+			};
+		if (!(await agyExecutableFile(configured)))
+			return {
+				error: `cannot configure engine "agy": config.agy.executable is not an executable agy file: ${configured}; install Antigravity CLI (>= ${MIN_AGY_VERSION}) or fix the path, then rerun setup`,
+			};
+		const versionError = await agySetupVersionError(configured, env);
+		if (versionError !== undefined) return { error: versionError };
+		return {
+			executable: configured,
+			...(configured === rawConfigured ? {} : { persist: true }),
+		};
+	}
+	const explicit = env.AGY_EXECUTABLE;
+	const candidates: string[] = [];
+	if (explicit) candidates.push(explicit);
+	const fromPath = env.PATH !== undefined ? Bun.which("agy", { PATH: env.PATH }) : Bun.which("agy");
+	if (fromPath) candidates.push(fromPath);
+	const home = env.HOME || homedir();
+	candidates.push(join(home, ".local", "bin", "agy"), "/usr/local/bin/agy", "/opt/homebrew/bin/agy");
+	let versionError: string | undefined;
+	for (const candidate of candidates) {
+		const resolved = await agyExecutableFile(candidate);
+		if (!resolved) continue;
+		const candidateVersionError = await agySetupVersionError(resolved, env);
+		if (candidateVersionError === undefined) return { executable: resolved, persist: true };
+		if (explicit !== undefined && candidate === explicit) return { error: candidateVersionError };
+		versionError ??= candidateVersionError;
+	}
+	if (versionError !== undefined) return { error: versionError };
+	return {
+		error: `cannot configure engine "agy": no agy executable is available in this environment (the stock Compose image installs GJC only and does not wire an AGY server); install Antigravity CLI (>= ${MIN_AGY_VERSION}), set AGY_EXECUTABLE, or set config.agy.executable, then rerun setup`,
+	};
+}
+
+/**
+ * Validates the model a setup engine switch would preserve against the same
+ * AGY ingress rules the gateway applies at boot. Rejects an incompatible GJC
+ * selector before any file is modified instead of leaving an unbootable config.
+ */
+async function agySetupModelError(model: unknown, agentDir: string): Promise<string | undefined> {
+	if (typeof model === "string") return agyStringSelectionError(model);
+	const record = asSetupRecord(model);
+	if (!record || Object.keys(record).length !== 1 || typeof record.preset !== "string" || record.preset.trim() === "")
+		return "model must be a non-empty selector string or contain only preset";
+	const preset = record.preset.trim();
+	let profiles = new Map<string, unknown>();
+	try {
+		const parsed = Bun.YAML.parse(await readFile(join(agentDir, "models.yml"), "utf8")) as unknown;
+		const map = asSetupRecord(asSetupRecord(parsed)?.profiles);
+		if (map) profiles = new Map(Object.entries(map));
+	} catch {
+		// Missing or malformed models.yml: there are no GJC profiles to resolve.
+	}
+	if (profiles.has(preset)) {
+		const resolved = resolveSetupGjcProfileToAgy(profiles.get(preset));
+		if (resolved === undefined)
+			return `GJC profile "${preset}" is not supported by the agy engine (profile default model selector is not an agy model)`;
+		return undefined;
+	}
+	return agyStringSelectionError(preset);
+}
+
 export interface ApplySetupOptions {
 	readonly home: string;
 	readonly tokens: SetupTokens;
 	readonly owners: readonly string[];
+	readonly engine?: SetupEngine;
+	readonly env?: NodeJS.ProcessEnv;
 	/**
 	 * Retained so a call site can hand setup the ids it resolved (#862), but
 	 * deliberately unused for authorization: membership- or lookup-derived ids
@@ -418,12 +785,64 @@ export interface AppliedSetup {
  * leaves the other adapters and every unrelated config field untouched.
  * All inputs are read and parsed before the first write.
  */
+/**
+ * Validates that preserving `existingConfig` under the effective engine (`gjc` or `agy`)
+ * produces a bootable gateway configuration before any files are modified.
+ * Returns the validated `agy.executable` path when it should be persisted.
+ */
+export async function validateEngineConfigTransition(input: {
+	readonly home: string;
+	readonly configPath: string;
+	readonly existingConfig: Record<string, unknown> | undefined;
+	readonly engine?: SetupEngine;
+	readonly env?: NodeJS.ProcessEnv;
+}): Promise<{ readonly agyExecutableToPersist?: string }> {
+	const { home, configPath, existingConfig } = input;
+	const mergedEngine = input.engine ?? existingConfig?.engine ?? "gjc";
+	const existingServiceTier = existingConfig?.serviceTier;
+	if (
+		mergedEngine === "agy" &&
+		existingServiceTier !== undefined &&
+		!(typeof existingServiceTier === "string" && (AGY_SERVICE_TIERS as readonly string[]).includes(existingServiceTier))
+	) {
+		throw new SetupError(
+			`cannot configure engine "agy" with serviceTier ${JSON.stringify(existingServiceTier)}: the agy engine has no processing-tier control and only accepts ${AGY_SERVICE_TIERS.join(", ")}; remove serviceTier or set it to one of those in ${configPath}, then rerun setup`,
+		);
+	}
+	if (mergedEngine === "agy" && existingConfig?.model !== undefined) {
+		const existingGjc = asSetupRecord(existingConfig.gjc);
+		const agentDir =
+			typeof existingGjc?.agentDir === "string" && existingGjc.agentDir.trim() !== ""
+				? existingGjc.agentDir
+				: homeLayout(home).brokerAgentDir;
+		const modelError = await agySetupModelError(existingConfig.model, agentDir);
+		if (modelError !== undefined) {
+			throw new SetupError(
+				`cannot configure engine "agy" with model ${JSON.stringify(existingConfig.model)}: ${modelError}; replace model in ${configPath} with an agy-compatible selector or remove it, then rerun setup`,
+			);
+		}
+	}
+	if (mergedEngine === "agy") {
+		const executable = await resolveAgySetupExecutable(existingConfig, input.env ?? process.env);
+		if (executable.error !== undefined) throw new SetupError(executable.error);
+		if (executable.persist) return { agyExecutableToPersist: executable.executable };
+	}
+	return {};
+}
+
 export async function applySetup(options: ApplySetupOptions): Promise<AppliedSetup> {
 	const { home, tokens } = options;
 	const secretsDir = join(home, "secrets");
 	const configPath = join(home, "config.json");
 	const adapterPath = (platform: SetupPlatform) => join(home, `adapter-${platform}.json`);
 	const existingConfig = await readJsonObject(configPath);
+	const { agyExecutableToPersist } = await validateEngineConfigTransition({
+		home,
+		configPath,
+		existingConfig,
+		engine: options.engine,
+		env: options.env,
+	});
 	const existingAdapters = new Map<SetupPlatform, Record<string, unknown> | undefined>();
 	for (const platform of SETUP_PLATFORMS)
 		if (tokens[platform]) existingAdapters.set(platform, await readJsonObject(adapterPath(platform)));
@@ -460,18 +879,25 @@ export async function applySetup(options: ApplySetupOptions): Promise<AppliedSet
 	}
 	for (const [platform, references] of adapterConfigs) {
 		const path = adapterPath(platform);
-		await writePrivateFile(
-			path,
-			`${JSON.stringify({ ...existingAdapters.get(platform), ...references }, null, "\t")}\n`,
-		);
+		const existingAdapter = existingAdapters.get(platform);
+		// Switching Slack back to direct Socket Mode (appTokenFile) must remove any
+		// prior hosted relay section because the two transport modes are mutually exclusive.
+		const mergedAdapter =
+			platform === "slack" && existingAdapter
+				? (({ relay: _dropRelay, ...rest }) => ({ ...rest, ...references }))(existingAdapter)
+				: { ...existingAdapter, ...references };
+		await writePrivateFile(path, `${JSON.stringify(mergedAdapter, null, "\t")}\n`);
 		written.push(path);
 	}
 
 	const base = existingConfig ?? { schemaVersion: 1 };
-	const previousCredentials =
+	const rawPreviousCredentials =
 		typeof base.credentials === "object" && base.credentials !== null && !Array.isArray(base.credentials)
 			? (base.credentials as Record<string, unknown>)
 			: {};
+	const previousCredentials = tokens.slack
+		? (({ "slack-relay": _dropSlackRelay, ...rest }) => rest)(rawPreviousCredentials)
+		: rawPreviousCredentials;
 	const previousAllowlist = Array.isArray(base.mentionAllowlist)
 		? base.mentionAllowlist.filter((id): id is string => typeof id === "string")
 		: [];
@@ -488,8 +914,13 @@ export async function applySetup(options: ApplySetupOptions): Promise<AppliedSet
 			? (base.ownerTarget as Record<string, unknown>)
 			: undefined;
 	const ownerTarget = existingOwnerTarget ?? undefined;
+	const existingAgy = asSetupRecord(base.agy);
+	const agy =
+		agyExecutableToPersist === undefined ? undefined : { ...(existingAgy ?? {}), executable: agyExecutableToPersist };
 	const config = {
 		...base,
+		...(options.engine ? { engine: options.engine } : {}),
+		...(agy ? { agy } : {}),
 		credentials: { ...previousCredentials, ...credentials },
 		...(owners.length > 0 ? { mentionAllowlist: owners } : {}),
 		...(ownerTarget ? { ownerTarget } : {}),
@@ -538,6 +969,7 @@ export async function tokensFromPrompts(
 	prompter: Prompter,
 	parsed: ParsedSetupArgs,
 	log?: (line: string) => void,
+	openUrl?: BrowserOpener,
 ): Promise<{ tokens: SetupTokens; owners: string[] }> {
 	const wanted = parsed.adapters ?? [];
 	const enable = async (platform: SetupPlatform, label: string) =>
@@ -546,11 +978,15 @@ export async function tokensFromPrompts(
 	if (await enable("discord", "Discord")) {
 		const logger = log ?? (() => {});
 		printDiscordSetupGuide(logger);
+		if (parsed.openBrowser && openUrl) await openUrl("https://discord.com/developers/applications");
 		const token = await askRequiredSecret(prompter, "Paste your Discord bot token here (input hidden): ");
 		const appId = parsed.discordAppId ?? (await prompter.ask("Discord application id (optional): ")).trim();
 		tokens.discord = { token, ...(appId ? { appId } : {}) };
 	}
 	if (await enable("slack", "Slack (Socket Mode)")) {
+		const logger = log ?? (() => {});
+		const manifestUrl = printSlackSetupGuide(logger);
+		if (parsed.openBrowser && openUrl) await openUrl(manifestUrl);
 		const botToken = await askRequiredSecret(prompter, "Slack bot token xoxb-… (input hidden): ");
 		const appToken = await askRequiredSecret(prompter, "Slack app-level token xapp-… (input hidden): ");
 		tokens.slack = { botToken, appToken };
@@ -656,14 +1092,30 @@ export interface RunSetupOptions {
 	readonly prompter?: () => Prompter;
 	readonly log?: (line: string) => void;
 	readonly runBrokerAgent?: BrokerAgentRunner;
+	readonly openUrl?: BrowserOpener;
 }
 
 /** The whole command. Returns the lines it printed so tests can assert nothing secret escaped. */
 export async function runSetup(args: readonly string[], options: RunSetupOptions): Promise<void> {
 	const log = options.log ?? ((line: string) => console.log(line));
+	const openUrl = options.openUrl ?? openBrowserUrl;
 	const parsed = parseSetupArgs(args);
 	if (parsed.mode === "status") {
 		log((await enabledAdapters(options.home)).join(","));
+		return;
+	}
+	if (parsed.mode === "slack-manifest") {
+		const manifestOptions = {
+			...(parsed.appName ? { appName: parsed.appName } : {}),
+			...(parsed.relayUrl ? { relayBaseUrl: parsed.relayUrl } : {}),
+		};
+		if (parsed.json) {
+			log(JSON.stringify(buildSlackAppManifest(manifestOptions), null, 2));
+			return;
+		}
+		const url = generateSlackManifestUrl(manifestOptions);
+		printSlackSetupGuide(log, manifestOptions);
+		if (parsed.openBrowser) await openUrl(url);
 		return;
 	}
 	if (parsed.mode === "broker-agent") {
@@ -691,7 +1143,7 @@ export async function runSetup(args: readonly string[], options: RunSetupOptions
 	} else {
 		const prompter = (options.prompter ?? terminalPrompter)();
 		try {
-			({ tokens, owners } = await tokensFromPrompts(prompter, parsed, log));
+			({ tokens, owners } = await tokensFromPrompts(prompter, parsed, log, openUrl));
 		} finally {
 			prompter.close();
 		}
@@ -722,6 +1174,8 @@ export async function runSetup(args: readonly string[], options: RunSetupOptions
 			home: options.home,
 			tokens,
 			owners,
+			...(parsed.engine ? { engine: parsed.engine } : {}),
+			...(options.env ? { env: options.env } : {}),
 			...(discordIdentity?.ownerIds ? { appOwnerIds: discordIdentity.ownerIds } : {}),
 		});
 		for (const path of applied.written) log(`wrote ${path}`);

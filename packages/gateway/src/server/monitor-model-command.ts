@@ -7,6 +7,7 @@ import { describeSelection, listModelChoiceOptions, type ModelChoice, parseModel
 export interface MonitorModelCommandContext {
 	readonly registry: MonitorRegistry;
 	readonly agentDir?: string;
+	readonly includeProfile?: (name: string, definition: unknown) => boolean;
 	readonly configModel?: GjcModelSelection;
 	readonly providerModels?: readonly string[];
 	/** Shared channels must not expose the owner's private model-choice inventory. */
@@ -120,7 +121,12 @@ async function describeMonitor(
 	const current = monitor.model ? describeSelection(monitor.model) : DEFAULT_MODEL_LABEL;
 	if (context.sharedOrigin)
 		return { text: `🦞 monitor **${monitor.name}** (${monitor.monitorId}) model: **${current}**.` };
-	const choices = await listModelChoiceOptions(context.agentDir, context.configModel, context.providerModels ?? []);
+	const choices = await listModelChoiceOptions(
+		context.agentDir,
+		context.configModel,
+		context.providerModels ?? [],
+		context.includeProfile ? { includeProfile: context.includeProfile } : {},
+	);
 	const choiceText = choices.length ? choices.map(monitorChoiceLabel).join(", ") : "(none)";
 	return {
 		text: `🦞 monitor **${monitor.name}** (${monitor.monitorId}) model: **${current}**. choices: ${choiceText}`,

@@ -217,40 +217,6 @@ export function extractRoutingBlocks(text: string): RoutedReply {
 	};
 }
 
-/** Local prose and routed payloads separately, for guards that must not read routed text as local prose. */
-export function extractRoutingSegments(text: string): {
-	readonly local: string;
-	readonly posts: readonly string[];
-	readonly handoffs: readonly HandoffReply[];
-} {
-	const parsed = parseRoutingReply(text);
-	if (!parsed)
-		return {
-			local: text,
-			posts: [],
-			handoffs: [],
-		};
-	return {
-		local: parsed.parts
-			.map((part) => ("local" in part ? tidy(part.local) : ""))
-			.filter((part) => part.length > 0)
-			.join("\n\n"),
-		posts: parsed.parts.flatMap((part) => ("post" in part ? [part.post] : [])),
-		handoffs: parsed.handoffs,
-	};
-}
-
-/** Replaces only the local prose, keeping every routed post and handoff payload intact. */
-export function replaceLocalReplyText(text: string, replacement: string): string {
-	const parsed = parseRoutingReply(text);
-	if (!parsed) return replacement;
-	const posts = parsed.parts.flatMap((part) => ("post" in part ? [part.post] : []));
-	const handoffs = parsed.handoffs.map(({ target, note }) =>
-		note ? `[HANDOFF:${target}] ${note} [HANDOFFDONE]` : `[HANDOFF:${target}] [HANDOFFDONE]`,
-	);
-	return [replacement, ...posts, ...handoffs].join("\n\n");
-}
-
 export interface WakeLine {
 	readonly target: string;
 	readonly summary: string;
