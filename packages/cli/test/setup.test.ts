@@ -500,6 +500,49 @@ describe("setup writing", () => {
 		});
 	});
 
+	for (const { engine, version, old, model } of [
+		{ engine: "claude", version: "2.1.266 (Claude Code)", old: "1.0.0 (Claude Code)", model: "anthropic/opus:high" },
+		{ engine: "codex", version: "codex-cli 0.153.4", old: "codex-cli 0.1.0", model: "openai-codex/gpt-6-astra" },
+	] as const) {
+		test(`setup --engine ${engine} persists a verified executable and refuses what the gateway would reject`, async () => {
+			await withHome(async (home) => {
+				const bin = join(home, "custom-bin");
+				const executable = join(bin, engine);
+				await mkdir(bin, { recursive: true });
+				const report = async (line: string) => {
+					await writeFile(executable, `#!/bin/sh\nprintf '%s\\n' '${line}'\n`);
+					await chmod(executable, 0o755);
+				};
+				const configPath = join(home, "config.json");
+				const setup = () =>
+					runSetup(["--from-env", "--engine", engine, "--adapters", "discord"], {
+						home,
+						env: { ...fullEnv, HOME: join(home, "empty-home"), PATH: bin },
+						fetch: fakePlatform().fetch,
+						log: () => {},
+					});
+
+				for (const [line, reason] of [
+					[old, `requires ${engine} >=`],
+					["agy 9.9.9", `not a ${engine} executable`],
+				] as const) {
+					await report(line);
+					await expect(setup()).rejects.toThrow(reason);
+				}
+				await report(version);
+				await writeFile(configPath, JSON.stringify({ schemaVersion: 1, model: "google-antigravity/gemini-4-pro" }));
+				await expect(setup()).rejects.toThrow("targets another provider");
+				await writeFile(configPath, JSON.stringify({ schemaVersion: 1, serviceTier: "priority" }));
+				await expect(setup()).rejects.toThrow(`the ${engine} engine has no processing-tier control`);
+
+				await writeFile(configPath, JSON.stringify({ schemaVersion: 1, model, [engine]: { effort: "high" } }));
+				await setup();
+				const config = JSON.parse(await readFile(configPath, "utf8"));
+				expect(config).toMatchObject({ engine, model, [engine]: { effort: "high", executable } });
+			});
+		});
+	}
+
 	test("setup --engine agy persists a PATH-resolved executable outside the managed service PATH", async () => {
 		await withHome(async (home) => {
 			const bin = join(home, "custom-bin");

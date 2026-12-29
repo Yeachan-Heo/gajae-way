@@ -2,7 +2,13 @@ import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { homeLayout } from "@gajae-gateway/home";
-import { parseRuntimeConfig, type RuntimeConfig, RuntimeConfigError } from "@gajae-gateway/protocol";
+import {
+	isCliEngine,
+	parseRuntimeConfig,
+	type RuntimeConfig,
+	RuntimeConfigError,
+	type RuntimeEngine,
+} from "@gajae-gateway/protocol";
 import { type GjcInstallRunner, installPinnedGjc } from "./gjc-install";
 import { readPinnedGjcVersion } from "./update";
 
@@ -63,7 +69,7 @@ export interface InstallServicesOptions {
 	readonly loginPathRunner?: LoginPathRunner;
 	/** Test seam for counting or inspecting the definition writes. */
 	readonly writeFile?: PlistWriter;
-	/** Service manager runner used to retire a broker definition skipped by agy mode. */
+	/** Service manager runner used to retire a broker definition the configured engine does not use. */
 	readonly run?: ServiceCommandRunner;
 	readonly uid?: number;
 	readonly reloadSystemd?: boolean;
@@ -476,7 +482,7 @@ export function currentPlatform(): ServicePlatform {
 }
 
 export interface ServiceEngineConfig {
-	readonly engine: "gjc" | "agy";
+	readonly engine: RuntimeEngine;
 	readonly skipBrokerUnit: boolean;
 }
 
@@ -503,12 +509,16 @@ export async function readServiceEngineConfig(home: string): Promise<ServiceEngi
 		return { engine: "gjc", skipBrokerUnit: false };
 	}
 	const record = parsed as Record<string, unknown>;
-	const engine = record.engine === "agy" ? "agy" : "gjc";
+	const engine = isCliEngine(record.engine) ? record.engine : "gjc";
 	const agy =
 		record.agy && typeof record.agy === "object" && !Array.isArray(record.agy)
 			? (record.agy as Record<string, unknown>)
 			: undefined;
-	const skipBrokerUnit = engine === "agy" && (agy?.attachExternalServer === true || agy?.serverMode === "embedded");
+	// Only gjc and an agy server the gateway manages run as a broker process.
+	const skipBrokerUnit =
+		engine === "claude" ||
+		engine === "codex" ||
+		(engine === "agy" && (agy?.attachExternalServer === true || agy?.serverMode === "embedded"));
 	return { engine, skipBrokerUnit };
 }
 

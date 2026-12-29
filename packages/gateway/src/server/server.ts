@@ -18,6 +18,7 @@ import {
 	GATEWAY_STARTING_GRACE_MS,
 	type HelloPayload,
 	isChatPlatform,
+	isCliEngine,
 	isPlatformMessageId,
 	isShutupToken,
 	isSilentOutput,
@@ -54,6 +55,7 @@ import {
 	type ReactionRef,
 	type RequestFrame,
 	reactionAllowlistDescription,
+	resolveGjcProfileForCliEngine,
 	resolveReactionEmoji,
 	SESSION_LIST_DEFAULT_LIMIT,
 	SESSION_LIST_MAX_BOOTSTRAP_ITEMS,
@@ -102,7 +104,7 @@ import { initializeMemory, memoryRoot } from "../memory/doctrine";
 import { searchMemory } from "../memory/retrieve";
 import { validateMemory } from "../memory/validator";
 import { MONITOR_REPORT_MESSAGE_ID_PREFIX, MonitorPropagator } from "../monitors/propagate";
-import { MonitorRegistry, reconcileAgyMonitorOverrides } from "../monitors/registry";
+import { MonitorRegistry, reconcileCliMonitorOverrides } from "../monitors/registry";
 import { MonitorRuntime } from "../monitors/runtime";
 import { DEFAULT_CRON_CATCH_UP, nextCronFire } from "../monitors/triggers/cron";
 import { verifyOperatorToken } from "../operator-auth";
@@ -110,7 +112,7 @@ import { backupDatabase, integrityDatabase } from "../ops/backup";
 import { cycleResponse, RuntimeCycleProjector } from "../ops/cycle";
 import { type LegacyTerminalMirrorDelivery, OriginSilentAlerter } from "../ops/origin-silent";
 import { DEFAULT_SLO_DAYS, evaluateSlo, type SloRecorder } from "../ops/slo";
-import { resolveGjcProfileToAgy, validateAgyModelSelection } from "../orchestrator/agy-profiles";
+import { validateCliModelSelection } from "../orchestrator/cli-profiles";
 import { commandCompletionCheck } from "../orchestrator/completion-check";
 import { ghCheckStatusClient } from "../orchestrator/gh-checks";
 import { LaneGovernor } from "../orchestrator/lane-governor";
@@ -1268,7 +1270,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 	);
 	const botAudienceTurns = new BotAudienceTurnGuard(options.database.core);
 	const engine = options.config.engine ?? "gjc";
-	if (engine === "agy") reconcileAgyMonitorOverrides(options.database, options.config.gjc.agentDir);
+	if (isCliEngine(engine)) reconcileCliMonitorOverrides(engine, options.database, options.config.gjc.agentDir);
 	const registry = new MonitorRegistry(options.database, { engine, agentDir: options.config.gjc.agentDir });
 	const memory = new MemoryClosureQueue(options.database, options.config.home);
 	const readiness = new FunctionalReadiness();
@@ -1734,8 +1736,8 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 			maxLanes: lanes.maxLanes,
 			agentDir:
 				options.broker?.agentDir ??
-				(options.config.engine === "agy"
-					? (options.config.agy?.stateDir ?? options.config.gjc.agentDir)
+				(isCliEngine(options.config.engine)
+					? (options.config[options.config.engine]?.stateDir ?? options.config.gjc.agentDir)
 					: options.config.gjc.agentDir),
 			home: options.config.home,
 			memoryRoot: memoryRoot(options.config.home),
@@ -3887,19 +3889,23 @@ async function sendChat(
 			);
 			const change = outcome.rebind;
 			if (!change) return outcome.text;
-			if (change.kind === "set" && runtime.config.engine === "agy") {
+			if (change.kind === "set" && isCliEngine(runtime.config.engine)) {
 				// Refuse an unusable selection before touching the live session, but keep
-				// the owner's selection as typed in `conversation_model`. The AGY session
+				// the owner's selection as typed in `conversation_model`. The CLI session
 				// port resolves a GJC profile preset for the live session itself, so the
-				// shared override never becomes an AGY model id that a later GJC cutover
+				// shared override never becomes a CLI model id that a later GJC cutover
 				// would consume as a profile ID.
-				const validated = await validateAgyModelSelection(change.selection, runtime.config.gjc.agentDir);
+				const validated = await validateCliModelSelection(
+					runtime.config.engine,
+					change.selection,
+					runtime.config.gjc.agentDir,
+				);
 				if (!validated.ok) {
 					return `could not set the model to **${describeSelection(change.selection)}**: ${validated.error}. The previous model stays in effect.`;
 				}
 			}
 			const selection = change.kind === "set" ? change.selection : runtime.config.model;
-			if (!selection && !(change.kind === "clear" && runtime.config.engine === "agy"))
+			if (!selection && !(change.kind === "clear" && isCliEngine(runtime.config.engine)))
 				throw new Error("/model clear produced a rebind without a configured gateway default");
 			const applied = await apply(selection, () => commitModelChange(options.database, key, change));
 			return applied.kind === "applied" ? outcome.text : modelChangeRefusedText(change, applied);
@@ -5101,15 +5107,21 @@ async function createInboundTurnLifecycle(
 		SECRET_GUARD_SYSTEM_NOTICE,
 	].join("\n\n");
 	let modelOverride = options.database.bindings.modelGet(key)?.selection;
-	if (modelOverride !== undefined && runtime.config.engine === "agy") {
+	if (modelOverride !== undefined && isCliEngine(runtime.config.engine)) {
 		// Validate for this engine without rewriting the shared override: it stores
 		// the owner's selection as typed, so a GJC profile preset must survive here
-		// and resolve to an AGY selector only inside the AGY session port. An
-		// override AGY cannot serve falls back to the configured model for this
+		// and resolve to the engine's selector only inside the CLI session port. An
+		// override the engine cannot serve falls back to the configured model for this
 		// engine and is preserved for a later cutover back to GJC.
-		const validated = await validateAgyModelSelection(modelOverride, runtime.config.gjc.agentDir);
+		const validated = await validateCliModelSelection(
+			runtime.config.engine,
+			modelOverride,
+			runtime.config.gjc.agentDir,
+		);
 		if (!validated.ok) {
-			console.warn(`model_override_incompatible engine=agy origin=${key} action=fallback reason=${validated.error}`);
+			console.warn(
+				`model_override_incompatible engine=${runtime.config.engine} origin=${key} action=fallback reason=${validated.error}`,
+			);
 			modelOverride = undefined;
 		}
 	}
@@ -7406,7 +7418,7 @@ function writeError(connection: Connection, error: unknown, id?: string): void {
 
 /**
  * Model-choice profiles come from the configured GJC agent directory even when
- * the active broker is AGY (whose `agentDir` is broker authority state).
+ * the active engine is a CLI one (whose `agentDir` is broker authority state).
  */
 function modelChoiceProfileContext(
 	config: GatewayConfig,
@@ -7415,10 +7427,11 @@ function modelChoiceProfileContext(
 	readonly agentDir: string | undefined;
 	readonly includeProfile?: (name: string, definition: unknown) => boolean;
 } {
-	if (config.engine === "agy") {
+	const { engine } = config;
+	if (isCliEngine(engine)) {
 		return {
 			agentDir: config.gjc.agentDir,
-			includeProfile: (_name, definition) => resolveGjcProfileToAgy(definition).ok,
+			includeProfile: (_name, definition) => resolveGjcProfileForCliEngine(engine, definition).ok,
 		};
 	}
 	return { agentDir: brokerAgentDir ?? config.gjc.agentDir };

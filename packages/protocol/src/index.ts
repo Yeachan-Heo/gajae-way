@@ -177,6 +177,21 @@ export {
 	type WorkSteerResult,
 } from "./catalog";
 export {
+	CLI_ENGINE_SPECS,
+	CLI_ENGINES,
+	type CliEngine,
+	type CliEngineSpec,
+	type CliProfileResolution,
+	cliModelSelectorError,
+	isCliEngine,
+	parseCliEngineVersion,
+	RUNTIME_ENGINES,
+	type RuntimeEngine,
+	resolveGjcProfileForCliEngine,
+	stripCliProviderPrefix,
+	verifyCliEngineExecutable,
+} from "./cli-engines";
+export {
 	type ChannelEngagementDecision,
 	type ChannelEngagementInput,
 	type ChannelEngagementPolicy,

@@ -241,6 +241,41 @@ Provisioning uses the `broker` lease and journaled generations under `broker/pro
 
 Inspect the provision result with `gajaeway-gateway broker-agent status` (or `--json`). Entry states distinguish source changes, private-copy changes, divergence, and missing inputs. `gajaeway ops cycle` projects that drift under `brokerAgent`; it raises `broker_agent_unprovisioned` for an unprovisioned/interrupted state or a missing required `agent.db` copy. Review other drift before forcing a new snapshot, since a changed private copy may contain broker-refreshed state.
 
+### Runtime engines
+
+`engine` selects what runs persona, monitor, and work sessions. It is restart-only and defaults to `"gjc"`; everything above about the private broker applies to `gjc` only.
+
+| `engine` | CLI | Minimum version | Broker process | Credentials |
+|---|---|---|---|---|
+| `gjc` | pinned GJC | pinned | yes | `gajaeway setup --broker-agent` |
+| `agy` | Antigravity CLI | 1.6.0 | yes, unless `agy.serverMode` is `embedded` or `agy.attachExternalServer` is `true` | the CLI's own login |
+| `claude` | Claude Code | 2.1.266 | no | the CLI's own login (`claude auth login`) |
+| `codex` | Codex CLI | 0.153.4 | no | the CLI's own login (`codex login`) |
+
+`gajaeway setup --engine claude` (or `codex`) verifies the CLI and stores its absolute path as `claude.executable` / `codex.executable`. The gateway runs one CLI process per turn as the gateway's own user and resumes the CLI's saved conversation on the next turn, so the CLI must be logged in for that user. The CLI also loads that user's own settings, hooks, and MCP servers.
+
+```json
+{
+  "schemaVersion": 1,
+  "engine": "claude",
+  "model": "opus:high",
+  "claude": { "disallowedTools": ["WebFetch"] }
+}
+```
+
+| Section | Fields |
+|---|---|
+| `claude` | `executable`, `disallowedTools`, `effort` (`low`-`max`), `addDirs`, `settingsFile`, `stateDir` |
+| `codex` | `executable`, `effort` (`low`-`ultra`), `stateDir` |
+
+Every turn runs without permission checks: Claude Code with `--dangerously-skip-permissions` and Codex with `--dangerously-bypass-approvals-and-sandbox`. Anyone who can talk to the agent can therefore have it run commands, change files, and use the network with all rights of the gateway's user, and there is no setting that turns this off. Restrict who may engage it, and run the gateway as a dedicated user or on a host you would trust the agent with. Claude Code refuses this mode as root outside a recognized sandbox, so do not run the gateway as root with `engine: "claude"`.
+
+`model` and `/model set` take the CLI's own model id (`opus`, `gpt-6-astra`), that id with the matching provider prefix (`anthropic/`, `openai-codex/`, `openai/`), or a GJC preset whose default selector uses that provider, each with an optional `:low` to `:max` suffix. Other providers and `:off` are refused.
+
+These engines differ from `gjc`: a message sent during a turn waits for the next turn instead of steering it, a running turn cannot be aborted conditionally, `serviceTier` accepts only `none`, `auto`, and `default`, and compaction is left to the CLI.
+
+Changing `engine` on an existing home changes the broker authority. Stop the gateway and follow [Explicit broker-authority cutover](runbooks/gajaeway-v1.md#explicit-broker-authority-cutover) with `--agent-dir "$GAJAEWAY_HOME/broker/claude"` (or `broker/codex`, or the configured `stateDir`). Existing conversations start fresh on the new engine.
+
 ### GitHub access for work lanes
 
 With the pinned GJC 0.22.0 broker, new and resumed work hosts receive a private

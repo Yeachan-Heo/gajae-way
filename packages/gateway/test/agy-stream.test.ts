@@ -1,11 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import {
-	AgyTurnFrameTranslator,
 	encodeAgyUserInputFrame,
 	parseAgyModelsOutput,
 	parseAgyStreamLine,
 	resolveAgyModelAndEffort,
 } from "../src/orchestrator/agy-stream";
+import { CliTurnFrameTranslator } from "../src/orchestrator/cli-stream";
 
 // Golden NDJSON frames captured directly from agy v1.6.1.
 const GOLDEN_INIT =
@@ -73,12 +73,15 @@ describe("agy-stream", () => {
 		}
 	});
 
-	test("AgyTurnFrameTranslator maps full turn lifecycle to correlated TailFrames without duplicating final text", () => {
-		const translator = new AgyTurnFrameTranslator({
-			opRef: "gw-test-1",
-			commandId: "cmd-1",
-			turnId: "turn-1",
-		});
+	test("CliTurnFrameTranslator maps full turn lifecycle to correlated TailFrames without duplicating final text", () => {
+		const translator = new CliTurnFrameTranslator(
+			{
+				opRef: "gw-test-1",
+				commandId: "cmd-1",
+				turnId: "turn-1",
+			},
+			"agy",
+		);
 		const lines = [
 			GOLDEN_INIT,
 			GOLDEN_USER,
@@ -108,8 +111,8 @@ describe("agy-stream", () => {
 		expect(frames.at(-1)?.idle).toBe(true);
 	});
 
-	test("AgyTurnFrameTranslator emits agent_failed on ERROR result", () => {
-		const translator = new AgyTurnFrameTranslator({ opRef: "gw-err-1", commandId: "c1", turnId: "t1" });
+	test("CliTurnFrameTranslator emits agent_failed on ERROR result", () => {
+		const translator = new CliTurnFrameTranslator({ opRef: "gw-err-1", commandId: "c1", turnId: "t1" }, "agy");
 		const ev = parseAgyStreamLine(GOLDEN_RESULT_ERR);
 		expect(ev).toBeDefined();
 		const frames = ev ? translator.push(ev) : [];

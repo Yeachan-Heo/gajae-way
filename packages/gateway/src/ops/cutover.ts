@@ -2,9 +2,10 @@ import { chmod, lstat, mkdir, realpath } from "node:fs/promises";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
 import { homeLayout } from "@gajae-gateway/home";
+import { type CliEngine, isCliEngine } from "@gajae-gateway/protocol";
 import type { GatewayConfig } from "../config";
 import { assertNoRestoreJournal, withGatewayLease } from "../offline";
-import { loadGjcProfiles } from "../orchestrator/agy-profiles";
+import { loadGjcProfiles } from "../orchestrator/cli-profiles";
 import { Store } from "../store";
 import type { StoreCore } from "../store/core";
 import type { BrokerAuthority } from "../store/groups/bindings";
@@ -32,7 +33,7 @@ const AGY_PROVIDER_PREFIX = "google-antigravity/";
 
 /**
  * Whether a direct string selection satisfies the GJC selector contract:
- * `provider/model` with an optional known `:thinking` suffix. AGY-only bare
+ * `provider/model` with an optional known `:thinking` suffix. A CLI engine's bare
  * model ids and AGY provider-prefixed ids are not GJC-resolvable.
  */
 function gjcSelectorCompatible(selection: string): boolean {
@@ -64,11 +65,11 @@ async function prepareBackupsDir(home: string): Promise<string> {
 }
 
 /**
- * Materializes a fresh AGY state directory without weakening canonical-path
+ * Materializes a fresh CLI engine state directory without weakening canonical-path
  * matching: an existing symlink is followed only if its canonical target is a
  * directory, and a dangling or non-directory target is rejected.
  */
-async function prepareAgyStateDir(path: string): Promise<string> {
+async function prepareCliStateDir(engine: CliEngine, path: string): Promise<string> {
 	let info: Awaited<ReturnType<typeof lstat>>;
 	try {
 		info = await lstat(path);
@@ -79,10 +80,10 @@ async function prepareAgyStateDir(path: string): Promise<string> {
 	}
 	if (info.isSymbolicLink()) {
 		const canonical = await realpath(path);
-		if (!(await lstat(canonical)).isDirectory()) throw new Error(`agy_state_dir_invalid path=${path}`);
+		if (!(await lstat(canonical)).isDirectory()) throw new Error(`${engine}_state_dir_invalid path=${path}`);
 		return canonical;
 	}
-	if (!info.isDirectory()) throw new Error(`agy_state_dir_invalid path=${path}`);
+	if (!info.isDirectory()) throw new Error(`${engine}_state_dir_invalid path=${path}`);
 	return await realpath(path);
 }
 
@@ -95,12 +96,13 @@ export async function runCutover(input: {
 		return await withGatewayLease(config.home, async () => {
 			await assertNoRestoreJournal(config.home);
 			const engine = config.engine ?? "gjc";
-			const expectedDir =
-				engine === "agy" ? (config.agy?.stateDir ?? homeLayout(config.home).agyStateDir) : config.gjc?.agentDir;
-			const expectedLabel = engine === "agy" ? "config.agy.stateDir" : "config.gjc.agentDir";
+			const expectedDir = isCliEngine(engine)
+				? (config[engine]?.stateDir ?? homeLayout(config.home).cliStateDir(engine))
+				: config.gjc?.agentDir;
+			const expectedLabel = isCliEngine(engine) ? `config.${engine}.stateDir` : "config.gjc.agentDir";
 			const expectedPath = expectedDir
-				? engine === "agy"
-					? await prepareAgyStateDir(expectedDir)
+				? isCliEngine(engine)
+					? await prepareCliStateDir(engine, expectedDir)
 					: await realpath(expectedDir).catch(() => resolve(expectedDir))
 				: undefined;
 			const targetPath = await realpath(agentDir);
@@ -170,8 +172,8 @@ export async function runCutover(input: {
 					),
 				);
 				// A conversation or monitor override must be resolvable by the target
-				// engine, not the one that stored it. A previous AGY engine can leave a
-				// bare or provider-prefixed string that only AGY resolves; a fresh GJC
+				// engine, not the one that stored it. A previous CLI engine can leave a
+				// bare or provider-prefixed string that only it resolves; a fresh GJC
 				// authority must never consume it as a profile id or provider selector,
 				// so clear exactly the incompatible rows in the cutover transaction
 				// instead of failing every later turn with invalid_model/model_not_found.

@@ -4,7 +4,17 @@ import { access, chmod, mkdir, readFile, realpath, rename, rm, stat, writeFile }
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { homeLayout } from "@gajae-gateway/home";
-import { type AgyProbeOutcome, MIN_AGY_VERSION, verifyAgyExecutable } from "@gajae-gateway/protocol";
+import {
+	type AgyProbeOutcome,
+	CLI_ENGINE_SPECS,
+	type CliEngine,
+	cliModelSelectorError,
+	isCliEngine,
+	RUNTIME_ENGINES,
+	type RuntimeEngine,
+	resolveGjcProfileForCliEngine,
+	verifyCliEngineExecutable,
+} from "@gajae-gateway/protocol";
 import { printDiscordBotReady, printDiscordSetupGuide } from "./discord-setup";
 
 /**
@@ -23,17 +33,13 @@ import { printDiscordBotReady, printDiscordSetupGuide } from "./discord-setup";
 
 export const SETUP_PLATFORMS = ["discord", "slack", "telegram"] as const;
 export type SetupPlatform = (typeof SETUP_PLATFORMS)[number];
-export const SETUP_ENGINES = ["gjc", "agy"] as const;
-export type SetupEngine = (typeof SETUP_ENGINES)[number];
+export const SETUP_ENGINES = RUNTIME_ENGINES;
+export type SetupEngine = RuntimeEngine;
 /**
- * Service tiers the gateway's AGY engine accepts as no-ops. Every other tier
+ * Service tiers the gateway's CLI engines accept as no-ops. Every other tier
  * is rejected by the gateway config parser, so setup must refuse to persist it.
  */
-const AGY_SERVICE_TIERS = ["none", "auto", "default"] as const;
-const AGY_PROVIDER_PREFIX = "google-antigravity/";
-const AGY_THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
-/** Matches the AGY model id grammar accepted by the gateway config loader. */
-const AGY_MODEL_ID_RE = /^[a-z0-9][a-z0-9._:/-]{1,127}$/i;
+const CLI_ENGINE_SERVICE_TIERS = ["none", "auto", "default"] as const;
 
 /** Environment variables `--from-env` reads. Tokens have no flag spelling on purpose. */
 export const SETUP_ENV = {
@@ -46,7 +52,7 @@ export const SETUP_ENV = {
 } as const;
 
 export const SETUP_USAGE =
-	"usage: gajaeway setup [--from-env] [--engine gjc|agy] [--adapters discord,slack,telegram] [--owner ID[,ID...]] [--discord-app-id ID] | setup --status | setup --broker-agent [--from DIR]";
+	"usage: gajaeway setup [--from-env] [--engine gjc|agy|claude|codex] [--adapters discord,slack,telegram] [--owner ID[,ID...]] [--discord-app-id ID] | setup --status | setup --broker-agent [--from DIR]";
 
 /** Secret file names under `$GAJAEWAY_HOME/secrets`, matching docs/deployment.md. */
 export const SECRET_FILES = {
@@ -420,58 +426,13 @@ async function readJsonObject(path: string): Promise<Record<string, unknown> | u
 	return parsed as Record<string, unknown>;
 }
 
-function agyStringSelectionError(raw: string): string | undefined {
-	const trimmed = raw.trim();
-	if (!trimmed) return "model selector must not be empty";
-	let model = trimmed;
-	if (model.startsWith(AGY_PROVIDER_PREFIX)) model = model.slice(AGY_PROVIDER_PREFIX.length).trim();
-	if (!model) return `model selector "${trimmed}" is missing an agy model id after ${AGY_PROVIDER_PREFIX}`;
-	if (model.includes("/"))
-		return `model selector "${trimmed}" targets another provider; the agy engine only accepts bare agy model ids or ${AGY_PROVIDER_PREFIX}<model>`;
-	let bare = model;
-	const at = bare.lastIndexOf(":");
-	if (at > 0 && AGY_THINKING_LEVELS.has(bare.slice(at + 1))) bare = bare.slice(0, at);
-	if (!AGY_MODEL_ID_RE.test(bare)) return `model "${trimmed}" is not a valid agy model id`;
-	return undefined;
-}
-
 function asSetupRecord(value: unknown): Record<string, unknown> | undefined {
 	return value !== null && typeof value === "object" && !Array.isArray(value)
 		? (value as Record<string, unknown>)
 		: undefined;
 }
 
-function resolveSetupGjcProfileToAgy(definition: unknown): string | undefined {
-	const mapping = asSetupRecord(asSetupRecord(definition)?.model_mapping);
-	const rawDefaults = mapping?.default;
-	const selectors: string[] = [];
-	const add = (candidate: unknown) => {
-		if (typeof candidate !== "string") return;
-		for (const part of candidate.split(",")) {
-			const selector = part.trim();
-			if (selector) selectors.push(selector);
-		}
-	};
-	if (Array.isArray(rawDefaults)) for (const item of rawDefaults) add(item);
-	else add(rawDefaults);
-	for (const selector of selectors) {
-		if (!selector.startsWith(AGY_PROVIDER_PREFIX)) continue;
-		const bare = selector.slice(AGY_PROVIDER_PREFIX.length).trim();
-		if (!bare) continue;
-		let model = bare;
-		const at = bare.lastIndexOf(":");
-		let thinking: string | undefined;
-		if (at > 0 && AGY_THINKING_LEVELS.has(bare.slice(at + 1))) {
-			model = bare.slice(0, at);
-			thinking = bare.slice(at + 1);
-		}
-		if (!AGY_MODEL_ID_RE.test(model)) continue;
-		return thinking ? `${model}:${thinking}` : model;
-	}
-	return undefined;
-}
-
-async function agyExecutableFile(path: string): Promise<string | undefined> {
+async function cliExecutableFile(path: string): Promise<string | undefined> {
 	if (!path || !isAbsolute(path)) return undefined;
 	try {
 		const info = await stat(path);
@@ -493,14 +454,13 @@ const SETUP_PROJECT_ENV_FILES = [
 	".env.production.local",
 	".env.test.local",
 ];
-const SETUP_AGY_SELECTOR_ENV = new Set(["AGY_EXECUTABLE", "HOME", "USERPROFILE", "PATH"]);
-
 /**
  * Fail closed when a project dotenv could feed the executable selector, before
- * setup consults AGY_EXECUTABLE/PATH or probes any candidate. Mirrors the
+ * setup consults the engine's executable variable or PATH or probes any candidate. Mirrors the
  * runtime resolution guard so setup never executes a project-selected binary.
  */
-function assertTrustedAgySetupEnvironment(env: NodeJS.ProcessEnv): void {
+function assertTrustedCliSetupEnvironment(executableEnv: string, env: NodeJS.ProcessEnv): void {
+	const selectorEnv = new Set([executableEnv, "HOME", "USERPROFILE", "PATH"]);
 	const roots = new Set<string>([process.cwd()]);
 	if (env.PWD) roots.add(env.PWD);
 	for (const root of roots) {
@@ -516,7 +476,7 @@ function assertTrustedAgySetupEnvironment(env: NodeJS.ProcessEnv): void {
 				const name = match[1];
 				if (name === undefined) continue;
 				const key = process.platform === "win32" ? name.toUpperCase() : name;
-				if (SETUP_AGY_SELECTOR_ENV.has(key) && env[key] !== undefined) {
+				if (selectorEnv.has(key) && env[key] !== undefined) {
 					throw new Error(`Cannot trust project-declared ${key}; launch from a clean service directory`);
 				}
 			}
@@ -524,13 +484,13 @@ function assertTrustedAgySetupEnvironment(env: NodeJS.ProcessEnv): void {
 	}
 }
 
-const SETUP_AGY_PROBE_TIMEOUT_MS = 2_000;
+const SETUP_CLI_PROBE_TIMEOUT_MS = 2_000;
 
 /**
- * Bounded probe for one AGY command. Setup runs this only after
+ * Bounded probe for one engine CLI command. Setup runs this only after
  * `assertTrustedAgySetupEnvironment` has passed.
  */
-async function probeAgySetupCommand(
+async function probeCliSetupCommand(
 	path: string,
 	args: readonly string[],
 	env: NodeJS.ProcessEnv,
@@ -592,99 +552,106 @@ async function probeAgySetupCommand(
 }
 
 /**
- * Bounded AGY executable check using the same parser and identity confirmation
+ * Bounded engine executable check using the same parser and identity confirmation
  * as the gateway's runtime preflight so setup never persists a config boot will reject.
  */
-async function agySetupVersionError(path: string, env: NodeJS.ProcessEnv): Promise<string | undefined> {
-	const result = await verifyAgyExecutable((args, timeoutMs) => probeAgySetupCommand(path, args, env, timeoutMs), {
-		timeoutMs: SETUP_AGY_PROBE_TIMEOUT_MS,
-	});
+async function cliSetupVersionError(
+	engine: CliEngine,
+	path: string,
+	env: NodeJS.ProcessEnv,
+): Promise<string | undefined> {
+	const { productName, minVersion, executableEnv } = CLI_ENGINE_SPECS[engine];
+	const result = await verifyCliEngineExecutable(
+		engine,
+		(args, timeoutMs) => probeCliSetupCommand(path, args, env, timeoutMs),
+		{ timeoutMs: SETUP_CLI_PROBE_TIMEOUT_MS },
+	);
 	if (result.ok) return undefined;
-	if (result.reason === "timeout") {
-		return `cannot configure engine "agy": ${path} ${result.probe} timed out after ${SETUP_AGY_PROBE_TIMEOUT_MS}ms; install Antigravity CLI (>= ${MIN_AGY_VERSION}) or fix config.agy.executable, then rerun setup`;
-	}
-	if (result.reason === "error") {
-		return `cannot configure engine "agy": ${path} ${result.error}; install Antigravity CLI (>= ${MIN_AGY_VERSION}) or fix config.agy.executable, then rerun setup`;
-	}
-	if (result.reason === "below-minimum") {
-		return `cannot configure engine "agy": ${path} ${result.error}; upgrade Antigravity CLI (>= ${MIN_AGY_VERSION}), set AGY_EXECUTABLE, or fix config.agy.executable, then rerun setup`;
-	}
-	return `cannot configure engine "agy": ${path} is not an agy executable (${result.probe} exited without a valid agy version); install Antigravity CLI (>= ${MIN_AGY_VERSION}) or fix config.agy.executable, then rerun setup`;
+	const problem = `cannot configure engine "${engine}": ${path}`;
+	const fix = `install ${productName} (>= ${minVersion}) or fix config.${engine}.executable, then rerun setup`;
+	if (result.reason === "timeout")
+		return `${problem} ${result.probe} timed out after ${SETUP_CLI_PROBE_TIMEOUT_MS}ms; ${fix}`;
+	if (result.reason === "error") return `${problem} ${result.error}; ${fix}`;
+	if (result.reason === "below-minimum")
+		return `${problem} ${result.error}; upgrade ${productName} (>= ${minVersion}), set ${executableEnv}, or fix config.${engine}.executable, then rerun setup`;
+	return `${problem} is not ${engine === "agy" ? "an" : "a"} ${engine} executable (${result.probe} exited without a valid ${engine} version); ${fix}`;
 }
 
-/** Result of resolving the AGY executable setup must persist for managed services. */
-interface AgySetupExecutableResolution {
+/** Result of resolving the engine executable setup must persist for managed services. */
+interface CliSetupExecutableResolution {
 	readonly error?: string;
 	readonly executable?: string;
-	/** True when setup resolved an executable itself and must write it to config.agy.executable. */
+	/** True when setup resolved an executable itself and must write it to `config.<engine>.executable`. */
 	readonly persist?: boolean;
 }
 
 /**
- * Resolves the AGY executable boot will use. An existing configured path is
+ * Resolves the engine executable boot will use. An existing configured path is
  * validated and preserved; otherwise the first executable candidate found
  * (environment, PATH, standard user locations) is returned so setup can persist
  * it for LaunchAgent/systemd services, which receive only GAJAEWAY_HOME and
  * their own PATH.
  */
-async function resolveAgySetupExecutable(
+async function resolveCliSetupExecutable(
+	engine: CliEngine,
 	existingConfig: Record<string, unknown> | undefined,
 	env: NodeJS.ProcessEnv,
-): Promise<AgySetupExecutableResolution> {
+): Promise<CliSetupExecutableResolution> {
+	const { binary, executableEnv, productName, minVersion } = CLI_ENGINE_SPECS[engine];
 	try {
-		assertTrustedAgySetupEnvironment(env);
+		assertTrustedCliSetupEnvironment(executableEnv, env);
 	} catch (error) {
 		const detail = error instanceof Error ? error.message : String(error);
-		return { error: `cannot configure engine "agy": ${detail}` };
+		return { error: `cannot configure engine "${engine}": ${detail}` };
 	}
-	const agy = asSetupRecord(existingConfig?.agy);
-	const rawConfigured = typeof agy?.executable === "string" ? agy.executable : "";
+	const section = asSetupRecord(existingConfig?.[engine]);
+	const rawConfigured = typeof section?.executable === "string" ? section.executable : "";
 	const configured = rawConfigured.trim();
 	if (configured) {
 		if (!isAbsolute(configured))
 			return {
-				error: `cannot configure engine "agy": config.agy.executable must be an absolute path to the agy executable; fix ${configured}, then rerun setup`,
+				error: `cannot configure engine "${engine}": config.${engine}.executable must be an absolute path to the ${engine} executable; fix ${configured}, then rerun setup`,
 			};
-		if (!(await agyExecutableFile(configured)))
+		if (!(await cliExecutableFile(configured)))
 			return {
-				error: `cannot configure engine "agy": config.agy.executable is not an executable agy file: ${configured}; install Antigravity CLI (>= ${MIN_AGY_VERSION}) or fix the path, then rerun setup`,
+				error: `cannot configure engine "${engine}": config.${engine}.executable is not an executable ${engine} file: ${configured}; install ${productName} (>= ${minVersion}) or fix the path, then rerun setup`,
 			};
-		const versionError = await agySetupVersionError(configured, env);
+		const versionError = await cliSetupVersionError(engine, configured, env);
 		if (versionError !== undefined) return { error: versionError };
 		return {
 			executable: configured,
 			...(configured === rawConfigured ? {} : { persist: true }),
 		};
 	}
-	const explicit = env.AGY_EXECUTABLE;
+	const explicit = env[executableEnv];
 	const candidates: string[] = [];
 	if (explicit) candidates.push(explicit);
-	const fromPath = env.PATH !== undefined ? Bun.which("agy", { PATH: env.PATH }) : Bun.which("agy");
+	const fromPath = env.PATH !== undefined ? Bun.which(binary, { PATH: env.PATH }) : Bun.which(binary);
 	if (fromPath) candidates.push(fromPath);
 	const home = env.HOME || homedir();
-	candidates.push(join(home, ".local", "bin", "agy"), "/usr/local/bin/agy", "/opt/homebrew/bin/agy");
+	candidates.push(join(home, ".local", "bin", binary), `/usr/local/bin/${binary}`, `/opt/homebrew/bin/${binary}`);
 	let versionError: string | undefined;
 	for (const candidate of candidates) {
-		const resolved = await agyExecutableFile(candidate);
+		const resolved = await cliExecutableFile(candidate);
 		if (!resolved) continue;
-		const candidateVersionError = await agySetupVersionError(resolved, env);
+		const candidateVersionError = await cliSetupVersionError(engine, resolved, env);
 		if (candidateVersionError === undefined) return { executable: resolved, persist: true };
 		if (explicit !== undefined && candidate === explicit) return { error: candidateVersionError };
 		versionError ??= candidateVersionError;
 	}
 	if (versionError !== undefined) return { error: versionError };
 	return {
-		error: `cannot configure engine "agy": no agy executable is available in this environment (the stock Compose image installs GJC only and does not wire an AGY server); install Antigravity CLI (>= ${MIN_AGY_VERSION}), set AGY_EXECUTABLE, or set config.agy.executable, then rerun setup`,
+		error: `cannot configure engine "${engine}": no ${engine} executable is available in this environment (the stock Compose image installs GJC only and does not wire a ${engine} CLI); install ${productName} (>= ${minVersion}), set ${executableEnv}, or set config.${engine}.executable, then rerun setup`,
 	};
 }
 
 /**
  * Validates the model a setup engine switch would preserve against the same
- * AGY ingress rules the gateway applies at boot. Rejects an incompatible GJC
+ * engine ingress rules the gateway applies at boot. Rejects an incompatible GJC
  * selector before any file is modified instead of leaving an unbootable config.
  */
-async function agySetupModelError(model: unknown, agentDir: string): Promise<string | undefined> {
-	if (typeof model === "string") return agyStringSelectionError(model);
+async function cliSetupModelError(engine: CliEngine, model: unknown, agentDir: string): Promise<string | undefined> {
+	if (typeof model === "string") return cliModelSelectorError(engine, model);
 	const record = asSetupRecord(model);
 	if (!record || Object.keys(record).length !== 1 || typeof record.preset !== "string" || record.preset.trim() === "")
 		return "model must be a non-empty selector string or contain only preset";
@@ -698,12 +665,11 @@ async function agySetupModelError(model: unknown, agentDir: string): Promise<str
 		// Missing or malformed models.yml: there are no GJC profiles to resolve.
 	}
 	if (profiles.has(preset)) {
-		const resolved = resolveSetupGjcProfileToAgy(profiles.get(preset));
-		if (resolved === undefined)
-			return `GJC profile "${preset}" is not supported by the agy engine (profile default model selector is not an agy model)`;
+		const resolved = resolveGjcProfileForCliEngine(engine, profiles.get(preset));
+		if (!resolved.ok) return `GJC profile "${preset}" is not supported by the ${engine} engine (${resolved.error})`;
 		return undefined;
 	}
-	return agyStringSelectionError(preset);
+	return cliModelSelectorError(engine, preset);
 }
 
 export interface ApplySetupOptions {
@@ -741,32 +707,38 @@ export async function applySetup(options: ApplySetupOptions): Promise<AppliedSet
 	const mergedEngine = options.engine ?? existingConfig?.engine ?? "gjc";
 	const existingServiceTier = existingConfig?.serviceTier;
 	if (
-		mergedEngine === "agy" &&
+		isCliEngine(mergedEngine) &&
 		existingServiceTier !== undefined &&
-		!(typeof existingServiceTier === "string" && (AGY_SERVICE_TIERS as readonly string[]).includes(existingServiceTier))
+		!(
+			typeof existingServiceTier === "string" &&
+			(CLI_ENGINE_SERVICE_TIERS as readonly string[]).includes(existingServiceTier)
+		)
 	) {
 		throw new SetupError(
-			`cannot configure engine "agy" with serviceTier ${JSON.stringify(existingServiceTier)}: the agy engine has no processing-tier control and only accepts ${AGY_SERVICE_TIERS.join(", ")}; remove serviceTier or set it to one of those in ${configPath}, then rerun setup`,
+			`cannot configure engine "${mergedEngine}" with serviceTier ${JSON.stringify(existingServiceTier)}: the ${mergedEngine} engine has no processing-tier control and only accepts ${CLI_ENGINE_SERVICE_TIERS.join(", ")}; remove serviceTier or set it to one of those in ${configPath}, then rerun setup`,
 		);
 	}
-	if (mergedEngine === "agy" && existingConfig?.model !== undefined) {
+	if (isCliEngine(mergedEngine) && existingConfig?.model !== undefined) {
 		const existingGjc = asSetupRecord(existingConfig.gjc);
 		const agentDir =
 			typeof existingGjc?.agentDir === "string" && existingGjc.agentDir.trim() !== ""
 				? existingGjc.agentDir
 				: homeLayout(home).brokerAgentDir;
-		const modelError = await agySetupModelError(existingConfig.model, agentDir);
+		const modelError = await cliSetupModelError(mergedEngine, existingConfig.model, agentDir);
 		if (modelError !== undefined) {
 			throw new SetupError(
-				`cannot configure engine "agy" with model ${JSON.stringify(existingConfig.model)}: ${modelError}; replace model in ${configPath} with an agy-compatible selector or remove it, then rerun setup`,
+				`cannot configure engine "${mergedEngine}" with model ${JSON.stringify(existingConfig.model)}: ${modelError}; replace model in ${configPath} with a ${mergedEngine}-compatible selector or remove it, then rerun setup`,
 			);
 		}
 	}
-	let agyExecutableToPersist: string | undefined;
-	if (mergedEngine === "agy") {
-		const executable = await resolveAgySetupExecutable(existingConfig, options.env ?? process.env);
+	let engineSection: Record<string, unknown> | undefined;
+	if (isCliEngine(mergedEngine)) {
+		const executable = await resolveCliSetupExecutable(mergedEngine, existingConfig, options.env ?? process.env);
 		if (executable.error !== undefined) throw new SetupError(executable.error);
-		if (executable.persist) agyExecutableToPersist = executable.executable;
+		if (executable.persist)
+			engineSection = {
+				[mergedEngine]: { ...asSetupRecord(existingConfig?.[mergedEngine]), executable: executable.executable },
+			};
 	}
 	const existingAdapters = new Map<SetupPlatform, Record<string, unknown> | undefined>();
 	for (const platform of SETUP_PLATFORMS)
@@ -832,13 +804,10 @@ export async function applySetup(options: ApplySetupOptions): Promise<AppliedSet
 			? (base.ownerTarget as Record<string, unknown>)
 			: undefined;
 	const ownerTarget = existingOwnerTarget ?? undefined;
-	const existingAgy = asSetupRecord(base.agy);
-	const agy =
-		agyExecutableToPersist === undefined ? undefined : { ...(existingAgy ?? {}), executable: agyExecutableToPersist };
 	const config = {
 		...base,
 		...(options.engine ? { engine: options.engine } : {}),
-		...(agy ? { agy } : {}),
+		...engineSection,
 		credentials: { ...previousCredentials, ...credentials },
 		...(owners.length > 0 ? { mentionAllowlist: owners } : {}),
 		...(ownerTarget ? { ownerTarget } : {}),

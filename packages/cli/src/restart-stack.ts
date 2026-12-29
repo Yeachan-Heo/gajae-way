@@ -1245,9 +1245,9 @@ async function runRestartStackWithLease(
 	// After an update whose drain failed, binaries and release manifest are new but gjc/current is old.
 	// Any later restart-stack, including manual, must apply the pending pin if it differs from current.
 	// This must happen before broker-host verification so it accepts the new version.
-	// The agy engine does not install or launch gjc, so there is no pin to validate or flip.
-	const requiresGjcBrokerProvisioning = engineConfig.engine !== "agy";
-	let pinnedGjcVersion = engineConfig.engine === "agy" ? undefined : options.gjcVersionToPinAfterBrokerRestart;
+	// CLI engines do not install or launch gjc, so there is no pin to validate or flip.
+	const requiresGjcBrokerProvisioning = engineConfig.engine === "gjc";
+	let pinnedGjcVersion = engineConfig.engine !== "gjc" ? undefined : options.gjcVersionToPinAfterBrokerRestart;
 	if (requiresGjcBrokerProvisioning && pinnedGjcVersion === undefined && binDir !== undefined) {
 		try {
 			pinnedGjcVersion = await readPinnedGjcVersion(join(binDir, "package.json"));
@@ -1311,7 +1311,10 @@ async function runRestartStackWithLease(
 		try {
 			if (step.label === "dev.gajaeway.broker" && skipBrokerUnit) {
 				step.result = "skipped";
-				step.detail = "broker service is not used with the embedded or external agy server";
+				step.detail =
+					engineConfig.engine === "agy"
+						? "broker service is not used with the embedded or external agy server"
+						: `broker service is not used with the ${engineConfig.engine} engine`;
 				delete step.command;
 				await writeReceipt(options.home, receipt);
 				continue;
