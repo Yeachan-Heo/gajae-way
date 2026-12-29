@@ -628,6 +628,34 @@ describe("gajaeway up", () => {
 		expect(log).not.toContain("Could not confirm running adapter");
 	});
 
+	test("does not start a disconnected adapter when the gateway was not started by up", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-unmanaged-"));
+		tempDirs.push(home);
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		await mkdir(join(home, "workspace"), { recursive: true });
+		await writeFile(join(home, "workspace", "SOUL.md"), "# Existing\n");
+		await writeFile(join(home, "adapter-slack.json"), JSON.stringify({ botToken: "xoxb-1" }));
+
+		const spawned: UpSpawnSpec[] = [];
+		const logs: string[] = [];
+		const res = await runUp([], {
+			home,
+			log: (line) => logs.push(line),
+			probeGateway: async () => true,
+			readConnectedClients: async () => [],
+			spawnDetached: (spec) => {
+				spawned.push(spec);
+				return 64_001;
+			},
+		});
+
+		expect(res.alreadyRunning).toBe(true);
+		expect(spawned).toEqual([]);
+		const log = logs.join("\n");
+		expect(log).toContain("Could not confirm running adapter(s): slack; not started.");
+		expect(log).not.toContain("Running adapters:");
+	});
+
 	test("spawns nothing for an untracked adapter already connected according to gateway.status", async () => {
 		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-connected-adapter-"));
 		tempDirs.push(home);

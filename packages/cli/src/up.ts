@@ -759,14 +759,15 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 						connectedClients = undefined;
 					}
 				}
-				// Without a well-formed connected-client census we cannot tell an externally
-				// started adapter from a missing one, so refuse to risk a duplicate process.
-				if (connectedClients === undefined) {
-					unconfirmedAdapters.push(adapter);
+				if (connectedClients?.includes(role)) {
+					runningAdapters.push(adapter);
 					continue;
 				}
-				if (connectedClients.includes(role)) {
-					runningAdapters.push(adapter);
+				// "Not connected" proves "not running" only for a stack this command started: an
+				// adapter run by another supervisor may be alive and reconnecting. Without that
+				// proof, or without a client census, refuse to risk a duplicate process.
+				if (connectedClients === undefined || !aliveByRole.has("daemon")) {
+					unconfirmedAdapters.push(adapter);
 					continue;
 				}
 				if (await launchAdapter(adapter)) startedAdapters.push(adapter);
