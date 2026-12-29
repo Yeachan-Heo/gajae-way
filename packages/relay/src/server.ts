@@ -124,6 +124,15 @@ function normalizeUserCode(input: string): string {
 	return stripped.length === 8 ? `${stripped.slice(0, 4)}-${stripped.slice(4, 8)}` : input.trim().toUpperCase();
 }
 
+function escapeHtml(input: string): string {
+	return input
+		.replace(/&/g, "&amp;")
+		.replace(/</g, "&lt;")
+		.replace(/>/g, "&gt;")
+		.replace(/"/g, "&quot;")
+		.replace(/'/g, "&#39;");
+}
+
 function jsonResponse(status: number, body: unknown): Response {
 	return new Response(JSON.stringify(body), {
 		status,
@@ -406,7 +415,11 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 				if (oauthError || !code) {
 					session.status = "failed";
 					session.error = oauthError ?? "missing_code";
-					return htmlResponse(400, "Slack authorization cancelled", `<p>Slack returned: ${session.error}</p>`);
+					return htmlResponse(
+						400,
+						"Slack authorization cancelled",
+						`<p>Slack returned: ${escapeHtml(session.error)}</p>`,
+					);
 				}
 				const redirectUri = `${baseUrl()}/v1/oauth/slack/callback`;
 				const form = new URLSearchParams({
@@ -424,7 +437,11 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 				if (!exchange.ok || payload.ok !== true || typeof payload.access_token !== "string") {
 					session.status = "failed";
 					session.error = typeof payload.error === "string" ? payload.error : `http_${exchange.status}`;
-					return htmlResponse(502, "Slack OAuth failed", `<p>Could not exchange OAuth code (${session.error}).</p>`);
+					return htmlResponse(
+						502,
+						"Slack OAuth failed",
+						`<p>Could not exchange OAuth code (${escapeHtml(session.error)}).</p>`,
+					);
 				}
 				const team = (payload.team as Record<string, unknown> | undefined) ?? {};
 				const authedUser = (payload.authed_user as Record<string, unknown> | undefined) ?? {};
