@@ -74,7 +74,6 @@ Slack / Discord / Telegram  (다중 발화 팀 채널, 스레드, DM)
   "engine": "agy",
   "model": "gemini-4-neon-high",
   "agy": {
-    "executable": "agy",
     "serverMode": "attached",
     "transport": "per-turn",
     "sandbox": true
@@ -82,11 +81,16 @@ Slack / Discord / Telegram  (다중 발화 팀 채널, 스레드, DM)
 }
 ```
 
+`agy.executable`은 선택 사항이며, 지정할 경우 절대 경로여야 합니다. 생략하면 게이트웨이가 `AGY_EXECUTABLE`, `PATH` 또는 표준 설치 경로에서 `agy`를 자동으로 찾습니다.
+
 ```sh
-# 브로커 권한 전환 (자동 DB 백업 + 진행 중 작업 내보내기 포함)
+# 오프라인 브로커 권한 전환 (자동 DB 백업 + 진행 중 작업 내보내기 생성)
+# 먼저 게이트웨이를 중지하세요. 이 명령은 게이트웨이의 배타적 lease를 획득합니다.
 GAJAEWAY_HOME="$HOME/.gajaeway" ./dist/gajaeway-gateway cutover \
   --agent-dir "$HOME/.gajaeway/broker/agy"
 ```
+
+`cutover`는 실행 중인 게이트웨이에서 바로 전환하는 기능이 아니라 오프라인 절차입니다. 이 명령은 게이트웨이의 배타적 lease를 획득하므로 게이트웨이가 실행 중이면 실패합니다. 따라서 전환 구간 동안 게이트웨이 서비스를 중지하고 자동 재시작을 비활성화해야 하며, `cutover`는 브로커를 중지하거나 재시작하지 않습니다. 전환이 성공한 뒤에만 브로커와 게이트웨이를 설정된 대상으로 재시작하세요. 자세한 절차는 운영자 런북의 [명시적 브로커 권한 전환](docs/runbooks/gajaeway-v1.md#explicit-broker-authority-cutover)을 따르세요.
 
 채팅방에서는 `/model <모델ID>`로 대화 도중 실시간 모델 전환도 가능합니다(`/model clear`로 기본 모델 복귀).
 
