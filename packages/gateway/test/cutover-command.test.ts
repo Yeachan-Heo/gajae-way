@@ -275,6 +275,83 @@ test("agy cutover updates the configured non-default dbPath instead of the home-
 	}
 });
 
+test("CLI cutover clears bare overrides from the previous engine and preserves portable ones", async () => {
+	const root = await mkdtemp(join(tmpdir(), "gajaeway-cutover-cli-model-"));
+	homes.push(root);
+	const home = join(root, "home");
+	const oldState = join(root, "old-state");
+	const targetState = join(root, "target-state");
+	await Promise.all([mkdir(home), mkdir(oldState), mkdir(targetState)]);
+	const layout = homeLayout(home);
+	await mkdir(layout.brokerAgentDir, { recursive: true });
+	await writeFile(
+		join(layout.brokerAgentDir, "models.yml"),
+		["profiles:", "  sol-balanced:", "    model_mapping: { default: 'openai-codex/gpt-6-luna:high' }"].join("\n"),
+	);
+	await writeFile(
+		join(home, "config.json"),
+		JSON.stringify({
+			schemaVersion: 1,
+			engine: "codex",
+			model: "openai-codex/gpt-6-astra:high",
+			codex: { stateDir: targetState },
+		}),
+	);
+	const config = await loadConfig({ home });
+	const oldCanonical = await realpath(oldState);
+	const database = await Store.open(layout.db, {
+		authority: { canonicalAgentDir: oldCanonical, identity: `agy:${oldCanonical}` },
+	});
+	const registry = new MonitorRegistry(database, { engine: "codex", agentDir: config.gjc.agentDir });
+	const spec = {
+		name: "monitor",
+		trigger: { kind: "cron", schedule: "0 9 * * *" },
+		eventTypes: ["tick"],
+		enabled: false,
+	} as const;
+	const bareMonitor = registry.add({ ...spec, name: "old-bare-monitor", model: "gemini-4-pro:high" });
+	const compatibleMonitor = registry.add({
+		...spec,
+		name: "target-monitor",
+		model: "openai-codex/gpt-6-astra:high",
+	});
+	database.transaction((tx) => {
+		database.bindings.modelSet(tx, "discord:channel:agy-bare", "gemini-4-pro", "owner");
+		database.bindings.modelSet(tx, "discord:channel:agy-preset", { preset: "gemini-4-pro:high" }, "owner");
+		database.bindings.modelSet(tx, "discord:channel:gjc-profile", { preset: "sol-balanced" }, "owner");
+		database.bindings.modelSet(tx, "discord:channel:target-prefixed", "openai-codex/gpt-6-astra:high", "owner");
+	});
+	database.close();
+	const log = console.log;
+	const info = console.info;
+	console.log = () => {};
+	console.info = () => {};
+	try {
+		expect(await runCutover({ config, agentDir: targetState })).toBe(0);
+	} finally {
+		console.log = log;
+		console.info = info;
+	}
+	const current = await Store.openReadonly(layout.db);
+	try {
+		expect(current.bindings.authority).toEqual({
+			canonicalAgentDir: await realpath(targetState),
+			identity: `codex:${await realpath(targetState)}`,
+		});
+		expect(current.bindings.modelGet("discord:channel:agy-bare")).toBeUndefined();
+		expect(current.bindings.modelGet("discord:channel:agy-preset")).toBeUndefined();
+		expect(current.bindings.modelGet("discord:channel:gjc-profile")?.selection).toEqual({ preset: "sol-balanced" });
+		expect(current.bindings.modelGet("discord:channel:target-prefixed")?.selection).toBe(
+			"openai-codex/gpt-6-astra:high",
+		);
+		const rows = new Map(current.monitors.rows().map((row) => [row.monitor_id, row.model_json]));
+		expect(rows.get(bareMonitor.monitorId)).toBeNull();
+		expect(rows.get(compatibleMonitor.monitorId)).toBe(JSON.stringify("openai-codex/gpt-6-astra:high"));
+	} finally {
+		current.close();
+	}
+});
+
 test("administrative cutover refuses a non-latest schema without migrating it", async () => {
 	const f = await fixture();
 	const raw = new Database(f.layout.db);

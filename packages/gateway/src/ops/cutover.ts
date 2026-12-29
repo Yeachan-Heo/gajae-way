@@ -2,10 +2,10 @@ import { chmod, lstat, mkdir, realpath } from "node:fs/promises";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
 import { homeLayout } from "@gajae-gateway/home";
-import { type CliEngine, isCliEngine } from "@gajae-gateway/protocol";
+import { type CliEngine, isCliEngine, RUNTIME_ENGINES, type RuntimeEngine } from "@gajae-gateway/protocol";
 import type { GatewayConfig } from "../config";
 import { assertNoRestoreJournal, withGatewayLease } from "../offline";
-import { loadGjcProfiles } from "../orchestrator/cli-profiles";
+import { loadGjcProfiles, validateCliModelSelectionSync } from "../orchestrator/cli-profiles";
 import { Store } from "../store";
 import type { StoreCore } from "../store/core";
 import type { BrokerAuthority } from "../store/groups/bindings";
@@ -53,6 +53,44 @@ function gjcSelectionCompatible(
 ): boolean {
 	if (selection === undefined) return false;
 	return typeof selection === "string" ? gjcSelectorCompatible(selection) : profiles.has(selection.preset);
+}
+
+/**
+ * The engine that stored an override: CLI authorities carry `<engine>:` in their
+ * identity, while a GJC authority carries `gjc:`. Older or foreign identities
+ * report undefined and are treated as a different engine.
+ */
+function recordedEngine(authority: BrokerAuthority | null): RuntimeEngine | undefined {
+	const prefix = authority?.identity.split(":", 1)[0];
+	return prefix !== undefined && (RUNTIME_ENGINES as readonly string[]).includes(prefix)
+		? (prefix as RuntimeEngine)
+		: undefined;
+}
+
+/**
+ * A bare selector or unresolved preset names no provider or engine, so it is only
+ * portable to the same CLI engine that stored it. A GJC profile or provider-prefixed
+ * selector can be validated for the target engine directly.
+ */
+function cliBareSelection(
+	selection: NonNullable<ReturnType<typeof parseModelSelection>>,
+	profiles: ReadonlyMap<string, unknown>,
+): boolean {
+	if (typeof selection === "string") return !selection.includes("/");
+	const preset = selection.preset.trim();
+	return !profiles.has(preset) && !preset.includes("/");
+}
+
+function cliSelectionCompatible(
+	engine: CliEngine,
+	selection: ReturnType<typeof parseModelSelection>,
+	profiles: ReadonlyMap<string, unknown>,
+	agentDir: string | undefined,
+	rejectBareFromOtherEngine: boolean,
+): boolean {
+	if (selection === undefined) return false;
+	if (!validateCliModelSelectionSync(engine, selection, agentDir).ok) return false;
+	return !(rejectBareFromOtherEngine && cliBareSelection(selection, profiles));
 }
 
 async function prepareBackupsDir(home: string): Promise<string> {
@@ -194,6 +232,24 @@ export async function runCutover(input: {
 						}
 						if (!gjcSelectionCompatible(parseModelSelection(parsed), profiles))
 							invalidMonitorModels.push(row.monitor_id);
+					}
+				} else {
+					const profiles = await loadGjcProfiles(config.gjc.agentDir);
+					const engineChanged = recordedEngine(recordedAuthority) !== engine;
+					const compatible = (selection: ReturnType<typeof parseModelSelection>) =>
+						cliSelectionCompatible(engine, selection, profiles, config.gjc.agentDir, engineChanged);
+					for (const override of database.bindings.modelOverrides()) {
+						if (!compatible(override.selection)) invalidModelOverrides.push(override.originKey);
+					}
+					for (const row of database.monitors.rows()) {
+						if (row.model_json === null) continue;
+						let parsed: unknown;
+						try {
+							parsed = JSON.parse(row.model_json);
+						} catch {
+							parsed = undefined;
+						}
+						if (!compatible(parseModelSelection(parsed))) invalidMonitorModels.push(row.monitor_id);
 					}
 				}
 				if (invalidModelOverrides.length > 0)
