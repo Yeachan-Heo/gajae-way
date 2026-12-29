@@ -1,0 +1,181 @@
+import { describe, expect, test } from "bun:test";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { CliClient } from "../src/orchestrator/cli-client";
+import { CliSessionPort } from "../src/orchestrator/cli-session-port";
+import { claudeRuntimeAdapter, claudeTurnAdapter } from "../src/orchestrator/claude-engine";
+import { codexRuntimeAdapter, codexTurnAdapter } from "../src/orchestrator/codex-engine";
+import { SessionTerminalError } from "../src/orchestrator/session-port";
+import { Store } from "../src/store";
+
+type Engine = "claude" | "codex";
+
+function fakeProcess(input: { readonly pid: number; readonly stdout?: string; readonly stderr?: string; readonly exitCode: number }) {
+	let resolveExit!: (code: number) => void;
+	const exited = new Promise<number>((resolve) => {
+		resolveExit = resolve;
+	});
+	let ended = false;
+	const finish = () => {
+		if (ended) return;
+		ended = true;
+		resolveExit(input.exitCode);
+	};
+	const encoder = new TextEncoder();
+	const stream = (text?: string) =>
+		new ReadableStream<Uint8Array>({
+			start(controller) {
+				if (text) controller.enqueue(encoder.encode(text));
+				controller.close();
+			},
+		});
+	return {
+		pid: input.pid,
+		stdout: stream(input.stdout),
+		stderr: stream(input.stderr),
+		stdin: {
+			write() {},
+			async flush() {},
+			async end() {
+				finish();
+			},
+		},
+		exited,
+		kill() {
+			finish();
+		},
+	};
+}
+
+function invokeEngine(engine: Engine, conversationId: string) {
+	const fakeSpawn = (() => {
+		if (engine === "claude") {
+			const message = `No conversation found with session ID: ${conversationId}`;
+			const result = JSON.stringify({
+				type: "result",
+				subtype: "error_during_execution",
+				is_error: true,
+				session_id: conversationId,
+				errors: [message],
+			});
+			return fakeProcess({ pid: 4242, stdout: `${result}\n`, exitCode: 1 });
+		}
+		return fakeProcess({
+			pid: 4243,
+			stderr: `Error: thread/resume: thread/resume failed: no rollout found for thread id ${conversationId} (code -32600)\n`,
+			exitCode: 1,
+		});
+	}) as unknown as typeof Bun.spawn;
+	const runtimeAdapter = engine === "claude" ? claudeRuntimeAdapter : codexRuntimeAdapter;
+	const turnAdapter = engine === "claude" ? claudeTurnAdapter({}) : codexTurnAdapter({});
+	return { fakeSpawn, runtimeAdapter, turnAdapter };
+}
+
+for (const engine of ["claude", "codex"] as const) {
+	describe(`${engine} missing-conversation crash recovery`, () => {
+		test("settles the persisted operation as a submission failure after a crash between deletion and result persistence", async () => {
+			const home = await mkdtemp(join(tmpdir(), `gajaeway-${engine}-missing-crash-`));
+			const workspace = join(home, "workspace");
+			const stateDir = join(home, "state");
+			const dbPath = join(home, "gateway.db");
+			const conversationId = `${engine}-conv-old`;
+			await mkdir(workspace, { recursive: true });
+			await mkdir(stateDir, { recursive: true });
+			const { fakeSpawn, runtimeAdapter, turnAdapter } = invokeEngine(engine, conversationId);
+			const clientOptions = {
+				executable: join(home, `fake-${engine}`),
+				stateDir,
+				gatewayHome: home,
+				cwd: workspace,
+				spawn: fakeSpawn,
+			};
+			const makeClient = () => new CliClient(clientOptions, runtimeAdapter);
+			const client1 = makeClient();
+			const authority = { canonicalAgentDir: client1.agentDir, identity: `${engine}:${client1.agentDir}` };
+			const store1 = await Store.open(dbPath, { authority });
+			let store1Closed = false;
+			let store2: Store | undefined;
+			try {
+				const port1 = new CliSessionPort({
+					gatewayHome: home,
+					workspace,
+					database: store1,
+					client: client1,
+					adapter: turnAdapter,
+					authority,
+					processControl: { inspect: async () => ({ outcome: "gone" }), kill: async () => {} },
+				});
+				const binding = await port1.bind({ originKey: `slack/dm/MISSING-${engine}`, epoch: 1, repo: workspace });
+				store1.core.metaSet(`${engine}_conv:${binding.sessionId}`, conversationId);
+				const opRef = `gw-missing-${engine}`;
+				const opKey = `${engine}_op:${binding.sessionId}:${opRef}`;
+				const conversationKey = `${engine}_conv:${binding.sessionId}`;
+
+				const originalMetaSet = store1.core.metaSet.bind(store1.core);
+				let crashedBeforeFinalPersist = false;
+				store1.core.metaSet = ((key: string, value: string) => {
+					if (key === opKey) {
+						let status: unknown;
+						try {
+							status = (JSON.parse(value) as { status?: unknown }).status;
+						} catch {
+							status = undefined;
+						}
+						if (status === "failed") {
+							crashedBeforeFinalPersist = true;
+							throw new Error("simulated gateway crash before final operation persistence");
+						}
+					}
+					return originalMetaSet(key, value);
+				}) as typeof store1.core.metaSet;
+
+				const terminal = await port1
+					.request({
+						sessionId: binding.sessionId,
+						repo: workspace,
+						text: "after deletion",
+						opRef,
+						pollMs: 1,
+						maxWaitMs: 5_000,
+					})
+					.catch((error: unknown) => error);
+				expect(crashedBeforeFinalPersist).toBe(true);
+				expect(terminal).toBeInstanceOf(SessionTerminalError);
+				expect(store1.core.metaGet(conversationKey)).toBeUndefined();
+				const crashedPayload = JSON.parse(store1.core.metaGet(opKey) ?? "null") as {
+					status?: string;
+					submitted?: boolean;
+					errorPhase?: string;
+				};
+				expect(crashedPayload).toMatchObject({ status: "in_flight", submitted: false, errorPhase: "submission" });
+
+				await client1.stop();
+				store1.close();
+				store1Closed = true;
+
+				const client2 = makeClient();
+				store2 = await Store.open(dbPath, { authority });
+				const port2 = new CliSessionPort({
+					gatewayHome: home,
+					workspace,
+					database: store2,
+					client: client2,
+					adapter: turnAdapter,
+					authority,
+					processControl: { inspect: async () => ({ outcome: "gone" }), kill: async () => {} },
+				});
+				const report = await port2.status({ sessionId: binding.sessionId, repo: workspace, opRef });
+				expect(report.status.status).toBe("failed");
+				expect(report.status.outcome?.phase).toBe("submission");
+				expect(report.status.error?.code).toBe(`${engine}_not_submitted`);
+				expect(store2.core.metaGet(conversationKey)).toBeUndefined();
+				await client2.stop();
+			} finally {
+				if (!store1Closed) store1.close();
+				store2?.close();
+				await rm(home, { recursive: true, force: true });
+			}
+		});
+	});
+}

@@ -1627,13 +1627,18 @@ export class CliSessionPort implements SessionPort {
 		this.#database.core.metaDelete(this.#modelMetaKey(sessionId));
 	}
 
-	#persistOp(record: CliOperationRecord, options: { readonly bestEffort?: boolean } = {}): void {
+	#operationPayload(
+		record: CliOperationRecord,
+		overrides: { readonly submitted?: boolean; readonly errorPhase?: string } = {},
+	): PersistedCliOperation {
 		const unconfirmed = record.terminationUnconfirmed === true;
 		const persistedStatus = unconfirmed && record.status !== "terminal_ok" ? "in_flight" : record.status;
 		const persistedTerminal = persistedStatus === "terminal_ok" || persistedStatus === "failed";
-		const payload: PersistedCliOperation = {
+		const submitted = overrides.submitted ?? record.submitted;
+		const errorPhase = overrides.errorPhase ?? record.errorPhase;
+		return {
 			status: persistedStatus,
-			submitted: record.submitted,
+			submitted,
 			commandId: record.commandId,
 			turnId: record.turnId,
 			acceptedAt: record.acceptedAt,
@@ -1646,12 +1651,19 @@ export class CliSessionPort implements SessionPort {
 			...(persistedTerminal && record.stopReason !== undefined ? { stopReason: record.stopReason } : {}),
 			...(persistedTerminal && record.errorCode !== undefined ? { errorCode: record.errorCode } : {}),
 			...(persistedTerminal && record.errorMessage !== undefined ? { errorMessage: record.errorMessage } : {}),
-			...(persistedTerminal && record.errorPhase !== undefined ? { errorPhase: record.errorPhase } : {}),
+			...(errorPhase === undefined ? {} : { errorPhase }),
 			...(persistedTerminal && record.contextUsage !== undefined ? { contextUsage: record.contextUsage } : {}),
 			...(unconfirmed && record.status === "terminal_ok" ? { terminationUnconfirmed: true } : {}),
 		};
+	}
+
+	#persistOp(record: CliOperationRecord, options: { readonly bestEffort?: boolean } = {}): void {
+		const unconfirmed = record.terminationUnconfirmed === true;
 		try {
-			this.#database.core.metaSet(this.#operationMetaKey(record.sessionId, record.opRef), JSON.stringify(payload));
+			this.#database.core.metaSet(
+				this.#operationMetaKey(record.sessionId, record.opRef),
+				JSON.stringify(this.#operationPayload(record)),
+			);
 		} catch (error) {
 			if (!options.bestEffort) throw error;
 			/* store may already be closed during shutdown */
@@ -2602,10 +2614,11 @@ export class CliSessionPort implements SessionPort {
 						this.#emitToTails(record.sessionId, relay, frame);
 					}
 				} else {
+					const reported = turnDecoder.lastError ?? stderrText;
+					const missingCode = this.#forgetMissingConversation(record, reported);
 					record.status = "failed";
 					record.terminalAt = this.#now();
-					const reported = turnDecoder.lastError ?? stderrText;
-					record.errorCode = this.#forgetMissingConversation(record, reported) ?? this.#code(`exit_${exitCode}`);
+					record.errorCode = missingCode ?? this.#code(`exit_${exitCode}`);
 					record.errorMessage = sanitizeDiagnostic(reported) || `${this.#engine} exited with code ${exitCode}`;
 					for (const frame of translator.push({
 						event: "result",
@@ -3084,7 +3097,14 @@ export class CliSessionPort implements SessionPort {
 	#forgetMissingConversation(record: CliOperationRecord, error: string): string | undefined {
 		const conversationId = this.#getCliConversationId(record.sessionId);
 		if (!conversationId || !this.#adapter.isMissingConversation?.(error, conversationId)) return undefined;
-		this.#database.core.metaDelete(this.#conversationMetaKey(record.sessionId));
+		const payload = this.#operationPayload(record, { submitted: false, errorPhase: "submission" });
+		this.#database.transaction(() => {
+			this.#database.core.metaDelete(this.#conversationMetaKey(record.sessionId));
+			this.#database.core.metaSet(
+				this.#operationMetaKey(record.sessionId, record.opRef),
+				JSON.stringify(payload),
+			);
+		});
 		this.#log?.(`${this.#engine}_conversation_missing session=${record.sessionId} action=start_fresh`);
 		record.submitted = false;
 		record.errorPhase = "submission";
