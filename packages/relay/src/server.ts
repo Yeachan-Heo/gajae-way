@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import type { Server, ServerWebSocket } from "bun";
 import {
 	constantTimeEqual,
@@ -32,6 +32,11 @@ export interface RelayServerConfig {
 	 * Defaults to `slack.signingSecret` when omitted.
 	 */
 	readonly tokenSecret?: string;
+	/**
+	 * How long a Slack webhook waits for the connected local adapter to ACK
+	 * `{ envelope_id }` before returning HTTP 503 (default 2,500ms, within Slack's 3s budget).
+	 */
+	readonly ackTimeoutMs?: number;
 	readonly slack?: RelaySlackConfig;
 	readonly fetch?: RelayFetchLike;
 	readonly now?: () => number;
@@ -51,6 +56,10 @@ interface PairingSession {
 	readonly sessionId: string;
 	readonly platform: RelayPlatform;
 	readonly pollSecret: string;
+	/** Human-entered device verification code shown only in the operator's terminal (RFC 8628 pattern). */
+	readonly userCode: string;
+	/** Server-minted OAuth state issued only AFTER the user submits `userCode` in their browser. */
+	oauthState?: string;
 	readonly expiresAt: number;
 	status: "pending" | "completed" | "failed" | "claimed";
 	credentials?: ClaimedSlackCredentials;
@@ -64,10 +73,10 @@ interface WsTicket {
 	readonly expiresAt: number;
 }
 
-interface PendingEnvelope {
-	readonly envelopeId: string;
-	readonly frame: string;
-	readonly expiresAt: number;
+interface InflightAck {
+	readonly workspaceKey: string;
+	readonly resolve: (acked: boolean) => void;
+	readonly timer: ReturnType<typeof setTimeout>;
 }
 
 interface WsData {
@@ -99,8 +108,20 @@ const DEFAULT_SLACK_SCOPES = [
 
 const PAIRING_TTL_MS = 10 * 60_000;
 const WS_TICKET_TTL_MS = 60_000;
-const PENDING_ENVELOPE_TTL_MS = 60_000;
-const MAX_PENDING_PER_WORKSPACE = 64;
+const DEFAULT_ACK_TIMEOUT_MS = 2_500;
+const USER_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+function generateUserCode(): string {
+	const bytes = randomBytes(8);
+	let raw = "";
+	for (const b of bytes) raw += USER_CODE_ALPHABET[b % USER_CODE_ALPHABET.length];
+	return `${raw.slice(0, 4)}-${raw.slice(4, 8)}`;
+}
+
+function normalizeUserCode(input: string): string {
+	const stripped = input.toUpperCase().replace(/[^A-Z0-9]/g, "");
+	return stripped.length === 8 ? `${stripped.slice(0, 4)}-${stripped.slice(4, 8)}` : input.trim().toUpperCase();
+}
 
 function jsonResponse(status: number, body: unknown): Response {
 	return new Response(JSON.stringify(body), {
@@ -109,16 +130,15 @@ function jsonResponse(status: number, body: unknown): Response {
 	});
 }
 
-function htmlResponse(status: number, title: string, message: string): Response {
+function htmlResponse(status: number, title: string, bodyHtml: string): Response {
 	const safeTitle = title.replace(/[<>&"]/g, "");
-	const safeMessage = message.replace(/[<>&"]/g, "");
 	return new Response(
 		`<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><title>${safeTitle}</title>
-<style>body{font-family:system-ui,-apple-system,sans-serif;max-width:520px;margin:80px auto;padding:0 20px;color:#111;line-height:1.5}h1{font-size:1.4rem}</style>
+<style>body{font-family:system-ui,-apple-system,sans-serif;max-width:520px;margin:80px auto;padding:0 20px;color:#111;line-height:1.5}h1{font-size:1.4rem}input{font-size:1.1rem;padding:8px 10px;letter-spacing:0.08em;text-transform:uppercase;width:200px}button{font-size:1rem;padding:9px 16px;margin-left:8px;cursor:pointer}</style>
 </head>
-<body><h1>${safeTitle}</h1><p>${safeMessage}</p></body>
+<body><h1>${safeTitle}</h1>${bodyHtml}</body>
 </html>`,
 		{ status, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } },
 	);
@@ -148,62 +168,76 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 	const fetcher = config.fetch ?? ((input, init) => fetch(input, init));
 	const now = config.now ?? Date.now;
 	const tokenSecret = config.tokenSecret?.trim() || config.slack?.signingSecret;
+	const ackTimeoutMs = config.ackTimeoutMs ?? DEFAULT_ACK_TIMEOUT_MS;
 
 	const sessions = new Map<string, PairingSession>();
+	const sessionsByOAuthState = new Map<string, string>();
 	const tickets = new Map<string, WsTicket>();
 	const sockets = new Map<string, Set<ServerWebSocket<WsData>>>();
-	const pendingEnvelopes = new Map<string, Map<string, PendingEnvelope>>();
+	const inflightAcks = new Map<string, InflightAck>();
 	const ackedEnvelopes: string[] = [];
 
 	const pruneExpired = (): void => {
 		const ts = now();
-		for (const [id, session] of sessions) if (session.expiresAt <= ts) sessions.delete(id);
+		for (const [id, session] of sessions) {
+			if (session.expiresAt <= ts) {
+				if (session.oauthState) sessionsByOAuthState.delete(session.oauthState);
+				sessions.delete(id);
+			}
+		}
 		for (const [id, ticket] of tickets) if (ticket.expiresAt <= ts) tickets.delete(id);
-		for (const [key, map] of pendingEnvelopes) {
-			for (const [envelopeId, entry] of map) if (entry.expiresAt <= ts) map.delete(envelopeId);
-			if (map.size === 0) pendingEnvelopes.delete(key);
-		}
 	};
 
-	const trackPendingEnvelope = (key: string, envelopeId: string, frame: string): void => {
-		let map = pendingEnvelopes.get(key);
-		if (!map) {
-			map = new Map();
-			pendingEnvelopes.set(key, map);
-		}
-		if (map.size >= MAX_PENDING_PER_WORKSPACE) {
-			const oldest = map.keys().next().value;
-			if (oldest !== undefined) map.delete(oldest);
-		}
-		map.set(envelopeId, { envelopeId, frame, expiresAt: now() + PENDING_ENVELOPE_TTL_MS });
-	};
-
-	const pushSlackEnvelope = (
+	/**
+	 * Sends a Socket Mode envelope to the connected workspace adapter and waits for
+	 * explicit `{ envelope_id }` acknowledgement before the webhook responds 200.
+	 * If no adapter is connected or the ACK does not arrive within `ackTimeoutMs`,
+	 * resolves `{ acked: false }` so the caller returns HTTP 503 for Slack retry.
+	 */
+	const deliverAndAwaitAck = async (
 		teamId: string,
 		type: string,
 		payload: unknown,
-	): { delivered: number; envelopeId: string } => {
+	): Promise<{ readonly acked: boolean; readonly envelopeId: string }> => {
 		const key = workspaceKey("slack", teamId);
 		const peers = sockets.get(key);
 		const envelopeId = randomUUID();
-		if (!peers || peers.size === 0) return { delivered: 0, envelopeId };
+		if (!peers || peers.size === 0) return { acked: false, envelopeId };
 		const frame = JSON.stringify({
 			envelope_id: envelopeId,
 			type,
 			payload,
 			accepts_response_payload: type === "slash_commands" || type === "interactive",
 		});
-		let delivered = 0;
+
+		const ackPromise = new Promise<boolean>((resolve) => {
+			const timer = setTimeout(() => {
+				inflightAcks.delete(envelopeId);
+				resolve(false);
+			}, ackTimeoutMs);
+			inflightAcks.set(envelopeId, { workspaceKey: key, resolve, timer });
+		});
+
+		let sent = 0;
 		for (const peer of peers) {
 			try {
 				peer.send(frame);
-				delivered++;
+				sent++;
 			} catch {
 				// Stale socket is cleaned up by close handler.
 			}
 		}
-		if (delivered > 0) trackPendingEnvelope(key, envelopeId, frame);
-		return { delivered, envelopeId };
+		if (sent === 0) {
+			const pending = inflightAcks.get(envelopeId);
+			if (pending) {
+				clearTimeout(pending.timer);
+				inflightAcks.delete(envelopeId);
+				pending.resolve(false);
+			}
+			return { acked: false, envelopeId };
+		}
+		const acked = await ackPromise;
+		return { acked, envelopeId };
 	};
 
 	let resolvedBaseUrl = config.publicBaseUrl?.replace(/\/+$/, "");
@@ -231,7 +265,9 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 				});
 			}
 
-			// 1. Create a short-lived CLI pairing session
+			// 1. Create a short-lived device-code pairing session (RFC 8628 pattern).
+			// The verification URL intentionally omits any session secret; the operator
+			// must enter `userCode` displayed in their own terminal before Slack OAuth starts.
 			if (request.method === "POST" && path === "/v1/connect/sessions") {
 				let body: unknown;
 				try {
@@ -252,18 +288,21 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 				}
 				const sessionId = randomToken("gwsess_", 18);
 				const pollSecret = randomToken("gwpoll_", 24);
+				const userCode = generateUserCode();
 				const expiresAt = now() + PAIRING_TTL_MS;
 				sessions.set(sessionId, {
 					sessionId,
 					platform: "slack",
 					pollSecret,
+					userCode,
 					expiresAt,
 					status: "pending",
 				});
 				return jsonResponse(201, {
 					sessionId,
 					pollSecret,
-					authorizeUrl: `${baseUrl()}/v1/oauth/slack/start?session=${encodeURIComponent(sessionId)}`,
+					userCode,
+					verificationUrl: `${baseUrl()}/v1/oauth/slack/verify`,
 					expiresAt: new Date(expiresAt).toISOString(),
 				});
 			}
@@ -280,6 +319,7 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 				}
 				if (session.status === "pending") return jsonResponse(200, { status: "pending" });
 				if (session.status === "failed") {
+					if (session.oauthState) sessionsByOAuthState.delete(session.oauthState);
 					sessions.delete(sessionId);
 					return jsonResponse(200, { status: "failed", error: session.error ?? "oauth_failed" });
 				}
@@ -287,44 +327,84 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 					const credentials = session.credentials;
 					session.status = "claimed";
 					session.credentials = undefined;
+					if (session.oauthState) sessionsByOAuthState.delete(session.oauthState);
 					sessions.delete(sessionId);
 					return jsonResponse(200, { status: "completed", credentials });
 				}
 				return jsonResponse(410, { error: "session_already_claimed" });
 			}
 
-			// 3. Slack OAuth start & callback
-			if (request.method === "GET" && path === "/v1/oauth/slack/start") {
-				if (!config.slack) return htmlResponse(503, "Slack relay unavailable", "Slack OAuth is not configured.");
-				const sessionId = url.searchParams.get("session");
-				const session = sessionId ? sessions.get(sessionId) : undefined;
-				if (session?.platform !== "slack" || session.status !== "pending") {
-					return htmlResponse(400, "Invalid session", "This gajae-way connect link is invalid or expired.");
+			// 3. Device-code verification page: operator manually enters the code shown in their own terminal
+			if (request.method === "GET" && path === "/v1/oauth/slack/verify") {
+				if (!config.slack) return htmlResponse(503, "Slack relay unavailable", "<p>Slack OAuth is not configured.</p>");
+				return htmlResponse(
+					200,
+					"Confirm gajae-way CLI code",
+					`<p>Enter the one-time code displayed in your <code>gajaeway connect slack</code> terminal. Never enter a code sent to you by someone else.</p>
+<form method="POST" action="/v1/oauth/slack/verify">
+  <input name="user_code" placeholder="XXXX-XXXX" autocomplete="off" required />
+  <button type="submit">Continue to Slack</button>
+</form>`,
+				);
+			}
+
+			if (request.method === "POST" && path === "/v1/oauth/slack/verify") {
+				if (!config.slack) return htmlResponse(503, "Slack relay unavailable", "<p>Slack OAuth is not configured.</p>");
+				const form = new URLSearchParams(await request.text());
+				const submitted = normalizeUserCode(form.get("user_code") ?? "");
+				let matched: PairingSession | undefined;
+				for (const candidate of sessions.values()) {
+					if (
+						candidate.platform === "slack" &&
+						candidate.status === "pending" &&
+						candidate.oauthState === undefined &&
+						constantTimeEqual(candidate.userCode, submitted)
+					) {
+						matched = candidate;
+						break;
+					}
 				}
+				if (!matched) {
+					return htmlResponse(
+						400,
+						"Invalid or expired code",
+						"<p>That pairing code is invalid or expired. Check your terminal and try again.</p>",
+					);
+				}
+				const oauthState = randomToken("gwstate_", 24);
+				matched.oauthState = oauthState;
+				sessionsByOAuthState.set(oauthState, matched.sessionId);
+
 				const redirectUri = `${baseUrl()}/v1/oauth/slack/callback`;
 				const scopes = (config.slack.scopes ?? DEFAULT_SLACK_SCOPES).join(",");
 				const authorize = new URL("https://slack.com/oauth/v2/authorize");
 				authorize.searchParams.set("client_id", config.slack.clientId);
 				authorize.searchParams.set("scope", scopes);
 				authorize.searchParams.set("redirect_uri", redirectUri);
-				authorize.searchParams.set("state", session.sessionId);
+				authorize.searchParams.set("state", oauthState);
 				return Response.redirect(authorize.toString(), 302);
 			}
 
 			if (request.method === "GET" && path === "/v1/oauth/slack/callback") {
 				if (!config.slack || !tokenSecret)
-					return htmlResponse(503, "Slack relay unavailable", "Slack OAuth is not configured.");
+					return htmlResponse(503, "Slack relay unavailable", "<p>Slack OAuth is not configured.</p>");
 				const state = url.searchParams.get("state");
 				const code = url.searchParams.get("code");
 				const oauthError = url.searchParams.get("error");
-				const session = state ? sessions.get(state) : undefined;
+				const sessionId = state ? sessionsByOAuthState.get(state) : undefined;
+				const session = sessionId ? sessions.get(sessionId) : undefined;
 				if (session?.platform !== "slack" || session.status !== "pending") {
-					return htmlResponse(400, "Invalid session", "This gajae-way connect session expired or was already used.");
+					return htmlResponse(
+						400,
+						"Invalid session",
+						"<p>This gajae-way connect session expired or was already used.</p>",
+					);
 				}
+				if (state) sessionsByOAuthState.delete(state);
 				if (oauthError || !code) {
 					session.status = "failed";
 					session.error = oauthError ?? "missing_code";
-					return htmlResponse(400, "Slack authorization cancelled", `Slack returned: ${session.error}`);
+					return htmlResponse(400, "Slack authorization cancelled", `<p>Slack returned: ${session.error}</p>`);
 				}
 				const redirectUri = `${baseUrl()}/v1/oauth/slack/callback`;
 				const form = new URLSearchParams({
@@ -342,7 +422,7 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 				if (!exchange.ok || payload.ok !== true || typeof payload.access_token !== "string") {
 					session.status = "failed";
 					session.error = typeof payload.error === "string" ? payload.error : `http_${exchange.status}`;
-					return htmlResponse(502, "Slack OAuth failed", `Could not exchange OAuth code (${session.error}).`);
+					return htmlResponse(502, "Slack OAuth failed", `<p>Could not exchange OAuth code (${session.error}).</p>`);
 				}
 				const team = (payload.team as Record<string, unknown> | undefined) ?? {};
 				const authedUser = (payload.authed_user as Record<string, unknown> | undefined) ?? {};
@@ -350,7 +430,7 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 				if (!teamId) {
 					session.status = "failed";
 					session.error = "missing_team_id";
-					return htmlResponse(502, "Slack OAuth incomplete", "Slack did not return a workspace team id.");
+					return htmlResponse(502, "Slack OAuth incomplete", "<p>Slack did not return a workspace team id.</p>");
 				}
 				const relayToken = signRelayToken(
 					{ platform: "slack", workspaceId: teamId, iat: Math.floor(now() / 1000) },
@@ -369,7 +449,7 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 				return htmlResponse(
 					200,
 					"Connected to gajae-way!",
-					"Slack workspace authorized. Return to your terminal — you can close this browser tab.",
+					"<p>Slack workspace authorized. Return to your terminal — you can close this browser tab.</p>",
 				);
 			}
 
@@ -409,7 +489,7 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 				return undefined;
 			}
 
-			// 6. Slack Events API webhook -> Socket Mode `events_api` envelope
+			// 6. Slack Events API webhook -> wait for adapter ACK before returning 200
 			if (request.method === "POST" && path === "/v1/webhooks/slack/events") {
 				if (!config.slack) return jsonResponse(503, { error: "slack_not_configured" });
 				const rawBody = await request.text();
@@ -432,14 +512,12 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 				}
 				const teamId = typeof payload.team_id === "string" ? payload.team_id : undefined;
 				if (!teamId) return jsonResponse(400, { error: "missing_team_id" });
-				const { delivered, envelopeId } = pushSlackEnvelope(teamId, "events_api", payload);
-				if (delivered === 0) {
-					return jsonResponse(503, { ok: false, error: "adapter_disconnected" });
-				}
-				return jsonResponse(200, { ok: true, delivered, envelopeId });
+				const { acked, envelopeId } = await deliverAndAwaitAck(teamId, "events_api", payload);
+				if (!acked) return jsonResponse(503, { ok: false, error: "adapter_ack_unavailable" });
+				return jsonResponse(200, { ok: true, envelopeId });
 			}
 
-			// 7. Slack Slash Commands & Interactive webhooks -> Socket Mode envelopes
+			// 7. Slack Slash Commands & Interactive webhooks -> wait for adapter ACK before returning 200
 			if (
 				request.method === "POST" &&
 				(path === "/v1/webhooks/slack/commands" || path === "/v1/webhooks/slack/interactive")
@@ -460,8 +538,8 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 					for (const [k, v] of form.entries()) payload[k] = v;
 					const teamId = payload.team_id;
 					if (!teamId) return jsonResponse(400, { error: "missing_team_id" });
-					const { delivered } = pushSlackEnvelope(teamId, "slash_commands", payload);
-					if (delivered === 0) return jsonResponse(503, { ok: false, error: "adapter_disconnected" });
+					const { acked } = await deliverAndAwaitAck(teamId, "slash_commands", payload);
+					if (!acked) return jsonResponse(503, { ok: false, error: "adapter_ack_unavailable" });
 					return new Response("", { status: 200 });
 				}
 				const rawPayload = form.get("payload");
@@ -475,8 +553,8 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 				const team = payload.team as Record<string, unknown> | undefined;
 				const teamId = typeof team?.id === "string" ? team.id : undefined;
 				if (!teamId) return jsonResponse(400, { error: "missing_team_id" });
-				const { delivered } = pushSlackEnvelope(teamId, "interactive", payload);
-				if (delivered === 0) return jsonResponse(503, { ok: false, error: "adapter_disconnected" });
+				const { acked } = await deliverAndAwaitAck(teamId, "interactive", payload);
+				if (!acked) return jsonResponse(503, { ok: false, error: "adapter_ack_unavailable" });
 				return new Response("", { status: 200 });
 			}
 
@@ -498,22 +576,6 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 						num_connections: set.size,
 					}),
 				);
-				// Replay any still-unacknowledged envelopes from before a brief reconnect
-				const pending = pendingEnvelopes.get(key);
-				if (pending) {
-					const ts = now();
-					for (const [envelopeId, entry] of pending) {
-						if (entry.expiresAt <= ts) {
-							pending.delete(envelopeId);
-							continue;
-						}
-						try {
-							ws.send(entry.frame);
-						} catch {
-							break;
-						}
-					}
-				}
 			},
 			message(ws, message) {
 				try {
@@ -522,7 +584,12 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 					};
 					if (typeof parsed.envelope_id === "string") {
 						const key = workspaceKey(ws.data.platform, ws.data.workspaceId);
-						pendingEnvelopes.get(key)?.delete(parsed.envelope_id);
+						const inflight = inflightAcks.get(parsed.envelope_id);
+						if (inflight && inflight.workspaceKey === key) {
+							clearTimeout(inflight.timer);
+							inflightAcks.delete(parsed.envelope_id);
+							inflight.resolve(true);
+						}
 						ackedEnvelopes.push(parsed.envelope_id);
 						if (ackedEnvelopes.length > 500) ackedEnvelopes.shift();
 					}
@@ -535,7 +602,16 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 				const set = sockets.get(key);
 				if (!set) return;
 				set.delete(ws);
-				if (set.size === 0) sockets.delete(key);
+				if (set.size === 0) {
+					sockets.delete(key);
+					for (const [envelopeId, inflight] of inflightAcks) {
+						if (inflight.workspaceKey === key) {
+							clearTimeout(inflight.timer);
+							inflightAcks.delete(envelopeId);
+							inflight.resolve(false);
+						}
+					}
+				}
 			},
 		},
 	});
@@ -546,6 +622,11 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 		server,
 		baseUrl: resolvedBaseUrl,
 		stop: () => {
+			for (const [envelopeId, inflight] of inflightAcks) {
+				clearTimeout(inflight.timer);
+				inflightAcks.delete(envelopeId);
+				inflight.resolve(false);
+			}
 			server.stop(true);
 		},
 		connectedCount: () => {

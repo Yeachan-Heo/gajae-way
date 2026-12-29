@@ -5,10 +5,12 @@ Lightweight hosted OAuth + WebSocket relay that lets operators connect Slack to 
 ## How it works
 
 1. The CLI runs `gajaeway connect slack --relay-url https://relay.example.com`.
-2. The relay creates a short-lived pairing session and opens the Slack OAuth login screen.
-3. After one click (**Allow**), the relay exchanges the OAuth code, signs a restart-safe workspace-scoped `gwrelay_v1.…` token (HMAC-SHA256), and hands the credentials once to the waiting CLI.
+2. The relay creates a short-lived device-code pairing session and prints a one-time verification code (`XXXX-XXXX`) in your terminal.
+3. You enter that code at `/v1/oauth/slack/verify`, complete Slack OAuth (**Allow**), and the relay signs a restart-safe workspace-scoped `gwrelay_v1.…` token (HMAC-SHA256) and hands the credentials once to the waiting CLI.
 4. `gajaeway-slack` connects to `/v1/connections/open` → `/v1/ws` using standard Socket Mode envelopes, while posting replies directly to Slack via its workspace `xoxb-…` bot token.
-5. Because relay tokens are HMAC-signed with `GAJAEWAY_RELAY_TOKEN_SECRET` (defaulting to `GAJAEWAY_RELAY_SLACK_SIGNING_SECRET`), existing workspaces reconnect automatically across relay restarts and redeploys without re-running OAuth.
+5. Slack webhooks wait for explicit adapter `{ envelope_id }` acknowledgement before returning HTTP 200 (returning HTTP 503 if disconnected or unacknowledged so Slack retries). Because relay tokens are HMAC-signed with `GAJAEWAY_RELAY_TOKEN_SECRET` (defaulting to `GAJAEWAY_RELAY_SLACK_SIGNING_SECRET`), existing workspaces reconnect automatically across single-instance relay restarts without re-running OAuth.
+
+> **Deployment note:** Run `@gajae-gateway/relay` as a single stateful WebSocket instance (or pin workspace traffic to one instance). Connection tickets and active WebSockets live in process memory.
 
 ## Deploying your own relay
 
