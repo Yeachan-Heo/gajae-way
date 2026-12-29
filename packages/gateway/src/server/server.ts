@@ -7214,7 +7214,7 @@ function alertSilentOrigins(runtime: Runtime, alerter: OriginSilentAlerter): voi
 	}
 }
 
-/** Months-old age expirations are stale history, not a fresh incident worth an owner-DM burst. */
+/** An age expiration idle for this long is stale history, not a fresh incident worth an owner DM. */
 const STALE_DELIVERY_EXPIRY_AGE_MS = 7 * 24 * 60 * 60 * 1_000;
 
 function reportDeliveryExpired(
@@ -7223,6 +7223,7 @@ function reportDeliveryExpired(
 	expired: Pick<ExpiredDeliveryRow, "deliveryId" | "originKey" | "attempts"> & {
 		readonly ackTimeout?: boolean;
 		readonly expiredAt?: string;
+		readonly lastActivityAt?: string;
 	},
 	reason: string,
 	readinessFailureRecorded = false,
@@ -7232,13 +7233,12 @@ function reportDeliveryExpired(
 	const deliveryId = safeDiagnosticField(expired.deliveryId);
 	const origin = safeDiagnosticField(expired.originKey);
 	const attempts = Number.isSafeInteger(expired.attempts) && expired.attempts >= 0 ? expired.attempts : 0;
-	const expiredRow = database.outbox.get(expired.deliveryId);
 	const staleSuppressed =
 		reason === "age" &&
 		expired.ackTimeout !== true &&
 		expired.expiredAt !== undefined &&
-		expiredRow !== undefined &&
-		Date.parse(expired.expiredAt) - Date.parse(expiredRow.createdAt) > STALE_DELIVERY_EXPIRY_AGE_MS;
+		expired.lastActivityAt !== undefined &&
+		Date.parse(expired.expiredAt) - Date.parse(expired.lastActivityAt) > STALE_DELIVERY_EXPIRY_AGE_MS;
 	console.error(
 		`delivery_expired deliveryId=${deliveryId} origin=${origin} attempts=${attempts} reason=${safeDiagnosticField(reason)}${staleSuppressed ? " stale=true owner_notice=suppressed" : ""}`,
 	);

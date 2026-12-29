@@ -1769,6 +1769,14 @@ test("stale failed_ambiguous age expirations suppress the owner DM burst while f
 		ledger.fail(freshId, true, "send unknown");
 		const oldAt = new Date(Date.now() - 103 * 24 * 60 * 60_000).toISOString();
 		const freshAt = new Date(Date.now() - 25 * 60 * 60_000).toISOString();
+		// Created long ago but requeued by an operator just now: losing it again is a fresh incident.
+		const requeuedId = "requeued-old";
+		ledger.createPending({
+			deliveryId: requeuedId,
+			turnId: `turn-${requeuedId}`,
+			originKey: deliveryOriginKey,
+			payloadJson: "{}",
+		});
 		const raw = new Database(config.dbPath);
 		raw
 			.query("UPDATE deliveries SET created_at = ?, updated_at = ? WHERE delivery_id LIKE 'stale-ambiguous-%'")
@@ -1776,6 +1784,7 @@ test("stale failed_ambiguous age expirations suppress the owner DM burst while f
 		raw
 			.query("UPDATE deliveries SET created_at = ?, updated_at = ? WHERE delivery_id = ?")
 			.run(freshAt, freshAt, freshId);
+		raw.query("UPDATE deliveries SET created_at = ? WHERE delivery_id = ?").run(oldAt, requeuedId);
 		raw.close();
 		for (let attempt = 0; attempt < 400 && ledger.get(freshId)?.state !== "expired"; attempt++) await Bun.sleep(5);
 		expect(ledger.get(freshId)?.state).toBe("expired");
@@ -1790,12 +1799,15 @@ test("stale failed_ambiguous age expirations suppress the owner DM burst while f
 		)
 			await Bun.sleep(5);
 		await Bun.sleep(100);
-		const notices = client.frames.filter(
-			(frame) => frame.event === "chat.message" && String(frame.payload?.text ?? "").includes("[delivery lost]"),
-		);
-		expect(notices).toHaveLength(1);
-		expect(notices[0]?.payload.text).toContain(`gajaeway ops redeliver ${freshId}`);
-		for (const id of staleIds) expect(notices[0]?.payload.text).not.toContain(id);
+		const notices = client.frames
+			.filter(
+				(frame) => frame.event === "chat.message" && String(frame.payload?.text ?? "").includes("[delivery lost]"),
+			)
+			.map((frame) => String(frame.payload?.text));
+		expect(notices).toHaveLength(2);
+		for (const id of [freshId, requeuedId])
+			expect(notices.filter((text) => text.includes(`gajaeway ops redeliver ${id}`))).toHaveLength(1);
+		for (const id of staleIds) expect(notices.some((text) => text.includes(id))).toBe(false);
 		for (const line of logs.filter((entry) => entry.startsWith("delivery_expired deliveryId=stale-ambiguous-")))
 			expect(line).toContain("stale=true owner_notice=suppressed");
 		client.close();
