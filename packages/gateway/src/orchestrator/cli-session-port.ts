@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { homeLayout } from "@gajae-gateway/home";
-import type { CliEngine, PromptImage } from "@gajae-gateway/protocol";
+import { CLI_ENGINES, type CliEngine, type PromptImage } from "@gajae-gateway/protocol";
 import {
 	assertValidOpRef,
 	type BrokerSession,
@@ -370,6 +370,178 @@ const defaultCliProcessControl: CliProcessControl = {
 		process.kill(pid, signal);
 	},
 };
+
+function isPersistedProducerCommand(engine: CliEngine, command: string): boolean {
+	switch (engine) {
+		case "agy":
+			return (
+				command.includes("--input-format stream-json") &&
+				command.includes("--output-format stream-json") &&
+				!command.includes("--verbose")
+			);
+		case "claude":
+			return command.includes("--output-format stream-json") && command.includes("--verbose");
+		case "codex":
+			return command.includes("exec --json");
+	}
+}
+
+async function persistedProducerIdentityMatches(
+	engine: CliEngine,
+	snapshot: CliProducerSnapshot,
+	record: PersistedCliOperation,
+): Promise<"match" | "mismatch" | "unreadable"> {
+	if (record.producerToken !== undefined) {
+		const env = await snapshot.env(`GAJAEWAY_${engine.toUpperCase()}_PRODUCER_TOKEN`);
+		if (env.outcome === "unreadable") return "unreadable";
+		if (env.outcome === "absent") return "mismatch";
+		return env.value === record.producerToken ? "match" : "mismatch";
+	}
+	return isPersistedProducerCommand(engine, snapshot.command) ? "match" : "mismatch";
+}
+
+async function inspectVerifiedPersistedProducer(
+	processControl: CliProcessControl,
+	engine: CliEngine,
+	record: PersistedCliOperation,
+	expected: { readonly pid: number; readonly identity: string; readonly command: string },
+): Promise<"live" | "gone" | "unreadable"> {
+	const inspection = await processControl.inspect(expected.pid);
+	if (inspection.outcome === "gone") return "gone";
+	if (inspection.outcome === "unreadable") return "unreadable";
+	const identity = await persistedProducerIdentityMatches(engine, inspection.snapshot, record);
+	if (identity === "unreadable") return "unreadable";
+	if (
+		identity === "mismatch" ||
+		inspection.snapshot.identity !== expected.identity ||
+		inspection.snapshot.command !== expected.command
+	)
+		return "gone";
+	return "live";
+}
+
+interface PersistedProducerFenceContext {
+	readonly processControl: CliProcessControl;
+	readonly now: () => number;
+	readonly sleep: (ms: number) => Promise<void>;
+}
+
+async function fencePersistedCliProducer(
+	engine: CliEngine,
+	record: PersistedCliOperation,
+	context: PersistedProducerFenceContext,
+): Promise<{ readonly outcome: "terminated" | "gone" | "unresolved"; readonly reason?: string }> {
+	const pid = record.pid;
+	if (pid === undefined) return { outcome: "gone" };
+	const initial = await context.processControl.inspect(pid);
+	if (initial.outcome === "gone") return { outcome: "gone" };
+	if (initial.outcome === "unreadable")
+		return { outcome: "unresolved", reason: `inspect_unreadable:${initial.reason}` };
+	const identity = await persistedProducerIdentityMatches(engine, initial.snapshot, record);
+	if (identity === "unreadable") return { outcome: "unresolved", reason: "identity_env_unreadable" };
+	if (identity === "mismatch") return { outcome: "gone" };
+	const expected = { pid, identity: initial.snapshot.identity, command: initial.snapshot.command };
+	for (const [signal, graceMs] of [
+		["SIGTERM", PRODUCER_TERM_GRACE_MS],
+		["SIGKILL", PRODUCER_KILL_GRACE_MS],
+	] as const) {
+		const verified = await inspectVerifiedPersistedProducer(context.processControl, engine, record, expected);
+		if (verified === "gone") return { outcome: "gone" };
+		if (verified === "unreadable") return { outcome: "unresolved", reason: "verify_unreadable" };
+		try {
+			await context.processControl.kill(pid, signal);
+		} catch (error) {
+			if (isEsrch(error)) return { outcome: "gone" };
+			const after = await context.processControl.inspect(pid);
+			if (after.outcome === "gone") return { outcome: "gone" };
+			return { outcome: "unresolved", reason: "kill_failed" };
+		}
+		const deadline = context.now() + graceMs;
+		for (;;) {
+			const inspection = await context.processControl.inspect(pid);
+			if (inspection.outcome === "gone") return { outcome: "terminated" };
+			if (inspection.outcome === "unreadable")
+				return { outcome: "unresolved", reason: `inspect_unreadable:${inspection.reason}` };
+			const currentIdentity = await persistedProducerIdentityMatches(engine, inspection.snapshot, record);
+			if (currentIdentity === "unreadable") return { outcome: "unresolved", reason: "identity_env_unreadable" };
+			if (
+				currentIdentity === "mismatch" ||
+				inspection.snapshot.identity !== expected.identity ||
+				inspection.snapshot.command !== expected.command
+			)
+				return { outcome: "gone" };
+			const remaining = deadline - context.now();
+			if (remaining <= 0) break;
+			await context.sleep(Math.min(PRODUCER_EXIT_POLL_MS, remaining));
+		}
+	}
+	return { outcome: "unresolved", reason: "termination_unconfirmed" };
+}
+
+export interface CliPriorProducerFenceResult {
+	readonly inspected: number;
+	readonly stopped: number;
+	readonly unresolved: readonly {
+		readonly engine: CliEngine;
+		readonly key: string;
+		readonly pid: number;
+		readonly reason: string;
+	}[];
+}
+
+export interface FencePriorCliProducersOptions {
+	readonly database: Store;
+	readonly processControl?: CliProcessControl;
+	readonly now?: () => number;
+	readonly sleep?: (ms: number) => Promise<void>;
+}
+
+/**
+ * Stops every persisted CLI-engine producer that still needs a fence before a
+ * cutover commits new authority. An unresolvable producer is reported so the
+ * cutover can refuse the authority switch instead of letting the old engine
+ * continue acting after the switch.
+ */
+export async function fencePriorCliProducers(
+	options: FencePriorCliProducersOptions,
+): Promise<CliPriorProducerFenceResult> {
+	const context: PersistedProducerFenceContext = {
+		processControl: options.processControl ?? defaultCliProcessControl,
+		now: options.now ?? (() => Date.now()),
+		sleep: options.sleep ?? ((ms) => new Promise((done) => setTimeout(done, ms))),
+	};
+	const core = options.database.core;
+	let inspected = 0;
+	let stopped = 0;
+	const unresolved: Array<{
+		readonly engine: CliEngine;
+		readonly key: string;
+		readonly pid: number;
+		readonly reason: string;
+	}> = [];
+	for (const engine of CLI_ENGINES) {
+		for (const key of core.metaKeysInRange(`${engine}_op:`, `${engine}_op;`)) {
+			const raw = core.metaGet(key);
+			if (raw === undefined) continue;
+			const record = parsePersistedCliOperation(raw);
+			if (!record || !persistedOperationNeedsProducerFence(record)) continue;
+			if (record.pid === undefined) continue;
+			inspected += 1;
+			const result = await fencePersistedCliProducer(engine, record, context);
+			if (result.outcome === "terminated" || result.outcome === "gone") {
+				if (result.outcome === "terminated") stopped += 1;
+				continue;
+			}
+			unresolved.push({
+				engine,
+				key,
+				pid: record.pid,
+				reason: result.reason ?? "unresolved",
+			});
+		}
+	}
+	return { inspected, stopped, unresolved };
+}
 
 function imageExtension(mediaType: string): string {
 	const normalized = mediaType.toLowerCase();

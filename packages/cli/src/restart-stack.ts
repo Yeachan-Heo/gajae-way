@@ -28,6 +28,7 @@ import {
 	removeStaleServices,
 	restartOrder,
 	restartStackCommands,
+	retireBrokerService,
 	type ServicePlatform,
 	serviceSpecs,
 	systemdUnitDir,
@@ -1221,6 +1222,25 @@ async function runRestartStackWithLease(
 			receipt.state = error instanceof RestartOperationIndeterminateError ? "indeterminate" : "failed";
 			receipt.finishedAt = new Date(now()).toISOString();
 			receipt.detail = `stale service cleanup failed: ${error instanceof Error ? error.message : String(error)}`;
+			for (const step of receipt.steps) step.result = "skipped";
+			await writeReceipt(options.home, receipt);
+			return receipt;
+		}
+	}
+	if (skipBrokerUnit) {
+		try {
+			await retireBrokerService({
+				platform,
+				...(options.launchAgentsDir === undefined ? {} : { launchAgentsDir: options.launchAgentsDir }),
+				...(options.unitDir === undefined ? {} : { unitDir: options.unitDir }),
+				...(options.uid === undefined ? {} : { uid: options.uid }),
+				env,
+				run: runServiceCommand,
+			});
+		} catch (error) {
+			receipt.state = error instanceof RestartOperationIndeterminateError ? "indeterminate" : "failed";
+			receipt.finishedAt = new Date(now()).toISOString();
+			receipt.detail = `broker service retirement failed: ${error instanceof Error ? error.message : String(error)}`;
 			for (const step of receipt.steps) step.result = "skipped";
 			await writeReceipt(options.home, receipt);
 			return receipt;

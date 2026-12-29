@@ -7,6 +7,7 @@ import { acquireLease, homeLayout } from "@gajae-gateway/home";
 import { loadConfig } from "../src/config";
 import { MonitorRegistry } from "../src/monitors/registry";
 import { runCutover } from "../src/ops/cutover";
+import type { CliProcessControl, CliProducerInspection } from "../src/orchestrator/cli-session-port";
 import { LATEST_SCHEMA_VERSION, Store } from "../src/store";
 import { StoreCore } from "../src/store/core";
 
@@ -365,6 +366,130 @@ test("administrative cutover refuses a non-latest schema without migrating it", 
 		expect(readonly.schemaVersion).toBe(43);
 	} finally {
 		readonly.close();
+	}
+});
+
+async function priorProducerFixture() {
+	const root = await mkdtemp(join(tmpdir(), "gajaeway-cutover-producer-"));
+	homes.push(root);
+	const home = join(root, "home");
+	const oldState = join(root, "old-state");
+	const targetState = join(root, "target-state");
+	await Promise.all([mkdir(home), mkdir(oldState), mkdir(targetState)]);
+	await writeFile(
+		join(home, "config.json"),
+		JSON.stringify({ schemaVersion: 1, engine: "codex", codex: { stateDir: targetState } }),
+	);
+	const config = await loadConfig({ home });
+	const layout = homeLayout(home);
+	const oldCanonical = await realpath(oldState);
+	const targetCanonical = await realpath(targetState);
+	const token = "prior-producer-token";
+	const database = await Store.open(layout.db, {
+		authority: { canonicalAgentDir: oldCanonical, identity: `agy:${oldCanonical}` },
+	});
+	database.core.metaSet(
+		"agy_op:sess-1:op-1",
+		JSON.stringify({
+			status: "in_flight",
+			submitted: true,
+			commandId: "cmd-1",
+			turnId: "turn-1",
+			acceptedAt: 1,
+			startedAt: 2,
+			pid: 9101,
+			producerToken: token,
+		}),
+	);
+	database.close();
+	return { layout, config, targetState, oldCanonical, targetCanonical, token };
+}
+
+function priorProducerControl(token: string, killable: boolean) {
+	let live = true;
+	const signals: Array<{ readonly pid: number; readonly signal: "SIGTERM" | "SIGKILL" }> = [];
+	const control: CliProcessControl = {
+		async inspect(pid): Promise<CliProducerInspection> {
+			if (pid !== 9101 || !live) return { outcome: "gone" };
+			return {
+				outcome: "live",
+				snapshot: {
+					identity: "9101:start",
+					command: "/usr/local/bin/agy --input-format stream-json --output-format stream-json",
+					async env(name) {
+						return name === "GAJAEWAY_AGY_PRODUCER_TOKEN" ? { outcome: "found", value: token } : { outcome: "absent" };
+					},
+				},
+			};
+		},
+		async kill(pid, signal) {
+			signals.push({ pid, signal });
+			if (killable && pid === 9101) live = false;
+		},
+	};
+	return { control, signals, isLive: () => live };
+}
+
+test("cutover stops a surviving prior-engine producer before switching authority", async () => {
+	const f = await priorProducerFixture();
+	const fake = priorProducerControl(f.token, true);
+	const log = console.log;
+	const info = console.info;
+	console.log = () => {};
+	console.info = () => {};
+	try {
+		expect(await runCutover({ config: f.config, agentDir: f.targetState, processControl: fake.control })).toBe(0);
+	} finally {
+		console.log = log;
+		console.info = info;
+	}
+	expect(fake.signals).toEqual([{ pid: 9101, signal: "SIGTERM" }]);
+	expect(fake.isLive()).toBe(false);
+	const current = await Store.openReadonly(f.layout.db);
+	try {
+		expect(current.bindings.authority).toEqual({
+			canonicalAgentDir: f.targetCanonical,
+			identity: `codex:${f.targetCanonical}`,
+		});
+	} finally {
+		current.close();
+	}
+});
+
+test("cutover refuses the authority switch when a prior producer cannot be stopped", async () => {
+	const f = await priorProducerFixture();
+	const fake = priorProducerControl(f.token, false);
+	const before = await readSnapshot(f.layout.db);
+	let clock = 1_000;
+	const error = console.error;
+	console.error = () => {};
+	let code: number;
+	try {
+		code = await runCutover({
+			config: f.config,
+			agentDir: f.targetState,
+			processControl: fake.control,
+			now: () => clock,
+			sleep: async (ms) => {
+				clock += Math.max(ms, 10_000);
+			},
+		});
+	} finally {
+		console.error = error;
+	}
+	expect(code).toBe(1);
+	expect(fake.signals.map((entry) => entry.signal)).toEqual(["SIGTERM", "SIGKILL"]);
+	expect(fake.isLive()).toBe(true);
+	expect(await readSnapshot(f.layout.db)).toEqual(before);
+	expect(await Bun.file(f.layout.backupsDir).exists()).toBe(false);
+	const current = await Store.openReadonly(f.layout.db);
+	try {
+		expect(current.bindings.authority).toEqual({
+			canonicalAgentDir: f.oldCanonical,
+			identity: `agy:${f.oldCanonical}`,
+		});
+	} finally {
+		current.close();
 	}
 });
 

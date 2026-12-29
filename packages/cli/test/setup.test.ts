@@ -543,6 +543,29 @@ describe("setup writing", () => {
 		});
 	}
 
+	test("setup refuses an invalid retained claude section before writing any files", async () => {
+		await withHome(async (home) => {
+			const bin = join(home, "custom-bin");
+			const executable = join(bin, "claude");
+			await mkdir(bin, { recursive: true });
+			await writeFile(executable, "#!/bin/sh\nprintf '%s\\n' '2.1.266 (Claude Code)'\n");
+			await chmod(executable, 0o755);
+			const configPath = join(home, "config.json");
+			const existing = { schemaVersion: 1, claude: { effort: "none" } };
+			await writeFile(configPath, JSON.stringify(existing));
+			const error = await runSetup(["--from-env", "--engine", "claude", "--adapters", "discord"], {
+				home,
+				env: { ...fullEnv, HOME: join(home, "empty-home"), PATH: bin },
+				fetch: fakePlatform().fetch,
+				log: () => {},
+			}).catch((caught: Error) => caught);
+			expect(error).toBeInstanceOf(SetupError);
+			expect((error as Error).message).toContain("claude effort must be one of");
+			expect(JSON.parse(await readFile(configPath, "utf8"))).toEqual(existing);
+			expect(await allFiles(home)).toEqual([configPath, executable].sort());
+		});
+	});
+
 	test("setup --engine agy persists a PATH-resolved executable outside the managed service PATH", async () => {
 		await withHome(async (home) => {
 			const bin = join(home, "custom-bin");

@@ -387,6 +387,52 @@ export interface RemoveStaleServicesOptions extends Pick<InstallServicesOptions,
 	readonly run: ServiceCommandRunner;
 }
 
+export interface RetireBrokerServiceOptions
+	extends Pick<InstallServicesOptions, "launchAgentsDir" | "unitDir" | "uid" | "reloadSystemd" | "env"> {
+	readonly platform: ServicePlatform;
+	readonly run: ServiceCommandRunner;
+}
+
+/**
+ * Stops and removes an installed broker definition for an engine that runs no
+ * broker process. Unlike stale-binary cleanup this checks the definition, not
+ * the executable: the broker and gateway share the `gajaeway-gateway` binary.
+ * Returns true when a definition existed and was removed.
+ */
+export async function retireBrokerService(options: RetireBrokerServiceOptions): Promise<boolean> {
+	const env = options.env ?? process.env;
+	const userHome = env.HOME || homedir();
+	const definitionDir =
+		options.platform === "darwin"
+			? (options.launchAgentsDir ?? join(userHome, "Library", "LaunchAgents"))
+			: (options.unitDir ?? systemdUnitDir(env, userHome));
+	const expandedDefinitionDir = expandHome(definitionDir, userHome);
+	const broker = SERVICE_SPECS.find((spec) => spec.id === "broker");
+	if (!broker) throw new Error("broker service specification missing");
+	const brokerPath =
+		options.platform === "darwin"
+			? launchAgentPlistPath(broker, expandedDefinitionDir)
+			: systemdUnitPath(broker, expandedDefinitionDir);
+	if (!(await Bun.file(brokerPath).exists())) return false;
+	const execute = async (command: readonly string[], allowFailure = false): Promise<number> => {
+		const exitCode = await options.run(command, allowFailure ? { allowFailure: true } : undefined);
+		if (exitCode !== 0 && !allowFailure) throw new Error(`${command.join(" ")} exited with status ${exitCode}`);
+		return exitCode;
+	};
+	if (options.platform === "linux") {
+		await execute(["systemctl", "--user", "disable", "--now", systemdUnitName(broker)]);
+		await rm(brokerPath, { force: true });
+		if (options.reloadSystemd ?? true) await execute(["systemctl", "--user", "daemon-reload"]);
+		return true;
+	}
+	const target = `gui/${options.uid ?? process.getuid?.() ?? 0}`;
+	const serviceTarget = `${target}/${broker.label}`;
+	if ((await execute(["launchctl", "print", serviceTarget], true)) === 0)
+		await execute(["launchctl", "bootout", serviceTarget]);
+	await rm(brokerPath, { force: true });
+	return true;
+}
+
 /** Stops and removes service definitions whose executable is no longer installed. */
 export async function removeStaleServices(options: RemoveStaleServicesOptions): Promise<void> {
 	const env = options.env ?? process.env;
@@ -614,29 +660,15 @@ export async function installServices(options: InstallServicesOptions): Promise<
 	});
 	await mkdir(targetDir, { recursive: true, mode: 0o700 });
 	if (engineConfig.skipBrokerUnit) {
-		const broker = SERVICE_SPECS.find((spec) => spec.id === "broker");
-		if (!broker) throw new Error("broker service specification missing");
-		const brokerPath =
-			platform === "darwin" ? launchAgentPlistPath(broker, targetDir) : systemdUnitPath(broker, targetDir);
-		if (await Bun.file(brokerPath).exists()) {
-			const run = options.run ?? defaultServiceCommandRunner;
-			const execute = async (command: readonly string[], allowFailure = false): Promise<number> => {
-				const exitCode = await run(command, allowFailure ? { allowFailure: true } : undefined);
-				if (exitCode !== 0 && !allowFailure) throw new Error(`${command.join(" ")} exited with status ${exitCode}`);
-				return exitCode;
-			};
-			if (platform === "linux") {
-				await execute(["systemctl", "--user", "disable", "--now", systemdUnitName(broker)]);
-				await rm(brokerPath, { force: true });
-				if (options.reloadSystemd ?? true) await execute(["systemctl", "--user", "daemon-reload"]);
-			} else {
-				const target = `gui/${options.uid ?? process.getuid?.() ?? 0}`;
-				const serviceTarget = `${target}/${broker.label}`;
-				if ((await execute(["launchctl", "print", serviceTarget], true)) === 0)
-					await execute(["launchctl", "bootout", serviceTarget]);
-				await rm(brokerPath, { force: true });
-			}
-		}
+		await retireBrokerService({
+			platform,
+			...(options.launchAgentsDir === undefined ? {} : { launchAgentsDir: options.launchAgentsDir }),
+			...(options.unitDir === undefined ? {} : { unitDir: options.unitDir }),
+			...(options.uid === undefined ? {} : { uid: options.uid }),
+			...(options.reloadSystemd === undefined ? {} : { reloadSystemd: options.reloadSystemd }),
+			env,
+			run: options.run ?? defaultServiceCommandRunner,
+		});
 	}
 	const specs: ServiceSpec[] = [];
 	for (const spec of SERVICE_SPECS) {

@@ -10,6 +10,7 @@ import {
 	type CliEngine,
 	cliModelSelectorError,
 	isCliEngine,
+	parseConfigFile,
 	RUNTIME_ENGINES,
 	type RuntimeEngine,
 	resolveGjcProfileForCliEngine,
@@ -70,6 +71,15 @@ export class SetupError extends Error {
 	constructor(message: string) {
 		super(message);
 		this.name = "SetupError";
+	}
+}
+
+function assertValidSetupConfig(config: Record<string, unknown>, configPath: string): void {
+	try {
+		parseConfigFile(config);
+	} catch (error) {
+		const detail = error instanceof Error ? error.message : String(error);
+		throw new SetupError(`refusing to write invalid configuration to ${configPath}: ${detail}`);
 	}
 }
 
@@ -820,38 +830,28 @@ export async function applySetup(options: ApplySetupOptions): Promise<AppliedSet
 	for (const platform of SETUP_PLATFORMS)
 		if (tokens[platform]) existingAdapters.set(platform, await readJsonObject(adapterPath(platform)));
 
-	await mkdir(home, { recursive: true, mode: 0o700 });
-	await chmod(home, 0o700);
-	await mkdir(secretsDir, { recursive: true, mode: 0o700 });
-	await chmod(secretsDir, 0o700);
-
-	const written: string[] = [];
-	const secret = async (name: string, value: string) => {
-		const path = join(secretsDir, name);
-		await writePrivateFile(path, `${value}\n`);
-		written.push(path);
-		return path;
-	};
+	// Build the exact merged config before the first filesystem write so the
+	// gateway parser, not a later boot, decides whether every retained engine
+	// field under the selected engine is valid.
 	const credentials: Record<string, { credentialFile: string }> = {};
 	const adapterConfigs: [SetupPlatform, Record<string, unknown>][] = [];
 	if (tokens.discord) {
-		credentials.discord = { credentialFile: await secret(SECRET_FILES.discord, tokens.discord.token) };
+		credentials.discord = { credentialFile: join(secretsDir, SECRET_FILES.discord) };
 		adapterConfigs.push(["discord", { tokenFile: `secrets/${SECRET_FILES.discord}` }]);
 	}
 	if (tokens.slack) {
-		credentials["slack-bot"] = { credentialFile: await secret(SECRET_FILES.slackBot, tokens.slack.botToken) };
-		credentials["slack-app"] = { credentialFile: await secret(SECRET_FILES.slackApp, tokens.slack.appToken) };
+		credentials["slack-bot"] = { credentialFile: join(secretsDir, SECRET_FILES.slackBot) };
+		credentials["slack-app"] = { credentialFile: join(secretsDir, SECRET_FILES.slackApp) };
 		adapterConfigs.push([
 			"slack",
 			{ botTokenFile: `secrets/${SECRET_FILES.slackBot}`, appTokenFile: `secrets/${SECRET_FILES.slackApp}` },
 		]);
 	}
 	if (tokens.telegram) {
-		credentials.telegram = { credentialFile: await secret(SECRET_FILES.telegram, tokens.telegram.token) };
+		credentials.telegram = { credentialFile: join(secretsDir, SECRET_FILES.telegram) };
 		adapterConfigs.push(["telegram", { tokenFile: `secrets/${SECRET_FILES.telegram}` }]);
 	}
-	for (const [platform, references] of adapterConfigs) {
-		const path = adapterPath(platform);
+	const mergedAdapters = adapterConfigs.map(([platform, references]) => {
 		const existingAdapter = existingAdapters.get(platform);
 		// Switching Slack back to direct Socket Mode (appTokenFile) must remove any
 		// prior hosted relay section because the two transport modes are mutually exclusive.
@@ -859,9 +859,8 @@ export async function applySetup(options: ApplySetupOptions): Promise<AppliedSet
 			platform === "slack" && existingAdapter
 				? (({ relay: _dropRelay, ...rest }) => ({ ...rest, ...references }))(existingAdapter)
 				: { ...existingAdapter, ...references };
-		await writePrivateFile(path, `${JSON.stringify(mergedAdapter, null, "\t")}\n`);
-		written.push(path);
-	}
+		return [platform, mergedAdapter] as const;
+	});
 
 	const base = existingConfig ?? { schemaVersion: 1 };
 	const rawPreviousCredentials =
@@ -895,6 +894,31 @@ export async function applySetup(options: ApplySetupOptions): Promise<AppliedSet
 		...(owners.length > 0 ? { mentionAllowlist: owners } : {}),
 		...(ownerTarget ? { ownerTarget } : {}),
 	};
+	assertValidSetupConfig(config, configPath);
+
+	await mkdir(home, { recursive: true, mode: 0o700 });
+	await chmod(home, 0o700);
+	await mkdir(secretsDir, { recursive: true, mode: 0o700 });
+	await chmod(secretsDir, 0o700);
+
+	const written: string[] = [];
+	const secret = async (name: string, value: string) => {
+		const path = join(secretsDir, name);
+		await writePrivateFile(path, `${value}\n`);
+		written.push(path);
+		return path;
+	};
+	if (tokens.discord) await secret(SECRET_FILES.discord, tokens.discord.token);
+	if (tokens.slack) {
+		await secret(SECRET_FILES.slackBot, tokens.slack.botToken);
+		await secret(SECRET_FILES.slackApp, tokens.slack.appToken);
+	}
+	if (tokens.telegram) await secret(SECRET_FILES.telegram, tokens.telegram.token);
+	for (const [platform, mergedAdapter] of mergedAdapters) {
+		const path = adapterPath(platform);
+		await writePrivateFile(path, `${JSON.stringify(mergedAdapter, null, "\t")}\n`);
+		written.push(path);
+	}
 	await writePrivateFile(configPath, `${JSON.stringify(config, null, "\t")}\n`);
 	written.push(configPath);
 	return {

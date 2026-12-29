@@ -6,6 +6,7 @@ import { type CliEngine, isCliEngine, RUNTIME_ENGINES, type RuntimeEngine } from
 import type { GatewayConfig } from "../config";
 import { assertNoRestoreJournal, withGatewayLease } from "../offline";
 import { loadGjcProfiles, validateCliModelSelectionSync } from "../orchestrator/cli-profiles";
+import { type CliProcessControl, fencePriorCliProducers } from "../orchestrator/cli-session-port";
 import { Store } from "../store";
 import type { StoreCore } from "../store/core";
 import type { BrokerAuthority } from "../store/groups/bindings";
@@ -128,6 +129,10 @@ async function prepareCliStateDir(engine: CliEngine, path: string): Promise<stri
 export async function runCutover(input: {
 	readonly config: GatewayConfig;
 	readonly agentDir: string;
+	/** Test seam for process inspection/termination of prior CLI producers. */
+	readonly processControl?: CliProcessControl;
+	readonly now?: () => number;
+	readonly sleep?: (ms: number) => Promise<void>;
 }): Promise<number> {
 	const { config, agentDir } = input;
 	try {
@@ -161,6 +166,23 @@ export async function runCutover(input: {
 				)
 					throw new Error("cutover_already_targets_agent_dir");
 				if (database.bindings.hasCutoverTarget(targetAuthority)) throw new Error("cutover_target_reused");
+
+				// A daemon killed abruptly can leave a CLI producer child alive past
+				// the released gateway lease. Confirm every persisted prior-engine
+				// producer is stopped before switching authority, or refuse the switch.
+				const producerFence = await fencePriorCliProducers({
+					database,
+					...(input.processControl === undefined ? {} : { processControl: input.processControl }),
+					...(input.now === undefined ? {} : { now: input.now }),
+					...(input.sleep === undefined ? {} : { sleep: input.sleep }),
+				});
+				if (producerFence.unresolved.length > 0) {
+					const detail = producerFence.unresolved
+						.map((item) => `engine=${item.engine} key=${item.key} pid=${item.pid} reason=${item.reason}`)
+						.join(", ");
+					throw new Error(`cutover_refused_unresolved_producer ${detail}`);
+				}
+				if (producerFence.stopped > 0) console.info(`cutover_prior_producers_stopped count=${producerFence.stopped}`);
 
 				const backupsDir = await prepareBackupsDir(config.home);
 				const stamp = new Date().toISOString().replace(/[:.]/g, "-");
