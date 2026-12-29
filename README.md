@@ -74,7 +74,6 @@ Switching an existing agent from `gjc` to **Antigravity CLI (`agy` ≥ 1.6.0)** 
   "engine": "agy",
   "model": "gemini-4-neon-high",
   "agy": {
-    "executable": "agy",
     "serverMode": "attached",
     "transport": "per-turn",
     "sandbox": true
@@ -82,11 +81,16 @@ Switching an existing agent from `gjc` to **Antigravity CLI (`agy` ≥ 1.6.0)** 
 }
 ```
 
+`agy.executable` is optional and must be an absolute path when set; when omitted, the gateway resolves `agy` from `AGY_EXECUTABLE`, `PATH`, or standard install locations.
+
 ```sh
-# Atomically cut over broker authority (creates an automatic DB backup + open-work export)
+# Offline broker-authority cutover (creates an automatic DB backup + open-work export).
+# Stop the gateway first: the command acquires the gateway's exclusive lease.
 GAJAEWAY_HOME="$HOME/.gajaeway" ./dist/gajaeway-gateway cutover \
   --agent-dir "$HOME/.gajaeway/broker/agy"
 ```
+
+`cutover` is an offline procedure, not a live standalone switch: stop the gateway (and disable automatic restart) for the cutover window, because the command acquires the gateway's exclusive lease and fails while the gateway is running. It does not stop or restart the broker. Restart the broker and gateway against the configured target only after cutover succeeds. Follow [Explicit broker-authority cutover](docs/runbooks/gajaeway-v1.md#explicit-broker-authority-cutover) in the operator runbook.
 
 Switch models live in any room with `/model <model-id>` (or `/model clear` to return to the gateway default).
 
