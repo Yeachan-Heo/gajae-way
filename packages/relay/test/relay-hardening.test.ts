@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SlackSocketMode } from "../../adapter-slack/src/socket";
 import { runConnect } from "../../cli/src/connect";
-import { computeSlackSignature } from "../src/security";
+import { computeSlackSignature, signRelayToken } from "../src/security";
 import { type RelayServerConfig, type RunningRelayServer, startRelayServer } from "../src/server";
 
 const SLACK_SIGNING_SECRET = "slack-signing-secret-test-value";
@@ -517,6 +517,33 @@ describe("relay durability and envelope acknowledgement", () => {
 			first.close();
 			second.close();
 			third?.close();
+		}
+	});
+
+	test("a workspace that fills its queue does not block deliveries to another workspace", async () => {
+		const relay = await startRelay({ maxPendingEnvelopes: 1, pendingRetryIntervalMs: 10_000 });
+		const tokenFor = (workspaceId: string) =>
+			signRelayToken({ platform: "slack", workspaceId, iat: Math.floor(Date.now() / 1000) }, RELAY_TOKEN_SECRET);
+		const stalled = await openRelayClient(relay, tokenFor("T_STALLED"));
+		const healthy = await openRelayClient(relay, tokenFor("T_HEALTHY"));
+		const sendCommand = async (teamId: string): Promise<number> => {
+			const body = new URLSearchParams({ team_id: teamId, command: "/model", text: "show" }).toString();
+			const res = await fetch(`${relay.baseUrl}/v1/webhooks/slack/commands`, {
+				method: "POST",
+				headers: slackHeaders(body, "application/x-www-form-urlencoded"),
+				body,
+			});
+			return res.status;
+		};
+		try {
+			expect(await sendCommand("T_STALLED")).toBe(200);
+			expect(await sendCommand("T_STALLED")).toBe(503);
+			expect(await sendCommand("T_HEALTHY")).toBe(200);
+			await waitUntil(() => healthy.envelopes().length === 1);
+			expect(stalled.envelopes()).toHaveLength(1);
+		} finally {
+			stalled.close();
+			healthy.close();
 		}
 	});
 

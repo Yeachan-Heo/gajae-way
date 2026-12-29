@@ -35,9 +35,9 @@ export interface RelayServerConfig {
 	readonly slack?: RelaySlackConfig;
 	readonly fetch?: RelayFetchLike;
 	readonly now?: () => number;
-	/** Maximum unacknowledged envelopes retained across all workspaces. */
+	/** Maximum unacknowledged envelopes retained per workspace, so one stalled workspace cannot block the others. */
 	readonly maxPendingEnvelopes?: number;
-	/** Maximum total UTF-8 bytes of unacknowledged envelopes. */
+	/** Maximum total UTF-8 bytes of unacknowledged envelopes per workspace. */
 	readonly maxPendingBytes?: number;
 	/** Retention window before an unacknowledged envelope expires. */
 	readonly pendingRetentionMs?: number;
@@ -169,8 +169,6 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 	const sockets = new Map<string, Map<string, ServerWebSocket<WsData>>>();
 	const pendingEnvelopes = new Map<string, Map<string, PendingEnvelope>>();
 	const ackedEnvelopes: string[] = [];
-	let pendingCount = 0;
-	let pendingBytes = 0;
 	const maxPendingEnvelopes = config.maxPendingEnvelopes ?? DEFAULT_MAX_PENDING_ENVELOPES;
 	const maxPendingBytes = config.maxPendingBytes ?? DEFAULT_MAX_PENDING_BYTES;
 	const pendingRetentionMs = config.pendingRetentionMs ?? DEFAULT_PENDING_RETENTION_MS;
@@ -178,11 +176,8 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 
 	const removePending = (key: string, envelopeId: string): void => {
 		const map = pendingEnvelopes.get(key);
-		const entry = map?.get(envelopeId);
-		if (!map || !entry) return;
+		if (!map) return;
 		map.delete(envelopeId);
-		pendingCount = Math.max(0, pendingCount - 1);
-		pendingBytes = Math.max(0, pendingBytes - entry.bytes);
 		if (map.size === 0) pendingEnvelopes.delete(key);
 	};
 
@@ -214,8 +209,6 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 			expiresAt: now() + pendingRetentionMs,
 			assignedConnectionId,
 		});
-		pendingCount++;
-		pendingBytes += bytes;
 	};
 
 	/**
@@ -273,7 +266,10 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 		const bytes = Buffer.byteLength(frame, "utf8");
 		const peers = sockets.get(key);
 		if (!peers || peers.size === 0) return { delivered: 0, envelopeId };
-		if (pendingCount >= maxPendingEnvelopes || bytes > maxPendingBytes - pendingBytes) {
+		const pending = pendingEnvelopes.get(key);
+		let pendingBytes = 0;
+		for (const entry of pending?.values() ?? []) pendingBytes += entry.bytes;
+		if ((pending?.size ?? 0) >= maxPendingEnvelopes || pendingBytes + bytes > maxPendingBytes) {
 			return { delivered: 0, envelopeId, error: "relay_queue_full" };
 		}
 		const peer = sendToSinglePeer(key, frame);
@@ -669,6 +665,10 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 			return total;
 		},
 		acknowledgedEnvelopes: () => [...ackedEnvelopes],
-		pendingEnvelopeCount: () => pendingCount,
+		pendingEnvelopeCount: () => {
+			let total = 0;
+			for (const map of pendingEnvelopes.values()) total += map.size;
+			return total;
+		},
 	};
 }
