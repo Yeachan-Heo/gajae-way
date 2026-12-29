@@ -90,11 +90,12 @@ export interface HelloPayload {
 		readonly mediaDirectories?: readonly string[];
 		/**
 		 * The adapter coordinates its startup recovery with the gateway's legacy
-		 * Discord thread-root hold: it sends `gateway.adapterRecovery` after each
-		 * completed recovery pass so pending parent-channel roots can be admitted
-		 * only after thread-origin reconciliation was attempted. Absent/false marks
-		 * an older adapter that cannot resolve existing threads, so the gateway
-		 * releases the hold immediately.
+		 * Discord thread-root hold: it pages `gateway.adapterRecovery` through every
+		 * pending parent-channel root and sends the completion report after each
+		 * recovery pass so those roots can be admitted only after thread-origin
+		 * reconciliation was attempted. Absent/false marks an older adapter that
+		 * cannot resolve existing threads, so the gateway releases the hold
+		 * immediately.
 		 */
 		readonly threadRootReconciliation?: boolean;
 	};

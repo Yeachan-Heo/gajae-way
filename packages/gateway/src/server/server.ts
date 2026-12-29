@@ -43,6 +43,7 @@ import {
 	OUTBOUND_FILE_MAX_BYTES,
 	OUTBOUND_FILES_PER_TURN_CAP,
 	originKey,
+	type PendingLegacyThreadRoot,
 	PROFILE_VERSION,
 	type PromptImage,
 	ProtocolError,
@@ -2337,10 +2338,21 @@ async function handleRequest(
 				!isChatPlatform(params.platform as OriginPlatform)
 			)
 				throw new ProtocolError("invalid_params", "gateway.adapterRecovery requires a platform and complete boolean");
+			if (params.cursor !== undefined) {
+				if (typeof params.cursor !== "string" || !/^\d+$/.test(params.cursor))
+					throw new ProtocolError("invalid_params", "gateway.adapterRecovery cursor must be a pending root message id");
+				if (params.complete)
+					throw new ProtocolError("invalid_params", "gateway.adapterRecovery cursor requires complete false");
+			}
 			if (connection.adapterPlatform !== params.platform)
 				throw new ProtocolError(
 					"invalid_params",
 					"gateway.adapterRecovery platform must match the platform this connection declared on hello",
+				);
+			if (params.cursor !== undefined && (params.platform !== "discord" || !connection.adapterThreadRootReconciliation))
+				throw new ProtocolError(
+					"invalid_params",
+					"gateway.adapterRecovery cursor requires a coordinating Discord adapter",
 				);
 			if (params.platform === "discord" && params.complete)
 				void runtime.personaSessions
@@ -2348,13 +2360,34 @@ async function handleRequest(
 					.catch((error: unknown) =>
 						console.error(`legacy Discord root admission release failed: ${diagnostic(error)}`),
 					);
-			const pendingThreadRoots =
-				params.platform === "discord" && connection.adapterThreadRootReconciliation && !params.complete
-					? runtime.personaSessions.pendingLegacyDiscordRoots()
-					: [];
+			let pendingThreadRoots: readonly PendingLegacyThreadRoot[] = [];
+			let nextCursor: string | undefined;
+			if (params.platform === "discord" && connection.adapterThreadRootReconciliation && !params.complete) {
+				const remaining = runtime.personaSessions.pendingLegacyDiscordRoots(params.cursor);
+				const page: PendingLegacyThreadRoot[] = [];
+				for (let index = 0; index < remaining.length; index++) {
+					const root = remaining[index] as PendingLegacyThreadRoot;
+					page.push(root);
+					const trialResult: AdapterRecoveryResult = {
+						recorded: true,
+						pendingThreadRoots: page,
+						...(index + 1 < remaining.length ? { nextCursor: root.messageId } : {}),
+					};
+					const trialFrame = { v: PROFILE_VERSION, type: "response" as const, id: request.id, result: trialResult };
+					if (Buffer.byteLength(JSON.stringify(trialFrame)) > MAX_FRAME_BYTES) {
+						page.pop();
+						break;
+					}
+				}
+				if (remaining.length > 0 && page.length === 0)
+					throw new ProtocolError("verb_failed", "pending legacy root query cannot fit one frame");
+				pendingThreadRoots = page;
+				if (page.length > 0 && page.length < remaining.length) nextCursor = page.at(-1)?.messageId;
+			}
 			const result: AdapterRecoveryResult = {
 				recorded: true,
 				...(pendingThreadRoots.length > 0 ? { pendingThreadRoots } : {}),
+				...(nextCursor !== undefined ? { nextCursor } : {}),
 			};
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;

@@ -100,6 +100,25 @@ const LEGACY_DISCORD_ROOT_ADAPTER_WAIT_MS = 30_000;
  * be thread starters, and only an unbound pending mention root is eligible for
  * startup reconciliation coordination.
  */
+function parseOriginObject(json: string): Record<string, unknown> | undefined {
+	try {
+		const parsed: unknown = JSON.parse(json);
+		return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+			? (parsed as Record<string, unknown>)
+			: undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function legacyDiscordThreadRootChannelId(row: InboundMessageRow): string | undefined {
+	const origin = parseOriginObject(row.origin_ref_json);
+	if (origin?.platform !== "discord" || origin.kind !== "channel") return undefined;
+	return typeof origin.conversationId === "string" && origin.conversationId.length > 0
+		? origin.conversationId
+		: undefined;
+}
+
 function isLegacyDiscordThreadRoot(row: InboundMessageRow): boolean {
 	if (row.source !== "platform" || row.state !== "pending") return false;
 	if (
@@ -1812,6 +1831,13 @@ export class PersonaSessionManager {
 	readonly #legacyDiscordRootAdapterWaitMs: number;
 	/** Pending legacy roots that already existed when this gateway started. */
 	readonly #legacyDiscordRootStartupRowIds: ReadonlySet<string>;
+	/** Startup legacy root message id -> its parent-channel origin key. */
+	readonly #legacyDiscordRootStartupOriginKeys: ReadonlyMap<string, string>;
+	/** Startup thread origins paired with a pending legacy root (thread id = root message id). */
+	readonly #legacyDiscordRootThreadOrigins: ReadonlyMap<
+		string,
+		{ readonly rootId: string; readonly rootOriginKey: string }
+	>;
 	#legacyDiscordRootRecoveryReleased = false;
 	readonly #legacyDiscordRootWaiters = new Set<string>();
 	#legacyDiscordRootAdapterTimer: unknown;
@@ -1857,14 +1883,31 @@ export class PersonaSessionManager {
 			LEGACY_DISCORD_ROOT_ADAPTER_WAIT_MS,
 			"legacyDiscordThreadRootAdapterWaitMs",
 		);
-		this.#legacyDiscordRootStartupRowIds = new Set(
-			this.#deferLegacyDiscordThreadRoots
-				? this.#database.inbox
-						.pendingRows()
-						.filter(isLegacyDiscordThreadRoot)
-						.map((row) => row.message_id)
-				: [],
+		const startupPendingRows = this.#deferLegacyDiscordThreadRoots ? this.#database.inbox.pendingRows() : [];
+		const rootById = new Map<string, { readonly originKey: string; readonly channelId: string }>();
+		for (const row of startupPendingRows) {
+			if (!isLegacyDiscordThreadRoot(row)) continue;
+			const channelId = legacyDiscordThreadRootChannelId(row);
+			if (channelId === undefined) continue;
+			rootById.set(row.message_id, { originKey: row.origin_key, channelId });
+		}
+		this.#legacyDiscordRootStartupRowIds = new Set(rootById.keys());
+		this.#legacyDiscordRootStartupOriginKeys = new Map(
+			[...rootById.entries()].map(([messageId, root]) => [messageId, root.originKey]),
 		);
+		const pairedThreadOrigins = new Map<string, { readonly rootId: string; readonly rootOriginKey: string }>();
+		for (const row of startupPendingRows) {
+			if (row.source !== "platform" || row.state !== "pending" || row.turn_state !== null) continue;
+			const origin = parseOriginObject(row.origin_ref_json);
+			if (origin?.platform !== "discord" || origin.kind !== "thread") continue;
+			const rootId = origin.conversationId;
+			const parentId = origin.parentId;
+			if (typeof rootId !== "string" || typeof parentId !== "string") continue;
+			const root = rootById.get(rootId);
+			if (root === undefined || parentId !== root.channelId) continue;
+			pairedThreadOrigins.set(row.origin_key, { rootId, rootOriginKey: root.originKey });
+		}
+		this.#legacyDiscordRootThreadOrigins = pairedThreadOrigins;
 		this.#onTurnStart = options.onTurnStart;
 		this.#onInboundDiscard = options.onInboundDiscard;
 		this.#onAssistantText = options.onAssistantText;
@@ -1954,26 +1997,43 @@ export class PersonaSessionManager {
 	/**
 	 * Startup recovery holds an eligible legacy Discord parent-channel root until
 	 * the adapter's recovery pass had a chance to submit its thread origin. The
+	 * paired thread origin is held too: a child reply persisted under the thread
+	 * while the root stayed in the parent channel must not overtake the root. The
 	 * actor mailbox remains unbound, so the no-move-after-bind fence is intact.
 	 */
 	deferLegacyDiscordRootAdmission(originKey: string): boolean {
 		if (!this.#deferLegacyDiscordThreadRoots || this.#legacyDiscordRootRecoveryReleased) return false;
 		const trigger = this.#database.inbox.pendingOldest(originKey);
-		if (trigger === undefined || !isLegacyDiscordThreadRoot(trigger)) return false;
+		if (trigger === undefined) return false;
+		let held = isLegacyDiscordThreadRoot(trigger) && this.#legacyDiscordRootStartupRowIds.has(trigger.message_id);
+		if (!held) {
+			const relation = this.#legacyDiscordRootThreadOrigins.get(originKey);
+			if (relation !== undefined) {
+				// Release once the root moved to this thread origin (the thread starter
+				// row sorts first there) or was classified/discarded in the channel.
+				const root = this.#database.inbox.messageRow(relation.rootId, relation.rootOriginKey);
+				held = root !== undefined && isLegacyDiscordThreadRoot(root);
+			}
+		}
+		if (!held) return false;
 		// Only rows already pending before this gateway started are startup
 		// recovery work. A mention that arrived after startup is processed
 		// immediately even if no adapter recovery signal has arrived yet.
-		if (!this.#legacyDiscordRootStartupRowIds.has(trigger.message_id)) return false;
 		this.#legacyDiscordRootWaiters.add(originKey);
 		this.#scheduleLegacyDiscordRootAdapterWait();
 		return true;
 	}
 
-	/** Startup legacy Discord roots still pending under their parent-channel origin. */
-	pendingLegacyDiscordRoots(): readonly PendingLegacyThreadRoot[] {
+	/**
+	 * Startup legacy Discord roots still pending under their parent-channel origin,
+	 * ordered by message id after `cursor`. Message-id paging never skips a root
+	 * when earlier pages are processed or reconciled between queries.
+	 */
+	pendingLegacyDiscordRoots(cursor?: string): readonly PendingLegacyThreadRoot[] {
 		if (!this.#deferLegacyDiscordThreadRoots || this.#legacyDiscordRootRecoveryReleased) return [];
 		const roots: PendingLegacyThreadRoot[] = [];
 		for (const row of this.#database.inbox.pendingRows()) {
+			if (cursor !== undefined && row.message_id <= cursor) continue;
 			if (!this.#legacyDiscordRootStartupRowIds.has(row.message_id)) continue;
 			if (!isLegacyDiscordThreadRoot(row)) continue;
 			let origin: unknown;
@@ -1989,10 +2049,42 @@ export class PersonaSessionManager {
 			if (typeof conversationId !== "string" || conversationId.length === 0) continue;
 			roots.push({ messageId: row.message_id, channelId: conversationId });
 		}
+		roots.sort((left, right) => (left.messageId < right.messageId ? -1 : left.messageId > right.messageId ? 1 : 0));
 		return roots;
 	}
 
-	/** Adapter recovery completed (or an older adapter cannot reconcile): admit held roots. */
+	#wakeLegacyDiscordRootWaiters(originKeys: readonly string[]): void {
+		if (this.#stopped || originKeys.length === 0) return;
+		for (const originKey of originKeys) {
+			this.#legacyDiscordRootWaiters.delete(originKey);
+			const actor = this.#actors.get(originKey);
+			if (!actor) continue;
+			void actor
+				.enqueue(async () => await actor.admit())
+				.catch((error: unknown) =>
+					this.#log(`legacy discord thread root wake failed origin=${originKey}: ${safeDiagnostic(error)}`, "error"),
+				);
+		}
+	}
+
+	/** Re-evaluate held roots and paired children after a root was discarded. */
+	#refreshLegacyDiscordRootWaiters(messageIds: readonly string[]): void {
+		if (!this.#deferLegacyDiscordThreadRoots || this.#legacyDiscordRootRecoveryReleased) return;
+		const affected = new Set<string>();
+		for (const messageId of messageIds) {
+			const originKey = this.#legacyDiscordRootStartupOriginKeys.get(messageId);
+			if (originKey !== undefined) affected.add(originKey);
+			for (const [threadKey, relation] of this.#legacyDiscordRootThreadOrigins) {
+				if (relation.rootId === messageId) affected.add(threadKey);
+			}
+		}
+		if (affected.size === 0) return;
+		this.#wakeLegacyDiscordRootWaiters(
+			[...affected].filter((originKey) => this.#legacyDiscordRootWaiters.has(originKey)),
+		);
+	}
+
+	/** Adapter recovery completed (or an older adapter cannot reconcile): admit held roots and children. */
 	async releaseLegacyDiscordRootAdmissions(): Promise<void> {
 		if (!this.#deferLegacyDiscordThreadRoots) return;
 		this.#legacyDiscordRootRecoveryReleased = true;
@@ -2893,6 +2985,7 @@ export class PersonaSessionManager {
 
 	async discardInbound(messageIds: readonly string[]): Promise<void> {
 		await this.#onInboundDiscard?.(messageIds);
+		this.#refreshLegacyDiscordRootWaiters(messageIds);
 	}
 
 	async emitAssistant(

@@ -3,7 +3,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { originKey, ProtocolError } from "@gajae-gateway/protocol";
+import { MAX_FRAME_BYTES, originKey, ProtocolError } from "@gajae-gateway/protocol";
 import { createDiscordMessageCreateHandler, decideInbound, ReconnectingGateway } from "../../adapter-discord/src/main";
 import { discordMessageOrigin } from "../../adapter-discord/src/origin";
 import { snowflakeFromTimestamp } from "../../adapter-discord/src/recovery";
@@ -2529,6 +2529,654 @@ test("a startup legacy root and a new mention on the same origin keep order unti
 	expect([...f.turns, ...f.steers].some((text) => text.includes(newContent))).toBe(true);
 });
 
+test("a startup legacy root and its persisted thread child wait together and process the root first", async () => {
+	const f = await openLegacyRootChildGateway("gajaeway-discord-paired-restart-", {
+		waitMs: 10_000,
+		connect: "capable",
+	});
+	if (!f.client) throw new Error("expected a capable adapter client");
+	const threadOrigin = {
+		platform: "discord" as const,
+		kind: "thread" as const,
+		conversationId: f.rootId,
+		parentId: "channel-1",
+		threadVisibility: "public" as const,
+	};
+	const threadKey = originKey(threadOrigin);
+	await Bun.sleep(100);
+	expect(f.turns).toEqual([]);
+	expect(f.steers).toEqual([]);
+	expect(f.database.inbox.messageRow(f.rootId, "discord/channel/channel-1")?.state).toBe("pending");
+	expect(f.database.inbox.messageRow(f.childId, threadKey)?.state).toBe("pending");
+
+	// The adapter retries the root under its reconciled thread origin. Moving the
+	// pending root into the thread actor must dispatch the root before its child.
+	await f.client.request("chat.send", {
+		origin: threadOrigin,
+		messageId: f.rootId,
+		text: f.rootContent,
+		receivedAt: new Date(f.now - 120_000).toISOString(),
+		engagement: { mentioned: true, group: true, authorId: "human-1", authorName: "alice" },
+	});
+	for (let attempt = 0; attempt < 400 && f.turns.length === 0; attempt++) await Bun.sleep(10);
+	expect(f.turns[0]).toContain(f.rootContent);
+	const childSeen = () =>
+		childObserved(f.turns, f.steers, f.childContent, {
+			database: f.database,
+			messageId: f.childId,
+			originKey: threadKey,
+		});
+	for (let attempt = 0; attempt < 400 && !childSeen(); attempt++) await Bun.sleep(10);
+	expect(childSeen()).toBe(true);
+	expect(f.database.inbox.messageRow(f.rootId, "discord/channel/channel-1")).toBeUndefined();
+});
+
+test("a reconciled legacy root sorts before an older persisted thread child in its thread actor", async () => {
+	const f = await openLegacyRootChildGateway("gajaeway-discord-paired-sort-", {
+		waitMs: 10_000,
+		connect: "capable",
+		seed: (database, ids) => {
+			// The parent-channel row can land after the thread reply when the old
+			// adapter accepted the root late; the moved root must still sort first.
+			seedParentChannelRoot(database, ids.rootId, ids.rootContent, ids.now - 15_000);
+			seedPendingThreadMessage(database, {
+				messageId: ids.childId,
+				threadId: ids.rootId,
+				body: ids.childContent,
+				atMs: ids.now - 120_000,
+			});
+		},
+	});
+	if (!f.client) throw new Error("expected a capable adapter client");
+	const threadOrigin = {
+		platform: "discord" as const,
+		kind: "thread" as const,
+		conversationId: f.rootId,
+		parentId: "channel-1",
+		threadVisibility: "public" as const,
+	};
+	const threadKey = originKey(threadOrigin);
+	await Bun.sleep(100);
+	expect(f.turns).toEqual([]);
+	await f.client.request("chat.send", {
+		origin: threadOrigin,
+		messageId: f.rootId,
+		text: f.rootContent,
+		receivedAt: new Date(f.now - 15_000).toISOString(),
+		engagement: { mentioned: true, group: true, authorId: "human-1", authorName: "alice" },
+	});
+	for (let attempt = 0; attempt < 400 && f.turns.length === 0; attempt++) await Bun.sleep(10);
+	expect(f.turns[0]).toContain(f.rootContent);
+	const childSeen = () =>
+		childObserved(f.turns, f.steers, f.childContent, {
+			database: f.database,
+			messageId: f.childId,
+			originKey: threadKey,
+		});
+	for (let attempt = 0; attempt < 400 && !childSeen(); attempt++) await Bun.sleep(10);
+	expect(childSeen()).toBe(true);
+});
+
+test("a classified legacy root releases its paired persisted thread child", async () => {
+	const f = await openLegacyRootChildGateway("gajaeway-discord-paired-classified-", {
+		waitMs: 10_000,
+		connect: "capable",
+	});
+	if (!f.client) throw new Error("expected a capable adapter client");
+	await Bun.sleep(100);
+	expect(f.turns).toEqual([]);
+	await writeFile(
+		join(f.directory, "recovery-cursor.json"),
+		JSON.stringify({
+			recoveredThrough: { "channel-1": f.rootId },
+			quarantined: {},
+			knownDms: {},
+			attempts: {},
+			acknowledged: { [f.rootId]: 1 },
+			deadLetters: [],
+			deadLetterDigest: {},
+			sequence: 1,
+		}),
+	);
+	const fixture = makeDiscordRecoveryFixture({
+		directory: f.directory,
+		client: f.client,
+		bot: f.bot,
+		now: f.now,
+		triggerId: f.rootId,
+		triggerContent: f.rootContent,
+		triggerDeleted: true,
+		replies: [],
+	});
+	adapter = fixture.adapter;
+	await adapter.recoverMissedMessages();
+	const rootSeen = () => f.turns.some((text) => text.includes(f.rootContent));
+	const childSeen = () => [...f.turns, ...f.steers].some((text) => text.includes(f.childContent));
+	for (let attempt = 0; attempt < 400 && !(rootSeen() && childSeen()); attempt++) await Bun.sleep(10);
+	expect(rootSeen()).toBe(true);
+	expect(childSeen()).toBe(true);
+});
+
+test("a new thread child arriving while its legacy root is held waits for release", async () => {
+	const f = await openLegacyRootChildGateway("gajaeway-discord-paired-live-child-", {
+		waitMs: 10_000,
+		connect: "capable",
+		seed: (database, ids) => {
+			seedParentChannelRoot(database, ids.rootId, ids.rootContent, ids.now - 120_000);
+			seedPendingThreadMessage(database, {
+				messageId: ids.childId,
+				threadId: ids.rootId,
+				body: ids.childContent,
+				atMs: ids.now - 15_000,
+			});
+		},
+	});
+	if (!f.client) throw new Error("expected a capable adapter client");
+	const threadOrigin = {
+		platform: "discord" as const,
+		kind: "thread" as const,
+		conversationId: f.rootId,
+		parentId: "channel-1",
+		threadVisibility: "public" as const,
+	};
+	const threadKey = originKey(threadOrigin);
+	const liveChildId = snowflakeFromTimestamp(f.now - 5_000);
+	const liveChildContent = `<@${f.bot.id}> one more live reply`;
+	await Bun.sleep(100);
+	await f.client.request("chat.send", {
+		origin: threadOrigin,
+		messageId: liveChildId,
+		text: liveChildContent,
+		receivedAt: new Date(f.now - 5_000).toISOString(),
+		engagement: { mentioned: true, group: true, authorId: "human-1", authorName: "alice" },
+	});
+	await Bun.sleep(150);
+	expect(f.turns).toEqual([]);
+	expect(f.steers).toEqual([]);
+	expect(f.database.inbox.messageRow(f.childId, threadKey)?.state).toBe("pending");
+	expect(f.database.inbox.messageRow(liveChildId, threadKey)?.state).toBe("pending");
+	await f.client.request("gateway.adapterRecovery", { platform: "discord", complete: true });
+	const rootSeen = () => f.turns.some((text) => text.includes(f.rootContent));
+	const liveChildSeen = () =>
+		childObserved(f.turns, f.steers, liveChildContent, {
+			database: f.database,
+			messageId: liveChildId,
+			originKey: threadKey,
+		});
+	for (let attempt = 0; attempt < 400 && !(rootSeen() && liveChildSeen()); attempt++) await Bun.sleep(10);
+	expect(rootSeen()).toBe(true);
+	expect(liveChildSeen()).toBe(true);
+});
+
+test("without a capable adapter the paired legacy root and thread child release after the watchdog", async () => {
+	const f = await openLegacyRootChildGateway("gajaeway-discord-paired-no-adapter-", {
+		waitMs: 400,
+		connect: "none",
+	});
+	await Bun.sleep(100);
+	expect(f.turns).toEqual([]);
+	expect(f.steers).toEqual([]);
+	const rootSeen = () => f.turns.some((text) => text.includes(f.rootContent));
+	const childSeen = () => [...f.turns, ...f.steers].some((text) => text.includes(f.childContent));
+	for (let attempt = 0; attempt < 400 && !(rootSeen() && childSeen()); attempt++) await Bun.sleep(10);
+	expect(rootSeen()).toBe(true);
+	expect(childSeen()).toBe(true);
+});
+
+test("an older Discord adapter releases both the paired legacy root and stored thread child", async () => {
+	const f = await openLegacyRootChildGateway("gajaeway-discord-paired-old-adapter-", {
+		waitMs: 10_000,
+		connect: "none",
+	});
+	await Bun.sleep(100);
+	expect(f.turns).toEqual([]);
+	expect(f.steers).toEqual([]);
+	client = await GajaewayClient.connectSocket(f.config.socketPath, { adapterPlatform: "discord" });
+	const rootSeen = () => f.turns.some((text) => text.includes(f.rootContent));
+	const childSeen = () => [...f.turns, ...f.steers].some((text) => text.includes(f.childContent));
+	for (let attempt = 0; attempt < 400 && !(rootSeen() && childSeen()); attempt++) await Bun.sleep(10);
+	expect(rootSeen()).toBe(true);
+	expect(childSeen()).toBe(true);
+});
+
+test("an unrelated or already-classified thread is not held by a legacy root", async () => {
+	const f = await openLegacyRootChildGateway("gajaeway-discord-paired-unrelated-", {
+		waitMs: 10_000,
+		connect: "capable",
+		seed: (database, ids) => {
+			seedParentChannelRoot(database, ids.rootId, ids.rootContent, ids.now - 120_000);
+			seedPendingThreadMessage(database, {
+				messageId: ids.childId,
+				threadId: snowflakeFromTimestamp(ids.now - 30_000),
+				body: ids.childContent,
+				atMs: ids.now - 15_000,
+			});
+		},
+	});
+	for (let attempt = 0; attempt < 400 && f.turns.length === 0; attempt++) await Bun.sleep(10);
+	expect(f.turns[0]).toContain(f.childContent);
+	expect(f.turns.some((text) => text.includes(f.rootContent))).toBe(false);
+	expect(f.database.inbox.messageRow(f.rootId, "discord/channel/channel-1")?.state).toBe("pending");
+});
+
+test("a deleted or classified legacy root does not hold its thread child at startup", async () => {
+	for (const rootState of ["missing", "classified"] as const) {
+		if (server) await server.stop();
+		server = undefined;
+		if (client) await client.close();
+		client = undefined;
+		if (adapter) {
+			adapter.cancelRecoveryRetry();
+			adapter = undefined;
+		}
+		if (directory) await rm(directory, { recursive: true, force: true });
+		const f = await openLegacyRootChildGateway(`gajaeway-discord-paired-${rootState}-root-`, {
+			waitMs: 10_000,
+			connect: "capable",
+			seed: (database, ids) => {
+				if (rootState === "classified") seedParentChannelRoot(database, ids.rootId, ids.rootContent, ids.now - 120_000);
+				seedPendingThreadMessage(database, {
+					messageId: ids.childId,
+					threadId: ids.rootId,
+					body: ids.childContent,
+					atMs: ids.now - 15_000,
+				});
+			},
+			afterSeed: (dbPath, ids) => {
+				if (rootState === "classified") setInboundState(dbPath, ids.rootId, "done");
+			},
+		});
+		for (let attempt = 0; attempt < 400 && !f.turns.some((text) => text.includes(f.childContent)); attempt++)
+			await Bun.sleep(10);
+		expect(f.turns.some((text) => text.includes(f.childContent))).toBe(true);
+		await Bun.sleep(100);
+		expect(f.turns).toHaveLength(1);
+	}
+});
+
+test("gateway.adapterRecovery pages pending legacy roots within one frame and resumes by message id cursor", async () => {
+	const rootCount = 4_000;
+	const channelId = "c".repeat(240);
+	const channelKey = `discord/channel/${channelId}`;
+	const rootIds = Array.from({ length: rootCount }, (_, index) => String(1000000000000000000n + BigInt(index)));
+	const f = await openThreadRaceGateway("gajaeway-discord-pending-roots-pages-", {
+		seed: (database) => {
+			database.transaction((tx) => {
+				const origin = { platform: "discord" as const, kind: "channel" as const, conversationId: channelId };
+				const originRefJson = JSON.stringify(origin);
+				for (let index = 0; index < rootIds.length; index++) {
+					const messageId = rootIds[index] as string;
+					const receivedAt = new Date(1_800_000_000_000 + index).toISOString();
+					database.inbox.contextRecord(tx, {
+						messageId,
+						originKey: channelKey,
+						authorId: "human-1",
+						authorName: "alice",
+						authorIsBot: false,
+						body: "pending legacy root",
+						receivedAt,
+					});
+					database.inbox.enqueue(tx, {
+						messageId,
+						originKey: channelKey,
+						originRefJson,
+						body: "pending legacy root",
+						engagementJson: JSON.stringify({
+							mentioned: true,
+							group: true,
+							authorId: "human-1",
+							authorName: "alice",
+						}),
+						receivedAt,
+					});
+				}
+			});
+		},
+	});
+	const seen: string[] = [];
+	let cursor: string | undefined;
+	let pages = 0;
+	let firstPageCount = 0;
+	for (;;) {
+		const result = (await f.client.request("gateway.adapterRecovery", {
+			platform: "discord",
+			complete: false,
+			...(cursor === undefined ? {} : { cursor }),
+		})) as {
+			readonly pendingThreadRoots?: readonly { readonly messageId: string; readonly channelId: string }[];
+			readonly nextCursor?: string;
+		};
+		expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(MAX_FRAME_BYTES);
+		const roots = result.pendingThreadRoots ?? [];
+		expect(roots.length).toBeGreaterThan(0);
+		for (const root of roots) {
+			expect(root.channelId).toBe(channelId);
+			seen.push(root.messageId);
+		}
+		pages++;
+		if (pages === 1) {
+			firstPageCount = roots.length;
+			expect(result.nextCursor).toBe(roots.at(-1)?.messageId);
+			// Roots handled between pages must not shift the next page into
+			// skipping later entries: the cursor is the last message id, not an offset.
+			const raw = new Database(f.config.dbPath);
+			try {
+				raw.exec("PRAGMA busy_timeout = 5000");
+				raw
+					.query("UPDATE inbound_messages SET state = 'done' WHERE origin_key = ? AND message_id <= ?")
+					.run(channelKey, result.nextCursor as string);
+			} finally {
+				raw.close();
+			}
+		}
+		if (result.nextCursor === undefined) break;
+		expect(result.nextCursor).not.toBe(cursor);
+		cursor = result.nextCursor;
+		expect(pages).toBeLessThan(20);
+	}
+	expect(pages).toBeGreaterThan(1);
+	expect(seen).toHaveLength(rootCount);
+	expect(new Set(seen).size).toBe(rootCount);
+	expect(seen.length - firstPageCount).toBe(rootCount - firstPageCount);
+	for (const invalid of [
+		{ platform: "discord", complete: false, cursor: "" },
+		{ platform: "discord", complete: false, cursor: "not-a-message-id" },
+		{ platform: "discord", complete: false, cursor: 7 },
+		{ platform: "discord", complete: true, cursor: rootIds[0] },
+	]) {
+		await expect(f.client.request("gateway.adapterRecovery", invalid as never)).rejects.toMatchObject({
+			code: "invalid_params",
+		});
+	}
+});
+
+test("Discord adapter registers every pending-root page before releasing discovery and reporting completion", async () => {
+	const f = await openLegacyRootChildGateway("gajaeway-discord-adapter-pages-", {
+		waitMs: 10_000,
+		connect: "capable",
+		seed: (database, ids) => {
+			seedParentChannelRoot(database, ids.rootId, ids.rootContent, ids.now - 120_000);
+		},
+	});
+	if (!f.client) throw new Error("expected a capable adapter client");
+	const events: string[] = [];
+	let queryCount = 0;
+	let pagesStarted!: () => void;
+	const pagesStartedPromise = new Promise<void>((resolve) => {
+		pagesStarted = resolve;
+	});
+	let releaseSecondPage!: () => void;
+	const secondPageGate = new Promise<void>((resolve) => {
+		releaseSecondPage = resolve;
+	});
+	const originalRequest = f.client.request.bind(f.client);
+	f.client.request = (async (verb: string, params: unknown) => {
+		if (verb === "gateway.adapterRecovery") {
+			const { complete, cursor } = params as { readonly complete?: boolean; readonly cursor?: string };
+			if (complete === true) {
+				events.push("adapterRecovery:true");
+				return await originalRequest(verb as never, params as never);
+			}
+			queryCount++;
+			if (queryCount === 1) {
+				events.push("adapterRecovery:false:0");
+				return {
+					recorded: true,
+					pendingThreadRoots: [{ messageId: f.rootId, channelId: "channel-1" }],
+					nextCursor: f.rootId,
+				};
+			}
+			if (queryCount === 2) {
+				events.push(`adapterRecovery:false:${cursor ?? ""}`);
+				pagesStarted();
+				await secondPageGate;
+				return { recorded: true, pendingThreadRoots: [] };
+			}
+		}
+		if (verb === "chat.send" && (params as { readonly messageId?: unknown }).messageId === f.rootId)
+			events.push(`chat.send:${f.rootId}`);
+		return await originalRequest(verb as never, params as never);
+	}) as typeof f.client.request;
+	const bot = f.bot;
+	const threadOrigin = {
+		platform: "discord" as const,
+		kind: "thread" as const,
+		conversationId: f.rootId,
+		parentId: "channel-1",
+		threadVisibility: "public" as const,
+	};
+	const threadKey = originKey(threadOrigin);
+	const fixture = makeDiscordRecoveryFixture({
+		directory: f.directory,
+		client: f.client,
+		bot,
+		now: f.now,
+		triggerId: f.rootId,
+		triggerContent: f.rootContent,
+		replies: [],
+	});
+	adapter = fixture.adapter;
+	const recovery = adapter.recoverMissedMessages();
+	await pagesStartedPromise;
+	const child = childThreadMessage(bot, f.now, f.rootId, f.childId, f.childContent);
+	const handler = createDiscordMessageCreateHandler(adapter, {
+		getBotUser: () => bot,
+		channels: { "channel-1": { engagement: "open" } },
+		voice: undefined,
+		prepareImages: async () => ({ images: [] }),
+	});
+	handler(child.message);
+	await Bun.sleep(150);
+	expect(f.turns).toEqual([]);
+	expect(f.steers).toEqual([]);
+	expect(events.some((event) => event === "adapterRecovery:true")).toBe(false);
+	releaseSecondPage();
+	await recovery;
+	const rootSeen = () => f.turns.some((text) => text.includes(f.rootContent));
+	const childSeen = () =>
+		childObserved(f.turns, f.steers, f.childContent, {
+			database: f.database,
+			messageId: f.childId,
+			originKey: threadKey,
+		});
+	for (let attempt = 0; attempt < 400 && !(rootSeen() && childSeen()); attempt++) await Bun.sleep(10);
+	expect(rootSeen()).toBe(true);
+	expect(childSeen()).toBe(true);
+	expect(f.turns[0]).toContain(f.rootContent);
+	expect(events.filter((event) => event === "adapterRecovery:false:0")).toHaveLength(1);
+	expect(events.filter((event) => event === `adapterRecovery:false:${f.rootId}`)).toHaveLength(1);
+	const queryIndex = events.indexOf(`adapterRecovery:false:${f.rootId}`);
+	const sendIndex = events.indexOf(`chat.send:${f.rootId}`);
+	const completeIndex = events.indexOf("adapterRecovery:true");
+	expect(sendIndex).toBeGreaterThan(queryIndex);
+	expect(completeIndex).toBeGreaterThan(queryIndex);
+});
+
+test("a failed middle pending-root page keeps the discovery hold and withholds completion", async () => {
+	const f = await openLegacyRootChildGateway("gajaeway-discord-adapter-page-failure-", {
+		waitMs: 10_000,
+		connect: "capable",
+		seed: (database, ids) => {
+			seedParentChannelRoot(database, ids.rootId, ids.rootContent, ids.now - 120_000);
+		},
+	});
+	if (!f.client) throw new Error("expected a capable adapter client");
+	const events: string[] = [];
+	let queryCount = 0;
+	let failMiddle = true;
+	const originalRequest = f.client.request.bind(f.client);
+	f.client.request = (async (verb: string, params: unknown) => {
+		if (verb === "gateway.adapterRecovery") {
+			const { complete, cursor } = params as { readonly complete?: boolean; readonly cursor?: string };
+			if (complete === true) events.push("adapterRecovery:true");
+			else {
+				queryCount++;
+				if (failMiddle && queryCount === 1) {
+					events.push("adapterRecovery:false:first");
+					return {
+						recorded: true,
+						pendingThreadRoots: [{ messageId: f.rootId, channelId: "channel-1" }],
+						nextCursor: f.rootId,
+					};
+				}
+				if (failMiddle && cursor === f.rootId) {
+					events.push("adapterRecovery:false:failed-middle");
+					throw new Error("middle page unavailable");
+				}
+			}
+		}
+		return await originalRequest(verb as never, params as never);
+	}) as typeof f.client.request;
+	const threadOrigin = {
+		platform: "discord" as const,
+		kind: "thread" as const,
+		conversationId: f.rootId,
+		parentId: "channel-1",
+		threadVisibility: "public" as const,
+	};
+	const threadKey = originKey(threadOrigin);
+	await writeFile(
+		join(f.directory, "recovery-cursor.json"),
+		JSON.stringify({
+			recoveredThrough: { "channel-1": f.rootId },
+			quarantined: {},
+			knownDms: {},
+			attempts: {},
+			acknowledged: { [f.rootId]: 1 },
+			deadLetters: [],
+			deadLetterDigest: {},
+			sequence: 1,
+		}),
+	);
+	const fixture = makeDiscordRecoveryFixture({
+		directory: f.directory,
+		client: f.client,
+		bot: f.bot,
+		now: f.now,
+		triggerId: f.rootId,
+		triggerContent: f.rootContent,
+		replies: [],
+	});
+	adapter = fixture.adapter;
+	await adapter.recoverMissedMessages();
+	expect(events).toContain("adapterRecovery:false:first");
+	expect(events).toContain("adapterRecovery:false:failed-middle");
+	expect(events).not.toContain("adapterRecovery:true");
+	const child = childThreadMessage(f.bot, f.now, f.rootId, f.childId, f.childContent);
+	createDiscordMessageCreateHandler(adapter, {
+		getBotUser: () => f.bot,
+		channels: { "channel-1": { engagement: "open" } },
+		voice: undefined,
+		prepareImages: async () => ({ images: [] }),
+	})(child.message);
+	await Bun.sleep(150);
+	expect(f.turns).toEqual([]);
+	expect(f.steers).toEqual([]);
+	failMiddle = false;
+	void adapter.recoverMissedMessages();
+	const rootSeen = () => f.turns.some((text) => text.includes(f.rootContent));
+	const childSeen = () =>
+		childObserved(f.turns, f.steers, f.childContent, {
+			database: f.database,
+			messageId: f.childId,
+			originKey: threadKey,
+		});
+	for (let attempt = 0; attempt < 400 && !(rootSeen() && childSeen()); attempt++) await Bun.sleep(10);
+	expect(rootSeen()).toBe(true);
+	expect(childSeen()).toBe(true);
+	expect(f.turns[0]).toContain(f.rootContent);
+});
+
+test("a replaced connection during a pending-root page fails the whole query", async () => {
+	const f = await openLegacyRootChildGateway("gajaeway-discord-adapter-page-replace-", {
+		waitMs: 10_000,
+		connect: "capable",
+		seed: (database, ids) => {
+			seedParentChannelRoot(database, ids.rootId, ids.rootContent, ids.now - 120_000);
+		},
+	});
+	if (!f.client) throw new Error("expected a capable adapter client");
+	await writeFile(
+		join(f.directory, "recovery-cursor.json"),
+		JSON.stringify({
+			recoveredThrough: { "channel-1": f.rootId },
+			quarantined: {},
+			knownDms: {},
+			attempts: {},
+			acknowledged: { [f.rootId]: 1 },
+			deadLetters: [],
+			deadLetterDigest: {},
+			sequence: 1,
+		}),
+	);
+	const events: string[] = [];
+	let secondStarted!: () => void;
+	const secondStartedPromise = new Promise<void>((resolve) => {
+		secondStarted = resolve;
+	});
+	let releaseSecondPage!: () => void;
+	const secondPageGate = new Promise<void>((resolve) => {
+		releaseSecondPage = resolve;
+	});
+	const originalRequest = f.client.request.bind(f.client);
+	f.client.request = (async (verb: string, params: unknown) => {
+		if (verb === "gateway.adapterRecovery") {
+			const { complete, cursor } = params as { readonly complete?: boolean; readonly cursor?: string };
+			if (complete === true) {
+				events.push("old:complete");
+				return await originalRequest(verb as never, params as never);
+			}
+			if (cursor === undefined) {
+				events.push("old:page1");
+				return {
+					recorded: true,
+					pendingThreadRoots: [{ messageId: f.rootId, channelId: "channel-1" }],
+					nextCursor: f.rootId,
+				};
+			}
+			events.push(`old:page2:start:${cursor}`);
+			secondStarted();
+			await secondPageGate;
+			events.push("old:page2:return");
+			return { recorded: true, pendingThreadRoots: [] };
+		}
+		if (verb === "chat.send" && (params as { readonly messageId?: unknown }).messageId === f.rootId)
+			events.push(`old:send:${f.rootId}`);
+		return await originalRequest(verb as never, params as never);
+	}) as typeof f.client.request;
+	const fixture = makeDiscordRecoveryFixture({
+		directory: f.directory,
+		client: f.client,
+		bot: f.bot,
+		now: f.now,
+		triggerId: f.rootId,
+		triggerContent: f.rootContent,
+		replies: [],
+	});
+	adapter = fixture.adapter;
+	const oldPass = adapter.recoverMissedMessages();
+	await secondStartedPromise;
+	const replacement = await GajaewayClient.connectSocket(f.config.socketPath, {
+		adapterPlatform: "discord",
+		adapterThreadRootReconciliation: true,
+	});
+	try {
+		adapter.adoptClient(replacement);
+		releaseSecondPage();
+		await oldPass;
+		adapter.cancelRecoveryRetry();
+		expect(events).toContain("old:page1");
+		expect(events).toContain(`old:page2:start:${f.rootId}`);
+		expect(events).toContain("old:page2:return");
+		expect(events).not.toContain("old:complete");
+		expect(events).not.toContain(`old:send:${f.rootId}`);
+		expect(f.database.inbox.messageRow(f.rootId, "discord/channel/channel-1")?.state).toBe("pending");
+	} finally {
+		releaseSecondPage();
+		await replacement.close();
+	}
+});
+
 test("a thread mention missed during restart opens its own turn alongside the joined-thread snapshot", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-discord-thread-race-mention-"));
 	const config: GatewayConfig = {
@@ -2960,6 +3608,52 @@ function seedParentChannelRoot(database: Store, messageId: string, body: string,
 	});
 }
 
+function seedPendingThreadMessage(
+	database: Store,
+	input: {
+		readonly messageId: string;
+		readonly threadId: string;
+		readonly parentId?: string;
+		readonly body: string;
+		readonly atMs: number;
+		readonly mentioned?: boolean;
+	},
+): void {
+	const origin = {
+		platform: "discord" as const,
+		kind: "thread" as const,
+		conversationId: input.threadId,
+		parentId: input.parentId ?? "channel-1",
+		threadVisibility: "public" as const,
+	};
+	const key = originKey(origin);
+	const receivedAt = new Date(input.atMs).toISOString();
+	database.transaction((tx) => {
+		database.inbox.contextRecord(tx, {
+			messageId: input.messageId,
+			originKey: key,
+			authorId: "human-1",
+			authorName: "alice",
+			authorIsBot: false,
+			body: input.body,
+			receivedAt,
+		});
+		database.inbox.enqueue(tx, {
+			messageId: input.messageId,
+			originKey: key,
+			originRefJson: JSON.stringify(origin),
+			body: input.body,
+			engagementJson: JSON.stringify({
+				mentioned: input.mentioned !== false,
+				group: true,
+				authorId: "human-1",
+				authorName: "alice",
+			}),
+			receivedAt,
+		});
+	});
+}
+
 function setInboundState(dbPath: string, messageId: string, state: "pending" | "processing" | "done"): void {
 	const raw = new Database(dbPath);
 	try {
@@ -3280,6 +3974,131 @@ async function openPendingLegacyRootChildScenario(label: string): Promise<{
 				...(overrides?.triggerDeleted ? { triggerDeleted: true } : {}),
 				...(overrides?.beforeParentFetch ? { beforeParentFetch: overrides.beforeParentFetch } : {}),
 			}),
+	};
+}
+
+async function openLegacyRootChildGateway(
+	label: string,
+	options: {
+		readonly waitMs?: number;
+		readonly connect?: "capable" | "old" | "none";
+		readonly seed?: (
+			database: Store,
+			ids: {
+				readonly rootId: string;
+				readonly childId: string;
+				readonly rootContent: string;
+				readonly childContent: string;
+				readonly now: number;
+			},
+		) => void;
+		readonly afterSeed?: (
+			dbPath: string,
+			ids: {
+				readonly rootId: string;
+				readonly childId: string;
+				readonly rootContent: string;
+				readonly childContent: string;
+				readonly now: number;
+			},
+		) => void;
+	} = {},
+): Promise<{
+	readonly directory: string;
+	readonly config: GatewayConfig;
+	readonly database: Store;
+	readonly client: GajaewayClient | undefined;
+	readonly bot: { readonly id: string };
+	readonly now: number;
+	readonly rootId: string;
+	readonly childId: string;
+	readonly rootContent: string;
+	readonly childContent: string;
+	readonly turns: string[];
+	readonly steers: string[];
+}> {
+	directory = await mkdtemp(join(tmpdir(), label));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		channels: { "channel-1": { engagement: "open" } },
+		dmPolicy: "open",
+	};
+	const bot = { id: "bot-9" };
+	const now = Date.now();
+	const rootId = snowflakeFromTimestamp(now - 120_000);
+	const childId = snowflakeFromTimestamp(now - 15_000);
+	const rootContent = `<@${bot.id}> what is the build status?`;
+	const childContent = `<@${bot.id}> and one more detail`;
+	const seeded = await Store.open(config.dbPath);
+	attachTestBrokerOwnership(
+		seeded,
+		sessionPortFromResponder({
+			bind: async (key, epoch) => `session-${key}-${epoch}`,
+			respond: async () => "acknowledged",
+		}),
+		join(directory, "agent"),
+	);
+	if (options.seed) options.seed(seeded, { rootId, childId, rootContent, childContent, now });
+	else {
+		seedParentChannelRoot(seeded, rootId, rootContent, now - 120_000);
+		seedPendingThreadMessage(seeded, {
+			messageId: childId,
+			threadId: rootId,
+			body: childContent,
+			atMs: now - 15_000,
+		});
+	}
+	seeded.close();
+	options.afterSeed?.(config.dbPath, { rootId, childId, rootContent, childContent, now });
+	const database = await Store.open(config.dbPath);
+	const turns: string[] = [];
+	const steers: string[] = [];
+	const sessionPort = sessionPortFromScript({
+		bind: async (key, epoch) => `session-${key}-${epoch}`,
+		respond: async (_sessionId, text) => {
+			turns.push(text);
+			return "acknowledged";
+		},
+		onSteer: (input) => {
+			steers.push(input.text);
+		},
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({
+		config,
+		database,
+		sessionPort,
+		onStop: () => database.close(),
+		...(options.waitMs === undefined ? {} : { legacyDiscordThreadRootAdapterWaitMs: options.waitMs }),
+	});
+	const connect = options.connect ?? "capable";
+	let connected: GajaewayClient | undefined;
+	if (connect !== "none") {
+		connected = await GajaewayClient.connectSocket(config.socketPath, {
+			adapterPlatform: "discord",
+			...(connect === "capable" ? { adapterThreadRootReconciliation: true } : {}),
+		});
+		client = connected;
+	}
+	return {
+		directory,
+		config,
+		database,
+		client: connected,
+		bot,
+		now,
+		rootId,
+		childId,
+		rootContent,
+		childContent,
+		turns,
+		steers,
 	};
 }
 

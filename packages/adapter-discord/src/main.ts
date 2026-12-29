@@ -2687,7 +2687,9 @@ export class ReconnectingGateway {
 		// Held legacy roots depend only on their own channels: an unrelated channel
 		// that keeps failing must not hold them (and their conversation) forever.
 		let rootsSettled = false;
-		let discoveryUnanswered = false;
+		// The discovery hold survives early aborts and failed queries until every page
+		// was received and its barriers registered on this connection.
+		let discoveryUnanswered = true;
 		try {
 			await this.ensureCursors();
 			if (this.#client !== passClient) {
@@ -2709,6 +2711,7 @@ export class ReconnectingGateway {
 			}
 			if (pendingRootQuery !== undefined) {
 				this.#registerPendingLegacyRoots(pendingRootQuery, passClient);
+				discoveryUnanswered = false;
 				if (discoveryHold) this.#releaseThreadDiscoveryHold(discoveryHold);
 			} else {
 				// Any thread child may belong to a root this link has not named yet, so
@@ -2821,7 +2824,8 @@ export class ReconnectingGateway {
 	 * Asks the gateway for startup-held legacy Discord roots that are still
 	 * pending under their parent-channel origin. This is a read-only progress
 	 * report (`complete: false`) and does not release the gateway's admission hold.
-	 * Returns undefined when the query failed, so held roots stay unknown.
+	 * Every frame-bounded page must arrive on this connection before the result is
+	 * usable; a failed or replaced page leaves the whole query unknown.
 	 */
 	async #pendingLegacyRoots(
 		client: GajaewayClient | undefined = this.#client,
@@ -2833,14 +2837,42 @@ export class ReconnectingGateway {
 		// keep their historical request sequences.
 		const capabilities = (client as { readonly negotiatedCapabilities?: readonly string[] }).negotiatedCapabilities;
 		if (!capabilities?.includes(THREAD_ROOT_RECONCILE_CAPABILITY)) return byChannel;
-		try {
-			const result = await client.request<{ readonly pendingThreadRoots?: unknown }>("gateway.adapterRecovery", {
-				platform: "discord",
-				complete: false,
-			});
+		let cursor: string | undefined;
+		for (;;) {
+			if (this.#client !== client) {
+				console.error(
+					"Discord pending legacy root query aborted: gateway connection replaced; keeping admission held for retry.",
+				);
+				return undefined;
+			}
+			let result: { readonly pendingThreadRoots?: unknown; readonly nextCursor?: unknown } | undefined;
+			try {
+				result = await client.request<{ readonly pendingThreadRoots?: unknown; readonly nextCursor?: unknown }>(
+					"gateway.adapterRecovery",
+					{
+						platform: "discord",
+						complete: false,
+						...(cursor === undefined ? {} : { cursor }),
+					},
+				);
+			} catch (error) {
+				console.error(
+					`Discord pending legacy root query failed: ${error instanceof Error ? error.message : String(error)}; keeping admission held for retry.`,
+				);
+				return undefined;
+			}
+			if (this.#client !== client) {
+				console.error(
+					"Discord pending legacy root query aborted: gateway connection replaced; keeping admission held for retry.",
+				);
+				return undefined;
+			}
 			const raw = result?.pendingThreadRoots;
-			if (!Array.isArray(raw)) return byChannel;
-			for (const entry of raw) {
+			if (raw !== undefined && !Array.isArray(raw)) {
+				console.error("Discord pending legacy root query returned an invalid page; keeping admission held for retry.");
+				return undefined;
+			}
+			for (const entry of raw ?? []) {
 				if (typeof entry !== "object" || entry === null) continue;
 				const messageId = (entry as { readonly messageId?: unknown }).messageId;
 				const channelId = (entry as { readonly channelId?: unknown }).channelId;
@@ -2850,13 +2882,16 @@ export class ReconnectingGateway {
 				if (!roots.includes(messageId)) roots.push(messageId);
 				byChannel.set(channelId, roots);
 			}
-		} catch (error) {
-			console.error(
-				`Discord pending legacy root query failed: ${error instanceof Error ? error.message : String(error)}; keeping admission held for retry.`,
-			);
-			return undefined;
+			const nextCursor = result?.nextCursor;
+			if (nextCursor === undefined) return byChannel;
+			if (typeof nextCursor !== "string" || !/^\d+$/.test(nextCursor) || nextCursor === cursor) {
+				console.error(
+					"Discord pending legacy root query returned an invalid nextCursor; keeping admission held for retry.",
+				);
+				return undefined;
+			}
+			cursor = nextCursor;
 		}
-		return byChannel;
 	}
 
 	/** Resolves once every cursor write queued so far has hit the cursor store. */

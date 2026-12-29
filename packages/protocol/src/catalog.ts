@@ -68,11 +68,18 @@ export interface AdapterOwnersResult {
  * recovery pass so the gateway can admit legacy Discord parent-channel roots
  * after thread-origin reconciliation had its chance. The platform must match
  * the connection's declared platform. `complete: false` records progress
- * without releasing the hold.
+ * without releasing the hold and returns one frame-bounded page of pending
+ * roots; pass the previous result's `nextCursor` back as `cursor` until
+ * `nextCursor` is absent. A failed or replaced query page is not completion.
  */
 export interface AdapterRecoveryParams {
 	readonly platform: string;
 	readonly complete: boolean;
+	/**
+	 * Last pending-root message id already received from the previous page.
+	 * Only valid with `complete: false` on a coordinating Discord connection.
+	 */
+	readonly cursor?: string;
 }
 
 /** A startup-held legacy Discord parent-channel root still awaiting thread reconciliation. */
@@ -84,11 +91,14 @@ export interface PendingLegacyThreadRoot {
 export interface AdapterRecoveryResult {
 	readonly recorded: true;
 	/**
-	 * Startup legacy roots still pending under their parent-channel origin.
-	 * Returned to a coordinating Discord adapter (normally on complete: false)
-	 * so recovery can reconcile roots the persisted watermark already skipped.
+	 * Startup legacy roots still pending under their parent-channel origin for
+	 * this page, ordered by message id. Returned to a coordinating Discord
+	 * adapter (normally on complete: false) so recovery can reconcile roots the
+	 * persisted watermark already skipped.
 	 */
 	readonly pendingThreadRoots?: readonly PendingLegacyThreadRoot[];
+	/** Last message id in this page when more pending roots remain; `cursor` for the next query. */
+	readonly nextCursor?: string;
 }
 
 /**

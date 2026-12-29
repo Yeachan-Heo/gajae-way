@@ -159,6 +159,13 @@ const ESCALATION_NOTICE_KEY_SQL =
 	"'escalation-notice:' || inbound_messages.origin_key || '#' || inbound_messages.turn_op_ref";
 const INBOUND_COLUMNS =
 	"message_id, source, origin_key, origin_ref_json, body, engagement_json, images_json, history_json, state, received_at, turn_role, turn_epoch, turn_state, turn_op_ref, bound_session_id, dispatched_at, terminal_delivery_id";
+/**
+ * A Discord thread's starter message is the root row whose message id equals the
+ * thread id. It must run before replies in that thread even when a reconciled
+ * parent-channel row has a later `received_at` than a child already queued.
+ */
+const DISCORD_THREAD_STARTER_FIRST =
+	"CASE WHEN json_extract(origin_ref_json, '$.platform') = 'discord' AND json_extract(origin_ref_json, '$.kind') = 'thread' AND json_extract(origin_ref_json, '$.conversationId') = message_id THEN 0 ELSE 1 END";
 
 /** Persistence for inbound queueing, turn lifecycle, conversation context, and recall. */
 export class InboxGroup {
@@ -570,7 +577,7 @@ export class InboxGroup {
 	pendingOldest(originKey: string): InboundMessageRow | undefined {
 		const row = this.#db
 			.prepare(
-				`SELECT ${INBOUND_COLUMNS} FROM inbound_messages WHERE origin_key = ? AND state = 'pending' AND turn_state IS NULL AND ${REPLAYABLE_INBOUND} ORDER BY received_at, rowid LIMIT 1`,
+				`SELECT ${INBOUND_COLUMNS} FROM inbound_messages WHERE origin_key = ? AND state = 'pending' AND turn_state IS NULL AND ${REPLAYABLE_INBOUND} ORDER BY ${DISCORD_THREAD_STARTER_FIRST}, received_at, rowid LIMIT 1`,
 			)
 			.get(originKey) as InboundMessageRow | null;
 		return row ?? undefined;
@@ -584,7 +591,7 @@ export class InboxGroup {
 	pendingOldestSteerable(originKey: string): InboundMessageRow | undefined {
 		const row = this.#db
 			.prepare(
-				`SELECT ${INBOUND_COLUMNS} FROM inbound_messages WHERE origin_key = ? AND state = 'pending' AND turn_state IS NULL AND ${REPLAYABLE_INBOUND} AND NOT (source = 'lane_report' AND message_id LIKE 'agent-run/%') ORDER BY received_at, rowid LIMIT 1`,
+				`SELECT ${INBOUND_COLUMNS} FROM inbound_messages WHERE origin_key = ? AND state = 'pending' AND turn_state IS NULL AND ${REPLAYABLE_INBOUND} AND NOT (source = 'lane_report' AND message_id LIKE 'agent-run/%') ORDER BY ${DISCORD_THREAD_STARTER_FIRST}, received_at, rowid LIMIT 1`,
 			)
 			.get(originKey) as InboundMessageRow | null;
 		return row ?? undefined;
