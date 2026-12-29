@@ -13,11 +13,13 @@ import { completeInboundTurn, confirmedTerminalPlan, retryInboundTurn } from "..
 import { sanitizeDiagnostic } from "../orchestrator/rebind";
 import type { Store } from "../store";
 import {
+	type InboundMessageRow,
 	type InboxReconciliationReceipt,
 	inboxReconciliationKey,
 	inboxReconciliationNoticeId,
 	terminalDeliveryIds,
 } from "../store/groups/inbox";
+import type { WriteTx } from "../store/tx";
 
 /**
  * Origin liveness, not process liveness (#688). On 2026-10-26 two Discord
@@ -150,6 +152,12 @@ interface Incident {
 	readonly alertedAt: string;
 }
 
+/** A deterministic summon mirror created while settling a legacy terminal plan. */
+export interface LegacyTerminalMirrorDelivery {
+	readonly payload: ChatMessagePayload;
+	readonly memoryIntentId?: string;
+}
+
 export interface OriginSilentTransition {
 	readonly kind: "silent" | "cleared";
 	readonly originKey: string;
@@ -173,6 +181,10 @@ export class OriginSilentAlerter {
 	readonly #thresholdMs: number;
 	readonly #log: (line: string) => void;
 	readonly #ownsTurn?: (originKey: string, opRef: string) => boolean;
+	readonly #ensureLegacyTerminalMirror?: (
+		tx: WriteTx,
+		row: InboundMessageRow,
+	) => LegacyTerminalMirrorDelivery | undefined;
 
 	constructor(
 		database: Store,
@@ -181,6 +193,10 @@ export class OriginSilentAlerter {
 			readonly thresholdMs?: number;
 			readonly log?: (line: string) => void;
 			readonly ownsTurn?: (originKey: string, opRef: string) => boolean;
+			readonly ensureLegacyTerminalMirror?: (
+				tx: WriteTx,
+				row: InboundMessageRow,
+			) => LegacyTerminalMirrorDelivery | undefined;
 		} = {},
 	) {
 		this.#database = database;
@@ -188,13 +204,23 @@ export class OriginSilentAlerter {
 		this.#thresholdMs = options.thresholdMs ?? ORIGIN_SILENT_MS;
 		this.#ownsTurn = options.ownsTurn;
 		this.#log = options.log ?? ((line) => console.warn(line));
+		this.#ensureLegacyTerminalMirror = options.ensureLegacyTerminalMirror;
 	}
 
-	/** Records incident transitions with their owner DMs and returns them for broadcast. */
-	sweep(nowMs: number): OriginSilentTransition[] {
+	/**
+	 * Records incident transitions with their owner DMs and returns them for
+	 * broadcast. Legacy terminal plans may also create their summon mirror in
+	 * the same transaction; those deliveries reach `onCommitted` after commit.
+	 */
+	sweep(nowMs: number, onCommitted?: (delivery: LegacyTerminalMirrorDelivery) => void): OriginSilentTransition[] {
 		const owner = this.#owner();
 		const transitions: OriginSilentTransition[] = [];
+		const committedDeliveries: LegacyTerminalMirrorDelivery[] = [];
 		const database = this.#database;
+		const ensureLegacyMirror = (tx: WriteTx, row: InboundMessageRow) => {
+			const delivery = this.#ensureLegacyTerminalMirror?.(tx, row);
+			if (delivery) committedDeliveries.push(delivery);
+		};
 		database.transaction((tx) => {
 			const core = database.core;
 			const queue = (kind: "silent" | "cleared", originKey: string, deliveryId: string, notice: string) => {
@@ -232,7 +258,10 @@ export class OriginSilentAlerter {
 				if (fenced && (JSON.parse(first).opRef === row.turn_op_ref || core.metaGet(receiptKey) !== undefined)) {
 					// A crash can leave a sealed plan pending. Completion updates the original
 					// hold and cancels its notice; never replay or notify again on a recheck.
-					if (confirmedTerminalPlan(database, row, ids)) completeInboundTurn(database, tx, row.turn_op_ref);
+					if (confirmedTerminalPlan(database, row, ids)) {
+						ensureLegacyMirror(tx, row);
+						completeInboundTurn(database, tx, row.turn_op_ref);
+					}
 					continue;
 				}
 				const muted = inMutedThread(database, row);
@@ -244,6 +273,7 @@ export class OriginSilentAlerter {
 				let outcome: InboxReconciliationReceipt["outcome"] = "held";
 				let reason = muted ? "thread_muted" : sameOwner ? "admission_unknown" : "ownership_changed";
 				if (delivered) {
+					ensureLegacyMirror(tx, row);
 					completeInboundTurn(database, tx, row.turn_op_ref);
 					outcome = "delivered";
 					reason = "exact_terminal_deliveries_confirmed";
@@ -333,6 +363,7 @@ export class OriginSilentAlerter {
 				);
 			}
 		});
+		for (const delivery of committedDeliveries) onCommitted?.(delivery);
 		return transitions;
 	}
 }

@@ -13,6 +13,9 @@
 ### Performance
 - **gateway**: Scale the store, secret guard, orchestrator, wire protocol, adapters and memory pipeline toward 1,000 concurrent users and 100,000 sessions. Schema 71 adds the covering and partial indexes this needs (#1053)
 
+### Features
+- **gateway**: Add opt-in, duplicate-safe automatic mirroring of a thread-root summon's finished answer to its parent channel root (`threadSummonMirror`), through the ordinary cross-post ledger
+
 ### Fixes
 - **gateway**: Answer again in conversations idle long enough for GJC to drop their session. The stored session was kept and its credential check refused every message until an operator ran `/new` (#1057)
 - **gateway**: Close regressions found while reviewing the high-scale work before release: a cancelled capacity waiter could stall a live conversation, base64 copies of a live session token were not redacted, and a memory intent scheduled twice was committed twice (#1056)

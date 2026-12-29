@@ -880,6 +880,59 @@ describe("service installation", () => {
 		}
 	});
 
+	test("services install skips pinned gjc installation only for the agy engine", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-services-agy-"));
+		const saved = { HOME: process.env.HOME, GAJAEWAY_HOME: process.env.GAJAEWAY_HOME };
+		const originalLog = console.log;
+		const previousExitCode = process.exitCode;
+		try {
+			process.env.HOME = home;
+			process.env.GAJAEWAY_HOME = home;
+			console.log = () => {};
+			await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+			const binDir = join(home, "bin");
+			await mkdir(binDir);
+			for (const spec of serviceSpecs()) await writeFile(join(binDir, spec.binary), "stub");
+			const writes: string[] = [];
+			let gjcInstalls = 0;
+			await main(
+				[
+					"services",
+					"repair",
+					"--bin-dir",
+					binDir,
+					"--platform",
+					"darwin",
+					"--launch-agents-dir",
+					join(home, "LaunchAgents"),
+				],
+				{
+					services: {
+						loginPathRunner: async () => "/usr/bin",
+						writeFile: async (path) => {
+							writes.push(path);
+						},
+						gjcInstallRunner: async () => {
+							gjcInstalls++;
+							return { exitCode: 1, stdout: "", stderr: "gjc install must be skipped" };
+						},
+					},
+				},
+			);
+			process.exitCode = previousExitCode;
+			expect(gjcInstalls).toBe(0);
+			expect(writes).toHaveLength(serviceSpecs().length);
+			expect(await readlink(join(home, "gjc", "current")).catch(() => undefined)).toBeUndefined();
+		} finally {
+			console.log = originalLog;
+			process.exitCode = previousExitCode;
+			for (const [key, value] of Object.entries(saved))
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
 	test("services repair installs the --bin-dir manifest's pin and refuses while an update holds the lease", async () => {
 		const home = await mkdtemp(join(tmpdir(), "gajaeway-services-target-pin-"));
 		const saved = { HOME: process.env.HOME, GAJAEWAY_HOME: process.env.GAJAEWAY_HOME };
@@ -1214,6 +1267,18 @@ describe("monitor update", () => {
 		expect(result.errors).toEqual([]);
 	});
 
+	test("rejects a canonicalRepository update without connecting", async () => {
+		const result = await run(
+			[["monitor-42", "--json", '{"canonicalRepository":"acme/clawhip"}']],
+			["gateway.core", "monitor.canonical-repository"],
+		);
+		expect(result.requests).toEqual([]);
+		expect(result.errors).toHaveLength(1);
+		expect(result.errors[0]).toContain("create a new monitor ID");
+		expect(result.exitCode).toBe(1);
+		expect(result.connections).toBe(0);
+	});
+
 	const invalidCases: Array<[string, string[]]> = [
 		["missing id", ["--enabled", "true"]],
 		["missing patch", ["monitor-42"]],
@@ -1356,6 +1421,44 @@ describe("monitor add coverage capability", () => {
 	test("sends explicit publication after capability negotiation", async () => {
 		const result = await run(["gateway.core", "monitor.publication"], publicationSpec);
 		expect(result.requests).toEqual([{ verb: "monitor.add", params: publicationSpec }]);
+		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
+		expect(result.errors).toEqual([]);
+	});
+
+	const canonicalRepositorySpec = {
+		name: "repo-followup-clawhip",
+		eventTypes: ["repo-followup.clawhip.hourly"],
+		trigger: { kind: "webhook", route: "" },
+		canonicalRepository: "acme/clawhip",
+	};
+
+	test("refuses canonicalRepository when the gateway did not negotiate monitor.canonical-repository", async () => {
+		const result = await run(
+			["gateway.core", "monitor.coverage", "monitor.change-only", "monitor.publication"],
+			canonicalRepositorySpec,
+		);
+		expect(result.requests).toEqual([]);
+		expect(result.lines).toEqual([]);
+		expect(result.errors).toHaveLength(1);
+		expect(result.errors[0]).toContain("monitor.canonical-repository");
+		expect(result.exitCode).toBe(1);
+	});
+
+	test("keeps ordinary monitor creation working without monitor.canonical-repository", async () => {
+		const ordinarySpec = {
+			name: "ordinary-canonical-repository",
+			eventTypes: ["status.changed"],
+			trigger: { kind: "webhook", route: "" },
+		};
+		const result = await run(["gateway.core"], ordinarySpec);
+		expect(result.requests).toEqual([{ verb: "monitor.add", params: ordinarySpec }]);
+		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
+		expect(result.errors).toEqual([]);
+	});
+
+	test("sends canonicalRepository after capability negotiation", async () => {
+		const result = await run(["gateway.core", "monitor.canonical-repository"], canonicalRepositorySpec);
+		expect(result.requests).toEqual([{ verb: "monitor.add", params: canonicalRepositorySpec }]);
 		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
 		expect(result.errors).toEqual([]);
 	});
@@ -1748,7 +1851,7 @@ describe("usage exits the process instead of blocking", () => {
 		const result = await run([]);
 		expect(result.code).toBe(USAGE_EXIT_CODE);
 		expect(result.stderr).toContain(CLI_USAGE);
-		expect(result.stderr).toContain("work status <name> [--progress [--limit N] [--json]]");
+		expect(result.stderr).toContain("work status <name> [--github-auth | --progress [--limit N] [--json]]");
 		expect(result.stderr).toContain("ops cycle [--limit N] [--offset N] [--wait SECONDS]");
 		expect(result.stderr).toContain("[--owner ID] [--discord-app-id ID]");
 		expect(result.stdout).toBe("");
@@ -2240,6 +2343,30 @@ describe("work operator commands", () => {
 		expect(output.closed).toBe(true);
 	});
 
+	test("GitHub auth status rejects old or invalid gateway responses", async () => {
+		for (const result of [{ state: "running" }, { githubAuth: "unknown" }, null]) {
+			const output = await run(["status", "fix", "--github-auth"], result);
+			expect(output.lines).toEqual([]);
+			expect(output.errors).toEqual([
+				"gateway did not return GitHub auth status; update and restart the gateway first",
+			]);
+			expect(output.exitCode).toBe(1);
+			expect(output.closed).toBe(true);
+		}
+		for (const githubAuth of ["authenticated", "unauthenticated", "unavailable"]) {
+			const result = { state: "running", githubAuth };
+			const output = await run(["status", "fix", "--github-auth"], result);
+			expect(output.lines).toEqual([JSON.stringify(result)]);
+			expect(output.errors).toEqual([]);
+			expect(output.requests).toEqual([
+				{
+					verb: "work.status",
+					params: { name: "fix", githubAuth: true, operatorToken: process.env.GAJAEWAY_PROGRESS_TOKEN ?? "" },
+				},
+			]);
+		}
+	});
+
 	const progressResult: WorkProgressResult = {
 		name: "fix",
 		jobId: "job-1",
@@ -2372,7 +2499,7 @@ describe("work operator commands", () => {
 			const output = await run(args, progressResult);
 			expect(output.connections).toBe(0);
 			expect(output.requests).toEqual([]);
-			expect(output.errors.join(" ")).toContain("status <name> [--progress [--limit N] [--json]]");
+			expect(output.errors.join(" ")).toContain("status <name> [--github-auth | --progress [--limit N] [--json]]");
 		});
 
 	test("work dispose passes explicit decision identity and dry-run without retire", async () => {

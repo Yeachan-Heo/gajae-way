@@ -21,7 +21,12 @@ import {
 	type NativeCompactionStatus,
 	unavailableCompactionPort,
 } from "../src/monitors/compaction";
-import { MONITOR_AUTHORING_HEADER, MONITOR_AUTHORING_REPORT_RULE, MonitorPropagator } from "../src/monitors/propagate";
+import {
+	MONITOR_AUTHORING_HEADER,
+	MONITOR_AUTHORING_MANUAL_NO_WAIT_RULE,
+	MONITOR_AUTHORING_REPORT_RULE,
+	MonitorPropagator,
+} from "../src/monitors/propagate";
 import { MonitorRegistry } from "../src/monitors/registry";
 import { GjcCommandQueueTimeoutError } from "../src/orchestrator/broker";
 import {
@@ -2626,14 +2631,24 @@ for (const reason of [
 			expect(database.core.metaKeysInRange("monitor_retired_session:", "monitor_retired_session;")).toEqual([]);
 			expect(database.core.metaGet(`monitor_context_budget_arm:${sessionKey}`)).toBeUndefined();
 			expect(database.core.metaGet(pointerKey)).toBe(pointer);
-			// Untagged failure-roll pointers keep origin/dev's fresh-authoring path.
 			const sends = sessionPort.sends.length;
 			expect(pipeline.retry(eventA).done).toBe(true);
 			await pipeline.reconcile();
 			for (let i = 0; i < 100 && database.monitors.authoredOutput(eventA) === undefined; i++) await Bun.sleep(1);
-			expect(database.monitors.authoredOutput(eventA)).toBe(`note for ${eventA}`);
-			expect(sessionPort.sends.slice(sends).filter((input) => input.text.includes(eventA))).toHaveLength(1);
-			expect(sessionPort.sends.filter((input) => input.opRef === saved.opRef)).toHaveLength(1);
+			if (reason === "session_busy_stalled") {
+				// A stalled roll holds an unresolved old pointer without correlated no-send proof.
+				expect(database.core.metaGet(pointerKey)).toBe(pointer);
+				expect(database.monitors.authoredOutput(eventA)).toBeUndefined();
+				expect(database.monitors.eventGet(eventA)?.stage).toBe("failed");
+				expect(database.monitors.failure(eventA)?.code).toBe("authoring_result_unreadable");
+				expect(database.monitors.failure(eventA)?.detail).toContain('"code":"output_pending"');
+				expect(sessionPort.sends.slice(sends).filter((input) => input.text.includes(eventA))).toHaveLength(0);
+			} else {
+				// Untagged failure-roll pointers keep origin/dev's fresh-authoring path.
+				expect(database.monitors.authoredOutput(eventA)).toBe(`note for ${eventA}`);
+				expect(sessionPort.sends.slice(sends).filter((input) => input.text.includes(eventA))).toHaveLength(1);
+				expect(sessionPort.sends.filter((input) => input.opRef === saved.opRef)).toHaveLength(1);
+			}
 			expect(turns.at(-1)?.sessionId).toBe("event-session-e1");
 			database.close();
 		} finally {
@@ -4330,7 +4345,9 @@ test("consecutive context failures with native compaction unavailable roll, and 
 		// Pre-failure prompts carry no digest.
 		for (const turn of turns) {
 			expect(
-				turn.prompt.startsWith(`${MONITOR_AUTHORING_HEADER}\nTask: ${instruction}\n${MONITOR_AUTHORING_REPORT_RULE}\n`),
+				turn.prompt.startsWith(
+					`${MONITOR_AUTHORING_HEADER}\nTask: ${instruction}\n${MONITOR_AUTHORING_MANUAL_NO_WAIT_RULE}\n${MONITOR_AUTHORING_REPORT_RULE}\n`,
+				),
 			).toBe(true);
 			expect(turn.prompt).not.toContain("Context compaction");
 		}
@@ -4568,7 +4585,7 @@ test("a monitor with no instruction has no task segment, and rolls with a digest
 		// No task segment and no digest for an instruction-less monitor.
 		expect(
 			turns[0]!.prompt.startsWith(
-				`${MONITOR_AUTHORING_HEADER}\n${MONITOR_AUTHORING_REPORT_RULE}\nRespond ONLY with a JSON array`,
+				`${MONITOR_AUTHORING_HEADER}\n${MONITOR_AUTHORING_MANUAL_NO_WAIT_RULE}\n${MONITOR_AUTHORING_REPORT_RULE}\nRespond ONLY with a JSON array`,
 			),
 		).toBe(true);
 		empty = true;

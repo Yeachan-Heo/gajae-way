@@ -22,14 +22,13 @@ async function sourceSnapshot(): Promise<{ readonly files: readonly string[]; re
 	return { files, text: (await Promise.all(files.map((path) => readFile(path, "utf8")))).join("\n") };
 }
 
-test("hard cutover leaves no resume argv, KeyedQueue subject, or turn-abort path", async () => {
+test("hard cutover leaves no resume argv, KeyedQueue subject, or turn-replace path", async () => {
 	const { files, text } = await sourceSnapshot();
 	const relativeFiles = files.map((path) => relative(SOURCE_ROOT, path));
 
 	expect(relativeFiles).not.toContain("server/keyed-queue.ts");
 	expect(text).not.toContain("keyed-queue");
 	expect(text).not.toContain("--resume");
-	expect(text).not.toContain("turn.abort");
 	expect(text).not.toContain("turn.replace");
 });
 

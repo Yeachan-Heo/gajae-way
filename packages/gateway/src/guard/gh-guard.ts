@@ -1,6 +1,29 @@
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { delimiter, join, resolve } from "node:path";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
+
+/** Probe only the already-installed lane wrapper. Never return CLI output or credentials. */
+export async function probeLaneGitHubAuth(
+	home: string,
+	laneId: string,
+): Promise<"authenticated" | "unauthenticated" | "unavailable"> {
+	const hash = createHash("sha256").update(laneId).digest("hex");
+	const gh = join(home, "lane-gh", hash, "bin", "gh");
+	try {
+		const { stdout } = await execFileAsync(gh, ["api", "--hostname", "github.com", "user", "--jq", ".login"], {
+			timeout: 10_000,
+			maxBuffer: 16_384,
+		});
+		return /^[a-z\d](?:[a-z\d-]{0,37}[a-z\d])?$/i.test(stdout.trim()) ? "authenticated" : "unavailable";
+	} catch (error) {
+		const stderr = typeof error === "object" && error !== null && "stderr" in error ? String(error.stderr) : "";
+		return /not logged into|gh auth login|HTTP 401|bad credentials/i.test(stderr) ? "unauthenticated" : "unavailable";
+	}
+}
 
 const tokenVariables = ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"];
 const marker = "# gajaeway lane guard: POSIX shell\n";
