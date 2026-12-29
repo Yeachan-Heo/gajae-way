@@ -286,6 +286,55 @@ describe("gajaeway connect safety", () => {
 		});
 	}, 10_000);
 
+	test("a failed credential write ends the run and a new run starts a new pairing session", async () => {
+		await withHome(async (home) => {
+			const sessionIds = ["gwsess_first", "gwsess_second"] as const;
+			const requests: Array<{ url: string; method: string; generation: number }> = [];
+			let created = 0;
+			const makeFetch = (): FetchLike => async (url, init) => {
+				const method = init?.method ?? "GET";
+				requests.push({ url: String(url), method, generation: created });
+				if (String(url) === `${RELAY_URL}/v1/connect/sessions`) {
+					const sessionId = sessionIds[created];
+					created += 1;
+					return json(201, {
+						sessionId,
+						pollSecret: `gwpoll_${sessionId}`,
+						userCode: "ABCD-EFGH",
+						verificationUrl: `${RELAY_URL}/v1/oauth/slack/verify`,
+					});
+				}
+				const sessionId = String(url).slice(`${RELAY_URL}/v1/connect/sessions/`.length);
+				return json(200, {
+					status: "completed",
+					credentials: {
+						platform: "slack",
+						relayToken: `${SLACK_RELAY_TOKEN}.${sessionId}`,
+						botToken: SLACK_BOT_TOKEN,
+						workspaceId: "T_ACME",
+					},
+				});
+			};
+
+			// Make the first credential rename fail after the relay has completed pairing.
+			await mkdir(join(home, "secrets", "slack-bot-token"), { recursive: true });
+			const failed = await runConnect(["slack", "--relay-url", RELAY_URL], connectOptions(home, makeFetch())).catch(
+				(error: unknown) => error,
+			);
+			expect(failed).toBeInstanceOf(SetupError);
+			expect(created).toBe(1);
+			expect(requests.some((request) => request.method === "DELETE")).toBe(false);
+
+			await rm(join(home, "secrets", "slack-bot-token"), { recursive: true, force: true });
+			await runConnect(["slack", "--relay-url", RELAY_URL], connectOptions(home, makeFetch()));
+			expect(created).toBe(2);
+			expect(requests.filter((request) => request.method === "GET").map(({ url }) => url)).toEqual([
+				`${RELAY_URL}/v1/connect/sessions/gwsess_first`,
+				`${RELAY_URL}/v1/connect/sessions/gwsess_second`,
+			]);
+		});
+	});
+
 	test("bounds a stalled session creation request by the --timeout-ms deadline", async () => {
 		await withHome(async (home) => {
 			let createAborted = false;

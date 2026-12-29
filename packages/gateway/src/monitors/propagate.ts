@@ -1337,10 +1337,11 @@ export class MonitorPropagator {
 	/**
 	 * Dedupe monitors inspect state rather than count ticks. A restart can recover
 	 * multiple unattempted scheduled slots that base admitted before its burst
-	 * timer ran; coalesce those persisted rows onto the newest open slot before
-	 * recovery dispatches any of them. Rows with pointer, lease, output, settlement,
-	 * failure, attempt, batch, or non-admitted stage evidence are preserved by the
-	 * store transition and still follow their normal recovery path.
+	 * timer ran; coalesce those persisted rows onto the newest scheduled slot for
+	 * that monitor and event type (open or already terminal, never a skipped slot)
+	 * before recovery dispatches any of them. Rows with pointer, lease, output,
+	 * settlement, failure, attempt, batch, or non-admitted stage evidence are
+	 * preserved by the store transition and still follow their normal recovery path.
 	 */
 	#coalesceDedupeRecoverySlots(): void {
 		const now = this.#now();
@@ -1356,23 +1357,45 @@ export class MonitorPropagator {
 			if (group) group.push(row);
 			else groups.set(key, [row]);
 		}
-		for (const group of groups.values()) {
-			if (group.length < 2) continue;
-			const newest = group.at(-1);
-			if (!newest) continue;
-			const superseded = this.#database.transaction((tx) => {
-				const changed: string[] = [];
-				for (const row of group.slice(0, -1)) {
+		const { skippedRows, recoveredSkips } = this.#database.transaction((tx) => {
+			const rows: MonitorEventDbRow[] = [];
+			const skips = new Map<string, { readonly monitorId: string; count: number; oldest: string; newest: string }>();
+			for (const group of groups.values()) {
+				const first = group[0];
+				if (!first) continue;
+				const newest = this.#database.monitors.newestScheduledSlot(first.monitor_id, first.event_type);
+				if (!newest) continue;
+				for (const row of group) {
+					if (row.event_id === newest.event_id) continue;
 					if (buffered.has(row.event_id) || this.#inFlight.has(row.event_id)) continue;
-					if (this.#database.monitors.eventSkipAdmittedForNewerSlot(tx, row.event_id, newest.event_id, now))
-						changed.push(row.event_id);
+					if (!this.#database.monitors.eventSkipAdmittedForNewerSlot(tx, row.event_id, newest.event_id, now)) continue;
+					const updated = this.#database.monitors.eventGet(row.event_id);
+					if (updated) rows.push(updated);
+					const skip = skips.get(row.monitor_id);
+					if (!skip)
+						skips.set(row.monitor_id, {
+							monitorId: row.monitor_id,
+							count: 1,
+							oldest: row.fired_at,
+							newest: row.fired_at,
+						});
+					else {
+						skip.count += 1;
+						if (Date.parse(row.fired_at) < Date.parse(skip.oldest)) skip.oldest = row.fired_at;
+						if (Date.parse(row.fired_at) > Date.parse(skip.newest)) skip.newest = row.fired_at;
+					}
 				}
-				return changed;
-			});
-			for (const eventId of superseded) {
-				const row = this.#database.monitors.eventGet(eventId);
-				if (row) this.#emitStage(row, "skipped");
 			}
+			const recordedAt = new Date(now).toISOString();
+			for (const [monitorId, { count, oldest, newest }] of skips)
+				this.#registry.recordCronSkipInTransaction(tx, monitorId, { count, oldest, newest }, recordedAt);
+			return { skippedRows: rows, recoveredSkips: skips };
+		});
+		for (const row of skippedRows) this.#emitStage(row, "skipped");
+		for (const [, skip] of recoveredSkips) {
+			console.error(
+				`monitor_slots_skipped monitor=${skip.monitorId} count=${skip.count} oldest=${skip.oldest} newest=${skip.newest}`,
+			);
 		}
 	}
 

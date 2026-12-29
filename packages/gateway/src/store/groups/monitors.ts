@@ -1038,6 +1038,19 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			.all(monitorId, eventType, firedAt, batchId) as MonitorEventDbRow[];
 	}
 
+	/** Newest replayable scheduled slot for this monitor/event type, open or already terminal (never a skip). */
+	newestScheduledSlot(monitorId: string, eventType: string): MonitorEventDbRow | undefined {
+		return this.#db
+			.prepare(
+				`SELECT e.* FROM monitor_events e
+				JOIN monitor_slots s ON s.event_id = e.event_id AND s.monitor_id = e.monitor_id AND s.slot_at = e.fired_at
+				WHERE e.monitor_id = ? AND e.event_type = ? AND e.stage <> 'skipped'
+				AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'monitor' AND q.subject_id = e.event_id)
+				ORDER BY e.fired_at DESC, e.rowid DESC LIMIT 1`,
+			)
+			.get(monitorId, eventType) as MonitorEventDbRow | undefined;
+	}
+
 	/** Supersede an unattempted scheduled slot only while its exact batch lease is live. */
 	eventSkipForNewerSlot(
 		tx: WriteTx,
@@ -1112,7 +1125,8 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 				AND EXISTS (SELECT 1 FROM monitor_events successor
 					WHERE successor.event_id = ? AND successor.monitor_id = monitor_events.monitor_id
 					AND successor.event_type = monitor_events.event_type AND successor.fired_at > monitor_events.fired_at
-					AND successor.stage NOT IN ('delivered','authored_no_delivery','failed_no_retry','skipped','contract_unmet'))
+					AND successor.stage <> 'skipped'
+					AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'monitor' AND q.subject_id = successor.event_id))
 				RETURNING skipped_by`,
 			)
 			.getWithWrite(tx, successorEventId, nowIso, eventId, successorEventId) as { skipped_by: string } | null;
