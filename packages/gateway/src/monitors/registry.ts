@@ -32,7 +32,7 @@ import {
 	normalizeRepositoryIdentity,
 	repositoryTokenMatchesIdentity,
 } from "../repository-identity";
-import type { Store } from "../store";
+import type { Store, WriteTx } from "../store";
 import type { MonitorCronState } from "../store/groups/monitors";
 import { coverageEnabledKey, coverageInterval } from "../store/monitor-coverage";
 import { validateProcedureFiles } from "./procedure";
@@ -842,26 +842,36 @@ export class MonitorRegistry {
 		recordedAt: string,
 		obligations: readonly MonitorCoverageObligation[] = [],
 	): MonitorCronState {
-		return this.#database.transaction((tx) => {
-			const previous = this.cronState(monitorId);
-			const state: MonitorCronState = {
-				cursor: skip.newest,
-				skippedTotal: (previous?.skippedTotal ?? 0) + skip.count,
-				lastSkip: { ...skip, recordedAt },
-			};
-			for (const obligation of obligations) {
-				this.#database.monitors.recordCoverageObligation(tx, {
-					monitorId,
-					eventType: obligation.eventType,
-					payloadJson: JSON.stringify(obligation.payload ?? null),
-					firedAt: obligation.firedAt,
-					code: obligation.code,
-					detail: obligation.detail,
-				});
-			}
-			this.#database.core.metaSet(monitorCronMetaKey(monitorId), JSON.stringify(state));
-			return state;
-		});
+		return this.#database.transaction((tx) =>
+			this.recordCronSkipInTransaction(tx, monitorId, skip, recordedAt, obligations),
+		);
+	}
+
+	recordCronSkipInTransaction(
+		tx: WriteTx,
+		monitorId: string,
+		skip: { count: number; oldest: string; newest: string },
+		recordedAt: string,
+		obligations: readonly MonitorCoverageObligation[] = [],
+	): MonitorCronState {
+		const previous = this.cronState(monitorId);
+		const state: MonitorCronState = {
+			cursor: previous && Date.parse(previous.cursor) > Date.parse(skip.newest) ? previous.cursor : skip.newest,
+			skippedTotal: (previous?.skippedTotal ?? 0) + skip.count,
+			lastSkip: { ...skip, recordedAt },
+		};
+		for (const obligation of obligations) {
+			this.#database.monitors.recordCoverageObligation(tx, {
+				monitorId,
+				eventType: obligation.eventType,
+				payloadJson: JSON.stringify(obligation.payload ?? null),
+				firedAt: obligation.firedAt,
+				code: obligation.code,
+				detail: obligation.detail,
+			});
+		}
+		this.#database.core.metaSet(monitorCronMetaKey(monitorId), JSON.stringify(state));
+		return state;
 	}
 }
 
