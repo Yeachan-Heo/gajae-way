@@ -246,7 +246,6 @@ function simpleProc(exitCode: number, stdoutText: string, stderrText = "") {
 function makeSilentAgySpawn() {
 	const invocations: FakeTurnInvocation[] = [];
 	const releases: Array<(reply?: string) => void> = [];
-	const exits: Array<(code?: number) => void> = [];
 	const activities: Array<(text?: string) => void> = [];
 	let nextConv = 1;
 	const encoder = new TextEncoder();
@@ -292,15 +291,6 @@ function makeSilentAgySpawn() {
 			});
 		};
 		activities.push(activity);
-		const exitWithoutResult = (code = 0) => {
-			if (finished) return;
-			finished = true;
-			try {
-				stdoutCtrl.close();
-			} catch {}
-			resolveExit(code);
-		};
-		exits.push(exitWithoutResult);
 		const release = (reply = "released") => {
 			if (finished) return;
 			emit({ event: "init", conversation_id: convId, init: { model: "gemini-4-neon-low", cwd: opts?.cwd ?? "/" } });
@@ -358,7 +348,7 @@ function makeSilentAgySpawn() {
 			},
 		};
 	}) as unknown as SpawnFn;
-	return { spawn, invocations, releases, exits, activities };
+	return { spawn, invocations, releases, activities };
 }
 
 interface FakeProducerState {
@@ -5170,96 +5160,6 @@ describe("AgySessionPort", () => {
 		}
 	});
 
-	test("a transient pending-sample read failure retries accumulation before the next sample", async () => {
-		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-compact-transient-read-"));
-		const workspace = join(home, "workspace");
-		const invocations: FakeTurnInvocation[] = [];
-		const client = new AgyClient({
-			executable: "/usr/local/bin/agy",
-			stateDir: join(home, "broker", "agy"),
-			gatewayHome: home,
-			cwd: workspace,
-			spawn: makeFakeAgySpawn(invocations, (prompt) => {
-				if (prompt === "no usage transient")
-					return {
-						reply: "r".repeat(60),
-						withTool: true,
-						toolOutput: "z".repeat(300),
-						totalTokens: null,
-					};
-				if (prompt === "after transient") return { reply: "s".repeat(40), totalTokens: 220_000 };
-				return { reply: "first", totalTokens: 250_000 };
-			}),
-		});
-		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
-		const store = await Store.open(join(home, "gateway.db"), { authority });
-		try {
-			const port = new AgySessionPort({
-				gatewayHome: home,
-				workspace,
-				database: store,
-				client,
-				config: { serverMode: "attached", sandbox: true },
-				authority,
-			});
-			const binding = await port.bind({ originKey: "slack/dm/COMPACT-TRANSIENT-READ", epoch: 1, repo: workspace });
-			await port.request({
-				sessionId: binding.sessionId,
-				repo: workspace,
-				text: "before compaction",
-				opRef: "gw-transient-read-1",
-				sampleContext: true,
-				pollMs: 1,
-				maxWaitMs: 5_000,
-			});
-			await port.runCompaction({
-				sessionId: binding.sessionId,
-				repo: workspace,
-				originKey: "slack/dm/COMPACT-TRANSIENT-READ",
-			});
-			const markerKey = `agy_compaction_sample:${binding.sessionId}`;
-			const originalMetaGet = store.core.metaGet.bind(store.core);
-			let markerReads = 0;
-			store.core.metaGet = ((key: string) => {
-				if (key === markerKey && ++markerReads === 2) throw new Error("transient pending-sample read failure");
-				return originalMetaGet(key);
-			}) as typeof store.core.metaGet;
-			try {
-				await port.request({
-					sessionId: binding.sessionId,
-					repo: workspace,
-					text: "no usage transient",
-					opRef: "gw-transient-read-2",
-					sampleContext: true,
-					pollMs: 1,
-					maxWaitMs: 5_000,
-				});
-			} finally {
-				store.core.metaGet = originalMetaGet as typeof store.core.metaGet;
-			}
-			expect(markerReads).toBeGreaterThanOrEqual(3);
-			expect(JSON.parse(store.core.metaGet(markerKey) ?? "{}")).toMatchObject({ bytes: expect.any(Number) });
-			const sampled = await port.request({
-				sessionId: binding.sessionId,
-				repo: workspace,
-				text: "after transient",
-				opRef: "gw-transient-read-3",
-				sampleContext: true,
-				pollMs: 1,
-				maxWaitMs: 5_000,
-			});
-			const toolParameterBytes = Buffer.byteLength(JSON.stringify({ Path: "/tmp/a" }), "utf8");
-			const firstTurnBytes = Buffer.byteLength("no usage transient", "utf8") + 60 + toolParameterBytes + 300;
-			const secondTurnBytes = Buffer.byteLength("after transient", "utf8") + 40;
-			const expectedTurnTokens = Math.floor((firstTurnBytes + secondTurnBytes) / 6);
-			expect(sampled.contextUsage).toEqual({ percent: 0, tokens: 220_000, turnTokensAdded: expectedTurnTokens });
-			await client.stop();
-			store.close();
-		} finally {
-			await rm(home, { recursive: true, force: true });
-		}
-	});
-
 	test("a pending compaction sample survives when its corrected reading cannot be persisted, across a restart", async () => {
 		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-compact-sample-atomic-"));
 		const workspace = join(home, "workspace");
@@ -5510,29 +5410,17 @@ describe("AgySessionPort", () => {
 				repo: workspace,
 				originKey: "slack/dm/COMPACT-NO-RESULT",
 			});
-			const markerKey = `agy_compaction_sample:${binding.sessionId}`;
-			const originalMetaGet = store.core.metaGet.bind(store.core);
-			let markerReads = 0;
-			store.core.metaGet = ((key: string) => {
-				if (key === markerKey && ++markerReads === 2) throw new Error("transient no-result settlement read failure");
-				return originalMetaGet(key);
-			}) as typeof store.core.metaGet;
-			try {
-				await port
-					.request({
-						sessionId: binding.sessionId,
-						repo: workspace,
-						text: "no result turn",
-						opRef: "gw-no-result-2",
-						sampleContext: true,
-						pollMs: 1,
-						maxWaitMs: 5_000,
-					})
-					.catch(() => undefined);
-			} finally {
-				store.core.metaGet = originalMetaGet as typeof store.core.metaGet;
-			}
-			expect(markerReads).toBeGreaterThanOrEqual(3);
+			await port
+				.request({
+					sessionId: binding.sessionId,
+					repo: workspace,
+					text: "no result turn",
+					opRef: "gw-no-result-2",
+					sampleContext: true,
+					pollMs: 1,
+					maxWaitMs: 5_000,
+				})
+				.catch(() => undefined);
 			const sampled = await port.request({
 				sessionId: binding.sessionId,
 				repo: workspace,
@@ -5644,14 +5532,6 @@ describe("AgySessionPort", () => {
 			const markerKey = `agy_compaction_sample:${binding.sessionId}`;
 			const opKey = `agy_op:${binding.sessionId}:gw-inflight-2`;
 			store2 = await Store.open(dbPath, { authority });
-			const store2MetaSet = store2.core.metaSet.bind(store2.core);
-			let failMarkerWrites = true;
-			store2.core.metaSet = ((key: string, value: string) => {
-				if (failMarkerWrites && key === markerKey && value.includes('"unmeasured":true')) {
-					throw new Error("transient failure before the unmeasured marker commits");
-				}
-				store2MetaSet(key, value);
-			}) as typeof store2.core.metaSet;
 			const port2 = new AgySessionPort({
 				gatewayHome: home,
 				workspace,
@@ -5661,66 +5541,6 @@ describe("AgySessionPort", () => {
 				authority,
 				processControl: control,
 			});
-			await port2.status({
-				sessionId: binding.sessionId,
-				repo: workspace,
-				opRef: "gw-inflight-2",
-			});
-			// The marker write failed inside the transaction, so the terminal op
-			// write rolled back together and the next recovery must redo both.
-			expect(store2.core.metaGet(opKey)).toContain('"status":"in_flight"');
-			expect(store2.core.metaGet(markerKey)).not.toContain('"unmeasured":true');
-			// While the transaction keeps failing, the retained producer fence blocks
-			// successor work in this process instead of allowing a new turn to race it.
-			let blockedCode: string | undefined;
-			try {
-				await port2.send({
-					sessionId: binding.sessionId,
-					repo: workspace,
-					text: "blocked successor",
-					opRef: "gw-inflight-blocked",
-					busyWaitMs: 30,
-				});
-			} catch (error) {
-				if (error instanceof GjcCliError) blockedCode = String((error.details as { code?: unknown } | undefined)?.code);
-			}
-			expect(blockedCode).toBe("busy");
-			expect(store2.core.metaGet(`agy_op:${binding.sessionId}:gw-inflight-blocked`)).toBeUndefined();
-			expect(store2.core.metaGet(opKey)).toContain('"status":"in_flight"');
-			expect(store2.core.metaGet(markerKey)).not.toContain('"unmeasured":true');
-
-			// A transient persisted-operation read failure also retains the fence.
-			failMarkerWrites = false;
-			let failOpRead = true;
-			const store2MetaGet = store2.core.metaGet.bind(store2.core);
-			store2.core.metaGet = ((key: string) => {
-				if (failOpRead && key === opKey) throw new Error("transient operation read failure");
-				return store2MetaGet(key);
-			}) as typeof store2.core.metaGet;
-			let blockedReadCode: string | undefined;
-			try {
-				await port2.send({
-					sessionId: binding.sessionId,
-					repo: workspace,
-					text: "blocked on read failure",
-					opRef: "gw-inflight-blocked-read",
-					busyWaitMs: 30,
-				});
-			} catch (error) {
-				if (error instanceof GjcCliError)
-					blockedReadCode = String((error.details as { code?: unknown } | undefined)?.code);
-			} finally {
-				failOpRead = false;
-				store2.core.metaGet = store2MetaGet as typeof store2.core.metaGet;
-			}
-			expect(blockedReadCode).toBe("busy");
-			expect(store2.core.metaGet(opKey)).toContain('"status":"in_flight"');
-			expect(store2.core.metaGet(markerKey)).not.toContain('"unmeasured":true');
-
-			silent.releases[0]?.("late result after the old store closed");
-			await Bun.sleep(10);
-
-			failMarkerWrites = false;
 			const report = await port2.status({
 				sessionId: binding.sessionId,
 				repo: workspace,
@@ -5728,6 +5548,7 @@ describe("AgySessionPort", () => {
 			});
 			expect(report.status.status).toBe("failed");
 			expect(report.status.error?.code).toBe("agy_interrupted");
+			expect(store2.core.metaGet(opKey)).toContain('"status":"failed"');
 			expect(store2.core.metaGet(markerKey)).toContain('"unmeasured":true');
 			useSilent = false;
 			await port2.bind({ originKey: "slack/dm/COMPACT-INFLIGHT", epoch: 1, repo: workspace });
@@ -5748,309 +5569,6 @@ describe("AgySessionPort", () => {
 		} finally {
 			if (!store1Closed) store1.close();
 			store2?.close();
-			await rm(home, { recursive: true, force: true });
-		}
-	});
-
-	for (const mode of ["late result", "late exit without result"] as const) {
-		test(`an old persistent-transport port settles after its store closes and receives a ${mode}`, async () => {
-			const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-persist-late-close-"));
-			const workspace = join(home, "workspace");
-			const silent = makeSilentAgySpawn();
-			const client = new AgyClient({
-				executable: "/usr/local/bin/agy",
-				stateDir: join(home, "broker", "agy"),
-				gatewayHome: home,
-				cwd: workspace,
-				spawn: silent.spawn,
-			});
-			const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
-			const store = await Store.open(join(home, "gateway.db"), { authority });
-			let storeClosed = false;
-			try {
-				const port = new AgySessionPort({
-					gatewayHome: home,
-					workspace,
-					database: store,
-					client,
-					config: { serverMode: "attached", sandbox: true, transport: "persistent" },
-					authority,
-				});
-				const binding = await port.bind({
-					originKey: `slack/dm/PERSIST-LATE-${mode}`,
-					epoch: 1,
-					repo: workspace,
-				});
-				store.core.metaSet(`agy_compaction_sample:${binding.sessionId}`, "1");
-				const pendingRequest = port.request({
-					sessionId: binding.sessionId,
-					repo: workspace,
-					text: "late persistent turn",
-					opRef: "gw-persist-late-1",
-					sampleContext: true,
-					fetchWorkerOutput: true,
-					pollMs: 1,
-					maxWaitMs: 2_000,
-				});
-				while (silent.invocations.length < 1) await Bun.sleep(1);
-				while ((silent.invocations[0]?.stdinLines.length ?? 0) < 1) await Bun.sleep(1);
-				store.close();
-				storeClosed = true;
-				if (mode === "late result") silent.releases[0]?.("late persistent reply");
-				else silent.exits[0]?.(0);
-				let timer: ReturnType<typeof setTimeout> | undefined;
-				const timeout = new Promise<{ readonly kind: "hung" }>((resolve) => {
-					timer = setTimeout(() => resolve({ kind: "hung" }), 1_000);
-				});
-				const outcome = await Promise.race([
-					pendingRequest.then(
-						(result) => ({ kind: "resolved" as const, result }),
-						(error) => ({ kind: "rejected" as const, error }),
-					),
-					timeout,
-				]);
-				if (timer !== undefined) clearTimeout(timer);
-				expect(outcome.kind).not.toBe("hung");
-				if (mode === "late result") {
-					expect(outcome.kind).toBe("resolved");
-					if (outcome.kind === "resolved") {
-						expect(outcome.result.assistant.text).toBe("late persistent reply");
-						expect(outcome.result.workerOutput).toMatchObject({
-							status: "proven",
-							text: "late persistent reply",
-						});
-					}
-				} else {
-					expect(outcome.kind).toBe("rejected");
-					if (outcome.kind === "rejected") expect(outcome.error).toBeInstanceOf(SessionTerminalError);
-				}
-			} finally {
-				if (!storeClosed) store.close();
-				await client.stop();
-				await rm(home, { recursive: true, force: true });
-			}
-		});
-	}
-
-	test("runCompaction returns a structured failure if the store closes during the command", async () => {
-		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-compact-store-closed-"));
-		const workspace = join(home, "workspace");
-		const invocations: FakeTurnInvocation[] = [];
-		const client = new AgyClient({
-			executable: "/usr/local/bin/agy",
-			stateDir: join(home, "broker", "agy"),
-			gatewayHome: home,
-			cwd: workspace,
-			spawn: makeFakeAgySpawn(invocations, (prompt) => ({ reply: `reply:${prompt}`, totalTokens: 250_000 })),
-		});
-		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
-		const store = await Store.open(join(home, "gateway.db"), { authority });
-		let storeClosed = false;
-		try {
-			const port = new AgySessionPort({
-				gatewayHome: home,
-				workspace,
-				database: store,
-				client,
-				config: { serverMode: "attached", sandbox: true },
-				authority,
-			});
-			const binding = await port.bind({ originKey: "slack/dm/COMPACT-STORE-CLOSED", epoch: 1, repo: workspace });
-			await port.request({
-				sessionId: binding.sessionId,
-				repo: workspace,
-				text: "seed conversation",
-				opRef: "gw-store-closed-1",
-				sampleContext: true,
-				pollMs: 1,
-				maxWaitMs: 5_000,
-			});
-			const originalRunCommand = client.runCommand.bind(client);
-			let closedDuringCommand = false;
-			client.runCommand = async (args, options) => {
-				if (args[0] === "conversations" && args[1] === "compact") {
-					store.close();
-					storeClosed = true;
-					closedDuringCommand = true;
-				}
-				return await originalRunCommand(args, options);
-			};
-			const result = await port.runCompaction({
-				sessionId: binding.sessionId,
-				repo: workspace,
-				originKey: "slack/dm/COMPACT-STORE-CLOSED",
-			});
-			expect(closedDuringCommand).toBe(true);
-			expect(result).toEqual({
-				status: "failed",
-				code: "store_closed",
-				detail: "store closed before compaction state could be recorded",
-				answered: true,
-			});
-		} finally {
-			if (!storeClosed) store.close();
-			await client.stop();
-			await rm(home, { recursive: true, force: true });
-		}
-	});
-
-	test("an open-store conversation mapping read failure fails a send instead of launching a fresh conversation", async () => {
-		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-conv-read-fail-"));
-		const workspace = join(home, "workspace");
-		const invocations: FakeTurnInvocation[] = [];
-		const client = new AgyClient({
-			executable: "/usr/local/bin/agy",
-			stateDir: join(home, "broker", "agy"),
-			gatewayHome: home,
-			cwd: workspace,
-			spawn: makeFakeAgySpawn(invocations, (prompt) => ({ reply: `reply:${prompt}`, totalTokens: 250_000 })),
-		});
-		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
-		const store = await Store.open(join(home, "gateway.db"), { authority });
-		try {
-			const port = new AgySessionPort({
-				gatewayHome: home,
-				workspace,
-				database: store,
-				client,
-				config: { serverMode: "attached", sandbox: true },
-				authority,
-			});
-			const binding = await port.bind({ originKey: "slack/dm/CONV-READ-FAIL", epoch: 1, repo: workspace });
-			await port.request({
-				sessionId: binding.sessionId,
-				repo: workspace,
-				text: "first turn",
-				opRef: "gw-conv-fail-1",
-				sampleContext: true,
-				pollMs: 1,
-				maxWaitMs: 5_000,
-			});
-			expect(invocations).toHaveLength(1);
-			const conversationKey = `agy_conv:${binding.sessionId}`;
-			const originalMetaGet = store.core.metaGet.bind(store.core);
-			let failRead = true;
-			store.core.metaGet = ((key: string) => {
-				if (failRead && key === conversationKey) {
-					failRead = false;
-					throw new Error("transient conversation lookup failure");
-				}
-				return originalMetaGet(key);
-			}) as typeof store.core.metaGet;
-			try {
-				await expect(
-					port.request({
-						sessionId: binding.sessionId,
-						repo: workspace,
-						text: "must not launch a new conversation",
-						opRef: "gw-conv-fail-2",
-						images: [{ mimeType: "image/jpeg", data: Buffer.from("fake-jpg").toString("base64") }],
-						pollMs: 1,
-						maxWaitMs: 1_000,
-					}),
-				).rejects.toThrow("transient conversation lookup failure");
-			} finally {
-				store.core.metaGet = originalMetaGet as typeof store.core.metaGet;
-			}
-			expect(invocations).toHaveLength(1);
-			const failedOpKey = `agy_op:${binding.sessionId}:gw-conv-fail-2`;
-			expect(store.core.metaGet(failedOpKey)).toBeUndefined();
-			expect(stagedEntriesFor(home, "gw-conv-fail-2")).toEqual([]);
-			const retried = await port.request({
-				sessionId: binding.sessionId,
-				repo: workspace,
-				text: "retry after read failure",
-				opRef: "gw-conv-fail-2",
-				sampleContext: true,
-				pollMs: 1,
-				maxWaitMs: 5_000,
-			});
-			expect(retried.assistant.text).toBe("reply:retry after read failure");
-			expect(invocations).toHaveLength(2);
-		} finally {
-			await client.stop();
-			store.close();
-			await rm(home, { recursive: true, force: true });
-		}
-	});
-
-	test("a transient unconfirmed-flag clear failure retains the producer fence until retry commits", async () => {
-		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-unconfirmed-clear-fail-"));
-		const workspace = join(home, "workspace");
-		const invocations: FakeTurnInvocation[] = [];
-		const client = new AgyClient({
-			executable: "/usr/local/bin/agy",
-			stateDir: join(home, "broker", "agy"),
-			gatewayHome: home,
-			cwd: workspace,
-			spawn: makeFakeAgySpawn(invocations, (prompt) => ({ reply: `reply:${prompt}`, totalTokens: 250_000 })),
-		});
-		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
-		const store = await Store.open(join(home, "gateway.db"), { authority });
-		try {
-			const setupPort = new AgySessionPort({
-				gatewayHome: home,
-				workspace,
-				database: store,
-				client,
-				config: { serverMode: "attached", sandbox: true },
-				authority,
-			});
-			const binding = await setupPort.bind({ originKey: "slack/dm/UNCONFIRMED-CLEAR", epoch: 1, repo: workspace });
-			const sessionId = binding.sessionId;
-			const opRef = "gw-unconfirmed-1";
-			const opKey = `agy_op:${sessionId}:${opRef}`;
-			const seededAt = Date.now();
-			store.core.metaSet(
-				opKey,
-				JSON.stringify({
-					status: "terminal_ok",
-					submitted: true,
-					commandId: "cmd-1",
-					turnId: "turn-1",
-					acceptedAt: seededAt,
-					startedAt: seededAt,
-					terminalAt: seededAt,
-					replyText: "done",
-					terminationUnconfirmed: true,
-				}),
-			);
-			let failClear = true;
-			const originalMetaSet = store.core.metaSet.bind(store.core);
-			store.core.metaSet = ((key: string, value: string) => {
-				if (failClear && key === opKey) throw new Error("transient unconfirmed clear failure");
-				return originalMetaSet(key, value);
-			}) as typeof store.core.metaSet;
-			const port = new AgySessionPort({
-				gatewayHome: home,
-				workspace,
-				database: store,
-				client,
-				config: { serverMode: "attached", sandbox: true },
-				authority,
-			});
-			let blockedCode: string | undefined;
-			try {
-				await port.send({
-					sessionId,
-					repo: workspace,
-					text: "blocked by retained fence",
-					opRef: "gw-unconfirmed-blocked",
-					busyWaitMs: 30,
-				});
-			} catch (error) {
-				if (error instanceof GjcCliError) blockedCode = String((error.details as { code?: unknown } | undefined)?.code);
-			}
-			expect(blockedCode).toBe("busy");
-			expect(invocations).toHaveLength(0);
-			failClear = false;
-			store.core.metaSet = originalMetaSet as typeof store.core.metaSet;
-			await port.status({ sessionId, repo: workspace, opRef });
-			const persisted = JSON.parse(store.core.metaGet(opKey) ?? "{}") as { terminationUnconfirmed?: boolean };
-			expect(persisted.terminationUnconfirmed).toBeUndefined();
-		} finally {
-			await client.stop();
-			store.close();
 			await rm(home, { recursive: true, force: true });
 		}
 	});

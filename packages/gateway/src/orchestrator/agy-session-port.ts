@@ -1053,16 +1053,12 @@ export class AgySessionPort implements SessionPort {
 				completion,
 				resolveCompletion,
 			};
+			if (this.#database.core.metaGet(agyCompactionSamplePendingKey(input.sessionId)) !== undefined)
+				record.turnAddedBytes = createAgyTurnAddedBytes(promptText);
 			let intentPersisted = false;
-			let agyConversationId: string | undefined;
 			try {
 				// Recheck after asynchronous staging, immediately before the acceptance/write fence.
 				rejectExpired();
-				// Resolve the conversation before the acceptance fence: an open-store
-				// read failure must fail closed without leaving a persisted phantom op.
-				agyConversationId = this.#getAgyConversationId(input.sessionId);
-				if (this.#database.core.metaGet(agyCompactionSamplePendingKey(input.sessionId)) !== undefined)
-					record.turnAddedBytes = createAgyTurnAddedBytes(promptText);
 				// Durably record the operation intent BEFORE crossing the caller's
 				// send-attempt boundary. A restart can then reconcile this op, and a
 				// persistence failure fails closed without invoking beforeWrite.
@@ -1089,6 +1085,7 @@ export class AgySessionPort implements SessionPort {
 			}
 			sessionOps.push(record);
 
+			const agyConversationId = this.#getAgyConversationId(input.sessionId);
 			this.#pendingStarts.add(input.sessionId);
 			const launch = new AbortController();
 			this.#pendingLaunches.set(input.sessionId, launch);
@@ -1273,11 +1270,9 @@ export class AgySessionPort implements SessionPort {
 		relay?: TailHandle;
 		priority?: "interactive" | "background";
 	}): Promise<StatusReport> {
-		if (!this.#database.core.closed) {
-			this.#database.bindings.assertAuthority(this.#authority);
-			await this.#awaitRecovery();
-			await this.#settleProducerFences(input.sessionId);
-		}
+		this.#database.bindings.assertAuthority(this.#authority);
+		await this.#awaitRecovery();
+		await this.#settleProducerFences(input.sessionId);
 		const opKey = `${input.sessionId}:${input.opRef}`;
 		const live = this.#operations.get(opKey);
 		if (live) return normalizeStatusReport(live, input.opRef);
@@ -1291,11 +1286,9 @@ export class AgySessionPort implements SessionPort {
 	}
 
 	async fetchWorkerOutput(input: WorkerOutputInput): Promise<WorkerOutputResult> {
-		if (!this.#database.core.closed) {
-			this.#database.bindings.assertAuthority(this.#authority);
-			await this.#awaitRecovery();
-			await this.#settleProducerFences(input.sessionId);
-		}
+		this.#database.bindings.assertAuthority(this.#authority);
+		await this.#awaitRecovery();
+		await this.#settleProducerFences(input.sessionId);
 		if (input.isCurrent && !input.isCurrent()) {
 			return { status: "unavailable", code: "cancelled" };
 		}
@@ -1430,46 +1423,20 @@ export class AgySessionPort implements SessionPort {
 				outcomeUnknown: true,
 			};
 		}
-		if (this.#database.core.closed)
-			return {
-				status: "failed",
-				code: "store_closed",
-				detail: "store closed before compaction state could be recorded",
-				answered: true,
-			};
-		try {
-			const tokensBefore = this.#latestContextUsage(input.sessionId)?.tokens;
-			this.#invalidateContextUsage(input.sessionId);
-			// The next context sample AGY reports will be taken after the following
-			// turn has run; mark it so that turn's estimated growth is attached. Never
-			// overwrite an earlier pending accumulator: a second compaction before any
-			// sample must keep the growth already tracked.
-			const pendingKey = agyCompactionSamplePendingKey(input.sessionId);
-			if (this.#database.core.metaGet(pendingKey) === undefined) this.#database.core.metaSet(pendingKey, "1");
-			return {
-				status: "succeeded",
-				answered: true,
-				effectUnverified: true,
-				...(tokensBefore === undefined ? {} : { contextTokensBefore: tokensBefore }),
-			};
-		} catch (error) {
-			if (this.#database.core.closed)
-				return {
-					status: "failed",
-					code: "store_closed",
-					detail: "store closed before compaction state could be recorded",
-					answered: true,
-				};
-			this.#log?.(
-				`agy_compaction_state_failed session=${input.sessionId} detail=${sanitizeDiagnostic(error instanceof Error ? error.message : String(error))}`,
-			);
-			return {
-				status: "failed",
-				code: "state_unavailable",
-				detail: sanitizeDiagnostic(error instanceof Error ? error.message : String(error)) || undefined,
-				answered: true,
-			};
-		}
+		const tokensBefore = this.#latestContextUsage(input.sessionId)?.tokens;
+		this.#invalidateContextUsage(input.sessionId);
+		// The next context sample AGY reports will be taken after the following
+		// turn has run; mark it so that turn's estimated growth is attached. Never
+		// overwrite an earlier pending accumulator: a second compaction before any
+		// sample must keep the growth already tracked.
+		const pendingKey = agyCompactionSamplePendingKey(input.sessionId);
+		if (this.#database.core.metaGet(pendingKey) === undefined) this.#database.core.metaSet(pendingKey, "1");
+		return {
+			status: "succeeded",
+			answered: true,
+			effectUnverified: true,
+			...(tokensBefore === undefined ? {} : { contextTokensBefore: tokensBefore }),
+		};
 	}
 
 	checkStalls(now = this.#now()): void {
@@ -1700,45 +1667,17 @@ export class AgySessionPort implements SessionPort {
 
 	/** Exposes the mapped native Agy conversation ID for diagnostics and tests. */
 	getAgyConversationId(sessionId: string): string | undefined {
-		return this.#getAgyConversationIdBestEffort(sessionId);
+		return this.#getAgyConversationId(sessionId);
 	}
 
 	#getAgyConversationId(sessionId: string): string | undefined {
-		try {
-			const value = this.#database.core.metaGet(agyConversationMetaKey(sessionId));
-			return value && value.length > 0 ? value : undefined;
-		} catch (error) {
-			if (this.#database.core.closed) return undefined;
-			this.#log?.(
-				`agy_conversation_meta_read_failed session=${sessionId} detail=${sanitizeDiagnostic(error instanceof Error ? error.message : String(error))}`,
-			);
-			throw error;
-		}
-	}
-
-	#getAgyConversationIdBestEffort(sessionId: string): string | undefined {
-		try {
-			const value = this.#database.core.metaGet(agyConversationMetaKey(sessionId));
-			return value && value.length > 0 ? value : undefined;
-		} catch (error) {
-			if (!this.#database.core.closed)
-				this.#log?.(
-					`agy_conversation_meta_read_failed session=${sessionId} detail=${sanitizeDiagnostic(error instanceof Error ? error.message : String(error))}`,
-				);
-			return undefined;
-		}
+		const value = this.#database.core.metaGet(agyConversationMetaKey(sessionId));
+		return value && value.length > 0 ? value : undefined;
 	}
 
 	#setAgyConversationId(sessionId: string, conversationId: string): void {
 		if (!conversationId) return;
-		try {
-			this.#database.core.metaSet(agyConversationMetaKey(sessionId), conversationId);
-		} catch (error) {
-			if (!this.#database.core.closed)
-				this.#log?.(
-					`agy_conversation_meta_write_failed session=${sessionId} detail=${sanitizeDiagnostic(error instanceof Error ? error.message : String(error))}`,
-				);
-		}
+		this.#database.core.metaSet(agyConversationMetaKey(sessionId), conversationId);
 	}
 
 	#getSessionModel(sessionId: string): GjcModelSelection | undefined {
@@ -1802,10 +1741,6 @@ export class AgySessionPort implements SessionPort {
 			else this.#database.transaction(() => write());
 		} catch (error) {
 			if (!options.bestEffort) throw error;
-			if (!this.#database.core.closed)
-				this.#log?.(
-					`agy_operation_persist_failed session=${record.sessionId} opRef=${record.opRef} detail=${sanitizeDiagnostic(error instanceof Error ? error.message : String(error))}`,
-				);
 			return false;
 		}
 		if ((record.status === "terminal_ok" || record.status === "failed") && !unconfirmed) {
@@ -1925,7 +1860,6 @@ export class AgySessionPort implements SessionPort {
 	}
 
 	#readPersistedOp(sessionId: string, opRef: string): PersistedAgyOperation | undefined {
-		if (this.#database.core.closed) return undefined;
 		const raw = this.#database.core.metaGet(agyOperationMetaKey(sessionId, opRef));
 		return raw === undefined ? undefined : parsePersistedAgyOperation(raw);
 	}
@@ -2031,7 +1965,7 @@ export class AgySessionPort implements SessionPort {
 			code: "agy_interrupted",
 			message: "agy operation was interrupted by gateway restart",
 		},
-	): boolean {
+	): void {
 		const reconciled: PersistedAgyOperation = {
 			status: "failed",
 			submitted: record.submitted === true,
@@ -2060,32 +1994,9 @@ export class AgySessionPort implements SessionPort {
 					this.#database.core.metaSet(pendingKey, serializeAgyCompactionSampleState({ ...state, unmeasured: true }));
 				}
 			});
-			return true;
-		} catch (error) {
-			if (!this.#database.core.closed)
-				this.#log?.(
-					`agy_interrupted_persist_failed key=${key} detail=${sanitizeDiagnostic(error instanceof Error ? error.message : String(error))}`,
-				);
-			return false;
+		} catch {
+			/* store may already be closed during shutdown */
 		}
-	}
-
-	#retainInterruptedFence(
-		key: string,
-		record: PersistedAgyOperation,
-		identity: { readonly sessionId: string; readonly opRef: string },
-		unresolvedOpRefs: Set<string>,
-	): void {
-		this.#producerFences.set(key, {
-			key,
-			metaKey: key,
-			sessionId: identity.sessionId,
-			opRef: identity.opRef,
-			pid: record.pid ?? 0,
-			startedAt: record.startedAt,
-			...(record.producerToken === undefined ? {} : { producerToken: record.producerToken }),
-		});
-		unresolvedOpRefs.add(identity.opRef);
 	}
 
 	async #reconcileInterruptedOperations(): Promise<void> {
@@ -2100,24 +2011,20 @@ export class AgySessionPort implements SessionPort {
 			const record = parsePersistedAgyOperation(raw);
 			if (!record || !persistedOperationNeedsProducerFence(record)) continue;
 			const flaggedTerminal = record.terminationUnconfirmed === true;
-			const identity = persistedOperationIdentity(key);
 			if (!flaggedTerminal && record.submitted === false && record.pid === undefined) {
-				const written = this.#writeInterrupted(key, record, {
+				this.#writeInterrupted(key, record, {
 					code: "agy_not_submitted",
 					message: "agy operation was not submitted before gateway restart",
 					phase: "submission",
 				});
-				if (!written && identity) this.#retainInterruptedFence(key, record, identity, unresolvedOpRefs);
 				continue;
 			}
 			if (record.pid === undefined) {
-				if (flaggedTerminal) {
-					if (!this.#clearPersistedUnconfirmedFlag(key, record) && identity)
-						this.#retainInterruptedFence(key, record, identity, unresolvedOpRefs);
-				} else if (!this.#writeInterrupted(key, record) && identity)
-					this.#retainInterruptedFence(key, record, identity, unresolvedOpRefs);
+				if (flaggedTerminal) this.#clearPersistedUnconfirmedFlag(key, record);
+				else this.#writeInterrupted(key, record);
 				continue;
 			}
+			const identity = persistedOperationIdentity(key);
 			if (!identity) {
 				if (flaggedTerminal) this.#clearPersistedUnconfirmedFlag(key, record);
 				else this.#writeInterrupted(key, record);
@@ -2137,13 +2044,9 @@ export class AgySessionPort implements SessionPort {
 				this.#producerFences.set(key, fence);
 				unresolvedOpRefs.add(identity.opRef);
 			} else if (flaggedTerminal) {
-				if (!this.#clearPersistedUnconfirmedFlag(key, record)) {
-					this.#producerFences.set(key, fence);
-					unresolvedOpRefs.add(identity.opRef);
-				}
-			} else if (!this.#interruptResolvedRecord(key, record)) {
-				this.#producerFences.set(key, fence);
-				unresolvedOpRefs.add(identity.opRef);
+				this.#clearPersistedUnconfirmedFlag(key, record);
+			} else {
+				this.#interruptResolvedRecord(key, record);
 			}
 		}
 		this.#prunePersistedTerminalOperations();
@@ -2192,9 +2095,7 @@ export class AgySessionPort implements SessionPort {
 			this.#completeProducerFenceResolution(key, fence);
 			return outcome;
 		}
-		const read = this.#readPersistedOperationAtKey(fence.metaKey);
-		if (!read.ok) return "unresolved";
-		const record = read.record;
+		const record = this.#readPersistedOperationAtKey(fence.metaKey);
 		if (!record || !persistedOperationNeedsProducerFence(record)) {
 			if (this.#producerFences.get(key) === fence) this.#producerFences.delete(key);
 			return "gone";
@@ -2220,83 +2121,59 @@ export class AgySessionPort implements SessionPort {
 		}
 	}
 
-	#readPersistedOperationAtKey(
-		key: string,
-	): { readonly ok: true; readonly record: PersistedAgyOperation | undefined } | { readonly ok: false } {
+	#readPersistedOperationAtKey(key: string): PersistedAgyOperation | undefined {
 		let raw: string | undefined;
 		try {
 			raw = this.#database.core.metaGet(key);
-		} catch (error) {
-			if (!this.#database.core.closed)
-				this.#log?.(
-					`agy_operation_read_failed key=${key} detail=${sanitizeDiagnostic(error instanceof Error ? error.message : String(error))}`,
-				);
-			return { ok: false };
+		} catch {
+			return undefined;
 		}
-		return { ok: true, record: raw === undefined ? undefined : parsePersistedAgyOperation(raw) };
+		return raw === undefined ? undefined : parsePersistedAgyOperation(raw);
 	}
 
-	#clearPersistedUnconfirmedFlag(key: string, record: PersistedAgyOperation): boolean {
+	#clearPersistedUnconfirmedFlag(key: string, record: PersistedAgyOperation): void {
 		const rest: Record<string, unknown> = { ...record };
 		delete rest.terminationUnconfirmed;
 		try {
 			this.#database.core.metaSet(key, JSON.stringify(rest));
-			return true;
-		} catch (error) {
-			if (!this.#database.core.closed)
-				this.#log?.(
-					`agy_unconfirmed_flag_clear_failed key=${key} detail=${sanitizeDiagnostic(error instanceof Error ? error.message : String(error))}`,
-				);
-			return false;
+		} catch {
+			/* store may already be closed during shutdown */
 		}
 	}
 
-	#interruptResolvedRecord(key: string, record: PersistedAgyOperation): boolean {
+	#interruptResolvedRecord(key: string, record: PersistedAgyOperation): void {
 		if (record.submitted === false) {
-			return this.#writeInterrupted(key, record, {
+			this.#writeInterrupted(key, record, {
 				code: "agy_not_submitted",
 				message: "agy operation was not submitted before gateway restart",
 				phase: "submission",
 			});
+			return;
 		}
-		return this.#writeInterrupted(key, record);
+		this.#writeInterrupted(key, record);
 	}
 
-	#completeProducerFenceResolution(
-		key: string,
-		fence: ProducerFence,
-		persistedRecord?: PersistedAgyOperation | null,
-	): void {
+	#completeProducerFenceResolution(key: string, fence: ProducerFence, persistedRecord?: PersistedAgyOperation): void {
 		if (fence.metaKey === undefined) {
 			if (this.#producerFences.get(key) === fence) this.#producerFences.delete(key);
 			return;
 		}
 		const inventoryKey = fence.opRef === undefined ? undefined : `${fence.sessionId}:${fence.opRef}`;
 		const inMemory = inventoryKey === undefined ? undefined : this.#operations.get(inventoryKey);
-		let record: PersistedAgyOperation | undefined;
-		if (persistedRecord === null) record = undefined;
-		else if (persistedRecord !== undefined) record = persistedRecord;
-		else {
-			const read = this.#readPersistedOperationAtKey(fence.metaKey);
-			if (!read.ok) return;
-			record = read.record;
-		}
-		let resolved = true;
+		const record = persistedRecord ?? this.#readPersistedOperationAtKey(fence.metaKey);
 		if (inMemory) {
 			inMemory.terminationUnconfirmed = false;
 			if (inMemory.status === "terminal_ok" || inMemory.status === "failed") {
-				resolved = this.#persistOp(inMemory, { bestEffort: true });
+				this.#persistOp(inMemory, { bestEffort: true });
 			} else if (record) {
-				resolved = this.#interruptResolvedRecord(fence.metaKey, record);
-			} else {
-				resolved = false;
+				this.#interruptResolvedRecord(fence.metaKey, record);
 			}
 		} else if (record?.terminationUnconfirmed === true) {
-			resolved = this.#clearPersistedUnconfirmedFlag(fence.metaKey, record);
+			this.#clearPersistedUnconfirmedFlag(fence.metaKey, record);
 		} else if (record) {
-			resolved = this.#interruptResolvedRecord(fence.metaKey, record);
+			this.#interruptResolvedRecord(fence.metaKey, record);
 		}
-		if (resolved && this.#producerFences.get(key) === fence) this.#producerFences.delete(key);
+		if (this.#producerFences.get(key) === fence) this.#producerFences.delete(key);
 	}
 
 	#markUnconfirmedProducer(record: AgyOperationRecord, child: AgySpawnedProcess): void {
@@ -2345,13 +2222,8 @@ export class AgySessionPort implements SessionPort {
 	#resolveLiveChildFence(key: string, fence: ProducerFence): void {
 		if (this.#producerFences.get(key) !== fence) return;
 		fence.childExited = true;
-		if (fence.metaKey === undefined) {
-			this.#completeProducerFenceResolution(key, fence);
-			return;
-		}
-		const read = this.#readPersistedOperationAtKey(fence.metaKey);
-		if (!read.ok) return;
-		this.#completeProducerFenceResolution(key, fence, read.record ?? null);
+		const persisted = fence.metaKey === undefined ? undefined : this.#readPersistedOperationAtKey(fence.metaKey);
+		this.#completeProducerFenceResolution(key, fence, persisted);
 	}
 
 	#sessionProducerFence(sessionId: string): ProducerFence | undefined {
@@ -2839,7 +2711,7 @@ export class AgySessionPort implements SessionPort {
 					record.terminalAt = this.#now();
 					for (const frame of translator.push({
 						event: "result",
-						conversationId: this.#getAgyConversationIdBestEffort(record.sessionId) ?? "",
+						conversationId: this.#getAgyConversationId(record.sessionId) ?? "",
 						status: "SUCCESS",
 						response: accumulatedResponse,
 					})) {
@@ -2852,7 +2724,7 @@ export class AgySessionPort implements SessionPort {
 					record.errorMessage = sanitizeDiagnostic(stderrText) || `agy exited with code ${exitCode}`;
 					for (const frame of translator.push({
 						event: "result",
-						conversationId: this.#getAgyConversationIdBestEffort(record.sessionId) ?? "",
+						conversationId: this.#getAgyConversationId(record.sessionId) ?? "",
 						status: "ERROR",
 						response: "",
 						error: record.errorMessage,
@@ -2871,7 +2743,7 @@ export class AgySessionPort implements SessionPort {
 					sanitizeDiagnostic(error instanceof Error ? error.message : String(error)) || "agy stream error";
 				for (const frame of translator.push({
 					event: "result",
-					conversationId: this.#getAgyConversationIdBestEffort(record.sessionId) ?? "",
+					conversationId: this.#getAgyConversationId(record.sessionId) ?? "",
 					status: "ERROR",
 					response: "",
 					error: record.errorMessage,
@@ -3168,7 +3040,7 @@ export class AgySessionPort implements SessionPort {
 			} finally {
 				// stdout EOF/error does not guarantee the subprocess exited; retire the worker
 				// and retain the session fence until its exit is confirmed.
-				const conversationId = this.#getAgyConversationIdBestEffort(worker.sessionId) ?? "";
+				const conversationId = this.#getAgyConversationId(worker.sessionId) ?? "";
 				await this.#terminatePersistentWorker(worker, worker.activeTurn?.op);
 				const turn = worker.activeTurn;
 				if (turn && !turn.sawResult) {
@@ -3232,17 +3104,9 @@ export class AgySessionPort implements SessionPort {
 		}
 		if (event.event === "result") {
 			turn.sawResult = true;
-			try {
-				this.#finalizeFromResult(turn.op, event, turn.lastText);
-			} catch (error) {
-				if (!this.#database.core.closed)
-					this.#log?.(
-						`agy_persistent_finalize_failed session=${worker.sessionId} opRef=${turn.op.opRef} detail=${sanitizeDiagnostic(error instanceof Error ? error.message : String(error))}`,
-					);
-			} finally {
-				worker.activeTurn = undefined;
-				turn.resolveTurn();
-			}
+			this.#finalizeFromResult(turn.op, event, turn.lastText);
+			worker.activeTurn = undefined;
+			turn.resolveTurn();
 		}
 	}
 
@@ -3367,11 +3231,7 @@ export class AgySessionPort implements SessionPort {
 		let priorRaw: string | undefined;
 		try {
 			priorRaw = this.#database.core.metaGet(pendingKey);
-		} catch (error) {
-			if (!this.#database.core.closed)
-				this.#log?.(
-					`agy_pending_sample_read_failed session=${sessionId} detail=${sanitizeDiagnostic(error instanceof Error ? error.message : String(error))}`,
-				);
+		} catch {
 			return false;
 		}
 		const prior = parseAgyCompactionSampleState(priorRaw);
@@ -3382,11 +3242,7 @@ export class AgySessionPort implements SessionPort {
 				serializeAgyCompactionSampleState({ bytes: prior.bytes + bytes, unmeasured: prior.unmeasured }),
 			);
 			return true;
-		} catch (error) {
-			if (!this.#database.core.closed)
-				this.#log?.(
-					`agy_pending_sample_write_failed session=${sessionId} detail=${sanitizeDiagnostic(error instanceof Error ? error.message : String(error))}`,
-				);
+		} catch {
 			return false;
 		}
 	}
@@ -3405,26 +3261,17 @@ export class AgySessionPort implements SessionPort {
 			record.sampleSettled = true;
 			return;
 		}
-		for (let attempt = 0; attempt < 3 && !record.sampleSettled; attempt++) {
-			let pendingRaw: string | undefined;
-			try {
-				pendingRaw = this.#database.core.metaGet(agyCompactionSamplePendingKey(record.sessionId));
-			} catch (error) {
-				if (this.#database.core.closed) {
-					record.sampleSettled = true;
-					return;
-				}
-				this.#log?.(
-					`agy_pending_sample_read_failed session=${record.sessionId} detail=${sanitizeDiagnostic(error instanceof Error ? error.message : String(error))}`,
-				);
-				continue;
-			}
-			if (pendingRaw === undefined) {
-				record.sampleSettled = true;
-				return;
-			}
-			record.sampleSettled = this.#accumulateUnsampledTurnBytes(record);
+		let pendingRaw: string | undefined;
+		try {
+			pendingRaw = this.#database.core.metaGet(agyCompactionSamplePendingKey(record.sessionId));
+		} catch {
+			return;
 		}
+		if (pendingRaw === undefined) {
+			record.sampleSettled = true;
+			return;
+		}
+		record.sampleSettled = this.#accumulateUnsampledTurnBytes(record);
 	}
 
 	#finalizeFromResult(
@@ -3444,45 +3291,29 @@ export class AgySessionPort implements SessionPort {
 		}
 		if (event.usage?.totalTokens !== undefined) {
 			const pendingKey = agyCompactionSamplePendingKey(record.sessionId);
-			let pendingRaw: string | undefined;
-			try {
-				pendingRaw = this.#database.core.metaGet(pendingKey);
-			} catch (error) {
-				if (this.#database.core.closed) {
-					record.sampleSettled = true;
-					return;
-				}
-				this.#log?.(
-					`agy_pending_sample_read_failed session=${record.sessionId} detail=${sanitizeDiagnostic(error instanceof Error ? error.message : String(error))}`,
-				);
-				// Leave the sample unsettled so the finalizer retries accumulation.
-				return;
-			}
-			const pendingState = parseAgyCompactionSampleState(pendingRaw);
+			const pendingState = parseAgyCompactionSampleState(this.#database.core.metaGet(pendingKey));
 			if (pendingState === undefined) {
 				record.contextUsage = { percent: 0, tokens: event.usage.totalTokens };
 				record.sampleSettled = true;
-				this.#persistOp(record, { bestEffort: true });
-				return;
+			} else {
+				const currentBytes = this.#trackedTurnBytes(record, event.response ?? "");
+				const turnTokensAdded = estimateAgyTurnTokensFromBytes(pendingState.bytes + currentBytes);
+				record.contextUsage = {
+					percent: 0,
+					tokens: event.usage.totalTokens,
+					...(turnTokensAdded === 0 ? {} : { turnTokensAdded }),
+					...(pendingState.unmeasured ? { turnGrowthUnmeasured: true } : {}),
+				};
+				record.sampleSettled = true;
+				if (this.#persistOp(record, { bestEffort: true, atomicMetaDeleteKey: pendingKey })) return;
+				// The corrected reading did not become durable: keep the marker and
+				// carry this turn's growth forward with the retained accumulator.
+				delete record.contextUsage;
+				record.sampleSettled = this.#accumulatePendingSampleBytes(record.sessionId, currentBytes);
 			}
-			const currentBytes = this.#trackedTurnBytes(record, event.response ?? "");
-			const turnTokensAdded = estimateAgyTurnTokensFromBytes(pendingState.bytes + currentBytes);
-			record.contextUsage = {
-				percent: 0,
-				tokens: event.usage.totalTokens,
-				...(turnTokensAdded === 0 ? {} : { turnTokensAdded }),
-				...(pendingState.unmeasured ? { turnGrowthUnmeasured: true } : {}),
-			};
-			record.sampleSettled = true;
-			if (this.#persistOp(record, { bestEffort: true, atomicMetaDeleteKey: pendingKey })) return;
-			// The corrected reading did not become durable: keep the marker and
-			// carry this turn's growth forward with the retained accumulator.
-			delete record.contextUsage;
-			record.sampleSettled = this.#accumulatePendingSampleBytes(record.sessionId, currentBytes);
-			this.#persistOp(record, { bestEffort: true });
-			return;
+		} else {
+			record.sampleSettled = this.#accumulateUnsampledTurnBytes(record, event.response ?? "");
 		}
-		record.sampleSettled = this.#accumulateUnsampledTurnBytes(record, event.response ?? "");
 		this.#persistOp(record, { bestEffort: true });
 	}
 }
