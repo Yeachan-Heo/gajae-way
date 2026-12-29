@@ -55,7 +55,7 @@ Each monitor retains up to 4,096 confirmed origin/fact pairs across all targets,
 - `queue` (default) admits it behind the predecessor. A monitor slower than its cadence then stacks up and its later reports describe old state.
 - `skip` records the fire as the terminal stage `skipped`, naming the in-flight predecessor (`skippedBy` in `monitors inspect`). It never authors, never retries, and writes no `monitor_failures` row: losing the slot is a scheduling outcome, not an error. A skipped cron slot stays claimed, so restart catch-up does not replay it. Use `skip` for watchdogs whose report is only worth reading while it is current.
 
-`burstPolicy` is separate: it only merges fires that arrive within the same 250 ms admission window. It has no effect on a fire that lands while a previous turn is still running.
+`burstPolicy` is separate: it has no effect on a fire that lands while a previous turn is still running. During ordinary burst admission it only merges fires that arrive within the same 250 ms admission window; dedupe cron catch-up is separate and admits only the newest missed scheduled slot, recording older due slots as skipped.
 
 The four trigger kinds are:
 

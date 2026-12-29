@@ -2420,6 +2420,70 @@ describe("durable cron slot catch-up (#157)", () => {
 		).toBe(true);
 	});
 
+	test("startup recovery coalesces base-admitted dedupe slots to the newest and preserves dispatched evidence", async () => {
+		const hourStart = Math.floor(Date.now() / 3_600_000) * 3_600_000;
+		const clock = hourStart + 5 * 60_000;
+		const prompts: string[][] = [];
+		const {
+			database: db,
+			registry,
+			propagator,
+		} = await harness(
+			async (_id, text) => {
+				const events = eventsFromPrompt(text);
+				prompts.push(events.map(({ eventId }) => eventId));
+				return JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "recovered dedupe slot" })));
+			},
+			{ now: () => clock },
+		);
+		const monitor = registry.add({
+			name: "dedupe recovery",
+			trigger: { kind: "cron", schedule: "0 * * * *" },
+			eventTypes: ["memory.canonicalize"],
+			burstPolicy: "dedupe",
+			enabled: true,
+		});
+		backdateMonitor(db, monitor.monitorId, new Date(hourStart - 3 * 3_600_000 + 15 * 60_000));
+		const seeded = [hourStart - 2 * 3_600_000, hourStart - 3_600_000, hourStart].map((slotMs) => ({
+			eventId: crypto.randomUUID(),
+			slotAt: new Date(slotMs).toISOString(),
+		}));
+		// Base admitted several due slots before their 250 ms burst timer ran.
+		db.transaction((tx) => {
+			for (const { eventId, slotAt } of seeded) {
+				expect(
+					db.monitors.slotClaimWithEvent(tx, {
+						monitorId: monitor.monitorId,
+						slotAt,
+						eventId,
+						eventType: "memory.canonicalize",
+						payloadJson: JSON.stringify({ at: slotAt }),
+					}),
+				).toEqual({ admitted: true, skippedBy: undefined });
+			}
+		});
+		const oldest = seeded[0]!;
+		const middle = seeded[1]!;
+		const newest = seeded[2]!;
+		// The oldest row has a live dispatch lease, so recovery preserves it as
+		// possible evidence of an existing dispatch instead of superseding it.
+		expect(acquireLease(db, oldest.eventId, "other-process", "evidence-lease", 60_000, clock)).toBe(true);
+		const runtime = new MonitorRuntime({} as never, registry, propagator, { now: () => new Date(clock) });
+		await runtime.start();
+		await runtime.stop();
+		await propagator.reconcile();
+		expect(prompts).toEqual([[newest.eventId]]);
+		expect(
+			db.monitors.eventRows(monitor.monitorId, "oldest").map((row) => [row.event_id, row.stage, row.skipped_by]),
+		).toEqual([
+			[oldest.eventId, "admitted", null],
+			[middle.eventId, "skipped", newest.eventId],
+			[newest.eventId, "authored_no_delivery", null],
+		]);
+		expect(db.monitors.failure(middle.eventId)).toBeUndefined();
+		expect(db.monitors.skippedSlotWindow(newest.eventId)).toEqual({ oldest: middle.slotAt, count: 1 });
+	});
+
 	test("age/count skips advance a durable cursor and are exposed without recounting", async () => {
 		const fixture = await cronMonitor("0 * * * *", at(23, 30, 26));
 		const policy = { maxSlots: 3, maxAgeMs: 6 * 60 * 60 * 1000 };
