@@ -38,10 +38,10 @@ Slack / Discord / Telegram  (multi-person channels, threads, DMs)
 │  • Plain-Markdown memory ($GAJAEWAY_HOME/memory) + cron monitors   │
 └───────────────────────────────┬────────────────────────────────────┘
                                 │  Pluggable SessionPort + BrokerAuthority
-                ┌───────────────┴───────────────┐
-                ▼                               ▼
-           GJC Runtime                 Antigravity CLI (agy)
-        (engine: "gjc")                   (engine: "agy")
+          ┌─────────────────────┼─────────────────────┐
+          ▼                     ▼                     ▼
+     GJC Runtime      Antigravity CLI (agy)    Claude Code / Codex
+   (engine: "gjc")       (engine: "agy")            (planned)
 ```
 
 ## Why gajae-way
@@ -49,7 +49,7 @@ Slack / Discord / Telegram  (multi-person channels, threads, DMs)
 - **Built for busy team chat, not 1:1 demos.** Every DM, channel, and thread is an isolated `origin` (`platform/kind/conversationId`) with its own session and epoch. Rapid-fire messages are serialized without race conditions, duplicate context is skipped, and opened channels let the agent choose **silence over noise**.
 - **Work-first, never chat-blocked.** Conversational turns stay responsive while real coding tasks run in dedicated **background `work` lanes** (isolated git worktrees with durable job, attempt, and report provenance). Working status appears quietly as **reaction-gradient presence** on the message — never "Reading file..." narration spam.
 - **Memory you can `cat` and `git diff`.** Identity (`SOUL.md`, `USER.md`, `AGENTS.md`) and long-term memory live in plain Markdown under `$GAJAEWAY_HOME/memory` — no opaque vector store you have to blindly trust. Built-in **cron and event monitors** let the agent canonicalize and audit its own memory, watch PR backlogs, and speak up only when something actually needs attention.
-- **Portable agent backend (`gjc` ↔ `agy`).** Your agent's soul, memory, channels, monitors, and delivery ledger belong to the gateway — not the underlying CLI harness. Swap engines with `gajaeway-gateway cutover` and keep your resident teammate intact.
+- **Portable agent backend (`gjc` ↔ `agy`, with Claude Code & Codex planned).** Your employee's soul, memory, channels, monitors, and delivery ledger belong to the gateway — not the underlying CLI harness. Swap engines with `gajaeway-gateway cutover` and keep your resident teammate intact.
 - **Crash-safe delivery, not hoped-for webhooks.** Every reply is recorded in SQLite before it goes out. After a crash, a send whose outcome was uncertain is reissued and *visibly labeled a duplicate* instead of quietly pretending nothing happened.
 - **Single binaries, zero infra stack.** `bun run build` emits 6 standalone executables. One SQLite database, one Markdown directory, `launchd`/`systemd` — no Docker, Redis, or Postgres required.
 
@@ -61,7 +61,7 @@ Slack / Discord / Telegram  (multi-person channels, threads, DMs)
 | **Multi-user chaos** | Overlapping turns & reply spam | Not chat-native | **Origin-isolated turns, burst serialization & silence rules** |
 | **Coding work** | Blocks chat or fills context | Isolated tasks, weak chat continuity | **Chat persona + background git worktree `work` lanes** |
 | **Memory** | Ephemeral or opaque vector DB | Task-scoped context | **Plain Markdown (`cat`/`grep`/`git`) + self-audit monitors** |
-| **Backend portability** | Locked to one loop/harness | Single-vendor SaaS | **Pluggable runtime (`gjc` ↔ `agy` via `cutover`)** |
+| **Backend portability** | Locked to one loop/harness | Single-vendor SaaS | **Pluggable runtime (`gjc`, `agy`; Claude Code & Codex planned)** |
 | **Operations** | Script stack / external DBs | Hosted only | **Standalone compiled binaries + SQLite** |
 
 ## Portable Backend: Swap the Brain, Keep the Agent

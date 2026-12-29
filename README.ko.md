@@ -38,10 +38,10 @@ Slack / Discord / Telegram  (다중 발화 팀 채널, 스레드, DM)
 │  • 평문 마크다운 메모리 ($GAJAEWAY_HOME/memory) + 크론 모니터      │
 └───────────────────────────────┬────────────────────────────────────┘
                                 │  교체 가능한 SessionPort + BrokerAuthority
-                ┌───────────────┴───────────────┐
-                ▼                               ▼
-           GJC 런타임                 Antigravity CLI (agy)
-        (engine: "gjc")                   (engine: "agy")
+          ┌─────────────────────┼─────────────────────┐
+          ▼                     ▼                     ▼
+     GJC 런타임       Antigravity CLI (agy)    Claude Code / Codex
+   (engine: "gjc")       (engine: "agy")           (지원 예정)
 ```
 
 ## 무엇이 다른가
@@ -49,7 +49,7 @@ Slack / Discord / Telegram  (다중 발화 팀 채널, 스레드, DM)
 - **1:1 데모가 아닌, 시끄러운 팀 채팅을 전제로 한 턴 엔진.** 모든 DM·채널·스레드는 독립된 `origin`(`platform/kind/conversationId`)과 세션 epoch을 가집니다. 연타나 동시 입력이 들어와도 레이스 컨디션 없이 직렬화하고 중복 컨텍스트를 건너뛰며, 열린 채널에서도 **소음보다 침묵을 선택**할 줄 압니다.
 - **채팅을 막지 않는 Work-first 워크레인.** 대화 페르소나 세션과 실제 코딩 작업(**격리된 git worktree 기반 `work` 레인**)이 분리되어 있습니다. 작업 진행 상황은 "파일 읽는 중..." 같은 나레이션 스팸 대신 **이모지 리액션(reaction-gradient)**으로 조용히 표시합니다.
 - **`cat`과 `git diff`로 읽는 영속 메모리.** 정체성(`SOUL.md`, `USER.md`, `AGENTS.md`)과 장기 기억이 `$GAJAEWAY_HOME/memory` 아래 평문 Markdown으로 저장됩니다. 내장 **크론·이벤트 모니터**가 스스로 기억을 정제·감사하고, PR 백로그를 감시하다가 이상이 있을 때만 보고합니다.
-- **Portable Backend (`gjc` ↔ `agy`).** 기억·채널·모니터·전송 원장은 전부 게이트웨이가 소유합니다. `gajaeway-gateway cutover` 한 번으로 밑단 코딩 런타임만 교체해도 기존 에이전트의 정체성과 기억이 그대로 이어집니다.
+- **Portable Backend (`gjc` ↔ `agy`, Claude Code · Codex 지원 예정).** 기억·채널·모니터·전송 원장은 전부 게이트웨이가 소유합니다. `gajaeway-gateway cutover` 한 번으로 밑단 코딩 런타임만 교체해도 기존 직원의 정체성과 기억이 그대로 이어집니다.
 - **기대가 아닌 원장 기반 전송 보장.** 모든 응답은 발송 전 SQLite 아웃박스에 기록됩니다. 크래시 후 전송 여부가 불확실한 메시지는 조용히 덮지 않고 *중복 경고를 명시해* 재발송합니다.
 - **인프라 스택 없는 단일 바이너리.** `bun run build`로 6개 단독 실행 바이너리를 빌드합니다. SQLite 파일 1개와 Markdown 디렉토리만으로 `launchd`/`systemd`에 바로 올릴 수 있습니다(Docker·Redis·Postgres 불필요).
 
@@ -61,7 +61,7 @@ Slack / Discord / Telegram  (다중 발화 팀 채널, 스레드, DM)
 | **다중 발화 / 연타** | 응답 겹침 · 중복 발화 잦음 | 채팅 네이티브 아님 | **origin별 턴 직렬화 · 중복 스킵 · 침묵 판단** |
 | **코딩 작업** | 대화 세션에서 같이 돌다 막힘 | 격리 컨테이너 (대화 연속성 약함) | **대화 페르소나 + 백그라운드 git worktree `work` 레인** |
 | **메모리** | 세션 휘발 또는 블랙박스 벡터 DB | 작업 단위 단기 컨텍스트 | **평문 Markdown (`cat`/`git`) + 자가정리 크론 모니터** |
-| **백엔드 이식성** | 자체 루프 또는 단일 하네스 고정 | 단일 벤더 SaaS | **교체 가능한 백엔드 (`gjc` ↔ `agy` 무손실 `cutover`)** |
+| **백엔드 이식성** | 자체 루프 또는 단일 하네스 고정 | 단일 벤더 SaaS | **교체 가능한 백엔드 (`gjc` · `agy`, Claude Code · Codex 예정)** |
 | **운영 인프라** | Python 스택 / 외부 DB | 클라우드 종속 | **단일 컴파일 바이너리 + SQLite** |
 
 ## Portable Backend: 뇌만 바꾸고 에이전트는 유지하기
