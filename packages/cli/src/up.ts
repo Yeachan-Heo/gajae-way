@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { openSync } from "node:fs";
 import { access, chmod, constants as fsConstants, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
+import { tryLockFile } from "@gajae-gateway/home";
 import { GajaewayClient } from "@gajae-gateway/sdk";
 import { enabledAdapters, type RunSetupOptions, runSetup, SETUP_ENGINES, type SetupEngine, SetupError } from "./setup";
 import { type RunSpawnOptions, runSpawn } from "./spawn";
@@ -70,6 +71,10 @@ export interface UpOptions extends Omit<RunSetupOptions, "home"> {
 	readonly verifyProcess?: (proc: TrackedUpProcess) => Promise<boolean> | boolean;
 	/** Test seam for sleeping. */
 	readonly sleep?: (ms: number) => Promise<void>;
+	/** Max ms to wait for another up/down holding the home lifecycle lock (default 60,000). */
+	readonly lockTimeoutMs?: number;
+	/** Poll interval while waiting for the home lifecycle lock (default 100ms). */
+	readonly lockPollIntervalMs?: number;
 }
 
 export interface DownOptions {
@@ -90,6 +95,10 @@ export interface DownOptions {
 	readonly pollIntervalMs?: number;
 	/** Test seam for sleeping while waiting for process exit. */
 	readonly sleep?: (ms: number) => Promise<void>;
+	/** Max ms to wait for another up/down holding the home lifecycle lock (default 60,000). */
+	readonly lockTimeoutMs?: number;
+	/** Poll interval while waiting for the home lifecycle lock (default 100ms). */
+	readonly lockPollIntervalMs?: number;
 }
 
 export interface DownResult {
@@ -113,6 +122,22 @@ const DEFAULT_BROKER_SETTLE_MS = 800;
 const DEFAULT_POLL_INTERVAL_MS = 250;
 /** `gajaeway down` waits this long for signaled processes to exit (broker shutdown grace is 20s). */
 const DEFAULT_DOWN_STOP_TIMEOUT_MS = 30_000;
+/** Longer than the worst-case `down` hold so a queued operation waits instead of timing out. */
+const DEFAULT_LIFECYCLE_LOCK_TIMEOUT_MS = 60_000;
+const DEFAULT_LIFECYCLE_LOCK_POLL_INTERVAL_MS = 100;
+const UP_LIFECYCLE_LOCK_FILENAME = "lifecycle.lock";
+const UP_LIFECYCLE_LOCK_OWNER_FILENAME = "lifecycle.lock.owner";
+
+interface LifecycleLockOwner {
+	readonly pid: number;
+	readonly operation: "up" | "down";
+	readonly startedAt: string;
+	readonly startIdentity?: string;
+}
+
+interface LifecycleLock extends AsyncDisposable {
+	release(): Promise<void>;
+}
 
 export function parseUpArgs(args: readonly string[]): ParsedUpArgs {
 	let engine: SetupEngine | undefined;
@@ -319,6 +344,111 @@ async function readTrackedPids(home: string): Promise<TrackedUpProcess[]> {
 	}
 }
 
+async function readLifecycleLockOwner(ownerPath: string): Promise<LifecycleLockOwner | undefined> {
+	try {
+		const parsed = JSON.parse(await readFile(ownerPath, "utf8")) as {
+			pid?: unknown;
+			operation?: unknown;
+			startedAt?: unknown;
+			startIdentity?: unknown;
+		};
+		if (
+			typeof parsed.pid === "number" &&
+			Number.isSafeInteger(parsed.pid) &&
+			parsed.pid > 1 &&
+			(parsed.operation === "up" || parsed.operation === "down") &&
+			typeof parsed.startedAt === "string" &&
+			(parsed.startIdentity === undefined || typeof parsed.startIdentity === "string")
+		) {
+			return {
+				pid: parsed.pid,
+				operation: parsed.operation,
+				startedAt: parsed.startedAt,
+				...(parsed.startIdentity !== undefined ? { startIdentity: parsed.startIdentity } : {}),
+			};
+		}
+	} catch {
+		// Missing or malformed owner metadata is diagnostic only.
+	}
+	return undefined;
+}
+
+async function writeLifecycleLockOwner(ownerPath: string, owner: LifecycleLockOwner): Promise<void> {
+	const tmp = join(dirname(ownerPath), `.${basename(ownerPath)}.tmp-${randomUUID()}`);
+	try {
+		await writeFile(tmp, `${JSON.stringify(owner)}\n`, { mode: 0o600 });
+		await chmod(tmp, 0o600);
+		await rename(tmp, ownerPath);
+	} catch (error) {
+		await rm(tmp, { force: true }).catch(() => {});
+		throw error;
+	}
+}
+
+async function lifecycleLockOwnerAlive(owner: LifecycleLockOwner): Promise<boolean> {
+	if (!owner.startIdentity) return false;
+	try {
+		const current = await readProcessStartIdentity(owner.pid);
+		if (!current || current !== owner.startIdentity) return false;
+		return !(await isLinuxZombie(owner.pid));
+	} catch {
+		return false;
+	}
+}
+
+async function acquireLifecycleLock(
+	home: string,
+	operation: "up" | "down",
+	options: { readonly timeoutMs?: number; readonly pollIntervalMs?: number } = {},
+): Promise<LifecycleLock> {
+	const timeoutMs = Math.max(0, options.timeoutMs ?? DEFAULT_LIFECYCLE_LOCK_TIMEOUT_MS);
+	const pollIntervalMs = Math.max(1, options.pollIntervalMs ?? DEFAULT_LIFECYCLE_LOCK_POLL_INTERVAL_MS);
+	const lockPath = join(home, UP_LIFECYCLE_LOCK_FILENAME);
+	const ownerPath = join(home, UP_LIFECYCLE_LOCK_OWNER_FILENAME);
+	await mkdir(home, { recursive: true, mode: 0o700 });
+	await chmod(home, 0o700);
+	const deadline = Date.now() + timeoutMs;
+	for (;;) {
+		const fileLock = await tryLockFile(lockPath);
+		if (fileLock) {
+			let released = false;
+			const release = async () => {
+				if (released) return;
+				released = true;
+				try {
+					await rm(ownerPath, { force: true });
+				} finally {
+					await fileLock.release();
+				}
+			};
+			try {
+				const startIdentity = await readProcessStartIdentity(process.pid);
+				await writeLifecycleLockOwner(ownerPath, {
+					pid: process.pid,
+					operation,
+					startedAt: new Date().toISOString(),
+					...(startIdentity !== undefined ? { startIdentity } : {}),
+				});
+			} catch (error) {
+				released = true;
+				await fileLock.release().catch(() => {});
+				throw error;
+			}
+			return { release, [Symbol.asyncDispose]: release };
+		}
+		const remainingMs = deadline - Date.now();
+		if (remainingMs <= 0) {
+			const owner = await readLifecycleLockOwner(ownerPath);
+			const holder =
+				owner && (await lifecycleLockOwnerAlive(owner))
+					? `another gajaeway ${owner.operation} is in progress for home=${home} (pid=${owner.pid} since=${owner.startedAt})`
+					: `another gajaeway up or down is in progress for home=${home} (lock=${lockPath})`;
+			throw new Error(`gajaeway lifecycle lock timed out after ${timeoutMs}ms waiting for ${holder}`);
+		}
+		await new Promise<void>((resolveDelay) => setTimeout(resolveDelay, Math.min(pollIntervalMs, remainingMs)));
+	}
+}
+
 function parseLinuxStartTime(stat: string): string | undefined {
 	const closingParen = stat.lastIndexOf(")");
 	if (closingParen < 0) return undefined;
@@ -505,134 +635,140 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 	const socket = options.socket ?? join(options.home, "gateway.sock");
 	const adapters = await enabledAdapters(options.home);
 
-	if (await probeGateway(socket)) {
-		log("✓ gajae-way is already running.");
-		if (adapters.length > 0) log(`✓ Enabled adapters: ${adapters.join(", ")}`);
+	const lock = await acquireLifecycleLock(options.home, "up", {
+		timeoutMs: options.lockTimeoutMs,
+		pollIntervalMs: options.lockPollIntervalMs,
+	});
+	try {
+		if (await probeGateway(socket)) {
+			log("✓ gajae-way is already running.");
+			if (adapters.length > 0) log(`✓ Enabled adapters: ${adapters.join(", ")}`);
+			log("\nNext:");
+			log("  • Mention your employee in Slack, Discord, or Telegram");
+			log("  • Check status: gajaeway status");
+			log("  • Local chat:   gajaeway chat");
+			log("  • Stop stack:   gajaeway down");
+			return { alreadyRunning: true, ranSetup, ranSpawn, adapters, logsDir, gatewayBinary };
+		}
+
+		await mkdir(logsDir, { recursive: true, mode: 0o700 });
+		await chmod(logsDir, 0o700);
+
+		const childEnv: NodeJS.ProcessEnv = { ...env, GAJAEWAY_HOME: options.home };
+		// Reconcile any surviving detached processes (e.g. broker/adapters still alive after a daemon crash)
+		// so restarting the stack never drops ownership or spawns duplicates of already-running roles.
+		const trackedByRole = new Map<string, TrackedUpProcess>();
+		let discardedStale = false;
+		for (const prev of await readTrackedPids(options.home)) {
+			if (await verifyProcess(prev)) {
+				trackedByRole.set(prev.role, prev);
+			} else {
+				discardedStale = true;
+			}
+		}
+		if (discardedStale) {
+			await persistTrackedPids(options.home, [...trackedByRole.values()]);
+		}
+
+		const recordTracked = async (role: string, pid: number, cmd: string): Promise<void> => {
+			const startIdentity = await readStartIdentity(pid);
+			trackedByRole.set(role, {
+				role,
+				pid,
+				cmd,
+				startedAt: new Date().toISOString(),
+				...(startIdentity !== undefined ? { startIdentity } : {}),
+			});
+			await persistTrackedPids(options.home, [...trackedByRole.values()]);
+		};
+
+		log("Starting broker, gateway daemon, and adapters...");
+		if (!trackedByRole.has("broker")) {
+			const brokerPid = await spawnDetached({
+				cmd: gatewayBinary,
+				args: ["broker"],
+				env: childEnv,
+				logPath: join(logsDir, "broker.log"),
+				cwd,
+			});
+			if (brokerPid !== undefined) {
+				await recordTracked("broker", brokerPid, gatewayBinary);
+			}
+			if (brokerSettleMs > 0) await sleep(brokerSettleMs);
+		}
+
+		if (!trackedByRole.has("daemon")) {
+			const daemonPid = await spawnDetached({
+				cmd: gatewayBinary,
+				args: ["daemon"],
+				env: childEnv,
+				logPath: join(logsDir, "daemon.log"),
+				cwd,
+			});
+			if (daemonPid !== undefined) {
+				await recordTracked("daemon", daemonPid, gatewayBinary);
+			}
+		}
+
+		const deadline = Date.now() + timeoutMs;
+		let ready = false;
+		while (Date.now() <= deadline) {
+			if (await probeGateway(socket)) {
+				ready = true;
+				break;
+			}
+			if (Date.now() >= deadline) break;
+			await sleep(Math.min(pollIntervalMs, Math.max(0, deadline - Date.now())));
+		}
+
+		if (!ready) {
+			throw new SetupError(
+				`gateway daemon did not become ready within ${timeoutMs}ms; inspect ${join(logsDir, "broker.log")} and ${join(logsDir, "daemon.log")} (run \`gajaeway down\` to clean up detached processes)`,
+			);
+		}
+
+		for (const adapter of adapters) {
+			const role = `adapter-${adapter}`;
+			if (trackedByRole.has(role)) continue;
+			const adapterBin = await resolveGajaewayBinary(`gajaeway-${adapter}`, {
+				binDir,
+				env,
+				execPath: options.execPath,
+				cwd,
+			});
+			const adapterPid = await spawnDetached({
+				cmd: adapterBin,
+				args: [],
+				env: childEnv,
+				logPath: join(logsDir, `adapter-${adapter}.log`),
+				cwd,
+			});
+			if (adapterPid !== undefined) {
+				await recordTracked(role, adapterPid, adapterBin);
+			}
+		}
+		if (trackedByRole.size > 0) {
+			await persistTrackedPids(options.home, [...trackedByRole.values()]);
+		}
+
+		log("\n✓ gajae-way is up!");
+		log(`  Home:     ${options.home}`);
+		log(`  Logs:     ${logsDir}`);
+		if (adapters.length > 0) {
+			log(`  Adapters: ${adapters.join(", ")}`);
+		} else {
+			log("  Adapters: none configured yet (run `gajaeway setup --open` to connect Slack/Discord/Telegram)");
+		}
 		log("\nNext:");
 		log("  • Mention your employee in Slack, Discord, or Telegram");
 		log("  • Check status: gajaeway status");
 		log("  • Local chat:   gajaeway chat");
 		log("  • Stop stack:   gajaeway down");
-		return { alreadyRunning: true, ranSetup, ranSpawn, adapters, logsDir, gatewayBinary };
-	}
 
-	await mkdir(options.home, { recursive: true, mode: 0o700 });
-	await chmod(options.home, 0o700);
-	await mkdir(logsDir, { recursive: true, mode: 0o700 });
-	await chmod(logsDir, 0o700);
-
-	const childEnv: NodeJS.ProcessEnv = { ...env, GAJAEWAY_HOME: options.home };
-	// Reconcile any surviving detached processes (e.g. broker/adapters still alive after a daemon crash)
-	// so restarting the stack never drops ownership or spawns duplicates of already-running roles.
-	const trackedByRole = new Map<string, TrackedUpProcess>();
-	let discardedStale = false;
-	for (const prev of await readTrackedPids(options.home)) {
-		if (await verifyProcess(prev)) {
-			trackedByRole.set(prev.role, prev);
-		} else {
-			discardedStale = true;
-		}
+		return { alreadyRunning: false, ranSetup, ranSpawn, adapters, logsDir, gatewayBinary };
+	} finally {
+		await lock.release();
 	}
-	if (discardedStale) {
-		await persistTrackedPids(options.home, [...trackedByRole.values()]);
-	}
-
-	const recordTracked = async (role: string, pid: number, cmd: string): Promise<void> => {
-		const startIdentity = await readStartIdentity(pid);
-		trackedByRole.set(role, {
-			role,
-			pid,
-			cmd,
-			startedAt: new Date().toISOString(),
-			...(startIdentity !== undefined ? { startIdentity } : {}),
-		});
-		await persistTrackedPids(options.home, [...trackedByRole.values()]);
-	};
-
-	log("Starting broker, gateway daemon, and adapters...");
-	if (!trackedByRole.has("broker")) {
-		const brokerPid = await spawnDetached({
-			cmd: gatewayBinary,
-			args: ["broker"],
-			env: childEnv,
-			logPath: join(logsDir, "broker.log"),
-			cwd,
-		});
-		if (brokerPid !== undefined) {
-			await recordTracked("broker", brokerPid, gatewayBinary);
-		}
-		if (brokerSettleMs > 0) await sleep(brokerSettleMs);
-	}
-
-	if (!trackedByRole.has("daemon")) {
-		const daemonPid = await spawnDetached({
-			cmd: gatewayBinary,
-			args: ["daemon"],
-			env: childEnv,
-			logPath: join(logsDir, "daemon.log"),
-			cwd,
-		});
-		if (daemonPid !== undefined) {
-			await recordTracked("daemon", daemonPid, gatewayBinary);
-		}
-	}
-
-	const deadline = Date.now() + timeoutMs;
-	let ready = false;
-	while (Date.now() <= deadline) {
-		if (await probeGateway(socket)) {
-			ready = true;
-			break;
-		}
-		if (Date.now() >= deadline) break;
-		await sleep(Math.min(pollIntervalMs, Math.max(0, deadline - Date.now())));
-	}
-
-	if (!ready) {
-		throw new SetupError(
-			`gateway daemon did not become ready within ${timeoutMs}ms; inspect ${join(logsDir, "broker.log")} and ${join(logsDir, "daemon.log")} (run \`gajaeway down\` to clean up detached processes)`,
-		);
-	}
-
-	for (const adapter of adapters) {
-		const role = `adapter-${adapter}`;
-		if (trackedByRole.has(role)) continue;
-		const adapterBin = await resolveGajaewayBinary(`gajaeway-${adapter}`, {
-			binDir,
-			env,
-			execPath: options.execPath,
-			cwd,
-		});
-		const adapterPid = await spawnDetached({
-			cmd: adapterBin,
-			args: [],
-			env: childEnv,
-			logPath: join(logsDir, `adapter-${adapter}.log`),
-			cwd,
-		});
-		if (adapterPid !== undefined) {
-			await recordTracked(role, adapterPid, adapterBin);
-		}
-	}
-	if (trackedByRole.size > 0) {
-		await persistTrackedPids(options.home, [...trackedByRole.values()]);
-	}
-
-	log("\n✓ gajae-way is up!");
-	log(`  Home:     ${options.home}`);
-	log(`  Logs:     ${logsDir}`);
-	if (adapters.length > 0) {
-		log(`  Adapters: ${adapters.join(", ")}`);
-	} else {
-		log("  Adapters: none configured yet (run `gajaeway setup --open` to connect Slack/Discord/Telegram)");
-	}
-	log("\nNext:");
-	log("  • Mention your employee in Slack, Discord, or Telegram");
-	log("  • Check status: gajaeway status");
-	log("  • Local chat:   gajaeway chat");
-	log("  • Stop stack:   gajaeway down");
-
-	return { alreadyRunning: false, ranSetup, ranSpawn, adapters, logsDir, gatewayBinary };
 }
 
 /**
@@ -651,62 +787,70 @@ export async function runDown(options: DownOptions): Promise<DownResult> {
 	const stopTimeoutMs = Math.max(0, options.stopTimeoutMs ?? DEFAULT_DOWN_STOP_TIMEOUT_MS);
 	const pollIntervalMs = Math.max(1, options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS);
 
-	const daemonStopped = await shutdownGateway(socket);
-	const tracked = await readTrackedPids(options.home);
-	const signaled: TrackedUpProcess[] = [];
+	const lock = await acquireLifecycleLock(options.home, "down", {
+		timeoutMs: options.lockTimeoutMs,
+		pollIntervalMs: options.lockPollIntervalMs,
+	});
+	try {
+		const daemonStopped = await shutdownGateway(socket);
+		const tracked = await readTrackedPids(options.home);
+		const signaled: TrackedUpProcess[] = [];
 
-	// Stop adapters first, then daemon (fallback if socket already closed), then broker last.
-	const ordered = [
-		...tracked.filter((p) => p.role.startsWith("adapter-")),
-		...tracked.filter((p) => p.role === "daemon"),
-		...tracked.filter((p) => p.role === "broker"),
-	];
+		// Stop adapters first, then daemon (fallback if socket already closed), then broker last.
+		const ordered = [
+			...tracked.filter((p) => p.role.startsWith("adapter-")),
+			...tracked.filter((p) => p.role === "daemon"),
+			...tracked.filter((p) => p.role === "broker"),
+		];
 
-	for (const proc of ordered) {
-		if (!(await verifyProcess(proc))) continue;
-		try {
-			killPid(proc.pid, "SIGTERM");
-			signaled.push(proc);
-		} catch (error) {
-			const code = (error as NodeJS.ErrnoException | undefined)?.code;
-			if (code !== "ESRCH") throw error;
+		for (const proc of ordered) {
+			if (!(await verifyProcess(proc))) continue;
+			try {
+				killPid(proc.pid, "SIGTERM");
+				signaled.push(proc);
+			} catch (error) {
+				const code = (error as NodeJS.ErrnoException | undefined)?.code;
+				if (code !== "ESRCH") throw error;
+			}
 		}
-	}
 
-	// Wait for verified exit before dropping PID records so a following `up` cannot race a
-	// still-running broker/daemon that holds its lease. Unverified records are stale; records
-	// still verified alive at the bounded timeout stay tracked instead of being lost.
-	const pending = new Set(signaled);
-	const deadline = Date.now() + stopTimeoutMs;
-	while (pending.size > 0) {
-		for (const proc of pending) {
-			if (!(await verifyProcess(proc))) pending.delete(proc);
+		// Wait for verified exit before dropping PID records so a following `up` cannot race a
+		// still-running broker/daemon that holds its lease. Unverified records are stale; records
+		// still verified alive at the bounded timeout stay tracked instead of being lost.
+		const pending = new Set(signaled);
+		const deadline = Date.now() + stopTimeoutMs;
+		while (pending.size > 0) {
+			for (const proc of pending) {
+				if (!(await verifyProcess(proc))) pending.delete(proc);
+			}
+			if (pending.size === 0 || Date.now() >= deadline) break;
+			await sleep(Math.min(pollIntervalMs, Math.max(1, deadline - Date.now())));
 		}
-		if (pending.size === 0 || Date.now() >= deadline) break;
-		await sleep(Math.min(pollIntervalMs, Math.max(1, deadline - Date.now())));
+
+		const retainedPids = signaled.filter((p) => pending.has(p));
+		const stoppedPids = signaled.filter((p) => !pending.has(p));
+		await persistTrackedPids(options.home, retainedPids);
+
+		const stopped = [
+			daemonStopped ? "gateway daemon" : undefined,
+			...stoppedPids.map((p) => `${p.role} pid=${p.pid}`),
+		].filter(Boolean);
+
+		if (retainedPids.length > 0) {
+			if (stopped.length > 0) log(`✓ partially stopped (${stopped.join(", ")}).`);
+			log(
+				`⚠ gajaeway down timed out after ${stopTimeoutMs}ms waiting for exit: ${retainedPids
+					.map((p) => `${p.role} pid=${p.pid}`)
+					.join(", ")} (PID tracking retained).`,
+			);
+		} else if (stopped.length > 0) {
+			log(`✓ gajae-way stopped (${stopped.join(", ")}).`);
+		} else {
+			log("gajaeway does not appear to be running.");
+		}
+
+		return { daemonStopped, stoppedPids, retainedPids };
+	} finally {
+		await lock.release();
 	}
-
-	const retainedPids = signaled.filter((p) => pending.has(p));
-	const stoppedPids = signaled.filter((p) => !pending.has(p));
-	await persistTrackedPids(options.home, retainedPids);
-
-	const stopped = [
-		daemonStopped ? "gateway daemon" : undefined,
-		...stoppedPids.map((p) => `${p.role} pid=${p.pid}`),
-	].filter(Boolean);
-
-	if (retainedPids.length > 0) {
-		if (stopped.length > 0) log(`✓ partially stopped (${stopped.join(", ")}).`);
-		log(
-			`⚠ gajaeway down timed out after ${stopTimeoutMs}ms waiting for exit: ${retainedPids
-				.map((p) => `${p.role} pid=${p.pid}`)
-				.join(", ")} (PID tracking retained).`,
-		);
-	} else if (stopped.length > 0) {
-		log(`✓ gajae-way stopped (${stopped.join(", ")}).`);
-	} else {
-		log("gajaeway does not appear to be running.");
-	}
-
-	return { daemonStopped, stoppedPids, retainedPids };
 }

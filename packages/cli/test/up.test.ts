@@ -3,7 +3,21 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SetupError } from "../src/setup";
-import { parseUpArgs, resolveGajaewayBinary, runDown, runUp, type UpSpawnSpec } from "../src/up";
+import { parseUpArgs, resolveGajaewayBinary, runDown, runUp, type UpResult, type UpSpawnSpec } from "../src/up";
+
+async function readLines(stream: ReadableStream<Uint8Array>, count: number): Promise<string[]> {
+	const lines: string[] = [];
+	const decoder = new TextDecoder();
+	let buffer = "";
+	for await (const chunk of stream) {
+		buffer += decoder.decode(chunk);
+		const parts = buffer.split("\n");
+		buffer = parts.pop() ?? "";
+		lines.push(...parts);
+		if (lines.length >= count) break;
+	}
+	return lines;
+}
 
 describe("gajaeway up", () => {
 	const tempDirs: string[] = [];
@@ -668,5 +682,263 @@ describe("gajaeway up", () => {
 		expect(downRes.stoppedPids.map((p) => p.role)).toEqual(["adapter-slack", "broker"]);
 		expect(downRes.retainedPids).toEqual([]);
 		await expect(readFile(join(home, "up-pids.json"))).rejects.toMatchObject({ code: "ENOENT" });
+	});
+
+	test("serializes overlapping up invocations so broker and daemon are spawned once and tracked PIDs are preserved", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-overlap-"));
+		const binDir = await mkdtemp(join(tmpdir(), "gajaeway-up-overlap-bin-"));
+		tempDirs.push(home, binDir);
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		await mkdir(join(home, "workspace"), { recursive: true });
+		await writeFile(join(home, "workspace", "SOUL.md"), "# Existing\n");
+		await writeFile(join(binDir, "gajaeway-gateway"), "#!/bin/sh\n", { mode: 0o755 });
+
+		const spawned: UpSpawnSpec[] = [];
+		let nextPid = 40_000;
+		let secondUp: Promise<UpResult> | undefined;
+		const firstResult = await runUp(["--bin-dir", binDir], {
+			home,
+			brokerSettleMs: 0,
+			pollIntervalMs: 1,
+			lockPollIntervalMs: 1,
+			sleep: async () => {},
+			log: () => {},
+			probeGateway: async () => spawned.length >= 2,
+			spawnDetached: async (spec) => {
+				const pid = ++nextPid;
+				spawned.push(spec);
+				if (spawned.length === 1) {
+					secondUp = runUp(["--bin-dir", binDir], {
+						home,
+						brokerSettleMs: 0,
+						pollIntervalMs: 1,
+						lockPollIntervalMs: 1,
+						sleep: async () => {},
+						log: () => {},
+						probeGateway: async () => spawned.length >= 2,
+						spawnDetached: (nestedSpec) => {
+							const nestedPid = ++nextPid;
+							spawned.push(nestedSpec);
+							return nestedPid;
+						},
+					});
+					// Give the overlapping invocation time to reach the lifecycle lock while
+					// this invocation still holds it before its broker PID is persisted.
+					await Bun.sleep(100);
+				}
+				return pid;
+			},
+		});
+		if (!secondUp) throw new Error("expected overlapping up invocation");
+		const secondResult = await secondUp;
+
+		expect(firstResult.alreadyRunning).toBe(false);
+		expect(secondResult.alreadyRunning).toBe(true);
+		expect(spawned.map((spec) => spec.args[0])).toEqual(["broker", "daemon"]);
+		const saved = JSON.parse(await readFile(join(home, "up-pids.json"), "utf8")) as {
+			processes: Array<{ role: string; pid: number }>;
+		};
+		expect(saved.processes.map((proc) => [proc.role, proc.pid])).toEqual([
+			["broker", 40_001],
+			["daemon", 40_002],
+		]);
+	});
+
+	test("serializes up and down so down waits for an in-progress up before stopping the stack", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-down-overlap-"));
+		const binDir = await mkdtemp(join(tmpdir(), "gajaeway-up-down-overlap-bin-"));
+		tempDirs.push(home, binDir);
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		await mkdir(join(home, "workspace"), { recursive: true });
+		await writeFile(join(home, "workspace", "SOUL.md"), "# Existing\n");
+		await writeFile(join(binDir, "gajaeway-gateway"), "#!/bin/sh\n", { mode: 0o755 });
+
+		const events: string[] = [];
+		let nextPid = 41_000;
+		let probes = 0;
+		let readyEnteredResolve!: () => void;
+		const readyEntered = new Promise<void>((resolve) => {
+			readyEnteredResolve = resolve;
+		});
+		let releaseReadyResolve!: () => void;
+		const releaseReady = new Promise<void>((resolve) => {
+			releaseReadyResolve = resolve;
+		});
+		let upDone = false;
+
+		const upPromise = runUp(["--bin-dir", binDir], {
+			home,
+			brokerSettleMs: 0,
+			pollIntervalMs: 1,
+			lockPollIntervalMs: 1,
+			sleep: async () => {},
+			log: () => {},
+			probeGateway: async () => {
+				probes++;
+				if (probes === 1) return false;
+				events.push("up:waiting-ready");
+				readyEnteredResolve();
+				await releaseReady;
+				return true;
+			},
+			spawnDetached: (spec) => {
+				const pid = ++nextPid;
+				events.push(`spawn:${spec.args[0]}`);
+				return pid;
+			},
+		}).then((result) => {
+			upDone = true;
+			events.push("up:done");
+			return result;
+		});
+		await readyEntered;
+
+		const alive = new Set([41_001, 41_002]);
+		let shutdownSawUpDone: boolean | undefined;
+		const downPromise = runDown({
+			home,
+			lockPollIntervalMs: 1,
+			log: () => {},
+			shutdownGateway: async () => {
+				shutdownSawUpDone = upDone;
+				events.push("down:shutdown");
+				return true;
+			},
+			verifyProcess: (proc) => alive.has(proc.pid),
+			killPid: (pid) => {
+				alive.delete(pid);
+				events.push(`down:kill:${pid}`);
+			},
+			sleep: async () => {},
+		});
+		await Bun.sleep(50);
+		releaseReadyResolve();
+		const [upResult, downResult] = await Promise.all([upPromise, downPromise]);
+
+		expect(shutdownSawUpDone).toBe(true);
+		expect(upResult.alreadyRunning).toBe(false);
+		expect(downResult.stoppedPids.map((proc) => proc.role)).toEqual(["daemon", "broker"]);
+		expect(downResult.stoppedPids.map((proc) => proc.pid)).toEqual([41_002, 41_001]);
+		expect(events.indexOf("down:shutdown")).toBeGreaterThan(events.indexOf("up:done"));
+		await expect(readFile(join(home, "up-pids.json"))).rejects.toMatchObject({ code: "ENOENT" });
+	});
+
+	test("reclaims a dead holder's lifecycle lock without a surviving child keeping it held", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-dead-lock-"));
+		const binDir = await mkdtemp(join(tmpdir(), "gajaeway-up-dead-lock-bin-"));
+		tempDirs.push(home, binDir);
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		await mkdir(join(home, "workspace"), { recursive: true });
+		await writeFile(join(home, "workspace", "SOUL.md"), "# Existing\n");
+		await writeFile(join(binDir, "gajaeway-gateway"), "#!/bin/sh\n", { mode: 0o755 });
+
+		const holder = Bun.spawn(
+			[
+				process.execPath,
+				join(import.meta.dir, "fixtures", "hold-lifecycle-lock.ts"),
+				join(home, "lifecycle.lock"),
+				"--child",
+			],
+			{ stdin: "ignore", stdout: "pipe", stderr: "inherit" },
+		);
+		let childPid: number | undefined;
+		try {
+			const lines = await readLines(holder.stdout, 2);
+			expect(lines[0]).toBe("locked");
+			expect(lines[1]).toMatch(/^child \d+$/);
+			childPid = Number(lines[1]?.slice("child ".length));
+
+			let upSettled = false;
+			const upPromise = runUp(["--bin-dir", binDir], {
+				home,
+				lockTimeoutMs: 5_000,
+				lockPollIntervalMs: 1,
+				log: () => {},
+				probeGateway: async () => true,
+				spawnDetached: () => undefined,
+			}).then((result) => {
+				upSettled = true;
+				return result;
+			});
+			await Bun.sleep(50);
+			expect(upSettled).toBe(false);
+
+			holder.kill("SIGKILL");
+			await holder.exited;
+			const result = await upPromise;
+			expect(result.alreadyRunning).toBe(true);
+			expect(() => process.kill(childPid as number, 0)).not.toThrow();
+		} finally {
+			try {
+				holder.kill("SIGKILL");
+			} catch {}
+			await holder.exited.catch(() => {});
+			if (childPid !== undefined) {
+				try {
+					process.kill(childPid, "SIGKILL");
+				} catch {}
+			}
+		}
+	});
+
+	test("times out with an error identifying the in-progress operation while a live lifecycle lock is held", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-live-lock-"));
+		const binDir = await mkdtemp(join(tmpdir(), "gajaeway-up-live-lock-bin-"));
+		tempDirs.push(home, binDir);
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		await mkdir(join(home, "workspace"), { recursive: true });
+		await writeFile(join(home, "workspace", "SOUL.md"), "# Existing\n");
+		await writeFile(join(binDir, "gajaeway-gateway"), "#!/bin/sh\n", { mode: 0o755 });
+
+		let probes = 0;
+		let nextPid = 42_000;
+		let readyEnteredResolve!: () => void;
+		const readyEntered = new Promise<void>((resolve) => {
+			readyEnteredResolve = resolve;
+		});
+		let releaseReadyResolve!: () => void;
+		const releaseReady = new Promise<void>((resolve) => {
+			releaseReadyResolve = resolve;
+		});
+		const firstUp = runUp(["--bin-dir", binDir], {
+			home,
+			brokerSettleMs: 0,
+			pollIntervalMs: 1,
+			lockPollIntervalMs: 1,
+			sleep: async () => {},
+			log: () => {},
+			probeGateway: async () => {
+				probes++;
+				if (probes === 1) return false;
+				readyEnteredResolve();
+				await releaseReady;
+				return true;
+			},
+			spawnDetached: () => ++nextPid,
+		});
+		await readyEntered;
+		try {
+			await expect(
+				runUp(["--bin-dir", binDir], {
+					home,
+					lockTimeoutMs: 30,
+					lockPollIntervalMs: 2,
+					log: () => {},
+					probeGateway: async () => true,
+				}),
+			).rejects.toThrow(/lifecycle lock timed out after 30ms.*another gajaeway up is in progress for home=/);
+			await expect(
+				runDown({
+					home,
+					lockTimeoutMs: 30,
+					lockPollIntervalMs: 2,
+					log: () => {},
+					shutdownGateway: async () => true,
+				}),
+			).rejects.toThrow(/lifecycle lock timed out after 30ms.*another gajaeway up is in progress for home=/);
+		} finally {
+			releaseReadyResolve();
+			await firstUp;
+		}
 	});
 });
