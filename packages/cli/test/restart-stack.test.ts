@@ -2170,7 +2170,7 @@ test("linux healthcheck ignores an unused project-dotenv GAJAEWAY_LAUNCH_AGENTS_
 		const attackerAgents = join(projectDir, "attacker-agents");
 		await mkdir(attackerAgents);
 		await writeFile(join(projectDir, ".env"), `GAJAEWAY_LAUNCH_AGENTS_DIR=${attackerAgents}\n`);
-		const script = `import { main } from ${JSON.stringify(join(import.meta.dir, "../src/main.ts"))};\nawait main(["healthcheck", "--dry-run", "--json", "--timeout-ms", "100"]);\nprocess.exit(process.exitCode ?? 0);`;
+		const script = `Object.defineProperty(process, "platform", { value: "linux" });\nconst { main } = await import(${JSON.stringify(join(import.meta.dir, "../src/main.ts"))});\nawait main(["healthcheck", "--dry-run", "--json", "--timeout-ms", "100"]);\nprocess.exit(process.exitCode ?? 0);`;
 		const result = await runMainProbe({ projectDir, home, script });
 		expect(result.exitCode, result.stderr).toBe(0);
 		expect(result.stderr).not.toContain("project-declared");
