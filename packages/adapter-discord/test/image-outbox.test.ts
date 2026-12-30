@@ -571,6 +571,104 @@ describe("ImageOutbox", () => {
 		expect(bytes).toBeLessThanOrEqual(limit);
 	});
 
+	test("context-only fallback dispositions persist past the declined-fence quota", async () => {
+		const at = Date.now() - 60_000;
+		const declined = Array.from({ length: 2_000 }, (_, index) => ({
+			messageId: recentSnowflake(index, at),
+			channelId: "noisy",
+			completed: true,
+			completedAt: Date.now(),
+			declined: true,
+		}));
+		await writeFile(path, JSON.stringify(declined));
+		const outbox = new ImageOutbox(path);
+		await expect(outbox.put({ messageId: recentSnowflake(20_000, at), channelId: "noisy" })).rejects.toBeInstanceOf(
+			ImageOutboxCapacityError,
+		);
+		const fallback: PendingImage = {
+			messageId: recentSnowflake(20_001, at),
+			channelId: "noisy",
+			completed: true,
+			completedAt: Date.now(),
+			declined: true,
+			contextOnly: true,
+		};
+		await expect(outbox.put(fallback)).resolves.toBeUndefined();
+		expect(await outbox.get(fallback.messageId)).toEqual(fallback);
+		expect(await outbox.get(declined[0]!.messageId)).toEqual(declined[0]);
+		expect((await outbox.load()).filter((entry) => entry.declined === true)).toHaveLength(2_001);
+		// Regular first-seen declined fences stay capped; the fallback did not evict one.
+		await expect(outbox.put({ messageId: recentSnowflake(20_002, at), channelId: "noisy" })).rejects.toBeInstanceOf(
+			ImageOutboxCapacityError,
+		);
+	});
+
+	test("context-only fallback dispositions keep a separate per-channel budget", async () => {
+		const at = Date.now() - 60_000;
+		const now = Date.now();
+		const completed = Array.from({ length: 9_999 }, (_, index) => ({
+			messageId: recentSnowflake(index, at),
+			channelId: `done-${index % 10}`,
+			completed: true,
+			completedAt: now,
+		}));
+		const fallback = Array.from({ length: 2_000 }, (_, index) => ({
+			messageId: recentSnowflake(20_000 + index, at),
+			channelId: "noisy",
+			completed: true,
+			completedAt: now,
+			declined: true,
+			contextOnly: true,
+		}));
+		// Eight thousand context-only rows plus two thousand ordinary declined fences
+		// exceed the ordinary global declined budget once combined; the dedicated
+		// context-only budget must still accept a quiet channel's fallback.
+		const otherFallback = Array.from({ length: 6_000 }, (_, index) => ({
+			messageId: recentSnowflake(100_000 + index, at),
+			channelId: `fallback-${index % 3}`,
+			completed: true,
+			declined: true,
+			contextOnly: true,
+		}));
+		const ordinaryFences = Array.from({ length: 2_000 }, (_, index) => ({
+			messageId: recentSnowflake(200_000 + index, at),
+			channelId: "fenced",
+			completed: true,
+			declined: true,
+		}));
+		await writeFile(path, JSON.stringify([...completed, ...fallback, ...otherFallback, ...ordinaryFences]));
+		const outbox = new ImageOutbox(path);
+		await expect(
+			outbox.put({
+				messageId: recentSnowflake(30_000, at),
+				channelId: "noisy",
+				completed: true,
+				completedAt: now,
+				declined: true,
+				contextOnly: true,
+			}),
+		).rejects.toBeInstanceOf(ImageOutboxCapacityError);
+		const quiet: PendingImage = {
+			messageId: recentSnowflake(30_001, at),
+			channelId: "quiet",
+			completed: true,
+			completedAt: now,
+			declined: true,
+			contextOnly: true,
+		};
+		await expect(outbox.put(quiet)).resolves.toBeUndefined();
+		const authorized: PendingImage = {
+			messageId: recentSnowflake(30_002, at),
+			channelId: "authorized",
+			request: { image: "prepared" },
+		};
+		await expect(outbox.put(authorized, { authorized: true })).resolves.toBeUndefined();
+		expect(await outbox.get(authorized.messageId)).toEqual(authorized);
+		const loaded = await outbox.load();
+		expect(loaded.filter((entry) => entry.contextOnly === true)).toHaveLength(8_001);
+		expect(loaded.filter((entry) => entry.declined === true && entry.contextOnly !== true)).toHaveLength(2_000);
+	});
+
 	test("declined fences are scoped per channel so one channel cannot deny another", async () => {
 		const at = Date.now() - 60_000;
 		const declined = Array.from({ length: 2_000 }, (_, index) => ({

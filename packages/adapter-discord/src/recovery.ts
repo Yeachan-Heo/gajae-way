@@ -85,6 +85,10 @@ export interface RecoveryAcknowledgedEntry {
 	 * gateway before a thread root barrier treats them as thread-origin acceptance.
 	 */
 	readonly originKey?: string;
+	/** The gateway explicitly declined this id; recovery must preserve that disposition. */
+	readonly declined?: boolean;
+	/** The declined id was preserved through a gateway database restore and its context row must be rebuilt. */
+	readonly contextRepair?: boolean;
 }
 
 export interface RecoveryCursorState {
@@ -353,7 +357,12 @@ function readAcknowledged(entries: unknown): Record<string, RecoveryAcknowledged
 			const entry = value as Record<string, unknown>;
 			if (typeof entry.seq !== "number" || !Number.isSafeInteger(entry.seq) || entry.seq < 0) continue;
 			const originKey = typeof entry.originKey === "string" && entry.originKey ? entry.originKey : undefined;
-			acknowledged[id] = { seq: entry.seq, ...(originKey ? { originKey } : {}) };
+			acknowledged[id] = {
+				seq: entry.seq,
+				...(originKey ? { originKey } : {}),
+				...(entry.declined === true ? { declined: true } : {}),
+				...(entry.contextRepair === true ? { contextRepair: true } : {}),
+			};
 		}
 	}
 	return acknowledged;
@@ -380,6 +389,8 @@ export function recordAcknowledged(
 		[messageId]: {
 			seq: existing?.seq ?? sequence,
 			...((existing?.originKey ?? originKey) ? { originKey: existing?.originKey ?? originKey } : {}),
+			...(existing?.declined === true ? { declined: true } : {}),
+			...(existing?.contextRepair === true ? { contextRepair: true } : {}),
 		},
 	};
 	if (isNew) {
@@ -394,6 +405,26 @@ export function recordAcknowledged(
 		}
 	}
 	return { ...state, acknowledged, sequence };
+}
+
+/**
+ * Record a durable declined disposition before any fallible completion rewrite.
+ * Later recovery preserves the decline even when the outbox write failed or a policy
+ * change would otherwise admit the image as a fresh turn.
+ */
+export function recordDeclinedAcknowledged(
+	state: RecoveryCursorState,
+	messageId: string,
+	originKey?: string,
+	cap = RECOVERY_ACKNOWLEDGED_CAP,
+): RecoveryCursorState {
+	const next = recordAcknowledged(state, messageId, originKey, cap);
+	const existing = next.acknowledged[messageId];
+	if (existing === undefined || existing.declined === true) return next;
+	return {
+		...next,
+		acknowledged: { ...next.acknowledged, [messageId]: { ...existing, declined: true } },
+	};
 }
 
 function readAttempts(entries: unknown): Record<string, RecoveryAttemptRecord> {

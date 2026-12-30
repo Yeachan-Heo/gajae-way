@@ -30,6 +30,12 @@ export type PendingImage = {
 	readonly declinedPending?: boolean;
 	/** Rejected by adapter policy before any gateway call: no gateway context row ever existed. */
 	readonly adapterDeclined?: boolean;
+	/**
+	 * Fallback disposition for a declined image that could not join the bounded declined-fence
+	 * budget. It keeps the same replay fence but is charged to its own bounded context-only
+	 * evidence budget instead of evicting a live fence or dropping context-only ingestion.
+	 */
+	readonly contextOnly?: boolean;
 	/** A restore turned this completion into a replay target; it is already queued. */
 	readonly restored?: boolean;
 	readonly dm?: boolean;
@@ -87,6 +93,13 @@ const MAX_DECLINED_IMAGES_PER_CHANNEL = 2_000;
 const MAX_DECLINED_IMAGES = 10_000;
 const MAX_DECLINED_BYTES_PER_CHANNEL = 512 * 1024;
 const MAX_DECLINED_BYTES = 1024 * 1024;
+// First-seen declines that overflow the fence budget are charged to a separate
+// context-only budget with the same per-channel share and byte backpressure, so
+// they stay durable without letting one channel exhaust delivery evidence.
+const MAX_CONTEXT_ONLY_IMAGES_PER_CHANNEL = 2_000;
+const MAX_CONTEXT_ONLY_IMAGES = 10_000;
+const MAX_CONTEXT_ONLY_BYTES_PER_CHANNEL = 512 * 1024;
+const MAX_CONTEXT_ONLY_BYTES = 1024 * 1024;
 export const IMAGE_REPLAY_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
 export class ImageOutboxCapacityError extends Error {
@@ -129,11 +142,13 @@ function validateEntry(value: unknown): asserts value is PendingImage {
 		("declined" in value && typeof value.declined !== "boolean") ||
 		("declinedPending" in value && typeof value.declinedPending !== "boolean") ||
 		("adapterDeclined" in value && typeof value.adapterDeclined !== "boolean") ||
+		("contextOnly" in value && typeof value.contextOnly !== "boolean") ||
 		("restored" in value && typeof value.restored !== "boolean") ||
 		("deferred" in value && typeof value.deferred !== "boolean") ||
 		("dm" in value && typeof value.dm !== "boolean") ||
 		(value.declined === true && value.completed !== true) ||
 		(value.declinedPending === true && (value.completed !== true || value.declined !== true)) ||
+		(value.contextOnly === true && (value.completed !== true || value.declined !== true)) ||
 		(value.terminal === true && value.completed === true)
 	) {
 		throw new TypeError("Invalid pending image record");
@@ -192,6 +207,33 @@ function compactDeclinedFence(entry: PendingImage): PendingImage {
 	return compact;
 }
 
+function contextOnlyUsage(
+	entries: readonly PendingImage[],
+	channelId: string,
+): {
+	readonly total: { readonly count: number; readonly bytes: number };
+	readonly channel: { readonly count: number; readonly bytes: number };
+} {
+	let totalCount = 0;
+	let totalBytes = 0;
+	let channelCount = 0;
+	let channelBytes = 0;
+	for (const entry of entries) {
+		if (entry.contextOnly !== true) continue;
+		const bytes = Buffer.byteLength(JSON.stringify(entry), "utf8");
+		totalCount++;
+		totalBytes += bytes;
+		if (entry.channelId === channelId) {
+			channelCount++;
+			channelBytes += bytes;
+		}
+	}
+	return {
+		total: { count: totalCount, bytes: totalBytes },
+		channel: { count: channelCount, bytes: channelBytes },
+	};
+}
+
 function declinedFenceUsage(
 	entries: readonly PendingImage[],
 	channelId: string,
@@ -205,6 +247,10 @@ function declinedFenceUsage(
 	let channelCount = 0;
 	let channelBytes = 0;
 	for (const entry of entries) {
+		// Context-only fallback dispositions are charged to the general completion
+		// evidence budget rather than the declined-fence budget, so a full fence quota
+		// can still persist them without evicting an existing live fence.
+		if (entry.contextOnly === true) continue;
 		let bytes: number;
 		if (entry.completed) {
 			if (!entry.declined) continue;
@@ -478,29 +524,47 @@ export class ImageOutbox {
 				}
 			}
 			if (entry.completed === true && entry.declined === true) {
-				let usage = declinedFenceUsage(pruned, entry.channelId);
-				if (usage.channel.bytes > MAX_DECLINED_BYTES_PER_CHANNEL || usage.total.bytes > MAX_DECLINED_BYTES) {
-					// Completion can carry origin metadata resolved after admission, and a
-					// first-seen preflight decline never passes admission at all. Keep the
-					// fence within the byte budget by dropping optional evidence first.
-					const target = entries.findIndex((pending) => pending.messageId === entry.messageId);
-					if (target !== -1) entries[target] = compactDeclinedFence(entry);
-					pruned = pruneEntries(entries);
-					usage = declinedFenceUsage(pruned, entry.channelId);
-				}
-				if (index === -1) {
-					// First-seen declined fences never pass unresolved-intent admission, so
-					// their count and byte bounds must bind here. Never accept a new fence
-					// that would grow the journal past its replay-safe capacity, and never
-					// evict an existing live fence to make room. Updating an existing row
-					// keeps progressing even when a legacy journal is already overfull.
+				if (entry.contextOnly === true) {
+					let usage = contextOnlyUsage(pruned, entry.channelId);
+					if (usage.channel.bytes > MAX_CONTEXT_ONLY_BYTES_PER_CHANNEL || usage.total.bytes > MAX_CONTEXT_ONLY_BYTES) {
+						const target = entries.findIndex((pending) => pending.messageId === entry.messageId);
+						if (target !== -1) entries[target] = compactDeclinedFence(entry);
+						pruned = pruneEntries(entries);
+						usage = contextOnlyUsage(pruned, entry.channelId);
+					}
 					if (
-						usage.channel.count > MAX_DECLINED_IMAGES_PER_CHANNEL ||
-						usage.total.count > MAX_DECLINED_IMAGES ||
-						usage.channel.bytes > MAX_DECLINED_BYTES_PER_CHANNEL ||
-						usage.total.bytes > MAX_DECLINED_BYTES
+						index === -1 &&
+						(usage.channel.count > MAX_CONTEXT_ONLY_IMAGES_PER_CHANNEL ||
+							usage.total.count > MAX_CONTEXT_ONLY_IMAGES ||
+							usage.channel.bytes > MAX_CONTEXT_ONLY_BYTES_PER_CHANNEL ||
+							usage.total.bytes > MAX_CONTEXT_ONLY_BYTES)
 					)
 						throw new ImageOutboxCapacityError();
+				} else {
+					let usage = declinedFenceUsage(pruned, entry.channelId);
+					if (usage.channel.bytes > MAX_DECLINED_BYTES_PER_CHANNEL || usage.total.bytes > MAX_DECLINED_BYTES) {
+						// Completion can carry origin metadata resolved after admission, and a
+						// first-seen preflight decline never passes admission at all. Keep the
+						// fence within the byte budget by dropping optional evidence first.
+						const target = entries.findIndex((pending) => pending.messageId === entry.messageId);
+						if (target !== -1) entries[target] = compactDeclinedFence(entry);
+						pruned = pruneEntries(entries);
+						usage = declinedFenceUsage(pruned, entry.channelId);
+					}
+					if (index === -1) {
+						// First-seen declined fences never pass unresolved-intent admission, so
+						// their count and byte bounds must bind here. Never accept a new fence
+						// that would grow the journal past its replay-safe capacity, and never
+						// evict an existing live fence to make room. Updating an existing row
+						// keeps progressing even when a legacy journal is already overfull.
+						if (
+							usage.channel.count > MAX_DECLINED_IMAGES_PER_CHANNEL ||
+							usage.total.count > MAX_DECLINED_IMAGES ||
+							usage.channel.bytes > MAX_DECLINED_BYTES_PER_CHANNEL ||
+							usage.total.bytes > MAX_DECLINED_BYTES
+						)
+							throw new ImageOutboxCapacityError();
+					}
 				}
 			}
 			await writeEntries(this.#path, pruned);

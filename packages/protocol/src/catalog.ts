@@ -302,6 +302,8 @@ export interface PromptImage {
 export interface ChatPreflightParams {
 	readonly origin: OriginRef;
 	readonly engagement?: EngagementContext;
+	/** Platform message id, when known, so a durable decline receipt vetoes promotion. */
+	readonly messageId?: string;
 }
 
 export interface ChatPreflightResult {

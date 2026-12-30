@@ -3828,7 +3828,11 @@ async function handleRequest(
 		}
 		case "chat.preflight": {
 			const params = request.params as
-				| { origin?: unknown; engagement?: { mentioned?: unknown; group?: unknown; authorId?: unknown } }
+				| {
+						origin?: unknown;
+						engagement?: { mentioned?: unknown; group?: unknown; authorId?: unknown };
+						messageId?: unknown;
+				  }
 				| undefined;
 			let origin: OriginRef;
 			try {
@@ -3846,6 +3850,16 @@ async function handleRequest(
 					typeof params.engagement.authorId !== "string")
 			)
 				throw new ProtocolError("invalid_params", "non-loopback chat.preflight requires engagement");
+			if (params?.messageId !== undefined && (typeof params.messageId !== "string" || params.messageId === ""))
+				throw new ProtocolError("invalid_params", "chat.preflight messageId must be a non-empty string");
+			if (
+				origin.platform !== "loopback" &&
+				params?.messageId !== undefined &&
+				options.database.inbox.chatDeclinedReceipt(origin.platform, params.messageId) !== undefined
+			) {
+				connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result: { engaged: false } });
+				return;
+			}
 			const key = originKey(origin);
 			const { engagementDecision } = chatEngagement(origin, params?.engagement, connection, options, runtime);
 			const engaged =
@@ -3996,7 +4010,7 @@ async function sendChat(
 		if (contextMessageId) {
 			const contextReceivedAt = parseReceivedAt(params.receivedAt);
 			ingestOrReportDrop(key, contextMessageId, false, () =>
-				options.database.transaction((tx) =>
+				options.database.transaction((tx) => {
 					options.database.inbox.contextRecord(tx, {
 						messageId: contextMessageId,
 						originKey: key,
@@ -4005,8 +4019,11 @@ async function sendChat(
 						authorIsBot: contextEngagement.authorIsBot === true,
 						body: userText,
 						...(contextReceivedAt ? { receivedAt: contextReceivedAt } : {}),
-					}),
-				),
+					});
+					// Context-only ingestion is a permanent never-turn disposition: persist its
+					// receipt atomically so a later policy change cannot promote the id.
+					options.database.inbox.recordChatDeclinedReceipt(origin.platform, contextMessageId, key);
+				}),
 			);
 		}
 		connection.write({
@@ -4442,6 +4459,13 @@ async function sendChat(
 			typeof params.engagement.authorId !== "string")
 	)
 		throw new ProtocolError("invalid_params", "non-loopback chat.send requires engagement");
+	const inboundMessageId = typeof params.messageId === "string" && params.messageId ? params.messageId : undefined;
+	// A message already declined (or ingested as context-only) has a durable receipt: a
+	// later policy change must not promote it into the turn it was denied before.
+	const declinedByReceipt =
+		nonLoopback &&
+		inboundMessageId !== undefined &&
+		options.database.inbox.chatDeclinedReceipt(origin.platform, inboundMessageId) !== undefined;
 	// A muted thread (#625) admits only a message that addresses the persona, which also unmutes it.
 	const { muteKey, mutedThread, muteAddressed, threadFollowUpForEngagement, engagementDecision } = chatEngagement(
 		origin,
@@ -4451,7 +4475,7 @@ async function sendChat(
 		runtime,
 	);
 	const authorIsBot = (params.engagement as { authorIsBot?: unknown } | undefined)?.authorIsBot === true;
-	if (!authorIsBot) runtime.botAudienceTurns.recordHumanMessage(key);
+	if (!authorIsBot && !declinedByReceipt) runtime.botAudienceTurns.recordHumanMessage(key);
 	const engagement = params.engagement as
 		| {
 				mentioned?: boolean;
@@ -4464,9 +4488,10 @@ async function sendChat(
 				replyTo?: { fromSelf?: boolean };
 		  }
 		| undefined;
-	const botAudienceAdmission = engagementDecision.botAudienceAdmission
-		? runtime.botAudienceTurns.canAdmit(key, resolveBotAudienceLimits(origin, runtime.config))
-		: undefined;
+	const botAudienceAdmission =
+		!declinedByReceipt && engagementDecision.botAudienceAdmission
+			? runtime.botAudienceTurns.canAdmit(key, resolveBotAudienceLimits(origin, runtime.config))
+			: undefined;
 	const botAudienceGuardSpent = botAudienceAdmission !== undefined && !botAudienceAdmission.admit;
 	if (botAudienceAdmission !== undefined && !botAudienceAdmission.admit) {
 		const addressed = authorIsBot && (engagement?.mentioned === true || threadFollowUpForEngagement);
@@ -4476,8 +4501,7 @@ async function sendChat(
 				`gateway bot audience admission declined origin=${key} message=${typeof params.messageId === "string" ? params.messageId : "unidentified"} reason=${botAudienceAdmission.reason} consecutive=${runtime.botAudienceTurns.consecutiveTurns(key)} window=${runtime.botAudienceTurns.windowedTurns(key)} declines=${runtime.botAudienceTurns.botAudienceDeclines()} rateLimited=${runtime.botAudienceTurns.botAudienceRateLimited()}`,
 			);
 	}
-	const engaged = engagementDecision.engaged && !botAudienceGuardSpent;
-	const inboundMessageId = typeof params.messageId === "string" && params.messageId ? params.messageId : undefined;
+	const engaged = !declinedByReceipt && engagementDecision.engaged && !botAudienceGuardSpent;
 	const receivedAt = parseReceivedAt(params.receivedAt);
 	const imagesJson = promptImages.length > 0 ? JSON.stringify(promptImages) : undefined;
 	const expectedImagesJson = imagesJson ?? null;
@@ -4515,8 +4539,9 @@ async function sendChat(
 	// turn reads the full unread diff since the persona's last reply.
 	if (nonLoopback && inboundMessageId) {
 		const engagement = params.engagement as { authorId?: string; authorName?: unknown } | undefined;
+		const recordDeclineReceipt = !engaged && promptImages.length > 0;
 		ingestOrReportDrop(key, inboundMessageId, engagementDecision.engaged, () =>
-			options.database.transaction((tx) =>
+			options.database.transaction((tx) => {
 				options.database.inbox.contextRecord(tx, {
 					messageId: inboundMessageId,
 					originKey: key,
@@ -4525,8 +4550,12 @@ async function sendChat(
 					authorIsBot: authorIsBot,
 					body: userText,
 					...(receivedAt ? { receivedAt } : {}),
-				}),
-			),
+				});
+				// A declined image must stay context-only across restarts and policy changes:
+				// persist the per-message receipt atomically with its context record.
+				if (recordDeclineReceipt)
+					options.database.inbox.recordChatDeclinedReceipt(origin.platform, inboundMessageId, key);
+			}),
 		);
 	}
 	if (!engaged) {
@@ -4597,6 +4626,8 @@ async function sendChat(
 		if (!speechGated) void recordKevShadow(shadowInput);
 		else if (await preTurnSkip(shadowInput)) {
 			// Already recorded as context above; the next engaged turn reads it.
+			if (nonLoopback && inboundMessageId && promptImages.length > 0)
+				options.database.inbox.recordChatDeclinedReceipt(origin.platform, inboundMessageId, key);
 			connection.write({
 				v: PROFILE_VERSION,
 				type: "response",

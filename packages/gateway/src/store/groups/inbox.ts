@@ -117,6 +117,20 @@ export const CONVERSATION_DIFF_MAX_AGE_MS = 6 * 60 * 60 * 1000;
 export const CONVERSATION_CONTEXT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 export const HISTORY_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 export const RETENTION_BATCH_ROWS = 500;
+const CHAT_DECLINED_RECEIPT_PREFIX = "chat-declined:";
+
+function parseChatDeclinedReceipt(
+	raw: string | undefined,
+): { readonly originKey: string; readonly recordedAt: number } | undefined {
+	if (raw === undefined) return undefined;
+	try {
+		const parsed = JSON.parse(raw) as { originKey?: unknown; recordedAt?: unknown };
+		if (typeof parsed.originKey !== "string" || typeof parsed.recordedAt !== "number") return undefined;
+		return { originKey: parsed.originKey, recordedAt: parsed.recordedAt };
+	} catch {
+		return undefined;
+	}
+}
 
 export interface ConversationContextRow {
 	readonly message_id: string;
@@ -179,6 +193,44 @@ export class InboxGroup {
 
 	discordSweptOrigin(messageId: string): string | undefined {
 		return this.#core.metaGet(`discord-swept:${messageId}`);
+	}
+
+	/**
+	 * Durable per-message decline receipt. Once a message was declined (or explicitly
+	 * ingested as context-only), replay under a later policy must stay declined instead
+	 * of opening the turn it was denied before. Kept alongside the swept-record identity
+	 * evidence, independent of message bodies and inbox retention.
+	 */
+	chatDeclinedReceipt(platform: string, messageId: string, now = Date.now()): string | undefined {
+		const key = `${CHAT_DECLINED_RECEIPT_PREFIX}${platform}:${messageId}`;
+		const receipt = parseChatDeclinedReceipt(this.#core.metaGet(key));
+		if (receipt === undefined) return undefined;
+		if (now - receipt.recordedAt > HISTORY_RETENTION_MS) {
+			this.#core.metaDelete(key);
+			return undefined;
+		}
+		return receipt.originKey;
+	}
+
+	recordChatDeclinedReceipt(platform: string, messageId: string, originKey: string, now = Date.now()): void {
+		this.#core.metaSet(
+			`${CHAT_DECLINED_RECEIPT_PREFIX}${platform}:${messageId}`,
+			JSON.stringify({ originKey, recordedAt: now }),
+		);
+	}
+
+	sweepChatDeclinedReceipts(cutoffIso: string, batch: number): number {
+		const cutoff = Date.parse(cutoffIso);
+		if (!Number.isFinite(cutoff)) return 0;
+		let removed = 0;
+		for (const key of this.#core.metaKeysInRange(CHAT_DECLINED_RECEIPT_PREFIX, "chat-declined;")) {
+			if (removed >= batch) break;
+			const receipt = parseChatDeclinedReceipt(this.#core.metaGet(key));
+			if (receipt === undefined || receipt.recordedAt >= cutoff) continue;
+			this.#core.metaDelete(key);
+			removed++;
+		}
+		return removed;
 	}
 
 	slackSweptOrigin(messageId: string): string | undefined {
@@ -2039,6 +2091,7 @@ export class InboxGroup {
 	}
 
 	sweep(tx: WriteTx, cutoffs: { historyCutoff: string; batch: number }): number {
+		this.sweepChatDeclinedReceipts(cutoffs.historyCutoff, cutoffs.batch);
 		const deleted = this.#db
 			.prepare(
 				`DELETE FROM inbound_messages WHERE rowid IN (SELECT rowid FROM inbound_messages WHERE state = 'done' AND received_at < ? AND (CASE WHEN json_valid(terminal_delivery_id) THEN CASE WHEN json_extract(terminal_delivery_id, '$.none') = 'operator_cancelled' THEN COALESCE(json_extract(terminal_delivery_id, '$.cancelledAt'), received_at) ELSE received_at END ELSE received_at END) < ? AND ${REPLAYABLE_INBOUND} AND NOT EXISTS (SELECT 1 FROM requester_answers a WHERE a.request_id = inbound_messages.message_id AND a.state = 'open') AND NOT EXISTS (SELECT 1 FROM inbound_messages s WHERE s.turn_op_ref = inbound_messages.turn_op_ref AND s.state <> 'done') AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = ${ESCALATION_NOTICE_KEY_SQL}) AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = 'terminal-text-late:' || inbound_messages.origin_key || '#' || inbound_messages.turn_op_ref) LIMIT ?) RETURNING message_id, origin_key, source, origin_ref_json`,

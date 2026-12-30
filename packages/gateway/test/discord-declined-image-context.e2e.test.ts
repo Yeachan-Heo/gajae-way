@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { preparePromptImages } from "@gajae-gateway/images";
 import { ProtocolError } from "@gajae-gateway/protocol";
 import { decideInbound, ReconnectingGateway } from "../../adapter-discord/src/main";
 import { discordMessageOrigin } from "../../adapter-discord/src/origin";
@@ -13,6 +14,12 @@ import { Store } from "../src/store";
 import { attachTestBrokerOwnership, sessionPortFromScript } from "./session-port.fake";
 
 const ORIGIN_KEY = "discord/channel/chan-1";
+const VALID_PROMPT_PNG = Uint8Array.from(
+	Buffer.from(
+		"iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGP4z8DAAMIM/4EAAB/uBfsL2WiLAAAAAElFTkSuQmCC",
+		"base64",
+	),
+);
 let directory = "";
 let server: GatewayServer | undefined;
 let client: GajaewayClient | undefined;
@@ -212,4 +219,120 @@ test("a declined image whose context record fails is retried before later messag
 	expect(turns).toHaveLength(1);
 	expect(turns[0]).toContain("look at this screenshot");
 	expect(turns[0]).toContain(imageId);
+});
+
+test("a declined image replay cannot be promoted into a turn by a policy change", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-discord-declined-receipt-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		channels: { "chan-1": { engagement: "mention-open" } },
+		dmPolicy: "open",
+	};
+	const database = await Store.open(config.dbPath);
+	const turns: string[] = [];
+	const sessionPort = sessionPortFromScript({
+		bind: async (originKey, epoch) => `session-${originKey}-${epoch}`,
+		respond: async (_session, text) => {
+			turns.push(text);
+			return "acknowledged";
+		},
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	client = await GajaewayClient.connectSocket(config.socketPath, { adapterPlatform: "discord" });
+	const { images } = await preparePromptImages([VALID_PROMPT_PNG]);
+	const image = images[0];
+	if (!image) throw new Error("test image preparation returned no prompt image");
+	const origin = { platform: "discord", kind: "channel", conversationId: "chan-1" } as const;
+	const messageId = snowflakeFromTimestamp(Date.now() - 60_000);
+	const declined = await client.request("chat.send", {
+		origin,
+		messageId,
+		text: "unengaged image",
+		engagement: { mentioned: false, group: true, authorId: "human-1", authorName: "alice" },
+		images: [image],
+	});
+	expect(declined).toEqual({ turnId: null, engaged: false });
+	expect(database.inbox.messageImagesJson(messageId, ORIGIN_KEY)).toBeUndefined();
+	// The replay now carries a mention that would engage under the current policy, but the
+	// durable per-message decline receipt must keep it context-only.
+	const promoted = await client.request("chat.send", {
+		origin,
+		messageId,
+		text: "unengaged image",
+		engagement: { mentioned: true, group: true, authorId: "human-1", authorName: "alice" },
+		images: [image],
+	});
+	expect(promoted).toEqual({ turnId: null, engaged: false });
+	expect(turns).toEqual([]);
+	expect(database.inbox.messageImagesJson(messageId, ORIGIN_KEY)).toBeUndefined();
+	expect(database.inbox.contextUnread(ORIGIN_KEY).filter((row) => row.message_id === messageId)).toHaveLength(1);
+});
+
+test("a context-only ingestion cannot later be promoted into a turn", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-context-only-receipt-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		channels: { "chan-1": { engagement: "mention-open" } },
+		dmPolicy: "open",
+	};
+	const database = await Store.open(config.dbPath);
+	const turns: string[] = [];
+	const sessionPort = sessionPortFromScript({
+		bind: async (originKey, epoch) => `session-${originKey}-${epoch}`,
+		respond: async (_session, text) => {
+			turns.push(text);
+			return "acknowledged";
+		},
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	client = await GajaewayClient.connectSocket(config.socketPath, { adapterPlatform: "discord" });
+	const origin = { platform: "discord", kind: "channel", conversationId: "chan-1" } as const;
+	const messageId = snowflakeFromTimestamp(Date.now() - 60_000);
+	const contexts = await client.request("chat.send", {
+		origin,
+		messageId,
+		text: "older context",
+		engagement: { mentioned: false, group: true, authorId: "human-1", authorName: "alice", contextOnly: true },
+	});
+	expect(contexts).toEqual({ turnId: null, engaged: false });
+	const promoted = await client.request("chat.send", {
+		origin,
+		messageId,
+		text: "older context",
+		engagement: { mentioned: true, group: true, authorId: "human-1", authorName: "alice" },
+	});
+	expect(promoted).toEqual({ turnId: null, engaged: false });
+	expect(turns).toEqual([]);
+	expect(database.inbox.contextUnread(ORIGIN_KEY).filter((row) => row.message_id === messageId)).toHaveLength(1);
+});
+
+test("chat decline receipts are retained only within the history window", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-declined-receipt-retention-"));
+	const database = await Store.open(join(directory, "gateway.db"));
+	try {
+		database.inbox.recordChatDeclinedReceipt("discord", "old-message", "discord/channel/chan-1", 1_000);
+		expect(database.inbox.chatDeclinedReceipt("discord", "old-message", 1_001)).toBe("discord/channel/chan-1");
+		database.sweep(new Date(), 500);
+		expect(database.inbox.chatDeclinedReceipt("discord", "old-message", 1_001)).toBeUndefined();
+		const recent = Date.now();
+		database.inbox.recordChatDeclinedReceipt("discord", "recent-message", "discord/channel/chan-1", recent);
+		database.sweep(new Date(recent + 29 * 24 * 60 * 60 * 1000), 500);
+		expect(database.inbox.chatDeclinedReceipt("discord", "recent-message")).toBe("discord/channel/chan-1");
+	} finally {
+		database.close();
+	}
 });
