@@ -1,3 +1,6 @@
+import { randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import { chmod, link, open, rm, writeFile } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import cobalt from "./avatars/cobalt.jpg" with { type: "file" };
 import coral from "./avatars/coral.jpg" with { type: "file" };
@@ -9,7 +12,7 @@ import sky from "./avatars/sky.jpg" with { type: "file" };
 import tangerine from "./avatars/tangerine.jpg" with { type: "file" };
 import teal from "./avatars/teal.jpg" with { type: "file" };
 import violet from "./avatars/violet.jpg" with { type: "file" };
-import { type FetchLike, requestJson, type SetupTokens, type ValidatedIdentity, writePrivateFile } from "./setup";
+import { type FetchLike, requestJson, type SetupTokens, type ValidatedIdentity } from "./setup";
 
 /** The brand mascot in ten colours, rendered by `scripts/render-avatars.ts`. */
 export const AVATARS = { coral, tangerine, lemon, lime, mint, teal, sky, cobalt, violet, pink } as const;
@@ -28,16 +31,59 @@ interface Avatar {
 	readonly bytes: Uint8Array<ArrayBuffer>;
 }
 
-/** One colour per home, kept in `avatar.jpg` so the bot looks the same on every platform. */
+function errorCode(error: unknown): string | undefined {
+	return (error as NodeJS.ErrnoException | undefined)?.code;
+}
+
+/** Read an avatar without following a symlink that another principal may have planted. */
+async function readKeptAvatar(path: string): Promise<Uint8Array<ArrayBuffer> | undefined> {
+	let handle: Awaited<ReturnType<typeof open>> | undefined;
+	try {
+		// O_NONBLOCK: opening a planted FIFO would otherwise wait for a writer forever.
+		handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+	} catch (error) {
+		const code = errorCode(error);
+		if (code === "ENOENT") return undefined;
+		if (code === "ELOOP") throw new Error(`${path} is a symbolic link; remove it and run setup again`);
+		throw new Error(`cannot read ${path} (${code ?? "unreadable"})`);
+	}
+	try {
+		const stat = await handle.stat();
+		if (!stat.isFile()) throw new Error(`${path} is not a regular file; remove it and run setup again`);
+		return (await handle.readFile()) as Uint8Array<ArrayBuffer>;
+	} finally {
+		await handle.close();
+	}
+}
+
+/**
+ * One colour per home, kept in `avatar.jpg` so the bot looks the same on every platform.
+ * Creation links a fully written temp file into place, so only one process wins and a
+ * loser reloads the winner's bytes instead of applying its own choice.
+ */
 async function homeAvatar(home: string, random: () => number): Promise<Avatar> {
 	const path = join(home, "avatar.jpg");
-	const kept = Bun.file(path);
-	if (await kept.exists()) return { path, bytes: await kept.bytes() };
+	const kept = await readKeptAvatar(path);
+	if (kept !== undefined) return { path, bytes: kept };
 	const sources = Object.values(AVATARS);
 	const source = sources[Math.floor(random() * sources.length)] ?? coral;
 	const bytes = await Bun.file(isAbsolute(source) ? source : join(import.meta.dir, source)).bytes();
-	await writePrivateFile(path, bytes);
-	return { path, bytes };
+	const temporary = `${path}.${randomUUID()}.tmp`;
+	try {
+		await writeFile(temporary, bytes, { flag: "wx", mode: 0o600 });
+		await chmod(temporary, 0o600);
+		try {
+			await link(temporary, path);
+			return { path, bytes };
+		} catch (error) {
+			if (errorCode(error) !== "EEXIST") throw error;
+		}
+	} finally {
+		await rm(temporary, { force: true });
+	}
+	const winner = await readKeptAvatar(path);
+	if (winner === undefined) throw new Error(`${path} disappeared while setup was choosing an avatar; run setup again`);
+	return { path, bytes: winner };
 }
 
 /**
@@ -89,6 +135,8 @@ export async function giveAvatars(options: AvatarOptions): Promise<void> {
 			const secrets = [telegram.token];
 			const me = await requestJson(fetcher, "telegram", `${api}/getMe`, {}, secrets);
 			const id = (me.body.result as { id?: unknown } | undefined)?.id;
+			if (me.status !== 200 || me.body.ok !== true || id === undefined)
+				throw new Error(`getMe failed (HTTP ${me.status})`);
 			const photos = await requestJson(
 				fetcher,
 				"telegram",
@@ -96,8 +144,11 @@ export async function giveAvatars(options: AvatarOptions): Promise<void> {
 				{},
 				secrets,
 			);
+			const count = (photos.body.result as { total_count?: unknown } | undefined)?.total_count;
+			if (photos.status !== 200 || photos.body.ok !== true || typeof count !== "number" || count < 0)
+				throw new Error(`profile lookup failed (HTTP ${photos.status})`);
 			// Anything but a certain "none" may be a picture somebody chose.
-			if ((photos.body.result as { total_count?: unknown } | undefined)?.total_count !== 0) return;
+			if (count !== 0) return;
 			const { bytes } = await avatar();
 			const form = new FormData();
 			form.set("photo", JSON.stringify({ type: "static", photo: "attach://picture" }));

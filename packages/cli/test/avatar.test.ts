@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AVATARS, giveAvatars } from "../src/avatar";
@@ -20,18 +20,29 @@ afterEach(async () => {
 	await rm(home, { recursive: true, force: true });
 });
 
-function give(
-	tokens: SetupTokens,
-	options: { hasPicture?: boolean; photos?: number; status?: number; random?: number } = {},
-) {
-	const fetch: FetchLike = async (url, init) => {
-		calls.push({ url, init: init ?? {} });
+type GiveOptions = {
+	hasPicture?: boolean;
+	photos?: number;
+	photosStatus?: number;
+	photosBody?: Record<string, unknown>;
+	status?: number;
+	random?: number;
+};
+
+function makeFetch(sink: { url: string; init: RequestInit }[], options: GiveOptions = {}): FetchLike {
+	return async (url, init) => {
+		sink.push({ url, init: init ?? {} });
 		if (url.endsWith("/getMe")) return Response.json({ ok: true, result: { id: 5 } });
 		if (url.includes("/getUserProfilePhotos"))
-			return Response.json({ ok: true, result: { total_count: options.photos ?? 0 } });
+			return Response.json(options.photosBody ?? { ok: true, result: { total_count: options.photos ?? 0 } }, {
+				status: options.photosStatus ?? 200,
+			});
 		const status = options.status ?? 200;
 		return Response.json({ ok: status === 200 }, { status });
 	};
+}
+
+function give(tokens: SetupTokens, options: GiveOptions = {}) {
 	const identities: ValidatedIdentity[] = tokens.discord
 		? [{ platform: "discord", summary: "", hasPicture: options.hasPicture ?? false }]
 		: [];
@@ -39,7 +50,7 @@ function give(
 		home,
 		tokens,
 		identities,
-		fetch,
+		fetch: makeFetch(calls, options),
 		log: (line) => lines.push(line),
 		random: () => options.random ?? 0,
 	});
@@ -108,4 +119,59 @@ test("a refusal is a warning without the token, not a failed setup", async () =>
 	expect(lines).toHaveLength(2);
 	for (const line of lines) expect(line).toContain("could not set the profile picture (HTTP 429)");
 	expect(lines.join("\n")).not.toContain("secret");
+});
+
+test("a symlinked avatar.jpg is rejected, not read or uploaded", async () => {
+	const target = join(home, "secret.txt");
+	await writeFile(target, "local secret");
+	await symlink(target, join(home, "avatar.jpg"));
+	await give({ discord: { token: DISCORD }, telegram: { token: TELEGRAM } });
+	for (const line of lines) expect(line).toContain("could not set the profile picture (");
+	expect(lines.join("\n")).toContain("symbolic link");
+	expect(calls.some((call) => call.init.method === "PATCH")).toBe(false);
+	expect(calls.some((call) => call.url.endsWith("/setMyProfilePhoto"))).toBe(false);
+	expect((await lstat(join(home, "avatar.jpg"))).isSymbolicLink()).toBe(true);
+	expect(lines.join("\n")).not.toContain(Buffer.from("local secret").toString("base64"));
+});
+
+test("a FIFO at avatar.jpg is rejected without blocking setup", async () => {
+	expect(Bun.spawnSync(["mkfifo", join(home, "avatar.jpg")]).exitCode).toBe(0);
+	await give({ discord: { token: DISCORD } });
+	expect(lines).toHaveLength(1);
+	expect(lines[0]).toContain("is not a regular file");
+	expect(calls.some((call) => call.init.method === "PATCH")).toBe(false);
+});
+
+test("concurrent first setups apply one winning avatar to every platform", async () => {
+	const callsA: { url: string; init: RequestInit }[] = [];
+	const callsB: { url: string; init: RequestInit }[] = [];
+	const logA: string[] = [];
+	const logB: string[] = [];
+	const identities: ValidatedIdentity[] = [{ platform: "discord", summary: "", hasPicture: false }];
+	const setup = (sink: { url: string; init: RequestInit }[], log: string[], random: number) =>
+		giveAvatars({
+			home,
+			tokens: { discord: { token: DISCORD } },
+			identities,
+			fetch: makeFetch(sink, { random }),
+			log: (line) => log.push(line),
+			random: () => random,
+		});
+	await Promise.all([setup(callsA, logA, 0), setup(callsB, logB, 0.1)]);
+	const payload = (sink: { url: string; init: RequestInit }[]) =>
+		JSON.parse(String(sink.find((call) => call.init.method === "PATCH")?.init.body)).avatar;
+	expect(payload(callsA)).toBe(payload(callsB));
+	const stored = await readFile(join(home, "avatar.jpg"));
+	expect(payload(callsA)).toBe(`data:image/jpeg;base64,${stored.toString("base64")}`);
+});
+
+test("a Telegram profile lookup failure warns instead of silently skipping the avatar", async () => {
+	await give({ telegram: { token: TELEGRAM } }, { photosStatus: 500 });
+	expect(lines).toEqual(["warning: telegram: could not set the profile picture (profile lookup failed (HTTP 500))"]);
+	expect(calls.some((call) => call.url.endsWith("/setMyProfilePhoto"))).toBe(false);
+	lines.length = 0;
+	calls.length = 0;
+	await give({ telegram: { token: TELEGRAM } }, { photosBody: { ok: true, result: {} } });
+	expect(lines).toHaveLength(1);
+	expect(lines[0]).toContain("profile lookup failed");
 });

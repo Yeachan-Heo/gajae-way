@@ -463,7 +463,7 @@ export async function validateAll(tokens: SetupTokens, fetcher: FetchLike): Prom
 }
 
 /** Atomic 0600 write: a temp file created 0600, then renamed over the target. */
-export async function writePrivateFile(path: string, contents: string | Uint8Array): Promise<void> {
+export async function writePrivateFile(path: string, contents: string): Promise<void> {
 	const temporary = `${path}.${randomUUID()}.tmp`;
 	try {
 		await writeFile(temporary, contents, { flag: "wx", mode: 0o600 });
