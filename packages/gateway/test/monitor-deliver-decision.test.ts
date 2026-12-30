@@ -924,15 +924,8 @@ test.each([
 		(eventId: string) => [{ eventId, note: "[NO_REPLY] Deploy still pending.", deliver: true }],
 	],
 	[
-		"deliver true with a note over the UTF-8 byte budget",
-		(eventId: string) => {
-			const cap = (propagateModule as { MAX_AUTHORING_NOTE_BYTES?: number }).MAX_AUTHORING_NOTE_BYTES ?? 0;
-			return [{ eventId, note: "a".repeat(cap + 1), deliver: true }];
-		},
-	],
-	[
-		"deliver true with a note whose escaped JSON exceeds the entry byte budget",
-		(eventId: string) => [{ eventId, note: "a\n".repeat(150), deliver: true }],
+		"a response over the 16 KiB ceiling",
+		(eventId: string) => [{ eventId, note: `Commit abc1234. ${"a".repeat(16 * 1024)}`, deliver: true }],
 	],
 ])("rejects invalid authoring answer: %s without delivery or persistence", async (_label, makeEntry) => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-deliver-invalid-"));
@@ -968,62 +961,57 @@ test.each([
 	}
 });
 
-test("the worst-case authoring response at MAX_BURST_EVENTS_PER_TURN fits the 16 KiB protocol ceiling", () => {
-	const constants = propagateModule as {
-		MAX_BURST_EVENTS_PER_TURN?: number;
-		MAX_AUTHORING_NOTE_BYTES?: number;
-		MAX_AUTHORING_ENTRY_BYTES?: number;
-		MAX_CHANGE_ONLY_BURST_EVENTS_PER_TURN?: number;
-		MAX_CHANGE_ONLY_AUTHORING_ENTRY_BYTES?: number;
-		MONITOR_AUTHORING_RESULT_MAX_BYTES?: number;
-	};
-	const cap = constants.MAX_BURST_EVENTS_PER_TURN ?? 0;
-	const noteCap = constants.MAX_AUTHORING_NOTE_BYTES ?? 0;
-	const entryCap = constants.MAX_AUTHORING_ENTRY_BYTES ?? 0;
-	const changeCap = constants.MAX_CHANGE_ONLY_BURST_EVENTS_PER_TURN ?? 0;
-	const changeEntryCap = constants.MAX_CHANGE_ONLY_AUTHORING_ENTRY_BYTES ?? 0;
-	const ceiling = constants.MONITOR_AUTHORING_RESULT_MAX_BYTES ?? 0;
-	expect(cap).toBeGreaterThan(0);
-	expect(noteCap).toBeGreaterThanOrEqual(328);
-	expect(entryCap).toBeGreaterThan(0);
-	expect(changeCap).toBeGreaterThan(0);
-	expect(changeEntryCap).toBeGreaterThan(0);
+test("entry budgets keep every permitted batch size within the 16 KiB result ceiling", () => {
+	const {
+		authoringEntryBudgetBytes: budget,
+		MAX_BURST_EVENTS_PER_TURN: cap,
+		MAX_CHANGE_ONLY_BURST_EVENTS_PER_TURN: changeCap,
+		MIN_AUTHORING_ENTRY_BYTES: minimum,
+		MIN_CHANGE_ONLY_AUTHORING_ENTRY_BYTES: changeMinimum,
+		MONITOR_AUTHORING_RESULT_MAX_BYTES: ceiling,
+	} = propagateModule;
 	expect(ceiling).toBe(16 * 1024);
-	const uuid = "00000000-0000-0000-0000-000000000000";
-	const responseFor = (count: number, note: string) =>
-		JSON.stringify(Array.from({ length: count }, () => ({ eventId: uuid, note, deliver: false })));
-	// Long notes at the maximum batch still fit; the old 160-entry/200-entry
-	// responses with ordinary short notes exceeded the cap once deliver existed.
-	expect(Buffer.byteLength(responseFor(cap, "x".repeat(30)), "utf8")).toBeLessThanOrEqual(ceiling);
-	expect(Buffer.byteLength(responseFor(cap, "x".repeat(noteCap)), "utf8")).toBeLessThanOrEqual(ceiling);
-	// A maximum-size multi-line note with JSON escaping still fits the entry and
-	// response budgets when its serialized entry stays under the disclosed cap.
-	const escapedNote = `x${"\n".repeat(30)}${"y".repeat(noteCap - 31)}`;
-	expect(Buffer.byteLength(escapedNote, "utf8")).toBe(noteCap);
-	const escapedEntry = JSON.stringify({ eventId: uuid, note: escapedNote, deliver: false });
-	expect(Buffer.byteLength(escapedEntry, "utf8")).toBeLessThanOrEqual(entryCap);
-	expect(
-		Buffer.byteLength(
-			JSON.stringify(Array.from({ length: cap }, () => ({ eventId: uuid, note: escapedNote, deliver: false }))),
-			"utf8",
-		),
-	).toBeLessThanOrEqual(ceiling);
-	expect(Buffer.byteLength(responseFor(160, "x".repeat(30)), "utf8")).toBeGreaterThan(ceiling);
-	// Deterministic serialized-byte budget: one full batch of accepted entries,
-	// plus brackets and separators, stays under the ceiling while one more does not.
-	expect(1 + cap * (entryCap + 1)).toBeLessThanOrEqual(ceiling);
-	expect(1 + (cap + 1) * (entryCap + 1)).toBeGreaterThan(ceiling);
-	expect(1 + changeCap * (changeEntryCap + 1)).toBeLessThanOrEqual(ceiling);
-	expect(1 + (changeCap + 1) * (changeEntryCap + 1)).toBeGreaterThan(ceiling);
-	// The change-only metadata limits and a maximum note still share the entry budget.
-	const metadataEntry = {
-		eventId: uuid,
-		note: "x".repeat(noteCap),
-		deliver: false,
-		factKey: "k".repeat(1024),
-		revision: "r".repeat(512),
-	};
-	expect(Buffer.byteLength(JSON.stringify(metadataEntry), "utf8")).toBeLessThanOrEqual(changeEntryCap);
+	expect(cap).toBe(32);
+	expect(changeCap).toBe(8);
+	const eventId = "00000000-0000-0000-0000-000000000000";
+	const overhead = Buffer.byteLength(JSON.stringify({ eventId, note: "", deliver: false }), "utf8");
+	for (let count = 1; count <= cap; count++) {
+		const entry = { eventId, note: "x".repeat(budget(count) - overhead), deliver: false };
+		expect(Buffer.byteLength(JSON.stringify(Array(count).fill(entry)), "utf8")).toBeLessThanOrEqual(ceiling);
+		expect(budget(count)).toBeGreaterThanOrEqual(minimum);
+	}
+	expect(budget(changeCap)).toBeGreaterThanOrEqual(changeMinimum);
+});
+
+test("a long single-event report within the response ceiling is delivered intact", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-deliver-long-"));
+	let database: Store | undefined;
+	let pipeline: MonitorPropagator | undefined;
+	try {
+		const note = `Merged PR #42 at commit abc1234.\n${"검증 결과를 기록했습니다.\n".repeat(200)}`.trim();
+		expect(Buffer.byteLength(note, "utf8")).toBeGreaterThan(6_000);
+		const ctx = await openPipeline(directory, (prompt) =>
+			JSON.stringify(eventsFromPrompt(prompt).map(({ eventId }) => ({ eventId, note, deliver: true }))),
+		);
+		database = ctx.database;
+		pipeline = ctx.propagator;
+		const monitor = ctx.registry.add({
+			name: "deliver-long",
+			trigger: { kind: "cron", schedule: "*/5 * * * *" },
+			eventTypes: ["long.tick"],
+			burstPolicy: "serialize",
+			channelTarget: { origin: target },
+		});
+		const eventId = await pipeline.submitAwaitable(monitor.monitorId, "long.tick", { n: 1 });
+		expect(database.monitors.failure(eventId)).toBeUndefined();
+		expect(database.monitors.authoredOutput(eventId)).toBe(note);
+		expect(database.outbox.rows()).toHaveLength(1);
+	} finally {
+		await pipeline?.drain();
+		pipeline?.dispose();
+		database?.close();
+		await rm(directory, { recursive: true, force: true });
+	}
 });
 
 test("a completed operation with a truncated result releases its saved pointer without re-authoring", async () => {

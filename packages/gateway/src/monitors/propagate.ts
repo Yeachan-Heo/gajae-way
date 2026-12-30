@@ -129,22 +129,24 @@ function isCronSlotTimestamp(monitor: MonitorRecord, firedAt: string): boolean {
 const DIGEST_NOTE_SCAN_FACTOR = 4;
 /** turn.result has this UTF-8 byte ceiling and no cursor to page past it. */
 export const MONITOR_AUTHORING_RESULT_MAX_BYTES = 16 * 1024;
-/** Per-note UTF-8 byte budget stated in the authoring contract and enforced by the validator. */
-export const MAX_AUTHORING_NOTE_BYTES = 384;
-// A compact entry with a full UUID, note and deliver is capped at 500 serialized
-// JSON bytes (escaping counts). 32 entries plus array brackets and separators use
-// 1 + 32 * (500 + 1) = 16,033 bytes, below the 16 KiB ceiling.
-export const MAX_AUTHORING_ENTRY_BYTES = 500;
+// Batch sizes guarantee every entry a minimum share of the ceiling. Smaller
+// batches leave each entry proportionally more, so a single-event report can use
+// nearly all of it. 32 entries: 1 + 32 * (500 + 1) = 16,033 bytes.
+export const MIN_AUTHORING_ENTRY_BYTES = 500;
 export const MAX_BURST_EVENTS_PER_TURN = Math.floor(
-	(MONITOR_AUTHORING_RESULT_MAX_BYTES - 1) / (MAX_AUTHORING_ENTRY_BYTES + 1),
+	(MONITOR_AUTHORING_RESULT_MAX_BYTES - 1) / (MIN_AUTHORING_ENTRY_BYTES + 1),
 );
 // Change-only answers may also carry bounded factKey/revision metadata, so their
-// serialized entries get a larger budget and a smaller batch: 1 + 8 * (2046 + 1)
-// = 16,377 bytes, still below the ceiling.
-export const MAX_CHANGE_ONLY_AUTHORING_ENTRY_BYTES = 2_046;
+// entries get a larger minimum share: 1 + 8 * (2046 + 1) = 16,377 bytes.
+export const MIN_CHANGE_ONLY_AUTHORING_ENTRY_BYTES = 2_046;
 export const MAX_CHANGE_ONLY_BURST_EVENTS_PER_TURN = Math.floor(
-	(MONITOR_AUTHORING_RESULT_MAX_BYTES - 1) / (MAX_CHANGE_ONLY_AUTHORING_ENTRY_BYTES + 1),
+	(MONITOR_AUTHORING_RESULT_MAX_BYTES - 1) / (MIN_CHANGE_ONLY_AUTHORING_ENTRY_BYTES + 1),
 );
+
+/** Serialized bytes each entry may use so a batch of this size fits the result ceiling. */
+export function authoringEntryBudgetBytes(eventCount: number): number {
+	return Math.floor((MONITOR_AUTHORING_RESULT_MAX_BYTES - 1) / Math.max(1, eventCount)) - 1;
+}
 
 const BRACKETED_SILENCE_SUFFIX = /\[(?:SILENT|NO[ _]REPLY)\]\s*$/i;
 const BRACKETED_SILENCE_PREFIX = /^\[(?:SILENT|NO[ _]REPLY)\]/i;
@@ -183,7 +185,8 @@ const MAINTENANCE_GUIDANCE: Record<string, string | undefined> = {
 export const MONITOR_AUTHORING_HEADER =
 	"Monitor events fired. Do the work they call for now, using your tools, before you reply.";
 /** The report rule that precedes the JSON response contract. */
-export const MONITOR_AUTHORING_REPORT_RULE = `Report only after the work is done. Each note states what you actually did and found: commands run, files changed, commits, links, results. A note that restates the task instead of reporting results is rejected and not delivered. Keep each note at most ${MAX_AUTHORING_NOTE_BYTES} bytes (UTF-8), each entry's compact JSON at most ${MAX_AUTHORING_ENTRY_BYTES} bytes (${MAX_CHANGE_ONLY_AUTHORING_ENTRY_BYTES.toLocaleString("en-US")} with factKey/revision metadata; JSON escaping counts), and the entire JSON response under 16 KiB (UTF-8), including all events and JSON syntax. Summarize long results and link to details.`;
+export const MONITOR_AUTHORING_REPORT_RULE =
+	"Report only after the work is done. Each note states what you actually did and found: commands run, files changed, commits, links, results. A note that restates the task instead of reporting results is rejected and not delivered. Keep the entire JSON response under 16 KiB (UTF-8), including all events and JSON syntax. Summarize long results and link to details.";
 
 /** Scheduled monitors only: a turn that waits for outside work blocks its own next slots. */
 export const MONITOR_AUTHORING_NO_WAIT_RULE =
@@ -232,7 +235,7 @@ export function buildMonitorAuthoringPrompt(input: {
 		? `{"eventId","note","deliver","factKey"?,"revision"?}`
 		: `{"eventId","note","deliver"}`;
 	lines.push(
-		`Respond ONLY with a JSON array containing exactly one ${format} entry per event: ${JSON.stringify(input.events)}`,
+		`Respond ONLY with a JSON array of entries up to ${authoringEntryBudgetBytes(input.events.length)} bytes each (compact JSON, UTF-8, escaping included), containing exactly one ${format} entry per event: ${JSON.stringify(input.events)}`,
 	);
 	return lines.join("\n");
 }
@@ -3050,23 +3053,6 @@ export class MonitorPropagator {
 									new Error(
 										`authoring response entry is invalid: deliver ${entry.deliver ? "true" : "false"} with a silence marker note`,
 									),
-								);
-								continue;
-							}
-							if (Buffer.byteLength(entry.note, "utf8") > MAX_AUTHORING_NOTE_BYTES) {
-								invalidEntryErrors.set(
-									eventId,
-									new Error(`authoring response entry note exceeds ${MAX_AUTHORING_NOTE_BYTES} UTF-8 bytes`),
-								);
-								continue;
-							}
-							const entryLimit = monitor.changeOnlyPolicy
-								? MAX_CHANGE_ONLY_AUTHORING_ENTRY_BYTES
-								: MAX_AUTHORING_ENTRY_BYTES;
-							if (Buffer.byteLength(JSON.stringify(entry), "utf8") > entryLimit) {
-								invalidEntryErrors.set(
-									eventId,
-									new Error(`authoring response entry exceeds ${entryLimit} serialized bytes`),
 								);
 								continue;
 							}
