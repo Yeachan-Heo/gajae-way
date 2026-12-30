@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { closeSync, openSync } from "node:fs";
+import { closeSync, openSync, readFileSync } from "node:fs";
 import {
 	access,
 	chmod,
@@ -279,6 +279,48 @@ async function fileExists(filePath: string): Promise<boolean> {
 	}
 }
 
+const PROJECT_ENV_FILES = [
+	".env",
+	".env.local",
+	".env.development",
+	".env.production",
+	".env.test",
+	".env.development.local",
+	".env.production.local",
+	".env.test.local",
+];
+
+function projectDotenvDeclaresBinDir(cwd: string, env: NodeJS.ProcessEnv): boolean {
+	const roots = new Set<string>([cwd, process.cwd()]);
+	if (env.PWD) roots.add(env.PWD);
+	for (const root of roots) {
+		for (const file of PROJECT_ENV_FILES) {
+			let text: string;
+			try {
+				text = readFileSync(join(root, file), "utf8");
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+				throw error;
+			}
+			for (const match of text.matchAll(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/gm)) {
+				const name = match[1];
+				if (name === undefined) continue;
+				const key = process.platform === "win32" ? name.toUpperCase() : name;
+				if (key === "GAJAEWAY_BIN_DIR") return true;
+			}
+		}
+	}
+	return false;
+}
+
+/** Fail closed when a project dotenv could feed the companion executable selector. */
+function assertTrustedBinDirEnvironment(cwd: string, env: NodeJS.ProcessEnv): void {
+	if (!env.GAJAEWAY_BIN_DIR?.trim()) return;
+	if (projectDotenvDeclaresBinDir(cwd, env)) {
+		throw new SetupError("Cannot trust project-declared GAJAEWAY_BIN_DIR; launch from a clean service directory");
+	}
+}
+
 /**
  * Resolves a sibling gajae-way executable in priority order:
  * 1. Explicit `--bin-dir` or `GAJAEWAY_BIN_DIR`
@@ -287,6 +329,9 @@ async function fileExists(filePath: string): Promise<boolean> {
  *
  * Never probes the invocation cwd: a `dist/` directory in an untrusted working
  * directory must not be able to hijack the trusted binaries `up` launches.
+ * A project dotenv may not supply `GAJAEWAY_BIN_DIR`; an explicit `--bin-dir`
+ * override stays trusted, while inherited env vars are rejected when a project
+ * dotenv declares the selector as well.
  */
 export async function resolveGajaewayBinary(
 	name: string,
@@ -294,8 +339,12 @@ export async function resolveGajaewayBinary(
 		readonly binDir?: string;
 		readonly env?: NodeJS.ProcessEnv;
 		readonly execPath?: string;
+		readonly cwd?: string;
 	} = {},
 ): Promise<string> {
+	if (!options.binDir?.trim()) {
+		assertTrustedBinDirEnvironment(options.cwd ?? process.cwd(), options.env ?? process.env);
+	}
 	for (const dir of gajaewayBinDirCandidates(options)) {
 		const candidate = join(dir, name);
 		if (await isExecutableFile(candidate)) return candidate;
@@ -1096,6 +1145,7 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 			binDir,
 			env,
 			execPath: options.execPath,
+			cwd,
 		});
 		const configuredSocket = await effectiveGatewaySocketPath(options.home);
 		let socket: string;
@@ -1135,6 +1185,8 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 			GAJAEWAY_HOME: options.home,
 			...(installedBinDir !== undefined ? { PATH: prependPathDir(env.PATH, installedBinDir) } : {}),
 		};
+		// Never propagate a project-dotenv selector to the processes `up` launches.
+		if (env.GAJAEWAY_BIN_DIR?.trim() && projectDotenvDeclaresBinDir(cwd, env)) delete childEnv.GAJAEWAY_BIN_DIR;
 		const existingTracked = await readTrackedPids(options.home);
 		const initialAliveByRole = new Map<string, TrackedUpProcess>();
 		let discardedStale = false;
@@ -1363,6 +1415,7 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 				binDir,
 				env,
 				execPath: options.execPath,
+				cwd,
 			});
 			return spawnTracked(role, adapterBin, {
 				cmd: adapterBin,
@@ -1589,15 +1642,16 @@ export async function runDown(options: DownOptions): Promise<DownResult> {
 			const handle = await openVerifiedProcessHandle(proc, verifyProcess, openOwnershipHandle);
 			if (handle !== undefined) ownershipHandles.set(proc, handle);
 		}
-		const daemon = tracked.find((proc) => proc.role === "daemon");
+		const managedDaemon = tracked.find((proc) => proc.role === "daemon");
 		// Only send graceful shutdown to the socket recorded for this up-managed verified daemon;
 		// an external service manager owns its gateway and is not shut down here.
 		const daemonOwnsSocket =
-			daemon?.socket !== undefined &&
-			resolve(daemon.socket) === resolve(socket) &&
-			ownershipHandles.has(daemon) &&
-			(await verifyProcess(daemon));
-		const daemonStopped = daemonOwnsSocket && daemon !== undefined ? await shutdownGateway(socket, daemon.pid) : false;
+			managedDaemon?.socket !== undefined &&
+			resolve(managedDaemon.socket) === resolve(socket) &&
+			ownershipHandles.has(managedDaemon) &&
+			(await verifyProcess(managedDaemon));
+		const daemonStopped =
+			daemonOwnsSocket && managedDaemon !== undefined ? await shutdownGateway(socket, managedDaemon.pid) : false;
 		const signaled: TrackedUpProcess[] = [];
 		const deadline = Date.now() + stopTimeoutMs;
 		const signalVerified = async (procs: readonly TrackedUpProcess[]): Promise<void> => {

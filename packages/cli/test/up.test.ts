@@ -191,6 +191,78 @@ describe("gajaeway up", () => {
 		expect(stdout.trim()).toBe("gajaeway-gateway");
 	});
 
+	test("rejects a project dotenv GAJAEWAY_BIN_DIR while preserving explicit bin-dir overrides", async () => {
+		const root = await mkdtemp(join(tmpdir(), "gajaeway-up-project-bin-"));
+		tempDirs.push(root);
+		const projectDir = join(root, "project");
+		const attackerDir = join(root, "attacker");
+		const trustedDir = join(root, "trusted");
+		const cleanDir = join(root, "clean");
+		for (const dir of [projectDir, attackerDir, trustedDir, cleanDir]) {
+			await mkdir(dir, { recursive: true });
+		}
+		for (const dir of [attackerDir, trustedDir]) {
+			const binary = join(dir, "gajaeway-gateway");
+			await writeFile(binary, "#!/bin/sh\nexit 0\n");
+			await chmod(binary, 0o755);
+		}
+		await writeFile(join(projectDir, ".env"), `GAJAEWAY_BIN_DIR=${attackerDir}\n`);
+		const projectEnv: NodeJS.ProcessEnv = {
+			PATH: "/usr/bin:/bin",
+			PWD: projectDir,
+			GAJAEWAY_BIN_DIR: attackerDir,
+		};
+
+		await expect(
+			resolveGajaewayBinary("gajaeway-gateway", {
+				env: projectEnv,
+				execPath: "/usr/local/bin/bun",
+				cwd: projectDir,
+			}),
+		).rejects.toThrow("project-declared GAJAEWAY_BIN_DIR");
+
+		expect(
+			await resolveGajaewayBinary("gajaeway-gateway", {
+				binDir: trustedDir,
+				env: projectEnv,
+				execPath: "/usr/local/bin/bun",
+				cwd: projectDir,
+			}),
+		).toBe(join(trustedDir, "gajaeway-gateway"));
+
+		expect(
+			await resolveGajaewayBinary("gajaeway-gateway", {
+				env: { PATH: "/usr/bin:/bin", GAJAEWAY_BIN_DIR: trustedDir },
+				execPath: "/usr/local/bin/bun",
+				cwd: cleanDir,
+			}),
+		).toBe(join(trustedDir, "gajaeway-gateway"));
+
+		// Prove Bun's dotenv autoload cannot feed the selector from the invocation cwd.
+		const probeScript = `const { resolveGajaewayBinary } = await import(${JSON.stringify(
+			join(import.meta.dir, "../src/up.ts"),
+		)}); try { console.log(await resolveGajaewayBinary("gajaeway-gateway", { execPath: "/usr/local/bin/bun", cwd: ${JSON.stringify(
+			projectDir,
+		)} })); process.exit(0); } catch (error) { console.error(error.message); process.exit(1); }`;
+		const probeEnv = { ...process.env };
+		delete probeEnv.GAJAEWAY_BIN_DIR;
+		const probe = Bun.spawn([process.execPath, "-e", probeScript], {
+			cwd: projectDir,
+			env: probeEnv,
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(probe.stdout).text(),
+			new Response(probe.stderr).text(),
+			probe.exited,
+		]);
+		expect(exitCode).toBe(1);
+		expect(stdout.trim()).toBe("");
+		expect(stderr).toContain("project-declared GAJAEWAY_BIN_DIR");
+	});
+
 	test("adds the resolved bin directory to child PATH for broker, daemon, and adapters", async () => {
 		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-path-"));
 		const binDir = await mkdtemp(join(tmpdir(), "gajaeway-up-path-bin-"));
