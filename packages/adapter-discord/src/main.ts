@@ -3855,7 +3855,7 @@ export class ReconnectingGateway {
 					`Discord image dead-letter for message ${entry.messageId} could not be persisted; keeping the terminal outbox state.`,
 				);
 		}
-		await this.#imageOutbox.put({
+		await this.putImageCompletion(entry, {
 			messageId: entry.messageId,
 			channelId: entry.channelId,
 			...(beforeAuthorization
@@ -4564,6 +4564,7 @@ export class ReconnectingGateway {
 	/**
 	 * Declined completions that overflow the ordinary fence budget settle through the separate
 	 * context-only budget instead of retrying a refused tombstone until the 24h deadline.
+	 * Terminal completions keep their existing evidence handling.
 	 */
 	private async putImageCompletion(entry: PendingImage, tombstone: PendingImage): Promise<void> {
 		try {

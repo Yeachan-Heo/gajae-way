@@ -94,6 +94,15 @@ const MAX_DECLINED_IMAGES_PER_CHANNEL = 2_000;
 const MAX_DECLINED_IMAGES = 10_000;
 const MAX_DECLINED_BYTES_PER_CHANNEL = 512 * 1024;
 const MAX_DECLINED_BYTES = 1024 * 1024;
+// Preflight-authorized intents may settle as declined tombstones even when
+// unengaged traffic has filled the ordinary fence budget. They reserve a
+// bounded overflow share instead of bypassing capacity, and completion must
+// enforce the ordinary fence bound or transfer the row to the context-only
+// budget so aggregate declined count and byte limits stay hard bounds.
+const MAX_PREFLIGHT_DECLINED_RESERVE_PER_CHANNEL = 50;
+const MAX_PREFLIGHT_DECLINED_RESERVE = 250;
+const MAX_PREFLIGHT_DECLINED_RESERVE_BYTES_PER_CHANNEL = 256 * 1024;
+const MAX_PREFLIGHT_DECLINED_RESERVE_BYTES = 1024 * 1024;
 // First-seen declines that overflow the fence budget are charged to a separate
 // context-only budget with the same per-channel share and byte backpressure, so
 // they stay durable without letting one channel exhaust delivery evidence.
@@ -505,15 +514,29 @@ export class ImageOutbox {
 					// admission share or grow the journal without bound.
 					const completed = pruned.filter((pending) => pending.completed && pending.declined !== true);
 					const declined = declinedFenceUsage(pruned, entry.channelId);
-					// Preflight-authorized intents never wait on declined-fence capacity:
-					// unengaged traffic must not be able to reserve the admission budget
-					// authorized images need. Final chat.send authorization is unchanged.
+					// Preflight-authorized intents still reserve bounded declined-tombstone
+					// capacity even though unengaged traffic cannot be allowed to fill the
+					// admission budget authorized images need. Completion enforces the
+					// ordinary fence bound or transfers the row to the context-only budget.
+					const declinedLimits =
+						admission.authorized === true
+							? {
+									perChannelCount: MAX_DECLINED_IMAGES_PER_CHANNEL + MAX_PREFLIGHT_DECLINED_RESERVE_PER_CHANNEL,
+									totalCount: MAX_DECLINED_IMAGES + MAX_PREFLIGHT_DECLINED_RESERVE,
+									perChannelBytes: MAX_DECLINED_BYTES_PER_CHANNEL + MAX_PREFLIGHT_DECLINED_RESERVE_BYTES_PER_CHANNEL,
+									totalBytes: MAX_DECLINED_BYTES + MAX_PREFLIGHT_DECLINED_RESERVE_BYTES,
+								}
+							: {
+									perChannelCount: MAX_DECLINED_IMAGES_PER_CHANNEL,
+									totalCount: MAX_DECLINED_IMAGES,
+									perChannelBytes: MAX_DECLINED_BYTES_PER_CHANNEL,
+									totalBytes: MAX_DECLINED_BYTES,
+								};
 					const declinedAdmissionBlocked =
-						admission.authorized !== true &&
-						(declined.channel.count > MAX_DECLINED_IMAGES_PER_CHANNEL ||
-							declined.total.count > MAX_DECLINED_IMAGES ||
-							declined.channel.bytes > MAX_DECLINED_BYTES_PER_CHANNEL ||
-							declined.total.bytes > MAX_DECLINED_BYTES);
+						declined.channel.count > declinedLimits.perChannelCount ||
+						declined.total.count > declinedLimits.totalCount ||
+						declined.channel.bytes > declinedLimits.perChannelBytes ||
+						declined.total.bytes > declinedLimits.totalBytes;
 					if (
 						terminal.filter((pending) => pending.channelId === entry.channelId).length >=
 							MAX_TERMINAL_IMAGES_PER_CHANNEL ||
@@ -525,6 +548,15 @@ export class ImageOutbox {
 				}
 			}
 			if (entry.completed === true && entry.declined === true) {
+				// Updating a row already charged to the same declined budget keeps
+				// progressing even when a legacy journal is already overfull. A row
+				// entering (or transferring between) a declined budget must obey its
+				// hard count and byte bounds, including preflight-authorized intents
+				// whose admission used the bounded reservation above.
+				const replacesSameBudget =
+					existing?.completed === true &&
+					existing.declined === true &&
+					(existing.contextOnly === true) === (entry.contextOnly === true);
 				if (entry.contextOnly === true) {
 					let usage = contextOnlyUsage(pruned, entry.channelId);
 					if (usage.channel.bytes > MAX_CONTEXT_ONLY_BYTES_PER_CHANNEL || usage.total.bytes > MAX_CONTEXT_ONLY_BYTES) {
@@ -534,7 +566,7 @@ export class ImageOutbox {
 						usage = contextOnlyUsage(pruned, entry.channelId);
 					}
 					if (
-						index === -1 &&
+						!replacesSameBudget &&
 						(usage.channel.count > MAX_CONTEXT_ONLY_IMAGES_PER_CHANNEL ||
 							usage.total.count > MAX_CONTEXT_ONLY_IMAGES ||
 							usage.channel.bytes > MAX_CONTEXT_ONLY_BYTES_PER_CHANNEL ||
@@ -552,20 +584,14 @@ export class ImageOutbox {
 						pruned = pruneEntries(entries);
 						usage = declinedFenceUsage(pruned, entry.channelId);
 					}
-					if (index === -1) {
-						// First-seen declined fences never pass unresolved-intent admission, so
-						// their count and byte bounds must bind here. Never accept a new fence
-						// that would grow the journal past its replay-safe capacity, and never
-						// evict an existing live fence to make room. Updating an existing row
-						// keeps progressing even when a legacy journal is already overfull.
-						if (
-							usage.channel.count > MAX_DECLINED_IMAGES_PER_CHANNEL ||
+					if (
+						!replacesSameBudget &&
+						(usage.channel.count > MAX_DECLINED_IMAGES_PER_CHANNEL ||
 							usage.total.count > MAX_DECLINED_IMAGES ||
 							usage.channel.bytes > MAX_DECLINED_BYTES_PER_CHANNEL ||
-							usage.total.bytes > MAX_DECLINED_BYTES
-						)
-							throw new ImageOutboxCapacityError();
-					}
+							usage.total.bytes > MAX_DECLINED_BYTES)
+					)
+						throw new ImageOutboxCapacityError();
 				}
 			}
 			await writeEntries(this.#path, pruned);

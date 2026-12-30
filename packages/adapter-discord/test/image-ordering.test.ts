@@ -2850,6 +2850,155 @@ test("unengaged guild images cannot exhaust declined-fence admission for an auth
 	}
 }, 12_000);
 
+test("repeated preflight-authorized declines cannot exceed the declined-fence budget", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-authorized-decline-budget-"));
+	const cleanupTimers = trackTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "authorized-decline-budget";
+	const now = Date.now();
+	const requests: Array<{ verb: string; params: any }> = [];
+	let preparations = 0;
+	const guildMessage = (id: string) => ({
+		id,
+		content: `<@${bot.id}> look`,
+		author: { id: "human", username: "human", bot: false },
+		channel: { id: channelId, name: "general", isDMBased: () => false },
+		mentions: { has: (user: unknown) => user === bot },
+		attachments: [{ name: "photo.png", contentType: "image/png", url: "https://cdn.discordapp.com/photo.png" }],
+	});
+	try {
+		// Fill the channel's declined-fence budget with live replay fences.
+		const fences = Array.from({ length: 2_000 }, (_, index) => ({
+			messageId: snowflakeFromTimestamp(now - 120_000 - (2_000 - index)),
+			channelId,
+			completed: true,
+			completedAt: now,
+			declined: true,
+		}));
+		await writeFile(outboxPath, JSON.stringify(fences));
+		const messages = Array.from({ length: 2 }, (_, index) =>
+			guildMessage(snowflakeFromTimestamp(now - 30_000 - index)),
+		);
+		const sources = new Map<string, unknown>(messages.map((entry) => [entry.id, entry]));
+		const adapter = gateway(
+			cursorPath,
+			async () => ({
+				messages: {
+					fetch: async (query: unknown) =>
+						typeof query === "string" ? sources.get(query) : sources.get((query as { message?: string }).message ?? ""),
+				},
+			}),
+			requests,
+			{ [channelId]: { engagement: "mention-open" } },
+			async (verb) => {
+				if (verb !== "chat.send") return { engaged: false, turnId: null };
+				// Another accepted turn spent the remaining budget during image preparation.
+				return { engaged: false, turnId: null };
+			},
+			async () => {
+				preparations++;
+				return { images: [image], notice: "" };
+			},
+			true,
+			"unused-socket",
+			async () => {},
+			async () => ({ engaged: true }),
+		);
+		for (const message of messages) {
+			const engagement = decideInbound(message as never, bot, {});
+			expect(engagement).toBeDefined();
+			expect(await bounded(adapter.processImage(message as never, engagement!))).toBe("acked");
+		}
+		// A regression that bypassed the bound would let each repeat add a third
+		// ordinary fence; the completion must transfer to the context-only budget.
+		expect(preparations).toBe(2);
+		const rows = JSON.parse(await readFile(outboxPath, "utf8")) as Array<{
+			messageId: string;
+			completed?: boolean;
+			declined?: boolean;
+			contextOnly?: boolean;
+		}>;
+		expect(rows.filter((entry) => entry.declined === true && entry.contextOnly !== true)).toHaveLength(2_000);
+		expect(rows.filter((entry) => entry.contextOnly === true)).toHaveLength(2);
+		for (const message of messages) {
+			expect(rows.find((entry) => entry.messageId === message.id)).toMatchObject({
+				completed: true,
+				declined: true,
+				contextOnly: true,
+			});
+		}
+		expect(rows.find((entry) => entry.messageId === fences[0]?.messageId)).toEqual(fences[0]);
+	} finally {
+		cleanupTimers();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 15_000);
+
+test("preflight-authorized pre-authorization control rejection settles as a context-only fence", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-authorized-control-budget-"));
+	const cleanupTimers = trackTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "authorized-control-budget-dm";
+	const now = Date.now();
+	const id = snowflakeFromTimestamp(now - 30_000);
+	const message = { ...dmMessage(id, channelId, true), content: "/new" };
+	const requests: Array<{ verb: string; params: any }> = [];
+	let preparations = 0;
+	try {
+		const fences = Array.from({ length: 2_000 }, (_, index) => ({
+			messageId: snowflakeFromTimestamp(now - 120_000 - (2_000 - index)),
+			channelId,
+			completed: true,
+			completedAt: now,
+			declined: true,
+		}));
+		await writeFile(outboxPath, JSON.stringify(fences));
+		const adapter = gateway(
+			cursorPath,
+			async () => ({ messages: { fetch: async (query: unknown) => (singleFetchId(query) === id ? message : []) } }),
+			requests,
+			{},
+			async (verb) => {
+				if (verb === "gateway.status") return { database: { identity: "test-db" } };
+				return { engaged: true, turnId: "turn" };
+			},
+			async () => {
+				preparations++;
+				return { images: [image], notice: "" };
+			},
+			true,
+			"unused-socket",
+			async () => {},
+			async () => ({ engaged: true }),
+		);
+		const engagement = decideInbound(message as never, bot, {});
+		expect(engagement).toBeDefined();
+		expect(await bounded(adapter.processImage(message as never, engagement!))).toBe("skip");
+		expect(preparations).toBe(0);
+		expect(requests.filter((entry) => entry.verb === "chat.send")).toHaveLength(0);
+		const rows = JSON.parse(await readFile(outboxPath, "utf8")) as Array<{
+			messageId: string;
+			completed?: boolean;
+			declined?: boolean;
+			adapterDeclined?: boolean;
+			contextOnly?: boolean;
+		}>;
+		expect(rows.filter((entry) => entry.declined === true && entry.contextOnly !== true)).toHaveLength(2_000);
+		expect(rows.find((entry) => entry.messageId === id)).toMatchObject({
+			completed: true,
+			declined: true,
+			adapterDeclined: true,
+			contextOnly: true,
+		});
+		expect(rows.find((entry) => entry.messageId === fences[0]?.messageId)).toEqual(fences[0]);
+	} finally {
+		cleanupTimers();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 15_000);
+
 test("a preflight-declined image records context without preparing and retries after a gateway refusal", async () => {
 	const home = await mkdtemp(join(tmpdir(), "discord-image-declined-context-retry-"));
 	const held = holdRetryTimers();

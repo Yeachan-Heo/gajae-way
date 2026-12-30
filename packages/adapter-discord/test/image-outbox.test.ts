@@ -705,6 +705,179 @@ describe("ImageOutbox", () => {
 		expect((await outbox.load()).filter((entry) => entry.declined === true)).toHaveLength(2_001);
 	});
 
+	test("preflight-authorized declines cannot exceed the declined-fence count budget", async () => {
+		const at = Date.now() - 60_000;
+		const fences = Array.from({ length: 2_000 }, (_, index) => ({
+			messageId: recentSnowflake(index, at),
+			channelId: "channel",
+			completed: true,
+			completedAt: Date.now(),
+			declined: true,
+		}));
+		await writeFile(path, JSON.stringify(fences));
+		const outbox = new ImageOutbox(path);
+		for (let index = 0; index < 4; index++) {
+			const id = recentSnowflake(20_000 + index, at);
+			const admitted: PendingImage = { messageId: id, channelId: "channel", request: { image: "prepared" } };
+			// Preflight-authorized work is still admitted past the full fence budget.
+			await expect(outbox.put(admitted, { authorized: true })).resolves.toBeUndefined();
+			const declined = {
+				messageId: id,
+				channelId: "channel",
+				completed: true,
+				completedAt: Date.now(),
+				declined: true,
+			};
+			// Its decline completion must not grow the ordinary fence set past its hard bound.
+			await expect(outbox.put(declined)).rejects.toBeInstanceOf(ImageOutboxCapacityError);
+			// Overflow transfers to the bounded context-only budget instead of evicting a fence.
+			await expect(outbox.put({ ...declined, contextOnly: true })).resolves.toBeUndefined();
+		}
+		const loaded = await outbox.load();
+		expect(
+			loaded.filter((entry) => entry.completed && entry.declined === true && entry.contextOnly !== true),
+		).toHaveLength(2_000);
+		expect(loaded.filter((entry) => entry.contextOnly === true)).toHaveLength(4);
+		expect(loaded.find((entry) => entry.messageId === fences[0]!.messageId)).toEqual(fences[0]);
+	});
+
+	test("preflight-authorized admission reserves bounded capacity past a full fence budget", async () => {
+		const at = Date.now() - 60_000;
+		const fences = Array.from({ length: 2_000 }, (_, index) => ({
+			messageId: recentSnowflake(index, at),
+			channelId: "channel",
+			completed: true,
+			completedAt: Date.now(),
+			declined: true,
+		}));
+		await writeFile(path, JSON.stringify(fences));
+		const outbox = new ImageOutbox(path);
+		let admittedCount = 0;
+		for (let index = 0; index < 100; index++) {
+			try {
+				await outbox.put(
+					{
+						messageId: recentSnowflake(20_000 + index, at),
+						channelId: "channel",
+						request: { image: "prepared" },
+					},
+					{ authorized: true },
+				);
+				admittedCount++;
+			} catch (error) {
+				expect(error).toBeInstanceOf(ImageOutboxCapacityError);
+				break;
+			}
+		}
+		expect(admittedCount).toBe(50);
+		expect(await outbox.load()).toHaveLength(2_050);
+	});
+
+	test("preflight-authorized admission reserves the bounded global fence overflow share", async () => {
+		const at = Date.now() - 60_000;
+		const fences = Array.from({ length: 10_000 }, (_, index) => ({
+			messageId: recentSnowflake(index, at),
+			channelId: `c${index % 5}`,
+			completed: true,
+			declined: true,
+		}));
+		await writeFile(path, JSON.stringify(fences));
+		const outbox = new ImageOutbox(path);
+		let admittedCount = 0;
+		for (let index = 0; index < 300; index++) {
+			try {
+				await outbox.put(
+					{
+						messageId: recentSnowflake(20_000 + index, at),
+						channelId: "authorized",
+						request: { image: "prepared" },
+					},
+					{ authorized: true },
+				);
+				admittedCount++;
+			} catch (error) {
+				expect(error).toBeInstanceOf(ImageOutboxCapacityError);
+				break;
+			}
+		}
+		expect(admittedCount).toBe(250);
+		expect(await outbox.load()).toHaveLength(10_250);
+	}, 20_000);
+
+	test("preflight-authorized decline completion cannot bypass the byte budget", async () => {
+		const at = Date.now() - 60_000;
+		const rows = Array.from({ length: 300 }, (_, index) => ({
+			messageId: recentSnowflake(index, at),
+			channelId: "dm",
+			completed: true,
+			completedAt: Date.now(),
+			declined: true,
+			dm: true,
+			sourceText: "x".repeat(2_000),
+		}));
+		await writeFile(path, JSON.stringify(rows));
+		const outbox = new ImageOutbox(path);
+		const id = recentSnowflake(20_000, at);
+		const admitted: PendingImage = { messageId: id, channelId: "dm", request: { image: "prepared" } };
+		// The 300 rows exceed the 512 KiB channel share but fit the bounded reservation.
+		await expect(outbox.put(admitted, { authorized: true })).resolves.toBeUndefined();
+		await expect(
+			outbox.put({
+				messageId: id,
+				channelId: "dm",
+				completed: true,
+				completedAt: Date.now(),
+				declined: true,
+				dm: true,
+				sourceIdentity: "attachment",
+				sourceText: "y".repeat(2_000),
+			}),
+		).rejects.toBeInstanceOf(ImageOutboxCapacityError);
+		expect((await outbox.load()).filter((entry) => entry.declined === true)).toHaveLength(300);
+	});
+
+	test("preflight-authorized decline cannot transfer past the context-only budget", async () => {
+		const at = Date.now() - 60_000;
+		const fences = Array.from({ length: 2_000 }, (_, index) => ({
+			messageId: recentSnowflake(index, at),
+			channelId: "noisy",
+			completed: true,
+			completedAt: Date.now(),
+			declined: true,
+		}));
+		const contextOnly = Array.from({ length: 2_000 }, (_, index) => ({
+			messageId: recentSnowflake(10_000 + index, at),
+			channelId: "noisy",
+			completed: true,
+			completedAt: Date.now(),
+			declined: true,
+			contextOnly: true,
+		}));
+		await writeFile(path, JSON.stringify([...fences, ...contextOnly]));
+		const outbox = new ImageOutbox(path);
+		const id = recentSnowflake(30_000, at);
+		await expect(
+			outbox.put({ messageId: id, channelId: "noisy", request: { image: "prepared" } }, { authorized: true }),
+		).resolves.toBeUndefined();
+		await expect(
+			outbox.put({ messageId: id, channelId: "noisy", completed: true, completedAt: Date.now(), declined: true }),
+		).rejects.toBeInstanceOf(ImageOutboxCapacityError);
+		await expect(
+			outbox.put({
+				messageId: id,
+				channelId: "noisy",
+				completed: true,
+				completedAt: Date.now(),
+				declined: true,
+				contextOnly: true,
+			}),
+		).rejects.toBeInstanceOf(ImageOutboxCapacityError);
+		const loaded = await outbox.load();
+		expect(loaded.filter((entry) => entry.contextOnly === true)).toHaveLength(2_000);
+		expect(loaded.find((entry) => entry.messageId === fences[0]!.messageId)).toEqual(fences[0]);
+		expect(loaded.find((entry) => entry.messageId === id)).toMatchObject({ request: { image: "prepared" } });
+	});
+
 	test("declined fences do not consume the completed evidence cap", async () => {
 		const at = Date.now() - 60_000;
 		const base = 1571558400000000000n;
