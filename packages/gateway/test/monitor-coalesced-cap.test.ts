@@ -24,7 +24,7 @@ test("238 coalesced events are authored once in batches whose silent responses f
 		const requests: string[][] = [];
 		const responseBytes: number[] = [];
 		const silentResponse = (eventIds: string[]) =>
-			JSON.stringify(eventIds.map((eventId) => ({ eventId, note: "[SILENT]", deliver: false })));
+			JSON.stringify(eventIds.map((eventId) => ({ eventId, note: "recorded", deliver: false })));
 		const sessionPort = sessionPortFromScript({
 			bind: async () => ({ sessionId: "event-session" }),
 			respond: async (_id, text) => {
@@ -68,7 +68,7 @@ test("238 coalesced events are authored once in batches whose silent responses f
 		expect(rows).toHaveLength(238);
 		for (const row of rows) {
 			expect(row.stage).toBe("authored_no_delivery");
-			expect(database.monitors.authoredOutput(row.event_id)).toBe("[SILENT]");
+			expect(database.monitors.authoredOutput(row.event_id)).toBe("recorded");
 		}
 		expect(database.outbox.rows()).toHaveLength(0);
 	} finally {

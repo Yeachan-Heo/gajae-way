@@ -833,21 +833,27 @@ describe("monitor crash-boundary state machine", () => {
 		expect(stage(db, eventId)).toBe("delivered");
 	});
 
-	test("a silent note settles authored_no_delivery, never authored-forever (#94)", async () => {
+	test("a deliver false note settles authored_no_delivery, never authored-forever (#94)", async () => {
 		const {
 			propagator,
 			monitor,
 			database: db,
 		} = await harness(
 			async (_id, text) =>
-				JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "[SILENT]", deliver: false }))),
+				JSON.stringify(
+					eventsFromPrompt(text).map(({ eventId }) => ({
+						eventId,
+						note: "Checked; nothing to deliver.",
+						deliver: false,
+					})),
+				),
 			{ ownerTarget: { origin: { platform: "loopback", kind: "loopback", conversationId: "loopback" } } },
 		);
 		const eventId = propagator.submit(monitor.monitorId, "memory.canonicalize", { at: "now" });
 		for (let attempt = 0; attempt < 100 && db.monitors.authoredOutput(eventId) === undefined; attempt++)
 			await Bun.sleep(10);
 		await propagator.drain();
-		expect(db.monitors.authoredOutput(eventId)).toBe("[SILENT]");
+		expect(db.monitors.authoredOutput(eventId)).toBe("Checked; nothing to deliver.");
 		expect(stage(db, eventId)).toBe("authored_no_delivery");
 		expect(db.outbox.rows()).toHaveLength(0);
 	});

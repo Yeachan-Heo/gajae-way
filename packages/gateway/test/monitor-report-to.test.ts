@@ -213,7 +213,7 @@ test("reportTo omits silent and contract-only notes rejected by the delivery pat
 				JSON.stringify(
 					eventsFromPrompt(text).map(({ eventId, eventType }) => ({
 						eventId,
-						note: eventType === "deploy.silent" ? "[SILENT]" : instruction,
+						note: eventType === "deploy.silent" ? "Checked; nothing to deliver." : instruction,
 						deliver: eventType !== "deploy.silent",
 					})),
 				),
@@ -292,7 +292,10 @@ test("mixed silent and contract-echo batches preserve monitor readiness failure 
 				JSON.stringify(
 					eventsFromPrompt(text).map(({ eventId, payload }) => ({
 						eventId,
-						note: (payload as { readonly kind?: string } | undefined)?.kind === "silent" ? "[SILENT]" : instruction,
+						note:
+							(payload as { readonly kind?: string } | undefined)?.kind === "silent"
+								? "Checked; nothing to deliver."
+								: instruction,
 						deliver: (payload as { readonly kind?: string } | undefined)?.kind !== "silent",
 					})),
 				),

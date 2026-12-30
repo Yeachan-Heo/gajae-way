@@ -1133,7 +1133,7 @@ test("three retryable 'failed' events do not trigger escalation (issue #780, P2 
 				requestAttempts++;
 				if (requestAttempts <= 3) throw new Error("retryable authoring failure");
 				const eventId = input.text.match(/"eventId":"([^"]+)"/)?.[1];
-				const note = requestAttempts === 4 ? "[SILENT]" : instruction;
+				const note = requestAttempts === 4 ? "Checked; nothing to deliver." : instruction;
 				return {
 					workerOutput: {
 						status: "proven",

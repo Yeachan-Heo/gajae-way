@@ -140,7 +140,7 @@ describe("isSilentOutput integration (issue #338: propagate.ts must use the clos
 		expect(db!.outbox.rows()).toHaveLength(1);
 	});
 
-	test("deliver false records the full [SILENT] marker and never sends it", async () => {
+	test("deliver false with a silence marker is rejected, never persisted or sent", async () => {
 		const {
 			propagator,
 			monitor,
@@ -151,11 +151,13 @@ describe("isSilentOutput integration (issue #338: propagate.ts must use the clos
 			{ ownerTarget: { origin: { platform: "loopback", kind: "loopback", conversationId: "loopback" } } },
 		);
 		const eventId = propagator.submit(monitor.monitorId, "memory.canonicalize", { at: "now" });
-		for (let attempt = 0; attempt < 100 && db!.monitors.authoredOutput(eventId) === undefined; attempt++)
+		for (let attempt = 0; attempt < 100 && db!.monitors.eventGet(eventId)?.stage !== "failed_no_retry"; attempt++)
 			await Bun.sleep(10);
 		await propagator.drain();
-		expect(db!.monitors.authoredOutput(eventId)).toBe("[SILENT]");
-		expect(stage(db!, eventId)).toBe("authored_no_delivery");
+		expect(db!.monitors.authoredOutput(eventId)).toBeUndefined();
+		expect(stage(db!, eventId)).toBe("failed_no_retry");
+		expect(db!.monitors.failure(eventId)?.code).toStartWith("authoring_response_invalid");
+		expect(db!.monitors.eventSettlement(eventId)).toBeDefined();
 		expect(db!.outbox.rows()).toHaveLength(0);
 	});
 });

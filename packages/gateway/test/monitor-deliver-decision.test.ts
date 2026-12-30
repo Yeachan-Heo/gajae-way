@@ -86,7 +86,7 @@ test("deliver true sends the note and deliver false records the full note withou
 			JSON.stringify(
 				eventsFromPrompt(prompt).map(({ eventId }) => ({
 					eventId,
-					note: "Checked every queue; nothing needs delivery.\n\n[SILENT] trailing note",
+					note: "Checked every queue; nothing needs delivery.",
 					deliver: false,
 				})),
 			),
@@ -102,9 +102,7 @@ test("deliver true sends the note and deliver false records the full note withou
 		});
 		const skippedId = await pipeline.submitAwaitable(monitor2.monitorId, "deliver.tick", { n: 2 });
 		expect(stage(database, skippedId)).toBe("authored_no_delivery");
-		expect(database.monitors.authoredOutput(skippedId)).toBe(
-			"Checked every queue; nothing needs delivery.\n\n[SILENT] trailing note",
-		);
+		expect(database.monitors.authoredOutput(skippedId)).toBe("Checked every queue; nothing needs delivery.");
 		expect(outboxTexts(database)).toEqual([]);
 		expect(ctx2.delivered).toEqual([]);
 		ctx2.database.close();
@@ -523,6 +521,7 @@ test("upgrade recovery applies the base note rule to a completed pre-74 saved op
 		const ids = {
 			send: crypto.randomUUID(),
 			silent: crypto.randomUUID(),
+			override: crypto.randomUUID(),
 		};
 		const sessionId = "legacy-operation-session";
 		const opRef = "gw-m-legacy-operation";
@@ -539,7 +538,7 @@ test("upgrade recovery applies the base note rule to a completed pre-74 saved op
 			}
 		});
 		// Schema 73 wrote this pointer before the explicit deliver decision existed.
-		const pointer = JSON.stringify({ sessionId, opRef, eventIds: [ids.send, ids.silent] });
+		const pointer = JSON.stringify({ sessionId, opRef, eventIds: [ids.send, ids.silent, ids.override] });
 		for (const id of Object.values(ids)) fresh.core.metaSet(`monitor_authoring_turn:${id}`, pointer);
 		fresh.close();
 		const raw = new Database(path);
@@ -569,6 +568,11 @@ test("upgrade recovery applies the base note rule to a completed pre-74 saved op
 			JSON.stringify([
 				{ eventId: ids.send, note: "Legacy upgrade finding." },
 				{ eventId: ids.silent, note: "[SILENT]" },
+				{
+					eventId: ids.override,
+					note: "Legacy unexpected deliver field finding.",
+					deliver: false,
+				},
 			]),
 		);
 		const delivered: ChatMessagePayload[] = [];
@@ -586,12 +590,17 @@ test("upgrade recovery applies the base note rule to a completed pre-74 saved op
 		expect(sessionPort.sendAttempts).toHaveLength(0);
 		expect(stage(database, ids.send)).toBe("authored");
 		expect(stage(database, ids.silent)).toBe("authored_no_delivery");
+		expect(stage(database, ids.override)).toBe("authored");
 		expect(database.monitors.authoredOutput(ids.send)).toBe("Legacy upgrade finding.");
 		expect(database.monitors.authoredOutput(ids.silent)).toBe("[SILENT]");
+		expect(database.monitors.authoredOutput(ids.override)).toBe("Legacy unexpected deliver field finding.");
 		expect(database.monitors.authoredDeliver(ids.send)).toBe(true);
 		expect(database.monitors.authoredDeliver(ids.silent)).toBe(false);
-		expect(outboxTexts(database)).toEqual(["Legacy upgrade finding."]);
-		expect(delivered.map((payload) => payload.text)).toEqual(["Legacy upgrade finding."]);
+		expect(database.monitors.authoredDeliver(ids.override)).toBe(true);
+		expect(outboxTexts(database)).toEqual(["Legacy upgrade finding.\nLegacy unexpected deliver field finding."]);
+		expect(delivered.map((payload) => payload.text)).toEqual([
+			"Legacy upgrade finding.\nLegacy unexpected deliver field finding.",
+		]);
 	} finally {
 		await pipeline?.drain();
 		pipeline?.dispose();
@@ -782,6 +791,13 @@ test.each([
 		"deliver true with a closing silence marker",
 		(eventId: string) => [{ eventId, note: "Checked everything.\n\n[SILENT]", deliver: true }],
 	],
+	["deliver false with blank note", (eventId: string) => [{ eventId, note: "  \n ", deliver: false }]],
+	["deliver false with an empty note", (eventId: string) => [{ eventId, note: "", deliver: false }]],
+	["deliver false with a silence marker", (eventId: string) => [{ eventId, note: "[SILENT]", deliver: false }]],
+	[
+		"deliver false with a closing silence marker",
+		(eventId: string) => [{ eventId, note: "Checked everything.\n\n[SILENT]", deliver: false }],
+	],
 ])("rejects invalid authoring answer: %s without delivery or persistence", async (_label, makeEntry) => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-deliver-invalid-"));
 	let database: Store | undefined;
@@ -801,7 +817,9 @@ test.each([
 		});
 		const eventId = await pipeline.submitAwaitable(monitor.monitorId, "invalid.tick", { n: 1 });
 		expect(stage(database, eventId)).toBe("failed_no_retry");
+		expect(stage(database, eventId)).not.toBe("authored_no_delivery");
 		expect(database.monitors.authoredOutput(eventId)).toBeUndefined();
+		expect(database.monitors.eventSettlement(eventId)).toBeDefined();
 		expect(database.monitors.failure(eventId)?.code).toStartWith("authoring_response_invalid");
 		expect(database.monitors.failure(eventId)?.protocol_reason).toBeDefined();
 		expect(ctx.database.outbox.rows()).toEqual([]);

@@ -81,7 +81,7 @@ async function exercisePublication(options: {
 				JSON.stringify(
 					eventsFromPrompt(text).map(({ eventId }) => ({
 						eventId,
-						note: silent ? "[SILENT]" : note,
+						note: silent ? "Checked; nothing to deliver." : note,
 						deliver: !silent,
 					})),
 				),

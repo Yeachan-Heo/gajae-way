@@ -589,7 +589,7 @@ test("memory.debloat: the authoring turn sees the oversized memory files scanned
 					const [event] = JSON.parse(input.text.match(/\[\{.*\]$/s)![0]) as Array<{ eventId: string }>;
 					scripted.complete(
 						input.opRef,
-						JSON.stringify([{ eventId: event!.eventId, note: "[SILENT]", deliver: false }]),
+						JSON.stringify([{ eventId: event!.eventId, note: "Checked; nothing oversized.", deliver: false }]),
 					);
 				},
 			}),

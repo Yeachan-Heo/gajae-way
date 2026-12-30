@@ -550,7 +550,11 @@ test("first-attempt bind failure counter resets on successful bind (#748)", asyn
 					workerOutput: {
 						status: "proven",
 						text: JSON.stringify(
-							eventIdsFromPrompt(input.text).map((eventId) => ({ eventId, note: "[SILENT]", deliver: false })),
+							eventIdsFromPrompt(input.text).map((eventId) => ({
+								eventId,
+								note: "Checked; nothing to deliver.",
+								deliver: false,
+							})),
 						),
 					},
 				}) as never,
@@ -774,7 +778,11 @@ test.each([
 					workerOutput: {
 						status: "proven",
 						text: JSON.stringify(
-							eventIdsFromPrompt(input.text).map((eventId) => ({ eventId, note: "[SILENT]", deliver: false })),
+							eventIdsFromPrompt(input.text).map((eventId) => ({
+								eventId,
+								note: "Checked; nothing to deliver.",
+								deliver: false,
+							})),
 						),
 					},
 				}) as never,
@@ -947,7 +955,11 @@ test("first-attempt bind observation commits atomically with epoch rotation and 
 					workerOutput: {
 						status: "proven",
 						text: JSON.stringify(
-							eventIdsFromPrompt(input.text).map((eventId) => ({ eventId, note: "[SILENT]", deliver: false })),
+							eventIdsFromPrompt(input.text).map((eventId) => ({
+								eventId,
+								note: "Checked; nothing to deliver.",
+								deliver: false,
+							})),
 						),
 					},
 				}) as never,
@@ -1289,7 +1301,11 @@ test("startup recovery records an inline-recovered first bind observation indepe
 					workerOutput: {
 						status: "proven",
 						text: JSON.stringify(
-							eventIdsFromPrompt(input.text).map((eventId) => ({ eventId, note: "[SILENT]", deliver: false })),
+							eventIdsFromPrompt(input.text).map((eventId) => ({
+								eventId,
+								note: "Checked; nothing to deliver.",
+								deliver: false,
+							})),
 						),
 					},
 				}) as never,

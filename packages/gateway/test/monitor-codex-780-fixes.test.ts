@@ -49,7 +49,7 @@ async function reviewFixture(burstPolicy: "serialize" | "coalesce" = "serialize"
 						[...input.text.matchAll(/"eventId":"([^"]+)"/g)].map((match) => ({
 							eventId: match[1],
 							note: control.silent.has(match[1] ?? "")
-								? "[SILENT]"
+								? "Checked; nothing to deliver."
 								: control.response === "failure"
 									? instruction
 									: "The monitor found new deployment evidence.",

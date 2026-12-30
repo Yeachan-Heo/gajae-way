@@ -2953,26 +2953,30 @@ export class MonitorPropagator {
 							invalidEntryErrors.set(eventId, new Error("authoring response entry missing eventId or note"));
 							continue;
 						}
-						if (legacyHarvest && entry.deliver === undefined) {
-							// A pre-74 operation never carried `deliver`; keep the exact base
-							// note/silence rule for its harvested result only.
+						if (legacyHarvest) {
+							// A pre-74 operation never carried `deliver`; ignore any extra property
+							// in its harvested answer and keep the exact base note/silence rule.
 							entry.deliver = entry.note.trim() !== "" && !isSilentOutput(entry.note);
-						} else if (typeof entry.deliver !== "boolean") {
-							invalidEntryErrors.set(eventId, new Error("authoring response entry missing boolean deliver"));
-							continue;
-						}
-						if (entry.deliver) {
+						} else {
+							if (typeof entry.deliver !== "boolean") {
+								invalidEntryErrors.set(eventId, new Error("authoring response entry missing boolean deliver"));
+								continue;
+							}
 							if (entry.note.trim() === "") {
 								invalidEntryErrors.set(
 									eventId,
-									new Error("authoring response entry missing non-empty note for deliver true"),
+									new Error(
+										`authoring response entry missing non-empty note for deliver ${entry.deliver ? "true" : "false"}`,
+									),
 								);
 								continue;
 							}
 							if (isSilentOutput(entry.note)) {
 								invalidEntryErrors.set(
 									eventId,
-									new Error("authoring response entry is invalid: deliver true with a silence marker note"),
+									new Error(
+										`authoring response entry is invalid: deliver ${entry.deliver ? "true" : "false"} with a silence marker note`,
+									),
 								);
 								continue;
 							}

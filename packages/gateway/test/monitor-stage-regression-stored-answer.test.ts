@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type ChatMessagePayload, isSilentOutput, type OriginRef, originKey } from "@gajae-gateway/protocol";
+import { type ChatMessagePayload, type OriginRef, originKey } from "@gajae-gateway/protocol";
 import { DeliveryService } from "../src/delivery/delivery";
 import { MonitorPropagator } from "../src/monitors/propagate";
 import { MonitorRegistry } from "../src/monitors/registry";
@@ -190,7 +190,11 @@ for (const recipient of ["channel", "owner"] as const) {
 						respond: async (_sessionId, text) => {
 							prompts++;
 							return JSON.stringify(
-								eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "[SILENT]", deliver: false })),
+								eventsFromPrompt(text).map(({ eventId }) => ({
+									eventId,
+									note: "Checked; nothing to deliver.",
+									deliver: false,
+								})),
 							);
 						},
 					}),
@@ -336,7 +340,7 @@ test("delivery callback failure after in-flight stored-answer recovery preserves
 					const [event] = eventsFromPrompt(text);
 					if (!event) throw new Error("missing event");
 					database.transaction((tx) => database.monitors.authoredOutputCreate(tx, event.eventId, answer, true));
-					return JSON.stringify([{ eventId: event.eventId, note: "[SILENT]", deliver: false }]);
+					return JSON.stringify([{ eventId: event.eventId, note: "Checked; nothing to deliver.", deliver: false }]);
 				},
 			}),
 			memory: { enqueueExistingId: () => {} } as never,
@@ -505,7 +509,11 @@ test.each([
 				respond: async (_sessionId, text) => {
 					prompts++;
 					return JSON.stringify(
-						eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "[SILENT]", deliver: false })),
+						eventsFromPrompt(text).map(({ eventId }) => ({
+							eventId,
+							note: "Checked; nothing to deliver.",
+							deliver: false,
+						})),
 					);
 				},
 			}),
@@ -591,7 +599,11 @@ test.each([
 						eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: realAnswer, deliver: true })),
 					);
 				return JSON.stringify(
-					eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "[SILENT]", deliver: false })),
+					eventsFromPrompt(text).map(({ eventId }) => ({
+						eventId,
+						note: "Checked; nothing to deliver.",
+						deliver: false,
+					})),
 				);
 			},
 		});
@@ -708,7 +720,7 @@ test.each([
  * lease released.
  */
 async function staleDispatchRaceCase(
-	sessionAnswers: string[],
+	sessionAnswers: Array<{ note: string; deliver: boolean }>,
 	storedAnswer: string,
 ): Promise<{
 	database: Store;
@@ -745,10 +757,14 @@ async function staleDispatchRaceCase(
 		bind: async () => ({ sessionId: "monitor-session" }),
 		respond: async (_sessionId, text) => {
 			prompts.push(text);
-			const note = sessionAnswers[Math.min(answerIndex, sessionAnswers.length - 1)];
+			const answer = sessionAnswers[Math.min(answerIndex, sessionAnswers.length - 1)];
 			answerIndex++;
 			return JSON.stringify(
-				eventsFromPrompt(text).map(({ eventId: id }) => ({ eventId: id, note, deliver: !isSilentOutput(note ?? "") })),
+				eventsFromPrompt(text).map(({ eventId: id }) => ({
+					eventId: id,
+					note: answer?.note ?? "",
+					deliver: answer?.deliver ?? true,
+				})),
 			);
 		},
 	});
@@ -861,9 +877,9 @@ async function closeRaceState(state: { database: Store; directory: string }): Pr
 	await rm(state.directory, { recursive: true, force: true });
 }
 
-test("a stale dispatch with rejected persistence recovers the stored answer ([SILENT] session)", async () => {
+test("a stale dispatch with rejected persistence recovers the stored answer (no-delivery session)", async () => {
 	const storedAnswer = "Rollback finished: replica restored from snapshot 7.";
-	const state = await staleDispatchRaceCase(["[SILENT]"], storedAnswer);
+	const state = await staleDispatchRaceCase([{ note: "Checked; nothing to deliver.", deliver: false }], storedAnswer);
 	const { database, eventId, directory } = state;
 	try {
 		// Recovery happened inside the stale dispatch itself, before any
@@ -900,7 +916,10 @@ test("a stale dispatch with rejected persistence recovers the stored answer ([SI
 
 test("a stale dispatch with rejected persistence recovers the stored answer (different spoken answer)", async () => {
 	const storedAnswer = "Deploy finished: 3 services rolled, 0 failures.";
-	const state = await staleDispatchRaceCase(["Completely different stale answer"], storedAnswer);
+	const state = await staleDispatchRaceCase(
+		[{ note: "Completely different stale answer", deliver: true }],
+		storedAnswer,
+	);
 	const { database, eventId, directory } = state;
 	try {
 		// Recovery happened inside the stale dispatch itself, before any
@@ -966,7 +985,11 @@ test("a row claimed with persisted output recovers without a fresh authoring tur
 			respond: async (_sessionId, text) => {
 				prompts.push(text);
 				return JSON.stringify(
-					eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "[SILENT]", deliver: false })),
+					eventsFromPrompt(text).map(({ eventId }) => ({
+						eventId,
+						note: "Checked; nothing to deliver.",
+						deliver: false,
+					})),
 				);
 			},
 		});
@@ -1082,7 +1105,11 @@ test("a throwing claim-time recovery callback releases every batch lease and pre
 				respond: async (_sessionId, text) => {
 					prompts.push(eventsFromPrompt(text).map(({ eventId }) => eventId));
 					return JSON.stringify(
-						eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "[SILENT]", deliver: false })),
+						eventsFromPrompt(text).map(({ eventId }) => ({
+							eventId,
+							note: "Checked; nothing to deliver.",
+							deliver: false,
+						})),
 					);
 				},
 			}),
@@ -1174,7 +1201,11 @@ test("reconcile retires the saved pointer left by a crash after authored output 
 				respond: async (_sessionId, text) => {
 					prompts.push(text);
 					return JSON.stringify(
-						eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "[SILENT]", deliver: false })),
+						eventsFromPrompt(text).map(({ eventId }) => ({
+							eventId,
+							note: "Checked; nothing to deliver.",
+							deliver: false,
+						})),
 					);
 				},
 			}),
@@ -1262,7 +1293,11 @@ test("stored-output recovery retires only the recovered event's pointer and pres
 				respond: async (_sessionId, text) => {
 					prompts.push(text);
 					return JSON.stringify(
-						eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "[SILENT]", deliver: false })),
+						eventsFromPrompt(text).map(({ eventId }) => ({
+							eventId,
+							note: "Checked; nothing to deliver.",
+							deliver: false,
+						})),
 					);
 				},
 			}),
