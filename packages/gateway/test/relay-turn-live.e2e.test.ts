@@ -53,12 +53,13 @@ liveTest(
 		const frames: TailFrame[] = [];
 		const interim: string[] = [];
 		const terminal: string[] = [];
+		let port: BrokerSessionPort | undefined;
 		let manager: PersonaSessionManager | undefined;
 		let sessionId: string | undefined;
 		try {
 			await broker.preflight();
 			await broker.start();
-			const port = new BrokerSessionPort({
+			port = new BrokerSessionPort({
 				database,
 				authority,
 				cli: async (args, options) => {
@@ -144,12 +145,7 @@ liveTest(
 			await manager?.stop();
 			if (sessionId) {
 				try {
-					await broker.cli(
-						["sdk", "session", "raw", "control", sessionId, "--op", "session.close", "--json-input", "{}"],
-						{
-							timeoutMs: 15_000,
-						},
-					);
+					await port?.close({ sessionId, repo });
 				} catch {
 					/* best-effort scratch cleanup */
 				}
