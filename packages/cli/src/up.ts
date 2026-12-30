@@ -114,7 +114,7 @@ export interface DownOptions {
 	readonly socket?: string;
 	readonly log?: (line: string) => void;
 	/** Test seam for sending graceful `gateway.shutdown` over the daemon socket. */
-	readonly shutdownGateway?: (socketPath: string) => Promise<boolean>;
+	readonly shutdownGateway?: (socketPath: string, expectedPid: number) => Promise<boolean>;
 	/** Test seam for reading an OS process start identity (used to detect PID reuse). */
 	readonly readProcessStartIdentity?: (pid: number) => Promise<string | undefined> | string | undefined;
 	/** Test seam for verifying a persisted PID still belongs to its recorded gajae-way process. */
@@ -984,13 +984,19 @@ async function openVerifiedProcessHandle(
 	return undefined;
 }
 
-async function defaultShutdownGateway(socketPath: string): Promise<boolean> {
+async function defaultShutdownGateway(socketPath: string, expectedPid: number): Promise<boolean> {
 	try {
 		const client = await GajaewayClient.connectSocket(socketPath, {
 			requestTimeoutMs: 5_000,
 			negotiationTimeoutMs: 2_000,
 		});
 		try {
+			// Bind the shutdown RPC to the tracked daemon on this same connection: if the
+			// socket is answered by a different gateway (for example after a service-manager
+			// restart), its reported PID does not match the tracked daemon, so it is not
+			// shut down.
+			const status = await client.status();
+			if (status.pid !== expectedPid) return false;
 			await client.request("gateway.shutdown", {});
 			return true;
 		} finally {
@@ -1591,7 +1597,7 @@ export async function runDown(options: DownOptions): Promise<DownResult> {
 			resolve(daemon.socket) === resolve(socket) &&
 			ownershipHandles.has(daemon) &&
 			(await verifyProcess(daemon));
-		const daemonStopped = daemonOwnsSocket ? await shutdownGateway(socket) : false;
+		const daemonStopped = daemonOwnsSocket && daemon !== undefined ? await shutdownGateway(socket, daemon.pid) : false;
 		const signaled: TrackedUpProcess[] = [];
 		const deadline = Date.now() + stopTimeoutMs;
 		const signalVerified = async (procs: readonly TrackedUpProcess[]): Promise<void> => {

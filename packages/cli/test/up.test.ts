@@ -1240,6 +1240,85 @@ describe("gajaeway up", () => {
 		expect(shutdownCalls).toBe(1);
 	});
 
+	test("down binds gateway.shutdown to the verified daemon pid on the connected socket", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-down-peer-pid-"));
+		tempDirs.push(home);
+		const socketPath = join(home, "gateway.sock");
+		await writeFile(
+			join(home, "up-pids.json"),
+			JSON.stringify({
+				processes: [
+					{
+						role: "daemon",
+						pid: 91_102,
+						cmd: "gajaeway-gateway",
+						startedAt: "2026-12-30T00:00:00Z",
+						startIdentity: "seam:daemon",
+						socket: socketPath,
+					},
+				],
+			}),
+		);
+		let respondingPid = 99_999;
+		let shutdownCalls = 0;
+		const requests: string[] = [];
+		const listener = Bun.listen<{ buffer: string }>({
+			unix: socketPath,
+			socket: {
+				open(socket) {
+					socket.data = { buffer: "" };
+				},
+				data(socket, data) {
+					socket.data.buffer += Buffer.from(data).toString("utf8");
+					let newline = socket.data.buffer.indexOf("\n");
+					while (newline >= 0) {
+						const line = socket.data.buffer.slice(0, newline);
+						socket.data.buffer = socket.data.buffer.slice(newline + 1);
+						const frame = JSON.parse(line) as { type: string; id?: string; verb?: string };
+						if (frame.type === "hello")
+							socket.write(
+								`${JSON.stringify({ v: "0.1", type: "negotiated", payload: { profileVersion: "v0.1" } })}\n`,
+							);
+						else if (frame.type === "request") {
+							const verb = frame.verb as string;
+							requests.push(verb);
+							if (verb === "gateway.shutdown") shutdownCalls++;
+							const result =
+								verb === "gateway.status"
+									? { profileVersion: "v0.1", capabilities: [], pid: respondingPid }
+									: { stopping: true };
+							socket.write(`${JSON.stringify({ v: "0.1", type: "response", id: frame.id, result })}\n`);
+						}
+						newline = socket.data.buffer.indexOf("\n");
+					}
+				},
+			},
+		});
+		try {
+			const options = {
+				home,
+				log: () => {},
+				verifyProcess: () => true,
+				openProcessOwnershipHandle: fakeOwnershipHandleOpener(() => {}),
+				probeGateway: async () => ({ live: false, ready: false }),
+				stopTimeoutMs: 0,
+				sleep: async () => {},
+			};
+			const replacement = await runDown(options);
+			expect(replacement.daemonStopped).toBe(false);
+			expect(shutdownCalls).toBe(0);
+			expect(requests).toEqual(["gateway.status"]);
+
+			respondingPid = 91_102;
+			const tracked = await runDown(options);
+			expect(tracked.daemonStopped).toBe(true);
+			expect(shutdownCalls).toBe(1);
+			expect(requests).toEqual(["gateway.status", "gateway.status", "gateway.shutdown"]);
+		} finally {
+			listener.stop(true);
+		}
+	});
+
 	test("down waits for verified process exit and removes its tracked record once it exits", async () => {
 		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-down-exit-"));
 		tempDirs.push(home);
