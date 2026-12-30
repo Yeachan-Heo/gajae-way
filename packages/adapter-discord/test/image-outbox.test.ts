@@ -449,6 +449,34 @@ describe("ImageOutbox", () => {
 		expect((await outbox.load()).filter((entry) => entry.declined === true)).toHaveLength(300);
 	});
 
+	test("first-seen declined fences share the global byte budget without eviction", async () => {
+		const at = Date.now() - 60_000;
+		const origin = { platform: "discord", kind: "channel", conversationId: "guild" } as const;
+		// Five channels stay under both their per-channel row and byte shares, while
+		// their combined payload exceeds the 1 MiB global declined-fence byte budget.
+		const rows = Array.from({ length: 500 }, (_, index) => ({
+			messageId: recentSnowflake(index, at),
+			channelId: `channel-${index % 5}`,
+			completed: true,
+			completedAt: Date.now(),
+			declined: true,
+			sourceText: "x".repeat(2_000),
+		}));
+		await writeFile(path, JSON.stringify(rows));
+		const outbox = new ImageOutbox(path);
+		await expect(
+			outbox.put({
+				messageId: recentSnowflake(20_000, at),
+				channelId: "other",
+				completed: true,
+				completedAt: Date.now(),
+				declined: true,
+				origin,
+			}),
+		).rejects.toBeInstanceOf(ImageOutboxCapacityError);
+		expect(JSON.parse(await readFile(path, "utf8"))).toHaveLength(500);
+	});
+
 	test("declined-fence projection reserves reachable guild origin metadata", async () => {
 		const at = Date.now() - 60_000;
 		const limit = 512 * 1024;

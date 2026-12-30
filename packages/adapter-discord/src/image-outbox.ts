@@ -22,6 +22,12 @@ export type PendingImage = {
 	readonly live?: boolean;
 	/** Gateway policy or adapter pre-send policy declined this send: no work ran, so no quota-charged tombstone. */
 	readonly declined?: boolean;
+	/**
+	 * A durable preflight-declined disposition whose context-only ingestion has not
+	 * been finalized. Retries and restart recovery must repair context only, never
+	 * promote the message into an engaged image turn while this marker is present.
+	 */
+	readonly declinedPending?: boolean;
 	/** Rejected by adapter policy before any gateway call: no gateway context row ever existed. */
 	readonly adapterDeclined?: boolean;
 	/** A restore turned this completion into a replay target; it is already queued. */
@@ -70,11 +76,12 @@ const MAX_DEFERRED_IMAGES = 250;
  *
  * Because fences are not silently evicted, growth is bounded on the admission
  * path instead: already-declined tombstones plus unresolved intents that could
- * still become declined share a separate row and byte budget, and new intents
- * are refused past it. The quota is scoped per channel as well as globally:
- * one noisy channel can only exhaust its own share, and cannot stop another
- * channel from admitting images. This keeps the journal's storage and rewrite
- * cost bounded while preserving every live dedupe fence.
+ * still become declined share a separate row and byte budget, and both new
+ * intents and new first-seen fences are refused past it. The quota is scoped
+ * per channel as well as globally: one noisy channel can only exhaust its own
+ * share, and cannot stop another channel from admitting images. This keeps the
+ * journal's storage and rewrite cost bounded while preserving every live
+ * dedupe fence.
  */
 const MAX_DECLINED_IMAGES_PER_CHANNEL = 2_000;
 const MAX_DECLINED_IMAGES = 10_000;
@@ -120,11 +127,13 @@ function validateEntry(value: unknown): asserts value is PendingImage {
 		("audited" in value && typeof value.audited !== "boolean") ||
 		("live" in value && typeof value.live !== "boolean") ||
 		("declined" in value && typeof value.declined !== "boolean") ||
+		("declinedPending" in value && typeof value.declinedPending !== "boolean") ||
 		("adapterDeclined" in value && typeof value.adapterDeclined !== "boolean") ||
 		("restored" in value && typeof value.restored !== "boolean") ||
 		("deferred" in value && typeof value.deferred !== "boolean") ||
 		("dm" in value && typeof value.dm !== "boolean") ||
 		(value.declined === true && value.completed !== true) ||
+		(value.declinedPending === true && (value.completed !== true || value.declined !== true)) ||
 		(value.terminal === true && value.completed === true)
 	) {
 		throw new TypeError("Invalid pending image record");
@@ -469,13 +478,29 @@ export class ImageOutbox {
 				}
 			}
 			if (entry.completed === true && entry.declined === true) {
-				const usage = declinedFenceUsage(pruned, entry.channelId);
+				let usage = declinedFenceUsage(pruned, entry.channelId);
 				if (usage.channel.bytes > MAX_DECLINED_BYTES_PER_CHANNEL || usage.total.bytes > MAX_DECLINED_BYTES) {
 					// Completion can carry origin metadata resolved after admission, and a
-					// first-seen preflight decline never passes admission at all. Refusing the
-					// fence would stall the channel, so keep it without its optional evidence.
-					entries[index === -1 ? entries.length - 1 : index] = compactDeclinedFence(entry);
+					// first-seen preflight decline never passes admission at all. Keep the
+					// fence within the byte budget by dropping optional evidence first.
+					const target = entries.findIndex((pending) => pending.messageId === entry.messageId);
+					if (target !== -1) entries[target] = compactDeclinedFence(entry);
 					pruned = pruneEntries(entries);
+					usage = declinedFenceUsage(pruned, entry.channelId);
+				}
+				if (index === -1) {
+					// First-seen declined fences never pass unresolved-intent admission, so
+					// their count and byte bounds must bind here. Never accept a new fence
+					// that would grow the journal past its replay-safe capacity, and never
+					// evict an existing live fence to make room. Updating an existing row
+					// keeps progressing even when a legacy journal is already overfull.
+					if (
+						usage.channel.count > MAX_DECLINED_IMAGES_PER_CHANNEL ||
+						usage.total.count > MAX_DECLINED_IMAGES ||
+						usage.channel.bytes > MAX_DECLINED_BYTES_PER_CHANNEL ||
+						usage.total.bytes > MAX_DECLINED_BYTES
+					)
+						throw new ImageOutboxCapacityError();
 				}
 			}
 			await writeEntries(this.#path, pruned);

@@ -2923,7 +2923,11 @@ export class ReconnectingGateway {
 					const pending = await this.#imageOutbox.get(message.id);
 					// A scheduled retry inherits the owner's live/recovery context; a recovered
 					// intent must not gain presence just because the retry runs in-process.
-					if (pending) return this.retryPendingImage(pending, undefined, false, liveRetry, livePresence);
+					if (pending) {
+						if (pending.completed === true && pending.declined === true && pending.declinedPending === true)
+							return this.processImage(message, engagement, unnamed, turn, recovered, false, liveRetry, livePresence);
+						return this.retryPendingImage(pending, undefined, false, liveRetry, livePresence);
+					}
 				} catch {
 					// Retry the original intent when the outbox itself is unavailable.
 				}
@@ -2946,7 +2950,11 @@ export class ReconnectingGateway {
 				// so it must not hold the conversation chain. The outbox row is the authority:
 				// it survives a restart, unlike a process-local marker.
 				const parked = current?.deferred === true;
-				if (!parked && !current?.completed && !(current?.terminal && current.audited)) await wait.promise;
+				// A pending declined disposition already owns a completed row, but its
+				// context repair has not settled yet, so keep the waiter held until the
+				// fence is finalized or the retry budget dead-letters it.
+				const resolved = current?.completed === true && current.declinedPending !== true;
+				if (!parked && !resolved && !(current?.terminal && current.audited)) await wait.promise;
 			}
 		} finally {
 			wait.cancel();
@@ -3144,6 +3152,150 @@ export class ReconnectingGateway {
 		}
 	}
 
+	/** Build the durable replay fence for a declined image, optionally before context finalization. */
+	private declinedImageFence(
+		entry: PendingImage | undefined,
+		message: DiscordInboundMessage,
+		fallbackOrigin: OriginRef,
+		fallbackChannelId: string,
+		pending: boolean,
+	): PendingImage {
+		const declinedOrigin = entry?.origin ?? fallbackOrigin;
+		const channelId = entry?.channelId ?? fallbackChannelId;
+		const dm = entry?.dm === true || fallbackOrigin.kind === "dm";
+		const evidence = entry ?? {
+			messageId: message.id,
+			channelId,
+			sourceIdentity: imageSourceIdentity(message),
+			sourceText: typeof message.content === "string" ? message.content : "",
+		};
+		return {
+			messageId: message.id,
+			channelId,
+			completed: true,
+			completedAt: Date.now(),
+			declined: true,
+			...(pending ? { declinedPending: true } : {}),
+			...(dm ? { ...imageReplayEvidence({ ...evidence, origin: undefined }), dm: true } : { origin: declinedOrigin }),
+		};
+	}
+
+	/**
+	 * Persist an authoritative declined disposition before publishing context-only
+	 * ingestion, then finalize the fence only after the context record succeeds.
+	 * Retries and recovery observing the disposition stay context-repair-only, so a
+	 * policy change cannot promote a previously context-only image into a turn.
+	 */
+	private async finishDeclinedImage(
+		entry: PendingImage | undefined,
+		message: DiscordInboundMessage,
+		sourceOrigin: OriginRef,
+		engagement: EngagementContext,
+		turn: Promise<void>,
+		dispositionPersisted: boolean,
+	): Promise<ImageOutcome> {
+		const channelId = entry?.channelId ?? sourceOrigin.conversationId;
+		let disposition = entry;
+		let persisted = dispositionPersisted && entry?.completed === true;
+		try {
+			await turn;
+			if (
+				await this.hasUnresolvedImagePredecessor({
+					messageId: message.id,
+					channelId,
+					origin: disposition?.origin ?? sourceOrigin,
+				})
+			)
+				return "unavailable";
+			await this.ensureCursors();
+			await this.rememberInboundDm(sourceOrigin);
+			await this.cursorsFlushed;
+			if (!persisted) {
+				const pendingFence = this.declinedImageFence(entry, message, sourceOrigin, channelId, true);
+				await this.#imageOutbox.put(pendingFence);
+				disposition = pendingFence;
+				persisted = true;
+			}
+			if (!disposition) return "unavailable";
+			const declinedOrigin = disposition.origin ?? sourceOrigin;
+			const recorded = await this.recordDeclinedImageContext(message, declinedOrigin, engagement);
+			if (!recorded) {
+				// Bounded like any other image send (definitive refusals, then 24 hours);
+				// otherwise it would hold later messages and the recovery cursor forever.
+				const ledger = this.#cursors?.attempts[message.id];
+				const failingForMs = ledger?.firstAt === undefined ? 0 : Date.now() - ledger.firstAt;
+				if ((ledger?.terminalAttempts ?? 0) >= RECOVERY_MAX_ATTEMPTS || failingForMs >= IMAGE_INTENT_MAX_AGE_MS) {
+					const summary = `declined image context refused: ${ledger?.summary ?? "terminal rejection"}`;
+					if (!(await this.abandonDeclinedImageContext(disposition, message, sourceOrigin, channelId, summary)))
+						return "unavailable";
+					return "skip";
+				}
+				return "unavailable";
+			}
+			await this.#imageOutbox.put(this.declinedImageFence(disposition, message, sourceOrigin, channelId, false));
+		} catch (error) {
+			console.error(
+				`Discord image preflight-declined handling failed message=${message.id}: ${error instanceof Error ? error.message : String(error)}; retrying without preparing.`,
+			);
+			if (error instanceof ImageOutboxCapacityError && !persisted) {
+				await this.rejectImageAdmission(message.id, channelId, "image outbox admission bound reached");
+				return "skip";
+			}
+			if (disposition && !disposition.completed && !disposition.terminal) return this.deferImageFailure(disposition);
+			return "unavailable";
+		}
+		this.forgetAttempts(message.id);
+		this.#imageSourceFences.delete(message.id);
+		this.#acceptThreadRoot(message.id);
+		this.#joinedThreadHistory.delete(message.id);
+		return "acked";
+	}
+
+	/** Finalize a recovery-repaired declined fence whose context-only repair is now durable. */
+	private async finalizeDeclinedImageFence(
+		entry: PendingImage,
+		message: DiscordInboundMessage,
+		fallbackOrigin: OriginRef,
+		fallbackChannelId: string,
+	): Promise<boolean> {
+		if (entry.declinedPending !== true) return true;
+		try {
+			await this.#imageOutbox.put(this.declinedImageFence(entry, message, fallbackOrigin, fallbackChannelId, false));
+			return true;
+		} catch (error) {
+			console.error(
+				`Discord declined image fence finalization failed message=${entry.messageId}: ${error instanceof Error ? error.message : String(error)}; retrying context repair.`,
+			);
+			return false;
+		}
+	}
+
+	/**
+	 * Give up context-only repair after its bounded attempts are exhausted, making the
+	 * terminal refusal durable so recovery skips the id instead of wedging its cursor.
+	 */
+	private async abandonDeclinedImageContext(
+		entry: PendingImage,
+		message: DiscordInboundMessage,
+		fallbackOrigin: OriginRef,
+		fallbackChannelId: string,
+		summary: string,
+	): Promise<boolean> {
+		try {
+			await this.#imageOutbox.put({
+				...this.declinedImageFence(entry, message, fallbackOrigin, fallbackChannelId, false),
+				adapterDeclined: true,
+			});
+		} catch (error) {
+			console.error(
+				`Discord declined image refusal persistence failed message=${entry.messageId}: ${error instanceof Error ? error.message : String(error)}; keeping recovery retryable.`,
+			);
+			return false;
+		}
+		await this.rejectImageAdmission(entry.messageId, entry.channelId, summary, true);
+		return true;
+	}
+
 	private async processOwnedImage(
 		message: DiscordInboundMessage,
 		engagement: EngagementContext,
@@ -3215,72 +3367,9 @@ export class ReconnectingGateway {
 		}
 		if (preflight === "declined") {
 			// Unengaged images are still conversation context, never downloaded bytes or a turn.
-			// Wait for older conversation work before recording, and use the context-only path so
-			// a policy change during the race cannot open an image-less turn.
-			try {
-				await turn;
-				if (
-					await this.hasUnresolvedImagePredecessor({
-						messageId: message.id,
-						channelId,
-						origin: sourceOrigin,
-					})
-				)
-					return "unavailable";
-				await this.ensureCursors();
-				await this.rememberInboundDm(sourceOrigin);
-				await this.cursorsFlushed;
-				const declinedOrigin = entry?.origin ?? sourceOrigin;
-				const recorded = await this.recordDeclinedImageContext(message, declinedOrigin, engagement);
-				if (!recorded) {
-					// Bounded like any other image send (definitive refusals, then 24 hours);
-					// otherwise it would hold later messages and the recovery cursor forever.
-					const ledger = this.#cursors?.attempts[message.id];
-					const failingForMs = ledger?.firstAt === undefined ? 0 : Date.now() - ledger.firstAt;
-					if ((ledger?.terminalAttempts ?? 0) >= RECOVERY_MAX_ATTEMPTS || failingForMs >= IMAGE_INTENT_MAX_AGE_MS) {
-						const summary = `declined image context refused: ${ledger?.summary ?? "terminal rejection"}`;
-						if (entry && !entry.completed && !entry.terminal) return this.terminateImage(entry, summary, true);
-						await this.rejectImageAdmission(message.id, channelId, summary);
-						return "skip";
-					}
-					if (entry && !entry.completed && !entry.terminal) return this.deferImageFailure(entry);
-					return "unavailable";
-				}
-				// A context-only row cannot dedupe a replayed image: a gateway database
-				// restore can drop it, and a later policy change would replay this message as
-				// new image work. Persist the declined fence before acknowledging, using the
-				// reclaimable tombstone design so invalidation keeps it across a restore and
-				// recovery repairs context only. First-seen declines never enter unresolved
-				// admission, so unengaged traffic still cannot consume authorized capacity.
-				const dm = entry?.dm === true || sourceOrigin.kind === "dm";
-				const evidence = entry ?? {
-					messageId: message.id,
-					channelId,
-					sourceIdentity: imageSourceIdentity(message),
-					sourceText: typeof message.content === "string" ? message.content : "",
-				};
-				await this.#imageOutbox.put({
-					messageId: message.id,
-					channelId,
-					completed: true,
-					completedAt: Date.now(),
-					declined: true,
-					...(dm
-						? { ...imageReplayEvidence({ ...evidence, origin: undefined }), dm: true }
-						: { origin: declinedOrigin }),
-				});
-			} catch (error) {
-				console.error(
-					`Discord image preflight-declined handling failed message=${message.id}: ${error instanceof Error ? error.message : String(error)}; retrying without preparing.`,
-				);
-				if (entry && !entry.completed && !entry.terminal) return this.deferImageFailure(entry);
-				return "unavailable";
-			}
-			this.forgetAttempts(message.id);
-			this.#imageSourceFences.delete(message.id);
-			this.#acceptThreadRoot(message.id);
-			this.#joinedThreadHistory.delete(message.id);
-			return "acked";
+			// Persist the authoritative declined disposition before publishing context-only
+			// ingestion, and finalize its fence only after the context record succeeds.
+			return await this.finishDeclinedImage(entry, message, sourceOrigin, engagement, turn, false);
 		}
 		if (!entry) return "unavailable";
 		this.#imageAdmissionFailures.delete(message.id);
@@ -3294,6 +3383,16 @@ export class ReconnectingGateway {
 			// terminal row merely because the fence's own lookup failed transiently.
 			if (entry.completed || entry.terminal) this.#imageSourceFences.delete(message.id);
 			else return this.terminateImage(entry, admissionFence);
+		}
+		// A pending declined disposition is authoritative even if policy now engages or
+		// the source was edited: finish its context repair before any image work.
+		if (
+			entry.completed === true &&
+			entry.declined === true &&
+			entry.declinedPending === true &&
+			entry.adapterDeclined !== true
+		) {
+			return await this.finishDeclinedImage(entry, message, sourceOrigin, engagement, turn, true);
 		}
 		const admittedIdentity = entry.sourceIdentity ?? imageSourceIdentity(message);
 		const admittedText = entry.sourceText ?? (typeof message.content === "string" ? message.content : "");
@@ -3635,16 +3734,21 @@ export class ReconnectingGateway {
 	 * waiter must be released here; otherwise the ordered ingress chain holds every
 	 * later message in the conversation forever.
 	 */
-	private async rejectImageAdmission(messageId: string, channelId: string, summary: string): Promise<void> {
+	private async rejectImageAdmission(
+		messageId: string,
+		channelId: string,
+		summary: string,
+		fencePersisted = false,
+	): Promise<void> {
 		await this.ensureCursors();
 		if (this.#cursors) {
 			this.deadLetter({
 				messageId,
 				conversationId: channelId,
 				classification: "terminal-message",
-				attempts: 1,
+				attempts: this.#cursors.attempts[messageId]?.attempts ?? 1,
 				at: new Date().toISOString(),
-				summary: `${summary}; no intent was persisted`,
+				summary: `${summary}; ${fencePersisted ? "declined fence persisted" : "no intent was persisted"}`,
 			});
 			this.forgetAttempts(messageId);
 			await this.cursorsFlushed;
@@ -3656,7 +3760,7 @@ export class ReconnectingGateway {
 		this.cleanupImageState(messageId);
 		this.#releaseUnrecoverableThreadRoot(messageId, "terminal-message");
 		console.error(
-			`Discord image rejected message=${messageId} channel=${channelId}: ${summary}; dead-lettered without persistence so ingress is released.`,
+			`Discord image rejected message=${messageId} channel=${channelId}: ${summary}; dead-lettered ${fencePersisted ? "with a durable declined fence" : "without persistence"} so ingress is released.`,
 		);
 	}
 
@@ -5075,14 +5179,34 @@ export class ReconnectingGateway {
 				return "skip";
 			}
 			if (!engagement) {
+				if (!(await this.finalizeDeclinedImageFence(pendingImage, message, pendingImage.origin ?? origin, channelId)))
+					return "unavailable";
 				this.#acceptThreadRoot(message.id);
 				this.#joinedThreadHistory.delete(message.id);
 				return "skip";
 			}
 			const declinedText = describeInboundBody(message);
 			if (declinedText === "") {
+				if (!(await this.finalizeDeclinedImageFence(pendingImage, message, pendingImage.origin ?? origin, channelId)))
+					return "unavailable";
 				this.#acceptThreadRoot(message.id);
 				this.#joinedThreadHistory.delete(message.id);
+				return "skip";
+			}
+			const existing = this.#cursors?.attempts[message.id];
+			const failingForMs = existing?.firstAt === undefined ? 0 : Date.now() - existing.firstAt;
+			if ((existing?.terminalAttempts ?? 0) >= RECOVERY_MAX_ATTEMPTS || failingForMs >= IMAGE_INTENT_MAX_AGE_MS) {
+				const summary = `declined image context refused: ${existing?.summary ?? "terminal rejection"}`;
+				if (
+					!(await this.abandonDeclinedImageContext(
+						pendingImage,
+						message,
+						pendingImage.origin ?? origin,
+						channelId,
+						summary,
+					))
+				)
+					return "unavailable";
 				return "skip";
 			}
 			// A restored gateway database can predate the context ledger row that the
@@ -5100,9 +5224,31 @@ export class ReconnectingGateway {
 				passClient,
 			);
 			if (result.verdict === "unavailable") {
+				this.noteAttempt(message.id, pendingImage.channelId, result.failure, result.summary);
+				this.flushCursors();
+				const ledger = this.#cursors?.attempts[message.id];
+				const failedForMs = ledger?.firstAt === undefined ? 0 : Date.now() - ledger.firstAt;
+				if ((ledger?.terminalAttempts ?? 0) >= RECOVERY_MAX_ATTEMPTS || failedForMs >= IMAGE_INTENT_MAX_AGE_MS) {
+					const summary = `declined image context refused: ${ledger?.summary ?? result.summary}`;
+					if (
+						await this.abandonDeclinedImageContext(
+							pendingImage,
+							message,
+							pendingImage.origin ?? origin,
+							channelId,
+							summary,
+						)
+					)
+						return "skip";
+				}
 				this.#releaseUnrecoverableThreadRoot(message.id, result.failure);
 				return "unavailable";
 			}
+			if (!(await this.finalizeDeclinedImageFence(pendingImage, message, pendingImage.origin ?? origin, channelId))) {
+				this.#releaseUnrecoverableThreadRoot(message.id, "retryable");
+				return "unavailable";
+			}
+			this.forgetAttempts(message.id);
 			this.#acceptThreadRoot(message.id);
 			this.#joinedThreadHistory.delete(message.id);
 			return "skip";
