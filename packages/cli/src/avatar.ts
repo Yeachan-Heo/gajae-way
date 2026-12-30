@@ -35,12 +35,20 @@ function errorCode(error: unknown): string | undefined {
 	return (error as NodeJS.ErrnoException | undefined)?.code;
 }
 
+/** Below the upload limits of Discord and Telegram, so a huge file is refused before it is read. */
+export const MAX_AVATAR_BYTES = 8 * 1024 * 1024;
+
 /** Read an avatar without following a symlink that another principal may have planted. */
-async function readKeptAvatar(path: string): Promise<Uint8Array<ArrayBuffer> | undefined> {
+export async function readKeptAvatar(
+	path: string,
+	noFollow: number | undefined = constants.O_NOFOLLOW,
+): Promise<Uint8Array<ArrayBuffer> | undefined> {
+	// Windows has no such flag, so an open there could silently read a link's target.
+	if (!noFollow) throw new Error("this platform cannot open the avatar without following links");
 	let handle: Awaited<ReturnType<typeof open>> | undefined;
 	try {
 		// O_NONBLOCK: opening a planted FIFO would otherwise wait for a writer forever.
-		handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+		handle = await open(path, constants.O_RDONLY | noFollow | constants.O_NONBLOCK);
 	} catch (error) {
 		const code = errorCode(error);
 		if (code === "ENOENT") return undefined;
@@ -50,6 +58,8 @@ async function readKeptAvatar(path: string): Promise<Uint8Array<ArrayBuffer> | u
 	try {
 		const stat = await handle.stat();
 		if (!stat.isFile()) throw new Error(`${path} is not a regular file; remove it and run setup again`);
+		if (stat.size > MAX_AVATAR_BYTES)
+			throw new Error(`${path} is larger than ${MAX_AVATAR_BYTES / 1024 / 1024} MiB; use a smaller picture`);
 		return (await handle.readFile()) as Uint8Array<ArrayBuffer>;
 	} finally {
 		await handle.close();

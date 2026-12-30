@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { lstat, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdtemp, readFile, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AVATARS, giveAvatars } from "../src/avatar";
+import { AVATARS, giveAvatars, MAX_AVATAR_BYTES, readKeptAvatar } from "../src/avatar";
 import type { FetchLike, SetupTokens, ValidatedIdentity } from "../src/setup";
 
 const DISCORD = "discord-secret-token";
@@ -140,6 +140,23 @@ test("a FIFO at avatar.jpg is rejected without blocking setup", async () => {
 	expect(lines).toHaveLength(1);
 	expect(lines[0]).toContain("is not a regular file");
 	expect(calls.some((call) => call.init.method === "PATCH")).toBe(false);
+});
+
+test("a platform without O_NOFOLLOW never reads avatar.jpg", async () => {
+	await writeFile(join(home, "avatar.jpg"), "picture");
+	await expect(readKeptAvatar(join(home, "avatar.jpg"), 0)).rejects.toThrow("without following links");
+});
+
+test("an avatar.jpg over the size limit is a warning and is not uploaded", async () => {
+	const path = join(home, "avatar.jpg");
+	await writeFile(path, "");
+	await truncate(path, MAX_AVATAR_BYTES + 1);
+	await give({ discord: { token: DISCORD }, telegram: { token: TELEGRAM } });
+	expect(lines).toHaveLength(2);
+	for (const line of lines) expect(line).toContain("is larger than 8 MiB");
+	expect(calls.some((call) => call.init.method !== undefined)).toBe(false);
+	await truncate(path, MAX_AVATAR_BYTES);
+	expect((await readKeptAvatar(path))?.byteLength).toBe(MAX_AVATAR_BYTES);
 });
 
 test("concurrent first setups apply one winning avatar to every platform", async () => {
