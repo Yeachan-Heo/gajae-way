@@ -168,6 +168,79 @@ for (const engine of ["claude", "codex"] as const) {
 			}
 		}, 40_000);
 
+		test("text from people the agent was not asked to answer never enters a prompt", async () => {
+			const home = await mkdtemp(join(tmpdir(), `gajaeway-${engine}-untrusted-`));
+			const executable = join(home, `fake-${engine}`);
+			await writeFile(executable, FAKE_CLI(engine, home), { mode: 0o755 });
+			const socketPath = join(home, "gateway.sock");
+			await writeFile(
+				join(home, "config.json"),
+				JSON.stringify({
+					schemaVersion: 1,
+					engine,
+					socketPath,
+					memory: { seedDefaultMonitors: false },
+					channels: { "slack:C-1": { engagement: "mention-open" } },
+					[engine]: { executable },
+				}),
+			);
+			const gateway = await bootGateway({ home });
+			let client: GajaewayClient | undefined;
+			let replies = 0;
+			try {
+				client = await GajaewayClient.connectSocket(socketPath, { clientName: `${engine}-untrusted` });
+				client.onChatMessage((message) => {
+					if (message.text.includes("REPLY[")) replies++;
+					if (message.deliveryId)
+						void client?.request("delivery.ack", { deliveryId: message.deliveryId }).catch(() => {});
+				});
+				let sequence = 0;
+				const channel = { platform: "slack", kind: "channel", conversationId: "C-1" } as const;
+				const thread = { platform: "slack", kind: "thread", conversationId: "C-1:9.1", parentId: "C-1" } as const;
+				const post = async (origin: typeof channel | typeof thread, text: string, mentioned: boolean, extra = {}) =>
+					(await client?.request("chat.send", {
+						messageId: origin === channel && text.startsWith("ROOT") ? "C-1:9.1" : `u-${++sequence}`,
+						origin,
+						text,
+						engagement: {
+							mentioned,
+							explicitMention: mentioned,
+							group: true,
+							authorId: mentioned ? "U-OK" : "U-EVIL",
+							authorName: mentioned ? "Ann" : "Mallory",
+							...extra,
+						},
+					})) as { engaged: boolean };
+				const answered = async (count: number) => await waitUntil(() => replies >= count);
+
+				// A fresh session, a running one, a quoted message, and a new thread's root each read other people's text.
+				expect((await post(channel, "INJECT-FRESH", false)).engaged).toBe(false);
+				await post(channel, "first question", true);
+				await answered(1);
+				await post(channel, "INJECT-UNREAD", false);
+				await post(channel, "second question", true, {
+					replyTo: { messageId: "u-3", authorName: "Mallory", excerpt: "INJECT-QUOTE" },
+				});
+				await answered(2);
+				await post(channel, "ROOT INJECT-ROOT", false);
+				await post(thread, "thread question", true);
+				await answered(3);
+
+				const prompts = (await readFile(join(home, "calls.jsonl"), "utf8"))
+					.trim()
+					.split("\n")
+					.map((line) => (JSON.parse(line) as Call).prompt);
+				for (const question of ["first question", "second question", "thread question"])
+					expect(prompts.some((prompt) => prompt.includes(question))).toBe(true);
+				expect(prompts.join("\n")).not.toMatch(/INJECT|Mallory|U-EVIL/);
+				expect(prompts.find((prompt) => prompt.includes("second question"))).toContain("you were not asked to answer");
+			} finally {
+				await client?.close().catch(() => {});
+				await gateway.stop("test complete");
+				await rm(home, { recursive: true, force: true });
+			}
+		}, 40_000);
+
 		test("config is validated and the broker process is never used", async () => {
 			const home = await mkdtemp(join(tmpdir(), `gajaeway-${engine}-config-`));
 			try {

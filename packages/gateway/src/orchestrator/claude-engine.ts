@@ -180,6 +180,7 @@ export function claudeTurnAdapter(config: ClaudeEngineConfig): CliTurnAdapter {
 	return {
 		engine: "claude",
 		transport: "per-turn",
+		alwaysReportsResult: true,
 		buildArgs(launch) {
 			// `--verbose` is required by stream-json output. Turns run unattended, so
 			// permission checks are skipped; a prompt that survives that (an explicit

@@ -32,6 +32,11 @@ export interface CliEngineSpec {
 	readonly providerPrefixes: readonly [string, ...string[]];
 	/** Whether the CLI can serve a `:off` thinking suffix. */
 	readonly thinkingOff: boolean;
+	/**
+	 * Every turn runs without permission checks or a sandbox. Text from people the
+	 * agent was not asked to answer must then never enter a prompt.
+	 */
+	readonly unrestricted: boolean;
 }
 
 export const CLI_ENGINE_SPECS: Readonly<Record<CliEngine, CliEngineSpec>> = {
@@ -43,6 +48,7 @@ export const CLI_ENGINE_SPECS: Readonly<Record<CliEngine, CliEngineSpec>> = {
 		minVersion: MIN_AGY_VERSION,
 		providerPrefixes: ["google-antigravity/"],
 		thinkingOff: true,
+		unrestricted: false,
 	},
 	claude: {
 		engine: "claude",
@@ -52,6 +58,7 @@ export const CLI_ENGINE_SPECS: Readonly<Record<CliEngine, CliEngineSpec>> = {
 		minVersion: "2.1.266",
 		providerPrefixes: ["anthropic/"],
 		thinkingOff: false,
+		unrestricted: true,
 	},
 	codex: {
 		engine: "codex",
@@ -61,6 +68,7 @@ export const CLI_ENGINE_SPECS: Readonly<Record<CliEngine, CliEngineSpec>> = {
 		minVersion: "0.153.4",
 		providerPrefixes: ["openai-codex/", "openai/"],
 		thinkingOff: false,
+		unrestricted: true,
 	},
 };
 

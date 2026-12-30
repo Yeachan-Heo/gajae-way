@@ -23,6 +23,8 @@ export interface CliTurnAdapter {
 	readonly engine: CliEngine;
 	/** "persistent" keeps one resident process per session; it must accept further prompts on stdin. */
 	readonly transport: "per-turn" | "persistent";
+	/** The CLI ends every finished turn with a result event, so an exit without one is a failure, not a reply. */
+	readonly alwaysReportsResult?: true;
 	buildArgs(launch: CliTurnLaunch): string[];
 	encodePrompt(prompt: string): string;
 	createDecoder(): CliTurnDecoder;

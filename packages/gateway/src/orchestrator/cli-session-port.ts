@@ -573,6 +573,23 @@ function composeCliPrompt(input: SessionSendInput, stagedImagePaths: readonly st
 	return parts.join("\n\n");
 }
 
+const NO_RESULT_CODE = new RegExp(
+	`^(?:${CLI_ENGINES.join("|")})_(?:interrupted|exit_\\d+|stream_error|worker_exited|persistent_write_failed)$`,
+);
+
+/**
+ * True when a CLI turn received its prompt but ended without reporting a result:
+ * a restart cut it off, or its process died. It may already have acted, so an
+ * unattended caller must not send the same work again.
+ */
+export function endedWithoutResult(status: PromptStatusBody): boolean {
+	return (
+		status.status === "failed" &&
+		status.outcome?.phase !== "submission" &&
+		NO_RESULT_CODE.test(status.error?.code ?? "")
+	);
+}
+
 function normalizeStatusReport(
 	engine: CliEngine,
 	record: CliOperationRecord | PersistedCliOperation,
@@ -588,14 +605,7 @@ function normalizeStatusReport(
 		acceptedAt: record.acceptedAt,
 		startedAt: record.startedAt,
 		...(record.terminalAt === undefined ? {} : { terminalAt: record.terminalAt }),
-		receiptState:
-			record.status === "terminal_ok"
-				? record.replyText !== undefined
-					? "present"
-					: "missing"
-				: record.status === "failed"
-					? "absent"
-					: "absent",
+		receiptState: record.status === "terminal_ok" ? (record.replyText !== undefined ? "present" : "missing") : "absent",
 		...(record.status === "terminal_ok"
 			? { outcome: { reason: record.stopReason ?? "end_turn" } }
 			: record.status === "failed"
@@ -2849,7 +2859,7 @@ export class CliSessionPort implements SessionPort {
 			stderrText = stderr.trim();
 
 			if (!sawResult) {
-				if (exitCode === 0 && accumulatedResponse.length > 0) {
+				if (!this.#adapter.alwaysReportsResult && exitCode === 0 && accumulatedResponse.length > 0) {
 					record.status = "terminal_ok";
 					record.replyText = accumulatedResponse;
 					record.stopReason = "end_turn";

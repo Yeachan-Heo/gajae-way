@@ -164,6 +164,7 @@ export function codexTurnAdapter(config: CodexEngineConfig): CliTurnAdapter {
 	return {
 		engine: "codex",
 		transport: "per-turn",
+		alwaysReportsResult: true,
 		buildArgs(launch) {
 			// The persona workspace is not a git repository, which Codex otherwise refuses.
 			const args = ["exec", "--json", "--skip-git-repo-check"];

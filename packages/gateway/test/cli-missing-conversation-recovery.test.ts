@@ -2,9 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { projectOpState } from "@gajae-gateway/subsession";
 import { claudeRuntimeAdapter, claudeTurnAdapter } from "../src/orchestrator/claude-engine";
 import { CliClient } from "../src/orchestrator/cli-client";
-import { CliSessionPort } from "../src/orchestrator/cli-session-port";
+import { CliSessionPort, endedWithoutResult } from "../src/orchestrator/cli-session-port";
 import { codexRuntimeAdapter, codexTurnAdapter } from "../src/orchestrator/codex-engine";
 import { SessionTerminalError } from "../src/orchestrator/session-port";
 import { Store } from "../src/store";
@@ -269,3 +270,89 @@ for (const engine of ["claude", "codex"] as const) {
 		});
 	});
 }
+
+for (const engine of ["claude", "codex"] as const) {
+	test(`${engine} never reports a turn cut off by a restart as safe to replay`, async () => {
+		const home = await mkdtemp(join(tmpdir(), `gajaeway-${engine}-interrupted-`));
+		const stateDir = join(home, "state");
+		await mkdir(stateDir, { recursive: true });
+		const { runtimeAdapter, turnAdapter } = invokeEngine(engine, "unused");
+		const client = new CliClient(
+			{ executable: join(home, `fake-${engine}`), stateDir, gatewayHome: home, cwd: home },
+			runtimeAdapter,
+		);
+		const authority = { canonicalAgentDir: client.agentDir, identity: `${engine}:${client.agentDir}` };
+		const store = await Store.open(join(home, "gateway.db"), { authority });
+		const open = () =>
+			new CliSessionPort({
+				gatewayHome: home,
+				workspace: home,
+				database: store,
+				client,
+				adapter: turnAdapter,
+				authority,
+			});
+		try {
+			const { sessionId } = await open().bind({ originKey: "monitor/interrupted", epoch: 1, repo: home });
+			const saved = { status: "in_flight", commandId: "c", turnId: "t", acceptedAt: 1, startedAt: 1, repo: home };
+			store.core.metaSet(`${engine}_op:${sessionId}:sent`, JSON.stringify({ ...saved, submitted: true }));
+			store.core.metaSet(`${engine}_op:${sessionId}:unsent`, JSON.stringify({ ...saved, submitted: false }));
+			const port = open();
+			const read = async (opRef: string) => (await port.status({ sessionId, repo: home, opRef })).status;
+
+			const sent = await read("sent");
+			expect(sent.error?.code).toBe(`${engine}_interrupted`);
+			expect(endedWithoutResult(sent)).toBe(true);
+			// A conversation must still settle: an unresolved state would block every later message.
+			expect(projectOpState(sent)).toBe("failed");
+
+			const unsent = await read("unsent");
+			expect(unsent.outcome?.phase).toBe("submission");
+			expect(endedWithoutResult(unsent)).toBe(false);
+		} finally {
+			await client.stop();
+			store.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+}
+
+test("codex interim text is not delivered as the reply when the process ends without a result", async () => {
+	const home = await mkdtemp(join(tmpdir(), "gajaeway-codex-no-result-"));
+	const stateDir = join(home, "state");
+	await mkdir(stateDir, { recursive: true });
+	const stdout = [
+		{ type: "thread.started", thread_id: "th-1" },
+		{ type: "item.completed", item: { id: "item_0", type: "agent_message", text: "I will run it." } },
+	]
+		.map((event) => `${JSON.stringify(event)}\n`)
+		.join("");
+	// Codex exits 0 when it is stopped mid-turn.
+	const spawn = (() => fakeProcess({ pid: 4245, stdout, exitCode: 0 })) as unknown as typeof Bun.spawn;
+	const client = new CliClient(
+		{ executable: join(home, "fake-codex"), stateDir, gatewayHome: home, cwd: home, spawn },
+		codexRuntimeAdapter,
+	);
+	const authority = { canonicalAgentDir: client.agentDir, identity: `codex:${client.agentDir}` };
+	const store = await Store.open(join(home, "gateway.db"), { authority });
+	try {
+		const port = new CliSessionPort({
+			gatewayHome: home,
+			workspace: home,
+			database: store,
+			client,
+			adapter: codexTurnAdapter({}),
+			authority,
+		});
+		const { sessionId } = await port.bind({ originKey: "slack/dm/NO-RESULT", epoch: 1, repo: home });
+		const caught = await port
+			.request({ sessionId, repo: home, text: "go", opRef: "gw-no-result", pollMs: 1, maxWaitMs: 5_000 })
+			.catch((error: unknown) => error);
+		expect(caught).toBeInstanceOf(SessionTerminalError);
+		expect(endedWithoutResult((caught as SessionTerminalError).status.status)).toBe(true);
+	} finally {
+		await client.stop();
+		store.close();
+		await rm(home, { recursive: true, force: true });
+	}
+});

@@ -13,6 +13,7 @@ import {
 	type ChatHistoryEntry,
 	type ChatMessagePayload,
 	type ChatProgressActivity,
+	CLI_ENGINE_SPECS,
 	describeChatPlatforms,
 	type EngagementContext,
 	encodeFrame,
@@ -5196,15 +5197,36 @@ async function createInboundTurnLifecycle(
 			: [...prepared.selectedMessageIds, editedOriginalId(row.message_id) ?? row.message_id];
 		contextOmissionRevision = prepared.omissionRevision;
 
+		const parentKey =
+			(origin.kind === "thread" || origin.kind === "topic") && origin.parentId
+				? originKey({ platform: origin.platform, kind: "channel", conversationId: origin.parentId })
+				: undefined;
+		// An unrestricted engine acts on whatever a prompt says with the gateway
+		// user's rights, so its prompts carry only text the gateway wrote or a
+		// message it accepted for an answer (those alone reach the inbox).
+		// Reactions and button presses can come from anyone and are left out too.
+		const engine = runtime.config.engine;
+		const unrestricted = isCliEngine(engine) && CLI_ENGINE_SPECS[engine].unrestricted;
+		const mayEnterPrompt = (messageId: string): boolean =>
+			!unrestricted ||
+			messageId.startsWith("post/") ||
+			messageId.startsWith("panel/") ||
+			[key, ...(parentKey === undefined ? [] : [parentKey])].some(
+				(candidate) => options.database.inbox.messageRow(messageId, candidate)?.source === "platform",
+			);
+		const contextRows = prepared.rows.filter((entry) => mayEnterPrompt(entry.message_id));
+		const withheld = prepared.rows.length - contextRows.length;
+		const quoted = engagement?.replyTo;
+		const headerEngagement =
+			quoted && quoted.fromSelf !== true && !(quoted.messageId && mayEnterPrompt(quoted.messageId))
+				? { ...engagement, replyTo: { messageId: quoted.messageId } }
+				: engagement;
+
 		// Include thread root on first turn in a thread or topic
 		let threadRootLine: string | undefined;
 		let threadRootMessageId: string | undefined;
 		let terminalThreadRootHistory: readonly ChatHistoryEntry[] = [];
-		if (
-			(origin.kind === "thread" || origin.kind === "topic") &&
-			origin.parentId &&
-			!options.database.inbox.hasThreadTurns(key, row.message_id)
-		) {
+		if (parentKey !== undefined && !options.database.inbox.hasThreadTurns(key, row.message_id)) {
 			// The root's inbound message id is derived from the thread origin: a Slack thread's
 			// conversationId is `<C>:<ts>`, a Discord thread id equals its starter message id, and a
 			// Telegram topic `<chat>.<thread>` is rooted at `telegramInboundMessageId` `<chat>:<thread>`.
@@ -5216,7 +5238,6 @@ async function createInboundTurnLifecycle(
 				origin.kind === "topic" && origin.platform === "telegram"
 					? origin.conversationId.replace(".", ":")
 					: origin.conversationId;
-			const parentKey = originKey({ platform: origin.platform, kind: "channel", conversationId: origin.parentId });
 			const terminalParentRoot = options.database.inbox.messageRow(rootMessageId, parentKey);
 			if (terminalParentRoot?.source === "platform" && terminalParentRoot.state === "done")
 				terminalThreadRootHistory = readStoredChatHistory(terminalParentRoot);
@@ -5231,7 +5252,7 @@ async function createInboundTurnLifecycle(
 						confirmedDeliveryRootRow(options.database, parentKey, aliased);
 			}
 
-			if (rootRow) {
+			if (rootRow && mayEnterPrompt(rootRow.message_id)) {
 				threadRootMessageId = rootRow.message_id;
 				const escapedBody = escapeUntrustedContentDelimiters(
 					redactPromptContext(redactHistoricalAttachments(rootRow.body)),
@@ -5243,7 +5264,7 @@ async function createInboundTurnLifecycle(
 			}
 		}
 
-		const lines = prepared.rows
+		const lines = contextRows
 			.filter((entry) => entry.message_id !== threadRootMessageId)
 			.map(
 				(entry) =>
@@ -5254,23 +5275,28 @@ async function createInboundTurnLifecycle(
 			prepared.omittedOldestAt && prepared.omittedNewestAt
 				? `; timestamps ${prepared.omittedOldestAt}..${prepared.omittedNewestAt}`
 				: "";
-		const droppedNote =
+		const withheldNote =
+			withheld > 0 ? `[${withheld} unread message(s) or reaction(s) you were not asked to answer are not shown]\n` : "";
+		const omittedNote =
 			omitted > 0
 				? `[${omitted} older unread message(s) omitted: ${prepared.expiredCount} expired outside floor ${prepared.effectiveFloor}, ${prepared.truncatedCount} truncated by the newest-${prepared.rows.length} window${omittedRange}]\n`
 				: "";
+		const droppedNote = `${omittedNote}${withheldNote}`;
 		// A fresh session (new epoch) also gets the recent thread it is joining,
 		// not only the unread diff: without it the persona answers as if the
 		// conversation had just started.
 		const isFreshSession = bootstrapPending;
-		const recent = isFreshSession
-			? recentConversation(
-					options.database,
-					key,
-					RECENT_HISTORY_MAX,
-					new Date(Date.now() - RECENT_HISTORY_WINDOW_MS).toISOString(),
-					redactPromptContext,
-				)
-			: [];
+		const recent = (
+			isFreshSession
+				? recentConversation(
+						options.database,
+						key,
+						RECENT_HISTORY_MAX,
+						new Date(Date.now() - RECENT_HISTORY_WINDOW_MS).toISOString(),
+						redactPromptContext,
+					)
+				: []
+		).filter((entry) => entry.id === undefined || mayEnterPrompt(entry.id));
 		const inWindowIds = new Set(prepared.selectedMessageIds);
 		const recentLines = recent
 			.filter(
@@ -5289,7 +5315,7 @@ async function createInboundTurnLifecycle(
 		for (const entry of recent) if (entry.id !== undefined) excludedHistoryIds.add(entry.id);
 		const historyCutoff = Date.now() - CONVERSATION_DIFF_MAX_AGE_MS;
 		const historyLines = historyEntries
-			.filter((entry) => !excludedHistoryIds.has(entry.messageId))
+			.filter((entry) => !excludedHistoryIds.has(entry.messageId) && mayEnterPrompt(entry.messageId))
 			.filter((entry) => Date.parse(entry.receivedAt) >= historyCutoff)
 			.sort((left, right) => {
 				const byTime = Date.parse(left.receivedAt) - Date.parse(right.receivedAt);
@@ -5341,7 +5367,7 @@ async function createInboundTurnLifecycle(
 							: ""
 				}`,
 			);
-			return `${header}${laneReport ? internalTriggerText() : `${speaker ? `${composeTurnHeader({ speaker, place, authorId: engagement?.authorId, messageId: row.message_id, engagement })}\n` : ""}${triggerBody}`}`;
+			return `${header}${laneReport ? internalTriggerText() : `${speaker ? `${composeTurnHeader({ speaker, place, authorId: engagement?.authorId, messageId: row.message_id, engagement: headerEngagement })}\n` : ""}${triggerBody}`}`;
 		};
 		composeThreadContextTurnText = composeContextTurnText;
 		joinedThreadHistoryLinesForPrompt = historyLines;
