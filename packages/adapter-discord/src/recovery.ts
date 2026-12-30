@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { adapterHome } from "./config";
+import { IMAGE_REPLAY_RETENTION_MS } from "./image-outbox";
 import type { DiscordInboundMessage } from "./main";
 
 /**
@@ -115,7 +116,8 @@ export interface RecoveryCursorState {
 	 * insertion sequence and accepted origin when known. Persisted separately from
 	 * recoveredThrough so a restart can skip duplicate image preparation without claiming
 	 * recovery progress it never made.
-	 * Bounded by RECOVERY_ACKNOWLEDGED_CAP, lowest `seq` pruned first.
+	 * Bounded by RECOVERY_ACKNOWLEDGED_CAP, lowest `seq` pruned first; declined
+	 * dispositions are instead retained for the replay horizon and never evicted by cap.
 	 */
 	readonly acknowledged: Readonly<Record<string, RecoveryAcknowledgedEntry>>;
 	/** Bounded discard log, oldest pruned first (RECOVERY_DEAD_LETTER_CAP). */
@@ -130,6 +132,8 @@ export interface RecoveryCursorState {
 	readonly restoredThreadParents?: readonly string[];
 	/** Gateway-declined DM targets that still need a context-only history repair pass. */
 	readonly restoredContextDms?: readonly string[];
+	/** Gateway-declined guild channels that still need a context-only history repair pass. */
+	readonly restoredContextGuildChannels?: readonly string[];
 }
 
 export type RecoveryGateResult = "acked" | "declined" | "duplicate" | "unavailable";
@@ -259,6 +263,13 @@ export async function loadRecoveryCursors(path: string): Promise<RecoveryCursorS
 		...(Array.isArray(record.restoredContextDms)
 			? { restoredContextDms: record.restoredContextDms.filter((id): id is string => typeof id === "string") }
 			: {}),
+		...(Array.isArray(record.restoredContextGuildChannels)
+			? {
+					restoredContextGuildChannels: record.restoredContextGuildChannels.filter(
+						(id): id is string => typeof id === "string",
+					),
+				}
+			: {}),
 	};
 }
 
@@ -369,11 +380,28 @@ function readAcknowledged(entries: unknown): Record<string, RecoveryAcknowledged
 	return acknowledged;
 }
 
+/** Prunes declined acknowledgement fences that are past the replay horizon. */
+function pruneExpiredDeclinedAcknowledged(
+	acknowledged: Record<string, RecoveryAcknowledgedEntry>,
+	now = Date.now(),
+): void {
+	const floor = snowflakeFromTimestamp(now - IMAGE_REPLAY_RETENTION_MS);
+	for (const [id, entry] of Object.entries(acknowledged)) {
+		if (entry.declined !== true) continue;
+		try {
+			if (snowflakeIsAfter(floor, id)) delete acknowledged[id];
+		} catch {
+			// Non-snowflake test/legacy ids cannot be aged by message timestamp; keep them.
+		}
+	}
+}
+
 /**
  * Records a gateway-acknowledged message id durably so a restart can recognize it before
  * image preparation. Deliberately does not touch recoveredThrough: only a completed
  * recovery pass may advance the recovery watermark. A legacy record without an origin is
  * upgraded in place when a later confirmation supplies the origin that accepted it.
+ * Declined dispositions are retained for the replay horizon and are never evicted by cap.
  */
 export function recordAcknowledged(
 	state: RecoveryCursorState,
@@ -394,10 +422,16 @@ export function recordAcknowledged(
 			...(existing?.contextRepair === true ? { contextRepair: true } : {}),
 		},
 	};
+	pruneExpiredDeclinedAcknowledged(acknowledged);
 	if (isNew) {
 		let overflow = Object.keys(acknowledged).length - cap;
 		if (overflow > 0) {
-			const oldest = Object.entries(acknowledged).sort((a, b) => a[1].seq - b[1].seq);
+			// Never evict a declined fence: it is the only restore-safe dedupe evidence
+			// once both image-outbox decline budgets are full. Evict ordinary
+			// acknowledgements first; declined rows age out by the replay horizon above.
+			const oldest = Object.entries(acknowledged)
+				.filter(([, entry]) => entry.declined !== true)
+				.sort((a, b) => a[1].seq - b[1].seq);
 			for (const [id] of oldest) {
 				if (overflow <= 0) break;
 				delete acknowledged[id];
@@ -422,10 +456,9 @@ export function recordDeclinedAcknowledged(
 	const next = recordAcknowledged(state, messageId, originKey, cap);
 	const existing = next.acknowledged[messageId];
 	if (existing === undefined || existing.declined === true) return next;
-	return {
-		...next,
-		acknowledged: { ...next.acknowledged, [messageId]: { ...existing, declined: true } },
-	};
+	const acknowledged = { ...next.acknowledged, [messageId]: { ...existing, declined: true } };
+	pruneExpiredDeclinedAcknowledged(acknowledged);
+	return { ...next, acknowledged };
 }
 
 function readAttempts(entries: unknown): Record<string, RecoveryAttemptRecord> {

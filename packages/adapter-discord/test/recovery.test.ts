@@ -34,8 +34,10 @@ import {
 	type RecoverableChannel,
 	type RecoveryCursorState,
 	RecoveryGate,
+	recordAcknowledged,
 	recordAttempt,
 	recordDeadLetter,
+	recordDeclinedAcknowledged,
 	recoverConversation,
 	recoveryCursorPath,
 	rememberKnownDm,
@@ -5500,4 +5502,30 @@ test("a live image that loses the thread-creation race retries into the joined t
 		cleanupTimers();
 		console.error = originalError;
 	}
+});
+
+test("a declined acknowledgement fallback is not evicted by later acknowledgements within the replay horizon", () => {
+	const now = Date.now();
+	const declinedId = snowflakeFromTimestamp(now - 60_000);
+	const laterOne = snowflakeFromTimestamp(now - 50_000);
+	const laterTwo = snowflakeFromTimestamp(now - 40_000);
+	const initial: RecoveryCursorState = {
+		recoveredThrough: {},
+		quarantined: {},
+		knownDms: {},
+		attempts: {},
+		acknowledged: {},
+		deadLetters: [],
+		deadLetterDigest: {},
+		sequence: 0,
+	};
+	let state = recordDeclinedAcknowledged(initial, declinedId, "discord/channel/channel-1", 2);
+	state = recordAcknowledged(state, laterOne, "discord/channel/channel-1", 2);
+	state = recordAcknowledged(state, laterTwo, "discord/channel/channel-1", 2);
+	expect(state.acknowledged[declinedId]).toMatchObject({
+		declined: true,
+		originKey: "discord/channel/channel-1",
+	});
+	expect(state.acknowledged[laterOne]).toBeUndefined();
+	expect(state.acknowledged[laterTwo]).toBeDefined();
 });

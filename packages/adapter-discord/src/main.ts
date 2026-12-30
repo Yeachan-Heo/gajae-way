@@ -3205,18 +3205,10 @@ export class ReconnectingGateway {
 		let disposition = entry;
 		let persisted = dispositionPersisted && entry?.completed === true;
 		try {
-			await turn;
-			if (
-				await this.hasUnresolvedImagePredecessor({
-					messageId: message.id,
-					channelId,
-					origin: disposition?.origin ?? sourceOrigin,
-				})
-			)
-				return "unavailable";
-			await this.ensureCursors();
-			await this.rememberInboundDm(sourceOrigin);
-			await this.cursorsFlushed;
+			// Persist the minimal declined fence before waiting on ordering turns or
+			// cursor flushes. A crash after preflight must still leave a durable
+			// context-only recovery target, including for first-seen DMs that Discord
+			// cannot enumerate at startup.
 			if (!persisted) {
 				const pendingFence = this.declinedImageFence(entry, message, sourceOrigin, channelId, true);
 				try {
@@ -3246,6 +3238,18 @@ export class ReconnectingGateway {
 					}
 				}
 			}
+			await turn;
+			if (
+				await this.hasUnresolvedImagePredecessor({
+					messageId: message.id,
+					channelId,
+					origin: disposition?.origin ?? sourceOrigin,
+				})
+			)
+				return "unavailable";
+			await this.ensureCursors();
+			await this.rememberInboundDm(sourceOrigin);
+			await this.cursorsFlushed;
 			if (!persisted) {
 				const fallbackOrigin = disposition?.origin ?? sourceOrigin;
 				this.markDeclined(message.id, sourceOrigin);
@@ -3912,6 +3916,133 @@ export class ReconnectingGateway {
 				if (latest?.completed || (latest?.terminal && latest.audited)) continue;
 				break;
 			}
+		}
+	}
+
+	/**
+	 * Re-reads the source for persisted pending declined dispositions (including
+	 * unconfigured guild channels) and retries context-only ingestion before
+	 * settling the fence. Runs after history recovery so a configured channel's
+	 * history pass is not duplicated with an immediate context send.
+	 */
+	private async replayDeclinedPendingImages(passClient?: GajaewayClient): Promise<boolean> {
+		let pending: readonly PendingImage[];
+		try {
+			pending = await this.#imageOutbox.load();
+		} catch {
+			return true;
+		}
+		let incomplete = false;
+		const rows = pending
+			.filter(
+				(entry) =>
+					entry.completed === true &&
+					entry.declined === true &&
+					entry.declinedPending === true &&
+					entry.adapterDeclined !== true,
+			)
+			.sort((a, b) => compareSnowflakeIds(a.messageId, b.messageId));
+		for (const entry of rows) {
+			if (passClient !== undefined && this.#client !== passClient) return true;
+			if (
+				this.#imageOwners.has(entry.messageId) ||
+				this.#imageTurnOpen.has(entry.messageId) ||
+				this.#imageRetries.has(entry.messageId)
+			) {
+				incomplete = true;
+				continue;
+			}
+			let latest: PendingImage | undefined;
+			try {
+				latest = await this.#imageOutbox.get(entry.messageId);
+			} catch {
+				incomplete = true;
+				continue;
+			}
+			if (
+				latest === undefined ||
+				latest.completed !== true ||
+				latest.declined !== true ||
+				latest.declinedPending !== true ||
+				latest.adapterDeclined === true
+			)
+				continue;
+			if (!(await this.replayDeclinedPendingImage(latest, passClient))) incomplete = true;
+		}
+		return incomplete;
+	}
+
+	private async replayDeclinedPendingImage(entry: PendingImage, passClient?: GajaewayClient): Promise<boolean> {
+		const current = () => passClient === undefined || this.#client === passClient;
+		let fetched: unknown;
+		try {
+			fetched = await this.discord.channels.fetch(entry.channelId);
+		} catch (error) {
+			if (isPermanentDiscordUnreadable(error)) {
+				return !this.noteUnreadableRecoveryTarget(
+					entry.channelId,
+					error instanceof Error ? error.message : String(error),
+				);
+			}
+			console.error(
+				`Discord declined context recovery could not fetch channel ${entry.channelId} for message=${entry.messageId}: ${error instanceof Error ? error.message : String(error)}; retrying.`,
+			);
+			return false;
+		}
+		if (!current()) return false;
+		if (!isRecoverableChannel(fetched)) {
+			return !this.noteUnreadableRecoveryTarget(entry.channelId, "deleted, no access, or not a text channel");
+		}
+		let message: DiscordInboundMessage | undefined;
+		try {
+			message = await fetchRecoveryMessageById(fetched, entry.messageId);
+		} catch (error) {
+			if (isPermanentDiscordUnreadable(error)) {
+				return !this.noteUnreadableRecoveryTarget(
+					entry.channelId,
+					error instanceof Error ? error.message : String(error),
+				);
+			}
+			console.error(
+				`Discord declined context recovery could not fetch message=${entry.messageId} channel=${entry.channelId}: ${error instanceof Error ? error.message : String(error)}; retrying.`,
+			);
+			return false;
+		}
+		if (!current()) return false;
+		// A source that no longer exists can never rebuild context; settle the fence so
+		// it does not wedge recovery. The final declined row still dedupes a replay.
+		if (!message) {
+			return await this.finalizeDeclinedPendingFence(entry);
+		}
+		const engagement = decideInbound(message, this.getBotUser(), this.config.channels);
+		if (!engagement) return await this.finalizeDeclinedPendingFence(entry);
+		const outcome = await this.processImage(
+			message,
+			engagement,
+			this.unnamedThreads,
+			RESOLVED_TURN,
+			true,
+			false,
+			false,
+			false,
+		);
+		return outcome !== "unavailable";
+	}
+
+	private async finalizeDeclinedPendingFence(entry: PendingImage): Promise<boolean> {
+		if (entry.declinedPending !== true) return true;
+		try {
+			const { declinedPending: _pending, ...finalized } = entry;
+			await this.#imageOutbox.put(finalized);
+			this.forgetAttempts(entry.messageId);
+			this.#acceptThreadRoot(entry.messageId);
+			this.#joinedThreadHistory.delete(entry.messageId);
+			return true;
+		} catch (error) {
+			console.error(
+				`Discord declined context fence finalization failed message=${entry.messageId}: ${error instanceof Error ? error.message : String(error)}; retrying.`,
+			);
+			return false;
 		}
 	}
 
@@ -4840,6 +4971,7 @@ export class ReconnectingGateway {
 					// reconciliation) after backoff.
 					if (pendingImages) pendingImages = await this.#imageOutbox.load();
 					await this.replayDurableImages(pendingImages);
+					await this.replayDeclinedPendingImages(passClient);
 					return;
 				}
 				if (!(await this.reconcileGatewayRestore(true))) return;
@@ -4901,6 +5033,7 @@ export class ReconnectingGateway {
 					...configuredIds,
 					...Object.keys(this.#cursors.knownDms),
 					...(this.#cursors.restoredContextDms ?? []),
+					...(this.#cursors.restoredContextGuildChannels ?? []),
 					...(pendingImages ?? []).filter((entry) => !entry.completed).map((entry) => entry.channelId),
 				];
 				for (const channelId of pendingRootsByChannel.keys()) {
@@ -5026,11 +5159,23 @@ export class ReconnectingGateway {
 						held = true;
 					}
 				}
+				if (await this.replayDeclinedPendingImages(passClient)) incomplete = true;
 				const remainingContextDms = this.#cursors.restoredContextDms?.filter((id) => blocked.has(id));
-				const { restoredContextDms: _settledContextDms, ...cursorBase } = this.#cursors;
-				const nextCursors = remainingContextDms?.length
-					? { ...cursorBase, restoredContextDms: remainingContextDms }
-					: cursorBase;
+				const remainingContextGuildChannels = this.#cursors.restoredContextGuildChannels?.filter((id) =>
+					blocked.has(id),
+				);
+				const {
+					restoredContextDms: _settledContextDms,
+					restoredContextGuildChannels: _settledContextGuildChannels,
+					...cursorBase
+				} = this.#cursors;
+				const nextCursors = {
+					...cursorBase,
+					...(remainingContextDms?.length ? { restoredContextDms: remainingContextDms } : {}),
+					...(remainingContextGuildChannels?.length
+						? { restoredContextGuildChannels: remainingContextGuildChannels }
+						: {}),
+				};
 				if (this.#client !== passClient) return;
 				this.persist(retainRecoveryCursors(nextCursors, this.#recoverableIds));
 				completed = !incomplete;
@@ -6122,6 +6267,7 @@ export class ReconnectingGateway {
 			const replayChannels = new Set<string>();
 			let completedDms: Array<{ channelId: string; at: number }> = [];
 			const contextRepairDms = new Set<string>();
+			const contextRepairGuildChannels = new Set<string>();
 			const now = Date.now();
 			const cutoff = now - RECOVERY_KNOWN_DM_TTL_MS;
 			try {
@@ -6129,11 +6275,15 @@ export class ReconnectingGateway {
 				for (const entry of await this.#imageOutbox.load()) {
 					if (!entry.completed) continue;
 					if (entry.declined) {
-						if (!entry.dm || entry.adapterDeclined === true) continue;
+						if (entry.adapterDeclined === true) continue;
 						const at = entry.completedAt ?? snowflakeTimestamp(entry.messageId);
 						if (at <= 0 || at < cutoff) continue;
-						observed.set(entry.channelId, Math.max(observed.get(entry.channelId) ?? 0, at));
-						contextRepairDms.add(entry.channelId);
+						if (entry.dm) {
+							observed.set(entry.channelId, Math.max(observed.get(entry.channelId) ?? 0, at));
+							contextRepairDms.add(entry.channelId);
+						} else {
+							contextRepairGuildChannels.add(entry.channelId);
+						}
 						continue;
 					}
 					if (!entry.dm) {
@@ -6143,6 +6293,33 @@ export class ReconnectingGateway {
 					const at = entry.completedAt ?? snowflakeTimestamp(entry.messageId);
 					if (at <= 0) continue;
 					observed.set(entry.channelId, Math.max(observed.get(entry.channelId) ?? 0, at));
+				}
+				// Acknowledged fallback dispositions have no outbox row when both decline
+				// budgets were full, but the surviving cursor record still identifies the
+				// channel whose context-only receipt rebuilds after the restore.
+				for (const [id, entry] of Object.entries((this.#cursors ?? state).acknowledged)) {
+					if (entry.declined !== true || entry.originKey === undefined) continue;
+					let origin: OriginRef;
+					try {
+						origin = parseOriginKey(entry.originKey);
+					} catch {
+						continue;
+					}
+					if (origin.platform !== "discord") continue;
+					let at = now;
+					try {
+						at = snowflakeTimestamp(id);
+					} catch {
+						// Invalid legacy id: keep the latest observation instead of dropping evidence.
+					}
+					if (at <= 0 || at < cutoff) continue;
+					if (origin.kind === "dm") {
+						observed.set(origin.conversationId, Math.max(observed.get(origin.conversationId) ?? 0, at));
+						contextRepairDms.add(origin.conversationId);
+					} else {
+						contextRepairGuildChannels.add(origin.conversationId);
+						if (origin.parentId) contextRepairGuildChannels.add(origin.parentId);
+					}
 				}
 				completedDms = [...observed].map(([channelId, at]) => ({ channelId, at }));
 			} catch {
@@ -6203,19 +6380,24 @@ export class ReconnectingGateway {
 			// Live DM discovery need not have advanced a watermark. On restore,
 			// scan the full horizon instead of the 24h bootstrap window.
 			const recoveredThrough = { ...next.recoveredThrough };
-			for (const id of [...configured, ...replayChannels]) {
+			for (const id of [...configured, ...replayChannels, ...contextRepairGuildChannels]) {
 				if (!next.quarantined[id]) recoveredThrough[id] ??= floor;
 			}
 			// Completed DMs remain recovery targets even when the live set is full.
 			for (const id of [...Object.keys(knownDms), ...completedDms.map((dm) => dm.channelId)])
 				recoveredThrough[id] ??= next.quarantined[id]?.watermark ?? floor;
-			const { restoredContextDms: _replacedContextDms, ...nextBase } = next;
+			const {
+				restoredContextDms: _replacedContextDms,
+				restoredContextGuildChannels: _replacedContextGuildChannels,
+				...nextBase
+			} = next;
 			next = {
 				...nextBase,
 				knownDms,
 				recoveredThrough,
 				restoredThreadParents: [...configured],
 				...(contextRepairDms.size ? { restoredContextDms: [...contextRepairDms] } : {}),
+				...(contextRepairGuildChannels.size ? { restoredContextGuildChannels: [...contextRepairGuildChannels] } : {}),
 			};
 			// Persist the rewind and DM discovery while completion tombstones still
 			// exist. A crash or cursor write failure must not lose the only durable
