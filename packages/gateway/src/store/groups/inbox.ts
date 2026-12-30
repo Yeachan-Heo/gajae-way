@@ -267,6 +267,43 @@ export class InboxGroup {
 		);
 	}
 
+	/**
+	 * Subset of candidate ids with durable accepted-inbound evidence in this database:
+	 * an accepted inbound row, or a completion identity marker left when a completed
+	 * platform row was swept. Declined receipts and context-only rows are not accepted
+	 * evidence, so an old context-only id is never classified as accepted.
+	 */
+	acceptedInboundMessageIds(platform: string, messageIds: readonly string[]): string[] {
+		if (messageIds.length === 0) return [];
+		const placeholders = messageIds.map(() => "?").join(", ");
+		const rows = this.#db
+			.prepare(
+				`SELECT DISTINCT message_id FROM inbound_messages WHERE message_id IN (${placeholders}) AND source = 'platform' AND origin_key LIKE ?`,
+			)
+			.all(...messageIds, `${platform}/%`) as Array<{ message_id: string }>;
+		const accepted = new Set(rows.map((row) => row.message_id));
+		const declined = new Set<string>();
+		for (const messageId of messageIds) {
+			if (this.chatDeclinedReceipt(platform, messageId) !== undefined) declined.add(messageId);
+		}
+		const result: string[] = [];
+		for (const messageId of messageIds) {
+			if (declined.has(messageId)) continue;
+			if (accepted.has(messageId)) {
+				result.push(messageId);
+				continue;
+			}
+			const swept =
+				platform === "discord"
+					? this.discordSweptOrigin(messageId)
+					: platform === "slack"
+						? this.slackSweptOrigin(messageId)
+						: undefined;
+			if (swept !== undefined) result.push(messageId);
+		}
+		return result;
+	}
+
 	/** One inbound row by global message id, including the claim fences a retry must respect. */
 	admissionMessage(messageId: string): InboundAdmissionRow | undefined {
 		const row = this.#db

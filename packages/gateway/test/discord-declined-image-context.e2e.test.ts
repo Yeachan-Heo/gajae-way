@@ -320,6 +320,54 @@ test("a context-only ingestion cannot later be promoted into a turn", async () =
 	expect(database.inbox.contextUnread(ORIGIN_KEY).filter((row) => row.message_id === messageId)).toHaveLength(1);
 });
 
+test("accepted inbound evidence excludes context-only and declined ids", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-accepted-inbound-evidence-"));
+	const database = await Store.open(join(directory, "gateway.db"));
+	const originRefJson = JSON.stringify({ platform: "discord", kind: "channel", conversationId: "chan-1" });
+	try {
+		database.transaction((tx) => {
+			database.inbox.enqueue(tx, {
+				messageId: "accepted-record",
+				originKey: ORIGIN_KEY,
+				originRefJson,
+				body: "accepted",
+			});
+			database.inbox.contextRecord(tx, {
+				messageId: "context-only-record",
+				originKey: ORIGIN_KEY,
+				body: "context only",
+			});
+			database.inbox.enqueue(tx, {
+				messageId: "declined-record",
+				originKey: ORIGIN_KEY,
+				originRefJson,
+				body: "declined",
+			});
+			database.inbox.enqueue(tx, {
+				messageId: "lane-report-record",
+				originKey: ORIGIN_KEY,
+				originRefJson,
+				body: "lane report",
+				source: "lane_report",
+			});
+		});
+		database.inbox.recordChatDeclinedReceipt("discord", "declined-record", ORIGIN_KEY);
+		database.core.metaSet("discord-swept:swept-record", ORIGIN_KEY);
+		expect(
+			database.inbox.acceptedInboundMessageIds("discord", [
+				"context-only-record",
+				"accepted-record",
+				"declined-record",
+				"lane-report-record",
+				"swept-record",
+				"missing-record",
+			]),
+		).toEqual(["accepted-record", "swept-record"]);
+	} finally {
+		database.close();
+	}
+});
+
 test("chat decline receipts are retained only within the history window", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-declined-receipt-retention-"));
 	const database = await Store.open(join(directory, "gateway.db"));

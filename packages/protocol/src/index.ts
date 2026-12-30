@@ -14,6 +14,7 @@ export {
 } from "./agy";
 export { escapeAttachmentField } from "./attachments";
 export {
+	ADAPTER_RECOVERY_EVIDENCE_MAX_IDS,
 	type AdapterOwnersParams,
 	type AdapterOwnersResult,
 	type AdapterRecoveryParams,

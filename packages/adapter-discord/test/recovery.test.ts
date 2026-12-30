@@ -760,7 +760,10 @@ afterEach(() => {
 /** Fake gateway client + custom Discord channel fetch behind a real ReconnectingGateway. */
 function gatewayWithDiscord(
 	discord: { channels: { fetch: (id: string) => Promise<unknown> } },
-	client: { request: (verb: string, params?: unknown) => Promise<unknown> },
+	client: {
+		request: (verb: string, params?: unknown) => Promise<unknown>;
+		readonly negotiatedCapabilities?: readonly string[];
+	},
 	cursorPath: string,
 	channels: Record<string, Record<string, never>> = { "channel-1": {} },
 	getBotUser: () => unknown = () => bot,
@@ -796,7 +799,10 @@ function gatewayWithDiscord(
 /** Fake gateway client + one fake Discord channel behind a real ReconnectingGateway. */
 function wiredGateway(
 	channel: RecoverableChannel,
-	client: { request: (verb: string, params?: unknown) => Promise<unknown> },
+	client: {
+		request: (verb: string, params?: unknown) => Promise<unknown>;
+		readonly negotiatedCapabilities?: readonly string[];
+	},
 	cursorPath: string,
 	channels: Record<string, Record<string, never>> = { "channel-1": {} },
 	getBotUser: () => unknown = () => bot,
@@ -5061,13 +5067,15 @@ test("a populated legacy cursor state is rewound before its first database ident
 	}
 });
 
-test("an acknowledgement-only legacy cursor rewinds and replays after database replacement", async () => {
+test("an acknowledgement-only legacy cursor reconciles accepted evidence and replays fresh messages", async () => {
 	const directory = join(home, "ack-only-legacy-db");
 	const cursorPath = join(directory, "recovery-cursor.json");
 	const cleanupTimers = trackTimers();
 	const recent = snowflakeFromTimestamp(Date.now() - 60_000);
+	const fresh = snowflakeFromTimestamp(Date.now() - 30_000);
 	const staleAcknowledgement = 1;
 	const sent: string[] = [];
+	const evidenceQueries: string[][] = [];
 	await mkdir(directory, { recursive: true });
 	await writeFile(join(directory, "image-outbox.json"), "[]");
 	await saveRecoveryCursors(cursorPath, {
@@ -5075,9 +5083,95 @@ test("an acknowledgement-only legacy cursor rewinds and replays after database r
 		acknowledged: { [recent]: { seq: staleAcknowledgement } },
 		gatewayDbIdentity: undefined,
 	});
+	const channel = fakeChannel([
+		message(recent, { content: "accepted context", mentions: { has: () => false } }),
+		message(fresh),
+	]);
+	const gateway = wiredGateway(
+		channel,
+		{
+			negotiatedCapabilities: ["gateway.adapterRecovery.inboundEvidence"],
+			request: async (verb: string, params: unknown) => {
+				if (verb === "gateway.adapterRecovery") {
+					const ids = (params as { messageIds?: string[] }).messageIds ?? [];
+					evidenceQueries.push(ids);
+					return { recorded: true, acceptedMessageIds: ids.filter((id) => id === recent) };
+				}
+				if (verb === "chat.send") sent.push((params as { messageId: string }).messageId);
+				return { engaged: true, turnId: "turn" };
+			},
+		},
+		cursorPath,
+	);
+	try {
+		await gateway.recoverMissedMessages();
+		await gateway.cursorsFlushed;
+		const state = await loadRecoveryCursors(cursorPath);
+		expect(state.gatewayDbIdentity).toBe("test-db");
+		expect(evidenceQueries).toEqual([[recent]]);
+		// The verified accepted id stays acknowledged and is not re-sent; the fresh
+		// unacknowledged message still replays after the rewind.
+		expect(state.acknowledged[recent]?.seq).toBe(staleAcknowledgement);
+		expect(state.acknowledged[recent]?.declined).toBeUndefined();
+		expect(sent).toEqual([fresh]);
+		expect(state.acknowledged[fresh]?.seq).toBeGreaterThan(staleAcknowledgement);
+	} finally {
+		cleanupTimers();
+	}
+});
+
+test("a legacy ACK-only context message is not promoted when policy now admits it", async () => {
+	const directory = join(home, "ack-only-legacy-context");
+	const cursorPath = join(directory, "recovery-cursor.json");
+	const cleanupTimers = trackTimers();
+	const recent = snowflakeFromTimestamp(Date.now() - 60_000);
+	const sent: string[] = [];
+	await mkdir(directory, { recursive: true });
+	await writeFile(join(directory, "image-outbox.json"), "[]");
+	await saveRecoveryCursors(cursorPath, {
+		...cursorState({}),
+		acknowledged: { [recent]: { seq: 1 } },
+		gatewayDbIdentity: undefined,
+	});
 	const channel = fakeChannel([message(recent)]);
 	const gateway = wiredGateway(
 		channel,
+		{
+			negotiatedCapabilities: ["gateway.adapterRecovery.inboundEvidence"],
+			request: async (verb: string, params: unknown) => {
+				if (verb === "gateway.adapterRecovery") return { recorded: true, acceptedMessageIds: [] };
+				if (verb === "chat.send") sent.push((params as { messageId: string }).messageId);
+				return { engaged: true, turnId: "turn" };
+			},
+		},
+		cursorPath,
+	);
+	try {
+		await gateway.recoverMissedMessages();
+		await gateway.cursorsFlushed;
+		const state = await loadRecoveryCursors(cursorPath);
+		expect(sent).toEqual([]);
+		expect(state.acknowledged[recent]).toMatchObject({ declined: true, contextRepair: true });
+	} finally {
+		cleanupTimers();
+	}
+});
+
+test("legacy ACK-only ids are fenced when the gateway lacks evidence capability", async () => {
+	const directory = join(home, "ack-only-legacy-no-capability");
+	const cursorPath = join(directory, "recovery-cursor.json");
+	const cleanupTimers = trackTimers();
+	const recent = snowflakeFromTimestamp(Date.now() - 60_000);
+	const sent: string[] = [];
+	await mkdir(directory, { recursive: true });
+	await writeFile(join(directory, "image-outbox.json"), "[]");
+	await saveRecoveryCursors(cursorPath, {
+		...cursorState({}),
+		acknowledged: { [recent]: { seq: 1 } },
+		gatewayDbIdentity: undefined,
+	});
+	const gateway = wiredGateway(
+		fakeChannel([message(recent)]),
 		{
 			request: async (verb: string, params: unknown) => {
 				if (verb === "chat.send") sent.push((params as { messageId: string }).messageId);
@@ -5090,9 +5184,162 @@ test("an acknowledgement-only legacy cursor rewinds and replays after database r
 		await gateway.recoverMissedMessages();
 		await gateway.cursorsFlushed;
 		const state = await loadRecoveryCursors(cursorPath);
+		expect(sent).toEqual([]);
+		expect(state.acknowledged[recent]).toMatchObject({ declined: true, contextRepair: true });
+	} finally {
+		cleanupTimers();
+	}
+});
+
+test("legacy evidence query failures hold the rewind and retry instead of fencing", async () => {
+	const directory = join(home, "ack-only-legacy-query-failure");
+	const cursorPath = join(directory, "recovery-cursor.json");
+	const cleanupTimers = trackTimers();
+	const recent = snowflakeFromTimestamp(Date.now() - 60_000);
+	let fail = true;
+	const queries: string[][] = [];
+	await mkdir(directory, { recursive: true });
+	await writeFile(join(directory, "image-outbox.json"), "[]");
+	await saveRecoveryCursors(cursorPath, {
+		...cursorState({}),
+		acknowledged: { [recent]: { seq: 1 } },
+		gatewayDbIdentity: undefined,
+	});
+	const gateway = wiredGateway(
+		fakeChannel([]),
+		{
+			negotiatedCapabilities: ["gateway.adapterRecovery.inboundEvidence"],
+			request: async (verb: string, params: unknown) => {
+				if (verb === "gateway.adapterRecovery") {
+					const ids = (params as { messageIds?: string[] }).messageIds ?? [];
+					queries.push(ids);
+					if (fail) {
+						fail = false;
+						throw new Error("query unavailable");
+					}
+					return { recorded: true, acceptedMessageIds: ids };
+				}
+				return {};
+			},
+		},
+		cursorPath,
+	);
+	try {
+		await gateway.recoverMissedMessages();
+		await gateway.cursorsFlushed;
+		let state = await loadRecoveryCursors(cursorPath);
+		expect(state.gatewayDbIdentity).toBeUndefined();
+		expect(state.acknowledged[recent]?.declined).toBeUndefined();
+		await gateway.recoverMissedMessages();
+		await gateway.cursorsFlushed;
+		state = await loadRecoveryCursors(cursorPath);
+		expect(queries).toEqual([[recent], [recent]]);
 		expect(state.gatewayDbIdentity).toBe("test-db");
-		expect(sent).toContain(recent);
-		expect(state.acknowledged[recent]?.seq).toBeGreaterThan(staleAcknowledgement);
+		expect(state.acknowledged[recent]).toBeDefined();
+		expect(state.acknowledged[recent]?.declined).toBeUndefined();
+		gateway.cancelRecoveryRetry();
+	} finally {
+		cleanupTimers();
+	}
+});
+
+test("concurrent live ACKs survive the legacy evidence query rewind merge", async () => {
+	const directory = join(home, "ack-only-legacy-concurrent-live");
+	const cursorPath = join(directory, "recovery-cursor.json");
+	const cleanupTimers = trackTimers();
+	const recent = snowflakeFromTimestamp(Date.now() - 60_000);
+	const liveId = snowflakeFromTimestamp(Date.now() - 30_000);
+	let releaseQuery!: () => void;
+	const queryGate = new Promise<void>((resolve) => {
+		releaseQuery = resolve;
+	});
+	let queryStarted!: () => void;
+	const queryStartedPromise = new Promise<void>((resolve) => {
+		queryStarted = resolve;
+	});
+	await mkdir(directory, { recursive: true });
+	await writeFile(join(directory, "image-outbox.json"), "[]");
+	await saveRecoveryCursors(cursorPath, {
+		...cursorState({}),
+		acknowledged: { [recent]: { seq: 1 } },
+		gatewayDbIdentity: undefined,
+	});
+	const gateway = wiredGateway(
+		fakeChannel([]),
+		{
+			negotiatedCapabilities: ["gateway.adapterRecovery.inboundEvidence"],
+			request: async (verb: string, params: unknown) => {
+				if (verb === "gateway.adapterRecovery") {
+					queryStarted();
+					await queryGate;
+					return { recorded: true, acceptedMessageIds: (params as { messageIds: string[] }).messageIds };
+				}
+				return { engaged: true, turnId: "turn" };
+			},
+		},
+		cursorPath,
+	);
+	try {
+		const recovery = gateway.recoverMissedMessages();
+		await queryStartedPromise;
+		const live = await gateway.requestInboundResult(
+			liveId,
+			{ platform: "discord", kind: "dm", conversationId: "dm-concurrent", peerId: "human" },
+			"live message",
+			{ mentioned: false, group: false, authorId: "human" },
+		);
+		expect(live.verdict).toBe("acked");
+		releaseQuery();
+		await recovery;
+		await gateway.cursorsFlushed;
+		const state = await loadRecoveryCursors(cursorPath);
+		expect(state.gatewayDbIdentity).toBe("test-db");
+		expect(state.acknowledged[recent]?.declined).toBeUndefined();
+		expect(state.acknowledged[liveId]).toBeDefined();
+		expect(state.acknowledged[liveId]?.declined).toBeUndefined();
+		gateway.cancelRecoveryRetry();
+	} finally {
+		cleanupTimers();
+	}
+});
+
+test("legacy acknowledgement evidence queries batch at the protocol limit", async () => {
+	const directory = join(home, "ack-only-legacy-batches");
+	const cursorPath = join(directory, "recovery-cursor.json");
+	const cleanupTimers = trackTimers();
+	const now = Date.now();
+	const ids = Array.from({ length: 501 }, (_, index) => snowflakeFromTimestamp(now - 200_000 + index * 10));
+	const last = ids.at(-1) as string;
+	const first = ids[0] as string;
+	const batchSizes: number[] = [];
+	await mkdir(directory, { recursive: true });
+	await writeFile(join(directory, "image-outbox.json"), "[]");
+	await saveRecoveryCursors(cursorPath, {
+		...cursorState({}),
+		acknowledged: Object.fromEntries(ids.map((id, index) => [id, { seq: index + 1 }])),
+		gatewayDbIdentity: undefined,
+	});
+	const gateway = wiredGateway(
+		fakeChannel([]),
+		{
+			negotiatedCapabilities: ["gateway.adapterRecovery.inboundEvidence"],
+			request: async (verb: string, params: unknown) => {
+				if (verb !== "gateway.adapterRecovery") return {};
+				const batch = (params as { messageIds: string[] }).messageIds;
+				batchSizes.push(batch.length);
+				return { recorded: true, acceptedMessageIds: batch.filter((id) => id === last) };
+			},
+		},
+		cursorPath,
+	);
+	try {
+		await gateway.recoverMissedMessages();
+		await gateway.cursorsFlushed;
+		const state = await loadRecoveryCursors(cursorPath);
+		expect(batchSizes).toEqual([500, 1]);
+		expect(state.acknowledged[last]?.declined).toBeUndefined();
+		expect(state.acknowledged[first]).toMatchObject({ declined: true, contextRepair: true });
+		gateway.cancelRecoveryRetry();
 	} finally {
 		cleanupTimers();
 	}

@@ -71,6 +71,12 @@ export interface AdapterOwnersResult {
  * without releasing the hold and returns one frame-bounded page of pending
  * roots; pass the previous result's `nextCursor` back as `cursor` until
  * `nextCursor` is absent. A failed or replaced query page is not completion.
+ *
+ * An adapter may also query durable accepted-inbound evidence for a bounded
+ * batch of legacy platform message ids (`messageIds`) when reconciling a
+ * cursor written before accepted/context-only dispositions were recorded.
+ * Only ids with an accepted inbound row or completion identity marker in this
+ * gateway database are returned in `acceptedMessageIds`.
  */
 export interface AdapterRecoveryParams {
 	readonly platform: string;
@@ -80,7 +86,17 @@ export interface AdapterRecoveryParams {
 	 * Only valid with `complete: false` on a coordinating Discord connection.
 	 */
 	readonly cursor?: string;
+	/**
+	 * Candidate legacy acknowledgement ids to classify against durable accepted-inbound
+	 * evidence. At most ADAPTER_RECOVERY_EVIDENCE_MAX_IDS; read-only query mode, so it
+	 * requires `complete: false` and cannot be combined with `cursor`. No pending-root
+	 * page or completion hold is returned/released for this mode.
+	 */
+	readonly messageIds?: readonly string[];
 }
+
+/** Maximum ids one gateway.adapterRecovery evidence query accepts. */
+export const ADAPTER_RECOVERY_EVIDENCE_MAX_IDS = 500;
 
 /** A startup-held legacy Discord parent-channel root still awaiting thread reconciliation. */
 export interface PendingLegacyThreadRoot {
@@ -99,6 +115,11 @@ export interface AdapterRecoveryResult {
 	readonly pendingThreadRoots?: readonly PendingLegacyThreadRoot[];
 	/** Last message id in this page when more pending roots remain; `cursor` for the next query. */
 	readonly nextCursor?: string;
+	/**
+	 * Subset of `messageIds` with durable accepted-inbound evidence in this
+	 * gateway database. Present only when `messageIds` was queried.
+	 */
+	readonly acceptedMessageIds?: readonly string[];
 }
 
 /**

@@ -5,6 +5,7 @@ import { acquireLease, exitOnLeaseHeld, type Lease, LeaseHeldError } from "@gaja
 import { ImagePreparationBudget, ImagePreparationBudgetError } from "@gajae-gateway/images";
 import { installStructuredLogging } from "@gajae-gateway/log";
 import {
+	ADAPTER_RECOVERY_EVIDENCE_MAX_IDS,
 	type ChannelEngagementPolicy,
 	type ChatHistoryEntry,
 	type ChatMessagePayload,
@@ -13,6 +14,7 @@ import {
 	type EngagementContext,
 	encodeFrame,
 	type GatewayStatusResult,
+	isPlatformMessageId,
 	MAX_FRAME_BYTES,
 	type OriginRef,
 	originKey,
@@ -97,6 +99,7 @@ import {
 	RECOVERY_RETRY_BASE_MS,
 	RECOVERY_RETRY_MAX_MS,
 	type RecoverableChannel,
+	type RecoveryAcknowledgedEntry,
 	type RecoveryCursorState,
 	type RecoveryDeadLetter,
 	type RecoveryDeadLetterDigest,
@@ -138,6 +141,8 @@ export function createReactionPorts(): DiscordReactionPorts {
 const MONITOR_INTERVAL_MS = 30_000;
 /** Gateway capability required before a Discord thread-root retry may replace an accepted parent-origin ACK. */
 const THREAD_ROOT_RECONCILE_CAPABILITY = "chat.thread-root-reconcile" as const;
+/** Gateway capability proving legacy acknowledgement ids can be classified against durable inbound evidence. */
+const LEGACY_ACK_EVIDENCE_CAPABILITY = "gateway.adapterRecovery.inboundEvidence" as const;
 const MONITOR_RETRY_MS = 5_000;
 const MONITOR_STRIKES = 3;
 /** Working-status without a progress tick for this long is stale (gateway ticks every 15s). */
@@ -2778,6 +2783,13 @@ export class ReconnectingGateway {
 		}
 	}
 
+	/** An accepted legacy root ACK without a confirmed thread origin still needs reconciliation. */
+	#imageRootRequiresReconciliation(messageId: string, savedAck: RecoveryAcknowledgedEntry | undefined): boolean {
+		if (savedAck === undefined || savedAck.declined === true) return false;
+		if (!this.#ownsThreadRootBarrier(messageId)) return false;
+		return savedAck.originKey === undefined || !this.#isThreadOriginKey(savedAck.originKey);
+	}
+
 	/**
 	 * Older gateways dedupe a thread-origin retry globally against a pending parent
 	 * row and ACK it without moving the row. A root-barrier send may only rely on
@@ -3347,6 +3359,32 @@ export class ReconnectingGateway {
 		return true;
 	}
 
+	private async prepareImageOrigin(
+		message: DiscordInboundMessage,
+		engagement: EngagementContext,
+		origin: OriginRef,
+		unnamed: UnnamedThreads,
+		channelId: string,
+	): Promise<OriginRef> {
+		return await this.prepareThreadOrigin(message, engagement, origin, {
+			unnamed,
+			recoverAmbiguous: async (messageId) => {
+				const attached = (message as { thread?: unknown }).thread;
+				const existing = isRecoveryThread(attached, channelId)
+					? attached
+					: await this.discord.channels.fetch(messageId).catch(() => undefined);
+				if (!isRecoveryThread(existing, channelId) || existing.id !== messageId) return undefined;
+				return {
+					platform: "discord",
+					kind: "thread",
+					conversationId: existing.id,
+					parentId: channelId,
+					threadVisibility: "public",
+				};
+			},
+		});
+	}
+
 	private async processOwnedImage(
 		message: DiscordInboundMessage,
 		engagement: EngagementContext,
@@ -3485,10 +3523,12 @@ export class ReconnectingGateway {
 		await this.ensureCursors();
 		if (isImageIntentExpired(entry)) return this.terminateImage(entry, "image intent unresolved for 24 hours");
 		const savedAck = this.#cursors?.acknowledged[entry.messageId];
+		const rootRequiresReconciliation =
+			savedAck !== undefined && this.#imageRootRequiresReconciliation(entry.messageId, savedAck);
 		if (savedAck !== undefined) {
 			if (savedAck.declined === true && savedAck.contextRepair === true)
 				return await this.finishDeclinedImage(entry, message, sourceOrigin, engagement, turn, false);
-			return this.completeAcknowledgedImage(entry);
+			if (!rootRequiresReconciliation) return this.completeAcknowledgedImage(entry);
 		}
 		if (isImageControlCommandBody(admittedText))
 			return this.terminateImage(entry, "image input cannot be combined with a control command", true);
@@ -3497,7 +3537,20 @@ export class ReconnectingGateway {
 		// preparing bytes or sending. The batch loops keep their own hold to avoid this work.
 		if (await this.hasUnresolvedImagePredecessor(entry)) return this.deferImageFailure(entry);
 		await turn;
-		if (entry.request) return this.sendPendingImage(entry, livePresence);
+		if (entry.request) {
+			if (rootRequiresReconciliation) {
+				const requestOrigin =
+					(entry.request.origin as OriginRef | undefined) ?? entry.origin ?? discordMessageOrigin(message);
+				if (requestOrigin.kind !== "thread") {
+					const origin = await this.prepareImageOrigin(message, engagement, requestOrigin, unnamed, channelId);
+					if (origin !== entry.origin || origin !== requestOrigin) {
+						entry = { ...entry, origin, request: { ...entry.request, origin } };
+						await this.#imageOutbox.put(entry);
+					}
+				}
+			}
+			return this.sendPendingImage(entry, livePresence);
+		}
 		if (preflight === "unavailable") return this.deferImageFailure(entry);
 		let prepared: { readonly images: PromptImage[] } | undefined;
 		let imageSource = message;
@@ -3590,24 +3643,8 @@ export class ReconnectingGateway {
 		// answers where the first attempt already did. The thread lifecycle is shared
 		// with live/recovery preparation so one message id creates at most one thread.
 		let origin = entry.origin ?? discordMessageOrigin(message);
-		if (entry.origin === undefined) {
-			origin = await this.prepareThreadOrigin(message, engagement, origin, {
-				unnamed,
-				recoverAmbiguous: async (messageId) => {
-					const attached = (message as { thread?: unknown }).thread;
-					const existing = isRecoveryThread(attached, channelId)
-						? attached
-						: await this.discord.channels.fetch(messageId).catch(() => undefined);
-					if (!isRecoveryThread(existing, channelId) || existing.id !== messageId) return undefined;
-					return {
-						platform: "discord",
-						kind: "thread",
-						conversationId: existing.id,
-						parentId: channelId,
-						threadVisibility: "public",
-					};
-				},
-			});
+		if (entry.origin === undefined || (rootRequiresReconciliation && origin.kind !== "thread")) {
+			origin = await this.prepareImageOrigin(message, engagement, origin, unnamed, channelId);
 			if (origin !== entry.origin) {
 				entry = { ...entry, origin };
 				await this.#imageOutbox.put(entry);
@@ -4306,7 +4343,9 @@ export class ReconnectingGateway {
 		}
 		if (isImageIntentExpired(entry)) return this.terminateImage(entry, "image intent unresolved for 24 hours");
 		await this.ensureCursors();
-		if (this.#cursors?.acknowledged[entry.messageId] !== undefined) return this.completeAcknowledgedImage(entry);
+		const savedAck = this.#cursors?.acknowledged[entry.messageId];
+		if (savedAck !== undefined && !this.#imageRootRequiresReconciliation(entry.messageId, savedAck))
+			return this.completeAcknowledgedImage(entry);
 		const requestOrigin = request.origin as OriginRef;
 		const admission = await this.#awaitThreadDiscoveryAdmission(requestOrigin, entry.messageId);
 		if (admission === "link-lost") return "unavailable";
@@ -6271,6 +6310,8 @@ export class ReconnectingGateway {
 			const contextRepairGuildChannels = new Set<string>();
 			const now = Date.now();
 			const cutoff = now - RECOVERY_KNOWN_DM_TTL_MS;
+			let latest = this.#cursors ?? state;
+			let preservedAcknowledged: Record<string, RecoveryAcknowledgedEntry> = {};
 			try {
 				const observed = new Map<string, number>();
 				for (const entry of await this.#imageOutbox.load()) {
@@ -6295,10 +6336,40 @@ export class ReconnectingGateway {
 					if (at <= 0) continue;
 					observed.set(entry.channelId, Math.max(observed.get(entry.channelId) ?? 0, at));
 				}
+				// Legacy ACK-only ids never recorded whether the gateway accepted a turn
+				// or only context. Reconcile them with durable accepted-inbound evidence in
+				// the current gateway database; ids whose old disposition cannot be
+				// established stay conservatively non-promotable instead of replaying.
+				latest = this.#cursors ?? state;
+				const legacySnapshotAcknowledged = latest.acknowledged;
+				const acceptedLegacy = legacy
+					? await this.acceptedLegacyAcknowledgements(client, legacySnapshotAcknowledged)
+					: undefined;
+				// Live cursor mutations may land while the evidence query awaits; never
+				// overwrite them with the pre-query snapshot, and retry on a replaced client.
+				if (this.#client !== client || this.#clientEpoch !== clientEpoch) return false;
+				latest = this.#cursors ?? state;
+				const snapshotIds = new Set(Object.keys(legacySnapshotAcknowledged));
+				preservedAcknowledged = Object.fromEntries(
+					Object.entries(latest.acknowledged).flatMap(([id, entry]) => {
+						if (!snapshotIds.has(id)) {
+							return [[id, entry.declined === true ? { ...entry, contextRepair: true } : { ...entry }] as const];
+						}
+						const original = legacySnapshotAcknowledged[id];
+						if (entry.declined === true || original?.declined === true)
+							return [[id, { ...entry, contextRepair: true }] as const];
+						// Accepted legacy entries verified against durable inbound evidence stay
+						// acknowledged. Legacy entries without evidence may have been context-only,
+						// so keep them non-promotable instead of replaying a possible promotion.
+						if (!legacy) return [];
+						if (acceptedLegacy?.has(id)) return [[id, { ...entry }] as const];
+						return [[id, { ...entry, declined: true, contextRepair: true }] as const];
+					}),
+				);
 				// Acknowledged fallback dispositions have no outbox row when both decline
 				// budgets were full, but the surviving cursor record still identifies the
 				// channel whose context-only receipt rebuilds after the restore.
-				for (const [id, entry] of Object.entries((this.#cursors ?? state).acknowledged)) {
+				for (const [id, entry] of Object.entries(preservedAcknowledged)) {
 					if (entry.declined !== true || entry.originKey === undefined) continue;
 					let origin: OriginRef;
 					try {
@@ -6335,19 +6406,15 @@ export class ReconnectingGateway {
 			this.#imageGeneration++;
 			this.#imageDone.clear();
 			this.#inbound.resetAcknowledged();
-			const latest = this.#cursors ?? state;
 			const floor = snowflakeFromTimestamp(Date.now() - IMAGE_REPLAY_RETENTION_MS);
-			const preservedAcknowledged = Object.fromEntries(
-				Object.entries(latest.acknowledged).flatMap(([id, entry]) =>
-					entry.declined === true ? [[id, { ...entry, contextRepair: true }] as const] : [],
-				),
-			);
 			next = {
 				...latest,
 				// The gateway database was replaced, so durable successful acknowledgements from
 				// the old database must not suppress replay of messages it no longer holds.
-				// Declined dispositions survive as context-only fences and must still rebuild
-				// their context in the restored ledger without becoming turns.
+				// Legacy ids verified against this database's accepted-inbound evidence keep
+				// their accepted acknowledgement; unverified legacy ids were fenced as
+				// declined instead. Declined dispositions survive as context-only fences and
+				// must still rebuild their context in the restored ledger without becoming turns.
 				acknowledged: preservedAcknowledged,
 				recoveredThrough: Object.fromEntries(
 					Object.entries(latest.recoveredThrough).map(([id, watermark]) => [
@@ -6452,6 +6519,52 @@ export class ReconnectingGateway {
 		if (Object.keys(state.recoveredThrough).length > 0 || Object.keys(state.quarantined).length > 0) return true;
 		const pending = await this.#imageOutbox.load().catch(() => undefined);
 		return pending === undefined ? true : pending.some((entry) => entry.completed === true);
+	}
+
+	/**
+	 * Classifies legacy ACK-only ids against durable accepted-inbound evidence in the
+	 * connected gateway database. Returns undefined when the gateway lacks the negotiation
+	 * capability; the caller then keeps every legacy ACK conservatively non-promotable.
+	 * Transient query failures and malformed responses throw so the restore retries instead
+	 * of committing a partial classification as permanent declined fences.
+	 */
+	private async acceptedLegacyAcknowledgements(
+		client: GajaewayClient,
+		acknowledged: Readonly<Record<string, RecoveryAcknowledgedEntry>>,
+	): Promise<ReadonlySet<string> | undefined> {
+		const candidates = Object.entries(acknowledged).flatMap(([id, entry]) =>
+			entry.declined === true || !isPlatformMessageId(id) ? [] : [id],
+		);
+		if (candidates.length === 0) return new Set<string>();
+		const capabilities = (client as { readonly negotiatedCapabilities?: readonly string[] }).negotiatedCapabilities;
+		if (!capabilities?.includes(LEGACY_ACK_EVIDENCE_CAPABILITY)) return undefined;
+		const accepted = new Set<string>();
+		for (let offset = 0; offset < candidates.length; offset += ADAPTER_RECOVERY_EVIDENCE_MAX_IDS) {
+			const batch = candidates.slice(offset, offset + ADAPTER_RECOVERY_EVIDENCE_MAX_IDS);
+			let result: { readonly acceptedMessageIds?: unknown } | undefined;
+			try {
+				result = await client.request<{ readonly acceptedMessageIds?: unknown }>("gateway.adapterRecovery", {
+					platform: "discord",
+					complete: false,
+					messageIds: batch,
+				});
+			} catch (error) {
+				console.error(
+					`Discord legacy acknowledgement evidence query failed: ${error instanceof Error ? error.message : String(error)}; holding rewind for retry.`,
+				);
+				throw error;
+			}
+			if (!Array.isArray(result?.acceptedMessageIds)) {
+				const error = new Error("Discord legacy acknowledgement evidence query returned an invalid result");
+				console.error(`${error.message}; holding rewind for retry.`);
+				throw error;
+			}
+			const batchIds = new Set(batch);
+			for (const id of result.acceptedMessageIds) {
+				if (typeof id === "string" && batchIds.has(id)) accepted.add(id);
+			}
+		}
+		return accepted;
 	}
 
 	/**
@@ -6899,6 +7012,13 @@ export class ReconnectingGateway {
 		if (this.imageInFlight(messageId))
 			return { verdict: "unavailable", failure: "retryable", summary: "image delivery is still in progress" };
 		const savedAck = this.#cursors?.acknowledged[messageId];
+		if (savedAck?.declined === true) {
+			// A declined legacy or restored acknowledgement must never be promoted by a
+			// root-barrier reconciliation under a policy that now admits the message.
+			this.#acceptThreadRoot(messageId);
+			this.#joinedThreadHistory.delete(messageId);
+			return { verdict: "duplicate" };
+		}
 		const rootOwner = this.#ownsThreadRootBarrier(messageId);
 		// Legacy cursor files recorded only the message id; an origin-bearing ACK under
 		// the parent channel does not prove the root was ever reconciled to its thread.

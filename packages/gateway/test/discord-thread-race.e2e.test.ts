@@ -976,6 +976,8 @@ test("a failed pending-root query keeps a watermark-skipped legacy root held unt
 	let failQuery = true;
 	connected.request = (async (verb: string, params: unknown) => {
 		if (verb === "gateway.adapterRecovery") {
+			if ((params as { readonly messageIds?: unknown }).messageIds !== undefined)
+				return await request(verb as never, params as never);
 			const { complete } = params as { readonly complete: boolean };
 			reports.push(complete);
 			if (!complete && failQuery) throw new Error("query unavailable");
@@ -1083,6 +1085,8 @@ test("a pending-root query unresolved past the adapter watchdog keeps the legacy
 	let failQuery = true;
 	connected.request = (async (verb: string, params: unknown) => {
 		if (verb === "gateway.adapterRecovery") {
+			if ((params as { readonly messageIds?: unknown }).messageIds !== undefined)
+				return await request(verb as never, params as never);
 			const { complete } = params as { readonly complete: boolean };
 			reports.push(complete);
 			if (!complete && failQuery) throw new Error("query unavailable");
@@ -1607,6 +1611,8 @@ test("a recovery pass awaiting Discord history does not release a replacement co
 	const aRecovery: boolean[] = [];
 	f.client.request = (async (verb: string, params: unknown) => {
 		if (verb === "gateway.adapterRecovery") {
+			if ((params as { readonly messageIds?: unknown }).messageIds !== undefined)
+				return await originalARequest(verb as never, params as never);
 			const { complete } = params as { readonly complete: boolean };
 			aRecovery.push(complete);
 			if (!complete) return { recorded: true };
@@ -1634,6 +1640,8 @@ test("a recovery pass awaiting Discord history does not release a replacement co
 		const originalBRequest = replacement.request.bind(replacement);
 		replacement.request = (async (verb: string, params: unknown) => {
 			if (verb === "gateway.adapterRecovery") {
+				if ((params as { readonly messageIds?: unknown }).messageIds !== undefined)
+					return await originalBRequest(verb as never, params as never);
 				const { complete } = params as { readonly complete: boolean };
 				if (!complete && gatedQuery) {
 					gatedQuery = false;
@@ -1720,6 +1728,8 @@ test("a recovery pass awaiting cursor persistence does not release a replacement
 	const aRecovery: boolean[] = [];
 	f.client.request = (async (verb: string, params: unknown) => {
 		if (verb === "gateway.adapterRecovery") {
+			if ((params as { readonly messageIds?: unknown }).messageIds !== undefined)
+				return await originalARequest(verb as never, params as never);
 			const { complete } = params as { readonly complete: boolean };
 			aRecovery.push(complete);
 			if (!complete) return { recorded: true };
@@ -1747,6 +1757,8 @@ test("a recovery pass awaiting cursor persistence does not release a replacement
 		const originalBRequest = replacement.request.bind(replacement);
 		replacement.request = (async (verb: string, params: unknown) => {
 			if (verb === "gateway.adapterRecovery") {
+				if ((params as { readonly messageIds?: unknown }).messageIds !== undefined)
+					return await originalBRequest(verb as never, params as never);
 				const { complete } = params as { readonly complete: boolean };
 				if (!complete && gatedQuery) {
 					gatedQuery = false;
@@ -1883,6 +1895,7 @@ test("a live thread child waits for pending-root discovery before the legacy roo
 		if (
 			verb === "gateway.adapterRecovery" &&
 			(params as { readonly complete?: unknown }).complete === false &&
+			(params as { readonly messageIds?: unknown }).messageIds === undefined &&
 			gatedQuery
 		) {
 			gatedQuery = false;
@@ -2068,6 +2081,7 @@ test("a new parent-channel mention dispatches immediately while pending-root dis
 		if (
 			verb === "gateway.adapterRecovery" &&
 			(params as { readonly complete?: unknown }).complete === false &&
+			(params as { readonly messageIds?: unknown }).messageIds === undefined &&
 			gatedQuery
 		) {
 			gatedQuery = false;
@@ -2122,6 +2136,7 @@ test("a failed pending-root query keeps live and recovered thread children behin
 		if (
 			verb === "gateway.adapterRecovery" &&
 			(params as { readonly complete?: unknown }).complete === false &&
+			(params as { readonly messageIds?: unknown }).messageIds === undefined &&
 			gatedQuery
 		) {
 			gatedQuery = false;
@@ -2168,7 +2183,8 @@ test("a live thread child waits when recovery starts before Discord is ready", a
 		if (
 			failQuery &&
 			verb === "gateway.adapterRecovery" &&
-			(params as { readonly complete?: unknown }).complete === false
+			(params as { readonly complete?: unknown }).complete === false &&
+			(params as { readonly messageIds?: unknown }).messageIds === undefined
 		) {
 			failQuery = false;
 			throw new Error("query unavailable");
@@ -2210,6 +2226,7 @@ test("a gateway link loss releases a waiting live thread child", async () => {
 		if (
 			verb === "gateway.adapterRecovery" &&
 			(params as { readonly complete?: unknown }).complete === false &&
+			(params as { readonly messageIds?: unknown }).messageIds === undefined &&
 			gatedQuery
 		) {
 			gatedQuery = false;
@@ -2252,7 +2269,11 @@ test("an old gateway without thread-root reconciliation does not hold a live thr
 	const originalRequest = f.client.request.bind(f.client);
 	let recoveryQueries = 0;
 	f.client.request = (async (verb: string, params: unknown) => {
-		if (verb === "gateway.adapterRecovery" && (params as { readonly complete?: unknown }).complete === false) {
+		if (
+			verb === "gateway.adapterRecovery" &&
+			(params as { readonly complete?: unknown }).complete === false &&
+			(params as { readonly messageIds?: unknown }).messageIds === undefined
+		) {
 			recoveryQueries++;
 		}
 		return await originalRequest(verb as never, params as never);
@@ -2346,6 +2367,7 @@ test("a permanently rejected legacy root releases its waiting live thread child 
 		if (
 			verb === "gateway.adapterRecovery" &&
 			(params as { readonly complete?: unknown }).complete === false &&
+			(params as { readonly messageIds?: unknown }).messageIds === undefined &&
 			gatedQuery
 		) {
 			gatedQuery = false;
@@ -2878,11 +2900,30 @@ test("gateway.adapterRecovery pages pending legacy roots within one frame and re
 	expect(seen).toHaveLength(rootCount);
 	expect(new Set(seen).size).toBe(rootCount);
 	expect(seen.length - firstPageCount).toBe(rootCount - firstPageCount);
+	const evidence = (await f.client.request("gateway.adapterRecovery", {
+		platform: "discord",
+		complete: false,
+		messageIds: rootIds.slice(0, 500),
+	})) as {
+		readonly recorded: true;
+		readonly acceptedMessageIds?: readonly string[];
+		readonly pendingThreadRoots?: unknown;
+		readonly nextCursor?: unknown;
+	};
+	expect(evidence).toEqual({ recorded: true, acceptedMessageIds: rootIds.slice(0, 500) });
+	expect(evidence.pendingThreadRoots).toBeUndefined();
+	expect(evidence.nextCursor).toBeUndefined();
 	for (const invalid of [
 		{ platform: "discord", complete: false, cursor: "" },
 		{ platform: "discord", complete: false, cursor: "not-a-message-id" },
 		{ platform: "discord", complete: false, cursor: 7 },
 		{ platform: "discord", complete: true, cursor: rootIds[0] },
+		{ platform: "discord", complete: true, messageIds: [rootIds[0]] },
+		{ platform: "discord", complete: false, cursor: rootIds[0], messageIds: [rootIds[0]] },
+		{ platform: "discord", complete: false, messageIds: [] },
+		{ platform: "discord", complete: false, messageIds: [rootIds[0], rootIds[0]] },
+		{ platform: "discord", complete: false, messageIds: ["not a message id"] },
+		{ platform: "discord", complete: false, messageIds: rootIds.slice(0, 501) },
 	]) {
 		await expect(f.client.request("gateway.adapterRecovery", invalid as never)).rejects.toMatchObject({
 			code: "invalid_params",
@@ -2912,6 +2953,8 @@ test("Discord adapter registers every pending-root page before releasing discove
 	const originalRequest = f.client.request.bind(f.client);
 	f.client.request = (async (verb: string, params: unknown) => {
 		if (verb === "gateway.adapterRecovery") {
+			if ((params as { readonly messageIds?: unknown }).messageIds !== undefined)
+				return await originalRequest(verb as never, params as never);
 			const { complete, cursor } = params as { readonly complete?: boolean; readonly cursor?: string };
 			if (complete === true) {
 				events.push("adapterRecovery:true");
@@ -3007,6 +3050,8 @@ test("a failed middle pending-root page keeps the discovery hold and withholds c
 	const originalRequest = f.client.request.bind(f.client);
 	f.client.request = (async (verb: string, params: unknown) => {
 		if (verb === "gateway.adapterRecovery") {
+			if ((params as { readonly messageIds?: unknown }).messageIds !== undefined)
+				return await originalRequest(verb as never, params as never);
 			const { complete, cursor } = params as { readonly complete?: boolean; readonly cursor?: string };
 			if (complete === true) events.push("adapterRecovery:true");
 			else {
@@ -3121,6 +3166,8 @@ test("a replaced connection during a pending-root page fails the whole query", a
 	const originalRequest = f.client.request.bind(f.client);
 	f.client.request = (async (verb: string, params: unknown) => {
 		if (verb === "gateway.adapterRecovery") {
+			if ((params as { readonly messageIds?: unknown }).messageIds !== undefined)
+				return await originalRequest(verb as never, params as never);
 			const { complete, cursor } = params as { readonly complete?: boolean; readonly cursor?: string };
 			if (complete === true) {
 				events.push("old:complete");

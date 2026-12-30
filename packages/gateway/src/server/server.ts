@@ -5,6 +5,7 @@ import { basename, join } from "node:path";
 import { type GatewayStoppingMarker, writeGatewayStoppingMarker } from "@gajae-gateway/home";
 import { validatePromptImages } from "@gajae-gateway/images";
 import {
+	ADAPTER_RECOVERY_EVIDENCE_MAX_IDS,
 	type AdapterOwnersParams,
 	type AdapterOwnersResult,
 	type AdapterRecoveryParams,
@@ -2364,6 +2365,29 @@ async function handleRequest(
 				if (params.complete)
 					throw new ProtocolError("invalid_params", "gateway.adapterRecovery cursor requires complete false");
 			}
+			if (params.messageIds !== undefined) {
+				if (
+					!Array.isArray(params.messageIds) ||
+					params.messageIds.length === 0 ||
+					params.messageIds.length > ADAPTER_RECOVERY_EVIDENCE_MAX_IDS ||
+					params.messageIds.some((id) => typeof id !== "string" || !isPlatformMessageId(id)) ||
+					new Set(params.messageIds).size !== params.messageIds.length
+				)
+					throw new ProtocolError(
+						"invalid_params",
+						`gateway.adapterRecovery messageIds must contain 1..${ADAPTER_RECOVERY_EVIDENCE_MAX_IDS} distinct platform message ids`,
+					);
+				if (params.complete)
+					throw new ProtocolError(
+						"invalid_params",
+						"gateway.adapterRecovery messageIds is a read-only query and requires complete false",
+					);
+				if (params.cursor !== undefined)
+					throw new ProtocolError(
+						"invalid_params",
+						"gateway.adapterRecovery messageIds cannot be combined with cursor",
+					);
+			}
 			if (connection.adapterPlatform !== params.platform)
 				throw new ProtocolError(
 					"invalid_params",
@@ -2382,7 +2406,10 @@ async function handleRequest(
 					);
 			let pendingThreadRoots: readonly PendingLegacyThreadRoot[] = [];
 			let nextCursor: string | undefined;
-			if (params.platform === "discord" && connection.adapterThreadRootReconciliation && !params.complete) {
+			let acceptedMessageIds: readonly string[] | undefined;
+			if (params.messageIds !== undefined) {
+				acceptedMessageIds = options.database.inbox.acceptedInboundMessageIds(params.platform, params.messageIds);
+			} else if (params.platform === "discord" && connection.adapterThreadRootReconciliation && !params.complete) {
 				const remaining = runtime.personaSessions.pendingLegacyDiscordRoots(params.cursor);
 				const page: PendingLegacyThreadRoot[] = [];
 				const envelope: AdapterRecoveryResult = { recorded: true, pendingThreadRoots: [], nextCursor: "" };
@@ -2405,6 +2432,7 @@ async function handleRequest(
 				recorded: true,
 				...(pendingThreadRoots.length > 0 ? { pendingThreadRoots } : {}),
 				...(nextCursor !== undefined ? { nextCursor } : {}),
+				...(acceptedMessageIds !== undefined ? { acceptedMessageIds } : {}),
 			};
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
