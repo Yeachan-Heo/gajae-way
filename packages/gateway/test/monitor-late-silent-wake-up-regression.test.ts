@@ -74,7 +74,7 @@ test("REGRESSION: a late [SILENT] from async-result wake-up does not move author
 
 	// First turn: author with a real, non-silent answer
 	const firstAuthored = (database as Store).transaction((tx) =>
-		(database as Store).monitors.authorFenced(tx, eventId, "", "real answer", false),
+		(database as Store).monitors.authorFenced(tx, eventId, "", "real answer", true),
 	);
 	expect(firstAuthored).toBe(true);
 
@@ -90,7 +90,7 @@ test("REGRESSION: a late [SILENT] from async-result wake-up does not move author
 	// 2. The output is SILENT
 	// 3. Even with noDelivery=true, re-authoring an already-authored event should be rejected
 	const lateReauthor = (database as Store).transaction((tx) =>
-		(database as Store).monitors.authorFenced(tx, eventId, "", "[SILENT]", true),
+		(database as Store).monitors.authorFenced(tx, eventId, "", "[SILENT]", false),
 	);
 
 	// The re-authoring attempt should fail

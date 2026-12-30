@@ -31,6 +31,7 @@ test("reconciliation uses retained authored output and otherwise re-dispatches",
 					(JSON.parse(text.match(/\[.*\]$/s)![0]) as Array<{ eventId: string }>).map(({ eventId }) => ({
 						eventId,
 						note: "authored by model",
+						deliver: true,
 					})),
 				),
 		});
@@ -57,7 +58,7 @@ test("reconciliation uses retained authored output and otherwise re-dispatches",
 				payloadJson: "{}",
 				firedAt: new Date().toISOString(),
 			});
-			database.monitors.authoredOutputCreate(tx, retained, "retained authored knowledge");
+			database.monitors.authoredOutputCreate(tx, retained, "retained authored knowledge", true);
 			database.monitors.eventUpdate(tx, retained, "authored");
 		});
 		const missing = crypto.randomUUID();
@@ -117,7 +118,7 @@ test("reconcile replays same-millisecond events oldest-first", async () => {
 					payloadJson: "{}",
 					firedAt,
 				});
-				database.monitors.authoredOutputCreate(tx, eventId, `authored-${index}`);
+				database.monitors.authoredOutputCreate(tx, eventId, `authored-${index}`, true);
 				database.monitors.eventUpdate(tx, eventId, "authored");
 			}
 		});
@@ -163,6 +164,7 @@ test("a monitor without its own channel target reports authored notes to the own
 					(JSON.parse(prompt.match(/\[.*\]$/s)?.[0] ?? "[]") as Array<{ eventId: string }>).map(({ eventId }) => ({
 						eventId,
 						note: "owner-target note",
+						deliver: true,
 					})),
 				),
 		}),
