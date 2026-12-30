@@ -1,5 +1,6 @@
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import { isCliEngine, RUNTIME_ENGINES, type RuntimeEngine } from "./cli-engines";
 import {
 	type ChannelEngagementPolicy,
 	ENGAGEMENT_AUDIENCES,
@@ -28,13 +29,12 @@ export interface CredentialFileReference {
 }
 
 export type GjcModelSelection = string | { readonly preset: string };
-export type GatewayEngine = "gjc" | "agy";
+export type GatewayEngine = RuntimeEngine;
 export type AgyServerMode = "attached" | "embedded";
 export type AgyExecutionMode = "accept-edits" | "auto" | "plan";
 export type AgyEffortLevel = "none" | "low" | "medium" | "high" | "xhigh" | "max";
 export type AgyTransportMode = "per-turn" | "persistent";
 
-export const GATEWAY_ENGINES: readonly GatewayEngine[] = ["gjc", "agy"];
 export const AGY_SERVER_MODES: readonly AgyServerMode[] = ["attached", "embedded"];
 export const AGY_EXECUTION_MODES: readonly AgyExecutionMode[] = ["accept-edits", "auto", "plan"];
 export const AGY_EFFORT_LEVELS: readonly AgyEffortLevel[] = ["none", "low", "medium", "high", "xhigh", "max"];
@@ -68,6 +68,44 @@ export interface AgyEngineConfig {
 }
 
 export interface ResolvedAgyEngineConfig extends AgyEngineConfig {
+	readonly stateDir: string;
+}
+
+export const CLAUDE_EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
+export type ClaudeEffortLevel = (typeof CLAUDE_EFFORT_LEVELS)[number];
+
+export interface ClaudeEngineConfig {
+	/** Absolute path to the claude binary; auto-resolved from CLAUDE_EXECUTABLE or PATH when omitted. */
+	readonly executable?: string;
+	/** Tool rules passed via `--disallowed-tools`; they still apply although every turn skips permission checks. */
+	readonly disallowedTools?: readonly string[];
+	/** Default reasoning effort passed via `--effort`. */
+	readonly effort?: ClaudeEffortLevel;
+	/** Extra absolute directories exposed via repeatable `--add-dir`. */
+	readonly addDirs?: readonly string[];
+	/** Absolute settings file passed via `--settings`. */
+	readonly settingsFile?: string;
+	/** Canonical state directory anchoring SQLite broker authority; defaults to `<home>/broker/claude`. */
+	readonly stateDir?: string;
+}
+
+export interface ResolvedClaudeEngineConfig extends ClaudeEngineConfig {
+	readonly stateDir: string;
+}
+
+export const CODEX_EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max", "ultra"] as const;
+export type CodexEffortLevel = (typeof CODEX_EFFORT_LEVELS)[number];
+
+export interface CodexEngineConfig {
+	/** Absolute path to the codex binary; auto-resolved from CODEX_EXECUTABLE or PATH when omitted. */
+	readonly executable?: string;
+	/** Default `model_reasoning_effort`. */
+	readonly effort?: CodexEffortLevel;
+	/** Canonical state directory anchoring SQLite broker authority; defaults to `<home>/broker/codex`. */
+	readonly stateDir?: string;
+}
+
+export interface ResolvedCodexEngineConfig extends CodexEngineConfig {
 	readonly stateDir: string;
 }
 
@@ -191,17 +229,17 @@ const GJC_SERVICE_TIERS: readonly GjcServiceTier[] = [
 ];
 
 /**
- * AGY has no processing-tier control: a turn runs at the model's default
- * processing tier and the CLI exposes no equivalent of GJC's `service_tier.set`.
- * These values ask for nothing beyond that default, so the agy engine accepts
+ * CLI engines have no processing-tier control: a turn runs at the CLI's default
+ * processing tier and the gateway has no equivalent of GJC's `service_tier.set`.
+ * These values ask for nothing beyond that default, so CLI engines accept
  * them as no-ops. Every other tier would be silently dropped, which is why the
  * config parser rejects it instead.
  */
-export const AGY_SERVICE_TIERS: readonly GjcServiceTier[] = ["none", "auto", "default"];
+export const CLI_ENGINE_SERVICE_TIERS: readonly GjcServiceTier[] = ["none", "auto", "default"];
 
 /** True when `tier` would actually take effect on `engine`, or requests no tier change. */
 export function isServiceTierSupportedByEngine(engine: GatewayEngine, tier: GjcServiceTier | undefined): boolean {
-	return tier === undefined || engine !== "agy" || AGY_SERVICE_TIERS.includes(tier);
+	return tier === undefined || !isCliEngine(engine) || CLI_ENGINE_SERVICE_TIERS.includes(tier);
 }
 
 export interface GatewayConfigFile {
@@ -266,6 +304,10 @@ export interface GatewayConfigFile {
 	readonly gjc?: { readonly agentDir?: string } | undefined;
 	/** Configuration for the Antigravity CLI (`agy`) engine when `engine` is `"agy"`. */
 	readonly agy?: AgyEngineConfig | undefined;
+	/** Configuration for the Claude Code (`claude`) engine when `engine` is `"claude"`. */
+	readonly claude?: ClaudeEngineConfig | undefined;
+	/** Configuration for the Codex CLI (`codex`) engine when `engine` is `"codex"`. */
+	readonly codex?: CodexEngineConfig | undefined;
 	/** SQLite journal mode; defaults to WAL. */
 	readonly sqlite?: { readonly journalMode?: SqliteJournalMode };
 	/** Chat notices around a stack restart; on unless `enabled` is false. */
@@ -364,6 +406,8 @@ export interface GatewayConfig extends GatewayConfigFile {
 	readonly engine?: GatewayEngine;
 	readonly gjc: { readonly agentDir: string };
 	readonly agy?: ResolvedAgyEngineConfig;
+	readonly claude?: ResolvedClaudeEngineConfig;
+	readonly codex?: ResolvedCodexEngineConfig;
 	readonly home: string;
 	readonly configPath: string;
 	readonly socketPath: string;
@@ -1054,8 +1098,8 @@ function parseSlackConfig(value: unknown): SlackGatewayPolicy {
 
 function parseEngine(value: unknown): GatewayEngine | undefined {
 	if (value === undefined) return undefined;
-	if (typeof value !== "string" || !GATEWAY_ENGINES.includes(value as GatewayEngine))
-		throw new ConfigError("config_invalid", `engine must be one of ${GATEWAY_ENGINES.join(", ")}`);
+	if (typeof value !== "string" || !RUNTIME_ENGINES.includes(value as GatewayEngine))
+		throw new ConfigError("config_invalid", `engine must be one of ${RUNTIME_ENGINES.join(", ")}`);
 	return value as GatewayEngine;
 }
 
@@ -1141,6 +1185,76 @@ function parseAgyConfig(value: unknown): AgyEngineConfig | undefined {
 	};
 }
 
+/** Fields every serverless CLI engine section shares, after rejecting the ones it does not know. */
+function parseCliEngineSection<const Effort extends string>(
+	section: "claude" | "codex",
+	input: Record<string, unknown>,
+	ownFields: readonly string[],
+	effortLevels: readonly Effort[],
+): {
+	readonly executable?: string;
+	readonly effort?: Effort;
+	readonly stateDir?: string;
+} {
+	const allowed = ["executable", "effort", "stateDir", ...ownFields];
+	if (Object.keys(input).some((key) => !allowed.includes(key)))
+		throw new ConfigError("config_invalid", `${section} contains an unknown field`);
+	const executable = optionalAbsolutePath(input.executable, `${section} executable`);
+	const effort = optionalChoice(input.effort, `${section} effort`, effortLevels);
+	const stateDir = optionalAbsolutePath(input.stateDir, `${section} stateDir`);
+	return {
+		...(executable === undefined ? {} : { executable }),
+		...(effort === undefined ? {} : { effort }),
+		...(stateDir === undefined ? {} : { stateDir }),
+	};
+}
+
+function optionalAbsolutePath(value: unknown, field: string): string | undefined {
+	const path = optionalString(value, field);
+	if (path !== undefined && !isAbsolute(path))
+		throw new ConfigError("config_invalid", `${field} must be an absolute path`);
+	return path;
+}
+
+function optionalChoice<const T extends string>(value: unknown, field: string, choices: readonly T[]): T | undefined {
+	const choice = optionalString(value, field);
+	if (choice !== undefined && !(choices as readonly string[]).includes(choice))
+		throw new ConfigError("config_invalid", `${field} must be one of ${choices.join(", ")}`);
+	return choice as T | undefined;
+}
+
+/** Permission rules; one that starts with `-` would be read by the CLI as another flag. */
+function parseToolRules(value: unknown, field: string): readonly string[] | undefined {
+	if (value === undefined) return undefined;
+	if (
+		!Array.isArray(value) ||
+		!value.every((rule): rule is string => typeof rule === "string" && rule.trim() !== "" && !rule.startsWith("-"))
+	)
+		throw new ConfigError("config_invalid", `${field} must be an array of tool permission rules`);
+	return value;
+}
+
+function parseClaudeConfig(value: unknown): ClaudeEngineConfig | undefined {
+	if (value === undefined) return undefined;
+	const input = requireObject(value, "claude");
+	const ownFields = ["disallowedTools", "addDirs", "settingsFile"];
+	const shared = parseCliEngineSection("claude", input, ownFields, CLAUDE_EFFORT_LEVELS);
+	const disallowedTools = parseToolRules(input.disallowedTools, "claude disallowedTools");
+	const addDirs = input.addDirs === undefined ? undefined : parseAbsolutePaths(input.addDirs, "claude addDirs");
+	const settingsFile = optionalAbsolutePath(input.settingsFile, "claude settingsFile");
+	return {
+		...shared,
+		...(disallowedTools === undefined ? {} : { disallowedTools }),
+		...(addDirs === undefined ? {} : { addDirs }),
+		...(settingsFile === undefined ? {} : { settingsFile }),
+	};
+}
+
+function parseCodexConfig(value: unknown): CodexEngineConfig | undefined {
+	if (value === undefined) return undefined;
+	return parseCliEngineSection("codex", requireObject(value, "codex"), [], CODEX_EFFORT_LEVELS);
+}
+
 function parseSqliteConfig(value: unknown): { readonly journalMode?: SqliteJournalMode } | undefined {
 	if (value === undefined) return undefined;
 	const input = requireObject(value, "sqlite");
@@ -1210,12 +1324,14 @@ export function parseConfigFile(value: unknown): GatewayConfigFile {
 	}
 	const engine = parseEngine(input.engine);
 	const agy = parseAgyConfig(input.agy);
+	const claude = parseClaudeConfig(input.claude);
+	const codex = parseCodexConfig(input.codex);
 	const model = parseModel(input.model);
 	const serviceTier = parseServiceTier(input.serviceTier);
-	if (engine === "agy" && !isServiceTierSupportedByEngine(engine, serviceTier))
+	if (isCliEngine(engine) && !isServiceTierSupportedByEngine(engine, serviceTier))
 		throw new ConfigError(
 			"config_invalid",
-			`serviceTier "${serviceTier}" is not supported by the agy engine: agy has no processing-tier control, so only ${AGY_SERVICE_TIERS.join(", ")} are accepted; remove serviceTier or use one of those`,
+			`serviceTier "${serviceTier}" is not supported by the ${engine} engine: ${engine} has no processing-tier control, so only ${CLI_ENGINE_SERVICE_TIERS.join(", ")} are accepted; remove serviceTier or use one of those`,
 		);
 	const runtime = parseRuntimeConfig(input.runtime);
 	const sqlite = parseSqliteConfig(input.sqlite);
@@ -1263,6 +1379,8 @@ export function parseConfigFile(value: unknown): GatewayConfigFile {
 		...(engine === undefined ? {} : { engine }),
 		...(parseGjcConfig(input.gjc) ? { gjc: parseGjcConfig(input.gjc) } : {}),
 		...(agy === undefined ? {} : { agy }),
+		...(claude === undefined ? {} : { claude }),
+		...(codex === undefined ? {} : { codex }),
 		...(input.locale === undefined ? {} : { locale: parseLocale(input.locale) }),
 		...(input.slack === undefined ? {} : { slack: parseSlackConfig(input.slack) }),
 		...(input.threadSummonMirror === undefined

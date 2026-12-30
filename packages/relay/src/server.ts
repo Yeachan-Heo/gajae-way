@@ -480,7 +480,9 @@ export function startRelayServer(config: RelayServerConfig): RunningRelayServer 
 					return jsonResponse(200, { status: "failed", error: session.error ?? "oauth_failed" });
 				}
 				// Stays readable with the poll secret until the CLI deletes the session or it
-				// expires, so a lost response or a failed write can be retried.
+				// expires, so the same CLI run can retry a dropped poll response. A failed
+				// credential write ends that run without deleting the session; a new CLI run
+				// starts a new pairing session and cannot retrieve these credentials.
 				return jsonResponse(200, { status: "completed", credentials: session.credentials });
 			}
 

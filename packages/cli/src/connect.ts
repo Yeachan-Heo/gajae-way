@@ -21,7 +21,7 @@ export const CONNECT_ENV = {
 } as const;
 
 export const CONNECT_USAGE =
-	"usage: gajaeway connect slack [--relay-url URL] [--engine gjc|agy] [--owner ID[,ID...]] [--no-browser] [--timeout-ms N]";
+	"usage: gajaeway connect slack [--relay-url URL] [--engine gjc|agy|claude|codex] [--owner ID[,ID...]] [--no-browser] [--timeout-ms N]";
 
 export interface ParsedConnectArgs {
 	readonly platform: ConnectPlatform;
@@ -156,7 +156,7 @@ export async function runConnect(args: readonly string[], options: RunConnectOpt
 	// malformed, or incompatible with the requested engine transition.
 	const existingConfig = await readJsonObject(configPath);
 	const existingAdapter = await readJsonObject(adapterPath);
-	const { agyExecutableToPersist } = await validateEngineConfigTransition({
+	const { engineSection } = await validateEngineConfigTransition({
 		home: options.home,
 		configPath,
 		existingConfig,
@@ -252,7 +252,8 @@ export async function runConnect(args: readonly string[], options: RunConnectOpt
 				polled = (await pollRes.json().catch(() => ({}))) as Record<string, unknown>;
 			} catch (err) {
 				if (controller.signal.aborted) break;
-				// The relay keeps the result until it is acknowledged, so a dropped poll is retryable.
+				// The relay keeps the result until it is acknowledged, so a dropped poll is retryable
+				// while this run continues polling.
 				lastPollError = err instanceof Error ? err.message : String(err);
 				await sleep(Math.min(pollIntervalMs, Math.max(0, deadline - Date.now())));
 				continue;
@@ -300,17 +301,11 @@ export async function runConnect(args: readonly string[], options: RunConnectOpt
 			? base.mentionAllowlist.filter((id): id is string => typeof id === "string")
 			: [];
 		const mergedOwners = [...new Set([...existingAllowlist, ...parsed.owners, ...(ownerUserId ? [ownerUserId] : [])])];
-		const existingAgy =
-			base.agy && typeof base.agy === "object" && !Array.isArray(base.agy)
-				? (base.agy as Record<string, unknown>)
-				: undefined;
-		const agy =
-			agyExecutableToPersist === undefined ? undefined : { ...(existingAgy ?? {}), executable: agyExecutableToPersist };
 		const nextConfig: Record<string, unknown> = {
 			...base,
 			schemaVersion: 1,
 			...(parsed.engine ? { engine: parsed.engine } : {}),
-			...(agy ? { agy } : {}),
+			...engineSection,
 			credentials: {
 				...existingCredentials,
 				"slack-bot": { credentialFile: "secrets/slack-bot-token" },
