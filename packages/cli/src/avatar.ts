@@ -1,7 +1,7 @@
-import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { chmod, link, open, rm, writeFile } from "node:fs/promises";
+import { open } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
+import { type FileLock, tryLockFile } from "@gajae-gateway/home";
 import cobalt from "./avatars/cobalt.jpg" with { type: "file" };
 import coral from "./avatars/coral.jpg" with { type: "file" };
 import lemon from "./avatars/lemon.jpg" with { type: "file" };
@@ -12,7 +12,7 @@ import sky from "./avatars/sky.jpg" with { type: "file" };
 import tangerine from "./avatars/tangerine.jpg" with { type: "file" };
 import teal from "./avatars/teal.jpg" with { type: "file" };
 import violet from "./avatars/violet.jpg" with { type: "file" };
-import { type FetchLike, requestJson, type SetupTokens, type ValidatedIdentity } from "./setup";
+import { type FetchLike, requestJson, type SetupTokens, type ValidatedIdentity, writePrivateFile } from "./setup";
 
 /** The brand mascot in ten colours, rendered by `scripts/render-avatars.ts`. */
 export const AVATARS = { coral, tangerine, lemon, lime, mint, teal, sky, cobalt, violet, pink } as const;
@@ -56,34 +56,33 @@ async function readKeptAvatar(path: string): Promise<Uint8Array<ArrayBuffer> | u
 	}
 }
 
+const AVATAR_LOCK_TIMEOUT_MS = 5_000;
+const AVATAR_LOCK_RETRY_MS = 20;
+
+async function lockAvatar(path: string): Promise<FileLock> {
+	const deadline = Date.now() + AVATAR_LOCK_TIMEOUT_MS;
+	for (;;) {
+		const lock = await tryLockFile(`${path}.lock`);
+		if (lock) return lock;
+		if (Date.now() >= deadline) throw new Error("another setup is still choosing the avatar; run setup again");
+		await Bun.sleep(AVATAR_LOCK_RETRY_MS);
+	}
+}
+
 /**
  * One colour per home, kept in `avatar.jpg` so the bot looks the same on every platform.
- * Creation links a fully written temp file into place, so only one process wins and a
- * loser reloads the winner's bytes instead of applying its own choice.
+ * The first choice is made under a lock, so a concurrent setup reuses it instead of its own.
  */
 async function homeAvatar(home: string, random: () => number): Promise<Avatar> {
 	const path = join(home, "avatar.jpg");
+	await using _lock = await lockAvatar(path);
 	const kept = await readKeptAvatar(path);
 	if (kept !== undefined) return { path, bytes: kept };
 	const sources = Object.values(AVATARS);
 	const source = sources[Math.floor(random() * sources.length)] ?? coral;
 	const bytes = await Bun.file(isAbsolute(source) ? source : join(import.meta.dir, source)).bytes();
-	const temporary = `${path}.${randomUUID()}.tmp`;
-	try {
-		await writeFile(temporary, bytes, { flag: "wx", mode: 0o600 });
-		await chmod(temporary, 0o600);
-		try {
-			await link(temporary, path);
-			return { path, bytes };
-		} catch (error) {
-			if (errorCode(error) !== "EEXIST") throw error;
-		}
-	} finally {
-		await rm(temporary, { force: true });
-	}
-	const winner = await readKeptAvatar(path);
-	if (winner === undefined) throw new Error(`${path} disappeared while setup was choosing an avatar; run setup again`);
-	return { path, bytes: winner };
+	await writePrivateFile(path, bytes);
+	return { path, bytes };
 }
 
 /**
