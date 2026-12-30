@@ -951,6 +951,14 @@ test.each([
 		(eventId: string) => [{ eventId, note: "Checked every queue; no change. NO_REPLY", deliver: false }],
 	],
 	[
+		"deliver true with a trailing bare NO REPLY token",
+		(eventId: string) => [{ eventId, note: "Checked everything. NO REPLY", deliver: true }],
+	],
+	[
+		"deliver false with a trailing bare NO REPLY token",
+		(eventId: string) => [{ eventId, note: "Checked every queue; no change. NO REPLY", deliver: false }],
+	],
+	[
 		"a response over the 16 KiB ceiling",
 		(eventId: string) => [{ eventId, note: `Commit abc1234. ${"a".repeat(16 * 1024)}`, deliver: true }],
 	],

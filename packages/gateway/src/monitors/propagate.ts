@@ -1453,28 +1453,24 @@ export class MonitorPropagator {
 	 * Legacy base rows (and crashes inside head's former admission/marker gap)
 	 * can leave an oversized catch-up burst admitted or partially batched with no
 	 * durable dispatch-group marker. Before stale-slot supersession runs, cluster
-	 * unattempted scheduled slot rows by their durable slot-admission timestamp and
-	 * give each interrupted burst one shared group so its chunks cannot supersede
-	 * one another. Distinct bursts keep distinct groups and still supersede each
-	 * other.
+	 * unattempted scheduled slot rows into their interrupted bursts and give each
+	 * markerless burst one shared group so its chunks cannot supersede one another.
+	 * Distinct bursts keep distinct groups and still supersede each other.
 	 *
-	 * Clustering uses `monitor_slots.created_at` (immutable admission time) with a
-	 * documented fallback to `updated_at` only when base retention already pruned
-	 * the slot link. The window is anchored at the first admission, matching the
-	 * burst timer: an admission more than one burst window after the anchor starts
-	 * a distinct burst even if it arrived soon after the previous admission.
+	 * Clustering never splits markerless rows by elapsed wall time between
+	 * admissions: a slow synchronous catch-up can take arbitrarily long while all
+	 * of its slots were still scheduled at or before the tick's date, hence at or
+	 * before every member's admission time. A slot whose `fired_at` is after the
+	 * earlier admission (and consistent with its own admission) proves a later
+	 * independent admission and starts a new burst cluster; ambiguous legacy
+	 * admissions stay together. Admission time comes from `monitor_slots.created_at`
+	 * (immutable) with a fallback to `updated_at` only when base retention already
+	 * pruned the slot link.
 	 */
 	#reconstructUnmarkedCatchUpDispatchGroups(): void {
 		const now = this.#now();
-		const groups = new Map<string, Array<{ row: MonitorEventDbRow; admittedAt: number }>>();
-		const groupSizes = new Map<string, number>();
-		for (const key of this.#database.core.metaKeysInRange(
-			DISPATCH_GROUP_META_PREFIX,
-			`${DISPATCH_GROUP_META_PREFIX}\uffff`,
-		)) {
-			const group = this.#database.core.metaGet(key);
-			if (group !== undefined) groupSizes.set(group, (groupSizes.get(group) ?? 0) + 1);
-		}
+		type ReconstructedEntry = { row: MonitorEventDbRow; admittedAt: number; firedAt: number };
+		const groups = new Map<string, ReconstructedEntry[]>();
 		for (const row of this.#database.monitors.eventsOpen()) {
 			if (row.stage !== "admitted" && row.stage !== "batched") continue;
 			if (row.stage === "admitted") {
@@ -1504,25 +1500,31 @@ export class MonitorPropagator {
 			const slotAdmittedAt = slotCreatedAt === undefined ? Number.NaN : Date.parse(slotCreatedAt);
 			const admittedAt = Number.isFinite(slotAdmittedAt) ? slotAdmittedAt : Date.parse(row.updated_at);
 			const key = `${row.monitor_id}\u0000${row.event_type}\u0000${row.session_origin_key ?? ""}`;
+			const entry = { row, admittedAt, firedAt: Date.parse(row.fired_at) };
 			const group = groups.get(key);
-			if (group) group.push({ row, admittedAt });
-			else groups.set(key, [{ row, admittedAt }]);
+			if (group) group.push(entry);
+			else groups.set(key, [entry]);
 		}
 		for (const entries of groups.values()) {
 			entries.sort((a, b) => {
+				if (Number.isFinite(a.firedAt) && Number.isFinite(b.firedAt) && a.firedAt !== b.firedAt)
+					return a.firedAt - b.firedAt;
 				if (Number.isFinite(a.admittedAt) && Number.isFinite(b.admittedAt) && a.admittedAt !== b.admittedAt)
 					return a.admittedAt - b.admittedAt;
-				return a.row.fired_at.localeCompare(b.row.fired_at) || a.row.event_id.localeCompare(b.row.event_id);
+				return a.row.event_id.localeCompare(b.row.event_id);
 			});
-			const clusters: Array<Array<{ row: MonitorEventDbRow; admittedAt: number }>> = [];
-			let current: Array<{ row: MonitorEventDbRow; admittedAt: number }> = [];
+			const clusters: ReconstructedEntry[][] = [];
+			const scheduledByAdmission = (entry: ReconstructedEntry): boolean =>
+				Number.isFinite(entry.firedAt) && Number.isFinite(entry.admittedAt) && entry.firedAt <= entry.admittedAt;
+			let current: ReconstructedEntry[] = [];
 			let anchorAdmission: number | undefined;
 			for (const entry of entries) {
 				if (
 					current.length > 0 &&
 					anchorAdmission !== undefined &&
-					Number.isFinite(entry.admittedAt) &&
-					entry.admittedAt - anchorAdmission > COALESCE_BURST_WINDOW_MS
+					Number.isFinite(anchorAdmission) &&
+					scheduledByAdmission(entry) &&
+					entry.firedAt > anchorAdmission
 				) {
 					clusters.push(current);
 					current = [];
@@ -1532,7 +1534,37 @@ export class MonitorPropagator {
 				anchorAdmission ??= entry.admittedAt;
 			}
 			if (current.length > 0) clusters.push(current);
-			for (const cluster of clusters) {
+			// A persisted batch_id is a reliable identity: never leave members of one
+			// fenced batch in separate reconstructed clusters.
+			const clusterOwner = new Map<string, number>();
+			const parent = clusters.map((_, index) => index);
+			const find = (index: number): number => {
+				let root = index;
+				while (parent[root] !== root) root = parent[root]!;
+				while (parent[index] !== root) {
+					const next = parent[index]!;
+					parent[index] = root;
+					index = next;
+				}
+				return root;
+			};
+			for (const [index, cluster] of clusters.entries()) {
+				for (const entry of cluster) {
+					const batchId = entry.row.batch_id;
+					if (batchId === null) continue;
+					const owner = clusterOwner.get(batchId);
+					if (owner === undefined) clusterOwner.set(batchId, index);
+					else parent[find(index)] = find(owner);
+				}
+			}
+			const merged = new Map<number, ReconstructedEntry[]>();
+			for (const [index, cluster] of clusters.entries()) {
+				const root = find(index);
+				const existing = merged.get(root);
+				if (existing) existing.push(...cluster);
+				else merged.set(root, [...cluster]);
+			}
+			for (const cluster of merged.values()) {
 				const rows = cluster.map((entry) => entry.row);
 				const marked = new Map<string, MonitorEventDbRow[]>();
 				const unmarked: MonitorEventDbRow[] = [];
@@ -1549,34 +1581,46 @@ export class MonitorPropagator {
 				const first = rows[0];
 				if (!first) continue;
 				const monitor = this.#registry.get(first.monitor_id);
-				if (!monitor) continue;
-				let target: string | undefined;
+				if (!monitor || monitor.trigger.kind !== "cron") continue;
+				const assign = (target: string, targets: readonly MonitorEventDbRow[]): void => {
+					if (!targets.length) return;
+					this.#database.transaction(() => {
+						for (const row of targets) this.#database.core.metaSet(dispatchGroupKey(row.event_id), target);
+					});
+				};
+				const attached = new Set<string>();
 				if (marked.size === 1) {
 					const existing = [...marked.entries()][0];
 					if (existing) {
 						const [existingGroup, existingRows] = existing;
-						const totalMembers = groupSizes.get(existingGroup) ?? existingRows.length;
 						// A lone marked row with no other group evidence is an independent
 						// burst marker (cross-group supersession must remain intact). Only
-						// attach an unmarked sibling when that marked row is adjacent in
-						// the cron slot sequence and admitted in the same burst.
-						const adjacentSibling = (): boolean => {
-							if (existingRows.length !== 1) return false;
-							const markedRow = existingRows[0];
-							if (!markedRow) return false;
-							const period = cronPeriodMs(monitor, markedRow.fired_at);
-							if (!period) return false;
-							const markedAt = Date.parse(markedRow.fired_at);
-							return unmarked.some((row) => Math.abs(Date.parse(row.fired_at) - markedAt) === period);
-						};
-						if (totalMembers > 1 || adjacentSibling()) target = existingGroup;
+						// attach unmarked trailing slots that continue the marked cron slot
+						// sequence; earlier unmarked rows stay a separate reconstructed burst.
+						const latestMarked = existingRows.reduce((latest, row) =>
+							Date.parse(row.fired_at) > Date.parse(latest.fired_at) ? row : latest,
+						);
+						const latestMarkedAt = Date.parse(latestMarked.fired_at);
+						const ordered = [...unmarked].sort((a, b) => Date.parse(a.fired_at) - Date.parse(b.fired_at));
+						const trailing: MonitorEventDbRow[] = [];
+						if (Number.isFinite(latestMarkedAt)) {
+							const trigger = monitor.trigger;
+							const timezone = trigger.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
+							let next = nextCronFire(trigger.schedule, new Date(latestMarkedAt), timezone);
+							for (const row of ordered) {
+								if (!next || Date.parse(row.fired_at) !== next.getTime()) continue;
+								trailing.push(row);
+								next = nextCronFire(trigger.schedule, next, timezone);
+							}
+						}
+						if (trailing.length) {
+							assign(existingGroup, trailing);
+							for (const row of trailing) attached.add(row.event_id);
+						}
 					}
 				}
-				if (!target && marked.size === 0 && unmarked.length >= 2) target = crypto.randomUUID();
-				if (!target) continue;
-				this.#database.transaction(() => {
-					for (const row of unmarked) this.#database.core.metaSet(dispatchGroupKey(row.event_id), target);
-				});
+				const remaining = unmarked.filter((row) => !attached.has(row.event_id));
+				if (remaining.length >= 2) assign(crypto.randomUUID(), remaining);
 			}
 		}
 	}

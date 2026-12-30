@@ -457,6 +457,87 @@ test("unmarked interrupted catch-up burst recovers every unattempted slot withou
 	}
 });
 
+test("legacy markerless catch-up batch survives created_at spans beyond the burst window", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-legacy-slow-batch-"));
+	let database: Store | undefined;
+	let propagator: MonitorPropagator | undefined;
+	try {
+		database = await Store.open(join(directory, "gateway.db"));
+		const registry = new MonitorRegistry(database);
+		const monitor = registry.add({
+			name: "legacy-slow-batch",
+			trigger: { kind: "cron", schedule: "* * * * *", timezone: "UTC" },
+			eventTypes: ["changed"],
+			burstPolicy: "coalesce",
+			overlap: "queue",
+		});
+		const minute = 60_000;
+		const fixedNow = Math.ceil(Date.now() / minute) * minute + minute;
+		const createdAt = fixedNow - 6 * minute;
+		const ids = Array.from({ length: 4 }, () => crypto.randomUUID());
+		database.transaction((tx) => {
+			database!.monitors.setCreatedAt(tx, monitor.monitorId, new Date(createdAt).toISOString());
+			for (let i = 0; i < ids.length; i++) {
+				expect(
+					database!.monitors.slotClaimWithEvent(tx, {
+						monitorId: monitor.monitorId,
+						slotAt: new Date(createdAt + (i + 1) * minute).toISOString(),
+						eventId: ids[i]!,
+						eventType: "changed",
+						payloadJson: "{}",
+						overlap: "queue",
+					}),
+				).toMatchObject({ admitted: true, skippedBy: undefined });
+			}
+		});
+		// Model a slow base-version synchronous catch-up: all four slots were admitted by one
+		// catch-up tick, but each per-slot admission write landed over 900 ms of wall time.
+		const raw = new Database(join(directory, "gateway.db"));
+		try {
+			const baseAdmission = fixedNow - 90_000;
+			for (const [index, eventId] of ids.entries()) {
+				const admission = new Date(baseAdmission + index * 300).toISOString();
+				raw.query("UPDATE monitor_events SET updated_at = ? WHERE event_id = ?").run(admission, eventId);
+				raw.query("UPDATE monitor_slots SET created_at = ? WHERE event_id = ?").run(admission, eventId);
+			}
+		} finally {
+			raw.close();
+		}
+		expect(database.core.metaKeysInRange("monitor_dispatch_group:", "monitor_dispatch_group:\uffff")).toEqual([]);
+		const requests: string[][] = [];
+		propagator = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort: sessionPortFromScript({
+				bind: async () => ({ sessionId: "legacy-slow-batch-session" }),
+				respond: async (_id, text) => {
+					const match = text.match(/\[.*\]$/s);
+					if (!match) throw new Error("prompt has no event array");
+					const events = JSON.parse(match[0]) as Array<{ eventId: string }>;
+					requests.push(events.map(({ eventId }) => eventId));
+					return JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "recorded", deliver: false })));
+				},
+			}),
+			now: () => fixedNow,
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+		});
+		await propagator.reconcile();
+		await propagator.drain();
+		const rows = database.monitors.eventRows();
+		expect(rows).toHaveLength(4);
+		expect(rows.filter((row) => row.stage === "skipped")).toEqual([]);
+		expect(rows.every((row) => row.stage === "authored_no_delivery")).toBe(true);
+		expect(new Set(requests.flat())).toEqual(new Set(ids));
+		expect(database.core.metaKeysInRange("monitor_dispatch_group:", "monitor_dispatch_group:\uffff")).toEqual([]);
+	} finally {
+		await propagator?.drain();
+		database?.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 test("slot admission persists burst membership atomically with the admitted row", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-slot-group-atomic-"));
 	let database: Store | undefined;
@@ -635,8 +716,10 @@ test("reconstructed unmarked bursts still supersede each other across distinct b
 		});
 		const raw = new Database(databasePath);
 		try {
-			const oldAdmission = new Date(Date.now() - 5_000).toISOString();
-			const newAdmission = new Date(Date.now()).toISOString();
+			// Realistic tick times: the old burst was admitted just after its newest slot,
+			// and the later burst was admitted after both of its slots were due.
+			const oldAdmission = new Date(fixedNow - 2 * minute + 10_000).toISOString();
+			const newAdmission = new Date(fixedNow).toISOString();
 			for (const eventId of oldIds) {
 				raw.query("UPDATE monitor_events SET updated_at = ? WHERE event_id = ?").run(oldAdmission, eventId);
 				raw.query("UPDATE monitor_slots SET created_at = ? WHERE event_id = ?").run(oldAdmission, eventId);
@@ -902,7 +985,7 @@ test("adjacent unmarked slot attaches to a lone marked catch-up sibling", async 
 	}
 });
 
-test("close distinct bursts split at the first-admission burst boundary", async () => {
+test("a genuinely later markerless slot supersedes reconstructed legacy rows", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-close-bursts-"));
 	const databasePath = join(directory, "gateway.db");
 	let database: Store | undefined;
@@ -944,7 +1027,18 @@ test("close distinct bursts split at the first-admission burst boundary", async 
 		});
 		const raw = new Database(databasePath);
 		try {
-			const anchor = Date.now() - 1_000;
+			// The old burst was admitted just after its newest slot; the later slot was
+			// scheduled and admitted after that legacy batch was already open.
+			const anchor = fixedNow - 2 * minute + 10_000;
+			raw
+				.query("UPDATE monitor_events SET updated_at = ? WHERE event_id = ?")
+				.run(new Date(anchor).toISOString(), oldIds[0]!);
+			raw
+				.query("UPDATE monitor_events SET updated_at = ? WHERE event_id = ?")
+				.run(new Date(anchor + 100).toISOString(), oldIds[1]!);
+			raw
+				.query("UPDATE monitor_events SET updated_at = ? WHERE event_id = ?")
+				.run(new Date(fixedNow).toISOString(), newId);
 			raw
 				.query("UPDATE monitor_slots SET created_at = ? WHERE event_id = ?")
 				.run(new Date(anchor).toISOString(), oldIds[0]!);
@@ -953,7 +1047,7 @@ test("close distinct bursts split at the first-admission burst boundary", async 
 				.run(new Date(anchor + 100).toISOString(), oldIds[1]!);
 			raw
 				.query("UPDATE monitor_slots SET created_at = ? WHERE event_id = ?")
-				.run(new Date(anchor + 260).toISOString(), newId);
+				.run(new Date(fixedNow).toISOString(), newId);
 		} finally {
 			raw.close();
 		}
