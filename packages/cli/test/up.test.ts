@@ -2,8 +2,76 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
+import { openProcessOwnershipHandle, type ProcessOwnershipHandle } from "@gajae-gateway/home";
 import { SetupError } from "../src/setup";
-import { parseUpArgs, resolveGajaewayBinary, runDown, runUp, type UpResult, type UpSpawnSpec } from "../src/up";
+import {
+	gatewayProbeStateFromStatus,
+	parseUpArgs,
+	resolveGajaewayBinary,
+	runDown,
+	runUp,
+	type UpResult,
+	type UpSpawnedProcess,
+	type UpSpawnSpec,
+} from "../src/up";
+
+function fakeSpawned(
+	pid: number,
+	hooks: { readonly onRelease?: () => void; readonly onTerminate?: () => Promise<void> | void } = {},
+): UpSpawnedProcess {
+	return {
+		pid,
+		release: () => hooks.onRelease?.(),
+		terminate: async () => {
+			await hooks.onTerminate?.();
+		},
+	};
+}
+
+function fakeOwnershipHandleOpener(
+	onSignal: (pid: number, signal: NodeJS.Signals) => void,
+): (pid: number) => ProcessOwnershipHandle {
+	return (pid) => ({
+		signal: (signal) => {
+			onSignal(pid, signal);
+			return true;
+		},
+		close: () => {},
+	});
+}
+
+async function realProcessStartIdentity(pid: number): Promise<string | undefined> {
+	if (process.platform === "linux") {
+		try {
+			const [stat, bootId] = await Promise.all([
+				readFile(`/proc/${pid}/stat`, "utf8"),
+				readFile("/proc/sys/kernel/random/boot_id", "utf8"),
+			]);
+			const closingParen = stat.lastIndexOf(")");
+			if (closingParen >= 0) {
+				const fields = stat
+					.slice(closingParen + 1)
+					.trim()
+					.split(/\s+/);
+				const start = fields[19];
+				const boot = bootId.trim();
+				if (start !== undefined && boot.length > 0) return `linux:${boot}:${start}`;
+			}
+		} catch {
+			// Fall through to ps.
+		}
+	}
+	const probe = Bun.spawn(["ps", "-p", String(pid), "-o", "lstart="], {
+		stdin: "ignore",
+		stdout: "pipe",
+		stderr: "ignore",
+		env: { ...process.env, LC_ALL: "C" },
+	});
+	const [stdout, exitCode] = await Promise.all([new Response(probe.stdout).text(), probe.exited]);
+	if (exitCode !== 0) return undefined;
+	const start = stdout.trim();
+	return start.length > 0 ? `ps:${start}` : undefined;
+}
 
 async function readLines(stream: ReadableStream<Uint8Array>, count: number): Promise<string[]> {
 	const lines: string[] = [];
@@ -143,9 +211,10 @@ describe("gajaeway up", () => {
 			sleep: async () => {},
 			log: () => {},
 			probeGateway: async () => ++probes >= 2,
+			readProcessStartIdentity: (pid) => `seam:${pid}`,
 			spawnDetached: (spec) => {
 				spawned.push(spec);
-				return ++nextPid;
+				return fakeSpawned(++nextPid);
 			},
 		});
 
@@ -185,9 +254,10 @@ describe("gajaeway up", () => {
 			sleep: async () => {},
 			log: () => {},
 			probeGateway: async () => ++probes >= 2,
+			readProcessStartIdentity: (pid) => `seam:${pid}`,
 			spawnDetached: (spec) => {
 				spawned.push(spec);
-				return ++nextPid;
+				return fakeSpawned(++nextPid);
 			},
 		});
 
@@ -226,9 +296,10 @@ describe("gajaeway up", () => {
 			sleep: async () => {},
 			log: () => {},
 			probeGateway: async () => ++probes >= 2,
+			readProcessStartIdentity: (pid) => `seam:${pid}`,
 			spawnDetached: (spec) => {
 				spawned.push(spec);
-				return ++nextPid;
+				return fakeSpawned(++nextPid);
 			},
 		});
 
@@ -278,9 +349,10 @@ describe("gajaeway up", () => {
 				// First check before launch -> false; second check after daemon spawn -> true
 				return probeCount >= 2;
 			},
+			readProcessStartIdentity: (pid) => `seam:${pid}`,
 			spawnDetached: (spec) => {
 				spawned.push(spec);
-				return ++nextPid;
+				return fakeSpawned(++nextPid);
 			},
 		});
 
@@ -304,9 +376,9 @@ describe("gajaeway up", () => {
 			log: () => {},
 			shutdownGateway: async () => true,
 			verifyProcess: (proc) => !killed.some(([pid]) => pid === proc.pid),
-			killPid: (pid, sig) => {
+			openProcessOwnershipHandle: fakeOwnershipHandleOpener((pid, sig) => {
 				killed.push([pid, sig]);
-			},
+			}),
 		});
 		expect(downRes.daemonStopped).toBe(true);
 		expect(killed).toEqual([
@@ -338,6 +410,7 @@ describe("gajaeway up", () => {
 				spawnRan = true;
 			},
 			probeGateway: async () => true,
+			readProcessStartIdentity: (pid) => `seam:${pid}`,
 			spawnDetached: (spec) => {
 				spawned.push(spec);
 				return undefined;
@@ -389,9 +462,10 @@ describe("gajaeway up", () => {
 			log: () => {},
 			probeGateway: async () => ++probeCount >= 2,
 			verifyProcess: (proc) => proc.pid === 51_001 || proc.pid === 51_003,
+			readProcessStartIdentity: (pid) => `seam:${pid}`,
 			spawnDetached: (spec) => {
 				spawned.push(spec);
-				return 52_002;
+				return fakeSpawned(52_002);
 			},
 		});
 
@@ -406,10 +480,10 @@ describe("gajaeway up", () => {
 			log: () => {},
 			shutdownGateway: async () => true,
 			verifyProcess: (proc) => proc.pid !== 51_003 && alive.has(proc.pid),
-			killPid: (pid, sig) => {
+			openProcessOwnershipHandle: fakeOwnershipHandleOpener((pid, sig) => {
 				killed.push([pid, sig]);
 				alive.delete(pid);
-			},
+			}),
 		});
 		expect(downRes.daemonStopped).toBe(true);
 		expect(killed).toEqual([
@@ -459,7 +533,7 @@ describe("gajaeway up", () => {
 			readProcessStartIdentity: (pid) => `seam:${pid}`,
 			spawnDetached: (spec) => {
 				spawned.push(spec);
-				return ++nextPid;
+				return fakeSpawned(++nextPid);
 			},
 		});
 
@@ -486,9 +560,9 @@ describe("gajaeway up", () => {
 			log: () => {},
 			shutdownGateway: async () => false,
 			verifyProcess: (proc) => !killed.some(([pid]) => pid === proc.pid),
-			killPid: (pid, sig) => {
+			openProcessOwnershipHandle: fakeOwnershipHandleOpener((pid, sig) => {
 				killed.push([pid, sig]);
-			},
+			}),
 		});
 		expect(downRes.stoppedPids.map((p) => p.role)).toEqual(["daemon", "broker"]);
 		expect(killed).toEqual([
@@ -531,7 +605,7 @@ describe("gajaeway up", () => {
 			verifyProcess: (proc) => proc.role === "daemon" && proc.startIdentity === "seam:live-daemon",
 			probeGateway: async () => ++probeCount >= 3,
 			readProcessStartIdentity: (pid) => `seam:${pid}`,
-			spawnDetached: () => 73_001,
+			spawnDetached: () => fakeSpawned(73_001),
 		});
 		const saved = JSON.parse(await readFile(join(home, "up-pids.json"), "utf8")) as {
 			processes: Array<{ role: string; socket?: string }>;
@@ -576,7 +650,7 @@ describe("gajaeway up", () => {
 			readProcessStartIdentity: (pid) => `seam:${pid}`,
 			spawnDetached: (spec) => {
 				spawned.push(spec);
-				return ++nextPid;
+				return fakeSpawned(++nextPid);
 			},
 		});
 
@@ -620,7 +694,7 @@ describe("gajaeway up", () => {
 				readProcessStartIdentity: (pid) => `seam:${pid}`,
 				spawnDetached: (spec) => {
 					if (spec.cmd.includes("gajaeway-slack")) throw new Error("ENOENT: adapter-spawn-failed");
-					return ++nextPid;
+					return fakeSpawned(++nextPid);
 				},
 			}),
 		).rejects.toThrow("ENOENT: adapter-spawn-failed");
@@ -640,9 +714,9 @@ describe("gajaeway up", () => {
 			log: () => {},
 			shutdownGateway: async () => false,
 			verifyProcess: (proc) => !killed.some(([pid]) => pid === proc.pid),
-			killPid: (pid, sig) => {
+			openProcessOwnershipHandle: fakeOwnershipHandleOpener((pid, sig) => {
 				killed.push([pid, sig]);
-			},
+			}),
 		});
 		expect(downRes.stoppedPids.map((p) => p.role)).toEqual(["adapter-discord", "daemon", "broker"]);
 		expect(killed).toEqual([
@@ -678,7 +752,7 @@ describe("gajaeway up", () => {
 				readProcessStartIdentity: (pid) => `seam:${pid}`,
 				spawnDetached: (spec) => {
 					if (spec.cmd.includes("gajaeway-slack")) throw new Error("ENOENT: adapter-spawn-failed");
-					return ++nextPid;
+					return fakeSpawned(++nextPid);
 				},
 			}),
 		).rejects.toThrow("ENOENT: adapter-spawn-failed");
@@ -706,7 +780,7 @@ describe("gajaeway up", () => {
 			verifyProcess: () => true,
 			spawnDetached: (spec) => {
 				retrySpawned.push(spec);
-				return ++nextPid;
+				return fakeSpawned(++nextPid);
 			},
 		});
 
@@ -786,9 +860,10 @@ describe("gajaeway up", () => {
 				connectedClientReads++;
 				return [];
 			},
+			readProcessStartIdentity: (pid) => `seam:${pid}`,
 			spawnDetached: (spec) => {
 				spawned.push(spec);
-				return 63_999;
+				return fakeSpawned(63_999);
 			},
 		});
 
@@ -820,9 +895,10 @@ describe("gajaeway up", () => {
 			log: (line) => logs.push(line),
 			probeGateway: async () => true,
 			readConnectedClients: async () => [],
+			readProcessStartIdentity: (pid) => `seam:${pid}`,
 			spawnDetached: (spec) => {
 				spawned.push(spec);
-				return 64_001;
+				return fakeSpawned(64_001);
 			},
 		});
 
@@ -848,9 +924,10 @@ describe("gajaeway up", () => {
 			log: (line) => logs.push(line),
 			probeGateway: async () => true,
 			readConnectedClients: async () => ["adapter-slack"],
+			readProcessStartIdentity: (pid) => `seam:${pid}`,
 			spawnDetached: (spec) => {
 				spawned.push(spec);
-				return 64_001;
+				return fakeSpawned(64_001);
 			},
 		});
 
@@ -876,9 +953,10 @@ describe("gajaeway up", () => {
 			log: (line) => logs.push(line),
 			probeGateway: async () => true,
 			readConnectedClients: async () => undefined,
+			readProcessStartIdentity: (pid) => `seam:${pid}`,
 			spawnDetached: (spec) => {
 				spawned.push(spec);
-				return 65_001;
+				return fakeSpawned(65_001);
 			},
 		});
 
@@ -904,7 +982,7 @@ describe("gajaeway up", () => {
 				sleep: async () => {},
 				log: () => {},
 				probeGateway: async () => ++probeCount >= 2,
-				spawnDetached: () => helper.pid,
+				spawnDetached: () => fakeSpawned(helper.pid),
 			});
 
 			const saved = JSON.parse(await readFile(join(home, "up-pids.json"), "utf8")) as {
@@ -962,10 +1040,10 @@ describe("gajaeway up", () => {
 				log: () => {},
 				shutdownGateway: async () => false,
 				readProcessStartIdentity: (pid) => liveIdentities.get(pid),
-				killPid: (pid, sig) => {
+				openProcessOwnershipHandle: fakeOwnershipHandleOpener((pid, sig) => {
 					killed.push([pid, sig]);
 					process.kill(pid, sig);
-				},
+				}),
 				pollIntervalMs: 5,
 				stopTimeoutMs: 5_000,
 			});
@@ -1015,9 +1093,9 @@ describe("gajaeway up", () => {
 			log: () => {},
 			shutdownGateway: async () => false,
 			verifyProcess: () => true, // still holding its lease after SIGTERM
-			killPid: (pid, sig) => {
+			openProcessOwnershipHandle: fakeOwnershipHandleOpener((pid, sig) => {
 				killed.push([pid, sig]);
-			},
+			}),
 			stopTimeoutMs: 5,
 			sleep: async () => {},
 		});
@@ -1068,7 +1146,7 @@ describe("gajaeway up", () => {
 			log: () => {},
 			shutdownGateway,
 			verifyProcess: () => true,
-			killPid: () => {},
+			openProcessOwnershipHandle: fakeOwnershipHandleOpener(() => {}),
 			stopTimeoutMs: 0,
 			sleep: async () => {},
 		});
@@ -1094,7 +1172,7 @@ describe("gajaeway up", () => {
 			log: () => {},
 			shutdownGateway,
 			verifyProcess: () => true,
-			killPid: () => {},
+			openProcessOwnershipHandle: fakeOwnershipHandleOpener(() => {}),
 			stopTimeoutMs: 0,
 			sleep: async () => {},
 		});
@@ -1121,9 +1199,9 @@ describe("gajaeway up", () => {
 			log: () => {},
 			shutdownGateway,
 			verifyProcess: () => false,
-			killPid: () => {
+			openProcessOwnershipHandle: fakeOwnershipHandleOpener(() => {
 				throw new Error("unverified daemon must not be signaled");
-			},
+			}),
 			sleep: async () => {},
 		});
 		expect(unverified.daemonStopped).toBe(false);
@@ -1150,7 +1228,7 @@ describe("gajaeway up", () => {
 			log: () => {},
 			shutdownGateway,
 			verifyProcess: (proc) => alive.has(proc.pid),
-			killPid: (pid) => alive.delete(pid),
+			openProcessOwnershipHandle: fakeOwnershipHandleOpener((pid) => alive.delete(pid)),
 			sleep: async () => {},
 		});
 		expect(owned.daemonStopped).toBe(true);
@@ -1190,9 +1268,9 @@ describe("gajaeway up", () => {
 			log: () => {},
 			shutdownGateway: async () => false,
 			verifyProcess: (proc) => alive.has(proc.pid),
-			killPid: (pid, sig) => {
+			openProcessOwnershipHandle: fakeOwnershipHandleOpener((pid, sig) => {
 				killed.push([pid, sig]);
-			},
+			}),
 			stopTimeoutMs: 1_000,
 			pollIntervalMs: 10,
 			sleep: async () => {
@@ -1250,10 +1328,10 @@ describe("gajaeway up", () => {
 				return true;
 			},
 			verifyProcess: (proc) => alive.has(proc.pid),
-			killPid: (pid, sig) => {
+			openProcessOwnershipHandle: fakeOwnershipHandleOpener((pid, sig) => {
 				killed.push([pid, sig]);
 				events.push(pid === 83_001 ? "broker:signal" : "daemon:signal");
-			},
+			}),
 			stopTimeoutMs: 1_000,
 			pollIntervalMs: 5,
 			sleep: async () => {
@@ -1303,9 +1381,9 @@ describe("gajaeway up", () => {
 				log: () => {},
 				shutdownGateway: async () => acknowledged,
 				verifyProcess: () => true,
-				killPid: (pid) => {
+				openProcessOwnershipHandle: fakeOwnershipHandleOpener((pid) => {
 					killed.push(pid);
-				},
+				}),
 				stopTimeoutMs: 0,
 			});
 
@@ -1346,7 +1424,7 @@ describe("gajaeway up", () => {
 				return ++probeCount >= 2;
 			},
 			readProcessStartIdentity: (pid) => `seam:${pid}`,
-			spawnDetached: () => ++nextPid,
+			spawnDetached: () => fakeSpawned(++nextPid),
 		});
 
 		expect(probed.length).toBeGreaterThanOrEqual(2);
@@ -1380,9 +1458,10 @@ describe("gajaeway up", () => {
 				sleep: async () => {},
 				log: () => {},
 				probeGateway: async () => true,
+				readProcessStartIdentity: (pid) => `seam:${pid}`,
 				spawnDetached: (spec) => {
 					spawned.push(spec);
-					return 85_001;
+					return fakeSpawned(85_001);
 				},
 			}),
 		).rejects.toThrow(SetupError);
@@ -1409,6 +1488,7 @@ describe("gajaeway up", () => {
 			sleep: async () => {},
 			log: () => {},
 			probeGateway: async () => spawned.length >= 2,
+			readProcessStartIdentity: (pid) => `seam:${pid}`,
 			spawnDetached: async (spec) => {
 				const pid = ++nextPid;
 				spawned.push(spec);
@@ -1424,14 +1504,14 @@ describe("gajaeway up", () => {
 						spawnDetached: (nestedSpec) => {
 							const nestedPid = ++nextPid;
 							spawned.push(nestedSpec);
-							return nestedPid;
+							return fakeSpawned(nestedPid);
 						},
 					});
 					// Give the overlapping invocation time to reach the lifecycle lock while
 					// this invocation still holds it before its broker PID is persisted.
 					await Bun.sleep(100);
 				}
-				return pid;
+				return fakeSpawned(pid);
 			},
 		});
 		if (!secondUp) throw new Error("expected overlapping up invocation");
@@ -1486,10 +1566,11 @@ describe("gajaeway up", () => {
 				await releaseReady;
 				return true;
 			},
+			readProcessStartIdentity: (pid) => `seam:${pid}`,
 			spawnDetached: (spec) => {
 				const pid = ++nextPid;
 				events.push(`spawn:${spec.args[0]}`);
-				return pid;
+				return fakeSpawned(pid);
 			},
 		}).then((result) => {
 			upDone = true;
@@ -1510,10 +1591,10 @@ describe("gajaeway up", () => {
 				return true;
 			},
 			verifyProcess: (proc) => alive.has(proc.pid),
-			killPid: (pid) => {
+			openProcessOwnershipHandle: fakeOwnershipHandleOpener((pid) => {
 				alive.delete(pid);
 				events.push(`down:kill:${pid}`);
-			},
+			}),
 			sleep: async () => {},
 		});
 		await Bun.sleep(50);
@@ -1583,7 +1664,7 @@ describe("gajaeway up", () => {
 				const pid = ++nextPid;
 				alive.add(pid);
 				events.push(`spawn:${spec.args[0]}`);
-				return pid;
+				return fakeSpawned(pid);
 			},
 			readProcessStartIdentity: (pid) => `seam:${pid}`,
 		}).then((result) => {
@@ -1605,10 +1686,10 @@ describe("gajaeway up", () => {
 				return true;
 			},
 			verifyProcess: (proc) => alive.has(proc.pid),
-			killPid: (pid) => {
+			openProcessOwnershipHandle: fakeOwnershipHandleOpener((pid) => {
 				alive.delete(pid);
 				events.push(`down:kill:${pid}`);
-			},
+			}),
 			sleep: async () => {},
 		}).then((result) => {
 			downSettled = true;
@@ -1675,6 +1756,7 @@ describe("gajaeway up", () => {
 				lockPollIntervalMs: 1,
 				log: () => {},
 				probeGateway: async () => true,
+				readProcessStartIdentity: (pid) => `seam:${pid}`,
 				spawnDetached: () => undefined,
 			}).then((result) => {
 				upSettled = true;
@@ -1734,7 +1816,8 @@ describe("gajaeway up", () => {
 				await releaseReady;
 				return true;
 			},
-			spawnDetached: () => ++nextPid,
+			readProcessStartIdentity: (pid) => `seam:${pid}`,
+			spawnDetached: () => fakeSpawned(++nextPid),
 		});
 		await readyEntered;
 		try {
@@ -1760,5 +1843,683 @@ describe("gajaeway up", () => {
 			releaseReadyResolve();
 			await firstUp;
 		}
+	});
+
+	test("classifies a responding gateway as live but not ready while readiness.ready is false", () => {
+		expect(gatewayProbeStateFromStatus({ readiness: { ready: false } })).toEqual({ live: true, ready: false });
+		expect(gatewayProbeStateFromStatus({ readiness: { ready: true } })).toEqual({ live: true, ready: true });
+		expect(gatewayProbeStateFromStatus({})).toEqual({ live: true, ready: false });
+	});
+
+	test("waits for readiness during a live restart drain without spawning a competing gateway", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-drain-wait-"));
+		tempDirs.push(home);
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		await mkdir(join(home, "workspace"), { recursive: true });
+		await writeFile(join(home, "workspace", "SOUL.md"), "# Existing\n");
+
+		const spawned: UpSpawnSpec[] = [];
+		let probes = 0;
+		const res = await runUp([], {
+			home,
+			timeoutMs: 5_000,
+			pollIntervalMs: 1,
+			sleep: async () => {},
+			log: () => {},
+			probeGateway: async () => {
+				probes++;
+				return probes < 3 ? { live: true, ready: false } : { live: true, ready: true };
+			},
+			spawnDetached: (spec) => {
+				spawned.push(spec);
+				return fakeSpawned(99_001);
+			},
+		});
+
+		expect(probes).toBeGreaterThanOrEqual(3);
+		expect(spawned).toEqual([]);
+		expect(res.alreadyRunning).toBe(true);
+	});
+
+	test("fails closed with a readiness diagnostic when a live gateway never reports ready", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-drain-timeout-"));
+		tempDirs.push(home);
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		await mkdir(join(home, "workspace"), { recursive: true });
+		await writeFile(join(home, "workspace", "SOUL.md"), "# Existing\n");
+
+		const spawned: UpSpawnSpec[] = [];
+		await expect(
+			runUp([], {
+				home,
+				timeoutMs: 20,
+				pollIntervalMs: 1,
+				sleep: async () => {},
+				log: () => {},
+				probeGateway: async () => ({ live: true, ready: false }),
+				spawnDetached: (spec) => {
+					spawned.push(spec);
+					return fakeSpawned(99_002);
+				},
+			}),
+		).rejects.toThrow(/gateway is running but not ready \(readiness\.ready=false\)/);
+		expect(spawned).toEqual([]);
+	});
+
+	test("terminates and confirms a spawned child when its PID registration identity is unavailable", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-register-fail-"));
+		const binDir = await mkdtemp(join(tmpdir(), "gajaeway-up-register-fail-bin-"));
+		tempDirs.push(home, binDir);
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		await mkdir(join(home, "workspace"), { recursive: true });
+		await writeFile(join(home, "workspace", "SOUL.md"), "# Existing\n");
+		await writeFile(join(binDir, "gajaeway-gateway"), "#!/bin/sh\n", { mode: 0o755 });
+
+		const events: string[] = [];
+		await expect(
+			runUp(["--bin-dir", binDir], {
+				home,
+				brokerSettleMs: 0,
+				pollIntervalMs: 1,
+				timeoutMs: 50,
+				sleep: async () => {},
+				log: () => {},
+				probeGateway: async () => false,
+				readProcessStartIdentity: () => undefined,
+				spawnDetached: () => {
+					events.push("spawn");
+					return fakeSpawned(98_001, {
+						onTerminate: async () => {
+							await Bun.sleep(5);
+							events.push("terminate-exit-confirmed");
+						},
+						onRelease: () => events.push("release"),
+					});
+				},
+			}),
+		).rejects.toThrow(/failed to read a stable start identity for broker pid=98001/);
+
+		expect(events).toEqual(["spawn", "terminate-exit-confirmed", "release"]);
+		await expect(readFile(join(home, "up-pids.json"))).rejects.toMatchObject({ code: "ENOENT" });
+	});
+
+	test("terminates and confirms a spawned child when PID-file persistence fails", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-persist-fail-"));
+		const binDir = await mkdtemp(join(tmpdir(), "gajaeway-up-persist-fail-bin-"));
+		tempDirs.push(home, binDir);
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		await mkdir(join(home, "workspace"), { recursive: true });
+		await writeFile(join(home, "workspace", "SOUL.md"), "# Existing\n");
+		await writeFile(join(binDir, "gajaeway-gateway"), "#!/bin/sh\n", { mode: 0o755 });
+		// Make the atomic rename target a directory so PID-file persistence fails after spawn.
+		await mkdir(join(home, "up-pids.json"), { recursive: true });
+
+		const events: string[] = [];
+		await expect(
+			runUp(["--bin-dir", binDir], {
+				home,
+				brokerSettleMs: 0,
+				pollIntervalMs: 1,
+				timeoutMs: 50,
+				sleep: async () => {},
+				log: () => {},
+				probeGateway: async () => false,
+				readProcessStartIdentity: (pid) => `seam:${pid}`,
+				spawnDetached: () => {
+					events.push("spawn");
+					return fakeSpawned(98_002, {
+						onTerminate: () => {
+							events.push("terminate");
+						},
+						onRelease: () => {
+							events.push("release");
+						},
+					});
+				},
+			}),
+		).rejects.toThrow();
+
+		expect(events).toEqual(["spawn", "terminate", "release"]);
+	});
+
+	test("terminates a spawned child when the CLI is interrupted before PID registration completes", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-interrupt-"));
+		const binDir = await mkdtemp(join(tmpdir(), "gajaeway-up-interrupt-bin-"));
+		tempDirs.push(home, binDir);
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		await mkdir(join(home, "workspace"), { recursive: true });
+		await writeFile(join(home, "workspace", "SOUL.md"), "# Existing\n");
+		const childPidPath = join(home, "child.pid");
+		const gatewayBin = join(binDir, "gajaeway-gateway");
+		await writeFile(gatewayBin, `#!/bin/sh\nprintf '%s' "$$" > "$GAJAEWAY_UP_TEST_CHILD_PID_PATH"\nexec sleep 30\n`, {
+			mode: 0o755,
+		});
+
+		const fixture = Bun.spawn(
+			[process.execPath, join(import.meta.dir, "fixtures", "up-interrupt-fixture.ts"), home, binDir],
+			{
+				env: { ...process.env, GAJAEWAY_UP_TEST_CHILD_PID_PATH: childPidPath },
+				stdin: "ignore",
+				stdout: "ignore",
+				stderr: "pipe",
+			},
+		);
+		let childPid: number | undefined;
+		try {
+			for (let attempt = 0; attempt < 200 && childPid === undefined; attempt++) {
+				try {
+					const raw = (await readFile(childPidPath, "utf8")).trim();
+					if (raw.length > 0) childPid = Number(raw);
+				} catch {
+					await Bun.sleep(10);
+				}
+			}
+			if (childPid === undefined) {
+				const stderr = await new Response(fixture.stderr).text();
+				throw new Error(`fixture child did not start: ${stderr}`);
+			}
+			expect(childPid).toBeGreaterThan(1);
+			fixture.kill("SIGINT");
+			const exitCode = await fixture.exited;
+			expect(exitCode === null || exitCode === 130).toBe(true);
+			let alive = true;
+			for (let attempt = 0; attempt < 100; attempt++) {
+				try {
+					process.kill(childPid, 0);
+					await Bun.sleep(10);
+				} catch {
+					alive = false;
+					break;
+				}
+			}
+			expect(alive).toBe(false);
+		} finally {
+			if (childPid !== undefined) {
+				try {
+					process.kill(childPid, "SIGKILL");
+				} catch {
+					// Already exited.
+				}
+			}
+			fixture.kill("SIGKILL");
+			await fixture.exited.catch(() => {});
+		}
+	});
+
+	test("revalidates tracked adapters after the readiness probe so a dead adapter is launched again", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-stale-adapter-"));
+		const binDir = await mkdtemp(join(tmpdir(), "gajaeway-up-stale-adapter-bin-"));
+		tempDirs.push(home, binDir);
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		await mkdir(join(home, "workspace"), { recursive: true });
+		await writeFile(join(home, "workspace", "SOUL.md"), "# Existing\n");
+		await writeFile(join(home, "adapter-slack.json"), JSON.stringify({ botToken: "xoxb-1" }));
+		for (const name of ["gajaeway-gateway", "gajaeway-slack"]) {
+			await writeFile(join(binDir, name), "#!/bin/sh\n", { mode: 0o755 });
+		}
+		await writeFile(
+			join(home, "up-pids.json"),
+			JSON.stringify({
+				processes: [
+					{
+						role: "daemon",
+						pid: 95_001,
+						cmd: join(binDir, "gajaeway-gateway"),
+						startedAt: "2026-12-30T00:00:00Z",
+						startIdentity: "seam:95001",
+					},
+					{
+						role: "adapter-slack",
+						pid: 95_002,
+						cmd: join(binDir, "gajaeway-slack"),
+						startedAt: "2026-12-30T00:00:00Z",
+						startIdentity: "seam:95002",
+					},
+				],
+			}),
+		);
+
+		const alive = new Set([95_001, 95_002]);
+		const spawned: UpSpawnSpec[] = [];
+		const logs: string[] = [];
+		const res = await runUp(["--bin-dir", binDir], {
+			home,
+			brokerSettleMs: 0,
+			pollIntervalMs: 1,
+			sleep: async () => {},
+			log: (line) => logs.push(line),
+			verifyProcess: (proc) => alive.has(proc.pid),
+			probeGateway: async () => {
+				alive.delete(95_002);
+				return true;
+			},
+			readConnectedClients: async () => [],
+			readProcessStartIdentity: (pid) => `seam:${pid}`,
+			spawnDetached: (spec) => {
+				spawned.push(spec);
+				return fakeSpawned(95_100);
+			},
+		});
+
+		expect(res.alreadyRunning).toBe(true);
+		expect(spawned.map((spec) => spec.cmd)).toEqual([join(binDir, "gajaeway-slack")]);
+		expect(logs.join("\n")).toContain("Started adapters: slack");
+		expect(logs.join("\n")).not.toContain("Running adapters: slack");
+	});
+
+	test("revalidates a tracked daemon after the initial probe so a dead daemon is replaced", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-stale-daemon-probe-"));
+		const binDir = await mkdtemp(join(tmpdir(), "gajaeway-up-stale-daemon-probe-bin-"));
+		tempDirs.push(home, binDir);
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		await mkdir(join(home, "workspace"), { recursive: true });
+		await writeFile(join(home, "workspace", "SOUL.md"), "# Existing\n");
+		await writeFile(join(binDir, "gajaeway-gateway"), "#!/bin/sh\n", { mode: 0o755 });
+		await writeFile(
+			join(home, "up-pids.json"),
+			JSON.stringify({
+				processes: [
+					{
+						role: "daemon",
+						pid: 97_001,
+						cmd: join(binDir, "gajaeway-gateway"),
+						startedAt: "2026-12-30T00:00:00Z",
+						startIdentity: "seam:97001",
+					},
+				],
+			}),
+		);
+
+		const alive = new Set([97_001]);
+		const spawned: UpSpawnSpec[] = [];
+		let nextPid = 97_100;
+		let probes = 0;
+		const res = await runUp(["--bin-dir", binDir], {
+			home,
+			brokerSettleMs: 0,
+			pollIntervalMs: 1,
+			timeoutMs: 1_000,
+			sleep: async () => {},
+			log: () => {},
+			verifyProcess: (proc) => alive.has(proc.pid),
+			probeGateway: async () => {
+				probes++;
+				if (probes === 1) {
+					alive.delete(97_001);
+					return { live: false, ready: false };
+				}
+				return { live: true, ready: true };
+			},
+			readProcessStartIdentity: (pid) => `seam:${pid}`,
+			spawnDetached: (spec) => {
+				spawned.push(spec);
+				return fakeSpawned(++nextPid);
+			},
+		});
+
+		expect(res.alreadyRunning).toBe(false);
+		expect(spawned.map((spec) => spec.args[0])).toEqual(["broker", "daemon"]);
+	});
+
+	test("replaces a tracked daemon that exits while waiting for readiness instead of timing out", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-stale-daemon-poll-"));
+		const binDir = await mkdtemp(join(tmpdir(), "gajaeway-up-stale-daemon-poll-bin-"));
+		tempDirs.push(home, binDir);
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		await mkdir(join(home, "workspace"), { recursive: true });
+		await writeFile(join(home, "workspace", "SOUL.md"), "# Existing\n");
+		await writeFile(join(binDir, "gajaeway-gateway"), "#!/bin/sh\n", { mode: 0o755 });
+		await writeFile(
+			join(home, "up-pids.json"),
+			JSON.stringify({
+				processes: [
+					{
+						role: "daemon",
+						pid: 97_201,
+						cmd: join(binDir, "gajaeway-gateway"),
+						startedAt: "2026-12-30T00:00:00Z",
+						startIdentity: "seam:97201",
+					},
+				],
+			}),
+		);
+
+		const alive = new Set([97_201]);
+		const spawned: UpSpawnSpec[] = [];
+		let nextPid = 97_300;
+		let probes = 0;
+		const res = await runUp(["--bin-dir", binDir], {
+			home,
+			brokerSettleMs: 0,
+			pollIntervalMs: 1,
+			timeoutMs: 1_000,
+			sleep: async () => {},
+			log: () => {},
+			verifyProcess: (proc) => alive.has(proc.pid),
+			probeGateway: async () => {
+				probes++;
+				if (probes === 1) return { live: false, ready: false };
+				if (probes === 2) {
+					alive.delete(97_201);
+					return { live: false, ready: false };
+				}
+				return { live: true, ready: true };
+			},
+			readProcessStartIdentity: (pid) => `seam:${pid}`,
+			spawnDetached: (spec) => {
+				spawned.push(spec);
+				return fakeSpawned(++nextPid);
+			},
+		});
+
+		expect(res.alreadyRunning).toBe(false);
+		expect(spawned.map((spec) => spec.args[0])).toEqual(["broker", "daemon"]);
+	});
+
+	test("removes registration signal handlers after a successful PID record", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-handler-cleanup-"));
+		const binDir = await mkdtemp(join(tmpdir(), "gajaeway-up-handler-cleanup-bin-"));
+		tempDirs.push(home, binDir);
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		await mkdir(join(home, "workspace"), { recursive: true });
+		await writeFile(join(home, "workspace", "SOUL.md"), "# Existing\n");
+		await writeFile(join(binDir, "gajaeway-gateway"), "#!/bin/sh\n", { mode: 0o755 });
+		const before = {
+			SIGINT: process.listenerCount("SIGINT"),
+			SIGTERM: process.listenerCount("SIGTERM"),
+			SIGHUP: process.listenerCount("SIGHUP"),
+		};
+
+		let probes = 0;
+		let nextPid = 96_000;
+		await runUp(["--bin-dir", binDir], {
+			home,
+			brokerSettleMs: 0,
+			pollIntervalMs: 1,
+			sleep: async () => {},
+			log: () => {},
+			probeGateway: async () => ++probes >= 2,
+			readProcessStartIdentity: (pid) => `seam:${pid}`,
+			spawnDetached: () => fakeSpawned(++nextPid),
+		});
+
+		expect(process.listenerCount("SIGINT")).toBe(before.SIGINT);
+		expect(process.listenerCount("SIGTERM")).toBe(before.SIGTERM);
+		expect(process.listenerCount("SIGHUP")).toBe(before.SIGHUP);
+	});
+
+	test("down signals a verified real process through a pidfd or fails closed when unavailable", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-pidfd-"));
+		tempDirs.push(home);
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		const child = Bun.spawn(["sleep", "30"], { stdin: "ignore", stdout: "ignore", stderr: "ignore", detached: true });
+		try {
+			const startIdentity = await realProcessStartIdentity(child.pid);
+			expect(startIdentity).toBeDefined();
+			await writeFile(
+				join(home, "up-pids.json"),
+				JSON.stringify({
+					processes: [
+						{
+							role: "adapter-pidfd",
+							pid: child.pid,
+							cmd: "sleep",
+							startedAt: "2026-12-30T00:00:00Z",
+							startIdentity,
+						},
+					],
+				}),
+			);
+			const capability = openProcessOwnershipHandle(child.pid);
+			const supportsPidfd = capability !== undefined;
+			capability?.close();
+			if (supportsPidfd) {
+				const result = await runDown({
+					home,
+					log: () => {},
+					pollIntervalMs: 5,
+					stopTimeoutMs: 2_000,
+				});
+				expect(result.stoppedPids.map((proc) => proc.pid)).toEqual([child.pid]);
+				expect(result.retainedPids).toEqual([]);
+				expect(await child.exited).toBeGreaterThanOrEqual(0);
+				await expect(readFile(join(home, "up-pids.json"))).rejects.toMatchObject({ code: "ENOENT" });
+			} else {
+				await expect(runDown({ home, log: () => {} })).rejects.toThrow(/atomic pidfd process binding is unavailable/);
+				expect(() => process.kill(child.pid, 0)).not.toThrow();
+			}
+		} finally {
+			try {
+				child.kill("SIGKILL");
+			} catch {
+				// Already exited.
+			}
+			await child.exited.catch(() => {});
+		}
+	});
+
+	test("does not terminate already-tracked children when interrupted after PID registration", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-post-register-sigint-"));
+		const binDir = await mkdtemp(join(tmpdir(), "gajaeway-up-post-register-sigint-bin-"));
+		tempDirs.push(home, binDir);
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		await mkdir(join(home, "workspace"), { recursive: true });
+		await writeFile(join(home, "workspace", "SOUL.md"), "# Existing\n");
+		const startedPidsPath = join(home, "started-pids.txt");
+		await writeFile(
+			join(binDir, "gajaeway-gateway"),
+			`#!/bin/sh\nprintf '%s=%s\\n' "$1" "$$" >> "$GAJAEWAY_UP_TEST_PID_FILE_PATH"\nexec sleep 30\n`,
+			{ mode: 0o755 },
+		);
+		const fixture = Bun.spawn(
+			[
+				process.execPath,
+				join(import.meta.dir, "fixtures", "up-interrupt-fixture.ts"),
+				home,
+				binDir,
+				"after-registration",
+			],
+			{
+				env: { ...process.env, GAJAEWAY_UP_TEST_PID_FILE_PATH: startedPidsPath },
+				stdin: "ignore",
+				stdout: "ignore",
+				stderr: "pipe",
+			},
+		);
+		let trackedPids: number[] = [];
+		try {
+			for (let attempt = 0; attempt < 300; attempt++) {
+				const raw = await readFile(join(home, "up-pids.json"), "utf8").catch(() => "");
+				if (raw.length > 0) {
+					const saved = JSON.parse(raw) as { processes?: Array<{ role?: string; pid?: number }> };
+					const roles = new Set((saved.processes ?? []).map((proc) => proc.role));
+					if (roles.has("broker") && roles.has("daemon")) {
+						trackedPids = (saved.processes ?? [])
+							.map((proc) => proc.pid)
+							.filter((pid): pid is number => typeof pid === "number" && pid > 1);
+						break;
+					}
+				}
+				await Bun.sleep(10);
+			}
+			if (trackedPids.length < 2) {
+				const stderr = await new Response(fixture.stderr).text();
+				throw new Error(`fixture did not register broker/daemon: ${stderr}`);
+			}
+			fixture.kill("SIGINT");
+			const exitCode = await fixture.exited;
+			expect(exitCode === null || exitCode === 130).toBe(true);
+			for (const pid of trackedPids) {
+				expect(() => process.kill(pid, 0)).not.toThrow();
+			}
+		} finally {
+			for (const pid of trackedPids) {
+				try {
+					process.kill(pid, "SIGKILL");
+				} catch {
+					// Already exited.
+				}
+			}
+			fixture.kill("SIGKILL");
+			await fixture.exited.catch(() => {});
+		}
+	});
+
+	test("fails closed before graceful shutdown when no ownership handle is available", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-preflight-fail-closed-"));
+		tempDirs.push(home);
+		const socketPath = join(home, "gateway.sock");
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy", socketPath }));
+		await writeFile(
+			join(home, "up-pids.json"),
+			JSON.stringify({
+				processes: [
+					{
+						role: "daemon",
+						pid: 94_001,
+						cmd: "gajaeway-gateway",
+						startedAt: "2026-12-30T00:00:00Z",
+						startIdentity: "seam:daemon",
+						socket: socketPath,
+					},
+				],
+			}),
+		);
+		let shutdownCalls = 0;
+		await expect(
+			runDown({
+				home,
+				shutdownGateway: async () => {
+					shutdownCalls++;
+					return true;
+				},
+				verifyProcess: () => true,
+				openProcessOwnershipHandle: () => undefined,
+				log: () => {},
+			}),
+		).rejects.toThrow(/atomic pidfd process binding is unavailable/);
+		expect(shutdownCalls).toBe(0);
+	});
+
+	test("releases the owned handle and reports termination failure when rollback cannot confirm child exit", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-terminate-fail-"));
+		const binDir = await mkdtemp(join(tmpdir(), "gajaeway-up-terminate-fail-bin-"));
+		tempDirs.push(home, binDir);
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		await mkdir(join(home, "workspace"), { recursive: true });
+		await writeFile(join(home, "workspace", "SOUL.md"), "# Existing\n");
+		await writeFile(join(binDir, "gajaeway-gateway"), "#!/bin/sh\n", { mode: 0o755 });
+		await mkdir(join(home, "up-pids.json"), { recursive: true });
+
+		const events: string[] = [];
+		await expect(
+			runUp(["--bin-dir", binDir], {
+				home,
+				brokerSettleMs: 0,
+				pollIntervalMs: 1,
+				timeoutMs: 50,
+				sleep: async () => {},
+				log: () => {},
+				probeGateway: async () => false,
+				readProcessStartIdentity: (pid) => `seam:${pid}`,
+				spawnDetached: () => {
+					events.push("spawn");
+					return fakeSpawned(98_003, {
+						onTerminate: async () => {
+							events.push("terminate-attempt");
+							// Let the best-effort tracking retry succeed after the initial persist failed.
+							await rm(join(home, "up-pids.json"), { recursive: true, force: true });
+							throw new Error("exit unconfirmed");
+						},
+						onRelease: () => {
+							events.push("release");
+						},
+					});
+				},
+			}),
+		).rejects.toThrow(/termination failed: exit unconfirmed/);
+		expect(events).toEqual(["spawn", "terminate-attempt", "release"]);
+		const saved = JSON.parse(await readFile(join(home, "up-pids.json"), "utf8")) as {
+			processes: Array<{ role: string; pid: number; startIdentity?: string }>;
+		};
+		expect(saved.processes).toHaveLength(1);
+		expect(saved.processes[0]).toMatchObject({
+			role: "broker",
+			pid: 98_003,
+			startIdentity: "seam:98003",
+		});
+	});
+
+	test("treats a socket that accepts but fails negotiation as live and unready instead of spawning", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-negotiation-live-"));
+		tempDirs.push(home);
+		const socketPath = join(home, "gateway.sock");
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy", socketPath }));
+		await mkdir(join(home, "workspace"), { recursive: true });
+		await writeFile(join(home, "workspace", "SOUL.md"), "# Existing\n");
+		const listener = Bun.listen({
+			unix: socketPath,
+			socket: {
+				open(socket) {
+					socket.end();
+				},
+				data() {},
+			},
+		});
+		try {
+			const spawned: UpSpawnSpec[] = [];
+			await expect(
+				runUp([], {
+					home,
+					timeoutMs: 20,
+					pollIntervalMs: 1,
+					sleep: async () => {},
+					log: () => {},
+					spawnDetached: (spec) => {
+						spawned.push(spec);
+						return fakeSpawned(99_300);
+					},
+				}),
+			).rejects.toThrow(/gateway is running but not ready \(readiness\.ready=false\)/);
+			expect(spawned).toEqual([]);
+		} finally {
+			listener.stop(true);
+		}
+	});
+
+	test("closes preflight ownership handles when process verification throws", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-preflight-throw-"));
+		tempDirs.push(home);
+		await writeFile(
+			join(home, "up-pids.json"),
+			JSON.stringify({
+				processes: [
+					{
+						role: "broker",
+						pid: 94_100,
+						cmd: "gajaeway-gateway",
+						startedAt: "2026-12-30T00:00:00Z",
+						startIdentity: "seam:broker",
+					},
+				],
+			}),
+		);
+		let closed = 0;
+		await expect(
+			runDown({
+				home,
+				log: () => {},
+				openProcessOwnershipHandle: () => ({
+					signal: () => true,
+					close: () => {
+						closed++;
+					},
+				}),
+				verifyProcess: () => {
+					throw new Error("verification exploded");
+				},
+			}),
+		).rejects.toThrow("verification exploded");
+		expect(closed).toBe(1);
 	});
 });

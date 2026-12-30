@@ -72,6 +72,8 @@ Make sure Antigravity CLI (`agy` ≥ 1.6.0) is installed and signed in (`agy mod
 
 > **Heads up:** Default `dmPolicy` is `allowlist` (pass your user ID during setup so DMs work). Group channels answer mentions/replies by default. Verify anytime with `gajaeway status`, test locally with `gajaeway chat`, or stop the stack with `gajaeway down`. See the [Deployment Guide](docs/deployment.md) for Discord (**Message Content Intent**) and Telegram steps.
 
+> **Stopping the stack:** `gajaeway down` binds each verified PID to a Linux `pidfd` before sending signals so a reused PID can never be signaled. On platforms without `pidfd` (including macOS), `down` fails closed before stopping anything; use the installed `launchd`/service manager or stop the broker, daemon, and adapters manually there.
+
 ---
 
 ## Why gajae-way

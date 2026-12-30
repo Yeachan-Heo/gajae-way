@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { openSync } from "node:fs";
+import { closeSync, openSync } from "node:fs";
 import { access, chmod, constants as fsConstants, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
-import { tryLockFile } from "@gajae-gateway/home";
+import { openProcessOwnershipHandle, type ProcessOwnershipHandle, tryLockFile } from "@gajae-gateway/home";
 import { GajaewayClient } from "@gajae-gateway/sdk";
-import { effectiveGatewaySocketPath } from "./gateway-status";
+import { effectiveGatewaySocketPath, gatewaySocketAcceptsConnections } from "./gateway-status";
 import { enabledAdapters, type RunSetupOptions, runSetup, SETUP_ENGINES, type SetupEngine, SetupError } from "./setup";
 import { type RunSpawnOptions, runSpawn } from "./spawn";
 
@@ -32,6 +32,19 @@ export interface UpSpawnSpec {
 	readonly env: NodeJS.ProcessEnv;
 	readonly logPath: string;
 	readonly cwd: string;
+}
+
+export interface GatewayProbeState {
+	readonly live: boolean;
+	readonly ready: boolean;
+}
+
+export interface UpSpawnedProcess {
+	readonly pid: number;
+	/** Release the detached child only after its PID record is durably persisted. */
+	release(): void;
+	/** Terminate the child and confirm it exited; used when PID registration fails. */
+	terminate(): Promise<void>;
 }
 
 export interface TrackedUpProcess {
@@ -64,12 +77,12 @@ export interface UpOptions extends Omit<RunSetupOptions, "home"> {
 	readonly runSetupFn?: (args: readonly string[], options: RunSetupOptions) => Promise<void>;
 	/** Test seam for running employee spawn. */
 	readonly runSpawnFn?: (args: readonly string[], options: RunSpawnOptions) => Promise<unknown>;
-	/** Test seam for probing whether the gateway daemon socket is ready. */
-	readonly probeGateway?: (socketPath: string) => Promise<boolean>;
+	/** Test seam for probing whether the gateway daemon socket is live and ready. A boolean is treated as both live and ready. */
+	readonly probeGateway?: (socketPath: string) => Promise<GatewayProbeState | boolean> | GatewayProbeState | boolean;
 	/** Test seam for reading connected client names from `gateway.status` (undefined = evidence unavailable). */
 	readonly readConnectedClients?: (socketPath: string) => Promise<readonly string[] | undefined>;
-	/** Test seam for spawning detached background processes; returns the child PID when known. */
-	readonly spawnDetached?: (spec: UpSpawnSpec) => Promise<number | undefined> | number | undefined;
+	/** Test seam for spawning detached background processes; the handle stays owned until release() or terminate(). */
+	readonly spawnDetached?: (spec: UpSpawnSpec) => Promise<UpSpawnedProcess | undefined> | UpSpawnedProcess | undefined;
 	/** Test seam for reading an OS process start identity (used to detect PID reuse). */
 	readonly readProcessStartIdentity?: (pid: number) => Promise<string | undefined> | string | undefined;
 	/** Test seam for verifying a persisted PID still belongs to its recorded gajae-way process. */
@@ -92,8 +105,8 @@ export interface DownOptions {
 	readonly readProcessStartIdentity?: (pid: number) => Promise<string | undefined> | string | undefined;
 	/** Test seam for verifying a persisted PID still belongs to its recorded gajae-way process. */
 	readonly verifyProcess?: (proc: TrackedUpProcess) => Promise<boolean> | boolean;
-	/** Test seam for sending signals to tracked PIDs. */
-	readonly killPid?: (pid: number, signal: NodeJS.Signals) => void;
+	/** Test seam for opening process ownership handles used to bind verification and signaling. */
+	readonly openProcessOwnershipHandle?: (pid: number) => ProcessOwnershipHandle | undefined;
 	/** Max ms to wait for signaled processes to exit before retaining their PID records (default 30,000). */
 	readonly stopTimeoutMs?: number;
 	/** Poll interval while waiting for verified process exit (default 250ms). */
@@ -291,20 +304,38 @@ function prependPathDir(searchPath: string | undefined, dir: string): string {
 	return [dir, ...entries].join(delimiter);
 }
 
-async function defaultProbeGateway(socketPath: string): Promise<boolean> {
+export function gatewayProbeStateFromStatus(status: {
+	readonly readiness?: { readonly ready?: boolean };
+}): GatewayProbeState {
+	// A responding gateway is live even while its functional readiness is degraded
+	// (for example during a held restart drain); only readiness.ready=true is ready.
+	return { live: true, ready: status.readiness?.ready === true };
+}
+
+async function defaultProbeGateway(socketPath: string): Promise<GatewayProbeState> {
+	if (!(await gatewaySocketAcceptsConnections(socketPath))) return { live: false, ready: false };
+	let client: Awaited<ReturnType<typeof GajaewayClient.connectSocket>>;
 	try {
-		const client = await GajaewayClient.connectSocket(socketPath, {
+		client = await GajaewayClient.connectSocket(socketPath, {
 			requestTimeoutMs: 2_000,
 			negotiationTimeoutMs: 2_000,
 		});
-		try {
-			await client.status();
-			return true;
-		} finally {
-			await client.close();
-		}
 	} catch {
-		return false;
+		// The socket accepted a connection, so a failed handshake still means a live gateway.
+		return { live: true, ready: false };
+	}
+	try {
+		return gatewayProbeStateFromStatus(await client.status());
+	} catch {
+		// Connecting proves the socket answers, so a stalled or failed status request is a
+		// live-but-unready gateway (not permission to start a competing daemon).
+		return { live: true, ready: false };
+	} finally {
+		try {
+			await client.close();
+		} catch {
+			// The socket may already be closed after a failed status request.
+		}
 	}
 }
 
@@ -337,18 +368,76 @@ async function defaultReadConnectedClients(socketPath: string): Promise<readonly
 	}
 }
 
-function defaultSpawnDetached(spec: UpSpawnSpec): number | undefined {
+async function waitForChildExit(child: ReturnType<typeof Bun.spawn>, timeoutMs: number): Promise<boolean> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		return await Promise.race([
+			child.exited.then(() => true),
+			new Promise<boolean>((resolveTimeout) => {
+				timer = setTimeout(() => resolveTimeout(false), timeoutMs);
+			}),
+		]);
+	} finally {
+		if (timer !== undefined) clearTimeout(timer);
+	}
+}
+
+function defaultSpawnDetached(spec: UpSpawnSpec): UpSpawnedProcess | undefined {
 	const logFd = openSync(spec.logPath, "a", 0o600);
-	const child = Bun.spawn([spec.cmd, ...spec.args], {
-		cwd: spec.cwd,
-		env: spec.env,
-		stdin: "ignore",
-		stdout: logFd,
-		stderr: logFd,
-		detached: true,
-	});
-	child.unref();
-	return typeof child.pid === "number" && child.pid > 0 ? child.pid : undefined;
+	let logFdClosed = false;
+	const closeLogFd = () => {
+		if (logFdClosed) return;
+		logFdClosed = true;
+		closeSync(logFd);
+	};
+	try {
+		const child = Bun.spawn([spec.cmd, ...spec.args], {
+			cwd: spec.cwd,
+			env: spec.env,
+			stdin: "ignore",
+			stdout: logFd,
+			stderr: logFd,
+			detached: true,
+		});
+		if (typeof child.pid !== "number" || child.pid <= 0) {
+			closeLogFd();
+			return undefined;
+		}
+		const pid = child.pid;
+		let released = false;
+		let termination: Promise<void> | undefined;
+		return {
+			pid,
+			release() {
+				if (released) return;
+				released = true;
+				closeLogFd();
+				child.unref();
+			},
+			terminate() {
+				termination ??= (async () => {
+					closeLogFd();
+					try {
+						child.kill("SIGTERM");
+					} catch {
+						// Already exited or not signalable.
+					}
+					if (await waitForChildExit(child, 5_000)) return;
+					try {
+						child.kill("SIGKILL");
+					} catch {
+						// Already exited or not signalable.
+					}
+					if (await waitForChildExit(child, 2_000)) return;
+					throw new SetupError(`failed to terminate child pid=${pid} while rolling back PID registration`);
+				})();
+				return termination;
+			},
+		};
+	} catch (error) {
+		closeLogFd();
+		throw error;
+	}
 }
 
 const UP_PIDS_FILENAME = "up-pids.json";
@@ -585,10 +674,42 @@ async function defaultVerifyProcess(
 		if (binName.length > 0 && !cmdline.includes(binName)) return false;
 		if (proc.role === "broker" && !/\bbroker\b/.test(cmdline)) return false;
 		if (proc.role === "daemon" && !/\bdaemon\b/.test(cmdline)) return false;
-		return true;
+		// Recheck the start identity after the command sample so a PID reuse during the
+		// ps await cannot make the replacement look like the recorded process.
+		const identityAfterCommand = await readStartIdentity(proc.pid);
+		return identityAfterCommand === proc.startIdentity;
 	} catch {
 		return false;
 	}
+}
+
+/**
+ * Opens an ownership handle before verification so the handle pins the process
+ * identity through the later signal. Throws when a verified process cannot be
+ * bound, failing closed before any running process is asked to stop.
+ */
+async function openVerifiedProcessHandle(
+	proc: TrackedUpProcess,
+	verifyProcess: (proc: TrackedUpProcess) => Promise<boolean> | boolean,
+	openHandle: (pid: number) => ProcessOwnershipHandle | undefined,
+): Promise<ProcessOwnershipHandle | undefined> {
+	const handle = openHandle(proc.pid);
+	if (handle === undefined) {
+		if (await verifyProcess(proc)) {
+			throw new SetupError(
+				`refusing to signal ${proc.role} pid=${proc.pid}: atomic pidfd process binding is unavailable on ${process.platform}; stop the tracked process manually or use the installed service manager`,
+			);
+		}
+		return undefined;
+	}
+	try {
+		if (await verifyProcess(proc)) return handle;
+	} catch (error) {
+		handle.close();
+		throw error;
+	}
+	handle.close();
+	return undefined;
 }
 
 async function defaultShutdownGateway(socketPath: string): Promise<boolean> {
@@ -625,7 +746,12 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 	const env = options.env ?? process.env;
 	const cwd = options.cwd ?? process.cwd();
 	const sleep = options.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
-	const probeGateway = options.probeGateway ?? defaultProbeGateway;
+	const rawProbeGateway = options.probeGateway ?? defaultProbeGateway;
+	const probeGateway = async (socketPath: string): Promise<GatewayProbeState> => {
+		const result = await rawProbeGateway(socketPath);
+		if (typeof result === "boolean") return { live: result, ready: result };
+		return { live: result.live, ready: result.live && result.ready };
+	};
 	const readConnectedClients = options.readConnectedClients ?? defaultReadConnectedClients;
 	const spawnDetached = options.spawnDetached ?? defaultSpawnDetached;
 	const readStartIdentity = options.readProcessStartIdentity ?? readProcessStartIdentity;
@@ -644,6 +770,7 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 	const configPath = join(options.home, "config.json");
 	const soulPath = join(options.home, "workspace", "SOUL.md");
 	const logsDir = join(options.home, "logs");
+	let interruptedDuringRegistration: NodeJS.Signals | undefined;
 
 	// Hold the lifecycle lock across setup/spawn and launch so a concurrent `down` waits for
 	// this startup to finish (bounded by its lockTimeoutMs) instead of returning before the stack exists.
@@ -729,38 +856,184 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 			...(installedBinDir !== undefined ? { PATH: prependPathDir(env.PATH, installedBinDir) } : {}),
 		};
 		const existingTracked = await readTrackedPids(options.home);
-		const aliveByRole = new Map<string, TrackedUpProcess>();
+		const initialAliveByRole = new Map<string, TrackedUpProcess>();
 		let discardedStale = false;
 		for (const prev of existingTracked) {
 			if (await verifyProcess(prev)) {
-				aliveByRole.set(prev.role, prev);
+				initialAliveByRole.set(prev.role, prev);
 			} else {
 				discardedStale = true;
 			}
 		}
 
-		const gatewayHealthy = await probeGateway(socket);
-		// On a healthy gateway, preserve every existing PID record; only verified records
-		// count as running adapters. The restart path reconciles stale entries.
-		const trackedByRole: Map<string, TrackedUpProcess> = gatewayHealthy
-			? new Map(existingTracked.map((prev) => [prev.role, prev]))
+		let gatewayProbe = await probeGateway(socket);
+		// Revalidate the pre-probe snapshot: a recorded process may exit while the probe awaits.
+		const diedDuringProbe = new Set<string>();
+		const aliveByRole = new Map<string, TrackedUpProcess>();
+		for (const [role, proc] of initialAliveByRole) {
+			if (await verifyProcess(proc)) {
+				aliveByRole.set(role, proc);
+			} else {
+				diedDuringProbe.add(role);
+				discardedStale = true;
+			}
+		}
+		// On a live gateway, preserve existing PID records except roles that were verified
+		// alive before the probe and exited during it. Unreachable gateways rebuild from verified entries.
+		const trackedByRole: Map<string, TrackedUpProcess> = gatewayProbe.live
+			? new Map(existingTracked.filter((prev) => !diedDuringProbe.has(prev.role)).map((prev) => [prev.role, prev]))
 			: new Map(aliveByRole);
-		if (!gatewayHealthy && discardedStale) {
+		if (diedDuringProbe.size > 0 || (!gatewayProbe.live && discardedStale)) {
 			await persistTrackedPids(options.home, [...trackedByRole.values()]);
 		}
 
-		const recordTracked = async (role: string, pid: number, cmd: string): Promise<void> => {
-			const startIdentity = await readStartIdentity(pid);
-			const entry: TrackedUpProcess = {
-				role,
-				pid,
-				cmd,
-				startedAt: new Date().toISOString(),
-				...(startIdentity !== undefined ? { startIdentity } : {}),
+		if (gatewayProbe.live && !gatewayProbe.ready) {
+			// The socket answered, so the gateway is live (for example a held restart drain),
+			// but readiness.ready=false means new persona dispatches are blocked. Wait for readiness
+			// instead of reporting success or spawning a competing broker/daemon.
+			const drainDeadline = Date.now() + timeoutMs;
+			while (gatewayProbe.live && !gatewayProbe.ready && Date.now() < drainDeadline) {
+				await sleep(Math.min(pollIntervalMs, Math.max(1, drainDeadline - Date.now())));
+				gatewayProbe = await probeGateway(socket);
+			}
+			if (gatewayProbe.live && !gatewayProbe.ready) {
+				throw new SetupError(
+					`gateway is running but not ready (readiness.ready=false) within ${timeoutMs}ms; wait for its restart drain to finish or inspect ${join(logsDir, "daemon.log")}`,
+				);
+			}
+			if (!gatewayProbe.live) {
+				// The gateway disappeared while draining; reconcile tracking to verified processes only.
+				trackedByRole.clear();
+				for (const [role, proc] of aliveByRole) trackedByRole.set(role, proc);
+				await persistTrackedPids(options.home, [...trackedByRole.values()]);
+			}
+		}
+
+		const roleAlive = async (role: string): Promise<boolean> => {
+			const proc = aliveByRole.get(role);
+			if (!proc) return false;
+			if (await verifyProcess(proc)) return true;
+			aliveByRole.delete(role);
+			if (trackedByRole.get(role)?.pid === proc.pid) {
+				trackedByRole.delete(role);
+				await persistTrackedPids(options.home, [...trackedByRole.values()]);
+			}
+			return false;
+		};
+
+		// Revalidate every verified role after the awaited readiness probes before using
+		// it to suppress a launch or to report it as running.
+		for (const role of [...aliveByRole.keys()]) {
+			await roleAlive(role);
+		}
+
+		const registerSpawnedProcess = async (role: string, spawned: UpSpawnedProcess, cmd: string): Promise<void> => {
+			let interrupted: NodeJS.Signals | undefined;
+			let interruptionCleanup: Promise<void> | undefined;
+			let pendingPersist: Promise<void> | undefined;
+			let pendingEntry: TrackedUpProcess | undefined;
+			let rejectInterrupted: ((error: Error) => void) | undefined;
+			const interruptedPromise = new Promise<never>((_, reject) => {
+				rejectInterrupted = reject;
+			});
+			const signalHandlers: Array<[NodeJS.Signals, () => void]> = [];
+			const removeSignalHandlers = () => {
+				for (const [signal, handler] of signalHandlers) process.off(signal, handler);
+				signalHandlers.length = 0;
 			};
-			trackedByRole.set(role, entry);
-			aliveByRole.set(role, entry);
-			await persistTrackedPids(options.home, [...trackedByRole.values()]);
+			for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+				const handler = () => {
+					if (interrupted) return;
+					interrupted = signal;
+					interruptedDuringRegistration = signal;
+					interruptionCleanup = spawned.terminate();
+					interruptionCleanup.catch(() => {});
+					rejectInterrupted?.(
+						new SetupError(`gajaeway up interrupted by ${signal} while registering ${role} pid=${spawned.pid}`),
+					);
+				};
+				signalHandlers.push([signal, handler]);
+				process.on(signal, handler);
+			}
+			const raceInterruption = <T>(promise: Promise<T>): Promise<T> => Promise.race([promise, interruptedPromise]);
+			try {
+				const startIdentity = await raceInterruption(Promise.resolve(readStartIdentity(spawned.pid)));
+				if (startIdentity === undefined || startIdentity.length === 0) {
+					throw new SetupError(
+						`failed to read a stable start identity for ${role} pid=${spawned.pid}; refusing to leave an untracked child`,
+					);
+				}
+				if (interrupted) {
+					throw new SetupError(
+						`gajaeway up interrupted by ${interrupted} while registering ${role} pid=${spawned.pid}`,
+					);
+				}
+				const entry: TrackedUpProcess = {
+					role,
+					pid: spawned.pid,
+					cmd,
+					startedAt: new Date().toISOString(),
+					startIdentity,
+				};
+				pendingEntry = entry;
+				const nextTracked = new Map(trackedByRole);
+				nextTracked.set(role, entry);
+				pendingPersist = persistTrackedPids(options.home, [...nextTracked.values()]);
+				await raceInterruption(pendingPersist);
+				if (interrupted) {
+					throw new SetupError(
+						`gajaeway up interrupted by ${interrupted} while registering ${role} pid=${spawned.pid}`,
+					);
+				}
+				trackedByRole.set(role, entry);
+				aliveByRole.set(role, entry);
+				spawned.release();
+			} catch (error) {
+				const original = error instanceof Error ? error.message : String(error);
+				let terminationError: unknown;
+				try {
+					if (interrupted) {
+						await pendingPersist?.catch(() => {});
+						await (interruptionCleanup ?? spawned.terminate());
+						// Persist may have won the race with the interruption; overwrite it without the dead child.
+						await persistTrackedPids(options.home, [...trackedByRole.values()]).catch(() => {});
+					} else {
+						await spawned.terminate();
+					}
+				} catch (caught) {
+					terminationError = caught;
+				}
+				if (terminationError !== undefined && pendingEntry !== undefined) {
+					// The child may still be alive; keep the best-effort tracking record so a
+					// later `down` can verify and retry stopping it.
+					const nextTracked = new Map(trackedByRole);
+					nextTracked.set(role, pendingEntry);
+					await persistTrackedPids(options.home, [...nextTracked.values()]).catch(() => {});
+				}
+				// Always release the handle so a termination failure cannot leave the CLI's
+				// event loop pinned by an owned subprocess.
+				spawned.release();
+				if (terminationError !== undefined) {
+					interruptedDuringRegistration = undefined;
+					const termination = terminationError instanceof Error ? terminationError.message : String(terminationError);
+					const reason = interrupted ? `interrupted by ${interrupted}` : original;
+					throw new SetupError(
+						`failed to register ${role} pid=${spawned.pid}: ${reason}; termination failed: ${termination}`,
+					);
+				}
+				throw error;
+			} finally {
+				removeSignalHandlers();
+			}
+		};
+
+		const spawnTracked = async (role: string, cmd: string, spec: UpSpawnSpec): Promise<boolean> => {
+			const spawnResult = spawnDetached(spec);
+			// Avoid an unnecessary microtask between the production spawn and signal-handler install.
+			const spawned = spawnResult instanceof Promise ? await spawnResult : spawnResult;
+			if (spawned === undefined) return false;
+			await registerSpawnedProcess(role, spawned, cmd);
+			return true;
 		};
 
 		const recordSpawnedDaemonSocket = async (): Promise<void> => {
@@ -776,26 +1049,23 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 
 		const launchAdapter = async (adapter: string): Promise<boolean> => {
 			const role = `adapter-${adapter}`;
-			if (aliveByRole.has(role)) return true;
+			if (await roleAlive(role)) return true;
 			await ensureLogsDir();
 			const adapterBin = await resolveGajaewayBinary(`gajaeway-${adapter}`, {
 				binDir,
 				env,
 				execPath: options.execPath,
 			});
-			const adapterPid = await spawnDetached({
+			return spawnTracked(role, adapterBin, {
 				cmd: adapterBin,
 				args: [],
 				env: childEnv,
 				logPath: join(logsDir, `adapter-${adapter}.log`),
 				cwd,
 			});
-			if (adapterPid === undefined) return false;
-			await recordTracked(role, adapterPid, adapterBin);
-			return true;
 		};
 
-		if (gatewayHealthy) {
+		if (gatewayProbe.ready) {
 			log("✓ gajae-way is already running.");
 			const runningAdapters: string[] = [];
 			const startedAdapters: string[] = [];
@@ -804,7 +1074,7 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 			let statusLoaded = false;
 			for (const adapter of adapters) {
 				const role = `adapter-${adapter}`;
-				if (aliveByRole.has(role)) {
+				if (await roleAlive(role)) {
 					runningAdapters.push(adapter);
 					continue;
 				}
@@ -823,7 +1093,7 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 				// "Not connected" proves "not running" only for a stack this command started: an
 				// adapter run by another supervisor may be alive and reconnecting. Without that
 				// proof, or without a client census, refuse to risk a duplicate process.
-				if (connectedClients === undefined || !aliveByRole.has("daemon")) {
+				if (connectedClients === undefined || !(await roleAlive("daemon"))) {
 					unconfirmedAdapters.push(adapter);
 					continue;
 				}
@@ -848,49 +1118,60 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 		// Reconcile any surviving detached processes (e.g. broker/adapters still alive after a daemon crash)
 		// so restarting the stack never drops ownership or spawns duplicates of already-running roles.
 		log("Starting broker, gateway daemon, and adapters...");
-		if (!trackedByRole.has("broker")) {
-			const brokerPid = await spawnDetached({
+		if (!(await roleAlive("broker"))) {
+			await spawnTracked("broker", gatewayBinary, {
 				cmd: gatewayBinary,
 				args: ["broker"],
 				env: childEnv,
 				logPath: join(logsDir, "broker.log"),
 				cwd,
 			});
-			if (brokerPid !== undefined) {
-				await recordTracked("broker", brokerPid, gatewayBinary);
-			}
 			if (brokerSettleMs > 0) await sleep(brokerSettleMs);
 		}
 
 		let spawnedDaemon = false;
-		if (!trackedByRole.has("daemon")) {
-			const daemonPid = await spawnDetached({
-				cmd: gatewayBinary,
-				args: ["daemon"],
-				env: childEnv,
-				logPath: join(logsDir, "daemon.log"),
-				cwd,
-			});
-			if (daemonPid !== undefined) {
-				await recordTracked("daemon", daemonPid, gatewayBinary);
+		const spawnDaemon = async (): Promise<void> => {
+			if (
+				await spawnTracked("daemon", gatewayBinary, {
+					cmd: gatewayBinary,
+					args: ["daemon"],
+					env: childEnv,
+					logPath: join(logsDir, "daemon.log"),
+					cwd,
+				})
+			) {
 				spawnedDaemon = true;
 			}
+		};
+		if (!(await roleAlive("daemon"))) {
+			await spawnDaemon();
 		}
 
 		const deadline = Date.now() + timeoutMs;
 		let ready = false;
+		let lastProbe = gatewayProbe;
 		while (Date.now() <= deadline) {
-			if (await probeGateway(socket)) {
+			lastProbe = await probeGateway(socket);
+			if (lastProbe.ready) {
 				ready = true;
 				break;
+			}
+			// A daemon adopted from a previous run can exit during readiness polling; reconcile
+			// the dead record and replace it once instead of waiting on a vanished process.
+			if (!spawnedDaemon && trackedByRole.has("daemon") && !(await roleAlive("daemon"))) {
+				await spawnDaemon();
 			}
 			if (Date.now() >= deadline) break;
 			await sleep(Math.min(pollIntervalMs, Math.max(0, deadline - Date.now())));
 		}
 
 		if (!ready) {
+			const readinessDetail =
+				lastProbe.live && !lastProbe.ready
+					? "gateway responded but readiness.ready stayed false"
+					: "gateway daemon did not become ready";
 			throw new SetupError(
-				`gateway daemon did not become ready within ${timeoutMs}ms; inspect ${join(logsDir, "broker.log")} and ${join(logsDir, "daemon.log")} (run \`gajaeway down\` to clean up detached processes)`,
+				`${readinessDetail} within ${timeoutMs}ms; inspect ${join(logsDir, "broker.log")} and ${join(logsDir, "daemon.log")} (run \`gajaeway down\` to clean up detached processes)`,
 			);
 		}
 
@@ -921,7 +1202,11 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 
 		return { alreadyRunning: false, ranSetup, ranSpawn, adapters, logsDir, gatewayBinary };
 	} finally {
+		const interruptedSignal = interruptedDuringRegistration;
 		await lock.release();
+		if (interruptedSignal !== undefined && process.listenerCount(interruptedSignal) === 0) {
+			process.kill(process.pid, interruptedSignal);
+		}
 	}
 }
 
@@ -937,7 +1222,7 @@ export async function runDown(options: DownOptions): Promise<DownResult> {
 	const readStartIdentity = options.readProcessStartIdentity ?? readProcessStartIdentity;
 	const verifyProcess =
 		options.verifyProcess ?? ((proc: TrackedUpProcess) => defaultVerifyProcess(proc, readStartIdentity));
-	const killPid = options.killPid ?? ((pid: number, signal: NodeJS.Signals) => process.kill(pid, signal));
+	const openOwnershipHandle = options.openProcessOwnershipHandle ?? openProcessOwnershipHandle;
 	const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
 	const stopTimeoutMs = Math.max(0, options.stopTimeoutMs ?? DEFAULT_DOWN_STOP_TIMEOUT_MS);
 	const pollIntervalMs = Math.max(1, options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS);
@@ -946,26 +1231,50 @@ export async function runDown(options: DownOptions): Promise<DownResult> {
 		timeoutMs: options.lockTimeoutMs,
 		pollIntervalMs: options.lockPollIntervalMs,
 	});
+	const ownershipHandles = new Map<TrackedUpProcess, ProcessOwnershipHandle>();
+	const closeOwnershipHandles = () => {
+		for (const handle of ownershipHandles.values()) handle.close();
+		ownershipHandles.clear();
+	};
 	try {
 		const tracked = await readTrackedPids(options.home);
+		// Preflight every verified process before graceful shutdown or any signal so a
+		// platform without atomic process handles fails closed without mutating the stack.
+		for (const proc of tracked) {
+			const handle = await openVerifiedProcessHandle(proc, verifyProcess, openOwnershipHandle);
+			if (handle !== undefined) ownershipHandles.set(proc, handle);
+		}
 		const daemon = tracked.find((proc) => proc.role === "daemon");
 		// Only send graceful shutdown to the socket recorded for this up-managed verified daemon;
 		// an external service manager owns its gateway and is not shut down here.
 		const daemonOwnsSocket =
-			daemon?.socket !== undefined && resolve(daemon.socket) === resolve(socket) && (await verifyProcess(daemon));
+			daemon?.socket !== undefined &&
+			resolve(daemon.socket) === resolve(socket) &&
+			ownershipHandles.has(daemon) &&
+			(await verifyProcess(daemon));
 		const daemonStopped = daemonOwnsSocket ? await shutdownGateway(socket) : false;
 		const signaled: TrackedUpProcess[] = [];
 		const deadline = Date.now() + stopTimeoutMs;
 		const signalVerified = async (procs: readonly TrackedUpProcess[]): Promise<void> => {
 			for (const proc of procs) {
-				if (!(await verifyProcess(proc))) continue;
-				try {
-					killPid(proc.pid, "SIGTERM");
-					signaled.push(proc);
-				} catch (error) {
-					const code = (error as NodeJS.ErrnoException | undefined)?.code;
-					if (code !== "ESRCH") throw error;
+				const handle = ownershipHandles.get(proc);
+				if (handle === undefined) continue;
+				if (!(await verifyProcess(proc))) {
+					handle.close();
+					ownershipHandles.delete(proc);
+					continue;
 				}
+				if (!handle.signal("SIGTERM")) {
+					if (!(await verifyProcess(proc))) {
+						handle.close();
+						ownershipHandles.delete(proc);
+						continue;
+					}
+					throw new SetupError(`atomic signal failed for ${proc.role} pid=${proc.pid}`);
+				}
+				handle.close();
+				ownershipHandles.delete(proc);
+				signaled.push(proc);
 			}
 		};
 		// Wait for verified exit before dropping PID records so a following `up` cannot race a
@@ -1025,6 +1334,7 @@ export async function runDown(options: DownOptions): Promise<DownResult> {
 
 		return { daemonStopped, stoppedPids, retainedPids };
 	} finally {
+		closeOwnershipHandles();
 		await lock.release();
 	}
 }
