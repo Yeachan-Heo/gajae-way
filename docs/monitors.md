@@ -32,11 +32,11 @@ This restart-required boolean skips only default creation, not the monitor runti
 }
 ```
 
-`instruction` is the per-monitor execution instruction. The authoring prompt opens by telling the event session to do the work with its tools before replying, then gives the instruction as the `Task:` line, followed by the built-in maintenance guidance for its event types. The JSON `{eventId, note}` response contract comes last, and the note must report what was actually done and found with at least one concrete evidence marker not already in the event contract (a command result, changed-file path, commit SHA, issue/PR number, URL, or numeric result), not restate the task (#369, #632). The instruction is optional (at most 4000 characters); a monitor without one falls back to the built-in maintenance guidance, and with neither the prompt has no task line and the session only writes a receipt note. Write it as prose sentences, not a tag bundle: it reaches the authoring session verbatim.
+`instruction` is the per-monitor execution instruction. The authoring prompt opens by telling the event session to do the work with its tools before replying, then gives the instruction as the `Task:` line, followed by the built-in maintenance guidance for its event types. The JSON `{eventId, note, deliver}` response contract comes last: `deliver` is a required boolean and the note must report what was actually done and found with at least one concrete evidence marker not already in the event contract (a command result, changed-file path, commit SHA, issue/PR number, URL, or numeric result), not restate the task (#369, #632). `deliver:true` sends the note and requires a non-empty note that is not a silence marker; `deliver:false` records the full note in history (`authored_no_delivery`) and never sends it, so silence is data and never encoded as a `[SILENT]` marker in the note text. The instruction is optional (at most 4000 characters); a monitor without one falls back to the built-in maintenance guidance, and with neither the prompt has no task line and the session only writes a receipt note. Write it as prose sentences, not a tag bundle: it reaches the authoring session verbatim.
 
 For internal-only reporting, set `"publication":{"kind":"none"}` alongside `reportTo` on add or update. This prevents direct outbox admission and adapter delivery even with a configured `ownerTarget`. `reportTo` alone does not prevent publication. Use `{"kind":"owner"}` to select the configured owner or `{"kind":"target","target":{"origin": …}}` to bind a channel and optional `mentionUserIds`. Check `monitor list` for the effective mode. Legacy `channelTarget` selects target mode; clearing it selects owner mode, not none. Use one routing field per update.
 
-Destination and pings are typed fields, never part of the event type or the instruction. `channelTarget.origin` is where authored notes are delivered; `channelTarget.mentionUserIds` (Discord snowflakes or Slack `U…`/`W…` ids; other platforms reject it) are prefixed to every delivered note as `<@id>` by the gateway, so the author never has to remember who to ping. Optional `reportTo` identifies a chat or loopback conversation whose persona session should also receive each reportable authored note as a durable internal report. Silent outputs and contract-only echoes suppressed by channel delivery are not injected. This is context injection, not a chat delivery: it lets the conversation session know what the separate monitor session did, without posting another message to the channel. `reportTo` defaults to a chat or loopback `channelTarget.origin` and follows it as it changes; specify an origin to pin it, or set it to `null` for one-way delivery that never wakes a session. Monitor execution origins are not valid report targets. Keep `eventTypes` short, stable identifiers that are safe to group by.
+Destination and pings are typed fields, never part of the event type or the instruction. `channelTarget.origin` is where authored notes are delivered; `channelTarget.mentionUserIds` (Discord snowflakes or Slack `U…`/`W…` ids; other platforms reject it) are prefixed to every delivered note as `<@id>` by the gateway, so the author never has to remember who to ping. Optional `reportTo` identifies a chat or loopback conversation whose persona session should also receive each reportable authored note as a durable internal report. `deliver:false` notes and contract-only echoes suppressed by channel delivery are not injected. This is context injection, not a chat delivery: it lets the conversation session know what the separate monitor session did, without posting another message to the channel. `reportTo` defaults to a chat or loopback `channelTarget.origin` and follows it as it changes; specify an origin to pin it, or set it to `null` for one-way delivery that never wakes a session. Monitor execution origins are not valid report targets. Keep `eventTypes` short, stable identifiers that are safe to group by.
 
 `procedureFiles` (optional, at most 8) lists the procedure/doctrine files the monitor follows, relative to `$GAJAEWAY_HOME/workspace` (`memory/ops/...` reaches the memory corpus through the workspace link). The event-type session is long-lived and never re-reads files it saw at session start, so these files are re-read from disk at **every** firing and their current content goes into that firing's authoring prompt. A doctrine edit therefore takes effect on the very next firing, without a session roll or restart. Each file is inlined up to 24 KiB; a larger one is versioned and the session is told to read it from disk. Paths must stay inside the workspace (symlinks may resolve into the memory corpus only); a missing or escaping file is reported, not fatal.
 
@@ -122,7 +122,7 @@ The durable propagation path is:
 1. **Admitted** — persist the incoming event before work begins and emit its systematic event record.
 2. **Batched** — apply the monitor burst policy and assign a batch.
 3. **Session selected** — choose the monitor's declared-type session or its catch-all session.
-4. **Authored** — ask Gajae for exactly one note per event, persist each authored output, and atomically enqueue it as an internal report to `reportTo` when configured.
+4. **Authored** — ask Gajae for exactly one note and `deliver` decision per event, persist each authored output with that decision, and atomically enqueue it as an internal report to `reportTo` only when `deliver:true` and configured.
 5. **Memory queued** — create a durable `monitor-event` memory intent for the authored note.
 6. **Delivered** — when publication resolves to a destination, prepare and mark an outbound ledger delivery.
 7. **Reconciled** — startup and periodic reconciliation replays unfinished admitted, dispatched, or failed events, and repairs authored events missing their memory intent. A `failed` event is reclaimed on a backoff measured from its last failure — immediately, then after 10 minutes, 1 hour, 4 hours and 12 hours — so the five-attempt budget spans ~17 hours and a slot survives a multi-hour dispatch outage. Only after that does it land on the terminal `failed_no_retry`. A `session_busy`, `session_host_unavailable`, or `gateway_shutdown` failure is not evidence of a dispatch outage, so it is reclaimed on the next sweep without waiting out the backoff. `session_busy` and `session_host_unavailable` still count against the budget; `session_busy_stalled` (the bounded wait saw unchanged session progress) is tracked as its own evidence. It keeps ordinary backoff for manual runs, shared batches, operator resets and past-window slots. A single scheduled slot inside its protected window retries on the next sweep even with prior attempts. A `gateway_shutdown` failure caused by this gateway's own stop refunds its dispatch attempt so repeated supervisor restarts cannot push uninterrupted monitor work to `failed_no_retry` (#998).
@@ -205,7 +205,7 @@ The streak is strictly **consecutive** and strictly about the **current** sessio
 
 On a counted context-class failure the gateway asks for native compaction through `CompactionPort`, the single seam where compaction is requested. The default implementation reports `unavailable` and does nothing, because a fake success would disarm the safety net exactly when it is needed; the doc comment names the SDK `compaction.run` delegation as its wiring target. A context-failure roll fires only when consecutive context-class failures reach `monitorContextFailureRollThreshold` (default 2, restart-only) **and** the native-compaction request came back `unavailable`, `failed` or `skipped`. The reason is recorded as a structured code (`context_failures_native_compaction_unavailable` / `_failed` / `_skipped`) alongside the native-compaction result; the event row carries the `authoring_context_exhausted` failure code. Raw provider messages are never logged or persisted because they can carry secrets.
 
-A roll bumps the session epoch (fresh gjc session and idempotency key) and injects a compact digest into that session's first authoring prompt: the monitor's standing instruction plus its most recent authored notes, each clipped and the whole digest capped. Notes that ended `contract_unmet`, silent notes, and notes that only restate the instruction or event type are left out, so a fresh session never starts from an echo it would copy. The digest is pure text assembly — no model call — so a roll never costs a turn. Continuity is carried by the digest, not by the discarded transcript.
+A roll bumps the session epoch (fresh gjc session and idempotency key) and injects a compact digest into that session's first authoring prompt: the monitor's standing instruction plus its most recent authored notes, each clipped and the whole digest capped. Notes that ended `contract_unmet`, `deliver:false` notes, and notes that only restate the instruction or event type are left out, so a fresh session never starts from an echo it would copy. The digest is pure text assembly — no model call — so a roll never costs a turn. Continuity is carried by the digest, not by the discarded transcript.
 
 The digest handoff survives bind failure, gateway restart, and later epoch changes until the first answered turn on the live epoch.
 
@@ -394,16 +394,17 @@ from a manually supplied source. Webhook producers also supply bounds explicitly
 failure references, remaining ranges and recovery claims in `monitor.inspect.coverage`.
 On startup and each reconciliation sweep, a terminal successful event for the
 same monitor and event type subtracts only its explicitly declared range. Partial
-coverage splits the remainder. A successful unrelated poll, elapsed time and
-`[SILENT]` alone do not resolve a gap. A routine `[SILENT]` or blank success is
-not a failure and creates no gap; a bounded poll without a delivery target must
-persist a nonempty, non-silent note to count as coverage evidence. Reconciling
-a terminal silent or blank `authored_no_delivery` result waives its own pending
-interval as routine success without evidence: it removes that entry from
-pending (including entries persisted before upgrade), so `monitor.inspect`
-shows no obligation for it and `monitor.remove` is not blocked by it. A silent
-or blank result never closes an existing gap, and a gap already materialized
-before upgrade remains an obligation until resolved with evidence.
+coverage splits the remainder. A successful unrelated poll, elapsed time and a
+`deliver:false` result alone do not resolve a gap. A routine `deliver:false`
+answer is not a failure and creates no gap; a bounded poll without a delivery
+target must record `deliver:true` with a substantive note to count as coverage
+evidence. Reconciling a terminal `authored_no_delivery` result with stored
+`deliver:false` waives its own pending interval as routine success without
+evidence: it removes that entry from pending (including entries persisted
+before upgrade), so `monitor.inspect` shows no obligation for it and
+`monitor.remove` is not blocked by it. A `deliver:false` result never closes an
+existing gap, and a gap already materialized before upgrade remains an
+obligation until resolved with evidence.
 No recovery action or external side effect is replayed by coverage accounting.
 
 Previously reconciled successes also count against later gaps of the same type.
@@ -433,8 +434,7 @@ retry-budget columns on base-stamped schema-65 databases, schema 68 records
 human/bot provenance for conversation context rows, schema 69 records a durable adapter handoff fence
 on `deliveries` (`handed_off`) so a confirmed requester-answer replacement distinguishes never-handed-off
 deliveries (safe to supersede) from post-handoff expiry (ambiguous, possibly already visible in the channel),
-schema 70 adds nullable `monitors.canonical_repository` for canonical `owner/repo` monitor scope, and rollback requires restoring
-the corresponding pre-upgrade database.
+schema 70 adds nullable `monitors.canonical_repository` for canonical `owner/repo` monitor scope, schema 74 adds nullable `authored_outputs.deliver` and backfills legacy rows from their pre-decision note rule so runtime paths use the stored decision, and rollback requires restoring the corresponding pre-upgrade database.
 
 The socket RPC `monitor.coverage.resolve` accepts `monitorId`, `claimId`,
 `from`, `to`, and an `evidence` reference. It journals `actor=socket-peer`, rejects

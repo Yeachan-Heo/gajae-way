@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type ChatMessagePayload, type OriginRef, originKey } from "@gajae-gateway/protocol";
+import { type ChatMessagePayload, isSilentOutput, type OriginRef, originKey } from "@gajae-gateway/protocol";
 import { DeliveryService } from "../src/delivery/delivery";
 import { MonitorPropagator } from "../src/monitors/propagate";
 import { MonitorRegistry } from "../src/monitors/registry";
@@ -42,7 +42,7 @@ test.each([
 			});
 			database.monitors.eventUpdate(tx, eventId, "dispatched");
 			database.monitors.eventAcquireLease(tx, eventId, "failed-owner", leaseId, 60_000);
-			database.monitors.authoredOutputCreate(tx, eventId, storedAnswer);
+			database.monitors.authoredOutputCreate(tx, eventId, storedAnswer, false);
 			expect(
 				database.monitors.eventFencedFail(
 					tx,
@@ -70,7 +70,7 @@ test.each([
 				respond: async (_sessionId, text) => {
 					prompts++;
 					return JSON.stringify(
-						eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "Unexpected fresh answer." })),
+						eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "Unexpected fresh answer.", deliver: true })),
 					);
 				},
 			}),
@@ -151,7 +151,7 @@ for (const recipient of ["channel", "owner"] as const) {
 					});
 					database.monitors.eventUpdate(tx, eventId, "dispatched");
 					database.monitors.eventAcquireLease(tx, eventId, "failed-owner", leaseId, 60_000);
-					database.monitors.authoredOutputCreate(tx, eventId, storedAnswer);
+					database.monitors.authoredOutputCreate(tx, eventId, storedAnswer, true);
 					expect(
 						database.monitors.eventFencedFail(
 							tx,
@@ -189,7 +189,9 @@ for (const recipient of ["channel", "owner"] as const) {
 						bind: async () => ({ sessionId: "monitor-session" }),
 						respond: async (_sessionId, text) => {
 							prompts++;
-							return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "[SILENT]" })));
+							return JSON.stringify(
+								eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "[SILENT]", deliver: false })),
+							);
 						},
 					}),
 					memory: { enqueueExistingId: (id: string) => memoryWakes.push(id) } as never,
@@ -288,7 +290,7 @@ test("a missing monitor terminalizes a saved answer before delivery admission", 
 				firedAt: new Date().toISOString(),
 			});
 			database.monitors.eventUpdate(tx, eventId, "failed");
-			database.monitors.authoredOutputCreate(tx, eventId, answer);
+			database.monitors.authoredOutputCreate(tx, eventId, answer, true);
 		});
 		for (let attempt = 0; attempt < 2; attempt++) {
 			await pipeline.reconcile();
@@ -333,8 +335,8 @@ test("delivery callback failure after in-flight stored-answer recovery preserves
 				respond: async (_sessionId, text) => {
 					const [event] = eventsFromPrompt(text);
 					if (!event) throw new Error("missing event");
-					database.transaction((tx) => database.monitors.authoredOutputCreate(tx, event.eventId, answer));
-					return JSON.stringify([{ eventId: event.eventId, note: "[SILENT]" }]);
+					database.transaction((tx) => database.monitors.authoredOutputCreate(tx, event.eventId, answer, true));
+					return JSON.stringify([{ eventId: event.eventId, note: "[SILENT]", deliver: false }]);
 				},
 			}),
 			memory: { enqueueExistingId: () => {} } as never,
@@ -402,7 +404,7 @@ test("a fresh authoring failure in a mixed batch preserves recovered pending del
 		const freshId = pipeline.submit(monitor.monitorId, "rollback.changed", { run: 2 });
 		// Persist the earlier answer while both events wait in the same burst window.
 		database.transaction((tx) => {
-			database.monitors.authoredOutputCreate(tx, recoveredId, answer);
+			database.monitors.authoredOutputCreate(tx, recoveredId, answer, true);
 			database.monitors.eventUpdate(tx, recoveredId, "failed");
 		});
 		for (let attempt = 0; attempt < 400; attempt++) {
@@ -475,7 +477,7 @@ test.each([
 				firedAt: new Date().toISOString(),
 			});
 			database.monitors.eventUpdate(tx, eventId, "dispatched");
-			database.monitors.authoredOutputCreate(tx, eventId, instruction);
+			database.monitors.authoredOutputCreate(tx, eventId, instruction, true);
 			if (stage === "failed") {
 				database.monitors.eventAcquireLease(tx, eventId, "failed-owner", leaseId, 60_000);
 				expect(
@@ -502,7 +504,9 @@ test.each([
 				bind: async () => ({ sessionId: "monitor-session" }),
 				respond: async (_sessionId, text) => {
 					prompts++;
-					return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "[SILENT]" })));
+					return JSON.stringify(
+						eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "[SILENT]", deliver: false })),
+					);
 				},
 			}),
 			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
@@ -583,8 +587,12 @@ test.each([
 			respond: async (_sessionId, text) => {
 				prompts++;
 				if (stage === "failed" && prompts === 1)
-					return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: realAnswer })));
-				return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "[SILENT]" })));
+					return JSON.stringify(
+						eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: realAnswer, deliver: true })),
+					);
+				return JSON.stringify(
+					eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "[SILENT]", deliver: false })),
+				);
 			},
 		});
 		pipeline = new MonitorPropagator({
@@ -611,7 +619,7 @@ test.each([
 					payloadJson: JSON.stringify({ run: 1 }),
 					firedAt: new Date().toISOString(),
 				});
-				database.monitors.authoredOutputCreate(tx, eventId, realAnswer);
+				database.monitors.authoredOutputCreate(tx, eventId, realAnswer, true);
 				database.monitors.eventUpdate(tx, eventId, "authored");
 			});
 			expect(database.memory.coversEvent(eventId)).toBe(false);
@@ -739,7 +747,9 @@ async function staleDispatchRaceCase(
 			prompts.push(text);
 			const note = sessionAnswers[Math.min(answerIndex, sessionAnswers.length - 1)];
 			answerIndex++;
-			return JSON.stringify(eventsFromPrompt(text).map(({ eventId: id }) => ({ eventId: id, note })));
+			return JSON.stringify(
+				eventsFromPrompt(text).map(({ eventId: id }) => ({ eventId: id, note, deliver: !isSilentOutput(note ?? "") })),
+			);
 		},
 	});
 	const deliveredTexts: string[] = [];
@@ -791,7 +801,7 @@ async function staleDispatchRaceCase(
 	// is exactly the ordering that reaches the rejection below: when the stale
 	// attempt resumes, its persisted-output guard (authorFenced) fails while
 	// its lease is still valid, so only the in-loop recovery can rescue the row.
-	database.transaction((tx) => database.monitors.authoredOutputCreate(tx, eventId, storedAnswer));
+	database.transaction((tx) => database.monitors.authoredOutputCreate(tx, eventId, storedAnswer, true));
 	expect(database.monitors.authoredOutput(eventId)).toBe(storedAnswer);
 
 	// The stale attempt's session now answers. Its persistence attempt is
@@ -955,7 +965,9 @@ test("a row claimed with persisted output recovers without a fresh authoring tur
 			bind: async () => ({ sessionId: "monitor-session" }),
 			respond: async (_sessionId, text) => {
 				prompts.push(text);
-				return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "[SILENT]" })));
+				return JSON.stringify(
+					eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "[SILENT]", deliver: false })),
+				);
 			},
 		});
 		const pipeline = new MonitorPropagator({
@@ -982,7 +994,7 @@ test("a row claimed with persisted output recovers without a fresh authoring tur
 		// at claim time.
 		const ownerLease = `lease-${crypto.randomUUID()}`;
 		database.transaction((tx) => {
-			database.monitors.authoredOutputCreate(tx, eventId, storedAnswer);
+			database.monitors.authoredOutputCreate(tx, eventId, storedAnswer, true);
 			database.monitors.eventAcquireLease(tx, eventId, "owner-gen", ownerLease, 60_000);
 		});
 		database.transaction((tx) => {
@@ -1069,7 +1081,9 @@ test("a throwing claim-time recovery callback releases every batch lease and pre
 				bind: async () => ({ sessionId: "monitor-session" }),
 				respond: async (_sessionId, text) => {
 					prompts.push(eventsFromPrompt(text).map(({ eventId }) => eventId));
-					return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "[SILENT]" })));
+					return JSON.stringify(
+						eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "[SILENT]", deliver: false })),
+					);
 				},
 			}),
 			memory: { enqueueExistingId: () => {} } as never,
@@ -1083,7 +1097,7 @@ test("a throwing claim-time recovery callback releases every batch lease and pre
 		const recoveredId = pipeline.submit(monitor.monitorId, "rollback.changed", { run: 1 });
 		const freshId = pipeline.submit(monitor.monitorId, "rollback.changed", { run: 2 });
 		database.transaction((tx) => {
-			database.monitors.authoredOutputCreate(tx, recoveredId, answer);
+			database.monitors.authoredOutputCreate(tx, recoveredId, answer, true);
 			database.monitors.eventUpdate(tx, recoveredId, "failed");
 		});
 		for (let attempt = 0; attempt < 400; attempt++) {
@@ -1146,7 +1160,7 @@ test("reconcile retires the saved pointer left by a crash after authored output 
 				firedAt: new Date(now).toISOString(),
 			});
 			database.monitors.eventUpdate(tx, eventId, "authored");
-			database.monitors.authoredOutputCreate(tx, eventId, storedAnswer);
+			database.monitors.authoredOutputCreate(tx, eventId, storedAnswer, true);
 			database.core.metaSet(pointerKey, pointer);
 		});
 		const prompts: string[] = [];
@@ -1159,7 +1173,9 @@ test("reconcile retires the saved pointer left by a crash after authored output 
 				bind: async () => ({ sessionId: "monitor-session" }),
 				respond: async (_sessionId, text) => {
 					prompts.push(text);
-					return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "[SILENT]" })));
+					return JSON.stringify(
+						eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "[SILENT]", deliver: false })),
+					);
 				},
 			}),
 			memory: { enqueueExistingId: () => {} } as never,
@@ -1221,7 +1237,7 @@ test("stored-output recovery retires only the recovered event's pointer and pres
 				firedAt: new Date(now - 1_000).toISOString(),
 			});
 			database.monitors.eventUpdate(tx, recoveredId, "authored");
-			database.monitors.authoredOutputCreate(tx, recoveredId, storedAnswer);
+			database.monitors.authoredOutputCreate(tx, recoveredId, storedAnswer, true);
 			database.core.metaSet(`monitor_authoring_turn:${recoveredId}`, sharedPointer);
 
 			// The sibling in the same captured batch never persisted output and is
@@ -1245,7 +1261,9 @@ test("stored-output recovery retires only the recovered event's pointer and pres
 				bind: async () => ({ sessionId: "monitor-session" }),
 				respond: async (_sessionId, text) => {
 					prompts.push(text);
-					return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "[SILENT]" })));
+					return JSON.stringify(
+						eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "[SILENT]", deliver: false })),
+					);
 				},
 			}),
 			memory: { enqueueExistingId: () => {} } as never,

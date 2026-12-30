@@ -1,5 +1,5 @@
 import type { Database, SQLQueryBindings } from "bun:sqlite";
-import { type OriginRef, originKey, validateOriginRef } from "@gajae-gateway/protocol";
+import { isSilentOutput, type OriginRef, originKey, validateOriginRef } from "@gajae-gateway/protocol";
 import {
 	LANE_JOB_SCHEMA_VERSION,
 	type LaneJobRecord,
@@ -23,7 +23,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 73;
+export const LATEST_SCHEMA_VERSION = 74;
 
 type RetainedLaneReport = NonNullable<LaneJobRecord["retainedReports"]>[number];
 
@@ -2334,6 +2334,36 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(73, new Date().toISOString());
+		});
+	}
+	if (current < 74) {
+		// Persist the authoring deliver/don't-deliver decision with the output. Legacy
+		// rows predate the field, so backfill them once using the exact pre-decision
+		// rule they were written under (blank or silence-marker note means no delivery).
+		// Runtime paths never re-derive this from text after migration.
+		host.withTransaction(() => {
+			const columns = new Set(
+				host.database
+					.statement<{ name: string }>("PRAGMA table_info(authored_outputs)")
+					.all()
+					.map((row) => row.name),
+			);
+			if (columns.size > 0) {
+				if (!columns.has("deliver")) host.database.execute("ALTER TABLE authored_outputs ADD COLUMN deliver INTEGER");
+				const legacy = host.database
+					.statement<{ event_id: string; output_text: string }>(
+						"SELECT event_id, output_text FROM authored_outputs WHERE deliver IS NULL",
+					)
+					.all();
+				const update = host.database.statement("UPDATE authored_outputs SET deliver = ? WHERE event_id = ?");
+				for (const row of legacy) {
+					const deliver = row.output_text.trim() !== "" && !isSilentOutput(row.output_text) ? 1 : 0;
+					update.run(deliver, row.event_id);
+				}
+			}
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(74, new Date().toISOString());
 		});
 	}
 }

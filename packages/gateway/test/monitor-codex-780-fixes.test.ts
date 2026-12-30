@@ -53,6 +53,7 @@ async function reviewFixture(burstPolicy: "serialize" | "coalesce" = "serialize"
 								: control.response === "failure"
 									? instruction
 									: "The monitor found new deployment evidence.",
+							deliver: !control.silent.has(match[1] ?? ""),
 						})),
 					),
 				},
@@ -553,7 +554,7 @@ test("fix #2: escalation payload includes deliveryId (issue #780, codex finding 
 				return {
 					workerOutput: {
 						status: "proven",
-						text: JSON.stringify([{ eventId, note: instruction }]),
+						text: JSON.stringify([{ eventId, note: instruction, deliver: true }]),
 					},
 				} as never;
 			},
@@ -628,7 +629,7 @@ test("fix #3: per-origin failure counting across multiple event types (issue #78
 				return {
 					workerOutput: {
 						status: "proven",
-						text: JSON.stringify([{ eventId, note }]),
+						text: JSON.stringify([{ eventId, note, deliver: true }]),
 					},
 				} as never;
 			},
@@ -805,7 +806,7 @@ test("fix #4: escalation persistence ordering is correct (issue #780, codex find
 				return {
 					workerOutput: {
 						status: "proven",
-						text: JSON.stringify([{ eventId, note: instruction }]),
+						text: JSON.stringify([{ eventId, note: instruction, deliver: true }]),
 					},
 				} as never;
 			},
@@ -937,7 +938,11 @@ test("failure streaks and delivery confirmation keep the event's admitted origin
 					workerOutput: {
 						status: "proven",
 						text: JSON.stringify([
-							{ eventId, note: response === "failure" ? instruction : "The monitor found new deployment evidence." },
+							{
+								eventId,
+								note: response === "failure" ? instruction : "The monitor found new deployment evidence.",
+								deliver: true,
+							},
 						]),
 					},
 				} as never;

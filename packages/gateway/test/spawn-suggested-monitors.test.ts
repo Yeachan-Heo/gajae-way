@@ -64,7 +64,10 @@ test("suggested backlog.watch and maintenance monitor specs deliver repository a
 					const marker = "entry per event: ";
 					const payload = input.text.slice(input.text.lastIndexOf(marker) + marker.length);
 					const events = JSON.parse(payload) as Array<{ eventId: string }>;
-					scripted.complete(input.opRef, JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "recorded" }))));
+					scripted.complete(
+						input.opRef,
+						JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "recorded", deliver: true }))),
+					);
 				},
 			});
 			const pipeline = new MonitorPropagator({

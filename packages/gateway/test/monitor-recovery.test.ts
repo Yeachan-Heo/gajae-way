@@ -125,7 +125,9 @@ function recordFailure(
 }
 
 function createOutput(db: Store, eventId: string, output: string): void {
-	db.transaction((tx) => db.monitors.authoredOutputCreate(tx, eventId, output));
+	db.transaction((tx) =>
+		db.monitors.authoredOutputCreate(tx, eventId, output, output.trim() !== "" && !output.includes("[SILENT]")),
+	);
 }
 
 function recordPromptBusyRefusal(db: Store, sessionId: string, opRef: string): void {
@@ -228,7 +230,12 @@ test("below-limit persisted replay waits behind an active shared read and scopes
 	const eventId = seedEvent(db, monitor.monitorId, "batched", "persisted-batch");
 	const opRef = "persisted-authoring-turn";
 	db.core.metaSet(`monitor_authoring_turn:${eventId}`, JSON.stringify({ sessionId: "s1", opRef, eventIds: [eventId] }));
-	sessionPort.seedOperation(opRef, "s1", "terminal_ok", JSON.stringify([{ eventId, note: "recovered" }]));
+	sessionPort.seedOperation(
+		opRef,
+		"s1",
+		"terminal_ok",
+		JSON.stringify([{ eventId, note: "recovered", deliver: true }]),
+	);
 	const controls: boolean[] = [];
 	const bind = sessionPort.bind.bind(sessionPort);
 	sessionPort.bind = async (input) => {
@@ -486,7 +493,7 @@ describe("monitor crash-boundary state machine", () => {
 			monitor,
 			database: db,
 		} = await harness(async (_id, text) =>
-			JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "authored note" }))),
+			JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "authored note", deliver: true }))),
 		);
 		const eventId = propagator.submit(monitor.monitorId, "memory.canonicalize", { at: "now" });
 		for (let attempt = 0; attempt < 100 && stage(db, eventId) !== "authored_no_delivery"; attempt++)
@@ -503,7 +510,9 @@ describe("monitor crash-boundary state machine", () => {
 			database: db,
 		} = await harness(async (_id, text) => {
 			turns++;
-			return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: `note ${turns}` })));
+			return JSON.stringify(
+				eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: `note ${turns}`, deliver: true })),
+			);
 		});
 		const stranded = seedEvent(db, monitor.monitorId, "batched", crypto.randomUUID());
 		await propagator.reconcile();
@@ -522,7 +531,7 @@ describe("monitor crash-boundary state machine", () => {
 			database: db,
 			sessionPort,
 		} = await harness(async (_id, text) =>
-			JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "recovered" }))),
+			JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "recovered", deliver: true }))),
 		);
 		const stranded = seedEvent(db, monitor.monitorId, "dispatched", crypto.randomUUID());
 		await propagator.reconcile();
@@ -790,7 +799,7 @@ describe("monitor crash-boundary state machine", () => {
 
 	test("authored + confirmed delivery → delivered; failure keeps it authored", async () => {
 		const { monitor, database: db } = await harness(async (_id, text) =>
-			JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "note" }))),
+			JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "note", deliver: true }))),
 		);
 		const batchId = crypto.randomUUID();
 		const eventId = seedEvent(db, monitor.monitorId, "authored", batchId);
@@ -830,7 +839,8 @@ describe("monitor crash-boundary state machine", () => {
 			monitor,
 			database: db,
 		} = await harness(
-			async (_id, text) => JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "[SILENT]" }))),
+			async (_id, text) =>
+				JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "[SILENT]", deliver: false }))),
 			{ ownerTarget: { origin: { platform: "loopback", kind: "loopback", conversationId: "loopback" } } },
 		);
 		const eventId = propagator.submit(monitor.monitorId, "memory.canonicalize", { at: "now" });
@@ -877,7 +887,7 @@ describe("monitor crash-boundary state machine", () => {
 			monitor,
 			database: db,
 		} = await harness(async (_id, text) =>
-			JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "no target note" }))),
+			JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "no target note", deliver: true }))),
 		);
 		const eventId = propagator.submit(monitor.monitorId, "memory.canonicalize", { at: "now" });
 		for (let attempt = 0; attempt < 100 && stage(db, eventId) !== "authored_no_delivery"; attempt++)
@@ -1069,7 +1079,9 @@ describe("monitor crash-boundary state machine", () => {
 		).toThrow();
 	});
 	test("failed protocol response recovery exposes first failure latency and attempts", async () => {
-		const invalidResponse = JSON.stringify([{ eventId: "untrusted-event-id", note: "untrusted response text" }]);
+		const invalidResponse = JSON.stringify([
+			{ eventId: "untrusted-event-id", note: "untrusted response text", deliver: true },
+		]);
 		let turns = 0;
 		const {
 			propagator,
@@ -1079,7 +1091,9 @@ describe("monitor crash-boundary state machine", () => {
 			async (_id, text) => {
 				turns++;
 				if (turns === 1) return invalidResponse;
-				return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "recovered" })));
+				return JSON.stringify(
+					eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "recovered", deliver: true })),
+				);
 			},
 			{ ownerTarget: { origin: { platform: "loopback", kind: "loopback", conversationId: "loopback" } } },
 		);
@@ -1120,7 +1134,8 @@ describe("monitor crash-boundary state machine", () => {
 		expect(recovery.firstFailedAt).toBe(recovery.protocolFailures[0]?.failedAt);
 	});
 	test("protocol telemetry never persists attacker-controlled response or exception text", async () => {
-		const hostileResponse = '[{"eventId":"ghp_attacker_event_id","note":"https://secret.example/token"}]';
+		const hostileResponse =
+			'[{"eventId":"ghp_attacker_event_id","note":"https://secret.example/token","deliver":true}]';
 		const { propagator, monitor, database: db } = await harness(async () => hostileResponse);
 		const eventId = propagator.submit(monitor.monitorId, "memory.canonicalize", { at: "now" });
 		for (let attempt = 0; attempt < 100 && stage(db, eventId) !== "failed_no_retry"; attempt++) await Bun.sleep(10);
@@ -1178,7 +1193,7 @@ describe("monitor crash-boundary state machine", () => {
 			async (_id, text) => {
 				turns++;
 				if (down) throw new GjcCliError("dispatch path down", 0, "");
-				return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "note" })));
+				return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "note", deliver: true })));
 			},
 			{ now: () => clock },
 		);
@@ -1231,7 +1246,10 @@ describe("monitor crash-boundary state machine", () => {
 		const retry = propagator.reconcile();
 		await Bun.sleep(50);
 		// The live turn finishes its work; whichever op is newest gets the answer.
-		sessionPort.complete(sessionPort.sends.at(-1)?.opRef ?? "", JSON.stringify([{ eventId, note: "slot done" }]));
+		sessionPort.complete(
+			sessionPort.sends.at(-1)?.opRef ?? "",
+			JSON.stringify([{ eventId, note: "slot done", deliver: true }]),
+		);
 		await retry;
 		// One prompt for one event: the retry observed the original turn.
 		expect(sessionPort.sends).toHaveLength(1);
@@ -1249,7 +1267,7 @@ describe("monitor crash-boundary state machine", () => {
 			sessionPort,
 		} = await harness(
 			async (_session, text) =>
-				JSON.stringify(eventsFromPrompt(text).map((entry) => ({ eventId: entry.eventId, note: "ok" }))),
+				JSON.stringify(eventsFromPrompt(text).map((entry) => ({ eventId: entry.eventId, note: "ok", deliver: true }))),
 			{ now: () => Date.now() + skew },
 		);
 		const eventId = seedEvent(db, monitor.monitorId, "failed");
@@ -1282,7 +1300,7 @@ describe("monitor crash-boundary state machine", () => {
 		} = await harness(async (_id, text) => {
 			turns++;
 			await parked;
-			return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "note" })));
+			return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "note", deliver: true })));
 		});
 		const stranded = seedEvent(db, monitor.monitorId, "batched", crypto.randomUUID());
 		const first = propagator.reconcile();
@@ -1308,7 +1326,7 @@ describe("monitor crash-boundary state machine", () => {
 		} = await harness(async (_id, text) => {
 			turns++;
 			await parked;
-			return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "drained" })));
+			return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "drained", deliver: true })));
 		});
 		const eventId = seedEvent(db, monitor.monitorId, "batched", crypto.randomUUID());
 		const reconcile = propagator.reconcile();
@@ -1343,7 +1361,9 @@ describe("monitor crash-boundary state machine", () => {
 		} = await harness(async (_id, text) => {
 			turns++;
 			if (turns === 1) await parked;
-			return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "recovered" })));
+			return JSON.stringify(
+				eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "recovered", deliver: true })),
+			);
 		});
 		const eventId = seedEvent(db, monitor.monitorId, "admitted");
 		const reconcile = propagator.reconcile();
@@ -1382,7 +1402,7 @@ describe("monitor crash-boundary state machine", () => {
 			database: db,
 			registry,
 			sessionPort: fakeSessionPort(async (_id, text) =>
-				JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "recovered" }))),
+				JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "recovered", deliver: true }))),
 			),
 			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
 			delivery: new DeliveryService(db),
@@ -1406,7 +1426,9 @@ describe("monitor crash-boundary state machine", () => {
 					release = resolve;
 				});
 			}
-			return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "recovered" })));
+			return JSON.stringify(
+				eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "recovered", deliver: true })),
+			);
 		};
 		const { propagator, monitor, database: db, registry } = await harness(responder);
 		const eventId = seedEvent(db, monitor.monitorId, "admitted");
@@ -1500,7 +1522,9 @@ describe("monitor crash-boundary state machine", () => {
 			database: db,
 		} = await harness(async (_id, text) => {
 			turns++;
-			return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "recovered" })));
+			return JSON.stringify(
+				eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "recovered", deliver: true })),
+			);
 		});
 		const eventId = seedEvent(db, monitor.monitorId, "failed");
 		db.transaction((tx) => {
@@ -1548,7 +1572,9 @@ describe("monitor crash-boundary state machine", () => {
 			database: db,
 		} = await harness(async (_id, text) => {
 			turns++;
-			return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "recovered" })));
+			return JSON.stringify(
+				eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "recovered", deliver: true })),
+			);
 		});
 		const eventId = seedEvent(db, monitor.monitorId, "failed");
 		db.transaction((tx) => {
@@ -1593,7 +1619,9 @@ describe("monitor crash-boundary state machine", () => {
 			database: db,
 		} = await harness(async (_id, text) => {
 			turns++;
-			return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "recovered" })));
+			return JSON.stringify(
+				eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "recovered", deliver: true })),
+			);
 		});
 		const eventId = seedEvent(db, monitor.monitorId, "failed");
 		const attempts = MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS;
@@ -1634,7 +1662,9 @@ describe("monitor crash-boundary state machine", () => {
 			database: db,
 		} = await harness(async (_id, text) => {
 			turns++;
-			return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "recovered" })));
+			return JSON.stringify(
+				eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "recovered", deliver: true })),
+			);
 		});
 		const eventId = seedEvent(db, monitor.monitorId, "failed");
 		db.transaction((tx) => {
@@ -1685,7 +1715,9 @@ describe("monitor crash-boundary state machine", () => {
 			registry,
 			sessionPort: fakeSessionPort(async (_id, text) => {
 				turns++;
-				return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "recovered" })));
+				return JSON.stringify(
+					eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "recovered", deliver: true })),
+				);
 			}),
 			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
 			delivery: new DeliveryService(db),
@@ -1731,7 +1763,9 @@ describe("monitor crash-boundary state machine", () => {
 		let turns = 0;
 		const responder: SessionPortResponder = async (_id, text) => {
 			turns++;
-			return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "recovered" })));
+			return JSON.stringify(
+				eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "recovered", deliver: true })),
+			);
 		};
 		const { propagator, monitor, database: db } = await harness(async () => "[]");
 		const eventId = seedEvent(db, monitor.monitorId, "failed");
@@ -1781,7 +1815,9 @@ describe("monitor crash-boundary state machine", () => {
 		let turns = 0;
 		const responder: SessionPortResponder = async (_id, text) => {
 			turns++;
-			return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "recovered" })));
+			return JSON.stringify(
+				eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "recovered", deliver: true })),
+			);
 		};
 		const { propagator, monitor, database: db } = await harness(async () => "[]");
 		const eventId = seedEvent(db, monitor.monitorId, "failed");
@@ -2016,7 +2052,12 @@ describe("monitor crash-boundary state machine", () => {
 				JSON.stringify({ sessionId: "s1", opRef, eventIds: [eventId] }),
 			);
 		});
-		sessionPort.seedOperation(opRef, "s1", "terminal_ok", JSON.stringify([{ eventId, note: "recovered" }]));
+		sessionPort.seedOperation(
+			opRef,
+			"s1",
+			"terminal_ok",
+			JSON.stringify([{ eventId, note: "recovered", deliver: true }]),
+		);
 		await propagator.reconcile();
 		expect(turns).toBe(0);
 		expect(stage(db, eventId)).toBe("authored_no_delivery");
@@ -2037,7 +2078,9 @@ describe("monitor crash-boundary state machine", () => {
 		} = await harness(async (_id, text) => {
 			turns++;
 			if (turns === 1) await parked;
-			return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "authoring-result" })));
+			return JSON.stringify(
+				eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "authoring-result", deliver: true })),
+			);
 		});
 		const eventId = seedEvent(db, monitor.monitorId, "admitted");
 		const reconcile = propagator.reconcile();
@@ -2120,7 +2163,7 @@ describe("monitor crash-boundary state machine", () => {
 			database: db,
 		} = await harness(async (_id, text) => {
 			turns++;
-			return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "n" })));
+			return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "n", deliver: true })));
 		});
 		const eventId = seedEvent(db, monitor.monitorId, "admitted");
 		await propagator.drain();
@@ -2177,7 +2220,7 @@ describe("monitor crash-boundary state machine", () => {
 describe("durable cron slot catch-up (#157)", () => {
 	const at = (hour: number, minute = 0, day = 27) => new Date(2026, 7, day, hour, minute);
 	const noted = async (_id: string, text: string) =>
-		JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "note" })));
+		JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "note", deliver: true })));
 
 	async function cronMonitor(schedule: string, createdAt: Date, burstPolicy: "coalesce" | "dedupe" = "coalesce") {
 		const fixture = await harness(noted);
@@ -2271,7 +2314,9 @@ describe("durable cron slot catch-up (#157)", () => {
 			async (_id, text) => {
 				const events = eventsFromPrompt(text);
 				prompts.push(events.map(({ eventId }) => eventId));
-				return JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "recovered catch-up slot" })));
+				return JSON.stringify(
+					events.map(({ eventId }) => ({ eventId, note: "recovered catch-up slot", deliver: true })),
+				);
 			},
 			{ now: () => clock },
 		);
@@ -2432,7 +2477,7 @@ describe("durable cron slot catch-up (#157)", () => {
 			async (_id, text) => {
 				const events = eventsFromPrompt(text);
 				prompts.push(events.map(({ eventId }) => eventId));
-				return JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "recovered dedupe slot" })));
+				return JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "recovered dedupe slot", deliver: true })));
 			},
 			{ now: () => Date.now() },
 		);
@@ -2495,7 +2540,9 @@ describe("durable cron slot catch-up (#157)", () => {
 			async (_id, text) => {
 				const events = eventsFromPrompt(text);
 				prompts.push(events.map(({ eventId }) => eventId));
-				return JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "newer dedupe slot finished" })));
+				return JSON.stringify(
+					events.map(({ eventId }) => ({ eventId, note: "newer dedupe slot finished", deliver: true })),
+				);
 			},
 			{ now: () => Date.now() },
 		);
@@ -2557,7 +2604,7 @@ describe("durable cron slot catch-up (#157)", () => {
 				async (_id, text) => {
 					const events = eventsFromPrompt(text);
 					prompts.push(events.map(({ eventId }) => eventId));
-					return JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "newest dedupe slot" })));
+					return JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "newest dedupe slot", deliver: true })));
 				},
 				{ now: () => Date.now() },
 			);
@@ -2636,7 +2683,7 @@ describe("durable cron slot catch-up (#157)", () => {
 		} = await harness(
 			async (_id, text) => {
 				const events = eventsFromPrompt(text);
-				return JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "newest dedupe slot" })));
+				return JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "newest dedupe slot", deliver: true })));
 			},
 			{ now: () => Date.now() },
 		);
@@ -2763,7 +2810,9 @@ describe("durable cron slot catch-up (#157)", () => {
 				sessionPort: sessionPortFromScript({
 					bind: async () => ({ sessionId: "s" }),
 					respond: async (_id, text) =>
-						JSON.stringify(eventsFromPrompt(text).map(({ eventId: id }) => ({ eventId: id, note: "note" }))),
+						JSON.stringify(
+							eventsFromPrompt(text).map(({ eventId: id }) => ({ eventId: id, note: "note", deliver: true })),
+						),
 				}),
 				memory: closure,
 				delivery: new DeliveryService(db),
@@ -2848,7 +2897,7 @@ describe("durable dispatch leases (restart-concurrent authoring)", () => {
 			database: db,
 		} = await harness(async (_id, text) => {
 			turns++;
-			return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "note" })));
+			return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "note", deliver: true })));
 		});
 		const eventId = seedEvent(db, monitor.monitorId, "batched", crypto.randomUUID());
 		// Another process still holds a live lease on this event (its gjc turn may
@@ -2885,7 +2934,9 @@ describe("durable dispatch leases (restart-concurrent authoring)", () => {
 				sessionPort: sessionPortFromScript({
 					bind: async () => ({ sessionId: "s" }),
 					respond: async (_id, text) =>
-						JSON.stringify(eventsFromPrompt(text).map(({ eventId: id }) => ({ eventId: id, note: "note" }))),
+						JSON.stringify(
+							eventsFromPrompt(text).map(({ eventId: id }) => ({ eventId: id, note: "note", deliver: true })),
+						),
 				}),
 				memory: closure,
 				delivery: new DeliveryService(db),
@@ -2919,7 +2970,7 @@ describe("durable dispatch leases (restart-concurrent authoring)", () => {
 			};
 			db.transaction((tx) => {
 				const intentId = `monitor-event-intent:${eventRow.event_id}`;
-				const authored = db.monitors.authorFenced(tx, eventRow.event_id, "", "note");
+				const authored = db.monitors.authorFenced(tx, eventRow.event_id, "", "note", true);
 				if (authored && !db.memory.get(intentId))
 					db.memory.createIntent(tx, {
 						id: intentId,
@@ -3044,7 +3095,9 @@ describe("durable dispatch leases — concurrent attempts (true overlap)", () =>
 					bind: async () => ({ sessionId: "s" }),
 					respond: async (_id, text) => {
 						turnsA++;
-						return JSON.stringify(eventsFromPrompt(text).map(({ eventId: id }) => ({ eventId: id, note: "note-A" })));
+						return JSON.stringify(
+							eventsFromPrompt(text).map(({ eventId: id }) => ({ eventId: id, note: "note-A", deliver: true })),
+						);
 					},
 				}),
 				memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
@@ -3229,7 +3282,9 @@ describe("durable dispatch leases — concurrent attempts (true overlap)", () =>
 				sessionPort: sessionPortFromScript({
 					bind: async () => ({ sessionId: "s" }),
 					respond: async (_id, text) =>
-						JSON.stringify(eventsFromPrompt(text).map(({ eventId: id }) => ({ eventId: id, note: "n" }))),
+						JSON.stringify(
+							eventsFromPrompt(text).map(({ eventId: id }) => ({ eventId: id, note: "n", deliver: true })),
+						),
 				}),
 				memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
 				delivery: new DeliveryService(db),
@@ -3292,7 +3347,7 @@ describe("durable dispatch leases — concurrent attempts (true overlap)", () =>
 								}
 							}, 2);
 						});
-						const note = JSON.stringify([{ eventId, note: "A note" }]);
+						const note = JSON.stringify([{ eventId, note: "A note", deliver: true }]);
 						markAReturned();
 						return note;
 					},
@@ -3328,7 +3383,9 @@ describe("durable dispatch leases — concurrent attempts (true overlap)", () =>
 				sessionPort: sessionPortFromScript({
 					bind: async () => ({ sessionId: "s" }),
 					respond: async (_id, text) =>
-						JSON.stringify(eventsFromPrompt(text).map(({ eventId: id }) => ({ eventId: id, note: "B note" }))),
+						JSON.stringify(
+							eventsFromPrompt(text).map(({ eventId: id }) => ({ eventId: id, note: "B note", deliver: true })),
+						),
 				}),
 				memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
 				delivery: new DeliveryService(db),
@@ -3399,7 +3456,7 @@ describe("monitor overlap policy (issue #83)", () => {
 			sessionPort: fakeSessionPort(async (_id, text) => {
 				prompts.push(text);
 				await gate;
-				return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "no-op" })));
+				return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "no-op", deliver: true })));
 			}),
 			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
 			delivery: new DeliveryService(db),
@@ -3513,7 +3570,12 @@ test("#704: exhausted event with incomplete terminal turn settles atomically wit
 	});
 
 	// Seed operation as terminal_ok with incomplete reason (max_tokens)
-	sessionPort.seedOperation(opRef, "s1", "terminal_ok", JSON.stringify([{ eventId, note: "incomplete" }]));
+	sessionPort.seedOperation(
+		opRef,
+		"s1",
+		"terminal_ok",
+		JSON.stringify([{ eventId, note: "incomplete", deliver: true }]),
+	);
 	const status = sessionPort.status.bind(sessionPort);
 	sessionPort.status = async (input) => {
 		const report = await status(input);
@@ -3904,7 +3966,12 @@ describe("#702: an exhausted event held on an unresolvable authoring turn", () =
 		expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBe(pointer);
 		expect(db.monitors.eventGet(eventId)?.dispatch_attempts).toBe(1);
 		sessionPort.status = status;
-		sessionPort.seedOperation(opRef, "s1", "terminal_ok", JSON.stringify([{ eventId, note: "late result" }]));
+		sessionPort.seedOperation(
+			opRef,
+			"s1",
+			"terminal_ok",
+			JSON.stringify([{ eventId, note: "late result", deliver: true }]),
+		);
 		await propagator.reconcile();
 		expect(db.monitors.authoredOutput(eventId)).toBe("late result");
 		expect(sessionPort.sendAttempts).toHaveLength(0);
@@ -3963,7 +4030,12 @@ describe("#702: an exhausted event held on an unresolvable authoring turn", () =
 			expect(db.monitors.eventGet(eventId)?.dispatch_attempts).toBe(attempt);
 			advance((MONITOR_EVENT_RETRY_BACKOFF_MS[attempt] ?? 0) + 60_000);
 		}
-		sessionPort.seedOperation(opRef, "s1", "terminal_ok", JSON.stringify([{ eventId, note: "late after reset" }]));
+		sessionPort.seedOperation(
+			opRef,
+			"s1",
+			"terminal_ok",
+			JSON.stringify([{ eventId, note: "late after reset", deliver: true }]),
+		);
 		await propagator.reconcile();
 		expect(stage(db, eventId)).toBe("authored_no_delivery");
 		expect(db.monitors.authoredOutput(eventId)).toBe("late after reset");
@@ -4505,7 +4577,7 @@ describe("#702: an exhausted event held on an unresolvable authoring turn", () =
 			opRef,
 			"s1",
 			"terminal_ok",
-			JSON.stringify(eventIds.map((eventId) => ({ eventId, note: `original ${eventId}` }))),
+			JSON.stringify(eventIds.map((eventId) => ({ eventId, note: `original ${eventId}`, deliver: true }))),
 		);
 		sessionPort.seedOperation("gw-m-successor", "s1", "terminal_ok", "successor answer");
 		// The historical scan probes one saved operation per sweep and wraps at the end
@@ -4543,7 +4615,7 @@ describe("#702: an exhausted event held on an unresolvable authoring turn", () =
 			opRef,
 			"s1",
 			"terminal_ok",
-			JSON.stringify(eventIds.map((eventId) => ({ eventId, note: `original ${eventId}` }))),
+			JSON.stringify(eventIds.map((eventId) => ({ eventId, note: `original ${eventId}`, deliver: true }))),
 		);
 		sessionPort.seedOperation("gw-m-successor", "s1", "terminal_ok", "successor answer");
 		expect(propagator.retry(eventIds[0] as string).done).toBe(true);
@@ -4576,7 +4648,7 @@ describe("#702: an exhausted event held on an unresolvable authoring turn", () =
 				opRef,
 				"s1",
 				"terminal_ok",
-				JSON.stringify(eventIds.map((eventId) => ({ eventId, note: `uncertain ${eventId}` }))),
+				JSON.stringify(eventIds.map((eventId) => ({ eventId, note: `uncertain ${eventId}`, deliver: true }))),
 			);
 			const status = sessionPort.status.bind(sessionPort);
 			sessionPort.status = async (input) => {
@@ -4609,7 +4681,7 @@ describe("#702: an exhausted event held on an unresolvable authoring turn", () =
 				opRef,
 				"s1",
 				"terminal_ok",
-				JSON.stringify(eventIds.map((eventId) => ({ eventId, note: `incomplete ${eventId}` }))),
+				JSON.stringify(eventIds.map((eventId) => ({ eventId, note: `incomplete ${eventId}`, deliver: true }))),
 			);
 			const status = sessionPort.status.bind(sessionPort);
 			sessionPort.status = async (input) => {
@@ -4731,7 +4803,9 @@ describe("#742: accepted authoring turns held when status is unknown or throws",
 		const sessionPort = fakeSessionPort(async (_sessionId, text) => {
 			prompts++;
 			pointerAtPrompt = db.core.metaGet(`monitor_authoring_turn:${eventId}`);
-			return JSON.stringify(eventsFromPrompt(text).map(({ eventId: id }) => ({ eventId: id, note: "fresh" })));
+			return JSON.stringify(
+				eventsFromPrompt(text).map(({ eventId: id }) => ({ eventId: id, note: "fresh", deliver: true })),
+			);
 		}, currentSessionId);
 		if (!options.withoutAuthority) attachTestBrokerOwnership(db, sessionPort, join(home, "agent"));
 
@@ -5555,7 +5629,7 @@ describe("#704 follow-up: a terminal turn that did not complete is never authore
 			opRef,
 			"s1",
 			"terminal_ok",
-			JSON.stringify([{ eventId, note: "must never be delivered" }]),
+			JSON.stringify([{ eventId, note: "must never be delivered", deliver: true }]),
 			{ kind: "stopped", provenance: "agent", reason: "refusal" },
 		);
 		let clock = Date.now();
@@ -5643,7 +5717,7 @@ describe("#827: a raw failed report without a receipt is not a proven failure", 
 			opRef,
 			"s1",
 			"terminal_ok",
-			JSON.stringify(eventIds.map((eventId) => ({ eventId, note: `original ${eventId}` }))),
+			JSON.stringify(eventIds.map((eventId) => ({ eventId, note: `original ${eventId}`, deliver: true }))),
 		);
 		const readStatus = sessionPort.status.bind(sessionPort);
 		sessionPort.status = async (input) =>
@@ -5874,7 +5948,7 @@ describe("#827: a raw failed report without a receipt is not a proven failure", 
 		let failHost = true;
 		const sessionPort = fakeSessionPort(async (_sessionId, text) => {
 			prompts++;
-			return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "fresh" })));
+			return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "fresh", deliver: true })));
 		}, "s2");
 		const request = sessionPort.request.bind(sessionPort);
 		// The first dispatch proves the host is unavailable, which arms a failure roll
@@ -5933,7 +6007,9 @@ async function stalledSessionHarness(options: { schedule?: string } = {}) {
 		bind: async (_key, epoch = 0) => ({ sessionId: `stalled-session-e${epoch}` }),
 		respond: async (sessionId, text) => {
 			prompts.push({ sessionId, text });
-			return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: `note for ${eventId}` })));
+			return JSON.stringify(
+				eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: `note for ${eventId}`, deliver: true })),
+			);
 		},
 	});
 	attachTestBrokerOwnership(db, sessionPort, join(directory, "agent"));

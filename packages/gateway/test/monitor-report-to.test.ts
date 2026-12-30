@@ -105,7 +105,9 @@ test("an authored monitor result is atomically queued and wakes its reportTo con
 		const sessionPort = sessionPortFromScript({
 			bind: async () => ({ sessionId: "monitor-session" }),
 			respond: async (_sessionId, text) =>
-				JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "Release r-42 merged." }))),
+				JSON.stringify(
+					eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "Release r-42 merged.", deliver: true })),
+				),
 		});
 		propagator = new MonitorPropagator({
 			database,
@@ -158,7 +160,9 @@ test("reportTo injects into the conversation even when the monitor also delivers
 		const sessionPort = sessionPortFromScript({
 			bind: async () => ({ sessionId: "monitor-session" }),
 			respond: async (_sessionId, text) =>
-				JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "Merged and announced." }))),
+				JSON.stringify(
+					eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "Merged and announced.", deliver: true })),
+				),
 		});
 		propagator = new MonitorPropagator({
 			database,
@@ -210,6 +214,7 @@ test("reportTo omits silent and contract-only notes rejected by the delivery pat
 					eventsFromPrompt(text).map(({ eventId, eventType }) => ({
 						eventId,
 						note: eventType === "deploy.silent" ? "[SILENT]" : instruction,
+						deliver: eventType !== "deploy.silent",
 					})),
 				),
 		});
@@ -253,7 +258,7 @@ test("reportTo omits silent and contract-only notes rejected by the delivery pat
 				firedAt: new Date().toISOString(),
 			});
 			database.monitors.eventUpdate(tx, recoveryEventId, "authored");
-			database.monitors.authoredOutputCreate(tx, recoveryEventId, "[SILENT]");
+			database.monitors.authoredOutputCreate(tx, recoveryEventId, "[SILENT]", false);
 		});
 		await propagator.reconcile();
 		expect(database.monitors.eventGet(recoveryEventId)?.stage).toBe("authored_no_delivery");
@@ -288,6 +293,7 @@ test("mixed silent and contract-echo batches preserve monitor readiness failure 
 					eventsFromPrompt(text).map(({ eventId, payload }) => ({
 						eventId,
 						note: (payload as { readonly kind?: string } | undefined)?.kind === "silent" ? "[SILENT]" : instruction,
+						deliver: (payload as { readonly kind?: string } | undefined)?.kind !== "silent",
 					})),
 				),
 		});
@@ -357,7 +363,7 @@ test("the runtime routes a monitor report into the target conversation's persona
 			respond: async (_sessionId, text, preamble) => {
 				if (text.startsWith(MONITOR_AUTHORING_HEADER))
 					return JSON.stringify(
-						eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "Completed by monitor." })),
+						eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "Completed by monitor.", deliver: true })),
 					);
 				personaPrompts.push(text);
 				preambles.push(preamble ?? "");
@@ -444,7 +450,7 @@ test("monitors with reportTo null deliver without enqueuing or waking an interna
 		const sessionPort = sessionPortFromScript({
 			bind: async () => ({ sessionId: "monitor-session" }),
 			respond: async (_sessionId, text) =>
-				JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "changed" }))),
+				JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "changed", deliver: true }))),
 		});
 		propagator = new MonitorPropagator({
 			database,
@@ -747,6 +753,7 @@ test("publication:none prohibits external delivery even with configured owner ta
 					eventsFromPrompt(text).map(({ eventId }) => ({
 						eventId,
 						note: "Internal coordinator report: verified complete; keep private.",
+						deliver: true,
 					})),
 				),
 		});

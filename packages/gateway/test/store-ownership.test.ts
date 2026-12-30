@@ -147,7 +147,7 @@ test("fenced monitor authoring and memory intent admission roll back together", 
 		try {
 			expect(() =>
 				store.transaction((tx) => {
-					const authored = store.monitors.authorFenced(tx, eventId, "", "authored note");
+					const authored = store.monitors.authorFenced(tx, eventId, "", "authored note", true);
 					expect(authored).toBe(true);
 					store.memory.createIntent(tx, {
 						id: `monitor-event-intent:${eventId}`,

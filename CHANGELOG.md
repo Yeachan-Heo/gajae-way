@@ -2,7 +2,11 @@
 
 ## [Unreleased]
 
+### Upgrade notes
+- The database schema moves from 73 to 74 (adds nullable `authored_outputs.deliver` and backfills legacy rows from their pre-decision note rule). Take a backup before upgrading.
+
 ### Features
+- **monitors**: Record the authoring deliver/don't-deliver decision as a required boolean `deliver` field persisted with `authored_outputs`, reject contradictory `deliver:true` answers, use the stored decision across recovery, reconcile, digests and coverage accounting, and rebalance `MAX_BURST_EVENTS_PER_TURN` for the 16 KiB response ceiling
 - **gateway**: Add Claude Code (`engine: "claude"`) and Codex CLI (`engine: "codex"`) as runtime engines on the same session transport as `agy`, always running with permission checks and sandboxing skipped, with conversation resume, crash recovery, `/model`, and `gajaeway setup --engine claude|codex`
 
 ### Fixes

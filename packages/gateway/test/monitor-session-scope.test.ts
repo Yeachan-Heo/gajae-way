@@ -47,7 +47,7 @@ test("monitors sharing an event type each own a separate session and failure dom
 				promptsBySession.set(sessionId, [...(promptsBySession.get(sessionId) ?? []), text]);
 				if (sessionId === poisoned) throw new Error("session terminal: failed");
 				const [event] = JSON.parse(text.match(/\[.*\]$/s)![0]) as Array<{ eventId: string }>;
-				return JSON.stringify([{ eventId: event!.eventId, note: "ok" }]);
+				return JSON.stringify([{ eventId: event!.eventId, note: "ok", deliver: true }]);
 			},
 		});
 		const pipeline = new MonitorPropagator({

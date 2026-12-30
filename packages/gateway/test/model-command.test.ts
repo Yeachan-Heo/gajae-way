@@ -1165,7 +1165,7 @@ test("#798 reload updates monitor defaults while preserving per-monitor models",
 				const serialized = prompt.match(/\[.*\]$/s)?.[0];
 				if (!serialized) throw new Error("monitor prompt has no event array");
 				const events = JSON.parse(serialized) as Array<{ eventId: string }>;
-				return JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "ok" })));
+				return JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "ok", deliver: true })));
 			},
 		}),
 		agentDir,

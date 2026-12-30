@@ -22,6 +22,7 @@ import {
 	unavailableCompactionPort,
 } from "../src/monitors/compaction";
 import {
+	MONITOR_AUTHORING_DELIVER_RULE,
 	MONITOR_AUTHORING_HEADER,
 	MONITOR_AUTHORING_MANUAL_NO_WAIT_RULE,
 	MONITOR_AUTHORING_REPORT_RULE,
@@ -271,6 +272,7 @@ function echoNotes(prompt: string): string {
 		(JSON.parse(payload) as Array<{ eventId: string }>).map(({ eventId }) => ({
 			eventId,
 			note: `note for ${eventId}`,
+			deliver: true,
 		})),
 	);
 }
@@ -4379,7 +4381,9 @@ test("consecutive context failures with native compaction unavailable roll, and 
 		expect(rolled.prompt).toContain(`Standing instruction: ${instruction}`);
 		for (const eventId of healthyIds) expect(rolled.prompt).toContain(`note for ${eventId}`);
 		// The response contract is still the last thing in the prompt.
-		expect(rolled.prompt).toContain('Respond ONLY with a JSON array containing exactly one {"eventId","note"}');
+		expect(rolled.prompt).toContain(
+			'Respond ONLY with a JSON array containing exactly one {"eventId","note","deliver"}',
+		);
 		const rolledEventId = rolled.prompt.match(/"eventId":"([^"]+)"/)![1]!;
 		expect(database.monitors.authoredOutput(rolledEventId)).toBe(`note for ${rolledEventId}`);
 		// Armed state consumed exactly once: the next healthy turn does not roll again.
@@ -4585,7 +4589,7 @@ test("a monitor with no instruction has no task segment, and rolls with a digest
 		// No task segment and no digest for an instruction-less monitor.
 		expect(
 			turns[0]!.prompt.startsWith(
-				`${MONITOR_AUTHORING_HEADER}\n${MONITOR_AUTHORING_MANUAL_NO_WAIT_RULE}\n${MONITOR_AUTHORING_REPORT_RULE}\nRespond ONLY with a JSON array`,
+				`${MONITOR_AUTHORING_HEADER}\n${MONITOR_AUTHORING_MANUAL_NO_WAIT_RULE}\n${MONITOR_AUTHORING_REPORT_RULE}\n${MONITOR_AUTHORING_DELIVER_RULE}\nRespond ONLY with a JSON array`,
 			),
 		).toBe(true);
 		empty = true;
@@ -4602,7 +4606,7 @@ test("a monitor with no instruction has no task segment, and rolls with a digest
 	}
 });
 
-test("a rolled digest skips silent notes and instruction echoes, and fills its budget from older real notes (#369)", async () => {
+test("a rolled digest skips deliver:false notes and instruction echoes, and fills its budget from older real notes (#369)", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-digest-echo-"));
 	try {
 		const instruction = "Publish the blog draft and verify the live page.";
@@ -4614,9 +4618,14 @@ test("a rolled digest skips silent notes and instruction echoes, and fills its b
 				if (mode === "empty") return "";
 				if (mode === "real") return echoNotes(prompt);
 				const payload = prompt.slice(prompt.indexOf("entry per event: ") + "entry per event: ".length);
-				const note = mode === "echo" ? instruction : "[SILENT]";
+				const note =
+					mode === "echo" ? instruction : "Nothing changed; this no-delivery note reads like a real finding.";
 				return JSON.stringify(
-					(JSON.parse(payload) as Array<{ eventId: string }>).map(({ eventId }) => ({ eventId, note })),
+					(JSON.parse(payload) as Array<{ eventId: string }>).map(({ eventId }) => ({
+						eventId,
+						note,
+						deliver: mode !== "silent",
+					})),
 				);
 			},
 		});
@@ -4647,7 +4656,7 @@ test("a rolled digest skips silent notes and instruction echoes, and fills its b
 		const rolled = turns.at(-1)?.prompt ?? "";
 		expect(rolled).toContain("Context compaction");
 		expect(rolled).not.toContain(`blog.tick: ${instruction}`);
-		expect(rolled).not.toContain("[SILENT]");
+		expect(rolled).not.toContain("this no-delivery note reads like a real finding");
 		// The echoes do not consume the budget: the newest legitimate notes fill it,
 		// and the cap still holds.
 		const kept = realIds.filter((id) => rolled.includes(`blog.tick: note for ${id}`));

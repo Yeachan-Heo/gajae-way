@@ -54,7 +54,7 @@ const stage = (db: Store, id: string) => db.monitors.eventRows().find((row) => r
 
 test("an event stranded at batched by a dead process is recovered by reconcile", async () => {
 	const eventId = crypto.randomUUID();
-	const respond = async () => JSON.stringify([{ eventId, note: "done" }]);
+	const respond = async () => JSON.stringify([{ eventId, note: "done", deliver: true }]);
 	const { monitor, database: db } = await harness(respond);
 
 	// Simulate the crash: the row is left at `batched` with no authored output, exactly the
@@ -102,7 +102,7 @@ test("reconcile does not touch an event this process is still dispatching", asyn
 	} = await harness(async () => {
 		turns++;
 		await parked;
-		return JSON.stringify([{ eventId: "x", note: "done" }]);
+		return JSON.stringify([{ eventId: "x", note: "done", deliver: true }]);
 	});
 
 	const eventId = propagator.submit(monitor.monitorId, "memory.canonicalize", { at: "now" });
@@ -154,7 +154,7 @@ test("a mid-batch fence failure never leaves a coalesced authoring pointer half-
 		const submitted: string[] = [];
 		const port = sessionPortFromScript({
 			bind: async () => ({ sessionId: "s" }),
-			respond: async () => JSON.stringify(submitted.map((eventId) => ({ eventId, note: "done" }))),
+			respond: async () => JSON.stringify(submitted.map((eventId) => ({ eventId, note: "done", deliver: true }))),
 		});
 		const propagator = new MonitorPropagator({
 			database: db,

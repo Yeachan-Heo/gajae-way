@@ -7,6 +7,7 @@ import { DeliveryService } from "../src/delivery/delivery";
 import { isAuthoredEchoSuspected } from "../src/monitors/compaction";
 import {
 	buildMonitorAuthoringPrompt,
+	MONITOR_AUTHORING_DELIVER_RULE,
 	MONITOR_AUTHORING_HEADER,
 	MONITOR_AUTHORING_MANUAL_NO_WAIT_RULE,
 	MONITOR_AUTHORING_REPORT_RULE,
@@ -75,6 +76,7 @@ async function harness(directory: string) {
 					(JSON.parse(input.text.match(/\[.*\]$/s)![0]) as Array<{ eventId: string }>).map(({ eventId }) => ({
 						eventId,
 						note: "recorded",
+						deliver: true,
 					})),
 				),
 			);
@@ -101,10 +103,11 @@ test("the authoring prompt orders execution before the report, with literal word
 	expect(lines[1]).toBe("Task: Pull the deploy queue.");
 	expect(lines[2]).toContain("Report only after the work is done");
 	expect(lines[2]).toContain("restates the task instead of reporting results is rejected");
-	expect(lines[3]).toBe(
-		`Respond ONLY with a JSON array containing exactly one {"eventId","note"} entry per event: ${JSON.stringify(events)}`,
+	expect(lines[3]).toBe(MONITOR_AUTHORING_DELIVER_RULE);
+	expect(lines[4]).toBe(
+		`Respond ONLY with a JSON array containing exactly one {"eventId","note","deliver"} entry per event: ${JSON.stringify(events)}`,
 	);
-	expect(lines).toHaveLength(4);
+	expect(lines).toHaveLength(5);
 	expect(prompt).not.toContain("Author monitor events");
 });
 
@@ -166,7 +169,10 @@ test("monitor authoring prompt carries the report conversation language", async 
 			onSend: (input, scripted) => {
 				prompts.push(input.text);
 				const events = JSON.parse(input.text.match(/\[.*\]$/s)![0]) as Array<{ eventId: string }>;
-				scripted.complete(input.opRef, JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "보고 완료" }))));
+				scripted.complete(
+					input.opRef,
+					JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "보고 완료", deliver: true }))),
+				);
 			},
 		});
 		const pipeline = new MonitorPropagator({
@@ -223,7 +229,10 @@ test("monitor authoring prompt follows the publication audience language over a 
 				const match = input.text.match(/\[.*\]$/s);
 				if (!match) throw new Error("monitor prompt has no event array");
 				const events = JSON.parse(match[0]) as Array<{ eventId: string }>;
-				scripted.complete(input.opRef, JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "보고 완료" }))));
+				scripted.complete(
+					input.opRef,
+					JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "보고 완료", deliver: true }))),
+				);
 			},
 		});
 		const pipeline = new MonitorPropagator({
@@ -285,7 +294,7 @@ test("monitor publication keeps the authoring language when the target locale ch
 					}),
 				);
 				const events = JSON.parse(input.text.match(/\[.*\]$/s)![0]) as Array<{ eventId: string }>;
-				scripted.complete(input.opRef, JSON.stringify(events.map(({ eventId }) => ({ eventId, note }))));
+				scripted.complete(input.opRef, JSON.stringify(events.map(({ eventId }) => ({ eventId, note, deliver: true }))));
 			},
 		});
 		const pipeline = new MonitorPropagator({
@@ -336,7 +345,9 @@ test("monitor publication delivers a note as written whatever its language", asy
 				const events = JSON.parse(input.text.match(/\[.*\]$/s)![0]) as Array<{ eventId: string }>;
 				scripted.complete(
 					input.opRef,
-					JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "요약을 한국어로 전달했습니다." }))),
+					JSON.stringify(
+						events.map(({ eventId }) => ({ eventId, note: "요약을 한국어로 전달했습니다.", deliver: true })),
+					),
 				);
 			},
 		});
@@ -384,10 +395,10 @@ test("a monitor's instruction reaches the authoring prompt and survives a store 
 		// header and before the report rule and JSON-array response contract (#369).
 		expect(
 			prompt.startsWith(
-				`${MONITOR_AUTHORING_HEADER}\nTask: ${instruction}\n${MONITOR_AUTHORING_MANUAL_NO_WAIT_RULE}\n${MONITOR_AUTHORING_REPORT_RULE}\nRespond ONLY with a JSON array`,
+				`${MONITOR_AUTHORING_HEADER}\nTask: ${instruction}\n${MONITOR_AUTHORING_MANUAL_NO_WAIT_RULE}\n${MONITOR_AUTHORING_REPORT_RULE}\n${MONITOR_AUTHORING_DELIVER_RULE}\nRespond ONLY with a JSON array`,
 			),
 		).toBe(true);
-		expect(prompt).toContain('{"eventId","note"}');
+		expect(prompt).toContain('{"eventId","note","deliver"}');
 		database.close();
 	} finally {
 		await rm(directory, { recursive: true, force: true });
@@ -413,7 +424,7 @@ test("a monitor without an instruction gets no task segment", async () => {
 		// task segment at all.
 		expect(
 			prompts[0]!.startsWith(
-				`${MONITOR_AUTHORING_HEADER}\n${MONITOR_AUTHORING_MANUAL_NO_WAIT_RULE}\n${MONITOR_AUTHORING_REPORT_RULE}\nRespond ONLY with a JSON array`,
+				`${MONITOR_AUTHORING_HEADER}\n${MONITOR_AUTHORING_MANUAL_NO_WAIT_RULE}\n${MONITOR_AUTHORING_REPORT_RULE}\n${MONITOR_AUTHORING_DELIVER_RULE}\nRespond ONLY with a JSON array`,
 			),
 		).toBe(true);
 		database.close();
@@ -533,7 +544,7 @@ test("#180/#369: typed targets survive restart and echoed instructions retain ap
 				onSend: (input, scripted) => {
 					prompts.push(input.text);
 					const [event] = JSON.parse(input.text.match(/\[.*\]$/s)![0]) as Array<{ eventId: string }>;
-					scripted.complete(input.opRef, JSON.stringify([{ eventId: event!.eventId, note }]));
+					scripted.complete(input.opRef, JSON.stringify([{ eventId: event!.eventId, note, deliver: true }]));
 				},
 			}),
 			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
@@ -576,7 +587,10 @@ test("memory.debloat: the authoring turn sees the oversized memory files scanned
 				onSend: (input, scripted) => {
 					prompts.push(input.text);
 					const [event] = JSON.parse(input.text.match(/\[\{.*\]$/s)![0]) as Array<{ eventId: string }>;
-					scripted.complete(input.opRef, JSON.stringify([{ eventId: event!.eventId, note: "[SILENT]" }]));
+					scripted.complete(
+						input.opRef,
+						JSON.stringify([{ eventId: event!.eventId, note: "[SILENT]", deliver: false }]),
+					);
 				},
 			}),
 			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
@@ -592,7 +606,9 @@ test("memory.debloat: the authoring turn sees the oversized memory files scanned
 			thresholdBytes: 500,
 			oversized: [{ path: "people/big.md", bytes: 501 }],
 		});
-		expect(prompts[0]).toContain("when oversized is empty the note is [SILENT]");
+		expect(prompts[0]).toContain(
+			"when oversized is empty set deliver to false and record a short note that nothing exceeded the threshold",
+		);
 		await pipeline.drain();
 		database.close();
 	} finally {
@@ -626,7 +642,7 @@ test("#632: dated contract-only notes are terminal and never delivered", async (
 				if (!payload) throw new Error("monitor event payload is missing");
 				const [event] = JSON.parse(payload) as Array<{ eventId: string }>;
 				if (!event) throw new Error("monitor event is missing");
-				scripted.complete(input.opRef, JSON.stringify([{ eventId: event.eventId, note }]));
+				scripted.complete(input.opRef, JSON.stringify([{ eventId: event.eventId, note, deliver: true }]));
 			},
 		});
 		const pipeline = new MonitorPropagator({

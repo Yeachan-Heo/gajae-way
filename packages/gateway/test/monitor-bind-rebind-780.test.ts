@@ -49,7 +49,7 @@ test("session readiness deadlines rotate a persisted cold monitor binding exactl
 					workerOutput: {
 						status: "proven",
 						text: JSON.stringify([
-							{ eventId: input.text.match(/"eventId":"([^"]+)"/)?.[1], note: "Ready after rotation." },
+							{ eventId: input.text.match(/"eventId":"([^"]+)"/)?.[1], note: "Ready after rotation.", deliver: true },
 						]),
 					},
 				}) as never,
@@ -134,6 +134,7 @@ test("repeated bind timeouts on one origin across consecutive events trigger reb
 							{
 								eventId: eventIdMatch ? eventIdMatch[1] : "unknown",
 								note: "Rebound session delivered the monitor result.",
+								deliver: true,
 							},
 						]),
 					},
@@ -239,7 +240,7 @@ test("a stale pending session.create no longer blocks same-process rebind after 
 				return {
 					workerOutput: {
 						status: "proven",
-						text: JSON.stringify([{ eventId, note: "Fresh epoch is authoring again." }]),
+						text: JSON.stringify([{ eventId, note: "Fresh epoch is authoring again.", deliver: true }]),
 					},
 				} as never;
 			},
@@ -415,7 +416,7 @@ test("an armed session roll proceeds past a pending create beyond readiness (#78
 				return {
 					workerOutput: {
 						status: "proven",
-						text: JSON.stringify([{ eventId, note: "The stale-create roll delivered." }]),
+						text: JSON.stringify([{ eventId, note: "The stale-create roll delivered.", deliver: true }]),
 					},
 				} as never;
 			},
@@ -647,7 +648,7 @@ test("a successful dispatch after failures clears the failure streak (issue #780
 				return {
 					workerOutput: {
 						status: "proven",
-						text: JSON.stringify([{ eventId, note }]),
+						text: JSON.stringify([{ eventId, note, deliver: true }]),
 					},
 				} as never;
 			},
@@ -840,7 +841,7 @@ test("a restart mid-streak does not send a second escalation (issue #780)", asyn
 					return {
 						workerOutput: {
 							status: "proven",
-							text: JSON.stringify([{ eventId, note: "Inspect the event and report new evidence." }]),
+							text: JSON.stringify([{ eventId, note: "Inspect the event and report new evidence.", deliver: true }]),
 						},
 					} as never;
 				},
@@ -904,7 +905,7 @@ test("a restart mid-streak does not send a second escalation (issue #780)", asyn
 					return {
 						workerOutput: {
 							status: "proven",
-							text: JSON.stringify([{ eventId, note: "Inspect the event and report new evidence." }]),
+							text: JSON.stringify([{ eventId, note: "Inspect the event and report new evidence.", deliver: true }]),
 						},
 					} as never;
 				},
@@ -976,7 +977,7 @@ test("a successful first bind clears a persisted timeout count in a fresh propag
 					const jsonMatch = text.match(/\[.*\]$/s);
 					if (!jsonMatch) throw new Error("No event array in prompt");
 					const events = JSON.parse(jsonMatch[0]) as Array<{ eventId: string }>;
-					return JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "bound successfully" })));
+					return JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "bound successfully", deliver: true })));
 				},
 			});
 			const pipeline = new MonitorPropagator({
@@ -1041,6 +1042,7 @@ test("a successful dispatch after a failure streak records zero readiness failur
 				const authored = events.map(({ eventId }) => ({
 					eventId,
 					note: "dispatched successfully",
+					deliver: true,
 				}));
 				return JSON.stringify(authored);
 			},
@@ -1135,7 +1137,7 @@ test("three retryable 'failed' events do not trigger escalation (issue #780, P2 
 				return {
 					workerOutput: {
 						status: "proven",
-						text: JSON.stringify([{ eventId, note }]),
+						text: JSON.stringify([{ eventId, note, deliver: requestAttempts !== 4 }]),
 					},
 				} as never;
 			},

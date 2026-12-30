@@ -124,17 +124,14 @@ function isCronSlotTimestamp(monitor: MonitorRecord, firedAt: string): boolean {
 	}
 }
 
-// A blank note is still an authored answer, but has nothing to deliver.
-function isSilentNote(note: string): boolean {
-	return note.trim() === "" || isSilentOutput(note);
-}
-
 /** Candidate notes read per digest slot, so skipped echo/silent notes do not starve the digest. */
 const DIGEST_NOTE_SCAN_FACTOR = 4;
-// turn.result has a 16 KiB ceiling and no cursor. Preserve the 200-event
-// single-turn contract: compact UUID + [SILENT] entries use 13,801 bytes,
-// leaving room for separators/formatting. At 238 even compact JSON fails.
-const MAX_BURST_EVENTS_PER_TURN = 200;
+// turn.result has a 16 KiB ceiling and no cursor. With the required deliver
+// boolean, a compact entry for a UUID event id and an 8-byte note uses 84 bytes
+// ({"eventId":"...","note":"[SILENT]","deliver":false}). 160 entries use
+// 13,601 bytes including separators, leaving room for formatting/notes; 200
+// entries use 17,001 bytes and exceed the ceiling.
+export const MAX_BURST_EVENTS_PER_TURN = 160;
 const ECHO_FAILURE_CODE = "authored_echo_suspected";
 const ECHO_FAILURE_DETAIL = "delivery suppressed: note echoes the monitor contract without new evidence";
 
@@ -147,7 +144,7 @@ const MAINTENANCE_GUIDANCE: Record<string, string | undefined> = {
 	"memory.audit":
 		"For memory.audit events: run the memory validator (gajaeway memory audit) and put a one-line pass report or the failure diagnostics plus your repair attempt into the note.",
 	"memory.debloat":
-		"For memory.debloat events: the payload lists every memory file larger than thresholdBytes in oversized (path, bytes); an entry with limitBytes must end up under that lower limit, because new sessions load that file only below it; when oversized is empty the note is [SILENT]. Otherwise split each listed file into a routable structure under the same axis: a directory whose index.md holds only one-line pointers to topic- or date-sliced children, each under the threshold; an index.md that is itself listed is split the same way into sub-directories with their own index.md, so indexes nest instead of growing flat; preserve every original byte (move, never summarize-replace or delete), repoint every link to the moved content and keep it reachable from MEMORY.md, never hand-edit generated surfaces, then run the memory validator (gajaeway memory audit) and report each split file with its new layout plus the audit result.",
+		"For memory.debloat events: the payload lists every memory file larger than thresholdBytes in oversized (path, bytes); an entry with limitBytes must end up under that lower limit, because new sessions load that file only below it; when oversized is empty set deliver to false and record a short note that nothing exceeded the threshold. Otherwise split each listed file into a routable structure under the same axis: a directory whose index.md holds only one-line pointers to topic- or date-sliced children, each under the threshold; an index.md that is itself listed is split the same way into sub-directories with their own index.md, so indexes nest instead of growing flat; preserve every original byte (move, never summarize-replace or delete), repoint every link to the moved content and keep it reachable from MEMORY.md, never hand-edit generated surfaces, then run the memory validator (gajaeway memory audit) and report each split file with its new layout plus the audit result.",
 };
 
 /** First line of every monitor authoring prompt: execute before reporting. */
@@ -163,6 +160,9 @@ export const MONITOR_AUTHORING_NO_WAIT_RULE =
 /** Manual runs keep the same no-wait rule without claiming a scheduled slot is blocked. */
 export const MONITOR_AUTHORING_MANUAL_NO_WAIT_RULE =
 	"This is a manual run, not a scheduled slot. Do not wait or poll for CI, reviews, releases or work lanes to finish: check each once, report what is still pending, and let a later run pick it up.";
+/** Required per-entry delivery decision; never encode silence in the note text. */
+export const MONITOR_AUTHORING_DELIVER_RULE =
+	"Every entry must include a boolean `deliver`: true to send the note to the audience, false to record a note that must not be delivered. When deliver is false, still write the full note of what you did or found, and never write a silence marker (such as the SILENT or NO_REPLY token) in the note. deliver true requires a non-empty note that is not a silence marker.";
 
 /**
  * The authoring turn prompt. Execution comes first and the JSON report last:
@@ -189,6 +189,7 @@ export function buildMonitorAuthoringPrompt(input: {
 	if (input.scheduled) lines.push(MONITOR_AUTHORING_NO_WAIT_RULE);
 	else if (input.manual) lines.push(MONITOR_AUTHORING_MANUAL_NO_WAIT_RULE);
 	lines.push(MONITOR_AUTHORING_REPORT_RULE);
+	lines.push(MONITOR_AUTHORING_DELIVER_RULE);
 	if (input.changeOnlyPolicy) {
 		const msg1 = "Include optional `factKey` and `revision` fields for stable facts. ";
 		const msg2 = "Use consistent keys (e.g., 'repo-A/pr/42/merge') and distinct revisions ";
@@ -196,7 +197,9 @@ export function buildMonitorAuthoringPrompt(input: {
 		const msg4 = "audience; re-reports are recorded but not sent again.";
 		lines.push(msg1 + msg2 + msg3 + msg4);
 	}
-	const format = input.changeOnlyPolicy ? `{"eventId","note","factKey"?,"revision"?}` : `{"eventId","note"}`;
+	const format = input.changeOnlyPolicy
+		? `{"eventId","note","deliver","factKey"?,"revision"?}`
+		: `{"eventId","note","deliver"}`;
 	lines.push(
 		`Respond ONLY with a JSON array containing exactly one ${format} entry per event: ${JSON.stringify(input.events)}`,
 	);
@@ -1136,9 +1139,10 @@ export class MonitorPropagator {
 				// live authoring turn still completes and fences on its own lease.
 				if (output !== undefined) {
 					if (this.#database.monitors.eventLiveLeaseOwner(row.event_id, this.#now())) continue;
-					const silent = row.stage === "authored_no_delivery" || isSilentNote(output);
-					this.#author(row.event_id, output, silent, row);
-					if (silent) this.deliveryExpired([row.event_id]);
+					const deliver = this.#database.monitors.authoredDeliver(row.event_id) === true;
+					const settleNoDelivery = row.stage === "authored_no_delivery" || !deliver;
+					this.#author(row.event_id, output, deliver, row);
+					if (settleNoDelivery) this.deliveryExpired([row.event_id]);
 					continue;
 				}
 				// A silent note is never delivered, so `authored` would wait forever for a
@@ -2007,13 +2011,18 @@ export class MonitorPropagator {
 			// holds, route such rows through the same stored-answer recovery as
 			// reconcile (#author's refusal branch repairs the stage and re-enqueues
 			// the STORED answer) and never claim them for fresh authoring.
-			const staleAuthoredRows: Array<{ row: MonitorEventDbRow; output: string }> = [];
+			const staleAuthoredRows: Array<{ row: MonitorEventDbRow; output: string; deliver: boolean }> = [];
 			for (const row of leased) {
 				const output = this.#database.monitors.authoredOutput(row.event_id);
-				if (output !== undefined) staleAuthoredRows.push({ row, output });
+				if (output !== undefined)
+					staleAuthoredRows.push({
+						row,
+						output,
+						deliver: this.#database.monitors.authoredDeliver(row.event_id) === true,
+					});
 			}
 			for (const stale of staleAuthoredRows) {
-				this.#author(stale.row.event_id, stale.output, isSilentNote(stale.output), stale.row);
+				this.#author(stale.row.event_id, stale.output, stale.deliver, stale.row);
 				// A failure of the fresh batch must not replace the recovered delivery's batch id.
 				this.#database.transaction((tx) => this.#database.monitors.eventReleaseLease(tx, stale.row.event_id, leaseId));
 			}
@@ -2896,6 +2905,7 @@ export class MonitorPropagator {
 					const authored = parseAuthoredArray(response) as Array<{
 						eventId?: unknown;
 						note?: unknown;
+						deliver?: unknown;
 						factKey?: unknown;
 						revision?: unknown;
 					}>;
@@ -2911,6 +2921,15 @@ export class MonitorPropagator {
 					for (const entry of authored) {
 						if (typeof entry.eventId !== "string" || typeof entry.note !== "string") {
 							throw new Error("authoring response entry missing eventId or note");
+						}
+						if (typeof entry.deliver !== "boolean") {
+							throw new Error("authoring response entry missing boolean deliver");
+						}
+						if (entry.deliver) {
+							if (entry.note.trim() === "")
+								throw new Error("authoring response entry missing non-empty note for deliver true");
+							if (isSilentOutput(entry.note))
+								throw new Error("authoring response entry is invalid: deliver true with a silence marker note");
 						}
 						if (monitor.changeOnlyPolicy && (entry.factKey !== undefined || entry.revision !== undefined)) {
 							const { factKey, revision } = entry;
@@ -2937,12 +2956,15 @@ export class MonitorPropagator {
 						if (
 							typeof entry.eventId === "string" &&
 							fenced.some((row) => row.event_id === entry.eventId) &&
-							typeof entry.note === "string"
+							typeof entry.note === "string" &&
+							typeof entry.deliver === "boolean"
 						) {
 							const row = this.#database.monitors.eventGet(entry.eventId);
 							if (!row) continue;
 							const intentId = `monitor-event-intent:${entry.eventId}`;
-							const reportable = Boolean(monitor.reportTo && this.#isReportableResult(monitor, row, entry.note));
+							const reportable = Boolean(
+								entry.deliver && monitor.reportTo && this.#isReportableResult(monitor, row, entry.note, entry.deliver),
+							);
 							const fact = facts.get(entry.eventId);
 							let reportInserted = false;
 							const authoredOk = this.#database.transaction((tx) => {
@@ -2951,7 +2973,7 @@ export class MonitorPropagator {
 									entry.eventId as string,
 									leaseId,
 									entry.note as string,
-									false,
+									entry.deliver as boolean,
 									Date.now(),
 									fact,
 								);
@@ -2966,6 +2988,7 @@ export class MonitorPropagator {
 											originRefJson: JSON.stringify(eventTypeOrigin(row.event_type)),
 											userText: `Monitor event ${entry.eventId}: ${row.event_type}`,
 											replyText: entry.note,
+											deliver: entry.deliver,
 										}),
 									});
 								if (reportable) reportInserted = this.#enqueueMonitorReport(tx, monitor, row, entry.note as string);
@@ -2984,7 +3007,12 @@ export class MonitorPropagator {
 									// Recovery can commit its own delivery turn before a callback throws.
 									// The fresh batch must no longer fail this row under its batch id.
 									recovered.add(entry.eventId);
-									this.#author(entry.eventId, storedNote, isSilentNote(storedNote), row);
+									this.#author(
+										entry.eventId,
+										storedNote,
+										this.#database.monitors.authoredDeliver(entry.eventId) === true,
+										row,
+									);
 								}
 								continue;
 							}
@@ -2998,7 +3026,7 @@ export class MonitorPropagator {
 								monitorId: monitor.monitorId,
 								eventType: row.event_type,
 								firedAt: row.fired_at,
-								stage: "authored",
+								stage: entry.deliver ? "authored" : "authored_no_delivery",
 							});
 						}
 					// The response is validated and every fenced row has persisted output (or
@@ -3029,6 +3057,12 @@ export class MonitorPropagator {
 								continue;
 							}
 							if (this.#database.monitors.authoredOutput(row.event_id) === undefined) continue;
+							if (this.#database.monitors.authoredDeliver(row.event_id) !== true) {
+								// deliver:false already settled at authored_no_delivery with its stored decision.
+								noDeliveryRecorded = true;
+								settledNoDelivery.push(row.event_id);
+								continue;
+							}
 							const updated = this.#database.transaction((tx) =>
 								this.#database.monitors.eventFencedUpdate(tx, row.event_id, leaseId, "authored_no_delivery", batchId),
 							);
@@ -3050,43 +3084,26 @@ export class MonitorPropagator {
 					// fenced event still holding its lease (same transaction). A stale
 					// attempt therefore cannot emit a second delivery.
 					const deliveryId = crypto.randomUUID();
-					// Evaluate silence PER NOTE BEFORE joining: a silent note in a batch
-					// must not leak, and a real note must not be swallowed by a neighbour's marker.
-					// Only process entries that were successfully authored (persistence accepted).
-					const nonSilentEntries = authored
-						.filter(
-							(entry): entry is { eventId: string; note: string } =>
-								typeof entry.eventId === "string" &&
-								typeof entry.note === "string" &&
-								successfullyAuthoredIds.has(entry.eventId) &&
-								fenced.some((row) => row.event_id === entry.eventId),
-						)
-						.filter((entry) => !isSilentNote(entry.note));
-					const silentEntries = authored
-						.filter(
-							(entry): entry is { eventId: string; note: string } =>
-								typeof entry.eventId === "string" &&
-								typeof entry.note === "string" &&
-								successfullyAuthoredIds.has(entry.eventId) &&
-								fenced.some((row) => row.event_id === entry.eventId),
-						)
-						.filter((entry) => isSilentNote(entry.note));
-					// Mark all silent notes as authored_no_delivery
-					let noDeliveryRecorded = false;
-					const settledSilent: string[] = [];
-					for (const entry of silentEntries) {
-						if (this.#database.monitors.authoredOutput(entry.eventId) === undefined) continue;
-						const updated = this.#database.transaction((tx) =>
-							this.#database.monitors.eventFencedUpdate(tx, entry.eventId, leaseId, "authored_no_delivery", batchId),
-						);
-						if (updated) {
-							noDeliveryRecorded = true;
-							settledSilent.push(entry.eventId);
-						}
-					}
-					const validDeliveryEntries: typeof nonSilentEntries = [];
+					// Honor the persisted deliver decision PER ENTRY BEFORE joining: a deliver:false
+					// entry in a batch must not leak, and a deliver:true entry must not be
+					// swallowed by a neighbour's decision. Only process entries whose
+					// persistence was accepted.
+					const authoredEntries = authored.filter(
+						(entry): entry is { eventId: string; note: string; deliver: boolean } =>
+							typeof entry.eventId === "string" &&
+							typeof entry.note === "string" &&
+							typeof entry.deliver === "boolean" &&
+							successfullyAuthoredIds.has(entry.eventId) &&
+							fenced.some((row) => row.event_id === entry.eventId) &&
+							this.#database.monitors.authoredDeliver(entry.eventId) === entry.deliver,
+					);
+					const deliveryEntries = authoredEntries.filter((entry) => entry.deliver);
+					const noDeliveryEntries = authoredEntries.filter((entry) => !entry.deliver);
+					const noDeliveryRecorded = noDeliveryEntries.length > 0;
+					const settledSilent: string[] = noDeliveryEntries.map((entry) => entry.eventId);
+					const validDeliveryEntries: Array<{ eventId: string; note: string }> = [];
 					const contractFailures = new Map<number | null, [MonitorEventDbRow, ...MonitorEventDbRow[]]>();
-					for (const entry of nonSilentEntries) {
+					for (const entry of deliveryEntries) {
 						const eventRow = fenced.find((row) => row.event_id === entry.eventId);
 						const isEcho = eventRow ? this.#isContractEcho(monitor, eventRow, entry.note) : false;
 						if (!isEcho) {
@@ -3117,7 +3134,7 @@ export class MonitorPropagator {
 							}
 						}
 					}
-					// Deliver only non-silent notes that contain information beyond the contract.
+					// Deliver only deliver:true notes that contain information beyond the contract.
 					if (validDeliveryEntries.length > 0) {
 						const origin = target.origin;
 						const audience = originKey(origin);
@@ -4878,7 +4895,7 @@ export class MonitorPropagator {
 			monitor.monitorId,
 			MONITOR_DIGEST_MAX_NOTES * DIGEST_NOTE_SCAN_FACTOR,
 		)) {
-			if (isSilentNote(row.note) || this.#isContractEcho(monitor, row, row.note)) continue;
+			if (!row.deliver || this.#isContractEcho(monitor, row, row.note)) continue;
 			notes.push({ eventType: row.event_type, firedAt: row.fired_at, note: row.note });
 		}
 		return notes;
@@ -4904,20 +4921,20 @@ export class MonitorPropagator {
 	#author(
 		eventId: string,
 		note: string,
-		noDelivery = false,
+		deliver: boolean,
 		row?: Pick<MonitorEventDbRow, "event_id" | "monitor_id" | "event_type" | "payload_json" | "fired_at">,
 	): void {
 		const eventRow = row ?? this.#database.monitors.eventGet(eventId);
 		if (!eventRow) return;
 		const monitor = this.#registry.get(eventRow.monitor_id);
-		const reportable = Boolean(monitor?.reportTo && this.#isReportableResult(monitor, eventRow, note));
+		const reportable = Boolean(monitor?.reportTo && this.#isReportableResult(monitor, eventRow, note, deliver));
 		const intentId = `monitor-event-intent:${eventId}`;
 		let recovered: ChatMessagePayload | undefined;
 		let terminalStage: "contract_unmet" | "failed_no_retry" | "authored_no_delivery" | undefined;
 		let intentInserted = false;
 		let reportInserted = false;
 		const result = this.#database.transaction((tx) => {
-			const updated = this.#database.monitors.authorFenced(tx, eventId, "", note, noDelivery);
+			const updated = this.#database.monitors.authorFenced(tx, eventId, "", note, deliver);
 			if (updated) {
 				// Row was successfully updated: create/update intent with new note and enqueue report.
 				if (!this.#database.memory.get(intentId)) {
@@ -4930,6 +4947,7 @@ export class MonitorPropagator {
 							originRefJson: JSON.stringify(eventTypeOrigin(eventRow.event_type)),
 							userText: `Monitor event ${eventId}: ${eventRow.event_type}`,
 							replyText: note,
+							deliver,
 						}),
 					});
 					intentInserted = true;
@@ -4946,6 +4964,7 @@ export class MonitorPropagator {
 				// settles immediately for silence or report-only delivery.
 				const storedOutput = this.#database.monitors.authoredOutput(eventId);
 				if (storedOutput === undefined) return false;
+				const storedDeliver = this.#database.monitors.authoredDeliver(eventId) === true;
 				// The stored output is authoritative and immutable, so this event no
 				// longer needs its authoring-turn pointer for recovery. Retire only this
 				// event's captured pointer; unfinished batch siblings keep theirs (and
@@ -4962,6 +4981,7 @@ export class MonitorPropagator {
 							originRefJson: JSON.stringify(eventTypeOrigin(eventRow.event_type)),
 							userText: `Monitor event ${eventId}: ${eventRow.event_type}`,
 							replyText: storedOutput,
+							deliver: storedDeliver,
 						}),
 					});
 					intentInserted = true;
@@ -4970,7 +4990,7 @@ export class MonitorPropagator {
 				if (!current) return false;
 				const regressed = ["admitted", "batched", "dispatched", "failed"].includes(current.stage);
 				if (!regressed && current.stage !== "authored") return false;
-				if (isSilentNote(storedOutput)) {
+				if (!storedDeliver) {
 					terminalStage = "authored_no_delivery";
 					this.#database.monitors.eventUpdate(tx, eventId, terminalStage);
 					return false;
@@ -5056,28 +5076,24 @@ export class MonitorPropagator {
 		if (intentInserted) this.#memory.enqueueExistingId(intentId);
 		if (reportInserted && monitor?.reportTo) this.#notifyMonitorReport(monitor.reportTo);
 		if (terminalStage) this.#emitStage(eventRow, terminalStage);
-		if (result) this.#emitStage(eventRow, noDelivery ? "authored_no_delivery" : "authored");
+		if (result) this.#emitStage(eventRow, deliver ? "authored" : "authored_no_delivery");
 	}
 	/**
-	 * True when a row's persisted authored_outputs is gone but its memory intent
-	 * still records a silent reply: the pre-#842 shape of an event authored
-	 * [SILENT] whose output row was swept. Such a row stranded at `authored`
-	 * waits forever for a delivery confirmation that cannot come (#94), so
-	 * reconcile terminalizes it as authored_no_delivery instead.
+	 * True only when the memory intent carries an explicit stored deliver:false
+	 * decision for a pre-#842 row whose authored_outputs row was swept. Legacy
+	 * intents without that field have no stored decision; never infer silence
+	 * from their note text.
 	 */
 	#sweptIntentWasSilent(eventId: string): boolean {
 		const intent = this.#database.memory.get(`monitor-event-intent:${eventId}`);
 		if (!intent) return false;
 		try {
 			const parsed: unknown = JSON.parse(intent.payload_json);
-			// A well-formed intent carries the reply in `replyText`. A legacy
-			// intent whose payload is a bare string predates the structured
-			// payload: `coversEvent` matches it by substring, so its content
-			// proves nothing about the note. The only bare payload that counts as
-			// a silent note is the literal silence token itself.
-			const replyText = (parsed as { replyText?: unknown } | null)?.replyText;
-			if (typeof replyText === "string") return isSilentNote(replyText);
-			return typeof parsed === "string" && isSilentOutput(parsed);
+			if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+				const deliver = (parsed as { deliver?: unknown }).deliver;
+				return deliver === false;
+			}
+			return false;
 		} catch {
 			// A non-JSON payload says nothing about the note; never invent silence.
 			return false;
@@ -5139,8 +5155,9 @@ export class MonitorPropagator {
 		monitor: MonitorRecord,
 		event: Pick<MonitorEventDbRow, "event_id" | "event_type" | "payload_json" | "fired_at">,
 		note: string,
+		deliver: boolean,
 	): boolean {
-		if (isSilentNote(note)) return false;
+		if (!deliver) return false;
 		if (!resolvePublicationTarget(monitor, this.#ownerTarget)) return true;
 		return !this.#isContractEcho(monitor, event, note);
 	}

@@ -386,7 +386,7 @@ test("gateway.status stays responsive while monitor authoring is in flight (#998
 		respond: async () => {
 			entered?.();
 			await parked;
-			return JSON.stringify([{ eventId, note: "authored after status probe" }]);
+			return JSON.stringify([{ eventId, note: "authored after status probe", deliver: true }]);
 		},
 	});
 	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
@@ -1278,7 +1278,7 @@ test("confirming a valid note does not clear contract-unmet failures in its moni
 				firedAt: new Date().toISOString(),
 			});
 			database.monitors.eventUpdate(tx, eventId, "authored", batchId);
-			database.monitors.authoredOutputCreate(tx, eventId, output);
+			database.monitors.authoredOutputCreate(tx, eventId, output, true);
 		});
 	};
 	for (let index = 0; index < 3; index++) {
@@ -1395,7 +1395,7 @@ test("delivery sweep expirations degrade delivery readiness, including monitor b
 				firedAt: new Date().toISOString(),
 			});
 			database.monitors.eventUpdate(tx, eventId, "authored", batchId);
-			database.monitors.authoredOutputCreate(tx, eventId, "monitor report");
+			database.monitors.authoredOutputCreate(tx, eventId, "monitor report", true);
 		});
 		expect(
 			ledger.createPending({
@@ -1583,7 +1583,7 @@ test("an expired monitor delivery fails its authored events with evidence; a con
 			firedAt: new Date().toISOString(),
 		});
 		database.monitors.eventUpdate(tx, eventId, "authored", batchId);
-		database.monitors.authoredOutputCreate(tx, eventId, "report");
+		database.monitors.authoredOutputCreate(tx, eventId, "report", true);
 	});
 	const origin = { platform: "loopback", kind: "loopback", conversationId: "loopback" } as const;
 	const deliveryId = "monitor-delivery";

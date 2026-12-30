@@ -380,7 +380,7 @@ test("monitor authoring loss gates ops.cycle while delivery stays healthy, and c
 					firedAt: at(minutesAgo),
 				});
 				database.monitors.eventUpdate(tx, eventId, stage as never, null);
-				if (authored) database.monitors.authoredOutputCreate(tx, eventId, "note");
+				if (authored) database.monitors.authoredOutputCreate(tx, eventId, "note", true);
 			});
 			return eventId;
 		};
