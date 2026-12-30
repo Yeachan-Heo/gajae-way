@@ -253,6 +253,10 @@ bun run release:publish   # 빌드 · 패킹 후 npm publish (비-latest 태그�
 
 </details>
 
+## 문의
+
+문의, 협업, 취재: [contact@layofflabs.com](mailto:contact@layofflabs.com)
+
 ## 라이선스
 
 Copyright (C) 2026 Yeachan Heo. [GNU Affero General Public License v3.0](LICENSE) 라이선스를 따릅니다.

@@ -277,6 +277,10 @@ That run-scoped key is deliberate: manual dispatches on a branch that request no
 
 </details>
 
+## Contact
+
+Questions, partnerships or press: [contact@layofflabs.com](mailto:contact@layofflabs.com)
+
 ## License
 
 Copyright (C) 2026 Yeachan Heo. Licensed under the [GNU Affero General Public License v3.0](LICENSE).
