@@ -10,6 +10,7 @@
 - **gateway**: Pin GJC 0.24.3 (a patch update within the verified 0.24 contract, replacing 0.24.1), which admits Anthropic OAuth tool calls by canonical name (#1078)
 
 ### Fixes
+- **build**: Compile the standalone binaries with `--no-compile-autoload-dotenv` and `--no-compile-autoload-bunfig`, so a compiled binary no longer reads `.env` or `bunfig.toml` from the current directory and a repository cannot inject `GAJAEWAY_*` or other environment variables into it
 - **cli**: Reject project-dotenv `GAJAEWAY_BIN_DIR`, `GAJAEWAY_LAUNCH_AGENTS_DIR`, and `GAJAEWAY_GJC_VERSION_TO_PIN` selectors in restart-stack launch and worker paths, keeping explicit launcher values trusted through the restart receipt
 - **docker**: Install the GJC release pinned by the gateway manifest, downloading its binary and checksum directly instead of running the installer from `main`, so the build needs no GitHub API request
 - **gateway**: Hold a monitor event whose CLI-engine turn (`agy`, `claude`, `codex`) ended without a result, such as one cut off by a restart, instead of authoring it a second time
