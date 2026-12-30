@@ -166,6 +166,7 @@ import {
 	laneLastCommits,
 	monitorHasRepositoryDisposalAuthority,
 	utf8Prefix,
+	type WorkDisposeConnection,
 	WorkLaneManager,
 } from "../orchestrator/work-lane";
 import { buildSessionBootstrap } from "../persona/bootstrap";
@@ -2220,6 +2221,15 @@ function monitorOperatorAuthority(connection: Connection, database: Store, runti
 	return connection.operatorAuthenticated === true;
 }
 
+function workDisposeConnection(connection: Connection): WorkDisposeConnection {
+	return {
+		...(connection.sessionPrincipal === undefined ? {} : { principal: connection.sessionPrincipal }),
+		sessionTokenDeclared: connection.sessionTokenDeclared === true,
+		adapterDeclared: connection.adapterDeclared === true,
+		operatorAuthenticated: connection.operatorAuthenticated === true,
+	};
+}
+
 function monitorRepoFollowupParams(name: unknown, eventTypes: unknown): boolean {
 	const specName = typeof name === "string" ? name : "";
 	const types = Array.isArray(eventTypes) ? eventTypes.filter((item): item is string => typeof item === "string") : [];
@@ -2774,7 +2784,7 @@ async function handleRequest(
 			return;
 		}
 		case "work.dispose": {
-			const result = await runtime.work.dispose(request.params);
+			const result = await runtime.work.dispose(request.params, workDisposeConnection(connection));
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
 		}

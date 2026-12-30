@@ -1408,10 +1408,14 @@ export interface WorkDisposition {
 }
 /**
  * Dispose an unbound `awaiting_operator` obligation with an ended attempt.
- * Only the owning conversation, a local operator, or an operator-authorized
- * repo-followup monitor session whose canonical repository identity matches
- * the lane's persisted repository prove authorization. A repository-less lane
- * (no persisted `lane.repository`) cannot be disposed by a monitor session.
+ * Disposal authority is derived from the server-verified connection identity,
+ * never from the `callerSessionId` routing hint. Only the owning conversation,
+ * a verified local-operator connection (direct connection authenticated with
+ * the operator credential, without a session token or adapter declaration),
+ * or an operator-authorized repo-followup monitor session whose canonical
+ * repository identity matches the lane's persisted repository prove
+ * authorization. A repository-less lane (no persisted `lane.repository`) cannot
+ * be disposed by a monitor session.
  */
 export interface WorkDisposeParams {
 	readonly name: string;
@@ -1422,8 +1426,9 @@ export interface WorkDisposeParams {
 	readonly callerSessionId?: string;
 	readonly dryRun?: boolean;
 	/**
-	 * Local-operator-only explicit override for a disowned session with unknown
-	 * liveness. Records an unproven execution-end disposition instead of refusing.
+	 * Verified-local-operator-only explicit override for a disowned session with
+	 * unknown liveness. Records an unproven execution-end disposition instead of
+	 * refusing; session, adapter and token-less connections are rejected.
 	 */
 	readonly acceptUnprovenExit?: boolean;
 }
