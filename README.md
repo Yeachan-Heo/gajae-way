@@ -22,84 +22,65 @@ You hired an intern — you wouldn't build a custom Kanban dashboard just to tal
 
 ---
 
-## 60-Second Quick Start
+## 90-Second Quick Start
 
-### 1. Download the standalone binaries (no Bun or Docker required)
-
-Pick your platform from the [latest release](https://github.com/Yeachan-Heo/gajae-way/releases/latest) (`darwin-arm64`, `linux-x64`, or `linux-arm64`):
+Two commands — no Bun, Docker, Redis, or Postgres required (macOS Apple Silicon, Linux x64/arm64):
 
 ```sh
-# macOS (Apple Silicon) — replace darwin-arm64 with linux-x64 or linux-arm64 on Linux
-mkdir -p ~/gajaeway-bin && cd ~/gajaeway-bin
-curl -fsSL https://github.com/Yeachan-Heo/gajae-way/releases/latest/download/gajaeway-darwin-arm64.tar.gz | tar -xz
+# 1. Install all 6 standalone binaries into ~/.local/bin
+curl -fsSL https://raw.githubusercontent.com/Yeachan-Heo/gajae-way/main/scripts/install.sh | sh
+
+# 2. 1-click Slack App Manifest setup + repo auto-scan (`spawn`) + start broker/daemon/adapter
+$HOME/.local/bin/gajaeway up --engine agy --open
 ```
+
+Make sure Antigravity CLI (`agy` ≥ 1.6.0) is installed and signed in (`agy models`). On a fresh home, `$HOME/.local/bin/gajaeway up --engine agy --open` opens Slack's **1-click App Manifest** page, scans your local repos to draft `SOUL.md` / `USER.md` / `AGENTS.md`, starts the broker, gateway daemon, and chat adapters in the background, and waits until the stack is healthy.
+
+> **Existing configuration:** `gajaeway up` forwards setup flags (`--engine`, `--adapters`, `--owner`, `--discord-app-id`, `--from-env`, `--open`) to setup only when `$GAJAEWAY_HOME/config.json` is missing; with an existing configuration those flags are ignored. To change the configuration, run `gajaeway setup --engine agy --open` first, then `gajaeway up` to start or reconcile the stack.
 
 <details>
-<summary>Or build from source (requires Bun ≥ 1.4.0)</summary>
+<summary>Other install &amp; setup paths (manual tarball, zero-portal OAuth relay, GJC runtime, source build, 3-terminal debug)</summary>
 
-```sh
-git clone https://github.com/Yeachan-Heo/gajae-way.git
-cd gajae-way
-bun install
-bun run build   # emits all 6 standalone binaries into dist/
-```
+- **Manual release tarball:**
+  ```sh
+  mkdir -p ~/gajaeway-bin && cd ~/gajaeway-bin
+  curl -fsSL https://github.com/Yeachan-Heo/gajae-way/releases/latest/download/gajaeway-darwin-arm64.tar.gz | tar -xz
+  ```
+- **Zero-portal OAuth against a hosted relay:**
+  ```sh
+  gajaeway connect slack --engine agy --relay-url https://<your-relay>
+  gajaeway up
+  ```
+- **GJC Runtime (`gjc`):** Requires an authenticated `~/.gjc/agent` profile and source checkout (`Bun >= 1.4.0`):
+  ```sh
+  git clone https://github.com/Yeachan-Heo/gajae-way.git && cd gajae-way
+  bun install && bun run build
+  export GAJAEWAY_HOME="$HOME/.gajaeway"
+  bun -e 'import { installPinnedGjc } from "./packages/cli/src/gjc-install.ts"; const { gjc } = await Bun.file("packages/gateway/package.json").json(); await installPinnedGjc({ home: process.env.GAJAEWAY_HOME!, version: gjc.version });'
+  ./dist/gajaeway setup && ./dist/gajaeway setup --broker-agent && ./dist/gajaeway up
+  ```
+- **Install persistent OS services (`launchd` / `systemd`):**
+  ```sh
+  gajaeway services install --bin-dir "$HOME/.local/bin"
+  ```
+- **Manual 3-terminal run (debugging):**
+  ```sh
+  GAJAEWAY_HOME="$HOME/.gajaeway" gajaeway-gateway broker
+  GAJAEWAY_HOME="$HOME/.gajaeway" gajaeway-gateway daemon
+  GAJAEWAY_HOME="$HOME/.gajaeway" gajaeway-slack   # or gajaeway-discord / gajaeway-telegram
+  ```
 
 </details>
 
-### 2. Connect Slack (1-click) and choose your backend
+> **Heads up:** Default `dmPolicy` is `allowlist` (pass your user ID during setup so DMs work). Group channels answer mentions/replies by default. Verify anytime with `gajaeway status`, test locally with `gajaeway chat`, or stop the stack with `gajaeway down`. See the [Deployment Guide](docs/deployment.md) for Discord (**Message Content Intent**) and Telegram steps.
 
-**Option A — Antigravity CLI (`agy` ≥ 1.6.0, recommended):**  
-Make sure `agy` is installed and signed in (`agy models`), then run `setup --engine agy --open`. It opens Slack's **1-click App Manifest** page and writes `$GAJAEWAY_HOME/config.json` with `"engine": "agy"` automatically:
-
-```sh
-export GAJAEWAY_HOME="$HOME/.gajaeway"
-./gajaeway setup --engine agy --open
-# Or zero-portal OAuth login against a hosted gajae-way relay:
-# ./gajaeway connect slack --engine agy --relay-url https://<your-relay>
-./gajaeway-gateway config check
-```
-
-<details>
-<summary>Option B — GJC Runtime (<code>gjc</code>)</summary>
-
-Requires an authenticated GJC profile at `~/.gjc/agent` and a source checkout to install the pinned GJC package declared in [`packages/gateway/package.json`](packages/gateway/package.json):
-
-```sh
-export GAJAEWAY_HOME="$HOME/.gajaeway"
-bun -e 'import { installPinnedGjc } from "./packages/cli/src/gjc-install.ts"; const { gjc } = await Bun.file("packages/gateway/package.json").json(); await installPinnedGjc({ home: process.env.GAJAEWAY_HOME!, version: gjc.version });'
-./dist/gajaeway setup
-./dist/gajaeway setup --broker-agent
-./dist/gajaeway-gateway config check
-```
-
-</details>
-
-> **Heads up:** Default `dmPolicy` is `allowlist` (pass your user ID during setup so DMs work). Group channels answer mentions/replies by default. See the [Deployment Guide](docs/deployment.md) for Discord (**Message Content Intent**) and Telegram steps.
+> **Stopping the stack:** `gajaeway down` binds each verified PID to a Linux `pidfd` before sending signals so a reused PID can never be signaled. On platforms without `pidfd` (including macOS), `down` fails closed before stopping anything; use the installed `launchd`/service manager or stop the broker, daemon, and adapters manually there. A live gateway without an `up-pids.json` ledger is reported as unmanaged rather than silently treated as stopped.
 
 <p align="center">
   <img src="assets/mascot-colors.png" alt="The gajae-way mascot in ten colours" width="760">
 </p>
 
 <p align="center"><sub><strong>What colour is your gajae?</strong> Setup picks one of ten at random as your new employee's profile picture. Discord and Telegram get it automatically; for Slack, setup shows you where to upload it.</sub></p>
-
-### 3. Start your employee
-
-Run the 3 lightweight binaries (or install `launchd` / `systemd` services with `./gajaeway services install --bin-dir "$PWD"`):
-
-```sh
-# Terminal 1: runtime broker (hosts agy server or gjc broker)
-GAJAEWAY_HOME="$HOME/.gajaeway" ./gajaeway-gateway broker
-
-# Terminal 2: durable gateway daemon
-GAJAEWAY_HOME="$HOME/.gajaeway" ./gajaeway-gateway daemon
-
-# Terminal 3: chat adapter (slack, discord, or telegram — run one or several)
-GAJAEWAY_HOME="$HOME/.gajaeway" ./gajaeway-slack
-
-# Check status or chat directly from your terminal
-GAJAEWAY_HOME="$HOME/.gajaeway" ./gajaeway status
-GAJAEWAY_HOME="$HOME/.gajaeway" ./gajaeway chat
-```
 
 ---
 
@@ -256,9 +237,9 @@ It is not a ready-to-chat deployment: it has no broker service, private pinned-G
 
 ### Publishing packages
 
-`@gajae-gateway/protocol`, `@gajae-gateway/images`, `@gajae-gateway/sdk`, and `@gajae-gateway/cli` are npm-publishable under the `@gajae-gateway` scope. Each has a `build` step that bundles `src/` into ESM `dist/*.js` with Bun, emits `.d.ts` declarations with `tsc` (`emitDeclarationOnly`), and a `prepublishOnly` script that builds before publishing. Protocol, images, and SDK target Node; the CLI targets Bun and requires Bun at runtime. Packing must go through Bun (`bun pm pack`) so `workspace:*` dependencies are rewritten to exact published versions — see [`artifacts/ultragoal-npm-clean-install-verification.txt`](artifacts/ultragoal-npm-clean-install-verification.txt).
+`@gajae-gateway/protocol`, `@gajae-gateway/images`, `@gajae-gateway/sdk`, and `@gajae-gateway/cli` are npm-publishable under the `@gajae-gateway` scope. Each has a `build` step that bundles `src/` into ESM `dist/*.js` with Bun, emits `.d.ts` declarations with `tsc` (`emitDeclarationOnly`), and a `prepublishOnly` script that builds before publishing. Protocol, images, and SDK target Node; the CLI targets Bun and requires Bun at runtime. The published tarball includes `dist/` (resolved by `main` and the default export condition) and `src/` (resolved by the `bun` and `types` conditions; the `types` field points to source, not the generated declarations). Protocol has zero runtime dependencies; images depends on protocol, `image-size`, and `jimp`. Packing must go through Bun, not plain npm: `npm pack --dry-run` only lists a package's contents and does **not** rewrite dependencies — plain `npm pack`/`npm publish` of a package directory leaves `workspace:*` in the packed manifest, which a real npm consumer cannot resolve. `bun pm pack` rewrites each published package's `workspace:*` dependencies on protocol, images, and SDK to the exact versions being packed, producing a registry-valid manifest — the SDK install check is recorded in [`artifacts/ultragoal-npm-clean-install-verification.txt`](artifacts/ultragoal-npm-clean-install-verification.txt).
 
-`scripts/release-packages.ts` releases packages in dependency order (`protocol` → `images` → `sdk` → `cli`):
+`scripts/release-packages.ts` releases packages in dependency order (`protocol` → `images` → `sdk` → `cli`): images and SDK depend on protocol, and CLI depends on SDK.
 
 ```sh
 bun run release:dry-run   # builds each package, then `bun pm pack`s it into dist-packed/ — never touches the registry

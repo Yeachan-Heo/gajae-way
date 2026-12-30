@@ -156,6 +156,11 @@ async function probeSocketConnection(socketPath: string): Promise<SocketConnectP
 	}
 }
 
+/** True when a listener accepts a Unix socket connection at `socketPath`. */
+export async function gatewaySocketAcceptsConnections(socketPath: string): Promise<boolean> {
+	return (await probeSocketConnection(socketPath)).accepts;
+}
+
 /**
  * Reads gateway.status, but reports a live booting/stopping process as a
  * degraded `starting` status instead of hanging until the caller's probe

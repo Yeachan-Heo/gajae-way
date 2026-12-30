@@ -26,6 +26,7 @@ import {
 } from "../src/main";
 import { restartReceiptPath } from "../src/restart-stack";
 import { installServices, resolvePath, serviceSpecs } from "../src/services";
+import { UP_USAGE } from "../src/up";
 
 async function runOpsCli(
 	command: "slo" | "cycle",
@@ -1821,6 +1822,15 @@ describe("usage guard", () => {
 
 	test("an unknown subcommand is a usage error", () => {
 		for (const command of ["bogus", "--help", "-h", "status-ish", ""]) expect(usageFor(command)).toBe(CLI_USAGE);
+	});
+
+	test("global usage lists the exact accepted up flags", () => {
+		const upStart = CLI_USAGE.indexOf("|up ");
+		const downStart = CLI_USAGE.indexOf("|down");
+		expect(upStart).toBeGreaterThanOrEqual(0);
+		expect(downStart).toBeGreaterThan(upStart);
+		const upSegment = CLI_USAGE.slice(upStart + 1, downStart);
+		expect(`usage: gajaeway ${upSegment}`).toBe(UP_USAGE);
 	});
 
 	test("every dispatchable command passes the guard", () => {

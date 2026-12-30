@@ -28,7 +28,11 @@ test("event-type sessions persist until their explicit epoch is bumped", async (
 			},
 			respond: async (_id: string, text: string) =>
 				JSON.stringify([
-					{ eventId: (JSON.parse(text.match(/\[.*\]$/s)![0]) as Array<{ eventId: string }>)[0]!.eventId, note: "ok" },
+					{
+						eventId: (JSON.parse(text.match(/\[.*\]$/s)![0]) as Array<{ eventId: string }>)[0]!.eventId,
+						note: "ok",
+						deliver: true,
+					},
 				]),
 		});
 		const pipeline = new MonitorPropagator({

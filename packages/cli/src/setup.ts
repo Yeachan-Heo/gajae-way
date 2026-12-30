@@ -526,8 +526,8 @@ const SETUP_PROJECT_ENV_FILES = [
  * setup consults the engine's executable variable or PATH or probes any candidate. Mirrors the
  * runtime resolution guard so setup never executes a project-selected binary.
  */
-function assertTrustedCliSetupEnvironment(executableEnv: string, env: NodeJS.ProcessEnv): void {
-	const selectorEnv = new Set([executableEnv, "HOME", "USERPROFILE", "PATH"]);
+function assertTrustedCliSetupEnvironment(selectorEnvs: readonly string[], env: NodeJS.ProcessEnv): void {
+	const selectorEnv = new Set(selectorEnvs);
 	const roots = new Set<string>([process.cwd()]);
 	if (env.PWD) roots.add(env.PWD);
 	for (const root of roots) {
@@ -666,7 +666,7 @@ async function resolveCliSetupExecutable(
 ): Promise<CliSetupExecutableResolution> {
 	const { binary, executableEnv, productName, minVersion } = CLI_ENGINE_SPECS[engine];
 	try {
-		assertTrustedCliSetupEnvironment(executableEnv, env);
+		assertTrustedCliSetupEnvironment([executableEnv, "HOME", "USERPROFILE", "PATH"], env);
 	} catch (error) {
 		const detail = error instanceof Error ? error.message : String(error);
 		return { error: `cannot configure engine "${engine}": ${detail}` };
@@ -1077,7 +1077,10 @@ async function defaultBrokerAgentRunner(command: readonly string[]): Promise<Bro
 async function setupBinDir(options: RunSetupOptions): Promise<string> {
 	if (options.binDir !== undefined) return options.binDir;
 	const env = options.env ?? process.env;
-	if (env.GAJAEWAY_BIN_DIR) return env.GAJAEWAY_BIN_DIR;
+	if (env.GAJAEWAY_BIN_DIR) {
+		assertTrustedCliSetupEnvironment(["GAJAEWAY_BIN_DIR"], env);
+		return env.GAJAEWAY_BIN_DIR;
+	}
 	const executable = await realpath(process.execPath).catch(() => undefined);
 	if (executable !== undefined && basename(executable).startsWith("gajaeway")) return dirname(executable);
 	throw new SetupError("setup --broker-agent requires the installed gajaeway binary or an explicit bin directory");
