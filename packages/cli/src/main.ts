@@ -91,7 +91,7 @@ import {
 } from "./services";
 import { type RunSetupOptions, runSetup } from "./setup";
 import { type RunSpawnOptions, runSpawn } from "./spawn";
-import { parseUpdateArgs, readPinnedGjcVersion, renderUpdate, runUpdate, type UpdateDeps } from "./update";
+import { parseUpdateArgs, renderUpdate, runUpdate, type UpdateDeps } from "./update";
 import { parseWorkAnswersArgs } from "./work-answers";
 
 /**
@@ -1255,19 +1255,9 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 					const home = homeForEnvironment(process.env);
 					const flag = parsed.rest[1];
 					if (flag === "--run" && parsed.rest.length === 3 && parsed.rest[2]) {
-						// Resolve the gjc version to pin after broker restart: the explicit
-						// env override wins, otherwise read the release manifest's pin.
-						let gjcVersionToPinAfterBrokerRestart = process.env.GAJAEWAY_GJC_VERSION_TO_PIN;
-						if (gjcVersionToPinAfterBrokerRestart === undefined) {
-							const binDir = process.env.GAJAEWAY_BIN_DIR;
-							if (binDir !== undefined) {
-								try {
-									gjcVersionToPinAfterBrokerRestart = await readPinnedGjcVersion(join(binDir, "package.json"));
-								} catch {
-									// Without a readable release manifest, restart without a pin flip.
-								}
-							}
-						}
+						// Resolve the gjc version to pin after broker restart: the explicit env override wakes
+						// the pin flip here; otherwise restart-stack reads the trusted release manifest itself.
+						const gjcVersionToPinAfterBrokerRestart = process.env.GAJAEWAY_GJC_VERSION_TO_PIN;
 
 						const receipt = await runRestartStack({
 							...options.restartStack?.run,

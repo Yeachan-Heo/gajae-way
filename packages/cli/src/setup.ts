@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { constants as fsConstants, readFileSync } from "node:fs";
+import { constants as fsConstants } from "node:fs";
 import { access, chmod, mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
@@ -19,6 +19,7 @@ import {
 import { giveAvatars } from "./avatar";
 import { type BrowserOpener, openBrowserUrl } from "./browser";
 import { printDiscordBotReady, printDiscordSetupGuide } from "./discord-setup";
+import { assertTrustedProjectEnvironment } from "./project-dotenv";
 import { buildSlackAppManifest, generateSlackManifestUrl, printSlackSetupGuide } from "./slack-setup";
 
 /**
@@ -511,46 +512,6 @@ async function cliExecutableFile(path: string): Promise<string | undefined> {
 	}
 }
 
-const SETUP_PROJECT_ENV_FILES = [
-	".env",
-	".env.local",
-	".env.development",
-	".env.production",
-	".env.test",
-	".env.development.local",
-	".env.production.local",
-	".env.test.local",
-];
-/**
- * Fail closed when a project dotenv could feed the executable selector, before
- * setup consults the engine's executable variable or PATH or probes any candidate. Mirrors the
- * runtime resolution guard so setup never executes a project-selected binary.
- */
-function assertTrustedCliSetupEnvironment(executableEnv: string, env: NodeJS.ProcessEnv): void {
-	const selectorEnv = new Set([executableEnv, "HOME", "USERPROFILE", "PATH"]);
-	const roots = new Set<string>([process.cwd()]);
-	if (env.PWD) roots.add(env.PWD);
-	for (const root of roots) {
-		for (const file of SETUP_PROJECT_ENV_FILES) {
-			let text: string;
-			try {
-				text = readFileSync(join(root, file), "utf8");
-			} catch (error) {
-				if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
-				throw error;
-			}
-			for (const match of text.matchAll(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/gm)) {
-				const name = match[1];
-				if (name === undefined) continue;
-				const key = process.platform === "win32" ? name.toUpperCase() : name;
-				if (selectorEnv.has(key) && env[key] !== undefined) {
-					throw new Error(`Cannot trust project-declared ${key}; launch from a clean service directory`);
-				}
-			}
-		}
-	}
-}
-
 const SETUP_CLI_PROBE_TIMEOUT_MS = 2_000;
 
 /**
@@ -666,7 +627,7 @@ async function resolveCliSetupExecutable(
 ): Promise<CliSetupExecutableResolution> {
 	const { binary, executableEnv, productName, minVersion } = CLI_ENGINE_SPECS[engine];
 	try {
-		assertTrustedCliSetupEnvironment(executableEnv, env);
+		assertTrustedProjectEnvironment([executableEnv, "HOME", "USERPROFILE", "PATH"], env);
 	} catch (error) {
 		const detail = error instanceof Error ? error.message : String(error);
 		return { error: `cannot configure engine "${engine}": ${detail}` };

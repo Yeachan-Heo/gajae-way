@@ -18,6 +18,7 @@ import { type CycleGateObservation, ProtocolError } from "@gajae-gateway/protoco
 import { GajaewayClient } from "@gajae-gateway/sdk";
 
 import { flipGjcPin } from "./gjc-install";
+import { assertTrustedProjectEnvironment } from "./project-dotenv";
 import {
 	adapterConfigPath,
 	BROKER_UNIT,
@@ -144,6 +145,8 @@ export interface RestartReceipt {
 	readonly requestedAt: string;
 	supervisorPid?: number;
 	finishedAt?: string;
+	/** Explicit installed bin directory passed by the launcher and trusted by its worker. */
+	binDir?: string;
 	/** Why the sequence never ran, e.g. the supervisor could not be started. */
 	detail?: string;
 	/** Warning for a safe, narrowly-scoped transition from a pre-drain gateway release. */
@@ -228,6 +231,13 @@ export interface RunRestartOptions {
 }
 
 const RECEIPT_FILE = "restart-stack.json";
+
+/** Reject a project dotenv GAJAEWAY_BIN_DIR unless the caller supplied an explicit bin directory. */
+function assertTrustedRestartBinDirEnvironment(env: NodeJS.ProcessEnv, explicitBinDir: string | undefined): void {
+	if (explicitBinDir !== undefined) return;
+	if (!env.GAJAEWAY_BIN_DIR?.trim()) return;
+	assertTrustedProjectEnvironment(["GAJAEWAY_BIN_DIR"], env);
+}
 const VERIFY_TIMEOUT_MS = 90_000;
 /**
  * Bounded post-restart ops.cycle gate settle window. The supervisor polls the
@@ -448,6 +458,7 @@ function newReceipt(
 	now: number,
 	trigger: "update" | "manual",
 	skipBrokerUnit = false,
+	binDir?: string,
 ): RestartReceipt {
 	const commands = restartStackCommands(platform, uid, { skipBrokerUnit });
 	return {
@@ -455,6 +466,7 @@ function newReceipt(
 		trigger,
 		state: "queued",
 		drainPrepared: false,
+		...(binDir === undefined ? {} : { binDir }),
 		platform,
 		requestedAt: new Date(now).toISOString(),
 		steps: restartOrder(platform, { skipBrokerUnit }).map((spec, index) => ({
@@ -887,6 +899,9 @@ async function validateBrokerProvisionPaths(
  * stale or missing aborts the remainder.
  */
 export async function runRestartStack(options: RunRestartOptions): Promise<RestartReceipt> {
+	const queuedReceipt = await readRestartReceipt(options.home);
+	const trustedBinDir = options.binDir ?? (queuedReceipt?.id === options.id ? queuedReceipt.binDir : undefined);
+	assertTrustedRestartBinDirEnvironment(options.env ?? process.env, trustedBinDir);
 	let lease: Lease;
 	try {
 		lease = await acquireLease(options.home, "update");
@@ -1059,14 +1074,6 @@ async function runRestartStackWithLease(
 	const pollMs = options.pollMs ?? POLL_MS;
 	const commandTimeoutMs = options.commandTimeoutMs ?? SERVICE_COMMAND_TIMEOUT_MS;
 	const env = options.env ?? process.env;
-	const deployedExecutable = await realpath(process.execPath).catch(() => undefined);
-	const installedBinDir =
-		options.binDir ??
-		env.GAJAEWAY_BIN_DIR ??
-		(deployedExecutable !== undefined && basename(deployedExecutable).startsWith("gajaeway")
-			? dirname(deployedExecutable)
-			: undefined);
-	const binDir = installedBinDir ?? dirname(process.execPath);
 	const engineConfig = await readServiceEngineConfig(options.home);
 	const skipBrokerUnit = engineConfig.skipBrokerUnit;
 
@@ -1082,7 +1089,25 @@ async function runRestartStackWithLease(
 	const receipt =
 		existing?.id === options.id
 			? existing
-			: newReceipt(options.id, platform, options.uid, now(), options.trigger ?? "manual", skipBrokerUnit);
+			: newReceipt(
+					options.id,
+					platform,
+					options.uid,
+					now(),
+					options.trigger ?? "manual",
+					skipBrokerUnit,
+					options.binDir,
+				);
+	const trustedReceiptBinDir = existing?.id === options.id ? existing.binDir : undefined;
+	const deployedExecutable = await realpath(process.execPath).catch(() => undefined);
+	const installedBinDir =
+		options.binDir ??
+		trustedReceiptBinDir ??
+		env.GAJAEWAY_BIN_DIR ??
+		(deployedExecutable !== undefined && basename(deployedExecutable).startsWith("gajaeway")
+			? dirname(deployedExecutable)
+			: undefined);
+	const binDir = installedBinDir ?? dirname(process.execPath);
 	receipt.state = "running";
 	receipt.supervisorPid = process.pid;
 	await writeReceipt(options.home, receipt);
@@ -1877,6 +1902,8 @@ export async function launchRestartStack(
 	options: LaunchRestartOptions,
 ): Promise<{ readonly receipt: RestartReceipt; readonly supervisorPid: number }> {
 	const platform = options.platform ?? currentPlatform();
+	const workerEnv = options.env ?? process.env;
+	assertTrustedRestartBinDirEnvironment(workerEnv, options.binDir);
 	let servicesLease: Lease | undefined;
 	try {
 		if (!options.servicesLeaseHeld) servicesLease = await acquireLease(options.home, "services");
@@ -1890,10 +1917,10 @@ export async function launchRestartStack(
 			Date.now(),
 			options.trigger ?? "manual",
 			engineConfig.skipBrokerUnit,
+			options.binDir,
 		);
 		await writeReceipt(options.home, receipt);
 		const worker = [...(options.worker ?? [...cliCommand(), "ops", "restart-stack"]), "--run", receipt.id];
-		const workerEnv = options.env ?? process.env;
 		const gatewaySocketPath = options.gatewaySocketPath ?? workerEnv.GAJAEWAY_SOCKET_PATH;
 		const argv = supervisorArgv(
 			platform,
