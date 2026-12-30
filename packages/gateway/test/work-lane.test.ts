@@ -17837,7 +17837,16 @@ test("issue #579: a compiled binary resolves the service directory from its own 
 			`import { getServiceDirectory } from ${JSON.stringify(join(import.meta.dir, "../src/orchestrator/work-lane"))};\nconsole.log(getServiceDirectory());\n`,
 		);
 		const outfile = join(dir, "probe");
-		const build = Bun.spawnSync([process.execPath, "build", "--compile", entry, "--outfile", outfile]);
+		const build = Bun.spawnSync([
+			process.execPath,
+			"build",
+			"--compile",
+			"--no-compile-autoload-dotenv",
+			"--no-compile-autoload-bunfig",
+			entry,
+			"--outfile",
+			outfile,
+		]);
 		expect(build.exitCode).toBe(0);
 		const run = Bun.spawnSync([outfile], { cwd: dir });
 		expect(run.exitCode).toBe(0);
