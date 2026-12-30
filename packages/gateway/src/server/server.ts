@@ -4923,6 +4923,15 @@ async function editChat(
 	await runtime.personaSessions.notifyInbound(key);
 }
 
+/** A reply is wholly silent when every [BREAK] part is empty or a silence directive. */
+function isWhollySilentText(text: string): boolean {
+	const parts = text
+		.split(/\n\s*\[BREAK\]\s*\n?/)
+		.map((part) => part.trim())
+		.filter((part) => part.length > 0);
+	return parts.length > 0 && parts.every((part) => isSilentOutput(part));
+}
+
 /** Rendered text carried by a delivery ledger row, if readable. */
 function deliveryPayloadText(row: { readonly payloadJson: string } | undefined): string | undefined {
 	if (!row) return undefined;
@@ -5016,6 +5025,10 @@ function ensureLegacySummonMirrorInTx(
 		const text = deliveryPayloadText(row);
 		if (typeof text !== "string" || text.length === 0) continue;
 		if (isLegacyTerminalFallbackNotice(text) || isLanguageWithheldNotice(text)) continue;
+		if (isSilentOutput(text)) {
+			console.info(`gateway mirror suppressed opRef=${opRef} reason=silent`);
+			continue;
+		}
 		localTexts.push(text);
 	}
 	if (explicitPost) return undefined;
@@ -6014,8 +6027,12 @@ async function createInboundTurnLifecycle(
 			const missing = [...heldNativeMedia].filter((path) => !already.has(path));
 			const body = parsed?.body ?? message;
 			const allPaths = [...new Set([...already, ...missing])];
-			if (isSilentOutput(body) || isShutupToken(body)) message = allPaths.map((path) => `MEDIA:${path}`).join("\n");
-			else if (missing.length > 0) message = `${message}\n${missing.map((path) => `MEDIA:${path}`).join("\n")}`.trim();
+			const bodySilent = isWhollySilentText(body);
+			if (bodySilent || isShutupToken(body)) {
+				console.info(`gateway delivery suppressed (${turnId}, terminal, ${bodySilent ? "silent" : "shutup"}).`);
+				message = allPaths.map((path) => `MEDIA:${path}`).join("\n");
+			} else if (missing.length > 0)
+				message = `${message}\n${missing.map((path) => `MEDIA:${path}`).join("\n")}`.trim();
 		}
 		if (!message) {
 			await flushHeldFilesAtTurnEnd();
@@ -6122,17 +6139,29 @@ async function createInboundTurnLifecycle(
 		}
 		// Control tokens are internal protocol, never user-visible. Models routinely
 		// wrap them in a "reasoning" preamble ("...nothing to add.\n\n[SILENT]"), so a
-		// part is judged by whether it CLOSES with the token, not whether it equals
-		// it: a part whose last line ends in a silence token is dropped whole. A
-		// token merely mentioned (mid-sentence, in code, or followed by more prose)
-		// is prose: a persona explaining its own rules lost a whole answer when any
-		// occurrence counted (live, 2026-10-12). [REPLY:id] is honoured wherever it
-		// appears and always stripped from the delivered text.
-		const spokenParts = message
+		// part is dropped whole when it begins or ends with a silence token (or is
+		// only control tokens). A token merely mentioned (mid-sentence, glued to
+		// following text, in code, or explained by prose before it) is prose: a
+		// persona explaining its own rules lost a whole answer when any occurrence
+		// counted (live, 2026-10-12). Each part is judged separately, so a leading
+		// marker in one part never discards another part or a routed block.
+		// [REPLY:id] is honoured wherever it appears and always stripped from the
+		// delivered text.
+		const spokenParts: string[] = [];
+		for (const part of message
 			.split(/\n\s*\[BREAK\]\s*\n?/)
 			.map((part) => part.trim())
-			.filter((part) => part.length > 0 && !isSilentOutput(part) && !isShutupToken(part))
-			.slice(0, 5);
+			.filter((part) => part.length > 0)) {
+			if (isSilentOutput(part)) {
+				console.info(`gateway delivery suppressed (${turnId}, ${source}, silent).`);
+				continue;
+			}
+			if (isShutupToken(part)) {
+				console.info(`gateway delivery suppressed (${turnId}, ${source}, shutup).`);
+				continue;
+			}
+			if (spokenParts.length < 5) spokenParts.push(part);
+		}
 		// A persona that decided not to speak often says so instead of emitting
 		// the token (#260). On gated traffic, such a part is dropped like one.
 		const parts =
@@ -6562,7 +6591,7 @@ async function createInboundTurnLifecycle(
 						await deliverAssistantText(frame.assistantText, "interim");
 					} finally {
 						// Reactions, held posts and duplicate frames aren't replies.
-						// A closing SILENT marker after prose also declines the steer.
+						// A leading or closing SILENT marker also declines the steer.
 						if (deliveredParts.length === before && !isSilentOutput(localText)) interimSpeech.restoreAdmission();
 					}
 				} else {
@@ -6701,8 +6730,10 @@ async function createInboundTurnLifecycle(
 				heldLocal.size === 0 &&
 				heldNativeMedia.size === 0 &&
 				heldHandoffs.length === 0 &&
-				isSilentOutput(text)
+				!nonLoopback &&
+				isWhollySilentText(text)
 			) {
+				console.info(`gateway delivery suppressed (${turnId}, terminal, silent).`);
 				commitFinishedTurn(replyText);
 				return true;
 			}
@@ -7632,7 +7663,7 @@ export function currentConversationNotice(origin: OriginRef, adapterMediaDirecto
 		// persona's judgement from the conversation; the runtime only names the tool.
 		...(origin.kind !== "dm" && origin.kind !== "loopback"
 			? [
-					"To stay quiet on a message that is not for you, reply with exactly [SILENT] and nothing else — that suppresses delivery while the message stays recorded.",
+					"To stay quiet on a message that is not for you, reply with exactly [SILENT] and nothing else — delivery is also suppressed when a reply begins with [SILENT] — while the message stays recorded.",
 				]
 			: []),
 		...(origin.kind === "thread"

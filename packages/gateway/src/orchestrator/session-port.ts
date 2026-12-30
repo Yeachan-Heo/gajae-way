@@ -332,8 +332,9 @@ function isUnsupportedOperationFailure(error: unknown): boolean {
 
 /**
  * The parts of a reply the delivery path would post: split on `[BREAK]`,
- * `[REPLY:id]` markers stripped, and every part that is or carries a silence
- * token dropped whole.
+ * `[REPLY:id]` markers stripped, and every part that is or begins/ends with a
+ * silence marker dropped whole. A silence marker in one part never discards
+ * another part.
  */
 export function spokenParts(text: string): string[] {
 	return text

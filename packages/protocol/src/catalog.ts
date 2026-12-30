@@ -2338,33 +2338,46 @@ const MARKDOWN_CODE = /```[\s\S]*?```|(`+)[^\n]*?\1/g;
  * misplaced control token never reaches the room verbatim (live leak,
  * 2026-09-02).
  *
+ * A marker that LEADS the output is the same decision even when prose follows
+ * it: the output is silent when `[SILENT]` / `[silent]` is the first
+ * non-whitespace content and is followed by whitespace, a newline, or end,
+ * including when leading bracketed control tokens precede it
+ * ("[REPLY:id] [SILENT] prose"). A routine report posted this way reached a
+ * chat room (live, 2026-12-30). The leading check runs on the original text,
+ * never on code-stripped text, so a marker inside or after markdown code
+ * cannot be promoted to the leading position.
+ *
  * A marker anywhere else is a mention, not a directive:
  *
  *   - inside markdown code: a reply explaining the protocol
  *     ("`[SILENT]`(답하지 않기) 같은 표시를 해석해요") is a real answer. Counting
  *     it silenced two fully written Discord replies whole (live pilot,
  *     2026-09-29);
- *   - inside a sentence, or followed by more prose: a persona that explained
- *     its own rules ("...reply with exactly [SILENT] when the message is not for
- *     you...") lost a 1,590-character answer as {"none":"silent"} (live,
- *     2026-10-12) while any occurrence counted. A marker on its own line with
- *     prose after it is the same shape (the reply went on, so the marker was
- *     not the decision to stop) and is likewise delivered.
+ *   - inside a sentence, glued to following text ("[SILENT]은 ..."), or
+ *     followed by more prose after a non-marker preamble: a persona that
+ *     explained its own rules ("...reply with exactly [SILENT] when the message
+ *     is not for you...") lost a 1,590-character answer as {"none":"silent"}
+ *     (live, 2026-10-12) while any occurrence counted. A marker on its own line
+ *     with prose before and after it is the same shape (the reply went on, so
+ *     the marker was not the decision to stop) and is likewise delivered.
  */
 const SILENCE_MARKER = /\[(?:SILENT|silent)\]/;
+const LEADING_SILENCE_MARKER = /^(?:\s*\[[^[\]\n]*\])*\s*\[(?:SILENT|silent)\](?=\s|$)/;
 const CLOSING_SILENCE_MARKER = /\[(?:SILENT|silent)\]\s*$/;
 const CONTROL_TOKENS_ONLY = /^(?:\s*\[[^[\]\n]*\])+\s*$/;
 
 export function containsSilenceToken(text: string): boolean {
+	if (LEADING_SILENCE_MARKER.test(text)) return true;
 	const prose = text.replace(MARKDOWN_CODE, "");
 	return CLOSING_SILENCE_MARKER.test(prose) || (CONTROL_TOKENS_ONLY.test(prose) && SILENCE_MARKER.test(prose));
 }
 
 /**
  * Unified silence check: a note is silent if it is EITHER an exact match to
- * a silence token OR closes with an embedded [SILENT] marker (issue #338).
- * Use this in all delivery and recovery paths to prevent silent content from
- * leaking into deliveries while preserving authored notes in records.
+ * a silence token OR contains an embedded [SILENT] marker at the start or the
+ * end (issue #338). Use this in all delivery and recovery paths to prevent
+ * silent content from leaking into deliveries while preserving authored notes
+ * in records.
  */
 export function isSilentOutput(text: string): boolean {
 	return isSilenceToken(text) || containsSilenceToken(text);

@@ -10349,8 +10349,9 @@ function isRetryableError(status: StatusReport, openTool?: boolean): boolean {
  * A steer that did not address the persona (`directed: false`) is therefore
  * framed as conversation it may answer only when it is meant for it, with the
  * same [SILENT] convention as a normal turn; otherwise the model just continues.
- * The token is offered only as the WHOLE reply: delivery drops any part that
- * contains it, so [SILENT] next to real progress text would swallow that text.
+ * The token is offered as the WHOLE reply: delivery drops any part that begins
+ * or ends with it, so [SILENT] next to real progress text would swallow that
+ * text.
  * The header stays one bracketed line followed by the body in both shapes.
  */
 export function renderSteer(body: string, directed = true): string {

@@ -286,19 +286,39 @@ describe("silence tokens", () => {
 		});
 	}
 
-	// A marker that does not close the part is a mention: a persona explaining
+	// A leading marker is a decision not to speak even when prose follows it:
+	// models routinely put the report after the marker, which leaked a routine
+	// report into the room (live, 2026-12-30).
+	for (const text of [
+		"[SILENT] PR #8551 재확인: 상태 MERGED (merged) — 상태 변화 없음, 보고할 차단 사유 없음.",
+		"[SILENT] This is a status update",
+		"[silent] lowercase marker with text",
+		"[SILENT] see the docs",
+		"  \n\t[silent] leading after whitespace\nmore lines",
+		"[SILENT]\nMultiline status",
+		"[REPLY:123] [SILENT] PR #8551 재확인: 상태 MERGED",
+		"[REPLY:123]\n[REACT:👍] [silent] status after control tokens",
+		"[REPLY:123][SILENT] no space between control tokens",
+	]) {
+		test(`recognizes a leading embedded marker ${JSON.stringify(text)}`, () => {
+			expect(containsSilenceToken(text)).toBe(true);
+			expect(isSilentOutput(text)).toBe(true);
+		});
+	}
+
+	// A marker that is not leading or closing is a mention: a persona explaining
 	// its own rules lost a 1,590-character answer as {"none":"silent"} because
 	// any occurrence counted (live, 2026-10-12).
 	for (const text of [
 		"Rule: reply with exactly [SILENT] when the message is not for you, else answer.",
 		"The [SILENT] token suppresses delivery.",
-		"[SILENT] This is a status update",
-		"[silent] lowercase marker with text",
 		"preamble\n[SILENT]\npostscript",
 		"I opted out.\n[SILENT]\nActually, one more thing.",
-		"[SILENT] see the docs",
+		"[SILENT]은 프로토콜 표시입니다",
+		"[SILENT]There is no word boundary after the marker",
+		"The docs explain how [SILENT] works in replies.",
 	]) {
-		test(`a marker that is not the closing token is prose: ${JSON.stringify(text)}`, () => {
+		test(`a marker that is neither leading nor closing is prose: ${JSON.stringify(text)}`, () => {
 			expect(containsSilenceToken(text)).toBe(false);
 			expect(isSilentOutput(text)).toBe(false);
 		});
@@ -321,6 +341,10 @@ describe("silence tokens", () => {
 		"quoted ``[SILENT]`` with a double-backtick span",
 		"flow\n```\nadapter ⇄ [SILENT] ⇄ session\n```\nend",
 		"inline `[silent]` lowercase",
+		"`[SILENT]` markdown code at the very start is quoted, not leading",
+		"```\n[SILENT]\n```\nprose after the fence",
+		"`[SILENT]` code then [SILENT] with prose after it",
+		"```\ncode\n```\n[SILENT] is mentioned here\nmore prose",
 	]) {
 		test(`a marker inside markdown code is quoted, not a directive: ${JSON.stringify(text)}`, () => {
 			expect(containsSilenceToken(text)).toBe(false);
@@ -341,6 +365,7 @@ describe("silence tokens", () => {
 
 	test(`embedded [Silent] is not recognized (case-sensitive)`, () => {
 		expect(containsSilenceToken("preamble [Silent]")).toBe(false);
+		expect(containsSilenceToken("[Silent] leading mixed case is prose")).toBe(false);
 	});
 
 	for (const text of ["SILENT", "[SILENT]", "silent", "NO_REPLY", "NO REPLY", "[NO_REPLY]", "[NO REPLY]"]) {
@@ -370,16 +395,27 @@ describe("isSilentOutput", () => {
 		expect(isSilentOutput("Pure chatter, nothing to add.\n\n[SILENT]")).toBe(true);
 	});
 
+	test("a leading [SILENT] or [silent] marker silences with prose on the same or later lines", () => {
+		expect(isSilentOutput("[SILENT] PR #8551 재확인: 상태 MERGED")).toBe(true);
+		expect(isSilentOutput("[SILENT] This is a status update")).toBe(true);
+		expect(isSilentOutput("[SILENT]\nMultiline status")).toBe(true);
+		expect(isSilentOutput("  [silent] lowercase marker with text")).toBe(true);
+		expect(isSilentOutput("[REPLY:123] [SILENT] routed reply")).toBe(true);
+	});
+
 	test("a mentioned [SILENT] marker is prose, not a directive", () => {
-		// Leading marker with narration after it
-		expect(isSilentOutput("[SILENT] This is a status update")).toBe(false);
-		expect(isSilentOutput("[SILENT]\nMultiline status")).toBe(false);
 		// Mid-sentence
 		expect(isSilentOutput("Please see [SILENT] in docs")).toBe(false);
 		expect(isSilentOutput("This bug is about [SILENT] marker support")).toBe(false);
-		// In a code span
+		// Glued to following text
+		expect(isSilentOutput("[SILENT]은 프로토콜 표시입니다")).toBe(false);
+		// In a code span or fence, including at the start
 		expect(isSilentOutput("reply with `[SILENT]` to stay quiet")).toBe(false);
-		// On its own line but followed by more prose
+		expect(isSilentOutput("`[SILENT]` is the silence marker")).toBe(false);
+		expect(isSilentOutput("```\n[SILENT]\n```")).toBe(false);
+		// Stripping code must not make a later marker look leading
+		expect(isSilentOutput("`code` [SILENT] trailing prose")).toBe(false);
+		// On its own line but preceded and followed by more prose
 		expect(isSilentOutput("Opting out.\n[SILENT]\nOn second thought, here is the answer.")).toBe(false);
 	});
 

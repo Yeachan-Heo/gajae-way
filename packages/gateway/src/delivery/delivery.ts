@@ -51,7 +51,10 @@ export function buildDeliveryPayload(
 	replyToMessageId?: string,
 	final = true,
 ): ChatMessagePayload | undefined {
-	if (isSilentOutput(text)) return undefined;
+	if (isSilentOutput(text)) {
+		console.info(`gateway delivery suppressed turn=${turnId} reason=silent`);
+		return undefined;
+	}
 	originKey(origin);
 	return {
 		turnId,

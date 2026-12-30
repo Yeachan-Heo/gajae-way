@@ -1322,12 +1322,11 @@ export class WorkGroup {
 			clearClaim = true;
 			requeuedParent = row.parent_name;
 		} else if (row.root_json !== null) {
-			state = "fallback";
 			const root = laneReportRoot(row);
 			workAssert(root !== null);
 			const deliveryId = workAttemptDeliveryId(this.instanceId, laneJobDatabaseId(row.child_name), row.child_op_ref);
 			childFallback = buildDeliveryPayload(row.child_op_ref, root.origin, row.body, deliveryId);
-			workAssert(childFallback !== undefined);
+			state = childFallback === undefined ? "undeliverable" : "fallback";
 		} else {
 			state = "undeliverable";
 		}

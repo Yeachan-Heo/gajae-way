@@ -155,4 +155,23 @@ describe("isSilentOutput integration (issue #338: propagate.ts must use the clos
 		expect(stage(db!, eventId)).toBe("authored_no_delivery");
 		expect(db!.outbox.rows()).toHaveLength(0);
 	});
+
+	test("note beginning with [SILENT] and prose is NOT delivered and keeps the full text", async () => {
+		const note = "[SILENT] PR #8551 재확인: 상태 MERGED (merged) — 상태 변화 없음, 보고할 차단 사유 없음.";
+		const {
+			propagator,
+			monitor,
+			database: db,
+		} = await harness(
+			async (_id, text) => JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note }))),
+			{ ownerTarget: { origin: { platform: "loopback", kind: "loopback", conversationId: "loopback" } } },
+		);
+		const eventId = propagator.submit(monitor.monitorId, "memory.canonicalize", { at: "now" });
+		for (let attempt = 0; attempt < 100 && db!.monitors.authoredOutput(eventId) === undefined; attempt++)
+			await Bun.sleep(10);
+		await propagator.drain();
+		expect(db!.monitors.authoredOutput(eventId)).toBe(note);
+		expect(stage(db!, eventId)).toBe("authored_no_delivery");
+		expect(db!.outbox.rows()).toHaveLength(0);
+	});
 });

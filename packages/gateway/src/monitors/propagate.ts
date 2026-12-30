@@ -1150,6 +1150,7 @@ export class MonitorPropagator {
 					this.#database.transaction((tx) =>
 						this.#database.monitors.eventUpdate(tx, row.event_id, "authored_no_delivery"),
 					);
+					console.info(`monitor note suppressed event=${row.event_id} monitor=${row.monitor_id} reason=silent`);
 					this.#emitStage(row, "authored_no_delivery");
 					this.deliveryExpired([row.event_id]);
 				}
@@ -3080,6 +3081,7 @@ export class MonitorPropagator {
 							this.#database.monitors.eventFencedUpdate(tx, entry.eventId, leaseId, "authored_no_delivery", batchId),
 						);
 						if (updated) {
+							console.info(`monitor note suppressed event=${entry.eventId} monitor=${monitor.monitorId} reason=silent`);
 							noDeliveryRecorded = true;
 							settledSilent.push(entry.eventId);
 						}
@@ -4972,6 +4974,7 @@ export class MonitorPropagator {
 				if (!regressed && current.stage !== "authored") return false;
 				if (isSilentNote(storedOutput)) {
 					terminalStage = "authored_no_delivery";
+					console.info(`monitor note suppressed event=${eventId} monitor=${eventRow.monitor_id} reason=silent`);
 					this.#database.monitors.eventUpdate(tx, eventId, terminalStage);
 					return false;
 				}
@@ -5056,7 +5059,11 @@ export class MonitorPropagator {
 		if (intentInserted) this.#memory.enqueueExistingId(intentId);
 		if (reportInserted && monitor?.reportTo) this.#notifyMonitorReport(monitor.reportTo);
 		if (terminalStage) this.#emitStage(eventRow, terminalStage);
-		if (result) this.#emitStage(eventRow, noDelivery ? "authored_no_delivery" : "authored");
+		if (result) {
+			if (noDelivery)
+				console.info(`monitor note suppressed event=${eventId} monitor=${eventRow.monitor_id} reason=silent`);
+			this.#emitStage(eventRow, noDelivery ? "authored_no_delivery" : "authored");
+		}
 	}
 	/**
 	 * True when a row's persisted authored_outputs is gone but its memory intent

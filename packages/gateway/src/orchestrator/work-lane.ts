@@ -5176,6 +5176,7 @@ export class WorkLaneManager {
 						attribution: "operation_ref" as const,
 					};
 					const silent = isSilentOutput(result.text);
+					if (silent) console.info(`work output suppressed opRef=${runtime.opRef} reason=silent`);
 					const terminal = runtime.terminal!;
 					// A proven original same-op body resolves receipt uncertainty, not
 					// execution by inference. Re-derive its actual terminal outcome.
@@ -5367,7 +5368,11 @@ export class WorkLaneManager {
 				...(observer.tail ? { relay: observer.tail } : {}),
 			});
 			const text = found?.text;
-			if (typeof text !== "string" || text.trim().length === 0 || isSilentOutput(text)) return undefined;
+			if (typeof text !== "string" || text.trim().length === 0 || isSilentOutput(text)) {
+				if (typeof text === "string" && text.trim().length > 0 && isSilentOutput(text))
+					console.info(`work output suppressed opRef=${runtime.opRef} reason=silent source=transcript`);
+				return undefined;
+			}
 			return text;
 		} catch (error) {
 			console.error(`work_output_transcript_read_error opRef=${runtime.opRef} reason=${failureReason(error)}`);

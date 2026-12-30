@@ -395,7 +395,8 @@ failure references, remaining ranges and recovery claims in `monitor.inspect.cov
 On startup and each reconciliation sweep, a terminal successful event for the
 same monitor and event type subtracts only its explicitly declared range. Partial
 coverage splits the remainder. A successful unrelated poll, elapsed time and
-`[SILENT]` alone do not resolve a gap. A routine `[SILENT]` or blank success is
+`[SILENT]` alone do not resolve a gap. A routine `[SILENT]` (including a reply that
+begins with the marker) or blank success is
 not a failure and creates no gap; a bounded poll without a delivery target must
 persist a nonempty, non-silent note to count as coverage evidence. Reconciling
 a terminal silent or blank `authored_no_delivery` result waives its own pending

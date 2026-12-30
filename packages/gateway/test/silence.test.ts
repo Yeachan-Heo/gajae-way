@@ -145,3 +145,20 @@ test("a silent turn still marks its inbound message done so the queue does not s
 	const { database } = await openChannelGateway("[SILENT]");
 	expect(database.inbox.pendingCount("discord/channel/chan-1")).toBe(0);
 });
+
+test("a reply that begins with [SILENT] and prose delivers nothing", async () => {
+	const reply = "[SILENT] PR #8551 재확인: 상태 MERGED (merged) — 상태 변화 없음, 보고할 차단 사유 없음.";
+	const { frames, database } = await openChannelGateway(reply);
+	expect(frames.some((frame) => frame.type === "event" && frame.event === "chat.message")).toBe(false);
+	expect(database.inbox.recallRows().some((row) => row.text.includes("PR #8551"))).toBe(true);
+});
+
+test("a leading silent part in a [BREAK] reply does not discard a later spoken part", async () => {
+	const { frames } = await openChannelGateway("[SILENT] internal note\n[BREAK]\n형님, PR #8551은 이미 머지되었습니다.");
+	const delivered = frames
+		.filter((frame) => frame.type === "event" && frame.event === "chat.message")
+		.map((frame) => frame.payload.text)
+		.join("\n");
+	expect(delivered).toContain("PR #8551은 이미 머지되었습니다");
+	expect(delivered).not.toContain("[SILENT]");
+});
