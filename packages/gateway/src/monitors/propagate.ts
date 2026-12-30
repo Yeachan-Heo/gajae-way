@@ -173,6 +173,8 @@ function hasAuthoringSilenceMarker(note: string): boolean {
 	return isSilenceToken(lastLine);
 }
 const DISPATCH_GROUP_META_PREFIX = "monitor_dispatch_group:";
+/** Coalesced events admitted within this window belong to one burst. */
+const COALESCE_BURST_WINDOW_MS = 250;
 function dispatchGroupKey(eventId: string): string {
 	return `${DISPATCH_GROUP_META_PREFIX}${eventId}`;
 }
@@ -1007,7 +1009,7 @@ export class MonitorPropagator {
 				void this.#dispatchBurst(batch.eventIds).catch((error: unknown) =>
 					this.#reportBackgroundDispatchFailure(error),
 				);
-			}, 250),
+			}, COALESCE_BURST_WINDOW_MS),
 		};
 		this.#batches.set(key, batch);
 		return eventId;
@@ -1049,17 +1051,33 @@ export class MonitorPropagator {
 		// it existed — catch-up admission is clamped to monitor.createdAt.
 		if (slotAt.getTime() < Date.parse(monitor.createdAt)) return null;
 		const eventId = crypto.randomUUID();
-		const claim = this.#database.transaction((tx) =>
-			this.#database.monitors.slotClaimWithEvent(tx, {
+		const sessionOriginKey = sessionOriginKeyForEvent(monitor, eventType);
+		const key = `slot:${monitorId}\u0000${eventType}\u0000${sessionOriginKey}`;
+		const previous = monitor.burstPolicy === "serialize" ? undefined : this.#batches.get(key);
+		// Persist burst membership in the same transaction as the slot row so a
+		// crash cannot leave an oversized catch-up admitted without its group.
+		let atomicGroup: { group: string; eventIds: string[] } | undefined;
+		if (previous && monitor.burstPolicy !== "drop") {
+			if (previous.dispatchGroup) {
+				atomicGroup = { group: previous.dispatchGroup, eventIds: [eventId] };
+			} else if (previous.eventIds.length + 1 > this.#burstLimitForMonitor(monitor)) {
+				atomicGroup = { group: crypto.randomUUID(), eventIds: [...previous.eventIds, eventId] };
+			}
+		}
+		const claim = this.#database.transaction((tx) => {
+			const claimed = this.#database.monitors.slotClaimWithEvent(tx, {
 				monitorId,
 				slotAt: slotAt.toISOString(),
 				eventId,
 				eventType,
-				sessionOriginKey: sessionOriginKeyForEvent(monitor, eventType),
+				sessionOriginKey,
 				payloadJson: JSON.stringify(payload ?? null),
 				overlap: monitor.overlap,
-			}),
-		);
+			});
+			if (claimed.admitted && claimed.skippedBy === undefined && atomicGroup)
+				for (const id of atomicGroup.eventIds) this.#database.core.metaSet(dispatchGroupKey(id), atomicGroup.group);
+			return claimed;
+		});
 		if (!claim.admitted) return null;
 		this.deliveryExpired(this.#database.monitors.pendingExpiredEscalations());
 		if (claim.skippedBy) {
@@ -1068,16 +1086,14 @@ export class MonitorPropagator {
 		}
 		this.#emit({ eventId, monitorId, eventType, firedAt: slotAt.toISOString(), stage: "admitted" });
 		// Manual monitor.test submissions must never inherit a slot deadline.
-		const key = `slot:${monitorId}\u0000${eventType}\u0000${this.#database.monitors.eventGet(eventId)?.session_origin_key}`;
 		if (monitor.burstPolicy === "serialize") {
 			void this.#dispatch([eventId]).catch((error: unknown) => this.#reportBackgroundDispatchFailure(error));
 			return eventId;
 		}
-		const previous = this.#batches.get(key);
 		if (previous) {
 			if (monitor.burstPolicy === "drop") previous.eventIds.splice(0, previous.eventIds.length, eventId);
 			else previous.eventIds.push(eventId);
-			this.#markDispatchGroupOnBatch(previous, [eventId], monitor);
+			if (atomicGroup) previous.dispatchGroup = atomicGroup.group;
 			return eventId;
 		}
 		const batch = {
@@ -1087,7 +1103,7 @@ export class MonitorPropagator {
 				void this.#dispatchBurst(batch.eventIds).catch((error: unknown) =>
 					this.#reportBackgroundDispatchFailure(error),
 				);
-			}, 250),
+			}, COALESCE_BURST_WINDOW_MS),
 		};
 		this.#batches.set(key, batch);
 		return eventId;
@@ -1137,6 +1153,7 @@ export class MonitorPropagator {
 		this.#reconciling = true;
 		try {
 			this.#coalesceDedupeRecoverySlots();
+			this.#reconstructUnmarkedCatchUpDispatchGroups();
 			// Legacy split-state repair: a crash between ledger confirm and batch
 			// settlement (pre-atomic path) can leave confirmed deliveries with
 			// authored events. Repair them deterministically on startup.
@@ -1430,6 +1447,138 @@ export class MonitorPropagator {
 		this.#database.transaction(() => {
 			for (const key of stale) this.#database.core.metaDelete(key);
 		});
+	}
+
+	/**
+	 * Legacy base rows (and crashes inside head's former admission/marker gap)
+	 * can leave an oversized catch-up burst admitted or partially batched with no
+	 * durable dispatch-group marker. Before stale-slot supersession runs, cluster
+	 * unattempted scheduled slot rows by their durable slot-admission timestamp and
+	 * give each interrupted burst one shared group so its chunks cannot supersede
+	 * one another. Distinct bursts keep distinct groups and still supersede each
+	 * other.
+	 *
+	 * Clustering uses `monitor_slots.created_at` (immutable admission time) with a
+	 * documented fallback to `updated_at` only when base retention already pruned
+	 * the slot link. The window is anchored at the first admission, matching the
+	 * burst timer: an admission more than one burst window after the anchor starts
+	 * a distinct burst even if it arrived soon after the previous admission.
+	 */
+	#reconstructUnmarkedCatchUpDispatchGroups(): void {
+		const now = this.#now();
+		const groups = new Map<string, Array<{ row: MonitorEventDbRow; admittedAt: number }>>();
+		const groupSizes = new Map<string, number>();
+		for (const key of this.#database.core.metaKeysInRange(
+			DISPATCH_GROUP_META_PREFIX,
+			`${DISPATCH_GROUP_META_PREFIX}\uffff`,
+		)) {
+			const group = this.#database.core.metaGet(key);
+			if (group !== undefined) groupSizes.set(group, (groupSizes.get(group) ?? 0) + 1);
+		}
+		for (const row of this.#database.monitors.eventsOpen()) {
+			if (row.stage !== "admitted" && row.stage !== "batched") continue;
+			if (row.stage === "admitted") {
+				if (row.batch_id !== null) continue;
+			} else {
+				const batchId = row.batch_id;
+				if (!batchId) continue;
+				// A lone batched row is a distinct interrupted batch (covered by
+				// monitor-burst restart supersession), not an admitted catch-up chunk.
+				if (this.#database.monitors.eventsByBatch(batchId).length < 2) continue;
+			}
+			const monitor = this.#registry.get(row.monitor_id);
+			if (
+				!monitor ||
+				monitor.trigger.kind !== "cron" ||
+				monitor.burstPolicy !== "coalesce" ||
+				monitor.overlap !== "queue"
+			)
+				continue;
+			if (!this.#database.monitors.isScheduledSlot(row) && !isCronSlotTimestamp(monitor, row.fired_at)) continue;
+			if (this.#database.core.metaGet(authoringTurnKey(row.event_id)) !== undefined) continue;
+			if (this.#database.monitors.authoredOutput(row.event_id) !== undefined) continue;
+			if (this.#database.monitors.eventSettlement(row.event_id) !== undefined) continue;
+			if (this.#database.monitors.failure(row.event_id) !== undefined) continue;
+			if (this.#database.monitors.eventLiveLeaseOwner(row.event_id, now)) continue;
+			const slotCreatedAt = this.#database.monitors.scheduledSlotCreatedAt(row);
+			const slotAdmittedAt = slotCreatedAt === undefined ? Number.NaN : Date.parse(slotCreatedAt);
+			const admittedAt = Number.isFinite(slotAdmittedAt) ? slotAdmittedAt : Date.parse(row.updated_at);
+			const key = `${row.monitor_id}\u0000${row.event_type}\u0000${row.session_origin_key ?? ""}`;
+			const group = groups.get(key);
+			if (group) group.push({ row, admittedAt });
+			else groups.set(key, [{ row, admittedAt }]);
+		}
+		for (const entries of groups.values()) {
+			entries.sort((a, b) => {
+				if (Number.isFinite(a.admittedAt) && Number.isFinite(b.admittedAt) && a.admittedAt !== b.admittedAt)
+					return a.admittedAt - b.admittedAt;
+				return a.row.fired_at.localeCompare(b.row.fired_at) || a.row.event_id.localeCompare(b.row.event_id);
+			});
+			const clusters: Array<Array<{ row: MonitorEventDbRow; admittedAt: number }>> = [];
+			let current: Array<{ row: MonitorEventDbRow; admittedAt: number }> = [];
+			let anchorAdmission: number | undefined;
+			for (const entry of entries) {
+				if (
+					current.length > 0 &&
+					anchorAdmission !== undefined &&
+					Number.isFinite(entry.admittedAt) &&
+					entry.admittedAt - anchorAdmission > COALESCE_BURST_WINDOW_MS
+				) {
+					clusters.push(current);
+					current = [];
+					anchorAdmission = undefined;
+				}
+				current.push(entry);
+				anchorAdmission ??= entry.admittedAt;
+			}
+			if (current.length > 0) clusters.push(current);
+			for (const cluster of clusters) {
+				const rows = cluster.map((entry) => entry.row);
+				const marked = new Map<string, MonitorEventDbRow[]>();
+				const unmarked: MonitorEventDbRow[] = [];
+				for (const row of rows) {
+					const group = this.#database.core.metaGet(dispatchGroupKey(row.event_id));
+					if (group === undefined) unmarked.push(row);
+					else {
+						const existing = marked.get(group);
+						if (existing) existing.push(row);
+						else marked.set(group, [row]);
+					}
+				}
+				if (!unmarked.length) continue;
+				const first = rows[0];
+				if (!first) continue;
+				const monitor = this.#registry.get(first.monitor_id);
+				if (!monitor) continue;
+				let target: string | undefined;
+				if (marked.size === 1) {
+					const existing = [...marked.entries()][0];
+					if (existing) {
+						const [existingGroup, existingRows] = existing;
+						const totalMembers = groupSizes.get(existingGroup) ?? existingRows.length;
+						// A lone marked row with no other group evidence is an independent
+						// burst marker (cross-group supersession must remain intact). Only
+						// attach an unmarked sibling when that marked row is adjacent in
+						// the cron slot sequence and admitted in the same burst.
+						const adjacentSibling = (): boolean => {
+							if (existingRows.length !== 1) return false;
+							const markedRow = existingRows[0];
+							if (!markedRow) return false;
+							const period = cronPeriodMs(monitor, markedRow.fired_at);
+							if (!period) return false;
+							const markedAt = Date.parse(markedRow.fired_at);
+							return unmarked.some((row) => Math.abs(Date.parse(row.fired_at) - markedAt) === period);
+						};
+						if (totalMembers > 1 || adjacentSibling()) target = existingGroup;
+					}
+				}
+				if (!target && marked.size === 0 && unmarked.length >= 2) target = crypto.randomUUID();
+				if (!target) continue;
+				this.#database.transaction(() => {
+					for (const row of unmarked) this.#database.core.metaSet(dispatchGroupKey(row.event_id), target);
+				});
+			}
+		}
 	}
 
 	/**
@@ -2019,7 +2168,13 @@ export class MonitorPropagator {
 	}
 	async #dispatchBurst(eventIds: string[]): Promise<void> {
 		const limit = this.#burstLimit(eventIds);
-		if (eventIds.length <= limit) return this.#dispatch(eventIds);
+		if (eventIds.length <= limit) {
+			try {
+				return await this.#dispatch(eventIds);
+			} finally {
+				this.#clearTerminalDispatchGroupKeys(eventIds);
+			}
+		}
 		// Chunks are one original burst, not independent batches: share a dispatch
 		// group so a later admitted chunk cannot supersede an earlier chunk as a
 		// cross-batch stale slot. Prefer the group persisted at batch formation so a

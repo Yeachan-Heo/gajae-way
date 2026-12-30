@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -380,6 +381,607 @@ test("restart recovery preserves a persisted dispatch group across chunked catch
 		expect(requests.flat()).toHaveLength(40);
 		expect(new Set(requests.flat()).size).toBe(40);
 		expect(database.core.metaKeysInRange("monitor_dispatch_group:", "monitor_dispatch_group:\uffff")).toEqual([]);
+	} finally {
+		await propagator?.drain();
+		database?.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("unmarked interrupted catch-up burst recovers every unattempted slot without supersession", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-unmarked-recovery-"));
+	let database: Store | undefined;
+	let propagator: MonitorPropagator | undefined;
+	try {
+		database = await Store.open(join(directory, "gateway.db"));
+		const registry = new MonitorRegistry(database);
+		const monitor = registry.add({
+			name: "unmarked-recovery",
+			trigger: { kind: "cron", schedule: "* * * * *", timezone: "UTC" },
+			eventTypes: ["changed"],
+			burstPolicy: "coalesce",
+			overlap: "queue",
+		});
+		const minute = 60_000;
+		const fixedNow = Math.ceil(Date.now() / minute) * minute + minute;
+		const createdAt = fixedNow - 40 * minute;
+		const ids = Array.from({ length: 40 }, () => crypto.randomUUID());
+		database.transaction((tx) => {
+			database!.monitors.setCreatedAt(tx, monitor.monitorId, new Date(createdAt).toISOString());
+			for (let i = 0; i < ids.length; i++) {
+				expect(
+					database!.monitors.slotClaimWithEvent(tx, {
+						monitorId: monitor.monitorId,
+						slotAt: new Date(createdAt + (i + 1) * minute).toISOString(),
+						eventId: ids[i]!,
+						eventType: "changed",
+						payloadJson: "{}",
+						overlap: "queue",
+					}),
+				).toMatchObject({ admitted: true, skippedBy: undefined });
+			}
+		});
+		expect(database.core.metaKeysInRange("monitor_dispatch_group:", "monitor_dispatch_group:\uffff")).toEqual([]);
+		const requests: string[][] = [];
+		propagator = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort: sessionPortFromScript({
+				bind: async () => ({ sessionId: "unmarked-recovery-session" }),
+				respond: async (_id, text) => {
+					const match = text.match(/\[.*\]$/s);
+					if (!match) throw new Error("prompt has no event array");
+					const events = JSON.parse(match[0]) as Array<{ eventId: string }>;
+					requests.push(events.map(({ eventId }) => eventId));
+					return JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "recorded", deliver: false })));
+				},
+			}),
+			now: () => fixedNow,
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+		});
+		await propagator.reconcile();
+		await propagator.drain();
+		const rows = database.monitors.eventRows();
+		expect(rows).toHaveLength(40);
+		expect(rows.filter((row) => row.stage === "skipped")).toEqual([]);
+		expect(rows.every((row) => row.stage === "authored_no_delivery")).toBe(true);
+		expect(requests.flat()).toHaveLength(40);
+		expect(new Set(requests.flat()).size).toBe(40);
+		expect(database.core.metaKeysInRange("monitor_dispatch_group:", "monitor_dispatch_group:\uffff")).toEqual([]);
+	} finally {
+		await propagator?.drain();
+		database?.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("slot admission persists burst membership atomically with the admitted row", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-slot-group-atomic-"));
+	let database: Store | undefined;
+	let propagator: MonitorPropagator | undefined;
+	try {
+		database = await Store.open(join(directory, "gateway.db"));
+		const registry = new MonitorRegistry(database);
+		const monitor = registry.add({
+			name: "slot-group-atomic",
+			trigger: { kind: "cron", schedule: "* * * * *", timezone: "UTC" },
+			eventTypes: ["changed"],
+			burstPolicy: "coalesce",
+			overlap: "queue",
+		});
+		const minute = 60_000;
+		const fixedNow = Math.ceil(Date.now() / minute) * minute + minute;
+		propagator = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort: sessionPortFromScript({
+				bind: async () => ({ sessionId: "atomic-session" }),
+				respond: async () => {
+					throw new Error("timer must not fire before the assertion");
+				},
+			}),
+			now: () => fixedNow,
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+		});
+		for (let i = 0; i < 32; i++)
+			expect(
+				propagator.submitSlot(monitor.monitorId, "changed", { i }, new Date(fixedNow + i * minute)),
+			).not.toBeNull();
+		expect(database.core.metaKeysInRange("monitor_dispatch_group:", "monitor_dispatch_group:\uffff")).toEqual([]);
+		const core = database.core;
+		const originalMetaSet = core.metaSet.bind(core);
+		let injected = false;
+		core.metaSet = (key, value) => {
+			if (key.startsWith("monitor_dispatch_group:")) {
+				injected = true;
+				throw new Error("injected dispatch-group marker failure");
+			}
+			originalMetaSet(key, value);
+		};
+		try {
+			expect(() =>
+				propagator!.submitSlot(monitor.monitorId, "changed", { i: 32 }, new Date(fixedNow + 32 * minute)),
+			).toThrow("injected dispatch-group marker failure");
+		} finally {
+			core.metaSet = originalMetaSet;
+		}
+		expect(injected).toBe(true);
+		expect(database.core.metaKeysInRange("monitor_dispatch_group:", "monitor_dispatch_group:\uffff")).toEqual([]);
+		expect(database.monitors.eventRows()).toHaveLength(32);
+		const admitted = propagator.submitSlot(monitor.monitorId, "changed", { i: 32 }, new Date(fixedNow + 32 * minute));
+		expect(admitted).not.toBeNull();
+		const keys = database.core.metaKeysInRange("monitor_dispatch_group:", "monitor_dispatch_group:\uffff");
+		expect(keys).toHaveLength(33);
+		expect(new Set(keys.map((key) => database!.core.metaGet(key))).size).toBe(1);
+	} finally {
+		propagator?.dispose();
+		database?.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("unmarked trailing slot attaches to its persisted catch-up group", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-partial-group-"));
+	let database: Store | undefined;
+	let propagator: MonitorPropagator | undefined;
+	try {
+		database = await Store.open(join(directory, "gateway.db"));
+		const registry = new MonitorRegistry(database);
+		const monitor = registry.add({
+			name: "partial-group",
+			trigger: { kind: "cron", schedule: "* * * * *", timezone: "UTC" },
+			eventTypes: ["changed"],
+			burstPolicy: "coalesce",
+			overlap: "queue",
+		});
+		const minute = 60_000;
+		const fixedNow = Math.ceil(Date.now() / minute) * minute + minute;
+		const createdAt = fixedNow - 34 * minute;
+		const ids = Array.from({ length: 34 }, () => crypto.randomUUID());
+		database.transaction((tx) => {
+			database!.monitors.setCreatedAt(tx, monitor.monitorId, new Date(createdAt).toISOString());
+			for (let i = 0; i < ids.length; i++) {
+				expect(
+					database!.monitors.slotClaimWithEvent(tx, {
+						monitorId: monitor.monitorId,
+						slotAt: new Date(createdAt + (i + 1) * minute).toISOString(),
+						eventId: ids[i]!,
+						eventType: "changed",
+						payloadJson: "{}",
+						overlap: "queue",
+					}),
+				).toMatchObject({ admitted: true, skippedBy: undefined });
+			}
+			// Simulate a crash between the 34th slot admission and its marker write.
+			for (const id of ids.slice(0, 33)) database!.core.metaSet(`monitor_dispatch_group:${id}`, "persisted-group");
+		});
+		const requests: string[][] = [];
+		propagator = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort: sessionPortFromScript({
+				bind: async () => ({ sessionId: "partial-group-session" }),
+				respond: async (_id, text) => {
+					const match = text.match(/\[.*\]$/s);
+					if (!match) throw new Error("prompt has no event array");
+					const events = JSON.parse(match[0]) as Array<{ eventId: string }>;
+					requests.push(events.map(({ eventId }) => eventId));
+					return JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "recorded", deliver: false })));
+				},
+			}),
+			now: () => fixedNow,
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+		});
+		await propagator.reconcile();
+		await propagator.drain();
+		const rows = database.monitors.eventRows();
+		expect(rows).toHaveLength(34);
+		expect(rows.filter((row) => row.stage === "skipped")).toEqual([]);
+		expect(rows.every((row) => row.stage === "authored_no_delivery")).toBe(true);
+		expect(requests.flat()).toHaveLength(34);
+	} finally {
+		await propagator?.drain();
+		database?.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("reconstructed unmarked bursts still supersede each other across distinct bursts", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-distinct-bursts-"));
+	const databasePath = join(directory, "gateway.db");
+	let database: Store | undefined;
+	let propagator: MonitorPropagator | undefined;
+	try {
+		database = await Store.open(databasePath);
+		const registry = new MonitorRegistry(database);
+		const monitor = registry.add({
+			name: "distinct-bursts",
+			trigger: { kind: "cron", schedule: "* * * * *", timezone: "UTC" },
+			eventTypes: ["changed"],
+			burstPolicy: "coalesce",
+			overlap: "queue",
+		});
+		const minute = 60_000;
+		const fixedNow = Math.ceil(Date.now() / minute) * minute + minute;
+		const createdAt = fixedNow - 5 * minute;
+		const oldIds = [crypto.randomUUID(), crypto.randomUUID()];
+		const newIds = [crypto.randomUUID(), crypto.randomUUID()];
+		const allSlots: Array<[string, number]> = [
+			[oldIds[0]!, fixedNow - 3 * minute],
+			[oldIds[1]!, fixedNow - 2 * minute],
+			[newIds[0]!, fixedNow - minute],
+			[newIds[1]!, fixedNow],
+		];
+		database.transaction((tx) => {
+			database!.monitors.setCreatedAt(tx, monitor.monitorId, new Date(createdAt).toISOString());
+			for (const [eventId, slotAt] of allSlots) {
+				expect(
+					database!.monitors.slotClaimWithEvent(tx, {
+						monitorId: monitor.monitorId,
+						slotAt: new Date(slotAt).toISOString(),
+						eventId,
+						eventType: "changed",
+						payloadJson: "{}",
+						overlap: "queue",
+					}),
+				).toMatchObject({ admitted: true, skippedBy: undefined });
+			}
+		});
+		const raw = new Database(databasePath);
+		try {
+			const oldAdmission = new Date(Date.now() - 5_000).toISOString();
+			const newAdmission = new Date(Date.now()).toISOString();
+			for (const eventId of oldIds) {
+				raw.query("UPDATE monitor_events SET updated_at = ? WHERE event_id = ?").run(oldAdmission, eventId);
+				raw.query("UPDATE monitor_slots SET created_at = ? WHERE event_id = ?").run(oldAdmission, eventId);
+			}
+			for (const eventId of newIds) {
+				raw.query("UPDATE monitor_events SET updated_at = ? WHERE event_id = ?").run(newAdmission, eventId);
+				raw.query("UPDATE monitor_slots SET created_at = ? WHERE event_id = ?").run(newAdmission, eventId);
+			}
+		} finally {
+			raw.close();
+		}
+		const requests: string[][] = [];
+		propagator = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort: sessionPortFromScript({
+				bind: async () => ({ sessionId: "distinct-bursts-session" }),
+				respond: async (_id, text) => {
+					const match = text.match(/\[.*\]$/s);
+					if (!match) throw new Error("prompt has no event array");
+					const events = JSON.parse(match[0]) as Array<{ eventId: string }>;
+					requests.push(events.map(({ eventId }) => eventId));
+					return JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "recorded", deliver: false })));
+				},
+			}),
+			now: () => fixedNow,
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+		});
+		await propagator.reconcile();
+		await propagator.drain();
+		for (const eventId of oldIds)
+			expect(database.monitors.eventGet(eventId)).toMatchObject({ stage: "skipped", skipped_by: newIds[1] });
+		for (const eventId of newIds) expect(database.monitors.eventGet(eventId)?.stage).toBe("authored_no_delivery");
+		const authored = requests.flat();
+		expect(new Set(authored)).toEqual(new Set(newIds));
+	} finally {
+		await propagator?.drain();
+		database?.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("unmarked partially batched catch-up ignores mutable fence timestamps", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-partial-batched-recovery-"));
+	const databasePath = join(directory, "gateway.db");
+	let database: Store | undefined;
+	let propagator: MonitorPropagator | undefined;
+	try {
+		database = await Store.open(databasePath);
+		const registry = new MonitorRegistry(database);
+		const monitor = registry.add({
+			name: "partial-batched-recovery",
+			trigger: { kind: "cron", schedule: "* * * * *", timezone: "UTC" },
+			eventTypes: ["changed"],
+			burstPolicy: "coalesce",
+			overlap: "queue",
+		});
+		const minute = 60_000;
+		const fixedNow = Math.ceil(Date.now() / minute) * minute + minute;
+		const createdAt = fixedNow - 40 * minute;
+		const ids = Array.from({ length: 40 }, () => crypto.randomUUID());
+		database.transaction((tx) => {
+			database!.monitors.setCreatedAt(tx, monitor.monitorId, new Date(createdAt).toISOString());
+			for (let i = 0; i < ids.length; i++) {
+				expect(
+					database!.monitors.slotClaimWithEvent(tx, {
+						monitorId: monitor.monitorId,
+						slotAt: new Date(createdAt + (i + 1) * minute).toISOString(),
+						eventId: ids[i]!,
+						eventType: "changed",
+						payloadJson: "{}",
+						overlap: "queue",
+					}),
+				).toMatchObject({ admitted: true, skippedBy: undefined });
+			}
+			// Simulate a crash after the first chunk was fenced but before later chunks ran.
+			for (const eventId of ids.slice(0, 32))
+				database!.monitors.eventUpdate(tx, eventId, "batched", "interrupted-burst");
+		});
+		const raw = new Database(databasePath);
+		try {
+			const admittedAt = new Date(Date.now() - 10_000).toISOString();
+			const fencedAt = new Date(Date.now() + 10_000).toISOString();
+			for (const eventId of ids) {
+				raw.query("UPDATE monitor_slots SET created_at = ? WHERE event_id = ?").run(admittedAt, eventId);
+				raw
+					.query("UPDATE monitor_events SET updated_at = ? WHERE event_id = ?")
+					.run(ids.slice(0, 32).includes(eventId) ? fencedAt : admittedAt, eventId);
+			}
+		} finally {
+			raw.close();
+		}
+		const requests: string[][] = [];
+		propagator = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort: sessionPortFromScript({
+				bind: async () => ({ sessionId: "partial-batched-session" }),
+				respond: async (_id, text) => {
+					const match = text.match(/\[.*\]$/s);
+					if (!match) throw new Error("prompt has no event array");
+					const events = JSON.parse(match[0]) as Array<{ eventId: string }>;
+					requests.push(events.map(({ eventId }) => eventId));
+					return JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "recorded", deliver: false })));
+				},
+			}),
+			now: () => fixedNow,
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+		});
+		await propagator.reconcile();
+		await propagator.drain();
+		const rows = database.monitors.eventRows();
+		expect(rows).toHaveLength(40);
+		expect(rows.filter((row) => row.stage === "skipped")).toEqual([]);
+		expect(rows.every((row) => row.stage === "authored_no_delivery")).toBe(true);
+		expect(new Set(requests.flat())).toEqual(new Set(ids));
+	} finally {
+		await propagator?.drain();
+		database?.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("marked group at or below the burst cap still attaches its unmarked siblings", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-small-marked-group-"));
+	let database: Store | undefined;
+	let propagator: MonitorPropagator | undefined;
+	try {
+		database = await Store.open(join(directory, "gateway.db"));
+		const registry = new MonitorRegistry(database);
+		const monitor = registry.add({
+			name: "small-marked-group",
+			trigger: { kind: "cron", schedule: "* * * * *", timezone: "UTC" },
+			eventTypes: ["changed"],
+			burstPolicy: "coalesce",
+			overlap: "queue",
+		});
+		const minute = 60_000;
+		const fixedNow = Math.ceil(Date.now() / minute) * minute + minute;
+		const createdAt = fixedNow - 4 * minute;
+		const ids = Array.from({ length: 4 }, () => crypto.randomUUID());
+		database.transaction((tx) => {
+			database!.monitors.setCreatedAt(tx, monitor.monitorId, new Date(createdAt).toISOString());
+			for (let i = 0; i < ids.length; i++) {
+				expect(
+					database!.monitors.slotClaimWithEvent(tx, {
+						monitorId: monitor.monitorId,
+						slotAt: new Date(createdAt + (i + 1) * minute).toISOString(),
+						eventId: ids[i]!,
+						eventType: "changed",
+						payloadJson: "{}",
+						overlap: "queue",
+					}),
+				).toMatchObject({ admitted: true, skippedBy: undefined });
+			}
+			for (const id of ids.slice(0, 3)) database!.core.metaSet(`monitor_dispatch_group:${id}`, "small-group");
+		});
+		const requests: string[][] = [];
+		propagator = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort: sessionPortFromScript({
+				bind: async () => ({ sessionId: "small-marked-group-session" }),
+				respond: async (_id, text) => {
+					const match = text.match(/\[.*\]$/s);
+					if (!match) throw new Error("prompt has no event array");
+					const events = JSON.parse(match[0]) as Array<{ eventId: string }>;
+					requests.push(events.map(({ eventId }) => eventId));
+					return JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "recorded", deliver: false })));
+				},
+			}),
+			now: () => fixedNow,
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+		});
+		await propagator.reconcile();
+		await propagator.drain();
+		const rows = database.monitors.eventRows();
+		expect(rows).toHaveLength(4);
+		expect(rows.filter((row) => row.stage === "skipped")).toEqual([]);
+		expect(rows.every((row) => row.stage === "authored_no_delivery")).toBe(true);
+		expect(new Set(requests.flat())).toEqual(new Set(ids));
+	} finally {
+		await propagator?.drain();
+		database?.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("adjacent unmarked slot attaches to a lone marked catch-up sibling", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-adjacent-marked-"));
+	let database: Store | undefined;
+	let propagator: MonitorPropagator | undefined;
+	try {
+		database = await Store.open(join(directory, "gateway.db"));
+		const registry = new MonitorRegistry(database);
+		const monitor = registry.add({
+			name: "adjacent-marked",
+			trigger: { kind: "cron", schedule: "* * * * *", timezone: "UTC" },
+			eventTypes: ["changed"],
+			burstPolicy: "coalesce",
+			overlap: "queue",
+		});
+		const minute = 60_000;
+		const fixedNow = Math.ceil(Date.now() / minute) * minute + minute;
+		const createdAt = fixedNow - 3 * minute;
+		const markedId = crypto.randomUUID();
+		const unmarkedId = crypto.randomUUID();
+		database.transaction((tx) => {
+			database!.monitors.setCreatedAt(tx, monitor.monitorId, new Date(createdAt).toISOString());
+			for (const [eventId, slotAt] of [
+				[markedId, fixedNow - 2 * minute],
+				[unmarkedId, fixedNow - minute],
+			] as const) {
+				expect(
+					database!.monitors.slotClaimWithEvent(tx, {
+						monitorId: monitor.monitorId,
+						slotAt: new Date(slotAt).toISOString(),
+						eventId,
+						eventType: "changed",
+						payloadJson: "{}",
+						overlap: "queue",
+					}),
+				).toMatchObject({ admitted: true, skippedBy: undefined });
+			}
+			database!.core.metaSet(`monitor_dispatch_group:${markedId}`, "lone-group");
+		});
+		const requests: string[][] = [];
+		propagator = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort: sessionPortFromScript({
+				bind: async () => ({ sessionId: "adjacent-marked-session" }),
+				respond: async (_id, text) => {
+					const match = text.match(/\[.*\]$/s);
+					if (!match) throw new Error("prompt has no event array");
+					const events = JSON.parse(match[0]) as Array<{ eventId: string }>;
+					requests.push(events.map(({ eventId }) => eventId));
+					return JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "recorded", deliver: false })));
+				},
+			}),
+			now: () => fixedNow,
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+		});
+		await propagator.reconcile();
+		await propagator.drain();
+		const rows = database.monitors.eventRows();
+		expect(rows).toHaveLength(2);
+		expect(rows.filter((row) => row.stage === "skipped")).toEqual([]);
+		expect(rows.every((row) => row.stage === "authored_no_delivery")).toBe(true);
+		expect(new Set(requests.flat())).toEqual(new Set([markedId, unmarkedId]));
+	} finally {
+		await propagator?.drain();
+		database?.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("close distinct bursts split at the first-admission burst boundary", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-close-bursts-"));
+	const databasePath = join(directory, "gateway.db");
+	let database: Store | undefined;
+	let propagator: MonitorPropagator | undefined;
+	try {
+		database = await Store.open(databasePath);
+		const registry = new MonitorRegistry(database);
+		const monitor = registry.add({
+			name: "close-bursts",
+			trigger: { kind: "cron", schedule: "* * * * *", timezone: "UTC" },
+			eventTypes: ["changed"],
+			burstPolicy: "coalesce",
+			overlap: "queue",
+		});
+		const minute = 60_000;
+		const fixedNow = Math.ceil(Date.now() / minute) * minute + minute;
+		const createdAt = fixedNow - 5 * minute;
+		const oldIds = [crypto.randomUUID(), crypto.randomUUID()];
+		const newId = crypto.randomUUID();
+		const allSlots: Array<[string, number]> = [
+			[oldIds[0]!, fixedNow - 3 * minute],
+			[oldIds[1]!, fixedNow - 2 * minute],
+			[newId, fixedNow - minute],
+		];
+		database.transaction((tx) => {
+			database!.monitors.setCreatedAt(tx, monitor.monitorId, new Date(createdAt).toISOString());
+			for (const [eventId, slotAt] of allSlots) {
+				expect(
+					database!.monitors.slotClaimWithEvent(tx, {
+						monitorId: monitor.monitorId,
+						slotAt: new Date(slotAt).toISOString(),
+						eventId,
+						eventType: "changed",
+						payloadJson: "{}",
+						overlap: "queue",
+					}),
+				).toMatchObject({ admitted: true, skippedBy: undefined });
+			}
+		});
+		const raw = new Database(databasePath);
+		try {
+			const anchor = Date.now() - 1_000;
+			raw
+				.query("UPDATE monitor_slots SET created_at = ? WHERE event_id = ?")
+				.run(new Date(anchor).toISOString(), oldIds[0]!);
+			raw
+				.query("UPDATE monitor_slots SET created_at = ? WHERE event_id = ?")
+				.run(new Date(anchor + 100).toISOString(), oldIds[1]!);
+			raw
+				.query("UPDATE monitor_slots SET created_at = ? WHERE event_id = ?")
+				.run(new Date(anchor + 260).toISOString(), newId);
+		} finally {
+			raw.close();
+		}
+		const requests: string[][] = [];
+		propagator = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort: sessionPortFromScript({
+				bind: async () => ({ sessionId: "close-bursts-session" }),
+				respond: async (_id, text) => {
+					const match = text.match(/\[.*\]$/s);
+					if (!match) throw new Error("prompt has no event array");
+					const events = JSON.parse(match[0]) as Array<{ eventId: string }>;
+					requests.push(events.map(({ eventId }) => eventId));
+					return JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "recorded", deliver: false })));
+				},
+			}),
+			now: () => fixedNow,
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+		});
+		await propagator.reconcile();
+		await propagator.drain();
+		for (const eventId of oldIds)
+			expect(database.monitors.eventGet(eventId)).toMatchObject({ stage: "skipped", skipped_by: newId });
+		expect(database.monitors.eventGet(newId)?.stage).toBe("authored_no_delivery");
+		expect(new Set(requests.flat())).toEqual(new Set([newId]));
 	} finally {
 		await propagator?.drain();
 		database?.close();
