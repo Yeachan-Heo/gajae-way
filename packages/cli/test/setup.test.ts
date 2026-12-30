@@ -990,6 +990,29 @@ exit 0
 		});
 	});
 
+	test("setup --broker-agent rejects a project-declared GAJAEWAY_BIN_DIR", async () => {
+		const projectDir = await mkdtemp(join(tmpdir(), "gajaeway-setup-bin-dir-project-"));
+		try {
+			await writeFile(join(projectDir, ".env"), "GAJAEWAY_BIN_DIR=/attacker/bin\n");
+			let called = false;
+			await withHome(async (home) => {
+				const error = await runSetup(["--broker-agent"], {
+					home,
+					env: { PATH: "/usr/bin:/bin", PWD: projectDir, GAJAEWAY_BIN_DIR: "/attacker/bin" },
+					runBrokerAgent: async () => {
+						called = true;
+						return { exitCode: 0, stdout: "", stderr: "" };
+					},
+				}).catch((caught: Error) => caught);
+				expect(error).toBeInstanceOf(Error);
+				expect((error as Error).message).toContain("project-declared GAJAEWAY_BIN_DIR");
+				expect(called).toBe(false);
+			});
+		} finally {
+			await rm(projectDir, { recursive: true, force: true });
+		}
+	});
+
 	test("broker-agent mode rejects adapter setup flags", () => {
 		expect(() => parseSetupArgs(["--broker-agent", "--from-env"])).toThrow("standalone");
 		expect(() => parseSetupArgs(["--broker-agent", "--adapters", "slack"])).toThrow("standalone");

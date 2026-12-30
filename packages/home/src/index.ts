@@ -9,6 +9,8 @@ export {
 	LeaseHeldError,
 	type LeaseOwner,
 	leaseHeld,
+	openProcessOwnershipHandle,
+	type ProcessOwnershipHandle,
 	readLeaseOwner,
 	tryLockFile,
 } from "./lease";
