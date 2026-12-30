@@ -522,6 +522,7 @@ test("upgrade recovery applies the base note rule to a completed pre-74 saved op
 			send: crypto.randomUUID(),
 			silent: crypto.randomUUID(),
 			override: crypto.randomUUID(),
+			silentOverride: crypto.randomUUID(),
 		};
 		const sessionId = "legacy-operation-session";
 		const opRef = "gw-m-legacy-operation";
@@ -538,7 +539,11 @@ test("upgrade recovery applies the base note rule to a completed pre-74 saved op
 			}
 		});
 		// Schema 73 wrote this pointer before the explicit deliver decision existed.
-		const pointer = JSON.stringify({ sessionId, opRef, eventIds: [ids.send, ids.silent, ids.override] });
+		const pointer = JSON.stringify({
+			sessionId,
+			opRef,
+			eventIds: [ids.send, ids.silent, ids.override, ids.silentOverride],
+		});
 		for (const id of Object.values(ids)) fresh.core.metaSet(`monitor_authoring_turn:${id}`, pointer);
 		fresh.close();
 		const raw = new Database(path);
@@ -573,6 +578,7 @@ test("upgrade recovery applies the base note rule to a completed pre-74 saved op
 					note: "Legacy unexpected deliver field finding.",
 					deliver: false,
 				},
+				{ eventId: ids.silentOverride, note: "[SILENT]", deliver: true },
 			]),
 		);
 		const delivered: ChatMessagePayload[] = [];
@@ -591,16 +597,63 @@ test("upgrade recovery applies the base note rule to a completed pre-74 saved op
 		expect(stage(database, ids.send)).toBe("authored");
 		expect(stage(database, ids.silent)).toBe("authored_no_delivery");
 		expect(stage(database, ids.override)).toBe("authored");
+		expect(stage(database, ids.silentOverride)).toBe("authored_no_delivery");
 		expect(database.monitors.authoredOutput(ids.send)).toBe("Legacy upgrade finding.");
 		expect(database.monitors.authoredOutput(ids.silent)).toBe("[SILENT]");
 		expect(database.monitors.authoredOutput(ids.override)).toBe("Legacy unexpected deliver field finding.");
+		expect(database.monitors.authoredOutput(ids.silentOverride)).toBe("[SILENT]");
 		expect(database.monitors.authoredDeliver(ids.send)).toBe(true);
 		expect(database.monitors.authoredDeliver(ids.silent)).toBe(false);
 		expect(database.monitors.authoredDeliver(ids.override)).toBe(true);
+		expect(database.monitors.authoredDeliver(ids.silentOverride)).toBe(false);
 		expect(outboxTexts(database)).toEqual(["Legacy upgrade finding.\nLegacy unexpected deliver field finding."]);
 		expect(delivered.map((payload) => payload.text)).toEqual([
 			"Legacy upgrade finding.\nLegacy unexpected deliver field finding.",
 		]);
+	} finally {
+		await pipeline?.drain();
+		pipeline?.dispose();
+		database?.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("a stored legacy [SILENT] monitor instruction prompts a factual no-delivery answer under explicit deliver", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-deliver-legacy-instruction-"));
+	let pipeline: MonitorPropagator | undefined;
+	let database: Store | undefined;
+	try {
+		let observedPrompt = "";
+		const ctx = await openPipeline(directory, (prompt) => {
+			observedPrompt = prompt;
+			const match = prompt.match(/entry per event: (\[.*\])$/s);
+			if (!match) throw new Error("prompt has no event array");
+			const events = JSON.parse(match[1]!) as Array<{ eventId: string }>;
+			return JSON.stringify(
+				events.map(({ eventId }) => ({
+					eventId,
+					note: "Checked repository state; everything is clean.",
+					deliver: false,
+				})),
+			);
+		});
+		pipeline = ctx.propagator;
+		database = ctx.database;
+		const monitor = ctx.registry.add({
+			name: "legacy-silent-instruction",
+			trigger: { kind: "cron", schedule: "*/5 * * * *" },
+			eventTypes: ["legacy.instruction"],
+			burstPolicy: "serialize",
+			instruction: "When everything is clean, stay silent: reply exactly `[SILENT]`.",
+			channelTarget: { origin: target },
+		});
+		const eventId = await pipeline.submitAwaitable(monitor.monitorId, "legacy.instruction", {});
+		expect(observedPrompt).toContain("reply exactly `[SILENT]`");
+		expect(observedPrompt).toContain("This deliver rule overrides any monitor instruction");
+		expect(stage(database, eventId)).toBe("authored_no_delivery");
+		expect(database.monitors.authoredOutput(eventId)).toBe("Checked repository state; everything is clean.");
+		expect(outboxTexts(database)).toEqual([]);
+		expect(ctx.delivered).toEqual([]);
 	} finally {
 		await pipeline?.drain();
 		pipeline?.dispose();
@@ -797,6 +850,18 @@ test.each([
 	[
 		"deliver false with a closing silence marker",
 		(eventId: string) => [{ eventId, note: "Checked everything.\n\n[SILENT]", deliver: false }],
+	],
+	[
+		"deliver true with a closing NO_REPLY marker",
+		(eventId: string) => [{ eventId, note: "Checked everything.\n\n[NO_REPLY]", deliver: true }],
+	],
+	[
+		"deliver false with a closing NO_REPLY marker",
+		(eventId: string) => [{ eventId, note: "Checked everything.\n\n[NO_REPLY]", deliver: false }],
+	],
+	[
+		"deliver false with a closing NO REPLY marker",
+		(eventId: string) => [{ eventId, note: "Checked everything.\n\n[NO REPLY]", deliver: false }],
 	],
 ])("rejects invalid authoring answer: %s without delivery or persistence", async (_label, makeEntry) => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-deliver-invalid-"));

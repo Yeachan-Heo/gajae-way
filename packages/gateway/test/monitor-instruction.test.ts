@@ -104,6 +104,7 @@ test("the authoring prompt orders execution before the report, with literal word
 	expect(lines[2]).toContain("Report only after the work is done");
 	expect(lines[2]).toContain("restates the task instead of reporting results is rejected");
 	expect(lines[3]).toBe(MONITOR_AUTHORING_DELIVER_RULE);
+	expect(lines[3]).toContain("This deliver rule overrides any monitor instruction");
 	expect(lines[4]).toBe(
 		`Respond ONLY with a JSON array containing exactly one {"eventId","note","deliver"} entry per event: ${JSON.stringify(events)}`,
 	);

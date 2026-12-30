@@ -564,14 +564,14 @@ function eventsFromPrompt(text: string): Array<{ eventId: string }> {
  * fresh authoring. The real MonitorPropagator path: an event is authored with
  * a spoken answer, forced to `failed` via eventFencedFail (dispatch-lease
  * failure after authoring), then reclaimed by reconcile while the monitor's
- * session would answer `[SILENT]` to any fresh prompt. The reclaim must
+ * session would answer a fresh no-delivery prompt. The reclaim must
  * recover the STORED answer — never dispatch a fresh authoring turn, never
  * overwrite the stored output, never strand the row at `failed` silently.
  */
 test.each([
 	"failed",
 	"authored",
-] as const)("a %s reportTo-only row with persisted output recovers its stored answer on reclaim, never a fresh [SILENT] authoring turn", async (stage) => {
+] as const)("a %s reportTo-only row with persisted output recovers its stored answer on reclaim, never a fresh no-delivery authoring turn", async (stage) => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-stage-regression-"));
 	let pipeline: MonitorPropagator | undefined;
 	const database = await Store.open(join(directory, "gateway.db"));
@@ -587,7 +587,7 @@ test.each([
 		});
 
 		// The first dispatch answers with a real, spoken note. Any LATER prompt
-		// (a fresh authoring turn after the regression) would return [SILENT] —
+		// (a fresh authoring turn after the regression) would return a no-delivery answer —
 		// the poisoned-session shape this regression must never surface.
 		let prompts = 0;
 		const sessionPort = sessionPortFromScript({
@@ -672,7 +672,7 @@ test.each([
 		}
 
 		// Reclaim through the real reconcile path. The session would answer
-		// [SILENT] to a fresh prompt; the reclaim must never send one.
+		// a no-delivery answer to a fresh prompt; the reclaim must never send one.
 		await pipeline.reconcile();
 		const report = database.inbox.pendingOldest(originKey(target));
 		expect(report?.message_id).toBe(`monitor-report:${eventId}`);
@@ -713,7 +713,7 @@ test.each([
  * and read (fresh dispatch in flight) BEFORE any output exists; another writer
  * then persists a spoken answer and regresses the row to `failed` via
  * eventFencedFail under its own lease; the stale attempt's session then
- * returns [SILENT] (case 1) or a different spoken answer (case 2).
+ * returns a no-delivery answer (case 1) or a different spoken answer (case 2).
  *
  * Required: stored output unchanged, no delivery/report of the fresh response,
  * the STORED answer delivered/reported exactly once, final stage `authored`,
@@ -891,7 +891,7 @@ test("a stale dispatch with rejected persistence recovers the stored answer (no-
 		expect(state.preReconcile.report?.body.endsWith(storedAnswer)).toBe(true);
 		expect(state.preReconcile.reportCount).toBe(1);
 		expect(state.preReconcile.notifications).toEqual([originKey(target)]);
-		// The stored output is untouched: the stale [SILENT] never overwrote it.
+		// The stored output is untouched: the stale no-delivery answer never overwrote it.
 		expect(database.monitors.authoredOutput(eventId)).toBe(storedAnswer);
 		// Only the stored answer reaches the channel, never the stale silence.
 		expect(state.deliveredTexts).toEqual([storedAnswer]);
@@ -958,7 +958,7 @@ test("a stale dispatch with rejected persistence recovers the stored answer (dif
  * (the burst window deferred the claim while another generation authored and
  * failed). Leasing that row for fresh authoring would send a redundant
  * authoring turn that the authored-output fence then rejects — exactly the
- * [SILENT]-over-spoken-answer hazard. The claim loop must recheck
+ * no-delivery-over-spoken-answer hazard. The claim loop must recheck
  * authoredOutput after acquiring the lease and route such rows through
  * stored-answer recovery without any authoring turn.
  */
@@ -1066,7 +1066,7 @@ test("a row claimed with persisted output recovers without a fresh authoring tur
 		await pipeline.reconcile();
 
 		// Idempotent afterwards: still no prompt, no duplicated report, and the
-		// fresh [SILENT] response was never delivered through the channel.
+		// fresh no-delivery response was never delivered through the channel.
 		expect(prompts.length).toBe(0);
 		expect(deliveredTexts).toEqual([storedAnswer]);
 		expect(database.outbox.rows()).toHaveLength(1);

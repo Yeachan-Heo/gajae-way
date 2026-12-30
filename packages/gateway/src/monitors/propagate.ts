@@ -5,6 +5,7 @@ import {
 	CATCH_ALL_EVENT_ORIGIN,
 	type ChatMessagePayload,
 	eventTypeOrigin,
+	isSilenceToken,
 	isSilentOutput,
 	type MonitorChannelTarget,
 	type MonitorEventOperatorResult,
@@ -128,10 +129,25 @@ function isCronSlotTimestamp(monitor: MonitorRecord, firedAt: string): boolean {
 const DIGEST_NOTE_SCAN_FACTOR = 4;
 // turn.result has a 16 KiB ceiling and no cursor. With the required deliver
 // boolean, a compact entry for a UUID event id and an 8-byte note uses 84 bytes
-// ({"eventId":"...","note":"[SILENT]","deliver":false}). 160 entries use
+// ({"eventId":"...","note":"recorded","deliver":false}). 160 entries use
 // 13,601 bytes including separators, leaving room for formatting/notes; 200
 // entries use 17,001 bytes and exceed the ceiling.
 export const MAX_BURST_EVENTS_PER_TURN = 160;
+
+const BRACKETED_SILENCE_SUFFIX = /\[(?:SILENT|NO[ _]REPLY)\]\s*$/i;
+const MARKDOWN_CODE = /```[\s\S]*?```|(`+)[^\n]*?\1/g;
+
+/**
+ * Reject every silence-marker shape the authoring rule forbids, including
+ * closing NO_REPLY tokens that the shared chat silence grammar leaves as prose.
+ */
+function hasAuthoringSilenceMarker(note: string): boolean {
+	if (isSilentOutput(note)) return true;
+	const prose = note.replace(MARKDOWN_CODE, "").trim();
+	if (BRACKETED_SILENCE_SUFFIX.test(prose)) return true;
+	const lastLine = prose.split(/\r?\n/).at(-1)?.trim() ?? "";
+	return isSilenceToken(lastLine);
+}
 const ECHO_FAILURE_CODE = "authored_echo_suspected";
 const ECHO_FAILURE_DETAIL = "delivery suppressed: note echoes the monitor contract without new evidence";
 
@@ -162,7 +178,7 @@ export const MONITOR_AUTHORING_MANUAL_NO_WAIT_RULE =
 	"This is a manual run, not a scheduled slot. Do not wait or poll for CI, reviews, releases or work lanes to finish: check each once, report what is still pending, and let a later run pick it up.";
 /** Required per-entry delivery decision; never encode silence in the note text. */
 export const MONITOR_AUTHORING_DELIVER_RULE =
-	"Every entry must include a boolean `deliver`: true to send the note to the audience, false to record a note that must not be delivered. When deliver is false, still write the full note of what you did or found, and never write a silence marker (such as the SILENT or NO_REPLY token) in the note. deliver true requires a non-empty note that is not a silence marker.";
+	"Every entry must include a boolean `deliver`: true to send the note to the audience, false to record a note that must not be delivered. When deliver is false, still write the full note of what you did or found, and never write a silence marker (such as the SILENT or NO_REPLY token) in the note. deliver true requires a non-empty note that is not a silence marker. This deliver rule overrides any monitor instruction that asks for a silence marker: for a clean run, set deliver to false and write the factual note.";
 
 /**
  * The authoring turn prompt. Execution comes first and the JSON report last:
@@ -2971,7 +2987,7 @@ export class MonitorPropagator {
 								);
 								continue;
 							}
-							if (isSilentOutput(entry.note)) {
+							if (hasAuthoringSilenceMarker(entry.note)) {
 								invalidEntryErrors.set(
 									eventId,
 									new Error(
