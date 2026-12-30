@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import { isCliEngine, type RuntimeEngine } from "@gajae-gateway/protocol";
 import type { GjcModelSelection } from "../store/groups/bindings";
 import type { WriteTx } from "../store/tx";
 
@@ -209,7 +210,7 @@ export function applyModelCommand(
 	store: ModelOverrideStore,
 	configModel: GjcModelSelection | undefined,
 	setBy?: string,
-	engine: "gjc" | "agy" = "gjc",
+	engine: RuntimeEngine = "gjc",
 ): ModelCommandOutcome {
 	const rest = text.slice("/model".length).trim();
 	const [head = "", ...tail] = rest.split(/\s+/).filter((part) => part !== "");
@@ -225,7 +226,7 @@ export function applyModelCommand(
 	if (head === "clear" || head === "reset" || head === "default") {
 		const existing = store.bindings.modelGet(originKey)?.selection;
 		if (!existing) return { text: `no conversation override to clear. ${showEffective()}` };
-		if (!configModel && engine !== "agy")
+		if (!configModel && !isCliEngine(engine))
 			return {
 				text: "cannot live-clear this override because no gateway default model is configured. Set a gateway model or choose an explicit model instead.",
 			};

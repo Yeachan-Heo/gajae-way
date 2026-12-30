@@ -8,10 +8,11 @@ import {
 	type GatewayConfig,
 	type GatewayConfigFile,
 	gatewayHome,
+	isCliEngine,
 	parseConfigFile,
 	type ReloadResult,
 } from "@gajae-gateway/protocol";
-import { validateAgyModelSelection } from "./orchestrator/agy-profiles";
+import { validateCliModelSelection } from "./orchestrator/cli-profiles";
 
 export * from "@gajae-gateway/protocol";
 
@@ -79,7 +80,9 @@ export async function loadConfig(
 		...fileConfig,
 		engine: fileConfig.engine ?? "gjc",
 		gjc: { ...fileConfig.gjc, agentDir: fileConfig.gjc?.agentDir ?? layout.brokerAgentDir },
-		agy: { ...fileConfig.agy, stateDir: fileConfig.agy?.stateDir ?? layout.agyStateDir },
+		agy: { ...fileConfig.agy, stateDir: fileConfig.agy?.stateDir ?? layout.cliStateDir("agy") },
+		claude: { ...fileConfig.claude, stateDir: fileConfig.claude?.stateDir ?? layout.cliStateDir("claude") },
+		codex: { ...fileConfig.codex, stateDir: fileConfig.codex?.stateDir ?? layout.cliStateDir("codex") },
 		home,
 		configPath,
 		socketPath,
@@ -87,8 +90,8 @@ export async function loadConfig(
 		logVerbosity: overrides.logVerbosity ?? fileConfig.logVerbosity ?? "info",
 		stallTimeoutMs: fileConfig.stallTimeoutMs ?? 120_000,
 	};
-	if (config.engine === "agy" && config.model !== undefined) {
-		const validation = await validateAgyModelSelection(config.model, config.gjc.agentDir);
+	if (isCliEngine(config.engine) && config.model !== undefined) {
+		const validation = await validateCliModelSelection(config.engine, config.model, config.gjc.agentDir);
 		if (!validation.ok) throw new ConfigError("config_invalid", validation.error);
 		return { ...config, model: validation.selection };
 	}
@@ -115,7 +118,7 @@ export async function reloadConfig(current: GatewayConfig, overrides: ConfigOver
 	// The SDK cannot reset a live session to an unspecified GJC default.
 	const modelRemoval = current.model !== undefined && candidate.model === undefined;
 	// Loading for a different candidate engine normalizes `model` for that engine
-	// (for example resolving a GJC profile preset into an AGY selector). The
+	// (for example resolving a GJC profile preset into the engine's own selector). The
 	// running engine is restart-required, so publishing that selection live would
 	// hand a selection normalized for the other engine to the active session port.
 	const modelDeferredForEngine =
@@ -183,6 +186,8 @@ export const RESTART_REQUIRED_FIELDS = [
 	"engine",
 	"gjc",
 	"agy",
+	"claude",
+	"codex",
 	"sqlite",
 ] as const;
 
