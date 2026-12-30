@@ -68,6 +68,7 @@ import {
 	type SessionListRow,
 } from "./list";
 import { migrate, parseMigrateArgs } from "./migrate";
+import { assertTrustedProjectEnvironment } from "./project-dotenv";
 import {
 	effectiveRestartState,
 	type LaunchRestartOptions,
@@ -92,7 +93,7 @@ import {
 import { type RunSetupOptions, runSetup } from "./setup";
 import { type RunSpawnOptions, runSpawn } from "./spawn";
 import { type DownOptions, runDown, runUp, type UpOptions } from "./up";
-import { parseUpdateArgs, readPinnedGjcVersion, renderUpdate, runUpdate, type UpdateDeps } from "./update";
+import { parseUpdateArgs, renderUpdate, runUpdate, type UpdateDeps } from "./update";
 import { parseWorkAnswersArgs } from "./work-answers";
 
 /**
@@ -1099,6 +1100,9 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 			}
 			case "healthcheck": {
 				const healthcheck = parseHealthcheckArgs(parsed.rest);
+				// Linux healthchecks restart through systemd and never consume the launchd directory.
+				const launchAgentsDir = process.platform === "darwin" ? process.env.GAJAEWAY_LAUNCH_AGENTS_DIR : undefined;
+				if (launchAgentsDir !== undefined) assertTrustedProjectEnvironment(["GAJAEWAY_LAUNCH_AGENTS_DIR"], process.env);
 				const home = homeForEnvironment(process.env);
 				const managedSocket = await effectiveGatewaySocketPath(home);
 				const explicitSocketOverride = process.env.GAJAEWAY_SOCKET_PATH !== undefined || args.includes("--socket");
@@ -1130,9 +1134,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 					restart: () =>
 						restartGatewayService({
 							env: process.env,
-							...(process.env.GAJAEWAY_LAUNCH_AGENTS_DIR === undefined
-								? {}
-								: { launchAgentsDir: process.env.GAJAEWAY_LAUNCH_AGENTS_DIR }),
+							...(launchAgentsDir === undefined ? {} : { launchAgentsDir }),
 						}),
 					...(healthcheck.json ? { log: () => {} } : {}),
 				});
@@ -1262,29 +1264,11 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 					const home = homeForEnvironment(process.env);
 					const flag = parsed.rest[1];
 					if (flag === "--run" && parsed.rest.length === 3 && parsed.rest[2]) {
-						// Resolve the gjc version to pin after broker restart: the explicit
-						// env override wins, otherwise read the release manifest's pin.
-						let gjcVersionToPinAfterBrokerRestart = process.env.GAJAEWAY_GJC_VERSION_TO_PIN;
-						if (gjcVersionToPinAfterBrokerRestart === undefined) {
-							const binDir = process.env.GAJAEWAY_BIN_DIR;
-							if (binDir !== undefined) {
-								try {
-									gjcVersionToPinAfterBrokerRestart = await readPinnedGjcVersion(join(binDir, "package.json"));
-								} catch {
-									// Without a readable release manifest, restart without a pin flip.
-								}
-							}
-						}
-
 						const receipt = await runRestartStack({
 							...options.restartStack?.run,
 							home,
 							id: parsed.rest[2],
 							gatewaySocketPath: parsed.socket,
-							...(process.env.GAJAEWAY_LAUNCH_AGENTS_DIR === undefined
-								? {}
-								: { launchAgentsDir: process.env.GAJAEWAY_LAUNCH_AGENTS_DIR }),
-							...(gjcVersionToPinAfterBrokerRestart === undefined ? {} : { gjcVersionToPinAfterBrokerRestart }),
 						});
 						for (const line of renderRestartReceipt(receipt)) console.log(line);
 						if (receipt.state !== "ok") process.exitCode = 1;
