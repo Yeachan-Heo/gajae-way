@@ -1063,7 +1063,8 @@ test("a completed operation with a truncated result releases its saved pointer w
 					clientRef: opRef,
 					status: "terminal_ok",
 					receiptState: "present",
-					terminalAt: now + 1,
+					// Later than the seeded start even on a loaded host.
+					terminalAt: now + 60_000,
 					content: { version: 1, type: "text", text: "{", byteLength: 1, truncated: true },
 				},
 			}),

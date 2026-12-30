@@ -106,7 +106,7 @@ test("the authoring prompt orders execution before the report, with literal word
 	expect(lines[3]).toBe(MONITOR_AUTHORING_DELIVER_RULE);
 	expect(lines[3]).toContain("This deliver rule overrides any monitor instruction");
 	expect(lines[4]).toBe(
-		`Respond ONLY with a JSON array containing exactly one {"eventId","note","deliver"} entry per event: ${JSON.stringify(events)}`,
+		`Respond ONLY with a JSON array containing exactly one {"eventId","note","deliver"} object (at most 16382 bytes of compact UTF-8 JSON, escaping included) as the entry per event: ${JSON.stringify(events)}`,
 	);
 	expect(lines).toHaveLength(5);
 	expect(prompt).not.toContain("Author monitor events");

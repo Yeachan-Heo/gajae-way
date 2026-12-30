@@ -235,7 +235,7 @@ export function buildMonitorAuthoringPrompt(input: {
 		? `{"eventId","note","deliver","factKey"?,"revision"?}`
 		: `{"eventId","note","deliver"}`;
 	lines.push(
-		`Respond ONLY with a JSON array of entries up to ${authoringEntryBudgetBytes(input.events.length)} bytes each (compact JSON, UTF-8, escaping included), containing exactly one ${format} entry per event: ${JSON.stringify(input.events)}`,
+		`Respond ONLY with a JSON array containing exactly one ${format} object (at most ${authoringEntryBudgetBytes(input.events.length)} bytes of compact UTF-8 JSON, escaping included) as the entry per event: ${JSON.stringify(input.events)}`,
 	);
 	return lines.join("\n");
 }
