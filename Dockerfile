@@ -29,11 +29,13 @@ WORKDIR /app
 # Copy compiled binaries from builder
 COPY --from=builder /build/dist /usr/local/bin
 
-# Install gjc (required by gateway for AI runtime)
-# Download and install the official gjc binary from releases
-RUN mkdir -p /tmp/gjc-install && cd /tmp/gjc-install && \
-    curl -fsSL https://raw.githubusercontent.com/Yeachan-Heo/gajae-code/main/scripts/install.sh -o install.sh && \
-    bash install.sh && \
+# Install gjc (required by gateway for AI runtime), pinned to the release
+# declared by the gateway manifest so the installer and binary always match
+COPY packages/gateway/package.json /tmp/gjc-install/package.json
+RUN cd /tmp/gjc-install && \
+    GJC_VERSION="$(python3 -c 'import json; print(json.load(open("package.json"))["gjc"]["version"])')" && \
+    curl -fsSL "https://raw.githubusercontent.com/Yeachan-Heo/gajae-code/v${GJC_VERSION}/scripts/install.sh" -o install.sh && \
+    bash install.sh --ref "v${GJC_VERSION}" && \
     cp /root/.local/bin/gjc /usr/local/bin/gjc && \
     chmod +x /usr/local/bin/gjc && \
     rm -rf /tmp/gjc-install /root/.local/bin
