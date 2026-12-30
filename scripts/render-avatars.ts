@@ -1,5 +1,5 @@
 /**
- * Renders the bot avatars from the brand mascot: `bun scripts/render-avatars.ts`.
+ * Renders the bot avatars and the group picture `assets/mascot-colors.png` from the brand mascot: `bun scripts/render-avatars.ts`.
  *
  * Only the coral body changes colour. It is recoloured in OKLCH, so shading and
  * highlights survive and the eyes, lanyard, badge, and backdrop stay as drawn.
@@ -25,6 +25,12 @@ const SOURCE_HUE = 33;
 /** The square around the mascot; it also survives the circular crop chat apps apply. */
 const CROP = { x: 122, y: 130, w: 790, h: 790 };
 const SIZE = 512;
+/** Group picture: five in a row, on one continuous backdrop. */
+const COLUMNS = 5;
+const CELL = { w: 400, h: 430 };
+const FIGURE = 440;
+const MARGIN = { x: 100, y: 70 };
+const BACKDROP = [243, 242, 237] as const;
 
 const toLinear = (value: number) => (value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4);
 const toSrgb = (value: number) => (value <= 0.0031308 ? value * 12.92 : 1.055 * value ** (1 / 2.4) - 0.055);
@@ -60,7 +66,44 @@ const output = join(root, "packages/cli/src/avatars");
 await mkdir(output, { recursive: true });
 const source = (await Jimp.read(join(root, "assets/icon.png"))).crop(CROP);
 
-for (const [name, target] of Object.entries(COLORS)) {
+/**
+ * Adds a figure by its brightness relative to its own backdrop, read from the
+ * left and right edge of each row. Edges become neutral, so no seam is visible.
+ */
+function place(group: typeof source, figure: typeof source, left: number, top: number): void {
+	const { width, height, data } = figure.bitmap;
+	const target = group.bitmap;
+	const edge = 12;
+	const average = (x: number, y: number, channel: number) => {
+		let sum = 0;
+		let count = 0;
+		for (let row = Math.max(0, y - 6); row <= Math.min(height - 1, y + 6); row++)
+			for (let column = x; column < x + edge; column++) {
+				sum += data[(row * width + column) * 4 + channel] ?? 0;
+				count++;
+			}
+		return sum / count;
+	};
+	for (let y = 0; y < height; y++)
+		for (let channel = 0; channel < 3; channel++) {
+			const from = average(0, y, channel);
+			const to = average(width - edge, y, channel);
+			const fadeRow = smooth(y, 0, 40) * smooth(height - 1 - y, 0, 40);
+			for (let x = 0; x < width; x++) {
+				const backdrop = from + ((to - from) * x) / width;
+				const fade = fadeRow * smooth(x, 0, 24) * smooth(width - 1 - x, 0, 24);
+				const ratio = 1 + ((data[(y * width + x) * 4 + channel] ?? 0) / backdrop - 1) * fade;
+				const at = ((top + y) * target.width + left + x) * 4 + channel;
+				target.data[at] = Math.min(255, Math.round((target.data[at] ?? 0) * ratio));
+			}
+		}
+}
+
+const rows = Math.ceil(Object.keys(COLORS).length / COLUMNS);
+const group = source.clone().resize({ w: MARGIN.x * 2 + CELL.w * COLUMNS, h: MARGIN.y * 2 + CELL.h * rows });
+for (let i = 0; i < group.bitmap.data.length; i++) group.bitmap.data[i] = BACKDROP[i % 4] ?? 255;
+
+for (const [index, [name, target]] of Object.entries(COLORS).entries()) {
 	const image = source.clone();
 	const { data } = image.bitmap;
 	const turn = ((target.hue - SOURCE_HUE) * Math.PI) / 180;
@@ -82,9 +125,16 @@ for (const [name, target] of Object.entries(COLORS)) {
 		for (let channel = 0; channel < 3; channel++)
 			data[i + channel] = Math.round(toSrgb(Math.min(1, Math.max(0, rgb[channel] ?? 0))) * 255);
 	}
+	place(
+		group,
+		image.clone().resize({ w: FIGURE, h: FIGURE }),
+		MARGIN.x + (index % COLUMNS) * CELL.w + (CELL.w - FIGURE) / 2,
+		MARGIN.y + Math.floor(index / COLUMNS) * CELL.h + (CELL.h - FIGURE) / 2,
+	);
 	await Bun.write(
 		join(output, `${name}.jpg`),
 		await image.resize({ w: SIZE, h: SIZE }).getBuffer("image/jpeg", { quality: 92 }),
 	);
 }
+await group.write(join(root, "assets/mascot-colors.png") as `${string}.png`);
 console.log(`rendered ${Object.keys(COLORS).length} avatars into ${output}`);
