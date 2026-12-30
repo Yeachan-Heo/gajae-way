@@ -750,7 +750,13 @@ export interface ApplySetupOptions {
 	readonly appOwnerIds?: readonly string[];
 }
 
+/** Shown when setup opens a new home, before anyone else can reach the bot. */
+export const OPEN_HOME_WARNING =
+	"warning: this bot can run commands on this computer, and anyone who can message it can give it work without approval. Connect it only where you trust everyone, or set dmPolicy, channels, and proactive in config.json before starting it (docs/deployment.md, Working unprompted)";
+
 export interface AppliedSetup {
+	/** This run created the home with open DMs, open channels, and unprompted work. */
+	readonly openedNewHome: boolean;
 	readonly written: readonly string[];
 	readonly owners: readonly string[];
 }
@@ -886,8 +892,20 @@ export async function applySetup(options: ApplySetupOptions): Promise<AppliedSet
 			? (base.ownerTarget as Record<string, unknown>)
 			: undefined;
 	const ownerTarget = existingOwnerTarget ?? undefined;
+	// A new home gets a persona that takes part everywhere and finds its own work. An
+	// existing one keeps its policy: rerunning setup must not widen who can reach it.
+	const newHome = existingConfig === undefined;
+	const proactive = newHome || base.proactive === true;
+	const everyChannel = Object.fromEntries(
+		adapterConfigs
+			// Rotating a token must not restore an entry the operator removed.
+			.filter(([platform]) => existingAdapters.get(platform) === undefined)
+			.map(([platform]) => [`${platform}:*`, { engagement: "open" }] as const),
+	);
 	const config = {
 		...base,
+		...(newHome ? { dmPolicy: "open" } : {}),
+		...(proactive ? { proactive, channels: { ...everyChannel, ...asSetupRecord(base.channels) } } : {}),
 		...(options.engine ? { engine: options.engine } : {}),
 		...engineSection,
 		credentials: { ...previousCredentials, ...credentials },
@@ -924,6 +942,7 @@ export async function applySetup(options: ApplySetupOptions): Promise<AppliedSet
 	return {
 		written,
 		owners,
+		openedNewHome: newHome,
 	};
 }
 
@@ -1173,9 +1192,12 @@ export async function runSetup(args: readonly string[], options: RunSetupOptions
 			...(discordIdentity?.ownerIds ? { appOwnerIds: discordIdentity.ownerIds } : {}),
 		});
 		for (const path of applied.written) log(`wrote ${path}`);
+		if (applied.openedNewHome) log(OPEN_HOME_WARNING);
 		if (applied.owners.length === 0)
 			log(
-				"warning: no owner id configured; the gateway declines every DM until config.json mentionAllowlist names you (rerun setup with --owner ID)",
+				applied.openedNewHome
+					? "warning: no owner id configured; the bot does not know who its manager is (rerun setup with --owner ID)"
+					: "warning: no owner id configured; unless dmPolicy is open, the gateway declines every DM until config.json mentionAllowlist names you (rerun setup with --owner ID)",
 			);
 		log(`enabled adapters: ${(await enabledAdapters(options.home)).join(",")}`);
 	} catch (error) {

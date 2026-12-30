@@ -173,6 +173,16 @@ test("false preserves a legacy seed marker and defers the remaining default unti
 	});
 });
 
+test("proactive boot seeds the workday monitor, independently of the memory defaults", async () => {
+	const home = await temporaryHome();
+	await configure(home, { seedDefaultMonitors: false });
+	const path = join(home, "config.json");
+	await Bun.write(path, JSON.stringify({ ...(await Bun.file(path).json()), proactive: true }));
+	await withBoot(home, (database) => {
+		expect(new MonitorRegistry(database).list().map((monitor) => monitor.name)).toEqual(["workday"]);
+	});
+});
+
 for (const memory of [{ seedDefaultMonitors: "false" }, { seedDefaultMonitor: false }]) {
 	test(`invalid memory seed config fails before database creation or broker access: ${JSON.stringify(memory)}`, async () => {
 		const home = await temporaryHome();

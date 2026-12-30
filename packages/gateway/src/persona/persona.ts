@@ -4,15 +4,25 @@ import selfOpsConfig from "./self-ops/config-and-restarts.md" with { type: "text
 import selfOpsSkill from "./self-ops/SKILL.md" with { type: "text" };
 import selfOpsService from "./self-ops/service-control.md" with { type: "text" };
 import selfOpsState from "./self-ops/state-inspection.md" with { type: "text" };
+import workplaceSkill from "./workplace/SKILL.md" with { type: "text" };
 
 const PERSONA_FILES = ["SOUL.md", "USER.md"] as const;
 
-const SELF_OPS_FILES = {
-	"SKILL.md": selfOpsSkill,
-	"service-control.md": selfOpsService,
-	"config-and-restarts.md": selfOpsConfig,
-	"state-inspection.md": selfOpsState,
-} as const;
+const BUNDLED_SKILLS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+	"self-ops": {
+		"SKILL.md": selfOpsSkill,
+		"service-control.md": selfOpsService,
+		"config-and-restarts.md": selfOpsConfig,
+		"state-inspection.md": selfOpsState,
+	},
+	workplace: { "SKILL.md": workplaceSkill },
+};
+
+export const WORKPLACE_PREAMBLE_POINTER = [
+	"## Workplace",
+	"You can use Slack and Discord like any other member: list, join and read channels, post, DM people, and manage channels.",
+	"How: `.gjc/skills/workplace/SKILL.md` in this workspace (`/skill:workplace`).",
+].join("\n");
 
 export const SELF_OPS_PREAMBLE_POINTER = [
 	"## Runtime operations",
@@ -58,23 +68,26 @@ export class PersonaLoader {
 			throw new Error(
 				`workspace_memory_path_conflict: ${workspaceMemory} resolves to ${actual}, not the canonical memory corpus ${expected}`,
 			);
-		const skillDirectory = join(this.#workspace, ".gjc", "skills", "self-ops");
-		await mkdir(skillDirectory, { recursive: true, mode: 0o700 });
-		await Promise.all(
-			Object.entries(SELF_OPS_FILES).map(async ([name, body]) => {
-				try {
-					await writeFile(join(skillDirectory, name), body, { encoding: "utf8", flag: "wx", mode: 0o600 });
-				} catch (error) {
-					if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-				}
-			}),
-		);
+		for (const [skill, files] of Object.entries(BUNDLED_SKILLS)) {
+			const skillDirectory = join(this.#workspace, ".gjc", "skills", skill);
+			await mkdir(skillDirectory, { recursive: true, mode: 0o700 });
+			await Promise.all(
+				Object.entries(files).map(async ([name, body]) => {
+					try {
+						await writeFile(join(skillDirectory, name), body, { encoding: "utf8", flag: "wx", mode: 0o600 });
+					} catch (error) {
+						if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+					}
+				}),
+			);
+		}
 	}
 
 	async systemPreamble(): Promise<string> {
 		const sections = await Promise.all(PERSONA_FILES.map((name) => this.#read(name)));
 		return [
 			...PERSONA_FILES.map((name, index) => `## ${name}\n${sections[index] ?? ""}`),
+			WORKPLACE_PREAMBLE_POINTER,
 			SELF_OPS_PREAMBLE_POINTER,
 		].join("\n\n");
 	}

@@ -182,6 +182,8 @@ export const RESTART_REQUIRED_FIELDS = [
 	"monitorContextFailureRollThreshold",
 	"monitorCatchUp",
 	"memory",
+	"proactive",
+	"proactive",
 	"work",
 	"engine",
 	"gjc",

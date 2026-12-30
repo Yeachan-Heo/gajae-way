@@ -496,7 +496,22 @@ export function resolveBotAudienceLimits(
 	};
 }
 
+/**
+ * How the persona takes part in a conversation: its own entry, then its parent's,
+ * then the platform-wide `<platform>:*` entry.
+ */
 export function resolveChannelPolicy(
+	origin: Pick<OriginRef, "platform" | "conversationId" | "parentId">,
+	config: GatewayConfig,
+) {
+	return listedChannelPolicy(origin, config) ?? config.channels?.[`${origin.platform}:*`];
+}
+
+/**
+ * The entry that names this conversation or its parent. Cross-posting needs one:
+ * a wildcard cannot prove that an id written by a model is a real channel.
+ */
+export function listedChannelPolicy(
 	origin: Pick<OriginRef, "platform" | "conversationId" | "parentId">,
 	config: GatewayConfig,
 ) {

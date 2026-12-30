@@ -87,9 +87,9 @@ import {
 	BotAudienceTurnGuard,
 	configuredOwner,
 	decideEngagement,
+	listedChannelPolicy,
 	ownerIdMatches,
 	resolveBotAudienceLimits,
-	resolveChannelPolicy,
 	threadFollowUpEngaged,
 	threadMuteAddressed,
 	threadMuteKey,
@@ -7454,7 +7454,7 @@ function resolveSpelledPost(target: OriginRef, origin: OriginRef, config: Gatewa
 	if (target.platform !== origin.platform || !isChatPlatform(target.platform))
 		return { ok: false, reason: "other_platform" };
 	if (target.kind !== "channel") return { ok: false, reason: "not_a_channel" };
-	if (!resolveChannelPolicy(target, config)) return { ok: false, reason: "unconfigured_channel" };
+	if (!listedChannelPolicy(target, config)) return { ok: false, reason: "unconfigured_channel" };
 	return { ok: true, target, key };
 }
 
@@ -7482,7 +7482,7 @@ export interface SummonMirrorTarget {
  * `threadSummonMirror.channels` entry for that parent naming the summoner's
  * author id (`platform:id` first, with a bare-id fallback only on Discord, same
  * lookup as `channels`); and the same allowed-channel gate an explicit [POST:]
- * target must pass (`resolveChannelPolicy`), so an unconfigured channel refuses
+ * target must pass (`listedChannelPolicy`), so an unconfigured channel refuses
  * a mirror exactly as it refuses a model-written post. Discord forum and media
  * parents are thread-only and cannot receive an ordinary channel message, so
  * they are refused before any mirror delivery is enqueued; a Discord thread
@@ -7509,7 +7509,7 @@ export function resolveSummonMirrorTarget(
 		(origin.platform === "discord" ? channels?.[origin.parentId] : undefined);
 	if (!mirrorPolicy?.summonerAuthorIds.includes(summonerAuthorId)) return undefined;
 	const target: OriginRef = { platform: origin.platform, kind: "channel", conversationId: origin.parentId };
-	if (!resolveChannelPolicy(target, config)) return undefined;
+	if (!listedChannelPolicy(target, config)) return undefined;
 	return { target, key: originKey(target) };
 }
 
@@ -7591,6 +7591,7 @@ function routedDestinationLanguageInstruction(
 		const platform = namespaced?.[1] ?? "discord";
 		const conversationId = namespaced?.[2] ?? channelKey;
 		if ((platform !== "discord" && platform !== "slack" && platform !== "telegram") || !conversationId) continue;
+		if (conversationId === "*") continue;
 		try {
 			add(parseOriginKey(`${platform}/channel/${conversationId}`), undefined, true);
 		} catch {
