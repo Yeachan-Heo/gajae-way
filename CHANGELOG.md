@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Features
+- **cli**: Set up a new bot in the browser: `gajaeway up` without options opens a local page that connects an AI account and Slack or Discord and starts the bot; `gajaeway login` reopens it to change the account
+
 ### Fixes
 - **monitors**: Let a newer finished dedupe slot supersede older persisted slots, and count and log recovery-coalesced skips in the cron skipped total and summary (#1099)
 - **relay**: Correct the pairing-session retention comment to state that a failed credential write ends the run instead of being retryable (#1099)
