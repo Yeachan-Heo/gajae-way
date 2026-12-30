@@ -50,7 +50,7 @@ GAJAEWAY_HOME=~/.gajaeway ./dist/gajaeway spawn --dry-run --lang en
 GAJAEWAY_HOME=~/.gajaeway ./dist/gajaeway spawn --scan-dir ~/code --name Gajae
 ```
 
-It never reads `.env` or secret files and never runs repository-local Git config such as `core.fsmonitor`; Git probes are read-only with bounded time and output, and timeouts terminate the whole child process group. The workspace may be a symlink (for example a deployment pointing `workspace` at another checkout); `spawn` writes through the symlink but never chmods its target, and a dangling link fails with a clear `SetupError`. At most 12 repositories are selected by most recent commit after bounded discovery, and truncation is reported. Repository names, paths, branches, and GitHub slugs are kept exact in the in-memory profile, `--json`, and `spawn-plan.json` (JSON escaping only); commit subjects are omitted. Trusted persona markdown (`SOUL.md`, `USER.md`, `AGENTS.md`) includes a scanned repository value only when the exact value matches a conservative validator (ASCII letters, digits and `. _ / - @ +`, with a length bound), always as a code span in a section labelled as scanned data, not instructions; failing values are omitted with a note that the value is not safe to embed and that `gajaeway spawn --dry-run --json` shows current scan values; `spawn-plan.json` always holds the latest scan and is not loaded into the persona preamble. Human terminal output neutralises control characters. The owner name and email come only from global Git config (not repository-local config), are validated, and appear only in labelled scanned-data fields while instruction prose uses the neutral word owner; ordinary names (including `O'Brien`, spaces, hyphens, and Korean) are accepted, and invalid values fall back as before. An allowed owner name can still contain readable instruction-like words; it appears only as labelled scanned data and never in instruction prose. `--name` is validated with a `SetupError` rather than rewritten. Existing persona entries of any type (including empty files, symlinks, dangling links, directories, and FIFOs) are preserved without being opened unless `--force` is passed; non-force writes seed each new path with an exclusive create (`open(..., "wx")`), so a destination that appears concurrently is preserved and two concurrent runs leave one intact winner with no temp files left behind. `--force` replaces a file entry atomically via `rename()` and never writes through a symlink target; a directory destination is refused with a clear `SetupError` and left untouched. `spawn-plan.json` is always replaced atomically in the same way (a symlink entry is replaced, not followed; a FIFO is replaced without opening; a directory destination fails with a clear `SetupError`). `spawn` applies `0700` only to directories it creates and never chmods through a symlinked workspace or home; a dangling workspace symlink fails with a clear `SetupError`. Suggested monitors are suggestions only, not installed; each entry's `spec` is a valid `MonitorSpec` ready for `gajaeway monitors add --json '<spec>'` (local operator CLI). `backlog.watch` suggestions bind the exact repository with `canonicalRepository`, carry a concrete `instruction` naming the repository path and the `[SILENT]`-when-clean rule, use deterministic names unique even for same-basename repositories, and are skipped (and reported) when the path cannot be embedded safely; `memory-canonicalize` and `memory-audit` rely on the gateway's built-in maintenance guidance.
+It never reads `.env` or secret files and never runs repository-local Git config such as `core.fsmonitor`; Git probes are read-only with bounded time and output, and timeouts terminate the whole child process group. The workspace may be a symlink (for example a deployment pointing `workspace` at another checkout); `spawn` writes through the symlink but never chmods its target, and a dangling link fails with a clear `SetupError`. At most 12 repositories are selected by most recent commit after bounded discovery, and truncation is reported. Repository names, paths, branches, and GitHub slugs are kept exact in the in-memory profile, `--json`, and `spawn-plan.json` (JSON escaping only); commit subjects are omitted. Trusted persona markdown (`SOUL.md`, `USER.md`, `AGENTS.md`) includes a scanned repository value only when the exact value matches a conservative validator (ASCII letters, digits and `. _ / - @ +`, with a length bound), always as a code span in a section labelled as scanned data, not instructions; failing values are omitted with a note that the value is not safe to embed and that `gajaeway spawn --dry-run --json` shows current scan values; `spawn-plan.json` always holds the latest scan and is not loaded into the persona preamble. Human terminal output neutralises control characters. The owner name and email come only from global Git config (not repository-local config), are validated, and appear only in labelled scanned-data fields while instruction prose uses the neutral word owner; ordinary names (including `O'Brien`, spaces, hyphens, and Korean) are accepted, and invalid values fall back as before. An allowed owner name can still contain readable instruction-like words; it appears only as labelled scanned data and never in instruction prose. `--name` is validated with a `SetupError` rather than rewritten. Existing persona entries of any type (including empty files, symlinks, dangling links, directories, and FIFOs) are preserved without being opened unless `--force` is passed; non-force writes write and chmod a sibling temporary file and publish it atomically with a no-clobber hard link, so the final path never exists with incomplete content, a destination that appears concurrently is preserved, and two concurrent runs leave one intact winner with no temp files left behind. If the filesystem does not support hard links (`EPERM`, `ENOTSUP`, `EOPNOTSUPP`), spawn fails with a clear `SetupError` instead of falling back to a non-atomic write. `--force` replaces a file entry atomically via `rename()` and never writes through a symlink target; a directory destination is refused with a clear `SetupError` and left untouched. `spawn-plan.json` is always replaced atomically in the same way (a symlink entry is replaced, not followed; a FIFO is replaced without opening; a directory destination fails with a clear `SetupError`). `spawn` applies `0700` only to directories it creates and never chmods through a symlinked workspace or home; a dangling workspace symlink fails with a clear `SetupError`. Suggested monitors are suggestions only, not installed; each entry's `spec` is a valid `MonitorSpec` ready for `gajaeway monitors add --json '<spec>'` (local operator CLI). `backlog.watch` suggestions bind the exact repository with `canonicalRepository`, carry a concrete `instruction` naming the repository path and the `[SILENT]`-when-clean rule, use deterministic names unique even for same-basename repositories, and are skipped (and reported) when the path cannot be embedded safely; `memory-canonicalize` and `memory-audit` rely on the gateway's built-in maintenance guidance.
 
 ## Production unit
 
@@ -251,6 +251,43 @@ Provision the private directory with `gajaeway setup --broker-agent` while the b
 Provisioning uses the `broker` lease and journaled generations under `broker/provision/`. A staged `gen-*` generation is swapped into the private agent directory while the old files are held in `prev-*`; a manifest records the generation and entry fingerprints. If provisioning is interrupted, the broker host or next provisioning command recovers the journal under the same lease by finishing the manifest-committed generation or rolling back to the previous files.
 
 Inspect the provision result with `gajaeway-gateway broker-agent status` (or `--json`). Entry states distinguish source changes, private-copy changes, divergence, and missing inputs. `gajaeway ops cycle` projects that drift under `brokerAgent`; it raises `broker_agent_unprovisioned` for an unprovisioned/interrupted state or a missing required `agent.db` copy. Review other drift before forcing a new snapshot, since a changed private copy may contain broker-refreshed state.
+
+### Runtime engines
+
+`engine` selects what runs persona, monitor, and work sessions. It is restart-only and defaults to `"gjc"`; everything above about the private broker applies to `gjc` only.
+
+| `engine` | CLI | Minimum version | Broker process | Credentials |
+|---|---|---|---|---|
+| `gjc` | pinned GJC | pinned | yes | `gajaeway setup --broker-agent` |
+| `agy` | Antigravity CLI | 1.6.0 | yes, unless `agy.serverMode` is `embedded` or `agy.attachExternalServer` is `true` | the CLI's own login |
+| `claude` | Claude Code | 2.1.266 | no | the CLI's own login (`claude auth login`) |
+| `codex` | Codex CLI | 0.153.4 | no | the CLI's own login (`codex login`) |
+
+`gajaeway setup --engine claude` (or `codex`) verifies the CLI and stores its absolute path as `claude.executable` / `codex.executable`. The gateway runs one CLI process per turn as the gateway's own user and resumes the CLI's saved conversation on the next turn, so the CLI must be logged in for that user. The CLI also loads that user's own settings, hooks, and MCP servers.
+
+```json
+{
+  "schemaVersion": 1,
+  "engine": "claude",
+  "model": "opus:high",
+  "claude": { "disallowedTools": ["WebFetch"] }
+}
+```
+
+| Section | Fields |
+|---|---|
+| `claude` | `executable`, `disallowedTools`, `effort` (`low`-`max`), `addDirs`, `settingsFile`, `stateDir` |
+| `codex` | `executable`, `effort` (`low`-`ultra`), `stateDir` |
+
+Every turn runs without permission checks: Claude Code with `--dangerously-skip-permissions` and Codex with `--dangerously-bypass-approvals-and-sandbox`. Anyone who can talk to the agent can therefore have it run commands, change files, and use the network with all rights of the gateway's user, and there is no setting that turns this off. Restrict who may engage it, and run the gateway as a dedicated user or on a host you would trust the agent with. Text from anyone the agent was not asked to answer (declined messages, quotes of them, thread roots, history, reactions, and button presses) is left out of these engines' prompts; the prompt only says how many were withheld, so the agent does not know what they said. Pages, files, and command output the agent reads itself are not filtered and can still carry injected instructions. Claude Code refuses this mode as root outside a recognized sandbox, so do not run the gateway as root with `engine: "claude"`.
+
+`model` and `/model set` take the CLI's own model id (`opus`, `gpt-6-astra`), that id with the matching provider prefix (`anthropic/`, `openai-codex/`, `openai/`), or a GJC preset whose default selector uses that provider, each with an optional `:low` to `:max` suffix. Other providers and `:off` are refused.
+
+If the gateway stops while a turn is running, the turn may already have acted. A conversation gets a failure notice and nothing is sent again; a monitor event stays held instead of being authored a second time.
+
+These engines differ from `gjc`: a message sent during a turn waits for the next turn instead of steering it, a running turn cannot be aborted conditionally, `serviceTier` accepts only `none`, `auto`, and `default`, and compaction is left to the CLI.
+
+Changing `engine` on an existing home changes the broker authority. Stop the gateway and follow [Explicit broker-authority cutover](runbooks/gajaeway-v1.md#explicit-broker-authority-cutover) with `--agent-dir "$GAJAEWAY_HOME/broker/claude"` (or `broker/codex`, or the configured `stateDir`). Existing conversations start fresh on the new engine.
 
 ### GitHub access for work lanes
 
@@ -490,6 +527,10 @@ dist/gajaeway-discord
 dist/gajaeway-slack
 dist/gajaeway-telegram
 ```
+
+## Profile picture
+
+`gajaeway setup` picks the mascot in one of ten colours at random and saves it as `$GAJAEWAY_HOME/avatar.jpg`. A Discord or Telegram bot without a profile picture gets it automatically; one that has a picture keeps it. Slack does not let an app set its own icon, so setup prints the page where you upload the file (Display Information > App icon). To use your own picture, put it at that path as a JPEG before running setup. Bots connected through a hosted relay (`gajaeway connect`) show the relay app's icon.
 
 ## Slack adapter
 
