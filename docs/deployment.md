@@ -480,6 +480,10 @@ dist/gajaeway-slack
 dist/gajaeway-telegram
 ```
 
+## Profile picture
+
+`gajaeway setup` picks the mascot in one of ten colours at random and saves it as `$GAJAEWAY_HOME/avatar.jpg`. A Discord or Telegram bot without a profile picture gets it automatically; one that has a picture keeps it. Slack does not let an app set its own icon, so setup prints the page where you upload the file (Display Information > App icon). To use your own picture, put it at that path as a JPEG before running setup. Bots connected through a hosted relay (`gajaeway connect`) show the relay app's icon.
+
 ## Slack adapter
 
 `gajaeway-slack` connects over **Socket Mode**, so the host needs no public URL and no inbound firewall rule. It reads `$GAJAEWAY_HOME/adapter-slack.json`:
