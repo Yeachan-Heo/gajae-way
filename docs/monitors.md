@@ -12,6 +12,12 @@ By default, boot seeds `memory-canonicalize`, `memory-audit`, and `memory-debloa
 
 This restart-required boolean skips only default creation, not the monitor runtime. It does not disable, delete, or otherwise change existing monitors (including previously seeded defaults and custom monitors). With a fresh database, no default monitors or seed markers are created, including on subsequent boots. Set it to `true` or omit it and restart to seed normally later. Existing seed markers still apply: removed defaults are never resurrected and disabled defaults stay disabled.
 
+## The workday monitor
+
+With `"proactive": true`, boot seeds `workday` once per database. Every 30 minutes the persona gets its own turn: on the first it explores the channels it can see, records what it learns in memory, and introduces itself to its manager; afterwards it catches up, looks for work, and does it. There is no approval step. When it lacks access it asks a person by DM. Its publication is `none`: it speaks through `gajaeway slack` and `gajaeway discord`, not through a monitor note.
+
+Change its rhythm or brief with `gajaeway monitors update <id>`, pause it with `--enabled false`, or remove it; a removed monitor is not seeded again.
+
 ## MonitorSpec and triggers
 
 `gajaeway monitors add --json` accepts the `MonitorSpec` shape from `@gajae-gateway/protocol`:

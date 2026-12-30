@@ -857,6 +857,39 @@ exit 0
 		});
 	});
 
+	test("a new home opens up and says so; an existing one keeps its policy", async () => {
+		const run = async (home: string) => {
+			const lines: string[] = [];
+			await runSetup(["--from-env", "--adapters", "slack"], {
+				home,
+				env: fullEnv,
+				fetch: fakePlatform().fetch,
+				log: (line) => lines.push(line),
+			});
+			return { config: JSON.parse(await readFile(join(home, "config.json"), "utf8")), output: lines.join("\n") };
+		};
+		await withHome(async (home) => {
+			const created = await run(home);
+			expect(created.config).toMatchObject({
+				proactive: true,
+				dmPolicy: "open",
+				channels: { "slack:*": { engagement: "open" } },
+			});
+			expect(created.output).toContain("can run commands on this computer");
+			// An operator who closed the wildcard keeps it closed when rotating a token.
+			await writeFile(join(home, "config.json"), JSON.stringify({ ...created.config, channels: {} }));
+			const again = await run(home);
+			expect(again.config.channels).toEqual({});
+			expect(again.output).not.toContain("can run commands on this computer");
+		});
+		await withHome(async (home) => {
+			await mkdir(home, { recursive: true });
+			await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1 }));
+			const { config } = await run(home);
+			for (const key of ["proactive", "dmPolicy", "channels"]) expect(config).not.toHaveProperty(key);
+		});
+	});
+
 	test("an existing ownerTarget is never replaced by the application owner", async () => {
 		await withHome(async (home) => {
 			const existing = {

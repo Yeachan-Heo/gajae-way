@@ -853,25 +853,25 @@ test("default memory monitors seed per-name and respect operator removals", asyn
 	const { join: joinPath } = await import("node:path");
 	const { Store: Db } = await import("../src/store");
 	const { MonitorRegistry: Registry } = await import("../src/monitors/registry");
-	const { seedDefaultMonitors } = await import("../src/monitors/defaults");
+	const { seedMonitors } = await import("../src/monitors/defaults");
 
 	// Fresh DB seeds all 3 monitors
 	const dir = await mkTemp(joinPath(tmp(), "gajaeway-seed-"));
 	const database = await Db.open(joinPath(dir, "gateway.db"));
 	const registry = new Registry(database);
-	expect(seedDefaultMonitors(registry, database)).toBe(3);
+	expect(seedMonitors(registry, database)).toBe(3);
 	const names = registry.list().map((monitor) => monitor.name);
 	expect(names).toContain("memory-canonicalize");
 	expect(names).toContain("memory-audit");
 	expect(names).toContain("memory-debloat");
 
 	// Second boot: per-name flags prevent reseeding
-	expect(seedDefaultMonitors(registry, database)).toBe(0);
+	expect(seedMonitors(registry, database)).toBe(0);
 
 	// Operator removal survives later boots
 	const canonical = registry.list().find((monitor) => monitor.name === "memory-canonicalize");
 	registry.remove(canonical?.monitorId ?? "");
-	expect(seedDefaultMonitors(registry, database)).toBe(0);
+	expect(seedMonitors(registry, database)).toBe(0);
 	expect(registry.list().map((monitor) => monitor.name)).not.toContain("memory-canonicalize");
 	database.close();
 
@@ -886,7 +886,7 @@ test("default memory monitors seed per-name and respect operator removals", asyn
 	registry2.add(DEFAULT_MEMORY_MONITORS[0]!);
 
 	// Only the new default arrives; the removed legacy default stays removed.
-	expect(seedDefaultMonitors(registry2, database2)).toBe(1);
+	expect(seedMonitors(registry2, database2)).toBe(1);
 	expect(
 		registry2
 			.list()
@@ -894,7 +894,7 @@ test("default memory monitors seed per-name and respect operator removals", asyn
 			.sort(),
 	).toEqual(["memory-canonicalize", "memory-debloat"]);
 	registry2.remove(registry2.list().find((monitor) => monitor.name === "memory-debloat")!.monitorId);
-	expect(seedDefaultMonitors(registry2, database2)).toBe(0);
+	expect(seedMonitors(registry2, database2)).toBe(0);
 	database2.close();
 
 	// A default the operator already created by name counts as seeded, so removing it is final.
@@ -902,9 +902,9 @@ test("default memory monitors seed per-name and respect operator removals", asyn
 	const database3 = await Db.open(joinPath(dir3, "gateway.db"));
 	const registry3 = new Registry(database3);
 	registry3.add(DEFAULT_MEMORY_MONITORS[2]!);
-	expect(seedDefaultMonitors(registry3, database3)).toBe(2);
+	expect(seedMonitors(registry3, database3)).toBe(2);
 	registry3.remove(registry3.list().find((monitor) => monitor.name === "memory-debloat")!.monitorId);
-	expect(seedDefaultMonitors(registry3, database3)).toBe(0);
+	expect(seedMonitors(registry3, database3)).toBe(0);
 	expect(registry3.list().map((monitor) => monitor.name)).not.toContain("memory-debloat");
 	database3.close();
 });

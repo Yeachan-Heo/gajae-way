@@ -75,23 +75,8 @@ describe("Discord setup utilities", () => {
 		expect(output).toContain("MyAwesomeBot");
 	});
 
-	test("permission bits are correctly calculated", () => {
-		// Permission values from Discord API:
-		// SEND_MESSAGES: 2048
-		// MANAGE_MESSAGES: 8192
-		// ADD_REACTIONS: 64
-		// EMBED_LINKS: 16384
-		// ATTACH_FILES: 33554432
-		// READ_MESSAGE_HISTORY: 65536
-		// MENTION_EVERYONE: 131072
-		// SEND_MESSAGES_IN_THREADS: 274877906944 (1 << 38, beyond 32-bit bitwise shifts)
-
-		const expectedPermissions = Number(
-			(1n << 11n) | (1n << 13n) | (1n << 6n) | (1n << 14n) | (1n << 25n) | (1n << 16n) | (1n << 17n) | (1n << 38n),
-		);
-		expect(DISCORD_BOT_PERMISSIONS).toBe(expectedPermissions);
-		expect(BigInt(DISCORD_BOT_PERMISSIONS) & (1n << 38n)).toBe(1n << 38n);
-		expect(generateDiscordInviteUrl("test123")).toContain(`permissions=${DISCORD_BOT_PERMISSIONS}`);
+	test("the invite requests Administrator", () => {
+		expect(new URL(generateDiscordInviteUrl("1")).searchParams.get("permissions")).toBe(String(1 << 3));
 	});
 
 	test("scopes are in correct format for OAuth2", () => {

@@ -11,26 +11,70 @@ import { isSafeBrowserUrl } from "./browser";
 
 export const SLACK_MANIFEST_CREATE_URL = "https://api.slack.com/apps";
 
-/** Canonical bot token scopes required by `gajaeway-slack` (matching docs/deployment.md). */
+/**
+ * Every bot scope an ordinary self-hosted app can hold, so the persona can act like
+ * any other member (matching docs/deployment.md). Left out: scopes reserved for
+ * partners, Enterprise orgs, or Slack-hosted apps, and those that need an extra app
+ * feature this manifest does not declare.
+ */
 export const SLACK_BOT_SCOPES = [
 	"app_mentions:read",
 	"assistant:write",
+	"bookmarks:read",
+	"bookmarks:write",
+	"calls:read",
+	"calls:write",
+	"canvases:read",
+	"canvases:write",
 	"channels:history",
+	"channels:join",
+	"channels:manage",
 	"channels:read",
+	"channels:write.invites",
+	"channels:write.topic",
 	"chat:write",
+	"chat:write.customize",
+	"chat:write.public",
 	"commands",
+	"conversations.connect:read",
+	"conversations.connect:write",
+	"dnd:read",
+	"emoji:read",
 	"files:read",
 	"files:write",
 	"groups:history",
 	"groups:read",
+	"groups:write",
+	"groups:write.invites",
+	"groups:write.topic",
 	"im:history",
 	"im:read",
 	"im:write",
+	"im:write.topic",
+	"lists:read",
+	"lists:write",
 	"mpim:history",
 	"mpim:read",
+	"mpim:write",
+	"mpim:write.topic",
+	"pins:read",
+	"pins:write",
 	"reactions:read",
 	"reactions:write",
+	"reminders:read",
+	"reminders:write",
+	"remote_files:read",
+	"remote_files:share",
+	"remote_files:write",
+	"team.billing:read",
+	"team.preferences:read",
+	"team:read",
+	"usergroups:read",
+	"usergroups:write",
+	"users.profile:read",
 	"users:read",
+	"users:read.email",
+	"users:write",
 ] as const;
 
 /** Canonical Event Subscriptions (bot events) delivered to `gajaeway-slack`. */

@@ -4,6 +4,10 @@
 
 ### Features
 - **gateway**: Add Claude Code (`engine: "claude"`) and Codex CLI (`engine: "codex"`) as runtime engines on the same session transport as `agy`, always running with permission checks and sandboxing skipped, with conversation resume, crash recovery, `/model`, and `gajaeway setup --engine claude|codex`
+- **gateway**: Add `proactive`, which seeds a `workday` monitor in which the persona explores its channels and finds and does work unprompted; `gajaeway setup` enables it on a new home together with open DMs and channels and says so, existing homes are unchanged
+- **gateway**: `channels` accepts `<platform>:*` as the policy for channels without their own entry
+- **cli**: Add `gajaeway slack` and `gajaeway discord` for calling any platform API method as the bot
+- **cli**: The Slack manifest requests every scope an ordinary self-hosted bot can use, and the Discord invite requests Administrator
 
 ### Fixes
 - **gateway**: Hold a monitor event whose CLI-engine turn (`agy`, `claude`, `codex`) ended without a result, such as one cut off by a restart, instead of authoring it a second time

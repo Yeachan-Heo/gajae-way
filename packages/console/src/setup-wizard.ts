@@ -4,6 +4,7 @@ import { join } from "node:path";
 import {
 	applySetup,
 	type FetchLike,
+	OPEN_HOME_WARNING,
 	type ParsedSetupArgs,
 	redact,
 	SECRET_FILES,
@@ -244,7 +245,7 @@ export async function runSetupWizard(options: SetupWizardOptions = {}): Promise<
 				.flatMap((name) => (name === "slack" ? [SECRET_FILES.slackBot, SECRET_FILES.slackApp] : [SECRET_FILES[name]]))
 				.map((name) => `secrets/${name}`),
 		];
-		const summary = `Update configuration in ${home}\n${paths.join("\n")}\nOwners: ${owners.length ? owners.join(", ") : "none — DMs will be declined"}\nSecrets are stored privately (0600); their values are never shown.`;
+		const summary = `Update configuration in ${home}\n${paths.join("\n")}\nOwners: ${owners.length ? owners.join(", ") : "none"}\nSecrets are stored privately (0600); their values are never shown.`;
 		if (
 			!fromEnv &&
 			(await choose("Summary", summary, [
@@ -256,8 +257,9 @@ export async function runSetupWizard(options: SetupWizardOptions = {}): Promise<
 		screen("Write configuration", summary);
 		const applied = await applySetup({ home, tokens, owners });
 		for (const path of applied.written) write(`Wrote ${path}\n`, "green");
+		if (applied.openedNewHome) write(`${OPEN_HOME_WARNING}\n`, "yellow");
 		if (applied.owners.length === 0)
-			write("Warning: no owner IDs configured. Rerun setup with --owner ID to allow DMs.\n", "yellow");
+			write("Warning: no owner IDs configured. Rerun setup with --owner ID to name the bot's manager.\n", "yellow");
 		write("Setup complete.\n", "green");
 		if (!fromEnv) {
 			const action = await choose(
