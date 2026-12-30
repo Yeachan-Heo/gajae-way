@@ -755,6 +755,21 @@ export function assertOutsideServiceDirectory(serviceDirectory: string, path: st
 		});
 }
 
+/**
+ * Server-verified connection identity for `work.dispose`. The RPC dispatch
+ * derives this from the negotiated connection; request params never supply it.
+ */
+export interface WorkDisposeConnection {
+	/** Authenticated conversation session principal from hello, when valid. */
+	readonly principal?: SessionPrincipal;
+	/** Whether hello presented a session token, even if invalid or stale. */
+	readonly sessionTokenDeclared: boolean;
+	/** Whether hello declared a chat adapter connection. */
+	readonly adapterDeclared: boolean;
+	/** Whether hello authenticated the gateway-configured local-operator credential. */
+	readonly operatorAuthenticated: boolean;
+}
+
 /** Attempt ownership is independent of sockets, response deadlines and broker generations. */
 export class WorkLaneManager {
 	readonly #options: WorkLaneManagerOptions;
@@ -1278,7 +1293,11 @@ export class WorkLaneManager {
 	#authorizeWorkOperator(callerSessionId: string | undefined, name: string, job = this.#rawJob(name)): string {
 		if (callerSessionId === undefined) return "local-operator";
 		const caller = this.#db.bindings.originForSessionId(callerSessionId);
-		if (!caller || caller.startsWith(WORK_SESSION_PREFIX))
+		if (!caller) throw new ProtocolError("unauthorized", "work.dispose requires the owning conversation or operator");
+		return this.#authorizeWorkCaller(caller, name, job);
+	}
+	#authorizeWorkCaller(caller: string, name: string, job = this.#rawJob(name)): string {
+		if (caller.startsWith(WORK_SESSION_PREFIX))
 			throw new ProtocolError("unauthorized", "work.dispose requires the owning conversation or operator");
 		const attempt = job?.attempts.at(-1);
 		let runtime: WorkAttemptRuntime | undefined;
@@ -3230,7 +3249,7 @@ export class WorkLaneManager {
 			});
 		});
 	}
-	async dispose(params: unknown): Promise<WorkDisposeResult> {
+	async dispose(params: unknown, connection?: WorkDisposeConnection): Promise<WorkDisposeResult> {
 		const name = parseName(params);
 		const input = params as Record<string, unknown>;
 		for (const field of ["opRef", "reason", "evidence", "key"])
@@ -3242,17 +3261,40 @@ export class WorkLaneManager {
 				throw new ProtocolError("invalid_params", `work.dispose requires ${field} (1-2048 characters)`);
 		if (input.dryRun !== undefined && typeof input.dryRun !== "boolean")
 			throw new ProtocolError("invalid_params", "dryRun must be boolean");
+		if (input.acceptUnprovenExit !== undefined && typeof input.acceptUnprovenExit !== "boolean")
+			throw new ProtocolError("invalid_params", "acceptUnprovenExit must be boolean");
 		if (input.callerSessionId !== undefined && (typeof input.callerSessionId !== "string" || !input.callerSessionId))
 			throw new ProtocolError("unauthorized", "invalid caller session");
+		const acceptUnprovenExit = input.acceptUnprovenExit === true;
 		const opRef = input.opRef as string;
 		const key = input.key as string;
 		const reason = (input.reason as string).trim();
 		const evidence = (input.evidence as string).trim();
+		const verifiedLocalOperator =
+			connection !== undefined &&
+			connection.principal === undefined &&
+			!connection.sessionTokenDeclared &&
+			!connection.adapterDeclared &&
+			connection.operatorAuthenticated;
 		this.#live();
 		return this.#port.runExclusive(workSessionKey(name), async () => {
 			this.#live();
-			const authorize = () => this.#authorizeWorkOperator(input.callerSessionId as string | undefined, name);
+			const authorize = (): string => {
+				if (connection === undefined)
+					return this.#authorizeWorkOperator(input.callerSessionId as string | undefined, name);
+				if (verifiedLocalOperator) return "local-operator";
+				if (connection.principal !== undefined) {
+					this.#requireCurrentSessionPrincipal(connection.principal);
+					const callerSessionId = input.callerSessionId as string | undefined;
+					if (callerSessionId !== undefined && callerSessionId !== connection.principal.sessionId)
+						throw new ProtocolError("unauthorized", "caller session does not match authenticated conversation");
+					return this.#authorizeWorkCaller(connection.principal.originKey, name);
+				}
+				throw new ProtocolError("unauthorized", "work.dispose requires the owning conversation or operator");
+			};
 			const actor = authorize();
+			if (acceptUnprovenExit && (actor !== "local-operator" || !verifiedLocalOperator))
+				throw new ProtocolError("unauthorized", "work.dispose acceptUnprovenExit requires the local operator");
 			const validate = () => {
 				const job = this.#job(name, true)!;
 				if (job.attempts.at(-1)?.opRef !== opRef) throw new ProtocolError("invalid_params", "dispose attempt changed");
@@ -3283,6 +3325,7 @@ export class WorkLaneManager {
 				return job;
 			};
 			let job = validate();
+			let unprovenExit = false;
 			if (!job.disposition) {
 				const attempt = job.attempts.at(-1)!;
 				const monitorCaller = isMonitorOriginKey(actor);
@@ -3352,7 +3395,26 @@ export class WorkLaneManager {
 					// live:false while the OS process is still alive. Require OS-PID
 					// host-exit evidence when no correlated terminal receipt exists.
 					const processExited = monitorCaller ? await hostExited() : proven || (await hostExited());
-					if (!processExited) throw new ProtocolError("invalid_params", "dispose execution end unproven");
+					if (!processExited) {
+						const disownedOverride =
+							acceptUnprovenExit &&
+							actor === "local-operator" &&
+							!operationLive &&
+							live !== undefined &&
+							live.live === undefined &&
+							live.disowned === true &&
+							live.unprovenDead !== true;
+						if (!disownedOverride) {
+							const disowned = live?.live === undefined && live?.disowned === true && live.unprovenDead !== true;
+							throw new ProtocolError(
+								"invalid_params",
+								disowned
+									? "dispose execution end unproven: session is disowned by the broker; local operator may retry with acceptUnprovenExit"
+									: "dispose execution end unproven",
+							);
+						}
+						unprovenExit = true;
+					}
 				}
 			}
 			// No await between revalidation and the journaled write; rollback covers both state and audit.
@@ -3368,6 +3430,7 @@ export class WorkLaneManager {
 					evidence,
 					at: this.#at(),
 					priorState: "awaiting_operator" as const,
+					...(unprovenExit ? { executionEndUnproven: true as const } : {}),
 				};
 				if (input.dryRun !== true) {
 					if (!job.disposition)
