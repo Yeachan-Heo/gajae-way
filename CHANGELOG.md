@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Features
+- **cli**: Setup gives a new Discord or Telegram bot the mascot in one of ten random colours as its profile picture, and saves it as `avatar.jpg` for upload to Slack; a bot that already has a picture keeps it
 - **gateway**: Add Claude Code (`engine: "claude"`) and Codex CLI (`engine: "codex"`) as runtime engines on the same session transport as `agy`, always running with permission checks and sandboxing skipped, with conversation resume, crash recovery, `/model`, and `gajaeway setup --engine claude|codex`
 
 ### Fixes

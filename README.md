@@ -76,6 +76,12 @@ bun -e 'import { installPinnedGjc } from "./packages/cli/src/gjc-install.ts"; co
 
 > **Heads up:** Default `dmPolicy` is `allowlist` (pass your user ID during setup so DMs work). Group channels answer mentions/replies by default. See the [Deployment Guide](docs/deployment.md) for Discord (**Message Content Intent**) and Telegram steps.
 
+<p align="center">
+  <img src="assets/mascot-colors.png" alt="The gajae-way mascot in ten colours" width="760">
+</p>
+
+<p align="center"><sub><strong>What colour is your gajae?</strong> Setup picks one of ten at random as your new employee's profile picture. Discord and Telegram get it automatically; for Slack, setup shows you where to upload it.</sub></p>
+
 ### 3. Start your employee
 
 Run the 3 lightweight binaries (or install `launchd` / `systemd` services with `./gajaeway services install --bin-dir "$PWD"`):

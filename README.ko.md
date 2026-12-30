@@ -76,6 +76,12 @@ bun -e 'import { installPinnedGjc } from "./packages/cli/src/gjc-install.ts"; co
 
 > **참고:** 기본 `dmPolicy`는 `allowlist`이므로 설정 시 본인 사용자 ID를 넣어야 DM이 허용됩니다. 그룹 채널은 멘션/답장에 반응합니다. Discord(**Message Content Intent**) 및 Telegram 설정은 [배포 가이드](docs/deployment.md)를 참고하세요.
 
+<p align="center">
+  <img src="assets/mascot-colors.png" alt="열 가지 색의 gajae-way 가재" width="760">
+</p>
+
+<p align="center"><sub><strong>당신의 가재는 무슨 색일까요?</strong> 설정할 때 열 가지 색 중 하나가 새 팀원의 프로필 사진으로 무작위로 정해집니다. Discord · Telegram은 자동으로 적용되고, Slack은 업로드할 곳을 안내합니다.</sub></p>
+
 ### 3. 팀원 실행
 
 가벼운 바이너리 3개를 실행합니다(상시 서비스 등록은 `./gajaeway services install --bin-dir "$PWD"`):
