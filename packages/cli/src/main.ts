@@ -2226,8 +2226,8 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 				});
 				try {
 					const engineConfig = await readServiceEngineConfig(home);
-					if (engineConfig.engine === "agy") {
-						console.log("configured engine is agy; skipping pinned gjc install");
+					if (engineConfig.engine !== "gjc") {
+						console.log(`configured engine is ${engineConfig.engine}; skipping pinned gjc install`);
 					} else {
 						const gjcVersion = await installPinnedGjcForServices({
 							home,

@@ -4204,6 +4204,56 @@ test("supervisorArgv escapes the gateway cgroup on systemd without bootout", () 
 	expect([...linux, ...worker]).not.toContain("bootout");
 });
 
+for (const engine of ["claude", "codex"]) {
+	test(`restart-stack restarts only the gateway on the ${engine} engine`, async () => {
+		const { home, cleanup } = await tempHome();
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine }), "utf8");
+		const host = await fakeHost({ home });
+		try {
+			const receipt = await runRestartStack({ ...host.options, id: `${engine}-skip-broker`, trigger: "manual" });
+			expect(receipt.state).toBe("ok");
+			expect(receipt.steps.some((step) => step.label === "dev.gajaeway.broker")).toBe(false);
+			expect(host.ran).not.toContain("dev.gajaeway.broker");
+			expect(host.ran).toContain("dev.gajaeway.gateway");
+		} finally {
+			await host.close();
+			await cleanup();
+		}
+	});
+}
+
+test("restart-stack retires an installed broker service for broker-free engines", async () => {
+	const { home, cleanup } = await tempHome();
+	const binDir = join(home, "bin");
+	const unitDir = join(home, "units");
+	await Promise.all([mkdir(binDir, { recursive: true }), mkdir(unitDir, { recursive: true })]);
+	// The broker and gateway share the gateway binary, so stale-binary cleanup
+	// cannot identify the broker definition as stale.
+	await writeFile(join(binDir, "gajaeway-gateway"), "stub");
+	const broker = serviceSpecs().find((spec) => spec.id === "broker");
+	if (!broker) throw new Error("broker service specification missing");
+	const brokerUnitPath = join(unitDir, systemdUnitName(broker));
+	await writeFile(brokerUnitPath, "[Unit]\n", "utf8");
+	await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "claude" }), "utf8");
+	const host = await fakeHost({ home, platform: "linux" });
+	try {
+		const receipt = await runRestartStack({
+			...host.options,
+			binDir,
+			id: "claude-retire-broker",
+			trigger: "manual",
+		});
+		expect(receipt.state).toBe("ok");
+		expect(await Bun.file(brokerUnitPath).exists()).toBe(false);
+		expect(host.ran).toContain("dev.gajaeway.broker");
+		expect(host.ran).toContain("daemon-reload");
+		expect(host.ran).toContain("dev.gajaeway.gateway");
+	} finally {
+		await host.close();
+		await cleanup();
+	}
+});
+
 for (const mode of [{ agy: { serverMode: "embedded" as const } }, { agy: { attachExternalServer: true } }]) {
 	test(`restart-stack skips the broker in agy mode ${JSON.stringify(mode.agy)}`, async () => {
 		const { home, cleanup } = await tempHome();
