@@ -1,4 +1,5 @@
-import { mkdir, open, readFile, rename } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { adapterHome } from "./config";
 import type { DiscordInboundMessage } from "./main";
@@ -498,15 +499,19 @@ export async function saveRecoveryCursors(path: string, state: RecoveryCursorSta
 	const payload = `${JSON.stringify(state, null, "\t")}\n`;
 	const directory = dirname(path);
 	await mkdir(directory, { recursive: true, mode: 0o700 });
-	const tmp = `${path}.${process.pid}.tmp`;
-	const handle = await open(tmp, "w", 0o600);
+	const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
 	try {
-		await handle.writeFile(payload, "utf8");
-		await handle.sync();
+		const handle = await open(tmp, "w", 0o600);
+		try {
+			await handle.writeFile(payload, "utf8");
+			await handle.sync();
+		} finally {
+			await handle.close();
+		}
+		await rename(tmp, path);
 	} finally {
-		await handle.close();
+		await unlink(tmp).catch(() => {});
 	}
-	await rename(tmp, path);
 	try {
 		const dirHandle = await open(directory, "r");
 		try {

@@ -136,6 +136,7 @@ function gateway(
 	socketPath = "unused-socket",
 	sleepImpl: (ms: number) => Promise<void> = async () => {},
 	preflightImpl?: (params: unknown) => Promise<unknown> | unknown,
+	saveCursorsImpl?: (path: string, state: Parameters<typeof saveRecoveryCursors>[1]) => Promise<void>,
 ) {
 	const adapter = new ReconnectingGateway(
 		socketPath,
@@ -160,6 +161,8 @@ function gateway(
 		undefined,
 		undefined,
 		prepareImpl ?? (async () => ({ images: [image], notice: "" })),
+		undefined,
+		saveCursorsImpl,
 	);
 	adapters.push(adapter);
 	return adapter;
@@ -5568,13 +5571,11 @@ test("a failed cursor checkpoint preserves completed DM evidence until restore c
 	const cleanupTimers = trackTimers();
 	const cursorPath = join(home, "recovery-cursor.json");
 	const outboxPath = join(home, "image-outbox.json");
-	const cursorTemp = `${cursorPath}.${process.pid}.tmp`;
 	const id = snowflakeFromTimestamp(Date.now() - 60_000);
 	const row = { messageId: id, channelId: "lost-dm", dm: true, completed: true, completedAt: Date.now() };
 	try {
 		await saveRecoveryCursors(cursorPath, { ...emptyCursors(), gatewayDbIdentity: "old-db" });
 		await writeFile(outboxPath, JSON.stringify([row]));
-		await mkdir(cursorTemp);
 		const requests: Array<{ verb: string; params: any }> = [];
 		const adapter = gateway(
 			cursorPath,
@@ -5583,13 +5584,20 @@ test("a failed cursor checkpoint preserves completed DM evidence until restore c
 			{},
 			async (verb) =>
 				verb === "gateway.status" ? { database: { identity: "new-db" } } : { engaged: false, turnId: null },
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			async () => {
+				throw new Error("simulated cursor checkpoint failure");
+			},
 		);
 		await bounded(adapter.recoverMissedMessages());
 		expect(JSON.parse(await readFile(outboxPath, "utf8"))).toEqual([row]);
 		expect((await loadRecoveryCursors(cursorPath)).knownDms["lost-dm"]).toBeUndefined();
 		expect(adapter.recoveryRetryPending).toBe(true);
 
-		await rm(cursorTemp, { recursive: true });
 		const restarted = gateway(
 			cursorPath,
 			async () => ({

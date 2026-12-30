@@ -61,6 +61,19 @@ describe("ImageOutbox", () => {
 		);
 	});
 
+	test("overlapping instances do not collide on the shared temp file", async () => {
+		const entries: PendingImage[] = Array.from({ length: 8 }, (_, index) => ({
+			messageId: String(123456789012345678n + BigInt(index)),
+			channelId: `channel-${index}`,
+			request: { index },
+		}));
+		await Promise.all(entries.map((entry) => new ImageOutbox(path).put(entry)));
+		const loaded = await new ImageOutbox(path).load();
+		const expected = new Set(entries.map((entry) => entry.messageId));
+		expect(loaded.length).toBeGreaterThanOrEqual(1);
+		expect(loaded.every((entry) => expected.has(entry.messageId))).toBe(true);
+	});
+
 	test("removing an entry retains other entries across restart", async () => {
 		const outbox = new ImageOutbox(path);
 		const removed: PendingImage = { messageId: "123456789012345679", channelId: "channel" };

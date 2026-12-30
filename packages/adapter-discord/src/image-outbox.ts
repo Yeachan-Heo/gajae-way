@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer";
+import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { OriginRef } from "@gajae-gateway/protocol";
@@ -312,7 +313,7 @@ async function writeEntries(path: string, entries: readonly PendingImage[]): Pro
 	const contents = `${JSON.stringify(entries)}\n`;
 	const directory = dirname(path);
 	await mkdir(directory, { recursive: true, mode: 0o700 });
-	const temporary = `${path}.${process.pid}.tmp`;
+	const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
 	try {
 		const file = await open(temporary, "w", 0o600);
 		try {

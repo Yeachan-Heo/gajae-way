@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type { prepareDiscordImages } from "../src/attachments";
 import { imageSourceIdentity } from "../src/attachments";
 import { type DiscordInboundMessage, decideInbound, ReconnectingGateway } from "../src/main";
-import { loadRecoveryCursors, snowflakeFromTimestamp } from "../src/recovery";
+import { loadRecoveryCursors, saveRecoveryCursors, snowflakeFromTimestamp } from "../src/recovery";
 
 const bot = { id: "bot" };
 /** discord.js accepts a bare id or `{ message, force }`; the fake must accept both. */
@@ -127,6 +127,10 @@ test("a first-time DM image intent survives restart before preparation", async (
 		]);
 		expect((await loadRecoveryCursors(cursorPath)).knownDms["new-dm"]).toBeDefined();
 
+		// A real restart has no live predecessor: flush its cursor writes and stop
+		// its timers before the replacement opens the same state files.
+		await first.cursorsFlushed;
+		first.dispose();
 		timers.cancelPending();
 		let preparations = 0;
 		const restarted = gateway(cursorPath, fetchChannel, request, async (inbound) => {
@@ -215,6 +219,10 @@ test("an ambiguous gateway ACK replays the exact persisted image request after r
 		});
 		expect(sends[0]).toEqual({ verb: "chat.send", params: persisted[0].request });
 
+		// A real restart has no live predecessor: flush its cursor writes and stop
+		// its timers before the replacement opens the same state files.
+		await first.cursorsFlushed;
+		first.dispose();
 		timers.cancelPending();
 		const restarted = gateway(
 			cursorPath,
@@ -250,6 +258,32 @@ test("an ambiguous gateway ACK replays the exact persisted image request after r
 		expect(sends).toHaveLength(2);
 	} finally {
 		timers.cleanup();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("concurrent cursor persists from overlapping adapters do not collide", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-cursor-concurrent-"));
+	const cursorPath = join(home, "recovery-cursor.json");
+	const base = {
+		recoveredThrough: {},
+		quarantined: {},
+		knownDms: {},
+		attempts: {},
+		acknowledged: {},
+		deadLetters: [],
+		deadLetterDigest: {},
+		sequence: 0,
+	};
+	try {
+		await Promise.all(
+			Array.from({ length: 8 }, (_, index) =>
+				saveRecoveryCursors(cursorPath, { ...base, gatewayDbIdentity: `db-${index}` }),
+			),
+		);
+		const saved = await loadRecoveryCursors(cursorPath);
+		expect(saved.gatewayDbIdentity).toMatch(/^db-\d+$/);
+	} finally {
 		await rm(home, { recursive: true, force: true });
 	}
 });
