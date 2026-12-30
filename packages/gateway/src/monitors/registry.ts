@@ -2,8 +2,10 @@ import { lstatSync, realpathSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
+	type CliEngine,
 	eventTypeOrigin,
 	isChatPlatform,
+	isCliEngine,
 	type MonitorChannelTarget,
 	type MonitorInvalidRecord,
 	type MonitorPublication,
@@ -17,20 +19,20 @@ import {
 	validateOriginRef,
 } from "@gajae-gateway/protocol";
 import {
-	AGY_SERVICE_TIERS,
+	CLI_ENGINE_SERVICE_TIERS,
 	type GatewayEngine,
 	type GjcModelSelection,
 	type GjcServiceTier,
 	isServiceTierSupportedByEngine,
 } from "../config";
-import { validateAgyModelSelectionSync } from "../orchestrator/agy-profiles";
+import { validateCliModelSelectionSync } from "../orchestrator/cli-profiles";
 import { sanitizeDiagnostic } from "../orchestrator/rebind";
 import {
 	monitorRepoFollowupTokens,
 	normalizeRepositoryIdentity,
 	repositoryTokenMatchesIdentity,
 } from "../repository-identity";
-import type { Store } from "../store";
+import type { Store, WriteTx } from "../store";
 import type { MonitorCronState } from "../store/groups/monitors";
 import { coverageEnabledKey, coverageInterval } from "../store/monitor-coverage";
 import { validateProcedureFiles } from "./procedure";
@@ -276,14 +278,15 @@ export class MonitorRegistry {
 		this.#agentDir = options.agentDir;
 	}
 	#validateEngineOverrides(spec: MonitorSpec): void {
-		if (this.#engine !== "agy") return;
+		if (!isCliEngine(this.#engine)) return;
 		if (!isServiceTierSupportedByEngine(this.#engine, spec.serviceTier))
 			throw new Error(
-				`monitor serviceTier "${spec.serviceTier}" is not supported by the agy engine; only ${AGY_SERVICE_TIERS.join(", ")} are accepted`,
+				`monitor serviceTier "${spec.serviceTier}" is not supported by the ${this.#engine} engine; only ${CLI_ENGINE_SERVICE_TIERS.join(", ")} are accepted`,
 			);
 		if (spec.model !== undefined) {
-			const validation = validateAgyModelSelectionSync(spec.model as GjcModelSelection, this.#agentDir);
-			if (!validation.ok) throw new Error(`monitor model is not supported by the agy engine: ${validation.error}`);
+			const validation = validateCliModelSelectionSync(this.#engine, spec.model as GjcModelSelection, this.#agentDir);
+			if (!validation.ok)
+				throw new Error(`monitor model is not supported by the ${this.#engine} engine: ${validation.error}`);
 		}
 	}
 	add(
@@ -839,34 +842,45 @@ export class MonitorRegistry {
 		recordedAt: string,
 		obligations: readonly MonitorCoverageObligation[] = [],
 	): MonitorCronState {
-		return this.#database.transaction((tx) => {
-			const previous = this.cronState(monitorId);
-			const state: MonitorCronState = {
-				cursor: skip.newest,
-				skippedTotal: (previous?.skippedTotal ?? 0) + skip.count,
-				lastSkip: { ...skip, recordedAt },
-			};
-			for (const obligation of obligations) {
-				this.#database.monitors.recordCoverageObligation(tx, {
-					monitorId,
-					eventType: obligation.eventType,
-					payloadJson: JSON.stringify(obligation.payload ?? null),
-					firedAt: obligation.firedAt,
-					code: obligation.code,
-					detail: obligation.detail,
-				});
-			}
-			this.#database.core.metaSet(monitorCronMetaKey(monitorId), JSON.stringify(state));
-			return state;
-		});
+		return this.#database.transaction((tx) =>
+			this.recordCronSkipInTransaction(tx, monitorId, skip, recordedAt, obligations),
+		);
+	}
+
+	recordCronSkipInTransaction(
+		tx: WriteTx,
+		monitorId: string,
+		skip: { count: number; oldest: string; newest: string },
+		recordedAt: string,
+		obligations: readonly MonitorCoverageObligation[] = [],
+	): MonitorCronState {
+		const previous = this.cronState(monitorId);
+		const state: MonitorCronState = {
+			cursor: previous && Date.parse(previous.cursor) > Date.parse(skip.newest) ? previous.cursor : skip.newest,
+			skippedTotal: (previous?.skippedTotal ?? 0) + skip.count,
+			lastSkip: { ...skip, recordedAt },
+		};
+		for (const obligation of obligations) {
+			this.#database.monitors.recordCoverageObligation(tx, {
+				monitorId,
+				eventType: obligation.eventType,
+				payloadJson: JSON.stringify(obligation.payload ?? null),
+				firedAt: obligation.firedAt,
+				code: obligation.code,
+				detail: obligation.detail,
+			});
+		}
+		this.#database.core.metaSet(monitorCronMetaKey(monitorId), JSON.stringify(state));
+		return state;
 	}
 }
 
-/** Validates persisted monitor overrides for AGY cutover and clears ones the
+/** Validates persisted monitor overrides for a CLI engine and clears ones the
  * active engine cannot serve. Monitor records, unlike conversation overrides,
  * are engine-local assignments; leaving an incompatible model or serviceTier in
  * place fails every dispatch before authoring starts. */
-export function reconcileAgyMonitorOverrides(
+export function reconcileCliMonitorOverrides(
+	engine: CliEngine,
 	database: Store,
 	agentDir: string | undefined,
 	log?: (line: string) => void,
@@ -878,11 +892,11 @@ export function reconcileAgyMonitorOverrides(
 		checked += 1;
 		let nextServiceTier = row.service_tier;
 		let nextModelJson = row.model_json;
-		if (row.service_tier !== null && !isServiceTierSupportedByEngine("agy", row.service_tier as GjcServiceTier)) {
+		if (row.service_tier !== null && !isServiceTierSupportedByEngine(engine, row.service_tier as GjcServiceTier)) {
 			nextServiceTier = null;
 			clearedTiers += 1;
 			log?.(
-				`agy_monitor_override_cleared monitor=${row.monitor_id} field=serviceTier reason=${sanitizeDiagnostic(row.service_tier)}`,
+				`${engine}_monitor_override_cleared monitor=${row.monitor_id} field=serviceTier reason=${sanitizeDiagnostic(row.service_tier)}`,
 			);
 		}
 		if (row.model_json !== null) {
@@ -905,12 +919,12 @@ export function reconcileAgyMonitorOverrides(
 			const validation =
 				selection === undefined
 					? { ok: false as const, error: "monitor model is not a valid selection" }
-					: validateAgyModelSelectionSync(selection, agentDir);
+					: validateCliModelSelectionSync(engine, selection, agentDir);
 			if (!validation.ok) {
 				nextModelJson = null;
 				clearedModels += 1;
 				log?.(
-					`agy_monitor_override_cleared monitor=${row.monitor_id} field=model reason=${sanitizeDiagnostic(validation.error)}`,
+					`${engine}_monitor_override_cleared monitor=${row.monitor_id} field=model reason=${sanitizeDiagnostic(validation.error)}`,
 				);
 			}
 		}

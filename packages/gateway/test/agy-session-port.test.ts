@@ -6,19 +6,16 @@ import { join } from "node:path";
 import { homeLayout } from "@gajae-gateway/home";
 import { GjcCliError } from "@gajae-gateway/subsession";
 import { AgyClient } from "../src/orchestrator/agy-client";
-import {
-	type AgyProcessControl,
-	type AgyProducerInspection,
-	AgySessionPort,
-} from "../src/orchestrator/agy-session-port";
+import { AgySessionPort } from "../src/orchestrator/agy-session-port";
 import type { SpawnFn } from "../src/orchestrator/broker";
+import type { CliProcessControl, CliProducerInspection } from "../src/orchestrator/cli-session-port";
 import { SessionRequestTimeoutError, SessionTerminalError } from "../src/orchestrator/session-port";
 import type { TailFrame } from "../src/orchestrator/tail-runner";
 import { Store } from "../src/store";
 
 function stagedEntriesFor(home: string, opRef: string): string[] {
 	try {
-		return readdirSync(homeLayout(home).agyTempDir).filter((entry) => entry.startsWith(`${opRef}~`));
+		return readdirSync(homeLayout(home).cliTempDir("agy")).filter((entry) => entry.startsWith(`${opRef}~`));
 	} catch {
 		return [];
 	}
@@ -372,8 +369,8 @@ function makeProcessControl(
 	unkillablePids: ReadonlySet<number> = new Set(),
 ) {
 	const signals: Array<{ readonly pid: number; readonly signal: "SIGTERM" | "SIGKILL" }> = [];
-	const control: AgyProcessControl = {
-		async inspect(pid): Promise<AgyProducerInspection> {
+	const control: CliProcessControl = {
+		async inspect(pid): Promise<CliProducerInspection> {
 			const producer = producers.get(pid);
 			if (!producer?.live) return { outcome: "gone" };
 			return {
@@ -470,7 +467,7 @@ describe("AgySessionPort", () => {
 			expect(res1.assistant.text).toContain("echo(agy-conv-1)");
 			expect(res1.workerOutput?.status).toBe("proven");
 			expect(res1.contextUsage?.tokens).toBe(110);
-			expect(port.getAgyConversationId(binding1.sessionId)).toBe("agy-conv-1");
+			expect(port.getCliConversationId(binding1.sessionId)).toBe("agy-conv-1");
 
 			// Verify argv flags on Turn 1 (no --conversation yet, omits --server in headless stream-json, uses --sandbox & --dangerously-skip-permissions)
 			expect(invocations[0]?.cmd).not.toContain("--server");
@@ -4054,7 +4051,7 @@ describe("AgySessionPort", () => {
 		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
 		const store = await Store.open(join(home, "gateway.db"), { authority });
 		try {
-			const orphanDir = join(homeLayout(home).agyTempDir, "gw-orphan-stage");
+			const orphanDir = join(homeLayout(home).cliTempDir("agy"), "gw-orphan-stage");
 			await mkdir(orphanDir, { recursive: true });
 			const port = new AgySessionPort({
 				gatewayHome: home,
@@ -4067,7 +4064,7 @@ describe("AgySessionPort", () => {
 			const binding = await port.bind({ originKey: "slack/dm/STAGE-CLEANUP", epoch: 1, repo: workspace });
 			expect(existsSync(orphanDir)).toBe(false);
 
-			const tempBase = homeLayout(home).agyTempDir;
+			const tempBase = homeLayout(home).cliTempDir("agy");
 			await mkdir(join(home, "tmp"), { recursive: true });
 			await rm(tempBase, { recursive: true, force: true });
 			await writeFile(tempBase, "not a directory");
@@ -4582,7 +4579,7 @@ describe("AgySessionPort", () => {
 				authority,
 			});
 			const binding = await port.bind({ originKey: "slack/dm/PREP-RETRY", epoch: 1, repo: workspace });
-			const tempBase = homeLayout(home).agyTempDir;
+			const tempBase = homeLayout(home).cliTempDir("agy");
 			await mkdir(join(home, "tmp"), { recursive: true });
 			await rm(tempBase, { recursive: true, force: true });
 			await writeFile(tempBase, "not a directory");

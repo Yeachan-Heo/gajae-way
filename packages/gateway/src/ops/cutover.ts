@@ -2,9 +2,11 @@ import { chmod, lstat, mkdir, realpath } from "node:fs/promises";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
 import { homeLayout } from "@gajae-gateway/home";
+import { type CliEngine, isCliEngine, RUNTIME_ENGINES, type RuntimeEngine } from "@gajae-gateway/protocol";
 import type { GatewayConfig } from "../config";
 import { assertNoRestoreJournal, withGatewayLease } from "../offline";
-import { loadGjcProfiles } from "../orchestrator/agy-profiles";
+import { loadGjcProfiles, validateCliModelSelectionSync } from "../orchestrator/cli-profiles";
+import { type CliProcessControl, fencePriorCliProducers } from "../orchestrator/cli-session-port";
 import { Store } from "../store";
 import type { StoreCore } from "../store/core";
 import type { BrokerAuthority } from "../store/groups/bindings";
@@ -32,7 +34,7 @@ const AGY_PROVIDER_PREFIX = "google-antigravity/";
 
 /**
  * Whether a direct string selection satisfies the GJC selector contract:
- * `provider/model` with an optional known `:thinking` suffix. AGY-only bare
+ * `provider/model` with an optional known `:thinking` suffix. A CLI engine's bare
  * model ids and AGY provider-prefixed ids are not GJC-resolvable.
  */
 function gjcSelectorCompatible(selection: string): boolean {
@@ -54,6 +56,44 @@ function gjcSelectionCompatible(
 	return typeof selection === "string" ? gjcSelectorCompatible(selection) : profiles.has(selection.preset);
 }
 
+/**
+ * The engine that stored an override: CLI authorities carry `<engine>:` in their
+ * identity, while a GJC authority carries `gjc:`. Older or foreign identities
+ * report undefined and are treated as a different engine.
+ */
+function recordedEngine(authority: BrokerAuthority | null): RuntimeEngine | undefined {
+	const prefix = authority?.identity.split(":", 1)[0];
+	return prefix !== undefined && (RUNTIME_ENGINES as readonly string[]).includes(prefix)
+		? (prefix as RuntimeEngine)
+		: undefined;
+}
+
+/**
+ * A bare selector or unresolved preset names no provider or engine, so it is only
+ * portable to the same CLI engine that stored it. A GJC profile or provider-prefixed
+ * selector can be validated for the target engine directly.
+ */
+function cliBareSelection(
+	selection: NonNullable<ReturnType<typeof parseModelSelection>>,
+	profiles: ReadonlyMap<string, unknown>,
+): boolean {
+	if (typeof selection === "string") return !selection.includes("/");
+	const preset = selection.preset.trim();
+	return !profiles.has(preset) && !preset.includes("/");
+}
+
+function cliSelectionCompatible(
+	engine: CliEngine,
+	selection: ReturnType<typeof parseModelSelection>,
+	profiles: ReadonlyMap<string, unknown>,
+	agentDir: string | undefined,
+	rejectBareFromOtherEngine: boolean,
+): boolean {
+	if (selection === undefined) return false;
+	if (!validateCliModelSelectionSync(engine, selection, agentDir).ok) return false;
+	return !(rejectBareFromOtherEngine && cliBareSelection(selection, profiles));
+}
+
 async function prepareBackupsDir(home: string): Promise<string> {
 	const path = homeLayout(home).backupsDir;
 	await mkdir(path, { recursive: true, mode: 0o700 });
@@ -64,11 +104,11 @@ async function prepareBackupsDir(home: string): Promise<string> {
 }
 
 /**
- * Materializes a fresh AGY state directory without weakening canonical-path
+ * Materializes a fresh CLI engine state directory without weakening canonical-path
  * matching: an existing symlink is followed only if its canonical target is a
  * directory, and a dangling or non-directory target is rejected.
  */
-async function prepareAgyStateDir(path: string): Promise<string> {
+async function prepareCliStateDir(engine: CliEngine, path: string): Promise<string> {
 	let info: Awaited<ReturnType<typeof lstat>>;
 	try {
 		info = await lstat(path);
@@ -79,28 +119,33 @@ async function prepareAgyStateDir(path: string): Promise<string> {
 	}
 	if (info.isSymbolicLink()) {
 		const canonical = await realpath(path);
-		if (!(await lstat(canonical)).isDirectory()) throw new Error(`agy_state_dir_invalid path=${path}`);
+		if (!(await lstat(canonical)).isDirectory()) throw new Error(`${engine}_state_dir_invalid path=${path}`);
 		return canonical;
 	}
-	if (!info.isDirectory()) throw new Error(`agy_state_dir_invalid path=${path}`);
+	if (!info.isDirectory()) throw new Error(`${engine}_state_dir_invalid path=${path}`);
 	return await realpath(path);
 }
 
 export async function runCutover(input: {
 	readonly config: GatewayConfig;
 	readonly agentDir: string;
+	/** Test seam for process inspection/termination of prior CLI producers. */
+	readonly processControl?: CliProcessControl;
+	readonly now?: () => number;
+	readonly sleep?: (ms: number) => Promise<void>;
 }): Promise<number> {
 	const { config, agentDir } = input;
 	try {
 		return await withGatewayLease(config.home, async () => {
 			await assertNoRestoreJournal(config.home);
 			const engine = config.engine ?? "gjc";
-			const expectedDir =
-				engine === "agy" ? (config.agy?.stateDir ?? homeLayout(config.home).agyStateDir) : config.gjc?.agentDir;
-			const expectedLabel = engine === "agy" ? "config.agy.stateDir" : "config.gjc.agentDir";
+			const expectedDir = isCliEngine(engine)
+				? (config[engine]?.stateDir ?? homeLayout(config.home).cliStateDir(engine))
+				: config.gjc?.agentDir;
+			const expectedLabel = isCliEngine(engine) ? `config.${engine}.stateDir` : "config.gjc.agentDir";
 			const expectedPath = expectedDir
-				? engine === "agy"
-					? await prepareAgyStateDir(expectedDir)
+				? isCliEngine(engine)
+					? await prepareCliStateDir(engine, expectedDir)
 					: await realpath(expectedDir).catch(() => resolve(expectedDir))
 				: undefined;
 			const targetPath = await realpath(agentDir);
@@ -121,6 +166,23 @@ export async function runCutover(input: {
 				)
 					throw new Error("cutover_already_targets_agent_dir");
 				if (database.bindings.hasCutoverTarget(targetAuthority)) throw new Error("cutover_target_reused");
+
+				// A daemon killed abruptly can leave a CLI producer child alive past
+				// the released gateway lease. Confirm every persisted prior-engine
+				// producer is stopped before switching authority, or refuse the switch.
+				const producerFence = await fencePriorCliProducers({
+					database,
+					...(input.processControl === undefined ? {} : { processControl: input.processControl }),
+					...(input.now === undefined ? {} : { now: input.now }),
+					...(input.sleep === undefined ? {} : { sleep: input.sleep }),
+				});
+				if (producerFence.unresolved.length > 0) {
+					const detail = producerFence.unresolved
+						.map((item) => `engine=${item.engine} key=${item.key} pid=${item.pid} reason=${item.reason}`)
+						.join(", ");
+					throw new Error(`cutover_refused_unresolved_producer ${detail}`);
+				}
+				if (producerFence.stopped > 0) console.info(`cutover_prior_producers_stopped count=${producerFence.stopped}`);
 
 				const backupsDir = await prepareBackupsDir(config.home);
 				const stamp = new Date().toISOString().replace(/[:.]/g, "-");
@@ -170,8 +232,8 @@ export async function runCutover(input: {
 					),
 				);
 				// A conversation or monitor override must be resolvable by the target
-				// engine, not the one that stored it. A previous AGY engine can leave a
-				// bare or provider-prefixed string that only AGY resolves; a fresh GJC
+				// engine, not the one that stored it. A previous CLI engine can leave a
+				// bare or provider-prefixed string that only it resolves; a fresh GJC
 				// authority must never consume it as a profile id or provider selector,
 				// so clear exactly the incompatible rows in the cutover transaction
 				// instead of failing every later turn with invalid_model/model_not_found.
@@ -192,6 +254,24 @@ export async function runCutover(input: {
 						}
 						if (!gjcSelectionCompatible(parseModelSelection(parsed), profiles))
 							invalidMonitorModels.push(row.monitor_id);
+					}
+				} else {
+					const profiles = await loadGjcProfiles(config.gjc.agentDir);
+					const engineChanged = recordedEngine(recordedAuthority) !== engine;
+					const compatible = (selection: ReturnType<typeof parseModelSelection>) =>
+						cliSelectionCompatible(engine, selection, profiles, config.gjc.agentDir, engineChanged);
+					for (const override of database.bindings.modelOverrides()) {
+						if (!compatible(override.selection)) invalidModelOverrides.push(override.originKey);
+					}
+					for (const row of database.monitors.rows()) {
+						if (row.model_json === null) continue;
+						let parsed: unknown;
+						try {
+							parsed = JSON.parse(row.model_json);
+						} catch {
+							parsed = undefined;
+						}
+						if (!compatible(parseModelSelection(parsed))) invalidMonitorModels.push(row.monitor_id);
 					}
 				}
 				if (invalidModelOverrides.length > 0)

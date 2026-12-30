@@ -2484,6 +2484,205 @@ describe("durable cron slot catch-up (#157)", () => {
 		expect(db.monitors.skippedSlotWindow(newest.eventId)).toEqual({ oldest: middle.slotAt, count: 1 });
 	});
 
+	test("a newer dedupe slot that finished before recovery still supersedes older admitted slots", async () => {
+		const hourStart = Math.floor(Date.now() / 3_600_000) * 3_600_000;
+		const prompts: string[][] = [];
+		const {
+			database: db,
+			registry,
+			propagator,
+		} = await harness(
+			async (_id, text) => {
+				const events = eventsFromPrompt(text);
+				prompts.push(events.map(({ eventId }) => eventId));
+				return JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "newer dedupe slot finished" })));
+			},
+			{ now: () => Date.now() },
+		);
+		const monitor = registry.add({
+			name: "dedupe newer terminal",
+			trigger: { kind: "cron", schedule: "0 * * * *" },
+			eventTypes: ["memory.canonicalize"],
+			burstPolicy: "dedupe",
+			enabled: true,
+		});
+		backdateMonitor(db, monitor.monitorId, new Date(hourStart - 3 * 3_600_000 + 15 * 60_000));
+		const older = {
+			eventId: crypto.randomUUID(),
+			slotAt: new Date(hourStart - 3_600_000).toISOString(),
+		};
+		db.transaction((tx) => {
+			expect(
+				db.monitors.slotClaimWithEvent(tx, {
+					monitorId: monitor.monitorId,
+					slotAt: older.slotAt,
+					eventId: older.eventId,
+					eventType: "memory.canonicalize",
+					payloadJson: JSON.stringify({ at: older.slotAt }),
+				}),
+			).toEqual({ admitted: true, skippedBy: undefined });
+		});
+		const newestSlotAt = new Date(hourStart);
+		const newest = propagator.submitSlot(
+			monitor.monitorId,
+			"memory.canonicalize",
+			{ at: newestSlotAt.toISOString() },
+			newestSlotAt,
+		);
+		expect(newest).not.toBeNull();
+		for (let i = 0; i < 200 && stage(db, newest as string) !== "authored_no_delivery"; i++) await Bun.sleep(5);
+		expect(stage(db, newest as string)).toBe("authored_no_delivery");
+		await propagator.reconcile();
+		expect(prompts).toEqual([[newest as string]]);
+		expect(
+			db.monitors.eventRows(monitor.monitorId, "oldest").map((row) => [row.event_id, row.stage, row.skipped_by]),
+		).toEqual([
+			[older.eventId, "skipped", newest],
+			[newest, "authored_no_delivery", null],
+		]);
+	});
+
+	test("recovery-skipped dedupe slots update the skipped total and summary log once for a large backlog", async () => {
+		const hourStart = Math.floor(Date.now() / 3_600_000) * 3_600_000;
+		const prompts: string[][] = [];
+		const errors: string[] = [];
+		const originalError = console.error;
+		console.error = (...values: unknown[]) => errors.push(values.map(String).join(" "));
+		try {
+			const {
+				database: db,
+				registry,
+				propagator,
+			} = await harness(
+				async (_id, text) => {
+					const events = eventsFromPrompt(text);
+					prompts.push(events.map(({ eventId }) => eventId));
+					return JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "newest dedupe slot" })));
+				},
+				{ now: () => Date.now() },
+			);
+			const monitor = registry.add({
+				name: "dedupe recovery backlog",
+				trigger: { kind: "cron", schedule: "0 * * * *" },
+				eventTypes: ["memory.canonicalize"],
+				burstPolicy: "dedupe",
+				enabled: true,
+			});
+			backdateMonitor(db, monitor.monitorId, new Date(hourStart - 120 * 3_600_000));
+			const count = 105;
+			const slots = Array.from({ length: count }, (_, index) => {
+				const slotAt = new Date(hourStart - (count - 1 - index) * 3_600_000).toISOString();
+				return { eventId: crypto.randomUUID(), slotAt };
+			});
+			db.transaction((tx) => {
+				for (const { eventId, slotAt } of slots) {
+					expect(
+						db.monitors.slotClaimWithEvent(tx, {
+							monitorId: monitor.monitorId,
+							slotAt,
+							eventId,
+							eventType: "memory.canonicalize",
+							payloadJson: JSON.stringify({ at: slotAt }),
+						}),
+					).toEqual({ admitted: true, skippedBy: undefined });
+				}
+			});
+			registry.recordCronSkip(
+				monitor.monitorId,
+				{
+					count: 2,
+					oldest: new Date(hourStart - 130 * 3_600_000).toISOString(),
+					newest: new Date(hourStart - 129 * 3_600_000).toISOString(),
+				},
+				new Date(hourStart - 128 * 3_600_000).toISOString(),
+			);
+			await propagator.reconcile();
+			const newest = slots.at(-1) as { eventId: string; slotAt: string };
+			expect(prompts).toEqual([[newest.eventId]]);
+			expect(
+				db.monitors.eventRows(monitor.monitorId, "oldest").map((row) => [row.event_id, row.stage, row.skipped_by]),
+			).toEqual([
+				...slots.slice(0, -1).map(({ eventId }) => [eventId, "skipped", newest.eventId]),
+				[newest.eventId, "authored_no_delivery", null],
+			]);
+			expect(registry.cronState(monitor.monitorId)).toMatchObject({
+				skippedTotal: 106,
+				lastSkip: {
+					count: 104,
+					oldest: slots[0]?.slotAt,
+					newest: slots[103]?.slotAt,
+				},
+			});
+			const summary = errors.filter((line) => line.startsWith(`monitor_slots_skipped monitor=${monitor.monitorId}`));
+			expect(summary).toEqual([
+				`monitor_slots_skipped monitor=${monitor.monitorId} count=104 oldest=${slots[0]?.slotAt} newest=${slots[103]?.slotAt}`,
+			]);
+			await propagator.reconcile();
+			expect(registry.cronState(monitor.monitorId)?.skippedTotal).toBe(106);
+			expect(
+				errors.filter((line) => line.startsWith(`monitor_slots_skipped monitor=${monitor.monitorId}`)),
+			).toHaveLength(1);
+		} finally {
+			console.error = originalError;
+		}
+	});
+
+	test("recovery skips preserve a later durable cron cursor", async () => {
+		const hourStart = Math.floor(Date.now() / 3_600_000) * 3_600_000;
+		const {
+			database: db,
+			registry,
+			propagator,
+		} = await harness(
+			async (_id, text) => {
+				const events = eventsFromPrompt(text);
+				return JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "newest dedupe slot" })));
+			},
+			{ now: () => Date.now() },
+		);
+		const monitor = registry.add({
+			name: "dedupe recovery cursor",
+			trigger: { kind: "cron", schedule: "0 * * * *" },
+			eventTypes: ["memory.canonicalize"],
+			burstPolicy: "dedupe",
+			enabled: true,
+		});
+		backdateMonitor(db, monitor.monitorId, new Date(hourStart - 6 * 3_600_000));
+		const slots = [hourStart - 2 * 3_600_000, hourStart - 3_600_000].map((slotMs) => ({
+			eventId: crypto.randomUUID(),
+			slotAt: new Date(slotMs).toISOString(),
+		}));
+		db.transaction((tx) => {
+			for (const { eventId, slotAt } of slots)
+				expect(
+					db.monitors.slotClaimWithEvent(tx, {
+						monitorId: monitor.monitorId,
+						slotAt,
+						eventId,
+						eventType: "memory.canonicalize",
+						payloadJson: JSON.stringify({ at: slotAt }),
+					}),
+				).toEqual({ admitted: true, skippedBy: undefined });
+		});
+		const priorCursor = new Date(hourStart).toISOString();
+		registry.recordCronSkip(
+			monitor.monitorId,
+			{
+				count: 2,
+				oldest: new Date(hourStart - 5 * 3_600_000).toISOString(),
+				newest: priorCursor,
+			},
+			priorCursor,
+		);
+		await propagator.reconcile();
+		expect(registry.cronState(monitor.monitorId)).toMatchObject({
+			cursor: priorCursor,
+			skippedTotal: 3,
+			lastSkip: { count: 1, oldest: slots[0]?.slotAt, newest: slots[0]?.slotAt },
+		});
+		expect(registry.cronCursor(monitor.monitorId)).toBe(priorCursor);
+	});
+
 	test("superseding a recovered slot opens its coverage gap", async () => {
 		const hourStart = Math.floor(Date.now() / 3_600_000) * 3_600_000;
 		const { database: db, monitor } = await harness(async () => "[]");
@@ -5401,7 +5600,7 @@ describe("#827: a raw failed report without a receipt is not a proven failure", 
 		withAuthority?: boolean;
 		batchSize?: number;
 		errorCode?: string;
-		receiptState?: "missing" | "unknown";
+		receiptState?: "missing" | "unknown" | "absent";
 	}) {
 		home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-827-"));
 		database = await Store.open(join(home, "gateway.db"));
@@ -5549,6 +5748,22 @@ describe("#827: a raw failed report without a receipt is not a proven failure", 
 			expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBe(pointer);
 			expect(db.monitors.eventGet(eventId)?.dispatch_attempts).toBe(2);
 			expect(db.monitors.failure(eventId)?.code).toBe("authoring_result_unreadable");
+		});
+	}
+
+	for (const errorCode of ["claude_interrupted", "codex_interrupted", "claude_exit_143"]) {
+		test(`a CLI turn that ended without a result (${errorCode}) is held, not sent again`, async () => {
+			const { db, eventIds, pointer, sessionPort, propagator, prompts, advance } = await failedTurn({
+				attempts: 1,
+				errorCode,
+				receiptState: "absent",
+			});
+			const eventId = eventIds[0] as string;
+			advance(MONITOR_EVENT_RETRY_BACKOFF_MS[1]! + 1000);
+			await propagator.reconcile();
+			expect(prompts()).toBe(0);
+			expect(sessionPort.sendAttempts).toHaveLength(0);
+			expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBe(pointer);
 		});
 	}
 
