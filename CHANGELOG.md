@@ -7,6 +7,7 @@
 
 ### Fixes
 - **protocol**: Treat a reply whose first content is a leading [SILENT]/[silent] marker followed by prose as silence, without discarding later [BREAK] parts or routed [POST:]/[HANDOFF:] blocks
+- **docker**: Install the GJC release pinned by the gateway manifest, downloading its binary and checksum directly instead of running the installer from `main`, so the build needs no GitHub API request
 - **gateway**: Hold a monitor event whose CLI-engine turn (`agy`, `claude`, `codex`) ended without a result, such as one cut off by a restart, instead of authoring it a second time
 - **monitors**: Let a newer finished dedupe slot supersede older persisted slots, and count and log recovery-coalesced skips in the cron skipped total and summary (#1099)
 - **relay**: Correct the pairing-session retention comment to state that a failed credential write ends the run instead of being retryable (#1099)
