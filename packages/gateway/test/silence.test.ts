@@ -134,6 +134,66 @@ test("a silent turn in an open channel delivers nothing", async () => {
 	expect(frames.some((frame) => frame.type === "event" && frame.event === "chat.message")).toBe(false);
 });
 
+test("a leading [SILENT] reply preserves a native MEDIA attachment without the prose", async () => {
+	const attachment = "/absolute/report.txt";
+	const { frames } = await openChannelGateway(`[SILENT] routine note\nMEDIA:${attachment}`);
+	const delivered = frames
+		.filter((frame) => frame.type === "event" && frame.event === "chat.message")
+		.map((frame) => frame.payload.text);
+	expect(delivered).toEqual([`MEDIA:${attachment}`]);
+});
+
+test("a silent [BREAK] part keeps its native MEDIA line beside a spoken part", async () => {
+	const attachment = "/absolute/report.txt";
+	const { frames } = await openChannelGateway(
+		`[SILENT] internal note\nMEDIA:${attachment}\n[BREAK]\n형님, 보고서 첨부했습니다.`,
+	);
+	const delivered = frames
+		.filter((frame) => frame.type === "event" && frame.event === "chat.message")
+		.map((frame) => frame.payload.text)
+		.join("\n");
+	expect(delivered).toContain(`MEDIA:${attachment}`);
+	expect(delivered).toContain("보고서 첨부했습니다");
+	expect(delivered).not.toContain("[SILENT]");
+	expect(delivered).not.toContain("internal note");
+});
+
+test("a MEDIA line before a leading [SILENT] marker is preserved", async () => {
+	const attachment = "/absolute/report.txt";
+	const { frames } = await openChannelGateway(`MEDIA:${attachment}\n[SILENT] routine note`);
+	const delivered = frames
+		.filter((frame) => frame.type === "event" && frame.event === "chat.message")
+		.map((frame) => frame.payload.text);
+	expect(delivered).toEqual([`MEDIA:${attachment}`]);
+});
+
+test("a repeated MEDIA path across silent parts is delivered once", async () => {
+	const attachment = "/absolute/report.txt";
+	const reply = ["[SILENT] first", `MEDIA:${attachment}`, "[BREAK]", "[SILENT] second", `MEDIA:${attachment}`].join(
+		"\n",
+	);
+	const { frames } = await openChannelGateway(reply);
+	const delivered = frames
+		.filter((frame) => frame.type === "event" && frame.event === "chat.message")
+		.map((frame) => frame.payload.text);
+	expect(delivered).toEqual([`MEDIA:${attachment}`]);
+});
+
+test("a [SHUTUP] reply preserves a native MEDIA attachment", async () => {
+	const attachment = "/absolute/report.txt";
+	const { frames } = await openChannelGateway(`[SHUTUP]\nMEDIA:${attachment}`);
+	const delivered = frames
+		.filter((frame) => frame.type === "event" && frame.event === "chat.message")
+		.map((frame) => frame.payload.text);
+	expect(delivered).toEqual([`MEDIA:${attachment}`]);
+});
+
+test("a silent reply with a fenced MEDIA example uploads nothing", async () => {
+	const reply = ["[SILENT] example", "```text", "MEDIA:/absolute/report.txt", "```"].join("\n");
+	const { frames } = await openChannelGateway(reply);
+	expect(frames.some((frame) => frame.type === "event" && frame.event === "chat.message")).toBe(false);
+});
+
 test("a spoken turn in the same open channel does deliver", async () => {
 	const { frames } = await openChannelGateway("형님, 점심은 국밥이 답입니다.");
 	const message = frames.find((frame) => frame.type === "event" && frame.event === "chat.message");

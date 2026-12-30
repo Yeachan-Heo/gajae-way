@@ -48,15 +48,32 @@ export function platformSupportsFiles(platform: OriginPlatform): boolean {
 }
 
 /**
- * Extracts standalone `MEDIA:<path>` lines. Returns undefined when the text has
- * none, so the common case leaves the reply untouched. A line counts only when
- * it starts with `MEDIA:` and names a path; prose that merely mentions the word
- * is left alone.
+ * Extracts standalone `MEDIA:<path>` lines outside Markdown fenced code.
+ * Returns undefined when the text has none, so the common case leaves the
+ * reply untouched. A line counts only when it starts with `MEDIA:` and names a
+ * path; prose that merely mentions the word, and code examples inside fences,
+ * are left alone.
  */
 export function parseFileReply(text: string): FileReply | undefined {
 	const paths: string[] = [];
 	const kept: string[] = [];
+	let fence: { character: string; length: number } | undefined;
 	for (const line of text.split(/\r?\n/)) {
+		const fenceLine = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+		const delimiter = fenceLine?.[1];
+		const suffix = fenceLine?.[2] ?? "";
+		if (fence) {
+			if (delimiter?.charAt(0) === fence.character && delimiter.length >= fence.length && /^[ \t]*$/.test(suffix))
+				fence = undefined;
+			kept.push(line);
+			continue;
+		}
+		// A backtick in a backtick fence's info string makes it ordinary prose.
+		if (delimiter && (delimiter.charAt(0) !== "`" || !suffix.includes("`"))) {
+			fence = { character: delimiter.charAt(0), length: delimiter.length };
+			kept.push(line);
+			continue;
+		}
 		const path = line.startsWith(MEDIA_PREFIX) ? line.slice(MEDIA_PREFIX.length).trim() : "";
 		if (!path) {
 			kept.push(line);

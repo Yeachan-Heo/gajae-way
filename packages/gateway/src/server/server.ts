@@ -6026,13 +6026,14 @@ async function createInboundTurnLifecycle(
 			const already = new Set(parsed?.paths ?? []);
 			const missing = [...heldNativeMedia].filter((path) => !already.has(path));
 			const body = parsed?.body ?? message;
-			const allPaths = [...new Set([...already, ...missing])];
-			const bodySilent = isWhollySilentText(body);
-			if (bodySilent || isShutupToken(body)) {
-				console.info(`gateway delivery suppressed (${turnId}, terminal, ${bodySilent ? "silent" : "shutup"}).`);
-				message = allPaths.map((path) => `MEDIA:${path}`).join("\n");
-			} else if (missing.length > 0)
-				message = `${message}\n${missing.map((path) => `MEDIA:${path}`).join("\n")}`.trim();
+			if (missing.length > 0) {
+				// Silent and SHUTUP parts are judged one by one below, where each keeps its
+				// own files and [POST:]/[REPLY:] target. Files held earlier belong here, so
+				// they get their own part.
+				const silentPart = isWhollySilentText(body) || isShutupToken(body);
+				const missingLines = missing.map((path) => `MEDIA:${path}`).join("\n");
+				message = `${message}${silentPart ? "\n[BREAK]\n" : "\n"}${missingLines}`.trim();
+			}
 		}
 		if (!message) {
 			await flushHeldFilesAtTurnEnd();
@@ -6148,16 +6149,61 @@ async function createInboundTurnLifecycle(
 		// [REPLY:id] is honoured wherever it appears and always stripped from the
 		// delivered text.
 		const spokenParts: string[] = [];
+		// Platforms without ledger uploads (Discord) attach MEDIA lines from the
+		// message text natively, so a suppressed part keeps its files even though
+		// its prose is dropped. The leading [POST:]/[REPLY:] routing tokens stay on
+		// the synthetic part so the ordinary planner still chooses its destination.
+		const silentMediaParts: {
+			readonly route: string;
+			readonly routeKey: string;
+			readonly paths: readonly string[];
+		}[] = [];
+		const partRouteKey = (rawPart: string): string => {
+			const postMatch = rawPart.match(POST_TOKEN);
+			if (postMatch) {
+				const resolved = resolvePostTarget(postMatch[1] ?? "", origin, runtime.config);
+				if (resolved.ok) return resolved.key;
+			}
+			const part = postMatch ? rawPart.slice(postMatch[0].length) : rawPart;
+			const replyMatch = part.match(/\[REPLY:([^\]\s]+)\]/);
+			if (replyMatch?.[1]) {
+				const conversation = replyTargetConversation(replyMatch[1], origin, runtime.config);
+				if (
+					origin.platform === "discord" &&
+					origin.kind === "thread" &&
+					(replyMatch[1] === origin.parentId ||
+						(conversation?.ok && conversation.target.conversationId === origin.parentId))
+				)
+					return key;
+				if (conversation?.ok) return conversation.key;
+			}
+			return key;
+		};
+		const suppressedPartRoute = (rawPart: string): string => {
+			const postMatch = rawPart.match(POST_TOKEN);
+			const rest = postMatch ? rawPart.slice(postMatch[0].length) : rawPart;
+			const replyToken = rest.match(/\[REPLY:[^\]\s]+\]/)?.[0] ?? "";
+			return [postMatch?.[0].trim() ?? "", replyToken].filter(Boolean).join(" ");
+		};
+		const preserveNativeMedia = (part: string) => {
+			if (source === "held" || platformSupportsFiles(origin.platform)) return;
+			const paths = parseFileReply(part)?.paths ?? [];
+			if (paths.length === 0) return;
+			silentMediaParts.push({ route: suppressedPartRoute(part), routeKey: partRouteKey(part), paths });
+		};
 		for (const part of message
 			.split(/\n\s*\[BREAK\]\s*\n?/)
 			.map((part) => part.trim())
 			.filter((part) => part.length > 0)) {
-			if (isSilentOutput(part)) {
+			const mediaBody = parseFileReply(part)?.body;
+			if (isSilentOutput(part) || (mediaBody !== undefined && isSilentOutput(mediaBody))) {
 				console.info(`gateway delivery suppressed (${turnId}, ${source}, silent).`);
+				preserveNativeMedia(part);
 				continue;
 			}
-			if (isShutupToken(part)) {
+			if (isShutupToken(part) || (mediaBody !== undefined && isShutupToken(mediaBody))) {
 				console.info(`gateway delivery suppressed (${turnId}, ${source}, shutup).`);
+				preserveNativeMedia(part);
 				continue;
 			}
 			if (spokenParts.length < 5) spokenParts.push(part);
@@ -6170,6 +6216,22 @@ async function createInboundTurnLifecycle(
 						(part): part is string => part !== undefined,
 					)
 				: spokenParts;
+		const seenMediaByRoute = new Map<string, Set<string>>();
+		const noteRouteMedia = (routeKey: string, paths: readonly string[]): readonly string[] => {
+			let seen = seenMediaByRoute.get(routeKey);
+			if (!seen) {
+				seen = new Set<string>();
+				seenMediaByRoute.set(routeKey, seen);
+			}
+			const kept = paths.filter((path) => !seen.has(path));
+			for (const path of kept) seen.add(path);
+			return kept;
+		};
+		for (const part of parts) noteRouteMedia(partRouteKey(part), parseFileReply(part)?.paths ?? []);
+		for (const { route, routeKey, paths } of silentMediaParts) {
+			const kept = noteRouteMedia(routeKey, paths);
+			if (kept.length > 0) parts.push([route, ...kept.map((path) => `MEDIA:${path}`)].filter(Boolean).join("\n"));
+		}
 		// Explicit [REPLY:…] always wins over the trigger's default thread.
 		const planned: PlannedPart[] = [];
 		for (const rawPart of parts) {
@@ -6656,7 +6718,9 @@ async function createInboundTurnLifecycle(
 	/** Issue #625: an answer of [SHUTUP] mutes the thread it answered, however that answer reached the gateway. */
 	const applyShutup = (answer: string) => {
 		const muteKey = nonLoopback ? threadMuteKey(origin, key, muteEngagement) : undefined;
-		if (muteKey !== undefined && isShutupToken(answer))
+		if (muteKey === undefined) return;
+		const mediaBody = parseFileReply(answer)?.body;
+		if (isShutupToken(answer) || (mediaBody !== undefined && isShutupToken(mediaBody)))
 			options.database.transaction((tx) => options.database.inbox.muteThread(tx, muteKey));
 	};
 	const onSteerAccepted = ({ row: steered }: PersonaSteerInput) => {
@@ -7098,13 +7162,14 @@ function stripControlCharacters(value: string): string {
  * than one voice message per `[BREAK]`, which would talk over itself and bill
  * per part.
  *
- * `[REPLY:...]` prefixes are stripped: the token is routing metadata, and
- * reading a platform message id aloud is noise the listener cannot use.
+ * `[REPLY:...]` prefixes and standalone `MEDIA:<path>` directives are
+ * stripped: they are routing metadata, and reading an id or host path aloud
+ * is noise the listener cannot use.
  */
 export function spokenReply(parts: readonly string[], voiceTurn: boolean): string {
 	if (!voiceTurn) return "";
 	return parts
-		.map((part) => part.replace(/^\[REPLY:[^\]\s]+\]\s*/, "").trim())
+		.map((part) => (parseFileReply(part)?.body ?? part).replace(/^\[REPLY:[^\]\s]+\]\s*/, "").trim())
 		.filter((body) => body.length > 0)
 		.join("\n\n");
 }
