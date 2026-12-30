@@ -222,3 +222,110 @@ test("a leading silent part in a [BREAK] reply does not discard a later spoken p
 	expect(delivered).toContain("PR #8551은 이미 머지되었습니다");
 	expect(delivered).not.toContain("[SILENT]");
 });
+
+test("reconnect revalidates pre-upgrade pending rows under the current silence policy", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-silence-legacy-replay-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		channels: { "chan-1": { engagement: "open" } },
+	};
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: async (key, epoch) => `session-${key}-${epoch}`,
+		respond: async () => "[SILENT]",
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	const origin = { platform: "discord", kind: "channel", conversationId: "chan-1" } as const;
+	const payloads = [
+		{
+			deliveryId: "legacy-silent",
+			turnId: "legacy-silent-turn",
+			origin,
+			role: "assistant",
+			text: "[SILENT] routine report",
+			final: true,
+		},
+		{
+			deliveryId: "legacy-mixed",
+			turnId: "legacy-mixed-turn",
+			origin,
+			role: "assistant",
+			text: "[SILENT] internal note\n[BREAK]\nvisible legacy reply",
+			final: true,
+		},
+		{
+			deliveryId: "legacy-media",
+			turnId: "legacy-media-turn",
+			origin,
+			role: "assistant",
+			text: "MEDIA:/absolute/report.txt\n[SILENT] routine note",
+			final: true,
+		},
+	];
+	for (const payload of payloads) {
+		database.transaction((tx) =>
+			database.outbox.create(tx, {
+				deliveryId: payload.deliveryId,
+				turnId: payload.turnId,
+				originKey: "discord/channel/chan-1",
+				payloadJson: JSON.stringify(payload),
+			}),
+		);
+	}
+	const adapter = await connect(config.socketPath);
+	adapter.send({
+		v: "0.1",
+		type: "hello",
+		payload: { supportedVersions: ["0.1"], adapter: { platform: "discord" } },
+	});
+	await eventually(
+		() => adapter.frames,
+		(frames) =>
+			frames.some(
+				(frame) =>
+					frame.type === "event" &&
+					frame.event === "chat.message" &&
+					frame.payload.deliveryId === "legacy-mixed" &&
+					frame.payload.text === "visible legacy reply",
+			),
+		"mixed legacy row replay",
+	);
+	await eventually(
+		() => adapter.frames,
+		(frames) =>
+			frames.some(
+				(frame) =>
+					frame.type === "event" &&
+					frame.event === "chat.message" &&
+					frame.payload.deliveryId === "legacy-media" &&
+					frame.payload.text === "MEDIA:/absolute/report.txt",
+			),
+		"legacy media row replay",
+	);
+	await eventually(
+		() => database.outbox.get("legacy-silent")?.state,
+		(state) => state === "expired",
+		"silent legacy row suppression",
+	);
+	expect(database.outbox.get("legacy-mixed")?.state).toBe("inflight");
+	expect(database.outbox.get("legacy-media")?.state).toBe("inflight");
+	expect(
+		adapter.frames.some(
+			(frame) =>
+				frame.type === "event" && frame.event === "chat.message" && frame.payload.deliveryId === "legacy-silent",
+		),
+	).toBe(false);
+	for (const frame of adapter.frames) {
+		if (frame.type !== "event" || frame.event !== "chat.message") continue;
+		expect(frame.payload.text).not.toContain("[SILENT]");
+		expect(frame.payload.text).not.toContain("internal note");
+	}
+	adapter.close();
+});

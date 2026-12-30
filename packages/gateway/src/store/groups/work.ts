@@ -646,6 +646,39 @@ export function validateWorkRuntime(value: WorkAttemptRuntime, instanceId: strin
 	workAssert(Buffer.byteLength(JSON.stringify(value), "utf8") <= 16384);
 }
 
+/** Current per-part policy projects complete speakable parts from a reply whose stale whole-text classification was silent. */
+function reclassifiedVisibleOutput(current: WorkAttemptRuntime, next: WorkAttemptRuntime): boolean {
+	if (
+		current.output.disposition !== "silent" ||
+		current.output.knownSilence === null ||
+		next.output.knownSilence !== null
+	)
+		return false;
+	if (
+		current.output.excerpt === null ||
+		current.output.proof === null ||
+		next.output.proof === null ||
+		next.output.disposition !== "available" ||
+		next.output.excerpt === null ||
+		JSON.stringify(current.output.proof) !== JSON.stringify(next.output.proof)
+	)
+		return false;
+	const clipped = Buffer.byteLength(current.output.excerpt, "utf8") < current.output.proof.byteLength;
+	const rawParts = current.output.excerpt.split(/\n\s*\[BREAK\]\s*\n?/);
+	const trailingDelimiter = rawParts.length > 1 && (rawParts[rawParts.length - 1] ?? "").trim().length === 0;
+	const parts = rawParts.map((part) => part.trim()).filter((part) => part.length > 0);
+	if (!clipped && parts.length <= 1) return false;
+	const visibleParts = parts.filter(
+		(part, index) => (!clipped || index < parts.length - 1 || trailingDelimiter) && !isSilentOutput(part),
+	);
+	if (visibleParts.length === 0) return false;
+	if (next.output.excerpt !== visibleParts.join("\n[BREAK]\n")) return false;
+	return next.output.excerpt.split(/\n\s*\[BREAK\]\s*\n?/).every((part) => {
+		const trimmed = part.trim();
+		return trimmed.length > 0 && !isSilentOutput(trimmed);
+	});
+}
+
 function lateReceiptReconciled(current: WorkAttemptRuntime, next: WorkAttemptRuntime): boolean {
 	const before = current.terminal;
 	const after = next.terminal;
@@ -1409,7 +1442,8 @@ export class WorkGroup {
 		);
 		workAssert(
 			current.output.knownSilence === null ||
-				JSON.stringify(current.output.knownSilence) === JSON.stringify(next.output.knownSilence),
+				JSON.stringify(current.output.knownSilence) === JSON.stringify(next.output.knownSilence) ||
+				reclassifiedVisibleOutput(current, next),
 		);
 		workAssert(next.output.reads >= current.output.reads && next.output.reads <= current.output.reads + 1);
 		workAssert(next.output.reads === current.output.reads || next.terminal !== null);

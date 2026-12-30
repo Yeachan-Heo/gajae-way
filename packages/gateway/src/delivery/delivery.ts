@@ -5,6 +5,8 @@ import {
 	isSilentOutput,
 	type OriginRef,
 	originKey,
+	parseFileReply,
+	platformSupportsFiles,
 	type ReactionRef,
 } from "@gajae-gateway/protocol";
 import type { DeliveryRow, ExpiredDeliveryRow, LedgerOutcome } from "../store/groups/outbox";
@@ -78,6 +80,54 @@ export interface PreparedPost {
 	readonly payload: ChatMessagePayload;
 	readonly memoryIntentId: string;
 	readonly created: boolean;
+}
+
+/**
+ * Revalidates a persisted legacy payload against the current per-part silence
+ * policy. Returns undefined when nothing speakable or attachable remains;
+ * otherwise returns a payload with silent prose removed and native MEDIA paths
+ * preserved, leaving unchanged payloads untouched.
+ */
+function revalidateLegacyPayload(payload: ChatMessagePayload): ChatMessagePayload | undefined {
+	if (payload.reaction !== undefined || payload.file !== undefined) return payload;
+	if (typeof payload.text !== "string") return payload;
+	const parts = payload.text
+		.split(/\n\s*\[BREAK\]\s*\n?/)
+		.map((part) => part.trim())
+		.filter((part) => part.length > 0);
+	if (parts.length === 0) return payload;
+	const preserveMedia = payload.origin !== undefined && !platformSupportsFiles(payload.origin.platform);
+	const visible: string[] = [];
+	const visibleMedia = new Set<string>();
+	const silentMedia: string[] = [];
+	let dropped = false;
+	for (const part of parts) {
+		const parsed = parseFileReply(part);
+		const silent = isSilentOutput(part) || (parsed !== undefined && isSilentOutput(parsed.body));
+		if (silent) {
+			dropped = true;
+			if (preserveMedia) for (const path of parsed?.paths ?? []) silentMedia.push(path);
+			continue;
+		}
+		visible.push(part);
+		for (const path of parsed?.paths ?? []) visibleMedia.add(path);
+	}
+	const keptMedia = [...new Set(silentMedia.filter((path) => !visibleMedia.has(path)))];
+	if (visible.length === 0 && keptMedia.length === 0) return undefined;
+	if (!dropped && keptMedia.length === 0) return payload;
+	const mediaLines = keptMedia.map((path) => `MEDIA:${path}`).join("\n");
+	const text =
+		visible.length === 0
+			? mediaLines
+			: mediaLines
+				? `${visible.join("\n[BREAK]\n")}\n${mediaLines}`
+				: visible.join("\n[BREAK]\n");
+	return { ...payload, text };
+}
+
+interface RevalidatedDelivery {
+	readonly row: DeliveryRow;
+	readonly payload: ChatMessagePayload;
 }
 
 export class DeliveryService {
@@ -328,20 +378,20 @@ export class DeliveryService {
 		if ((deliveryId === undefined) === (since === undefined))
 			throw new TypeError("exactly one of deliveryId or since is required");
 		const requeued = deliveryId === undefined ? this.requeueSince(since as string) : this.requeueById(deliveryId);
-		const rows = new Map(this.getMany(requeued).map((row) => [row.deliveryId, row]));
-		if (rows.size > 0) {
+		const rows = this.getMany(requeued);
+		const deliverable = this.#revalidateLegacy(rows);
+		if (deliverable.length > 0) {
 			this.#store.transaction((tx) => {
-				for (const row of rows.values()) this.#repairPostContext(tx, row);
+				for (const { row } of deliverable) this.#repairPostContext(tx, row);
 			});
 		}
 		return {
-			requeued,
-			payloads: requeued.flatMap((id) => {
-				const row = rows.get(id);
-				return row
-					? [{ ...(JSON.parse(row.payloadJson) as ChatMessagePayload), redelivered: true, duplicateWarning: true }]
-					: [];
-			}),
+			requeued: deliverable.map(({ row }) => row.deliveryId),
+			payloads: deliverable.map(({ payload }) => ({
+				...payload,
+				redelivered: true,
+				duplicateWarning: true,
+			})),
 		};
 	}
 	redeliveries(): ChatMessagePayload[] {
@@ -354,16 +404,40 @@ export class DeliveryService {
 		return this.counts();
 	}
 	#redeliveries(now = Date.now(), ignoreBackoff = false): ChatMessagePayload[] {
-		const rows = this.listUndelivered(DELIVERY_FRESHNESS_MS, now, ignoreBackoff);
-		if (rows.some((row) => isPostDeliveryId(row.deliveryId))) {
+		const entries = this.#revalidateLegacy(this.listUndelivered(DELIVERY_FRESHNESS_MS, now, ignoreBackoff));
+		if (entries.some(({ row }) => isPostDeliveryId(row.deliveryId))) {
 			this.#store.transaction((tx) => {
-				for (const row of rows) this.#repairPostContext(tx, row);
+				for (const { row } of entries) this.#repairPostContext(tx, row);
 			});
 		}
-		return rows.map((row) => ({
-			...(JSON.parse(row.payloadJson) as ChatMessagePayload),
+		return entries.map(({ row, payload }) => ({
+			...payload,
 			redelivered: true,
 			...(row.state === "inflight" || row.state === "failed_ambiguous" ? { duplicateWarning: true } : {}),
 		}));
+	}
+
+	/**
+	 * Revalidate persisted payloads against the current silence policy before any
+	 * adapter handoff. A legacy row that is now wholly silent is terminally
+	 * suppressed instead of replaying or retrying indefinitely; a mixed row keeps
+	 * its visible parts and native MEDIA paths.
+	 */
+	#revalidateLegacy(rows: readonly DeliveryRow[]): RevalidatedDelivery[] {
+		const deliverable: RevalidatedDelivery[] = [];
+		const silent: DeliveryRow[] = [];
+		for (const row of rows) {
+			const payload = JSON.parse(row.payloadJson) as ChatMessagePayload;
+			const revalidated = revalidateLegacyPayload(payload);
+			if (revalidated === undefined) silent.push(row);
+			else deliverable.push({ row, payload: revalidated });
+		}
+		if (silent.length > 0) {
+			this.#store.transaction((tx) => {
+				for (const row of silent) this.#store.outbox.suppressSilent(tx, row.deliveryId);
+			});
+			for (const row of silent) console.info(`gateway delivery suppressed deliveryId=${row.deliveryId} reason=silent`);
+		}
+		return deliverable;
 	}
 }

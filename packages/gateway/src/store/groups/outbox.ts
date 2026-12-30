@@ -288,6 +288,20 @@ export class OutboxGroup {
 		return "transitioned";
 	}
 
+	/**
+	 * Terminally suppress a persisted row whose text is silent under the current
+	 * policy, without claiming an adapter posted it. Legacy rows accepted before a
+	 * classifier change must never replay or retry forever.
+	 */
+	suppressSilent(tx: WriteTx, deliveryId: string): LedgerOutcome {
+		const row = this.get(deliveryId);
+		if (!row) return "unknown";
+		if (row.state === "confirmed" || row.state === "expired") return "already_terminal";
+		this.#update(tx, deliveryId, "delivery_expired", "expired");
+		this.#releaseFacts(tx, deliveryId);
+		return "transitioned";
+	}
+
 	#releaseFacts(tx: WriteTx, deliveryId: string): void {
 		this.#db.prepare("DELETE FROM monitor_fact_reservations WHERE delivery_id = ?").run(tx, deliveryId);
 	}

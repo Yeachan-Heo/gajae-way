@@ -6828,6 +6828,224 @@ for (const [label, text] of [
 	});
 }
 
+test("fresh mixed [BREAK] output classifies each part before persistence and fallback formatting", async () => {
+	const f = await fixture({ ownerTarget: () => origin, personaHold: () => "sdk_unavailable" });
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, "[SILENT] internal note\n[BREAK]\nvisible answer");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	expect(runtime.output.disposition).toBe("available");
+	expect(runtime.output.knownSilence).toBeNull();
+	expect(runtime.output.excerpt).toBe("visible answer");
+	expect(runtime.decision).toBe("fallback");
+	expect(f.notices).toHaveLength(1);
+	expect(f.notices[0]?.text).toBe("[lane a] completed: visible answer");
+	expect(f.notices[0]?.text).not.toContain("[SILENT]");
+	expect(f.notices[0]?.text).not.toContain("internal note");
+	const rows = f.db.outbox.rows();
+	expect(rows).toHaveLength(1);
+	expect((JSON.parse(rows[0]!.payload_json) as { text: string }).text).toBe("[lane a] completed: visible answer");
+});
+
+test("restart recovery reclassifies a base-era mixed excerpt under a persona hold before fallback", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	const settle = f.db.work.workAttemptSettle.bind(f.db.work);
+	f.db.work.workAttemptSettle = () => {
+		throw new Error("injected pre-transaction crash");
+	};
+	const raw = "[SILENT] internal note\n[BREAK]\nvisible answer";
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, raw);
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.proof !== null);
+	await f.manager.stop();
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	const proof = runtime.output.proof;
+	expect(proof).not.toBeNull();
+	expect(
+		f.db.transaction((tx) =>
+			f.db.work.workAttemptUpdate(tx, runtime.opRef, runtime.version, {
+				output: { ...runtime.output, disposition: "available", excerpt: raw, proof, knownSilence: null },
+			}),
+		),
+	).toBeDefined();
+	f.db.work.workAttemptSettle = settle;
+	f.port.fetchWorkerOutput = async () => {
+		throw new Error("original output no longer accessible");
+	};
+	await f.restart({ personaHold: () => "sdk_unavailable" });
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const settled = f.db.work.workAttemptGet(result.opRef)!;
+	expect(settled.output.disposition).toBe("available");
+	expect(settled.output.knownSilence).toBeNull();
+	expect(settled.output.excerpt).toBe("visible answer");
+	expect(settled.decision).toBe("fallback");
+	expect(f.notices).toHaveLength(1);
+	expect(f.notices[0]?.text).toBe("[lane a] completed: visible answer");
+	expect(f.notices[0]?.text).not.toContain("[SILENT]");
+	expect(f.db.outbox.rows()).toHaveLength(1);
+});
+
+test("restart recovery treats a base-era available legacy silent excerpt as silent before persona fallback", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	const settle = f.db.work.workAttemptSettle.bind(f.db.work);
+	f.db.work.workAttemptSettle = () => {
+		throw new Error("injected pre-transaction crash");
+	};
+	const raw = "[SILENT] routine report";
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, raw);
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.proof !== null);
+	await f.manager.stop();
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	const proof = runtime.output.proof;
+	expect(proof).not.toBeNull();
+	const sql = new Database(join(f.directory, "gateway.db"));
+	try {
+		// Base persisted leading-[SILENT] output as available without a silence proof.
+		sql.run("UPDATE work_attempt_runtime SET record_json = ? WHERE op_ref = ?", [
+			JSON.stringify({
+				...runtime,
+				output: { ...runtime.output, disposition: "available", excerpt: raw, proof, knownSilence: null },
+			}),
+			runtime.opRef,
+		]);
+	} finally {
+		sql.close();
+	}
+	f.db.work.workAttemptSettle = settle;
+	f.port.fetchWorkerOutput = async () => {
+		throw new Error("original output no longer accessible");
+	};
+	await f.restart({ personaHold: () => "quarantined_turn" });
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const settled = f.db.work.workAttemptGet(result.opRef)!;
+	expect(settled.output.disposition).toBe("silent");
+	expect(settled.output.knownSilence).not.toBeNull();
+	expect(settled.decision).toBe("suppressed");
+	expect(f.notices).toHaveLength(0);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+});
+
+test("restart recovery withholds a clipped base-era available silent excerpt before persona fallback", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	const settle = f.db.work.workAttemptSettle.bind(f.db.work);
+	f.db.work.workAttemptSettle = () => {
+		throw new Error("injected pre-transaction crash");
+	};
+	const raw = "[SILENT] routine report\n" + "x".repeat(3000);
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, raw);
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.proof !== null);
+	await f.manager.stop();
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	expect(runtime.output.excerpt).not.toBeNull();
+	expect(Buffer.byteLength(runtime.output.excerpt!, "utf8")).toBeLessThan(runtime.output.proof!.byteLength);
+	const sql = new Database(join(f.directory, "gateway.db"));
+	try {
+		sql.run("UPDATE work_attempt_runtime SET record_json = ? WHERE op_ref = ?", [
+			JSON.stringify({
+				...runtime,
+				output: { ...runtime.output, disposition: "available", knownSilence: null },
+			}),
+			runtime.opRef,
+		]);
+	} finally {
+		sql.close();
+	}
+	f.db.work.workAttemptSettle = settle;
+	f.port.fetchWorkerOutput = async () => {
+		throw new Error("original output no longer accessible");
+	};
+	await f.restart({ personaHold: () => "sdk_unavailable" });
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const settled = f.db.work.workAttemptGet(result.opRef)!;
+	expect(settled.output.disposition).toBe("unavailable");
+	expect(settled.output.excerpt).toBeNull();
+	expect(settled.decision).toBe("fallback");
+	expect(f.notices).toHaveLength(1);
+	expect(f.notices[0]?.text).toBe("[lane a] completed: output_unavailable");
+	expect(f.notices[0]?.text).not.toContain("[SILENT]");
+});
+
+test("restart recovery withholds a clipped available excerpt whose complete part ends on a closing silent marker", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	const settle = f.db.work.workAttemptSettle.bind(f.db.work);
+	f.db.work.workAttemptSettle = () => {
+		throw new Error("injected pre-transaction crash");
+	};
+	const raw = "routine report [SILENT]\n[BREAK]\nvisible hidden";
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, raw);
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.proof !== null);
+	await f.manager.stop();
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	const clippedExcerpt = "routine report [SILENT]\n[BREAK]\n";
+	expect(Buffer.byteLength(clippedExcerpt, "utf8")).toBeLessThan(runtime.output.proof!.byteLength);
+	const sql = new Database(join(f.directory, "gateway.db"));
+	try {
+		sql.run("UPDATE work_attempt_runtime SET record_json = ? WHERE op_ref = ?", [
+			JSON.stringify({
+				...runtime,
+				output: { ...runtime.output, disposition: "available", excerpt: clippedExcerpt, knownSilence: null },
+			}),
+			runtime.opRef,
+		]);
+	} finally {
+		sql.close();
+	}
+	f.db.work.workAttemptSettle = settle;
+	f.port.fetchWorkerOutput = async () => {
+		throw new Error("original output no longer accessible");
+	};
+	await f.restart({ personaHold: () => "sdk_unavailable" });
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const settled = f.db.work.workAttemptGet(result.opRef)!;
+	expect(settled.output.disposition).toBe("unavailable");
+	expect(settled.output.excerpt).toBeNull();
+	expect(settled.decision).toBe("fallback");
+	expect(f.notices).toHaveLength(1);
+	expect(f.notices[0]?.text).toBe("[lane a] completed: output_unavailable");
+	expect(f.notices[0]?.text).not.toContain("[SILENT]");
+});
+
+test("restart recovery reclassifies base-era stale whole-text silence of mixed [BREAK] output", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	const settle = f.db.work.workAttemptSettle.bind(f.db.work);
+	f.db.work.workAttemptSettle = () => {
+		throw new Error("injected pre-transaction crash");
+	};
+	const raw = "visible answer\n[BREAK]\n[SILENT]";
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, raw);
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.proof !== null);
+	await f.manager.stop();
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	const proof = runtime.output.proof;
+	expect(proof).not.toBeNull();
+	expect(
+		f.db.transaction((tx) =>
+			f.db.work.workAttemptUpdate(tx, runtime.opRef, runtime.version, {
+				output: { ...runtime.output, disposition: "silent", excerpt: raw, proof, knownSilence: proof },
+			}),
+		),
+	).toBeDefined();
+	f.db.work.workAttemptSettle = settle;
+	f.port.fetchWorkerOutput = async () => {
+		throw new Error("original output no longer accessible");
+	};
+	await f.restart();
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const settled = f.db.work.workAttemptGet(result.opRef)!;
+	expect(settled.output.disposition).toBe("available");
+	expect(settled.output.knownSilence).toBeNull();
+	expect(settled.output.excerpt).toBe("visible answer");
+	expect(settled.decision).toBe("reported");
+	expect(f.db.inbox.pendingOldest(originKey(origin))?.body).toBe("[lane a] completed: visible answer");
+	expect(f.notices).toHaveLength(0);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+});
+
 test("unavailable output preserves completed outcome without prior assistant fallback", async () => {
 	const f = await fixture();
 	f.port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "identity_mismatch" });

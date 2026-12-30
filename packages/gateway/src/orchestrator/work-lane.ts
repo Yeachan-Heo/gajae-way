@@ -4,6 +4,7 @@ import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import {
 	type ChatMessagePayload,
+	isSilenceToken,
 	isSilentOutput,
 	isWorkRefusalCause,
 	type MonitorChannelTarget,
@@ -225,6 +226,91 @@ const pendingOutput = () => ({
 	proof: null,
 	knownSilence: null,
 });
+
+/**
+ * Splits a worker reply on `[BREAK]` like the chat path and drops every silent
+ * part. When the excerpt is clipped, only the final (incomplete) part uses the
+ * leading-marker rule so a truncated visible tail is not mistaken for closing
+ * silence; complete parts use the full policy. Returns undefined when no
+ * speakable part remains; otherwise the original text when nothing was dropped,
+ * or the remaining complete/visible parts joined.
+ */
+const LEADING_SILENCE_MARKER = /^(?:\s*\[[^[\]\n]*\])*\s*\[(?:SILENT|silent)\](?=\s|$)/;
+
+function replyParts(text: string, clipped: boolean): { readonly text: string; readonly complete: boolean }[] {
+	const raw = text.split(/\n\s*\[BREAK\]\s*\n?/);
+	const trailingDelimiter = raw.length > 1 && (raw[raw.length - 1] ?? "").trim().length === 0;
+	const parts = raw.map((part) => part.trim()).filter((part) => part.length > 0);
+	return parts.map((part, index) => ({
+		text: part,
+		complete: !clipped || index < parts.length - 1 || trailingDelimiter,
+	}));
+}
+
+function silentPart(part: string, complete: boolean): boolean {
+	return complete ? isSilentOutput(part) : isSilenceToken(part) || LEADING_SILENCE_MARKER.test(part);
+}
+
+function visibleWorkOutput(text: string, clipped = false): string | undefined {
+	const parts = replyParts(text, clipped);
+	if (parts.length === 0) return undefined;
+	let dropped = false;
+	const kept: string[] = [];
+	for (const part of parts) {
+		if (silentPart(part.text, part.complete)) {
+			dropped = true;
+			continue;
+		}
+		kept.push(part.text);
+	}
+	if (kept.length === 0) return undefined;
+	if (!dropped && kept.length === parts.length) return text;
+	return kept.join("\n[BREAK]\n");
+}
+
+/** Complete non-silent parts only; a clipped tail cannot be proven speakable. */
+function completeVisibleWorkOutput(text: string, clipped: boolean): string | undefined {
+	const parts = replyParts(text, clipped);
+	if (!clipped && parts.length <= 1) return undefined;
+	const kept = parts.filter((part) => part.complete && !isSilentOutput(part.text)).map((part) => part.text);
+	return kept.length > 0 ? kept.join("\n[BREAK]\n") : undefined;
+}
+
+/**
+ * Reclassifies a persisted or freshly read excerpt under the current per-part
+ * silence policy. Legacy rows may carry stale whole-text classification or a
+ * missing silence proof.
+ */
+function reclassifyWorkOutput(output: WorkAttemptRuntime["output"]): WorkAttemptRuntime["output"] {
+	if (output.excerpt === null) return output;
+	const clipped = output.proof !== null && Buffer.byteLength(output.excerpt, "utf8") < output.proof.byteLength;
+	const visible = visibleWorkOutput(output.excerpt, clipped);
+	if (output.disposition === "silent") {
+		if (output.proof === null) return output;
+		// A complete mixed reply can carry earlier visible parts even when the
+		// stale whole-text classification was silent; a clipped tail is ignored.
+		const completeVisible = completeVisibleWorkOutput(output.excerpt, clipped);
+		if (completeVisible === undefined) return output;
+		return { ...output, disposition: "available", excerpt: utf8Prefix(completeVisible), knownSilence: null };
+	}
+	if (output.disposition === "available") {
+		if (visible === undefined) {
+			if (output.proof === null) return output;
+			if (clipped) {
+				// A clipped excerpt cannot prove the hidden remainder was silent and
+				// must not leak its silent prefix; withhold it instead.
+				return { ...output, disposition: "unavailable", excerpt: null };
+			}
+			return { ...output, disposition: "silent", knownSilence: output.proof };
+		}
+		return visible === output.excerpt ? output : { ...output, excerpt: utf8Prefix(visible) };
+	}
+	if (output.disposition === "unavailable") {
+		if (visible === undefined) return { ...output, excerpt: null };
+		return visible === output.excerpt ? output : { ...output, excerpt: utf8Prefix(visible) };
+	}
+	return output;
+}
 function commonsSkip(reason: "script_missing" | "command_failed" | "timeout" | "invalid_json" | "no_pages"): void {
 	console.error(`work_commons_related_skipped reason=${reason}`);
 }
@@ -1124,10 +1210,9 @@ export class WorkLaneManager {
 				? undefined
 				: terminal.reasonCode
 			: "host_lost";
-		const pendingOutput = runtime.output.disposition === "pending";
-		const output = pendingOutput
-			? { ...runtime.output, disposition: "unavailable" as const, nextReadAt: null }
-			: runtime.output;
+		const rawOutput = reclassifyWorkOutput(runtime.output);
+		const pendingOutput = rawOutput.disposition === "pending";
+		const output = pendingOutput ? { ...rawOutput, disposition: "unavailable" as const, nextReadAt: null } : rawOutput;
 		const awaitingChecks = record.awaitingChecks;
 		const closed = closeAttempt({
 			record,
@@ -1170,7 +1255,7 @@ export class WorkLaneManager {
 		let admission: WorkAttemptAdmission | undefined;
 		if (runtime.wakeReportId !== null && !hasAcceptanceEvidence(runtime)) {
 			decision = "wake_unaccepted";
-		} else if (runtime.output.knownSilence !== null) {
+		} else if (output.knownSilence !== null) {
 			// A live parent destination keeps the internal report retryable. Once a
 			// persona parent is unbound or a nested parent is finished or unavailable,
 			// settle suppressed deterministically.
@@ -2817,7 +2902,9 @@ export class WorkLaneManager {
 					at: runtime.settledAt,
 					owner,
 					body: utf8Prefix(
-						runtime.output.excerpt ?? "Private report unavailable; reconcile original attempt evidence.",
+						visibleWorkOutput(
+							runtime.output.excerpt ?? "Private report unavailable; reconcile original attempt evidence.",
+						) ?? "Private report unavailable; reconcile original attempt evidence.",
 						2048,
 					),
 					reason: owner.kind === "lane" && !owner.rootOriginKey ? "unavailable_root" : "missing_parent",
@@ -5175,7 +5262,8 @@ export class WorkLaneManager {
 						observedAtMs: result.observedAtMs,
 						attribution: "operation_ref" as const,
 					};
-					const silent = isSilentOutput(result.text);
+					const visible = visibleWorkOutput(result.text);
+					const silent = visible === undefined;
 					if (silent) console.info(`work output suppressed opRef=${runtime.opRef} reason=silent`);
 					const terminal = runtime.terminal!;
 					// A proven original same-op body resolves receipt uncertainty, not
@@ -5202,7 +5290,7 @@ export class WorkLaneManager {
 							...runtime.output,
 							disposition: silent ? "silent" : "available",
 							nextReadAt: null,
-							excerpt: utf8Prefix(result.text),
+							excerpt: utf8Prefix(visible === undefined ? result.text : visible),
 							proof,
 							knownSilence: silent ? proof : null,
 						},
@@ -5368,12 +5456,13 @@ export class WorkLaneManager {
 				...(observer.tail ? { relay: observer.tail } : {}),
 			});
 			const text = found?.text;
-			if (typeof text !== "string" || text.trim().length === 0 || isSilentOutput(text)) {
-				if (typeof text === "string" && text.trim().length > 0 && isSilentOutput(text))
-					console.info(`work output suppressed opRef=${runtime.opRef} reason=silent source=transcript`);
+			if (typeof text !== "string" || text.trim().length === 0) return undefined;
+			const visible = visibleWorkOutput(text);
+			if (visible === undefined) {
+				console.info(`work output suppressed opRef=${runtime.opRef} reason=silent source=transcript`);
 				return undefined;
 			}
-			return text;
+			return visible;
 		} catch (error) {
 			console.error(`work_output_transcript_read_error opRef=${runtime.opRef} reason=${failureReason(error)}`);
 			return undefined;
@@ -5461,6 +5550,7 @@ export class WorkLaneManager {
 			// Diagnostics may suspend while shutdown, generation recovery or a
 			// binding change revokes this observer without changing runtime.version.
 			if (!this.#writeCurrent(observer)) return;
+			output = reclassifyWorkOutput(output);
 			const endState = workAttemptEndState(reason);
 			let job = closeAttempt({
 				record: this.#job(name, true)!,
