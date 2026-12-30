@@ -1038,7 +1038,10 @@ async function defaultBrokerAgentRunner(command: readonly string[]): Promise<Bro
 async function setupBinDir(options: RunSetupOptions): Promise<string> {
 	if (options.binDir !== undefined) return options.binDir;
 	const env = options.env ?? process.env;
-	if (env.GAJAEWAY_BIN_DIR) return env.GAJAEWAY_BIN_DIR;
+	if (env.GAJAEWAY_BIN_DIR) {
+		assertTrustedProjectEnvironment(["GAJAEWAY_BIN_DIR"], env);
+		return env.GAJAEWAY_BIN_DIR;
+	}
 	const executable = await realpath(process.execPath).catch(() => undefined);
 	if (executable !== undefined && basename(executable).startsWith("gajaeway")) return dirname(executable);
 	throw new SetupError("setup --broker-agent requires the installed gajaeway binary or an explicit bin directory");

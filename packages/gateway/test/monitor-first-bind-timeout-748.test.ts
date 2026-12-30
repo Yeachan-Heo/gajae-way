@@ -420,7 +420,7 @@ test("first-bind degradation survives successful retries until a first-attempt s
 					workerOutput: {
 						status: "proven",
 						text: JSON.stringify(
-							eventIdsFromPrompt(input.text).map((eventId) => ({ eventId, note: "retry recovered" })),
+							eventIdsFromPrompt(input.text).map((eventId) => ({ eventId, note: "retry recovered", deliver: true })),
 						),
 					},
 				} as never;
@@ -549,7 +549,13 @@ test("first-attempt bind failure counter resets on successful bind (#748)", asyn
 				({
 					workerOutput: {
 						status: "proven",
-						text: JSON.stringify(eventIdsFromPrompt(input.text).map((eventId) => ({ eventId, note: "[SILENT]" }))),
+						text: JSON.stringify(
+							eventIdsFromPrompt(input.text).map((eventId) => ({
+								eventId,
+								note: "Checked; nothing to deliver.",
+								deliver: false,
+							})),
+						),
 					},
 				}) as never,
 			runExclusive: async (_, fn) => fn(),
@@ -771,7 +777,13 @@ test.each([
 				({
 					workerOutput: {
 						status: "proven",
-						text: JSON.stringify(eventIdsFromPrompt(input.text).map((eventId) => ({ eventId, note: "[SILENT]" }))),
+						text: JSON.stringify(
+							eventIdsFromPrompt(input.text).map((eventId) => ({
+								eventId,
+								note: "Checked; nothing to deliver.",
+								deliver: false,
+							})),
+						),
 					},
 				}) as never,
 			runExclusive: async (_, fn) => fn(),
@@ -942,7 +954,13 @@ test("first-attempt bind observation commits atomically with epoch rotation and 
 				({
 					workerOutput: {
 						status: "proven",
-						text: JSON.stringify(eventIdsFromPrompt(input.text).map((eventId) => ({ eventId, note: "[SILENT]" }))),
+						text: JSON.stringify(
+							eventIdsFromPrompt(input.text).map((eventId) => ({
+								eventId,
+								note: "Checked; nothing to deliver.",
+								deliver: false,
+							})),
+						),
 					},
 				}) as never,
 			runExclusive: async (_, fn) => fn(),
@@ -1282,7 +1300,13 @@ test("startup recovery records an inline-recovered first bind observation indepe
 				({
 					workerOutput: {
 						status: "proven",
-						text: JSON.stringify(eventIdsFromPrompt(input.text).map((eventId) => ({ eventId, note: "[SILENT]" }))),
+						text: JSON.stringify(
+							eventIdsFromPrompt(input.text).map((eventId) => ({
+								eventId,
+								note: "Checked; nothing to deliver.",
+								deliver: false,
+							})),
+						),
 					},
 				}) as never,
 			runExclusive: async (_, fn) => fn(),

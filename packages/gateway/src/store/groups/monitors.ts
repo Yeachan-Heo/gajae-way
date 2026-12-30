@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
 import {
-	isSilentOutput,
 	type MonitorEventRecovery,
 	type MonitorEventSettlement,
 	type MonitorEventSettlementResolution,
@@ -298,7 +297,7 @@ export interface MonitorFailureOptions {
  * - delivered: the batch's ledger delivery was confirmed by the adapter.
  * - authored_no_delivery: terminal — nothing will ever be delivered: the
  *   monitor has no channel target and no owner target is configured, or the
- *   authored note is a silence token. Explicit instead of `authored`-forever
+ *   authored answer persisted deliver:false. Explicit instead of `authored`-forever
  *   so the operator sees a finished state.
  * - failed_no_retry also covers an authored note whose delivery expired
  *   (`monitor_failures` code `delivery_expired`).
@@ -451,10 +450,9 @@ export class MonitorsGroup {
 			}
 			if (event.stage !== "delivered" && event.stage !== "authored_no_delivery") return true;
 			if (event.stage === "authored_no_delivery") {
-				// Silence and a completed poll without a delivery target are routine
-				// success, not failure, but they are not coverage evidence either.
-				const note = this.authoredOutput(entry.eventId);
-				if (!note?.trim() || isSilentOutput(note)) return false;
+				// A deliver:false answer and a completed poll without a delivery target are
+				// routine success, not failure, but they are not coverage evidence either.
+				if (this.authoredDeliver(entry.eventId) !== true) return false;
 			}
 			applyCoverage(state, {
 				...entry.interval,
@@ -1162,7 +1160,7 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		eventId: string,
 		leaseId: string,
 		note: string,
-		noDelivery = false,
+		deliver: boolean,
 		now = Date.now(),
 		fact?: { readonly factKey: string; readonly revision: string },
 	): boolean {
@@ -1183,15 +1181,15 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			)
 			.run(
 				tx,
-				noDelivery ? "authored_no_delivery" : "authored",
+				deliver ? "authored" : "authored_no_delivery",
 				new Date(now).toISOString(),
 				eventId,
 				eventId,
 				...leaseParams,
 			).changes;
 		if (changes === 0) return false;
-		if (noDelivery) this.#core.metaSet(`monitor_escalation_pending:${eventId}`, "1");
-		this.authoredOutputCreate(tx, eventId, note, fact);
+		if (!deliver) this.#core.metaSet(`monitor_escalation_pending:${eventId}`, "1");
+		this.authoredOutputCreate(tx, eventId, note, deliver, fact);
 		return true;
 	}
 
@@ -2004,32 +2002,58 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 	recentAuthoredNotes(
 		monitorId: string,
 		limit: number,
-	): Array<{ event_id: string; event_type: string; payload_json: string; fired_at: string; note: string }> {
-		return this.#db
-			.prepare(
-				`SELECT monitor_events.event_id AS event_id, monitor_events.event_type AS event_type, monitor_events.payload_json AS payload_json, monitor_events.fired_at AS fired_at, authored_outputs.output_text AS note FROM monitor_events JOIN authored_outputs ON authored_outputs.event_id = monitor_events.event_id WHERE monitor_events.monitor_id = ? AND monitor_events.stage <> 'contract_unmet' AND ${REPLAYABLE_MONITOR} ORDER BY monitor_events.fired_at DESC, monitor_events.rowid DESC LIMIT ?`,
-			)
-			.all(monitorId, limit) as Array<{
-			event_id: string;
-			event_type: string;
-			payload_json: string;
-			fired_at: string;
-			note: string;
-		}>;
+	): Array<{
+		event_id: string;
+		event_type: string;
+		payload_json: string;
+		fired_at: string;
+		note: string;
+		deliver: boolean;
+	}> {
+		return (
+			this.#db
+				.prepare(
+					`SELECT monitor_events.event_id AS event_id, monitor_events.event_type AS event_type, monitor_events.payload_json AS payload_json, monitor_events.fired_at AS fired_at, authored_outputs.output_text AS note, authored_outputs.deliver AS deliver FROM monitor_events JOIN authored_outputs ON authored_outputs.event_id = monitor_events.event_id WHERE monitor_events.monitor_id = ? AND monitor_events.stage <> 'contract_unmet' AND ${REPLAYABLE_MONITOR} ORDER BY monitor_events.fired_at DESC, monitor_events.rowid DESC LIMIT ?`,
+				)
+				.all(monitorId, limit) as Array<{
+				event_id: string;
+				event_type: string;
+				payload_json: string;
+				fired_at: string;
+				note: string;
+				deliver: number | null;
+			}>
+		).map((row) => ({
+			event_id: row.event_id,
+			event_type: row.event_type,
+			payload_json: row.payload_json,
+			fired_at: row.fired_at,
+			note: row.note,
+			deliver: row.deliver === 1,
+		}));
 	}
 
 	authoredOutputCreate(
 		tx: WriteTx,
 		eventId: string,
 		outputText: string,
+		deliver: boolean,
 		fact?: { readonly factKey: string; readonly revision: string },
 	): void {
 		this.#core.assertNotQuarantined("monitor", eventId);
 		this.#db
 			.prepare(
-				"INSERT INTO authored_outputs (event_id, output_text, authored_at, fact_key, revision) VALUES (?, ?, ?, ?, ?) ON CONFLICT(event_id) DO NOTHING",
+				"INSERT INTO authored_outputs (event_id, output_text, authored_at, fact_key, revision, deliver) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(event_id) DO NOTHING",
 			)
-			.run(tx, eventId, outputText, new Date().toISOString(), fact?.factKey ?? null, fact?.revision ?? null);
+			.run(
+				tx,
+				eventId,
+				outputText,
+				new Date().toISOString(),
+				fact?.factKey ?? null,
+				fact?.revision ?? null,
+				deliver ? 1 : 0,
+			);
 	}
 
 	eventFencedSetProcedure(
@@ -2058,6 +2082,15 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 				output_text: string;
 			} | null
 		)?.output_text;
+	}
+
+	/** Stored deliver decision; null legacy rows (pre-migration) fail closed. */
+	authoredDeliver(eventId: string): boolean | undefined {
+		const row = this.#db.prepare("SELECT deliver FROM authored_outputs WHERE event_id = ?").get(eventId) as {
+			deliver: number | null;
+		} | null;
+		if (!row) return undefined;
+		return row.deliver === 1;
 	}
 
 	authoredFact(eventId: string): { factKey: string; revision: string } | undefined {

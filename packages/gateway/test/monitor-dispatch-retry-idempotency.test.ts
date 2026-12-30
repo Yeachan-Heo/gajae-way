@@ -232,7 +232,7 @@ test("issue #187: a completed exhausted turn is resumed and its authored result 
 	state.setBindSessionId(rotatedSessionId);
 	const bindCountBeforeRecovery = state.sessionPort.binds.length;
 	const output = JSON.stringify(
-		state.eventIds.map((eventId, index) => ({ eventId, note: `completed result ${index + 1}` })),
+		state.eventIds.map((eventId, index) => ({ eventId, note: `completed result ${index + 1}`, deliver: true })),
 	);
 	state.sessionPort.seedAcceptedSend(
 		{ sessionId: SESSION_ID, repo: home, text: "previous authoring prompt", opRef: OP_REF },
@@ -420,7 +420,7 @@ test("successful authoring clears the captured pointer and its busy marker atomi
 	state.sessionPort.seedAcceptedSend(
 		{ sessionId: SESSION_ID, repo: home, text: "previous prompt", opRef: OP_REF },
 		"terminal_ok",
-		JSON.stringify([{ eventId: state.eventId, note: "completed recovery work" }]),
+		JSON.stringify([{ eventId: state.eventId, note: "completed recovery work", deliver: true }]),
 	);
 
 	await state.pipeline.reconcile();
