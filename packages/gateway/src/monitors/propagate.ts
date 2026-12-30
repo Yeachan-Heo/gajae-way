@@ -127,24 +127,40 @@ function isCronSlotTimestamp(monitor: MonitorRecord, firedAt: string): boolean {
 
 /** Candidate notes read per digest slot, so skipped echo/silent notes do not starve the digest. */
 const DIGEST_NOTE_SCAN_FACTOR = 4;
-// turn.result has a 16 KiB ceiling and no cursor. With the required deliver
-// boolean, a compact entry for a UUID event id and an 8-byte note uses 84 bytes
-// ({"eventId":"...","note":"recorded","deliver":false}). 160 entries use
-// 13,601 bytes including separators, leaving room for formatting/notes; 200
-// entries use 17,001 bytes and exceed the ceiling.
-export const MAX_BURST_EVENTS_PER_TURN = 160;
+/** turn.result has this UTF-8 byte ceiling and no cursor to page past it. */
+export const MONITOR_AUTHORING_RESULT_MAX_BYTES = 16 * 1024;
+/** Per-note UTF-8 byte budget stated in the authoring contract and enforced by the validator. */
+export const MAX_AUTHORING_NOTE_BYTES = 384;
+// A compact entry with a full UUID, note and deliver is capped at 500 serialized
+// JSON bytes (escaping counts). 32 entries plus array brackets and separators use
+// 1 + 32 * (500 + 1) = 16,033 bytes, below the 16 KiB ceiling.
+export const MAX_AUTHORING_ENTRY_BYTES = 500;
+export const MAX_BURST_EVENTS_PER_TURN = Math.floor(
+	(MONITOR_AUTHORING_RESULT_MAX_BYTES - 1) / (MAX_AUTHORING_ENTRY_BYTES + 1),
+);
+// Change-only answers may also carry bounded factKey/revision metadata, so their
+// serialized entries get a larger budget and a smaller batch: 1 + 8 * (2046 + 1)
+// = 16,377 bytes, still below the ceiling.
+export const MAX_CHANGE_ONLY_AUTHORING_ENTRY_BYTES = 2_046;
+export const MAX_CHANGE_ONLY_BURST_EVENTS_PER_TURN = Math.floor(
+	(MONITOR_AUTHORING_RESULT_MAX_BYTES - 1) / (MAX_CHANGE_ONLY_AUTHORING_ENTRY_BYTES + 1),
+);
 
 const BRACKETED_SILENCE_SUFFIX = /\[(?:SILENT|NO[ _]REPLY)\]\s*$/i;
+const BRACKETED_SILENCE_PREFIX = /^\[(?:SILENT|NO[ _]REPLY)\]/i;
+const BARE_SILENCE_PREFIX = /^(?:SILENT|NO[ _]REPLY)(?=\s|$)/;
 const MARKDOWN_CODE = /```[\s\S]*?```|(`+)[^\n]*?\1/g;
 
 /**
  * Reject every silence-marker shape the authoring rule forbids, including
- * closing NO_REPLY tokens that the shared chat silence grammar leaves as prose.
+ * leading SILENT markers followed by prose and closing NO_REPLY tokens that the
+ * shared chat silence grammar leaves as prose.
  */
 function hasAuthoringSilenceMarker(note: string): boolean {
 	if (isSilentOutput(note)) return true;
 	const prose = note.replace(MARKDOWN_CODE, "").trim();
-	if (BRACKETED_SILENCE_SUFFIX.test(prose)) return true;
+	if (BRACKETED_SILENCE_SUFFIX.test(prose) || BRACKETED_SILENCE_PREFIX.test(prose) || BARE_SILENCE_PREFIX.test(prose))
+		return true;
 	const lastLine = prose.split(/\r?\n/).at(-1)?.trim() ?? "";
 	return isSilenceToken(lastLine);
 }
@@ -167,8 +183,7 @@ const MAINTENANCE_GUIDANCE: Record<string, string | undefined> = {
 export const MONITOR_AUTHORING_HEADER =
 	"Monitor events fired. Do the work they call for now, using your tools, before you reply.";
 /** The report rule that precedes the JSON response contract. */
-export const MONITOR_AUTHORING_REPORT_RULE =
-	"Report only after the work is done. Each note states what you actually did and found: commands run, files changed, commits, links, results. A note that restates the task instead of reporting results is rejected and not delivered. Keep the entire JSON response under 16 KiB (UTF-8), including all events. Summarize long results and link to details.";
+export const MONITOR_AUTHORING_REPORT_RULE = `Report only after the work is done. Each note states what you actually did and found: commands run, files changed, commits, links, results. A note that restates the task instead of reporting results is rejected and not delivered. Keep each note at most ${MAX_AUTHORING_NOTE_BYTES} bytes (UTF-8), each entry's compact JSON at most ${MAX_AUTHORING_ENTRY_BYTES} bytes (${MAX_CHANGE_ONLY_AUTHORING_ENTRY_BYTES.toLocaleString("en-US")} with factKey/revision metadata; JSON escaping counts), and the entire JSON response under 16 KiB (UTF-8), including all events and JSON syntax. Summarize long results and link to details.`;
 
 /** Scheduled monitors only: a turn that waits for outside work blocks its own next slots. */
 export const MONITOR_AUTHORING_NO_WAIT_RULE =
@@ -178,7 +193,7 @@ export const MONITOR_AUTHORING_MANUAL_NO_WAIT_RULE =
 	"This is a manual run, not a scheduled slot. Do not wait or poll for CI, reviews, releases or work lanes to finish: check each once, report what is still pending, and let a later run pick it up.";
 /** Required per-entry delivery decision; never encode silence in the note text. */
 export const MONITOR_AUTHORING_DELIVER_RULE =
-	"Every entry must include a boolean `deliver`: true to send the note to the audience, false to record a note that must not be delivered. When deliver is false, still write the full note of what you did or found, and never write a silence marker (such as the SILENT or NO_REPLY token) in the note. deliver true requires a non-empty note that is not a silence marker. This deliver rule overrides any monitor instruction that asks for a silence marker: for a clean run, set deliver to false and write the factual note.";
+	"Every entry must include a boolean `deliver`: true to send the note to the audience, false to record a note that must not be delivered. When deliver is false, still write the full note of what you did or found, and never write a silence marker (such as the SILENT or NO_REPLY token) in the note, alone, at the start followed by prose, or at the end. deliver true requires a non-empty note that is not a silence marker. This deliver rule overrides any monitor instruction that asks for a silence marker: for a clean run, set deliver to false and write the factual note.";
 
 /**
  * The authoring turn prompt. Execution comes first and the JSON report last:
@@ -340,6 +355,16 @@ function canForgetUnavailableResult(turn: AuthoringTurnPointer, output: WorkerOu
 		output.code !== "incomplete_body" &&
 		(!turn.sizeRolled || output.definitiveLoss === true)
 	);
+}
+
+/**
+ * A completed operation whose own result is truncated can never become readable
+ * through turn.result (the query has no cursor), so terminal/recovery paths can
+ * release its pointer as a terminal unreadable result. Active retries still hold
+ * it through canForgetUnavailableResult so completed work is never re-authored.
+ */
+function isPermanentlyTruncatedResult(output: WorkerOutputResult): boolean {
+	return output.status === "unavailable" && output.code === "incomplete_body";
 }
 
 interface AuthoringTurnPointer {
@@ -1724,6 +1749,30 @@ export class MonitorPropagator {
 				continue;
 			}
 			const output = await this.#readAuthoringResult(turn, members, report);
+			if (isPermanentlyTruncatedResult(output)) {
+				const detectedAt = new Date(this.#now()).toISOString();
+				this.#database.transaction((tx) => {
+					for (const row of members) {
+						if (this.#database.monitors.eventSettlement(row.event_id) === undefined)
+							this.#database.monitors.eventSettlementSet(row.event_id, {
+								outcome: "side_effects_unverified",
+								committed: false,
+								idempotencyKey: `monitor-event:${row.event_id}`,
+								protocolReason: "protocol_off_contract",
+								detectedAt,
+							});
+						this.#database.monitors.failureRecord(
+							tx,
+							row.event_id,
+							"authoring_result_unreadable",
+							"authoring turn completed but its turn.result is permanently truncated (incomplete_body); saved pointer released, retry held for side-effect verification",
+							{ sessionId: turn.sessionId, opRef: turn.opRef },
+						);
+					}
+					this.#forgetAuthoringTurn(tx, turn.eventIds, raw);
+				});
+				continue;
+			}
 			if (canForgetUnavailableResult(turn, output)) {
 				this.#database.transaction((tx) => this.#forgetAuthoringTurn(tx, turn.eventIds, raw));
 				continue;
@@ -1885,13 +1934,19 @@ export class MonitorPropagator {
 	}
 	// Split only new bursts, never the membership of a saved operation.
 	// Reserve queued rows against local reconciliation while earlier turns run.
+	#burstLimit(eventIds: readonly string[]): number {
+		const first = eventIds[0] ? this.#database.monitors.eventGet(eventIds[0]) : undefined;
+		const monitor = first ? this.#registry.get(first.monitor_id) : undefined;
+		return monitor?.changeOnlyPolicy ? MAX_CHANGE_ONLY_BURST_EVENTS_PER_TURN : MAX_BURST_EVENTS_PER_TURN;
+	}
 	async #dispatchBurst(eventIds: string[]): Promise<void> {
-		if (eventIds.length <= MAX_BURST_EVENTS_PER_TURN) return this.#dispatch(eventIds);
+		const limit = this.#burstLimit(eventIds);
+		if (eventIds.length <= limit) return this.#dispatch(eventIds);
 		for (const id of eventIds) this.#inFlight.add(id);
 		let offset = 0;
 		try {
 			while (offset < eventIds.length && !this.#closing) {
-				const chunk = eventIds.slice(offset, offset + MAX_BURST_EVENTS_PER_TURN);
+				const chunk = eventIds.slice(offset, offset + limit);
 				offset += chunk.length;
 				await this.#dispatch(chunk);
 			}
@@ -2929,6 +2984,8 @@ export class MonitorPropagator {
 					}
 					for (const row of fenced) this.#emitStage(row, "dispatched");
 					protocolValidationActive = true;
+					if (Buffer.byteLength(response, "utf8") > MONITOR_AUTHORING_RESULT_MAX_BYTES)
+						throw new Error(`authoring response exceeds ${MONITOR_AUTHORING_RESULT_MAX_BYTES} UTF-8 bytes`);
 					const authored = parseAuthoredArray(response) as Array<{
 						eventId?: unknown;
 						note?: unknown;
@@ -2993,6 +3050,23 @@ export class MonitorPropagator {
 									new Error(
 										`authoring response entry is invalid: deliver ${entry.deliver ? "true" : "false"} with a silence marker note`,
 									),
+								);
+								continue;
+							}
+							if (Buffer.byteLength(entry.note, "utf8") > MAX_AUTHORING_NOTE_BYTES) {
+								invalidEntryErrors.set(
+									eventId,
+									new Error(`authoring response entry note exceeds ${MAX_AUTHORING_NOTE_BYTES} UTF-8 bytes`),
+								);
+								continue;
+							}
+							const entryLimit = monitor.changeOnlyPolicy
+								? MAX_CHANGE_ONLY_AUTHORING_ENTRY_BYTES
+								: MAX_AUTHORING_ENTRY_BYTES;
+							if (Buffer.byteLength(JSON.stringify(entry), "utf8") > entryLimit) {
+								invalidEntryErrors.set(
+									eventId,
+									new Error(`authoring response entry exceeds ${entryLimit} serialized bytes`),
 								);
 								continue;
 							}

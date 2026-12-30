@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type ChatMessagePayload, type OriginRef, originKey } from "@gajae-gateway/protocol";
+import type { ChatMessagePayload, OriginRef } from "@gajae-gateway/protocol";
 import { DeliveryService } from "../src/delivery/delivery";
 import * as propagateModule from "../src/monitors/propagate";
 import { MonitorPropagator } from "../src/monitors/propagate";
@@ -108,6 +108,47 @@ test("deliver true sends the note and deliver false records the full note withou
 		ctx2.database.close();
 		database = undefined;
 		await rm(skippedDirectory, { recursive: true, force: true });
+	} finally {
+		await pipeline?.drain();
+		pipeline?.dispose();
+		database?.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("ordinary factual notes beginning with Silent or No reply remain deliverable", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-deliver-ordinary-prefix-"));
+	let database: Store | undefined;
+	let pipeline: MonitorPropagator | undefined;
+	try {
+		const ctx = await openPipeline(directory, (prompt) =>
+			JSON.stringify(
+				eventsFromPrompt(prompt).map(({ eventId, payload }) => ({
+					eventId,
+					note: (payload as { note: string }).note,
+					deliver: true,
+				})),
+			),
+		);
+		database = ctx.database;
+		pipeline = ctx.propagator;
+		const monitor = ctx.registry.add({
+			name: "deliver-ordinary-prefix",
+			trigger: { kind: "cron", schedule: "*/5 * * * *" },
+			eventTypes: ["ordinary.prefix"],
+			burstPolicy: "serialize",
+			channelTarget: { origin: target },
+		});
+		const silentNote = "Silent install completed; tests green.";
+		const noReplyNote = "No reply from upstream after 10 minutes; retrying.";
+		const firstId = await pipeline.submitAwaitable(monitor.monitorId, "ordinary.prefix", { note: silentNote });
+		const secondId = await pipeline.submitAwaitable(monitor.monitorId, "ordinary.prefix", { note: noReplyNote });
+		expect(stage(database, firstId)).toBe("authored");
+		expect(stage(database, secondId)).toBe("authored");
+		expect(database.monitors.authoredOutput(firstId)).toBe(silentNote);
+		expect(database.monitors.authoredOutput(secondId)).toBe(noReplyNote);
+		expect(outboxTexts(database)).toEqual([silentNote, noReplyNote]);
+		expect(ctx.delivered.map((payload) => payload.text)).toEqual([silentNote, noReplyNote]);
 	} finally {
 		await pipeline?.drain();
 		pipeline?.dispose();
@@ -523,7 +564,9 @@ test("upgrade recovery applies the base note rule to a completed pre-74 saved op
 			silent: crypto.randomUUID(),
 			override: crypto.randomUUID(),
 			silentOverride: crypto.randomUUID(),
+			longSilent: crypto.randomUUID(),
 		};
+		const longSilentNote = `Legacy long finding. `.repeat(30) + "[SILENT]";
 		const sessionId = "legacy-operation-session";
 		const opRef = "gw-m-legacy-operation";
 		fresh.transaction((tx) => {
@@ -542,7 +585,7 @@ test("upgrade recovery applies the base note rule to a completed pre-74 saved op
 		const pointer = JSON.stringify({
 			sessionId,
 			opRef,
-			eventIds: [ids.send, ids.silent, ids.override, ids.silentOverride],
+			eventIds: [ids.send, ids.silent, ids.override, ids.silentOverride, ids.longSilent],
 		});
 		for (const id of Object.values(ids)) fresh.core.metaSet(`monitor_authoring_turn:${id}`, pointer);
 		fresh.close();
@@ -579,6 +622,7 @@ test("upgrade recovery applies the base note rule to a completed pre-74 saved op
 					deliver: false,
 				},
 				{ eventId: ids.silentOverride, note: "[SILENT]", deliver: true },
+				{ eventId: ids.longSilent, note: longSilentNote },
 			]),
 		);
 		const delivered: ChatMessagePayload[] = [];
@@ -598,14 +642,18 @@ test("upgrade recovery applies the base note rule to a completed pre-74 saved op
 		expect(stage(database, ids.silent)).toBe("authored_no_delivery");
 		expect(stage(database, ids.override)).toBe("authored");
 		expect(stage(database, ids.silentOverride)).toBe("authored_no_delivery");
+		expect(stage(database, ids.longSilent)).toBe("authored_no_delivery");
+		expect(Buffer.byteLength(longSilentNote, "utf8")).toBeGreaterThan(384);
 		expect(database.monitors.authoredOutput(ids.send)).toBe("Legacy upgrade finding.");
 		expect(database.monitors.authoredOutput(ids.silent)).toBe("[SILENT]");
 		expect(database.monitors.authoredOutput(ids.override)).toBe("Legacy unexpected deliver field finding.");
 		expect(database.monitors.authoredOutput(ids.silentOverride)).toBe("[SILENT]");
+		expect(database.monitors.authoredOutput(ids.longSilent)).toBe(longSilentNote);
 		expect(database.monitors.authoredDeliver(ids.send)).toBe(true);
 		expect(database.monitors.authoredDeliver(ids.silent)).toBe(false);
 		expect(database.monitors.authoredDeliver(ids.override)).toBe(true);
 		expect(database.monitors.authoredDeliver(ids.silentOverride)).toBe(false);
+		expect(database.monitors.authoredDeliver(ids.longSilent)).toBe(false);
 		expect(outboxTexts(database)).toEqual(["Legacy upgrade finding.\nLegacy unexpected deliver field finding."]);
 		expect(delivered.map((payload) => payload.text)).toEqual([
 			"Legacy upgrade finding.\nLegacy unexpected deliver field finding.",
@@ -863,6 +911,29 @@ test.each([
 		"deliver false with a closing NO REPLY marker",
 		(eventId: string) => [{ eventId, note: "Checked everything.\n\n[NO REPLY]", deliver: false }],
 	],
+	[
+		"deliver true with a leading SILENT marker followed by prose",
+		(eventId: string) => [{ eventId, note: "[SILENT] Build finished; all checks green.", deliver: true }],
+	],
+	[
+		"deliver false with a leading SILENT marker followed by prose",
+		(eventId: string) => [{ eventId, note: "[SILENT] Checked every queue; no change.", deliver: false }],
+	],
+	[
+		"deliver true with a leading NO_REPLY marker followed by prose",
+		(eventId: string) => [{ eventId, note: "[NO_REPLY] Deploy still pending.", deliver: true }],
+	],
+	[
+		"deliver true with a note over the UTF-8 byte budget",
+		(eventId: string) => {
+			const cap = (propagateModule as { MAX_AUTHORING_NOTE_BYTES?: number }).MAX_AUTHORING_NOTE_BYTES ?? 0;
+			return [{ eventId, note: "a".repeat(cap + 1), deliver: true }];
+		},
+	],
+	[
+		"deliver true with a note whose escaped JSON exceeds the entry byte budget",
+		(eventId: string) => [{ eventId, note: "a\n".repeat(150), deliver: true }],
+	],
 ])("rejects invalid authoring answer: %s without delivery or persistence", async (_label, makeEntry) => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-deliver-invalid-"));
 	let database: Store | undefined;
@@ -898,16 +969,147 @@ test.each([
 });
 
 test("the worst-case authoring response at MAX_BURST_EVENTS_PER_TURN fits the 16 KiB protocol ceiling", () => {
-	const cap = (propagateModule as { MAX_BURST_EVENTS_PER_TURN?: number }).MAX_BURST_EVENTS_PER_TURN;
+	const constants = propagateModule as {
+		MAX_BURST_EVENTS_PER_TURN?: number;
+		MAX_AUTHORING_NOTE_BYTES?: number;
+		MAX_AUTHORING_ENTRY_BYTES?: number;
+		MAX_CHANGE_ONLY_BURST_EVENTS_PER_TURN?: number;
+		MAX_CHANGE_ONLY_AUTHORING_ENTRY_BYTES?: number;
+		MONITOR_AUTHORING_RESULT_MAX_BYTES?: number;
+	};
+	const cap = constants.MAX_BURST_EVENTS_PER_TURN ?? 0;
+	const noteCap = constants.MAX_AUTHORING_NOTE_BYTES ?? 0;
+	const entryCap = constants.MAX_AUTHORING_ENTRY_BYTES ?? 0;
+	const changeCap = constants.MAX_CHANGE_ONLY_BURST_EVENTS_PER_TURN ?? 0;
+	const changeEntryCap = constants.MAX_CHANGE_ONLY_AUTHORING_ENTRY_BYTES ?? 0;
+	const ceiling = constants.MONITOR_AUTHORING_RESULT_MAX_BYTES ?? 0;
 	expect(cap).toBeGreaterThan(0);
+	expect(noteCap).toBeGreaterThanOrEqual(328);
+	expect(entryCap).toBeGreaterThan(0);
+	expect(changeCap).toBeGreaterThan(0);
+	expect(changeEntryCap).toBeGreaterThan(0);
+	expect(ceiling).toBe(16 * 1024);
 	const uuid = "00000000-0000-0000-0000-000000000000";
-	// Worst compact entry: full UUID, an 8-byte note (same as the previous
-	// "[SILENT]" budget), and the longer boolean spelling "false".
-	const responseFor = (count: number) =>
-		JSON.stringify(Array.from({ length: count }, () => ({ eventId: uuid, note: "recorded", deliver: false })));
-	expect(Buffer.byteLength(responseFor(cap!), "utf8")).toBeLessThanOrEqual(16 * 1024);
-	// The old 200-event limit no longer fits once the required boolean is present.
-	expect(Buffer.byteLength(responseFor(200), "utf8")).toBeGreaterThan(16 * 1024);
-	// At least two bytes per entry remain for separators/pretty formatting.
-	expect(16 * 1024 - Buffer.byteLength(responseFor(cap!), "utf8")).toBeGreaterThanOrEqual(cap! * 2);
+	const responseFor = (count: number, note: string) =>
+		JSON.stringify(Array.from({ length: count }, () => ({ eventId: uuid, note, deliver: false })));
+	// Long notes at the maximum batch still fit; the old 160-entry/200-entry
+	// responses with ordinary short notes exceeded the cap once deliver existed.
+	expect(Buffer.byteLength(responseFor(cap, "x".repeat(30)), "utf8")).toBeLessThanOrEqual(ceiling);
+	expect(Buffer.byteLength(responseFor(cap, "x".repeat(noteCap)), "utf8")).toBeLessThanOrEqual(ceiling);
+	// A maximum-size multi-line note with JSON escaping still fits the entry and
+	// response budgets when its serialized entry stays under the disclosed cap.
+	const escapedNote = `x${"\n".repeat(30)}${"y".repeat(noteCap - 31)}`;
+	expect(Buffer.byteLength(escapedNote, "utf8")).toBe(noteCap);
+	const escapedEntry = JSON.stringify({ eventId: uuid, note: escapedNote, deliver: false });
+	expect(Buffer.byteLength(escapedEntry, "utf8")).toBeLessThanOrEqual(entryCap);
+	expect(
+		Buffer.byteLength(
+			JSON.stringify(Array.from({ length: cap }, () => ({ eventId: uuid, note: escapedNote, deliver: false }))),
+			"utf8",
+		),
+	).toBeLessThanOrEqual(ceiling);
+	expect(Buffer.byteLength(responseFor(160, "x".repeat(30)), "utf8")).toBeGreaterThan(ceiling);
+	// Deterministic serialized-byte budget: one full batch of accepted entries,
+	// plus brackets and separators, stays under the ceiling while one more does not.
+	expect(1 + cap * (entryCap + 1)).toBeLessThanOrEqual(ceiling);
+	expect(1 + (cap + 1) * (entryCap + 1)).toBeGreaterThan(ceiling);
+	expect(1 + changeCap * (changeEntryCap + 1)).toBeLessThanOrEqual(ceiling);
+	expect(1 + (changeCap + 1) * (changeEntryCap + 1)).toBeGreaterThan(ceiling);
+	// The change-only metadata limits and a maximum note still share the entry budget.
+	const metadataEntry = {
+		eventId: uuid,
+		note: "x".repeat(noteCap),
+		deliver: false,
+		factKey: "k".repeat(1024),
+		revision: "r".repeat(512),
+	};
+	expect(Buffer.byteLength(JSON.stringify(metadataEntry), "utf8")).toBeLessThanOrEqual(changeEntryCap);
+});
+
+test("a completed operation with a truncated result releases its saved pointer without re-authoring", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-deliver-truncated-"));
+	let database: Store | undefined;
+	let pipeline: MonitorPropagator | undefined;
+	try {
+		database = await Store.open(join(directory, "gateway.db"));
+		const registry = new MonitorRegistry(database);
+		const monitor = registry.add({
+			name: "truncated-result",
+			trigger: { kind: "cron", schedule: "*/5 * * * *" },
+			eventTypes: ["truncated.tick"],
+			burstPolicy: "serialize",
+			channelTarget: { origin: target },
+		});
+		const eventId = crypto.randomUUID();
+		const sessionId = "truncated-session";
+		const opRef = "gw-m-truncated";
+		const now = Date.now();
+		database.transaction((tx) => {
+			database!.monitors.eventCreate(tx, {
+				eventId,
+				monitorId: monitor.monitorId,
+				eventType: "truncated.tick",
+				payloadJson: JSON.stringify({ id: eventId }),
+				firedAt: new Date(now).toISOString(),
+			});
+			database!.monitors.eventUpdate(tx, eventId, "failed_no_retry");
+			database!.monitors.failureRecord(tx, eventId, "authoring_turn_unresolved", "unresolved");
+			database!.core.metaSet(
+				`monitor_authoring_turn:${eventId}`,
+				JSON.stringify({ sessionId, opRef, eventIds: [eventId], explicitDeliver: true }),
+			);
+		});
+		const sessionPort = sessionPortFromScript({
+			bind: async () => ({ sessionId }),
+			respond: async () => {
+				throw new Error("truncated completed operation must not re-author");
+			},
+		});
+		sessionPort.seedOperation(opRef, sessionId, "terminal_ok", "ignored");
+		sessionPort.setWorkerOutputFixture(opRef, {
+			exitCode: 0,
+			stdout: JSON.stringify({
+				ok: true,
+				result: {
+					kind: "prompt",
+					clientRef: opRef,
+					status: "terminal_ok",
+					receiptState: "present",
+					terminalAt: now + 1,
+					content: { version: 1, type: "text", text: "{", byteLength: 1, truncated: true },
+				},
+			}),
+			stderr: "",
+		});
+		pipeline = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort,
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+		});
+		await pipeline.reconcile();
+		await pipeline.drain();
+		expect(database.monitors.eventGet(eventId)?.stage).toBe("failed_no_retry");
+		expect(database.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBeUndefined();
+		expect(database.monitors.authoredOutput(eventId)).toBeUndefined();
+		expect(database.monitors.failure(eventId)?.code).toBe("authoring_result_unreadable");
+		expect(database.monitors.failure(eventId)?.detail).toContain("permanently truncated");
+		expect(database.monitors.eventSettlement(eventId)).toMatchObject({
+			outcome: "side_effects_unverified",
+			committed: false,
+			idempotencyKey: `monitor-event:${eventId}`,
+			protocolReason: "protocol_off_contract",
+		});
+		const retry = pipeline.retry(eventId);
+		expect(retry.done).toBe(false);
+		expect(retry.reason).toBe("side_effects_unverified");
+		expect(sessionPort.sendAttempts).toHaveLength(0);
+	} finally {
+		await pipeline?.drain();
+		pipeline?.dispose();
+		database?.close();
+		await rm(directory, { recursive: true, force: true });
+	}
 });

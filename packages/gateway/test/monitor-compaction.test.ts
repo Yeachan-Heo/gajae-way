@@ -2299,7 +2299,8 @@ for (const evidence of [
 ] as const) {
 	for (const restart of [false, true]) {
 		const rolled = evidence !== "incomplete body without roll";
-		test(`${rolled ? "size-tagged" : "ordinary"} ${evidence} holds through ordinary retry, exhaustion and #702 recovery${restart ? " across restart" : " in memory"}`, async () => {
+		const truncated = evidence.startsWith("incomplete body");
+		test(`${rolled ? "size-tagged" : "ordinary"} ${evidence} ${truncated ? "releases its pointer through #702 recovery" : "holds through ordinary retry, exhaustion and #702 recovery"}${restart ? " across restart" : " in memory"}`, async () => {
 			const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-tagged-output-evidence-"));
 			let active: MonitorPropagator | undefined;
 			let database: Store | undefined;
@@ -2420,8 +2421,16 @@ for (const evidence of [
 					for (let sweep = 0; sweep < 2; sweep++) {
 						await active.reconcile();
 						expect(database.monitors.eventGet(event)?.stage).toBe("failed_no_retry");
-						expect(database.core.metaGet(key)).toBe(tagged);
+						expect(database.core.metaGet(key)).toBe(truncated ? undefined : tagged);
 					}
+					expect(database.monitors.failure(event)?.code).toBe(
+						truncated ? "authoring_result_unreadable" : "authoring_turn_unresolved",
+					);
+					if (truncated)
+						expect(database.monitors.eventSettlement(event)).toMatchObject({
+							outcome: "side_effects_unverified",
+							committed: false,
+						});
 					expect(database.monitors.authoredOutput(event)).toBeUndefined();
 					expect(requests).not.toHaveBeenCalled();
 					expect(sessionPort.sendAttempts).toHaveLength(sends);
