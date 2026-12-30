@@ -854,26 +854,26 @@ await pending;
 		expect((await readdir(workspace)).filter((entry) => entry.includes(".tmp-"))).toEqual([]);
 	});
 
-	test("non-force claim preserves a destination that appears before the exclusive open", async () => {
+	test("non-force claim preserves a destination that appears before the atomic publish", async () => {
 		const root = await mkdtemp(join(tmpdir(), "gajaeway-spawn-race-root-"));
 		const home = await mkdtemp(join(tmpdir(), "gajaeway-spawn-race-home-"));
 		tempDirs.push(root, home);
 		const soulPath = join(home, "workspace/SOUL.md");
 		const fsp = await import("node:fs/promises");
-		const origOpen = fsp.open;
-		const callOrigOpen = origOpen as (...args: unknown[]) => Promise<unknown>;
+		const origLink = fsp.link;
+		const callOrigLink = origLink as (...args: unknown[]) => Promise<unknown>;
 		const origWriteFile = fsp.writeFile;
 		let injected = false;
 		mock.module("node:fs/promises", () => ({
 			...fsp,
-			open: (async (...args: unknown[]) => {
-				const [target, flags] = args;
-				if (!injected && target === soulPath && flags === "wx") {
+			link: (async (...args: unknown[]) => {
+				const [, target] = args;
+				if (!injected && target === soulPath) {
 					injected = true;
 					await origWriteFile(soulPath, "# Race Winner\n", "utf8");
 				}
-				return callOrigOpen(...args);
-			}) as typeof fsp.open,
+				return callOrigLink(...args);
+			}) as typeof fsp.link,
 		}));
 		try {
 			const res = await runSpawn(["--scan-dir", root, "--lang", "en"], {
@@ -886,7 +886,115 @@ await pending;
 			expect(res.skipped).toContain(soulPath);
 			expect(res.written).not.toContain(soulPath);
 			expect(await readFile(soulPath, "utf8")).toBe("# Race Winner\n");
+			expect((await readdir(join(home, "workspace"))).filter((entry) => entry.includes(".tmp-"))).toEqual([]);
 		} finally {
+			mock.restore();
+		}
+	});
+
+	test("a process killed between persona content creation and atomic publish leaves the final path absent", async () => {
+		const root = await mkdtemp(join(tmpdir(), "gajaeway-spawn-kill-root-"));
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-spawn-kill-home-"));
+		tempDirs.push(root, home);
+		const workspace = join(home, "workspace");
+		const soulPath = join(workspace, "SOUL.md");
+		const script = `
+import { mock } from "bun:test";
+const fsp = await import("node:fs/promises");
+const origWriteFile = fsp.writeFile;
+const soulPath = ${JSON.stringify(soulPath)};
+mock.module("node:fs/promises", () => ({
+  ...fsp,
+  writeFile: async (...args) => {
+    const [target] = args;
+    if (typeof target === "string" && target.startsWith(soulPath + ".tmp-")) {
+      await origWriteFile(...args);
+      process.kill(process.pid, "SIGKILL");
+      await new Promise(() => {});
+    }
+    return origWriteFile(...args);
+  },
+}));
+const { runSpawn } = await import(${JSON.stringify(join(import.meta.dir, "../src/spawn.ts"))});
+await runSpawn(["--scan-dir", ${JSON.stringify(root)}, "--lang", "en"], {
+  home: ${JSON.stringify(home)},
+  env: process.env,
+  runCommand: async () => ({ exitCode: 1, stdout: "" }),
+  log: () => {},
+});
+`;
+		const child = Bun.spawn([process.execPath, "-e", script], {
+			cwd: join(import.meta.dir, ".."),
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "pipe",
+			env: isolatedEnv(home),
+		});
+		const [exitCode, stdout, stderr] = await Promise.all([
+			child.exited,
+			new Response(child.stdout).text(),
+			new Response(child.stderr).text(),
+		]);
+		expect(stderr).toBe("");
+		expect(stdout).toBe("");
+		expect(exitCode === 0 && child.signalCode === null).toBe(false);
+		await expect(lstat(soulPath)).rejects.toThrow();
+		const crashTemps = (await readdir(workspace)).filter((entry) => entry.startsWith("SOUL.md.tmp-"));
+		expect(crashTemps.length).toBeGreaterThan(0);
+
+		const retry = await runSpawn(["--scan-dir", root, "--lang", "en"], {
+			home,
+			env: isolatedEnv(home),
+			runCommand: async () => ({ exitCode: 1, stdout: "" }),
+			log: () => {},
+		});
+		expect(retry.written).toContain(soulPath);
+		expect(await readFile(soulPath, "utf8")).toBe(renderSoulMarkdown(retry.profile));
+		const afterRetry = await readdir(workspace);
+		expect(afterRetry.filter((entry) => entry.includes(".tmp-")).length).toBe(crashTemps.length);
+	});
+
+	test("fails with a clear escaped SetupError when hard-link publish is unsupported", async () => {
+		const fsp = await import("node:fs/promises");
+		const origLink = fsp.link;
+		const callOrigLink = origLink as (...args: unknown[]) => Promise<unknown>;
+		let unsupportedCode: string | undefined;
+		mock.module("node:fs/promises", () => ({
+			...fsp,
+			link: (async (...args: unknown[]) => {
+				if (unsupportedCode !== undefined) {
+					const error = new Error("simulated unsupported hard link") as NodeJS.ErrnoException;
+					error.code = unsupportedCode;
+					throw error;
+				}
+				return callOrigLink(...args);
+			}) as typeof fsp.link,
+		}));
+		try {
+			for (const code of ["EPERM", "ENOTSUP", "EOPNOTSUPP"]) {
+				unsupportedCode = code;
+				const root = await mkdtemp(join(tmpdir(), `gajaeway-spawn-link-${code}-root-`));
+				tempDirs.push(root);
+				const home = join(root, "home\ncontrol");
+				const workspace = join(home, "workspace");
+				const soulPath = join(workspace, "SOUL.md");
+				const err = await runSpawn(["--scan-dir", root, "--lang", "en"], {
+					home,
+					env: isolatedEnv(home),
+					runCommand: successCommand({}),
+					log: () => {},
+				}).catch((caught: unknown) => caught);
+				expect(err).toBeInstanceOf(SetupError);
+				const message = (err as Error).message;
+				expect(message).toContain("hard links are not supported");
+				expect(message).toContain(code);
+				expect(message).toContain("home\\u000acontrol");
+				expect(message).not.toContain("home\ncontrol");
+				await expect(lstat(soulPath)).rejects.toThrow();
+				expect((await readdir(workspace)).filter((entry) => entry.includes(".tmp-"))).toEqual([]);
+			}
+		} finally {
+			unsupportedCode = undefined;
 			mock.restore();
 		}
 	});
@@ -898,8 +1006,8 @@ await pending;
 		const workspace = join(home, "workspace");
 		const soulPath = join(workspace, "SOUL.md");
 		const fsp = await import("node:fs/promises");
-		const origOpen = fsp.open;
-		const callOrigOpen = origOpen as (...args: unknown[]) => Promise<unknown>;
+		const origLink = fsp.link;
+		const callOrigLink = origLink as (...args: unknown[]) => Promise<unknown>;
 		let releaseBarrier: (() => void) | undefined;
 		const barrier = new Promise<void>((resolve) => {
 			releaseBarrier = resolve;
@@ -913,15 +1021,15 @@ await pending;
 		let arrived = 0;
 		mock.module("node:fs/promises", () => ({
 			...fsp,
-			open: (async (...args: unknown[]) => {
-				const [target, flags] = args;
-				if (target === soulPath && flags === "wx") {
+			link: (async (...args: unknown[]) => {
+				const [, target] = args;
+				if (target === soulPath) {
 					arrived++;
 					if (arrived === 2) releaseBarrier?.();
 					await gate;
 				}
-				return callOrigOpen(...args);
-			}) as typeof fsp.open,
+				return callOrigLink(...args);
+			}) as typeof fsp.link,
 		}));
 		try {
 			const options = {
@@ -956,42 +1064,27 @@ await pending;
 		}
 	});
 
-	test("a write failure after creation leaves no partial persona file and allows a retry", async () => {
+	test("a write failure during temporary persona write leaves no partial persona file and allows a retry", async () => {
 		const root = await mkdtemp(join(tmpdir(), "gajaeway-spawn-write-fail-root-"));
 		const home = await mkdtemp(join(tmpdir(), "gajaeway-spawn-write-fail-home-"));
 		tempDirs.push(root, home);
 		const workspace = join(home, "workspace");
 		const soulPath = join(workspace, "SOUL.md");
 		const fsp = await import("node:fs/promises");
-		const origOpen = fsp.open;
-		const callOrigOpen = origOpen as (...args: unknown[]) => Promise<unknown>;
-		let opened = false;
-		let closed = false;
-		let failNextWrite = true;
+		const origWriteFile = fsp.writeFile;
+		const callOrigWriteFile = origWriteFile as (...args: unknown[]) => Promise<unknown>;
+		let failed = false;
 		mock.module("node:fs/promises", () => ({
 			...fsp,
-			open: (async (...args: unknown[]) => {
-				const [target, flags] = args;
-				if (target === soulPath && flags === "wx" && failNextWrite) {
-					failNextWrite = false;
-					opened = true;
-					const real = (await callOrigOpen(...args)) as {
-						chmod: (mode: number) => Promise<void>;
-						close: () => Promise<void>;
-					};
-					return {
-						writeFile: async () => {
-							throw new Error("simulated persona write failure");
-						},
-						chmod: (mode: number) => real.chmod(mode),
-						close: async () => {
-							closed = true;
-							await real.close();
-						},
-					};
+			writeFile: (async (...args: unknown[]) => {
+				const [target] = args;
+				if (!failed && typeof target === "string" && target.startsWith(`${soulPath}.tmp-`)) {
+					failed = true;
+					await callOrigWriteFile(target, "partial persona", "utf8");
+					throw new Error("simulated persona write failure");
 				}
-				return callOrigOpen(...args);
-			}) as typeof fsp.open,
+				return callOrigWriteFile(...args);
+			}) as typeof fsp.writeFile,
 		}));
 		try {
 			const err = await runSpawn(["--scan-dir", root, "--lang", "en"], {
@@ -1001,9 +1094,8 @@ await pending;
 				log: () => {},
 			}).catch((caught: unknown) => caught);
 			expect(err).toBeInstanceOf(SetupError);
-			expect((err as Error).message).toContain("cannot create ");
-			expect(opened).toBe(true);
-			expect(closed).toBe(true);
+			expect((err as Error).message).toContain("cannot write temporary file for ");
+			expect(failed).toBe(true);
 			const entries = await readdir(workspace);
 			expect(entries).not.toContain("SOUL.md");
 			expect(entries.filter((entry) => entry.includes(".tmp-"))).toEqual([]);
@@ -1016,8 +1108,7 @@ await pending;
 			expect(retry.written).toContain(soulPath);
 			const afterRetry = await readdir(workspace);
 			expect(afterRetry.filter((entry) => entry.includes(".tmp-"))).toEqual([]);
-			const soul = await readFile(soulPath, "utf8");
-			expect(soul.length).toBeGreaterThan(0);
+			expect(await readFile(soulPath, "utf8")).toBe(renderSoulMarkdown(retry.profile));
 		} finally {
 			mock.restore();
 		}
