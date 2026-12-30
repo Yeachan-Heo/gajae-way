@@ -1400,6 +1400,11 @@ export interface WorkDisposition {
 	readonly evidence: string;
 	readonly at: string;
 	readonly priorState: "awaiting_operator";
+	/**
+	 * Present only when a local operator disposed a disowned session with
+	 * `acceptUnprovenExit`; execution end was not proven. Absent when proof exists.
+	 */
+	readonly executionEndUnproven?: true;
 }
 /**
  * Dispose an unbound `awaiting_operator` obligation with an ended attempt.
@@ -1416,6 +1421,11 @@ export interface WorkDisposeParams {
 	readonly key: string;
 	readonly callerSessionId?: string;
 	readonly dryRun?: boolean;
+	/**
+	 * Local-operator-only explicit override for a disowned session with unknown
+	 * liveness. Records an unproven execution-end disposition instead of refusing.
+	 */
+	readonly acceptUnprovenExit?: boolean;
 }
 export interface WorkDisposeResult {
 	readonly jobId: string;

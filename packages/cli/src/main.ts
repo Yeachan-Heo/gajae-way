@@ -1835,12 +1835,17 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 					const values: Record<string, string> = {};
 					let dryRun = false;
 					const disposeUsage =
-						"usage: gajaeway work dispose <name> --op-ref REF --reason TEXT --evidence REF --key KEY [--dry-run]";
+						"usage: gajaeway work dispose <name> --op-ref REF --reason TEXT --evidence REF --key KEY [--dry-run] [--accept-unproven-exit]";
 					if (!name || name.startsWith("--")) throw new Error(disposeUsage);
+					let acceptUnprovenExit = false;
 					for (let i = 0; i < flags.length; i++) {
 						const flag = flags[i];
 						if (flag === "--dry-run" && !dryRun) {
 							dryRun = true;
+							continue;
+						}
+						if (flag === "--accept-unproven-exit" && !acceptUnprovenExit) {
+							acceptUnprovenExit = true;
 							continue;
 						}
 						const value = flags[i + 1];
@@ -1871,6 +1876,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 							evidence,
 							key,
 							dryRun,
+							...(acceptUnprovenExit ? { acceptUnprovenExit: true } : {}),
 							...(callerSessionId ? { callerSessionId } : {}),
 						});
 						console.log(JSON.stringify(result, null, 2));

@@ -3242,8 +3242,11 @@ export class WorkLaneManager {
 				throw new ProtocolError("invalid_params", `work.dispose requires ${field} (1-2048 characters)`);
 		if (input.dryRun !== undefined && typeof input.dryRun !== "boolean")
 			throw new ProtocolError("invalid_params", "dryRun must be boolean");
+		if (input.acceptUnprovenExit !== undefined && typeof input.acceptUnprovenExit !== "boolean")
+			throw new ProtocolError("invalid_params", "acceptUnprovenExit must be boolean");
 		if (input.callerSessionId !== undefined && (typeof input.callerSessionId !== "string" || !input.callerSessionId))
 			throw new ProtocolError("unauthorized", "invalid caller session");
+		const acceptUnprovenExit = input.acceptUnprovenExit === true;
 		const opRef = input.opRef as string;
 		const key = input.key as string;
 		const reason = (input.reason as string).trim();
@@ -3253,6 +3256,8 @@ export class WorkLaneManager {
 			this.#live();
 			const authorize = () => this.#authorizeWorkOperator(input.callerSessionId as string | undefined, name);
 			const actor = authorize();
+			if (acceptUnprovenExit && actor !== "local-operator")
+				throw new ProtocolError("unauthorized", "work.dispose acceptUnprovenExit requires the local operator");
 			const validate = () => {
 				const job = this.#job(name, true)!;
 				if (job.attempts.at(-1)?.opRef !== opRef) throw new ProtocolError("invalid_params", "dispose attempt changed");
@@ -3283,6 +3288,7 @@ export class WorkLaneManager {
 				return job;
 			};
 			let job = validate();
+			let unprovenExit = false;
 			if (!job.disposition) {
 				const attempt = job.attempts.at(-1)!;
 				const monitorCaller = isMonitorOriginKey(actor);
@@ -3352,7 +3358,26 @@ export class WorkLaneManager {
 					// live:false while the OS process is still alive. Require OS-PID
 					// host-exit evidence when no correlated terminal receipt exists.
 					const processExited = monitorCaller ? await hostExited() : proven || (await hostExited());
-					if (!processExited) throw new ProtocolError("invalid_params", "dispose execution end unproven");
+					if (!processExited) {
+						const disownedOverride =
+							acceptUnprovenExit &&
+							actor === "local-operator" &&
+							!operationLive &&
+							live !== undefined &&
+							live.live === undefined &&
+							live.disowned === true &&
+							live.unprovenDead !== true;
+						if (!disownedOverride) {
+							const disowned = live?.live === undefined && live?.disowned === true && live.unprovenDead !== true;
+							throw new ProtocolError(
+								"invalid_params",
+								disowned
+									? "dispose execution end unproven: session is disowned by the broker; local operator may retry with acceptUnprovenExit"
+									: "dispose execution end unproven",
+							);
+						}
+						unprovenExit = true;
+					}
 				}
 			}
 			// No await between revalidation and the journaled write; rollback covers both state and audit.
@@ -3368,6 +3393,7 @@ export class WorkLaneManager {
 					evidence,
 					at: this.#at(),
 					priorState: "awaiting_operator" as const,
+					...(unprovenExit ? { executionEndUnproven: true as const } : {}),
 				};
 				if (input.dryRun !== true) {
 					if (!job.disposition)

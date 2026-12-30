@@ -2535,6 +2535,41 @@ describe("work operator commands", () => {
 		expect(output.closed).toBe(true);
 	});
 
+	test("work dispose accepts --accept-unproven-exit for local operator disposition", async () => {
+		const output = await run(
+			[
+				"dispose",
+				"fix",
+				"--op-ref",
+				"op-exact",
+				"--reason",
+				"session gone",
+				"--evidence",
+				"review:1022",
+				"--key",
+				"decision-1",
+				"--dry-run",
+				"--accept-unproven-exit",
+			],
+			{ eligible: true, dryRun: true },
+		);
+		expect(output.requests).toEqual([
+			{
+				verb: "work.dispose",
+				params: {
+					name: "fix",
+					opRef: "op-exact",
+					reason: "session gone",
+					evidence: "review:1022",
+					key: "decision-1",
+					dryRun: true,
+					acceptUnprovenExit: true,
+				},
+			},
+		]);
+		expect(output.closed).toBe(true);
+	});
+
 	test("work dispose missing reason never connects", async () => {
 		const output = await run(
 			["dispose", "fix", "--op-ref", "op-exact", "--evidence", "review", "--key", "decision-1"],

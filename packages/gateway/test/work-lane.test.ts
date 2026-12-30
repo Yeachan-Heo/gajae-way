@@ -25,6 +25,7 @@ import {
 	OpRefRejectedError,
 	parseLaneJobRecord,
 } from "@gajae-gateway/subsession";
+import { RuntimeCycleProjector } from "../src/ops/cycle";
 import { GjcCliUnavailableError } from "../src/orchestrator/broker";
 import type {
 	CompletionCheckClient,
@@ -2617,7 +2618,9 @@ test("dispose dry-run leaves journal state unchanged and live bindings reject", 
 	expect(await f.manager.dispose({ ...f.params, dryRun: true })).toMatchObject({ eligible: true });
 	expect(f.db.work.projectionRows()).toEqual(before);
 	f.db.transaction((tx) => f.db.bindings.bind(tx, workSessionKey("dispose"), crypto.randomUUID()));
+	f.port.liveness = async () => ({ live: undefined, disowned: true });
 	await expect(f.manager.dispose(f.params)).rejects.toThrow();
+	await expect(f.manager.dispose({ ...f.params, acceptUnprovenExit: true })).rejects.toThrow("unbound");
 	expect(f.job("dispose").state).toBe("awaiting_operator");
 });
 
@@ -2718,8 +2721,172 @@ test("dispose rejects live uncertain operation and unknown liveness", async () =
 	f.port.liveness = async () => ({ live: undefined, disowned: false });
 	await expect(f.manager.dispose(f.params)).rejects.toThrow("unproven");
 	f.port.liveness = async () => ({ live: undefined, disowned: true });
-	await expect(f.manager.dispose(f.params)).rejects.toThrow("unproven");
+	await expect(f.manager.dispose(f.params)).rejects.toThrow("acceptUnprovenExit");
 	expect(f.job("dispose").state).toBe("awaiting_operator");
+});
+
+test("dispose local-operator acceptUnprovenExit records a disowned session without exit proof (#1022)", async () => {
+	const f = await disposableFixture();
+	f.port.status = async () => {
+		throw new Error("offline");
+	};
+	f.port.liveness = async () => ({ live: undefined, disowned: true });
+	f.port.setHostExited(f.sessionId, false);
+	await expect(f.manager.dispose({ ...f.params, acceptUnprovenExit: "true" })).rejects.toThrow(
+		"acceptUnprovenExit must be boolean",
+	);
+	await expect(f.manager.dispose({ ...f.params, acceptUnprovenExit: false })).rejects.toThrow("acceptUnprovenExit");
+	const before = f.db.work.projectionRows();
+	const dry = await f.manager.dispose({ ...f.params, acceptUnprovenExit: true, dryRun: true });
+	expect(dry).toMatchObject({
+		eligible: true,
+		dryRun: true,
+		disposition: { actor: "local-operator", executionEndUnproven: true },
+	});
+	expect(f.db.work.projectionRows()).toEqual(before);
+	expect(f.job("dispose").state).toBe("awaiting_operator");
+	await expect(f.manager.dispose(f.params)).rejects.toThrow("acceptUnprovenExit");
+	const result = await f.manager.dispose({ ...f.params, acceptUnprovenExit: true });
+	expect(result.disposition).toMatchObject({ actor: "local-operator", executionEndUnproven: true });
+	expect(f.job("dispose").state).toBe("disposed");
+	expect(f.job("dispose").disposition).toEqual(result.disposition);
+	expect((await f.manager.status({ name: "dispose" })).disposition).toEqual(result.disposition);
+	await expect(f.manager.dispose(f.params)).resolves.toMatchObject({
+		disposition: { executionEndUnproven: true },
+	});
+	await expect(f.manager.dispose({ ...f.params, acceptUnprovenExit: true })).resolves.toEqual(result);
+	await expect(f.manager.dispose({ ...f.params, acceptUnprovenExit: true, reason: "different" })).rejects.toThrow(
+		"conflicting disposition",
+	);
+	await expect(f.manager.dispose({ ...f.params, acceptUnprovenExit: true, key: "different" })).rejects.toThrow(
+		"conflicting disposition",
+	);
+	const raw = new Database(join(f.directory, "gateway.db"));
+	try {
+		raw.exec("DELETE FROM lane_jobs");
+		f.db.replayJournal();
+		expect(f.job("dispose").state).toBe("disposed");
+		expect(f.job("dispose").disposition).toEqual(result.disposition);
+		expect(f.job("dispose").disposition?.executionEndUnproven).toBe(true);
+		expect(
+			raw.query("SELECT COUNT(*) AS count FROM work_journal WHERE event_type = 'lane_job_disposed'").get(),
+		).toEqual({ count: 1 });
+	} finally {
+		raw.close();
+	}
+});
+
+test("dispose acceptUnprovenExit still refuses live, correlated operation, unprovenDead and unanswerable probes", async () => {
+	const f = await disposableFixture();
+	f.port.setHostExited(f.sessionId, false);
+	const livenessCases: Array<{
+		label: string;
+		live: { live: boolean | undefined; disowned: boolean; unprovenDead?: true };
+	}> = [
+		{ label: "live", live: { live: true, disowned: false } },
+		{ label: "live-disowned", live: { live: true, disowned: true } },
+		{ label: "unprovenDead", live: { live: undefined, disowned: false, unprovenDead: true } },
+		{ label: "unprovenDead-disowned", live: { live: undefined, disowned: true, unprovenDead: true } },
+		{ label: "unanswerable", live: { live: undefined, disowned: false } },
+	];
+	for (const entry of livenessCases) {
+		f.port.liveness = async () => entry.live;
+		f.port.status = async () => {
+			throw new Error("offline");
+		};
+		await expect(
+			f.manager.dispose({ ...f.params, acceptUnprovenExit: true }),
+			`expected refusal for ${entry.label}`,
+		).rejects.toThrow("unproven");
+		expect(f.job("dispose").state).toBe("awaiting_operator");
+	}
+	f.port.liveness = async () => ({ live: undefined, disowned: true });
+	for (const status of ["accepted", "in_flight"] as const) {
+		f.port.status = async (input) => ({
+			operationRef: input.opRef,
+			status: { status, clientRef: input.opRef },
+			summaryCompleted: false,
+		});
+		await expect(f.manager.dispose({ ...f.params, acceptUnprovenExit: true })).rejects.toThrow("unproven");
+		expect(f.job("dispose").state).toBe("awaiting_operator");
+	}
+});
+
+test("dispose acceptUnprovenExit never marks a disposition backed by real proof", async () => {
+	const dead = await disposableFixture();
+	dead.port.liveness = async () => ({ live: false, disowned: false });
+	const deadResult = await dead.manager.dispose({ ...dead.params, acceptUnprovenExit: true });
+	expect(dead.job("dispose").state).toBe("disposed");
+	expect("executionEndUnproven" in deadResult.disposition).toBe(false);
+
+	const hostExited = await disposableFixture();
+	hostExited.port.status = async () => {
+		throw new Error("offline");
+	};
+	hostExited.port.liveness = async () => ({ live: undefined, disowned: true });
+	hostExited.port.setHostExited(hostExited.sessionId, true);
+	const hostResult = await hostExited.manager.dispose({ ...hostExited.params, acceptUnprovenExit: true });
+	expect(hostExited.job("dispose").state).toBe("disposed");
+	expect("executionEndUnproven" in hostResult.disposition).toBe(false);
+
+	const terminal = await disposableFixture();
+	terminal.port.liveness = async () => ({ live: undefined, disowned: true });
+	terminal.port.status = async (input) => ({
+		operationRef: input.opRef,
+		status: {
+			status: "terminal_ok",
+			receiptState: "present",
+			clientRef: input.opRef,
+			outcome: { reason: "end_turn" },
+		},
+		summaryCompleted: true,
+	});
+	const terminalResult = await terminal.manager.dispose({ ...terminal.params, acceptUnprovenExit: true });
+	expect(terminal.job("dispose").state).toBe("disposed");
+	expect("executionEndUnproven" in terminalResult.disposition).toBe(false);
+});
+
+test("dispose acceptUnprovenExit is rejected for persona and monitor callers", async () => {
+	const persona = await disposableFixture();
+	const ownerSession = crypto.randomUUID();
+	persona.setOwnerTarget(origin);
+	persona.db.transaction((tx) => persona.db.bindings.bind(tx, originKey(origin), ownerSession));
+	persona.port.liveness = async () => ({ live: undefined, disowned: true });
+	await expect(
+		persona.manager.dispose({ ...persona.params, callerSessionId: ownerSession, acceptUnprovenExit: true }),
+	).rejects.toMatchObject({ code: "unauthorized" });
+	expect(persona.job("dispose").state).toBe("awaiting_operator");
+
+	const monitorFixture = await disposableFixture(false, {
+		name: "release",
+		repository: "https://github.com/acme/clawhip.git",
+	});
+	const monitor = createMonitorFixture(monitorFixture, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "acme/clawhip",
+	});
+	monitorFixture.port.setHostExited(monitorFixture.sessionId, true);
+	await expect(
+		monitorFixture.manager.dispose({
+			...monitorFixture.params,
+			callerSessionId: monitor.sessionId,
+			acceptUnprovenExit: true,
+		}),
+	).rejects.toMatchObject({ code: "unauthorized" });
+	expect(monitorFixture.job("release").state).toBe("awaiting_operator");
+});
+
+test("dispose of a disowned-session lane clears its stale_session_identity gate (#1022)", async () => {
+	const f = await disposableFixture();
+	f.port.liveness = async () => ({ live: undefined, disowned: true });
+	const before = new RuntimeCycleProjector(f.db, { queueDepth: 0 }).project();
+	expect(before.gates).toContain("stale_session_identity");
+	await f.manager.dispose({ ...f.params, acceptUnprovenExit: true });
+	const after = new RuntimeCycleProjector(f.db, { queueDepth: 0 }).project();
+	expect(after.gates).not.toContain("stale_session_identity");
 });
 
 test("dispose accepts a broker-deleted session as proof the attempt ended (#1022)", async () => {
@@ -4392,6 +4559,7 @@ test("dispose rejects durable pending attempt dispatch", async () => {
 		}),
 	);
 	await expect(f.manager.dispose(f.params)).rejects.toThrow("dispatch pending");
+	await expect(f.manager.dispose({ ...f.params, acceptUnprovenExit: true })).rejects.toThrow("dispatch pending");
 });
 
 test("dispose fixture batch accounts for 401 decisions and leaves 16 retained lanes untouched", async () => {

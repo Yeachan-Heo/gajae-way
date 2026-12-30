@@ -55,11 +55,13 @@ export class LaneJobError extends Error {
 /**
  * Wire/storage version of the persisted LaneJobRecord. Version 2 added the
  * optional repository identity; version 3 added the managed repository path.
- * Version 4 added private hold receipts; version 5 adds retained report
- * receipts and dispositions so v4 writers cannot silently drop them.
+ * Version 4 added private hold receipts; version 5 added retained report
+ * receipts and dispositions so v4 writers cannot silently drop them; version 6
+ * adds the explicit unproven execution-end marker on dispositions so v5
+ * writers cannot silently drop it.
  */
-export const LANE_JOB_SCHEMA_VERSION = 5 as const;
-const READABLE_LANE_JOB_SCHEMA_VERSIONS: readonly unknown[] = [1, 2, 3, 4, LANE_JOB_SCHEMA_VERSION];
+export const LANE_JOB_SCHEMA_VERSION = 6 as const;
+const READABLE_LANE_JOB_SCHEMA_VERSIONS: readonly unknown[] = [1, 2, 3, 4, 5, LANE_JOB_SCHEMA_VERSION];
 
 /** Issue #9's exact evidence vocabulary. No synonyms. */
 export type WorkEvidenceClass = "work_committed_report_lost" | "work_in_progress_uncommitted" | "no_work_produced";
@@ -209,6 +211,8 @@ export type LaneJobRecord = {
 		readonly evidence: string;
 		readonly at: string;
 		readonly priorState: "awaiting_operator";
+		/** Present only when a local operator disposed without proof that execution ended. */
+		readonly executionEndUnproven?: true;
 	};
 	readonly schemaVersion: typeof LANE_JOB_SCHEMA_VERSION;
 	/** Stable job identity: `lanejob-<laneSessionKey>`. Outlives every op. */
@@ -406,6 +410,11 @@ export function parseLaneJobRecord(raw: string): LaneJobRecord {
 				throw new LaneJobError(`invalid disposition ${key}`);
 		if (value.priorState !== "awaiting_operator" || value.opRef !== attempts.at(-1)?.opRef || !attempts.at(-1)?.endedAt)
 			throw new LaneJobError("disposition attempt mismatch");
+		if (
+			value.executionEndUnproven !== undefined &&
+			(value.executionEndUnproven !== true || value.actor !== "local-operator")
+		)
+			throw new LaneJobError("invalid disposition executionEndUnproven");
 		disposition = Object.freeze({
 			key: value.key as string,
 			opRef: value.opRef as string,
@@ -414,6 +423,7 @@ export function parseLaneJobRecord(raw: string): LaneJobRecord {
 			evidence: value.evidence as string,
 			at: assertRequiredTimestamp(value.at, "disposition.at"),
 			priorState: "awaiting_operator",
+			...(value.executionEndUnproven === true ? { executionEndUnproven: true as const } : {}),
 		});
 	}
 	if (record.state === "disposed" && !disposition) throw new LaneJobError("disposed job requires disposition");
