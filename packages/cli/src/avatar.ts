@@ -26,20 +26,18 @@ export interface AvatarOptions {
 interface Avatar {
 	readonly path: string;
 	readonly bytes: Uint8Array<ArrayBuffer>;
-	/** False when an earlier setup of this home already chose it. */
-	readonly chosenNow: boolean;
 }
 
 /** One colour per home, kept in `avatar.jpg` so the bot looks the same on every platform. */
 async function homeAvatar(home: string, random: () => number): Promise<Avatar> {
 	const path = join(home, "avatar.jpg");
 	const kept = Bun.file(path);
-	if (await kept.exists()) return { path, bytes: await kept.bytes(), chosenNow: false };
+	if (await kept.exists()) return { path, bytes: await kept.bytes() };
 	const sources = Object.values(AVATARS);
 	const source = sources[Math.floor(random() * sources.length)] ?? coral;
 	const bytes = await Bun.file(isAbsolute(source) ? source : join(import.meta.dir, source)).bytes();
 	await writePrivateFile(path, bytes);
-	return { path, bytes, chosenNow: true };
+	return { path, bytes };
 }
 
 /**
@@ -62,8 +60,7 @@ export async function giveAvatars(options: AvatarOptions): Promise<void> {
 	const { slack, discord, telegram } = tokens;
 	if (slack)
 		await attempt("slack", async () => {
-			const { path, chosenNow } = await avatar();
-			if (!chosenNow) return;
+			const { path } = await avatar();
 			// Slack lets only a separate manager app set another app's icon, so this one is by hand.
 			const appId = /^xapp-\d+-(A[A-Z0-9]+)-/.exec(slack.appToken)?.[1];
 			log(`slack: to give your bot its picture, upload ${path} under Display Information > App icon:`);

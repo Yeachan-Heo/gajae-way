@@ -73,16 +73,34 @@ test("a bot that already has a picture keeps it", async () => {
 	expect(await Bun.file(join(home, "avatar.jpg")).exists()).toBe(false);
 });
 
-test("Slack links the app's own page once; a kept avatar.jpg is reused and never replaced", async () => {
+test("Slack links the app's own page and never prints its token", async () => {
 	const slack = { botToken: "xoxb-1", appToken: "xapp-1-A0123-99-secret" };
 	await give({ slack });
 	expect(lines.join("\n")).toContain("https://api.slack.com/apps/A0123/general");
 	expect(lines.join("\n")).not.toContain("secret");
-	lines.length = 0;
-	await writeFile(join(home, "avatar.jpg"), "my own picture");
-	await give({ slack, discord: { token: DISCORD } });
+});
+
+test("Slack prints upload instructions when avatar.jpg already exists from an earlier setup", async () => {
+	await give({ discord: { token: DISCORD } });
 	expect(lines).toEqual(["discord: gave the bot its profile picture"]);
+	lines.length = 0;
+	await give({ slack: { botToken: "xoxb-1", appToken: "xapp-1-A0123-99-secret" } });
+	const output = lines.join("\n");
+	expect(output).toContain(`upload ${join(home, "avatar.jpg")} under Display Information > App icon`);
+	expect(output).toContain("https://api.slack.com/apps/A0123/general");
+	expect(output).not.toContain("secret");
+});
+
+test("a kept avatar.jpg is reused, never replaced, and still gets Slack upload instructions", async () => {
+	await writeFile(join(home, "avatar.jpg"), "my own picture");
+	await give({ slack: { botToken: "xoxb-1", appToken: "xapp-1-A0123-99-secret" }, discord: { token: DISCORD } });
+	expect(lines).toContain(
+		`slack: to give your bot its picture, upload ${join(home, "avatar.jpg")} under Display Information > App icon:`,
+	);
+	expect(lines).toContain("  https://api.slack.com/apps/A0123/general");
+	expect(lines).toContain("discord: gave the bot its profile picture");
 	expect(String(calls.at(-1)?.init.body)).toContain(Buffer.from("my own picture").toString("base64"));
+	expect(await readFile(join(home, "avatar.jpg"), "utf8")).toBe("my own picture");
 });
 
 test("a refusal is a warning without the token, not a failed setup", async () => {
