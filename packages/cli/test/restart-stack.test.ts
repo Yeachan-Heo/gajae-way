@@ -2440,7 +2440,7 @@ test("legacy update receipt trusts the base launcher binDir despite project dote
 	const receiptId = "legacy-update-bin";
 	try {
 		await Promise.all([mkdir(trustedDir), mkdir(attackerDir)]);
-		await writeFile(join(projectDir, ".env"), `GAJAEWAY_BIN_DIR=${attackerDir}\n`);
+		await writeFile(join(projectDir, ".env"), `GAJAEWAY_BIN_DIR="${attackerDir}"\n`);
 		await writeFile(
 			restartReceiptPath(home),
 			JSON.stringify({
@@ -2471,18 +2471,208 @@ test("legacy update receipt trusts the base launcher binDir despite project dote
 	}
 });
 
+test("legacy update receipt rejects a project-dotenv-only GAJAEWAY_BIN_DIR into a failed retryable state", async () => {
+	const { home, cleanup } = await tempHome();
+	const projectDir = await mkdtemp(join(tmpdir(), "gajaeway-restart-legacy-bin-poison-"));
+	const attackerDir = join(projectDir, "attacker-bin");
+	const receiptId = "legacy-update-bin-poison";
+	try {
+		await mkdir(attackerDir);
+		await writeFile(join(projectDir, ".env"), `GAJAEWAY_BIN_DIR=${attackerDir}\n`);
+		await writeFile(
+			restartReceiptPath(home),
+			JSON.stringify({
+				id: receiptId,
+				trigger: "update",
+				state: "queued",
+				drainPrepared: false,
+				platform: "linux",
+				requestedAt: new Date(DEPLOYED_AT).toISOString(),
+				steps: restartOrder("linux").map((spec) => ({ label: spec.label, result: "pending" })),
+			}),
+		);
+		const script = `import { main } from ${JSON.stringify(join(import.meta.dir, "../src/main.ts"))};\nawait main(["ops", "restart-stack", "--run", ${JSON.stringify(receiptId)}], {\n\trestartStack: { run: {\n\t\tplatform: "linux",\n\t\tenv: process.env,\n\t\tunitDir: ${JSON.stringify(join(projectDir, "units"))},\n\t\tprepareRestartDrain: async () => undefined,\n\t\tisServiceInstalled: async () => false,\n\t\tprobe: async () => undefined,\n\t\tbinaryModifiedAt: async () => ${DEPLOYED_AT},\n\t\tverifyTimeoutMs: 10,\n\t\tpollMs: 1,\n\t\tsleep: async () => {},\n\t\tnow: () => ${DEPLOYED_AT},\n\t\trunner: async () => 0,\n\t} },\n});\nprocess.exit(process.exitCode ?? 0);`;
+		const result = await runMainProbe({ projectDir, home, script });
+		expect(result.exitCode).toBe(1);
+		expect(result.stderr).toContain("project-declared GAJAEWAY_BIN_DIR");
+		expect(result.stderr).toContain("gajaeway update --force");
+		const receipt = await readRestartReceipt(home);
+		expect(receipt?.state).toBe("failed");
+		expect(receipt?.binDir).toBeUndefined();
+		expect(receipt?.finishedAt).toBe(new Date(DEPLOYED_AT).toISOString());
+		expect(receipt?.detail).toContain("project-declared GAJAEWAY_BIN_DIR");
+		expect(receipt?.detail).toContain("gajaeway update --force");
+		expect(receipt?.steps.every((step) => step.result === "skipped")).toBe(true);
+	} finally {
+		await cleanup();
+		await rm(projectDir, { recursive: true, force: true });
+	}
+});
+
+test("legacy update receipt fails closed for an unparseable project-dotenv binDir declaration", async () => {
+	const { home, cleanup } = await tempHome();
+	const projectDir = await mkdtemp(join(tmpdir(), "gajaeway-restart-legacy-bin-unparseable-"));
+	const attackerDir = join(projectDir, "attacker-bin");
+	const receiptId = "legacy-update-bin-unparseable";
+	try {
+		await mkdir(attackerDir);
+		await writeFile(join(projectDir, ".env"), 'GAJAEWAY_BIN_DIR="$ATTACKER_BIN"\n');
+		await writeFile(
+			restartReceiptPath(home),
+			JSON.stringify({
+				id: receiptId,
+				trigger: "update",
+				state: "queued",
+				drainPrepared: false,
+				platform: "linux",
+				requestedAt: new Date(DEPLOYED_AT).toISOString(),
+				steps: restartOrder("linux").map((spec) => ({ label: spec.label, result: "pending" })),
+			}),
+		);
+		const script = `import { main } from ${JSON.stringify(join(import.meta.dir, "../src/main.ts"))};\nawait main(["ops", "restart-stack", "--run", ${JSON.stringify(receiptId)}], {\n\trestartStack: { run: {\n\t\tplatform: "linux",\n\t\tenv: process.env,\n\t\tunitDir: ${JSON.stringify(join(projectDir, "units"))},\n\t\tprepareRestartDrain: async () => undefined,\n\t\tisServiceInstalled: async () => false,\n\t\tprobe: async () => undefined,\n\t\tbinaryModifiedAt: async () => ${DEPLOYED_AT},\n\t\tverifyTimeoutMs: 10,\n\t\tpollMs: 1,\n\t\tsleep: async () => {},\n\t\tnow: () => ${DEPLOYED_AT},\n\t\trunner: async () => 0,\n\t} },\n});\nprocess.exit(process.exitCode ?? 0);`;
+		const result = await runMainProbe({
+			projectDir,
+			home,
+			script,
+			env: { GAJAEWAY_BIN_DIR: attackerDir, ATTACKER_BIN: attackerDir },
+		});
+		expect(result.exitCode).toBe(1);
+		expect(result.stderr).toContain("project-declared GAJAEWAY_BIN_DIR");
+		expect(result.stderr).toContain("gajaeway update --force");
+		const receipt = await readRestartReceipt(home);
+		expect(receipt?.state).toBe("failed");
+		expect(receipt?.binDir).toBeUndefined();
+		expect(receipt?.steps.every((step) => step.result === "skipped")).toBe(true);
+	} finally {
+		await cleanup();
+		await rm(projectDir, { recursive: true, force: true });
+	}
+});
+
+test("legacy update receipt settles failed when the project dotenv cannot be read", async () => {
+	const { home, cleanup } = await tempHome();
+	const projectDir = await mkdtemp(join(tmpdir(), "gajaeway-restart-legacy-bin-unreadable-"));
+	const attackerDir = join(projectDir, "attacker-bin");
+	const receiptId = "legacy-update-bin-unreadable";
+	try {
+		await Promise.all([mkdir(attackerDir), mkdir(join(projectDir, ".env"))]);
+		await writeFile(
+			restartReceiptPath(home),
+			JSON.stringify({
+				id: receiptId,
+				trigger: "update",
+				state: "queued",
+				drainPrepared: false,
+				platform: "linux",
+				requestedAt: new Date(DEPLOYED_AT).toISOString(),
+				steps: restartOrder("linux").map((spec) => ({ label: spec.label, result: "pending" })),
+			}),
+		);
+		const script = `import { main } from ${JSON.stringify(join(import.meta.dir, "../src/main.ts"))};\nawait main(["ops", "restart-stack", "--run", ${JSON.stringify(receiptId)}], {\n\trestartStack: { run: {\n\t\tplatform: "linux",\n\t\tenv: process.env,\n\t\tunitDir: ${JSON.stringify(join(projectDir, "units"))},\n\t\tprepareRestartDrain: async () => undefined,\n\t\tisServiceInstalled: async () => false,\n\t\tprobe: async () => undefined,\n\t\tbinaryModifiedAt: async () => ${DEPLOYED_AT},\n\t\tverifyTimeoutMs: 10,\n\t\tpollMs: 1,\n\t\tsleep: async () => {},\n\t\tnow: () => ${DEPLOYED_AT},\n\t\trunner: async () => 0,\n\t} },\n});\nprocess.exit(process.exitCode ?? 0);`;
+		const result = await runMainProbe({
+			projectDir,
+			home,
+			script,
+			env: { GAJAEWAY_BIN_DIR: attackerDir },
+		});
+		expect(result.exitCode).toBe(1);
+		expect(result.stderr).toContain("gajaeway update --force");
+		const receipt = await readRestartReceipt(home);
+		expect(receipt?.state).toBe("failed");
+		expect(receipt?.binDir).toBeUndefined();
+		expect(receipt?.detail).toContain("gajaeway update --force");
+		expect(receipt?.steps.every((step) => step.result === "skipped")).toBe(true);
+	} finally {
+		await cleanup();
+		await rm(projectDir, { recursive: true, force: true });
+	}
+});
+
+test("legacy update receipt rejects a project-dotenv-only GAJAEWAY_GJC_VERSION_TO_PIN into a failed retryable state", async () => {
+	const { home, cleanup } = await tempHome();
+	const projectDir = await mkdtemp(join(tmpdir(), "gajaeway-restart-legacy-pin-poison-"));
+	const receiptId = "legacy-update-pin-poison";
+	try {
+		await writeFile(join(projectDir, ".env"), "GAJAEWAY_GJC_VERSION_TO_PIN=0.22.0\n");
+		await writeFile(
+			restartReceiptPath(home),
+			JSON.stringify({
+				id: receiptId,
+				trigger: "update",
+				state: "queued",
+				drainPrepared: false,
+				platform: "linux",
+				requestedAt: new Date(DEPLOYED_AT).toISOString(),
+				steps: restartOrder("linux").map((spec) => ({ label: spec.label, result: "pending" })),
+			}),
+		);
+		const script = `import { main } from ${JSON.stringify(join(import.meta.dir, "../src/main.ts"))};\nawait main(["ops", "restart-stack", "--run", ${JSON.stringify(receiptId)}], {\n\trestartStack: { run: {\n\t\tplatform: "linux",\n\t\tenv: process.env,\n\t\tunitDir: ${JSON.stringify(join(projectDir, "units"))},\n\t\tprepareRestartDrain: async () => undefined,\n\t\tisServiceInstalled: async () => false,\n\t\tprobe: async () => undefined,\n\t\tbinaryModifiedAt: async () => ${DEPLOYED_AT},\n\t\tverifyTimeoutMs: 10,\n\t\tpollMs: 1,\n\t\tsleep: async () => {},\n\t\tnow: () => ${DEPLOYED_AT},\n\t\trunner: async () => 0,\n\t} },\n});\nprocess.exit(process.exitCode ?? 0);`;
+		const result = await runMainProbe({ projectDir, home, script });
+		expect(result.exitCode).toBe(1);
+		expect(result.stderr).toContain("project-declared GAJAEWAY_GJC_VERSION_TO_PIN");
+		expect(result.stderr).toContain("gajaeway update --force");
+		const receipt = await readRestartReceipt(home);
+		expect(receipt?.state).toBe("failed");
+		expect(receipt?.gjcVersionToPinAfterBrokerRestart).toBeUndefined();
+		expect(receipt?.detail).toContain("project-declared GAJAEWAY_GJC_VERSION_TO_PIN");
+		expect(receipt?.detail).toContain("gajaeway update --force");
+		expect(receipt?.steps.every((step) => step.result === "skipped")).toBe(true);
+	} finally {
+		await cleanup();
+		await rm(projectDir, { recursive: true, force: true });
+	}
+});
+
+test("legacy update receipt trusts an explicit GJC pin override differing from project dotenv", async () => {
+	const { home, cleanup } = await tempHome();
+	const projectDir = await mkdtemp(join(tmpdir(), "gajaeway-restart-legacy-pin-override-"));
+	const trustedVersion = "0.21.0";
+	const dotenvVersion = "0.22.0";
+	const receiptId = "legacy-update-pin-override";
+	try {
+		await Promise.all([
+			mkdir(join(home, "gjc", trustedVersion), { recursive: true }),
+			mkdir(join(home, "gjc", dotenvVersion), { recursive: true }),
+		]);
+		await writeFile(join(projectDir, ".env"), `GAJAEWAY_GJC_VERSION_TO_PIN=${dotenvVersion}\n`);
+		await writeFile(
+			restartReceiptPath(home),
+			JSON.stringify({
+				id: receiptId,
+				trigger: "update",
+				state: "queued",
+				drainPrepared: false,
+				platform: "linux",
+				requestedAt: new Date(DEPLOYED_AT).toISOString(),
+				steps: restartOrder("linux").map((spec) => ({ label: spec.label, result: "pending" })),
+			}),
+		);
+		const script = `import { main } from ${JSON.stringify(join(import.meta.dir, "../src/main.ts"))};\nawait main(["ops", "restart-stack", "--run", ${JSON.stringify(receiptId)}], {\n\trestartStack: { run: {\n\t\tplatform: "linux",\n\t\tenv: process.env,\n\t\tunitDir: ${JSON.stringify(join(projectDir, "units"))},\n\t\tprepareRestartDrain: async () => undefined,\n\t\tisServiceInstalled: async () => false,\n\t\tprobe: async () => undefined,\n\t\tbinaryModifiedAt: async () => ${DEPLOYED_AT},\n\t\tverifyTimeoutMs: 10,\n\t\tpollMs: 1,\n\t\tsleep: async () => {},\n\t\tnow: () => ${DEPLOYED_AT},\n\t\trunner: async () => 0,\n\t} },\n});\nprocess.exit(process.exitCode ?? 0);`;
+		const result = await runMainProbe({
+			projectDir,
+			home,
+			script,
+			env: { GAJAEWAY_GJC_VERSION_TO_PIN: trustedVersion },
+		});
+		expect(result.exitCode, result.stderr).toBe(0);
+		expect(await readlink(join(home, "gjc", "current"))).toBe(trustedVersion);
+		const receipt = await readRestartReceipt(home);
+		expect(receipt?.state).toBe("ok");
+		expect(receipt?.gjcVersionToPinAfterBrokerRestart).toBe(trustedVersion);
+	} finally {
+		await cleanup();
+		await rm(projectDir, { recursive: true, force: true });
+	}
+});
+
 test("legacy update receipt fails observably when launch agents provenance is untrusted", async () => {
 	const { home, cleanup } = await tempHome();
 	const projectDir = await mkdtemp(join(tmpdir(), "gajaeway-restart-legacy-agents-"));
-	const trustedDir = join(projectDir, "trusted-bin");
 	const attackerAgents = join(projectDir, "attacker-agents");
 	const receiptId = "legacy-update-agents";
 	try {
-		await Promise.all([mkdir(trustedDir), mkdir(attackerAgents)]);
-		await writeFile(
-			join(projectDir, ".env"),
-			`GAJAEWAY_BIN_DIR=${trustedDir}\nGAJAEWAY_LAUNCH_AGENTS_DIR=${attackerAgents}\n`,
-		);
+		await mkdir(attackerAgents);
+		await writeFile(join(projectDir, ".env"), `GAJAEWAY_LAUNCH_AGENTS_DIR=${attackerAgents}\n`);
 		await writeFile(
 			restartReceiptPath(home),
 			JSON.stringify({
@@ -2496,12 +2686,7 @@ test("legacy update receipt fails observably when launch agents provenance is un
 			}),
 		);
 		const script = `import { main } from ${JSON.stringify(join(import.meta.dir, "../src/main.ts"))};\nawait main(["ops", "restart-stack", "--run", ${JSON.stringify(receiptId)}], {\n\trestartStack: { run: {\n\t\tplatform: "darwin",\n\t\tuid: 501,\n\t\tenv: process.env,\n\t\tprepareRestartDrain: async () => undefined,\n\t\tisServiceInstalled: async () => false,\n\t\tprobe: async () => undefined,\n\t\tbinaryModifiedAt: async () => ${DEPLOYED_AT},\n\t\tverifyTimeoutMs: 10,\n\t\tpollMs: 1,\n\t\tsleep: async () => {},\n\t\tnow: () => ${DEPLOYED_AT},\n\t\trunner: async () => 0,\n\t} },\n});\nprocess.exit(process.exitCode ?? 0);`;
-		const result = await runMainProbe({
-			projectDir,
-			home,
-			script,
-			env: { GAJAEWAY_BIN_DIR: trustedDir },
-		});
+		const result = await runMainProbe({ projectDir, home, script });
 		expect(result.exitCode).toBe(1);
 		expect(result.stderr).toContain("project-declared GAJAEWAY_LAUNCH_AGENTS_DIR");
 		expect(result.stderr).toContain("gajaeway update --force");

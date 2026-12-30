@@ -18,7 +18,7 @@ import { type CycleGateObservation, ProtocolError } from "@gajae-gateway/protoco
 import { GajaewayClient } from "@gajae-gateway/sdk";
 
 import { flipGjcPin } from "./gjc-install";
-import { assertTrustedProjectEnvironment } from "./project-dotenv";
+import { assertTrustedProjectEnvironment, projectDotenvSuppliesEnvironmentValue } from "./project-dotenv";
 import {
 	adapterConfigPath,
 	BROKER_UNIT,
@@ -263,20 +263,34 @@ function restartRetryInstruction(trigger: RestartTrigger): string {
 async function failRejectedQueuedReceipt(options: {
 	readonly home: string;
 	readonly id: string;
+	readonly trigger?: RestartTrigger;
 	readonly now: () => number;
 	readonly error: unknown;
 }): Promise<Error> {
 	const message = options.error instanceof Error ? options.error.message : String(options.error);
-	let retry = restartRetryInstruction("manual");
+	let retry = restartRetryInstruction(options.trigger ?? "manual");
+	let lease: Lease | undefined;
 	try {
-		const queued = await readRestartReceipt(options.home);
-		if (queued?.id === options.id && queued.state === "queued") {
-			retry = restartRetryInstruction(queued.trigger);
-			queued.state = "failed";
-			queued.finishedAt = new Date(options.now()).toISOString();
-			queued.detail = `restart worker rejected launch selectors: ${message}; ${retry}`;
-			for (const step of queued.steps) step.result = "skipped";
-			await writeReceipt(options.home, queued);
+		const pending = await readRestartReceipt(options.home);
+		if (pending?.id === options.id && pending.state === "queued") {
+			retry = restartRetryInstruction(pending.trigger);
+			try {
+				lease = await acquireLease(options.home, "update");
+			} catch (leaseError) {
+				console.error(
+					`failed to acquire update lease while rejecting restart receipt id=${options.id}: ${
+						leaseError instanceof Error ? leaseError.message : String(leaseError)
+					}`,
+				);
+			}
+			const queued = await readRestartReceipt(options.home);
+			if (queued?.id === options.id && queued.state === "queued") {
+				queued.state = "failed";
+				queued.finishedAt = new Date(options.now()).toISOString();
+				queued.detail = `restart worker rejected launch selectors: ${message}; ${retry}`;
+				for (const step of queued.steps) step.result = "skipped";
+				await writeReceipt(options.home, queued);
+			}
 		}
 	} catch (reconcileError) {
 		console.error(
@@ -284,6 +298,16 @@ async function failRejectedQueuedReceipt(options: {
 				reconcileError instanceof Error ? reconcileError.message : String(reconcileError)
 			}`,
 		);
+	} finally {
+		try {
+			await lease?.release();
+		} catch (releaseError) {
+			console.error(
+				`failed to release update lease after rejecting restart receipt id=${options.id}: ${
+					releaseError instanceof Error ? releaseError.message : String(releaseError)
+				}`,
+			);
+		}
 	}
 	return new Error(`restart-stack ${options.id} rejected launch selectors: ${message}; ${retry}`, {
 		cause: options.error,
@@ -964,24 +988,38 @@ export async function runRestartStack(options: RunRestartOptions): Promise<Resta
 	const matchingQueuedReceipt =
 		queuedReceipt?.id === options.id && queuedReceipt.state === "queued" ? queuedReceipt : undefined;
 	const env = options.env ?? process.env;
-	// Receipts written before launch selectors were persisted have no binDir. The
-	// base updater always forwarded its resolved binDir (and, for gjc engines, the
-	// trusted release pin) through the worker environment, overriding any project
-	// dotenv value; it never forwarded a launchAgentsDir selector.
-	const legacyUpdateReceipt = matchingQueuedReceipt?.trigger === "update" && matchingQueuedReceipt.binDir === undefined;
-	const trustedBinDir =
-		options.binDir ?? matchingQueuedReceipt?.binDir ?? (legacyUpdateReceipt ? env.GAJAEWAY_BIN_DIR : undefined);
+	let trustedBinDir = options.binDir ?? matchingQueuedReceipt?.binDir;
 	const trustedLaunchAgentsDir = options.launchAgentsDir ?? matchingQueuedReceipt?.launchAgentsDir;
-	const trustedGjcVersion =
-		options.gjcVersionToPinAfterBrokerRestart ??
-		matchingQueuedReceipt?.gjcVersionToPinAfterBrokerRestart ??
-		(legacyUpdateReceipt ? env.GAJAEWAY_GJC_VERSION_TO_PIN : undefined);
-	const trusted: TrustedRestartLaunchFields = {
-		...(trustedBinDir === undefined ? {} : { binDir: trustedBinDir }),
-		...(trustedLaunchAgentsDir === undefined ? {} : { launchAgentsDir: trustedLaunchAgentsDir }),
-		...(trustedGjcVersion === undefined ? {} : { gjcVersionToPinAfterBrokerRestart: trustedGjcVersion }),
-	};
+	let trustedGjcVersion =
+		options.gjcVersionToPinAfterBrokerRestart ?? matchingQueuedReceipt?.gjcVersionToPinAfterBrokerRestart;
+	let trusted: TrustedRestartLaunchFields;
 	try {
+		// Receipts written before launch selectors were persisted have no binDir. The
+		// base updater always forwarded its resolved binDir (and, for gjc engines, the
+		// trusted release pin) through the worker environment, overriding any project
+		// dotenv value; it never forwarded a launchAgentsDir selector. Accept those
+		// values only when they provably differ from every project dotenv declaration.
+		const legacyUpdateReceipt =
+			matchingQueuedReceipt?.trigger === "update" && matchingQueuedReceipt.binDir === undefined;
+		if (
+			legacyUpdateReceipt &&
+			trustedBinDir === undefined &&
+			env.GAJAEWAY_BIN_DIR !== undefined &&
+			!projectDotenvSuppliesEnvironmentValue("GAJAEWAY_BIN_DIR", env)
+		)
+			trustedBinDir = env.GAJAEWAY_BIN_DIR;
+		if (
+			legacyUpdateReceipt &&
+			trustedGjcVersion === undefined &&
+			env.GAJAEWAY_GJC_VERSION_TO_PIN !== undefined &&
+			!projectDotenvSuppliesEnvironmentValue("GAJAEWAY_GJC_VERSION_TO_PIN", env)
+		)
+			trustedGjcVersion = env.GAJAEWAY_GJC_VERSION_TO_PIN;
+		trusted = {
+			...(trustedBinDir === undefined ? {} : { binDir: trustedBinDir }),
+			...(trustedLaunchAgentsDir === undefined ? {} : { launchAgentsDir: trustedLaunchAgentsDir }),
+			...(trustedGjcVersion === undefined ? {} : { gjcVersionToPinAfterBrokerRestart: trustedGjcVersion }),
+		};
 		assertTrustedRestartEnvironment("GAJAEWAY_BIN_DIR", env, trustedBinDir);
 		assertTrustedRestartEnvironment("GAJAEWAY_LAUNCH_AGENTS_DIR", env, trustedLaunchAgentsDir);
 		assertTrustedRestartEnvironment("GAJAEWAY_GJC_VERSION_TO_PIN", env, trustedGjcVersion);
@@ -989,6 +1027,7 @@ export async function runRestartStack(options: RunRestartOptions): Promise<Resta
 		const rejection = await failRejectedQueuedReceipt({
 			home: options.home,
 			id: options.id,
+			trigger: options.trigger,
 			now: options.now ?? Date.now,
 			error,
 		});
