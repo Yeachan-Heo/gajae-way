@@ -38,7 +38,7 @@ test("the verified gjc range is inclusive of every patch of the ceiling minor an
 	expect(isVerifiedGjcVersion("0.22.99")).toBe(true);
 	expect(isVerifiedGjcVersion("0.23.0")).toBe(true);
 	expect(isVerifiedGjcVersion("0.23.99")).toBe(true);
-	expect(isVerifiedGjcVersion("0.24.1")).toBe(true);
+	expect(isVerifiedGjcVersion("0.24.3")).toBe(true);
 	expect(isVerifiedGjcVersion("0.24.99")).toBe(true);
 	expect(isVerifiedGjcVersion("0.25.0")).toBe(false);
 	expect(isVerifiedGjcVersion("1.0.0")).toBe(false);
@@ -73,7 +73,7 @@ test("session exit receipts are skipped for GJC releases known to predate them a
 	expect(gjcMaySupportSessionExitReceipts("0.23.3")).toBe(false);
 	expect(gjcMaySupportSessionExitReceipts("gjc/0.23.4")).toBe(false);
 	expect(gjcMaySupportSessionExitReceipts("0.23.5")).toBe(true);
-	expect(gjcMaySupportSessionExitReceipts("0.24.1")).toBe(true);
+	expect(gjcMaySupportSessionExitReceipts("0.24.3")).toBe(true);
 	expect(gjcMaySupportSessionExitReceipts(undefined)).toBe(true);
 });
 

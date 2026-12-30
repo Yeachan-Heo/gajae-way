@@ -208,8 +208,8 @@ describe("durable record schema: versioned, frozen, fail-closed", () => {
 		expect(() => parseLaneJobRecord(raw)).toThrow(/schemaVersion/);
 	});
 
-	test("writes v5 and fences retained reports from v4 writers", () => {
-		expect(LANE_JOB_SCHEMA_VERSION).toBe(5);
+	test("writes v6 and fences retained reports and unproven dispositions from v5 writers", () => {
+		expect(LANE_JOB_SCHEMA_VERSION).toBe(6);
 		const report = {
 			id: `lane-report-${"f".repeat(64)}`,
 			opRef: "gw-lanejob-01hq00000000",
@@ -219,10 +219,41 @@ describe("durable record schema: versioned, frozen, fail-closed", () => {
 			reason: "unavailable_root" as const,
 			state: "retained" as const,
 		};
-		const parsed = parseLaneJobRecord(JSON.stringify({ ...record(), schemaVersion: 4, retainedReports: [report] }));
-		expect(parsed.schemaVersion).toBe(5);
+		const parsed = parseLaneJobRecord(JSON.stringify({ ...record(), schemaVersion: 5, retainedReports: [report] }));
+		expect(parsed.schemaVersion).toBe(6);
 		expect(parsed.retainedReports).toEqual([report]);
-		expect(() => parseLaneJobRecord(JSON.stringify({ ...record(), schemaVersion: 6 }))).toThrow(/schemaVersion/);
+		expect(() => parseLaneJobRecord(JSON.stringify({ ...record(), schemaVersion: 7 }))).toThrow(/schemaVersion/);
+
+		const closed = closeAttempt({
+			record: appendAttempt(record(), attempt()),
+			opRef: attempt().opRef,
+			endState: "completed",
+			endedAt: NOW.toISOString(),
+		});
+		const disposition = {
+			key: "dispose-key",
+			opRef: attempt().opRef,
+			actor: "local-operator",
+			reason: "reviewed",
+			evidence: "review:1022",
+			at: NOW.toISOString(),
+			priorState: "awaiting_operator" as const,
+			executionEndUnproven: true as const,
+		};
+		const disposed = { ...closed, state: "disposed" as const, disposition };
+		const parsedDisposition = parseLaneJobRecord(JSON.stringify({ ...disposed, schemaVersion: 5 }));
+		expect(parsedDisposition.schemaVersion).toBe(6);
+		expect(parsedDisposition.disposition).toEqual(disposition);
+		expect(() =>
+			parseLaneJobRecord(
+				JSON.stringify({ ...disposed, schemaVersion: 6, disposition: { ...disposition, actor: "discord/dm/owner" } }),
+			),
+		).toThrow(/executionEndUnproven/);
+		expect(() =>
+			parseLaneJobRecord(
+				JSON.stringify({ ...disposed, schemaVersion: 6, disposition: { ...disposition, executionEndUnproven: false } }),
+			),
+		).toThrow(/executionEndUnproven/);
 	});
 
 	test("reads a version-1 record without repository metadata", () => {

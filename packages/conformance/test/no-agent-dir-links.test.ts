@@ -3,7 +3,12 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 
 const ROOT = join(import.meta.dir, "..", "..", "..");
-const ALLOWED_LINKS = new Set(["packages/cli/src/gjc-install.ts", "packages/gateway/src/persona/persona.ts"]);
+const ALLOWED_LINKS = new Set([
+	"packages/cli/src/gjc-install.ts",
+	"packages/gateway/src/persona/persona.ts",
+	// packages/cli/src/spawn.ts: atomic no-clobber publish of persona files inside the workspace, never a link to the agent directory.
+	"packages/cli/src/spawn.ts",
+]);
 const ALLOWED_LIVE_LINK_CHECKS = new Set([
 	"packages/gateway/src/broker-host.ts",
 	"packages/gateway/src/broker-agent/allowlist.ts",
@@ -56,7 +61,7 @@ describe("no live link to the operator GJC agent directory (AC5)", () => {
 		expect(files.some((path) => path.endsWith("packages/cli/src/gjc-install.ts"))).toBe(true);
 	});
 
-	test("symlink and hard-link APIs are limited to the current flip and persona workspace", () => {
+	test("symlink and hard-link APIs are limited to the current flip and workspace persona files", () => {
 		expect(LINK_CALL.test("symlink(source, current); linkSync(a, b);")).toBe(true);
 		expect(violations(LINK_CALL, ALLOWED_LINKS, files)).toEqual([]);
 	});
