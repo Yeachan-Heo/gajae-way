@@ -684,24 +684,34 @@ async function defaultVerifyProcess(
 }
 
 /**
- * Opens an ownership handle before verification so the handle pins the process
- * identity through the later signal. Throws when a verified process cannot be
- * bound, failing closed before any running process is asked to stop.
+ * Signals by PID where the platform has no pidfd (macOS, older Linux kernels). `runDown`
+ * re-verifies the recorded start identity immediately before signaling, so only a PID reused
+ * between that check and the signal could be mistaken for the recorded process.
+ */
+function pidSignalHandle(pid: number): ProcessOwnershipHandle {
+	return {
+		signal(signal) {
+			try {
+				process.kill(pid, signal);
+				return true;
+			} catch {
+				return false;
+			}
+		},
+		close() {},
+	};
+}
+
+/**
+ * Opens an ownership handle before verification so that, where pidfd is available, the
+ * handle pins the process identity through the later signal.
  */
 async function openVerifiedProcessHandle(
 	proc: TrackedUpProcess,
 	verifyProcess: (proc: TrackedUpProcess) => Promise<boolean> | boolean,
 	openHandle: (pid: number) => ProcessOwnershipHandle | undefined,
 ): Promise<ProcessOwnershipHandle | undefined> {
-	const handle = openHandle(proc.pid);
-	if (handle === undefined) {
-		if (await verifyProcess(proc)) {
-			throw new SetupError(
-				`refusing to signal ${proc.role} pid=${proc.pid}: atomic pidfd process binding is unavailable on ${process.platform}; stop the tracked process manually or use the installed service manager`,
-			);
-		}
-		return undefined;
-	}
+	const handle = openHandle(proc.pid) ?? pidSignalHandle(proc.pid);
 	try {
 		if (await verifyProcess(proc)) return handle;
 	} catch (error) {
@@ -1238,8 +1248,8 @@ export async function runDown(options: DownOptions): Promise<DownResult> {
 	};
 	try {
 		const tracked = await readTrackedPids(options.home);
-		// Preflight every verified process before graceful shutdown or any signal so a
-		// platform without atomic process handles fails closed without mutating the stack.
+		// Bind every verified process before graceful shutdown or any signal, so a PID reused
+		// while the stack drains cannot become a target.
 		for (const proc of tracked) {
 			const handle = await openVerifiedProcessHandle(proc, verifyProcess, openOwnershipHandle);
 			if (handle !== undefined) ownershipHandles.set(proc, handle);
@@ -1270,7 +1280,7 @@ export async function runDown(options: DownOptions): Promise<DownResult> {
 						ownershipHandles.delete(proc);
 						continue;
 					}
-					throw new SetupError(`atomic signal failed for ${proc.role} pid=${proc.pid}`);
+					throw new SetupError(`could not signal ${proc.role} pid=${proc.pid}`);
 				}
 				handle.close();
 				ownershipHandles.delete(proc);

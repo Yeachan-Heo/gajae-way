@@ -2248,7 +2248,10 @@ describe("gajaeway up", () => {
 		expect(process.listenerCount("SIGHUP")).toBe(before.SIGHUP);
 	});
 
-	test("down signals a verified real process through a pidfd or fails closed when unavailable", async () => {
+	test.each([
+		["the platform handle", openProcessOwnershipHandle],
+		["the PID when no pidfd is available", () => undefined],
+	] as const)("down stops a verified real process through %s", async (_label, openHandle) => {
 		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-pidfd-"));
 		tempDirs.push(home);
 		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
@@ -2270,24 +2273,17 @@ describe("gajaeway up", () => {
 					],
 				}),
 			);
-			const capability = openProcessOwnershipHandle(child.pid);
-			const supportsPidfd = capability !== undefined;
-			capability?.close();
-			if (supportsPidfd) {
-				const result = await runDown({
-					home,
-					log: () => {},
-					pollIntervalMs: 5,
-					stopTimeoutMs: 2_000,
-				});
-				expect(result.stoppedPids.map((proc) => proc.pid)).toEqual([child.pid]);
-				expect(result.retainedPids).toEqual([]);
-				expect(await child.exited).toBeGreaterThanOrEqual(0);
-				await expect(readFile(join(home, "up-pids.json"))).rejects.toMatchObject({ code: "ENOENT" });
-			} else {
-				await expect(runDown({ home, log: () => {} })).rejects.toThrow(/atomic pidfd process binding is unavailable/);
-				expect(() => process.kill(child.pid, 0)).not.toThrow();
-			}
+			const result = await runDown({
+				home,
+				log: () => {},
+				pollIntervalMs: 5,
+				stopTimeoutMs: 2_000,
+				openProcessOwnershipHandle: openHandle,
+			});
+			expect(result.stoppedPids.map((proc) => proc.pid)).toEqual([child.pid]);
+			expect(result.retainedPids).toEqual([]);
+			expect(await child.exited).toBeGreaterThanOrEqual(0);
+			await expect(readFile(join(home, "up-pids.json"))).rejects.toMatchObject({ code: "ENOENT" });
 		} finally {
 			try {
 				child.kill("SIGKILL");
@@ -2365,40 +2361,33 @@ describe("gajaeway up", () => {
 		}
 	});
 
-	test("fails closed before graceful shutdown when no ownership handle is available", async () => {
-		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-preflight-fail-closed-"));
+	test("without a pidfd, down never signals a process whose recorded identity no longer matches", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-reused-pid-"));
 		tempDirs.push(home);
-		const socketPath = join(home, "gateway.sock");
-		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy", socketPath }));
-		await writeFile(
-			join(home, "up-pids.json"),
-			JSON.stringify({
-				processes: [
-					{
-						role: "daemon",
-						pid: 94_001,
-						cmd: "gajaeway-gateway",
-						startedAt: "2026-12-30T00:00:00Z",
-						startIdentity: "seam:daemon",
-						socket: socketPath,
-					},
-				],
-			}),
-		);
-		let shutdownCalls = 0;
-		await expect(
-			runDown({
-				home,
-				shutdownGateway: async () => {
-					shutdownCalls++;
-					return true;
-				},
-				verifyProcess: () => true,
-				openProcessOwnershipHandle: () => undefined,
-				log: () => {},
-			}),
-		).rejects.toThrow(/atomic pidfd process binding is unavailable/);
-		expect(shutdownCalls).toBe(0);
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		const child = Bun.spawn(["sleep", "30"], { stdin: "ignore", stdout: "ignore", stderr: "ignore", detached: true });
+		try {
+			await writeFile(
+				join(home, "up-pids.json"),
+				JSON.stringify({
+					processes: [
+						{
+							role: "adapter-reused",
+							pid: child.pid,
+							cmd: "sleep",
+							startedAt: "2026-12-30T00:00:00Z",
+							startIdentity: "an-earlier-process",
+						},
+					],
+				}),
+			);
+			const result = await runDown({ home, log: () => {}, openProcessOwnershipHandle: () => undefined });
+			expect(result.stoppedPids).toEqual([]);
+			expect(() => process.kill(child.pid, 0)).not.toThrow();
+		} finally {
+			child.kill("SIGKILL");
+			await child.exited.catch(() => {});
+		}
 	});
 
 	test("releases the owned handle and reports termination failure when rollback cannot confirm child exit", async () => {
