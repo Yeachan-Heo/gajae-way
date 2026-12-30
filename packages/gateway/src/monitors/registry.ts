@@ -35,8 +35,17 @@ import {
 import type { Store, WriteTx } from "../store";
 import type { MonitorCronState } from "../store/groups/monitors";
 import { coverageEnabledKey, coverageInterval } from "../store/monitor-coverage";
+import {
+	evaluateScriptPreAuthorCheck,
+	invalidatePreAuthorState,
+	type PreAuthorEvaluation,
+	preAuthorStateKey,
+	readPreAuthorState,
+	savePreAuthorState,
+} from "./pre-author-check";
 import { validateProcedureFiles } from "./procedure";
 import { cronMatches, cronScheduleStartProblem, validateCronSchedule } from "./triggers/cron";
+import type { ScriptRunDetail } from "./triggers/script";
 import * as watcherPath from "./triggers/watcher-path";
 
 const monitorCronMetaKey = (monitorId: string) => `monitor_cron:${monitorId}`;
@@ -696,6 +705,20 @@ export class MonitorRegistry {
 				);
 			if (watcherStatesChanged)
 				this.#database.core.metaSet(monitorWatcherMetaKey(current.monitorId), JSON.stringify(nextWatcherStates));
+			const hasPreAuthor = updated.trigger.kind === "script" && updated.trigger.preAuthorCheck !== undefined;
+			if (!hasPreAuthor) {
+				this.#database.core.metaDelete(preAuthorStateKey(current.monitorId));
+			} else if (
+				!isDeepStrictEqual(current.trigger, updated.trigger) ||
+				current.instruction !== updated.instruction ||
+				!isDeepStrictEqual(current.eventTypes, updated.eventTypes) ||
+				!isDeepStrictEqual(current.procedureFiles, updated.procedureFiles) ||
+				!isDeepStrictEqual(current.publication, updated.publication) ||
+				!isDeepStrictEqual(current.channelTarget, updated.channelTarget) ||
+				current.changeOnlyPolicy !== updated.changeOnlyPolicy
+			) {
+				invalidatePreAuthorState(this.#database.core, current.monitorId);
+			}
 			if (options.pendingSessionReset)
 				this.#database.core.metaSet(monitorPendingSessionResetKey(current.monitorId), "true");
 			options.beforeCommit?.(updated);
@@ -722,6 +745,7 @@ export class MonitorRegistry {
 			this.#database.core.metaDelete(monitorReportToProvenanceMetaKey(monitorId));
 			this.#database.core.metaDelete(monitorCanonicalRepositoryProvenanceMetaKey(monitorId));
 			this.#database.core.metaDelete(monitorPendingSessionResetKey(monitorId));
+			this.#database.core.metaDelete(preAuthorStateKey(monitorId));
 			// Roll intents expire with the monitor; retired hosts remain owned until safely closed.
 			for (const prefix of ["monitor_context_budget_arm:", "monitor_roll_handoff:", "monitor_terminal_rebind_arm:"]) {
 				for (const key of this.#database.core.metaKeysInRange(prefix, `${prefix}\uffff`)) {
@@ -790,6 +814,23 @@ export class MonitorRegistry {
 	cronState(monitorId: string): MonitorCronState | undefined {
 		const raw = this.#database.core.metaGet(monitorCronMetaKey(monitorId));
 		return raw === undefined ? undefined : (JSON.parse(raw) as MonitorCronState);
+	}
+
+	evaluateScriptPreAuthor(
+		monitorId: string,
+		stdout: string,
+		complete: boolean,
+		detail: ScriptRunDetail,
+		nowIso: string,
+	): PreAuthorEvaluation {
+		return this.#database.transaction(() => {
+			const state = readPreAuthorState(this.#database.core, monitorId);
+			const hasUnresolvedBacklog =
+				this.#database.monitors.hasOpenEvents(monitorId) || this.#database.monitors.hasUnresolvedCoverageGap(monitorId);
+			const evaluation = evaluateScriptPreAuthorCheck(stdout, complete, detail, state, hasUnresolvedBacklog, nowIso);
+			savePreAuthorState(this.#database.core, monitorId, evaluation.nextState);
+			return evaluation;
+		});
 	}
 
 	recordCoverageObligation(monitorId: string, obligation: MonitorCoverageObligation): string {
@@ -1023,6 +1064,8 @@ export function validateSpec(spec: MonitorSpec, options: { checkCoverageCheckpoi
 	if (spec.overlap !== undefined && !OVERLAP_POLICIES.has(spec.overlap))
 		throw new Error('monitor overlap must be "queue" or "skip"');
 	validateTrigger(spec.trigger);
+	if (spec.continuousCoverage && spec.trigger.kind === "script" && spec.trigger.preAuthorCheck !== undefined)
+		throw new Error("monitor trigger.preAuthorCheck cannot be combined with continuousCoverage");
 	if (options.checkCoverageCheckpoints !== false) validateCoverageCheckpoints(spec);
 	if (spec.channelTarget !== undefined && spec.channelTarget !== null) {
 		validateOriginRef(spec.channelTarget.origin);
@@ -1193,6 +1236,8 @@ function validateCoverageCheckpoints(spec: MonitorSpec): void {
 }
 function validateTrigger(trigger: TriggerSpec): void {
 	if (!trigger || typeof trigger !== "object") throw new Error("monitor trigger is required");
+	if (trigger.kind !== "script" && (trigger as { preAuthorCheck?: unknown }).preAuthorCheck !== undefined)
+		throw new Error("monitor trigger.preAuthorCheck is only supported on script triggers");
 	if (trigger.kind === "cron" && typeof trigger.schedule === "string") {
 		if (trigger.timezone !== undefined) {
 			if (typeof trigger.timezone !== "string" || !trigger.timezone.trim())
@@ -1214,8 +1259,11 @@ function validateTrigger(trigger: TriggerSpec): void {
 		trigger.command.every((arg) => typeof arg === "string") &&
 		Number.isFinite(trigger.intervalMs) &&
 		trigger.intervalMs > 0
-	)
+	) {
+		if (trigger.preAuthorCheck !== undefined && trigger.preAuthorCheck !== "json-v1")
+			throw new Error('monitor trigger.preAuthorCheck must be "json-v1"');
 		return;
+	}
 	throw new Error("invalid monitor trigger");
 }
 

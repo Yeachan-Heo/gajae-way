@@ -3,10 +3,17 @@ import {
 	type MonitorEventRecovery,
 	type MonitorEventSettlement,
 	type MonitorEventSettlementResolution,
+	type MonitorPreAuthorDiagnostic,
 	type MonitorProtocolFailureRecord,
 	PROTOCOL_FAILURE_REASONS,
 	type ProtocolFailureReason,
 } from "@gajae-gateway/protocol";
+import {
+	preAuthorStateKey,
+	readPreAuthorState,
+	recordPreAuthorSettlement,
+	toPreAuthorDiagnostic,
+} from "../../monitors/pre-author-check";
 import type { GroupDb, StoreCore } from "../core";
 import {
 	applyCoverage,
@@ -515,6 +522,31 @@ export class MonitorsGroup {
 		saveCoverage(this.#core, event.monitor_id, state);
 	}
 
+	#recordPreAuthorSettlement(tx: WriteTx, eventId: string, nowIso = new Date().toISOString()): void {
+		const row = this.#db
+			.prepare("SELECT monitor_id, payload_json FROM monitor_events WHERE event_id = ?")
+			.getWithWrite(tx, eventId) as { monitor_id: string; payload_json: string } | null;
+		if (!row) return;
+		recordPreAuthorSettlement(this.#core, row.monitor_id, eventId, row.payload_json, nowIso);
+	}
+
+	hasOpenEvents(monitorId: string): boolean {
+		return Boolean(
+			this.#db
+				.prepare(`SELECT 1 FROM monitor_events WHERE monitor_id = ? AND ${OPEN_MONITOR_EVENT} LIMIT 1`)
+				.get(monitorId),
+		);
+	}
+
+	hasUnresolvedCoverageGap(monitorId: string): boolean {
+		return this.coverage(monitorId).gaps.some((gap) => gap.remaining.length > 0);
+	}
+
+	preAuthorDiagnostic(monitorId: string): MonitorPreAuthorDiagnostic | undefined {
+		if (this.#core.metaGet(preAuthorStateKey(monitorId)) === undefined) return undefined;
+		return toPreAuthorDiagnostic(readPreAuthorState(this.#core, monitorId));
+	}
+
 	#openCoverageGap(state: CoverageState, entry: CoverageState["pending"][number], reason: string): boolean {
 		if (state.gaps.some((gap) => gap.eventId === entry.eventId)) return false;
 		const gap: CoverageState["gaps"][number] = {
@@ -999,7 +1031,10 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			0;
 		// A silent/no-target success is a recovery boundary: retain its escalation reevaluation
 		// durably with the transition so a later persistence failure or restart cannot lose it.
-		if (changed && stage === "authored_no_delivery") this.#core.metaSet(`monitor_escalation_pending:${eventId}`, "1");
+		if (changed && stage === "authored_no_delivery") {
+			this.#core.metaSet(`monitor_escalation_pending:${eventId}`, "1");
+			this.#recordPreAuthorSettlement(tx, eventId, new Date(now).toISOString());
+		}
 		return changed;
 	}
 
@@ -1188,7 +1223,10 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 				...leaseParams,
 			).changes;
 		if (changes === 0) return false;
-		if (!deliver) this.#core.metaSet(`monitor_escalation_pending:${eventId}`, "1");
+		if (!deliver) {
+			this.#core.metaSet(`monitor_escalation_pending:${eventId}`, "1");
+			this.#recordPreAuthorSettlement(tx, eventId, new Date(now).toISOString());
+		}
 		this.authoredOutputCreate(tx, eventId, note, deliver, fact);
 		return true;
 	}
@@ -1334,6 +1372,8 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			.run(tx, stage, batchId, new Date().toISOString(), eventId).changes;
 		if (changed > 0 && stage === "authored_no_delivery")
 			this.#core.metaSet(`monitor_escalation_pending:${eventId}`, "1");
+		if (changed > 0 && (stage === "delivered" || stage === "authored_no_delivery"))
+			this.#recordPreAuthorSettlement(tx, eventId);
 		this.#recordCoverageFailure(eventId, stage);
 	}
 

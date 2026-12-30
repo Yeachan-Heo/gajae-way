@@ -100,6 +100,7 @@ export class MonitorRuntime {
 	#stops: Stop[] = [];
 	readonly #clock?: () => Date;
 	readonly #catchUp?: CronCatchUpPolicy;
+	readonly #scriptTimeoutMs?: number;
 	#restartTail: Promise<void> = Promise.resolve();
 	#queuedRestart: Promise<void> | null = null;
 	#activeAbort: AbortController | null = null;
@@ -108,13 +109,14 @@ export class MonitorRuntime {
 		config: GatewayConfig,
 		registry: MonitorRegistry,
 		propagator: MonitorPropagator,
-		options: { now?: () => Date; catchUp?: CronCatchUpPolicy } = {},
+		options: { now?: () => Date; catchUp?: CronCatchUpPolicy; scriptTimeoutMs?: number } = {},
 	) {
 		this.#config = config;
 		this.#registry = registry;
 		this.#propagator = propagator;
 		this.#clock = options.now;
 		this.#catchUp = options.catchUp;
+		this.#scriptTimeoutMs = options.scriptTimeoutMs;
 	}
 	/**
 	 * Restart every enabled monitor from the current registry. Restarts run one at a time; a call made
@@ -330,14 +332,40 @@ export class MonitorRuntime {
 		}
 		if (monitor.trigger.kind === "script") {
 			if (!this.#config.scriptRoot) throw new MonitorRuntimeError("scriptRoot must be configured");
+			const scriptTrigger = monitor.trigger;
 			const stop = await startScript(
-				monitor.trigger.command,
-				monitor.trigger.intervalMs,
+				scriptTrigger.command,
+				scriptTrigger.intervalMs,
 				this.#config.scriptRoot,
-				(stdout, complete) => {
-					if (!monitor.continuousCoverage) this.#propagator.submit(monitor.monitorId, eventType, { stdout });
-					else if (complete) submitCheckpoint(this.#registry, this.#propagator, monitor, stdout.trim());
+				(stdout, complete, detail) => {
+					if (monitor.continuousCoverage) {
+						if (complete) submitCheckpoint(this.#registry, this.#propagator, monitor, stdout.trim());
+						return;
+					}
+					if (scriptTrigger.preAuthorCheck === "json-v1") {
+						const current = this.#registry.get(monitor.monitorId);
+						if (
+							!current?.enabled ||
+							current.trigger.kind !== "script" ||
+							JSON.stringify(current.trigger) !== JSON.stringify(scriptTrigger)
+						)
+							return;
+						const nowIso = (this.#clock?.() ?? new Date()).toISOString();
+						const evaluation = this.#registry.evaluateScriptPreAuthor(
+							monitor.monitorId,
+							stdout,
+							complete,
+							detail,
+							nowIso,
+						);
+						if (evaluation.kind === "unchanged") return;
+						this.#propagator.submit(monitor.monitorId, eventType, evaluation.payload);
+						return;
+					}
+					this.#propagator.submit(monitor.monitorId, eventType, { stdout });
 				},
+				"skip",
+				this.#scriptTimeoutMs,
 			);
 			this.#registerStop(stop, signal);
 		}

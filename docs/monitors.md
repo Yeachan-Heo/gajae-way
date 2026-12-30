@@ -245,7 +245,16 @@ With `overlap: queue` and `burstPolicy: coalesce`, an unattempted scheduled slot
 
 The ledger uses synchronous durable transactions for the observation/outbox pair and for processed receipts/checkpoints. Reopening converts interrupted `sending` records to `uncertain` without sending anything. Never blindly replay these records. Reconcile admission and external effects first. Call `producer.confirmNotAdmitted(id, evidenceReference)` only for an `uncertain` item with verified evidence of non-admission; this releases its hold and permits a fresh check without advancing the processed checkpoint. Otherwise, the same known revision remains pending until reconciled. A new check still runs against the last processed checkpoint; distinct known revisions and unknown (`null`) observations may send separately. **This is not an exactly-once guarantee.** The current webhook has neither a durable idempotency key nor a returned event receipt. Follow-up #947 tracks that required gateway contract. Accepted-but-unprocessed items need periodic receipt reconciliation; repeated notifications alone do not prove progress. An operator must investigate an accepted event that exhausts retries rather than marking it processed.
 
-These records are producer-local audit evidence, not native monitor coverage rows. A producer skip must **not** silently resolve a #938 gateway coverage gap. The adapter must obtain trustworthy current gap state; native gap resolution requires verified bounded coverage or evidence-backed operator resolution. Native typed pre-author scheduling, automatic coverage integration, and automated processing-receipt reconciliation remain follow-up work. No native monitor behavior or schema is changed by this recipe.
+These records are producer-local audit evidence, not native monitor coverage rows. A producer skip must **not** silently resolve a #938 gateway coverage gap. The adapter must obtain trustworthy current gap state; native gap resolution requires verified bounded coverage or evidence-backed operator resolution.
+
+#### Native opt-in pre-author check for script monitors (`trigger.preAuthorCheck: "json-v1"`)
+
+A `script` monitor without `continuousCoverage` may opt into `trigger.preAuthorCheck: "json-v1"`. The allowlisted executable under `scriptRoot` writes one JSON observation to stdout:
+
+- **Complete observation**: `{"kind":"complete","revision":"<token>","proofRef":"<token>","coverage":"all-inputs","pendingDecision":false,"dueFollowUp":false,"timeDependent":false,"coverageGap":false}`
+- **Unknown observation**: `{"kind":"unknown","reason":"<diagnostic-code>"}`
+
+The gateway skips event admission and model authoring **only** when the script exits 0 without timeout or truncation, emits a valid `complete` observation with all four blocker flags `false`, has no open monitor events or unresolved coverage gaps, and matches the last **settled** (`delivered` or `authored_no_delivery`) revision in the current monitor epoch. Any non-zero exit, timeout, truncated output, malformed JSON, `unknown` observation, blocker flag, or failed prior authoring falls back to the normal authoring path without advancing the processed revision. Updating the monitor's trigger, instruction, event types, procedure files, or publication invalidates the stored processed revision. Operator diagnostics are exposed under `preAuthor` on `monitor.inspect`.
 
 #### Acceptance evidence and benchmark
 

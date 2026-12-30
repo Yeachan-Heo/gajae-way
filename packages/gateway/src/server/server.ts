@@ -3339,6 +3339,7 @@ async function handleRequest(
 				};
 			});
 			const catchUp = runtime.registry.cronState(monitorId);
+			const preAuthor = options.database.monitors.preAuthorDiagnostic(monitorId);
 			connection.write({
 				v: PROFILE_VERSION,
 				type: "response",
@@ -3349,6 +3350,7 @@ async function handleRequest(
 					recentEvents,
 					coverage: coveragePage(options.database.monitors.coverage(monitorId), offset),
 					...(catchUp ? { catchUp: { skippedTotal: catchUp.skippedTotal, lastSkip: catchUp.lastSkip } } : {}),
+					...(preAuthor ? { preAuthor } : {}),
 				},
 			});
 			return;
