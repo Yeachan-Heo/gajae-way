@@ -353,16 +353,22 @@ test("accepted inbound evidence excludes context-only and declined ids", async (
 		});
 		database.inbox.recordChatDeclinedReceipt("discord", "declined-record", ORIGIN_KEY);
 		database.core.metaSet("discord-swept:swept-record", ORIGIN_KEY);
-		expect(
-			database.inbox.acceptedInboundMessageIds("discord", [
-				"context-only-record",
-				"accepted-record",
-				"declined-record",
-				"lane-report-record",
-				"swept-record",
-				"missing-record",
-			]),
-		).toEqual(["accepted-record", "swept-record"]);
+		const candidates = [
+			"context-only-record",
+			"accepted-record",
+			"declined-record",
+			"lane-report-record",
+			"swept-record",
+			"missing-record",
+		];
+		expect(database.inbox.acceptedInboundMessageIds("discord", candidates)).toEqual([
+			"accepted-record",
+			"swept-record",
+		]);
+		expect(database.inbox.inboundEvidence("discord", candidates)).toEqual({
+			acceptedMessageIds: ["accepted-record", "swept-record"],
+			declinedMessageIds: ["declined-record"],
+		});
 	} finally {
 		database.close();
 	}

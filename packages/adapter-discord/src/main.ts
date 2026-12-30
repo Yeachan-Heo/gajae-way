@@ -2455,6 +2455,8 @@ export class ReconnectingGateway {
 	#cursorLoads: Promise<void> | undefined;
 	#loadedKnownDms = false;
 	#loadedAcknowledged = false;
+	/** Unresolved legacy acknowledgements already reported to the operator in this process. */
+	readonly #loggedUnresolvedLegacyAcks = new Set<string>();
 	#cursorFault: string | undefined;
 	#cursorSaves: Promise<void> = Promise.resolve();
 	#cursorSaveFault = false;
@@ -2833,7 +2835,7 @@ export class ReconnectingGateway {
 
 	/** An accepted legacy root ACK without a confirmed thread origin still needs reconciliation. */
 	#imageRootRequiresReconciliation(messageId: string, savedAck: RecoveryAcknowledgedEntry | undefined): boolean {
-		if (savedAck === undefined || savedAck.declined === true) return false;
+		if (savedAck === undefined || savedAck.declined === true || savedAck.legacyUnresolved === true) return false;
 		if (!this.#ownsThreadRootBarrier(messageId)) return false;
 		return savedAck.originKey === undefined || !this.#isThreadOriginKey(savedAck.originKey);
 	}
@@ -3491,7 +3493,14 @@ export class ReconnectingGateway {
 					return await this.finishDeclinedImage(undefined, message, sourceOrigin, engagement, turn, false);
 				// An unresolved legacy ACK is neither accepted nor declined: never
 				// promote or complete it as context-only before the disposition resolves.
-				if (savedAck?.legacyUnresolved === true) return "skip";
+				if (savedAck?.legacyUnresolved === true) return this.skipUnresolvedLegacyAck(message.id);
+				if (savedAck !== undefined) {
+					// A verified accepted ACK with no durable intent is already covered by the
+					// gateway's inbound ledger; replaying it would only duplicate the turn.
+					this.#acceptThreadRoot(message.id);
+					this.#joinedThreadHistory.delete(message.id);
+					return "skip";
+				}
 				// Register first-seen DMs before awaiting preflight: Discord cannot
 				// enumerate an unknown DM on restart, so an interrupted probe must
 				// still leave a recovery target.
@@ -3631,10 +3640,10 @@ export class ReconnectingGateway {
 		if (savedAck !== undefined) {
 			if (savedAck.declined === true && savedAck.contextRepair === true)
 				return await this.finishDeclinedImage(entry, message, sourceOrigin, engagement, turn, false);
-			// An unresolved legacy ACK paired with a durable image intent continues
-			// to prepare/deliver so the gateway reply resolves its disposition.
-			if (savedAck.legacyUnresolved !== true && !rootRequiresReconciliation)
-				return this.completeAcknowledgedImage(entry);
+			// An unresolved legacy ACK has no proven disposition: never create an
+			// engaged turn or complete its outbox until evidence resolves it.
+			if (savedAck.legacyUnresolved === true) return this.skipUnresolvedLegacyAck(entry.messageId);
+			if (!rootRequiresReconciliation) return this.completeAcknowledgedImage(entry);
 		}
 		if (isImageControlCommandBody(admittedText))
 			return this.terminateImage(entry, "image input cannot be combined with a control command", true);
@@ -3877,6 +3886,9 @@ export class ReconnectingGateway {
 				candidate.messageId !== messageId &&
 				candidate.terminal !== true &&
 				(!candidate.completed || isDeclinedPendingImage(candidate)) &&
+				// An unresolved legacy ACK is not deliverable work: it must never hold newer
+				// messages in the conversation behind it while its disposition is unknown.
+				this.#cursors?.acknowledged[candidate.messageId]?.legacyUnresolved !== true &&
 				candidate.deferred !== true &&
 				// A live owner whose ingress turn is still held has its turn-opening
 				// callback queued in OrderedIngress. Waiting on it from another ingress
@@ -4453,11 +4465,8 @@ export class ReconnectingGateway {
 		if (isImageIntentExpired(entry)) return this.terminateImage(entry, "image intent unresolved for 24 hours");
 		await this.ensureCursors();
 		const savedAck = this.#cursors?.acknowledged[entry.messageId];
-		if (
-			savedAck !== undefined &&
-			savedAck.legacyUnresolved !== true &&
-			!this.#imageRootRequiresReconciliation(entry.messageId, savedAck)
-		)
+		if (savedAck?.legacyUnresolved === true) return this.skipUnresolvedLegacyAck(entry.messageId);
+		if (savedAck !== undefined && !this.#imageRootRequiresReconciliation(entry.messageId, savedAck))
 			return this.completeAcknowledgedImage(entry);
 		const requestOrigin = request.origin as OriginRef;
 		const admission = await this.#awaitThreadDiscoveryAdmission(requestOrigin, entry.messageId);
@@ -4733,7 +4742,7 @@ export class ReconnectingGateway {
 		const acknowledged = this.#cursors?.acknowledged[entry.messageId];
 		// An unresolved legacy ACK has no disposition yet; completing the outbox as
 		// accepted or context-only would lock in the wrong state before it resolves.
-		if (acknowledged?.legacyUnresolved === true) return "skip";
+		if (acknowledged?.legacyUnresolved === true) return this.skipUnresolvedLegacyAck(entry.messageId);
 		const declined = acknowledged?.declined === true;
 		const replayEntry = entry.origin !== undefined ? entry : { ...entry, origin: entry.request?.origin as OriginRef };
 		const evidenceEntry = declined ? { ...entry, origin: undefined } : replayEntry;
@@ -4787,6 +4796,7 @@ export class ReconnectingGateway {
 		livePresence = false,
 	): Promise<ImageOutcome> {
 		const savedAck = this.#cursors?.acknowledged[entry.messageId];
+		if (savedAck?.legacyUnresolved === true) return this.skipUnresolvedLegacyAck(entry.messageId);
 		if (
 			savedAck?.declined === true &&
 			savedAck.contextRepair === true &&
@@ -5128,6 +5138,13 @@ export class ReconnectingGateway {
 					if (pendingImages) pendingImages = await this.#imageOutbox.load();
 					await this.replayDurableImages(pendingImages);
 					await this.replayDeclinedPendingImages(passClient);
+					return;
+				}
+				// Resolve previously persisted unresolved ACKs before restore reconciliation
+				// so fresh legacy classifications are not queried twice in one pass.
+				await this.resolveUnresolvedLegacyAcknowledgements(passClient);
+				if (this.#client !== passClient) {
+					discoveryUnanswered = true;
 					return;
 				}
 				if (!(await this.reconcileGatewayRestore(true))) return;
@@ -5634,6 +5651,9 @@ export class ReconnectingGateway {
 			if (selectNativeImageAttachments(message).length > 0 || message.editedTimestamp != null) return "unavailable";
 		}
 		if (!passCurrent()) return "unavailable";
+		await this.ensureCursors();
+		const savedAck = this.#cursors?.acknowledged[message.id];
+		if (savedAck?.legacyUnresolved === true) return this.skipUnresolvedLegacyAck(message.id);
 		if (pendingImage?.completed) {
 			if (!pendingImage.declined || pendingImage.adapterDeclined === true) {
 				this.#acceptThreadRoot(message.id);
@@ -5715,7 +5735,6 @@ export class ReconnectingGateway {
 			this.#joinedThreadHistory.delete(message.id);
 			return "skip";
 		}
-		const savedAck = this.#cursors?.acknowledged[message.id];
 		if (engagement && savedAck?.declined === true) {
 			if (!pendingImage && selectNativeImageAttachments(message).length > 0)
 				return await this.finishDeclinedImage(undefined, message, origin, engagement, RESOLVED_TURN, false);
@@ -6496,16 +6515,23 @@ export class ReconnectingGateway {
 					observed.set(entry.channelId, Math.max(observed.get(entry.channelId) ?? 0, at));
 				}
 				// Legacy ACK-only ids never recorded whether the gateway accepted a turn
-				// or only context. Reconcile them with durable accepted-inbound evidence in
-				// the current gateway database: a local non-declined outbox intent stays
-				// unresolved so replay resolves an accepted image instead of a fabricated
-				// decline suppressing it, while a local declined fence or no local accepted
-				// evidence keeps the non-promotable context-only disposition.
+				// or only context. Reconcile them with durable inbound evidence in the
+				// current gateway database. Accepted rows and swept markers resolve to an
+				// accepted acknowledgement; decline receipts and local declined fences
+				// resolve to context-only. Absent evidence stays explicitly unresolved
+				// instead of fabricating a decline, so it is neither replayed as a turn nor
+				// completed as context-only until later recovery finds evidence.
 				latest = this.#cursors ?? state;
 				const legacySnapshotAcknowledged = latest.acknowledged;
-				const acceptedLegacy = legacy
-					? await this.acceptedLegacyAcknowledgements(client, legacySnapshotAcknowledged)
-					: undefined;
+				const evidenceEntries = Object.fromEntries(
+					Object.entries(legacySnapshotAcknowledged).filter(([, entry]) =>
+						legacy ? entry.declined !== true : entry.legacyUnresolved === true,
+					),
+				);
+				const legacyEvidence =
+					legacy || Object.keys(evidenceEntries).length > 0
+						? await this.legacyAcknowledgementEvidence(client, evidenceEntries)
+						: undefined;
 				// Live cursor mutations may land while the evidence query awaits; never
 				// overwrite them with the pre-query snapshot, and retry on a replaced client.
 				if (this.#client !== client || this.#clientEpoch !== clientEpoch) return false;
@@ -6521,24 +6547,47 @@ export class ReconnectingGateway {
 							const { legacyUnresolved: _unresolved, ...continued } = entry;
 							return [[id, { ...continued, contextRepair: true }] as const];
 						}
-						// Accepted legacy entries verified against durable inbound evidence stay
-						// acknowledged.
-						if (!legacy) return [];
-						if (acceptedLegacy?.has(id)) {
-							const { legacyUnresolved: _unresolved, ...accepted } = entry;
+						if (original?.legacyUnresolved === true && entry.legacyUnresolved !== true) {
+							// A live ACK resolved the retained unresolved id while the evidence
+							// query awaited; keep that fresh acknowledgement.
+							return [[id, { ...entry }] as const];
+						}
+						if (!legacy) {
+							if (entry.legacyUnresolved !== true) return [];
+						} else if (legacyEvidence?.accepted.has(id)) {
+							// Accepted legacy entries verified against durable inbound evidence stay
+							// acknowledged.
+							const { legacyUnresolved: _unresolved, contextRepair: _repair, ...accepted } = entry;
+							return [[id, accepted] as const];
+						} else if (legacyEvidence?.declined.has(id)) {
+							const { legacyUnresolved: _unresolved, ...declined } = entry;
+							return [[id, { ...declined, declined: true, contextRepair: true }] as const];
+						}
+						if (!legacy && legacyEvidence?.accepted.has(id)) {
+							const { legacyUnresolved: _unresolved, contextRepair: _repair, ...accepted } = entry;
 							return [[id, accepted] as const];
 						}
-						// A locally declined fence resolves the ACK as context-only; a local
-						// non-declined image intent resolves it as an accepted image whose reply
-						// must replay. Keep that legacy ACK unresolved so recovery cannot finish
-						// it as context-only before the replay resolves its disposition.
-						if (localDeclined.has(id)) return [[id, { ...entry, declined: true, contextRepair: true }] as const];
-						if (localAccepted.has(id)) return [[id, { ...entry, legacyUnresolved: true }] as const];
-						// The old disposition cannot be proven accepted; preserve the existing
-						// non-promotable context-only disposition until replay resolves it.
-						return [[id, { ...entry, declined: true, contextRepair: true }] as const];
+						if (!legacy && legacyEvidence?.declined.has(id)) {
+							const { legacyUnresolved: _unresolved, ...declined } = entry;
+							return [[id, { ...declined, declined: true, contextRepair: true }] as const];
+						}
+						if (legacy && localDeclined.has(id))
+							return [[id, { ...entry, declined: true, contextRepair: true }] as const];
+						if (legacy && localAccepted.has(id)) {
+							// A local non-declined image intent is accepted-image evidence: drop the
+							// stale legacy ACK so recovery replays the accepted image instead of
+							// resolving it to context-only.
+							return [];
+						}
+						// No evidence proves the old disposition: keep it unresolved, never a
+						// fabricated decline, and never an engaged turn on its own.
+						const { legacyUnresolved: _unresolved, contextRepair: _repair, ...unresolved } = entry;
+						return [[id, { ...unresolved, legacyUnresolved: true }] as const];
 					}),
 				);
+				for (const [id, entry] of Object.entries(preservedAcknowledged)) {
+					if (entry.legacyUnresolved === true) this.skipUnresolvedLegacyAck(id);
+				}
 				// Acknowledged fallback dispositions have no outbox row when both decline
 				// budgets were full, but the surviving cursor record still identifies the
 				// channel whose context-only receipt rebuilds after the restore.
@@ -6695,28 +6744,32 @@ export class ReconnectingGateway {
 	}
 
 	/**
-	 * Classifies legacy ACK-only ids against durable accepted-inbound evidence in the
-	 * connected gateway database. Returns undefined when the gateway lacks the negotiation
-	 * capability; the caller then keeps every legacy ACK conservatively non-promotable.
-	 * Transient query failures and malformed responses throw so the restore retries instead
-	 * of committing a partial classification as permanent declined fences.
+	 * Classifies legacy ACK-only ids against durable inbound evidence in the connected
+	 * gateway database. Returns undefined when the gateway lacks the negotiation capability;
+	 * the caller then keeps every legacy ACK conservatively unresolved. Transient query
+	 * failures and malformed responses throw so the restore retries instead of committing
+	 * a partial classification.
 	 */
-	private async acceptedLegacyAcknowledgements(
+	private async legacyAcknowledgementEvidence(
 		client: GajaewayClient,
 		acknowledged: Readonly<Record<string, RecoveryAcknowledgedEntry>>,
-	): Promise<ReadonlySet<string> | undefined> {
+	): Promise<{ readonly accepted: ReadonlySet<string>; readonly declined: ReadonlySet<string> } | undefined> {
 		const candidates = Object.entries(acknowledged).flatMap(([id, entry]) =>
 			entry.declined === true || !isPlatformMessageId(id) ? [] : [id],
 		);
-		if (candidates.length === 0) return new Set<string>();
+		if (candidates.length === 0) return { accepted: new Set<string>(), declined: new Set<string>() };
 		const capabilities = (client as { readonly negotiatedCapabilities?: readonly string[] }).negotiatedCapabilities;
 		if (!capabilities?.includes(LEGACY_ACK_EVIDENCE_CAPABILITY)) return undefined;
 		const accepted = new Set<string>();
+		const declined = new Set<string>();
 		for (let offset = 0; offset < candidates.length; offset += ADAPTER_RECOVERY_EVIDENCE_MAX_IDS) {
 			const batch = candidates.slice(offset, offset + ADAPTER_RECOVERY_EVIDENCE_MAX_IDS);
-			let result: { readonly acceptedMessageIds?: unknown } | undefined;
+			let result: { readonly acceptedMessageIds?: unknown; readonly declinedMessageIds?: unknown } | undefined;
 			try {
-				result = await client.request<{ readonly acceptedMessageIds?: unknown }>("gateway.adapterRecovery", {
+				result = await client.request<{
+					readonly acceptedMessageIds?: unknown;
+					readonly declinedMessageIds?: unknown;
+				}>("gateway.adapterRecovery", {
 					platform: "discord",
 					complete: false,
 					messageIds: batch,
@@ -6727,7 +6780,10 @@ export class ReconnectingGateway {
 				);
 				throw error;
 			}
-			if (!Array.isArray(result?.acceptedMessageIds)) {
+			if (
+				!Array.isArray(result?.acceptedMessageIds) ||
+				(result?.declinedMessageIds !== undefined && !Array.isArray(result?.declinedMessageIds))
+			) {
 				const error = new Error("Discord legacy acknowledgement evidence query returned an invalid result");
 				console.error(`${error.message}; holding rewind for retry.`);
 				throw error;
@@ -6736,8 +6792,84 @@ export class ReconnectingGateway {
 			for (const id of result.acceptedMessageIds) {
 				if (typeof id === "string" && batchIds.has(id)) accepted.add(id);
 			}
+			for (const id of result.declinedMessageIds ?? []) {
+				if (typeof id !== "string" || !batchIds.has(id)) continue;
+				// A decline receipt is authoritative over any overlapping accepted evidence.
+				declined.add(id);
+				accepted.delete(id);
+			}
 		}
-		return accepted;
+		return { accepted, declined };
+	}
+
+	/**
+	 * Resolves persisted unresolved legacy ACKs against durable gateway evidence on a
+	 * later recovery pass. Missing capability or a failed query leaves them unresolved
+	 * without retrying a send or wedging the pass.
+	 */
+	private async resolveUnresolvedLegacyAcknowledgements(client: GajaewayClient): Promise<void> {
+		const current = this.#cursors;
+		if (!current) return;
+		const cutoff = Date.now() - IMAGE_REPLAY_RETENTION_MS;
+		let expired = false;
+		const unresolved = Object.fromEntries(
+			Object.entries(current.acknowledged).flatMap(([id, entry]) => {
+				if (entry.legacyUnresolved !== true) return [];
+				try {
+					if (snowflakeTimestamp(id) < cutoff) {
+						expired = true;
+						return [];
+					}
+				} catch {
+					// Non-snowflake ids cannot be aged by message timestamp; keep them.
+				}
+				return [[id, entry] as const];
+			}),
+		);
+		if (expired) {
+			const acknowledged = { ...current.acknowledged };
+			for (const id of Object.keys(acknowledged)) {
+				const entry = acknowledged[id];
+				if (entry?.legacyUnresolved !== true) continue;
+				try {
+					if (snowflakeTimestamp(id) < cutoff) delete acknowledged[id];
+				} catch {}
+			}
+			this.persist({ ...current, acknowledged });
+		}
+		if (Object.keys(unresolved).length === 0) return;
+		let evidence: { readonly accepted: ReadonlySet<string>; readonly declined: ReadonlySet<string> } | undefined;
+		try {
+			evidence = await this.legacyAcknowledgementEvidence(client, unresolved);
+		} catch {
+			return;
+		}
+		if (this.#client !== client) return;
+		const latest = this.#cursors;
+		if (!latest) return;
+		const acknowledged: Record<string, RecoveryAcknowledgedEntry> = { ...latest.acknowledged };
+		let changed = false;
+		let unresolvedRemains = false;
+		for (const [id, entry] of Object.entries(acknowledged)) {
+			if (entry.legacyUnresolved !== true) continue;
+			if (evidence?.declined.has(id)) {
+				const { legacyUnresolved: _unresolved, ...resolved } = entry;
+				acknowledged[id] = { ...resolved, declined: true, contextRepair: true };
+				changed = true;
+			} else if (evidence?.accepted.has(id)) {
+				const { legacyUnresolved: _unresolved, ...resolved } = entry;
+				acknowledged[id] = resolved;
+				changed = true;
+			} else {
+				unresolvedRemains = true;
+			}
+		}
+		if (changed) this.persist({ ...latest, acknowledged });
+		if (unresolvedRemains) {
+			for (const [id, entry] of Object.entries(acknowledged)) {
+				if (entry.legacyUnresolved === true) this.skipUnresolvedLegacyAck(id);
+			}
+		}
 	}
 
 	/**
@@ -6774,6 +6906,24 @@ export class ReconnectingGateway {
 		}
 		const next = recordDeclinedAcknowledged(current, messageId, acceptedOrigin);
 		if (next !== current) this.persist(next);
+	}
+
+	/**
+	 * Leaves an unresolved legacy acknowledgement alone while making sure it cannot open a
+	 * turn, block newer messages, or complete its image outbox before evidence resolves it.
+	 * Logged once per id without any message content so the operator can see it was skipped.
+	 */
+	private skipUnresolvedLegacyAck(messageId: string): "skip" {
+		if (!this.#loggedUnresolvedLegacyAcks.has(messageId)) {
+			this.#loggedUnresolvedLegacyAcks.add(messageId);
+			console.error(
+				`Discord legacy acknowledgement remains unresolved message=${messageId}; skipping replay until gateway evidence resolves its disposition.`,
+			);
+		}
+		this.#acceptThreadRoot(messageId);
+		this.#joinedThreadHistory.delete(messageId);
+		this.releaseImageWaiters(messageId);
+		return "skip";
 	}
 
 	#cursorSaveDirty = false;
@@ -7146,8 +7296,13 @@ export class ReconnectingGateway {
 			if (this.#awaitsThreadDiscovery(recoveryOrigin, messageId))
 				return { verdict: "unavailable", failure: "retryable", summary: "waiting for pending legacy root discovery" };
 			const rootBarrier = this.#rootBarrierFor(recoveryOrigin, messageId);
-			if (rootBarrier)
-				return { verdict: "unavailable", failure: "retryable", summary: "waiting for thread root acceptance" };
+			if (rootBarrier) {
+				if (this.#cursors?.acknowledged[rootBarrier.ownerMessageId]?.legacyUnresolved === true) {
+					this.skipUnresolvedLegacyAck(rootBarrier.ownerMessageId);
+				} else {
+					return { verdict: "unavailable", failure: "retryable", summary: "waiting for thread root acceptance" };
+				}
+			}
 		}
 		const pendingPrepared = this.#pendingPrepared.get(messageId);
 		if (pendingPrepared) {
@@ -7185,6 +7340,12 @@ export class ReconnectingGateway {
 		if (this.imageInFlight(messageId))
 			return { verdict: "unavailable", failure: "retryable", summary: "image delivery is still in progress" };
 		const savedAck = this.#cursors?.acknowledged[messageId];
+		if (savedAck?.legacyUnresolved === true) {
+			// An unresolved legacy ACK has no proven disposition: it must neither open a
+			// turn nor hold a thread-root barrier for newer messages.
+			this.skipUnresolvedLegacyAck(messageId);
+			return { verdict: "duplicate" };
+		}
 		if (savedAck?.declined === true) {
 			// A declined legacy or restored acknowledgement must never be promoted by a
 			// root-barrier reconciliation under a policy that now admits the message.
@@ -7315,6 +7476,10 @@ export class ReconnectingGateway {
 		images?: readonly PromptImage[],
 	): Promise<RecoveredSendResult> {
 		await this.ensureCursors();
+		if (this.#cursors?.acknowledged[messageId]?.legacyUnresolved === true) {
+			this.skipUnresolvedLegacyAck(messageId);
+			return { verdict: "duplicate" };
+		}
 		const admission = await this.#awaitThreadDiscoveryAdmission(origin, messageId);
 		if (admission === "link-lost") {
 			return {
@@ -7325,13 +7490,18 @@ export class ReconnectingGateway {
 		}
 		const rootBarrier = this.#rootBarrierFor(origin, messageId);
 		if (rootBarrier && !rootBarrier.settled) {
-			const waited = await this.#awaitGate(rootBarrier.promise, this.#client);
-			if (waited === "link-lost") {
-				return {
-					verdict: "unavailable",
-					failure: "retryable",
-					summary: "gateway link lost while waiting for thread root acceptance",
-				};
+			if (this.#cursors?.acknowledged[rootBarrier.ownerMessageId]?.legacyUnresolved === true) {
+				// The unresolved root is skipped, not accepted; never let it hold a child.
+				this.skipUnresolvedLegacyAck(rootBarrier.ownerMessageId);
+			} else {
+				const waited = await this.#awaitGate(rootBarrier.promise, this.#client);
+				if (waited === "link-lost") {
+					return {
+						verdict: "unavailable",
+						failure: "retryable",
+						summary: "gateway link lost while waiting for thread root acceptance",
+					};
+				}
 			}
 		}
 		if (
@@ -7461,6 +7631,10 @@ export class ReconnectingGateway {
 		expectedClient?: GajaewayClient,
 	): Promise<RecoveredSendResult> {
 		await this.ensureCursors();
+		if (this.#cursors?.acknowledged[messageId]?.legacyUnresolved === true) {
+			this.skipUnresolvedLegacyAck(messageId);
+			return { verdict: "duplicate" };
+		}
 		if (expectedClient && this.#client !== expectedClient)
 			return {
 				verdict: "unavailable",
@@ -7471,9 +7645,14 @@ export class ReconnectingGateway {
 			return { verdict: "unavailable", failure: "retryable", summary: "waiting for pending legacy root discovery" };
 		const rootBarrier = this.#rootBarrierFor(origin, messageId);
 		if (rootBarrier) {
-			// Recovery processes the parent channel before discovered threads; if
-			// the root is still unaccepted, hold this child for a later pass.
-			return { verdict: "unavailable", failure: "retryable", summary: "waiting for thread root acceptance" };
+			if (this.#cursors?.acknowledged[rootBarrier.ownerMessageId]?.legacyUnresolved === true) {
+				// The unresolved root is skipped, not accepted; never let it hold a child.
+				this.skipUnresolvedLegacyAck(rootBarrier.ownerMessageId);
+			} else {
+				// Recovery processes the parent channel before discovered threads; if
+				// the root is still unaccepted, hold this child for a later pass.
+				return { verdict: "unavailable", failure: "retryable", summary: "waiting for thread root acceptance" };
+			}
 		}
 		if (
 			origin.kind === "thread" &&

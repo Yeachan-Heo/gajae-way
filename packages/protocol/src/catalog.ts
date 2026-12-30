@@ -120,6 +120,11 @@ export interface AdapterRecoveryResult {
 	 * gateway database. Present only when `messageIds` was queried.
 	 */
 	readonly acceptedMessageIds?: readonly string[];
+	/**
+	 * Subset of `messageIds` with a durable declined receipt in this gateway
+	 * database. Present only when `messageIds` was queried.
+	 */
+	readonly declinedMessageIds?: readonly string[];
 }
 
 /**

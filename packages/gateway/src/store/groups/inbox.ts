@@ -268,13 +268,16 @@ export class InboxGroup {
 	}
 
 	/**
-	 * Subset of candidate ids with durable accepted-inbound evidence in this database:
-	 * an accepted inbound row, or a completion identity marker left when a completed
-	 * platform row was swept. Declined receipts and context-only rows are not accepted
-	 * evidence, so an old context-only id is never classified as accepted.
+	 * Durable legacy-acknowledgement evidence for candidate ids in this database:
+	 * accepted inbound rows or completion identity markers left when a completed
+	 * platform row was swept are accepted evidence; declined receipts are reported
+	 * separately. Context-only rows and ids with no evidence belong to neither set.
 	 */
-	acceptedInboundMessageIds(platform: string, messageIds: readonly string[]): string[] {
-		if (messageIds.length === 0) return [];
+	inboundEvidence(
+		platform: string,
+		messageIds: readonly string[],
+	): { readonly acceptedMessageIds: string[]; readonly declinedMessageIds: string[] } {
+		if (messageIds.length === 0) return { acceptedMessageIds: [], declinedMessageIds: [] };
 		const placeholders = messageIds.map(() => "?").join(", ");
 		const rows = this.#db
 			.prepare(
@@ -286,11 +289,15 @@ export class InboxGroup {
 		for (const messageId of messageIds) {
 			if (this.chatDeclinedReceipt(platform, messageId) !== undefined) declined.add(messageId);
 		}
-		const result: string[] = [];
+		const acceptedMessageIds: string[] = [];
+		const declinedMessageIds: string[] = [];
 		for (const messageId of messageIds) {
-			if (declined.has(messageId)) continue;
+			if (declined.has(messageId)) {
+				declinedMessageIds.push(messageId);
+				continue;
+			}
 			if (accepted.has(messageId)) {
-				result.push(messageId);
+				acceptedMessageIds.push(messageId);
 				continue;
 			}
 			const swept =
@@ -299,9 +306,19 @@ export class InboxGroup {
 					: platform === "slack"
 						? this.slackSweptOrigin(messageId)
 						: undefined;
-			if (swept !== undefined) result.push(messageId);
+			if (swept !== undefined) acceptedMessageIds.push(messageId);
 		}
-		return result;
+		return { acceptedMessageIds, declinedMessageIds };
+	}
+
+	/**
+	 * Subset of candidate ids with durable accepted-inbound evidence in this database:
+	 * an accepted inbound row, or a completion identity marker left when a completed
+	 * platform row was swept. Declined receipts and context-only rows are not accepted
+	 * evidence, so an old context-only id is never classified as accepted.
+	 */
+	acceptedInboundMessageIds(platform: string, messageIds: readonly string[]): string[] {
+		return this.inboundEvidence(platform, messageIds).acceptedMessageIds;
 	}
 
 	/** One inbound row by global message id, including the claim fences a retry must respect. */

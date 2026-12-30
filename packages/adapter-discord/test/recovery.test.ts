@@ -5151,13 +5151,16 @@ test("a legacy ACK-only context message is not promoted when policy now admits i
 		await gateway.cursorsFlushed;
 		const state = await loadRecoveryCursors(cursorPath);
 		expect(sent).toEqual([]);
-		expect(state.acknowledged[recent]).toMatchObject({ declined: true, contextRepair: true });
+		// Missing evidence is unresolved, never a fabricated declined disposition.
+		expect(state.acknowledged[recent]).toMatchObject({ legacyUnresolved: true });
+		expect(state.acknowledged[recent]?.declined).toBeUndefined();
+		expect(state.acknowledged[recent]?.contextRepair).toBeUndefined();
 	} finally {
 		cleanupTimers();
 	}
 });
 
-test("legacy ACK-only ids are fenced when the gateway lacks evidence capability", async () => {
+test("legacy ACK-only ids stay unresolved when the gateway lacks evidence capability", async () => {
 	const directory = join(home, "ack-only-legacy-no-capability");
 	const cursorPath = join(directory, "recovery-cursor.json");
 	const cleanupTimers = trackTimers();
@@ -5185,7 +5188,8 @@ test("legacy ACK-only ids are fenced when the gateway lacks evidence capability"
 		await gateway.cursorsFlushed;
 		const state = await loadRecoveryCursors(cursorPath);
 		expect(sent).toEqual([]);
-		expect(state.acknowledged[recent]).toMatchObject({ declined: true, contextRepair: true });
+		expect(state.acknowledged[recent]).toMatchObject({ legacyUnresolved: true });
+		expect(state.acknowledged[recent]?.declined).toBeUndefined();
 	} finally {
 		cleanupTimers();
 	}
@@ -5338,7 +5342,8 @@ test("legacy acknowledgement evidence queries batch at the protocol limit", asyn
 		const state = await loadRecoveryCursors(cursorPath);
 		expect(batchSizes).toEqual([500, 1]);
 		expect(state.acknowledged[last]?.declined).toBeUndefined();
-		expect(state.acknowledged[first]).toMatchObject({ declined: true, contextRepair: true });
+		expect(state.acknowledged[first]).toMatchObject({ legacyUnresolved: true });
+		expect(state.acknowledged[first]?.declined).toBeUndefined();
 		gateway.cancelRecoveryRetry();
 	} finally {
 		cleanupTimers();

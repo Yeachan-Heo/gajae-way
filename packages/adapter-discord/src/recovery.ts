@@ -387,14 +387,18 @@ function readAcknowledged(entries: unknown): Record<string, RecoveryAcknowledged
 	return acknowledged;
 }
 
-/** Prunes declined acknowledgement fences that are past the replay horizon. */
+/**
+ * Prunes declined fences and unresolved legacy acknowledgements that are past the
+ * replay horizon. Neither may be evicted by cap while a rewind could still rediscover
+ * the message, but a row outside that horizon can never be replayed again.
+ */
 function pruneExpiredDeclinedAcknowledged(
 	acknowledged: Record<string, RecoveryAcknowledgedEntry>,
 	now = Date.now(),
 ): void {
 	const floor = snowflakeFromTimestamp(now - IMAGE_REPLAY_RETENTION_MS);
 	for (const [id, entry] of Object.entries(acknowledged)) {
-		if (entry.declined !== true) continue;
+		if (entry.declined !== true && entry.legacyUnresolved !== true) continue;
 		try {
 			if (snowflakeIsAfter(floor, id)) delete acknowledged[id];
 		} catch {
@@ -438,11 +442,13 @@ export function recordAcknowledged(
 	if (isNew) {
 		let overflow = Object.keys(acknowledged).length - cap;
 		if (overflow > 0) {
-			// Never evict a declined fence: it is the only restore-safe dedupe evidence
-			// once both image-outbox decline budgets are full. Evict ordinary
-			// acknowledgements first; declined rows age out by the replay horizon above.
+			// Never evict a declined fence or an unresolved legacy acknowledgement: the
+			// former is restore-safe dedupe evidence, and the latter must not resurface as
+			// replayable work while its disposition is unknown. Evict ordinary
+			// acknowledgements first; both bounded dispositions age out by the replay
+			// horizon above.
 			const oldest = Object.entries(acknowledged)
-				.filter(([, entry]) => entry.declined !== true)
+				.filter(([, entry]) => entry.declined !== true && entry.legacyUnresolved !== true)
 				.sort((a, b) => a[1].seq - b[1].seq);
 			for (const [id] of oldest) {
 				if (overflow <= 0) break;
