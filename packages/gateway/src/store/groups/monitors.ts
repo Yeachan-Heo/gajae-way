@@ -297,7 +297,7 @@ export interface MonitorFailureOptions {
  * - delivered: the batch's ledger delivery was confirmed by the adapter.
  * - authored_no_delivery: terminal — nothing will ever be delivered: the
  *   monitor has no channel target and no owner target is configured, or the
- *   authored note is a silence token. Explicit instead of `authored`-forever
+ *   authored answer persisted deliver:false. Explicit instead of `authored`-forever
  *   so the operator sees a finished state.
  * - failed_no_retry also covers an authored note whose delivery expired
  *   (`monitor_failures` code `delivery_expired`).

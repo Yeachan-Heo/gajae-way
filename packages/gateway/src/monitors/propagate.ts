@@ -2910,45 +2910,70 @@ export class MonitorPropagator {
 						revision?: unknown;
 					}>;
 					const facts = new Map<string, { factKey: string; revision: string }>();
+					const invalidEntryErrors = new Map<string, Error>();
 					protocolResponseEntryCount = authored.length;
 					if (!Array.isArray(authored)) throw new Error("authoring response is not an array");
-					// Strict response contract: exactly one valid entry per claimed event —
-					// a partial/missing/duplicate/extra response is a structured failure.
-					// Omitted events must stay recoverable (dispatched/failed), never
-					// silently delivered alongside their batch.
+					// Strict response contract: exactly one entry per claimed event — a
+					// partial/missing/duplicate/extra response is a whole-response failure.
+					// Entry-level semantic contradictions are collected separately below so
+					// one bad entry fails only its own event instead of every sibling.
 					const claimedIds = new Set(claimed.map((row) => row.event_id));
 					const seenIds = new Set<string>();
 					for (const entry of authored) {
-						if (typeof entry.eventId !== "string" || typeof entry.note !== "string") {
+						if (entry === null || typeof entry !== "object" || typeof entry.eventId !== "string")
 							throw new Error("authoring response entry missing eventId or note");
+					}
+					for (const entry of authored) {
+						const eventId = entry.eventId as string;
+						if (!claimedIds.has(eventId)) {
+							throw new Error(`authoring response contains unknown event ${eventId}`);
 						}
-						if (typeof entry.deliver !== "boolean") {
-							throw new Error("authoring response entry missing boolean deliver");
+						if (seenIds.has(eventId)) {
+							throw new Error(`authoring response duplicates event ${eventId}`);
 						}
-						if (entry.deliver) {
-							if (entry.note.trim() === "")
-								throw new Error("authoring response entry missing non-empty note for deliver true");
-							if (isSilentOutput(entry.note))
-								throw new Error("authoring response entry is invalid: deliver true with a silence marker note");
-						}
-						if (monitor.changeOnlyPolicy && (entry.factKey !== undefined || entry.revision !== undefined)) {
-							const { factKey, revision } = entry;
-							if (typeof factKey !== "string" || !/^[\p{L}\p{N}\-._:/@+]{1,1024}$/u.test(factKey))
-								throw new Error("authoring response factKey is invalid");
-							if (typeof revision !== "string" || !/^[\p{L}\p{N}\-._@+]{1,512}$/u.test(revision))
-								throw new Error("authoring response revision is invalid");
-							facts.set(entry.eventId, { factKey, revision });
-						}
-						if (!claimedIds.has(entry.eventId)) {
-							throw new Error(`authoring response contains unknown event ${entry.eventId}`);
-						}
-						if (seenIds.has(entry.eventId)) {
-							throw new Error(`authoring response duplicates event ${entry.eventId}`);
-						}
-						seenIds.add(entry.eventId);
+						seenIds.add(eventId);
 					}
 					for (const id of claimedIds) {
 						if (!seenIds.has(id)) throw new Error(`authoring response omits event ${id}`);
+					}
+					for (const entry of authored) {
+						const eventId = entry.eventId as string;
+						if (typeof entry.note !== "string") {
+							invalidEntryErrors.set(eventId, new Error("authoring response entry missing eventId or note"));
+							continue;
+						}
+						if (typeof entry.deliver !== "boolean") {
+							invalidEntryErrors.set(eventId, new Error("authoring response entry missing boolean deliver"));
+							continue;
+						}
+						if (entry.deliver) {
+							if (entry.note.trim() === "") {
+								invalidEntryErrors.set(
+									eventId,
+									new Error("authoring response entry missing non-empty note for deliver true"),
+								);
+								continue;
+							}
+							if (isSilentOutput(entry.note)) {
+								invalidEntryErrors.set(
+									eventId,
+									new Error("authoring response entry is invalid: deliver true with a silence marker note"),
+								);
+								continue;
+							}
+						}
+						if (monitor.changeOnlyPolicy && (entry.factKey !== undefined || entry.revision !== undefined)) {
+							const { factKey, revision } = entry;
+							if (typeof factKey !== "string" || !/^[\p{L}\p{N}\-._:/@+]{1,1024}$/u.test(factKey)) {
+								invalidEntryErrors.set(eventId, new Error("authoring response factKey is invalid"));
+								continue;
+							}
+							if (typeof revision !== "string" || !/^[\p{L}\p{N}\-._@+]{1,512}$/u.test(revision)) {
+								invalidEntryErrors.set(eventId, new Error("authoring response revision is invalid"));
+								continue;
+							}
+							facts.set(eventId, { factKey, revision });
+						}
 					}
 					protocolValidationActive = false;
 					const successfullyAuthoredIds = new Set<string>();
@@ -2957,7 +2982,8 @@ export class MonitorPropagator {
 							typeof entry.eventId === "string" &&
 							fenced.some((row) => row.event_id === entry.eventId) &&
 							typeof entry.note === "string" &&
-							typeof entry.deliver === "boolean"
+							typeof entry.deliver === "boolean" &&
+							!invalidEntryErrors.has(entry.eventId)
 						) {
 							const row = this.#database.monitors.eventGet(entry.eventId);
 							if (!row) continue;
@@ -3029,6 +3055,125 @@ export class MonitorPropagator {
 								stage: entry.deliver ? "authored" : "authored_no_delivery",
 							});
 						}
+					// Semantic entry errors fail only their own event through the same lease-fenced
+					// protocol-failure settlement path as a whole invalid response; valid siblings
+					// above are persisted and continue to delivery.
+					if (invalidEntryErrors.size > 0) {
+						const invalidRows = fenced.filter((row) => invalidEntryErrors.has(row.event_id));
+						const firstInvalidError = invalidEntryErrors.values().next().value as Error;
+						const committedFiles = await findCommittedMonitorEventFiles(
+							this.#repo,
+							invalidRows.map((row) => row.event_id),
+						);
+						let transitionedFailure = false;
+						let committedAny = false;
+						let scanIncompleteAny = false;
+						let unverifiedAny = false;
+						this.#database.transaction((tx) => {
+							for (const row of invalidRows) {
+								const rowError = invalidEntryErrors.get(row.event_id) as Error;
+								const eventFile = committedFiles.matches.get(row.event_id);
+								const outcome: MonitorEventSettlement["outcome"] = eventFile
+									? "committed_envelope_unreadable"
+									: committedFiles.complete
+										? "side_effects_unverified"
+										: "side_effect_scan_incomplete";
+								const protocolReason = classifyProtocolFailure(rowError);
+								const settlement: MonitorEventSettlement = {
+									outcome,
+									committed: eventFile !== undefined,
+									idempotencyKey: `monitor-event:${row.event_id}`,
+									...(eventFile ? { eventFile } : {}),
+									protocolReason,
+									detectedAt: new Date().toISOString(),
+								};
+								const committed = settlement.committed === true;
+								const scanIncomplete = settlement.outcome === "side_effect_scan_incomplete";
+								const unverified = !committed && !scanIncomplete;
+								const rowCode: DispatchFailureCode = committed
+									? "authoring_response_invalid_committed"
+									: scanIncomplete
+										? "authoring_response_invalid_scan_incomplete"
+										: "authoring_response_invalid_side_effects_unverified";
+								const failed = this.#database.monitors.eventFencedFail(
+									tx,
+									row.event_id,
+									leaseId,
+									batchId,
+									rowCode,
+									`dispatch phase failed (${rowCode}): ${failureDetail(rowError)}${committed ? ` committed_side_effects eventFile=${settlement.eventFile} idempotencyKey=${settlement.idempotencyKey}` : ""}${scanIncomplete ? ` side_effect_scan_incomplete idempotencyKey=${settlement.idempotencyKey}` : ""}${unverified ? ` side_effects_unverified (the events-axis scan cannot prove another axis is clean) idempotencyKey=${settlement.idempotencyKey}` : ""} ${JSON.stringify(
+										{
+											phase: dispatchPhase,
+											operation: dispatchOperation,
+											operation_args: dispatchOperationArgs,
+											sessionId: boundSessionId ?? null,
+											origin: sessionOriginKey,
+											attempt: row.dispatch_attempts + 1,
+											...(committed
+												? {
+														committed_side_effects: true,
+														event_file: settlement.eventFile,
+														idempotency_key: settlement.idempotencyKey,
+													}
+												: {}),
+											...(scanIncomplete
+												? { side_effect_scan_incomplete: true, idempotency_key: settlement.idempotencyKey }
+												: {}),
+											...(unverified
+												? { side_effects_unverified: true, idempotency_key: settlement.idempotencyKey }
+												: {}),
+										},
+									)}`,
+									now(),
+									true,
+									{
+										protocolFailure: {
+											reason: protocolReason,
+											responseByteLength: protocolResponseByteLength ?? Buffer.byteLength(response, "utf8"),
+											responseEntryCount: protocolResponseEntryCount,
+										},
+										sessionId: boundSessionId,
+										opRef,
+									},
+								);
+								if (failed) {
+									this.#database.monitors.eventSettlementSet(row.event_id, settlement);
+									this.#forgetAuthoringTurn(tx, [row.event_id], authoringTurn);
+									if (committed) committedAny = true;
+									if (scanIncomplete) scanIncompleteAny = true;
+									if (unverified) unverifiedAny = true;
+									transitionedFailure = true;
+									this.#emitStage(row, "failed_no_retry");
+								}
+							}
+						});
+						const reportedCode: DispatchFailureCode = committedAny
+							? "authoring_response_invalid_committed"
+							: scanIncompleteAny
+								? "authoring_response_invalid_scan_incomplete"
+								: unverifiedAny
+									? "authoring_response_invalid_side_effects_unverified"
+									: "authoring_response_invalid";
+						if (transitionedFailure && !readinessFailure) {
+							readinessFailure = {
+								code: reportedCode,
+								detail: `monitor dispatch failed during ${dispatchPhase}`,
+							};
+						}
+						console.error(
+							`monitor dispatch failed (${reportedCode}): events ${invalidRows.map((row) => row.event_id).join(",")}`,
+						);
+						this.deliveryExpired(invalidRows.map((row) => row.event_id));
+						await this.#recordAuthoringFailure({
+							sessionOriginKey,
+							failureClass: "protocol",
+							error: firstInvalidError,
+							sessionId: boundSessionId,
+							boundEpoch: boundSessionEpoch,
+							replayed: replayedBatch,
+							monitor,
+						});
+					}
 					// The response is validated and every fenced row has persisted output (or
 					// was recovered from stored output), so the saved operation is no longer
 					// needed for recovery. Retiring it here, after the authoring writes rather
@@ -3073,9 +3218,11 @@ export class MonitorPropagator {
 							}
 						}
 						if (noDeliveryRecorded) {
-							this.#recordReadinessSuccess(sessionOriginKey);
-							// Issue #4: clear escalation state on successful targetless dispatch
-							this.#clearConsecutiveFailedEventCount(sessionOriginKey, monitor.monitorId);
+							if (!readinessFailure) {
+								this.#recordReadinessSuccess(sessionOriginKey);
+								// Issue #4: clear escalation state on successful targetless dispatch
+								this.#clearConsecutiveFailedEventCount(sessionOriginKey, monitor.monitorId);
+							}
 							this.deliveryExpired(settledNoDelivery);
 						}
 						return;
@@ -5079,10 +5226,10 @@ export class MonitorPropagator {
 		if (result) this.#emitStage(eventRow, deliver ? "authored" : "authored_no_delivery");
 	}
 	/**
-	 * True only when the memory intent carries an explicit stored deliver:false
-	 * decision for a pre-#842 row whose authored_outputs row was swept. Legacy
-	 * intents without that field have no stored decision; never infer silence
-	 * from their note text.
+	 * A legacy intent without a stored `deliver` decision keeps the exact pre-decision
+	 * silence rule: structured `replyText` uses `isSilentNote`, while a bare string
+	 * payload counts only when it is itself a silence token. New intents carry the
+	 * explicit decision and never re-derive it from note text.
 	 */
 	#sweptIntentWasSilent(eventId: string): boolean {
 		const intent = this.#database.memory.get(`monitor-event-intent:${eventId}`);
@@ -5090,10 +5237,15 @@ export class MonitorPropagator {
 		try {
 			const parsed: unknown = JSON.parse(intent.payload_json);
 			if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
-				const deliver = (parsed as { deliver?: unknown }).deliver;
-				return deliver === false;
+				if (Object.hasOwn(parsed, "deliver")) {
+					const deliver = (parsed as { deliver?: unknown }).deliver;
+					return deliver === false;
+				}
+				const replyText = (parsed as { replyText?: unknown }).replyText;
+				if (typeof replyText === "string") return replyText.trim() === "" || isSilentOutput(replyText);
+				return false;
 			}
-			return false;
+			return typeof parsed === "string" && isSilentOutput(parsed);
 		} catch {
 			// A non-JSON payload says nothing about the note; never invent silence.
 			return false;

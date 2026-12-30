@@ -165,6 +165,106 @@ test("a mixed batch delivers only deliver true entries and records deliver false
 	}
 });
 
+test("one invalid entry fails only that event while valid siblings persist and deliver once", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-deliver-partial-"));
+	let database: Store | undefined;
+	let pipeline: MonitorPropagator | undefined;
+	let firstPrompts = 0;
+	try {
+		const ctx = await openPipeline(directory, (prompt) => {
+			firstPrompts += 1;
+			const events = eventsFromPrompt(prompt);
+			expect(events).toHaveLength(4);
+			return JSON.stringify(
+				events.map(({ eventId, payload }) => {
+					switch ((payload as { kind: string }).kind) {
+						case "contradiction":
+							return { eventId, note: "[SILENT]", deliver: true };
+						case "missing":
+							return { eventId, note: "Build alert with omitted decision." };
+						case "alert":
+							return { eventId, note: "Real alert: deploy failed.", deliver: true };
+						default:
+							return { eventId, note: "Checked queue; nothing to send.", deliver: false };
+					}
+				}),
+			);
+		});
+		database = ctx.database;
+		pipeline = ctx.propagator;
+		const monitor = ctx.registry.add({
+			name: "deliver-partial-invalid",
+			trigger: { kind: "cron", schedule: "*/5 * * * *" },
+			eventTypes: ["partial.tick"],
+			burstPolicy: "coalesce",
+			channelTarget: { origin: target },
+		});
+		const ids = {
+			contradiction: pipeline.submit(monitor.monitorId, "partial.tick", { kind: "contradiction" }),
+			missing: pipeline.submit(monitor.monitorId, "partial.tick", { kind: "missing" }),
+			alert: pipeline.submit(monitor.monitorId, "partial.tick", { kind: "alert" }),
+			skip: pipeline.submit(monitor.monitorId, "partial.tick", { kind: "skip" }),
+		};
+		await waitFor(
+			() =>
+				stage(database!, ids.contradiction) === "failed_no_retry" &&
+				stage(database!, ids.missing) === "failed_no_retry" &&
+				stage(database!, ids.alert) === "authored" &&
+				stage(database!, ids.skip) === "authored_no_delivery",
+			"mixed invalid batch did not settle",
+		);
+		await pipeline.drain();
+		expect(firstPrompts).toBe(1);
+		expect(database.monitors.authoredOutput(ids.contradiction)).toBeUndefined();
+		expect(database.monitors.authoredOutput(ids.missing)).toBeUndefined();
+		expect(database.monitors.authoredOutput(ids.alert)).toBe("Real alert: deploy failed.");
+		expect(database.monitors.authoredOutput(ids.skip)).toBe("Checked queue; nothing to send.");
+		expect(database.monitors.failure(ids.contradiction)?.code).toStartWith("authoring_response_invalid");
+		expect(database.monitors.failure(ids.contradiction)?.protocol_reason).toBe("protocol_off_contract");
+		expect(database.monitors.failure(ids.missing)?.code).toStartWith("authoring_response_invalid");
+		expect(database.monitors.failure(ids.missing)?.protocol_reason).toBe("protocol_entry_missing_field");
+		expect(database.monitors.eventSettlement(ids.contradiction)).toBeDefined();
+		expect(database.monitors.eventSettlement(ids.missing)).toBeDefined();
+		expect(database.memory.get(`monitor-event-intent:${ids.contradiction}`)).toBeUndefined();
+		expect(database.memory.get(`monitor-event-intent:${ids.missing}`)).toBeUndefined();
+		expect(database.memory.get(`monitor-event-intent:${ids.alert}`)).toBeDefined();
+		expect(database.memory.get(`monitor-event-intent:${ids.skip}`)).toBeDefined();
+		const batchIds = Object.values(ids).map((id) => database!.monitors.eventGet(id)?.batch_id);
+		expect(batchIds[0]).toBeTruthy();
+		expect(new Set(batchIds).size).toBe(1);
+		expect(outboxTexts(database)).toEqual(["Real alert: deploy failed."]);
+		expect(ctx.delivered.map((payload) => payload.text)).toEqual(["Real alert: deploy failed."]);
+
+		await pipeline.drain();
+		pipeline.dispose();
+		database.close();
+		pipeline = undefined;
+		database = undefined;
+		const restarted = await openPipeline(directory, () => {
+			throw new Error("restart must not re-author a settled response");
+		});
+		pipeline = restarted.propagator;
+		database = restarted.database;
+		await pipeline.reconcile();
+		await pipeline.drain();
+		expect(restarted.delivered).toEqual([]);
+		expect(outboxTexts(database)).toEqual(["Real alert: deploy failed."]);
+		expect(stage(database, ids.contradiction)).toBe("failed_no_retry");
+		expect(stage(database, ids.missing)).toBe("failed_no_retry");
+		expect(stage(database, ids.alert)).toBe("authored");
+		expect(stage(database, ids.skip)).toBe("authored_no_delivery");
+		expect(database.monitors.authoredOutput(ids.contradiction)).toBeUndefined();
+		expect(database.monitors.authoredOutput(ids.missing)).toBeUndefined();
+		expect(database.monitors.authoredOutput(ids.alert)).toBe("Real alert: deploy failed.");
+		expect(database.monitors.authoredOutput(ids.skip)).toBe("Checked queue; nothing to send.");
+	} finally {
+		await pipeline?.drain();
+		pipeline?.dispose();
+		database?.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 test("restart recovery uses the stored deliver decision for both values", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-deliver-restart-"));
 	let database: Store | undefined;
@@ -289,6 +389,112 @@ test("migration 74 backfills legacy authored outputs once from their pre-decisio
 			upgraded.close();
 		}
 	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("upgrade from schema 73 settles swept legacy silent intents at reconcile without rewriting payloads", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-deliver-upgrade73-"));
+	const path = join(directory, "gateway.db");
+	let database: Store | undefined;
+	let pipeline: MonitorPropagator | undefined;
+	try {
+		const fresh = await Store.open(path);
+		const registry = new MonitorRegistry(fresh);
+		const monitor = registry.add({
+			name: "legacy-intent-upgrade",
+			trigger: { kind: "cron", schedule: "*/5 * * * *" },
+			eventTypes: ["legacy.intent"],
+			burstPolicy: "serialize",
+			channelTarget: { origin: target },
+		});
+		const ids = {
+			structuredSilent: crypto.randomUUID(),
+			bareSilent: crypto.randomUUID(),
+			nonSilent: crypto.randomUUID(),
+			unparseable: crypto.randomUUID(),
+		};
+		const oldPayloads = {
+			structuredSilent: JSON.stringify({
+				kind: "monitor-event",
+				identity: `monitor-event:${ids.structuredSilent}`,
+				originRefJson: JSON.stringify(target),
+				userText: `Monitor event ${ids.structuredSilent}: legacy.intent`,
+				replyText: "[SILENT]",
+			}),
+			bareSilent: JSON.stringify("[SILENT]"),
+			nonSilent: JSON.stringify({
+				kind: "monitor-event",
+				identity: `monitor-event:${ids.nonSilent}`,
+				originRefJson: JSON.stringify(target),
+				userText: `Monitor event ${ids.nonSilent}: legacy.intent`,
+				replyText: "Legacy concrete finding.",
+			}),
+			unparseable: "not json",
+		};
+		const now = new Date().toISOString();
+		fresh.transaction((tx) => {
+			for (const id of Object.values(ids)) {
+				fresh.monitors.eventCreate(tx, {
+					eventId: id,
+					monitorId: monitor.monitorId,
+					eventType: "legacy.intent",
+					payloadJson: JSON.stringify({ id }),
+					firedAt: now,
+				});
+				fresh.monitors.eventUpdate(tx, id, "authored");
+			}
+			for (const [label, id] of Object.entries(ids)) {
+				fresh.memory.createIntent(tx, {
+					id: `monitor-event-intent:${id}`,
+					kind: "monitor-event",
+					payloadJson: oldPayloads[label as keyof typeof oldPayloads],
+				});
+			}
+		});
+		fresh.close();
+		const raw = new Database(path);
+		try {
+			raw.exec("ALTER TABLE authored_outputs DROP COLUMN deliver");
+			raw.exec("DELETE FROM schema_migrations WHERE version = 74");
+		} finally {
+			raw.close();
+		}
+		database = await Store.open(path);
+		expect(database.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+		expect(database.schemaVersion).toBe(74);
+		const reopenedRegistry = new MonitorRegistry(database);
+		let prompts = 0;
+		pipeline = new MonitorPropagator({
+			database,
+			registry: reopenedRegistry,
+			sessionPort: sessionPortFromScript({
+				bind: async () => ({ sessionId: "deliver-session" }),
+				respond: async () => {
+					prompts += 1;
+					return "[]";
+				},
+			}),
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+		});
+		await pipeline.reconcile();
+		await pipeline.drain();
+		expect(prompts).toBe(0);
+		expect(stage(database, ids.structuredSilent)).toBe("authored_no_delivery");
+		expect(stage(database, ids.bareSilent)).toBe("authored_no_delivery");
+		expect(stage(database, ids.nonSilent)).toBe("authored");
+		expect(stage(database, ids.unparseable)).toBe("authored");
+		expect(database.monitors.authoredOutput(ids.structuredSilent)).toBeUndefined();
+		expect(database.memory.get(`monitor-event-intent:${ids.structuredSilent}`)?.payload_json).toBe(
+			oldPayloads.structuredSilent,
+		);
+		expect(database.memory.get(`monitor-event-intent:${ids.bareSilent}`)?.payload_json).toBe(oldPayloads.bareSilent);
+	} finally {
+		await pipeline?.drain();
+		pipeline?.dispose();
+		database?.close();
 		await rm(directory, { recursive: true, force: true });
 	}
 });
