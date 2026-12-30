@@ -591,6 +591,27 @@ test.each([
 	expect(database!.core.metaGet(`held-media:${send.opRef}`)).toBeUndefined();
 });
 
+test("a held Discord frame with routed and local copies of one MEDIA keeps both", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const client = await startGateway(port);
+	const send = await startTurn(port, client, "h2");
+	const attachment = "/absolute/chart.png";
+	port.emitAssistant(
+		send.sessionId,
+		`[POST:${REPORT}] [SILENT] internal note\nMEDIA:${attachment}\n[BREAK]\n[SILENT]\nMEDIA:${attachment}`,
+		"held-routed-and-local-media",
+		send.opRef,
+	);
+	await eventually(
+		() => database!.core.metaGet(`held-posts:${send.opRef}`) !== undefined,
+		"routed attachment post was not held",
+	);
+	port.complete(send.opRef, "최종 답만");
+	await eventually(() => database!.inbox.nonterminalTurns(HERE).length === 0, "turn never settled");
+	expect(rows(REPORT).map((row) => JSON.parse(row.payload_json).text)).toEqual([`MEDIA:${attachment}`]);
+	expect(rows(HERE).map((row) => JSON.parse(row.payload_json).text)).toEqual([`최종 답만\nMEDIA:${attachment}`]);
+});
+
 test.each([
 	["POST", `[POST:${REPORT}]`],
 	["REPLY", "[REPLY:discord:report-room]"],

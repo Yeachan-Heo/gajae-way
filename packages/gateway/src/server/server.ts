@@ -6169,6 +6169,7 @@ async function createInboundTurnLifecycle(
 			readonly routeKey: string;
 			readonly paths: readonly string[];
 		}[] = [];
+		const heldLocalNativeMedia = new Set<string>();
 		const partRouteKey = (rawPart: string): string => {
 			const postMatch = rawPart.match(POST_TOKEN);
 			if (postMatch) {
@@ -6204,7 +6205,10 @@ async function createInboundTurnLifecycle(
 			const routeKey = partRouteKey(part);
 			// A held (speech-gated) part keeps its route only when it addresses another
 			// conversation; local files are already in heldNativeMedia for the terminal.
-			if (source === "held" && routeKey === key) return;
+			if (source === "held" && routeKey === key) {
+				for (const path of paths) heldLocalNativeMedia.add(path);
+				return;
+			}
 			silentMediaParts.push({ route, routeKey, paths });
 		};
 		for (const part of message
@@ -6329,7 +6333,7 @@ async function createInboundTurnLifecycle(
 			}
 			let changed = false;
 			for (const path of routedMedia) {
-				if (localMedia.has(path) || heldNativeMediaBeforeFrame.has(path)) continue;
+				if (localMedia.has(path) || heldLocalNativeMedia.has(path) || heldNativeMediaBeforeFrame.has(path)) continue;
 				if (heldNativeMedia.delete(path)) changed = true;
 			}
 			if (changed) writeMetaList(heldMediaMetaKey, heldNativeMedia);
