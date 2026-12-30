@@ -5600,7 +5600,7 @@ describe("#827: a raw failed report without a receipt is not a proven failure", 
 		withAuthority?: boolean;
 		batchSize?: number;
 		errorCode?: string;
-		receiptState?: "missing" | "unknown";
+		receiptState?: "missing" | "unknown" | "absent";
 	}) {
 		home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-827-"));
 		database = await Store.open(join(home, "gateway.db"));
@@ -5748,6 +5748,22 @@ describe("#827: a raw failed report without a receipt is not a proven failure", 
 			expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBe(pointer);
 			expect(db.monitors.eventGet(eventId)?.dispatch_attempts).toBe(2);
 			expect(db.monitors.failure(eventId)?.code).toBe("authoring_result_unreadable");
+		});
+	}
+
+	for (const errorCode of ["claude_interrupted", "codex_interrupted", "claude_exit_143"]) {
+		test(`a CLI turn that ended without a result (${errorCode}) is held, not sent again`, async () => {
+			const { db, eventIds, pointer, sessionPort, propagator, prompts, advance } = await failedTurn({
+				attempts: 1,
+				errorCode,
+				receiptState: "absent",
+			});
+			const eventId = eventIds[0] as string;
+			advance(MONITOR_EVENT_RETRY_BACKOFF_MS[1]! + 1000);
+			await propagator.reconcile();
+			expect(prompts()).toBe(0);
+			expect(sessionPort.sendAttempts).toHaveLength(0);
+			expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBe(pointer);
 		});
 	}
 

@@ -13,6 +13,7 @@ import {
 	type ChatHistoryEntry,
 	type ChatMessagePayload,
 	type ChatProgressActivity,
+	CLI_ENGINE_SPECS,
 	describeChatPlatforms,
 	type EngagementContext,
 	encodeFrame,
@@ -21,6 +22,7 @@ import {
 	GATEWAY_STARTING_GRACE_MS,
 	type HelloPayload,
 	isChatPlatform,
+	isCliEngine,
 	isPlatformMessageId,
 	isShutupToken,
 	isSilentOutput,
@@ -58,6 +60,7 @@ import {
 	type ReactionRef,
 	type RequestFrame,
 	reactionAllowlistDescription,
+	resolveGjcProfileForCliEngine,
 	resolveReactionEmoji,
 	SESSION_LIST_DEFAULT_LIMIT,
 	SESSION_LIST_MAX_BOOTSTRAP_ITEMS,
@@ -106,7 +109,7 @@ import { initializeMemory, memoryRoot } from "../memory/doctrine";
 import { searchMemory } from "../memory/retrieve";
 import { validateMemory } from "../memory/validator";
 import { MONITOR_REPORT_MESSAGE_ID_PREFIX, MonitorPropagator } from "../monitors/propagate";
-import { MonitorRegistry, reconcileAgyMonitorOverrides } from "../monitors/registry";
+import { MonitorRegistry, reconcileCliMonitorOverrides } from "../monitors/registry";
 import { MonitorRuntime } from "../monitors/runtime";
 import { DEFAULT_CRON_CATCH_UP, nextCronFire } from "../monitors/triggers/cron";
 import { verifyOperatorToken } from "../operator-auth";
@@ -114,7 +117,7 @@ import { backupDatabase, integrityDatabase } from "../ops/backup";
 import { cycleResponse, RuntimeCycleProjector } from "../ops/cycle";
 import { type LegacyTerminalMirrorDelivery, OriginSilentAlerter } from "../ops/origin-silent";
 import { DEFAULT_SLO_DAYS, evaluateSlo, type SloRecorder } from "../ops/slo";
-import { resolveGjcProfileToAgy, validateAgyModelSelection } from "../orchestrator/agy-profiles";
+import { validateCliModelSelection } from "../orchestrator/cli-profiles";
 import { commandCompletionCheck } from "../orchestrator/completion-check";
 import { ghCheckStatusClient } from "../orchestrator/gh-checks";
 import { LaneGovernor } from "../orchestrator/lane-governor";
@@ -1289,7 +1292,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 	);
 	const botAudienceTurns = new BotAudienceTurnGuard(options.database.core);
 	const engine = options.config.engine ?? "gjc";
-	if (engine === "agy") reconcileAgyMonitorOverrides(options.database, options.config.gjc.agentDir);
+	if (isCliEngine(engine)) reconcileCliMonitorOverrides(engine, options.database, options.config.gjc.agentDir);
 	const registry = new MonitorRegistry(options.database, { engine, agentDir: options.config.gjc.agentDir });
 	const memory = new MemoryClosureQueue(options.database, options.config.home);
 	const readiness = new FunctionalReadiness();
@@ -1761,8 +1764,8 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 			maxLanes: lanes.maxLanes,
 			agentDir:
 				options.broker?.agentDir ??
-				(options.config.engine === "agy"
-					? (options.config.agy?.stateDir ?? options.config.gjc.agentDir)
+				(isCliEngine(options.config.engine)
+					? (options.config[options.config.engine]?.stateDir ?? options.config.gjc.agentDir)
 					: options.config.gjc.agentDir),
 			home: options.config.home,
 			memoryRoot: memoryRoot(options.config.home),
@@ -4035,19 +4038,23 @@ async function sendChat(
 			);
 			const change = outcome.rebind;
 			if (!change) return outcome.text;
-			if (change.kind === "set" && runtime.config.engine === "agy") {
+			if (change.kind === "set" && isCliEngine(runtime.config.engine)) {
 				// Refuse an unusable selection before touching the live session, but keep
-				// the owner's selection as typed in `conversation_model`. The AGY session
+				// the owner's selection as typed in `conversation_model`. The CLI session
 				// port resolves a GJC profile preset for the live session itself, so the
-				// shared override never becomes an AGY model id that a later GJC cutover
+				// shared override never becomes a CLI model id that a later GJC cutover
 				// would consume as a profile ID.
-				const validated = await validateAgyModelSelection(change.selection, runtime.config.gjc.agentDir);
+				const validated = await validateCliModelSelection(
+					runtime.config.engine,
+					change.selection,
+					runtime.config.gjc.agentDir,
+				);
 				if (!validated.ok) {
 					return `could not set the model to **${describeSelection(change.selection)}**: ${validated.error}. The previous model stays in effect.`;
 				}
 			}
 			const selection = change.kind === "set" ? change.selection : runtime.config.model;
-			if (!selection && !(change.kind === "clear" && runtime.config.engine === "agy"))
+			if (!selection && !(change.kind === "clear" && isCliEngine(runtime.config.engine)))
 				throw new Error("/model clear produced a rebind without a configured gateway default");
 			const applied = await apply(selection, () => commitModelChange(options.database, key, change));
 			return applied.kind === "applied" ? outcome.text : modelChangeRefusedText(change, applied);
@@ -5200,15 +5207,36 @@ async function createInboundTurnLifecycle(
 			: [...prepared.selectedMessageIds, editedOriginalId(row.message_id) ?? row.message_id];
 		contextOmissionRevision = prepared.omissionRevision;
 
+		const parentKey =
+			(origin.kind === "thread" || origin.kind === "topic") && origin.parentId
+				? originKey({ platform: origin.platform, kind: "channel", conversationId: origin.parentId })
+				: undefined;
+		// An unrestricted engine acts on whatever a prompt says with the gateway
+		// user's rights, so its prompts carry only text the gateway wrote or a
+		// message it accepted for an answer (those alone reach the inbox).
+		// Reactions and button presses can come from anyone and are left out too.
+		const engine = runtime.config.engine;
+		const unrestricted = isCliEngine(engine) && CLI_ENGINE_SPECS[engine].unrestricted;
+		const mayEnterPrompt = (messageId: string): boolean =>
+			!unrestricted ||
+			messageId.startsWith("post/") ||
+			messageId.startsWith("panel/") ||
+			[key, ...(parentKey === undefined ? [] : [parentKey])].some(
+				(candidate) => options.database.inbox.messageRow(messageId, candidate)?.source === "platform",
+			);
+		const contextRows = prepared.rows.filter((entry) => mayEnterPrompt(entry.message_id));
+		const withheld = prepared.rows.length - contextRows.length;
+		const quoted = engagement?.replyTo;
+		const headerEngagement =
+			quoted && quoted.fromSelf !== true && !(quoted.messageId && mayEnterPrompt(quoted.messageId))
+				? { ...engagement, replyTo: { messageId: quoted.messageId } }
+				: engagement;
+
 		// Include thread root on first turn in a thread or topic
 		let threadRootLine: string | undefined;
 		let threadRootMessageId: string | undefined;
 		let terminalThreadRootHistory: readonly ChatHistoryEntry[] = [];
-		if (
-			(origin.kind === "thread" || origin.kind === "topic") &&
-			origin.parentId &&
-			!options.database.inbox.hasThreadTurns(key, row.message_id)
-		) {
+		if (parentKey !== undefined && !options.database.inbox.hasThreadTurns(key, row.message_id)) {
 			// The root's inbound message id is derived from the thread origin: a Slack thread's
 			// conversationId is `<C>:<ts>`, a Discord thread id equals its starter message id, and a
 			// Telegram topic `<chat>.<thread>` is rooted at `telegramInboundMessageId` `<chat>:<thread>`.
@@ -5220,7 +5248,6 @@ async function createInboundTurnLifecycle(
 				origin.kind === "topic" && origin.platform === "telegram"
 					? origin.conversationId.replace(".", ":")
 					: origin.conversationId;
-			const parentKey = originKey({ platform: origin.platform, kind: "channel", conversationId: origin.parentId });
 			const terminalParentRoot = options.database.inbox.messageRow(rootMessageId, parentKey);
 			if (terminalParentRoot?.source === "platform" && terminalParentRoot.state === "done")
 				terminalThreadRootHistory = readStoredChatHistory(terminalParentRoot);
@@ -5235,7 +5262,7 @@ async function createInboundTurnLifecycle(
 						confirmedDeliveryRootRow(options.database, parentKey, aliased);
 			}
 
-			if (rootRow) {
+			if (rootRow && mayEnterPrompt(rootRow.message_id)) {
 				threadRootMessageId = rootRow.message_id;
 				const escapedBody = escapeUntrustedContentDelimiters(
 					redactPromptContext(redactHistoricalAttachments(rootRow.body)),
@@ -5247,7 +5274,7 @@ async function createInboundTurnLifecycle(
 			}
 		}
 
-		const lines = prepared.rows
+		const lines = contextRows
 			.filter((entry) => entry.message_id !== threadRootMessageId)
 			.map(
 				(entry) =>
@@ -5258,23 +5285,28 @@ async function createInboundTurnLifecycle(
 			prepared.omittedOldestAt && prepared.omittedNewestAt
 				? `; timestamps ${prepared.omittedOldestAt}..${prepared.omittedNewestAt}`
 				: "";
-		const droppedNote =
+		const withheldNote =
+			withheld > 0 ? `[${withheld} unread message(s) or reaction(s) you were not asked to answer are not shown]\n` : "";
+		const omittedNote =
 			omitted > 0
 				? `[${omitted} older unread message(s) omitted: ${prepared.expiredCount} expired outside floor ${prepared.effectiveFloor}, ${prepared.truncatedCount} truncated by the newest-${prepared.rows.length} window${omittedRange}]\n`
 				: "";
+		const droppedNote = `${omittedNote}${withheldNote}`;
 		// A fresh session (new epoch) also gets the recent thread it is joining,
 		// not only the unread diff: without it the persona answers as if the
 		// conversation had just started.
 		const isFreshSession = bootstrapPending;
-		const recent = isFreshSession
-			? recentConversation(
-					options.database,
-					key,
-					RECENT_HISTORY_MAX,
-					new Date(Date.now() - RECENT_HISTORY_WINDOW_MS).toISOString(),
-					redactPromptContext,
-				)
-			: [];
+		const recent = (
+			isFreshSession
+				? recentConversation(
+						options.database,
+						key,
+						RECENT_HISTORY_MAX,
+						new Date(Date.now() - RECENT_HISTORY_WINDOW_MS).toISOString(),
+						redactPromptContext,
+					)
+				: []
+		).filter((entry) => entry.id === undefined || mayEnterPrompt(entry.id));
 		const inWindowIds = new Set(prepared.selectedMessageIds);
 		const recentLines = recent
 			.filter(
@@ -5293,7 +5325,7 @@ async function createInboundTurnLifecycle(
 		for (const entry of recent) if (entry.id !== undefined) excludedHistoryIds.add(entry.id);
 		const historyCutoff = Date.now() - CONVERSATION_DIFF_MAX_AGE_MS;
 		const historyLines = historyEntries
-			.filter((entry) => !excludedHistoryIds.has(entry.messageId))
+			.filter((entry) => !excludedHistoryIds.has(entry.messageId) && mayEnterPrompt(entry.messageId))
 			.filter((entry) => Date.parse(entry.receivedAt) >= historyCutoff)
 			.sort((left, right) => {
 				const byTime = Date.parse(left.receivedAt) - Date.parse(right.receivedAt);
@@ -5345,7 +5377,7 @@ async function createInboundTurnLifecycle(
 							: ""
 				}`,
 			);
-			return `${header}${laneReport ? internalTriggerText() : `${speaker ? `${composeTurnHeader({ speaker, place, authorId: engagement?.authorId, messageId: row.message_id, engagement })}\n` : ""}${triggerBody}`}`;
+			return `${header}${laneReport ? internalTriggerText() : `${speaker ? `${composeTurnHeader({ speaker, place, authorId: engagement?.authorId, messageId: row.message_id, engagement: headerEngagement })}\n` : ""}${triggerBody}`}`;
 		};
 		composeThreadContextTurnText = composeContextTurnText;
 		joinedThreadHistoryLinesForPrompt = historyLines;
@@ -5423,15 +5455,21 @@ async function createInboundTurnLifecycle(
 		turnText = `${composeThreadContextTurnText(selectedHistory)}${turnTextAdditions}`;
 	}
 	let modelOverride = options.database.bindings.modelGet(key)?.selection;
-	if (modelOverride !== undefined && runtime.config.engine === "agy") {
+	if (modelOverride !== undefined && isCliEngine(runtime.config.engine)) {
 		// Validate for this engine without rewriting the shared override: it stores
 		// the owner's selection as typed, so a GJC profile preset must survive here
-		// and resolve to an AGY selector only inside the AGY session port. An
-		// override AGY cannot serve falls back to the configured model for this
+		// and resolve to the engine's selector only inside the CLI session port. An
+		// override the engine cannot serve falls back to the configured model for this
 		// engine and is preserved for a later cutover back to GJC.
-		const validated = await validateAgyModelSelection(modelOverride, runtime.config.gjc.agentDir);
+		const validated = await validateCliModelSelection(
+			runtime.config.engine,
+			modelOverride,
+			runtime.config.gjc.agentDir,
+		);
 		if (!validated.ok) {
-			console.warn(`model_override_incompatible engine=agy origin=${key} action=fallback reason=${validated.error}`);
+			console.warn(
+				`model_override_incompatible engine=${runtime.config.engine} origin=${key} action=fallback reason=${validated.error}`,
+			);
 			modelOverride = undefined;
 		}
 	}
@@ -7783,7 +7821,7 @@ function writeError(connection: Connection, error: unknown, id?: string): void {
 
 /**
  * Model-choice profiles come from the configured GJC agent directory even when
- * the active broker is AGY (whose `agentDir` is broker authority state).
+ * the active engine is a CLI one (whose `agentDir` is broker authority state).
  */
 function modelChoiceProfileContext(
 	config: GatewayConfig,
@@ -7792,10 +7830,11 @@ function modelChoiceProfileContext(
 	readonly agentDir: string | undefined;
 	readonly includeProfile?: (name: string, definition: unknown) => boolean;
 } {
-	if (config.engine === "agy") {
+	const { engine } = config;
+	if (isCliEngine(engine)) {
 		return {
 			agentDir: config.gjc.agentDir,
-			includeProfile: (_name, definition) => resolveGjcProfileToAgy(definition).ok,
+			includeProfile: (_name, definition) => resolveGjcProfileForCliEngine(engine, definition).ok,
 		};
 	}
 	return { agentDir: brokerAgentDir ?? config.gjc.agentDir };

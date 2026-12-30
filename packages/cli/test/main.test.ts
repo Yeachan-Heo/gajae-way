@@ -3208,3 +3208,57 @@ describe("memory async operations (#473)", () => {
 		}
 	});
 });
+
+describe("spawn dispatch", () => {
+	test("main dispatches spawn with isolated home, writes persona files, and reports valid monitor specs", async () => {
+		const root = await mkdtemp(join(tmpdir(), "gajaeway-cli-spawn-repo-"));
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-cli-spawn-home-"));
+		const userHome = await mkdtemp(join(tmpdir(), "gajaeway-cli-spawn-user-"));
+		const previousHome = process.env.GAJAEWAY_HOME;
+		const previousUserHome = process.env.HOME;
+		try {
+			process.env.GAJAEWAY_HOME = home;
+			process.env.HOME = userHome;
+			const repo = join(root, "demo-repo");
+			await mkdir(join(repo, ".git"), { recursive: true });
+			await writeFile(join(repo, "package.json"), "{}");
+			const runCommand = async (argv: readonly string[]) => {
+				const joined = argv.join(" ");
+				if (joined.includes("config --global --get user.name")) return { exitCode: 0, stdout: "CLI Tester\n" };
+				if (joined.includes("config --global --get user.email")) return { exitCode: 0, stdout: "cli@example.com\n" };
+				if (joined.includes("remote get-url")) return { exitCode: 0, stdout: "git@github.com:owner/demo-repo.git\n" };
+				if (joined.includes("branch --show-current")) return { exitCode: 0, stdout: "main\n" };
+				if (joined.includes("log ")) return { exitCode: 0, stdout: "1798500000\n" };
+				return { exitCode: 1, stdout: "" };
+			};
+			const logs: string[] = [];
+			await main(["spawn", "--scan-dir", repo, "--name", "TestEmployee", "--lang", "en", "--json"], {
+				spawn: { log: (line) => logs.push(line), runCommand, cwd: root, env: process.env },
+			});
+			expect(logs).toHaveLength(1);
+			const result = JSON.parse(logs[0] ?? "{}") as {
+				written: string[];
+				profile: {
+					ownerName: string;
+					repos: Array<{ name: string }>;
+					suggestedMonitors: Array<{ spec: { trigger: { kind: string } } }>;
+				};
+			};
+			expect(result.written).toHaveLength(4);
+			expect(result.profile.ownerName).toBe("CLI Tester");
+			expect(result.profile.repos.map((repoInfo) => repoInfo.name)).toEqual(["demo-repo"]);
+			expect(result.profile.suggestedMonitors[0]?.spec.trigger.kind).toBe("cron");
+			const userMd = await readFile(join(home, "workspace/USER.md"), "utf8");
+			expect(userMd).toContain("CLI Tester");
+			expect(userMd).toContain("demo-repo");
+		} finally {
+			if (previousHome === undefined) delete process.env.GAJAEWAY_HOME;
+			else process.env.GAJAEWAY_HOME = previousHome;
+			if (previousUserHome === undefined) delete process.env.HOME;
+			else process.env.HOME = previousUserHome;
+			await rm(root, { recursive: true, force: true });
+			await rm(home, { recursive: true, force: true });
+			await rm(userHome, { recursive: true, force: true });
+		}
+	});
+});
