@@ -29,16 +29,23 @@ WORKDIR /app
 # Copy compiled binaries from builder
 COPY --from=builder /build/dist /usr/local/bin
 
-# Install gjc (required by gateway for AI runtime), pinned to the release
-# declared by the gateway manifest so the installer and binary always match
+# Install gjc (required by gateway for AI runtime) at the release pinned by the
+# gateway manifest. The assets come straight from that release: the tag is already
+# known, so the build needs no installer and no rate-limited GitHub API request.
 COPY packages/gateway/package.json /tmp/gjc-install/package.json
 RUN cd /tmp/gjc-install && \
     GJC_VERSION="$(python3 -c 'import json; print(json.load(open("package.json"))["gjc"]["version"])')" && \
-    curl -fsSL "https://raw.githubusercontent.com/Yeachan-Heo/gajae-code/v${GJC_VERSION}/scripts/install.sh" -o install.sh && \
-    bash install.sh --ref "v${GJC_VERSION}" && \
-    cp /root/.local/bin/gjc /usr/local/bin/gjc && \
-    chmod +x /usr/local/bin/gjc && \
-    rm -rf /tmp/gjc-install /root/.local/bin
+    case "$(uname -m)" in \
+        x86_64) ASSET=gjc-linux-x64 ;; \
+        aarch64) ASSET=gjc-linux-arm64 ;; \
+        *) echo "No gjc release binary for $(uname -m)" >&2; exit 1 ;; \
+    esac && \
+    RELEASE="https://github.com/Yeachan-Heo/gajae-code/releases/download/v${GJC_VERSION}" && \
+    curl -fsSL --retry 3 -O "${RELEASE}/${ASSET}" -O "${RELEASE}/gajae-release-binaries.sha256" && \
+    grep " ${ASSET}\$" gajae-release-binaries.sha256 | sha256sum -c - && \
+    install -m 755 "${ASSET}" /usr/local/bin/gjc && \
+    HOME=/tmp/gjc-install gjc --version | grep -Fx "gjc/${GJC_VERSION}" && \
+    rm -rf /tmp/gjc-install
 
 # Create non-root user for security (use existing user if available, else create with UID 1001)
 RUN id gajaeway 2>/dev/null || useradd -m -u 1001 gajaeway
