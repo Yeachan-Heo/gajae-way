@@ -2907,10 +2907,15 @@ test("gateway.adapterRecovery pages pending legacy roots within one frame and re
 	})) as {
 		readonly recorded: true;
 		readonly acceptedMessageIds?: readonly string[];
+		readonly declinedMessageIds?: readonly string[];
 		readonly pendingThreadRoots?: unknown;
 		readonly nextCursor?: unknown;
 	};
-	expect(evidence).toEqual({ recorded: true, acceptedMessageIds: rootIds.slice(0, 500) });
+	expect(evidence).toEqual({
+		recorded: true,
+		acceptedMessageIds: rootIds.slice(0, 500),
+		declinedMessageIds: [],
+	});
 	expect(evidence.pendingThreadRoots).toBeUndefined();
 	expect(evidence.nextCursor).toBeUndefined();
 	for (const invalid of [

@@ -311,16 +311,6 @@ export class InboxGroup {
 		return { acceptedMessageIds, declinedMessageIds };
 	}
 
-	/**
-	 * Subset of candidate ids with durable accepted-inbound evidence in this database:
-	 * an accepted inbound row, or a completion identity marker left when a completed
-	 * platform row was swept. Declined receipts and context-only rows are not accepted
-	 * evidence, so an old context-only id is never classified as accepted.
-	 */
-	acceptedInboundMessageIds(platform: string, messageIds: readonly string[]): string[] {
-		return this.inboundEvidence(platform, messageIds).acceptedMessageIds;
-	}
-
 	/** One inbound row by global message id, including the claim fences a retry must respect. */
 	admissionMessage(messageId: string): InboundAdmissionRow | undefined {
 		const row = this.#db

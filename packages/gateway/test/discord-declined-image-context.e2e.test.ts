@@ -361,10 +361,6 @@ test("accepted inbound evidence excludes context-only and declined ids", async (
 			"swept-record",
 			"missing-record",
 		];
-		expect(database.inbox.acceptedInboundMessageIds("discord", candidates)).toEqual([
-			"accepted-record",
-			"swept-record",
-		]);
 		expect(database.inbox.inboundEvidence("discord", candidates)).toEqual({
 			acceptedMessageIds: ["accepted-record", "swept-record"],
 			declinedMessageIds: ["declined-record"],
