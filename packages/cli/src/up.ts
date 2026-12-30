@@ -19,7 +19,7 @@ import { enabledAdapters, type RunSetupOptions, runSetup, SETUP_ENGINES, type Se
 import { type RunSpawnOptions, runSpawn } from "./spawn";
 
 export const UP_USAGE =
-	"usage: gajaeway up [--engine gjc|agy] [--adapters slack,discord,telegram] [--owner ID[,ID...]] [--discord-app-id ID] [--from-env] [--open] [--skip-setup] [--skip-spawn] [--name NAME] [--lang en|ko] [--bin-dir DIR] [--timeout-ms N]";
+	"usage: gajaeway up [--engine gjc|agy] [--adapters slack,discord,telegram] [--owner ID[,ID...]] [--discord-app-id ID] [--from-env] [--open] [--skip-setup] [--skip-spawn] [--name NAME] [--lang en|ko] [--bin-dir DIR] [--home DIR] [--timeout-ms N]";
 
 export interface ParsedUpArgs {
 	readonly engine?: SetupEngine;
@@ -33,6 +33,7 @@ export interface ParsedUpArgs {
 	readonly employeeName?: string;
 	readonly lang?: "en" | "ko";
 	readonly binDir?: string;
+	readonly home?: string;
 	readonly timeoutMs: number;
 }
 
@@ -114,7 +115,11 @@ export interface DownOptions {
 	readonly socket?: string;
 	readonly log?: (line: string) => void;
 	/** Test seam for sending graceful `gateway.shutdown` over the daemon socket. */
-	readonly shutdownGateway?: (socketPath: string, expectedPid: number) => Promise<boolean>;
+	readonly shutdownGateway?: (
+		socketPath: string,
+		expectedPid: number,
+		expectedStartIdentity: string | undefined,
+	) => Promise<boolean>;
 	/** Test seam for reading an OS process start identity (used to detect PID reuse). */
 	readonly readProcessStartIdentity?: (pid: number) => Promise<string | undefined> | string | undefined;
 	/** Test seam for verifying a persisted PID still belongs to its recorded gajae-way process. */
@@ -191,6 +196,7 @@ export function parseUpArgs(args: readonly string[]): ParsedUpArgs {
 	let employeeName: string | undefined;
 	let lang: "en" | "ko" | undefined;
 	let binDir: string | undefined;
+	let home: string | undefined;
 	let timeoutMs = DEFAULT_UP_TIMEOUT_MS;
 
 	for (let i = 0; i < args.length; i++) {
@@ -233,6 +239,11 @@ export function parseUpArgs(args: readonly string[]): ParsedUpArgs {
 			const value = args[++i]?.trim();
 			if (!value || value.startsWith("--")) throw new SetupError(`--bin-dir expects a directory\n${UP_USAGE}`);
 			binDir = value;
+		} else if (flag === "--home") {
+			const value = args[++i]?.trim();
+			if (!value || value.startsWith("--") || !isAbsolute(value))
+				throw new SetupError(`--home expects an absolute directory\n${UP_USAGE}`);
+			home = value;
 		} else if (flag === "--timeout-ms") {
 			const raw = args[++i];
 			const parsed = raw ? Number.parseInt(raw, 10) : Number.NaN;
@@ -257,6 +268,7 @@ export function parseUpArgs(args: readonly string[]): ParsedUpArgs {
 		...(employeeName ? { employeeName } : {}),
 		...(lang ? { lang } : {}),
 		...(binDir ? { binDir } : {}),
+		...(home ? { home } : {}),
 		timeoutMs,
 	};
 }
@@ -290,7 +302,14 @@ const PROJECT_ENV_FILES = [
 	".env.test.local",
 ];
 
-function projectDotenvDeclaresBinDir(cwd: string, env: NodeJS.ProcessEnv): boolean {
+function projectDotenvDeclares(
+	cwd: string,
+	env: NodeJS.ProcessEnv,
+	selectors: readonly string[],
+	options: { readonly requireEnvDefined?: boolean } = {},
+): string | undefined {
+	const wanted = new Set(selectors);
+	const requireEnvDefined = options.requireEnvDefined !== false;
 	const roots = new Set<string>([cwd, process.cwd()]);
 	if (env.PWD) roots.add(env.PWD);
 	for (const root of roots) {
@@ -306,18 +325,41 @@ function projectDotenvDeclaresBinDir(cwd: string, env: NodeJS.ProcessEnv): boole
 				const name = match[1];
 				if (name === undefined) continue;
 				const key = process.platform === "win32" ? name.toUpperCase() : name;
-				if (key === "GAJAEWAY_BIN_DIR") return true;
+				if (wanted.has(key) && (!requireEnvDefined || env[key] !== undefined)) return key;
 			}
 		}
 	}
-	return false;
+	return undefined;
 }
 
 /** Fail closed when a project dotenv could feed the companion executable selector. */
 function assertTrustedBinDirEnvironment(cwd: string, env: NodeJS.ProcessEnv): void {
 	if (!env.GAJAEWAY_BIN_DIR?.trim()) return;
-	if (projectDotenvDeclaresBinDir(cwd, env)) {
+	if (projectDotenvDeclares(cwd, env, ["GAJAEWAY_BIN_DIR"]) !== undefined) {
 		throw new SetupError("Cannot trust project-declared GAJAEWAY_BIN_DIR; launch from a clean service directory");
+	}
+}
+
+/** Fail closed when a project dotenv could feed the PATH used by setup, spawn, or launched children. */
+function assertTrustedUpPathEnvironment(cwd: string, env: NodeJS.ProcessEnv): void {
+	if (projectDotenvDeclares(cwd, env, ["PATH"]) !== undefined) {
+		throw new SetupError("Cannot trust project-declared PATH; launch from a clean service directory");
+	}
+}
+
+/** Fail closed when a project dotenv could redirect `up` to a project-controlled home. */
+function assertTrustedUpHomeEnvironment(
+	cwd: string,
+	env: NodeJS.ProcessEnv,
+	options: { readonly allowGajaewayHomeOverride?: boolean } = {},
+): void {
+	const selectors = options.allowGajaewayHomeOverride
+		? ["HOME", "USERPROFILE"]
+		: ["GAJAEWAY_HOME", "HOME", "USERPROFILE"];
+	const declared = projectDotenvDeclares(cwd, env, selectors);
+	if (declared !== undefined) {
+		const override = declared === "GAJAEWAY_HOME" ? " or pass --home" : "";
+		throw new SetupError(`Cannot trust project-declared ${declared}; launch from a clean service directory${override}`);
 	}
 }
 
@@ -331,7 +373,8 @@ function assertTrustedBinDirEnvironment(cwd: string, env: NodeJS.ProcessEnv): vo
  * directory must not be able to hijack the trusted binaries `up` launches.
  * A project dotenv may not supply `GAJAEWAY_BIN_DIR`; an explicit `--bin-dir`
  * override stays trusted, while inherited env vars are rejected when a project
- * dotenv declares the selector as well.
+ * dotenv declares the selector as well. Bare names fall back to `PATH`, so fail
+ * closed when a project dotenv could supply that lookup path.
  */
 export async function resolveGajaewayBinary(
 	name: string,
@@ -342,12 +385,19 @@ export async function resolveGajaewayBinary(
 		readonly cwd?: string;
 	} = {},
 ): Promise<string> {
+	const env = options.env ?? process.env;
+	const cwd = options.cwd ?? process.cwd();
 	if (!options.binDir?.trim()) {
-		assertTrustedBinDirEnvironment(options.cwd ?? process.cwd(), options.env ?? process.env);
+		assertTrustedBinDirEnvironment(cwd, env);
 	}
 	for (const dir of gajaewayBinDirCandidates(options)) {
 		const candidate = join(dir, name);
 		if (await isExecutableFile(candidate)) return candidate;
+	}
+	if (!isAbsolute(name) && projectDotenvDeclares(cwd, env, ["PATH"], { requireEnvDefined: false }) !== undefined) {
+		throw new SetupError(
+			`Cannot trust project-declared PATH for bare ${name} resolution; launch from a clean service directory or pass --bin-dir`,
+		);
 	}
 	return name;
 }
@@ -1033,19 +1083,34 @@ async function openVerifiedProcessHandle(
 	return undefined;
 }
 
-async function defaultShutdownGateway(socketPath: string, expectedPid: number): Promise<boolean> {
+async function defaultShutdownGateway(
+	socketPath: string,
+	expectedPid: number,
+	expectedStartIdentity: string | undefined,
+	readStartIdentity: (pid: number) => Promise<string | undefined> | string | undefined = readProcessStartIdentity,
+): Promise<boolean> {
+	// A legacy record without an OS start identity cannot prove which process generation the
+	// socket peer belongs to, so do not send the RPC at all.
+	if (!expectedStartIdentity) return false;
 	try {
 		const client = await GajaewayClient.connectSocket(socketPath, {
 			requestTimeoutMs: 5_000,
 			negotiationTimeoutMs: 2_000,
 		});
 		try {
-			// Bind the shutdown RPC to the tracked daemon on this same connection: if the
-			// socket is answered by a different gateway (for example after a service-manager
-			// restart), its reported PID does not match the tracked daemon, so it is not
-			// shut down.
+			// Bind the shutdown RPC to the tracked daemon generation on this same connection:
+			// if the socket is answered by a replacement gateway (for example after a
+			// service-manager restart that reused the PID), either its reported PID or its
+			// live OS start identity differs from the tracked daemon, so it is not shut down.
 			const status = await client.status();
 			if (status.pid !== expectedPid) return false;
+			let peerIdentity: string | undefined;
+			try {
+				peerIdentity = await readStartIdentity(status.pid);
+			} catch {
+				return false;
+			}
+			if (peerIdentity === undefined || peerIdentity !== expectedStartIdentity) return false;
 			await client.request("gateway.shutdown", {});
 			return true;
 		} finally {
@@ -1073,6 +1138,10 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 	const log = options.log ?? ((line: string) => console.log(line));
 	const env = options.env ?? process.env;
 	const cwd = options.cwd ?? process.cwd();
+	const explicitHome = parsed.home;
+	assertTrustedUpHomeEnvironment(cwd, env, { allowGajaewayHomeOverride: explicitHome !== undefined });
+	assertTrustedUpPathEnvironment(cwd, env);
+	const home = explicitHome ?? options.home;
 	const sleep = options.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
 	const rawProbeGateway = options.probeGateway ?? defaultProbeGateway;
 	const probeGateway = async (socketPath: string): Promise<GatewayProbeState> => {
@@ -1096,14 +1165,22 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 	const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
 	const binDir = parsed.binDir ?? options.binDir;
 
-	const configPath = join(options.home, "config.json");
-	const soulPath = join(options.home, "workspace", "SOUL.md");
-	const logsDir = join(options.home, "logs");
+	const configPath = join(home, "config.json");
+	const soulPath = join(home, "workspace", "SOUL.md");
+	const logsDir = join(home, "logs");
+	// Resolve the companion before setup/spawn can execute anything: a bare-name fallback
+	// must fail closed on a project-dotenv PATH before any child is launched.
+	const gatewayBinary = await resolveGajaewayBinary("gajaeway-gateway", {
+		binDir,
+		env,
+		execPath: options.execPath,
+		cwd,
+	});
 	let interruptedDuringRegistration: NodeJS.Signals | undefined;
 
 	// Hold the lifecycle lock across setup/spawn and launch so a concurrent `down` waits for
 	// this startup to finish (bounded by its lockTimeoutMs) instead of returning before the stack exists.
-	const lock = await acquireLifecycleLock(options.home, "up", {
+	const lock = await acquireLifecycleLock(home, "up", {
 		timeoutMs: options.lockTimeoutMs,
 		pollIntervalMs: options.lockPollIntervalMs,
 	});
@@ -1119,7 +1196,7 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 			if (parsed.discordAppId) setupArgs.push("--discord-app-id", parsed.discordAppId);
 			if (parsed.open) setupArgs.push("--open");
 			await setupRunner(setupArgs, {
-				home: options.home,
+				home,
 				env,
 				fetch: options.fetch,
 				prompter: options.prompter,
@@ -1137,17 +1214,11 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 			const spawnArgs: string[] = [];
 			if (parsed.employeeName) spawnArgs.push("--name", parsed.employeeName);
 			if (parsed.lang) spawnArgs.push("--lang", parsed.lang);
-			await spawnRunner(spawnArgs, { home: options.home, env, cwd, log });
+			await spawnRunner(spawnArgs, { home, env, cwd, log });
 			ranSpawn = true;
 		}
 
-		const gatewayBinary = await resolveGajaewayBinary("gajaeway-gateway", {
-			binDir,
-			env,
-			execPath: options.execPath,
-			cwd,
-		});
-		const configuredSocket = await effectiveGatewaySocketPath(options.home);
+		const configuredSocket = await effectiveGatewaySocketPath(home);
 		let socket: string;
 		if (options.socket !== undefined) {
 			if (configuredSocket === undefined) {
@@ -1167,7 +1238,7 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 			}
 			socket = configuredSocket;
 		}
-		const adapters = await enabledAdapters(options.home);
+		const adapters = await enabledAdapters(home);
 
 		let logsDirReady = false;
 		const ensureLogsDir = async (): Promise<void> => {
@@ -1180,14 +1251,20 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 		const installedBinDir = isAbsolute(gatewayBinary)
 			? dirname(gatewayBinary)
 			: gajaewayBinDirCandidates({ binDir, env, execPath: options.execPath })[0];
+		const dotenvDeclaresPath = projectDotenvDeclares(cwd, env, ["PATH"], { requireEnvDefined: false }) !== undefined;
 		const childEnv: NodeJS.ProcessEnv = {
 			...env,
-			GAJAEWAY_HOME: options.home,
+			GAJAEWAY_HOME: home,
 			...(installedBinDir !== undefined ? { PATH: prependPathDir(env.PATH, installedBinDir) } : {}),
 		};
 		// Never propagate a project-dotenv selector to the processes `up` launches.
-		if (env.GAJAEWAY_BIN_DIR?.trim() && projectDotenvDeclaresBinDir(cwd, env)) delete childEnv.GAJAEWAY_BIN_DIR;
-		const existingTracked = await readTrackedPids(options.home);
+		if (env.GAJAEWAY_BIN_DIR?.trim() && projectDotenvDeclares(cwd, env, ["GAJAEWAY_BIN_DIR"]) !== undefined)
+			delete childEnv.GAJAEWAY_BIN_DIR;
+		if (dotenvDeclaresPath) {
+			if (installedBinDir !== undefined) childEnv.PATH = installedBinDir;
+			else delete childEnv.PATH;
+		}
+		const existingTracked = await readTrackedPids(home);
 		const initialAliveByRole = new Map<string, TrackedUpProcess>();
 		let discardedStale = false;
 		for (const prev of existingTracked) {
@@ -1200,7 +1277,7 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 		// Reconcile detached children that survived a crash between spawn and durable PID
 		// registration. Only processes carrying this up launch marker are adopted.
 		const adoptedByRole = new Map<string, TrackedUpProcess>();
-		for (const candidate of await findUntrackedProcesses(options.home)) {
+		for (const candidate of await findUntrackedProcesses(home)) {
 			if (initialAliveByRole.has(candidate.role)) continue;
 			if (!(await verifyProcess(candidate))) continue;
 			initialAliveByRole.set(candidate.role, candidate);
@@ -1237,7 +1314,7 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 				trackedByRole.set(role, proc);
 		}
 		if (adoptedByRole.size > 0 || diedDuringProbe.size > 0 || (!gatewayProbe.live && discardedStale)) {
-			await persistTrackedPids(options.home, [...trackedByRole.values()]);
+			await persistTrackedPids(home, [...trackedByRole.values()]);
 		}
 
 		if (gatewayProbe.live && !gatewayProbe.ready) {
@@ -1258,7 +1335,7 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 				// The gateway disappeared while draining; reconcile tracking to verified processes only.
 				trackedByRole.clear();
 				for (const [role, proc] of aliveByRole) trackedByRole.set(role, proc);
-				await persistTrackedPids(options.home, [...trackedByRole.values()]);
+				await persistTrackedPids(home, [...trackedByRole.values()]);
 			}
 		}
 
@@ -1269,7 +1346,7 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 			aliveByRole.delete(role);
 			if (trackedByRole.get(role)?.pid === proc.pid) {
 				trackedByRole.delete(role);
-				await persistTrackedPids(options.home, [...trackedByRole.values()]);
+				await persistTrackedPids(home, [...trackedByRole.values()]);
 			}
 			return false;
 		};
@@ -1331,7 +1408,7 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 				pendingEntry = entry;
 				const nextTracked = new Map(trackedByRole);
 				nextTracked.set(role, entry);
-				pendingPersist = persistTrackedPids(options.home, [...nextTracked.values()]);
+				pendingPersist = persistTrackedPids(home, [...nextTracked.values()]);
 				await raceInterruption(pendingPersist);
 				if (interrupted) {
 					throw new SetupError(
@@ -1349,7 +1426,7 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 						await pendingPersist?.catch(() => {});
 						await (interruptionCleanup ?? spawned.terminate());
 						// Persist may have won the race with the interruption; overwrite it without the dead child.
-						await persistTrackedPids(options.home, [...trackedByRole.values()]).catch(() => {});
+						await persistTrackedPids(home, [...trackedByRole.values()]).catch(() => {});
 					} else {
 						await spawned.terminate();
 					}
@@ -1361,7 +1438,7 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 					// later `down` can verify and retry stopping it.
 					const nextTracked = new Map(trackedByRole);
 					nextTracked.set(role, pendingEntry);
-					await persistTrackedPids(options.home, [...nextTracked.values()]).catch(() => {});
+					await persistTrackedPids(home, [...nextTracked.values()]).catch(() => {});
 				}
 				// Always release the handle so a termination failure cannot leave the CLI's
 				// event loop pinned by an owned subprocess.
@@ -1385,7 +1462,7 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 				...spec,
 				env: {
 					...spec.env,
-					[UP_LAUNCH_MARKER_ENV]: encodeUpLaunchMarker(options.home, role, cmd),
+					[UP_LAUNCH_MARKER_ENV]: encodeUpLaunchMarker(home, role, cmd),
 				},
 			};
 			const spawnResult = spawnDetached(markedSpec);
@@ -1404,7 +1481,7 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 			const updated: TrackedUpProcess = { ...daemonRecord, socket: normalizedSocket };
 			trackedByRole.set("daemon", updated);
 			aliveByRole.set("daemon", updated);
-			await persistTrackedPids(options.home, [...trackedByRole.values()]);
+			await persistTrackedPids(home, [...trackedByRole.values()]);
 		};
 
 		const launchAdapter = async (adapter: string): Promise<boolean> => {
@@ -1544,11 +1621,11 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 			await launchAdapter(adapter);
 		}
 		if (trackedByRole.size > 0) {
-			await persistTrackedPids(options.home, [...trackedByRole.values()]);
+			await persistTrackedPids(home, [...trackedByRole.values()]);
 		}
 
 		log("\n✓ gajae-way is up!");
-		log(`  Home:     ${options.home}`);
+		log(`  Home:     ${home}`);
 		log(`  Logs:     ${logsDir}`);
 		if (adapters.length > 0) {
 			log(`  Adapters: ${adapters.join(", ")}`);
@@ -1579,8 +1656,11 @@ export async function runDown(options: DownOptions): Promise<DownResult> {
 	const log = options.log ?? ((line: string) => console.log(line));
 	const socket =
 		options.socket ?? (await effectiveGatewaySocketPath(options.home)) ?? join(options.home, "gateway.sock");
-	const shutdownGateway = options.shutdownGateway ?? defaultShutdownGateway;
 	const readStartIdentity = options.readProcessStartIdentity ?? readProcessStartIdentity;
+	const shutdownGateway =
+		options.shutdownGateway ??
+		((socketPath: string, expectedPid: number, expectedStartIdentity: string | undefined) =>
+			defaultShutdownGateway(socketPath, expectedPid, expectedStartIdentity, readStartIdentity));
 	const verifyProcess =
 		options.verifyProcess ?? ((proc: TrackedUpProcess) => defaultVerifyProcess(proc, readStartIdentity));
 	const findUntrackedProcesses = options.findUntrackedProcesses ?? defaultFindUntrackedProcesses;
@@ -1651,7 +1731,9 @@ export async function runDown(options: DownOptions): Promise<DownResult> {
 			ownershipHandles.has(managedDaemon) &&
 			(await verifyProcess(managedDaemon));
 		const daemonStopped =
-			daemonOwnsSocket && managedDaemon !== undefined ? await shutdownGateway(socket, managedDaemon.pid) : false;
+			daemonOwnsSocket && managedDaemon !== undefined
+				? await shutdownGateway(socket, managedDaemon.pid, managedDaemon.startIdentity)
+				: false;
 		const signaled: TrackedUpProcess[] = [];
 		const deadline = Date.now() + stopTimeoutMs;
 		const signalVerified = async (procs: readonly TrackedUpProcess[]): Promise<void> => {

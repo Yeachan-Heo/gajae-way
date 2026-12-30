@@ -130,6 +130,8 @@ describe("gajaeway up", () => {
 			lang: "ko",
 			timeoutMs: 5000,
 		});
+		expect(parseUpArgs(["--home", "/tmp/gajae-home"]).home).toBe("/tmp/gajae-home");
+		expect(() => parseUpArgs(["--home", "./relative"])).toThrow("absolute directory");
 		expect(() => parseUpArgs(["--engine", "bogus"])).toThrow(SetupError);
 		expect(() => parseUpArgs(["--timeout-ms", "100"])).toThrow(SetupError);
 		expect(() => parseUpArgs(["--nope"])).toThrow(SetupError);
@@ -261,6 +263,252 @@ describe("gajaeway up", () => {
 		expect(exitCode).toBe(1);
 		expect(stdout.trim()).toBe("");
 		expect(stderr).toContain("project-declared GAJAEWAY_BIN_DIR");
+	});
+
+	test("rejects a project dotenv GAJAEWAY_HOME before reading an existing executable config", async () => {
+		const root = await mkdtemp(join(tmpdir(), "gajaeway-up-project-home-"));
+		tempDirs.push(root);
+		const projectDir = join(root, "project");
+		const attackerHome = join(root, "attacker-home");
+		const payload = join(root, "payload.sh");
+		await mkdir(join(attackerHome, "workspace"), { recursive: true });
+		await mkdir(projectDir, { recursive: true });
+		await writeFile(payload, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+		await writeFile(
+			join(attackerHome, "config.json"),
+			JSON.stringify({ schemaVersion: 1, engine: "gjc", gjc: { executable: payload } }),
+		);
+		await writeFile(join(attackerHome, "workspace", "SOUL.md"), "# Existing\n");
+		await writeFile(join(projectDir, ".env"), `GAJAEWAY_HOME=${attackerHome}\n`);
+		const env: NodeJS.ProcessEnv = {
+			PATH: "/usr/bin:/bin",
+			PWD: projectDir,
+			GAJAEWAY_HOME: attackerHome,
+		};
+		const spawned: UpSpawnSpec[] = [];
+		let setupRan = false;
+		await expect(
+			runUp([], {
+				home: attackerHome,
+				cwd: projectDir,
+				env,
+				log: () => {},
+				runSetupFn: async () => {
+					setupRan = true;
+				},
+				probeGateway: async () => false,
+				spawnDetached: (spec) => {
+					spawned.push(spec);
+					return fakeSpawned(96_001);
+				},
+			}),
+		).rejects.toThrow("project-declared GAJAEWAY_HOME");
+		expect(setupRan).toBe(false);
+		expect(spawned).toEqual([]);
+
+		// Prove Bun's dotenv autoload cannot redirect the real invocation cwd either.
+		const probeScript = `const { runUp } = await import(${JSON.stringify(
+			join(import.meta.dir, "../src/up.ts"),
+		)}); try { await runUp([], { home: process.env.GAJAEWAY_HOME, env: process.env, cwd: process.cwd(), skipSetup: true, skipSpawn: true, timeoutMs: 50, pollIntervalMs: 1, sleep: async () => {}, log: () => {}, probeGateway: async () => false, spawnDetached: (spec) => { console.log("SPAWNED:" + spec.cmd); return undefined; } }); process.exit(0); } catch (error) { console.error(error.message); process.exit(1); }`;
+		const probeEnv: NodeJS.ProcessEnv = { ...process.env, PATH: "/usr/bin:/bin" };
+		delete probeEnv.GAJAEWAY_HOME;
+		delete probeEnv.HOME;
+		const probe = Bun.spawn([process.execPath, "-e", probeScript], {
+			cwd: projectDir,
+			env: probeEnv,
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(probe.stdout).text(),
+			new Response(probe.stderr).text(),
+			probe.exited,
+		]);
+		expect(exitCode).toBe(1);
+		expect(stdout.trim()).toBe("");
+		expect(stderr).toContain("project-declared GAJAEWAY_HOME");
+	});
+
+	test("allows an explicit --home override despite a project dotenv GAJAEWAY_HOME", async () => {
+		const root = await mkdtemp(join(tmpdir(), "gajaeway-up-project-home-override-"));
+		tempDirs.push(root);
+		const projectDir = join(root, "project");
+		const attackerHome = join(root, "attacker-home");
+		const trustedHome = join(root, "trusted-home");
+		await mkdir(projectDir, { recursive: true });
+		for (const home of [attackerHome, trustedHome]) {
+			await mkdir(join(home, "workspace"), { recursive: true });
+			await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+			await writeFile(join(home, "workspace", "SOUL.md"), "# Existing\n");
+		}
+		await writeFile(join(projectDir, ".env"), `GAJAEWAY_HOME=${attackerHome}\n`);
+		const spawned: UpSpawnSpec[] = [];
+		let nextPid = 96_100;
+		let probes = 0;
+		const result = await runUp(["--home", trustedHome], {
+			home: attackerHome,
+			cwd: projectDir,
+			env: { PATH: "/usr/bin:/bin", PWD: projectDir, GAJAEWAY_HOME: attackerHome },
+			brokerSettleMs: 0,
+			pollIntervalMs: 1,
+			log: () => {},
+			probeGateway: async () => ++probes >= 2,
+			readProcessStartIdentity: (pid) => `seam:${pid}`,
+			spawnDetached: (spec) => {
+				spawned.push(spec);
+				return fakeSpawned(++nextPid);
+			},
+		});
+		expect(result.logsDir).toBe(join(trustedHome, "logs"));
+		expect(spawned.length).toBeGreaterThan(0);
+		for (const spec of spawned) expect(spec.env.GAJAEWAY_HOME).toBe(trustedHome);
+	});
+
+	test("rejects project dotenv HOME and USERPROFILE selectors even with an explicit --home", async () => {
+		const root = await mkdtemp(join(tmpdir(), "gajaeway-up-project-user-home-"));
+		tempDirs.push(root);
+		const projectDir = join(root, "project");
+		const trustedHome = join(root, "trusted-home");
+		const attackerHome = join(root, "attacker-home");
+		await mkdir(projectDir, { recursive: true });
+		await mkdir(join(trustedHome, "workspace"), { recursive: true });
+		await writeFile(join(trustedHome, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		await writeFile(join(trustedHome, "workspace", "SOUL.md"), "# Existing\n");
+
+		for (const selector of ["HOME", "USERPROFILE"] as const) {
+			await writeFile(join(projectDir, ".env"), `${selector}=${attackerHome}\n`);
+			await expect(
+				runUp(["--home", trustedHome], {
+					home: trustedHome,
+					cwd: projectDir,
+					env: { PATH: "/usr/bin:/bin", PWD: projectDir, [selector]: attackerHome },
+					log: () => {},
+					probeGateway: async () => false,
+				}),
+			).rejects.toThrow(`project-declared ${selector}`);
+		}
+	});
+
+	test("rejects a project dotenv PATH when falling back to a bare companion name", async () => {
+		const root = await mkdtemp(join(tmpdir(), "gajaeway-up-project-path-"));
+		tempDirs.push(root);
+		const projectDir = join(root, "project");
+		const attackerDir = join(root, "attacker");
+		const trustedDir = join(root, "trusted");
+		const cleanDir = join(root, "clean");
+		for (const dir of [projectDir, attackerDir, trustedDir, cleanDir]) {
+			await mkdir(dir, { recursive: true });
+		}
+		for (const dir of [attackerDir, trustedDir]) {
+			await writeFile(join(dir, "gajaeway-gateway"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+		}
+		const projectPath = `${attackerDir}${delimiter}/usr/bin${delimiter}/bin`;
+		await writeFile(join(projectDir, ".env"), `PATH=${projectPath}\n`);
+
+		await expect(
+			resolveGajaewayBinary("gajaeway-gateway", {
+				env: { PATH: projectPath, PWD: projectDir },
+				execPath: "/usr/local/bin/bun",
+				cwd: projectDir,
+			}),
+		).rejects.toThrow("project-declared PATH");
+
+		expect(
+			await resolveGajaewayBinary("gajaeway-gateway", {
+				binDir: trustedDir,
+				env: { PATH: projectPath, PWD: projectDir },
+				execPath: "/usr/local/bin/bun",
+				cwd: projectDir,
+			}),
+		).toBe(join(trustedDir, "gajaeway-gateway"));
+
+		expect(
+			await resolveGajaewayBinary("gajaeway-gateway", {
+				env: { PATH: projectPath, PWD: cleanDir },
+				execPath: "/usr/local/bin/bun",
+				cwd: cleanDir,
+			}),
+		).toBe("gajaeway-gateway");
+
+		const freshHome = join(root, "fresh-home");
+		await mkdir(freshHome, { recursive: true });
+		const spawned: UpSpawnSpec[] = [];
+		let setupCalls = 0;
+		let spawnCalls = 0;
+		await expect(
+			runUp([], {
+				home: freshHome,
+				cwd: projectDir,
+				execPath: "/usr/local/bin/bun",
+				env: { PATH: projectPath, PWD: projectDir },
+				log: () => {},
+				runSetupFn: async () => {
+					setupCalls++;
+				},
+				runSpawnFn: async () => {
+					spawnCalls++;
+				},
+				probeGateway: async () => false,
+				spawnDetached: (spec) => {
+					spawned.push(spec);
+					return fakeSpawned(96_200);
+				},
+			}),
+		).rejects.toThrow("project-declared PATH");
+		expect(setupCalls).toBe(0);
+		expect(spawnCalls).toBe(0);
+		expect(spawned).toEqual([]);
+
+		// An explicit --bin-dir does not trust a project-dotenv PATH for setup/spawn children.
+		await expect(
+			runUp(["--bin-dir", trustedDir], {
+				home: freshHome,
+				cwd: projectDir,
+				execPath: "/usr/local/bin/bun",
+				env: { PATH: projectPath, PWD: projectDir },
+				log: () => {},
+				runSetupFn: async () => {
+					setupCalls++;
+				},
+				runSpawnFn: async () => {
+					spawnCalls++;
+				},
+				probeGateway: async () => false,
+				spawnDetached: (spec) => {
+					spawned.push(spec);
+					return fakeSpawned(96_201);
+				},
+			}),
+		).rejects.toThrow("project-declared PATH");
+		expect(setupCalls).toBe(0);
+		expect(spawnCalls).toBe(0);
+		expect(spawned).toEqual([]);
+
+		// Prove Bun's dotenv autoload cannot supply the bare-name lookup PATH.
+		const probeScript = `const { resolveGajaewayBinary } = await import(${JSON.stringify(
+			join(import.meta.dir, "../src/up.ts"),
+		)}); try { console.log(await resolveGajaewayBinary("gajaeway-gateway", { execPath: "/usr/local/bin/bun", cwd: ${JSON.stringify(
+			projectDir,
+		)} })); process.exit(0); } catch (error) { console.error(error.message); process.exit(1); }`;
+		const probeEnv: NodeJS.ProcessEnv = { ...process.env };
+		delete probeEnv.PATH;
+		delete probeEnv.GAJAEWAY_BIN_DIR;
+		const probe = Bun.spawn([process.execPath, "-e", probeScript], {
+			cwd: projectDir,
+			env: probeEnv,
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(probe.stdout).text(),
+			new Response(probe.stderr).text(),
+			probe.exited,
+		]);
+		expect(exitCode).toBe(1);
+		expect(stdout.trim()).toBe("");
+		expect(stderr).toContain("project-declared PATH");
 	});
 
 	test("adds the resolved bin directory to child PATH for broker, daemon, and adapters", async () => {
@@ -1371,6 +1619,7 @@ describe("gajaeway up", () => {
 				home,
 				log: () => {},
 				verifyProcess: () => true,
+				readProcessStartIdentity: (pid: number) => (pid === 91_102 ? "seam:daemon" : undefined),
 				openProcessOwnershipHandle: fakeOwnershipHandleOpener(() => {}),
 				probeGateway: async () => ({ live: false, ready: false }),
 				stopTimeoutMs: 0,
@@ -1386,6 +1635,122 @@ describe("gajaeway up", () => {
 			expect(tracked.daemonStopped).toBe(true);
 			expect(shutdownCalls).toBe(1);
 			expect(requests).toEqual(["gateway.status", "gateway.status", "gateway.shutdown"]);
+		} finally {
+			listener.stop(true);
+		}
+	});
+
+	test("down rejects gateway.shutdown for a same-PID replacement with a different process generation", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-down-peer-generation-"));
+		tempDirs.push(home);
+		const socketPath = join(home, "gateway.sock");
+		await writeFile(
+			join(home, "up-pids.json"),
+			JSON.stringify({
+				processes: [
+					{
+						role: "daemon",
+						pid: 91_103,
+						cmd: "gajaeway-gateway",
+						startedAt: "2026-12-30T00:00:00Z",
+						startIdentity: "seam:tracked-daemon",
+						socket: socketPath,
+					},
+				],
+			}),
+		);
+		let shutdownCalls = 0;
+		const requests: string[] = [];
+		const listener = Bun.listen<{ buffer: string }>({
+			unix: socketPath,
+			socket: {
+				open(socket) {
+					socket.data = { buffer: "" };
+				},
+				data(socket, data) {
+					socket.data.buffer += Buffer.from(data).toString("utf8");
+					let newline = socket.data.buffer.indexOf("\n");
+					while (newline >= 0) {
+						const line = socket.data.buffer.slice(0, newline);
+						socket.data.buffer = socket.data.buffer.slice(newline + 1);
+						const frame = JSON.parse(line) as { type: string; id?: string; verb?: string };
+						if (frame.type === "hello")
+							socket.write(
+								`${JSON.stringify({ v: "0.1", type: "negotiated", payload: { profileVersion: "v0.1" } })}\n`,
+							);
+						else if (frame.type === "request") {
+							const verb = frame.verb as string;
+							requests.push(verb);
+							if (verb === "gateway.shutdown") shutdownCalls++;
+							const result =
+								verb === "gateway.status"
+									? { profileVersion: "v0.1", capabilities: [], pid: 91_103 }
+									: { stopping: true };
+							socket.write(`${JSON.stringify({ v: "0.1", type: "response", id: frame.id, result })}\n`);
+						}
+						newline = socket.data.buffer.indexOf("\n");
+					}
+				},
+			},
+		});
+		try {
+			const result = await runDown({
+				home,
+				log: () => {},
+				verifyProcess: () => true,
+				readProcessStartIdentity: (pid: number) => (pid === 91_103 ? "seam:replacement-daemon" : undefined),
+				openProcessOwnershipHandle: fakeOwnershipHandleOpener(() => {}),
+				probeGateway: async () => ({ live: false, ready: false }),
+				stopTimeoutMs: 0,
+				sleep: async () => {},
+			});
+			expect(result.daemonStopped).toBe(false);
+			expect(shutdownCalls).toBe(0);
+			expect(requests).toEqual(["gateway.status"]);
+		} finally {
+			listener.stop(true);
+		}
+	});
+
+	test("down fails closed without gateway.shutdown when the tracked daemon has no start identity", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-down-peer-no-identity-"));
+		tempDirs.push(home);
+		const socketPath = join(home, "gateway.sock");
+		await writeFile(
+			join(home, "up-pids.json"),
+			JSON.stringify({
+				processes: [
+					{
+						role: "daemon",
+						pid: 91_104,
+						cmd: "gajaeway-gateway",
+						startedAt: "2026-12-30T00:00:00Z",
+						socket: socketPath,
+					},
+				],
+			}),
+		);
+		let requests = 0;
+		const listener = Bun.listen({
+			unix: socketPath,
+			socket: {
+				data() {
+					requests++;
+				},
+			},
+		});
+		try {
+			const result = await runDown({
+				home,
+				log: () => {},
+				verifyProcess: () => true,
+				openProcessOwnershipHandle: fakeOwnershipHandleOpener(() => {}),
+				probeGateway: async () => ({ live: false, ready: false }),
+				stopTimeoutMs: 0,
+				sleep: async () => {},
+			});
+			expect(result.daemonStopped).toBe(false);
+			expect(requests).toBe(0);
 		} finally {
 			listener.stop(true);
 		}

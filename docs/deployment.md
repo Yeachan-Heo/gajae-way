@@ -32,14 +32,30 @@ cd gajae-way
 bun install
 bun run build
 
-# One-command setup and status check
+# One-command onboarding and detached stack launch
 GAJAEWAY_HOME=~/.gajaeway ./dist/gajaeway up
 ```
 
 The `gajaeway up` command:
-- Prompts for credentials if `config.json` doesn't exist
-- Validates tokens against each platform API
-- Reports next steps (daemon start, service installation, etc.)
+- Prompts for credentials if `config.json` doesn't exist, validates tokens against each platform API, and runs `spawn` when `workspace/SOUL.md` is missing
+- Starts the broker, gateway daemon, and enabled adapters detached with logs under `$GAJAEWAY_HOME/logs/`, then waits for the gateway socket to report ready
+- Tracks the detached stack in `up-pids.json` so `gajaeway down` can stop it; it is not a service manager and does not restart processes after a crash or reboot
+
+For persistent supervision and start-at-boot behavior, stop any `up`-managed stack, write the launchd/systemd definitions with `gajaeway services install --bin-dir "$PWD/dist"` (the build writes `dist/package.json` beside the binaries; use `"$HOME/.local/bin"` for an installed release), and then load and enable those definitions with the OS service manager. `services install` only writes the definitions; it does not start them. On Linux, stop `up` with `gajaeway down`; on macOS `gajaeway down` fails closed because `pidfd` is unavailable, so stop the tracked broker, daemon, and adapters manually first.
+
+```sh
+# Linux: stop the up-managed stack (on macOS stop the tracked PIDs manually)
+GAJAEWAY_HOME=~/.gajaeway ./dist/gajaeway down
+GAJAEWAY_HOME=~/.gajaeway ./dist/gajaeway services install --bin-dir "$PWD/dist"
+# Linux: load and enable the written user units
+systemctl --user daemon-reload
+systemctl --user enable --now gajaeway-broker.service gajaeway-gateway.service
+# macOS: load the written LaunchAgents (repeat for enabled adapters/admin)
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/dev.gajaeway.broker.plist"
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/dev.gajaeway.gateway.plist"
+```
+
+After services are enabled, use the OS service manager (and `gajaeway ops restart-stack`) rather than `gajaeway up` against the same home. See [Service manager: leases and broker unit](#service-manager-leases-and-broker-unit) for ownership, lease, and restart behavior.
 
 ## Agent-to-Employee onboarding
 
