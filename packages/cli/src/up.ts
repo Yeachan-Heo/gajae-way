@@ -4,6 +4,7 @@ import { access, chmod, constants as fsConstants, mkdir, readFile, rename, rm, w
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { tryLockFile } from "@gajae-gateway/home";
 import { GajaewayClient } from "@gajae-gateway/sdk";
+import { effectiveGatewaySocketPath } from "./gateway-status";
 import { enabledAdapters, type RunSetupOptions, runSetup, SETUP_ENGINES, type SetupEngine, SetupError } from "./setup";
 import { type RunSpawnOptions, runSpawn } from "./spawn";
 
@@ -108,7 +109,7 @@ export interface DownOptions {
 export interface DownResult {
 	readonly daemonStopped: boolean;
 	readonly stoppedPids: readonly TrackedUpProcess[];
-	/** Signaled processes still verified alive at the bounded timeout; their PID records are retained. */
+	/** Signaled or held processes still verified alive at the bounded timeout; their PID records are retained. */
 	readonly retainedPids: readonly TrackedUpProcess[];
 }
 
@@ -689,7 +690,26 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 			env,
 			execPath: options.execPath,
 		});
-		const socket = options.socket ?? join(options.home, "gateway.sock");
+		const configuredSocket = await effectiveGatewaySocketPath(options.home);
+		let socket: string;
+		if (options.socket !== undefined) {
+			if (configuredSocket === undefined) {
+				throw new SetupError(
+					`cannot verify the configured gateway socket from ${configPath}; refusing --socket ${options.socket}`,
+				);
+			}
+			if (resolve(options.socket) !== configuredSocket) {
+				throw new SetupError(
+					`--socket ${options.socket} does not match the configured gateway socket ${configuredSocket} from ${configPath}; configure socketPath or omit --socket`,
+				);
+			}
+			socket = options.socket;
+		} else {
+			if (configuredSocket === undefined) {
+				throw new SetupError(`cannot resolve the gateway socket from ${configPath}; fix socketPath or pass --socket`);
+			}
+			socket = configuredSocket;
+		}
 		const adapters = await enabledAdapters(options.home);
 
 		let logsDirReady = false;
@@ -911,7 +931,8 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
  */
 export async function runDown(options: DownOptions): Promise<DownResult> {
 	const log = options.log ?? ((line: string) => console.log(line));
-	const socket = options.socket ?? join(options.home, "gateway.sock");
+	const socket =
+		options.socket ?? (await effectiveGatewaySocketPath(options.home)) ?? join(options.home, "gateway.sock");
 	const shutdownGateway = options.shutdownGateway ?? defaultShutdownGateway;
 	const readStartIdentity = options.readProcessStartIdentity ?? readProcessStartIdentity;
 	const verifyProcess =
@@ -934,39 +955,53 @@ export async function runDown(options: DownOptions): Promise<DownResult> {
 			daemon?.socket !== undefined && resolve(daemon.socket) === resolve(socket) && (await verifyProcess(daemon));
 		const daemonStopped = daemonOwnsSocket ? await shutdownGateway(socket) : false;
 		const signaled: TrackedUpProcess[] = [];
-
-		// Stop adapters first, then daemon (fallback if socket already closed), then broker last.
-		const ordered = [
-			...tracked.filter((p) => p.role.startsWith("adapter-")),
-			...tracked.filter((p) => p.role === "daemon"),
-			...tracked.filter((p) => p.role === "broker"),
-		];
-
-		for (const proc of ordered) {
-			if (!(await verifyProcess(proc))) continue;
-			try {
-				killPid(proc.pid, "SIGTERM");
-				signaled.push(proc);
-			} catch (error) {
-				const code = (error as NodeJS.ErrnoException | undefined)?.code;
-				if (code !== "ESRCH") throw error;
+		const deadline = Date.now() + stopTimeoutMs;
+		const signalVerified = async (procs: readonly TrackedUpProcess[]): Promise<void> => {
+			for (const proc of procs) {
+				if (!(await verifyProcess(proc))) continue;
+				try {
+					killPid(proc.pid, "SIGTERM");
+					signaled.push(proc);
+				} catch (error) {
+					const code = (error as NodeJS.ErrnoException | undefined)?.code;
+					if (code !== "ESRCH") throw error;
+				}
 			}
-		}
-
+		};
 		// Wait for verified exit before dropping PID records so a following `up` cannot race a
 		// still-running broker/daemon that holds its lease. Unverified records are stale; records
 		// still verified alive at the bounded timeout stay tracked instead of being lost.
-		const pending = new Set(signaled);
-		const deadline = Date.now() + stopTimeoutMs;
-		while (pending.size > 0) {
-			for (const proc of pending) {
-				if (!(await verifyProcess(proc))) pending.delete(proc);
+		const waitForExit = async (procs: readonly TrackedUpProcess[]): Promise<Set<TrackedUpProcess>> => {
+			const pending = new Set(procs);
+			while (pending.size > 0) {
+				for (const proc of pending) {
+					if (!(await verifyProcess(proc))) pending.delete(proc);
+				}
+				if (pending.size === 0 || Date.now() >= deadline) break;
+				await sleep(Math.min(pollIntervalMs, Math.max(1, deadline - Date.now())));
 			}
-			if (pending.size === 0 || Date.now() >= deadline) break;
-			await sleep(Math.min(pollIntervalMs, Math.max(1, deadline - Date.now())));
+			return pending;
+		};
+
+		// Stop adapters and daemon first. The daemon drains after both the gateway.shutdown
+		// acknowledgment and SIGTERM, and the broker host forwards SIGTERM to its process
+		// group, so the broker must stay alive until the verified daemon has exited.
+		await signalVerified([
+			...tracked.filter((p) => p.role.startsWith("adapter-")),
+			...tracked.filter((p) => p.role === "daemon"),
+		]);
+		const drainingDaemons = await waitForExit(signaled.filter((p) => p.role === "daemon"));
+		const unsignaledAlive: TrackedUpProcess[] = [];
+		if (drainingDaemons.size > 0) {
+			for (const proc of tracked.filter((p) => p.role === "broker")) {
+				if (await verifyProcess(proc)) unsignaledAlive.push(proc);
+			}
+		} else {
+			await signalVerified(tracked.filter((p) => p.role === "broker"));
 		}
 
-		const retainedPids = signaled.filter((p) => pending.has(p));
+		const pending = await waitForExit(signaled);
+		const retainedPids = [...signaled.filter((p) => pending.has(p)), ...unsignaledAlive];
 		const stoppedPids = signaled.filter((p) => !pending.has(p));
 		await persistTrackedPids(options.home, retainedPids);
 

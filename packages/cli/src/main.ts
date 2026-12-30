@@ -2291,18 +2291,20 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 			}
 			case "up": {
 				// One-command setup, employee spawn, and detached broker/daemon/adapter launch.
+				const explicitSocketOverride = process.env.GAJAEWAY_SOCKET_PATH !== undefined || args.includes("--socket");
 				await runUp(parsed.rest, {
 					home: homeForEnvironment(process.env),
-					socket: parsed.socket,
+					...(explicitSocketOverride ? { socket: parsed.socket } : {}),
 					...options.up,
 				});
 				break;
 			}
 			case "down": {
 				if (parsed.rest.length !== 0) throw new Error("usage: gajaeway down");
+				const explicitSocketOverride = process.env.GAJAEWAY_SOCKET_PATH !== undefined || args.includes("--socket");
 				await runDown({
 					home: homeForEnvironment(process.env),
-					socket: parsed.socket,
+					...(explicitSocketOverride ? { socket: parsed.socket } : {}),
 					...options.down,
 				});
 				break;

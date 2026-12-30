@@ -1022,10 +1022,8 @@ describe("gajaeway up", () => {
 			sleep: async () => {},
 		});
 
-		expect(killed).toEqual([
-			[81_002, "SIGTERM"],
-			[81_001, "SIGTERM"],
-		]);
+		// The daemon may still be draining, so the broker is kept but not signaled.
+		expect(killed).toEqual([[81_002, "SIGTERM"]]);
 		expect(downRes.stoppedPids).toEqual([]);
 		expect(downRes.retainedPids.map((p) => p.role)).toEqual(["daemon", "broker"]);
 		const saved = JSON.parse(await readFile(join(home, "up-pids.json"), "utf8")) as {
@@ -1212,6 +1210,183 @@ describe("gajaeway up", () => {
 		expect(downRes.stoppedPids.map((p) => p.role)).toEqual(["adapter-slack", "broker"]);
 		expect(downRes.retainedPids).toEqual([]);
 		await expect(readFile(join(home, "up-pids.json"))).rejects.toMatchObject({ code: "ENOENT" });
+	});
+
+	test("keeps the broker running until the verified daemon exits after graceful shutdown", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-down-drain-order-"));
+		tempDirs.push(home);
+		await writeFile(
+			join(home, "up-pids.json"),
+			JSON.stringify({
+				processes: [
+					{
+						role: "broker",
+						pid: 83_001,
+						cmd: "gajaeway-gateway",
+						startedAt: "2026-12-30T00:00:00Z",
+						startIdentity: "seam:broker",
+					},
+					{
+						role: "daemon",
+						pid: 83_002,
+						cmd: "gajaeway-gateway",
+						startedAt: "2026-12-30T00:00:00Z",
+						startIdentity: "seam:daemon",
+						socket: join(home, "gateway.sock"),
+					},
+				],
+			}),
+		);
+
+		const alive = new Set([83_001, 83_002]);
+		const events: string[] = [];
+		const killed: Array<[number, NodeJS.Signals]> = [];
+		let polls = 0;
+		const downRes = await runDown({
+			home,
+			log: () => {},
+			shutdownGateway: async () => {
+				events.push("shutdown:ack");
+				return true;
+			},
+			verifyProcess: (proc) => alive.has(proc.pid),
+			killPid: (pid, sig) => {
+				killed.push([pid, sig]);
+				events.push(pid === 83_001 ? "broker:signal" : "daemon:signal");
+			},
+			stopTimeoutMs: 1_000,
+			pollIntervalMs: 5,
+			sleep: async () => {
+				polls++;
+				if (polls === 2) {
+					alive.delete(83_002);
+					events.push("daemon:exit");
+				}
+				if (polls === 3) {
+					alive.delete(83_001);
+					events.push("broker:exit");
+				}
+			},
+		});
+
+		expect(killed).toEqual([
+			[83_002, "SIGTERM"],
+			[83_001, "SIGTERM"],
+		]);
+		expect(events.indexOf("broker:signal")).toBeGreaterThan(events.indexOf("daemon:exit"));
+		expect(downRes.daemonStopped).toBe(true);
+		expect(downRes.stoppedPids.map((p) => p.role)).toEqual(["daemon", "broker"]);
+		expect(downRes.retainedPids).toEqual([]);
+	});
+
+	for (const acknowledged of [true, false]) {
+		test(`leaves the broker running when the daemon outlives the timeout (shutdown acknowledged: ${acknowledged})`, async () => {
+			const home = await mkdtemp(join(tmpdir(), "gajaeway-up-down-drain-timeout-"));
+			tempDirs.push(home);
+			const record = (role: string, pid: number) => ({
+				role,
+				pid,
+				cmd: "gajaeway-gateway",
+				startedAt: "2026-12-30T00:00:00Z",
+				startIdentity: `seam:${role}`,
+			});
+			await writeFile(
+				join(home, "up-pids.json"),
+				JSON.stringify({
+					processes: [record("broker", 83_101), { ...record("daemon", 83_102), socket: join(home, "gateway.sock") }],
+				}),
+			);
+
+			const killed: number[] = [];
+			const downRes = await runDown({
+				home,
+				log: () => {},
+				shutdownGateway: async () => acknowledged,
+				verifyProcess: () => true,
+				killPid: (pid) => {
+					killed.push(pid);
+				},
+				stopTimeoutMs: 0,
+			});
+
+			expect(killed).toEqual([83_102]);
+			expect(downRes.stoppedPids).toEqual([]);
+			expect(downRes.retainedPids.map((p) => p.role)).toEqual(["daemon", "broker"]);
+			const saved = JSON.parse(await readFile(join(home, "up-pids.json"), "utf8")) as {
+				processes: Array<{ role: string }>;
+			};
+			expect(saved.processes.map((p) => p.role).sort()).toEqual(["broker", "daemon"]);
+		});
+	}
+
+	test("probes the configured gateway socketPath when no explicit socket override is given", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-configured-socket-"));
+		const binDir = await mkdtemp(join(tmpdir(), "gajaeway-up-configured-socket-bin-"));
+		tempDirs.push(home, binDir);
+		const configuredSocket = join(home, "custom.sock");
+		await writeFile(
+			join(home, "config.json"),
+			JSON.stringify({ schemaVersion: 1, engine: "agy", socketPath: configuredSocket }),
+		);
+		await mkdir(join(home, "workspace"), { recursive: true });
+		await writeFile(join(home, "workspace", "SOUL.md"), "# Existing\n");
+		await writeFile(join(binDir, "gajaeway-gateway"), "#!/bin/sh\n", { mode: 0o755 });
+
+		const probed: string[] = [];
+		let probeCount = 0;
+		let nextPid = 84_000;
+		await runUp(["--bin-dir", binDir], {
+			home,
+			brokerSettleMs: 0,
+			pollIntervalMs: 1,
+			sleep: async () => {},
+			log: () => {},
+			probeGateway: async (socketPath) => {
+				probed.push(socketPath);
+				return ++probeCount >= 2;
+			},
+			readProcessStartIdentity: (pid) => `seam:${pid}`,
+			spawnDetached: () => ++nextPid,
+		});
+
+		expect(probed.length).toBeGreaterThanOrEqual(2);
+		expect(probed.every((socketPath) => socketPath === configuredSocket)).toBe(true);
+		const saved = JSON.parse(await readFile(join(home, "up-pids.json"), "utf8")) as {
+			processes: Array<{ role: string; socket?: string }>;
+		};
+		expect(saved.processes.find((p) => p.role === "daemon")?.socket).toBe(configuredSocket);
+	});
+
+	test("rejects an explicit socket that differs from the configured socketPath before spawning", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-socket-mismatch-"));
+		const binDir = await mkdtemp(join(tmpdir(), "gajaeway-up-socket-mismatch-bin-"));
+		tempDirs.push(home, binDir);
+		const configuredSocket = join(home, "custom.sock");
+		await writeFile(
+			join(home, "config.json"),
+			JSON.stringify({ schemaVersion: 1, engine: "agy", socketPath: configuredSocket }),
+		);
+		await mkdir(join(home, "workspace"), { recursive: true });
+		await writeFile(join(home, "workspace", "SOUL.md"), "# Existing\n");
+		await writeFile(join(binDir, "gajaeway-gateway"), "#!/bin/sh\n", { mode: 0o755 });
+
+		const spawned: UpSpawnSpec[] = [];
+		await expect(
+			runUp(["--bin-dir", binDir], {
+				home,
+				socket: join(home, "other.sock"),
+				brokerSettleMs: 0,
+				pollIntervalMs: 1,
+				sleep: async () => {},
+				log: () => {},
+				probeGateway: async () => true,
+				spawnDetached: (spec) => {
+					spawned.push(spec);
+					return 85_001;
+				},
+			}),
+		).rejects.toThrow(SetupError);
+		expect(spawned).toEqual([]);
 	});
 
 	test("serializes overlapping up invocations so broker and daemon are spawned once and tracked PIDs are preserved", async () => {
