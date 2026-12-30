@@ -6,6 +6,9 @@
 - **cli**: Setup gives a new Discord or Telegram bot the mascot in one of ten random colours as its profile picture, and saves it as `avatar.jpg` for upload to Slack; a bot that already has a picture keeps it
 - **gateway**: Add Claude Code (`engine: "claude"`) and Codex CLI (`engine: "codex"`) as runtime engines on the same session transport as `agy`, always running with permission checks and sandboxing skipped, with conversation resume, crash recovery, `/model`, and `gajaeway setup --engine claude|codex`
 
+### Deps
+- **gateway**: Pin GJC 0.24.3 (a patch update within the verified 0.24 contract, replacing 0.24.1), which admits Anthropic OAuth tool calls by canonical name (#1078)
+
 ### Fixes
 - **docker**: Install the GJC release pinned by the gateway manifest, downloading its binary and checksum directly instead of running the installer from `main`, so the build needs no GitHub API request
 - **gateway**: Hold a monitor event whose CLI-engine turn (`agy`, `claude`, `codex`) ended without a result, such as one cut off by a restart, instead of authoring it a second time
