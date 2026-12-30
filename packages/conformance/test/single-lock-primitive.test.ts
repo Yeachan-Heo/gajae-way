@@ -51,7 +51,6 @@ const RULES: readonly Rule[] = [
 			"packages/gateway/src/persona/persona.ts",
 			"packages/cli/src/setup.ts",
 			"packages/adapter-slack/src/recovery.ts",
-			"packages/cli/src/spawn.ts",
 		],
 		positive: `await writeFile(lockPath, pid, { flag: "wx" });`,
 	},

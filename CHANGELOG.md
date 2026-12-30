@@ -7,9 +7,11 @@
 
 ### Features
 - **monitors**: Record the authoring deliver/don't-deliver decision as a required boolean `deliver` field persisted with `authored_outputs`, reject contradictory `deliver:true` answers, use the stored decision across recovery, reconcile, digests and coverage accounting, and rebalance `MAX_BURST_EVENTS_PER_TURN` for the 16 KiB response ceiling
+- **cli**: Setup gives a new Discord or Telegram bot the mascot in one of ten random colours as its profile picture, and saves it as `avatar.jpg` for upload to Slack; a bot that already has a picture keeps it
 - **gateway**: Add Claude Code (`engine: "claude"`) and Codex CLI (`engine: "codex"`) as runtime engines on the same session transport as `agy`, always running with permission checks and sandboxing skipped, with conversation resume, crash recovery, `/model`, and `gajaeway setup --engine claude|codex`
 
 ### Fixes
+- **docker**: Install the GJC release pinned by the gateway manifest, downloading its binary and checksum directly instead of running the installer from `main`, so the build needs no GitHub API request
 - **gateway**: Hold a monitor event whose CLI-engine turn (`agy`, `claude`, `codex`) ended without a result, such as one cut off by a restart, instead of authoring it a second time
 - **monitors**: Let a newer finished dedupe slot supersede older persisted slots, and count and log recovery-coalesced skips in the cron skipped total and summary (#1099)
 - **relay**: Correct the pairing-session retention comment to state that a failed credential write ends the run instead of being retryable (#1099)
