@@ -564,6 +564,34 @@ test("a silent [REPLY:channel] part sends its file to the addressed channel, nev
 });
 
 test.each([
+	["POST", "silent", `[POST:${REPORT}]`, "[SILENT] internal note"],
+	["REPLY", "silent", "[REPLY:discord:report-room]", "[SILENT] internal note"],
+	["POST", "shutup", `[POST:${REPORT}]`, "[SHUTUP]"],
+	["REPLY", "shutup", "[REPLY:discord:report-room]", "[SHUTUP]"],
+] as const)("a held Discord %s %s part routes its native MEDIA post at turn end", async (_kind, _marker, route, note) => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const client = await startGateway(port);
+	const send = await startTurn(port, client, "h1");
+	port.emitAssistant(send.sessionId, `${route} ${note}\nMEDIA:/absolute/report.txt`, "held-routed-media", send.opRef);
+	await eventually(
+		() => database!.core.metaGet(`held-posts:${send.opRef}`) !== undefined,
+		"routed attachment post was not held",
+	);
+	const held = JSON.parse(database!.core.metaGet(`held-posts:${send.opRef}`) ?? "[]");
+	expect(held).toHaveLength(1);
+	expect(held[0]).toMatchObject({ body: "MEDIA:/absolute/report.txt", post: { key: REPORT } });
+	expect(database!.core.metaGet(`held-media:${send.opRef}`)).toBeUndefined();
+	expect(rows(REPORT)).toHaveLength(0);
+	expect(rows(HERE)).toHaveLength(0);
+	port.complete(send.opRef, "최종 답만");
+	await eventually(() => database!.inbox.nonterminalTurns(HERE).length === 0, "turn never settled");
+	expect(rows(REPORT).map((row) => JSON.parse(row.payload_json).text)).toEqual(["MEDIA:/absolute/report.txt"]);
+	expect(rows(HERE).map((row) => JSON.parse(row.payload_json).text)).toEqual(["최종 답만"]);
+	expect(database!.core.metaGet(`held-posts:${send.opRef}`)).toBeUndefined();
+	expect(database!.core.metaGet(`held-media:${send.opRef}`)).toBeUndefined();
+});
+
+test.each([
 	["POST", `[POST:${REPORT}]`],
 	["REPLY", "[REPLY:discord:report-room]"],
 ])("a routed %s [SHUTUP] terminal keeps its file route when native media was held", async (_kind, route) => {

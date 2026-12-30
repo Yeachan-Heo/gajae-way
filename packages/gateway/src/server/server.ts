@@ -6140,6 +6140,7 @@ async function createInboundTurnLifecycle(
 		// the text for an adapter that attaches them natively.
 		const fileReply = platformSupportsFiles(origin.platform) ? parseFileReply(message) : undefined;
 		if (fileReply) message = fileReply.body;
+		const heldNativeMediaBeforeFrame = source === "held" ? new Set(heldNativeMedia) : undefined;
 		if (source === "held") {
 			for (const path of fileReply?.paths ?? []) heldFiles.add(path);
 			if (heldFiles.size > 0) writeMetaList(heldFilesMetaKey, heldFiles);
@@ -6196,10 +6197,15 @@ async function createInboundTurnLifecycle(
 			return [postMatch?.[0].trim() ?? "", replyToken].filter(Boolean).join(" ");
 		};
 		const preserveNativeMedia = (part: string) => {
-			if (source === "held" || platformSupportsFiles(origin.platform)) return;
+			if (platformSupportsFiles(origin.platform)) return;
 			const paths = parseFileReply(part)?.paths ?? [];
 			if (paths.length === 0) return;
-			silentMediaParts.push({ route: suppressedPartRoute(part), routeKey: partRouteKey(part), paths });
+			const route = suppressedPartRoute(part);
+			const routeKey = partRouteKey(part);
+			// A held (speech-gated) part keeps its route only when it addresses another
+			// conversation; local files are already in heldNativeMedia for the terminal.
+			if (source === "held" && routeKey === key) return;
+			silentMediaParts.push({ route, routeKey, paths });
 		};
 		for (const part of message
 			.split(/\n\s*\[BREAK\]\s*\n?/)
@@ -6311,6 +6317,22 @@ async function createInboundTurnLifecycle(
 			}
 			const replyTo = replyTarget || inboundThreadRoot;
 			planned.push({ body, ...(replyTo ? { replyTo } : {}), ...(refusedPost ? { refusedPost: true } : {}) });
+		}
+		if (heldNativeMediaBeforeFrame && !platformSupportsFiles(origin.platform)) {
+			// A routed held part carries its files to its own destination, not to this
+			// conversation's terminal reply: drop them from the local held-media set.
+			const localMedia = new Set<string>();
+			const routedMedia = new Set<string>();
+			for (const step of planned) {
+				const target = step.post ? routedMedia : localMedia;
+				for (const path of parseFileReply(step.body)?.paths ?? []) target.add(path);
+			}
+			let changed = false;
+			for (const path of routedMedia) {
+				if (localMedia.has(path) || heldNativeMediaBeforeFrame.has(path)) continue;
+				if (heldNativeMedia.delete(path)) changed = true;
+			}
+			if (changed) writeMetaList(heldMediaMetaKey, heldNativeMedia);
 		}
 		const explicitPostKeys = new Set(planned.flatMap((step) => (step.post ? [step.post.key] : [])));
 		const local = planned.filter((step) => step.post === undefined);
