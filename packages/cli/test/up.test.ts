@@ -63,7 +63,7 @@ describe("gajaeway up", () => {
 		expect(() => parseUpArgs(["--nope"])).toThrow(SetupError);
 	});
 
-	test("resolves sibling binaries in priority order: binDir > compiled execPath > dist/ > PATH", async () => {
+	test("resolves sibling binaries in priority order: binDir > compiled execPath > PATH (ignoring cwd/dist)", async () => {
 		const root = await mkdtemp(join(tmpdir(), "gajaeway-up-bin-"));
 		tempDirs.push(root);
 		const explicitBinDir = join(root, "explicit");
@@ -86,30 +86,37 @@ describe("gajaeway up", () => {
 			await resolveGajaewayBinary("gajaeway-gateway", {
 				binDir: explicitBinDir,
 				execPath: fakeCli,
-				cwd: join(root, "repo"),
 			}),
 		).toBe(join(explicitBinDir, "gajaeway-gateway"));
 
 		expect(
 			await resolveGajaewayBinary("gajaeway-gateway", {
 				execPath: fakeCli,
-				cwd: join(root, "repo"),
 			}),
 		).toBe(join(siblingDir, "gajaeway-gateway"));
 
+		// cwd/dist is never trusted: an untrusted working directory must not hijack the launch path.
 		expect(
 			await resolveGajaewayBinary("gajaeway-gateway", {
 				execPath: "/usr/local/bin/bun",
-				cwd: join(root, "repo"),
-			}),
-		).toBe(join(distDir, "gajaeway-gateway"));
-
-		expect(
-			await resolveGajaewayBinary("gajaeway-gateway", {
-				execPath: "/usr/local/bin/bun",
-				cwd: root,
 			}),
 		).toBe("gajaeway-gateway");
+		const probeScript = `const { resolveGajaewayBinary } = await import(${JSON.stringify(
+			join(import.meta.dir, "../src/up.ts"),
+		)}); console.log(await resolveGajaewayBinary("gajaeway-gateway", { execPath: "/usr/local/bin/bun" }));`;
+		const probe = Bun.spawn([process.execPath, "-e", probeScript], {
+			cwd: join(root, "repo"),
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(probe.stdout).text(),
+			new Response(probe.stderr).text(),
+			probe.exited,
+		]);
+		expect(exitCode, stderr).toBe(0);
+		expect(stdout.trim()).toBe("gajaeway-gateway");
 	});
 
 	test("runs setup -> spawn -> broker -> daemon -> enabled adapters on a fresh home", async () => {
@@ -338,13 +345,14 @@ describe("gajaeway up", () => {
 		expect(spawned.map((s) => [s.cmd, ...s.args])).toEqual([[join(binDir, "gajaeway-gateway"), "broker"]]);
 
 		const saved = JSON.parse(await readFile(join(home, "up-pids.json"), "utf8")) as {
-			processes: Array<{ role: string; pid: number; startIdentity?: string }>;
+			processes: Array<{ role: string; pid: number; startIdentity?: string; socket?: string }>;
 		};
 		expect(saved.processes.find((p) => p.role === "daemon")).toMatchObject({
 			role: "daemon",
 			pid: 71_002,
 			startIdentity: "seam:live-daemon",
 		});
+		expect(saved.processes.find((p) => p.role === "daemon")?.socket).toBeUndefined();
 		expect(saved.processes.find((p) => p.role === "broker")).toMatchObject({
 			role: "broker",
 			pid: 71_001,
@@ -365,6 +373,48 @@ describe("gajaeway up", () => {
 			[71_002, "SIGTERM"],
 			[71_001, "SIGTERM"],
 		]);
+	});
+
+	test("does not overwrite a reused daemon's recorded socket", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-reuse-socket-"));
+		const binDir = await mkdtemp(join(tmpdir(), "gajaeway-up-reuse-socket-bin-"));
+		tempDirs.push(home, binDir);
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		await mkdir(join(home, "workspace"), { recursive: true });
+		await writeFile(join(home, "workspace", "SOUL.md"), "# Existing\n");
+		await writeFile(join(binDir, "gajaeway-gateway"), "#!/bin/sh\n", { mode: 0o755 });
+		const recordedSocket = join(home, "legacy.sock");
+		await writeFile(
+			join(home, "up-pids.json"),
+			JSON.stringify({
+				processes: [
+					{
+						role: "daemon",
+						pid: 73_002,
+						cmd: join(binDir, "gajaeway-gateway"),
+						startedAt: "2026-12-30T00:00:00Z",
+						startIdentity: "seam:live-daemon",
+						socket: recordedSocket,
+					},
+				],
+			}),
+		);
+		let probeCount = 0;
+		await runUp(["--bin-dir", binDir], {
+			home,
+			brokerSettleMs: 0,
+			pollIntervalMs: 1,
+			sleep: async () => {},
+			log: () => {},
+			verifyProcess: (proc) => proc.role === "daemon" && proc.startIdentity === "seam:live-daemon",
+			probeGateway: async () => ++probeCount >= 3,
+			readProcessStartIdentity: (pid) => `seam:${pid}`,
+			spawnDetached: () => 73_001,
+		});
+		const saved = JSON.parse(await readFile(join(home, "up-pids.json"), "utf8")) as {
+			processes: Array<{ role: string; socket?: string }>;
+		};
+		expect(saved.processes.find((p) => p.role === "daemon")?.socket).toBe(recordedSocket);
 	});
 
 	test("replaces a stale daemon entry with the newly spawned daemon PID", async () => {
@@ -623,6 +673,11 @@ describe("gajaeway up", () => {
 		expect(res.alreadyRunning).toBe(true);
 		expect(spawned).toEqual([]);
 		expect(connectedClientReads).toBe(0);
+		const saved = JSON.parse(await readFile(join(home, "up-pids.json"), "utf8")) as {
+			processes: Array<{ role: string; socket?: string }>;
+		};
+		// Reusing a legacy verified daemon must not claim the probed socket as its owner.
+		expect(saved.processes.find((p) => p.role === "daemon")?.socket).toBeUndefined();
 		const log = logs.join("\n");
 		expect(log).toContain("Running adapters: discord, slack");
 		expect(log).not.toContain("Could not confirm running adapter");
@@ -860,6 +915,128 @@ describe("gajaeway up", () => {
 		]);
 	});
 
+	test("down never sends gateway.shutdown to an unowned or mismatched socket", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-unowned-socket-"));
+		tempDirs.push(home);
+		let shutdownCalls = 0;
+		const shutdownGateway = async () => {
+			shutdownCalls++;
+			return true;
+		};
+
+		const unowned = await runDown({ home, log: () => {}, shutdownGateway });
+		expect(unowned.daemonStopped).toBe(false);
+		expect(shutdownCalls).toBe(0);
+
+		await writeFile(
+			join(home, "up-pids.json"),
+			JSON.stringify({
+				processes: [
+					{
+						role: "daemon",
+						pid: 91_002,
+						cmd: "gajaeway-gateway",
+						startedAt: "2026-12-30T00:00:00Z",
+						startIdentity: "seam:daemon",
+						socket: join(home, "other.sock"),
+					},
+				],
+			}),
+		);
+		const mismatched = await runDown({
+			home,
+			log: () => {},
+			shutdownGateway,
+			verifyProcess: () => true,
+			killPid: () => {},
+			stopTimeoutMs: 0,
+			sleep: async () => {},
+		});
+		expect(mismatched.daemonStopped).toBe(false);
+		expect(shutdownCalls).toBe(0);
+
+		await writeFile(
+			join(home, "up-pids.json"),
+			JSON.stringify({
+				processes: [
+					{
+						role: "daemon",
+						pid: 91_004,
+						cmd: "gajaeway-gateway",
+						startedAt: "2026-12-30T00:00:00Z",
+						startIdentity: "seam:legacy",
+					},
+				],
+			}),
+		);
+		const legacy = await runDown({
+			home,
+			log: () => {},
+			shutdownGateway,
+			verifyProcess: () => true,
+			killPid: () => {},
+			stopTimeoutMs: 0,
+			sleep: async () => {},
+		});
+		expect(legacy.daemonStopped).toBe(false);
+		expect(shutdownCalls).toBe(0);
+
+		await writeFile(
+			join(home, "up-pids.json"),
+			JSON.stringify({
+				processes: [
+					{
+						role: "daemon",
+						pid: 91_003,
+						cmd: "gajaeway-gateway",
+						startedAt: "2026-12-30T00:00:00Z",
+						startIdentity: "seam:unverified",
+						socket: join(home, "gateway.sock"),
+					},
+				],
+			}),
+		);
+		const unverified = await runDown({
+			home,
+			log: () => {},
+			shutdownGateway,
+			verifyProcess: () => false,
+			killPid: () => {
+				throw new Error("unverified daemon must not be signaled");
+			},
+			sleep: async () => {},
+		});
+		expect(unverified.daemonStopped).toBe(false);
+		expect(shutdownCalls).toBe(0);
+
+		await writeFile(
+			join(home, "up-pids.json"),
+			JSON.stringify({
+				processes: [
+					{
+						role: "daemon",
+						pid: 91_002,
+						cmd: "gajaeway-gateway",
+						startedAt: "2026-12-30T00:00:00Z",
+						startIdentity: "seam:daemon",
+						socket: join(home, "gateway.sock"),
+					},
+				],
+			}),
+		);
+		const alive = new Set([91_002]);
+		const owned = await runDown({
+			home,
+			log: () => {},
+			shutdownGateway,
+			verifyProcess: (proc) => alive.has(proc.pid),
+			killPid: (pid) => alive.delete(pid),
+			sleep: async () => {},
+		});
+		expect(owned.daemonStopped).toBe(true);
+		expect(shutdownCalls).toBe(1);
+	});
+
 	test("down waits for verified process exit and removes its tracked record once it exits", async () => {
 		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-down-exit-"));
 		tempDirs.push(home);
@@ -1052,6 +1229,121 @@ describe("gajaeway up", () => {
 		expect(downResult.stoppedPids.map((proc) => proc.pid)).toEqual([41_002, 41_001]);
 		expect(events.indexOf("down:shutdown")).toBeGreaterThan(events.indexOf("up:done"));
 		await expect(readFile(join(home, "up-pids.json"))).rejects.toMatchObject({ code: "ENOENT" });
+	});
+
+	test("holds the lifecycle lock across setup and spawn so a concurrent down waits for startup", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-down-setup-"));
+		const binDir = await mkdtemp(join(tmpdir(), "gajaeway-up-down-setup-bin-"));
+		tempDirs.push(home, binDir);
+		await writeFile(join(binDir, "gajaeway-gateway"), "#!/bin/sh\n", { mode: 0o755 });
+
+		const events: string[] = [];
+		const alive = new Set<number>();
+		let nextPid = 43_000;
+		let probes = 0;
+		let setupEnteredResolve!: () => void;
+		const setupEntered = new Promise<void>((resolve) => {
+			setupEnteredResolve = resolve;
+		});
+		let releaseSetupResolve!: () => void;
+		const releaseSetup = new Promise<void>((resolve) => {
+			releaseSetupResolve = resolve;
+		});
+		let spawnEnteredResolve!: () => void;
+		const spawnEntered = new Promise<void>((resolve) => {
+			spawnEnteredResolve = resolve;
+		});
+		let releaseSpawnResolve!: () => void;
+		const releaseSpawn = new Promise<void>((resolve) => {
+			releaseSpawnResolve = resolve;
+		});
+		let upDone = false;
+
+		const upPromise = runUp(["--bin-dir", binDir], {
+			home,
+			brokerSettleMs: 0,
+			pollIntervalMs: 1,
+			lockPollIntervalMs: 1,
+			sleep: async () => {},
+			log: () => {},
+			runSetupFn: async () => {
+				events.push("setup:enter");
+				setupEnteredResolve();
+				await releaseSetup;
+				await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+				events.push("setup:done");
+			},
+			runSpawnFn: async () => {
+				events.push("spawn:enter");
+				spawnEnteredResolve();
+				await releaseSpawn;
+				await mkdir(join(home, "workspace"), { recursive: true });
+				await writeFile(join(home, "workspace", "SOUL.md"), "# Soul\n");
+				events.push("spawn:done");
+			},
+			probeGateway: async () => ++probes >= 2,
+			spawnDetached: (spec) => {
+				const pid = ++nextPid;
+				alive.add(pid);
+				events.push(`spawn:${spec.args[0]}`);
+				return pid;
+			},
+			readProcessStartIdentity: (pid) => `seam:${pid}`,
+		}).then((result) => {
+			upDone = true;
+			events.push("up:done");
+			return result;
+		});
+		await setupEntered;
+
+		let downSettled = false;
+		let shutdownCalls = 0;
+		const downPromise = runDown({
+			home,
+			lockPollIntervalMs: 1,
+			log: () => {},
+			shutdownGateway: async () => {
+				shutdownCalls++;
+				events.push("down:shutdown");
+				return true;
+			},
+			verifyProcess: (proc) => alive.has(proc.pid),
+			killPid: (pid) => {
+				alive.delete(pid);
+				events.push(`down:kill:${pid}`);
+			},
+			sleep: async () => {},
+		}).then((result) => {
+			downSettled = true;
+			events.push("down:done");
+			return result;
+		});
+		await Bun.sleep(50);
+		expect(downSettled).toBe(false);
+		expect(shutdownCalls).toBe(0);
+		await expect(
+			runDown({
+				home,
+				lockTimeoutMs: 20,
+				lockPollIntervalMs: 1,
+				log: () => {},
+				shutdownGateway: async () => true,
+			}),
+		).rejects.toThrow(/lifecycle lock timed out after 20ms.*another gajaeway up is in progress/);
+
+		releaseSetupResolve();
+		await spawnEntered;
+		await Bun.sleep(50);
+		expect(downSettled).toBe(false);
+		expect(shutdownCalls).toBe(0);
+
+		releaseSpawnResolve();
+		const [upResult, downResult] = await Promise.all([upPromise, downPromise]);
+		expect(upDone).toBe(true);
+		expect(upResult.alreadyRunning).toBe(false);
+		expect(shutdownCalls).toBe(1);
+		expect(downResult.stoppedPids.map((proc) => proc.role)).toEqual(["daemon", "broker"]);
+		expect(events.indexOf("down:shutdown")).toBeGreaterThan(events.indexOf("up:done"));
 	});
 
 	test("reclaims a dead holder's lifecycle lock without a surviving child keeping it held", async () => {

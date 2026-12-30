@@ -31,10 +31,10 @@ Two commands — no Bun, Docker, Redis, or Postgres required (macOS Apple Silico
 curl -fsSL https://raw.githubusercontent.com/Yeachan-Heo/gajae-way/main/scripts/install.sh | sh
 
 # 2. 1-click Slack App Manifest setup + repo auto-scan (`spawn`) + start broker/daemon/adapter
-gajaeway up --engine agy --open
+$HOME/.local/bin/gajaeway up --engine agy --open
 ```
 
-Make sure Antigravity CLI (`agy` ≥ 1.6.0) is installed and signed in (`agy models`). `gajaeway up --engine agy --open` opens Slack's **1-click App Manifest** page, scans your local repos to draft `SOUL.md` / `USER.md` / `AGENTS.md`, starts the broker, gateway daemon, and chat adapters in the background, and waits until the stack is healthy.
+Make sure Antigravity CLI (`agy` ≥ 1.6.0) is installed and signed in (`agy models`). `$HOME/.local/bin/gajaeway up --engine agy --open` opens Slack's **1-click App Manifest** page, scans your local repos to draft `SOUL.md` / `USER.md` / `AGENTS.md`, starts the broker, gateway daemon, and chat adapters in the background, and waits until the stack is healthy.
 
 <details>
 <summary>Other install &amp; setup paths (manual tarball, zero-portal OAuth relay, GJC runtime, source build, 3-terminal debug)</summary>

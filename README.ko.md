@@ -31,10 +31,10 @@
 curl -fsSL https://raw.githubusercontent.com/Yeachan-Heo/gajae-way/main/scripts/install.sh | sh
 
 # 2. Slack 1클릭 App Manifest 연결 + 레포 자동 스캔(spawn) + 브로커·데몬·어댑터 원샷 기동
-gajaeway up --engine agy --open
+$HOME/.local/bin/gajaeway up --engine agy --open
 ```
 
-Antigravity CLI(`agy` ≥ 1.6.0) 로그인(`agy models`)만 되어 있으면 `gajaeway up --engine agy --open`이 Slack **1클릭 App Manifest** 페이지를 열고, 로컬 레포를 스캔해 `SOUL.md` · `USER.md` · `AGENTS.md`를 생성한 뒤 브로커·게이트웨이·어댑터를 백그라운드로 띄우고 헬스체크까지 마칩니다.
+Antigravity CLI(`agy` ≥ 1.6.0) 로그인(`agy models`)만 되어 있으면 `$HOME/.local/bin/gajaeway up --engine agy --open`이 Slack **1클릭 App Manifest** 페이지를 열고, 로컬 레포를 스캔해 `SOUL.md` · `USER.md` · `AGENTS.md`를 생성한 뒤 브로커·게이트웨이·어댑터를 백그라운드로 띄우고 헬스체크까지 마칩니다.
 
 <details>
 <summary>기타 설치 및 실행 옵션 (수동 다운로드 · 호스티드 OAuth 릴레이 · GJC 런타임 · 소스 빌드 · 3터미널 디버그)</summary>

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { openSync } from "node:fs";
 import { access, chmod, constants as fsConstants, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { tryLockFile } from "@gajae-gateway/home";
 import { GajaewayClient } from "@gajae-gateway/sdk";
 import { enabledAdapters, type RunSetupOptions, runSetup, SETUP_ENGINES, type SetupEngine, SetupError } from "./setup";
@@ -40,6 +40,8 @@ export interface TrackedUpProcess {
 	readonly startedAt: string;
 	/** OS-provided process start identity captured at launch (boot id + start ticks on Linux, lstart on Unix ps). */
 	readonly startIdentity?: string;
+	/** Gateway socket the up-managed daemon was started for (daemon records only). */
+	readonly socket?: string;
 }
 
 export interface UpOptions extends Omit<RunSetupOptions, "home"> {
@@ -124,7 +126,7 @@ const DEFAULT_BROKER_SETTLE_MS = 800;
 const DEFAULT_POLL_INTERVAL_MS = 250;
 /** `gajaeway down` waits this long for signaled processes to exit (broker shutdown grace is 20s). */
 const DEFAULT_DOWN_STOP_TIMEOUT_MS = 30_000;
-/** Longer than the worst-case `down` hold so a queued operation waits instead of timing out. */
+/** Default wait for another up/down lifecycle lock holder; an interactive `up` setup can hold it longer. */
 const DEFAULT_LIFECYCLE_LOCK_TIMEOUT_MS = 60_000;
 const DEFAULT_LIFECYCLE_LOCK_POLL_INTERVAL_MS = 100;
 const UP_LIFECYCLE_LOCK_FILENAME = "lifecycle.lock";
@@ -245,8 +247,10 @@ async function fileExists(filePath: string): Promise<boolean> {
  * Resolves a sibling gajae-way executable in priority order:
  * 1. Explicit `--bin-dir` or `GAJAEWAY_BIN_DIR`
  * 2. Sibling of the currently running compiled `gajaeway` binary (`process.execPath`)
- * 3. Local source checkout `dist/<name>`
- * 4. Bare binary name resolved from `PATH`
+ * 3. Bare binary name resolved from `PATH`
+ *
+ * Never probes the invocation cwd: a `dist/` directory in an untrusted working
+ * directory must not be able to hijack the trusted binaries `up` launches.
  */
 export async function resolveGajaewayBinary(
 	name: string,
@@ -254,7 +258,6 @@ export async function resolveGajaewayBinary(
 		readonly binDir?: string;
 		readonly env?: NodeJS.ProcessEnv;
 		readonly execPath?: string;
-		readonly cwd?: string;
 	} = {},
 ): Promise<string> {
 	const candidates: string[] = [];
@@ -265,9 +268,6 @@ export async function resolveGajaewayBinary(
 	if (execPath && basename(execPath) === "gajaeway") {
 		candidates.push(join(dirname(execPath), name));
 	}
-
-	const cwd = options.cwd ?? process.cwd();
-	candidates.push(join(cwd, "dist", name));
 
 	for (const candidate of candidates) {
 		if (await isExecutableFile(candidate)) return candidate;
@@ -358,18 +358,22 @@ async function readTrackedPids(home: string): Promise<TrackedUpProcess[]> {
 		const raw = await readFile(join(home, UP_PIDS_FILENAME), "utf8");
 		const parsed = JSON.parse(raw) as { processes?: unknown };
 		if (!Array.isArray(parsed.processes)) return [];
-		return parsed.processes.filter(
-			(item): item is TrackedUpProcess =>
-				typeof item === "object" &&
-				item !== null &&
-				typeof (item as TrackedUpProcess).role === "string" &&
-				typeof (item as TrackedUpProcess).pid === "number" &&
-				Number.isInteger((item as TrackedUpProcess).pid) &&
-				(item as TrackedUpProcess).pid > 1 &&
-				typeof (item as TrackedUpProcess).cmd === "string" &&
-				((item as TrackedUpProcess).startIdentity === undefined ||
-					typeof (item as TrackedUpProcess).startIdentity === "string"),
-		);
+		return parsed.processes.filter((item): item is TrackedUpProcess => {
+			if (typeof item !== "object" || item === null) return false;
+			const candidate = item as TrackedUpProcess;
+			if (typeof candidate.role !== "string") return false;
+			if (typeof candidate.pid !== "number" || !Number.isInteger(candidate.pid) || candidate.pid <= 1) {
+				return false;
+			}
+			if (typeof candidate.cmd !== "string") return false;
+			if (candidate.startIdentity !== undefined && typeof candidate.startIdentity !== "string") return false;
+			if (candidate.socket !== undefined) {
+				if (candidate.role !== "daemon") return false;
+				if (typeof candidate.socket !== "string" || candidate.socket.length === 0) return false;
+				if (!isAbsolute(candidate.socket)) return false;
+			}
+			return true;
+		});
 	} catch {
 		return [];
 	}
@@ -625,53 +629,54 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 	const soulPath = join(options.home, "workspace", "SOUL.md");
 	const logsDir = join(options.home, "logs");
 
-	let ranSetup = false;
-	if (!skipSetup && !(await fileExists(configPath))) {
-		log("No configuration found. Running setup...\n");
-		const setupArgs: string[] = [];
-		if (parsed.fromEnv) setupArgs.push("--from-env");
-		if (parsed.engine) setupArgs.push("--engine", parsed.engine);
-		if (parsed.adapters) setupArgs.push("--adapters", parsed.adapters);
-		for (const owner of parsed.owners) setupArgs.push("--owner", owner);
-		if (parsed.discordAppId) setupArgs.push("--discord-app-id", parsed.discordAppId);
-		if (parsed.open) setupArgs.push("--open");
-		await setupRunner(setupArgs, {
-			home: options.home,
-			env,
-			fetch: options.fetch,
-			prompter: options.prompter,
-			openUrl: options.openUrl,
-			binDir,
-			runBrokerAgent: options.runBrokerAgent,
-			log,
-		});
-		ranSetup = true;
-		log("\n✓ Configuration saved.\n");
-	}
-
-	let ranSpawn = false;
-	if (!skipSpawn && !(await fileExists(soulPath))) {
-		const spawnArgs: string[] = [];
-		if (parsed.employeeName) spawnArgs.push("--name", parsed.employeeName);
-		if (parsed.lang) spawnArgs.push("--lang", parsed.lang);
-		await spawnRunner(spawnArgs, { home: options.home, env, cwd, log });
-		ranSpawn = true;
-	}
-
-	const gatewayBinary = await resolveGajaewayBinary("gajaeway-gateway", {
-		binDir,
-		env,
-		execPath: options.execPath,
-		cwd,
-	});
-	const socket = options.socket ?? join(options.home, "gateway.sock");
-	const adapters = await enabledAdapters(options.home);
-
+	// Hold the lifecycle lock across setup/spawn and launch so a concurrent `down` waits for
+	// this startup to finish (bounded by its lockTimeoutMs) instead of returning before the stack exists.
 	const lock = await acquireLifecycleLock(options.home, "up", {
 		timeoutMs: options.lockTimeoutMs,
 		pollIntervalMs: options.lockPollIntervalMs,
 	});
 	try {
+		let ranSetup = false;
+		if (!skipSetup && !(await fileExists(configPath))) {
+			log("No configuration found. Running setup...\n");
+			const setupArgs: string[] = [];
+			if (parsed.fromEnv) setupArgs.push("--from-env");
+			if (parsed.engine) setupArgs.push("--engine", parsed.engine);
+			if (parsed.adapters) setupArgs.push("--adapters", parsed.adapters);
+			for (const owner of parsed.owners) setupArgs.push("--owner", owner);
+			if (parsed.discordAppId) setupArgs.push("--discord-app-id", parsed.discordAppId);
+			if (parsed.open) setupArgs.push("--open");
+			await setupRunner(setupArgs, {
+				home: options.home,
+				env,
+				fetch: options.fetch,
+				prompter: options.prompter,
+				openUrl: options.openUrl,
+				binDir,
+				runBrokerAgent: options.runBrokerAgent,
+				log,
+			});
+			ranSetup = true;
+			log("\n✓ Configuration saved.\n");
+		}
+
+		let ranSpawn = false;
+		if (!skipSpawn && !(await fileExists(soulPath))) {
+			const spawnArgs: string[] = [];
+			if (parsed.employeeName) spawnArgs.push("--name", parsed.employeeName);
+			if (parsed.lang) spawnArgs.push("--lang", parsed.lang);
+			await spawnRunner(spawnArgs, { home: options.home, env, cwd, log });
+			ranSpawn = true;
+		}
+
+		const gatewayBinary = await resolveGajaewayBinary("gajaeway-gateway", {
+			binDir,
+			env,
+			execPath: options.execPath,
+		});
+		const socket = options.socket ?? join(options.home, "gateway.sock");
+		const adapters = await enabledAdapters(options.home);
+
 		let logsDirReady = false;
 		const ensureLogsDir = async (): Promise<void> => {
 			if (logsDirReady) return;
@@ -716,6 +721,17 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 			await persistTrackedPids(options.home, [...trackedByRole.values()]);
 		};
 
+		const recordSpawnedDaemonSocket = async (): Promise<void> => {
+			const daemonRecord = trackedByRole.get("daemon");
+			if (!daemonRecord || !aliveByRole.has("daemon")) return;
+			const normalizedSocket = resolve(socket);
+			if (daemonRecord.socket === normalizedSocket) return;
+			const updated: TrackedUpProcess = { ...daemonRecord, socket: normalizedSocket };
+			trackedByRole.set("daemon", updated);
+			aliveByRole.set("daemon", updated);
+			await persistTrackedPids(options.home, [...trackedByRole.values()]);
+		};
+
 		const launchAdapter = async (adapter: string): Promise<boolean> => {
 			const role = `adapter-${adapter}`;
 			if (aliveByRole.has(role)) return true;
@@ -724,7 +740,6 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 				binDir,
 				env,
 				execPath: options.execPath,
-				cwd,
 			});
 			const adapterPid = await spawnDetached({
 				cmd: adapterBin,
@@ -805,6 +820,7 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 			if (brokerSettleMs > 0) await sleep(brokerSettleMs);
 		}
 
+		let spawnedDaemon = false;
 		if (!trackedByRole.has("daemon")) {
 			const daemonPid = await spawnDetached({
 				cmd: gatewayBinary,
@@ -815,6 +831,7 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 			});
 			if (daemonPid !== undefined) {
 				await recordTracked("daemon", daemonPid, gatewayBinary);
+				spawnedDaemon = true;
 			}
 		}
 
@@ -834,6 +851,10 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 				`gateway daemon did not become ready within ${timeoutMs}ms; inspect ${join(logsDir, "broker.log")} and ${join(logsDir, "daemon.log")} (run \`gajaeway down\` to clean up detached processes)`,
 			);
 		}
+
+		// Only a daemon spawned by this invocation proves which socket it owns. Legacy or
+		// reused records without a recorded socket keep using the down SIGTERM fallback.
+		if (spawnedDaemon) await recordSpawnedDaemonSocket();
 
 		for (const adapter of adapters) {
 			await launchAdapter(adapter);
@@ -864,7 +885,7 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 
 /**
  * `gajaeway down`: Stops the detached stack started by `gajaeway up`
- * (graceful `gateway.shutdown` for the daemon plus SIGTERM for tracked adapters and broker).
+ * (graceful `gateway.shutdown` only for a verified up-owned daemon socket, plus SIGTERM for tracked processes).
  */
 export async function runDown(options: DownOptions): Promise<DownResult> {
 	const log = options.log ?? ((line: string) => console.log(line));
@@ -883,8 +904,13 @@ export async function runDown(options: DownOptions): Promise<DownResult> {
 		pollIntervalMs: options.lockPollIntervalMs,
 	});
 	try {
-		const daemonStopped = await shutdownGateway(socket);
 		const tracked = await readTrackedPids(options.home);
+		const daemon = tracked.find((proc) => proc.role === "daemon");
+		// Only send graceful shutdown to the socket recorded for this up-managed verified daemon;
+		// an external service manager owns its gateway and is not shut down here.
+		const daemonOwnsSocket =
+			daemon?.socket !== undefined && resolve(daemon.socket) === resolve(socket) && (await verifyProcess(daemon));
+		const daemonStopped = daemonOwnsSocket ? await shutdownGateway(socket) : false;
 		const signaled: TrackedUpProcess[] = [];
 
 		// Stop adapters first, then daemon (fallback if socket already closed), then broker last.
@@ -937,7 +963,7 @@ export async function runDown(options: DownOptions): Promise<DownResult> {
 		} else if (stopped.length > 0) {
 			log(`✓ gajae-way stopped (${stopped.join(", ")}).`);
 		} else {
-			log("gajaeway does not appear to be running.");
+			log("gajaeway does not appear to be running (no up-managed stack).");
 		}
 
 		return { daemonStopped, stoppedPids, retainedPids };

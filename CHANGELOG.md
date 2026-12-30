@@ -5,13 +5,14 @@
 ### Fixes
 - **monitors**: Let a newer finished dedupe slot supersede older persisted slots, and count and log recovery-coalesced skips in the cron skipped total and summary (#1099)
 - **relay**: Correct the pairing-session retention comment to state that a failed credential write ends the run instead of being retryable (#1099)
+- **cli**: Harden `gajaeway up`/`down`: drop the invocation-cwd `dist/` binary fallback, hold the lifecycle lock through setup/spawn, and send `gateway.shutdown` only to the socket recorded for a verified up-managed daemon (#1097)
 
 ## [0.7.1] - 2026-12-30
 
 ### Features
 - **onboarding**: Add one-line standalone binary installer (`scripts/install.sh`) installing `gajaeway`, `gajaeway-gateway`, and channel adapters (`adapter-slack`, `adapter-discord`, `adapter-telegram`) from GitHub Releases (#1095)
 - **cli**: Add `gajaeway up` / `gajaeway down` single-command employee launcher & clean shutdown (auto-runs setup, scans the workspace via `gajaeway spawn`, starts broker + daemon + configured channel adapters, persists managed PIDs, and prints live readiness status) (#1095)
-- **cli**: Add `gajaeway spawn` deterministic workspace scanner that detects stack, docs, git history, and existing memory to generate an initial `MEMORY.md` employee onboarding profile (#1095)
+- **cli**: Add `gajaeway spawn` deterministic workspace scanner that discovers local git repositories (default roots or `--scan-dir`), inspecting repo stacks/lockfiles, git remote/branch/latest-commit time, `AGENTS.md`/`CLAUDE.md`/`.github/workflows` presence, git owner identity, detected runtimes, and configured adapters to write `workspace/SOUL.md`, `workspace/USER.md`, `workspace/AGENTS.md`, and `workspace/spawn-plan.json` (with suggested proactive monitors) (#1095)
 - **docs**: Streamline `README.md` and `README.ko.md` Quick Start around the 2-line `install.sh` + `gajaeway up` onboarding flow (#1095)
 
 ## [0.7.0] - 2026-12-29
