@@ -34,7 +34,9 @@ curl -fsSL https://raw.githubusercontent.com/Yeachan-Heo/gajae-way/main/scripts/
 $HOME/.local/bin/gajaeway up --engine agy --open
 ```
 
-Make sure Antigravity CLI (`agy` ≥ 1.6.0) is installed and signed in (`agy models`). `$HOME/.local/bin/gajaeway up --engine agy --open` opens Slack's **1-click App Manifest** page, scans your local repos to draft `SOUL.md` / `USER.md` / `AGENTS.md`, starts the broker, gateway daemon, and chat adapters in the background, and waits until the stack is healthy.
+Make sure Antigravity CLI (`agy` ≥ 1.6.0) is installed and signed in (`agy models`). On a fresh home, `$HOME/.local/bin/gajaeway up --engine agy --open` opens Slack's **1-click App Manifest** page, scans your local repos to draft `SOUL.md` / `USER.md` / `AGENTS.md`, starts the broker, gateway daemon, and chat adapters in the background, and waits until the stack is healthy.
+
+> **Existing configuration:** `gajaeway up` forwards setup flags (`--engine`, `--adapters`, `--owner`, `--discord-app-id`, `--from-env`, `--open`) to setup only when `$GAJAEWAY_HOME/config.json` is missing; with an existing configuration those flags are ignored. To change the configuration, run `gajaeway setup --engine agy --open` first, then `gajaeway up` to start or reconcile the stack.
 
 <details>
 <summary>Other install &amp; setup paths (manual tarball, zero-portal OAuth relay, GJC runtime, source build, 3-terminal debug)</summary>
@@ -71,6 +73,8 @@ Make sure Antigravity CLI (`agy` ≥ 1.6.0) is installed and signed in (`agy mod
 </details>
 
 > **Heads up:** Default `dmPolicy` is `allowlist` (pass your user ID during setup so DMs work). Group channels answer mentions/replies by default. Verify anytime with `gajaeway status`, test locally with `gajaeway chat`, or stop the stack with `gajaeway down`. See the [Deployment Guide](docs/deployment.md) for Discord (**Message Content Intent**) and Telegram steps.
+
+> **Stopping the stack:** `gajaeway down` binds each verified PID to a Linux `pidfd` before sending signals so a reused PID can never be signaled. On platforms without `pidfd` (including macOS), `down` fails closed before stopping anything; use the installed `launchd`/service manager or stop the broker, daemon, and adapters manually there. A live gateway without an `up-pids.json` ledger is reported as unmanaged rather than silently treated as stopped.
 
 ---
 

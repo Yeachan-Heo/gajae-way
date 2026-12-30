@@ -1,6 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { closeSync, openSync } from "node:fs";
-import { access, chmod, constants as fsConstants, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import {
+	access,
+	chmod,
+	constants as fsConstants,
+	mkdir,
+	readdir,
+	readFile,
+	rename,
+	rm,
+	writeFile,
+} from "node:fs/promises";
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { openProcessOwnershipHandle, type ProcessOwnershipHandle, tryLockFile } from "@gajae-gateway/home";
 import { GajaewayClient } from "@gajae-gateway/sdk";
@@ -87,6 +97,10 @@ export interface UpOptions extends Omit<RunSetupOptions, "home"> {
 	readonly readProcessStartIdentity?: (pid: number) => Promise<string | undefined> | string | undefined;
 	/** Test seam for verifying a persisted PID still belongs to its recorded gajae-way process. */
 	readonly verifyProcess?: (proc: TrackedUpProcess) => Promise<boolean> | boolean;
+	/** Test seam for discovering up-launched processes that are missing from up-pids.json. */
+	readonly findUntrackedProcesses?: (
+		home: string,
+	) => Promise<readonly TrackedUpProcess[]> | readonly TrackedUpProcess[];
 	/** Test seam for sleeping. */
 	readonly sleep?: (ms: number) => Promise<void>;
 	/** Max ms to wait for another up/down holding the home lifecycle lock (default 60,000). */
@@ -105,6 +119,12 @@ export interface DownOptions {
 	readonly readProcessStartIdentity?: (pid: number) => Promise<string | undefined> | string | undefined;
 	/** Test seam for verifying a persisted PID still belongs to its recorded gajae-way process. */
 	readonly verifyProcess?: (proc: TrackedUpProcess) => Promise<boolean> | boolean;
+	/** Test seam for discovering up-launched processes that are missing from up-pids.json. */
+	readonly findUntrackedProcesses?: (
+		home: string,
+	) => Promise<readonly TrackedUpProcess[]> | readonly TrackedUpProcess[];
+	/** Test seam for probing whether a gateway socket is live (used to report unmanaged stacks). */
+	readonly probeGateway?: (socketPath: string) => Promise<GatewayProbeState | boolean> | GatewayProbeState | boolean;
 	/** Test seam for opening process ownership handles used to bind verification and signaling. */
 	readonly openProcessOwnershipHandle?: (pid: number) => ProcessOwnershipHandle | undefined;
 	/** Max ms to wait for signaled processes to exit before retaining their PID records (default 30,000). */
@@ -124,6 +144,8 @@ export interface DownResult {
 	readonly stoppedPids: readonly TrackedUpProcess[];
 	/** Signaled or held processes still verified alive at the bounded timeout; their PID records are retained. */
 	readonly retainedPids: readonly TrackedUpProcess[];
+	/** A live gateway socket was detected without any PID-tracked up-managed stack. */
+	readonly unmanagedLive: boolean;
 }
 
 export interface UpResult {
@@ -646,6 +668,256 @@ async function isLinuxZombie(pid: number): Promise<boolean> {
 	}
 }
 
+/** Env marker attached to every child launched by `up` so a crashed registration can be reconciled. */
+const UP_LAUNCH_MARKER_ENV = "GAJAEWAY_UP_LAUNCH";
+/** BSD `ps` arguments that include each process's environment (`-E`) without width truncation. */
+export const UNIX_UP_LAUNCH_PROCESS_TABLE_ARGS = ["-A", "-ww", "-E", "-o", "pid=,command="] as const;
+
+export interface UpLaunchMarker {
+	readonly home: string;
+	readonly role: string;
+	readonly cmd: string;
+}
+
+function encodeUpLaunchMarker(home: string, role: string, cmd: string): string {
+	return Buffer.from(JSON.stringify({ home: resolve(home), role, cmd }), "utf8").toString("base64url");
+}
+
+function decodeUpLaunchMarker(encoded: string): UpLaunchMarker | undefined {
+	try {
+		const parsed = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8")) as Partial<UpLaunchMarker>;
+		if (
+			typeof parsed.home !== "string" ||
+			!isAbsolute(parsed.home) ||
+			typeof parsed.cmd !== "string" ||
+			parsed.cmd.length === 0 ||
+			typeof parsed.role !== "string" ||
+			!(parsed.role === "broker" || parsed.role === "daemon" || /^adapter-[A-Za-z0-9_-]+$/.test(parsed.role))
+		) {
+			return undefined;
+		}
+		return { home: resolve(parsed.home), role: parsed.role, cmd: parsed.cmd };
+	} catch {
+		return undefined;
+	}
+}
+
+function expectedLaunchArgs(role: string): readonly string[] {
+	if (role === "broker") return ["broker"];
+	if (role === "daemon") return ["daemon"];
+	return [];
+}
+
+function escapeRegExp(value: string): string {
+	return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Direct up-launched children have one exact command shape. This rejects marked descendants
+ * that inherited the env marker (for example an agent shell running a nested gajaeway command).
+ */
+function matchesUpLaunchArgv(argv: readonly string[], marker: UpLaunchMarker): boolean {
+	const index = argv.findIndex((arg) => {
+		if (arg === marker.cmd) return true;
+		if (isAbsolute(marker.cmd)) return isAbsolute(arg) && resolve(arg) === resolve(marker.cmd);
+		return basename(arg) === basename(marker.cmd);
+	});
+	if (index < 0) return false;
+	const expectedArgs = expectedLaunchArgs(marker.role);
+	if (argv.length !== index + 1 + expectedArgs.length) return false;
+	return expectedArgs.every((value, offset) => argv[index + 1 + offset] === value);
+}
+
+export function matchesUpLaunchCommandText(commandText: string, marker: UpLaunchMarker): boolean {
+	const expectedCmd = escapeRegExp(marker.cmd);
+	const prefix = isAbsolute(marker.cmd) ? `(?:^|\\s)${expectedCmd}` : `(?:^|[/\\s])${expectedCmd}`;
+	const expectedArgs = expectedLaunchArgs(marker.role).map(escapeRegExp);
+	const suffix = expectedArgs.length === 0 ? prefix : `${prefix}\\s+${expectedArgs.join("\\s+")}`;
+	return new RegExp(`${suffix}$`).test(commandText.trim());
+}
+
+function trackedFromLaunchMarker(marker: UpLaunchMarker, pid: number, startIdentity: string): TrackedUpProcess {
+	return {
+		role: marker.role,
+		pid,
+		cmd: marker.cmd,
+		startedAt: new Date().toISOString(),
+		startIdentity,
+	};
+}
+
+async function readLinuxParentPid(pid: number): Promise<number | undefined> {
+	try {
+		const stat = await readFile(`/proc/${pid}/stat`, "utf8");
+		const closingParen = stat.lastIndexOf(")");
+		if (closingParen < 0) return undefined;
+		const ppid = Number(
+			stat
+				.slice(closingParen + 1)
+				.trim()
+				.split(/\s+/)[1],
+		);
+		return Number.isSafeInteger(ppid) && ppid > 0 ? ppid : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+async function linuxParentCarriesLaunchMarker(pid: number, prefix: string): Promise<boolean> {
+	const ppid = await readLinuxParentPid(pid);
+	if (ppid === undefined) return true;
+	if (ppid <= 1 || ppid === process.pid) return false;
+	try {
+		const identityBefore = await readProcessStartIdentity(ppid);
+		const parentEnviron = (await readFile(`/proc/${ppid}/environ`)).toString("utf8");
+		const identityAfter = await readProcessStartIdentity(ppid);
+		if (identityBefore === undefined || identityAfter !== identityBefore) return true;
+		return parentEnviron.split("\0").some((item) => item.startsWith(prefix));
+	} catch {
+		return true;
+	}
+}
+
+async function readLinuxLaunchMarker(
+	pid: number,
+): Promise<{ marker: UpLaunchMarker; startIdentity: string } | undefined> {
+	const identityBefore = await readProcessStartIdentity(pid);
+	if (identityBefore === undefined) return undefined;
+	let cmdline: string;
+	try {
+		cmdline = (await readFile(`/proc/${pid}/cmdline`)).toString("utf8");
+	} catch {
+		return undefined;
+	}
+	// Cheap prefilter: only up-launched gajae-way processes carry the marker below.
+	if (!cmdline.includes("gajaeway")) return undefined;
+	let environRaw: string;
+	try {
+		environRaw = (await readFile(`/proc/${pid}/environ`)).toString("utf8");
+	} catch {
+		return undefined;
+	}
+	const prefix = `${UP_LAUNCH_MARKER_ENV}=`;
+	const entry = environRaw.split("\0").find((item) => item.startsWith(prefix));
+	if (entry === undefined) return undefined;
+	const marker = decodeUpLaunchMarker(entry.slice(prefix.length));
+	if (marker === undefined) return undefined;
+	const argv = cmdline.split("\0").filter((part) => part.length > 0);
+	if (!matchesUpLaunchArgv(argv, marker)) return undefined;
+	if (await linuxParentCarriesLaunchMarker(pid, prefix)) return undefined;
+	const identityAfter = await readProcessStartIdentity(pid);
+	if (identityAfter !== identityBefore) return undefined;
+	if (await isLinuxZombie(pid)) return undefined;
+	return { marker, startIdentity: identityBefore };
+}
+
+function extractPsLaunchToken(text: string): string | undefined {
+	const match = new RegExp(`(?:^|\\s)${UP_LAUNCH_MARKER_ENV}=([A-Za-z0-9_-]+)`).exec(text);
+	return match?.[1];
+}
+
+export function parsePsLaunchProcesses(
+	stdout: string,
+	normalizedHome: string,
+): Array<{ marker: UpLaunchMarker; pid: number; token: string }> {
+	const matches: Array<{ marker: UpLaunchMarker; pid: number; token: string }> = [];
+	for (const line of stdout.split("\n")) {
+		const match = /^\s*(\d+)\s+(.*)$/.exec(line);
+		if (match === null) continue;
+		const pid = Number(match[1]);
+		if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid) continue;
+		const token = extractPsLaunchToken(match[2] ?? "");
+		if (token === undefined) continue;
+		const marker = decodeUpLaunchMarker(token);
+		if (marker === undefined || marker.home !== normalizedHome) continue;
+		matches.push({ marker, pid, token });
+	}
+	return matches;
+}
+
+async function runPsCommand(args: readonly string[]): Promise<string | undefined> {
+	try {
+		const child = Bun.spawn(["ps", ...args], {
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "ignore",
+			env: { ...process.env, LC_ALL: "C" },
+		});
+		const [stdout, exitCode] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+		return exitCode === 0 ? stdout : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+export async function psParentCarriesLaunchMarker(
+	pid: number,
+	deps: {
+		readonly runPs?: (args: readonly string[]) => Promise<string | undefined>;
+		readonly readStartIdentity?: (pid: number) => Promise<string | undefined> | string | undefined;
+		readonly selfPid?: number;
+	} = {},
+): Promise<boolean> {
+	const runPs = deps.runPs ?? runPsCommand;
+	const readStartIdentity = deps.readStartIdentity ?? readProcessStartIdentity;
+	const selfPid = deps.selfPid ?? process.pid;
+	const ppidOutput = await runPs(["-p", String(pid), "-o", "ppid="]);
+	if (ppidOutput === undefined) return true;
+	const trimmedPpid = ppidOutput.trim();
+	if (!/^\d+$/.test(trimmedPpid)) return true;
+	const ppid = Number(trimmedPpid);
+	if (!Number.isSafeInteger(ppid)) return true;
+	if (ppid <= 1 || ppid === selfPid) return false;
+	const identityBefore = await readStartIdentity(ppid);
+	const parentLine = await runPs(["-p", String(ppid), "-ww", "-E", "-o", "command="]);
+	const identityAfter = await readStartIdentity(ppid);
+	if (identityBefore === undefined || identityAfter !== identityBefore) return true;
+	if (parentLine === undefined) return true;
+	return parentLine.includes(`${UP_LAUNCH_MARKER_ENV}=`);
+}
+
+/**
+ * Finds up-launched children for `home` that carry the launch marker but are absent from
+ * up-pids.json (for example after a crash between detach and durable PID registration).
+ */
+async function defaultFindUntrackedProcesses(home: string): Promise<TrackedUpProcess[]> {
+	const normalizedHome = resolve(home);
+	if (process.platform === "linux") {
+		let entries: string[];
+		try {
+			entries = await readdir("/proc");
+		} catch {
+			return [];
+		}
+		const found: TrackedUpProcess[] = [];
+		for (const entry of entries) {
+			if (!/^\d+$/.test(entry)) continue;
+			const pid = Number(entry);
+			if (pid <= 1 || pid === process.pid) continue;
+			const match = await readLinuxLaunchMarker(pid);
+			if (match === undefined || match.marker.home !== normalizedHome) continue;
+			found.push(trackedFromLaunchMarker(match.marker, pid, match.startIdentity));
+		}
+		return found;
+	}
+	const table = await runPsCommand(UNIX_UP_LAUNCH_PROCESS_TABLE_ARGS);
+	if (table === undefined) return [];
+	const found: TrackedUpProcess[] = [];
+	for (const candidate of parsePsLaunchProcesses(table, normalizedHome)) {
+		const identityBefore = await readProcessStartIdentity(candidate.pid);
+		if (identityBefore === undefined) continue;
+		const envLine = await runPsCommand(["-p", String(candidate.pid), "-ww", "-E", "-o", "command="]);
+		if (envLine === undefined || extractPsLaunchToken(envLine) !== candidate.token) continue;
+		const commandLine = await runPsCommand(["-p", String(candidate.pid), "-ww", "-o", "command="]);
+		if (commandLine === undefined || !matchesUpLaunchCommandText(commandLine, candidate.marker)) continue;
+		if (await psParentCarriesLaunchMarker(candidate.pid)) continue;
+		const identityAfter = await readProcessStartIdentity(candidate.pid);
+		if (identityAfter !== identityBefore) continue;
+		found.push(trackedFromLaunchMarker(candidate.marker, candidate.pid, identityBefore));
+	}
+	return found;
+}
+
 async function defaultVerifyProcess(
 	proc: TrackedUpProcess,
 	readStartIdentity: (pid: number) => Promise<string | undefined> | string | undefined = readProcessStartIdentity,
@@ -684,34 +956,24 @@ async function defaultVerifyProcess(
 }
 
 /**
- * Signals by PID where the platform has no pidfd (macOS, older Linux kernels). `runDown`
- * re-verifies the recorded start identity immediately before signaling, so only a PID reused
- * between that check and the signal could be mistaken for the recorded process.
- */
-function pidSignalHandle(pid: number): ProcessOwnershipHandle {
-	return {
-		signal(signal) {
-			try {
-				process.kill(pid, signal);
-				return true;
-			} catch {
-				return false;
-			}
-		},
-		close() {},
-	};
-}
-
-/**
- * Opens an ownership handle before verification so that, where pidfd is available, the
- * handle pins the process identity through the later signal.
+ * Opens an ownership handle before verification so the handle pins the process
+ * identity through the later signal. Throws when a verified process cannot be
+ * bound, failing closed before any running process is asked to stop.
  */
 async function openVerifiedProcessHandle(
 	proc: TrackedUpProcess,
 	verifyProcess: (proc: TrackedUpProcess) => Promise<boolean> | boolean,
 	openHandle: (pid: number) => ProcessOwnershipHandle | undefined,
 ): Promise<ProcessOwnershipHandle | undefined> {
-	const handle = openHandle(proc.pid) ?? pidSignalHandle(proc.pid);
+	const handle = openHandle(proc.pid);
+	if (handle === undefined) {
+		if (await verifyProcess(proc)) {
+			throw new SetupError(
+				`refusing to signal ${proc.role} pid=${proc.pid}: atomic pidfd process binding is unavailable on ${process.platform}; stop the tracked process manually or use the installed service manager`,
+			);
+		}
+		return undefined;
+	}
 	try {
 		if (await verifyProcess(proc)) return handle;
 	} catch (error) {
@@ -742,7 +1004,8 @@ async function defaultShutdownGateway(socketPath: string): Promise<boolean> {
 /**
  * `gajaeway up`: One-command onboarding and startup for first-time and returning users.
  *
- * 1. Runs `gajaeway setup` if `config.json` is missing (forwarding `--engine`, `--open`, etc.).
+ * 1. Runs `gajaeway setup` if `config.json` is missing (forwarding `--engine`, `--open`, etc.;
+ *    these setup flags are ignored when `config.json` already exists — run `gajaeway setup` then `up`).
  * 2. Runs `gajaeway spawn` if `workspace/SOUL.md` is missing so the employee starts with tailored persona files.
  * 3. Starts `gajaeway-gateway broker`, `gajaeway-gateway daemon`, and all enabled adapters in detached mode
  *    with logs under `$GAJAEWAY_HOME/logs/`, waiting until the gateway socket reports healthy.
@@ -767,6 +1030,7 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 	const readStartIdentity = options.readProcessStartIdentity ?? readProcessStartIdentity;
 	const verifyProcess =
 		options.verifyProcess ?? ((proc: TrackedUpProcess) => defaultVerifyProcess(proc, readStartIdentity));
+	const findUntrackedProcesses = options.findUntrackedProcesses ?? defaultFindUntrackedProcesses;
 	const setupRunner = options.runSetupFn ?? runSetup;
 	const spawnRunner = options.runSpawnFn ?? runSpawn;
 
@@ -875,6 +1139,15 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 				discardedStale = true;
 			}
 		}
+		// Reconcile detached children that survived a crash between spawn and durable PID
+		// registration. Only processes carrying this up launch marker are adopted.
+		const adoptedByRole = new Map<string, TrackedUpProcess>();
+		for (const candidate of await findUntrackedProcesses(options.home)) {
+			if (initialAliveByRole.has(candidate.role)) continue;
+			if (!(await verifyProcess(candidate))) continue;
+			initialAliveByRole.set(candidate.role, candidate);
+			adoptedByRole.set(candidate.role, candidate);
+		}
 
 		let gatewayProbe = await probeGateway(socket);
 		// Revalidate the pre-probe snapshot: a recorded process may exit while the probe awaits.
@@ -893,7 +1166,19 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 		const trackedByRole: Map<string, TrackedUpProcess> = gatewayProbe.live
 			? new Map(existingTracked.filter((prev) => !diedDuringProbe.has(prev.role)).map((prev) => [prev.role, prev]))
 			: new Map(aliveByRole);
-		if (diedDuringProbe.size > 0 || (!gatewayProbe.live && discardedStale)) {
+		const adoptedPids = new Set([...adoptedByRole.values()].map((proc) => proc.pid));
+		for (const [role, proc] of [...trackedByRole]) {
+			if (!adoptedPids.has(proc.pid) || adoptedByRole.has(role)) continue;
+			const verified = initialAliveByRole.get(role);
+			if (verified?.pid === proc.pid && verified.startIdentity === proc.startIdentity) continue;
+			trackedByRole.delete(role);
+		}
+		for (const [role, proc] of aliveByRole) {
+			const tracked = trackedByRole.get(role);
+			if (adoptedByRole.has(role) && (tracked?.pid !== proc.pid || tracked?.startIdentity !== proc.startIdentity))
+				trackedByRole.set(role, proc);
+		}
+		if (adoptedByRole.size > 0 || diedDuringProbe.size > 0 || (!gatewayProbe.live && discardedStale)) {
 			await persistTrackedPids(options.home, [...trackedByRole.values()]);
 		}
 
@@ -951,7 +1236,7 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 				for (const [signal, handler] of signalHandlers) process.off(signal, handler);
 				signalHandlers.length = 0;
 			};
-			for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+			for (const signal of ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"] as const) {
 				const handler = () => {
 					if (interrupted) return;
 					interrupted = signal;
@@ -1038,7 +1323,14 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 		};
 
 		const spawnTracked = async (role: string, cmd: string, spec: UpSpawnSpec): Promise<boolean> => {
-			const spawnResult = spawnDetached(spec);
+			const markedSpec: UpSpawnSpec = {
+				...spec,
+				env: {
+					...spec.env,
+					[UP_LAUNCH_MARKER_ENV]: encodeUpLaunchMarker(options.home, role, cmd),
+				},
+			};
+			const spawnResult = spawnDetached(markedSpec);
 			// Avoid an unnecessary microtask between the production spawn and signal-handler install.
 			const spawned = spawnResult instanceof Promise ? await spawnResult : spawnResult;
 			if (spawned === undefined) return false;
@@ -1232,6 +1524,13 @@ export async function runDown(options: DownOptions): Promise<DownResult> {
 	const readStartIdentity = options.readProcessStartIdentity ?? readProcessStartIdentity;
 	const verifyProcess =
 		options.verifyProcess ?? ((proc: TrackedUpProcess) => defaultVerifyProcess(proc, readStartIdentity));
+	const findUntrackedProcesses = options.findUntrackedProcesses ?? defaultFindUntrackedProcesses;
+	const rawProbeGateway = options.probeGateway ?? defaultProbeGateway;
+	const probeGateway = async (socketPath: string): Promise<GatewayProbeState> => {
+		const result = await rawProbeGateway(socketPath);
+		if (typeof result === "boolean") return { live: result, ready: result };
+		return { live: result.live, ready: result.live && result.ready };
+	};
 	const openOwnershipHandle = options.openProcessOwnershipHandle ?? openProcessOwnershipHandle;
 	const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
 	const stopTimeoutMs = Math.max(0, options.stopTimeoutMs ?? DEFAULT_DOWN_STOP_TIMEOUT_MS);
@@ -1248,6 +1547,36 @@ export async function runDown(options: DownOptions): Promise<DownResult> {
 	};
 	try {
 		const tracked = await readTrackedPids(options.home);
+		// Reconcile detached children that survived a crash between spawn and durable PID
+		// registration, adopting only processes carrying this up launch marker.
+		for (const candidate of await findUntrackedProcesses(options.home)) {
+			const samePidIndexes = tracked.flatMap((proc, index) => (proc.pid === candidate.pid ? [index] : []));
+			if (samePidIndexes.length === 0) {
+				tracked.push(candidate);
+				continue;
+			}
+			if (samePidIndexes.length === 1) {
+				const existing = tracked[samePidIndexes[0] as number] as TrackedUpProcess;
+				if (existing.role === candidate.role && existing.startIdentity === candidate.startIdentity) continue;
+			}
+			const samePidEntries = tracked.filter((proc) => proc.pid === candidate.pid);
+			let keep = samePidEntries.find(
+				(proc) => proc.role === candidate.role && proc.startIdentity === candidate.startIdentity,
+			);
+			if (keep === undefined) {
+				for (const existing of samePidEntries) {
+					if (await verifyProcess(existing)) {
+						keep = existing;
+						break;
+					}
+				}
+			}
+			const replacement = keep ?? candidate;
+			for (let index = tracked.length - 1; index >= 0; index--) {
+				if (tracked[index]?.pid === candidate.pid) tracked.splice(index, 1);
+			}
+			tracked.push(replacement);
+		}
 		// Bind every verified process before graceful shutdown or any signal, so a PID reused
 		// while the stack drains cannot become a target.
 		for (const proc of tracked) {
@@ -1329,6 +1658,7 @@ export async function runDown(options: DownOptions): Promise<DownResult> {
 			...stoppedPids.map((p) => `${p.role} pid=${p.pid}`),
 		].filter(Boolean);
 
+		let unmanagedLive = false;
 		if (retainedPids.length > 0) {
 			if (stopped.length > 0) log(`✓ partially stopped (${stopped.join(", ")}).`);
 			log(
@@ -1339,10 +1669,24 @@ export async function runDown(options: DownOptions): Promise<DownResult> {
 		} else if (stopped.length > 0) {
 			log(`✓ gajae-way stopped (${stopped.join(", ")}).`);
 		} else {
-			log("gajaeway does not appear to be running (no up-managed stack).");
+			try {
+				unmanagedLive = (await probeGateway(socket)).live;
+			} catch {
+				unmanagedLive = false;
+			}
+			if (unmanagedLive) {
+				log(
+					`⚠ gateway is live at ${socket} but this home has no PID-tracked up-managed stack (for example an upgraded pre-tracking stack or a service-manager-owned stack).`,
+				);
+				log(
+					"  Refusing to signal or shut down unmanaged processes. Stop the supervisor-owned stack with its service manager (for example systemctl --user stop gajaeway-broker, or the matching launchd service labels on macOS), or run `gajaeway shutdown` to shut the gateway down over its socket, then stop any remaining broker/adapter processes manually.",
+				);
+			} else {
+				log("gajaeway does not appear to be running (no up-managed stack).");
+			}
 		}
 
-		return { daemonStopped, stoppedPids, retainedPids };
+		return { daemonStopped, stoppedPids, retainedPids, unmanagedLive };
 	} finally {
 		closeOwnershipHandles();
 		await lock.release();

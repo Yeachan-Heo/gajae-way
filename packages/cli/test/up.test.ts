@@ -6,10 +6,14 @@ import { openProcessOwnershipHandle, type ProcessOwnershipHandle } from "@gajae-
 import { SetupError } from "../src/setup";
 import {
 	gatewayProbeStateFromStatus,
+	matchesUpLaunchCommandText,
+	parsePsLaunchProcesses,
 	parseUpArgs,
+	psParentCarriesLaunchMarker,
 	resolveGajaewayBinary,
 	runDown,
 	runUp,
+	UNIX_UP_LAUNCH_PROCESS_TABLE_ARGS,
 	type UpResult,
 	type UpSpawnedProcess,
 	type UpSpawnSpec,
@@ -227,6 +231,7 @@ describe("gajaeway up", () => {
 		for (const spec of spawned) {
 			expect(spec.env.PATH).toBe(expectedPath);
 			expect(spec.env.GAJAEWAY_HOME).toBe(home);
+			expect(typeof spec.env.GAJAEWAY_UP_LAUNCH).toBe("string");
 		}
 		expect(env.PATH).toBe("/usr/bin:/bin");
 	});
@@ -2228,6 +2233,7 @@ describe("gajaeway up", () => {
 			SIGINT: process.listenerCount("SIGINT"),
 			SIGTERM: process.listenerCount("SIGTERM"),
 			SIGHUP: process.listenerCount("SIGHUP"),
+			SIGQUIT: process.listenerCount("SIGQUIT"),
 		};
 
 		let probes = 0;
@@ -2246,12 +2252,10 @@ describe("gajaeway up", () => {
 		expect(process.listenerCount("SIGINT")).toBe(before.SIGINT);
 		expect(process.listenerCount("SIGTERM")).toBe(before.SIGTERM);
 		expect(process.listenerCount("SIGHUP")).toBe(before.SIGHUP);
+		expect(process.listenerCount("SIGQUIT")).toBe(before.SIGQUIT);
 	});
 
-	test.each([
-		["the platform handle", openProcessOwnershipHandle],
-		["the PID when no pidfd is available", () => undefined],
-	] as const)("down stops a verified real process through %s", async (_label, openHandle) => {
+	test("down stops a verified real process through a pidfd or fails closed when unavailable", async () => {
 		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-pidfd-"));
 		tempDirs.push(home);
 		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
@@ -2273,17 +2277,21 @@ describe("gajaeway up", () => {
 					],
 				}),
 			);
-			const result = await runDown({
-				home,
-				log: () => {},
-				pollIntervalMs: 5,
-				stopTimeoutMs: 2_000,
-				openProcessOwnershipHandle: openHandle,
-			});
-			expect(result.stoppedPids.map((proc) => proc.pid)).toEqual([child.pid]);
-			expect(result.retainedPids).toEqual([]);
-			expect(await child.exited).toBeGreaterThanOrEqual(0);
-			await expect(readFile(join(home, "up-pids.json"))).rejects.toMatchObject({ code: "ENOENT" });
+			const capability = openProcessOwnershipHandle(child.pid);
+			const supportsPidfd = capability !== undefined;
+			capability?.close();
+			if (supportsPidfd) {
+				const result = await runDown({ home, log: () => {}, pollIntervalMs: 5, stopTimeoutMs: 2_000 });
+				expect(result.stoppedPids.map((proc) => proc.pid)).toEqual([child.pid]);
+				expect(result.retainedPids).toEqual([]);
+				expect(await child.exited).toBeGreaterThanOrEqual(0);
+				await expect(readFile(join(home, "up-pids.json"))).rejects.toMatchObject({ code: "ENOENT" });
+			} else {
+				await expect(runDown({ home, log: () => {}, pollIntervalMs: 5, stopTimeoutMs: 2_000 })).rejects.toThrow(
+					/atomic pidfd process binding is unavailable/,
+				);
+				expect(() => process.kill(child.pid, 0)).not.toThrow();
+			}
 		} finally {
 			try {
 				child.kill("SIGKILL");
@@ -2388,6 +2396,573 @@ describe("gajaeway up", () => {
 			child.kill("SIGKILL");
 			await child.exited.catch(() => {});
 		}
+	});
+
+	test("adopts a marked untracked daemon before taking the already-running fast path", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-adopt-untracked-"));
+		tempDirs.push(home);
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		await mkdir(join(home, "workspace"), { recursive: true });
+		await writeFile(join(home, "workspace", "SOUL.md"), "# Existing\n");
+		const orphan = {
+			role: "daemon",
+			pid: 97_650,
+			cmd: "/bin/gajaeway-gateway",
+			startedAt: "2026-12-30T00:00:00Z",
+			startIdentity: "seam:orphan-daemon",
+		};
+		const spawned: UpSpawnSpec[] = [];
+		const res = await runUp([], {
+			home,
+			skipSetup: true,
+			skipSpawn: true,
+			log: () => {},
+			probeGateway: async () => true,
+			readConnectedClients: async () => [],
+			findUntrackedProcesses: () => [orphan],
+			verifyProcess: (proc) => proc.pid === orphan.pid && proc.startIdentity === orphan.startIdentity,
+			readProcessStartIdentity: (pid) => `seam:${pid}`,
+			spawnDetached: (spec) => {
+				spawned.push(spec);
+				return fakeSpawned(99_999);
+			},
+		});
+
+		expect(res.alreadyRunning).toBe(true);
+		expect(spawned).toEqual([]);
+		const saved = JSON.parse(await readFile(join(home, "up-pids.json"), "utf8")) as {
+			processes: Array<{ role: string; pid: number; startIdentity?: string }>;
+		};
+		expect(saved.processes).toEqual([
+			expect.objectContaining({ role: "daemon", pid: 97_650, startIdentity: "seam:orphan-daemon" }),
+		]);
+	});
+
+	test("down reconciles and stops a marked untracked process missing from up-pids.json", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-down-adopt-untracked-"));
+		tempDirs.push(home);
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		const orphan = {
+			role: "adapter-slack",
+			pid: 97_700,
+			cmd: "/bin/gajaeway-slack",
+			startedAt: "2026-12-30T00:00:00Z",
+			startIdentity: "seam:orphan-adapter",
+		};
+		const alive = new Set([orphan.pid]);
+		const killed: Array<[number, NodeJS.Signals]> = [];
+		const res = await runDown({
+			home,
+			log: () => {},
+			probeGateway: async () => false,
+			shutdownGateway: async () => false,
+			findUntrackedProcesses: () => [orphan],
+			verifyProcess: (proc) => alive.has(proc.pid) && proc.startIdentity === orphan.startIdentity,
+			openProcessOwnershipHandle: fakeOwnershipHandleOpener((pid, sig) => {
+				killed.push([pid, sig]);
+				alive.delete(pid);
+			}),
+			stopTimeoutMs: 1_000,
+			pollIntervalMs: 5,
+			sleep: async () => {},
+		});
+
+		expect(killed).toEqual([[orphan.pid, "SIGTERM"]]);
+		expect(res.stoppedPids.map((proc) => proc.pid)).toEqual([orphan.pid]);
+		expect(res.retainedPids).toEqual([]);
+		expect(res.unmanagedLive).toBe(false);
+		await expect(readFile(join(home, "up-pids.json"))).rejects.toMatchObject({ code: "ENOENT" });
+	});
+
+	test("down discovers and stops a real marked detached child missing from up-pids.json", async () => {
+		if (process.platform !== "linux") return;
+		const capability = openProcessOwnershipHandle(process.pid);
+		if (capability === undefined) return;
+		capability.close();
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-down-real-untracked-"));
+		const binDir = await mkdtemp(join(tmpdir(), "gajaeway-up-down-real-untracked-bin-"));
+		tempDirs.push(home, binDir);
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		const script = join(binDir, "gajaeway-gateway");
+		await writeFile(script, `#!${process.execPath}\nsetTimeout(() => {}, 30_000);\n`, { mode: 0o755 });
+		const marker = Buffer.from(JSON.stringify({ home, role: "daemon", cmd: script }), "utf8").toString("base64url");
+		const child = Bun.spawn([script, "daemon"], {
+			env: { ...process.env, GAJAEWAY_UP_LAUNCH: marker },
+			stdin: "ignore",
+			stdout: "ignore",
+			stderr: "ignore",
+			detached: true,
+		});
+		try {
+			const res = await runDown({
+				home,
+				log: () => {},
+				probeGateway: async () => false,
+				shutdownGateway: async () => false,
+				pollIntervalMs: 5,
+				stopTimeoutMs: 2_000,
+			});
+			// The real child may already be a grandchild after shebang exec; the scanner
+			// identifies the launched PID directly, so it must appear in stoppedPids.
+			expect(res.stoppedPids.map((proc) => proc.pid)).toContain(child.pid);
+			expect(res.retainedPids).toEqual([]);
+			await expect(child.exited).resolves.toBeDefined();
+		} finally {
+			try {
+				child.kill("SIGKILL");
+			} catch {
+				// Already exited.
+			}
+			await child.exited.catch(() => {});
+		}
+	});
+
+	test("default discovery ignores a marked descendant whose argv is not an exact up launch", async () => {
+		if (process.platform !== "linux") return;
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-descendant-marker-"));
+		const binDir = await mkdtemp(join(tmpdir(), "gajaeway-up-descendant-marker-bin-"));
+		tempDirs.push(home, binDir);
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		const script = join(binDir, "gajaeway-gateway");
+		await writeFile(script, `#!${process.execPath}\nsetTimeout(() => {}, 30_000);\n`, { mode: 0o755 });
+		const marker = Buffer.from(JSON.stringify({ home, role: "broker", cmd: script }), "utf8").toString("base64url");
+		const child = Bun.spawn([script, "broker-agent", "other"], {
+			env: { ...process.env, GAJAEWAY_UP_LAUNCH: marker },
+			stdin: "ignore",
+			stdout: "ignore",
+			stderr: "ignore",
+			detached: true,
+		});
+		try {
+			const res = await runDown({
+				home,
+				log: () => {},
+				probeGateway: async () => false,
+				shutdownGateway: async () => false,
+				pollIntervalMs: 5,
+				stopTimeoutMs: 200,
+			});
+			expect(res.stoppedPids).toEqual([]);
+			expect(res.retainedPids).toEqual([]);
+			expect(() => process.kill(child.pid, 0)).not.toThrow();
+		} finally {
+			try {
+				child.kill("SIGKILL");
+			} catch {
+				// Already exited.
+			}
+			await child.exited.catch(() => {});
+		}
+	});
+
+	test("up replaces a stale tracked record when an adopted orphan reuses its PID with a new start identity", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-adopt-reused-pid-"));
+		tempDirs.push(home);
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		await mkdir(join(home, "workspace"), { recursive: true });
+		await writeFile(join(home, "workspace", "SOUL.md"), "# Existing\n");
+		await writeFile(
+			join(home, "up-pids.json"),
+			JSON.stringify({
+				processes: [
+					{
+						role: "broker",
+						pid: 97_701,
+						cmd: "/bin/gajaeway-gateway",
+						startedAt: "2026-12-30T00:00:00Z",
+						startIdentity: "seam:old-broker",
+					},
+				],
+			}),
+		);
+		const orphan = {
+			role: "broker",
+			pid: 97_701,
+			cmd: "/bin/gajaeway-gateway",
+			startedAt: "2026-12-30T00:00:00Z",
+			startIdentity: "seam:new-broker",
+		};
+		const spawned: UpSpawnSpec[] = [];
+		const res = await runUp([], {
+			home,
+			skipSetup: true,
+			skipSpawn: true,
+			log: () => {},
+			probeGateway: async () => true,
+			readConnectedClients: async () => [],
+			findUntrackedProcesses: () => [orphan],
+			verifyProcess: (proc) => proc.startIdentity === "seam:new-broker",
+			readProcessStartIdentity: (pid) => `seam:${pid}`,
+			spawnDetached: (spec) => {
+				spawned.push(spec);
+				return fakeSpawned(99_998);
+			},
+		});
+
+		expect(res.alreadyRunning).toBe(true);
+		expect(spawned).toEqual([]);
+		const saved = JSON.parse(await readFile(join(home, "up-pids.json"), "utf8")) as {
+			processes: Array<{ pid: number; startIdentity?: string }>;
+		};
+		expect(saved.processes).toEqual([
+			expect.objectContaining({ role: "broker", pid: 97_701, startIdentity: "seam:new-broker" }),
+		]);
+	});
+
+	test("down replaces a stale PID record with the verified orphan that reused its PID", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-down-adopt-reused-pid-"));
+		tempDirs.push(home);
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		await writeFile(
+			join(home, "up-pids.json"),
+			JSON.stringify({
+				processes: [
+					{
+						role: "adapter-slack",
+						pid: 97_702,
+						cmd: "/bin/gajaeway-slack",
+						startedAt: "2026-12-30T00:00:00Z",
+						startIdentity: "seam:old-adapter",
+					},
+				],
+			}),
+		);
+		const orphan = {
+			role: "adapter-slack",
+			pid: 97_702,
+			cmd: "/bin/gajaeway-slack",
+			startedAt: "2026-12-30T00:00:00Z",
+			startIdentity: "seam:new-adapter",
+		};
+		const alive = new Set([orphan.pid]);
+		const killed: Array<[number, NodeJS.Signals]> = [];
+		const res = await runDown({
+			home,
+			log: () => {},
+			probeGateway: async () => false,
+			shutdownGateway: async () => false,
+			findUntrackedProcesses: () => [orphan],
+			verifyProcess: (proc) => alive.has(proc.pid) && proc.startIdentity === "seam:new-adapter",
+			openProcessOwnershipHandle: fakeOwnershipHandleOpener((pid, sig) => {
+				killed.push([pid, sig]);
+				alive.delete(pid);
+			}),
+			stopTimeoutMs: 1_000,
+			pollIntervalMs: 5,
+			sleep: async () => {},
+		});
+
+		expect(killed).toEqual([[orphan.pid, "SIGTERM"]]);
+		expect(res.stoppedPids.map((proc) => proc.pid)).toEqual([orphan.pid]);
+		expect(res.retainedPids).toEqual([]);
+		await expect(readFile(join(home, "up-pids.json"))).rejects.toMatchObject({ code: "ENOENT" });
+	});
+
+	test("up drops a stale cross-role record sharing an adopted orphan's reused PID", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-adopt-cross-role-"));
+		tempDirs.push(home);
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		await mkdir(join(home, "workspace"), { recursive: true });
+		await writeFile(join(home, "workspace", "SOUL.md"), "# Existing\n");
+		await writeFile(
+			join(home, "up-pids.json"),
+			JSON.stringify({
+				processes: [
+					{
+						role: "daemon",
+						pid: 97_703,
+						cmd: "/bin/gajaeway-gateway",
+						startedAt: "2026-12-30T00:00:00Z",
+						startIdentity: "seam:old-daemon",
+					},
+				],
+			}),
+		);
+		const orphan = {
+			role: "broker",
+			pid: 97_703,
+			cmd: "/bin/gajaeway-gateway",
+			startedAt: "2026-12-30T00:00:00Z",
+			startIdentity: "seam:new-broker",
+		};
+		const res = await runUp([], {
+			home,
+			skipSetup: true,
+			skipSpawn: true,
+			log: () => {},
+			probeGateway: async () => true,
+			readConnectedClients: async () => [],
+			findUntrackedProcesses: () => [orphan],
+			verifyProcess: (proc) => proc.startIdentity === "seam:new-broker",
+			readProcessStartIdentity: (pid) => `seam:${pid}`,
+			spawnDetached: () => fakeSpawned(99_997),
+		});
+
+		expect(res.alreadyRunning).toBe(true);
+		const saved = JSON.parse(await readFile(join(home, "up-pids.json"), "utf8")) as {
+			processes: Array<{ role: string; pid: number; startIdentity?: string }>;
+		};
+		expect(saved.processes).toEqual([
+			expect.objectContaining({ role: "broker", pid: 97_703, startIdentity: "seam:new-broker" }),
+		]);
+	});
+
+	test("down deduplicates multiple stale same-PID records and stops the verified orphan", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-down-adopt-duplicate-pid-"));
+		tempDirs.push(home);
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		const staleRecord = (role: string) => ({
+			role,
+			pid: 97_704,
+			cmd: "/bin/gajaeway-gateway",
+			startedAt: "2026-12-30T00:00:00Z",
+			startIdentity: `seam:old-${role}`,
+		});
+		await writeFile(
+			join(home, "up-pids.json"),
+			JSON.stringify({ processes: [staleRecord("daemon"), staleRecord("broker")] }),
+		);
+		const orphan = {
+			role: "adapter-slack",
+			pid: 97_704,
+			cmd: "/bin/gajaeway-slack",
+			startedAt: "2026-12-30T00:00:00Z",
+			startIdentity: "seam:new-adapter",
+		};
+		const alive = new Set([orphan.pid]);
+		const killed: Array<[number, NodeJS.Signals]> = [];
+		const res = await runDown({
+			home,
+			log: () => {},
+			probeGateway: async () => false,
+			shutdownGateway: async () => false,
+			findUntrackedProcesses: () => [orphan],
+			verifyProcess: (proc) => alive.has(proc.pid) && proc.startIdentity === "seam:new-adapter",
+			openProcessOwnershipHandle: fakeOwnershipHandleOpener((pid, sig) => {
+				killed.push([pid, sig]);
+				alive.delete(pid);
+			}),
+			stopTimeoutMs: 1_000,
+			pollIntervalMs: 5,
+			sleep: async () => {},
+		});
+
+		expect(killed).toEqual([[orphan.pid, "SIGTERM"]]);
+		expect(res.stoppedPids.map((proc) => proc.pid)).toEqual([orphan.pid]);
+		expect(res.retainedPids).toEqual([]);
+		await expect(readFile(join(home, "up-pids.json"))).rejects.toMatchObject({ code: "ENOENT" });
+	});
+
+	test("default discovery rejects an exact-argv marked child whose parent also carries the marker", async () => {
+		if (process.platform !== "linux") return;
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-marked-parent-"));
+		const binDir = await mkdtemp(join(tmpdir(), "gajaeway-up-marked-parent-bin-"));
+		tempDirs.push(home, binDir);
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		const script = join(binDir, "gajaeway-gateway");
+		const childPidPath = join(home, "marked-child.pid");
+		const source = `#!${process.execPath}\nconst self = ${JSON.stringify(script)};\nconst args = process.argv.slice(2);\nif (args[0] === "broker") {\n  setTimeout(() => {}, 30_000);\n} else {\n  const child = Bun.spawn([self, "broker"], { stdin: "ignore", stdout: "ignore", stderr: "ignore", env: process.env });\n  Bun.write(process.env.GAJAEWAY_TEST_CHILD_PID_PATH, String(child.pid));\n  setTimeout(() => {}, 30_000);\n}\n`;
+		await writeFile(script, source, { mode: 0o755 });
+		const marker = Buffer.from(JSON.stringify({ home, role: "broker", cmd: script }), "utf8").toString("base64url");
+		const parent = Bun.spawn([script, "wrapper"], {
+			env: {
+				...process.env,
+				GAJAEWAY_UP_LAUNCH: marker,
+				GAJAEWAY_TEST_CHILD_PID_PATH: childPidPath,
+			},
+			stdin: "ignore",
+			stdout: "ignore",
+			stderr: "ignore",
+			detached: true,
+		});
+		let childPid: number | undefined;
+		try {
+			for (let attempt = 0; attempt < 200 && childPid === undefined; attempt++) {
+				try {
+					const raw = (await readFile(childPidPath, "utf8")).trim();
+					if (raw.length > 0) childPid = Number(raw);
+				} catch {
+					await Bun.sleep(10);
+				}
+			}
+			if (childPid === undefined) throw new Error("marked parent did not spawn child");
+			const res = await runDown({
+				home,
+				log: () => {},
+				probeGateway: async () => false,
+				shutdownGateway: async () => false,
+				pollIntervalMs: 5,
+				stopTimeoutMs: 200,
+			});
+			expect(res.stoppedPids).toEqual([]);
+			expect(res.retainedPids).toEqual([]);
+			expect(() => process.kill(parent.pid, 0)).not.toThrow();
+			expect(() => process.kill(childPid as number, 0)).not.toThrow();
+		} finally {
+			if (childPid !== undefined) {
+				try {
+					process.kill(childPid, "SIGKILL");
+				} catch {
+					// Already exited.
+				}
+			}
+			try {
+				parent.kill("SIGKILL");
+			} catch {
+				// Already exited.
+			}
+			await parent.exited.catch(() => {});
+		}
+	});
+
+	test("parses BSD ps environment output for non-Linux launch discovery", () => {
+		expect([...UNIX_UP_LAUNCH_PROCESS_TABLE_ARGS]).toEqual(["-A", "-ww", "-E", "-o", "pid=,command="]);
+		const home = "/tmp/gajaeway-home";
+		const token = Buffer.from(
+			JSON.stringify({ home, role: "adapter-slack", cmd: "/opt/gajaeway-slack" }),
+			"utf8",
+		).toString("base64url");
+		const stdout = `
+		  42111 /opt/gajaeway-slack GAJAEWAY_HOME=${home} GAJAEWAY_UP_LAUNCH=${token}
+		  42222 /other/gajaeway-slack GAJAEWAY_UP_LAUNCH=not-a-marker
+		`;
+		expect(parsePsLaunchProcesses(stdout, home)).toEqual([
+			{
+				pid: 42_111,
+				token,
+				marker: { home, role: "adapter-slack", cmd: "/opt/gajaeway-slack" },
+			},
+		]);
+	});
+
+	test("non-Linux command-text validation requires the exact launch path and role arguments", () => {
+		const broker = { home: "/tmp/gajaeway-home", role: "broker", cmd: "/opt/gajaeway-gateway" };
+		expect(matchesUpLaunchCommandText("/opt/gajaeway-gateway broker\n", broker)).toBe(true);
+		expect(matchesUpLaunchCommandText("/other/gajaeway-gateway broker", broker)).toBe(false);
+		expect(matchesUpLaunchCommandText("/opt/gajaeway-gateway broker-agent", broker)).toBe(false);
+		const adapter = { home: "/tmp/gajaeway-home", role: "adapter-slack", cmd: "/opt/gajaeway-slack" };
+		expect(matchesUpLaunchCommandText("/usr/bin/env bun /opt/gajaeway-slack", adapter)).toBe(true);
+		expect(matchesUpLaunchCommandText("/opt/gajaeway-slack --extra", adapter)).toBe(false);
+	});
+
+	test("non-Linux parent-marker check rejects marked parents and fails closed on unstable reads", async () => {
+		const stableIdentity = async () => "id:parent";
+		expect(
+			await psParentCarriesLaunchMarker(300, {
+				runPs: async (args) => (args.includes("ppid=") ? "200\n" : "wrapper GAJAEWAY_UP_LAUNCH=abc\n"),
+				readStartIdentity: stableIdentity,
+				selfPid: 999,
+			}),
+		).toBe(true);
+		expect(
+			await psParentCarriesLaunchMarker(300, {
+				runPs: async (args) => (args.includes("ppid=") ? "200\n" : "wrapper FOO=bar\n"),
+				readStartIdentity: stableIdentity,
+				selfPid: 999,
+			}),
+		).toBe(false);
+		expect(
+			await psParentCarriesLaunchMarker(300, {
+				runPs: async (args) => (args.includes("ppid=") ? "200\n" : undefined),
+				readStartIdentity: stableIdentity,
+				selfPid: 999,
+			}),
+		).toBe(true);
+		let identityReads = 0;
+		expect(
+			await psParentCarriesLaunchMarker(300, {
+				runPs: async (args) => (args.includes("ppid=") ? "200\n" : "wrapper\n"),
+				readStartIdentity: async () => (++identityReads % 2 === 1 ? "id:a" : "id:b"),
+				selfPid: 999,
+			}),
+		).toBe(true);
+		for (const ppidOutput of [undefined, "", "   \n", "not-a-pid"]) {
+			expect(
+				await psParentCarriesLaunchMarker(300, {
+					runPs: async (args) => (args.includes("ppid=") ? ppidOutput : "wrapper\n"),
+					readStartIdentity: stableIdentity,
+					selfPid: 999,
+				}),
+			).toBe(true);
+		}
+		expect(
+			await psParentCarriesLaunchMarker(300, {
+				runPs: async (args) => (args.includes("ppid=") ? "200\n" : "wrapper FOO=bar\n"),
+				readStartIdentity: async () => undefined,
+				selfPid: 999,
+			}),
+		).toBe(true);
+		expect(
+			await psParentCarriesLaunchMarker(300, {
+				runPs: async () => "1\n",
+				readStartIdentity: stableIdentity,
+				selfPid: 999,
+			}),
+		).toBe(false);
+	});
+
+	test("reports a live unmanaged gateway instead of claiming no up-managed stack", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-unmanaged-live-"));
+		tempDirs.push(home);
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		const logs: string[] = [];
+		let shutdownCalls = 0;
+		const res = await runDown({
+			home,
+			log: (line) => logs.push(line),
+			probeGateway: async () => ({ live: true, ready: true }),
+			shutdownGateway: async () => {
+				shutdownCalls++;
+				return true;
+			},
+		});
+
+		expect(res.unmanagedLive).toBe(true);
+		expect(res.daemonStopped).toBe(false);
+		expect(res.stoppedPids).toEqual([]);
+		expect(res.retainedPids).toEqual([]);
+		expect(shutdownCalls).toBe(0);
+		const text = logs.join("\n");
+		expect(text).toContain("gateway is live");
+		expect(text).toContain("no PID-tracked up-managed stack");
+		expect(text).toContain("Refusing to signal");
+		expect(text).not.toContain("gajaeway does not appear to be running");
+	});
+
+	test("fails closed before graceful shutdown when only a numeric PID fallback would be available", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-preflight-fail-closed-"));
+		tempDirs.push(home);
+		const socketPath = join(home, "gateway.sock");
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy", socketPath }));
+		await writeFile(
+			join(home, "up-pids.json"),
+			JSON.stringify({
+				processes: [
+					{
+						role: "daemon",
+						pid: 94_001,
+						cmd: "gajaeway-gateway",
+						startedAt: "2026-12-30T00:00:00Z",
+						startIdentity: "seam:daemon",
+						socket: socketPath,
+					},
+				],
+			}),
+		);
+		let shutdownCalls = 0;
+		await expect(
+			runDown({
+				home,
+				shutdownGateway: async () => {
+					shutdownCalls++;
+					return true;
+				},
+				verifyProcess: () => true,
+				openProcessOwnershipHandle: () => undefined,
+				log: () => {},
+			}),
+		).rejects.toThrow(/atomic pidfd process binding is unavailable/);
+		expect(shutdownCalls).toBe(0);
 	});
 
 	test("releases the owned handle and reports termination failure when rollback cannot confirm child exit", async () => {

@@ -34,7 +34,9 @@ curl -fsSL https://raw.githubusercontent.com/Yeachan-Heo/gajae-way/main/scripts/
 $HOME/.local/bin/gajaeway up --engine agy --open
 ```
 
-Antigravity CLI(`agy` ≥ 1.6.0) 로그인(`agy models`)만 되어 있으면 `$HOME/.local/bin/gajaeway up --engine agy --open`이 Slack **1클릭 App Manifest** 페이지를 열고, 로컬 레포를 스캔해 `SOUL.md` · `USER.md` · `AGENTS.md`를 생성한 뒤 브로커·게이트웨이·어댑터를 백그라운드로 띄우고 헬스체크까지 마칩니다.
+Antigravity CLI(`agy` ≥ 1.6.0) 로그인(`agy models`)만 되어 있으면, 설정이 아직 없는 홈에서 `$HOME/.local/bin/gajaeway up --engine agy --open`이 Slack **1클릭 App Manifest** 페이지를 열고, 로컬 레포를 스캔해 `SOUL.md` · `USER.md` · `AGENTS.md`를 생성한 뒤 브로커·게이트웨이·어댑터를 백그라운드로 띄우고 헬스체크까지 마칩니다.
+
+> **이미 설정이 있는 경우:** `gajaeway up`의 설정 플래그(`--engine`, `--adapters`, `--owner`, `--discord-app-id`, `--from-env`, `--open`)는 `$GAJAEWAY_HOME/config.json`이 없을 때만 setup으로 전달되며, 설정이 이미 있으면 무시됩니다. 설정을 바꾸려면 먼저 `gajaeway setup --engine agy --open`을 실행한 뒤 `gajaeway up`으로 스택을 시작하거나 재조정하세요.
 
 <details>
 <summary>기타 설치 및 실행 옵션 (수동 다운로드 · 호스티드 OAuth 릴레이 · GJC 런타임 · 소스 빌드 · 3터미널 디버그)</summary>
@@ -71,6 +73,8 @@ Antigravity CLI(`agy` ≥ 1.6.0) 로그인(`agy models`)만 되어 있으면 `$H
 </details>
 
 > **참고:** 기본 `dmPolicy`는 `allowlist`이므로 설정 시 본인 사용자 ID를 넣어야 DM이 허용됩니다. 상태 확인은 `gajaeway status`, 로컬 테스트는 `gajaeway chat`, 스택 종료는 `gajaeway down`입니다. Discord(**Message Content Intent**) 및 Telegram 설정은 [배포 가이드](docs/deployment.md)를 참고하세요.
+
+> **스택 종료:** `gajaeway down`은 신호를 보내기 전에 검증된 각 PID를 Linux `pidfd`에 바인딩하므로 재사용된 PID에는 신호를 보내지 않습니다. `pidfd`가 없는 플랫폼(예: macOS)에서는 `down`이 아무것도 중지하지 않고 fail closed로 중단하므로, 설치된 `launchd`/서비스 관리자로 중지하거나 브로커·데몬·어댑터를 수동으로 종료하세요. `up-pids.json` 원장이 없는 살아있는 게이트웨이는 중지된 것으로 조용히 처리하지 않고 관리 외 스택으로 보고됩니다.
 
 ---
 
