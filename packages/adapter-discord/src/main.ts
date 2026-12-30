@@ -1820,7 +1820,42 @@ export function createDiscordMessageCreateHandler(
 	};
 }
 
-export async function startDiscordAdapter(config: LoadedDiscordAdapterConfig): Promise<ReconnectingGateway> {
+async function acquireDiscordAdapterLease(home: string): Promise<Lease> {
+	try {
+		const lease = await acquireLease(home, "adapter-discord");
+		console.info(`lease_acquired name=adapter-discord pid=${process.pid}`);
+		return lease;
+	} catch (error) {
+		if (!(error instanceof LeaseHeldError))
+			console.error(
+				`lease_failed name=adapter-discord detail=${error instanceof Error ? error.message : String(error)}`,
+			);
+		throw error;
+	}
+}
+
+export async function startDiscordAdapter(
+	config: LoadedDiscordAdapterConfig,
+	options: { readonly lease?: Lease } = {},
+): Promise<ReconnectingGateway> {
+	const ownedLease = options.lease === undefined ? await acquireDiscordAdapterLease(adapterHome()) : undefined;
+	try {
+		return await startDiscordAdapterSession(config, ownedLease);
+	} catch (error) {
+		if (ownedLease !== undefined)
+			await ownedLease.release().catch((releaseError: unknown) => {
+				console.error(
+					`Discord adapter lease release failed: ${releaseError instanceof Error ? releaseError.message : String(releaseError)}`,
+				);
+			});
+		throw error;
+	}
+}
+
+async function startDiscordAdapterSession(
+	config: LoadedDiscordAdapterConfig,
+	ownedLease: Lease | undefined,
+): Promise<ReconnectingGateway> {
 	const prepareImages = createDiscordImagePreparer(new ImagePreparationBudget());
 	const discord = new Client({
 		intents: [...new Set([...REQUIRED_INTENTS, ...(config.intents ?? [])])],
@@ -1956,6 +1991,7 @@ export async function startDiscordAdapter(config: LoadedDiscordAdapterConfig): P
 		void gateway.refreshAppOwnerIds();
 	}, refreshInterval);
 	refreshTimer.unref?.();
+	if (ownedLease !== undefined) gateway.adoptOwnedLease(ownedLease);
 	return gateway;
 }
 
@@ -2296,6 +2332,16 @@ function isImageReplayBeyondDedupe(entry: PendingImage, now = Date.now()): boole
 	return now - createdAt >= IMAGE_REPLAY_RETENTION_MS;
 }
 
+/** A declined image fence whose context-only continuation has not finalized yet. */
+function isDeclinedPendingImage(entry: PendingImage): boolean {
+	return (
+		entry.completed === true &&
+		entry.declined === true &&
+		entry.declinedPending === true &&
+		entry.adapterDeclined !== true
+	);
+}
+
 /** Gateway rejects prompt images combined with these control commands as invalid params. */
 function isImageControlCommandBody(text: string): boolean {
 	return (
@@ -2421,6 +2467,8 @@ export class ReconnectingGateway {
 	#reconnectTimer: ReturnType<typeof setTimeout> | undefined;
 	#monitorTimer: ReturnType<typeof setTimeout> | undefined;
 	#disposed = false;
+	#ownedLease: Lease | undefined;
+	#closing: Promise<void> | undefined;
 	#retryDelayMs: number | undefined;
 	#retryAttempt = 0;
 	#retryRequestedDuringPass = false;
@@ -3037,6 +3085,22 @@ export class ReconnectingGateway {
 			const waits = blockers.map((blocker) => this.imageSettlement(blocker.messageId));
 			for (const blocker of blockers) {
 				if (this.#imageOwners.has(blocker.messageId) || this.#imageRetries.has(blocker.messageId)) continue;
+				if (isDeclinedPendingImage(blocker)) {
+					// A declined fence whose context-only repair did not finalize before a
+					// restart still owns the conversation's ordering: join or start that
+					// repair before letting newer ingress open a turn.
+					void this.replayDeclinedPendingImage(blocker)
+						.then((repaired) => {
+							if (!repaired) this.scheduleRecoveryRetry();
+						})
+						.catch((error: unknown) => {
+							console.error(
+								`Discord declined image repair failed message=${blocker.messageId}: ${error instanceof Error ? error.message : String(error)}`,
+							);
+							this.scheduleRecoveryRetry();
+						});
+					continue;
+				}
 				// A restored row above the recovery horizon can have no owner and no armed
 				// retry. Advancing it here gives the barrier the same retry and 24h clock a
 				// live image would already have, instead of waiting on nothing.
@@ -3281,6 +3345,23 @@ export class ReconnectingGateway {
 				this.#imageSourceFences.delete(message.id);
 				this.#acceptThreadRoot(message.id);
 				this.#joinedThreadHistory.delete(message.id);
+				// The gateway context-only receipt is the durable fence when both local
+				// budgets are full. Drop the preflight-only placeholder row so it does not
+				// outlive its acknowledged message as an unresolved intent.
+				if (
+					entry !== undefined &&
+					entry.completed !== true &&
+					entry.terminal !== true &&
+					entry.preflight !== undefined
+				) {
+					try {
+						await this.#imageOutbox.remove(message.id);
+					} catch {
+						console.error(
+							`Discord declined image placeholder cleanup failed message=${message.id}; keeping it for retry.`,
+						);
+					}
+				}
 				return "acked";
 			}
 			if (!disposition) return "unavailable";
@@ -3324,6 +3405,7 @@ export class ReconnectingGateway {
 		if (entry.declinedPending !== true) return true;
 		try {
 			await this.#imageOutbox.put(this.declinedImageFence(entry, message, fallbackOrigin, fallbackChannelId, false));
+			this.releaseImageWaiters(entry.messageId);
 			return true;
 		} catch (error) {
 			console.error(
@@ -3399,31 +3481,52 @@ export class ReconnectingGateway {
 		const channelId = sourceOrigin.conversationId;
 		let entry: PendingImage | undefined;
 		let preflight: "engaged" | "declined" | "unavailable" | undefined;
+		let createdEntry = false;
 		try {
 			entry = await this.#imageOutbox.get(message.id);
 			if (!entry) {
 				await this.ensureCursors();
-				if (this.#cursors?.acknowledged[message.id]?.declined === true)
+				const savedAck = this.#cursors?.acknowledged[message.id];
+				if (savedAck?.declined === true)
 					return await this.finishDeclinedImage(undefined, message, sourceOrigin, engagement, turn, false);
-			}
-			if ((!entry || !entry.request) && entry?.completed !== true && entry?.terminal !== true)
-				preflight = await this.preflightImageEngagement(sourceOrigin, engagement, message.id);
-			if (preflight !== "declined" && !entry) {
+				// An unresolved legacy ACK is neither accepted nor declined: never
+				// promote or complete it as context-only before the disposition resolves.
+				if (savedAck?.legacyUnresolved === true) return "skip";
+				// Register first-seen DMs before awaiting preflight: Discord cannot
+				// enumerate an unknown DM on restart, so an interrupted probe must
+				// still leave a recovery target.
+				await this.rememberInboundDm(sourceOrigin);
+				await this.cursorsFlushed;
 				entry = {
 					messageId: message.id,
 					channelId,
 					createdAt: Date.now(),
 					sourceIdentity: imageSourceIdentity(message),
 					sourceText: typeof message.content === "string" ? message.content : "",
+					preflight: "pending",
 					...(livePresence ? { live: true } : {}),
 					...(sourceOrigin.kind === "dm" ? { dm: true } : {}),
 				};
-				await this.#imageOutbox.put(entry, preflight === "engaged" ? { authorized: true } : undefined);
+				// Persist the minimal retryable intent before awaiting preflight. The
+				// durable row keeps the image and its context recoverable if the
+				// adapter stops while the engagement probe is pending.
+				await this.#imageOutbox.put(entry);
+				createdEntry = true;
 				// Presence eligibility is captured live-ingress provenance, not whichever
 				// `recovered` value a retry path chose to re-enter with.
 				if (livePresence) this.rememberLiveImage(entry.messageId);
 				this.#imageAdmissionFailures.delete(message.id);
 				this.#imageUnsent.delete(message.id);
+			}
+			if (!entry.request && entry.completed !== true && entry.terminal !== true && entry.preflight !== "authorized") {
+				preflight = await this.preflightImageEngagement(sourceOrigin, engagement, message.id);
+				if (preflight === "engaged") {
+					entry = { ...entry, preflight: "authorized" };
+					await this.#imageOutbox.put(entry);
+				} else if (preflight === "unavailable" && entry.preflight !== "retryable") {
+					entry = { ...entry, preflight: "retryable" };
+					await this.#imageOutbox.put(entry);
+				}
 			}
 		} catch (error) {
 			// The outbox is the authoritative intent once admitted, but a first-seen DM
@@ -3503,7 +3606,7 @@ export class ReconnectingGateway {
 		// beyond the bounded known-DM set; registering it here would give it the newest
 		// retention slot and evict a genuinely live DM. The row itself keeps the channel
 		// discoverable until the replay completes.
-		if (!entry?.restored) {
+		if (!entry?.restored && !createdEntry) {
 			await this.rememberInboundDm(sourceOrigin);
 			// Give the registration its write before the first send, so an unknown DM is
 			// in knownDms when a later restart has to find it. A broken store resolves
@@ -3528,7 +3631,10 @@ export class ReconnectingGateway {
 		if (savedAck !== undefined) {
 			if (savedAck.declined === true && savedAck.contextRepair === true)
 				return await this.finishDeclinedImage(entry, message, sourceOrigin, engagement, turn, false);
-			if (!rootRequiresReconciliation) return this.completeAcknowledgedImage(entry);
+			// An unresolved legacy ACK paired with a durable image intent continues
+			// to prepare/deliver so the gateway reply resolves its disposition.
+			if (savedAck.legacyUnresolved !== true && !rootRequiresReconciliation)
+				return this.completeAcknowledgedImage(entry);
 		}
 		if (isImageControlCommandBody(admittedText))
 			return this.terminateImage(entry, "image input cannot be combined with a control command", true);
@@ -3744,8 +3850,10 @@ export class ReconnectingGateway {
 
 	/**
 	 * Older durable intents in one conversation that still owe delivery, or undefined when
-	 * the journal cannot be read. Completed and terminal rows are resolved evidence, and a
-	 * parked row is not deliverable work: both keep the documented release exceptions.
+	 * the journal cannot be read. Terminal rows are resolved evidence and a parked row is not
+	 * deliverable work: both keep the documented release exceptions. A completed declined
+	 * fence whose context-only continuation is still pending (`declinedPending`) remains a
+	 * blocker across restart until its repair finalizes or reaches a terminal refusal.
 	 *
 	 * `conversationId` widens the match to a restored image whose reply destination is that
 	 * conversation: a live image can live in a parent channel while its gateway turn targets
@@ -3767,8 +3875,8 @@ export class ReconnectingGateway {
 		return pending.filter(
 			(candidate) =>
 				candidate.messageId !== messageId &&
-				!candidate.completed &&
-				!candidate.terminal &&
+				candidate.terminal !== true &&
+				(!candidate.completed || isDeclinedPendingImage(candidate)) &&
 				candidate.deferred !== true &&
 				// A live owner whose ingress turn is still held has its turn-opening
 				// callback queued in OrderedIngress. Waiting on it from another ingress
@@ -4074,6 +4182,7 @@ export class ReconnectingGateway {
 			this.forgetAttempts(entry.messageId);
 			this.#acceptThreadRoot(entry.messageId);
 			this.#joinedThreadHistory.delete(entry.messageId);
+			this.releaseImageWaiters(entry.messageId);
 			return true;
 		} catch (error) {
 			console.error(
@@ -4344,7 +4453,11 @@ export class ReconnectingGateway {
 		if (isImageIntentExpired(entry)) return this.terminateImage(entry, "image intent unresolved for 24 hours");
 		await this.ensureCursors();
 		const savedAck = this.#cursors?.acknowledged[entry.messageId];
-		if (savedAck !== undefined && !this.#imageRootRequiresReconciliation(entry.messageId, savedAck))
+		if (
+			savedAck !== undefined &&
+			savedAck.legacyUnresolved !== true &&
+			!this.#imageRootRequiresReconciliation(entry.messageId, savedAck)
+		)
 			return this.completeAcknowledgedImage(entry);
 		const requestOrigin = request.origin as OriginRef;
 		const admission = await this.#awaitThreadDiscoveryAdmission(requestOrigin, entry.messageId);
@@ -4618,6 +4731,9 @@ export class ReconnectingGateway {
 	/** Finish a durable intent whose id the gateway already acknowledged before a crash. */
 	private async completeAcknowledgedImage(entry: PendingImage): Promise<ImageOutcome> {
 		const acknowledged = this.#cursors?.acknowledged[entry.messageId];
+		// An unresolved legacy ACK has no disposition yet; completing the outbox as
+		// accepted or context-only would lock in the wrong state before it resolves.
+		if (acknowledged?.legacyUnresolved === true) return "skip";
 		const declined = acknowledged?.declined === true;
 		const replayEntry = entry.origin !== undefined ? entry : { ...entry, origin: entry.request?.origin as OriginRef };
 		const evidenceEntry = declined ? { ...entry, origin: undefined } : replayEntry;
@@ -5436,26 +5552,61 @@ export class ReconnectingGateway {
 		this.#retryDelayMs = undefined;
 	}
 
+	/** Adopt the single-owner lease acquired by supported in-process startup. */
+	adoptOwnedLease(lease: Lease): void {
+		this.#ownedLease = lease;
+	}
+
+	/** Drain active journal operations, then release this adapter's owned lease. */
+	private releaseAfterDrain(): Promise<void> {
+		if (this.#closing) return this.#closing;
+		const lease = this.#ownedLease;
+		this.#ownedLease = undefined;
+		const closing = (async () => {
+			await this.#imageOutbox.flush();
+			if (lease) await lease.release();
+		})();
+		this.#closing = closing;
+		return closing;
+	}
+
 	/**
 	 * Test seam: stop every timer this adapter armed so teardown cannot leak a
-	 * reconnect or retry into a later test's mocked transport.
+	 * reconnect or retry into a later test's mocked transport. An owned lease is
+	 * released only after the outbox has drained, so a successor cannot overlap
+	 * journal writes with this owner.
 	 */
 	dispose(): void {
-		if (this.#disposed) return;
-		this.#disposed = true;
-		if (this.#reconnectTimer) clearTimeout(this.#reconnectTimer);
-		this.#reconnectTimer = undefined;
-		this.#reconnecting = false;
-		if (this.#monitorTimer) clearTimeout(this.#monitorTimer);
-		this.#monitorTimer = undefined;
-		this.cancelRecoveryRetry();
-		for (const timer of this.#imageRetries.values()) clearTimeout(timer);
-		this.#imageRetries.clear();
-		this.#imageRetryAttempts.clear();
-		this.#deliveryOff?.();
-		this.#deliveryOff = undefined;
-		this.#progressOff?.();
-		this.#progressOff = undefined;
+		if (!this.#disposed) {
+			this.#disposed = true;
+			if (this.#reconnectTimer) clearTimeout(this.#reconnectTimer);
+			this.#reconnectTimer = undefined;
+			this.#reconnecting = false;
+			if (this.#monitorTimer) clearTimeout(this.#monitorTimer);
+			this.#monitorTimer = undefined;
+			this.cancelRecoveryRetry();
+			for (const timer of this.#imageRetries.values()) clearTimeout(timer);
+			this.#imageRetries.clear();
+			this.#imageRetryAttempts.clear();
+			this.#deliveryOff?.();
+			this.#deliveryOff = undefined;
+			this.#progressOff?.();
+			this.#progressOff = undefined;
+		}
+		if (this.#ownedLease !== undefined) {
+			void this.releaseAfterDrain().catch((error: unknown) => {
+				console.error(
+					`Discord adapter lease release failed: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			});
+		}
+	}
+
+	/** Stop timers and wait for active outbox writes (and any owned lease release). */
+	async close(): Promise<void> {
+		this.dispose();
+		if (this.#ownedLease !== undefined || this.#closing !== undefined) await this.releaseAfterDrain();
+		else await this.#imageOutbox.flush();
 	}
 
 	/** One recovery delivery shared by the watermark scan and skipped legacy roots. */
@@ -6314,7 +6465,15 @@ export class ReconnectingGateway {
 			let preservedAcknowledged: Record<string, RecoveryAcknowledgedEntry> = {};
 			try {
 				const observed = new Map<string, number>();
+				// Local durable image evidence can resolve a legacy ACK whose gateway
+				// disposition did not survive the restore: a declined fence proves
+				// context-only, while a live/completed non-declined intent proves an
+				// accepted image that must replay against the restored database.
+				const localDeclined = new Set<string>();
+				const localAccepted = new Set<string>();
 				for (const entry of await this.#imageOutbox.load()) {
+					if (entry.declined === true) localDeclined.add(entry.messageId);
+					else if (entry.terminal !== true) localAccepted.add(entry.messageId);
 					if (!entry.completed) continue;
 					if (entry.declined) {
 						if (entry.adapterDeclined === true) continue;
@@ -6338,8 +6497,10 @@ export class ReconnectingGateway {
 				}
 				// Legacy ACK-only ids never recorded whether the gateway accepted a turn
 				// or only context. Reconcile them with durable accepted-inbound evidence in
-				// the current gateway database; ids whose old disposition cannot be
-				// established stay conservatively non-promotable instead of replaying.
+				// the current gateway database: a local non-declined outbox intent stays
+				// unresolved so replay resolves an accepted image instead of a fabricated
+				// decline suppressing it, while a local declined fence or no local accepted
+				// evidence keeps the non-promotable context-only disposition.
 				latest = this.#cursors ?? state;
 				const legacySnapshotAcknowledged = latest.acknowledged;
 				const acceptedLegacy = legacy
@@ -6356,13 +6517,25 @@ export class ReconnectingGateway {
 							return [[id, entry.declined === true ? { ...entry, contextRepair: true } : { ...entry }] as const];
 						}
 						const original = legacySnapshotAcknowledged[id];
-						if (entry.declined === true || original?.declined === true)
-							return [[id, { ...entry, contextRepair: true }] as const];
+						if (entry.declined === true || original?.declined === true) {
+							const { legacyUnresolved: _unresolved, ...continued } = entry;
+							return [[id, { ...continued, contextRepair: true }] as const];
+						}
 						// Accepted legacy entries verified against durable inbound evidence stay
-						// acknowledged. Legacy entries without evidence may have been context-only,
-						// so keep them non-promotable instead of replaying a possible promotion.
+						// acknowledged.
 						if (!legacy) return [];
-						if (acceptedLegacy?.has(id)) return [[id, { ...entry }] as const];
+						if (acceptedLegacy?.has(id)) {
+							const { legacyUnresolved: _unresolved, ...accepted } = entry;
+							return [[id, accepted] as const];
+						}
+						// A locally declined fence resolves the ACK as context-only; a local
+						// non-declined image intent resolves it as an accepted image whose reply
+						// must replay. Keep that legacy ACK unresolved so recovery cannot finish
+						// it as context-only before the replay resolves its disposition.
+						if (localDeclined.has(id)) return [[id, { ...entry, declined: true, contextRepair: true }] as const];
+						if (localAccepted.has(id)) return [[id, { ...entry, legacyUnresolved: true }] as const];
+						// The old disposition cannot be proven accepted; preserve the existing
+						// non-promotable context-only disposition until replay resolves it.
 						return [[id, { ...entry, declined: true, contextRepair: true }] as const];
 					}),
 				);
@@ -7672,17 +7845,7 @@ function threadActivityTimestamp(thread: RecoveryThreadLike): number {
 	return 0;
 }
 export async function runDiscordAdapterWithLease<T>(home: string, start: (lease: Lease) => Promise<T>): Promise<T> {
-	let lease: Lease;
-	try {
-		lease = await acquireLease(home, "adapter-discord");
-		console.info(`lease_acquired name=adapter-discord pid=${process.pid}`);
-	} catch (error) {
-		if (!(error instanceof LeaseHeldError))
-			console.error(
-				`lease_failed name=adapter-discord detail=${error instanceof Error ? error.message : String(error)}`,
-			);
-		throw error;
-	}
+	const lease = await acquireDiscordAdapterLease(home);
 	try {
 		return await start(lease);
 	} finally {
@@ -7732,32 +7895,55 @@ if (import.meta.main) {
 			path: join(adapterHome(), "adapter-discord.log"),
 		});
 		void runDiscordAdapterWithLease(adapterHome(), async (lease) => {
+			let adapter: ReconnectingGateway | undefined;
+			let shutdownRequested = false;
+			let resolveStopped!: () => void;
+			const stopped = new Promise<void>((resolve) => {
+				resolveStopped = resolve;
+			});
 			const shutdown = (): void => {
-				void lease.release().then(
-					() => {
-						disposeLogging();
-						process.exit(0);
-					},
-					(error) => {
-						console.error(
-							`Discord adapter lease release failed: ${error instanceof Error ? error.message : String(error)}`,
-						);
-						disposeLogging();
-						process.exit(1);
-					},
-				);
+				if (shutdownRequested) return;
+				shutdownRequested = true;
+				if (adapter === undefined) {
+					resolveStopped();
+					return;
+				}
+				// Drain active outbox writes before resolving: the lease wrapper
+				// releases the single-owner lease only after this callback returns.
+				void adapter.close().then(resolveStopped, (error: unknown) => {
+					console.error(`Discord adapter shutdown failed: ${error instanceof Error ? error.message : String(error)}`);
+					resolveStopped();
+				});
 			};
 			process.once("SIGINT", shutdown);
 			process.once("SIGTERM", shutdown);
-			await startDiscordAdapter(await loadDiscordAdapterConfig());
-			await new Promise<void>(() => {});
-		}).catch((error) => {
-			if (error instanceof LeaseHeldError) exitOnLeaseHeld(error);
-			console.error(error instanceof Error ? error.message : String(error));
-			disposeLogging();
-			// Startup may already own recovery/monitor timers. Exit now so the service
-			// manager can retry login rather than keeping a permanently offline process.
-			process.exit(1);
-		});
+			const startPromise = loadDiscordAdapterConfig().then((config) => startDiscordAdapter(config, { lease }));
+			void startPromise.then(
+				(late) => {
+					if (shutdownRequested) void late.close().catch(() => {});
+				},
+				() => {},
+			);
+			const started = await Promise.race([startPromise, stopped.then(() => undefined)]);
+			if (started === undefined || shutdownRequested) {
+				if (started !== undefined) await started.close();
+				return;
+			}
+			adapter = started;
+			await stopped;
+		}).then(
+			() => {
+				disposeLogging();
+				process.exit(0);
+			},
+			(error: unknown) => {
+				if (error instanceof LeaseHeldError) exitOnLeaseHeld(error);
+				console.error(error instanceof Error ? error.message : String(error));
+				disposeLogging();
+				// Startup may already own recovery/monitor timers. Exit now so the service
+				// manager can retry login rather than keeping a permanently offline process.
+				process.exit(1);
+			},
+		);
 	}
 }

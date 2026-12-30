@@ -91,6 +91,12 @@ export interface RecoveryAcknowledgedEntry {
 	readonly declined?: boolean;
 	/** The declined id was preserved through a gateway database restore and its context row must be rebuilt. */
 	readonly contextRepair?: boolean;
+	/**
+	 * A legacy ACK whose disposition could not be established against the restored
+	 * gateway. It is neither accepted nor declined: later recovery must not promote
+	 * it or complete it as context-only until the disposition is resolved.
+	 */
+	readonly legacyUnresolved?: boolean;
 }
 
 export interface RecoveryCursorState {
@@ -374,6 +380,7 @@ function readAcknowledged(entries: unknown): Record<string, RecoveryAcknowledged
 				...(originKey ? { originKey } : {}),
 				...(entry.declined === true ? { declined: true } : {}),
 				...(entry.contextRepair === true ? { contextRepair: true } : {}),
+				...(entry.legacyUnresolved === true ? { legacyUnresolved: true } : {}),
 			};
 		}
 	}
@@ -410,7 +417,12 @@ export function recordAcknowledged(
 	cap = RECOVERY_ACKNOWLEDGED_CAP,
 ): RecoveryCursorState {
 	const existing = state.acknowledged[messageId];
-	if (existing !== undefined && (originKey === undefined || existing.originKey !== undefined)) return state;
+	if (
+		existing !== undefined &&
+		existing.legacyUnresolved !== true &&
+		(originKey === undefined || existing.originKey !== undefined)
+	)
+		return state;
 	const isNew = existing === undefined;
 	const sequence = isNew ? state.sequence + 1 : state.sequence;
 	const acknowledged: Record<string, RecoveryAcknowledgedEntry> = {
@@ -456,7 +468,8 @@ export function recordDeclinedAcknowledged(
 	const next = recordAcknowledged(state, messageId, originKey, cap);
 	const existing = next.acknowledged[messageId];
 	if (existing === undefined || existing.declined === true) return next;
-	const acknowledged = { ...next.acknowledged, [messageId]: { ...existing, declined: true } };
+	const { legacyUnresolved: _unresolved, ...resolved } = existing;
+	const acknowledged = { ...next.acknowledged, [messageId]: { ...resolved, declined: true } };
 	pruneExpiredDeclinedAcknowledged(acknowledged);
 	return { ...next, acknowledged };
 }

@@ -21,6 +21,12 @@ export type PendingImage = {
 	readonly audited?: boolean;
 	/** The intent started as live ingress, so a retry may still select its destination. */
 	readonly live?: boolean;
+	/**
+	 * Live image engagement gate: pending waits for the gateway probe, authorized
+	 * permits preparation and delivery, retryable means the probe was unavailable
+	 * and must run again. A persisted intent with none of these predates the gate.
+	 */
+	readonly preflight?: "pending" | "authorized" | "retryable";
 	/** Gateway policy or adapter pre-send policy declined this send: no work ran, so no quota-charged tombstone. */
 	readonly declined?: boolean;
 	/**
@@ -149,6 +155,8 @@ function validateEntry(value: unknown): asserts value is PendingImage {
 		("failureAt" in value && typeof value.failureAt !== "number") ||
 		("audited" in value && typeof value.audited !== "boolean") ||
 		("live" in value && typeof value.live !== "boolean") ||
+		("preflight" in value &&
+			!(value.preflight === "pending" || value.preflight === "authorized" || value.preflight === "retryable")) ||
 		("declined" in value && typeof value.declined !== "boolean") ||
 		("declinedPending" in value && typeof value.declinedPending !== "boolean") ||
 		("adapterDeclined" in value && typeof value.adapterDeclined !== "boolean") ||
@@ -261,6 +269,11 @@ function declinedFenceUsage(
 		// evidence budget rather than the declined-fence budget, so a full fence quota
 		// can still persist them without evicting an existing live fence.
 		if (entry.contextOnly === true) continue;
+		// A preflight-pending or probe-retryable row has not been authorized yet: if
+		// the probe declines it settles through the ordinary fence or the separate
+		// context-only budget, so it must not consume the authorized per-channel
+		// fence reservation that live preflight-approved work relies on.
+		if (entry.preflight === "pending" || entry.preflight === "retryable") continue;
 		let bytes: number;
 		if (entry.completed) {
 			if (!entry.declined) continue;
@@ -360,6 +373,8 @@ export async function syncOutboxDirectory(directory: string, openFile: typeof op
 export class ImageOutbox {
 	readonly #path: string;
 	#pending: Promise<void> = Promise.resolve();
+	#inFlight = 0;
+	#idleWaiters = new Set<() => void>();
 	#entries: PendingImage[] | undefined;
 	#index: Map<string, PendingImage> | undefined;
 	#dropped = 0;
@@ -369,27 +384,42 @@ export class ImageOutbox {
 	}
 
 	#serialize<T>(operation: () => Promise<T>): Promise<T> {
-		const result = this.#pending.then(operation).catch((error: unknown) => {
-			this.#entries = undefined;
-			this.#index = undefined;
-			if (error instanceof ImageOutboxCapacityError) throw error;
-			// Do not log error messages: callers may have supplied sensitive payloads.
-			const code =
-				typeof error === "object" &&
-				error !== null &&
-				"code" in error &&
-				typeof error.code === "string" &&
-				/^[A-Z0-9_]+$/.test(error.code)
-					? ` code=${error.code}`
-					: "";
-			console.error(`Discord image outbox persistence operation failed${code}; the caller must retry.`);
-			throw error;
-		});
+		this.#inFlight++;
+		const result = this.#pending
+			.then(operation)
+			.catch((error: unknown) => {
+				this.#entries = undefined;
+				this.#index = undefined;
+				if (error instanceof ImageOutboxCapacityError) throw error;
+				// Do not log error messages: callers may have supplied sensitive payloads.
+				const code =
+					typeof error === "object" &&
+					error !== null &&
+					"code" in error &&
+					typeof error.code === "string" &&
+					/^[A-Z0-9_]+$/.test(error.code)
+						? ` code=${error.code}`
+						: "";
+				console.error(`Discord image outbox persistence operation failed${code}; the caller must retry.`);
+				throw error;
+			})
+			.finally(() => {
+				this.#inFlight--;
+				if (this.#inFlight !== 0) return;
+				const waiters = [...this.#idleWaiters];
+				this.#idleWaiters.clear();
+				for (const resolve of waiters) resolve();
+			});
 		this.#pending = result.then(
 			() => undefined,
 			() => undefined,
 		);
 		return result;
+	}
+
+	/** Resolves once every journal operation in flight right now has settled. */
+	async flush(): Promise<void> {
+		while (this.#inFlight > 0) await new Promise<void>((resolve) => this.#idleWaiters.add(resolve));
 	}
 
 	async load(): Promise<readonly PendingImage[]> {

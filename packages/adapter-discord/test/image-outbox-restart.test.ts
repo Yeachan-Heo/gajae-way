@@ -119,6 +119,7 @@ test("a first-time DM image intent survives restart before preparation", async (
 				channelId: "new-dm",
 				dm: true,
 				live: true,
+				preflight: "authorized",
 				createdAt: expect.any(Number),
 				sourceIdentity: imageSourceIdentity(message),
 				sourceText: message.content,
