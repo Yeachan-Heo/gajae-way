@@ -1,8 +1,9 @@
 import { readFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { homeLayout } from "@gajae-gateway/home";
+import { isCliEngine } from "@gajae-gateway/protocol";
 import { ConfigError, type GatewayEngine, gatewayHome, parseConfigFile } from "./config";
-import { validateAgyModelSelection } from "./orchestrator/agy-profiles";
+import { validateCliModelSelection } from "./orchestrator/cli-profiles";
 
 /**
  * Offline config validation (`gajaeway-gateway config check [path]`).
@@ -57,9 +58,9 @@ export async function checkConfigFile(path: string): Promise<ConfigCheckResult> 
 	}
 	try {
 		const config = parseConfigFile(parsed);
-		if ((config.engine ?? "gjc") === "agy" && config.model !== undefined) {
+		if (isCliEngine(config.engine) && config.model !== undefined) {
 			const agentDir = config.gjc?.agentDir ?? homeLayout(dirname(resolve(path))).brokerAgentDir;
-			const validation = await validateAgyModelSelection(config.model, agentDir);
+			const validation = await validateCliModelSelection(config.engine, config.model, agentDir);
 			if (!validation.ok) throw new ConfigError("config_invalid", validation.error);
 		}
 		const channels = Object.keys(config.channels ?? {});

@@ -4,8 +4,10 @@
 
 ### Features
 - **cli**: Setup gives a new Discord or Telegram bot the mascot in one of ten random colours as its profile picture, and saves it as `avatar.jpg` for upload to Slack; a bot that already has a picture keeps it
+- **gateway**: Add Claude Code (`engine: "claude"`) and Codex CLI (`engine: "codex"`) as runtime engines on the same session transport as `agy`, always running with permission checks and sandboxing skipped, with conversation resume, crash recovery, `/model`, and `gajaeway setup --engine claude|codex`
 
 ### Fixes
+- **gateway**: Hold a monitor event whose CLI-engine turn (`agy`, `claude`, `codex`) ended without a result, such as one cut off by a restart, instead of authoring it a second time
 - **monitors**: Let a newer finished dedupe slot supersede older persisted slots, and count and log recovery-coalesced skips in the cron skipped total and summary (#1099)
 - **relay**: Correct the pairing-session retention comment to state that a failed credential write ends the run instead of being retryable (#1099)
 

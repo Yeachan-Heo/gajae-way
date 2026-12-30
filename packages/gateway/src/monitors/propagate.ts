@@ -32,6 +32,7 @@ import type { MemoryClosureQueue } from "../memory/closure";
 import { oversizedMemoryFiles } from "../memory/debloat";
 import { loadRegistry } from "../memory/registry";
 import { isBrokerUnavailable, isCliQueueTimeout } from "../orchestrator/broker";
+import { endedWithoutResult } from "../orchestrator/cli-session-port";
 import { isRebindableCode, sanitizeDiagnostic, sanitizeDiagnosticDetail } from "../orchestrator/rebind";
 import {
 	isSessionBusy,
@@ -5231,10 +5232,11 @@ function completedAuthoringTurn(status: StatusReport["status"]): boolean {
  * transition while its receipt is missing or unknown, so the canonical projection
  * is `terminal_missing_receipt`/`terminal_uncertain` — an operator hold, never a
  * proven failure. A saved operation in this state keeps its identity until a
- * correlated receipt or durable no-send evidence resolves it.
+ * correlated receipt or durable no-send evidence resolves it. A CLI engine's turn
+ * that ended without a result is held for the same reason.
  */
 function isUnaccountedTerminal(status: StatusReport["status"]): boolean {
-	return requiresOperatorHold(projectOpState(status));
+	return requiresOperatorHold(projectOpState(status)) || endedWithoutResult(status);
 }
 
 /**
