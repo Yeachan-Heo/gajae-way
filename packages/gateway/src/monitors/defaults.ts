@@ -21,18 +21,24 @@ export const DEFAULT_MEMORY_MONITORS = [
 		trigger: { kind: "cron", schedule: "30 */6 * * *" } as const,
 		eventTypes: ["memory.canonicalize"],
 		burstPolicy: "dedupe" as const,
+		// Housekeeping notes stay internal: with an ownerTarget they would DM the owner several times a day.
+		publication: { kind: "none" } as const,
 	},
 	{
 		name: "memory-audit",
 		trigger: { kind: "cron", schedule: "0 6 * * *" } as const,
 		eventTypes: ["memory.audit"],
 		burstPolicy: "dedupe" as const,
+		// Housekeeping notes stay internal: with an ownerTarget they would DM the owner several times a day.
+		publication: { kind: "none" } as const,
 	},
 	{
 		name: "memory-debloat",
 		trigger: { kind: "cron", schedule: "15 4 * * *" } as const,
 		eventTypes: ["memory.debloat"],
 		burstPolicy: "dedupe" as const,
+		// Housekeeping notes stay internal: with an ownerTarget they would DM the owner several times a day.
+		publication: { kind: "none" } as const,
 	},
 ];
 

@@ -121,6 +121,22 @@ test("HTTP 402 assistant errors classify quota exhaustion without returning prov
 	expect(await evidence()).toBeUndefined();
 });
 
+test("HTTP 401 assistant errors classify a refused sign-in without returning provider text", async () => {
+	// Saved by the pinned GJC 0.24.1 for a refused Anthropic key.
+	const refused = (fields: Row = {}) =>
+		failure("user", {
+			errorStatus: 401,
+			errorMessage: '401 {"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}',
+			transportFailure: { kind: "transport", status: 401 },
+			...fields,
+		});
+	await save([prompt(), refused()]);
+	expect(await evidence()).toEqual({ reason: "provider_auth_failed" });
+	expect(JSON.stringify(await evidence())).not.toContain("x-api-key");
+	await save([prompt(), refused({ transportFailure: { kind: "transport", status: 500 } })]);
+	expect(await evidence()).toBeUndefined();
+});
+
 test("HTTP 429 rate_limit (2026-10-08 shape) classifies a rate limit with retry-after and no provider text", async () => {
 	const rateLimited = (fields: Row = {}) =>
 		failure("user", {
@@ -217,7 +233,7 @@ test("user and tool prose are never provider evidence", async () => {
 
 for (const fields of [
 	{ errorStatus: 429 },
-	{ errorStatus: 401 },
+	{ errorStatus: 403 },
 	{ stopReason: "stop" },
 	{ stopReason: "refusal" },
 	{ errorMessage: `quoted: ${rawError}` },
@@ -375,7 +391,7 @@ test("real Anthropic context incident accepts generic outer error and ignores di
 });
 
 test("explicit context codes require HTTP 400 or 413", async () => {
-	for (const errorStatus of [undefined, 401, 403, 429, 500]) {
+	for (const errorStatus of [undefined, 403, 429, 500]) {
 		await save([
 			prompt(),
 			failure("user", { errorStatus, transportFailure: { providerCode: "context_length_exceeded" } }),

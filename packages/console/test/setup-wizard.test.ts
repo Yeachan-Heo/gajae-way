@@ -229,6 +229,30 @@ describe("setup wizard", () => {
 		});
 	});
 
+	test("a new home saves the manager's DM as ownerTarget", async () => {
+		await withHome(async (home) => {
+			const platform = fakePlatform();
+			const fetcher: FetchLike = async (url, init) => {
+				if (url === "https://slack.com/api/conversations.open") {
+					expect(new Headers(init?.headers).get("authorization")).toBe(`Bearer ${SLACK_BOT}`);
+					expect(String(init?.body)).toBe("users=U0ME");
+					return json(200, { ok: true, channel: { id: "D9" } });
+				}
+				return platform.fetch(url, init);
+			};
+			const options = {
+				...envOptions(home),
+				env: { GAJAEWAY_HOME: home, ...fullEnv, [SETUP_ENV.ownerIds]: "U0ME" },
+				fetcher,
+			};
+			await runSetupWizard(options);
+			const config = JSON.parse(await readFile(join(home, "config.json"), "utf8"));
+			expect(config.ownerTarget).toEqual({
+				origin: { platform: "slack", kind: "dm", conversationId: "D9", peerId: "U0ME" },
+			});
+		});
+	});
+
 	test("sets up Discord alone from environment without keyboard prompts", async () => {
 		await withHome(async (home) => {
 			const options = envOptions(home, { [SETUP_ENV.discordToken]: DISCORD_TOKEN });

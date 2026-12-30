@@ -4,6 +4,9 @@
 
 ### Features
 - **gateway**: Add Claude Code (`engine: "claude"`) and Codex CLI (`engine: "codex"`) as runtime engines on the same session transport as `agy`, always running with permission checks and sandboxing skipped, with conversation resume, crash recovery, `/model`, and `gajaeway setup --engine claude|codex`
+- **gateway**: On the GJC engine, tell the configured `ownerTarget` when the bot's AI account is refused or reaches its limit, and when it works again; setup of a new home saves the manager's DM as `ownerTarget`
+- **gateway**: A saved HTTP 401 is reported as `provider_auth_failed` and no longer retried
+- **gateway**: The memory-maintenance monitors seeded in a new database keep their notes internal instead of sending them to `ownerTarget`
 
 ### Fixes
 - **gateway**: Hold a monitor event whose CLI-engine turn (`agy`, `claude`, `codex`) ended without a result, such as one cut off by a restart, instead of authoring it a second time

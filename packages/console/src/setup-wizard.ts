@@ -4,6 +4,7 @@ import { join } from "node:path";
 import {
 	applySetup,
 	type FetchLike,
+	openManagerDm,
 	type ParsedSetupArgs,
 	redact,
 	SECRET_FILES,
@@ -254,7 +255,11 @@ export async function runSetupWizard(options: SetupWizardOptions = {}): Promise<
 		)
 			throw new SetupError("setup cancelled; configuration was not written");
 		screen("Write configuration", summary);
-		const applied = await applySetup({ home, tokens, owners });
+		// Only a new home: an owner target changes who may use owner-only commands.
+		const managerDm = existing
+			? undefined
+			: await openManagerDm(tokens, owners, options.fetcher ?? fetch, (line) => write(`${line}\n`, "yellow"));
+		const applied = await applySetup({ home, tokens, owners, ...(managerDm ? { managerDm } : {}) });
 		for (const path of applied.written) write(`Wrote ${path}\n`, "green");
 		if (applied.owners.length === 0)
 			write("Warning: no owner IDs configured. Rerun setup with --owner ID to allow DMs.\n", "yellow");
