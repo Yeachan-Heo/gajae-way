@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { SetupError } from "../src/setup";
 import { parseUpArgs, resolveGajaewayBinary, runDown, runUp, type UpResult, type UpSpawnSpec } from "../src/up";
 
@@ -117,6 +117,128 @@ describe("gajaeway up", () => {
 		]);
 		expect(exitCode, stderr).toBe(0);
 		expect(stdout.trim()).toBe("gajaeway-gateway");
+	});
+
+	test("adds the resolved bin directory to child PATH for broker, daemon, and adapters", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-path-"));
+		const binDir = await mkdtemp(join(tmpdir(), "gajaeway-up-path-bin-"));
+		tempDirs.push(home, binDir);
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		await mkdir(join(home, "workspace"), { recursive: true });
+		await writeFile(join(home, "workspace", "SOUL.md"), "# Existing\n");
+		await writeFile(join(home, "adapter-slack.json"), JSON.stringify({ botToken: "xoxb-1" }));
+		for (const name of ["gajaeway-gateway", "gajaeway-slack"]) {
+			await writeFile(join(binDir, name), "#!/bin/sh\n", { mode: 0o755 });
+		}
+		const env: NodeJS.ProcessEnv = { PATH: "/usr/bin:/bin", HOME: "/nonexistent-home" };
+		const spawned: UpSpawnSpec[] = [];
+		let nextPid = 91_000;
+		let probes = 0;
+
+		await runUp(["--bin-dir", binDir], {
+			home,
+			env,
+			brokerSettleMs: 0,
+			pollIntervalMs: 1,
+			sleep: async () => {},
+			log: () => {},
+			probeGateway: async () => ++probes >= 2,
+			spawnDetached: (spec) => {
+				spawned.push(spec);
+				return ++nextPid;
+			},
+		});
+
+		expect(spawned.map((spec) => spec.args[0] ?? spec.cmd)).toEqual([
+			"broker",
+			"daemon",
+			join(binDir, "gajaeway-slack"),
+		]);
+		const expectedPath = [binDir, "/usr/bin", "/bin"].join(delimiter);
+		for (const spec of spawned) {
+			expect(spec.env.PATH).toBe(expectedPath);
+			expect(spec.env.GAJAEWAY_HOME).toBe(home);
+		}
+		expect(env.PATH).toBe("/usr/bin:/bin");
+	});
+
+	test("adds the sibling binary directory from the compiled gajaeway executable to child PATH", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-sibling-path-"));
+		const siblingDir = await mkdtemp(join(tmpdir(), "gajaeway-up-sibling-path-bin-"));
+		tempDirs.push(home, siblingDir);
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		await mkdir(join(home, "workspace"), { recursive: true });
+		await writeFile(join(home, "workspace", "SOUL.md"), "# Existing\n");
+		for (const name of ["gajaeway", "gajaeway-gateway"]) {
+			await writeFile(join(siblingDir, name), "#!/bin/sh\n", { mode: 0o755 });
+		}
+		const spawned: UpSpawnSpec[] = [];
+		let nextPid = 92_000;
+		let probes = 0;
+
+		await runUp([], {
+			home,
+			execPath: join(siblingDir, "gajaeway"),
+			env: { PATH: "/usr/bin:/bin" },
+			brokerSettleMs: 0,
+			pollIntervalMs: 1,
+			sleep: async () => {},
+			log: () => {},
+			probeGateway: async () => ++probes >= 2,
+			spawnDetached: (spec) => {
+				spawned.push(spec);
+				return ++nextPid;
+			},
+		});
+
+		expect(spawned.map((spec) => [spec.cmd, ...spec.args])).toEqual([
+			[join(siblingDir, "gajaeway-gateway"), "broker"],
+			[join(siblingDir, "gajaeway-gateway"), "daemon"],
+		]);
+		for (const spec of spawned) {
+			expect(spec.env.PATH).toBe([siblingDir, "/usr/bin", "/bin"].join(delimiter));
+		}
+	});
+
+	test("does not add the invocation cwd to child PATH when binaries resolve from PATH", async () => {
+		const root = await mkdtemp(join(tmpdir(), "gajaeway-up-cwd-path-"));
+		const home = join(root, "home");
+		const cwd = join(root, "repo");
+		const distDir = join(cwd, "dist");
+		tempDirs.push(root);
+		await mkdir(home, { recursive: true });
+		await mkdir(distDir, { recursive: true });
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		await mkdir(join(home, "workspace"), { recursive: true });
+		await writeFile(join(home, "workspace", "SOUL.md"), "# Existing\n");
+		await writeFile(join(distDir, "gajaeway-gateway"), "#!/bin/sh\n", { mode: 0o755 });
+		const spawned: UpSpawnSpec[] = [];
+		let nextPid = 93_000;
+		let probes = 0;
+
+		await runUp([], {
+			home,
+			cwd,
+			execPath: "/usr/local/bin/bun",
+			env: { PATH: "/usr/bin:/bin" },
+			brokerSettleMs: 0,
+			pollIntervalMs: 1,
+			sleep: async () => {},
+			log: () => {},
+			probeGateway: async () => ++probes >= 2,
+			spawnDetached: (spec) => {
+				spawned.push(spec);
+				return ++nextPid;
+			},
+		});
+
+		expect(spawned.map((spec) => [spec.cmd, ...spec.args])).toEqual([
+			["gajaeway-gateway", "broker"],
+			["gajaeway-gateway", "daemon"],
+		]);
+		for (const spec of spawned) {
+			expect(spec.env.PATH).toBe("/usr/bin:/bin");
+		}
 	});
 
 	test("runs setup -> spawn -> broker -> daemon -> enabled adapters on a fresh home", async () => {

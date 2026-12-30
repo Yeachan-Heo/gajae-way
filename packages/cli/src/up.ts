@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { openSync } from "node:fs";
 import { access, chmod, constants as fsConstants, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { tryLockFile } from "@gajae-gateway/home";
 import { GajaewayClient } from "@gajae-gateway/sdk";
 import { enabledAdapters, type RunSetupOptions, runSetup, SETUP_ENGINES, type SetupEngine, SetupError } from "./setup";
@@ -260,19 +260,34 @@ export async function resolveGajaewayBinary(
 		readonly execPath?: string;
 	} = {},
 ): Promise<string> {
-	const candidates: string[] = [];
-	const explicitDir = options.binDir?.trim() || options.env?.GAJAEWAY_BIN_DIR?.trim();
-	if (explicitDir) candidates.push(join(resolve(explicitDir), name));
-
-	const execPath = options.execPath ?? process.execPath;
-	if (execPath && basename(execPath) === "gajaeway") {
-		candidates.push(join(dirname(execPath), name));
-	}
-
-	for (const candidate of candidates) {
+	for (const dir of gajaewayBinDirCandidates(options)) {
+		const candidate = join(dir, name);
 		if (await isExecutableFile(candidate)) return candidate;
 	}
 	return name;
+}
+
+function gajaewayBinDirCandidates(options: {
+	readonly binDir?: string;
+	readonly env?: NodeJS.ProcessEnv;
+	readonly execPath?: string;
+}): string[] {
+	const dirs: string[] = [];
+	const explicitDir = options.binDir?.trim() || options.env?.GAJAEWAY_BIN_DIR?.trim();
+	if (explicitDir) dirs.push(resolve(explicitDir));
+	const execPath = options.execPath ?? process.execPath;
+	if (execPath && basename(execPath) === "gajaeway") {
+		const siblingDir = dirname(execPath);
+		if (!dirs.includes(siblingDir)) dirs.push(siblingDir);
+	}
+	return dirs;
+}
+
+function prependPathDir(searchPath: string | undefined, dir: string): string {
+	if (searchPath === undefined || searchPath.length === 0) return dir;
+	const entries = searchPath.split(delimiter);
+	if (entries.includes(dir)) return searchPath;
+	return [dir, ...entries].join(delimiter);
 }
 
 async function defaultProbeGateway(socketPath: string): Promise<boolean> {
@@ -685,7 +700,14 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 			logsDirReady = true;
 		};
 
-		const childEnv: NodeJS.ProcessEnv = { ...env, GAJAEWAY_HOME: options.home };
+		const installedBinDir = isAbsolute(gatewayBinary)
+			? dirname(gatewayBinary)
+			: gajaewayBinDirCandidates({ binDir, env, execPath: options.execPath })[0];
+		const childEnv: NodeJS.ProcessEnv = {
+			...env,
+			GAJAEWAY_HOME: options.home,
+			...(installedBinDir !== undefined ? { PATH: prependPathDir(env.PATH, installedBinDir) } : {}),
+		};
 		const existingTracked = await readTrackedPids(options.home);
 		const aliveByRole = new Map<string, TrackedUpProcess>();
 		let discardedStale = false;
