@@ -925,6 +925,13 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 	}
 }
 
+/** Whether `up` started the daemon that is running for this home. */
+export async function ownsRunningStack(home: string): Promise<boolean> {
+	for (const proc of await readTrackedPids(home))
+		if (proc.role === "daemon" && (await defaultVerifyProcess(proc, readProcessStartIdentity))) return true;
+	return false;
+}
+
 /**
  * `gajaeway down`: Stops the detached stack started by `gajaeway up`
  * (graceful `gateway.shutdown` only for a verified up-owned daemon socket, plus SIGTERM for tracked processes).

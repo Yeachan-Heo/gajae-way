@@ -309,6 +309,9 @@ async function requestJson(
 	};
 }
 
+/** Application flags for the Message Content intent: verified apps carry the first, all others the second. */
+const DISCORD_MESSAGE_CONTENT_FLAGS = (1 << 18) | (1 << 19);
+
 /** Discord: the bot token must authenticate `/users/@me` as a bot and, when given, belong to the expected application. */
 export async function validateDiscord(
 	credentials: NonNullable<SetupTokens["discord"]>,
@@ -335,6 +338,11 @@ export async function validateDiscord(
 	const appId = String(app.body.id ?? "");
 	if (credentials.appId !== undefined && appId !== credentials.appId)
 		throw new SetupError(`discord: the token belongs to application ${appId}, not ${credentials.appId}`);
+	// Without this intent Discord refuses the adapter's login, so catch it before anything is written.
+	if (typeof app.body.flags === "number" && (app.body.flags & DISCORD_MESSAGE_CONTENT_FLAGS) === 0)
+		throw new SetupError(
+			`discord: MESSAGE CONTENT INTENT is off; enable it at https://discord.com/developers/applications/${appId}/bot, save, then run this again`,
+		);
 	const owner = app.body.owner as { id?: unknown } | undefined;
 	const team = app.body.team as { members?: unknown; owner_user_id?: unknown } | undefined;
 	// Accepted team members carry the app alongside the owner (discord
@@ -1148,6 +1156,18 @@ export async function runSetup(args: readonly string[], options: RunSetupOptions
 			prompter.close();
 		}
 	}
+	await configureAdapters(tokens, owners, options, parsed.engine);
+}
+
+/** Validates the tokens, writes the configuration, and returns what each platform said about them. */
+export async function configureAdapters(
+	tokens: SetupTokens,
+	requestedOwners: readonly string[],
+	options: RunSetupOptions,
+	engine?: SetupEngine,
+): Promise<readonly ValidatedIdentity[]> {
+	const log = options.log ?? ((line: string) => console.log(line));
+	const owners = [...requestedOwners];
 	const secrets = secretsOf(tokens);
 	try {
 		const identities = await validateAll(tokens, options.fetch ?? ((input, init) => fetch(input, init)));
@@ -1174,7 +1194,7 @@ export async function runSetup(args: readonly string[], options: RunSetupOptions
 			home: options.home,
 			tokens,
 			owners,
-			...(parsed.engine ? { engine: parsed.engine } : {}),
+			...(engine ? { engine } : {}),
 			...(options.env ? { env: options.env } : {}),
 			...(discordIdentity?.ownerIds ? { appOwnerIds: discordIdentity.ownerIds } : {}),
 		});
@@ -1184,6 +1204,7 @@ export async function runSetup(args: readonly string[], options: RunSetupOptions
 				"warning: no owner id configured; the gateway declines every DM until config.json mentionAllowlist names you (rerun setup with --owner ID)",
 			);
 		log(`enabled adapters: ${(await enabledAdapters(options.home)).join(",")}`);
+		return identities;
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
 		throw new SetupError(redact(message, secrets));

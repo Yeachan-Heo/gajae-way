@@ -36,6 +36,10 @@ bun run build
 GAJAEWAY_HOME=~/.gajaeway ./dist/gajaeway up
 ```
 
+On a new home, `gajaeway up` without options opens a setup page in the browser. It connects an AI account (an installed `agy` that is already signed in, a Claude or ChatGPT sign-in for the bot alone, or an API key), checks that the model answers, connects Slack or Discord, and starts the bot. Any option keeps `up` in the terminal. `gajaeway login` reopens the page to change the AI account of a `gjc` home and restarts the bot.
+
+The page listens on `127.0.0.1` until setup finishes, and its link contains a one-time key: whoever has it can configure this home, so do not share it. On a remote host, forward the port with `ssh -L` as printed. An API key is stored in `$GAJAEWAY_HOME/broker.env` (mode 0600), only after the model answered with it.
+
 The `gajaeway up` command:
 - Prompts for credentials if `config.json` doesn't exist
 - Validates tokens against each platform API
