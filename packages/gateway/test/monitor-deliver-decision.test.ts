@@ -118,6 +118,38 @@ test("deliver true sends the note and deliver false records the full note withou
 	}
 });
 
+test("a fresh authoring dispatch versions its saved pointer for strict recovery", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-deliver-versioned-"));
+	let database: Store | undefined;
+	let pipeline: MonitorPropagator | undefined;
+	try {
+		let observed: string | undefined;
+		const ctx = await openPipeline(directory, (prompt) => {
+			const events = eventsFromPrompt(prompt);
+			const first = events[0];
+			if (first) observed = database!.core.metaGet(`monitor_authoring_turn:${first.eventId}`);
+			return JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "Fresh finding.", deliver: true })));
+		});
+		database = ctx.database;
+		pipeline = ctx.propagator;
+		const monitor = ctx.registry.add({
+			name: "deliver-versioned",
+			trigger: { kind: "cron", schedule: "*/5 * * * *" },
+			eventTypes: ["versioned.tick"],
+			burstPolicy: "serialize",
+			channelTarget: { origin: target },
+		});
+		const eventId = await pipeline.submitAwaitable(monitor.monitorId, "versioned.tick", { n: 1 });
+		expect(JSON.parse(observed ?? "{}")).toMatchObject({ explicitDeliver: true, eventIds: [eventId] });
+		expect(stage(database, eventId)).toBe("authored");
+	} finally {
+		await pipeline?.drain();
+		pipeline?.dispose();
+		database?.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 test("a mixed batch delivers only deliver true entries and records deliver false entries in full", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-deliver-mixed-"));
 	let database: Store | undefined;
@@ -389,6 +421,247 @@ test("migration 74 backfills legacy authored outputs once from their pre-decisio
 			upgraded.close();
 		}
 	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("migration 74 skips quarantined authored outputs without updating protected rows", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-deliver-quarantine-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const fresh = await Store.open(path);
+		const registry = new MonitorRegistry(fresh);
+		const monitor = registry.add({
+			name: "deliver-quarantine",
+			trigger: { kind: "cron", schedule: "*/5 * * * *" },
+			eventTypes: ["legacy.quarantined"],
+			burstPolicy: "serialize",
+		});
+		const ids = {
+			active: crypto.randomUUID(),
+			quarantined: crypto.randomUUID(),
+		};
+		fresh.transaction((tx) => {
+			fresh.monitors.eventCreate(tx, {
+				eventId: ids.quarantined,
+				monitorId: monitor.monitorId,
+				eventType: "legacy.quarantined",
+				payloadJson: JSON.stringify({ id: ids.quarantined }),
+				firedAt: new Date().toISOString(),
+			});
+		});
+		fresh.transaction((tx) =>
+			fresh.bindings.cutoverBrokerAuthority(tx, {
+				expectedAuthority: null,
+				targetAuthority: { canonicalAgentDir: "/tmp/gajaeway-quarantine-target", identity: "legacy-cutover" },
+				evidence: "Test operator authorized historical monitor quarantine",
+				disposition: "quarantine",
+			}),
+		);
+		fresh.transaction((tx) => {
+			fresh.monitors.eventCreate(tx, {
+				eventId: ids.active,
+				monitorId: monitor.monitorId,
+				eventType: "legacy.quarantined",
+				payloadJson: JSON.stringify({ id: ids.active }),
+				firedAt: new Date().toISOString(),
+			});
+		});
+		fresh.close();
+		const raw = new Database(path);
+		try {
+			raw.exec("ALTER TABLE authored_outputs DROP COLUMN deliver");
+			raw.exec("DELETE FROM schema_migrations WHERE version = 74");
+			const insert = raw.query("INSERT INTO authored_outputs (event_id, output_text, authored_at) VALUES (?, ?, ?)");
+			const authoredAt = new Date().toISOString();
+			insert.run(ids.active, "Active legacy finding.", authoredAt);
+			insert.run(ids.quarantined, "Quarantined legacy finding.", authoredAt);
+		} finally {
+			raw.close();
+		}
+		const upgraded = await Store.open(path);
+		try {
+			expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+			expect(upgraded.schemaVersion).toBe(74);
+			expect(upgraded.monitors.authoredDeliver(ids.active)).toBe(true);
+			expect(upgraded.monitors.authoredOutput(ids.quarantined)).toBe("Quarantined legacy finding.");
+			expect(upgraded.monitors.authoredDeliver(ids.quarantined)).toBe(false);
+		} finally {
+			upgraded.close();
+		}
+		const inspected = new Database(path, { readonly: true });
+		try {
+			expect(inspected.query("SELECT deliver FROM authored_outputs WHERE event_id = ?").get(ids.active)).toEqual({
+				deliver: 1,
+			});
+			expect(inspected.query("SELECT deliver FROM authored_outputs WHERE event_id = ?").get(ids.quarantined)).toEqual({
+				deliver: null,
+			});
+		} finally {
+			inspected.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("upgrade recovery applies the base note rule to a completed pre-74 saved operation", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-deliver-legacy-op-"));
+	const path = join(directory, "gateway.db");
+	let database: Store | undefined;
+	let pipeline: MonitorPropagator | undefined;
+	try {
+		const fresh = await Store.open(path);
+		const registry = new MonitorRegistry(fresh);
+		const monitor = registry.add({
+			name: "legacy-operation",
+			trigger: { kind: "cron", schedule: "*/5 * * * *" },
+			eventTypes: ["legacy.operation"],
+			burstPolicy: "serialize",
+			channelTarget: { origin: target },
+		});
+		const ids = {
+			send: crypto.randomUUID(),
+			silent: crypto.randomUUID(),
+		};
+		const sessionId = "legacy-operation-session";
+		const opRef = "gw-m-legacy-operation";
+		fresh.transaction((tx) => {
+			for (const id of Object.values(ids)) {
+				fresh.monitors.eventCreate(tx, {
+					eventId: id,
+					monitorId: monitor.monitorId,
+					eventType: "legacy.operation",
+					payloadJson: JSON.stringify({ id }),
+					firedAt: new Date().toISOString(),
+				});
+				fresh.monitors.eventUpdate(tx, id, "dispatched", "legacy-operation-batch");
+			}
+		});
+		// Schema 73 wrote this pointer before the explicit deliver decision existed.
+		const pointer = JSON.stringify({ sessionId, opRef, eventIds: [ids.send, ids.silent] });
+		for (const id of Object.values(ids)) fresh.core.metaSet(`monitor_authoring_turn:${id}`, pointer);
+		fresh.close();
+		const raw = new Database(path);
+		try {
+			raw.exec("ALTER TABLE authored_outputs DROP COLUMN deliver");
+			raw.exec("DELETE FROM schema_migrations WHERE version = 74");
+		} finally {
+			raw.close();
+		}
+		database = await Store.open(path);
+		expect(database.schemaVersion).toBe(74);
+		for (const id of Object.values(ids)) {
+			expect(database.core.metaGet(`monitor_authoring_turn:${id}`)).toBe(pointer);
+			expect(JSON.parse(pointer)).not.toHaveProperty("explicitDeliver");
+		}
+		const reopenedRegistry = new MonitorRegistry(database);
+		const sessionPort = sessionPortFromScript({
+			bind: async () => ({ sessionId }),
+			respond: async () => {
+				throw new Error("upgrade recovery must harvest its completed operation, never re-request");
+			},
+		});
+		sessionPort.seedOperation(
+			opRef,
+			sessionId,
+			"terminal_ok",
+			JSON.stringify([
+				{ eventId: ids.send, note: "Legacy upgrade finding." },
+				{ eventId: ids.silent, note: "[SILENT]" },
+			]),
+		);
+		const delivered: ChatMessagePayload[] = [];
+		pipeline = new MonitorPropagator({
+			database,
+			registry: reopenedRegistry,
+			sessionPort,
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+			deliver: (payload) => delivered.push(payload),
+		});
+		await pipeline.reconcile();
+		await pipeline.drain();
+		expect(sessionPort.sendAttempts).toHaveLength(0);
+		expect(stage(database, ids.send)).toBe("authored");
+		expect(stage(database, ids.silent)).toBe("authored_no_delivery");
+		expect(database.monitors.authoredOutput(ids.send)).toBe("Legacy upgrade finding.");
+		expect(database.monitors.authoredOutput(ids.silent)).toBe("[SILENT]");
+		expect(database.monitors.authoredDeliver(ids.send)).toBe(true);
+		expect(database.monitors.authoredDeliver(ids.silent)).toBe(false);
+		expect(outboxTexts(database)).toEqual(["Legacy upgrade finding."]);
+		expect(delivered.map((payload) => payload.text)).toEqual(["Legacy upgrade finding."]);
+	} finally {
+		await pipeline?.drain();
+		pipeline?.dispose();
+		database?.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("a post-74 saved operation still requires an explicit deliver decision", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-deliver-new-op-"));
+	const path = join(directory, "gateway.db");
+	let database: Store | undefined;
+	let pipeline: MonitorPropagator | undefined;
+	try {
+		database = await Store.open(path);
+		const registry = new MonitorRegistry(database);
+		const monitor = registry.add({
+			name: "new-operation",
+			trigger: { kind: "cron", schedule: "*/5 * * * *" },
+			eventTypes: ["new.operation"],
+			burstPolicy: "serialize",
+		});
+		const eventId = crypto.randomUUID();
+		const sessionId = "new-operation-session";
+		const opRef = "gw-m-new-operation";
+		database.transaction((tx) => {
+			database!.monitors.eventCreate(tx, {
+				eventId,
+				monitorId: monitor.monitorId,
+				eventType: "new.operation",
+				payloadJson: JSON.stringify({ eventId }),
+				firedAt: new Date().toISOString(),
+			});
+			database!.monitors.eventUpdate(tx, eventId, "dispatched", "new-operation-batch");
+		});
+		database.core.metaSet(
+			`monitor_authoring_turn:${eventId}`,
+			JSON.stringify({ sessionId, opRef, eventIds: [eventId], explicitDeliver: true }),
+		);
+		const sessionPort = sessionPortFromScript({
+			bind: async () => ({ sessionId }),
+			respond: async () => {
+				throw new Error("completed saved operation must be harvested");
+			},
+		});
+		sessionPort.seedOperation(
+			opRef,
+			sessionId,
+			"terminal_ok",
+			JSON.stringify([{ eventId, note: "Legacy-shaped answer without deliver." }]),
+		);
+		pipeline = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort,
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+		});
+		await pipeline.reconcile();
+		await pipeline.drain();
+		expect(sessionPort.sendAttempts).toHaveLength(0);
+		expect(stage(database, eventId)).toBe("failed_no_retry");
+		expect(database.monitors.authoredOutput(eventId)).toBeUndefined();
+		expect(database.monitors.failure(eventId)?.code).toStartWith("authoring_response_invalid");
+		expect(database.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBeUndefined();
+	} finally {
+		await pipeline?.drain();
+		pipeline?.dispose();
+		database?.close();
 		await rm(directory, { recursive: true, force: true });
 	}
 });

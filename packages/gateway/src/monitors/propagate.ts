@@ -332,6 +332,10 @@ interface AuthoringTurnPointer {
 	readonly eventIds: readonly string[];
 	readonly manualCron?: boolean;
 	readonly sizeRolled?: boolean;
+	// Operations sent before schema 74 answer with `{eventId, note}` and no
+	// explicit deliver decision. New operations are versioned so only their
+	// pre-schema saved results keep the base note/silence rule.
+	readonly explicitDeliver?: true;
 }
 
 type ExhaustedTurnDisposition =
@@ -2729,6 +2733,12 @@ export class MonitorPropagator {
 					const savedRaw = this.#database.core.metaGet(authoringTurnKey(authoringEventIds[0] ?? ""));
 					const savedTurn = savedRaw === undefined ? undefined : parseAuthoringTurnPointer(savedRaw);
 					const priorManualCron = (resumeTurn ?? savedTurn)?.manualCron;
+					const priorExplicitDeliver = (resumeTurn ?? savedTurn)?.explicitDeliver === true;
+					// A fresh operation always asks for an explicit deliver decision. A reused
+					// pre-74 operation carries its unversioned pointer forward so its harvested
+					// `{eventId, note}` result keeps the base rule.
+					const explicitDeliver = reusedOpRef === undefined || priorExplicitDeliver;
+					const legacyHarvest = reusedOpRef !== undefined && !priorExplicitDeliver;
 					const turn: AuthoringTurnPointer = {
 						sessionId,
 						opRef,
@@ -2739,6 +2749,7 @@ export class MonitorPropagator {
 						...(resumeTurn?.sizeRolled || (reusedOpRef !== undefined && savedTurn?.sizeRolled)
 							? { sizeRolled: true }
 							: {}),
+						...(explicitDeliver ? { explicitDeliver: true as const } : {}),
 					};
 					const pendingTurn = JSON.stringify(turn);
 					authoringTurn = pendingTurn;
@@ -2942,7 +2953,11 @@ export class MonitorPropagator {
 							invalidEntryErrors.set(eventId, new Error("authoring response entry missing eventId or note"));
 							continue;
 						}
-						if (typeof entry.deliver !== "boolean") {
+						if (legacyHarvest && entry.deliver === undefined) {
+							// A pre-74 operation never carried `deliver`; keep the exact base
+							// note/silence rule for its harvested result only.
+							entry.deliver = entry.note.trim() !== "" && !isSilentOutput(entry.note);
+						} else if (typeof entry.deliver !== "boolean") {
 							invalidEntryErrors.set(eventId, new Error("authoring response entry missing boolean deliver"));
 							continue;
 						}
@@ -6018,6 +6033,7 @@ function parseAuthoringTurnPointer(raw: string): AuthoringTurnPointer | undefine
 		eventIds,
 		...(typeof record.manualCron === "boolean" ? { manualCron: record.manualCron } : {}),
 		...(record.sizeRolled === true ? { sizeRolled: true } : {}),
+		...(record.explicitDeliver === true ? { explicitDeliver: true as const } : {}),
 	};
 }
 

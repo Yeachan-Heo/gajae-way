@@ -2340,7 +2340,9 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 		// Persist the authoring deliver/don't-deliver decision with the output. Legacy
 		// rows predate the field, so backfill them once using the exact pre-decision
 		// rule they were written under (blank or silence-marker note means no delivery).
-		// Runtime paths never re-derive this from text after migration.
+		// Runtime paths never re-derive this from text after migration. Quarantined
+		// outputs are exempt: broker authority protects those rows from UPDATE, so
+		// leave their pre-decision value unset (runtime reads fail closed).
 		host.withTransaction(() => {
 			const columns = new Set(
 				host.database
@@ -2350,9 +2352,19 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			);
 			if (columns.size > 0) {
 				if (!columns.has("deliver")) host.database.execute("ALTER TABLE authored_outputs ADD COLUMN deliver INTEGER");
+				const quarantineColumns = new Set(
+					host.database
+						.statement<{ name: string }>("PRAGMA table_info(broker_quarantine)")
+						.all()
+						.map((row) => row.name),
+				);
+				const excludeQuarantined =
+					quarantineColumns.has("kind") && quarantineColumns.has("subject_id")
+						? " AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'monitor' AND q.subject_id = authored_outputs.event_id)"
+						: "";
 				const legacy = host.database
 					.statement<{ event_id: string; output_text: string }>(
-						"SELECT event_id, output_text FROM authored_outputs WHERE deliver IS NULL",
+						`SELECT event_id, output_text FROM authored_outputs WHERE deliver IS NULL${excludeQuarantined}`,
 					)
 					.all();
 				const update = host.database.statement("UPDATE authored_outputs SET deliver = ? WHERE event_id = ?");
