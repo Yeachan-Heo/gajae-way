@@ -151,6 +151,7 @@ export function authoringEntryBudgetBytes(eventCount: number): number {
 const BRACKETED_SILENCE_SUFFIX = /\[(?:SILENT|NO[ _]REPLY)\]\s*$/i;
 const BRACKETED_SILENCE_PREFIX = /^\[(?:SILENT|NO[ _]REPLY)\]/i;
 const BARE_SILENCE_PREFIX = /^(?:SILENT|NO[ _]REPLY)(?=\s|$)/;
+const BARE_SILENCE_SUFFIX = /(?:^|\s)(?:SILENT|NO[ _]REPLY)\s*$/;
 const MARKDOWN_CODE = /```[\s\S]*?```|(`+)[^\n]*?\1/g;
 
 /**
@@ -161,10 +162,19 @@ const MARKDOWN_CODE = /```[\s\S]*?```|(`+)[^\n]*?\1/g;
 function hasAuthoringSilenceMarker(note: string): boolean {
 	if (isSilentOutput(note)) return true;
 	const prose = note.replace(MARKDOWN_CODE, "").trim();
-	if (BRACKETED_SILENCE_SUFFIX.test(prose) || BRACKETED_SILENCE_PREFIX.test(prose) || BARE_SILENCE_PREFIX.test(prose))
+	if (
+		BRACKETED_SILENCE_SUFFIX.test(prose) ||
+		BRACKETED_SILENCE_PREFIX.test(prose) ||
+		BARE_SILENCE_PREFIX.test(prose) ||
+		BARE_SILENCE_SUFFIX.test(prose)
+	)
 		return true;
 	const lastLine = prose.split(/\r?\n/).at(-1)?.trim() ?? "";
 	return isSilenceToken(lastLine);
+}
+const DISPATCH_GROUP_META_PREFIX = "monitor_dispatch_group:";
+function dispatchGroupKey(eventId: string): string {
+	return `${DISPATCH_GROUP_META_PREFIX}${eventId}`;
 }
 const ECHO_FAILURE_CODE = "authored_echo_suspected";
 const ECHO_FAILURE_DETAIL = "delivery suppressed: note echoes the monitor contract without new evidence";
@@ -561,7 +571,12 @@ export class MonitorPropagator {
 	readonly #fencedUpdate: (tx: WriteTx, eventId: string, leaseId: string, batchId: string, now: number) => boolean;
 	#batches = new Map<
 		string,
-		{ eventIds: string[]; seenPayloads?: Set<string>; timer: ReturnType<typeof setTimeout> }
+		{
+			eventIds: string[];
+			seenPayloads?: Set<string>;
+			dispatchGroup?: string;
+			timer: ReturnType<typeof setTimeout>;
+		}
 	>();
 	/** Event ids this process is dispatching right now, so reconcile never double-runs them. */
 	#inFlight = new Set<string>();
@@ -981,6 +996,7 @@ export class MonitorPropagator {
 				} else
 					this.#database.transaction((tx) => this.#database.monitors.eventUpdate(tx, eventId, "batched", "deduped"));
 			} else previous.eventIds.push(eventId);
+			this.#markDispatchGroupOnBatch(previous, [eventId], monitor);
 			return eventId;
 		}
 		const batch = {
@@ -1061,6 +1077,7 @@ export class MonitorPropagator {
 		if (previous) {
 			if (monitor.burstPolicy === "drop") previous.eventIds.splice(0, previous.eventIds.length, eventId);
 			else previous.eventIds.push(eventId);
+			this.#markDispatchGroupOnBatch(previous, [eventId], monitor);
 			return eventId;
 		}
 		const batch = {
@@ -1383,8 +1400,36 @@ export class MonitorPropagator {
 				}
 			}
 		} finally {
+			this.#pruneDispatchGroupKeys();
 			this.#reconciling = false;
 		}
+	}
+
+	/** Remove burst-group markers for events whose rows are terminal or gone. */
+	#clearTerminalDispatchGroupKeys(eventIds: readonly string[]): void {
+		const removable = eventIds.filter((id) => {
+			const row = this.#database.monitors.eventGet(id);
+			return !row || (TERMINAL_STAGES as readonly string[]).includes(row.stage);
+		});
+		if (!removable.length) return;
+		this.#database.transaction(() => {
+			for (const id of removable) this.#database.core.metaDelete(dispatchGroupKey(id));
+		});
+	}
+
+	/** Drop persisted burst-group markers for rows that are terminal or gone. */
+	#pruneDispatchGroupKeys(): void {
+		const prefix = DISPATCH_GROUP_META_PREFIX;
+		const stale: string[] = [];
+		for (const key of this.#database.core.metaKeysInRange(prefix, `${prefix}\uffff`)) {
+			const row = this.#database.monitors.eventGet(key.slice(prefix.length));
+			if (row && !(TERMINAL_STAGES as readonly string[]).includes(row.stage)) continue;
+			stale.push(key);
+		}
+		if (!stale.length) return;
+		this.#database.transaction(() => {
+			for (const key of stale) this.#database.core.metaDelete(key);
+		});
 	}
 
 	/**
@@ -1937,14 +1982,53 @@ export class MonitorPropagator {
 	}
 	// Split only new bursts, never the membership of a saved operation.
 	// Reserve queued rows against local reconciliation while earlier turns run.
+	#burstLimitForMonitor(monitor: MonitorRecord | undefined): number {
+		return monitor?.changeOnlyPolicy ? MAX_CHANGE_ONLY_BURST_EVENTS_PER_TURN : MAX_BURST_EVENTS_PER_TURN;
+	}
 	#burstLimit(eventIds: readonly string[]): number {
 		const first = eventIds[0] ? this.#database.monitors.eventGet(eventIds[0]) : undefined;
 		const monitor = first ? this.#registry.get(first.monitor_id) : undefined;
-		return monitor?.changeOnlyPolicy ? MAX_CHANGE_ONLY_BURST_EVENTS_PER_TURN : MAX_BURST_EVENTS_PER_TURN;
+		return this.#burstLimitForMonitor(monitor);
+	}
+	/**
+	 * Once a coalescing batch crosses its per-turn cap it will be split into
+	 * chunks; give its members a durable dispatch group before the burst timer
+	 * fires so a restart in the window keeps them one original burst.
+	 */
+	#markDispatchGroupOnBatch(
+		batch: { eventIds: string[]; dispatchGroup?: string },
+		added: readonly string[],
+		monitor: MonitorRecord,
+	): void {
+		if (batch.eventIds.length <= this.#burstLimitForMonitor(monitor)) return;
+		if (!batch.dispatchGroup) {
+			const group = crypto.randomUUID();
+			batch.dispatchGroup = group;
+			const eventIds = [...batch.eventIds];
+			this.#database.transaction(() => {
+				for (const id of eventIds) this.#database.core.metaSet(dispatchGroupKey(id), group);
+			});
+			return;
+		}
+		const group = batch.dispatchGroup;
+		const eventIds = added.filter((id) => batch.eventIds.includes(id));
+		if (!eventIds.length) return;
+		this.#database.transaction(() => {
+			for (const id of eventIds) this.#database.core.metaSet(dispatchGroupKey(id), group);
+		});
 	}
 	async #dispatchBurst(eventIds: string[]): Promise<void> {
 		const limit = this.#burstLimit(eventIds);
 		if (eventIds.length <= limit) return this.#dispatch(eventIds);
+		// Chunks are one original burst, not independent batches: share a dispatch
+		// group so a later admitted chunk cannot supersede an earlier chunk as a
+		// cross-batch stale slot. Prefer the group persisted at batch formation so a
+		// crash before the burst timer or between chunks keeps the same identity.
+		const persistedGroup = eventIds[0] ? this.#database.core.metaGet(dispatchGroupKey(eventIds[0])) : undefined;
+		const dispatchGroup = persistedGroup ?? crypto.randomUUID();
+		this.#database.transaction(() => {
+			for (const id of eventIds) this.#database.core.metaSet(dispatchGroupKey(id), dispatchGroup);
+		});
 		for (const id of eventIds) this.#inFlight.add(id);
 		let offset = 0;
 		try {
@@ -1955,6 +2039,7 @@ export class MonitorPropagator {
 			}
 		} finally {
 			for (const id of eventIds.slice(offset)) this.#inFlight.delete(id);
+			this.#clearTerminalDispatchGroupKeys(eventIds);
 		}
 	}
 	async #dispatch(eventIds: string[], resumeTurn?: AuthoringTurnPointer): Promise<void> {
@@ -2273,13 +2358,19 @@ export class MonitorPropagator {
 						}
 						return isCronSlotTimestamp(monitor, row.fired_at);
 					};
-					const newerScheduledSuccessor = (row: MonitorEventDbRow): string | undefined => {
+					const dispatchGroupOf = (eventId: string): string | undefined =>
+						this.#database.core.metaGet(dispatchGroupKey(eventId));
+					const newerScheduledSuccessor = (
+						row: MonitorEventDbRow,
+						dispatchGroup: string | undefined,
+					): string | undefined => {
 						for (const candidate of this.#database.monitors.newerOpenEvents(
 							row.monitor_id,
 							row.event_type,
 							row.fired_at,
 							batchId,
 						)) {
+							if (dispatchGroup !== undefined && dispatchGroupOf(candidate.event_id) === dispatchGroup) continue;
 							if (this.#database.core.metaGet(authoringTurnKey(candidate.event_id)) !== undefined) continue;
 							if (isScheduled(candidate)) return candidate.event_id;
 						}
@@ -2298,6 +2389,7 @@ export class MonitorPropagator {
 							if (!isScheduled(row)) continue;
 							const rowPeriod = cronPeriodMs(monitor, row.fired_at);
 							if (!rowPeriod || now() < Date.parse(row.fired_at) + rowPeriod) continue;
+							const dispatchGroup = dispatchGroupOf(row.event_id);
 							// A saved pointer may come from a pre-send attach timeout. Resolve
 							// the exact operation before fencing: only authoritative no-send
 							// evidence retires the pointer and lets the stale slot be skipped;
@@ -2308,12 +2400,16 @@ export class MonitorPropagator {
 								if (!this.#promptBusyRefused(prior) && !this.#batchNeverSent(prior)) {
 									// Without exact no-send proof the saved operation stays authoritative;
 									// do not let this obsolete slot overwrite or resend it behind a successor.
-									if (newerScheduledSuccessor(row)) throw new AuthoringResultUnavailableError("output_pending");
+									if (newerScheduledSuccessor(row, dispatchGroup))
+										throw new AuthoringResultUnavailableError("output_pending");
 									continue;
 								}
 								this.#database.transaction((tx) => this.#forgetAuthoringTurn(tx, [row.event_id], priorRaw));
 							}
-							const successorEventId = newerScheduledSuccessor(row);
+							const successorEventId = newerScheduledSuccessor(row, dispatchGroup);
+							// A burst chunk has no cross-batch successor outside its dispatch group;
+							// the SQL fallback below must not pick a same-burst sibling either.
+							if (!successorEventId && dispatchGroup !== undefined) continue;
 							const successor = this.#database.transaction((tx) =>
 								this.#database.monitors.eventSkipForNewerSlot(
 									tx,
