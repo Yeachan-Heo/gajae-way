@@ -68,6 +68,7 @@ import {
 	type SessionListRow,
 } from "./list";
 import { migrate, parseMigrateArgs } from "./migrate";
+import { assertTrustedProjectEnvironment } from "./project-dotenv";
 import {
 	effectiveRestartState,
 	type LaunchRestartOptions,
@@ -1092,6 +1093,8 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 			}
 			case "healthcheck": {
 				const healthcheck = parseHealthcheckArgs(parsed.rest);
+				const launchAgentsDir = process.env.GAJAEWAY_LAUNCH_AGENTS_DIR;
+				if (launchAgentsDir !== undefined) assertTrustedProjectEnvironment(["GAJAEWAY_LAUNCH_AGENTS_DIR"], process.env);
 				const home = homeForEnvironment(process.env);
 				const managedSocket = await effectiveGatewaySocketPath(home);
 				const explicitSocketOverride = process.env.GAJAEWAY_SOCKET_PATH !== undefined || args.includes("--socket");
@@ -1123,9 +1126,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 					restart: () =>
 						restartGatewayService({
 							env: process.env,
-							...(process.env.GAJAEWAY_LAUNCH_AGENTS_DIR === undefined
-								? {}
-								: { launchAgentsDir: process.env.GAJAEWAY_LAUNCH_AGENTS_DIR }),
+							...(launchAgentsDir === undefined ? {} : { launchAgentsDir }),
 						}),
 					...(healthcheck.json ? { log: () => {} } : {}),
 				});
@@ -1255,18 +1256,29 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 					const home = homeForEnvironment(process.env);
 					const flag = parsed.rest[1];
 					if (flag === "--run" && parsed.rest.length === 3 && parsed.rest[2]) {
-						// Resolve the gjc version to pin after broker restart: the explicit env override wakes
-						// the pin flip here; otherwise restart-stack reads the trusted release manifest itself.
-						const gjcVersionToPinAfterBrokerRestart = process.env.GAJAEWAY_GJC_VERSION_TO_PIN;
+						const receiptId = parsed.rest[2];
+						const queued = await readRestartReceipt(home);
+						const queuedReceipt = queued?.id === receiptId && queued.state === "queued" ? queued : undefined;
+						const explicitLaunchAgentsDir =
+							queuedReceipt?.launchAgentsDir ?? options.restartStack?.run?.launchAgentsDir;
+						if (explicitLaunchAgentsDir === undefined && process.env.GAJAEWAY_LAUNCH_AGENTS_DIR !== undefined)
+							assertTrustedProjectEnvironment(["GAJAEWAY_LAUNCH_AGENTS_DIR"], process.env);
+						const launchAgentsDir = explicitLaunchAgentsDir ?? process.env.GAJAEWAY_LAUNCH_AGENTS_DIR;
+						// Resolve the gjc version to pin after broker restart: the explicit env override wins,
+						// otherwise restart-stack reads the trusted release manifest itself.
+						const explicitGjcVersion =
+							queuedReceipt?.gjcVersionToPinAfterBrokerRestart ??
+							options.restartStack?.run?.gjcVersionToPinAfterBrokerRestart;
+						if (explicitGjcVersion === undefined && process.env.GAJAEWAY_GJC_VERSION_TO_PIN !== undefined)
+							assertTrustedProjectEnvironment(["GAJAEWAY_GJC_VERSION_TO_PIN"], process.env);
+						const gjcVersionToPinAfterBrokerRestart = explicitGjcVersion ?? process.env.GAJAEWAY_GJC_VERSION_TO_PIN;
 
 						const receipt = await runRestartStack({
 							...options.restartStack?.run,
 							home,
-							id: parsed.rest[2],
+							id: receiptId,
 							gatewaySocketPath: parsed.socket,
-							...(process.env.GAJAEWAY_LAUNCH_AGENTS_DIR === undefined
-								? {}
-								: { launchAgentsDir: process.env.GAJAEWAY_LAUNCH_AGENTS_DIR }),
+							...(launchAgentsDir === undefined ? {} : { launchAgentsDir }),
 							...(gjcVersionToPinAfterBrokerRestart === undefined ? {} : { gjcVersionToPinAfterBrokerRestart }),
 						});
 						for (const line of renderRestartReceipt(receipt)) console.log(line);

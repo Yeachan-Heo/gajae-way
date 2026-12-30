@@ -147,6 +147,10 @@ export interface RestartReceipt {
 	finishedAt?: string;
 	/** Explicit installed bin directory passed by the launcher and trusted by its worker. */
 	binDir?: string;
+	/** Explicit launchd directory passed by the launcher and trusted by its worker. */
+	launchAgentsDir?: string;
+	/** Explicit gjc version to pin passed by the launcher and trusted by its worker. */
+	gjcVersionToPinAfterBrokerRestart?: string;
 	/** Why the sequence never ran, e.g. the supervisor could not be started. */
 	detail?: string;
 	/** Warning for a safe, narrowly-scoped transition from a pre-drain gateway release. */
@@ -232,11 +236,17 @@ export interface RunRestartOptions {
 
 const RECEIPT_FILE = "restart-stack.json";
 
-/** Reject a project dotenv GAJAEWAY_BIN_DIR unless the caller supplied an explicit bin directory. */
-function assertTrustedRestartBinDirEnvironment(env: NodeJS.ProcessEnv, explicitBinDir: string | undefined): void {
-	if (explicitBinDir !== undefined) return;
-	if (!env.GAJAEWAY_BIN_DIR?.trim()) return;
-	assertTrustedProjectEnvironment(["GAJAEWAY_BIN_DIR"], env);
+type RestartEnvironmentSelector = "GAJAEWAY_BIN_DIR" | "GAJAEWAY_LAUNCH_AGENTS_DIR" | "GAJAEWAY_GJC_VERSION_TO_PIN";
+
+/** Reject a project-dotenv restart selector unless the caller supplied it explicitly. */
+function assertTrustedRestartEnvironment(
+	key: RestartEnvironmentSelector,
+	env: NodeJS.ProcessEnv,
+	explicitValue: string | undefined,
+): void {
+	if (explicitValue !== undefined) return;
+	if (env[key] === undefined) return;
+	assertTrustedProjectEnvironment([key], env);
 }
 const VERIFY_TIMEOUT_MS = 90_000;
 /**
@@ -451,6 +461,12 @@ function markDrainReleasePending(receipt: RestartReceipt, gatewayRestarted: bool
 		receipt.drainReleasePending = true;
 }
 
+interface TrustedRestartLaunchFields {
+	readonly binDir?: string;
+	readonly launchAgentsDir?: string;
+	readonly gjcVersionToPinAfterBrokerRestart?: string;
+}
+
 function newReceipt(
 	id: string,
 	platform: ServicePlatform,
@@ -458,7 +474,7 @@ function newReceipt(
 	now: number,
 	trigger: "update" | "manual",
 	skipBrokerUnit = false,
-	binDir?: string,
+	trusted: TrustedRestartLaunchFields = {},
 ): RestartReceipt {
 	const commands = restartStackCommands(platform, uid, { skipBrokerUnit });
 	return {
@@ -466,7 +482,11 @@ function newReceipt(
 		trigger,
 		state: "queued",
 		drainPrepared: false,
-		...(binDir === undefined ? {} : { binDir }),
+		...(trusted.binDir === undefined ? {} : { binDir: trusted.binDir }),
+		...(trusted.launchAgentsDir === undefined ? {} : { launchAgentsDir: trusted.launchAgentsDir }),
+		...(trusted.gjcVersionToPinAfterBrokerRestart === undefined
+			? {}
+			: { gjcVersionToPinAfterBrokerRestart: trusted.gjcVersionToPinAfterBrokerRestart }),
 		platform,
 		requestedAt: new Date(now).toISOString(),
 		steps: restartOrder(platform, { skipBrokerUnit }).map((spec, index) => ({
@@ -900,8 +920,30 @@ async function validateBrokerProvisionPaths(
  */
 export async function runRestartStack(options: RunRestartOptions): Promise<RestartReceipt> {
 	const queuedReceipt = await readRestartReceipt(options.home);
-	const trustedBinDir = options.binDir ?? (queuedReceipt?.id === options.id ? queuedReceipt.binDir : undefined);
-	assertTrustedRestartBinDirEnvironment(options.env ?? process.env, trustedBinDir);
+	const matchingQueuedReceipt =
+		queuedReceipt?.id === options.id && queuedReceipt.state === "queued" ? queuedReceipt : undefined;
+	const env = options.env ?? process.env;
+	const trustedBinDir = options.binDir ?? matchingQueuedReceipt?.binDir;
+	const trustedLaunchAgentsDir = options.launchAgentsDir ?? matchingQueuedReceipt?.launchAgentsDir;
+	const trustedGjcVersion =
+		options.gjcVersionToPinAfterBrokerRestart ?? matchingQueuedReceipt?.gjcVersionToPinAfterBrokerRestart;
+	const trusted: TrustedRestartLaunchFields = {
+		...(trustedBinDir === undefined ? {} : { binDir: trustedBinDir }),
+		...(trustedLaunchAgentsDir === undefined ? {} : { launchAgentsDir: trustedLaunchAgentsDir }),
+		...(trustedGjcVersion === undefined ? {} : { gjcVersionToPinAfterBrokerRestart: trustedGjcVersion }),
+	};
+	assertTrustedRestartEnvironment("GAJAEWAY_BIN_DIR", env, trustedBinDir);
+	assertTrustedRestartEnvironment("GAJAEWAY_LAUNCH_AGENTS_DIR", env, trustedLaunchAgentsDir);
+	assertTrustedRestartEnvironment("GAJAEWAY_GJC_VERSION_TO_PIN", env, trustedGjcVersion);
+	const effectiveBinDir = trustedBinDir ?? env.GAJAEWAY_BIN_DIR;
+	const effectiveLaunchAgentsDir = trustedLaunchAgentsDir ?? env.GAJAEWAY_LAUNCH_AGENTS_DIR;
+	const effectiveGjcVersion = trustedGjcVersion ?? env.GAJAEWAY_GJC_VERSION_TO_PIN;
+	const effectiveOptions: RunRestartOptions = {
+		...options,
+		...(effectiveBinDir === undefined ? {} : { binDir: effectiveBinDir }),
+		...(effectiveLaunchAgentsDir === undefined ? {} : { launchAgentsDir: effectiveLaunchAgentsDir }),
+		...(effectiveGjcVersion === undefined ? {} : { gjcVersionToPinAfterBrokerRestart: effectiveGjcVersion }),
+	};
 	let lease: Lease;
 	try {
 		lease = await acquireLease(options.home, "update");
@@ -931,11 +973,12 @@ export async function runRestartStack(options: RunRestartOptions): Promise<Resta
 	const runContext: { cycleEligible: boolean } = { cycleEligible: false };
 	try {
 		receipt = await runRestartStackWithLease(
-			options,
+			effectiveOptions,
 			(drain, preparedReceipt) => {
 				preparedDrain = { lease: drain, receipt: preparedReceipt };
 			},
 			runContext,
+			trusted,
 		);
 		return receipt;
 	} finally {
@@ -1055,6 +1098,7 @@ async function runRestartStackWithLease(
 	options: RunRestartOptions,
 	onDrainPrepared: (drain: RestartDrainLease, receipt: RestartReceipt) => void,
 	runContext: { cycleEligible: boolean },
+	trusted: TrustedRestartLaunchFields,
 ): Promise<RestartReceipt> {
 	const platform = options.platform ?? currentPlatform();
 	const runner = options.runner ?? defaultCommandRunner;
@@ -1089,20 +1133,10 @@ async function runRestartStackWithLease(
 	const receipt =
 		existing?.id === options.id
 			? existing
-			: newReceipt(
-					options.id,
-					platform,
-					options.uid,
-					now(),
-					options.trigger ?? "manual",
-					skipBrokerUnit,
-					options.binDir,
-				);
-	const trustedReceiptBinDir = existing?.id === options.id ? existing.binDir : undefined;
+			: newReceipt(options.id, platform, options.uid, now(), options.trigger ?? "manual", skipBrokerUnit, trusted);
 	const deployedExecutable = await realpath(process.execPath).catch(() => undefined);
 	const installedBinDir =
 		options.binDir ??
-		trustedReceiptBinDir ??
 		env.GAJAEWAY_BIN_DIR ??
 		(deployedExecutable !== undefined && basename(deployedExecutable).startsWith("gajaeway")
 			? dirname(deployedExecutable)
@@ -1903,7 +1937,9 @@ export async function launchRestartStack(
 ): Promise<{ readonly receipt: RestartReceipt; readonly supervisorPid: number }> {
 	const platform = options.platform ?? currentPlatform();
 	const workerEnv = options.env ?? process.env;
-	assertTrustedRestartBinDirEnvironment(workerEnv, options.binDir);
+	assertTrustedRestartEnvironment("GAJAEWAY_BIN_DIR", workerEnv, options.binDir);
+	assertTrustedRestartEnvironment("GAJAEWAY_LAUNCH_AGENTS_DIR", workerEnv, options.launchAgentsDir);
+	assertTrustedRestartEnvironment("GAJAEWAY_GJC_VERSION_TO_PIN", workerEnv, options.gjcVersionToPinAfterBrokerRestart);
 	let servicesLease: Lease | undefined;
 	try {
 		if (!options.servicesLeaseHeld) servicesLease = await acquireLease(options.home, "services");
@@ -1917,7 +1953,13 @@ export async function launchRestartStack(
 			Date.now(),
 			options.trigger ?? "manual",
 			engineConfig.skipBrokerUnit,
-			options.binDir,
+			{
+				...(options.binDir === undefined ? {} : { binDir: options.binDir }),
+				...(options.launchAgentsDir === undefined ? {} : { launchAgentsDir: options.launchAgentsDir }),
+				...(options.gjcVersionToPinAfterBrokerRestart === undefined
+					? {}
+					: { gjcVersionToPinAfterBrokerRestart: options.gjcVersionToPinAfterBrokerRestart }),
+			},
 		);
 		await writeReceipt(options.home, receipt);
 		const worker = [...(options.worker ?? [...cliCommand(), "ops", "restart-stack"]), "--run", receipt.id];
