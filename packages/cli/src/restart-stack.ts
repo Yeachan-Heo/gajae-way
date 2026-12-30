@@ -248,6 +248,47 @@ function assertTrustedRestartEnvironment(
 	if (env[key] === undefined) return;
 	assertTrustedProjectEnvironment([key], env);
 }
+
+function restartRetryInstruction(trigger: RestartTrigger): string {
+	return trigger === "update"
+		? "run 'gajaeway update --force' from a clean service directory to retry"
+		: "run 'gajaeway ops restart-stack' from a clean service directory to retry";
+}
+
+/**
+ * A worker rejected its launch selectors before starting the restart transition.
+ * Preserve an observable terminal receipt instead of leaving it queued forever
+ * (which also blocks services repair and cannot be cleared by --recover).
+ */
+async function failRejectedQueuedReceipt(options: {
+	readonly home: string;
+	readonly id: string;
+	readonly now: () => number;
+	readonly error: unknown;
+}): Promise<Error> {
+	const message = options.error instanceof Error ? options.error.message : String(options.error);
+	let retry = restartRetryInstruction("manual");
+	try {
+		const queued = await readRestartReceipt(options.home);
+		if (queued?.id === options.id && queued.state === "queued") {
+			retry = restartRetryInstruction(queued.trigger);
+			queued.state = "failed";
+			queued.finishedAt = new Date(options.now()).toISOString();
+			queued.detail = `restart worker rejected launch selectors: ${message}; ${retry}`;
+			for (const step of queued.steps) step.result = "skipped";
+			await writeReceipt(options.home, queued);
+		}
+	} catch (reconcileError) {
+		console.error(
+			`failed to reconcile rejected queued restart receipt id=${options.id}: ${
+				reconcileError instanceof Error ? reconcileError.message : String(reconcileError)
+			}`,
+		);
+	}
+	return new Error(`restart-stack ${options.id} rejected launch selectors: ${message}; ${retry}`, {
+		cause: options.error,
+	});
+}
 const VERIFY_TIMEOUT_MS = 90_000;
 /**
  * Bounded post-restart ops.cycle gate settle window. The supervisor polls the
@@ -923,18 +964,36 @@ export async function runRestartStack(options: RunRestartOptions): Promise<Resta
 	const matchingQueuedReceipt =
 		queuedReceipt?.id === options.id && queuedReceipt.state === "queued" ? queuedReceipt : undefined;
 	const env = options.env ?? process.env;
-	const trustedBinDir = options.binDir ?? matchingQueuedReceipt?.binDir;
+	// Receipts written before launch selectors were persisted have no binDir. The
+	// base updater always forwarded its resolved binDir (and, for gjc engines, the
+	// trusted release pin) through the worker environment, overriding any project
+	// dotenv value; it never forwarded a launchAgentsDir selector.
+	const legacyUpdateReceipt = matchingQueuedReceipt?.trigger === "update" && matchingQueuedReceipt.binDir === undefined;
+	const trustedBinDir =
+		options.binDir ?? matchingQueuedReceipt?.binDir ?? (legacyUpdateReceipt ? env.GAJAEWAY_BIN_DIR : undefined);
 	const trustedLaunchAgentsDir = options.launchAgentsDir ?? matchingQueuedReceipt?.launchAgentsDir;
 	const trustedGjcVersion =
-		options.gjcVersionToPinAfterBrokerRestart ?? matchingQueuedReceipt?.gjcVersionToPinAfterBrokerRestart;
+		options.gjcVersionToPinAfterBrokerRestart ??
+		matchingQueuedReceipt?.gjcVersionToPinAfterBrokerRestart ??
+		(legacyUpdateReceipt ? env.GAJAEWAY_GJC_VERSION_TO_PIN : undefined);
 	const trusted: TrustedRestartLaunchFields = {
 		...(trustedBinDir === undefined ? {} : { binDir: trustedBinDir }),
 		...(trustedLaunchAgentsDir === undefined ? {} : { launchAgentsDir: trustedLaunchAgentsDir }),
 		...(trustedGjcVersion === undefined ? {} : { gjcVersionToPinAfterBrokerRestart: trustedGjcVersion }),
 	};
-	assertTrustedRestartEnvironment("GAJAEWAY_BIN_DIR", env, trustedBinDir);
-	assertTrustedRestartEnvironment("GAJAEWAY_LAUNCH_AGENTS_DIR", env, trustedLaunchAgentsDir);
-	assertTrustedRestartEnvironment("GAJAEWAY_GJC_VERSION_TO_PIN", env, trustedGjcVersion);
+	try {
+		assertTrustedRestartEnvironment("GAJAEWAY_BIN_DIR", env, trustedBinDir);
+		assertTrustedRestartEnvironment("GAJAEWAY_LAUNCH_AGENTS_DIR", env, trustedLaunchAgentsDir);
+		assertTrustedRestartEnvironment("GAJAEWAY_GJC_VERSION_TO_PIN", env, trustedGjcVersion);
+	} catch (error) {
+		const rejection = await failRejectedQueuedReceipt({
+			home: options.home,
+			id: options.id,
+			now: options.now ?? Date.now,
+			error,
+		});
+		throw rejection;
+	}
 	const effectiveBinDir = trustedBinDir ?? env.GAJAEWAY_BIN_DIR;
 	const effectiveLaunchAgentsDir = trustedLaunchAgentsDir ?? env.GAJAEWAY_LAUNCH_AGENTS_DIR;
 	const effectiveGjcVersion = trustedGjcVersion ?? env.GAJAEWAY_GJC_VERSION_TO_PIN;
@@ -1134,6 +1193,16 @@ async function runRestartStackWithLease(
 		existing?.id === options.id
 			? existing
 			: newReceipt(options.id, platform, options.uid, now(), options.trigger ?? "manual", skipBrokerUnit, trusted);
+	if (existing?.id === options.id) {
+		if (receipt.binDir === undefined && trusted.binDir !== undefined) receipt.binDir = trusted.binDir;
+		if (receipt.launchAgentsDir === undefined && trusted.launchAgentsDir !== undefined)
+			receipt.launchAgentsDir = trusted.launchAgentsDir;
+		if (
+			receipt.gjcVersionToPinAfterBrokerRestart === undefined &&
+			trusted.gjcVersionToPinAfterBrokerRestart !== undefined
+		)
+			receipt.gjcVersionToPinAfterBrokerRestart = trusted.gjcVersionToPinAfterBrokerRestart;
+	}
 	const deployedExecutable = await realpath(process.execPath).catch(() => undefined);
 	const installedBinDir =
 		options.binDir ??

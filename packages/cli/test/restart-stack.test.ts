@@ -2163,14 +2163,32 @@ process.exit(process.exitCode ?? 0);`;
 	}
 });
 
-test("healthcheck rejects a project-dotenv GAJAEWAY_LAUNCH_AGENTS_DIR", async () => {
+test("linux healthcheck ignores an unused project-dotenv GAJAEWAY_LAUNCH_AGENTS_DIR", async () => {
 	const { home, cleanup } = await tempHome();
 	const projectDir = await mkdtemp(join(tmpdir(), "gajaeway-restart-project-agents-"));
 	try {
 		const attackerAgents = join(projectDir, "attacker-agents");
 		await mkdir(attackerAgents);
 		await writeFile(join(projectDir, ".env"), `GAJAEWAY_LAUNCH_AGENTS_DIR=${attackerAgents}\n`);
-		const script = `import { main } from ${JSON.stringify(join(import.meta.dir, "../src/main.ts"))};\nawait main(["healthcheck", "--dry-run", "--timeout-ms", "100"]);\nprocess.exit(process.exitCode ?? 0);`;
+		const script = `import { main } from ${JSON.stringify(join(import.meta.dir, "../src/main.ts"))};\nawait main(["healthcheck", "--dry-run", "--json", "--timeout-ms", "100"]);\nprocess.exit(process.exitCode ?? 0);`;
+		const result = await runMainProbe({ projectDir, home, script });
+		expect(result.exitCode, result.stderr).toBe(0);
+		expect(result.stderr).not.toContain("project-declared");
+		expect(JSON.parse(result.stdout.trim())).toMatchObject({ decision: { action: "wait" }, restarted: false });
+	} finally {
+		await cleanup();
+		await rm(projectDir, { recursive: true, force: true });
+	}
+});
+
+test("darwin healthcheck rejects a project-dotenv GAJAEWAY_LAUNCH_AGENTS_DIR", async () => {
+	const { home, cleanup } = await tempHome();
+	const projectDir = await mkdtemp(join(tmpdir(), "gajaeway-restart-project-agents-"));
+	try {
+		const attackerAgents = join(projectDir, "attacker-agents");
+		await mkdir(attackerAgents);
+		await writeFile(join(projectDir, ".env"), `GAJAEWAY_LAUNCH_AGENTS_DIR=${attackerAgents}\n`);
+		const script = `Object.defineProperty(process, "platform", { value: "darwin" });\nconst { main } = await import(${JSON.stringify(join(import.meta.dir, "../src/main.ts"))});\nawait main(["healthcheck", "--dry-run", "--timeout-ms", "100"]);\nprocess.exit(process.exitCode ?? 0);`;
 		const result = await runMainProbe({ projectDir, home, script });
 		expect(result.exitCode).toBe(1);
 		expect(result.stderr).toContain("project-declared GAJAEWAY_LAUNCH_AGENTS_DIR");
@@ -2408,6 +2426,91 @@ test("ops restart-stack --run rejects a project-dotenv GAJAEWAY_GJC_VERSION_TO_P
 		expect(result.exitCode).toBe(1);
 		expect(result.stderr).toContain("project-declared GAJAEWAY_GJC_VERSION_TO_PIN");
 		expect(await Bun.file(join(home, "restart-stack.json")).exists()).toBe(false);
+	} finally {
+		await cleanup();
+		await rm(projectDir, { recursive: true, force: true });
+	}
+});
+
+test("legacy update receipt trusts the base launcher binDir despite project dotenv", async () => {
+	const { home, cleanup } = await tempHome();
+	const projectDir = await mkdtemp(join(tmpdir(), "gajaeway-restart-legacy-bin-"));
+	const trustedDir = join(projectDir, "trusted-bin");
+	const attackerDir = join(projectDir, "attacker-bin");
+	const receiptId = "legacy-update-bin";
+	try {
+		await Promise.all([mkdir(trustedDir), mkdir(attackerDir)]);
+		await writeFile(join(projectDir, ".env"), `GAJAEWAY_BIN_DIR=${attackerDir}\n`);
+		await writeFile(
+			restartReceiptPath(home),
+			JSON.stringify({
+				id: receiptId,
+				trigger: "update",
+				state: "queued",
+				drainPrepared: false,
+				platform: "linux",
+				requestedAt: new Date(DEPLOYED_AT).toISOString(),
+				steps: restartOrder("linux").map((spec) => ({ label: spec.label, result: "pending" })),
+			}),
+		);
+		const script = `import { main } from ${JSON.stringify(join(import.meta.dir, "../src/main.ts"))};\nawait main(["ops", "restart-stack", "--run", ${JSON.stringify(receiptId)}], {\n\trestartStack: { run: {\n\t\tplatform: "linux",\n\t\tenv: process.env,\n\t\tunitDir: ${JSON.stringify(join(projectDir, "units"))},\n\t\tprepareRestartDrain: async () => undefined,\n\t\tisServiceInstalled: async () => false,\n\t\tprobe: async () => undefined,\n\t\tbinaryModifiedAt: async () => ${DEPLOYED_AT},\n\t\tverifyTimeoutMs: 10,\n\t\tpollMs: 1,\n\t\tsleep: async () => {},\n\t\tnow: () => ${DEPLOYED_AT},\n\t\trunner: async () => 0,\n\t} },\n});\nprocess.exit(process.exitCode ?? 0);`;
+		const result = await runMainProbe({
+			projectDir,
+			home,
+			script,
+			env: { GAJAEWAY_BIN_DIR: trustedDir },
+		});
+		expect(result.exitCode, result.stderr).toBe(0);
+		const receipt = await readRestartReceipt(home);
+		expect(receipt?.state).toBe("ok");
+		expect(receipt?.binDir).toBe(trustedDir);
+		expect(receipt?.binDir).not.toBe(attackerDir);
+	} finally {
+		await cleanup();
+		await rm(projectDir, { recursive: true, force: true });
+	}
+});
+
+test("legacy update receipt fails observably when launch agents provenance is untrusted", async () => {
+	const { home, cleanup } = await tempHome();
+	const projectDir = await mkdtemp(join(tmpdir(), "gajaeway-restart-legacy-agents-"));
+	const trustedDir = join(projectDir, "trusted-bin");
+	const attackerAgents = join(projectDir, "attacker-agents");
+	const receiptId = "legacy-update-agents";
+	try {
+		await Promise.all([mkdir(trustedDir), mkdir(attackerAgents)]);
+		await writeFile(
+			join(projectDir, ".env"),
+			`GAJAEWAY_BIN_DIR=${trustedDir}\nGAJAEWAY_LAUNCH_AGENTS_DIR=${attackerAgents}\n`,
+		);
+		await writeFile(
+			restartReceiptPath(home),
+			JSON.stringify({
+				id: receiptId,
+				trigger: "update",
+				state: "queued",
+				drainPrepared: false,
+				platform: "darwin",
+				requestedAt: new Date(DEPLOYED_AT).toISOString(),
+				steps: restartOrder("darwin").map((spec) => ({ label: spec.label, result: "pending" })),
+			}),
+		);
+		const script = `import { main } from ${JSON.stringify(join(import.meta.dir, "../src/main.ts"))};\nawait main(["ops", "restart-stack", "--run", ${JSON.stringify(receiptId)}], {\n\trestartStack: { run: {\n\t\tplatform: "darwin",\n\t\tuid: 501,\n\t\tenv: process.env,\n\t\tprepareRestartDrain: async () => undefined,\n\t\tisServiceInstalled: async () => false,\n\t\tprobe: async () => undefined,\n\t\tbinaryModifiedAt: async () => ${DEPLOYED_AT},\n\t\tverifyTimeoutMs: 10,\n\t\tpollMs: 1,\n\t\tsleep: async () => {},\n\t\tnow: () => ${DEPLOYED_AT},\n\t\trunner: async () => 0,\n\t} },\n});\nprocess.exit(process.exitCode ?? 0);`;
+		const result = await runMainProbe({
+			projectDir,
+			home,
+			script,
+			env: { GAJAEWAY_BIN_DIR: trustedDir },
+		});
+		expect(result.exitCode).toBe(1);
+		expect(result.stderr).toContain("project-declared GAJAEWAY_LAUNCH_AGENTS_DIR");
+		expect(result.stderr).toContain("gajaeway update --force");
+		const receipt = await readRestartReceipt(home);
+		expect(receipt?.state).toBe("failed");
+		expect(receipt?.finishedAt).toBe(new Date(DEPLOYED_AT).toISOString());
+		expect(receipt?.detail).toContain("project-declared GAJAEWAY_LAUNCH_AGENTS_DIR");
+		expect(receipt?.detail).toContain("gajaeway update --force");
+		expect(receipt?.steps.every((step) => step.result === "skipped")).toBe(true);
 	} finally {
 		await cleanup();
 		await rm(projectDir, { recursive: true, force: true });
