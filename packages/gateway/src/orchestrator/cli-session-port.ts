@@ -475,6 +475,18 @@ async function fencePersistedCliProducer(
 	if (handle === undefined) {
 		const current = await context.processControl.inspect(pid);
 		if (current.outcome === "gone") return { outcome: "gone" };
+		if (current.outcome === "unreadable")
+			return { outcome: "unresolved", reason: `inspect_unreadable:${current.reason}` };
+		const currentIdentity = await persistedProducerIdentityMatches(engine, current.snapshot, record);
+		if (currentIdentity === "unreadable") return { outcome: "unresolved", reason: "identity_env_unreadable" };
+		if (currentIdentity === "unproven") return { outcome: "unresolved", reason: "identity_unproven" };
+		if (
+			currentIdentity === "mismatch" ||
+			current.snapshot.identity !== expected.identity ||
+			current.snapshot.command !== expected.command
+		) {
+			return { outcome: "gone" };
+		}
 		return { outcome: "unresolved", reason: "ownership_handle_unavailable" };
 	}
 	try {
@@ -2508,6 +2520,10 @@ export class CliSessionPort implements SessionPort {
 	): Promise<"terminated" | "gone" | "unresolved"> {
 		const pid = record.pid;
 		if (pid === undefined) return "gone";
+		// A reason from an earlier attempt must not outlive it: manual-stop guidance
+		// is only valid for a producer this attempt verified.
+		const previousReason = fence.unresolvedReason;
+		fence.unresolvedReason = undefined;
 		const initial = await this.#processControl.inspect(pid);
 		if (initial.outcome === "gone") return "gone";
 		if (initial.outcome === "unreadable") return "unresolved";
@@ -2531,8 +2547,24 @@ export class CliSessionPort implements SessionPort {
 		if (handle === undefined) {
 			const current = await this.#processControl.inspect(pid);
 			if (current.outcome === "gone") return "gone";
-			if (fence.unresolvedReason !== "ownership_handle_unavailable") {
-				fence.unresolvedReason = "ownership_handle_unavailable";
+			if (current.outcome === "unreadable") {
+				fence.unresolvedReason = `inspect_unreadable:${current.reason}`;
+				return "unresolved";
+			}
+			const currentIdentity = await this.#producerIdentityMatches(current.snapshot, record);
+			if (currentIdentity === "unreadable") {
+				fence.unresolvedReason = "identity_env_unreadable";
+				return "unresolved";
+			}
+			if (
+				currentIdentity === "mismatch" ||
+				current.snapshot.identity !== expected.identity ||
+				current.snapshot.command !== expected.command
+			) {
+				return "gone";
+			}
+			fence.unresolvedReason = "ownership_handle_unavailable";
+			if (previousReason !== "ownership_handle_unavailable") {
 				const line = `${this.#engine}_producer_fence_unresolved session=${fence.sessionId} pid=${pid} reason=ownership_handle_unavailable; stop pid ${pid} manually`;
 				if (this.#log) this.#log(line);
 				else console.error(line);

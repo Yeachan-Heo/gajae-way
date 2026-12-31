@@ -539,6 +539,72 @@ test("cutover refuses the switch without signalling when a producer ownership ha
 	expect(await readSnapshot(f.layout.db)).toEqual(before);
 });
 
+test("cutover treats a no-handle PID reuse snapshot mismatch as gone", async () => {
+	const variants = [
+		{
+			name: "identity",
+			identity: "9101:reused",
+			command: "/usr/local/bin/agy --input-format stream-json --output-format stream-json",
+			token: "prior-producer-token",
+		},
+		{
+			name: "command",
+			identity: "9101:start",
+			command: "/usr/bin/unrelated-workload",
+			token: "prior-producer-token",
+		},
+		{
+			name: "producer token",
+			identity: "9101:start",
+			command: "/usr/local/bin/agy --input-format stream-json --output-format stream-json",
+			token: "replacement-token",
+		},
+	];
+	const log = console.log;
+	const info = console.info;
+	console.log = () => {};
+	console.info = () => {};
+	try {
+		for (const variant of variants) {
+			const f = await priorProducerFixture();
+			let inspections = 0;
+			const control: CliProcessControl = {
+				async inspect(pid): Promise<CliProducerInspection> {
+					if (pid !== 9101) return { outcome: "gone" };
+					inspections += 1;
+					const reused = inspections > 1;
+					return {
+						outcome: "live",
+						snapshot: {
+							identity: reused ? variant.identity : "9101:start",
+							command: reused
+								? variant.command
+								: "/usr/local/bin/agy --input-format stream-json --output-format stream-json",
+							async env(name) {
+								if (name !== "GAJAEWAY_AGY_PRODUCER_TOKEN") return { outcome: "absent" };
+								return { outcome: "found", value: reused ? variant.token : "prior-producer-token" };
+							},
+						},
+					};
+				},
+				openOwnershipHandle() {
+					return undefined;
+				},
+			};
+			const code = await runCutover({
+				config: f.config,
+				agentDir: f.targetState,
+				processControl: control,
+			});
+			expect(code, variant.name).toBe(0);
+			expect(inspections, variant.name).toBe(2);
+		}
+	} finally {
+		console.log = log;
+		console.info = info;
+	}
+});
+
 test("cutover signals through a bound ownership handle across PID reuse", async () => {
 	const f = await priorProducerFixture();
 	const oldProducer = { live: true, signals: [] as Array<"SIGTERM" | "SIGKILL"> };
