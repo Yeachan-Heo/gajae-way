@@ -854,6 +854,11 @@ export interface RecoveryOutcome {
 	 * discarded). Stays before the first `hold` so an ambiguous message can be revisited.
 	 */
 	readonly advancedTo: string;
+	/**
+	 * Set when a `hold` kept `advancedTo` back: how far the run got otherwise. A caller that
+	 * retries passes it back so a page-bounded run does not rewalk the same pages forever.
+	 */
+	readonly resumeFrom?: string;
 	readonly delivered: number;
 	/** Messages already acknowledged by an earlier live or recovery attempt. */
 	readonly duplicates: number;
@@ -878,6 +883,8 @@ export interface RecoveryOutcome {
 
 export interface RecoveryOptions {
 	readonly cursor?: string;
+	/** Progress past an earlier `hold`: scanning starts here while `cursor` stays the durable position. */
+	readonly resumeFrom?: string;
 	readonly nowMs: number;
 	readonly pageLimit?: number;
 	readonly maxPages?: number;
@@ -939,14 +946,15 @@ export async function recoverConversation(
 	const maxPages = options.maxPages ?? RECOVERY_MAX_PAGES;
 	const uniformLimit = options.uniformFailureLimit ?? RECOVERY_UNIFORM_FAILURE_LIMIT;
 	const skipEmpty = options.skipEmptyContent ?? true;
-	let cursor = options.cursor ?? snowflakeFromTimestamp(options.nowMs - RECOVERY_BOOTSTRAP_LOOKBACK_MS);
+	const start = options.cursor ?? snowflakeFromTimestamp(options.nowMs - RECOVERY_BOOTSTRAP_LOOKBACK_MS);
+	let cursor = options.resumeFrom ?? start;
 	// The durable cursor stays behind held candidates. The scan cursor still advances through
 	// the fetched window so one blocked tail message cannot make every later page refetch the
 	// already-processed prefix in the same pass.
 	let scanCursor = cursor;
-	// A held message (ambiguous disposition) freezes the durable cursor even when later
-	// messages in the same pass succeed.
-	let cursorHeld = false;
+	// A `hold` freezes the durable position here while `cursor` keeps tracking progress.
+	let holdAt = options.resumeFrom === undefined ? undefined : start;
+	const position = () => (holdAt === undefined ? { advancedTo: cursor } : { advancedTo: holdAt, resumeFrom: cursor });
 	let delivered = 0;
 	let duplicates = 0;
 	let skipped = 0;
@@ -969,7 +977,7 @@ export async function recoverConversation(
 			fetched = await channel.messages.fetch({ after: scanCursor, limit: pageLimit });
 		} catch (error) {
 			return {
-				advancedTo: cursor,
+				...position(),
 				delivered,
 				duplicates,
 				skipped,
@@ -993,7 +1001,7 @@ export async function recoverConversation(
 			// A broken/repeated page must not spin until the bound while pretending to
 			// make progress. Leave the cursor unchanged so the next reconnect retries it.
 			return {
-				advancedTo: cursor,
+				...position(),
 				delivered,
 				duplicates,
 				skipped,
@@ -1010,7 +1018,7 @@ export async function recoverConversation(
 		});
 		if (batch.length === 0) {
 			return {
-				advancedTo: cursor,
+				...position(),
 				delivered,
 				duplicates,
 				skipped,
@@ -1024,7 +1032,7 @@ export async function recoverConversation(
 			if (skipEmpty && message.content.trim() === "") {
 				// Thread starters / system entries carry no text: skip without a send. This is
 				// not delivery evidence, so it cannot justify a held discard: keep holding.
-				if (held.size === 0 && !cursorHeld) cursor = message.id;
+				if (held.size === 0) cursor = message.id;
 				scanCursor = message.id;
 				skipped++;
 				continue;
@@ -1032,7 +1040,7 @@ export async function recoverConversation(
 			const verdict = await options.deliver(message);
 			if (verdict === "unavailable") {
 				return {
-					advancedTo: cursor,
+					...position(),
 					delivered,
 					duplicates,
 					skipped,
@@ -1050,7 +1058,7 @@ export async function recoverConversation(
 					// fresh ack in between: that is a write-path problem, not a payload problem.
 					// Drop the held candidates without discarding and leave the cursor alone.
 					return {
-						advancedTo: cursor,
+						...position(),
 						delivered,
 						duplicates,
 						skipped,
@@ -1066,7 +1074,8 @@ export async function recoverConversation(
 				// Ambiguous disposition: the in-pass scan continues so newer messages are not
 				// blocked, but the durable cursor never advances past this id.
 				scanCursor = message.id;
-				cursorHeld = true;
+				holdAt ??= cursor;
+				if (held.size === 0) cursor = message.id;
 				skipped++;
 				continue;
 			}
@@ -1077,7 +1086,7 @@ export async function recoverConversation(
 				// id. Held candidates keep being held and the durable cursor stays behind them,
 				// but the in-pass scan moves forward so later pages do not refetch this prefix.
 				scanCursor = message.id;
-				if (held.size === 0 && !cursorHeld) cursor = message.id;
+				if (held.size === 0) cursor = message.id;
 				if (verdict === "duplicate") duplicates++;
 				else skipped++;
 				continue;
@@ -1089,13 +1098,13 @@ export async function recoverConversation(
 			// put an id in `held` and then land it on a later attempt.
 			held.delete(message.id);
 			commitHeld();
-			if (!cursorHeld) cursor = message.id;
+			cursor = message.id;
 			scanCursor = message.id;
 			delivered++;
 		}
 		if (batch.length < pageLimit) {
 			return {
-				advancedTo: cursor,
+				...position(),
 				delivered,
 				duplicates,
 				skipped,
@@ -1107,7 +1116,7 @@ export async function recoverConversation(
 		}
 	}
 	return {
-		advancedTo: cursor,
+		...position(),
 		delivered,
 		duplicates,
 		skipped,

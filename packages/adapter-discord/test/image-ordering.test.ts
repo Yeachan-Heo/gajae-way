@@ -9553,6 +9553,67 @@ test("an unresolved legacy ACK does not block newer messages in its conversation
 	}
 }, 15_000);
 
+test("an unresolved legacy ACK does not strand messages beyond the recovery page bound", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-legacy-unresolved-pages-"));
+	const cleanupTimers = trackTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const channelId = "legacy-unresolved-pages-dm";
+	const now = Date.now();
+	const watermark = snowflakeFromTimestamp(now - 3_600_000);
+	const ids = Array.from({ length: 620 }, (_, index) => snowflakeFromTimestamp(now - 3_000_000 + index * 1_000));
+	const heldId = ids[0] as string;
+	const history = ids.map((id) => dmMessage(id, channelId, id === heldId));
+	const requests: Array<{ verb: string; params: any }> = [];
+	try {
+		const { gatewayDbIdentity: _identity, ...base } = emptyCursors();
+		await saveRecoveryCursors(cursorPath, {
+			...base,
+			recoveredThrough: { [channelId]: watermark },
+			knownDms: { [channelId]: { lastSeenAt: new Date(now).toISOString(), seq: 1 } },
+			acknowledged: { [heldId]: { seq: 2 } },
+			sequence: 2,
+		});
+		const adapter = gateway(
+			cursorPath,
+			async () => ({
+				messages: {
+					fetch: async (query: unknown) => {
+						const single = singleFetchId(query);
+						if (single !== undefined) return history.find((message) => message.id === single);
+						const after = historyAfter(query) ?? "0";
+						return history.filter((message) => BigInt(message.id) > BigInt(after)).slice(0, 100);
+					},
+				},
+			}),
+			requests,
+			{},
+			async (verb) => {
+				if (verb === "gateway.status") return { database: { identity: "restored-db" } };
+				if (verb === "gateway.adapterRecovery") return { recorded: true, acceptedMessageIds: [] };
+				if (verb !== "chat.send") return { engaged: false, turnId: null };
+				return { engaged: true, turnId: "turn-paged" };
+			},
+			async () => ({ images: [image], notice: "" }),
+			true,
+			"unused-socket",
+			async () => {},
+			undefined,
+			undefined,
+			["chat.thread-root-reconcile", "gateway.adapterRecovery.inboundEvidence"],
+		);
+		await bounded(adapter.recoverMissedMessages());
+		await bounded(adapter.recoverMissedMessages());
+		await adapter.cursorsFlushed;
+		const sent = requests.filter((entry) => entry.verb === "chat.send").map((entry) => entry.params.messageId);
+		expect(sent).toEqual(ids.slice(1));
+		const cursors = await loadRecoveryCursors(cursorPath);
+		expect(snowflakeIsAfter(heldId, cursors.recoveredThrough[channelId] as string)).toBe(true);
+	} finally {
+		cleanupTimers();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 30_000);
+
 test("restarted ingress waits for an unfinished declined-image context repair", async () => {
 	const home = await mkdtemp(join(tmpdir(), "discord-declined-pending-restart-"));
 	const cleanupTimers = trackTimers();

@@ -2483,6 +2483,11 @@ export class ReconnectingGateway {
 	 * barriers; a readable probe lifts this before any retryable send can fail.
 	 */
 	readonly #quarantinedRecoveryTargets = new Set<string>();
+	/**
+	 * Progress of page-bounded recovery past a held message, per conversation. In memory only:
+	 * a restart rewalks from the durable cursor, and the gateway dedupes what it already has.
+	 */
+	readonly #heldRecoveryScans = new Map<string, { readonly cursor: string; readonly resumeFrom: string }>();
 	#recoverableIds = new Set<string>();
 	#appOwnerIds: readonly string[] | undefined;
 	/** Set once a gateway connection has been established at least once. */
@@ -6032,8 +6037,10 @@ export class ReconnectingGateway {
 			if (!passCurrent()) return { incomplete: true, threadIds, discoveryComplete: discovery.complete };
 		}
 		if (!passCurrent()) return { incomplete: true, threadIds, discoveryComplete: discovery.complete };
+		const heldScan = this.#heldRecoveryScans.get(channelId);
 		const outcome = await recoverConversation(fetched, {
 			cursor: before,
+			resumeFrom: heldScan?.cursor === before ? heldScan.resumeFrom : undefined,
 			nowMs,
 			// Attachment-only image messages have empty content but still need to
 			// reach deliver so their native bytes are recovered with the turn.
@@ -6074,6 +6081,9 @@ export class ReconnectingGateway {
 		// dead-letter record is written before the cursor moves and is idempotent per message
 		// id, so the replay cannot double-count a discard.
 		this.advanceRecovered(channelId, outcome.advancedTo);
+		if (outcome.resumeFrom !== undefined && (outcome.truncated || outcome.failed))
+			this.#heldRecoveryScans.set(channelId, { cursor: outcome.advancedTo, resumeFrom: outcome.resumeFrom });
+		else this.#heldRecoveryScans.delete(channelId);
 		if (outcome.fetchError) {
 			// A conversation the bot cannot read must not drive the 60s pass loop forever:
 			// quarantine it under the same bound the channel-fetch path uses, so healthy
@@ -6623,6 +6633,7 @@ export class ReconnectingGateway {
 			this.#imageGeneration++;
 			this.#imageDone.clear();
 			this.#inbound.resetAcknowledged();
+			this.#heldRecoveryScans.clear();
 			const floor = snowflakeFromTimestamp(Date.now() - IMAGE_REPLAY_RETENTION_MS);
 			next = {
 				...latest,
@@ -6886,7 +6897,11 @@ export class ReconnectingGateway {
 				unresolvedRemains = true;
 			}
 		}
-		if (changed) this.persist({ ...latest, acknowledged });
+		if (changed) {
+			// A resolved hold may now be replayable, so walk from the durable cursor again.
+			this.#heldRecoveryScans.clear();
+			this.persist({ ...latest, acknowledged });
+		}
 		if (unresolvedRemains) {
 			for (const [id, entry] of Object.entries(acknowledged)) {
 				if (entry.legacyUnresolved === true) this.skipUnresolvedLegacyAck(id);
