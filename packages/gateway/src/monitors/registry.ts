@@ -825,12 +825,13 @@ export class MonitorRegistry {
 				`${PRE_AUTHOR_META_PREFIX}\uffff`,
 			)) {
 				const monitorId = key.slice(PRE_AUTHOR_META_PREFIX.length);
-				const currentFingerprint = this.#database.monitors.preAuthorConfigFingerprint(monitorId);
-				if (!currentFingerprint) {
+				const binding = this.#database.monitors.preAuthorMonitorBinding(monitorId);
+				if (!binding) {
 					this.#database.core.metaDelete(key);
 					clearPreAuthorEventProofs(this.#database.core, monitorId);
 					continue;
 				}
+				const currentFingerprint = binding.configFingerprint;
 				const state = readPreAuthorState(this.#database.core, monitorId);
 				if (state.configFingerprint !== currentFingerprint) {
 					if (
@@ -856,12 +857,18 @@ export class MonitorRegistry {
 				}
 				const monitorId = rest.slice(0, sep);
 				const eventId = rest.slice(sep + 1);
-				if (!eventId || !this.#database.monitors.preAuthorConfigFingerprint(monitorId)) {
+				const binding = eventId ? this.#database.monitors.preAuthorMonitorBinding(monitorId) : undefined;
+				if (!binding) {
 					this.#database.core.metaDelete(key);
 					continue;
 				}
 				const parsedProof = readPreAuthorEventProof(this.#database.core, monitorId, eventId);
-				if (!parsedProof || readPreAuthorState(this.#database.core, monitorId).epoch !== parsedProof.epoch) {
+				if (
+					!parsedProof ||
+					readPreAuthorState(this.#database.core, monitorId).epoch !== parsedProof.epoch ||
+					parsedProof.eventType !== binding.eventType ||
+					parsedProof.configFingerprint !== binding.configFingerprint
+				) {
 					this.#database.core.metaDelete(key);
 				}
 			}
@@ -874,16 +881,20 @@ export class MonitorRegistry {
 		complete: boolean,
 		detail: ScriptRunDetail,
 		nowIso: string,
+		expectedEventType?: string,
 	): PreAuthorEvaluation {
 		return this.#database.transaction(() => {
-			const configFingerprint = this.#database.monitors.preAuthorConfigFingerprint(monitorId);
-			if (!configFingerprint) throw new Error(`monitor ${monitorId} does not have preAuthorCheck json-v1 enabled`);
+			const binding = this.#database.monitors.preAuthorMonitorBinding(monitorId);
+			if (!binding) throw new Error(`monitor ${monitorId} does not have preAuthorCheck json-v1 enabled`);
+			if (expectedEventType !== undefined && binding.eventType !== expectedEventType)
+				throw new Error(`stale pre-author eventType ${expectedEventType} for monitor ${monitorId}`);
 			const prior = readPreAuthorState(this.#database.core, monitorId);
 			const hasUnresolvedBacklog =
 				this.#database.monitors.hasOpenEvents(monitorId) || this.#database.monitors.hasUnresolvedCoverageGap(monitorId);
 			const evaluation = evaluateScriptPreAuthorCheck(
 				monitorId,
-				configFingerprint,
+				binding.eventType,
+				binding.configFingerprint,
 				stdout,
 				complete,
 				detail,

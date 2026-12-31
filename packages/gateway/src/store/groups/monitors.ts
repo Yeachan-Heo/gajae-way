@@ -9,11 +9,12 @@ import {
 	type ProtocolFailureReason,
 } from "@gajae-gateway/protocol";
 import {
-	computePreAuthorConfigFingerprint,
 	deletePreAuthorEventProof,
+	type PreAuthorMonitorBinding,
 	preAuthorStateKey,
 	readPreAuthorState,
 	recordPreAuthorSettlement,
+	resolvePreAuthorMonitorBinding,
 	toPreAuthorDiagnostic,
 } from "../../monitors/pre-author-check";
 import type { GroupDb, StoreCore } from "../core";
@@ -524,19 +525,31 @@ export class MonitorsGroup {
 		saveCoverage(this.#core, event.monitor_id, state);
 	}
 
-	preAuthorConfigFingerprint(monitorId: string): string | undefined {
+	preAuthorMonitorBinding(monitorId: string): PreAuthorMonitorBinding | undefined {
 		const row = this.row(monitorId);
 		if (!row) return undefined;
-		return computePreAuthorConfigFingerprint(this.#core, row);
+		return resolvePreAuthorMonitorBinding(this.#core, row);
+	}
+
+	preAuthorConfigFingerprint(monitorId: string): string | undefined {
+		return this.preAuthorMonitorBinding(monitorId)?.configFingerprint;
 	}
 
 	#recordPreAuthorSettlement(tx: WriteTx, eventId: string, nowIso = new Date().toISOString()): void {
 		const row = this.#db
-			.prepare("SELECT monitor_id FROM monitor_events WHERE event_id = ?")
-			.getWithWrite(tx, eventId) as { monitor_id: string } | null;
+			.prepare("SELECT monitor_id, event_type FROM monitor_events WHERE event_id = ?")
+			.getWithWrite(tx, eventId) as { monitor_id: string; event_type: string } | null;
 		if (!row) return;
-		const currentFingerprint = this.preAuthorConfigFingerprint(row.monitor_id);
-		recordPreAuthorSettlement(this.#core, row.monitor_id, eventId, currentFingerprint, nowIso);
+		const binding = this.preAuthorMonitorBinding(row.monitor_id);
+		recordPreAuthorSettlement(
+			this.#core,
+			row.monitor_id,
+			eventId,
+			row.event_type,
+			binding?.eventType,
+			binding?.configFingerprint,
+			nowIso,
+		);
 	}
 
 	#deletePreAuthorEventProof(tx: WriteTx, eventId: string): void {

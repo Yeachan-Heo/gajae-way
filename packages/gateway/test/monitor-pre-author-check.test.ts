@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync } from "node:fs";
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -441,13 +442,15 @@ esac`,
 		// A stale settlement from epoch 0 cannot re-populate processedRevision in epoch 1.
 		const staleEventId = "stale-evt";
 		savePreAuthorEventProof(db.core, staleEventId, retry.proof);
-		const currentFingerprint = db.monitors.preAuthorConfigFingerprint(monitor.monitorId);
+		const binding = db.monitors.preAuthorMonitorBinding(monitor.monitorId);
 		const staleCommitted = db.transaction(() =>
 			recordPreAuthorSettlement(
 				db.core,
 				monitor.monitorId,
 				staleEventId,
-				currentFingerprint,
+				"source.changed",
+				binding?.eventType,
+				binding?.configFingerprint,
 				"2026-12-31T00:02:30.000Z",
 			),
 		);
@@ -574,6 +577,7 @@ esac`,
 
 	test("evaluator rejects truncated output, control chars, and every blocker flag without skipping", () => {
 		const monitorId = "monitor-unit";
+		const eventType = "source.changed";
 		const configFingerprint = "fp-1";
 		const settledState = {
 			epoch: 0,
@@ -586,6 +590,7 @@ esac`,
 		const ok = { exitCode: 0, expired: false, truncated: false };
 		const truncated = evaluateScriptPreAuthorCheck(
 			monitorId,
+			eventType,
 			configFingerprint,
 			completeObservation("rev-1"),
 			false,
@@ -606,6 +611,7 @@ esac`,
 		] as const) {
 			const res = evaluateScriptPreAuthorCheck(
 				monitorId,
+				eventType,
 				configFingerprint,
 				completeObservation("rev-1", overrides),
 				true,
@@ -622,13 +628,42 @@ esac`,
 			}
 		}
 
-		const controlChar = evaluateScriptPreAuthorCheck(
+		for (const badToken of ["rev\n1", "rev\u202E1", "rev\u20661", "rev\u00851", "rev\u20281", "rev\u20291"]) {
+			const res = evaluateScriptPreAuthorCheck(
+				monitorId,
+				eventType,
+				configFingerprint,
+				JSON.stringify({
+					kind: "complete",
+					revision: badToken,
+					proofRef: "proof-1",
+					coverage: "all-inputs",
+					pendingDecision: false,
+					dueFollowUp: false,
+					timeDependent: false,
+					coverageGap: false,
+				}),
+				true,
+				ok,
+				settledState,
+				false,
+				"2026-12-31T00:00:00.000Z",
+			);
+			expect(res.kind).toBe("admit");
+			if (res.kind === "admit") {
+				expect((res.payload.preAuthorCheck as { reason?: string }).reason).toBe("invalid_proof");
+				expect(res.nextState.lastObservation?.revision).toBeUndefined();
+			}
+		}
+
+		const badProofRef = evaluateScriptPreAuthorCheck(
 			monitorId,
+			eventType,
 			configFingerprint,
 			JSON.stringify({
 				kind: "complete",
-				revision: "rev\n1",
-				proofRef: "proof-1",
+				revision: "rev-2",
+				proofRef: "proof\u202Eref",
 				coverage: "all-inputs",
 				pendingDecision: false,
 				dueFollowUp: false,
@@ -641,10 +676,61 @@ esac`,
 			false,
 			"2026-12-31T00:00:00.000Z",
 		);
-		expect(controlChar.kind).toBe("admit");
-		if (controlChar.kind === "admit") {
-			expect((controlChar.payload.preAuthorCheck as { reason?: string }).reason).toBe("invalid_proof");
+		expect(badProofRef.kind).toBe("admit");
+		if (badProofRef.kind === "admit") {
+			expect((badProofRef.payload.preAuthorCheck as { reason?: string }).reason).toBe("invalid_proof");
+			expect(badProofRef.nextState.lastObservation?.proofRef).toBeUndefined();
 		}
+
+		const unsafeReason = evaluateScriptPreAuthorCheck(
+			monitorId,
+			eventType,
+			configFingerprint,
+			JSON.stringify({
+				kind: "unknown",
+				reason: "bad\u202Espoof\u202C\u2028line2\u0085",
+			}),
+			true,
+			ok,
+			settledState,
+			false,
+			"2026-12-31T00:00:00.000Z",
+		);
+		expect(unsafeReason.kind).toBe("admit");
+		if (unsafeReason.kind === "admit") {
+			expect((unsafeReason.payload.preAuthorCheck as { reason?: string }).reason).toBe("badspoof line2");
+			expect(unsafeReason.nextState.lastObservation?.reason).toBe("badspoof line2");
+		}
+	});
+
+	test("readPreAuthorState strips or drops unsafe Unicode controls from persisted lastObservation", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-precheck-sanitize-"));
+		const scriptRoot = await mkdtemp(join(tmpdir(), "gajaeway-precheck-sanitize-scripts-"));
+		tempDirs.push(home, scriptRoot);
+
+		const db = await Store.open(makeConfig(home, scriptRoot).dbPath);
+		activeStops.push(() => db.close());
+		db.core.metaSet(
+			preAuthorStateKey("monitor-tampered"),
+			JSON.stringify({
+				epoch: 0,
+				lastAdmittedSequence: 0,
+				skippedTotal: 0,
+				lastObservation: {
+					observedAt: "2026-12-31T00:00:00.000Z",
+					outcome: "fallback",
+					revision: "rev\u202Espoof",
+					proofRef: "proof\u2029spoof",
+					reason: "bad\u202Espoof\u202C\u2028line2\u0085",
+				},
+			}),
+		);
+		const read = readPreAuthorState(db.core, "monitor-tampered");
+		expect(read.lastObservation).toEqual({
+			observedAt: "2026-12-31T00:00:00.000Z",
+			outcome: "fallback",
+			reason: "badspoof line2",
+		});
 	});
 
 	test("out-of-order settlement never rolls processedRevision backward", async () => {
@@ -689,14 +775,16 @@ esac`,
 
 		savePreAuthorEventProof(db.core, "event-rev-1", first.proof);
 		savePreAuthorEventProof(db.core, "event-rev-2", second.proof);
-		const currentFingerprint = db.monitors.preAuthorConfigFingerprint(monitor.monitorId);
+		const binding = db.monitors.preAuthorMonitorBinding(monitor.monitorId);
 
 		const settledSecond = db.transaction(() =>
 			recordPreAuthorSettlement(
 				db.core,
 				monitor.monitorId,
 				"event-rev-2",
-				currentFingerprint,
+				"source.changed",
+				binding?.eventType,
+				binding?.configFingerprint,
 				"2026-12-31T00:00:02.000Z",
 			),
 		);
@@ -708,7 +796,9 @@ esac`,
 				db.core,
 				monitor.monitorId,
 				"event-rev-1",
-				currentFingerprint,
+				"source.changed",
+				binding?.eventType,
+				binding?.configFingerprint,
 				"2026-12-31T00:00:03.000Z",
 			),
 		);
@@ -721,10 +811,15 @@ esac`,
 		const scriptRoot = await mkdtemp(join(tmpdir(), "gajaeway-precheck-cancel-scripts-"));
 		tempDirs.push(home, scriptRoot);
 
+		const startedFile = join(home, "started");
+		const completedFile = join(home, "completed");
 		const scriptPath = await makeTempScript(
 			scriptRoot,
 			"slow.sh",
-			`sleep 2\nprintf '%s' '${completeObservation("rev-late")}'`,
+			`printf started > "${startedFile}"
+sleep 1 >/dev/null
+printf completed > "${completedFile}"
+printf '%s' '${completeObservation("rev-late")}'`,
 		);
 		const config = makeConfig(home, scriptRoot);
 		const db = await Store.open(config.dbPath);
@@ -751,13 +846,128 @@ esac`,
 		const runtime = new MonitorRuntime(config, registry, propagator);
 
 		await runtime.start();
-		await Bun.sleep(60);
+		await waitFor(() => (existsSync(startedFile) ? true : undefined), "in-flight script started");
 		await runtime.stop();
-		await Bun.sleep(100);
+		await Bun.sleep(1_300);
 
+		expect(existsSync(startedFile)).toBe(true);
+		expect(existsSync(completedFile)).toBe(false);
 		expect(submitted).toBe(0);
 		expect(db.monitors.preAuthorDiagnostic(monitor.monitorId)).toBeUndefined();
-	});
+	}, 10_000);
+
+	test("stale script callback after eventTypes update cannot evaluate, submit, or settle under obsolete eventType", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-precheck-eventtype-"));
+		const scriptRoot = await mkdtemp(join(tmpdir(), "gajaeway-precheck-eventtype-scripts-"));
+		tempDirs.push(home, scriptRoot);
+
+		const startedFile = join(home, "started");
+		const releaseFile = join(home, "release");
+		const doneFile = join(home, "done");
+		const scriptPath = await makeTempScript(
+			scriptRoot,
+			"gated.sh",
+			`printf started > "${startedFile}"
+while [ ! -f "${releaseFile}" ]; do sleep 0.05 >/dev/null; done
+printf '%s' '${completeObservation("rev-stale")}'
+printf done > "${doneFile}"`,
+		);
+		const config = makeConfig(home, scriptRoot);
+		const db = await Store.open(config.dbPath);
+		activeStops.push(() => db.close());
+
+		const submitted: Array<{ eventType: string; payload: unknown; proof: unknown }> = [];
+		const registry = new MonitorRegistry(db);
+		const monitor = registry.add({
+			name: "eventtype-precheck",
+			trigger: { kind: "script", command: [scriptPath], intervalMs: 60_000, preAuthorCheck: "json-v1" },
+			eventTypes: ["source.v1"],
+			publication: { kind: "none" },
+		});
+		const propagator = {
+			submit: (eventType: string, payload: unknown) => {
+				submitted.push({ eventType, payload, proof: undefined });
+				return crypto.randomUUID();
+			},
+			submitPreAuthor: (_monitorId: string, eventType: string, payload: unknown, proof: unknown) => {
+				submitted.push({ eventType, payload, proof });
+				return crypto.randomUUID();
+			},
+		} as unknown as MonitorPropagator;
+		const runtime = new MonitorRuntime(config, registry, propagator);
+		activeStops.push(() => runtime.stop());
+
+		// Part A: update eventTypes while the old source.v1 script run is still in flight.
+		await runtime.start();
+		await waitFor(() => (existsSync(startedFile) ? true : undefined), "gated script started");
+		registry.update({ monitorId: monitor.monitorId, eventTypes: ["source.v2"] });
+		await writeFile(releaseFile, "go", "utf8");
+		await waitFor(() => (existsSync(doneFile) ? true : undefined), "gated script exited");
+		await Bun.sleep(150);
+
+		expect(submitted).toEqual([]);
+		expect(db.monitors.preAuthorDiagnostic(monitor.monitorId)).toBeUndefined();
+		await runtime.stop();
+
+		// Part B: settlement validates proof eventType against both event row and current monitor binding.
+		const evalV2 = registry.evaluateScriptPreAuthor(
+			monitor.monitorId,
+			completeObservation("rev-stale"),
+			true,
+			{ exitCode: 0, expired: false, truncated: false },
+			"2026-12-31T04:00:00.000Z",
+			"source.v2",
+		);
+		expect(evalV2.kind).toBe("admit");
+		if (evalV2.kind !== "admit" || evalV2.outcome !== "changed") throw new Error("expected changed admit");
+		expect(evalV2.proof.eventType).toBe("source.v2");
+
+		const binding = db.monitors.preAuthorMonitorBinding(monitor.monitorId);
+		savePreAuthorEventProof(db.core, "evt-row-mismatch", evalV2.proof);
+		const rowMismatch = db.transaction(() =>
+			recordPreAuthorSettlement(
+				db.core,
+				monitor.monitorId,
+				"evt-row-mismatch",
+				"source.v1",
+				binding?.eventType,
+				binding?.configFingerprint,
+				"2026-12-31T04:00:01.000Z",
+			),
+		);
+		expect(rowMismatch).toBe(false);
+		expect(db.monitors.preAuthorDiagnostic(monitor.monitorId)?.processedRevision).toBeUndefined();
+
+		savePreAuthorEventProof(db.core, "evt-proof-v1", { ...evalV2.proof, eventType: "source.v1" });
+		const proofMismatch = db.transaction(() =>
+			recordPreAuthorSettlement(
+				db.core,
+				monitor.monitorId,
+				"evt-proof-v1",
+				"source.v1",
+				binding?.eventType,
+				binding?.configFingerprint,
+				"2026-12-31T04:00:02.000Z",
+			),
+		);
+		expect(proofMismatch).toBe(false);
+		expect(db.monitors.preAuthorDiagnostic(monitor.monitorId)?.processedRevision).toBeUndefined();
+
+		savePreAuthorEventProof(db.core, "evt-valid-v2", evalV2.proof);
+		const validSettlement = db.transaction(() =>
+			recordPreAuthorSettlement(
+				db.core,
+				monitor.monitorId,
+				"evt-valid-v2",
+				"source.v2",
+				binding?.eventType,
+				binding?.configFingerprint,
+				"2026-12-31T04:00:03.000Z",
+			),
+		);
+		expect(validSettlement).toBe(true);
+		expect(db.monitors.preAuthorDiagnostic(monitor.monitorId)?.processedRevision).toBe("rev-stale");
+	}, 10_000);
 
 	test("monitor.test rejects reserved preAuthorCheck and forged payloads cannot poison the checkpoint", async () => {
 		const home = await mkdtemp(join(tmpdir(), "gajaeway-precheck-poison-"));

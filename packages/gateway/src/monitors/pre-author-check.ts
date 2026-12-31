@@ -14,6 +14,9 @@ export const preAuthorProofKey = (monitorId: string, eventId: string): string =>
 
 const MAX_TOKEN_LENGTH = 256;
 const MAX_REASON_LENGTH = 120;
+const UNSAFE_DIAGNOSTIC_CHARS = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
+const UNSAFE_LINE_SEPARATORS_GLOBAL = /[\p{Zl}\p{Zp}]/gu;
+const UNSAFE_CONTROLS_AND_FORMAT_GLOBAL = /[\p{Cc}\p{Cf}]/gu;
 
 export interface PreAuthorCheckState {
 	/** Generation bumped whenever monitor spec changes invalidate prior processed revisions. */
@@ -32,11 +35,17 @@ export interface PreAuthorCheckState {
 export interface PreAuthorEventProof {
 	readonly version: "json-v1";
 	readonly monitorId: string;
+	readonly eventType: string;
 	readonly epoch: number;
 	readonly sequence: number;
 	readonly revision: string;
 	readonly proofRef: string;
 	readonly configFingerprint: string;
+}
+
+export interface PreAuthorMonitorBinding {
+	readonly configFingerprint: string;
+	readonly eventType: string;
 }
 
 export interface PreAuthorConfigRow {
@@ -102,7 +111,11 @@ function parseJsonOrRaw(raw: string | null | undefined): unknown {
 
 function sanitizeBoundedText(value: unknown, maxLength: number): string | undefined {
 	if (typeof value !== "string") return undefined;
-	const cleaned = stripControlCharacters(value).replace(/\s+/g, " ").trim();
+	const cleaned = stripControlCharacters(value)
+		.replace(UNSAFE_LINE_SEPARATORS_GLOBAL, " ")
+		.replace(UNSAFE_CONTROLS_AND_FORMAT_GLOBAL, "")
+		.replace(/\s+/g, " ")
+		.trim();
 	if (!cleaned || cleaned.length > maxLength) return undefined;
 	return cleaned;
 }
@@ -110,8 +123,25 @@ function sanitizeBoundedText(value: unknown, maxLength: number): string | undefi
 function sanitizeStrictToken(value: unknown): string | undefined {
 	if (typeof value !== "string") return undefined;
 	if (!value || value.length > MAX_TOKEN_LENGTH || value !== value.trim()) return undefined;
-	if (stripControlCharacters(value) !== value) return undefined;
+	if (stripControlCharacters(value) !== value || UNSAFE_DIAGNOSTIC_CHARS.test(value)) return undefined;
 	return value;
+}
+
+function sanitizeObservation(raw: unknown): MonitorPreAuthorObservation | undefined {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+	const record = raw as Record<string, unknown>;
+	if (typeof record.observedAt !== "string") return undefined;
+	if (record.outcome !== "unchanged" && record.outcome !== "changed" && record.outcome !== "fallback") return undefined;
+	const revision = sanitizeStrictToken(record.revision);
+	const proofRef = sanitizeStrictToken(record.proofRef);
+	const reason = sanitizeBoundedText(record.reason, MAX_REASON_LENGTH);
+	return {
+		observedAt: record.observedAt,
+		outcome: record.outcome,
+		...(revision !== undefined ? { revision } : {}),
+		...(proofRef !== undefined ? { proofRef } : {}),
+		...(reason !== undefined ? { reason } : {}),
+	};
 }
 
 function sanitizeReason(value: unknown, fallback = "unknown"): string {
@@ -153,6 +183,18 @@ export function computePreAuthorConfigFingerprint(core: StoreCore, row: PreAutho
 	return createHash("sha256").update(canonical).digest("hex");
 }
 
+export function resolvePreAuthorMonitorBinding(
+	core: StoreCore,
+	row: PreAuthorConfigRow,
+): PreAuthorMonitorBinding | undefined {
+	const configFingerprint = computePreAuthorConfigFingerprint(core, row);
+	if (!configFingerprint) return undefined;
+	const eventTypes = parseJsonOrRaw(row.event_types_json);
+	const eventType = Array.isArray(eventTypes) ? sanitizeStrictToken(eventTypes[0]) : undefined;
+	if (!eventType) return undefined;
+	return { configFingerprint, eventType };
+}
+
 export function readPreAuthorState(core: StoreCore, monitorId: string): PreAuthorCheckState {
 	const raw = core.metaGet(preAuthorStateKey(monitorId));
 	if (!raw) return { ...EMPTY_STATE };
@@ -182,8 +224,7 @@ export function readPreAuthorState(core: StoreCore, monitorId: string): PreAutho
 		const processedEventId = typeof parsed.processedEventId === "string" ? parsed.processedEventId : undefined;
 		const processedAt = typeof parsed.processedAt === "string" ? parsed.processedAt : undefined;
 		const lastSkippedAt = typeof parsed.lastSkippedAt === "string" ? parsed.lastSkippedAt : undefined;
-		const lastObservation =
-			parsed.lastObservation && typeof parsed.lastObservation === "object" ? parsed.lastObservation : undefined;
+		const lastObservation = sanitizeObservation(parsed.lastObservation);
 		return {
 			epoch,
 			lastAdmittedSequence,
@@ -224,13 +265,15 @@ export function readPreAuthorEventProof(
 		if (typeof parsed.epoch !== "number" || !Number.isSafeInteger(parsed.epoch) || parsed.epoch < 0) return undefined;
 		if (typeof parsed.sequence !== "number" || !Number.isSafeInteger(parsed.sequence) || parsed.sequence <= 0)
 			return undefined;
+		const eventType = sanitizeStrictToken(parsed.eventType);
 		const revision = sanitizeStrictToken(parsed.revision);
 		const proofRef = sanitizeStrictToken(parsed.proofRef);
 		const configFingerprint = sanitizeStrictToken(parsed.configFingerprint);
-		if (!revision || !proofRef || !configFingerprint) return undefined;
+		if (!eventType || !revision || !proofRef || !configFingerprint) return undefined;
 		return {
 			version: "json-v1",
 			monitorId,
+			eventType,
 			epoch: parsed.epoch,
 			sequence: parsed.sequence,
 			revision,
@@ -281,6 +324,7 @@ export function toPreAuthorDiagnostic(state: PreAuthorCheckState): MonitorPreAut
 
 export function evaluateScriptPreAuthorCheck(
 	monitorId: string,
+	eventType: string,
 	configFingerprint: string,
 	stdout: string,
 	complete: boolean,
@@ -405,6 +449,7 @@ export function evaluateScriptPreAuthorCheck(
 	const proof: PreAuthorEventProof = {
 		version: "json-v1",
 		monitorId,
+		eventType,
 		epoch: effectiveState.epoch,
 		sequence,
 		revision,
@@ -444,15 +489,19 @@ export function recordPreAuthorSettlement(
 	core: StoreCore,
 	monitorId: string,
 	eventId: string,
+	eventType: string,
+	currentEventType: string | undefined,
 	currentConfigFingerprint: string | undefined,
 	nowIso: string,
 ): boolean {
 	const proof = readPreAuthorEventProof(core, monitorId, eventId);
 	deletePreAuthorEventProof(core, monitorId, eventId);
-	if (!proof || currentConfigFingerprint === undefined) return false;
+	if (!proof || currentConfigFingerprint === undefined || currentEventType === undefined) return false;
 	const state = readPreAuthorState(core, monitorId);
 	if (
 		proof.monitorId !== monitorId ||
+		proof.eventType !== eventType ||
+		proof.eventType !== currentEventType ||
 		proof.epoch !== state.epoch ||
 		proof.configFingerprint !== currentConfigFingerprint
 	)

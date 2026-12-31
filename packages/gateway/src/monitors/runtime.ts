@@ -347,6 +347,8 @@ export class MonitorRuntime {
 						const current = this.#registry.get(monitor.monitorId);
 						if (
 							!current?.enabled ||
+							current.continuousCoverage ||
+							current.eventTypes[0] !== eventType ||
 							current.trigger.kind !== "script" ||
 							JSON.stringify(current.trigger) !== JSON.stringify(scriptTrigger)
 						)
@@ -358,6 +360,7 @@ export class MonitorRuntime {
 							complete,
 							detail,
 							nowIso,
+							eventType,
 						);
 						if (evaluation.kind === "unchanged") return;
 						this.#propagator.submitPreAuthor(

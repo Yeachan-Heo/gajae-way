@@ -960,12 +960,14 @@ export class MonitorPropagator {
 				: { eventId, created: true, skippedBy: this.#database.monitors.eventCreate(tx, row) };
 			if (admitted.created && !admitted.skippedBy && preAuthorProof) {
 				const state = readPreAuthorState(this.#database.core, monitorId);
-				const currentFingerprint = this.#database.monitors.preAuthorConfigFingerprint(monitorId);
+				const binding = this.#database.monitors.preAuthorMonitorBinding(monitorId);
 				if (
 					preAuthorProof.monitorId === monitorId &&
+					preAuthorProof.eventType === eventType &&
+					binding !== undefined &&
+					binding.eventType === eventType &&
 					preAuthorProof.epoch === state.epoch &&
-					currentFingerprint !== undefined &&
-					preAuthorProof.configFingerprint === currentFingerprint
+					preAuthorProof.configFingerprint === binding.configFingerprint
 				) {
 					savePreAuthorEventProof(this.#database.core, admitted.eventId, preAuthorProof);
 				}
