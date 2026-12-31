@@ -7068,7 +7068,7 @@ test("fresh mixed [BREAK] output classifies each part before persistence and fal
 	const runtime = f.db.work.workAttemptGet(result.opRef)!;
 	expect(runtime.output.disposition).toBe("available");
 	expect(runtime.output.knownSilence).toBeNull();
-	expect(runtime.output.excerpt).toBe("visible answer");
+	expect(runtime.output.excerpt).toBe("[SILENT] internal note\n[BREAK]\nvisible answer");
 	expect(runtime.decision).toBe("fallback");
 	expect(f.notices).toHaveLength(1);
 	expect(f.notices[0]?.text).toBe("[lane a] completed: visible answer");
@@ -7109,7 +7109,7 @@ test("restart recovery reclassifies a base-era mixed excerpt under a persona hol
 	const settled = f.db.work.workAttemptGet(result.opRef)!;
 	expect(settled.output.disposition).toBe("available");
 	expect(settled.output.knownSilence).toBeNull();
-	expect(settled.output.excerpt).toBe("visible answer");
+	expect(settled.output.excerpt).toBe(raw);
 	expect(settled.decision).toBe("fallback");
 	expect(f.notices).toHaveLength(1);
 	expect(f.notices[0]?.text).toBe("[lane a] completed: visible answer");
@@ -7271,7 +7271,7 @@ test("restart recovery reclassifies base-era stale whole-text silence of mixed [
 	const settled = f.db.work.workAttemptGet(result.opRef)!;
 	expect(settled.output.disposition).toBe("available");
 	expect(settled.output.knownSilence).toBeNull();
-	expect(settled.output.excerpt).toBe("visible answer");
+	expect(settled.output.excerpt).toBe(raw);
 	expect(settled.decision).toBe("reported");
 	expect(f.db.inbox.pendingOldest(originKey(origin))?.body).toBe("[lane a] completed: visible answer");
 	expect(f.notices).toHaveLength(0);
@@ -7544,6 +7544,77 @@ test("legacy report revalidation preserves facts suffix for mixed and reported-s
 			false,
 		),
 	).toBe("[lane a] failed: awaiting_checks failed head=1234567890ab");
+});
+
+test("utf8-shortened legacy reports stay deliverable with or without a facts suffix", () => {
+	const name = "a";
+	const reportOutput = (excerpt: string) => ({
+		disposition: "available" as const,
+		reads: 0,
+		nextReadAt: null,
+		excerpt,
+		proof: null,
+		knownSilence: null,
+	});
+	const headSha = "a".repeat(40);
+	const facts = {
+		headSha,
+		dirtyFiles: 0,
+		pushed: true,
+		remoteHeadSha: headSha,
+		checkStatus: { prNumber: 7, headSha, status: "green" as const, failingChecks: [] },
+	};
+	for (const suffixFacts of [undefined, facts]) {
+		const probe = reportText(name, "completed", "end_turn", "op-ref", reportOutput(""), suffixFacts);
+		const bodyBudget = 2048 - Buffer.byteLength(probe, "utf8");
+		for (const unused of [1, 2, 3]) {
+			const body = `${String.fromCharCode(120).repeat(bodyBudget - 8 - unused)}[SILENT]\u{1F600} and explanation`;
+			const text = reportText(name, "completed", "end_turn", "op-ref", reportOutput(body), suffixFacts);
+			expect(Buffer.byteLength(text, "utf8")).toBe(2048 - unused);
+			const result = reclassifyLegacyWorkReportText(text, {
+				disposition: "available",
+				excerpt: utf8Prefix(body),
+				proof: { byteLength: Buffer.byteLength(body, "utf8") },
+			});
+			expect(result).toBeDefined();
+			expect(result).toContain("[SILENT]");
+		}
+	}
+});
+
+test("complete near-limit legacy reports ending in a closing marker stay silent", () => {
+	const head = "[lane a] completed: ";
+	const headBytes = Buffer.byteLength(head, "utf8");
+	for (const total of [2045, 2046, 2047]) {
+		const body = `${"x".repeat(total - headBytes - 8)}[SILENT]`;
+		const text = `${head}${body}`;
+		expect(Buffer.byteLength(text, "utf8")).toBe(total);
+		expect(
+			reclassifyLegacyWorkReportText(text, {
+				disposition: "available",
+				excerpt: body,
+				proof: { byteLength: Buffer.byteLength(body, "utf8") },
+			}),
+		).toBeUndefined();
+	}
+});
+
+test("fact-shaped worker prose at the byte limit is not trusted as a report suffix", () => {
+	const head = "[lane a] completed: ";
+	const headBytes = Buffer.byteLength(head, "utf8");
+	const suffix = " head=1234567890ab pushed=true";
+	for (const total of [2045, 2046, 2047]) {
+		const body = `${"x".repeat(total - headBytes - 8 - Buffer.byteLength(suffix, "utf8"))}[SILENT]${suffix}`;
+		const text = `${head}${body}`;
+		expect(Buffer.byteLength(text, "utf8")).toBe(total);
+		expect(
+			reclassifyLegacyWorkReportText(text, {
+				disposition: "available",
+				excerpt: body,
+				proof: { byteLength: Buffer.byteLength(body, "utf8") },
+			}),
+		).toBeUndefined();
+	}
 });
 
 test("legacy delivery revalidation ignores non-work text that starts with a lane header", async () => {

@@ -624,7 +624,7 @@ export function validateWorkRuntime(value: WorkAttemptRuntime, instanceId: strin
 	workAssert(Buffer.byteLength(JSON.stringify(value), "utf8") <= 16384);
 }
 
-/** Current per-part policy projects complete speakable parts from a reply whose stale whole-text classification was silent. */
+/** Current per-part policy reclassifies a stale whole-text silent reply as available while keeping its bounded raw excerpt. */
 function reclassifiedVisibleOutput(current: WorkAttemptRuntime, next: WorkAttemptRuntime): boolean {
 	if (
 		current.output.disposition !== "silent" ||
@@ -650,11 +650,7 @@ function reclassifiedVisibleOutput(current: WorkAttemptRuntime, next: WorkAttemp
 		(part, index) => (!clipped || index < parts.length - 1 || trailingDelimiter) && !isSilentOutput(part),
 	);
 	if (visibleParts.length === 0) return false;
-	if (next.output.excerpt !== visibleParts.join("\n[BREAK]\n")) return false;
-	return next.output.excerpt.split(/\n\s*\[BREAK\]\s*\n?/).every((part) => {
-		const trimmed = part.trim();
-		return trimmed.length > 0 && !isSilentOutput(trimmed);
-	});
+	return next.output.excerpt === current.output.excerpt;
 }
 
 function lateReceiptReconciled(current: WorkAttemptRuntime, next: WorkAttemptRuntime): boolean {

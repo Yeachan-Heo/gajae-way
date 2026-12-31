@@ -1187,7 +1187,7 @@ export class MonitorPropagator {
 				// live authoring turn still completes and fences on its own lease.
 				if (output !== undefined) {
 					if (this.#database.monitors.eventLiveLeaseOwner(row.event_id, this.#now())) continue;
-					const deliver = this.#database.monitors.authoredDeliver(row.event_id) === true;
+					const deliver = this.#database.monitors.authoredDeliver(row.event_id) === true && !isSilentOutput(output);
 					const settleNoDelivery = row.stage === "authored_no_delivery" || !deliver;
 					this.#author(row.event_id, output, deliver, row);
 					if (settleNoDelivery) this.deliveryExpired([row.event_id]);
@@ -5173,6 +5173,9 @@ export class MonitorPropagator {
 	): void {
 		const eventRow = row ?? this.#database.monitors.eventGet(eventId);
 		if (!eventRow) return;
+		// Recovered persisted output predates the current leading-marker rule;
+		// reclassify it before this recovery route can admit a delivery.
+		deliver &&= !isSilentOutput(note);
 		const monitor = this.#registry.get(eventRow.monitor_id);
 		const reportable = Boolean(monitor?.reportTo && this.#isReportableResult(monitor, eventRow, note, deliver));
 		const intentId = `monitor-event-intent:${eventId}`;
@@ -5211,7 +5214,8 @@ export class MonitorPropagator {
 				// settles immediately for silence or report-only delivery.
 				const storedOutput = this.#database.monitors.authoredOutput(eventId);
 				if (storedOutput === undefined) return false;
-				const storedDeliver = this.#database.monitors.authoredDeliver(eventId) === true;
+				const storedDeliver =
+					this.#database.monitors.authoredDeliver(eventId) === true && !isSilentOutput(storedOutput);
 				// The stored output is authoritative and immutable, so this event no
 				// longer needs its authoring-turn pointer for recovery. Retire only this
 				// event's captured pointer; unfinished batch siblings keep theirs (and

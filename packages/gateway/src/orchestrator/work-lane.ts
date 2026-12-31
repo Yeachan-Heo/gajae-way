@@ -5269,7 +5269,7 @@ export class WorkLaneManager {
 							...runtime.output,
 							disposition: silent ? "silent" : "available",
 							nextReadAt: null,
-							excerpt: utf8Prefix(visible === undefined ? result.text : visible),
+							excerpt: utf8Prefix(result.text),
 							proof,
 							knownSilence: silent ? proof : null,
 						},
@@ -8159,7 +8159,12 @@ export function reportText(
 								: "output_unavailable"))
 				: output.disposition === "silent"
 					? "lane ended with no text"
-					: (output.excerpt ?? "");
+					: (() => {
+							const excerpt = output.excerpt ?? "";
+							if (excerpt === "") return excerpt;
+							const clipped = output.proof !== null && Buffer.byteLength(excerpt, "utf8") < output.proof.byteLength;
+							return visibleWorkOutput(excerpt, clipped) ?? "";
+						})();
 	// A client-ref conflict can name already-admitted work; only busy proves non-admission here.
 	if (output.disposition === "unavailable" && safeRefusalCode) body += ` cause=${safeRefusalCode}`;
 	// Include transport cause details if present

@@ -76,6 +76,7 @@ function completeVisibleWorkOutput(text: string, clipped: boolean): string | und
 export function reclassifyWorkOutput<T extends WorkOutputShot>(output: T): T {
 	if (output.excerpt === null) return output;
 	const clipped = output.proof !== null && Buffer.byteLength(output.excerpt, "utf8") < output.proof.byteLength;
+	// Keep the bounded raw excerpt for durable inspection; reports project visible parts.
 	const visible = visibleWorkOutput(output.excerpt, clipped);
 	if (output.disposition === "silent") {
 		if (output.proof === null) return output;
@@ -86,7 +87,6 @@ export function reclassifyWorkOutput<T extends WorkOutputShot>(output: T): T {
 		return {
 			...output,
 			disposition: "available",
-			excerpt: utf8Prefix(completeVisible),
 			knownSilence: null,
 		} as T;
 	}
@@ -100,7 +100,7 @@ export function reclassifyWorkOutput<T extends WorkOutputShot>(output: T): T {
 			}
 			return { ...output, disposition: "silent", knownSilence: output.proof } as T;
 		}
-		return visible === output.excerpt ? output : ({ ...output, excerpt: utf8Prefix(visible) } as T);
+		return output;
 	}
 	if (output.disposition === "unavailable") {
 		if (visible === undefined) return { ...output, excerpt: null } as T;
@@ -177,18 +177,30 @@ export function reclassifyLegacyWorkReportText(
 	const body = text.slice(offset);
 	const bodyBytes = Buffer.byteLength(body, "utf8");
 	const textBytes = Buffer.byteLength(text, "utf8");
+	const headBytes = Buffer.byteLength(head, "utf8");
 	let { content, suffix } = splitReportFactsSuffix(body);
 	if (content === REPORT_NO_TEXT) return text;
+	const proofBytes = output.proof?.byteLength;
+	const contentBytes = Buffer.byteLength(content, "utf8");
+	const suffixBytes = Buffer.byteLength(suffix, "utf8");
+	const rawBodyBudget = REPORT_BYTE_LIMIT - headBytes - suffixBytes;
+	// A clipped body can end 1-3 bytes below the limit when utf8Prefix stops
+	// before a multibyte scalar. Only proof of the longer raw response can show
+	// the rendered content is a truncated prefix rather than a complete report.
+	const proofShortened =
+		proofBytes !== undefined &&
+		textBytes < REPORT_BYTE_LIMIT &&
+		textBytes >= REPORT_BYTE_LIMIT - 3 &&
+		contentBytes <= rawBodyBudget &&
+		rawBodyBudget - contentBytes <= 3 &&
+		proofBytes > rawBodyBudget &&
+		proofBytes > contentBytes &&
+		// Complete worker prose ending in a fact-shaped token has proof bytes equal
+		// to the rendered body; it must not look like a clipped suffix-bearing report.
+		proofBytes !== bodyBytes;
 	let suffixValidated = false;
-	if (suffix !== "" && output.proof !== null && textBytes < REPORT_BYTE_LIMIT) {
-		if (bodyBytes - output.proof.byteLength === Buffer.byteLength(suffix, "utf8")) {
-			suffixValidated = true;
-		} else {
-			// A fact-shaped token inside worker prose is not a report suffix; drop
-			// it from the suffix side but classify the peeled content so a closing
-			// [SILENT] stays terminal.
-			suffix = "";
-		}
+	if (suffix !== "" && proofBytes !== undefined && proofBytes === contentBytes) {
+		suffixValidated = true;
 	}
 	if (suffix !== "" && !suffixValidated) {
 		const completion = suffix.match(REPORT_COMPLETION_SUFFIX)?.[2];
@@ -198,13 +210,13 @@ export function reclassifyLegacyWorkReportText(
 	}
 	const placeholderReport = (): string | undefined => (suffix !== "" ? `${head}${REPORT_NO_TEXT}${suffix}` : undefined);
 	if (attemptOwned && output.reportedSilence === true) return placeholderReport();
-	const contentBytes = Buffer.byteLength(content, "utf8");
-	const bodyBudget = REPORT_BYTE_LIMIT - Buffer.byteLength(head, "utf8") - Buffer.byteLength(suffix, "utf8");
+	const bodyBudget = REPORT_BYTE_LIMIT - headBytes - Buffer.byteLength(suffix, "utf8");
 	const clipped =
-		output.proof !== null &&
-		textBytes === REPORT_BYTE_LIMIT &&
-		contentBytes === bodyBudget &&
-		output.proof.byteLength > contentBytes;
+		proofShortened ||
+		(proofBytes !== undefined &&
+			textBytes === REPORT_BYTE_LIMIT &&
+			contentBytes === bodyBudget &&
+			proofBytes > contentBytes);
 	const filtered = visibleWorkOutput(content, clipped);
 	if (output.proof === null) {
 		// Without attribution proof, only trust content that needs no filtering;
