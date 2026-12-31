@@ -3627,6 +3627,281 @@ test("a base-era accepted image preflight duplicate never fences the id as decli
 	}
 }, 12_000);
 
+test("an ID-only preflight duplicate cannot make an edited image replayable after restore", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-preflight-edited-replay-"));
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "id-only-edited-replay-dm";
+	const now = Date.now();
+	const watermark = snowflakeFromTimestamp(now - 120_000);
+	const id = snowflakeFromTimestamp(now - 60_000);
+	// The gateway accepted image P before the adapter lost its cursor. The user
+	// then edited the message to Q while the adapter was offline.
+	const edited = dmMessage(id, channelId, true);
+	edited.content = "describe this edited image";
+	(edited.attachments[0] as { url?: string }).url = "https://cdn.discordapp.com/photo-edited.png";
+	const requests: Array<{ verb: string; params: any }> = [];
+	let preparations = 0;
+	let identity = "old-db";
+	try {
+		await writeFile(outboxPath, "[]\n");
+		await saveRecoveryCursors(cursorPath, {
+			...emptyCursors(),
+			gatewayDbIdentity: identity,
+			recoveredThrough: { [channelId]: watermark },
+			knownDms: { [channelId]: { lastSeenAt: new Date(now).toISOString(), seq: 1 } },
+			sequence: 1,
+		});
+		const channel = {
+			messages: {
+				fetch: async (query: unknown) => {
+					const single = singleFetchId(query);
+					if (single !== undefined) return single === id ? edited : undefined;
+					const after = historyAfter(query);
+					return !after || BigInt(after) < BigInt(id) ? [edited] : [];
+				},
+			},
+		};
+		const adapter = gateway(
+			cursorPath,
+			async () => channel,
+			requests,
+			{},
+			async (verb) => {
+				if (verb === "gateway.status") return { database: { identity } };
+				if (verb === "gateway.adapterRecovery") return { recorded: true, acceptedMessageIds: [] };
+				return { engaged: true, turnId: "turn-unexpected" };
+			},
+			async () => {
+				preparations++;
+				return { images: [image], notice: "" };
+			},
+			true,
+			"unused-socket",
+			async () => {},
+			async () => ({ engaged: true, duplicate: true }),
+			undefined,
+			["chat.thread-root-reconcile", "gateway.adapterRecovery.inboundEvidence"],
+		);
+		await bounded(adapter.recoverMissedMessages());
+		await adapter.cursorsFlushed;
+		expect(preparations).toBe(0);
+		expect(requests.filter((entry) => entry.verb === "chat.send")).toEqual([]);
+		const rows = JSON.parse(await readFile(outboxPath, "utf8")) as Array<PendingImage>;
+		expect(rows).toMatchObject([{ messageId: id, channelId, completed: true, payloadUnknown: true }]);
+		expect(rows[0]?.declined).toBeUndefined();
+		expect(rows[0]?.sourceIdentity).toBeUndefined();
+		const ack = (await loadRecoveryCursors(cursorPath)).acknowledged[id];
+		expect(ack).toBeDefined();
+		expect(ack?.declined).toBeUndefined();
+		expect(ack?.sourceIdentity).toBeUndefined();
+
+		// A supported gateway database replacement restores a snapshot lacking P's
+		// accepted row. The unknown-payload tombstone must not become a replay intent.
+		identity = "restored-db";
+		await bounded(adapter.recoverMissedMessages());
+		await adapter.cursorsFlushed;
+		expect(preparations).toBe(0);
+		expect(requests.filter((entry) => entry.verb === "chat.send")).toEqual([]);
+		const afterRestore = JSON.parse(await readFile(outboxPath, "utf8")) as Array<PendingImage>;
+		expect(afterRestore).toMatchObject([{ messageId: id, channelId, completed: true, payloadUnknown: true }]);
+		expect(afterRestore[0]?.sourceIdentity).toBeUndefined();
+		expect((await loadRecoveryCursors(cursorPath)).gatewayDbIdentity).toBe("restored-db");
+	} finally {
+		await rm(home, { recursive: true, force: true });
+	}
+}, 15_000);
+
+test("an ID-only base ACK cannot make an edited image replayable after restore", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-base-ack-edited-replay-"));
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "base-ack-edited-replay-dm";
+	const now = Date.now();
+	const watermark = snowflakeFromTimestamp(now - 120_000);
+	const id = snowflakeFromTimestamp(now - 60_000);
+	const edited = dmMessage(id, channelId, true);
+	edited.content = "describe this edited image";
+	(edited.attachments[0] as { url?: string }).url = "https://cdn.discordapp.com/photo-edited.png";
+	const requests: Array<{ verb: string; params: any }> = [];
+	let preparations = 0;
+	// The gateway database is replaced before this recovery pass ever observes the message.
+	let identity = "restored-db";
+	try {
+		await writeFile(outboxPath, "[]\n");
+		await saveRecoveryCursors(cursorPath, {
+			...emptyCursors(),
+			gatewayDbIdentity: "old-db",
+			recoveredThrough: { [channelId]: watermark },
+			knownDms: { [channelId]: { lastSeenAt: new Date(now).toISOString(), seq: 1 } },
+			acknowledged: { [id]: { seq: 2, originKey: `discord/dm/${channelId}` } },
+			sequence: 2,
+		});
+		const channel = {
+			messages: {
+				fetch: async (query: unknown) => {
+					const single = singleFetchId(query);
+					if (single !== undefined) return single === id ? edited : undefined;
+					const after = historyAfter(query);
+					return !after || BigInt(after) < BigInt(id) ? [edited] : [];
+				},
+			},
+		};
+		const adapter = gateway(
+			cursorPath,
+			async () => channel,
+			requests,
+			{},
+			async (verb) => {
+				if (verb === "gateway.status") return { database: { identity } };
+				if (verb === "gateway.adapterRecovery") return { recorded: true, acceptedMessageIds: [] };
+				return { engaged: true, turnId: "turn-unexpected" };
+			},
+			async () => {
+				preparations++;
+				return { images: [image], notice: "" };
+			},
+			true,
+			"unused-socket",
+			async () => {},
+			async () => ({ engaged: true, duplicate: true }),
+			undefined,
+			["chat.thread-root-reconcile", "gateway.adapterRecovery.inboundEvidence"],
+		);
+		await bounded(adapter.recoverMissedMessages());
+		await adapter.cursorsFlushed;
+		expect(preparations).toBe(0);
+		expect(requests.filter((entry) => entry.verb === "chat.send")).toEqual([]);
+		const rows = JSON.parse(await readFile(outboxPath, "utf8")) as Array<PendingImage>;
+		expect(rows).toMatchObject([{ messageId: id, channelId, completed: true, payloadUnknown: true }]);
+		expect(rows[0]?.declined).toBeUndefined();
+		expect(rows[0]?.sourceIdentity).toBeUndefined();
+
+		identity = "third-db";
+		await bounded(adapter.recoverMissedMessages());
+		await adapter.cursorsFlushed;
+		expect(preparations).toBe(0);
+		expect(requests.filter((entry) => entry.verb === "chat.send")).toEqual([]);
+		const afterRestore = JSON.parse(await readFile(outboxPath, "utf8")) as Array<PendingImage>;
+		expect(afterRestore).toMatchObject([{ messageId: id, channelId, completed: true, payloadUnknown: true }]);
+	} finally {
+		await rm(home, { recursive: true, force: true });
+	}
+}, 15_000);
+
+test("a source-less restored intent records source evidence before a later edit and restore", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-restored-source-fill-"));
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "restored-source-fill-dm";
+	const now = Date.now();
+	const id = snowflakeFromTimestamp(now - 60_000);
+	const message = dmMessage(id, channelId, true);
+	const requests: Array<{ verb: string; params: any }> = [];
+	let identity = "old-db";
+	try {
+		await saveRecoveryCursors(cursorPath, {
+			...emptyCursors(),
+			gatewayDbIdentity: identity,
+			recoveredThrough: { [channelId]: snowflakeFromTimestamp(now - 120_000) },
+			knownDms: { [channelId]: { lastSeenAt: new Date(now).toISOString(), seq: 1 } },
+			sequence: 1,
+		});
+		await writeFile(outboxPath, JSON.stringify([{ messageId: id, channelId, dm: true }]));
+		const channel = {
+			messages: {
+				fetch: async (query: unknown) => {
+					const single = singleFetchId(query);
+					if (single !== undefined) return single === id ? message : undefined;
+					return [message];
+				},
+			},
+		};
+		const adapter = gateway(
+			cursorPath,
+			async () => channel,
+			requests,
+			{},
+			async (verb) => {
+				if (verb === "gateway.status") return { database: { identity } };
+				return { engaged: true, turnId: "turn-p" };
+			},
+		);
+		const engagement = decideInbound(message as never, bot, {});
+		expect(engagement).toBeDefined();
+		expect(await bounded(adapter.processImage(message as never, engagement!))).toBe("acked");
+		await adapter.cursorsFlushed;
+		const rows = JSON.parse(await readFile(outboxPath, "utf8")) as Array<PendingImage>;
+		expect(rows).toMatchObject([
+			{
+				messageId: id,
+				completed: true,
+				sourceIdentity: imageSourceIdentity(message as never),
+				sourceText: "describe this",
+			},
+		]);
+		expect(rows[0]?.payloadUnknown).toBeUndefined();
+		expect(requests.filter((entry) => entry.verb === "chat.send")).toHaveLength(1);
+
+		// P accepted with recorded source evidence; the user edits to Q and the gateway
+		// database is replaced, so the replay must detect the mismatch instead of sending Q.
+		message.content = "describe this edited image";
+		(message.attachments[0] as { url?: string }).url = "https://cdn.discordapp.com/photo-edited.png";
+		identity = "restored-db";
+		await bounded(adapter.recoverMissedMessages());
+		await adapter.cursorsFlushed;
+		expect(requests.filter((entry) => entry.verb === "chat.send")).toHaveLength(1);
+	} finally {
+		await rm(home, { recursive: true, force: true });
+	}
+}, 15_000);
+
+test("a source-less request completion is fenced unknown instead of replayable", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-requestless-source-fence-"));
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "request-source-fence-dm";
+	const now = Date.now();
+	const id = snowflakeFromTimestamp(now - 60_000);
+	const message = dmMessage(id, channelId, true);
+	const requests: Array<{ verb: string; params: any }> = [];
+	try {
+		await saveRecoveryCursors(cursorPath, emptyCursors());
+		await writeFile(
+			outboxPath,
+			JSON.stringify([
+				{
+					messageId: id,
+					channelId,
+					request: imageRequest(id, channelId),
+					dm: true,
+				},
+			]),
+		);
+		const adapter = gateway(
+			cursorPath,
+			async () => ({
+				messages: {
+					fetch: async (query: unknown) => (singleFetchId(query) !== undefined ? message : [message]),
+				},
+			}),
+			requests,
+			{},
+			async () => ({ engaged: true, turnId: "turn-p" }),
+		);
+		const engagement = decideInbound(message as never, bot, {});
+		expect(engagement).toBeDefined();
+		expect(await bounded(adapter.processImage(message as never, engagement!))).toBe("acked");
+		await adapter.cursorsFlushed;
+		const rows = JSON.parse(await readFile(outboxPath, "utf8")) as Array<PendingImage>;
+		expect(rows).toMatchObject([{ messageId: id, completed: true, dm: true, payloadUnknown: true }]);
+		expect(rows[0]?.sourceIdentity).toBeUndefined();
+		expect(rows[0]?.declined).toBeUndefined();
+	} finally {
+		await rm(home, { recursive: true, force: true });
+	}
+}, 15_000);
+
 test("a context-only send that reports accepted identity replaces the declined fence", async () => {
 	const home = await mkdtemp(join(tmpdir(), "discord-image-context-accepted-race-"));
 	const cursorPath = join(home, "recovery-cursor.json");
@@ -6685,6 +6960,8 @@ test("an accepted legacy image root still reconciles its thread origin", async (
 					channelId,
 					request,
 					origin: parentOrigin,
+					sourceIdentity: imageSourceIdentity(message as never),
+					sourceText: message.content,
 					completed: true,
 					completedAt: now - 50_000,
 				},

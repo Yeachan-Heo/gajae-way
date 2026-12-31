@@ -159,13 +159,27 @@ test("cursor path lives under the adapter home", () => {
 
 test("cursor store round-trips and ignores malformed state", async () => {
 	const path = recoveryCursorPath(home);
-	expect((await loadRecoveryCursors(join(home, "missing.json"))).gatewayDbIdentity).toBeUndefined();
+	const expectedEmpty: RecoveryCursorState = {
+		recoveredThrough: {},
+		quarantined: {},
+		knownDms: {},
+		attempts: {},
+		acknowledged: {},
+		deadLetters: [],
+		deadLetterDigest: {},
+		sequence: 0,
+	};
+	const missing = await loadRecoveryCursors(join(home, "missing.json"));
+	expect(missing).toEqual(expectedEmpty);
+	expect(missing.gatewayDbIdentity).toBeUndefined();
 	await saveRecoveryCursors(path, cursorState({ "channel-1": "1000", bad: "x" }));
 	const state = await loadRecoveryCursors(path);
 	expect(state.recoveredThrough["channel-1"]).toBe("1000");
 	expect(state.recoveredThrough.bad).toBeUndefined();
 	await writeFile(path, "not json{", "utf8");
-	expect((await loadRecoveryCursors(path)).gatewayDbIdentity).toBeUndefined();
+	const malformed = await loadRecoveryCursors(path);
+	expect(malformed).toEqual(expectedEmpty);
+	expect(malformed.gatewayDbIdentity).toBeUndefined();
 });
 
 test("known DM recovery origins are capped, refreshed, and expired", () => {

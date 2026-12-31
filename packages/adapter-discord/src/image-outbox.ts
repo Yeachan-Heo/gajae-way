@@ -43,6 +43,12 @@ export type PendingImage = {
 	 * evidence budget instead of evicting a live fence or dropping context-only ingestion.
 	 */
 	readonly contextOnly?: boolean;
+	/**
+	 * The gateway accepted this message id, but no durable source evidence proved
+	 * which image payload it accepted. Keep the tombstone across restores so an
+	 * image edited while offline can never replay as a fresh turn.
+	 */
+	readonly payloadUnknown?: boolean;
 	/** A restore turned this completion into a replay target; it is already queued. */
 	readonly restored?: boolean;
 	readonly dm?: boolean;
@@ -176,9 +182,11 @@ function validateEntry(value: unknown): asserts value is PendingImage {
 		("adapterDeclined" in value && typeof value.adapterDeclined !== "boolean") ||
 		("contextOnly" in value && typeof value.contextOnly !== "boolean") ||
 		("restored" in value && typeof value.restored !== "boolean") ||
+		("payloadUnknown" in value && typeof value.payloadUnknown !== "boolean") ||
 		("deferred" in value && typeof value.deferred !== "boolean") ||
 		("dm" in value && typeof value.dm !== "boolean") ||
 		(value.declined === true && value.completed !== true) ||
+		(value.payloadUnknown === true && (value.completed !== true || value.declined === true)) ||
 		(value.declinedPending === true && (value.completed !== true || value.declined !== true)) ||
 		(value.contextOnly === true && (value.completed !== true || value.declined !== true)) ||
 		(value.terminal === true && value.completed === true)
@@ -485,6 +493,9 @@ export class ImageOutbox {
 				// dedupe fence left after a database restore. Keep it instead of resurrecting
 				// the message as replayable work when policy later allows the sender.
 				if (entry.declined) return [entry];
+				// ID-only acceptance does not prove the currently observed image was the
+				// accepted payload; never turn this tombstone back into a replay intent.
+				if (entry.payloadUnknown === true) return [entry];
 				if (!entry.dm && !retainGuild(entry)) return [];
 				// A completed DM beyond the replay horizon can never be rediscovered by the
 				// rewind, so replaying it would post a duplicate turn for a message the

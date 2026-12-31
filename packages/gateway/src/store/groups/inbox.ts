@@ -243,18 +243,32 @@ export class InboxGroup {
 		);
 	}
 
-	sweepChatDeclinedReceipts(cutoffIso: string, batch: number): number {
+	sweepChatDeclinedReceipts(cutoffIso: string, batch: number): { readonly removed: number; readonly more: boolean } {
 		const cutoff = Date.parse(cutoffIso);
-		if (!Number.isFinite(cutoff)) return 0;
+		if (!Number.isFinite(cutoff) || batch <= 0) return { removed: 0, more: false };
+		// The JSON predicate runs in SQL so receipt-key discovery is bounded by the
+		// batch instead of materializing the whole chat-declined key range every sweep.
+		const rows = this.#db
+			.prepare(
+				`SELECT key FROM meta
+				WHERE key >= ? AND key < ?
+					AND CASE WHEN json_valid(value) THEN
+						CASE WHEN json_type(value, '$.originKey') = 'text'
+							AND json_type(value, '$.recordedAt') IN ('integer', 'real')
+						THEN json_extract(value, '$.recordedAt') END
+					END < ?
+				ORDER BY key LIMIT ?`,
+			)
+			.all(CHAT_DECLINED_RECEIPT_PREFIX, "chat-declined;", cutoff, batch + 1) as Array<{ key: string }>;
 		let removed = 0;
-		for (const key of this.#core.metaKeysInRange(CHAT_DECLINED_RECEIPT_PREFIX, "chat-declined;")) {
+		for (const { key } of rows) {
 			if (removed >= batch) break;
 			const receipt = parseChatDeclinedReceipt(this.#core.metaGet(key));
 			if (receipt === undefined || receipt.recordedAt >= cutoff) continue;
 			this.#core.metaDelete(key);
 			removed++;
 		}
-		return removed;
+		return { removed, more: rows.length > batch };
 	}
 
 	slackSweptOrigin(messageId: string): string | undefined {
@@ -2152,8 +2166,11 @@ export class InboxGroup {
 		);
 	}
 
-	sweep(tx: WriteTx, cutoffs: { historyCutoff: string; batch: number }): number {
-		this.sweepChatDeclinedReceipts(cutoffs.historyCutoff, cutoffs.batch);
+	sweep(
+		tx: WriteTx,
+		cutoffs: { historyCutoff: string; batch: number },
+	): { readonly deleted: number; readonly receipts: number; readonly more: boolean } {
+		const receipts = this.sweepChatDeclinedReceipts(cutoffs.historyCutoff, cutoffs.batch);
 		const deleted = this.#db
 			.prepare(
 				`DELETE FROM inbound_messages WHERE rowid IN (SELECT rowid FROM inbound_messages WHERE state = 'done' AND received_at < ? AND (CASE WHEN json_valid(terminal_delivery_id) THEN CASE WHEN json_extract(terminal_delivery_id, '$.none') = 'operator_cancelled' THEN COALESCE(json_extract(terminal_delivery_id, '$.cancelledAt'), received_at) ELSE received_at END ELSE received_at END) < ? AND ${REPLAYABLE_INBOUND} AND NOT EXISTS (SELECT 1 FROM requester_answers a WHERE a.request_id = inbound_messages.message_id AND a.state = 'open') AND NOT EXISTS (SELECT 1 FROM inbound_messages s WHERE s.turn_op_ref = inbound_messages.turn_op_ref AND s.state <> 'done') AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = ${ESCALATION_NOTICE_KEY_SQL}) AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = 'terminal-text-late:' || inbound_messages.origin_key || '#' || inbound_messages.turn_op_ref) LIMIT ?) RETURNING message_id, origin_key, source, origin_ref_json`,
@@ -2187,7 +2204,11 @@ export class InboxGroup {
 				}
 			}
 		}
-		return deleted.length;
+		return {
+			deleted: deleted.length,
+			receipts: receipts.removed,
+			more: deleted.length >= cutoffs.batch || receipts.removed >= cutoffs.batch || receipts.more,
+		};
 	}
 
 	addRecall(tx: WriteTx, originKey: string, originRefJson: string, text: string, dedupeKey?: string): void {

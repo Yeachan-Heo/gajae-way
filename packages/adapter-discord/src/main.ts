@@ -3526,20 +3526,25 @@ export class ReconnectingGateway {
 		sourceOrigin: OriginRef,
 		channelId: string,
 	): Promise<ImageOutcome> {
+		const sourceIdentity = imageSourceIdentity(message);
+		const sourceText = typeof message.content === "string" ? message.content : "";
 		const base: PendingImage = entry ?? {
 			messageId: message.id,
 			channelId,
-			sourceIdentity: imageSourceIdentity(message),
-			sourceText: typeof message.content === "string" ? message.content : "",
+			sourceIdentity,
+			sourceText,
 		};
 		const dm = base.dm === true || sourceOrigin.kind === "dm";
+		await this.ensureCursors();
+		const durableMatch = await this.hasDurableAcceptedImageSource(message.id, sourceIdentity, sourceText);
+		const { sourceIdentity: _baseSourceIdentity, sourceText: _baseSourceText, ...baseWithoutSource } = base;
 		const acceptedEntry: PendingImage = {
-			...base,
+			...(durableMatch ? { ...base, sourceIdentity, sourceText } : baseWithoutSource),
 			origin: base.origin ?? sourceOrigin,
 			...(dm ? { dm: true } : {}),
 		};
-		await this.ensureCursors();
-		this.markAccepted(message.id, sourceOrigin);
+		this.markAccepted(message.id, sourceOrigin, durableMatch ? { sourceIdentity, sourceText } : undefined);
+		await this.cursorsFlushed;
 		// Accepted evidence wins over any delete/edit fence that raced the preflight;
 		// clear owner-scoped admission state so a restored replay starts clean.
 		this.#imageSourceFences.delete(message.id);
@@ -3647,11 +3652,23 @@ export class ReconnectingGateway {
 				// promote or complete it as context-only before the disposition resolves.
 				if (savedAck?.legacyUnresolved === true) return this.skipUnresolvedLegacyAck(message.id);
 				if (savedAck !== undefined) {
-					// A verified accepted ACK with no durable intent is already covered by the
-					// gateway's inbound ledger; replaying it would only duplicate the turn.
-					this.#acceptThreadRoot(message.id);
-					this.#joinedThreadHistory.delete(message.id);
-					return "skip";
+					const sourceIdentity = imageSourceIdentity(message);
+					const sourceText = typeof message.content === "string" ? message.content : "";
+					const durableMatch = await this.hasDurableAcceptedImageSource(message.id, sourceIdentity, sourceText);
+					if (!durableMatch) {
+						// An ID-only or mismatched ACK cannot prove the currently observed image
+						// was accepted: fence an unknown-payload tombstone so restore cannot replay an edit.
+						return await this.completeAcceptedImage(undefined, message, sourceOrigin, channelId);
+					}
+					if (savedAck.restoredUnverified !== true) {
+						// A verified accepted ACK with no durable intent is already covered by the
+						// gateway's inbound ledger; replaying it would only duplicate the turn.
+						this.#acceptThreadRoot(message.id);
+						this.#joinedThreadHistory.delete(message.id);
+						return "skip";
+					}
+					// The restored database lost the accepted row; fall through while the ACK
+					// remains durable so a matching source sends once and a failure keeps evidence.
 				}
 				// Register first-seen DMs before awaiting preflight: Discord cannot
 				// enumerate an unknown DM on restart, so an interrupted probe must
@@ -3733,9 +3750,9 @@ export class ReconnectingGateway {
 		}
 		if (this.#disposed) return "unavailable";
 		if (preflight === "duplicate") {
-			// Durable accepted inbound/swept evidence outranks the current decline policy:
-			// finish as an accepted acknowledgement and keep restore evidence, never a
-			// declined fence that would suppress the accepted image turn after a restore.
+			// Durable accepted inbound/swept evidence outranks the current decline policy,
+			// but ID-only evidence never proves this observed image payload was accepted.
+			// completeAcceptedImage keeps replay evidence only when a durable source match exists.
 			if (!entry) return "unavailable";
 			return await this.completeAcceptedImage(entry, message, sourceOrigin, channelId);
 		}
@@ -3811,7 +3828,8 @@ export class ReconnectingGateway {
 			// An unresolved legacy ACK has no proven disposition: never create an
 			// engaged turn or complete its outbox until evidence resolves it.
 			if (savedAck.legacyUnresolved === true) return this.skipUnresolvedLegacyAck(entry.messageId);
-			if (!rootRequiresReconciliation) return this.completeAcknowledgedImage(entry);
+			if (savedAck.restoredUnverified !== true && !rootRequiresReconciliation)
+				return this.completeAcknowledgedImage(entry);
 		}
 		if (isImageControlCommandBody(admittedText))
 			return this.terminateImage(entry, "image input cannot be combined with a control command", true);
@@ -3960,7 +3978,13 @@ export class ReconnectingGateway {
 		// Prepared bytes mean the intent left the parked pool: drop the marker so it is
 		// charged against the work quota from here on.
 		const { deferred: _parked, ...progressed } = entry;
-		entry = { ...progressed, request, ...(origin.kind === "dm" ? { dm: true } : {}) };
+		entry = {
+			...progressed,
+			request,
+			sourceIdentity: admittedIdentity,
+			sourceText: admittedText,
+			...(origin.kind === "dm" ? { dm: true } : {}),
+		};
 		await this.#imageOutbox.put(entry);
 		// Source diagnosis and preparation may proceed, but an independently
 		// recovered intent must not cross the history horizon at send time.
@@ -4638,7 +4662,11 @@ export class ReconnectingGateway {
 		await this.ensureCursors();
 		const savedAck = this.#cursors?.acknowledged[entry.messageId];
 		if (savedAck?.legacyUnresolved === true) return this.skipUnresolvedLegacyAck(entry.messageId);
-		if (savedAck !== undefined && !this.#imageRootRequiresReconciliation(entry.messageId, savedAck))
+		if (
+			savedAck !== undefined &&
+			savedAck.restoredUnverified !== true &&
+			!this.#imageRootRequiresReconciliation(entry.messageId, savedAck)
+		)
 			return this.completeAcknowledgedImage(entry);
 		const requestOrigin = request.origin as OriginRef;
 		const admission = await this.awaitThreadRootAdmission(requestOrigin, entry.messageId);
@@ -4825,7 +4853,11 @@ export class ReconnectingGateway {
 						}
 						return "declined";
 					}
-					this.markAcknowledged(entry.messageId, requestOrigin);
+					this.markAcknowledged(entry.messageId, requestOrigin, {
+						...(entry.sourceIdentity !== undefined ? { sourceIdentity: entry.sourceIdentity } : {}),
+						...(entry.sourceText !== undefined ? { sourceText: entry.sourceText } : {}),
+					});
+					await this.cursorsFlushed;
 					return "acked";
 				} catch (error) {
 					// A legacy rewind can rediscover an edited image whose original
@@ -4890,20 +4922,28 @@ export class ReconnectingGateway {
 		if (!(verdict === "declined" && declinedFenced)) {
 			const replayEntry = entry.origin !== undefined ? entry : { ...entry, origin: request.origin as OriginRef };
 			const evidenceEntry = verdict === "declined" ? { ...entry, origin: undefined } : replayEntry;
+			const hasSourceEvidence = entry.sourceIdentity !== undefined && entry.sourceText !== undefined;
+			const unknownPayload = verdict !== "declined" && !hasSourceEvidence;
 			await this.putImageCompletion(entry, {
 				messageId: entry.messageId,
 				channelId: entry.channelId,
 				completed: true,
 				completedAt: Date.now(),
-				...(verdict === "declined" ? { declined: true } : {}),
+				...(verdict === "declined" ? { declined: true } : unknownPayload ? { payloadUnknown: true } : {}),
 				// Restored sources are fetched again. Keep admission evidence, not request bytes.
 				// Declined guild tombstones retain the resolved origin so context-only repair
 				// after a gateway DB replacement lands in the original thread, not its parent.
-				...(entry.dm || verdict !== "declined"
-					? imageReplayEvidence(evidenceEntry)
-					: replayEntry.origin !== undefined
-						? { origin: replayEntry.origin }
-						: {}),
+				...(unknownPayload
+					? entry.dm
+						? { dm: true }
+						: replayEntry.origin !== undefined
+							? { origin: replayEntry.origin }
+							: {}
+					: entry.dm || verdict !== "declined"
+						? imageReplayEvidence(evidenceEntry)
+						: replayEntry.origin !== undefined
+							? { origin: replayEntry.origin }
+							: {}),
 				...(entry.dm ? { dm: true } : {}),
 			});
 		}
@@ -4955,22 +4995,43 @@ export class ReconnectingGateway {
 		// accepted or context-only would lock in the wrong state before it resolves.
 		if (acknowledged?.legacyUnresolved === true) return this.skipUnresolvedLegacyAck(entry.messageId);
 		const declined = acknowledged?.declined === true;
+		const sourceMatched =
+			!declined && this.acknowledgedImageSourceMatches(acknowledged, entry.sourceIdentity, entry.sourceText);
 		const replayEntry = entry.origin !== undefined ? entry : { ...entry, origin: entry.request?.origin as OriginRef };
 		const evidenceEntry = declined ? { ...entry, origin: undefined } : replayEntry;
+		const tombstone: PendingImage = declined
+			? {
+					messageId: entry.messageId,
+					channelId: entry.channelId,
+					completed: true,
+					completedAt: Date.now(),
+					declined: true,
+					...(entry.dm || !declined
+						? imageReplayEvidence(evidenceEntry)
+						: replayEntry.origin !== undefined
+							? { origin: replayEntry.origin }
+							: {}),
+					...(entry.dm ? { dm: true } : {}),
+				}
+			: !sourceMatched
+				? {
+						messageId: entry.messageId,
+						channelId: entry.channelId,
+						completed: true,
+						completedAt: Date.now(),
+						payloadUnknown: true,
+						...(entry.dm ? { dm: true } : replayEntry.origin !== undefined ? { origin: replayEntry.origin } : {}),
+					}
+				: {
+						messageId: entry.messageId,
+						channelId: entry.channelId,
+						completed: true,
+						completedAt: Date.now(),
+						...imageReplayEvidence(evidenceEntry),
+						...(entry.dm ? { dm: true } : {}),
+					};
 		try {
-			await this.putImageCompletion(entry, {
-				messageId: entry.messageId,
-				channelId: entry.channelId,
-				completed: true,
-				completedAt: Date.now(),
-				...(declined ? { declined: true } : {}),
-				...(entry.dm || !declined
-					? imageReplayEvidence(evidenceEntry)
-					: replayEntry.origin !== undefined
-						? { origin: replayEntry.origin }
-						: {}),
-				...(entry.dm ? { dm: true } : {}),
-			});
+			await this.putImageCompletion(entry, tombstone);
 		} catch (error) {
 			if (error instanceof ImageOutboxClosedError) return "unavailable";
 			const failure = classifyRecoveryFailure(error);
@@ -5505,11 +5566,15 @@ export class ReconnectingGateway {
 						if (entry.completed) continue;
 						if (entry.terminal && entry.request) {
 							this.cleanupImageState(entry.messageId);
+							const hasSourceEvidence = entry.sourceIdentity !== undefined && entry.sourceText !== undefined;
 							await this.#imageOutbox.put({
 								messageId: entry.messageId,
 								channelId: entry.channelId,
 								completed: true,
 								completedAt: Date.now(),
+								...(hasSourceEvidence
+									? { sourceIdentity: entry.sourceIdentity, sourceText: entry.sourceText }
+									: { payloadUnknown: true }),
 								...(entry.dm ? { dm: true } : {}),
 							});
 							continue;
@@ -6018,6 +6083,10 @@ export class ReconnectingGateway {
 				true,
 				origin,
 				() => this.prepareThreadOrigin(message, engagement, origin),
+				{
+					sourceIdentity: imageSourceIdentity(message),
+					sourceText: typeof message.content === "string" ? message.content : "",
+				},
 			);
 			return prepared.verdict;
 		}
@@ -6725,13 +6794,15 @@ export class ReconnectingGateway {
 			// Completed guild images keep their resolved destination across the rewind:
 			// history rediscovery alone would default a thread-bound image back to
 			// its source channel for recovered non-live replay.
-			const retainGuild = (entry: PendingImage) => !entry.declined && !isImageReplayBeyondDedupe(entry);
+			const retainGuild = (entry: PendingImage) =>
+				!entry.declined && entry.payloadUnknown !== true && !isImageReplayBeyondDedupe(entry);
 			const replayChannels = new Set<string>();
 			let completedDms: Array<{ channelId: string; at: number }> = [];
 			const contextRepairDms = new Set<string>();
 			const contextRepairGuildChannels = new Set<string>();
 			const now = Date.now();
 			const cutoff = now - RECOVERY_KNOWN_DM_TTL_MS;
+			const restoredFloor = snowflakeFromTimestamp(now - IMAGE_REPLAY_RETENTION_MS);
 			let latest = this.#cursors ?? state;
 			let preservedAcknowledged: Record<string, RecoveryAcknowledgedEntry> = {};
 			try {
@@ -6744,7 +6815,7 @@ export class ReconnectingGateway {
 				const localAccepted = new Set<string>();
 				for (const entry of await this.#imageOutbox.load()) {
 					if (entry.declined === true) localDeclined.add(entry.messageId);
-					else if (entry.terminal !== true) localAccepted.add(entry.messageId);
+					else if (entry.terminal !== true && entry.payloadUnknown !== true) localAccepted.add(entry.messageId);
 					if (!entry.completed) continue;
 					if (entry.declined) {
 						if (entry.adapterDeclined === true) continue;
@@ -6758,6 +6829,7 @@ export class ReconnectingGateway {
 						}
 						continue;
 					}
+					if (entry.payloadUnknown === true) continue;
 					if (!entry.dm) {
 						if (retainGuild(entry)) replayChannels.add(entry.channelId);
 						continue;
@@ -6826,7 +6898,13 @@ export class ReconnectingGateway {
 							// as unresolved or resolving it to context-only.
 							return [];
 						}
-						if (!legacy && entry.legacyUnresolved !== true) return [];
+						if (!legacy && entry.legacyUnresolved !== true) {
+							// The restored database may lack an accepted row (or its payload), so
+							// revalidate this ACK against the recovered source instead of dropping it
+							// and letting an edited image replay blind as a fresh turn.
+							if (snowflakeIsAfter(id, restoredFloor)) return [[id, { ...entry, restoredUnverified: true }] as const];
+							return [];
+						}
 						// No evidence proves the old disposition: keep it unresolved, never a
 						// fabricated decline, and never an engaged turn on its own.
 						const { legacyUnresolved: _unresolved, contextRepair: _repair, ...unresolved } = entry;
@@ -7048,7 +7126,11 @@ export class ReconnectingGateway {
 		return { accepted, declined };
 	}
 
-	/** Local outbox evidence: declined fences prove context-only, non-terminal intents prove an accepted image. */
+	/**
+	 * Local outbox evidence: declined fences prove context-only, non-terminal intents
+	 * prove an accepted image. An unknown-payload tombstone is neither: it must not
+	 * authorize a replayable turn after a restore.
+	 */
 	private async localImageAcknowledgementEvidence(): Promise<
 		{ readonly accepted: ReadonlySet<string>; readonly declined: ReadonlySet<string> } | undefined
 	> {
@@ -7057,7 +7139,7 @@ export class ReconnectingGateway {
 			const declined = new Set<string>();
 			for (const entry of await this.#imageOutbox.load()) {
 				if (entry.declined === true) declined.add(entry.messageId);
-				else if (entry.terminal !== true) accepted.add(entry.messageId);
+				else if (entry.terminal !== true && entry.payloadUnknown !== true) accepted.add(entry.messageId);
 			}
 			return { accepted, declined };
 		} catch {
@@ -7160,7 +7242,11 @@ export class ReconnectingGateway {
 	 * that the older messages behind it were backfilled. The accepted origin is stored so
 	 * upgrade recovery can tell a legacy origin-less ACK from a confirmed thread-origin one.
 	 */
-	private markAcknowledged(messageId: string, origin: OriginRef): void {
+	private markAcknowledged(
+		messageId: string,
+		origin: OriginRef,
+		source?: { readonly sourceIdentity?: string; readonly sourceText?: string },
+	): void {
 		const current = this.#cursors;
 		if (!current) return;
 		let acceptedOrigin: string | undefined;
@@ -7169,7 +7255,13 @@ export class ReconnectingGateway {
 		} catch {
 			// A malformed origin cannot name the accepted gateway key; leave it legacy.
 		}
-		const next = recordAcknowledged(this.expireLegacyAcknowledgements(current), messageId, acceptedOrigin);
+		const next = recordAcknowledged(
+			this.expireLegacyAcknowledgements(current),
+			messageId,
+			acceptedOrigin,
+			undefined,
+			source,
+		);
 		if (next !== current) this.persist(next);
 	}
 
@@ -7177,7 +7269,11 @@ export class ReconnectingGateway {
 	 * Records explicit accepted evidence for an id, overriding any conflicting declined
 	 * fence. Used when the gateway proves the id was already accepted inbound or swept.
 	 */
-	private markAccepted(messageId: string, origin: OriginRef): void {
+	private markAccepted(
+		messageId: string,
+		origin: OriginRef,
+		source?: { readonly sourceIdentity?: string; readonly sourceText?: string },
+	): void {
 		const current = this.#cursors;
 		if (!current) return;
 		let acceptedOrigin: string | undefined;
@@ -7186,8 +7282,49 @@ export class ReconnectingGateway {
 		} catch {
 			// A malformed origin cannot name the accepted gateway key; leave it legacy.
 		}
-		const next = recordAcceptedAcknowledged(this.expireLegacyAcknowledgements(current), messageId, acceptedOrigin);
+		const next = recordAcceptedAcknowledged(
+			this.expireLegacyAcknowledgements(current),
+			messageId,
+			acceptedOrigin,
+			undefined,
+			source,
+		);
 		if (next !== current) this.persist(next);
+	}
+
+	/**
+	 * True only when the durable acknowledgement recorded the same image source
+	 * identity and text observed now. ID/origin-only legacy ACKs carry no image
+	 * payload evidence and must never authorize a replayable completion.
+	 */
+	private acknowledgedImageSourceMatches(
+		entry: RecoveryAcknowledgedEntry | undefined,
+		sourceIdentity: string | undefined,
+		sourceText: string | undefined,
+	): boolean {
+		return (
+			entry !== undefined &&
+			entry.declined !== true &&
+			entry.legacyUnresolved !== true &&
+			sourceIdentity !== undefined &&
+			sourceText !== undefined &&
+			entry.sourceIdentity === sourceIdentity &&
+			entry.sourceText === sourceText
+		);
+	}
+
+	private async hasDurableAcceptedImageSource(
+		messageId: string,
+		sourceIdentity: string,
+		sourceText: string,
+	): Promise<boolean> {
+		if (!this.acknowledgedImageSourceMatches(this.#cursors?.acknowledged[messageId], sourceIdentity, sourceText))
+			return false;
+		await this.cursorsFlushed;
+		return (
+			!this.#cursorSaveFault &&
+			this.acknowledgedImageSourceMatches(this.#cursors?.acknowledged[messageId], sourceIdentity, sourceText)
+		);
 	}
 
 	/**
@@ -7610,6 +7747,7 @@ export class ReconnectingGateway {
 		retryFailedPreparation = false,
 		recoveryOrigin?: OriginRef,
 		resolveDestination?: () => Promise<OriginRef>,
+		imageSource?: { readonly sourceIdentity: string; readonly sourceText: string },
 	): Promise<RecoveredSendResult> {
 		await this.ensureCursors();
 		if (recoveryOrigin) {
@@ -7640,7 +7778,7 @@ export class ReconnectingGateway {
 			} catch (error) {
 				if (this.#pendingPrepared.get(messageId) === pendingPrepared) this.#pendingPrepared.delete(messageId);
 				if (error instanceof RecoveryPassUnwind || !retryFailedPreparation) throw error;
-				return this.requestPrepared(messageId, send, false, recoveryOrigin, resolveDestination);
+				return this.requestPrepared(messageId, send, false, recoveryOrigin, resolveDestination, imageSource);
 			}
 		}
 		const pendingSend = this.#inbound.pending(messageId);
@@ -7654,7 +7792,7 @@ export class ReconnectingGateway {
 				return { verdict: "duplicate" };
 			} catch (error) {
 				if (!retryFailedPreparation) throw error;
-				return this.requestPrepared(messageId, send, false, recoveryOrigin, resolveDestination);
+				return this.requestPrepared(messageId, send, false, recoveryOrigin, resolveDestination, imageSource);
 			}
 		}
 		if (this.#imageDone.has(messageId)) {
@@ -7678,6 +7816,9 @@ export class ReconnectingGateway {
 			this.#joinedThreadHistory.delete(messageId);
 			return { verdict: "duplicate" };
 		}
+		// A restored-unverified ACK must be revalidated against the recovered source,
+		// never trusted as an ordinary duplicate shortcut.
+		const trustedAck = savedAck?.restoredUnverified === true ? undefined : savedAck;
 		const rootOwner = this.#ownsThreadRootBarrier(messageId);
 		// Legacy cursor files recorded only the message id; an origin-bearing ACK under
 		// the parent channel does not prove the root was ever reconciled to its thread.
@@ -7685,7 +7826,7 @@ export class ReconnectingGateway {
 		// only an ACK for the destination (or a confirmed thread-origin ACK) may skip.
 		let resolvedDestinationKey: string | undefined;
 		let resolvedDestinationIsThread = false;
-		if (rootOwner && savedAck !== undefined && resolveDestination) {
+		if (rootOwner && trustedAck !== undefined && resolveDestination) {
 			try {
 				const destination = await resolveDestination();
 				resolvedDestinationKey = originKey(destination);
@@ -7695,17 +7836,17 @@ export class ReconnectingGateway {
 				// proper image/preparation classification.
 			}
 		}
-		const savedAckIsThreadOrigin = this.#isThreadOriginKey(savedAck?.originKey);
+		const savedAckIsThreadOrigin = this.#isThreadOriginKey(trustedAck?.originKey);
 		const rootAckSkip =
 			rootOwner &&
-			savedAck !== undefined &&
-			savedAck.originKey !== undefined &&
+			trustedAck !== undefined &&
+			trustedAck.originKey !== undefined &&
 			(savedAckIsThreadOrigin ||
-				(savedAck.originKey !== undefined &&
+				(trustedAck.originKey !== undefined &&
 					resolvedDestinationKey !== undefined &&
-					savedAck.originKey === resolvedDestinationKey));
+					trustedAck.originKey === resolvedDestinationKey));
 		const rootRequiresReconciliation =
-			rootOwner && (savedAck === undefined || savedAck.originKey === undefined || rootAckSkip === false);
+			rootOwner && (trustedAck === undefined || trustedAck.originKey === undefined || rootAckSkip === false);
 		if (
 			rootRequiresReconciliation &&
 			resolvedDestinationIsThread &&
@@ -7720,7 +7861,14 @@ export class ReconnectingGateway {
 			this.#releaseUnrecoverableThreadRoot(messageId, unavailable.failure);
 			return unavailable;
 		}
-		if ((!rootOwner && (this.#inbound.acked(messageId) || savedAck !== undefined)) || rootAckSkip) {
+		const acceptedImageEvidence =
+			imageSource === undefined ||
+			(trustedAck !== undefined &&
+				(await this.hasDurableAcceptedImageSource(messageId, imageSource.sourceIdentity, imageSource.sourceText)));
+		if (
+			((!rootOwner && (this.#inbound.acked(messageId) || trustedAck !== undefined)) || rootAckSkip) &&
+			acceptedImageEvidence
+		) {
 			this.#acceptThreadRoot(messageId);
 			this.#joinedThreadHistory.delete(messageId);
 			return { verdict: "duplicate" };

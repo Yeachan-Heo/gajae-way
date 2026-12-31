@@ -93,6 +93,20 @@ export interface RecoveryAcknowledgedEntry {
 	/** The declined id was preserved through a gateway database restore and its context row must be rebuilt. */
 	readonly contextRepair?: boolean;
 	/**
+	 * Accepted image source identity captured with the acknowledgement. Only a
+	 * matching identity proves the currently observed attachment bytes were what
+	 * the gateway accepted; a legacy ID/origin-only ACK carries no such evidence.
+	 */
+	readonly sourceIdentity?: string;
+	/** Message text captured with sourceIdentity. */
+	readonly sourceText?: string;
+	/**
+	 * An accepted ACK survived a gateway database restore. Its source evidence must
+	 * be matched against the recovered message before replay or refusal; a legacy
+	 * source-less ACK can never be treated as replayable image evidence.
+	 */
+	readonly restoredUnverified?: boolean;
+	/**
 	 * A legacy ACK whose disposition could not be established against the restored
 	 * gateway. It is neither accepted nor declined: later recovery must not promote
 	 * it or complete it as context-only until the disposition is resolved.
@@ -376,12 +390,17 @@ function readAcknowledged(entries: unknown): Record<string, RecoveryAcknowledged
 			const entry = value as Record<string, unknown>;
 			if (typeof entry.seq !== "number" || !Number.isSafeInteger(entry.seq) || entry.seq < 0) continue;
 			const originKey = typeof entry.originKey === "string" && entry.originKey ? entry.originKey : undefined;
+			const sourceIdentity = typeof entry.sourceIdentity === "string" ? entry.sourceIdentity : undefined;
+			const sourceText = typeof entry.sourceText === "string" ? entry.sourceText : undefined;
 			acknowledged[id] = {
 				seq: entry.seq,
 				...(originKey ? { originKey } : {}),
 				...(entry.declined === true ? { declined: true } : {}),
 				...(entry.contextRepair === true ? { contextRepair: true } : {}),
 				...(entry.legacyUnresolved === true ? { legacyUnresolved: true } : {}),
+				...(entry.restoredUnverified === true ? { restoredUnverified: true } : {}),
+				...(sourceIdentity !== undefined ? { sourceIdentity } : {}),
+				...(sourceText !== undefined ? { sourceText } : {}),
 			};
 		}
 	}
@@ -462,13 +481,22 @@ export function recordAcknowledged(
 	messageId: string,
 	originKey?: string,
 	cap = RECOVERY_ACKNOWLEDGED_CAP,
+	source?: { readonly sourceIdentity?: string; readonly sourceText?: string },
 ): RecoveryCursorState {
 	const current = expireUnresolvedLegacyAcknowledgements(state);
 	const existing = current.acknowledged[messageId];
+	const sourceIdentity = existing?.sourceIdentity ?? source?.sourceIdentity;
+	const sourceText = existing?.sourceText ?? source?.sourceText;
+	const addsSource =
+		(existing?.sourceIdentity === undefined && sourceIdentity !== undefined) ||
+		(existing?.sourceText === undefined && sourceText !== undefined);
+	const clearsRestore = existing?.restoredUnverified === true;
 	if (
 		existing !== undefined &&
 		existing.legacyUnresolved !== true &&
-		(originKey === undefined || existing.originKey !== undefined)
+		(originKey === undefined || existing.originKey !== undefined) &&
+		!addsSource &&
+		!clearsRestore
 	)
 		return current;
 	const isNew = existing === undefined;
@@ -480,19 +508,25 @@ export function recordAcknowledged(
 			...((existing?.originKey ?? originKey) ? { originKey: existing?.originKey ?? originKey } : {}),
 			...(existing?.declined === true ? { declined: true } : {}),
 			...(existing?.contextRepair === true ? { contextRepair: true } : {}),
+			...(sourceIdentity !== undefined ? { sourceIdentity } : {}),
+			...(sourceText !== undefined ? { sourceText } : {}),
 		},
 	};
 	pruneExpiredDeclinedAcknowledged(acknowledged);
 	if (isNew) {
 		let overflow = Object.keys(acknowledged).length - cap;
 		if (overflow > 0) {
-			// Never evict a declined fence or an unresolved legacy acknowledgement: the
-			// former is restore-safe dedupe evidence, and the latter must not resurface as
-			// replayable work while its disposition is unknown. Evict ordinary
-			// acknowledgements first; both bounded dispositions age out by the replay
-			// horizon above.
+			// Never evict a declined fence, an unresolved legacy acknowledgement, or an ACK
+			// awaiting restore revalidation: the first is restore-safe dedupe evidence,
+			// the second must not resurface as replayable work while its disposition is
+			// unknown, and the third must stay available until recovery compares it.
+			// Evict ordinary acknowledgements first; declined and legacy-unresolved entries
+			// age out by the replay horizon above.
 			const oldest = Object.entries(acknowledged)
-				.filter(([, entry]) => entry.declined !== true && entry.legacyUnresolved !== true)
+				.filter(
+					([, entry]) =>
+						entry.declined !== true && entry.legacyUnresolved !== true && entry.restoredUnverified !== true,
+				)
 				.sort((a, b) => a[1].seq - b[1].seq);
 			for (const [id] of oldest) {
 				if (overflow <= 0) break;
@@ -514,15 +548,22 @@ export function recordAcceptedAcknowledged(
 	messageId: string,
 	originKey?: string,
 	cap = RECOVERY_ACKNOWLEDGED_CAP,
+	source?: { readonly sourceIdentity?: string; readonly sourceText?: string },
 ): RecoveryCursorState {
-	const next = recordAcknowledged(state, messageId, originKey, cap);
+	const next = recordAcknowledged(state, messageId, originKey, cap, source);
 	const existing = next.acknowledged[messageId];
 	if (
 		existing === undefined ||
 		(existing.declined !== true && existing.contextRepair !== true && existing.legacyUnresolved !== true)
 	)
 		return next;
-	const { declined: _declined, contextRepair: _repair, legacyUnresolved: _unresolved, ...accepted } = existing;
+	const {
+		declined: _declined,
+		contextRepair: _repair,
+		legacyUnresolved: _unresolved,
+		restoredUnverified: _restored,
+		...accepted
+	} = existing;
 	return {
 		...next,
 		acknowledged: {

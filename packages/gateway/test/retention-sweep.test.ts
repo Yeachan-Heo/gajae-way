@@ -325,6 +325,42 @@ test("memory intent probes cover deterministic ids, legacy payloads and the open
 	});
 });
 
+test("retention receipt cleanup reports continuation and bounds key discovery", async () => {
+	await withDb((database, raw) => {
+		const oldAt = NOW.getTime() - HISTORY_RETENTION_MS - 86_400_000;
+		for (let index = 0; index < 7; index++)
+			database.inbox.recordChatDeclinedReceipt("discord", `old-${index}`, "discord/channel/chan-1", oldAt + index);
+		database.inbox.recordChatDeclinedReceipt("discord", "recent", "discord/channel/chan-1", NOW.getTime() - 86_400_000);
+
+		const receiptKeys = () =>
+			raw
+				.query<{ key: string }, []>("SELECT key FROM meta WHERE key LIKE 'chat-declined:%' ORDER BY key")
+				.all()
+				.map((row) => row.key);
+		expect(receiptKeys()).toHaveLength(8);
+
+		const first = database.sweep(NOW, 3);
+		expect(first.deleted.chat_declined_receipts).toBe(3);
+		expect(first.more).toBe(true);
+		expect(receiptKeys()).toEqual([
+			"chat-declined:discord:old-3",
+			"chat-declined:discord:old-4",
+			"chat-declined:discord:old-5",
+			"chat-declined:discord:old-6",
+			"chat-declined:discord:recent",
+		]);
+
+		const second = database.sweep(NOW, 3);
+		expect(second.deleted.chat_declined_receipts).toBe(3);
+		expect(second.more).toBe(true);
+		const third = database.sweep(NOW, 3);
+		expect(third.deleted.chat_declined_receipts).toBe(1);
+		expect(third.more).toBe(false);
+		expect(receiptKeys()).toEqual(["chat-declined:discord:recent"]);
+		expect(database.inbox.chatDeclinedReceipt("discord", "recent", NOW.getTime())).toBe("discord/channel/chan-1");
+	});
+});
+
 test("authored-note digest returns newest notes that actually have output", async () => {
 	await withDb((database, raw) => {
 		for (const [id, at] of [
