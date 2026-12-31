@@ -1056,8 +1056,8 @@ export class CliSessionPort implements SessionPort {
 	}): Promise<SessionContextUsage | undefined> {
 		await this.#awaitRecovery();
 		const usage = this.#lastContextUsage(input.sessionId);
-		// A stored conversation that predates the current policy will be dropped
-		// before the next launch; report its context as empty so the persona actor
+		// A stored conversation that predates the current policy is not resumed by
+		// the next launch; report its context as empty so the persona actor
 		// treats the fresh conversation as context loss and rebuilds its bootstrap.
 		if (usage !== undefined && this.#conversationPolicyStale(input.sessionId)) return { percent: 0, tokens: 0 };
 		return usage;
@@ -1267,6 +1267,8 @@ export class CliSessionPort implements SessionPort {
 			sessionOps.push(record);
 
 			const cliConversationId = this.#getCliConversationId(input.sessionId);
+			if (this.#conversationPolicyStale(input.sessionId))
+				this.#log?.(`${this.#engine}_conversation_policy_stale session=${input.sessionId} action=start_fresh`);
 			this.#pendingStarts.add(input.sessionId);
 			const launch = new AbortController();
 			this.#pendingLaunches.set(input.sessionId, launch);
@@ -1859,24 +1861,15 @@ export class CliSessionPort implements SessionPort {
 		return this.#getCliConversationId(sessionId);
 	}
 
-	/** Returns the resumable native conversation ID, dropping a stored ID whose provenance predates the current policy. */
+	/**
+	 * Returns the resumable native conversation ID, or undefined when the stored one
+	 * predates the current policy. The stale ID stays stored until a fresh conversation
+	 * replaces it: `contextUsage` reads it as context loss, and a launch that dies before
+	 * starting that conversation must leave its retry the same signal.
+	 */
 	#getCliConversationId(sessionId: string): string | undefined {
-		const conversationKey = this.#conversationMetaKey(sessionId);
-		const value = this.#database.core.metaGet(conversationKey);
-		if (!value || value.length === 0) return undefined;
-		const policy = this.#adapter.conversationPolicyVersion;
-		if (policy !== undefined) {
-			const policyKey = this.#conversationPolicyMetaKey(sessionId);
-			if (this.#database.core.metaGet(policyKey) !== policy) {
-				this.#database.transaction(() => {
-					this.#database.core.metaDelete(conversationKey);
-					this.#database.core.metaDelete(policyKey);
-				});
-				this.#log?.(`${this.#engine}_conversation_policy_stale session=${sessionId} action=start_fresh`);
-				return undefined;
-			}
-		}
-		return value;
+		if (this.#conversationPolicyStale(sessionId)) return undefined;
+		return this.#database.core.metaGet(this.#conversationMetaKey(sessionId)) || undefined;
 	}
 
 	#conversationPolicyStale(sessionId: string): boolean {
@@ -1889,11 +1882,17 @@ export class CliSessionPort implements SessionPort {
 
 	#setCliConversationId(sessionId: string, conversationId: string): void {
 		if (!conversationId) return;
-		// Stamp the provenance marker before the conversation ID so a crash cannot
-		// leave a resumable ID without the policy that produced it.
 		const policy = this.#adapter.conversationPolicyVersion;
-		if (policy !== undefined) this.#database.core.metaSet(this.#conversationPolicyMetaKey(sessionId), policy);
-		this.#database.core.metaSet(this.#conversationMetaKey(sessionId), conversationId);
+		if (policy === undefined) {
+			this.#database.core.metaSet(this.#conversationMetaKey(sessionId), conversationId);
+			return;
+		}
+		// One transaction: a crash between the two writes must not mark an older
+		// conversation as started under the current policy.
+		this.#database.transaction(() => {
+			this.#database.core.metaSet(this.#conversationMetaKey(sessionId), conversationId);
+			this.#database.core.metaSet(this.#conversationPolicyMetaKey(sessionId), policy);
+		});
 	}
 
 	#getSessionModel(sessionId: string): GjcModelSelection | undefined {

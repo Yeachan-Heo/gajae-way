@@ -330,8 +330,13 @@ test("claude drops a pre-policy conversation id without provenance and starts cl
 	const legacyConversationId = "claude-conv-legacy";
 	const freshConversationId = "claude-conv-fresh";
 	const spawnCalls: string[][] = [];
+	let crashNextLaunch = false;
 	const spawn = ((argv: string[]) => {
 		spawnCalls.push(argv);
+		if (crashNextLaunch) {
+			crashNextLaunch = false;
+			return fakeProcess({ pid: 5100 + spawnCalls.length, stdout: "", exitCode: 1 });
+		}
 		const resumeIndex = argv.indexOf("--resume");
 		const sessionId = resumeIndex >= 0 ? (argv[resumeIndex + 1] ?? freshConversationId) : freshConversationId;
 		const stdout = [
@@ -367,6 +372,40 @@ test("claude drops a pre-policy conversation id without provenance and starts cl
 		const { sessionId } = await port.bind({ originKey: "slack/dm/PRE-POLICY", epoch: 1, repo: workspace });
 		store.core.metaSet(`claude_conv:${sessionId}`, legacyConversationId);
 		expect(store.core.metaGet(`claude_conv_policy:${sessionId}`)).toBeUndefined();
+
+		const relay = await port.attachTail({ sessionId, brokerGeneration: 1, repo: workspace });
+		const usage = () => port.contextUsage({ sessionId, repo: workspace, relay });
+		store.core.metaSet(
+			`claude_op:${sessionId}:gw-claude-policy-0`,
+			JSON.stringify({
+				status: "terminal_ok",
+				commandId: "command-0",
+				turnId: "turn-0",
+				acceptedAt: Date.now() - 2,
+				startedAt: Date.now() - 2,
+				terminalAt: Date.now() - 1,
+				contextUsage: { percent: 50, tokens: 90_000 },
+			}),
+		);
+		expect(await usage()).toEqual({ percent: 0, tokens: 0 });
+
+		// A launch that dies before its conversation starts must leave the retry the same
+		// context-loss signal, or the fresh conversation would run without the persona.
+		crashNextLaunch = true;
+		await port
+			.request({
+				sessionId,
+				repo: workspace,
+				text: "crashed first launch",
+				opRef: "gw-claude-policy-crash",
+				pollMs: 1,
+				maxWaitMs: 5_000,
+			})
+			.catch(() => {});
+		expect(spawnCalls).toHaveLength(1);
+		expect(spawnCalls[0]).not.toContain("--resume");
+		spawnCalls.length = 0;
+		expect(await usage()).toEqual({ percent: 0, tokens: 0 });
 
 		await port.request({
 			sessionId,
