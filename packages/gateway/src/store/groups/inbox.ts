@@ -119,6 +119,7 @@ export const HISTORY_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 export const RETENTION_BATCH_ROWS = 500;
 const CHAT_DECLINED_RECEIPT_PREFIX = "chat-declined:";
 const CHAT_GATE_PENDING_PREFIX = "chat-gate-pending:";
+const LEGACY_CONTEXT_FLOOR_KEY = "chat-legacy-context-floor";
 
 function parseChatDeclinedReceipt(
 	raw: string | undefined,
@@ -245,9 +246,8 @@ export class InboxGroup {
 	}
 
 	/**
-	 * Fail-closed per-message marker persisted before awaiting the pre-turn gate for
-	 * an engaged image. Replay must not promote the id until the gate decision is
-	 * durably settled by the admission transaction or a decline receipt.
+	 * Fail-closed per-message marker held while the pre-turn gate judges an engaged
+	 * image. One left behind by a crash keeps replay from promoting the id.
 	 */
 	chatGatePending(platform: string, messageId: string): boolean {
 		return this.#core.metaGet(`${CHAT_GATE_PENDING_PREFIX}${platform}:${messageId}`) !== undefined;
@@ -265,17 +265,29 @@ export class InboxGroup {
 	}
 
 	/**
-	 * Whether a platform message id already has a conversation-context row but no
-	 * authoritative accepted or declined disposition. Base-era declined messages left
-	 * exactly this state when their acknowledgement was lost, and an accepted request
-	 * interrupted before admission can look identical, so replayed messages must fence
-	 * instead of promoting it.
+	 * Remember, once per database, which context rows predate durable decline receipts.
+	 * Later rows need no guess: this version writes a receipt with every declined image.
 	 */
-	legacyContextOnlyMessage(platform: string, messageId: string): boolean {
+	markLegacyContextFloor(): void {
+		const { floor } = this.#db
+			.prepare("SELECT COALESCE(MAX(context_row_id), 0) AS floor FROM conversation_context")
+			.get() as { floor: number };
+		this.#core.metaInsert(LEGACY_CONTEXT_FLOOR_KEY, String(floor));
+	}
+
+	/**
+	 * Whether the id has a context row from before durable decline receipts. Such a row
+	 * may be a declined image whose acknowledgement was lost, so an image replay must not
+	 * promote it. Check accepted and declined evidence first.
+	 */
+	legacyContextMessage(platform: string, messageId: string): boolean {
+		const floor = Number(this.#core.metaGet(LEGACY_CONTEXT_FLOOR_KEY) ?? 0);
 		return (
 			this.#db
-				.prepare("SELECT 1 FROM conversation_context WHERE message_id = ? AND origin_key LIKE ? LIMIT 1")
-				.get(messageId, `${platform}/%`) !== null
+				.prepare(
+					"SELECT 1 FROM conversation_context WHERE message_id = ? AND origin_key LIKE ? AND context_row_id <= ? LIMIT 1",
+				)
+				.get(messageId, `${platform}/%`, floor) !== null
 		);
 	}
 

@@ -655,6 +655,8 @@ interface Runtime {
 	readonly reactions: ReactionBudget;
 	/** Configurable consecutive-turn budget plus the always-on runaway rate limit for bot authors. */
 	readonly botAudienceTurns: BotAudienceTurnGuard;
+	/** Images whose pre-turn gate this process is awaiting; any other pending marker was left by a crash. */
+	readonly liveImageGates: Set<string>;
 	/** Accepted-but-not-yet-dispatched inbound messages, keyed by message id. */
 	readonly inbound: Map<string, InboundContext>;
 	/** Requests stop() quiesces; shutdown and restart-drain barriers are deliberately excluded. */
@@ -1291,6 +1293,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		redactContextText(secretGuard, text, "delivery_context"),
 	);
 	const botAudienceTurns = new BotAudienceTurnGuard(options.database.core);
+	options.database.inbox.markLegacyContextFloor();
 	const engine = options.config.engine ?? "gjc";
 	if (isCliEngine(engine)) reconcileCliMonitorOverrides(engine, options.database, options.config.gjc.agentDir);
 	const registry = new MonitorRegistry(options.database, { engine, agentDir: options.config.gjc.agentDir });
@@ -1759,6 +1762,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		...(stopBrokerGenerationListener ? { stopBrokerGenerationListener } : {}),
 		reactions: new ReactionBudget(),
 		botAudienceTurns,
+		liveImageGates: new Set(),
 		cycle: new RuntimeCycleProjector(options.database, memory, {
 			engine: options.config.engine ?? "gjc",
 			maxLanes: lanes.maxLanes,
@@ -2233,6 +2237,18 @@ function preflightDispositionOriginAuthorized(connection: Connection, origin: Or
 	}
 	if (connection.adapterPlatform !== undefined) return origin.platform === connection.adapterPlatform;
 	return false;
+}
+
+function imageGateKey(platform: string, messageId: string): string {
+	return `${platform}:${messageId}`;
+}
+
+/** Whether a crash left this image's pre-turn gate undecided; a gate still being awaited does not count. */
+function interruptedImageGate(database: Store, runtime: Runtime, platform: string, messageId: string): boolean {
+	return (
+		!runtime.liveImageGates.has(imageGateKey(platform, messageId)) &&
+		database.inbox.chatGatePending(platform, messageId)
+	);
 }
 
 /**
@@ -3946,8 +3962,8 @@ async function handleRequest(
 					return;
 				}
 				if (
-					options.database.inbox.chatGatePending(origin.platform, params.messageId) ||
-					options.database.inbox.legacyContextOnlyMessage(origin.platform, params.messageId)
+					interruptedImageGate(options.database, runtime, origin.platform, params.messageId) ||
+					options.database.inbox.legacyContextMessage(origin.platform, params.messageId)
 				) {
 					connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result: { engaged: false } });
 					return;
@@ -4603,7 +4619,7 @@ async function sendChat(
 		inboundMessageId !== undefined &&
 		!acceptedInbound &&
 		!declinedByReceipt &&
-		options.database.inbox.chatGatePending(origin.platform, inboundMessageId);
+		interruptedImageGate(options.database, runtime, origin.platform, inboundMessageId);
 	if (inboundMessageId !== undefined && unresolvedGatePending) {
 		if (declineReceiptOriginAuthorized(connection, origin)) {
 			options.database.transaction(() => {
@@ -4696,15 +4712,16 @@ async function sendChat(
 			return;
 		}
 	}
-	// A base-era context-only message without an authoritative disposition (including a
-	// declined image whose ACK was lost) must not be promoted by engaged replay after
-	// upgrade, regardless of whether the retry still carries images.
+	// An image recorded before decline receipts existed may have been declined with its
+	// ACK lost, so replay after an upgrade must not promote it. Text is never fenced:
+	// its row may belong to a request interrupted before admission.
 	const unresolvedLegacyContext =
 		nonLoopback &&
 		inboundMessageId !== undefined &&
 		!acceptedInbound &&
 		!declinedByReceipt &&
-		options.database.inbox.legacyContextOnlyMessage(origin.platform, inboundMessageId);
+		promptImages.length > 0 &&
+		options.database.inbox.legacyContextMessage(origin.platform, inboundMessageId);
 	if (inboundMessageId !== undefined && unresolvedLegacyContext) {
 		if (declineReceiptOriginAuthorized(connection, origin)) {
 			options.database.transaction(() => {
@@ -4827,8 +4844,23 @@ async function sendChat(
 			...(addressedBy ? { addressedBy } : {}),
 			authorIsBot,
 		};
+		const judgeTurnSkip = async (): Promise<boolean> => {
+			if (!pendingImageGate || inboundMessageId === undefined) return preTurnSkip(shadowInput);
+			const gate = imageGateKey(origin.platform, inboundMessageId);
+			let skip = false;
+			runtime.liveImageGates.add(gate);
+			try {
+				skip = await preTurnSkip(shadowInput);
+				return skip;
+			} finally {
+				runtime.liveImageGates.delete(gate);
+				// Only an undecided gate may fence replay: once it lets the image through, a
+				// failed admission must stay retryable. A skip clears it with its receipt.
+				if (!skip) options.database.inbox.clearChatGatePending(origin.platform, inboundMessageId);
+			}
+		};
 		if (!speechGated) void recordKevShadow(shadowInput);
-		else if (await preTurnSkip(shadowInput)) {
+		else if (await judgeTurnSkip()) {
 			const gateMessageId = nonLoopback ? inboundMessageId : undefined;
 			if (gateMessageId !== undefined) {
 				let acceptedDuringGate: boolean;
@@ -4873,11 +4905,6 @@ async function sendChat(
 	// transaction commits. Auto-wakes carry metadata, never the source message.
 	const admission = ingestOrReportDrop(key, messageId, true, () =>
 		options.database.transaction((tx) => {
-			// The pre-turn gate admitted this request: settle any pending marker
-			// atomically with the admission decision so a crash before commit keeps the
-			// marker for fail-closed replay.
-			if (nonLoopback && inboundMessageId !== undefined)
-				options.database.inbox.clearChatGatePending(origin.platform, inboundMessageId);
 			// Another request for this same id can persist a context-only decline receipt
 			// while the pre-turn gate is awaited. Re-read the durable receipt inside the
 			// serialized admission transaction so the cached pre-await snapshot cannot

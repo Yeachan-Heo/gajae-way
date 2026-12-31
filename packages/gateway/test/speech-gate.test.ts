@@ -340,13 +340,6 @@ test("an engaged image gate persists a pending marker before awaiting and settle
 	await bounded(started);
 	expect(room.database.inbox.chatGatePending("discord", "msg-gate-image")).toBe(true);
 	expect(room.database.inbox.chatDeclinedReceipt("discord", "msg-gate-image")).toBeUndefined();
-	const preflight = await room.request("chat.preflight", {
-		origin: { platform: "discord", kind: "channel", conversationId: "chan-1" },
-		messageId: "msg-gate-image",
-		engagement: { mentioned: false, group: true, authorId: "human-1" },
-	});
-	expect(preflight).toMatchObject({ result: { engaged: false } });
-	expect(room.database.inbox.chatGatePending("discord", "msg-gate-image")).toBe(true);
 	releaseGate();
 	valueGate = undefined;
 	expect((await room.response(pending)).result).toEqual({ turnId: null, engaged: false });
@@ -356,7 +349,7 @@ test("an engaged image gate persists a pending marker before awaiting and settle
 	expect(room.database.inbox.admissionMessage("msg-gate-image")).toBeUndefined();
 });
 
-test("an admitted image gate clears its pending marker atomically with admission", async () => {
+test("an admitted image gate clears its pending marker", async () => {
 	const { images } = await preparePromptImages([VALID_PROMPT_PNG]);
 	valueHelp = 0.9;
 	let releaseGate!: () => void;
@@ -399,4 +392,59 @@ test("an unresolved pending image gate cannot promote the message on replay", as
 	expect(room.database.inbox.chatDeclinedReceipt("discord", "msg-gate-crash")).toBe("discord/channel/chan-1");
 	expect(messages(room.frames)).toEqual([]);
 	expect(room.database.inbox.admissionMessage("msg-gate-crash")).toBeUndefined();
+});
+
+for (const withImage of [false, true])
+	test(`a retry after a failed admission still opens its turn (${withImage ? "image" : "text"})`, async () => {
+		const { images } = await preparePromptImages([VALID_PROMPT_PNG]);
+		const room = await openChannel(ANSWER);
+		const inbox = room.database.inbox;
+		const admissionMessage = inbox.admissionMessage.bind(inbox);
+		let failures = 0;
+		inbox.admissionMessage = () => {
+			failures++;
+			throw new Error("injected admission failure");
+		};
+		const attached = withImage ? images : undefined;
+		const failed = room.start("look at this", { authorId: "human-1" }, "msg-retry", attached);
+		for (let attempt = 0; attempt < 400 && !room.frames.some((frame) => frame.id === failed); attempt++)
+			await Bun.sleep(5);
+		expect(room.frames.find((frame) => frame.id === failed)).toMatchObject({ type: "error" });
+		expect(failures).toBe(1);
+		inbox.admissionMessage = admissionMessage;
+		const retry = room.start("look at this", { authorId: "human-1" }, "msg-retry", attached);
+		expect((await room.response(retry)).result).toMatchObject({ engaged: true, turnId: expect.any(String) });
+		expect(inbox.chatDeclinedReceipt("discord", "msg-retry")).toBeUndefined();
+	});
+
+test("a duplicate request during a live image gate does not decline the message", async () => {
+	const { images } = await preparePromptImages([VALID_PROMPT_PNG]);
+	let releaseGate!: () => void;
+	let markGateStarted!: () => void;
+	valueGate = new Promise<void>((resolve) => {
+		releaseGate = resolve;
+	});
+	const started = new Promise<void>((resolve) => {
+		markGateStarted = resolve;
+	});
+	valueGateStarted = markGateStarted;
+	const room = await openChannel(ANSWER);
+	const engagement = { authorId: "human-1" };
+	const first = room.start("look at this", engagement, "msg-gate-twin", images);
+	await bounded(started);
+	const preflight = await room.request("chat.preflight", {
+		origin: { platform: "discord", kind: "channel", conversationId: "chan-1" },
+		messageId: "msg-gate-twin",
+		engagement: { mentioned: false, group: true, authorId: "human-1" },
+	});
+	expect(preflight).toMatchObject({ result: { engaged: true } });
+	const second = room.start("look at this", engagement, "msg-gate-twin", images);
+	await Bun.sleep(50);
+	releaseGate();
+	valueGate = undefined;
+	expect((await room.response(first)).result).toMatchObject({ engaged: true });
+	expect((await room.response(second)).result).toMatchObject({ engaged: true });
+	expect(room.database.inbox.chatDeclinedReceipt("discord", "msg-gate-twin")).toBeUndefined();
+	expect(room.database.inbox.chatGatePending("discord", "msg-gate-twin")).toBe(false);
+	expect(room.database.inbox.admissionMessage("msg-gate-twin")).toBeDefined();
 });

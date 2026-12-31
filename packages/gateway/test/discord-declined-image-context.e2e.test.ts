@@ -483,9 +483,6 @@ test("base-era context-only image with a lost ACK is fenced on upgrade instead o
 		},
 	});
 	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
-	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
-	client = await GajaewayClient.connectSocket(config.socketPath, { adapterPlatform: "discord" });
-	const bot = { id: "bot-9" };
 	const now = Date.now();
 	const imageId = snowflakeFromTimestamp(now - 60_000);
 	// Base gateway wrote only conversation_context for a declined image and the
@@ -499,6 +496,9 @@ test("base-era context-only image with a lost ACK is fenced on upgrade instead o
 			body: "look at this screenshot",
 		});
 	});
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	client = await GajaewayClient.connectSocket(config.socketPath, { adapterPlatform: "discord" });
+	const bot = { id: "bot-9" };
 	const imageMessage = {
 		id: imageId,
 		content: "look at this screenshot",
@@ -542,7 +542,7 @@ test("base-era context-only image with a lost ACK is fenced on upgrade instead o
 	expect(database.inbox.contextUnread(ORIGIN_KEY).filter((row) => row.message_id === imageId)).toHaveLength(1);
 });
 
-test("chat.preflight and chat.send fence legacy context-only replays without a receipt", async () => {
+test("chat.preflight and chat.send fence legacy image replays but not text without a receipt", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-legacy-image-fence-"));
 	const config: GatewayConfig = {
 		schemaVersion: 1,
@@ -565,9 +565,6 @@ test("chat.preflight and chat.send fence legacy context-only replays without a r
 		},
 	});
 	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
-	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
-	client = await GajaewayClient.connectSocket(config.socketPath, { adapterPlatform: "discord" });
-	const origin = { platform: "discord", kind: "channel", conversationId: "chan-1" } as const;
 	const messageId = snowflakeFromTimestamp(Date.now() - 60_000);
 	database.transaction((tx) => {
 		database.inbox.contextRecord(tx, {
@@ -578,6 +575,19 @@ test("chat.preflight and chat.send fence legacy context-only replays without a r
 			body: "look at this screenshot",
 		});
 	});
+	const textMessageId = snowflakeFromTimestamp(Date.now() - 50_000);
+	database.transaction((tx) => {
+		database.inbox.contextRecord(tx, {
+			messageId: textMessageId,
+			originKey: ORIGIN_KEY,
+			authorId: "human-1",
+			authorName: "alice",
+			body: "legacy text context",
+		});
+	});
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	client = await GajaewayClient.connectSocket(config.socketPath, { adapterPlatform: "discord" });
+	const origin = { platform: "discord", kind: "channel", conversationId: "chan-1" } as const;
 	const { images } = await preparePromptImages([VALID_PROMPT_PNG]);
 	const image = images[0];
 	if (!image) throw new Error("test image preparation returned no prompt image");
@@ -604,26 +614,16 @@ test("chat.preflight and chat.send fence legacy context-only replays without a r
 	});
 	expect(secondReplay).toEqual({ turnId: null, engaged: false });
 	expect(turns).toEqual([]);
-	const textMessageId = snowflakeFromTimestamp(Date.now() - 50_000);
-	database.transaction((tx) => {
-		database.inbox.contextRecord(tx, {
-			messageId: textMessageId,
-			originKey: ORIGIN_KEY,
-			authorId: "human-1",
-			authorName: "alice",
-			body: "legacy text context",
-		});
-	});
 	const textReplay = await client.request("chat.send", {
 		origin,
 		messageId: textMessageId,
 		text: "legacy text context",
 		engagement,
 	});
-	expect(textReplay).toEqual({ turnId: null, engaged: false });
-	expect(database.inbox.chatDeclinedReceipt("discord", textMessageId)).toBe(ORIGIN_KEY);
-	expect(database.inbox.admissionMessage(textMessageId)).toBeUndefined();
-	expect(turns).toEqual([]);
+	// A text row may be a request interrupted before admission, so it stays retryable.
+	expect(textReplay).toMatchObject({ engaged: true, turnId: expect.any(String) });
+	expect(database.inbox.chatDeclinedReceipt("discord", textMessageId)).toBeUndefined();
+	expect(database.inbox.admissionMessage(textMessageId)).toBeDefined();
 });
 
 test("chat decline receipts are retained only within the history window", async () => {
