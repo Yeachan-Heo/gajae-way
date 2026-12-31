@@ -19,6 +19,13 @@ import {
  */
 const UNLINKED_ESCALATION_NOTICE =
 	"NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = 'escalation-notice-delivery:' || deliveries.delivery_id)";
+const FAILURE_NOTICE_DELIVERY_PREFIX = "failure-notice-delivery:";
+const FAILURE_NOTICE_DELIVERY_MARKER = `EXISTS (SELECT 1 FROM meta m WHERE m.key = '${FAILURE_NOTICE_DELIVERY_PREFIX}' || deliveries.delivery_id)`;
+
+/** Meta link marking one delivery row as a failure notice for coalescing. */
+export function failureNoticeDeliveryKey(deliveryId: string): string {
+	return `${FAILURE_NOTICE_DELIVERY_PREFIX}${deliveryId}`;
+}
 const UNLINKED_REQUESTER_ANSWER =
 	"NOT EXISTS (SELECT 1 FROM requester_answers a WHERE a.delivery_id = deliveries.delivery_id AND a.state = 'open')";
 const LINKED_REQUESTER_ANSWER =
@@ -116,6 +123,7 @@ const DELIVERY_COLUMNS =
 /** Persistence and retry policy for the durable delivery outbox. */
 export class OutboxGroup {
 	readonly #db: GroupDb;
+	readonly #core: StoreCore;
 	readonly #journal: JournalGroup;
 
 	constructor(
@@ -123,6 +131,7 @@ export class OutboxGroup {
 		private readonly onConfirmed?: (tx: WriteTx, id: string) => void,
 	) {
 		this.#db = core.groupDb("outbox");
+		this.#core = core;
 		this.#journal = new JournalGroup(core);
 	}
 
@@ -349,7 +358,9 @@ export class OutboxGroup {
 	 * True when this exact notice is still unsettled for `originKey`, or is its
 	 * latest delivery and was confirmed since `sinceIso`. Repeated identical
 	 * failures during one outage coalesce into that row instead of queueing a burst.
-	 * An expired notice never reached the conversation, so it hides nothing.
+	 * Only rows created by the failure path carry provenance; an ordinary reply
+	 * that quotes a notice verbatim is never treated as one. An expired notice never
+	 * reached the conversation, so it hides nothing.
 	 */
 	hasRecentIdenticalNotice(originKey: string, text: string, sinceIso: string): boolean {
 		return (
@@ -357,6 +368,7 @@ export class OutboxGroup {
 				.prepare(
 					`SELECT 1 FROM deliveries
 					 WHERE origin_key = ?
+					   AND ${FAILURE_NOTICE_DELIVERY_MARKER}
 					   AND json_extract(payload_json, '$.text') = ?
 					   AND (state IN ('pending','inflight','failed_ambiguous')
 					        OR (state = 'confirmed' AND rowid = (SELECT MAX(rowid) FROM deliveries WHERE origin_key = ?) AND updated_at >= ?))
@@ -662,6 +674,7 @@ export class OutboxGroup {
 						row.updated_at,
 						row.last_error,
 					);
+			else this.#core.metaDelete(failureNoticeDeliveryKey(deliveryId));
 		}
 		return stale.length;
 	}
@@ -672,6 +685,7 @@ export class OutboxGroup {
 		for (const row of rows) {
 			removeFacts.run(tx, row.delivery_id);
 			remove.run(tx, row.delivery_id);
+			this.#core.metaDelete(failureNoticeDeliveryKey(row.delivery_id));
 			this.#journal.record(tx, "delivery", row.delivery_id, "delivery_deleted");
 		}
 		return rows.length;

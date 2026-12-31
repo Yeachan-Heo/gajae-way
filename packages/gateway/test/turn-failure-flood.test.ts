@@ -13,7 +13,7 @@ import {
 import { formatFailureNotice } from "../src/orchestrator/rebind";
 import { startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
-import { attachTestBrokerOwnership, ScriptedSessionPort } from "./session-port.fake";
+import { attachTestBrokerOwnership, type ScriptedFailureDetail, ScriptedSessionPort } from "./session-port.fake";
 
 const CHANNEL = { platform: "discord", kind: "channel", conversationId: "chan-1" } as const;
 const CHANNEL_KEY = "discord/channel/chan-1";
@@ -22,6 +22,23 @@ const LOOPBACK_KEY = "loopback/loopback/persona";
 const AGY_OFFLINE_FAILURE =
 	'invalid model selection (--model "gemini-4-neon-high" --effort ""): model gemini-4-neon-high is not recognized as a known model or custom model in settings';
 const FAILURE_NOTICE = `[turn failed] This message was not answered. Please send it again in a moment.\n(diagnosis: error: ${AGY_OFFLINE_FAILURE})`;
+const PROVIDER_DOWN_OUTCOME = {
+	kind: "failed",
+	code: "agent_error",
+	providerCode: "provider_down",
+	phase: "post_start",
+	category: "unknown",
+	provenance: "agent_failed",
+};
+const PROVIDER_DOWN_DETAIL: ScriptedFailureDetail = { code: "agent_error", outcome: PROVIDER_DOWN_OUTCOME };
+const PROVIDER_UNAVAILABLE_DETAIL: ScriptedFailureDetail = {
+	code: "agent_error",
+	outcome: { ...PROVIDER_DOWN_OUTCOME, providerCode: "provider_unavailable" },
+};
+const REFUSAL_DETAIL: ScriptedFailureDetail = {
+	code: "agent_error",
+	outcome: { ...PROVIDER_DOWN_OUTCOME, providerCode: "untrusted_safety_stop" },
+};
 
 let directory = "";
 let server: { stop(): Promise<void> } | undefined;
@@ -52,7 +69,7 @@ test("repeated identical [turn failed] notices coalesce to one ledger row per or
 			const coalesced = ledger.repeatsFailureNotice(origin, text);
 			return {
 				coalesced,
-				payload: coalesced ? undefined : ledger.prepare(turnId, origin, text, undefined, deliveryId),
+				payload: coalesced ? undefined : ledger.prepareFailureNotice(turnId, origin, text, deliveryId),
 			};
 		};
 		const first = notify("turn-0", CHANNEL, FAILURE_NOTICE, "gw-t-0");
@@ -93,23 +110,28 @@ test("repeated identical [turn failed] notices coalesce to one ledger row per or
 		expect(otherOrigin.coalesced).toBe(false);
 		expect(otherOrigin.payload?.deliveryId).toBe("gw-t-other");
 
-		// An answer that merely quotes a notice is not one: only the failure path coalesces.
-		for (const id of ["gw-quote-1", "gw-quote-2"]) {
-			expect(ledger.prepare(id, CHANNEL, FAILURE_NOTICE, undefined, id)?.deliveryId).toBe(id);
-			ledger.confirm(id);
-		}
+		// An ordinary assistant reply that quotes a notice verbatim is not a failure
+		// notice: it must not suppress a later identical failure.
+		expect(ledger.prepare("turn-quote", CHANNEL, FAILURE_NOTICE, undefined, "gw-quote")?.deliveryId).toBe("gw-quote");
+		ledger.confirm("gw-quote");
+		const afterQuote = notify("turn-34", CHANNEL, FAILURE_NOTICE, "gw-t-34");
+		expect(afterQuote.coalesced).toBe(false);
+		expect(afterQuote.payload?.deliveryId).toBe("gw-t-34");
+		ledger.confirm("gw-t-34");
+		expect(notify("turn-35", CHANNEL, FAILURE_NOTICE, "gw-t-35").coalesced).toBe(true);
 
 		// A successful answer between failures starts a new consecutive run.
 		const answer = ledger.prepare("turn-answer", CHANNEL, "Here is my answer", undefined, "gw-answer");
 		expect(answer?.deliveryId).toBe("gw-answer");
-		const afterAnswer = notify("turn-34", CHANNEL, FAILURE_NOTICE, "gw-t-34");
+		ledger.confirm("gw-answer");
+		const afterAnswer = notify("turn-36", CHANNEL, FAILURE_NOTICE, "gw-t-36");
 		expect(afterAnswer.coalesced).toBe(false);
-		expect(afterAnswer.payload?.deliveryId).toBe("gw-t-34");
+		expect(afterAnswer.payload?.deliveryId).toBe("gw-t-36");
 
 		// A notice that expired was never seen, so it must not hide the next one.
 		ledger.expireStale(0, Date.now() + 1_000);
-		expect(database.outbox.get("gw-t-34")?.state).toBe("expired");
-		const afterExpiry = notify("turn-35", CHANNEL, FAILURE_NOTICE, "gw-t-35");
+		expect(database.outbox.get("gw-t-36")?.state).toBe("expired");
+		const afterExpiry = notify("turn-37", CHANNEL, FAILURE_NOTICE, "gw-t-37");
 		expect(afterExpiry.coalesced).toBe(false);
 	} finally {
 		database.close();
@@ -461,5 +483,220 @@ test("an outage burst through the gateway queues one legible failure notice", as
 		expect(port.sends).toHaveLength(IDENTICAL_TURN_FAILURE_THRESHOLD);
 	} finally {
 		socket.end();
+	}
+});
+
+test("request-specific refusals do not trip the origin breaker while transport failures do", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-breaker-refusal-"));
+	const workspace = join(directory, "workspace");
+	await mkdir(workspace, { recursive: true });
+	const database = await Store.open(join(directory, "gateway.db"));
+	const clock = { now: 1_000_000 };
+	type Timer = { at: number; work: () => void; cleared: boolean; id: number };
+	const timers: Timer[] = [];
+	let timerId = 0;
+	const setTimeoutFn = (work: () => void, delayMs: number) => {
+		const timer: Timer = { id: ++timerId, at: clock.now + delayMs, work, cleared: false };
+		timers.push(timer);
+		return timer;
+	};
+	const clearTimeoutFn = (timer: unknown) => {
+		const found = timers.find((entry) => entry === timer);
+		if (found) found.cleared = true;
+	};
+	// Three same-category refusals first; if they fed the breaker it would open
+	// before the three transport failures below ever dispatched.
+	const failureKinds: Array<"refusal" | "transport"> = [
+		"refusal",
+		"refusal",
+		"refusal",
+		"transport",
+		"transport",
+		"transport",
+		"refusal",
+		"transport",
+	];
+	let sendIndex = 0;
+	let port: ScriptedSessionPort;
+	port = new ScriptedSessionPort({
+		onBind: (input) => `session-${input.originKey}-${input.epoch}`,
+		onSend: (input, scripted) => {
+			const kind = failureKinds[sendIndex++];
+			port.failureEvidence.delete(input.sessionId);
+			if (kind === "refusal") {
+				port.setFailedTurnEvidence(input.sessionId, "provider_refusal", undefined, "cyber");
+				scripted.fail(input.opRef, "Agent run failed after execution started.", REFUSAL_DETAIL);
+			} else {
+				scripted.fail(input.opRef, AGY_OFFLINE_FAILURE);
+			}
+		},
+	});
+	attachTestBrokerOwnership(database, port, join(directory, "agent"));
+	const failures: string[] = [];
+	const logs: string[] = [];
+	const manager = new PersonaSessionManager({
+		database,
+		port,
+		instanceId: "breaker-refusal-test",
+		repo: workspace,
+		now: () => clock.now,
+		setTimeout: setTimeoutFn,
+		clearTimeout: clearTimeoutFn,
+		log: (line) => logs.push(line),
+		onTurnStart: ({ trigger }) => ({
+			text: trigger.body,
+			onFailure: ({ error }) => {
+				failures.push(formatFailureNotice(error));
+			},
+		}),
+	});
+	const enqueue = (index: number): void => {
+		expect(
+			database.transaction((tx) =>
+				database.inbox.enqueue(tx, {
+					messageId: `m-${index}`,
+					originKey: LOOPBACK_KEY,
+					originRefJson: JSON.stringify(LOOPBACK),
+					body: `message ${index}`,
+					source: "platform",
+				}),
+			),
+		).toBe(true);
+	};
+	const breakerOpened = () => logs.filter((line) => line.startsWith("turn_failure_breaker_open ")).length;
+	try {
+		for (let index = 1; index <= 3; index++) {
+			enqueue(index);
+			await manager.notifyInbound(LOOPBACK_KEY);
+			await eventually(() => failures.length === index, `refusal ${index} did not settle`);
+		}
+		expect(breakerOpened()).toBe(0);
+		expect(port.sends).toHaveLength(3);
+		for (let index = 4; index <= 6; index++) {
+			enqueue(index);
+			await manager.notifyInbound(LOOPBACK_KEY);
+			await eventually(() => failures.length === index, `transport failure ${index} did not settle`);
+		}
+		await eventually(() => breakerOpened() === 1, "transport failures did not open the breaker");
+		expect(port.sends).toHaveLength(6);
+		expect(logs.find((line) => line.startsWith("turn_failure_breaker_open "))).toContain(
+			`consecutive=${IDENTICAL_TURN_FAILURE_THRESHOLD}`,
+		);
+		enqueue(7);
+		await manager.notifyInbound(LOOPBACK_KEY);
+		expect(database.inbox.pendingCount(LOOPBACK_KEY)).toBe(1);
+		expect(port.sends).toHaveLength(6);
+
+		// The probe is refused: the upstream answered, so the outage streak is over
+		// and one later transport failure does not hold the origin again.
+		clock.now += TURN_FAILURE_BREAKER_BASE_MS;
+		for (const timer of timers.filter((entry) => !entry.cleared && entry.at <= clock.now)) {
+			timer.cleared = true;
+			timer.work();
+		}
+		await eventually(() => failures.length === 7, "refused probe did not settle");
+		enqueue(8);
+		await manager.notifyInbound(LOOPBACK_KEY);
+		await eventually(() => failures.length === 8, "transport failure after the refusal did not settle");
+		await Bun.sleep(30);
+		expect(breakerOpened()).toBe(1);
+	} finally {
+		await manager.stop();
+		database.close();
+	}
+});
+
+test("the breaker fingerprint distinguishes provider causes behind the same generic code", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-breaker-provider-code-"));
+	const workspace = join(directory, "workspace");
+	await mkdir(workspace, { recursive: true });
+	const database = await Store.open(join(directory, "gateway.db"));
+	const clock = { now: 1_000_001 };
+	type Timer = { at: number; work: () => void; cleared: boolean; id: number };
+	const timers: Timer[] = [];
+	let timerId = 0;
+	const setTimeoutFn = (work: () => void, delayMs: number) => {
+		const timer: Timer = { id: ++timerId, at: clock.now + delayMs, work, cleared: false };
+		timers.push(timer);
+		return timer;
+	};
+	const clearTimeoutFn = (timer: unknown) => {
+		const found = timers.find((entry) => entry === timer);
+		if (found) found.cleared = true;
+	};
+	const details: ScriptedFailureDetail[] = [
+		PROVIDER_DOWN_DETAIL,
+		PROVIDER_DOWN_DETAIL,
+		PROVIDER_UNAVAILABLE_DETAIL,
+		PROVIDER_UNAVAILABLE_DETAIL,
+		PROVIDER_UNAVAILABLE_DETAIL,
+	];
+	let sendIndex = 0;
+	const port = new ScriptedSessionPort({
+		onBind: (input) => `session-${input.originKey}-${input.epoch}`,
+		onSend: (input, scripted) =>
+			scripted.fail(
+				input.opRef,
+				"Agent run failed after execution started.",
+				details[sendIndex++] ?? PROVIDER_UNAVAILABLE_DETAIL,
+			),
+	});
+	attachTestBrokerOwnership(database, port, join(directory, "agent"));
+	const failures: string[] = [];
+	const logs: string[] = [];
+	const manager = new PersonaSessionManager({
+		database,
+		port,
+		instanceId: "breaker-provider-code-test",
+		repo: workspace,
+		now: () => clock.now,
+		setTimeout: setTimeoutFn,
+		clearTimeout: clearTimeoutFn,
+		log: (line) => logs.push(line),
+		onTurnStart: ({ trigger }) => ({
+			text: trigger.body,
+			onFailure: ({ error }) => {
+				failures.push(formatFailureNotice(error));
+			},
+		}),
+	});
+	const enqueue = (index: number): void => {
+		expect(
+			database.transaction((tx) =>
+				database.inbox.enqueue(tx, {
+					messageId: `m-${index}`,
+					originKey: LOOPBACK_KEY,
+					originRefJson: JSON.stringify(LOOPBACK),
+					body: `message ${index}`,
+					source: "platform",
+				}),
+			),
+		).toBe(true);
+	};
+	const breakerOpened = () => logs.filter((line) => line.startsWith("turn_failure_breaker_open ")).length;
+	try {
+		for (let index = 1; index <= 4; index++) {
+			enqueue(index);
+			await manager.notifyInbound(LOOPBACK_KEY);
+			await eventually(() => failures.length === index, `failure ${index} did not settle`);
+		}
+		// The short notices are identical even though the provider cause changed.
+		expect(failures[2]).toBe(failures[0]);
+		expect(failures[3]).toBe(failures[0]);
+		expect(breakerOpened()).toBe(0);
+		expect(port.sends).toHaveLength(4);
+
+		enqueue(5);
+		await manager.notifyInbound(LOOPBACK_KEY);
+		await eventually(() => failures.length === 5, "failure 5 did not settle");
+		await eventually(() => breakerOpened() === 1, "three identical provider causes did not open the breaker");
+		expect(port.sends).toHaveLength(5);
+		enqueue(6);
+		await manager.notifyInbound(LOOPBACK_KEY);
+		expect(database.inbox.pendingCount(LOOPBACK_KEY)).toBe(1);
+		expect(port.sends).toHaveLength(5);
+	} finally {
+		await manager.stop();
+		database.close();
 	}
 });

@@ -6808,7 +6808,7 @@ async function createInboundTurnLifecycle(
 				.digest("hex")
 				.slice(0, 32)}`;
 			const repeated = runtime.delivery.repeatsFailureNotice(origin, notice);
-			const payload = repeated ? undefined : runtime.delivery.prepare(turnId, origin, notice, undefined, deliveryId);
+			const payload = repeated ? undefined : runtime.delivery.prepareFailureNotice(turnId, origin, notice, deliveryId);
 			if (repeated)
 				console.warn(
 					`model_refusal_notice_coalesced origin=${key} message=${input.turn.triggerMessageId} deliveryId=${deliveryId}`,
@@ -6867,7 +6867,7 @@ async function createInboundTurnLifecycle(
 				const repeated = runtime.delivery.repeatsFailureNotice(origin, failureText);
 				const notice = repeated
 					? undefined
-					: runtime.delivery.prepare(turnId, origin, failureText, undefined, failureDeliveryId);
+					: runtime.delivery.prepareFailureNotice(turnId, origin, failureText, failureDeliveryId);
 				if (repeated)
 					console.warn(
 						`turn_failure_notice_coalesced origin=${key} opRef=${input.turn.opRef} deliveryId=${failureDeliveryId}`,

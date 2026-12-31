@@ -620,6 +620,16 @@ const PROVIDER_CODE_REMEDIES = new Map<string, string>([
 ]);
 
 /**
+ * Complete failure identity for breaker equality checks. The short notice omits
+ * `providerCode`, but two failures with the same generic runtime code/message
+ * and different provider causes are not the same outage.
+ */
+export function failureFingerprint(error: unknown): string {
+	const described = describeFailure(error);
+	return JSON.stringify([described.code ?? null, described.providerCode ?? null, described.message]);
+}
+
+/**
  * The single string used for BOTH the operator log and the delivered chat
  * notice, so a channel transcript is enough to triage without shell access
  * (#14). The `/new` hint appears only when a rebind is plausibly the remedy.

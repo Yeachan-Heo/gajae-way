@@ -8,6 +8,7 @@ import {
 	type ReactionRef,
 } from "@gajae-gateway/protocol";
 import type { DeliveryRow, ExpiredDeliveryRow, LedgerOutcome } from "../store/groups/outbox";
+import { failureNoticeDeliveryKey } from "../store/groups/outbox";
 import type { Store } from "../store/store";
 import type { WriteTx } from "../store/tx";
 
@@ -137,6 +138,31 @@ export class DeliveryService {
 		)
 			return undefined;
 		return payload;
+	}
+
+	/**
+	 * Prepare a failure notice whose ledger row carries failure-notice provenance,
+	 * so only failure-path notices participate in coalescing and outbox row matches.
+	 */
+	prepareFailureNotice(
+		turnId: string,
+		origin: OriginRef,
+		text: string,
+		deliveryId: string,
+	): ChatMessagePayload | undefined {
+		const payload = buildDeliveryPayload(turnId, origin, text, deliveryId);
+		if (!payload) return undefined;
+		const created = this.#store.transaction((tx) => {
+			const inserted = this.#store.outbox.create(tx, {
+				deliveryId,
+				turnId,
+				originKey: originKey(origin),
+				payloadJson: JSON.stringify(payload),
+			});
+			if (inserted) this.#store.core.metaSet(failureNoticeDeliveryKey(deliveryId), "1");
+			return inserted;
+		});
+		return created ? payload : undefined;
 	}
 
 	persistInTransaction(tx: WriteTx, payload: ChatMessagePayload): boolean {

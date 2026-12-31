@@ -55,7 +55,7 @@ import type { FailedTurnEvidence } from "./failed-turn-evidence";
 import { isSessionGoneCode } from "./gjc-contract";
 import { OBSERVER_SNAPSHOT_TIMEOUT_MS } from "./observer-snapshot";
 import {
-	formatFailureNotice,
+	failureFingerprint,
 	GjcRuntimeError,
 	isRebindableCode,
 	sanitizeDiagnostic,
@@ -4085,7 +4085,6 @@ class OriginActor {
 		}
 		bound.tail = undefined;
 		if (!bound.retired || bound.answerWanted) {
-			this.#noteTurnFailure(error);
 			this.#expirePendingTerminalNotice(bound.turn.triggerMessageId);
 			try {
 				await bound.lifecycle.onFailure?.({ ...bound, error, forceFailureNotice: true });
@@ -6305,7 +6304,7 @@ class OriginActor {
 	 */
 	#noteTurnFailure(error: GjcRuntimeError): void {
 		const now = this.#manager.now();
-		const fingerprint = formatFailureNotice(error);
+		const fingerprint = failureFingerprint(error);
 		const previous = this.#turnFailureStreak;
 		const breakerUntil = this.#turnFailureBreakerUntilMs;
 		const continuing =
@@ -8858,7 +8857,8 @@ class OriginActor {
 					return;
 				}
 				const failureError = terminalError(report, openTool, failedTurnEvidence);
-				this.#noteTurnFailure(failureError);
+				if (isOriginBreakerFailure(report, failedTurnEvidence)) this.#noteTurnFailure(failureError);
+				else this.#clearTurnFailureBreaker();
 				const owner = {
 					opRef: bound.turn.opRef,
 					originKey: this.originKey,
@@ -10304,6 +10304,53 @@ function isWedgedSubmission(report: StatusReport): boolean {
 	if (outcome?.phase !== "submission" || outcome.provenance !== "agent_failed" || outcome.category !== "agent_runtime")
 		return false;
 	return ![report.status.error?.code, outcome.code, outcome.providerCode].includes("aborted");
+}
+
+/** Provider/transport codes that describe an origin-wide outage, not one request. */
+const ORIGIN_BREAKER_CODES = new Set([
+	"provider_down",
+	"provider_unavailable",
+	"upstream_stream_interrupted",
+	"upstream_error",
+	"transport_reset",
+	"stream_first_event_timeout",
+	"empty_response",
+	"server_is_overloaded",
+	"provider_rate_limited",
+	"provider_quota_exhausted",
+]);
+
+/**
+ * agy reports an outage only as prose, with no provider code or category. Offline
+ * it cannot load its model catalog, so it rejects the conversation's own model
+ * selection (#1131). Neither message depends on what the participant wrote.
+ */
+const AGY_OUTAGE_MESSAGE = /^(?:invalid model selection \(|There was a network issue connecting to the server\b)/;
+
+/**
+ * Whether this terminal failure may feed the origin-wide identical-failure
+ * breaker. Only recognized upstream availability or transport failures are
+ * origin-wide; request-specific causes (provider_refusal, context overflow,
+ * invalid input, rejected prompts) affect one message and must not stall other
+ * participants' queued turns.
+ */
+function isOriginBreakerFailure(report: StatusReport, evidence?: FailedTurnEvidence): boolean {
+	if (
+		evidence?.reason === "provider_refusal" ||
+		evidence?.reason === "context_exhausted" ||
+		evidence?.reason === "unsupported_input_status"
+	)
+		return false;
+	if (evidence?.reason === "provider_rate_limited" || evidence?.reason === "provider_quota_exhausted") return true;
+	const outcome = report.status.outcome;
+	if (outcome?.category === "provider_transport") return true;
+	if (outcome?.category === "provider_rejected") return false;
+	const candidates = [outcome?.providerCode, outcome?.code, report.status.error?.code];
+	for (const candidate of candidates) {
+		const code = typeof candidate === "string" ? sanitizeDiagnostic(candidate) : "";
+		if (code && (ORIGIN_BREAKER_CODES.has(code) || /^provider_http_5\d\d$/.test(code))) return true;
+	}
+	return AGY_OUTAGE_MESSAGE.test(report.status.error?.message ?? outcome?.message ?? "");
 }
 
 /**
