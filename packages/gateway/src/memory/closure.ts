@@ -204,7 +204,7 @@ export class MemoryClosureQueue {
 		const intents = this.#database.memory.suppressedDeliveryIntents();
 		if (intents.length === 0) return 0;
 		const root = await initializeMemory(this.#home);
-		let changed = false;
+		const intentIds = intents.map((intent) => intent.id);
 		const changedPaths = new Set<string>();
 		for (const intent of intents) {
 			for (const path of await corpusEntries(root)) {
@@ -220,21 +220,68 @@ export class MemoryClosureQueue {
 				const stripped = removeCaptureIntentEntry(content, intent.id);
 				if (stripped === content) continue;
 				await writeFile(file, stripped, "utf8");
-				changed = true;
 				changedPaths.add(path);
 			}
 		}
-		if (changed) {
+		// A prior attempt may have rewritten and staged the worktree before its
+		// commit failed. Those files no longer differ from HEAD in the worktree, so
+		// recover pending removals from HEAD rather than skipping the commit.
+		const pending = await this.#headPathsWithSuppressedCaptures(root, intentIds);
+		if (pending.length > 0) {
+			// A path already gone from the index is a staged deletion: the commit
+			// carries it, and `git add` would refuse it as an unknown pathspec.
+			const tracked = new Set((await memoryGitVerbatim(root, ["ls-files", "-z"])).split("\0"));
+			for (const path of pending) if (tracked.has(path)) changedPaths.add(path);
+		}
+		if (changedPaths.size > 0 || pending.length > 0) {
 			await regenerateMap(root);
 			const writer = this.getWriter(root);
 			await writer.stageFiles(...changedPaths, "MEMORY.md");
 			const commitSha = await writer.commit(`Memory revocation (${intents.length})`);
 			if (!commitSha) throw new Error("memory revocation commit produced no commit");
 		}
+		// Record revocation complete only after the removals are gone from HEAD.
+		const remaining = await this.#headPathsWithSuppressedCaptures(root, intentIds);
+		if (remaining.length > 0)
+			throw new Error(`memory revocation left suppressed captures in HEAD: ${remaining.join(", ")}`);
 		this.#database.transaction((tx) => {
 			for (const intent of intents) this.#database.memory.markSuppressedDeliveryRevoked(tx, intent.id);
 		});
 		return intents.length;
+	}
+
+	/** Daily paths in HEAD that still carry a capture block for any of these intents. */
+	async #headPathsWithSuppressedCaptures(root: string, ids: readonly string[]): Promise<string[]> {
+		const head = await this.#headCommit(root);
+		if (!head || ids.length === 0) return [];
+		let matches: string;
+		try {
+			matches = await memoryGitVerbatim(root, [
+				"grep",
+				"-l",
+				"-z",
+				"-F",
+				...ids.flatMap((id) => ["-e", `- intent-id: ${id}`]),
+				head,
+				"--",
+				"*.md",
+			]);
+		} catch (error) {
+			if (!(error instanceof Error)) throw error;
+			if (error.message.includes("memory git grep failed (exit 1,") && error.message.endsWith(": (no output)"))
+				return [];
+			throw error;
+		}
+		const paths: string[] = [];
+		const prefix = `${head}:`;
+		for (const entry of matches.split("\0")) {
+			if (!entry.startsWith(prefix)) continue;
+			const path = entry.slice(prefix.length);
+			if (!path || path === "MEMORY.md") continue;
+			const content = await memoryGitVerbatim(root, ["show", `${prefix}${path}`]);
+			if (ids.some((id) => removeCaptureIntentEntry(content, id) !== content)) paths.push(path);
+		}
+		return paths;
 	}
 
 	async #initialize(): Promise<RecoveryReport> {

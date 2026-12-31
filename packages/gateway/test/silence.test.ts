@@ -6,7 +6,15 @@ import { isShutupToken, isSilenceToken } from "@gajae-gateway/protocol";
 import type { GatewayConfig } from "../src/config";
 import { DeliveryService, deterministicPostMemoryIntentId } from "../src/delivery/delivery";
 import { MemoryClosureQueue } from "../src/memory/closure";
-import { appendDaily, CorpusWriter, corpusEntries, initializeMemory, memoryRoot } from "../src/memory/doctrine";
+import {
+	appendDaily,
+	CorpusWriter,
+	captureRoot,
+	corpusEntries,
+	initializeMemory,
+	memoryGit,
+	memoryRoot,
+} from "../src/memory/doctrine";
 import { searchMemory } from "../src/memory/retrieve";
 import { type GatewayServer, startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
@@ -1318,6 +1326,98 @@ test("legacy silent cross-post suppression purges an already-committed receipted
 			const content = await readFile(join(root, path), "utf8");
 			expect(content).not.toContain(text);
 		}
+	} finally {
+		database.close();
+	}
+});
+
+test.each([
+	"kept",
+	"deleted",
+])("revocation retries an uncommitted capture removal after a one-time commit failure (daily file %s)", async (dailyFile) => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-silence-revocation-retry-"));
+	const database = await Store.open(join(directory, "gateway.db"));
+	try {
+		const origin = { platform: "discord", kind: "channel", conversationId: "revocation-retry-target" } as const;
+		const originKey = "discord/channel/revocation-retry-target";
+		const deliveryId = "gw-po-revocation-retry";
+		const text = "[SILENT] revocationretryprivatepostmarker prose";
+		const intentId = deterministicPostMemoryIntentId(deliveryId);
+		database.transaction((tx) => {
+			database.outbox.create(tx, {
+				deliveryId,
+				turnId: "revocation-retry-turn",
+				originKey,
+				payloadJson: JSON.stringify({
+					deliveryId,
+					turnId: "revocation-retry-turn",
+					origin,
+					role: "assistant",
+					text,
+					final: false,
+				}),
+			});
+			database.inbox.contextRecord(tx, {
+				messageId: `post/${deliveryId}`,
+				originKey,
+				authorName: "you (posted here)",
+				body: text,
+			});
+			database.memory.createIntent(tx, {
+				id: intentId,
+				kind: "daily_capture",
+				payloadJson: JSON.stringify({
+					kind: "daily_capture",
+					originRefJson: JSON.stringify(origin),
+					userText: "(posted here from elsewhere)",
+					replyText: text,
+				}),
+			});
+		});
+		let failNextCommit = false;
+		class OneTimeFailureWriter extends CorpusWriter {
+			override async commit(
+				message: string,
+				trailer?: string,
+				options?: { readonly allowEmpty?: boolean },
+			): Promise<string | undefined> {
+				if (failNextCommit) {
+					failNextCommit = false;
+					throw new Error("simulated one-time revocation commit failure");
+				}
+				return await super.commit(message, trailer, options);
+			}
+		}
+		class OneTimeFailureQueue extends MemoryClosureQueue {
+			override getWriter(root: string): CorpusWriter {
+				return new OneTimeFailureWriter(root);
+			}
+		}
+		const queue = new OneTimeFailureQueue(database, directory);
+		await queue.initialize();
+		const intent = database.memory.get(intentId);
+		expect(intent?.state).toBe("receipted");
+		const root = memoryRoot(directory);
+		const dailyPath = `${await captureRoot(root)}/${intent!.created_at.slice(0, 10)}.md`;
+		const headDaily = () => memoryGit(root, ["show", `HEAD:${dailyPath}`]);
+		expect(await headDaily()).toContain("revocationretryprivatepostmarker");
+		expect(new DeliveryService(database).sweep(Date.now(), false, true).payloads).toHaveLength(0);
+		expect(database.memory.get(intentId)?.state).toBe("quarantined");
+		expect(database.memory.get(intentId)?.quarantine_reason).toContain(`delivery_suppressed:${deliveryId}`);
+		failNextCommit = true;
+		await expect(queue.revokeSuppressedDeliveries()).rejects.toThrow("simulated one-time revocation commit failure");
+		expect(database.memory.get(intentId)?.quarantine_reason?.endsWith(":revoked")).toBe(false);
+		// The failed attempt stripped the worktree but left the prose committed.
+		expect(await headDaily()).toContain("revocationretryprivatepostmarker");
+		expect(await readFile(join(root, dailyPath), "utf8")).not.toContain("revocationretryprivatepostmarker");
+		// A file gone from both the worktree and the index is no pathspec `git add` accepts.
+		if (dailyFile === "deleted") await memoryGit(root, ["rm", "-q", "-f", "--", dailyPath]);
+		await queue.revokeSuppressedDeliveries();
+		expect(database.memory.get(intentId)?.quarantine_reason?.endsWith(":revoked")).toBe(true);
+		if (dailyFile === "deleted")
+			expect(await memoryGit(root, ["ls-tree", "-r", "--name-only", "HEAD"])).not.toContain(dailyPath);
+		else expect(await headDaily()).not.toContain("revocationretryprivatepostmarker");
+		expect(await searchMemory(root, "revocationretryprivatepostmarker", 10)).toEqual([]);
 	} finally {
 		database.close();
 	}
