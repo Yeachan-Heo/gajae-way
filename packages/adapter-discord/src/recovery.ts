@@ -484,7 +484,7 @@ export function expireUnresolvedLegacyAcknowledgements(
 			classification: "write-path-unknown",
 			attempts: 0,
 			at,
-			summary: `${count} message(s) up to this id were acknowledged before the gateway database was replaced and expired without evidence that they were handled`,
+			summary: `${count} message(s) up to this id were acknowledged by an older version and expired without gateway evidence that they were handled`,
 		});
 	return next;
 }
