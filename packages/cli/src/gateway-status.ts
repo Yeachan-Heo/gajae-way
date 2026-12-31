@@ -291,8 +291,10 @@ export async function readGatewayStatus(
 	}
 }
 
+export type GatewayStatusProbeOutcome = "healthy" | "failed" | "inconclusive";
+
 export interface GatewayStatusProbeResult {
-	readonly ok: boolean;
+	readonly outcome: GatewayStatusProbeOutcome;
 	readonly status?: GatewayStatusResult;
 	readonly error?: string;
 }
@@ -319,9 +321,11 @@ export async function probeGatewayStatus(
 			signal: controller.signal,
 			...(options.observeServing === undefined ? {} : { observeServing: options.observeServing }),
 		});
-		return { ok: true, status };
+		return { outcome: "healthy", status };
 	} catch (error) {
-		return { ok: false, error: error instanceof Error ? error.message : String(error) };
+		const message = error instanceof Error ? error.message : String(error);
+		if (error instanceof GatewaySocketPermissionDeniedError) return { outcome: "inconclusive", error: message };
+		return { outcome: "failed", error: message };
 	} finally {
 		clearTimeout(timer);
 	}

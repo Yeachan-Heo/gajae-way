@@ -77,7 +77,7 @@ const result: {
 	readLifecycle: string | null;
 	accepts: boolean | null;
 	acceptsError: string | null;
-	probe: { ok: boolean; error: string | null; lifecycle: string | null };
+	probe: { outcome: string; error: string | null; lifecycle: string | null };
 } = {
 	mode,
 	errnoName,
@@ -85,7 +85,7 @@ const result: {
 	readLifecycle: null,
 	accepts: null,
 	acceptsError: null,
-	probe: { ok: false, error: null, lifecycle: null },
+	probe: { outcome: "failed", error: null, lifecycle: null },
 };
 try {
 	result.readLifecycle = (await readGatewayStatus(socketPath, home)).lifecycle ?? null;
@@ -94,7 +94,7 @@ try {
 }
 const probe = await probeGatewayStatus(socketPath, home, 100);
 result.probe = {
-	ok: probe.ok,
+	outcome: probe.outcome,
 	error: probe.error ?? null,
 	lifecycle: probe.status?.lifecycle ?? null,
 };
