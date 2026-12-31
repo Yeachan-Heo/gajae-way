@@ -1,4 +1,10 @@
-import { hasLeadingSilenceMarker, isSilenceToken, isSilentOutput, WORK_REASON_CODES } from "@gajae-gateway/protocol";
+import {
+	hasLeadingSilenceMarker,
+	isSilenceToken,
+	isSilentOutput,
+	splitBreakParts,
+	WORK_REASON_CODES,
+} from "@gajae-gateway/protocol";
 
 /**
  * Splits a worker reply on `[BREAK]` like the chat path and drops every silent
@@ -28,7 +34,7 @@ export function utf8Prefix(text: string, maxBytes = 2048): string {
 }
 
 function replyParts(text: string, clipped: boolean): { readonly text: string; readonly complete: boolean }[] {
-	const raw = text.split(/\n\s*\[BREAK\]\s*\n?/);
+	const raw = splitBreakParts(text);
 	const trailingDelimiter = raw.length > 1 && (raw[raw.length - 1] ?? "").trim().length === 0;
 	const parts = raw.map((part) => part.trim()).filter((part) => part.length > 0);
 	return parts.map((part, index) => ({
@@ -265,7 +271,7 @@ export function reclassifyLegacyWorkReportText(
 		// Preserve them as content when they belong to a non-silent part instead of
 		// discarding visible output (for example a fact-shaped final `[BREAK]` part).
 		const factsSuffix = suffix.slice(0, completionMatch?.index ?? suffix.length);
-		const lastPart = (content.split(/\n\s*\[BREAK\]\s*\n?/).at(-1) ?? "").trim();
+		const lastPart = (splitBreakParts(content).at(-1) ?? "").trim();
 		if (factsSuffix !== "" && !isSilentOutput(lastPart)) {
 			content += factsSuffix;
 			contentBytes = Buffer.byteLength(content, "utf8");

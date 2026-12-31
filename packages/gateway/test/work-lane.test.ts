@@ -83,7 +83,7 @@ import {
 	workAttemptDeliveryId,
 	workAttemptReportId,
 } from "../src/store/groups/work";
-import { reclassifyLegacyWorkReportText, utf8Prefix } from "../src/work-output";
+import { reclassifyLegacyWorkReportText, utf8Prefix, visibleWorkOutput } from "../src/work-output";
 import { hangingStatusRepo, hookPid, pidAlive, untilGone } from "./fixtures/git-hang";
 import {
 	createOwnedSessionFixture,
@@ -7059,6 +7059,20 @@ for (const [label, text] of [
 		expect(f.db.outbox.rows()).toHaveLength(0);
 	});
 }
+
+test("a fenced [BREAK]/[SILENT] example keeps visible prose after the fence in work output", () => {
+	const raw = ["Protocol example:", "```text", "[BREAK]", "[SILENT]", "```", "visible answer after the fence"].join(
+		"\n",
+	);
+	expect(visibleWorkOutput(raw)).toBe(raw);
+	const report = `[lane a] completed: ${raw}`;
+	const output = {
+		disposition: "available" as const,
+		excerpt: raw,
+		proof: { byteLength: Buffer.byteLength(raw, "utf8") },
+	};
+	expect(reclassifyLegacyWorkReportText(report, output)).toBe(report);
+});
 
 test("fresh mixed [BREAK] output classifies each part before persistence and fallback formatting", async () => {
 	const f = await fixture({ ownerTarget: () => origin, personaHold: () => "sdk_unavailable" });

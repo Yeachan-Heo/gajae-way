@@ -8,6 +8,7 @@ import {
 	parseFileReply,
 	platformSupportsFiles,
 	type ReactionRef,
+	splitBreakParts,
 } from "@gajae-gateway/protocol";
 import { isTurnFailureNotice } from "../delivery-identity";
 import type { DeliveryRow, ExpiredDeliveryRow, LedgerOutcome } from "../store/groups/outbox";
@@ -111,8 +112,7 @@ export interface PreparedPost {
 function revalidateLegacyPayload(payload: ChatMessagePayload): ChatMessagePayload | undefined {
 	if (payload.reaction !== undefined || payload.file !== undefined) return payload;
 	if (typeof payload.text !== "string") return payload;
-	const parts = payload.text
-		.split(/\n\s*\[BREAK\]\s*\n?/)
+	const parts = splitBreakParts(payload.text)
 		.map((part) => part.trim())
 		.filter((part) => part.length > 0);
 	if (parts.length === 0) return payload;
@@ -552,22 +552,25 @@ export class DeliveryService {
 			deliverable.push({ row, payload: revalidated });
 			if (!changed) continue;
 			rewrites.push({ row, payloadJson: JSON.stringify(revalidated) });
-			if (!isPostDeliveryId(row.deliveryId)) continue;
+			if (!isPostDeliveryId(row.deliveryId) || !this.#store.outbox.neverHandedOff(row.deliveryId)) continue;
 			captures ??= this.#store.memory.postCaptures();
 			postProjections.push(this.#postProjection(row, revalidated, previousText, captures));
 		}
 		if (silent.length > 0 || rewrites.length > 0) {
 			const revokedPosts: string[] = [];
+			const suppressedPosts: string[] = [];
 			this.#store.transaction((tx) => {
 				for (const rewrite of rewrites)
 					this.#store.outbox.updateRevalidatedPayload(tx, rewrite.row.deliveryId, rewrite.payloadJson);
 				for (const projection of postProjections) {
 					if (this.#store.reconcilePostProjection(tx, projection)) revokedPosts.push(projection.deliveryId);
 				}
-				for (const row of silent) this.#store.suppressSilentDelivery(tx, row.deliveryId);
+				for (const row of silent) {
+					if (this.#store.suppressSilentDelivery(tx, row.deliveryId).projectionsRevoked)
+						suppressedPosts.push(row.deliveryId);
+				}
 			});
 			for (const row of silent) console.info(`gateway delivery suppressed deliveryId=${row.deliveryId} reason=silent`);
-			const suppressedPosts = silent.filter((row) => isPostDeliveryId(row.deliveryId)).map((row) => row.deliveryId);
 			const affectedPosts = [...suppressedPosts, ...revokedPosts];
 			if (affectedPosts.length > 0) this.#onPostSuppressed?.(affectedPosts);
 		}
@@ -598,11 +601,12 @@ export class DeliveryService {
 			if (revalidated === payload) {
 				projectedPayload = payload;
 				previousText = undefined;
-			} else if (row.state === "expired") {
+			} else if (row.state === "expired" && this.#store.outbox.neverHandedOff(row.deliveryId)) {
 				// Base-expired cross-posts are excluded from stale/undelivered replay
 				// selectors; reconcile their context and captures at startup under the
-				// current silence policy. Confirmed deliveries were really posted and
-				// keep their projections.
+				// current silence policy only when durable state proves they were never
+				// handed to an adapter. Confirmed or handed-off posts keep their
+				// projections as the uncertain record.
 				projectedPayload = revalidated ?? { ...payload, text: "" };
 				previousText = payload.text;
 			} else {

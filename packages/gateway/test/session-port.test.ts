@@ -25,6 +25,7 @@ import {
 	SessionCreateHeldError,
 	SessionReadinessTimeoutError,
 	SessionRequestTimeoutError,
+	spokenParts,
 } from "../src/orchestrator/session-port";
 import {
 	RelayClosedError,
@@ -48,6 +49,12 @@ import {
 
 let home = "";
 let database: Store | undefined;
+
+test("spokenParts keeps [REPLY:] examples inside fenced code", () => {
+	const reply = ["Example:", "```text", "[REPLY:123]", "```", "visible answer"].join("\n");
+	expect(spokenParts(reply)).toEqual([reply]);
+	expect(spokenParts("[REPLY:123] visible answer")).toEqual(["visible answer"]);
+});
 
 test("opt-in fake ownership records only successful binds and refuses unknown saved sessions", async () => {
 	home = await mkdtemp(join(tmpdir(), "gajaeway-fake-ownership-"));

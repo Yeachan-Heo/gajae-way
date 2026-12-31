@@ -1,6 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
-import { containsSilenceToken, isSilenceToken, type PromptImage, parseFileReply } from "@gajae-gateway/protocol";
+import {
+	containsSilenceToken,
+	isSilenceToken,
+	markdownCodeRanges,
+	type PromptImage,
+	parseFileReply,
+	splitBreakParts,
+} from "@gajae-gateway/protocol";
 import {
 	assertControlAllowed,
 	assertValidOpRef,
@@ -42,7 +49,6 @@ import {
 	type FailedTurnEvidence,
 	type FailedTurnEvidenceInput,
 	locateSavedTranscript,
-	readFailedTransportCause,
 	readFailedTurnEvidence,
 } from "./failed-turn-evidence";
 import { gjcMaySupportSessionExitReceipts, isSessionGoneCode } from "./gjc-contract";
@@ -337,12 +343,24 @@ function isUnsupportedOperationFailure(error: unknown): boolean {
  * another part.
  */
 export function spokenParts(text: string): string[] {
-	return text
-		.split(/\n\s*\[BREAK\]\s*\n?/)
+	return splitBreakParts(text)
 		.map((part) => part.trim())
 		.filter((part) => part.length > 0 && !isSilenceToken(part) && !containsSilenceToken(part))
-		.map((part) => part.replace(/\[REPLY:[^\]\s]+\]/g, "").trim())
+		.map((part) => stripReplyTargets(part).trim())
 		.filter((part) => part.length > 0);
+}
+
+/** Remove [REPLY:<id>] routing tokens outside Markdown code; quoted examples stay intact. */
+function stripReplyTargets(text: string): string {
+	const code = markdownCodeRanges(text);
+	let out = "";
+	let cursor = 0;
+	for (const match of text.matchAll(/\[REPLY:[^\]\s]+\]/g)) {
+		if (code.some(([start, end]) => match.index >= start && match.index < end)) continue;
+		out += text.slice(cursor, match.index);
+		cursor = match.index + match[0].length;
+	}
+	return out + text.slice(cursor);
 }
 
 /** True when nothing in `text` would be posted. */
@@ -358,8 +376,7 @@ export function isSilentReply(text: string): boolean {
  */
 export function isDeliverableReply(text: string): boolean {
 	if (!isSilentReply(text)) return true;
-	return text
-		.split(/\n\s*\[BREAK\]\s*\n?/)
+	return splitBreakParts(text)
 		.map((part) => part.trim())
 		.some((part) => part.length > 0 && (parseFileReply(part)?.paths.length ?? 0) > 0);
 }

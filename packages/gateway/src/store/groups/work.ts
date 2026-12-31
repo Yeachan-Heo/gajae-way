@@ -6,6 +6,7 @@ import {
 	type OriginRef,
 	originKey,
 	parseOriginKey,
+	splitBreakParts,
 	validateOriginRef,
 	WORK_REASON_CODES,
 } from "@gajae-gateway/protocol";
@@ -643,7 +644,7 @@ function reclassifiedVisibleOutput(current: WorkAttemptRuntime, next: WorkAttemp
 	)
 		return false;
 	const clipped = Buffer.byteLength(current.output.excerpt, "utf8") < current.output.proof.byteLength;
-	const rawParts = current.output.excerpt.split(/\n\s*\[BREAK\]\s*\n?/);
+	const rawParts = splitBreakParts(current.output.excerpt);
 	const trailingDelimiter = rawParts.length > 1 && (rawParts[rawParts.length - 1] ?? "").trim().length === 0;
 	const parts = rawParts.map((part) => part.trim()).filter((part) => part.length > 0);
 	const visibleParts = parts.filter(

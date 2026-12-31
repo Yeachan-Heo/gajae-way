@@ -18,6 +18,7 @@ import {
 	PROFILE_VERSION,
 	ProtocolError,
 	parseOriginKey,
+	splitBreakParts,
 	validateOriginRef,
 } from "../src/index";
 
@@ -440,6 +441,8 @@ describe("isSilentOutput", () => {
 		expect(isSilentOutput("reply with `[SILENT]` to stay quiet")).toBe(false);
 		expect(isSilentOutput("`[SILENT]` is the silence marker")).toBe(false);
 		expect(isSilentOutput("```\n[SILENT]\n```")).toBe(false);
+		expect(isSilentOutput("Here is the example:\n```text\n[BREAK]\n[SILENT]")).toBe(false);
+		expect(isSilentOutput("Here is the example:\n~~~text\n[SILENT]")).toBe(false);
 		// Stripping code must not make a later marker look leading
 		expect(isSilentOutput("`code` [SILENT] trailing prose")).toBe(false);
 		// On its own line but preceded and followed by more prose
@@ -453,5 +456,30 @@ describe("isSilentOutput", () => {
 		expect(isSilentOutput("This is a real response")).toBe(false);
 		// Case-sensitive embedded markers: [Silent], [silent] only, not mixed case
 		expect(isSilentOutput("preamble [Silent]")).toBe(false);
+	});
+});
+
+describe("splitBreakParts", () => {
+	test("keeps [BREAK] inside fenced code as literal example text", () => {
+		const fenced = [
+			"Here is the protocol example:",
+			"```text",
+			"[BREAK]",
+			"[SILENT]",
+			"```",
+			"This prose after the fence is visible.",
+		].join("\n");
+		expect(splitBreakParts(fenced)).toEqual([fenced]);
+		expect(splitBreakParts(`first\n[BREAK]\n${fenced}`)).toEqual(["first", fenced]);
+		expect(splitBreakParts(fenced.replace(/\n/g, "\r\n"))).toEqual([fenced.replace(/\n/g, "\r\n")]);
+		for (const fence of ["~~~md", "````md"]) {
+			const block = `${fence}\n[BREAK]\n[SILENT]\nvisible after`;
+			expect(splitBreakParts(block)).toEqual([block]);
+		}
+		// An invalid backtick opener (backtick in info string) is prose, not a fence.
+		expect(splitBreakParts("```foo`bar\n[BREAK]\n```")).toEqual(["```foo`bar", "```"]);
+		// Ordinary delimiters still split into trimmed parts the delivery path trims.
+		expect(splitBreakParts("a\n[BREAK]\nb")).toEqual(["a", "b"]);
+		expect(splitBreakParts("a\n\n[BREAK]\n\nb")).toEqual(["a", "b"]);
 	});
 });

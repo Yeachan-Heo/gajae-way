@@ -257,16 +257,25 @@ export class Store {
 	 * Atomically suppress a silent replay delivery and detach only a linked open
 	 * requester-answer obligation the ledger proves was never handed to an adapter.
 	 */
-	suppressSilentDelivery(tx: WriteTx, deliveryId: string): boolean {
+	suppressSilentDelivery(
+		tx: WriteTx,
+		deliveryId: string,
+	): {
+		readonly transitioned: boolean;
+		readonly projectionsRevoked: boolean;
+	} {
 		const row = this.outbox.get(deliveryId);
 		const neverHandedOff = this.outbox.neverHandedOff(deliveryId);
 		const outcome = this.outbox.suppressSilent(tx, deliveryId);
 		const transitioned = outcome === "transitioned";
 		const terminalExpired = outcome === "already_terminal" && row?.state === "expired";
-		if (transitioned && neverHandedOff) this.answers.releaseSilentDelivery(tx, deliveryId);
-		// An expired row is already terminal, but its cross-post projections still
-		// carry prose suppressed under the current policy and must be revoked.
-		if ((transitioned || terminalExpired) && row && isPostDeliveryId(deliveryId)) {
+		if ((transitioned || terminalExpired) && neverHandedOff) this.answers.releaseSilentDelivery(tx, deliveryId);
+		// Stop retries for every silent row, but revoke cross-post projections only
+		// when durable state proves the post was never handed to an adapter. An
+		// inflight or ambiguous legacy post may already be visible in the channel,
+		// so its context and memory captures stay as the uncertain record.
+		let projectionsRevoked = false;
+		if ((transitioned || terminalExpired) && neverHandedOff && row && isPostDeliveryId(deliveryId)) {
 			this.inbox.suppressPostContext(tx, row.originKey, deliveryId);
 			this.memory.suppressDeliveryCaptures(tx, {
 				deliveryId,
@@ -274,8 +283,9 @@ export class Store {
 				originKey: row.originKey,
 				text: deliveryPayloadText(row),
 			});
+			projectionsRevoked = true;
 		}
-		return transitioned;
+		return { transitioned, projectionsRevoked };
 	}
 
 	/** Read-only check used to skip write transactions for already-clean projections. */

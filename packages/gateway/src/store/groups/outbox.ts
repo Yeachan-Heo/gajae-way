@@ -306,7 +306,7 @@ export class OutboxGroup {
 		const row = this.#db
 			.prepare("SELECT state, attempts, handed_off FROM deliveries WHERE delivery_id = ?")
 			.get(deliveryId) as { state: string; attempts: number; handed_off: number } | null;
-		return row?.state === "pending" && row.attempts === 0 && row.handed_off === 0;
+		return row !== null && row.state !== "confirmed" && row.attempts === 0 && row.handed_off === 0;
 	}
 
 	/**

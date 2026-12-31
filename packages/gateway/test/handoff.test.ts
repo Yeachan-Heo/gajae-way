@@ -375,6 +375,9 @@ test("post and send blocks become [POST:] parts in place; an unclosed one ends a
 	});
 	// An empty post carries nothing to send.
 	expect(extractRoutingBlocks("hi [POST:a] [POSTDONE]").text).toBe("hi");
+	// A fenced [BREAK] example does not end an unclosed post block.
+	const fencedPost = "[POST:a] 보고\n```text\n[BREAK]\n[SILENT]\n```\n로컬 설명";
+	expect(extractRoutingBlocks(fencedPost)).toEqual({ text: fencedPost, handoffs: [] });
 });
 
 test("tokens quoted in code are text", () => {

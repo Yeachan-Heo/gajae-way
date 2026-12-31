@@ -34,6 +34,7 @@ import {
 	type MonitorEventSettlementPublic,
 	type MonitorRecord,
 	type MonitorScheduleProjection,
+	markdownCodeRanges,
 	negotiate,
 	OPS_CYCLE_DEFAULT_LIMIT,
 	OPS_CYCLE_MAX_LIMIT,
@@ -66,6 +67,7 @@ import {
 	SESSION_LIST_MAX_BOOTSTRAP_ITEMS,
 	SESSION_LIST_MAX_LIMIT,
 	SESSION_LIST_MAX_RESPONSE_BYTES,
+	splitBreakParts,
 	validateOriginRef,
 	WORK_JOBS_DEFAULT_LIMIT,
 	WORK_JOBS_MAX_LIMIT,
@@ -4948,10 +4950,35 @@ async function editChat(
 	await runtime.personaSessions.notifyInbound(key);
 }
 
+/** First [REPLY:<id>] outside Markdown code. */
+function firstReplyTarget(text: string): string | undefined {
+	const code = markdownCodeRanges(text);
+	for (const match of text.matchAll(/\[REPLY:([^\]\s]+)\]/g)) {
+		const target = match[1];
+		if (target !== undefined && !code.some(([start, end]) => match.index >= start && match.index < end)) return target;
+	}
+	return undefined;
+}
+
+/** Strip [REPLY:] and [BREAK] control tokens outside Markdown code; quoted code keeps them verbatim. */
+function stripReplyControlTokens(text: string): string {
+	const code = markdownCodeRanges(text);
+	const outsideCode = (at: number) => !code.some(([start, end]) => at >= start && at < end);
+	let out = "";
+	let cursor = 0;
+	for (const match of text.matchAll(/\s*\[(?:REPLY:[^\]\s]+|BREAK)\]\s*/g)) {
+		const tokenOffset = match.index + match[0].search(/\[/);
+		if (!outsideCode(tokenOffset)) continue;
+		if (match.index > cursor) out += text.slice(cursor, match.index);
+		out += " ";
+		cursor = match.index + match[0].length;
+	}
+	return out + text.slice(cursor);
+}
+
 /** A reply is wholly silent when every [BREAK] part is empty or a silence directive. */
 function isWhollySilentText(text: string): boolean {
-	const parts = text
-		.split(/\n\s*\[BREAK\]\s*\n?/)
+	const parts = splitBreakParts(text)
 		.map((part) => part.trim())
 		.filter((part) => part.length > 0);
 	return parts.length > 0 && parts.every((part) => isSilentOutput(part));
@@ -4964,8 +4991,7 @@ function isWhollySilentText(text: string): boolean {
  * remains to emit.
  */
 function loopbackTerminalText(text: string): string | undefined {
-	const parts = text
-		.split(/\n\s*\[BREAK\]\s*\n?/)
+	const parts = splitBreakParts(text)
 		.map((part) => part.trim())
 		.filter((part) => part.length > 0);
 	if (parts.length === 0) return undefined;
@@ -6256,8 +6282,7 @@ async function createInboundTurnLifecycle(
 		// of inheriting the last surviving planned part's target.
 		const fileSourcePart = new Map<string, string>();
 		if (fileReply) {
-			for (const rawPart of message
-				.split(/\n\s*\[BREAK\]\s*\n?/)
+			for (const rawPart of splitBreakParts(message)
 				.map((part) => part.trim())
 				.filter((part) => part.length > 0)) {
 				for (const path of parseFileReply(rawPart)?.paths ?? [])
@@ -6302,13 +6327,13 @@ async function createInboundTurnLifecycle(
 				if (resolved.ok) return resolved.key;
 			}
 			const part = postMatch ? rawPart.slice(postMatch[0].length) : rawPart;
-			const replyMatch = part.match(/\[REPLY:([^\]\s]+)\]/);
-			if (replyMatch?.[1]) {
-				const conversation = replyTargetConversation(replyMatch[1], origin, runtime.config);
+			const replyTarget = firstReplyTarget(part);
+			if (replyTarget) {
+				const conversation = replyTargetConversation(replyTarget, origin, runtime.config);
 				if (
 					origin.platform === "discord" &&
 					origin.kind === "thread" &&
-					(replyMatch[1] === origin.parentId ||
+					(replyTarget === origin.parentId ||
 						(conversation?.ok && conversation.target.conversationId === origin.parentId))
 				)
 					return key;
@@ -6319,7 +6344,8 @@ async function createInboundTurnLifecycle(
 		const suppressedPartRoute = (rawPart: string): string => {
 			const postMatch = rawPart.match(POST_TOKEN);
 			const rest = postMatch ? rawPart.slice(postMatch[0].length) : rawPart;
-			const replyToken = rest.match(/\[REPLY:[^\]\s]+\]/)?.[0] ?? "";
+			const replyTarget = firstReplyTarget(rest);
+			const replyToken = replyTarget ? `[REPLY:${replyTarget}]` : "";
 			return [postMatch?.[0].trim() ?? "", replyToken].filter(Boolean).join(" ");
 		};
 		const filePartReplyTo = (rawPart: string): string | undefined => {
@@ -6330,7 +6356,7 @@ async function createInboundTurnLifecycle(
 				part = rawPart.slice(postMatch[0].length);
 				post = resolvePostTarget(postMatch[1] ?? "", origin, runtime.config).ok;
 			}
-			let replyTarget = part.match(/\[REPLY:([^\]\s]+)\]/)?.[1];
+			let replyTarget = firstReplyTarget(part);
 			if (!post && replyTarget) {
 				const conversation = replyTargetConversation(replyTarget, origin, runtime.config);
 				if (
@@ -6360,8 +6386,7 @@ async function createInboundTurnLifecycle(
 			}
 			silentMediaParts.push({ route, routeKey, paths });
 		};
-		for (const part of message
-			.split(/\n\s*\[BREAK\]\s*\n?/)
+		for (const part of splitBreakParts(message)
 			.map((part) => part.trim())
 			.filter((part) => part.length > 0)) {
 			const mediaBody = parseFileReply(part)?.body;
@@ -6432,12 +6457,10 @@ async function createInboundTurnLifecycle(
 			// Reply-threading: a part may open with [REPLY:<platform message id>] to
 			// answer a specific message; mentions are plain <@author id> in the text.
 			// A reply target belongs to this conversation, so a post ignores it.
-			const replyMatch = part.match(/\[REPLY:([^\]\s]+)\]/);
-			const body = (replyMatch ? part.replace(/\s*\[REPLY:[^\]\s]+\]\s*/g, " ") : part)
-				.replace(/\s*\[BREAK\]\s*/g, " ")
-				.trim();
+			const replyTargetMatch = firstReplyTarget(part);
+			const body = stripReplyControlTokens(part).trim();
 			if (!body) continue;
-			let replyTarget = replyMatch?.[1];
+			let replyTarget = replyTargetMatch;
 			if (!post && replyTarget) {
 				// [REPLY:<channel>] is a post; as a message id it would land here while
 				// the persona believes it spoke in that channel.
@@ -6817,8 +6840,7 @@ async function createInboundTurnLifecycle(
 	const localReplyText = (raw: string): string => {
 		const withoutWake = extractWakeLines(raw).text;
 		const withoutWatch = extractWatchLines(withoutWake).text;
-		return extractRoutingBlocks(withoutWatch)
-			.text.split(/\n\s*\[BREAK\]\s*\n?/)
+		return splitBreakParts(extractRoutingBlocks(withoutWatch).text)
 			.map((part) => part.trim())
 			.filter((part) => part.length > 0 && !/^\[POST:[^\]]*\]\s*/.test(part))
 			.join("\n");

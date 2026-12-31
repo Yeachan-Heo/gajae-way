@@ -184,6 +184,21 @@ test("a silent [BREAK] part keeps its native MEDIA line beside a spoken part", a
 	expect(delivered).not.toContain("internal note");
 });
 
+test("a fenced [REPLY:id] example does not route a silent native MEDIA part", async () => {
+	const attachment = "/absolute/report.txt";
+	const fencedReply = "123456789012345678";
+	const reply = ["[SILENT] internal note", "```text", `[REPLY:${fencedReply}]`, "```", `MEDIA:${attachment}`].join(
+		"\n",
+	);
+	const { frames } = await openChannelGateway(reply);
+	const delivered = frames
+		.filter((frame) => frame.type === "event" && frame.event === "chat.message")
+		.map((frame) => frame.payload);
+	expect(delivered).toHaveLength(1);
+	expect(delivered[0].text).toBe(`MEDIA:${attachment}`);
+	expect(delivered[0].replyToMessageId).not.toBe(fencedReply);
+});
+
 test("a MEDIA line before a leading [SILENT] marker is preserved", async () => {
 	const attachment = "/absolute/report.txt";
 	const { frames } = await openChannelGateway(`MEDIA:${attachment}\n[SILENT] routine note`);
@@ -247,6 +262,26 @@ test("a leading silent part in a [BREAK] reply does not discard a later spoken p
 		.join("\n");
 	expect(delivered).toContain("PR #8551은 이미 머지되었습니다");
 	expect(delivered).not.toContain("[SILENT]");
+});
+
+test("a fenced [BREAK]/[SILENT] example does not silence prose after the fence", async () => {
+	const reply = [
+		"프로토콜 예시입니다:",
+		"```text",
+		"[BREAK]",
+		"[SILENT]",
+		"```",
+		"형님, 이 예시 뒤의 문장은 실제 답변입니다.",
+	].join("\n");
+	const { frames } = await openChannelGateway(reply);
+	const delivered = frames
+		.filter((frame) => frame.type === "event" && frame.event === "chat.message")
+		.map((frame) => frame.payload.text);
+	expect(delivered).toHaveLength(1);
+	expect(delivered[0]).toContain("```text");
+	expect(delivered[0]).toContain("[BREAK]");
+	expect(delivered[0]).toContain("[SILENT]");
+	expect(delivered[0]).toContain("실제 답변입니다");
 });
 
 test("reconnect revalidates pre-upgrade pending rows under the current silence policy", async () => {
@@ -1191,7 +1226,7 @@ test("suppressing a post with its own capture leaves an identical unlinked captu
 	}
 });
 
-test("legacy silent cross-post suppression purges already-written captures for ambiguous and in-flight rows", async () => {
+test("legacy ambiguous silent cross-post suppression stops retries but preserves projections", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-silence-post-written-"));
 	const database = await Store.open(join(directory, "gateway.db"));
 	try {
@@ -1253,19 +1288,133 @@ test("legacy silent cross-post suppression purges already-written captures for a
 			database.outbox.fail(tx, ambiguousId, true, "ambiguous");
 		});
 		expect(await searchMemory(root, "writtenprivatepostmarker", 10)).not.toEqual([]);
-		const delivery = new DeliveryService(database);
+		const revoked: string[][] = [];
+		const delivery = new DeliveryService(database, undefined, (ids) => revoked.push([...ids]));
 		expect(delivery.sweep(Date.now(), true, true).payloads).toHaveLength(0);
 		expect(database.outbox.get(writtenId)?.state).toBe("expired");
 		expect(database.outbox.get(ambiguousId)?.state).toBe("expired");
-		expect(database.inbox.recentContext(originKey, 100, new Date(0).toISOString())).toEqual([]);
+		// Handoff may already have reached the platform: keep the uncertain context
+		// and memory projections while stopping retries.
+		expect(database.inbox.contextRowByMessage(originKey, `post/${writtenId}`)?.body).toBe(writtenText);
+		expect(database.inbox.contextRowByMessage(originKey, `post/${ambiguousId}`)?.body).toBe(ambiguousText);
+		expect(database.memory.get(deterministicPostMemoryIntentId(writtenId))?.state).toBe("written");
+		expect(database.memory.get(deterministicPostMemoryIntentId(ambiguousId))?.state).toBe("written");
+		expect(revoked).toEqual([]);
 		const queue = new MemoryClosureQueue(database, directory);
 		await queue.initialize();
-		expect(await searchMemory(root, "writtenprivatepostmarker", 10)).toEqual([]);
-		for (const path of await corpusEntries(root)) {
-			const content = await readFile(join(root, path), "utf8");
-			expect(content).not.toContain(writtenText);
-		}
+		expect(await searchMemory(root, "writtenprivatepostmarker", 10)).not.toEqual([]);
 		expect(await searchMemory(root, "keep", 10)).not.toEqual([]);
+	} finally {
+		database.close();
+	}
+});
+
+test("startup repair preserves expired handed-off legacy silent post projections", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-silence-expired-handed-"));
+	const database = await Store.open(join(directory, "gateway.db"));
+	try {
+		const origin = { platform: "discord", kind: "channel", conversationId: "expired-handed-target" } as const;
+		const originKey = "discord/channel/expired-handed-target";
+		const deliveryId = "gw-po-expired-handed-silent";
+		const text = "[SILENT] expiredhandedprivatepostmarker prose";
+		const intentId = deterministicPostMemoryIntentId(deliveryId);
+		database.transaction((tx) => {
+			database.outbox.create(tx, {
+				deliveryId,
+				turnId: "expired-handed-turn",
+				originKey,
+				payloadJson: JSON.stringify({
+					deliveryId,
+					turnId: "expired-handed-turn",
+					origin,
+					role: "assistant",
+					text,
+					final: false,
+				}),
+			});
+			database.outbox.markInflight(tx, deliveryId);
+			database.inbox.contextRecord(tx, {
+				messageId: `post/${deliveryId}`,
+				originKey,
+				authorName: "you (posted here)",
+				body: text,
+			});
+			database.memory.createIntent(tx, {
+				id: intentId,
+				kind: "daily_capture",
+				payloadJson: JSON.stringify({
+					kind: "daily_capture",
+					originRefJson: JSON.stringify(origin),
+					userText: "(posted here from elsewhere)",
+					replyText: text,
+				}),
+			});
+		});
+		database.transaction((tx) =>
+			database.outbox.expireStale(tx, 24 * 60 * 60 * 1000, Date.now() + 2 * 24 * 60 * 60 * 1000),
+		);
+		expect(database.outbox.get(deliveryId)?.state).toBe("expired");
+		const revoked: string[][] = [];
+		new DeliveryService(database, undefined, (ids) => revoked.push([...ids])).repairSettledPostProjections();
+		expect(revoked).toEqual([]);
+		expect(database.outbox.get(deliveryId)?.state).toBe("expired");
+		expect(database.inbox.contextRowByMessage(originKey, `post/${deliveryId}`)?.body).toBe(text);
+		expect(database.memory.get(intentId)?.state).toBe("queued");
+	} finally {
+		database.close();
+	}
+});
+
+test("replay preserves projections for a handed-off legacy mixed silent post", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-silence-mixed-inflight-"));
+	const database = await Store.open(join(directory, "gateway.db"));
+	try {
+		const origin = { platform: "discord", kind: "channel", conversationId: "mixed-inflight-target" } as const;
+		const originKey = "discord/channel/mixed-inflight-target";
+		const deliveryId = "gw-po-mixed-inflight";
+		const text = "[SILENT] mixedinflightprivatepostmarker note\nMEDIA:/tmp/report.txt";
+		const sanitized = "MEDIA:/tmp/report.txt";
+		const intentId = deterministicPostMemoryIntentId(deliveryId);
+		database.transaction((tx) => {
+			database.outbox.create(tx, {
+				deliveryId,
+				turnId: "mixed-inflight-turn",
+				originKey,
+				payloadJson: JSON.stringify({
+					deliveryId,
+					turnId: "mixed-inflight-turn",
+					origin,
+					role: "assistant",
+					text,
+					final: false,
+				}),
+			});
+			database.outbox.markInflight(tx, deliveryId);
+			database.inbox.contextRecord(tx, {
+				messageId: `post/${deliveryId}`,
+				originKey,
+				authorName: "you (posted here)",
+				body: text,
+			});
+			database.memory.createIntent(tx, {
+				id: intentId,
+				kind: "daily_capture",
+				payloadJson: JSON.stringify({
+					kind: "daily_capture",
+					originRefJson: JSON.stringify(origin),
+					userText: "(posted here from elsewhere)",
+					replyText: text,
+				}),
+			});
+		});
+		const revoked: string[][] = [];
+		const delivery = new DeliveryService(database, undefined, (ids) => revoked.push([...ids]));
+		const swept = delivery.sweep(Date.now(), true, true);
+		expect(swept.payloads.map((payload) => payload.text)).toEqual([sanitized]);
+		expect(JSON.parse(database.outbox.get(deliveryId)?.payloadJson ?? "null")).toMatchObject({ text: sanitized });
+		expect(database.inbox.contextRowByMessage(originKey, `post/${deliveryId}`)?.body).toBe(text);
+		expect(database.memory.get(intentId)?.state).toBe("queued");
+		expect(revoked).toEqual([]);
 	} finally {
 		database.close();
 	}
