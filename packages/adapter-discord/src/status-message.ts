@@ -616,8 +616,12 @@ export class ActivityStatusMessage {
 			// happened before the delay elapsed (or an authoritative allowed=false
 			// frame that cleared the entry) has no persisted message to adopt, so
 			// schedule a fresh entry anchored to the turn's elapsed clock.
-			entry = await this.#adoptPersisted(conversationId, progress);
+			const adopted = await this.#adoptPersisted(conversationId, progress);
 			if ((this.#clearEpochs.get(conversationId) ?? 0) !== clearEpoch) return;
+			// A concurrent progress frame may have installed the entry meanwhile;
+			// replacing it would post a second message for the same turn.
+			const installed = this.#entries.get(conversationId);
+			entry = installed && !installed.retired ? installed : adopted;
 			if (entry) {
 				this.#entries.set(conversationId, entry);
 			} else {

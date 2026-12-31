@@ -2193,6 +2193,31 @@ test("restarted adapter schedules a status when live progress has no persisted m
 	});
 });
 
+test("concurrent progress frames after a restart post one status message", async () => {
+	await withTempHome(async (home) => {
+		const storePath = join(home, "status-messages.json");
+		const h = harness();
+		const status = new ActivityStatusMessage(
+			h.discord,
+			h.log,
+			Date.now,
+			{ enabled: true, delayMs: 60_000, editThrottleMs: 1, deleteRetries: 0 },
+			{},
+			storePath,
+			{ botUserId: () => "bot-1" },
+		);
+		// No arm() and no persisted message: adapter restarted before the delay
+		// elapsed and a later progress frame arrives with the turn already past it.
+		await Promise.all([status.update(progress({ elapsedMs: 61_000 })), status.update(progress({ elapsedMs: 61_000 }))]);
+		await status.drain();
+		expect(h.sends).toEqual(["bash · 1 min"]);
+		await eventually(async () => (await readFile(storePath, "utf8")).includes("status-1"));
+		expect(JSON.parse(await readFile(storePath, "utf8"))).toMatchObject({
+			messages: { "status-1": { conversationId: "channel-1", turnId: "turn-1" } },
+		});
+	});
+});
+
 test("restarted adapter schedules a delayed status when progress arrives before the delay", async () => {
 	await withTempHome(async (home) => {
 		const storePath = join(home, "status-messages.json");
