@@ -7,6 +7,7 @@ export type FailedTurnEvidence = {
 		| "unsupported_input_status"
 		| "context_exhausted"
 		| "provider_quota_exhausted"
+		| "provider_auth_failed"
 		| "provider_rate_limited"
 		| "provider_refusal";
 	/** provider_rate_limited only: the provider's `retry-after` header (whole seconds) in milliseconds. */
@@ -51,6 +52,10 @@ function reason(message: Row): FailedTurnEvidence["reason"] | undefined {
 	if (message.role !== "assistant" || message.stopReason !== "error") return undefined;
 	const facts = record(message.transportFailure);
 	const status = message.errorStatus ?? facts?.status;
+	if (status === 401) {
+		if ([message.errorStatus, facts?.status].some((value) => value !== undefined && value !== 401)) return undefined;
+		return "provider_auth_failed";
+	}
 	if (status === 402) {
 		if ([message.errorStatus, facts?.status].some((value) => value !== undefined && value !== 402)) return undefined;
 		return "provider_quota_exhausted";

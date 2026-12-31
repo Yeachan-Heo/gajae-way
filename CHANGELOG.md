@@ -13,6 +13,9 @@
 - **monitors**: Record the authoring deliver/don't-deliver decision as a required boolean `deliver` field persisted with `authored_outputs`, reject contradictory `deliver:true` answers, use the stored decision across recovery, reconcile, digests and coverage accounting, and rebalance `MAX_BURST_EVENTS_PER_TURN` for the 16 KiB response ceiling
 - **cli**: Setup gives a new Discord or Telegram bot the mascot in one of ten random colours as its profile picture, and saves it as `avatar.jpg` for upload to Slack; a bot that already has a picture keeps it
 - **gateway**: Add Claude Code (`engine: "claude"`) and Codex CLI (`engine: "codex"`) as runtime engines on the same session transport as `agy`, always running with permission checks and sandboxing skipped, with conversation resume, crash recovery, `/model`, and `gajaeway setup --engine claude|codex`
+- **gateway**: On the GJC engine, tell the configured `ownerTarget` when the bot's AI account is refused or reaches its limit, and when it works again; setup of a new home saves the manager's DM as `ownerTarget`
+- **gateway**: A saved HTTP 401 is reported as `provider_auth_failed` and no longer retried
+- **gateway**: The memory-maintenance monitors seeded in a new database keep their notes internal instead of sending them to `ownerTarget`
 
 - **monitors**: Add an opt-in pre-author change check (`trigger.preAuthorCheck: "json-v1"`) that lets script monitors without `continuousCoverage` skip model authoring when a complete observation is unchanged (#1119)
 - **cli**: Show the planned action for each file in `gajaeway spawn --dry-run`, also exposed as `planned` in `--json` output (#1120)

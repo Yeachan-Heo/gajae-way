@@ -60,6 +60,8 @@ export interface RuntimeErrorDetail {
 	readonly message?: string;
 	/** The model provider's own code under a generic runtime code (`agent_error` → `token_expired`). */
 	readonly providerCode?: string;
+	/** ISO instant a rate-limited request may be repeated, when the provider named one. */
+	readonly retryAt?: string;
 }
 
 /** A gjc failure that carries the runtime's own structured code. */
@@ -70,6 +72,7 @@ export class GjcRuntimeError extends Error {
 	readonly runtimeMessage: string | undefined;
 	/** The model provider's code, when the runtime's terminal outcome reported one. */
 	readonly providerCode: string | undefined;
+	readonly retryAt: string | undefined;
 
 	constructor(message: string, detail: RuntimeErrorDetail = {}) {
 		super(message);
@@ -77,6 +80,7 @@ export class GjcRuntimeError extends Error {
 		this.code = detail.code;
 		this.runtimeMessage = detail.message;
 		this.providerCode = detail.providerCode;
+		this.retryAt = detail.retryAt;
 	}
 }
 
@@ -599,23 +603,19 @@ function describeFailure(error: unknown): RuntimeErrorDetail & { readonly text: 
 	};
 }
 
-const BROKER_REFRESH =
-	"For a broker-agent snapshot, update the original source profile, stop the broker and inspect private-copy drift. Only if overwriting those changes is acceptable, run `gajaeway setup --broker-agent --from DIR` with DIR set to that source, then restart the broker.";
-
 /**
  * What the owner can do about a provider failure the runtime reports under a
  * generic code. `agent_error provider_code=token_expired` used to be told to
  * resend in a moment, which can never work: the owner has to sign in again.
  * Keys are exact provider codes; a Map keeps lookup off the prototype chain.
  */
+const SIGN_IN_REMEDY =
+	"The bot's AI account needs a new sign-in. The owner can run `gajaeway login` on the bot's computer; then resend this message.";
 const PROVIDER_CODE_REMEDIES = new Map<string, string>([
-	[
-		"token_expired",
-		`The model sign-in (e.g. ChatGPT) has expired. The owner needs to sign in again on the gateway's source profile. ${BROKER_REFRESH} Once restored, resend this message.`,
-	],
+	["token_expired", SIGN_IN_REMEDY],
 	[
 		"usage_limit_reached",
-		`The model account's usage limit has been reached. Wait until the limit resets, or the owner can switch the model or account in the gateway's source profile. ${BROKER_REFRESH} Once restored, resend this message.`,
+		"The bot's AI account has reached its usage limit. Wait until the limit resets, or the owner can connect another account with `gajaeway login` on the bot's computer; then resend this message.",
 	],
 ]);
 
@@ -650,7 +650,9 @@ export function formatFailureChatNotice(error: unknown): string {
 	const remediable = isRebindableCode(described.code) || described.code === "rebind_cap_exceeded";
 	// The provider's code names the actual cause, so its remedy outranks the
 	// generic ones. A quota diagnosis is already the instruction; resending cannot help it.
-	const providerRemedy = described.providerCode ? PROVIDER_CODE_REMEDIES.get(described.providerCode) : undefined;
+	const providerRemedy =
+		(described.providerCode ? PROVIDER_CODE_REMEDIES.get(described.providerCode) : undefined) ??
+		(described.code === "provider_auth_failed" ? SIGN_IN_REMEDY : undefined);
 	const remedy = providerRemedy
 		? ` ${providerRemedy}`
 		: remediable

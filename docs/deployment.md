@@ -264,6 +264,12 @@ Continuous coverage is configured on each persisted monitor, not inferred from `
 
 Provision the private directory with `gajaeway setup --broker-agent` while the broker is stopped. By default, the command reads the operator's `~/.gjc/agent` profile; `--from DIR` selects another source. It copies only the source allowlist: required `agent.db` credentials (captured with a read-only SQLite snapshot), optional `models.yml` and `config.yml`, and the supported `model-presets` files (`state.json`, `state.backup.json`, `control.json`). Symlinks and live broker URL settings are refused. Gajaeway reads the source for provisioning and drift checks but does not write it.
 
+### When the AI account stops working
+
+If the model provider refuses the bot's sign-in or key, or its usage limit is reached, the gateway sends a fixed message to the configured `ownerTarget` — a DM by default, or whatever owner target was configured — once per incident, again after 24 hours while it lasts, and once when a turn succeeds again. A rate limit that resets within ten minutes is not reported. Conversations that fail also get their usual `[turn failed]` notice. Fix it with `gajaeway login` on the bot's computer. This covers the GJC engine only.
+
+On a new home, setup (`gajaeway setup`) opens the DM with the manager (the Slack member you chose, or the Discord application owner) and saves it as `ownerTarget`. That also makes this person the one owner on every platform; see `ownerTarget` above. An existing home needs `ownerTarget` in `config.json` to receive these messages.
+
 Provisioning uses the `broker` lease and journaled generations under `broker/provision/`. A staged `gen-*` generation is swapped into the private agent directory while the old files are held in `prev-*`; a manifest records the generation and entry fingerprints. If provisioning is interrupted, the broker host or next provisioning command recovers the journal under the same lease by finishing the manifest-committed generation or rolling back to the previous files.
 
 Inspect the provision result with `gajaeway-gateway broker-agent status` (or `--json`). Entry states distinguish source changes, private-copy changes, divergence, and missing inputs. `gajaeway ops cycle` projects that drift under `brokerAgent`; it raises `broker_agent_unprovisioned` for an unprovisioned/interrupted state or a missing required `agent.db` copy. Review other drift before forcing a new snapshot, since a changed private copy may contain broker-refreshed state.

@@ -843,7 +843,7 @@ test("a post-start failure under agent_error tells the room the provider's remed
 		});
 		await eventually(() => messages(client).length === 1, "failure notice was not delivered");
 		const notice = messages(client)[0]!.payload.text as string;
-		expect(notice).toContain("sign in again on the gateway's source profile");
+		expect(notice).toContain("`gajaeway login`");
 		expect(notice).toContain(
 			"(diagnosis: agent_error [provider: token_expired]: Agent run failed after execution started.)",
 		);
@@ -875,7 +875,7 @@ for (const reason of ["provider_quota_exhausted", "provider_rate_limited"] as co
 			await eventually(() => messages(client).length === 1, "failure notice was not delivered");
 			const notice = messages(client)[0]!.payload.text as string;
 			expect(notice).toContain("Wait until the limit resets");
-			expect(notice).toContain("switch the model or account");
+			expect(notice).toContain("connect another account");
 			expect(notice).toContain(`(diagnosis: ${reason} [provider: usage_limit_reached]:`);
 			if (reason === "provider_rate_limited") expect(notice).toMatch(/retry after \d{4}-\d\d-\d\dT/);
 			else expect(notice).toContain("HTTP 402");
