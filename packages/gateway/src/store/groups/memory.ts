@@ -293,11 +293,14 @@ export class MemoryGroup {
 	}
 
 	/**
-	 * Capture intents whose corpus entries must not enter prompts: quarantined
-	 * intents are revoked even while the asynchronous corpus purge is pending.
+	 * Captures revoked with their suppressed cross-post. Their corpus entries must not
+	 * enter prompts while the asynchronous purge is pending. A capture quarantined for
+	 * another reason, such as a failed commit, is still valid memory.
 	 */
-	quarantinedCaptureIntentIds(): ReadonlySet<string> {
-		const rows = this.#db.prepare("SELECT id FROM memory_intents WHERE state = 'quarantined'").all() as Array<{
+	suppressedCaptureIntentIds(): ReadonlySet<string> {
+		const rows = this.#db
+			.prepare("SELECT id FROM memory_intents WHERE state = 'quarantined' AND substr(quarantine_reason, 1, ?) = ?")
+			.all(SUPPRESSED_DELIVERY_REASON_PREFIX.length, SUPPRESSED_DELIVERY_REASON_PREFIX) as Array<{
 			readonly id: string;
 		}>;
 		return new Set(rows.map((row) => row.id));

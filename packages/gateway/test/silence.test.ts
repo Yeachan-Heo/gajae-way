@@ -1644,7 +1644,12 @@ test("bootstrap excludes a quarantined capture while its suppressed-capture purg
 		const dailyPath = join(root, await captureRoot(root), `${now.toISOString().slice(0, 10)}.md`);
 		expect(await readFile(dailyPath, "utf8")).toContain(secret);
 		expect((await buildSessionBootstrap({ home: directory, origin, epoch: 1, config, now })).text).toContain(secret);
-		const excluded = database.memory.quarantinedCaptureIntentIds();
+		// A capture quarantined by a failed commit is still valid memory and stays readable.
+		database.transaction((tx) => {
+			database.memory.createIntent(tx, { id: "visible-bootstrap-capture", kind: "daily_capture", payloadJson: "{}" });
+			database.memory.quarantine(tx, "visible-bootstrap-capture", "git commit failed");
+		});
+		const excluded = database.memory.suppressedCaptureIntentIds();
 		expect(excluded.has(intentId)).toBe(true);
 		const bootstrap = await buildSessionBootstrap({
 			home: directory,
@@ -1680,9 +1685,7 @@ test("server prompt bootstrap excludes a quarantined capture while startup purge
 		if (calls === 1) return pending;
 		return originalInitialize.call(this);
 	};
-	MemoryClosureQueue.prototype.revokeSuppressedDeliveries = function () {
-		return pending;
-	};
+	MemoryClosureQueue.prototype.revokeSuppressedDeliveries = () => pending;
 	try {
 		let memoryDailyPath = "";
 		const { sessionPort } = await openChannelGateway("[SILENT]", origin, async (database) => {

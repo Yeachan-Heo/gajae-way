@@ -56,7 +56,7 @@ import {
 	transitionToAwaitingChecks,
 } from "@gajae-gateway/subsession";
 import { DEFAULT_WORK_HELD_WAIT_LIMIT_MS, type GjcModelSelection, type WorkCommonsConfig } from "../config";
-import { buildDeliveryPayload } from "../delivery/delivery";
+import { buildDeliveryPayload, visibleReplyText } from "../delivery/delivery";
 import { probeLaneGitHubAuth } from "../guard/gh-guard";
 import { withMainThreadOperation } from "../main-thread-activity";
 import { verifyOperatorToken } from "../operator-auth";
@@ -6925,12 +6925,13 @@ export class WorkLaneManager {
 				let deliveryId = input.deliveryId;
 				if (input.text !== undefined) {
 					if (deliveryId !== undefined || typeof input.text !== "string" || !input.text.trim()) invalid("text");
-					// Keep speakable [BREAK] parts and drop silent ones before validating or hashing.
-					const answerText = visibleWorkOutput(input.text);
-					if (answerText === undefined || answerText.length > 16000) invalid("text");
 					const first = this.#db.answers.get(requestIds[0]);
 					if (!first || first.originKey !== owner)
 						throw new ProtocolError("unauthorized", "request is not owned by caller");
+					const answerOrigin = validateOriginRef(JSON.parse(first.originRefJson));
+					// Keep the speakable [BREAK] parts, as an ordinary reply does, before validating or hashing.
+					const answerText = visibleReplyText(input.text, answerOrigin.platform);
+					if (answerText === undefined || answerText.length > 16000) invalid("text");
 					// Preserve retry identity across restarts without publishing a guessable hash of unredacted text.
 					const keyName = "requester-answer-hmac-key";
 					let key = this.#db.core.metaGet(keyName);
@@ -6949,7 +6950,6 @@ export class WorkLaneManager {
 							return answer?.deliveryId === answerId && answer.state === "delivered";
 						})
 					) {
-						const answerOrigin = validateOriginRef(JSON.parse(first.originRefJson));
 						const payload = buildDeliveryPayload(
 							answerId,
 							answerOrigin,

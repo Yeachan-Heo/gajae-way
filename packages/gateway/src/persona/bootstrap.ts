@@ -515,7 +515,7 @@ export async function buildSessionBootstrap(input: {
 	readonly engagement?: BootstrapEngagement;
 	readonly config: GatewayConfig;
 	readonly now?: Date;
-	/** Quarantined capture intents whose corpus entries must not enter a prompt while purge is pending. */
+	/** Revoked captures whose corpus entries must not enter a prompt while their purge is pending. */
 	readonly excludedCaptureIntentIds?: ReadonlySet<string>;
 }): Promise<SessionBootstrap> {
 	const key = originKey(input.origin);

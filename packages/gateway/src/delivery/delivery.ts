@@ -104,45 +104,43 @@ export interface PreparedPost {
 }
 
 /**
- * Revalidates a persisted legacy payload against the current per-part silence
- * policy. Returns undefined when nothing speakable or attachable remains;
- * otherwise returns a payload with silent prose removed and native MEDIA paths
- * preserved, leaving unchanged payloads untouched.
+ * Drops the silent `[BREAK]` parts of a reply under the current silence policy.
+ * Native MEDIA paths of a dropped part are kept on platforms whose adapter reads
+ * them from the text. Returns undefined when nothing speakable or attachable
+ * remains, and the original text when nothing was dropped.
  */
-function revalidateLegacyPayload(payload: ChatMessagePayload): ChatMessagePayload | undefined {
-	if (payload.reaction !== undefined || payload.file !== undefined) return payload;
-	if (typeof payload.text !== "string") return payload;
-	const parts = splitBreakParts(payload.text)
+export function visibleReplyText(text: string, platform: OriginRef["platform"] | undefined): string | undefined {
+	const parts = splitBreakParts(text)
 		.map((part) => part.trim())
 		.filter((part) => part.length > 0);
-	if (parts.length === 0) return payload;
-	const preserveMedia = payload.origin !== undefined && !platformSupportsFiles(payload.origin.platform);
+	if (parts.length === 0) return text;
+	const preserveMedia = platform !== undefined && !platformSupportsFiles(platform);
 	const visible: string[] = [];
 	const visibleMedia = new Set<string>();
 	const silentMedia: string[] = [];
-	let dropped = false;
 	for (const part of parts) {
 		const parsed = parseFileReply(part);
-		const silent = isSilentOutput(part) || (parsed !== undefined && isSilentOutput(parsed.body));
-		if (silent) {
-			dropped = true;
-			if (preserveMedia) for (const path of parsed?.paths ?? []) silentMedia.push(path);
+		if (isSilentOutput(part) || (parsed !== undefined && isSilentOutput(parsed.body))) {
+			if (preserveMedia) silentMedia.push(...(parsed?.paths ?? []));
 			continue;
 		}
 		visible.push(part);
 		for (const path of parsed?.paths ?? []) visibleMedia.add(path);
 	}
-	const keptMedia = [...new Set(silentMedia.filter((path) => !visibleMedia.has(path)))];
-	if (visible.length === 0 && keptMedia.length === 0) return undefined;
-	if (!dropped && keptMedia.length === 0) return payload;
-	const mediaLines = keptMedia.map((path) => `MEDIA:${path}`).join("\n");
-	const text =
-		visible.length === 0
-			? mediaLines
-			: mediaLines
-				? `${visible.join("\n[BREAK]\n")}\n${mediaLines}`
-				: visible.join("\n[BREAK]\n");
-	return { ...payload, text };
+	if (visible.length === parts.length) return text;
+	const mediaLines = [...new Set(silentMedia.filter((path) => !visibleMedia.has(path)))]
+		.map((path) => `MEDIA:${path}`)
+		.join("\n");
+	return [visible.join("\n[BREAK]\n"), mediaLines].filter((block) => block !== "").join("\n") || undefined;
+}
+
+/** Revalidates a persisted legacy payload, leaving an unchanged one untouched. */
+function revalidateLegacyPayload(payload: ChatMessagePayload): ChatMessagePayload | undefined {
+	if (payload.reaction !== undefined || payload.file !== undefined) return payload;
+	if (typeof payload.text !== "string") return payload;
+	const text = visibleReplyText(payload.text, payload.origin?.platform);
+	if (text === undefined) return undefined;
+	return text === payload.text ? payload : { ...payload, text };
 }
 
 interface RevalidatedDelivery {

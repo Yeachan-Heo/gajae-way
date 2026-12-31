@@ -846,6 +846,21 @@ test("requester answer drops silent [BREAK] parts and keeps the speakable part",
 	expect(oversized.sent).toHaveLength(0);
 });
 
+test("requester answer keeps the MEDIA path of a silent part, as an ordinary reply does", async () => {
+	for (const [text, expected] of [
+		[
+			"[SILENT] note\nMEDIA:/absolute/report.txt\n[BREAK]\nvisible answer",
+			"visible answer\nMEDIA:/absolute/report.txt",
+		],
+		["[SILENT] note\nMEDIA:/absolute/report.txt", "MEDIA:/absolute/report.txt"],
+	] as const) {
+		const f = await fixture();
+		await f.start();
+		f.answers({ action: "resolve", requestIds: ["request-1"], text });
+		expect(f.sent.map((payload) => payload.text)).toEqual([expected]);
+	}
+});
+
 test("journal repair retains ambiguous answer correlation and text retry without resending", async () => {
 	const f = await fixture();
 	await f.start();
