@@ -190,6 +190,37 @@ test("a MEDIA: line becomes a file delivery in the reply's thread and leaves the
 	expect(database.outbox.rows().some((row) => row.delivery_id === file.payload.deliveryId)).toBe(true);
 });
 
+test("a MEDIA file from a suppressed [REPLY] part keeps its own Slack thread target", async () => {
+	const visibleTarget = "C1:1726543210.000200";
+	const silentTarget = "C1:1726543210.000300";
+	const { client } = await gateway((home) => {
+		const attachment = join(home, "workspace", "report.csv");
+		return `[REPLY:${visibleTarget}] visible answer\n[BREAK]\n[REPLY:${silentTarget}] [SILENT] internal note\nMEDIA:${attachment}`;
+	});
+	sendMessage(client, SLACK_ORIGIN, SLACK_TRIGGER);
+	await waitForReply(client);
+	const delivered = messages(client.frames);
+	const text = delivered.filter((frame) => !frame.payload.file);
+	expect(text.map((frame) => frame.payload.text)).toEqual(["visible answer"]);
+	expect(text.map((frame) => frame.payload.replyToMessageId)).toEqual([visibleTarget]);
+	const files = fileMessages(delivered);
+	expect(files).toHaveLength(1);
+	expect(files[0]?.payload.file.name).toBe("report.csv");
+	expect(files[0]?.payload.replyToMessageId).toBe(silentTarget);
+});
+
+test("a file-only [BREAK] part without its own target follows the last text part", async () => {
+	const target = "C1:1726543210.000200";
+	const { client } = await gateway(
+		(home) => `[REPLY:${target}] visible answer\n[BREAK]\nMEDIA:${join(home, "workspace", "report.csv")}`,
+	);
+	sendMessage(client, SLACK_ORIGIN, SLACK_TRIGGER);
+	await waitForReply(client);
+	const files = fileMessages(messages(client.frames));
+	expect(files).toHaveLength(1);
+	expect(files[0]?.payload.replyToMessageId).toBe(target);
+});
+
 test("a slow file-only reply delivers both files without an empty message", async () => {
 	const { client } = await gateway(async (home) => {
 		// Outlast the former 300 ms settle window before either delivery starts.

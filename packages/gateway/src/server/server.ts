@@ -6179,13 +6179,27 @@ async function createInboundTurnLifecycle(
 		// MEDIA:<path> lines become their own deliveries after the text parts, on
 		// platforms whose upload goes through the ledger. Elsewhere the lines stay in
 		// the text for an adapter that attaches them natively.
-		const fileReply = platformSupportsFiles(origin.platform) ? parseFileReply(message) : undefined;
+		const filesSupported = platformSupportsFiles(origin.platform);
+		const fileReply = filesSupported ? parseFileReply(message) : undefined;
+		// Remember which part produced each extracted MEDIA path so a file from a
+		// separately routed or suppressed part keeps its own reply target instead
+		// of inheriting the last surviving planned part's target.
+		const fileSourcePart = new Map<string, string>();
+		if (fileReply) {
+			for (const rawPart of message
+				.split(/\n\s*\[BREAK\]\s*\n?/)
+				.map((part) => part.trim())
+				.filter((part) => part.length > 0)) {
+				for (const path of parseFileReply(rawPart)?.paths ?? [])
+					if (!fileSourcePart.has(path)) fileSourcePart.set(path, rawPart);
+			}
+		}
 		if (fileReply) message = fileReply.body;
 		const heldNativeMediaBeforeFrame = source === "held" ? new Set(heldNativeMedia) : undefined;
 		if (source === "held") {
 			for (const path of fileReply?.paths ?? []) heldFiles.add(path);
 			if (heldFiles.size > 0) writeMetaList(heldFilesMetaKey, heldFiles);
-			if (!platformSupportsFiles(origin.platform)) {
+			if (!filesSupported) {
 				for (const path of parseFileReply(message)?.paths ?? []) heldNativeMedia.add(path);
 				if (heldNativeMedia.size > 0) writeMetaList(heldMediaMetaKey, heldNativeMedia);
 			}
@@ -6237,6 +6251,30 @@ async function createInboundTurnLifecycle(
 			const rest = postMatch ? rawPart.slice(postMatch[0].length) : rawPart;
 			const replyToken = rest.match(/\[REPLY:[^\]\s]+\]/)?.[0] ?? "";
 			return [postMatch?.[0].trim() ?? "", replyToken].filter(Boolean).join(" ");
+		};
+		const filePartReplyTo = (rawPart: string): string | undefined => {
+			let part = rawPart;
+			let post = false;
+			const postMatch = rawPart.match(POST_TOKEN);
+			if (postMatch) {
+				part = rawPart.slice(postMatch[0].length);
+				post = resolvePostTarget(postMatch[1] ?? "", origin, runtime.config).ok;
+			}
+			let replyTarget = part.match(/\[REPLY:([^\]\s]+)\]/)?.[1];
+			if (!post && replyTarget) {
+				const conversation = replyTargetConversation(replyTarget, origin, runtime.config);
+				if (
+					origin.platform === "discord" &&
+					origin.kind === "thread" &&
+					(replyTarget === origin.parentId ||
+						(conversation?.ok && conversation.target.conversationId === origin.parentId))
+				)
+					replyTarget = undefined;
+				else if (conversation) replyTarget = undefined;
+			}
+			if (post) return inboundThreadRoot;
+			if (replyTarget && origin.platform === "discord" && !isDiscordSnowflake(replyTarget)) replyTarget = undefined;
+			return replyTarget || inboundThreadRoot;
 		};
 		const preserveNativeMedia = (part: string) => {
 			if (platformSupportsFiles(origin.platform)) return;
@@ -6531,8 +6569,17 @@ async function createInboundTurnLifecycle(
 			const isLast = step === local.at(-1);
 			broadcastDelivery(runtime, isLast && spoken !== "" ? { ...payload, voiceText: spoken } : payload);
 		}
-		if (fileReply && source !== "held")
-			await deliverFiles(fileReply.paths, planned.at(-1)?.replyTo ?? inboundThreadRoot);
+		if (fileReply && source !== "held") {
+			for (const path of fileReply.paths) {
+				const rawPart = fileSourcePart.get(path);
+				// A part holding only files names no target, so they follow the last text part.
+				const ownTarget = rawPart !== undefined && parseFileReply(rawPart)?.body !== "";
+				await deliverFiles(
+					[path],
+					ownTarget ? filePartReplyTo(rawPart) : (planned.at(-1)?.replyTo ?? inboundThreadRoot),
+				);
+			}
+		}
 		if (source === "terminal") {
 			await deliverFiles([...heldFiles], planned.at(-1)?.replyTo ?? inboundThreadRoot);
 			heldFiles.clear();

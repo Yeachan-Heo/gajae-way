@@ -537,9 +537,25 @@ export class DeliveryService {
 			} catch {
 				continue;
 			}
-			if (typeof payload.text !== "string" || revalidateLegacyPayload(payload) !== payload) continue;
+			if (typeof payload.text !== "string") continue;
+			const revalidated = revalidateLegacyPayload(payload);
+			let projectedPayload: ChatMessagePayload;
+			let previousText: string | undefined;
+			if (revalidated === payload) {
+				projectedPayload = payload;
+				previousText = undefined;
+			} else if (row.state === "expired") {
+				// Base-expired cross-posts are excluded from stale/undelivered replay
+				// selectors; reconcile their context and captures at startup under the
+				// current silence policy. Confirmed deliveries were really posted and
+				// keep their projections.
+				projectedPayload = revalidated ?? { ...payload, text: "" };
+				previousText = payload.text;
+			} else {
+				continue;
+			}
 			captures ??= this.#store.memory.postCaptures();
-			const projection = this.#postProjection(row, payload, undefined, captures);
+			const projection = this.#postProjection(row, projectedPayload, previousText, captures);
 			if (this.#store.postProjectionNeedsRepair(projection)) projections.push(projection);
 		}
 		if (projections.length > 0) {

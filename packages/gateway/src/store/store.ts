@@ -259,18 +259,20 @@ export class Store {
 	 */
 	suppressSilentDelivery(tx: WriteTx, deliveryId: string): boolean {
 		const row = this.outbox.get(deliveryId);
-		const transitioned = this.outbox.suppressSilent(tx, deliveryId) === "transitioned";
-		if (transitioned) {
-			this.answers.releaseSilentDelivery(tx, deliveryId);
-			if (row && isPostDeliveryId(deliveryId)) {
-				this.inbox.suppressPostContext(tx, row.originKey, deliveryId);
-				this.memory.suppressDeliveryCaptures(tx, {
-					deliveryId,
-					primaryIntentId: deterministicPostMemoryIntentId(deliveryId),
-					originKey: row.originKey,
-					text: deliveryPayloadText(row),
-				});
-			}
+		const outcome = this.outbox.suppressSilent(tx, deliveryId);
+		const transitioned = outcome === "transitioned";
+		const terminalExpired = outcome === "already_terminal" && row?.state === "expired";
+		if (transitioned) this.answers.releaseSilentDelivery(tx, deliveryId);
+		// An expired row is already terminal, but its cross-post projections still
+		// carry prose suppressed under the current policy and must be revoked.
+		if ((transitioned || terminalExpired) && row && isPostDeliveryId(deliveryId)) {
+			this.inbox.suppressPostContext(tx, row.originKey, deliveryId);
+			this.memory.suppressDeliveryCaptures(tx, {
+				deliveryId,
+				primaryIntentId: deterministicPostMemoryIntentId(deliveryId),
+				originKey: row.originKey,
+				text: deliveryPayloadText(row),
+			});
 		}
 		return transitioned;
 	}

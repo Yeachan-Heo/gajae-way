@@ -5243,6 +5243,11 @@ export class WorkLaneManager {
 					};
 					const visible = visibleWorkOutput(result.text);
 					const silent = visible === undefined;
+					const rawExcerpt = utf8Prefix(result.text);
+					// When the full result is longer than the excerpt budget, keep the
+					// full-result visible projection: a clipped raw prefix could cut a
+					// silent [BREAK] part before its closing marker and look speakable.
+					const excerpt = visible !== undefined && rawExcerpt !== result.text ? utf8Prefix(visible) : rawExcerpt;
 					if (silent) console.info(`work output suppressed opRef=${runtime.opRef} reason=silent`);
 					const terminal = runtime.terminal!;
 					// A proven original same-op body resolves receipt uncertainty, not
@@ -5269,7 +5274,7 @@ export class WorkLaneManager {
 							...runtime.output,
 							disposition: silent ? "silent" : "available",
 							nextReadAt: null,
-							excerpt: utf8Prefix(result.text),
+							excerpt,
 							proof,
 							knownSilence: silent ? proof : null,
 						},

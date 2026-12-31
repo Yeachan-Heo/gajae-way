@@ -1,7 +1,7 @@
 import { ProtocolError } from "./errors";
 import type { FileRef } from "./files";
 import type { OriginRef } from "./origin";
-import type { ReactionAction, ReactionRef } from "./reactions";
+import { parseReactionReply, type ReactionAction, type ReactionRef } from "./reactions";
 
 /**
  * Typed verb + event catalogs for profile v0.1. Catalogs grow additively per
@@ -2410,13 +2410,23 @@ const LEADING_SILENCE_TOKEN = /^\[(?:SILENT|silent)\](?=\s|$)/;
  * bracketed label such as "[summary]".
  */
 const RECOGNIZED_CONTROL_TOKEN =
-	/^\[(?:REPLY:[^\]\s]+|(?:REACT|UNREACT|POST|SEND|HANDOFF|WATCH|WAKE):[^\]\n]*|SILENT|silent|NO_REPLY|NO REPLY|SHUTUP|BREAK)\]/;
+	/^\[(?:REPLY:[^\]\s]+|(?:POST|SEND|HANDOFF|WATCH|WAKE):[^\]\n]*|SILENT|silent|NO_REPLY|NO REPLY|SHUTUP|BREAK)\]/;
+/** Reaction prefixes are accepted only as the complete validated sequence the reply parser produces. */
+const LEADING_REACTION_TOKEN = /^\[(?:REACT|UNREACT):/;
 const CLOSING_SILENCE_MARKER = /\[(?:SILENT|silent)\]\s*$/;
 
 export function hasLeadingSilenceMarker(text: string): boolean {
 	let rest = text.trimStart();
 	for (;;) {
 		if (LEADING_SILENCE_TOKEN.test(rest)) return true;
+		if (LEADING_REACTION_TOKEN.test(rest)) {
+			const reaction = parseReactionReply(rest);
+			// A malformed or disallowed reaction prefix is prose, so a later
+			// [SILENT] stays a mention rather than becoming a leading directive.
+			if (!reaction) return false;
+			rest = reaction.body.trimStart();
+			continue;
+		}
 		const control = RECOGNIZED_CONTROL_TOKEN.exec(rest);
 		if (!control) return false;
 		rest = rest.slice(control[0].length).trimStart();
@@ -2427,6 +2437,12 @@ function hasOnlyControlTokens(text: string): boolean {
 	let rest = text.trim();
 	let sawSilence = false;
 	while (rest.length > 0) {
+		if (LEADING_REACTION_TOKEN.test(rest)) {
+			const reaction = parseReactionReply(rest);
+			if (!reaction) return false;
+			rest = reaction.body.trim();
+			continue;
+		}
 		const control = RECOGNIZED_CONTROL_TOKEN.exec(rest);
 		if (!control) return false;
 		if (SILENCE_MARKER.test(control[0])) sawSilence = true;

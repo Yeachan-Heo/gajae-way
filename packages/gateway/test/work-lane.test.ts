@@ -7079,6 +7079,25 @@ test("fresh mixed [BREAK] output classifies each part before persistence and fal
 	expect((JSON.parse(rows[0]!.payload_json) as { text: string }).text).toBe("[lane a] completed: visible answer");
 });
 
+test("clipped mixed work output omits a silent [BREAK] tail from reports and revalidation", async () => {
+	const f = await fixture({ ownerTarget: () => origin, personaHold: () => "sdk_unavailable" });
+	const result = await started(f, "a", origin);
+	const hidden = "h".repeat(3000);
+	f.port.complete(result.opRef, `visible answer\n[BREAK]\n${hidden}[SILENT]`);
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	expect(runtime.output.disposition).toBe("available");
+	expect(runtime.output.excerpt).toBe("visible answer");
+	expect(f.notices[0]?.text).toBe("[lane a] completed: visible answer");
+	expect(f.notices[0]?.text).not.toContain(hidden.slice(0, 64));
+	const rows = f.db.outbox.rows();
+	expect(rows).toHaveLength(1);
+	expect((JSON.parse(rows[0]!.payload_json) as { text: string }).text).toBe("[lane a] completed: visible answer");
+	expect(reclassifyLegacyWorkReportText("[lane a] completed: visible answer", runtime.output)).toBe(
+		"[lane a] completed: visible answer",
+	);
+});
+
 test("restart recovery reclassifies a base-era mixed excerpt under a persona hold before fallback", async () => {
 	const f = await fixture({ ownerTarget: () => origin });
 	const settle = f.db.work.workAttemptSettle.bind(f.db.work);

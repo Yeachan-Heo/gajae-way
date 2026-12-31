@@ -318,6 +318,21 @@ describe("silence tokens", () => {
 		expect(containsSilenceToken("[REACT:👍] [SILENT] prose")).toBe(true);
 	});
 
+	test("a malformed reaction prefix is prose, so a later [SILENT] is not promoted to leading", () => {
+		for (const text of [
+			"[REACT:🚀] [SILENT] this is an explanation, not a directive",
+			"[REACT:] [SILENT] this is an explanation, not a directive",
+			"[REACT:👍@] [SILENT] this is an explanation, not a directive",
+			"[UNREACT:👍] [SILENT] this is an explanation, not a directive",
+			"[REACT:Rocket] [SILENT] this is an explanation, not a directive",
+			"[REACT:🚀][REACT:👍] [SILENT] this is an explanation, not a directive",
+			"[REPLY:123] [REACT:🚀] [SILENT] this is an explanation, not a directive",
+		]) {
+			expect(containsSilenceToken(text)).toBe(false);
+			expect(isSilentOutput(text)).toBe(false);
+		}
+	});
+
 	// A marker that is not leading or closing is a mention: a persona explaining
 	// its own rules lost a 1,590-character answer as {"none":"silent"} because
 	// any occurrence counted (live, 2026-10-12).

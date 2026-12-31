@@ -600,6 +600,90 @@ test("replay rewrites a cross-post context and revokes a receipted capture when 
 	}
 });
 
+test("startup repair revokes expired legacy silent cross-post projections but preserves confirmed posts", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-silence-post-expired-repair-"));
+	const database = await Store.open(join(directory, "gateway.db"));
+	try {
+		const origin = { platform: "discord", kind: "channel", conversationId: "post-expired-repair" } as const;
+		const originKey = "discord/channel/post-expired-repair";
+		const expiredDeliveryId = "gw-po-expired-silent";
+		const expiredText = "[SILENT] expiredprivatepostmarker prose";
+		const expiredIntentId = deterministicPostMemoryIntentId(expiredDeliveryId);
+		const confirmedDeliveryId = "gw-po-confirmed-legacy";
+		const confirmedText = "[SILENT] confirmedprivatepostmarker delivered prose";
+		const confirmedIntentId = deterministicPostMemoryIntentId(confirmedDeliveryId);
+		const seedPost = (tx: WriteTx, deliveryId: string, turnId: string, text: string, intentId: string) => {
+			database.outbox.create(tx, {
+				deliveryId,
+				turnId,
+				originKey,
+				payloadJson: JSON.stringify({
+					deliveryId,
+					turnId,
+					origin,
+					role: "assistant",
+					text,
+					final: false,
+				}),
+			});
+			database.inbox.contextRecord(tx, {
+				messageId: `post/${deliveryId}`,
+				originKey,
+				authorName: "you (posted here from elsewhere)",
+				body: text,
+			});
+			database.memory.createIntent(tx, {
+				id: intentId,
+				kind: "daily_capture",
+				payloadJson: JSON.stringify({
+					kind: "daily_capture",
+					originRefJson: JSON.stringify(origin),
+					userText: "(posted here from elsewhere)",
+					replyText: text,
+				}),
+			});
+		};
+		database.transaction((tx) => {
+			seedPost(tx, expiredDeliveryId, "expired-post-turn", expiredText, expiredIntentId);
+			seedPost(tx, confirmedDeliveryId, "confirmed-post-turn", confirmedText, confirmedIntentId);
+			database.outbox.confirm(tx, confirmedDeliveryId);
+		});
+		// Simulate base-era expiry before upgrade: the unattempted row expires while
+		// its context row and capture intent still carry the silent prose.
+		database.transaction((tx) =>
+			database.outbox.expireStale(tx, 24 * 60 * 60 * 1000, Date.now() + 2 * 24 * 60 * 60 * 1000),
+		);
+		expect(database.outbox.get(expiredDeliveryId)?.state).toBe("expired");
+		expect(database.outbox.get(confirmedDeliveryId)?.state).toBe("confirmed");
+		expect(database.inbox.contextRowByMessage(originKey, `post/${expiredDeliveryId}`)).toBeDefined();
+		const revoked: string[][] = [];
+		const delivery = new DeliveryService(database, undefined, (ids) => revoked.push([...ids]));
+		delivery.repairSettledPostProjections();
+		expect(revoked).toEqual([[expiredDeliveryId]]);
+		expect(database.outbox.get(expiredDeliveryId)?.state).toBe("expired");
+		expect(database.inbox.contextRowByMessage(originKey, `post/${expiredDeliveryId}`)).toBeUndefined();
+		expect(database.inbox.recentContext(originKey, 100, new Date(0).toISOString()).map((row) => row.body)).toEqual([
+			confirmedText,
+		]);
+		const expiredIntent = database.memory.get(expiredIntentId);
+		expect(expiredIntent?.state).toBe("quarantined");
+		expect(expiredIntent?.quarantine_reason).toContain(`delivery_suppressed:${expiredDeliveryId}`);
+		// Confirmed deliveries were really posted; their projections are preserved.
+		expect(database.inbox.contextRowByMessage(originKey, `post/${confirmedDeliveryId}`)?.body).toBe(confirmedText);
+		expect(database.memory.get(confirmedIntentId)?.state).toBe("queued");
+		const queue = new MemoryClosureQueue(database, directory);
+		await queue.initialize();
+		expect(await searchMemory(memoryRoot(directory), "expiredprivatepostmarker", 10)).toEqual([]);
+		const root = memoryRoot(directory);
+		for (const path of await corpusEntries(root)) {
+			const content = await readFile(join(root, path), "utf8");
+			expect(content).not.toContain("expiredprivatepostmarker");
+		}
+	} finally {
+		database.close();
+	}
+});
+
 test("replay repairs stale post projections whose persisted payload was already sanitized", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-silence-post-upgrade-repair-"));
 	const database = await Store.open(join(directory, "gateway.db"));
