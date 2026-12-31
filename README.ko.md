@@ -74,7 +74,7 @@ Antigravity CLI(`agy` ≥ 1.6.0) 로그인(`agy models`)만 되어 있으면, �
 
 > **참고:** 기본 `dmPolicy`는 `allowlist`이므로 설정 시 본인 사용자 ID를 넣어야 DM이 허용됩니다. 상태 확인은 `gajaeway status`, 로컬 테스트는 `gajaeway chat`, 스택 종료는 `gajaeway down`입니다. Discord(**Message Content Intent**) 및 Telegram 설정은 [배포 가이드](docs/deployment.md)를 참고하세요.
 
-> **스택 종료:** `gajaeway down`은 신호를 보내기 전에 검증된 각 PID를 Linux `pidfd`에 바인딩하므로 재사용된 PID에는 신호를 보내지 않습니다. `pidfd`가 없는 플랫폼(예: macOS)에서는 `down`이 아무것도 중지하지 않고 fail closed로 중단하므로, 설치된 `launchd`/서비스 관리자로 중지하거나 브로커·데몬·어댑터를 수동으로 종료하세요. `up-pids.json` 원장이 없는 살아있는 게이트웨이는 중지된 것으로 조용히 처리하지 않고 관리 외 스택으로 보고됩니다.
+> **스택 종료:** `gajaeway down`은 신호를 보내기 전에 검증된 각 PID를 Linux `pidfd`에 바인딩하므로 재사용된 PID에는 신호를 보내지 않습니다. `pidfd`가 없는 플랫폼(예: macOS)에서는 `up`이 실행한 각 역할에 실행별 종료 제어 소켓과 비밀 값을 부여하고, `down`은 그 정확한 인스턴스에 인증해 PID 신호 대신 종료를 요청합니다. 이전 버전이 기록한 항목이나 제어 요청에 응답하지 않는 역할은 PID 신호로 대체하지 않고 명확한 메시지와 함께 fail closed로 중단합니다. `up-pids.json` 원장이 없는 살아있는 게이트웨이는 중지된 것으로 조용히 처리하지 않고 관리 외 스택으로 보고됩니다.
 
 <p align="center">
   <img src="assets/mascot-colors.png" alt="열 가지 색의 gajae-way 가재" width="760">

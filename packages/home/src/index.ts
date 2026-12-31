@@ -27,3 +27,16 @@ export {
 	readGatewayStoppingMarker,
 	writeGatewayStoppingMarker,
 } from "./stopping";
+export {
+	type InstalledUpStopEndpoint,
+	installUpStopEndpoint,
+	isValidUpStopToken,
+	parseUpStopControl,
+	requestUpStopControl,
+	UP_STOP_DIRECTORY_ENV,
+	UP_STOP_TOKEN_ENV,
+	type UpStopControl,
+	type UpStopRequestOp,
+	type UpStopResponse,
+	upStopSocketPath,
+} from "./up-stop";

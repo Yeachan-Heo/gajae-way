@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { openProcessOwnershipHandle, type ProcessOwnershipHandle } from "@gajae-gateway/home";
@@ -3351,6 +3352,22 @@ describe("gajaeway up", () => {
 		]);
 	});
 
+	test("keeps a marker-carried stop endpoint for macOS orphan reconciliation", () => {
+		const home = "/tmp/gajaeway-home";
+		const stopEndpoint = { directory: "/tmp/gajaeway-home/.up-stop", token: "orphan-launch-token" };
+		const token = Buffer.from(
+			JSON.stringify({ home, role: "daemon", cmd: "/opt/gajaeway-gateway", stopEndpoint }),
+			"utf8",
+		).toString("base64url");
+		expect(parsePsLaunchProcesses(` 53111 /opt/gajaeway-gateway daemon GAJAEWAY_UP_LAUNCH=${token}\n`, home)).toEqual([
+			{
+				pid: 53_111,
+				token,
+				marker: { home, role: "daemon", cmd: "/opt/gajaeway-gateway", stopEndpoint },
+			},
+		]);
+	});
+
 	test("non-Linux command-text validation requires the exact launch path and role arguments", () => {
 		const broker = { home: "/tmp/gajaeway-home", role: "broker", cmd: "/opt/gajaeway-gateway" };
 		expect(matchesUpLaunchCommandText("/opt/gajaeway-gateway broker\n", broker)).toBe(true);
@@ -3477,7 +3494,7 @@ describe("gajaeway up", () => {
 				openProcessOwnershipHandle: () => undefined,
 				log: () => {},
 			}),
-		).rejects.toThrow(/atomic pidfd process binding is unavailable/);
+		).rejects.toThrow(/atomic pidfd process binding is unavailable.*no ownership-bound stop control/);
 		expect(shutdownCalls).toBe(0);
 	});
 
@@ -3601,5 +3618,353 @@ describe("gajaeway up", () => {
 			}),
 		).rejects.toThrow("verification exploded");
 		expect(closed).toBe(1);
+	});
+
+	test("down stops a verified process without pidfd through its ownership-bound stop control", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-stop-control-"));
+		tempDirs.push(home);
+		const socketPath = join(home, "role-stop.sock");
+		const token = "launch-secret-token";
+		let alive = true;
+		const ops: string[] = [];
+		const server = createServer((socket) => {
+			socket.setEncoding("utf8");
+			let buffer = "";
+			socket.on("data", (chunk: string) => {
+				buffer += chunk;
+				const newline = buffer.indexOf("\n");
+				if (newline < 0) return;
+				const request = JSON.parse(buffer.slice(0, newline)) as { op?: string; token?: string };
+				ops.push(request.op ?? "");
+				if (request.token !== token || (request.op !== "ping" && request.op !== "stop")) {
+					socket.end('{"ok":false}\n');
+					return;
+				}
+				if (request.op === "stop") alive = false;
+				socket.end(`${JSON.stringify({ ok: true, pid: 94_200 })}\n`);
+			});
+		});
+		await new Promise<void>((resolve, reject) => {
+			server.once("error", reject);
+			server.listen(socketPath, resolve);
+		});
+		try {
+			await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+			await writeFile(
+				join(home, "up-pids.json"),
+				JSON.stringify({
+					processes: [
+						{
+							role: "adapter-control",
+							pid: 94_200,
+							cmd: "/bin/gajaeway-adapter",
+							startedAt: "2026-12-30T00:00:00Z",
+							startIdentity: "seam:control-adapter",
+							stopControl: { socketPath, token },
+						},
+					],
+				}),
+			);
+			const res = await runDown({
+				home,
+				log: () => {},
+				probeGateway: async () => false,
+				shutdownGateway: async () => false,
+				verifyProcess: () => alive,
+				openProcessOwnershipHandle: () => undefined,
+				stopTimeoutMs: 1_000,
+				pollIntervalMs: 5,
+				sleep: async () => {},
+			});
+			expect(ops).toEqual(["ping", "stop"]);
+			expect(res.stoppedPids.map((proc) => proc.pid)).toEqual([94_200]);
+			expect(res.retainedPids).toEqual([]);
+			await expect(readFile(join(home, "up-pids.json"))).rejects.toMatchObject({ code: "ENOENT" });
+		} finally {
+			await new Promise<void>((resolve) => server.close(() => resolve()));
+		}
+	});
+
+	test("up and down launch every role through ownership-bound stop control without pidfd", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-stop-e2e-"));
+		const binDir = await mkdtemp(join(tmpdir(), "gajaeway-up-stop-e2e-bin-"));
+		tempDirs.push(home, binDir);
+		const stopModuleUrl = new URL("../../home/src/up-stop.ts", import.meta.url).href;
+		const roleScript = `#!${process.execPath}\nimport { installUpStopEndpoint } from ${JSON.stringify(stopModuleUrl)};\nawait installUpStopEndpoint({ onStop: () => process.exit(0) });\nsetInterval(() => {}, 1000);\n`;
+		for (const name of ["gajaeway-gateway", "gajaeway-slack", "gajaeway-discord", "gajaeway-telegram"]) {
+			await writeFile(join(binDir, name), roleScript, { mode: 0o755 });
+		}
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		for (const adapter of ["slack", "discord", "telegram"]) {
+			await writeFile(join(home, `adapter-${adapter}.json`), "{}");
+		}
+		let probes = 0;
+		const up = await runUp(["--bin-dir", binDir], {
+			home,
+			cwd: home,
+			skipSetup: true,
+			skipSpawn: true,
+			brokerSettleMs: 0,
+			pollIntervalMs: 5,
+			timeoutMs: 5_000,
+			log: () => {},
+			probeGateway: async () => ++probes >= 2,
+			openProcessOwnershipHandle: () => undefined,
+		});
+		expect(up.alreadyRunning).toBe(false);
+		const saved = JSON.parse(await readFile(join(home, "up-pids.json"), "utf8")) as {
+			processes: Array<{ role: string; pid: number; stopControl?: { socketPath: string; token: string } }>;
+		};
+		expect(saved.processes.map((proc) => proc.role).sort()).toEqual([
+			"adapter-discord",
+			"adapter-slack",
+			"adapter-telegram",
+			"broker",
+			"daemon",
+		]);
+		const controls = saved.processes.map((proc) => proc.stopControl);
+		expect(controls.every((control) => control !== undefined)).toBe(true);
+		expect(new Set(controls.map((control) => control?.token)).size).toBe(5);
+		expect(new Set(controls.map((control) => control?.socketPath)).size).toBe(5);
+		try {
+			const res = await runDown({
+				home,
+				log: () => {},
+				probeGateway: async () => false,
+				shutdownGateway: async () => false,
+				openProcessOwnershipHandle: () => undefined,
+				pollIntervalMs: 5,
+				stopTimeoutMs: 5_000,
+			});
+			expect(res.retainedPids).toEqual([]);
+			expect(res.stoppedPids.map((proc) => proc.role).sort()).toEqual([
+				"adapter-discord",
+				"adapter-slack",
+				"adapter-telegram",
+				"broker",
+				"daemon",
+			]);
+			await expect(readFile(join(home, "up-pids.json"))).rejects.toMatchObject({ code: "ENOENT" });
+		} finally {
+			for (const proc of saved.processes) {
+				try {
+					process.kill(proc.pid, "SIGKILL");
+				} catch {
+					// Already exited.
+				}
+			}
+		}
+	}, 20_000);
+
+	test("down ignores a reused PID record even when it carries stop control", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-stop-reused-"));
+		tempDirs.push(home);
+		const socketPath = join(home, "stale-stop.sock");
+		let contacted = 0;
+		const server = createServer((socket) => {
+			contacted++;
+			socket.end('{"ok":true,"pid":94_301}\n');
+		});
+		await new Promise<void>((resolve, reject) => {
+			server.once("error", reject);
+			server.listen(socketPath, resolve);
+		});
+		try {
+			await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+			await writeFile(
+				join(home, "up-pids.json"),
+				JSON.stringify({
+					processes: [
+						{
+							role: "adapter-reused",
+							pid: 94_301,
+							cmd: "/bin/gajaeway-adapter",
+							startedAt: "2026-12-30T00:00:00Z",
+							startIdentity: "seam:old-instance",
+							stopControl: { socketPath, token: "reused-token" },
+						},
+					],
+				}),
+			);
+			const res = await runDown({
+				home,
+				log: () => {},
+				probeGateway: async () => false,
+				shutdownGateway: async () => false,
+				verifyProcess: () => false,
+				openProcessOwnershipHandle: () => undefined,
+			});
+			expect(res.stoppedPids).toEqual([]);
+			expect(res.retainedPids).toEqual([]);
+			expect(contacted).toBe(0);
+			await expect(readFile(join(home, "up-pids.json"))).rejects.toMatchObject({ code: "ENOENT" });
+		} finally {
+			await new Promise<void>((resolve) => server.close(() => resolve()));
+		}
+	});
+
+	test("down stops only live tracked roles in a partial stack and drops stale ones", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-stop-partial-"));
+		tempDirs.push(home);
+		const makeServer = async (name: string, pid: number, onStop: () => void) => {
+			const socketPath = join(home, `${name}.sock`);
+			const server = createServer((socket) => {
+				socket.setEncoding("utf8");
+				let buffer = "";
+				socket.on("data", (chunk: string) => {
+					buffer += chunk;
+					const newline = buffer.indexOf("\n");
+					if (newline < 0) return;
+					const request = JSON.parse(buffer.slice(0, newline)) as { op?: string };
+					if (request.op === "stop") onStop();
+					socket.end(`${JSON.stringify({ ok: true, pid })}\n`);
+				});
+			});
+			await new Promise<void>((resolve, reject) => {
+				server.once("error", reject);
+				server.listen(socketPath, resolve);
+			});
+			return { socketPath, server };
+		};
+		const alive = new Set([94_401, 94_402]);
+		const daemonServer = await makeServer("daemon", 94_401, () => alive.delete(94_401));
+		const brokerServer = await makeServer("broker", 94_402, () => alive.delete(94_402));
+		try {
+			await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+			const record = (role: string, pid: number, identity: string, socketPath: string, token: string) => ({
+				role,
+				pid,
+				cmd: `gajaeway-${role}`,
+				startedAt: "2026-12-30T00:00:00Z",
+				startIdentity: identity,
+				stopControl: { socketPath, token },
+			});
+			await writeFile(
+				join(home, "up-pids.json"),
+				JSON.stringify({
+					processes: [
+						record("daemon", 94_401, "seam:daemon", daemonServer.socketPath, "daemon-token"),
+						record("broker", 94_402, "seam:broker", brokerServer.socketPath, "broker-token"),
+						record("adapter-slack", 94_403, "seam:stale", join(home, "missing.sock"), "stale-token"),
+					],
+				}),
+			);
+			const res = await runDown({
+				home,
+				log: () => {},
+				sleep: async () => {},
+				probeGateway: async () => false,
+				shutdownGateway: async () => false,
+				verifyProcess: (proc) => alive.has(proc.pid),
+				openProcessOwnershipHandle: () => undefined,
+				stopTimeoutMs: 1_000,
+				pollIntervalMs: 5,
+			});
+			expect(res.stoppedPids.map((proc) => proc.role)).toEqual(["daemon", "broker"]);
+			expect(res.retainedPids).toEqual([]);
+			await expect(readFile(join(home, "up-pids.json"))).rejects.toMatchObject({ code: "ENOENT" });
+		} finally {
+			await Promise.all([
+				new Promise<void>((resolve) => daemonServer.server.close(() => resolve())),
+				new Promise<void>((resolve) => brokerServer.server.close(() => resolve())),
+			]);
+		}
+	});
+
+	test("down fails closed without stopping anything when a stop endpoint is hung", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-stop-hung-"));
+		tempDirs.push(home);
+		const socketPath = join(home, "hung.sock");
+		const connections: Array<import("node:net").Socket> = [];
+		const server = createServer((socket) => {
+			connections.push(socket);
+			// Accept the connection and never answer, simulating a stalled event loop.
+		});
+		await new Promise<void>((resolve, reject) => {
+			server.once("error", reject);
+			server.listen(socketPath, resolve);
+		});
+		try {
+			const socket = join(home, "gateway.sock");
+			await writeFile(
+				join(home, "config.json"),
+				JSON.stringify({ schemaVersion: 1, engine: "agy", socketPath: socket }),
+			);
+			await writeFile(
+				join(home, "up-pids.json"),
+				JSON.stringify({
+					processes: [
+						{
+							role: "daemon",
+							pid: 94_501,
+							cmd: "gajaeway-gateway",
+							startedAt: "2026-12-30T00:00:00Z",
+							startIdentity: "seam:hung",
+							socket,
+							stopControl: { socketPath, token: "hung-token" },
+						},
+					],
+				}),
+			);
+			let shutdownCalls = 0;
+			await expect(
+				runDown({
+					home,
+					log: () => {},
+					probeGateway: async () => false,
+					shutdownGateway: async () => {
+						shutdownCalls++;
+						return true;
+					},
+					verifyProcess: () => true,
+					openProcessOwnershipHandle: () => undefined,
+					stopControlTimeoutMs: 50,
+				}),
+			).rejects.toThrow(/ownership stop control at .* did not confirm \(timeout\); refusing to signal by PID/);
+			expect(shutdownCalls).toBe(0);
+			const saved = JSON.parse(await readFile(join(home, "up-pids.json"), "utf8")) as {
+				processes: Array<{ pid: number }>;
+			};
+			expect(saved.processes.map((proc) => proc.pid)).toEqual([94_501]);
+		} finally {
+			for (const socket of connections) socket.destroy();
+			await new Promise<void>((resolve) => server.close(() => resolve()));
+		}
+	});
+
+	test("up rejects a control-enabled launch when the role never installs its stop endpoint", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-stop-missing-"));
+		const binDir = await mkdtemp(join(tmpdir(), "gajaeway-up-stop-missing-bin-"));
+		tempDirs.push(home, binDir);
+		const script = `#!${process.execPath}\nsetInterval(() => {}, 1000);\n`;
+		await writeFile(join(binDir, "gajaeway-gateway"), script, { mode: 0o755 });
+		await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+		try {
+			await expect(
+				runUp(["--bin-dir", binDir], {
+					home,
+					cwd: home,
+					skipSetup: true,
+					skipSpawn: true,
+					brokerSettleMs: 0,
+					pollIntervalMs: 5,
+					timeoutMs: 300,
+					log: () => {},
+					probeGateway: async () => false,
+					openProcessOwnershipHandle: () => undefined,
+				}),
+			).rejects.toThrow(/ownership stop control did not become ready/);
+		} finally {
+			const saved = JSON.parse(await readFile(join(home, "up-pids.json"), "utf8").catch(() => "{}")) as {
+				processes?: Array<{ pid: number }>;
+			};
+			for (const proc of saved.processes ?? []) {
+				try {
+					process.kill(proc.pid, "SIGKILL");
+				} catch {
+					// Already exited.
+				}
+			}
+		}
 	});
 });

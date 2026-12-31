@@ -74,7 +74,7 @@ Make sure Antigravity CLI (`agy` ≥ 1.6.0) is installed and signed in (`agy mod
 
 > **Heads up:** Default `dmPolicy` is `allowlist` (pass your user ID during setup so DMs work). Group channels answer mentions/replies by default. Verify anytime with `gajaeway status`, test locally with `gajaeway chat`, or stop the stack with `gajaeway down`. See the [Deployment Guide](docs/deployment.md) for Discord (**Message Content Intent**) and Telegram steps.
 
-> **Stopping the stack:** `gajaeway down` binds each verified PID to a Linux `pidfd` before sending signals so a reused PID can never be signaled. On platforms without `pidfd` (including macOS), `down` fails closed before stopping anything; use the installed `launchd`/service manager or stop the broker, daemon, and adapters manually there. A live gateway without an `up-pids.json` ledger is reported as unmanaged rather than silently treated as stopped.
+> **Stopping the stack:** `gajaeway down` binds each verified PID to a Linux `pidfd` before sending signals so a reused PID can never be signaled. On platforms without `pidfd` (including macOS), `up` gives each launched role a per-launch stop control socket and secret; `down` authenticates to that exact instance and asks it to shut down instead of signaling a PID. A record written by an older version, or a role that cannot answer its stop control, fails closed with a clear message rather than falling back to PID signaling. A live gateway without an `up-pids.json` ledger is reported as unmanaged rather than silently treated as stopped.
 
 <p align="center">
   <img src="assets/mascot-colors.png" alt="The gajae-way mascot in ten colours" width="760">

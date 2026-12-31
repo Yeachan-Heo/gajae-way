@@ -2,7 +2,7 @@ import { constants, type Stats } from "node:fs";
 import { access, lstat, mkdir, readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
-import { acquireLease, homeLayout, type Lease, LeaseHeldError } from "@gajae-gateway/home";
+import { acquireLease, homeLayout, installUpStopEndpoint, type Lease, LeaseHeldError } from "@gajae-gateway/home";
 import { type AgyProbeOutcome, isCliEngine, MIN_AGY_VERSION, verifyAgyExecutable } from "@gajae-gateway/protocol";
 import { assertAgentDb, assertNoSharedRotatingOAuthCredentials } from "./broker-agent/agent-db";
 import {
@@ -447,6 +447,15 @@ export async function runForegroundBroker(
 	options: ForegroundBrokerOptions = {},
 	args: readonly string[] = [exe, "sdk", "broker", "run", "--agent-dir", agentDir],
 ): Promise<number> {
+	// Install the up-launched stop endpoint before spawning the broker group so a
+	// stop request arriving before the child exists cannot leave an orphan group.
+	let stopForeground: (() => void) | undefined;
+	const stopEndpoint = await installUpStopEndpoint({
+		onStop: () => {
+			if (stopForeground === undefined) process.exit(0);
+			stopForeground();
+		},
+	});
 	// Own the broker's private group. Lifecycle hosts may detach into their own
 	// groups; broker-group exit alone does not prove those hosts have exited.
 	// Linux additionally retains systemd's cgroup cleanup fence.
@@ -476,6 +485,7 @@ export async function runForegroundBroker(
 		signalProcessGroup(child.pid, signal);
 		killTimer = setTimeout(forceKill, stopGraceMs);
 	};
+	stopForeground = () => stop("SIGTERM");
 	// Publish startup only after signal forwarding is installed; supervisors may stop on this marker.
 	process.on("SIGTERM", stop);
 	process.on("SIGINT", stop);
@@ -514,6 +524,7 @@ export async function runForegroundBroker(
 		if (killTimer) clearTimeout(killTimer);
 		process.off("SIGTERM", stop);
 		process.off("SIGINT", stop);
+		await stopEndpoint?.close();
 	}
 }
 

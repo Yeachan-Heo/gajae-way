@@ -5,14 +5,28 @@ import {
 	chmod,
 	constants as fsConstants,
 	mkdir,
+	mkdtemp,
 	readdir,
 	readFile,
 	rename,
 	rm,
+	rmdir,
 	writeFile,
 } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
-import { openProcessOwnershipHandle, type ProcessOwnershipHandle, tryLockFile } from "@gajae-gateway/home";
+import {
+	isValidUpStopToken,
+	openProcessOwnershipHandle,
+	type ProcessOwnershipHandle,
+	parseUpStopControl,
+	requestUpStopControl,
+	tryLockFile,
+	UP_STOP_DIRECTORY_ENV,
+	UP_STOP_TOKEN_ENV,
+	type UpStopControl,
+	upStopSocketPath,
+} from "@gajae-gateway/home";
 import { GajaewayClient } from "@gajae-gateway/sdk";
 import { effectiveGatewaySocketPath, gatewaySocketAcceptsConnections } from "./gateway-status";
 import { enabledAdapters, type RunSetupOptions, runSetup, SETUP_ENGINES, type SetupEngine, SetupError } from "./setup";
@@ -67,6 +81,8 @@ export interface TrackedUpProcess {
 	readonly startIdentity?: string;
 	/** Gateway socket the up-managed daemon was started for (daemon records only). */
 	readonly socket?: string;
+	/** Ownership-bound stop endpoint for platforms without kernel pidfd support. */
+	readonly stopControl?: UpStopControl;
 }
 
 export interface UpOptions extends Omit<RunSetupOptions, "home"> {
@@ -102,6 +118,8 @@ export interface UpOptions extends Omit<RunSetupOptions, "home"> {
 	readonly findUntrackedProcesses?: (
 		home: string,
 	) => Promise<readonly TrackedUpProcess[]> | readonly TrackedUpProcess[];
+	/** Test seam for checking kernel process ownership support; undefined selects stop-control launches. */
+	readonly openProcessOwnershipHandle?: (pid: number) => ProcessOwnershipHandle | undefined;
 	/** Test seam for sleeping. */
 	readonly sleep?: (ms: number) => Promise<void>;
 	/** Max ms to wait for another up/down holding the home lifecycle lock (default 60,000). */
@@ -132,6 +150,8 @@ export interface DownOptions {
 	readonly probeGateway?: (socketPath: string) => Promise<GatewayProbeState | boolean> | GatewayProbeState | boolean;
 	/** Test seam for opening process ownership handles used to bind verification and signaling. */
 	readonly openProcessOwnershipHandle?: (pid: number) => ProcessOwnershipHandle | undefined;
+	/** Max ms to wait for an ownership-bound stop-control request (default 5,000). */
+	readonly stopControlTimeoutMs?: number;
 	/** Max ms to wait for signaled processes to exit before retaining their PID records (default 30,000). */
 	readonly stopTimeoutMs?: number;
 	/** Poll interval while waiting for verified process exit (default 250ms). */
@@ -167,6 +187,7 @@ const DEFAULT_BROKER_SETTLE_MS = 800;
 const DEFAULT_POLL_INTERVAL_MS = 250;
 /** `gajaeway down` waits this long for signaled processes to exit (broker shutdown grace is 20s). */
 const DEFAULT_DOWN_STOP_TIMEOUT_MS = 30_000;
+const DEFAULT_STOP_CONTROL_TIMEOUT_MS = 5_000;
 /** Default wait for another up/down lifecycle lock holder; an interactive `up` setup can hold it longer. */
 const DEFAULT_LIFECYCLE_LOCK_TIMEOUT_MS = 60_000;
 const DEFAULT_LIFECYCLE_LOCK_POLL_INTERVAL_MS = 100;
@@ -584,22 +605,26 @@ async function readTrackedPids(home: string): Promise<TrackedUpProcess[]> {
 		const raw = await readFile(join(home, UP_PIDS_FILENAME), "utf8");
 		const parsed = JSON.parse(raw) as { processes?: unknown };
 		if (!Array.isArray(parsed.processes)) return [];
-		return parsed.processes.filter((item): item is TrackedUpProcess => {
-			if (typeof item !== "object" || item === null) return false;
+		const tracked: TrackedUpProcess[] = [];
+		for (const item of parsed.processes) {
+			if (typeof item !== "object" || item === null) continue;
 			const candidate = item as TrackedUpProcess;
-			if (typeof candidate.role !== "string") return false;
-			if (typeof candidate.pid !== "number" || !Number.isInteger(candidate.pid) || candidate.pid <= 1) {
-				return false;
-			}
-			if (typeof candidate.cmd !== "string") return false;
-			if (candidate.startIdentity !== undefined && typeof candidate.startIdentity !== "string") return false;
+			if (typeof candidate.role !== "string") continue;
+			if (typeof candidate.pid !== "number" || !Number.isInteger(candidate.pid) || candidate.pid <= 1) continue;
+			if (typeof candidate.cmd !== "string") continue;
+			if (candidate.startIdentity !== undefined && typeof candidate.startIdentity !== "string") continue;
 			if (candidate.socket !== undefined) {
-				if (candidate.role !== "daemon") return false;
-				if (typeof candidate.socket !== "string" || candidate.socket.length === 0) return false;
-				if (!isAbsolute(candidate.socket)) return false;
+				if (candidate.role !== "daemon") continue;
+				if (typeof candidate.socket !== "string" || candidate.socket.length === 0) continue;
+				if (!isAbsolute(candidate.socket)) continue;
 			}
-			return true;
-		});
+			const stopControl = parseUpStopControl(candidate.stopControl);
+			const normalized: TrackedUpProcess & { stopControl?: unknown } = { ...candidate };
+			if (stopControl === undefined) delete normalized.stopControl;
+			else normalized.stopControl = stopControl;
+			tracked.push(normalized);
+		}
+		return tracked;
 	} catch {
 		return [];
 	}
@@ -772,14 +797,32 @@ const UP_LAUNCH_MARKER_ENV = "GAJAEWAY_UP_LAUNCH";
 /** BSD `ps` arguments that include each process's environment (`-E`) without width truncation. */
 export const UNIX_UP_LAUNCH_PROCESS_TABLE_ARGS = ["-A", "-ww", "-E", "-o", "pid=,command="] as const;
 
+export interface UpStopLaunchEndpoint {
+	readonly directory: string;
+	readonly token: string;
+}
+
 export interface UpLaunchMarker {
 	readonly home: string;
 	readonly role: string;
 	readonly cmd: string;
+	readonly stopEndpoint?: UpStopLaunchEndpoint;
 }
 
-function encodeUpLaunchMarker(home: string, role: string, cmd: string): string {
-	return Buffer.from(JSON.stringify({ home: resolve(home), role, cmd }), "utf8").toString("base64url");
+function encodeUpLaunchMarker(home: string, role: string, cmd: string, stopEndpoint?: UpStopLaunchEndpoint): string {
+	return Buffer.from(
+		JSON.stringify({ home: resolve(home), role, cmd, ...(stopEndpoint ? { stopEndpoint } : {}) }),
+		"utf8",
+	).toString("base64url");
+}
+
+function parseUpStopLaunchEndpoint(value: unknown): UpStopLaunchEndpoint | undefined {
+	if (value === undefined) return undefined;
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+	const candidate = value as { directory?: unknown; token?: unknown };
+	if (typeof candidate.directory !== "string" || !isAbsolute(candidate.directory)) return undefined;
+	if (!isValidUpStopToken(candidate.token)) return undefined;
+	return { directory: candidate.directory, token: candidate.token };
 }
 
 function decodeUpLaunchMarker(encoded: string): UpLaunchMarker | undefined {
@@ -795,7 +838,14 @@ function decodeUpLaunchMarker(encoded: string): UpLaunchMarker | undefined {
 		) {
 			return undefined;
 		}
-		return { home: resolve(parsed.home), role: parsed.role, cmd: parsed.cmd };
+		const stopEndpoint = parseUpStopLaunchEndpoint(parsed.stopEndpoint);
+		if (parsed.stopEndpoint !== undefined && stopEndpoint === undefined) return undefined;
+		return {
+			home: resolve(parsed.home),
+			role: parsed.role,
+			cmd: parsed.cmd,
+			...(stopEndpoint === undefined ? {} : { stopEndpoint }),
+		};
 	} catch {
 		return undefined;
 	}
@@ -842,6 +892,14 @@ function trackedFromLaunchMarker(marker: UpLaunchMarker, pid: number, startIdent
 		cmd: marker.cmd,
 		startedAt: new Date().toISOString(),
 		startIdentity,
+		...(marker.stopEndpoint === undefined
+			? {}
+			: {
+					stopControl: {
+						socketPath: upStopSocketPath(marker.stopEndpoint.directory, marker.stopEndpoint.token, pid),
+						token: marker.stopEndpoint.token,
+					},
+				}),
 	};
 }
 
@@ -1054,33 +1112,106 @@ async function defaultVerifyProcess(
 	}
 }
 
+interface ProcessStopResult {
+	readonly ok: boolean;
+	readonly reason?: string;
+}
+
+interface ProcessStopBinding {
+	stop(signal: NodeJS.Signals): Promise<ProcessStopResult>;
+	close(): void;
+}
+
+function hasKernelProcessOwnership(openHandle: (pid: number) => ProcessOwnershipHandle | undefined): boolean {
+	const handle = openHandle(process.pid);
+	if (handle === undefined) return false;
+	handle.close();
+	return true;
+}
+
+async function waitForUpStopControlReady(
+	control: UpStopControl,
+	pid: number,
+	timeoutMs: number,
+	sleep: (ms: number) => Promise<void>,
+): Promise<boolean> {
+	const deadline = Date.now() + Math.max(1, timeoutMs);
+	for (;;) {
+		const remaining = deadline - Date.now();
+		const ping = await requestUpStopControl(control, "ping", {
+			expectedPid: pid,
+			timeoutMs: Math.max(1, Math.min(250, remaining)),
+		});
+		if (ping.ok) return true;
+		if (Date.now() >= deadline) return false;
+		await sleep(Math.min(50, Math.max(1, deadline - Date.now())));
+	}
+}
+
 /**
- * Opens an ownership handle before verification so the handle pins the process
- * identity through the later signal. Throws when a verified process cannot be
- * bound, failing closed before any running process is asked to stop.
+ * Binds a verified process before any stop action. On Linux the kernel pidfd pins
+ * the process identity through the later signal. Where pidfd is unavailable, the
+ * record's per-launch stop control authenticates a request to that exact instance;
+ * a missing, unresponsive, or mismatched endpoint fails closed before anything is
+ * stopped and never falls back to signaling by numeric PID.
  */
-async function openVerifiedProcessHandle(
+async function bindProcessForStop(
 	proc: TrackedUpProcess,
 	verifyProcess: (proc: TrackedUpProcess) => Promise<boolean> | boolean,
 	openHandle: (pid: number) => ProcessOwnershipHandle | undefined,
-): Promise<ProcessOwnershipHandle | undefined> {
+	stopControlTimeoutMs: number,
+): Promise<ProcessStopBinding | undefined> {
 	const handle = openHandle(proc.pid);
-	if (handle === undefined) {
-		if (await verifyProcess(proc)) {
-			throw new SetupError(
-				`refusing to signal ${proc.role} pid=${proc.pid}: atomic pidfd process binding is unavailable on ${process.platform}; stop the tracked process manually or use the installed service manager`,
-			);
+	if (handle !== undefined) {
+		try {
+			if (await verifyProcess(proc)) {
+				return {
+					async stop(signal) {
+						return { ok: handle.signal(signal) };
+					},
+					close() {
+						handle.close();
+					},
+				};
+			}
+		} catch (error) {
+			handle.close();
+			throw error;
 		}
+		handle.close();
 		return undefined;
 	}
-	try {
-		if (await verifyProcess(proc)) return handle;
-	} catch (error) {
-		handle.close();
-		throw error;
+	if (!(await verifyProcess(proc))) return undefined;
+	const control = proc.stopControl;
+	if (control === undefined) {
+		throw new SetupError(
+			`refusing to signal ${proc.role} pid=${proc.pid}: atomic pidfd process binding is unavailable on ${process.platform} and the record has no ownership-bound stop control (written by an older version); stop the tracked process manually or use the installed service manager`,
+		);
 	}
-	handle.close();
-	return undefined;
+	const ping = await requestUpStopControl(control, "ping", {
+		expectedPid: proc.pid,
+		timeoutMs: stopControlTimeoutMs,
+	});
+	if (!ping.ok) {
+		if (!(await verifyProcess(proc))) return undefined;
+		throw new SetupError(
+			`refusing to signal ${proc.role} pid=${proc.pid}: ownership stop control at ${control.socketPath} did not confirm (${ping.reason ?? "unavailable"}); refusing to signal by PID; stop the tracked process manually or use the installed service manager`,
+		);
+	}
+	return {
+		async stop(signal) {
+			if (signal !== "SIGTERM") return { ok: false, reason: `unsupported_signal_${signal}` };
+			const response = await requestUpStopControl(control, "stop", {
+				expectedPid: proc.pid,
+				timeoutMs: stopControlTimeoutMs,
+			});
+			return {
+				ok: response.ok,
+				...(response.reason === undefined ? {} : { reason: response.reason }),
+			};
+		},
+		close() {},
+	};
 }
 
 async function defaultShutdownGateway(
@@ -1155,6 +1286,13 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 	const verifyProcess =
 		options.verifyProcess ?? ((proc: TrackedUpProcess) => defaultVerifyProcess(proc, readStartIdentity));
 	const findUntrackedProcesses = options.findUntrackedProcesses ?? defaultFindUntrackedProcesses;
+	const openOwnershipHandle = options.openProcessOwnershipHandle ?? openProcessOwnershipHandle;
+	const stopControlEnabled = !hasKernelProcessOwnership(openOwnershipHandle);
+	let stopControlDirectory: string | undefined;
+	const ensureStopControlDirectory = async (): Promise<string> => {
+		stopControlDirectory ??= await mkdtemp(join(tmpdir(), "g"));
+		return stopControlDirectory;
+	};
 	const setupRunner = options.runSetupFn ?? runSetup;
 	const spawnRunner = options.runSpawnFn ?? runSpawn;
 
@@ -1357,7 +1495,12 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 			await roleAlive(role);
 		}
 
-		const registerSpawnedProcess = async (role: string, spawned: UpSpawnedProcess, cmd: string): Promise<void> => {
+		const registerSpawnedProcess = async (
+			role: string,
+			spawned: UpSpawnedProcess,
+			cmd: string,
+			stopControl?: UpStopControl,
+		): Promise<void> => {
 			let interrupted: NodeJS.Signals | undefined;
 			let interruptionCleanup: Promise<void> | undefined;
 			let pendingPersist: Promise<void> | undefined;
@@ -1398,12 +1541,26 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 						`gajaeway up interrupted by ${interrupted} while registering ${role} pid=${spawned.pid}`,
 					);
 				}
+				if (stopControl !== undefined) {
+					const ready = await raceInterruption(waitForUpStopControlReady(stopControl, spawned.pid, timeoutMs, sleep));
+					if (!ready) {
+						throw new SetupError(
+							`failed to register ${role} pid=${spawned.pid}: ownership stop control did not become ready within ${timeoutMs}ms`,
+						);
+					}
+					if (interrupted) {
+						throw new SetupError(
+							`gajaeway up interrupted by ${interrupted} while registering ${role} pid=${spawned.pid}`,
+						);
+					}
+				}
 				const entry: TrackedUpProcess = {
 					role,
 					pid: spawned.pid,
 					cmd,
 					startedAt: new Date().toISOString(),
 					startIdentity,
+					...(stopControl === undefined ? {} : { stopControl }),
 				};
 				pendingEntry = entry;
 				const nextTracked = new Map(trackedByRole);
@@ -1458,18 +1615,34 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 		};
 
 		const spawnTracked = async (role: string, cmd: string, spec: UpSpawnSpec): Promise<boolean> => {
+			const stopEndpoint = stopControlEnabled
+				? { directory: await ensureStopControlDirectory(), token: randomUUID() }
+				: undefined;
 			const markedSpec: UpSpawnSpec = {
 				...spec,
 				env: {
 					...spec.env,
-					[UP_LAUNCH_MARKER_ENV]: encodeUpLaunchMarker(home, role, cmd),
+					[UP_LAUNCH_MARKER_ENV]: encodeUpLaunchMarker(home, role, cmd, stopEndpoint),
+					...(stopEndpoint === undefined
+						? {}
+						: {
+								[UP_STOP_DIRECTORY_ENV]: stopEndpoint.directory,
+								[UP_STOP_TOKEN_ENV]: stopEndpoint.token,
+							}),
 				},
 			};
 			const spawnResult = spawnDetached(markedSpec);
 			// Avoid an unnecessary microtask between the production spawn and signal-handler install.
 			const spawned = spawnResult instanceof Promise ? await spawnResult : spawnResult;
 			if (spawned === undefined) return false;
-			await registerSpawnedProcess(role, spawned, cmd);
+			const stopControl: UpStopControl | undefined =
+				stopEndpoint === undefined
+					? undefined
+					: {
+							socketPath: upStopSocketPath(stopEndpoint.directory, stopEndpoint.token, spawned.pid),
+							token: stopEndpoint.token,
+						};
+			await registerSpawnedProcess(role, spawned, cmd, stopControl);
 			return true;
 		};
 
@@ -1642,6 +1815,7 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 	} finally {
 		const interruptedSignal = interruptedDuringRegistration;
 		await lock.release();
+		if (stopControlDirectory !== undefined) await rmdir(stopControlDirectory).catch(() => {});
 		if (interruptedSignal !== undefined && process.listenerCount(interruptedSignal) === 0) {
 			process.kill(process.pid, interruptedSignal);
 		}
@@ -1650,7 +1824,8 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 
 /**
  * `gajaeway down`: Stops the detached stack started by `gajaeway up`
- * (graceful `gateway.shutdown` only for a verified up-owned daemon socket, plus SIGTERM for tracked processes).
+ * (graceful `gateway.shutdown` only for a verified up-owned daemon socket, plus pidfd SIGTERM
+ * or ownership-bound stop-control requests for tracked processes).
  */
 export async function runDown(options: DownOptions): Promise<DownResult> {
 	const log = options.log ?? ((line: string) => console.log(line));
@@ -1674,12 +1849,13 @@ export async function runDown(options: DownOptions): Promise<DownResult> {
 	const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
 	const stopTimeoutMs = Math.max(0, options.stopTimeoutMs ?? DEFAULT_DOWN_STOP_TIMEOUT_MS);
 	const pollIntervalMs = Math.max(1, options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS);
+	const stopControlTimeoutMs = Math.max(1, options.stopControlTimeoutMs ?? DEFAULT_STOP_CONTROL_TIMEOUT_MS);
 
 	const lock = await acquireLifecycleLock(options.home, "down", {
 		timeoutMs: options.lockTimeoutMs,
 		pollIntervalMs: options.lockPollIntervalMs,
 	});
-	const ownershipHandles = new Map<TrackedUpProcess, ProcessOwnershipHandle>();
+	const ownershipHandles = new Map<TrackedUpProcess, ProcessStopBinding>();
 	const closeOwnershipHandles = () => {
 		for (const handle of ownershipHandles.values()) handle.close();
 		ownershipHandles.clear();
@@ -1719,7 +1895,7 @@ export async function runDown(options: DownOptions): Promise<DownResult> {
 		// Bind every verified process before graceful shutdown or any signal, so a PID reused
 		// while the stack drains cannot become a target.
 		for (const proc of tracked) {
-			const handle = await openVerifiedProcessHandle(proc, verifyProcess, openOwnershipHandle);
+			const handle = await bindProcessForStop(proc, verifyProcess, openOwnershipHandle, stopControlTimeoutMs);
 			if (handle !== undefined) ownershipHandles.set(proc, handle);
 		}
 		const managedDaemon = tracked.find((proc) => proc.role === "daemon");
@@ -1745,13 +1921,18 @@ export async function runDown(options: DownOptions): Promise<DownResult> {
 					ownershipHandles.delete(proc);
 					continue;
 				}
-				if (!handle.signal("SIGTERM")) {
+				const result = await handle.stop("SIGTERM");
+				if (!result.ok) {
 					if (!(await verifyProcess(proc))) {
 						handle.close();
 						ownershipHandles.delete(proc);
 						continue;
 					}
-					throw new SetupError(`could not signal ${proc.role} pid=${proc.pid}`);
+					handle.close();
+					ownershipHandles.delete(proc);
+					throw new SetupError(
+						`could not signal ${proc.role} pid=${proc.pid}${result.reason === undefined ? "" : `: ${result.reason}`}`,
+					);
 				}
 				handle.close();
 				ownershipHandles.delete(proc);
@@ -1794,6 +1975,11 @@ export async function runDown(options: DownOptions): Promise<DownResult> {
 		const retainedPids = [...signaled.filter((p) => pending.has(p)), ...unsignaledAlive];
 		const stoppedPids = signaled.filter((p) => !pending.has(p));
 		await persistTrackedPids(options.home, retainedPids);
+		for (const proc of stoppedPids) {
+			if (proc.stopControl !== undefined) {
+				await rm(proc.stopControl.socketPath, { force: true }).catch(() => {});
+			}
+		}
 
 		const stopped = [
 			daemonStopped ? "gateway daemon" : undefined,

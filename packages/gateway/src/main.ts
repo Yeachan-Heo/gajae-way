@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { exitOnLeaseHeld, LeaseError, LeaseHeldError } from "@gajae-gateway/home";
+import { exitOnLeaseHeld, installUpStopEndpoint, LeaseError, LeaseHeldError } from "@gajae-gateway/home";
 import { installStructuredLogging } from "@gajae-gateway/log";
 import { GATEWAY_STARTING_GRACE_MS } from "@gajae-gateway/protocol";
 import { type BootedGateway, bootGateway } from "./boot";
@@ -178,7 +178,16 @@ if (command === "config" && args[0] === "check") {
 		void booted.stop("broker unreachable").then(exit, exit);
 	};
 	let cancelStartupWatchdog: (() => void) | undefined;
+	let requestDaemonStop: (() => void) | undefined;
 	try {
+		await installUpStopEndpoint({
+			onStop: () => {
+				// Before boot completes there is no server to drain; exit directly so the
+				// ownership stop request is still honored.
+				if (requestDaemonStop === undefined) process.exit(0);
+				requestDaemonStop();
+			},
+		});
 		// A boot that never reaches the listener still holds the lease; bound it end to end
 		// so the process exits for the supervisor instead of looking healthy as `starting` forever.
 		cancelStartupWatchdog = installStartupWatchdog({
@@ -202,7 +211,10 @@ if (command === "config" && args[0] === "check") {
 		booted = server;
 		// A wedged main thread never exits on its own, so Restart=always never fires (#615).
 		installLivenessWatchdog({ exitMarkerPath: gatewayPendingExitMarkerPath(gatewayHome()) });
+		let shutdownStarted = false;
 		const shutdown = (signal: NodeJS.Signals) => {
+			if (shutdownStarted) return;
+			shutdownStarted = true;
 			reporter.report("signal", signal, 0);
 			// The stop is bounded and the exit explicit (#225): relays, session hosts
 			// and the broker child keep the event loop alive, so a stop that merely
@@ -228,6 +240,7 @@ if (command === "config" && args[0] === "check") {
 					process.exit(0);
 				});
 		};
+		requestDaemonStop = () => shutdown("SIGTERM");
 		process.once("SIGINT", () => shutdown("SIGINT"));
 		process.once("SIGTERM", () => shutdown("SIGTERM"));
 	} catch (error) {
