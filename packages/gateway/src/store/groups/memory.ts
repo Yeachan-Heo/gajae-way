@@ -12,6 +12,14 @@ export interface MemoryIntentDbRow {
 	readonly updated_at: string;
 }
 
+/** A suppressed cross-post capture is permanently revoked; its quarantine reason marks the link. */
+export const SUPPRESSED_DELIVERY_REASON_PREFIX = "delivery_suppressed:";
+const SUPPRESSED_DELIVERY_REVOKED_SUFFIX = ":revoked";
+
+export function isSuppressedDeliveryReason(reason: string | null | undefined): boolean {
+	return reason !== null && reason !== undefined && reason.startsWith(SUPPRESSED_DELIVERY_REASON_PREFIX);
+}
+
 /** Persistence for durable memory-closure intents. */
 export class MemoryGroup {
 	readonly #db: GroupDb;
@@ -25,6 +33,55 @@ export class MemoryGroup {
 			state: string;
 			n: number;
 		}>;
+	}
+
+	/**
+	 * Permanently revoke a cross-post's linked daily capture before it can enter
+	 * prompts or memory. Quarantining stops queued/written processing; the
+	 * memory closure also purges any capture already written to the corpus.
+	 */
+	suppressDeliveryCapture(tx: WriteTx, intentId: string, deliveryId: string): boolean {
+		const row = this.get(intentId);
+		if (!row || row.kind !== "daily_capture") return false;
+		this.#db
+			.prepare("UPDATE memory_intents SET state = 'quarantined', quarantine_reason = ?, updated_at = ? WHERE id = ?")
+			.run(tx, `${SUPPRESSED_DELIVERY_REASON_PREFIX}${deliveryId}`, new Date().toISOString(), intentId);
+		return true;
+	}
+
+	/** Revoked captures whose corpus entry may still exist (not yet purged/revoked). */
+	suppressedDeliveryIntents(): MemoryIntentDbRow[] {
+		return this.#db
+			.prepare(
+				`SELECT id, kind, payload_json, state, attempts, quarantine_reason, created_at, updated_at
+				 FROM memory_intents
+				 WHERE state = 'quarantined'
+				   AND substr(quarantine_reason, 1, ?) = ?
+				   AND quarantine_reason NOT LIKE ?
+				 ORDER BY rowid`,
+			)
+			.all(
+				SUPPRESSED_DELIVERY_REASON_PREFIX.length,
+				SUPPRESSED_DELIVERY_REASON_PREFIX,
+				`%${SUPPRESSED_DELIVERY_REVOKED_SUFFIX}`,
+			) as MemoryIntentDbRow[];
+	}
+
+	/** Mark a revoked capture's corpus cleanup complete while keeping it permanently quarantined. */
+	markSuppressedDeliveryRevoked(tx: WriteTx, id: string): void {
+		this.#db
+			.prepare(
+				"UPDATE memory_intents SET quarantine_reason = quarantine_reason || ?, updated_at = ? WHERE id = ? AND state = 'quarantined' AND substr(quarantine_reason, 1, ?) = ? AND quarantine_reason NOT LIKE ?",
+			)
+			.run(
+				tx,
+				SUPPRESSED_DELIVERY_REVOKED_SUFFIX,
+				new Date().toISOString(),
+				id,
+				SUPPRESSED_DELIVERY_REASON_PREFIX.length,
+				SUPPRESSED_DELIVERY_REASON_PREFIX,
+				`%${SUPPRESSED_DELIVERY_REVOKED_SUFFIX}`,
+			);
 	}
 
 	createIntent(tx: WriteTx, row: { id: string; kind: string; payloadJson: string }): void {

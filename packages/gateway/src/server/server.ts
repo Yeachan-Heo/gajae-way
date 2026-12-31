@@ -191,7 +191,7 @@ import type { MonitorEventStage } from "../store/groups/monitors";
 import type { DeliveryRow, ExpiredDeliveryRow } from "../store/groups/outbox";
 import { CoverageInputError, coveragePage } from "../store/monitor-coverage";
 import type { WriteTx } from "../store/tx";
-import { utf8Prefix } from "../work-output";
+import { utf8Prefix, visibleWorkOutput } from "../work-output";
 import { deriveActivity } from "./activity";
 import { ATTACHMENT_SCOPE_NOTICE, redactHistoricalAttachments } from "./attachment-scope";
 import { conversationLanguageInstruction, routedLanguageInstruction } from "./conversation-language";
@@ -1287,14 +1287,20 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 			...secretSourcesFromEnv(process.env, options.broker?.agentDir, options.config.home),
 			dynamicValues: () => activeSessionPrincipalTokens(options.database),
 		});
-	const delivery = new DeliveryService(options.database, (text) =>
-		redactContextText(secretGuard, text, "delivery_context"),
+	const memory = new MemoryClosureQueue(options.database, options.config.home);
+	const delivery = new DeliveryService(
+		options.database,
+		(text) => redactContextText(secretGuard, text, "delivery_context"),
+		() => {
+			void memory.revokeSuppressedDeliveries().catch((error: unknown) => {
+				console.error(`memory suppressed-delivery revocation failed: ${diagnostic(error)}`);
+			});
+		},
 	);
 	const botAudienceTurns = new BotAudienceTurnGuard(options.database.core);
 	const engine = options.config.engine ?? "gjc";
 	if (isCliEngine(engine)) reconcileCliMonitorOverrides(engine, options.database, options.config.gjc.agentDir);
 	const registry = new MonitorRegistry(options.database, { engine, agentDir: options.config.gjc.agentDir });
-	const memory = new MemoryClosureQueue(options.database, options.config.home);
 	const readiness = new FunctionalReadiness();
 	const broker = options.broker;
 	const listProviderModels = options.listProviderModels ?? (broker ? () => broker.listAvailableModels() : undefined);
@@ -5068,7 +5074,7 @@ function ensureLegacySummonMirrorInTx(
 		authorName: `you (posted here from ${place})`,
 		body: redactContextText(runtime.secretGuard, mirrorBody, "delivery_context"),
 	});
-	const memoryIntentId = crypto.randomUUID();
+	const memoryIntentId = deterministicPostMemoryIntentId(mirrorId);
 	database.memory.createIntent(tx, {
 		id: memoryIntentId,
 		kind: "daily_capture",
@@ -6844,20 +6850,27 @@ async function createInboundTurnLifecycle(
 				return true;
 			}
 			if (!nonLoopback) {
-				commitFinishedTurn(replyText);
+				const filtered = visibleWorkOutput(text);
+				if (filtered === undefined && isWhollySilentText(text)) {
+					console.info(`gateway delivery suppressed (${turnId}, terminal, silent).`);
+					commitFinishedTurn(replyText);
+					return true;
+				}
+				const outputText = filtered ?? text;
+				commitFinishedTurn(outputText);
 				if (connection)
 					connection.write({
 						v: PROFILE_VERSION,
 						type: "event",
 						event: "chat.message",
 						...(context ? { id: context.requestId } : {}),
-						payload: { turnId, origin, role: "assistant", text, final: true },
+						payload: { turnId, origin, role: "assistant", text: outputText, final: true },
 					});
 				runtime.memory.enqueue({
 					kind: "daily_capture",
 					originRefJson: JSON.stringify(origin),
 					userText,
-					replyText: text,
+					replyText: outputText,
 				});
 				return true;
 			}

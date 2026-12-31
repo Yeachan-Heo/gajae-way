@@ -1,4 +1,5 @@
 import { parseLaneJobRecord } from "@gajae-gateway/subsession";
+import { deterministicPostMemoryIntentId, isPostDeliveryId } from "../delivery/delivery";
 import { withMainThreadOperation } from "../main-thread-activity";
 import { reclassifyLegacyWorkReportText } from "../work-output";
 import { StoreCore, type StoreOpenOptions } from "./core";
@@ -187,7 +188,12 @@ export class Store {
 						else if (next !== body) revalidated.push({ messageId: reportId, body: next });
 						continue;
 					}
-					const next = reclassifyLegacyWorkReportText(body, runtime.output, runtime.reportId === reportId);
+					const next = reclassifyLegacyWorkReportText(
+						body,
+						runtime.output,
+						runtime.reportId === reportId,
+						runtime.terminal?.reasonCode,
+					);
 					if (next === undefined) cancelled.push(reportId);
 					else if (next !== body) revalidated.push({ messageId: reportId, body: next });
 				}
@@ -235,8 +241,15 @@ export class Store {
 	 * requester-answer obligation in the same durable transaction.
 	 */
 	suppressSilentDelivery(tx: WriteTx, deliveryId: string): boolean {
+		const row = this.outbox.get(deliveryId);
 		const transitioned = this.outbox.suppressSilent(tx, deliveryId) === "transitioned";
-		if (transitioned) this.answers.releaseSilentDelivery(tx, deliveryId);
+		if (transitioned) {
+			this.answers.releaseSilentDelivery(tx, deliveryId);
+			if (row && isPostDeliveryId(deliveryId)) {
+				this.inbox.suppressPostContext(tx, row.originKey, deliveryId);
+				this.memory.suppressDeliveryCapture(tx, deterministicPostMemoryIntentId(deliveryId), deliveryId);
+			}
+		}
 		return transitioned;
 	}
 
@@ -269,7 +282,12 @@ export class Store {
 			}
 			return true;
 		}
-		const next = reclassifyLegacyWorkReportText(body, runtime.output, runtime.reportId === messageId);
+		const next = reclassifyLegacyWorkReportText(
+			body,
+			runtime.output,
+			runtime.reportId === messageId,
+			runtime.terminal?.reasonCode,
+		);
 		if (next === undefined) {
 			this.inbox.cancelPendingLaneReports(tx, [messageId]);
 			return false;

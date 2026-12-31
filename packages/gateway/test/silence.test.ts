@@ -1,9 +1,13 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isShutupToken, isSilenceToken } from "@gajae-gateway/protocol";
 import type { GatewayConfig } from "../src/config";
+import { DeliveryService, deterministicPostMemoryIntentId } from "../src/delivery/delivery";
+import { MemoryClosureQueue } from "../src/memory/closure";
+import { appendDaily, corpusEntries, initializeMemory, memoryRoot } from "../src/memory/doctrine";
+import { searchMemory } from "../src/memory/retrieve";
 import { type GatewayServer, startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
 import { attachTestBrokerOwnership, sessionPortFromResponder } from "./session-port.fake";
@@ -45,7 +49,16 @@ async function eventually<T>(read: () => T, accept: (value: T) => boolean, label
 }
 
 /** An open channel: the adapter promotes human messages here, so every one reaches a turn. */
-async function openChannelGateway(reply: string): Promise<{ frames: any[]; database: Store }> {
+async function openChannelGateway(
+	reply: string,
+	origin:
+		| { platform: "discord"; kind: "channel"; conversationId: string }
+		| { platform: "loopback"; kind: "loopback"; conversationId: string } = {
+		platform: "discord",
+		kind: "channel",
+		conversationId: "chan-1",
+	},
+): Promise<{ frames: any[]; database: Store }> {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-silence-"));
 	const config: GatewayConfig = {
 		schemaVersion: 1,
@@ -71,16 +84,20 @@ async function openChannelGateway(reply: string): Promise<{ frames: any[]; datab
 		(frames) => frames.some((frame) => frame.type === "negotiated"),
 		"socket negotiation",
 	);
+	const originKey =
+		origin.platform === "loopback"
+			? `loopback/loopback/${origin.conversationId}`
+			: `discord/channel/${origin.conversationId}`;
 	client.send({
 		v: "0.1",
 		type: "request",
 		id: "c1",
 		verb: "chat.send",
 		params: {
-			origin: { platform: "discord", kind: "channel", conversationId: "chan-1" },
+			origin,
 			text: "점심은 뭐 먹을까요?",
 			messageId: "m1",
-			engagement: { mentioned: true, group: true, authorId: "human-1" },
+			...(origin.platform === "discord" ? { engagement: { mentioned: true, group: true, authorId: "human-1" } } : {}),
 		},
 	});
 	await eventually(
@@ -89,7 +106,7 @@ async function openChannelGateway(reply: string): Promise<{ frames: any[]; datab
 		"chat.send response",
 	);
 	await eventually(
-		() => database.inbox.pendingCount("discord/channel/chan-1"),
+		() => database.inbox.pendingCount(originKey),
 		(count) => count === 0,
 		"turn settlement",
 	);
@@ -328,4 +345,230 @@ test("reconnect revalidates pre-upgrade pending rows under the current silence p
 		expect(frame.payload.text).not.toContain("internal note");
 	}
 	adapter.close();
+});
+
+test("loopback terminal output drops silence-marked [BREAK] parts", async () => {
+	const reply = "visible answer\n[BREAK]\nprivate note\n[SILENT]";
+	const { frames, database } = await openChannelGateway(reply, {
+		platform: "loopback",
+		kind: "loopback",
+		conversationId: "loopback",
+	});
+	const messages = frames.filter((frame) => frame.type === "event" && frame.event === "chat.message");
+	expect(messages.map((frame) => frame.payload.text)).toEqual(["visible answer"]);
+	await eventually(
+		() => database.memory.rows(),
+		(rows) => rows.some((row) => row.kind === "daily_capture"),
+		"loopback daily capture",
+	);
+	const captures = database.memory
+		.rows()
+		.filter((row) => row.kind === "daily_capture")
+		.map((row) => (JSON.parse(row.payload_json) as { replyText: string }).replyText);
+	expect(captures).toContain("visible answer");
+	expect(captures.some((text) => text.includes("private note") || text.includes("[SILENT]"))).toBe(false);
+});
+
+test("legacy silent cross-post suppression revokes its context and queued capture", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-silence-post-suppress-"));
+	const database = await Store.open(join(directory, "gateway.db"));
+	try {
+		const origin = { platform: "discord", kind: "channel", conversationId: "post-target" } as const;
+		const originKey = "discord/channel/post-target";
+		const deliveryId = "gw-po-legacy-silent";
+		const text = "[SILENT] queuedprivatepostmarker prose";
+		const contextMessageId = `post/${deliveryId}`;
+		const intentId = deterministicPostMemoryIntentId(deliveryId);
+		database.transaction((tx) => {
+			database.outbox.create(tx, {
+				deliveryId,
+				turnId: "legacy-post-turn",
+				originKey,
+				payloadJson: JSON.stringify({
+					deliveryId,
+					turnId: "legacy-post-turn",
+					origin,
+					role: "assistant",
+					text,
+					final: false,
+				}),
+			});
+			database.inbox.contextRecord(tx, {
+				messageId: contextMessageId,
+				originKey,
+				authorName: "you (posted here)",
+				body: text,
+			});
+			database.memory.createIntent(tx, {
+				id: intentId,
+				kind: "daily_capture",
+				payloadJson: JSON.stringify({
+					kind: "daily_capture",
+					originRefJson: JSON.stringify(origin),
+					userText: "(posted here from elsewhere)",
+					replyText: text,
+				}),
+			});
+		});
+		expect(database.inbox.contextRowByMessage(originKey, contextMessageId)).toBeDefined();
+		const suppressed: string[][] = [];
+		const delivery = new DeliveryService(database, undefined, (ids) => suppressed.push([...ids]));
+		expect(delivery.sweep(Date.now(), false, true).payloads).toHaveLength(0);
+		expect(suppressed).toEqual([[deliveryId]]);
+		expect(database.outbox.get(deliveryId)?.state).toBe("expired");
+		expect(database.inbox.contextRowByMessage(originKey, contextMessageId)).toBeUndefined();
+		expect(database.inbox.recentContext(originKey, 100, new Date(0).toISOString())).toEqual([]);
+		expect(database.memory.get(intentId)?.state).toBe("quarantined");
+		const queue = new MemoryClosureQueue(database, directory);
+		await queue.initialize();
+		expect(database.memory.get(intentId)?.quarantine_reason).toContain(`delivery_suppressed:${deliveryId}`);
+		expect(await searchMemory(memoryRoot(directory), "queuedprivatepostmarker", 10)).toEqual([]);
+		const root = memoryRoot(directory);
+		for (const path of await corpusEntries(root)) {
+			const content = await readFile(join(root, path), "utf8");
+			expect(content).not.toContain(text);
+		}
+	} finally {
+		database.close();
+	}
+});
+
+test("legacy silent cross-post suppression purges already-written captures for ambiguous and in-flight rows", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-silence-post-written-"));
+	const database = await Store.open(join(directory, "gateway.db"));
+	try {
+		const origin = { platform: "discord", kind: "channel", conversationId: "post-written-target" } as const;
+		const originKey = "discord/channel/post-written-target";
+		const root = await initializeMemory(directory);
+		const writtenId = "gw-po-written-silent";
+		const ambiguousId = "gw-ph-ambiguous-silent";
+		const writtenText = "[SILENT] writtenprivatepostmarker prose";
+		const ambiguousText = "[SILENT] ambiguousprivatepostmarker prose";
+		const createdAt = new Date().toISOString();
+		await appendDaily(
+			root,
+			JSON.stringify(origin),
+			"(posted here from elsewhere)",
+			writtenText,
+			deterministicPostMemoryIntentId(writtenId),
+			createdAt,
+		);
+		await appendDaily(root, JSON.stringify(origin), "user", "keep visible memory", "keep-capture", createdAt);
+		database.transaction((tx) => {
+			for (const [deliveryId, text] of [
+				[writtenId, writtenText],
+				[ambiguousId, ambiguousText],
+			] as const) {
+				database.outbox.create(tx, {
+					deliveryId,
+					turnId: "legacy-written-turn",
+					originKey,
+					payloadJson: JSON.stringify({
+						deliveryId,
+						turnId: "legacy-written-turn",
+						origin,
+						role: "assistant",
+						text,
+						final: false,
+					}),
+				});
+				database.inbox.contextRecord(tx, {
+					messageId: `post/${deliveryId}`,
+					originKey,
+					authorName: "you (posted here)",
+					body: text,
+				});
+				const intentId = deterministicPostMemoryIntentId(deliveryId);
+				database.memory.createIntent(tx, {
+					id: intentId,
+					kind: "daily_capture",
+					payloadJson: JSON.stringify({
+						kind: "daily_capture",
+						originRefJson: JSON.stringify(origin),
+						userText: "(posted here from elsewhere)",
+						replyText: text,
+					}),
+				});
+				database.memory.update(tx, intentId, "written");
+			}
+			database.outbox.markInflight(tx, writtenId);
+			database.outbox.fail(tx, ambiguousId, true, "ambiguous");
+		});
+		expect(await searchMemory(root, "writtenprivatepostmarker", 10)).not.toEqual([]);
+		const delivery = new DeliveryService(database);
+		expect(delivery.sweep(Date.now(), true, true).payloads).toHaveLength(0);
+		expect(database.outbox.get(writtenId)?.state).toBe("expired");
+		expect(database.outbox.get(ambiguousId)?.state).toBe("expired");
+		expect(database.inbox.recentContext(originKey, 100, new Date(0).toISOString())).toEqual([]);
+		const queue = new MemoryClosureQueue(database, directory);
+		await queue.initialize();
+		expect(await searchMemory(root, "writtenprivatepostmarker", 10)).toEqual([]);
+		for (const path of await corpusEntries(root)) {
+			const content = await readFile(join(root, path), "utf8");
+			expect(content).not.toContain(writtenText);
+		}
+		expect(await searchMemory(root, "keep", 10)).not.toEqual([]);
+	} finally {
+		database.close();
+	}
+});
+
+test("legacy silent cross-post suppression purges an already-committed receipted capture", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-silence-post-committed-"));
+	const database = await Store.open(join(directory, "gateway.db"));
+	try {
+		const origin = { platform: "discord", kind: "channel", conversationId: "post-committed-target" } as const;
+		const originKey = "discord/channel/post-committed-target";
+		const deliveryId = "gw-po-committed-silent";
+		const text = "[SILENT] committedprivatetoken prose";
+		const intentId = deterministicPostMemoryIntentId(deliveryId);
+		database.transaction((tx) => {
+			database.outbox.create(tx, {
+				deliveryId,
+				turnId: "legacy-committed-turn",
+				originKey,
+				payloadJson: JSON.stringify({
+					deliveryId,
+					turnId: "legacy-committed-turn",
+					origin,
+					role: "assistant",
+					text,
+					final: false,
+				}),
+			});
+			database.inbox.contextRecord(tx, {
+				messageId: `post/${deliveryId}`,
+				originKey,
+				authorName: "you (posted here)",
+				body: text,
+			});
+			database.memory.createIntent(tx, {
+				id: intentId,
+				kind: "daily_capture",
+				payloadJson: JSON.stringify({
+					kind: "daily_capture",
+					originRefJson: JSON.stringify(origin),
+					userText: "(posted here from elsewhere)",
+					replyText: text,
+				}),
+			});
+		});
+		const queue = new MemoryClosureQueue(database, directory);
+		await queue.initialize();
+		expect(database.memory.get(intentId)?.state).toBe("receipted");
+		expect(await searchMemory(memoryRoot(directory), "committedprivatetoken", 10)).not.toEqual([]);
+		expect(new DeliveryService(database).sweep(Date.now(), false, true).payloads).toHaveLength(0);
+		expect(database.outbox.get(deliveryId)?.state).toBe("expired");
+		expect(database.inbox.contextRowByMessage(originKey, `post/${deliveryId}`)).toBeUndefined();
+		await queue.initialize();
+		expect(database.memory.get(intentId)?.state).toBe("quarantined");
+		expect(await searchMemory(memoryRoot(directory), "committedprivatetoken", 10)).toEqual([]);
+		const root = memoryRoot(directory);
+		for (const path of await corpusEntries(root)) {
+			const content = await readFile(join(root, path), "utf8");
+			expect(content).not.toContain(text);
+		}
+	} finally {
+		database.close();
+	}
 });

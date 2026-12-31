@@ -1,7 +1,8 @@
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { originKey, validateOriginRef } from "@gajae-gateway/protocol";
 import type { Store } from "../store";
+import { isSuppressedDeliveryReason } from "../store/groups/memory";
 import {
 	appendDaily,
 	CorpusWriter,
@@ -13,6 +14,7 @@ import {
 	MemoryGitTimeoutError,
 	memoryGit,
 	memoryGitVerbatim,
+	regenerateMap,
 } from "./doctrine";
 
 export interface DailyCaptureMutation {
@@ -77,6 +79,27 @@ function captureEntryMatches(content: string, intentId: string, mutation?: Daily
 	return false;
 }
 
+/** Remove every capture heading block carrying this intent id from a daily file. */
+function removeCaptureIntentEntry(content: string, intentId: string): string {
+	const marker = `${CAPTURE_INTENT_PREFIX}${intentId}`;
+	const lines = content.split("\n");
+	const kept: string[] = [];
+	let block: string[] = [];
+	let removed = false;
+	const flush = () => {
+		if (block.length === 0) return;
+		if (block.some((line) => line === marker)) removed = true;
+		else kept.push(...block);
+		block = [];
+	};
+	for (const line of lines) {
+		if (line.startsWith("## ")) flush();
+		block.push(line);
+	}
+	flush();
+	return removed ? kept.join("\n") : content;
+}
+
 class MemoryContentNotFoundError extends Error {
 	readonly reference: string;
 	readonly ageMs: number;
@@ -130,7 +153,19 @@ export class MemoryClosureQueue {
 	}
 
 	initialize(): Promise<RecoveryReport> {
-		return this.enqueueWork(() => this.#ensureInitialized());
+		return this.enqueueWork(async () => {
+			const report = await this.#ensureInitialized();
+			await this.#purgeSuppressedCaptures();
+			return report;
+		});
+	}
+
+	/** Remove revoked cross-post captures after a delivery suppression cascade. */
+	revokeSuppressedDeliveries(): Promise<void> {
+		return this.enqueueWork(async () => {
+			await this.#ensureInitialized();
+			await this.#purgeSuppressedCaptures();
+		});
 	}
 
 	/** Adds a memory writer transaction behind all previously queued intents and writes. */
@@ -160,8 +195,51 @@ export class MemoryClosureQueue {
 		return this.#initializing;
 	}
 
+	/**
+	 * A suppressed cross-post's capture is revoked even if its intent already
+	 * reached a written or committed state. Remove its entry from every daily
+	 * file and commit the removal so prompts and memory search cannot read it.
+	 */
+	async #purgeSuppressedCaptures(): Promise<number> {
+		const intents = this.#database.memory.suppressedDeliveryIntents();
+		if (intents.length === 0) return 0;
+		const root = await initializeMemory(this.#home);
+		let changed = false;
+		const changedPaths = new Set<string>();
+		for (const intent of intents) {
+			for (const path of await corpusEntries(root)) {
+				if (path === "MEMORY.md") continue;
+				const file = join(root, path);
+				let content: string;
+				try {
+					content = await readFile(file, "utf8");
+				} catch (error) {
+					if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+					throw error;
+				}
+				const stripped = removeCaptureIntentEntry(content, intent.id);
+				if (stripped === content) continue;
+				await writeFile(file, stripped, "utf8");
+				changed = true;
+				changedPaths.add(path);
+			}
+		}
+		if (changed) {
+			await regenerateMap(root);
+			const writer = this.getWriter(root);
+			await writer.stageFiles(...changedPaths, "MEMORY.md");
+			const commitSha = await writer.commit(`Memory revocation (${intents.length})`);
+			if (!commitSha) throw new Error("memory revocation commit produced no commit");
+		}
+		this.#database.transaction((tx) => {
+			for (const intent of intents) this.#database.memory.markSuppressedDeliveryRevoked(tx, intent.id);
+		});
+		return intents.length;
+	}
+
 	async #initialize(): Promise<RecoveryReport> {
 		await initializeMemory(this.#home);
+		await this.#purgeSuppressedCaptures();
 		for (const intent of this.#database.memory.openRows()) {
 			if (intent.state === "receipted") continue;
 			if (intent.state === "quarantined") {
@@ -386,7 +464,16 @@ export class MemoryClosureQueue {
 		this.recovery.receipted++;
 	}
 
+	async #isSuppressedIntent(id: string): Promise<boolean> {
+		const latest = this.#database.memory.get(id);
+		if (!latest || latest.state !== "quarantined" || !isSuppressedDeliveryReason(latest.quarantine_reason))
+			return false;
+		await this.#purgeSuppressedCaptures();
+		return true;
+	}
+
 	async #process(intent: Intent): Promise<void> {
+		if (await this.#isSuppressedIntent(intent.id)) return;
 		const isFreshQueued = intent.state === "queued" && intent.attempts === 0 && !this.#afterWrite;
 		this.#database.transaction((tx) => this.#database.memory.beginAttempt(tx, intent.id));
 		const root = await initializeMemory(this.#home);
@@ -405,6 +492,11 @@ export class MemoryClosureQueue {
 				intent.id,
 				intent.created_at,
 			);
+			const current = this.#database.memory.get(intent.id);
+			if (current && current.state === "quarantined" && isSuppressedDeliveryReason(current.quarantine_reason)) {
+				await this.#purgeSuppressedCaptures();
+				return;
+			}
 			this.#database.transaction((tx) => this.#database.memory.update(tx, intent.id, "written"));
 			state = "written";
 			this.#kill("after-write");
@@ -485,19 +577,23 @@ export class MemoryClosureQueue {
 				throw new MemoryContentNotFoundError(intent.id, reference, this.#intentAgeMs(intent));
 			}
 
+			if (await this.#isSuppressedIntent(intent.id)) return;
 			this.#database.transaction((tx) => this.#database.memory.update(tx, intent.id, "committed"));
 			this.#kill("after-commit");
 		}
 
+		if (await this.#isSuppressedIntent(intent.id)) return;
 		this.#database.transaction((tx) => this.#database.memory.update(tx, intent.id, "receipted"));
 	}
 
 	async redriveQuarantined(now = Date.now()): Promise<number> {
 		return this.enqueueWork(async () => {
 			await this.#ensureInitialized();
+			await this.#purgeSuppressedCaptures();
 			const root = await initializeMemory(this.#home);
 			let retried = 0;
 			for (const intent of this.#database.memory.quarantinedRows()) {
+				if (isSuppressedDeliveryReason(intent.quarantine_reason)) continue;
 				if (!this.#redriveEligible(intent, now)) continue;
 				let requeued = false;
 				let current: Intent | undefined;

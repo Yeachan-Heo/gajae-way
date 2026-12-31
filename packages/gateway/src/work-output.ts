@@ -109,12 +109,57 @@ export function reclassifyWorkOutput<T extends WorkOutputShot>(output: T): T {
 	return output;
 }
 
-function reportBodyOffset(text: string): number | undefined {
+function reportBodyContentMatches(content: string, output: WorkOutputShot): boolean {
+	if (output.excerpt === null) return false;
+	const clipped = output.proof !== null && Buffer.byteLength(output.excerpt, "utf8") < output.proof.byteLength;
+	const visible = visibleWorkOutput(output.excerpt, clipped);
+	const sources = new Set<string>([output.excerpt]);
+	if (visible !== undefined) sources.add(visible);
+	for (const source of sources) {
+		for (const candidate of [source, source.trim()]) {
+			if (candidate.length === 0) continue;
+			if (content === candidate || content.startsWith(candidate) || candidate.startsWith(content)) return true;
+		}
+	}
+	return false;
+}
+
+/**
+ * A report reason prefix is generated metadata, not inferred from a leading
+ * word: validate it against the source attempt's terminal reason or the raw
+ * worker excerpt. Worker prose that happens to begin with a reason-shaped word
+ * (for example `refusal: [SILENT] is not a refusal code`) is content, not
+ * metadata, and must keep that word for filtering and delivery.
+ */
+function reportReasonPrefixIsMetadata(
+	body: string,
+	prefix: string,
+	output: WorkOutputShot,
+	sourceReason?: string | null,
+): boolean {
+	if (output.excerpt !== null) {
+		const stripped = body.slice(prefix.length);
+		const content = splitReportFactsSuffix(body).content;
+		const strippedContent = splitReportFactsSuffix(stripped).content;
+		if (reportBodyContentMatches(body, output) || reportBodyContentMatches(content, output)) return false;
+		if (reportBodyContentMatches(stripped, output) || reportBodyContentMatches(strippedContent, output)) return true;
+	}
+	const reason = prefix.slice(0, -2);
+	return sourceReason !== undefined && sourceReason !== null && sourceReason !== "end_turn" && sourceReason === reason;
+}
+
+function reportBodyOffset(text: string, output: WorkOutputShot, sourceReason?: string | null): number | undefined {
 	const match = /^\[lane [^\]\n]*\] (?:completed|failed|attempt_ended): /.exec(text);
 	if (!match) return undefined;
 	let offset = match[0].length;
 	const lead = /^([a-z][a-z0-9_]*): /.exec(text.slice(offset));
-	if (lead && lead[1] !== "end_turn" && WORK_REASON_CODES.has(lead[1])) offset += lead[0].length;
+	if (
+		lead &&
+		lead[1] !== "end_turn" &&
+		WORK_REASON_CODES.has(lead[1]) &&
+		reportReasonPrefixIsMetadata(text.slice(offset), lead[0], output, sourceReason)
+	)
+		offset += lead[0].length;
 	return offset;
 }
 
@@ -170,8 +215,9 @@ export function reclassifyLegacyWorkReportText(
 	text: string,
 	output: WorkOutputShot,
 	attemptOwned = true,
+	sourceReason?: string | null,
 ): string | undefined {
-	const offset = reportBodyOffset(text);
+	const offset = reportBodyOffset(text, output, sourceReason);
 	if (offset === undefined) return text;
 	const head = text.slice(0, offset);
 	const body = text.slice(offset);

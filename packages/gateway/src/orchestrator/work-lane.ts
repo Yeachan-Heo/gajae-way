@@ -6586,7 +6586,12 @@ export class WorkLaneManager {
 		if (runtime === null) return undefined;
 		if (!runtime)
 			return reclassifyLegacyWorkReportText(row.body, { disposition: "pending", excerpt: null, proof: null });
-		return reclassifyLegacyWorkReportText(row.body, runtime.output, runtime.reportId === row.report_id);
+		return reclassifyLegacyWorkReportText(
+			row.body,
+			runtime.output,
+			runtime.reportId === row.report_id,
+			runtime.terminal?.reasonCode,
+		);
 	}
 
 	#laneReportText(row: LaneReportRow): string {

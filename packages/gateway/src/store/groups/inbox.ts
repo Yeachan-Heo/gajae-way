@@ -1979,6 +1979,21 @@ export class InboxGroup {
 		return result;
 	}
 
+	/**
+	 * Remove a suppressed cross-post's context projection and any aliases that point
+	 * at it, so later prompt context selection and history cannot admit it.
+	 */
+	suppressPostContext(tx: WriteTx, originKey: string, deliveryId: string): number {
+		const messageId = `post/${deliveryId}`;
+		const removed = this.#db
+			.prepare("DELETE FROM conversation_context WHERE origin_key = ? AND message_id = ?")
+			.run(tx, originKey, messageId).changes;
+		this.#db
+			.prepare("DELETE FROM message_id_aliases WHERE origin_key = ? AND alias_target = ?")
+			.run(tx, originKey, messageId);
+		return removed;
+	}
+
 	contextConsume(tx: WriteTx, messageIds: readonly string[]): void {
 		if (messageIds.length === 0) return;
 		const now = new Date().toISOString();

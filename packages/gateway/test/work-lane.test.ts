@@ -7546,6 +7546,34 @@ test("legacy report revalidation preserves facts suffix for mixed and reported-s
 	).toBe("[lane a] failed: awaiting_checks failed head=1234567890ab");
 });
 
+test("legacy report revalidation keeps worker prose that begins with a reason word", () => {
+	const body = "refusal: [SILENT] is not a refusal code";
+	const text = `[lane a] completed: ${body}`;
+	const output = {
+		disposition: "available" as const,
+		excerpt: body,
+		proof: { byteLength: Buffer.byteLength(body, "utf8") },
+	};
+	expect(reclassifyLegacyWorkReportText(text, output)).toBe(text);
+	expect(reclassifyLegacyWorkReportText(text, output, true, "end_turn")).toBe(text);
+	// A genuine report reason prefix stays metadata when the raw excerpt starts after it.
+	const silent = "[SILENT] private prose";
+	expect(
+		reclassifyLegacyWorkReportText("[lane a] attempt_ended: refusal: [SILENT] private prose", {
+			disposition: "available",
+			excerpt: silent,
+			proof: { byteLength: Buffer.byteLength(silent, "utf8") },
+		}),
+	).toBeUndefined();
+	expect(
+		reclassifyLegacyWorkReportText("[lane a] completed: refusal: [SILENT] private prose", {
+			disposition: "available",
+			excerpt: silent,
+			proof: { byteLength: Buffer.byteLength(silent, "utf8") },
+		}),
+	).toBeUndefined();
+});
+
 test("utf8-shortened legacy reports stay deliverable with or without a facts suffix", () => {
 	const name = "a";
 	const reportOutput = (excerpt: string) => ({

@@ -28,6 +28,11 @@ export function isPostDeliveryId(deliveryId: string): boolean {
 	return deliveryId.startsWith("gw-po-") || deliveryId.startsWith("gw-ph-") || deliveryId.startsWith("gw-sm-");
 }
 
+/** Identity of a cross-post delivery's daily-capture memory intent. */
+export function deterministicPostMemoryIntentId(deliveryId: string): string {
+	return `post-daily-capture:${deliveryId}`;
+}
+
 const REPAIRED_POST_AUTHOR = "you (posted here from another conversation)";
 
 export interface DeliverySweep {
@@ -134,9 +139,15 @@ interface RevalidatedDelivery {
 export class DeliveryService {
 	readonly #store: Store;
 	readonly #redactContext: (text: string) => string;
-	constructor(store: Store, redactContext: (text: string) => string = (text) => text) {
+	readonly #onPostSuppressed?: (deliveryIds: readonly string[]) => void;
+	constructor(
+		store: Store,
+		redactContext: (text: string) => string = (text) => text,
+		onPostSuppressed?: (deliveryIds: readonly string[]) => void,
+	) {
 		this.#store = store;
 		this.#redactContext = redactContext;
+		this.#onPostSuppressed = onPostSuppressed;
 	}
 	prepare(
 		turnId: string,
@@ -271,16 +282,11 @@ export class DeliveryService {
 		return context && context.body.length > 0 ? context.body : undefined;
 	}
 
-	#repairPostContext(tx: WriteTx, row: DeliveryRow): void {
+	#repairPostContext(tx: WriteTx, row: DeliveryRow, payloadText?: string): void {
 		if (!isPostDeliveryId(row.deliveryId)) return;
 		const messageId = `post/${row.deliveryId}`;
 		if (this.#store.inbox.contextRowByMessage(row.originKey, messageId)) return;
-		let text: unknown;
-		try {
-			text = (JSON.parse(row.payloadJson) as { text?: unknown }).text;
-		} catch {
-			return;
-		}
+		const text = payloadText ?? this.#payloadText(row);
 		if (typeof text !== "string" || text.length === 0) return;
 		this.#store.inbox.contextRecord(tx, {
 			messageId,
@@ -289,6 +295,15 @@ export class DeliveryService {
 			body: this.#redactContext(text),
 			receivedAt: row.createdAt,
 		});
+	}
+
+	#payloadText(row: DeliveryRow): string | undefined {
+		try {
+			const text = (JSON.parse(row.payloadJson) as { text?: unknown }).text;
+			return typeof text === "string" ? text : undefined;
+		} catch {
+			return undefined;
+		}
 	}
 
 	/** A reaction is a durable delivery; reconnects replay it and adapter settlement is idempotent. */
@@ -387,7 +402,7 @@ export class DeliveryService {
 		const deliverable = this.#revalidateLegacy(rows);
 		if (deliverable.length > 0) {
 			this.#store.transaction((tx) => {
-				for (const { row } of deliverable) this.#repairPostContext(tx, row);
+				for (const { row, payload } of deliverable) this.#repairPostContext(tx, row, payload.text);
 			});
 		}
 		return {
@@ -412,7 +427,7 @@ export class DeliveryService {
 		const entries = this.#revalidateLegacy(this.listUndelivered(DELIVERY_FRESHNESS_MS, now, ignoreBackoff));
 		if (entries.some(({ row }) => isPostDeliveryId(row.deliveryId))) {
 			this.#store.transaction((tx) => {
-				for (const { row } of entries) this.#repairPostContext(tx, row);
+				for (const { row, payload } of entries) this.#repairPostContext(tx, row, payload.text);
 			});
 		}
 		return entries.map(({ row, payload }) => ({
@@ -452,6 +467,7 @@ export class DeliveryService {
 					payload.text,
 					runtime.output,
 					runtime.deliveryId === row.deliveryId,
+					runtime.terminal?.reasonCode,
 				);
 				if (text === undefined) {
 					silent.push(row);
@@ -478,6 +494,8 @@ export class DeliveryService {
 				for (const row of silent) this.#store.suppressSilentDelivery(tx, row.deliveryId);
 			});
 			for (const row of silent) console.info(`gateway delivery suppressed deliveryId=${row.deliveryId} reason=silent`);
+			const suppressedPosts = silent.filter((row) => isPostDeliveryId(row.deliveryId)).map((row) => row.deliveryId);
+			if (suppressedPosts.length > 0) this.#onPostSuppressed?.(suppressedPosts);
 		}
 		return deliverable;
 	}
