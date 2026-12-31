@@ -504,6 +504,8 @@ export class ActivityStatusMessage {
 	#pendingReconcileChain: Promise<void> = Promise.resolve();
 	#pendingRetryTimer: ReturnType<typeof setTimeout> | undefined;
 	#pendingDeleteOnRecovery = new Set<string>();
+	#confirmedAbsentPendingNonces = new Set<string>();
+	#recoveredMessageIds = new Set<string>();
 	#orphanLiveConversations: ReadonlySet<string> | undefined;
 
 	constructor(
@@ -644,13 +646,26 @@ export class ActivityStatusMessage {
 		entry.activity = progress.activity;
 		entry.elapsedMs = Math.max(0, progress.elapsedMs);
 		if (entry.phase === "scheduled") {
-			// Fail closed: post only after at least one gateway progress frame has
-			// carried the authoritative room safety decision.
-			if (entry.delayElapsed) await this.#enqueue(entry, () => this.#post(entry));
-			return;
+			// A pending send that was unresolved on an earlier frame may have
+			// reconciled into a persisted message since. Adopt that recovered id
+			// instead of posting a replacement while the original is visible.
+			const adopted = await this.#adoptRecoveredIntoEntry(entry, progress.turnId);
+			if (entry.retired || this.#entries.get(conversationId) !== entry) return;
+			if (!adopted) {
+				// Fail closed: post only after at least one gateway progress frame has
+				// carried the authoritative room safety decision.
+				if (entry.delayElapsed) await this.#enqueue(entry, () => this.#post(entry));
+				return;
+			}
 		}
 		if (entry.phase === "posting") return;
 		if (entry.phase !== "posted") return;
+		if (entry.messageId && this.#recoveredMessageIds.size > 0) {
+			// History can surface an earlier send after a scan reported it absent and
+			// a replacement was posted. Keep only the message this turn is editing.
+			await this.#discardStalePersisted(await this.#store.messagesForConversation(conversationId), entry.messageId);
+			if (entry.retired || this.#entries.get(conversationId) !== entry) return;
+		}
 		const rendered = renderStatusActivity(entry.activity);
 		if (rendered === entry.lastRenderedActivity) {
 			if (entry.editTimer) {
@@ -951,16 +966,23 @@ export class ActivityStatusMessage {
 		if (scan.status === "scan-failed") {
 			// Never discard an ambiguous identity on a failed scan: only a complete
 			// history scan proving the post absent may drop it.
+			this.#confirmedAbsentPendingNonces.delete(pending.nonce);
 			return { failed: true, settled: false };
 		}
 		if (scan.status === "unmatched") {
 			if (this.now() - pending.createdAt >= PENDING_RECONCILE_MAX_AGE_MS) {
 				await this.#store.forgetPending(pending.nonce);
 				this.#pendingDeleteOnRecovery.delete(pending.nonce);
+				this.#confirmedAbsentPendingNonces.delete(pending.nonce);
+			} else {
+				// A complete history scan proved the post absent; retain the identity
+				// for a later lookup without blocking a replacement status.
+				this.#confirmedAbsentPendingNonces.add(pending.nonce);
 			}
 			return { failed: false, settled: false };
 		}
 		if (scan.status === "found") {
+			this.#confirmedAbsentPendingNonces.delete(pending.nonce);
 			if (this.#pendingDeleteOnRecovery.has(pending.nonce)) {
 				try {
 					await this.#effortDelete(() => this.#deletePersisted(pending.channelId, scan.messageId));
@@ -981,6 +1003,7 @@ export class ActivityStatusMessage {
 				channelId: pending.channelId,
 				...(pending.turnId ? { turnId: pending.turnId } : {}),
 			});
+			this.#recoveredMessageIds.add(scan.messageId);
 			return { failed: false, settled: true };
 		} catch (error) {
 			this.log.error(
@@ -990,19 +1013,60 @@ export class ActivityStatusMessage {
 		}
 	}
 
-	async #adoptPersisted(
+	async #findPersistedForTurn(
 		conversationId: string,
-		progress: ChatProgressPayload,
-	): Promise<StatusMessageEntry | undefined> {
+		turnId: string | undefined,
+	): Promise<{ readonly messageId: string; readonly message: PersistedStatusMessage } | undefined> {
 		const matches = await this.#store.messagesForConversation(conversationId);
 		const match =
-			matches.find(({ message }) => message.turnId === progress.turnId) ??
+			(turnId !== undefined ? matches.find(({ message }) => message.turnId === turnId) : undefined) ??
 			matches.find(({ message }) => message.turnId === undefined);
 		// Stale same-conversation records (for example a turn whose delete failed)
 		// must not linger beside the live turn, and the live turn must adopt its own
 		// record so a restart cannot post a duplicate.
 		await this.#discardStalePersisted(matches, match?.messageId);
+		return match;
+	}
+
+	async #adoptRecoveredIntoEntry(entry: StatusMessageEntry, turnId: string | undefined): Promise<boolean> {
+		if (this.#recoveredMessageIds.size === 0) return false;
+		const candidates = (await this.#store.messagesForConversation(entry.conversationId)).filter(({ messageId }) =>
+			this.#recoveredMessageIds.has(messageId),
+		);
+		const match =
+			(turnId !== undefined ? candidates.find(({ message }) => message.turnId === turnId) : undefined) ??
+			candidates.find(({ message }) => message.turnId === undefined);
+		if (!match) return false;
+		// A concurrent post may have claimed the entry during the store lookup.
+		if (entry.retired || entry.phase !== "scheduled" || this.#entries.get(entry.conversationId) !== entry) return false;
+		const now = this.now();
+		const throttleMs = this.config?.editThrottleMs ?? DEFAULT_STATUS_MESSAGE_EDIT_THROTTLE_MS;
+		this.#recoveredMessageIds.delete(match.messageId);
+		entry.messageId = match.messageId;
+		entry.message = undefined;
+		entry.phase = "posted";
+		entry.delayElapsed = true;
+		entry.lastRenderedAt = now - throttleMs;
+		return true;
+	}
+
+	async #hasUnresolvedPending(entry: StatusMessageEntry): Promise<boolean> {
+		for (const pending of await this.#store.pendingEntries()) {
+			if (this.#confirmedAbsentPendingNonces.has(pending.nonce)) continue;
+			if (pending.conversationId !== entry.conversationId) continue;
+			if (pending.turnId !== undefined && entry.turnId !== undefined && pending.turnId !== entry.turnId) continue;
+			return true;
+		}
+		return false;
+	}
+
+	async #adoptPersisted(
+		conversationId: string,
+		progress: ChatProgressPayload,
+	): Promise<StatusMessageEntry | undefined> {
+		const match = await this.#findPersistedForTurn(conversationId, progress.turnId);
 		if (!match) return undefined;
+		this.#recoveredMessageIds.delete(match.messageId);
 		const now = this.now();
 		const throttleMs = this.config?.editThrottleMs ?? DEFAULT_STATUS_MESSAGE_EDIT_THROTTLE_MS;
 		return {
@@ -1036,6 +1100,7 @@ export class ActivityStatusMessage {
 					),
 				);
 				await this.#store.forget(match.messageId);
+				this.#recoveredMessageIds.delete(match.messageId);
 			} catch (error) {
 				if (error instanceof StatusMessageDeleteAborted) continue;
 				this.log.error(
@@ -1056,6 +1121,7 @@ export class ActivityStatusMessage {
 					),
 				);
 				await this.#store.forget(match.messageId);
+				this.#recoveredMessageIds.delete(match.messageId);
 			} catch (error) {
 				if (error instanceof StatusMessageDeleteAborted) continue;
 				this.log.error(
@@ -1112,6 +1178,23 @@ export class ActivityStatusMessage {
 			!entry.progressSeen
 		)
 			return;
+		// A crash-interrupted send for this turn may already be visible even though
+		// history reconciliation has not confirmed it yet. Do not post a replacement
+		// that would remain beside the recovered original.
+		if (await this.#hasUnresolvedPending(entry)) return;
+		// Reconciliation may have persisted the original send since the last frame;
+		// adopt it instead of creating a duplicate.
+		if (await this.#adoptRecoveredIntoEntry(entry, entry.turnId)) {
+			if (!entry.retired && this.#entries.get(entry.conversationId) === entry) void this.#scheduleEdit(entry);
+			return;
+		}
+		if (
+			entry.retired ||
+			this.#entries.get(entry.conversationId) !== entry ||
+			entry.phase !== "scheduled" ||
+			!entry.progressSeen
+		)
+			return;
 		entry.phase = "posting";
 		const rendered = renderStatusActivity(entry.activity);
 		const elapsedMs = Math.max(entry.elapsedMs, this.now() - entry.armedAt);
@@ -1157,6 +1240,8 @@ export class ActivityStatusMessage {
 				// a stale pending identity until restart; an unmatched scan retains the
 				// record for bounded retry because history may not have surfaced it yet.
 				const scan = await this.#scanPendingSend(pending);
+				if (scan.status === "unmatched") this.#confirmedAbsentPendingNonces.add(nonce);
+				else this.#confirmedAbsentPendingNonces.delete(nonce);
 				let pendingCleared = false;
 				if (scan.status === "found") {
 					try {

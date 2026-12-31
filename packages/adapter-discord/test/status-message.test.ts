@@ -2819,3 +2819,184 @@ test("restart adopts the live turn's saved record and removes a stale failed-del
 		expect(deletions).toEqual(["msg-A", "msg-B"]);
 	});
 });
+
+test("restart defers a replacement status while a pending send remains unresolved and adopts the recovered message", async () => {
+	await withTempHome(async (home) => {
+		const storePath = join(home, "status-messages.json");
+		const nonce = "m".repeat(25);
+		const createdAt = 10_000;
+		const now = createdAt + 120_000;
+		await writeFile(
+			storePath,
+			JSON.stringify({
+				version: 1,
+				messages: {},
+				pending: {
+					[nonce]: {
+						conversationId: "channel-1",
+						channelId: "channel-1",
+						nonce,
+						content: "bash · 1 min",
+						createdAt,
+						turnId: "turn-1",
+					},
+				},
+			}),
+		);
+		let historyAvailable = false;
+		const sends: string[] = [];
+		const edits: Array<{ id: string; content: string }> = [];
+		const deletions: string[] = [];
+		const message = {
+			id: "status-1",
+			author: { id: "bot-1", bot: true },
+			content: "bash · 1 min",
+			nonce,
+			createdTimestamp: createdAt,
+			edit: async (payload: { content: string }) => void edits.push({ id: "status-1", content: payload.content }),
+			delete: async () => void deletions.push("status-1"),
+		};
+		const channel = {
+			send: async (payload: { content: string }) => {
+				sends.push(payload.content);
+				return { ...message, id: `unexpected-${sends.length}` };
+			},
+			messages: {
+				fetch: async (target: string | { limit?: number }) => {
+					if (typeof target === "string") return target === "status-1" ? message : undefined;
+					if (!historyAvailable) throw new Error("history unavailable");
+					return [message];
+				},
+				delete: async (id: string) => void deletions.push(id),
+			},
+		};
+		const discord: DiscordClientLike = {
+			user: { id: "bot-1" },
+			channels: { fetch: async () => channel },
+		};
+		const status = new ActivityStatusMessage(
+			discord,
+			{ error: () => {} },
+			() => now,
+			{ enabled: true, delayMs: 60_000, editThrottleMs: 1, deleteRetries: 0 },
+			{},
+			storePath,
+			{ botUserId: () => "bot-1", orphanReconcileMs: 0, pendingReconcileRetryMs: 60_000 },
+		);
+		await status.update(progress({ turnId: "turn-1", elapsedMs: 61_000 }));
+		await status.drain();
+		expect(sends).toEqual([]);
+		const whileUnresolved = JSON.parse(await readFile(storePath, "utf8")) as {
+			pending?: Record<string, unknown>;
+			messages?: Record<string, unknown>;
+		};
+		expect(Object.keys(whileUnresolved.pending ?? {})).toEqual([nonce]);
+		expect(Object.keys(whileUnresolved.messages ?? {})).toEqual([]);
+
+		historyAvailable = true;
+		await status.update(
+			progress({
+				turnId: "turn-1",
+				elapsedMs: 125_000,
+				activity: { kind: "tool", label: "edit" },
+			}),
+		);
+		await status.drain();
+		await eventually(() => edits.some((entry) => entry.id === "status-1" && entry.content === "edit · 2 min"));
+		expect(sends).toEqual([]);
+		expect(deletions).toEqual([]);
+		const reconciled = JSON.parse(await readFile(storePath, "utf8")) as {
+			pending?: Record<string, unknown>;
+			messages?: Record<string, { turnId?: string }>;
+		};
+		expect(reconciled.pending).toBeUndefined();
+		expect(Object.keys(reconciled.messages ?? {})).toEqual(["status-1"]);
+		expect(reconciled.messages?.["status-1"]?.turnId).toBe("turn-1");
+		await status.clear("channel-1");
+		expect(deletions).toEqual(["status-1"]);
+	});
+});
+
+test("an original send that surfaces after a replacement was posted is deleted on the next frame", async () => {
+	await withTempHome(async (home) => {
+		const storePath = join(home, "status-messages.json");
+		const nonce = "m".repeat(25);
+		const createdAt = 10_000;
+		const now = createdAt + 120_000;
+		await writeFile(
+			storePath,
+			JSON.stringify({
+				version: 1,
+				messages: {},
+				pending: {
+					[nonce]: {
+						conversationId: "channel-1",
+						channelId: "channel-1",
+						nonce,
+						content: "bash · 1 min",
+						createdAt,
+						turnId: "turn-1",
+					},
+				},
+			}),
+		);
+		let historyAvailable = false;
+		const sends: string[] = [];
+		const deletions: string[] = [];
+		const message = {
+			id: "status-1",
+			author: { id: "bot-1", bot: true },
+			content: "bash · 1 min",
+			nonce,
+			createdTimestamp: createdAt,
+			edit: async () => {},
+			delete: async () => void deletions.push("status-1"),
+		};
+		const channel = {
+			send: async (payload: { content: string }) => {
+				sends.push(payload.content);
+				return { ...message, id: `unexpected-${sends.length}` };
+			},
+			messages: {
+				fetch: async (target: string | { limit?: number }) => {
+					if (typeof target === "string") return target === "status-1" ? message : undefined;
+					if (!historyAvailable) return [];
+					return [message];
+				},
+				delete: async (id: string) => void deletions.push(id),
+			},
+		};
+		const discord: DiscordClientLike = {
+			user: { id: "bot-1" },
+			channels: { fetch: async () => channel },
+		};
+		const status = new ActivityStatusMessage(
+			discord,
+			{ error: () => {} },
+			() => now,
+			{ enabled: true, delayMs: 60_000, editThrottleMs: 1, deleteRetries: 0 },
+			{},
+			storePath,
+			{ botUserId: () => "bot-1", orphanReconcileMs: 0, pendingReconcileRetryMs: 60_000 },
+		);
+		await status.update(progress({ turnId: "turn-1", elapsedMs: 61_000 }));
+		await status.drain();
+		expect(sends).toHaveLength(1);
+		expect(deletions).toEqual([]);
+
+		historyAvailable = true;
+		await status.update(
+			progress({
+				turnId: "turn-1",
+				elapsedMs: 125_000,
+				activity: { kind: "tool", label: "edit" },
+			}),
+		);
+		await status.drain();
+		expect(sends).toHaveLength(1);
+		expect(deletions).toEqual(["status-1"]);
+		const stored = JSON.parse(await readFile(storePath, "utf8")) as { messages?: Record<string, unknown> };
+		expect(Object.keys(stored.messages ?? {})).toEqual(["unexpected-1"]);
+		await status.clear("channel-1");
+	});
+});
