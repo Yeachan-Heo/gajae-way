@@ -651,42 +651,114 @@ test.skipIf(process.platform !== "linux")(
 				observedAtMs: Date.now(),
 			});
 			for (const mode of ["connect", "socket"] as const) {
-				const resultPath = join(directory, `seccomp-${mode}.json`);
-				const child = Bun.spawn([process.execPath, fixture, mode, socketPath, resultPath], {
+				for (const errnoName of ["EPERM", "EACCES"] as const) {
+					const resultPath = join(directory, `seccomp-${mode}-${errnoName}.json`);
+					const child = Bun.spawn([process.execPath, fixture, mode, errnoName, socketPath, resultPath], {
+						cwd,
+						env: { ...process.env, GAJAEWAY_HOME: directory },
+						stdout: "pipe",
+						stderr: "pipe",
+					});
+					const [stdout, stderr, code] = await Promise.all([
+						new Response(child.stdout).text(),
+						new Response(child.stderr).text(),
+						child.exited,
+					]);
+					const denial = `gateway socket connect permission denied (${errnoName})`;
+					expect(code, stderr.trim()).toBe(1);
+					expect(stdout).toBe("");
+					expect(stderr).toContain(denial);
+					const result = JSON.parse(await readFile(resultPath, "utf8")) as {
+						mode: string;
+						errnoName: string;
+						readError: string | null;
+						readLifecycle: string | null;
+						accepts: boolean | null;
+						acceptsError: string | null;
+						probe: { ok: boolean; error: string | null; lifecycle: string | null };
+					};
+					expect(result.mode).toBe(mode);
+					expect(result.errnoName).toBe(errnoName);
+					expect(result.readError).toContain(denial);
+					expect(result.readLifecycle).toBeNull();
+					expect(result.probe.ok).toBe(false);
+					expect(result.probe.error).toContain(denial);
+					expect(result.accepts).toBeNull();
+					expect(result.acceptsError).toContain(denial);
+					const marker = await readGatewayServingMarker(directory);
+					expect(marker?.token).toBe(owner.token);
+					expect(marker?.drainingSinceMs).toBeUndefined();
+				}
+			}
+		} finally {
+			listener.stop(true);
+		}
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"full listener backlog returns EAGAIN promptly without blocking the probe or healthcheck",
+	async () => {
+		directory = await mkdtemp(join(tmpdir(), "gajaeway-cli-status-backlog-"));
+		const socketPath = join(directory, "gateway.sock");
+		const readyPath = join(directory, "listener.ready");
+		const resultPath = join(directory, "probe.json");
+		const cwd = join(import.meta.dir, "../../..");
+		const fixtureDir = join(import.meta.dir, "fixtures");
+		const listener = Bun.spawn(
+			[process.execPath, join(fixtureDir, "full-backlog-listener.ts"), socketPath, readyPath],
+			{
+				cwd,
+				stdout: "pipe",
+				stderr: "pipe",
+			},
+		);
+		try {
+			const readyDeadline = Date.now() + 5_000;
+			while (!existsSync(readyPath)) {
+				if (listener.exitCode !== null) {
+					throw new Error(`listener exited early: ${await new Response(listener.stderr).text()}`);
+				}
+				if (Date.now() > readyDeadline) throw new Error("listener backlog did not become ready");
+				await Bun.sleep(20);
+			}
+			const probeChild = Bun.spawn(
+				[process.execPath, join(fixtureDir, "full-backlog-probe.ts"), socketPath, directory, "250", resultPath],
+				{
 					cwd,
 					env: { ...process.env, GAJAEWAY_HOME: directory },
 					stdout: "pipe",
 					stderr: "pipe",
-				});
-				const [stdout, stderr, code] = await Promise.all([
-					new Response(child.stdout).text(),
-					new Response(child.stderr).text(),
-					child.exited,
-				]);
-				expect(code, stderr.trim()).toBe(1);
-				expect(stdout).toBe("");
-				expect(stderr).toContain("gateway socket connect permission denied (EPERM)");
-				const result = JSON.parse(await readFile(resultPath, "utf8")) as {
-					mode: string;
-					readError: string | null;
-					readLifecycle: string | null;
-					accepts: boolean | null;
-					acceptsError: string | null;
-					probe: { ok: boolean; error: string | null; lifecycle: string | null };
-				};
-				expect(result.mode).toBe(mode);
-				expect(result.readError).toContain("gateway socket connect permission denied (EPERM)");
-				expect(result.readLifecycle).toBeNull();
-				expect(result.probe.ok).toBe(false);
-				expect(result.probe.error).toContain("gateway socket connect permission denied (EPERM)");
-				expect(result.accepts).toBeNull();
-				expect(result.acceptsError).toContain("gateway socket connect permission denied (EPERM)");
-				const marker = await readGatewayServingMarker(directory);
-				expect(marker?.token).toBe(owner.token);
-				expect(marker?.drainingSinceMs).toBeUndefined();
-			}
+				},
+			);
+			let killedByDeadline = false;
+			const deadline = setTimeout(() => {
+				killedByDeadline = true;
+				probeChild.kill("SIGKILL");
+			}, 3_000);
+			const [stdout, stderr, code] = await Promise.all([
+				new Response(probeChild.stdout).text(),
+				new Response(probeChild.stderr).text(),
+				probeChild.exited,
+			]);
+			clearTimeout(deadline);
+			expect(killedByDeadline, `probe child hung: stdout=${stdout} stderr=${stderr}`).toBe(false);
+			expect(code, stderr).toBe(0);
+			const result = JSON.parse(await readFile(resultPath, "utf8")) as {
+				native: { connected: boolean; errno: number; code?: string };
+				nativeMs: number;
+				probe: { ok: boolean; error?: string; status?: unknown };
+				probeMs: number;
+			};
+			expect(result.native).toEqual({ connected: false, errno: 11, code: "EAGAIN" });
+			expect(result.probe.ok).toBe(false);
+			expect(result.probe.status).toBeUndefined();
+			expect(result.probe.error ?? "").not.toMatch(/permission denied|EPERM|EACCES/);
+			expect(result.nativeMs).toBeLessThan(500);
+			expect(result.probeMs).toBeLessThan(1_500);
 		} finally {
-			listener.stop(true);
+			listener.kill("SIGKILL");
+			await listener.exited;
 		}
 	},
 );

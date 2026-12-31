@@ -8,10 +8,13 @@ import { dlopen, FFIType, type Pointer, ptr, read } from "bun:ffi";
 
 const AF_UNIX = 1;
 const SOCK_STREAM = 1;
+/** Linux socket(2) SOCK_NONBLOCK flag; Darwin's value differs. */
+const SOCK_NONBLOCK = 0x800;
 
 interface Platform {
 	readonly library: string;
 	readonly errnoSymbol: "__error" | "__errno_location";
+	readonly socketType: number;
 	/** Darwin sockaddr_un starts with sun_len and sun_family bytes instead of a u16 family. */
 	readonly hasSunLen: boolean;
 	readonly maxPathBytes: number;
@@ -22,6 +25,7 @@ const PLATFORMS: Partial<Record<NodeJS.Platform, Platform>> = {
 	darwin: {
 		library: "/usr/lib/libSystem.B.dylib",
 		errnoSymbol: "__error",
+		socketType: SOCK_STREAM,
 		hasSunLen: true,
 		maxPathBytes: 104,
 		errnoCodes: { 1: "EPERM", 2: "ENOENT", 13: "EACCES", 35: "EAGAIN", 61: "ECONNREFUSED", 63: "ENAMETOOLONG" },
@@ -29,6 +33,9 @@ const PLATFORMS: Partial<Record<NodeJS.Platform, Platform>> = {
 	linux: {
 		library: "libc.so.6",
 		errnoSymbol: "__errno_location",
+		// A blocking connect(2) to a Unix listener with a full backlog sleeps inside FFI
+		// and freezes the event loop; SOCK_NONBLOCK makes the kernel return EAGAIN.
+		socketType: SOCK_STREAM | SOCK_NONBLOCK,
 		hasSunLen: false,
 		maxPathBytes: 108,
 		errnoCodes: { 1: "EPERM", 2: "ENOENT", 11: "EAGAIN", 13: "EACCES", 36: "ENAMETOOLONG", 111: "ECONNREFUSED" },
@@ -97,7 +104,7 @@ export function probeUnixSocketConnect(socketPath: string): UnixSocketConnectPro
 		address.writeUInt16LE(AF_UNIX, 0);
 	}
 	pathBytes.copy(address, 2);
-	const fd = lib.socket(AF_UNIX, SOCK_STREAM, 0);
+	const fd = lib.socket(AF_UNIX, lib.platform.socketType, 0);
 	if (fd < 0) {
 		const errno = lib.errno();
 		return { connected: false, errno, code: lib.platform.errnoCodes[errno] };

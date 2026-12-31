@@ -1,10 +1,16 @@
 import { dlopen, FFIType, ptr, read } from "bun:ffi";
 import { writeFile } from "node:fs/promises";
 
-const [mode, socketPath, resultPath] = process.argv.slice(2);
-if ((mode !== "connect" && mode !== "socket") || !socketPath || !resultPath) {
-	throw new Error("usage: seccomp-socket-probe <connect|socket> <socket-path> <result-path>");
+const [mode, errnoName, socketPath, resultPath] = process.argv.slice(2);
+if (
+	(mode !== "connect" && mode !== "socket") ||
+	(errnoName !== "EPERM" && errnoName !== "EACCES") ||
+	!socketPath ||
+	!resultPath
+) {
+	throw new Error("usage: seccomp-socket-probe <connect|socket> <EPERM|EACCES> <socket-path> <result-path>");
 }
+const ERRNO_NUMBERS: Record<"EPERM" | "EACCES", number> = { EPERM: 1, EACCES: 13 };
 const home = process.env.GAJAEWAY_HOME;
 if (!home) throw new Error("GAJAEWAY_HOME is required");
 
@@ -27,7 +33,7 @@ function instruction(code: number, jt: number, jf: number, k: number): Buffer {
 const BPF_LD_W_ABS = 0x20;
 const BPF_JMP_JEQ_K = 0x15;
 const BPF_RET_K = 0x06;
-const SECCOMP_RET_ERRNO_EPERM = 0x00050001;
+const SECCOMP_RET_ERRNO_DENIAL = 0x00050000 | ERRNO_NUMBERS[errnoName];
 const SECCOMP_RET_ALLOW = 0x7fff0000;
 
 const program =
@@ -35,7 +41,7 @@ const program =
 		? Buffer.concat([
 				instruction(BPF_LD_W_ABS, 0, 0, 0),
 				instruction(BPF_JMP_JEQ_K, 0, 1, syscalls.connect),
-				instruction(BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO_EPERM),
+				instruction(BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO_DENIAL),
 				instruction(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW),
 			])
 		: Buffer.concat([
@@ -43,7 +49,7 @@ const program =
 				instruction(BPF_JMP_JEQ_K, 0, 3, syscalls.socket),
 				instruction(BPF_LD_W_ABS, 0, 0, 16),
 				instruction(BPF_JMP_JEQ_K, 0, 1, 1),
-				instruction(BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO_EPERM),
+				instruction(BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO_DENIAL),
 				instruction(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW),
 			]);
 
@@ -66,6 +72,7 @@ const { main } = await import("../../src/main");
 
 const result: {
 	mode: string;
+	errnoName: string;
 	readError: string | null;
 	readLifecycle: string | null;
 	accepts: boolean | null;
@@ -73,6 +80,7 @@ const result: {
 	probe: { ok: boolean; error: string | null; lifecycle: string | null };
 } = {
 	mode,
+	errnoName,
 	readError: null,
 	readLifecycle: null,
 	accepts: null,
