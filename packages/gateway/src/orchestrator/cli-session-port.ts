@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
-import { homeLayout } from "@gajae-gateway/home";
+import { homeLayout, openProcessOwnershipHandle } from "@gajae-gateway/home";
 import { CLI_ENGINES, type CliEngine, type PromptImage } from "@gajae-gateway/protocol";
 import {
 	assertValidOpRef,
@@ -73,9 +73,20 @@ export type CliProducerInspection =
 	| { readonly outcome: "gone" }
 	| { readonly outcome: "unreadable"; readonly reason: string };
 
+export interface CliProcessHandle {
+	signal(signal: "SIGTERM" | "SIGKILL"): boolean;
+	close(): void;
+}
+
 export interface CliProcessControl {
 	inspect(pid: number): Promise<CliProducerInspection>;
-	kill(pid: number, signal: "SIGTERM" | "SIGKILL"): Promise<void>;
+	/**
+	 * Pins `pid` to an ownership handle before the final identity check so a
+	 * later signal cannot retarget a reused PID. Undefined where the platform
+	 * cannot provide one (for example macOS): callers must leave the fence
+	 * unresolved instead of signalling by PID.
+	 */
+	openOwnershipHandle(pid: number): CliProcessHandle | undefined;
 }
 
 /**
@@ -232,6 +243,7 @@ interface ProducerFence {
 	childExited?: boolean;
 	identity?: string;
 	command?: string;
+	unresolvedReason?: string;
 }
 
 function persistedOperationNeedsProducerFence(record: PersistedCliOperation): boolean {
@@ -366,10 +378,25 @@ const defaultCliProcessControl: CliProcessControl = {
 			},
 		};
 	},
-	async kill(pid, signal) {
-		process.kill(pid, signal);
+	openOwnershipHandle(pid) {
+		return openProcessOwnershipHandle(pid);
 	},
 };
+
+async function signalProducerThroughHandle(
+	handle: CliProcessHandle,
+	processControl: CliProcessControl,
+	pid: number,
+	signal: "SIGTERM" | "SIGKILL",
+): Promise<"signalled" | "gone" | "failed"> {
+	try {
+		if (handle.signal(signal)) return "signalled";
+	} catch (error) {
+		if (isEsrch(error)) return "gone";
+	}
+	const after = await processControl.inspect(pid);
+	return after.outcome === "gone" ? "gone" : "failed";
+}
 
 function isPersistedProducerCommand(engine: CliEngine, command: string): boolean {
 	switch (engine) {
@@ -444,41 +471,58 @@ async function fencePersistedCliProducer(
 	if (identity === "unproven") return { outcome: "unresolved", reason: "identity_unproven" };
 	if (identity === "mismatch") return { outcome: "gone" };
 	const expected = { pid, identity: initial.snapshot.identity, command: initial.snapshot.command };
-	for (const [signal, graceMs] of [
-		["SIGTERM", PRODUCER_TERM_GRACE_MS],
-		["SIGKILL", PRODUCER_KILL_GRACE_MS],
-	] as const) {
-		const verified = await inspectVerifiedPersistedProducer(context.processControl, engine, record, expected);
-		if (verified === "gone") return { outcome: "gone" };
-		if (verified === "unreadable") return { outcome: "unresolved", reason: "verify_unreadable" };
-		try {
-			await context.processControl.kill(pid, signal);
-		} catch (error) {
-			if (isEsrch(error)) return { outcome: "gone" };
-			const after = await context.processControl.inspect(pid);
-			if (after.outcome === "gone") return { outcome: "gone" };
-			return { outcome: "unresolved", reason: "kill_failed" };
+	const handle = context.processControl.openOwnershipHandle(pid);
+	if (handle === undefined) {
+		const current = await context.processControl.inspect(pid);
+		if (current.outcome === "gone") return { outcome: "gone" };
+		if (current.outcome === "unreadable")
+			return { outcome: "unresolved", reason: `inspect_unreadable:${current.reason}` };
+		const currentIdentity = await persistedProducerIdentityMatches(engine, current.snapshot, record);
+		if (currentIdentity === "unreadable") return { outcome: "unresolved", reason: "identity_env_unreadable" };
+		if (currentIdentity === "unproven") return { outcome: "unresolved", reason: "identity_unproven" };
+		if (
+			currentIdentity === "mismatch" ||
+			current.snapshot.identity !== expected.identity ||
+			current.snapshot.command !== expected.command
+		) {
+			return { outcome: "gone" };
 		}
-		const deadline = context.now() + graceMs;
-		for (;;) {
-			const inspection = await context.processControl.inspect(pid);
-			if (inspection.outcome === "gone") return { outcome: "terminated" };
-			if (inspection.outcome === "unreadable")
-				return { outcome: "unresolved", reason: `inspect_unreadable:${inspection.reason}` };
-			const currentIdentity = await persistedProducerIdentityMatches(engine, inspection.snapshot, record);
-			if (currentIdentity === "unreadable") return { outcome: "unresolved", reason: "identity_env_unreadable" };
-			if (
-				currentIdentity === "mismatch" ||
-				inspection.snapshot.identity !== expected.identity ||
-				inspection.snapshot.command !== expected.command
-			)
-				return { outcome: "gone" };
-			const remaining = deadline - context.now();
-			if (remaining <= 0) break;
-			await context.sleep(Math.min(PRODUCER_EXIT_POLL_MS, remaining));
-		}
+		return { outcome: "unresolved", reason: "ownership_handle_unavailable" };
 	}
-	return { outcome: "unresolved", reason: "termination_unconfirmed" };
+	try {
+		for (const [signal, graceMs] of [
+			["SIGTERM", PRODUCER_TERM_GRACE_MS],
+			["SIGKILL", PRODUCER_KILL_GRACE_MS],
+		] as const) {
+			const verified = await inspectVerifiedPersistedProducer(context.processControl, engine, record, expected);
+			if (verified === "gone") return { outcome: "gone" };
+			if (verified === "unreadable") return { outcome: "unresolved", reason: "verify_unreadable" };
+			const signalled = await signalProducerThroughHandle(handle, context.processControl, pid, signal);
+			if (signalled === "gone") return { outcome: "gone" };
+			if (signalled === "failed") return { outcome: "unresolved", reason: "signal_failed" };
+			const deadline = context.now() + graceMs;
+			for (;;) {
+				const inspection = await context.processControl.inspect(pid);
+				if (inspection.outcome === "gone") return { outcome: "terminated" };
+				if (inspection.outcome === "unreadable")
+					return { outcome: "unresolved", reason: `inspect_unreadable:${inspection.reason}` };
+				const currentIdentity = await persistedProducerIdentityMatches(engine, inspection.snapshot, record);
+				if (currentIdentity === "unreadable") return { outcome: "unresolved", reason: "identity_env_unreadable" };
+				if (
+					currentIdentity === "mismatch" ||
+					inspection.snapshot.identity !== expected.identity ||
+					inspection.snapshot.command !== expected.command
+				)
+					return { outcome: "gone" };
+				const remaining = deadline - context.now();
+				if (remaining <= 0) break;
+				await context.sleep(Math.min(PRODUCER_EXIT_POLL_MS, remaining));
+			}
+		}
+		return { outcome: "unresolved", reason: "termination_unconfirmed" };
+	} finally {
+		handle.close();
+	}
 }
 
 export interface CliPriorProducerFenceResult {
@@ -1738,8 +1782,14 @@ export class CliSessionPort implements SessionPort {
 		this.#database.bindings.assertAuthority(this.#authority);
 		await this.#awaitRecovery();
 		await this.#settleProducerFences(input.sessionId);
-		if (this.#sessionProducerFence(input.sessionId)) {
-			throw new GjcCliError(`${this.#engine} session has an unresolved producer fence`, 1, "", {
+		const unresolvedFence = this.#sessionProducerFence(input.sessionId);
+		if (unresolvedFence) {
+			const reason = unresolvedFence.unresolvedReason;
+			const message =
+				reason === "ownership_handle_unavailable"
+					? `${this.#engine} session producer ${unresolvedFence.pid} cannot be signalled without a process ownership handle; stop pid ${unresolvedFence.pid} manually`
+					: `${this.#engine} session has an unresolved producer fence${reason === undefined ? "" : ` (${reason})`}`;
+			throw new GjcCliError(message, 1, "", {
 				code: "producer_unresolved",
 				refused: true,
 			});
@@ -2470,6 +2520,10 @@ export class CliSessionPort implements SessionPort {
 	): Promise<"terminated" | "gone" | "unresolved"> {
 		const pid = record.pid;
 		if (pid === undefined) return "gone";
+		// A reason from an earlier attempt must not outlive it: manual-stop guidance
+		// is only valid for a producer this attempt verified.
+		const previousReason = fence.unresolvedReason;
+		fence.unresolvedReason = undefined;
 		const initial = await this.#processControl.inspect(pid);
 		if (initial.outcome === "gone") return "gone";
 		if (initial.outcome === "unreadable") return "unresolved";
@@ -2489,28 +2543,57 @@ export class CliSessionPort implements SessionPort {
 		};
 		fence.identity = expected.identity;
 		fence.command = expected.command;
-
-		for (const [signal, graceMs] of [
-			["SIGTERM", PRODUCER_TERM_GRACE_MS],
-			["SIGKILL", PRODUCER_KILL_GRACE_MS],
-		] as const) {
-			const verified = await this.#inspectVerifiedProducer(record, expected);
-			if (verified === "gone") return "gone";
-			if (verified === "unresolved") return "unresolved";
-			try {
-				await this.#processControl.kill(pid, signal);
-			} catch (error) {
-				if (isEsrch(error)) return "gone";
-				const after = await this.#processControl.inspect(pid);
-				if (after.outcome === "gone") return "gone";
+		const handle = this.#processControl.openOwnershipHandle(pid);
+		if (handle === undefined) {
+			const current = await this.#processControl.inspect(pid);
+			if (current.outcome === "gone") return "gone";
+			if (current.outcome === "unreadable") {
+				fence.unresolvedReason = `inspect_unreadable:${current.reason}`;
 				return "unresolved";
 			}
-			const waited = await this.#waitForProducerExit(record, expected, graceMs);
-			if (waited === "exited") return "terminated";
-			if (waited === "gone") return "gone";
-			if (waited === "unreadable") return "unresolved";
+			const currentIdentity = await this.#producerIdentityMatches(current.snapshot, record);
+			if (currentIdentity === "unreadable") {
+				fence.unresolvedReason = "identity_env_unreadable";
+				return "unresolved";
+			}
+			if (
+				currentIdentity === "mismatch" ||
+				current.snapshot.identity !== expected.identity ||
+				current.snapshot.command !== expected.command
+			) {
+				return "gone";
+			}
+			fence.unresolvedReason = "ownership_handle_unavailable";
+			if (previousReason !== "ownership_handle_unavailable") {
+				const line = `${this.#engine}_producer_fence_unresolved session=${fence.sessionId} pid=${pid} reason=ownership_handle_unavailable; stop pid ${pid} manually`;
+				if (this.#log) this.#log(line);
+				else console.error(line);
+			}
+			return "unresolved";
 		}
-		return "unresolved";
+		try {
+			for (const [signal, graceMs] of [
+				["SIGTERM", PRODUCER_TERM_GRACE_MS],
+				["SIGKILL", PRODUCER_KILL_GRACE_MS],
+			] as const) {
+				const verified = await this.#inspectVerifiedProducer(record, expected);
+				if (verified === "gone") return "gone";
+				if (verified === "unresolved") return "unresolved";
+				const signalled = await signalProducerThroughHandle(handle, this.#processControl, pid, signal);
+				if (signalled === "gone") return "gone";
+				if (signalled === "failed") {
+					fence.unresolvedReason = "signal_failed";
+					return "unresolved";
+				}
+				const waited = await this.#waitForProducerExit(record, expected, graceMs);
+				if (waited === "exited") return "terminated";
+				if (waited === "gone") return "gone";
+				if (waited === "unreadable") return "unresolved";
+			}
+			return "unresolved";
+		} finally {
+			handle.close();
+		}
 	}
 
 	#isTurnCommand(command: string): boolean {

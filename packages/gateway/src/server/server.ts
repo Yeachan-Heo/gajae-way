@@ -2061,14 +2061,10 @@ async function handleFrame(
 				);
 				runtime.personaSessions.noteLegacyDiscordRootAdapterCapability(hasCapableDiscordAdapter);
 				// An older Discord adapter cannot reconcile a parent-origin root into
-				// its existing thread; release any startup hold instead of waiting
-				// for a recovery-completion signal it will never send.
-				if (
-					reportedAdapter.platform === "discord" &&
-					!connection.adapterThreadRootReconciliation &&
-					!hasCapableDiscordAdapter
-				)
-					void runtime.personaSessions.releaseLegacyDiscordRootAdmissions();
+				// its existing thread yet, but its hello must not release the startup
+				// hold: a reconciliation-capable adapter may still connect later. The
+				// manager's legacy-only watchdog releases held roots if no capable
+				// adapter arrives.
 			}
 			const ownerIds = reportedAdapter?.ownerIds;
 			if (reportedAdapter && Array.isArray(ownerIds) && isChatPlatform(reportedAdapter.platform as OriginPlatform))

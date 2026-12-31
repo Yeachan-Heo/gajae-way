@@ -382,16 +382,22 @@ function makeProcessControl(
 				},
 			};
 		},
-		async kill(pid, signal) {
-			signals.push({ pid, signal });
-			const producer = producers.get(pid);
-			if (!producer?.live) {
-				const error = new Error("ESRCH") as NodeJS.ErrnoException;
-				error.code = "ESRCH";
-				throw error;
-			}
-			if (unkillablePids.has(pid)) return;
-			producer.live = false;
+		openOwnershipHandle(pid) {
+			const bound = producers.get(pid);
+			if (!bound?.live) return undefined;
+			let closed = false;
+			return {
+				signal(signal) {
+					if (closed) return false;
+					signals.push({ pid, signal });
+					if (!bound.live) return false;
+					if (!unkillablePids.has(pid)) bound.live = false;
+					return true;
+				},
+				close() {
+					closed = true;
+				},
+			};
 		},
 	};
 	return { control, signals };
@@ -3956,6 +3962,217 @@ describe("AgySessionPort", () => {
 			expect(producer.live).toBe(true);
 			expect(report.status.status).toBe("failed");
 			expect(report.status.error?.code).toBe("agy_interrupted");
+		} finally {
+			if (!store1Closed) store1.close();
+			store2?.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("keeps a persisted producer fence unresolved when no ownership handle is available", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-no-handle-"));
+		const workspace = join(home, "workspace");
+		const dbPath = join(home, "gateway.db");
+		const fake = makeSilentAgySpawn();
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+			spawn: fake.spawn,
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store1 = await Store.open(dbPath, { authority });
+		let store1Closed = false;
+		let store2: Store | undefined;
+		try {
+			const port1 = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store1,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+			});
+			const binding = await port1.bind({ originKey: "slack/dm/NO-HANDLE", epoch: 1, repo: workspace });
+			await port1.send({ sessionId: binding.sessionId, repo: workspace, text: "interrupted", opRef: "gw-no-handle-1" });
+			while (!(await port1.turnRunning({ sessionId: binding.sessionId, repo: workspace }))) await Bun.sleep(1);
+			const token = fake.invocations[0]?.env?.GAJAEWAY_AGY_PRODUCER_TOKEN;
+			expect(token).toBeDefined();
+			const pid = 9000 + fake.invocations.length;
+			store1.close();
+			store1Closed = true;
+
+			const producer: FakeProducerState = {
+				identity: `${pid}:start`,
+				command: "/usr/local/bin/agy --input-format stream-json --output-format stream-json",
+				env: new Map([["GAJAEWAY_AGY_PRODUCER_TOKEN", token ?? ""]]),
+				live: true,
+			};
+			const signals: Array<{ readonly pid: number; readonly signal: "SIGTERM" | "SIGKILL" }> = [];
+			let unreadable = false;
+			const control: CliProcessControl = {
+				async inspect(targetPid): Promise<CliProducerInspection> {
+					if (targetPid !== pid || !producer.live) return { outcome: "gone" };
+					if (unreadable) return { outcome: "unreadable", reason: "test" };
+					return {
+						outcome: "live",
+						snapshot: {
+							identity: producer.identity,
+							command: producer.command,
+							async env(name) {
+								const value = producer.env.get(name);
+								return value === undefined ? { outcome: "absent" } : { outcome: "found", value };
+							},
+						},
+					};
+				},
+				openOwnershipHandle() {
+					return undefined;
+				},
+			};
+			const logs: string[] = [];
+			store2 = await Store.open(dbPath, { authority });
+			const port2 = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store2,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+				processControl: control,
+				log: (line) => {
+					logs.push(line);
+				},
+			});
+			const report = await port2.status({ sessionId: binding.sessionId, repo: workspace, opRef: "gw-no-handle-1" });
+			expect(report.status.status).toBe("in_flight");
+			expect(signals).toEqual([]);
+			expect(producer.live).toBe(true);
+			expect(logs.join("\n")).toContain("reason=ownership_handle_unavailable");
+			expect(logs.join("\n")).toContain(`stop pid ${pid} manually`);
+			const closeError = await port2
+				.close({ sessionId: binding.sessionId, repo: workspace })
+				.catch((error: unknown) => error);
+			expect(closeError).toBeInstanceOf(GjcCliError);
+			expect(String((closeError as GjcCliError).message)).toContain(
+				"cannot be signalled without a process ownership handle",
+			);
+			expect(String((closeError as GjcCliError).message)).toContain(`stop pid ${pid} manually`);
+			expect((closeError as GjcCliError).details).toEqual({ code: "producer_unresolved", refused: true });
+
+			// Once the PID can no longer be verified, the earlier manual-stop advice must not be repeated.
+			unreadable = true;
+			const unverifiedError = await port2
+				.close({ sessionId: binding.sessionId, repo: workspace })
+				.catch((error: unknown) => error);
+			expect(unverifiedError).toBeInstanceOf(GjcCliError);
+			expect(String((unverifiedError as GjcCliError).message)).not.toContain("manually");
+			unreadable = false;
+
+			producer.live = false;
+			const settled = await port2.status({ sessionId: binding.sessionId, repo: workspace, opRef: "gw-no-handle-1" });
+			expect(settled.status.status).toBe("failed");
+			expect(settled.status.error?.code).toBe("agy_interrupted");
+			expect(signals).toEqual([]);
+		} finally {
+			if (!store1Closed) store1.close();
+			store2?.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("classifies a reused PID as gone when a persisted producer has no ownership handle", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-no-handle-reused-"));
+		const workspace = join(home, "workspace");
+		const dbPath = join(home, "gateway.db");
+		const fake = makeSilentAgySpawn();
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+			spawn: fake.spawn,
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store1 = await Store.open(dbPath, { authority });
+		let store1Closed = false;
+		let store2: Store | undefined;
+		try {
+			const port1 = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store1,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+			});
+			const binding = await port1.bind({ originKey: "slack/dm/NO-HANDLE-REUSED", epoch: 1, repo: workspace });
+			await port1.send({ sessionId: binding.sessionId, repo: workspace, text: "interrupted", opRef: "gw-no-handle-2" });
+			while (!(await port1.turnRunning({ sessionId: binding.sessionId, repo: workspace }))) await Bun.sleep(1);
+			const token = fake.invocations[0]?.env?.GAJAEWAY_AGY_PRODUCER_TOKEN;
+			expect(token).toBeDefined();
+			const pid = 9000 + fake.invocations.length;
+			store1.close();
+			store1Closed = true;
+
+			const original: FakeProducerState = {
+				identity: `${pid}:start`,
+				command: "/usr/local/bin/agy --input-format stream-json --output-format stream-json",
+				env: new Map([["GAJAEWAY_AGY_PRODUCER_TOKEN", token ?? ""]]),
+				live: true,
+			};
+			const reused: FakeProducerState = {
+				identity: `${pid}:reused`,
+				command: "/usr/bin/unrelated-workload",
+				env: new Map([["GAJAEWAY_AGY_PRODUCER_TOKEN", "replacement-token"]]),
+				live: true,
+			};
+			let inspections = 0;
+			const control: CliProcessControl = {
+				async inspect(targetPid): Promise<CliProducerInspection> {
+					if (targetPid !== pid) return { outcome: "gone" };
+					inspections += 1;
+					const producer = inspections === 1 ? original : reused;
+					if (!producer.live) return { outcome: "gone" };
+					return {
+						outcome: "live",
+						snapshot: {
+							identity: producer.identity,
+							command: producer.command,
+							async env(name) {
+								const value = producer.env.get(name);
+								return value === undefined ? { outcome: "absent" } : { outcome: "found", value };
+							},
+						},
+					};
+				},
+				openOwnershipHandle() {
+					return undefined;
+				},
+			};
+			const logs: string[] = [];
+			store2 = await Store.open(dbPath, { authority });
+			const port2 = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store2,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+				processControl: control,
+				log: (line) => {
+					logs.push(line);
+				},
+			});
+			const report = await port2.status({ sessionId: binding.sessionId, repo: workspace, opRef: "gw-no-handle-2" });
+			expect(report.status.status).toBe("failed");
+			expect(report.status.error?.code).toBe("agy_interrupted");
+			expect(inspections).toBe(2);
+			expect(reused.live).toBe(true);
+			expect(logs.join("\n")).not.toContain("ownership_handle_unavailable");
+			expect(logs.join("\n")).not.toContain("manually");
+			await port2.close({ sessionId: binding.sessionId, repo: workspace });
 		} finally {
 			if (!store1Closed) store1.close();
 			store2?.close();
