@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { statSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -18,6 +19,17 @@ import {
 } from "../src/index";
 
 const tempDirs: string[] = [];
+
+const shortHomeBase = [tmpdir(), "/tmp", "/var/tmp"].find((base) => {
+	try {
+		return (
+			statSync(base).isDirectory() &&
+			upStopPathFits(upStopSocketPath(join(base, "gajaeway-stop-dir-XXXXXX", ".up-stop"), 9_999_999_999))
+		);
+	} catch {
+		return false;
+	}
+});
 afterEach(async () => {
 	while (tempDirs.length > 0) {
 		const dir = tempDirs.pop();
@@ -105,11 +117,16 @@ describe("up stop control", () => {
 		}
 	});
 
-	test("prefers a private directory under home when the socket path fits", async () => {
-		const home = await mkdtemp(join(tmpdir(), "gajaeway-stop-dir-"));
-		tempDirs.push(home);
-		expect(await resolveUpStopDirectory(home)).toBe(join(home, ".up-stop"));
-	});
+	test.skipIf(shortHomeBase === undefined)(
+		"prefers a private directory under home when the socket path fits",
+		async () => {
+			if (shortHomeBase === undefined) throw new Error("missing short home base");
+			const home = await mkdtemp(join(shortHomeBase, "gajaeway-stop-dir-"));
+			tempDirs.push(home);
+			expect(upStopPathFits(upStopSocketPath(join(home, ".up-stop"), 9_999_999_999))).toBe(true);
+			expect(await resolveUpStopDirectory(home)).toBe(join(home, ".up-stop"));
+		},
+	);
 
 	test("falls back to a temp directory when the home socket path exceeds the platform limit", async () => {
 		const longHome = join(tmpdir(), "a".repeat(60), "b".repeat(60), "home");
