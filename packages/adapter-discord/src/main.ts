@@ -2923,6 +2923,40 @@ export class ReconnectingGateway {
 	}
 
 	/**
+	 * True when an active parent-root barrier still has to submit this image under a
+	 * resolved thread origin instead of completing it at the parent channel. Resolves
+	 * the destination through the shared thread lifecycle so a root with no thread
+	 * (for example an unengaged or thread-disabled channel) keeps its ACK origin.
+	 */
+	private async imageRootReconciliationRequired(
+		message: DiscordInboundMessage,
+		engagement: EngagementContext,
+		sourceOrigin: OriginRef,
+		unnamed: UnnamedThreads,
+		savedAck: RecoveryAcknowledgedEntry | undefined,
+	): Promise<boolean> {
+		if (!this.#ownsThreadRootBarrier(message.id)) return false;
+		if (savedAck !== undefined && !this.#imageRootRequiresReconciliation(message.id, savedAck)) return false;
+		let destination: OriginRef;
+		try {
+			// The result is cached for the send, so it must also adopt a thread whose
+			// creation timed out; otherwise the parent channel would be cached instead.
+			destination = await this.prepareImageOrigin(
+				message,
+				engagement,
+				sourceOrigin,
+				unnamed,
+				sourceOrigin.conversationId,
+			);
+		} catch {
+			// Resolution failure leaves reconciliation pending; the normal send path retries it.
+			return true;
+		}
+		if (destination.kind !== "thread") return false;
+		return savedAck?.originKey === undefined || savedAck.originKey !== originKey(destination);
+	}
+
+	/**
 	 * Older gateways dedupe a thread-origin retry globally against a pending parent
 	 * row and ACK it without moving the row. A root-barrier send may only rely on
 	 * thread reconciliation when the negotiated gateway advertises the capability.
@@ -3660,20 +3694,31 @@ export class ReconnectingGateway {
 					const sourceIdentity = imageSourceIdentity(message);
 					const sourceText = typeof message.content === "string" ? message.content : "";
 					const durableMatch = await this.hasDurableAcceptedImageSource(message.id, sourceIdentity, sourceText);
+					const rootRequiresReconciliation = await this.imageRootReconciliationRequired(
+						message,
+						engagement,
+						sourceOrigin,
+						unnamed,
+						savedAck,
+					);
 					if (!durableMatch) {
-						// An ID-only or mismatched ACK cannot prove the currently observed image
-						// was accepted: fence an unknown-payload tombstone so restore cannot replay an edit.
-						return await this.completeAcceptedImage(undefined, message, sourceOrigin, channelId);
-					}
-					if (savedAck.restoredUnverified !== true) {
+						// A source-less legacy ACK cannot complete a parent-origin root before its
+						// thread move is reconciled: send under the resolved thread origin so the
+						// gateway's atomic move and image-equality checks decide the outcome. Outside
+						// an active root barrier an ID-only or mismatched ACK cannot prove the currently
+						// observed image was accepted, so fence an unknown-payload tombstone instead.
+						if (!rootRequiresReconciliation)
+							return await this.completeAcceptedImage(undefined, message, sourceOrigin, channelId);
+					} else if (savedAck.restoredUnverified !== true && !rootRequiresReconciliation) {
 						// A verified accepted ACK with no durable intent is already covered by the
 						// gateway's inbound ledger; replaying it would only duplicate the turn.
 						this.#acceptThreadRoot(message.id);
 						this.#joinedThreadHistory.delete(message.id);
 						return "skip";
 					}
-					// The restored database lost the accepted row; fall through while the ACK
-					// remains durable so a matching source sends once and a failure keeps evidence.
+					// The restored database lost the accepted row, or the root still needs its
+					// thread reconciliation; fall through while the ACK remains durable so a
+					// matching source sends once and a failure keeps evidence.
 				}
 				// Register first-seen DMs before awaiting preflight: Discord cannot
 				// enumerate an unknown DM on restart, so an interrupted probe must
@@ -3759,7 +3804,17 @@ export class ReconnectingGateway {
 			// but ID-only evidence never proves this observed image payload was accepted.
 			// completeAcceptedImage keeps replay evidence only when a durable source match exists.
 			if (!entry) return "unavailable";
-			return await this.completeAcceptedImage(entry, message, sourceOrigin, channelId);
+			const ack = this.#cursors?.acknowledged[entry.messageId];
+			// An accepted duplicate must not settle an active parent-root barrier before
+			// its thread-origin reconciliation reaches the gateway.
+			const rootRequiresReconciliation = await this.imageRootReconciliationRequired(
+				message,
+				engagement,
+				sourceOrigin,
+				unnamed,
+				ack,
+			);
+			if (!rootRequiresReconciliation) return await this.completeAcceptedImage(entry, message, sourceOrigin, channelId);
 		}
 		if (preflight === "declined") {
 			// Unengaged images are still conversation context, never downloaded bytes or a turn.
@@ -6087,7 +6142,7 @@ export class ReconnectingGateway {
 				},
 				true,
 				origin,
-				() => this.prepareThreadOrigin(message, engagement, origin),
+				() => this.prepareImageOrigin(message, engagement, origin, this.unnamedThreads, origin.conversationId),
 				{
 					sourceIdentity: imageSourceIdentity(message),
 					sourceText: typeof message.content === "string" ? message.content : "",

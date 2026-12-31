@@ -2215,6 +2215,26 @@ function monitorForReader(monitor: MonitorRecord, operatorAuthority: boolean): M
 	return redacted;
 }
 
+/**
+ * Whether this connection may read durable inbound disposition metadata for `origin`.
+ * Hosted session principals are strictly scoped to their bound conversation origin;
+ * adapters are scoped to the chat platform they declared on hello. Token-less and
+ * untyped connections have no authorized origin and fail closed.
+ */
+function preflightDispositionOriginAuthorized(connection: Connection, origin: OriginRef): boolean {
+	if (connection.sessionPrincipal !== undefined || connection.sessionTokenDeclared === true) {
+		const principal = connection.sessionPrincipal;
+		if (principal === undefined) return false;
+		try {
+			return originKey(origin) === principal.originKey;
+		} catch {
+			return false;
+		}
+	}
+	if (connection.adapterPlatform !== undefined) return origin.platform === connection.adapterPlatform;
+	return false;
+}
+
 function monitorOperatorAuthority(connection: Connection, database: Store, runtime: Runtime): boolean {
 	const principal = connection.sessionPrincipal;
 	if (principal === undefined && connection.sessionTokenDeclared === true) return false;
@@ -2352,6 +2372,11 @@ async function handleRequest(
 			return;
 		}
 		case "gateway.adapterRecovery": {
+			if (connection.sessionPrincipal !== undefined || connection.sessionTokenDeclared === true)
+				throw new ProtocolError(
+					"unauthorized",
+					"gateway.adapterRecovery is not available to hosted persona session connections",
+				);
 			const params = request.params as AdapterRecoveryParams | undefined;
 			if (
 				typeof params?.platform !== "string" ||
@@ -3888,6 +3913,11 @@ async function handleRequest(
 			if (params?.messageId !== undefined && (typeof params.messageId !== "string" || params.messageId === ""))
 				throw new ProtocolError("invalid_params", "chat.preflight messageId must be a non-empty string");
 			if (origin.platform !== "loopback" && params?.messageId !== undefined) {
+				if (!preflightDispositionOriginAuthorized(connection, origin))
+					throw new ProtocolError(
+						"unauthorized",
+						"chat.preflight disposition requires an origin authorized for this connection",
+					);
 				// Accepted identity outranks a policy decline: this id already opened its turn
 				// (or finished before being swept), so a later policy cannot reclassify it as
 				// declined and the adapter must not persist a declined outbox fence.

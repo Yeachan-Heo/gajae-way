@@ -1965,6 +1965,95 @@ test("chat.preflight checks allowed and denied Slack DMs without recording or di
 	}
 });
 
+test("session-scoped connections cannot read cross-origin inbound disposition metadata", async () => {
+	const f = await workSocketFixture();
+	const sessionOrigin = { platform: "discord", kind: "channel", conversationId: "session-owned" } as const;
+	const otherOrigin = { platform: "discord", kind: "channel", conversationId: "other-owned" } as const;
+	const sessionKey = originKey(sessionOrigin);
+	const otherKey = originKey(otherOrigin);
+	await f.port.bind({ originKey: sessionKey, epoch: 0, repo: directory });
+	const ownAccepted = "100000000000000011";
+	const otherAccepted = "100000000000000012";
+	const otherDeclined = "100000000000000013";
+	f.database.transaction((tx) => {
+		f.database.inbox.enqueue(tx, {
+			messageId: ownAccepted,
+			originKey: sessionKey,
+			originRefJson: JSON.stringify(sessionOrigin),
+			body: "own accepted",
+		});
+		f.database.inbox.enqueue(tx, {
+			messageId: otherAccepted,
+			originKey: otherKey,
+			originRefJson: JSON.stringify(otherOrigin),
+			body: "other accepted",
+		});
+	});
+	f.database.inbox.recordChatDeclinedReceipt("discord", otherDeclined, otherKey);
+	let sequence = 0;
+	const request = async (client: Awaited<ReturnType<typeof connect>>, verb: string, params: unknown) => {
+		const id = `disposition-scope-${sequence++}`;
+		client.send({ v: "0.1", type: "request", id, verb, params });
+		await waitFrame(client.frames, id);
+		return client.frames.find((frame) => frame.id === id);
+	};
+	const connectWithHello = async (payload: Record<string, unknown>) => {
+		const client = await connect(f.config.socketPath);
+		client.send({
+			v: "0.1",
+			type: "hello",
+			payload: { supportedVersions: ["0.1"], ...payload },
+		});
+		await waitFor(client.frames, 1);
+		return client;
+	};
+	const sessionClient = await connectWithHello({
+		sessionToken: sessionPrincipalToken(f.database, sessionKey, 0),
+		adapter: { platform: "discord", threadRootReconciliation: true },
+	});
+	const adapterClient = await connectWithHello({
+		adapter: { platform: "discord", threadRootReconciliation: true },
+	});
+	const engagement = { mentioned: true, group: true, authorId: "human" };
+	try {
+		const recovery = await request(sessionClient, "gateway.adapterRecovery", {
+			platform: "discord",
+			complete: false,
+			messageIds: [otherAccepted, otherDeclined],
+		});
+		expect(recovery).toMatchObject({ error: { code: "unauthorized" } });
+		const ownPreflight = await request(sessionClient, "chat.preflight", {
+			origin: sessionOrigin,
+			messageId: ownAccepted,
+			engagement,
+		});
+		expect(ownPreflight).toMatchObject({ result: { engaged: true, duplicate: true } });
+		const crossPreflight = await request(sessionClient, "chat.preflight", {
+			origin: otherOrigin,
+			messageId: otherAccepted,
+			engagement,
+		});
+		expect(crossPreflight).toMatchObject({ error: { code: "unauthorized" } });
+		const adapterEvidence = await request(adapterClient, "gateway.adapterRecovery", {
+			platform: "discord",
+			complete: false,
+			messageIds: [otherAccepted, otherDeclined],
+		});
+		expect(adapterEvidence).toMatchObject({
+			result: { recorded: true, acceptedMessageIds: [otherAccepted], declinedMessageIds: [otherDeclined] },
+		});
+		const adapterPreflight = await request(adapterClient, "chat.preflight", {
+			origin: otherOrigin,
+			messageId: otherAccepted,
+			engagement,
+		});
+		expect(adapterPreflight).toMatchObject({ result: { engaged: true, duplicate: true } });
+	} finally {
+		sessionClient.close();
+		adapterClient.close();
+	}
+});
+
 test("unauthorized direct messages cannot invoke /new or /model", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-command-auth-"));
 	const config: GatewayConfig = {
