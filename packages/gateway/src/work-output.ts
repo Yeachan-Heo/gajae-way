@@ -1,4 +1,4 @@
-import { isSilenceToken, isSilentOutput, WORK_REASON_CODES } from "@gajae-gateway/protocol";
+import { hasLeadingSilenceMarker, isSilenceToken, isSilentOutput, WORK_REASON_CODES } from "@gajae-gateway/protocol";
 
 /**
  * Splits a worker reply on `[BREAK]` like the chat path and drops every silent
@@ -8,8 +8,6 @@ import { isSilenceToken, isSilentOutput, WORK_REASON_CODES } from "@gajae-gatewa
  * speakable part remains; otherwise the original text when nothing was dropped,
  * or the remaining complete/visible parts joined.
  */
-const LEADING_SILENCE_MARKER = /^(?:\s*\[[^[\]\n]*\])*\s*\[(?:SILENT|silent)\](?=\s|$)/;
-
 export interface WorkOutputShot {
 	readonly disposition: "pending" | "available" | "unavailable" | "silent";
 	readonly excerpt: string | null;
@@ -40,7 +38,7 @@ function replyParts(text: string, clipped: boolean): { readonly text: string; re
 }
 
 function silentPart(part: string, complete: boolean): boolean {
-	return complete ? isSilentOutput(part) : isSilenceToken(part) || LEADING_SILENCE_MARKER.test(part);
+	return complete ? isSilentOutput(part) : isSilenceToken(part) || hasLeadingSilenceMarker(part);
 }
 
 export function visibleWorkOutput(text: string, clipped = false): string | undefined {

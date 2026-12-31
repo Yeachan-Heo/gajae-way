@@ -56,6 +56,7 @@ export {
 	type GatewayRestartExitCause,
 	type GatewayRestartRecord,
 	type GatewayStatusResult,
+	hasLeadingSilenceMarker,
 	isShutupToken,
 	isSilenceToken,
 	isSilentOutput,

@@ -306,6 +306,18 @@ describe("silence tokens", () => {
 		});
 	}
 
+	test("an ordinary bracketed label before [SILENT] is prose, not a control prefix", () => {
+		for (const text of [
+			"[summary] [SILENT] This is the no-delivery token, not an instruction to suppress this explanation.",
+			"[draft] [SILENT] not a directive",
+		]) {
+			expect(containsSilenceToken(text)).toBe(false);
+			expect(isSilentOutput(text)).toBe(false);
+		}
+		expect(containsSilenceToken("[REPLY:123] [SILENT] prose")).toBe(true);
+		expect(containsSilenceToken("[REACT:👍] [SILENT] prose")).toBe(true);
+	});
+
 	// A marker that is not leading or closing is a mention: a persona explaining
 	// its own rules lost a 1,590-character answer as {"none":"silent"} because
 	// any occurrence counted (live, 2026-10-12).

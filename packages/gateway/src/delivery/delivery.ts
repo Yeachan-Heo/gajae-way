@@ -260,6 +260,7 @@ export class DeliveryService {
 						originRefJson: dailyCapture.originRefJson,
 						userText: dailyCapture.userText,
 						replyText: persistedText ?? dailyCapture.replyText,
+						deliveryId,
 					}),
 				});
 			}

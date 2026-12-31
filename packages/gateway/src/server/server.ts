@@ -191,7 +191,7 @@ import type { MonitorEventStage } from "../store/groups/monitors";
 import type { DeliveryRow, ExpiredDeliveryRow } from "../store/groups/outbox";
 import { CoverageInputError, coveragePage } from "../store/monitor-coverage";
 import type { WriteTx } from "../store/tx";
-import { utf8Prefix, visibleWorkOutput } from "../work-output";
+import { utf8Prefix } from "../work-output";
 import { deriveActivity } from "./activity";
 import { ATTACHMENT_SCOPE_NOTICE, redactHistoricalAttachments } from "./attachment-scope";
 import { conversationLanguageInstruction, routedLanguageInstruction } from "./conversation-language";
@@ -4948,6 +4948,40 @@ function isWhollySilentText(text: string): boolean {
 	return parts.length > 0 && parts.every((part) => isSilentOutput(part));
 }
 
+/**
+ * Loopback terminal output: drop silent prose parts, but keep valid MEDIA
+ * text-fallback directives from a silent part because loopback has no adapter
+ * upload and renders MEDIA lines as text. Returns undefined when nothing
+ * remains to emit.
+ */
+function loopbackTerminalText(text: string): string | undefined {
+	const parts = text
+		.split(/\n\s*\[BREAK\]\s*\n?/)
+		.map((part) => part.trim())
+		.filter((part) => part.length > 0);
+	if (parts.length === 0) return undefined;
+	const kept: string[] = [];
+	const visibleMedia = new Set<string>();
+	const silentMedia: string[] = [];
+	let dropped = false;
+	for (const part of parts) {
+		const parsed = parseFileReply(part);
+		const silent = isSilentOutput(part) || (parsed !== undefined && isSilentOutput(parsed.body));
+		if (silent) {
+			dropped = true;
+			for (const path of parsed?.paths ?? []) silentMedia.push(path);
+			continue;
+		}
+		kept.push(part);
+		for (const path of parsed?.paths ?? []) visibleMedia.add(path);
+	}
+	const retainedMedia = [...new Set(silentMedia.filter((path) => !visibleMedia.has(path)))];
+	if (kept.length === 0 && retainedMedia.length === 0) return undefined;
+	if (!dropped && retainedMedia.length === 0) return text;
+	if (retainedMedia.length > 0) kept.push(retainedMedia.map((path) => `MEDIA:${path}`).join("\n"));
+	return kept.join("\n[BREAK]\n");
+}
+
 /** Rendered text carried by a delivery ledger row, if readable. */
 function deliveryPayloadText(row: { readonly payloadJson: string } | undefined): string | undefined {
 	if (!row) return undefined;
@@ -5083,6 +5117,7 @@ function ensureLegacySummonMirrorInTx(
 			originRefJson: JSON.stringify(mirror.target),
 			userText: `(posted here from ${place})`,
 			replyText: mirrorBody,
+			deliveryId: mirrorId,
 		}),
 	});
 	console.error(
@@ -6828,6 +6863,7 @@ async function createInboundTurnLifecycle(
 				options.database.transaction((tx) => options.database.outbox.expireSuperseded(tx, firstTerminalId));
 			}
 			const replyText = deliveredParts.length > 0 ? deliveredParts.join("\n") : text;
+			const loopbackOutput = nonLoopback ? undefined : loopbackTerminalText(text);
 			applyShutup(text);
 			if (
 				deliveredParts.length === 0 &&
@@ -6837,6 +6873,7 @@ async function createInboundTurnLifecycle(
 				heldNativeMedia.size === 0 &&
 				heldHandoffs.length === 0 &&
 				!nonLoopback &&
+				loopbackOutput === undefined &&
 				isWhollySilentText(text)
 			) {
 				console.info(`gateway delivery suppressed (${turnId}, terminal, silent).`);
@@ -6850,13 +6887,12 @@ async function createInboundTurnLifecycle(
 				return true;
 			}
 			if (!nonLoopback) {
-				const filtered = visibleWorkOutput(text);
-				if (filtered === undefined && isWhollySilentText(text)) {
+				if (loopbackOutput === undefined && isWhollySilentText(text)) {
 					console.info(`gateway delivery suppressed (${turnId}, terminal, silent).`);
 					commitFinishedTurn(replyText);
 					return true;
 				}
-				const outputText = filtered ?? text;
+				const outputText = loopbackOutput ?? text;
 				commitFinishedTurn(outputText);
 				if (connection)
 					connection.write({

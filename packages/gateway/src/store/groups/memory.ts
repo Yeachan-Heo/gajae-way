@@ -1,3 +1,4 @@
+import { originKey, validateOriginRef } from "@gajae-gateway/protocol";
 import type { GroupDb, StoreCore } from "../core";
 import type { WriteTx } from "../tx";
 
@@ -15,9 +16,44 @@ export interface MemoryIntentDbRow {
 /** A suppressed cross-post capture is permanently revoked; its quarantine reason marks the link. */
 export const SUPPRESSED_DELIVERY_REASON_PREFIX = "delivery_suppressed:";
 const SUPPRESSED_DELIVERY_REVOKED_SUFFIX = ":revoked";
+const POST_CAPTURE_USER_PREFIX = "(posted here from ";
 
 export function isSuppressedDeliveryReason(reason: string | null | undefined): boolean {
 	return reason !== null && reason !== undefined && reason.startsWith(SUPPRESSED_DELIVERY_REASON_PREFIX);
+}
+
+interface CapturePayload {
+	readonly raw: Record<string, unknown>;
+	readonly originRefJson?: string;
+	readonly userText?: string;
+	readonly replyText?: string;
+	readonly deliveryId?: string;
+}
+
+function parseCapturePayload(json: string): CapturePayload | undefined {
+	try {
+		const raw: unknown = JSON.parse(json);
+		if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
+		const record = raw as Record<string, unknown>;
+		return {
+			raw: record,
+			originRefJson: typeof record.originRefJson === "string" ? record.originRefJson : undefined,
+			userText: typeof record.userText === "string" ? record.userText : undefined,
+			replyText: typeof record.replyText === "string" ? record.replyText : undefined,
+			deliveryId: typeof record.deliveryId === "string" ? record.deliveryId : undefined,
+		};
+	} catch {
+		return undefined;
+	}
+}
+
+function captureOriginKey(originRefJson: string | undefined): string | undefined {
+	if (originRefJson === undefined) return undefined;
+	try {
+		return originKey(validateOriginRef(JSON.parse(originRefJson) as never));
+	} catch {
+		return undefined;
+	}
 }
 
 /** Persistence for durable memory-closure intents. */
@@ -47,6 +83,73 @@ export class MemoryGroup {
 			.prepare("UPDATE memory_intents SET state = 'quarantined', quarantine_reason = ?, updated_at = ? WHERE id = ?")
 			.run(tx, `${SUPPRESSED_DELIVERY_REASON_PREFIX}${deliveryId}`, new Date().toISOString(), intentId);
 		return true;
+	}
+
+	/**
+	 * Quarantine every daily capture linked to a suppressed cross-post delivery.
+	 * New posts persist their delivery id in the capture payload, while base-era
+	 * summon mirrors (gw-sm-) created a random-UUID capture with no delivery id.
+	 * Recover that link from the persisted delivery text/origin when exactly one
+	 * unlinked post capture matches, backfill the delivery id into its payload,
+	 * and quarantine both the deterministic id and every linked capture.
+	 */
+	suppressDeliveryCaptures(
+		tx: WriteTx,
+		input: {
+			readonly deliveryId: string;
+			readonly primaryIntentId: string;
+			readonly originKey: string;
+			readonly text: string | undefined;
+		},
+	): string[] {
+		const linked = new Set<string>();
+		const primary = this.get(input.primaryIntentId);
+		if (primary?.kind === "daily_capture") linked.add(primary.id);
+		const legacyMatches: Array<{ readonly row: MemoryIntentDbRow; readonly payload: CapturePayload }> = [];
+		for (const row of this.#deliveryCaptureCandidates(input.deliveryId, input.text)) {
+			if (row.id === input.primaryIntentId) continue;
+			const payload = parseCapturePayload(row.payload_json);
+			if (!payload) continue;
+			if (payload.deliveryId === input.deliveryId) {
+				linked.add(row.id);
+				continue;
+			}
+			// Already owned by another delivery: never steal its capture.
+			if (payload.deliveryId !== undefined) continue;
+			if (input.text === undefined || payload.replyText !== input.text) continue;
+			if (payload.userText === undefined || !payload.userText.startsWith(POST_CAPTURE_USER_PREFIX)) continue;
+			if (captureOriginKey(payload.originRefJson) !== input.originKey) continue;
+			legacyMatches.push({ row, payload });
+		}
+		// A delivery with its own capture must not claim an identical one from another post.
+		if (linked.size === 0 && legacyMatches.length === 1) {
+			const match = legacyMatches[0]!;
+			this.#db
+				.prepare("UPDATE memory_intents SET payload_json = ?, updated_at = ? WHERE id = ?")
+				.run(
+					tx,
+					JSON.stringify({ ...match.payload.raw, deliveryId: input.deliveryId }),
+					new Date().toISOString(),
+					match.row.id,
+				);
+			linked.add(match.row.id);
+		}
+		for (const id of linked) this.suppressDeliveryCapture(tx, id, input.deliveryId);
+		return [...linked];
+	}
+
+	#deliveryCaptureCandidates(deliveryId: string, text: string | undefined): MemoryIntentDbRow[] {
+		const select =
+			"SELECT id, kind, payload_json, state, attempts, quarantine_reason, created_at, updated_at FROM memory_intents";
+		const encodedDeliveryId = JSON.stringify(deliveryId);
+		if (text === undefined || text.length === 0) {
+			return this.#db
+				.prepare(`${select} WHERE kind = 'daily_capture' AND instr(payload_json, ?) > 0`)
+				.all(encodedDeliveryId) as MemoryIntentDbRow[];
+		}
+		return this.#db
+			.prepare(`${select} WHERE kind = 'daily_capture' AND (instr(payload_json, ?) > 0 OR instr(payload_json, ?) > 0)`)
+			.all(encodedDeliveryId, JSON.stringify(text)) as MemoryIntentDbRow[];
 	}
 
 	/** Revoked captures whose corpus entry may still exist (not yet purged/revoked). */

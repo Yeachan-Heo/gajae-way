@@ -369,6 +369,30 @@ test("loopback terminal output drops silence-marked [BREAK] parts", async () => 
 	expect(captures.some((text) => text.includes("private note") || text.includes("[SILENT]"))).toBe(false);
 });
 
+test("loopback terminal output keeps MEDIA text from a leading-silent part", async () => {
+	const reply = "[SILENT] note\nMEDIA:/tmp/report.txt";
+	const { frames, database } = await openChannelGateway(reply, {
+		platform: "loopback",
+		kind: "loopback",
+		conversationId: "loopback",
+	});
+	const messages = frames.filter((frame) => frame.type === "event" && frame.event === "chat.message");
+	expect(messages.map((frame) => frame.payload.text)).toEqual(["MEDIA:/tmp/report.txt"]);
+	await eventually(
+		() => database.memory.rows(),
+		(rows) => rows.some((row) => row.kind === "daily_capture"),
+		"loopback daily capture",
+	);
+	const captures = database.memory
+		.rows()
+		.filter((row) => row.kind === "daily_capture")
+		.map((row) => (JSON.parse(row.payload_json) as { replyText: string }).replyText);
+	expect(captures).toContain("MEDIA:/tmp/report.txt");
+	expect(
+		captures.some((text) => text.includes("private note") || text.includes("[SILENT]") || text.includes("note")),
+	).toBe(false);
+});
+
 test("legacy silent cross-post suppression revokes its context and queued capture", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-silence-post-suppress-"));
 	const database = await Store.open(join(directory, "gateway.db"));
@@ -428,6 +452,158 @@ test("legacy silent cross-post suppression revokes its context and queued captur
 			const content = await readFile(join(root, path), "utf8");
 			expect(content).not.toContain(text);
 		}
+	} finally {
+		database.close();
+	}
+});
+
+test("legacy silent summon-mirror suppression quarantines a base-format random-ID open capture", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-silence-mirror-random-open-"));
+	const database = await Store.open(join(directory, "gateway.db"));
+	try {
+		const origin = { platform: "discord", kind: "channel", conversationId: "mirror-random-open-target" } as const;
+		const originKey = "discord/channel/mirror-random-open-target";
+		const deliveryId = "gw-sm-legacy-random-open";
+		const text = "[SILENT] openrandommirrormarker prose";
+		const intentId = crypto.randomUUID();
+		database.transaction((tx) => {
+			database.outbox.create(tx, {
+				deliveryId,
+				turnId: "legacy-mirror-open-turn",
+				originKey,
+				payloadJson: JSON.stringify({
+					deliveryId,
+					turnId: "legacy-mirror-open-turn",
+					origin,
+					role: "assistant",
+					text,
+					final: false,
+				}),
+			});
+			database.inbox.contextRecord(tx, {
+				messageId: `post/${deliveryId}`,
+				originKey,
+				authorName: "you (posted here from discord thread 111)",
+				body: text,
+			});
+			database.memory.createIntent(tx, {
+				id: intentId,
+				kind: "daily_capture",
+				payloadJson: JSON.stringify({
+					kind: "daily_capture",
+					originRefJson: JSON.stringify(origin),
+					userText: "(posted here from discord thread 111)",
+					replyText: text,
+				}),
+			});
+		});
+		expect(new DeliveryService(database).sweep(Date.now(), false, true).payloads).toHaveLength(0);
+		expect(database.outbox.get(deliveryId)?.state).toBe("expired");
+		expect(database.inbox.contextRowByMessage(originKey, `post/${deliveryId}`)).toBeUndefined();
+		const intent = database.memory.get(intentId);
+		expect(intent?.state).toBe("quarantined");
+		expect(intent?.quarantine_reason).toContain(`delivery_suppressed:${deliveryId}`);
+		expect(JSON.parse(intent!.payload_json)).toMatchObject({ deliveryId });
+		const queue = new MemoryClosureQueue(database, directory);
+		await queue.initialize();
+		expect(await searchMemory(memoryRoot(directory), "openrandommirrormarker", 10)).toEqual([]);
+		const root = memoryRoot(directory);
+		for (const path of await corpusEntries(root)) {
+			const content = await readFile(join(root, path), "utf8");
+			expect(content).not.toContain(text);
+		}
+	} finally {
+		database.close();
+	}
+});
+
+test("legacy silent summon-mirror suppression purges a base-format random-ID receipted capture", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-silence-mirror-random-receipted-"));
+	const database = await Store.open(join(directory, "gateway.db"));
+	try {
+		const origin = { platform: "discord", kind: "channel", conversationId: "mirror-random-receipted-target" } as const;
+		const originKey = "discord/channel/mirror-random-receipted-target";
+		const deliveryId = "gw-sm-legacy-random-receipted";
+		const text = "[SILENT] receiptedrandommirrormarker prose";
+		const intentId = crypto.randomUUID();
+		database.transaction((tx) => {
+			database.outbox.create(tx, {
+				deliveryId,
+				turnId: "legacy-mirror-receipted-turn",
+				originKey,
+				payloadJson: JSON.stringify({
+					deliveryId,
+					turnId: "legacy-mirror-receipted-turn",
+					origin,
+					role: "assistant",
+					text,
+					final: false,
+				}),
+			});
+			database.inbox.contextRecord(tx, {
+				messageId: `post/${deliveryId}`,
+				originKey,
+				authorName: "you (posted here from discord thread 111)",
+				body: text,
+			});
+			database.memory.createIntent(tx, {
+				id: intentId,
+				kind: "daily_capture",
+				payloadJson: JSON.stringify({
+					kind: "daily_capture",
+					originRefJson: JSON.stringify(origin),
+					userText: "(posted here from discord thread 111)",
+					replyText: text,
+				}),
+			});
+		});
+		const queue = new MemoryClosureQueue(database, directory);
+		await queue.initialize();
+		expect(database.memory.get(intentId)?.state).toBe("receipted");
+		expect(await searchMemory(memoryRoot(directory), "receiptedrandommirrormarker", 10)).not.toEqual([]);
+		expect(new DeliveryService(database).sweep(Date.now(), false, true).payloads).toHaveLength(0);
+		expect(database.outbox.get(deliveryId)?.state).toBe("expired");
+		expect(database.inbox.contextRowByMessage(originKey, `post/${deliveryId}`)).toBeUndefined();
+		const intent = database.memory.get(intentId);
+		expect(intent?.state).toBe("quarantined");
+		expect(intent?.quarantine_reason).toContain(`delivery_suppressed:${deliveryId}`);
+		expect(JSON.parse(intent!.payload_json)).toMatchObject({ deliveryId });
+		await queue.initialize();
+		expect(await searchMemory(memoryRoot(directory), "receiptedrandommirrormarker", 10)).toEqual([]);
+		const root = memoryRoot(directory);
+		for (const path of await corpusEntries(root)) {
+			const content = await readFile(join(root, path), "utf8");
+			expect(content).not.toContain(text);
+		}
+	} finally {
+		database.close();
+	}
+});
+
+test("suppressing a post with its own capture leaves an identical unlinked capture alone", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-silence-post-own-capture-"));
+	const database = await Store.open(join(directory, "gateway.db"));
+	try {
+		const text = "[SILENT] identical prose";
+		const payloadJson = JSON.stringify({
+			kind: "daily_capture",
+			originRefJson: JSON.stringify({ platform: "discord", kind: "channel", conversationId: "identical-target" }),
+			userText: "(posted here from discord thread 111)",
+			replyText: text,
+		});
+		const linked = database.transaction((tx) => {
+			for (const id of ["own-capture", "other-capture"])
+				database.memory.createIntent(tx, { id, kind: "daily_capture", payloadJson });
+			return database.memory.suppressDeliveryCaptures(tx, {
+				deliveryId: "gw-xp-identical",
+				primaryIntentId: "own-capture",
+				originKey: "discord/channel/identical-target",
+				text,
+			});
+		});
+		expect(linked).toEqual(["own-capture"]);
+		expect(database.memory.get("own-capture")?.state).toBe("quarantined");
+		expect(database.memory.get("other-capture")?.state).toBe("queued");
 	} finally {
 		database.close();
 	}

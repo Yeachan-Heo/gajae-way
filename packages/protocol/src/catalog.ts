@@ -2380,9 +2380,11 @@ const MARKDOWN_CODE = /```[\s\S]*?```|(`+)[^\n]*?\1/g;
  * A marker that LEADS the output is the same decision even when prose follows
  * it: the output is silent when `[SILENT]` / `[silent]` is the first
  * non-whitespace content and is followed by whitespace, a newline, or end,
- * including when leading bracketed control tokens precede it
- * ("[REPLY:id] [SILENT] prose"). A routine report posted this way reached a
- * chat room (live, 2026-12-30). The leading check runs on the original text,
+ * including when leading recognized control tokens precede it
+ * ("[REPLY:id] [SILENT] prose"). Arbitrary bracketed labels are prose, not
+ * control syntax: "[summary] [SILENT] this is the no-delivery token" explains
+ * the marker rather than opting out. A routine report posted this way reached
+ * a chat room (live, 2026-12-30). The leading check runs on the original text,
  * never on code-stripped text, so a marker inside or after markdown code
  * cannot be promoted to the leading position.
  *
@@ -2401,14 +2403,42 @@ const MARKDOWN_CODE = /```[\s\S]*?```|(`+)[^\n]*?\1/g;
  *     the marker was not the decision to stop) and is likewise delivered.
  */
 const SILENCE_MARKER = /\[(?:SILENT|silent)\]/;
-const LEADING_SILENCE_MARKER = /^(?:\s*\[[^[\]\n]*\])*\s*\[(?:SILENT|silent)\](?=\s|$)/;
+const LEADING_SILENCE_TOKEN = /^\[(?:SILENT|silent)\](?=\s|$)/;
+/**
+ * Bracketed tokens the protocol actually parses. A leading silence marker may
+ * follow these prefixes ("[REPLY:id] [SILENT] prose"), but never an ordinary
+ * bracketed label such as "[summary]".
+ */
+const RECOGNIZED_CONTROL_TOKEN =
+	/^\[(?:REPLY:[^\]\s]+|(?:REACT|UNREACT|POST|SEND|HANDOFF|WATCH|WAKE):[^\]\n]*|SILENT|silent|NO_REPLY|NO REPLY|SHUTUP|BREAK)\]/;
 const CLOSING_SILENCE_MARKER = /\[(?:SILENT|silent)\]\s*$/;
-const CONTROL_TOKENS_ONLY = /^(?:\s*\[[^[\]\n]*\])+\s*$/;
+
+export function hasLeadingSilenceMarker(text: string): boolean {
+	let rest = text.trimStart();
+	for (;;) {
+		if (LEADING_SILENCE_TOKEN.test(rest)) return true;
+		const control = RECOGNIZED_CONTROL_TOKEN.exec(rest);
+		if (!control) return false;
+		rest = rest.slice(control[0].length).trimStart();
+	}
+}
+
+function hasOnlyControlTokens(text: string): boolean {
+	let rest = text.trim();
+	let sawSilence = false;
+	while (rest.length > 0) {
+		const control = RECOGNIZED_CONTROL_TOKEN.exec(rest);
+		if (!control) return false;
+		if (SILENCE_MARKER.test(control[0])) sawSilence = true;
+		rest = rest.slice(control[0].length).trim();
+	}
+	return sawSilence;
+}
 
 export function containsSilenceToken(text: string): boolean {
-	if (LEADING_SILENCE_MARKER.test(text)) return true;
+	if (hasLeadingSilenceMarker(text)) return true;
 	const prose = text.replace(MARKDOWN_CODE, "");
-	return CLOSING_SILENCE_MARKER.test(prose) || (CONTROL_TOKENS_ONLY.test(prose) && SILENCE_MARKER.test(prose));
+	return CLOSING_SILENCE_MARKER.test(prose) || hasOnlyControlTokens(prose);
 }
 
 /**

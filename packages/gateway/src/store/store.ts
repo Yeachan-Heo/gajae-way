@@ -27,6 +27,17 @@ export const CONFIRMED_DELIVERY_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 // Superseded rows can be deleted aggressively without affecting recovery.
 export const ATTEMPT_UPDATE_RETENTION_MS = 60 * 60 * 1000; // 1 hour
 
+/** Rendered text carried by a delivery payload, or undefined when unreadable. */
+function deliveryPayloadText(row: { readonly payloadJson: string } | undefined): string | undefined {
+	if (!row) return undefined;
+	try {
+		const payload = JSON.parse(row.payloadJson) as { text?: unknown };
+		return typeof payload?.text === "string" ? payload.text : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 export interface RetentionSweepResult {
 	readonly deleted: Readonly<Record<string, number>>;
 	readonly more: boolean;
@@ -247,7 +258,12 @@ export class Store {
 			this.answers.releaseSilentDelivery(tx, deliveryId);
 			if (row && isPostDeliveryId(deliveryId)) {
 				this.inbox.suppressPostContext(tx, row.originKey, deliveryId);
-				this.memory.suppressDeliveryCapture(tx, deterministicPostMemoryIntentId(deliveryId), deliveryId);
+				this.memory.suppressDeliveryCaptures(tx, {
+					deliveryId,
+					primaryIntentId: deterministicPostMemoryIntentId(deliveryId),
+					originKey: row.originKey,
+					text: deliveryPayloadText(row),
+				});
 			}
 		}
 		return transitioned;
