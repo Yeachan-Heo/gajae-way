@@ -5721,34 +5721,52 @@ async function createInboundTurnLifecycle(
 	};
 	const handOffAll = async (handoffs: readonly HandoffReply[], heldRecords: readonly HandoffReply[] = []) => {
 		const heldSignatures = new Set(heldRecords.map((record) => JSON.stringify([record.target, record.note])));
-		const visibleHandoff = (handoff: HandoffReply, legacyHeld: boolean): HandoffReply | undefined => {
-			if (handoff.note.trim().length === 0) return handoff;
-			const whole = visibleWorkOutput(handoff.note);
-			if (whole === undefined) return undefined;
-			let note = whole;
-			if (legacyHeld) {
-				// Old persisted records may have same-target blocks joined with a blank
-				// line before per-block silence filtering existed. Revalidate blocks
-				// independently so a hidden block neither leaks nor drops a visible one.
-				const blocks = handoff.note.split(/\n{2,}/);
-				if (blocks.length > 1) {
-					const kept: string[] = [];
-					let filtered = false;
-					for (const block of blocks) {
-						const visible = visibleWorkOutput(block);
-						if (visible === undefined) filtered = true;
-						else {
-							if (visible !== block) filtered = true;
-							kept.push(visible);
-						}
-					}
-					if (filtered) {
-						if (kept.length === 0) return undefined;
-						note = kept.join("\n\n");
-					}
+		// Old persisted records may have same-target blocks joined with a blank line
+		// before per-block silence filtering existed. Revalidate blocks independently
+		// so a hidden block neither leaks nor drops a visible one.
+		const projectLegacyBlocks = (
+			blocks: readonly string[],
+		): { readonly filtered: boolean; readonly text: string | undefined } => {
+			const kept: string[] = [];
+			let filtered = false;
+			for (const block of blocks) {
+				const visible = visibleWorkOutput(block);
+				if (visible === undefined) filtered = true;
+				else {
+					if (visible !== block) filtered = true;
+					kept.push(visible);
 				}
 			}
-			return note === handoff.note ? handoff : { ...handoff, note };
+			if (!filtered) return { filtered: false, text: blocks.join("\n\n") };
+			return { filtered: true, text: kept.length === 0 ? undefined : kept.join("\n\n") };
+		};
+		const visibleHandoff = (handoff: HandoffReply, legacyHeld: boolean): HandoffReply | undefined => {
+			if (handoff.note.trim().length === 0) return handoff;
+			const blocks = legacyHeld ? handoff.note.split(/\n{2,}/) : undefined;
+			const whole = visibleWorkOutput(handoff.note);
+			if (whole !== undefined) {
+				let note = whole;
+				if (blocks && blocks.length > 1) {
+					const projection = projectLegacyBlocks(blocks);
+					if (projection.filtered) {
+						if (projection.text === undefined) return undefined;
+						note = projection.text;
+					}
+				}
+				return note === handoff.note ? handoff : { ...handoff, note };
+			}
+			// The whole note is silent. In a legacy record merged across blank lines, a
+			// silent leading block must not discard separately authored visible blocks.
+			// A closing silence marker with a visible leading block (for example
+			// "Nothing to add.\n\n[SILENT]") still suppresses entirely; a silent
+			// leading block instead opens the merged blocks for per-block salvage.
+			if (!blocks || blocks.length <= 1) return undefined;
+			if (visibleWorkOutput(blocks[0] ?? "") !== undefined) return undefined;
+			const projection = projectLegacyBlocks(blocks);
+			if (projection.text === undefined) return undefined;
+			const projected = visibleWorkOutput(projection.text);
+			if (projected === undefined) return undefined;
+			return projected === handoff.note ? handoff : { ...handoff, note: projected };
 		};
 		const visible: HandoffReply[] = [];
 		const silent: HandoffReply[] = [];

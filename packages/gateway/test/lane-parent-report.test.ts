@@ -491,6 +491,16 @@ test("a persisted pre-upgrade silent HANDOFF is revalidated per block after rest
 		kind: "channel",
 		conversationId: "pre-upgrade-silent-handoff-reverse",
 	};
+	const shipTarget: OriginRef = {
+		platform: "discord",
+		kind: "channel",
+		conversationId: "pre-upgrade-silent-handoff-ship",
+	};
+	const silentTarget: OriginRef = {
+		platform: "discord",
+		kind: "channel",
+		conversationId: "pre-upgrade-silent-handoff-silent",
+	};
 	const f = await fixture({
 		ownerTarget: origin,
 		channels: { "pre-upgrade-silent-handoff-source": { engagement: "open" as const, audience: "all" as const } },
@@ -500,6 +510,9 @@ test("a persisted pre-upgrade silent HANDOFF is revalidated per block after rest
 		{ target: originKey(allTarget), note: "[SILENT] private handoff note" },
 		{ target: originKey(allTarget), note: "Nothing to add.\n\n[SILENT]" },
 		{ target: originKey(allTarget), note: "[SILENT] hidden\n\nvisible prose" },
+		{ target: originKey(shipTarget), note: "[SILENT] private note\n\nShip PR 123" },
+		{ target: originKey(silentTarget), note: "[SILENT] private handoff note" },
+		{ target: originKey(silentTarget), note: "[SILENT] hidden\n\n[SILENT] also hidden" },
 		{
 			target: originKey(forwardTarget),
 			note: "visible forward A\n\n[SILENT] hidden second\n[BREAK]\nvisible forward B",
@@ -574,12 +587,12 @@ test("a persisted pre-upgrade silent HANDOFF is revalidated per block after rest
 	);
 	const handoffSends = await eventually(
 		() => restartedPort.sends,
-		(sends) => sends.filter((send) => send.text.includes("[Handoff note from the source session]")).length === 2,
+		(sends) => sends.filter((send) => send.text.includes("[Handoff note from the source session]")).length === 4,
 		"visible held handoff sends",
 	);
 	expect(
 		reopened.inbox.messageRow(handoffMessageId(sourceKey, messageId, originKey(allTarget)), originKey(allTarget)),
-	).toBeUndefined();
+	).toBeDefined();
 	expect(
 		reopened.inbox.messageRow(
 			handoffMessageId(sourceKey, messageId, originKey(forwardTarget)),
@@ -592,8 +605,20 @@ test("a persisted pre-upgrade silent HANDOFF is revalidated per block after rest
 			originKey(reverseTarget),
 		),
 	).toBeDefined();
+	expect(
+		reopened.inbox.messageRow(handoffMessageId(sourceKey, messageId, originKey(shipTarget)), originKey(shipTarget)),
+	).toBeDefined();
+	expect(
+		reopened.inbox.messageRow(handoffMessageId(sourceKey, messageId, originKey(silentTarget)), originKey(silentTarget)),
+	).toBeUndefined();
 	const deliveredHandoffs = handoffSends.filter((send) => send.text.includes("[Handoff note from the source session]"));
-	expect(deliveredHandoffs).toHaveLength(2);
+	expect(deliveredHandoffs).toHaveLength(4);
+	const allSend = deliveredHandoffs.find((send) => send.text.includes("visible prose"));
+	expect(allSend?.text).not.toContain("private handoff note");
+	expect(allSend?.text).not.toContain("Nothing to add.");
+	const shipSend = deliveredHandoffs.find((send) => send.text.includes("Ship PR 123"));
+	expect(shipSend).toBeDefined();
+	expect(shipSend?.text).not.toContain("private note");
 	const forwardSend = deliveredHandoffs.find((send) => send.text.includes("visible forward A"));
 	expect(forwardSend?.text).toContain("visible forward B");
 	const reverseSend = deliveredHandoffs.find((send) => send.text.includes("visible reverse A"));
@@ -601,6 +626,7 @@ test("a persisted pre-upgrade silent HANDOFF is revalidated per block after rest
 	for (const send of deliveredHandoffs) {
 		expect(send.text).not.toContain("hidden first");
 		expect(send.text).not.toContain("hidden second");
+		expect(send.text).not.toContain("also hidden");
 		expect(send.text).not.toContain("[SILENT]");
 		restartedPort.complete(send.opRef, "[SILENT]");
 		await eventually(
