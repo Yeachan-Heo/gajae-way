@@ -181,12 +181,21 @@ export function claudeTurnAdapter(config: ClaudeEngineConfig): CliTurnAdapter {
 		engine: "claude",
 		transport: "per-turn",
 		alwaysReportsResult: true,
+		// Conversations started before `--setting-sources user` may carry repository
+		// instructions in their transcripts, so only conversations stamped under this
+		// policy are eligible for `--resume`.
+		conversationPolicyVersion: "user-settings-only-1",
 		buildArgs(launch) {
 			// `--verbose` is required by stream-json output. Turns run unattended, so
 			// permission checks are skipped; a prompt that survives that (an explicit
 			// `ask` rule) is denied instead of awaited.
 			const args = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"];
 			args.push("--dangerously-skip-permissions", "--permission-prompts", "none");
+			// Turns run in an untrusted repository worktree: load only the operator's
+			// user settings, never project or project-local settings from the working
+			// directory or --add-dir directories (hooks, .mcp.json servers, plugins,
+			// and project CLAUDE.md/rules).
+			args.push("--setting-sources", "user");
 			if (launch.conversationId) args.push("--resume", launch.conversationId);
 			if (launch.model) args.push("--model", launch.model);
 			if (launch.effort) args.push("--effort", launch.effort);
