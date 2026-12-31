@@ -93,4 +93,24 @@ describe("profile v1 freeze", () => {
 			expect(rejected.detail).toContain("monitor.canonical-repository");
 		}
 	});
+
+	test("monitor pre-author check is advertised and fenced by negotiation", () => {
+		expect(CAPABILITIES as readonly string[]).toContain("monitor.pre-author-check");
+		const accepted = negotiate({
+			supportedVersions: [PROFILE_VERSION],
+			requiredCapabilities: ["monitor.pre-author-check"],
+		});
+		expect(accepted.ok).toBe(true);
+		if (accepted.ok) expect(accepted.negotiated.capabilities).toContain("monitor.pre-author-check");
+		const rejected = negotiate(
+			{ supportedVersions: [PROFILE_VERSION], requiredCapabilities: ["monitor.pre-author-check"] },
+			SUPPORTED_PROFILE_VERSIONS,
+			["gateway.core", "chat.loopback"],
+		);
+		expect(rejected.ok).toBe(false);
+		if (!rejected.ok) {
+			expect(rejected.code).toBe("missing_required_capability");
+			expect(rejected.detail).toContain("monitor.pre-author-check");
+		}
+	});
 });

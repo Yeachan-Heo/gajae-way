@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -6,9 +7,12 @@ import type { GatewayConfig } from "../src/config";
 import { DeliveryService } from "../src/delivery/delivery";
 import {
 	evaluateScriptPreAuthorCheck,
+	preAuthorProofKey,
 	preAuthorStateKey,
+	readPreAuthorEventProof,
 	readPreAuthorState,
 	recordPreAuthorSettlement,
+	savePreAuthorEventProof,
 } from "../src/monitors/pre-author-check";
 import { MONITOR_AUTHORING_HEADER, MonitorPropagator } from "../src/monitors/propagate";
 import { MonitorRegistry, validateSpec } from "../src/monitors/registry";
@@ -382,7 +386,7 @@ esac`,
 			"2026-12-31T00:01:00.000Z",
 		);
 		expect(retry.kind).toBe("admit");
-		if (retry.kind !== "admit") throw new Error("expected admit on retry");
+		if (retry.kind !== "admit" || retry.outcome !== "changed") throw new Error("expected changed admit on retry");
 
 		// While the retry event is open (admitted), an identical observation hits unresolved_backlog.
 		const retryEventId = crypto.randomUUID();
@@ -394,6 +398,7 @@ esac`,
 				payloadJson: JSON.stringify(retry.payload),
 				firedAt: "2026-12-31T00:01:00.000Z",
 			});
+			savePreAuthorEventProof(db.core, retryEventId, retry.proof);
 		});
 		const whileOpen = registry.evaluateScriptPreAuthor(
 			monitor.monitorId,
@@ -425,22 +430,35 @@ esac`,
 		expect(skipped.kind).toBe("unchanged");
 		expect(db.monitors.preAuthorDiagnostic(monitor.monitorId)?.skippedTotal).toBe(1);
 
-		// Updating the monitor instruction invalidates processedRevision and bumps epoch.
-		const stalePayloadJson = JSON.stringify(retry.payload);
+		// Updating the monitor instruction invalidates processedRevision, bumps epoch, and clears pending proofs.
+		const pendingStaleEventId = crypto.randomUUID();
+		savePreAuthorEventProof(db.core, pendingStaleEventId, retry.proof);
 		registry.update({ monitorId: monitor.monitorId, instruction: "Updated triage instruction" });
 		expect(db.monitors.preAuthorDiagnostic(monitor.monitorId)?.processedRevision).toBeUndefined();
 		expect(readPreAuthorState(db.core, monitor.monitorId).epoch).toBe(1);
+		expect(readPreAuthorEventProof(db.core, monitor.monitorId, pendingStaleEventId)).toBeUndefined();
 
 		// A stale settlement from epoch 0 cannot re-populate processedRevision in epoch 1.
+		const staleEventId = "stale-evt";
+		savePreAuthorEventProof(db.core, staleEventId, retry.proof);
+		const currentFingerprint = db.monitors.preAuthorConfigFingerprint(monitor.monitorId);
 		const staleCommitted = db.transaction(() =>
-			recordPreAuthorSettlement(db.core, monitor.monitorId, "stale-evt", stalePayloadJson, "2026-12-31T00:02:30.000Z"),
+			recordPreAuthorSettlement(
+				db.core,
+				monitor.monitorId,
+				staleEventId,
+				currentFingerprint,
+				"2026-12-31T00:02:30.000Z",
+			),
 		);
 		expect(staleCommitted).toBe(false);
 		expect(db.monitors.preAuthorDiagnostic(monitor.monitorId)?.processedRevision).toBeUndefined();
 
-		// Removing the monitor cleans up its pre-author metadata.
+		// Removing the monitor cleans up its pre-author metadata and any proof records.
+		savePreAuthorEventProof(db.core, "cleanup-evt", retry.proof);
 		expect(registry.remove(monitor.monitorId)).toBe(true);
 		expect(db.core.metaGet(preAuthorStateKey(monitor.monitorId))).toBeUndefined();
+		expect(db.core.metaGet(preAuthorProofKey(monitor.monitorId, "cleanup-evt"))).toBeUndefined();
 	});
 
 	test("persists preAuthor diagnostics across restart and exposes them via monitor.inspect", async () => {
@@ -469,7 +487,7 @@ esac`,
 			"2026-12-31T01:00:00.000Z",
 		);
 		expect(first.kind).toBe("admit");
-		if (first.kind !== "admit") throw new Error("expected admit");
+		if (first.kind !== "admit" || first.outcome !== "changed") throw new Error("expected changed admit");
 		const eventId = crypto.randomUUID();
 		db.transaction((tx) => {
 			db.monitors.eventCreate(tx, {
@@ -479,6 +497,7 @@ esac`,
 				payloadJson: JSON.stringify(first.payload),
 				firedAt: "2026-12-31T01:00:00.000Z",
 			});
+			savePreAuthorEventProof(db.core, eventId, first.proof);
 			db.monitors.eventUpdate(tx, eventId, "authored_no_delivery");
 		});
 		const second = reg1.evaluateScriptPreAuthor(
@@ -489,6 +508,8 @@ esac`,
 			"2026-12-31T01:01:00.000Z",
 		);
 		expect(second.kind).toBe("unchanged");
+		// Pause before reopening so the restarted server does not race an extra tick before monitor.inspect.
+		reg1.update({ monitorId: monitor.monitorId, enabled: false });
 		db.close();
 
 		// Reopen store after simulated restart and inspect over Unix socket RPC.
@@ -552,15 +573,20 @@ esac`,
 	});
 
 	test("evaluator rejects truncated output, control chars, and every blocker flag without skipping", () => {
+		const monitorId = "monitor-unit";
+		const configFingerprint = "fp-1";
 		const settledState = {
 			epoch: 0,
 			lastAdmittedSequence: 1,
+			configFingerprint,
 			processedSequence: 1,
 			processedRevision: "rev-1",
 			skippedTotal: 0,
 		};
 		const ok = { exitCode: 0, expired: false, truncated: false };
 		const truncated = evaluateScriptPreAuthorCheck(
+			monitorId,
+			configFingerprint,
 			completeObservation("rev-1"),
 			false,
 			{ exitCode: 0, expired: false, truncated: true },
@@ -579,6 +605,8 @@ esac`,
 			[{ coverageGap: true }, "coverage_gap"],
 		] as const) {
 			const res = evaluateScriptPreAuthorCheck(
+				monitorId,
+				configFingerprint,
 				completeObservation("rev-1", overrides),
 				true,
 				ok,
@@ -589,11 +617,14 @@ esac`,
 			expect(res.kind).toBe("admit");
 			if (res.kind === "admit") {
 				expect(res.outcome).toBe("fallback");
+				expect("proof" in res).toBe(false);
 				expect((res.payload.preAuthorCheck as { reason?: string }).reason).toBe(expectedReason);
 			}
 		}
 
 		const controlChar = evaluateScriptPreAuthorCheck(
+			monitorId,
+			configFingerprint,
 			JSON.stringify({
 				kind: "complete",
 				revision: "rev\n1",
@@ -648,14 +679,24 @@ esac`,
 		);
 		expect(first.kind).toBe("admit");
 		expect(second.kind).toBe("admit");
-		if (first.kind !== "admit" || second.kind !== "admit") throw new Error("expected admit");
+		if (
+			first.kind !== "admit" ||
+			first.outcome !== "changed" ||
+			second.kind !== "admit" ||
+			second.outcome !== "changed"
+		)
+			throw new Error("expected changed admits");
+
+		savePreAuthorEventProof(db.core, "event-rev-1", first.proof);
+		savePreAuthorEventProof(db.core, "event-rev-2", second.proof);
+		const currentFingerprint = db.monitors.preAuthorConfigFingerprint(monitor.monitorId);
 
 		const settledSecond = db.transaction(() =>
 			recordPreAuthorSettlement(
 				db.core,
 				monitor.monitorId,
 				"event-rev-2",
-				JSON.stringify(second.payload),
+				currentFingerprint,
 				"2026-12-31T00:00:02.000Z",
 			),
 		);
@@ -667,7 +708,7 @@ esac`,
 				db.core,
 				monitor.monitorId,
 				"event-rev-1",
-				JSON.stringify(first.payload),
+				currentFingerprint,
 				"2026-12-31T00:00:03.000Z",
 			),
 		);
@@ -702,6 +743,10 @@ esac`,
 				submitted++;
 				return crypto.randomUUID();
 			},
+			submitPreAuthor: () => {
+				submitted++;
+				return crypto.randomUUID();
+			},
 		} as unknown as MonitorPropagator;
 		const runtime = new MonitorRuntime(config, registry, propagator);
 
@@ -713,4 +758,380 @@ esac`,
 		expect(submitted).toBe(0);
 		expect(db.monitors.preAuthorDiagnostic(monitor.monitorId)).toBeUndefined();
 	});
+
+	test("monitor.test rejects reserved preAuthorCheck and forged payloads cannot poison the checkpoint", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-precheck-poison-"));
+		const scriptRoot = await mkdtemp(join(tmpdir(), "gajaeway-precheck-poison-scripts-"));
+		tempDirs.push(home, scriptRoot);
+
+		const scriptPath = await makeTempScript(scriptRoot, "check.sh", `printf '%s' '${completeObservation("rev-real")}'`);
+		const config = makeConfig(home, scriptRoot);
+		const db = await Store.open(config.dbPath);
+		initializeTestBrokerAuthority(db, config.gjc.agentDir);
+		const sessionPort = sessionPortFromResponder({
+			bind: (key, epoch) => `${key}-session-${epoch}`,
+			respond: async () => "[SILENT]",
+		});
+		attachTestBrokerOwnership(db, sessionPort, config.gjc.agentDir);
+		const registry = new MonitorRegistry(db);
+		const monitor = registry.add({
+			name: "poison-guard",
+			trigger: { kind: "script", command: [scriptPath], intervalMs: 60_000, preAuthorCheck: "json-v1" },
+			eventTypes: ["source.changed"],
+			publication: { kind: "none" },
+			enabled: false,
+		});
+
+		const server: GatewayServer = await startUnixServer({
+			config,
+			database: db,
+			sessionPort,
+			onStop: () => db.close(),
+		});
+		let socket: Awaited<ReturnType<typeof Bun.connect>> | undefined;
+		activeStops.push(async () => {
+			socket?.end();
+			await server.stop();
+		});
+
+		const frames: Array<Record<string, unknown>> = [];
+		let buffered = "";
+		socket = await Bun.connect({
+			unix: config.socketPath,
+			socket: {
+				data(_s, data) {
+					buffered += Buffer.from(data).toString("utf8");
+					const lines = buffered.split("\n");
+					buffered = lines.pop() ?? "";
+					for (const line of lines) if (line) frames.push(JSON.parse(line));
+				},
+			},
+		});
+		socket.write(`${JSON.stringify({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } })}\n`);
+		await waitFor(() => frames.find((frame) => frame.type === "negotiated"), "negotiation");
+
+		const forgedReqId = crypto.randomUUID();
+		socket.write(
+			`${JSON.stringify({
+				v: "0.1",
+				type: "request",
+				id: forgedReqId,
+				verb: "monitor.test",
+				params: {
+					monitorId: monitor.monitorId,
+					payload: {
+						preAuthorCheck: {
+							version: "json-v1",
+							outcome: "changed",
+							epoch: 0,
+							sequence: Number.MAX_SAFE_INTEGER,
+							revision: "rev-forged",
+							proofRef: "fake",
+						},
+					},
+				},
+			})}\n`,
+		);
+		const forgedRes = await waitFor(() => frames.find((frame) => frame.id === forgedReqId), "forged monitor.test");
+		expect(forgedRes.type).toBe("error");
+		expect((forgedRes.error as { code?: string }).code).toBe("invalid_params");
+
+		registry.update({ monitorId: monitor.monitorId, enabled: true });
+		const normalReqId = crypto.randomUUID();
+		socket.write(
+			`${JSON.stringify({
+				v: "0.1",
+				type: "request",
+				id: normalReqId,
+				verb: "monitor.test",
+				params: { monitorId: monitor.monitorId, payload: { manual: true } },
+			})}\n`,
+		);
+		const normalRes = await waitFor(() => frames.find((frame) => frame.id === normalReqId), "normal monitor.test");
+		expect(normalRes.type).toBe("response");
+		const normalEventId = (normalRes.result as { eventId: string }).eventId;
+		db.transaction((tx) => {
+			db.monitors.eventUpdate(tx, normalEventId, "authored_no_delivery");
+		});
+		expect(db.monitors.preAuthorDiagnostic(monitor.monitorId)).toBeUndefined();
+
+		// Even a forged payload written directly to monitor_events without a gateway-issued proof cannot advance state.
+		const forgedEventId = crypto.randomUUID();
+		db.transaction((tx) => {
+			db.monitors.eventCreate(tx, {
+				eventId: forgedEventId,
+				monitorId: monitor.monitorId,
+				eventType: "source.changed",
+				payloadJson: JSON.stringify({
+					preAuthorCheck: {
+						version: "json-v1",
+						outcome: "changed",
+						epoch: 0,
+						sequence: Number.MAX_SAFE_INTEGER,
+						revision: "rev-forged",
+						proofRef: "fake",
+					},
+				}),
+				firedAt: "2026-12-31T02:00:00.000Z",
+			});
+			db.monitors.eventUpdate(tx, forgedEventId, "delivered");
+		});
+		expect(readPreAuthorState(db.core, monitor.monitorId).processedSequence).toBeUndefined();
+		expect(readPreAuthorState(db.core, monitor.monitorId).processedRevision).toBeUndefined();
+
+		// A genuine observation still admits and settles normally.
+		const real = registry.evaluateScriptPreAuthor(
+			monitor.monitorId,
+			completeObservation("rev-real"),
+			true,
+			{ exitCode: 0, expired: false, truncated: false },
+			"2026-12-31T02:01:00.000Z",
+		);
+		expect(real.kind).toBe("admit");
+		if (real.kind !== "admit" || real.outcome !== "changed") throw new Error("expected changed admit");
+		const realEventId = crypto.randomUUID();
+		db.transaction((tx) => {
+			db.monitors.eventCreate(tx, {
+				eventId: realEventId,
+				monitorId: monitor.monitorId,
+				eventType: "source.changed",
+				payloadJson: JSON.stringify(real.payload),
+				firedAt: "2026-12-31T02:01:00.000Z",
+			});
+			savePreAuthorEventProof(db.core, realEventId, real.proof);
+			db.monitors.eventUpdate(tx, realEventId, "delivered");
+		});
+		expect(readPreAuthorState(db.core, monitor.monitorId).processedRevision).toBe("rev-real");
+		expect(readPreAuthorState(db.core, monitor.monitorId).processedSequence).toBe(1);
+	});
+
+	test("base-version monitor edits invalidate stale checkpoints on evaluation and startup reconcile", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-precheck-crossver-"));
+		const scriptRoot = await mkdtemp(join(tmpdir(), "gajaeway-precheck-crossver-scripts-"));
+		tempDirs.push(home, scriptRoot);
+
+		const scriptPath = await makeTempScript(scriptRoot, "check.sh", `printf '%s' '${completeObservation("rev-42")}'`);
+		const config = makeConfig(home, scriptRoot);
+
+		// Part A: instruction edit leaves monitor_pre_author:* untouched, fails open on evaluation.
+		let db = await Store.open(config.dbPath);
+		const reg1 = new MonitorRegistry(db);
+		const monitor = reg1.add({
+			name: "crossver-instruction",
+			trigger: { kind: "script", command: [scriptPath], intervalMs: 60_000, preAuthorCheck: "json-v1" },
+			eventTypes: ["source.changed"],
+			instruction: "Instruction I0",
+			publication: { kind: "none" },
+			enabled: false,
+		});
+		const first = reg1.evaluateScriptPreAuthor(
+			monitor.monitorId,
+			completeObservation("rev-42"),
+			true,
+			{ exitCode: 0, expired: false, truncated: false },
+			"2026-12-31T03:00:00.000Z",
+		);
+		expect(first.kind).toBe("admit");
+		if (first.kind !== "admit" || first.outcome !== "changed") throw new Error("expected changed admit");
+		const firstEventId = crypto.randomUUID();
+		db.transaction((tx) => {
+			db.monitors.eventCreate(tx, {
+				eventId: firstEventId,
+				monitorId: monitor.monitorId,
+				eventType: "source.changed",
+				payloadJson: JSON.stringify(first.payload),
+				firedAt: "2026-12-31T03:00:00.000Z",
+			});
+			savePreAuthorEventProof(db.core, firstEventId, first.proof);
+			db.monitors.eventUpdate(tx, firstEventId, "authored_no_delivery");
+		});
+		// Leave a pending proof in meta to verify reconcile cleans it up too.
+		const staleProofId = crypto.randomUUID();
+		savePreAuthorEventProof(db.core, staleProofId, first.proof);
+		expect(db.monitors.preAuthorDiagnostic(monitor.monitorId)?.processedRevision).toBe("rev-42");
+		db.close();
+
+		// Simulate a base-version instruction update directly in SQLite (no pre-author meta touch).
+		const rawDb = new Database(config.dbPath);
+		rawDb.prepare("UPDATE monitors SET instruction = ? WHERE monitor_id = ?").run("Instruction I1", monitor.monitorId);
+		rawDb.close();
+
+		db = await Store.open(config.dbPath);
+		const reg2 = new MonitorRegistry(db);
+		expect(db.monitors.preAuthorDiagnostic(monitor.monitorId)?.processedRevision).toBeUndefined();
+		const afterEdit = reg2.evaluateScriptPreAuthor(
+			monitor.monitorId,
+			completeObservation("rev-42"),
+			true,
+			{ exitCode: 0, expired: false, truncated: false },
+			"2026-12-31T03:01:00.000Z",
+		);
+		expect(afterEdit.kind).toBe("admit");
+		if (afterEdit.kind === "admit") expect(afterEdit.outcome).toBe("changed");
+		expect(readPreAuthorState(db.core, monitor.monitorId).epoch).toBe(1);
+		expect(readPreAuthorEventProof(db.core, monitor.monitorId, staleProofId)).toBeUndefined();
+
+		// Part B: startup reconcile invalidates stale state after another base-version instruction edit.
+		if (afterEdit.kind !== "admit" || afterEdit.outcome !== "changed") throw new Error("expected changed admit");
+		const secondEventId = crypto.randomUUID();
+		db.transaction((tx) => {
+			db.monitors.eventCreate(tx, {
+				eventId: secondEventId,
+				monitorId: monitor.monitorId,
+				eventType: "source.changed",
+				payloadJson: JSON.stringify(afterEdit.payload),
+				firedAt: "2026-12-31T03:01:00.000Z",
+			});
+			savePreAuthorEventProof(db.core, secondEventId, afterEdit.proof);
+			db.monitors.eventUpdate(tx, secondEventId, "authored_no_delivery");
+		});
+		const staleProofId2 = crypto.randomUUID();
+		savePreAuthorEventProof(db.core, staleProofId2, afterEdit.proof);
+		const removedTriggerMonitor = reg2.add({
+			name: "crossver-remove-precheck",
+			trigger: { kind: "script", command: [scriptPath], intervalMs: 60_000, preAuthorCheck: "json-v1" },
+			eventTypes: ["source.changed"],
+			publication: { kind: "none" },
+			enabled: false,
+		});
+		const removedEval = reg2.evaluateScriptPreAuthor(
+			removedTriggerMonitor.monitorId,
+			completeObservation("rev-99"),
+			true,
+			{ exitCode: 0, expired: false, truncated: false },
+			"2026-12-31T03:02:00.000Z",
+		);
+		if (removedEval.kind !== "admit" || removedEval.outcome !== "changed") throw new Error("expected changed admit");
+		const removedProofId = crypto.randomUUID();
+		savePreAuthorEventProof(db.core, removedProofId, removedEval.proof);
+		db.close();
+
+		const rawDb2 = new Database(config.dbPath);
+		rawDb2.prepare("UPDATE monitors SET instruction = ? WHERE monitor_id = ?").run("Instruction I2", monitor.monitorId);
+		rawDb2
+			.prepare("UPDATE monitors SET trigger_json = ? WHERE monitor_id = ?")
+			.run(
+				JSON.stringify({ kind: "script", command: [scriptPath], intervalMs: 60_000 }),
+				removedTriggerMonitor.monitorId,
+			);
+		rawDb2.close();
+
+		db = await Store.open(config.dbPath);
+		activeStops.push(() => db.close());
+		const reg3 = new MonitorRegistry(db);
+		const runtime = new MonitorRuntime(config, reg3, {
+			submit: () => crypto.randomUUID(),
+			submitPreAuthor: () => crypto.randomUUID(),
+		} as unknown as MonitorPropagator);
+		activeStops.push(() => runtime.stop());
+		await runtime.start();
+
+		expect(readPreAuthorState(db.core, monitor.monitorId).epoch).toBe(2);
+		expect(readPreAuthorState(db.core, monitor.monitorId).processedRevision).toBeUndefined();
+		expect(readPreAuthorEventProof(db.core, monitor.monitorId, staleProofId2)).toBeUndefined();
+		expect(db.core.metaGet(preAuthorStateKey(removedTriggerMonitor.monitorId))).toBeUndefined();
+		expect(db.core.metaGet(preAuthorProofKey(removedTriggerMonitor.monitorId, removedProofId))).toBeUndefined();
+	});
+
+	test("settled blocker fallback does not advance processedRevision; clearing blocker with same revision admits changed", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-precheck-blocker-"));
+		const scriptRoot = await mkdtemp(join(tmpdir(), "gajaeway-precheck-blocker-scripts-"));
+		tempDirs.push(home, scriptRoot);
+
+		const modeFile = join(home, "mode");
+		await writeFile(modeFile, "blocked", "utf8");
+		const scriptPath = await makeTempScript(
+			scriptRoot,
+			"probe.sh",
+			`IFS= read -r mode < "${modeFile}"
+case "$mode" in
+  blocked) printf '%s' '${completeObservation("rev-blocked", { pendingDecision: true })}' ;;
+  clear) printf '%s' '${completeObservation("rev-blocked")}' ;;
+esac`,
+		);
+
+		const config = makeConfig(home, scriptRoot);
+		const db = await Store.open(config.dbPath);
+		activeStops.push(() => db.close());
+
+		const outcomes: Array<string | undefined> = [];
+		let authorCalls = 0;
+		const sessionPort = sessionPortFromResponder({
+			bind: (key, epoch) => `${key}-session-${epoch}`,
+			respond: async (_sessionId, text) => {
+				if (!text.startsWith(MONITOR_AUTHORING_HEADER)) return "[SILENT]";
+				authorCalls++;
+				const match = text.match(/\[.*\]$/s);
+				if (!match) throw new Error("missing event payload array");
+				const events = JSON.parse(match[0]) as Array<{
+					eventId: string;
+					payload: { preAuthorCheck?: { outcome?: string } };
+				}>;
+				for (const event of events) outcomes.push(event.payload.preAuthorCheck?.outcome);
+				return JSON.stringify(
+					events.map(({ eventId }) => ({
+						eventId,
+						note: "Checked source; no action needed.",
+						deliver: false,
+					})),
+				);
+			},
+		});
+		attachTestBrokerOwnership(db, sessionPort, config.gjc.agentDir);
+
+		const registry = new MonitorRegistry(db);
+		const monitor = registry.add({
+			name: "blocker-watch",
+			trigger: { kind: "script", command: [scriptPath], intervalMs: 50, preAuthorCheck: "json-v1" },
+			eventTypes: ["source.changed"],
+			burstPolicy: "serialize",
+			overlap: "skip",
+			publication: { kind: "none" },
+		});
+		const propagator = new MonitorPropagator({
+			database: db,
+			registry,
+			sessionPort,
+			memory: { enqueue: () => "intent", enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(db),
+			emit: () => {},
+		});
+		const runtime = new MonitorRuntime(config, registry, propagator, { scriptTimeoutMs: 500 });
+		activeStops.push(async () => {
+			await runtime.stop();
+			await propagator.drain();
+			propagator.dispose();
+		});
+
+		await runtime.start();
+		await waitFor(
+			() => (authorCalls >= 1 && !db.monitors.hasOpenEvents(monitor.monitorId) ? true : undefined),
+			"blocked fallback settled",
+		);
+		expect(outcomes[0]).toBe("fallback");
+		expect(db.monitors.preAuthorDiagnostic(monitor.monitorId)?.processedRevision).toBeUndefined();
+		expect(
+			db.core.metaKeysInRange(
+				`monitor_pre_author_proof:${monitor.monitorId}:`,
+				`monitor_pre_author_proof:${monitor.monitorId}:\uffff`,
+			),
+		).toEqual([]);
+
+		// Clearing the blocker with the exact same revision MUST admit as changed and author again.
+		const beforeClear = authorCalls;
+		await writeFile(modeFile, "clear", "utf8");
+		await waitFor(
+			() =>
+				db.monitors.preAuthorDiagnostic(monitor.monitorId)?.processedRevision === "rev-blocked" ? true : undefined,
+			"cleared same-revision changed settled",
+		);
+		expect(authorCalls).toBeGreaterThan(beforeClear);
+		expect(outcomes).toContain("changed");
+
+		// Now subsequent ticks with rev-blocked skip as unchanged.
+		await waitFor(
+			() => ((db.monitors.preAuthorDiagnostic(monitor.monitorId)?.skippedTotal ?? 0) >= 1 ? true : undefined),
+			"skip after changed settled",
+		);
+	}, 15_000);
 });

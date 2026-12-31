@@ -36,10 +36,14 @@ import type { Store, WriteTx } from "../store";
 import type { MonitorCronState } from "../store/groups/monitors";
 import { coverageEnabledKey, coverageInterval } from "../store/monitor-coverage";
 import {
+	clearPreAuthorEventProofs,
 	evaluateScriptPreAuthorCheck,
 	invalidatePreAuthorState,
+	PRE_AUTHOR_META_PREFIX,
+	PRE_AUTHOR_PROOF_META_PREFIX,
 	type PreAuthorEvaluation,
 	preAuthorStateKey,
+	readPreAuthorEventProof,
 	readPreAuthorState,
 	savePreAuthorState,
 } from "./pre-author-check";
@@ -667,6 +671,7 @@ export class MonitorRegistry {
 					watcherStatesChanged = true;
 				}
 			}
+			const beforeFingerprint = this.#database.monitors.preAuthorConfigFingerprint(current.monitorId);
 			const persisted = this.#database.monitors.update(tx, {
 				id: current.monitorId,
 				name: updated.name,
@@ -705,19 +710,15 @@ export class MonitorRegistry {
 				);
 			if (watcherStatesChanged)
 				this.#database.core.metaSet(monitorWatcherMetaKey(current.monitorId), JSON.stringify(nextWatcherStates));
-			const hasPreAuthor = updated.trigger.kind === "script" && updated.trigger.preAuthorCheck !== undefined;
-			if (!hasPreAuthor) {
+			const afterFingerprint = this.#database.monitors.preAuthorConfigFingerprint(current.monitorId);
+			if (!afterFingerprint) {
 				this.#database.core.metaDelete(preAuthorStateKey(current.monitorId));
+				clearPreAuthorEventProofs(this.#database.core, current.monitorId);
 			} else if (
-				!isDeepStrictEqual(current.trigger, updated.trigger) ||
-				current.instruction !== updated.instruction ||
-				!isDeepStrictEqual(current.eventTypes, updated.eventTypes) ||
-				!isDeepStrictEqual(current.procedureFiles, updated.procedureFiles) ||
-				!isDeepStrictEqual(current.publication, updated.publication) ||
-				!isDeepStrictEqual(current.channelTarget, updated.channelTarget) ||
-				current.changeOnlyPolicy !== updated.changeOnlyPolicy
+				beforeFingerprint !== afterFingerprint &&
+				this.#database.core.metaGet(preAuthorStateKey(current.monitorId)) !== undefined
 			) {
-				invalidatePreAuthorState(this.#database.core, current.monitorId);
+				invalidatePreAuthorState(this.#database.core, current.monitorId, afterFingerprint);
 			}
 			if (options.pendingSessionReset)
 				this.#database.core.metaSet(monitorPendingSessionResetKey(current.monitorId), "true");
@@ -746,6 +747,7 @@ export class MonitorRegistry {
 			this.#database.core.metaDelete(monitorCanonicalRepositoryProvenanceMetaKey(monitorId));
 			this.#database.core.metaDelete(monitorPendingSessionResetKey(monitorId));
 			this.#database.core.metaDelete(preAuthorStateKey(monitorId));
+			clearPreAuthorEventProofs(this.#database.core, monitorId);
 			// Roll intents expire with the monitor; retired hosts remain owned until safely closed.
 			for (const prefix of ["monitor_context_budget_arm:", "monitor_roll_handoff:", "monitor_terminal_rebind_arm:"]) {
 				for (const key of this.#database.core.metaKeysInRange(prefix, `${prefix}\uffff`)) {
@@ -816,6 +818,56 @@ export class MonitorRegistry {
 		return raw === undefined ? undefined : (JSON.parse(raw) as MonitorCronState);
 	}
 
+	reconcilePreAuthorStates(): void {
+		this.#database.transaction(() => {
+			for (const key of this.#database.core.metaKeysInRange(
+				PRE_AUTHOR_META_PREFIX,
+				`${PRE_AUTHOR_META_PREFIX}\uffff`,
+			)) {
+				const monitorId = key.slice(PRE_AUTHOR_META_PREFIX.length);
+				const currentFingerprint = this.#database.monitors.preAuthorConfigFingerprint(monitorId);
+				if (!currentFingerprint) {
+					this.#database.core.metaDelete(key);
+					clearPreAuthorEventProofs(this.#database.core, monitorId);
+					continue;
+				}
+				const state = readPreAuthorState(this.#database.core, monitorId);
+				if (state.configFingerprint !== currentFingerprint) {
+					if (
+						state.processedRevision !== undefined ||
+						state.lastAdmittedSequence > 0 ||
+						state.configFingerprint !== undefined
+					) {
+						invalidatePreAuthorState(this.#database.core, monitorId, currentFingerprint);
+					} else {
+						savePreAuthorState(this.#database.core, monitorId, { ...state, configFingerprint: currentFingerprint });
+					}
+				}
+			}
+			for (const key of this.#database.core.metaKeysInRange(
+				PRE_AUTHOR_PROOF_META_PREFIX,
+				`${PRE_AUTHOR_PROOF_META_PREFIX}\uffff`,
+			)) {
+				const rest = key.slice(PRE_AUTHOR_PROOF_META_PREFIX.length);
+				const sep = rest.indexOf(":");
+				if (sep <= 0) {
+					this.#database.core.metaDelete(key);
+					continue;
+				}
+				const monitorId = rest.slice(0, sep);
+				const eventId = rest.slice(sep + 1);
+				if (!eventId || !this.#database.monitors.preAuthorConfigFingerprint(monitorId)) {
+					this.#database.core.metaDelete(key);
+					continue;
+				}
+				const parsedProof = readPreAuthorEventProof(this.#database.core, monitorId, eventId);
+				if (!parsedProof || readPreAuthorState(this.#database.core, monitorId).epoch !== parsedProof.epoch) {
+					this.#database.core.metaDelete(key);
+				}
+			}
+		});
+	}
+
 	evaluateScriptPreAuthor(
 		monitorId: string,
 		stdout: string,
@@ -824,10 +876,22 @@ export class MonitorRegistry {
 		nowIso: string,
 	): PreAuthorEvaluation {
 		return this.#database.transaction(() => {
-			const state = readPreAuthorState(this.#database.core, monitorId);
+			const configFingerprint = this.#database.monitors.preAuthorConfigFingerprint(monitorId);
+			if (!configFingerprint) throw new Error(`monitor ${monitorId} does not have preAuthorCheck json-v1 enabled`);
+			const prior = readPreAuthorState(this.#database.core, monitorId);
 			const hasUnresolvedBacklog =
 				this.#database.monitors.hasOpenEvents(monitorId) || this.#database.monitors.hasUnresolvedCoverageGap(monitorId);
-			const evaluation = evaluateScriptPreAuthorCheck(stdout, complete, detail, state, hasUnresolvedBacklog, nowIso);
+			const evaluation = evaluateScriptPreAuthorCheck(
+				monitorId,
+				configFingerprint,
+				stdout,
+				complete,
+				detail,
+				prior,
+				hasUnresolvedBacklog,
+				nowIso,
+			);
+			if (evaluation.nextState.epoch !== prior.epoch) clearPreAuthorEventProofs(this.#database.core, monitorId);
 			savePreAuthorState(this.#database.core, monitorId, evaluation.nextState);
 			return evaluation;
 		});

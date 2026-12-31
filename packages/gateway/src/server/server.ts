@@ -3388,6 +3388,16 @@ async function handleRequest(
 					"unauthorized",
 					"monitor.test for a repository-disposal monitor requires the owner operator",
 				);
+			if (
+				typeof params.payload === "object" &&
+				params.payload !== null &&
+				!Array.isArray(params.payload) &&
+				Object.hasOwn(params.payload, "preAuthorCheck")
+			)
+				throw new ProtocolError(
+					"invalid_params",
+					'monitor.test payload must not include reserved "preAuthorCheck" field',
+				);
 			const eventId = runtime.monitors.submit(
 				params.monitorId,
 				// biome-ignore lint/style/noNonNullAssertion: monitor.eventTypes is guaranteed to be non-empty when monitor exists

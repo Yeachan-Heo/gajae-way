@@ -92,6 +92,7 @@ import {
 	type SessionRollReason,
 	unavailableCompactionPort,
 } from "./compaction";
+import { type PreAuthorEventProof, readPreAuthorState, savePreAuthorEventProof } from "./pre-author-check";
 import { readMonitorProcedure } from "./procedure";
 import { MONITOR_PENDING_SESSION_RESET_PREFIX, type MonitorRegistry, monitorPendingSessionResetKey } from "./registry";
 import { cronMatches, nextCronFire } from "./triggers/cron";
@@ -893,6 +894,15 @@ export class MonitorPropagator {
 		);
 	}
 
+	submitPreAuthor(
+		monitorId: string,
+		eventType: string,
+		payload: unknown,
+		preAuthorProof?: PreAuthorEventProof,
+	): string {
+		return this.#submit(monitorId, eventType, payload, undefined, preAuthorProof);
+	}
+
 	/**
 	 * Admits a callback event idempotently by its stable source id and records any
 	 * callback context in the same transaction. A retried source event returns the
@@ -923,6 +933,7 @@ export class MonitorPropagator {
 					readonly recordContext?: (tx: WriteTx) => void;
 			  }
 			| undefined,
+		preAuthorProof?: PreAuthorEventProof,
 	): string {
 		if (this.#closing) throw new Error("monitor propagator is closing");
 		const monitor = this.#registry.get(monitorId);
@@ -947,6 +958,18 @@ export class MonitorPropagator {
 						? this.#database.monitors.nativeAdmit(tx, idempotency.key, row)
 						: this.#database.monitors.webhookAdmit(tx, idempotency.key, row)
 				: { eventId, created: true, skippedBy: this.#database.monitors.eventCreate(tx, row) };
+			if (admitted.created && !admitted.skippedBy && preAuthorProof) {
+				const state = readPreAuthorState(this.#database.core, monitorId);
+				const currentFingerprint = this.#database.monitors.preAuthorConfigFingerprint(monitorId);
+				if (
+					preAuthorProof.monitorId === monitorId &&
+					preAuthorProof.epoch === state.epoch &&
+					currentFingerprint !== undefined &&
+					preAuthorProof.configFingerprint === currentFingerprint
+				) {
+					savePreAuthorEventProof(this.#database.core, admitted.eventId, preAuthorProof);
+				}
+			}
 			idempotency?.recordContext?.(tx);
 			return admitted;
 		});

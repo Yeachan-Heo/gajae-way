@@ -143,6 +143,7 @@ export class MonitorRuntime {
 	}
 	async #restart(): Promise<void> {
 		this.#stopHandles();
+		this.#registry.reconcilePreAuthorStates();
 		const controller = new AbortController();
 		this.#activeAbort = controller;
 		const { signal } = controller;
@@ -359,7 +360,12 @@ export class MonitorRuntime {
 							nowIso,
 						);
 						if (evaluation.kind === "unchanged") return;
-						this.#propagator.submit(monitor.monitorId, eventType, evaluation.payload);
+						this.#propagator.submitPreAuthor(
+							monitor.monitorId,
+							eventType,
+							evaluation.payload,
+							evaluation.outcome === "changed" ? evaluation.proof : undefined,
+						);
 						return;
 					}
 					this.#propagator.submit(monitor.monitorId, eventType, { stdout });

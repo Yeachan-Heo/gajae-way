@@ -1,10 +1,16 @@
+import { createHash } from "node:crypto";
 import { stripControlCharacters } from "@gajae-gateway/log";
 import type { MonitorPreAuthorDiagnostic, MonitorPreAuthorObservation } from "@gajae-gateway/protocol";
 import type { StoreCore } from "../store/core";
+import { coverageEnabledKey } from "../store/monitor-coverage";
 import type { ScriptRunDetail } from "./triggers/script";
 
 export const PRE_AUTHOR_META_PREFIX = "monitor_pre_author:";
 export const preAuthorStateKey = (monitorId: string): string => `${PRE_AUTHOR_META_PREFIX}${monitorId}`;
+
+export const PRE_AUTHOR_PROOF_META_PREFIX = "monitor_pre_author_proof:";
+export const preAuthorProofKey = (monitorId: string, eventId: string): string =>
+	`${PRE_AUTHOR_PROOF_META_PREFIX}${monitorId}:${eventId}`;
 
 const MAX_TOKEN_LENGTH = 256;
 const MAX_REASON_LENGTH = 120;
@@ -13,6 +19,7 @@ export interface PreAuthorCheckState {
 	/** Generation bumped whenever monitor spec changes invalidate prior processed revisions. */
 	readonly epoch: number;
 	readonly lastAdmittedSequence: number;
+	readonly configFingerprint?: string;
 	readonly processedSequence?: number;
 	readonly processedRevision?: string;
 	readonly processedEventId?: string;
@@ -24,10 +31,26 @@ export interface PreAuthorCheckState {
 
 export interface PreAuthorEventProof {
 	readonly version: "json-v1";
+	readonly monitorId: string;
 	readonly epoch: number;
 	readonly sequence: number;
 	readonly revision: string;
 	readonly proofRef: string;
+	readonly configFingerprint: string;
+}
+
+export interface PreAuthorConfigRow {
+	readonly monitor_id: string;
+	readonly trigger_json: string;
+	readonly event_types_json: string;
+	readonly channel_target_json: string | null;
+	readonly instruction: string | null;
+	readonly model_json: string | null;
+	readonly service_tier: string | null;
+	readonly procedure_files_json: string | null;
+	readonly publication_json: string | null;
+	readonly change_only_policy: number;
+	readonly canonical_repository: string | null;
 }
 
 export type PreAuthorEvaluation =
@@ -39,7 +62,14 @@ export type PreAuthorEvaluation =
 	  }
 	| {
 			readonly kind: "admit";
-			readonly outcome: "changed" | "fallback";
+			readonly outcome: "changed";
+			readonly nextState: PreAuthorCheckState;
+			readonly proof: PreAuthorEventProof;
+			readonly payload: Record<string, unknown>;
+	  }
+	| {
+			readonly kind: "admit";
+			readonly outcome: "fallback";
 			readonly nextState: PreAuthorCheckState;
 			readonly payload: Record<string, unknown>;
 	  };
@@ -49,6 +79,26 @@ const EMPTY_STATE: PreAuthorCheckState = {
 	lastAdmittedSequence: 0,
 	skippedTotal: 0,
 };
+
+function canonicalJson(value: unknown): string {
+	if (value === null || typeof value !== "object") return JSON.stringify(value);
+	if (Array.isArray(value))
+		return `[${value.map((item) => (item === undefined ? "null" : canonicalJson(item))).join(",")}]`;
+	const record = value as Record<string, unknown>;
+	const keys = Object.keys(record)
+		.filter((key) => record[key] !== undefined)
+		.sort();
+	return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`).join(",")}}`;
+}
+
+function parseJsonOrRaw(raw: string | null | undefined): unknown {
+	if (raw === null || raw === undefined) return null;
+	try {
+		return JSON.parse(raw);
+	} catch {
+		return raw;
+	}
+}
 
 function sanitizeBoundedText(value: unknown, maxLength: number): string | undefined {
 	if (typeof value !== "string") return undefined;
@@ -66,6 +116,41 @@ function sanitizeStrictToken(value: unknown): string | undefined {
 
 function sanitizeReason(value: unknown, fallback = "unknown"): string {
 	return sanitizeBoundedText(value, MAX_REASON_LENGTH) ?? fallback;
+}
+
+/**
+ * Computes a durable SHA-256 fingerprint of authoring-relevant monitor config.
+ * Returns undefined when the monitor is not an eligible json-v1 script monitor.
+ * Operational toggles (enabled, name, burstPolicy, overlap, contextRollTokens) are
+ * intentionally excluded so pausing/resuming or renaming keeps the checkpoint valid.
+ */
+export function computePreAuthorConfigFingerprint(core: StoreCore, row: PreAuthorConfigRow): string | undefined {
+	const trigger = parseJsonOrRaw(row.trigger_json);
+	if (
+		!trigger ||
+		typeof trigger !== "object" ||
+		Array.isArray(trigger) ||
+		(trigger as { kind?: unknown }).kind !== "script" ||
+		(trigger as { preAuthorCheck?: unknown }).preAuthorCheck !== "json-v1"
+	)
+		return undefined;
+	if (core.metaGet(coverageEnabledKey(row.monitor_id)) === "true") return undefined;
+	const canonical = canonicalJson({
+		version: "json-v1",
+		trigger,
+		instruction: row.instruction ?? null,
+		eventTypes: parseJsonOrRaw(row.event_types_json),
+		procedureFiles: parseJsonOrRaw(row.procedure_files_json),
+		publication: parseJsonOrRaw(row.publication_json),
+		channelTarget: parseJsonOrRaw(row.channel_target_json),
+		changeOnlyPolicy: Boolean(row.change_only_policy),
+		canonicalRepository: row.canonical_repository ?? null,
+		model: parseJsonOrRaw(row.model_json),
+		serviceTier: row.service_tier ?? null,
+		reportTo: parseJsonOrRaw(core.metaGet(`monitor_report_to:${row.monitor_id}`)),
+		reportToProvenance: core.metaGet(`monitor_report_to_provenance:${row.monitor_id}`) ?? null,
+	});
+	return createHash("sha256").update(canonical).digest("hex");
 }
 
 export function readPreAuthorState(core: StoreCore, monitorId: string): PreAuthorCheckState {
@@ -86,6 +171,7 @@ export function readPreAuthorState(core: StoreCore, monitorId: string): PreAutho
 			typeof parsed.skippedTotal === "number" && Number.isSafeInteger(parsed.skippedTotal) && parsed.skippedTotal >= 0
 				? parsed.skippedTotal
 				: 0;
+		const configFingerprint = sanitizeStrictToken(parsed.configFingerprint);
 		const processedSequence =
 			typeof parsed.processedSequence === "number" &&
 			Number.isSafeInteger(parsed.processedSequence) &&
@@ -101,6 +187,7 @@ export function readPreAuthorState(core: StoreCore, monitorId: string): PreAutho
 		return {
 			epoch,
 			lastAdmittedSequence,
+			...(configFingerprint !== undefined ? { configFingerprint } : {}),
 			...(processedSequence !== undefined ? { processedSequence } : {}),
 			...(processedRevision !== undefined ? { processedRevision } : {}),
 			...(processedEventId !== undefined ? { processedEventId } : {}),
@@ -118,20 +205,68 @@ export function savePreAuthorState(core: StoreCore, monitorId: string, state: Pr
 	core.metaSet(preAuthorStateKey(monitorId), JSON.stringify(state));
 }
 
+export function savePreAuthorEventProof(core: StoreCore, eventId: string, proof: PreAuthorEventProof): void {
+	core.metaSet(preAuthorProofKey(proof.monitorId, eventId), JSON.stringify(proof));
+}
+
+export function readPreAuthorEventProof(
+	core: StoreCore,
+	monitorId: string,
+	eventId: string,
+): PreAuthorEventProof | undefined {
+	const raw = core.metaGet(preAuthorProofKey(monitorId, eventId));
+	if (!raw) return undefined;
+	try {
+		const parsed = JSON.parse(raw) as Record<string, unknown> | null;
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+		if (parsed.version !== "json-v1") return undefined;
+		if (parsed.monitorId !== monitorId) return undefined;
+		if (typeof parsed.epoch !== "number" || !Number.isSafeInteger(parsed.epoch) || parsed.epoch < 0) return undefined;
+		if (typeof parsed.sequence !== "number" || !Number.isSafeInteger(parsed.sequence) || parsed.sequence <= 0)
+			return undefined;
+		const revision = sanitizeStrictToken(parsed.revision);
+		const proofRef = sanitizeStrictToken(parsed.proofRef);
+		const configFingerprint = sanitizeStrictToken(parsed.configFingerprint);
+		if (!revision || !proofRef || !configFingerprint) return undefined;
+		return {
+			version: "json-v1",
+			monitorId,
+			epoch: parsed.epoch,
+			sequence: parsed.sequence,
+			revision,
+			proofRef,
+			configFingerprint,
+		};
+	} catch {
+		return undefined;
+	}
+}
+
+export function deletePreAuthorEventProof(core: StoreCore, monitorId: string, eventId: string): void {
+	core.metaDelete(preAuthorProofKey(monitorId, eventId));
+}
+
+export function clearPreAuthorEventProofs(core: StoreCore, monitorId: string): void {
+	const prefix = `${PRE_AUTHOR_PROOF_META_PREFIX}${monitorId}:`;
+	for (const key of core.metaKeysInRange(prefix, `${prefix}\uffff`)) core.metaDelete(key);
+}
+
 /**
  * Invalidates any processed revision after a monitor spec change so the next tick cannot
  * skip against an obsolete instruction, trigger, or publication contract.
  */
-export function invalidatePreAuthorState(core: StoreCore, monitorId: string): void {
+export function invalidatePreAuthorState(core: StoreCore, monitorId: string, configFingerprint?: string): void {
 	const current = readPreAuthorState(core, monitorId);
 	const next: PreAuthorCheckState = {
 		epoch: current.epoch + 1,
 		lastAdmittedSequence: 0,
+		...(configFingerprint !== undefined ? { configFingerprint } : {}),
 		skippedTotal: current.skippedTotal,
 		...(current.lastSkippedAt ? { lastSkippedAt: current.lastSkippedAt } : {}),
 		...(current.lastObservation ? { lastObservation: current.lastObservation } : {}),
 	};
 	savePreAuthorState(core, monitorId, next);
+	clearPreAuthorEventProofs(core, monitorId);
 }
 
 export function toPreAuthorDiagnostic(state: PreAuthorCheckState): MonitorPreAuthorDiagnostic {
@@ -145,6 +280,8 @@ export function toPreAuthorDiagnostic(state: PreAuthorCheckState): MonitorPreAut
 }
 
 export function evaluateScriptPreAuthorCheck(
+	monitorId: string,
+	configFingerprint: string,
 	stdout: string,
 	complete: boolean,
 	detail: ScriptRunDetail,
@@ -152,6 +289,22 @@ export function evaluateScriptPreAuthorCheck(
 	hasUnresolvedBacklog: boolean,
 	nowIso: string,
 ): PreAuthorEvaluation {
+	const effectiveState: PreAuthorCheckState =
+		state.configFingerprint === configFingerprint
+			? state
+			: state.configFingerprint === undefined &&
+					state.processedRevision === undefined &&
+					state.lastAdmittedSequence === 0
+				? { ...state, configFingerprint }
+				: {
+						epoch: state.epoch + 1,
+						lastAdmittedSequence: 0,
+						configFingerprint,
+						skippedTotal: state.skippedTotal,
+						...(state.lastSkippedAt ? { lastSkippedAt: state.lastSkippedAt } : {}),
+						...(state.lastObservation ? { lastObservation: state.lastObservation } : {}),
+					};
+
 	const fallback = (reason: string, extra?: { revision?: string; proofRef?: string }): PreAuthorEvaluation => {
 		const observation: MonitorPreAuthorObservation = {
 			observedAt: nowIso,
@@ -164,7 +317,7 @@ export function evaluateScriptPreAuthorCheck(
 			kind: "admit",
 			outcome: "fallback",
 			nextState: {
-				...state,
+				...effectiveState,
 				lastObservation: observation,
 			},
 			payload: {
@@ -224,7 +377,11 @@ export function evaluateScriptPreAuthorCheck(
 						? "unresolved_backlog"
 						: undefined;
 
-	if (!blockerReason && state.processedRevision !== undefined && state.processedRevision === revision) {
+	if (blockerReason) {
+		return fallback(blockerReason, { revision, proofRef });
+	}
+
+	if (effectiveState.processedRevision !== undefined && effectiveState.processedRevision === revision) {
 		const observation: MonitorPreAuthorObservation = {
 			observedAt: nowIso,
 			outcome: "unchanged",
@@ -236,73 +393,50 @@ export function evaluateScriptPreAuthorCheck(
 			revision,
 			proofRef,
 			nextState: {
-				...state,
-				skippedTotal: state.skippedTotal + 1,
+				...effectiveState,
+				skippedTotal: effectiveState.skippedTotal + 1,
 				lastSkippedAt: nowIso,
 				lastObservation: observation,
 			},
 		};
 	}
 
-	const sequence = state.lastAdmittedSequence + 1;
+	const sequence = effectiveState.lastAdmittedSequence + 1;
 	const proof: PreAuthorEventProof = {
 		version: "json-v1",
-		epoch: state.epoch,
+		monitorId,
+		epoch: effectiveState.epoch,
 		sequence,
 		revision,
 		proofRef,
+		configFingerprint,
 	};
-	const outcome = blockerReason ? "fallback" : "changed";
 	const observation: MonitorPreAuthorObservation = {
 		observedAt: nowIso,
-		outcome,
+		outcome: "changed",
 		revision,
 		proofRef,
-		...(blockerReason ? { reason: blockerReason } : {}),
 	};
 	return {
 		kind: "admit",
-		outcome,
+		outcome: "changed",
+		proof,
 		nextState: {
-			...state,
+			...effectiveState,
 			lastAdmittedSequence: sequence,
 			lastObservation: observation,
 		},
 		payload: {
 			stdout,
 			preAuthorCheck: {
-				...proof,
-				outcome,
-				...(blockerReason ? { reason: blockerReason } : {}),
+				version: "json-v1",
+				outcome: "changed",
+				epoch: proof.epoch,
+				sequence: proof.sequence,
+				revision,
+				proofRef,
 			},
 		},
-	};
-}
-
-export function extractPreAuthorEventProof(payloadJson: string): PreAuthorEventProof | undefined {
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(payloadJson);
-	} catch {
-		return undefined;
-	}
-	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
-	const check = (parsed as { preAuthorCheck?: unknown }).preAuthorCheck;
-	if (!check || typeof check !== "object" || Array.isArray(check)) return undefined;
-	const record = check as Record<string, unknown>;
-	if (record.version !== "json-v1") return undefined;
-	if (typeof record.epoch !== "number" || !Number.isSafeInteger(record.epoch) || record.epoch < 0) return undefined;
-	if (typeof record.sequence !== "number" || !Number.isSafeInteger(record.sequence) || record.sequence <= 0)
-		return undefined;
-	const revision = sanitizeStrictToken(record.revision);
-	const proofRef = sanitizeStrictToken(record.proofRef);
-	if (!revision || !proofRef) return undefined;
-	return {
-		version: "json-v1",
-		epoch: record.epoch,
-		sequence: record.sequence,
-		revision,
-		proofRef,
 	};
 }
 
@@ -310,16 +444,24 @@ export function recordPreAuthorSettlement(
 	core: StoreCore,
 	monitorId: string,
 	eventId: string,
-	payloadJson: string,
+	currentConfigFingerprint: string | undefined,
 	nowIso: string,
 ): boolean {
-	const proof = extractPreAuthorEventProof(payloadJson);
-	if (!proof) return false;
+	const proof = readPreAuthorEventProof(core, monitorId, eventId);
+	deletePreAuthorEventProof(core, monitorId, eventId);
+	if (!proof || currentConfigFingerprint === undefined) return false;
 	const state = readPreAuthorState(core, monitorId);
-	if (proof.epoch !== state.epoch) return false;
+	if (
+		proof.monitorId !== monitorId ||
+		proof.epoch !== state.epoch ||
+		proof.configFingerprint !== currentConfigFingerprint
+	)
+		return false;
+	if (state.configFingerprint !== undefined && state.configFingerprint !== currentConfigFingerprint) return false;
 	if (state.processedSequence !== undefined && proof.sequence < state.processedSequence) return false;
 	savePreAuthorState(core, monitorId, {
 		...state,
+		configFingerprint: currentConfigFingerprint,
 		processedSequence: proof.sequence,
 		processedRevision: proof.revision,
 		processedEventId: eventId,
