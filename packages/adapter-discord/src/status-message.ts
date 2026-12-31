@@ -199,6 +199,8 @@ type StatusMessageEntry = {
 	readonly conversationId: string;
 	readonly channelId: string;
 	readonly armedAt: number;
+	/** Turn identity from the engaged response or the first progress frame. */
+	turnId?: string;
 	activity: ChatProgressActivity | undefined;
 	elapsedMs: number;
 	phase: "scheduled" | "posting" | "posted" | "failed";
@@ -251,14 +253,37 @@ export class ActivityStatusMessage {
 		return statusMessageAllowedForChannel(channel);
 	}
 
-	/** A new turn was accepted in `conversationId`; schedule its status message. */
-	arm(conversationId: string, parentId?: string): void {
-		if (this.#entries.has(conversationId)) void this.clear(conversationId);
+	/**
+	 * An engaged input was accepted in `conversationId`. A follow-up or edit
+	 * steered into an ongoing turn re-arms the same conversation: keep the
+	 * existing status message and its delay/elapsed clock instead of deleting it
+	 * and starting over. A turn that already ended cleared its entry, so the next
+	 * arm schedules a fresh status message; a failed post is not preserved so
+	 * the next engaged input can retry it.
+	 */
+	arm(conversationId: string, parentId?: string, turnId?: string | null): void {
+		const existing = this.#entries.get(conversationId);
+		const staleScheduled =
+			existing !== undefined &&
+			existing.phase === "scheduled" &&
+			!existing.progressSeen &&
+			existing.delayElapsed &&
+			existing.turnId === undefined;
+		if (existing && !existing.retired && existing.phase !== "failed" && !staleScheduled) {
+			if (!this.#enabledFor(conversationId, parentId)) void this.clear(conversationId);
+			return;
+		}
+		if (existing) void this.clear(conversationId);
 		if (!this.#enabledFor(conversationId, parentId)) return;
+		this.#scheduleEntry(conversationId, this.now(), turnId);
+	}
+
+	#scheduleEntry(conversationId: string, armedAt: number, turnId?: string | null): StatusMessageEntry {
 		const entry: StatusMessageEntry = {
 			conversationId,
 			channelId: conversationId,
-			armedAt: this.now(),
+			armedAt,
+			...(typeof turnId === "string" && turnId.length > 0 ? { turnId } : {}),
 			activity: undefined,
 			elapsedMs: 0,
 			phase: "scheduled",
@@ -270,13 +295,19 @@ export class ActivityStatusMessage {
 		};
 		this.#entries.set(conversationId, entry);
 		const delayMs = this.config?.delayMs ?? DEFAULT_STATUS_MESSAGE_DELAY_MS;
+		const remainingMs = Math.max(0, delayMs - Math.max(0, this.now() - armedAt));
+		if (remainingMs === 0) {
+			entry.delayElapsed = true;
+			return entry;
+		}
 		const timer = setTimeout(() => {
 			entry.delayTimer = undefined;
 			entry.delayElapsed = true;
 			if (entry.progressSeen) void this.#enqueue(entry, () => this.#post(entry));
-		}, delayMs);
+		}, remainingMs);
 		timer.unref?.();
 		entry.delayTimer = timer;
+		return entry;
 	}
 
 	async update(progress: ChatProgressPayload): Promise<void> {
@@ -286,8 +317,18 @@ export class ActivityStatusMessage {
 			await this.clear(conversationId);
 			return;
 		}
-		const entry = this.#entries.get(conversationId);
+		let entry = this.#entries.get(conversationId);
 		if (!entry || entry.retired) return;
+		if (entry.turnId !== undefined && entry.turnId !== progress.turnId) {
+			// A different authoritative turn id means the old entry survived a
+			// missed final frame; this is a genuine new turn, not a steer. Anchor
+			// the fresh delay to the turn's own start, not the re-arm time.
+			const armedAt = this.now() - Math.max(0, progress.elapsedMs);
+			void this.clear(conversationId);
+			if (!this.#enabledFor(conversationId, progress.origin.parentId)) return;
+			entry = this.#scheduleEntry(conversationId, armedAt, progress.turnId);
+		}
+		entry.turnId = progress.turnId;
 		entry.progressSeen = true;
 		entry.activity = progress.activity;
 		entry.elapsedMs = Math.max(0, progress.elapsedMs);

@@ -943,8 +943,9 @@ export class WorkingStatus {
 		engagement?: Pick<EngagementContext, "group" | "mentioned">,
 		messageChannelId: string = conversationId,
 		parentId?: string,
+		turnId?: string | null,
 	): void {
-		this.#statusMessages.arm(conversationId, parentId);
+		this.#statusMessages.arm(conversationId, parentId, turnId);
 		const prior = this.#entries.get(conversationId);
 		if (prior && prior.messageId === messageId) {
 			// Same message re-armed (an accepted edit): the markers on it are still
@@ -3623,7 +3624,7 @@ export class ReconnectingGateway {
 					return;
 				}
 				try {
-					const result = await client.request<{ engaged?: boolean }>("chat.edit", {
+					const result = await client.request<{ engaged?: boolean; turnId?: string | null }>("chat.edit", {
 						origin: edit.origin,
 						messageId: edit.messageId,
 						text: edit.text,
@@ -3640,6 +3641,7 @@ export class ReconnectingGateway {
 							edit.engagement,
 							undefined,
 							edit.origin.parentId,
+							result.turnId,
 						);
 						this.typing?.begin(edit.origin.conversationId);
 					}
@@ -4119,7 +4121,14 @@ export class ReconnectingGateway {
 				// shows presence, mentioned or not (an un-mentioned thread follow-up used
 				// to show nothing). Only statusReactions "off" disables the reactions.
 				if (result?.engaged) {
-					this.status?.arm(origin.conversationId, messageId, engagement, messageChannelId, origin.parentId);
+					this.status?.arm(
+						origin.conversationId,
+						messageId,
+						engagement,
+						messageChannelId,
+						origin.parentId,
+						result.turnId,
+					);
 					this.typing?.begin(origin.conversationId);
 				}
 				return "acked";
@@ -4253,6 +4262,7 @@ export class ReconnectingGateway {
 						engagement,
 						messageChannelId ?? origin.conversationId,
 						origin.parentId,
+						response.turnId,
 					);
 				}
 				return "acked";

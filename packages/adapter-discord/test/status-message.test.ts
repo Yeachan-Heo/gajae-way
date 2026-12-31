@@ -42,13 +42,14 @@ function progress(overrides: Partial<ChatProgressPayload> = {}): ChatProgressPay
 	};
 }
 
-function harness(options: { deleteFailures?: number; sendFailure?: boolean } = {}) {
+function harness(options: { deleteFailures?: number; sendFailure?: boolean; sendFailures?: number } = {}) {
 	const payloads: Array<{ content: string; allowedMentions?: unknown }> = [];
 	const sends: string[] = [];
 	const edits: string[] = [];
 	const deletions: string[] = [];
 	const errors: string[] = [];
 	let deleteFailures = options.deleteFailures ?? 0;
+	let sendFailures = options.sendFailures ?? 0;
 	const message = {
 		id: "status-1",
 		edit: async (content: string) => {
@@ -64,7 +65,10 @@ function harness(options: { deleteFailures?: number; sendFailure?: boolean } = {
 	};
 	const channel = {
 		send: async (payload: { content: string; allowedMentions?: unknown }) => {
-			if (options.sendFailure) throw new Error("send denied");
+			if (options.sendFailure || sendFailures > 0) {
+				if (sendFailures > 0) sendFailures--;
+				throw new Error("send denied");
+			}
 			payloads.push(payload);
 			sends.push(payload.content);
 			return message;
@@ -179,6 +183,194 @@ test("status message posts after the configured delay with activity and elapsed 
 		await eventually(() => sends.length === 1);
 		expect(sends).toEqual(["Running tests · 1 min"]);
 		expect(payloads[0]?.allowedMentions).toEqual({ parse: [] });
+		await status.clear("channel-1");
+	});
+});
+
+test("re-arming an ongoing turn preserves the visible status message", async () => {
+	await withTempHome(async (home) => {
+		const { discord, sends, edits, deletions } = harness();
+		const status = new ActivityStatusMessage(
+			discord,
+			{ error: () => {} },
+			Date.now,
+			{ enabled: true, delayMs: 1, editThrottleMs: 1, deleteRetries: 0 },
+			{},
+			join(home, "status-messages.json"),
+		);
+		status.arm("channel-1");
+		await status.update(progress());
+		await eventually(() => sends.length === 1);
+		// A follow-up or accepted edit steered into the same ongoing turn re-arms.
+		status.arm("channel-1");
+		await status.drain();
+		expect(deletions).toEqual([]);
+		expect(sends).toEqual(["Running tests · 1 min"]);
+		await Bun.sleep(2);
+		await status.update(
+			progress({
+				activity: { kind: "tool", label: "bash", detail: "Editing files", detailSource: "intent" },
+			}),
+		);
+		await eventually(() => edits.length === 1);
+		expect(edits).toEqual(["Editing files · 1 min"]);
+		expect(deletions).toEqual([]);
+		await status.clear("channel-1");
+	});
+});
+
+test("re-arming an ongoing turn does not restart the status delay", async () => {
+	await withTempHome(async (home) => {
+		const { discord, sends, deletions } = harness();
+		const status = new ActivityStatusMessage(
+			discord,
+			{ error: () => {} },
+			Date.now,
+			{ enabled: true, delayMs: 1200, editThrottleMs: 100, deleteRetries: 0 },
+			{},
+			join(home, "status-messages.json"),
+		);
+		status.arm("channel-1");
+		await status.update(progress());
+		await Bun.sleep(500);
+		status.arm("channel-1");
+		await status.update(progress());
+		await status.drain();
+		expect(deletions).toEqual([]);
+		expect(sends).toEqual([]);
+		// The original 1200ms delay expires ~700ms after the re-arm; a restarted
+		// delay would not fire until ~1200ms after it.
+		await eventually(() => sends.length === 1, 900);
+		expect(sends).toEqual(["Running tests · 1 min"]);
+		await status.clear("channel-1");
+	});
+});
+
+test("re-arming retries a status message whose post failed", async () => {
+	await withTempHome(async (home) => {
+		const { discord, sends, errors } = harness({ sendFailures: 1 });
+		const status = new ActivityStatusMessage(
+			discord,
+			{ error: (line: string) => void errors.push(line) },
+			Date.now,
+			{ enabled: true, delayMs: 1, editThrottleMs: 100, deleteRetries: 0 },
+			{},
+			join(home, "status-messages.json"),
+		);
+		status.arm("channel-1");
+		await status.update(progress());
+		await eventually(() => errors.some((line) => line.includes("status message post failed")));
+		status.arm("channel-1");
+		await status.update(progress());
+		await eventually(() => sends.length === 1);
+		expect(sends).toEqual(["Running tests · 1 min"]);
+		await status.clear("channel-1");
+	});
+});
+
+test("re-arming after a never-progressed scheduled entry expires reschedules the delay", async () => {
+	await withTempHome(async (home) => {
+		const { discord, sends } = harness();
+		const status = new ActivityStatusMessage(
+			discord,
+			{ error: () => {} },
+			Date.now,
+			{ enabled: true, delayMs: 80, editThrottleMs: 100, deleteRetries: 0 },
+			{},
+			join(home, "status-messages.json"),
+		);
+		status.arm("channel-1", undefined, null);
+		await Bun.sleep(120);
+		expect(sends).toEqual([]);
+		status.arm("channel-1", undefined, null);
+		await status.update(progress({ turnId: "turn-2", elapsedMs: 5_000 }));
+		expect(sends).toEqual([]);
+		await eventually(() => sends.length === 1);
+		expect(sends).toEqual(["Running tests · 5s"]);
+		await status.clear("channel-1");
+	});
+});
+
+test("re-arming before progress resets a new turn using the progress elapsed clock", async () => {
+	await withTempHome(async (home) => {
+		const { discord, sends, deletions } = harness();
+		const status = new ActivityStatusMessage(
+			discord,
+			{ error: () => {} },
+			Date.now,
+			{ enabled: true, delayMs: 600, editThrottleMs: 100, deleteRetries: 0 },
+			{},
+			join(home, "status-messages.json"),
+		);
+		status.arm("channel-1", undefined, "turn-1");
+		// A fast/silent turn can end before its first progress frame or final.
+		status.arm("channel-1", undefined, "turn-2");
+		await status.update(
+			progress({
+				turnId: "turn-2",
+				elapsedMs: 10_000,
+				activity: { kind: "thinking", label: "Planning" },
+			}),
+		);
+		// The fresh delay is anchored to turn-2's elapsed clock, so 10s exceeds
+		// the 600ms delay and the status posts immediately rather than waiting.
+		expect(sends).toEqual(["Planning · 10s"]);
+		expect(deletions).toEqual([]);
+		await status.clear("channel-1");
+	});
+});
+
+test("progress from a new turn replaces an entry preserved across a missed final clear", async () => {
+	await withTempHome(async (home) => {
+		const { discord, sends, deletions } = harness();
+		const status = new ActivityStatusMessage(
+			discord,
+			{ error: () => {} },
+			Date.now,
+			{ enabled: true, delayMs: 1, editThrottleMs: 100, deleteRetries: 0 },
+			{},
+			join(home, "status-messages.json"),
+		);
+		status.arm("channel-1", undefined, "turn-1");
+		await status.update(progress());
+		await eventually(() => sends.length === 1);
+		// No final frame arrived (for example across a reconnect): the old entry is
+		// still present when the next turn is armed.
+		status.arm("channel-1", undefined, "turn-2");
+		await status.update(
+			progress({
+				turnId: "turn-2",
+				elapsedMs: 5_000,
+				activity: { kind: "thinking", label: "Planning" },
+			}),
+		);
+		await eventually(() => sends.length === 2);
+		await eventually(() => deletions.length === 1);
+		expect(sends).toEqual(["Running tests · 1 min", "Planning · 5s"]);
+		await status.clear("channel-1");
+	});
+});
+
+test("a genuine new turn after clear schedules a fresh status message", async () => {
+	await withTempHome(async (home) => {
+		const { discord, sends, deletions } = harness();
+		const status = new ActivityStatusMessage(
+			discord,
+			{ error: () => {} },
+			Date.now,
+			{ enabled: true, delayMs: 1, editThrottleMs: 100, deleteRetries: 0 },
+			{},
+			join(home, "status-messages.json"),
+		);
+		status.arm("channel-1");
+		await status.update(progress());
+		await eventually(() => sends.length === 1);
+		await status.update(progress({ final: true }));
+		await eventually(() => deletions.length === 1);
+		status.arm("channel-1");
+		await status.update(progress({ turnId: "turn-2", elapsedMs: 5_000 }));
+		await eventually(() => sends.length === 2);
+		expect(sends).toEqual(["Running tests · 1 min", "Running tests · 5s"]);
 		await status.clear("channel-1");
 	});
 });
