@@ -474,6 +474,8 @@ type StatusMessageEntry = {
 	delayElapsed: boolean;
 	messageId?: string;
 	message?: StatusMessageTarget;
+	/** Nonce of the in-flight send this entry owns until it settles or fails. */
+	pendingNonce?: string;
 	lastRenderedActivity?: string;
 	lastRenderedAt: number;
 	delayTimer?: ReturnType<typeof setTimeout>;
@@ -638,8 +640,11 @@ export class ActivityStatusMessage {
 			// missed final frame; this is a genuine new turn, not a steer. Anchor
 			// the fresh delay to the turn's own start, not the re-arm time.
 			const armedAt = this.now() - Math.max(0, progress.elapsedMs);
-			void this.clear(conversationId);
-			if (!this.enabledFor(conversationId, progress.origin.parentId)) return;
+			if (!this.enabledFor(conversationId, progress.origin.parentId)) {
+				void this.clear(conversationId);
+				return;
+			}
+			this.#retireReplacedEntry(conversationId, entry);
 			entry = this.#scheduleEntry(conversationId, armedAt, progress.turnId);
 		}
 		entry.turnId = progress.turnId;
@@ -678,6 +683,63 @@ export class ActivityStatusMessage {
 		await this.#scheduleEdit(entry);
 	}
 
+	#pendingOwnedByLiveEntry(pending: PersistedPendingStatusSend): boolean {
+		const entry = this.#entries.get(pending.conversationId);
+		if (!entry || entry.retired) return false;
+		return entry.pendingNonce === pending.nonce;
+	}
+
+	#retireEntry(conversationId: string, entry: StatusMessageEntry): void {
+		if (this.#entries.get(conversationId) === entry) this.#entries.delete(conversationId);
+		entry.retired = true;
+		entry.pendingNonce = undefined;
+		if (entry.delayTimer) {
+			clearTimeout(entry.delayTimer);
+			entry.delayTimer = undefined;
+		}
+		if (entry.editTimer) {
+			clearTimeout(entry.editTimer);
+			entry.editTimer = undefined;
+		}
+	}
+
+	async #markPendingForRecoveryDeletion(conversationId: string): Promise<void> {
+		for (const pending of await this.#store.pendingEntries()) {
+			if (pending.conversationId !== conversationId) continue;
+			// A replacement turn can begin posting while the retired turn's
+			// deferred cleanup is still running; keep its in-flight send so
+			// recovery never deletes the new turn's message.
+			if (this.#pendingOwnedByLiveEntry(pending)) continue;
+			this.#pendingDeleteOnRecovery.add(pending.nonce);
+		}
+	}
+
+	async #cleanupRetiredEntry(conversationId: string, entry: StatusMessageEntry, keepLiveTurn: boolean): Promise<void> {
+		await this.#enqueue(entry, () => this.#deleteEntry(entry));
+		// Turn end is also a reconciliation point for an ambiguous pending send:
+		// settle it first so any accepted post becomes a persisted record, then
+		// delete records this conversation no longer owns. Skip the entry's own id:
+		// a failed delete already retained its record for startup retry.
+		await this.#reconcilePendingSends(conversationId);
+		await this.#clearPersistedConversation(conversationId, entry.messageId, keepLiveTurn);
+		await this.#markPendingForRecoveryDeletion(conversationId);
+	}
+
+	/**
+	 * Retires one turn's entry while a replacement turn takes over the same
+	 * conversation. Unlike {@link clear}, this keeps the conversation's
+	 * live-progress marker intact so the replacement turn's in-flight send and
+	 * persisted status stay owned until that turn actually ends, while still
+	 * deleting the retired turn's own persisted records.
+	 */
+	#retireReplacedEntry(conversationId: string, entry: StatusMessageEntry): void {
+		this.#clearEpochs.set(conversationId, (this.#clearEpochs.get(conversationId) ?? 0) + 1);
+		this.#retireEntry(conversationId, entry);
+		void this.#cleanupRetiredEntry(conversationId, entry, true).catch((error: unknown) => {
+			this.log.error(`Discord status message retired turn cleanup failed for ${conversationId}: ${errorText(error)}`);
+		});
+	}
+
 	async clear(conversationId: string): Promise<void> {
 		this.#liveProgressConversations.delete(conversationId);
 		this.#clearEpochs.set(conversationId, (this.#clearEpochs.get(conversationId) ?? 0) + 1);
@@ -687,31 +749,11 @@ export class ActivityStatusMessage {
 			// status (e.g., the turn ends inside the first heartbeat window).
 			await this.#reconcilePendingSends(conversationId);
 			await this.#clearPersistedConversation(conversationId);
-			for (const pending of await this.#store.pendingEntries()) {
-				if (pending.conversationId === conversationId) this.#pendingDeleteOnRecovery.add(pending.nonce);
-			}
+			await this.#markPendingForRecoveryDeletion(conversationId);
 			return;
 		}
-		this.#entries.delete(conversationId);
-		entry.retired = true;
-		if (entry.delayTimer) {
-			clearTimeout(entry.delayTimer);
-			entry.delayTimer = undefined;
-		}
-		if (entry.editTimer) {
-			clearTimeout(entry.editTimer);
-			entry.editTimer = undefined;
-		}
-		await this.#enqueue(entry, () => this.#deleteEntry(entry));
-		// Turn end is also a reconciliation point for an ambiguous pending send:
-		// settle it first so any accepted post becomes a persisted record, then
-		// delete records this conversation no longer owns. Skip the entry's own id:
-		// a failed delete already retained its record for startup retry.
-		await this.#reconcilePendingSends(conversationId);
-		await this.#clearPersistedConversation(conversationId, entry.messageId);
-		for (const pending of await this.#store.pendingEntries()) {
-			if (pending.conversationId === conversationId) this.#pendingDeleteOnRecovery.add(pending.nonce);
-		}
+		this.#retireEntry(conversationId, entry);
+		await this.#cleanupRetiredEntry(conversationId, entry, false);
 	}
 
 	/**
@@ -986,16 +1028,22 @@ export class ActivityStatusMessage {
 		if (scan.status === "found") {
 			this.#confirmedAbsentPendingNonces.delete(pending.nonce);
 			if (this.#pendingDeleteOnRecovery.has(pending.nonce)) {
-				try {
-					await this.#effortDelete(() => this.#deletePersisted(pending.channelId, scan.messageId));
-					await this.#store.forgetPending(pending.nonce);
+				if (this.#pendingOwnedByLiveEntry(pending)) {
+					// The replacement turn claimed this send before its response
+					// returned; keep the message and let settlePending persist it.
 					this.#pendingDeleteOnRecovery.delete(pending.nonce);
-					return { failed: false, settled: false };
-				} catch (error) {
-					this.log.error(
-						`Discord status message pending send cleanup failed for message=${scan.messageId}: ${errorText(error)}`,
-					);
-					return { failed: true, settled: false };
+				} else {
+					try {
+						await this.#effortDelete(() => this.#deletePersisted(pending.channelId, scan.messageId));
+						await this.#store.forgetPending(pending.nonce);
+						this.#pendingDeleteOnRecovery.delete(pending.nonce);
+						return { failed: false, settled: false };
+					} catch (error) {
+						this.log.error(
+							`Discord status message pending send cleanup failed for message=${scan.messageId}: ${errorText(error)}`,
+						);
+						return { failed: true, settled: false };
+					}
 				}
 			}
 		}
@@ -1112,14 +1160,33 @@ export class ActivityStatusMessage {
 		}
 	}
 
-	async #clearPersistedConversation(conversationId: string, skipMessageId?: string): Promise<void> {
+	#persistedMessageOwnedByLiveTurn(conversationId: string, messageId: string, turnId: string | undefined): boolean {
+		if (this.#activeMessageIds().has(messageId)) return true;
+		const liveEntry = this.#entries.get(conversationId);
+		if (!liveEntry || liveEntry.retired) return false;
+		const liveTurnId = nonEmptyString(liveEntry.turnId);
+		// Without a known live turn id, fail closed and keep every persisted
+		// record; a replacement turn's records are keyed by its turn id.
+		if (liveTurnId === undefined) return true;
+		return turnId === liveTurnId;
+	}
+
+	async #clearPersistedConversation(
+		conversationId: string,
+		skipMessageId?: string,
+		keepLiveTurn = false,
+	): Promise<void> {
+		const isOwned = (messageId: string, message: PersistedStatusMessage): boolean =>
+			keepLiveTurn
+				? this.#persistedMessageOwnedByLiveTurn(conversationId, messageId, message.turnId)
+				: this.#isMessageLiveOwned(messageId, conversationId);
 		for (const match of await this.#store.messagesForConversation(conversationId)) {
 			if (match.messageId === skipMessageId) continue;
-			if (this.#isMessageLiveOwned(match.messageId, conversationId)) continue;
+			if (isOwned(match.messageId, match.message)) continue;
 			try {
 				await this.#effortDelete(() =>
 					this.#deletePersisted(match.message.channelId, match.messageId, () =>
-						this.#isMessageLiveOwned(match.messageId, conversationId),
+						isOwned(match.messageId, match.message),
 					),
 				);
 				await this.#store.forget(match.messageId);
@@ -1221,10 +1288,12 @@ export class ActivityStatusMessage {
 				content,
 				createdAt: this.now(),
 			};
+			entry.pendingNonce = nonce;
 			await this.#store.rememberPending(pending, this.now() - PENDING_RECONCILE_MAX_AGE_MS);
 			// clear() can retire the entry while the pending identity is being
 			// persisted; never post after that turn-end decision.
 			if (entry.retired || this.#entries.get(entry.conversationId) !== entry) {
+				entry.pendingNonce = undefined;
 				await this.#store.forgetPending(nonce);
 				return;
 			}
@@ -1237,6 +1306,7 @@ export class ActivityStatusMessage {
 					enforceNonce: true,
 				});
 			} catch (sendError) {
+				entry.pendingNonce = undefined;
 				// The send response may have been lost after Discord accepted the post.
 				// Reconcile immediately so the same process does not leave an orphan or
 				// a stale pending identity until restart; an unmatched scan retains the
@@ -1273,6 +1343,7 @@ export class ActivityStatusMessage {
 				if (isStatusMessageTarget(sent)) entry.message = sent;
 				try {
 					await this.#store.settlePending(nonce, messageId, persisted);
+					entry.pendingNonce = undefined;
 				} catch (storeError) {
 					// Discord accepted the send but the id was not persisted. Delete the
 					// message immediately; if that fails keep it in memory so the normal
@@ -1295,6 +1366,7 @@ export class ActivityStatusMessage {
 					entry.messageId = undefined;
 					entry.message = undefined;
 					await this.#store.forgetPending(nonce);
+					entry.pendingNonce = undefined;
 					entry.phase = "failed";
 					this.log.error(
 						`Discord status message post rolled back for ${entry.conversationId} message=${messageId} after store persist failure: ${errorText(storeError)}`,
@@ -1304,6 +1376,7 @@ export class ActivityStatusMessage {
 			} else {
 				if (isStatusMessageTarget(sent)) entry.message = sent;
 				await this.#store.forgetPending(nonce);
+				entry.pendingNonce = undefined;
 			}
 			entry.lastRenderedActivity = rendered;
 			entry.lastRenderedAt = this.now();
@@ -1313,6 +1386,7 @@ export class ActivityStatusMessage {
 				if (current !== rendered) void this.#scheduleEdit(entry);
 			}
 		} catch (error) {
+			entry.pendingNonce = undefined;
 			entry.phase = "failed";
 			this.log.error(`Discord status message post failed for ${entry.conversationId}: ${errorText(error)}`);
 		}

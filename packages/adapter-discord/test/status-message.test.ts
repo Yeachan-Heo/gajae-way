@@ -28,7 +28,7 @@ async function eventually(check: () => boolean | Promise<boolean>, timeoutMs = 2
 		if (await check()) return;
 		await Bun.sleep(5);
 	}
-	if (!check()) throw new Error("condition was not met before timeout");
+	if (!(await check())) throw new Error("condition was not met before timeout");
 }
 
 function progress(overrides: Partial<ChatProgressPayload> = {}): ChatProgressPayload {
@@ -369,6 +369,243 @@ test("progress from a new turn replaces an entry preserved across a missed final
 		await eventually(() => deletions.length === 1);
 		expect(sends).toEqual(["bash · 1 min", "Planning · 5s"]);
 		await status.clear("channel-1");
+	});
+});
+
+test("new turn replacement keeps its status when the retired turn's deferred cleanup overlaps the send", async () => {
+	await withTempHome(async (home) => {
+		const storePath = join(home, "status-messages.json");
+		const sends: string[] = [];
+		const edits: Array<{ readonly id: string; readonly content: string }> = [];
+		const deletions: string[] = [];
+		const errors: string[] = [];
+		const history: Array<Record<string, unknown>> = [];
+		let releaseOldDelete!: () => void;
+		const oldDeleteGate = new Promise<void>((resolve) => {
+			releaseOldDelete = resolve;
+		});
+		let oldDeleteStarted = false;
+		let releaseNewSend!: () => void;
+		const newSendGate = new Promise<void>((resolve) => {
+			releaseNewSend = resolve;
+		});
+		let newSendStarted = false;
+		const oldMessage = {
+			id: "status-1",
+			author: { id: "bot-1", bot: true },
+			content: "bash · 1 min",
+			edit: async () => {},
+			delete: async () => {
+				oldDeleteStarted = true;
+				await oldDeleteGate;
+				deletions.push("status-1");
+			},
+		};
+		const channel = {
+			send: async (payload: { content: string; nonce?: string }) => {
+				sends.push(payload.content);
+				if (sends.length === 1) return oldMessage;
+				newSendStarted = true;
+				const message = {
+					id: "status-2",
+					author: { id: "bot-1", bot: true },
+					content: payload.content,
+					nonce: payload.nonce,
+					createdTimestamp: Date.now(),
+					edit: async (editPayload: { content: string }) =>
+						void edits.push({ id: "status-2", content: editPayload.content }),
+					delete: async () => void deletions.push("status-2"),
+				};
+				history.push(message);
+				await newSendGate;
+				return message;
+			},
+			messages: {
+				fetch: async (target: string | { limit?: number }) => {
+					if (typeof target === "string") return target === "status-1" ? oldMessage : undefined;
+					return history;
+				},
+				delete: async (id: string) => void deletions.push(id),
+				edit: async (id: string, payload: { content: string }) => {
+					if (id === "status-2") edits.push({ id, content: payload.content });
+				},
+			},
+		};
+		const discord: DiscordClientLike = {
+			user: { id: "bot-1" },
+			channels: { fetch: async () => channel },
+		};
+		const status = new ActivityStatusMessage(
+			discord,
+			{ error: (line: string) => void errors.push(line) },
+			Date.now,
+			{ enabled: true, delayMs: 1, editThrottleMs: 1, deleteRetries: 0 },
+			{},
+			storePath,
+			{ botUserId: () => "bot-1", pendingReconcileRetryMs: 60_000 },
+		);
+		status.arm("channel-1", undefined, "turn-1");
+		await status.update(progress({ turnId: "turn-1", elapsedMs: 61_000 }));
+		await eventually(() => sends.length === 1);
+		await status.drain();
+		expect(deletions).toEqual([]);
+
+		const replacement = status.update(
+			progress({
+				turnId: "turn-2",
+				elapsedMs: 5_000,
+				activity: { kind: "thinking", label: "Planning" },
+			}),
+		);
+		await eventually(() => oldDeleteStarted && newSendStarted);
+		releaseOldDelete();
+		try {
+			await eventually(async () => {
+				const stored = JSON.parse(await readFile(storePath, "utf8")) as {
+					pending?: Record<string, unknown>;
+					messages?: Record<string, { turnId?: string }>;
+				};
+				return stored.pending === undefined && stored.messages?.["status-2"]?.turnId === "turn-2";
+			});
+			// Deferred cleanup for turn-1 finished while turn-2's send response was
+			// still pending; the accepted turn-2 message must still exist.
+			expect(deletions).toEqual(["status-1"]);
+			expect(errors).toEqual([]);
+		} finally {
+			releaseNewSend();
+			await replacement;
+			await status.drain();
+		}
+		expect(sends).toEqual(["bash · 1 min", "Planning · 5s"]);
+		expect(deletions).toEqual(["status-1"]);
+		const stored = JSON.parse(await readFile(storePath, "utf8")) as {
+			messages?: Record<string, { turnId?: string }>;
+		};
+		expect(Object.keys(stored.messages ?? {})).toEqual(["status-2"]);
+		expect(stored.messages?.["status-2"]?.turnId).toBe("turn-2");
+
+		// The next heartbeat must edit the surviving message, not leave it missing.
+		await status.update(
+			progress({
+				turnId: "turn-2",
+				elapsedMs: 6_000,
+				activity: { kind: "tool", label: "edit" },
+			}),
+		);
+		await eventually(() => edits.some((entry) => entry.id === "status-2" && entry.content === "edit · 6s"));
+		expect(deletions).toEqual(["status-1"]);
+		await status.clear("channel-1");
+		expect(deletions).toEqual(["status-1", "status-2"]);
+	});
+});
+
+test("new turn replacement does not mark a live in-flight send for deletion when cleanup scan misses it", async () => {
+	await withTempHome(async (home) => {
+		const storePath = join(home, "status-messages.json");
+		const sends: string[] = [];
+		const deletions: string[] = [];
+		const errors: string[] = [];
+		const history: Array<Record<string, unknown>> = [];
+		let historyFetchCount = 0;
+		let releaseOldDelete!: () => void;
+		const oldDeleteGate = new Promise<void>((resolve) => {
+			releaseOldDelete = resolve;
+		});
+		let oldDeleteStarted = false;
+		let releaseNewSend!: () => void;
+		const newSendGate = new Promise<void>((resolve) => {
+			releaseNewSend = resolve;
+		});
+		let newSendStarted = false;
+		let pendingNewMessage: Record<string, unknown> | undefined;
+		const oldMessage = {
+			id: "status-1",
+			author: { id: "bot-1", bot: true },
+			content: "bash · 1 min",
+			edit: async () => {},
+			delete: async () => {
+				oldDeleteStarted = true;
+				await oldDeleteGate;
+				deletions.push("status-1");
+			},
+		};
+		const channel = {
+			send: async (payload: { content: string; nonce?: string }) => {
+				sends.push(payload.content);
+				if (sends.length === 1) return oldMessage;
+				newSendStarted = true;
+				pendingNewMessage = {
+					id: "status-2",
+					author: { id: "bot-1", bot: true },
+					content: payload.content,
+					nonce: payload.nonce,
+					createdTimestamp: Date.now(),
+					edit: async () => {},
+					delete: async () => void deletions.push("status-2"),
+				};
+				await newSendGate;
+				return pendingNewMessage;
+			},
+			messages: {
+				fetch: async (target: string | { limit?: number }) => {
+					if (typeof target === "string") return target === "status-1" ? oldMessage : undefined;
+					historyFetchCount++;
+					return history;
+				},
+				delete: async (id: string) => void deletions.push(id),
+				edit: async () => {},
+			},
+		};
+		const discord: DiscordClientLike = {
+			user: { id: "bot-1" },
+			channels: { fetch: async () => channel },
+		};
+		const status = new ActivityStatusMessage(
+			discord,
+			{ error: (line: string) => void errors.push(line) },
+			Date.now,
+			{ enabled: true, delayMs: 1, editThrottleMs: 1, deleteRetries: 0 },
+			{},
+			storePath,
+			{ botUserId: () => "bot-1", orphanReconcileMs: 0, pendingReconcileRetryMs: 50 },
+		);
+		status.arm("channel-1", undefined, "turn-1");
+		await status.update(progress({ turnId: "turn-1", elapsedMs: 61_000 }));
+		await eventually(() => sends.length === 1);
+		await status.drain();
+
+		const replacement = status.update(
+			progress({
+				turnId: "turn-2",
+				elapsedMs: 5_000,
+				activity: { kind: "thinking", label: "Planning" },
+			}),
+		);
+		await eventually(() => oldDeleteStarted && newSendStarted);
+		releaseOldDelete();
+		await eventually(() => historyFetchCount >= 1);
+		// The retired turn's cleanup proved the in-flight turn-2 send absent and
+		// scheduled a retry; expose the accepted message before that retry runs.
+		history.push(pendingNewMessage as Record<string, unknown>);
+		try {
+			await eventually(() => historyFetchCount >= 2);
+			await Bun.sleep(10);
+			expect(deletions).toEqual(["status-1"]);
+			expect(errors).toEqual([]);
+		} finally {
+			releaseNewSend();
+			await replacement;
+			await status.drain();
+		}
+		expect(deletions).toEqual(["status-1"]);
+		const stored = JSON.parse(await readFile(storePath, "utf8")) as {
+			pending?: Record<string, unknown>;
+			messages?: Record<string, { turnId?: string }>;
+		};
+		expect(stored.pending).toBeUndefined();
+		expect(stored.messages?.["status-2"]?.turnId).toBe("turn-2");
+		await status.clear("channel-1");
+		expect(deletions).toEqual(["status-1", "status-2"]);
 	});
 });
 
