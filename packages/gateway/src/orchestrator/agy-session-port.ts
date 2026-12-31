@@ -44,7 +44,10 @@ function agyTurnAdapter(config: AgyEngineConfig, serverMode: AgyClient["serverMo
 		resolveModel: (selection) => resolveAgyModelAndEffort(selection, config.effort),
 		isTurnCommand: (command) =>
 			command.includes("--input-format stream-json") && command.includes("--output-format stream-json"),
-		compactArgs: (conversationId) => ["conversations", "compact", conversationId],
+		// Compaction runs without a TTY, where agy refuses to change a conversation
+		// unless `--yes` is passed. Keep the flag before the id so it is read as a
+		// flag even by a parser that stops at the first positional argument.
+		compactArgs: (conversationId) => ["conversations", "compact", "--yes", conversationId],
 		verifyCompactionEffect: true,
 		compactionFailureDetail: true,
 	};

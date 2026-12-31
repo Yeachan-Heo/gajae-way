@@ -56,6 +56,13 @@ function makeFakeAgySpawn(
 		}
 		if (cmd[1] === "conversations" && cmd[2] === "compact") {
 			invocations.push({ cmd, stdinLines: [], cwd: opts?.cwd ?? "" });
+			if (cmd[3] !== "--yes") {
+				return simpleProc(
+					1,
+					"",
+					"Error: refusing to change conversations in non-interactive mode without --yes (or pass --dry-run to preview)\n",
+				);
+			}
 			const exitCode = options.compactExitCode ?? 0;
 			return simpleProc(
 				exitCode,
@@ -506,14 +513,14 @@ describe("AgySessionPort", () => {
 			expect(secondCmd).toContain("--effort");
 			expect(secondCmd).toContain("high");
 
-			// Compaction delegates to `agy conversations compact agy-conv-1`
+			// Compaction delegates to `agy conversations compact --yes agy-conv-1`
 			const compact = await port.runCompaction({
 				sessionId: binding1.sessionId,
 				repo: workspace,
 				originKey: "slack/channel/C1",
 			});
 			expect(compact.status).toBe("succeeded");
-			expect(invocations[2]?.cmd.slice(1)).toEqual(["conversations", "compact", "agy-conv-1"]);
+			expect(invocations[2]?.cmd.slice(1)).toEqual(["conversations", "compact", "--yes", "agy-conv-1"]);
 
 			// `/new` rotates epoch -> fresh sessionId -> no --conversation on Turn 1 of epoch 2
 			store.transaction((tx) => {
@@ -3570,7 +3577,7 @@ describe("AgySessionPort", () => {
 				originKey: "slack/dm/COMPACT-CONTEXT-PERSISTED",
 			});
 			expect(compacted.status).toBe("succeeded");
-			expect(invocations.at(-1)?.cmd.slice(1)).toEqual(["conversations", "compact", "agy-conv-1"]);
+			expect(invocations.at(-1)?.cmd.slice(1)).toEqual(["conversations", "compact", "--yes", "agy-conv-1"]);
 			expect(await usage()).toBeUndefined();
 			const persisted = store2.core.metaGet(`agy_op:${binding.sessionId}:gw-compact-persist-1`);
 			expect(persisted).toBeDefined();
@@ -5308,6 +5315,7 @@ describe("AgySessionPort", () => {
 				repo: workspace,
 				originKey: "slack/dm/COMPACT-FAIL",
 			});
+			expect(invocations.at(-1)?.cmd.slice(1)).toEqual(["conversations", "compact", "--yes", "agy-conv-1"]);
 			expect(result).toEqual({
 				status: "failed",
 				code: "exit_1",
