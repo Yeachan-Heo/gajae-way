@@ -2054,7 +2054,7 @@ test("session-scoped connections cannot read cross-origin inbound disposition me
 	}
 });
 
-test("hosted-session context-only chat.send cannot persist context or a receipt for another origin", async () => {
+test("chat.send cannot persist a declined receipt for an origin outside the connection's binding", async () => {
 	const f = await workSocketFixture();
 	const sessionOrigin = { platform: "discord", kind: "channel", conversationId: "session-owned" } as const;
 	const otherOrigin = { platform: "discord", kind: "channel", conversationId: "other-owned" } as const;
@@ -2096,6 +2096,17 @@ test("hosted-session context-only chat.send cannot persist context or a receipt 
 			acceptedMessageIds: [],
 			declinedMessageIds: [],
 		});
+		// A declined image writes the same receipt without contextOnly.
+		const crossImage = await request(sessionClient, "chat.send", {
+			origin: otherOrigin,
+			messageId: crossMessage,
+			text: "image for another origin",
+			images: [await makePromptImage()],
+			engagement: { mentioned: false, group: true, authorId: "human" },
+		});
+		expect(crossImage).toMatchObject({ error: { code: "unauthorized" } });
+		expect(f.database.inbox.chatDeclinedReceipt("discord", crossMessage)).toBeUndefined();
+		expect(f.database.inbox.contextRowByMessage(otherKey, crossMessage)).toBeUndefined();
 		const ownMessage = "100000000000000022";
 		const own = await request(sessionClient, "chat.send", {
 			origin: sessionOrigin,
@@ -2106,14 +2117,25 @@ test("hosted-session context-only chat.send cannot persist context or a receipt 
 		expect(own).toMatchObject({ result: { turnId: null, engaged: false } });
 		expect(f.database.inbox.chatDeclinedReceipt("discord", ownMessage)).toBe(sessionKey);
 		const crossPlatform = "100000000000000023";
+		const slackOrigin = { platform: "slack", kind: "channel", conversationId: "chan" } as const;
 		const adapterCross = await request(adapterClient, "chat.send", {
-			origin: { platform: "slack", kind: "channel", conversationId: "chan" },
+			origin: slackOrigin,
 			messageId: crossPlatform,
 			text: "other platform",
 			engagement,
 		});
 		expect(adapterCross).toMatchObject({ error: { code: "unauthorized" } });
 		expect(f.database.inbox.chatDeclinedReceipt("slack", crossPlatform)).toBeUndefined();
+		expect(f.database.inbox.contextRowByMessage(originKey(slackOrigin), crossPlatform)).toBeUndefined();
+		const adapterOwnMessage = "100000000000000024";
+		const adapterOwn = await request(adapterClient, "chat.send", {
+			origin: otherOrigin,
+			messageId: adapterOwnMessage,
+			text: "declared platform context",
+			engagement,
+		});
+		expect(adapterOwn).toMatchObject({ result: { turnId: null, engaged: false } });
+		expect(f.database.inbox.chatDeclinedReceipt("discord", adapterOwnMessage)).toBe(otherKey);
 	} finally {
 		sessionClient.close();
 		adapterClient.close();

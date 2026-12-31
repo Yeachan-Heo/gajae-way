@@ -373,39 +373,47 @@ async function writeEntries(path: string, entries: readonly PendingImage[]): Pro
 	await syncDirectory(directory);
 }
 
-/** Directories whose own entry this process has already fsynced in their parent. */
-const durableDirectories = new Set<string>();
+/** Directories whose own entry this process has already fsynced in their parent, with the identity that was synced. */
+const durableDirectories = new Map<string, { readonly dev: number; readonly ino: number }>();
 
 /**
  * Creates `directory` and fsyncs the entry of every directory on its path, so a
  * host crash cannot lose the hierarchy under an admitted file. An existing
  * directory is not proof of durability: the adapter lease, the gateway or an
  * attempt whose fsync failed may have just created it. Each entry is therefore
- * synced once per process, up to the filesystem's mount point. Callers still
- * fsync the leaf after renaming a file into it.
+ * synced once per process, up to the filesystem's mount point, and cached by
+ * filesystem identity so an externally replaced directory is synced again.
+ * Callers still fsync the leaf after renaming a file into it.
  */
 export async function ensureDurableDirectory(directory: string, openFile: typeof open = open): Promise<void> {
 	const created = await mkdir(directory, { recursive: true, mode: 0o700 });
 	// Something removed a directory this process had synced; start over.
 	if (created !== undefined) durableDirectories.clear();
-	const unsynced: string[] = [];
+	const unsynced: Array<{ readonly path: string; readonly dev: number; readonly ino: number }> = [];
 	let current = await realpath(directory);
-	const { dev } = await stat(current);
-	while (!durableDirectories.has(current)) {
+	let currentInfo = await stat(current);
+	while (true) {
+		const cached = durableDirectories.get(current);
+		if (cached !== undefined && cached.dev === currentInfo.dev && cached.ino === currentInfo.ino) break;
 		const parent = dirname(current);
-		if (parent === current || (await stat(parent)).dev !== dev) break;
-		unsynced.push(current);
+		if (parent === current) break;
+		const parentInfo = await stat(parent);
+		if (parentInfo.dev !== currentInfo.dev) break;
+		unsynced.push({ path: current, dev: currentInfo.dev, ino: currentInfo.ino });
 		current = parent;
+		currentInfo = parentInfo;
 	}
 	// Shallowest first: a parent is durable before the entry created inside it.
 	for (const entry of unsynced.reverse()) {
 		try {
-			await syncDirectory(dirname(entry), openFile);
+			await syncDirectory(dirname(entry.path), openFile);
 		} catch (error) {
-			// A parent this user cannot read cannot be fsynced by this process at all.
+			// Hosts commonly deny reading an ancestor such as /home. This process can
+			// never fsync it, and refusing would block every image and cursor save.
 			if ((error as NodeJS.ErrnoException | null)?.code !== "EACCES") throw error;
+			continue;
 		}
-		durableDirectories.add(entry);
+		durableDirectories.set(entry.path, { dev: entry.dev, ino: entry.ino });
 	}
 }
 

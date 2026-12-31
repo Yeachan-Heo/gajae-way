@@ -2235,6 +2235,21 @@ function preflightDispositionOriginAuthorized(connection: Connection, origin: Or
 	return false;
 }
 
+/**
+ * Whether chat.send may write a declined receipt for `origin`. Connections bound to
+ * a hosted conversation principal or a declared adapter must match that binding;
+ * token-less untyped local connections have no bound identity to check.
+ */
+function declineReceiptOriginAuthorized(connection: Connection, origin: OriginRef): boolean {
+	if (
+		connection.sessionPrincipal === undefined &&
+		connection.sessionTokenDeclared !== true &&
+		connection.adapterDeclared !== true
+	)
+		return true;
+	return preflightDispositionOriginAuthorized(connection, origin);
+}
+
 function monitorOperatorAuthority(connection: Connection, database: Store, runtime: Runtime): boolean {
 	const principal = connection.sessionPrincipal;
 	if (principal === undefined && connection.sessionTokenDeclared === true) return false;
@@ -4062,24 +4077,24 @@ async function sendChat(
 		throw new ProtocolError("invalid_params", "chat.send requires a valid origin");
 	}
 	const key = originKey(origin);
-	// A connection bound to one conversation origin (hosted session) or one chat
-	// platform (declared adapter) may not write context or decline receipts for any
-	// other origin. Unbound local/test connections keep their existing behavior.
+	const contextOnly =
+		origin.platform !== "loopback" &&
+		(params.engagement as { contextOnly?: unknown } | undefined)?.contextOnly === true;
+	// Context-only messages and declined images leave a receipt that permanently keeps
+	// the message id from starting a turn, so check the caller before any ledger write.
 	if (
 		origin.platform !== "loopback" &&
-		(connection.sessionPrincipal !== undefined ||
-			connection.sessionTokenDeclared === true ||
-			connection.adapterDeclared === true) &&
-		!preflightDispositionOriginAuthorized(connection, origin)
+		(contextOnly || promptImages.length > 0) &&
+		!declineReceiptOriginAuthorized(connection, origin)
 	)
-		throw new ProtocolError("unauthorized", "chat.send requires an origin authorized for this connection");
+		throw new ProtocolError(
+			"unauthorized",
+			"chat.send context-only and image messages require an origin authorized for this connection",
+		);
 	// Context-only ingestion is a durable ledger append, never a command or turn.
 	// Handle it before command dispatch so a restored message whose text resembles
 	// a control command cannot mutate state while rebuilding context.
-	if (
-		origin.platform !== "loopback" &&
-		(params.engagement as { contextOnly?: unknown } | undefined)?.contextOnly === true
-	) {
+	if (contextOnly) {
 		const contextEngagement = params.engagement as {
 			mentioned?: unknown;
 			group?: unknown;

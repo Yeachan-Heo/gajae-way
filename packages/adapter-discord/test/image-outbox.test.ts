@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Buffer } from "node:buffer";
-import { mkdir, mkdtemp, open, readFile, realpath, rm, stat, unlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, open, readFile, realpath, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -372,6 +372,31 @@ describe("ImageOutbox", () => {
 		await rm(target, { recursive: true });
 		await ensureDurableDirectory(target, recordingOpen);
 		expect(synced.at(-1)).toBe(join(root, "home", "adapters"));
+
+		// Another process can recreate an already-existing path with a new identity.
+		await rename(target, `${target}-old`);
+		await mkdir(target, { recursive: true });
+		synced.length = 0;
+		await ensureDurableDirectory(target, recordingOpen);
+		expect(synced).toEqual([join(root, "home", "adapters")]);
+	});
+
+	test("an unreadable ancestor does not block admission and is not cached as durable", async () => {
+		const root = await realpath(directory);
+		const parent = join(root, "denied");
+		const target = join(parent, "leaf");
+		const deniedOpen = (async (path: string, flags: string, mode?: number) => {
+			if (path === parent) throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+			return open(path, flags as "r", mode);
+		}) as typeof open;
+		await ensureDurableDirectory(target, deniedOpen);
+		expect((await stat(target)).isDirectory()).toBe(true);
+		const synced: string[] = [];
+		await ensureDurableDirectory(target, (async (path: string, flags: string, mode?: number) => {
+			synced.push(path);
+			return open(path, flags as "r", mode);
+		}) as typeof open);
+		expect(synced).toEqual([parent]);
 	});
 
 	test("a failed ancestor fsync is retried although the directory now exists", async () => {
