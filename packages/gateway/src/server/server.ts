@@ -82,6 +82,7 @@ import {
 } from "../config";
 import { ACK_TIMEOUT_MS, buildDeliveryPayload, DeliveryService, isPostDeliveryId } from "../delivery/delivery";
 import { ReactionBudget } from "../delivery/reaction-budget";
+import { deterministicModelRefusalDeliveryId } from "../delivery-identity";
 import { type KevShadowInput, kevShadowEnabled, recordKevShadow } from "../engagement/kev-shadow";
 import {
 	BotAudienceTurnGuard,
@@ -6803,10 +6804,7 @@ async function createInboundTurnLifecycle(
 		if (nonLoopback) {
 			// A refused prompt is still pending. Its diagnostic must not occupy
 			// the eventual answer's delivery identity or terminal reply slot.
-			const deliveryId = `gw-m-${createHash("sha256")
-				.update(JSON.stringify([key, input.turn.triggerMessageId, "model_not_selected"]))
-				.digest("hex")
-				.slice(0, 32)}`;
+			const deliveryId = deterministicModelRefusalDeliveryId(key, input.turn.triggerMessageId);
 			const repeated = runtime.delivery.repeatsFailureNotice(origin, notice);
 			const payload = repeated ? undefined : runtime.delivery.prepareFailureNotice(turnId, origin, notice, deliveryId);
 			if (repeated)

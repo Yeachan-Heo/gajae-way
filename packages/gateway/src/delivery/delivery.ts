@@ -7,6 +7,7 @@ import {
 	originKey,
 	type ReactionRef,
 } from "@gajae-gateway/protocol";
+import { isTurnFailureNotice } from "../delivery-identity";
 import type { DeliveryRow, ExpiredDeliveryRow, LedgerOutcome } from "../store/groups/outbox";
 import { failureNoticeDeliveryKey } from "../store/groups/outbox";
 import type { Store } from "../store/store";
@@ -24,10 +25,7 @@ const DELIVERY_FRESHNESS_MS = 24 * 60 * 60 * 1_000;
  */
 export const FAILURE_NOTICE_COALESCE_WINDOW_MS = 5 * 60_000;
 
-/** Admin turn views classify a failed diagnostic by this prefix; keep it one predicate. */
-export function isTurnFailureNotice(text: string): boolean {
-	return text.trimStart().startsWith("[turn failed]");
-}
+export { isTurnFailureNotice };
 
 /**
  * Deterministic cross-post delivery ids: deterministicPostDeliveryId /

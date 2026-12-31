@@ -60,6 +60,8 @@ export interface RuntimeErrorDetail {
 	readonly message?: string;
 	/** The model provider's own code under a generic runtime code (`agent_error` → `token_expired`). */
 	readonly providerCode?: string;
+	/** Stable cause identity for breaker equality when `message` renders time-varying detail. */
+	readonly causeIdentity?: string;
 }
 
 /** A gjc failure that carries the runtime's own structured code. */
@@ -70,6 +72,8 @@ export class GjcRuntimeError extends Error {
 	readonly runtimeMessage: string | undefined;
 	/** The model provider's code, when the runtime's terminal outcome reported one. */
 	readonly providerCode: string | undefined;
+	/** Stable failure-cause identity, when the rendered message carries time-varying detail. */
+	readonly causeIdentity: string | undefined;
 
 	constructor(message: string, detail: RuntimeErrorDetail = {}) {
 		super(message);
@@ -77,6 +81,7 @@ export class GjcRuntimeError extends Error {
 		this.code = detail.code;
 		this.runtimeMessage = detail.message;
 		this.providerCode = detail.providerCode;
+		this.causeIdentity = detail.causeIdentity;
 	}
 }
 
@@ -626,7 +631,13 @@ const PROVIDER_CODE_REMEDIES = new Map<string, string>([
  */
 export function failureFingerprint(error: unknown): string {
 	const described = describeFailure(error);
-	return JSON.stringify([described.code ?? null, described.providerCode ?? null, described.message]);
+	// A rendered retry deadline differs between otherwise identical failures; use
+	// the producer's stable cause identity when present so the streak keeps counting.
+	const cause =
+		error instanceof GjcRuntimeError && error.causeIdentity !== undefined
+			? (firstDiagnosis(error.causeIdentity) ?? described.message)
+			: described.message;
+	return JSON.stringify([described.code ?? null, described.providerCode ?? null, cause]);
 }
 
 /**

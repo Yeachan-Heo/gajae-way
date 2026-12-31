@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { OriginRef } from "@gajae-gateway/protocol";
 import type { GatewayConfig } from "../src/config";
 import { DeliveryService } from "../src/delivery/delivery";
+import { deterministicModelRefusalDeliveryId, deterministicTerminalDeliveryId } from "../src/delivery-identity";
 import {
 	IDENTICAL_TURN_FAILURE_THRESHOLD,
 	PersonaSessionManager,
@@ -38,6 +39,10 @@ const PROVIDER_UNAVAILABLE_DETAIL: ScriptedFailureDetail = {
 const REFUSAL_DETAIL: ScriptedFailureDetail = {
 	code: "agent_error",
 	outcome: { ...PROVIDER_DOWN_OUTCOME, providerCode: "untrusted_safety_stop" },
+};
+const RATE_LIMIT_DETAIL: ScriptedFailureDetail = {
+	code: "error",
+	outcome: { code: "error", phase: "submission", category: "provider_transport", provenance: "agent_failed" },
 };
 
 let directory = "";
@@ -134,6 +139,241 @@ test("repeated identical [turn failed] notices coalesce to one ledger row per or
 		const afterExpiry = notify("turn-37", CHANNEL, FAILURE_NOTICE, "gw-t-37");
 		expect(afterExpiry.coalesced).toBe(false);
 	} finally {
+		database.close();
+	}
+});
+
+test("base-version failure notices without the marker still coalesce after upgrade", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-legacy-coalesce-"));
+	const database = await Store.open(join(directory, "gateway.db"));
+	try {
+		const ledger = new DeliveryService(database);
+		const notify = (turnId: string, origin: OriginRef, text: string, deliveryId: string) => {
+			const coalesced = ledger.repeatsFailureNotice(origin, text);
+			return {
+				coalesced,
+				payload: coalesced ? undefined : ledger.prepareFailureNotice(turnId, origin, text, deliveryId),
+			};
+		};
+
+		// A confirmed base-version notice (ordinary prepare, no marker) still suppresses a repeat in the window.
+		const confirmedLegacyId = deterministicTerminalDeliveryId(CHANNEL_KEY, "legacy-confirmed-message", 0);
+		database.transaction((tx) => {
+			database.inbox.enqueue(tx, {
+				messageId: "legacy-confirmed-message",
+				originKey: CHANNEL_KEY,
+				originRefJson: JSON.stringify(CHANNEL),
+				body: "message that failed",
+				source: "platform",
+			});
+			database.inbox.bindTurn(tx, {
+				messageId: "legacy-confirmed-message",
+				originKey: CHANNEL_KEY,
+				epoch: 0,
+				opRef: "gw-p-legacy-confirmed",
+				sessionId: "session-legacy",
+			});
+			database.inbox.turnComplete(tx, "gw-p-legacy-confirmed", "turn_failed");
+		});
+		expect(
+			ledger.prepare("turn-legacy-confirmed", CHANNEL, FAILURE_NOTICE, undefined, confirmedLegacyId)?.deliveryId,
+		).toBe(confirmedLegacyId);
+		expect(database.core.metaGet(`failure-notice-delivery:${confirmedLegacyId}`)).toBeUndefined();
+		ledger.markInflight(confirmedLegacyId);
+		ledger.confirm(confirmedLegacyId);
+		const afterConfirmed = notify("turn-after-confirmed", CHANNEL, FAILURE_NOTICE, "gw-t-after-confirmed");
+		expect(afterConfirmed.coalesced).toBe(true);
+		expect(afterConfirmed.payload).toBeUndefined();
+
+		// An unsettled base-version notice from a prior trigger suppresses a later queue.
+		const unsettledOrigin = { platform: "discord", kind: "channel", conversationId: "chan-legacy-unsettled" } as const;
+		const unsettledKey = "discord/channel/chan-legacy-unsettled";
+		const unsettledLegacyId = deterministicTerminalDeliveryId(unsettledKey, "legacy-pending-message", 0);
+		// The gateway stopped before this turn's terminal link was closed.
+		database.transaction((tx) => {
+			database.inbox.enqueue(tx, {
+				messageId: "legacy-pending-message",
+				originKey: unsettledKey,
+				originRefJson: JSON.stringify(unsettledOrigin),
+				body: "message that failed",
+				source: "platform",
+			});
+			database.inbox.bindTurn(tx, {
+				messageId: "legacy-pending-message",
+				originKey: unsettledKey,
+				epoch: 0,
+				opRef: "gw-p-legacy-pending",
+				sessionId: "session-pending",
+			});
+		});
+		database.core.metaSet(`turn-failed:${unsettledKey}:gw-p-legacy-pending`, new Date().toISOString());
+		expect(
+			ledger.prepare("turn-legacy-pending", unsettledOrigin, FAILURE_NOTICE, undefined, unsettledLegacyId)?.deliveryId,
+		).toBe(unsettledLegacyId);
+		ledger.markInflight(unsettledLegacyId);
+		expect(notify("turn-after-pending", unsettledOrigin, FAILURE_NOTICE, "gw-t-after-pending").coalesced).toBe(true);
+		expect(database.outbox.rows().filter((row) => row.origin_key === unsettledKey)).toHaveLength(1);
+
+		// A stalled turn that had already spoken links its trigger to that interim delivery, not to the notice.
+		const interimOrigin = { platform: "discord", kind: "channel", conversationId: "chan-legacy-interim" } as const;
+		const interimKey = "discord/channel/chan-legacy-interim";
+		const interimLegacyId = deterministicTerminalDeliveryId(interimKey, "legacy-interim-message", 0);
+		database.transaction((tx) => {
+			database.inbox.enqueue(tx, {
+				messageId: "legacy-interim-message",
+				originKey: interimKey,
+				originRefJson: JSON.stringify(interimOrigin),
+				body: "message that stalled",
+				source: "platform",
+			});
+			database.inbox.bindTurn(tx, {
+				messageId: "legacy-interim-message",
+				originKey: interimKey,
+				epoch: 0,
+				opRef: "gw-p-legacy-interim",
+				sessionId: "session-interim",
+			});
+			database.inbox.claimTerminal(tx, "gw-p-legacy-interim", 0, "gw-i-legacy-interim");
+		});
+		ledger.prepare("turn-legacy-interim", interimOrigin, FAILURE_NOTICE, undefined, interimLegacyId);
+		expect(notify("turn-after-interim", interimOrigin, FAILURE_NOTICE, "gw-t-after-interim").coalesced).toBe(true);
+
+		// With no trigger row left there is no failure provenance, so the notice is sent.
+		const sweptOrigin = { platform: "discord", kind: "channel", conversationId: "chan-legacy-swept" } as const;
+		const sweptId = deterministicTerminalDeliveryId("discord/channel/chan-legacy-swept", "swept-message", 0);
+		ledger.prepare("turn-legacy-swept", sweptOrigin, FAILURE_NOTICE, undefined, sweptId);
+		expect(notify("turn-after-swept", sweptOrigin, FAILURE_NOTICE, "gw-t-after-swept").coalesced).toBe(false);
+
+		// A base-version model-refusal notice carries the deterministic gw-m- delivery id.
+		const refusalOrigin = { platform: "discord", kind: "channel", conversationId: "chan-legacy-refusal" } as const;
+		const refusalKey = "discord/channel/chan-legacy-refusal";
+		const refusalText =
+			"[turn failed] model_not_selected: request was not admitted because no model is selected Send /model <id> or /new";
+		const legacyRefusalId = deterministicModelRefusalDeliveryId(refusalKey, "legacy-refusal-message");
+		expect(
+			ledger.prepare("turn-legacy-refusal", refusalOrigin, refusalText, undefined, legacyRefusalId)?.deliveryId,
+		).toBe(legacyRefusalId);
+		expect(notify("turn-after-refusal", refusalOrigin, refusalText, "gw-m-after").coalesced).toBe(true);
+
+		// An ordinary terminal reply that quotes the notice verbatim is still not failure provenance,
+		// even when it uses the trigger's deterministic slot-0 delivery id.
+		const quoteOrigin = { platform: "discord", kind: "channel", conversationId: "chan-legacy-quote" } as const;
+		const quoteKey = "discord/channel/chan-legacy-quote";
+		const quoteDeliveryId = deterministicTerminalDeliveryId(quoteKey, "quote-message", 0);
+		database.transaction((tx) => {
+			database.inbox.enqueue(tx, {
+				messageId: "quote-message",
+				originKey: quoteKey,
+				originRefJson: JSON.stringify(quoteOrigin),
+				body: "quote the failure notice",
+				source: "platform",
+			});
+			database.inbox.bindTurn(tx, {
+				messageId: "quote-message",
+				originKey: quoteKey,
+				epoch: 0,
+				opRef: "gw-p-quote-message",
+				sessionId: "session-quote",
+			});
+			database.inbox.claimTerminal(tx, "gw-p-quote-message", 0, quoteDeliveryId);
+		});
+		expect(ledger.prepare("turn-quote", quoteOrigin, FAILURE_NOTICE, undefined, quoteDeliveryId)?.deliveryId).toBe(
+			quoteDeliveryId,
+		);
+		ledger.confirm(quoteDeliveryId);
+		expect(notify("turn-after-quote", quoteOrigin, FAILURE_NOTICE, "gw-t-after-quote").coalesced).toBe(false);
+	} finally {
+		database.close();
+	}
+});
+
+test("rate-limit failures with distinct retry deadlines share one breaker fingerprint", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-breaker-ratelimit-"));
+	const workspace = join(directory, "workspace");
+	await mkdir(workspace, { recursive: true });
+	const database = await Store.open(join(directory, "gateway.db"));
+	type Timer = { work: () => void; cleared: boolean };
+	const timers: Timer[] = [];
+	const setTimeoutFn = (work: () => void) => {
+		const timer: Timer = { work, cleared: false };
+		timers.push(timer);
+		return timer;
+	};
+	const clearTimeoutFn = (timer: unknown) => {
+		const found = timers.find((entry) => entry === timer);
+		if (found) found.cleared = true;
+	};
+	const notices: string[] = [];
+	const logs: string[] = [];
+	let previousTerminalAt = 0;
+	const port = new ScriptedSessionPort({
+		onBind: (input) => `session-${input.originKey}-${input.epoch}`,
+		onSend: async (input, scripted) => {
+			port.setFailedTurnEvidence(input.sessionId, "provider_rate_limited", 30_000);
+			// Distinct terminal timestamps render distinct retry deadlines on the notice.
+			while (Date.now() <= previousTerminalAt) await Bun.sleep(1);
+			scripted.fail(input.opRef, "429 rate limited", RATE_LIMIT_DETAIL);
+			previousTerminalAt = Date.now();
+		},
+	});
+	attachTestBrokerOwnership(database, port, join(directory, "agent"));
+	const manager = new PersonaSessionManager({
+		database,
+		port,
+		instanceId: "breaker-rate-limit-test",
+		repo: workspace,
+		now: () => Date.now(),
+		setTimeout: setTimeoutFn,
+		clearTimeout: clearTimeoutFn,
+		log: (line) => logs.push(line),
+		onTurnStart: ({ trigger }) => ({
+			text: trigger.body,
+			onFailure: ({ error }) => {
+				notices.push(formatFailureNotice(error));
+			},
+		}),
+	});
+	const enqueue = (index: number): void => {
+		expect(
+			database.transaction((tx) =>
+				database.inbox.enqueue(tx, {
+					messageId: `m-${index}`,
+					originKey: LOOPBACK_KEY,
+					originRefJson: JSON.stringify(LOOPBACK),
+					body: `message ${index}`,
+					source: "platform",
+				}),
+			),
+		).toBe(true);
+	};
+	const breakerOpened = () => logs.filter((line) => line.startsWith("turn_failure_breaker_open ")).length;
+	try {
+		for (let index = 1; index <= IDENTICAL_TURN_FAILURE_THRESHOLD; index++) {
+			enqueue(index);
+			await manager.notifyInbound(LOOPBACK_KEY);
+			await eventually(() => notices.length === index, `rate-limit failure ${index} did not settle`);
+		}
+		await eventually(() => breakerOpened() === 1, "same-cause rate limits did not open the breaker");
+		expect(notices).toHaveLength(IDENTICAL_TURN_FAILURE_THRESHOLD);
+		for (const notice of notices)
+			expect(notice).toMatch(
+				/^\[turn failed\] provider_rate_limited: model provider rate limit reached; retry after \S+$/,
+			);
+		expect(new Set(notices).size).toBe(IDENTICAL_TURN_FAILURE_THRESHOLD);
+		expect(logs.filter((line) => line.includes("reason=provider_rate_limited"))).toHaveLength(
+			IDENTICAL_TURN_FAILURE_THRESHOLD,
+		);
+		expect(logs.find((line) => line.startsWith("turn_failure_breaker_open "))).toContain(
+			`consecutive=${IDENTICAL_TURN_FAILURE_THRESHOLD}`,
+		);
+		expect(port.sends).toHaveLength(IDENTICAL_TURN_FAILURE_THRESHOLD);
+
+		enqueue(IDENTICAL_TURN_FAILURE_THRESHOLD + 1);
+		await manager.notifyInbound(LOOPBACK_KEY);
+		expect(database.inbox.pendingCount(LOOPBACK_KEY)).toBe(1);
+		expect(port.sends).toHaveLength(IDENTICAL_TURN_FAILURE_THRESHOLD);
+	} finally {
+		await manager.stop();
 		database.close();
 	}
 });

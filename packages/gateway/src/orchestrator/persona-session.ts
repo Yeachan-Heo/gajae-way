@@ -10376,11 +10376,15 @@ function terminalError(
 			evidence.retryAfterMs !== undefined && typeof terminalAt === "number" && Number.isFinite(terminalAt)
 				? new Date(terminalAt + evidence.retryAfterMs).toISOString()
 				: undefined;
-		const message = `model provider rate limit reached${retryAt ? `; retry after ${retryAt}` : ""}`;
+		const cause = "model provider rate limit reached";
+		const message = `${cause}${retryAt ? `; retry after ${retryAt}` : ""}`;
 		return new GjcRuntimeError(`provider_rate_limited: ${message}`, {
 			code: "provider_rate_limited",
 			...provider,
 			message,
+			// Breaker identity stays on the stable cause: distinct retry deadlines
+			// for one outage must not reset the consecutive-failure streak.
+			causeIdentity: cause,
 		});
 	}
 	if (evidence?.reason === "provider_quota_exhausted") {
