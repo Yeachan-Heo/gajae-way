@@ -22,6 +22,10 @@ export {
 	writeGatewayServingMarker,
 } from "./serving";
 export {
+	probeUnixSocketConnect,
+	type UnixSocketConnectProbe,
+} from "./socket-connect";
+export {
 	clearGatewayStoppingMarker,
 	type GatewayStoppingMarker,
 	readGatewayStoppingMarker,

@@ -5,6 +5,7 @@ import {
 	type LeaseOwner,
 	leaseHeld,
 	markGatewayServingDrain,
+	probeUnixSocketConnect,
 	readGatewayServingMarker,
 	readGatewayStoppingMarker,
 	readLeaseOwner,
@@ -130,12 +131,32 @@ async function isEffectiveGatewaySocket(socketPath: string, home: string): Promi
 	return effective !== undefined && resolve(socketPath) === effective;
 }
 
-type SocketConnectProbe = { readonly accepts: true } | { readonly accepts: false; readonly error: unknown };
+type SocketConnectProbe =
+	| { readonly accepts: true }
+	| { readonly accepts: false; readonly code: string | undefined; readonly error: unknown };
+
+export class GatewaySocketPermissionDeniedError extends Error {
+	readonly code: "EPERM" | "EACCES";
+
+	constructor(code: "EPERM" | "EACCES", socketPath: string, cause: unknown) {
+		super(`gateway socket connect permission denied (${code}) at ${socketPath}`, { cause });
+		this.name = "GatewaySocketPermissionDeniedError";
+		this.code = code;
+	}
+}
 
 function socketConnectErrorCode(error: unknown): string | undefined {
 	if (typeof error !== "object" || error === null || !("code" in error)) return undefined;
 	const code = (error as { code?: unknown }).code;
 	return typeof code === "string" ? code : undefined;
+}
+
+function socketPermissionDeniedError(
+	socketProbe: SocketConnectProbe,
+	socketPath: string,
+): GatewaySocketPermissionDeniedError | undefined {
+	if (socketProbe.accepts || (socketProbe.code !== "EPERM" && socketProbe.code !== "EACCES")) return undefined;
+	return new GatewaySocketPermissionDeniedError(socketProbe.code, socketPath, socketProbe.error);
 }
 
 async function probeSocketConnection(socketPath: string): Promise<SocketConnectProbe> {
@@ -152,13 +173,23 @@ async function probeSocketConnection(socketPath: string): Promise<SocketConnectP
 		socket.end();
 		return { accepts: true };
 	} catch (error) {
-		return { accepts: false, error };
+		const reportedCode = socketConnectErrorCode(error);
+		// Bun maps a seccomp EPERM/EACCES on connect(2) or socket(AF_UNIX) to
+		// ECONNREFUSED, so recover the real kernel errno before deciding whether the
+		// refusal is genuine or the client is sandboxed.
+		const native = probeUnixSocketConnect(socketPath);
+		if (native?.connected) return { accepts: true };
+		return { accepts: false, code: native?.code ?? reportedCode, error };
 	}
 }
 
 /** True when a listener accepts a Unix socket connection at `socketPath`. */
 export async function gatewaySocketAcceptsConnections(socketPath: string): Promise<boolean> {
-	return (await probeSocketConnection(socketPath)).accepts;
+	const socketProbe = await probeSocketConnection(socketPath);
+	if (socketProbe.accepts) return true;
+	const denied = socketPermissionDeniedError(socketProbe, socketPath);
+	if (denied) throw denied;
+	return false;
 }
 
 /**
@@ -176,12 +207,8 @@ export async function readGatewayStatus(
 		// A client-side sandbox can deny connect(2) with EPERM/EACCES even though the
 		// gateway lease is readable and the gateway is healthy. Never turn that
 		// permission failure into a fabricated stopping/booting status.
-		const code = socketConnectErrorCode(socketProbe.error);
-		if (code === "EPERM" || code === "EACCES") {
-			throw new Error(`gateway socket connect permission denied (${code}) at ${socketPath}`, {
-				cause: socketProbe.error,
-			});
-		}
+		const denied = socketPermissionDeniedError(socketProbe, socketPath);
+		if (denied) throw denied;
 		const owner = await liveGatewayLease(home);
 		if (owner && (await isEffectiveGatewaySocket(socketPath, home))) {
 			const stopping = await readGatewayStoppingMarker(home);
@@ -264,8 +291,10 @@ export async function readGatewayStatus(
 	}
 }
 
+export type GatewayStatusProbeOutcome = "healthy" | "failed" | "inconclusive";
+
 export interface GatewayStatusProbeResult {
-	readonly ok: boolean;
+	readonly outcome: GatewayStatusProbeOutcome;
 	readonly status?: GatewayStatusResult;
 	readonly error?: string;
 }
@@ -292,9 +321,11 @@ export async function probeGatewayStatus(
 			signal: controller.signal,
 			...(options.observeServing === undefined ? {} : { observeServing: options.observeServing }),
 		});
-		return { ok: true, status };
+		return { outcome: "healthy", status };
 	} catch (error) {
-		return { ok: false, error: error instanceof Error ? error.message : String(error) };
+		const message = error instanceof Error ? error.message : String(error);
+		if (error instanceof GatewaySocketPermissionDeniedError) return { outcome: "inconclusive", error: message };
+		return { outcome: "failed", error: message };
 	} finally {
 		clearTimeout(timer);
 	}

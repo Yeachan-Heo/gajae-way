@@ -28,7 +28,11 @@ import {
 	upStopTokenPath,
 } from "@gajae-gateway/home";
 import { GajaewayClient } from "@gajae-gateway/sdk";
-import { effectiveGatewaySocketPath, gatewaySocketAcceptsConnections } from "./gateway-status";
+import {
+	effectiveGatewaySocketPath,
+	GatewaySocketPermissionDeniedError,
+	gatewaySocketAcceptsConnections,
+} from "./gateway-status";
 import { readServiceEngineConfig } from "./services";
 import { enabledAdapters, type RunSetupOptions, runSetup, SETUP_ENGINES, type SetupEngine, SetupError } from "./setup";
 import { type RunSpawnOptions, runSpawn } from "./spawn";
@@ -2018,7 +2022,8 @@ export async function runDown(options: DownOptions): Promise<DownResult> {
 		} else {
 			try {
 				unmanagedLive = (await probeGateway(socket)).live;
-			} catch {
+			} catch (error) {
+				if (error instanceof GatewaySocketPermissionDeniedError) throw error;
 				unmanagedLive = false;
 			}
 			if (unmanagedLive) {

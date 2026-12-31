@@ -68,7 +68,7 @@ test("status probe reports a live booting gateway as degraded starting instead o
 	});
 	expect(status.readiness?.reason).toContain("gateway_starting");
 	const probe = await probeGatewayStatus(socketPath, directory, 1_000);
-	expect(probe.ok).toBe(true);
+	expect(probe.outcome).toBe("healthy");
 	expect(probe.status?.lifecycle).toBe("starting");
 });
 
@@ -85,7 +85,7 @@ test("status probe fails a stalled pre-listener boot past the startup grace", as
 		})}\n`,
 	);
 	const probe = await probeGatewayStatus(socketPath, directory, 1_000);
-	expect(probe.ok).toBe(false);
+	expect(probe.outcome).toBe("failed");
 	expect(probe.error).toContain("gateway starting probe timed out");
 	await expect(
 		readGatewayStatus(socketPath, directory, {
@@ -362,7 +362,7 @@ test("status fallback ignores a relative configured socket path instead of resol
 	lease = await acquireLease(directory, "gateway");
 	await writeFile(join(directory, "config.json"), JSON.stringify({ socketPath: "gateway.sock" }));
 	const probe = await probeGatewayStatus(join(directory, "gateway.sock"), directory, 100);
-	expect(probe.ok).toBe(false);
+	expect(probe.outcome).toBe("failed");
 	await expect(
 		readGatewayStatus(join(directory, "gateway.sock"), directory, {
 			negotiationTimeoutMs: 50,
@@ -404,7 +404,7 @@ test("CLI healthcheck refuses a relative configured socket path", async () => {
 test("status probe still fails fast when no live lease owns the socket", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-cli-status-none-"));
 	const probe = await probeGatewayStatus(join(directory, "missing.sock"), directory, 50);
-	expect(probe.ok).toBe(false);
+	expect(probe.outcome).toBe("failed");
 	expect(probe.error).toBeDefined();
 });
 
@@ -413,7 +413,7 @@ test("status fallback ignores a held home lease for a different unavailable sock
 	lease = await acquireLease(directory, "gateway");
 	const otherSocket = join(directory, "other.sock");
 	const probe = await probeGatewayStatus(otherSocket, directory, 100);
-	expect(probe.ok).toBe(false);
+	expect(probe.outcome).toBe("failed");
 	await expect(
 		readGatewayStatus(otherSocket, directory, {
 			negotiationTimeoutMs: 50,
@@ -431,7 +431,7 @@ test("status fallback honors a configured socket path only when it matches the r
 	const status = await readGatewayStatus(configuredSocket, directory);
 	expect(status.lifecycle).toBe("starting");
 	const probe = await probeGatewayStatus(join(directory, "gateway.sock"), directory, 100);
-	expect(probe.ok).toBe(false);
+	expect(probe.outcome).toBe("failed");
 });
 
 test("status fallback distinguishes stopping from booting and bounds a wedged stop", async () => {
@@ -448,7 +448,7 @@ test("status fallback distinguishes stopping from booting and bounds a wedged st
 	});
 	expect(stopping.readiness?.reason).toContain("gateway_stopping");
 	const fresh = await probeGatewayStatus(socketPath, directory, 1_000);
-	expect(fresh.ok).toBe(true);
+	expect(fresh.outcome).toBe("healthy");
 	expect(fresh.status?.lifecycle).toBe("stopping");
 
 	await writeGatewayStoppingMarker(directory, {
@@ -457,7 +457,7 @@ test("status fallback distinguishes stopping from booting and bounds a wedged st
 		sinceMs: Date.now() - GATEWAY_STOPPING_GRACE_MS - 1_000,
 	});
 	const expired = await probeGatewayStatus(socketPath, directory, 1_000);
-	expect(expired.ok).toBe(false);
+	expect(expired.outcome).toBe("failed");
 	expect(expired.error).toContain("gateway stopping probe timed out");
 });
 
@@ -482,7 +482,7 @@ test("marker-less daemon drain is recognized from a prior serving observation an
 	);
 
 	const draining = await probeGatewayStatus(socketPath, directory, 1_000);
-	expect(draining.ok).toBe(true);
+	expect(draining.outcome).toBe("healthy");
 	expect(draining.status?.lifecycle).toBe("stopping");
 	const marked = await readGatewayServingMarker(directory);
 	expect(marked?.drainingSinceMs).toBeDefined();
@@ -492,7 +492,7 @@ test("marker-less daemon drain is recognized from a prior serving observation an
 		drainingSinceMs: Date.now() - GATEWAY_STOPPING_GRACE_MS - 1_000,
 	});
 	const expired = await probeGatewayStatus(socketPath, directory, 1_000);
-	expect(expired.ok).toBe(false);
+	expect(expired.outcome).toBe("failed");
 	expect(expired.error).toContain("gateway stopping probe timed out");
 
 	await writeGatewayServingMarker(directory, {
@@ -501,7 +501,7 @@ test("marker-less daemon drain is recognized from a prior serving observation an
 		drainingSinceMs: undefined,
 	});
 	const stalled = await probeGatewayStatus(socketPath, directory, 1_000);
-	expect(stalled.ok).toBe(false);
+	expect(stalled.outcome).toBe("failed");
 	expect(stalled.error).toContain("gateway starting probe timed out");
 });
 
@@ -553,7 +553,10 @@ function withDroppedDacOverride(command: readonly string[]): string[] {
 async function probePermissionDeniedInDroppedProcess(
 	socketPath: string,
 	home: string,
-): Promise<{ readonly readError: string | null; readonly probe: { readonly ok: boolean; readonly error?: string } }> {
+): Promise<{
+	readonly readError: string | null;
+	readonly probe: { readonly outcome: string; readonly error?: string };
+}> {
 	const moduleUrl = pathToFileURL(join(import.meta.dir, "../src/gateway-status.ts")).href;
 	const script = `
 import { readGatewayStatus, probeGatewayStatus } from ${JSON.stringify(moduleUrl)};
@@ -582,7 +585,7 @@ console.log(JSON.stringify({ readError, probe }));
 	expect(code, stderr).toBe(0);
 	return JSON.parse(stdout.trim()) as {
 		readonly readError: string | null;
-		readonly probe: { readonly ok: boolean; readonly error?: string };
+		readonly probe: { readonly outcome: string; readonly error?: string };
 	};
 }
 
@@ -610,14 +613,14 @@ test("status probe reports a socket permission error instead of inferring stoppi
 		if (bypassesSocketPermissions) {
 			const result = await probePermissionDeniedInDroppedProcess(socketPath, directory);
 			expect(result.readError).toMatch(/gateway socket connect permission denied/);
-			expect(result.probe.ok).toBe(false);
+			expect(result.probe.outcome).toBe("inconclusive");
 			expect(result.probe.error).toMatch(/permission denied.*(?:EACCES|EPERM)|(?:EACCES|EPERM)/);
 		} else {
 			await expect(readGatewayStatus(socketPath, directory)).rejects.toThrow(
 				/gateway socket connect permission denied/,
 			);
 			const probe = await probeGatewayStatus(socketPath, directory, 100);
-			expect(probe.ok).toBe(false);
+			expect(probe.outcome).toBe("inconclusive");
 			expect(probe.error).toMatch(/permission denied.*(?:EACCES|EPERM)|(?:EACCES|EPERM)/);
 		}
 	} finally {
@@ -625,6 +628,158 @@ test("status probe reports a socket permission error instead of inferring stoppi
 		listener.stop(true);
 	}
 });
+
+test.skipIf(process.platform !== "linux")(
+	"status probe rejects seccomp-denied connect and socket instead of inferring stopping",
+	async () => {
+		directory = await mkdtemp(join(tmpdir(), "gajaeway-cli-status-seccomp-"));
+		lease = await acquireLease(directory, "gateway");
+		const owner = await readLeaseOwner(directory, "gateway");
+		if (!owner) throw new Error("missing lease owner");
+		const socketPath = join(directory, "gateway.sock");
+		const fixture = join(import.meta.dir, "fixtures/seccomp-socket-probe.ts");
+		const cwd = join(import.meta.dir, "../../..");
+		const listener = Bun.listen({
+			unix: socketPath,
+			socket: {
+				open() {},
+				data() {},
+			},
+		});
+		try {
+			await writeGatewayServingMarker(directory, {
+				pid: owner.pid,
+				token: owner.token,
+				startedAt: owner.startedAt,
+				observedAtMs: Date.now(),
+			});
+			for (const mode of ["connect", "socket"] as const) {
+				for (const errnoName of ["EPERM", "EACCES"] as const) {
+					const resultPath = join(directory, `seccomp-${mode}-${errnoName}.json`);
+					const child = Bun.spawn([process.execPath, fixture, mode, errnoName, socketPath, resultPath], {
+						cwd,
+						env: { ...process.env, GAJAEWAY_HOME: directory },
+						stdout: "pipe",
+						stderr: "pipe",
+					});
+					const [stdout, stderr, code] = await Promise.all([
+						new Response(child.stdout).text(),
+						new Response(child.stderr).text(),
+						child.exited,
+					]);
+					const denial = `gateway socket connect permission denied (${errnoName})`;
+					expect(code, stderr.trim()).toBe(1);
+					expect(stdout).toBe("");
+					expect(stderr).toContain(denial);
+					const result = JSON.parse(await readFile(resultPath, "utf8")) as {
+						mode: string;
+						errnoName: string;
+						readError: string | null;
+						readLifecycle: string | null;
+						accepts: boolean | null;
+						acceptsError: string | null;
+						probe: { outcome: string; error: string | null; lifecycle: string | null };
+					};
+					expect(result.mode).toBe(mode);
+					expect(result.errnoName).toBe(errnoName);
+					expect(result.readError).toContain(denial);
+					expect(result.readLifecycle).toBeNull();
+					expect(result.probe.outcome).toBe("inconclusive");
+					expect(result.probe.error).toContain(denial);
+					expect(result.accepts).toBeNull();
+					expect(result.acceptsError).toContain(denial);
+					const marker = await readGatewayServingMarker(directory);
+					expect(marker?.token).toBe(owner.token);
+					expect(marker?.drainingSinceMs).toBeUndefined();
+				}
+			}
+		} finally {
+			listener.stop(true);
+		}
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"full listener backlog returns EAGAIN promptly without blocking the probe or healthcheck",
+	async () => {
+		directory = await mkdtemp(join(tmpdir(), "gajaeway-cli-status-backlog-"));
+		const socketPath = join(directory, "gateway.sock");
+		const readyPath = join(directory, "listener.ready");
+		const resultPath = join(directory, "probe.json");
+		const statePath = join(directory, "healthcheck.json");
+		await writeFile(
+			statePath,
+			JSON.stringify({ consecutiveFailures: HEALTHCHECK_FAILURE_THRESHOLD - 1, restartTimes: [], lastSuccessAt: null }),
+		);
+		const cwd = join(import.meta.dir, "../../..");
+		const fixtureDir = join(import.meta.dir, "fixtures");
+		const listener = Bun.spawn(
+			[process.execPath, join(fixtureDir, "full-backlog-listener.ts"), socketPath, readyPath],
+			{
+				cwd,
+				stdout: "pipe",
+				stderr: "pipe",
+			},
+		);
+		try {
+			const readyDeadline = Date.now() + 5_000;
+			while (!existsSync(readyPath)) {
+				if (listener.exitCode !== null) {
+					throw new Error(`listener exited early: ${await new Response(listener.stderr).text()}`);
+				}
+				if (Date.now() > readyDeadline) throw new Error("listener backlog did not become ready");
+				await Bun.sleep(20);
+			}
+			const probeChild = Bun.spawn(
+				[
+					process.execPath,
+					join(fixtureDir, "full-backlog-probe.ts"),
+					socketPath,
+					directory,
+					"250",
+					resultPath,
+					statePath,
+				],
+				{
+					cwd,
+					env: { ...process.env, GAJAEWAY_HOME: directory },
+					stdout: "pipe",
+					stderr: "pipe",
+				},
+			);
+			let killedByDeadline = false;
+			const deadline = setTimeout(() => {
+				killedByDeadline = true;
+				probeChild.kill("SIGKILL");
+			}, 3_000);
+			const [stdout, stderr, code] = await Promise.all([
+				new Response(probeChild.stdout).text(),
+				new Response(probeChild.stderr).text(),
+				probeChild.exited,
+			]);
+			clearTimeout(deadline);
+			expect(killedByDeadline, `probe child hung: stdout=${stdout} stderr=${stderr}`).toBe(false);
+			expect(code, stderr).toBe(0);
+			const result = JSON.parse(await readFile(resultPath, "utf8")) as {
+				native: { connected: boolean; errno: number; code?: string };
+				nativeMs: number;
+				probe: { outcome: string; error?: string; status?: unknown };
+				probeMs: number;
+				healthcheck: { decisionAction: string; restarts: number } | null;
+			};
+			expect(result.native).toEqual({ connected: false, errno: 11, code: "EAGAIN" });
+			expect(result.probe.outcome).toBe("failed");
+			expect(result.probe.status).toBeUndefined();
+			expect(result.probe.error ?? "").not.toMatch(/permission denied|EPERM|EACCES/);
+			expect(result.healthcheck).toEqual({ decisionAction: "restart", restarts: 1 });
+			expect(result.nativeMs).toBeLessThan(500);
+			expect(result.probeMs).toBeLessThan(1_500);
+		} finally {
+			listener.kill("SIGKILL");
+			await listener.exited;
+		}
+	},
+);
 
 test("CLI status exits with a permission error when gateway.sock connect is denied", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-cli-status-permission-e2e-"));
@@ -735,7 +890,7 @@ test("healthcheck preserves future-dated restarts across backward wall-clock jum
 	let restarts = 0;
 	const result = await runHealthcheck({
 		statePath,
-		probe: async () => false,
+		probe: async () => ({ outcome: "failed" }),
 		restart: () => {
 			restarts++;
 		},
@@ -770,7 +925,7 @@ test("healthcheck preserves restart budget across forward wall-clock jumps", asy
 	const now = start + 2 * 60 * 60_000;
 	const result = await runHealthcheck({
 		statePath,
-		probe: async () => false,
+		probe: async () => ({ outcome: "failed" }),
 		restart: () => {
 			restarts++;
 		},
@@ -799,7 +954,7 @@ test("overlapping healthchecks serialize so concurrent invocations cannot exceed
 	const runOnce = () =>
 		runHealthcheck({
 			statePath,
-			probe: async () => false,
+			probe: async () => ({ outcome: "failed" }),
 			restart: async () => {
 				restarts++;
 				await Bun.sleep(50);
@@ -852,7 +1007,7 @@ test("runHealthcheck persists failures and bounds restarts even when the restart
 	const runOnce = () =>
 		runHealthcheck({
 			statePath,
-			probe: async () => false,
+			probe: async () => ({ outcome: "failed" }),
 			restart: failingRestart,
 			timeoutMs: 20_000,
 			now: () => now,
@@ -892,7 +1047,7 @@ test("runHealthcheck dry-run neither writes state nor calls restart", async () =
 	let restarts = 0;
 	const result = await runHealthcheck({
 		statePath,
-		probe: async () => false,
+		probe: async () => ({ outcome: "failed" }),
 		restart: () => {
 			restarts++;
 		},
@@ -921,7 +1076,7 @@ test("corrupt healthcheck state refuses restarts instead of resetting the circui
 	for (let attempt = 0; attempt < 2; attempt++) {
 		const result = await runHealthcheck({
 			statePath,
-			probe: async () => false,
+			probe: async () => ({ outcome: "failed" }),
 			restart: () => {
 				restarts++;
 			},
@@ -939,7 +1094,7 @@ test("corrupt healthcheck state refuses restarts instead of resetting the circui
 	expect(await loadHealthcheckState(statePath)).toMatchObject({ kind: "invalid" });
 	const unreadable = await runHealthcheck({
 		statePath,
-		probe: async () => false,
+		probe: async () => ({ outcome: "failed" }),
 		restart: () => {
 			restarts++;
 		},
@@ -950,6 +1105,181 @@ test("corrupt healthcheck state refuses restarts instead of resetting the circui
 	expect(unreadable.restarted).toBe(false);
 	expect(restarts).toBe(0);
 });
+
+test("runHealthcheck treats permission-denied probes as inconclusive without changing state or restarting", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-cli-healthcheck-inconclusive-"));
+	const statePath = join(directory, "healthcheck.json");
+	const logs: string[] = [];
+	let restarts = 0;
+	const probe = async () => ({
+		outcome: "inconclusive" as const,
+		reason: "gateway socket connect permission denied (EPERM) at /tmp/gateway.sock",
+	});
+	const run = (dryRun = false) =>
+		runHealthcheck({
+			statePath,
+			probe,
+			restart: () => {
+				restarts++;
+			},
+			...(dryRun ? { dryRun } : {}),
+			log: (line) => logs.push(line),
+		});
+
+	const first = await run();
+	expect(first.decision.action).toBe("inconclusive");
+	expect(first.restarted).toBe(false);
+	expect(first.message).toContain("permission denied");
+	expect(logs.join("\n")).toContain("permission denied");
+	expect(restarts).toBe(0);
+	await expect(readFile(statePath, "utf8")).rejects.toThrow();
+
+	const second = await run();
+	expect(second.decision.action).toBe("inconclusive");
+	expect(restarts).toBe(0);
+	await expect(readFile(statePath, "utf8")).rejects.toThrow();
+
+	const now = Date.parse("2026-12-17T00:00:00.000Z");
+	const seeded = {
+		consecutiveFailures: 1,
+		restartTimes: [now - HEALTHCHECK_RESTART_WINDOW_MS - 10_000],
+		lastSuccessAt: now - 600_000,
+		observedAtMs: now - 30_000,
+		observedUptimeMs: 1_000,
+	};
+	const seededRaw = JSON.stringify(seeded, null, 2);
+	await writeFile(statePath, seededRaw);
+	logs.length = 0;
+
+	const third = await run();
+	const fourth = await run();
+	expect(third.decision.action).toBe("inconclusive");
+	expect(fourth.decision.action).toBe("inconclusive");
+	expect(restarts).toBe(0);
+	expect(await readFile(statePath, "utf8")).toBe(seededRaw);
+	expect(logs.join("\n")).toContain("permission denied");
+
+	logs.length = 0;
+	const dry = await run(true);
+	expect(dry.decision.action).toBe("inconclusive");
+	expect(dry.restarted).toBe(false);
+	expect(logs.some((line) => line.startsWith("dry-run:") && line.includes("permission denied"))).toBe(true);
+	expect(restarts).toBe(0);
+	expect(await readFile(statePath, "utf8")).toBe(seededRaw);
+});
+
+test("a genuine failure after inconclusive probes still reaches the restart threshold", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-cli-healthcheck-after-inconclusive-"));
+	const statePath = join(directory, "healthcheck.json");
+	const now = Date.parse("2026-12-17T00:00:00.000Z");
+	await writeFile(statePath, JSON.stringify({ consecutiveFailures: 1, restartTimes: [], lastSuccessAt: null }));
+	let restarts = 0;
+	const inconclusive = await runHealthcheck({
+		statePath,
+		probe: async () => ({ outcome: "inconclusive", reason: "gateway socket connect permission denied (EPERM)" }),
+		restart: () => {
+			restarts++;
+		},
+		now: () => now,
+		log: () => {},
+	});
+	expect(inconclusive.decision.action).toBe("inconclusive");
+	expect(restarts).toBe(0);
+	expect((await loadState(statePath)).consecutiveFailures).toBe(1);
+
+	const genuine = await runHealthcheck({
+		statePath,
+		probe: async () => ({ outcome: "failed" }),
+		restart: () => {
+			restarts++;
+		},
+		now: () => now + 1_000,
+		log: () => {},
+	});
+	expect(genuine.decision.action).toBe("restart");
+	expect(genuine.restarted).toBe(true);
+	expect(restarts).toBe(1);
+	const after = await loadState(statePath);
+	expect(after.consecutiveFailures).toBe(0);
+	expect(after.restartTimes).toHaveLength(1);
+});
+
+test.skipIf(process.platform !== "linux")(
+	"seccomp EPERM healthcheck is inconclusive and never restarts a healthy gateway",
+	async () => {
+		directory = await mkdtemp(join(tmpdir(), "gajaeway-cli-healthcheck-seccomp-"));
+		lease = await acquireLease(directory, "gateway");
+		const owner = await readLeaseOwner(directory, "gateway");
+		if (!owner) throw new Error("missing lease owner");
+		const socketPath = join(directory, "gateway.sock");
+		await writeFile(join(directory, "config.json"), JSON.stringify({ socketPath }));
+		await writeGatewayServingMarker(directory, {
+			pid: owner.pid,
+			token: owner.token,
+			startedAt: owner.startedAt,
+			observedAtMs: Date.now(),
+		});
+		const statePath = join(directory, "healthcheck.json");
+		const now = Date.parse("2026-12-17T00:00:00.000Z");
+		const seeded = {
+			consecutiveFailures: 1,
+			restartTimes: [now - HEALTHCHECK_RESTART_WINDOW_MS - 10_000],
+			lastSuccessAt: now - 600_000,
+		};
+		const seededRaw = JSON.stringify(seeded, null, 2);
+		await writeFile(statePath, seededRaw);
+		const fakeBin = join(directory, "bin");
+		await mkdir(fakeBin);
+		const restartLog = join(directory, "restarts.log");
+		const systemctl = join(fakeBin, "systemctl");
+		await writeFile(systemctl, '#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$STUB_SYSTEMCTL_LOG"\nexit 0\n');
+		await chmod(systemctl, 0o755);
+		const fixture = join(import.meta.dir, "fixtures/seccomp-healthcheck.ts");
+		const cwd = join(import.meta.dir, "../../..");
+		const listener = Bun.listen({
+			unix: socketPath,
+			socket: {
+				open() {},
+				data() {},
+			},
+		});
+		try {
+			for (const mode of ["run", "dry-run"] as const) {
+				const resultPath = join(directory, `healthcheck-${mode}.json`);
+				const env: Record<string, string | undefined> = {
+					...process.env,
+					GAJAEWAY_HOME: directory,
+					GAJAEWAY_HEALTHCHECK_STATE: statePath,
+					XDG_STATE_HOME: join(directory, "state"),
+					PATH: `${fakeBin}:${process.env.PATH ?? ""}`,
+					STUB_SYSTEMCTL_LOG: restartLog,
+				};
+				delete env.GAJAEWAY_SOCKET_PATH;
+				const child = Bun.spawn([process.execPath, fixture, mode, resultPath], {
+					cwd,
+					env: env as Record<string, string>,
+					stdout: "pipe",
+					stderr: "pipe",
+				});
+				const [stdout, stderr, code] = await Promise.all([
+					new Response(child.stdout).text(),
+					new Response(child.stderr).text(),
+					child.exited,
+				]);
+				expect(code, stderr).toBe(75);
+				expect(stdout).toContain("permission denied");
+				expect(stdout).toContain("inconclusive");
+				if (mode === "dry-run") expect(stdout).toContain("dry-run:");
+				const result = JSON.parse(await readFile(resultPath, "utf8")) as { exitCode: number };
+				expect(result.exitCode).toBe(75);
+				expect(await readFile(statePath, "utf8")).toBe(seededRaw);
+			}
+			await expect(readFile(restartLog, "utf8")).rejects.toThrow();
+		} finally {
+			listener.stop(true);
+		}
+	},
+);
 
 test("Darwin gateway restart bootstraps an unloaded LaunchAgent after kickstart fails", async () => {
 	const commands: Array<{ command: readonly string[]; silent?: boolean }> = [];

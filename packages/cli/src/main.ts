@@ -1134,12 +1134,18 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 					statePath,
 					timeoutMs: healthcheck.timeoutMs,
 					dryRun: healthcheck.dryRun,
-					probe: async () =>
-						(
-							await probeGatewayStatus(targetSocket, home, healthcheck.timeoutMs, {
-								observeServing: !healthcheck.dryRun,
-							})
-						).ok,
+					probe: async () => {
+						const probe = await probeGatewayStatus(targetSocket, home, healthcheck.timeoutMs, {
+							observeServing: !healthcheck.dryRun,
+						});
+						if (probe.outcome === "healthy") return { outcome: "healthy" };
+						if (probe.outcome === "inconclusive")
+							return {
+								outcome: "inconclusive",
+								reason: probe.error ?? "gateway socket connect permission denied",
+							};
+						return { outcome: "failed" };
+					},
 					restart: () =>
 						restartGatewayService({
 							env: process.env,
@@ -1148,6 +1154,10 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 					...(healthcheck.json ? { log: () => {} } : {}),
 				});
 				if (healthcheck.json) console.log(JSON.stringify(result));
+				// Inconclusive probes (for example a sandbox permission denial) are neither
+				// healthy nor a gateway failure; exit 75 (EX_TEMPFAIL) like other CLI
+				// commands that report a distinct non-failure incomplete result.
+				if (result.decision.action === "inconclusive") process.exitCode = 75;
 				break;
 			}
 			case "shutdown": {
