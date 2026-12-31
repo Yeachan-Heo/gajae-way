@@ -4666,5 +4666,27 @@ test("a channel mention answered in a new thread types in the thread and arms pr
 	const engagement = { group: true, mentioned: true, authorId: "u" } as never;
 	await gateway.requestInbound("m-1", threadOrigin, "<@bot> hey", engagement, undefined, undefined, "channel-1");
 	expect(began).toEqual(["thread-1"]);
-	expect(armed).toEqual([["thread-1", "m-1", engagement, "channel-1"]]);
+	expect(armed).toEqual([["thread-1", "m-1", engagement, "channel-1", "channel-1"]]);
+});
+
+test("a recovered engaged turn arms working status with the original message channel", async () => {
+	const cursorPath = join(home, "typing-recovered-arm", "recovery-cursor.json");
+	const armed: unknown[][] = [];
+	const status = { arm: (...args: unknown[]) => void armed.push(args) };
+	const gateway = new ReconnectingGateway(
+		"socket",
+		{ channels: { fetch: async () => fakeChannel([]) } },
+		{ tokenFile: "token", token: "redacted", configPath: "config", channels: {} } as never,
+		undefined,
+		status as never,
+		cursorPath,
+		() => bot,
+		{ request: async () => ({ engaged: true }), onChatMessage: () => () => {} } as never,
+		async () => {},
+	);
+	const origin = { platform: "discord", kind: "channel", conversationId: "channel-1" } as const;
+	const engagement = { group: true, mentioned: true, authorId: "u" } as never;
+	const result = await gateway.requestRecovered("m-2", origin, "hi", engagement, undefined, undefined, "channel-1");
+	expect(result.verdict).toBe("acked");
+	expect(armed).toEqual([["channel-1", "m-2", engagement, "channel-1", undefined]]);
 });

@@ -52,6 +52,7 @@ import { type AuthorLike, resolveDisplayName, resolveServerTag } from "./author"
 import {
 	adapterHome,
 	type DiscordChannelPolicy,
+	type DiscordStatusMessageConfig,
 	type GatewayDownAlertConfig,
 	type LoadedDiscordAdapterConfig,
 	type LoadedDiscordVoiceConfig,
@@ -103,6 +104,17 @@ import {
 } from "./recovery";
 import { type ReplyMessageLike, resolveReplyContext } from "./reply";
 import { type SpeechConfig, type SpeechPorts, synthesizeVoice } from "./speech";
+import { ActivityStatusMessage, statusMessageStorePath } from "./status-message";
+
+export {
+	ActivityStatusMessage,
+	formatStatusElapsed,
+	formatStatusMessage,
+	renderStatusActivity,
+	statusMessageAllowedForChannel,
+	statusMessageStorePath,
+} from "./status-message";
+
 import { type TranscriptionPorts, transcribeVoiceMessage, type VoiceTranscriptionConfig } from "./voice";
 
 /**
@@ -876,9 +888,11 @@ export class WorkingStatus {
 	readonly #getBotUser: () => unknown;
 	readonly #now: () => number;
 	readonly #statusReactionsMode: StatusReactionsMode | undefined;
-	readonly #channels: Readonly<Record<string, ChannelEngagementPolicy>>;
+	readonly #channels: Readonly<Record<string, DiscordChannelPolicy>>;
+	readonly #staleMs: number;
 	readonly #entries = new Map<string, PresenceEntry>();
 	readonly #staleTimers = new Map<string, ReturnType<typeof setTimeout>>();
+	readonly #statusMessages: ActivityStatusMessage;
 
 	constructor(
 		discord: DiscordClientLike,
@@ -886,7 +900,10 @@ export class WorkingStatus {
 		getBotUser: () => unknown = () => undefined,
 		now: () => number = Date.now,
 		statusReactionsMode: StatusReactionsMode | undefined = undefined,
-		channels: Readonly<Record<string, ChannelEngagementPolicy>> = {},
+		channels: Readonly<Record<string, DiscordChannelPolicy>> = {},
+		statusMessage: DiscordStatusMessageConfig | undefined = undefined,
+		statusMessageStore: string = statusMessageStorePath(),
+		staleMs: number = WORKING_STATUS_STALE_MS,
 	) {
 		this.#discord = discord;
 		this.#log = log;
@@ -894,12 +911,19 @@ export class WorkingStatus {
 		this.#now = now;
 		this.#statusReactionsMode = statusReactionsMode ?? undefined;
 		this.#channels = channels;
+		this.#staleMs = staleMs;
+		this.#statusMessages = new ActivityStatusMessage(discord, log, now, statusMessage, channels, statusMessageStore);
 	}
 
-	#shouldShowReactions(conversationId: string, engagement?: Pick<EngagementContext, "group" | "mentioned">): boolean {
+	#shouldShowReactions(
+		conversationId: string,
+		engagement?: Pick<EngagementContext, "group" | "mentioned">,
+		parentId?: string,
+	): boolean {
 		if (this.#statusReactionsMode === "off") return false;
 		if (!engagement) return false;
-		if (this.#channels[conversationId]?.audience === "bot-only") return false;
+		const channel = this.#channels[conversationId] ?? (parentId ? this.#channels[parentId] : undefined);
+		if (channel?.audience === "bot-only") return false;
 		// Show status reactions for all engaged turns: DMs, channels, threads, mention or not.
 		// The gateway's engagement decision is authoritative. Only 'off' mode can disable.
 		return true;
@@ -918,12 +942,14 @@ export class WorkingStatus {
 		messageId: string,
 		engagement?: Pick<EngagementContext, "group" | "mentioned">,
 		messageChannelId: string = conversationId,
+		parentId?: string,
 	): void {
+		this.#statusMessages.arm(conversationId, parentId);
 		const prior = this.#entries.get(conversationId);
 		if (prior && prior.messageId === messageId) {
 			// Same message re-armed (an accepted edit): the markers on it are still
 			// ours; restart the gradient from queued without losing ownership.
-			prior.wanted = this.#shouldShowReactions(conversationId, engagement);
+			prior.wanted = this.#shouldShowReactions(conversationId, engagement, parentId);
 			prior.state = presenceInitial(this.#now());
 			this.#armStale(conversationId);
 			void this.#reconcile(prior);
@@ -936,7 +962,7 @@ export class WorkingStatus {
 			messageId,
 			state: presenceInitial(this.#now()),
 			shown: new Set(),
-			wanted: this.#shouldShowReactions(conversationId, engagement),
+			wanted: this.#shouldShowReactions(conversationId, engagement, parentId),
 			reconciling: false,
 			pending: false,
 		};
@@ -951,20 +977,30 @@ export class WorkingStatus {
 		const timer = setTimeout(() => {
 			this.#staleTimers.delete(conversationId);
 			void this.clear(conversationId);
-		}, WORKING_STATUS_STALE_MS);
+		}, this.#staleMs);
 		timer.unref?.();
 		this.#staleTimers.set(conversationId, timer);
 	}
 
 	async update(progress: ChatProgressPayload): Promise<void> {
 		if (progress.origin.platform !== "discord") return;
+		// Start the independent status-message path alongside reaction reconciliation
+		// so a slow Discord edit cannot stall presence markers.
+		const statusUpdate = this.#statusMessages.update(progress);
 		const entry = this.#entries.get(progress.origin.conversationId);
-		if (!entry?.wanted) return;
-		this.#armStale(progress.origin.conversationId);
-		const swap = presenceTransition(entry.state, progress, this.#now());
-		if (!swap) return;
-		entry.state = swap.state;
-		await this.#reconcile(entry);
+		if (entry) {
+			// Keep the status-message entry alive across progress ticks even when
+			// reactions are disabled (`wanted` false).
+			this.#armStale(progress.origin.conversationId);
+			if (entry.wanted) {
+				const swap = presenceTransition(entry.state, progress, this.#now());
+				if (swap) {
+					entry.state = swap.state;
+					await this.#reconcile(entry);
+				}
+			}
+		}
+		await statusUpdate;
 	}
 
 	async clear(conversationId: string): Promise<void> {
@@ -972,9 +1008,17 @@ export class WorkingStatus {
 		if (timer) clearTimeout(timer);
 		this.#staleTimers.delete(conversationId);
 		const entry = this.#entries.get(conversationId);
-		if (!entry) return;
-		this.#entries.delete(conversationId);
-		await this.#retire(entry);
+		const reactionClear = (async () => {
+			if (!entry) return;
+			this.#entries.delete(conversationId);
+			await this.#retire(entry);
+		})();
+		await Promise.all([reactionClear, this.#statusMessages.clear(conversationId)]);
+	}
+
+	/** Deletes persisted status messages left by a previous process. */
+	async cleanupOrphans(): Promise<{ readonly deleted: number; readonly failed: number }> {
+		return await this.#statusMessages.cleanupOrphans();
 	}
 
 	async #retire(entry: PresenceEntry): Promise<void> {
@@ -1775,6 +1819,8 @@ export async function startDiscordAdapter(config: LoadedDiscordAdapterConfig): P
 		Date.now,
 		config.statusReactions,
 		config.channels,
+		config.statusMessage,
+		statusMessageStorePath(adapterHome()),
 	);
 	const gateway = new ReconnectingGateway(
 		config.gatewaySocket ?? defaultGatewaySocket(),
@@ -1855,6 +1901,13 @@ export async function startDiscordAdapter(config: LoadedDiscordAdapterConfig): P
 			.catch((error: unknown) =>
 				console.error(
 					`Discord slash-command registration failed: ${error instanceof Error ? error.message : String(error)}`,
+				),
+			);
+		void status
+			.cleanupOrphans()
+			.catch((error: unknown) =>
+				console.error(
+					`Discord status message orphan cleanup failed: ${error instanceof Error ? error.message : String(error)}`,
 				),
 			);
 		void gateway.recoverMissedMessages();
@@ -3044,7 +3097,15 @@ export class ReconnectingGateway {
 								failure: "retryable",
 								summary: "gateway connection replaced during recovery",
 							};
-						return this.requestRecovered(message.id, replyOrigin, text, engagement, preparedImages?.images, passClient);
+						return this.requestRecovered(
+							message.id,
+							replyOrigin,
+							text,
+							engagement,
+							preparedImages?.images,
+							passClient,
+							origin.conversationId,
+						);
 					},
 					false,
 					origin,
@@ -3573,7 +3634,13 @@ export class ReconnectingGateway {
 					// was queued behind this one meanwhile.
 					if (this.#editOutbox.get(edit.messageId) === edit) this.#editOutbox.delete(edit.messageId);
 					if (result?.engaged) {
-						this.status?.arm(edit.origin.conversationId, edit.messageId, edit.engagement);
+						this.status?.arm(
+							edit.origin.conversationId,
+							edit.messageId,
+							edit.engagement,
+							undefined,
+							edit.origin.parentId,
+						);
 						this.typing?.begin(edit.origin.conversationId);
 					}
 				} catch (error) {
@@ -4052,7 +4119,7 @@ export class ReconnectingGateway {
 				// shows presence, mentioned or not (an un-mentioned thread follow-up used
 				// to show nothing). Only statusReactions "off" disables the reactions.
 				if (result?.engaged) {
-					this.status?.arm(origin.conversationId, messageId, engagement, messageChannelId);
+					this.status?.arm(origin.conversationId, messageId, engagement, messageChannelId, origin.parentId);
 					this.typing?.begin(origin.conversationId);
 				}
 				return "acked";
@@ -4116,6 +4183,7 @@ export class ReconnectingGateway {
 		engagement: EngagementContext,
 		images?: readonly PromptImage[],
 		expectedClient?: GajaewayClient,
+		messageChannelId?: string,
 	): Promise<RecoveredSendResult> {
 		await this.ensureCursors();
 		if (expectedClient && this.#client !== expectedClient)
@@ -4178,6 +4246,15 @@ export class ReconnectingGateway {
 						`Discord chat.send message=${messageId} channel=${origin.conversationId}`,
 					),
 				);
+				if (response?.engaged) {
+					this.status?.arm(
+						origin.conversationId,
+						messageId,
+						engagement,
+						messageChannelId ?? origin.conversationId,
+						origin.parentId,
+					);
+				}
 				return "acked";
 			} catch (error) {
 				failure = classifyRecoveryFailure(error);

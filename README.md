@@ -106,7 +106,7 @@ Slack / Discord / Telegram  (team channels, threads, DMs — zero custom UI)
    (engine: "gjc")       (engine: "agy")            (planned)
 ```
 
-- **Zero custom UI — Slack & Discord native.** Message your AI teammate where dev, biz, and sales already work. Progress appears quietly as reaction-gradient presence on the message — never "Reading file..." spam.
+- **Zero custom UI — Slack & Discord native.** Message your AI teammate where dev, biz, and sales already work. Progress appears quietly as reaction-gradient presence on the message — never "Reading file..." spam. Discord can opt into one throttled activity status message for long turns.
 - **Noisy team rooms → parallel `git worktree` lanes.** Chat stays responsive while real coding tasks run in background `work` lanes (`--repo` creates a managed isolated worktree; `--cwd` uses your checkout).
 - **Memory you can `cat` and `git diff`.** Identity (`SOUL.md`, `USER.md`, `AGENTS.md`) and long-term memory (`$GAJAEWAY_HOME/memory`) are plain Markdown — 100% transparent, auditable, and zero vector-DB lock-in.
 - **Portable runtime (`gjc` ↔ `agy`; Claude Code & Codex planned).** The employee's soul, memory, channels, and cron monitors belong to the gateway, not the CLI harness underneath.

@@ -361,10 +361,18 @@ export interface ChatEditResult {
  * `writing` is assistant text being produced. Labels are bounded, single-line
  * and control-character free: they are rendered verbatim into chat.
  */
+export type ChatProgressDetailSource = "intent" | "args";
+
 export interface ChatProgressActivity {
 	readonly kind: "tool" | "thinking" | "writing";
 	readonly label: string;
 	readonly detail?: string;
+	/**
+	 * Where `detail` came from: the model's traced intent or a local summary of
+	 * tool arguments. Adapters that render into a public room must not expose
+	 * raw argument summaries (paths, commands) that this field cannot classify.
+	 */
+	readonly detailSource?: ChatProgressDetailSource;
 }
 
 /** Periodic liveness for a long-running turn: the persona is working, not gone. */
@@ -379,6 +387,13 @@ export interface ChatProgressPayload {
 	readonly outputTokens: number;
 	/** The current activity, when the tail has reported one. Absent before the first tool/text frame. */
 	readonly activity?: ChatProgressActivity;
+	/**
+	 * Gateway-authoritative room safety for an adapter-rendered progress status
+	 * message: false when the room's effective policy admits bot-authored
+	 * messages as turns, so another bot could treat the status message as input.
+	 * Absent means allowed.
+	 */
+	readonly statusMessageAllowed?: boolean;
 	/**
 	 * True on the last progress event of a turn, including a turn that ends with a
 	 * silence token and therefore delivers nothing.

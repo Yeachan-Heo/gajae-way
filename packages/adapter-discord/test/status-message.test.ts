@@ -1,0 +1,873 @@
+import { expect, test } from "bun:test";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ChatProgressPayload } from "@gajae-gateway/protocol";
+import { DiscordAdapterStartupError, loadDiscordAdapterConfig } from "../src/config";
+import {
+	type DiscordClientLike,
+	type GatewayClientLike,
+	settleDiscordDelivery,
+	subscribeDiscordProgress,
+	WorkingStatus,
+} from "../src/main";
+import {
+	ActivityStatusMessage,
+	formatStatusElapsed,
+	formatStatusMessage,
+	renderStatusActivity,
+	statusMessageAllowedForChannel,
+} from "../src/status-message";
+
+const ORIGIN = { platform: "discord", kind: "channel", conversationId: "channel-1" } as const;
+
+async function eventually(check: () => boolean, timeoutMs = 2_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (check()) return;
+		await Bun.sleep(5);
+	}
+	if (!check()) throw new Error("condition was not met before timeout");
+}
+
+function progress(overrides: Partial<ChatProgressPayload> = {}): ChatProgressPayload {
+	return {
+		turnId: "turn-1",
+		origin: ORIGIN,
+		elapsedMs: 61_000,
+		toolCalls: 1,
+		outputTokens: 100,
+		activity: { kind: "tool", label: "bash", detail: "Running tests", detailSource: "intent" },
+		...overrides,
+	};
+}
+
+function harness(options: { deleteFailures?: number; sendFailure?: boolean } = {}) {
+	const payloads: Array<{ content: string; allowedMentions?: unknown }> = [];
+	const sends: string[] = [];
+	const edits: string[] = [];
+	const deletions: string[] = [];
+	const errors: string[] = [];
+	let deleteFailures = options.deleteFailures ?? 0;
+	const message = {
+		id: "status-1",
+		edit: async (content: string) => {
+			edits.push(content);
+		},
+		delete: async () => {
+			if (deleteFailures > 0) {
+				deleteFailures--;
+				throw Object.assign(new Error("temporary delete failure"), { status: 500 });
+			}
+			deletions.push("status-1");
+		},
+	};
+	const channel = {
+		send: async (payload: { content: string; allowedMentions?: unknown }) => {
+			if (options.sendFailure) throw new Error("send denied");
+			payloads.push(payload);
+			sends.push(payload.content);
+			return message;
+		},
+		messages: {
+			fetch: async (id: string) => (id === "status-1" ? message : undefined),
+			delete: async (id: string) => {
+				if (deleteFailures > 0) {
+					deleteFailures--;
+					throw Object.assign(new Error("temporary orphan delete failure"), { status: 500 });
+				}
+				deletions.push(id);
+			},
+			edit: async (_id: string, payload: { content: string }) => {
+				edits.push(payload.content);
+			},
+		},
+	};
+	const discord: DiscordClientLike = {
+		channels: { fetch: async () => channel },
+	};
+	const log = { error: (line: string) => void errors.push(line) };
+	return { discord, channel, message, payloads, sends, edits, deletions, errors, log };
+}
+
+async function withTempHome<T>(fn: (home: string) => Promise<T>): Promise<T> {
+	const home = await mkdtemp(join(tmpdir(), "gajaeway-discord-status-message-"));
+	try {
+		return await fn(home);
+	} finally {
+		await rm(home, { recursive: true, force: true });
+	}
+}
+
+async function loadConfigIn(
+	home: string,
+	config: unknown,
+): Promise<Awaited<ReturnType<typeof loadDiscordAdapterConfig>>> {
+	await writeFile(join(home, "token"), "secret-token");
+	await writeFile(join(home, "adapter-discord.json"), JSON.stringify(config));
+	return await loadDiscordAdapterConfig({ GAJAEWAY_HOME: home });
+}
+
+test("statusMessage config is optional and off by default, with per-channel override and strict validation", async () => {
+	await withTempHome(async (home) => {
+		const omitted = await loadConfigIn(home, { tokenFile: "token" });
+		expect(omitted.statusMessage).toBeUndefined();
+		expect(omitted.channels).toBeUndefined();
+
+		const loaded = await loadConfigIn(home, {
+			tokenFile: "token",
+			statusMessage: {
+				enabled: true,
+				delayMs: 120_000,
+				editThrottleMs: 30_000,
+				deleteRetries: 2,
+				deleteRetryDelayMs: 2_500,
+			},
+			channels: {
+				on: { engagement: "open", statusMessage: true },
+				off: { engagement: "open", statusMessage: false },
+			},
+		});
+		expect(loaded.statusMessage).toEqual({
+			enabled: true,
+			delayMs: 120_000,
+			editThrottleMs: 30_000,
+			deleteRetries: 2,
+			deleteRetryDelayMs: 2_500,
+		});
+		expect(loaded.channels?.on?.statusMessage).toBe(true);
+		expect(loaded.channels?.off?.statusMessage).toBe(false);
+
+		const invalidConfigs: unknown[] = [
+			{ statusMessage: true },
+			{ statusMessage: { enabled: "yes" } },
+			{ statusMessage: { delayMs: 0 } },
+			{ statusMessage: { delayMs: 1.5 } },
+			{ statusMessage: { editThrottleMs: -1 } },
+			{ statusMessage: { deleteRetries: -1 } },
+			{ statusMessage: { deleteRetryDelayMs: 0 } },
+			{ statusMessage: { unknownField: true } },
+			{ channels: { c: { statusMessage: "true" } } },
+		];
+		for (const invalid of invalidConfigs) {
+			await writeFile(
+				join(home, "adapter-discord.json"),
+				JSON.stringify({ tokenFile: "token", ...(invalid as Record<string, unknown>) }),
+			);
+			await expect(loadDiscordAdapterConfig({ GAJAEWAY_HOME: home })).rejects.toBeInstanceOf(
+				DiscordAdapterStartupError,
+			);
+		}
+	});
+});
+
+test("status message posts after the configured delay with activity and elapsed time", async () => {
+	await withTempHome(async (home) => {
+		const { discord, payloads, sends } = harness();
+		const status = new ActivityStatusMessage(
+			discord,
+			{ error: () => {} },
+			Date.now,
+			{ enabled: true, delayMs: 25, editThrottleMs: 10_000 },
+			{},
+			join(home, "status-messages.json"),
+		);
+		status.arm("channel-1");
+		await status.update(progress());
+		await Bun.sleep(10);
+		expect(sends).toEqual([]);
+		await eventually(() => sends.length === 1);
+		expect(sends).toEqual(["Running tests · 1 min"]);
+		expect(payloads[0]?.allowedMentions).toEqual({ parse: [] });
+		await status.clear("channel-1");
+	});
+});
+
+test("status message fails closed until the first authoritative progress frame arrives", async () => {
+	await withTempHome(async (home) => {
+		const { discord, sends } = harness();
+		const status = new ActivityStatusMessage(
+			discord,
+			{ error: () => {} },
+			Date.now,
+			{ enabled: true, delayMs: 5, editThrottleMs: 100 },
+			{},
+			join(home, "status-messages.json"),
+		);
+		status.arm("channel-1");
+		await Bun.sleep(20);
+		expect(sends).toEqual([]);
+		await status.update(progress());
+		await eventually(() => sends.length === 1);
+		expect(sends).toEqual(["Running tests · 1 min"]);
+		await status.clear("channel-1");
+	});
+});
+
+test("status message renders stated intent but never raw argument summaries", async () => {
+	expect(renderStatusActivity({ kind: "tool", label: "bash", detail: "Running tests", detailSource: "intent" })).toBe(
+		"Running tests",
+	);
+	expect(renderStatusActivity({ kind: "tool", label: "bash", detail: "cat /etc/secrets", detailSource: "args" })).toBe(
+		"bash",
+	);
+	expect(renderStatusActivity({ kind: "tool", label: "bash", detail: "unclassified path" })).toBe("bash");
+	expect(renderStatusActivity({ kind: "thinking", label: "thinking" })).toBe("thinking");
+	expect(renderStatusActivity(undefined)).toBe("Working");
+	expect(formatStatusElapsed(45_000)).toBe("45s");
+	expect(formatStatusElapsed(4 * 60_000)).toBe("4 min");
+	expect(formatStatusElapsed(65 * 60_000)).toBe("1h 5m");
+	expect(
+		formatStatusMessage({ kind: "tool", label: "read", detail: "/home/me/secret", detailSource: "args" }, 61_000),
+	).toBe("read · 1 min");
+
+	await withTempHome(async (home) => {
+		const { discord, sends } = harness();
+		const status = new ActivityStatusMessage(
+			discord,
+			{ error: () => {} },
+			Date.now,
+			{ enabled: true, delayMs: 5, editThrottleMs: 10_000 },
+			{},
+			join(home, "status-messages.json"),
+		);
+		status.arm("channel-1");
+		await status.update(
+			progress({
+				activity: { kind: "tool", label: "bash", detail: "cat /private/key", detailSource: "args" },
+			}),
+		);
+		await eventually(() => sends.length === 1);
+		expect(sends).toEqual(["bash · 1 min"]);
+		await status.clear("channel-1");
+	});
+});
+
+test("status message edits only on activity change, throttles edits, and never only for the clock", async () => {
+	await withTempHome(async (home) => {
+		const { discord, sends, edits } = harness();
+		let clock = 0;
+		const status = new ActivityStatusMessage(
+			discord,
+			{ error: () => {} },
+			() => clock,
+			{ enabled: true, delayMs: 5, editThrottleMs: 25, deleteRetries: 0 },
+			{},
+			join(home, "status-messages.json"),
+		);
+		status.arm("channel-1");
+		await status.update(progress());
+		await eventually(() => sends.length === 1);
+		expect(sends).toEqual(["Running tests · 1 min"]);
+
+		// Same activity with later elapsed: no edit just to advance the clock.
+		await status.update(progress({ elapsedMs: 125_000 }));
+		expect(edits).toEqual([]);
+
+		// Activity changed inside the throttle window: coalesced until the timer expires.
+		await status.update(
+			progress({
+				elapsedMs: 130_000,
+				activity: { kind: "tool", label: "bash", detail: "Fixing the bug", detailSource: "intent" },
+			}),
+		);
+		await status.update(
+			progress({
+				elapsedMs: 140_000,
+				activity: { kind: "tool", label: "bash", detail: "Deploying the fix", detailSource: "intent" },
+			}),
+		);
+		expect(edits).toEqual([]);
+		await eventually(() => edits.length === 1);
+		expect(edits).toEqual(["Deploying the fix · 2 min"]);
+
+		// The clock moving alone still does not edit.
+		await status.update(
+			progress({
+				elapsedMs: 200_000,
+				activity: { kind: "tool", label: "bash", detail: "Deploying the fix", detailSource: "intent" },
+			}),
+		);
+		expect(edits).toHaveLength(1);
+
+		// After the throttle window, a real activity change edits immediately.
+		clock += 25;
+		await status.update(
+			progress({
+				elapsedMs: 250_000,
+				activity: { kind: "thinking", label: "thinking" },
+			}),
+		);
+		expect(edits).toEqual(["Deploying the fix · 2 min", "thinking · 4 min"]);
+		await status.clear("channel-1");
+	});
+});
+
+test("per-channel override enables or disables the status message and bot-admitted rooms stay clear", async () => {
+	await withTempHome(async (home) => {
+		const sendsByChannel = new Map<string, string[]>();
+		const channelFor = (id: string) => {
+			const sends: string[] = [];
+			sendsByChannel.set(id, sends);
+			return {
+				send: async (payload: { content: string }) => {
+					sends.push(payload.content);
+					return {
+						id: `msg-${id}`,
+						edit: async () => {},
+						delete: async () => {},
+					};
+				},
+			};
+		};
+		const discord: DiscordClientLike = {
+			channels: {
+				fetch: async (id: string) => channelFor(id),
+			},
+		};
+		const status = new ActivityStatusMessage(
+			discord,
+			{ error: () => {} },
+			Date.now,
+			{ enabled: false, delayMs: 1, editThrottleMs: 100 },
+			{
+				overrideOn: { engagement: "open", audience: "human-only", statusMessage: true },
+				overrideOff: { engagement: "open", audience: "human-only", statusMessage: false },
+				botRoom: { engagement: "open", audience: "all", statusMessage: true },
+				botOnly: { engagement: "open", audience: "bot-only" },
+			},
+			join(home, "status-messages.json"),
+		);
+		for (const id of ["overrideOn", "overrideOff", "botRoom", "botOnly"]) {
+			status.arm(id);
+			await status.update(
+				progress({
+					origin: { platform: "discord", kind: "channel", conversationId: id },
+				}),
+			);
+		}
+		await eventually(() => (sendsByChannel.get("overrideOn") ?? []).length === 1);
+		await Bun.sleep(10);
+		expect(sendsByChannel.get("overrideOn")).toHaveLength(1);
+		expect(sendsByChannel.get("overrideOff") ?? []).toEqual([]);
+		expect(sendsByChannel.get("botRoom") ?? []).toEqual([]);
+		expect(sendsByChannel.get("botOnly") ?? []).toEqual([]);
+		expect(statusMessageAllowedForChannel({ engagement: "open", audience: "all" })).toBe(false);
+		expect(statusMessageAllowedForChannel({ engagement: "closed", audience: "all" })).toBe(true);
+		for (const id of ["overrideOn", "overrideOff", "botRoom", "botOnly"]) await status.clear(id);
+	});
+});
+
+test("thread turns inherit parent channel policy for multi-bot safety and overrides", async () => {
+	await withTempHome(async (home) => {
+		const sendsByThread = new Map<string, string[]>();
+		const discord: DiscordClientLike = {
+			channels: {
+				fetch: async (id: string) => {
+					const sends: string[] = [];
+					sendsByThread.set(id, sends);
+					return {
+						send: async (payload: { content: string }) => {
+							sends.push(payload.content);
+							return { id: `msg-${id}`, edit: async () => {}, delete: async () => {} };
+						},
+					};
+				},
+			},
+		};
+		const status = new ActivityStatusMessage(
+			discord,
+			{ error: () => {} },
+			Date.now,
+			{ enabled: true, delayMs: 1, editThrottleMs: 100 },
+			{
+				botParent: { engagement: "open", audience: "all" },
+				quietParent: { engagement: "open", audience: "human-only", statusMessage: false },
+				parentOn: { engagement: "open", audience: "human-only", statusMessage: true },
+			},
+			join(home, "status-messages.json"),
+		);
+		const threadProgress = (conversationId: string, parentId: string) =>
+			progress({
+				origin: { platform: "discord", kind: "thread", conversationId, parentId },
+			});
+		status.arm("thread-bot", "botParent");
+		await status.update(threadProgress("thread-bot", "botParent"));
+		status.arm("thread-quiet", "quietParent");
+		await status.update(threadProgress("thread-quiet", "quietParent"));
+		// Global enabled is true, but parent override false must win.
+		await Bun.sleep(20);
+		expect(sendsByThread.get("thread-bot") ?? []).toEqual([]);
+		expect(sendsByThread.get("thread-quiet") ?? []).toEqual([]);
+
+		// Global off, parent override true must enable the thread.
+		const enabledFromParent = new ActivityStatusMessage(
+			discord,
+			{ error: () => {} },
+			Date.now,
+			{ enabled: false, delayMs: 1, editThrottleMs: 100 },
+			{ parentOn: { engagement: "open", audience: "human-only", statusMessage: true } },
+			join(home, "status-messages-2.json"),
+		);
+		enabledFromParent.arm("thread-on", "parentOn");
+		await enabledFromParent.update(threadProgress("thread-on", "parentOn"));
+		await eventually(() => (sendsByThread.get("thread-on") ?? []).length === 1);
+		expect(sendsByThread.get("thread-on")).toEqual(["Running tests · 1 min"]);
+		for (const id of ["thread-bot", "thread-quiet", "thread-on"]) await status.clear(id);
+		await enabledFromParent.clear("thread-on");
+	});
+});
+
+test("gateway-authoritative statusMessageAllowed=false suppresses posting even with local config enabled", async () => {
+	await withTempHome(async (home) => {
+		const { discord, sends } = harness();
+		const status = new ActivityStatusMessage(
+			discord,
+			{ error: () => {} },
+			Date.now,
+			{ enabled: true, delayMs: 1, editThrottleMs: 100, deleteRetries: 0 },
+			{},
+			join(home, "status-messages.json"),
+		);
+		status.arm("channel-1");
+		await status.update(progress({ statusMessageAllowed: false }));
+		await Bun.sleep(20);
+		expect(sends).toEqual([]);
+		await status.clear("channel-1");
+
+		const posted = harness();
+		const postedStatus = new ActivityStatusMessage(
+			posted.discord,
+			{ error: () => {} },
+			Date.now,
+			{ enabled: true, delayMs: 1, editThrottleMs: 100, deleteRetries: 0 },
+			{},
+			join(home, "status-messages-2.json"),
+		);
+		postedStatus.arm("channel-1");
+		await postedStatus.update(progress());
+		await eventually(() => posted.sends.length === 1);
+		await postedStatus.update(progress({ statusMessageAllowed: false }));
+		await eventually(() => posted.deletions.length === 1);
+	});
+});
+
+test("global enabled off still respects per-channel false", async () => {
+	await withTempHome(async (home) => {
+		const { discord, sends } = harness();
+		const status = new ActivityStatusMessage(
+			discord,
+			{ error: () => {} },
+			Date.now,
+			{ enabled: true, delayMs: 1, editThrottleMs: 100 },
+			{ "channel-1": { engagement: "open", audience: "human-only", statusMessage: false } },
+			join(home, "status-messages.json"),
+		);
+		status.arm("channel-1");
+		await status.update(progress());
+		await Bun.sleep(15);
+		expect(sends).toEqual([]);
+	});
+});
+
+test("status message is deleted when the turn ends, including silent and failed turns", async () => {
+	// Direct clear.
+	await withTempHome(async (home) => {
+		const { discord, sends, deletions } = harness();
+		const status = new ActivityStatusMessage(
+			discord,
+			{ error: () => {} },
+			Date.now,
+			{ enabled: true, delayMs: 1, editThrottleMs: 100, deleteRetries: 0 },
+			{},
+			join(home, "status-messages.json"),
+		);
+		status.arm("channel-1");
+		await status.update(progress());
+		await eventually(() => sends.length === 1);
+		await status.clear("channel-1");
+		expect(deletions).toEqual(["status-1"]);
+	});
+
+	// Silent turn: only a final progress frame arrives, no delivery.
+	await withTempHome(async (home) => {
+		const { discord, sends, deletions } = harness();
+		const status = new ActivityStatusMessage(
+			discord,
+			{ error: () => {} },
+			Date.now,
+			{ enabled: true, delayMs: 1, editThrottleMs: 100, deleteRetries: 0 },
+			{},
+			join(home, "status-messages.json"),
+		);
+		status.arm("channel-1");
+		await status.update(progress());
+		await eventually(() => sends.length === 1);
+		await status.update(progress({ final: true }));
+		await eventually(() => deletions.length === 1);
+		expect(deletions).toEqual(["status-1"]);
+	});
+
+	// Failed turn: final delivery fails after posting, and WorkingStatus clears the status message.
+	await withTempHome(async (home) => {
+		let statusPosted = false;
+		const deletions: string[] = [];
+		const message = {
+			id: "status-1",
+			edit: async () => {},
+			delete: async () => void deletions.push("status-1"),
+		};
+		const discord: DiscordClientLike = {
+			channels: {
+				fetch: async () => ({
+					send: async (payload: { content?: string }) => {
+						if (typeof payload.content === "string" && payload.content.includes(" · ")) {
+							statusPosted = true;
+							return message;
+						}
+						throw Object.assign(new Error("reply send failed"), { code: 50013 });
+					},
+				}),
+			},
+		};
+		const status = new WorkingStatus(
+			discord,
+			{ error: () => {} },
+			() => ({ id: "bot-1" }),
+			Date.now,
+			"off",
+			{},
+			{ enabled: true, delayMs: 1, editThrottleMs: 100, deleteRetries: 0 },
+			join(home, "status-messages.json"),
+		);
+		status.arm("channel-1", "m-1", { group: true, mentioned: true });
+		await status.update(progress());
+		await eventually(() => statusPosted);
+		const requests: Array<{ verb: string; params: unknown }> = [];
+		const gateway: GatewayClientLike = {
+			request: async <T>(verb: string, params?: unknown) => {
+				requests.push({ verb, params });
+				return {} as T;
+			},
+			onChatMessage: () => () => {},
+		};
+		await settleDiscordDelivery(
+			gateway,
+			discord,
+			{
+				turnId: "turn-1",
+				origin: ORIGIN,
+				role: "assistant",
+				text: "reply",
+				final: true,
+				deliveryId: "delivery-1",
+			},
+			undefined,
+			status,
+		);
+		await eventually(() => deletions.length === 1);
+		expect(deletions).toEqual(["status-1"]);
+		expect(requests[0]?.verb).toBe("delivery.fail");
+	});
+});
+
+test("failed status message delete retries, logs, and keeps the durable record", async () => {
+	await withTempHome(async (home) => {
+		const storePath = join(home, "status-messages.json");
+		const recoverable = harness({ deleteFailures: 2 });
+		const status = new ActivityStatusMessage(
+			recoverable.discord,
+			recoverable.log,
+			Date.now,
+			{ enabled: true, delayMs: 1, editThrottleMs: 100, deleteRetries: 2, deleteRetryDelayMs: 1 },
+			{},
+			storePath,
+		);
+		status.arm("channel-1");
+		await status.update(progress());
+		await eventually(() => recoverable.sends.length === 1);
+		await status.drain();
+		const storedAfterPost = JSON.parse(await readFile(storePath, "utf8")) as {
+			messages: Record<string, unknown>;
+		};
+		expect(Object.keys(storedAfterPost.messages)).toEqual(["status-1"]);
+		await status.clear("channel-1");
+		expect(recoverable.deletions).toEqual(["status-1"]);
+		expect(recoverable.errors).toEqual([]);
+		expect(JSON.parse(await readFile(storePath, "utf8"))).toEqual({ version: 1, messages: {} });
+
+		const failing = harness({ deleteFailures: 3 });
+		const failingStatus = new ActivityStatusMessage(
+			failing.discord,
+			failing.log,
+			Date.now,
+			{ enabled: true, delayMs: 1, editThrottleMs: 100, deleteRetries: 2, deleteRetryDelayMs: 1 },
+			{},
+			storePath,
+		);
+		failingStatus.arm("channel-1");
+		await failingStatus.update(progress());
+		await eventually(() => failing.sends.length === 1);
+		await failingStatus.clear("channel-1");
+		expect(failing.deletions).toEqual([]);
+		expect(failing.errors.some((line) => line.includes("delete failed"))).toBe(true);
+		const retained = JSON.parse(await readFile(storePath, "utf8")) as {
+			messages: Record<string, { conversationId: string; channelId: string }>;
+		};
+		expect(retained.messages["status-1"]).toEqual({ conversationId: "channel-1", channelId: "channel-1" });
+	});
+});
+
+test("adapter startup orphan cleanup deletes persisted messages, retries failures, and logs final failures", async () => {
+	await withTempHome(async (home) => {
+		const storePath = join(home, "status-messages.json");
+		await writeFile(
+			storePath,
+			JSON.stringify({
+				version: 1,
+				messages: {
+					"orphan-1": { conversationId: "channel-1", channelId: "channel-1" },
+				},
+			}),
+		);
+		let failures = 1;
+		const deleted: string[] = [];
+		const errors: string[] = [];
+		const discord: DiscordClientLike = {
+			channels: {
+				fetch: async () => ({
+					send: async () => ({}),
+					messages: {
+						delete: async (id: string) => {
+							if (failures > 0) {
+								failures--;
+								throw Object.assign(new Error("temporary"), { status: 500 });
+							}
+							deleted.push(id);
+						},
+					},
+				}),
+			},
+		};
+		const status = new ActivityStatusMessage(
+			discord,
+			{ error: (line: string) => void errors.push(line) },
+			Date.now,
+			{ enabled: true, deleteRetries: 2, deleteRetryDelayMs: 1 },
+			{},
+			storePath,
+		);
+		expect(await status.cleanupOrphans()).toEqual({ deleted: 1, failed: 0 });
+		expect(deleted).toEqual(["orphan-1"]);
+		expect(errors).toEqual([]);
+		expect(JSON.parse(await readFile(storePath, "utf8"))).toEqual({ version: 1, messages: {} });
+
+		// A persistent failure stays persisted and is logged after retries.
+		await writeFile(
+			storePath,
+			JSON.stringify({
+				version: 1,
+				messages: {
+					"orphan-2": { conversationId: "channel-1", channelId: "channel-1" },
+				},
+			}),
+		);
+		const failingDiscord: DiscordClientLike = {
+			channels: {
+				fetch: async () => ({
+					send: async () => ({}),
+					messages: {
+						delete: async () => {
+							throw new Error("still broken");
+						},
+					},
+				}),
+			},
+		};
+		const failingErrors: string[] = [];
+		const failingStatus = new ActivityStatusMessage(
+			failingDiscord,
+			{ error: (line: string) => void failingErrors.push(line) },
+			Date.now,
+			{ enabled: true, deleteRetries: 2, deleteRetryDelayMs: 1 },
+			{},
+			storePath,
+		);
+		expect(await failingStatus.cleanupOrphans()).toEqual({ deleted: 0, failed: 1 });
+		expect(failingErrors.some((line) => line.includes("orphan cleanup failed"))).toBe(true);
+		const retained = JSON.parse(await readFile(storePath, "utf8")) as {
+			messages: Record<string, unknown>;
+		};
+		expect(Object.keys(retained.messages)).toEqual(["orphan-2"]);
+	});
+});
+
+test("subscribeDiscordProgress clears the status message on a silent final tick", async () => {
+	await withTempHome(async (home) => {
+		const { discord, sends, deletions } = harness();
+		const status = new WorkingStatus(
+			discord,
+			{ error: () => {} },
+			() => ({ id: "bot-1" }),
+			Date.now,
+			"off",
+			{},
+			{ enabled: true, delayMs: 1, editThrottleMs: 100, deleteRetries: 0 },
+			join(home, "status-messages.json"),
+		);
+		let emit: ((payload: ChatProgressPayload) => void) | undefined;
+		const gateway: GatewayClientLike = {
+			request: async <T>() => ({}) as T,
+			onChatMessage: () => () => {},
+			onChatProgress: (handler) => {
+				emit = handler;
+				return () => {};
+			},
+		};
+		subscribeDiscordProgress(gateway, status, { error: () => {} });
+		status.arm("channel-1", "m-1", { group: true, mentioned: true });
+		await status.update(progress());
+		await eventually(() => sends.length === 1);
+		emit?.(progress({ final: true }));
+		await eventually(() => deletions.length === 1);
+		expect(deletions).toEqual(["status-1"]);
+	});
+});
+
+test("status message stays alive past the reaction stale timeout when statusReactions is off", async () => {
+	await withTempHome(async (home) => {
+		const { discord, sends, deletions } = harness();
+		const status = new WorkingStatus(
+			discord,
+			{ error: () => {} },
+			() => ({ id: "bot-1" }),
+			Date.now,
+			"off",
+			{},
+			{ enabled: true, delayMs: 1, editThrottleMs: 100, deleteRetries: 0 },
+			join(home, "status-messages.json"),
+			150,
+		);
+		status.arm("channel-1", "m-1", { group: true, mentioned: true });
+		await status.update(progress());
+		await eventually(() => sends.length === 1);
+		for (let index = 0; index < 5; index++) {
+			await Bun.sleep(40);
+			await status.update(progress({ elapsedMs: 61_000 + index * 1_000 }));
+		}
+		// More than 150ms of stale window has elapsed, kept alive by progress ticks.
+		expect(deletions).toEqual([]);
+		await status.update(progress({ final: true }));
+		await eventually(() => deletions.length === 1);
+	});
+});
+
+test("clear while status post fetch is in flight never sends a message after turn end", async () => {
+	await withTempHome(async (home) => {
+		let releaseFetch!: () => void;
+		const fetchGate = new Promise<void>((resolve) => {
+			releaseFetch = resolve;
+		});
+		let fetchStarted = false;
+		const sends: string[] = [];
+		const deletions: string[] = [];
+		const discord: DiscordClientLike = {
+			channels: {
+				fetch: async () => {
+					fetchStarted = true;
+					await fetchGate;
+					return {
+						send: async (payload: { content: string }) => {
+							sends.push(payload.content);
+							return { id: "late", edit: async () => {}, delete: async () => void deletions.push("late") };
+						},
+					};
+				},
+			},
+		};
+		const status = new ActivityStatusMessage(
+			discord,
+			{ error: () => {} },
+			Date.now,
+			{ enabled: true, delayMs: 1, editThrottleMs: 100, deleteRetries: 0 },
+			{},
+			join(home, "status-messages.json"),
+		);
+		status.arm("channel-1");
+		await status.update(progress());
+		await eventually(() => fetchStarted);
+		const cleared = status.clear("channel-1");
+		releaseFetch();
+		await cleared;
+		await status.drain();
+		expect(sends).toEqual([]);
+		expect(deletions).toEqual([]);
+	});
+});
+
+test("orphan cleanup skips a status message still owned by a live entry and gone errors count as deleted", async () => {
+	await withTempHome(async (home) => {
+		const storePath = join(home, "status-messages.json");
+		const deleted: string[] = [];
+		let posted = false;
+		const discord: DiscordClientLike = {
+			channels: {
+				fetch: async () => ({
+					send: async () => {
+						posted = true;
+						return {
+							id: "live-1",
+							edit: async () => {},
+							delete: async () => void deleted.push("live-1"),
+						};
+					},
+					messages: {
+						delete: async (id: string) => {
+							deleted.push(id);
+							throw Object.assign(new Error("Unknown Message"), { code: 10008 });
+						},
+					},
+				}),
+			},
+		};
+		const errors: string[] = [];
+		const status = new ActivityStatusMessage(
+			discord,
+			{ error: (line: string) => void errors.push(line) },
+			Date.now,
+			{ enabled: true, delayMs: 1, editThrottleMs: 100, deleteRetries: 2, deleteRetryDelayMs: 1 },
+			{},
+			storePath,
+		);
+		status.arm("channel-1");
+		await status.update(progress());
+		await eventually(() => posted);
+		await status.drain();
+		expect(await status.cleanupOrphans()).toEqual({ deleted: 0, failed: 0 });
+		expect(deleted).toEqual([]);
+		await status.clear("channel-1");
+		expect(deleted).toEqual(["live-1"]);
+		expect(errors).toEqual([]);
+
+		// A persisted record whose message is already gone is treated as cleaned
+		// even when Discord reports 10008 instead of deleting successfully.
+		await writeFile(
+			storePath,
+			JSON.stringify({
+				version: 1,
+				messages: { "gone-1": { conversationId: "channel-1", channelId: "channel-1" } },
+			}),
+		);
+		const goneStatus = new ActivityStatusMessage(
+			discord,
+			{ error: (line: string) => void errors.push(line) },
+			Date.now,
+			{ enabled: true, deleteRetries: 2, deleteRetryDelayMs: 1 },
+			{},
+			storePath,
+		);
+		expect(await goneStatus.cleanupOrphans()).toEqual({ deleted: 1, failed: 0 });
+		expect(errors).toEqual([]);
+		expect(JSON.parse(await readFile(storePath, "utf8"))).toEqual({ version: 1, messages: {} });
+	});
+});

@@ -34,8 +34,13 @@ export function deriveActivity(
 		(payload.toolCallStarted === true || payload.phase === undefined || isStartPhase(payload.phase))
 	) {
 		const label = clean(payload.toolName, LABEL_MAX) ?? "tool";
-		const detail = clean(payload.intent, DETAIL_MAX) ?? summarizeArgs(payload.args);
-		return { kind: "tool", label, ...(detail ? { detail } : {}) };
+		const intent = clean(payload.intent, DETAIL_MAX);
+		const detail = intent ?? summarizeArgs(payload.args);
+		return {
+			kind: "tool",
+			label,
+			...(detail ? { detail, detailSource: intent ? "intent" : "args" } : {}),
+		};
 	}
 	if (TOOL_END.has(kind)) {
 		// The model gets the result back and thinks about it next.

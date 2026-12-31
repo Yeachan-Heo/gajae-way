@@ -56,10 +56,30 @@ export interface LoadedDiscordVoiceConfig extends DiscordVoiceConfig {
 
 export type StatusReactionsMode = "gradient" | "static" | "off";
 
+/**
+ * Opt-in single status message updated with the current activity on long turns.
+ * Absent or disabled by default; `channels[id].statusMessage` overrides the
+ * global switch per channel.
+ */
+export interface DiscordStatusMessageConfig {
+	/** Master switch; defaults false when omitted. */
+	readonly enabled?: boolean;
+	/** Delay after turn start before the first status message is posted. Defaults to 60 seconds. */
+	readonly delayMs?: number;
+	/** Minimum interval between activity-change edits. Defaults to 15 seconds. */
+	readonly editThrottleMs?: number;
+	/** Extra delete attempts after the first fails. Defaults to 3. */
+	readonly deleteRetries?: number;
+	/** Delay between failed-delete retries. Defaults to 5 seconds. */
+	readonly deleteRetryDelayMs?: number;
+}
+
 /** Channel policy as the Discord adapter reads it: the shared engagement fields plus Discord-only ones. */
 export interface DiscordChannelPolicy extends ChannelEngagementPolicy {
 	/** Open a thread on the message when the bot is mentioned in this channel. Unset means true. */
 	readonly threadOnMention?: boolean;
+	/** Per-channel override for the opt-in status message. */
+	readonly statusMessage?: boolean;
 }
 
 /**
@@ -113,6 +133,7 @@ export interface DiscordAdapterConfig {
 	 */
 	readonly threadOnMention?: boolean;
 	readonly gatewayDownAlert?: GatewayDownAlertConfig;
+	readonly statusMessage?: DiscordStatusMessageConfig;
 }
 
 export interface LoadedDiscordAdapterConfig extends DiscordAdapterConfig {
@@ -160,7 +181,7 @@ export async function loadDiscordAdapterConfig(
 	}
 	if (raw.channels !== undefined && !validChannels(raw.channels)) {
 		throw new DiscordAdapterStartupError(
-			`Discord adapter channels entries may only set engagement to ${ENGAGEMENT_MODES.join(", ")} and audience to ${ENGAGEMENT_AUDIENCES.join(", ")}.`,
+			`Discord adapter channels entries may only set engagement to ${ENGAGEMENT_MODES.join(", ")}, audience to ${ENGAGEMENT_AUDIENCES.join(", ")}, threadOnMention, and statusMessage.`,
 		);
 	}
 	if (
@@ -181,6 +202,7 @@ export async function loadDiscordAdapterConfig(
 		throw new DiscordAdapterStartupError("Discord adapter threadOnMention must be a boolean when set.");
 	}
 	const gatewayDownAlert = loadGatewayDownAlert(raw.gatewayDownAlert, configPath);
+	const statusMessage = loadStatusMessageConfig(raw.statusMessage);
 	const tokenFile = isAbsolute(raw.tokenFile) ? raw.tokenFile : resolve(dirname(configPath), raw.tokenFile);
 	const mediaDirectories = Array.isArray(raw.mediaDirectories)
 		? raw.mediaDirectories.map((directory: string) =>
@@ -207,7 +229,41 @@ export async function loadDiscordAdapterConfig(
 		...(mediaDirectories ? { mediaDirectories } : {}),
 		...(voice ? { voice } : {}),
 		...(gatewayDownAlert ? { gatewayDownAlert } : {}),
+		...(statusMessage ? { statusMessage } : {}),
 	} as LoadedDiscordAdapterConfig;
+}
+
+/** Validates the optional opt-in status-message section; a malformed section is a startup error. */
+function loadStatusMessageConfig(raw: unknown): DiscordStatusMessageConfig | undefined {
+	if (raw === undefined) return undefined;
+	if (!isObject(raw)) throw new DiscordAdapterStartupError("Discord adapter statusMessage must be an object when set.");
+	if (raw.enabled !== undefined && typeof raw.enabled !== "boolean") {
+		throw new DiscordAdapterStartupError("Discord adapter statusMessage enabled must be a boolean when set.");
+	}
+	for (const field of ["delayMs", "editThrottleMs", "deleteRetryDelayMs"] as const) {
+		const value = raw[field];
+		if (value !== undefined && (!Number.isInteger(value) || (value as number) < 1)) {
+			throw new DiscordAdapterStartupError(
+				`Discord adapter statusMessage ${field} must be a positive integer when set.`,
+			);
+		}
+	}
+	if (raw.deleteRetries !== undefined && (!Number.isInteger(raw.deleteRetries) || (raw.deleteRetries as number) < 0)) {
+		throw new DiscordAdapterStartupError(
+			"Discord adapter statusMessage deleteRetries must be a non-negative integer when set.",
+		);
+	}
+	const known = new Set(["enabled", "delayMs", "editThrottleMs", "deleteRetries", "deleteRetryDelayMs"]);
+	if (Object.keys(raw).some((key) => !known.has(key))) {
+		throw new DiscordAdapterStartupError(`Discord adapter statusMessage may only set ${[...known].join(", ")}.`);
+	}
+	return {
+		...(raw.enabled !== undefined ? { enabled: raw.enabled as boolean } : {}),
+		...(raw.delayMs !== undefined ? { delayMs: raw.delayMs as number } : {}),
+		...(raw.editThrottleMs !== undefined ? { editThrottleMs: raw.editThrottleMs as number } : {}),
+		...(raw.deleteRetries !== undefined ? { deleteRetries: raw.deleteRetries as number } : {}),
+		...(raw.deleteRetryDelayMs !== undefined ? { deleteRetryDelayMs: raw.deleteRetryDelayMs as number } : {}),
+	};
 }
 
 /** A present but malformed section is a startup error: a silently disabled alarm is the failure it exists to prevent. */
@@ -300,10 +356,13 @@ function validChannels(value: unknown): value is Record<string, DiscordChannelPo
 		Object.values(value).every(
 			(entry) =>
 				isObject(entry) &&
-				Object.keys(entry).every((key) => key === "engagement" || key === "audience" || key === "threadOnMention") &&
+				Object.keys(entry).every(
+					(key) => key === "engagement" || key === "audience" || key === "threadOnMention" || key === "statusMessage",
+				) &&
 				(entry.engagement === undefined || ENGAGEMENT_MODES.includes(entry.engagement as never)) &&
 				(entry.audience === undefined || ENGAGEMENT_AUDIENCES.includes(entry.audience as never)) &&
-				(entry.threadOnMention === undefined || typeof entry.threadOnMention === "boolean"),
+				(entry.threadOnMention === undefined || typeof entry.threadOnMention === "boolean") &&
+				(entry.statusMessage === undefined || typeof entry.statusMessage === "boolean"),
 		)
 	);
 }

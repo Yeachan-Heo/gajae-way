@@ -14,6 +14,7 @@ import {
 	type ChatMessagePayload,
 	type ChatProgressActivity,
 	CLI_ENGINE_SPECS,
+	channelPolicyAdmitsBotChatter,
 	describeChatPlatforms,
 	type EngagementContext,
 	encodeFrame,
@@ -6511,6 +6512,7 @@ async function createInboundTurnLifecycle(
 			elapsedMs: now - startedAt,
 			toolCalls: progress.toolCalls,
 			outputTokens: progress.outputTokens,
+			statusMessageAllowed: !channelPolicyAdmitsBotChatter(resolveChannelPolicy(origin, runtime.config)),
 			...(activity ? { activity } : {}),
 			...(final ? { final: true } : {}),
 		};
@@ -6591,7 +6593,8 @@ async function createInboundTurnLifecycle(
 			(previousActivity === undefined ||
 				previousActivity.kind !== activity.kind ||
 				previousActivity.label !== activity.label ||
-				previousActivity.detail !== activity.detail);
+				previousActivity.detail !== activity.detail ||
+				previousActivity.detailSource !== activity.detailSource);
 		const reportedTools = frame.payload.toolCalls;
 		const reportedTokens = frame.payload.outputTokens;
 		lastKnown = {

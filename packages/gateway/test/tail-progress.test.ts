@@ -619,3 +619,69 @@ test("real Slack turn deliveries share the progress turn and fold into a live re
 		await rm(home, { recursive: true, force: true });
 	}
 });
+
+test("chat.progress marks bot-admitted channel policies with statusMessageAllowed=false", async () => {
+	const home = await mkdtemp(join(tmpdir(), "gajaeway-progress-status-allowed-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home,
+		gjc: { agentDir: join(home, "agent") },
+		configPath: join(home, "config.json"),
+		socketPath: join(home, "gateway.sock"),
+		dbPath: join(home, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open",
+		channels: { "bot-room": { engagement: "open", audience: "all" } },
+	};
+	const database = await Store.open(config.dbPath);
+	const port = new ScriptedSessionPort();
+	attachTestBrokerOwnership(database, port, join(home, "agent"));
+	const server = await startUnixServer({
+		config,
+		database,
+		sessionPort: port,
+		progress: { firstAfterMs: 0, intervalMs: 5 },
+		onStop: () => database.close(),
+	});
+	let socket: Awaited<ReturnType<typeof Bun.connect>> | undefined;
+	const frames: any[] = [];
+	try {
+		let buffered = "";
+		socket = await Bun.connect({
+			unix: config.socketPath,
+			socket: {
+				data(_socket, data) {
+					buffered += Buffer.from(data).toString();
+					const lines = buffered.split("\n");
+					buffered = lines.pop() ?? "";
+					for (const line of lines) if (line) frames.push(JSON.parse(line));
+				},
+			},
+		});
+		socket.write(`${JSON.stringify({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } })}\n`);
+		await eventually(() => frames.length >= 1, "negotiation did not complete");
+		socket.write(
+			`${JSON.stringify({
+				v: "0.1",
+				type: "request",
+				id: "turn",
+				verb: "chat.send",
+				params: {
+					origin: { platform: "discord", kind: "channel", conversationId: "bot-room" },
+					text: "hello",
+					engagement: { mentioned: false, group: true, authorId: "human-1" },
+				},
+			})}\n`,
+		);
+		await eventually(() => port.sends.length === 1, "turn was not sent");
+		await eventually(
+			() => frames.some((frame) => frame.event === "chat.progress" && frame.payload.statusMessageAllowed === false),
+			"bot-admitted chat.progress did not carry statusMessageAllowed=false",
+		);
+		port.complete(port.sends[0]!.opRef, "done");
+	} finally {
+		socket?.end();
+		await server.stop();
+		await rm(home, { recursive: true, force: true });
+	}
+});

@@ -28,6 +28,18 @@ export interface ChannelEngagementDecision {
 }
 
 /**
+ * True when a channel policy explicitly admits bot-authored messages as turns.
+ * Adapters that post auxiliary bot-authored messages (such as a Discord working
+ * status message) must suppress them in those rooms so other bots cannot read
+ * the auxiliary message as conversational input.
+ */
+export function channelPolicyAdmitsBotChatter(policy: ChannelEngagementPolicy | undefined): boolean {
+	if (!policy) return false;
+	if (policy.engagement === "closed") return false;
+	return policy.audience === "all" || policy.audience === "bot-only";
+}
+
+/**
  * Canonical channel policy evaluation.
  *
  * An explicit `human-only`/`bot-only` audience is a strict exclusion filter:

@@ -19,7 +19,7 @@ describe("deriveActivity", () => {
 				frame("tool_execution_start", { toolName: "bash", intent: "Running the tests", args: { command: "bun test" } }),
 				undefined,
 			),
-		).toEqual({ kind: "tool", label: "bash", detail: "Running the tests" });
+		).toEqual({ kind: "tool", label: "bash", detail: "Running the tests", detailSource: "intent" });
 	});
 
 	test("without an intent the first recognisable argument is the detail", () => {
@@ -29,6 +29,7 @@ describe("deriveActivity", () => {
 			kind: "tool",
 			label: "read",
 			detail: "src/main.ts",
+			detailSource: "args",
 		});
 		expect(
 			deriveActivity(frame("tool_execution_start", { toolName: "edit", args: { _i: "Fixing the typo" } }), undefined),
@@ -36,6 +37,7 @@ describe("deriveActivity", () => {
 			kind: "tool",
 			label: "edit",
 			detail: "Fixing the typo",
+			detailSource: "args",
 		});
 	});
 

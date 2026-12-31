@@ -151,6 +151,7 @@ $GAJAEWAY_HOME/
   adapter-telegram.json
   adapter-slack.json
   adapters/discord/recovery-cursor.json
+  adapters/discord/status-messages.json  # opt-in Discord activity status message ids
   broker.env                 # optional protected environment for the broker service
   adapters/slack/recovery-cursor.json  # Slack missed-message watermarks
   attachments/telegram/<chat>/  # inbound Telegram photos/files (owner-only, pruned after 7 days)
@@ -657,6 +658,31 @@ Outbound `MEDIA:/absolute/path` attachments are disabled unless `mediaDirectorie
 Only standalone `MEDIA:` lines outside fenced code request uploads. Examples inside backtick or tilde code fences remain ordinary reply text.
 
 `engagement` selects how messages become turns: `open` admits them without addressing, `mention-open` requires a real mention or native reply to this bot, and `closed` requires both addressing and owner/allowlist authorization. `audience` independently restricts authors to `all`, `human-only`, or `bot-only`; `closed` ignores it. Omitting `audience` keeps the safe `human-only` default (humans follow the mode; bots stay on the closed gate).
+
+### Discord activity status message (opt-in)
+
+Long Discord turns can keep one editable status message showing the current activity, for example `Running tests · 4 min`. It is off by default; enable it globally or in one channel:
+
+```json
+{
+  "tokenFile": "/Users/me/gajaeway/secrets/discord-token",
+  "statusMessage": {
+    "enabled": true,
+    "delayMs": 60000,
+    "editThrottleMs": 15000,
+    "deleteRetries": 3,
+    "deleteRetryDelayMs": 5000
+  },
+  "channels": {
+    "discord-channel-id": { "engagement": "open", "audience": "human-only", "statusMessage": true },
+    "quiet-channel-id": { "engagement": "open", "statusMessage": false }
+  }
+}
+```
+
+`statusMessage` has `enabled` (default false), `delayMs` (default 60 seconds), `editThrottleMs` (default 15 seconds), and delete-retry settings. A channel's `statusMessage` boolean overrides the global switch. Only one message is posted per long turn, after `delayMs` and at least one gateway progress frame (so the authoritative room safety decision has arrived); it is edited only when the activity changes and never merely because elapsed time advanced. On turn end — including silent and failed turns — the adapter deletes it, retrying a failed delete and logging a final failure. Message ids are persisted atomically in `$GAJAEWAY_HOME/adapters/discord/status-messages.json`; the adapter deletes leftover records on startup so a crash after persistence does not leave a permanent orphan. A crash in the tiny window between Discord accepting the send and the id write cannot be cleaned from the record; that window is inherent without a server-side query. Purged records disappear only after Discord confirms the delete (or reports the message already gone).
+
+Two safety decisions are deliberate. First, `chat.progress` activity details are tagged with `detailSource` (`intent` or `args`): the status message renders a detail only when it is the model's stated intent, never a locally summarized tool argument (which may contain a path or command). When no traced intent exists the line falls back to the tool label, trading specificity in public channels for not leaking arguments. Second, in multi-bot rooms where bot-authored messages can become turns (`audience: "all"` or `"bot-only"` outside `closed`), the status message is not posted even if enabled per channel: another bot could otherwise treat it as conversational input. The gateway's effective channel policy is authoritative and hot-reloaded, so `chat.progress` carries `statusMessageAllowed` computed from `resolveChannelPolicy`; the adapter honors `false` even when its static `adapter-discord.json` snapshot disagrees. Thread turns inherit the parent channel policy, mirroring the gateway. Such rooms keep the reaction presence or status message opt-out; rooms using the default `human-only` gate (and `closed` rooms, where an unaddressed status message is not admitted) remain safe. The authoritative flag arrives on progress frames, and posting fails closed until at least one non-final progress frame is seen; a `delayMs` shorter than the gateway's first progress tick therefore only defers posting to that frame rather than bypassing room-safety suppression.
 
 Bot-authored turns admitted by a widened audience are unlimited in sequence by default. Set `botAudience.maxConsecutiveTurns` globally, or `channels.<key>.botAudienceMaxConsecutiveTurns`, to require a human message after N consecutive bot turns. The runaway guard is the rolling-minute rate limit `botAudience.maxTurnsPerWindow` (per-channel override `botAudienceMaxTurnsPerWindow`), default 30 bot admissions per conversation per minute; it is not reset by a human message. Both declines are logged with the origin's current counts and counted in `gateway.status` (`engagement.botAudienceDeclines`, `engagement.botAudienceRateLimited`).
 
