@@ -4356,12 +4356,13 @@ test("quarantine lift refuses terminal_uncertain recovery history until executio
 		await send(input);
 		throw new Error("lost send receipt after broker acceptance");
 	};
-	f.port.status = async () => {
-		throw new Error("offline");
-	};
-	f.port.liveness = async () => {
-		throw new Error("offline");
-	};
+	f.port.status = async (input) => ({
+		operationRef: input.opRef,
+		status: { status: "unknown" },
+		summaryCompleted: false,
+	});
+	// A broker verdict without process-exit proof ends the attempt as uncertain.
+	f.port.liveness = async () => ({ live: undefined, disowned: true });
 	await expect(f.manager.start({ name: "interrupted", text: "work", cwd: f.directory })).rejects.toMatchObject({
 		code: "verb_failed",
 		detail: { reasonCode: "send_acceptance_uncertain" },
@@ -4371,7 +4372,13 @@ test("quarantine lift refuses terminal_uncertain recovery history until executio
 	const attempt = f.job("interrupted").attempts[0]!;
 	const runtime = f.db.work.workAttemptGet(attempt.opRef)!;
 	expect(runtime.sendPhase).not.toBe("accepted");
-	expect(runtime.terminal?.reasonCode).toBe("recovery_indeterminate");
+	expect(runtime.terminal?.reasonCode).toBe("session_disowned");
+	f.port.status = async () => {
+		throw new Error("offline");
+	};
+	f.port.liveness = async () => {
+		throw new Error("offline");
+	};
 	f.db.transaction((tx) => f.db.bindings.bind(tx, workSessionKey("interrupted"), ""));
 	const jobId = laneJobIdentity("interrupted").jobId;
 	f.db.transaction((tx) => f.db.bindings.quarantineInvalidWork(tx, jobId));
@@ -7802,19 +7809,23 @@ test("dead restart settles uncertainty into a sticky hold, never replacement bin
 	expect(f.notices[0]?.text).toBe("[lane a] attempt_ended: session_dead: output_unavailable");
 });
 
-/** The broker has the prompt, but the gateway restarts without a saved receipt and with every read failing. */
-async function unprovenAcceptanceRestart(sendPhase: "prepared" | "uncertain") {
-	const f = await fixture({ pollMs: 1 });
+/** The gateway restarts without a saved receipt and with every read failing. By default the broker has the prompt. */
+async function unprovenAcceptanceRestart(
+	sendPhase: "prepared" | "uncertain",
+	delivered = true,
+	options: Partial<WorkLaneManagerOptions> = {},
+) {
+	const f = await fixture({ pollMs: 1, ...options });
 	const send = f.port.send.bind(f.port);
 	const status = f.port.status.bind(f.port);
 	const liveness = f.port.liveness.bind(f.port);
 	let opRef = "";
 	f.port.send = async (input) => {
 		opRef = input.opRef;
-		await send(input);
+		if (delivered) await send(input);
 		// Stopping here revokes the observer before the send outcome is saved.
 		if (sendPhase === "prepared") void f.manager.stop();
-		throw new Error("lost send receipt after broker acceptance");
+		throw new Error("lost send receipt");
 	};
 	let offlineReads = 0;
 	f.port.status = async () => {
@@ -7838,8 +7849,8 @@ async function unprovenAcceptanceRestart(sendPhase: "prepared" | "uncertain") {
 	});
 	expect(f.job().state).toBe("awaiting_operator");
 	expect(f.job().attempts[0]?.endedAt).toBeUndefined();
-	expect(f.port.sends).toHaveLength(1);
-	return { ...f, opRef, status, liveness };
+	expect(f.port.sends).toHaveLength(delivered ? 1 : 0);
+	return { ...f, opRef, sessionId: f.job().attempts[0]!.sessionId, status, liveness };
 }
 
 for (const sendPhase of ["prepared", "uncertain"] as const) {
@@ -7859,6 +7870,80 @@ for (const sendPhase of ["prepared", "uncertain"] as const) {
 		expect(f.port.sends).toHaveLength(1);
 		expect(f.port.binds).toHaveLength(1);
 		expect(f.port.resumes).toHaveLength(0);
+	});
+}
+
+test("a held attempt whose prompt never reached the broker settles as undelivered without a resend", async () => {
+	const f = await unprovenAcceptanceRestart("prepared", false);
+	const port: SessionPort = f.port;
+	port.promptIntentAbsent = (input) => input.opRef === f.opRef;
+	f.port.setActivity(f.sessionId, "streaming");
+	f.port.liveness = f.liveness;
+	let unknownReads = 0;
+	f.port.status = async (input) => {
+		unknownReads++;
+		return f.status(input);
+	};
+	// The broker does not know the prompt, but a busy host is not proof that nothing ran.
+	await until(() => unknownReads > 5);
+	expect(f.db.work.workAttemptGet(f.opRef)).toMatchObject({ terminal: null, settledAt: null });
+	f.port.setActivity(f.sessionId, "idle");
+	await until(() => f.db.work.workAttemptGet(f.opRef)?.settledAt != null);
+	expect(f.db.work.workAttemptGet(f.opRef)).toMatchObject({
+		sendPhase: "prepared",
+		sendEvidence: null,
+		terminal: { kind: "local", reasonCode: "send_undelivered" },
+	});
+	expect(f.job().attempts).toHaveLength(1);
+	expect(f.port.sends).toHaveLength(0);
+	expect(f.port.resumes).toHaveLength(0);
+});
+
+test("a held attempt the broker does not know stays open while its prompt may have been dispatched", async () => {
+	const f = await unprovenAcceptanceRestart("uncertain", false);
+	const port: SessionPort = f.port;
+	port.promptIntentAbsent = () => false;
+	f.port.setActivity(f.sessionId, "idle");
+	f.port.liveness = f.liveness;
+	let unknownReads = 0;
+	f.port.status = async (input) => {
+		unknownReads++;
+		return f.status(input);
+	};
+	await until(() => unknownReads > 5);
+	expect(f.db.work.workAttemptGet(f.opRef)).toMatchObject({
+		sendPhase: "uncertain",
+		sendEvidence: null,
+		terminal: null,
+		settledAt: null,
+	});
+	expect(f.port.sends).toHaveLength(0);
+});
+
+for (const [ending, sendPhase] of [
+	["send_rejected", "uncertain"],
+	["session_dead", "prepared"],
+	["host_lost", "uncertain"],
+] as const) {
+	test(`a held ${sendPhase} attempt still ends as ${ending} once reads return`, async () => {
+		const f = await unprovenAcceptanceRestart(sendPhase, false, { hostLostGraceMs: 1 });
+		const port: SessionPort = f.port;
+		if (ending === "send_rejected") port.promptRefusal = () => "busy";
+		else f.port.setSessionState(f.sessionId, { live: false });
+		f.port.liveness = f.liveness;
+		f.port.status =
+			ending === "host_lost"
+				? async () => {
+						throw sessionUnavailable();
+					}
+				: f.status;
+		await until(() => f.db.work.workAttemptGet(f.opRef)?.settledAt != null);
+		expect(f.db.work.workAttemptGet(f.opRef)).toMatchObject({
+			sendPhase,
+			sendEvidence: null,
+			terminal: { kind: "local", reasonCode: ending },
+		});
+		expect(f.port.sends).toHaveLength(0);
 	});
 }
 

@@ -564,6 +564,8 @@ interface Observer {
 	heldWatchLost?: boolean;
 	/** An operator escalation for an unenforceable held-wait limit was recorded. */
 	heldEscalated?: boolean;
+	/** Recovery held this attempt because liveness could not be read; recovery decides again once it can. */
+	livenessUnread?: boolean;
 	/** A persisted proof loaded for a new observer still needs live execution revalidation before it can settle. */
 	turnEndUnverified?: boolean;
 	/** Recovered observer whose persisted end proof may only clear with authoritative turn correlation. */
@@ -4523,7 +4525,7 @@ export class WorkLaneManager {
 	 * re-reads status and broker liveness and either resumes observation on a
 	 * live, still-bound session or records a local terminal reason.
 	 */
-	#readopt(observer: Observer, cause: "binding_changed" | "reconciliation_unavailable"): void {
+	#readopt(observer: Observer, cause: "binding_changed" | "reconciliation_unavailable" | "liveness_restored"): void {
 		const opRef = observer.runtime.opRef;
 		console.error(
 			`work_observer_readopted opRef=${opRef} cause=${cause} failures=${this.#failures.get(opRef)?.failures ?? 0}`,
@@ -4932,6 +4934,47 @@ export class WorkLaneManager {
 			escalations: [...source.escalations, `${this.#at()} ${reason}`].slice(-32),
 		});
 	}
+	/**
+	 * The broker answers but does not know an operation with no acceptance evidence.
+	 * Unknown alone proves nothing: end the attempt only when the journal shows the
+	 * prompt was never dispatched and the host is idle. Otherwise, an attempt held
+	 * because liveness was unreadable returns to recovery once it can be read.
+	 */
+	async #reconcileUnprovenSend(
+		observer: Observer,
+		runtime: WorkAttemptRuntime,
+		status: PromptStatusBody,
+	): Promise<void> {
+		const neverDispatched = () => {
+			try {
+				return (
+					this.#port.promptIntentAbsent?.({
+						sessionId: runtime.sessionId,
+						repo: runtime.cwd,
+						opRef: runtime.opRef,
+					}) === true
+				);
+			} catch {
+				return false; // Inaccessible authority is not evidence of non-submission.
+			}
+		};
+		const absent = !status.commandId && !status.turnId && !status.acceptedAt && neverDispatched();
+		if (!absent && !observer.livenessUnread) return;
+		const live = await this.#port.liveness?.({ sessionId: runtime.sessionId, repo: runtime.cwd });
+		if (!this.#writeCurrent(observer) || !live || (live.live === undefined && !live.disowned)) return;
+		if (absent && live.live === true && !live.disowned && live.activity?.state === "idle") {
+			// A live sender owns the session lock until its outcome is saved.
+			await this.#port.runExclusive(runtime.sessionKey, async () => {
+				if (!this.#writeCurrent(observer) || !neverDispatched()) return;
+				this.#updateAttempt(runtime.opRef, runtime.version, {
+					terminal: { kind: "local", observedAt: this.#at(), reasonCode: "send_undelivered" },
+				});
+			});
+			this.#schedule(observer, 0);
+			return;
+		}
+		if (observer.livenessUnread) this.#readopt(observer, "liveness_restored");
+	}
 	async #tick(observer: Observer): Promise<void> {
 		if (!this.#writeCurrent(observer)) return;
 		let runtime = this.#db.work.workAttemptGet(observer.runtime.opRef)!;
@@ -5033,6 +5076,7 @@ export class WorkLaneManager {
 			if (status?.turnId) observer.heldTurnId = status.turnId;
 			if (status?.status === "unknown") {
 				observer.receiptDeadSince = undefined;
+				if (!hasAcceptanceEvidence(runtime)) await this.#reconcileUnprovenSend(observer, runtime, status);
 				return;
 			}
 			if (!status) console.error(`work_host_lost opRef=${runtime.opRef} session=${runtime.sessionId} source=observer`);
@@ -7258,12 +7302,14 @@ export class WorkLaneManager {
 					this.#binding(runtime) &&
 					(this.#successorProvenance(runtime.sessionKey.slice("work/task/".length)) ||
 						runtime.successor ||
-						(live.live === undefined && !live.disowned && hasAcceptanceEvidence(runtime)))
+						(live.live === undefined && !live.disowned))
 				) {
-					// A reconstruction gap is not an execution end. Accepted work and
-					// prepared linked successors remain non-replayable even if BOTH
-					// status and inspect are unavailable. The normal observer supplies
-					// correlated lifecycle/idle proof or continuously fenced host death.
+					// A reconstruction gap is not an execution end. The broker may have
+					// accepted a prompt whose receipt was never saved, so every send phase
+					// remains open and non-replayable even if BOTH status and inspect are
+					// unavailable. The normal observer supplies correlated lifecycle/idle
+					// proof or continuously fenced host death.
+					observer.livenessUnread = live.live === undefined && !live.disowned;
 					this.#holdOpenExecution(observer);
 					this.#attach(observer);
 					// Accepted hold-open attempts are non-replayable, but pending directive
