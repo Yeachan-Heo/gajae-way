@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Features
+- **cli,relay**: Give new Slack apps and Discord invites the permissions of a human teammate by default, such as joining and creating channels, starting threads, pinning, and inviting people, without workspace or server administration. Existing Slack apps need a manifest update and reinstall, and existing Discord bots need the new invite link
+
+### Fixes
+- **cli**: Include View Channel and Attach Files in the Discord invite link; the link requested voice activity detection instead of Attach Files
+
 ## [0.7.2] - 2026-12-31
 
 ### Upgrade notes
