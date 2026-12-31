@@ -4935,45 +4935,14 @@ export class WorkLaneManager {
 		});
 	}
 	/**
-	 * The broker answers but does not know an operation with no acceptance evidence.
-	 * Unknown alone proves nothing: end the attempt only when the journal shows the
-	 * prompt was never dispatched and the host is idle. Otherwise, an attempt held
-	 * because liveness was unreadable returns to recovery once it can be read.
+	 * Returns an attempt held on unreadable liveness to recovery once liveness can
+	 * be read. The replacement observer is not marked again after a readable
+	 * verdict, so a live host that does not know the operation is only observed.
 	 */
-	async #reconcileUnprovenSend(
-		observer: Observer,
-		runtime: WorkAttemptRuntime,
-		status: PromptStatusBody,
-	): Promise<void> {
-		const neverDispatched = () => {
-			try {
-				return (
-					this.#port.promptIntentAbsent?.({
-						sessionId: runtime.sessionId,
-						repo: runtime.cwd,
-						opRef: runtime.opRef,
-					}) === true
-				);
-			} catch {
-				return false; // Inaccessible authority is not evidence of non-submission.
-			}
-		};
-		const absent = !status.commandId && !status.turnId && !status.acceptedAt && neverDispatched();
-		if (!absent && !observer.livenessUnread) return;
+	async #readoptOnceLivenessReads(observer: Observer, runtime: WorkAttemptRuntime): Promise<void> {
 		const live = await this.#port.liveness?.({ sessionId: runtime.sessionId, repo: runtime.cwd });
 		if (!this.#writeCurrent(observer) || !live || (live.live === undefined && !live.disowned)) return;
-		if (absent && live.live === true && !live.disowned && live.activity?.state === "idle") {
-			// A live sender owns the session lock until its outcome is saved.
-			await this.#port.runExclusive(runtime.sessionKey, async () => {
-				if (!this.#writeCurrent(observer) || !neverDispatched()) return;
-				this.#updateAttempt(runtime.opRef, runtime.version, {
-					terminal: { kind: "local", observedAt: this.#at(), reasonCode: "send_undelivered" },
-				});
-			});
-			this.#schedule(observer, 0);
-			return;
-		}
-		if (observer.livenessUnread) this.#readopt(observer, "liveness_restored");
+		this.#readopt(observer, "liveness_restored");
 	}
 	async #tick(observer: Observer): Promise<void> {
 		if (!this.#writeCurrent(observer)) return;
@@ -5076,7 +5045,8 @@ export class WorkLaneManager {
 			if (status?.turnId) observer.heldTurnId = status.turnId;
 			if (status?.status === "unknown") {
 				observer.receiptDeadSince = undefined;
-				if (!hasAcceptanceEvidence(runtime)) await this.#reconcileUnprovenSend(observer, runtime, status);
+				if (observer.livenessUnread && !hasAcceptanceEvidence(runtime))
+					await this.#readoptOnceLivenessReads(observer, runtime);
 				return;
 			}
 			if (!status) console.error(`work_host_lost opRef=${runtime.opRef} session=${runtime.sessionId} source=observer`);

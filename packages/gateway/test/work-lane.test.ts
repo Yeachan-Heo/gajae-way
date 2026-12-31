@@ -7873,52 +7873,38 @@ for (const sendPhase of ["prepared", "uncertain"] as const) {
 	});
 }
 
-test("a held attempt whose prompt never reached the broker settles as undelivered without a resend", async () => {
-	const f = await unprovenAcceptanceRestart("prepared", false);
-	const port: SessionPort = f.port;
-	port.promptIntentAbsent = (input) => input.opRef === f.opRef;
-	f.port.setActivity(f.sessionId, "streaming");
-	f.port.liveness = f.liveness;
-	let unknownReads = 0;
-	f.port.status = async (input) => {
-		unknownReads++;
-		return f.status(input);
-	};
-	// The broker does not know the prompt, but a busy host is not proof that nothing ran.
-	await until(() => unknownReads > 5);
-	expect(f.db.work.workAttemptGet(f.opRef)).toMatchObject({ terminal: null, settledAt: null });
-	f.port.setActivity(f.sessionId, "idle");
-	await until(() => f.db.work.workAttemptGet(f.opRef)?.settledAt != null);
-	expect(f.db.work.workAttemptGet(f.opRef)).toMatchObject({
-		sendPhase: "prepared",
-		sendEvidence: null,
-		terminal: { kind: "local", reasonCode: "send_undelivered" },
+for (const sendPhase of ["prepared", "uncertain"] as const) {
+	test(`a held ${sendPhase} attempt whose prompt never reached the broker stays open on an idle live host`, async () => {
+		const f = await unprovenAcceptanceRestart(sendPhase, false);
+		// Completed journal rows are pruned, so a missing row does not prove the prompt was never sent.
+		const port: SessionPort = f.port;
+		port.promptIntentAbsent = () => true;
+		f.port.setActivity(f.sessionId, "idle");
+		let livenessReads = 0;
+		f.port.liveness = async (input) => {
+			livenessReads++;
+			return f.liveness(input);
+		};
+		let unknownReads = 0;
+		f.port.status = async (input) => {
+			unknownReads++;
+			return f.status(input);
+		};
+		await until(() => unknownReads > 10);
+		// At most one read notices that liveness is back and one belongs to the recovery pass; it never loops.
+		expect(livenessReads).toBeLessThanOrEqual(2);
+		expect(f.db.work.workAttemptGet(f.opRef)).toMatchObject({
+			sendPhase,
+			sendEvidence: null,
+			terminal: null,
+			settledAt: null,
+		});
+		expect(f.job().state).toBe("awaiting_operator");
+		expect(f.job().attempts).toHaveLength(1);
+		expect(f.port.sends).toHaveLength(0);
+		expect(f.port.resumes).toHaveLength(0);
 	});
-	expect(f.job().attempts).toHaveLength(1);
-	expect(f.port.sends).toHaveLength(0);
-	expect(f.port.resumes).toHaveLength(0);
-});
-
-test("a held attempt the broker does not know stays open while its prompt may have been dispatched", async () => {
-	const f = await unprovenAcceptanceRestart("uncertain", false);
-	const port: SessionPort = f.port;
-	port.promptIntentAbsent = () => false;
-	f.port.setActivity(f.sessionId, "idle");
-	f.port.liveness = f.liveness;
-	let unknownReads = 0;
-	f.port.status = async (input) => {
-		unknownReads++;
-		return f.status(input);
-	};
-	await until(() => unknownReads > 5);
-	expect(f.db.work.workAttemptGet(f.opRef)).toMatchObject({
-		sendPhase: "uncertain",
-		sendEvidence: null,
-		terminal: null,
-		settledAt: null,
-	});
-	expect(f.port.sends).toHaveLength(0);
-});
+}
 
 for (const [ending, sendPhase] of [
 	["send_rejected", "uncertain"],
