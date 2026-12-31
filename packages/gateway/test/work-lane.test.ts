@@ -11323,6 +11323,7 @@ for (const persistedCorrelation of [true, false] as const) {
 		const recoveredTail = f.port
 			.tailsOf(result.sessionId)
 			.find((tail) => tail.opRef === result.opRef && tail !== originalTail)!;
+		const correlated = spyOn(recoveredTail, "correlate");
 		// Status correlation is still unavailable; a different turn's correlated end
 		// reaches the recovered tail before its own identity is established.
 		const foreignEnd = {
@@ -11348,10 +11349,19 @@ for (const persistedCorrelation of [true, false] as const) {
 		expect(f.notices).toEqual([]);
 		// Once status names this attempt's own correlation, a matching end proves it.
 		statusReadable = true;
-		for (let i = 0; i < 10; i++) {
+		await until(() => {
+			if (
+				correlated.mock.calls.some(
+					([opRef, correlation]) =>
+						opRef === result.opRef &&
+						correlation.commandId === `command-${result.opRef}` &&
+						correlation.turnId === `turn-${result.opRef}`,
+				)
+			)
+				return true;
 			now += 1_000;
-			await Bun.sleep(10);
-		}
+			return false;
+		});
 		recoveredTail.emit({
 			kind: "agent_end",
 			rawKind: "agent_end",
