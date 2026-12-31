@@ -522,7 +522,8 @@ export class ActivityStatusMessage {
 		this.#pendingReconcileRetryMs = options.pendingReconcileRetryMs ?? DEFAULT_STATUS_MESSAGE_PENDING_RETRY_MS;
 	}
 
-	#enabledFor(conversationId: string, parentId?: string): boolean {
+	/** Whether status messages are enabled and safe to post for this conversation. */
+	enabledFor(conversationId: string, parentId?: string): boolean {
 		// Discord thread origins carry no policy of their own in channel config;
 		// mirror gateway resolveChannelPolicy by falling back to the parent.
 		const channel = this.channels[conversationId] ?? (parentId ? this.channels[parentId] : undefined);
@@ -550,11 +551,11 @@ export class ActivityStatusMessage {
 			existing.delayElapsed &&
 			existing.turnId === undefined;
 		if (existing && !existing.retired && existing.phase !== "failed" && !staleScheduled) {
-			if (!this.#enabledFor(conversationId, parentId)) void this.clear(conversationId);
+			if (!this.enabledFor(conversationId, parentId)) void this.clear(conversationId);
 			return;
 		}
 		if (existing) void this.clear(conversationId);
-		if (!this.#enabledFor(conversationId, parentId)) return;
+		if (!this.enabledFor(conversationId, parentId)) return;
 		this.#scheduleEntry(conversationId, this.now(), turnId);
 	}
 
@@ -608,7 +609,7 @@ export class ActivityStatusMessage {
 		if ((this.#clearEpochs.get(conversationId) ?? 0) !== clearEpoch) return;
 		let entry = this.#entries.get(conversationId);
 		if (!entry || entry.retired) {
-			if (!this.#enabledFor(conversationId, progress.origin.parentId)) {
+			if (!this.enabledFor(conversationId, progress.origin.parentId)) {
 				this.#liveProgressConversations.delete(conversationId);
 				await this.#clearPersistedConversation(conversationId);
 				return;
@@ -638,7 +639,7 @@ export class ActivityStatusMessage {
 			// the fresh delay to the turn's own start, not the re-arm time.
 			const armedAt = this.now() - Math.max(0, progress.elapsedMs);
 			void this.clear(conversationId);
-			if (!this.#enabledFor(conversationId, progress.origin.parentId)) return;
+			if (!this.enabledFor(conversationId, progress.origin.parentId)) return;
 			entry = this.#scheduleEntry(conversationId, armedAt, progress.turnId);
 		}
 		entry.turnId = progress.turnId;
@@ -777,6 +778,7 @@ export class ActivityStatusMessage {
 					),
 				);
 				await this.#store.forget(messageId);
+				this.#recoveredMessageIds.delete(messageId);
 				deleted++;
 			} catch (error) {
 				if (error instanceof StatusMessageDeleteAborted) continue;

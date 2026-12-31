@@ -992,20 +992,26 @@ export class WorkingStatus {
 
 	async update(progress: ChatProgressPayload): Promise<void> {
 		if (progress.origin.platform !== "discord") return;
+		const conversationId = progress.origin.conversationId;
+		const entry = this.#entries.get(conversationId);
+		// Keep both presence and status-message stale cleanup alive across progress
+		// ticks, including a restarted adapter's status that a progress frame will
+		// adopt or schedule without installing a reaction entry (and when reactions
+		// are disabled, `wanted` false). Arm synchronously so slow status I/O cannot
+		// leave a recovered message without a stale timer.
+		const statusExpected =
+			!progress.final &&
+			progress.statusMessageAllowed === true &&
+			this.#statusMessages.enabledFor(conversationId, progress.origin.parentId);
+		if (entry || statusExpected) this.#armStale(conversationId);
 		// Start the independent status-message path alongside reaction reconciliation
 		// so a slow Discord edit cannot stall presence markers.
 		const statusUpdate = this.#statusMessages.update(progress);
-		const entry = this.#entries.get(progress.origin.conversationId);
-		if (entry) {
-			// Keep the status-message entry alive across progress ticks even when
-			// reactions are disabled (`wanted` false).
-			this.#armStale(progress.origin.conversationId);
-			if (entry.wanted) {
-				const swap = presenceTransition(entry.state, progress, this.#now());
-				if (swap) {
-					entry.state = swap.state;
-					await this.#reconcile(entry);
-				}
+		if (entry?.wanted) {
+			const swap = presenceTransition(entry.state, progress, this.#now());
+			if (swap) {
+				entry.state = swap.state;
+				await this.#reconcile(entry);
 			}
 		}
 		await statusUpdate;

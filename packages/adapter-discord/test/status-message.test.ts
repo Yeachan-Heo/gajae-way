@@ -1103,6 +1103,60 @@ test("status message stays alive past the reaction stale timeout when statusReac
 	});
 });
 
+test("progress-recovered status message is cleared by the stale timer without a reaction entry", async () => {
+	await withTempHome(async (home) => {
+		const storePath = join(home, "status-messages.json");
+		await writeFile(
+			storePath,
+			JSON.stringify({
+				version: 1,
+				messages: { "status-1": { conversationId: "channel-1", channelId: "channel-1", turnId: "turn-1" } },
+			}),
+		);
+		const { discord, sends, deletions } = harness();
+		const status = new WorkingStatus(
+			discord,
+			{ error: () => {} },
+			() => ({ id: "bot-1" }),
+			Date.now,
+			"off",
+			{},
+			{ enabled: true, delayMs: 1, editThrottleMs: 100, deleteRetries: 0 },
+			storePath,
+			100,
+		);
+		// Restart during a live turn: only progress arrives, never arm(). The frame
+		// adopts the persisted message without creating a reaction entry.
+		await status.update(progress());
+		expect(sends).toEqual([]);
+		await eventually(() => deletions.includes("status-1"));
+		expect(deletions).toEqual(["status-1"]);
+	});
+});
+
+test("progress-scheduled status message is cleared by the stale timer without a reaction entry", async () => {
+	await withTempHome(async (home) => {
+		const { discord, sends, deletions } = harness();
+		const status = new WorkingStatus(
+			discord,
+			{ error: () => {} },
+			() => ({ id: "bot-1" }),
+			Date.now,
+			"off",
+			{},
+			{ enabled: true, delayMs: 1, editThrottleMs: 100, deleteRetries: 0 },
+			join(home, "status-messages.json"),
+			100,
+		);
+		// Restart with no persisted record: progress schedules and posts a status
+		// without arm(), and the stale timer must still clear it.
+		await status.update(progress());
+		await eventually(() => sends.length === 1);
+		await eventually(() => deletions.includes("status-1"));
+		expect(deletions).toEqual(["status-1"]);
+	});
+});
+
 test("clear while status post fetch is in flight never sends a message after turn end", async () => {
 	await withTempHome(async (home) => {
 		let releaseFetch!: () => void;
