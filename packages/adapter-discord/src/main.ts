@@ -2489,6 +2489,8 @@ export class ReconnectingGateway {
 	 */
 	readonly #heldRecoveryScans = new Map<string, { readonly cursor: string; readonly resumeFrom: string }>();
 	#recoverableIds = new Set<string>();
+	/** Channels whose recovery walk completed end to end in the active pass. */
+	readonly #recoveryScannedChannels = new Set<string>();
 	#appOwnerIds: readonly string[] | undefined;
 	/** Set once a gateway connection has been established at least once. */
 	#everConnected = false;
@@ -2695,6 +2697,70 @@ export class ReconnectingGateway {
 		const hold = this.#threadDiscoveryHold;
 		if (!hold || !this.#awaitsThreadDiscovery(origin, messageId)) return "settled";
 		return await this.#awaitGate(hold.promise, this.#client);
+	}
+
+	/** True when the active recovery pass scans this channel as a queue target. */
+	#recoveryWillScanParent(conversationId: string): boolean {
+		if (this.#quarantinedRecoveryTargets.has(conversationId)) return false;
+		if (Object.hasOwn(this.config.channels ?? {}, conversationId)) return true;
+		const cursors = this.#cursors;
+		if (cursors) {
+			if (Object.hasOwn(cursors.knownDms, conversationId)) return true;
+			if (cursors.restoredContextDms?.includes(conversationId)) return true;
+			if (cursors.restoredContextGuildChannels?.includes(conversationId)) return true;
+		}
+		for (const record of this.#gatewayPendingLegacyRoots.values()) {
+			if (record.channelId === conversationId) return true;
+		}
+		return this.#recoverableIds.has(conversationId);
+	}
+
+	/**
+	 * Waits for a thread reply's root barrier (and pending-root discovery) before
+	 * engagement is evaluated or a decline is committed. A mention-opened thread's
+	 * root may still be awaiting durable chat.send acceptance; judging engagement
+	 * first would permanently decline a valid image reply that the accepted root
+	 * can no longer promote. Recovery passes never block on a barrier or hold they
+	 * must themselves advance: they defer so the root can settle first.
+	 */
+	private async awaitThreadRootAdmission(
+		origin: OriginRef,
+		messageId: string,
+		requireRecoveredRoot = false,
+	): Promise<"settled" | "link-lost" | "deferred"> {
+		if (origin.kind !== "thread") return "settled";
+		if (this.#ownsThreadRootBarrier(messageId)) return "settled";
+		const recovering = this.inActiveRecoveryPass();
+		const hold = this.#threadDiscoveryHold;
+		if (hold && this.#awaitsThreadDiscovery(origin, messageId)) {
+			if (recovering) return "deferred";
+			const admission = await this.#awaitGate(hold.promise, this.#client);
+			if (admission === "link-lost") return "link-lost";
+		}
+		const rootBarrier = this.#rootBarrierFor(origin, messageId);
+		if (rootBarrier) {
+			if (this.#cursors?.acknowledged[rootBarrier.ownerMessageId]?.legacyUnresolved === true) {
+				// The unresolved root is skipped, not accepted; never let it hold a child.
+				this.skipUnresolvedLegacyAck(rootBarrier.ownerMessageId);
+				return "settled";
+			}
+			if (rootBarrier.settled) return "settled";
+			if (recovering) return "deferred";
+			return await this.#awaitGate(rootBarrier.promise, this.#client);
+		}
+		if (requireRecoveredRoot && this.#recovering) {
+			// No in-memory barrier does not prove the root was accepted: the active
+			// pass may still be about to recover it from the parent channel. Defer
+			// until that channel's recovery walk has finished.
+			const parentId = origin.parentId;
+			if (
+				parentId !== undefined &&
+				this.#recoveryWillScanParent(parentId) &&
+				!this.#recoveryScannedChannels.has(parentId)
+			)
+				return "deferred";
+		}
+		return "settled";
 	}
 
 	/**
@@ -3285,6 +3351,12 @@ export class ReconnectingGateway {
 		dispositionPersisted: boolean,
 	): Promise<ImageOutcome> {
 		const channelId = entry?.channelId ?? sourceOrigin.conversationId;
+		const admission = await this.awaitThreadRootAdmission(sourceOrigin, message.id, true);
+		if (admission === "link-lost") return "unavailable";
+		if (admission === "deferred") {
+			if (entry && entry.completed !== true && entry.terminal !== true) return await this.deferImageFailure(entry);
+			return "unavailable";
+		}
 		let disposition = entry;
 		let persisted = dispositionPersisted && entry?.completed === true;
 		try {
@@ -3335,7 +3407,18 @@ export class ReconnectingGateway {
 			await this.cursorsFlushed;
 			if (!persisted) {
 				const fallbackOrigin = disposition?.origin ?? sourceOrigin;
-				this.markDeclined(message.id, sourceOrigin);
+				if (this.markDeclined(message.id, sourceOrigin) === "bounded") {
+					// Both outbox pools and the bounded cursor overflow are full. Keep the
+					// retryable intent in storage and backpressure context-only ingestion
+					// instead of acknowledging without a durable fence.
+					console.warn(
+						`Discord declined image overflow bound reached message=${message.id} channel=${channelId}; keeping retryable intent for later ingestion.`,
+					);
+					const retryEntry = entry ?? disposition;
+					if (retryEntry && retryEntry.completed !== true && retryEntry.terminal !== true)
+						return await this.deferImageFailure(retryEntry);
+					return "unavailable";
+				}
 				await this.cursorsFlushed;
 				const recorded = await this.recordDeclinedImageContext(message, fallbackOrigin, engagement);
 				if (!recorded) {
@@ -3533,6 +3616,13 @@ export class ReconnectingGateway {
 				this.#imageUnsent.delete(message.id);
 			}
 			if (!entry.request && entry.completed !== true && entry.terminal !== true && entry.preflight !== "authorized") {
+				// A fresh-thread image reply may arrive while its mention-open root is
+				// still awaiting durable acceptance. Preflight before that barrier settles
+				// observes no durable root engagement and would permanently decline the
+				// image, so wait for the root and re-evaluate against durable engagement.
+				const admission = await this.awaitThreadRootAdmission(sourceOrigin, message.id, true);
+				if (admission === "link-lost") return "unavailable";
+				if (admission === "deferred") return await this.deferImageFailure(entry);
 				preflight = await this.preflightImageEngagement(sourceOrigin, engagement, message.id);
 				if (preflight === "engaged") {
 					entry = { ...entry, preflight: "authorized" };
@@ -4474,13 +4564,9 @@ export class ReconnectingGateway {
 		if (savedAck !== undefined && !this.#imageRootRequiresReconciliation(entry.messageId, savedAck))
 			return this.completeAcknowledgedImage(entry);
 		const requestOrigin = request.origin as OriginRef;
-		const admission = await this.#awaitThreadDiscoveryAdmission(requestOrigin, entry.messageId);
+		const admission = await this.awaitThreadRootAdmission(requestOrigin, entry.messageId);
 		if (admission === "link-lost") return "unavailable";
-		const waitingRoot = this.#rootBarrierFor(requestOrigin, entry.messageId);
-		if (waitingRoot && !waitingRoot.settled) {
-			const waited = await this.#awaitGate(waitingRoot.promise, this.#client);
-			if (waited === "link-lost") return "unavailable";
-		}
+		if (admission === "deferred") return await this.deferImageFailure(entry);
 		if (
 			requestOrigin.kind === "thread" &&
 			this.#ownsThreadRootBarrier(entry.messageId) &&
@@ -4501,6 +4587,7 @@ export class ReconnectingGateway {
 		const owner = this.#imageOwners.get(entry.messageId);
 		if (owner) owner.generation = generation;
 		let barrierFailure: RecoveryFailureClass = "retryable";
+		let declinedFenced = false;
 		const verdict = await this.#inbound.join(entry.messageId, async () => {
 			// A delete/edit can invalidate the row while preparation, thread creation, or
 			// this gate's wait is pending. Re-read the authoritative row before dispatch so
@@ -4638,8 +4725,25 @@ export class ReconnectingGateway {
 						this.typing?.begin(origin.conversationId);
 					}
 					if (response?.engaged === false) {
-						this.markDeclined(entry.messageId, requestOrigin);
+						const marked = this.markDeclined(entry.messageId, requestOrigin);
 						await this.cursorsFlushed;
+						if (marked === "bounded") {
+							// The cursor declined overflow is full. Establish the durable
+							// outbox fence before reporting the decline; local fence storage
+							// failure is backpressure, not a gateway send failure.
+							try {
+								await this.putImageCompletion(entry, this.declinedImageCompletion(entry, request.origin as OriginRef));
+								declinedFenced = true;
+							} catch (error) {
+								console.error(
+									`Discord image declined fence persistence failed message=${entry.messageId} channel=${entry.channelId}: ${error instanceof Error ? error.message : String(error)}; leaving request retryable.`,
+								);
+								try {
+									entry = await this.noteImageFailure(entry);
+								} catch {}
+								return "unavailable";
+							}
+						}
 						return "declined";
 					}
 					this.markAcknowledged(entry.messageId, requestOrigin);
@@ -4704,27 +4808,47 @@ export class ReconnectingGateway {
 		// redownload the bytes) but marks it reclaimable: it must never count
 		// against the global completion quota.
 		this.forgetAttempts(entry.messageId);
-		const replayEntry = entry.origin !== undefined ? entry : { ...entry, origin: request.origin as OriginRef };
-		const evidenceEntry = verdict === "declined" ? { ...entry, origin: undefined } : replayEntry;
-		await this.putImageCompletion(entry, {
+		if (!(verdict === "declined" && declinedFenced)) {
+			const replayEntry = entry.origin !== undefined ? entry : { ...entry, origin: request.origin as OriginRef };
+			const evidenceEntry = verdict === "declined" ? { ...entry, origin: undefined } : replayEntry;
+			await this.putImageCompletion(entry, {
+				messageId: entry.messageId,
+				channelId: entry.channelId,
+				completed: true,
+				completedAt: Date.now(),
+				...(verdict === "declined" ? { declined: true } : {}),
+				// Restored sources are fetched again. Keep admission evidence, not request bytes.
+				// Declined guild tombstones retain the resolved origin so context-only repair
+				// after a gateway DB replacement lands in the original thread, not its parent.
+				...(entry.dm || verdict !== "declined"
+					? imageReplayEvidence(evidenceEntry)
+					: replayEntry.origin !== undefined
+						? { origin: replayEntry.origin }
+						: {}),
+				...(entry.dm ? { dm: true } : {}),
+			});
+		}
+		this.#acceptThreadRoot(entry.messageId);
+		this.#joinedThreadHistory.delete(entry.messageId);
+		return "acked";
+	}
+
+	private declinedImageCompletion(entry: PendingImage, requestOrigin: OriginRef): PendingImage {
+		const replayEntry = entry.origin !== undefined ? entry : { ...entry, origin: requestOrigin };
+		const evidenceEntry = { ...entry, origin: undefined };
+		return {
 			messageId: entry.messageId,
 			channelId: entry.channelId,
 			completed: true,
 			completedAt: Date.now(),
-			...(verdict === "declined" ? { declined: true } : {}),
-			// Restored sources are fetched again. Keep admission evidence, not request bytes.
-			// Declined guild tombstones retain the resolved origin so context-only repair
-			// after a gateway DB replacement lands in the original thread, not its parent.
-			...(entry.dm || verdict !== "declined"
+			declined: true,
+			...(entry.dm
 				? imageReplayEvidence(evidenceEntry)
 				: replayEntry.origin !== undefined
 					? { origin: replayEntry.origin }
 					: {}),
 			...(entry.dm ? { dm: true } : {}),
-		});
-		this.#acceptThreadRoot(entry.messageId);
-		this.#joinedThreadHistory.delete(entry.messageId);
-		return "acked";
+		};
 	}
 
 	/**
@@ -5090,6 +5214,7 @@ export class ReconnectingGateway {
 			? this.#beginThreadDiscoveryHold()
 			: undefined;
 		await this.#recoveryContext.run(recoveryPass, async () => {
+			this.#recoveryScannedChannels.clear();
 			// A pass counts as complete only when every non-quarantined target finished cleanly.
 			// Permission-dead targets are still probed on reconnect, but stop driving a 60s error loop.
 			let completed = false;
@@ -6132,6 +6257,7 @@ export class ReconnectingGateway {
 		// did not see (deleted, skipped, or outside the fetched history). Unresolved
 		// barriers from before the pass can no longer be accepted by recovery, so release them.
 		this.#releasePassedThreadRoots(channelRootBarriers, passClient);
+		this.#recoveryScannedChannels.add(channelId);
 		return { incomplete: pendingRootsIncomplete, threadIds, discoveryComplete: discovery.complete };
 	}
 
@@ -6932,9 +7058,9 @@ export class ReconnectingGateway {
 	 * Records a gateway-declined image id before the fallible outbox completion rewrite.
 	 * Recovery keeps the decline disposition even if that rewrite fails and policy changes.
 	 */
-	private markDeclined(messageId: string, origin: OriginRef): void {
+	private markDeclined(messageId: string, origin: OriginRef): "recorded" | "expired" | "bounded" | "unavailable" {
 		const current = this.#cursors;
-		if (!current) return;
+		if (!current) return "unavailable";
 		let acceptedOrigin: string | undefined;
 		try {
 			acceptedOrigin = originKey(origin);
@@ -6942,7 +7068,11 @@ export class ReconnectingGateway {
 			// A malformed origin cannot name the accepted gateway key; leave it legacy.
 		}
 		const next = recordDeclinedAcknowledged(current, messageId, acceptedOrigin);
-		if (next !== current) this.persist(next);
+		if (next === current) return current.acknowledged[messageId]?.declined === true ? "recorded" : "bounded";
+		this.persist(next);
+		if (next.acknowledged[messageId]?.declined === true) return "recorded";
+		// The id aged out of the replay horizon before persistence; no durable fence is needed.
+		return "expired";
 	}
 
 	/**

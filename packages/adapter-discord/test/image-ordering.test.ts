@@ -9,10 +9,16 @@ import { ProtocolError } from "@gajae-gateway/protocol";
 import { GajaewayClient } from "@gajae-gateway/sdk";
 import { Client } from "discord.js";
 import { DiscordImagePreparationError, imageSourceIdentity } from "../src/attachments";
-import { ImageOutbox, ImageOutboxCapacityError, type PendingImage } from "../src/image-outbox";
+import {
+	IMAGE_REPLAY_RETENTION_MS,
+	ImageOutbox,
+	ImageOutboxCapacityError,
+	type PendingImage,
+} from "../src/image-outbox";
 import { decideInbound, type ImageOutcome, ReconnectingGateway, startDiscordAdapter } from "../src/main";
 import {
 	loadRecoveryCursors,
+	RECOVERY_DECLINED_ACKNOWLEDGED_CAP,
 	RECOVERY_RETRY_BASE_MS,
 	RECOVERY_RETRY_MAX_MS,
 	saveRecoveryCursors,
@@ -2629,6 +2635,70 @@ test("a deadline-bound acknowledged completion terminates the unresolved row ins
 	}
 }, 12_000);
 
+test("an aged-out declined image keeps the gateway context fallback when fence budgets refuse persistence", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-declined-aged-out-"));
+	const held = holdRetryTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "declined-aged-out";
+	const id = snowflakeFromTimestamp(Date.now() - IMAGE_REPLAY_RETENTION_MS - 120_000);
+	const message = {
+		id,
+		content: "look at this",
+		author: { id: "human", username: "human", bot: false },
+		channel: { id: channelId, name: "general", isDMBased: () => false },
+		mentions: { has: () => false },
+		attachments: [{ name: "photo.png", contentType: "image/png", url: "https://cdn.discordapp.com/photo.png" }],
+	};
+	const requests: Array<{ verb: string; params: any }> = [];
+	const originalPut = ImageOutbox.prototype.put;
+	const putSpy = spyOn(ImageOutbox.prototype, "put").mockImplementation(async function (
+		this: ImageOutbox,
+		entry: PendingImage,
+	) {
+		if (entry.messageId === id && (entry.declinedPending === true || entry.contextOnly === true))
+			throw new ImageOutboxCapacityError();
+		return originalPut.call(this, entry);
+	});
+	try {
+		await writeFile(outboxPath, "[]\n");
+		const channel = {
+			messages: {
+				fetch: async (query: unknown) => (singleFetchId(query) === id ? message : []),
+			},
+		};
+		const adapter = gateway(
+			cursorPath,
+			async () => channel,
+			requests,
+			{ [channelId]: { engagement: "open" } },
+			async (verb, params) => {
+				if (verb !== "chat.send") return { engaged: false, turnId: null };
+				return { engaged: false, turnId: null };
+			},
+			async () => ({ images: [image], notice: "" }),
+			true,
+			"unused-socket",
+			async () => {},
+			async () => ({ engaged: false }),
+		);
+		const engagement = decideInbound(message as never, bot, { [channelId]: { engagement: "open" } });
+		expect(engagement).toBeDefined();
+		expect(await bounded(adapter.processImage(message as never, engagement!))).toBe("acked");
+		const sends = requests.filter((entry) => entry.verb === "chat.send");
+		expect(sends).toHaveLength(1);
+		expect(sends[0]?.params).toMatchObject({ messageId: id, engagement: { contextOnly: true } });
+		const rows = JSON.parse(await readFile(outboxPath, "utf8")) as Array<{ messageId: string }>;
+		expect(rows.find((row) => row.messageId === id)).toBeUndefined();
+		await adapter.cursorsFlushed;
+		expect((await loadRecoveryCursors(cursorPath)).acknowledged[id]).toBeUndefined();
+	} finally {
+		putSpy.mockRestore();
+		held.cleanup();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 12_000);
+
 test("an existing unresolved intent keeps its decline when both fence budgets refuse persistence", async () => {
 	const home = await mkdtemp(join(tmpdir(), "discord-image-declined-both-budgets-existing-"));
 	const cleanupTimers = trackTimers();
@@ -2737,6 +2807,197 @@ test("an existing unresolved intent keeps its decline when both fence budgets re
 		await rm(home, { recursive: true, force: true });
 	}
 }, 15_000);
+
+test("both declined dispositions full keeps the retryable intent when cursor overflow is full", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-declined-overflow-bound-"));
+	const held = holdRetryTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "declined-overflow-bound";
+	const now = Date.now();
+	const id = snowflakeFromTimestamp(now - 60_000);
+	const message = {
+		id,
+		content: "look at this",
+		author: { id: "human", username: "human", bot: false },
+		channel: { id: channelId, name: "general", isDMBased: () => false },
+		mentions: { has: () => false },
+		attachments: [{ name: "photo.png", contentType: "image/png", url: "https://cdn.discordapp.com/photo.png" }],
+	};
+	const requests: Array<{ verb: string; params: any }> = [];
+	const originalPut = ImageOutbox.prototype.put;
+	const putSpy = spyOn(ImageOutbox.prototype, "put").mockImplementation(async function (
+		this: ImageOutbox,
+		entry: PendingImage,
+	) {
+		if (entry.messageId === id && (entry.declinedPending === true || entry.contextOnly === true))
+			throw new ImageOutboxCapacityError();
+		return originalPut.call(this, entry);
+	});
+	try {
+		await writeFile(outboxPath, "[]\n");
+		const ids = Array.from({ length: RECOVERY_DECLINED_ACKNOWLEDGED_CAP }, (_, index) =>
+			snowflakeFromTimestamp(now - 300_000 + index),
+		);
+		await saveRecoveryCursors(cursorPath, {
+			...emptyCursors(),
+			sequence: ids.length,
+			acknowledged: Object.fromEntries(
+				ids.map((deprecatedId, index) => [
+					deprecatedId,
+					{ seq: index + 1, declined: true, originKey: "discord/channel/other-channel" },
+				]),
+			),
+		});
+		const adapter = gateway(
+			cursorPath,
+			async () => ({ messages: { fetch: async () => [] } }),
+			requests,
+			{},
+			async (verb) => {
+				if (verb !== "chat.send") return { engaged: false, turnId: null };
+				return { engaged: false, turnId: null };
+			},
+			async () => ({ images: [image], notice: "" }),
+			true,
+			"unused-socket",
+			async () => {},
+			async () => ({ engaged: false }),
+		);
+		const engagement = decideInbound(message as never, bot, {});
+		expect(engagement).toBeDefined();
+		expect(await bounded(adapter.processImage(message as never, engagement!))).toBe("unavailable");
+		await adapter.cursorsFlushed;
+		expect(requests.filter((entry) => entry.verb === "chat.send")).toHaveLength(0);
+		const rows = JSON.parse(await readFile(outboxPath, "utf8")) as Array<Record<string, unknown>>;
+		expect(rows).toHaveLength(1);
+		expect(rows[0]).toMatchObject({
+			messageId: id,
+			channelId,
+			preflight: "pending",
+			failureAt: expect.any(Number),
+		});
+		expect(rows[0]?.completed).toBeUndefined();
+		expect(rows[0]?.declined).toBeUndefined();
+		const cursors = await loadRecoveryCursors(cursorPath);
+		expect(Object.keys(cursors.acknowledged)).toHaveLength(RECOVERY_DECLINED_ACKNOWLEDGED_CAP);
+		expect(cursors.acknowledged[id]).toBeUndefined();
+	} finally {
+		putSpy.mockRestore();
+		held.cleanup();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 12_000);
+
+test("a gateway-declined image fences through the outbox when the declined cursor overflow is full", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-declined-send-overflow-"));
+	const held = holdRetryTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "declined-send-overflow";
+	const now = Date.now();
+	const id = snowflakeFromTimestamp(now - 60_000);
+	const blockedId = snowflakeFromTimestamp(now - 50_000);
+	const messageFor = (id: string) => ({
+		id,
+		content: "look at this",
+		author: { id: "human", username: "human", bot: false },
+		channel: { id: channelId, name: "general", isDMBased: () => false },
+		mentions: { has: () => false },
+		attachments: [{ name: "photo.png", contentType: "image/png", url: "https://cdn.discordapp.com/photo.png" }],
+	});
+	const message = messageFor(id);
+	const blocked = messageFor(blockedId);
+	const requests: Array<{ verb: string; params: any }> = [];
+	let preparations = 0;
+	try {
+		await writeFile(outboxPath, "[]\n");
+		const ids = Array.from({ length: RECOVERY_DECLINED_ACKNOWLEDGED_CAP }, (_, index) =>
+			snowflakeFromTimestamp(now - 300_000 + index),
+		);
+		await saveRecoveryCursors(cursorPath, {
+			...emptyCursors(),
+			sequence: ids.length,
+			acknowledged: Object.fromEntries(
+				ids.map((entryId, index) => [
+					entryId,
+					{ seq: index + 1, declined: true, originKey: "discord/channel/other-channel" },
+				]),
+			),
+		});
+		const sources = new Map<string, unknown>([
+			[id, message],
+			[blockedId, blocked],
+		]);
+		const adapter = gateway(
+			cursorPath,
+			async () => ({
+				messages: {
+					fetch: async (query: unknown) => {
+						const single = singleFetchId(query);
+						return single === undefined ? [] : sources.get(single);
+					},
+				},
+			}),
+			requests,
+			{},
+			async (verb) => {
+				if (verb !== "chat.send") return { engaged: true, turnId: null };
+				return { engaged: false, turnId: null };
+			},
+			async () => {
+				preparations++;
+				return { images: [image], notice: "" };
+			},
+			true,
+			"unused-socket",
+			async () => {},
+			async () => ({ engaged: true }),
+		);
+		const engagement = decideInbound(message as never, bot, {});
+		expect(engagement).toBeDefined();
+		expect(await bounded(adapter.processImage(message as never, engagement!))).toBe("acked");
+		expect(preparations).toBe(1);
+		const rows = JSON.parse(await readFile(outboxPath, "utf8")) as Array<{
+			messageId: string;
+			completed?: boolean;
+			declined?: boolean;
+			request?: unknown;
+		}>;
+		expect(rows).toContainEqual(expect.objectContaining({ messageId: id, completed: true, declined: true }));
+		expect((await loadRecoveryCursors(cursorPath)).acknowledged[id]).toBeUndefined();
+
+		const originalPut = ImageOutbox.prototype.put;
+		const putSpy = spyOn(ImageOutbox.prototype, "put").mockImplementation(async function (
+			this: ImageOutbox,
+			entry: PendingImage,
+		) {
+			if (entry.messageId === blockedId && entry.completed === true && entry.declined === true)
+				throw new ImageOutboxCapacityError();
+			return originalPut.call(this, entry);
+		});
+		try {
+			const blockedEngagement = decideInbound(blocked as never, bot, {});
+			expect(blockedEngagement).toBeDefined();
+			expect(await bounded(adapter.processImage(blocked as never, blockedEngagement!))).toBe("unavailable");
+			const after = JSON.parse(await readFile(outboxPath, "utf8")) as Array<{
+				messageId: string;
+				completed?: boolean;
+				declined?: boolean;
+				request?: unknown;
+			}>;
+			const blockedRow = after.find((row) => row.messageId === blockedId);
+			expect(blockedRow?.request).toBeDefined();
+			expect(blockedRow?.completed).toBeUndefined();
+			expect(blockedRow?.declined).toBeUndefined();
+		} finally {
+			putSpy.mockRestore();
+		}
+	} finally {
+		held.cleanup();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 12_000);
 
 test("unengaged guild images cannot exhaust declined-fence admission for an authorized image", async () => {
 	const home = await mkdtemp(join(tmpdir(), "discord-image-preflight-fences-"));

@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer";
 import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -460,23 +461,50 @@ export function recordAcknowledged(
 	return { ...state, acknowledged, sequence };
 }
 
+function declinedAcknowledgedUsage(acknowledged: Readonly<Record<string, RecoveryAcknowledgedEntry>>): {
+	readonly count: number;
+	readonly bytes: number;
+} {
+	let count = 0;
+	let bytes = 0;
+	for (const [id, entry] of Object.entries(acknowledged)) {
+		if (entry.declined !== true) continue;
+		count++;
+		bytes += Buffer.byteLength(JSON.stringify({ [id]: entry }), "utf8");
+	}
+	return { count, bytes };
+}
+
 /**
  * Record a durable declined disposition before any fallible completion rewrite.
  * Later recovery preserves the decline even when the outbox write failed or a policy
- * change would otherwise admit the image as a fresh turn.
+ * change would otherwise admit the image as a fresh turn. New declined ids obey an
+ * independent count and byte bound so this overflow cannot grow the cursor without
+ * limit; when the bound is exhausted the original state is returned unchanged and
+ * the caller must keep its retryable intent instead of acknowledging the message.
  */
 export function recordDeclinedAcknowledged(
 	state: RecoveryCursorState,
 	messageId: string,
 	originKey?: string,
 	cap = RECOVERY_ACKNOWLEDGED_CAP,
+	declinedCap = RECOVERY_DECLINED_ACKNOWLEDGED_CAP,
+	declinedBytesCap = RECOVERY_DECLINED_ACKNOWLEDGED_BYTES_CAP,
 ): RecoveryCursorState {
 	const next = recordAcknowledged(state, messageId, originKey, cap);
 	const existing = next.acknowledged[messageId];
-	if (existing === undefined || existing.declined === true) return next;
+	if (existing === undefined || existing.declined === true) {
+		if (existing?.declined === true && next !== state) {
+			const usage = declinedAcknowledgedUsage(next.acknowledged);
+			if (usage.count > declinedCap || usage.bytes > declinedBytesCap) return state;
+		}
+		return next;
+	}
 	const { legacyUnresolved: _unresolved, ...resolved } = existing;
 	const acknowledged = { ...next.acknowledged, [messageId]: { ...resolved, declined: true } };
 	pruneExpiredDeclinedAcknowledged(acknowledged);
+	const usage = declinedAcknowledgedUsage(acknowledged);
+	if (usage.count > declinedCap || usage.bytes > declinedBytesCap) return state;
 	return { ...next, acknowledged };
 }
 
@@ -805,6 +833,14 @@ export const RECOVERY_DEAD_LETTER_CAP = 50;
 export const RECOVERY_ATTEMPT_LEDGER_CAP = 200;
 /** Retention bound for durable gateway-acknowledged message ids. */
 export const RECOVERY_ACKNOWLEDGED_CAP = 10_000;
+/**
+ * Separate hard bound for declined acknowledgements whose outbox fence could not be
+ * stored. Declined entries are retained for the replay horizon instead of being
+ * evicted by the ordinary cap, so this overflow has its own count and byte budget;
+ * callers must backpressure retryable intent when it is exhausted.
+ */
+export const RECOVERY_DECLINED_ACKNOWLEDGED_CAP = 1_000;
+export const RECOVERY_DECLINED_ACKNOWLEDGED_BYTES_CAP = 256 * 1024;
 /**
  * How many consecutive discard candidates (distinct message ids, no success in between) mean
  * "this looks uniform, not message-specific". At that point the pass bails out without
