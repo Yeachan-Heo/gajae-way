@@ -487,6 +487,37 @@ export class MonitorRegistry {
 	get(monitorId: string): MonitorRecord | undefined {
 		return this.#read(monitorId)?.record;
 	}
+	/**
+	 * Minimal persisted authority fields, read without full spec validation so a
+	 * stored-but-unloadable row cannot bypass update authority checks while its
+	 * owner repairs it in place.
+	 */
+	updateAuthority(monitorId: string):
+		| {
+				readonly name: string;
+				readonly eventTypes: readonly string[];
+				readonly canonicalRepository?: string;
+				readonly continuousCoverage: boolean;
+		  }
+		| undefined {
+		const row = this.#database.monitors.row(monitorId);
+		if (!row) return undefined;
+		let eventTypes: string[] = [];
+		try {
+			const parsed: unknown = JSON.parse(row.event_types_json);
+			if (Array.isArray(parsed)) eventTypes = parsed.filter((item): item is string => typeof item === "string");
+		} catch {
+			/* Corrupt event types still fail closed for continuous/disposal gating below. */
+		}
+		return {
+			name: typeof row.name === "string" ? row.name : "",
+			eventTypes,
+			...(row.canonical_repository === null || row.canonical_repository === undefined
+				? {}
+				: { canonicalRepository: row.canonical_repository }),
+			continuousCoverage: this.#database.core.metaGet(coverageEnabledKey(monitorId)) === "true",
+		};
+	}
 	#read(monitorId: string, checkCoverageCheckpoints = true) {
 		const row = this.#database.monitors.row(monitorId);
 		if (!row) return undefined;
