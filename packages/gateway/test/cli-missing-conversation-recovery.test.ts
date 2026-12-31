@@ -195,10 +195,15 @@ for (const engine of ["claude", "codex"] as const) {
 					client: client1,
 					adapter: turnAdapter,
 					authority,
-					processControl: { inspect: async () => ({ outcome: "gone" }), kill: async () => {} },
+					processControl: {
+						inspect: async () => ({ outcome: "gone" }),
+						openOwnershipHandle: () => undefined,
+					},
 				});
 				const binding = await port1.bind({ originKey: `slack/dm/MISSING-${engine}`, epoch: 1, repo: workspace });
 				store1.core.metaSet(`${engine}_conv:${binding.sessionId}`, conversationId);
+				if (turnAdapter.conversationPolicyVersion !== undefined)
+					store1.core.metaSet(`${engine}_conv_policy:${binding.sessionId}`, turnAdapter.conversationPolicyVersion);
 				const opRef = `gw-missing-${engine}`;
 				const opKey = `${engine}_op:${binding.sessionId}:${opRef}`;
 				const conversationKey = `${engine}_conv:${binding.sessionId}`;
@@ -254,13 +259,18 @@ for (const engine of ["claude", "codex"] as const) {
 					client: client2,
 					adapter: turnAdapter,
 					authority,
-					processControl: { inspect: async () => ({ outcome: "gone" }), kill: async () => {} },
+					processControl: {
+						inspect: async () => ({ outcome: "gone" }),
+						openOwnershipHandle: () => undefined,
+					},
 				});
 				const report = await port2.status({ sessionId: binding.sessionId, repo: workspace, opRef });
 				expect(report.status.status).toBe("failed");
 				expect(report.status.outcome?.phase).toBe("submission");
 				expect(report.status.error?.code).toBe(`${engine}_not_submitted`);
 				expect(store2.core.metaGet(conversationKey)).toBeUndefined();
+				if (turnAdapter.conversationPolicyVersion !== undefined)
+					expect(store2.core.metaGet(`${engine}_conv_policy:${binding.sessionId}`)).toBeUndefined();
 				await client2.stop();
 			} finally {
 				if (!store1Closed) store1.close();
@@ -316,6 +326,142 @@ for (const engine of ["claude", "codex"] as const) {
 		}
 	});
 }
+
+test("claude drops a pre-policy conversation id without provenance and starts clean", async () => {
+	const home = await mkdtemp(join(tmpdir(), "gajaeway-claude-policy-"));
+	const workspace = join(home, "workspace");
+	const stateDir = join(home, "state");
+	await mkdir(workspace, { recursive: true });
+	await mkdir(stateDir, { recursive: true });
+	const legacyConversationId = "claude-conv-legacy";
+	const freshConversationId = "claude-conv-fresh";
+	const spawnCalls: string[][] = [];
+	let crashNextLaunch = false;
+	const spawn = ((argv: string[]) => {
+		spawnCalls.push(argv);
+		if (crashNextLaunch) {
+			crashNextLaunch = false;
+			return fakeProcess({ pid: 5100 + spawnCalls.length, stdout: "", exitCode: 1 });
+		}
+		const resumeIndex = argv.indexOf("--resume");
+		const sessionId = resumeIndex >= 0 ? (argv[resumeIndex + 1] ?? freshConversationId) : freshConversationId;
+		const stdout = [
+			{ type: "system", subtype: "init", session_id: sessionId, model: "claude-opus-5-5" },
+			{
+				type: "assistant",
+				session_id: sessionId,
+				parent_tool_use_id: null,
+				message: { role: "assistant", content: [{ type: "text", text: "ok" }] },
+			},
+			{ type: "result", subtype: "success", is_error: false, session_id: sessionId, result: "ok" },
+		]
+			.map((event) => `${JSON.stringify(event)}\n`)
+			.join("");
+		return fakeProcess({ pid: 5100 + spawnCalls.length, stdout, exitCode: 0 });
+	}) as unknown as typeof Bun.spawn;
+	const turnAdapter = claudeTurnAdapter({});
+	const client = new CliClient(
+		{ executable: join(home, "fake-claude"), stateDir, gatewayHome: home, cwd: workspace, spawn },
+		claudeRuntimeAdapter,
+	);
+	const authority = { canonicalAgentDir: client.agentDir, identity: `claude:${client.agentDir}` };
+	const store = await Store.open(join(home, "gateway.db"), { authority });
+	try {
+		const port = new CliSessionPort({
+			gatewayHome: home,
+			workspace,
+			database: store,
+			client,
+			adapter: turnAdapter,
+			authority,
+		});
+		const { sessionId } = await port.bind({ originKey: "slack/dm/PRE-POLICY", epoch: 1, repo: workspace });
+		store.core.metaSet(`claude_conv:${sessionId}`, legacyConversationId);
+		expect(store.core.metaGet(`claude_conv_policy:${sessionId}`)).toBeUndefined();
+
+		const relay = await port.attachTail({ sessionId, brokerGeneration: 1, repo: workspace });
+		const usage = () => port.contextUsage({ sessionId, repo: workspace, relay });
+		store.core.metaSet(
+			`claude_op:${sessionId}:gw-claude-policy-0`,
+			JSON.stringify({
+				status: "terminal_ok",
+				commandId: "command-0",
+				turnId: "turn-0",
+				acceptedAt: Date.now() - 2,
+				startedAt: Date.now() - 2,
+				terminalAt: Date.now() - 1,
+				contextUsage: { percent: 50, tokens: 90_000 },
+			}),
+		);
+		expect(await usage()).toEqual({ percent: 0, tokens: 0 });
+
+		// A launch that dies before its conversation starts must leave the retry the same
+		// context-loss signal, or the fresh conversation would run without the persona.
+		crashNextLaunch = true;
+		await port
+			.request({
+				sessionId,
+				repo: workspace,
+				text: "crashed first launch",
+				opRef: "gw-claude-policy-crash",
+				pollMs: 1,
+				maxWaitMs: 5_000,
+			})
+			.catch(() => {});
+		expect(spawnCalls).toHaveLength(1);
+		expect(spawnCalls[0]).not.toContain("--resume");
+		spawnCalls.length = 0;
+		expect(await usage()).toEqual({ percent: 0, tokens: 0 });
+
+		await port.request({
+			sessionId,
+			repo: workspace,
+			text: "first after upgrade",
+			opRef: "gw-claude-policy-1",
+			pollMs: 1,
+			maxWaitMs: 5_000,
+		});
+		const firstArgs = spawnCalls[0] ?? [];
+		expect(firstArgs).not.toContain(legacyConversationId);
+		expect(firstArgs).not.toContain("--resume");
+		const policyVersion = turnAdapter.conversationPolicyVersion;
+		expect(policyVersion).toBeTruthy();
+		expect(store.core.metaGet(`claude_conv:${sessionId}`)).toBe(freshConversationId);
+		expect(store.core.metaGet(`claude_conv_policy:${sessionId}`)).toBe(policyVersion);
+
+		await port.request({
+			sessionId,
+			repo: workspace,
+			text: "second after upgrade",
+			opRef: "gw-claude-policy-2",
+			pollMs: 1,
+			maxWaitMs: 5_000,
+		});
+		const secondArgs = spawnCalls[1] ?? [];
+		expect(secondArgs[secondArgs.indexOf("--resume") + 1]).toBe(freshConversationId);
+		expect(secondArgs).not.toContain(legacyConversationId);
+
+		const mismatched = await port.bind({ originKey: "slack/dm/OLD-POLICY", epoch: 1, repo: workspace });
+		store.core.metaSet(`claude_conv:${mismatched.sessionId}`, legacyConversationId);
+		store.core.metaSet(`claude_conv_policy:${mismatched.sessionId}`, "user-settings-only-0");
+		await port.request({
+			sessionId: mismatched.sessionId,
+			repo: workspace,
+			text: "first after another policy change",
+			opRef: "gw-claude-policy-3",
+			pollMs: 1,
+			maxWaitMs: 5_000,
+		});
+		const thirdArgs = spawnCalls[2] ?? [];
+		expect(thirdArgs).not.toContain("--resume");
+		expect(thirdArgs).not.toContain(legacyConversationId);
+		expect(store.core.metaGet(`claude_conv_policy:${mismatched.sessionId}`)).toBe(policyVersion);
+	} finally {
+		await client.stop();
+		store.close();
+		await rm(home, { recursive: true, force: true });
+	}
+});
 
 test("codex interim text is not delivered as the reply when the process ends without a result", async () => {
 	const home = await mkdtemp(join(tmpdir(), "gajaeway-codex-no-result-"));

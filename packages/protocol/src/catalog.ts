@@ -713,7 +713,31 @@ export type TriggerSpec =
 			readonly command: readonly string[];
 			readonly intervalMs: number;
 			readonly coverageCheckpoints?: readonly MonitorCoverageCheckpoint[];
+			/**
+			 * Opt-in typed pre-author change check (#940). When set to "json-v1", the
+			 * allowlisted script emits a typed JSON observation on stdout and only a
+			 * complete, proven-unchanged observation skips admission and model authoring.
+			 */
+			readonly preAuthorCheck?: MonitorPreAuthorCheckMode;
 	  };
+
+export type MonitorPreAuthorCheckMode = "json-v1";
+
+export interface MonitorPreAuthorObservation {
+	readonly observedAt: string;
+	readonly outcome: "unchanged" | "changed" | "fallback";
+	readonly revision?: string;
+	readonly proofRef?: string;
+	readonly reason?: string;
+}
+
+export interface MonitorPreAuthorDiagnostic {
+	readonly processedRevision?: string;
+	readonly processedAt?: string;
+	readonly skippedTotal: number;
+	readonly lastSkippedAt?: string;
+	readonly lastObservation?: MonitorPreAuthorObservation;
+}
 
 /** Trusted operator-declared interval for an exact native notification source. */
 export interface MonitorCoverageCheckpoint {
@@ -2177,6 +2201,8 @@ export interface VerbCatalogV01 {
 			readonly coverage?: MonitorCoverageState & { nextOffset?: number };
 			/** Present once a cron catch-up sweep has refused slots under its age/count policy. */
 			readonly catchUp?: MonitorCatchUpDiagnostic;
+			/** Present for monitors with an opt-in pre-author change check once observed. */
+			readonly preAuthor?: MonitorPreAuthorDiagnostic;
 		};
 	};
 	"monitor.test": { params: MonitorTestParams; result: { readonly eventId: string } };

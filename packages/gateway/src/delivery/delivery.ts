@@ -9,7 +9,9 @@ import {
 	platformSupportsFiles,
 	type ReactionRef,
 } from "@gajae-gateway/protocol";
+import { isTurnFailureNotice } from "../delivery-identity";
 import type { DeliveryRow, ExpiredDeliveryRow, LedgerOutcome } from "../store/groups/outbox";
+import { failureNoticeDeliveryKey } from "../store/groups/outbox";
 import type { PostProjectionInput, Store } from "../store/store";
 import type { WriteTx } from "../store/tx";
 import { reclassifyLegacyWorkReportText } from "../work-output";
@@ -17,6 +19,16 @@ import { reclassifyLegacyWorkReportText } from "../work-output";
 export { ACK_TIMEOUT_MS, classifyDeliveryError } from "../store/groups/outbox";
 
 const DELIVERY_FRESHNESS_MS = 24 * 60 * 60 * 1_000;
+
+/**
+ * Repeated identical `[turn failed]` notices are one outage, not one message
+ * each: keep at most one unsettled notice per origin+text. After it confirms,
+ * withhold the same notice for this long while it is still the origin's latest
+ * delivery, so a persistent fault cannot spam a channel.
+ */
+export const FAILURE_NOTICE_COALESCE_WINDOW_MS = 5 * 60_000;
+
+export { isTurnFailureNotice };
 
 /**
  * Deterministic cross-post delivery ids: deterministicPostDeliveryId /
@@ -152,6 +164,22 @@ export class DeliveryService {
 		this.#redactContext = redactContext;
 		this.#onPostSuppressed = onPostSuppressed;
 	}
+
+	/**
+	 * True when this `[turn failed]` notice repeats one the origin already has, so
+	 * the caller logs it instead of preparing another delivery.
+	 */
+	repeatsFailureNotice(origin: OriginRef, text: string): boolean {
+		return (
+			isTurnFailureNotice(text) &&
+			this.#store.outbox.hasRecentIdenticalNotice(
+				originKey(origin),
+				text,
+				new Date(Date.now() - FAILURE_NOTICE_COALESCE_WINDOW_MS).toISOString(),
+			)
+		);
+	}
+
 	prepare(
 		turnId: string,
 		origin: OriginRef,
@@ -176,6 +204,31 @@ export class DeliveryService {
 		)
 			return undefined;
 		return payload;
+	}
+
+	/**
+	 * Prepare a failure notice whose ledger row carries failure-notice provenance,
+	 * so only failure-path notices participate in coalescing and outbox row matches.
+	 */
+	prepareFailureNotice(
+		turnId: string,
+		origin: OriginRef,
+		text: string,
+		deliveryId: string,
+	): ChatMessagePayload | undefined {
+		const payload = buildDeliveryPayload(turnId, origin, text, deliveryId);
+		if (!payload) return undefined;
+		const created = this.#store.transaction((tx) => {
+			const inserted = this.#store.outbox.create(tx, {
+				deliveryId,
+				turnId,
+				originKey: originKey(origin),
+				payloadJson: JSON.stringify(payload),
+			});
+			if (inserted) this.#store.core.metaSet(failureNoticeDeliveryKey(deliveryId), "1");
+			return inserted;
+		});
+		return created ? payload : undefined;
 	}
 
 	persistInTransaction(tx: WriteTx, payload: ChatMessagePayload): boolean {

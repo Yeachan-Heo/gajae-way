@@ -75,23 +75,17 @@ describe("Discord setup utilities", () => {
 		expect(output).toContain("MyAwesomeBot");
 	});
 
-	test("permission bits are correctly calculated", () => {
-		// Permission values from Discord API:
-		// SEND_MESSAGES: 2048
-		// MANAGE_MESSAGES: 8192
-		// ADD_REACTIONS: 64
-		// EMBED_LINKS: 16384
-		// ATTACH_FILES: 33554432
-		// READ_MESSAGE_HISTORY: 65536
-		// MENTION_EVERYONE: 131072
-		// SEND_MESSAGES_IN_THREADS: 274877906944 (1 << 38, beyond 32-bit bitwise shifts)
+	test("invites the bot with human member permissions but no server administration", () => {
+		const has = (bit: bigint) => (DISCORD_BOT_PERMISSIONS & (1n << bit)) !== 0n;
+		// VIEW_CHANNEL, SEND_MESSAGES, ATTACH_FILES, CONNECT, CREATE_PUBLIC_THREADS,
+		// SEND_MESSAGES_IN_THREADS, PIN_MESSAGES
+		for (const bit of [10n, 11n, 15n, 20n, 35n, 38n, 51n]) expect(has(bit)).toBe(true);
+		// KICK_MEMBERS, BAN_MEMBERS, ADMINISTRATOR, MANAGE_GUILD, MANAGE_ROLES,
+		// MANAGE_WEBHOOKS, MANAGE_THREADS, MODERATE_MEMBERS
+		for (const bit of [1n, 2n, 3n, 5n, 28n, 29n, 34n, 40n]) expect(has(bit)).toBe(false);
 
-		const expectedPermissions = Number(
-			(1n << 11n) | (1n << 13n) | (1n << 6n) | (1n << 14n) | (1n << 25n) | (1n << 16n) | (1n << 17n) | (1n << 38n),
-		);
-		expect(DISCORD_BOT_PERMISSIONS).toBe(expectedPermissions);
-		expect(BigInt(DISCORD_BOT_PERMISSIONS) & (1n << 38n)).toBe(1n << 38n);
-		expect(generateDiscordInviteUrl("test123")).toContain(`permissions=${DISCORD_BOT_PERMISSIONS}`);
+		const permissions = new URL(generateDiscordInviteUrl("test123")).searchParams.get("permissions");
+		expect(BigInt(permissions ?? "0")).toBe(DISCORD_BOT_PERMISSIONS);
 	});
 
 	test("scopes are in correct format for OAuth2", () => {

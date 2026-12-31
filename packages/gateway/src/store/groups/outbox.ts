@@ -1,5 +1,6 @@
 import type { DeliveryErrorCode } from "@gajae-gateway/protocol";
 import { POST_DELIVERY_ID_PREFIXES } from "../../delivery/delivery";
+import { deterministicTerminalDeliveryId, isTurnFailureNotice } from "../../delivery-identity";
 import type { GroupDb, StoreCore } from "../core";
 import type { WriteTx } from "../tx";
 import {
@@ -20,6 +21,15 @@ import {
  */
 const UNLINKED_ESCALATION_NOTICE =
 	"NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = 'escalation-notice-delivery:' || deliveries.delivery_id)";
+const FAILURE_NOTICE_DELIVERY_PREFIX = "failure-notice-delivery:";
+const FAILURE_NOTICE_DELIVERY_MARKER = `EXISTS (SELECT 1 FROM meta m WHERE m.key = '${FAILURE_NOTICE_DELIVERY_PREFIX}' || deliveries.delivery_id)`;
+const LEGACY_MODEL_REFUSAL_DELIVERY_ID = /^gw-m-[0-9a-f]{32}$/;
+const LEGACY_TERMINAL_DELIVERY_ID = /^gw-t-[0-9a-f]{32}$/;
+
+/** Meta link marking one delivery row as a failure notice for coalescing. */
+export function failureNoticeDeliveryKey(deliveryId: string): string {
+	return `${FAILURE_NOTICE_DELIVERY_PREFIX}${deliveryId}`;
+}
 const UNLINKED_REQUESTER_ANSWER =
 	"NOT EXISTS (SELECT 1 FROM requester_answers a WHERE a.delivery_id = deliveries.delivery_id AND a.state = 'open')";
 const LINKED_REQUESTER_ANSWER =
@@ -117,6 +127,7 @@ const DELIVERY_COLUMNS =
 /** Persistence and retry policy for the durable delivery outbox. */
 export class OutboxGroup {
 	readonly #db: GroupDb;
+	readonly #core: StoreCore;
 	readonly #journal: JournalGroup;
 
 	constructor(
@@ -124,6 +135,7 @@ export class OutboxGroup {
 		private readonly onConfirmed?: (tx: WriteTx, id: string) => void,
 	) {
 		this.#db = core.groupDb("outbox");
+		this.#core = core;
 		this.#journal = new JournalGroup(core);
 	}
 
@@ -380,6 +392,32 @@ export class OutboxGroup {
 
 	isRequesterAnswer(deliveryId: string): boolean {
 		return !!this.#db.prepare("SELECT 1 FROM requester_answers WHERE delivery_id = ? LIMIT 1").get(deliveryId);
+	}
+
+	/**
+	 * True when this exact notice is still unsettled for `originKey`, or is its
+	 * latest delivery and was confirmed since `sinceIso`. Repeated identical
+	 * failures during one outage coalesce into that row instead of queueing a burst.
+	 * Rows created by the current failure path carry the marker; base-version
+	 * failure notices are recognized from durable failure provenance so an upgrade
+	 * does not lose its coalescing window. An ordinary reply that quotes a notice
+	 * verbatim is never treated as one. An expired notice never reached the
+	 * conversation, so it hides nothing.
+	 */
+	hasRecentIdenticalNotice(originKey: string, text: string, sinceIso: string): boolean {
+		const rows = this.#db
+			.prepare(
+				`SELECT delivery_id FROM deliveries
+				 WHERE origin_key = ?
+				   AND json_extract(payload_json, '$.text') = ?
+				   AND (${FAILURE_NOTICE_DELIVERY_MARKER}
+				        OR deliveries.delivery_id GLOB 'gw-t-*'
+				        OR deliveries.delivery_id GLOB 'gw-m-*')
+				   AND (state IN ('pending','inflight','failed_ambiguous')
+				        OR (state = 'confirmed' AND rowid = (SELECT MAX(rowid) FROM deliveries WHERE origin_key = ?) AND updated_at >= ?))`,
+			)
+			.all(originKey, text, originKey, sinceIso) as Array<{ delivery_id: string }>;
+		return rows.some((row) => this.#isFailureNoticeRow(row.delivery_id, originKey, text));
 	}
 
 	/** Fresh unsettled rows, with the retry backoff and adapter-ack timeout applied. */
@@ -698,8 +736,48 @@ export class OutboxGroup {
 						row.updated_at,
 						row.last_error,
 					);
+			else this.#core.metaDelete(failureNoticeDeliveryKey(deliveryId));
 		}
 		return stale.length;
+	}
+
+	/** Current failure rows carry a meta marker; base rows are admitted only with failure provenance. */
+	#isFailureNoticeRow(deliveryId: string, originKey: string, text: string): boolean {
+		if (this.#core.metaGet(failureNoticeDeliveryKey(deliveryId)) !== undefined) return true;
+		if (!isTurnFailureNotice(text)) return false;
+		if (LEGACY_MODEL_REFUSAL_DELIVERY_ID.test(deliveryId)) return true;
+		if (!LEGACY_TERMINAL_DELIVERY_ID.test(deliveryId)) return false;
+		return this.#isLegacyTerminalFailureNotice(deliveryId, originKey);
+	}
+
+	/**
+	 * A base-version terminal failure notice used the trigger's deterministic
+	 * slot-0 delivery id without claiming the slot; an ordinary terminal reply
+	 * always claims it before it is persisted. Without a surviving trigger row
+	 * there is no such proof, so the row is not treated as a notice.
+	 */
+	#isLegacyTerminalFailureNotice(deliveryId: string, originKey: string): boolean {
+		const triggers = this.#db
+			.prepare(
+				`SELECT message_id, turn_op_ref, terminal_delivery_id FROM inbound_messages
+				 WHERE origin_key = ? AND turn_role = 'trigger'`,
+			)
+			.all(originKey) as Array<{
+			message_id: string;
+			turn_op_ref: string | null;
+			terminal_delivery_id: string | null;
+		}>;
+		const trigger = triggers.find(
+			(row) => deterministicTerminalDeliveryId(originKey, row.message_id, 0) === deliveryId,
+		);
+		if (!trigger || trigger.terminal_delivery_id?.includes(deliveryId)) return false;
+		// A closed link names another delivery or why there is none. A crash before
+		// the link closed leaves only the failed-turn record.
+		return (
+			trigger.terminal_delivery_id !== null ||
+			(trigger.turn_op_ref !== null &&
+				this.#core.metaGet(`turn-failed:${originKey}:${trigger.turn_op_ref}`) !== undefined)
+		);
 	}
 
 	#delete(tx: WriteTx, rows: readonly { readonly delivery_id: string }[]): number {
@@ -708,6 +786,7 @@ export class OutboxGroup {
 		for (const row of rows) {
 			removeFacts.run(tx, row.delivery_id);
 			remove.run(tx, row.delivery_id);
+			this.#core.metaDelete(failureNoticeDeliveryKey(row.delivery_id));
 			this.#journal.record(tx, "delivery", row.delivery_id, "delivery_deleted");
 		}
 		return rows.length;

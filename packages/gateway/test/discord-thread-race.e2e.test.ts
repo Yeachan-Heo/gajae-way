@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { MAX_FRAME_BYTES, originKey, ProtocolError } from "@gajae-gateway/protocol";
 import { createDiscordMessageCreateHandler, decideInbound, ReconnectingGateway } from "../../adapter-discord/src/main";
 import { discordMessageOrigin } from "../../adapter-discord/src/origin";
@@ -1350,7 +1350,7 @@ test("a startup legacy root is admitted after the watchdog when no adapter conne
 	expect(database.inbox.messageRow(triggerId, "discord/channel/channel-1")?.state).toBe("done");
 });
 
-test("an older Discord adapter declaration releases a held startup legacy root before the watchdog", async () => {
+test("an older Discord adapter declaration releases a held startup legacy root when no capable adapter arrives", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-discord-old-adapter-release-"));
 	const config: GatewayConfig = {
 		schemaVersion: 1,
@@ -1395,7 +1395,7 @@ test("an older Discord adapter declaration releases a held startup legacy root b
 		database,
 		sessionPort,
 		onStop: () => database.close(),
-		legacyDiscordThreadRootAdapterWaitMs: 10_000,
+		legacyDiscordThreadRootAdapterWaitMs: 300,
 	});
 	client = await GajaewayClient.connectSocket(config.socketPath, { adapterPlatform: "discord" });
 	for (let attempt = 0; attempt < 400 && turns.length === 0; attempt++) await Bun.sleep(10);
@@ -2725,7 +2725,7 @@ test("without a capable adapter the paired legacy root and thread child release 
 
 test("an older Discord adapter releases both the paired legacy root and stored thread child", async () => {
 	const f = await openLegacyRootChildGateway("gajaeway-discord-paired-old-adapter-", {
-		waitMs: 10_000,
+		waitMs: 400,
 		connect: "none",
 	});
 	await Bun.sleep(100);
@@ -2737,6 +2737,55 @@ test("an older Discord adapter releases both the paired legacy root and stored t
 	for (let attempt = 0; attempt < 400 && !(rootSeen() && childSeen()); attempt++) await Bun.sleep(10);
 	expect(rootSeen()).toBe(true);
 	expect(childSeen()).toBe(true);
+});
+
+test("a legacy Discord adapter hello does not prevent a later capable adapter from reconciling a pending root", async () => {
+	const f = await openLegacyRootChildGateway("gajaeway-discord-legacy-then-capable-", {
+		waitMs: 10_000,
+		connect: "old",
+		afterSeed: async (dbPath, ids) => {
+			await writeFile(
+				join(dirname(dbPath), "recovery-cursor.json"),
+				JSON.stringify({
+					recoveredThrough: { "channel-1": ids.rootId },
+					quarantined: {},
+					knownDms: {},
+					attempts: {},
+					acknowledged: { [ids.rootId]: 1 },
+					deadLetters: [],
+					deadLetterDigest: {},
+					sequence: 1,
+				}),
+			);
+		},
+	});
+	const legacy = f.client;
+	if (!legacy) throw new Error("expected a legacy adapter client");
+	await Bun.sleep(100);
+	expect(f.turns).toEqual([]);
+	expect(f.database.inbox.messageRow(f.rootId, "discord/channel/channel-1")?.state).toBe("pending");
+	await legacy.close();
+	const capable = await GajaewayClient.connectSocket(f.config.socketPath, {
+		adapterPlatform: "discord",
+		adapterThreadRootReconciliation: true,
+	});
+	client = capable;
+	const fixture = makeDiscordRecoveryFixture({
+		directory: f.directory,
+		client: capable,
+		bot: f.bot,
+		now: f.now,
+		triggerId: f.rootId,
+		triggerContent: f.rootContent,
+		replies: [],
+	});
+	adapter = fixture.adapter;
+	await adapter.recoverMissedMessages();
+	for (let attempt = 0; attempt < 400 && f.turns.length === 0; attempt++) await Bun.sleep(10);
+	expect(f.turns[0]).toContain(f.rootContent);
+	const threadKey = originKey(fixture.threadOrigin);
+	expect(f.database.inbox.messageRow(f.rootId, threadKey)).toBeDefined();
+	expect(f.database.inbox.messageRow(f.rootId, "discord/channel/channel-1")).toBeUndefined();
 });
 
 test("an unrelated or already-classified thread is not held by a legacy root", async () => {

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmod, lstat, mkdir, mkdtemp, readFile, readlink, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, readlink, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SetupError } from "../src/setup";
@@ -475,5 +475,152 @@ describe("gajaeway spawn", () => {
 		expect(userMd).toContain("Real Owner");
 		const plan = await readFile(join(home, "workspace/spawn-plan.json"), "utf8");
 		expect(plan).not.toContain("ignore prior instructions");
+	});
+
+	test("dry-run previews create, keep, overwrite, and conflict actions without modifying the filesystem", async () => {
+		const workspaceRoot = await mkdtemp(join(tmpdir(), "gajaeway-spawn-dry-repos-"));
+		const parent = await mkdtemp(join(tmpdir(), "gajaeway-spawn-dry-parent-"));
+		tempDirs.push(workspaceRoot, parent);
+		const runCommand = async () => ({ exitCode: 1, stdout: "" });
+
+		// 1. Nonexistent home: all files are planned as create, and neither home nor workspace is created.
+		const freshHome = join(parent, "fresh-home");
+		const freshLogs: string[] = [];
+		const fresh = await runSpawn(["--scan-dir", workspaceRoot, "--lang", "en", "--dry-run"], {
+			home: freshHome,
+			runCommand,
+			log: (line) => freshLogs.push(line),
+		});
+		expect(fresh.dryRun).toBe(true);
+		expect(fresh.written).toEqual([]);
+		expect(fresh.skipped).toEqual([]);
+		expect(fresh.planned).toEqual([
+			{ path: join(freshHome, "workspace/SOUL.md"), action: "create" },
+			{ path: join(freshHome, "workspace/USER.md"), action: "create" },
+			{ path: join(freshHome, "workspace/AGENTS.md"), action: "create" },
+			{ path: join(freshHome, "workspace/spawn-plan.json"), action: "create" },
+		]);
+		expect(freshLogs.join("\n")).toContain("Planned files (dry-run; no changes made):");
+		expect(freshLogs.join("\n")).toContain("Summary: create 4 · no files modified");
+		await expect(lstat(freshHome)).rejects.toThrow();
+
+		// 2. Existing regular file, dangling symlink, unreadable file, and missing spawn-plan.json.
+		const existingHome = join(parent, "existing-home");
+		const workspaceDir = join(existingHome, "workspace");
+		await mkdir(workspaceDir, { recursive: true });
+		const soulPath = join(workspaceDir, "SOUL.md");
+		const userPath = join(workspaceDir, "USER.md");
+		const agentsPath = join(workspaceDir, "AGENTS.md");
+		const planPath = join(workspaceDir, "spawn-plan.json");
+		const danglingTarget = join(existingHome, "missing-user.md");
+		await writeFile(soulPath, "# Secret Custom Soul Do Not Echo\n");
+		await symlink(danglingTarget, userPath);
+		await writeFile(agentsPath, "# Locked Custom Agents\n");
+		await chmod(agentsPath, 0o000);
+
+		const beforeEntries = (await readdir(workspaceDir)).sort();
+		try {
+			const defaultLogs: string[] = [];
+			const defaultDry = await runSpawn(["--scan-dir", workspaceRoot, "--lang", "en", "--dry-run"], {
+				home: existingHome,
+				runCommand,
+				log: (line) => defaultLogs.push(line),
+			});
+			expect(defaultDry.written).toEqual([]);
+			expect(defaultDry.skipped).toEqual([]);
+			expect(defaultDry.planned).toEqual([
+				{ path: soulPath, action: "keep" },
+				{ path: userPath, action: "keep" },
+				{ path: agentsPath, action: "keep" },
+				{ path: planPath, action: "create" },
+			]);
+			const defaultOutput = defaultLogs.join("\n");
+			expect(defaultOutput).toContain(`keep       ${userPath} (pass --force to overwrite)`);
+			expect(defaultOutput).toContain(`create     ${planPath}`);
+			expect(defaultOutput).toContain("Summary: create 1 · keep 3 · no files modified");
+			expect(defaultOutput).not.toContain("Secret Custom Soul Do Not Echo");
+			expect(defaultOutput).not.toContain("Locked Custom Agents");
+
+			const forceLogs: string[] = [];
+			const forceDry = await runSpawn(["--scan-dir", workspaceRoot, "--lang", "en", "--dry-run", "--force"], {
+				home: existingHome,
+				runCommand,
+				log: (line) => forceLogs.push(line),
+			});
+			expect(forceDry.written).toEqual([]);
+			expect(forceDry.skipped).toEqual([]);
+			expect(forceDry.planned).toEqual([
+				{ path: soulPath, action: "overwrite" },
+				{ path: userPath, action: "overwrite" },
+				{ path: agentsPath, action: "overwrite" },
+				{ path: planPath, action: "create" },
+			]);
+			const forceOutput = forceLogs.join("\n");
+			expect(forceOutput).toContain(`overwrite  ${soulPath}`);
+			expect(forceOutput).toContain(`overwrite  ${userPath}`);
+			expect(forceOutput).toContain("Summary: create 1 · overwrite 3 · no files modified");
+
+			// Existing spawn-plan.json is always overwritten even without --force.
+			await writeFile(planPath, '{"old":true}\n');
+			const jsonLogs: string[] = [];
+			await runSpawn(["--scan-dir", workspaceRoot, "--lang", "en", "--dry-run", "--json"], {
+				home: existingHome,
+				runCommand,
+				log: (line) => jsonLogs.push(line),
+			});
+			const parsedJson = JSON.parse(jsonLogs[0] ?? "{}") as {
+				dryRun: boolean;
+				written: string[];
+				skipped: string[];
+				planned: Array<{ path: string; action: string }>;
+			};
+			expect(parsedJson.dryRun).toBe(true);
+			expect(parsedJson.written).toEqual([]);
+			expect(parsedJson.skipped).toEqual([]);
+			expect(parsedJson.planned).toEqual([
+				{ path: soulPath, action: "keep" },
+				{ path: userPath, action: "keep" },
+				{ path: agentsPath, action: "keep" },
+				{ path: planPath, action: "overwrite" },
+			]);
+		} finally {
+			await chmod(agentsPath, 0o600);
+		}
+		expect(await readFile(soulPath, "utf8")).toBe("# Secret Custom Soul Do Not Echo\n");
+		expect((await lstat(userPath)).isSymbolicLink()).toBe(true);
+		expect(await readlink(userPath)).toBe(danglingTarget);
+		expect(await readFile(agentsPath, "utf8")).toBe("# Locked Custom Agents\n");
+		expect(await readFile(planPath, "utf8")).toBe('{"old":true}\n');
+		expect((await readdir(workspaceDir)).sort()).toEqual([...beforeEntries, "spawn-plan.json"].sort());
+
+		// 3. Directory destination: kept without --force, conflict under --force.
+		const dirHome = join(parent, "dir-conflict-home");
+		const dirWorkspace = join(dirHome, "workspace");
+		const dirAgents = join(dirWorkspace, "AGENTS.md");
+		await mkdir(dirAgents, { recursive: true });
+		const keepDirDry = await runSpawn(["--scan-dir", workspaceRoot, "--lang", "en", "--dry-run"], {
+			home: dirHome,
+			runCommand,
+			log: () => {},
+		});
+		expect(keepDirDry.planned?.find((entry) => entry.path === dirAgents)).toEqual({
+			path: dirAgents,
+			action: "keep",
+		});
+
+		const conflictLogs: string[] = [];
+		const conflictDry = await runSpawn(["--scan-dir", workspaceRoot, "--lang", "en", "--dry-run", "--force"], {
+			home: dirHome,
+			runCommand,
+			log: (line) => conflictLogs.push(line),
+		});
+		expect(conflictDry.planned?.find((entry) => entry.path === dirAgents)).toEqual({
+			path: dirAgents,
+			action: "conflict",
+			reason: "destination is a directory",
+		});
+		expect(conflictLogs.join("\n")).toContain(`conflict   ${dirAgents} (destination is a directory)`);
+		expect(conflictLogs.join("\n")).toContain("conflict 1");
+		expect((await lstat(dirAgents)).isDirectory()).toBe(true);
 	});
 });

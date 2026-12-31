@@ -6,8 +6,9 @@ import { loadSlackAdapterConfig, SlackAdapterStartupError } from "../../adapter-
 import { SlackSocketMode } from "../../adapter-slack/src/socket";
 import { parseConnectArgs, runConnect } from "../../cli/src/connect";
 import { applySetup, SetupError } from "../../cli/src/setup";
+import { SLACK_BOT_SCOPES } from "../../cli/src/slack-setup";
 import { computeSlackSignature, signRelayToken, verifyRelayToken, verifySlackSignature } from "../src/security";
-import { type RunningRelayServer, startRelayServer } from "../src/server";
+import { DEFAULT_SLACK_SCOPES, type RunningRelayServer, startRelayServer } from "../src/server";
 
 const SLACK_SIGNING_SECRET = "slack-signing-secret-test-value";
 const RELAY_TOKEN_SECRET = "relay-token-secret-test-value-independent";
@@ -447,5 +448,9 @@ describe("hosted OAuth relay + gajaeway connect end-to-end", () => {
 		} finally {
 			await chmod(configPath, 0o600);
 		}
+	});
+
+	test("relay default Slack scopes match the CLI app manifest scopes", () => {
+		expect([...DEFAULT_SLACK_SCOPES] as string[]).toEqual([...SLACK_BOT_SCOPES]);
 	});
 });

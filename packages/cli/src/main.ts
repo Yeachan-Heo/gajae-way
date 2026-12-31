@@ -396,6 +396,15 @@ interface ParsedMonitorUpdateArgs {
 const MONITOR_UPDATE_USAGE =
 	"usage: gajaeway monitors update <id> (--json '<partial MonitorSpec JSON>'|--schedule '<cron>' [--enabled true|false]|--enabled true|false [--schedule '<cron>'])";
 
+function hasTriggerPreAuthorCheck(spec: unknown): boolean {
+	if (spec === null || typeof spec !== "object" || Array.isArray(spec)) return false;
+	const trigger = (spec as { trigger?: unknown }).trigger;
+	if (trigger === null || typeof trigger !== "object" || Array.isArray(trigger)) return false;
+	return (
+		Object.hasOwn(trigger, "preAuthorCheck") && (trigger as { preAuthorCheck?: unknown }).preAuthorCheck !== undefined
+	);
+}
+
 function parseMonitorUpdateArgs(args: readonly string[]): ParsedMonitorUpdateArgs {
 	const [monitorId, ...options] = args;
 	if (!monitorId || monitorId.startsWith("--") || options.length === 0) throw new Error(MONITOR_UPDATE_USAGE);
@@ -1125,12 +1134,18 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 					statePath,
 					timeoutMs: healthcheck.timeoutMs,
 					dryRun: healthcheck.dryRun,
-					probe: async () =>
-						(
-							await probeGatewayStatus(targetSocket, home, healthcheck.timeoutMs, {
-								observeServing: !healthcheck.dryRun,
-							})
-						).ok,
+					probe: async () => {
+						const probe = await probeGatewayStatus(targetSocket, home, healthcheck.timeoutMs, {
+							observeServing: !healthcheck.dryRun,
+						});
+						if (probe.outcome === "healthy") return { outcome: "healthy" };
+						if (probe.outcome === "inconclusive")
+							return {
+								outcome: "inconclusive",
+								reason: probe.error ?? "gateway socket connect permission denied",
+							};
+						return { outcome: "failed" };
+					},
 					restart: () =>
 						restartGatewayService({
 							env: process.env,
@@ -1139,6 +1154,10 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 					...(healthcheck.json ? { log: () => {} } : {}),
 				});
 				if (healthcheck.json) console.log(JSON.stringify(result));
+				// Inconclusive probes (for example a sandbox permission denial) are neither
+				// healthy nor a gateway failure; exit 75 (EX_TEMPFAIL) like other CLI
+				// commands that report a distinct non-failure incomplete result.
+				if (result.decision.action === "inconclusive") process.exitCode = 75;
 				break;
 			}
 			case "shutdown": {
@@ -1517,6 +1536,10 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 							throw new Error(
 								"gateway does not support canonicalRepository (missing capability monitor.canonical-repository); restart it on a newer build first",
 							);
+						if (hasTriggerPreAuthorCheck(spec) && !client.negotiatedCapabilities.includes("monitor.pre-author-check"))
+							throw new Error(
+								"gateway does not support trigger.preAuthorCheck (missing capability monitor.pre-author-check); restart it on a newer build first",
+							);
 						console.log(JSON.stringify(await client.request("monitor.add", spec)));
 					} else if (command === "update" && update) {
 						const params = update.params as {
@@ -1535,6 +1558,10 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 						)
 							throw new Error(
 								"gateway does not support explicit monitor publication (missing capability monitor.publication); restart it on a newer build first",
+							);
+						if (hasTriggerPreAuthorCheck(params) && !client.negotiatedCapabilities.includes("monitor.pre-author-check"))
+							throw new Error(
+								"gateway does not support trigger.preAuthorCheck (missing capability monitor.pre-author-check); restart it on a newer build first",
 							);
 						console.log(JSON.stringify(await client.request<{ monitorId: string }>("monitor.update", params)));
 					} else if (command === "list") {
