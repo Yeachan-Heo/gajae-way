@@ -924,6 +924,10 @@ export class CliSessionPort implements SessionPort {
 		return `${this.#engine}_conv:${sessionId}`;
 	}
 
+	#conversationPolicyMetaKey(sessionId: string): string {
+		return `${this.#engine}_conv_policy:${sessionId}`;
+	}
+
 	#modelMetaKey(sessionId: string): string {
 		return `${this.#engine}_model:${sessionId}`;
 	}
@@ -1095,7 +1099,12 @@ export class CliSessionPort implements SessionPort {
 		relay: TailHandle;
 	}): Promise<SessionContextUsage | undefined> {
 		await this.#awaitRecovery();
-		return this.#lastContextUsage(input.sessionId);
+		const usage = this.#lastContextUsage(input.sessionId);
+		// A stored conversation that predates the current policy is not resumed by
+		// the next launch; report its context as empty so the persona actor
+		// treats the fresh conversation as context loss and rebuilds its bootstrap.
+		if (usage !== undefined && this.#conversationPolicyStale(input.sessionId)) return { percent: 0, tokens: 0 };
+		return usage;
 	}
 
 	#lastContextUsage(sessionId: string): SessionContextUsage | undefined {
@@ -1302,6 +1311,8 @@ export class CliSessionPort implements SessionPort {
 			sessionOps.push(record);
 
 			const cliConversationId = this.#getCliConversationId(input.sessionId);
+			if (this.#conversationPolicyStale(input.sessionId))
+				this.#log?.(`${this.#engine}_conversation_policy_stale session=${input.sessionId} action=start_fresh`);
 			this.#pendingStarts.add(input.sessionId);
 			const launch = new AbortController();
 			this.#pendingLaunches.set(input.sessionId, launch);
@@ -1900,14 +1911,38 @@ export class CliSessionPort implements SessionPort {
 		return this.#getCliConversationId(sessionId);
 	}
 
+	/**
+	 * Returns the resumable native conversation ID, or undefined when the stored one
+	 * predates the current policy. The stale ID stays stored until a fresh conversation
+	 * replaces it: `contextUsage` reads it as context loss, and a launch that dies before
+	 * starting that conversation must leave its retry the same signal.
+	 */
 	#getCliConversationId(sessionId: string): string | undefined {
-		const value = this.#database.core.metaGet(this.#conversationMetaKey(sessionId));
-		return value && value.length > 0 ? value : undefined;
+		if (this.#conversationPolicyStale(sessionId)) return undefined;
+		return this.#database.core.metaGet(this.#conversationMetaKey(sessionId)) || undefined;
+	}
+
+	#conversationPolicyStale(sessionId: string): boolean {
+		const policy = this.#adapter.conversationPolicyVersion;
+		if (policy === undefined) return false;
+		const conversation = this.#database.core.metaGet(this.#conversationMetaKey(sessionId));
+		if (!conversation || conversation.length === 0) return false;
+		return this.#database.core.metaGet(this.#conversationPolicyMetaKey(sessionId)) !== policy;
 	}
 
 	#setCliConversationId(sessionId: string, conversationId: string): void {
 		if (!conversationId) return;
-		this.#database.core.metaSet(this.#conversationMetaKey(sessionId), conversationId);
+		const policy = this.#adapter.conversationPolicyVersion;
+		if (policy === undefined) {
+			this.#database.core.metaSet(this.#conversationMetaKey(sessionId), conversationId);
+			return;
+		}
+		// One transaction: a crash between the two writes must not mark an older
+		// conversation as started under the current policy.
+		this.#database.transaction(() => {
+			this.#database.core.metaSet(this.#conversationMetaKey(sessionId), conversationId);
+			this.#database.core.metaSet(this.#conversationPolicyMetaKey(sessionId), policy);
+		});
 	}
 
 	#getSessionModel(sessionId: string): GjcModelSelection | undefined {
@@ -3446,6 +3481,7 @@ export class CliSessionPort implements SessionPort {
 		const payload = this.#operationPayload(record, { submitted: false, errorPhase: "submission" });
 		this.#database.transaction(() => {
 			this.#database.core.metaDelete(this.#conversationMetaKey(record.sessionId));
+			this.#database.core.metaDelete(this.#conversationPolicyMetaKey(record.sessionId));
 			this.#database.core.metaSet(this.#operationMetaKey(record.sessionId, record.opRef), JSON.stringify(payload));
 		});
 		this.#log?.(`${this.#engine}_conversation_missing session=${record.sessionId} action=start_fresh`);

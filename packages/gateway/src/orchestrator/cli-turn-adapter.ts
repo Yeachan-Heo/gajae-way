@@ -43,6 +43,12 @@ export interface CliTurnAdapter {
 	readonly compactionFailureDetail?: boolean;
 	/** True when the CLI refused the turn because it no longer holds the conversation it was asked to resume. */
 	isMissingConversation?(error: string, conversationId: string): boolean;
+	/**
+	 * Provenance version recorded with each persisted native conversation ID. When
+	 * a launch-policy change makes older transcripts unsafe to resume, bump this so
+	 * a stored ID without the current version starts a clean conversation.
+	 */
+	readonly conversationPolicyVersion?: string;
 }
 
 /** The model id and thinking level of a validated selection; a preset was already resolved to a selector. */

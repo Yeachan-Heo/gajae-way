@@ -55,6 +55,8 @@ export const CLI_ENGINE_SPECS: Readonly<Record<CliEngine, CliEngineSpec>> = {
 		productName: "Claude Code",
 		binary: "claude",
 		executableEnv: "CLAUDE_EXECUTABLE",
+		// Requires at least 1.0.122 for `--setting-sources user`; older CLIs are
+		// rejected by setup and runtime preflight before a turn can launch.
 		minVersion: "2.1.266",
 		providerPrefixes: ["anthropic/"],
 		thinkingOff: false,
