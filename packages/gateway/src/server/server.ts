@@ -3339,6 +3339,7 @@ async function handleRequest(
 				};
 			});
 			const catchUp = runtime.registry.cronState(monitorId);
+			const preAuthor = operatorAuthority ? options.database.monitors.preAuthorDiagnostic(monitorId) : undefined;
 			connection.write({
 				v: PROFILE_VERSION,
 				type: "response",
@@ -3349,6 +3350,7 @@ async function handleRequest(
 					recentEvents,
 					coverage: coveragePage(options.database.monitors.coverage(monitorId), offset),
 					...(catchUp ? { catchUp: { skippedTotal: catchUp.skippedTotal, lastSkip: catchUp.lastSkip } } : {}),
+					...(preAuthor ? { preAuthor } : {}),
 				},
 			});
 			return;
@@ -3385,6 +3387,16 @@ async function handleRequest(
 				throw new ProtocolError(
 					"unauthorized",
 					"monitor.test for a repository-disposal monitor requires the owner operator",
+				);
+			if (
+				typeof params.payload === "object" &&
+				params.payload !== null &&
+				!Array.isArray(params.payload) &&
+				Object.hasOwn(params.payload, "preAuthorCheck")
+			)
+				throw new ProtocolError(
+					"invalid_params",
+					'monitor.test payload must not include reserved "preAuthorCheck" field',
 				);
 			const eventId = runtime.monitors.submit(
 				params.monitorId,

@@ -452,7 +452,7 @@ test("migration 74 backfills legacy authored outputs once from their pre-decisio
 		try {
 			expect(LATEST_SCHEMA_VERSION).toBeGreaterThanOrEqual(74);
 			raw.exec("ALTER TABLE authored_outputs DROP COLUMN deliver");
-			raw.exec("DELETE FROM schema_migrations WHERE version = 74");
+			raw.exec("DELETE FROM schema_migrations WHERE version >= 74");
 			const insert = raw.query("INSERT INTO authored_outputs (event_id, output_text, authored_at) VALUES (?, ?, ?)");
 			const authoredAt = new Date().toISOString();
 			insert.run(ids.real, "Legacy concrete finding.", authoredAt);
@@ -525,7 +525,7 @@ test("migration 74 skips quarantined authored outputs without updating protected
 		const raw = new Database(path);
 		try {
 			raw.exec("ALTER TABLE authored_outputs DROP COLUMN deliver");
-			raw.exec("DELETE FROM schema_migrations WHERE version = 74");
+			raw.exec("DELETE FROM schema_migrations WHERE version >= 74");
 			const insert = raw.query("INSERT INTO authored_outputs (event_id, output_text, authored_at) VALUES (?, ?, ?)");
 			const authoredAt = new Date().toISOString();
 			insert.run(ids.active, "Active legacy finding.", authoredAt);
@@ -536,7 +536,7 @@ test("migration 74 skips quarantined authored outputs without updating protected
 		const upgraded = await Store.open(path);
 		try {
 			expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
-			expect(upgraded.schemaVersion).toBe(74);
+			expect(upgraded.schemaVersion).toBeGreaterThanOrEqual(74);
 			expect(upgraded.monitors.authoredDeliver(ids.active)).toBe(true);
 			expect(upgraded.monitors.authoredOutput(ids.quarantined)).toBe("Quarantined legacy finding.");
 			expect(upgraded.monitors.authoredDeliver(ids.quarantined)).toBe(false);
@@ -607,12 +607,13 @@ test("upgrade recovery applies the base note rule to a completed pre-74 saved op
 		const raw = new Database(path);
 		try {
 			raw.exec("ALTER TABLE authored_outputs DROP COLUMN deliver");
-			raw.exec("DELETE FROM schema_migrations WHERE version = 74");
+			raw.exec("DELETE FROM schema_migrations WHERE version >= 74");
 		} finally {
 			raw.close();
 		}
 		database = await Store.open(path);
-		expect(database.schemaVersion).toBe(74);
+		expect(database.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+		expect(database.schemaVersion).toBeGreaterThanOrEqual(74);
 		for (const id of Object.values(ids)) {
 			expect(database.core.metaGet(`monitor_authoring_turn:${id}`)).toBe(pointer);
 			expect(JSON.parse(pointer)).not.toHaveProperty("explicitDeliver");
@@ -854,13 +855,13 @@ test("upgrade from schema 73 settles swept legacy silent intents at reconcile wi
 		const raw = new Database(path);
 		try {
 			raw.exec("ALTER TABLE authored_outputs DROP COLUMN deliver");
-			raw.exec("DELETE FROM schema_migrations WHERE version = 74");
+			raw.exec("DELETE FROM schema_migrations WHERE version >= 74");
 		} finally {
 			raw.close();
 		}
 		database = await Store.open(path);
 		expect(database.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
-		expect(database.schemaVersion).toBe(74);
+		expect(database.schemaVersion).toBeGreaterThanOrEqual(74);
 		const reopenedRegistry = new MonitorRegistry(database);
 		let prompts = 0;
 		pipeline = new MonitorPropagator({

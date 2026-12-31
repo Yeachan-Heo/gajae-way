@@ -92,6 +92,12 @@ import {
 	type SessionRollReason,
 	unavailableCompactionPort,
 } from "./compaction";
+import {
+	type PreAuthorEventProof,
+	readPreAuthorState,
+	recordPreAuthorDispatchProvenance,
+	savePreAuthorEventProof,
+} from "./pre-author-check";
 import { readMonitorProcedure } from "./procedure";
 import { MONITOR_PENDING_SESSION_RESET_PREFIX, type MonitorRegistry, monitorPendingSessionResetKey } from "./registry";
 import { cronMatches, nextCronFire } from "./triggers/cron";
@@ -910,6 +916,15 @@ export class MonitorPropagator {
 		);
 	}
 
+	submitPreAuthor(
+		monitorId: string,
+		eventType: string,
+		payload: unknown,
+		preAuthorProof?: PreAuthorEventProof,
+	): string {
+		return this.#submit(monitorId, eventType, payload, undefined, preAuthorProof);
+	}
+
 	/**
 	 * Admits a callback event idempotently by its stable source id and records any
 	 * callback context in the same transaction. A retried source event returns the
@@ -940,6 +955,7 @@ export class MonitorPropagator {
 					readonly recordContext?: (tx: WriteTx) => void;
 			  }
 			| undefined,
+		preAuthorProof?: PreAuthorEventProof,
 	): string {
 		if (this.#closing) throw new Error("monitor propagator is closing");
 		const monitor = this.#registry.get(monitorId);
@@ -964,6 +980,20 @@ export class MonitorPropagator {
 						? this.#database.monitors.nativeAdmit(tx, idempotency.key, row)
 						: this.#database.monitors.webhookAdmit(tx, idempotency.key, row)
 				: { eventId, created: true, skippedBy: this.#database.monitors.eventCreate(tx, row) };
+			if (admitted.created && !admitted.skippedBy && preAuthorProof) {
+				const state = readPreAuthorState(this.#database.core, monitorId);
+				const binding = this.#database.monitors.preAuthorMonitorBinding(monitorId);
+				if (
+					preAuthorProof.monitorId === monitorId &&
+					preAuthorProof.eventType === eventType &&
+					binding !== undefined &&
+					binding.eventType === eventType &&
+					preAuthorProof.epoch === state.epoch &&
+					preAuthorProof.configFingerprint === binding.configFingerprint
+				) {
+					savePreAuthorEventProof(this.#database.core, admitted.eventId, preAuthorProof);
+				}
+			}
 			idempotency?.recordContext?.(tx);
 			return admitted;
 		});
@@ -2921,6 +2951,7 @@ export class MonitorPropagator {
 						: undefined;
 					const sampledLanguage = languageTarget ? this.#localization.resolveLocale(languageSample) : undefined;
 					const languageInstruction = sampledLanguage ? conversationLanguageInstruction(sampledLanguage) : undefined;
+					const dispatchConfigFingerprint = this.#database.monitors.preAuthorConfigFingerprint(monitor.monitorId);
 					const prompt = buildMonitorAuthoringPrompt({
 						guidance,
 						languageInstruction,
@@ -3132,6 +3163,14 @@ export class MonitorPropagator {
 								(prior && prior.sessionId === sessionId && prior.opRef !== opRef)
 							) {
 								this.#forgetAuthoringTurn(tx, [row.event_id], priorRaw);
+							}
+							if (reusedOpRef === undefined && !resumeTurn) {
+								recordPreAuthorDispatchProvenance(
+									this.#database.core,
+									monitor.monitorId,
+									row.event_id,
+									dispatchConfigFingerprint,
+								);
 							}
 							this.#database.core.metaSet(authoringTurnKey(row.event_id), pendingTurn);
 						}
@@ -3392,6 +3431,7 @@ export class MonitorPropagator {
 									entry.deliver as boolean,
 									Date.now(),
 									fact,
+									reusedOpRef === undefined && !resumeTurn ? dispatchConfigFingerprint : undefined,
 								);
 								if (!authored) return false;
 								if (!this.#database.memory.get(intentId))
