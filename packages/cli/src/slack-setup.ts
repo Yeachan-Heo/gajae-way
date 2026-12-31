@@ -33,7 +33,6 @@ export const SLACK_BOT_SCOPES = [
 	"channels:write.invites",
 	"channels:write.topic",
 	"chat:write",
-	"chat:write.customize",
 	"chat:write.public",
 	"commands",
 	"dnd:read",

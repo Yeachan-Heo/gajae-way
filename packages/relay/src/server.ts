@@ -123,7 +123,6 @@ export const DEFAULT_SLACK_SCOPES = [
 	"channels:write.invites",
 	"channels:write.topic",
 	"chat:write",
-	"chat:write.customize",
 	"chat:write.public",
 	"commands",
 	"dnd:read",
