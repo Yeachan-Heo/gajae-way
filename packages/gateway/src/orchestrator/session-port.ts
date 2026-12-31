@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
-import { containsSilenceToken, isSilenceToken, type PromptImage } from "@gajae-gateway/protocol";
+import { containsSilenceToken, isSilenceToken, type PromptImage, parseFileReply } from "@gajae-gateway/protocol";
 import {
 	assertControlAllowed,
 	assertValidOpRef,
@@ -348,6 +348,20 @@ export function spokenParts(text: string): string[] {
 /** True when nothing in `text` would be posted. */
 export function isSilentReply(text: string): boolean {
 	return spokenParts(text).length === 0;
+}
+
+/**
+ * True when delivery would post something from `text`. A silent reply still
+ * carries a deliverable attachment when a `[BREAK]` part has a standalone
+ * `MEDIA:` directive: normal delivery drops the silent prose but preserves the
+ * file, so recovery and transcript selection must not discard the reply.
+ */
+export function isDeliverableReply(text: string): boolean {
+	if (!isSilentReply(text)) return true;
+	return text
+		.split(/\n\s*\[BREAK\]\s*\n?/)
+		.map((part) => part.trim())
+		.some((part) => part.length > 0 && (parseFileReply(part)?.paths.length ?? 0) > 0);
 }
 
 export interface SessionPort {
@@ -3095,7 +3109,7 @@ export class BrokerSessionPort implements SessionPort {
 				if (input.notAfterMs !== undefined && at > input.notAfterMs) continue;
 				latest = row;
 				const text = rowText(row);
-				if (text.trim() && !isSilentReply(text)) latestSpoken = row;
+				if (text.trim() && isDeliverableReply(text)) latestSpoken = row;
 			}
 			if (page.complete === true) {
 				const chosen = (input.preferSpoken ? latestSpoken : undefined) ?? latest;

@@ -4722,13 +4722,43 @@ test("a lost output_pending result rejects an earlier turn's answer within the s
 test("a lost output_pending result still ignores a silent transcript row", async () => {
 	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
 	const { clock, terminal, first } = await caseB(port);
-	port.appendAssistant(first.sessionId, "[SILENT]", Date.now(), "stop");
+	const report = await port.status({ sessionId: first.sessionId, repo: join(home, "workspace"), opRef: first.opRef });
+	port.appendAssistant(first.sessionId, "[SILENT]", report.status.terminalAt!, "stop");
 	port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable", definitiveLoss: true });
 	clock.offsetMs = OLD_IDLE_REGISTRY_AGE_MS + MINUTE;
 	await manager!.tick(KEY);
 	expect(database!.inbox.turnRow(first.opRef)?.turn_state).toBe("done");
 	expect(terminal).toHaveLength(1);
 	expect(terminal[0]).toContain("was not recoverable");
+});
+
+test("a lost output_pending result still ignores a silent transcript reply with prose and no attachment", async () => {
+	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	const { clock, terminal, first } = await caseB(port);
+	const report = await port.status({ sessionId: first.sessionId, repo: join(home, "workspace"), opRef: first.opRef });
+	port.appendAssistant(first.sessionId, "[SILENT] routine note", report.status.terminalAt!, "stop");
+	port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable", definitiveLoss: true });
+	clock.offsetMs = OLD_IDLE_REGISTRY_AGE_MS + MINUTE;
+	await manager!.tick(KEY);
+	expect(database!.inbox.turnRow(first.opRef)?.turn_state).toBe("done");
+	expect(terminal).toHaveLength(1);
+	expect(terminal[0]).toContain("was not recoverable");
+});
+
+test("a lost output_pending result recovers a silent transcript reply that carries MEDIA", async () => {
+	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	const { clock, logs, terminal, holds, first } = await caseB(port);
+	const report = await port.status({ sessionId: first.sessionId, repo: join(home, "workspace"), opRef: first.opRef });
+	const reply = "[SILENT] routine note\nMEDIA:/absolute/report.txt";
+	port.appendAssistant(first.sessionId, reply, report.status.terminalAt!, "stop");
+	port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable", definitiveLoss: true });
+	clock.offsetMs = OLD_IDLE_REGISTRY_AGE_MS + MINUTE;
+	await manager!.tick(KEY);
+	expect(database!.inbox.turnRow(first.opRef)?.turn_state).toBe("done");
+	expect(terminal).toEqual([reply]);
+	expect(holds).toEqual([]);
+	expect(logs.some((line) => line.startsWith("terminal_text_unrecoverable"))).toBe(false);
+	expect(logs.some((line) => line.startsWith("terminal_text_transcript_recovered"))).toBe(true);
 });
 
 test("a late watch reads the transcript before posting the final lost notice", async () => {

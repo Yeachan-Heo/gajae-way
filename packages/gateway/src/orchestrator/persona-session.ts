@@ -56,9 +56,9 @@ import { isSessionGoneCode } from "./gjc-contract";
 import { OBSERVER_SNAPSHOT_TIMEOUT_MS } from "./observer-snapshot";
 import { GjcRuntimeError, isRebindableCode, sanitizeDiagnostic, sanitizeDiagnosticDetail } from "./rebind";
 import {
+	isDeliverableReply,
 	isPermanentBindFailure,
 	isPermanentRefusal,
-	isSilentReply,
 	ModelNotSelectedError,
 	ModelPartiallyAppliedError,
 	modelRefusalCode,
@@ -7814,7 +7814,7 @@ class OriginActor {
 				...(input.relay ? { relay: input.relay } : {}),
 			});
 			const text = found?.text;
-			if (typeof text !== "string" || isSilentReply(text)) return undefined;
+			if (typeof text !== "string" || !isDeliverableReply(text)) return undefined;
 			this.#manager.log(
 				`terminal_text_transcript_recovered origin=${this.originKey} epoch=${input.epoch} opRef=${input.opRef} chars=${text.length}`,
 			);

@@ -30,7 +30,7 @@ import type {
 	WorkerOutputInput,
 	WorkerOutputResult,
 } from "../src/orchestrator/session-port";
-import { BrokerSessionPort, isSilentReply, parseWorkerOutputResponse } from "../src/orchestrator/session-port";
+import { BrokerSessionPort, isDeliverableReply, parseWorkerOutputResponse } from "../src/orchestrator/session-port";
 import {
 	RelayClosedError,
 	type RelayRequestOptions,
@@ -724,7 +724,8 @@ export class ScriptedSessionPort implements SessionPort {
 					(input.notAfterMs === undefined || row.at <= input.notAfterMs),
 			);
 			const chosen =
-				(input.preferSpoken ? eligible.filter((row) => !isSilentReply(row.text)).at(-1) : undefined) ?? eligible.at(-1);
+				(input.preferSpoken ? eligible.filter((row) => isDeliverableReply(row.text)).at(-1) : undefined) ??
+				eligible.at(-1);
 			return chosen ? { text: chosen.text, pages: 1, complete: true, stopReason: chosen.stopReason } : undefined;
 		}
 		const operation = [...this.#operations.values()]
