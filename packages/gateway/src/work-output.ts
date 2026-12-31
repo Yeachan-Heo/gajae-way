@@ -41,21 +41,33 @@ function silentPart(part: string, complete: boolean): boolean {
 	return complete ? isSilentOutput(part) : isSilenceToken(part) || hasLeadingSilenceMarker(part);
 }
 
-export function visibleWorkOutput(text: string, clipped = false): string | undefined {
+interface VisibleWorkOutputProjection {
+	readonly text: string | undefined;
+	readonly clipped: boolean;
+}
+
+function projectVisibleWorkOutput(text: string, clipped: boolean): VisibleWorkOutputProjection {
 	const parts = replyParts(text, clipped);
-	if (parts.length === 0) return undefined;
+	if (parts.length === 0) return { text: undefined, clipped: false };
 	let dropped = false;
-	const kept: string[] = [];
+	const kept: Array<{ readonly text: string; readonly complete: boolean }> = [];
 	for (const part of parts) {
 		if (silentPart(part.text, part.complete)) {
 			dropped = true;
 			continue;
 		}
-		kept.push(part.text);
+		kept.push(part);
 	}
-	if (kept.length === 0) return undefined;
-	if (!dropped && kept.length === parts.length) return text;
-	return kept.join("\n[BREAK]\n");
+	if (kept.length === 0) return { text: undefined, clipped: false };
+	const last = kept[kept.length - 1]!;
+	return {
+		text: !dropped && kept.length === parts.length ? text : kept.map((part) => part.text).join("\n[BREAK]\n"),
+		clipped: clipped && !last.complete,
+	};
+}
+
+export function visibleWorkOutput(text: string, clipped = false): string | undefined {
+	return projectVisibleWorkOutput(text, clipped).text;
 }
 
 /** Complete non-silent parts only; a clipped tail cannot be proven speakable. */
@@ -264,12 +276,24 @@ export function reclassifyLegacyWorkReportText(
 	const placeholderReport = (): string | undefined => (suffix !== "" ? `${head}${REPORT_NO_TEXT}${suffix}` : undefined);
 	if (attemptOwned && output.reportedSilence === true) return placeholderReport();
 	const bodyBudget = REPORT_BYTE_LIMIT - headBytes - Buffer.byteLength(suffix, "utf8");
+	let projectedClipped: boolean | undefined;
+	if (output.excerpt !== null) {
+		const sourceClipped = proofBytes !== undefined && Buffer.byteLength(output.excerpt, "utf8") < proofBytes;
+		const projection = projectVisibleWorkOutput(output.excerpt, sourceClipped);
+		if (
+			projection.clipped &&
+			projection.text !== undefined &&
+			(content === projection.text || projection.text.startsWith(content))
+		)
+			projectedClipped = true;
+	}
 	const clipped =
-		proofShortened ||
-		(proofBytes !== undefined &&
-			textBytes === REPORT_BYTE_LIMIT &&
-			contentBytes === bodyBudget &&
-			proofBytes > contentBytes);
+		projectedClipped ??
+		(proofShortened ||
+			(proofBytes !== undefined &&
+				textBytes === REPORT_BYTE_LIMIT &&
+				contentBytes === bodyBudget &&
+				proofBytes > contentBytes));
 	const filtered = visibleWorkOutput(content, clipped);
 	if (output.proof === null) {
 		// Without attribution proof, only trust content that needs no filtering;

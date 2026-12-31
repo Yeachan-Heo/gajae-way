@@ -7610,6 +7610,34 @@ test("utf8-shortened legacy reports stay deliverable with or without a facts suf
 	}
 });
 
+test("silent-part projection preserves clipping so a visible tail is not reclassified silent", () => {
+	const head = "[lane a] completed: ";
+	for (const repeat of [2010, 2011]) {
+		const source = `[SILENT] private note\n[BREAK]\n${"x".repeat(repeat)}[SILENT] and explanation`;
+		const excerpt = utf8Prefix(source);
+		const proof = { byteLength: Buffer.byteLength(source, "utf8") };
+		const output = {
+			disposition: "available" as const,
+			reads: 0,
+			nextReadAt: null,
+			excerpt,
+			proof,
+			knownSilence: null,
+		} as unknown as Parameters<typeof reportText>[4];
+		const text = reportText("a", "completed", "end_turn", "op-ref", output);
+		expect(Buffer.byteLength(text, "utf8")).toBe(2038);
+		expect(text.startsWith(head)).toBe(true);
+		if (repeat === 2010) expect(text.endsWith("[SILENT]")).toBe(true);
+		expect(
+			reclassifyLegacyWorkReportText(text, {
+				disposition: "available",
+				excerpt,
+				proof,
+			}),
+		).toBe(text);
+	}
+});
+
 test("complete near-limit legacy reports ending in a closing marker stay silent", () => {
 	const head = "[lane a] completed: ";
 	const headBytes = Buffer.byteLength(head, "utf8");

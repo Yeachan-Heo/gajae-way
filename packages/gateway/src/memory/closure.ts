@@ -393,11 +393,13 @@ export class MemoryClosureQueue {
 
 	async #processBatch(intents: readonly Intent[]): Promise<void> {
 		const root = await initializeMemory(this.#home);
-		const parsed = intents.map((intent) => ({ intent, mutation: this.#parse(intent) }));
+		const initial = await this.#dropSuppressed(intents.map((intent) => ({ intent })));
+		if (initial.length === 0) return;
+		let parsed = initial.map(({ intent }) => ({ intent, mutation: this.#parse(intent) }));
 		this.#database.transaction((tx) => {
 			for (const { intent } of parsed) this.#database.memory.beginAttempt(tx, intent.id);
 		});
-		const paths = new Set<string>();
+		const paths = new Map<string, string>();
 		for (let i = 0; i < parsed.length; i++) {
 			const { intent, mutation } = parsed[i]!;
 			const rel = await appendDaily(
@@ -409,11 +411,10 @@ export class MemoryClosureQueue {
 				intent.created_at,
 				{ skipMapRegen: i < parsed.length - 1 },
 			);
-			paths.add(rel);
+			paths.set(intent.id, rel);
 		}
-		this.#database.transaction((tx) => {
-			for (const { intent } of parsed) this.#database.memory.update(tx, intent.id, "written");
-		});
+		parsed = await this.#advanceBatch(parsed, "written");
+		if (parsed.length === 0) return;
 		await memoryGit(root, ["add", "--all", "."]);
 		const trailers = parsed.map(({ intent }) => `Gajaeway-Mutation-Id: ${intent.id}`).join("\n");
 		const writer = this.getWriter(root);
@@ -421,7 +422,9 @@ export class MemoryClosureQueue {
 		if (!commitSha) throw new Error("memory batch commit produced no commit");
 		// Verify every intent's capture is present in the committed tree before receipting.
 		const cachedFiles = new Map<string, string>();
-		for (const rel of paths) {
+		for (const { intent } of parsed) {
+			const rel = paths.get(intent.id);
+			if (rel === undefined) continue;
 			cachedFiles.set(rel, await memoryGit(root, ["show", `${commitSha}:${rel}`]));
 		}
 		for (const { intent, mutation } of parsed) {
@@ -440,12 +443,8 @@ export class MemoryClosureQueue {
 				}
 			}
 		}
-		this.#database.transaction((tx) => {
-			for (const { intent } of parsed) {
-				this.#database.memory.update(tx, intent.id, "committed");
-				this.#database.memory.update(tx, intent.id, "receipted");
-			}
-		});
+		parsed = await this.#advanceBatch(parsed, "committed");
+		if (parsed.length > 0) parsed = await this.#advanceBatch(parsed, "receipted");
 	}
 
 	async drain(): Promise<void> {
@@ -464,10 +463,44 @@ export class MemoryClosureQueue {
 		this.recovery.receipted++;
 	}
 
-	async #isSuppressedIntent(id: string): Promise<boolean> {
+	#suppressedNow(id: string): boolean {
 		const latest = this.#database.memory.get(id);
-		if (!latest || latest.state !== "quarantined" || !isSuppressedDeliveryReason(latest.quarantine_reason))
-			return false;
+		return latest?.state === "quarantined" && isSuppressedDeliveryReason(latest.quarantine_reason);
+	}
+
+	async #dropSuppressed<T extends { readonly intent: Intent }>(items: readonly T[]): Promise<T[]> {
+		let active: T[] = [...items];
+		let purge = false;
+		for (;;) {
+			const filtered = active.filter((item) => !this.#suppressedNow(item.intent.id));
+			if (filtered.length < active.length) {
+				active = filtered;
+				purge = true;
+			}
+			if (!purge) return active;
+			await this.#purgeSuppressedCaptures();
+			purge = false;
+		}
+	}
+
+	async #advanceBatch<T extends { readonly intent: Intent }>(
+		items: readonly T[],
+		state: "written" | "committed" | "receipted",
+	): Promise<T[]> {
+		const active = await this.#dropSuppressed(items);
+		if (active.length > 0) {
+			this.#database.transaction((tx) => {
+				for (const item of active) {
+					if (this.#suppressedNow(item.intent.id)) continue;
+					this.#database.memory.update(tx, item.intent.id, state);
+				}
+			});
+		}
+		return this.#dropSuppressed(active);
+	}
+
+	async #isSuppressedIntent(id: string): Promise<boolean> {
+		if (!this.#suppressedNow(id)) return false;
 		await this.#purgeSuppressedCaptures();
 		return true;
 	}

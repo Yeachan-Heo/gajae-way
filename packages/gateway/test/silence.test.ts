@@ -6,7 +6,7 @@ import { isShutupToken, isSilenceToken } from "@gajae-gateway/protocol";
 import type { GatewayConfig } from "../src/config";
 import { DeliveryService, deterministicPostMemoryIntentId } from "../src/delivery/delivery";
 import { MemoryClosureQueue } from "../src/memory/closure";
-import { appendDaily, corpusEntries, initializeMemory, memoryRoot } from "../src/memory/doctrine";
+import { appendDaily, CorpusWriter, corpusEntries, initializeMemory, memoryRoot } from "../src/memory/doctrine";
 import { searchMemory } from "../src/memory/retrieve";
 import { type GatewayServer, startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
@@ -943,6 +943,95 @@ test("legacy silent summon-mirror suppression purges a base-format random-ID rec
 		for (const path of await corpusEntries(root)) {
 			const content = await readFile(join(root, path), "utf8");
 			expect(content).not.toContain(text);
+		}
+	} finally {
+		database.close();
+	}
+});
+
+test("batched closure does not let suppression during commit overwrite quarantine", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-silence-batch-suppress-"));
+	const database = await Store.open(join(directory, "gateway.db"));
+	try {
+		const origin = { platform: "discord", kind: "channel", conversationId: "batch-suppress-target" } as const;
+		const originKey = "discord/channel/batch-suppress-target";
+		const deliveryId = "gw-po-batch-suppress";
+		const text = "[SILENT] batchsuppressedprivatepostmarker prose";
+		const postIntentId = deterministicPostMemoryIntentId(deliveryId);
+		const otherIntentId = crypto.randomUUID();
+		let suppressOnCommit = false;
+		class BatchCommitWriter extends CorpusWriter {
+			override async commit(
+				message: string,
+				trailer?: string,
+				options?: { readonly allowEmpty?: boolean },
+			): Promise<string | undefined> {
+				const sha = await super.commit(message, trailer, options);
+				if (sha !== undefined && suppressOnCommit) {
+					suppressOnCommit = false;
+					new DeliveryService(database).sweep(Date.now(), false, true);
+				}
+				return sha;
+			}
+		}
+		class BatchSuppressionQueue extends MemoryClosureQueue {
+			override getWriter(root: string): CorpusWriter {
+				return new BatchCommitWriter(root);
+			}
+		}
+		const queue = new BatchSuppressionQueue(database, directory, { maxBatchSize: 4 });
+		await queue.initialize();
+		database.transaction((tx) => {
+			database.outbox.create(tx, {
+				deliveryId,
+				turnId: "batch-suppress-turn",
+				originKey,
+				payloadJson: JSON.stringify({
+					deliveryId,
+					turnId: "batch-suppress-turn",
+					origin,
+					role: "assistant",
+					text,
+					final: false,
+				}),
+			});
+			database.memory.createIntent(tx, {
+				id: postIntentId,
+				kind: "daily_capture",
+				payloadJson: JSON.stringify({
+					kind: "daily_capture",
+					originRefJson: JSON.stringify(origin),
+					userText: "(posted here from elsewhere)",
+					replyText: text,
+					deliveryId,
+				}),
+			});
+			database.memory.createIntent(tx, {
+				id: otherIntentId,
+				kind: "daily_capture",
+				payloadJson: JSON.stringify({
+					kind: "daily_capture",
+					originRefJson: JSON.stringify(origin),
+					userText: "owner",
+					replyText: "visiblebatchcapturemarker prose",
+				}),
+			});
+		});
+		suppressOnCommit = true;
+		queue.enqueueExistingId(otherIntentId);
+		queue.enqueueExistingId(postIntentId);
+		await queue.drain();
+		const suppressed = database.memory.get(postIntentId);
+		expect(suppressed?.state).toBe("quarantined");
+		expect(suppressed?.quarantine_reason).toContain(`delivery_suppressed:${deliveryId}`);
+		expect(suppressed?.quarantine_reason?.endsWith(":revoked")).toBe(true);
+		expect(database.memory.get(otherIntentId)?.state).toBe("receipted");
+		expect(await searchMemory(memoryRoot(directory), "batchsuppressedprivatepostmarker", 10)).toEqual([]);
+		expect(await searchMemory(memoryRoot(directory), "visiblebatchcapturemarker", 10)).not.toEqual([]);
+		const root = memoryRoot(directory);
+		for (const path of await corpusEntries(root)) {
+			const content = await readFile(join(root, path), "utf8");
+			expect(content).not.toContain("batchsuppressedprivatepostmarker");
 		}
 	} finally {
 		database.close();
