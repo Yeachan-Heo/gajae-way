@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
@@ -12,6 +13,27 @@ export const DEFAULT_STATUS_MESSAGE_DELAY_MS = 60_000;
 export const DEFAULT_STATUS_MESSAGE_EDIT_THROTTLE_MS = 15_000;
 export const DEFAULT_STATUS_MESSAGE_DELETE_RETRIES = 3;
 export const DEFAULT_STATUS_MESSAGE_DELETE_RETRY_DELAY_MS = 5_000;
+/**
+ * Startup orphan cleanup waits this long after the gateway link is live before
+ * deleting recorded messages that no in-memory entry owns. A restarted adapter
+ * has empty memory during a gateway-owned turn; the next progress heartbeat
+ * reattaches the persisted message inside this window instead of losing it.
+ */
+export const DEFAULT_STATUS_MESSAGE_ORPHAN_RECONCILE_MS = 30_000;
+/** How far a recovered bot-authored post may sit from the recorded send time. */
+const PENDING_RECONCILE_TIME_WINDOW_MS = 10 * 60_000;
+/** Recent channel history pages scanned for a crash-interrupted status post. */
+const PENDING_RECONCILE_HISTORY_LIMIT = 100;
+const PENDING_RECONCILE_MAX_PAGES = 5;
+/** Ambiguous sends are retained until this age so a delayed history read can recover them. */
+const PENDING_RECONCILE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+class StatusMessageDeleteAborted extends Error {
+	constructor() {
+		super("status message delete aborted because a live turn claimed the message");
+		this.name = "StatusMessageDeleteAborted";
+	}
+}
 
 /** Durable runtime state lives next to the Discord recovery cursor. */
 export function statusMessageStorePath(home: string = adapterHome()): string {
@@ -23,8 +45,11 @@ export function statusMessageStorePath(home: string = adapterHome()): string {
  * chatter. In those multi-bot rooms another bot would see it as input; the
  * opt-in feature yields to collaboration safety instead.
  */
-export function statusMessageAllowedForChannel(policy: DiscordChannelPolicy | undefined): boolean {
-	return !channelPolicyAdmitsBotChatter(policy);
+export function statusMessageAllowedForChannel(
+	policy: DiscordChannelPolicy | undefined,
+	context?: Parameters<typeof channelPolicyAdmitsBotChatter>[1],
+): boolean {
+	return !channelPolicyAdmitsBotChatter(policy, context);
 }
 
 /** Human-readable current activity, bounded because it lands in a chat message. */
@@ -58,25 +83,58 @@ export function formatStatusMessage(activity: ChatProgressActivity | undefined, 
 interface PersistedStatusMessage {
 	readonly conversationId: string;
 	readonly channelId: string;
+	readonly turnId?: string;
+}
+
+/**
+ * A send recorded before Discord accepts it. Its nonce (and content/time) is
+ * persisted first so a crash between Discord accepting the post and the
+ * returned id being stored still leaves a discoverable bot-authored message.
+ */
+interface PersistedPendingStatusSend {
+	readonly conversationId: string;
+	readonly channelId: string;
+	readonly nonce: string;
+	readonly content: string;
+	readonly createdAt: number;
+	readonly turnId?: string;
+}
+
+export interface StatusMessageEditPayload {
+	readonly content: string;
+	readonly allowedMentions?: { readonly parse: readonly string[] };
+}
+
+export interface StatusMessageSendPayload extends StatusMessageEditPayload {
+	readonly nonce?: string;
+	readonly enforceNonce?: boolean;
 }
 
 /** Minimal structural slice of a Discord message the status tracker edits/deletes. */
 export interface StatusMessageTarget {
-	edit?(content: string): Promise<unknown>;
+	edit?(payload: StatusMessageEditPayload): Promise<unknown>;
 	delete?(): Promise<unknown>;
 }
 
 export interface StatusMessageChannel {
-	send(payload: { content: string; allowedMentions?: { parse: readonly string[] } }): Promise<unknown>;
+	send(payload: StatusMessageSendPayload): Promise<unknown>;
 	messages?: {
-		fetch?(id: string): Promise<unknown>;
-		edit?(id: string, payload: { content: string }): Promise<unknown>;
+		fetch?(target: string | { readonly limit?: number; readonly before?: string }): Promise<unknown>;
+		edit?(id: string, payload: StatusMessageEditPayload): Promise<unknown>;
 		delete?(id: string): Promise<unknown>;
 	};
 }
 
 export interface StatusMessageDiscordLike {
+	readonly user?: unknown;
 	channels: { fetch(id: string): Promise<unknown> };
+}
+
+export interface ActivityStatusMessageOptions {
+	/** Resolves this adapter's Discord user id for matching bot-authored posts at startup. */
+	readonly botUserId?: () => string | undefined;
+	/** Override for tests; production waits {@link DEFAULT_STATUS_MESSAGE_ORPHAN_RECONCILE_MS}. */
+	readonly orphanReconcileMs?: number;
 }
 
 function isStatusMessageChannel(value: unknown): value is StatusMessageChannel {
@@ -95,6 +153,101 @@ function statusMessageId(value: unknown): string | undefined {
 		value.id.length > 0
 		? value.id
 		: undefined;
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+	return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function statusMessageUserId(value: unknown): string | undefined {
+	if (typeof value !== "object" || value === null) return undefined;
+	return nonEmptyString((value as { id?: unknown }).id);
+}
+
+function statusMessageAuthorId(value: unknown): string | undefined {
+	if (typeof value !== "object" || value === null || !("author" in value)) return undefined;
+	return statusMessageUserId((value as { author?: unknown }).author);
+}
+
+function statusMessageAuthorIsBot(value: unknown): boolean {
+	if (typeof value !== "object" || value === null || !("author" in value)) return false;
+	const author = (value as { author?: unknown }).author;
+	return typeof author === "object" && author !== null && (author as { bot?: unknown }).bot === true;
+}
+
+function statusMessageNonce(value: unknown): string | undefined {
+	if (typeof value !== "object" || value === null || !("nonce" in value)) return undefined;
+	const nonce = (value as { nonce?: unknown }).nonce;
+	return typeof nonce === "string" || typeof nonce === "number" ? String(nonce) : undefined;
+}
+
+function statusMessageContent(value: unknown): string | undefined {
+	if (typeof value !== "object" || value === null || !("content" in value)) return undefined;
+	return typeof (value as { content?: unknown }).content === "string"
+		? (value as { content: string }).content
+		: undefined;
+}
+
+function statusMessageCreatedAt(value: unknown): number | undefined {
+	if (typeof value !== "object" || value === null) return undefined;
+	const candidate = value as { createdAt?: unknown; createdTimestamp?: unknown };
+	if (typeof candidate.createdTimestamp === "number" && Number.isFinite(candidate.createdTimestamp))
+		return candidate.createdTimestamp;
+	if (typeof candidate.createdAt === "number" && Number.isFinite(candidate.createdAt)) return candidate.createdAt;
+	if (candidate.createdAt instanceof Date) return candidate.createdAt.getTime();
+	if (typeof candidate.createdAt === "string") {
+		const parsed = Date.parse(candidate.createdAt);
+		if (Number.isFinite(parsed)) return parsed;
+	}
+	return undefined;
+}
+
+function collectionValues(value: unknown): readonly unknown[] {
+	if (Array.isArray(value)) return value;
+	if (typeof value !== "object" || value === null) return [];
+	const values = (value as { values?: unknown }).values;
+	if (typeof values === "function") {
+		try {
+			return [...(values as () => Iterable<unknown>).call(value)];
+		} catch {
+			return [];
+		}
+	}
+	return [];
+}
+
+function matchesPendingStatusSend(
+	message: unknown,
+	pending: PersistedPendingStatusSend,
+	botUserId: string | undefined,
+): boolean {
+	if (!statusMessageId(message)) return false;
+	// Fail closed unless the author can be verified as this bot. A configured bot
+	// id is authoritative; without one, only an explicitly bot-authored message is
+	// eligible for nonce recovery.
+	const authorId = statusMessageAuthorId(message);
+	if (botUserId !== undefined) {
+		if (authorId !== botUserId) return false;
+	} else if (!statusMessageAuthorIsBot(message)) {
+		return false;
+	}
+	const nonce = statusMessageNonce(message);
+	if (nonce !== undefined) return nonce === pending.nonce;
+	// Discord can omit the nonce on some fetched payloads. Fall back only to an
+	// exact content match with a bounded send time; a missing timestamp is not
+	// safe enough for destructive cleanup.
+	if (statusMessageContent(message) !== pending.content) return false;
+	const createdAt = statusMessageCreatedAt(message);
+	if (createdAt === undefined) return false;
+	return Math.abs(createdAt - pending.createdAt) <= PENDING_RECONCILE_TIME_WINDOW_MS;
+}
+
+function statusMessageNonceForSend(entry: StatusMessageEntry): string {
+	const turn = entry.turnId ?? "";
+	return createHash("sha256")
+		.update(`${entry.conversationId}:${turn}:${entry.armedAt}:${randomUUID()}`)
+		.digest("hex")
+		.slice(0, 25);
 }
 
 function errorText(error: unknown): string {
@@ -117,8 +270,9 @@ function isGoneError(error: unknown): boolean {
 
 class StatusMessageStore {
 	readonly #messages = new Map<string, PersistedStatusMessage>();
+	readonly #pending = new Map<string, PersistedPendingStatusSend>();
 	#loaded: Promise<void> | undefined;
-	#saving: Promise<void> = Promise.resolve();
+	#operations: Promise<void> = Promise.resolve();
 
 	constructor(
 		readonly path: string,
@@ -148,58 +302,161 @@ class StatusMessageStore {
 			this.log.error(`Discord status message store is malformed at ${this.path}: ${errorText(error)}`);
 			return;
 		}
-		if (typeof parsed !== "object" || parsed === null || !("messages" in parsed)) return;
-		const messages = (parsed as { messages?: unknown }).messages;
-		if (typeof messages !== "object" || messages === null || Array.isArray(messages)) return;
-		for (const [messageId, value] of Object.entries(messages)) {
-			if (!messageId || typeof value !== "object" || value === null || Array.isArray(value)) continue;
-			const entry = value as { conversationId?: unknown; channelId?: unknown };
-			if (typeof entry.conversationId !== "string" || entry.conversationId.length === 0) continue;
-			const channelId =
-				typeof entry.channelId === "string" && entry.channelId.length > 0 ? entry.channelId : entry.conversationId;
-			this.#messages.set(messageId, { conversationId: entry.conversationId, channelId });
+		if (typeof parsed !== "object" || parsed === null) return;
+		const root = parsed as { messages?: unknown; pending?: unknown };
+		if (typeof root.messages === "object" && root.messages !== null && !Array.isArray(root.messages)) {
+			for (const [messageId, value] of Object.entries(root.messages)) {
+				if (!messageId || typeof value !== "object" || value === null || Array.isArray(value)) continue;
+				const entry = value as { conversationId?: unknown; channelId?: unknown; turnId?: unknown };
+				if (typeof entry.conversationId !== "string" || entry.conversationId.length === 0) continue;
+				const channelId =
+					typeof entry.channelId === "string" && entry.channelId.length > 0 ? entry.channelId : entry.conversationId;
+				const turnId = nonEmptyString(entry.turnId);
+				this.#messages.set(messageId, {
+					conversationId: entry.conversationId,
+					channelId,
+					...(turnId ? { turnId } : {}),
+				});
+			}
 		}
+		if (typeof root.pending === "object" && root.pending !== null && !Array.isArray(root.pending)) {
+			for (const [nonce, value] of Object.entries(root.pending)) {
+				if (!nonce || typeof value !== "object" || value === null || Array.isArray(value)) continue;
+				const entry = value as {
+					conversationId?: unknown;
+					channelId?: unknown;
+					nonce?: unknown;
+					content?: unknown;
+					createdAt?: unknown;
+					turnId?: unknown;
+				};
+				const recordedNonce = nonEmptyString(entry.nonce) ?? nonce;
+				if (typeof entry.conversationId !== "string" || entry.conversationId.length === 0) continue;
+				if (typeof entry.content !== "string") continue;
+				if (typeof entry.createdAt !== "number" || !Number.isFinite(entry.createdAt)) continue;
+				const channelId =
+					typeof entry.channelId === "string" && entry.channelId.length > 0 ? entry.channelId : entry.conversationId;
+				const turnId = nonEmptyString(entry.turnId);
+				this.#pending.set(recordedNonce, {
+					conversationId: entry.conversationId,
+					channelId,
+					nonce: recordedNonce,
+					content: entry.content,
+					createdAt: entry.createdAt,
+					...(turnId ? { turnId } : {}),
+				});
+			}
+		}
+	}
+
+	#serialize<T>(operation: () => Promise<T>): Promise<T> {
+		const run = this.#operations.then(operation, operation);
+		this.#operations = run.then(
+			() => undefined,
+			() => undefined,
+		);
+		return run;
 	}
 
 	async entries(): Promise<readonly (readonly [string, PersistedStatusMessage])[]> {
 		await this.ensureLoaded();
+		await this.#operations;
 		return [...this.#messages.entries()];
 	}
 
-	async remember(messageId: string, entry: PersistedStatusMessage): Promise<void> {
+	async pendingEntries(): Promise<readonly PersistedPendingStatusSend[]> {
 		await this.ensureLoaded();
-		this.#messages.set(messageId, entry);
-		await this.#save();
+		await this.#operations;
+		return [...this.#pending.values()];
+	}
+
+	async messagesForConversation(
+		conversationId: string,
+	): Promise<readonly { readonly messageId: string; readonly message: PersistedStatusMessage }[]> {
+		await this.ensureLoaded();
+		await this.#operations;
+		const matches: Array<{ readonly messageId: string; readonly message: PersistedStatusMessage }> = [];
+		for (const [messageId, message] of this.#messages) {
+			if (message.conversationId === conversationId) matches.push({ messageId, message });
+		}
+		return matches;
+	}
+
+	async rememberPending(pending: PersistedPendingStatusSend, expireBeforeMs?: number): Promise<void> {
+		await this.ensureLoaded();
+		await this.#serialize(async () => {
+			const previousPending = new Map(this.#pending);
+			if (expireBeforeMs !== undefined) {
+				for (const [nonce, entry] of this.#pending) {
+					if (entry.createdAt < expireBeforeMs) this.#pending.delete(nonce);
+				}
+			}
+			this.#pending.set(pending.nonce, pending);
+			try {
+				await this.#write();
+			} catch (error) {
+				this.#pending.clear();
+				for (const [nonce, entry] of previousPending) this.#pending.set(nonce, entry);
+				throw error;
+			}
+		});
+	}
+
+	async settlePending(nonce: string, messageId: string, entry: PersistedStatusMessage): Promise<void> {
+		await this.ensureLoaded();
+		await this.#serialize(async () => {
+			const previousPending = this.#pending.get(nonce);
+			const previousMessage = this.#messages.get(messageId);
+			this.#pending.delete(nonce);
+			this.#messages.set(messageId, entry);
+			try {
+				await this.#write();
+			} catch (error) {
+				if (previousPending) this.#pending.set(nonce, previousPending);
+				if (previousMessage) this.#messages.set(messageId, previousMessage);
+				else this.#messages.delete(messageId);
+				throw error;
+			}
+		});
 	}
 
 	async forget(messageId: string): Promise<void> {
 		await this.ensureLoaded();
-		if (!this.#messages.delete(messageId)) return;
-		try {
-			await this.#save();
-		} catch {
-			// #save already logged the persist failure; the Discord message is gone
-			// and any stale durable record is retried by startup cleanup.
-		}
+		await this.#serialize(async () => {
+			if (!this.#messages.delete(messageId)) return;
+			try {
+				await this.#write();
+			} catch {
+				// #write already logged the persist failure; the Discord message is gone
+				// and any stale durable record is retried by startup cleanup.
+			}
+		});
 	}
 
-	async #save(): Promise<void> {
+	async forgetPending(nonce: string): Promise<void> {
+		await this.ensureLoaded();
+		await this.#serialize(async () => {
+			if (!this.#pending.delete(nonce)) return;
+			try {
+				await this.#write();
+			} catch {
+				// The stale pending record is reconciled again on the next startup.
+			}
+		});
+	}
+
+	async #write(): Promise<void> {
 		const payload = {
 			version: 1,
 			messages: Object.fromEntries(this.#messages),
+			...(this.#pending.size > 0 ? { pending: Object.fromEntries(this.#pending) } : {}),
 		};
-		let failure: unknown;
-		const run = this.#saving.then(async () => {
-			try {
-				await atomicWriteFile(this.path, `${JSON.stringify(payload, null, "\t")}\n`);
-			} catch (error) {
-				failure = error;
-				this.log.error(`Discord status message store persist failed at ${this.path}: ${errorText(error)}`);
-			}
-		});
-		this.#saving = run;
-		await run;
-		if (failure !== undefined) throw failure;
+		try {
+			await atomicWriteFile(this.path, `${JSON.stringify(payload, null, "\t")}\n`);
+		} catch (error) {
+			this.log.error(`Discord status message store persist failed at ${this.path}: ${errorText(error)}`);
+			throw error;
+		}
 	}
 }
 
@@ -236,7 +493,11 @@ type StatusMessageEntry = {
  */
 export class ActivityStatusMessage {
 	readonly #entries = new Map<string, StatusMessageEntry>();
+	readonly #liveProgressConversations = new Set<string>();
+	readonly #clearEpochs = new Map<string, number>();
 	readonly #inflight = new Set<Promise<void>>();
+	readonly #orphanSweeps = new Set<Promise<void>>();
+	readonly #orphanReconcileMs: number;
 	readonly #store: StatusMessageStore;
 
 	constructor(
@@ -246,8 +507,10 @@ export class ActivityStatusMessage {
 		readonly config: DiscordStatusMessageConfig | undefined = undefined,
 		readonly channels: Readonly<Record<string, DiscordChannelPolicy>> = {},
 		readonly storePath: string = statusMessageStorePath(),
+		readonly options: ActivityStatusMessageOptions = {},
 	) {
 		this.#store = new StatusMessageStore(storePath, log);
+		this.#orphanReconcileMs = options.orphanReconcileMs ?? DEFAULT_STATUS_MESSAGE_ORPHAN_RECONCILE_MS;
 	}
 
 	#enabledFor(conversationId: string, parentId?: string): boolean {
@@ -325,7 +588,26 @@ export class ActivityStatusMessage {
 			await this.clear(conversationId);
 			return;
 		}
+		// Claim liveness synchronously before any await so a concurrent orphan
+		// sweep or final-clear cannot delete a status message this live progress
+		// frame is about to reattach.
+		this.#liveProgressConversations.add(conversationId);
+		const clearEpoch = this.#clearEpochs.get(conversationId) ?? 0;
 		let entry = this.#entries.get(conversationId);
+		if (!entry || entry.retired) {
+			if (!this.#enabledFor(conversationId, progress.origin.parentId)) {
+				this.#liveProgressConversations.delete(conversationId);
+				await this.#clearPersistedConversation(conversationId);
+				return;
+			}
+			// A restarted adapter has no in-memory entry during a gateway-owned
+			// turn. Reattach the persisted status message from this progress frame
+			// instead of leaving it orphaned or posting a duplicate.
+			entry = await this.#adoptPersisted(conversationId, progress);
+			if (!entry) return;
+			if ((this.#clearEpochs.get(conversationId) ?? 0) !== clearEpoch) return;
+			this.#entries.set(conversationId, entry);
+		}
 		if (!entry || entry.retired) return;
 		if (entry.turnId !== undefined && entry.turnId !== progress.turnId) {
 			// A different authoritative turn id means the old entry survived a
@@ -360,8 +642,15 @@ export class ActivityStatusMessage {
 	}
 
 	async clear(conversationId: string): Promise<void> {
+		this.#liveProgressConversations.delete(conversationId);
+		this.#clearEpochs.set(conversationId, (this.#clearEpochs.get(conversationId) ?? 0) + 1);
 		const entry = this.#entries.get(conversationId);
-		if (!entry) return;
+		if (!entry) {
+			// Turn end can arrive before a restarted adapter adopts a persisted
+			// status (e.g., the turn ends inside the first heartbeat window).
+			await this.#clearPersistedConversation(conversationId);
+			return;
+		}
 		this.#entries.delete(conversationId);
 		entry.retired = true;
 		if (entry.delayTimer) {
@@ -376,23 +665,65 @@ export class ActivityStatusMessage {
 	}
 
 	/**
-	 * Deletes persisted status messages that no live turn owns. Called on
-	 * adapter startup after Discord is ready; failed deletions are retried,
-	 * logged, and retained in the store for the next attempt.
+	 * Reconciles crash-interrupted sends and removes persisted status messages
+	 * that no live turn owns. Pending sends are matched against recent
+	 * bot-authored channel history first. When the gateway supplies the live
+	 * conversation set, non-live records are swept immediately; otherwise
+	 * deletion is deferred by the orphan reconcile window so a restarted adapter
+	 * can reattach a message from its next progress frame. Failed deletions are
+	 * retried, logged, and retained for the next attempt.
 	 */
-	async cleanupOrphans(): Promise<{ readonly deleted: number; readonly failed: number }> {
+	async cleanupOrphans(options?: {
+		readonly liveConversations?: ReadonlySet<string>;
+	}): Promise<{ readonly deleted: number; readonly failed: number }> {
+		await this.#reconcilePendingSends();
+		if (options?.liveConversations) return await this.#sweepOrphans(options.liveConversations);
+		if (this.#orphanReconcileMs <= 0) return await this.#sweepOrphans();
+		this.#scheduleOrphanSweep();
+		return { deleted: 0, failed: 0 };
+	}
+
+	#scheduleOrphanSweep(): void {
+		const delay = Math.max(0, this.#orphanReconcileMs);
+		const run = (async () => {
+			if (delay > 0) {
+				await new Promise<void>((resolve) => {
+					const timer = setTimeout(resolve, delay);
+					timer.unref?.();
+				});
+			}
+			await this.#sweepOrphans();
+		})().catch((error: unknown) => {
+			this.log.error(`Discord status message orphan sweep failed: ${errorText(error)}`);
+		});
+		this.#orphanSweeps.add(run);
+		void run.finally(() => this.#orphanSweeps.delete(run));
+	}
+
+	#isMessageLiveOwned(messageId: string, conversationId: string, liveConversations?: ReadonlySet<string>): boolean {
+		if (liveConversations?.has(conversationId)) return true;
+		if (this.#liveProgressConversations.has(conversationId)) return true;
+		return this.#activeMessageIds().has(messageId);
+	}
+
+	async #sweepOrphans(
+		liveConversations?: ReadonlySet<string>,
+	): Promise<{ readonly deleted: number; readonly failed: number }> {
 		const persisted = await this.#store.entries();
-		const active = new Set<string>();
-		for (const entry of this.#entries.values()) if (entry.messageId) active.add(entry.messageId);
 		let deleted = 0;
 		let failed = 0;
 		for (const [messageId, target] of persisted) {
-			if (active.has(messageId)) continue;
+			if (this.#isMessageLiveOwned(messageId, target.conversationId, liveConversations)) continue;
 			try {
-				await this.#effortDelete(() => this.#deletePersisted(target.channelId, messageId));
+				await this.#effortDelete(() =>
+					this.#deletePersisted(target.channelId, messageId, () =>
+						this.#isMessageLiveOwned(messageId, target.conversationId, liveConversations),
+					),
+				);
 				await this.#store.forget(messageId);
 				deleted++;
 			} catch (error) {
+				if (error instanceof StatusMessageDeleteAborted) continue;
 				failed++;
 				this.log.error(
 					`Discord status message orphan cleanup failed for message=${messageId} channel=${target.channelId}: ${errorText(error)}`,
@@ -402,11 +733,168 @@ export class ActivityStatusMessage {
 		return { deleted, failed };
 	}
 
+	#activeMessageIds(): Set<string> {
+		const active = new Set<string>();
+		for (const entry of this.#entries.values()) if (entry.messageId) active.add(entry.messageId);
+		return active;
+	}
+
+	#botUserId(): string | undefined {
+		return nonEmptyString(this.options.botUserId?.()) ?? statusMessageUserId(this.discord.user);
+	}
+
+	async #reconcilePendingSends(): Promise<void> {
+		for (const pending of await this.#store.pendingEntries()) {
+			await this.#reconcilePendingSend(pending);
+		}
+	}
+
+	async #scanPendingSend(
+		pending: PersistedPendingStatusSend,
+	): Promise<
+		| { readonly status: "found"; readonly messageId: string }
+		| { readonly status: "unmatched" }
+		| { readonly status: "scan-failed" }
+	> {
+		let channel: unknown;
+		try {
+			channel = await this.discord.channels.fetch(pending.channelId);
+		} catch (error) {
+			this.log.error(
+				`Discord status message pending send lookup failed for channel=${pending.channelId}: ${errorText(error)}`,
+			);
+			return { status: "scan-failed" };
+		}
+		if (!isStatusMessageChannel(channel)) {
+			this.log.error(
+				`Discord status message pending send cannot scan channel=${pending.channelId}: channel history is unavailable`,
+			);
+			return { status: "scan-failed" };
+		}
+		const messages = channel.messages;
+		const fetchHistory = messages?.fetch;
+		if (!messages || typeof fetchHistory !== "function") {
+			this.log.error(
+				`Discord status message pending send cannot scan channel=${pending.channelId}: channel history is unavailable`,
+			);
+			return { status: "scan-failed" };
+		}
+		const botUserId = this.#botUserId();
+		let before: string | undefined;
+		let coveredRecordedWindow = false;
+		for (let page = 0; page < PENDING_RECONCILE_MAX_PAGES; page++) {
+			let fetched: unknown;
+			try {
+				fetched = await fetchHistory.call(messages, {
+					limit: PENDING_RECONCILE_HISTORY_LIMIT,
+					...(before ? { before } : {}),
+				});
+			} catch (error) {
+				this.log.error(
+					`Discord status message pending send history scan failed for channel=${pending.channelId}: ${errorText(error)}`,
+				);
+				return { status: "scan-failed" };
+			}
+			const values = collectionValues(fetched);
+			const match = values.find((message) => matchesPendingStatusSend(message, pending, botUserId));
+			const messageId = match ? statusMessageId(match) : undefined;
+			if (messageId) return { status: "found", messageId };
+			if (values.length < PENDING_RECONCILE_HISTORY_LIMIT) {
+				coveredRecordedWindow = true;
+				break;
+			}
+			const oldest = values.at(-1);
+			const oldestId = statusMessageId(oldest);
+			const oldestCreatedAt = statusMessageCreatedAt(oldest);
+			if (oldestCreatedAt !== undefined && oldestCreatedAt <= pending.createdAt - PENDING_RECONCILE_TIME_WINDOW_MS) {
+				coveredRecordedWindow = true;
+				break;
+			}
+			if (!oldestId || oldestId === before) break;
+			before = oldestId;
+		}
+		// If the scan could not reach the recorded send time (or the channel could
+		// not be read), keep the pending identity for a later reconciliation.
+		return coveredRecordedWindow ? { status: "unmatched" } : { status: "scan-failed" };
+	}
+
+	async #reconcilePendingSend(pending: PersistedPendingStatusSend): Promise<void> {
+		const scan = await this.#scanPendingSend(pending);
+		if (scan.status === "scan-failed") {
+			if (this.now() - pending.createdAt >= PENDING_RECONCILE_MAX_AGE_MS) {
+				await this.#store.forgetPending(pending.nonce);
+			}
+			return;
+		}
+		if (scan.status === "unmatched") {
+			if (this.now() - pending.createdAt >= PENDING_RECONCILE_MAX_AGE_MS) {
+				await this.#store.forgetPending(pending.nonce);
+			}
+			return;
+		}
+		try {
+			await this.#store.settlePending(pending.nonce, scan.messageId, {
+				conversationId: pending.conversationId,
+				channelId: pending.channelId,
+				...(pending.turnId ? { turnId: pending.turnId } : {}),
+			});
+		} catch (error) {
+			this.log.error(
+				`Discord status message pending send could not be recorded for message=${scan.messageId}: ${errorText(error)}`,
+			);
+		}
+	}
+
+	async #adoptPersisted(
+		conversationId: string,
+		progress: ChatProgressPayload,
+	): Promise<StatusMessageEntry | undefined> {
+		const matches = await this.#store.messagesForConversation(conversationId);
+		const match = matches[0];
+		if (!match) return undefined;
+		const now = this.now();
+		const throttleMs = this.config?.editThrottleMs ?? DEFAULT_STATUS_MESSAGE_EDIT_THROTTLE_MS;
+		return {
+			conversationId,
+			channelId: match.message.channelId,
+			armedAt: now - Math.max(0, progress.elapsedMs),
+			...(match.message.turnId ? { turnId: match.message.turnId } : {}),
+			activity: progress.activity,
+			elapsedMs: Math.max(0, progress.elapsedMs),
+			phase: "posted",
+			progressSeen: true,
+			delayElapsed: true,
+			messageId: match.messageId,
+			lastRenderedAt: now - throttleMs,
+			retired: false,
+			chain: Promise.resolve(),
+		};
+	}
+
+	async #clearPersistedConversation(conversationId: string): Promise<void> {
+		for (const match of await this.#store.messagesForConversation(conversationId)) {
+			if (this.#isMessageLiveOwned(match.messageId, conversationId)) continue;
+			try {
+				await this.#effortDelete(() =>
+					this.#deletePersisted(match.message.channelId, match.messageId, () =>
+						this.#isMessageLiveOwned(match.messageId, conversationId),
+					),
+				);
+				await this.#store.forget(match.messageId);
+			} catch (error) {
+				if (error instanceof StatusMessageDeleteAborted) continue;
+				this.log.error(
+					`Discord status message cleanup failed for message=${match.messageId} channel=${match.message.channelId}: ${errorText(error)}`,
+				);
+			}
+		}
+	}
+
 	/** Test/operator seam: wait for queued status-message operations to settle. */
 	async drain(): Promise<void> {
 		for (let pass = 0; pass < 16; pass++) {
-			if (this.#inflight.size === 0) return;
-			await Promise.all([...this.#inflight]);
+			if (this.#inflight.size === 0 && this.#orphanSweeps.size === 0) return;
+			await Promise.all([...this.#inflight, ...this.#orphanSweeps]);
 		}
 	}
 
@@ -453,25 +941,74 @@ export class ActivityStatusMessage {
 		const rendered = renderStatusActivity(entry.activity);
 		const elapsedMs = Math.max(entry.elapsedMs, this.now() - entry.armedAt);
 		const content = formatStatusMessage(entry.activity, elapsedMs);
+		const nonce = statusMessageNonceForSend(entry);
+		const persisted: PersistedStatusMessage = {
+			conversationId: entry.conversationId,
+			channelId: entry.channelId,
+			...(entry.turnId ? { turnId: entry.turnId } : {}),
+		};
 		try {
 			const channel = await this.discord.channels.fetch(entry.channelId);
 			if (!isStatusMessageChannel(channel))
 				throw new Error(`Discord channel ${entry.channelId} cannot receive messages`);
 			if (entry.retired || this.#entries.get(entry.conversationId) !== entry) return;
-			const sent = await channel.send({ content, allowedMentions: { parse: [] } });
+			// Persist the recoverable send identity before touching Discord. A crash
+			// after Discord accepts the post but before the id is stored leaves this
+			// record for startup reconciliation against recent bot-authored history.
+			const pending: PersistedPendingStatusSend = {
+				...persisted,
+				nonce,
+				content,
+				createdAt: this.now(),
+			};
+			await this.#store.rememberPending(pending, this.now() - PENDING_RECONCILE_MAX_AGE_MS);
+			// clear() can retire the entry while the pending identity is being
+			// persisted; never post after that turn-end decision.
+			if (entry.retired || this.#entries.get(entry.conversationId) !== entry) {
+				await this.#store.forgetPending(nonce);
+				return;
+			}
+			let sent: unknown;
+			try {
+				sent = await channel.send({
+					content,
+					allowedMentions: { parse: [] },
+					nonce,
+					enforceNonce: true,
+				});
+			} catch (sendError) {
+				// The send response may have been lost after Discord accepted the post.
+				// Reconcile immediately so the same process does not leave an orphan or
+				// a stale pending identity until restart; an unmatched scan retains the
+				// record for bounded retry because history may not have surfaced it yet.
+				const scan = await this.#scanPendingSend(pending);
+				if (scan.status === "found") {
+					try {
+						await this.#effortDelete(() => this.#deletePersisted(entry.channelId, scan.messageId));
+						await this.#store.forgetPending(nonce);
+					} catch (deleteError) {
+						if (!isGoneError(deleteError)) {
+							this.log.error(
+								`Discord status message post cleanup failed for ${entry.conversationId} message=${scan.messageId} after lost send response: ${errorText(deleteError)}`,
+							);
+						} else {
+							await this.#store.forgetPending(nonce);
+						}
+					}
+				}
+				throw sendError;
+			}
 			const messageId = statusMessageId(sent);
 			if (messageId) {
 				entry.messageId = messageId;
 				if (isStatusMessageTarget(sent)) entry.message = sent;
 				try {
-					await this.#store.remember(messageId, {
-						conversationId: entry.conversationId,
-						channelId: entry.channelId,
-					});
+					await this.#store.settlePending(nonce, messageId, persisted);
 				} catch (storeError) {
 					// Discord accepted the send but the id was not persisted. Delete the
 					// message immediately; if that fails keep it in memory so the normal
-					// turn-end clear retries the delete.
+					// turn-end clear retries the delete. The pending send record stays for
+					// the next startup reconciliation.
 					try {
 						await this.#deleteMessage(entry);
 					} catch (deleteError) {
@@ -487,15 +1024,16 @@ export class ActivityStatusMessage {
 					}
 					entry.messageId = undefined;
 					entry.message = undefined;
-					await this.#store.forget(messageId);
+					await this.#store.forgetPending(nonce);
 					entry.phase = "failed";
 					this.log.error(
 						`Discord status message post rolled back for ${entry.conversationId} message=${messageId} after store persist failure: ${errorText(storeError)}`,
 					);
 					return;
 				}
-			} else if (isStatusMessageTarget(sent)) {
-				entry.message = sent;
+			} else {
+				if (isStatusMessageTarget(sent)) entry.message = sent;
+				await this.#store.forgetPending(nonce);
 			}
 			entry.lastRenderedActivity = rendered;
 			entry.lastRenderedAt = this.now();
@@ -549,6 +1087,7 @@ export class ActivityStatusMessage {
 				await deleteFn();
 				return;
 			} catch (error) {
+				if (error instanceof StatusMessageDeleteAborted) throw error;
 				if (isGoneError(error)) return;
 				lastError = error;
 				if (attempt < retries) await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
@@ -566,16 +1105,20 @@ export class ActivityStatusMessage {
 		await this.#deletePersisted(entry.channelId, entry.messageId);
 	}
 
-	async #deletePersisted(channelId: string, messageId: string): Promise<void> {
+	async #deletePersisted(channelId: string, messageId: string, shouldAbort?: () => boolean): Promise<void> {
+		if (shouldAbort?.()) throw new StatusMessageDeleteAborted();
 		const raw = await this.discord.channels.fetch(channelId);
+		if (shouldAbort?.()) throw new StatusMessageDeleteAborted();
 		if (!isStatusMessageChannel(raw)) throw new Error(`Discord channel ${channelId} cannot receive messages`);
 		const messages = raw.messages;
 		if (messages && typeof messages.delete === "function") {
+			if (shouldAbort?.()) throw new StatusMessageDeleteAborted();
 			await messages.delete(messageId);
 			return;
 		}
 		if (messages && typeof messages.fetch === "function") {
 			const message = await messages.fetch(messageId);
+			if (shouldAbort?.()) throw new StatusMessageDeleteAborted();
 			if (message === undefined || message === null) return;
 			if (isStatusMessageTarget(message) && typeof message.delete === "function") {
 				await message.delete();
@@ -586,8 +1129,11 @@ export class ActivityStatusMessage {
 	}
 
 	async #editMessage(entry: StatusMessageEntry, content: string): Promise<void> {
+		// Edits recompute mentions when allowed_mentions is omitted, so every edit
+		// must repeat the create-time suppression; the client supplies no default.
+		const payload: StatusMessageEditPayload = { content, allowedMentions: { parse: [] } };
 		if (entry.message && typeof entry.message.edit === "function") {
-			await entry.message.edit(content);
+			await entry.message.edit(payload);
 			return;
 		}
 		if (!entry.messageId) throw new Error("Discord status message has no id to edit");
@@ -597,13 +1143,13 @@ export class ActivityStatusMessage {
 		if (messages && typeof messages.fetch === "function") {
 			const message = await messages.fetch(entry.messageId);
 			if (isStatusMessageTarget(message) && typeof message.edit === "function") {
-				await message.edit(content);
+				await message.edit(payload);
 				entry.message = message;
 				return;
 			}
 		}
 		if (messages && typeof messages.edit === "function") {
-			await messages.edit(entry.messageId, { content });
+			await messages.edit(entry.messageId, payload);
 			return;
 		}
 		throw new Error(`Discord message ${entry.messageId} cannot be edited in channel ${entry.channelId}`);

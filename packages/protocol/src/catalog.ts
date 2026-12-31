@@ -146,6 +146,8 @@ export interface GatewayStatusResult {
 	readonly readiness?: GatewayReadinessResult;
 	/** Session census (grows in later phases). */
 	readonly sessions: { readonly active: number };
+	/** Persona turns with a live lifecycle; adapters use this to retain live status messages. */
+	readonly activeTurns?: readonly { readonly turnId: string; readonly origin: OriginRef }[];
 	/** Delivery ledger health (P1+). */
 	readonly delivery?: {
 		readonly pending: number;

@@ -27,17 +27,45 @@ export interface ChannelEngagementDecision {
 	readonly botAudienceAdmission: boolean;
 }
 
+/** Room context needed to evaluate bot-authored trigger admission beyond the policy itself. */
+export interface ChannelBotChatterContext {
+	/**
+	 * True when the closed gate can authorize a bot author (for example a
+	 * non-empty mention allowlist whose ids may include bot accounts). The
+	 * gateway evaluates this against its live config; platform owners are human
+	 * accounts and do not open the closed gate to bots.
+	 */
+	readonly closedGateAuthorizesBots?: boolean;
+}
+
 /**
- * True when a channel policy explicitly admits bot-authored messages as turns.
- * Adapters that post auxiliary bot-authored messages (such as a Discord working
- * status message) must suppress them in those rooms so other bots cannot read
- * the auxiliary message as conversational input.
+ * True when a channel policy admits bot-authored messages as turns, either by
+ * an explicitly widened audience or through the closed gate. Adapters that post
+ * auxiliary bot-authored messages (such as a Discord working status message)
+ * must suppress them in those rooms so other bots cannot read the auxiliary
+ * message as conversational input.
+ *
+ * A `closed` policy (or an omitted audience, where bots fall back to the closed
+ * gate) ignores audience widening: a bot passes only when addressed AND
+ * authorized. An established thread makes every follow-up addressed, and a
+ * native reply to the status message is also addressed, so any bot the closed
+ * gate can authorize may consume the auxiliary message as a trigger; callers
+ * provide `closedGateAuthorizesBots` to suppress it.
  */
-export function channelPolicyAdmitsBotChatter(policy: ChannelEngagementPolicy | undefined): boolean {
-	if (!policy) return false;
-	const mode = policy.engagement ?? "closed";
-	if (mode === "closed") return false;
-	return policy.audience === "all" || policy.audience === "bot-only";
+export function channelPolicyAdmitsBotChatter(
+	policy: ChannelEngagementPolicy | undefined,
+	context?: ChannelBotChatterContext,
+): boolean {
+	const mode = policy?.engagement ?? "closed";
+	if (mode !== "closed") {
+		const audience = policy?.audience;
+		if (audience === "all" || audience === "bot-only") return true;
+		if (audience === "human-only") return false;
+	}
+	// Closed mode ignores audience, and an omitted audience sends bots through
+	// the closed gate. An authorized bot can address the auxiliary message
+	// (thread follow-up, native reply, or mention), so authorization is enough.
+	return context?.closedGateAuthorizesBots === true;
 }
 
 /**

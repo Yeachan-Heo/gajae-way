@@ -1,4 +1,10 @@
-import { type EngagementContext, evaluateChannelEngagement, type OriginRef, originKey } from "@gajae-gateway/protocol";
+import {
+	channelPolicyAdmitsBotChatter,
+	type EngagementContext,
+	evaluateChannelEngagement,
+	type OriginRef,
+	originKey,
+} from "@gajae-gateway/protocol";
 import type { GatewayConfig } from "../config";
 
 /** Rolling window the runaway rate limiter measures bot admissions over. */
@@ -521,6 +527,34 @@ function closedAuthorAuthorized(
 	const allowlist = config.mentionAllowlist;
 	if (!allowlist || allowlist.length === 0) return ownerIdMatches(authorId, config, connection, origin?.platform);
 	return allowlist.includes(authorId);
+}
+
+/**
+ * Whether the closed gate can authorize a bot author. Platform owners are human
+ * accounts; only the mention allowlist can contain bot ids, and the config does
+ * not label entries, so any configured allowlist entry may be an authorized bot.
+ */
+export function closedGateAuthorizesBots(config: GatewayConfig): boolean {
+	return (config.mentionAllowlist?.length ?? 0) > 0;
+}
+
+/**
+ * Whether an auxiliary bot-authored status message may be posted in `origin`.
+ * Mirrors the live gateway engagement policy. Closed-gate authorization for any
+ * bot (a configured mention allowlist) suppresses the post: an authorized bot
+ * can consume the status message through thread follow-up, a native reply, or
+ * an explicit mention.
+ */
+export function statusMessageAllowedForOrigin(
+	origin: Pick<OriginRef, "platform" | "kind" | "conversationId" | "parentId">,
+	config: GatewayConfig,
+): boolean {
+	// DMs hold only this persona and its human peer; another bot cannot consume the
+	// status message there, so closed-gate bot authorization does not apply.
+	if (origin.kind === "dm") return true;
+	return !channelPolicyAdmitsBotChatter(resolveChannelPolicy(origin, config), {
+		closedGateAuthorizesBots: closedGateAuthorizesBots(config),
+	});
 }
 
 /**

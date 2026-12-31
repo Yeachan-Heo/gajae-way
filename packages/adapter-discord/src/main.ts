@@ -104,7 +104,7 @@ import {
 } from "./recovery";
 import { type ReplyMessageLike, resolveReplyContext } from "./reply";
 import { type SpeechConfig, type SpeechPorts, synthesizeVoice } from "./speech";
-import { ActivityStatusMessage, statusMessageStorePath } from "./status-message";
+import { ActivityStatusMessage, type ActivityStatusMessageOptions, statusMessageStorePath } from "./status-message";
 
 export {
 	ActivityStatusMessage,
@@ -904,6 +904,7 @@ export class WorkingStatus {
 		statusMessage: DiscordStatusMessageConfig | undefined = undefined,
 		statusMessageStore: string = statusMessageStorePath(),
 		staleMs: number = WORKING_STATUS_STALE_MS,
+		statusMessageOptions?: ActivityStatusMessageOptions,
 	) {
 		this.#discord = discord;
 		this.#log = log;
@@ -912,7 +913,13 @@ export class WorkingStatus {
 		this.#statusReactionsMode = statusReactionsMode ?? undefined;
 		this.#channels = channels;
 		this.#staleMs = staleMs;
-		this.#statusMessages = new ActivityStatusMessage(discord, log, now, statusMessage, channels, statusMessageStore);
+		this.#statusMessages = new ActivityStatusMessage(discord, log, now, statusMessage, channels, statusMessageStore, {
+			...statusMessageOptions,
+			botUserId: () => {
+				const user = getBotUser() as { id?: unknown } | undefined;
+				return typeof user?.id === "string" && user.id.length > 0 ? user.id : undefined;
+			},
+		});
 	}
 
 	#shouldShowReactions(
@@ -1018,8 +1025,10 @@ export class WorkingStatus {
 	}
 
 	/** Deletes persisted status messages left by a previous process. */
-	async cleanupOrphans(): Promise<{ readonly deleted: number; readonly failed: number }> {
-		return await this.#statusMessages.cleanupOrphans();
+	async cleanupOrphans(options?: {
+		readonly liveConversations?: ReadonlySet<string>;
+	}): Promise<{ readonly deleted: number; readonly failed: number }> {
+		return await this.#statusMessages.cleanupOrphans(options);
 	}
 
 	async #retire(entry: PresenceEntry): Promise<void> {
@@ -1904,13 +1913,6 @@ export async function startDiscordAdapter(config: LoadedDiscordAdapterConfig): P
 					`Discord slash-command registration failed: ${error instanceof Error ? error.message : String(error)}`,
 				),
 			);
-		void status
-			.cleanupOrphans()
-			.catch((error: unknown) =>
-				console.error(
-					`Discord status message orphan cleanup failed: ${error instanceof Error ? error.message : String(error)}`,
-				),
-			);
 		void gateway.recoverMissedMessages();
 	});
 	console.log("Discord adapter starting.");
@@ -2249,6 +2251,8 @@ export class ReconnectingGateway {
 	#appOwnerIds: readonly string[] | undefined;
 	/** Set once a gateway connection has been established at least once. */
 	#everConnected = false;
+	/** Startup status reconciliation runs once on the first confirmed live connection. */
+	#statusOrphansReconciled = false;
 
 	constructor(
 		readonly socketPath: string,
@@ -2267,6 +2271,8 @@ export class ReconnectingGateway {
 		joinedThreadHistoryMaxBytes: number = JOINED_THREAD_HISTORY_CACHE_MAX_BYTES,
 		/** Injectable only so tests can hold a cursor write open across a connection replacement. */
 		readonly saveCursors: (path: string, state: RecoveryCursorState) => Promise<void> = saveRecoveryCursors,
+		/** Injectable only so tests can supply a fake gateway client across connect/reconnect. */
+		readonly connectClient?: (initial: boolean) => Promise<GajaewayClient>,
 	) {
 		this.#client = initialClient;
 		this.#joinedThreadHistory = new JoinedThreadHistoryCache(THREAD_ORIGIN_CACHE_LIMIT, joinedThreadHistoryMaxBytes);
@@ -2724,9 +2730,11 @@ export class ReconnectingGateway {
 						`gateway_socket_waiting client=adapter-discord path=${this.socketPath} attempt=${attempt} retry_in_ms=${delayMs} detail=${error instanceof Error ? error.message : String(error)}`,
 					),
 			};
-			const client = initial
-				? await GajaewayClient.connectSocketWithBackoff(this.socketPath, options)
-				: await GajaewayClient.connectSocket(this.socketPath, options);
+			const client = this.connectClient
+				? await this.connectClient(initial)
+				: initial
+					? await GajaewayClient.connectSocketWithBackoff(this.socketPath, options)
+					: await GajaewayClient.connectSocket(this.socketPath, options);
 			if (this.#client !== client) this.#resetGatewayPendingLegacyRoots();
 			this.#client = client;
 			this.#everConnected = true;
@@ -2747,6 +2755,11 @@ export class ReconnectingGateway {
 			);
 			this.#progressOff?.();
 			this.#progressOff = this.status ? subscribeDiscordProgress(client, this.status, console, this.typing) : undefined;
+			if (this.status && !this.#statusOrphansReconciled) {
+				// Reconcile only after an actual handshake succeeded and progress is
+				// subscribed; a failed initial connect retries and lands here later.
+				void this.#reconcileStatusOrphans(client);
+			}
 			console.log("Discord adapter connected to gateway.");
 			this.monitor(client);
 			// Queued edits first: a backfilled message must not overtake an edit
@@ -2755,6 +2768,40 @@ export class ReconnectingGateway {
 			void this.recoverMissedMessages();
 		} catch {
 			this.scheduleReconnect();
+		}
+	}
+
+	async #reconcileStatusOrphans(client: GajaewayClient): Promise<void> {
+		const status = this.status;
+		if (!status || this.#statusOrphansReconciled) return;
+		try {
+			const result = await client.request<{
+				activeTurns?: readonly { origin?: { platform?: string; conversationId?: string } }[];
+			}>("gateway.status");
+			// A reconnect replaced this connection while the query was in flight; the
+			// replacement connection owns reconciliation.
+			if (this.#client !== client) return;
+			let outcome: { readonly deleted: number; readonly failed: number };
+			if (Array.isArray(result?.activeTurns)) {
+				const liveConversations = new Set<string>();
+				for (const turn of result.activeTurns) {
+					if (turn.origin?.platform === "discord" && typeof turn.origin.conversationId === "string") {
+						liveConversations.add(turn.origin.conversationId);
+					}
+				}
+				outcome = await status.cleanupOrphans({ liveConversations });
+			} else {
+				// Older gateway without activeTurns: retain the deferred orphan window.
+				outcome = await status.cleanupOrphans();
+			}
+			if (this.#client !== client) return;
+			this.#statusOrphansReconciled = outcome.failed === 0;
+		} catch (error) {
+			if (this.#client === client) {
+				console.error(
+					`Discord status message orphan cleanup failed: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			}
 		}
 	}
 

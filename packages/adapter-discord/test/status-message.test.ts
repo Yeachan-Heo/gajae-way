@@ -7,6 +7,7 @@ import { DiscordAdapterStartupError, loadDiscordAdapterConfig } from "../src/con
 import {
 	type DiscordClientLike,
 	type GatewayClientLike,
+	ReconnectingGateway,
 	settleDiscordDelivery,
 	subscribeDiscordProgress,
 	WorkingStatus,
@@ -43,18 +44,31 @@ function progress(overrides: Partial<ChatProgressPayload> = {}): ChatProgressPay
 	};
 }
 
-function harness(options: { deleteFailures?: number; sendFailure?: boolean; sendFailures?: number } = {}) {
-	const payloads: Array<{ content: string; allowedMentions?: unknown }> = [];
+function harness(
+	options: {
+		deleteFailures?: number;
+		sendFailure?: boolean;
+		sendFailures?: number;
+		history?: readonly unknown[];
+		message?: { edit?: (payload: { content: string; allowedMentions?: unknown }) => Promise<unknown> };
+	} = {},
+) {
+	const payloads: Array<{ content: string; allowedMentions?: unknown; nonce?: string; enforceNonce?: boolean }> = [];
 	const sends: string[] = [];
 	const edits: string[] = [];
+	const editPayloads: Array<{ content: string; allowedMentions?: unknown }> = [];
 	const deletions: string[] = [];
 	const errors: string[] = [];
 	let deleteFailures = options.deleteFailures ?? 0;
 	let sendFailures = options.sendFailures ?? 0;
 	const message = {
 		id: "status-1",
-		edit: async (content: string) => {
-			edits.push(content);
+		author: { id: "bot-1", bot: true },
+		content: "",
+		edit: async (payload: { content: string; allowedMentions?: unknown }) => {
+			if (options.message?.edit) return await options.message.edit(payload);
+			edits.push(payload.content);
+			editPayloads.push(payload);
 		},
 		delete: async () => {
 			if (deleteFailures > 0) {
@@ -65,7 +79,7 @@ function harness(options: { deleteFailures?: number; sendFailure?: boolean; send
 		},
 	};
 	const channel = {
-		send: async (payload: { content: string; allowedMentions?: unknown }) => {
+		send: async (payload: { content: string; allowedMentions?: unknown; nonce?: string; enforceNonce?: boolean }) => {
 			if (options.sendFailure || sendFailures > 0) {
 				if (sendFailures > 0) sendFailures--;
 				throw new Error("send denied");
@@ -75,7 +89,10 @@ function harness(options: { deleteFailures?: number; sendFailure?: boolean; send
 			return message;
 		},
 		messages: {
-			fetch: async (id: string) => (id === "status-1" ? message : undefined),
+			fetch: async (target: string | { limit?: number }) => {
+				if (typeof target === "string") return target === "status-1" ? message : undefined;
+				return options.history ?? [];
+			},
 			delete: async (id: string) => {
 				if (deleteFailures > 0) {
 					deleteFailures--;
@@ -83,16 +100,19 @@ function harness(options: { deleteFailures?: number; sendFailure?: boolean; send
 				}
 				deletions.push(id);
 			},
-			edit: async (_id: string, payload: { content: string }) => {
+			edit: async (_id: string, payload: { content: string; allowedMentions?: unknown }) => {
+				if (options.message?.edit) return await options.message.edit(payload);
 				edits.push(payload.content);
+				editPayloads.push(payload);
 			},
 		},
 	};
 	const discord: DiscordClientLike = {
+		user: { id: "bot-1" },
 		channels: { fetch: async () => channel },
 	};
 	const log = { error: (line: string) => void errors.push(line) };
-	return { discord, channel, message, payloads, sends, edits, deletions, errors, log };
+	return { discord, channel, message, payloads, sends, edits, editPayloads, deletions, errors, log };
 }
 
 async function withTempHome<T>(fn: (home: string) => Promise<T>): Promise<T> {
@@ -686,11 +706,41 @@ test("missing statusMessageAllowed (older gateway) fails closed and never posts"
 	});
 });
 
-test("failed id persistence deletes the just-sent status message immediately", async () => {
+test("failed send-identity persistence blocks posting before any Discord send", async () => {
 	await withTempHome(async (home) => {
 		const storePath = join(home, "status-store-dir");
 		await mkdir(storePath);
 		const h = harness();
+		const status = new ActivityStatusMessage(
+			h.discord,
+			h.log,
+			Date.now,
+			{ enabled: true, delayMs: 1, editThrottleMs: 100, deleteRetries: 0 },
+			{},
+			storePath,
+		);
+		status.arm("channel-1");
+		await status.update(progress());
+		await eventually(() => h.errors.some((line) => line.includes("post failed")));
+		await status.drain();
+		expect(h.sends).toEqual([]);
+		expect(h.deletions).toEqual([]);
+	});
+});
+
+test("failed id persistence deletes the just-sent status message immediately", async () => {
+	await withTempHome(async (home) => {
+		const storePath = join(home, "status-messages.json");
+		const h = harness();
+		const originalSend = h.channel.send;
+		h.channel.send = async (payload) => {
+			const sent = await originalSend(payload);
+			// Replace the store file with a directory after the pending identity
+			// was durably written but before Discord's returned id is persisted.
+			await rm(storePath);
+			await mkdir(storePath);
+			return sent;
+		};
 		const status = new ActivityStatusMessage(
 			h.discord,
 			h.log,
@@ -710,9 +760,15 @@ test("failed id persistence deletes the just-sent status message immediately", a
 
 test("failed id persistence keeps the message for turn-end clear when immediate delete fails", async () => {
 	await withTempHome(async (home) => {
-		const storePath = join(home, "status-store-dir");
-		await mkdir(storePath);
+		const storePath = join(home, "status-messages.json");
 		const h = harness({ deleteFailures: 1 });
+		const originalSend = h.channel.send;
+		h.channel.send = async (payload) => {
+			const sent = await originalSend(payload);
+			await rm(storePath);
+			await mkdir(storePath);
+			return sent;
+		};
 		const status = new ActivityStatusMessage(
 			h.discord,
 			h.log,
@@ -892,9 +948,13 @@ test("failed status message delete retries, logs, and keeps the durable record",
 		expect(failing.deletions).toEqual([]);
 		expect(failing.errors.some((line) => line.includes("delete failed"))).toBe(true);
 		const retained = JSON.parse(await readFile(storePath, "utf8")) as {
-			messages: Record<string, { conversationId: string; channelId: string }>;
+			messages: Record<string, { conversationId: string; channelId: string; turnId?: string }>;
 		};
-		expect(retained.messages["status-1"]).toEqual({ conversationId: "channel-1", channelId: "channel-1" });
+		expect(retained.messages["status-1"]).toEqual({
+			conversationId: "channel-1",
+			channelId: "channel-1",
+			turnId: "turn-1",
+		});
 	});
 });
 
@@ -936,6 +996,7 @@ test("adapter startup orphan cleanup deletes persisted messages, retries failure
 			{ enabled: true, deleteRetries: 2, deleteRetryDelayMs: 1 },
 			{},
 			storePath,
+			{ orphanReconcileMs: 0 },
 		);
 		expect(await status.cleanupOrphans()).toEqual({ deleted: 1, failed: 0 });
 		expect(deleted).toEqual(["orphan-1"]);
@@ -972,6 +1033,7 @@ test("adapter startup orphan cleanup deletes persisted messages, retries failure
 			{ enabled: true, deleteRetries: 2, deleteRetryDelayMs: 1 },
 			{},
 			storePath,
+			{ orphanReconcileMs: 0 },
 		);
 		expect(await failingStatus.cleanupOrphans()).toEqual({ deleted: 0, failed: 1 });
 		expect(failingErrors.some((line) => line.includes("orphan cleanup failed"))).toBe(true);
@@ -1145,9 +1207,969 @@ test("orphan cleanup skips a status message still owned by a live entry and gone
 			{ enabled: true, deleteRetries: 2, deleteRetryDelayMs: 1 },
 			{},
 			storePath,
+			{ orphanReconcileMs: 0 },
 		);
 		expect(await goneStatus.cleanupOrphans()).toEqual({ deleted: 1, failed: 0 });
 		expect(errors).toEqual([]);
 		expect(JSON.parse(await readFile(storePath, "utf8"))).toEqual({ version: 1, messages: {} });
+	});
+});
+
+test("status message edits carry mention suppression on both edit paths", async () => {
+	await withTempHome(async (home) => {
+		const h = harness();
+		const status = new ActivityStatusMessage(
+			h.discord,
+			h.log,
+			Date.now,
+			{ enabled: true, delayMs: 1, editThrottleMs: 1, deleteRetries: 0 },
+			{},
+			join(home, "status-messages.json"),
+			{ botUserId: () => "bot-1" },
+		);
+		status.arm("channel-1", undefined, "turn-1");
+		await status.update(progress());
+		await eventually(() => h.sends.length === 1);
+		await Bun.sleep(2);
+		await status.update(
+			progress({ activity: { kind: "tool", label: "bash", detail: "Editing files", detailSource: "intent" } }),
+		);
+		await eventually(() => h.editPayloads.length === 1);
+		expect(h.editPayloads[0]).toEqual({
+			content: "Editing files · 1 min",
+			allowedMentions: { parse: [] },
+		});
+		await status.clear("channel-1");
+
+		// Channel-level messages.edit fallback after a restart reattaches a persisted id.
+		const storePath = join(home, "status-messages-fallback.json");
+		await writeFile(
+			storePath,
+			JSON.stringify({
+				version: 1,
+				messages: { "persisted-2": { conversationId: "channel-1", channelId: "channel-1", turnId: "turn-1" } },
+			}),
+		);
+		const editPayloads: Array<{ content: string; allowedMentions?: unknown }> = [];
+		const discord: DiscordClientLike = {
+			user: { id: "bot-1" },
+			channels: {
+				fetch: async () => ({
+					send: async () => ({ id: "unexpected" }),
+					messages: {
+						fetch: async (target: string | { limit?: number }) => (typeof target === "string" ? undefined : []),
+						edit: async (_id: string, payload: { content: string; allowedMentions?: unknown }) => {
+							editPayloads.push(payload);
+						},
+						delete: async () => {},
+					},
+				}),
+			},
+		};
+		const fallback = new ActivityStatusMessage(
+			discord,
+			{ error: () => {} },
+			Date.now,
+			{ enabled: true, delayMs: 1, editThrottleMs: 1, deleteRetries: 0 },
+			{},
+			storePath,
+			{ botUserId: () => "bot-1" },
+		);
+		await fallback.update(progress());
+		await eventually(() => editPayloads.length === 1);
+		expect(editPayloads[0]).toEqual({
+			content: "Running tests · 1 min",
+			allowedMentions: { parse: [] },
+		});
+		await fallback.clear("channel-1");
+	});
+});
+
+test("startup cleanup defers a persisted status so live progress reattaches it instead of deleting", async () => {
+	await withTempHome(async (home) => {
+		const storePath = join(home, "status-messages.json");
+		await writeFile(
+			storePath,
+			JSON.stringify({
+				version: 1,
+				messages: { "status-1": { conversationId: "channel-1", channelId: "channel-1", turnId: "turn-1" } },
+			}),
+		);
+		const h = harness();
+		const status = new ActivityStatusMessage(
+			h.discord,
+			h.log,
+			Date.now,
+			{ enabled: true, delayMs: 1, editThrottleMs: 1, deleteRetries: 0 },
+			{},
+			storePath,
+			{ botUserId: () => "bot-1", orphanReconcileMs: 40 },
+		);
+		expect(await status.cleanupOrphans()).toEqual({ deleted: 0, failed: 0 });
+		// A restarted adapter has empty memory while the gateway turn continues.
+		await status.update(progress({ turnId: "turn-1", activity: { kind: "thinking", label: "Planning" } }));
+		await eventually(() => h.editPayloads.length === 1);
+		expect(h.sends).toEqual([]);
+		expect(h.deletions).toEqual([]);
+		expect(h.edits).toEqual(["Planning · 1 min"]);
+		expect(h.editPayloads[0]?.allowedMentions).toEqual({ parse: [] });
+		// Grace expiry must not sweep the reattached live status message.
+		await status.drain();
+		expect(h.deletions).toEqual([]);
+		await status.clear("channel-1");
+		expect(h.deletions).toEqual(["status-1"]);
+	});
+});
+
+test("startup cleanup removes a persisted orphan after the reconcile window when no live progress adopts it", async () => {
+	await withTempHome(async (home) => {
+		const storePath = join(home, "status-messages.json");
+		await writeFile(
+			storePath,
+			JSON.stringify({
+				version: 1,
+				messages: { "orphan-1": { conversationId: "channel-1", channelId: "channel-1" } },
+			}),
+		);
+		const h = harness();
+		const status = new ActivityStatusMessage(
+			h.discord,
+			h.log,
+			Date.now,
+			{ enabled: true, delayMs: 1, editThrottleMs: 1, deleteRetries: 0 },
+			{},
+			storePath,
+			{ botUserId: () => "bot-1", orphanReconcileMs: 1 },
+		);
+		expect(await status.cleanupOrphans()).toEqual({ deleted: 0, failed: 0 });
+		await status.drain();
+		expect(h.deletions).toEqual(["orphan-1"]);
+		expect(JSON.parse(await readFile(storePath, "utf8"))).toEqual({ version: 1, messages: {} });
+	});
+});
+
+test("startup reconciliation discovers a bot-authored post accepted before the send id was persisted", async () => {
+	await withTempHome(async (home) => {
+		const storePath = join(home, "status-messages.json");
+		const nonce = "a".repeat(25);
+		await writeFile(
+			storePath,
+			JSON.stringify({
+				version: 1,
+				messages: {},
+				pending: {
+					[nonce]: {
+						conversationId: "channel-1",
+						channelId: "channel-1",
+						nonce,
+						content: "Running tests · 1 min",
+						createdAt: 10_000,
+						turnId: "turn-1",
+					},
+				},
+			}),
+		);
+		const h = harness({
+			history: [
+				{
+					id: "human-1",
+					author: { id: "human-1", bot: false },
+					content: "Running tests · 1 min",
+					createdAt: { getTime: () => 10_000 },
+				},
+				{
+					id: "status-1",
+					author: { id: "bot-1", bot: true },
+					content: "Running tests · 1 min",
+					nonce,
+					createdTimestamp: 10_000,
+				},
+			],
+		});
+		const status = new ActivityStatusMessage(
+			h.discord,
+			h.log,
+			Date.now,
+			{ enabled: true, delayMs: 1, editThrottleMs: 1, deleteRetries: 0 },
+			{},
+			storePath,
+			{ botUserId: () => "bot-1", orphanReconcileMs: 0 },
+		);
+		expect(await status.cleanupOrphans()).toEqual({ deleted: 1, failed: 0 });
+		expect(h.deletions).toEqual(["status-1"]);
+		expect(JSON.parse(await readFile(storePath, "utf8"))).toEqual({ version: 1, messages: {} });
+	});
+});
+
+test("startup reconciliation adopts a recovered post for a still-live turn from subsequent progress", async () => {
+	await withTempHome(async (home) => {
+		const storePath = join(home, "status-messages.json");
+		const nonce = "b".repeat(25);
+		await writeFile(
+			storePath,
+			JSON.stringify({
+				version: 1,
+				messages: {},
+				pending: {
+					[nonce]: {
+						conversationId: "channel-1",
+						channelId: "channel-1",
+						nonce,
+						content: "Running tests · 1 min",
+						createdAt: 10_000,
+						turnId: "turn-1",
+					},
+				},
+			}),
+		);
+		const h = harness({
+			history: [
+				{
+					id: "status-1",
+					author: { id: "bot-1", bot: true },
+					content: "Running tests · 1 min",
+					nonce,
+					createdTimestamp: 10_000,
+				},
+			],
+		});
+		const status = new ActivityStatusMessage(
+			h.discord,
+			h.log,
+			Date.now,
+			{ enabled: true, delayMs: 1, editThrottleMs: 1, deleteRetries: 0 },
+			{},
+			storePath,
+			{ botUserId: () => "bot-1", orphanReconcileMs: 50 },
+		);
+		expect(await status.cleanupOrphans()).toEqual({ deleted: 0, failed: 0 });
+		await status.update(progress({ activity: { kind: "thinking", label: "Planning" } }));
+		await eventually(() => h.editPayloads.length === 1);
+		expect(h.sends).toEqual([]);
+		expect(h.deletions).toEqual([]);
+		expect(h.edits).toEqual(["Planning · 1 min"]);
+		await status.drain();
+		expect(h.deletions).toEqual([]);
+		await status.clear("channel-1");
+		expect(h.deletions).toEqual(["status-1"]);
+	});
+});
+
+test("a lost send response reconciles and deletes the accepted post immediately", async () => {
+	await withTempHome(async (home) => {
+		const storePath = join(home, "status-messages.json");
+		const history: unknown[] = [];
+		const deletions: string[] = [];
+		const errors: string[] = [];
+		let sentNonce: string | undefined;
+		const discord: DiscordClientLike = {
+			user: { id: "bot-1" },
+			channels: {
+				fetch: async () => ({
+					send: async (payload: { content: string; nonce?: string }) => {
+						sentNonce = payload.nonce;
+						history.push({
+							id: "accepted-1",
+							author: { id: "bot-1", bot: true },
+							content: payload.content,
+							nonce: payload.nonce,
+							createdTimestamp: Date.now(),
+						});
+						throw new Error("socket reset after accept");
+					},
+					messages: {
+						fetch: async (target: string | { limit?: number }) => (typeof target === "string" ? undefined : history),
+						delete: async (id: string) => void deletions.push(id),
+						edit: async () => {},
+					},
+				}),
+			},
+		};
+		const status = new ActivityStatusMessage(
+			discord,
+			{ error: (line: string) => void errors.push(line) },
+			Date.now,
+			{ enabled: true, delayMs: 1, editThrottleMs: 100, deleteRetries: 0 },
+			{},
+			storePath,
+			{ botUserId: () => "bot-1" },
+		);
+		status.arm("channel-1");
+		await status.update(progress());
+		await eventually(() => errors.some((line) => line.includes("post failed")));
+		expect(sentNonce).toHaveLength(25);
+		expect(deletions).toEqual(["accepted-1"]);
+		await status.drain();
+		expect(JSON.parse(await readFile(storePath, "utf8"))).toEqual({ version: 1, messages: {} });
+	});
+});
+
+test("pending reconciliation rejects a mismatched nonce and retains the pending identity", async () => {
+	await withTempHome(async (home) => {
+		const storePath = join(home, "status-messages.json");
+		const now = Date.now();
+		const pending = {
+			conversationId: "channel-1",
+			channelId: "channel-1",
+			nonce: "a".repeat(25),
+			content: "Running tests · 1 min",
+			createdAt: now,
+		};
+		await writeFile(storePath, JSON.stringify({ version: 1, messages: {}, pending: { [pending.nonce]: pending } }));
+		const h = harness({
+			history: [
+				{
+					id: "status-1",
+					author: { id: "bot-1", bot: true },
+					content: "Running tests · 1 min",
+					nonce: "b".repeat(25),
+					createdTimestamp: now,
+				},
+			],
+		});
+		const status = new ActivityStatusMessage(
+			h.discord,
+			h.log,
+			Date.now,
+			{ enabled: true, delayMs: 1, editThrottleMs: 1, deleteRetries: 0 },
+			{},
+			storePath,
+			{ botUserId: () => "bot-1", orphanReconcileMs: 0 },
+		);
+		expect(await status.cleanupOrphans()).toEqual({ deleted: 0, failed: 0 });
+		expect(h.deletions).toEqual([]);
+		const retained = JSON.parse(await readFile(storePath, "utf8")) as { pending?: Record<string, unknown> };
+		expect(retained.pending?.[pending.nonce]).toEqual(pending);
+	});
+});
+
+test("pending content fallback rejects human authors when no bot id is known", async () => {
+	await withTempHome(async (home) => {
+		const storePath = join(home, "status-messages.json");
+		const now = Date.now();
+		const pending = {
+			conversationId: "channel-1",
+			channelId: "channel-1",
+			nonce: "c".repeat(25),
+			content: "Running tests · 1 min",
+			createdAt: now,
+		};
+		await writeFile(storePath, JSON.stringify({ version: 1, messages: {}, pending: { [pending.nonce]: pending } }));
+		const h = harness({
+			history: [
+				{
+					id: "human-1",
+					author: { id: "human-1", bot: false },
+					content: "Running tests · 1 min",
+					createdTimestamp: now,
+				},
+			],
+		});
+		h.discord.user = undefined;
+		const status = new ActivityStatusMessage(
+			h.discord,
+			h.log,
+			Date.now,
+			{ enabled: true, delayMs: 1, editThrottleMs: 1, deleteRetries: 0 },
+			{},
+			storePath,
+			{ orphanReconcileMs: 0 },
+		);
+		expect(await status.cleanupOrphans()).toEqual({ deleted: 0, failed: 0 });
+		expect(h.deletions).toEqual([]);
+		const retained = JSON.parse(await readFile(storePath, "utf8")) as { pending?: Record<string, unknown> };
+		expect(retained.pending?.[pending.nonce]).toEqual(pending);
+	});
+});
+
+test("unmatched pending sends age out after the reconciliation window", async () => {
+	await withTempHome(async (home) => {
+		const storePath = join(home, "status-messages.json");
+		const oldNonce = "d".repeat(25);
+		await writeFile(
+			storePath,
+			JSON.stringify({
+				version: 1,
+				messages: {},
+				pending: {
+					[oldNonce]: {
+						conversationId: "channel-1",
+						channelId: "channel-1",
+						nonce: oldNonce,
+						content: "Running tests · 1 min",
+						createdAt: 1_000,
+					},
+				},
+			}),
+		);
+		const h = harness({ history: [] });
+		const status = new ActivityStatusMessage(
+			h.discord,
+			h.log,
+			() => 1_000 + 24 * 60 * 60 * 1000,
+			{ enabled: true, delayMs: 1, editThrottleMs: 1, deleteRetries: 0 },
+			{},
+			storePath,
+			{ botUserId: () => "bot-1", orphanReconcileMs: 0 },
+		);
+		expect(await status.cleanupOrphans()).toEqual({ deleted: 0, failed: 0 });
+		expect(JSON.parse(await readFile(storePath, "utf8"))).toEqual({ version: 1, messages: {} });
+	});
+});
+
+test("an unmatched lost send response retains the pending identity for bounded retry", async () => {
+	await withTempHome(async (home) => {
+		const storePath = join(home, "status-messages.json");
+		const h = harness({ sendFailure: true, history: [] });
+		const status = new ActivityStatusMessage(
+			h.discord,
+			h.log,
+			Date.now,
+			{ enabled: true, delayMs: 1, editThrottleMs: 100, deleteRetries: 0 },
+			{},
+			storePath,
+			{ botUserId: () => "bot-1" },
+		);
+		status.arm("channel-1");
+		await status.update(progress());
+		await eventually(() => h.errors.some((line) => line.includes("post failed")));
+		await status.drain();
+		const retained = JSON.parse(await readFile(storePath, "utf8")) as { pending?: Record<string, unknown> };
+		expect(Object.keys(retained.pending ?? {})).toHaveLength(1);
+		expect(h.deletions).toEqual([]);
+	});
+});
+
+test("orphan sweep aborts deletion when live progress claims the persisted status mid-fetch", async () => {
+	await withTempHome(async (home) => {
+		const storePath = join(home, "status-messages.json");
+		await writeFile(
+			storePath,
+			JSON.stringify({
+				version: 1,
+				messages: { "status-1": { conversationId: "channel-1", channelId: "channel-1" } },
+			}),
+		);
+		let releaseDeleteFetch!: () => void;
+		const deleteFetchGate = new Promise<void>((resolve) => {
+			releaseDeleteFetch = resolve;
+		});
+		let fetchCount = 0;
+		let deleteFetchStarted = false;
+		const edits: string[] = [];
+		const deletions: string[] = [];
+		const message = {
+			id: "status-1",
+			author: { id: "bot-1", bot: true },
+			content: "",
+			edit: async (payload: { content: string }) => {
+				edits.push(payload.content);
+			},
+			delete: async () => void deletions.push("status-1"),
+		};
+		const channel = {
+			send: async () => ({ id: "unexpected" }),
+			messages: {
+				fetch: async (target: string | { limit?: number }) => (typeof target === "string" ? message : []),
+				edit: async () => {},
+				delete: async () => void deletions.push("status-1"),
+			},
+		};
+		const discord: DiscordClientLike = {
+			user: { id: "bot-1" },
+			channels: {
+				fetch: async () => {
+					fetchCount++;
+					if (fetchCount === 1) {
+						deleteFetchStarted = true;
+						await deleteFetchGate;
+					}
+					return channel;
+				},
+			},
+		};
+		const status = new ActivityStatusMessage(
+			discord,
+			{ error: () => {} },
+			Date.now,
+			{ enabled: true, delayMs: 1, editThrottleMs: 1, deleteRetries: 0 },
+			{},
+			storePath,
+			{ botUserId: () => "bot-1", orphanReconcileMs: 1 },
+		);
+		expect(await status.cleanupOrphans()).toEqual({ deleted: 0, failed: 0 });
+		await eventually(() => deleteFetchStarted);
+		// Live progress claims the conversation synchronously, then adopts the
+		// persisted message while the sweep is waiting on Discord's channel fetch.
+		await status.update(progress({ activity: { kind: "thinking", label: "Planning" } }));
+		expect(edits).toEqual(["Planning · 1 min"]);
+		releaseDeleteFetch();
+		await status.drain();
+		expect(deletions).toEqual([]);
+		expect(
+			(JSON.parse(await readFile(storePath, "utf8")) as { messages?: Record<string, unknown> }).messages,
+		).toHaveProperty("status-1");
+		await status.clear("channel-1");
+		expect(deletions).toEqual(["status-1"]);
+	});
+});
+
+test("final progress clears a persisted status even when the restarted adapter never adopted it", async () => {
+	await withTempHome(async (home) => {
+		const storePath = join(home, "status-messages.json");
+		await writeFile(
+			storePath,
+			JSON.stringify({
+				version: 1,
+				messages: { "status-1": { conversationId: "channel-1", channelId: "channel-1", turnId: "turn-1" } },
+			}),
+		);
+		const { discord, deletions } = harness();
+		const status = new WorkingStatus(
+			discord,
+			{ error: () => {} },
+			() => ({ id: "bot-1" }),
+			Date.now,
+			"off",
+			{},
+			{ enabled: true, delayMs: 1, editThrottleMs: 1, deleteRetries: 0 },
+			storePath,
+		);
+		let emit: ((payload: ChatProgressPayload) => void) | undefined;
+		const gateway: GatewayClientLike = {
+			request: async <T>() => ({}) as T,
+			onChatMessage: () => () => {},
+			onChatProgress: (handler) => {
+				emit = handler;
+				return () => {};
+			},
+		};
+		subscribeDiscordProgress(gateway, status, { error: () => {} });
+		emit?.(progress({ final: true }));
+		await eventually(() => deletions.length === 1);
+		expect(deletions).toEqual(["status-1"]);
+		expect(JSON.parse(await readFile(storePath, "utf8"))).toEqual({ version: 1, messages: {} });
+	});
+});
+
+test("ReconnectingGateway reconciles persisted statuses from gateway activeTurns after subscribing to progress", async () => {
+	await withTempHome(async (home) => {
+		const storePath = join(home, "status-messages.json");
+		await writeFile(
+			storePath,
+			JSON.stringify({
+				version: 1,
+				messages: {
+					"live-1": { conversationId: "channel-live", channelId: "channel-live" },
+					"dead-1": { conversationId: "channel-dead", channelId: "channel-dead" },
+				},
+			}),
+		);
+		const h = harness();
+		const status = new WorkingStatus(
+			h.discord,
+			h.log,
+			() => ({ id: "bot-1" }),
+			Date.now,
+			"off",
+			{},
+			{ enabled: true, delayMs: 1, editThrottleMs: 1, deleteRetries: 0 },
+			storePath,
+		);
+		const events: string[] = [];
+		const client = {
+			negotiatedCapabilities: [],
+			request: async (verb: string) => {
+				events.push(`request:${verb}`);
+				if (verb === "gateway.status") {
+					return {
+						activeTurns: [
+							{
+								turnId: "turn-1",
+								origin: { platform: "discord", kind: "channel", conversationId: "channel-live" },
+							},
+							{
+								turnId: "turn-2",
+								origin: { platform: "slack", kind: "channel", conversationId: "channel-slack" },
+							},
+						],
+					};
+				}
+				return {};
+			},
+			onChatMessage: () => {
+				events.push("chatMessage");
+				return () => {};
+			},
+			onChatProgress: () => {
+				events.push("chatProgress");
+				return () => {};
+			},
+		};
+		const gateway = new ReconnectingGateway(
+			join(home, "unused.sock"),
+			h.discord,
+			{ tokenFile: "token", token: "redacted", configPath: "config", channels: {} } as never,
+			undefined,
+			status,
+			join(home, "recovery-cursor.json"),
+			() => ({ id: "bot-1" }),
+			undefined,
+			async () => {},
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			async () => client as never,
+		);
+		await gateway.connect();
+		await eventually(() => h.deletions.includes("dead-1"));
+		expect(events.indexOf("chatProgress")).toBeGreaterThanOrEqual(0);
+		expect(events.indexOf("chatProgress")).toBeLessThan(events.indexOf("request:gateway.status"));
+		expect(h.deletions).toEqual(["dead-1"]);
+		const retained = JSON.parse(await readFile(storePath, "utf8")) as { messages?: Record<string, unknown> };
+		expect(Object.keys(retained.messages ?? {})).toEqual(["live-1"]);
+	});
+});
+
+test("ReconnectingGateway does not clean statuses on a failed initial connect and retries on reconnect", async () => {
+	await withTempHome(async (home) => {
+		const storePath = join(home, "status-messages.json");
+		await writeFile(
+			storePath,
+			JSON.stringify({
+				version: 1,
+				messages: { "dead-1": { conversationId: "channel-dead", channelId: "channel-dead" } },
+			}),
+		);
+		const h = harness();
+		const status = new WorkingStatus(
+			h.discord,
+			h.log,
+			() => ({ id: "bot-1" }),
+			Date.now,
+			"off",
+			{},
+			{ enabled: true, delayMs: 1, editThrottleMs: 1, deleteRetries: 0 },
+			storePath,
+		);
+		const statusRequests: string[] = [];
+		const goodClient = {
+			negotiatedCapabilities: [],
+			request: async (verb: string) => {
+				statusRequests.push(verb);
+				if (verb === "gateway.status") return { activeTurns: [] };
+				return {};
+			},
+			onChatMessage: () => () => {},
+			onChatProgress: () => () => {},
+		};
+		let attempts = 0;
+		const gateway = new ReconnectingGateway(
+			join(home, "unused.sock"),
+			h.discord,
+			{ tokenFile: "token", token: "redacted", configPath: "config", channels: {} } as never,
+			undefined,
+			status,
+			join(home, "recovery-cursor.json"),
+			() => ({ id: "bot-1" }),
+			undefined,
+			async () => {},
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			async () => {
+				attempts++;
+				if (attempts === 1) throw new Error("initial handshake failed");
+				return goodClient as never;
+			},
+		);
+		await gateway.connect();
+		await Bun.sleep(10);
+		expect(statusRequests).toEqual([]);
+		expect(h.deletions).toEqual([]);
+		// The failed handshake schedules its own reconnect, which retries cleanup.
+		await eventually(() => h.deletions.includes("dead-1"), 2_500);
+		expect(attempts).toBeGreaterThanOrEqual(2);
+		expect(statusRequests).toContain("gateway.status");
+	});
+});
+
+test("ReconnectingGateway retries orphan reconciliation after a failed gateway.status call on the next connect", async () => {
+	await withTempHome(async (home) => {
+		const storePath = join(home, "status-messages.json");
+		await writeFile(
+			storePath,
+			JSON.stringify({
+				version: 1,
+				messages: { "dead-1": { conversationId: "channel-dead", channelId: "channel-dead" } },
+			}),
+		);
+		const h = harness();
+		const status = new WorkingStatus(
+			h.discord,
+			h.log,
+			() => ({ id: "bot-1" }),
+			Date.now,
+			"off",
+			{},
+			{ enabled: true, delayMs: 1, editThrottleMs: 1, deleteRetries: 0 },
+			storePath,
+		);
+		const statusCalls: string[] = [];
+		const failingClient = {
+			negotiatedCapabilities: [],
+			request: async (verb: string) => {
+				if (verb === "gateway.status") {
+					statusCalls.push("failing");
+					throw new Error("status unavailable");
+				}
+				return {};
+			},
+			onChatMessage: () => () => {},
+			onChatProgress: () => () => {},
+		};
+		const goodClient = {
+			negotiatedCapabilities: [],
+			request: async (verb: string) => {
+				if (verb === "gateway.status") {
+					statusCalls.push("good");
+					return { activeTurns: [] };
+				}
+				return {};
+			},
+			onChatMessage: () => () => {},
+			onChatProgress: () => () => {},
+		};
+		let attempt = 0;
+		const gateway = new ReconnectingGateway(
+			join(home, "unused.sock"),
+			h.discord,
+			{ tokenFile: "token", token: "redacted", configPath: "config", channels: {} } as never,
+			undefined,
+			status,
+			join(home, "recovery-cursor.json"),
+			() => ({ id: "bot-1" }),
+			undefined,
+			async () => {},
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			async () => (++attempt === 1 ? failingClient : goodClient) as never,
+		);
+		const originalConsoleError = console.error;
+		console.error = () => {};
+		try {
+			await gateway.connect();
+			await eventually(() => statusCalls.includes("failing"));
+			await Bun.sleep(10);
+			expect(h.deletions).toEqual([]);
+			await gateway.connect();
+			await eventually(() => h.deletions.includes("dead-1"));
+			expect(statusCalls).toEqual(["failing", "good"]);
+		} finally {
+			console.error = originalConsoleError;
+		}
+	});
+});
+
+test("ReconnectingGateway falls back to deferred orphan cleanup for an older gateway without activeTurns", async () => {
+	await withTempHome(async (home) => {
+		const storePath = join(home, "status-messages.json");
+		await writeFile(
+			storePath,
+			JSON.stringify({
+				version: 1,
+				messages: { "dead-1": { conversationId: "channel-dead", channelId: "channel-dead" } },
+			}),
+		);
+		const h = harness();
+		const status = new WorkingStatus(
+			h.discord,
+			h.log,
+			() => ({ id: "bot-1" }),
+			Date.now,
+			"off",
+			{},
+			{ enabled: true, delayMs: 1, editThrottleMs: 1, deleteRetries: 0 },
+			storePath,
+			undefined,
+			{ orphanReconcileMs: 20 },
+		);
+		const client = {
+			negotiatedCapabilities: [],
+			request: async (verb: string) => {
+				if (verb === "gateway.status") return {};
+				return {};
+			},
+			onChatMessage: () => () => {},
+			onChatProgress: () => () => {},
+		};
+		const gateway = new ReconnectingGateway(
+			join(home, "unused.sock"),
+			h.discord,
+			{ tokenFile: "token", token: "redacted", configPath: "config", channels: {} } as never,
+			undefined,
+			status,
+			join(home, "recovery-cursor.json"),
+			() => ({ id: "bot-1" }),
+			undefined,
+			async () => {},
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			async () => client as never,
+		);
+		await gateway.connect();
+		await eventually(() => h.deletions.includes("dead-1"), 2_000);
+		expect(h.deletions).toEqual(["dead-1"]);
+	});
+});
+
+test("final clear during persisted adoption does not install a deleted status entry", async () => {
+	await withTempHome(async (home) => {
+		const storePath = join(home, "status-messages.json");
+		await writeFile(
+			storePath,
+			JSON.stringify({
+				version: 1,
+				messages: { "status-1": { conversationId: "channel-1", channelId: "channel-1", turnId: "turn-1" } },
+			}),
+		);
+		const h = harness();
+		const status = new ActivityStatusMessage(
+			h.discord,
+			h.log,
+			Date.now,
+			{ enabled: true, delayMs: 1, editThrottleMs: 1, deleteRetries: 0 },
+			{},
+			storePath,
+			{ botUserId: () => "bot-1" },
+		);
+		const update = status.update(progress({ turnId: "turn-1" }));
+		const clear = status.clear("channel-1");
+		await Promise.all([update, clear]);
+		await status.drain();
+		expect(h.deletions).toEqual(["status-1"]);
+		expect(h.editPayloads).toEqual([]);
+		expect(JSON.parse(await readFile(storePath, "utf8"))).toEqual({ version: 1, messages: {} });
+	});
+});
+
+test("scan-failed pending reconciliation retains fresh records and expires old ones", async () => {
+	await withTempHome(async (home) => {
+		const storePath = join(home, "status-messages.json");
+		const nonce = "e".repeat(25);
+		const fresh = {
+			conversationId: "channel-1",
+			channelId: "channel-1",
+			nonce,
+			content: "Running tests · 1 min",
+			createdAt: Date.now(),
+		};
+		await writeFile(storePath, JSON.stringify({ version: 1, messages: {}, pending: { [nonce]: fresh } }));
+		const unreadable: DiscordClientLike = {
+			user: { id: "bot-1" },
+			channels: {
+				fetch: async () => {
+					throw new Error("channel unavailable");
+				},
+			},
+		};
+		const status = new ActivityStatusMessage(
+			unreadable,
+			{ error: () => {} },
+			Date.now,
+			{ enabled: true, delayMs: 1, editThrottleMs: 1, deleteRetries: 0 },
+			{},
+			storePath,
+			{ botUserId: () => "bot-1", orphanReconcileMs: 0 },
+		);
+		expect(await status.cleanupOrphans()).toEqual({ deleted: 0, failed: 0 });
+		const retained = JSON.parse(await readFile(storePath, "utf8")) as { pending?: Record<string, unknown> };
+		expect(retained.pending?.[nonce]).toEqual(fresh);
+
+		const oldNonce = "f".repeat(25);
+		await writeFile(
+			storePath,
+			JSON.stringify({
+				version: 1,
+				messages: {},
+				pending: {
+					[oldNonce]: {
+						conversationId: "channel-1",
+						channelId: "channel-1",
+						nonce: oldNonce,
+						content: "Running tests · 1 min",
+						createdAt: 1_000,
+					},
+				},
+			}),
+		);
+		const oldStatus = new ActivityStatusMessage(
+			unreadable,
+			{ error: () => {} },
+			() => 1_000 + 24 * 60 * 60 * 1000,
+			{ enabled: true, delayMs: 1, editThrottleMs: 1, deleteRetries: 0 },
+			{},
+			storePath,
+			{ botUserId: () => "bot-1", orphanReconcileMs: 0 },
+		);
+		expect(await oldStatus.cleanupOrphans()).toEqual({ deleted: 0, failed: 0 });
+		expect(JSON.parse(await readFile(storePath, "utf8"))).toEqual({ version: 1, messages: {} });
+	});
+});
+
+test("concurrent status posts in different conversations keep both persisted records", async () => {
+	await withTempHome(async (home) => {
+		const storePath = join(home, "status-messages.json");
+		const discord: DiscordClientLike = {
+			user: { id: "bot-1" },
+			channels: {
+				fetch: async (channelId: string) => ({
+					send: async () => ({
+						id: `msg-${channelId}`,
+						edit: async () => {},
+						delete: async () => {},
+					}),
+				}),
+			},
+		};
+		const status = new ActivityStatusMessage(
+			discord,
+			{ error: () => {} },
+			Date.now,
+			{ enabled: true, delayMs: 0, editThrottleMs: 100, deleteRetries: 0 },
+			{},
+			storePath,
+			{ botUserId: () => "bot-1" },
+		);
+		for (const conversationId of ["channel-a", "channel-b"]) {
+			status.arm(conversationId, undefined, `turn-${conversationId}`);
+		}
+		await Promise.all([
+			status.update(
+				progress({
+					turnId: "turn-channel-a",
+					origin: { platform: "discord", kind: "channel", conversationId: "channel-a" },
+				}),
+			),
+			status.update(
+				progress({
+					turnId: "turn-channel-b",
+					origin: { platform: "discord", kind: "channel", conversationId: "channel-b" },
+				}),
+			),
+		]);
+		await status.drain();
+		const stored = JSON.parse(await readFile(storePath, "utf8")) as { messages?: Record<string, unknown> };
+		expect(Object.keys(stored.messages ?? {}).sort()).toEqual(["msg-channel-a", "msg-channel-b"]);
 	});
 });
