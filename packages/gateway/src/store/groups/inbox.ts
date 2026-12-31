@@ -118,6 +118,7 @@ export const CONVERSATION_CONTEXT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 export const HISTORY_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 export const RETENTION_BATCH_ROWS = 500;
 const CHAT_DECLINED_RECEIPT_PREFIX = "chat-declined:";
+const CHAT_GATE_PENDING_PREFIX = "chat-gate-pending:";
 
 function parseChatDeclinedReceipt(
 	raw: string | undefined,
@@ -243,32 +244,76 @@ export class InboxGroup {
 		);
 	}
 
+	/**
+	 * Fail-closed per-message marker persisted before awaiting the pre-turn gate for
+	 * an engaged image. Replay must not promote the id until the gate decision is
+	 * durably settled by the admission transaction or a decline receipt.
+	 */
+	chatGatePending(platform: string, messageId: string): boolean {
+		return this.#core.metaGet(`${CHAT_GATE_PENDING_PREFIX}${platform}:${messageId}`) !== undefined;
+	}
+
+	recordChatGatePending(platform: string, messageId: string, originKey: string, now = Date.now()): void {
+		this.#core.metaSet(
+			`${CHAT_GATE_PENDING_PREFIX}${platform}:${messageId}`,
+			JSON.stringify({ originKey, recordedAt: now }),
+		);
+	}
+
+	clearChatGatePending(platform: string, messageId: string): void {
+		this.#core.metaDelete(`${CHAT_GATE_PENDING_PREFIX}${platform}:${messageId}`);
+	}
+
+	/**
+	 * Whether a platform message id already has a conversation-context row but no
+	 * authoritative accepted or declined disposition. Base-era declined messages left
+	 * exactly this state when their acknowledgement was lost, and an accepted request
+	 * interrupted before admission can look identical, so replayed messages must fence
+	 * instead of promoting it.
+	 */
+	legacyContextOnlyMessage(platform: string, messageId: string): boolean {
+		return (
+			this.#db
+				.prepare("SELECT 1 FROM conversation_context WHERE message_id = ? AND origin_key LIKE ? LIMIT 1")
+				.get(messageId, `${platform}/%`) !== null
+		);
+	}
+
 	sweepChatDeclinedReceipts(cutoffIso: string, batch: number): { readonly removed: number; readonly more: boolean } {
 		const cutoff = Date.parse(cutoffIso);
 		if (!Number.isFinite(cutoff) || batch <= 0) return { removed: 0, more: false };
-		// The JSON predicate runs in SQL so receipt-key discovery is bounded by the
-		// batch instead of materializing the whole chat-declined key range every sweep.
-		const rows = this.#db
-			.prepare(
-				`SELECT key FROM meta
-				WHERE key >= ? AND key < ?
-					AND CASE WHEN json_valid(value) THEN
-						CASE WHEN json_type(value, '$.originKey') = 'text'
-							AND json_type(value, '$.recordedAt') IN ('integer', 'real')
-						THEN json_extract(value, '$.recordedAt') END
-					END < ?
-				ORDER BY key LIMIT ?`,
-			)
-			.all(CHAT_DECLINED_RECEIPT_PREFIX, "chat-declined;", cutoff, batch + 1) as Array<{ key: string }>;
-		let removed = 0;
-		for (const { key } of rows) {
-			if (removed >= batch) break;
-			const receipt = parseChatDeclinedReceipt(this.#core.metaGet(key));
-			if (receipt === undefined || receipt.recordedAt >= cutoff) continue;
-			this.#core.metaDelete(key);
-			removed++;
-		}
-		return { removed, more: rows.length > batch };
+		// The JSON predicate runs in SQL so key discovery is bounded by the batch instead
+		// of materializing the whole key range every sweep, for both decline receipts and
+		// unresolved pending-gate markers.
+		const sweepRange = (start: string, end: string, limit: number) => {
+			const rows = this.#db
+				.prepare(
+					`SELECT key FROM meta
+					WHERE key >= ? AND key < ?
+						AND CASE WHEN json_valid(value) THEN
+							CASE WHEN json_type(value, '$.originKey') = 'text'
+								AND json_type(value, '$.recordedAt') IN ('integer', 'real')
+							THEN json_extract(value, '$.recordedAt') END
+						END < ?
+					ORDER BY key LIMIT ?`,
+				)
+				.all(start, end, cutoff, limit + 1) as Array<{ key: string }>;
+			let removed = 0;
+			for (const { key } of rows) {
+				if (removed >= limit) break;
+				const parsed = parseChatDeclinedReceipt(this.#core.metaGet(key));
+				if (parsed === undefined || parsed.recordedAt >= cutoff) continue;
+				this.#core.metaDelete(key);
+				removed++;
+			}
+			return { removed, more: rows.length > limit };
+		};
+		const declined = sweepRange(CHAT_DECLINED_RECEIPT_PREFIX, "chat-declined;", batch);
+		const pending =
+			declined.removed < batch
+				? sweepRange(CHAT_GATE_PENDING_PREFIX, "chat-gate-pending;", batch - declined.removed)
+				: { removed: 0, more: false };
+		return { removed: declined.removed + pending.removed, more: declined.more || pending.more };
 	}
 
 	slackSweptOrigin(messageId: string): string | undefined {

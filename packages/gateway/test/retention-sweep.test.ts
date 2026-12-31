@@ -361,6 +361,24 @@ test("retention receipt cleanup reports continuation and bounds key discovery", 
 	});
 });
 
+test("retention receipt cleanup sweeps stale pending gate markers", async () => {
+	await withDb((database) => {
+		const oldAt = NOW.getTime() - HISTORY_RETENTION_MS - 86_400_000;
+		database.inbox.recordChatGatePending("discord", "old-gate", "discord/channel/chan-1", oldAt);
+		database.inbox.recordChatGatePending(
+			"discord",
+			"recent-gate",
+			"discord/channel/chan-1",
+			NOW.getTime() - 86_400_000,
+		);
+		expect(database.inbox.chatGatePending("discord", "old-gate")).toBe(true);
+		expect(database.inbox.chatGatePending("discord", "recent-gate")).toBe(true);
+		database.sweep(NOW, 500);
+		expect(database.inbox.chatGatePending("discord", "old-gate")).toBe(false);
+		expect(database.inbox.chatGatePending("discord", "recent-gate")).toBe(true);
+	});
+});
+
 test("authored-note digest returns newest notes that actually have output", async () => {
 	await withDb((database, raw) => {
 		for (const [id, at] of [

@@ -198,6 +198,7 @@ async function startDeliveryServer(
 		send?: ReturnType<typeof sessionPortFromResponder>["send"];
 		serviceTier?: GatewayConfig["serviceTier"];
 		setServiceTier?: ReturnType<typeof sessionPortFromResponder>["setServiceTier"];
+		adapterPlatform?: string;
 	} = {},
 ) {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-delivery-server-"));
@@ -232,7 +233,14 @@ async function startDeliveryServer(
 			: { deliverySweepIntervalMs: options.deliverySweepIntervalMs }),
 	});
 	const client = await connect(config.socketPath);
-	client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+	client.send({
+		v: "0.1",
+		type: "hello",
+		payload: {
+			supportedVersions: ["0.1"],
+			...(options.adapterPlatform ? { adapter: { platform: options.adapterPlatform } } : {}),
+		},
+	});
 	await waitFor(client.frames, 1);
 	return { client, config, database, sessionPort };
 }
@@ -516,7 +524,7 @@ test("chat.send validates image inputs before acceptance and rejects images atta
 });
 
 test("Discord recovery cannot replay an answered mention after inbound retention (#962)", async () => {
-	const { client, database, sessionPort } = await startDeliveryServer();
+	const { client, database, sessionPort } = await startDeliveryServer({ adapterPlatform: "discord" });
 	const origin = { platform: "discord", kind: "dm", conversationId: "962", peerId: "owner" } as const;
 	const key = originKey(origin);
 	const engagement = { mentioned: true, group: false, authorId: "owner" };
@@ -712,7 +720,7 @@ test("Discord parent recovery after retention preserves legacy thread starter id
 });
 
 test("chat.send persists and rehydrates only trigger images, supports image-only turns, and guards duplicates and edits", async () => {
-	const { client, database, sessionPort } = await startDeliveryServer();
+	const { client, database, sessionPort } = await startDeliveryServer({ adapterPlatform: "discord" });
 	const image = await makePromptImage();
 	const otherImage = await makePromptImage(OTHER_PROMPT_PNG);
 	expect(otherImage.data).not.toBe(image.data);
@@ -814,6 +822,7 @@ test("chat.send persists and rehydrates only trigger images, supports image-only
 test("declined image messages remain text context without durable image payloads", async () => {
 	const { client, database, sessionPort } = await startDeliveryServer({
 		ownerTarget: { origin: { platform: "discord", kind: "dm", conversationId: "owner", peerId: "owner" } },
+		adapterPlatform: "discord",
 	});
 	const image = await makePromptImage();
 	const origin = { platform: "discord", kind: "channel", conversationId: "declined-image" } as const;
@@ -2140,6 +2149,49 @@ test("chat.send cannot persist a declined receipt for an origin outside the conn
 		sessionClient.close();
 		adapterClient.close();
 	}
+});
+
+test("tokenless untyped callers cannot persist non-loopback decline receipts", async () => {
+	const f = await workSocketFixture();
+	const origin = { platform: "discord", kind: "channel", conversationId: "untyped-receipt" } as const;
+	const key = originKey(origin);
+	let sequence = 0;
+	const request = async (verb: string, params: unknown) => {
+		const id = `untyped-receipt-${sequence++}`;
+		f.client.send({ v: "0.1", type: "request", id, verb, params });
+		await waitFrame(f.client.frames, id);
+		return f.client.frames.find((frame) => frame.id === id);
+	};
+	const contextOnlyMessage = "100000000000000031";
+	const contextOnly = await request("chat.send", {
+		origin,
+		messageId: contextOnlyMessage,
+		text: "untyped context",
+		engagement: { mentioned: true, group: true, authorId: "human", contextOnly: true },
+	});
+	expect(contextOnly).toMatchObject({ error: { code: "unauthorized" } });
+	expect(f.database.inbox.chatDeclinedReceipt("discord", contextOnlyMessage)).toBeUndefined();
+	expect(f.database.inbox.contextRowByMessage(key, contextOnlyMessage)).toBeUndefined();
+	expect(f.database.inbox.inboundEvidence("discord", [contextOnlyMessage])).toEqual({
+		acceptedMessageIds: [],
+		declinedMessageIds: [],
+	});
+	const imageMessage = "100000000000000032";
+	const image = await makePromptImage();
+	const imageReplay = await request("chat.send", {
+		origin,
+		messageId: imageMessage,
+		text: "untyped image",
+		images: [image],
+		engagement: { mentioned: false, group: true, authorId: "human" },
+	});
+	expect(imageReplay).toMatchObject({ error: { code: "unauthorized" } });
+	expect(f.database.inbox.chatDeclinedReceipt("discord", imageMessage)).toBeUndefined();
+	expect(f.database.inbox.contextRowByMessage(key, imageMessage)).toBeUndefined();
+	expect(f.database.inbox.inboundEvidence("discord", [imageMessage])).toEqual({
+		acceptedMessageIds: [],
+		declinedMessageIds: [],
+	});
 });
 
 test("unauthorized direct messages cannot invoke /new or /model", async () => {

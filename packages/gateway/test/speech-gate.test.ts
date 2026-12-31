@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { preparePromptImages } from "@gajae-gateway/images";
 import type { GatewayConfig } from "../src/config";
 import { draftScore, speechGateApplies } from "../src/engagement/speech-gate";
 import { type GatewayServer, startUnixServer } from "../src/server/server";
@@ -11,6 +12,12 @@ import { attachTestBrokerOwnership, sessionPortFromResponder } from "./session-p
 const OWNER = "owner-1";
 const NARRATION = "기술 질문이라 채널에는 안 올리고, 오늘 기록만 남깁니다.";
 const ANSWER = "그 에러는 dmPolicy가 owner-only라서 그렇습니다.";
+const VALID_PROMPT_PNG = Uint8Array.from(
+	Buffer.from(
+		"iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGP4z8DAAMIM/4EAAB/uBfsL2WiLAAAAAElFTkSuQmCC",
+		"base64",
+	),
+);
 
 /**
  * A stand-in for the gate model. The value questions (5 of them) answer with
@@ -114,8 +121,9 @@ test("a missing draft verdict reads as a response, never as narration", () => {
 
 async function openChannel(reply: string): Promise<{
 	send(text: string, engagement: object): Promise<any[]>;
-	start(text: string, engagement: object, messageId: string): string;
+	start(text: string, engagement: object, messageId: string, images?: readonly unknown[]): string;
 	response(id: string): Promise<any>;
+	request(verb: string, params: unknown): Promise<any>;
 	frames: any[];
 	database: Store;
 }> {
@@ -151,7 +159,9 @@ async function openChannel(reply: string): Promise<{
 			},
 		},
 	});
-	socket.write(`${JSON.stringify({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } })}\n`);
+	socket.write(
+		`${JSON.stringify({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"], adapter: { platform: "discord" } } })}\n`,
+	);
 	for (let attempt = 0; attempt < 60 && frames.length < 1; attempt++) await Bun.sleep(5);
 	let sequence = 0;
 	return {
@@ -176,7 +186,7 @@ async function openChannel(reply: string): Promise<{
 			for (let attempt = 0; attempt < 100; attempt++) await Bun.sleep(5);
 			return frames;
 		},
-		start(text, engagement, messageId) {
+		start(text, engagement, messageId, images) {
 			const id = `c${++sequence}`;
 			socket.write(
 				`${JSON.stringify({
@@ -189,12 +199,23 @@ async function openChannel(reply: string): Promise<{
 						text,
 						messageId,
 						engagement: { group: true, mentioned: false, ...engagement },
+						...(images ? { images } : {}),
 					},
 				})}\n`,
 			);
 			return id;
 		},
 		async response(id) {
+			for (let attempt = 0; attempt < 400; attempt++) {
+				const found = frames.find((frame) => frame.type === "response" && frame.id === id);
+				if (found) return found;
+				await Bun.sleep(5);
+			}
+			throw new Error(`timed out waiting for response ${id}`);
+		},
+		async request(verb, params) {
+			const id = `q${++sequence}`;
+			socket.write(`${JSON.stringify({ v: "0.1", type: "request", id, verb, params })}\n`);
 			for (let attempt = 0; attempt < 400; attempt++) {
 				const found = frames.find((frame) => frame.type === "response" && frame.id === id);
 				if (found) return found;
@@ -300,4 +321,82 @@ test("a decline receipt persisted while the pre-turn gate awaits blocks final ad
 	expect((await room.response(pendingTurn)).result).toEqual({ turnId: null, engaged: false });
 	expect(messages(room.frames)).toEqual([]);
 	expect(room.database.inbox.admissionMessage("msg-gate-race")).toBeUndefined();
+});
+
+test("an engaged image gate persists a pending marker before awaiting and settles it durably", async () => {
+	const { images } = await preparePromptImages([VALID_PROMPT_PNG]);
+	valueHelp = 0.1;
+	let releaseGate!: () => void;
+	let markGateStarted!: () => void;
+	valueGate = new Promise<void>((resolve) => {
+		releaseGate = resolve;
+	});
+	const started = new Promise<void>((resolve) => {
+		markGateStarted = resolve;
+	});
+	valueGateStarted = markGateStarted;
+	const room = await openChannel(ANSWER);
+	const pending = room.start("look at this screenshot", { authorId: "human-1" }, "msg-gate-image", images);
+	await bounded(started);
+	expect(room.database.inbox.chatGatePending("discord", "msg-gate-image")).toBe(true);
+	expect(room.database.inbox.chatDeclinedReceipt("discord", "msg-gate-image")).toBeUndefined();
+	const preflight = await room.request("chat.preflight", {
+		origin: { platform: "discord", kind: "channel", conversationId: "chan-1" },
+		messageId: "msg-gate-image",
+		engagement: { mentioned: false, group: true, authorId: "human-1" },
+	});
+	expect(preflight).toMatchObject({ result: { engaged: false } });
+	expect(room.database.inbox.chatGatePending("discord", "msg-gate-image")).toBe(true);
+	releaseGate();
+	valueGate = undefined;
+	expect((await room.response(pending)).result).toEqual({ turnId: null, engaged: false });
+	expect(room.database.inbox.chatGatePending("discord", "msg-gate-image")).toBe(false);
+	expect(room.database.inbox.chatDeclinedReceipt("discord", "msg-gate-image")).toBe("discord/channel/chan-1");
+	expect(messages(room.frames)).toEqual([]);
+	expect(room.database.inbox.admissionMessage("msg-gate-image")).toBeUndefined();
+});
+
+test("an admitted image gate clears its pending marker atomically with admission", async () => {
+	const { images } = await preparePromptImages([VALID_PROMPT_PNG]);
+	valueHelp = 0.9;
+	let releaseGate!: () => void;
+	let markGateStarted!: () => void;
+	valueGate = new Promise<void>((resolve) => {
+		releaseGate = resolve;
+	});
+	const started = new Promise<void>((resolve) => {
+		markGateStarted = resolve;
+	});
+	valueGateStarted = markGateStarted;
+	const room = await openChannel(ANSWER);
+	const pending = room.start("look at this screenshot", { authorId: "human-1" }, "msg-gate-image-admit", images);
+	await bounded(started);
+	expect(room.database.inbox.chatGatePending("discord", "msg-gate-image-admit")).toBe(true);
+	releaseGate();
+	valueGate = undefined;
+	expect((await room.response(pending)).result).toMatchObject({ engaged: true, turnId: expect.any(String) });
+	expect(room.database.inbox.chatGatePending("discord", "msg-gate-image-admit")).toBe(false);
+	expect(room.database.inbox.chatDeclinedReceipt("discord", "msg-gate-image-admit")).toBeUndefined();
+	expect(room.database.inbox.admissionMessage("msg-gate-image-admit")).toBeDefined();
+});
+
+test("an unresolved pending image gate cannot promote the message on replay", async () => {
+	const { images } = await preparePromptImages([VALID_PROMPT_PNG]);
+	valueHelp = 0.9;
+	const room = await openChannel(ANSWER);
+	room.database.transaction((tx) => {
+		room.database.inbox.contextRecord(tx, {
+			messageId: "msg-gate-crash",
+			originKey: "discord/channel/chan-1",
+			authorId: "human-1",
+			body: "look at this screenshot",
+		});
+		room.database.inbox.recordChatGatePending("discord", "msg-gate-crash", "discord/channel/chan-1");
+	});
+	const replay = room.start("look at this screenshot", { authorId: "human-1" }, "msg-gate-crash", images);
+	expect((await room.response(replay)).result).toEqual({ turnId: null, engaged: false });
+	expect(room.database.inbox.chatGatePending("discord", "msg-gate-crash")).toBe(false);
+	expect(room.database.inbox.chatDeclinedReceipt("discord", "msg-gate-crash")).toBe("discord/channel/chan-1");
+	expect(messages(room.frames)).toEqual([]);
+	expect(room.database.inbox.admissionMessage("msg-gate-crash")).toBeUndefined();
 });

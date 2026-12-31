@@ -2236,17 +2236,12 @@ function preflightDispositionOriginAuthorized(connection: Connection, origin: Or
 }
 
 /**
- * Whether chat.send may write a declined receipt for `origin`. Connections bound to
- * a hosted conversation principal or a declared adapter must match that binding;
- * token-less untyped local connections have no bound identity to check.
+ * Whether chat.send may write a declined receipt for `origin`. Every caller must be
+ * bound to that origin by a hosted conversation principal or a declared adapter
+ * platform; token-less and untyped connections have no authorized origin and
+ * fail closed.
  */
 function declineReceiptOriginAuthorized(connection: Connection, origin: OriginRef): boolean {
-	if (
-		connection.sessionPrincipal === undefined &&
-		connection.sessionTokenDeclared !== true &&
-		connection.adapterDeclared !== true
-	)
-		return true;
 	return preflightDispositionOriginAuthorized(connection, origin);
 }
 
@@ -3950,6 +3945,13 @@ async function handleRequest(
 					connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result: { engaged: false } });
 					return;
 				}
+				if (
+					options.database.inbox.chatGatePending(origin.platform, params.messageId) ||
+					options.database.inbox.legacyContextOnlyMessage(origin.platform, params.messageId)
+				) {
+					connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result: { engaged: false } });
+					return;
+				}
 			}
 			const key = originKey(origin);
 			const { engagementDecision } = chatEngagement(origin, params?.engagement, connection, options, runtime);
@@ -4080,16 +4082,12 @@ async function sendChat(
 	const contextOnly =
 		origin.platform !== "loopback" &&
 		(params.engagement as { contextOnly?: unknown } | undefined)?.contextOnly === true;
-	// Context-only messages and declined images leave a receipt that permanently keeps
-	// the message id from starting a turn, so check the caller before any ledger write.
-	if (
-		origin.platform !== "loopback" &&
-		(contextOnly || promptImages.length > 0) &&
-		!declineReceiptOriginAuthorized(connection, origin)
-	)
+	// Context-only messages always leave a receipt that permanently keeps the message
+	// id from starting a turn, so check the caller before any ledger write.
+	if (origin.platform !== "loopback" && contextOnly && !declineReceiptOriginAuthorized(connection, origin))
 		throw new ProtocolError(
 			"unauthorized",
-			"chat.send context-only and image messages require an origin authorized for this connection",
+			"chat.send context-only messages require an origin authorized for this connection",
 		);
 	// Context-only ingestion is a durable ledger append, never a command or turn.
 	// Handle it before command dispatch so a restored message whose text resembles
@@ -4115,7 +4113,10 @@ async function sendChat(
 				options.database.transaction((tx) => {
 					// Context-only ingestion must not turn a previously accepted id into a
 					// declined one: report the accepted duplicate and leave its identity intact.
-					if (options.database.inbox.acceptedInboundEvidence(origin.platform, contextMessageId)) return true;
+					if (options.database.inbox.acceptedInboundEvidence(origin.platform, contextMessageId)) {
+						options.database.inbox.clearChatGatePending(origin.platform, contextMessageId);
+						return true;
+					}
 					options.database.inbox.contextRecord(tx, {
 						messageId: contextMessageId,
 						originKey: key,
@@ -4128,6 +4129,7 @@ async function sendChat(
 					// Context-only ingestion is a permanent never-turn disposition: persist its
 					// receipt atomically so a later policy change cannot promote the id.
 					options.database.inbox.recordChatDeclinedReceipt(origin.platform, contextMessageId, key);
+					options.database.inbox.clearChatGatePending(origin.platform, contextMessageId);
 					return false;
 				}),
 			);
@@ -4565,6 +4567,13 @@ async function sendChat(
 		}
 		return;
 	}
+	// Image sends can persist a durable decline receipt, so require an origin bound to
+	// this connection before any engagement evaluation or ledger write.
+	if (origin.platform !== "loopback" && promptImages.length > 0 && !declineReceiptOriginAuthorized(connection, origin))
+		throw new ProtocolError(
+			"unauthorized",
+			"chat.send image messages require an origin authorized for this connection",
+		);
 	if (origin.platform !== "loopback" && !isChatPlatform(origin.platform))
 		throw new ProtocolError("invalid_params", "unsupported origin platform");
 	const nonLoopback = origin.platform !== "loopback";
@@ -4586,6 +4595,30 @@ async function sendChat(
 	// A message already declined (or ingested as context-only) has a durable receipt: a
 	// later policy change must not promote it into the turn it was denied before.
 	const declinedByReceipt = inboundDisposition === "declined";
+	// An image request interrupted while the pre-turn gate was pending must stay
+	// fenced out of engagement instead of being re-evaluated and promoted after
+	// restart/replay.
+	const unresolvedGatePending =
+		nonLoopback &&
+		inboundMessageId !== undefined &&
+		!acceptedInbound &&
+		!declinedByReceipt &&
+		options.database.inbox.chatGatePending(origin.platform, inboundMessageId);
+	if (inboundMessageId !== undefined && unresolvedGatePending) {
+		if (declineReceiptOriginAuthorized(connection, origin)) {
+			options.database.transaction(() => {
+				options.database.inbox.recordChatDeclinedReceipt(origin.platform, inboundMessageId, key);
+				options.database.inbox.clearChatGatePending(origin.platform, inboundMessageId);
+			});
+		}
+		connection.write({
+			v: PROFILE_VERSION,
+			type: "response",
+			id: request.id,
+			result: { turnId: null, engaged: false },
+		});
+		return;
+	}
 	// A muted thread (#625) admits only a message that addresses the persona, which also unmutes it.
 	const { muteKey, mutedThread, muteAddressed, threadFollowUpForEngagement, engagementDecision } = chatEngagement(
 		origin,
@@ -4625,6 +4658,8 @@ async function sendChat(
 	if (acceptedInbound && !engaged) {
 		// The id was already accepted under an earlier policy; a later decline must not
 		// erase that accepted identity by writing a declined receipt over it.
+		if (nonLoopback && inboundMessageId !== undefined)
+			options.database.inbox.clearChatGatePending(origin.platform, inboundMessageId);
 		connection.write({
 			v: PROFILE_VERSION,
 			type: "response",
@@ -4651,6 +4686,7 @@ async function sendChat(
 		discordDuplicate(id) || (recoveredEditId !== undefined && discordDuplicate(recoveredEditId, true));
 	if (origin.platform === "discord" && inboundMessageId) {
 		if (duplicate(inboundMessageId)) {
+			options.database.inbox.clearChatGatePending(origin.platform, inboundMessageId);
 			connection.write({
 				v: PROFILE_VERSION,
 				type: "response",
@@ -4660,6 +4696,30 @@ async function sendChat(
 			return;
 		}
 	}
+	// A base-era context-only message without an authoritative disposition (including a
+	// declined image whose ACK was lost) must not be promoted by engaged replay after
+	// upgrade, regardless of whether the retry still carries images.
+	const unresolvedLegacyContext =
+		nonLoopback &&
+		inboundMessageId !== undefined &&
+		!acceptedInbound &&
+		!declinedByReceipt &&
+		options.database.inbox.legacyContextOnlyMessage(origin.platform, inboundMessageId);
+	if (inboundMessageId !== undefined && unresolvedLegacyContext) {
+		if (declineReceiptOriginAuthorized(connection, origin)) {
+			options.database.transaction(() => {
+				options.database.inbox.recordChatDeclinedReceipt(origin.platform, inboundMessageId, key);
+				options.database.inbox.clearChatGatePending(origin.platform, inboundMessageId);
+			});
+		}
+		connection.write({
+			v: PROFILE_VERSION,
+			type: "response",
+			id: request.id,
+			result: { turnId: null, engaged: false },
+		});
+		return;
+	}
 	if (engaged && inboundMessageId) {
 		const existingImagesJson = options.database.inbox.messageImagesJson(inboundMessageId, key);
 		if (existingImagesJson !== undefined && existingImagesJson !== expectedImagesJson)
@@ -4668,6 +4728,24 @@ async function sendChat(
 	// Declined messages are still context, never commands (protocol contract): every
 	// platform message lands in the conversation-context ledger so the next engaged
 	// turn reads the full unread diff since the persona's last reply.
+	const speechGated = speechGateApplies({
+		originKind: origin.kind,
+		mentioned: engagement?.mentioned === true,
+		replyToSelf: engagement?.replyTo?.fromSelf === true,
+		threadFollowUp,
+		authorId: engagement?.authorId,
+		authorIsBot,
+		ownerId: configuredOwner(runtime.config)?.id,
+	});
+	const shadowEnabled = kevShadowEnabled();
+	const pendingImageGate =
+		nonLoopback &&
+		inboundMessageId !== undefined &&
+		engaged &&
+		promptImages.length > 0 &&
+		!acceptedInbound &&
+		speechGated &&
+		shadowEnabled;
 	if (nonLoopback && inboundMessageId) {
 		const engagement = params.engagement as { authorId?: string; authorName?: unknown } | undefined;
 		const recordDeclineReceipt = !engaged && promptImages.length > 0 && !acceptedInbound;
@@ -4686,6 +4764,10 @@ async function sendChat(
 				// persist the per-message receipt atomically with its context record.
 				if (recordDeclineReceipt)
 					options.database.inbox.recordChatDeclinedReceipt(origin.platform, inboundMessageId, key);
+				// An engaged image about to await the pre-turn gate must leave a fail-closed
+				// pending marker atomically with its context so a crash cannot erase the
+				// fact that the gate decision was never settled.
+				if (pendingImageGate) options.database.inbox.recordChatGatePending(origin.platform, inboundMessageId, key);
 			}),
 		);
 	}
@@ -4703,19 +4785,10 @@ async function sendChat(
 	// Traffic nobody aimed at the persona may be silenced in code (#260): the
 	// prompt-level "[SILENT] only" rule does not hold. Owner, bots, DMs,
 	// mentions, replies to the persona and its own threads always bypass.
-	const speechGated = speechGateApplies({
-		originKind: origin.kind,
-		mentioned: engagement?.mentioned === true,
-		replyToSelf: engagement?.replyTo?.fromSelf === true,
-		threadFollowUp,
-		authorId: engagement?.authorId,
-		authorIsBot,
-		ownerId: configuredOwner(runtime.config)?.id,
-	});
 	// The value score on top of the authority decision. Measured in shadow on
 	// every engaged message; awaited, and able to skip the turn, only when the
 	// speech gate is enforced for this message. No-op unless KEV_SHADOW_URL is set.
-	if (!acceptedInbound && kevShadowEnabled()) {
+	if (!acceptedInbound && shadowEnabled) {
 		// A DM, an @mention, or a reply to this bot is traffic aimed at it, and which of
 		// the three it is changes how a short message reads.
 		const addressedBy =
@@ -4756,24 +4829,34 @@ async function sendChat(
 		};
 		if (!speechGated) void recordKevShadow(shadowInput);
 		else if (await preTurnSkip(shadowInput)) {
-			if (
-				nonLoopback &&
-				inboundMessageId &&
-				options.database.inbox.acceptedInboundEvidence(origin.platform, inboundMessageId)
-			) {
-				// Another request accepted this id while the pre-turn gate awaited; do not
-				// report or persist a decline for an id whose accepted turn already owns it.
-				connection.write({
-					v: PROFILE_VERSION,
-					type: "response",
-					id: request.id,
-					result: { turnId: null, engaged: true },
-				});
-				return;
+			const gateMessageId = nonLoopback ? inboundMessageId : undefined;
+			if (gateMessageId !== undefined) {
+				let acceptedDuringGate: boolean;
+				if (promptImages.length > 0) {
+					acceptedDuringGate = false;
+					options.database.transaction(() => {
+						acceptedDuringGate = options.database.inbox.acceptedInboundEvidence(origin.platform, gateMessageId);
+						if (!acceptedDuringGate)
+							options.database.inbox.recordChatDeclinedReceipt(origin.platform, gateMessageId, key);
+						// Settle the pending marker atomically with the receipt so a crash between
+						// the gate verdict and ledger settlement cannot later promote this id.
+						if (pendingImageGate) options.database.inbox.clearChatGatePending(origin.platform, gateMessageId);
+					});
+				} else {
+					acceptedDuringGate = options.database.inbox.acceptedInboundEvidence(origin.platform, gateMessageId);
+				}
+				if (acceptedDuringGate) {
+					// Another request accepted this id while the pre-turn gate awaited; do not
+					// report or persist a decline for an id whose accepted turn already owns it.
+					connection.write({
+						v: PROFILE_VERSION,
+						type: "response",
+						id: request.id,
+						result: { turnId: null, engaged: true },
+					});
+					return;
+				}
 			}
-			// Already recorded as context above; the next engaged turn reads it.
-			if (nonLoopback && inboundMessageId && promptImages.length > 0)
-				options.database.inbox.recordChatDeclinedReceipt(origin.platform, inboundMessageId, key);
 			connection.write({
 				v: PROFILE_VERSION,
 				type: "response",
@@ -4790,6 +4873,11 @@ async function sendChat(
 	// transaction commits. Auto-wakes carry metadata, never the source message.
 	const admission = ingestOrReportDrop(key, messageId, true, () =>
 		options.database.transaction((tx) => {
+			// The pre-turn gate admitted this request: settle any pending marker
+			// atomically with the admission decision so a crash before commit keeps the
+			// marker for fail-closed replay.
+			if (nonLoopback && inboundMessageId !== undefined)
+				options.database.inbox.clearChatGatePending(origin.platform, inboundMessageId);
 			// Another request for this same id can persist a context-only decline receipt
 			// while the pre-turn gate is awaited. Re-read the durable receipt inside the
 			// serialized admission transaction so the cached pre-await snapshot cannot

@@ -458,6 +458,174 @@ test("base-era accepted image identity outranks a post-upgrade decline policy", 
 	});
 });
 
+test("base-era context-only image with a lost ACK is fenced on upgrade instead of promoted", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-legacy-image-lost-ack-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		// The policy now admits an unaddressed image in this channel; only the durable
+		// legacy-context fence keeps the old declined image from being promoted.
+		channels: { "chan-1": { engagement: "open" } },
+		dmPolicy: "open",
+	};
+	const database = await Store.open(config.dbPath);
+	const turns: string[] = [];
+	const sessionPort = sessionPortFromScript({
+		bind: async (originKey, epoch) => `session-${originKey}-${epoch}`,
+		respond: async (_session, text) => {
+			turns.push(text);
+			return "acknowledged";
+		},
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	client = await GajaewayClient.connectSocket(config.socketPath, { adapterPlatform: "discord" });
+	const bot = { id: "bot-9" };
+	const now = Date.now();
+	const imageId = snowflakeFromTimestamp(now - 60_000);
+	// Base gateway wrote only conversation_context for a declined image and the
+	// adapter never received its acknowledgement, so no receipt or ACK survived.
+	database.transaction((tx) => {
+		database.inbox.contextRecord(tx, {
+			messageId: imageId,
+			originKey: ORIGIN_KEY,
+			authorId: "human-1",
+			authorName: "alice",
+			body: "look at this screenshot",
+		});
+	});
+	const imageMessage = {
+		id: imageId,
+		content: "look at this screenshot",
+		author: { id: "human-1", username: "alice" },
+		channel: { id: "chan-1", name: "general" },
+		guild: { name: "guild" },
+		mentions: { has: () => false },
+		attachments: [{ name: "photo.png", contentType: "image/png", url: "https://cdn.discordapp.com/photo.png" }],
+		createdTimestamp: now - 60_000,
+	};
+	let preparations = 0;
+	adapter = new ReconnectingGateway(
+		config.socketPath,
+		{ channels: { fetch: async () => undefined } } as never,
+		{
+			tokenFile: "token",
+			token: "redacted",
+			configPath: "config",
+			channels: { "chan-1": { engagement: "open" } },
+		} as never,
+		undefined,
+		undefined,
+		join(directory, "recovery-cursor.json"),
+		() => bot,
+		client,
+		async () => {},
+		undefined,
+		undefined,
+		async () => {
+			preparations++;
+			throw new Error("a fenced legacy image must not be prepared");
+		},
+	);
+	const engagement = decideInbound(imageMessage as never, bot, undefined);
+	if (!engagement) throw new Error("expected adapter engagement");
+	expect(await adapter.processImage(imageMessage as never, engagement)).toBe("acked");
+	expect(preparations).toBe(0);
+	expect(turns).toEqual([]);
+	expect(database.inbox.chatDeclinedReceipt("discord", imageId)).toBe(ORIGIN_KEY);
+	expect(database.inbox.admissionMessage(imageId)).toBeUndefined();
+	expect(database.inbox.contextUnread(ORIGIN_KEY).filter((row) => row.message_id === imageId)).toHaveLength(1);
+});
+
+test("chat.preflight and chat.send fence legacy context-only replays without a receipt", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-legacy-image-fence-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		channels: { "chan-1": { engagement: "open" } },
+		dmPolicy: "open",
+	};
+	const database = await Store.open(config.dbPath);
+	const turns: string[] = [];
+	const sessionPort = sessionPortFromScript({
+		bind: async (originKey, epoch) => `session-${originKey}-${epoch}`,
+		respond: async (_session, text) => {
+			turns.push(text);
+			return "acknowledged";
+		},
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	client = await GajaewayClient.connectSocket(config.socketPath, { adapterPlatform: "discord" });
+	const origin = { platform: "discord", kind: "channel", conversationId: "chan-1" } as const;
+	const messageId = snowflakeFromTimestamp(Date.now() - 60_000);
+	database.transaction((tx) => {
+		database.inbox.contextRecord(tx, {
+			messageId,
+			originKey: ORIGIN_KEY,
+			authorId: "human-1",
+			authorName: "alice",
+			body: "look at this screenshot",
+		});
+	});
+	const { images } = await preparePromptImages([VALID_PROMPT_PNG]);
+	const image = images[0];
+	if (!image) throw new Error("test image preparation returned no prompt image");
+	const engagement = { mentioned: true, group: true, authorId: "human-1", authorName: "alice" };
+	const preflight = await client.request("chat.preflight", { origin, messageId, engagement });
+	expect(preflight).toEqual({ engaged: false });
+	const replay = await client.request("chat.send", {
+		origin,
+		messageId,
+		text: "look at this screenshot",
+		engagement,
+		images: [image],
+	});
+	expect(replay).toEqual({ turnId: null, engaged: false });
+	expect(database.inbox.chatDeclinedReceipt("discord", messageId)).toBe(ORIGIN_KEY);
+	expect(database.inbox.admissionMessage(messageId)).toBeUndefined();
+	expect(turns).toEqual([]);
+	const secondReplay = await client.request("chat.send", {
+		origin,
+		messageId,
+		text: "look at this screenshot",
+		engagement,
+		images: [image],
+	});
+	expect(secondReplay).toEqual({ turnId: null, engaged: false });
+	expect(turns).toEqual([]);
+	const textMessageId = snowflakeFromTimestamp(Date.now() - 50_000);
+	database.transaction((tx) => {
+		database.inbox.contextRecord(tx, {
+			messageId: textMessageId,
+			originKey: ORIGIN_KEY,
+			authorId: "human-1",
+			authorName: "alice",
+			body: "legacy text context",
+		});
+	});
+	const textReplay = await client.request("chat.send", {
+		origin,
+		messageId: textMessageId,
+		text: "legacy text context",
+		engagement,
+	});
+	expect(textReplay).toEqual({ turnId: null, engaged: false });
+	expect(database.inbox.chatDeclinedReceipt("discord", textMessageId)).toBe(ORIGIN_KEY);
+	expect(database.inbox.admissionMessage(textMessageId)).toBeUndefined();
+	expect(turns).toEqual([]);
+});
+
 test("chat decline receipts are retained only within the history window", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-declined-receipt-retention-"));
 	const database = await Store.open(join(directory, "gateway.db"));
