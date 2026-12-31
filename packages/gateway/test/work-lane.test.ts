@@ -7802,6 +7802,66 @@ test("dead restart settles uncertainty into a sticky hold, never replacement bin
 	expect(f.notices[0]?.text).toBe("[lane a] attempt_ended: session_dead: output_unavailable");
 });
 
+/** The broker has the prompt, but the gateway restarts without a saved receipt and with every read failing. */
+async function unprovenAcceptanceRestart(sendPhase: "prepared" | "uncertain") {
+	const f = await fixture({ pollMs: 1 });
+	const send = f.port.send.bind(f.port);
+	const status = f.port.status.bind(f.port);
+	const liveness = f.port.liveness.bind(f.port);
+	let opRef = "";
+	f.port.send = async (input) => {
+		opRef = input.opRef;
+		await send(input);
+		// Stopping here revokes the observer before the send outcome is saved.
+		if (sendPhase === "prepared") void f.manager.stop();
+		throw new Error("lost send receipt after broker acceptance");
+	};
+	let offlineReads = 0;
+	f.port.status = async () => {
+		offlineReads++;
+		throw new Error("offline");
+	};
+	f.port.liveness = async () => {
+		throw new Error("offline");
+	};
+	await expect(f.manager.start({ name: "a", text: "work", cwd: f.directory })).rejects.toBeDefined();
+	await f.manager.stop();
+	expect(f.db.work.workAttemptGet(opRef)).toMatchObject({ sendPhase, sendEvidence: null, terminal: null });
+	await f.restart();
+	const reads = offlineReads;
+	await until(() => offlineReads > reads + 2 || f.db.work.workAttemptGet(opRef)?.settledAt != null);
+	expect(f.db.work.workAttemptGet(opRef)).toMatchObject({
+		sendPhase,
+		sendEvidence: null,
+		terminal: null,
+		settledAt: null,
+	});
+	expect(f.job().state).toBe("awaiting_operator");
+	expect(f.job().attempts[0]?.endedAt).toBeUndefined();
+	expect(f.port.sends).toHaveLength(1);
+	return { ...f, opRef, status, liveness };
+}
+
+for (const sendPhase of ["prepared", "uncertain"] as const) {
+	test(`restart holds a ${sendPhase} attempt while status and liveness are unreadable, then settles it`, async () => {
+		const f = await unprovenAcceptanceRestart(sendPhase);
+		f.port.liveness = f.liveness;
+		f.port.status = f.status;
+		f.port.complete(f.opRef, "finished after the outage");
+		await until(() => f.db.work.workAttemptGet(f.opRef)?.settledAt != null);
+		expect(f.db.work.workAttemptGet(f.opRef)).toMatchObject({
+			sendPhase: "accepted",
+			sendEvidence: { source: "status" },
+			terminal: { kind: "broker", reasonCode: "end_turn" },
+		});
+		expect(f.job().attempts).toHaveLength(1);
+		expect(f.job().attempts[0]?.endState).toBe("completed");
+		expect(f.port.sends).toHaveLength(1);
+		expect(f.port.binds).toHaveLength(1);
+		expect(f.port.resumes).toHaveLength(0);
+	});
+}
+
 test("force-retiring an open dead lane settles its runtime and permits later work", async () => {
 	const f = await fixture({ ownerTarget: () => origin });
 	const result = await started(f, "a", origin);
