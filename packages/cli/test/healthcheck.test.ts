@@ -626,6 +626,71 @@ test("status probe reports a socket permission error instead of inferring stoppi
 	}
 });
 
+test.skipIf(process.platform !== "linux")(
+	"status probe rejects seccomp-denied connect and socket instead of inferring stopping",
+	async () => {
+		directory = await mkdtemp(join(tmpdir(), "gajaeway-cli-status-seccomp-"));
+		lease = await acquireLease(directory, "gateway");
+		const owner = await readLeaseOwner(directory, "gateway");
+		if (!owner) throw new Error("missing lease owner");
+		const socketPath = join(directory, "gateway.sock");
+		const fixture = join(import.meta.dir, "fixtures/seccomp-socket-probe.ts");
+		const cwd = join(import.meta.dir, "../../..");
+		const listener = Bun.listen({
+			unix: socketPath,
+			socket: {
+				open() {},
+				data() {},
+			},
+		});
+		try {
+			await writeGatewayServingMarker(directory, {
+				pid: owner.pid,
+				token: owner.token,
+				startedAt: owner.startedAt,
+				observedAtMs: Date.now(),
+			});
+			for (const mode of ["connect", "socket"] as const) {
+				const resultPath = join(directory, `seccomp-${mode}.json`);
+				const child = Bun.spawn([process.execPath, fixture, mode, socketPath, resultPath], {
+					cwd,
+					env: { ...process.env, GAJAEWAY_HOME: directory },
+					stdout: "pipe",
+					stderr: "pipe",
+				});
+				const [stdout, stderr, code] = await Promise.all([
+					new Response(child.stdout).text(),
+					new Response(child.stderr).text(),
+					child.exited,
+				]);
+				expect(code, stderr.trim()).toBe(1);
+				expect(stdout).toBe("");
+				expect(stderr).toContain("gateway socket connect permission denied (EPERM)");
+				const result = JSON.parse(await readFile(resultPath, "utf8")) as {
+					mode: string;
+					readError: string | null;
+					readLifecycle: string | null;
+					accepts: boolean | null;
+					acceptsError: string | null;
+					probe: { ok: boolean; error: string | null; lifecycle: string | null };
+				};
+				expect(result.mode).toBe(mode);
+				expect(result.readError).toContain("gateway socket connect permission denied (EPERM)");
+				expect(result.readLifecycle).toBeNull();
+				expect(result.probe.ok).toBe(false);
+				expect(result.probe.error).toContain("gateway socket connect permission denied (EPERM)");
+				expect(result.accepts).toBeNull();
+				expect(result.acceptsError).toContain("gateway socket connect permission denied (EPERM)");
+				const marker = await readGatewayServingMarker(directory);
+				expect(marker?.token).toBe(owner.token);
+				expect(marker?.drainingSinceMs).toBeUndefined();
+			}
+		} finally {
+			listener.stop(true);
+		}
+	},
+);
+
 test("CLI status exits with a permission error when gateway.sock connect is denied", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-cli-status-permission-e2e-"));
 	lease = await acquireLease(directory, "gateway");
