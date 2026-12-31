@@ -81,8 +81,8 @@ describe("Discord setup utilities", () => {
 		// SEND_MESSAGES_IN_THREADS, PIN_MESSAGES
 		for (const bit of [10n, 11n, 15n, 20n, 35n, 38n, 51n]) expect(has(bit)).toBe(true);
 		// KICK_MEMBERS, BAN_MEMBERS, ADMINISTRATOR, MANAGE_GUILD, MANAGE_ROLES,
-		// MANAGE_WEBHOOKS, MODERATE_MEMBERS
-		for (const bit of [1n, 2n, 3n, 5n, 28n, 29n, 40n]) expect(has(bit)).toBe(false);
+		// MANAGE_WEBHOOKS, MANAGE_THREADS, MODERATE_MEMBERS
+		for (const bit of [1n, 2n, 3n, 5n, 28n, 29n, 34n, 40n]) expect(has(bit)).toBe(false);
 
 		const permissions = new URL(generateDiscordInviteUrl("test123")).searchParams.get("permissions");
 		expect(BigInt(permissions ?? "0")).toBe(DISCORD_BOT_PERMISSIONS);

@@ -13,8 +13,9 @@ export const DISCORD_BOT_SCOPES = ["bot", "applications.commands"];
 
 /**
  * Default bot permissions: what an active human member can do in a server, plus
- * managing channels, threads, and messages. ADMINISTRATOR, managing the server,
- * roles, or webhooks, and moderating members (kick, ban, timeout) are left out.
+ * managing channels and messages. ADMINISTRATOR, managing the server, roles,
+ * or webhooks, moderating members (kick, ban, timeout), and MANAGE_THREADS
+ * (moderator-wide access to private threads) are left out.
  * Bits: https://docs.discord.com/developers/topics/permissions
  */
 const DISCORD_PERMISSION_BITS = {
@@ -37,7 +38,6 @@ const DISCORD_PERMISSION_BITS = {
 	CHANGE_NICKNAME: 1n << 26n,
 	USE_APPLICATION_COMMANDS: 1n << 31n,
 	REQUEST_TO_SPEAK: 1n << 32n,
-	MANAGE_THREADS: 1n << 34n,
 	CREATE_PUBLIC_THREADS: 1n << 35n,
 	CREATE_PRIVATE_THREADS: 1n << 36n,
 	USE_EXTERNAL_STICKERS: 1n << 37n,
