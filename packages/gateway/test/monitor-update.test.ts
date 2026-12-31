@@ -1,5 +1,4 @@
 import { expect, test } from "bun:test";
-import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -60,9 +59,6 @@ test("monitor.update RPC preserves identity and monitor.inspect reads schedule a
 	let database: Store | undefined;
 	let server: Awaited<ReturnType<typeof startUnixServer>> | undefined;
 	let socket: Awaited<ReturnType<typeof Bun.connect>> | undefined;
-	const operatorToken = "a1".repeat(32);
-	const previousVerifier = process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
-	process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = createHash("sha256").update(operatorToken).digest("hex");
 	try {
 		database = await Store.open(join(home, "gateway.db"));
 		const monitor = new MonitorRegistry(database).add({
@@ -110,9 +106,7 @@ test("monitor.update RPC preserves identity and monitor.inspect reads schedule a
 			}
 			throw new Error(`no ${label} response`);
 		};
-		connectedSocket.write(
-			`${JSON.stringify({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"], operatorToken } })}\n`,
-		);
+		connectedSocket.write(`${JSON.stringify({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } })}\n`);
 		await waitFor((frame) => frame.type === "negotiated", "negotiation");
 		const request = async (id: string, verb: string, params: Record<string, unknown>) => {
 			connectedSocket.write(`${JSON.stringify({ v: "0.1", type: "request", id, verb, params })}\n`);
@@ -180,8 +174,6 @@ test("monitor.update RPC preserves identity and monitor.inspect reads schedule a
 		socket?.end();
 		await server?.stop();
 		database?.close();
-		if (previousVerifier === undefined) delete process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
-		else process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = previousVerifier;
 		await rm(home, { recursive: true, force: true });
 	}
 });

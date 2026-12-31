@@ -835,7 +835,7 @@ export interface MonitorSpec {
 	 * than its own cadence cannot stack stale reports (issue #83).
 	 */
 	readonly overlap?: MonitorOverlapPolicy;
-	/** Channel target for authored output: at most one (spec fact 7). Supplying a non-null target on add or changing it on update requires the configured owner session or direct local operator authority. */
+	/** Channel target for authored output: at most one (spec fact 7). Supplying a non-null target on add or changing it on update is refused for hosted sessions other than the configured owner. */
 	readonly channelTarget?: MonitorChannelTarget | null;
 	/**
 	 * Explicit publication choice for this monitor's authored output.
@@ -843,7 +843,7 @@ export interface MonitorSpec {
 	 * - channelTarget present -> { kind: "target", target: channelTarget }
 	 * - channelTarget null/absent -> { kind: "owner" }
 	 * Supplying a non-default publication on add or changing routing on update
-	 * requires the configured owner session or direct local operator authority.
+	 * is refused for hosted sessions other than the configured owner.
 	 */
 	readonly publication?: MonitorPublication;
 	/**
@@ -870,7 +870,7 @@ export interface MonitorSpec {
 	 * seeded with the monitor digest. Unset means never roll on context size.
 	 */
 	readonly contextRollTokens?: number;
-	/** Inject reportable results into this conversation. Omit on creation to follow a chat or loopback channelTarget.origin as it changes. Set an origin to pin it, or null to suppress internal reports. Supplying reportTo on add or changing it on update requires the configured owner session or direct local operator authority. */
+	/** Inject reportable results into this conversation. Omit on creation to follow a chat or loopback channelTarget.origin as it changes. Set an origin to pin it, or null to suppress internal reports. Supplying reportTo on add or changing it on update is refused for hosted sessions other than the configured owner. */
 	readonly reportTo?: OriginRef | null;
 	/**
 	 * When true, suppress delivery of authored notes with duplicate fact key and revision.
@@ -920,8 +920,8 @@ export interface MonitorInvalidRecord {
  * Writable monitor fields for an existing monitor ID. Repository scope
  * (`canonicalRepository`) is intentionally absent: it is immutable once the
  * monitor exists, and binding or changing it requires a new monitor ID.
- * Changing `reportTo`, `channelTarget`, or `publication` routing requires the
- * configured owner session or direct local operator authority.
+ * Changing `reportTo`, `channelTarget`, or `publication` routing is refused for
+ * hosted sessions other than the configured owner.
  */
 export interface MonitorUpdateParams
 	extends Partial<Omit<MonitorSpec, "trigger" | "contextRollTokens" | "canonicalRepository">> {

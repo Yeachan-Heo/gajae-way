@@ -7265,6 +7265,21 @@ test("non-owner hosted sessions cannot change monitor routing to redirect report
 				expect(added?.error).toBeUndefined();
 			}
 		}
+		// A plain local CLI connection declares no session and keeps routed creation and edits.
+		const plainAdded = await request(f.client, "monitor.add", {
+			name: "plain-cli-routed-add",
+			trigger,
+			eventTypes: ["plain.cli.routed"],
+			channelTarget: { origin: ownerOrigin },
+		});
+		expect(plainAdded?.error).toBeUndefined();
+		const plainId = plainAdded?.result?.monitorId as string;
+		const plainUpdated = await request(f.client, "monitor.update", {
+			monitorId: plainId,
+			channelTarget: { origin: ownerReportOrigin },
+		});
+		expect(plainUpdated?.error).toBeUndefined();
+		expect(registry.get(plainId)?.channelTarget).toEqual({ origin: ownerReportOrigin });
 		// A non-owner hosted session may operate an ordinary monitor, but must not redirect where its reports or output go.
 		expect(await request(other, "monitor.update", { monitorId: pinnedId, reportTo: otherOrigin })).toMatchObject({
 			error: { code: "unauthorized" },

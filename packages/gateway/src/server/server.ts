@@ -2243,6 +2243,19 @@ function monitorOwnerOrDirectOperatorAuthority(connection: Connection, database:
 	return monitorDirectOperatorAuthority(connection);
 }
 
+// Hosted sessions other than the owner must not choose where monitor output or reports go. A plain
+// local socket client (the `gajaeway monitors` CLI in a host shell) declares no session or adapter
+// and keeps the same access to routing that it has to the other ordinary monitor fields.
+function monitorRoutingAuthority(connection: Connection, database: Store, runtime: Runtime): boolean {
+	if (
+		connection.adapterDeclared !== true &&
+		connection.sessionPrincipal === undefined &&
+		connection.sessionTokenDeclared !== true
+	)
+		return true;
+	return monitorOwnerOrDirectOperatorAuthority(connection, database, runtime);
+}
+
 function workDisposeConnection(connection: Connection): WorkDisposeConnection {
 	return {
 		...(connection.sessionPrincipal === undefined ? {} : { principal: connection.sessionPrincipal }),
@@ -3276,11 +3289,11 @@ async function handleRequest(
 				throw new ProtocolError("unauthorized", "monitor canonicalRepository requires direct local operator authority");
 			if (
 				runtime.registry.addChangesRouting(request.params as never) &&
-				!monitorOwnerOrDirectOperatorAuthority(connection, options.database, runtime)
+				!monitorRoutingAuthority(connection, options.database, runtime)
 			)
 				throw new ProtocolError(
 					"unauthorized",
-					"monitor.add supplying monitor routing requires the owner operator or direct local operator authority",
+					"monitor.add supplying monitor routing requires the owner session or a local connection outside hosted sessions",
 				);
 			try {
 				const monitor = runtime.registry.add(request.params as never, {
@@ -3326,10 +3339,10 @@ async function handleRequest(
 			const changesRouting =
 				typeof params?.monitorId === "string" &&
 				runtime.registry.updateChangesRouting(params.monitorId, request.params as never);
-			if (changesRouting && !monitorOwnerOrDirectOperatorAuthority(connection, options.database, runtime))
+			if (changesRouting && !monitorRoutingAuthority(connection, options.database, runtime))
 				throw new ProtocolError(
 					"unauthorized",
-					"monitor.update changing monitor routing requires the owner operator or direct local operator authority",
+					"monitor.update changing monitor routing requires the owner session or a local connection outside hosted sessions",
 				);
 			const prospectiveName = has("name") ? params?.name : target?.name;
 			const prospectiveEventTypes = has("eventTypes") ? params?.eventTypes : target?.eventTypes;
