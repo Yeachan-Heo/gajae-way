@@ -6587,7 +6587,7 @@ async function createInboundTurnLifecycle(
 			}
 		}
 		const previousActivity = activity;
-		activity = deriveActivity(frame, activity);
+		activity = deriveActivity(frame, activity, (text) => redactContextText(runtime.secretGuard, text, "chat.progress"));
 		const activityChanged =
 			activity !== undefined &&
 			(previousActivity === undefined ||

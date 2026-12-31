@@ -619,6 +619,25 @@ describe("frames", () => {
 		expect(g.guardFrame(cleanProgress)).toBe(cleanProgress);
 	});
 
+	test("a secret straddling the activity length limit is redacted before truncation", () => {
+		const shortSecret = "s7K2p9";
+		const g = guard({ env: { SHORT_TOKEN: shortSecret } }, []);
+		const activity = deriveActivity(
+			{
+				kind: "unknown",
+				rawKind: "tool_execution_start",
+				payload: { toolName: "bash", intent: `${"a ".repeat(58)}${shortSecret} now` },
+				steerEcho: false,
+				idle: false,
+			} as TailFrame,
+			undefined,
+			(text) => g.redactProgress(text).text,
+		);
+		expect(activity?.detail).toHaveLength(120);
+		expect(activity?.detail).toContain("[RE");
+		expect(activity?.detail).not.toContain("s7K");
+	});
+
 	test("askUserPanel question and options[].label are redacted", () => {
 		const logs: string[] = [];
 		const g = guard({ env: { OG_API_KEY: fake.opaque } }, logs);
