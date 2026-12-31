@@ -2201,26 +2201,25 @@ function monitorForReader(monitor: MonitorRecord, operatorAuthority: boolean): M
 	return redacted;
 }
 
-function monitorOperatorAuthority(connection: Connection, database: Store, runtime: Runtime): boolean {
+function sessionPrincipalCurrent(principal: SessionPrincipal, database: Store): boolean {
+	const current = database.bindings.getSessionRecord(principal.originKey);
+	return (
+		current !== undefined &&
+		current.sessionId !== "" &&
+		current.sessionId === principal.sessionId &&
+		current.epoch === principal.epoch
+	);
+}
+
+function monitorOperatorAuthority(connection: Connection, database: Store): boolean {
+	if (connection.adapterDeclared === true) return false;
 	const principal = connection.sessionPrincipal;
 	if (principal === undefined && connection.sessionTokenDeclared === true) return false;
-	if (principal !== undefined) {
-		const current = database.bindings.getSessionRecord(principal.originKey);
-		if (
-			!current ||
-			!current.sessionId ||
-			current.sessionId !== principal.sessionId ||
-			current.epoch !== principal.epoch
-		)
-			return false;
-		const owner = runtime.config.ownerTarget?.origin;
-		return owner !== undefined && principal.originKey === originKey(owner);
-	}
+	if (principal !== undefined) return sessionPrincipalCurrent(principal, database);
 	// A connection without a session principal receives operator authority only
 	// from a server-verified operator credential on hello. Neither an omitted
 	// session token nor an omitted adapter declaration proves local-operator
 	// identity: a hosted session process can open a token-less connection.
-	if (connection.adapterDeclared === true) return false;
 	return connection.operatorAuthenticated === true;
 }
 
@@ -2239,12 +2238,12 @@ function monitorRepoFollowupParams(name: unknown, eventTypes: unknown): boolean 
 	return monitorRepoFollowupTokens(specName, types).length > 0;
 }
 
-function assertMonitorOperatorAuthority(connection: Connection, database: Store, runtime: Runtime, verb: string): void {
+function assertMonitorOperatorAuthority(connection: Connection, database: Store, verb: string): void {
 	if (
 		(connection.sessionPrincipal !== undefined || connection.sessionTokenDeclared === true) &&
-		!monitorOperatorAuthority(connection, database, runtime)
+		!monitorOperatorAuthority(connection, database)
 	)
-		throw new ProtocolError("unauthorized", `${verb} requires the owner operator`);
+		throw new ProtocolError("unauthorized", `${verb} requires a current session token`);
 }
 
 async function handleRequest(
@@ -3201,7 +3200,7 @@ async function handleRequest(
 		}
 		case "monitor.add": {
 			await runtime.monitorStartup;
-			assertMonitorOperatorAuthority(connection, options.database, runtime, "monitor.add");
+			assertMonitorOperatorAuthority(connection, options.database, "monitor.add");
 			const params = request.params as
 				| {
 						name?: unknown;
@@ -3215,9 +3214,9 @@ async function handleRequest(
 					"unauthorized",
 					"monitor.add with continuousCoverage is not available to adapter connections",
 				);
-			const operatorAuthority = monitorOperatorAuthority(connection, options.database, runtime);
+			const operatorAuthority = monitorOperatorAuthority(connection, options.database);
 			// Repository binding is stricter than ordinary operator verbs: a hosted
-			// session principal (even the configured owner's session) can never bind
+			// session principal (even a current hosted session) can never bind
 			// canonicalRepository; only a server-verified direct local operator can.
 			const sessionPrincipal = connection.sessionPrincipal !== undefined || connection.sessionTokenDeclared === true;
 			const canonicalAuthority = operatorAuthority && !sessionPrincipal;
@@ -3249,7 +3248,7 @@ async function handleRequest(
 		}
 		case "monitor.update": {
 			await runtime.monitorStartup;
-			assertMonitorOperatorAuthority(connection, options.database, runtime, "monitor.update");
+			assertMonitorOperatorAuthority(connection, options.database, "monitor.update");
 			const params = request.params as
 				| {
 						monitorId?: unknown;
@@ -3271,11 +3270,11 @@ async function handleRequest(
 						"monitor.update enabling continuous coverage or altering a continuous-coverage trigger is not available to adapter connections",
 					);
 			}
-			const canonicalAuthority = monitorOperatorAuthority(connection, options.database, runtime);
+			const operatorAuthority = monitorOperatorAuthority(connection, options.database);
 			const prospectiveName = has("name") ? params?.name : target?.name;
 			const prospectiveEventTypes = has("eventTypes") ? params?.eventTypes : target?.eventTypes;
 			if (
-				!canonicalAuthority &&
+				!operatorAuthority &&
 				(monitorRepoFollowupParams(target?.name, target?.eventTypes) ||
 					monitorRepoFollowupParams(prospectiveName, prospectiveEventTypes))
 			)
@@ -3297,8 +3296,9 @@ async function handleRequest(
 			return;
 		}
 		case "monitor.list": {
+			assertMonitorOperatorAuthority(connection, options.database, "monitor.list");
 			const now = new Date();
-			const operatorAuthority = monitorOperatorAuthority(connection, options.database, runtime);
+			const operatorAuthority = monitorOperatorAuthority(connection, options.database);
 			const monitors = runtime.registry.list().map((monitor) => monitorForReader(monitor, operatorAuthority));
 			const schedules = Object.fromEntries(
 				monitors.map((monitor) => [monitor.monitorId, scheduleProjection(monitor, now)] as const),
@@ -3312,6 +3312,7 @@ async function handleRequest(
 			return;
 		}
 		case "monitor.inspect": {
+			assertMonitorOperatorAuthority(connection, options.database, "monitor.inspect");
 			const offset = (request.params as { coverageOffset?: unknown } | undefined)?.coverageOffset ?? 0;
 			if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0)
 				throw new ProtocolError("invalid_params", "invalid coverageOffset");
@@ -3319,7 +3320,7 @@ async function handleRequest(
 			if (typeof monitorId !== "string") throw new ProtocolError("invalid_params", "unknown monitorId");
 			const monitor = runtime.registry.get(monitorId);
 			if (!monitor) throw new ProtocolError("invalid_params", "unknown monitorId");
-			const operatorAuthority = monitorOperatorAuthority(connection, options.database, runtime);
+			const operatorAuthority = monitorOperatorAuthority(connection, options.database);
 			const recentEvents = options.database.monitors.eventRows(monitorId, "newest", true, 100).map((row) => {
 				const recovery = options.database.monitors.eventRecovery(row.event_id);
 				const settlement = options.database.monitors.eventSettlement(row.event_id);
@@ -3368,6 +3369,7 @@ async function handleRequest(
 			return;
 		}
 		case "monitor.test": {
+			assertMonitorOperatorAuthority(connection, options.database, "monitor.test");
 			const params = request.params as { monitorId?: unknown; eventType?: unknown; payload?: unknown } | undefined;
 			if (!params || typeof params.monitorId !== "string")
 				throw new ProtocolError("invalid_params", "monitor.test requires monitorId");
@@ -3380,13 +3382,10 @@ async function handleRequest(
 					"unauthorized",
 					"monitor.test is not available to adapter connections for continuous-coverage monitors",
 				);
-			if (
-				monitorHasRepositoryDisposalAuthority(monitor) &&
-				!monitorOperatorAuthority(connection, options.database, runtime)
-			)
+			if (monitorHasRepositoryDisposalAuthority(monitor) && !monitorOperatorAuthority(connection, options.database))
 				throw new ProtocolError(
 					"unauthorized",
-					"monitor.test for a repository-disposal monitor requires the owner operator",
+					"monitor.test for a repository-disposal monitor requires operator authority",
 				);
 			if (
 				typeof params.payload === "object" &&
