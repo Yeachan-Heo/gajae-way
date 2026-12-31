@@ -16,6 +16,19 @@ export { ACK_TIMEOUT_MS, classifyDeliveryError } from "../store/groups/outbox";
 const DELIVERY_FRESHNESS_MS = 24 * 60 * 60 * 1_000;
 
 /**
+ * Repeated identical `[turn failed]` notices are one outage, not one message
+ * each: keep at most one unsettled notice per origin+text. After it confirms,
+ * withhold the same notice for this long while it is still the origin's latest
+ * delivery, so a persistent fault cannot spam a channel.
+ */
+export const FAILURE_NOTICE_COALESCE_WINDOW_MS = 5 * 60_000;
+
+/** Admin turn views classify a failed diagnostic by this prefix; keep it one predicate. */
+export function isTurnFailureNotice(text: string): boolean {
+	return text.trimStart().startsWith("[turn failed]");
+}
+
+/**
  * Deterministic cross-post delivery ids: deterministicPostDeliveryId /
  * deterministicHeldPostDeliveryId / deterministicSummonMirrorDeliveryId (the
  * auto-mirrored thread-root summon answer is a cross-post too, through this
@@ -84,6 +97,22 @@ export class DeliveryService {
 		this.#store = store;
 		this.#redactContext = redactContext;
 	}
+
+	/**
+	 * True when this `[turn failed]` notice repeats one the origin already has, so
+	 * the caller logs it instead of preparing another delivery.
+	 */
+	repeatsFailureNotice(origin: OriginRef, text: string): boolean {
+		return (
+			isTurnFailureNotice(text) &&
+			this.#store.outbox.hasRecentIdenticalNotice(
+				originKey(origin),
+				text,
+				new Date(Date.now() - FAILURE_NOTICE_COALESCE_WINDOW_MS).toISOString(),
+			)
+		);
+	}
+
 	prepare(
 		turnId: string,
 		origin: OriginRef,

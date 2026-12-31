@@ -54,7 +54,13 @@ import { type BrokerLivenessProbe, type BrokerLivenessVerdict, describeBindHold 
 import type { FailedTurnEvidence } from "./failed-turn-evidence";
 import { isSessionGoneCode } from "./gjc-contract";
 import { OBSERVER_SNAPSHOT_TIMEOUT_MS } from "./observer-snapshot";
-import { GjcRuntimeError, isRebindableCode, sanitizeDiagnostic, sanitizeDiagnosticDetail } from "./rebind";
+import {
+	formatFailureNotice,
+	GjcRuntimeError,
+	isRebindableCode,
+	sanitizeDiagnostic,
+	sanitizeDiagnosticDetail,
+} from "./rebind";
 import {
 	isPermanentBindFailure,
 	isPermanentRefusal,
@@ -248,6 +254,17 @@ const MAX_SUBMISSION_RETRY_ATTEMPTS = 4;
 const STEER_REPLAY_ATTEMPTS = 2;
 /** Bind failures back off exponentially from DISPATCH_FAILURE_RETRY_MS up to this ceiling. */
 const DISPATCH_FAILURE_RETRY_MAX_MS = 60_000;
+/**
+ * Consecutive identical terminal failures inside this window signal an upstream
+ * outage (DNS, model-catalog lookup), not independent bad messages. Once the
+ * threshold is reached, the origin holds its next dispatch for an exponential
+ * backoff so queued triggers are not turned into permanent per-message errors
+ * one after another.
+ */
+export const IDENTICAL_TURN_FAILURE_WINDOW_MS = 10_000;
+export const IDENTICAL_TURN_FAILURE_THRESHOLD = 3;
+export const TURN_FAILURE_BREAKER_BASE_MS = 5_000;
+export const TURN_FAILURE_BREAKER_MAX_MS = 60_000;
 const LOCAL_PREFLIGHT_REJECTION_PREFIX = "persona-local-preflight-rejection:";
 const LOCAL_PREFLIGHT_MODEL_PREFIX = "persona-local-preflight-model:";
 const LOCAL_PREFLIGHT_PRESET_FAILURE_PREFIX = "persona-local-preflight-preset-failure:";
@@ -3304,6 +3321,12 @@ class OriginActor {
 	#hostHeldSince: number | undefined;
 	/** A proven refusal waits for an explicit model change or /new; process restart clears it. */
 	#modelRefusalPaused = false;
+	/** Last fully-failed turn fingerprint, for the identical-failure circuit breaker. */
+	#turnFailureStreak:
+		| { readonly fingerprint: string; readonly consecutive: number; readonly lastFailureAtMs: number }
+		| undefined;
+	/** While set and in the future, this origin holds its next dispatch after repeated identical failures. */
+	#turnFailureBreakerUntilMs: number | undefined;
 
 	constructor(manager: PersonaSessionManager, originKey: string) {
 		this.#manager = manager;
@@ -3808,6 +3831,7 @@ class OriginActor {
 			clearFailedTurnResetCap(this.#manager.database, tx, this.originKey);
 		});
 		this.#modelRefusalPaused = false;
+		this.#clearTurnFailureBreaker();
 		await this.#manager.discardInbound(discarded);
 		if (previous) {
 			previous.retired = true;
@@ -3907,6 +3931,7 @@ class OriginActor {
 		}
 		if (selection === undefined) this.#appliedModel.delete(binding.sessionId);
 		else this.#appliedModel.set(binding.sessionId, selectIdentity(selection));
+		this.#clearTurnFailureBreaker();
 		this.#manager.log(
 			`persona_model origin=${this.originKey} epoch=${binding.epoch} session=${binding.sessionId} effective=${selection === undefined ? "engine-default" : describeModel(selection)} changed=${receipt.changed} source=/model`,
 		);
@@ -3959,6 +3984,7 @@ class OriginActor {
 	async defaultModelChanged(): Promise<void> {
 		if (!this.#modelRefusalPaused || this.#manager.database.bindings.modelGet(this.originKey)) return;
 		this.#modelRefusalPaused = false;
+		this.#clearTurnFailureBreaker();
 		await this.#dispatchNext();
 	}
 
@@ -4061,6 +4087,7 @@ class OriginActor {
 		}
 		bound.tail = undefined;
 		if (!bound.retired || bound.answerWanted) {
+			this.#noteTurnFailure(error);
 			this.#expirePendingTerminalNotice(bound.turn.triggerMessageId);
 			try {
 				await bound.lifecycle.onFailure?.({ ...bound, error, forceFailureNotice: true });
@@ -5448,6 +5475,14 @@ class OriginActor {
 		await this.#resolveStaleHolds();
 		const trigger = this.#manager.database.inbox.pendingOldest(this.originKey);
 		if (!trigger) return;
+		const breakerUntil = this.#turnFailureBreakerUntilMs;
+		if (breakerUntil !== undefined) {
+			const remaining = breakerUntil - this.#manager.now();
+			if (remaining > 0) {
+				this.#scheduleDispatchRetry(remaining);
+				return;
+			}
+		}
 		const recoveredLegacyAttempts = recoverLegacySubmissionRetry(
 			this.#manager.database,
 			this.originKey,
@@ -6260,6 +6295,44 @@ class OriginActor {
 		}
 		const delay = Math.min(DISPATCH_FAILURE_RETRY_MAX_MS, DISPATCH_FAILURE_RETRY_MS * 2 ** Math.min(attempts - 1, 10));
 		this.#scheduleDispatchRetry(delay);
+	}
+
+	/**
+	 * Records one fully-failed terminal turn for the identical-failure breaker.
+	 * The streak survives a breaker probe so a still-broken upstream keeps backing
+	 * off; a different failure, any successful turn, or an idle gap well past the
+	 * hold resets it.
+	 */
+	#noteTurnFailure(error: GjcRuntimeError): void {
+		const now = this.#manager.now();
+		const fingerprint = formatFailureNotice(error);
+		const previous = this.#turnFailureStreak;
+		const breakerUntil = this.#turnFailureBreakerUntilMs;
+		const continuing =
+			previous !== undefined &&
+			previous.fingerprint === fingerprint &&
+			(now - previous.lastFailureAtMs <= IDENTICAL_TURN_FAILURE_WINDOW_MS ||
+				(breakerUntil !== undefined && now - breakerUntil <= TURN_FAILURE_BREAKER_MAX_MS));
+		const consecutive = continuing ? previous.consecutive + 1 : 1;
+		this.#turnFailureStreak = { fingerprint, consecutive, lastFailureAtMs: now };
+		if (consecutive < IDENTICAL_TURN_FAILURE_THRESHOLD) {
+			this.#turnFailureBreakerUntilMs = undefined;
+			return;
+		}
+		const delayMs = Math.min(
+			TURN_FAILURE_BREAKER_MAX_MS,
+			TURN_FAILURE_BREAKER_BASE_MS * 2 ** Math.min(consecutive - IDENTICAL_TURN_FAILURE_THRESHOLD, 10),
+		);
+		this.#turnFailureBreakerUntilMs = now + delayMs;
+		this.#manager.log(
+			`turn_failure_breaker_open origin=${this.originKey} consecutive=${consecutive} delayMs=${delayMs} code=${error.code ?? "unknown"}`,
+			"warn",
+		);
+	}
+
+	#clearTurnFailureBreaker(): void {
+		this.#turnFailureStreak = undefined;
+		this.#turnFailureBreakerUntilMs = undefined;
 	}
 
 	#scheduleDispatchRetry(delayMs: number): void {
@@ -8532,8 +8605,10 @@ class OriginActor {
 		let lateWatch: TerminalTextLateWatch | undefined;
 		let yieldedToBackground = false;
 		try {
-			if (report.status.status === "terminal_ok" && bound.bootstrapBaseline) {
-				this.#manager.database.core.metaSet(bound.bootstrapBaseline.key, bound.bootstrapBaseline.value);
+			if (report.status.status === "terminal_ok") {
+				this.#clearTurnFailureBreaker();
+				if (bound.bootstrapBaseline)
+					this.#manager.database.core.metaSet(bound.bootstrapBaseline.key, bound.bootstrapBaseline.value);
 			}
 			if ((!bound.retired || bound.answerWanted) && report.status.status === "terminal_ok") {
 				// The owned relay is the live authority: its last assistant message
@@ -8764,6 +8839,8 @@ class OriginActor {
 					await this.#releaseForSubmissionRetry(bound);
 					return;
 				}
+				const failureError = terminalError(report, openTool, failedTurnEvidence);
+				this.#noteTurnFailure(failureError);
 				const owner = {
 					opRef: bound.turn.opRef,
 					originKey: this.originKey,
@@ -8787,7 +8864,7 @@ class OriginActor {
 					this.#expirePendingTerminalNotice(bound.turn.triggerMessageId);
 					await bound.lifecycle.onFailure({
 						...bound,
-						error: terminalError(report, openTool, failedTurnEvidence),
+						error: failureError,
 						status: report,
 						...(recoveredText ? { recoveredText } : {}),
 						...(priorTerminalPlanSealed ? { priorTerminalPlanSealed: true } : {}),
@@ -8809,6 +8886,9 @@ class OriginActor {
 		// send on this session carries it again.
 		if (report.status.status !== "terminal_ok") this.#personaPreamble.delete(bound.sessionId);
 		const resetApplied = this.#resetFailedTurn(bound, report, failedTurnEvidence, terminalRebind);
+		// A fresh session is the remediation for this failure; its next turn is the
+		// probe, not another reason to hold the origin behind the same error.
+		if (resetApplied) this.#clearTurnFailureBreaker();
 		const completed = resetApplied
 			? 1
 			: this.#manager.database.transaction((tx) => {

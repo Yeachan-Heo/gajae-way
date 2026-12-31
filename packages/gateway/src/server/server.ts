@@ -6807,8 +6807,13 @@ async function createInboundTurnLifecycle(
 				.update(JSON.stringify([key, input.turn.triggerMessageId, "model_not_selected"]))
 				.digest("hex")
 				.slice(0, 32)}`;
-			const payload = runtime.delivery.prepare(turnId, origin, notice, undefined, deliveryId);
-			if (payload) {
+			const repeated = runtime.delivery.repeatsFailureNotice(origin, notice);
+			const payload = repeated ? undefined : runtime.delivery.prepare(turnId, origin, notice, undefined, deliveryId);
+			if (repeated)
+				console.warn(
+					`model_refusal_notice_coalesced origin=${key} message=${input.turn.triggerMessageId} deliveryId=${deliveryId}`,
+				);
+			else if (payload) {
 				runtime.delivery.markInflight(deliveryId);
 				broadcastDelivery(runtime, payload);
 			}
@@ -6857,15 +6862,18 @@ async function createInboundTurnLifecycle(
 				// terminal delivery identity instead of emitting another failure. A
 				// hard stall cutoff also sends this notice after interim speech: that
 				// speech did not answer the trigger.
-				const notice = runtime.delivery.prepare(
-					turnId,
-					origin,
-					formatFailureChatNotice(error),
-					undefined,
-					deterministicTerminalDeliveryId(key, input.turn.triggerMessageId, 0),
-				);
-				if (notice) {
-					runtime.delivery.markInflight(notice.deliveryId as string);
+				const failureDeliveryId = deterministicTerminalDeliveryId(key, input.turn.triggerMessageId, 0);
+				const failureText = formatFailureChatNotice(error);
+				const repeated = runtime.delivery.repeatsFailureNotice(origin, failureText);
+				const notice = repeated
+					? undefined
+					: runtime.delivery.prepare(turnId, origin, failureText, undefined, failureDeliveryId);
+				if (repeated)
+					console.warn(
+						`turn_failure_notice_coalesced origin=${key} opRef=${input.turn.opRef} deliveryId=${failureDeliveryId}`,
+					);
+				else if (notice) {
+					runtime.delivery.markInflight(failureDeliveryId);
 					broadcastDelivery(runtime, notice);
 				}
 			}

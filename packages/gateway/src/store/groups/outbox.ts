@@ -345,6 +345,27 @@ export class OutboxGroup {
 		return !!this.#db.prepare("SELECT 1 FROM requester_answers WHERE delivery_id = ? LIMIT 1").get(deliveryId);
 	}
 
+	/**
+	 * True when this exact notice is still unsettled for `originKey`, or is its
+	 * latest delivery and was confirmed since `sinceIso`. Repeated identical
+	 * failures during one outage coalesce into that row instead of queueing a burst.
+	 * An expired notice never reached the conversation, so it hides nothing.
+	 */
+	hasRecentIdenticalNotice(originKey: string, text: string, sinceIso: string): boolean {
+		return (
+			this.#db
+				.prepare(
+					`SELECT 1 FROM deliveries
+					 WHERE origin_key = ?
+					   AND json_extract(payload_json, '$.text') = ?
+					   AND (state IN ('pending','inflight','failed_ambiguous')
+					        OR (state = 'confirmed' AND rowid = (SELECT MAX(rowid) FROM deliveries WHERE origin_key = ?) AND updated_at >= ?))
+					 LIMIT 1`,
+				)
+				.get(originKey, text, originKey, sinceIso) !== null
+		);
+	}
+
 	/** Fresh unsettled rows, with the retry backoff and adapter-ack timeout applied. */
 	listUndelivered(freshnessMs: number, now = Date.now(), ignoreBackoff = false): DeliveryRow[] {
 		const rows = this.#db
