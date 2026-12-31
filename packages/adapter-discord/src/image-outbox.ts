@@ -70,6 +70,13 @@ const MAX_TERMINAL_IMAGES_PER_CHANNEL = 500;
 const MAX_TERMINAL_IMAGES = 10_000;
 const MAX_COMPLETED_IMAGES = 10_000;
 /**
+ * A successful completion stays as restore evidence for the whole replay horizon, so
+ * ordinary watermark progress does not free recent capacity. A per-channel share keeps
+ * one noisy channel from consuming the shared global completion budget while the global
+ * cap still bounds journal storage.
+ */
+const MAX_COMPLETED_IMAGES_PER_CHANNEL = 2_000;
+/**
  * A row parked on shared-budget backpressure is not deliverable work: its bytes
  * were never prepared and the gateway has not been asked about it. It therefore
  * holds its own bound, so a member whose images are denied before authorization
@@ -572,6 +579,8 @@ export class ImageOutbox {
 							MAX_TERMINAL_IMAGES_PER_CHANNEL ||
 						terminal.length >= MAX_TERMINAL_IMAGES ||
 						completed.length >= MAX_COMPLETED_IMAGES ||
+						completed.filter((pending) => pending.channelId === entry.channelId).length >=
+							MAX_COMPLETED_IMAGES_PER_CHANNEL ||
 						declinedAdmissionBlocked
 					)
 						throw new ImageOutboxCapacityError();

@@ -840,14 +840,19 @@ export interface RecoverableChannel {
  *   in-process RecoveryGate acked cache. It says nothing about the write path right now and
  *   can never justify a discard.
  * - `skip`: nothing to send (no engagement, empty content); the cursor advances.
+ * - `hold`: the message cannot be settled yet (an ambiguous legacy ACK whose disposition is
+ *   unresolved). The scan may continue past it, but the durable cursor must stay before it.
  * - `discard-candidate`: this message burned its terminal-failure budget and looks
  *   message-specific. It is NOT discarded here: it is held until a fresh `acked` lands later
  *   in the same pass, which is the only proof the failure is not uniform.
  */
-export type RecoveryDelivery = "acked" | "duplicate" | "unavailable" | "skip" | "discard-candidate";
+export type RecoveryDelivery = "acked" | "duplicate" | "unavailable" | "skip" | "hold" | "discard-candidate";
 
 export interface RecoveryOutcome {
-	/** Highest message id this run walked past (delivered, duplicate, skipped or discarded). */
+	/**
+	 * Highest message id this run may durably advance past (delivered, duplicate, skipped or
+	 * discarded). Stays before the first `hold` so an ambiguous message can be revisited.
+	 */
 	readonly advancedTo: string;
 	readonly delivered: number;
 	/** Messages already acknowledged by an earlier live or recovery attempt. */
@@ -939,6 +944,9 @@ export async function recoverConversation(
 	// the fetched window so one blocked tail message cannot make every later page refetch the
 	// already-processed prefix in the same pass.
 	let scanCursor = cursor;
+	// A held message (ambiguous disposition) freezes the durable cursor even when later
+	// messages in the same pass succeed.
+	let cursorHeld = false;
 	let delivered = 0;
 	let duplicates = 0;
 	let skipped = 0;
@@ -1016,7 +1024,7 @@ export async function recoverConversation(
 			if (skipEmpty && message.content.trim() === "") {
 				// Thread starters / system entries carry no text: skip without a send. This is
 				// not delivery evidence, so it cannot justify a held discard: keep holding.
-				if (held.size === 0) cursor = message.id;
+				if (held.size === 0 && !cursorHeld) cursor = message.id;
 				scanCursor = message.id;
 				skipped++;
 				continue;
@@ -1054,6 +1062,14 @@ export async function recoverConversation(
 				}
 				continue;
 			}
+			if (verdict === "hold") {
+				// Ambiguous disposition: the in-pass scan continues so newer messages are not
+				// blocked, but the durable cursor never advances past this id.
+				scanCursor = message.id;
+				cursorHeld = true;
+				skipped++;
+				continue;
+			}
 			if (verdict === "skip" || verdict === "duplicate") {
 				// Neither is proof that the write path works right now. `skip` sent nothing at
 				// all, and `duplicate` only says some earlier attempt — possibly in a previous
@@ -1061,7 +1077,7 @@ export async function recoverConversation(
 				// id. Held candidates keep being held and the durable cursor stays behind them,
 				// but the in-pass scan moves forward so later pages do not refetch this prefix.
 				scanCursor = message.id;
-				if (held.size === 0) cursor = message.id;
+				if (held.size === 0 && !cursorHeld) cursor = message.id;
 				if (verdict === "duplicate") duplicates++;
 				else skipped++;
 				continue;
@@ -1073,7 +1089,7 @@ export async function recoverConversation(
 			// put an id in `held` and then land it on a later attempt.
 			held.delete(message.id);
 			commitHeld();
-			cursor = message.id;
+			if (!cursorHeld) cursor = message.id;
 			scanCursor = message.id;
 			delivered++;
 		}

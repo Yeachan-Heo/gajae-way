@@ -394,6 +394,25 @@ describe("ImageOutbox", () => {
 		expect((await outbox.load()).filter((entry) => entry.completed)).toHaveLength(10_000);
 	});
 
+	test("completed evidence admission is isolated per channel within the global bound", async () => {
+		const base = 1571558400000000000n;
+		const noisy = Array.from({ length: 2_000 }, (_, index) => ({
+			messageId: String(base + BigInt(index)),
+			channelId: "noisy",
+			completed: true,
+			completedAt: Date.now(),
+		}));
+		await writeFile(path, JSON.stringify(noisy));
+		const outbox = new ImageOutbox(path);
+		await expect(outbox.put({ messageId: String(base + 20_000n), channelId: "noisy" })).rejects.toBeInstanceOf(
+			ImageOutboxCapacityError,
+		);
+		const quiet: PendingImage = { messageId: String(base + 20_001n), channelId: "quiet" };
+		await expect(outbox.put(quiet)).resolves.toBeUndefined();
+		expect(await outbox.get(quiet.messageId)).toEqual(quiet);
+		expect((await outbox.load()).filter((entry) => entry.completed)).toHaveLength(2_000);
+	});
+
 	test("declined fences share a bounded admission budget without eviction", async () => {
 		const at = Date.now() - 60_000;
 		const declined = Array.from({ length: 1_999 }, (_, index) => ({
@@ -883,20 +902,20 @@ describe("ImageOutbox", () => {
 		const base = 1571558400000000000n;
 		const completed = Array.from({ length: 9_999 }, (_, index) => ({
 			messageId: String(base + BigInt(index)),
-			channelId: "channel",
+			channelId: `channel-${index % 10}`,
 			completed: true,
 			completedAt: Date.now(),
 		}));
 		const declined = {
 			messageId: recentSnowflake(9_999, at),
-			channelId: "channel",
+			channelId: "channel-0",
 			completed: true,
 			completedAt: Date.now(),
 			declined: true,
 		};
 		await writeFile(path, JSON.stringify([...completed, declined]));
 		const outbox = new ImageOutbox(path);
-		const admitted: PendingImage = { messageId: recentSnowflake(20_000, at), channelId: "channel" };
+		const admitted: PendingImage = { messageId: recentSnowflake(20_000, at), channelId: "channel-0" };
 		// The completed cap still has one slot: the declined fence is outside it.
 		await expect(outbox.put(admitted)).resolves.toBeUndefined();
 		expect(await outbox.get(admitted.messageId)).toEqual(admitted);

@@ -17,6 +17,7 @@ import {
 	RECOVERY_RETRY_MAX_MS,
 	saveRecoveryCursors,
 	snowflakeFromTimestamp,
+	snowflakeIsAfter,
 } from "../src/recovery";
 
 const bot = { id: "bot" };
@@ -9130,6 +9131,167 @@ test("a base legacy ACK for an image missing restored evidence stays unresolved 
 	}
 }, 15_000);
 
+test("an unresolved base-format ACK holds the recovery cursor before the ambiguous message", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-legacy-ack-hold-"));
+	const cleanupTimers = trackTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "legacy-hold-dm";
+	const now = Date.now();
+	const watermark = snowflakeFromTimestamp(now - 90_000);
+	const id = snowflakeFromTimestamp(now - 60_000);
+	const message = dmMessage(id, channelId, true);
+	const requests: Array<{ verb: string; params: any }> = [];
+	let preparations = 0;
+	try {
+		const { gatewayDbIdentity: _identity, ...base } = emptyCursors();
+		await saveRecoveryCursors(cursorPath, {
+			...base,
+			recoveredThrough: { [channelId]: watermark },
+			knownDms: { [channelId]: { lastSeenAt: new Date(now).toISOString(), seq: 1 } },
+			acknowledged: { [id]: { seq: 2 } },
+			sequence: 2,
+		});
+		const adapter = gateway(
+			cursorPath,
+			async () => ({
+				messages: {
+					fetch: async (query: unknown) => {
+						const single = singleFetchId(query);
+						if (single !== undefined) return single === id ? message : undefined;
+						const after = historyAfter(query);
+						return !after || BigInt(after) < BigInt(id) ? [message] : [];
+					},
+				},
+			}),
+			requests,
+			{},
+			async (verb) => {
+				if (verb === "gateway.status") return { database: { identity: "restored-db" } };
+				if (verb === "gateway.adapterRecovery")
+					return { recorded: true, acceptedMessageIds: [], declinedMessageIds: [] };
+				if (verb !== "chat.send") return { engaged: false, turnId: null };
+				return { engaged: true, turnId: "turn-unexpected" };
+			},
+			async () => {
+				preparations++;
+				return { images: [image], notice: "" };
+			},
+			true,
+			"unused-socket",
+			async () => {},
+			undefined,
+			undefined,
+			["chat.thread-root-reconcile", "gateway.adapterRecovery.inboundEvidence"],
+		);
+		await bounded(adapter.recoverMissedMessages());
+		await adapter.cursorsFlushed;
+		expect(preparations).toBe(0);
+		expect(requests.filter((entry) => entry.verb === "chat.send")).toEqual([]);
+		const cursors = await loadRecoveryCursors(cursorPath);
+		expect(cursors.acknowledged[id]).toMatchObject({ seq: 2, legacyUnresolved: true });
+		const advanced = cursors.recoveredThrough[channelId] as string;
+		expect(advanced).toBeDefined();
+		// The durable cursor stays before the ambiguous ACK so a later accepted-image
+		// replay or disposition resolution can still reach the message.
+		expect(snowflakeIsAfter(id, advanced)).toBe(true);
+		expect(await readFile(outboxPath, "utf8").catch(() => undefined)).toBeUndefined();
+	} finally {
+		cleanupTimers();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 15_000);
+
+test("a base-format ACK for an accepted image replays after a supported DB restore lacks its row", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-legacy-unresolved-accepted-restore-"));
+	const cleanupTimers = trackTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "legacy-unresolved-accepted-restore-dm";
+	const now = Date.now();
+	const watermark = snowflakeFromTimestamp(now - 90_000);
+	const id = snowflakeFromTimestamp(now - 60_000);
+	const message = dmMessage(id, channelId, true);
+	const requests: Array<{ verb: string; params: any }> = [];
+	let preparations = 0;
+	try {
+		await writeFile(
+			outboxPath,
+			JSON.stringify([
+				{
+					messageId: id,
+					channelId,
+					completed: true,
+					completedAt: now - 50_000,
+					dm: true,
+					sourceIdentity: imageSourceIdentity(message),
+					sourceText: message.content,
+					origin: { platform: "discord", kind: "dm", conversationId: channelId, peerId: "human" },
+				},
+			]),
+		);
+		const { gatewayDbIdentity: _identity, ...legacy } = emptyCursors();
+		await saveRecoveryCursors(cursorPath, {
+			...legacy,
+			// The restored gateway snapshot predates this accepted image, so the earlier
+			// restore pass kept the base-format ACK explicitly unresolved.
+			gatewayDbIdentity: "old-db",
+			recoveredThrough: { [channelId]: watermark },
+			knownDms: { [channelId]: { lastSeenAt: new Date(now).toISOString(), seq: 1 } },
+			acknowledged: { [id]: { seq: 2, legacyUnresolved: true } },
+			sequence: 2,
+		});
+		const adapter = gateway(
+			cursorPath,
+			async () => ({
+				messages: {
+					fetch: async (query: unknown) => {
+						const single = singleFetchId(query);
+						if (single !== undefined) return single === id ? message : undefined;
+						const after = historyAfter(query);
+						return !after || BigInt(after) < BigInt(id) ? [message] : [];
+					},
+				},
+			}),
+			requests,
+			{},
+			async (verb) => {
+				if (verb === "gateway.status") return { database: { identity: "restored-db" } };
+				if (verb === "gateway.adapterRecovery")
+					return { recorded: true, acceptedMessageIds: [], declinedMessageIds: [] };
+				if (verb !== "chat.send") return { engaged: false, turnId: null };
+				return { engaged: true, turnId: "turn-replayed" };
+			},
+			async () => {
+				preparations++;
+				return { images: [image], notice: "" };
+			},
+			true,
+			"unused-socket",
+			async () => {},
+			undefined,
+			undefined,
+			["chat.thread-root-reconcile", "gateway.adapterRecovery.inboundEvidence"],
+		);
+		await bounded(adapter.recoverMissedMessages());
+		await adapter.cursorsFlushed;
+		expect(preparations).toBe(1);
+		const sends = requests.filter((entry) => entry.verb === "chat.send");
+		expect(sends).toHaveLength(1);
+		expect(sends[0]?.params).toMatchObject({ messageId: id, images: [image] });
+		expect(sends[0]?.params.engagement?.contextOnly).not.toBe(true);
+		const cursors = await loadRecoveryCursors(cursorPath);
+		expect(cursors.acknowledged[id]?.declined).toBeUndefined();
+		expect(cursors.acknowledged[id]?.legacyUnresolved).toBeUndefined();
+		const rows = JSON.parse(await readFile(outboxPath, "utf8")) as Array<PendingImage>;
+		expect(rows).toMatchObject([{ messageId: id, completed: true }]);
+		expect(rows[0]?.declined).toBeUndefined();
+	} finally {
+		cleanupTimers();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 15_000);
+
 test("an unresolved legacy ACK survives restart without becoming a turn", async () => {
 	const home = await mkdtemp(join(tmpdir(), "discord-legacy-unresolved-restart-"));
 	const cleanupTimers = trackTimers();
@@ -9383,6 +9545,7 @@ test("an unresolved legacy ACK does not block newer messages in its conversation
 		const cursors = await loadRecoveryCursors(cursorPath);
 		expect(cursors.acknowledged[olderId]).toMatchObject({ legacyUnresolved: true });
 		expect(cursors.acknowledged[olderId]?.declined).toBeUndefined();
+		expect(snowflakeIsAfter(olderId, cursors.recoveredThrough[channelId] as string)).toBe(true);
 		expect(await readFile(outboxPath, "utf8").catch(() => undefined)).toBeUndefined();
 	} finally {
 		cleanupTimers();

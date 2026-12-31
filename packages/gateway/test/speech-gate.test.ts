@@ -18,6 +18,8 @@ const ANSWER = "그 에러는 dmPolicy가 owner-only라서 그렇습니다.";
  * no for the narration line and yes for anything else.
  */
 let valueHelp = 0.9;
+let valueGate: Promise<void> | undefined;
+let valueGateStarted: (() => void) | undefined;
 let gate: ReturnType<typeof Bun.serve> | undefined;
 const drafts: string[] = [];
 const saved: Record<string, string | undefined> = {};
@@ -32,6 +34,8 @@ beforeEach(() => {
 	for (const name of ENV) saved[name] = process.env[name];
 	delete process.env.KEV_SHADOW_TOKEN;
 	valueHelp = 0.9;
+	valueGate = undefined;
+	valueGateStarted = undefined;
 	drafts.length = 0;
 	logs.length = 0;
 	gate = Bun.serve({
@@ -42,6 +46,12 @@ beforeEach(() => {
 				drafts.push(body.state);
 				const yes = body.state.includes(NARRATION) ? 0.1 : 0.9;
 				return Response.json({ probs: [0, 1].map(() => [1 - yes, yes]) });
+			}
+			if (valueGate) {
+				const started = valueGateStarted;
+				valueGateStarted = undefined;
+				started?.();
+				await valueGate;
 			}
 			return Response.json({
 				probs: [
@@ -102,7 +112,13 @@ test("a missing draft verdict reads as a response, never as narration", () => {
 	expect(draftScore([0.1, 0.2])).toBeCloseTo(0.15);
 });
 
-async function openChannel(reply: string): Promise<{ send(text: string, engagement: object): Promise<any[]> }> {
+async function openChannel(reply: string): Promise<{
+	send(text: string, engagement: object): Promise<any[]>;
+	start(text: string, engagement: object, messageId: string): string;
+	response(id: string): Promise<any>;
+	frames: any[];
+	database: Store;
+}> {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-speech-gate-"));
 	const config: GatewayConfig = {
 		schemaVersion: 1,
@@ -139,6 +155,8 @@ async function openChannel(reply: string): Promise<{ send(text: string, engageme
 	for (let attempt = 0; attempt < 60 && frames.length < 1; attempt++) await Bun.sleep(5);
 	let sequence = 0;
 	return {
+		frames,
+		database,
 		async send(text, engagement) {
 			const id = `c${++sequence}`;
 			socket.write(
@@ -158,7 +176,42 @@ async function openChannel(reply: string): Promise<{ send(text: string, engageme
 			for (let attempt = 0; attempt < 100; attempt++) await Bun.sleep(5);
 			return frames;
 		},
+		start(text, engagement, messageId) {
+			const id = `c${++sequence}`;
+			socket.write(
+				`${JSON.stringify({
+					v: "0.1",
+					type: "request",
+					id,
+					verb: "chat.send",
+					params: {
+						origin: { platform: "discord", kind: "channel", conversationId: "chan-1" },
+						text,
+						messageId,
+						engagement: { group: true, mentioned: false, ...engagement },
+					},
+				})}\n`,
+			);
+			return id;
+		},
+		async response(id) {
+			for (let attempt = 0; attempt < 400; attempt++) {
+				const found = frames.find((frame) => frame.type === "response" && frame.id === id);
+				if (found) return found;
+				await Bun.sleep(5);
+			}
+			throw new Error(`timed out waiting for response ${id}`);
+		},
 	};
+}
+
+async function bounded<T>(promise: Promise<T>, ms = 8_000): Promise<T> {
+	return Promise.race([
+		promise,
+		Bun.sleep(ms).then(() => {
+			throw new Error("Timed out waiting for gate progress");
+		}),
+	]);
 }
 
 const messages = (frames: any[]) =>
@@ -219,4 +272,32 @@ test("an unreachable gate model fails open", async () => {
 	const room = await openChannel(NARRATION);
 	const frames = await room.send("GJC 모델 설정 어디서 바꿈?", { authorId: "human-1" });
 	expect(messages(frames)).toEqual([NARRATION]);
+});
+
+test("a decline receipt persisted while the pre-turn gate awaits blocks final admission", async () => {
+	valueHelp = 0.9;
+	let releaseGate!: () => void;
+	let markGateStarted!: () => void;
+	valueGate = new Promise<void>((resolve) => {
+		releaseGate = resolve;
+	});
+	const started = new Promise<void>((resolve) => {
+		markGateStarted = resolve;
+	});
+	valueGateStarted = markGateStarted;
+	const room = await openChannel(ANSWER);
+	const pendingTurn = room.start("GJC 설정 뭐로 되어 있어?", { authorId: "human-1" }, "msg-gate-race");
+	await bounded(started);
+	const contextOnly = room.start(
+		"look at this screenshot",
+		{ authorId: "human-1", contextOnly: true },
+		"msg-gate-race",
+	);
+	expect((await room.response(contextOnly)).result).toEqual({ turnId: null, engaged: false });
+	expect(room.frames.some((frame) => frame.type === "response" && frame.id === pendingTurn)).toBe(false);
+	releaseGate();
+	valueGate = undefined;
+	expect((await room.response(pendingTurn)).result).toEqual({ turnId: null, engaged: false });
+	expect(messages(room.frames)).toEqual([]);
+	expect(room.database.inbox.admissionMessage("msg-gate-race")).toBeUndefined();
 });

@@ -4683,6 +4683,23 @@ async function sendChat(
 	// transaction commits. Auto-wakes carry metadata, never the source message.
 	const admission = ingestOrReportDrop(key, messageId, true, () =>
 		options.database.transaction((tx) => {
+			// Another request for this same id can persist a context-only decline receipt
+			// while the pre-turn gate is awaited. Re-read the durable receipt inside the
+			// serialized admission transaction so the cached pre-await snapshot cannot
+			// enqueue a turn the gateway already declined.
+			if (
+				nonLoopback &&
+				inboundMessageId !== undefined &&
+				options.database.inbox.chatDeclinedReceipt(origin.platform, inboundMessageId) !== undefined
+			)
+				return {
+					accepted: false,
+					declined: true,
+					imageConflict: false,
+					crossOriginInFlight: false,
+					watchWakeOrigins: [] as string[],
+					memoryIntentIds: [] as string[],
+				};
 			// A sweep can run while the speech gate is awaited.
 			if (origin.platform === "discord" && duplicate(messageId))
 				return {
@@ -4862,6 +4879,17 @@ async function sendChat(
 			"verb_failed",
 			"messageId is pending or processing in another origin; temporarily unavailable, retry later",
 		);
+	if ("declined" in admission && admission.declined === true) {
+		// A durable decline receipt appeared while the pre-turn gate awaited: this request
+		// is context-only, never an engaged turn.
+		connection.write({
+			v: PROFILE_VERSION,
+			type: "response",
+			id: request.id,
+			result: { turnId: null, engaged: false },
+		});
+		return;
+	}
 	if (!admission.accepted) {
 		// Duplicate message id: already accepted once, so acknowledge without dispatching.
 		connection.write({
