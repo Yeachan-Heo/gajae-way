@@ -513,7 +513,7 @@ test("an authenticated up stop control request stops the foreground broker group
 	const prevToken = process.env[UP_STOP_TOKEN_ENV];
 	process.env[UP_STOP_DIRECTORY_ENV] = directory;
 	process.env[UP_STOP_TOKEN_ENV] = token;
-	const control = { socketPath: upStopSocketPath(directory, token, process.pid), token };
+	const control = { socketPath: upStopSocketPath(directory, process.pid), token };
 	try {
 		const running = quiet(() =>
 			runForegroundBroker(
@@ -545,6 +545,8 @@ test("an authenticated up stop control request stops the foreground broker group
 			await Bun.sleep(10);
 		}
 		expect(ready).toBe(true);
+		expect(process.env[UP_STOP_DIRECTORY_ENV]).toBeUndefined();
+		expect(process.env[UP_STOP_TOKEN_ENV]).toBeUndefined();
 		expect(await requestUpStopControl(control, "stop", { expectedPid: process.pid, timeoutMs: 1_000 })).toEqual({
 			ok: true,
 			pid: process.pid,

@@ -5,7 +5,6 @@ import {
 	chmod,
 	constants as fsConstants,
 	mkdir,
-	mkdtemp,
 	readdir,
 	readFile,
 	rename,
@@ -13,19 +12,20 @@ import {
 	rmdir,
 	writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import {
-	isValidUpStopToken,
 	openProcessOwnershipHandle,
 	type ProcessOwnershipHandle,
 	parseUpStopControl,
+	readUpStopControl,
 	requestUpStopControl,
+	resolveUpStopDirectory,
 	tryLockFile,
 	UP_STOP_DIRECTORY_ENV,
 	UP_STOP_TOKEN_ENV,
 	type UpStopControl,
 	upStopSocketPath,
+	upStopTokenPath,
 } from "@gajae-gateway/home";
 import { GajaewayClient } from "@gajae-gateway/sdk";
 import { effectiveGatewaySocketPath, gatewaySocketAcceptsConnections } from "./gateway-status";
@@ -799,7 +799,6 @@ export const UNIX_UP_LAUNCH_PROCESS_TABLE_ARGS = ["-A", "-ww", "-E", "-o", "pid=
 
 export interface UpStopLaunchEndpoint {
 	readonly directory: string;
-	readonly token: string;
 }
 
 export interface UpLaunchMarker {
@@ -820,9 +819,9 @@ function parseUpStopLaunchEndpoint(value: unknown): UpStopLaunchEndpoint | undef
 	if (value === undefined) return undefined;
 	if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
 	const candidate = value as { directory?: unknown; token?: unknown };
+	if (candidate.token !== undefined) return undefined;
 	if (typeof candidate.directory !== "string" || !isAbsolute(candidate.directory)) return undefined;
-	if (!isValidUpStopToken(candidate.token)) return undefined;
-	return { directory: candidate.directory, token: candidate.token };
+	return { directory: candidate.directory };
 }
 
 function decodeUpLaunchMarker(encoded: string): UpLaunchMarker | undefined {
@@ -885,21 +884,19 @@ export function matchesUpLaunchCommandText(commandText: string, marker: UpLaunch
 	return new RegExp(`${suffix}$`).test(commandText.trim());
 }
 
-function trackedFromLaunchMarker(marker: UpLaunchMarker, pid: number, startIdentity: string): TrackedUpProcess {
+function trackedFromLaunchMarker(
+	marker: UpLaunchMarker,
+	pid: number,
+	startIdentity: string,
+	stopControl?: UpStopControl,
+): TrackedUpProcess {
 	return {
 		role: marker.role,
 		pid,
 		cmd: marker.cmd,
 		startedAt: new Date().toISOString(),
 		startIdentity,
-		...(marker.stopEndpoint === undefined
-			? {}
-			: {
-					stopControl: {
-						socketPath: upStopSocketPath(marker.stopEndpoint.directory, marker.stopEndpoint.token, pid),
-						token: marker.stopEndpoint.token,
-					},
-				}),
+		...(stopControl === undefined ? {} : { stopControl }),
 	};
 }
 
@@ -1053,7 +1050,11 @@ async function defaultFindUntrackedProcesses(home: string): Promise<TrackedUpPro
 			if (pid <= 1 || pid === process.pid) continue;
 			const match = await readLinuxLaunchMarker(pid);
 			if (match === undefined || match.marker.home !== normalizedHome) continue;
-			found.push(trackedFromLaunchMarker(match.marker, pid, match.startIdentity));
+			const stopControl =
+				match.marker.stopEndpoint === undefined
+					? undefined
+					: await readUpStopControl(match.marker.stopEndpoint.directory, pid);
+			found.push(trackedFromLaunchMarker(match.marker, pid, match.startIdentity, stopControl));
 		}
 		return found;
 	}
@@ -1070,7 +1071,11 @@ async function defaultFindUntrackedProcesses(home: string): Promise<TrackedUpPro
 		if (await psParentCarriesLaunchMarker(candidate.pid)) continue;
 		const identityAfter = await readProcessStartIdentity(candidate.pid);
 		if (identityAfter !== identityBefore) continue;
-		found.push(trackedFromLaunchMarker(candidate.marker, candidate.pid, identityBefore));
+		const stopControl =
+			candidate.marker.stopEndpoint === undefined
+				? undefined
+				: await readUpStopControl(candidate.marker.stopEndpoint.directory, candidate.pid);
+		found.push(trackedFromLaunchMarker(candidate.marker, candidate.pid, identityBefore, stopControl));
 	}
 	return found;
 }
@@ -1290,7 +1295,7 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 	const stopControlEnabled = !hasKernelProcessOwnership(openOwnershipHandle);
 	let stopControlDirectory: string | undefined;
 	const ensureStopControlDirectory = async (): Promise<string> => {
-		stopControlDirectory ??= await mkdtemp(join(tmpdir(), "g"));
+		stopControlDirectory ??= await resolveUpStopDirectory(home);
 		return stopControlDirectory;
 	};
 	const setupRunner = options.runSetupFn ?? runSetup;
@@ -1622,7 +1627,12 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 				...spec,
 				env: {
 					...spec.env,
-					[UP_LAUNCH_MARKER_ENV]: encodeUpLaunchMarker(home, role, cmd, stopEndpoint),
+					[UP_LAUNCH_MARKER_ENV]: encodeUpLaunchMarker(
+						home,
+						role,
+						cmd,
+						stopEndpoint === undefined ? undefined : { directory: stopEndpoint.directory },
+					),
 					...(stopEndpoint === undefined
 						? {}
 						: {
@@ -1639,7 +1649,7 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 				stopEndpoint === undefined
 					? undefined
 					: {
-							socketPath: upStopSocketPath(stopEndpoint.directory, stopEndpoint.token, spawned.pid),
+							socketPath: upStopSocketPath(stopEndpoint.directory, spawned.pid),
 							token: stopEndpoint.token,
 						};
 			await registerSpawnedProcess(role, spawned, cmd, stopControl);
@@ -1978,6 +1988,7 @@ export async function runDown(options: DownOptions): Promise<DownResult> {
 		for (const proc of stoppedPids) {
 			if (proc.stopControl !== undefined) {
 				await rm(proc.stopControl.socketPath, { force: true }).catch(() => {});
+				await rm(upStopTokenPath(dirname(proc.stopControl.socketPath), proc.pid), { force: true }).catch(() => {});
 			}
 		}
 

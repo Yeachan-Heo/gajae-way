@@ -1,21 +1,24 @@
 import { rmdirSync, unlinkSync } from "node:fs";
-import { chmod, mkdir, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createConnection, createServer, type Socket } from "node:net";
+import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 
 /**
  * Ownership-bound stop control for `gajaeway up` children on platforms where
  * kernel pidfds are unavailable (macOS and older Linux kernels).
  *
- * Each launched role binds a Unix socket with a compact per-launch name and
- * a random per-launch token. `down` never signals by numeric PID on those
- * platforms: it authenticates to the exact instance's socket and asks that
- * instance to run its normal shutdown path. A hung instance that cannot answer
- * fails closed instead of matching a possibly reused PID.
+ * Each launched role binds a Unix socket and writes its random per-launch token
+ * in a 0600 file inside a private directory. `down` never signals by numeric
+ * PID on those platforms: it authenticates to the exact instance's socket and
+ * asks that instance to run its normal shutdown path. A hung instance that
+ * cannot answer fails closed instead of matching a possibly reused PID.
  */
 
 export const UP_STOP_DIRECTORY_ENV = "GAJAEWAY_UP_STOP_DIR";
 export const UP_STOP_TOKEN_ENV = "GAJAEWAY_UP_STOP_TOKEN";
+/** macOS `sun_path` is 104 bytes including the terminating NUL; stay valid everywhere. */
+export const UP_STOP_SUN_PATH_MAX_BYTES = 104;
 
 export interface UpStopControl {
 	readonly socketPath: string;
@@ -36,16 +39,43 @@ export interface InstalledUpStopEndpoint extends UpStopControl {
 
 const MAX_MESSAGE_BYTES = 4096;
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{8,128}$/;
+/** Upper bound on decimal PID digits; used to decide whether a home socket path fits. */
+const MAX_PID_TEXT = "9999999999";
 
 export function isValidUpStopToken(value: unknown): value is string {
 	return typeof value === "string" && TOKEN_PATTERN.test(value);
 }
 
-export function upStopSocketPath(directory: string, token: string, pid: number): string {
-	// Unix socket paths are short on macOS (sun_path is 104 bytes); keep the
-	// filename compact because the runtime directory is per launch.
-	const suffix = token.replace(/[^A-Za-z0-9]/g, "").slice(0, 6);
-	return join(directory, `${pid}-${suffix}.sock`);
+export function upStopSocketPath(directory: string, pid: number): string {
+	return join(directory, `${pid}.sock`);
+}
+
+export function upStopTokenPath(directory: string, pid: number): string {
+	return join(directory, `${pid}.token`);
+}
+
+/** Byte length of the NUL-terminated Unix socket path must stay within the platform limit. */
+export function upStopPathFits(socketPath: string, maxBytes = UP_STOP_SUN_PATH_MAX_BYTES): boolean {
+	return Buffer.byteLength(socketPath, "utf8") + 1 <= maxBytes;
+}
+
+/**
+ * Prefers a private directory under the gateway home. Falls back to a short
+ * per-launch temp directory only when the home path would exceed the platform
+ * Unix socket path limit. The temp fallback assumes the OS temp directory is
+ * not periodically cleaned under a long-running stack; if even that path is
+ * too long, the role's endpoint install fails closed at startup.
+ */
+export async function resolveUpStopDirectory(home: string): Promise<string> {
+	const homeDirectory = join(home, ".up-stop");
+	if (upStopPathFits(upStopSocketPath(homeDirectory, Number(MAX_PID_TEXT)))) {
+		await mkdir(homeDirectory, { recursive: true, mode: 0o700 });
+		await chmod(homeDirectory, 0o700);
+		return homeDirectory;
+	}
+	const tempDirectory = await mkdtemp(join(tmpdir(), "g"));
+	await chmod(tempDirectory, 0o700);
+	return tempDirectory;
 }
 
 export function parseUpStopControl(value: unknown): UpStopControl | undefined {
@@ -56,9 +86,23 @@ export function parseUpStopControl(value: unknown): UpStopControl | undefined {
 	return { socketPath: candidate.socketPath, token: candidate.token };
 }
 
+/** Reconstructs an orphaned role's stop control from its private token file. */
+export async function readUpStopControl(directory: string, pid: number): Promise<UpStopControl | undefined> {
+	if (!isAbsolute(directory) || !Number.isSafeInteger(pid) || pid <= 1) return undefined;
+	try {
+		const token = (await readFile(upStopTokenPath(directory, pid), "utf8")).trim();
+		if (!isValidUpStopToken(token)) return undefined;
+		return { socketPath: upStopSocketPath(directory, pid), token };
+	} catch {
+		return undefined;
+	}
+}
+
 /**
  * Installs the stop endpoint for this process when `up` passed the control
- * environment. Returns undefined for processes started outside an `up` launch.
+ * environment. The environment variables are removed immediately so children
+ * spawned later do not inherit the credential. Returns undefined for processes
+ * started outside an `up` launch.
  */
 export async function installUpStopEndpoint(options: {
 	readonly env?: NodeJS.ProcessEnv;
@@ -67,12 +111,18 @@ export async function installUpStopEndpoint(options: {
 	const env = options.env ?? process.env;
 	const directory = env[UP_STOP_DIRECTORY_ENV];
 	const token = env[UP_STOP_TOKEN_ENV];
+	delete env[UP_STOP_DIRECTORY_ENV];
+	delete env[UP_STOP_TOKEN_ENV];
 	if (directory === undefined && token === undefined) return undefined;
 	if (typeof directory !== "string" || !isAbsolute(directory) || !isValidUpStopToken(token)) return undefined;
-	const socketPath = upStopSocketPath(directory, token, process.pid);
+	const socketPath = upStopSocketPath(directory, process.pid);
+	const tokenPath = upStopTokenPath(directory, process.pid);
 	await mkdir(directory, { recursive: true, mode: 0o700 });
 	await chmod(directory, 0o700);
 	await rm(socketPath, { force: true });
+	await rm(tokenPath, { force: true });
+	await writeFile(tokenPath, `${token}\n`, { mode: 0o600 });
+	await chmod(tokenPath, 0o600);
 
 	let stopRequested = false;
 	const server = createServer((socket) => {
@@ -141,6 +191,7 @@ export async function installUpStopEndpoint(options: {
 		});
 	} catch (error) {
 		await rm(socketPath, { force: true }).catch(() => {});
+		await rm(tokenPath, { force: true }).catch(() => {});
 		throw error;
 	}
 	server.on("error", () => {});
@@ -149,6 +200,11 @@ export async function installUpStopEndpoint(options: {
 	const cleanup = () => {
 		try {
 			unlinkSync(socketPath);
+		} catch {
+			// Already removed or never created.
+		}
+		try {
+			unlinkSync(tokenPath);
 		} catch {
 			// Already removed or never created.
 		}
@@ -169,6 +225,7 @@ export async function installUpStopEndpoint(options: {
 			process.off("exit", cleanup);
 			await new Promise<void>((resolve) => server.close(() => resolve()));
 			await rm(socketPath, { force: true });
+			await rm(tokenPath, { force: true });
 			try {
 				rmdirSync(dirname(socketPath));
 			} catch {

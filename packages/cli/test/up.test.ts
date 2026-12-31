@@ -1,9 +1,17 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { openProcessOwnershipHandle, type ProcessOwnershipHandle } from "@gajae-gateway/home";
+import {
+	openProcessOwnershipHandle,
+	type ProcessOwnershipHandle,
+	readUpStopControl,
+	requestUpStopControl,
+	resolveUpStopDirectory,
+	UP_STOP_DIRECTORY_ENV,
+	UP_STOP_TOKEN_ENV,
+} from "@gajae-gateway/home";
 import { SetupError } from "../src/setup";
 import {
 	gatewayProbeStateFromStatus,
@@ -3354,7 +3362,7 @@ describe("gajaeway up", () => {
 
 	test("keeps a marker-carried stop endpoint for macOS orphan reconciliation", () => {
 		const home = "/tmp/gajaeway-home";
-		const stopEndpoint = { directory: "/tmp/gajaeway-home/.up-stop", token: "orphan-launch-token" };
+		const stopEndpoint = { directory: "/tmp/gajaeway-home/.up-stop" };
 		const token = Buffer.from(
 			JSON.stringify({ home, role: "daemon", cmd: "/opt/gajaeway-gateway", stopEndpoint }),
 			"utf8",
@@ -3366,6 +3374,85 @@ describe("gajaeway up", () => {
 				marker: { home, role: "daemon", cmd: "/opt/gajaeway-gateway", stopEndpoint },
 			},
 		]);
+		const leaky = Buffer.from(
+			JSON.stringify({
+				home,
+				role: "daemon",
+				cmd: "/opt/gajaeway-gateway",
+				stopEndpoint: { ...stopEndpoint, token: "orphan-secret" },
+			}),
+			"utf8",
+		).toString("base64url");
+		expect(parsePsLaunchProcesses(` 53112 /opt/gajaeway-gateway daemon GAJAEWAY_UP_LAUNCH=${leaky}\n`, home)).toEqual(
+			[],
+		);
+	});
+
+	test("reconciles and stops an orphaned marked role via its token file without a token in the marker", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-orphan-stop-"));
+		const binDir = await mkdtemp(join(tmpdir(), "gajaeway-up-orphan-bin-"));
+		tempDirs.push(home, binDir);
+		const stopModuleUrl = new URL("../../home/src/up-stop.ts", import.meta.url).href;
+		const scriptPath = join(binDir, "gajaeway-gateway");
+		await writeFile(
+			scriptPath,
+			`#!${process.execPath}\nimport { installUpStopEndpoint } from ${JSON.stringify(stopModuleUrl)};\nawait installUpStopEndpoint({ onStop: () => process.exit(0) });\nsetInterval(() => {}, 1000);\n`,
+			{ mode: 0o755 },
+		);
+		const directory = await resolveUpStopDirectory(home);
+		const token = "orphan-recovery-token";
+		const marker = Buffer.from(
+			JSON.stringify({ home, role: "broker", cmd: scriptPath, stopEndpoint: { directory } }),
+			"utf8",
+		).toString("base64url");
+		expect(marker).not.toContain(token);
+		const child = Bun.spawn([scriptPath, "broker"], {
+			cwd: home,
+			env: {
+				...process.env,
+				GAJAEWAY_HOME: home,
+				[UP_STOP_DIRECTORY_ENV]: directory,
+				[UP_STOP_TOKEN_ENV]: token,
+				GAJAEWAY_UP_LAUNCH: marker,
+			},
+			stdin: "ignore",
+			stdout: "ignore",
+			stderr: "ignore",
+			detached: true,
+		});
+		try {
+			let control: { socketPath: string; token: string } | undefined;
+			const deadline = Date.now() + 5_000;
+			while (Date.now() < deadline) {
+				control = await readUpStopControl(directory, child.pid);
+				if (control !== undefined) {
+					const ping = await requestUpStopControl(control, "ping", { expectedPid: child.pid, timeoutMs: 100 });
+					if (ping.ok) break;
+				}
+				await Bun.sleep(10);
+			}
+			expect(control).toBeDefined();
+			if (control === undefined) throw new Error("orphan stop control did not become ready");
+			const res = await runDown({
+				home,
+				log: () => {},
+				probeGateway: async () => false,
+				shutdownGateway: async () => false,
+				openProcessOwnershipHandle: () => undefined,
+				stopTimeoutMs: 5_000,
+				pollIntervalMs: 5,
+			});
+			expect(res.stoppedPids.map((proc) => [proc.role, proc.pid])).toEqual([["broker", child.pid]]);
+			expect(await child.exited).toBe(0);
+		} finally {
+			try {
+				process.kill(child.pid, "SIGKILL");
+			} catch {
+				// Already exited.
+			}
+			await child.exited.catch(() => {});
+			await rm(directory, { recursive: true, force: true });
+		}
 	});
 
 	test("non-Linux command-text validation requires the exact launch path and role arguments", () => {
@@ -3690,7 +3777,7 @@ describe("gajaeway up", () => {
 		const binDir = await mkdtemp(join(tmpdir(), "gajaeway-up-stop-e2e-bin-"));
 		tempDirs.push(home, binDir);
 		const stopModuleUrl = new URL("../../home/src/up-stop.ts", import.meta.url).href;
-		const roleScript = `#!${process.execPath}\nimport { installUpStopEndpoint } from ${JSON.stringify(stopModuleUrl)};\nawait installUpStopEndpoint({ onStop: () => process.exit(0) });\nsetInterval(() => {}, 1000);\n`;
+		const roleScript = `#!${process.execPath}\nimport { installUpStopEndpoint } from ${JSON.stringify(stopModuleUrl)};\nconst stopToken = process.env.GAJAEWAY_UP_STOP_TOKEN ?? "";\nawait installUpStopEndpoint({ onStop: () => process.exit(0) });\nconst inheritedMarker = process.env.GAJAEWAY_UP_LAUNCH ?? "";\nconst child = Bun.spawn([process.execPath, "-e", "process.stdout.write(JSON.stringify(process.env))"], { env: process.env, stdin: "ignore", stdout: "pipe", stderr: "ignore" });\nconst childOutput = await new Response(child.stdout).text();\nawait child.exited;\nawait Bun.write((process.env.GAJAEWAY_HOME ?? ".") + "/leak-" + process.pid + ".json", JSON.stringify({ token: stopToken, marker: inheritedMarker, childOutput }));\nsetInterval(() => {}, 1000);\n`;
 		for (const name of ["gajaeway-gateway", "gajaeway-slack", "gajaeway-discord", "gajaeway-telegram"]) {
 			await writeFile(join(binDir, name), roleScript, { mode: 0o755 });
 		}
@@ -3726,6 +3813,32 @@ describe("gajaeway up", () => {
 		expect(controls.every((control) => control !== undefined)).toBe(true);
 		expect(new Set(controls.map((control) => control?.token)).size).toBe(5);
 		expect(new Set(controls.map((control) => control?.socketPath)).size).toBe(5);
+		let leakFiles: string[] = [];
+		const leakDeadline = Date.now() + 5_000;
+		while (Date.now() < leakDeadline) {
+			leakFiles = (await readdir(home)).filter((name) => name.startsWith("leak-") && name.endsWith(".json"));
+			if (leakFiles.length === 5) break;
+			await Bun.sleep(10);
+		}
+		expect(leakFiles).toHaveLength(5);
+		for (const file of leakFiles) {
+			const leak = JSON.parse(await readFile(join(home, file), "utf8")) as {
+				token: string;
+				marker: string;
+				childOutput: string;
+			};
+			expect(leak.token.length).toBeGreaterThan(0);
+			expect(leak.marker).not.toContain(leak.token);
+			const childEnv = JSON.parse(leak.childOutput) as Record<string, string | undefined>;
+			expect(childEnv[UP_STOP_DIRECTORY_ENV]).toBeUndefined();
+			expect(childEnv[UP_STOP_TOKEN_ENV]).toBeUndefined();
+			expect(leak.childOutput).not.toContain(leak.token);
+			const decoded = JSON.parse(Buffer.from(leak.marker, "base64url").toString("utf8")) as {
+				stopEndpoint?: object;
+			};
+			expect(decoded.stopEndpoint).toEqual({ directory: expect.any(String) });
+			expect(Object.keys(decoded.stopEndpoint ?? {})).toEqual(["directory"]);
+		}
 		try {
 			const res = await runDown({
 				home,
