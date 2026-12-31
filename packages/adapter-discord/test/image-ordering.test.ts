@@ -2874,7 +2874,7 @@ test("both declined dispositions full keeps the retryable intent when cursor ove
 		expect(rows[0]).toMatchObject({
 			messageId: id,
 			channelId,
-			preflight: "pending",
+			preflight: "declined",
 			failureAt: expect.any(Number),
 		});
 		expect(rows[0]?.completed).toBeUndefined();
@@ -3538,7 +3538,8 @@ test("a first-seen preflight-declined image is not acknowledged until its fence 
 		expect(failures).toBe(0);
 		expect(preparations).toBe(0);
 		// The preflight placeholder intent stays retryable (not completed/declined)
-		// while the durable declined fence write is still pending.
+		// while the durable declined fence write is still pending, but its durable
+		// declined preflight disposition prevents a policy change from promoting it.
 		expect(JSON.parse(await readFile(outboxPath, "utf8"))).toEqual([
 			{
 				messageId: id,
@@ -3546,7 +3547,7 @@ test("a first-seen preflight-declined image is not acknowledged until its fence 
 				createdAt: expect.any(Number),
 				sourceIdentity: imageSourceIdentity(message),
 				sourceText: "describe this",
-				preflight: "pending",
+				preflight: "declined",
 				live: true,
 				dm: true,
 				failureAt: expect.any(Number),
@@ -4768,7 +4769,7 @@ test("both declined dispositions full keeps retryable intent when cursor is unav
 		let rows = JSON.parse(await readFile(outboxPath, "utf8")) as Array<Record<string, unknown>>;
 		expect(rows).toHaveLength(4_001);
 		const retained = rows.find((row) => row.messageId === id);
-		expect(retained).toMatchObject({ preflight: "pending", failureAt: expect.any(Number) });
+		expect(retained).toMatchObject({ preflight: "declined", failureAt: expect.any(Number) });
 		expect(retained?.completed).toBeUndefined();
 		expect(retained?.declined).toBeUndefined();
 
@@ -4862,7 +4863,7 @@ test("both declined dispositions full keeps retryable intent when cursor flush f
 		let rows = JSON.parse(await readFile(outboxPath, "utf8")) as Array<Record<string, unknown>>;
 		expect(rows).toHaveLength(4_001);
 		const placeholder = rows.find((row) => row.messageId === id);
-		expect(placeholder).toMatchObject({ preflight: "pending", failureAt: expect.any(Number) });
+		expect(placeholder).toMatchObject({ preflight: "declined", failureAt: expect.any(Number) });
 		expect(placeholder?.completed).toBeUndefined();
 		expect(placeholder?.declined).toBeUndefined();
 		expect((await loadRecoveryCursors(cursorPath)).acknowledged[id]).toBeUndefined();
@@ -4876,7 +4877,7 @@ test("both declined dispositions full keeps retryable intent when cursor flush f
 		expect(requests.filter((entry) => entry.verb === "chat.send")).toHaveLength(0);
 		rows = JSON.parse(await readFile(outboxPath, "utf8")) as Array<Record<string, unknown>>;
 		expect(rows).toHaveLength(4_001);
-		expect(rows.find((row) => row.messageId === id)).toMatchObject({ preflight: "pending" });
+		expect(rows.find((row) => row.messageId === id)).toMatchObject({ preflight: "declined" });
 		expect((await loadRecoveryCursors(cursorPath)).acknowledged[id]).toBeUndefined();
 
 		// A later retry persists the declined acknowledgement before acknowledging.
@@ -4888,6 +4889,138 @@ test("both declined dispositions full keeps retryable intent when cursor flush f
 		expect(sends[0]?.params).toMatchObject({ messageId: id, engagement: { contextOnly: true } });
 		rows = JSON.parse(await readFile(outboxPath, "utf8")) as Array<Record<string, unknown>>;
 		expect(rows).toHaveLength(4_000);
+		expect(rows.find((row) => row.messageId === id)).toBeUndefined();
+		expect((await loadRecoveryCursors(cursorPath)).acknowledged[id]).toMatchObject({ declined: true });
+	} finally {
+		held.cleanup();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 15_000);
+
+test("dual decline-fence persistence failure survives restart and policy change as context-only", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-declined-dual-restart-"));
+	const held = holdRetryTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "declined-dual-restart";
+	const now = Date.now();
+	// Older than the bootstrap lookback so durable replay runs without a cursor.
+	const id = snowflakeFromTimestamp(now - 2 * 24 * 60 * 60 * 1000);
+	const message = {
+		id,
+		content: "look at this",
+		author: { id: "human", username: "human", bot: false },
+		channel: { id: channelId, name: "general", isDMBased: () => false },
+		mentions: { has: () => false },
+		attachments: [{ name: "photo.png", contentType: "image/png", url: "https://cdn.discordapp.com/photo.png" }],
+	};
+	const fences = Array.from({ length: 2_000 }, (_, index) => ({
+		messageId: snowflakeFromTimestamp(now - 180_000 - (2_000 - index)),
+		channelId,
+		completed: true,
+		completedAt: now,
+		declined: true,
+	}));
+	const fallbacks = Array.from({ length: 2_000 }, (_, index) => ({
+		messageId: snowflakeFromTimestamp(now - 240_000 - (2_000 - index)),
+		channelId,
+		completed: true,
+		completedAt: now,
+		declined: true,
+		contextOnly: true,
+	}));
+	const placeholder = {
+		messageId: id,
+		channelId,
+		createdAt: now,
+		sourceIdentity: imageSourceIdentity(message as never),
+		sourceText: message.content,
+		preflight: "pending",
+	};
+	const requests: Array<{ verb: string; params: any }> = [];
+	let policyEngages = false;
+	const channel = {
+		messages: {
+			fetch: async (query: unknown) => {
+				const single = singleFetchId(query);
+				if (single !== undefined) return single === id ? message : undefined;
+				const after = historyAfter(query);
+				return !after || BigInt(after) < BigInt(id) ? [message] : [];
+			},
+		},
+	};
+	const requestImpl = async (verb: string, params: unknown) => {
+		if (verb === "gateway.status") return { database: { identity: "test-db" } };
+		if (verb !== "chat.send") return { engaged: false, turnId: null };
+		const contextOnly = (params as { engagement?: { contextOnly?: boolean } }).engagement?.contextOnly === true;
+		if (contextOnly) return { engaged: false, turnId: null };
+		return policyEngages ? { engaged: true, turnId: "turn-promoted" } : { engaged: false, turnId: null };
+	};
+	try {
+		// Both local fence budgets are full and the cursor store is unreadable: the
+		// decline fence cannot persist anywhere yet when preflight declines.
+		await writeFile(outboxPath, JSON.stringify([...fences, ...fallbacks, placeholder]));
+		await mkdir(cursorPath);
+		const adapter = gateway(
+			cursorPath,
+			async () => channel,
+			requests,
+			{ [channelId]: { engagement: "open" } },
+			requestImpl,
+			async () => {
+				throw new Error("image preparation must not run for a declined image");
+			},
+			true,
+			"unused-socket",
+			async () => {},
+			async () => ({ engaged: policyEngages }),
+		);
+		await bounded(adapter.recoverMissedMessages());
+		await adapter.cursorsFlushed;
+		expect(requests.filter((entry) => entry.verb === "chat.send")).toHaveLength(0);
+		let rows = JSON.parse(await readFile(outboxPath, "utf8")) as Array<Record<string, unknown>>;
+		expect(rows).toHaveLength(4_001);
+		expect(rows.find((row) => row.messageId === id)).toMatchObject({
+			preflight: "declined",
+			failureAt: expect.any(Number),
+		});
+
+		// Restart after repairing the cursor while the policy now engages. The
+		// durable declined preflight disposition must keep recovery context-only.
+		await rm(cursorPath, { recursive: true, force: true });
+		await saveRecoveryCursors(cursorPath, {
+			...emptyCursors(),
+			recoveredThrough: { [channelId]: snowflakeFromTimestamp(now - 90_000) },
+		});
+		policyEngages = true;
+		const restartedRequests: Array<{ verb: string; params: any }> = [];
+		const restarted = gateway(
+			cursorPath,
+			async () => channel,
+			restartedRequests,
+			{ [channelId]: { engagement: "open" } },
+			requestImpl,
+			async () => {
+				throw new Error("image preparation must not run after restart");
+			},
+			true,
+			"unused-socket",
+			async () => {},
+			async () => ({ engaged: policyEngages }),
+		);
+		await bounded(restarted.recoverMissedMessages());
+		await restarted.cursorsFlushed;
+		expect(
+			restartedRequests.filter(
+				(entry) =>
+					entry.verb === "chat.send" &&
+					(entry.params.images !== undefined || entry.params.engagement?.contextOnly !== true),
+			),
+		).toEqual([]);
+		const sends = restartedRequests.filter((entry) => entry.verb === "chat.send");
+		expect(sends.length).toBeGreaterThanOrEqual(1);
+		for (const send of sends) expect(send.params).toMatchObject({ messageId: id, engagement: { contextOnly: true } });
+		rows = JSON.parse(await readFile(outboxPath, "utf8")) as Array<Record<string, unknown>>;
 		expect(rows.find((row) => row.messageId === id)).toBeUndefined();
 		expect((await loadRecoveryCursors(cursorPath)).acknowledged[id]).toMatchObject({ declined: true });
 	} finally {

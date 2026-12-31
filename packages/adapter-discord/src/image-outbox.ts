@@ -24,9 +24,11 @@ export type PendingImage = {
 	/**
 	 * Live image engagement gate: pending waits for the gateway probe, authorized
 	 * permits preparation and delivery, retryable means the probe was unavailable
-	 * and must run again. A persisted intent with none of these predates the gate.
+	 * and must run again, and declined is the durable preflight refusal that must
+	 * only repair context and can never be promoted by a later policy change. A
+	 * persisted intent with none of these predates the gate.
 	 */
-	readonly preflight?: "pending" | "authorized" | "retryable";
+	readonly preflight?: "pending" | "authorized" | "retryable" | "declined";
 	/** Gateway policy or adapter pre-send policy declined this send: no work ran, so no quota-charged tombstone. */
 	readonly declined?: boolean;
 	/**
@@ -71,6 +73,11 @@ export function imageReplayEvidence({ sourceIdentity, sourceText, origin }: Pend
 const SNOWFLAKE = /^\d{1,20}$/;
 /** New unresolved intents are refused past this bound; existing intents keep retrying. */
 const MAX_UNRESOLVED_IMAGES = 1_000;
+/**
+ * One request can fill a frame of almost 1 MiB and every write rewrites the whole
+ * journal, so unresolved requests are bounded in total bytes as well as in count.
+ */
+export const MAX_UNRESOLVED_IMAGE_BYTES = 64 * 1024 * 1024;
 /** Terminal evidence is finite without eviction: admission backs off at these bounds. */
 const MAX_TERMINAL_IMAGES_PER_CHANNEL = 500;
 const MAX_TERMINAL_IMAGES = 10_000;
@@ -176,7 +183,12 @@ function validateEntry(value: unknown): asserts value is PendingImage {
 		("audited" in value && typeof value.audited !== "boolean") ||
 		("live" in value && typeof value.live !== "boolean") ||
 		("preflight" in value &&
-			!(value.preflight === "pending" || value.preflight === "authorized" || value.preflight === "retryable")) ||
+			!(
+				value.preflight === "pending" ||
+				value.preflight === "authorized" ||
+				value.preflight === "retryable" ||
+				value.preflight === "declined"
+			)) ||
 		("declined" in value && typeof value.declined !== "boolean") ||
 		("declinedPending" in value && typeof value.declinedPending !== "boolean") ||
 		("adapterDeclined" in value && typeof value.adapterDeclined !== "boolean") ||
@@ -238,6 +250,10 @@ function reachableGuildOrigin(entry: PendingImage): OriginRef | undefined {
 	if (entry.origin !== undefined) return entry.origin;
 	const origin = entry.request?.origin;
 	return isRecord(origin) ? (origin as unknown as OriginRef) : undefined;
+}
+
+function requestBytes(entry: PendingImage | undefined): number {
+	return entry?.request === undefined ? 0 : Buffer.byteLength(JSON.stringify(entry.request), "utf8");
 }
 
 function compactDeclinedFence(entry: PendingImage): PendingImage {
@@ -610,9 +626,16 @@ export class ImageOutbox {
 					)
 						throw new ImageOutboxCapacityError();
 				}
-				if (entry.request && !existing?.request) {
+				if (entry.request) {
 					const work = pruned.filter((row) => !row.completed && !row.terminal && row.request);
-					if (work.length > MAX_UNRESOLVED_IMAGES) throw new ImageOutboxCapacityError();
+					if (!existing?.request && work.length > MAX_UNRESOLVED_IMAGES) throw new ImageOutboxCapacityError();
+					// Only a request that adds bytes is refused: retry bookkeeping on an
+					// admitted request must land even when the journal is already full.
+					if (
+						requestBytes(entry) > requestBytes(existing) &&
+						work.reduce((total, row) => total + requestBytes(row), 0) > MAX_UNRESOLVED_IMAGE_BYTES
+					)
+						throw new ImageOutboxCapacityError();
 				}
 				// Evidence caps gate new intents only. A parked row is already an admitted
 				// intent, so its promotion must not be blocked by evidence that cannot be

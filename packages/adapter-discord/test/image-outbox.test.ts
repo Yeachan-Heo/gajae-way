@@ -7,6 +7,7 @@ import {
 	ensureDurableDirectory,
 	ImageOutbox,
 	ImageOutboxCapacityError,
+	MAX_UNRESOLVED_IMAGE_BYTES,
 	type PendingImage,
 	syncDirectory,
 } from "../src/image-outbox";
@@ -1046,6 +1047,35 @@ describe("ImageOutbox", () => {
 		await outbox.put({ ...entries[0]!, failureAt: Date.now() });
 		await outbox.put({ messageId: String(base + 2_001n), channelId: "channel", terminal: true, audited: true });
 	});
+
+	test("unresolved requests share a byte budget that never blocks updates to admitted ones", async () => {
+		const row = (index: number, bytes: number): PendingImage => ({
+			messageId: recentSnowflake(index),
+			channelId: `channel-${index}`,
+			request: { payload: "x".repeat(bytes) },
+		});
+		const half = MAX_UNRESOLVED_IMAGE_BYTES / 2;
+		const outbox = new ImageOutbox(path);
+		const first = row(1, half - 1024);
+		await outbox.put(first);
+		await outbox.put(row(2, half - 1024));
+		await expect(outbox.put(row(3, 4096))).rejects.toBeInstanceOf(ImageOutboxCapacityError);
+		// A replacement is charged for its new size and leaves the admitted request intact.
+		await expect(outbox.put({ ...first, request: row(1, half + 4096).request })).rejects.toBeInstanceOf(
+			ImageOutboxCapacityError,
+		);
+		expect(await outbox.get(first.messageId)).toEqual(first);
+
+		// Retry bookkeeping lands even on a journal that is already over the budget.
+		const over = row(4, MAX_UNRESOLVED_IMAGE_BYTES + 1024);
+		await writeFile(path, JSON.stringify([over]));
+		const full = new ImageOutbox(path);
+		await full.put({ ...over, failureAt: 1 });
+		expect(await full.get(over.messageId)).toMatchObject({ failureAt: 1 });
+		// Finishing the oversized request frees the budget for new ones.
+		await full.put({ messageId: over.messageId, channelId: over.channelId, completed: true });
+		await full.put(row(5, 4096));
+	}, 30_000);
 
 	test("terminal audit rows are retained and only bind admission at the evidence cap", async () => {
 		const base = 1571558400000000000n;

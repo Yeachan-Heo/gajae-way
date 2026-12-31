@@ -3393,6 +3393,33 @@ export class ReconnectingGateway {
 	}
 
 	/**
+	 * Persist the preflight-declined disposition on an admitted unresolved intent
+	 * before deferring it. Without this, recovery could re-run preflight after a
+	 * policy change and promote a previously declined image. If the outbox write
+	 * itself fails, the gateway's durable context-only decline receipt is the
+	 * equivalent fence and recovery re-evaluates chat.preflight as declined.
+	 */
+	private async persistDeclinedIntent(
+		entry: PendingImage,
+		message: DiscordInboundMessage,
+		origin: OriginRef,
+		engagement: EngagementContext,
+	): Promise<PendingImage | undefined> {
+		if (entry.completed === true || entry.terminal === true) return undefined;
+		if (entry.preflight === "declined") return entry;
+		const marked: PendingImage = { ...entry, preflight: "declined" };
+		try {
+			await this.#imageOutbox.put(marked);
+			this.#imageAdmissionFailures.delete(entry.messageId);
+			return marked;
+		} catch (error) {
+			if (error instanceof ImageOutboxClosedError) return undefined;
+			await this.recordDeclinedImageContext(message, origin, engagement);
+			return undefined;
+		}
+	}
+
+	/**
 	 * Persist an authoritative declined disposition before publishing context-only
 	 * ingestion, then finalize the fence only after the context record succeeds.
 	 * Retries and recovery observing the disposition stay context-repair-only, so a
@@ -3477,8 +3504,10 @@ export class ReconnectingGateway {
 							: `Discord declined image durable fence unavailable message=${message.id} channel=${channelId} (${marked}); keeping retryable intent for later ingestion.`,
 					);
 					const retryEntry = entry ?? disposition;
-					if (retryEntry && retryEntry.completed !== true && retryEntry.terminal !== true)
-						return await this.deferImageFailure(retryEntry);
+					if (retryEntry && retryEntry.completed !== true && retryEntry.terminal !== true) {
+						const marked = await this.persistDeclinedIntent(retryEntry, message, sourceOrigin, engagement);
+						return await this.deferImageFailure(marked ?? retryEntry);
+					}
 					return "unavailable";
 				}
 				if (marked === "expired") await this.cursorsFlushed;
@@ -3544,7 +3573,10 @@ export class ReconnectingGateway {
 			console.error(
 				`Discord image preflight-declined handling failed message=${message.id}: ${error instanceof Error ? error.message : String(error)}; retrying without preparing.`,
 			);
-			if (disposition && !disposition.completed && !disposition.terminal) return this.deferImageFailure(disposition);
+			if (disposition && !disposition.completed && !disposition.terminal) {
+				const marked = await this.persistDeclinedIntent(disposition, message, sourceOrigin, engagement);
+				return this.deferImageFailure(marked ?? disposition);
+			}
 			return "unavailable";
 		}
 		this.forgetAttempts(message.id);
@@ -3746,7 +3778,13 @@ export class ReconnectingGateway {
 				this.#imageAdmissionFailures.delete(message.id);
 				this.#imageUnsent.delete(message.id);
 			}
-			if (!entry.request && entry.completed !== true && entry.terminal !== true && entry.preflight !== "authorized") {
+			if (
+				!entry.request &&
+				entry.completed !== true &&
+				entry.terminal !== true &&
+				entry.preflight !== "authorized" &&
+				entry.preflight !== "declined"
+			) {
 				// A fresh-thread image reply may arrive while its mention-open root is
 				// still awaiting durable acceptance. Preflight before that barrier settles
 				// observes no durable root engagement and would permanently decline the
@@ -3762,6 +3800,11 @@ export class ReconnectingGateway {
 					entry = { ...entry, preflight: "retryable" };
 					await this.#imageOutbox.put(entry);
 				}
+			} else if (entry.preflight === "declined" && preflight === undefined) {
+				await this.ensureCursors();
+				// A durable declined acknowledgement already fences this intent; keep the
+				// existing completion path for it instead of publishing context again.
+				if (!(await this.hasDurableDeclinedAcknowledgement(entry.messageId))) preflight = "declined";
 			}
 		} catch (error) {
 			if (error instanceof ImageOutboxClosedError) return "unavailable";

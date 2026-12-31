@@ -450,12 +450,19 @@ export function expireUnresolvedLegacyAcknowledgements(
 	const cutoff = nowMs - IMAGE_REPLAY_RETENTION_MS;
 	let checkpoint: string | undefined;
 	let acknowledged: Record<string, RecoveryAcknowledgedEntry> | undefined;
+	const expired = new Map<string, { newestId: string; count: number }>();
 	for (const [id, entry] of Object.entries(state.acknowledged)) {
 		if (entry.legacyUnresolved !== true) continue;
 		const timestamp = snowflakeMessageTimestamp(id);
 		if (timestamp === undefined || timestamp >= cutoff) continue;
 		acknowledged ??= { ...state.acknowledged };
 		delete acknowledged[id];
+		const conversationId = entry.originKey ?? "unknown";
+		const seen = expired.get(conversationId);
+		expired.set(conversationId, {
+			newestId: seen === undefined || snowflakeIsAfter(id, seen.newestId) ? id : seen.newestId,
+			count: (seen?.count ?? 0) + 1,
+		});
 		if (checkpoint === undefined || snowflakeIsAfter(id, checkpoint)) checkpoint = id;
 	}
 	if (acknowledged === undefined || checkpoint === undefined) return state;
@@ -466,7 +473,20 @@ export function expireUnresolvedLegacyAcknowledgements(
 	const quarantined = Object.fromEntries(
 		Object.entries(state.quarantined).map(([id, entry]) => [id, { ...entry, watermark: advance(entry.watermark) }]),
 	);
-	return { ...state, acknowledged, recoveredThrough, quarantined };
+	let next: RecoveryCursorState = { ...state, acknowledged, recoveredThrough, quarantined };
+	// These messages are never replayed, so leave the operator a record of the gap. One
+	// record per conversation keeps a large expiry from evicting other dead letters.
+	const at = new Date(nowMs).toISOString();
+	for (const [conversationId, { newestId, count }] of expired)
+		next = recordDeadLetter(next, {
+			messageId: newestId,
+			conversationId,
+			classification: "write-path-unknown",
+			attempts: 0,
+			at,
+			summary: `${count} message(s) up to this id were acknowledged before the gateway database was replaced and expired without evidence that they were handled`,
+		});
+	return next;
 }
 
 /**

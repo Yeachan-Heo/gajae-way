@@ -6339,6 +6339,9 @@ test("expiring unresolved legacy ACKs checkpoints the recovery boundary before d
 	expect(next.recoveredThrough.stale).toBe(expiredLater);
 	expect(next.recoveredThrough.ahead).toBe(aheadWatermark);
 	expect(next.quarantined.parked?.watermark).toBe(expiredLater);
+	expect(next.deadLetters).toMatchObject([
+		{ messageId: expiredLater, conversationId: "unknown", summary: expect.stringContaining("2 message(s)") },
+	]);
 	expect(expireUnresolvedLegacyAcknowledgements(next, now)).toBe(next);
 	// Recording a new acknowledgement after expiry preserves the same checkpointed state.
 	const fresh = snowflakeFromTimestamp(now - 10_000);
