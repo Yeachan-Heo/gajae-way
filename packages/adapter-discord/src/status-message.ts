@@ -175,7 +175,12 @@ class StatusMessageStore {
 	async forget(messageId: string): Promise<void> {
 		await this.ensureLoaded();
 		if (!this.#messages.delete(messageId)) return;
-		await this.#save();
+		try {
+			await this.#save();
+		} catch {
+			// #save already logged the persist failure; the Discord message is gone
+			// and any stale durable record is retried by startup cleanup.
+		}
 	}
 
 	async #save(): Promise<void> {
@@ -183,15 +188,18 @@ class StatusMessageStore {
 			version: 1,
 			messages: Object.fromEntries(this.#messages),
 		};
+		let failure: unknown;
 		const run = this.#saving.then(async () => {
 			try {
 				await atomicWriteFile(this.path, `${JSON.stringify(payload, null, "\t")}\n`);
 			} catch (error) {
+				failure = error;
 				this.log.error(`Discord status message store persist failed at ${this.path}: ${errorText(error)}`);
 			}
 		});
 		this.#saving = run;
 		await run;
+		if (failure !== undefined) throw failure;
 	}
 }
 
@@ -313,7 +321,7 @@ export class ActivityStatusMessage {
 	async update(progress: ChatProgressPayload): Promise<void> {
 		if (progress.origin.platform !== "discord") return;
 		const conversationId = progress.origin.conversationId;
-		if (progress.final || progress.statusMessageAllowed === false) {
+		if (progress.final || progress.statusMessageAllowed !== true) {
 			await this.clear(conversationId);
 			return;
 		}
@@ -455,10 +463,37 @@ export class ActivityStatusMessage {
 			if (messageId) {
 				entry.messageId = messageId;
 				if (isStatusMessageTarget(sent)) entry.message = sent;
-				await this.#store.remember(messageId, {
-					conversationId: entry.conversationId,
-					channelId: entry.channelId,
-				});
+				try {
+					await this.#store.remember(messageId, {
+						conversationId: entry.conversationId,
+						channelId: entry.channelId,
+					});
+				} catch (storeError) {
+					// Discord accepted the send but the id was not persisted. Delete the
+					// message immediately; if that fails keep it in memory so the normal
+					// turn-end clear retries the delete.
+					try {
+						await this.#deleteMessage(entry);
+					} catch (deleteError) {
+						if (!isGoneError(deleteError)) {
+							this.log.error(
+								`Discord status message post cleanup failed for ${entry.conversationId} message=${messageId} after store persist failure: ${errorText(deleteError)}`,
+							);
+							entry.lastRenderedActivity = rendered;
+							entry.lastRenderedAt = this.now();
+							entry.phase = "posted";
+							return;
+						}
+					}
+					entry.messageId = undefined;
+					entry.message = undefined;
+					await this.#store.forget(messageId);
+					entry.phase = "failed";
+					this.log.error(
+						`Discord status message post rolled back for ${entry.conversationId} message=${messageId} after store persist failure: ${errorText(storeError)}`,
+					);
+					return;
+				}
 			} else if (isStatusMessageTarget(sent)) {
 				entry.message = sent;
 			}

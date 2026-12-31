@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { channelPolicyAdmitsBotChatter } from "@gajae-gateway/protocol";
 import type { GatewayConfig } from "../src/config";
 import { decideEngagement } from "../src/engagement/policy";
 
@@ -80,6 +81,19 @@ test("mention allowlist gates group mention commands and DMs but never open chan
 	expect(decideEngagement(dm, { mentioned: false, group: false, authorId: "owner-1" }, base as never).engaged).toBe(
 		true,
 	);
+});
+
+test("audience-only policies use the closed default and do not admit bot chatter", () => {
+	for (const audience of ["all", "bot-only"] as const) {
+		expect(channelPolicyAdmitsBotChatter({ audience })).toBe(false);
+		expect(channelPolicyAdmitsBotChatter({ engagement: "closed", audience })).toBe(false);
+		expect(channelPolicyAdmitsBotChatter({ engagement: "open", audience })).toBe(true);
+		const cfg = { ...config, channels: { channel: { audience } } };
+		expect(
+			decideEngagement({ platform: "discord", kind: "channel", conversationId: "channel" }, engagement, cfg),
+		).toEqual({ engaged: false, botAudienceAdmission: false });
+	}
+	expect(channelPolicyAdmitsBotChatter(undefined)).toBe(false);
 });
 
 test("bot authors never get the open-channel free pass; a bot mention still engages", () => {

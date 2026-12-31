@@ -35,7 +35,8 @@ export interface ChannelEngagementDecision {
  */
 export function channelPolicyAdmitsBotChatter(policy: ChannelEngagementPolicy | undefined): boolean {
 	if (!policy) return false;
-	if (policy.engagement === "closed") return false;
+	const mode = policy.engagement ?? "closed";
+	if (mode === "closed") return false;
 	return policy.audience === "all" || policy.audience === "bot-only";
 }
 

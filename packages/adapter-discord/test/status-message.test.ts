@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ChatProgressPayload } from "@gajae-gateway/protocol";
@@ -38,6 +38,7 @@ function progress(overrides: Partial<ChatProgressPayload> = {}): ChatProgressPay
 		toolCalls: 1,
 		outputTokens: 100,
 		activity: { kind: "tool", label: "bash", detail: "Running tests", detailSource: "intent" },
+		statusMessageAllowed: true,
 		...overrides,
 	};
 }
@@ -546,6 +547,8 @@ test("per-channel override enables or disables the status message and bot-admitt
 		expect(sendsByChannel.get("botOnly") ?? []).toEqual([]);
 		expect(statusMessageAllowedForChannel({ engagement: "open", audience: "all" })).toBe(false);
 		expect(statusMessageAllowedForChannel({ engagement: "closed", audience: "all" })).toBe(true);
+		expect(statusMessageAllowedForChannel({ audience: "all" })).toBe(true);
+		expect(statusMessageAllowedForChannel({ audience: "bot-only" })).toBe(true);
 		for (const id of ["overrideOn", "overrideOff", "botRoom", "botOnly"]) await status.clear(id);
 	});
 });
@@ -641,6 +644,91 @@ test("gateway-authoritative statusMessageAllowed=false suppresses posting even w
 		await eventually(() => posted.sends.length === 1);
 		await postedStatus.update(progress({ statusMessageAllowed: false }));
 		await eventually(() => posted.deletions.length === 1);
+	});
+});
+
+test("missing statusMessageAllowed (older gateway) fails closed and never posts", async () => {
+	const withoutFlag = () => {
+		const payload = progress();
+		delete (payload as { statusMessageAllowed?: boolean }).statusMessageAllowed;
+		return payload;
+	};
+	await withTempHome(async (home) => {
+		const h = harness();
+		const status = new ActivityStatusMessage(
+			h.discord,
+			h.log,
+			Date.now,
+			{ enabled: true, delayMs: 1, editThrottleMs: 100, deleteRetries: 0 },
+			{},
+			join(home, "status-messages.json"),
+		);
+		status.arm("channel-1");
+		await status.update(withoutFlag());
+		await Bun.sleep(20);
+		expect(h.sends).toEqual([]);
+		await status.clear("channel-1");
+
+		const posted = harness();
+		const postedStatus = new ActivityStatusMessage(
+			posted.discord,
+			posted.log,
+			Date.now,
+			{ enabled: true, delayMs: 1, editThrottleMs: 100, deleteRetries: 0 },
+			{},
+			join(home, "status-messages-2.json"),
+		);
+		postedStatus.arm("channel-1");
+		await postedStatus.update(progress());
+		await eventually(() => posted.sends.length === 1);
+		await postedStatus.update(withoutFlag());
+		await eventually(() => posted.deletions.length === 1);
+	});
+});
+
+test("failed id persistence deletes the just-sent status message immediately", async () => {
+	await withTempHome(async (home) => {
+		const storePath = join(home, "status-store-dir");
+		await mkdir(storePath);
+		const h = harness();
+		const status = new ActivityStatusMessage(
+			h.discord,
+			h.log,
+			Date.now,
+			{ enabled: true, delayMs: 1, editThrottleMs: 100, deleteRetries: 0 },
+			{},
+			storePath,
+		);
+		status.arm("channel-1");
+		await status.update(progress());
+		await eventually(() => h.sends.length === 1);
+		await status.drain();
+		expect(h.deletions).toEqual(["status-1"]);
+		expect(h.errors.some((line) => line.includes("rolled back"))).toBe(true);
+	});
+});
+
+test("failed id persistence keeps the message for turn-end clear when immediate delete fails", async () => {
+	await withTempHome(async (home) => {
+		const storePath = join(home, "status-store-dir");
+		await mkdir(storePath);
+		const h = harness({ deleteFailures: 1 });
+		const status = new ActivityStatusMessage(
+			h.discord,
+			h.log,
+			Date.now,
+			{ enabled: true, delayMs: 1, editThrottleMs: 100, deleteRetries: 0 },
+			{},
+			storePath,
+		);
+		status.arm("channel-1");
+		await status.update(progress());
+		await eventually(() => h.sends.length === 1);
+		await status.drain();
+		expect(h.deletions).toEqual([]);
+		expect(h.errors.some((line) => line.includes("post cleanup failed"))).toBe(true);
+		await status.clear("channel-1");
+		expect(h.deletions).toEqual(["status-1"]);
 	});
 });
 

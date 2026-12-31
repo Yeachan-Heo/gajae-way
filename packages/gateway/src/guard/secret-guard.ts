@@ -336,8 +336,10 @@ export class SecretGuard {
 			const activity = payload.activity;
 			if (!activity) return frame;
 			const counts: Record<string, number> = {};
-			const label = this.#field(activity.label, counts);
-			const detail = activity.detail === undefined ? undefined : this.#field(activity.detail, counts);
+			// Progress activity is rendered into public Discord status messages, so
+			// it uses the short-secret-aware redaction path too.
+			const label = this.#progressField(activity.label, counts);
+			const detail = activity.detail === undefined ? undefined : this.#progressField(activity.detail, counts);
 			if (label === activity.label && detail === activity.detail) return frame;
 			if (Object.keys(counts).length > 0) this.#log(redactionLine(frame.event, counts));
 			return {
@@ -382,6 +384,12 @@ export class SecretGuard {
 
 	#field(value: string, counts: Record<string, number>): string {
 		const result = this.redact(value);
+		for (const [kind, count] of Object.entries(result.counts)) counts[kind] = (counts[kind] ?? 0) + count;
+		return result.text;
+	}
+
+	#progressField(value: string, counts: Record<string, number>): string {
+		const result = this.redactProgress(value);
 		for (const [kind, count] of Object.entries(result.counts)) counts[kind] = (counts[kind] ?? 0) + count;
 		return result.text;
 	}

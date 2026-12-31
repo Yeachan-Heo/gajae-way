@@ -391,7 +391,8 @@ export interface ChatProgressPayload {
 	 * Gateway-authoritative room safety for an adapter-rendered progress status
 	 * message: false when the room's effective policy admits bot-authored
 	 * messages as turns, so another bot could treat the status message as input.
-	 * Absent means allowed.
+	 * Adapters post only when this is explicitly `true`; absent (an older
+	 * gateway) or `false` suppresses and clears the status message.
 	 */
 	readonly statusMessageAllowed?: boolean;
 	/**
