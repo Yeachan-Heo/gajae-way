@@ -22,10 +22,10 @@ import {
 
 const ORIGIN = { platform: "discord", kind: "channel", conversationId: "channel-1" } as const;
 
-async function eventually(check: () => boolean, timeoutMs = 2_000): Promise<void> {
+async function eventually(check: () => boolean | Promise<boolean>, timeoutMs = 2_000): Promise<void> {
 	const deadline = Date.now() + timeoutMs;
 	while (Date.now() < deadline) {
-		if (check()) return;
+		if (await check()) return;
 		await Bun.sleep(5);
 	}
 	if (!check()) throw new Error("condition was not met before timeout");
@@ -1746,7 +1746,8 @@ test("final progress clears a persisted status even when the restarted adapter n
 		};
 		subscribeDiscordProgress(gateway, status, { error: () => {} });
 		emit?.(progress({ final: true }));
-		await eventually(() => deletions.length === 1);
+		// The store write lands after the Discord delete, so wait for the durable state.
+		await eventually(async () => !(await readFile(storePath, "utf8")).includes("status-1"));
 		expect(deletions).toEqual(["status-1"]);
 		expect(JSON.parse(await readFile(storePath, "utf8"))).toEqual({ version: 1, messages: {} });
 	});
@@ -1828,6 +1829,7 @@ test("ReconnectingGateway reconciles persisted statuses from gateway activeTurns
 		expect(events.indexOf("chatProgress")).toBeGreaterThanOrEqual(0);
 		expect(events.indexOf("chatProgress")).toBeLessThan(events.indexOf("request:gateway.status"));
 		expect(h.deletions).toEqual(["dead-1"]);
+		await eventually(async () => !(await readFile(storePath, "utf8")).includes("dead-1"));
 		const retained = JSON.parse(await readFile(storePath, "utf8")) as { messages?: Record<string, unknown> };
 		expect(Object.keys(retained.messages ?? {})).toEqual(["live-1"]);
 	});
