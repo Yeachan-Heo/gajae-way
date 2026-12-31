@@ -251,6 +251,141 @@ test("identical terminal failures open a dispatch breaker, and success clears it
 	}
 });
 
+test("breaker remediation cancels its dispatch retry and resumes pending work immediately", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-breaker-remedy-"));
+	const workspace = join(directory, "workspace");
+	await mkdir(workspace, { recursive: true });
+	const database = await Store.open(join(directory, "gateway.db"));
+	const clock = { now: 1_000_000 };
+	type Timer = { at: number; work: () => void; cleared: boolean; id: number };
+	const timers: Timer[] = [];
+	let timerId = 0;
+	const setTimeoutFn = (work: () => void, delayMs: number) => {
+		const timer: Timer = { id: ++timerId, at: clock.now + delayMs, work, cleared: false };
+		timers.push(timer);
+		return timer;
+	};
+	const clearTimeoutFn = (timer: unknown) => {
+		const found = timers.find((entry) => entry === timer);
+		if (found) found.cleared = true;
+	};
+	let attempts = 0;
+	let failNext = false;
+	const port = new ScriptedSessionPort({
+		onBind: (input) => `session-${input.originKey}-${input.epoch}`,
+		onSend: (input, scripted) => {
+			attempts += 1;
+			if (attempts <= IDENTICAL_TURN_FAILURE_THRESHOLD || failNext) scripted.fail(input.opRef, AGY_OFFLINE_FAILURE);
+			else scripted.complete(input.opRef, "answered");
+		},
+	});
+	attachTestBrokerOwnership(database, port, join(directory, "agent"));
+	const failures: string[] = [];
+	const terminals: string[] = [];
+	const logs: string[] = [];
+	const manager = new PersonaSessionManager({
+		database,
+		port,
+		instanceId: "breaker-remedy-test",
+		repo: workspace,
+		now: () => clock.now,
+		setTimeout: setTimeoutFn,
+		clearTimeout: clearTimeoutFn,
+		log: (line) => logs.push(line),
+		onTurnStart: ({ trigger }) => ({
+			text: trigger.body,
+			onFailure: ({ error }) => {
+				failures.push(formatFailureNotice(error));
+			},
+			onTerminal: ({ text }) => {
+				terminals.push(text);
+			},
+		}),
+	});
+	const enqueue = (index: number, receivedAt?: string): void => {
+		expect(
+			database.transaction((tx) =>
+				database.inbox.enqueue(tx, {
+					messageId: `m-${index}`,
+					originKey: LOOPBACK_KEY,
+					originRefJson: JSON.stringify(LOOPBACK),
+					body: `message ${index}`,
+					source: "platform",
+					...(receivedAt === undefined ? {} : { receivedAt }),
+				}),
+			),
+		).toBe(true);
+	};
+	const breakerOpened = () => logs.filter((line) => line.startsWith("turn_failure_breaker_open ")).length;
+	try {
+		for (let index = 1; index <= IDENTICAL_TURN_FAILURE_THRESHOLD; index++) {
+			enqueue(index);
+			await manager.notifyInbound(LOOPBACK_KEY);
+			await eventually(() => failures.length === index, `failure ${index} did not settle`);
+		}
+		await eventually(() => breakerOpened() === 1, "identical failures did not open the breaker");
+
+		// The breaker holds this queued message behind a dispatch retry timer.
+		enqueue(100);
+		const timersBeforeHold = timers.length;
+		await manager.notifyInbound(LOOPBACK_KEY);
+		expect(database.inbox.pendingCount(LOOPBACK_KEY)).toBe(1);
+		expect(port.sends).toHaveLength(IDENTICAL_TURN_FAILURE_THRESHOLD);
+		const modelRemedyTimer = timers
+			.slice(timersBeforeHold)
+			.find((timer) => !timer.cleared && timer.at === clock.now + TURN_FAILURE_BREAKER_BASE_MS);
+		expect(modelRemedyTimer).toBeDefined();
+
+		// A successful /model ends the pause and resumes pending work now, not at the timer.
+		await manager.runModelCommand(LOOPBACK_KEY, async (apply) => await apply("provider/model", () => {}));
+		await eventually(
+			() => terminals.length === 1 && database.inbox.pendingCount(LOOPBACK_KEY) === 0,
+			"successful /model did not resume breaker-held work",
+		);
+		expect(modelRemedyTimer?.cleared).toBe(true);
+		expect(port.sends).toHaveLength(IDENTICAL_TURN_FAILURE_THRESHOLD + 1);
+
+		// Open the breaker again, this time queued behind another armed retry timer.
+		failNext = true;
+		const phaseTwoBase = failures.length;
+		for (let index = 200; index < 200 + IDENTICAL_TURN_FAILURE_THRESHOLD; index++) {
+			enqueue(index);
+			await manager.notifyInbound(LOOPBACK_KEY);
+			await eventually(
+				() => failures.length === phaseTwoBase + (index - 199),
+				`phase two failure ${index} did not settle`,
+			);
+		}
+		await eventually(() => breakerOpened() === 2, "phase two did not reopen the breaker");
+		failNext = false;
+
+		enqueue(300, new Date(clock.now).toISOString());
+		const timersBeforeNew = timers.length;
+		await manager.notifyInbound(LOOPBACK_KEY);
+		expect(database.inbox.pendingCount(LOOPBACK_KEY)).toBe(1);
+		const newRemedyTimer = timers
+			.slice(timersBeforeNew)
+			.find((timer) => !timer.cleared && timer.at === clock.now + TURN_FAILURE_BREAKER_BASE_MS);
+		expect(newRemedyTimer).toBeDefined();
+
+		// /new ends the pause, cancels the retry timer, and fresh work dispatches immediately.
+		await manager.reset(LOOPBACK_KEY, JSON.stringify(LOOPBACK), new Date(clock.now).toISOString());
+		expect(newRemedyTimer?.cleared).toBe(true);
+		expect(database.inbox.pendingCount(LOOPBACK_KEY)).toBe(0);
+		const sendsAfterReset = port.sends.length;
+		enqueue(301, new Date(clock.now + 1).toISOString());
+		await manager.notifyInbound(LOOPBACK_KEY);
+		await eventually(
+			() => terminals.length === 2 && database.inbox.pendingCount(LOOPBACK_KEY) === 0,
+			"/new did not resume work immediately after clearing the breaker",
+		);
+		expect(port.sends).toHaveLength(sendsAfterReset + 1);
+	} finally {
+		await manager.stop();
+		database.close();
+	}
+});
+
 test("an outage burst through the gateway queues one legible failure notice", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-outage-"));
 	const config: GatewayConfig = {

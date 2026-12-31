@@ -3327,6 +3327,8 @@ class OriginActor {
 		| undefined;
 	/** While set and in the future, this origin holds its next dispatch after repeated identical failures. */
 	#turnFailureBreakerUntilMs: number | undefined;
+	/** Retry timer armed by the identical-failure breaker; remediation cancels it with the pause. */
+	#turnFailureBreakerRetry: unknown;
 
 	constructor(manager: PersonaSessionManager, originKey: string) {
 		this.#manager = manager;
@@ -3510,11 +3512,7 @@ class OriginActor {
 		if (this.#hostHeldSince === undefined || this.#stopped || this.#manager.stopped) return false;
 		this.#hostHeldSince = undefined;
 		this.#manager.markActorHostHeld(this, false);
-		if (this.#dispatchRetry) {
-			this.#manager.cancel(this.#dispatchRetry);
-			this.#graceTimers.delete(this.#dispatchRetry);
-			this.#dispatchRetry = undefined;
-		}
+		if (this.#dispatchRetry) this.#cancelDispatchRetry(this.#dispatchRetry);
 		void this.enqueue(async () => await this.#dispatchNext()).catch(() => {});
 		return true;
 	}
@@ -3935,9 +3933,9 @@ class OriginActor {
 		this.#manager.log(
 			`persona_model origin=${this.originKey} epoch=${binding.epoch} session=${binding.sessionId} effective=${selection === undefined ? "engine-default" : describeModel(selection)} changed=${receipt.changed} source=/model`,
 		);
-		// The change is recorded; resuming a refused turn is that turn's own
-		// work, queued behind this command so its failure is never reported as a
-		// failure of `/model`.
+		// The change is recorded; resuming a refused or breaker-held turn is that
+		// turn's own work, queued behind this command so its failure is never
+		// reported as a failure of `/model`.
 		if (this.#modelRefusalPaused) {
 			this.#modelRefusalPaused = false;
 			void this.enqueue(async () => await this.#dispatchNext()).catch((error: unknown) =>
@@ -5228,6 +5226,7 @@ class OriginActor {
 		for (const timer of this.#graceTimers) this.#manager.cancel(timer);
 		this.#graceTimers.clear();
 		this.#dispatchRetry = undefined;
+		this.#turnFailureBreakerRetry = undefined;
 		if (this.#current) this.#flushStaleOutput(this.#current, "shutdown");
 		for (const retired of this.#retired.values()) this.#flushStaleOutput(retired, "shutdown");
 		await Promise.all([
@@ -5479,7 +5478,8 @@ class OriginActor {
 		if (breakerUntil !== undefined) {
 			const remaining = breakerUntil - this.#manager.now();
 			if (remaining > 0) {
-				this.#scheduleDispatchRetry(remaining);
+				const retry = this.#scheduleDispatchRetry(remaining);
+				if (retry !== undefined) this.#turnFailureBreakerRetry = retry;
 				return;
 			}
 		}
@@ -6316,7 +6316,7 @@ class OriginActor {
 		const consecutive = continuing ? previous.consecutive + 1 : 1;
 		this.#turnFailureStreak = { fingerprint, consecutive, lastFailureAtMs: now };
 		if (consecutive < IDENTICAL_TURN_FAILURE_THRESHOLD) {
-			this.#turnFailureBreakerUntilMs = undefined;
+			this.#endTurnFailureBreakerPause();
 			return;
 		}
 		const delayMs = Math.min(
@@ -6332,19 +6332,37 @@ class OriginActor {
 
 	#clearTurnFailureBreaker(): void {
 		this.#turnFailureStreak = undefined;
-		this.#turnFailureBreakerUntilMs = undefined;
+		this.#endTurnFailureBreakerPause();
 	}
 
-	#scheduleDispatchRetry(delayMs: number): void {
-		if (this.#dispatchRetry) return;
+	/** Ends the breaker pause: cancels its armed retry and resumes any queued work it held. */
+	#endTurnFailureBreakerPause(): void {
+		this.#turnFailureBreakerUntilMs = undefined;
+		if (!this.#turnFailureBreakerRetry) return;
+		this.#cancelDispatchRetry(this.#turnFailureBreakerRetry);
+		if (this.#stopped || this.#manager.stopped) return;
+		void this.enqueue(async () => await this.#dispatchNext()).catch(() => {});
+	}
+
+	#cancelDispatchRetry(timer: unknown): void {
+		this.#manager.cancel(timer);
+		this.#graceTimers.delete(timer);
+		if (this.#dispatchRetry === timer) this.#dispatchRetry = undefined;
+		if (this.#turnFailureBreakerRetry === timer) this.#turnFailureBreakerRetry = undefined;
+	}
+
+	#scheduleDispatchRetry(delayMs: number): unknown {
+		if (this.#dispatchRetry) return undefined;
 		const timer = this.#manager.schedule(() => {
 			this.#graceTimers.delete(timer);
-			this.#dispatchRetry = undefined;
+			if (this.#dispatchRetry === timer) this.#dispatchRetry = undefined;
+			if (this.#turnFailureBreakerRetry === timer) this.#turnFailureBreakerRetry = undefined;
 			if (this.#stopped || this.#manager.stopped) return;
 			void this.enqueue(async () => await this.#dispatchNext()).catch(() => {});
 		}, delayMs);
 		this.#graceTimers.add(timer);
 		this.#dispatchRetry = timer;
+		return timer;
 	}
 
 	/** Schedules a bounded provider-transport retry after confirming the turn is safe to replay. */
