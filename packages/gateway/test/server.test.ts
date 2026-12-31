@@ -36,7 +36,7 @@ import { initializeMemory, memoryGit, memoryRoot } from "../src/memory/doctrine"
 import { MonitorRegistry } from "../src/monitors/registry";
 import { laneJobIdentity } from "../src/orchestrator/lane-governor";
 import { PersonaSessionManager, STALLED_TURN_TERMINAL_TIMEOUT_MS } from "../src/orchestrator/persona-session";
-import { ModelNotSelectedError } from "../src/orchestrator/session-port";
+import { ModelNotSelectedError, type SessionSendInput } from "../src/orchestrator/session-port";
 import { sessionPrincipalToken } from "../src/orchestrator/session-principal";
 import { deterministicTerminalDeliveryId } from "../src/orchestrator/tail-runner";
 import { recordGatewayStart, recordGatewayStop } from "../src/restart-history";
@@ -6410,7 +6410,12 @@ test("control tokens never leak: a silence token inside a preamble silences, and
 	expect(messages.map((m: any) => m.text)).toEqual(["This is a real bug report. 알겠고 인정"]);
 	expect(messages[0].replyToMessageId).toBe("1544704223634260038");
 });
-async function workSocketFixture(options: { secretGuard?: SecretGuard } = {}) {
+async function workSocketFixture(
+	options: {
+		secretGuard?: SecretGuard;
+		onSend?: (input: SessionSendInput, port: ScriptedSessionPort) => void | Promise<void>;
+	} = {},
+) {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-async-socket-"));
 	const target = { platform: "discord" as const, kind: "channel" as const, conversationId: "results" };
 	const config: GatewayConfig = {
@@ -6425,7 +6430,10 @@ async function workSocketFixture(options: { secretGuard?: SecretGuard } = {}) {
 		ownerTarget: { origin: target },
 	};
 	const database = await Store.open(config.dbPath);
-	const port = new ScriptedSessionPort({ onBind: (input) => bindWorkFixture(input.originKey, input.epoch) });
+	const port = new ScriptedSessionPort({
+		onBind: (input) => bindWorkFixture(input.originKey, input.epoch),
+		...(options.onSend ? { onSend: options.onSend } : {}),
+	});
 	attachTestBrokerOwnership(database, port, join(directory, "agent"));
 	let openAtShutdown = -1;
 	server = await startUnixServer({
@@ -6633,7 +6641,22 @@ test("socket work.reports authenticates hosted session principal from the connec
 });
 
 test("monitor verbs admit any current hosted session while enforcing token validity, adapter, and direct-operator boundaries", async () => {
-	const f = await workSocketFixture();
+	const f = await workSocketFixture({
+		// monitor.test admits a coalesced dispatch that fires on its burst timer;
+		// complete any authoring turn so shutdown drain never waits on a fake send.
+		onSend: (input, port) => {
+			const marker = "as the entry per event: ";
+			const index = input.text.lastIndexOf(marker);
+			if (index < 0) return;
+			const events = JSON.parse(input.text.slice(index + marker.length)) as Array<{ eventId: string }>;
+			port.complete(
+				input.opRef,
+				JSON.stringify(
+					events.map(({ eventId }) => ({ eventId, note: "manual monitor.test dispatch settled", deliver: false })),
+				),
+			);
+		},
+	});
 	const operatorToken = "ab".repeat(32);
 	const previousVerifier = process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
 	process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = createHash("sha256").update(operatorToken).digest("hex");
