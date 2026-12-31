@@ -374,8 +374,9 @@ export class DeliveryService {
 	expireStale(freshnessMs: number, now = Date.now()): ExpiredDeliveryRow[] {
 		this.repairSettledPostProjections();
 		const stale = this.#store.outbox.listExpiringStale(freshnessMs, now);
-		// Reclassify legacy silent rows before age/ACK expiry so their linked open
-		// requester answers are released instead of stranded on an expired row.
+		// Reclassify legacy silent rows before age/ACK expiry so unattempted linked
+		// open requester answers are released instead of stranded on an expired row;
+		// handed-off or ambiguous ones stay linked pending receipt reconciliation.
 		this.#revalidateLegacy(stale);
 		return this.#store.transaction((tx) => this.#store.outbox.expireStale(tx, freshnessMs, now));
 	}

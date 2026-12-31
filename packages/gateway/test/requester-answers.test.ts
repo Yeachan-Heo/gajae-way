@@ -601,7 +601,7 @@ test("replay suppression of a legacy silent requester answer releases the open o
 	expect(f.db.answers.get("request-1")).toMatchObject({ state: "delivered", deliveryId: correctedId });
 });
 
-test("ACK-timeout expiry of a legacy silent inflight requester answer releases the open obligation", async () => {
+test("ACK-timeout expiry of a legacy silent inflight requester answer keeps the open obligation linked", async () => {
 	const f = await fixture();
 	await f.start();
 	const answer = required(f.db.answers.get("request-1"));
@@ -631,11 +631,56 @@ test("ACK-timeout expiry of a legacy silent inflight requester answer releases t
 	const sweep = delivery.sweep(Date.now() + ACK_TIMEOUT_MS + 5_000, false, false);
 	expect(sweep.payloads).toHaveLength(0);
 	expect(f.db.outbox.get(legacyId)?.state).toBe("expired");
+	// markInflight proves an adapter may already have received the payload, so
+	// the obligation stays linked instead of being released to a new delivery.
 	expect(f.db.answers.get("request-1")).toMatchObject({
 		state: "open",
-		deliveryId: null,
-		blocker: "answer_unverified",
-		nextAction: "retrieve_result_or_blocker",
+		deliveryId: legacyId,
+		blocker: "delivery_unconfirmed",
+		nextAction: "reconcile_delivery",
+	});
+});
+
+test("suppressing a legacy silent requester answer with a handoff fence keeps the obligation linked", async () => {
+	const f = await fixture();
+	await f.start();
+	const answer = required(f.db.answers.get("request-1"));
+	const legacyId = "requester-answer-base-handed-off-silent";
+	f.db.transaction((tx) => {
+		f.db.outbox.enqueue(tx, {
+			deliveryId: legacyId,
+			turnId: legacyId,
+			originKey: key,
+			coordinatorOriginKey: key,
+			payloadJson: JSON.stringify({
+				origin,
+				text: "[SILENT] private prose",
+				turnId: legacyId,
+				deliveryId: legacyId,
+			}),
+		});
+		f.db.answers.put(tx, {
+			...answer,
+			deliveryId: legacyId,
+			blocker: "delivery_unconfirmed",
+			nextAction: "reconcile_delivery",
+		});
+	});
+	const sql = new Database(join(f.cwd, "..", "gateway.db"));
+	try {
+		sql.run("UPDATE deliveries SET handed_off = 1 WHERE delivery_id = ?", [legacyId]);
+	} finally {
+		sql.close();
+	}
+	const delivery = new DeliveryService(f.db);
+	const sweep = delivery.sweep(Date.now() + 25 * 60 * 60 * 1000, false, true);
+	expect(sweep.payloads).toHaveLength(0);
+	expect(f.db.outbox.get(legacyId)?.state).toBe("expired");
+	expect(f.db.answers.get("request-1")).toMatchObject({
+		state: "open",
+		deliveryId: legacyId,
+		blocker: "delivery_unconfirmed",
+		nextAction: "reconcile_delivery",
 	});
 });
 

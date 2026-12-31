@@ -6563,31 +6563,8 @@ export class WorkLaneManager {
 		return row.root_json === null ? null : (JSON.parse(row.root_json) as WorkReportRoot);
 	}
 
-	#reportSourceRuntime(row: LaneReportRow): WorkAttemptRuntime | null | undefined {
-		const direct = this.#db.work.workAttemptLookup(row.child_op_ref);
-		if (direct === null) return null;
-		if (direct) return direct;
-		// Synthetic checks/completion/hold report refs map to the latest attempt
-		// settled at or before the report row, not a later successor attempt.
-		const json = this.#db.work.laneJobJson(laneJobIdentity(row.child_name).jobId);
-		if (json === undefined) return null;
-		try {
-			const settled: WorkAttemptRuntime[] = [];
-			let corrupt = false;
-			for (const attempt of parseLaneJobRecord(json).attempts) {
-				const lookup = this.#db.work.workAttemptLookup(attempt.opRef);
-				if (!lookup) corrupt = true;
-				else if (lookup.settledAt !== null && lookup.settledAt <= row.created_at) settled.push(lookup);
-			}
-			if (corrupt) return null;
-			return settled.at(-1);
-		} catch {
-			return null;
-		}
-	}
-
 	#revalidatedLaneReportBody(row: LaneReportRow): string | undefined {
-		const runtime = this.#reportSourceRuntime(row);
+		const runtime = this.#db.work.laneReportSourceRuntime(row);
 		if (runtime === null) return undefined;
 		if (!runtime)
 			return reclassifyLegacyWorkReportText(row.body, { disposition: "pending", excerpt: null, proof: null });

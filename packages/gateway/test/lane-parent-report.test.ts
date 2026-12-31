@@ -470,6 +470,147 @@ test("a persisted pre-upgrade HANDOFF replays after restart when the retry omits
 	);
 });
 
+test("a persisted pre-upgrade silent HANDOFF is revalidated per block after restart", async () => {
+	const origin: OriginRef = {
+		platform: "discord",
+		kind: "channel",
+		conversationId: "pre-upgrade-silent-handoff-source",
+	};
+	const allTarget: OriginRef = {
+		platform: "discord",
+		kind: "channel",
+		conversationId: "pre-upgrade-silent-handoff-all",
+	};
+	const forwardTarget: OriginRef = {
+		platform: "discord",
+		kind: "channel",
+		conversationId: "pre-upgrade-silent-handoff-forward",
+	};
+	const reverseTarget: OriginRef = {
+		platform: "discord",
+		kind: "channel",
+		conversationId: "pre-upgrade-silent-handoff-reverse",
+	};
+	const f = await fixture({
+		ownerTarget: origin,
+		channels: { "pre-upgrade-silent-handoff-source": { engagement: "open" as const, audience: "all" as const } },
+	});
+	const sourceKey = originKey(origin);
+	const records = [
+		{ target: originKey(allTarget), note: "[SILENT] private handoff note" },
+		{ target: originKey(allTarget), note: "Nothing to add.\n\n[SILENT]" },
+		{ target: originKey(allTarget), note: "[SILENT] hidden\n\nvisible prose" },
+		{
+			target: originKey(forwardTarget),
+			note: "visible forward A\n\n[SILENT] hidden second\n[BREAK]\nvisible forward B",
+		},
+		{
+			target: originKey(reverseTarget),
+			note: "visible reverse A\n[BREAK]\n[SILENT] hidden first\n\nvisible reverse B",
+		},
+	];
+	const messageId = "pre-upgrade-silent-handoff-human";
+	f.client.close();
+	await f.server.stop();
+	const reopened = await Store.open(join(f.home, "gateway.db"));
+	const restartedPort = new ScriptedSessionPort({
+		onBind: (input) => {
+			const known = reopened.bindings.getSessionRecord(input.originKey);
+			return known?.epoch === input.epoch && known.sessionId ? known.sessionId : crypto.randomUUID();
+		},
+	});
+	attachTestBrokerOwnership(reopened, restartedPort, join(f.home, "agent"));
+	const retryOpRef = reopened.transaction((tx) => {
+		reopened.inbox.enqueue(tx, {
+			messageId,
+			originKey: sourceKey,
+			originRefJson: JSON.stringify(origin),
+			body: "한국어로 작업을 넘겨 주세요.",
+			engagementJson: JSON.stringify({ mentioned: true, group: false, authorId: "human-1", authorName: "Alice" }),
+		});
+		const initialOpRef = personaTurnOpRef(reopened.instanceId, sourceKey, 0, messageId, 0);
+		reopened.inbox.bindTurn(tx, {
+			messageId,
+			originKey: sourceKey,
+			epoch: 0,
+			opRef: initialOpRef,
+			sessionId: "pre-upgrade-silent-session",
+		});
+		const attempt = retryInboundTurn(reopened, tx, initialOpRef, { provenance: "other" });
+		const next = personaTurnOpRef(reopened.instanceId, sourceKey, 0, messageId, attempt);
+		reopened.core.metaSet(`held-handoffs:${next}`, JSON.stringify(records));
+		return next;
+	});
+	const heldKey = `held-handoffs:${retryOpRef}`;
+	const restartedServer = await startUnixServer({
+		config: f.config,
+		database: reopened,
+		sessionPort: restartedPort,
+		onStop: () => reopened.close(),
+	});
+	const restartedClient = await connect(f.config.socketPath);
+	await Bun.sleep(10);
+	const oldIndex = fixtures.indexOf(f);
+	if (oldIndex >= 0) fixtures.splice(oldIndex, 1);
+	fixtures.push({
+		home: f.home,
+		server: restartedServer,
+		database: reopened,
+		port: restartedPort,
+		client: restartedClient,
+		config: f.config,
+	});
+
+	await eventually(
+		() => restartedPort.sends,
+		(sends) => sends.some((send) => send.opRef === retryOpRef),
+		"recovered retry send",
+	);
+	restartedPort.complete(retryOpRef, "수정 내용을 확인했습니다.");
+	await eventually(
+		() => reopened.core.metaGet(heldKey),
+		(value) => value === undefined,
+		"silent held handoff release",
+	);
+	const handoffSends = await eventually(
+		() => restartedPort.sends,
+		(sends) => sends.filter((send) => send.text.includes("[Handoff note from the source session]")).length === 2,
+		"visible held handoff sends",
+	);
+	expect(
+		reopened.inbox.messageRow(handoffMessageId(sourceKey, messageId, originKey(allTarget)), originKey(allTarget)),
+	).toBeUndefined();
+	expect(
+		reopened.inbox.messageRow(
+			handoffMessageId(sourceKey, messageId, originKey(forwardTarget)),
+			originKey(forwardTarget),
+		),
+	).toBeDefined();
+	expect(
+		reopened.inbox.messageRow(
+			handoffMessageId(sourceKey, messageId, originKey(reverseTarget)),
+			originKey(reverseTarget),
+		),
+	).toBeDefined();
+	const deliveredHandoffs = handoffSends.filter((send) => send.text.includes("[Handoff note from the source session]"));
+	expect(deliveredHandoffs).toHaveLength(2);
+	const forwardSend = deliveredHandoffs.find((send) => send.text.includes("visible forward A"));
+	expect(forwardSend?.text).toContain("visible forward B");
+	const reverseSend = deliveredHandoffs.find((send) => send.text.includes("visible reverse A"));
+	expect(reverseSend?.text).toContain("visible reverse B");
+	for (const send of deliveredHandoffs) {
+		expect(send.text).not.toContain("hidden first");
+		expect(send.text).not.toContain("hidden second");
+		expect(send.text).not.toContain("[SILENT]");
+		restartedPort.complete(send.opRef, "[SILENT]");
+		await eventually(
+			() => reopened.inbox.turnRow(send.opRef)?.turn_state,
+			(state) => state === "done",
+			"recovered held handoff target turn",
+		);
+	}
+});
+
 test("Korean reply posts an English payload to an English destination without a source-language rewrite", async () => {
 	const origin: OriginRef = { platform: "discord", kind: "channel", conversationId: "ko-post-source" };
 	const target: OriginRef = { platform: "discord", kind: "channel", conversationId: "en-post-target" };

@@ -18,6 +18,7 @@ import {
 	retainedReportReason,
 } from "@gajae-gateway/subsession";
 import { buildDeliveryPayload } from "../../delivery/delivery";
+import { reclassifyLegacyWorkReportText } from "../../work-output";
 import type { GroupDb, StoreCore } from "../core";
 import { BrokerAuthorityError } from "../errors";
 import type { OpenWorkRows, OpenWorkScope } from "../open-work";
@@ -645,7 +646,6 @@ function reclassifiedVisibleOutput(current: WorkAttemptRuntime, next: WorkAttemp
 	const rawParts = current.output.excerpt.split(/\n\s*\[BREAK\]\s*\n?/);
 	const trailingDelimiter = rawParts.length > 1 && (rawParts[rawParts.length - 1] ?? "").trim().length === 0;
 	const parts = rawParts.map((part) => part.trim()).filter((part) => part.length > 0);
-	if (!clipped && parts.length <= 1) return false;
 	const visibleParts = parts.filter(
 		(part, index) => (!clipped || index < parts.length - 1 || trailingDelimiter) && !isSilentOutput(part),
 	);
@@ -909,6 +909,32 @@ export class WorkGroup {
 		if (row) return this.#settledLookup(this.workAttemptLookup(row.op_ref));
 		if (fallback) return fallback;
 		return corrupt ? null : undefined;
+	}
+
+	/**
+	 * Source attempt runtime for a lane report row. Undefined means the source job
+	 * exists but has no settled attempt yet, while null means the source records are
+	 * missing or corrupt and the report must fail closed.
+	 */
+	laneReportSourceRuntime(row: LaneReportRow): WorkAttemptRuntime | null | undefined {
+		const direct = this.workAttemptLookup(row.child_op_ref);
+		if (direct === null) return null;
+		if (direct) return direct;
+		// Synthetic checks/completion/hold report refs map to the latest attempt
+		// settled at or before the report row, not a later successor attempt.
+		const json = this.laneJobJson(laneJobDatabaseId(row.child_name));
+		if (json === undefined) return null;
+		try {
+			const settled: WorkAttemptRuntime[] = [];
+			for (const attempt of parseLaneJobRecord(json).attempts) {
+				const lookup = this.workAttemptLookup(attempt.opRef);
+				if (!lookup) return null;
+				if (lookup.settledAt !== null && lookup.settledAt <= row.created_at) settled.push(lookup);
+			}
+			return settled.at(-1);
+		} catch {
+			return null;
+		}
 	}
 
 	/** Resolve a work fallback delivery id to the settled attempt that produced it. */
@@ -1399,6 +1425,19 @@ export class WorkGroup {
 		}
 	}
 
+	#revalidatedLaneReportBody(row: LaneReportRow): string | undefined {
+		const runtime = this.laneReportSourceRuntime(row);
+		if (runtime === null) return undefined;
+		if (runtime === undefined)
+			return reclassifyLegacyWorkReportText(row.body, { disposition: "pending", excerpt: null, proof: null });
+		return reclassifyLegacyWorkReportText(
+			row.body,
+			runtime.output,
+			runtime.reportId === row.report_id,
+			runtime.terminal?.reasonCode,
+		);
+	}
+
 	#settleWakeReport(
 		tx: WriteTx,
 		runtime: WorkAttemptRuntime,
@@ -1420,6 +1459,7 @@ export class WorkGroup {
 		let clearClaim = false;
 		let childFallback: ChatMessagePayload | undefined;
 		let requeuedParent: string | undefined;
+		let body = row.body;
 		if (this.laneReportChildDisposed(row.child_name)) {
 			// A disposed source must never fall back to a public root or requeue.
 			state = "undeliverable";
@@ -1434,18 +1474,25 @@ export class WorkGroup {
 		} else if (row.root_json !== null) {
 			const root = laneReportRoot(row);
 			workAssert(root !== null);
-			const deliveryId = workAttemptDeliveryId(this.instanceId, laneJobDatabaseId(row.child_name), row.child_op_ref);
-			childFallback = buildDeliveryPayload(row.child_op_ref, root.origin, row.body, deliveryId);
-			state = childFallback === undefined ? "undeliverable" : "fallback";
+			const revalidated = this.#revalidatedLaneReportBody(row);
+			if (revalidated === undefined || Buffer.byteLength(revalidated, "utf8") > 2048) {
+				state = "undeliverable";
+			} else {
+				body = revalidated;
+				const deliveryId = workAttemptDeliveryId(this.instanceId, laneJobDatabaseId(row.child_name), row.child_op_ref);
+				childFallback = buildDeliveryPayload(row.child_op_ref, root.origin, body, deliveryId);
+				state = childFallback === undefined ? "undeliverable" : "fallback";
+			}
 		} else {
 			state = "undeliverable";
 		}
 		const changed = this.#db
 			.prepare(
-				"UPDATE lane_reports SET state = ?, claim_kind = ?, claim_ref = ?, claim_target_op_ref = ?, hold_reason = ?, consumed_op_ref = NULL, updated_at = ? WHERE report_id = ? AND state = ? AND claim_kind = 'wake' AND claim_ref = ? AND claim_seq = ?",
+				"UPDATE lane_reports SET body = ?, state = ?, claim_kind = ?, claim_ref = ?, claim_target_op_ref = ?, hold_reason = ?, consumed_op_ref = NULL, updated_at = ? WHERE report_id = ? AND state = ? AND claim_kind = 'wake' AND claim_ref = ? AND claim_seq = ?",
 			)
 			.run(
 				tx,
+				body,
 				state,
 				clearClaim ? null : row.claim_kind,
 				clearClaim ? null : row.claim_ref,

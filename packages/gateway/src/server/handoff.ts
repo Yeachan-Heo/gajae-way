@@ -16,6 +16,7 @@ import { createHash } from "node:crypto";
 import { isChatPlatform, type OriginRef, OriginRefError, originKey, parseOriginKey } from "@gajae-gateway/protocol";
 import type { GatewayConfig } from "../config";
 import { MONITOR_DIGEST_MAX_LENGTH } from "../monitors/compaction";
+import { visibleWorkOutput } from "../work-output";
 import type { LocalizationResolver } from "./localization";
 
 /** Hops a handoff chain may take: A -> B -> C, never a third hop. */
@@ -189,9 +190,18 @@ function parseRoutingReply(text: string): ParsedRoutingReply | undefined {
 		const body = text.slice(token.end, end).trim();
 		const target = token.target as string;
 		if (token.kind === "handoff") {
-			const existing = notes.get(target);
-			if (!existing) notes.set(target, body ? [body] : []);
-			else if (body) existing.push(body);
+			if (body.length === 0) {
+				if (!notes.has(target)) notes.set(target, []);
+			} else {
+				// Filter each block before same-target notes merge so one silent block
+				// never hides or leaks into another block's visible note.
+				const visible = visibleWorkOutput(body);
+				if (visible !== undefined) {
+					const existing = notes.get(target);
+					if (!existing) notes.set(target, [visible]);
+					else existing.push(visible);
+				}
+			}
 		} else if (body) parts.push({ post: `[POST:${target}] ${body}` });
 		if (closed) {
 			cursor = (next as RouteToken).end;

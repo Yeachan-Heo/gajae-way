@@ -73,7 +73,6 @@ export function visibleWorkOutput(text: string, clipped = false): string | undef
 /** Complete non-silent parts only; a clipped tail cannot be proven speakable. */
 function completeVisibleWorkOutput(text: string, clipped: boolean): string | undefined {
 	const parts = replyParts(text, clipped);
-	if (!clipped && parts.length <= 1) return undefined;
 	const kept = parts.filter((part) => part.complete && !isSilentOutput(part.text)).map((part) => part.text);
 	return kept.length > 0 ? kept.join("\n[BREAK]\n") : undefined;
 }
@@ -298,7 +297,19 @@ export function reclassifyLegacyWorkReportText(
 	if (output.proof === null) {
 		// Without attribution proof, only trust content that needs no filtering;
 		// never resurrect mixed output or rewrite a clipped body from a guess.
-		if (filtered === content) return text;
+		if (filtered === content) {
+			if (output.excerpt === null || output.excerpt.trim().length === 0) {
+				// An unvalidated reason prefix can hide a leading silence marker from
+				// the generic classifier. If stripping a reason-shaped lead would
+				// filter any part, fail closed instead of leaking that content.
+				const lead = /^([a-z][a-z0-9_]*): /.exec(content);
+				if (lead && lead[1] !== "end_turn" && WORK_REASON_CODES.has(lead[1])) {
+					const stripped = content.slice(lead[0].length);
+					if (visibleWorkOutput(stripped, clipped) !== stripped) return placeholderReport();
+				}
+			}
+			return text;
+		}
 		return filtered === undefined ? placeholderReport() : undefined;
 	}
 	if (filtered === undefined) {

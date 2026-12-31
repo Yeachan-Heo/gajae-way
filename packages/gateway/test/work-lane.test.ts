@@ -7297,6 +7297,44 @@ test("restart recovery reclassifies base-era stale whole-text silence of mixed [
 	expect(f.db.outbox.rows()).toHaveLength(0);
 });
 
+test("restart recovery reclassifies base-era stale whole-text silence of a complete single-part excerpt", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	const settle = f.db.work.workAttemptSettle.bind(f.db.work);
+	f.db.work.workAttemptSettle = () => {
+		throw new Error("injected pre-transaction crash");
+	};
+	const raw = "[summary] [SILENT] [note]";
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, raw);
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.proof !== null);
+	await f.manager.stop();
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	const proof = runtime.output.proof;
+	expect(proof).not.toBeNull();
+	expect(
+		f.db.transaction((tx) =>
+			f.db.work.workAttemptUpdate(tx, runtime.opRef, runtime.version, {
+				output: { ...runtime.output, disposition: "silent", excerpt: raw, proof, knownSilence: proof },
+			}),
+		),
+	).toBeDefined();
+	f.db.work.workAttemptSettle = settle;
+	f.port.fetchWorkerOutput = async () => {
+		throw new Error("original output no longer accessible");
+	};
+	await f.restart();
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const settled = f.db.work.workAttemptGet(result.opRef)!;
+	expect(settled.output.disposition).toBe("available");
+	expect(settled.output.knownSilence).toBeNull();
+	expect(settled.output.excerpt).toBe(raw);
+	expect(settled.decision).toBe("reported");
+	expect(f.db.inbox.pendingOldest(originKey(origin))?.body).toBe("[lane a] completed: [summary] [SILENT] [note]");
+	expect(f.notices).toHaveLength(0);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+});
+
 test("restart recovery suppresses a settled base-era lane report after formatting hides its leading marker", async () => {
 	const f = await fixture({ ownerTarget: () => origin });
 	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
@@ -7591,6 +7629,17 @@ test("legacy report revalidation keeps worker prose that begins with a reason wo
 			proof: { byteLength: Buffer.byteLength(silent, "utf8") },
 		}),
 	).toBeUndefined();
+});
+
+test("legacy report proof-null revalidation fails closed only when a reason prefix hides filtered parts", () => {
+	for (const excerpt of [null, ""]) {
+		const output = { disposition: "pending" as const, excerpt, proof: null };
+		expect(
+			reclassifyLegacyWorkReportText("[lane a] attempt_ended: refusal: [SILENT] private prose", output),
+		).toBeUndefined();
+		const visible = "[lane a] attempt_ended: refusal: visible prose";
+		expect(reclassifyLegacyWorkReportText(visible, output)).toBe(visible);
+	}
 });
 
 test("utf8-shortened legacy reports stay deliverable with or without a facts suffix", () => {
@@ -14579,6 +14628,75 @@ test("rejected nested wake settles wake_unaccepted and falls back the child exac
 	expect(f.db.work.laneReportsByParent("parent")[0]?.state).toBe("fallback");
 	expect(f.db.outbox.rows()).toHaveLength(1);
 	expect(wakeSendAttempts).toBe(1);
+});
+
+test("refused nested wake revalidates a base-era silent lane report before fallback", async () => {
+	const f = await fixture({ allowNested: () => true });
+	f.setOwnerTarget(origin);
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	const parent = await f.manager.start({ name: "parent", text: "parent work", cwd: f.directory });
+	if (!parent.started) throw new Error("parent did not start");
+	f.port.complete(parent.opRef, "parent first result");
+	await until(() => f.db.work.workAttemptGet(parent.opRef)?.settledAt !== null);
+	f.notices.length = 0;
+	const wakeStarted = deferred();
+	const releaseRefusal = deferred();
+	const send = f.port.send.bind(f.port);
+	f.port.send = async (input) => {
+		if (input.opRef.includes("-lr-")) {
+			wakeStarted.resolve(undefined);
+			await releaseRefusal.promise;
+			throw new GjcCliError("refused", 0, "", { code: "busy" });
+		}
+		return send(input);
+	};
+	const child = await f.manager.start({
+		name: "child",
+		text: "child work",
+		cwd: f.directory,
+		callerSessionId: parent.sessionId,
+	});
+	if (!child.started) throw new Error("child did not start");
+	f.port.complete(child.opRef, "child result");
+	await wakeStarted.promise;
+	const report = f.db.work.laneReportsByParent("parent")[0]!;
+	expect(report.state).toBe("claimed");
+	expect(report.root_json).not.toBeNull();
+	const childRuntime = f.db.work.workAttemptGet(child.opRef)!;
+	const proof = childRuntime.output.proof;
+	expect(proof).not.toBeNull();
+	const legacyExcerpt = "[SILENT] private prose";
+	const sql = new Database(join(f.directory, "gateway.db"));
+	try {
+		// Base persisted a leading-[SILENT] reply as available and formatted it
+		// behind the lane header, hiding the marker from the generic classifier.
+		sql.run("UPDATE work_attempt_runtime SET record_json = ? WHERE op_ref = ?", [
+			JSON.stringify({
+				...childRuntime,
+				output: {
+					...childRuntime.output,
+					disposition: "available",
+					excerpt: legacyExcerpt,
+					proof,
+					knownSilence: null,
+				},
+			}),
+			child.opRef,
+		]);
+		sql.run("UPDATE lane_reports SET body = ? WHERE report_id = ?", [
+			"[lane child] completed: [SILENT] private prose",
+			report.report_id,
+		]);
+	} finally {
+		sql.close();
+	}
+	releaseRefusal.resolve(undefined);
+	await until(() => f.db.work.laneReportsByParent("parent")[0]?.state !== "claimed");
+	const settledReport = f.db.work.laneReportsByParent("parent")[0]!;
+	expect(settledReport.state).toBe("undeliverable");
+	expect(f.db.work.workAttemptGet(settledReport.claim_ref!)?.decision).toBe("wake_unaccepted");
+	expect(f.db.outbox.rows()).toHaveLength(0);
+	expect(f.notices).toHaveLength(0);
 });
 
 test("uncertain nested wake keeps its claim and consumes after status acceptance without resend", async () => {

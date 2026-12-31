@@ -254,15 +254,16 @@ export class Store {
 	}
 
 	/**
-	 * Atomically suppress a silent replay delivery and detach any linked open
-	 * requester-answer obligation in the same durable transaction.
+	 * Atomically suppress a silent replay delivery and detach only a linked open
+	 * requester-answer obligation the ledger proves was never handed to an adapter.
 	 */
 	suppressSilentDelivery(tx: WriteTx, deliveryId: string): boolean {
 		const row = this.outbox.get(deliveryId);
+		const neverHandedOff = this.outbox.neverHandedOff(deliveryId);
 		const outcome = this.outbox.suppressSilent(tx, deliveryId);
 		const transitioned = outcome === "transitioned";
 		const terminalExpired = outcome === "already_terminal" && row?.state === "expired";
-		if (transitioned) this.answers.releaseSilentDelivery(tx, deliveryId);
+		if (transitioned && neverHandedOff) this.answers.releaseSilentDelivery(tx, deliveryId);
 		// An expired row is already terminal, but its cross-post projections still
 		// carry prose suppressed under the current policy and must be revoked.
 		if ((transitioned || terminalExpired) && row && isPostDeliveryId(deliveryId)) {

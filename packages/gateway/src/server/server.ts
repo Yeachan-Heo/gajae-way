@@ -191,7 +191,7 @@ import type { MonitorEventStage } from "../store/groups/monitors";
 import type { DeliveryRow, ExpiredDeliveryRow } from "../store/groups/outbox";
 import { CoverageInputError, coveragePage } from "../store/monitor-coverage";
 import type { WriteTx } from "../store/tx";
-import { utf8Prefix } from "../work-output";
+import { utf8Prefix, visibleWorkOutput } from "../work-output";
 import { deriveActivity } from "./activity";
 import { ATTACHMENT_SCOPE_NOTICE, redactHistoricalAttachments } from "./attachment-scope";
 import { conversationLanguageInstruction, routedLanguageInstruction } from "./conversation-language";
@@ -5711,8 +5711,51 @@ async function createInboundTurnLifecycle(
 		return resolved.ok ? resolved.originKey : `unresolved:${target}`;
 	};
 	const handOffAll = async (handoffs: readonly HandoffReply[], heldRecords: readonly HandoffReply[] = []) => {
-		const merged = new Map<string, HandoffReply>();
+		const heldSignatures = new Set(heldRecords.map((record) => JSON.stringify([record.target, record.note])));
+		const visibleHandoff = (handoff: HandoffReply, legacyHeld: boolean): HandoffReply | undefined => {
+			if (handoff.note.trim().length === 0) return handoff;
+			const whole = visibleWorkOutput(handoff.note);
+			if (whole === undefined) return undefined;
+			let note = whole;
+			if (legacyHeld) {
+				// Old persisted records may have same-target blocks joined with a blank
+				// line before per-block silence filtering existed. Revalidate blocks
+				// independently so a hidden block neither leaks nor drops a visible one.
+				const blocks = handoff.note.split(/\n{2,}/);
+				if (blocks.length > 1) {
+					const kept: string[] = [];
+					let filtered = false;
+					for (const block of blocks) {
+						const visible = visibleWorkOutput(block);
+						if (visible === undefined) filtered = true;
+						else {
+							if (visible !== block) filtered = true;
+							kept.push(visible);
+						}
+					}
+					if (filtered) {
+						if (kept.length === 0) return undefined;
+						note = kept.join("\n\n");
+					}
+				}
+			}
+			return note === handoff.note ? handoff : { ...handoff, note };
+		};
+		const visible: HandoffReply[] = [];
+		const silent: HandoffReply[] = [];
 		for (const handoff of handoffs) {
+			const projected = visibleHandoff(handoff, heldSignatures.has(JSON.stringify([handoff.target, handoff.note])));
+			if (projected) visible.push(projected);
+			else silent.push(handoff);
+		}
+		if (silent.length > 0 && heldRecords.length > 0) {
+			const droppedHeld = heldRecords.filter((record) =>
+				silent.some((candidate) => candidate.target === record.target && candidate.note === record.note),
+			);
+			if (droppedHeld.length > 0) releaseHeldHandoffs(droppedHeld);
+		}
+		const merged = new Map<string, HandoffReply>();
+		for (const handoff of visible) {
 			const id = handOffGroupKey(handoff.target);
 			const prior = merged.get(id);
 			if (!prior) {

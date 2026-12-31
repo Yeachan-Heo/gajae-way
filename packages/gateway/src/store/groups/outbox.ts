@@ -289,6 +289,14 @@ export class OutboxGroup {
 		return "transitioned";
 	}
 
+	/** True only when durable state proves no adapter could have received this delivery. */
+	neverHandedOff(deliveryId: string): boolean {
+		const row = this.#db
+			.prepare("SELECT state, attempts, handed_off FROM deliveries WHERE delivery_id = ?")
+			.get(deliveryId) as { state: string; attempts: number; handed_off: number } | null;
+		return row?.state === "pending" && row.attempts === 0 && row.handed_off === 0;
+	}
+
 	/**
 	 * Terminally suppress a persisted row whose text is silent under the current
 	 * policy, without claiming an adapter posted it. Legacy rows accepted before a
