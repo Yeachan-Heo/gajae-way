@@ -2190,9 +2190,9 @@ function scheduleProjection(monitor: MonitorRecord, now: Date): MonitorScheduleP
 	};
 }
 
-function monitorForReader(monitor: MonitorRecord, operatorAuthority: boolean): MonitorRecord {
+function monitorForReader(monitor: MonitorRecord, localPathAuthority: boolean): MonitorRecord {
 	if (
-		operatorAuthority ||
+		localPathAuthority ||
 		monitor.canonicalRepository === undefined ||
 		!monitor.canonicalRepository.startsWith(":local:")
 	)
@@ -2229,6 +2229,8 @@ function monitorDirectOperatorAuthority(connection: Connection): boolean {
 	return connection.operatorAuthenticated === true;
 }
 
+// Authority for host-local disclosures and repository-disposal operations: the
+// configured owner session (matched by originKey) or a verified direct local operator.
 function monitorOwnerOrDirectOperatorAuthority(connection: Connection, database: Store, runtime: Runtime): boolean {
 	if (connection.adapterDeclared === true) return false;
 	const principal = connection.sessionPrincipal;
@@ -3348,8 +3350,8 @@ async function handleRequest(
 		case "monitor.list": {
 			assertMonitorOperatorAuthority(connection, options.database, "monitor.list");
 			const now = new Date();
-			const operatorAuthority = monitorOperatorAuthority(connection, options.database);
-			const monitors = runtime.registry.list().map((monitor) => monitorForReader(monitor, operatorAuthority));
+			const localPathAuthority = monitorOwnerOrDirectOperatorAuthority(connection, options.database, runtime);
+			const monitors = runtime.registry.list().map((monitor) => monitorForReader(monitor, localPathAuthority));
 			const schedules = Object.fromEntries(
 				monitors.map((monitor) => [monitor.monitorId, scheduleProjection(monitor, now)] as const),
 			);
@@ -3391,12 +3393,13 @@ async function handleRequest(
 			});
 			const catchUp = runtime.registry.cronState(monitorId);
 			const preAuthor = operatorAuthority ? options.database.monitors.preAuthorDiagnostic(monitorId) : undefined;
+			const localPathAuthority = monitorOwnerOrDirectOperatorAuthority(connection, options.database, runtime);
 			connection.write({
 				v: PROFILE_VERSION,
 				type: "response",
 				id: request.id,
 				result: {
-					monitor: monitorForReader(monitor, operatorAuthority),
+					monitor: monitorForReader(monitor, localPathAuthority),
 					schedule: scheduleProjection(monitor, new Date()),
 					recentEvents,
 					coverage: coveragePage(options.database.monitors.coverage(monitorId), offset),

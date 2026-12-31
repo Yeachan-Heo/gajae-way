@@ -6415,6 +6415,7 @@ async function workSocketFixture(
 	options: {
 		secretGuard?: SecretGuard;
 		onSend?: (input: SessionSendInput, port: ScriptedSessionPort) => void | Promise<void>;
+		omitOwnerTarget?: boolean;
 	} = {},
 ) {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-async-socket-"));
@@ -6428,7 +6429,7 @@ async function workSocketFixture(
 		dbPath: join(directory, "gateway.db"),
 		logVerbosity: "info",
 		work: { maxLanes: 2 },
-		ownerTarget: { origin: target },
+		...(options.omitOwnerTarget ? {} : { ownerTarget: { origin: target } }),
 	};
 	const database = await Store.open(config.dbPath);
 	const port = new ScriptedSessionPort({
@@ -7114,7 +7115,7 @@ test("monitor verbs admit any current hosted session while enforcing token valid
 	}
 });
 
-test("monitor.list and monitor.inspect redact local canonical repository identities from tokenless and adapter callers while admitting current hosted sessions", async () => {
+test("monitor.list and monitor.inspect redact local canonical repository identities from tokenless, adapter, and non-owner session callers while revealing them to the owner and direct operators", async () => {
 	const f = await workSocketFixture();
 	const operatorToken = "ef".repeat(32);
 	const previousVerifier = process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
@@ -7176,6 +7177,9 @@ test("monitor.list and monitor.inspect redact local canonical repository identit
 	const operatorList = await request(operator, "monitor.list", {});
 	const operatorLocal = operatorList?.result?.monitors?.find((monitor: any) => monitor.monitorId === localId);
 	expect(operatorLocal?.canonicalRepository).toBe(":local:srv/private/repo");
+	const operatorInspectLocal = await request(operator, "monitor.inspect", { monitorId: localId });
+	expect(operatorInspectLocal?.error).toBeUndefined();
+	expect(operatorInspectLocal?.result?.monitor?.canonicalRepository).toBe(":local:srv/private/repo");
 	const tokenlessList = await request(f.client, "monitor.list", {});
 	const tokenlessLocal = tokenlessList?.result?.monitors?.find((monitor: any) => monitor.monitorId === localId);
 	expect(tokenlessLocal).toBeDefined();
@@ -7196,12 +7200,13 @@ test("monitor.list and monitor.inspect redact local canonical repository identit
 	try {
 		const otherList = await request(other, "monitor.list", {});
 		const otherLocal = otherList?.result?.monitors?.find((monitor: any) => monitor.monitorId === localId);
-		expect(otherLocal?.canonicalRepository).toBe(":local:srv/private/repo");
+		expect(otherLocal).toBeDefined();
+		expect(otherLocal?.canonicalRepository).toBeUndefined();
 		const otherRemote = otherList?.result?.monitors?.find((monitor: any) => monitor.monitorId === remoteId);
 		expect(otherRemote?.canonicalRepository).toBe(":remote:github.com/acme/remote");
 		const otherInspectLocal = await request(other, "monitor.inspect", { monitorId: localId });
 		expect(otherInspectLocal?.error).toBeUndefined();
-		expect(otherInspectLocal?.result?.monitor?.canonicalRepository).toBe(":local:srv/private/repo");
+		expect(otherInspectLocal?.result?.monitor?.canonicalRepository).toBeUndefined();
 		const otherInspectRemote = await request(other, "monitor.inspect", { monitorId: remoteId });
 		expect(otherInspectRemote?.result?.monitor?.canonicalRepository).toBe(":remote:github.com/acme/remote");
 		const ownerList = await request(owner, "monitor.list", {});
@@ -7218,6 +7223,70 @@ test("monitor.list and monitor.inspect redact local canonical repository identit
 		owner.close();
 		invalid.close();
 		adapterWithOperator.close();
+		operator.close();
+		f.client.close();
+		if (previousVerifier === undefined) delete process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+		else process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = previousVerifier;
+	}
+});
+
+test("monitor.list and monitor.inspect redact local canonical repository identities from current hosted sessions when no owner target is configured", async () => {
+	const f = await workSocketFixture({ omitOwnerTarget: true });
+	const operatorToken = "fa".repeat(32);
+	const previousVerifier = process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+	process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = createHash("sha256").update(operatorToken).digest("hex");
+	const sessionOrigin = {
+		platform: "discord",
+		kind: "channel",
+		conversationId: "ownerless-results",
+	} as const;
+	const sessionKey = originKey(sessionOrigin);
+	await f.port.bind({ originKey: sessionKey, epoch: 0, repo: directory });
+	let sequence = 0;
+	const request = async (client: Awaited<ReturnType<typeof connect>>, verb: string, params: unknown) => {
+		const id = `monitor-ownerless-${sequence++}`;
+		client.send({ v: "0.1", type: "request", id, verb, params });
+		await waitFrame(client.frames, id);
+		return client.frames.find((frame) => frame.id === id);
+	};
+	const connectSession = async (sessionToken: string) => {
+		const client = await connect(f.config.socketPath);
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"], sessionToken } });
+		await waitFor(client.frames, 1);
+		return client;
+	};
+	const connectOperator = async (token: string) => {
+		const client = await connect(f.config.socketPath);
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"], operatorToken: token } });
+		await waitFor(client.frames, 1);
+		return client;
+	};
+	const operator = await connectOperator(operatorToken);
+	try {
+		const added = await request(operator, "monitor.add", {
+			name: "repo-followup-repo",
+			trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },
+			eventTypes: ["repo-followup.repo.hourly"],
+			canonicalRepository: "/srv/private/repo",
+		});
+		expect(added?.error).toBeUndefined();
+		const monitorId = added?.result?.monitorId as string;
+		const session = await connectSession(sessionPrincipalToken(f.database, sessionKey, 0));
+		try {
+			const list = await request(session, "monitor.list", {});
+			const local = list?.result?.monitors?.find((monitor: any) => monitor.monitorId === monitorId);
+			expect(local).toBeDefined();
+			expect(local?.canonicalRepository).toBeUndefined();
+			const inspect = await request(session, "monitor.inspect", { monitorId });
+			expect(inspect?.error).toBeUndefined();
+			expect(inspect?.result?.monitor?.canonicalRepository).toBeUndefined();
+			const operatorInspect = await request(operator, "monitor.inspect", { monitorId });
+			expect(operatorInspect?.error).toBeUndefined();
+			expect(operatorInspect?.result?.monitor?.canonicalRepository).toBe(":local:srv/private/repo");
+		} finally {
+			session.close();
+		}
+	} finally {
 		operator.close();
 		f.client.close();
 		if (previousVerifier === undefined) delete process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
