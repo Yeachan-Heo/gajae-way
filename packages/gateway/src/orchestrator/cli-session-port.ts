@@ -880,6 +880,10 @@ export class CliSessionPort implements SessionPort {
 		return `${this.#engine}_conv:${sessionId}`;
 	}
 
+	#conversationPolicyMetaKey(sessionId: string): string {
+		return `${this.#engine}_conv_policy:${sessionId}`;
+	}
+
 	#modelMetaKey(sessionId: string): string {
 		return `${this.#engine}_model:${sessionId}`;
 	}
@@ -1051,7 +1055,12 @@ export class CliSessionPort implements SessionPort {
 		relay: TailHandle;
 	}): Promise<SessionContextUsage | undefined> {
 		await this.#awaitRecovery();
-		return this.#lastContextUsage(input.sessionId);
+		const usage = this.#lastContextUsage(input.sessionId);
+		// A stored conversation that predates the current policy will be dropped
+		// before the next launch; report its context as empty so the persona actor
+		// treats the fresh conversation as context loss and rebuilds its bootstrap.
+		if (usage !== undefined && this.#conversationPolicyStale(input.sessionId)) return { percent: 0, tokens: 0 };
+		return usage;
 	}
 
 	#lastContextUsage(sessionId: string): SessionContextUsage | undefined {
@@ -1850,13 +1859,40 @@ export class CliSessionPort implements SessionPort {
 		return this.#getCliConversationId(sessionId);
 	}
 
+	/** Returns the resumable native conversation ID, dropping a stored ID whose provenance predates the current policy. */
 	#getCliConversationId(sessionId: string): string | undefined {
-		const value = this.#database.core.metaGet(this.#conversationMetaKey(sessionId));
-		return value && value.length > 0 ? value : undefined;
+		const conversationKey = this.#conversationMetaKey(sessionId);
+		const value = this.#database.core.metaGet(conversationKey);
+		if (!value || value.length === 0) return undefined;
+		const policy = this.#adapter.conversationPolicyVersion;
+		if (policy !== undefined) {
+			const policyKey = this.#conversationPolicyMetaKey(sessionId);
+			if (this.#database.core.metaGet(policyKey) !== policy) {
+				this.#database.transaction(() => {
+					this.#database.core.metaDelete(conversationKey);
+					this.#database.core.metaDelete(policyKey);
+				});
+				this.#log?.(`${this.#engine}_conversation_policy_stale session=${sessionId} action=start_fresh`);
+				return undefined;
+			}
+		}
+		return value;
+	}
+
+	#conversationPolicyStale(sessionId: string): boolean {
+		const policy = this.#adapter.conversationPolicyVersion;
+		if (policy === undefined) return false;
+		const conversation = this.#database.core.metaGet(this.#conversationMetaKey(sessionId));
+		if (!conversation || conversation.length === 0) return false;
+		return this.#database.core.metaGet(this.#conversationPolicyMetaKey(sessionId)) !== policy;
 	}
 
 	#setCliConversationId(sessionId: string, conversationId: string): void {
 		if (!conversationId) return;
+		// Stamp the provenance marker before the conversation ID so a crash cannot
+		// leave a resumable ID without the policy that produced it.
+		const policy = this.#adapter.conversationPolicyVersion;
+		if (policy !== undefined) this.#database.core.metaSet(this.#conversationPolicyMetaKey(sessionId), policy);
 		this.#database.core.metaSet(this.#conversationMetaKey(sessionId), conversationId);
 	}
 
@@ -3363,6 +3399,7 @@ export class CliSessionPort implements SessionPort {
 		const payload = this.#operationPayload(record, { submitted: false, errorPhase: "submission" });
 		this.#database.transaction(() => {
 			this.#database.core.metaDelete(this.#conversationMetaKey(record.sessionId));
+			this.#database.core.metaDelete(this.#conversationPolicyMetaKey(record.sessionId));
 			this.#database.core.metaSet(this.#operationMetaKey(record.sessionId, record.opRef), JSON.stringify(payload));
 		});
 		this.#log?.(`${this.#engine}_conversation_missing session=${record.sessionId} action=start_fresh`);

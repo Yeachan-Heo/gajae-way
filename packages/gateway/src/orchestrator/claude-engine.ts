@@ -181,6 +181,10 @@ export function claudeTurnAdapter(config: ClaudeEngineConfig): CliTurnAdapter {
 		engine: "claude",
 		transport: "per-turn",
 		alwaysReportsResult: true,
+		// Conversations started before `--setting-sources user` may carry repository
+		// instructions in their transcripts, so only conversations stamped under this
+		// policy are eligible for `--resume`.
+		conversationPolicyVersion: "user-settings-only-1",
 		buildArgs(launch) {
 			// `--verbose` is required by stream-json output. Turns run unattended, so
 			// permission checks are skipped; a prompt that survives that (an explicit
