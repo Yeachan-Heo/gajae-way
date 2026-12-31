@@ -388,10 +388,19 @@ function readAcknowledged(entries: unknown): Record<string, RecoveryAcknowledged
 	return acknowledged;
 }
 
+/** Discord snowflake creation time in epoch milliseconds; undefined for a malformed id. */
+function snowflakeMessageTimestamp(messageId: string): number | undefined {
+	try {
+		return Number((BigInt(messageId) >> 22n) + 1_420_070_400_000n);
+	} catch {
+		return undefined;
+	}
+}
+
 /**
- * Prunes declined fences and unresolved legacy acknowledgements that are past the
- * replay horizon. Neither may be evicted by cap while a rewind could still rediscover
- * the message, but a row outside that horizon can never be replayed again.
+ * Prunes declined fences past the replay horizon. Unresolved legacy acknowledgements expire
+ * through `expireUnresolvedLegacyAcknowledgements` instead, because removing one must also
+ * advance the recovery boundary that was held behind it.
  */
 function pruneExpiredDeclinedAcknowledged(
 	acknowledged: Record<string, RecoveryAcknowledgedEntry>,
@@ -399,13 +408,46 @@ function pruneExpiredDeclinedAcknowledged(
 ): void {
 	const floor = snowflakeFromTimestamp(now - IMAGE_REPLAY_RETENTION_MS);
 	for (const [id, entry] of Object.entries(acknowledged)) {
-		if (entry.declined !== true && entry.legacyUnresolved !== true) continue;
+		if (entry.declined !== true) continue;
 		try {
 			if (snowflakeIsAfter(floor, id)) delete acknowledged[id];
 		} catch {
 			// Non-snowflake test/legacy ids cannot be aged by message timestamp; keep them.
 		}
 	}
+}
+
+/**
+ * Removes unresolved legacy acknowledgements past the replay horizon and advances every
+ * persisted recovery watermark past them before returning. Unresolved ACKs hold the durable
+ * recovery cursor before their message; deleting one without that checkpoint would let the
+ * next scan replay a previously context-only message under current engagement policy, or
+ * replay messages beyond the intended horizon. Malformed ids cannot be aged and stay held.
+ */
+export function expireUnresolvedLegacyAcknowledgements(
+	state: RecoveryCursorState,
+	nowMs = Date.now(),
+): RecoveryCursorState {
+	const cutoff = nowMs - IMAGE_REPLAY_RETENTION_MS;
+	let checkpoint: string | undefined;
+	let acknowledged: Record<string, RecoveryAcknowledgedEntry> | undefined;
+	for (const [id, entry] of Object.entries(state.acknowledged)) {
+		if (entry.legacyUnresolved !== true) continue;
+		const timestamp = snowflakeMessageTimestamp(id);
+		if (timestamp === undefined || timestamp >= cutoff) continue;
+		acknowledged ??= { ...state.acknowledged };
+		delete acknowledged[id];
+		if (checkpoint === undefined || snowflakeIsAfter(id, checkpoint)) checkpoint = id;
+	}
+	if (acknowledged === undefined || checkpoint === undefined) return state;
+	const advance = (watermark: string): string => (snowflakeIsAfter(checkpoint, watermark) ? checkpoint : watermark);
+	const recoveredThrough = Object.fromEntries(
+		Object.entries(state.recoveredThrough).map(([id, watermark]) => [id, advance(watermark)]),
+	);
+	const quarantined = Object.fromEntries(
+		Object.entries(state.quarantined).map(([id, entry]) => [id, { ...entry, watermark: advance(entry.watermark) }]),
+	);
+	return { ...state, acknowledged, recoveredThrough, quarantined };
 }
 
 /**
@@ -421,17 +463,18 @@ export function recordAcknowledged(
 	originKey?: string,
 	cap = RECOVERY_ACKNOWLEDGED_CAP,
 ): RecoveryCursorState {
-	const existing = state.acknowledged[messageId];
+	const current = expireUnresolvedLegacyAcknowledgements(state);
+	const existing = current.acknowledged[messageId];
 	if (
 		existing !== undefined &&
 		existing.legacyUnresolved !== true &&
 		(originKey === undefined || existing.originKey !== undefined)
 	)
-		return state;
+		return current;
 	const isNew = existing === undefined;
-	const sequence = isNew ? state.sequence + 1 : state.sequence;
+	const sequence = isNew ? current.sequence + 1 : current.sequence;
 	const acknowledged: Record<string, RecoveryAcknowledgedEntry> = {
-		...state.acknowledged,
+		...current.acknowledged,
 		[messageId]: {
 			seq: existing?.seq ?? sequence,
 			...((existing?.originKey ?? originKey) ? { originKey: existing?.originKey ?? originKey } : {}),
@@ -458,7 +501,7 @@ export function recordAcknowledged(
 			}
 		}
 	}
-	return { ...state, acknowledged, sequence };
+	return { ...current, acknowledged, sequence };
 }
 
 function declinedAcknowledgedUsage(acknowledged: Readonly<Record<string, RecoveryAcknowledgedEntry>>): {

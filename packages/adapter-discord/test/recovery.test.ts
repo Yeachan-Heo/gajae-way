@@ -22,6 +22,7 @@ import {
 } from "../src/main";
 import {
 	classifyRecoveryFailure,
+	expireUnresolvedLegacyAcknowledgements,
 	loadRecoveryCursors,
 	RECOVERY_ACKNOWLEDGED_CAP,
 	RECOVERY_BOOTSTRAP_LOOKBACK_MS,
@@ -6283,4 +6284,37 @@ test("a declined acknowledgement fallback is not evicted by later acknowledgemen
 	});
 	expect(state.acknowledged[laterOne]).toBeUndefined();
 	expect(state.acknowledged[laterTwo]).toBeDefined();
+});
+
+test("expiring unresolved legacy ACKs checkpoints the recovery boundary before dropping them", () => {
+	const now = Date.now();
+	const expired = snowflakeFromTimestamp(now - IMAGE_REPLAY_RETENTION_MS - 60_000);
+	const expiredLater = snowflakeFromTimestamp(now - IMAGE_REPLAY_RETENTION_MS - 30_000);
+	const recent = snowflakeFromTimestamp(now - 60_000);
+	const staleWatermark = snowflakeFromTimestamp(now - IMAGE_REPLAY_RETENTION_MS - 120_000);
+	const aheadWatermark = snowflakeFromTimestamp(now - 120_000);
+	const initial: RecoveryCursorState = {
+		...cursorState({ stale: staleWatermark, ahead: aheadWatermark }),
+		quarantined: { parked: { watermark: staleWatermark, seq: 1 } },
+		acknowledged: {
+			[expired]: { seq: 1, legacyUnresolved: true },
+			[expiredLater]: { seq: 2, legacyUnresolved: true },
+			[recent]: { seq: 3, legacyUnresolved: true },
+		},
+		sequence: 3,
+	};
+	const next = expireUnresolvedLegacyAcknowledgements(initial, now);
+	expect(next.acknowledged[expired]).toBeUndefined();
+	expect(next.acknowledged[expiredLater]).toBeUndefined();
+	expect(next.acknowledged[recent]).toMatchObject({ seq: 3, legacyUnresolved: true });
+	expect(next.recoveredThrough.stale).toBe(expiredLater);
+	expect(next.recoveredThrough.ahead).toBe(aheadWatermark);
+	expect(next.quarantined.parked?.watermark).toBe(expiredLater);
+	expect(expireUnresolvedLegacyAcknowledgements(next, now)).toBe(next);
+	// Recording a new acknowledgement after expiry preserves the same checkpointed state.
+	const fresh = snowflakeFromTimestamp(now - 10_000);
+	const recorded = recordAcknowledged(initial, fresh, "discord/channel/channel-1");
+	expect(recorded.acknowledged[expired]).toBeUndefined();
+	expect(recorded.acknowledged[fresh]).toBeDefined();
+	expect(recorded.recoveredThrough.stale).toBe(expiredLater);
 });

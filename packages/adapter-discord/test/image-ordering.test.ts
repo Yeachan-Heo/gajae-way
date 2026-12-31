@@ -9814,6 +9814,165 @@ test("an unresolved legacy ACK does not block newer messages in its conversation
 	}
 }, 15_000);
 
+test("an expired unresolved legacy ACK checkpoints past its message and is not replayed as a new turn", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-legacy-unresolved-expired-"));
+	const cleanupTimers = trackTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "legacy-unresolved-expired-dm";
+	const now = Date.now();
+	const expiredId = snowflakeFromTimestamp(now - IMAGE_REPLAY_RETENTION_MS - 60_000);
+	const watermark = snowflakeFromTimestamp(now - IMAGE_REPLAY_RETENTION_MS - 120_000);
+	const newerId = snowflakeFromTimestamp(now - 30_000);
+	const expired = dmMessage(expiredId, channelId, false);
+	const newer = dmMessage(newerId, channelId, false);
+	const requests: Array<{ verb: string; params: any }> = [];
+	try {
+		await writeFile(outboxPath, "[]\n");
+		const { gatewayDbIdentity: _identity, ...base } = emptyCursors();
+		await saveRecoveryCursors(cursorPath, {
+			...base,
+			gatewayDbIdentity: "restored-db",
+			recoveredThrough: { [channelId]: watermark },
+			knownDms: { [channelId]: { lastSeenAt: new Date(now).toISOString(), seq: 1 } },
+			// Persisted when the restored database lacked evidence for this base ACK.
+			acknowledged: { [expiredId]: { seq: 2, legacyUnresolved: true } },
+			sequence: 2,
+		});
+		const adapter = gateway(
+			cursorPath,
+			async () => ({
+				messages: {
+					fetch: async (query: unknown) => {
+						const single = singleFetchId(query);
+						if (single !== undefined) return single === expiredId ? expired : single === newerId ? newer : undefined;
+						const after = historyAfter(query);
+						return !after || BigInt(after) < BigInt(expiredId)
+							? [expired, newer]
+							: BigInt(after) < BigInt(newerId)
+								? [newer]
+								: [];
+					},
+				},
+			}),
+			requests,
+			{},
+			async (verb, params) => {
+				if (verb === "gateway.status") return { database: { identity: "restored-db" } };
+				if (verb === "gateway.adapterRecovery") return { recorded: true, acceptedMessageIds: [] };
+				if (verb !== "chat.send") return { engaged: false, turnId: null };
+				// Policy now admits the previously context-only message if it were replayed.
+				return { engaged: true, turnId: (params as { messageId?: string }).messageId };
+			},
+			async () => ({ images: [image], notice: "" }),
+			true,
+			"unused-socket",
+			async () => {},
+			undefined,
+			undefined,
+			["chat.thread-root-reconcile", "gateway.adapterRecovery.inboundEvidence"],
+		);
+		await bounded(adapter.recoverMissedMessages());
+		await adapter.cursorsFlushed;
+		const sends = requests.filter((entry) => entry.verb === "chat.send");
+		expect(sends.map((entry) => entry.params.messageId)).toEqual([newerId]);
+		const cursors = await loadRecoveryCursors(cursorPath);
+		expect(cursors.acknowledged[expiredId]).toBeUndefined();
+		expect(snowflakeIsAfter(cursors.recoveredThrough[channelId] as string, expiredId)).toBe(true);
+	} finally {
+		cleanupTimers();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 15_000);
+
+test("expiring an unresolved legacy ACK clears held recovery resume state and recovers newer messages", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-legacy-unresolved-expiry-resume-"));
+	const cleanupTimers = trackTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "legacy-unresolved-expiry-resume-dm";
+	const realNow = Date.now;
+	let clock = realNow();
+	const expiredId = snowflakeFromTimestamp(clock - IMAGE_REPLAY_RETENTION_MS + 60_000);
+	const watermark = snowflakeFromTimestamp(clock - IMAGE_REPLAY_RETENTION_MS + 30_000);
+	const newerId = snowflakeFromTimestamp(clock - 30_000);
+	const expired = dmMessage(expiredId, channelId, false);
+	const newer = dmMessage(newerId, channelId, false);
+	const requests: Array<{ verb: string; params: any }> = [];
+	let failNewer = true;
+	try {
+		Date.now = () => clock;
+		await writeFile(outboxPath, "[]\n");
+		const { gatewayDbIdentity: _identity, ...base } = emptyCursors();
+		await saveRecoveryCursors(cursorPath, {
+			...base,
+			gatewayDbIdentity: "restored-db",
+			recoveredThrough: { [channelId]: watermark },
+			knownDms: { [channelId]: { lastSeenAt: new Date(clock).toISOString(), seq: 1 } },
+			acknowledged: { [expiredId]: { seq: 2, legacyUnresolved: true } },
+			sequence: 2,
+		});
+		const adapter = gateway(
+			cursorPath,
+			async () => ({
+				messages: {
+					fetch: async (query: unknown) => {
+						const single = singleFetchId(query);
+						if (single !== undefined) return single === expiredId ? expired : single === newerId ? newer : undefined;
+						const after = historyAfter(query);
+						return !after || BigInt(after) < BigInt(expiredId)
+							? [expired, newer]
+							: BigInt(after) < BigInt(newerId)
+								? [newer]
+								: [];
+					},
+				},
+			}),
+			requests,
+			{},
+			async (verb, params) => {
+				if (verb === "gateway.status") return { database: { identity: "restored-db" } };
+				if (verb === "gateway.adapterRecovery") return { recorded: true, acceptedMessageIds: [] };
+				if (verb !== "chat.send") return { engaged: false, turnId: null };
+				if ((params as { messageId?: string }).messageId === newerId && failNewer)
+					throw Object.assign(new Error("temporary timeout"), { code: "ETIMEDOUT" });
+				return { engaged: true, turnId: (params as { messageId?: string }).messageId };
+			},
+			async () => ({ images: [image], notice: "" }),
+			true,
+			"unused-socket",
+			async () => {},
+			undefined,
+			undefined,
+			["chat.thread-root-reconcile", "gateway.adapterRecovery.inboundEvidence"],
+		);
+		// First pass holds the unresolved ACK and fails on the newer message, leaving
+		// in-memory held-scan resume state for this channel.
+		await bounded(adapter.recoverMissedMessages());
+		await adapter.cursorsFlushed;
+		let cursors = await loadRecoveryCursors(cursorPath);
+		expect(cursors.acknowledged[expiredId]).toMatchObject({ legacyUnresolved: true });
+		failNewer = false;
+		// Move past the unresolved ACK's 30-day horizon; expiry must checkpoint the
+		// cursor and drop the held resume state instead of replaying the old message.
+		clock += 120_000;
+		await bounded(adapter.recoverMissedMessages());
+		await adapter.cursorsFlushed;
+		const sendsAfterExpiry = requests
+			.filter((entry) => entry.verb === "chat.send")
+			.map((entry) => entry.params.messageId);
+		expect(sendsAfterExpiry).not.toContain(expiredId);
+		expect(sendsAfterExpiry.at(-1)).toBe(newerId);
+		cursors = await loadRecoveryCursors(cursorPath);
+		expect(cursors.acknowledged[expiredId]).toBeUndefined();
+		expect(snowflakeIsAfter(cursors.recoveredThrough[channelId] as string, expiredId)).toBe(true);
+	} finally {
+		Date.now = realNow;
+		cleanupTimers();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 15_000);
+
 test("an unresolved legacy ACK does not strand messages beyond the recovery page bound", async () => {
 	const home = await mkdtemp(join(tmpdir(), "discord-legacy-unresolved-pages-"));
 	const cleanupTimers = trackTimers();

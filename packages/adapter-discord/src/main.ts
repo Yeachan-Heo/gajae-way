@@ -86,6 +86,7 @@ import {
 	classifyRecoveryFailure,
 	clearAttempt,
 	recoveryCursorPath as defaultRecoveryCursorPath,
+	expireUnresolvedLegacyAcknowledgements,
 	isDefinitiveDiscordNotFound,
 	isPermanentDiscordUnreadable,
 	loadRecoveryCursors,
@@ -6952,40 +6953,30 @@ export class ReconnectingGateway {
 	}
 
 	/**
+	 * Expires unresolved legacy ACKs while preserving their recovery boundary. Removing one
+	 * without advancing the held cursor could replay an ambiguous message as a fresh turn.
+	 */
+	private expireLegacyAcknowledgements(state: RecoveryCursorState, nowMs = Date.now()): RecoveryCursorState {
+		const next = expireUnresolvedLegacyAcknowledgements(state, nowMs);
+		if (next !== state) this.#heldRecoveryScans.clear();
+		return next;
+	}
+
+	/**
 	 * Resolves persisted unresolved legacy ACKs against durable gateway evidence on a
 	 * later recovery pass. Missing capability or a failed query leaves them unresolved
 	 * without retrying a send or wedging the pass.
 	 */
 	private async resolveUnresolvedLegacyAcknowledgements(client: GajaewayClient): Promise<void> {
+		const initial = this.#cursors;
+		if (!initial) return;
+		const expired = this.expireLegacyAcknowledgements(initial);
+		if (expired !== initial) this.persist(expired);
 		const current = this.#cursors;
 		if (!current) return;
-		const cutoff = Date.now() - IMAGE_REPLAY_RETENTION_MS;
-		let expired = false;
 		const unresolved = Object.fromEntries(
-			Object.entries(current.acknowledged).flatMap(([id, entry]) => {
-				if (entry.legacyUnresolved !== true) return [];
-				try {
-					if (snowflakeTimestamp(id) < cutoff) {
-						expired = true;
-						return [];
-					}
-				} catch {
-					// Non-snowflake ids cannot be aged by message timestamp; keep them.
-				}
-				return [[id, entry] as const];
-			}),
+			Object.entries(current.acknowledged).filter(([, entry]) => entry.legacyUnresolved === true),
 		);
-		if (expired) {
-			const acknowledged = { ...current.acknowledged };
-			for (const id of Object.keys(acknowledged)) {
-				const entry = acknowledged[id];
-				if (entry?.legacyUnresolved !== true) continue;
-				try {
-					if (snowflakeTimestamp(id) < cutoff) delete acknowledged[id];
-				} catch {}
-			}
-			this.persist({ ...current, acknowledged });
-		}
 		if (Object.keys(unresolved).length === 0) return;
 		let evidence: { readonly accepted: ReadonlySet<string>; readonly declined: ReadonlySet<string> } | undefined;
 		try {
@@ -7050,7 +7041,7 @@ export class ReconnectingGateway {
 		} catch {
 			// A malformed origin cannot name the accepted gateway key; leave it legacy.
 		}
-		const next = recordAcknowledged(current, messageId, acceptedOrigin);
+		const next = recordAcknowledged(this.expireLegacyAcknowledgements(current), messageId, acceptedOrigin);
 		if (next !== current) this.persist(next);
 	}
 
@@ -7067,9 +7058,13 @@ export class ReconnectingGateway {
 		} catch {
 			// A malformed origin cannot name the accepted gateway key; leave it legacy.
 		}
-		const next = recordDeclinedAcknowledged(current, messageId, acceptedOrigin);
-		if (next === current) return current.acknowledged[messageId]?.declined === true ? "recorded" : "bounded";
-		this.persist(next);
+		const base = this.expireLegacyAcknowledgements(current);
+		const next = recordDeclinedAcknowledged(base, messageId, acceptedOrigin);
+		if (next === base) {
+			if (base !== current) this.persist(base);
+			return base.acknowledged[messageId]?.declined === true ? "recorded" : "bounded";
+		}
+		if (next !== current) this.persist(next);
 		if (next.acknowledged[messageId]?.declined === true) return "recorded";
 		// The id aged out of the replay horizon before persistence; no durable fence is needed.
 		return "expired";
