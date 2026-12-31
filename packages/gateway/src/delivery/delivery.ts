@@ -24,8 +24,10 @@ const DELIVERY_FRESHNESS_MS = 24 * 60 * 60 * 1_000;
  * auto-mirrored thread-root summon answer is a cross-post too, through this
  * same preparePost path).
  */
+export const POST_DELIVERY_ID_PREFIXES = ["gw-po-", "gw-ph-", "gw-sm-"] as const;
+
 export function isPostDeliveryId(deliveryId: string): boolean {
-	return deliveryId.startsWith("gw-po-") || deliveryId.startsWith("gw-ph-") || deliveryId.startsWith("gw-sm-");
+	return POST_DELIVERY_ID_PREFIXES.some((prefix) => deliveryId.startsWith(prefix));
 }
 
 /** Identity of a cross-post delivery's daily-capture memory intent. */
@@ -136,10 +138,19 @@ interface RevalidatedDelivery {
 	readonly payload: ChatMessagePayload;
 }
 
+interface PostProjection {
+	readonly row: DeliveryRow;
+	readonly previousText: string | undefined;
+	readonly sanitizedText: string;
+	readonly contextBody: string;
+	readonly matchesSanitized: (replyText: string) => boolean;
+}
+
 export class DeliveryService {
 	readonly #store: Store;
 	readonly #redactContext: (text: string) => string;
 	readonly #onPostSuppressed?: (deliveryIds: readonly string[]) => void;
+	#settledPostProjectionsRepaired = false;
 	constructor(
 		store: Store,
 		redactContext: (text: string) => string = (text) => text,
@@ -369,6 +380,7 @@ export class DeliveryService {
 		return this.#store.transaction((tx) => this.#store.outbox.fail(tx, deliveryId, ambiguous, reason));
 	}
 	expireStale(freshnessMs: number, now = Date.now()): ExpiredDeliveryRow[] {
+		this.repairSettledPostProjections();
 		const stale = this.#store.outbox.listExpiringStale(freshnessMs, now);
 		// Reclassify legacy silent rows before age/ACK expiry so their linked open
 		// requester answers are released instead of stranded on an expired row.
@@ -392,12 +404,14 @@ export class DeliveryService {
 
 	/** Applies the age TTL, then returns replay candidates under the ledger retry and ACK policy. */
 	sweep(now = Date.now(), onConnect = false, redeliver = true): DeliverySweep {
+		this.repairSettledPostProjections();
 		const expired = this.expireStale(DELIVERY_FRESHNESS_MS, now);
 		return { payloads: redeliver ? this.#redeliveries(now, onConnect) : [], expired };
 	}
 	requeue(deliveryId?: string, since?: string): DeliveryRequeue {
 		if ((deliveryId === undefined) === (since === undefined))
 			throw new TypeError("exactly one of deliveryId or since is required");
+		this.repairSettledPostProjections();
 		const requeued = deliveryId === undefined ? this.requeueSince(since as string) : this.requeueById(deliveryId);
 		const rows = this.getMany(requeued);
 		const deliverable = this.#revalidateLegacy(rows);
@@ -416,6 +430,7 @@ export class DeliveryService {
 		};
 	}
 	redeliveries(): ChatMessagePayload[] {
+		this.repairSettledPostProjections();
 		return this.#redeliveries();
 	}
 	prune(deliveredOlderThanMs = 7 * 24 * 60 * 60 * 1000, now = Date.now()): number {
@@ -447,9 +462,11 @@ export class DeliveryService {
 	#revalidateLegacy(rows: readonly DeliveryRow[]): RevalidatedDelivery[] {
 		const deliverable: RevalidatedDelivery[] = [];
 		const silent: DeliveryRow[] = [];
-		const rewrites: { readonly deliveryId: string; readonly payloadJson: string }[] = [];
+		const rewrites: { readonly row: DeliveryRow; readonly payloadJson: string }[] = [];
+		const postProjections: PostProjection[] = [];
 		for (const row of rows) {
 			let payload = JSON.parse(row.payloadJson) as ChatMessagePayload;
+			const previousText = typeof payload.text === "string" ? payload.text : undefined;
 			let changed = false;
 			const runtime = this.#store.work.workAttemptByDeliveryId(
 				row.deliveryId,
@@ -486,18 +503,100 @@ export class DeliveryService {
 			}
 			if (revalidated !== payload) changed = true;
 			deliverable.push({ row, payload: revalidated });
-			if (changed) rewrites.push({ deliveryId: row.deliveryId, payloadJson: JSON.stringify(revalidated) });
+			if (changed) rewrites.push({ row, payloadJson: JSON.stringify(revalidated) });
+			const projection = this.#postProjection(row, revalidated, previousText);
+			if (projection && (changed || this.#projectionNeedsRepair(projection))) postProjections.push(projection);
 		}
-		if (silent.length > 0 || rewrites.length > 0) {
+		if (silent.length > 0 || rewrites.length > 0 || postProjections.length > 0) {
+			const revokedPosts: string[] = [];
 			this.#store.transaction((tx) => {
 				for (const rewrite of rewrites)
-					this.#store.outbox.updateRevalidatedPayload(tx, rewrite.deliveryId, rewrite.payloadJson);
+					this.#store.outbox.updateRevalidatedPayload(tx, rewrite.row.deliveryId, rewrite.payloadJson);
+				for (const projection of postProjections) {
+					if (this.#reconcileProjection(tx, projection)) revokedPosts.push(projection.row.deliveryId);
+				}
 				for (const row of silent) this.#store.suppressSilentDelivery(tx, row.deliveryId);
 			});
 			for (const row of silent) console.info(`gateway delivery suppressed deliveryId=${row.deliveryId} reason=silent`);
 			const suppressedPosts = silent.filter((row) => isPostDeliveryId(row.deliveryId)).map((row) => row.deliveryId);
-			if (suppressedPosts.length > 0) this.#onPostSuppressed?.(suppressedPosts);
+			const affectedPosts = [...suppressedPosts, ...revokedPosts];
+			if (affectedPosts.length > 0) this.#onPostSuppressed?.(affectedPosts);
 		}
 		return deliverable;
+	}
+
+	/**
+	 * One-time repair for settled cross-post rows whose payload was already
+	 * sanitized by an earlier build while their context/capture projections kept
+	 * the suppressed prose. Later sweeps only revalidate undelivered rows.
+	 */
+	repairSettledPostProjections(): void {
+		if (this.#settledPostProjectionsRepaired) return;
+		const projections: PostProjection[] = [];
+		for (const row of this.#store.outbox.postRows()) {
+			if (row.state !== "confirmed" && row.state !== "expired") continue;
+			let payload: ChatMessagePayload;
+			try {
+				payload = JSON.parse(row.payloadJson) as ChatMessagePayload;
+			} catch {
+				continue;
+			}
+			if (typeof payload.text !== "string") continue;
+			const revalidated = revalidateLegacyPayload(payload);
+			if (revalidated === undefined || typeof revalidated.text !== "string") continue;
+			// Settled rows that still carry unsanitized text were delivered under the
+			// old policy; repair only rows the previous sanitizer already rewrote.
+			if (revalidated.text !== payload.text) continue;
+			const projection = this.#postProjection(row, revalidated, undefined);
+			if (projection && this.#projectionNeedsRepair(projection)) projections.push(projection);
+		}
+		if (projections.length > 0) {
+			const revoked: string[] = [];
+			this.#store.transaction((tx) => {
+				for (const projection of projections) {
+					if (this.#reconcileProjection(tx, projection)) revoked.push(projection.row.deliveryId);
+				}
+			});
+			if (revoked.length > 0) this.#onPostSuppressed?.(revoked);
+		}
+		this.#settledPostProjectionsRepaired = true;
+	}
+
+	#postProjection(
+		row: DeliveryRow,
+		payload: ChatMessagePayload,
+		previousText: string | undefined,
+	): PostProjection | undefined {
+		if (!isPostDeliveryId(row.deliveryId) || typeof payload.text !== "string") return undefined;
+		const sanitizedText = payload.text;
+		return {
+			row,
+			previousText,
+			sanitizedText,
+			contextBody: this.#redactContext(sanitizedText),
+			matchesSanitized: (replyText) => {
+				const sanitized = revalidateLegacyPayload({ ...payload, text: replyText });
+				return sanitized !== undefined && sanitized.text === sanitizedText;
+			},
+		};
+	}
+
+	#projectionInput(projection: PostProjection) {
+		return {
+			deliveryId: projection.row.deliveryId,
+			originKey: projection.row.originKey,
+			previousText: projection.previousText,
+			sanitizedText: projection.sanitizedText,
+			contextBody: projection.contextBody,
+			matchesSanitized: projection.matchesSanitized,
+		};
+	}
+
+	#projectionNeedsRepair(projection: PostProjection): boolean {
+		return this.#store.postProjectionNeedsRepair(this.#projectionInput(projection));
+	}
+
+	#reconcileProjection(tx: WriteTx, projection: PostProjection): boolean {
+		return this.#store.reconcilePostProjection(tx, this.#projectionInput(projection));
 	}
 }

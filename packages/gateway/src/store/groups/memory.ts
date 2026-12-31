@@ -86,14 +86,13 @@ export class MemoryGroup {
 	}
 
 	/**
-	 * Quarantine every daily capture linked to a suppressed cross-post delivery.
-	 * New posts persist their delivery id in the capture payload, while base-era
-	 * summon mirrors (gw-sm-) created a random-UUID capture with no delivery id.
-	 * Recover that link from the persisted delivery text/origin when exactly one
-	 * unlinked post capture matches, backfill the delivery id into its payload,
-	 * and quarantine both the deterministic id and every linked capture.
+	 * Resolve every daily capture linked to a cross-post delivery. New posts
+	 * persist their delivery id in the capture payload, while base-era summon
+	 * mirrors (gw-sm-) created a random-UUID capture with no delivery id. Recover
+	 * that link from the persisted delivery text/origin when exactly one unlinked
+	 * post capture matches, and backfill the delivery id into its payload.
 	 */
-	suppressDeliveryCaptures(
+	#deliveryCaptureIds(
 		tx: WriteTx,
 		input: {
 			readonly deliveryId: string;
@@ -122,20 +121,185 @@ export class MemoryGroup {
 			legacyMatches.push({ row, payload });
 		}
 		// A delivery with its own capture must not claim an identical one from another post.
+		if (linked.size === 0 && legacyMatches.length > 0) {
+			if (legacyMatches.length === 1) {
+				const match = legacyMatches[0]!;
+				this.#db
+					.prepare("UPDATE memory_intents SET payload_json = ?, updated_at = ? WHERE id = ?")
+					.run(
+						tx,
+						JSON.stringify({ ...match.payload.raw, deliveryId: input.deliveryId }),
+						new Date().toISOString(),
+						match.row.id,
+					);
+			}
+			for (const match of legacyMatches) linked.add(match.row.id);
+		}
+		return [...linked];
+	}
+
+	/**
+	 * Quarantine every daily capture linked to a suppressed cross-post delivery.
+	 */
+	suppressDeliveryCaptures(
+		tx: WriteTx,
+		input: {
+			readonly deliveryId: string;
+			readonly primaryIntentId: string;
+			readonly originKey: string;
+			readonly text: string | undefined;
+		},
+	): string[] {
+		const linked = this.#deliveryCaptureIds(tx, input);
+		for (const id of linked) this.suppressDeliveryCapture(tx, id, input.deliveryId);
+		return linked;
+	}
+
+	/**
+	 * Match daily captures linked to a cross-post delivery, including legacy
+	 * random-ID captures matched by persisted text or re-sanitizing their reply.
+	 */
+	#deliveryCaptureMatches(input: {
+		readonly deliveryId: string;
+		readonly primaryIntentId: string;
+		readonly originKey: string;
+		readonly texts: readonly (string | undefined)[];
+		readonly sanitizedText: string;
+		readonly matchesSanitized?: (replyText: string) => boolean;
+	}): { readonly linked: Set<string>; readonly legacyMatches: MemoryIntentDbRow[] } {
+		const linked = new Set<string>();
+		const primary = this.get(input.primaryIntentId);
+		if (primary?.kind === "daily_capture") linked.add(primary.id);
+		const candidates = new Map<string, MemoryIntentDbRow>();
+		if (input.matchesSanitized) {
+			// A redacted or already-clean context can hide the raw pre-sanitized
+			// prose, so inspect post-era daily captures for a sanitized match.
+			const all = this.#db
+				.prepare(
+					"SELECT id, kind, payload_json, state, attempts, quarantine_reason, created_at, updated_at FROM memory_intents WHERE kind = 'daily_capture' AND instr(payload_json, ?) > 0",
+				)
+				.all(POST_CAPTURE_USER_PREFIX) as MemoryIntentDbRow[];
+			for (const row of all) candidates.set(row.id, row);
+		} else {
+			for (const row of this.#deliveryCaptureCandidates(input.deliveryId, undefined)) candidates.set(row.id, row);
+			for (const text of input.texts) {
+				if (typeof text !== "string" || text.length === 0) continue;
+				for (const row of this.#deliveryCaptureCandidates(input.deliveryId, text)) candidates.set(row.id, row);
+			}
+		}
+		const legacyMatches: MemoryIntentDbRow[] = [];
+		for (const row of candidates.values()) {
+			if (row.id === input.primaryIntentId) continue;
+			const payload = parseCapturePayload(row.payload_json);
+			if (!payload) continue;
+			if (payload.deliveryId === input.deliveryId) {
+				linked.add(row.id);
+				continue;
+			}
+			// Already owned by another delivery: never steal its capture.
+			if (payload.deliveryId !== undefined) continue;
+			if (payload.userText === undefined || !payload.userText.startsWith(POST_CAPTURE_USER_PREFIX)) continue;
+			if (captureOriginKey(payload.originRefJson) !== input.originKey) continue;
+			const replyText = payload.replyText;
+			if (replyText === undefined || replyText === input.sanitizedText) continue;
+			const exact = input.texts.some((text) => text !== undefined && text === replyText);
+			const sanitizedMatch = input.matchesSanitized?.(replyText) === true;
+			if (!exact && !sanitizedMatch) continue;
+			legacyMatches.push(row);
+		}
+		return { linked, legacyMatches };
+	}
+
+	#matchedCaptureIds(input: {
+		readonly deliveryId: string;
+		readonly primaryIntentId: string;
+		readonly originKey: string;
+		readonly texts: readonly (string | undefined)[];
+		readonly sanitizedText: string;
+		readonly matchesSanitized?: (replyText: string) => boolean;
+	}): Set<string> {
+		const { linked, legacyMatches } = this.#deliveryCaptureMatches(input);
+		// A delivery with its own capture must not claim an identical one from another post.
+		if (linked.size === 0) for (const match of legacyMatches) linked.add(match.id);
+		return linked;
+	}
+
+	/** Read-only check used to avoid a write transaction when projections are clean. */
+	deliveryCapturesNeedReconciliation(input: {
+		readonly deliveryId: string;
+		readonly primaryIntentId: string;
+		readonly originKey: string;
+		readonly texts: readonly (string | undefined)[];
+		readonly sanitizedText: string;
+		readonly matchesSanitized?: (replyText: string) => boolean;
+	}): boolean {
+		for (const id of this.#matchedCaptureIds(input)) {
+			const row = this.get(id);
+			if (!row || row.kind !== "daily_capture") continue;
+			const payload = parseCapturePayload(row.payload_json);
+			if (payload?.replyText === input.sanitizedText) continue;
+			if (row.state === "quarantined") {
+				if (
+					!isSuppressedDeliveryReason(row.quarantine_reason) ||
+					!row.quarantine_reason?.endsWith(SUPPRESSED_DELIVERY_REVOKED_SUFFIX)
+				)
+					return true;
+				continue;
+			}
+			return true;
+		}
+		return false;
+	}
+
+	/**
+	 * Revoke linked daily captures that still carry pre-sanitized cross-post
+	 * text while leaving captures already matching the sanitized payload alone.
+	 * Legacy random-ID captures are matched by any persisted candidate text or,
+	 * when a redacted/clean context hides the original prose, by re-sanitizing
+	 * the capture's reply text. Returns true when a capture still needs corpus
+	 * revocation.
+	 */
+	reconcileDeliveryCaptures(
+		tx: WriteTx,
+		input: {
+			readonly deliveryId: string;
+			readonly primaryIntentId: string;
+			readonly originKey: string;
+			readonly texts: readonly (string | undefined)[];
+			readonly sanitizedText: string;
+			readonly matchesSanitized?: (replyText: string) => boolean;
+		},
+	): boolean {
+		const { linked, legacyMatches } = this.#deliveryCaptureMatches(input);
 		if (linked.size === 0 && legacyMatches.length === 1) {
 			const match = legacyMatches[0]!;
-			this.#db
-				.prepare("UPDATE memory_intents SET payload_json = ?, updated_at = ? WHERE id = ?")
-				.run(
-					tx,
-					JSON.stringify({ ...match.payload.raw, deliveryId: input.deliveryId }),
-					new Date().toISOString(),
-					match.row.id,
-				);
-			linked.add(match.row.id);
+			const payload = parseCapturePayload(match.payload_json);
+			if (payload) {
+				this.#db
+					.prepare("UPDATE memory_intents SET payload_json = ?, updated_at = ? WHERE id = ?")
+					.run(
+						tx,
+						JSON.stringify({ ...payload.raw, deliveryId: input.deliveryId }),
+						new Date().toISOString(),
+						match.id,
+					);
+			}
 		}
-		for (const id of linked) this.suppressDeliveryCapture(tx, id, input.deliveryId);
-		return [...linked];
+		if (linked.size === 0) for (const match of legacyMatches) linked.add(match.id);
+		let revoked = false;
+		for (const id of linked) {
+			const row = this.get(id);
+			if (!row || row.kind !== "daily_capture") continue;
+			const payload = parseCapturePayload(row.payload_json);
+			if (payload?.replyText === input.sanitizedText) continue;
+			if (row.state === "quarantined" && isSuppressedDeliveryReason(row.quarantine_reason)) {
+				if (!row.quarantine_reason?.endsWith(SUPPRESSED_DELIVERY_REVOKED_SUFFIX)) revoked = true;
+				continue;
+			}
+			this.suppressDeliveryCapture(tx, id, input.deliveryId);
+			revoked = true;
+		}
+		return revoked;
 	}
 
 	#deliveryCaptureCandidates(deliveryId: string, text: string | undefined): MemoryIntentDbRow[] {

@@ -10,6 +10,7 @@ import { appendDaily, corpusEntries, initializeMemory, memoryRoot } from "../src
 import { searchMemory } from "../src/memory/retrieve";
 import { type GatewayServer, startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
+import type { WriteTx } from "../src/store/tx";
 import { attachTestBrokerOwnership, sessionPortFromResponder } from "./session-port.fake";
 
 let directory = "";
@@ -457,6 +458,318 @@ test("legacy silent cross-post suppression revokes its context and queued captur
 	}
 });
 
+test("replay rewrites a cross-post context and revokes a queued capture when silent parts are stripped", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-silence-post-rewrite-queued-"));
+	const database = await Store.open(join(directory, "gateway.db"));
+	try {
+		const origin = { platform: "discord", kind: "channel", conversationId: "post-rewrite-queued" } as const;
+		const originKey = "discord/channel/post-rewrite-queued";
+		const deliveryId = "gw-po-legacy-media-rewrite-queued";
+		const text = "[SILENT] queuedprivatepostmarker note\nMEDIA:/tmp/report.txt";
+		const sanitized = "MEDIA:/tmp/report.txt";
+		const intentId = deterministicPostMemoryIntentId(deliveryId);
+		database.transaction((tx) => {
+			database.outbox.create(tx, {
+				deliveryId,
+				turnId: "legacy-post-rewrite-turn",
+				originKey,
+				payloadJson: JSON.stringify({
+					deliveryId,
+					turnId: "legacy-post-rewrite-turn",
+					origin,
+					role: "assistant",
+					text,
+					final: false,
+				}),
+			});
+			database.inbox.contextRecord(tx, {
+				messageId: `post/${deliveryId}`,
+				originKey,
+				authorName: "you (posted here from elsewhere)",
+				body: text,
+			});
+			database.memory.createIntent(tx, {
+				id: intentId,
+				kind: "daily_capture",
+				payloadJson: JSON.stringify({
+					kind: "daily_capture",
+					originRefJson: JSON.stringify(origin),
+					userText: "(posted here from elsewhere)",
+					replyText: text,
+					deliveryId,
+				}),
+			});
+		});
+		const revoked: string[][] = [];
+		const delivery = new DeliveryService(database, undefined, (ids) => revoked.push([...ids]));
+		const swept = delivery.sweep(Date.now(), false, true);
+		expect(swept.payloads.map((payload) => payload.text)).toEqual([sanitized]);
+		expect(JSON.parse(database.outbox.get(deliveryId)?.payloadJson ?? "null")).toMatchObject({ text: sanitized });
+		const context = database.inbox.contextRowByMessage(originKey, `post/${deliveryId}`);
+		expect(context?.body).toBe(sanitized);
+		const recent = database.inbox.recentContext(originKey, 100, new Date(0).toISOString());
+		expect(recent.map((row) => row.body)).toEqual([sanitized]);
+		expect(recent.some((row) => row.body.includes("queuedprivatepostmarker"))).toBe(false);
+		const intent = database.memory.get(intentId);
+		expect(intent?.state).toBe("quarantined");
+		expect(intent?.quarantine_reason).toContain(`delivery_suppressed:${deliveryId}`);
+		expect(revoked).toEqual([[deliveryId]]);
+		const queue = new MemoryClosureQueue(database, directory);
+		await queue.initialize();
+		expect(database.memory.get(intentId)?.state).toBe("quarantined");
+		expect(await searchMemory(memoryRoot(directory), "queuedprivatepostmarker", 10)).toEqual([]);
+		const root = memoryRoot(directory);
+		for (const path of await corpusEntries(root)) {
+			const content = await readFile(join(root, path), "utf8");
+			expect(content).not.toContain("queuedprivatepostmarker");
+			expect(content).not.toContain("[SILENT]");
+		}
+	} finally {
+		database.close();
+	}
+});
+
+test("replay rewrites a cross-post context and revokes a receipted capture when silent parts are stripped", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-silence-post-rewrite-receipted-"));
+	const database = await Store.open(join(directory, "gateway.db"));
+	try {
+		const origin = { platform: "discord", kind: "channel", conversationId: "post-rewrite-receipted" } as const;
+		const originKey = "discord/channel/post-rewrite-receipted";
+		const deliveryId = "gw-po-legacy-media-rewrite-receipted";
+		const text = "[SILENT] receiptedprivatepostmarker note\nMEDIA:/tmp/report.txt";
+		const sanitized = "MEDIA:/tmp/report.txt";
+		const intentId = deterministicPostMemoryIntentId(deliveryId);
+		database.transaction((tx) => {
+			database.outbox.create(tx, {
+				deliveryId,
+				turnId: "legacy-post-receipted-turn",
+				originKey,
+				payloadJson: JSON.stringify({
+					deliveryId,
+					turnId: "legacy-post-receipted-turn",
+					origin,
+					role: "assistant",
+					text,
+					final: false,
+				}),
+			});
+			database.inbox.contextRecord(tx, {
+				messageId: `post/${deliveryId}`,
+				originKey,
+				authorName: "you (posted here from elsewhere)",
+				body: text,
+			});
+			database.memory.createIntent(tx, {
+				id: intentId,
+				kind: "daily_capture",
+				payloadJson: JSON.stringify({
+					kind: "daily_capture",
+					originRefJson: JSON.stringify(origin),
+					userText: "(posted here from elsewhere)",
+					replyText: text,
+					deliveryId,
+				}),
+			});
+		});
+		const queue = new MemoryClosureQueue(database, directory);
+		await queue.initialize();
+		expect(database.memory.get(intentId)?.state).toBe("receipted");
+		expect(await searchMemory(memoryRoot(directory), "receiptedprivatepostmarker", 10)).not.toEqual([]);
+		const revoked: string[][] = [];
+		const delivery = new DeliveryService(database, undefined, (ids) => revoked.push([...ids]));
+		const swept = delivery.sweep(Date.now(), false, true);
+		expect(swept.payloads.map((payload) => payload.text)).toEqual([sanitized]);
+		expect(revoked).toEqual([[deliveryId]]);
+		expect(database.inbox.contextRowByMessage(originKey, `post/${deliveryId}`)?.body).toBe(sanitized);
+		const recent = database.inbox.recentContext(originKey, 100, new Date(0).toISOString());
+		expect(recent.map((row) => row.body)).toEqual([sanitized]);
+		expect(recent.some((row) => row.body.includes("receiptedprivatepostmarker"))).toBe(false);
+		const intent = database.memory.get(intentId);
+		expect(intent?.state).toBe("quarantined");
+		expect(intent?.quarantine_reason).toContain(`delivery_suppressed:${deliveryId}`);
+		await queue.initialize();
+		expect(await searchMemory(memoryRoot(directory), "receiptedprivatepostmarker", 10)).toEqual([]);
+		const root = memoryRoot(directory);
+		for (const path of await corpusEntries(root)) {
+			const content = await readFile(join(root, path), "utf8");
+			expect(content).not.toContain("receiptedprivatepostmarker");
+			expect(content).not.toContain("[SILENT]");
+		}
+	} finally {
+		database.close();
+	}
+});
+
+test("replay repairs stale post projections whose persisted payload was already sanitized", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-silence-post-upgrade-repair-"));
+	const database = await Store.open(join(directory, "gateway.db"));
+	try {
+		const origin = { platform: "discord", kind: "channel", conversationId: "post-upgrade-repair" } as const;
+		const originKey = "discord/channel/post-upgrade-repair";
+		const sanitized = "MEDIA:/tmp/report.txt";
+		const receiptedDeliveryId = "gw-po-already-sanitized-receipted";
+		const receiptedText = "[SILENT] upgradereceiptedprivatepostmarker note\nMEDIA:/tmp/report.txt";
+		const receiptedIntentId = deterministicPostMemoryIntentId(receiptedDeliveryId);
+		const seedPost = (
+			tx: WriteTx,
+			deliveryId: string,
+			turnId: string,
+			text: string,
+			intentId: string,
+			embedDeliveryId = true,
+		) => {
+			database.outbox.create(tx, {
+				deliveryId,
+				turnId,
+				originKey,
+				payloadJson: JSON.stringify({
+					deliveryId,
+					turnId,
+					origin,
+					role: "assistant",
+					text: sanitized,
+					final: false,
+				}),
+			});
+			database.inbox.contextRecord(tx, {
+				messageId: `post/${deliveryId}`,
+				originKey,
+				authorName: "you (posted here from elsewhere)",
+				body: text,
+			});
+			database.memory.createIntent(tx, {
+				id: intentId,
+				kind: "daily_capture",
+				payloadJson: JSON.stringify({
+					kind: "daily_capture",
+					originRefJson: JSON.stringify(origin),
+					userText: "(posted here from elsewhere)",
+					replyText: text,
+					...(embedDeliveryId ? { deliveryId } : {}),
+				}),
+			});
+		};
+		database.transaction((tx) =>
+			seedPost(tx, receiptedDeliveryId, "upgrade-receipted-turn", receiptedText, receiptedIntentId),
+		);
+		const queue = new MemoryClosureQueue(database, directory);
+		await queue.initialize();
+		expect(database.memory.get(receiptedIntentId)?.state).toBe("receipted");
+		expect(await searchMemory(memoryRoot(directory), "upgradereceiptedprivatepostmarker", 10)).not.toEqual([]);
+		const queuedDeliveryId = "gw-po-already-sanitized-queued";
+		const queuedText = "[SILENT] upgradequeuedprivatepostmarker note\nMEDIA:/tmp/report.txt";
+		const queuedIntentId = crypto.randomUUID();
+		database.transaction((tx) =>
+			seedPost(tx, queuedDeliveryId, "upgrade-queued-turn", queuedText, queuedIntentId, false),
+		);
+		const revoked: string[][] = [];
+		const delivery = new DeliveryService(database, undefined, (ids) => revoked.push([...ids]));
+		const swept = delivery.sweep(Date.now(), false, true);
+		expect(swept.payloads.map((payload) => payload.text)).toEqual([sanitized, sanitized]);
+		expect(database.inbox.contextRowByMessage(originKey, `post/${receiptedDeliveryId}`)?.body).toBe(sanitized);
+		expect(database.inbox.contextRowByMessage(originKey, `post/${queuedDeliveryId}`)?.body).toBe(sanitized);
+		const recent = database.inbox.recentContext(originKey, 100, new Date(0).toISOString());
+		expect(recent.map((row) => row.body)).toEqual([sanitized, sanitized]);
+		expect(recent.some((row) => row.body.includes("privatepostmarker"))).toBe(false);
+		expect(database.memory.get(receiptedIntentId)?.state).toBe("quarantined");
+		const queuedIntent = database.memory.get(queuedIntentId);
+		expect(queuedIntent?.state).toBe("quarantined");
+		expect(queuedIntent?.quarantine_reason).toContain(`delivery_suppressed:${queuedDeliveryId}`);
+		expect(JSON.parse(queuedIntent?.payload_json ?? "null")).toMatchObject({ deliveryId: queuedDeliveryId });
+		expect(revoked).toHaveLength(1);
+		expect(revoked[0]?.slice().sort()).toEqual([queuedDeliveryId, receiptedDeliveryId].sort());
+		await queue.initialize();
+		expect(await searchMemory(memoryRoot(directory), "upgradereceiptedprivatepostmarker", 10)).toEqual([]);
+		expect(await searchMemory(memoryRoot(directory), "upgradequeuedprivatepostmarker", 10)).toEqual([]);
+		const secondRevoked: string[][] = [];
+		new DeliveryService(database, undefined, (ids) => secondRevoked.push([...ids])).sweep(Date.now(), false, true);
+		expect(secondRevoked).toEqual([]);
+		const root = memoryRoot(directory);
+		for (const path of await corpusEntries(root)) {
+			const content = await readFile(join(root, path), "utf8");
+			expect(content).not.toContain("upgradereceiptedprivatepostmarker");
+			expect(content).not.toContain("upgradequeuedprivatepostmarker");
+		}
+	} finally {
+		database.close();
+	}
+});
+
+test("sweep repairs a settled sanitized post with a redacted stale context and legacy capture", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-silence-post-settled-repair-"));
+	const database = await Store.open(join(directory, "gateway.db"));
+	try {
+		const origin = { platform: "discord", kind: "channel", conversationId: "post-settled-repair" } as const;
+		const originKey = "discord/channel/post-settled-repair";
+		const deliveryId = "gw-po-settled-sanitized";
+		const rawText = "[SILENT] redactedsecret settledprivatepostmarker note\nMEDIA:/tmp/report.txt";
+		const sanitized = "MEDIA:/tmp/report.txt";
+		const redact = (text: string) => text.replace("redactedsecret", "[REDACTED]");
+		const intentId = crypto.randomUUID();
+		database.transaction((tx) => {
+			database.outbox.create(tx, {
+				deliveryId,
+				turnId: "settled-repair-turn",
+				originKey,
+				payloadJson: JSON.stringify({
+					deliveryId,
+					turnId: "settled-repair-turn",
+					origin,
+					role: "assistant",
+					text: sanitized,
+					final: false,
+				}),
+			});
+			database.outbox.confirm(tx, deliveryId);
+			database.inbox.contextRecord(tx, {
+				messageId: `post/${deliveryId}`,
+				originKey,
+				authorName: "you (posted here from elsewhere)",
+				body: redact(rawText),
+			});
+			database.memory.createIntent(tx, {
+				id: intentId,
+				kind: "daily_capture",
+				payloadJson: JSON.stringify({
+					kind: "daily_capture",
+					originRefJson: JSON.stringify(origin),
+					userText: "(posted here from elsewhere)",
+					replyText: rawText,
+				}),
+			});
+		});
+		const queue = new MemoryClosureQueue(database, directory);
+		await queue.initialize();
+		expect(database.outbox.get(deliveryId)?.state).toBe("confirmed");
+		expect(database.memory.get(intentId)?.state).toBe("receipted");
+		expect(await searchMemory(memoryRoot(directory), "settledprivatepostmarker", 10)).not.toEqual([]);
+		const revoked: string[][] = [];
+		const delivery = new DeliveryService(database, redact, (ids) => revoked.push([...ids]));
+		expect(delivery.sweep(Date.now(), false, true).payloads).toHaveLength(0);
+		expect(revoked).toEqual([[deliveryId]]);
+		expect(database.inbox.contextRowByMessage(originKey, `post/${deliveryId}`)?.body).toBe(sanitized);
+		expect(database.inbox.recentContext(originKey, 100, new Date(0).toISOString()).map((row) => row.body)).toEqual([
+			sanitized,
+		]);
+		const intent = database.memory.get(intentId);
+		expect(intent?.state).toBe("quarantined");
+		expect(intent?.quarantine_reason).toContain(`delivery_suppressed:${deliveryId}`);
+		expect(JSON.parse(intent?.payload_json ?? "null")).toMatchObject({ deliveryId });
+		await queue.initialize();
+		expect(await searchMemory(memoryRoot(directory), "settledprivatepostmarker", 10)).toEqual([]);
+		const secondRevoked: string[][] = [];
+		new DeliveryService(database, redact, (ids) => secondRevoked.push([...ids])).sweep(Date.now(), false, true);
+		expect(secondRevoked).toEqual([]);
+		const root = memoryRoot(directory);
+		for (const path of await corpusEntries(root)) {
+			const content = await readFile(join(root, path), "utf8");
+			expect(content).not.toContain("settledprivatepostmarker");
+		}
+	} finally {
+		database.close();
+	}
+});
+
 test("legacy silent summon-mirror suppression quarantines a base-format random-ID open capture", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-silence-mirror-random-open-"));
 	const database = await Store.open(join(directory, "gateway.db"));
@@ -574,6 +887,38 @@ test("legacy silent summon-mirror suppression purges a base-format random-ID rec
 		for (const path of await corpusEntries(root)) {
 			const content = await readFile(join(root, path), "utf8");
 			expect(content).not.toContain(text);
+		}
+	} finally {
+		database.close();
+	}
+});
+
+test("ambiguous legacy silent-suppression revokes every matching unlinked capture", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-silence-ambiguous-legacy-"));
+	const database = await Store.open(join(directory, "gateway.db"));
+	try {
+		const origin = { platform: "discord", kind: "channel", conversationId: "ambiguous-legacy-target" } as const;
+		const text = "[SILENT] ambiguouslegacyprivatepostmarker prose";
+		const payloadJson = JSON.stringify({
+			kind: "daily_capture",
+			originRefJson: JSON.stringify(origin),
+			userText: "(posted here from elsewhere)",
+			replyText: text,
+		});
+		const linked = database.transaction((tx) => {
+			for (const id of ["legacy-ambiguous-a", "legacy-ambiguous-b"])
+				database.memory.createIntent(tx, { id, kind: "daily_capture", payloadJson });
+			return database.memory.suppressDeliveryCaptures(tx, {
+				deliveryId: "gw-po-ambiguous-legacy",
+				primaryIntentId: "missing-primary",
+				originKey: "discord/channel/ambiguous-legacy-target",
+				text,
+			});
+		});
+		expect(linked.sort()).toEqual(["legacy-ambiguous-a", "legacy-ambiguous-b"]);
+		for (const id of linked) {
+			expect(database.memory.get(id)?.state).toBe("quarantined");
+			expect(database.memory.get(id)?.quarantine_reason).toContain("delivery_suppressed:gw-po-ambiguous-legacy");
 		}
 	} finally {
 		database.close();

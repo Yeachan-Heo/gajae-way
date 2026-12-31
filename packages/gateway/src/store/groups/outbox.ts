@@ -1,4 +1,5 @@
 import type { DeliveryErrorCode } from "@gajae-gateway/protocol";
+import { POST_DELIVERY_ID_PREFIXES } from "../../delivery/delivery";
 import type { GroupDb, StoreCore } from "../core";
 import type { WriteTx } from "../tx";
 import {
@@ -585,6 +586,15 @@ export class OutboxGroup {
 	/** Raw rows for persistence diagnostics and compatibility-free test assertions. */
 	rows(): DeliveryDbRow[] {
 		return this.#db.prepare(`SELECT ${DELIVERY_COLUMNS} FROM deliveries ORDER BY created_at`).all() as DeliveryDbRow[];
+	}
+
+	/** Cross-post ledger rows in every state, including settled rows needing projection repair. */
+	postRows(): DeliveryRow[] {
+		const where = POST_DELIVERY_ID_PREFIXES.map(() => "delivery_id LIKE ?").join(" OR ");
+		const rows = this.#db
+			.prepare(`SELECT ${DELIVERY_COLUMNS} FROM deliveries WHERE ${where} ORDER BY created_at`)
+			.all(...POST_DELIVERY_ID_PREFIXES.map((prefix) => `${prefix}%`)) as DeliveryDbRow[];
+		return rows.map((row) => this.#toRow(row));
 	}
 
 	stateCounts(): Array<{ state: string; n: number }> {

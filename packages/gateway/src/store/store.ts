@@ -269,6 +269,63 @@ export class Store {
 		return transitioned;
 	}
 
+	/** Read-only check used to skip write transactions for already-clean projections. */
+	postProjectionNeedsRepair(input: {
+		readonly deliveryId: string;
+		readonly originKey: string;
+		readonly previousText: string | undefined;
+		readonly sanitizedText: string;
+		readonly contextBody: string;
+		readonly matchesSanitized?: (replyText: string) => boolean;
+	}): boolean {
+		if (!isPostDeliveryId(input.deliveryId)) return false;
+		const messageId = `post/${input.deliveryId}`;
+		const existing = this.inbox.contextRowByMessage(input.originKey, messageId);
+		if (existing !== undefined && existing.body !== input.contextBody) return true;
+		return this.memory.deliveryCapturesNeedReconciliation({
+			deliveryId: input.deliveryId,
+			primaryIntentId: deterministicPostMemoryIntentId(input.deliveryId),
+			originKey: input.originKey,
+			texts: [input.previousText, existing?.body, input.sanitizedText],
+			sanitizedText: input.sanitizedText,
+			matchesSanitized: input.matchesSanitized,
+		});
+	}
+
+	/**
+	 * Reconcile a cross-post's context projection and linked daily captures
+	 * against its sanitized payload, including rows whose payload was already
+	 * rewritten before upgrade. The caller supplies the redacted context body.
+	 * Returns true when a capture needs memory-corpus revocation.
+	 */
+	reconcilePostProjection(
+		tx: WriteTx,
+		input: {
+			readonly deliveryId: string;
+			readonly originKey: string;
+			readonly previousText: string | undefined;
+			readonly sanitizedText: string;
+			readonly contextBody: string;
+			readonly matchesSanitized?: (replyText: string) => boolean;
+		},
+	): boolean {
+		if (!isPostDeliveryId(input.deliveryId)) return false;
+		const messageId = `post/${input.deliveryId}`;
+		const existing = this.inbox.contextRowByMessage(input.originKey, messageId);
+		if (existing !== undefined && existing.body !== input.contextBody) {
+			if (input.contextBody.length === 0) this.inbox.suppressPostContext(tx, input.originKey, input.deliveryId);
+			else this.inbox.updateContextBody(tx, input.originKey, messageId, input.contextBody);
+		}
+		return this.memory.reconcileDeliveryCaptures(tx, {
+			deliveryId: input.deliveryId,
+			primaryIntentId: deterministicPostMemoryIntentId(input.deliveryId),
+			originKey: input.originKey,
+			texts: [input.previousText, existing?.body, input.sanitizedText],
+			sanitizedText: input.sanitizedText,
+			matchesSanitized: input.matchesSanitized,
+		});
+	}
+
 	/** Revalidate a persisted lane-report trigger body against its raw output before send. */
 	#revalidateLaneReportInbound(
 		tx: WriteTx,
