@@ -157,6 +157,10 @@ for (const engine of ["claude", "codex"] as const) {
 				const bypass =
 					engine === "claude" ? "--dangerously-skip-permissions" : "--dangerously-bypass-approvals-and-sandbox";
 				expect(calls.every((call) => call.args.includes(bypass))).toBe(true);
+				for (const call of calls) {
+					const settingSources = call.args.indexOf("--setting-sources");
+					if (engine === "claude") expect(call.args[settingSources + 1]).toBe("user");
+				}
 
 				const cycle = await client.opsCycle();
 				expect(cycle.gates).toEqual([]);

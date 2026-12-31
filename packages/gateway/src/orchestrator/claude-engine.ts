@@ -187,6 +187,11 @@ export function claudeTurnAdapter(config: ClaudeEngineConfig): CliTurnAdapter {
 			// `ask` rule) is denied instead of awaited.
 			const args = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"];
 			args.push("--dangerously-skip-permissions", "--permission-prompts", "none");
+			// Turns run in an untrusted repository worktree: load only the operator's
+			// user settings, never project or project-local settings from the working
+			// directory or --add-dir directories (hooks, .mcp.json servers, plugins,
+			// and project CLAUDE.md/rules).
+			args.push("--setting-sources", "user");
 			if (launch.conversationId) args.push("--resume", launch.conversationId);
 			if (launch.model) args.push("--model", launch.model);
 			if (launch.effort) args.push("--effort", launch.effort);
