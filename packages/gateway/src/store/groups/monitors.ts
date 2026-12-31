@@ -1009,6 +1009,14 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			.get(row.monitor_id, row.fired_at, row.event_id);
 	}
 
+	/** Durable admission timestamp for a linked scheduled slot, unchanged by later dispatch updates. */
+	scheduledSlotCreatedAt(row: Pick<MonitorEventDbRow, "monitor_id" | "fired_at" | "event_id">): string | undefined {
+		const slot = this.#db
+			.prepare("SELECT created_at FROM monitor_slots WHERE monitor_id = ? AND slot_at = ? AND event_id = ?")
+			.get(row.monitor_id, row.fired_at, row.event_id) as { created_at: string } | undefined;
+		return slot?.created_at;
+	}
+
 	/** Whether an admitted or batched newer scheduled slot would supersede this row. */
 	scheduledSlotHasNewerSuccessor(eventId: string, batchId: string): boolean {
 		return !!this.#db

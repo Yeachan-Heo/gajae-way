@@ -141,14 +141,29 @@ test("ordinary factual notes beginning with Silent or No reply remain deliverabl
 		});
 		const silentNote = "Silent install completed; tests green.";
 		const noReplyNote = "No reply from upstream after 10 minutes; retrying.";
+		const trailingProseNote = "All checks passed; upstream stayed silent";
+		const awaitingNote = "Awaiting upstream; no reply";
 		const firstId = await pipeline.submitAwaitable(monitor.monitorId, "ordinary.prefix", { note: silentNote });
 		const secondId = await pipeline.submitAwaitable(monitor.monitorId, "ordinary.prefix", { note: noReplyNote });
+		const thirdId = await pipeline.submitAwaitable(monitor.monitorId, "ordinary.prefix", {
+			note: trailingProseNote,
+		});
+		const fourthId = await pipeline.submitAwaitable(monitor.monitorId, "ordinary.prefix", { note: awaitingNote });
 		expect(stage(database, firstId)).toBe("authored");
 		expect(stage(database, secondId)).toBe("authored");
+		expect(stage(database, thirdId)).toBe("authored");
+		expect(stage(database, fourthId)).toBe("authored");
 		expect(database.monitors.authoredOutput(firstId)).toBe(silentNote);
 		expect(database.monitors.authoredOutput(secondId)).toBe(noReplyNote);
-		expect(outboxTexts(database)).toEqual([silentNote, noReplyNote]);
-		expect(ctx.delivered.map((payload) => payload.text)).toEqual([silentNote, noReplyNote]);
+		expect(database.monitors.authoredOutput(thirdId)).toBe(trailingProseNote);
+		expect(database.monitors.authoredOutput(fourthId)).toBe(awaitingNote);
+		expect(outboxTexts(database)).toEqual([silentNote, noReplyNote, trailingProseNote, awaitingNote]);
+		expect(ctx.delivered.map((payload) => payload.text)).toEqual([
+			silentNote,
+			noReplyNote,
+			trailingProseNote,
+			awaitingNote,
+		]);
 	} finally {
 		await pipeline?.drain();
 		pipeline?.dispose();
@@ -922,6 +937,26 @@ test.each([
 	[
 		"deliver true with a leading NO_REPLY marker followed by prose",
 		(eventId: string) => [{ eventId, note: "[NO_REPLY] Deploy still pending.", deliver: true }],
+	],
+	[
+		"deliver true with a trailing bare NO_REPLY token",
+		(eventId: string) => [{ eventId, note: "Checked everything. NO_REPLY", deliver: true }],
+	],
+	[
+		"deliver true with a trailing bare SILENT token",
+		(eventId: string) => [{ eventId, note: "Build green; all checks passed. SILENT", deliver: true }],
+	],
+	[
+		"deliver false with a trailing bare NO_REPLY token",
+		(eventId: string) => [{ eventId, note: "Checked every queue; no change. NO_REPLY", deliver: false }],
+	],
+	[
+		"deliver true with a trailing bare NO REPLY token",
+		(eventId: string) => [{ eventId, note: "Checked everything. NO REPLY", deliver: true }],
+	],
+	[
+		"deliver false with a trailing bare NO REPLY token",
+		(eventId: string) => [{ eventId, note: "Checked every queue; no change. NO REPLY", deliver: false }],
 	],
 	[
 		"a response over the 16 KiB ceiling",
