@@ -1503,13 +1503,11 @@ export function deterministicInterimDeliveryId(
 }
 
 /**
- * Identity of the turn's ONE terminal reply slot per part: the inbound trigger
- * and the part index, never the text. A regenerated or reconciled second answer
- * for the same trigger hashes to the same row and is dropped by the ledger.
+ * Re-exported for callers that already import delivery identities from the
+ * tail runner; the pure identity helper lives in delivery-identity.ts so the
+ * outbox can recognize legacy failure rows without importing the orchestrator.
  */
-export function deterministicTerminalDeliveryId(originKey: string, triggerMessageId: string, part: number): string {
-	return `gw-t-${createHash("sha256").update(`${originKey}|${triggerMessageId}|${part}`).digest("hex").slice(0, 32)}`;
-}
+export { deterministicTerminalDeliveryId } from "../delivery-identity";
 
 /**
  * Identity of a terminal part posted to ANOTHER conversation ([POST:]): the

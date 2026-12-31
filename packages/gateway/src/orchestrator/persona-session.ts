@@ -54,7 +54,13 @@ import { type BrokerLivenessProbe, type BrokerLivenessVerdict, describeBindHold 
 import type { FailedTurnEvidence } from "./failed-turn-evidence";
 import { isSessionGoneCode } from "./gjc-contract";
 import { OBSERVER_SNAPSHOT_TIMEOUT_MS } from "./observer-snapshot";
-import { GjcRuntimeError, isRebindableCode, sanitizeDiagnostic, sanitizeDiagnosticDetail } from "./rebind";
+import {
+	failureFingerprint,
+	GjcRuntimeError,
+	isRebindableCode,
+	sanitizeDiagnostic,
+	sanitizeDiagnosticDetail,
+} from "./rebind";
 import {
 	isPermanentBindFailure,
 	isPermanentRefusal,
@@ -248,6 +254,17 @@ const MAX_SUBMISSION_RETRY_ATTEMPTS = 4;
 const STEER_REPLAY_ATTEMPTS = 2;
 /** Bind failures back off exponentially from DISPATCH_FAILURE_RETRY_MS up to this ceiling. */
 const DISPATCH_FAILURE_RETRY_MAX_MS = 60_000;
+/**
+ * Consecutive identical terminal failures inside this window signal an upstream
+ * outage (DNS, model-catalog lookup), not independent bad messages. Once the
+ * threshold is reached, the origin holds its next dispatch for an exponential
+ * backoff so queued triggers are not turned into permanent per-message errors
+ * one after another.
+ */
+export const IDENTICAL_TURN_FAILURE_WINDOW_MS = 10_000;
+export const IDENTICAL_TURN_FAILURE_THRESHOLD = 3;
+export const TURN_FAILURE_BREAKER_BASE_MS = 5_000;
+export const TURN_FAILURE_BREAKER_MAX_MS = 60_000;
 const LOCAL_PREFLIGHT_REJECTION_PREFIX = "persona-local-preflight-rejection:";
 const LOCAL_PREFLIGHT_MODEL_PREFIX = "persona-local-preflight-model:";
 const LOCAL_PREFLIGHT_PRESET_FAILURE_PREFIX = "persona-local-preflight-preset-failure:";
@@ -3304,6 +3321,14 @@ class OriginActor {
 	#hostHeldSince: number | undefined;
 	/** A proven refusal waits for an explicit model change or /new; process restart clears it. */
 	#modelRefusalPaused = false;
+	/** Last fully-failed turn fingerprint, for the identical-failure circuit breaker. */
+	#turnFailureStreak:
+		| { readonly fingerprint: string; readonly consecutive: number; readonly lastFailureAtMs: number }
+		| undefined;
+	/** While set and in the future, this origin holds its next dispatch after repeated identical failures. */
+	#turnFailureBreakerUntilMs: number | undefined;
+	/** Retry timer armed by the identical-failure breaker; remediation cancels it with the pause. */
+	#turnFailureBreakerRetry: unknown;
 
 	constructor(manager: PersonaSessionManager, originKey: string) {
 		this.#manager = manager;
@@ -3487,11 +3512,7 @@ class OriginActor {
 		if (this.#hostHeldSince === undefined || this.#stopped || this.#manager.stopped) return false;
 		this.#hostHeldSince = undefined;
 		this.#manager.markActorHostHeld(this, false);
-		if (this.#dispatchRetry) {
-			this.#manager.cancel(this.#dispatchRetry);
-			this.#graceTimers.delete(this.#dispatchRetry);
-			this.#dispatchRetry = undefined;
-		}
+		if (this.#dispatchRetry) this.#cancelDispatchRetry(this.#dispatchRetry);
 		void this.enqueue(async () => await this.#dispatchNext()).catch(() => {});
 		return true;
 	}
@@ -3808,6 +3829,7 @@ class OriginActor {
 			clearFailedTurnResetCap(this.#manager.database, tx, this.originKey);
 		});
 		this.#modelRefusalPaused = false;
+		this.#clearTurnFailureBreaker();
 		await this.#manager.discardInbound(discarded);
 		if (previous) {
 			previous.retired = true;
@@ -3907,12 +3929,13 @@ class OriginActor {
 		}
 		if (selection === undefined) this.#appliedModel.delete(binding.sessionId);
 		else this.#appliedModel.set(binding.sessionId, selectIdentity(selection));
+		this.#clearTurnFailureBreaker();
 		this.#manager.log(
 			`persona_model origin=${this.originKey} epoch=${binding.epoch} session=${binding.sessionId} effective=${selection === undefined ? "engine-default" : describeModel(selection)} changed=${receipt.changed} source=/model`,
 		);
-		// The change is recorded; resuming a refused turn is that turn's own
-		// work, queued behind this command so its failure is never reported as a
-		// failure of `/model`.
+		// The change is recorded; resuming a refused or breaker-held turn is that
+		// turn's own work, queued behind this command so its failure is never
+		// reported as a failure of `/model`.
 		if (this.#modelRefusalPaused) {
 			this.#modelRefusalPaused = false;
 			void this.enqueue(async () => await this.#dispatchNext()).catch((error: unknown) =>
@@ -3959,6 +3982,7 @@ class OriginActor {
 	async defaultModelChanged(): Promise<void> {
 		if (!this.#modelRefusalPaused || this.#manager.database.bindings.modelGet(this.originKey)) return;
 		this.#modelRefusalPaused = false;
+		this.#clearTurnFailureBreaker();
 		await this.#dispatchNext();
 	}
 
@@ -5201,6 +5225,7 @@ class OriginActor {
 		for (const timer of this.#graceTimers) this.#manager.cancel(timer);
 		this.#graceTimers.clear();
 		this.#dispatchRetry = undefined;
+		this.#turnFailureBreakerRetry = undefined;
 		if (this.#current) this.#flushStaleOutput(this.#current, "shutdown");
 		for (const retired of this.#retired.values()) this.#flushStaleOutput(retired, "shutdown");
 		await Promise.all([
@@ -5448,6 +5473,15 @@ class OriginActor {
 		await this.#resolveStaleHolds();
 		const trigger = this.#manager.database.inbox.pendingOldest(this.originKey);
 		if (!trigger) return;
+		const breakerUntil = this.#turnFailureBreakerUntilMs;
+		if (breakerUntil !== undefined) {
+			const remaining = breakerUntil - this.#manager.now();
+			if (remaining > 0) {
+				const retry = this.#scheduleDispatchRetry(remaining);
+				if (retry !== undefined) this.#turnFailureBreakerRetry = retry;
+				return;
+			}
+		}
 		const recoveredLegacyAttempts = recoverLegacySubmissionRetry(
 			this.#manager.database,
 			this.originKey,
@@ -6262,16 +6296,72 @@ class OriginActor {
 		this.#scheduleDispatchRetry(delay);
 	}
 
-	#scheduleDispatchRetry(delayMs: number): void {
-		if (this.#dispatchRetry) return;
+	/**
+	 * Records one fully-failed terminal turn for the identical-failure breaker.
+	 * The streak survives a breaker probe so a still-broken upstream keeps backing
+	 * off; a different failure, any successful turn, or an idle gap well past the
+	 * hold resets it.
+	 */
+	#noteTurnFailure(error: GjcRuntimeError): void {
+		const now = this.#manager.now();
+		const fingerprint = failureFingerprint(error);
+		const previous = this.#turnFailureStreak;
+		const breakerUntil = this.#turnFailureBreakerUntilMs;
+		const continuing =
+			previous !== undefined &&
+			previous.fingerprint === fingerprint &&
+			(now - previous.lastFailureAtMs <= IDENTICAL_TURN_FAILURE_WINDOW_MS ||
+				(breakerUntil !== undefined && now - breakerUntil <= TURN_FAILURE_BREAKER_MAX_MS));
+		const consecutive = continuing ? previous.consecutive + 1 : 1;
+		this.#turnFailureStreak = { fingerprint, consecutive, lastFailureAtMs: now };
+		if (consecutive < IDENTICAL_TURN_FAILURE_THRESHOLD) {
+			this.#endTurnFailureBreakerPause();
+			return;
+		}
+		const delayMs = Math.min(
+			TURN_FAILURE_BREAKER_MAX_MS,
+			TURN_FAILURE_BREAKER_BASE_MS * 2 ** Math.min(consecutive - IDENTICAL_TURN_FAILURE_THRESHOLD, 10),
+		);
+		this.#turnFailureBreakerUntilMs = now + delayMs;
+		this.#manager.log(
+			`turn_failure_breaker_open origin=${this.originKey} consecutive=${consecutive} delayMs=${delayMs} code=${error.code ?? "unknown"}`,
+			"warn",
+		);
+	}
+
+	#clearTurnFailureBreaker(): void {
+		this.#turnFailureStreak = undefined;
+		this.#endTurnFailureBreakerPause();
+	}
+
+	/** Ends the breaker pause: cancels its armed retry and resumes any queued work it held. */
+	#endTurnFailureBreakerPause(): void {
+		this.#turnFailureBreakerUntilMs = undefined;
+		if (!this.#turnFailureBreakerRetry) return;
+		this.#cancelDispatchRetry(this.#turnFailureBreakerRetry);
+		if (this.#stopped || this.#manager.stopped) return;
+		void this.enqueue(async () => await this.#dispatchNext()).catch(() => {});
+	}
+
+	#cancelDispatchRetry(timer: unknown): void {
+		this.#manager.cancel(timer);
+		this.#graceTimers.delete(timer);
+		if (this.#dispatchRetry === timer) this.#dispatchRetry = undefined;
+		if (this.#turnFailureBreakerRetry === timer) this.#turnFailureBreakerRetry = undefined;
+	}
+
+	#scheduleDispatchRetry(delayMs: number): unknown {
+		if (this.#dispatchRetry) return undefined;
 		const timer = this.#manager.schedule(() => {
 			this.#graceTimers.delete(timer);
-			this.#dispatchRetry = undefined;
+			if (this.#dispatchRetry === timer) this.#dispatchRetry = undefined;
+			if (this.#turnFailureBreakerRetry === timer) this.#turnFailureBreakerRetry = undefined;
 			if (this.#stopped || this.#manager.stopped) return;
 			void this.enqueue(async () => await this.#dispatchNext()).catch(() => {});
 		}, delayMs);
 		this.#graceTimers.add(timer);
 		this.#dispatchRetry = timer;
+		return timer;
 	}
 
 	/** Schedules a bounded provider-transport retry after confirming the turn is safe to replay. */
@@ -8532,8 +8622,10 @@ class OriginActor {
 		let lateWatch: TerminalTextLateWatch | undefined;
 		let yieldedToBackground = false;
 		try {
-			if (report.status.status === "terminal_ok" && bound.bootstrapBaseline) {
-				this.#manager.database.core.metaSet(bound.bootstrapBaseline.key, bound.bootstrapBaseline.value);
+			if (report.status.status === "terminal_ok") {
+				this.#clearTurnFailureBreaker();
+				if (bound.bootstrapBaseline)
+					this.#manager.database.core.metaSet(bound.bootstrapBaseline.key, bound.bootstrapBaseline.value);
 			}
 			if ((!bound.retired || bound.answerWanted) && report.status.status === "terminal_ok") {
 				// The owned relay is the live authority: its last assistant message
@@ -8764,6 +8856,9 @@ class OriginActor {
 					await this.#releaseForSubmissionRetry(bound);
 					return;
 				}
+				const failureError = terminalError(report, openTool, failedTurnEvidence);
+				if (isOriginBreakerFailure(report, failedTurnEvidence)) this.#noteTurnFailure(failureError);
+				else this.#clearTurnFailureBreaker();
 				const owner = {
 					opRef: bound.turn.opRef,
 					originKey: this.originKey,
@@ -8787,7 +8882,7 @@ class OriginActor {
 					this.#expirePendingTerminalNotice(bound.turn.triggerMessageId);
 					await bound.lifecycle.onFailure({
 						...bound,
-						error: terminalError(report, openTool, failedTurnEvidence),
+						error: failureError,
 						status: report,
 						...(recoveredText ? { recoveredText } : {}),
 						...(priorTerminalPlanSealed ? { priorTerminalPlanSealed: true } : {}),
@@ -8809,6 +8904,9 @@ class OriginActor {
 		// send on this session carries it again.
 		if (report.status.status !== "terminal_ok") this.#personaPreamble.delete(bound.sessionId);
 		const resetApplied = this.#resetFailedTurn(bound, report, failedTurnEvidence, terminalRebind);
+		// A fresh session is the remediation for this failure; its next turn is the
+		// probe, not another reason to hold the origin behind the same error.
+		if (resetApplied) this.#clearTurnFailureBreaker();
 		const completed = resetApplied
 			? 1
 			: this.#manager.database.transaction((tx) => {
@@ -10208,6 +10306,53 @@ function isWedgedSubmission(report: StatusReport): boolean {
 	return ![report.status.error?.code, outcome.code, outcome.providerCode].includes("aborted");
 }
 
+/** Provider/transport codes that describe an origin-wide outage, not one request. */
+const ORIGIN_BREAKER_CODES = new Set([
+	"provider_down",
+	"provider_unavailable",
+	"upstream_stream_interrupted",
+	"upstream_error",
+	"transport_reset",
+	"stream_first_event_timeout",
+	"empty_response",
+	"server_is_overloaded",
+	"provider_rate_limited",
+	"provider_quota_exhausted",
+]);
+
+/**
+ * agy reports an outage only as prose, with no provider code or category. Offline
+ * it cannot load its model catalog, so it rejects the conversation's own model
+ * selection (#1131). Neither message depends on what the participant wrote.
+ */
+const AGY_OUTAGE_MESSAGE = /^(?:invalid model selection \(|There was a network issue connecting to the server\b)/;
+
+/**
+ * Whether this terminal failure may feed the origin-wide identical-failure
+ * breaker. Only recognized upstream availability or transport failures are
+ * origin-wide; request-specific causes (provider_refusal, context overflow,
+ * invalid input, rejected prompts) affect one message and must not stall other
+ * participants' queued turns.
+ */
+function isOriginBreakerFailure(report: StatusReport, evidence?: FailedTurnEvidence): boolean {
+	if (
+		evidence?.reason === "provider_refusal" ||
+		evidence?.reason === "context_exhausted" ||
+		evidence?.reason === "unsupported_input_status"
+	)
+		return false;
+	if (evidence?.reason === "provider_rate_limited" || evidence?.reason === "provider_quota_exhausted") return true;
+	const outcome = report.status.outcome;
+	if (outcome?.category === "provider_transport") return true;
+	if (outcome?.category === "provider_rejected") return false;
+	const candidates = [outcome?.providerCode, outcome?.code, report.status.error?.code];
+	for (const candidate of candidates) {
+		const code = typeof candidate === "string" ? sanitizeDiagnostic(candidate) : "";
+		if (code && (ORIGIN_BREAKER_CODES.has(code) || /^provider_http_5\d\d$/.test(code))) return true;
+	}
+	return AGY_OUTAGE_MESSAGE.test(report.status.error?.message ?? outcome?.message ?? "");
+}
+
 /**
  * A terminal failure carries the runtime's own code, so the delivered notice
  * reads `[turn failed] <code>: <message>` and a rebindable code still earns its
@@ -10231,11 +10376,15 @@ function terminalError(
 			evidence.retryAfterMs !== undefined && typeof terminalAt === "number" && Number.isFinite(terminalAt)
 				? new Date(terminalAt + evidence.retryAfterMs).toISOString()
 				: undefined;
-		const message = `model provider rate limit reached${retryAt ? `; retry after ${retryAt}` : ""}`;
+		const cause = "model provider rate limit reached";
+		const message = `${cause}${retryAt ? `; retry after ${retryAt}` : ""}`;
 		return new GjcRuntimeError(`provider_rate_limited: ${message}`, {
 			code: "provider_rate_limited",
 			...provider,
 			message,
+			// Breaker identity stays on the stable cause: distinct retry deadlines
+			// for one outage must not reset the consecutive-failure streak.
+			causeIdentity: cause,
 		});
 	}
 	if (evidence?.reason === "provider_quota_exhausted") {
