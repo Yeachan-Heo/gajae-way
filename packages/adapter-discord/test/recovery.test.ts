@@ -616,6 +616,21 @@ function wiredGateway(
 	);
 }
 
+/**
+ * Simulates the link coming back with `client`. A failed chat.send already armed
+ * scheduleReconnect()'s real timer; route its connect() back to this client so
+ * the timer cannot dial the fake socket path and drop the adopted link.
+ */
+function reconnectClient(
+	gateway: ReconnectingGateway,
+	client: { request: (verb: string, params?: unknown) => Promise<unknown> },
+): void {
+	gateway.connect = async () => {
+		gateway.adoptClient(client as never);
+	};
+	gateway.adoptClient(client as never);
+}
+
 function joinRaceTrigger(id: string, content = `<@${bot.id}> check the thread`) {
 	const trigger = message(id, { content });
 	(trigger as unknown as { startThread: () => Promise<{ id: string }> }).startThread = async () => {
@@ -2206,7 +2221,7 @@ test("joined-thread history snapshots release on ack and duplicate but survive r
 	expect(unavailable).toMatchObject({ verdict: "unavailable" });
 	// Retryable state keeps the snapshot for recovery.
 	expect(gateway.joinedThreadHistoryUsage()).toEqual(retained);
-	gateway.adoptClient(client as never);
+	reconnectClient(gateway, client);
 	fail = false;
 	const recovered = await gateway.requestRecovered(triggerId, origin, trigger.content, engagement);
 	expect(recovered).toMatchObject({ verdict: "acked" });
@@ -2515,7 +2530,7 @@ test("an unrecoverable root send failure releases the barrier so thread replies 
 		await settle(20);
 		// Reconnect with a healthy gateway. The root cannot be recovered in an
 		// unconfigured channel, so the next live reply must not wait forever.
-		gateway.adoptClient(client as never);
+		reconnectClient(gateway, client);
 		handler(mention);
 		for (let attempt = 0; attempt < 200 && sends.length < 2; attempt++) await Bun.sleep(5);
 		expect(sends).toEqual([triggerId, mentionId]);
@@ -2581,7 +2596,7 @@ test("a recoverable root send failure keeps the barrier until recovery accepts t
 		await settle(20);
 		const threadOrigin = await gateway.prepareThreadOrigin(trigger, engagement, channelOrigin);
 		// channel-1 is configured, so recovery can retry the root; the child must stay held.
-		gateway.adoptClient(client as never);
+		reconnectClient(gateway, client);
 		handler(mention);
 		await settle(30);
 		expect(attempts).toEqual([triggerId]);
@@ -2671,7 +2686,7 @@ test("a deleted root message releases its barrier so live and recovered thread r
 		handler(trigger);
 		await rootSendAttempted;
 		await settle(20);
-		gateway.adoptClient(client as never);
+		reconnectClient(gateway, client);
 		handler(liveReply);
 		await settle(30);
 		expect(delivered).toEqual([]);
@@ -3168,7 +3183,7 @@ test("an unreadable history scan keeps the root barrier so a live child still wa
 		handler(trigger);
 		await rootSendAttempted;
 		await settle(20);
-		gateway.adoptClient(client as never);
+		reconnectClient(gateway, client);
 		await gateway.recoverMissedMessages();
 		gateway.cancelRecoveryRetry();
 		handler(child);
@@ -3271,7 +3286,7 @@ test("quarantining an unreadable parent releases root barriers and preserves lat
 		handler(trigger);
 		await rootSendAttempted;
 		await settle(20);
-		gateway.adoptClient(client as never);
+		reconnectClient(gateway, client);
 		handler(child);
 		handler(followup);
 		await settle(30);
@@ -3382,7 +3397,7 @@ test("an already quarantined channel releases a new root failure's barrier", asy
 		handler(trigger);
 		await rootSendAttempted;
 		await settle(20);
-		gateway.adoptClient(client as never);
+		reconnectClient(gateway, client);
 		handler(reply);
 		for (let attempt = 0; attempt < 200 && delivered.length < 1; attempt++) await Bun.sleep(5);
 		expect(delivered).toEqual([replyId]);
@@ -3464,7 +3479,7 @@ test("recovery does not join a live child blocked on a root barrier when parent 
 		handler(trigger);
 		await rootSendAttempted;
 		await settle(20);
-		gateway.adoptClient(client as never);
+		reconnectClient(gateway, client);
 		handler(child);
 		await settle(30);
 		expect(delivered).toEqual([]);
