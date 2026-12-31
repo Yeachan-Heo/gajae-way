@@ -4062,6 +4062,17 @@ async function sendChat(
 		throw new ProtocolError("invalid_params", "chat.send requires a valid origin");
 	}
 	const key = originKey(origin);
+	// A connection bound to one conversation origin (hosted session) or one chat
+	// platform (declared adapter) may not write context or decline receipts for any
+	// other origin. Unbound local/test connections keep their existing behavior.
+	if (
+		origin.platform !== "loopback" &&
+		(connection.sessionPrincipal !== undefined ||
+			connection.sessionTokenDeclared === true ||
+			connection.adapterDeclared === true) &&
+		!preflightDispositionOriginAuthorized(connection, origin)
+	)
+		throw new ProtocolError("unauthorized", "chat.send requires an origin authorized for this connection");
 	// Context-only ingestion is a durable ledger append, never a command or turn.
 	// Handle it before command dispatch so a restored message whose text resembles
 	// a control command cannot mutate state while rebuilding context.

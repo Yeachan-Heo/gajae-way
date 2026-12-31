@@ -1,9 +1,15 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Buffer } from "node:buffer";
-import { mkdir, mkdtemp, readFile, rm, stat, unlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, open, readFile, realpath, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ImageOutbox, ImageOutboxCapacityError, type PendingImage, syncOutboxDirectory } from "../src/image-outbox";
+import {
+	ensureDurableDirectory,
+	ImageOutbox,
+	ImageOutboxCapacityError,
+	type PendingImage,
+	syncDirectory,
+} from "../src/image-outbox";
 
 /** A message snowflake inside the 30-day replay horizon. */
 function recentSnowflake(index: number, at = Date.now() - 60_000): string {
@@ -342,6 +348,47 @@ describe("ImageOutbox", () => {
 		await mkdir(parent);
 		await outbox.put(entry);
 		expect(await new ImageOutbox(join(parent, "outbox.json")).load()).toEqual([entry]);
+	});
+
+	test("syncs every directory entry on the path once, including directories created elsewhere", async () => {
+		const root = await realpath(directory);
+		// Another component (for example the adapter lease) created these without an fsync.
+		await mkdir(join(root, "home", "adapters"), { recursive: true });
+		const target = join(root, "home", "adapters", "discord");
+		const synced: string[] = [];
+		const recordingOpen = (async (path: string, flags: string, mode?: number) => {
+			synced.push(path);
+			return open(path, flags as "r", mode);
+		}) as typeof open;
+		await ensureDurableDirectory(target, recordingOpen);
+		expect((await stat(target)).isDirectory()).toBe(true);
+		expect(synced.slice(-3)).toEqual([root, join(root, "home"), join(root, "home", "adapters")]);
+
+		synced.length = 0;
+		await ensureDurableDirectory(target, recordingOpen);
+		expect(synced).toEqual([]);
+
+		// A removed and recreated hierarchy is no longer durable.
+		await rm(target, { recursive: true });
+		await ensureDurableDirectory(target, recordingOpen);
+		expect(synced.at(-1)).toBe(join(root, "home", "adapters"));
+	});
+
+	test("a failed ancestor fsync is retried although the directory now exists", async () => {
+		const root = await realpath(directory);
+		const target = join(root, "retry", "leaf");
+		const failingOpen = (async (path: string, flags: string, mode?: number) => {
+			if (path === join(root, "retry")) throw Object.assign(new Error("EIO"), { code: "EIO" });
+			return open(path, flags as "r", mode);
+		}) as typeof open;
+		await expect(ensureDurableDirectory(target, failingOpen)).rejects.toThrow("EIO");
+		expect((await stat(target)).isDirectory()).toBe(true);
+		const synced: string[] = [];
+		await ensureDurableDirectory(target, (async (path: string, flags: string, mode?: number) => {
+			synced.push(path);
+			return open(path, flags as "r", mode);
+		}) as typeof open);
+		expect(synced).toEqual([join(root, "retry")]);
 	});
 
 	test("a put retains completion evidence until the watermark compacts it", async () => {
@@ -1311,7 +1358,7 @@ test("a directory fsync EIO fails admission while an unsupported sync degrades",
 			},
 			close: async () => {},
 		}) as never;
-	await expect(syncOutboxDirectory("/tmp", failing as never)).rejects.toThrow("EIO");
+	await expect(syncDirectory("/tmp", failing as never)).rejects.toThrow("EIO");
 
 	const unsupported = async () =>
 		({
@@ -1320,5 +1367,5 @@ test("a directory fsync EIO fails admission while an unsupported sync degrades",
 			},
 			close: async () => {},
 		}) as never;
-	await expect(syncOutboxDirectory("/tmp", unsupported as never)).resolves.toBeUndefined();
+	await expect(syncDirectory("/tmp", unsupported as never)).resolves.toBeUndefined();
 });

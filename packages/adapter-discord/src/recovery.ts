@@ -1,9 +1,9 @@
 import { Buffer } from "node:buffer";
 import { randomUUID } from "node:crypto";
-import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
+import { open, readFile, rename, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { adapterHome } from "./config";
-import { IMAGE_REPLAY_RETENTION_MS } from "./image-outbox";
+import { ensureDurableDirectory, IMAGE_REPLAY_RETENTION_MS, syncDirectory } from "./image-outbox";
 import type { DiscordInboundMessage } from "./main";
 
 /**
@@ -685,18 +685,21 @@ function readDigest(entries: unknown): Record<string, RecoveryDeadLetterDigest> 
 }
 
 /**
- * Atomic write (tmp + rename) plus an fsync of the temp file and of its directory, so a
- * completed save survives a host crash and never leaves a truncated file behind. Directory
- * fsync is best-effort: platforms that reject fsync on a directory fd still get the atomic
- * rename and the file-level fsync.
+ * Atomic write (tmp + rename) plus an fsync of the temp file, the directory hierarchy it
+ * was created in, and the renamed directory entry, so a completed save survives a host
+ * crash and never leaves a truncated file behind.
  */
-export async function saveRecoveryCursors(path: string, state: RecoveryCursorState): Promise<void> {
+export async function saveRecoveryCursors(
+	path: string,
+	state: RecoveryCursorState,
+	openFile: typeof open = open,
+): Promise<void> {
 	const payload = `${JSON.stringify(state, null, "\t")}\n`;
 	const directory = dirname(path);
-	await mkdir(directory, { recursive: true, mode: 0o700 });
+	await ensureDurableDirectory(directory, openFile);
 	const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
 	try {
-		const handle = await open(tmp, "w", 0o600);
+		const handle = await openFile(tmp, "w", 0o600);
 		try {
 			await handle.writeFile(payload, "utf8");
 			await handle.sync();
@@ -707,17 +710,7 @@ export async function saveRecoveryCursors(path: string, state: RecoveryCursorSta
 	} finally {
 		await unlink(tmp).catch(() => {});
 	}
-	try {
-		const dirHandle = await open(directory, "r");
-		try {
-			await dirHandle.sync();
-		} finally {
-			await dirHandle.close();
-		}
-	} catch {
-		// Best-effort: the rename is already atomic, only the directory entry's durability
-		// window widens on platforms that refuse fsync on a directory handle.
-	}
+	await syncDirectory(directory, openFile);
 }
 
 /**

@@ -2054,6 +2054,72 @@ test("session-scoped connections cannot read cross-origin inbound disposition me
 	}
 });
 
+test("hosted-session context-only chat.send cannot persist context or a receipt for another origin", async () => {
+	const f = await workSocketFixture();
+	const sessionOrigin = { platform: "discord", kind: "channel", conversationId: "session-owned" } as const;
+	const otherOrigin = { platform: "discord", kind: "channel", conversationId: "other-owned" } as const;
+	const sessionKey = originKey(sessionOrigin);
+	const otherKey = originKey(otherOrigin);
+	await f.port.bind({ originKey: sessionKey, epoch: 0, repo: directory });
+	let sequence = 0;
+	const request = async (client: Awaited<ReturnType<typeof connect>>, verb: string, params: unknown) => {
+		const id = `context-auth-${sequence++}`;
+		client.send({ v: "0.1", type: "request", id, verb, params });
+		await waitFrame(client.frames, id);
+		return client.frames.find((frame) => frame.id === id);
+	};
+	const connectWithHello = async (payload: Record<string, unknown>) => {
+		const client = await connect(f.config.socketPath);
+		client.send({
+			v: "0.1",
+			type: "hello",
+			payload: { supportedVersions: ["0.1"], ...payload },
+		});
+		await waitFor(client.frames, 1);
+		return client;
+	};
+	const sessionClient = await connectWithHello({ sessionToken: sessionPrincipalToken(f.database, sessionKey, 0) });
+	const adapterClient = await connectWithHello({ adapter: { platform: "discord" } });
+	const engagement = { mentioned: true, group: true, authorId: "human", contextOnly: true };
+	try {
+		const crossMessage = "100000000000000021";
+		const cross = await request(sessionClient, "chat.send", {
+			origin: otherOrigin,
+			messageId: crossMessage,
+			text: "for another origin",
+			engagement,
+		});
+		expect(cross).toMatchObject({ error: { code: "unauthorized" } });
+		expect(f.database.inbox.chatDeclinedReceipt("discord", crossMessage)).toBeUndefined();
+		expect(f.database.inbox.contextRowByMessage(otherKey, crossMessage)).toBeUndefined();
+		expect(f.database.inbox.inboundEvidence("discord", [crossMessage])).toEqual({
+			acceptedMessageIds: [],
+			declinedMessageIds: [],
+		});
+		const ownMessage = "100000000000000022";
+		const own = await request(sessionClient, "chat.send", {
+			origin: sessionOrigin,
+			messageId: ownMessage,
+			text: "own origin context",
+			engagement,
+		});
+		expect(own).toMatchObject({ result: { turnId: null, engaged: false } });
+		expect(f.database.inbox.chatDeclinedReceipt("discord", ownMessage)).toBe(sessionKey);
+		const crossPlatform = "100000000000000023";
+		const adapterCross = await request(adapterClient, "chat.send", {
+			origin: { platform: "slack", kind: "channel", conversationId: "chan" },
+			messageId: crossPlatform,
+			text: "other platform",
+			engagement,
+		});
+		expect(adapterCross).toMatchObject({ error: { code: "unauthorized" } });
+		expect(f.database.inbox.chatDeclinedReceipt("slack", crossPlatform)).toBeUndefined();
+	} finally {
+		sessionClient.close();
+		adapterClient.close();
+	}
+});
+
 test("unauthorized direct messages cannot invoke /new or /model", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-command-auth-"));
 	const config: GatewayConfig = {

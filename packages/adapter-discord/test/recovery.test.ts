@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, expect, spyOn, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, open, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { ImagePreparationBudget } from "@gajae-gateway/images";
@@ -766,6 +766,21 @@ test("cursor file survives an interrupted persist without truncation", async () 
 	await saveRecoveryCursors(path, cursorState({ c: "777" }));
 	expect(await readFile(path, "utf8")).toContain("777");
 	expect(await loadRecoveryCursors(path)).toEqual(cursorState({ c: "777" }));
+});
+
+test("first cursor save fsyncs its new ancestor directories", async () => {
+	const root = join(await realpath(home), "durable-existing");
+	await mkdir(root);
+	const directory = join(root, "adapters", "discord");
+	const path = join(directory, "recovery-cursor.json");
+	const synced: string[] = [];
+	const recordingOpen = (async (candidate: string, flags: string, mode?: number) => {
+		if (flags === "r") synced.push(candidate);
+		return open(candidate, flags as "r", mode);
+	}) as typeof open;
+	await saveRecoveryCursors(path, cursorState({ c: "888" }), recordingOpen);
+	expect(synced.slice(-3)).toEqual([root, join(root, "adapters"), directory]);
+	expect(await loadRecoveryCursors(path)).toEqual(cursorState({ c: "888" }));
 });
 
 const gateways: ReconnectingGateway[] = [];

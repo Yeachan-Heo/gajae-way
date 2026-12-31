@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer";
 import { randomUUID } from "node:crypto";
-import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
+import { mkdir, open, readFile, realpath, rename, stat, unlink } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { OriginRef } from "@gajae-gateway/protocol";
 
@@ -356,7 +356,7 @@ function pruneEntries(entries: readonly PendingImage[], now = Date.now()): Pendi
 async function writeEntries(path: string, entries: readonly PendingImage[]): Promise<void> {
 	const contents = `${JSON.stringify(entries)}\n`;
 	const directory = dirname(path);
-	await mkdir(directory, { recursive: true, mode: 0o700 });
+	await ensureDurableDirectory(directory);
 	const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
 	try {
 		const file = await open(temporary, "w", 0o600);
@@ -370,11 +370,47 @@ async function writeEntries(path: string, entries: readonly PendingImage[]): Pro
 	} finally {
 		await unlink(temporary).catch(() => {});
 	}
-	await syncOutboxDirectory(directory);
+	await syncDirectory(directory);
+}
+
+/** Directories whose own entry this process has already fsynced in their parent. */
+const durableDirectories = new Set<string>();
+
+/**
+ * Creates `directory` and fsyncs the entry of every directory on its path, so a
+ * host crash cannot lose the hierarchy under an admitted file. An existing
+ * directory is not proof of durability: the adapter lease, the gateway or an
+ * attempt whose fsync failed may have just created it. Each entry is therefore
+ * synced once per process, up to the filesystem's mount point. Callers still
+ * fsync the leaf after renaming a file into it.
+ */
+export async function ensureDurableDirectory(directory: string, openFile: typeof open = open): Promise<void> {
+	const created = await mkdir(directory, { recursive: true, mode: 0o700 });
+	// Something removed a directory this process had synced; start over.
+	if (created !== undefined) durableDirectories.clear();
+	const unsynced: string[] = [];
+	let current = await realpath(directory);
+	const { dev } = await stat(current);
+	while (!durableDirectories.has(current)) {
+		const parent = dirname(current);
+		if (parent === current || (await stat(parent)).dev !== dev) break;
+		unsynced.push(current);
+		current = parent;
+	}
+	// Shallowest first: a parent is durable before the entry created inside it.
+	for (const entry of unsynced.reverse()) {
+		try {
+			await syncDirectory(dirname(entry), openFile);
+		} catch (error) {
+			// A parent this user cannot read cannot be fsynced by this process at all.
+			if ((error as NodeJS.ErrnoException | null)?.code !== "EACCES") throw error;
+		}
+		durableDirectories.add(entry);
+	}
 }
 
 /** Fsync the renamed directory entry; only unsupported directory syncs may degrade. */
-export async function syncOutboxDirectory(directory: string, openFile: typeof open = open): Promise<void> {
+export async function syncDirectory(directory: string, openFile: typeof open = open): Promise<void> {
 	try {
 		const parent = await openFile(directory, "r");
 		try {
