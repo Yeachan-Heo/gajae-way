@@ -2496,7 +2496,7 @@ test("after a final clear with a still-failed scan, the pending identity retries
 	});
 });
 
-test("pending reconciliation retries on a bounded timer while connected", async () => {
+test("pending reconciliation retries on a bounded timer and sweeps the recovered orphan", async () => {
 	await withTempHome(async (home) => {
 		const storePath = join(home, "status-messages.json");
 		const nonce = "i".repeat(25);
@@ -2518,6 +2518,7 @@ test("pending reconciliation retries on a bounded timer while connected", async 
 			}),
 		);
 		let channelAvailable = false;
+		const deletions: string[] = [];
 		const message = {
 			id: "status-1",
 			author: { id: "bot-1", bot: true },
@@ -2527,7 +2528,10 @@ test("pending reconciliation retries on a bounded timer while connected", async 
 		};
 		const channel = {
 			send: async () => ({}),
-			messages: { fetch: async () => [message] },
+			messages: {
+				fetch: async () => [message],
+				delete: async (id: string) => void deletions.push(id),
+			},
 		};
 		const discord: DiscordClientLike = {
 			user: { id: "bot-1" },
@@ -2549,6 +2553,152 @@ test("pending reconciliation retries on a bounded timer while connected", async 
 		);
 		expect(await status.cleanupOrphans()).toEqual({ deleted: 0, failed: 1 });
 		channelAvailable = true;
+		await eventually(() => deletions.includes("status-1"));
+		await eventually(async () => {
+			const stored = JSON.parse(await readFile(storePath, "utf8")) as {
+				pending?: Record<string, unknown>;
+				messages?: Record<string, unknown>;
+			};
+			return stored.pending === undefined && Object.keys(stored.messages ?? {}).length === 0;
+		});
+		await status.drain();
+		expect(deletions).toEqual(["status-1"]);
+	});
+});
+
+test("pending recovery sweeps the recovered message when the startup live conversation set is empty", async () => {
+	await withTempHome(async (home) => {
+		const storePath = join(home, "status-messages.json");
+		const nonce = "k".repeat(25);
+		const createdAt = 10_000;
+		await writeFile(
+			storePath,
+			JSON.stringify({
+				version: 1,
+				messages: {},
+				pending: {
+					[nonce]: {
+						conversationId: "channel-1",
+						channelId: "channel-1",
+						nonce,
+						content: "bash · 1 min",
+						createdAt,
+						turnId: "turn-1",
+					},
+				},
+			}),
+		);
+		let channelAvailable = false;
+		const deletions: string[] = [];
+		const message = {
+			id: "status-1",
+			author: { id: "bot-1", bot: true },
+			content: "bash · 1 min",
+			nonce,
+			createdTimestamp: createdAt,
+		};
+		const channel = {
+			send: async () => ({}),
+			messages: {
+				fetch: async (target: string | { limit?: number }) => (typeof target === "string" ? message : [message]),
+				delete: async (id: string) => void deletions.push(id),
+			},
+		};
+		const discord: DiscordClientLike = {
+			user: { id: "bot-1" },
+			channels: {
+				fetch: async () => {
+					if (!channelAvailable) throw new Error("channel unavailable");
+					return channel;
+				},
+			},
+		};
+		const status = new ActivityStatusMessage(
+			discord,
+			{ error: () => {} },
+			() => createdAt + 24 * 60 * 60 * 1000,
+			{ enabled: true, delayMs: 1, editThrottleMs: 1, deleteRetries: 0 },
+			{},
+			storePath,
+			{ botUserId: () => "bot-1", orphanReconcileMs: 0, pendingReconcileRetryMs: 5 },
+		);
+		expect(await status.cleanupOrphans({ liveConversations: new Set() })).toEqual({ deleted: 0, failed: 1 });
+		expect(deletions).toEqual([]);
+		channelAvailable = true;
+		await eventually(() => deletions.includes("status-1"));
+		await eventually(async () => {
+			const stored = JSON.parse(await readFile(storePath, "utf8")) as {
+				pending?: Record<string, unknown>;
+				messages?: Record<string, unknown>;
+			};
+			return stored.pending === undefined && Object.keys(stored.messages ?? {}).length === 0;
+		});
+		await status.drain();
+		expect(deletions).toEqual(["status-1"]);
+	});
+});
+
+test("pending recovery keeps the recovered message when the conversation is still in the live set", async () => {
+	await withTempHome(async (home) => {
+		const storePath = join(home, "status-messages.json");
+		const nonce = "l".repeat(25);
+		const createdAt = 10_000;
+		await writeFile(
+			storePath,
+			JSON.stringify({
+				version: 1,
+				messages: {},
+				pending: {
+					[nonce]: {
+						conversationId: "channel-1",
+						channelId: "channel-1",
+						nonce,
+						content: "bash · 1 min",
+						createdAt,
+						turnId: "turn-1",
+					},
+				},
+			}),
+		);
+		let channelAvailable = false;
+		const deletions: string[] = [];
+		const message = {
+			id: "status-1",
+			author: { id: "bot-1", bot: true },
+			content: "bash · 1 min",
+			nonce,
+			createdTimestamp: createdAt,
+		};
+		const channel = {
+			send: async () => ({}),
+			messages: {
+				fetch: async (target: string | { limit?: number }) => (typeof target === "string" ? message : [message]),
+				delete: async (id: string) => void deletions.push(id),
+			},
+		};
+		const discord: DiscordClientLike = {
+			user: { id: "bot-1" },
+			channels: {
+				fetch: async () => {
+					if (!channelAvailable) throw new Error("channel unavailable");
+					return channel;
+				},
+			},
+		};
+		const status = new ActivityStatusMessage(
+			discord,
+			{ error: () => {} },
+			() => createdAt + 24 * 60 * 60 * 1000,
+			{ enabled: true, delayMs: 1, editThrottleMs: 1, deleteRetries: 0 },
+			{},
+			storePath,
+			{ botUserId: () => "bot-1", orphanReconcileMs: 0, pendingReconcileRetryMs: 5 },
+		);
+		expect(await status.cleanupOrphans({ liveConversations: new Set(["channel-1"]) })).toEqual({
+			deleted: 0,
+			failed: 1,
+		});
+		channelAvailable = true;
 		await eventually(async () => {
 			const stored = JSON.parse(await readFile(storePath, "utf8")) as {
 				pending?: Record<string, unknown>;
@@ -2556,6 +2706,8 @@ test("pending reconciliation retries on a bounded timer while connected", async 
 			};
 			return stored.pending === undefined && Object.keys(stored.messages ?? {}).includes("status-1");
 		});
+		await status.drain();
+		expect(deletions).toEqual([]);
 	});
 });
 

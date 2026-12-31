@@ -504,6 +504,7 @@ export class ActivityStatusMessage {
 	#pendingReconcileChain: Promise<void> = Promise.resolve();
 	#pendingRetryTimer: ReturnType<typeof setTimeout> | undefined;
 	#pendingDeleteOnRecovery = new Set<string>();
+	#orphanLiveConversations: ReadonlySet<string> | undefined;
 
 	constructor(
 		readonly discord: StatusMessageDiscordLike,
@@ -709,6 +710,7 @@ export class ActivityStatusMessage {
 	async cleanupOrphans(options?: {
 		readonly liveConversations?: ReadonlySet<string>;
 	}): Promise<{ readonly deleted: number; readonly failed: number }> {
+		this.#orphanLiveConversations = options?.liveConversations ? new Set(options.liveConversations) : undefined;
 		const pending = await this.#reconcilePendingSends();
 		if (options?.liveConversations) {
 			const sweep = await this.#sweepOrphans(options.liveConversations);
@@ -784,7 +786,7 @@ export class ActivityStatusMessage {
 
 	async #reconcilePendingSends(
 		conversationId?: string,
-	): Promise<{ readonly failed: number; readonly remaining: number }> {
+	): Promise<{ readonly failed: number; readonly remaining: number; readonly settled: number }> {
 		const run = this.#pendingReconcileChain.then(() => this.#runReconcilePendingSends(conversationId));
 		this.#pendingReconcileChain = run.then(
 			() => undefined,
@@ -795,16 +797,19 @@ export class ActivityStatusMessage {
 
 	async #runReconcilePendingSends(
 		conversationId?: string,
-	): Promise<{ readonly failed: number; readonly remaining: number }> {
+	): Promise<{ readonly failed: number; readonly remaining: number; readonly settled: number }> {
 		let failed = 0;
+		let settled = 0;
 		for (const pending of await this.#store.pendingEntries()) {
 			if (conversationId !== undefined && pending.conversationId !== conversationId) continue;
-			if (await this.#reconcilePendingSend(pending)) failed++;
+			const result = await this.#reconcilePendingSend(pending);
+			if (result.failed) failed++;
+			if (result.settled) settled++;
 		}
 		const remaining = (await this.#store.pendingEntries()).length;
 		if (remaining > 0) this.#schedulePendingRetry();
 		else this.#cancelPendingRetry();
-		return { failed, remaining };
+		return { failed, remaining, settled };
 	}
 
 	#schedulePendingRetry(): void {
@@ -812,12 +817,55 @@ export class ActivityStatusMessage {
 		const delay = Math.max(1, this.#pendingReconcileRetryMs);
 		const timer = setTimeout(() => {
 			this.#pendingRetryTimer = undefined;
-			void this.#reconcilePendingSends().catch((error: unknown) => {
-				this.log.error(`Discord status message pending reconciliation failed: ${errorText(error)}`);
-			});
+			void this.#retryPendingReconciliation();
 		}, delay);
 		timer.unref?.();
 		this.#pendingRetryTimer = timer;
+	}
+
+	async #retryPendingReconciliation(): Promise<void> {
+		let result: { readonly failed: number; readonly remaining: number; readonly settled: number };
+		try {
+			result = await this.#reconcilePendingSends();
+		} catch (error) {
+			this.log.error(`Discord status message pending reconciliation failed: ${errorText(error)}`);
+			return;
+		}
+		if (result.settled === 0) return;
+		// The initial orphan sweep ran before this send was recovered. Once the
+		// pending identity settles into a persisted message id, run the same
+		// liveness-aware cleanup so a turn that ended while the adapter was down
+		// cannot leave the recovered message visible until another restart.
+		await this.#sweepRecoveredOrphans();
+	}
+
+	async #sweepRecoveredOrphans(): Promise<void> {
+		if (this.#orphanLiveConversations !== undefined) {
+			await this.#trackedSweepOrphans(this.#orphanLiveConversations);
+			return;
+		}
+		if (this.#orphanReconcileMs <= 0) {
+			await this.#trackedSweepOrphans();
+			return;
+		}
+		// No gateway liveness snapshot: keep the deferred window so a live turn's
+		// next progress frame can adopt the recovered message first.
+		this.#scheduleOrphanSweep();
+	}
+
+	async #trackedSweepOrphans(liveConversations?: ReadonlySet<string>): Promise<void> {
+		const run = this.#sweepOrphans(liveConversations).then(
+			() => undefined,
+			(error: unknown) => {
+				this.log.error(`Discord status message orphan sweep failed: ${errorText(error)}`);
+			},
+		);
+		this.#orphanSweeps.add(run);
+		try {
+			await run;
+		} finally {
+			this.#orphanSweeps.delete(run);
+		}
 	}
 
 	#cancelPendingRetry(): void {
@@ -895,20 +943,22 @@ export class ActivityStatusMessage {
 		return coveredRecordedWindow ? { status: "unmatched" } : { status: "scan-failed" };
 	}
 
-	/** Returns true when reconciliation failed and the pending identity must be retried. */
-	async #reconcilePendingSend(pending: PersistedPendingStatusSend): Promise<boolean> {
+	/** Reports whether reconciliation failed and whether a recovered message id was persisted. */
+	async #reconcilePendingSend(
+		pending: PersistedPendingStatusSend,
+	): Promise<{ readonly failed: boolean; readonly settled: boolean }> {
 		const scan = await this.#scanPendingSend(pending);
 		if (scan.status === "scan-failed") {
 			// Never discard an ambiguous identity on a failed scan: only a complete
 			// history scan proving the post absent may drop it.
-			return true;
+			return { failed: true, settled: false };
 		}
 		if (scan.status === "unmatched") {
 			if (this.now() - pending.createdAt >= PENDING_RECONCILE_MAX_AGE_MS) {
 				await this.#store.forgetPending(pending.nonce);
 				this.#pendingDeleteOnRecovery.delete(pending.nonce);
 			}
-			return false;
+			return { failed: false, settled: false };
 		}
 		if (scan.status === "found") {
 			if (this.#pendingDeleteOnRecovery.has(pending.nonce)) {
@@ -916,12 +966,12 @@ export class ActivityStatusMessage {
 					await this.#effortDelete(() => this.#deletePersisted(pending.channelId, scan.messageId));
 					await this.#store.forgetPending(pending.nonce);
 					this.#pendingDeleteOnRecovery.delete(pending.nonce);
-					return false;
+					return { failed: false, settled: false };
 				} catch (error) {
 					this.log.error(
 						`Discord status message pending send cleanup failed for message=${scan.messageId}: ${errorText(error)}`,
 					);
-					return true;
+					return { failed: true, settled: false };
 				}
 			}
 		}
@@ -931,12 +981,12 @@ export class ActivityStatusMessage {
 				channelId: pending.channelId,
 				...(pending.turnId ? { turnId: pending.turnId } : {}),
 			});
-			return false;
+			return { failed: false, settled: true };
 		} catch (error) {
 			this.log.error(
 				`Discord status message pending send could not be recorded for message=${scan.messageId}: ${errorText(error)}`,
 			);
-			return true;
+			return { failed: true, settled: false };
 		}
 	}
 
