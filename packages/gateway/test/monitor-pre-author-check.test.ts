@@ -13,6 +13,8 @@ import {
 	preAuthorStateKey,
 	readPreAuthorEventProof,
 	readPreAuthorState,
+	recordPreAuthorAuthoredProvenance,
+	recordPreAuthorDispatchProvenance,
 	recordPreAuthorSettlement,
 	savePreAuthorEventProof,
 } from "../src/monitors/pre-author-check";
@@ -20,7 +22,7 @@ import { MONITOR_AUTHORING_HEADER, MonitorPropagator } from "../src/monitors/pro
 import { MonitorRegistry, validateSpec } from "../src/monitors/registry";
 import { MonitorRuntime } from "../src/monitors/runtime";
 import { type GatewayServer, startUnixServer } from "../src/server/server";
-import { Store } from "../src/store";
+import { LATEST_SCHEMA_VERSION, Store } from "../src/store";
 import {
 	attachTestBrokerOwnership,
 	initializeTestBrokerAuthority,
@@ -1368,7 +1370,7 @@ esac`,
 		);
 	}, 15_000);
 
-	test("startup reconciles retained proofs for base-version settlements, discards unsuccessful/missing proofs, and preserves open proofs", async () => {
+	test("startup reconciles head-provenanced settled proofs, discards unsuccessful/missing proofs, and preserves open proofs", async () => {
 		const home = await mkdtemp(join(tmpdir(), "gajaeway-precheck-reconcile-"));
 		const scriptRoot = await mkdtemp(join(tmpdir(), "gajaeway-precheck-reconcile-scripts-"));
 		tempDirs.push(home, scriptRoot);
@@ -1393,7 +1395,6 @@ esac`,
 			enabled: false,
 		});
 
-		// Head admits rev-1, rev-2, rev-3, and rev-missing on settledMonitor, plus rev-open on openMonitor.
 		const admitChanged = (monitorId: string, revision: string, at: string) => {
 			const res = reg1.evaluateScriptPreAuthor(
 				monitorId,
@@ -1434,12 +1435,22 @@ esac`,
 				});
 				savePreAuthorEventProof(db.core, eventId, ev.proof);
 			}
+			// Stamp full head dispatch+authoring provenance on event1 and event2.
+			for (const [eventId, ev] of [
+				[event1, eval1],
+				[event2, eval2],
+			] as const) {
+				recordPreAuthorDispatchProvenance(db.core, settledMonitor.monitorId, eventId, ev.proof.configFingerprint);
+				expect(
+					recordPreAuthorAuthoredProvenance(db.core, settledMonitor.monitorId, eventId, ev.proof.configFingerprint),
+				).toBe(true);
+			}
 			// Proof whose event row was pruned/missing.
 			savePreAuthorEventProof(db.core, eventMissing, evalMissing.proof);
 		});
 		db.close();
 
-		// Simulate base-version transitions directly in SQLite (bypassing head's pre-author settlement hook).
+		// Simulate terminal transitions with retained proofs in SQLite.
 		const rawDb = new Database(config.dbPath);
 		rawDb
 			.prepare("UPDATE monitor_events SET stage = 'delivered', updated_at = ? WHERE event_id = ?")
@@ -1452,7 +1463,6 @@ esac`,
 			.run("2026-12-31T05:02:30.000Z", event3);
 		rawDb.close();
 
-		// Reopen on head and start MonitorRuntime to trigger startup proof reconciliation.
 		db = await Store.open(config.dbPath);
 		activeStops.push(() => db.close());
 		const reg2 = new MonitorRegistry(db);
@@ -1463,7 +1473,6 @@ esac`,
 		activeStops.push(() => runtime.stop());
 		await runtime.start();
 
-		// Base-settled rev-1 and rev-2 advance processedRevision to rev-2; unsuccessful/missing proofs are discarded.
 		const settledState = readPreAuthorState(db.core, settledMonitor.monitorId);
 		expect(settledState.processedRevision).toBe("rev-2");
 		expect(settledState.processedSequence).toBe(2);
@@ -1474,7 +1483,6 @@ esac`,
 		expect(readPreAuthorEventProof(db.core, settledMonitor.monitorId, event3)).toBeUndefined();
 		expect(readPreAuthorEventProof(db.core, settledMonitor.monitorId, eventMissing)).toBeUndefined();
 
-		// Next identical rev-2 observation skips cleanly instead of authoring a duplicate.
 		const afterReconcile = reg2.evaluateScriptPreAuthor(
 			settledMonitor.monitorId,
 			completeObservation("rev-2"),
@@ -1484,7 +1492,7 @@ esac`,
 		);
 		expect(afterReconcile.kind).toBe("unchanged");
 
-		// Open event preserves its proof across startup and advances processedRevision once settled.
+		// Open admitted event preserves its proof across startup and advances processedRevision once settled.
 		expect(readPreAuthorState(db.core, openMonitor.monitorId).processedRevision).toBeUndefined();
 		expect(readPreAuthorEventProof(db.core, openMonitor.monitorId, eventOpen)?.revision).toBe("rev-open");
 		db.transaction((tx) => {
@@ -1493,4 +1501,263 @@ esac`,
 		expect(readPreAuthorState(db.core, openMonitor.monitorId).processedRevision).toBe("rev-open");
 		expect(readPreAuthorEventProof(db.core, openMonitor.monitorId, eventOpen)).toBeUndefined();
 	});
+
+	test("A->B->A cross-version settlement without head authoring provenance refuses checkpoint advancement and re-authors under A", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-precheck-aba-"));
+		const scriptRoot = await mkdtemp(join(tmpdir(), "gajaeway-precheck-aba-scripts-"));
+		tempDirs.push(home, scriptRoot);
+
+		const scriptPath = await makeTempScript(scriptRoot, "check.sh", `printf '%s' '${completeObservation("rev-aba")}'`);
+		const config = makeConfig(home, scriptRoot);
+		let db = await Store.open(config.dbPath);
+		const reg1 = new MonitorRegistry(db);
+
+		const monitorAba = reg1.add({
+			name: "aba-settled",
+			trigger: { kind: "script", command: [scriptPath], intervalMs: 60_000, preAuthorCheck: "json-v1" },
+			eventTypes: ["source.changed"],
+			instruction: "Instruction A",
+			publication: { kind: "none" },
+			enabled: false,
+		});
+		const monitorOpenUnproven = reg1.add({
+			name: "aba-open-dispatched",
+			trigger: { kind: "script", command: [scriptPath], intervalMs: 60_000, preAuthorCheck: "json-v1" },
+			eventTypes: ["source.changed"],
+			instruction: "Instruction A",
+			publication: { kind: "none" },
+			enabled: false,
+		});
+
+		// Head admits proof-bearing events under config A (no dispatch/authored provenance yet).
+		const evalAba = reg1.evaluateScriptPreAuthor(
+			monitorAba.monitorId,
+			completeObservation("rev-aba"),
+			true,
+			{ exitCode: 0, expired: false, truncated: false },
+			"2026-12-31T06:00:00.000Z",
+		);
+		const evalOpen = reg1.evaluateScriptPreAuthor(
+			monitorOpenUnproven.monitorId,
+			completeObservation("rev-open-dispatched"),
+			true,
+			{ exitCode: 0, expired: false, truncated: false },
+			"2026-12-31T06:00:00.000Z",
+		);
+		if (
+			evalAba.kind !== "admit" ||
+			evalAba.outcome !== "changed" ||
+			evalOpen.kind !== "admit" ||
+			evalOpen.outcome !== "changed"
+		)
+			throw new Error("expected changed admits");
+
+		const eventAba = crypto.randomUUID();
+		const eventOpenDispatched = crypto.randomUUID();
+		db.transaction((tx) => {
+			db.monitors.eventCreate(tx, {
+				eventId: eventAba,
+				monitorId: monitorAba.monitorId,
+				eventType: "source.changed",
+				payloadJson: JSON.stringify(evalAba.payload),
+				firedAt: "2026-12-31T06:00:00.000Z",
+			});
+			savePreAuthorEventProof(db.core, eventAba, evalAba.proof);
+			db.monitors.eventCreate(tx, {
+				eventId: eventOpenDispatched,
+				monitorId: monitorOpenUnproven.monitorId,
+				eventType: "source.changed",
+				payloadJson: JSON.stringify(evalOpen.payload),
+				firedAt: "2026-12-31T06:00:00.000Z",
+			});
+			savePreAuthorEventProof(db.core, eventOpenDispatched, evalOpen.proof);
+		});
+		db.close();
+
+		// Simulate A -> B -> A under an un-fenced/base writer: change to B, dispatch & settle under B, restore A.
+		const rawDb = new Database(config.dbPath);
+		rawDb
+			.prepare("UPDATE monitors SET instruction = ? WHERE monitor_id = ?")
+			.run("Instruction B", monitorAba.monitorId);
+		rawDb
+			.prepare("UPDATE monitor_events SET stage = 'authored_no_delivery', updated_at = ? WHERE event_id = ?")
+			.run("2026-12-31T06:01:00.000Z", eventAba);
+		rawDb
+			.prepare("INSERT INTO authored_outputs (event_id, output_text, authored_at, deliver) VALUES (?, ?, ?, ?)")
+			.run(eventAba, "Authored under B.", "2026-12-31T06:01:00.000Z", 0);
+		rawDb
+			.prepare("UPDATE monitors SET instruction = ? WHERE monitor_id = ?")
+			.run("Instruction A", monitorAba.monitorId);
+		// Also move an unproven event to dispatched without head dispatch provenance.
+		rawDb
+			.prepare("UPDATE monitor_events SET stage = 'dispatched', updated_at = ? WHERE event_id = ?")
+			.run("2026-12-31T06:01:00.000Z", eventOpenDispatched);
+		rawDb.close();
+
+		// Reopen on head and run startup reconciliation.
+		db = await Store.open(config.dbPath);
+		activeStops.push(() => db.close());
+		const reg2 = new MonitorRegistry(db);
+		const runtime = new MonitorRuntime(config, reg2, {
+			submit: () => crypto.randomUUID(),
+			submitPreAuthor: () => crypto.randomUUID(),
+		} as unknown as MonitorPropagator);
+		activeStops.push(() => runtime.stop());
+		await runtime.start();
+
+		// Settlement without head authoring provenance MUST NOT advance processedRevision, and its proof is discarded.
+		expect(readPreAuthorState(db.core, monitorAba.monitorId).processedRevision).toBeUndefined();
+		expect(readPreAuthorEventProof(db.core, monitorAba.monitorId, eventAba)).toBeUndefined();
+		// Unproven dispatched event also loses its proof.
+		expect(readPreAuthorEventProof(db.core, monitorOpenUnproven.monitorId, eventOpenDispatched)).toBeUndefined();
+
+		// Next identical observation under A re-authors rather than skipping.
+		const recheckUnderA = reg2.evaluateScriptPreAuthor(
+			monitorAba.monitorId,
+			completeObservation("rev-aba"),
+			true,
+			{ exitCode: 0, expired: false, truncated: false },
+			"2026-12-31T06:02:00.000Z",
+		);
+		expect(recheckUnderA.kind).toBe("admit");
+		if (recheckUnderA.kind === "admit") expect(recheckUnderA.outcome).toBe("changed");
+	});
+
+	test("schema 75 marker-only fence migrates schema 74 cleanly and blocks pre-feature rollback", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-precheck-schema75-"));
+		const scriptRoot = await mkdtemp(join(tmpdir(), "gajaeway-precheck-schema75-scripts-"));
+		tempDirs.push(home, scriptRoot);
+
+		expect(LATEST_SCHEMA_VERSION).toBe(75);
+		const config = makeConfig(home, scriptRoot);
+		const fresh = await Store.open(config.dbPath);
+		expect(fresh.schemaVersion).toBe(75);
+		const reg = new MonitorRegistry(fresh);
+		const created = reg.add({
+			name: "schema75-optin",
+			trigger: {
+				kind: "script",
+				command: [join(scriptRoot, "check.sh")],
+				intervalMs: 60_000,
+				preAuthorCheck: "json-v1",
+			},
+			eventTypes: ["source.changed"],
+			publication: { kind: "none" },
+			enabled: false,
+		});
+		fresh.close();
+
+		// Simulate a schema-74 database upgrading to schema 75.
+		const raw = new Database(config.dbPath);
+		raw.exec("DELETE FROM schema_migrations WHERE version = 75");
+		expect(raw.query("SELECT MAX(version) AS v FROM schema_migrations").get()).toEqual({ v: 74 });
+		raw.close();
+
+		const upgraded = await Store.open(config.dbPath);
+		expect(upgraded.schemaVersion).toBe(75);
+		expect(new MonitorRegistry(upgraded).get(created.monitorId)?.trigger).toEqual(created.trigger);
+		upgraded.close();
+
+		// Confirm schema_migrations records version 75 (which schema-74 gateways reject via current > 74)
+		// and Store.open refuses any database newer than LATEST_SCHEMA_VERSION.
+		const verifyRaw = new Database(config.dbPath);
+		expect(verifyRaw.query("SELECT version FROM schema_migrations WHERE version = 75").get()).toEqual({ version: 75 });
+		verifyRaw
+			.prepare("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+			.run(LATEST_SCHEMA_VERSION + 1, "2026-12-31T07:00:00.000Z");
+		verifyRaw.close();
+
+		await expect(Store.open(config.dbPath)).rejects.toThrow(
+			`database schema ${LATEST_SCHEMA_VERSION + 1} is newer than supported schema ${LATEST_SCHEMA_VERSION}`,
+		);
+	});
+
+	test("live deliver:true authoring stamps dispatch and authored provenance before delivered settlement advances checkpoint", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-precheck-deliver-true-"));
+		const scriptRoot = await mkdtemp(join(tmpdir(), "gajaeway-precheck-deliver-true-scripts-"));
+		tempDirs.push(home, scriptRoot);
+
+		const scriptPath = await makeTempScript(
+			scriptRoot,
+			"probe.sh",
+			`printf '%s' '${completeObservation("rev-delivered")}'`,
+		);
+		const config = makeConfig(home, scriptRoot);
+		const db = await Store.open(config.dbPath);
+		activeStops.push(() => db.close());
+
+		let authorCalls = 0;
+		const sessionPort = sessionPortFromResponder({
+			bind: (key, epoch) => `${key}-session-${epoch}`,
+			respond: async (_sessionId, text) => {
+				if (!text.startsWith(MONITOR_AUTHORING_HEADER)) return "[SILENT]";
+				authorCalls++;
+				const match = text.match(/\[.*\]$/s);
+				if (!match) throw new Error("missing event payload array");
+				const events = JSON.parse(match[0]) as Array<{ eventId: string }>;
+				return JSON.stringify(
+					events.map(({ eventId }) => ({
+						eventId,
+						note: "Detected concrete revision change.",
+						deliver: true,
+					})),
+				);
+			},
+		});
+		attachTestBrokerOwnership(db, sessionPort, config.gjc.agentDir);
+
+		const deliveredTurnIds: string[] = [];
+		const registry = new MonitorRegistry(db);
+		const monitor = registry.add({
+			name: "deliver-true-watch",
+			trigger: { kind: "script", command: [scriptPath], intervalMs: 50, preAuthorCheck: "json-v1" },
+			eventTypes: ["source.changed"],
+			burstPolicy: "serialize",
+			overlap: "skip",
+			publication: {
+				kind: "target",
+				target: { origin: { platform: "discord", kind: "channel", conversationId: "1493635653441945762" } },
+			},
+		});
+		const propagator = new MonitorPropagator({
+			database: db,
+			registry,
+			sessionPort,
+			memory: { enqueue: () => "intent", enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(db),
+			emit: () => {},
+			deliver: (payload) => {
+				if (payload.turnId) deliveredTurnIds.push(payload.turnId);
+			},
+		});
+		const runtime = new MonitorRuntime(config, registry, propagator, { scriptTimeoutMs: 500 });
+		activeStops.push(async () => {
+			await runtime.stop();
+			await propagator.drain();
+			propagator.dispose();
+		});
+
+		await runtime.start();
+		const turnId = await waitFor(() => deliveredTurnIds[0], "deliver:true queued for delivery");
+		const authoredRow = db.monitors.eventsByBatch(turnId)[0];
+		expect(authoredRow?.stage).toBe("authored");
+		const binding = db.monitors.preAuthorMonitorBinding(monitor.monitorId);
+		const inFlightProof = authoredRow
+			? readPreAuthorEventProof(db.core, monitor.monitorId, authoredRow.event_id)
+			: undefined;
+		expect(inFlightProof?.dispatchedConfigFingerprint).toBe(binding?.configFingerprint);
+		expect(inFlightProof?.authoredConfigFingerprint).toBe(binding?.configFingerprint);
+		expect(db.monitors.preAuthorDiagnostic(monitor.monitorId)?.processedRevision).toBeUndefined();
+
+		// Confirm delivery settlement: checkpoint now advances and subsequent ticks skip.
+		db.transaction((tx) => {
+			db.monitors.settleForTurn(tx, turnId, "delivered");
+		});
+		expect(db.monitors.preAuthorDiagnostic(monitor.monitorId)?.processedRevision).toBe("rev-delivered");
+		await waitFor(
+			() => ((db.monitors.preAuthorDiagnostic(monitor.monitorId)?.skippedTotal ?? 0) >= 1 ? true : undefined),
+			"skip after delivered settlement",
+		);
+		expect(authorCalls).toBe(1);
+	}, 15_000);
 });

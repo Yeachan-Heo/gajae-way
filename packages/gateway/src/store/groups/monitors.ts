@@ -13,6 +13,7 @@ import {
 	type PreAuthorMonitorBinding,
 	preAuthorStateKey,
 	readPreAuthorState,
+	recordPreAuthorAuthoredProvenance,
 	recordPreAuthorSettlement,
 	resolvePreAuthorMonitorBinding,
 	toPreAuthorDiagnostic,
@@ -535,12 +536,33 @@ export class MonitorsGroup {
 		return this.preAuthorMonitorBinding(monitorId)?.configFingerprint;
 	}
 
-	#recordPreAuthorSettlement(tx: WriteTx, eventId: string, nowIso = new Date().toISOString()): void {
+	#recordPreAuthorAuthored(tx: WriteTx, eventId: string, expectedDispatchFingerprint?: string): void {
+		const row = this.#db
+			.prepare("SELECT monitor_id FROM monitor_events WHERE event_id = ?")
+			.getWithWrite(tx, eventId) as { monitor_id: string } | null;
+		if (!row) return;
+		const binding = this.preAuthorMonitorBinding(row.monitor_id);
+		recordPreAuthorAuthoredProvenance(
+			this.#core,
+			row.monitor_id,
+			eventId,
+			binding?.configFingerprint,
+			expectedDispatchFingerprint,
+		);
+	}
+
+	#recordPreAuthorSettlement(
+		tx: WriteTx,
+		eventId: string,
+		nowIso = new Date().toISOString(),
+		requireAuthoredProvenance = false,
+	): void {
 		const row = this.#db
 			.prepare("SELECT monitor_id, event_type FROM monitor_events WHERE event_id = ?")
 			.getWithWrite(tx, eventId) as { monitor_id: string; event_type: string } | null;
 		if (!row) return;
 		const binding = this.preAuthorMonitorBinding(row.monitor_id);
+		const needsProvenance = requireAuthoredProvenance || this.authoredOutput(eventId) !== undefined;
 		recordPreAuthorSettlement(
 			this.#core,
 			row.monitor_id,
@@ -549,6 +571,7 @@ export class MonitorsGroup {
 			binding?.eventType,
 			binding?.configFingerprint,
 			nowIso,
+			{ requireAuthoredProvenance: needsProvenance },
 		);
 	}
 
@@ -1239,6 +1262,7 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		deliver: boolean,
 		now = Date.now(),
 		fact?: { readonly factKey: string; readonly revision: string },
+		expectedDispatchFingerprint?: string,
 	): boolean {
 		const leasePredicate =
 			leaseId === ""
@@ -1264,11 +1288,12 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 				...leaseParams,
 			).changes;
 		if (changes === 0) return false;
+		this.authoredOutputCreate(tx, eventId, note, deliver, fact);
+		this.#recordPreAuthorAuthored(tx, eventId, expectedDispatchFingerprint);
 		if (!deliver) {
 			this.#core.metaSet(`monitor_escalation_pending:${eventId}`, "1");
-			this.#recordPreAuthorSettlement(tx, eventId, new Date(now).toISOString());
+			this.#recordPreAuthorSettlement(tx, eventId, new Date(now).toISOString(), true);
 		}
-		this.authoredOutputCreate(tx, eventId, note, deliver, fact);
 		return true;
 	}
 

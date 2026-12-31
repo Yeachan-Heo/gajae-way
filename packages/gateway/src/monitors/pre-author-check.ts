@@ -41,6 +41,10 @@ export interface PreAuthorEventProof {
 	readonly revision: string;
 	readonly proofRef: string;
 	readonly configFingerprint: string;
+	/** Authoring-relevant monitor config fingerprint active when this event's authoring prompt was dispatched. */
+	readonly dispatchedConfigFingerprint?: string;
+	/** Authoring-relevant monitor config fingerprint verified when this event's authored output was persisted. */
+	readonly authoredConfigFingerprint?: string;
 }
 
 export interface PreAuthorMonitorBinding {
@@ -270,6 +274,16 @@ export function readPreAuthorEventProof(
 		const proofRef = sanitizeStrictToken(parsed.proofRef);
 		const configFingerprint = sanitizeStrictToken(parsed.configFingerprint);
 		if (!eventType || !revision || !proofRef || !configFingerprint) return undefined;
+		const dispatchedConfigFingerprint =
+			parsed.dispatchedConfigFingerprint === undefined
+				? undefined
+				: sanitizeStrictToken(parsed.dispatchedConfigFingerprint);
+		if (parsed.dispatchedConfigFingerprint !== undefined && !dispatchedConfigFingerprint) return undefined;
+		const authoredConfigFingerprint =
+			parsed.authoredConfigFingerprint === undefined
+				? undefined
+				: sanitizeStrictToken(parsed.authoredConfigFingerprint);
+		if (parsed.authoredConfigFingerprint !== undefined && !authoredConfigFingerprint) return undefined;
 		return {
 			version: "json-v1",
 			monitorId,
@@ -279,6 +293,8 @@ export function readPreAuthorEventProof(
 			revision,
 			proofRef,
 			configFingerprint,
+			...(dispatchedConfigFingerprint !== undefined ? { dispatchedConfigFingerprint } : {}),
+			...(authoredConfigFingerprint !== undefined ? { authoredConfigFingerprint } : {}),
 		};
 	} catch {
 		return undefined;
@@ -287,6 +303,67 @@ export function readPreAuthorEventProof(
 
 export function deletePreAuthorEventProof(core: StoreCore, monitorId: string, eventId: string): void {
 	core.metaDelete(preAuthorProofKey(monitorId, eventId));
+}
+
+/**
+ * Binds the authoring-relevant monitor config fingerprint active when a prompt is
+ * dispatched. If config already drifted from the admission proof (or across retries),
+ * discard the proof immediately so the event fails open rather than advancing the checkpoint.
+ */
+export function recordPreAuthorDispatchProvenance(
+	core: StoreCore,
+	monitorId: string,
+	eventId: string,
+	dispatchConfigFingerprint: string | undefined,
+): void {
+	const proof = readPreAuthorEventProof(core, monitorId, eventId);
+	if (!proof) return;
+	const state = readPreAuthorState(core, monitorId);
+	if (
+		dispatchConfigFingerprint === undefined ||
+		proof.epoch !== state.epoch ||
+		proof.configFingerprint !== dispatchConfigFingerprint ||
+		(proof.dispatchedConfigFingerprint !== undefined && proof.dispatchedConfigFingerprint !== dispatchConfigFingerprint)
+	) {
+		deletePreAuthorEventProof(core, monitorId, eventId);
+		return;
+	}
+	savePreAuthorEventProof(core, eventId, {
+		...proof,
+		dispatchedConfigFingerprint: dispatchConfigFingerprint,
+	});
+}
+
+/**
+ * Records verified authoring-config provenance when head persists an authored output.
+ * Requires matching admission and dispatch provenance so an event dispatched under
+ * another config or without head dispatch provenance can never advance the checkpoint.
+ */
+export function recordPreAuthorAuthoredProvenance(
+	core: StoreCore,
+	monitorId: string,
+	eventId: string,
+	authoredConfigFingerprint: string | undefined,
+	expectedDispatchFingerprint?: string,
+): boolean {
+	const proof = readPreAuthorEventProof(core, monitorId, eventId);
+	if (!proof) return false;
+	const state = readPreAuthorState(core, monitorId);
+	if (
+		authoredConfigFingerprint === undefined ||
+		proof.epoch !== state.epoch ||
+		proof.configFingerprint !== authoredConfigFingerprint ||
+		proof.dispatchedConfigFingerprint !== authoredConfigFingerprint ||
+		(expectedDispatchFingerprint !== undefined && expectedDispatchFingerprint !== authoredConfigFingerprint)
+	) {
+		deletePreAuthorEventProof(core, monitorId, eventId);
+		return false;
+	}
+	savePreAuthorEventProof(core, eventId, {
+		...proof,
+		authoredConfigFingerprint,
+	});
+	return true;
 }
 
 export function clearPreAuthorEventProofs(core: StoreCore, monitorId: string): void {
@@ -493,6 +570,7 @@ export function recordPreAuthorSettlement(
 	currentEventType: string | undefined,
 	currentConfigFingerprint: string | undefined,
 	nowIso: string,
+	options: { readonly requireAuthoredProvenance?: boolean } = {},
 ): boolean {
 	const proof = readPreAuthorEventProof(core, monitorId, eventId);
 	deletePreAuthorEventProof(core, monitorId, eventId);
@@ -504,6 +582,16 @@ export function recordPreAuthorSettlement(
 		proof.eventType !== currentEventType ||
 		proof.epoch !== state.epoch ||
 		proof.configFingerprint !== currentConfigFingerprint
+	)
+		return false;
+	if (proof.dispatchedConfigFingerprint !== undefined && proof.dispatchedConfigFingerprint !== currentConfigFingerprint)
+		return false;
+	if (proof.authoredConfigFingerprint !== undefined && proof.authoredConfigFingerprint !== currentConfigFingerprint)
+		return false;
+	if (
+		options.requireAuthoredProvenance === true &&
+		(proof.dispatchedConfigFingerprint !== currentConfigFingerprint ||
+			proof.authoredConfigFingerprint !== currentConfigFingerprint)
 	)
 		return false;
 	if (state.configFingerprint !== undefined && state.configFingerprint !== currentConfigFingerprint) return false;

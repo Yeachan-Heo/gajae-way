@@ -92,7 +92,12 @@ import {
 	type SessionRollReason,
 	unavailableCompactionPort,
 } from "./compaction";
-import { type PreAuthorEventProof, readPreAuthorState, savePreAuthorEventProof } from "./pre-author-check";
+import {
+	type PreAuthorEventProof,
+	readPreAuthorState,
+	recordPreAuthorDispatchProvenance,
+	savePreAuthorEventProof,
+} from "./pre-author-check";
 import { readMonitorProcedure } from "./procedure";
 import { MONITOR_PENDING_SESSION_RESET_PREFIX, type MonitorRegistry, monitorPendingSessionResetKey } from "./registry";
 import { cronMatches, nextCronFire } from "./triggers/cron";
@@ -2651,6 +2656,7 @@ export class MonitorPropagator {
 						: undefined;
 					const sampledLanguage = languageTarget ? this.#localization.resolveLocale(languageSample) : undefined;
 					const languageInstruction = sampledLanguage ? conversationLanguageInstruction(sampledLanguage) : undefined;
+					const dispatchConfigFingerprint = this.#database.monitors.preAuthorConfigFingerprint(monitor.monitorId);
 					const prompt = buildMonitorAuthoringPrompt({
 						guidance,
 						languageInstruction,
@@ -2862,6 +2868,14 @@ export class MonitorPropagator {
 								(prior && prior.sessionId === sessionId && prior.opRef !== opRef)
 							) {
 								this.#forgetAuthoringTurn(tx, [row.event_id], priorRaw);
+							}
+							if (reusedOpRef === undefined && !resumeTurn) {
+								recordPreAuthorDispatchProvenance(
+									this.#database.core,
+									monitor.monitorId,
+									row.event_id,
+									dispatchConfigFingerprint,
+								);
 							}
 							this.#database.core.metaSet(authoringTurnKey(row.event_id), pendingTurn);
 						}
@@ -3122,6 +3136,7 @@ export class MonitorPropagator {
 									entry.deliver as boolean,
 									Date.now(),
 									fact,
+									reusedOpRef === undefined && !resumeTurn ? dispatchConfigFingerprint : undefined,
 								);
 								if (!authored) return false;
 								if (!this.#database.memory.get(intentId))

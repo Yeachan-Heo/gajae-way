@@ -906,7 +906,16 @@ export class MonitorRegistry {
 					event.stage === "dispatched" ||
 					event.stage === "authored" ||
 					event.stage === "failed";
-				if (!isOpen) {
+				const provenanceInvalid =
+					(parsedProof.dispatchedConfigFingerprint !== undefined &&
+						parsedProof.dispatchedConfigFingerprint !== binding.configFingerprint) ||
+					(parsedProof.authoredConfigFingerprint !== undefined &&
+						parsedProof.authoredConfigFingerprint !== binding.configFingerprint) ||
+					(event.stage === "dispatched" && parsedProof.dispatchedConfigFingerprint !== binding.configFingerprint) ||
+					(event.stage === "authored" &&
+						(parsedProof.dispatchedConfigFingerprint !== binding.configFingerprint ||
+							parsedProof.authoredConfigFingerprint !== binding.configFingerprint));
+				if (!isOpen || provenanceInvalid) {
 					this.#database.core.metaDelete(key);
 				}
 			}
@@ -920,6 +929,7 @@ export class MonitorRegistry {
 					item.currentEventType,
 					item.configFingerprint,
 					item.settledAt,
+					{ requireAuthoredProvenance: true },
 				);
 			}
 		});

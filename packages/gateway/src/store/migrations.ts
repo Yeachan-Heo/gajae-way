@@ -23,7 +23,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 74;
+export const LATEST_SCHEMA_VERSION = 75;
 
 type RetainedLaneReport = NonNullable<LaneJobRecord["retainedReports"]>[number];
 
@@ -2376,6 +2376,16 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(74, new Date().toISOString());
+		});
+	}
+	if (current < 75) {
+		// Marker only: schema-74 gateways accept the database and load script triggers
+		// carrying trigger.preAuthorCheck without enforcing pre-author skipping, so a
+		// same-database rollback would silently re-enable per-tick authoring.
+		host.withTransaction(() => {
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(75, new Date().toISOString());
 		});
 	}
 }
