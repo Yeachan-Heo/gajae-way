@@ -12,6 +12,7 @@ import {
 import type { DeliveryRow, ExpiredDeliveryRow, LedgerOutcome } from "../store/groups/outbox";
 import type { Store } from "../store/store";
 import type { WriteTx } from "../store/tx";
+import { reclassifyLegacyWorkReportText } from "../work-output";
 
 export { ACK_TIMEOUT_MS, classifyDeliveryError } from "../store/groups/outbox";
 
@@ -352,6 +353,10 @@ export class DeliveryService {
 		return this.#store.transaction((tx) => this.#store.outbox.fail(tx, deliveryId, ambiguous, reason));
 	}
 	expireStale(freshnessMs: number, now = Date.now()): ExpiredDeliveryRow[] {
+		const stale = this.#store.outbox.listExpiringStale(freshnessMs, now);
+		// Reclassify legacy silent rows before age/ACK expiry so their linked open
+		// requester answers are released instead of stranded on an expired row.
+		this.#revalidateLegacy(stale);
 		return this.#store.transaction((tx) => this.#store.outbox.expireStale(tx, freshnessMs, now));
 	}
 	requeueById(deliveryId: string): string[] {
@@ -426,15 +431,51 @@ export class DeliveryService {
 	#revalidateLegacy(rows: readonly DeliveryRow[]): RevalidatedDelivery[] {
 		const deliverable: RevalidatedDelivery[] = [];
 		const silent: DeliveryRow[] = [];
+		const rewrites: { readonly deliveryId: string; readonly payloadJson: string }[] = [];
 		for (const row of rows) {
-			const payload = JSON.parse(row.payloadJson) as ChatMessagePayload;
+			let payload = JSON.parse(row.payloadJson) as ChatMessagePayload;
+			let changed = false;
+			const runtime = this.#store.work.workAttemptByDeliveryId(
+				row.deliveryId,
+				row.turnId,
+				typeof payload.text === "string" ? payload.text : undefined,
+				row.createdAt,
+			);
+			if (runtime === null) {
+				// A corrupt source runtime cannot prove the hidden report was
+				// speakable; fail closed instead of replaying it.
+				silent.push(row);
+				continue;
+			}
+			if (runtime && typeof payload.text === "string") {
+				const text = reclassifyLegacyWorkReportText(
+					payload.text,
+					runtime.output,
+					runtime.deliveryId === row.deliveryId,
+				);
+				if (text === undefined) {
+					silent.push(row);
+					continue;
+				}
+				if (text !== payload.text) {
+					payload = { ...payload, text };
+					changed = true;
+				}
+			}
 			const revalidated = revalidateLegacyPayload(payload);
-			if (revalidated === undefined) silent.push(row);
-			else deliverable.push({ row, payload: revalidated });
+			if (revalidated === undefined) {
+				silent.push(row);
+				continue;
+			}
+			if (revalidated !== payload) changed = true;
+			deliverable.push({ row, payload: revalidated });
+			if (changed) rewrites.push({ deliveryId: row.deliveryId, payloadJson: JSON.stringify(revalidated) });
 		}
-		if (silent.length > 0) {
+		if (silent.length > 0 || rewrites.length > 0) {
 			this.#store.transaction((tx) => {
-				for (const row of silent) this.#store.outbox.suppressSilent(tx, row.deliveryId);
+				for (const rewrite of rewrites)
+					this.#store.outbox.updateRevalidatedPayload(tx, rewrite.deliveryId, rewrite.payloadJson);
+				for (const row of silent) this.#store.suppressSilentDelivery(tx, row.deliveryId);
 			});
 			for (const row of silent) console.info(`gateway delivery suppressed deliveryId=${row.deliveryId} reason=silent`);
 		}

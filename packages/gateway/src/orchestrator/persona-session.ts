@@ -5446,8 +5446,16 @@ class OriginActor {
 			return;
 		}
 		await this.#resolveStaleHolds();
-		const trigger = this.#manager.database.inbox.pendingOldest(this.originKey);
+		let trigger = this.#manager.database.inbox.pendingOldest(this.originKey);
 		if (!trigger) return;
+		if (trigger.source === "lane_report") {
+			// A legacy lane report may be reclassified before it is rendered into
+			// the turn prompt; cancellation removes it and advances the queue.
+			this.#manager.database.reconcileLaneReportSources();
+			const refreshed = this.#manager.database.inbox.pendingOldest(this.originKey);
+			if (!refreshed) return;
+			trigger = refreshed;
+		}
 		const recoveredLegacyAttempts = recoverLegacySubmissionRetry(
 			this.#manager.database,
 			this.originKey,
@@ -6409,6 +6417,14 @@ class OriginActor {
 
 	async #steerRow(current: BoundTurn, row: InboundMessageRow): Promise<boolean> {
 		if (this.#manager.port.supportsLiveSteer === false) return false;
+		if (row.source === "lane_report" && row.turn_state === null) {
+			// Revalidate a legacy lane report before rendering its steer frame; a
+			// suppressed row is already terminal and the loop can advance.
+			this.#manager.database.reconcileLaneReportSources();
+			const refreshed = this.#manager.database.inbox.messageRow(row.message_id, this.originKey);
+			if (!refreshed || refreshed.state !== "pending" || refreshed.turn_state !== null) return true;
+			row = refreshed;
+		}
 		// turn.steer is text-only; uncertain persisted image data stays queued as well.
 		if (hasPersistedImages(row.images_json)) return false;
 		if (

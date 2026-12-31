@@ -168,7 +168,6 @@ import {
 	getServiceDirectory,
 	laneLastCommits,
 	monitorHasRepositoryDisposalAuthority,
-	utf8Prefix,
 	type WorkDisposeConnection,
 	WorkLaneManager,
 } from "../orchestrator/work-lane";
@@ -192,6 +191,7 @@ import type { MonitorEventStage } from "../store/groups/monitors";
 import type { DeliveryRow, ExpiredDeliveryRow } from "../store/groups/outbox";
 import { CoverageInputError, coveragePage } from "../store/monitor-coverage";
 import type { WriteTx } from "../store/tx";
+import { utf8Prefix } from "../work-output";
 import { deriveActivity } from "./activity";
 import { ATTACHMENT_SCOPE_NOTICE, redactHistoricalAttachments } from "./attachment-scope";
 import { conversationLanguageInstruction, routedLanguageInstruction } from "./conversation-language";

@@ -553,6 +553,92 @@ test("a linked inflight requester answer expires after a full ack window from ha
 	expect(delivery.get(id)?.state).toBe("expired");
 });
 
+test("replay suppression of a legacy silent requester answer releases the open obligation for a corrected resolve", async () => {
+	const f = await fixture();
+	await f.start();
+	const answer = required(f.db.answers.get("request-1"));
+	const legacyId = "requester-answer-base-silent";
+	f.db.transaction((tx) => {
+		f.db.outbox.enqueue(tx, {
+			deliveryId: legacyId,
+			turnId: legacyId,
+			originKey: key,
+			coordinatorOriginKey: key,
+			payloadJson: JSON.stringify({
+				origin,
+				text: "[SILENT] private prose",
+				turnId: legacyId,
+				deliveryId: legacyId,
+			}),
+		});
+		f.db.answers.put(tx, {
+			...answer,
+			deliveryId: legacyId,
+			blocker: "delivery_unconfirmed",
+			nextAction: "reconcile_delivery",
+		});
+	});
+	const delivery = new DeliveryService(f.db);
+	// Sweep after the delivery freshness TTL so revalidation runs before age expiry.
+	const sweep = delivery.sweep(Date.now() + 25 * 60 * 60 * 1000, false, true);
+	expect(sweep.payloads).toHaveLength(0);
+	expect(f.db.outbox.get(legacyId)?.state).toBe("expired");
+	expect(f.db.answers.get("request-1")).toMatchObject({
+		state: "open",
+		deliveryId: null,
+		blocker: "answer_unverified",
+		nextAction: "retrieve_result_or_blocker",
+	});
+	const resolved = f.answers({ action: "resolve", requestIds: ["request-1"], text: "Corrected answer" });
+	const corrected = resolved.answers.find((row) => row.requestId === "request-1");
+	if (!corrected?.deliveryId) throw new Error("corrected answer delivery is missing");
+	const correctedId = corrected.deliveryId;
+	expect(correctedId).not.toBe(legacyId);
+	expect(f.sent).toHaveLength(1);
+	expect(f.sent[0]).toMatchObject({ deliveryId: correctedId, text: "Corrected answer" });
+	f.db.transaction((tx) => f.db.outbox.confirm(tx, correctedId));
+	f.db.transaction((tx) => f.db.answers.reconcileConfirmed(tx));
+	expect(f.db.answers.get("request-1")).toMatchObject({ state: "delivered", deliveryId: correctedId });
+});
+
+test("ACK-timeout expiry of a legacy silent inflight requester answer releases the open obligation", async () => {
+	const f = await fixture();
+	await f.start();
+	const answer = required(f.db.answers.get("request-1"));
+	const legacyId = "requester-answer-base-ack-silent";
+	f.db.transaction((tx) => {
+		f.db.outbox.enqueue(tx, {
+			deliveryId: legacyId,
+			turnId: legacyId,
+			originKey: key,
+			coordinatorOriginKey: key,
+			payloadJson: JSON.stringify({
+				origin,
+				text: "[SILENT] private prose",
+				turnId: legacyId,
+				deliveryId: legacyId,
+			}),
+		});
+		f.db.answers.put(tx, {
+			...answer,
+			deliveryId: legacyId,
+			blocker: "delivery_unconfirmed",
+			nextAction: "reconcile_delivery",
+		});
+	});
+	const delivery = new DeliveryService(f.db);
+	delivery.markInflight(legacyId);
+	const sweep = delivery.sweep(Date.now() + ACK_TIMEOUT_MS + 5_000, false, false);
+	expect(sweep.payloads).toHaveLength(0);
+	expect(f.db.outbox.get(legacyId)?.state).toBe("expired");
+	expect(f.db.answers.get("request-1")).toMatchObject({
+		state: "open",
+		deliveryId: null,
+		blocker: "answer_unverified",
+		nextAction: "retrieve_result_or_blocker",
+	});
+});
+
 test("ambiguous correlated delivery stays open and is not blindly retried", async () => {
 	const f = await fixture();
 	await f.start();

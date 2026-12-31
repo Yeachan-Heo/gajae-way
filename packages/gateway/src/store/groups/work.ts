@@ -7,6 +7,7 @@ import {
 	originKey,
 	parseOriginKey,
 	validateOriginRef,
+	WORK_REASON_CODES,
 } from "@gajae-gateway/protocol";
 import {
 	assertValidOpRef,
@@ -382,29 +383,6 @@ export function collectKnownLaneReportSources(
 export function workAccepted(runtime: WorkAttemptRuntime): boolean {
 	return runtime.sendPhase === "accepted" || runtime.output.proof !== null || runtime.output.knownSilence !== null;
 }
-
-const WORK_REASON_CODES = new Set([
-	"end_turn",
-	"prompt_deadline_exceeded",
-	"provider_transport",
-	"cancelled",
-	"max_tokens",
-	"max_turn_requests",
-	"refusal",
-	"stopped_incomplete",
-	"sdk_failed",
-	"send_rejected",
-	"send_undelivered",
-	"terminal_missing_receipt",
-	"terminal_uncertain",
-	"session_dead",
-	"session_disowned",
-	"host_lost",
-	"recovery_indeterminate",
-	"output_unavailable",
-	"operator_abandoned",
-	"held_wait_exceeded",
-]);
 
 export function workAssert(condition: unknown, assertion = "work attempt payload validation"): asserts condition {
 	if (!condition) throw new WorkAttemptStateError(undefined, assertion);
@@ -868,6 +846,109 @@ export class WorkGroup {
 				opRef,
 				error instanceof WorkAttemptStateError ? error.assertion : "runtime record parsing",
 			);
+		}
+	}
+
+	/** Distinguish an absent runtime from a corrupt record so replay can fail closed. */
+	workAttemptLookup(opRef: string): WorkAttemptRuntime | null | undefined {
+		try {
+			return this.workAttemptGet(opRef);
+		} catch {
+			return null;
+		}
+	}
+
+	#settledLookup(lookup: WorkAttemptRuntime | null | undefined): WorkAttemptRuntime | null {
+		if (!lookup || lookup.settledAt === null) return null;
+		return lookup;
+	}
+
+	#attemptAtOrBefore(runtimes: readonly WorkAttemptRuntime[], at?: string): WorkAttemptRuntime | undefined {
+		if (at === undefined) return runtimes.at(-1);
+		for (let index = runtimes.length - 1; index >= 0; index--) {
+			const runtime = runtimes[index];
+			if (runtime && runtime.settledAt !== null && runtime.settledAt <= at) return runtime;
+		}
+		return undefined;
+	}
+
+	/**
+	 * Resolve a persisted report id to its settled attempt for legacy replay
+	 * reclassification. Undefined means absent, null means corrupt/inconsistent,
+	 * and a runtime means settled source output. Synthetic checks/completion/hold
+	 * reports map to the latest attempt settled at or before the report timestamp.
+	 */
+	workAttemptForReportId(reportId: string, jobId?: string, at?: string): WorkAttemptRuntime | null | undefined {
+		let corrupt = false;
+		let fallback: WorkAttemptRuntime | undefined;
+		if (jobId !== undefined) {
+			const json = this.laneJobJson(jobId);
+			if (json !== undefined) {
+				try {
+					const record = parseLaneJobRecord(json);
+					const settled: WorkAttemptRuntime[] = [];
+					for (const attempt of record.attempts) {
+						const lookup = this.workAttemptLookup(attempt.opRef);
+						const matched = workAttemptReportId(this.instanceId, jobId, attempt.opRef) === reportId;
+						if (matched) {
+							// A pending runtime is still the right source: its null proof keeps
+							// revalidation conservative for hidden silent prose.
+							return lookup ?? null;
+						}
+						if (!lookup) corrupt = true;
+						else if (lookup.settledAt !== null) settled.push(lookup);
+					}
+					if (corrupt) return null;
+					fallback = this.#attemptAtOrBefore(settled, at);
+				} catch {
+					corrupt = true;
+				}
+			}
+		}
+		const row = this.#db
+			.prepare(
+				"SELECT op_ref FROM work_attempt_runtime WHERE json_valid(record_json) AND json_extract(record_json, '$.reportId') = ? LIMIT 1",
+			)
+			.get(reportId) as { op_ref: string } | null;
+		if (row) return this.#settledLookup(this.workAttemptLookup(row.op_ref));
+		if (fallback) return fallback;
+		return corrupt ? null : undefined;
+	}
+
+	/** Resolve a work fallback delivery id to the settled attempt that produced it. */
+	workAttemptByDeliveryId(
+		deliveryId: string,
+		opRef: string,
+		reportText?: string,
+		at?: string,
+	): WorkAttemptRuntime | null | undefined {
+		const row = this.#db
+			.prepare("SELECT op_ref FROM work_attempt_runtime WHERE op_ref = ? AND delivery_id = ? LIMIT 1")
+			.get(opRef, deliveryId) as { op_ref: string } | null;
+		if (row) return this.#settledLookup(this.workAttemptLookup(row.op_ref));
+		if (reportText === undefined) return undefined;
+		const header = /^\[lane ([^\]\n]+)\] /.exec(reportText);
+		if (!header) return undefined;
+		const jobId = laneJobDatabaseId(header[1]!);
+		// Prove the delivery id is a deterministic work-fallback identity before
+		// treating the lane header as evidence; ordinary messages may start with
+		// `[lane <name>] ` too and must stay with the generic classifier.
+		if (workAttemptDeliveryId(this.instanceId, jobId, opRef) !== deliveryId) return undefined;
+		const json = this.laneJobJson(jobId);
+		if (json === undefined) return null;
+		try {
+			const record = parseLaneJobRecord(json);
+			const settled: WorkAttemptRuntime[] = [];
+			let corrupt = false;
+			for (const attempt of record.attempts) {
+				const lookup = this.workAttemptLookup(attempt.opRef);
+				if (!lookup) corrupt = true;
+				else if (lookup.settledAt !== null) settled.push(lookup);
+			}
+			if (corrupt) return null;
+			return this.#attemptAtOrBefore(settled, at) ?? null;
+		} catch {
+			return null;
 		}
 	}
 
@@ -2045,6 +2126,18 @@ export class WorkGroup {
 			)
 			.run(tx, new Date().toISOString(), reportId, current.claim_seq).changes;
 		return changed === 1;
+	}
+
+	/** Update a pending report body after legacy replay reclassification of the raw output. */
+	laneReportRevalidateBody(tx: WriteTx, reportId: string, body: string): LaneReportRow | undefined {
+		if (Buffer.byteLength(body, "utf8") > 2048) return undefined;
+		const current = this.#laneReportGetInside(reportId);
+		if (!current || ["consumed", "fallback", "undeliverable"].includes(current.state)) return undefined;
+		if (current.body === body) return current;
+		const changed = this.#db
+			.prepare("UPDATE lane_reports SET body = ?, updated_at = ? WHERE report_id = ? AND state = ? AND claim_seq = ?")
+			.run(tx, body, new Date().toISOString(), reportId, current.state, current.claim_seq).changes;
+		return changed === 1 ? this.#laneReportGetInside(reportId) : undefined;
 	}
 
 	laneReportUndeliverable(tx: WriteTx, reportId: string): boolean {

@@ -1,0 +1,222 @@
+import { isSilenceToken, isSilentOutput, WORK_REASON_CODES } from "@gajae-gateway/protocol";
+
+/**
+ * Splits a worker reply on `[BREAK]` like the chat path and drops every silent
+ * part. When the excerpt is clipped, only the final (incomplete) part uses the
+ * leading-marker rule so a truncated visible tail is not mistaken for closing
+ * silence; complete parts use the full policy. Returns undefined when no
+ * speakable part remains; otherwise the original text when nothing was dropped,
+ * or the remaining complete/visible parts joined.
+ */
+const LEADING_SILENCE_MARKER = /^(?:\s*\[[^[\]\n]*\])*\s*\[(?:SILENT|silent)\](?=\s|$)/;
+
+export interface WorkOutputShot {
+	readonly disposition: "pending" | "available" | "unavailable" | "silent";
+	readonly excerpt: string | null;
+	readonly proof: { readonly byteLength: number } | null;
+	readonly reportedSilence?: true;
+}
+
+export function utf8Prefix(text: string, maxBytes = 2048): string {
+	let bytes = 0;
+	let end = 0;
+	for (const scalar of text) {
+		const length = Buffer.byteLength(scalar, "utf8");
+		if (bytes + length > maxBytes) break;
+		bytes += length;
+		end += scalar.length;
+	}
+	return text.slice(0, end);
+}
+
+function replyParts(text: string, clipped: boolean): { readonly text: string; readonly complete: boolean }[] {
+	const raw = text.split(/\n\s*\[BREAK\]\s*\n?/);
+	const trailingDelimiter = raw.length > 1 && (raw[raw.length - 1] ?? "").trim().length === 0;
+	const parts = raw.map((part) => part.trim()).filter((part) => part.length > 0);
+	return parts.map((part, index) => ({
+		text: part,
+		complete: !clipped || index < parts.length - 1 || trailingDelimiter,
+	}));
+}
+
+function silentPart(part: string, complete: boolean): boolean {
+	return complete ? isSilentOutput(part) : isSilenceToken(part) || LEADING_SILENCE_MARKER.test(part);
+}
+
+export function visibleWorkOutput(text: string, clipped = false): string | undefined {
+	const parts = replyParts(text, clipped);
+	if (parts.length === 0) return undefined;
+	let dropped = false;
+	const kept: string[] = [];
+	for (const part of parts) {
+		if (silentPart(part.text, part.complete)) {
+			dropped = true;
+			continue;
+		}
+		kept.push(part.text);
+	}
+	if (kept.length === 0) return undefined;
+	if (!dropped && kept.length === parts.length) return text;
+	return kept.join("\n[BREAK]\n");
+}
+
+/** Complete non-silent parts only; a clipped tail cannot be proven speakable. */
+function completeVisibleWorkOutput(text: string, clipped: boolean): string | undefined {
+	const parts = replyParts(text, clipped);
+	if (!clipped && parts.length <= 1) return undefined;
+	const kept = parts.filter((part) => part.complete && !isSilentOutput(part.text)).map((part) => part.text);
+	return kept.length > 0 ? kept.join("\n[BREAK]\n") : undefined;
+}
+
+/**
+ * Reclassifies a persisted or freshly read excerpt under the current per-part
+ * silence policy. Legacy rows may carry stale whole-text classification or a
+ * missing silence proof.
+ */
+export function reclassifyWorkOutput<T extends WorkOutputShot>(output: T): T {
+	if (output.excerpt === null) return output;
+	const clipped = output.proof !== null && Buffer.byteLength(output.excerpt, "utf8") < output.proof.byteLength;
+	const visible = visibleWorkOutput(output.excerpt, clipped);
+	if (output.disposition === "silent") {
+		if (output.proof === null) return output;
+		// A complete mixed reply can carry earlier visible parts even when the
+		// stale whole-text classification was silent; a clipped tail is ignored.
+		const completeVisible = completeVisibleWorkOutput(output.excerpt, clipped);
+		if (completeVisible === undefined) return output;
+		return {
+			...output,
+			disposition: "available",
+			excerpt: utf8Prefix(completeVisible),
+			knownSilence: null,
+		} as T;
+	}
+	if (output.disposition === "available") {
+		if (visible === undefined) {
+			if (output.proof === null) return output;
+			if (clipped) {
+				// A clipped excerpt cannot prove the hidden remainder was silent and
+				// must not leak its silent prefix; withhold it instead.
+				return { ...output, disposition: "unavailable", excerpt: null } as T;
+			}
+			return { ...output, disposition: "silent", knownSilence: output.proof } as T;
+		}
+		return visible === output.excerpt ? output : ({ ...output, excerpt: utf8Prefix(visible) } as T);
+	}
+	if (output.disposition === "unavailable") {
+		if (visible === undefined) return { ...output, excerpt: null } as T;
+		return visible === output.excerpt ? output : ({ ...output, excerpt: utf8Prefix(visible) } as T);
+	}
+	return output;
+}
+
+function reportBodyOffset(text: string): number | undefined {
+	const match = /^\[lane [^\]\n]*\] (?:completed|failed|attempt_ended): /.exec(text);
+	if (!match) return undefined;
+	let offset = match[0].length;
+	const lead = /^([a-z][a-z0-9_]*): /.exec(text.slice(offset));
+	if (lead && lead[1] !== "end_turn" && WORK_REASON_CODES.has(lead[1])) offset += lead[0].length;
+	return offset;
+}
+
+const REPORT_BYTE_LIMIT = 2048;
+const REPORT_SHA = "[0-9a-fA-F]{7,40}";
+const REPORT_FACT_TOKEN = [
+	`head=${REPORT_SHA}`,
+	"pushed=(?:true|false|unknown)",
+	`remoteHead=${REPORT_SHA}`,
+	"pr=\\d+",
+	"checks=(?:red\\(.*\\)|green|pending)",
+	`prHead=${REPORT_SHA}`,
+	"receiptState=(?:absent|present|missing|unknown)",
+	"errorCode=[a-z_]+",
+	"kind=(?:stopped|success|failure|failed|cancelled|completed)",
+	"provenance=(?:client_cancel|runtime|broker|receipt|agent|agent_end|agent_failed|deadline)",
+	"code=(?:prompt_failed|prompt_deadline_exceeded)",
+	"providerCode=(?:provider_http_\\d+|[a-z_]+)",
+	"phase=(?:submission|post_start)",
+	"category=(?:provider_transport|provider_rejected|agent_runtime|deadline|unknown)",
+].join("|");
+const REPORT_FACT_SUFFIX = new RegExp(`(^|\\s)(${REPORT_FACT_TOKEN})$`);
+const REPORT_COMPLETION_SUFFIX =
+	/(^|\s)(completion_check_(?:untrusted_worktree|waiting|error exit=(?:unknown|\d+)|exhausted retries=\d+|spawn_failed|timeout))$/;
+const REPORT_NO_TEXT = "lane ended with no text";
+
+function splitReportFactsSuffix(body: string): { readonly content: string; readonly suffix: string } {
+	let end = body.length;
+	const peel = (pattern: RegExp): boolean => {
+		const match = pattern.exec(body.slice(0, end));
+		if (!match) return false;
+		// A suffix token is separated from the report content by whitespace;
+		// a token at the very start of the body is content, not a suffix.
+		const separator = match[1] ?? "";
+		if (separator === "") return false;
+		end = match.index;
+		return true;
+	};
+	peel(REPORT_COMPLETION_SUFFIX);
+	while (peel(REPORT_FACT_SUFFIX)) {}
+	return { content: body.slice(0, end), suffix: body.slice(end) };
+}
+
+/**
+ * Revalidates a persisted formatted work report (which prefixes the raw
+ * excerpt with a lane/status header and appends repo facts/status as a suffix)
+ * against the current per-part silence policy. A base-era leading `[SILENT]`
+ * result stays hidden behind that header from the generic payload classifier,
+ * so replay must inspect the formatted excerpt separately from its facts
+ * suffix. Returns undefined when nothing speakable remains.
+ */
+export function reclassifyLegacyWorkReportText(
+	text: string,
+	output: WorkOutputShot,
+	attemptOwned = true,
+): string | undefined {
+	const offset = reportBodyOffset(text);
+	if (offset === undefined) return text;
+	const head = text.slice(0, offset);
+	const body = text.slice(offset);
+	const bodyBytes = Buffer.byteLength(body, "utf8");
+	const textBytes = Buffer.byteLength(text, "utf8");
+	let { content, suffix } = splitReportFactsSuffix(body);
+	if (content === REPORT_NO_TEXT) return text;
+	let suffixValidated = false;
+	if (suffix !== "" && output.proof !== null && textBytes < REPORT_BYTE_LIMIT) {
+		if (bodyBytes - output.proof.byteLength === Buffer.byteLength(suffix, "utf8")) {
+			suffixValidated = true;
+		} else {
+			// A fact-shaped token inside worker prose is not a report suffix; drop
+			// it from the suffix side but classify the peeled content so a closing
+			// [SILENT] stays terminal.
+			suffix = "";
+		}
+	}
+	if (suffix !== "" && !suffixValidated) {
+		const completion = REPORT_COMPLETION_SUFFIX.exec(suffix)?.[2];
+		// Without source-byte validation only the fixed completion token is
+		// trusted; fact-shaped tokens may be raw silent worker prose.
+		suffix = completion ? ` ${completion}` : "";
+	}
+	const placeholderReport = (): string | undefined => (suffix !== "" ? `${head}${REPORT_NO_TEXT}${suffix}` : undefined);
+	if (attemptOwned && output.reportedSilence === true) return placeholderReport();
+	const contentBytes = Buffer.byteLength(content, "utf8");
+	const bodyBudget = REPORT_BYTE_LIMIT - Buffer.byteLength(head, "utf8") - Buffer.byteLength(suffix, "utf8");
+	const clipped =
+		output.proof !== null &&
+		textBytes === REPORT_BYTE_LIMIT &&
+		contentBytes === bodyBudget &&
+		output.proof.byteLength > contentBytes;
+	const filtered = visibleWorkOutput(content, clipped);
+	if (output.proof === null) {
+		// Without attribution proof, only trust content that needs no filtering;
+		// never resurrect mixed output or rewrite a clipped body from a guess.
+		if (filtered === content) return text;
+		return filtered === undefined ? placeholderReport() : undefined;
+	}
+	if (filtered === undefined) {
+		// A wholly silent report with completion evidence becomes the normal
+		// no-text placeholder plus that suffix instead of dropping the evidence.
+		return placeholderReport();
+	}
+	if (filtered === content) return text;
+	return `${head}${filtered}${suffix}`;
+}

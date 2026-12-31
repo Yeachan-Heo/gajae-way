@@ -4,7 +4,6 @@ import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import {
 	type ChatMessagePayload,
-	isSilenceToken,
 	isSilentOutput,
 	isWorkRefusalCause,
 	type MonitorChannelTarget,
@@ -95,6 +94,7 @@ import {
 	workAttemptReportId,
 } from "../store/groups/work";
 import type { WriteTx } from "../store/tx";
+import { reclassifyLegacyWorkReportText, reclassifyWorkOutput, utf8Prefix, visibleWorkOutput } from "../work-output";
 import { type BrokerWaitOptions, isBrokerUnavailable, waitForBroker } from "./broker";
 import type { CompletionCheckClient } from "./completion-check";
 import { isEmbeddedModuleDir } from "./embedded-module";
@@ -227,90 +227,6 @@ const pendingOutput = () => ({
 	knownSilence: null,
 });
 
-/**
- * Splits a worker reply on `[BREAK]` like the chat path and drops every silent
- * part. When the excerpt is clipped, only the final (incomplete) part uses the
- * leading-marker rule so a truncated visible tail is not mistaken for closing
- * silence; complete parts use the full policy. Returns undefined when no
- * speakable part remains; otherwise the original text when nothing was dropped,
- * or the remaining complete/visible parts joined.
- */
-const LEADING_SILENCE_MARKER = /^(?:\s*\[[^[\]\n]*\])*\s*\[(?:SILENT|silent)\](?=\s|$)/;
-
-function replyParts(text: string, clipped: boolean): { readonly text: string; readonly complete: boolean }[] {
-	const raw = text.split(/\n\s*\[BREAK\]\s*\n?/);
-	const trailingDelimiter = raw.length > 1 && (raw[raw.length - 1] ?? "").trim().length === 0;
-	const parts = raw.map((part) => part.trim()).filter((part) => part.length > 0);
-	return parts.map((part, index) => ({
-		text: part,
-		complete: !clipped || index < parts.length - 1 || trailingDelimiter,
-	}));
-}
-
-function silentPart(part: string, complete: boolean): boolean {
-	return complete ? isSilentOutput(part) : isSilenceToken(part) || LEADING_SILENCE_MARKER.test(part);
-}
-
-function visibleWorkOutput(text: string, clipped = false): string | undefined {
-	const parts = replyParts(text, clipped);
-	if (parts.length === 0) return undefined;
-	let dropped = false;
-	const kept: string[] = [];
-	for (const part of parts) {
-		if (silentPart(part.text, part.complete)) {
-			dropped = true;
-			continue;
-		}
-		kept.push(part.text);
-	}
-	if (kept.length === 0) return undefined;
-	if (!dropped && kept.length === parts.length) return text;
-	return kept.join("\n[BREAK]\n");
-}
-
-/** Complete non-silent parts only; a clipped tail cannot be proven speakable. */
-function completeVisibleWorkOutput(text: string, clipped: boolean): string | undefined {
-	const parts = replyParts(text, clipped);
-	if (!clipped && parts.length <= 1) return undefined;
-	const kept = parts.filter((part) => part.complete && !isSilentOutput(part.text)).map((part) => part.text);
-	return kept.length > 0 ? kept.join("\n[BREAK]\n") : undefined;
-}
-
-/**
- * Reclassifies a persisted or freshly read excerpt under the current per-part
- * silence policy. Legacy rows may carry stale whole-text classification or a
- * missing silence proof.
- */
-function reclassifyWorkOutput(output: WorkAttemptRuntime["output"]): WorkAttemptRuntime["output"] {
-	if (output.excerpt === null) return output;
-	const clipped = output.proof !== null && Buffer.byteLength(output.excerpt, "utf8") < output.proof.byteLength;
-	const visible = visibleWorkOutput(output.excerpt, clipped);
-	if (output.disposition === "silent") {
-		if (output.proof === null) return output;
-		// A complete mixed reply can carry earlier visible parts even when the
-		// stale whole-text classification was silent; a clipped tail is ignored.
-		const completeVisible = completeVisibleWorkOutput(output.excerpt, clipped);
-		if (completeVisible === undefined) return output;
-		return { ...output, disposition: "available", excerpt: utf8Prefix(completeVisible), knownSilence: null };
-	}
-	if (output.disposition === "available") {
-		if (visible === undefined) {
-			if (output.proof === null) return output;
-			if (clipped) {
-				// A clipped excerpt cannot prove the hidden remainder was silent and
-				// must not leak its silent prefix; withhold it instead.
-				return { ...output, disposition: "unavailable", excerpt: null };
-			}
-			return { ...output, disposition: "silent", knownSilence: output.proof };
-		}
-		return visible === output.excerpt ? output : { ...output, excerpt: utf8Prefix(visible) };
-	}
-	if (output.disposition === "unavailable") {
-		if (visible === undefined) return { ...output, excerpt: null };
-		return visible === output.excerpt ? output : { ...output, excerpt: utf8Prefix(visible) };
-	}
-	return output;
-}
 function commonsSkip(reason: "script_missing" | "command_failed" | "timeout" | "invalid_json" | "no_pages"): void {
 	console.error(`work_commons_related_skipped reason=${reason}`);
 }
@@ -6521,6 +6437,22 @@ export class WorkLaneManager {
 					}
 				}
 				if (["consumed", "fallback", "undeliverable"].includes(row.state)) continue;
+				const revalidated = this.#revalidatedLaneReportBody(row);
+				if (revalidated === undefined) {
+					if (this.#reportMutation((tx) => this.#db.work.laneReportInvalidateUnsent(tx, row.report_id))) {
+						this.#logLaneReportTransition(row, row.state, "undeliverable", "silent_output");
+						continue;
+					}
+					// A held/claimed wake row with an existing attempt refuses unsent
+					// invalidation and must settle through its attempt below.
+				}
+				if (revalidated !== undefined && revalidated !== row.body) {
+					const updated = this.#reportMutation((tx) =>
+						this.#db.work.laneReportRevalidateBody(tx, row.report_id, revalidated),
+					);
+					if (!updated) continue;
+					row = updated;
+				}
 				const blockedReason = this.#laneReportBlockedReason(row);
 				if (blockedReason) {
 					const invalidated = this.#invalidateLaneReport(row, blockedReason);
@@ -6626,6 +6558,37 @@ export class WorkLaneManager {
 		return row.root_json === null ? null : (JSON.parse(row.root_json) as WorkReportRoot);
 	}
 
+	#reportSourceRuntime(row: LaneReportRow): WorkAttemptRuntime | null | undefined {
+		const direct = this.#db.work.workAttemptLookup(row.child_op_ref);
+		if (direct === null) return null;
+		if (direct) return direct;
+		// Synthetic checks/completion/hold report refs map to the latest attempt
+		// settled at or before the report row, not a later successor attempt.
+		const json = this.#db.work.laneJobJson(laneJobIdentity(row.child_name).jobId);
+		if (json === undefined) return null;
+		try {
+			const settled: WorkAttemptRuntime[] = [];
+			let corrupt = false;
+			for (const attempt of parseLaneJobRecord(json).attempts) {
+				const lookup = this.#db.work.workAttemptLookup(attempt.opRef);
+				if (!lookup) corrupt = true;
+				else if (lookup.settledAt !== null && lookup.settledAt <= row.created_at) settled.push(lookup);
+			}
+			if (corrupt) return null;
+			return settled.at(-1);
+		} catch {
+			return null;
+		}
+	}
+
+	#revalidatedLaneReportBody(row: LaneReportRow): string | undefined {
+		const runtime = this.#reportSourceRuntime(row);
+		if (runtime === null) return undefined;
+		if (!runtime)
+			return reclassifyLegacyWorkReportText(row.body, { disposition: "pending", excerpt: null, proof: null });
+		return reclassifyLegacyWorkReportText(row.body, runtime.output, runtime.reportId === row.report_id);
+	}
+
 	#laneReportText(row: LaneReportRow): string {
 		return `[Report from child work lane ${row.child_name}; not from a human. Integrate it into your task; your own final answer still goes to your parent.]\n\n${row.body}`;
 	}
@@ -6649,6 +6612,19 @@ export class WorkLaneManager {
 	}
 
 	#fallbackLaneReport(row: LaneReportRow, reason: string): void {
+		const revalidated = this.#revalidatedLaneReportBody(row);
+		if (revalidated === undefined) {
+			if (this.#reportMutation((tx) => this.#db.work.laneReportInvalidateUnsent(tx, row.report_id)))
+				this.#logLaneReportTransition(row, row.state, "undeliverable", "silent_output");
+			return;
+		}
+		if (revalidated !== row.body) {
+			const updated = this.#reportMutation((tx) =>
+				this.#db.work.laneReportRevalidateBody(tx, row.report_id, revalidated),
+			);
+			if (!updated) return;
+			row = updated;
+		}
 		const payload = this.#laneFallbackPayload(row);
 		if (payload === undefined) {
 			if (this.#reportMutation((tx) => this.#db.work.laneReportUndeliverable(tx, row.report_id)))
@@ -8100,18 +8076,6 @@ function provesAcceptance(status: PromptStatusBody): boolean {
 	return status.status === "accepted" || status.status === "in_flight" || hasTerminalReceipt(status);
 }
 
-/** Bound the leading excerpt without splitting a Unicode scalar. */
-export function utf8Prefix(text: string, maxBytes = 2048): string {
-	let bytes = 0;
-	let end = 0;
-	for (const scalar of text) {
-		const length = Buffer.byteLength(scalar, "utf8");
-		if (bytes + length > maxBytes) break;
-		bytes += length;
-		end += scalar.length;
-	}
-	return text.slice(0, end);
-}
 export type LaneCommit = { readonly sha: string; readonly subject: string; readonly committed_at: string };
 
 /**
@@ -8182,16 +8146,20 @@ export function reportText(
 	const head = `[lane ${name}] ${label}: ${lead}`;
 	const safeRefusalCode = reason === "send_rejected" && isWorkRefusalCause(refusalCode) ? refusalCode : undefined;
 	let body =
-		output.disposition === "unavailable"
-			? (output.excerpt ??
-				(pendingOutput
-					? `final_response_pending opRef=${opRef}`
-					: safeRefusalCode === "busy"
-						? "prompt_not_accepted"
-						: reason === "terminal_missing_receipt" || status?.receiptState === "missing"
-							? `final_response_missing opRef=${opRef}`
-							: "output_unavailable"))
-			: (output.excerpt ?? "");
+		output.reportedSilence === true
+			? "lane ended with no text"
+			: output.disposition === "unavailable"
+				? (output.excerpt ??
+					(pendingOutput
+						? `final_response_pending opRef=${opRef}`
+						: safeRefusalCode === "busy"
+							? "prompt_not_accepted"
+							: reason === "terminal_missing_receipt" || status?.receiptState === "missing"
+								? `final_response_missing opRef=${opRef}`
+								: "output_unavailable"))
+				: output.disposition === "silent"
+					? "lane ended with no text"
+					: (output.excerpt ?? "");
 	// A client-ref conflict can name already-admitted work; only busy proves non-admission here.
 	if (output.disposition === "unavailable" && safeRefusalCode) body += ` cause=${safeRefusalCode}`;
 	// Include transport cause details if present

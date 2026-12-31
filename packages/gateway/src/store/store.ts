@@ -1,5 +1,6 @@
 import { parseLaneJobRecord } from "@gajae-gateway/subsession";
 import { withMainThreadOperation } from "../main-thread-activity";
+import { reclassifyLegacyWorkReportText } from "../work-output";
 import { StoreCore, type StoreOpenOptions } from "./core";
 import { AnswersGroup } from "./groups/answers";
 import { BindingsGroup, type BrokerAuthority } from "./groups/bindings";
@@ -142,11 +143,14 @@ export class Store {
 	} {
 		const reconcile = (writeTx: WriteTx) => {
 			const result = { linked: 0, cancelled: 0, quarantined: 0 };
-			const candidates = this.inbox.pendingUnsubmittedLaneReportIds().filter((id) => this.work.isWorkLaneReportId(id));
+			const candidates = this.inbox
+				.pendingUnsubmittedLaneReports()
+				.filter((row) => this.work.isWorkLaneReportId(row.messageId));
 			if (candidates.length === 0) return result;
 			let known: ReadonlyMap<string, string> | undefined;
 			const cancelled: string[] = [];
-			for (const reportId of candidates) {
+			const revalidated: { readonly messageId: string; readonly body: string }[] = [];
+			for (const { messageId: reportId, body, receivedAt } of candidates) {
 				let jobId = this.work.laneReportSourceJobId(reportId);
 				if (jobId === undefined) {
 					known ??= this.work.knownLaneReportSources();
@@ -166,9 +170,30 @@ export class Store {
 				else if (sourceState === "missing") {
 					this.bindings.quarantineUnprovenLaneReport(writeTx, reportId);
 					result.quarantined++;
+				} else {
+					const runtime = this.work.workAttemptForReportId(reportId, jobId, receivedAt);
+					if (runtime === null) {
+						// Fail closed when the settled runtime record is corrupt.
+						cancelled.push(reportId);
+						continue;
+					}
+					if (runtime === undefined) {
+						const next = reclassifyLegacyWorkReportText(body, {
+							disposition: "pending",
+							excerpt: null,
+							proof: null,
+						});
+						if (next === undefined) cancelled.push(reportId);
+						else if (next !== body) revalidated.push({ messageId: reportId, body: next });
+						continue;
+					}
+					const next = reclassifyLegacyWorkReportText(body, runtime.output, runtime.reportId === reportId);
+					if (next === undefined) cancelled.push(reportId);
+					else if (next !== body) revalidated.push({ messageId: reportId, body: next });
 				}
 			}
 			if (cancelled.length > 0) result.cancelled = this.inbox.cancelPendingLaneReports(writeTx, cancelled);
+			for (const row of revalidated) this.inbox.updatePendingLaneReportBody(writeTx, row.messageId, row.body);
 			return result;
 		};
 		return tx ? reconcile(tx) : this.transaction(reconcile);
@@ -199,8 +224,63 @@ export class Store {
 				this.bindings.quarantineUnprovenLaneReport(tx, trigger.message_id);
 				return false;
 			}
+			if (!this.#revalidateLaneReportInbound(tx, trigger.message_id, trigger.body, jobId, trigger.received_at))
+				return false;
 		}
 		return this.inbox.markSendAttempted(tx, opRef, contextMessageIds);
+	}
+
+	/**
+	 * Atomically suppress a silent replay delivery and detach any linked open
+	 * requester-answer obligation in the same durable transaction.
+	 */
+	suppressSilentDelivery(tx: WriteTx, deliveryId: string): boolean {
+		const transitioned = this.outbox.suppressSilent(tx, deliveryId) === "transitioned";
+		if (transitioned) this.answers.releaseSilentDelivery(tx, deliveryId);
+		return transitioned;
+	}
+
+	/** Revalidate a persisted lane-report trigger body against its raw output before send. */
+	#revalidateLaneReportInbound(
+		tx: WriteTx,
+		messageId: string,
+		body: string,
+		jobId: string,
+		receivedAt: string,
+	): boolean {
+		const runtime = this.work.workAttemptForReportId(messageId, jobId, receivedAt);
+		if (runtime === null) {
+			this.inbox.cancelPendingLaneReports(tx, [messageId]);
+			return false;
+		}
+		if (runtime === undefined) {
+			const next = reclassifyLegacyWorkReportText(body, {
+				disposition: "pending",
+				excerpt: null,
+				proof: null,
+			});
+			if (next === undefined) {
+				this.inbox.cancelPendingLaneReports(tx, [messageId]);
+				return false;
+			}
+			if (next !== body) {
+				if (!this.inbox.updatePendingLaneReportBody(tx, messageId, next)) return false;
+				return false;
+			}
+			return true;
+		}
+		const next = reclassifyLegacyWorkReportText(body, runtime.output, runtime.reportId === messageId);
+		if (next === undefined) {
+			this.inbox.cancelPendingLaneReports(tx, [messageId]);
+			return false;
+		}
+		if (next !== body) {
+			if (!this.inbox.updatePendingLaneReportBody(tx, messageId, next)) return false;
+			// The rendered frame carries the old body; reject it so the retry reads
+			// the revalidated row rather than sending stale text after the fence.
+			return false;
+		}
+		return true;
 	}
 
 	/**
@@ -241,6 +321,7 @@ export class Store {
 				this.bindings.quarantineUnprovenLaneReport(tx, row.message_id);
 				return false;
 			}
+			if (!this.#revalidateLaneReportInbound(tx, row.message_id, row.body, jobId, row.received_at)) return false;
 		}
 		return this.inbox.markSteerSendAttempted(tx, input);
 	}

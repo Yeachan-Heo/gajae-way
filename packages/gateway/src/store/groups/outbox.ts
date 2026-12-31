@@ -302,6 +302,20 @@ export class OutboxGroup {
 		return "transitioned";
 	}
 
+	/** Persist a legacy payload rewrite (for example silent-part removal) before replay. */
+	updateRevalidatedPayload(tx: WriteTx, deliveryId: string, payloadJson: string): boolean {
+		const changed =
+			this.#db
+				.prepare(
+					"UPDATE deliveries SET payload_json = ? WHERE delivery_id = ? AND state IN ('pending','inflight','failed_ambiguous')",
+				)
+				.run(tx, payloadJson, deliveryId).changes === 1;
+		// Keep the journal snapshot column-compatible with the projection so replay
+		// does not revert the revalidated payload.
+		if (changed) this.#journal.record(tx, "delivery", deliveryId, "delivery_requeued");
+		return changed;
+	}
+
 	#releaseFacts(tx: WriteTx, deliveryId: string): void {
 		this.#db.prepare("DELETE FROM monitor_fact_reservations WHERE delivery_id = ?").run(tx, deliveryId);
 	}
@@ -377,6 +391,17 @@ export class OutboxGroup {
 					(ignoreBackoff || row.attempts === 0 || now - Date.parse(row.updatedAt) >= retryBackoffMs(row.attempts)) &&
 					(row.state !== "inflight" || ignoreBackoff || now - Date.parse(row.updatedAt) >= ACK_TIMEOUT_MS),
 			);
+	}
+
+	/** Rows the expiry path may terminally expire, including ACK-timeout linked requester answers. */
+	listExpiringStale(freshnessMs: number, now = Date.now()): DeliveryRow[] {
+		const before = new Date(now - freshnessMs).toISOString();
+		const ackBefore = new Date(now - ACK_TIMEOUT_MS).toISOString();
+		const stale = `state IN ('pending', 'inflight', 'failed_ambiguous') AND ((created_at < ? AND (state = 'pending' OR ${UNLINKED_REQUESTER_ANSWER})) OR (${UNATTEMPTED_LINKED_REQUESTER_ANSWER_INFLIGHT} AND updated_at < ?))`;
+		const rows = this.#db
+			.prepare(`SELECT ${DELIVERY_COLUMNS} FROM deliveries WHERE ${stale} ORDER BY created_at`)
+			.all(before, ackBefore) as DeliveryDbRow[];
+		return rows.map((row) => this.#toRow(row));
 	}
 
 	expireStale(tx: WriteTx, freshnessMs: number, now = Date.now()): ExpiredDeliveryRow[] {

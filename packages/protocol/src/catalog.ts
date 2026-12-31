@@ -1039,6 +1039,30 @@ export const WORK_REFUSAL_CODES: ReadonlySet<string> = new Set([
 	"session_not_found",
 ]);
 
+/** Settlement/terminal reason codes accepted for a work attempt and rendered in reports. */
+export const WORK_REASON_CODES: ReadonlySet<string> = new Set([
+	"end_turn",
+	"prompt_deadline_exceeded",
+	"provider_transport",
+	"cancelled",
+	"max_tokens",
+	"max_turn_requests",
+	"refusal",
+	"stopped_incomplete",
+	"sdk_failed",
+	"send_rejected",
+	"send_undelivered",
+	"terminal_missing_receipt",
+	"terminal_uncertain",
+	"session_dead",
+	"session_disowned",
+	"host_lost",
+	"recovery_indeterminate",
+	"output_unavailable",
+	"operator_abandoned",
+	"held_wait_exceeded",
+]);
+
 /** Safe diagnostics include the redacted fallback, which is not itself proof of refusal. */
 export function isWorkRefusalCause(value: unknown): value is string {
 	return typeof value === "string" && (value === "sdk_refused" || WORK_REFUSAL_CODES.has(value));

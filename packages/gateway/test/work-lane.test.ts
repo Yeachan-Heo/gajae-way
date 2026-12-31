@@ -25,6 +25,7 @@ import {
 	OpRefRejectedError,
 	parseLaneJobRecord,
 } from "@gajae-gateway/subsession";
+import { DeliveryService } from "../src/delivery/delivery";
 import { RuntimeCycleProjector } from "../src/ops/cycle";
 import { GjcCliUnavailableError } from "../src/orchestrator/broker";
 import type {
@@ -72,12 +73,17 @@ import {
 	laneLastCommits,
 	laneSystemNotice,
 	reportText,
-	utf8Prefix,
 	WorkLaneManager,
 	type WorkLaneManagerOptions,
 } from "../src/orchestrator/work-lane";
 import { BrokerAuthorityError, Store } from "../src/store";
-import { WorkAttemptStateError, workAttemptDeliveryId, workAttemptReportId } from "../src/store/groups/work";
+import {
+	laneJobDatabaseId,
+	WorkAttemptStateError,
+	workAttemptDeliveryId,
+	workAttemptReportId,
+} from "../src/store/groups/work";
+import { reclassifyLegacyWorkReportText, utf8Prefix } from "../src/work-output";
 import { hangingStatusRepo, hookPid, pidAlive, untilGone } from "./fixtures/git-hang";
 import {
 	createOwnedSessionFixture,
@@ -7270,6 +7276,322 @@ test("restart recovery reclassifies base-era stale whole-text silence of mixed [
 	expect(f.db.inbox.pendingOldest(originKey(origin))?.body).toBe("[lane a] completed: visible answer");
 	expect(f.notices).toHaveLength(0);
 	expect(f.db.outbox.rows()).toHaveLength(0);
+});
+
+test("restart recovery suppresses a settled base-era lane report after formatting hides its leading marker", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, "visible answer");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const settled = f.db.work.workAttemptGet(result.opRef)!;
+	expect(settled.decision).toBe("reported");
+	const reportId = settled.reportId;
+	expect(f.db.inbox.pendingOldest(originKey(origin))?.body).toBe("[lane a] completed: visible answer");
+	await f.manager.stop();
+	const sql = new Database(join(f.directory, "gateway.db"));
+	try {
+		sql.run("UPDATE work_attempt_runtime SET record_json = ? WHERE op_ref = ?", [
+			JSON.stringify({
+				...settled,
+				output: { ...settled.output, disposition: "available", excerpt: "[SILENT] private prose", knownSilence: null },
+			}),
+			result.opRef,
+		]);
+		sql.run("UPDATE inbound_messages SET body = ? WHERE message_id = ?", [
+			"[lane a] failed: terminal_uncertain: [SILENT] private prose",
+			reportId,
+		]);
+	} finally {
+		sql.close();
+	}
+	await f.restart();
+	expect(f.db.inbox.pendingOldest(originKey(origin))).toBeUndefined();
+	expect(f.db.inbox.pendingCount(originKey(origin))).toBe(0);
+	expect(f.notices).toHaveLength(0);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+});
+
+test("restart recovery rewrites a settled base-era mixed report from its raw output", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, "visible answer");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const settled = f.db.work.workAttemptGet(result.opRef)!;
+	const reportId = settled.reportId;
+	await f.manager.stop();
+	const raw = `visible answer\n[BREAK]\n[SILENT] private prose ${"x".repeat(1990)}`;
+	const head = "[lane a] completed: ";
+	const clipped = `${head}${utf8Prefix(raw, 2048 - Buffer.byteLength(head, "utf8"))}`;
+	const sql = new Database(join(f.directory, "gateway.db"));
+	try {
+		sql.run("UPDATE work_attempt_runtime SET record_json = ? WHERE op_ref = ?", [
+			JSON.stringify({
+				...settled,
+				output: { ...settled.output, disposition: "available", excerpt: raw, knownSilence: null },
+			}),
+			result.opRef,
+		]);
+		sql.run("UPDATE inbound_messages SET body = ? WHERE message_id = ?", [clipped, reportId]);
+	} finally {
+		sql.close();
+	}
+	await f.restart();
+	expect(f.db.inbox.pendingOldest(originKey(origin))?.body).toBe("[lane a] completed: visible answer");
+	expect(f.db.inbox.pendingCount(originKey(origin))).toBe(1);
+});
+
+test("restart recovery suppresses a settled base-era pending lane report before steering or fallback", async () => {
+	const f = await fixture();
+	const result = await started(f);
+	f.port.complete(result.opRef, "visible answer");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const reportId = `lane-report-${"e".repeat(64)}`;
+	f.db.transaction((tx) => {
+		f.db.work.laneReportInsert(
+			tx,
+			{
+				reportId,
+				parentName: "parent",
+				childName: "a",
+				childOpRef: result.opRef,
+				body: "[lane a] completed: [SILENT] private prose",
+				root: null,
+			},
+			new Date().toISOString(),
+		);
+	});
+	await f.manager.stop();
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	const sql = new Database(join(f.directory, "gateway.db"));
+	try {
+		sql.run("UPDATE work_attempt_runtime SET record_json = ? WHERE op_ref = ?", [
+			JSON.stringify({
+				...runtime,
+				output: { ...runtime.output, disposition: "available", excerpt: "[SILENT] private prose", knownSilence: null },
+			}),
+			result.opRef,
+		]);
+	} finally {
+		sql.close();
+	}
+	await f.restart();
+	expect(f.db.work.laneReportGet(reportId)?.state).toBe("undeliverable");
+	expect(f.port.steers).toHaveLength(0);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+});
+
+test("replay suppresses a settled base-era fallback outbox after formatting hides its leading marker", async () => {
+	const f = await fixture({ ownerTarget: () => origin, personaHold: () => "sdk_unavailable" });
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, "visible answer");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const settled = f.db.work.workAttemptGet(result.opRef)!;
+	expect(settled.decision).toBe("fallback");
+	const rows = f.db.outbox.rows();
+	expect(rows).toHaveLength(1);
+	const deliveryId = rows[0]!.delivery_id;
+	const payload = JSON.parse(rows[0]!.payload_json) as { text: string };
+	expect(payload.text).toBe("[lane a] completed: visible answer");
+	await f.manager.stop();
+	const sql = new Database(join(f.directory, "gateway.db"));
+	try {
+		sql.run("UPDATE work_attempt_runtime SET record_json = ? WHERE op_ref = ?", [
+			JSON.stringify({
+				...settled,
+				output: { ...settled.output, disposition: "available", excerpt: "[SILENT] private prose", knownSilence: null },
+			}),
+			result.opRef,
+		]);
+		payload.text = "[lane a] completed: [SILENT] private prose";
+		sql.run("UPDATE deliveries SET payload_json = ? WHERE delivery_id = ?", [JSON.stringify(payload), deliveryId]);
+	} finally {
+		sql.close();
+	}
+	await f.restart();
+	const delivery = new DeliveryService(f.db);
+	const sweep = delivery.sweep(Date.now(), false, true);
+	expect(sweep.payloads).toHaveLength(0);
+	expect(f.db.outbox.get(deliveryId)?.state).toBe("expired");
+});
+
+test("legacy report revalidation preserves facts suffix for mixed and reported-silence bodies", () => {
+	const proofFor = (text: string) => ({ byteLength: Buffer.byteLength(text, "utf8") });
+	const suffix = " head=1234567890ab pushed=true completion_check_waiting";
+	const mixed = "visible answer\n[BREAK]\n[SILENT] private prose";
+	expect(
+		reclassifyLegacyWorkReportText(`[lane a] completed: ${mixed}${suffix}`, {
+			disposition: "available",
+			excerpt: mixed,
+			proof: proofFor(mixed),
+		}),
+	).toBe(`[lane a] completed: visible answer${suffix}`);
+	const silent = "[SILENT] private prose";
+	expect(
+		reclassifyLegacyWorkReportText(`[lane a] completed: ${silent}${suffix}`, {
+			disposition: "unavailable",
+			excerpt: silent,
+			proof: proofFor(silent),
+			reportedSilence: true,
+		}),
+	).toBe(`[lane a] completed: lane ended with no text${suffix}`);
+	expect(
+		reclassifyLegacyWorkReportText(
+			`[lane a] completed: ${silent} head=1234567890ab pushed=true completion_check_error exit=unknown`,
+			{
+				disposition: "unavailable",
+				excerpt: silent,
+				proof: proofFor(silent),
+				reportedSilence: true,
+			},
+		),
+	).toBe(
+		"[lane a] completed: lane ended with no text head=1234567890ab pushed=true completion_check_error exit=unknown",
+	);
+	const clippedPrefix = `HEAD:${Array.from({ length: 1000 }, () => "가").join("")}`;
+	const status = " head=1234567890ab pushed=true completion_check_waiting";
+	expect(
+		reclassifyLegacyWorkReportText(`[lane a] completed: ${clippedPrefix}${status}`, {
+			disposition: "unavailable",
+			excerpt: clippedPrefix,
+			proof: { byteLength: Buffer.byteLength(clippedPrefix + "[SILENT]", "utf8") },
+			reportedSilence: true,
+		}),
+	).toBe("[lane a] completed: lane ended with no text completion_check_waiting");
+	const clippedHead = "[lane a] completed: ";
+	const clippedTail = " checks=red(private-hidden) head=1234567890ab completion_check_waiting";
+	const clippedBody = `${clippedHead}[SILENT] ${"x".repeat(
+		2048 -
+			Buffer.byteLength(clippedHead, "utf8") -
+			Buffer.byteLength("[SILENT] ", "utf8") -
+			Buffer.byteLength(clippedTail, "utf8"),
+	)}${clippedTail}`;
+	expect(Buffer.byteLength(clippedBody, "utf8")).toBe(2048);
+	expect(
+		reclassifyLegacyWorkReportText(clippedBody, {
+			disposition: "unavailable",
+			excerpt: "[SILENT] raw-clipped-prose",
+			proof: { byteLength: 4096 },
+			reportedSilence: true,
+		}),
+	).toBe("[lane a] completed: lane ended with no text completion_check_waiting");
+	const closingHead = "[lane a] completed: ";
+	const closingPrefix = "Nothing to report. ";
+	const closingSuffix = " head=1234567890ab pushed=true";
+	const closingBody = `${closingHead}${closingPrefix}${"x".repeat(
+		2048 -
+			Buffer.byteLength(closingHead, "utf8") -
+			Buffer.byteLength(closingPrefix, "utf8") -
+			Buffer.byteLength("[SILENT]", "utf8") -
+			Buffer.byteLength(closingSuffix, "utf8"),
+	)}[SILENT]${closingSuffix}`;
+	expect(Buffer.byteLength(closingBody, "utf8")).toBe(2048);
+	expect(
+		reclassifyLegacyWorkReportText(closingBody, {
+			disposition: "unavailable",
+			excerpt: "Nothing to report. [SILENT]",
+			proof: { byteLength: 4096 },
+		}),
+	).toBeUndefined();
+	const closingCompletionBody = `${closingHead}${closingPrefix}${"x".repeat(
+		2048 -
+			Buffer.byteLength(closingHead, "utf8") -
+			Buffer.byteLength(closingPrefix, "utf8") -
+			Buffer.byteLength("[SILENT]", "utf8") -
+			Buffer.byteLength(" head=1234567890ab completion_check_waiting", "utf8"),
+	)}[SILENT] head=1234567890ab completion_check_waiting`;
+	expect(Buffer.byteLength(closingCompletionBody, "utf8")).toBe(2048);
+	expect(
+		reclassifyLegacyWorkReportText(closingCompletionBody, {
+			disposition: "unavailable",
+			excerpt: "Nothing to report. [SILENT]",
+			proof: { byteLength: 4096 },
+			reportedSilence: true,
+		}),
+	).toBe("[lane a] completed: lane ended with no text completion_check_waiting");
+	expect(
+		reclassifyLegacyWorkReportText("[lane a] completed: Nothing to report. [SILENT] head=1234567890ab pushed=true", {
+			disposition: "unavailable",
+			excerpt: "Nothing to report. [SILENT]",
+			proof: null,
+		}),
+	).toBeUndefined();
+	expect(
+		reclassifyLegacyWorkReportText("[lane a] completed: lane ended with no text head=1234567890ab", {
+			disposition: "unavailable",
+			excerpt: silent,
+			proof: proofFor(silent),
+			reportedSilence: true,
+		}),
+	).toBe("[lane a] completed: lane ended with no text head=1234567890ab");
+	expect(
+		reclassifyLegacyWorkReportText(`[lane a] completed: ${silent} head=1234567890ab`, {
+			disposition: "available",
+			excerpt: `${silent} head=1234567890ab`,
+			proof: proofFor(`${silent} head=1234567890ab`),
+		}),
+	).toBeUndefined();
+	expect(
+		reclassifyLegacyWorkReportText(
+			"[lane a] failed: awaiting_checks failed head=1234567890ab",
+			{
+				disposition: "unavailable",
+				excerpt: silent,
+				proof: proofFor(silent),
+				reportedSilence: true,
+			},
+			false,
+		),
+	).toBe("[lane a] failed: awaiting_checks failed head=1234567890ab");
+});
+
+test("legacy delivery revalidation ignores non-work text that starts with a lane header", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	await started(f);
+	const deliveryId = "nonwork-lane-prefix";
+	f.db.transaction((tx) => {
+		f.db.outbox.enqueue(tx, {
+			deliveryId,
+			turnId: deliveryId,
+			originKey: originKey(origin),
+			coordinatorOriginKey: originKey(origin),
+			payloadJson: JSON.stringify({
+				origin,
+				text: "[lane a] completed: ordinary reply",
+				turnId: deliveryId,
+				deliveryId,
+			}),
+		});
+	});
+	const sweep = new DeliveryService(f.db).sweep(Date.now(), false, true);
+	expect(sweep.payloads.map((payload) => payload.deliveryId)).toContain(deliveryId);
+	expect(f.db.outbox.get(deliveryId)?.state).toBe("pending");
+});
+
+test("legacy work fallback delivery with a missing lane job is suppressed", async () => {
+	const f = await fixture();
+	const jobId = laneJobDatabaseId("missing");
+	const opRef = `gw-work-missing-${crypto.randomUUID()}`;
+	const deliveryId = workAttemptDeliveryId(f.db.instanceId, jobId, opRef);
+	f.db.transaction((tx) => {
+		f.db.outbox.enqueue(tx, {
+			deliveryId,
+			turnId: opRef,
+			originKey: originKey(origin),
+			coordinatorOriginKey: originKey(origin),
+			payloadJson: JSON.stringify({
+				origin,
+				text: "[lane missing] completed: [SILENT] private prose",
+				turnId: opRef,
+				deliveryId,
+			}),
+		});
+	});
+	const sweep = new DeliveryService(f.db).sweep(Date.now(), false, true);
+	expect(sweep.payloads).toHaveLength(0);
+	expect(f.db.outbox.get(deliveryId)?.state).toBe("expired");
 });
 
 test("unavailable output preserves completed outcome without prior assistant fallback", async () => {

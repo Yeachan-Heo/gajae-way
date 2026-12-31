@@ -306,6 +306,27 @@ export class AnswersGroup {
 		for (const oldDeliveryId of superseded) this.#outbox?.expireSuperseded(tx, oldDeliveryId);
 	}
 
+	/**
+	 * A replay-suppressed silent delivery never reached an adapter; detach it from
+	 * its open obligation so a corrected `work.answers.resolve --text` can link a
+	 * fresh delivery instead of failing against the expired one.
+	 */
+	releaseSilentDelivery(tx: WriteTx, deliveryId: string): void {
+		const rows = this.#db
+			.prepare("SELECT record_json FROM requester_answers WHERE delivery_id = ? AND state = 'open'")
+			.all(deliveryId) as Array<{ record_json: string }>;
+		for (const row of rows) {
+			const answer = decodeAnswer(row.record_json);
+			this.put(tx, {
+				...answer,
+				deliveryId: null,
+				deliveredAt: null,
+				blocker: "answer_unverified",
+				nextAction: "retrieve_result_or_blocker",
+			});
+		}
+	}
+
 	/** Receipt reconciliation never sends or requeues a delivery. Closure is persisted before retention can remove proof. */
 	reconcileConfirmed(tx: WriteTx): void {
 		const rows = this.#db
