@@ -770,6 +770,62 @@ test("sweep repairs a settled sanitized post with a redacted stale context and l
 	}
 });
 
+test("projection repair leaves a delivered post's refined context and ordinary captures alone", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-silence-post-healthy-"));
+	const database = await Store.open(join(directory, "gateway.db"));
+	try {
+		const origin = { platform: "slack", kind: "channel", conversationId: "post-healthy" } as const;
+		const originKey = "slack/channel/post-healthy";
+		const deliveryId = "gw-po-healthy";
+		const text = "build finished";
+		const refined = "build finished (as rendered by the adapter)";
+		const captures = {
+			[deterministicPostMemoryIntentId(deliveryId)]: "build finished, first wording",
+			unlinked: refined,
+		};
+		database.transaction((tx) => {
+			database.outbox.create(tx, {
+				deliveryId,
+				turnId: "healthy-turn",
+				originKey,
+				payloadJson: JSON.stringify({
+					deliveryId,
+					turnId: "healthy-turn",
+					origin,
+					role: "assistant",
+					text,
+					final: false,
+				}),
+			});
+			database.outbox.confirm(tx, deliveryId);
+			database.inbox.contextRecord(tx, {
+				messageId: `post/${deliveryId}`,
+				originKey,
+				authorName: "you",
+				body: refined,
+			});
+			for (const [id, replyText] of Object.entries(captures))
+				database.memory.createIntent(tx, {
+					id,
+					kind: "daily_capture",
+					payloadJson: JSON.stringify({
+						kind: "daily_capture",
+						originRefJson: JSON.stringify(origin),
+						userText: "(posted here from elsewhere)",
+						replyText,
+					}),
+				});
+		});
+		const revoked: string[][] = [];
+		new DeliveryService(database, undefined, (ids) => revoked.push([...ids])).sweep(Date.now(), false, true);
+		expect(revoked).toEqual([]);
+		expect(database.inbox.contextRowByMessage(originKey, `post/${deliveryId}`)?.body).toBe(refined);
+		for (const id of Object.keys(captures)) expect(database.memory.get(id)?.state).toBe("queued");
+	} finally {
+		database.close();
+	}
+});
+
 test("legacy silent summon-mirror suppression quarantines a base-format random-ID open capture", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-silence-mirror-random-open-"));
 	const database = await Store.open(join(directory, "gateway.db"));

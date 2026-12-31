@@ -13,7 +13,7 @@ import {
 	RETENTION_BATCH_ROWS,
 } from "./groups/inbox";
 import { JournalGroup } from "./groups/journal";
-import { MemoryGroup } from "./groups/memory";
+import { MemoryGroup, type PostCaptureReconciliation } from "./groups/memory";
 import { MonitorsGroup } from "./groups/monitors";
 import { OutboxGroup } from "./groups/outbox";
 import { WorkAttemptStateError, WorkGroup } from "./groups/work";
@@ -55,6 +55,12 @@ export interface BrokerAuthorityCensus {
 	readonly openInbound: number;
 	readonly openWork: number;
 	readonly openMonitors: number;
+}
+
+/** A cross-post context and capture check against the sanitized payload. */
+export interface PostProjectionInput extends Omit<PostCaptureReconciliation, "primaryIntentId"> {
+	/** Redacted sanitized text that replaces a stale context body. */
+	readonly contextBody: string;
 }
 
 /** Owner groups sharing one transaction boundary and one SQLite connection. */
@@ -270,59 +276,33 @@ export class Store {
 	}
 
 	/** Read-only check used to skip write transactions for already-clean projections. */
-	postProjectionNeedsRepair(input: {
-		readonly deliveryId: string;
-		readonly originKey: string;
-		readonly previousText: string | undefined;
-		readonly sanitizedText: string;
-		readonly contextBody: string;
-		readonly matchesSanitized?: (replyText: string) => boolean;
-	}): boolean {
+	postProjectionNeedsRepair(input: PostProjectionInput): boolean {
 		if (!isPostDeliveryId(input.deliveryId)) return false;
-		const messageId = `post/${input.deliveryId}`;
-		const existing = this.inbox.contextRowByMessage(input.originKey, messageId);
-		if (existing !== undefined && existing.body !== input.contextBody) return true;
+		const existing = this.inbox.contextRowByMessage(input.originKey, `post/${input.deliveryId}`);
+		if (existing !== undefined && input.isStale(existing.body)) return true;
 		return this.memory.deliveryCapturesNeedReconciliation({
-			deliveryId: input.deliveryId,
+			...input,
 			primaryIntentId: deterministicPostMemoryIntentId(input.deliveryId),
-			originKey: input.originKey,
-			texts: [input.previousText, existing?.body, input.sanitizedText],
-			sanitizedText: input.sanitizedText,
-			matchesSanitized: input.matchesSanitized,
 		});
 	}
 
 	/**
-	 * Reconcile a cross-post's context projection and linked daily captures
-	 * against its sanitized payload, including rows whose payload was already
-	 * rewritten before upgrade. The caller supplies the redacted context body.
+	 * Remove suppressed prose from a cross-post's context row and daily captures,
+	 * including rows whose payload was already rewritten before upgrade. Context
+	 * without suppressed prose is kept: adapters may have refined it on confirm.
 	 * Returns true when a capture needs memory-corpus revocation.
 	 */
-	reconcilePostProjection(
-		tx: WriteTx,
-		input: {
-			readonly deliveryId: string;
-			readonly originKey: string;
-			readonly previousText: string | undefined;
-			readonly sanitizedText: string;
-			readonly contextBody: string;
-			readonly matchesSanitized?: (replyText: string) => boolean;
-		},
-	): boolean {
+	reconcilePostProjection(tx: WriteTx, input: PostProjectionInput): boolean {
 		if (!isPostDeliveryId(input.deliveryId)) return false;
 		const messageId = `post/${input.deliveryId}`;
 		const existing = this.inbox.contextRowByMessage(input.originKey, messageId);
-		if (existing !== undefined && existing.body !== input.contextBody) {
+		if (existing !== undefined && input.isStale(existing.body)) {
 			if (input.contextBody.length === 0) this.inbox.suppressPostContext(tx, input.originKey, input.deliveryId);
 			else this.inbox.updateContextBody(tx, input.originKey, messageId, input.contextBody);
 		}
 		return this.memory.reconcileDeliveryCaptures(tx, {
-			deliveryId: input.deliveryId,
+			...input,
 			primaryIntentId: deterministicPostMemoryIntentId(input.deliveryId),
-			originKey: input.originKey,
-			texts: [input.previousText, existing?.body, input.sanitizedText],
-			sanitizedText: input.sanitizedText,
-			matchesSanitized: input.matchesSanitized,
 		});
 	}
 

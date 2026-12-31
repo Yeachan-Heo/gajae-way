@@ -22,6 +22,21 @@ export function isSuppressedDeliveryReason(reason: string | null | undefined): b
 	return reason !== null && reason !== undefined && reason.startsWith(SUPPRESSED_DELIVERY_REASON_PREFIX);
 }
 
+function isRevokedDeliveryReason(reason: string | null | undefined): boolean {
+	return isSuppressedDeliveryReason(reason) && reason?.endsWith(SUPPRESSED_DELIVERY_REVOKED_SUFFIX) === true;
+}
+
+export interface PostCaptureReconciliation {
+	readonly deliveryId: string;
+	readonly primaryIntentId: string;
+	readonly originKey: string;
+	readonly captures: readonly MemoryIntentDbRow[];
+	/** Whether a stored projection still carries prose the silence policy suppresses. */
+	readonly isStale: (text: string) => boolean;
+	/** Whether stale text is this post's own text before its silent parts were removed. */
+	readonly matchesPost: (text: string) => boolean;
+}
+
 interface CapturePayload {
 	readonly raw: Record<string, unknown>;
 	readonly originRefJson?: string;
@@ -155,148 +170,91 @@ export class MemoryGroup {
 		return linked;
 	}
 
+	/** Every cross-post daily capture. Load once per batch: this scans all captures. */
+	postCaptures(): MemoryIntentDbRow[] {
+		return this.#db
+			.prepare(
+				"SELECT id, kind, payload_json, state, attempts, quarantine_reason, created_at, updated_at FROM memory_intents WHERE kind = 'daily_capture' AND instr(payload_json, ?) > 0",
+			)
+			.all(POST_CAPTURE_USER_PREFIX) as MemoryIntentDbRow[];
+	}
+
 	/**
-	 * Match daily captures linked to a cross-post delivery, including legacy
-	 * random-ID captures matched by persisted text or re-sanitizing their reply.
+	 * Captures of this delivery that still carry suppressed prose. Unlinked legacy
+	 * random-ID captures count only when the delivery has no capture of its own.
 	 */
-	#deliveryCaptureMatches(input: {
-		readonly deliveryId: string;
-		readonly primaryIntentId: string;
-		readonly originKey: string;
-		readonly texts: readonly (string | undefined)[];
-		readonly sanitizedText: string;
-		readonly matchesSanitized?: (replyText: string) => boolean;
-	}): { readonly linked: Set<string>; readonly legacyMatches: MemoryIntentDbRow[] } {
-		const linked = new Set<string>();
+	#staleDeliveryCaptures(input: PostCaptureReconciliation): {
+		readonly rows: readonly MemoryIntentDbRow[];
+		readonly legacy: boolean;
+	} {
+		const linked = new Map<string, MemoryIntentDbRow>();
 		const primary = this.get(input.primaryIntentId);
-		if (primary?.kind === "daily_capture") linked.add(primary.id);
-		const candidates = new Map<string, MemoryIntentDbRow>();
-		if (input.matchesSanitized) {
-			// A redacted or already-clean context can hide the raw pre-sanitized
-			// prose, so inspect post-era daily captures for a sanitized match.
-			const all = this.#db
-				.prepare(
-					"SELECT id, kind, payload_json, state, attempts, quarantine_reason, created_at, updated_at FROM memory_intents WHERE kind = 'daily_capture' AND instr(payload_json, ?) > 0",
-				)
-				.all(POST_CAPTURE_USER_PREFIX) as MemoryIntentDbRow[];
-			for (const row of all) candidates.set(row.id, row);
-		} else {
-			for (const row of this.#deliveryCaptureCandidates(input.deliveryId, undefined)) candidates.set(row.id, row);
-			for (const text of input.texts) {
-				if (typeof text !== "string" || text.length === 0) continue;
-				for (const row of this.#deliveryCaptureCandidates(input.deliveryId, text)) candidates.set(row.id, row);
-			}
-		}
+		if (primary?.kind === "daily_capture") linked.set(primary.id, primary);
 		const legacyMatches: MemoryIntentDbRow[] = [];
-		for (const row of candidates.values()) {
-			if (row.id === input.primaryIntentId) continue;
-			const payload = parseCapturePayload(row.payload_json);
-			if (!payload) continue;
+		for (const candidate of input.captures) {
+			if (candidate.id === input.primaryIntentId) continue;
+			const candidatePayload = parseCapturePayload(candidate.payload_json);
+			const unlinked = candidatePayload?.deliveryId === undefined;
+			if (!unlinked && candidatePayload.deliveryId !== input.deliveryId) continue;
+			if (unlinked && !(candidatePayload?.replyText !== undefined && input.isStale(candidatePayload.replyText)))
+				continue;
+			// The batch snapshot can predate a link made earlier in this transaction.
+			const row = this.get(candidate.id);
+			const payload = row && parseCapturePayload(row.payload_json);
+			if (!row || !payload) continue;
 			if (payload.deliveryId === input.deliveryId) {
-				linked.add(row.id);
+				linked.set(row.id, row);
 				continue;
 			}
 			// Already owned by another delivery: never steal its capture.
 			if (payload.deliveryId !== undefined) continue;
 			if (payload.userText === undefined || !payload.userText.startsWith(POST_CAPTURE_USER_PREFIX)) continue;
 			if (captureOriginKey(payload.originRefJson) !== input.originKey) continue;
-			const replyText = payload.replyText;
-			if (replyText === undefined || replyText === input.sanitizedText) continue;
-			const exact = input.texts.some((text) => text !== undefined && text === replyText);
-			const sanitizedMatch = input.matchesSanitized?.(replyText) === true;
-			if (!exact && !sanitizedMatch) continue;
+			if (payload.replyText === undefined || !input.matchesPost(payload.replyText)) continue;
 			legacyMatches.push(row);
 		}
-		return { linked, legacyMatches };
+		if (linked.size === 0) return { rows: legacyMatches, legacy: true };
+		return {
+			rows: [...linked.values()].filter((row) => {
+				const replyText = parseCapturePayload(row.payload_json)?.replyText;
+				return replyText !== undefined && input.isStale(replyText);
+			}),
+			legacy: false,
+		};
 	}
 
-	#matchedCaptureIds(input: {
-		readonly deliveryId: string;
-		readonly primaryIntentId: string;
-		readonly originKey: string;
-		readonly texts: readonly (string | undefined)[];
-		readonly sanitizedText: string;
-		readonly matchesSanitized?: (replyText: string) => boolean;
-	}): Set<string> {
-		const { linked, legacyMatches } = this.#deliveryCaptureMatches(input);
-		// A delivery with its own capture must not claim an identical one from another post.
-		if (linked.size === 0) for (const match of legacyMatches) linked.add(match.id);
-		return linked;
-	}
-
-	/** Read-only check used to avoid a write transaction when projections are clean. */
-	deliveryCapturesNeedReconciliation(input: {
-		readonly deliveryId: string;
-		readonly primaryIntentId: string;
-		readonly originKey: string;
-		readonly texts: readonly (string | undefined)[];
-		readonly sanitizedText: string;
-		readonly matchesSanitized?: (replyText: string) => boolean;
-	}): boolean {
-		for (const id of this.#matchedCaptureIds(input)) {
-			const row = this.get(id);
-			if (!row || row.kind !== "daily_capture") continue;
-			const payload = parseCapturePayload(row.payload_json);
-			if (payload?.replyText === input.sanitizedText) continue;
-			if (row.state === "quarantined") {
-				if (
-					!isSuppressedDeliveryReason(row.quarantine_reason) ||
-					!row.quarantine_reason?.endsWith(SUPPRESSED_DELIVERY_REVOKED_SUFFIX)
-				)
-					return true;
-				continue;
-			}
-			return true;
-		}
-		return false;
+	/** Read-only check used to avoid a write transaction when captures are clean. */
+	deliveryCapturesNeedReconciliation(input: PostCaptureReconciliation): boolean {
+		return this.#staleDeliveryCaptures(input).rows.some(
+			(row) => !(row.state === "quarantined" && isRevokedDeliveryReason(row.quarantine_reason)),
+		);
 	}
 
 	/**
-	 * Revoke linked daily captures that still carry pre-sanitized cross-post
-	 * text while leaving captures already matching the sanitized payload alone.
-	 * Legacy random-ID captures are matched by any persisted candidate text or,
-	 * when a redacted/clean context hides the original prose, by re-sanitizing
-	 * the capture's reply text. Returns true when a capture still needs corpus
-	 * revocation.
+	 * Revoke this delivery's daily captures that still carry suppressed prose and
+	 * leave every other capture alone. Returns true when a capture still needs
+	 * corpus revocation.
 	 */
-	reconcileDeliveryCaptures(
-		tx: WriteTx,
-		input: {
-			readonly deliveryId: string;
-			readonly primaryIntentId: string;
-			readonly originKey: string;
-			readonly texts: readonly (string | undefined)[];
-			readonly sanitizedText: string;
-			readonly matchesSanitized?: (replyText: string) => boolean;
-		},
-	): boolean {
-		const { linked, legacyMatches } = this.#deliveryCaptureMatches(input);
-		if (linked.size === 0 && legacyMatches.length === 1) {
-			const match = legacyMatches[0]!;
-			const payload = parseCapturePayload(match.payload_json);
-			if (payload) {
-				this.#db
-					.prepare("UPDATE memory_intents SET payload_json = ?, updated_at = ? WHERE id = ?")
-					.run(
-						tx,
-						JSON.stringify({ ...payload.raw, deliveryId: input.deliveryId }),
-						new Date().toISOString(),
-						match.id,
-					);
-			}
+	reconcileDeliveryCaptures(tx: WriteTx, input: PostCaptureReconciliation): boolean {
+		const { rows, legacy } = this.#staleDeliveryCaptures(input);
+		if (legacy && rows.length === 1) {
+			const match = rows[0]!;
+			this.#db
+				.prepare("UPDATE memory_intents SET payload_json = ?, updated_at = ? WHERE id = ?")
+				.run(
+					tx,
+					JSON.stringify({ ...parseCapturePayload(match.payload_json)?.raw, deliveryId: input.deliveryId }),
+					new Date().toISOString(),
+					match.id,
+				);
 		}
-		if (linked.size === 0) for (const match of legacyMatches) linked.add(match.id);
 		let revoked = false;
-		for (const id of linked) {
-			const row = this.get(id);
-			if (!row || row.kind !== "daily_capture") continue;
-			const payload = parseCapturePayload(row.payload_json);
-			if (payload?.replyText === input.sanitizedText) continue;
+		for (const row of rows) {
 			if (row.state === "quarantined" && isSuppressedDeliveryReason(row.quarantine_reason)) {
-				if (!row.quarantine_reason?.endsWith(SUPPRESSED_DELIVERY_REVOKED_SUFFIX)) revoked = true;
+				if (!isRevokedDeliveryReason(row.quarantine_reason)) revoked = true;
 				continue;
 			}
-			this.suppressDeliveryCapture(tx, id, input.deliveryId);
+			this.suppressDeliveryCapture(tx, row.id, input.deliveryId);
 			revoked = true;
 		}
 		return revoked;

@@ -10,7 +10,7 @@ import {
 	type ReactionRef,
 } from "@gajae-gateway/protocol";
 import type { DeliveryRow, ExpiredDeliveryRow, LedgerOutcome } from "../store/groups/outbox";
-import type { Store } from "../store/store";
+import type { PostProjectionInput, Store } from "../store/store";
 import type { WriteTx } from "../store/tx";
 import { reclassifyLegacyWorkReportText } from "../work-output";
 
@@ -136,14 +136,6 @@ function revalidateLegacyPayload(payload: ChatMessagePayload): ChatMessagePayloa
 interface RevalidatedDelivery {
 	readonly row: DeliveryRow;
 	readonly payload: ChatMessagePayload;
-}
-
-interface PostProjection {
-	readonly row: DeliveryRow;
-	readonly previousText: string | undefined;
-	readonly sanitizedText: string;
-	readonly contextBody: string;
-	readonly matchesSanitized: (replyText: string) => boolean;
 }
 
 export class DeliveryService {
@@ -463,7 +455,8 @@ export class DeliveryService {
 		const deliverable: RevalidatedDelivery[] = [];
 		const silent: DeliveryRow[] = [];
 		const rewrites: { readonly row: DeliveryRow; readonly payloadJson: string }[] = [];
-		const postProjections: PostProjection[] = [];
+		const postProjections: PostProjectionInput[] = [];
+		let captures: PostProjectionInput["captures"] | undefined;
 		for (const row of rows) {
 			let payload = JSON.parse(row.payloadJson) as ChatMessagePayload;
 			const previousText = typeof payload.text === "string" ? payload.text : undefined;
@@ -503,17 +496,19 @@ export class DeliveryService {
 			}
 			if (revalidated !== payload) changed = true;
 			deliverable.push({ row, payload: revalidated });
-			if (changed) rewrites.push({ row, payloadJson: JSON.stringify(revalidated) });
-			const projection = this.#postProjection(row, revalidated, previousText);
-			if (projection && (changed || this.#projectionNeedsRepair(projection))) postProjections.push(projection);
+			if (!changed) continue;
+			rewrites.push({ row, payloadJson: JSON.stringify(revalidated) });
+			if (!isPostDeliveryId(row.deliveryId)) continue;
+			captures ??= this.#store.memory.postCaptures();
+			postProjections.push(this.#postProjection(row, revalidated, previousText, captures));
 		}
-		if (silent.length > 0 || rewrites.length > 0 || postProjections.length > 0) {
+		if (silent.length > 0 || rewrites.length > 0) {
 			const revokedPosts: string[] = [];
 			this.#store.transaction((tx) => {
 				for (const rewrite of rewrites)
 					this.#store.outbox.updateRevalidatedPayload(tx, rewrite.row.deliveryId, rewrite.payloadJson);
 				for (const projection of postProjections) {
-					if (this.#reconcileProjection(tx, projection)) revokedPosts.push(projection.row.deliveryId);
+					if (this.#store.reconcilePostProjection(tx, projection)) revokedPosts.push(projection.deliveryId);
 				}
 				for (const row of silent) this.#store.suppressSilentDelivery(tx, row.deliveryId);
 			});
@@ -526,35 +521,32 @@ export class DeliveryService {
 	}
 
 	/**
-	 * One-time repair for settled cross-post rows whose payload was already
-	 * sanitized by an earlier build while their context/capture projections kept
-	 * the suppressed prose. Later sweeps only revalidate undelivered rows.
+	 * One-time repair for cross-post rows whose payload was already sanitized by
+	 * an earlier build while their context/capture projections kept the
+	 * suppressed prose. Rows with unsanitized text are left alone: undelivered
+	 * ones are revalidated by the sweep, and settled ones were really delivered.
 	 */
 	repairSettledPostProjections(): void {
 		if (this.#settledPostProjectionsRepaired) return;
-		const projections: PostProjection[] = [];
+		const projections: PostProjectionInput[] = [];
+		let captures: PostProjectionInput["captures"] | undefined;
 		for (const row of this.#store.outbox.postRows()) {
-			if (row.state !== "confirmed" && row.state !== "expired") continue;
 			let payload: ChatMessagePayload;
 			try {
 				payload = JSON.parse(row.payloadJson) as ChatMessagePayload;
 			} catch {
 				continue;
 			}
-			if (typeof payload.text !== "string") continue;
-			const revalidated = revalidateLegacyPayload(payload);
-			if (revalidated === undefined || typeof revalidated.text !== "string") continue;
-			// Settled rows that still carry unsanitized text were delivered under the
-			// old policy; repair only rows the previous sanitizer already rewrote.
-			if (revalidated.text !== payload.text) continue;
-			const projection = this.#postProjection(row, revalidated, undefined);
-			if (projection && this.#projectionNeedsRepair(projection)) projections.push(projection);
+			if (typeof payload.text !== "string" || revalidateLegacyPayload(payload) !== payload) continue;
+			captures ??= this.#store.memory.postCaptures();
+			const projection = this.#postProjection(row, payload, undefined, captures);
+			if (this.#store.postProjectionNeedsRepair(projection)) projections.push(projection);
 		}
 		if (projections.length > 0) {
 			const revoked: string[] = [];
 			this.#store.transaction((tx) => {
 				for (const projection of projections) {
-					if (this.#reconcileProjection(tx, projection)) revoked.push(projection.row.deliveryId);
+					if (this.#store.reconcilePostProjection(tx, projection)) revoked.push(projection.deliveryId);
 				}
 			});
 			if (revoked.length > 0) this.#onPostSuppressed?.(revoked);
@@ -566,37 +558,20 @@ export class DeliveryService {
 		row: DeliveryRow,
 		payload: ChatMessagePayload,
 		previousText: string | undefined,
-	): PostProjection | undefined {
-		if (!isPostDeliveryId(row.deliveryId) || typeof payload.text !== "string") return undefined;
-		const sanitizedText = payload.text;
+		captures: PostProjectionInput["captures"],
+	): PostProjectionInput {
+		const sanitize = (text: string) => revalidateLegacyPayload({ ...payload, text })?.text;
+		const previousBodies =
+			previousText === undefined || previousText === payload.text
+				? []
+				: [previousText, this.#redactContext(previousText)];
 		return {
-			row,
-			previousText,
-			sanitizedText,
-			contextBody: this.#redactContext(sanitizedText),
-			matchesSanitized: (replyText) => {
-				const sanitized = revalidateLegacyPayload({ ...payload, text: replyText });
-				return sanitized !== undefined && sanitized.text === sanitizedText;
-			},
+			deliveryId: row.deliveryId,
+			originKey: row.originKey,
+			contextBody: this.#redactContext(payload.text),
+			captures,
+			isStale: (text) => previousBodies.includes(text) || sanitize(text) !== text,
+			matchesPost: (text) => text === previousText || sanitize(text) === payload.text,
 		};
-	}
-
-	#projectionInput(projection: PostProjection) {
-		return {
-			deliveryId: projection.row.deliveryId,
-			originKey: projection.row.originKey,
-			previousText: projection.previousText,
-			sanitizedText: projection.sanitizedText,
-			contextBody: projection.contextBody,
-			matchesSanitized: projection.matchesSanitized,
-		};
-	}
-
-	#projectionNeedsRepair(projection: PostProjection): boolean {
-		return this.#store.postProjectionNeedsRepair(this.#projectionInput(projection));
-	}
-
-	#reconcileProjection(tx: WriteTx, projection: PostProjection): boolean {
-		return this.#store.reconcilePostProjection(tx, this.#projectionInput(projection));
 	}
 }
