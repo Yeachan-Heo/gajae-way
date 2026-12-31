@@ -2223,6 +2223,24 @@ function monitorOperatorAuthority(connection: Connection, database: Store): bool
 	return connection.operatorAuthenticated === true;
 }
 
+function monitorDirectOperatorAuthority(connection: Connection): boolean {
+	if (connection.adapterDeclared === true) return false;
+	if (connection.sessionPrincipal !== undefined || connection.sessionTokenDeclared === true) return false;
+	return connection.operatorAuthenticated === true;
+}
+
+function monitorOwnerOrDirectOperatorAuthority(connection: Connection, database: Store, runtime: Runtime): boolean {
+	if (connection.adapterDeclared === true) return false;
+	const principal = connection.sessionPrincipal;
+	if (principal === undefined && connection.sessionTokenDeclared === true) return false;
+	if (principal !== undefined) {
+		if (!sessionPrincipalCurrent(principal, database)) return false;
+		const owner = runtime.config.ownerTarget?.origin;
+		return owner !== undefined && principal.originKey === originKey(owner);
+	}
+	return monitorDirectOperatorAuthority(connection);
+}
+
 function workDisposeConnection(connection: Connection): WorkDisposeConnection {
 	return {
 		...(connection.sessionPrincipal === undefined ? {} : { principal: connection.sessionPrincipal }),
@@ -2236,6 +2254,30 @@ function monitorRepoFollowupParams(name: unknown, eventTypes: unknown): boolean 
 	const specName = typeof name === "string" ? name : "";
 	const types = Array.isArray(eventTypes) ? eventTypes.filter((item): item is string => typeof item === "string") : [];
 	return monitorRepoFollowupTokens(specName, types).length > 0;
+}
+
+function monitorDisposalAuthorityForUpdate(
+	target:
+		| {
+				readonly name: string;
+				readonly eventTypes: readonly string[];
+				readonly canonicalRepository?: string;
+		  }
+		| undefined,
+	prospectiveName: unknown,
+	prospectiveEventTypes: unknown,
+): boolean {
+	if (target === undefined) return false;
+	if (monitorHasRepositoryDisposalAuthority(target)) return true;
+	const specName = typeof prospectiveName === "string" ? prospectiveName : "";
+	const types = Array.isArray(prospectiveEventTypes)
+		? prospectiveEventTypes.filter((item): item is string => typeof item === "string")
+		: [];
+	return monitorHasRepositoryDisposalAuthority({
+		name: specName,
+		eventTypes: types,
+		canonicalRepository: target.canonicalRepository,
+	});
 }
 
 function assertMonitorOperatorAuthority(connection: Connection, database: Store, verb: string): void {
@@ -3209,17 +3251,17 @@ async function handleRequest(
 						canonicalRepository?: unknown;
 				  }
 				| undefined;
-			if (connection.adapterDeclared && params?.continuousCoverage === true)
+			const operatorAuthority = monitorOperatorAuthority(connection, options.database);
+			const directOperatorAuthority = monitorDirectOperatorAuthority(connection);
+			if (params?.continuousCoverage === true && !directOperatorAuthority)
 				throw new ProtocolError(
 					"unauthorized",
-					"monitor.add with continuousCoverage is not available to adapter connections",
+					"monitor.add with continuousCoverage requires direct local operator authority",
 				);
-			const operatorAuthority = monitorOperatorAuthority(connection, options.database);
 			// Repository binding is stricter than ordinary operator verbs: a hosted
 			// session principal (even a current hosted session) can never bind
 			// canonicalRepository; only a server-verified direct local operator can.
-			const sessionPrincipal = connection.sessionPrincipal !== undefined || connection.sessionTokenDeclared === true;
-			const canonicalAuthority = operatorAuthority && !sessionPrincipal;
+			const canonicalAuthority = directOperatorAuthority;
 			if (!operatorAuthority && monitorRepoFollowupParams(params?.name, params?.eventTypes))
 				throw new ProtocolError("unauthorized", "repo-followup monitor.add requires operator authority");
 			if (
@@ -3260,16 +3302,16 @@ async function handleRequest(
 				  }
 				| undefined;
 			const has = (key: string) => params !== null && params !== undefined && Object.hasOwn(params, key);
-			const target = typeof params?.monitorId === "string" ? runtime.registry.get(params.monitorId) : undefined;
-			if (connection.adapterDeclared) {
-				const mutatesContinuous =
-					target?.continuousCoverage === true && (has("continuousCoverage") || has("trigger") || has("schedule"));
-				if (params?.continuousCoverage === true || mutatesContinuous)
-					throw new ProtocolError(
-						"unauthorized",
-						"monitor.update enabling continuous coverage or altering a continuous-coverage trigger is not available to adapter connections",
-					);
-			}
+			const target =
+				typeof params?.monitorId === "string" ? runtime.registry.updateAuthority(params.monitorId) : undefined;
+			const mutatesContinuous =
+				params?.continuousCoverage === true ||
+				(target?.continuousCoverage === true && (has("continuousCoverage") || has("trigger") || has("schedule")));
+			if (mutatesContinuous && !monitorDirectOperatorAuthority(connection))
+				throw new ProtocolError(
+					"unauthorized",
+					"monitor.update enabling continuous coverage or altering a continuous-coverage trigger requires direct local operator authority",
+				);
 			const operatorAuthority = monitorOperatorAuthority(connection, options.database);
 			const prospectiveName = has("name") ? params?.name : target?.name;
 			const prospectiveEventTypes = has("eventTypes") ? params?.eventTypes : target?.eventTypes;
@@ -3279,6 +3321,14 @@ async function handleRequest(
 					monitorRepoFollowupParams(prospectiveName, prospectiveEventTypes))
 			)
 				throw new ProtocolError("unauthorized", "repo-followup monitor.update requires operator authority");
+			if (
+				monitorDisposalAuthorityForUpdate(target, prospectiveName, prospectiveEventTypes) &&
+				!monitorOwnerOrDirectOperatorAuthority(connection, options.database, runtime)
+			)
+				throw new ProtocolError(
+					"unauthorized",
+					"repository-disposal monitor.update requires the owner operator or direct local operator authority",
+				);
 			try {
 				const monitor = runtime.registry.update(request.params as never);
 				if (!monitor) throw new Error("unknown monitorId");
@@ -3382,10 +3432,13 @@ async function handleRequest(
 					"unauthorized",
 					"monitor.test is not available to adapter connections for continuous-coverage monitors",
 				);
-			if (monitorHasRepositoryDisposalAuthority(monitor) && !monitorOperatorAuthority(connection, options.database))
+			if (
+				monitorHasRepositoryDisposalAuthority(monitor) &&
+				!monitorOwnerOrDirectOperatorAuthority(connection, options.database, runtime)
+			)
 				throw new ProtocolError(
 					"unauthorized",
-					"monitor.test for a repository-disposal monitor requires operator authority",
+					"monitor.test for a repository-disposal monitor requires the owner operator or direct local operator authority",
 				);
 			if (
 				typeof params.payload === "object" &&
