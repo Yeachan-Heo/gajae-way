@@ -144,8 +144,8 @@ const REPORT_NO_TEXT = "lane ended with no text";
 function splitReportFactsSuffix(body: string): { readonly content: string; readonly suffix: string } {
 	let end = body.length;
 	const peel = (pattern: RegExp): boolean => {
-		const match = pattern.exec(body.slice(0, end));
-		if (!match) return false;
+		const match = body.slice(0, end).match(pattern);
+		if (match?.index === undefined) return false;
 		// A suffix token is separated from the report content by whitespace;
 		// a token at the very start of the body is content, not a suffix.
 		const separator = match[1] ?? "";
@@ -191,7 +191,7 @@ export function reclassifyLegacyWorkReportText(
 		}
 	}
 	if (suffix !== "" && !suffixValidated) {
-		const completion = REPORT_COMPLETION_SUFFIX.exec(suffix)?.[2];
+		const completion = suffix.match(REPORT_COMPLETION_SUFFIX)?.[2];
 		// Without source-byte validation only the fixed completion token is
 		// trusted; fact-shaped tokens may be raw silent worker prose.
 		suffix = completion ? ` ${completion}` : "";
