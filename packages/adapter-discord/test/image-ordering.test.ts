@@ -4690,6 +4690,212 @@ test("both declined dispositions full keeps decline across gateway restore and p
 	}
 }, 15_000);
 
+test("both declined dispositions full keeps retryable intent when cursor is unavailable and retries later", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-declined-cursor-unavailable-"));
+	const held = holdRetryTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "declined-cursor-unavailable";
+	const now = Date.now();
+	// Older than the 24h bootstrap window so recovery replays it without a watermark,
+	// while still inside the 30d replay horizon where a declined fence matters.
+	const id = snowflakeFromTimestamp(now - 2 * 24 * 60 * 60 * 1000);
+	const message = {
+		id,
+		content: "look at this",
+		author: { id: "human", username: "human", bot: false },
+		channel: { id: channelId, name: "general", isDMBased: () => false },
+		mentions: { has: () => false },
+		attachments: [{ name: "photo.png", contentType: "image/png", url: "https://cdn.discordapp.com/photo.png" }],
+	};
+	const fences = Array.from({ length: 2_000 }, (_, index) => ({
+		messageId: snowflakeFromTimestamp(now - 180_000 - (2_000 - index)),
+		channelId,
+		completed: true,
+		completedAt: now,
+		declined: true,
+	}));
+	const fallbacks = Array.from({ length: 2_000 }, (_, index) => ({
+		messageId: snowflakeFromTimestamp(now - 240_000 - (2_000 - index)),
+		channelId,
+		completed: true,
+		completedAt: now,
+		declined: true,
+		contextOnly: true,
+	}));
+	const placeholder = {
+		messageId: id,
+		channelId,
+		createdAt: now,
+		sourceIdentity: imageSourceIdentity(message as never),
+		sourceText: message.content,
+		preflight: "pending",
+	};
+	const requests: Array<{ verb: string; params: any }> = [];
+	try {
+		// Preflight-pending rows are admitted despite both declined pools being full.
+		await writeFile(outboxPath, JSON.stringify([...fences, ...fallbacks, placeholder]));
+		// An unreadable cursor store makes markDeclined return unavailable.
+		await mkdir(cursorPath);
+		const channel = {
+			messages: {
+				fetch: async (query: unknown) => {
+					const single = singleFetchId(query);
+					if (single !== undefined) return single === id ? message : undefined;
+					return [];
+				},
+			},
+		};
+		const adapter = gateway(
+			cursorPath,
+			async () => channel,
+			requests,
+			{ [channelId]: { engagement: "open" } },
+			async (verb) => {
+				if (verb === "gateway.status") return { database: { identity: "test-db" } };
+				return { engaged: false, turnId: null };
+			},
+			async () => ({ images: [image], notice: "" }),
+			true,
+			"unused-socket",
+			async () => {},
+			async () => ({ engaged: false }),
+		);
+		// The active recovery pass is allowed to run without cursors (unlike live dispatch).
+		await bounded(adapter.recoverMissedMessages());
+		await adapter.cursorsFlushed;
+		expect(requests.filter((entry) => entry.verb === "chat.send")).toHaveLength(0);
+		let rows = JSON.parse(await readFile(outboxPath, "utf8")) as Array<Record<string, unknown>>;
+		expect(rows).toHaveLength(4_001);
+		const retained = rows.find((row) => row.messageId === id);
+		expect(retained).toMatchObject({ preflight: "pending", failureAt: expect.any(Number) });
+		expect(retained?.completed).toBeUndefined();
+		expect(retained?.declined).toBeUndefined();
+
+		// Once the cursor store is repaired the retained intent settles with a durable
+		// declined acknowledgement and only then acknowledges the message.
+		await rm(cursorPath, { recursive: true, force: true });
+		await saveRecoveryCursors(cursorPath, {
+			...emptyCursors(),
+			recoveredThrough: { [channelId]: snowflakeFromTimestamp(now - 60_000) },
+		});
+		await bounded(adapter.recoverMissedMessages());
+		await adapter.cursorsFlushed;
+		const sends = requests.filter((entry) => entry.verb === "chat.send");
+		expect(sends).toHaveLength(1);
+		expect(sends[0]?.params).toMatchObject({ messageId: id, engagement: { contextOnly: true } });
+		rows = JSON.parse(await readFile(outboxPath, "utf8")) as Array<Record<string, unknown>>;
+		expect(rows).toHaveLength(4_000);
+		expect(rows.find((row) => row.messageId === id)).toBeUndefined();
+		expect((await loadRecoveryCursors(cursorPath)).acknowledged[id]).toMatchObject({ declined: true });
+	} finally {
+		held.cleanup();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 15_000);
+
+test("both declined dispositions full keeps retryable intent when cursor flush fails and retries later", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-declined-cursor-flush-"));
+	const held = holdRetryTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "declined-cursor-flush";
+	const now = Date.now();
+	const id = snowflakeFromTimestamp(now - 60_000);
+	const message = {
+		id,
+		content: "look at this",
+		author: { id: "human", username: "human", bot: false },
+		channel: { id: channelId, name: "general", isDMBased: () => false },
+		mentions: { has: () => false },
+		attachments: [{ name: "photo.png", contentType: "image/png", url: "https://cdn.discordapp.com/photo.png" }],
+	};
+	const fences = Array.from({ length: 2_000 }, (_, index) => ({
+		messageId: snowflakeFromTimestamp(now - 180_000 - (2_000 - index)),
+		channelId,
+		completed: true,
+		completedAt: now,
+		declined: true,
+	}));
+	const fallbacks = Array.from({ length: 2_000 }, (_, index) => ({
+		messageId: snowflakeFromTimestamp(now - 240_000 - (2_000 - index)),
+		channelId,
+		completed: true,
+		completedAt: now,
+		declined: true,
+		contextOnly: true,
+	}));
+	const requests: Array<{ verb: string; params: any }> = [];
+	let failDeclinedSave = true;
+	let declinedSaveFailures = 0;
+	try {
+		await writeFile(outboxPath, JSON.stringify([...fences, ...fallbacks]));
+		await saveRecoveryCursors(cursorPath, {
+			...emptyCursors(),
+			recoveredThrough: { [channelId]: snowflakeFromTimestamp(now - 90_000) },
+		});
+		const adapter = gateway(
+			cursorPath,
+			async () => ({ messages: { fetch: async () => [] } }),
+			requests,
+			{ [channelId]: { engagement: "open" } },
+			async () => ({ engaged: false, turnId: null }),
+			async () => ({ images: [image], notice: "" }),
+			true,
+			"unused-socket",
+			async () => {},
+			async () => ({ engaged: false }),
+			async (path, state) => {
+				if (failDeclinedSave && state.acknowledged[id]?.declined === true) {
+					declinedSaveFailures++;
+					throw Object.assign(new Error("EIO: cursor save failed"), { code: "EIO" });
+				}
+				await saveRecoveryCursors(path, state);
+			},
+		);
+		const engagement = decideInbound(message as never, bot, {});
+		expect(engagement).toBeDefined();
+		expect(await bounded(adapter.processImage(message as never, engagement!))).toBe("unavailable");
+		await adapter.cursorsFlushed;
+		expect(declinedSaveFailures).toBe(1);
+		expect(requests.filter((entry) => entry.verb === "chat.send")).toHaveLength(0);
+		let rows = JSON.parse(await readFile(outboxPath, "utf8")) as Array<Record<string, unknown>>;
+		expect(rows).toHaveLength(4_001);
+		const placeholder = rows.find((row) => row.messageId === id);
+		expect(placeholder).toMatchObject({ preflight: "pending", failureAt: expect.any(Number) });
+		expect(placeholder?.completed).toBeUndefined();
+		expect(placeholder?.declined).toBeUndefined();
+		expect((await loadRecoveryCursors(cursorPath)).acknowledged[id]).toBeUndefined();
+
+		// The decline now exists in memory only. A retry or recovery pass that sees it
+		// while saves still fail must not treat it as durable evidence.
+		expect(await bounded(adapter.processImage(message as never, engagement!))).toBe("unavailable");
+		await bounded(adapter.recoverMissedMessages());
+		await adapter.cursorsFlushed;
+		expect(declinedSaveFailures).toBeGreaterThan(1);
+		expect(requests.filter((entry) => entry.verb === "chat.send")).toHaveLength(0);
+		rows = JSON.parse(await readFile(outboxPath, "utf8")) as Array<Record<string, unknown>>;
+		expect(rows).toHaveLength(4_001);
+		expect(rows.find((row) => row.messageId === id)).toMatchObject({ preflight: "pending" });
+		expect((await loadRecoveryCursors(cursorPath)).acknowledged[id]).toBeUndefined();
+
+		// A later retry persists the declined acknowledgement before acknowledging.
+		failDeclinedSave = false;
+		expect(await bounded(adapter.processImage(message as never, engagement!))).toBe("acked");
+		await adapter.cursorsFlushed;
+		const sends = requests.filter((entry) => entry.verb === "chat.send");
+		expect(sends).toHaveLength(1);
+		expect(sends[0]?.params).toMatchObject({ messageId: id, engagement: { contextOnly: true } });
+		rows = JSON.parse(await readFile(outboxPath, "utf8")) as Array<Record<string, unknown>>;
+		expect(rows).toHaveLength(4_000);
+		expect(rows.find((row) => row.messageId === id)).toBeUndefined();
+		expect((await loadRecoveryCursors(cursorPath)).acknowledged[id]).toMatchObject({ declined: true });
+	} finally {
+		held.cleanup();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 15_000);
+
 test("a failed final decline completion survives gateway restore without creating a turn", async () => {
 	const home = await mkdtemp(join(tmpdir(), "discord-image-declined-completion-restore-"));
 	const held = holdRetryTimers();

@@ -3430,19 +3430,24 @@ export class ReconnectingGateway {
 			await this.cursorsFlushed;
 			if (!persisted) {
 				const fallbackOrigin = disposition?.origin ?? sourceOrigin;
-				if (this.markDeclined(message.id, sourceOrigin) === "bounded") {
-					// Both outbox pools and the bounded cursor overflow are full. Keep the
-					// retryable intent in storage and backpressure context-only ingestion
-					// instead of acknowledging without a durable fence.
+				const marked = this.markDeclined(message.id, sourceOrigin);
+				const durableDecline =
+					marked === "expired" || (marked === "recorded" && (await this.hasDurableDeclinedAcknowledgement(message.id)));
+				if (!durableDecline) {
+					// Both outbox pools are full and the cursor could not durably confirm the
+					// declined fence. Keep the retryable intent in storage and backpressure
+					// context-only ingestion instead of acknowledging without a durable fence.
 					console.warn(
-						`Discord declined image overflow bound reached message=${message.id} channel=${channelId}; keeping retryable intent for later ingestion.`,
+						marked === "bounded"
+							? `Discord declined image overflow bound reached message=${message.id} channel=${channelId}; keeping retryable intent for later ingestion.`
+							: `Discord declined image durable fence unavailable message=${message.id} channel=${channelId} (${marked}); keeping retryable intent for later ingestion.`,
 					);
 					const retryEntry = entry ?? disposition;
 					if (retryEntry && retryEntry.completed !== true && retryEntry.terminal !== true)
 						return await this.deferImageFailure(retryEntry);
 					return "unavailable";
 				}
-				await this.cursorsFlushed;
+				if (marked === "expired") await this.cursorsFlushed;
 				const recorded = await this.recordDeclinedImageContext(message, fallbackOrigin, engagement);
 				if (recorded === "accepted") {
 					return await this.completeAcceptedImage(entry ?? disposition, message, sourceOrigin, channelId);
@@ -7344,12 +7349,23 @@ export class ReconnectingGateway {
 		const next = recordDeclinedAcknowledged(base, messageId, acceptedOrigin);
 		if (next === base) {
 			if (base !== current) this.persist(base);
+			else if (base.acknowledged[messageId]?.declined === true && this.#cursorSaveFault) this.persist(base);
 			return base.acknowledged[messageId]?.declined === true ? "recorded" : "bounded";
 		}
 		if (next !== current) this.persist(next);
 		if (next.acknowledged[messageId]?.declined === true) return "recorded";
 		// The id aged out of the replay horizon before persistence; no durable fence is needed.
 		return "expired";
+	}
+
+	/**
+	 * True only when the declined acknowledgement is present and its cursor save succeeded.
+	 * Awaiting the save chain alone is not enough: a save failure is caught and swallowed.
+	 */
+	private async hasDurableDeclinedAcknowledgement(messageId: string): Promise<boolean> {
+		if (this.#cursors?.acknowledged[messageId]?.declined !== true) return false;
+		await this.cursorsFlushed;
+		return !this.#cursorSaveFault && this.#cursors?.acknowledged[messageId]?.declined === true;
 	}
 
 	/**
