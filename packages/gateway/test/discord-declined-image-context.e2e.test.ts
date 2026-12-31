@@ -338,10 +338,10 @@ test("accepted inbound evidence excludes context-only and declined ids", async (
 				body: "context only",
 			});
 			database.inbox.enqueue(tx, {
-				messageId: "declined-record",
+				messageId: "conflict-record",
 				originKey: ORIGIN_KEY,
 				originRefJson,
-				body: "declined",
+				body: "accepted then context-only conflict",
 			});
 			database.inbox.enqueue(tx, {
 				messageId: "lane-report-record",
@@ -351,23 +351,111 @@ test("accepted inbound evidence excludes context-only and declined ids", async (
 				source: "lane_report",
 			});
 		});
-		database.inbox.recordChatDeclinedReceipt("discord", "declined-record", ORIGIN_KEY);
 		database.core.metaSet("discord-swept:swept-record", ORIGIN_KEY);
+		database.inbox.recordChatDeclinedReceipt("discord", "declined-record", ORIGIN_KEY);
+		database.inbox.recordChatDeclinedReceipt("discord", "conflict-record", ORIGIN_KEY);
+		database.inbox.recordChatDeclinedReceipt("discord", "swept-record", ORIGIN_KEY);
+		expect(database.inbox.chatDeclinedReceipt("discord", "conflict-record")).toBeUndefined();
+		expect(database.inbox.chatDeclinedReceipt("discord", "swept-record")).toBeUndefined();
 		const candidates = [
 			"context-only-record",
 			"accepted-record",
+			"conflict-record",
 			"declined-record",
 			"lane-report-record",
 			"swept-record",
 			"missing-record",
 		];
 		expect(database.inbox.inboundEvidence("discord", candidates)).toEqual({
-			acceptedMessageIds: ["accepted-record", "swept-record"],
+			acceptedMessageIds: ["accepted-record", "conflict-record", "swept-record"],
 			declinedMessageIds: ["declined-record"],
 		});
 	} finally {
 		database.close();
 	}
+});
+
+test("base-era accepted image identity outranks a post-upgrade decline policy", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-accepted-image-decline-policy-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		channels: { "chan-1": { engagement: "mention-open" } },
+		dmPolicy: "open",
+	};
+	const database = await Store.open(config.dbPath);
+	const turns: string[] = [];
+	const sessionPort = sessionPortFromScript({
+		bind: async (originKey, epoch) => `session-${originKey}-${epoch}`,
+		respond: async (_session, text) => {
+			turns.push(text);
+			return "acknowledged";
+		},
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	client = await GajaewayClient.connectSocket(config.socketPath, { adapterPlatform: "discord" });
+	const origin = { platform: "discord", kind: "channel", conversationId: "chan-1" } as const;
+	const messageId = snowflakeFromTimestamp(Date.now() - 60_000);
+	// Base gateway persisted the accepted inbound row before responding; the crash
+	// happened before the adapter received its acknowledgement.
+	database.transaction((tx) => {
+		database.inbox.enqueue(tx, {
+			messageId,
+			originKey: ORIGIN_KEY,
+			originRefJson: JSON.stringify(origin),
+			body: "look at this screenshot",
+			imagesJson: JSON.stringify([{ data: "base-era-image", mimeType: "image/jpeg" }]),
+		});
+	});
+	const engagement = { mentioned: false, group: true, authorId: "human-1", authorName: "alice" };
+	const preflight = await client.request("chat.preflight", { origin, messageId, engagement });
+	expect(preflight).toEqual({ engaged: true, duplicate: true });
+	// Context-only ingestion must not write a declined receipt over accepted identity.
+	const contextOnly = await client.request("chat.send", {
+		origin,
+		messageId,
+		text: "look at this screenshot",
+		engagement: { ...engagement, contextOnly: true },
+	});
+	expect(contextOnly).toEqual({ turnId: null, engaged: false, duplicate: true });
+	expect(database.inbox.chatDeclinedReceipt("discord", messageId)).toBeUndefined();
+	// A normal retry under the decline policy acknowledges the accepted duplicate,
+	// not a fresh decline.
+	const replay = await client.request("chat.send", {
+		origin,
+		messageId,
+		text: "look at this screenshot",
+		engagement,
+	});
+	expect(replay).toEqual({ turnId: null, engaged: true });
+	expect(database.inbox.chatDeclinedReceipt("discord", messageId)).toBeUndefined();
+	expect(database.inbox.messageExists(messageId)).toBe(true);
+	expect(turns).toEqual([]);
+	// Even a stale stored decline receipt (from a pre-fix context-only write) cannot
+	// supersede the accepted inbound row.
+	database.core.metaSet(
+		`chat-declined:discord:${messageId}`,
+		JSON.stringify({ originKey: ORIGIN_KEY, recordedAt: Date.now() }),
+	);
+	const conflictingPreflight = await client.request("chat.preflight", { origin, messageId, engagement });
+	expect(conflictingPreflight).toEqual({ engaged: true, duplicate: true });
+	const conflictingContext = await client.request("chat.send", {
+		origin,
+		messageId,
+		text: "look at this screenshot",
+		engagement: { ...engagement, contextOnly: true },
+	});
+	expect(conflictingContext).toEqual({ turnId: null, engaged: false, duplicate: true });
+	expect(database.inbox.inboundEvidence("discord", [messageId])).toEqual({
+		acceptedMessageIds: [messageId],
+		declinedMessageIds: [],
+	});
 });
 
 test("chat decline receipts are retained only within the history window", async () => {

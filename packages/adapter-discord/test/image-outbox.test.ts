@@ -1271,6 +1271,35 @@ describe("ImageOutbox", () => {
 		await outbox.invalidateCompleted(() => false);
 		expect(await new ImageOutbox(path).load()).toEqual([dm, guild]);
 	});
+
+	test("close rejects post-close writes without changing the journal", async () => {
+		const outbox = new ImageOutbox(path);
+		const existing: PendingImage = { messageId: recentSnowflake(1), channelId: "channel-1", preflight: "pending" };
+		const late: PendingImage = { messageId: recentSnowflake(2), channelId: "channel-1", preflight: "authorized" };
+		await outbox.put(existing);
+		await outbox.close();
+		await expect(outbox.put(late)).rejects.toThrow("closed");
+		await expect(outbox.remove(existing.messageId)).rejects.toThrow("closed");
+		expect(await new ImageOutbox(path).load()).toEqual([existing]);
+	});
+
+	test("close drains operations accepted before close before resolving", async () => {
+		const outbox = new ImageOutbox(path);
+		const entries: PendingImage[] = Array.from({ length: 8 }, (_, index) => ({
+			messageId: recentSnowflake(index + 1),
+			channelId: `channel-${index}`,
+			preflight: "pending",
+		}));
+		const writes = entries.map((entry) => outbox.put(entry));
+		const closing = outbox.close();
+		await Promise.all(writes);
+		await closing;
+		const loaded = await new ImageOutbox(path).load();
+		expect(loaded.map((entry) => entry.messageId).sort()).toEqual(entries.map((entry) => entry.messageId).sort());
+		await expect(
+			outbox.put({ messageId: recentSnowflake(99), channelId: "late", preflight: "pending" }),
+		).rejects.toThrow("closed");
+	});
 });
 
 test("a directory fsync EIO fails admission while an unsupported sync degrades", async () => {

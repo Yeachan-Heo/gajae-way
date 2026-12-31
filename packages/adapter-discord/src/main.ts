@@ -69,6 +69,7 @@ import {
 	IMAGE_REPLAY_RETENTION_MS,
 	ImageOutbox,
 	ImageOutboxCapacityError,
+	ImageOutboxClosedError,
 	imageReplayEvidence,
 	type PendingImage,
 } from "./image-outbox";
@@ -107,6 +108,7 @@ import {
 	type RecoveryDelivery,
 	type RecoveryFailureClass,
 	RecoveryGate,
+	recordAcceptedAcknowledged,
 	recordAcknowledged,
 	recordAttempt,
 	recordDeadLetter,
@@ -2228,7 +2230,12 @@ export async function handleSlashCommand(
 
 /** Outcome of one recovery send; every failure carries its classification. */
 export type RecoveredSendResult =
-	| { readonly verdict: "acked"; readonly engaged?: boolean; readonly turnId?: string | null }
+	| {
+			readonly verdict: "acked";
+			readonly engaged?: boolean;
+			readonly turnId?: string | null;
+			readonly duplicate?: boolean;
+	  }
 	| { readonly verdict: "duplicate" }
 	| {
 			readonly verdict: "unavailable";
@@ -2458,6 +2465,8 @@ export class ReconnectingGateway {
 	#loadedAcknowledged = false;
 	/** Unresolved legacy acknowledgements already reported to the operator in this process. */
 	readonly #loggedUnresolvedLegacyAcks = new Set<string>();
+	/** Persisted declined fences already checked against gateway evidence in this epoch. */
+	readonly #checkedDeclinedEvidence = new Set<string>();
 	#cursorFault: string | undefined;
 	#cursorSaves: Promise<void> = Promise.resolve();
 	#cursorSaveFault = false;
@@ -2472,6 +2481,7 @@ export class ReconnectingGateway {
 	#disposed = false;
 	#ownedLease: Lease | undefined;
 	#closing: Promise<void> | undefined;
+	#outboxDrain: Promise<void> | undefined;
 	#retryDelayMs: number | undefined;
 	#retryAttempt = 0;
 	#retryRequestedDuringPass = false;
@@ -3030,6 +3040,7 @@ export class ReconnectingGateway {
 		retry = false,
 		livePresence = !recovered && !ordered,
 	): Promise<ImageOutcome> {
+		if (this.#disposed) return Promise.resolve("unavailable");
 		const existing = this.#imageOwners.get(message.id)?.promise;
 		if (existing) {
 			if (!recovered && !ordered) return existing;
@@ -3243,15 +3254,21 @@ export class ReconnectingGateway {
 		origin: OriginRef,
 		engagement: EngagementContext,
 		messageId?: string,
-	): Promise<"engaged" | "declined" | "unavailable"> {
+	): Promise<"engaged" | "declined" | "duplicate" | "unavailable"> {
 		const client = this.#client;
 		if (!client) return "unavailable";
 		try {
-			const result = await client.request<{ readonly engaged?: unknown }>("chat.preflight", {
-				origin,
-				engagement,
-				...(messageId ? { messageId } : {}),
-			});
+			const result = await client.request<{ readonly engaged?: unknown; readonly duplicate?: unknown }>(
+				"chat.preflight",
+				{
+					origin,
+					engagement,
+					...(messageId ? { messageId } : {}),
+				},
+			);
+			// Accepted inbound or swept evidence outranks the current policy: this id
+			// already opened its turn, so it must never be fenced as a declined image.
+			if (result?.duplicate === true) return "duplicate";
 			if (result?.engaged === true) return "engaged";
 			if (result?.engaged === false) return "declined";
 			return "unavailable";
@@ -3271,28 +3288,32 @@ export class ReconnectingGateway {
 		message: DiscordInboundMessage,
 		origin: OriginRef,
 		engagement: EngagementContext,
-	): Promise<boolean> {
+	): Promise<"recorded" | "accepted" | "unavailable"> {
+		if (this.#disposed) return "unavailable";
 		const body = describeInboundBody(message);
-		if (body === "") return true;
+		if (body === "") return "recorded";
 		const client = this.#client;
 		if (!client) {
 			this.scheduleReconnect();
 			console.error(
 				`Discord image context chat.send deferred message=${message.id} channel=${origin.conversationId}: gateway link unavailable.`,
 			);
-			return false;
+			return "unavailable";
 		}
 		const receivedAt =
 			typeof message.createdTimestamp === "number" ? new Date(message.createdTimestamp).toISOString() : undefined;
 		try {
-			await client.request<{ engaged?: boolean; turnId?: string | null }>("chat.send", {
-				origin,
-				text: body,
-				engagement: { ...engagement, contextOnly: true },
-				messageId: message.id,
-				...(receivedAt ? { receivedAt } : {}),
-			});
-			return true;
+			const response = await client.request<{ engaged?: boolean; turnId?: string | null; duplicate?: boolean }>(
+				"chat.send",
+				{
+					origin,
+					text: body,
+					engagement: { ...engagement, contextOnly: true },
+					messageId: message.id,
+					...(receivedAt ? { receivedAt } : {}),
+				},
+			);
+			return response?.duplicate === true ? "accepted" : "recorded";
 		} catch (error) {
 			const failure = classifyRecoveryFailure(error);
 			const summary = summarizeRecoveryFailure(error);
@@ -3304,7 +3325,7 @@ export class ReconnectingGateway {
 			// Same link-vs-application distinction as a live text chat.send: a gateway
 			// refusal proves the link is up, while transport failures reconnect.
 			if (failure !== "terminal-message" && !isGatewayApplicationRejection(error)) this.scheduleReconnect();
-			return false;
+			return "unavailable";
 		}
 	}
 
@@ -3351,6 +3372,7 @@ export class ReconnectingGateway {
 		turn: Promise<void>,
 		dispositionPersisted: boolean,
 	): Promise<ImageOutcome> {
+		if (this.#disposed) return "unavailable";
 		const channelId = entry?.channelId ?? sourceOrigin.conversationId;
 		const admission = await this.awaitThreadRootAdmission(sourceOrigin, message.id, true);
 		if (admission === "link-lost") return "unavailable";
@@ -3422,7 +3444,10 @@ export class ReconnectingGateway {
 				}
 				await this.cursorsFlushed;
 				const recorded = await this.recordDeclinedImageContext(message, fallbackOrigin, engagement);
-				if (!recorded) {
+				if (recorded === "accepted") {
+					return await this.completeAcceptedImage(entry ?? disposition, message, sourceOrigin, channelId);
+				}
+				if (recorded === "unavailable") {
 					const ledger = this.#cursors?.attempts[message.id];
 					const failingForMs = ledger?.firstAt === undefined ? 0 : Date.now() - ledger.firstAt;
 					if ((ledger?.terminalAttempts ?? 0) >= RECOVERY_MAX_ATTEMPTS || failingForMs >= IMAGE_INTENT_MAX_AGE_MS) {
@@ -3458,7 +3483,10 @@ export class ReconnectingGateway {
 			if (!disposition) return "unavailable";
 			const declinedOrigin = disposition.origin ?? sourceOrigin;
 			const recorded = await this.recordDeclinedImageContext(message, declinedOrigin, engagement);
-			if (!recorded) {
+			if (recorded === "accepted") {
+				return await this.completeAcceptedImage(disposition, message, sourceOrigin, channelId);
+			}
+			if (recorded === "unavailable") {
 				// Bounded like any other image send (definitive refusals, then 24 hours);
 				// otherwise it would hold later messages and the recovery cursor forever.
 				const ledger = this.#cursors?.attempts[message.id];
@@ -3473,6 +3501,7 @@ export class ReconnectingGateway {
 			}
 			await this.#imageOutbox.put(this.declinedImageFence(disposition, message, sourceOrigin, channelId, false));
 		} catch (error) {
+			if (error instanceof ImageOutboxClosedError) return "unavailable";
 			console.error(
 				`Discord image preflight-declined handling failed message=${message.id}: ${error instanceof Error ? error.message : String(error)}; retrying without preparing.`,
 			);
@@ -3484,6 +3513,39 @@ export class ReconnectingGateway {
 		this.#acceptThreadRoot(message.id);
 		this.#joinedThreadHistory.delete(message.id);
 		return "acked";
+	}
+
+	/**
+	 * A context-only send discovered the id was already accepted in the gateway.
+	 * Replace any pending declined fence with accepted restore evidence so a later
+	 * database restore replays this image instead of keeping it context-only forever.
+	 */
+	private async completeAcceptedImage(
+		entry: PendingImage | undefined,
+		message: DiscordInboundMessage,
+		sourceOrigin: OriginRef,
+		channelId: string,
+	): Promise<ImageOutcome> {
+		const base: PendingImage = entry ?? {
+			messageId: message.id,
+			channelId,
+			sourceIdentity: imageSourceIdentity(message),
+			sourceText: typeof message.content === "string" ? message.content : "",
+		};
+		const dm = base.dm === true || sourceOrigin.kind === "dm";
+		const acceptedEntry: PendingImage = {
+			...base,
+			origin: base.origin ?? sourceOrigin,
+			...(dm ? { dm: true } : {}),
+		};
+		await this.ensureCursors();
+		this.markAccepted(message.id, sourceOrigin);
+		// Accepted evidence wins over any delete/edit fence that raced the preflight;
+		// clear owner-scoped admission state so a restored replay starts clean.
+		this.#imageSourceFences.delete(message.id);
+		this.#imageAdmissionFailures.delete(message.id);
+		this.#imageUnsent.delete(message.id);
+		return await this.completeAcknowledgedImage(acceptedEntry);
 	}
 
 	/** Finalize a recovery-repaired declined fence whose context-only repair is now durable. */
@@ -3499,6 +3561,7 @@ export class ReconnectingGateway {
 			this.releaseImageWaiters(entry.messageId);
 			return true;
 		} catch (error) {
+			if (error instanceof ImageOutboxClosedError) return false;
 			console.error(
 				`Discord declined image fence finalization failed message=${entry.messageId}: ${error instanceof Error ? error.message : String(error)}; retrying context repair.`,
 			);
@@ -3571,7 +3634,7 @@ export class ReconnectingGateway {
 		const sourceOrigin = discordMessageOrigin(message);
 		const channelId = sourceOrigin.conversationId;
 		let entry: PendingImage | undefined;
-		let preflight: "engaged" | "declined" | "unavailable" | undefined;
+		let preflight: "engaged" | "declined" | "duplicate" | "unavailable" | undefined;
 		let createdEntry = false;
 		try {
 			entry = await this.#imageOutbox.get(message.id);
@@ -3634,6 +3697,7 @@ export class ReconnectingGateway {
 				}
 			}
 		} catch (error) {
+			if (error instanceof ImageOutboxClosedError) return "unavailable";
 			// The outbox is the authoritative intent once admitted, but a first-seen DM
 			// must stay discoverable even when admission never succeeds. Register the
 			// recovery target independently before the bounded admission refusal.
@@ -3666,6 +3730,14 @@ export class ReconnectingGateway {
 				`image outbox unavailable after ${attempts} admission attempts`,
 			);
 			return "skip";
+		}
+		if (this.#disposed) return "unavailable";
+		if (preflight === "duplicate") {
+			// Durable accepted inbound/swept evidence outranks the current decline policy:
+			// finish as an accepted acknowledgement and keep restore evidence, never a
+			// declined fence that would suppress the accepted image turn after a restore.
+			if (!entry) return "unavailable";
+			return await this.completeAcceptedImage(entry, message, sourceOrigin, channelId);
 		}
 		if (preflight === "declined") {
 			// Unengaged images are still conversation context, never downloaded bytes or a turn.
@@ -4226,7 +4298,7 @@ export class ReconnectingGateway {
 	}
 
 	private async replayDeclinedPendingImage(entry: PendingImage, passClient?: GajaewayClient): Promise<boolean> {
-		const current = () => passClient === undefined || this.#client === passClient;
+		const current = () => !this.#disposed && (passClient === undefined || this.#client === passClient);
 		let fetched: unknown;
 		try {
 			fetched = await this.discord.channels.fetch(entry.channelId);
@@ -4303,7 +4375,7 @@ export class ReconnectingGateway {
 	/** Drop terminal rows only after the recovery watermark has passed them. */
 	private async compactTerminalImages(): Promise<void> {
 		const cursors = this.#cursors;
-		if (!cursors) return;
+		if (!cursors || this.#disposed) return;
 		try {
 			await this.#imageOutbox.compact((entry) => {
 				if (!entry.completed && !entry.terminal) return true;
@@ -4324,7 +4396,8 @@ export class ReconnectingGateway {
 				const timestamp = Number((BigInt(entry.messageId) >> 22n) + 1_420_070_400_000n);
 				return Date.now() - timestamp < IMAGE_REPLAY_RETENTION_MS;
 			});
-		} catch {
+		} catch (error) {
+			if (error instanceof ImageOutboxClosedError) return;
 			console.error("Discord image outbox terminal compaction failed; retaining rejected-image rows.");
 		}
 	}
@@ -4342,6 +4415,7 @@ export class ReconnectingGateway {
 	 * aged evidence forever.
 	 */
 	private async reclaimAgedCompletedImages(): Promise<void> {
+		if (this.#disposed) return;
 		try {
 			const drop = new Set(
 				(await this.#imageOutbox.load())
@@ -4350,6 +4424,7 @@ export class ReconnectingGateway {
 			);
 			if (drop.size > 0) await this.#imageOutbox.compact((entry) => !drop.has(entry.messageId));
 		} catch (error) {
+			if (error instanceof ImageOutboxClosedError) return;
 			console.error(
 				`Discord aged completion reclamation failed: ${error instanceof Error ? error.message : String(error)}`,
 			);
@@ -4488,6 +4563,7 @@ export class ReconnectingGateway {
 					if (this.#imageOwners.get(id) === owner) this.#imageOwners.delete(id);
 					throw error;
 				}
+				if (error instanceof ImageOutboxClosedError) return "unavailable" as const;
 				console.error(
 					`Discord image owner failed message=${id}: ${summarizeRecoveryFailure(error)}; retrying with backoff.`,
 				);
@@ -4505,7 +4581,7 @@ export class ReconnectingGateway {
 					this.#imageDone.add(id);
 					if (this.#imageDone.size > 10_000) this.#imageDone.delete(this.#imageDone.values().next().value as string);
 					this.cleanupImageState(id);
-					void this.compactTerminalImages();
+					if (!this.#disposed) void this.compactTerminalImages();
 				}
 				return result;
 			});
@@ -4680,6 +4756,7 @@ export class ReconnectingGateway {
 					await this.terminateImage(confirmed, finalFence);
 					return "unavailable";
 				}
+				if (this.#disposed) return "unavailable";
 				const client = this.#client;
 				if (!client) return this.deferMissingImageClient(confirmed);
 				const requestGeneration = this.#imageGeneration;
@@ -4703,6 +4780,7 @@ export class ReconnectingGateway {
 					// A late old-generation ACK must not repopulate the reconciled cursor or arm
 					// presence; leave the image retryable so the restored gateway receives it.
 					if (
+						this.#disposed ||
 						this.#imageGeneration !== requestGeneration ||
 						this.#client !== client ||
 						this.#clientEpoch !== requestClientEpoch ||
@@ -4829,6 +4907,9 @@ export class ReconnectingGateway {
 				...(entry.dm ? { dm: true } : {}),
 			});
 		}
+		this.#imageSourceFences.delete(entry.messageId);
+		this.#imageAdmissionFailures.delete(entry.messageId);
+		this.#imageUnsent.delete(entry.messageId);
 		this.#acceptThreadRoot(entry.messageId);
 		this.#joinedThreadHistory.delete(entry.messageId);
 		return "acked";
@@ -4891,6 +4972,7 @@ export class ReconnectingGateway {
 				...(entry.dm ? { dm: true } : {}),
 			});
 		} catch (error) {
+			if (error instanceof ImageOutboxClosedError) return "unavailable";
 			const failure = classifyRecoveryFailure(error);
 			const summary = summarizeRecoveryFailure(error);
 			console.error(
@@ -4912,6 +4994,9 @@ export class ReconnectingGateway {
 			}
 			return "unavailable";
 		}
+		this.#imageSourceFences.delete(entry.messageId);
+		this.#imageAdmissionFailures.delete(entry.messageId);
+		this.#imageUnsent.delete(entry.messageId);
 		this.#acceptThreadRoot(entry.messageId);
 		this.#joinedThreadHistory.delete(entry.messageId);
 		this.forgetAttempts(entry.messageId);
@@ -4925,6 +5010,7 @@ export class ReconnectingGateway {
 		liveRetry = false,
 		livePresence = false,
 	): Promise<ImageOutcome> {
+		if (this.#disposed) return "unavailable";
 		const savedAck = this.#cursors?.acknowledged[entry.messageId];
 		if (savedAck?.legacyUnresolved === true) return this.skipUnresolvedLegacyAck(entry.messageId);
 		if (
@@ -5175,6 +5261,7 @@ export class ReconnectingGateway {
 	 * safe alongside live traffic because the gateway durably dedupes on message id.
 	 */
 	async recoverMissedMessages(): Promise<void> {
+		if (this.#disposed) return;
 		if (this.#recovering) {
 			// A pass is already running and owns the follow-up decision for its own outcome;
 			// this caller still gets a retry so its trigger is not silently dropped.
@@ -5705,13 +5792,19 @@ export class ReconnectingGateway {
 		this.#ownedLease = lease;
 	}
 
+	/** Close the outbox to new writes and wait for journal operations already in flight. */
+	private drainOutbox(): Promise<void> {
+		if (!this.#outboxDrain) this.#outboxDrain = this.#imageOutbox.close();
+		return this.#outboxDrain;
+	}
+
 	/** Drain active journal operations, then release this adapter's owned lease. */
 	private releaseAfterDrain(): Promise<void> {
 		if (this.#closing) return this.#closing;
 		const lease = this.#ownedLease;
 		this.#ownedLease = undefined;
 		const closing = (async () => {
-			await this.#imageOutbox.flush();
+			await Promise.all([this.drainOutbox(), this.#cursorSaves.catch(() => {})]);
 			if (lease) await lease.release();
 		})();
 		this.#closing = closing;
@@ -5740,6 +5833,9 @@ export class ReconnectingGateway {
 			this.#deliveryOff = undefined;
 			this.#progressOff?.();
 			this.#progressOff = undefined;
+			// Close synchronously before any suspended image or recovery owner can resume
+			// and persist a stale journal snapshot over a successor's state.
+			void this.drainOutbox();
 		}
 		if (this.#ownedLease !== undefined) {
 			void this.releaseAfterDrain().catch((error: unknown) => {
@@ -5754,7 +5850,7 @@ export class ReconnectingGateway {
 	async close(): Promise<void> {
 		this.dispose();
 		if (this.#ownedLease !== undefined || this.#closing !== undefined) await this.releaseAfterDrain();
-		else await this.#imageOutbox.flush();
+		else await Promise.all([this.drainOutbox(), this.#cursorSaves.catch(() => {})]);
 	}
 
 	/** One recovery delivery shared by the watermark scan and skipped legacy roots. */
@@ -5764,7 +5860,7 @@ export class ReconnectingGateway {
 		botUser: unknown,
 		passClient?: GajaewayClient,
 	): Promise<RecoveryDelivery> {
-		const passCurrent = () => passClient === undefined || this.#client === passClient;
+		const passCurrent = () => !this.#disposed && (passClient === undefined || this.#client === passClient);
 		if (!passCurrent()) return "unavailable";
 		// Same normalization as live messageCreate: one decision, one origin shape,
 		// one gateway verb — recovery never forks engagement semantics.
@@ -5856,6 +5952,22 @@ export class ReconnectingGateway {
 				}
 				this.#releaseUnrecoverableThreadRoot(message.id, result.failure);
 				return "unavailable";
+			}
+			if (result.verdict === "acked" && result.duplicate === true) {
+				const accepted = await this.completeAcceptedImage(
+					pendingImage,
+					message,
+					pendingImage.origin ?? origin,
+					channelId,
+				);
+				if (accepted === "unavailable") {
+					this.#releaseUnrecoverableThreadRoot(message.id, "retryable");
+					return "unavailable";
+				}
+				this.forgetAttempts(message.id);
+				this.#acceptThreadRoot(message.id);
+				this.#joinedThreadHistory.delete(message.id);
+				return "skip";
 			}
 			if (!(await this.finalizeDeclinedImageFence(pendingImage, message, pendingImage.origin ?? origin, channelId))) {
 				this.#releaseUnrecoverableThreadRoot(message.id, "retryable");
@@ -6026,7 +6138,7 @@ export class ReconnectingGateway {
 		botUser: unknown,
 		passClient: GajaewayClient,
 	): Promise<RecoveryDelivery> {
-		const passCurrent = () => this.#client === passClient;
+		const passCurrent = () => !this.#disposed && this.#client === passClient;
 		if (!passCurrent()) return "unavailable";
 		let message: DiscordInboundMessage | undefined;
 		try {
@@ -6072,7 +6184,7 @@ export class ReconnectingGateway {
 		readonly threadIds: readonly string[];
 		readonly discoveryComplete: boolean;
 	}> {
-		const passCurrent = () => this.#client === passClient;
+		const passCurrent = () => !this.#disposed && this.#client === passClient;
 		const channelRootBarriers = this.#threadRootBarriersForChannel(channelId);
 		let fetched: unknown;
 		try {
@@ -6460,6 +6572,7 @@ export class ReconnectingGateway {
 	}
 
 	private markRestorePending(): void {
+		this.#checkedDeclinedEvidence.clear();
 		if (this.#restorePending) return;
 		this.#restorePending = new Promise<void>((resolve) => {
 			this.#restorePendingRelease = resolve;
@@ -6549,6 +6662,7 @@ export class ReconnectingGateway {
 	 * database replacement.
 	 */
 	private async checkGatewayRestore(fromRecovery = false): Promise<boolean> {
+		if (this.#disposed) return false;
 		// A rewind must never land inside a running recovery pass: the pass captured the
 		// old watermark, so it would re-advance that channel after the rewind and the
 		// [floor, old watermark) interval would never be replayed. The pass reconciles
@@ -6573,6 +6687,7 @@ export class ReconnectingGateway {
 			if (!fromRecovery) this.scheduleReconnect();
 			return false;
 		}
+		if (this.#disposed) return false;
 		const identity = result?.database?.identity;
 		if (identity === undefined) {
 			// Lightweight fake clients predating capability negotiation answer with an
@@ -6662,7 +6777,7 @@ export class ReconnectingGateway {
 				const legacySnapshotAcknowledged = latest.acknowledged;
 				const evidenceEntries = Object.fromEntries(
 					Object.entries(legacySnapshotAcknowledged).filter(([, entry]) =>
-						legacy ? entry.declined !== true : entry.legacyUnresolved === true,
+						legacy ? true : entry.legacyUnresolved === true || entry.declined === true,
 					),
 				);
 				const legacyEvidence =
@@ -6671,7 +6786,7 @@ export class ReconnectingGateway {
 						: undefined;
 				// Live cursor mutations may land while the evidence query awaits; never
 				// overwrite them with the pre-query snapshot, and retry on a replaced client.
-				if (this.#client !== client || this.#clientEpoch !== clientEpoch) return false;
+				if (this.#disposed || this.#client !== client || this.#clientEpoch !== clientEpoch) return false;
 				latest = this.#cursors ?? state;
 				const snapshotIds = new Set(Object.keys(legacySnapshotAcknowledged));
 				preservedAcknowledged = Object.fromEntries(
@@ -6680,9 +6795,16 @@ export class ReconnectingGateway {
 							return [[id, entry.declined === true ? { ...entry, contextRepair: true } : { ...entry }] as const];
 						}
 						const original = legacySnapshotAcknowledged[id];
+						if (legacyEvidence?.accepted.has(id)) {
+							// Accepted entries verified against durable inbound or swept evidence stay
+							// acknowledged; a conflicting decline receipt or stale declined fence never
+							// supersedes the accepted turn.
+							const { legacyUnresolved: _unresolved, contextRepair: _repair, declined: _declined, ...accepted } = entry;
+							return [[id, accepted] as const];
+						}
 						if (entry.declined === true || original?.declined === true) {
 							const { legacyUnresolved: _unresolved, ...continued } = entry;
-							return [[id, { ...continued, contextRepair: true }] as const];
+							return [[id, { ...continued, declined: true, contextRepair: true }] as const];
 						}
 						if (original?.legacyUnresolved === true && entry.legacyUnresolved !== true) {
 							// A live ACK resolved the retained unresolved id while the evidence
@@ -6690,14 +6812,8 @@ export class ReconnectingGateway {
 							return [[id, { ...entry }] as const];
 						}
 						if (legacyEvidence?.declined.has(id)) {
-							// A durable decline receipt is authoritative over accepted evidence.
 							const { legacyUnresolved: _unresolved, ...declined } = entry;
 							return [[id, { ...declined, declined: true, contextRepair: true }] as const];
-						}
-						if (legacyEvidence?.accepted.has(id)) {
-							// Accepted entries verified against durable inbound evidence stay acknowledged.
-							const { legacyUnresolved: _unresolved, contextRepair: _repair, ...accepted } = entry;
-							return [[id, accepted] as const];
 						}
 						if (localDeclined.has(id)) {
 							// A local declined fence resolves the ACK as context-only (never promoted).
@@ -6887,9 +7003,7 @@ export class ReconnectingGateway {
 		client: GajaewayClient,
 		acknowledged: Readonly<Record<string, RecoveryAcknowledgedEntry>>,
 	): Promise<{ readonly accepted: ReadonlySet<string>; readonly declined: ReadonlySet<string> } | undefined> {
-		const candidates = Object.entries(acknowledged).flatMap(([id, entry]) =>
-			entry.declined === true || !isPlatformMessageId(id) ? [] : [id],
-		);
+		const candidates = Object.entries(acknowledged).flatMap(([id]) => (!isPlatformMessageId(id) ? [] : [id]));
 		if (candidates.length === 0) return { accepted: new Set<string>(), declined: new Set<string>() };
 		const capabilities = (client as { readonly negotiatedCapabilities?: readonly string[] }).negotiatedCapabilities;
 		if (!capabilities?.includes(LEGACY_ACK_EVIDENCE_CAPABILITY)) return undefined;
@@ -6926,10 +7040,9 @@ export class ReconnectingGateway {
 				if (typeof id === "string" && batchIds.has(id)) accepted.add(id);
 			}
 			for (const id of result.declinedMessageIds ?? []) {
-				if (typeof id !== "string" || !batchIds.has(id)) continue;
-				// A decline receipt is authoritative over any overlapping accepted evidence.
+				if (typeof id !== "string" || !batchIds.has(id) || accepted.has(id)) continue;
+				// Accepted inbound or swept identity outranks an overlapping decline receipt.
 				declined.add(id);
-				accepted.delete(id);
 			}
 		}
 		return { accepted, declined };
@@ -6968,40 +7081,51 @@ export class ReconnectingGateway {
 	 * without retrying a send or wedging the pass.
 	 */
 	private async resolveUnresolvedLegacyAcknowledgements(client: GajaewayClient): Promise<void> {
+		if (this.#disposed) return;
 		const initial = this.#cursors;
 		if (!initial) return;
 		const expired = this.expireLegacyAcknowledgements(initial);
 		if (expired !== initial) this.persist(expired);
 		const current = this.#cursors;
 		if (!current) return;
-		const unresolved = Object.fromEntries(
-			Object.entries(current.acknowledged).filter(([, entry]) => entry.legacyUnresolved === true),
+		const relevant = Object.fromEntries(
+			Object.entries(current.acknowledged).filter(
+				([id, entry]) =>
+					isPlatformMessageId(id) &&
+					(entry.legacyUnresolved === true || (entry.declined === true && !this.#checkedDeclinedEvidence.has(id))),
+			),
 		);
-		if (Object.keys(unresolved).length === 0) return;
+		if (Object.keys(relevant).length === 0) return;
 		let evidence: { readonly accepted: ReadonlySet<string>; readonly declined: ReadonlySet<string> } | undefined;
 		try {
-			evidence = await this.legacyAcknowledgementEvidence(client, unresolved);
+			evidence = await this.legacyAcknowledgementEvidence(client, relevant);
 		} catch {
 			return;
 		}
 		const local = await this.localImageAcknowledgementEvidence();
-		if (this.#client !== client) return;
+		if (this.#disposed || this.#client !== client) return;
 		const latest = this.#cursors;
 		if (!latest) return;
 		const acknowledged: Record<string, RecoveryAcknowledgedEntry> = { ...latest.acknowledged };
 		let changed = false;
 		let unresolvedRemains = false;
 		for (const [id, entry] of Object.entries(acknowledged)) {
-			if (entry.legacyUnresolved !== true) continue;
-			if (evidence?.declined.has(id)) {
-				const { legacyUnresolved: _unresolved, ...resolved } = entry;
-				acknowledged[id] = { ...resolved, declined: true, contextRepair: true };
-				changed = true;
-			} else if (evidence?.accepted.has(id)) {
-				const { legacyUnresolved: _unresolved, ...resolved } = entry;
+			if (entry.legacyUnresolved !== true && entry.declined !== true) continue;
+			if (entry.legacyUnresolved !== true) {
+				if (evidence?.accepted.has(id)) {
+					const { declined: _declined, contextRepair: _repair, ...resolved } = entry;
+					acknowledged[id] = resolved;
+					changed = true;
+				} else if (evidence !== undefined) {
+					this.#checkedDeclinedEvidence.add(id);
+				}
+				continue;
+			}
+			if (evidence?.accepted.has(id)) {
+				const { legacyUnresolved: _unresolved, declined: _declined, contextRepair: _repair, ...resolved } = entry;
 				acknowledged[id] = resolved;
 				changed = true;
-			} else if (local?.declined.has(id)) {
+			} else if (evidence?.declined.has(id)) {
 				const { legacyUnresolved: _unresolved, ...resolved } = entry;
 				acknowledged[id] = { ...resolved, declined: true, contextRepair: true };
 				changed = true;
@@ -7009,6 +7133,10 @@ export class ReconnectingGateway {
 				// Accepted-image evidence resolves the ambiguous ACK only by dropping the
 				// stale ack: retain the replay intent so recovery re-sends the image.
 				delete acknowledged[id];
+				changed = true;
+			} else if (local?.declined.has(id)) {
+				const { legacyUnresolved: _unresolved, ...resolved } = entry;
+				acknowledged[id] = { ...resolved, declined: true, contextRepair: true };
 				changed = true;
 			} else {
 				unresolvedRemains = true;
@@ -7042,6 +7170,23 @@ export class ReconnectingGateway {
 			// A malformed origin cannot name the accepted gateway key; leave it legacy.
 		}
 		const next = recordAcknowledged(this.expireLegacyAcknowledgements(current), messageId, acceptedOrigin);
+		if (next !== current) this.persist(next);
+	}
+
+	/**
+	 * Records explicit accepted evidence for an id, overriding any conflicting declined
+	 * fence. Used when the gateway proves the id was already accepted inbound or swept.
+	 */
+	private markAccepted(messageId: string, origin: OriginRef): void {
+		const current = this.#cursors;
+		if (!current) return;
+		let acceptedOrigin: string | undefined;
+		try {
+			acceptedOrigin = originKey(origin);
+		} catch {
+			// A malformed origin cannot name the accepted gateway key; leave it legacy.
+		}
+		const next = recordAcceptedAcknowledged(this.expireLegacyAcknowledgements(current), messageId, acceptedOrigin);
 		if (next !== current) this.persist(next);
 	}
 
@@ -7110,6 +7255,7 @@ export class ReconnectingGateway {
 
 	/** Coalesced, serialized cursor-store write; concurrent updates flush only the latest snapshot instead of queuing one fsync per message. */
 	private persist(next: RecoveryCursorState): void {
+		if (this.#disposed) return;
 		this.#cursors = next;
 		this.#cursorSaveDirty = true;
 		if (this.#cursorSaveInFlight) return;
@@ -7654,6 +7800,7 @@ export class ReconnectingGateway {
 		messageChannelId?: string,
 		images?: readonly PromptImage[],
 	): Promise<RecoveredSendResult> {
+		if (this.#disposed) return { verdict: "unavailable", failure: "retryable", summary: "adapter shutting down" };
 		await this.ensureCursors();
 		if (this.#cursors?.acknowledged[messageId]?.legacyUnresolved === true) {
 			this.skipUnresolvedLegacyAck(messageId);
@@ -7700,7 +7847,7 @@ export class ReconnectingGateway {
 		if (origin.platform === "discord" && origin.kind === "dm") {
 			if (this.#cursors) this.persist(rememberKnownDm(this.#cursors, origin.conversationId, Date.now()));
 		}
-		let result: { engaged?: boolean; turnId?: string | null } | undefined;
+		let result: { engaged?: boolean; turnId?: string | null; duplicate?: boolean } | undefined;
 		let own = false;
 		let notSent = false;
 		let failure: RecoveryFailureClass = "write-path-unknown";
@@ -7710,7 +7857,7 @@ export class ReconnectingGateway {
 		const verdict = await this.#inbound.join(messageId, async () => {
 			own = true;
 			const client = this.#client;
-			if (!client) {
+			if (this.#disposed || !client) {
 				// The link can drop after gatewayAvailable(), while Discord defers.
 				notSent = true;
 				this.scheduleReconnect();
@@ -7721,7 +7868,7 @@ export class ReconnectingGateway {
 			try {
 				// The gateway acknowledges engagement before running the turn, so typing starts only for
 				// turns that will actually produce a reply and never outlives the delivery that clears it.
-				result = await client.request<{ engaged?: boolean; turnId?: string | null }>(
+				result = await client.request<{ engaged?: boolean; turnId?: string | null; duplicate?: boolean }>(
 					"chat.send",
 					boundedChatHistory(
 						{
@@ -7737,6 +7884,7 @@ export class ReconnectingGateway {
 						`Discord chat.send message=${messageId} channel=${origin.conversationId}`,
 					),
 				);
+				if (this.#disposed) return "unavailable";
 				// No recovery-watermark write here on purpose: a live message is no evidence that
 				// the older messages behind it were ever backfilled (issue #33).
 				// The gateway's engagement decision is authoritative: every turn it admits
@@ -7786,6 +7934,7 @@ export class ReconnectingGateway {
 				verdict,
 				...(result?.engaged !== undefined ? { engaged: result.engaged } : {}),
 				...(result?.turnId !== undefined ? { turnId: result.turnId } : {}),
+				...(result?.duplicate === true ? { duplicate: true } : {}),
 			};
 		}
 		return { verdict, failure, summary, ...(notSent ? { notSent: true } : {}) };
@@ -7809,6 +7958,7 @@ export class ReconnectingGateway {
 		images?: readonly PromptImage[],
 		expectedClient?: GajaewayClient,
 	): Promise<RecoveredSendResult> {
+		if (this.#disposed) return { verdict: "unavailable", failure: "retryable", summary: "adapter shutting down" };
 		await this.ensureCursors();
 		if (this.#cursors?.acknowledged[messageId]?.legacyUnresolved === true) {
 			this.skipUnresolvedLegacyAck(messageId);
@@ -7849,11 +7999,11 @@ export class ReconnectingGateway {
 		}
 		let failure: RecoveryFailureClass | undefined;
 		let summary: string | undefined;
-		let response: { engaged?: boolean; turnId?: string | null } | undefined;
+		let response: { engaged?: boolean; turnId?: string | null; duplicate?: boolean } | undefined;
 		const history = this.#joinedThreadHistory.get(messageId);
 		const verdict = await this.#inbound.join(messageId, async () => {
 			const client = this.#client;
-			if (!client) {
+			if (this.#disposed || !client) {
 				failure = "retryable";
 				summary = "gateway link not connected";
 				return "unavailable";
@@ -7864,7 +8014,7 @@ export class ReconnectingGateway {
 				return "unavailable";
 			}
 			try {
-				response = await client.request<{ engaged?: boolean; turnId?: string | null }>(
+				response = await client.request<{ engaged?: boolean; turnId?: string | null; duplicate?: boolean }>(
 					"chat.send",
 					boundedChatHistory(
 						{
@@ -7879,7 +8029,7 @@ export class ReconnectingGateway {
 						`Discord chat.send message=${messageId} channel=${origin.conversationId}`,
 					),
 				);
-				return "acked";
+				return this.#disposed ? "unavailable" : "acked";
 			} catch (error) {
 				failure = classifyRecoveryFailure(error);
 				summary = summarizeRecoveryFailure(error);
@@ -7894,6 +8044,7 @@ export class ReconnectingGateway {
 				verdict,
 				...(response?.engaged ? { engaged: true } : {}),
 				...(response?.turnId !== undefined ? { turnId: response.turnId } : {}),
+				...(response?.duplicate === true ? { duplicate: true } : {}),
 			};
 		}
 		if (verdict === "duplicate") {

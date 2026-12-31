@@ -3887,13 +3887,24 @@ async function handleRequest(
 				throw new ProtocolError("invalid_params", "non-loopback chat.preflight requires engagement");
 			if (params?.messageId !== undefined && (typeof params.messageId !== "string" || params.messageId === ""))
 				throw new ProtocolError("invalid_params", "chat.preflight messageId must be a non-empty string");
-			if (
-				origin.platform !== "loopback" &&
-				params?.messageId !== undefined &&
-				options.database.inbox.chatDeclinedReceipt(origin.platform, params.messageId) !== undefined
-			) {
-				connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result: { engaged: false } });
-				return;
+			if (origin.platform !== "loopback" && params?.messageId !== undefined) {
+				// Accepted identity outranks a policy decline: this id already opened its turn
+				// (or finished before being swept), so a later policy cannot reclassify it as
+				// declined and the adapter must not persist a declined outbox fence.
+				const disposition = options.database.inbox.inboundDisposition(origin.platform, params.messageId);
+				if (disposition === "accepted") {
+					connection.write({
+						v: PROFILE_VERSION,
+						type: "response",
+						id: request.id,
+						result: { engaged: true, duplicate: true },
+					});
+					return;
+				}
+				if (disposition === "declined") {
+					connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result: { engaged: false } });
+					return;
+				}
 			}
 			const key = originKey(origin);
 			const { engagementDecision } = chatEngagement(origin, params?.engagement, connection, options, runtime);
@@ -4044,8 +4055,11 @@ async function sendChat(
 		const contextMessageId = typeof params.messageId === "string" && params.messageId ? params.messageId : undefined;
 		if (contextMessageId) {
 			const contextReceivedAt = parseReceivedAt(params.receivedAt);
-			ingestOrReportDrop(key, contextMessageId, false, () =>
+			const accepted = ingestOrReportDrop(key, contextMessageId, false, () =>
 				options.database.transaction((tx) => {
+					// Context-only ingestion must not turn a previously accepted id into a
+					// declined one: report the accepted duplicate and leave its identity intact.
+					if (options.database.inbox.acceptedInboundEvidence(origin.platform, contextMessageId)) return true;
 					options.database.inbox.contextRecord(tx, {
 						messageId: contextMessageId,
 						originKey: key,
@@ -4058,8 +4072,16 @@ async function sendChat(
 					// Context-only ingestion is a permanent never-turn disposition: persist its
 					// receipt atomically so a later policy change cannot promote the id.
 					options.database.inbox.recordChatDeclinedReceipt(origin.platform, contextMessageId, key);
+					return false;
 				}),
 			);
+			connection.write({
+				v: PROFILE_VERSION,
+				type: "response",
+				id: request.id,
+				result: { turnId: null, engaged: false, ...(accepted ? { duplicate: true } : {}) },
+			});
+			return;
 		}
 		connection.write({
 			v: PROFILE_VERSION,
@@ -4499,12 +4521,15 @@ async function sendChat(
 	)
 		throw new ProtocolError("invalid_params", "non-loopback chat.send requires engagement");
 	const inboundMessageId = typeof params.messageId === "string" && params.messageId ? params.messageId : undefined;
+	// Accepted inbound or swept identity outranks any later decline classification.
+	const inboundDisposition =
+		nonLoopback && inboundMessageId !== undefined
+			? options.database.inbox.inboundDisposition(origin.platform, inboundMessageId)
+			: undefined;
+	const acceptedInbound = inboundDisposition === "accepted";
 	// A message already declined (or ingested as context-only) has a durable receipt: a
 	// later policy change must not promote it into the turn it was denied before.
-	const declinedByReceipt =
-		nonLoopback &&
-		inboundMessageId !== undefined &&
-		options.database.inbox.chatDeclinedReceipt(origin.platform, inboundMessageId) !== undefined;
+	const declinedByReceipt = inboundDisposition === "declined";
 	// A muted thread (#625) admits only a message that addresses the persona, which also unmutes it.
 	const { muteKey, mutedThread, muteAddressed, threadFollowUpForEngagement, engagementDecision } = chatEngagement(
 		origin,
@@ -4514,7 +4539,7 @@ async function sendChat(
 		runtime,
 	);
 	const authorIsBot = (params.engagement as { authorIsBot?: unknown } | undefined)?.authorIsBot === true;
-	if (!authorIsBot && !declinedByReceipt) runtime.botAudienceTurns.recordHumanMessage(key);
+	if (!authorIsBot && !declinedByReceipt && !acceptedInbound) runtime.botAudienceTurns.recordHumanMessage(key);
 	const engagement = params.engagement as
 		| {
 				mentioned?: boolean;
@@ -4528,7 +4553,7 @@ async function sendChat(
 		  }
 		| undefined;
 	const botAudienceAdmission =
-		!declinedByReceipt && engagementDecision.botAudienceAdmission
+		!declinedByReceipt && !acceptedInbound && engagementDecision.botAudienceAdmission
 			? runtime.botAudienceTurns.canAdmit(key, resolveBotAudienceLimits(origin, runtime.config))
 			: undefined;
 	const botAudienceGuardSpent = botAudienceAdmission !== undefined && !botAudienceAdmission.admit;
@@ -4541,6 +4566,17 @@ async function sendChat(
 			);
 	}
 	const engaged = !declinedByReceipt && engagementDecision.engaged && !botAudienceGuardSpent;
+	if (acceptedInbound && !engaged) {
+		// The id was already accepted under an earlier policy; a later decline must not
+		// erase that accepted identity by writing a declined receipt over it.
+		connection.write({
+			v: PROFILE_VERSION,
+			type: "response",
+			id: request.id,
+			result: { turnId: null, engaged: true },
+		});
+		return;
+	}
 	const receivedAt = parseReceivedAt(params.receivedAt);
 	const imagesJson = promptImages.length > 0 ? JSON.stringify(promptImages) : undefined;
 	const expectedImagesJson = imagesJson ?? null;
@@ -4578,7 +4614,7 @@ async function sendChat(
 	// turn reads the full unread diff since the persona's last reply.
 	if (nonLoopback && inboundMessageId) {
 		const engagement = params.engagement as { authorId?: string; authorName?: unknown } | undefined;
-		const recordDeclineReceipt = !engaged && promptImages.length > 0;
+		const recordDeclineReceipt = !engaged && promptImages.length > 0 && !acceptedInbound;
 		ingestOrReportDrop(key, inboundMessageId, engagementDecision.engaged, () =>
 			options.database.transaction((tx) => {
 				options.database.inbox.contextRecord(tx, {
@@ -4623,7 +4659,7 @@ async function sendChat(
 	// The value score on top of the authority decision. Measured in shadow on
 	// every engaged message; awaited, and able to skip the turn, only when the
 	// speech gate is enforced for this message. No-op unless KEV_SHADOW_URL is set.
-	if (kevShadowEnabled()) {
+	if (!acceptedInbound && kevShadowEnabled()) {
 		// A DM, an @mention, or a reply to this bot is traffic aimed at it, and which of
 		// the three it is changes how a short message reads.
 		const addressedBy =
@@ -4664,6 +4700,21 @@ async function sendChat(
 		};
 		if (!speechGated) void recordKevShadow(shadowInput);
 		else if (await preTurnSkip(shadowInput)) {
+			if (
+				nonLoopback &&
+				inboundMessageId &&
+				options.database.inbox.acceptedInboundEvidence(origin.platform, inboundMessageId)
+			) {
+				// Another request accepted this id while the pre-turn gate awaited; do not
+				// report or persist a decline for an id whose accepted turn already owns it.
+				connection.write({
+					v: PROFILE_VERSION,
+					type: "response",
+					id: request.id,
+					result: { turnId: null, engaged: true },
+				});
+				return;
+			}
 			// Already recorded as context above; the next engaged turn reads it.
 			if (nonLoopback && inboundMessageId && promptImages.length > 0)
 				options.database.inbox.recordChatDeclinedReceipt(origin.platform, inboundMessageId, key);
@@ -4690,7 +4741,8 @@ async function sendChat(
 			if (
 				nonLoopback &&
 				inboundMessageId !== undefined &&
-				options.database.inbox.chatDeclinedReceipt(origin.platform, inboundMessageId) !== undefined
+				options.database.inbox.chatDeclinedReceipt(origin.platform, inboundMessageId) !== undefined &&
+				!options.database.inbox.acceptedInboundEvidence(origin.platform, inboundMessageId)
 			)
 				return {
 					accepted: false,

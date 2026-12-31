@@ -212,7 +212,31 @@ export class InboxGroup {
 		return receipt.originKey;
 	}
 
+	/**
+	 * True when the id already has durable accepted inbound or swept identity evidence
+	 * for this platform. A later context-only decline receipt must never supersede it.
+	 */
+	acceptedInboundEvidence(platform: string, messageId: string): boolean {
+		const row = this.#db
+			.prepare(
+				"SELECT 1 FROM inbound_messages WHERE message_id = ? AND source = 'platform' AND origin_key LIKE ? LIMIT 1",
+			)
+			.get(messageId, `${platform}/%`);
+		if (row !== null) return true;
+		if (platform === "discord") return this.discordSweptOrigin(messageId) !== undefined;
+		if (platform === "slack") return this.slackSweptOrigin(messageId) !== undefined;
+		return false;
+	}
+
+	/** Single-id classification authority: accepted identity outranks a decline receipt. */
+	inboundDisposition(platform: string, messageId: string): "accepted" | "declined" | undefined {
+		if (this.acceptedInboundEvidence(platform, messageId)) return "accepted";
+		if (this.chatDeclinedReceipt(platform, messageId) !== undefined) return "declined";
+		return undefined;
+	}
+
 	recordChatDeclinedReceipt(platform: string, messageId: string, originKey: string, now = Date.now()): void {
+		if (this.acceptedInboundEvidence(platform, messageId)) return;
 		this.#core.metaSet(
 			`${CHAT_DECLINED_RECEIPT_PREFIX}${platform}:${messageId}`,
 			JSON.stringify({ originKey, recordedAt: now }),
@@ -285,28 +309,22 @@ export class InboxGroup {
 			)
 			.all(...messageIds, `${platform}/%`) as Array<{ message_id: string }>;
 		const accepted = new Set(rows.map((row) => row.message_id));
-		const declined = new Set<string>();
-		for (const messageId of messageIds) {
-			if (this.chatDeclinedReceipt(platform, messageId) !== undefined) declined.add(messageId);
-		}
 		const acceptedMessageIds: string[] = [];
 		const declinedMessageIds: string[] = [];
 		for (const messageId of messageIds) {
-			if (declined.has(messageId)) {
-				declinedMessageIds.push(messageId);
-				continue;
-			}
-			if (accepted.has(messageId)) {
-				acceptedMessageIds.push(messageId);
-				continue;
-			}
 			const swept =
 				platform === "discord"
 					? this.discordSweptOrigin(messageId)
 					: platform === "slack"
 						? this.slackSweptOrigin(messageId)
 						: undefined;
-			if (swept !== undefined) acceptedMessageIds.push(messageId);
+			// Accepted identity outranks a decline receipt: a context-only receipt
+			// written against an already-accepted id must not erase the accepted turn.
+			if (accepted.has(messageId) || swept !== undefined) {
+				acceptedMessageIds.push(messageId);
+				continue;
+			}
+			if (this.chatDeclinedReceipt(platform, messageId) !== undefined) declinedMessageIds.push(messageId);
 		}
 		return { acceptedMessageIds, declinedMessageIds };
 	}

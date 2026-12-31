@@ -3583,6 +3583,256 @@ test("a first-seen preflight-declined image is not acknowledged until its fence 
 	}
 }, 12_000);
 
+test("a base-era accepted image preflight duplicate never fences the id as declined", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-preflight-accepted-duplicate-"));
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "accepted-image-decline-policy";
+	const id = snowflakeFromTimestamp(Date.now() - 60_000);
+	const message = dmMessage(id, channelId, true);
+	const requests: Array<{ verb: string; params: any }> = [];
+	let preparations = 0;
+	try {
+		const adapter = gateway(
+			cursorPath,
+			async () => ({ messages: { fetch: async () => [] } }),
+			requests,
+			{},
+			async (verb) => {
+				if (verb === "gateway.status") return { database: { identity: "test-db" } };
+				if (verb === "chat.send") return { engaged: true, turnId: null };
+				return { engaged: false, turnId: null };
+			},
+			async () => {
+				preparations++;
+				return { images: [image], notice: "" };
+			},
+			true,
+			"unused-socket",
+			async () => {},
+			async () => ({ engaged: true, duplicate: true }),
+		);
+		const engagement = decideInbound(message as never, bot, {});
+		expect(engagement).toBeDefined();
+		expect(await bounded(adapter.processImage(message as never, engagement!))).toBe("skip");
+		await adapter.cursorsFlushed;
+		expect(preparations).toBe(0);
+		expect(requests.filter((entry) => entry.verb === "chat.send")).toEqual([]);
+		const rows = JSON.parse(await readFile(outboxPath, "utf8")) as Array<PendingImage>;
+		expect(rows).toMatchObject([{ messageId: id, channelId, completed: true, dm: true }]);
+		expect(rows[0]?.declined).toBeUndefined();
+		expect((await loadRecoveryCursors(cursorPath)).acknowledged[id]?.declined).toBeUndefined();
+	} finally {
+		await rm(home, { recursive: true, force: true });
+	}
+}, 12_000);
+
+test("a context-only send that reports accepted identity replaces the declined fence", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-context-accepted-race-"));
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "context-accepted-image";
+	const id = snowflakeFromTimestamp(Date.now() - 60_000);
+	const message = dmMessage(id, channelId, true);
+	const requests: Array<{ verb: string; params: any }> = [];
+	let preparations = 0;
+	try {
+		await writeFile(outboxPath, "[]\n");
+		const adapter = gateway(
+			cursorPath,
+			async () => ({ messages: { fetch: async () => [] } }),
+			requests,
+			{},
+			async (verb) => {
+				if (verb === "gateway.status") return { database: { identity: "test-db" } };
+				return { turnId: null, engaged: false, duplicate: true };
+			},
+			async () => {
+				preparations++;
+				return { images: [image], notice: "" };
+			},
+			true,
+			"unused-socket",
+			async () => {},
+			async () => ({ engaged: false }),
+		);
+		const engagement = decideInbound(message as never, bot, {});
+		expect(engagement).toBeDefined();
+		expect(await bounded(adapter.processImage(message as never, engagement!))).toBe("skip");
+		await adapter.cursorsFlushed;
+		expect(preparations).toBe(0);
+		const sends = requests.filter((entry) => entry.verb === "chat.send");
+		expect(sends).toHaveLength(1);
+		expect(sends[0]?.params).toMatchObject({ messageId: id, engagement: { contextOnly: true } });
+		const rows = JSON.parse(await readFile(outboxPath, "utf8")) as Array<PendingImage>;
+		expect(rows).toMatchObject([{ messageId: id, channelId, completed: true, dm: true }]);
+		expect(rows[0]?.declined).toBeUndefined();
+		expect((await loadRecoveryCursors(cursorPath)).acknowledged[id]?.declined).toBeUndefined();
+	} finally {
+		await rm(home, { recursive: true, force: true });
+	}
+}, 12_000);
+
+test("recovery context repair promotes a declined fence when the gateway reports accepted identity", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-recovery-accepted-context-"));
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "recovery-accepted-context-dm";
+	const now = Date.now();
+	const id = snowflakeFromTimestamp(now - 60_000);
+	const watermark = snowflakeFromTimestamp(now - 90_000);
+	const message = dmMessage(id, channelId, true);
+	const requests: Array<{ verb: string; params: any }> = [];
+	try {
+		await writeFile(
+			outboxPath,
+			JSON.stringify([
+				{
+					messageId: id,
+					channelId,
+					completed: true,
+					completedAt: now - 50_000,
+					declined: true,
+					declinedPending: true,
+					dm: true,
+					sourceIdentity: imageSourceIdentity(message),
+					sourceText: message.content,
+				},
+			]),
+		);
+		await saveRecoveryCursors(cursorPath, {
+			...emptyCursors(),
+			gatewayDbIdentity: "test-db",
+			recoveredThrough: { [channelId]: watermark },
+			knownDms: { [channelId]: { lastSeenAt: new Date(now).toISOString(), seq: 1 } },
+			sequence: 1,
+		});
+		const channel = {
+			messages: {
+				fetch: async (query: unknown) => {
+					const single = singleFetchId(query);
+					if (single !== undefined) return single === id ? message : undefined;
+					const after = historyAfter(query);
+					return !after || BigInt(after) < BigInt(id) ? [message] : [];
+				},
+			},
+		};
+		const adapter = gateway(
+			cursorPath,
+			async () => channel,
+			requests,
+			{},
+			async (verb, params) => {
+				if (verb === "gateway.status") return { database: { identity: "test-db" } };
+				if (verb !== "chat.send") return { engaged: false, turnId: null };
+				expect(params).toMatchObject({ messageId: id, engagement: { contextOnly: true } });
+				return { turnId: null, engaged: false, duplicate: true };
+			},
+			async () => ({ images: [image], notice: "" }),
+		);
+		await bounded(adapter.recoverMissedMessages());
+		await adapter.cursorsFlushed;
+		const sends = requests.filter((entry) => entry.verb === "chat.send");
+		expect(sends).toHaveLength(1);
+		const rows = JSON.parse(await readFile(outboxPath, "utf8")) as Array<PendingImage>;
+		expect(rows).toMatchObject([{ messageId: id, channelId, completed: true, dm: true }]);
+		expect(rows[0]?.declined).toBeUndefined();
+		expect(rows[0]?.declinedPending).toBeUndefined();
+		const ack = (await loadRecoveryCursors(cursorPath)).acknowledged[id];
+		expect(ack).toBeDefined();
+		expect(ack?.declined).toBeUndefined();
+	} finally {
+		await rm(home, { recursive: true, force: true });
+	}
+}, 12_000);
+
+test("accepted gateway evidence supersedes a persisted declined cursor and fence", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-declined-evidence-conflict-"));
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "declined-evidence-conflict-dm";
+	const now = Date.now();
+	const id = snowflakeFromTimestamp(now - 60_000);
+	const watermark = snowflakeFromTimestamp(now - 90_000);
+	const message = dmMessage(id, channelId, true);
+	const requests: Array<{ verb: string; params: any }> = [];
+	try {
+		await writeFile(
+			outboxPath,
+			JSON.stringify([
+				{
+					messageId: id,
+					channelId,
+					completed: true,
+					completedAt: now - 50_000,
+					declined: true,
+					dm: true,
+					sourceIdentity: imageSourceIdentity(message),
+					sourceText: message.content,
+				},
+			]),
+		);
+		await saveRecoveryCursors(cursorPath, {
+			...emptyCursors(),
+			gatewayDbIdentity: "old-db",
+			recoveredThrough: { [channelId]: watermark },
+			knownDms: { [channelId]: { lastSeenAt: new Date(now).toISOString(), seq: 1 } },
+			acknowledged: { [id]: { seq: 2, declined: true, contextRepair: true } },
+			sequence: 2,
+		});
+		const channel = {
+			messages: {
+				fetch: async (query: unknown) => {
+					const single = singleFetchId(query);
+					if (single !== undefined) return single === id ? message : undefined;
+					const after = historyAfter(query);
+					return !after || BigInt(after) < BigInt(id) ? [message] : [];
+				},
+			},
+		};
+		const adapter = gateway(
+			cursorPath,
+			async () => channel,
+			requests,
+			{},
+			async (verb, params) => {
+				if (verb === "gateway.status") return { database: { identity: "restored-db" } };
+				if (verb === "gateway.adapterRecovery") {
+					const messageIds = (params as { messageIds?: string[] }).messageIds;
+					if (messageIds !== undefined) {
+						return {
+							recorded: true,
+							acceptedMessageIds: messageIds.filter((candidate) => candidate === id),
+							declinedMessageIds: [],
+						};
+					}
+					return { recorded: true, pendingThreadRoots: [] };
+				}
+				if (verb === "chat.send") return { turnId: null, engaged: false, duplicate: true };
+				return { engaged: false, turnId: null };
+			},
+			async () => ({ images: [image], notice: "" }),
+			true,
+			"unused-socket",
+			async () => {},
+			undefined,
+			undefined,
+			["chat.thread-root-reconcile", "gateway.adapterRecovery.inboundEvidence"],
+		);
+		await bounded(adapter.recoverMissedMessages());
+		await adapter.cursorsFlushed;
+		const rows = JSON.parse(await readFile(outboxPath, "utf8")) as Array<PendingImage>;
+		expect(rows).toMatchObject([{ messageId: id, channelId, completed: true, dm: true }]);
+		expect(rows[0]?.declined).toBeUndefined();
+		const ack = (await loadRecoveryCursors(cursorPath)).acknowledged[id];
+		expect(ack).toBeDefined();
+		expect(ack?.declined).toBeUndefined();
+		expect(ack?.contextRepair).toBeUndefined();
+	} finally {
+		await rm(home, { recursive: true, force: true });
+	}
+}, 15_000);
+
 test("a failed final declined-fence write keeps policy-change retries context-repair-only", async () => {
 	const home = await mkdtemp(join(tmpdir(), "discord-image-declined-fence-policy-change-"));
 	const held = holdRetryTimers();

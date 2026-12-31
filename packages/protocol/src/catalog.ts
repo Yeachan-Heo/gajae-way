@@ -121,8 +121,10 @@ export interface AdapterRecoveryResult {
 	 */
 	readonly acceptedMessageIds?: readonly string[];
 	/**
-	 * Subset of `messageIds` with a durable declined receipt in this gateway
-	 * database. Present only when `messageIds` was queried.
+	 * Subset of `messageIds` with a durable declined receipt and no durable accepted
+	 * inbound/swept evidence in this gateway database (accepted identity outranks a
+	 * conflicting decline receipt, so an id is never listed in both). Present only
+	 * when `messageIds` was queried.
 	 */
 	readonly declinedMessageIds?: readonly string[];
 }
@@ -328,12 +330,15 @@ export interface PromptImage {
 export interface ChatPreflightParams {
 	readonly origin: OriginRef;
 	readonly engagement?: EngagementContext;
-	/** Platform message id, when known, so a durable decline receipt vetoes promotion. */
+	/** Platform message id, when known, so accepted inbound/swept evidence outranks decline receipts. */
 	readonly messageId?: string;
 }
 
 export interface ChatPreflightResult {
+	/** True when this id may proceed as an engaged turn, including an already-accepted duplicate. */
 	readonly engaged: boolean;
+	/** The id already has durable accepted inbound or swept evidence; never classify it as declined. */
+	readonly duplicate?: boolean;
 }
 
 /** One earlier message attached to a trigger as read-only reference history. */
@@ -435,6 +440,13 @@ export interface ChatSendResult {
 	 */
 	readonly turnId: string | null;
 	readonly engaged: boolean;
+	/**
+	 * True when the id already had durable accepted inbound or swept evidence and
+	 * this response only acknowledged that duplicate. Context-only ingestion
+	 * reports `engaged:false` with `duplicate:true` so it is not mistaken for a
+	 * fresh turn; normal duplicate sends retain `engaged:true` without this field.
+	 */
+	readonly duplicate?: boolean;
 }
 
 export interface ChatMessagePayload {

@@ -504,6 +504,37 @@ export function recordAcknowledged(
 	return { ...current, acknowledged, sequence };
 }
 
+/**
+ * Records explicit accepted evidence for an id. Unlike {@link recordAcknowledged},
+ * this overrides a conflicting declined fence because accepted identity outranks
+ * a context-only decline receipt written against an already-accepted message.
+ */
+export function recordAcceptedAcknowledged(
+	state: RecoveryCursorState,
+	messageId: string,
+	originKey?: string,
+	cap = RECOVERY_ACKNOWLEDGED_CAP,
+): RecoveryCursorState {
+	const next = recordAcknowledged(state, messageId, originKey, cap);
+	const existing = next.acknowledged[messageId];
+	if (
+		existing === undefined ||
+		(existing.declined !== true && existing.contextRepair !== true && existing.legacyUnresolved !== true)
+	)
+		return next;
+	const { declined: _declined, contextRepair: _repair, legacyUnresolved: _unresolved, ...accepted } = existing;
+	return {
+		...next,
+		acknowledged: {
+			...next.acknowledged,
+			[messageId]: {
+				...accepted,
+				...(accepted.originKey === undefined && originKey !== undefined ? { originKey } : {}),
+			},
+		},
+	};
+}
+
 function declinedAcknowledgedUsage(acknowledged: Readonly<Record<string, RecoveryAcknowledgedEntry>>): {
 	readonly count: number;
 	readonly bytes: number;

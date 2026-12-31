@@ -131,6 +131,13 @@ export class ImageOutboxCapacityError extends Error {
 		this.name = "ImageOutboxCapacityError";
 	}
 }
+
+export class ImageOutboxClosedError extends Error {
+	constructor() {
+		super("Image outbox closed");
+		this.name = "ImageOutboxClosedError";
+	}
+}
 const DISCORD_EPOCH_MS = 1_420_070_400_000n;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -385,19 +392,21 @@ export class ImageOutbox {
 	#entries: PendingImage[] | undefined;
 	#index: Map<string, PendingImage> | undefined;
 	#dropped = 0;
+	#closed = false;
 
 	constructor(path: string) {
 		this.#path = path;
 	}
 
 	#serialize<T>(operation: () => Promise<T>): Promise<T> {
+		if (this.#closed) return Promise.reject(new ImageOutboxClosedError());
 		this.#inFlight++;
 		const result = this.#pending
 			.then(operation)
 			.catch((error: unknown) => {
 				this.#entries = undefined;
 				this.#index = undefined;
-				if (error instanceof ImageOutboxCapacityError) throw error;
+				if (error instanceof ImageOutboxCapacityError || error instanceof ImageOutboxClosedError) throw error;
 				// Do not log error messages: callers may have supplied sensitive payloads.
 				const code =
 					typeof error === "object" &&
@@ -427,6 +436,18 @@ export class ImageOutbox {
 	/** Resolves once every journal operation in flight right now has settled. */
 	async flush(): Promise<void> {
 		while (this.#inFlight > 0) await new Promise<void>((resolve) => this.#idleWaiters.add(resolve));
+	}
+
+	/**
+	 * Stop accepting new journal operations, then drain every operation already
+	 * accepted into the queue. A closed outbox belongs to a retiring owner: late
+	 * resumptions from suspended image or recovery work reject instead of
+	 * overwriting a successor's journal, while pre-close accepted writes still land
+	 * before the caller releases its lease.
+	 */
+	close(): Promise<void> {
+		this.#closed = true;
+		return this.flush();
 	}
 
 	async load(): Promise<readonly PendingImage[]> {
