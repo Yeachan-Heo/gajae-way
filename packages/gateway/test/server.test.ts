@@ -6840,6 +6840,23 @@ test("monitor verbs admit any current hosted session while enforcing token valid
 		expect(await request(other, "monitor.inspect", { monitorId: ordinaryMonitorId })).toMatchObject({
 			result: { monitor: { monitorId: ordinaryMonitorId } },
 		});
+		// Invalid and session-bearing adapter connections cannot remove monitors.
+		expect(await request(invalid, "monitor.remove", { monitorId: ordinaryMonitorId })).toMatchObject({
+			error: { code: "unauthorized" },
+		});
+		expect(await request(adapterWithSession, "monitor.remove", { monitorId: ordinaryMonitorId })).toMatchObject({
+			error: { code: "unauthorized" },
+		});
+		expect(f.database.monitors.row(ordinaryMonitorId)).toBeDefined();
+		// A current non-owner session can still remove an ordinary monitor without routing authority.
+		const otherRemovableAdded = await request(other, "monitor.add", {
+			...ordinarySpec,
+			name: "pr-watcher-removable",
+		});
+		const otherRemovableId = otherRemovableAdded?.result?.monitorId as string;
+		expect(await request(other, "monitor.remove", { monitorId: otherRemovableId })).toMatchObject({
+			result: { removed: true },
+		});
 		// Non-owner sessions cannot configure continuous coverage on add or update.
 		expect(
 			await request(other, "monitor.update", { monitorId: ordinaryMonitorId, continuousCoverage: true }),
@@ -7069,6 +7086,9 @@ test("monitor verbs admit any current hosted session while enforcing token valid
 			expect(await request(other, "monitor.test", { monitorId: ordinaryMonitorId })).toMatchObject({
 				error: { code: "unauthorized" },
 			});
+			expect(await request(other, "monitor.remove", { monitorId: ordinaryMonitorId })).toMatchObject({
+				error: { code: "unauthorized" },
+			});
 			const staleAfterRotation = await connectSession(otherToken);
 			try {
 				expect(await request(staleAfterRotation, "monitor.add", { ...ordinarySpec, name: "stale-add" })).toMatchObject({
@@ -7084,6 +7104,9 @@ test("monitor verbs admit any current hosted session while enforcing token valid
 					error: { code: "unauthorized" },
 				});
 				expect(await request(staleAfterRotation, "monitor.test", { monitorId: ordinaryMonitorId })).toMatchObject({
+					error: { code: "unauthorized" },
+				});
+				expect(await request(staleAfterRotation, "monitor.remove", { monitorId: ordinaryMonitorId })).toMatchObject({
 					error: { code: "unauthorized" },
 				});
 			} finally {
@@ -7174,6 +7197,74 @@ test("non-owner hosted sessions cannot change monitor routing to redirect report
 		expect(followAdded?.error).toBeUndefined();
 		expect(followAdded?.result?.reportTo).toEqual(ownerOrigin);
 		const followId = followAdded?.result?.monitorId as string;
+		// A non-owner hosted session may add an ordinary monitor with default/omitted routing,
+		// including explicit forms that resolve to the same owner baseline.
+		const otherOrdinaryAdded = await request(other, "monitor.add", {
+			name: "non-owner-ordinary-add",
+			trigger,
+			eventTypes: ["other.ordinary.add"],
+		});
+		expect(otherOrdinaryAdded?.error).toBeUndefined();
+		const otherOrdinaryId = otherOrdinaryAdded?.result?.monitorId as string;
+		expect(typeof otherOrdinaryId).toBe("string");
+		expect(registry.get(otherOrdinaryId)?.channelTarget).toBeNull();
+		expect(registry.get(otherOrdinaryId)?.publication).toEqual({ kind: "owner" });
+		expect(registry.get(otherOrdinaryId)?.reportTo).toBeUndefined();
+		const otherDefaultEquivalentAdded = await request(other, "monitor.add", {
+			name: "non-owner-default-equivalent-add",
+			trigger,
+			eventTypes: ["other.default.equivalent.add"],
+			channelTarget: null,
+			publication: { kind: "owner" },
+		});
+		expect(otherDefaultEquivalentAdded?.error).toBeUndefined();
+		// Any caller-selected route on add requires owner or direct local operator authority,
+		// including routing to the caller's own conversation.
+		const rejectedRoutingAdds = [
+			{ reportTo: otherOrigin },
+			{ reportTo: ownerReportOrigin },
+			{ reportTo: null },
+			{ channelTarget: { origin: otherOrigin } },
+			{ channelTarget: { origin: ownerReportOrigin } },
+			{ publication: { kind: "target" as const, target: { origin: otherOrigin } } },
+			{ publication: { kind: "target" as const, target: { origin: ownerReportOrigin } } },
+			{ publication: { kind: "none" as const } },
+		] as const;
+		for (const [index, routing] of rejectedRoutingAdds.entries()) {
+			expect(
+				await request(other, "monitor.add", {
+					name: `other-routed-add-${index}`,
+					trigger,
+					eventTypes: [`other.routed.add.${index}`],
+					...routing,
+				}),
+			).toMatchObject({ error: { code: "unauthorized" } });
+		}
+		expect(
+			registry.list().filter((monitor) => monitor.eventTypes.some((type) => type.startsWith("other.routed.add."))),
+		).toEqual([]);
+		// The configured owner session and a direct local operator may add monitors with routing.
+		const allowedRoutingAdds = [
+			{ reportTo: ownerReportOrigin },
+			{ reportTo: null },
+			{ channelTarget: { origin: ownerReportOrigin } },
+			{ publication: { kind: "target" as const, target: { origin: ownerReportOrigin } } },
+			{ publication: { kind: "none" as const } },
+		] as const;
+		for (const [actor, client] of [
+			["owner", owner],
+			["operator", operator],
+		] as const) {
+			for (const [index, routing] of allowedRoutingAdds.entries()) {
+				const added = await request(client, "monitor.add", {
+					name: `${actor}-routed-add-${index}`,
+					trigger,
+					eventTypes: [`${actor}.routed.add.${index}`],
+					...routing,
+				});
+				expect(added?.error).toBeUndefined();
+			}
+		}
 		// A non-owner hosted session may operate an ordinary monitor, but must not redirect where its reports or output go.
 		expect(await request(other, "monitor.update", { monitorId: pinnedId, reportTo: otherOrigin })).toMatchObject({
 			error: { code: "unauthorized" },

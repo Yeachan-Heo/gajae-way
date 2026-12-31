@@ -340,6 +340,56 @@ function legacyPublication(target: MonitorSpec["channelTarget"]): MonitorPublica
 	return target ? { kind: "target", target } : { kind: "owner" };
 }
 
+type MonitorRoutingPatch = {
+	readonly reportTo?: OriginRef | null;
+	readonly channelTarget?: MonitorChannelTarget | null;
+	readonly publication?: MonitorPublication;
+};
+
+type MonitorRoutingState = {
+	readonly channelTarget: MonitorChannelTarget | null;
+	readonly publication: MonitorPublication | undefined;
+	readonly reportTo: OriginRef | null | undefined;
+	readonly storedBinding: string | undefined;
+	readonly storedProvenance: ReportToProvenance | undefined;
+};
+
+function routingFieldsSpecified(patch: MonitorRoutingPatch): boolean {
+	return patch.reportTo !== undefined || Object.hasOwn(patch, "channelTarget") || patch.publication !== undefined;
+}
+
+// New monitors start with owner publication, no channel target, and an unpinned
+// reportTo that follows a null channel target — the state decodePersistedRouting
+// yields for a freshly added monitor.
+const DEFAULT_ADD_ROUTING: MonitorRoutingState = {
+	channelTarget: null,
+	publication: { kind: "owner" },
+	reportTo: undefined,
+	storedBinding: undefined,
+	storedProvenance: "follow",
+};
+
+function routingPatchChanges(current: MonitorRoutingState, patch: MonitorRoutingPatch): boolean {
+	const resolved = resolveReportToUpdate(current.reportTo, current.storedBinding, current.storedProvenance, patch);
+	if (!isDeepStrictEqual(resolved.reportTo, current.reportTo)) return true;
+	if (resolved.provenance !== undefined) {
+		const nextStoredProvenance = resolved.provenance === null ? undefined : resolved.provenance;
+		if (nextStoredProvenance !== current.storedProvenance) return true;
+	}
+	if (patch.publication !== undefined) {
+		if (!isDeepStrictEqual(patch.channelTarget ?? null, current.channelTarget)) return true;
+		if (!isDeepStrictEqual(patch.publication, current.publication)) return true;
+	} else if (Object.hasOwn(patch, "channelTarget")) {
+		if (patch.channelTarget === undefined) {
+			if (current.channelTarget !== null) return true;
+		} else {
+			if (!isDeepStrictEqual(patch.channelTarget, current.channelTarget)) return true;
+			if (!isDeepStrictEqual(legacyPublication(patch.channelTarget), current.publication)) return true;
+		}
+	}
+	return false;
+}
+
 export class MonitorRegistry {
 	readonly #database: Store;
 	readonly #engine: GatewayEngine;
@@ -577,6 +627,16 @@ export class MonitorRegistry {
 		};
 	}
 	/**
+	 * Whether a new monitor spec supplies effective routing that differs from the
+	 * default creation baseline (`channelTarget` null, `publication` owner, unpinned
+	 * `reportTo`). Shares the update comparison so add and update enforce one
+	 * owner/direct-operator routing boundary.
+	 */
+	addChangesRouting(spec: MonitorSpec): boolean {
+		if (!spec || typeof spec !== "object" || !routingFieldsSpecified(spec)) return false;
+		return routingPatchChanges(DEFAULT_ADD_ROUTING, spec);
+	}
+	/**
 	 * Whether an update patch would change the monitor's output or report routing
 	 * (`reportTo`, `channelTarget`, `publication`). Reads persisted routing state
 	 * directly so a stored-but-unloadable row cannot bypass the routing authority gate.
@@ -584,42 +644,28 @@ export class MonitorRegistry {
 	updateChangesRouting(monitorId: string, params: MonitorUpdateParams): boolean {
 		const row = this.#database.monitors.row(monitorId);
 		if (!row || !params || typeof params !== "object") return false;
-		if (params.reportTo === undefined && !Object.hasOwn(params, "channelTarget") && params.publication === undefined)
-			return false;
+		if (!routingFieldsSpecified(params)) return false;
 		const reportToKey = monitorReportToMetaKey(monitorId);
 		const provenanceKey = monitorReportToProvenanceMetaKey(monitorId);
 		const storedBinding = this.#database.core.metaGet(reportToKey);
 		const storedProvenance = parseReportToProvenance(this.#database.core.metaGet(provenanceKey));
-		let channelTarget: MonitorChannelTarget | null;
-		let publication: MonitorPublication | undefined;
-		let currentReportTo: OriginRef | null | undefined;
+		let decoded: ReturnType<typeof decodePersistedRouting>;
 		try {
-			const decoded = decodePersistedRouting(row, storedBinding, storedProvenance);
-			channelTarget = decoded.channelTarget;
-			publication = decoded.publication;
-			currentReportTo = decoded.reportTo;
+			decoded = decodePersistedRouting(row, storedBinding, storedProvenance);
 		} catch {
 			// An update cannot load this row either; leave validation to the update itself.
 			return false;
 		}
-		const resolved = resolveReportToUpdate(currentReportTo, storedBinding, storedProvenance, params);
-		if (!isDeepStrictEqual(resolved.reportTo, currentReportTo)) return true;
-		if (resolved.provenance !== undefined) {
-			const nextStoredProvenance = resolved.provenance === null ? undefined : resolved.provenance;
-			if (nextStoredProvenance !== storedProvenance) return true;
-		}
-		if (params.publication !== undefined) {
-			if (!isDeepStrictEqual(params.channelTarget ?? null, channelTarget)) return true;
-			if (!isDeepStrictEqual(params.publication, publication)) return true;
-		} else if (Object.hasOwn(params, "channelTarget")) {
-			if (params.channelTarget === undefined) {
-				if (channelTarget !== null) return true;
-			} else {
-				if (!isDeepStrictEqual(params.channelTarget, channelTarget)) return true;
-				if (!isDeepStrictEqual(legacyPublication(params.channelTarget), publication)) return true;
-			}
-		}
-		return false;
+		return routingPatchChanges(
+			{
+				channelTarget: decoded.channelTarget,
+				publication: decoded.publication,
+				reportTo: decoded.reportTo,
+				storedBinding,
+				storedProvenance,
+			},
+			params,
+		);
 	}
 	#read(monitorId: string, checkCoverageCheckpoints = true) {
 		const row = this.#database.monitors.row(monitorId);
