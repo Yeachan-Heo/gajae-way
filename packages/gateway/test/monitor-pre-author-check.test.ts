@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -516,6 +517,14 @@ esac`,
 		db.close();
 
 		// Reopen store after simulated restart and inspect over Unix socket RPC.
+		const operatorToken = "5b".repeat(32);
+		const previousVerifier = process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+		process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = createHash("sha256").update(operatorToken).digest("hex");
+		activeStops.push(() => {
+			if (previousVerifier === undefined) delete process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+			else process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = previousVerifier;
+		});
+
 		db = await Store.open(config.dbPath);
 		const sessionPort = sessionPortFromResponder({
 			bind: (key, epoch) => `${key}-session-${epoch}`,
@@ -528,51 +537,65 @@ esac`,
 			sessionPort,
 			onStop: () => db.close(),
 		});
-		let socket: Awaited<ReturnType<typeof Bun.connect>> | undefined;
-		activeStops.push(async () => {
-			socket?.end();
-			await server.stop();
-		});
+		activeStops.push(() => server.stop());
 
-		const frames: Array<Record<string, unknown>> = [];
-		let buffered = "";
-		socket = await Bun.connect({
-			unix: config.socketPath,
-			socket: {
-				data(_s, data) {
-					buffered += Buffer.from(data).toString("utf8");
-					const lines = buffered.split("\n");
-					buffered = lines.pop() ?? "";
-					for (const line of lines) if (line) frames.push(JSON.parse(line));
+		const connectAndInspect = async (helloPayload: Record<string, unknown>) => {
+			const frames: Array<Record<string, unknown>> = [];
+			let buffered = "";
+			const socket = await Bun.connect({
+				unix: config.socketPath,
+				socket: {
+					data(_s, data) {
+						buffered += Buffer.from(data).toString("utf8");
+						const lines = buffered.split("\n");
+						buffered = lines.pop() ?? "";
+						for (const line of lines) if (line) frames.push(JSON.parse(line));
+					},
 				},
-			},
-		});
-		socket.write(`${JSON.stringify({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } })}\n`);
-		await waitFor(() => frames.find((frame) => frame.type === "negotiated"), "negotiation");
-
-		const reqId = crypto.randomUUID();
-		socket.write(
-			`${JSON.stringify({
-				v: "0.1",
-				type: "request",
-				id: reqId,
-				verb: "monitor.inspect",
-				params: { monitorId: monitor.monitorId },
-			})}\n`,
-		);
-		const response = await waitFor(() => frames.find((frame) => frame.id === reqId), "monitor.inspect response");
-		expect(response.type).toBe("response");
-		const result = response.result as {
-			preAuthor?: {
-				processedRevision?: string;
-				skippedTotal: number;
-				lastObservation?: { outcome: string; revision?: string; proofRef?: string };
-			};
+			});
+			try {
+				socket.write(`${JSON.stringify({ v: "0.1", type: "hello", payload: helloPayload })}\n`);
+				await waitFor(() => frames.find((frame) => frame.type === "negotiated"), "negotiation");
+				const reqId = crypto.randomUUID();
+				socket.write(
+					`${JSON.stringify({
+						v: "0.1",
+						type: "request",
+						id: reqId,
+						verb: "monitor.inspect",
+						params: { monitorId: monitor.monitorId },
+					})}\n`,
+				);
+				const response = await waitFor(() => frames.find((frame) => frame.id === reqId), "monitor.inspect response");
+				expect(response.type).toBe("response");
+				return response.result as {
+					preAuthor?: {
+						processedRevision?: string;
+						skippedTotal: number;
+						lastObservation?: { outcome: string; revision?: string; proofRef?: string };
+					};
+				};
+			} finally {
+				socket.end();
+			}
 		};
-		expect(result.preAuthor?.processedRevision).toBe("rev-42");
-		expect(result.preAuthor?.skippedTotal).toBe(1);
-		expect(result.preAuthor?.lastObservation?.outcome).toBe("unchanged");
-		expect(result.preAuthor?.lastObservation?.proofRef).toBe("proof-rev-42");
+
+		// Non-operator connections (unauthenticated and adapter) must not receive script-derived preAuthor diagnostics.
+		const unauthenticatedResult = await connectAndInspect({ supportedVersions: ["0.1"] });
+		expect(unauthenticatedResult.preAuthor).toBeUndefined();
+		const adapterResult = await connectAndInspect({
+			supportedVersions: ["0.1"],
+			adapter: { platform: "discord" },
+			operatorToken,
+		});
+		expect(adapterResult.preAuthor).toBeUndefined();
+
+		// Operator-authorized connection receives the persisted preAuthor diagnostics.
+		const operatorResult = await connectAndInspect({ supportedVersions: ["0.1"], operatorToken });
+		expect(operatorResult.preAuthor?.processedRevision).toBe("rev-42");
+		expect(operatorResult.preAuthor?.skippedTotal).toBe(1);
+		expect(operatorResult.preAuthor?.lastObservation?.outcome).toBe("unchanged");
+		expect(operatorResult.preAuthor?.lastObservation?.proofRef).toBe("proof-rev-42");
 	});
 
 	test("evaluator rejects truncated output, control chars, and every blocker flag without skipping", () => {
@@ -1344,4 +1367,130 @@ esac`,
 			"skip after changed settled",
 		);
 	}, 15_000);
+
+	test("startup reconciles retained proofs for base-version settlements, discards unsuccessful/missing proofs, and preserves open proofs", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-precheck-reconcile-"));
+		const scriptRoot = await mkdtemp(join(tmpdir(), "gajaeway-precheck-reconcile-scripts-"));
+		tempDirs.push(home, scriptRoot);
+
+		const scriptPath = await makeTempScript(scriptRoot, "check.sh", `printf '%s' '${completeObservation("rev-2")}'`);
+		const config = makeConfig(home, scriptRoot);
+		let db = await Store.open(config.dbPath);
+		const reg1 = new MonitorRegistry(db);
+
+		const settledMonitor = reg1.add({
+			name: "reconcile-settled",
+			trigger: { kind: "script", command: [scriptPath], intervalMs: 60_000, preAuthorCheck: "json-v1" },
+			eventTypes: ["source.changed"],
+			publication: { kind: "none" },
+			enabled: false,
+		});
+		const openMonitor = reg1.add({
+			name: "reconcile-open",
+			trigger: { kind: "script", command: [scriptPath], intervalMs: 60_000, preAuthorCheck: "json-v1" },
+			eventTypes: ["source.changed"],
+			publication: { kind: "none" },
+			enabled: false,
+		});
+
+		// Head admits rev-1, rev-2, rev-3, and rev-missing on settledMonitor, plus rev-open on openMonitor.
+		const admitChanged = (monitorId: string, revision: string, at: string) => {
+			const res = reg1.evaluateScriptPreAuthor(
+				monitorId,
+				completeObservation(revision),
+				true,
+				{ exitCode: 0, expired: false, truncated: false },
+				at,
+			);
+			if (res.kind !== "admit" || res.outcome !== "changed") throw new Error(`expected changed admit for ${revision}`);
+			return res;
+		};
+
+		const eval1 = admitChanged(settledMonitor.monitorId, "rev-1", "2026-12-31T05:00:00.000Z");
+		const eval2 = admitChanged(settledMonitor.monitorId, "rev-2", "2026-12-31T05:01:00.000Z");
+		const eval3 = admitChanged(settledMonitor.monitorId, "rev-3", "2026-12-31T05:02:00.000Z");
+		const evalMissing = admitChanged(settledMonitor.monitorId, "rev-missing", "2026-12-31T05:03:00.000Z");
+		const evalOpen = admitChanged(openMonitor.monitorId, "rev-open", "2026-12-31T05:04:00.000Z");
+
+		const event1 = crypto.randomUUID();
+		const event2 = crypto.randomUUID();
+		const event3 = crypto.randomUUID();
+		const eventMissing = crypto.randomUUID();
+		const eventOpen = crypto.randomUUID();
+
+		db.transaction((tx) => {
+			for (const [eventId, monitorId, ev, at] of [
+				[event1, settledMonitor.monitorId, eval1, "2026-12-31T05:00:00.000Z"],
+				[event2, settledMonitor.monitorId, eval2, "2026-12-31T05:01:00.000Z"],
+				[event3, settledMonitor.monitorId, eval3, "2026-12-31T05:02:00.000Z"],
+				[eventOpen, openMonitor.monitorId, evalOpen, "2026-12-31T05:04:00.000Z"],
+			] as const) {
+				db.monitors.eventCreate(tx, {
+					eventId,
+					monitorId,
+					eventType: "source.changed",
+					payloadJson: JSON.stringify(ev.payload),
+					firedAt: at,
+				});
+				savePreAuthorEventProof(db.core, eventId, ev.proof);
+			}
+			// Proof whose event row was pruned/missing.
+			savePreAuthorEventProof(db.core, eventMissing, evalMissing.proof);
+		});
+		db.close();
+
+		// Simulate base-version transitions directly in SQLite (bypassing head's pre-author settlement hook).
+		const rawDb = new Database(config.dbPath);
+		rawDb
+			.prepare("UPDATE monitor_events SET stage = 'delivered', updated_at = ? WHERE event_id = ?")
+			.run("2026-12-31T05:00:30.000Z", event1);
+		rawDb
+			.prepare("UPDATE monitor_events SET stage = 'authored_no_delivery', updated_at = ? WHERE event_id = ?")
+			.run("2026-12-31T05:01:30.000Z", event2);
+		rawDb
+			.prepare("UPDATE monitor_events SET stage = 'failed_no_retry', updated_at = ? WHERE event_id = ?")
+			.run("2026-12-31T05:02:30.000Z", event3);
+		rawDb.close();
+
+		// Reopen on head and start MonitorRuntime to trigger startup proof reconciliation.
+		db = await Store.open(config.dbPath);
+		activeStops.push(() => db.close());
+		const reg2 = new MonitorRegistry(db);
+		const runtime = new MonitorRuntime(config, reg2, {
+			submit: () => crypto.randomUUID(),
+			submitPreAuthor: () => crypto.randomUUID(),
+		} as unknown as MonitorPropagator);
+		activeStops.push(() => runtime.stop());
+		await runtime.start();
+
+		// Base-settled rev-1 and rev-2 advance processedRevision to rev-2; unsuccessful/missing proofs are discarded.
+		const settledState = readPreAuthorState(db.core, settledMonitor.monitorId);
+		expect(settledState.processedRevision).toBe("rev-2");
+		expect(settledState.processedSequence).toBe(2);
+		expect(settledState.processedEventId).toBe(event2);
+		expect(settledState.processedAt).toBe("2026-12-31T05:01:30.000Z");
+		expect(readPreAuthorEventProof(db.core, settledMonitor.monitorId, event1)).toBeUndefined();
+		expect(readPreAuthorEventProof(db.core, settledMonitor.monitorId, event2)).toBeUndefined();
+		expect(readPreAuthorEventProof(db.core, settledMonitor.monitorId, event3)).toBeUndefined();
+		expect(readPreAuthorEventProof(db.core, settledMonitor.monitorId, eventMissing)).toBeUndefined();
+
+		// Next identical rev-2 observation skips cleanly instead of authoring a duplicate.
+		const afterReconcile = reg2.evaluateScriptPreAuthor(
+			settledMonitor.monitorId,
+			completeObservation("rev-2"),
+			true,
+			{ exitCode: 0, expired: false, truncated: false },
+			"2026-12-31T05:05:00.000Z",
+		);
+		expect(afterReconcile.kind).toBe("unchanged");
+
+		// Open event preserves its proof across startup and advances processedRevision once settled.
+		expect(readPreAuthorState(db.core, openMonitor.monitorId).processedRevision).toBeUndefined();
+		expect(readPreAuthorEventProof(db.core, openMonitor.monitorId, eventOpen)?.revision).toBe("rev-open");
+		db.transaction((tx) => {
+			db.monitors.eventUpdate(tx, eventOpen, "delivered");
+		});
+		expect(readPreAuthorState(db.core, openMonitor.monitorId).processedRevision).toBe("rev-open");
+		expect(readPreAuthorEventProof(db.core, openMonitor.monitorId, eventOpen)).toBeUndefined();
+	});
 });

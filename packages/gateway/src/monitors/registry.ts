@@ -45,6 +45,7 @@ import {
 	preAuthorStateKey,
 	readPreAuthorEventProof,
 	readPreAuthorState,
+	recordPreAuthorSettlement,
 	savePreAuthorState,
 } from "./pre-author-check";
 import { validateProcedureFiles } from "./procedure";
@@ -845,6 +846,16 @@ export class MonitorRegistry {
 					}
 				}
 			}
+			const settledProofs: Array<{
+				readonly monitorId: string;
+				readonly eventId: string;
+				readonly eventType: string;
+				readonly currentEventType: string;
+				readonly configFingerprint: string;
+				readonly sequence: number;
+				readonly settledAt: string;
+			}> = [];
+			const nowIso = new Date().toISOString();
 			for (const key of this.#database.core.metaKeysInRange(
 				PRE_AUTHOR_PROOF_META_PREFIX,
 				`${PRE_AUTHOR_PROOF_META_PREFIX}\uffff`,
@@ -870,7 +881,46 @@ export class MonitorRegistry {
 					parsedProof.configFingerprint !== binding.configFingerprint
 				) {
 					this.#database.core.metaDelete(key);
+					continue;
 				}
+				const event = this.#database.monitors.eventGet(eventId);
+				if (!event || event.monitor_id !== monitorId || event.event_type !== binding.eventType) {
+					this.#database.core.metaDelete(key);
+					continue;
+				}
+				if (event.stage === "delivered" || event.stage === "authored_no_delivery") {
+					settledProofs.push({
+						monitorId,
+						eventId,
+						eventType: event.event_type,
+						currentEventType: binding.eventType,
+						configFingerprint: binding.configFingerprint,
+						sequence: parsedProof.sequence,
+						settledAt: event.updated_at || nowIso,
+					});
+					continue;
+				}
+				const isOpen =
+					event.stage === "admitted" ||
+					event.stage === "batched" ||
+					event.stage === "dispatched" ||
+					event.stage === "authored" ||
+					event.stage === "failed";
+				if (!isOpen) {
+					this.#database.core.metaDelete(key);
+				}
+			}
+			settledProofs.sort((left, right) => left.sequence - right.sequence);
+			for (const item of settledProofs) {
+				recordPreAuthorSettlement(
+					this.#database.core,
+					item.monitorId,
+					item.eventId,
+					item.eventType,
+					item.currentEventType,
+					item.configFingerprint,
+					item.settledAt,
+				);
 			}
 		});
 	}

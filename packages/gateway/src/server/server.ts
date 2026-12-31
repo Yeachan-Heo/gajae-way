@@ -3339,7 +3339,7 @@ async function handleRequest(
 				};
 			});
 			const catchUp = runtime.registry.cronState(monitorId);
-			const preAuthor = options.database.monitors.preAuthorDiagnostic(monitorId);
+			const preAuthor = operatorAuthority ? options.database.monitors.preAuthorDiagnostic(monitorId) : undefined;
 			connection.write({
 				v: PROFILE_VERSION,
 				type: "response",
