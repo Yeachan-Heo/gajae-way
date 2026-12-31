@@ -21,8 +21,9 @@ import {
 	psParentCarriesLaunchMarker,
 	resolveGajaewayBinary,
 	runDown,
-	runUp,
+	runUp as runUpProduction,
 	UNIX_UP_LAUNCH_PROCESS_TABLE_ARGS,
+	type UpOptions,
 	type UpResult,
 	type UpSpawnedProcess,
 	type UpSpawnSpec,
@@ -52,6 +53,22 @@ function fakeOwnershipHandleOpener(
 		close: () => {},
 	});
 }
+
+/**
+ * Simulates Linux pidfd ownership for tests that use fake children (or shell
+ * fixtures) which cannot install an up stop-control endpoint. The stop-control
+ * launch path is exercised explicitly by tests that pass
+ * `openProcessOwnershipHandle: () => undefined`.
+ */
+function simulatedKernelOwnership(_pid: number): ProcessOwnershipHandle {
+	return {
+		signal: () => true,
+		close: () => {},
+	};
+}
+
+const runUp = (args: readonly string[], options: UpOptions): Promise<UpResult> =>
+	runUpProduction(args, { openProcessOwnershipHandle: simulatedKernelOwnership, ...options });
 
 async function realProcessStartIdentity(pid: number): Promise<string | undefined> {
 	if (process.platform === "linux") {
@@ -720,6 +737,79 @@ describe("gajaeway up", () => {
 			[41_002, "SIGTERM"], // daemon fallback
 			[41_001, "SIGTERM"], // broker last
 		]);
+	});
+
+	test("skips the broker launch for CLI engines and AGY embedded/external server configs", async () => {
+		const cases: Array<{ readonly engine: string; readonly agy?: Record<string, unknown> }> = [
+			{ engine: "claude" },
+			{ engine: "codex" },
+			{ engine: "agy", agy: { serverMode: "embedded" } },
+			{ engine: "agy", agy: { attachExternalServer: true } },
+		];
+		for (const { engine, agy } of cases) {
+			const home = await mkdtemp(join(tmpdir(), `gajaeway-up-no-broker-${engine}-`));
+			const binDir = await mkdtemp(join(tmpdir(), `gajaeway-up-no-broker-${engine}-bin-`));
+			tempDirs.push(home, binDir);
+			await writeFile(
+				join(home, "config.json"),
+				JSON.stringify({ schemaVersion: 1, engine, ...(agy === undefined ? {} : { agy }) }),
+			);
+			await mkdir(join(home, "workspace"), { recursive: true });
+			await writeFile(join(home, "workspace", "SOUL.md"), "# Existing\n");
+			await writeFile(join(binDir, "gajaeway-gateway"), "#!/bin/sh\n", { mode: 0o755 });
+
+			const spawned: UpSpawnSpec[] = [];
+			let probes = 0;
+			let nextPid = 88_000;
+			const res = await runUp(["--bin-dir", binDir], {
+				home,
+				brokerSettleMs: 0,
+				pollIntervalMs: 1,
+				sleep: async () => {},
+				log: () => {},
+				probeGateway: async () => ++probes >= 2,
+				readProcessStartIdentity: (pid) => `seam:${pid}`,
+				spawnDetached: (spec) => {
+					spawned.push(spec);
+					return fakeSpawned(++nextPid);
+				},
+			});
+
+			expect(res.alreadyRunning).toBe(false);
+			expect(spawned.map((spec) => spec.args[0])).toEqual(["daemon"]);
+			const saved = JSON.parse(await readFile(join(home, "up-pids.json"), "utf8")) as {
+				processes: Array<{ role: string }>;
+			};
+			expect(saved.processes.map((proc) => proc.role)).toEqual(["daemon"]);
+		}
+	});
+
+	test("reads the setup-written engine before deciding whether to launch a broker", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-up-no-broker-setup-"));
+		const binDir = await mkdtemp(join(tmpdir(), "gajaeway-up-no-broker-setup-bin-"));
+		tempDirs.push(home, binDir);
+		await writeFile(join(binDir, "gajaeway-gateway"), "#!/bin/sh\n", { mode: 0o755 });
+		const spawned: UpSpawnSpec[] = [];
+		let probes = 0;
+		let nextPid = 88_100;
+		await runUp(["--engine", "codex", "--bin-dir", binDir], {
+			home,
+			skipSpawn: true,
+			brokerSettleMs: 0,
+			pollIntervalMs: 1,
+			sleep: async () => {},
+			log: () => {},
+			runSetupFn: async () => {
+				await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "codex" }));
+			},
+			probeGateway: async () => ++probes >= 2,
+			readProcessStartIdentity: (pid) => `seam:${pid}`,
+			spawnDetached: (spec) => {
+				spawned.push(spec);
+				return fakeSpawned(++nextPid);
+			},
+		});
+		expect(spawned.map((spec) => spec.args[0])).toEqual(["daemon"]);
 	});
 
 	test("skips setup and spawn when already configured and reports cleanly if gateway is already running", async () => {

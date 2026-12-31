@@ -17,6 +17,7 @@ if (mode === "before-registration") {
 		log: () => {},
 		probeGateway: async () => false,
 		readProcessStartIdentity: () => new Promise<string | undefined>(() => {}),
+		openProcessOwnershipHandle: () => ({ signal: () => true, close: () => {} }),
 	});
 } else {
 	// Leaves the detached stack tracked and blocks in readiness polling so the test can
@@ -30,5 +31,6 @@ if (mode === "before-registration") {
 		timeoutMs: 60_000,
 		log: () => {},
 		probeGateway: async () => ({ live: false, ready: false }),
+		openProcessOwnershipHandle: () => ({ signal: () => true, close: () => {} }),
 	});
 }

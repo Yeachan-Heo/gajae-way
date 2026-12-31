@@ -29,6 +29,7 @@ import {
 } from "@gajae-gateway/home";
 import { GajaewayClient } from "@gajae-gateway/sdk";
 import { effectiveGatewaySocketPath, gatewaySocketAcceptsConnections } from "./gateway-status";
+import { readServiceEngineConfig } from "./services";
 import { enabledAdapters, type RunSetupOptions, runSetup, SETUP_ENGINES, type SetupEngine, SetupError } from "./setup";
 import { type RunSpawnOptions, runSpawn } from "./spawn";
 
@@ -1263,8 +1264,9 @@ async function defaultShutdownGateway(
  * 1. Runs `gajaeway setup` if `config.json` is missing (forwarding `--engine`, `--open`, etc.;
  *    these setup flags are ignored when `config.json` already exists — run `gajaeway setup` then `up`).
  * 2. Runs `gajaeway spawn` if `workspace/SOUL.md` is missing so the employee starts with tailored persona files.
- * 3. Starts `gajaeway-gateway broker`, `gajaeway-gateway daemon`, and all enabled adapters in detached mode
- *    with logs under `$GAJAEWAY_HOME/logs/`, waiting until the gateway socket reports healthy.
+ * 3. Starts `gajaeway-gateway broker` when the configured engine uses one, `gajaeway-gateway daemon`,
+ *    and all enabled adapters in detached mode with logs under `$GAJAEWAY_HOME/logs/`, waiting
+ *    until the gateway socket reports healthy.
  */
 export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: UpOptions): Promise<UpResult> {
 	const cliArgs: readonly string[] = Array.isArray(args) ? args : [];
@@ -1736,10 +1738,13 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 
 		await ensureLogsDir();
 
+		const brokerRequired = !(await readServiceEngineConfig(home)).skipBrokerUnit;
 		// Reconcile any surviving detached processes (e.g. broker/adapters still alive after a daemon crash)
 		// so restarting the stack never drops ownership or spawns duplicates of already-running roles.
-		log("Starting broker, gateway daemon, and adapters...");
-		if (!(await roleAlive("broker"))) {
+		log(
+			brokerRequired ? "Starting broker, gateway daemon, and adapters..." : "Starting gateway daemon and adapters...",
+		);
+		if (brokerRequired && !(await roleAlive("broker"))) {
 			await spawnTracked("broker", gatewayBinary, {
 				cmd: gatewayBinary,
 				args: ["broker"],
@@ -1791,8 +1796,11 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 				lastProbe.live && !lastProbe.ready
 					? "gateway responded but readiness.ready stayed false"
 					: "gateway daemon did not become ready";
+			const readinessLogs = brokerRequired
+				? [join(logsDir, "broker.log"), join(logsDir, "daemon.log")]
+				: [join(logsDir, "daemon.log")];
 			throw new SetupError(
-				`${readinessDetail} within ${timeoutMs}ms; inspect ${join(logsDir, "broker.log")} and ${join(logsDir, "daemon.log")} (run \`gajaeway down\` to clean up detached processes)`,
+				`${readinessDetail} within ${timeoutMs}ms; inspect ${readinessLogs.join(" and ")} (run \`gajaeway down\` to clean up detached processes)`,
 			);
 		}
 
