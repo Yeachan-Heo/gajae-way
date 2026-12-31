@@ -66,11 +66,20 @@ export interface SpawnScanProfile {
 	readonly introMessage: string;
 }
 
+export type SpawnPlannedAction = "create" | "keep" | "overwrite" | "conflict";
+
+export interface SpawnFilePlan {
+	readonly path: string;
+	readonly action: SpawnPlannedAction;
+	readonly reason?: string;
+}
+
 export interface SpawnResult {
 	readonly profile: SpawnScanProfile;
 	readonly workspaceDir: string;
 	readonly written: readonly string[];
 	readonly skipped: readonly string[];
+	readonly planned?: readonly SpawnFilePlan[];
 	readonly scan: SpawnScanSummary;
 	readonly dryRun: boolean;
 }
@@ -1231,6 +1240,41 @@ async function replaceFileAtomically(path: string, content: string): Promise<voi
 	}
 }
 
+async function previewPlannedFiles(
+	home: string,
+	workspaceDir: string,
+	plannedFiles: readonly (readonly [string, string])[],
+	force: boolean,
+): Promise<SpawnFilePlan[]> {
+	const homeEntry = await lstatIfExists(home, "home");
+	if (homeEntry) await validateDirectoryPath(home, "home", homeEntry);
+	if (!homeEntry) return plannedFiles.map(([path]) => ({ path, action: "create" }));
+
+	const workspaceEntry = await lstatIfExists(workspaceDir, "workspace");
+	if (workspaceEntry) await validateDirectoryPath(workspaceDir, "workspace", workspaceEntry);
+	if (!workspaceEntry) return plannedFiles.map(([path]) => ({ path, action: "create" }));
+
+	const planned: SpawnFilePlan[] = [];
+	for (const [filePath] of plannedFiles) {
+		const existing = await lstatIfExists(filePath, basename(filePath));
+		if (!existing) {
+			planned.push({ path: filePath, action: "create" });
+			continue;
+		}
+		const isPlanFile = filePath.endsWith("spawn-plan.json");
+		if (force || isPlanFile) {
+			if (existing.isDirectory()) {
+				planned.push({ path: filePath, action: "conflict", reason: "destination is a directory" });
+			} else {
+				planned.push({ path: filePath, action: "overwrite" });
+			}
+			continue;
+		}
+		planned.push({ path: filePath, action: "keep" });
+	}
+	return planned;
+}
+
 export async function runSpawn(args: readonly string[], options: RunSpawnOptions): Promise<SpawnResult> {
 	const parsed = parseSpawnArgs(args);
 	const env = options.env ?? process.env;
@@ -1305,8 +1349,11 @@ export async function runSpawn(args: readonly string[], options: RunSpawnOptions
 
 	const written: string[] = [];
 	const skipped: string[] = [];
+	let planned: SpawnFilePlan[] | undefined;
 
-	if (!parsed.dryRun) {
+	if (parsed.dryRun) {
+		planned = await previewPlannedFiles(options.home, workspaceDir, plannedFiles, parsed.force);
+	} else {
 		await ensureDirectoryForSpawn(options.home, "home", true);
 		await ensureDirectoryForSpawn(workspaceDir, "workspace", false);
 		for (const [filePath, content] of plannedFiles) {
@@ -1331,6 +1378,7 @@ export async function runSpawn(args: readonly string[], options: RunSpawnOptions
 		workspaceDir,
 		written,
 		skipped,
+		...(planned ? { planned } : {}),
 		scan,
 		dryRun: parsed.dryRun,
 	};
@@ -1374,7 +1422,25 @@ export async function runSpawn(args: readonly string[], options: RunSpawnOptions
 			`    • skipped backlog-watch suggestion for repository entry profile.repos[${skippedSuggestion.repoIndex}]: ${escapeControlCharacters(skippedSuggestion.reason)}`,
 		);
 	}
-	if (!parsed.dryRun) {
+	if (parsed.dryRun && planned) {
+		log("  Planned files (dry-run; no changes made):");
+		for (const entry of planned) {
+			const label = entry.action.padEnd(9);
+			const detail =
+				entry.action === "keep"
+					? " (pass --force to overwrite)"
+					: entry.reason
+						? ` (${escapeControlCharacters(entry.reason)})`
+						: "";
+			log(`    ${label}  ${escapeControlCharacters(entry.path)}${detail}`);
+		}
+		const counts: string[] = [];
+		for (const action of ["create", "keep", "overwrite", "conflict"] as const) {
+			const count = planned.filter((entry) => entry.action === action).length;
+			if (count > 0) counts.push(`${action} ${count}`);
+		}
+		log(`  Summary: ${counts.join(" · ")} · no files modified`);
+	} else if (!parsed.dryRun) {
 		for (const file of written) log(`  wrote ${escapeControlCharacters(file)}`);
 		for (const file of skipped) log(`  kept existing ${escapeControlCharacters(file)} (pass --force to overwrite)`);
 	}

@@ -141,14 +141,29 @@ test("ordinary factual notes beginning with Silent or No reply remain deliverabl
 		});
 		const silentNote = "Silent install completed; tests green.";
 		const noReplyNote = "No reply from upstream after 10 minutes; retrying.";
+		const trailingProseNote = "All checks passed; upstream stayed silent";
+		const awaitingNote = "Awaiting upstream; no reply";
 		const firstId = await pipeline.submitAwaitable(monitor.monitorId, "ordinary.prefix", { note: silentNote });
 		const secondId = await pipeline.submitAwaitable(monitor.monitorId, "ordinary.prefix", { note: noReplyNote });
+		const thirdId = await pipeline.submitAwaitable(monitor.monitorId, "ordinary.prefix", {
+			note: trailingProseNote,
+		});
+		const fourthId = await pipeline.submitAwaitable(monitor.monitorId, "ordinary.prefix", { note: awaitingNote });
 		expect(stage(database, firstId)).toBe("authored");
 		expect(stage(database, secondId)).toBe("authored");
+		expect(stage(database, thirdId)).toBe("authored");
+		expect(stage(database, fourthId)).toBe("authored");
 		expect(database.monitors.authoredOutput(firstId)).toBe(silentNote);
 		expect(database.monitors.authoredOutput(secondId)).toBe(noReplyNote);
-		expect(outboxTexts(database)).toEqual([silentNote, noReplyNote]);
-		expect(ctx.delivered.map((payload) => payload.text)).toEqual([silentNote, noReplyNote]);
+		expect(database.monitors.authoredOutput(thirdId)).toBe(trailingProseNote);
+		expect(database.monitors.authoredOutput(fourthId)).toBe(awaitingNote);
+		expect(outboxTexts(database)).toEqual([silentNote, noReplyNote, trailingProseNote, awaitingNote]);
+		expect(ctx.delivered.map((payload) => payload.text)).toEqual([
+			silentNote,
+			noReplyNote,
+			trailingProseNote,
+			awaitingNote,
+		]);
 	} finally {
 		await pipeline?.drain();
 		pipeline?.dispose();
@@ -437,7 +452,7 @@ test("migration 74 backfills legacy authored outputs once from their pre-decisio
 		try {
 			expect(LATEST_SCHEMA_VERSION).toBeGreaterThanOrEqual(74);
 			raw.exec("ALTER TABLE authored_outputs DROP COLUMN deliver");
-			raw.exec("DELETE FROM schema_migrations WHERE version = 74");
+			raw.exec("DELETE FROM schema_migrations WHERE version >= 74");
 			const insert = raw.query("INSERT INTO authored_outputs (event_id, output_text, authored_at) VALUES (?, ?, ?)");
 			const authoredAt = new Date().toISOString();
 			insert.run(ids.real, "Legacy concrete finding.", authoredAt);
@@ -510,7 +525,7 @@ test("migration 74 skips quarantined authored outputs without updating protected
 		const raw = new Database(path);
 		try {
 			raw.exec("ALTER TABLE authored_outputs DROP COLUMN deliver");
-			raw.exec("DELETE FROM schema_migrations WHERE version = 74");
+			raw.exec("DELETE FROM schema_migrations WHERE version >= 74");
 			const insert = raw.query("INSERT INTO authored_outputs (event_id, output_text, authored_at) VALUES (?, ?, ?)");
 			const authoredAt = new Date().toISOString();
 			insert.run(ids.active, "Active legacy finding.", authoredAt);
@@ -521,7 +536,7 @@ test("migration 74 skips quarantined authored outputs without updating protected
 		const upgraded = await Store.open(path);
 		try {
 			expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
-			expect(upgraded.schemaVersion).toBe(74);
+			expect(upgraded.schemaVersion).toBeGreaterThanOrEqual(74);
 			expect(upgraded.monitors.authoredDeliver(ids.active)).toBe(true);
 			expect(upgraded.monitors.authoredOutput(ids.quarantined)).toBe("Quarantined legacy finding.");
 			expect(upgraded.monitors.authoredDeliver(ids.quarantined)).toBe(false);
@@ -592,12 +607,13 @@ test("upgrade recovery applies the base note rule to a completed pre-74 saved op
 		const raw = new Database(path);
 		try {
 			raw.exec("ALTER TABLE authored_outputs DROP COLUMN deliver");
-			raw.exec("DELETE FROM schema_migrations WHERE version = 74");
+			raw.exec("DELETE FROM schema_migrations WHERE version >= 74");
 		} finally {
 			raw.close();
 		}
 		database = await Store.open(path);
-		expect(database.schemaVersion).toBe(74);
+		expect(database.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+		expect(database.schemaVersion).toBeGreaterThanOrEqual(74);
 		for (const id of Object.values(ids)) {
 			expect(database.core.metaGet(`monitor_authoring_turn:${id}`)).toBe(pointer);
 			expect(JSON.parse(pointer)).not.toHaveProperty("explicitDeliver");
@@ -839,13 +855,13 @@ test("upgrade from schema 73 settles swept legacy silent intents at reconcile wi
 		const raw = new Database(path);
 		try {
 			raw.exec("ALTER TABLE authored_outputs DROP COLUMN deliver");
-			raw.exec("DELETE FROM schema_migrations WHERE version = 74");
+			raw.exec("DELETE FROM schema_migrations WHERE version >= 74");
 		} finally {
 			raw.close();
 		}
 		database = await Store.open(path);
 		expect(database.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
-		expect(database.schemaVersion).toBe(74);
+		expect(database.schemaVersion).toBeGreaterThanOrEqual(74);
 		const reopenedRegistry = new MonitorRegistry(database);
 		let prompts = 0;
 		pipeline = new MonitorPropagator({
@@ -922,6 +938,26 @@ test.each([
 	[
 		"deliver true with a leading NO_REPLY marker followed by prose",
 		(eventId: string) => [{ eventId, note: "[NO_REPLY] Deploy still pending.", deliver: true }],
+	],
+	[
+		"deliver true with a trailing bare NO_REPLY token",
+		(eventId: string) => [{ eventId, note: "Checked everything. NO_REPLY", deliver: true }],
+	],
+	[
+		"deliver true with a trailing bare SILENT token",
+		(eventId: string) => [{ eventId, note: "Build green; all checks passed. SILENT", deliver: true }],
+	],
+	[
+		"deliver false with a trailing bare NO_REPLY token",
+		(eventId: string) => [{ eventId, note: "Checked every queue; no change. NO_REPLY", deliver: false }],
+	],
+	[
+		"deliver true with a trailing bare NO REPLY token",
+		(eventId: string) => [{ eventId, note: "Checked everything. NO REPLY", deliver: true }],
+	],
+	[
+		"deliver false with a trailing bare NO REPLY token",
+		(eventId: string) => [{ eventId, note: "Checked every queue; no change. NO REPLY", deliver: false }],
 	],
 	[
 		"a response over the 16 KiB ceiling",

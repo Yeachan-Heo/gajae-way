@@ -26,6 +26,8 @@ export const CAPABILITIES = [
 	"monitor.coverage",
 	/** Change-only fact suppression on monitor delivery (changeOnlyPolicy). */
 	"monitor.change-only",
+	/** Opt-in pre-author change check for script monitors (trigger.preAuthorCheck). */
+	"monitor.pre-author-check",
 	/** Explicit monitor publication modes and targets (publication). */
 	"monitor.publication",
 	/** Direct local-operator-bound canonical repository identity on repo-followup monitor creation (canonicalRepository). Requires a server-verified operator credential on hello. */

@@ -3,10 +3,21 @@ import {
 	type MonitorEventRecovery,
 	type MonitorEventSettlement,
 	type MonitorEventSettlementResolution,
+	type MonitorPreAuthorDiagnostic,
 	type MonitorProtocolFailureRecord,
 	PROTOCOL_FAILURE_REASONS,
 	type ProtocolFailureReason,
 } from "@gajae-gateway/protocol";
+import {
+	deletePreAuthorEventProof,
+	type PreAuthorMonitorBinding,
+	preAuthorStateKey,
+	readPreAuthorState,
+	recordPreAuthorAuthoredProvenance,
+	recordPreAuthorSettlement,
+	resolvePreAuthorMonitorBinding,
+	toPreAuthorDiagnostic,
+} from "../../monitors/pre-author-check";
 import type { GroupDb, StoreCore } from "../core";
 import {
 	applyCoverage,
@@ -515,6 +526,91 @@ export class MonitorsGroup {
 		saveCoverage(this.#core, event.monitor_id, state);
 	}
 
+	preAuthorMonitorBinding(monitorId: string): PreAuthorMonitorBinding | undefined {
+		const row = this.row(monitorId);
+		if (!row) return undefined;
+		return resolvePreAuthorMonitorBinding(this.#core, row);
+	}
+
+	preAuthorConfigFingerprint(monitorId: string): string | undefined {
+		return this.preAuthorMonitorBinding(monitorId)?.configFingerprint;
+	}
+
+	#recordPreAuthorAuthored(tx: WriteTx, eventId: string, expectedDispatchFingerprint?: string): void {
+		const row = this.#db
+			.prepare("SELECT monitor_id FROM monitor_events WHERE event_id = ?")
+			.getWithWrite(tx, eventId) as { monitor_id: string } | null;
+		if (!row) return;
+		const binding = this.preAuthorMonitorBinding(row.monitor_id);
+		recordPreAuthorAuthoredProvenance(
+			this.#core,
+			row.monitor_id,
+			eventId,
+			binding?.configFingerprint,
+			expectedDispatchFingerprint,
+		);
+	}
+
+	#recordPreAuthorSettlement(
+		tx: WriteTx,
+		eventId: string,
+		nowIso = new Date().toISOString(),
+		requireAuthoredProvenance = false,
+	): void {
+		const row = this.#db
+			.prepare("SELECT monitor_id, event_type FROM monitor_events WHERE event_id = ?")
+			.getWithWrite(tx, eventId) as { monitor_id: string; event_type: string } | null;
+		if (!row) return;
+		const binding = this.preAuthorMonitorBinding(row.monitor_id);
+		const needsProvenance = requireAuthoredProvenance || this.authoredOutput(eventId) !== undefined;
+		recordPreAuthorSettlement(
+			this.#core,
+			row.monitor_id,
+			eventId,
+			row.event_type,
+			binding?.eventType,
+			binding?.configFingerprint,
+			nowIso,
+			{ requireAuthoredProvenance: needsProvenance },
+		);
+	}
+
+	#deletePreAuthorEventProof(tx: WriteTx, eventId: string): void {
+		const row = this.#db
+			.prepare("SELECT monitor_id FROM monitor_events WHERE event_id = ?")
+			.getWithWrite(tx, eventId) as { monitor_id: string } | null;
+		if (row) deletePreAuthorEventProof(this.#core, row.monitor_id, eventId);
+	}
+
+	hasOpenEvents(monitorId: string): boolean {
+		return Boolean(
+			this.#db
+				.prepare(`SELECT 1 FROM monitor_events WHERE monitor_id = ? AND ${OPEN_MONITOR_EVENT} LIMIT 1`)
+				.get(monitorId),
+		);
+	}
+
+	hasUnresolvedCoverageGap(monitorId: string): boolean {
+		return this.coverage(monitorId).gaps.some((gap) => gap.remaining.length > 0);
+	}
+
+	preAuthorDiagnostic(monitorId: string): MonitorPreAuthorDiagnostic | undefined {
+		if (this.#core.metaGet(preAuthorStateKey(monitorId)) === undefined) return undefined;
+		const currentFingerprint = this.preAuthorConfigFingerprint(monitorId);
+		if (!currentFingerprint) return undefined;
+		const state = readPreAuthorState(this.#core, monitorId);
+		if (state.configFingerprint !== currentFingerprint) {
+			return toPreAuthorDiagnostic({
+				...state,
+				processedSequence: undefined,
+				processedRevision: undefined,
+				processedEventId: undefined,
+				processedAt: undefined,
+			});
+		}
+		return toPreAuthorDiagnostic(state);
+	}
+
 	#openCoverageGap(state: CoverageState, entry: CoverageState["pending"][number], reason: string): boolean {
 		if (state.gaps.some((gap) => gap.eventId === entry.eventId)) return false;
 		const gap: CoverageState["gaps"][number] = {
@@ -999,7 +1095,10 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			0;
 		// A silent/no-target success is a recovery boundary: retain its escalation reevaluation
 		// durably with the transition so a later persistence failure or restart cannot lose it.
-		if (changed && stage === "authored_no_delivery") this.#core.metaSet(`monitor_escalation_pending:${eventId}`, "1");
+		if (changed && (stage === "delivered" || stage === "authored_no_delivery")) {
+			if (stage === "authored_no_delivery") this.#core.metaSet(`monitor_escalation_pending:${eventId}`, "1");
+			this.#recordPreAuthorSettlement(tx, eventId, new Date(now).toISOString());
+		}
 		return changed;
 	}
 
@@ -1007,6 +1106,14 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		return !!this.#db
 			.prepare("SELECT 1 FROM monitor_slots WHERE monitor_id = ? AND slot_at = ? AND event_id = ?")
 			.get(row.monitor_id, row.fired_at, row.event_id);
+	}
+
+	/** Durable admission timestamp for a linked scheduled slot, unchanged by later dispatch updates. */
+	scheduledSlotCreatedAt(row: Pick<MonitorEventDbRow, "monitor_id" | "fired_at" | "event_id">): string | undefined {
+		const slot = this.#db
+			.prepare("SELECT created_at FROM monitor_slots WHERE monitor_id = ? AND slot_at = ? AND event_id = ?")
+			.get(row.monitor_id, row.fired_at, row.event_id) as { created_at: string } | undefined;
+		return slot?.created_at;
 	}
 
 	/** Whether an admitted or batched newer scheduled slot would supersede this row. */
@@ -1163,6 +1270,7 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		deliver: boolean,
 		now = Date.now(),
 		fact?: { readonly factKey: string; readonly revision: string },
+		expectedDispatchFingerprint?: string,
 	): boolean {
 		const leasePredicate =
 			leaseId === ""
@@ -1188,8 +1296,12 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 				...leaseParams,
 			).changes;
 		if (changes === 0) return false;
-		if (!deliver) this.#core.metaSet(`monitor_escalation_pending:${eventId}`, "1");
 		this.authoredOutputCreate(tx, eventId, note, deliver, fact);
+		this.#recordPreAuthorAuthored(tx, eventId, expectedDispatchFingerprint);
+		if (!deliver) {
+			this.#core.metaSet(`monitor_escalation_pending:${eventId}`, "1");
+			this.#recordPreAuthorSettlement(tx, eventId, new Date(now).toISOString(), true);
+		}
 		return true;
 	}
 
@@ -1295,6 +1407,7 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			.run(tx, batchId, new Date(now).toISOString(), eventId, leaseId, new Date(now).toISOString()).changes;
 		if (changes === 0) return false;
 		this.#core.metaSet(`monitor_escalation_pending:${eventId}`, "1");
+		this.#deletePreAuthorEventProof(tx, eventId);
 		this.failureRecord(tx, eventId, code, detail);
 		return true;
 	}
@@ -1334,6 +1447,10 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			.run(tx, stage, batchId, new Date().toISOString(), eventId).changes;
 		if (changed > 0 && stage === "authored_no_delivery")
 			this.#core.metaSet(`monitor_escalation_pending:${eventId}`, "1");
+		if (changed > 0 && (stage === "delivered" || stage === "authored_no_delivery"))
+			this.#recordPreAuthorSettlement(tx, eventId);
+		if (changed > 0 && (stage === "contract_unmet" || stage === "skipped"))
+			this.#deletePreAuthorEventProof(tx, eventId);
 		this.#recordCoverageFailure(eventId, stage);
 	}
 
@@ -2621,7 +2738,8 @@ ORDER BY monitor_failures.rowid DESC LIMIT ?`,
 			.all(cutoffs.historyCutoff, cutoffs.batch) as Array<{ event_id: string; monitor_id: string }>;
 		// Preserve success evidence even when retention runs before startup reconciliation.
 		for (const id of new Set(events.map((event) => event.monitor_id))) this.reconcileCoverage(tx, id);
-		for (const { event_id } of events) {
+		for (const { event_id, monitor_id } of events) {
+			deletePreAuthorEventProof(this.#core, monitor_id, event_id);
 			this.#db.prepare("DELETE FROM authored_outputs WHERE event_id = ?").run(tx, event_id);
 			this.#db.prepare("DELETE FROM monitor_failures WHERE event_id = ?").run(tx, event_id);
 			this.#db.prepare("DELETE FROM monitor_first_attempt_bind_observations WHERE event_id = ?").run(tx, event_id);

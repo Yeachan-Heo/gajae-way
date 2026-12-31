@@ -1463,6 +1463,108 @@ describe("monitor add coverage capability", () => {
 		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
 		expect(result.errors).toEqual([]);
 	});
+
+	async function runUpdate(capabilities: readonly string[], patch: unknown) {
+		const requests: Array<{ verb: string; params: unknown }> = [];
+		const lines: string[] = [];
+		const errors: string[] = [];
+		const client: GajaewayClient = Object.create(GajaewayClient.prototype);
+		client.negotiatedCapabilities = capabilities;
+		client.request = async <T>(verb: string, params?: unknown): Promise<T> => {
+			requests.push({ verb, params });
+			return { monitorId: "monitor-42" } as T;
+		};
+		client.close = async () => {};
+		const connect = spyOn(GajaewayClient, "connectSocketWithBackoff").mockResolvedValue(client);
+		const log = spyOn(console, "log").mockImplementation((line) => {
+			lines.push(String(line));
+		});
+		const error = spyOn(console, "error").mockImplementation((line) => {
+			errors.push(String(line));
+		});
+		const previousExit = process.exitCode;
+		try {
+			await main([
+				"--socket",
+				"/test/monitor-update.sock",
+				"monitors",
+				"update",
+				"monitor-42",
+				"--json",
+				JSON.stringify(patch),
+			]);
+			return { requests, lines, errors, exitCode: process.exitCode, connections: connect.mock.calls.length };
+		} finally {
+			connect.mockRestore();
+			log.mockRestore();
+			error.mockRestore();
+			process.exitCode = previousExit ?? 0;
+		}
+	}
+
+	const preAuthorSpec = {
+		name: "pre-author",
+		eventTypes: ["source.changed"],
+		trigger: { kind: "script", command: ["/bin/echo"], intervalMs: 60_000, preAuthorCheck: "json-v1" },
+	};
+
+	test("refuses trigger.preAuthorCheck on add when the gateway did not negotiate monitor.pre-author-check", async () => {
+		const result = await run(["gateway.core", "monitor.coverage", "monitor.change-only"], preAuthorSpec);
+		expect(result.requests).toEqual([]);
+		expect(result.lines).toEqual([]);
+		expect(result.errors).toHaveLength(1);
+		expect(result.errors[0]).toContain("monitor.pre-author-check");
+		expect(result.exitCode).toBe(1);
+	});
+
+	test("keeps ordinary script monitor creation working without monitor.pre-author-check", async () => {
+		const ordinaryScriptSpec = {
+			name: "ordinary-script",
+			eventTypes: ["source.changed"],
+			trigger: { kind: "script", command: ["/bin/echo"], intervalMs: 60_000 },
+		};
+		const result = await run(["gateway.core"], ordinaryScriptSpec);
+		expect(result.requests).toEqual([{ verb: "monitor.add", params: ordinaryScriptSpec }]);
+		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
+		expect(result.errors).toEqual([]);
+	});
+
+	test("sends trigger.preAuthorCheck on add after capability negotiation", async () => {
+		const result = await run(["gateway.core", "monitor.pre-author-check"], preAuthorSpec);
+		expect(result.requests).toEqual([{ verb: "monitor.add", params: preAuthorSpec }]);
+		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
+		expect(result.errors).toEqual([]);
+	});
+
+	test("refuses trigger.preAuthorCheck on update when the gateway did not negotiate monitor.pre-author-check", async () => {
+		const patch = {
+			trigger: { kind: "script", command: ["/bin/echo"], intervalMs: 60_000, preAuthorCheck: "json-v1" },
+		};
+		const result = await runUpdate(["gateway.core", "monitor.change-only"], patch);
+		expect(result.requests).toEqual([]);
+		expect(result.lines).toEqual([]);
+		expect(result.errors).toHaveLength(1);
+		expect(result.errors[0]).toContain("monitor.pre-author-check");
+		expect(result.exitCode).toBe(1);
+	});
+
+	test("keeps ordinary script trigger update working without monitor.pre-author-check", async () => {
+		const patch = { trigger: { kind: "script", command: ["/bin/echo"], intervalMs: 60_000 } };
+		const result = await runUpdate(["gateway.core"], patch);
+		expect(result.requests).toEqual([{ verb: "monitor.update", params: { ...patch, monitorId: "monitor-42" } }]);
+		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
+		expect(result.errors).toEqual([]);
+	});
+
+	test("sends trigger.preAuthorCheck on update after capability negotiation", async () => {
+		const patch = {
+			trigger: { kind: "script", command: ["/bin/echo"], intervalMs: 60_000, preAuthorCheck: "json-v1" },
+		};
+		const result = await runUpdate(["gateway.core", "monitor.pre-author-check"], patch);
+		expect(result.requests).toEqual([{ verb: "monitor.update", params: { ...patch, monitorId: "monitor-42" } }]);
+		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
+		expect(result.errors).toEqual([]);
+	});
 });
 
 function cycleResult(overrides: Partial<OpsCycleResult> = {}): OpsCycleResult {
