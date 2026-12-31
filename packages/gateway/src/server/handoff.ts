@@ -56,15 +56,12 @@ function codeFenceLine(
 	line: string,
 	fence: CodeFence | undefined,
 ): { readonly fence: CodeFence | undefined; readonly isFenceLine: boolean } {
-	const match = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+	const match = line.match(/^ {0,3}(`{3,}|~{3,})/);
 	if (!match?.[1]) return { fence, isFenceLine: false };
-	const delimiter = match[1];
-	const suffix = match[2] ?? "";
-	if (!fence) {
-		if (delimiter.charAt(0) === "`" && suffix.includes("`")) return { fence, isFenceLine: false };
-		return { fence: { character: delimiter.charAt(0), length: delimiter.length }, isFenceLine: true };
-	}
-	const closes = delimiter[0] === fence.character && delimiter.length >= fence.length && /^[ \t]*$/.test(suffix);
+	if (!fence) return { fence: { character: match[1].charAt(0), length: match[1].length }, isFenceLine: true };
+
+	const closes =
+		match[1][0] === fence.character && match[1].length >= fence.length && /^[ \t]*$/.test(line.slice(match[0].length));
 	return { fence: closes ? undefined : fence, isFenceLine: true };
 }
 
@@ -84,6 +81,32 @@ export interface RoutedReply {
 	readonly handoffs: readonly HandoffReply[];
 }
 
+/** Fenced code blocks and inline code spans: a token quoted there is text, not protocol. */
+function codeRanges(text: string): Array<readonly [number, number]> {
+	const ranges: Array<readonly [number, number]> = [];
+	let fence: CodeFence | undefined;
+	let fenceStart = 0;
+	let lineStart = 0;
+	for (;;) {
+		const newline = text.indexOf("\n", lineStart);
+		const lineEnd = newline < 0 ? text.length : newline;
+		const rawLine = text.slice(lineStart, lineEnd);
+		const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+		const inFence = fence !== undefined;
+		const result = codeFenceLine(line, fence);
+		if (!inFence && result.fence) fenceStart = lineStart;
+		else if (inFence && !result.fence) ranges.push([fenceStart, lineEnd]);
+		else if (!inFence)
+			for (const span of line.matchAll(/`[^`]*`/g))
+				ranges.push([lineStart + span.index, lineStart + span.index + span[0].length]);
+		fence = result.fence;
+		if (newline < 0) break;
+		lineStart = newline + 1;
+	}
+	if (fence) ranges.push([fenceStart, text.length]);
+	return ranges;
+}
+
 interface RouteToken {
 	readonly kind: "handoff" | "post" | "close";
 	readonly start: number;
@@ -92,7 +115,7 @@ interface RouteToken {
 }
 
 function routeTokens(text: string): RouteToken[] {
-	const code = markdownCodeRanges(text);
+	const code = codeRanges(text);
 	const outsideCode = (at: number) => !code.some(([start, end]) => at >= start && at < end);
 	const tokens: RouteToken[] = [];
 	for (const match of text.matchAll(ROUTE_OPEN))
@@ -139,7 +162,7 @@ function parseRoutingReply(text: string): ParsedRoutingReply | undefined {
 	if (tokens.length === 0) return undefined;
 	const code = markdownCodeRanges(text);
 	const breaks = [...text.matchAll(PART_BREAK)]
-		.map((match) => match.index)
+		.map((match) => match.index + match[0].indexOf("[BREAK]"))
 		.filter((at) => !code.some(([start, end]) => at >= start && at < end));
 	const notes = new Map<string, string[]>();
 	const parts: Array<{ local: string } | { post: string }> = [];

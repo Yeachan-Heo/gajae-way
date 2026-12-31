@@ -2385,70 +2385,16 @@ export function isSilenceToken(text: string): boolean {
 	return (SILENCE_TOKENS as readonly string[]).some((t) => unbracket(t).toUpperCase() === normalized);
 }
 
-interface MarkdownFence {
-	readonly character: string;
-	readonly length: number;
-}
+/**
+ * Markdown code: closed backtick blocks (which chat clients also open mid-line),
+ * closed tilde blocks, then inline spans of any backtick run length. An unclosed
+ * fence is prose, so a stray one cannot turn a later silent part into visible text.
+ */
+const MARKDOWN_CODE = /(`{3,})[\s\S]*?\1`*|^[ \t>]*(~{3,})[^\n]*\n[\s\S]*?^[ \t>]*\2~*[ \t]*\r?$|(`+)[^\n]*?\3/gm;
 
-/** Fenced code ranges in original offsets; [BREAK] inside them is quoted text, not a part boundary. */
-function markdownFenceRanges(text: string): Array<readonly [number, number]> {
-	const ranges: Array<readonly [number, number]> = [];
-	let fence: MarkdownFence | undefined;
-	let fenceStart = 0;
-	let lineStart = 0;
-	for (;;) {
-		const newline = text.indexOf("\n", lineStart);
-		const lineEnd = newline < 0 ? text.length : newline;
-		const rawLine = text.slice(lineStart, lineEnd);
-		const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
-		const match = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
-		const delimiter = match?.[1];
-		const suffix = match?.[2] ?? "";
-		if (fence) {
-			if (delimiter?.charAt(0) === fence.character && delimiter.length >= fence.length && /^[ \t]*$/.test(suffix))
-				fence = undefined;
-			if (fence === undefined) ranges.push([fenceStart, lineEnd]);
-		} else if (delimiter && (delimiter.charAt(0) !== "`" || !suffix.includes("`"))) {
-			fence = { character: delimiter.charAt(0), length: delimiter.length };
-			fenceStart = lineStart;
-		}
-		if (newline < 0) break;
-		lineStart = newline + 1;
-	}
-	if (fence) ranges.push([fenceStart, text.length]);
-	return ranges;
-}
-
-/** Fenced blocks plus inline code spans outside them, in original text offsets. */
+/** Offsets of Markdown code; control tokens inside it are quoted text. */
 export function markdownCodeRanges(text: string): Array<readonly [number, number]> {
-	const fenced = markdownFenceRanges(text);
-	const ranges = [...fenced];
-	let lineStart = 0;
-	for (;;) {
-		const newline = text.indexOf("\n", lineStart);
-		const lineEnd = newline < 0 ? text.length : newline;
-		if (!fenced.some(([start, end]) => lineStart >= start && lineStart < end)) {
-			const line = text.slice(lineStart, lineEnd);
-			for (const span of line.matchAll(/(`+)[^\n]*?\1/g))
-				ranges.push([lineStart + span.index, lineStart + span.index + span[0].length]);
-		}
-		if (newline < 0) break;
-		lineStart = newline + 1;
-	}
-	return ranges.sort((a, b) => a[0] - b[0]);
-}
-
-/** Text inside code is quoted, never a directive. */
-function stripMarkdownCode(text: string): string {
-	const ranges = markdownCodeRanges(text);
-	if (ranges.length === 0) return text;
-	let out = "";
-	let cursor = 0;
-	for (const [start, end] of ranges) {
-		if (start > cursor) out += text.slice(cursor, start);
-		cursor = Math.max(cursor, end);
-	}
-	return out + text.slice(cursor);
+	return [...text.matchAll(MARKDOWN_CODE)].map((match) => [match.index, match.index + match[0].length] as const);
 }
 
 /**
@@ -2559,7 +2505,7 @@ function hasOnlyControlTokens(text: string): boolean {
 
 export function containsSilenceToken(text: string): boolean {
 	if (hasLeadingSilenceMarker(text)) return true;
-	const prose = stripMarkdownCode(text);
+	const prose = text.replace(MARKDOWN_CODE, "");
 	return CLOSING_SILENCE_MARKER.test(prose) || hasOnlyControlTokens(prose);
 }
 

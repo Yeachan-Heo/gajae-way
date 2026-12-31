@@ -441,8 +441,10 @@ describe("isSilentOutput", () => {
 		expect(isSilentOutput("reply with `[SILENT]` to stay quiet")).toBe(false);
 		expect(isSilentOutput("`[SILENT]` is the silence marker")).toBe(false);
 		expect(isSilentOutput("```\n[SILENT]\n```")).toBe(false);
-		expect(isSilentOutput("Here is the example:\n```text\n[BREAK]\n[SILENT]")).toBe(false);
-		expect(isSilentOutput("Here is the example:\n~~~text\n[SILENT]")).toBe(false);
+		expect(isSilentOutput("Example: ```\n[SILENT]\n```")).toBe(false);
+		expect(isSilentOutput("~~~\n[SILENT]\n~~~")).toBe(false);
+		// An unclosed fence is prose, so the closing marker still silences the note
+		expect(isSilentOutput("internal note\n```\nlog line\n\n[SILENT]")).toBe(true);
 		// Stripping code must not make a later marker look leading
 		expect(isSilentOutput("`code` [SILENT] trailing prose")).toBe(false);
 		// On its own line but preceded and followed by more prose
@@ -472,12 +474,18 @@ describe("splitBreakParts", () => {
 		expect(splitBreakParts(fenced)).toEqual([fenced]);
 		expect(splitBreakParts(`first\n[BREAK]\n${fenced}`)).toEqual(["first", fenced]);
 		expect(splitBreakParts(fenced.replace(/\n/g, "\r\n"))).toEqual([fenced.replace(/\n/g, "\r\n")]);
-		for (const fence of ["~~~md", "````md"]) {
-			const block = `${fence}\n[BREAK]\n[SILENT]\nvisible after`;
+		for (const block of [
+			"~~~md\n[BREAK]\n[SILENT]\n~~~\nvisible after",
+			"````md\n```\nx\n```\n[BREAK]\n[SILENT]\n````\nvisible after",
+			"Example: ```\n[BREAK]\n[SILENT]\n```\nvisible after",
+			"- item\n    ```\n    [BREAK]\n    [SILENT]\n    ```\nvisible after",
+		])
 			expect(splitBreakParts(block)).toEqual([block]);
-		}
-		// An invalid backtick opener (backtick in info string) is prose, not a fence.
-		expect(splitBreakParts("```foo`bar\n[BREAK]\n```")).toEqual(["```foo`bar", "```"]);
+		// An unclosed fence does not swallow the parts after it.
+		expect(splitBreakParts("answer\n```\nlog\n[BREAK]\n[SILENT] private")).toEqual([
+			"answer\n```\nlog",
+			"[SILENT] private",
+		]);
 		// Ordinary delimiters still split into trimmed parts the delivery path trims.
 		expect(splitBreakParts("a\n[BREAK]\nb")).toEqual(["a", "b"]);
 		expect(splitBreakParts("a\n\n[BREAK]\n\nb")).toEqual(["a", "b"]);
