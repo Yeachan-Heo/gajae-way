@@ -7617,6 +7617,17 @@ test("fact-shaped worker prose at the byte limit is not trusted as a report suff
 	}
 });
 
+test("legacy report revalidation preserves a fact-shaped token in a visible break part", () => {
+	const body = "[SILENT] private\n[BREAK]\npr=123";
+	expect(
+		reclassifyLegacyWorkReportText(`[lane a] completed: ${body}`, {
+			disposition: "available",
+			excerpt: body,
+			proof: { byteLength: Buffer.byteLength(body, "utf8") },
+		}),
+	).toBe("[lane a] completed: pr=123");
+});
+
 test("legacy delivery revalidation ignores non-work text that starts with a lane header", async () => {
 	const f = await fixture({ ownerTarget: () => origin });
 	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));

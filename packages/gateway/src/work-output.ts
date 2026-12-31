@@ -181,7 +181,7 @@ export function reclassifyLegacyWorkReportText(
 	let { content, suffix } = splitReportFactsSuffix(body);
 	if (content === REPORT_NO_TEXT) return text;
 	const proofBytes = output.proof?.byteLength;
-	const contentBytes = Buffer.byteLength(content, "utf8");
+	let contentBytes = Buffer.byteLength(content, "utf8");
 	const suffixBytes = Buffer.byteLength(suffix, "utf8");
 	const rawBodyBudget = REPORT_BYTE_LIMIT - headBytes - suffixBytes;
 	// A clipped body can end 1-3 bytes below the limit when utf8Prefix stops
@@ -203,10 +203,19 @@ export function reclassifyLegacyWorkReportText(
 		suffixValidated = true;
 	}
 	if (suffix !== "" && !suffixValidated) {
-		const completion = suffix.match(REPORT_COMPLETION_SUFFIX)?.[2];
+		const completionMatch = suffix.match(REPORT_COMPLETION_SUFFIX);
+		const completionSuffix = completionMatch?.[2] ? ` ${completionMatch[2]}` : "";
 		// Without source-byte validation only the fixed completion token is
-		// trusted; fact-shaped tokens may be raw silent worker prose.
-		suffix = completion ? ` ${completion}` : "";
+		// trusted as report metadata; fact-shaped tokens may be raw worker prose.
+		// Preserve them as content when they belong to a non-silent part instead of
+		// discarding visible output (for example a fact-shaped final `[BREAK]` part).
+		const factsSuffix = suffix.slice(0, completionMatch?.index ?? suffix.length);
+		const lastPart = (content.split(/\n\s*\[BREAK\]\s*\n?/).at(-1) ?? "").trim();
+		if (factsSuffix !== "" && !isSilentOutput(lastPart)) {
+			content += factsSuffix;
+			contentBytes = Buffer.byteLength(content, "utf8");
+		}
+		suffix = completionSuffix;
 	}
 	const placeholderReport = (): string | undefined => (suffix !== "" ? `${head}${REPORT_NO_TEXT}${suffix}` : undefined);
 	if (attemptOwned && output.reportedSilence === true) return placeholderReport();
