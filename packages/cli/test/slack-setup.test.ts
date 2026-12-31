@@ -54,6 +54,8 @@ describe("Slack 1-click app manifest", () => {
 		expect(manifest.settings.interactivity.is_enabled).toBe(true);
 		expect(manifest.settings.event_subscriptions.request_url).toBeUndefined();
 		expect(manifest.oauth_config.scopes.bot).toEqual([...SLACK_BOT_SCOPES]);
+		expect(manifest.oauth_config.scopes.bot).toContain("channels:join");
+		expect(manifest.oauth_config.scopes.bot.filter((scope) => scope.startsWith("admin"))).toEqual([]);
 		expect(manifest.settings.event_subscriptions.bot_events).toEqual([...SLACK_BOT_EVENTS]);
 		expect(manifest.features.slash_commands.map((c) => c.command)).toEqual(SLACK_SLASH_COMMANDS.map((c) => c.command));
 	});
