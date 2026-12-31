@@ -195,7 +195,10 @@ for (const engine of ["claude", "codex"] as const) {
 					client: client1,
 					adapter: turnAdapter,
 					authority,
-					processControl: { inspect: async () => ({ outcome: "gone" }), kill: async () => {} },
+					processControl: {
+						inspect: async () => ({ outcome: "gone" }),
+						openOwnershipHandle: () => undefined,
+					},
 				});
 				const binding = await port1.bind({ originKey: `slack/dm/MISSING-${engine}`, epoch: 1, repo: workspace });
 				store1.core.metaSet(`${engine}_conv:${binding.sessionId}`, conversationId);
@@ -254,7 +257,10 @@ for (const engine of ["claude", "codex"] as const) {
 					client: client2,
 					adapter: turnAdapter,
 					authority,
-					processControl: { inspect: async () => ({ outcome: "gone" }), kill: async () => {} },
+					processControl: {
+						inspect: async () => ({ outcome: "gone" }),
+						openOwnershipHandle: () => undefined,
+					},
 				});
 				const report = await port2.status({ sessionId: binding.sessionId, repo: workspace, opRef });
 				expect(report.status.status).toBe("failed");

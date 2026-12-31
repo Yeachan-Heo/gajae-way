@@ -405,7 +405,7 @@ async function priorProducerFixture(options: { readonly recordToken: boolean } =
 	return { layout, config, targetState, oldCanonical, targetCanonical, token };
 }
 
-function priorProducerControl(token: string, killable: boolean) {
+function priorProducerControl(token: string, killable: boolean, options: { readonly ownershipHandle?: boolean } = {}) {
 	let live = true;
 	const signals: Array<{ readonly pid: number; readonly signal: "SIGTERM" | "SIGKILL" }> = [];
 	const control: CliProcessControl = {
@@ -422,9 +422,16 @@ function priorProducerControl(token: string, killable: boolean) {
 				},
 			};
 		},
-		async kill(pid, signal) {
-			signals.push({ pid, signal });
-			if (killable && pid === 9101) live = false;
+		openOwnershipHandle(pid) {
+			if (options.ownershipHandle === false || pid !== 9101 || !live) return undefined;
+			return {
+				signal(signal) {
+					signals.push({ pid, signal });
+					if (killable && pid === 9101) live = false;
+					return true;
+				},
+				close() {},
+			};
 		},
 	};
 	return { control, signals, isLive: () => live };
@@ -510,6 +517,94 @@ test("cutover never kills a process it cannot prove is the prior producer", asyn
 	expect(fake.signals).toEqual([]);
 	expect(errors.join("\n")).toContain("pid=9101 reason=identity_unproven");
 	expect(await readSnapshot(f.layout.db)).toEqual(before);
+});
+
+test("cutover refuses the switch without signalling when a producer ownership handle is unavailable", async () => {
+	const f = await priorProducerFixture();
+	const fake = priorProducerControl(f.token, true, { ownershipHandle: false });
+	const before = await readSnapshot(f.layout.db);
+	const errors: string[] = [];
+	const error = console.error;
+	console.error = (...args: unknown[]) => errors.push(args.join(" "));
+	let code: number;
+	try {
+		code = await runCutover({ config: f.config, agentDir: f.targetState, processControl: fake.control });
+	} finally {
+		console.error = error;
+	}
+	expect(code).toBe(1);
+	expect(fake.signals).toEqual([]);
+	expect(fake.isLive()).toBe(true);
+	expect(errors.join("\n")).toContain("pid=9101 reason=ownership_handle_unavailable");
+	expect(await readSnapshot(f.layout.db)).toEqual(before);
+});
+
+test("cutover signals through a bound ownership handle across PID reuse", async () => {
+	const f = await priorProducerFixture();
+	const oldProducer = { live: true, signals: [] as Array<"SIGTERM" | "SIGKILL"> };
+	const reusedProducer = { live: true, signals: [] as Array<"SIGTERM" | "SIGKILL"> };
+	let current = oldProducer;
+	let envCalls = 0;
+	const events: string[] = [];
+	const control: CliProcessControl = {
+		async inspect(pid): Promise<CliProducerInspection> {
+			if (pid !== 9101 || !current.live) return { outcome: "gone" };
+			const inspected = current;
+			return {
+				outcome: "live",
+				snapshot: {
+					identity: inspected === oldProducer ? "9101:start" : "9101:reused",
+					command:
+						inspected === oldProducer
+							? "/usr/local/bin/agy --input-format stream-json --output-format stream-json"
+							: "/usr/bin/unrelated-workload",
+					async env(name) {
+						if (name !== "GAJAEWAY_AGY_PRODUCER_TOKEN") return { outcome: "absent" };
+						if (inspected !== oldProducer) return { outcome: "found", value: "unrelated-token" };
+						events.push(`env:${envCalls}`);
+						envCalls += 1;
+						if (envCalls === 2) {
+							// The producer exits and its PID is reused after the final identity inspection
+							// and immediately before the signal.
+							current = reusedProducer;
+						}
+						return { outcome: "found", value: f.token };
+					},
+				},
+			};
+		},
+		openOwnershipHandle(pid) {
+			if (pid !== 9101 || current !== oldProducer) return undefined;
+			const bound = current;
+			events.push("open");
+			return {
+				signal(signal) {
+					if (!bound.live) return false;
+					events.push("signal");
+					bound.signals.push(signal);
+					bound.live = false;
+					return true;
+				},
+				close() {},
+			};
+		},
+	};
+	const log = console.log;
+	const info = console.info;
+	console.log = () => {};
+	console.info = () => {};
+	let code: number;
+	try {
+		code = await runCutover({ config: f.config, agentDir: f.targetState, processControl: control });
+	} finally {
+		console.log = log;
+		console.info = info;
+	}
+	expect(code).toBe(0);
+	expect(events.indexOf("open")).toBeLessThan(events.lastIndexOf("env:1"));
+	expect(oldProducer.signals).toEqual(["SIGTERM"]);
+	expect(reusedProducer.signals).toEqual([]);
+	expect(reusedProducer.live).toBe(true);
 });
 
 test("a fresh GJC authority never consumes an AGY selector as a profile id", async () => {
