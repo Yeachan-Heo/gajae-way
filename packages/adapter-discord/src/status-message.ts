@@ -655,7 +655,7 @@ export class ActivityStatusMessage {
 			// A pending send that was unresolved on an earlier frame may have
 			// reconciled into a persisted message since. Adopt that recovered id
 			// instead of posting a replacement while the original is visible.
-			const adopted = await this.#adoptRecoveredIntoEntry(entry, progress.turnId);
+			const adopted = await this.#adoptPersistedIntoEntry(entry, progress.turnId);
 			if (entry.retired || this.#entries.get(conversationId) !== entry) return;
 			if (!adopted) {
 				// Fail closed: post only after at least one gateway progress frame has
@@ -1063,14 +1063,22 @@ export class ActivityStatusMessage {
 		}
 	}
 
+	#matchPersistedForTurn(
+		matches: readonly { readonly messageId: string; readonly message: PersistedStatusMessage }[],
+		turnId: string | undefined,
+	): { readonly messageId: string; readonly message: PersistedStatusMessage } | undefined {
+		return (
+			(turnId !== undefined ? matches.find(({ message }) => message.turnId === turnId) : undefined) ??
+			matches.find(({ message }) => message.turnId === undefined)
+		);
+	}
+
 	async #findPersistedForTurn(
 		conversationId: string,
 		turnId: string | undefined,
 	): Promise<{ readonly messageId: string; readonly message: PersistedStatusMessage } | undefined> {
 		const matches = await this.#store.messagesForConversation(conversationId);
-		const match =
-			(turnId !== undefined ? matches.find(({ message }) => message.turnId === turnId) : undefined) ??
-			matches.find(({ message }) => message.turnId === undefined);
+		const match = this.#matchPersistedForTurn(matches, turnId);
 		// Stale same-conversation records (for example a turn whose delete failed)
 		// must not linger beside the live turn, and the live turn must adopt its own
 		// record so a restart cannot post a duplicate.
@@ -1078,14 +1086,20 @@ export class ActivityStatusMessage {
 		return match;
 	}
 
-	async #adoptRecoveredIntoEntry(entry: StatusMessageEntry, turnId: string | undefined): Promise<boolean> {
-		if (this.#recoveredMessageIds.size === 0) return false;
-		const candidates = (await this.#store.messagesForConversation(entry.conversationId)).filter(({ messageId }) =>
-			this.#recoveredMessageIds.has(messageId),
-		);
-		const match =
-			(turnId !== undefined ? candidates.find(({ message }) => message.turnId === turnId) : undefined) ??
-			candidates.find(({ message }) => message.turnId === undefined);
+	/**
+	 * Adopts a persisted status for a scheduled entry's turn before it posts. A
+	 * just-recovered pending send wins over ordinary saved records, and any saved
+	 * record for the turn (for example one kept alive by startup cleanup after a
+	 * restart, then left behind when a follow-up armed an entry before the first
+	 * progress frame) must be adopted instead of posting a second message.
+	 */
+	async #adoptPersistedIntoEntry(entry: StatusMessageEntry, turnId: string | undefined): Promise<boolean> {
+		const matches = await this.#store.messagesForConversation(entry.conversationId);
+		const recovered =
+			this.#recoveredMessageIds.size > 0
+				? matches.filter(({ messageId }) => this.#recoveredMessageIds.has(messageId))
+				: [];
+		const match = this.#matchPersistedForTurn(recovered, turnId) ?? this.#matchPersistedForTurn(matches, turnId);
 		if (!match) return false;
 		// A concurrent post may have claimed the entry during the store lookup.
 		if (entry.retired || entry.phase !== "scheduled" || this.#entries.get(entry.conversationId) !== entry) return false;
@@ -1253,7 +1267,7 @@ export class ActivityStatusMessage {
 		if (await this.#hasUnresolvedPending(entry)) return;
 		// Reconciliation may have persisted the original send since the last frame;
 		// adopt it instead of creating a duplicate.
-		if (await this.#adoptRecoveredIntoEntry(entry, entry.turnId)) {
+		if (await this.#adoptPersistedIntoEntry(entry, entry.turnId)) {
 			if (!entry.retired && this.#entries.get(entry.conversationId) === entry) void this.#scheduleEdit(entry);
 			return;
 		}

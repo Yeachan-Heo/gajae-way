@@ -3291,3 +3291,42 @@ test("an original send that surfaces after a replacement was posted is deleted o
 		await status.clear("channel-1");
 	});
 });
+
+test("restart adopts a saved status for a follow-up armed entry instead of posting a duplicate", async () => {
+	await withTempHome(async (home) => {
+		const storePath = join(home, "status-messages.json");
+		await writeFile(
+			storePath,
+			JSON.stringify({
+				version: 1,
+				messages: { "status-1": { conversationId: "channel-1", channelId: "channel-1", turnId: "turn-1" } },
+			}),
+		);
+		const h = harness();
+		const status = new ActivityStatusMessage(
+			h.discord,
+			h.log,
+			Date.now,
+			{ enabled: true, delayMs: 1, editThrottleMs: 1, deleteRetries: 0 },
+			{},
+			storePath,
+			{ botUserId: () => "bot-1", orphanReconcileMs: 0 },
+		);
+		expect(await status.cleanupOrphans({ liveConversations: new Set(["channel-1"]) })).toEqual({
+			deleted: 0,
+			failed: 0,
+		});
+		// An accepted follow-up or edit re-arms the conversation during the live
+		// turn before the first progress frame arrives after the restart.
+		status.arm("channel-1", undefined, "turn-1");
+		await Bun.sleep(5);
+		await status.update(progress({ turnId: "turn-1" }));
+		await status.drain();
+		expect(h.sends).toEqual([]);
+		await eventually(() => h.edits.some((content) => content === "bash · 1 min"));
+		const stored = JSON.parse(await readFile(storePath, "utf8")) as { messages?: Record<string, unknown> };
+		expect(Object.keys(stored.messages ?? {})).toEqual(["status-1"]);
+		await status.clear("channel-1");
+		expect(h.deletions).toEqual(["status-1"]);
+	});
+});
